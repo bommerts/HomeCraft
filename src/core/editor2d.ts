@@ -84,6 +84,12 @@ export class PlanEditor {
   /** See PressHook. The walls feature uses this to drag wall corners. */
   pressHooks: PressHook[] = [];
   onStatus: (hint: string, coords: string) => void = () => {};
+  /**
+   * Right click without dragging (Chief: select + contextual menu), set by
+   * core/ui/contextmenu.ts. `hit` is the entity under the pointer; `toolBusy`
+   * is true when the active drawing tool used the click (e.g. it ended a wall chain).
+   */
+  onContextClick: ((e: ToolPointer, client: Vec2, hit: EntityRef | null, toolBusy: boolean) => void) | null = null;
 
   private toolId = 'select';
   private sel: EntityRef[] = [];
@@ -94,6 +100,7 @@ export class PlanEditor {
   private hasFitted = false;
   private spaceDown = false;
   private pan: { startScreen: Vec2; startOrigin: Vec2; button: number; moved: boolean } | null = null;
+  private rightDown: { screen: Vec2; moved: boolean } | null = null;
   private pending: Pending | null = null;
   private lastSnap: SnapResult | null = null;
   private clipboard: Clipboard | null = null;
@@ -462,8 +469,13 @@ export class PlanEditor {
     this.canvas.focus({ preventScroll: true });
     const sp = this.local(e);
     this.mouse = this.screenToPlan(sp.x, sp.y);
-    if (e.button === 1 || e.button === 2 || (e.button === 0 && this.spaceDown)) {
+    // Chief: middle-drag (or Space+drag) pans; a right click selects and opens the contextual menu.
+    if (e.button === 1 || (e.button === 0 && this.spaceDown)) {
       this.pan = { startScreen: sp, startOrigin: { ...this.origin }, button: e.button, moved: false };
+      return;
+    }
+    if (e.button === 2) {
+      this.rightDown = { screen: sp, moved: false };
       return;
     }
     if (e.button !== 0) return;
@@ -493,6 +505,8 @@ export class PlanEditor {
       }
       return;
     }
+    const rd = this.rightDown;
+    if (rd && Math.hypot(sp.x - rd.screen.x, sp.y - rd.screen.y) > DRAG_THRESHOLD_PX) rd.moved = true;
     this.lastSnap = null;
     try {
       this.currentTool()?.pointerMove?.(this.app, this.pointer(e));
@@ -514,16 +528,12 @@ export class PlanEditor {
       this.pan = null;
       const t = this.currentTool();
       this.canvas.style.cursor = t?.cursor ?? (this.toolId === 'select' ? 'default' : 'crosshair');
-      // A right click without dragging goes to the tool (e.g. finishes a wall chain).
-      if (!pan.moved && pan.button === 2) {
-        try {
-          t?.pointerDown?.(this.app, this.pointer(e, 2));
-          t?.pointerUp?.(this.app, this.pointer(e, 2));
-        } catch (err) {
-          console.error(err);
-        }
-        this.requestDraw();
-      }
+      return;
+    }
+    const rd = this.rightDown;
+    if (rd && e.button === 2) {
+      this.rightDown = null;
+      if (!rd.moved) this.rightClick(e);
       return;
     }
     if (e.button !== 0) return;
@@ -534,6 +544,43 @@ export class PlanEditor {
     }
     this.updateStatus();
     this.requestDraw();
+  }
+
+  /**
+   * A right click: a drawing tool gets it first (it may end a wall chain or
+   * cancel a placement); then, unless the tool used it, the contextual menu.
+   */
+  private rightClick(e: PointerEvent): void {
+    const t = this.currentTool();
+    let busy = false;
+    if (t && this.toolId !== 'select') {
+      const hintOf = (): string => {
+        try {
+          return t.hint?.(this.app) ?? '';
+        } catch {
+          return '';
+        }
+      };
+      const hint = hintOf();
+      const rev = this.app.store.revision;
+      const tool = this.toolId;
+      try {
+        t.pointerDown?.(this.app, this.pointer(e, 2));
+        t.pointerUp?.(this.app, this.pointer(e, 2));
+      } catch (err) {
+        console.error(err);
+      }
+      busy = hintOf() !== hint || this.app.store.revision !== rev || this.toolId !== tool;
+      this.requestDraw();
+    }
+    const p = this.screenToPlan(this.local(e).x, this.local(e).y);
+    const hit = this.hitAt(p);
+    try {
+      this.onContextClick?.(this.pointer(e, 2), v(e.clientX, e.clientY), hit?.ref ?? null, busy);
+    } catch (err) {
+      console.error(err);
+    }
+    this.updateStatus();
   }
 
   private onDoubleClick(e: MouseEvent): void {
@@ -984,7 +1031,7 @@ export class PlanEditor {
       hint = t?.label ?? '';
     }
     const coords = `X ${formatLength(this.mouse.x)}  Y ${formatLength(this.mouse.y)}`;
-    this.onStatus(`${hint}  ·  Wheel = zoom, right-drag = pan`, coords);
+    this.onStatus(hint, coords);
   }
 
   // ---------------------------------------------------------------- drawing

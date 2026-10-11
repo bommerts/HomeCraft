@@ -119,6 +119,14 @@ export interface EntityType {
    * The editor adds them to translate/rotate/drag operations.
    */
   followers?(app: App, moving: EntityRef[]): EntityRef[];
+
+  // --- Agent B: optional hooks used by the Edit Toolbar (core/edit-tools-builtin.ts)
+  /** Plan bounding box (Center Object, Align/Distribute). Defaults to the bounds of the entity's prims. */
+  bounds?(app: App, id: string): { minX: number; minY: number; maxX: number; maxY: number } | null;
+  /** Mirror across the line a-b inside a commit (Reflect About Object). */
+  reflect?(d: PlanData, id: string, a: Vec2, b: Vec2): void;
+  /** Layer id(s) of the entity (Object Layer field). Defaults to the layers of its prims. */
+  layerOf?(app: App, id: string): string | string[] | undefined;
 }
 export const entityTypes = new Registry<EntityType>();
 export function registerEntityType(t: EntityType): void {
@@ -212,6 +220,8 @@ export interface Tool {
   order?: number;
   /** Short inline SVG markup or a 1–2 character glyph for the toolbar. */
   icon?: string;
+  /** Agent B: longer description for the status bar and Tool Search. */
+  description?: string;
   cursor?: string;
   /** Status-bar hint. */
   hint?(app: App): string;
@@ -260,6 +270,11 @@ export interface Command {
   checked?(app: App): boolean;
   /** Draw a separator above this item. */
   separator?: boolean;
+  // --- Agent B: toolbar presentation (optional; core/ui/icons supplies icons by id when absent)
+  /** Inline SVG markup for toolbar buttons and menus. */
+  icon?: string;
+  /** Longer description for the status bar and Tool Search. */
+  description?: string;
 }
 export const commands = new Registry<Command>();
 export function registerCommand(c: Command): void {
@@ -789,6 +804,9 @@ export const workspaceViews = new Registry<WorkspaceView>();
 export function registerWorkspaceView(v: WorkspaceView): void {
   workspaceViews.add(v);
 }
+
+// --- Agent B: Edit Toolbar / contextual menu actions (see core/edit-tools.ts)
+export { registerEditTool, registerEditAction, editTools, editToolsFor, type EditTool, type EditAction } from './edit-tools';
 
 // Re-exported for convenience in feature code.
 export type { App, Level, PlacedObject, PlanData, Room, Wall, Opening, DrawingBuilder, Vec2 };

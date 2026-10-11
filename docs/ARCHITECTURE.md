@@ -139,6 +139,7 @@ module load or in `init()`.
 | `registerSidePanel`, `registerWorkspaceView` | panels and alternative workspaces |
 | `registerMigration`, `registerNormalizer` | data defaults and consistency |
 | `registerHeavyKey` | keep a large plan collection out of undo snapshots |
+| `registerEditTool`, `registerEditAction` | Edit Toolbar buttons and right-click menu entries for a selection (core/edit-tools.ts) |
 
 Notes on some of these:
 
