@@ -8,6 +8,9 @@ const path = require('node:path');
 
 const FILTERS = [{ name: 'Open 3D House Designer plan', extensions: ['house'] }];
 
+// Window background before the page paints: the theme's chrome colour (theme.css --chrome).
+const windowBackground = () => (nativeTheme.shouldUseDarkColors ? '#2b2b2b' : '#f0f0f0');
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1500,
@@ -15,7 +18,7 @@ function createWindow() {
     minWidth: 900,
     minHeight: 600,
     title: 'Open 3D House Designer',
-    backgroundColor: '#f7f6f2',
+    backgroundColor: windowBackground(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -328,6 +331,7 @@ ipcMain.on('menu:set', (event, items) => {
 // and the menu bar follow the page's System / Light / Dark choice.
 ipcMain.handle('theme:set', (_event, mode) => {
   if (mode === 'system' || mode === 'light' || mode === 'dark') nativeTheme.themeSource = mode;
+  for (const w of BrowserWindow.getAllWindows()) w.setBackgroundColor(windowBackground());
 });
 
 app.whenReady().then(() => {

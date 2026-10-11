@@ -151,6 +151,9 @@ export const COMMON_ICONS: Record<string, string> = {
   'window.fillWindow': r(1.5, 3.5, 17, 13, C.paper, C.line, 1) + p('M4 6l3 2.5M16 6l-3 2.5M4 14l3-2.5M16 14l-3-2.5', 'none', C.blue, 1.2) + p('M4 6h2.2M4 6v2M16 6h-2.2M16 6v2M4 14h2.2M4 14v-2M16 14h-2.2M16 14v-2', 'none', C.blue, 1.2),
   'window.fillSelected': r(1.5, 3.5, 17, 13, C.paper, C.line, 1) + r(7, 7.5, 6, 5, C.blueL, C.blue, 1) + p('M4 6l2.5 2M16 6l-2.5 2M4 14l2.5-2M16 14l-2.5-2', 'none', C.blue, 1.1),
   'view.rebuild3d': p('M10 2.5l7 4v7l-7 4l-7-4v-7z', C.blueL, C.line, 1) + p('M3 6.5l7 4l7-4M10 10.5v7', 'none', C.line, 0.9) + p('M15.5 13.5a4 4 0 1 1-1.2-2.9', 'none', C.green, 1.5),
+  // Appearance branch: View > Color and View > Crosshairs
+  'view.color': c(7, 8, 4.5, C.red, C.line, 0.8) + c(13, 8, 4.5, C.green, C.line, 0.8) + c(10, 13, 4.5, C.blue, C.line, 0.8),
+  'view.crosshairs': l(10, 1.5, 10, 18.5, C.line, 1.2) + l(1.5, 10, 18.5, 10, C.line, 1.2) + c(10, 10, 3, 'none', C.red, 1.2),
   'view.statusBar': r(1.5, 3, 17, 14, C.paper, C.line, 1) + r(1.5, 13.5, 17, 3.5, C.greyL, C.line, 0.8) + l(3.5, 15.25, 9, 15.25, C.blue, 1.2),
   'view.toolbars': r(1.5, 3, 17, 14, C.paper, C.line, 1) + r(1.5, 3, 17, 4, C.greyL, C.line, 0.8) + [3.5, 6.5, 9.5].map((x) => r(x, 4, 2, 2, C.blue, 'none', 0)).join(''),
   'file.info': c(10, 10, 8, C.blue, C.line, 1) + t(10, 14.5, 'i', 12, '#fff', 800),

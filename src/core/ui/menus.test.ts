@@ -14,7 +14,7 @@ g.document ??= {
   createElement: () => ({ style: {}, classList: { add: noop, toggle: noop }, append: noop, addEventListener: noop }),
   querySelector: () => null,
   body: { append: noop },
-  documentElement: { classList: { add: noop, toggle: noop }, dataset: {} },
+  documentElement: { classList: { add: noop, toggle: noop }, dataset: {}, style: {} },
 };
 g.window ??= { addEventListener: noop, removeEventListener: noop, matchMedia: () => ({ matches: false, addEventListener: noop }) };
 g.localStorage ??= { getItem: () => null, setItem: noop, removeItem: noop };
