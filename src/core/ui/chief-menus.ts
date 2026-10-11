@@ -1097,7 +1097,7 @@ export const KNOWN_SIDE_PANELS: readonly string[] = ['library', 'cameras', 'prop
  * (window.side.<panel>) that the View menu lists after Object Properties.
  */
 export function isDynamicRef(id: string): boolean {
-  return /^window.viewd+$/.test(id) || id.startsWith('window.side.');
+  return /^window\.view\d+$/.test(id) || id === 'window.moreWindows' || id.startsWith('window.side.');
 }
 
 /** Every ref the static table names (for completeness checks and fallbacks). */

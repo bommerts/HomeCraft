@@ -121,6 +121,11 @@ describe('Chief menu layout', () => {
     model.walkMenu(tops, (n) => expect(n.label).not.toMatch(/\bSplit\b/));
   });
 
+  it('leaves the view-tab list and side-window toggles to the dynamic lists', () => {
+    for (const id of ['window.view1', 'window.view8', 'window.moreWindows', 'window.side.library-browser']) expect(layout.isDynamicRef(id), id).toBe(true);
+    for (const id of ['window.viewer', 'window.swap', 'view.refresh']) expect(layout.isDynamicRef(id), id).toBe(false);
+  });
+
   it('greys out Chief items nobody has registered yet', () => {
     const { tops, actions } = model.resolveMenus(fakeApp(), env);
     const n = find(tops, ['Edit', 'Snap Settings', 'Bumping/Pushing'])!;
