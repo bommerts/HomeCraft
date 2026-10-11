@@ -1,0 +1,417 @@
+// Wiring: electrical connections between devices (plan.wires), drawn as
+// dashed arcs on the 'electrical-wiring' layer like Chief Architect's
+// Electrical Connection splines. The Wire tool connects a switch to the
+// lights, fans and outlets it controls; switches that end up controlling the
+// same loads relabel themselves S3 / S4. Wires are selectable ('wire'
+// entity) and are removed with either of their devices.
+
+import { getApp, type App } from '../../core/app';
+import { frame, type DrawingBuilder } from '../../core/drawing';
+import { dist, type Vec2 } from '../../core/geometry';
+import { newId, type PlacedObject, type PlanData } from '../../core/model';
+import { catalog, registerDrawer, registerEntityType, registerOverlay, registerProps, registerTool, type Field } from '../../core/registry';
+import { hitTest, SELECT_COLOR } from '../../core/render2d';
+import { formatLength } from '../../core/units';
+import { controlledLoads, switchWays, type CircuitDevice } from './circuits';
+import { elecMeta, setWayResolver, switchText } from './items';
+import { anchorLocal, REC_R } from './symbols';
+import type { Wire } from './types';
+
+export const WIRE_COLOR = '#3a3732';
+const HILITE = '#2f7de1';
+
+export function wiresOf(d: PlanData): Wire[] {
+  return d.wires ?? [];
+}
+
+/** Can a wire attach to this object? Electrical devices and anything that gives light. */
+export function connectable(o: PlacedObject): boolean {
+  return !!elecMeta(o.catalogId) || !!catalog.get(o.catalogId)?.lights;
+}
+
+export function wallMounted(o: PlacedObject): boolean {
+  const m = elecMeta(o.catalogId);
+  return (m?.mount ?? catalog.get(o.catalogId)?.mount) === 'wall';
+}
+
+/** Where wires attach to a device in the plan (its symbol's centre). */
+export function anchorOf(o: PlacedObject): Vec2 {
+  return frame({ x: o.x, y: o.y }, o.rotation, !!o.mirrored)(anchorLocal(o, wallMounted(o)));
+}
+
+/** Radius of a device's symbol around its anchor (wires stop at it). */
+function symbolRadius(o: PlacedObject): number {
+  const m = elecMeta(o.catalogId);
+  if (wallMounted(o)) return REC_R + 0.8;
+  if (m?.kind === 'fan') return 5.4;
+  return Math.min(10, Math.max(3, Math.min(o.width, o.depth) / 2)) + 0.8;
+}
+
+export function deviceRole(o: PlacedObject): CircuitDevice['role'] {
+  const m = elecMeta(o.catalogId);
+  if (m?.kind === 'switch') return 'switch';
+  if (m?.load || catalog.get(o.catalogId)?.lights) return 'load';
+  return 'other';
+}
+
+/**
+ * A wire's arc from a to b: a quadratic curve bowing to one side by `bow`
+ * of its length (the side is fixed by the endpoints, so A->B and B->A match).
+ */
+export function wireCurve(a: Vec2, b: Vec2, bow = 0.2, steps = 24): Vec2[] {
+  const [p, q] = a.x < b.x || (a.x === b.x && a.y <= b.y) ? [a, b] : [b, a];
+  const L = dist(p, q);
+  const mid = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
+  const n = L > 1e-9 ? { x: -(q.y - p.y) / L, y: (q.x - p.x) / L } : { x: 0, y: 0 };
+  const c = { x: mid.x + n.x * L * bow * 2, y: mid.y + n.y * L * bow * 2 };
+  const out: Vec2[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const u = 1 - t;
+    out.push({ x: u * u * p.x + 2 * u * t * c.x + t * t * q.x, y: u * u * p.y + 2 * u * t * c.y + t * t * q.y });
+  }
+  return p === a ? out : out.reverse();
+}
+
+/** Drop the parts of a polyline inside circles around its two ends. */
+function trimEnds(pts: Vec2[], ra: number, rb: number): Vec2[] {
+  const a = pts[0];
+  const b = pts[pts.length - 1];
+  const keep = pts.filter((p) => dist(p, a) >= ra && dist(p, b) >= rb);
+  return keep.length >= 2 ? keep : pts;
+}
+
+export function polylineLength(pts: Vec2[]): number {
+  let s = 0;
+  for (let i = 1; i < pts.length; i++) s += dist(pts[i - 1], pts[i]);
+  return s;
+}
+
+/** Length of a wire along its arc, in inches (0 if an end is missing). */
+export function wireLength(d: PlanData, w: Wire): number {
+  const a = d.objects.find((o) => o.id === w.from);
+  const b = d.objects.find((o) => o.id === w.to);
+  return a && b ? polylineLength(wireCurve(anchorOf(a), anchorOf(b))) : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Circuits and automatic switch types (cached per plan revision)
+
+interface CircuitCache {
+  rev: number;
+  data: PlanData | null;
+  ways: Map<string, 1 | 3 | 4>;
+  loads: Map<string, Set<string>>;
+}
+const cache: CircuitCache = { rev: -1, data: null, ways: new Map(), loads: new Map() };
+
+function circuits(app: App): CircuitCache {
+  const d = app.store.data;
+  if (cache.rev === app.store.revision && cache.data === d) return cache;
+  const wires = wiresOf(d);
+  const used = new Set<string>();
+  for (const w of wires) used.add(w.from).add(w.to);
+  const devices: CircuitDevice[] = [];
+  for (const o of d.objects) {
+    if (!used.has(o.id) && elecMeta(o.catalogId)?.kind !== 'switch') continue;
+    devices.push({ id: o.id, role: deviceRole(o), at: anchorOf(o) });
+  }
+  cache.rev = app.store.revision;
+  cache.data = d;
+  cache.ways = switchWays(devices, wires);
+  cache.loads = controlledLoads(devices, wires);
+  return cache;
+}
+
+/** Loads a switch controls (empty for other devices). */
+export function loadsOf(app: App, switchId: string): Set<string> {
+  return circuits(app).loads.get(switchId) ?? new Set();
+}
+
+/** Switches that control a load. */
+export function switchesOf(app: App, loadId: string): string[] {
+  const out: string[] = [];
+  for (const [s, loads] of circuits(app).loads) if (loads.has(loadId)) out.push(s);
+  return out;
+}
+
+export function waysOf(app: App, switchId: string): 1 | 3 | 4 {
+  return circuits(app).ways.get(switchId) ?? 1;
+}
+
+setWayResolver((o) => {
+  try {
+    const app = getApp();
+    return app.store.object(o.id) ? waysOf(app, o.id) : null;
+  } catch {
+    return null;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Editing helpers
+
+/** Connect two devices (one undo step). Returns false if they already are. */
+export function addWire(app: App, from: string, to: string): boolean {
+  if (from === to) return false;
+  const a = app.store.object(from);
+  const b = app.store.object(to);
+  if (!a || !b || a.levelId !== b.levelId) return false;
+  const exists = wiresOf(app.store.data).some((w) => (w.from === from && w.to === to) || (w.from === to && w.to === from));
+  if (exists) return false;
+  app.store.commit((d) => {
+    d.wires ??= [];
+    d.wires.push({ id: newId('wire'), levelId: a.levelId, from, to });
+  });
+  return true;
+}
+
+/** Wires touching a device. */
+export function wiresAt(d: PlanData, objectId: string): Wire[] {
+  return wiresOf(d).filter((w) => w.from === objectId || w.to === objectId);
+}
+
+/** The connectable device under plan point p on the current level (by its plan symbol). */
+export function deviceAt(app: App, p: Vec2): string | null {
+  const zoom = app.editor.zoom;
+  const prims = app.editor.prims.filter((pr) => {
+    if (pr.ref?.type !== 'object') return false;
+    const o = app.store.object(pr.ref.id);
+    return !!o && connectable(o);
+  });
+  const hit = hitTest(prims, p, 5 / zoom, zoom);
+  if (hit?.ref) return hit.ref.id;
+  let best: string | null = null;
+  let bestD = 14 / zoom;
+  for (const o of app.store.objectsOn(app.levelId)) {
+    if (!connectable(o)) continue;
+    const d = dist(anchorOf(o), p);
+    if (d < bestD) {
+      bestD = d;
+      best = o.id;
+    }
+  }
+  return best;
+}
+
+function deviceName(app: App, id: string): string {
+  const o = app.store.object(id);
+  if (!o) return '—';
+  if (o.label) return o.label;
+  const m = elecMeta(o.catalogId);
+  if (m?.kind === 'switch') return `Switch (${switchText(o)})`;
+  return catalog.get(o.catalogId)?.name ?? 'Object';
+}
+
+// ---------------------------------------------------------------------------
+// Plan drawing
+
+registerDrawer({
+  id: 'electrical-wiring',
+  order: 52,
+  draw(app, d, level, opts) {
+    if (opts.ghost) return;
+    const data = app.store.data;
+    for (const w of wiresOf(data)) {
+      if (w.levelId !== level.id) continue;
+      const a = app.store.object(w.from);
+      const b = app.store.object(w.to);
+      if (!a || !b) continue;
+      const pts = trimEnds(wireCurve(anchorOf(a), anchorOf(b)), symbolRadius(a), symbolRadius(b));
+      d.with({ layer: 'electrical-wiring', ref: { type: 'wire', id: w.id }, pick: 1 }, () => {
+        d.poly(pts, { stroke: { color: WIRE_COLOR, width: 0.9, dash: [5, 3] } });
+      });
+    }
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Entity
+
+registerEntityType({
+  id: 'wire',
+  title: () => 'Electrical Connection',
+  exists: (app, id) => wiresOf(app.store.data).some((w) => w.id === id),
+  levelOf: (app, id) => wiresOf(app.store.data).find((w) => w.id === id)?.levelId,
+  remove(d, id) {
+    if (d.wires) d.wires = d.wires.filter((w) => w.id !== id);
+  },
+  overlay(app, id, d) {
+    const w = wiresOf(app.store.data).find((x) => x.id === id);
+    const a = w && app.store.object(w.from);
+    const b = w && app.store.object(w.to);
+    if (!a || !b) return;
+    const px = 1 / Math.max(app.editor.zoom, 0.05);
+    for (const o of [a, b]) d.circle(anchorOf(o), symbolRadius(o) + 2 * px, { stroke: { color: SELECT_COLOR, width: 1.5 } });
+  },
+});
+
+registerProps({
+  id: 'wire',
+  type: 'wire',
+  order: 0,
+  sections(app, ref) {
+    const w = wiresOf(app.store.data).find((x) => x.id === ref.id);
+    if (!w) return null;
+    const fields: Field[] = [
+      { kind: 'info', label: 'From', value: deviceName(app, w.from) },
+      { kind: 'info', label: 'To', value: deviceName(app, w.to) },
+      { kind: 'info', label: 'Length (plan)', value: formatLength(wireLength(app.store.data, w)) },
+      { kind: 'button', label: 'Delete connection', danger: true, run: () => app.editor.deleteSelection() },
+    ];
+    return { title: 'Electrical Connection', order: 0, fields };
+  },
+});
+
+// ---------------------------------------------------------------------------
+// The Wire tool
+
+const tool = {
+  first: null as string | null,
+  from: null as string | null,
+  hover: null as string | null,
+  mouse: null as Vec2 | null,
+  star: false,
+};
+
+function resetTool(): void {
+  tool.first = null;
+  tool.from = null;
+  tool.hover = null;
+}
+
+/** Start the Wire tool with a chain already begun at a device. */
+export function startWiringFrom(app: App, objectId: string): void {
+  app.setTool('wire');
+  tool.first = objectId;
+  tool.from = objectId;
+  app.editor.requestDraw();
+  app.ui.refreshPanels();
+}
+
+function ring(d: DrawingBuilder, app: App, id: string, color: string): void {
+  const o = app.store.object(id);
+  if (!o) return;
+  d.circle(anchorOf(o), symbolRadius(o) + 2 / Math.max(app.editor.zoom, 0.05), { stroke: { color, width: 2 } });
+}
+
+registerTool({
+  id: 'wire',
+  label: 'Wire',
+  group: 'electrical',
+  menu: 'Electrical',
+  order: 40,
+  cursor: 'crosshair',
+  icon: '<svg viewBox="0 0 16 16"><circle cx="3" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="13" cy="5" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4.6 10.8Q6 3.5 11.2 4.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2 1.4"/></svg>',
+  hint: () =>
+    tool.from
+      ? 'Click each light, fan or outlet the device controls (Shift+click wires from the first device). Click empty space, right-click or Esc to finish.'
+      : 'Click a switch, then the lights, fans and outlets it controls. Two switches on the same lights become 3-way.',
+  activate: () => {
+    if (!tool.from) resetTool();
+  },
+  deactivate: () => resetTool(),
+  pointerMove(app, e) {
+    tool.mouse = e.p;
+    tool.hover = deviceAt(app, e.p);
+  },
+  pointerDown(app, e) {
+    if (e.button !== 0) {
+      resetTool();
+      return;
+    }
+    const hit = deviceAt(app, e.p);
+    if (!hit) {
+      resetTool();
+      return;
+    }
+    if (!tool.from) {
+      tool.first = hit;
+      tool.from = hit;
+      return;
+    }
+    if (hit === tool.from) return;
+    const star = e.shift || tool.star;
+    const src = star ? tool.first ?? tool.from : tool.from;
+    if (!addWire(app, src, hit)) app.ui.toast('Those are already connected.');
+    if (!star) tool.from = hit;
+    app.ui.refreshPanels();
+  },
+  keyDown(app, e) {
+    if (e.key === 'Escape' && tool.from) {
+      resetTool();
+      app.ui.refreshPanels();
+      return true;
+    }
+    return false;
+  },
+  overlay(app, d) {
+    if (tool.hover && tool.hover !== tool.from) ring(d, app, tool.hover, HILITE);
+    if (!tool.from) return;
+    ring(d, app, tool.from, SELECT_COLOR);
+    const from = app.store.object(tool.from);
+    if (!from || !tool.mouse) return;
+    const target = tool.hover ? app.store.object(tool.hover) : undefined;
+    const end = target ? anchorOf(target) : tool.mouse;
+    d.poly(wireCurve(anchorOf(from), end), { stroke: { color: HILITE, width: 1.2, dash: [5, 3] } });
+  },
+  idleProps(app) {
+    const fields: Field[] = [
+      {
+        kind: 'select',
+        label: 'Each click connects from',
+        value: tool.star ? 'star' : 'chain',
+        options: [
+          { value: 'chain', label: 'The previous device (daisy chain)' },
+          { value: 'star', label: 'The first device (home run)' },
+        ],
+        set: (v) => (tool.star = v === 'star'),
+      },
+      { kind: 'info', label: 'Started at', value: tool.from ? deviceName(app, tool.first ?? tool.from) : '— click a switch' },
+    ];
+    if (tool.from) fields.push({ kind: 'button', label: 'Finish (Esc)', run: () => (resetTool(), app.ui.refreshPanels()) });
+    return [{ title: 'Electrical Connection', fields }];
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Dragging a connection from a selected device's diamond handle
+
+export const connectDrag = { active: false, from: null as string | null, to: null as Vec2 | null, target: null as string | null };
+
+registerOverlay({
+  id: 'electrical-connect-drag',
+  order: 60,
+  draw(app, d) {
+    if (!connectDrag.active || !connectDrag.from || !connectDrag.to) return;
+    // A cancelled drag (Esc) never reaches end(): stop drawing it.
+    if (!app.editor.dragging) {
+      connectDrag.active = false;
+      return;
+    }
+    const from = app.store.object(connectDrag.from);
+    if (!from) return;
+    const target = connectDrag.target ? app.store.object(connectDrag.target) : undefined;
+    if (target) ring(d, app, target.id, HILITE);
+    d.poly(wireCurve(anchorOf(from), target ? anchorOf(target) : connectDrag.to), { stroke: { color: HILITE, width: 1.2, dash: [5, 3] } });
+  },
+});
+
+/** Highlight a switch's circuit (its loads and partner switches) while it is selected. */
+export function drawCircuit(app: App, id: string, d: DrawingBuilder): void {
+  const o = app.store.object(id);
+  if (!o) return;
+  const px = 1 / Math.max(app.editor.zoom, 0.05);
+  const role = deviceRole(o);
+  const loads = role === 'switch' ? loadsOf(app, id) : new Set<string>();
+  const switches = role === 'load' ? switchesOf(app, id) : [];
+  for (const lid of loads) {
+    const l = app.store.object(lid);
+    if (l) d.circle(anchorOf(l), symbolRadius(l) + 2.5 * px, { stroke: { color: '#d97706', width: 1.5, dash: [3, 2] } });
+  }
+  for (const sid of switches) {
+    const s = app.store.object(sid);
+    if (s) d.circle(anchorOf(s), symbolRadius(s) + 2.5 * px, { stroke: { color: '#d97706', width: 1.5, dash: [3, 2] } });
+  }
+}
+
