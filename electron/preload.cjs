@@ -9,4 +9,6 @@ contextBridge.exposeInMainWorld('desktop', {
   // Generic, binary-safe file access (exports, imports, textures...).
   saveFile: (opts) => ipcRenderer.invoke('file:save', opts),
   openFile: (opts) => ipcRenderer.invoke('file:open', opts),
+  // DWG <-> DXF via the ODA File Converter: { probe } or { data, from, to, version }.
+  cadConvert: (opts) => ipcRenderer.invoke('cad:convert', opts),
 });
