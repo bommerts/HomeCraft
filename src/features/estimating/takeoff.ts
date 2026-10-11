@@ -7,7 +7,7 @@
 import type { App } from '../../core/app';
 import { add, dist, norm, perp, pointInPolygon, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
 import type { Level, Room, Wall } from '../../core/model';
-import { catalog, floorHoleSources, materialDefs, roomKind, wallKinds, type EntityRef } from '../../core/registry';
+import { catalog, estimators, floorHoleSources, materialDefs, roomKind, wallKinds, type EntityRef } from '../../core/registry';
 import { formatArea, formatLength, isMetric } from '../../core/units';
 import { roomCeilingHeight, roomName } from '../rooms/index';
 import { wallHooks } from '../walls/index';
@@ -33,6 +33,22 @@ export const COUNTED_OBJECT_CATEGORIES: Record<string, string> = {
   Outdoor: 'Outdoor',
   Structure: 'Structure',
 };
+
+/**
+ * Library categories that another feature's estimator already counts when it
+ * is loaded (fixtures: appliances, plumbing fixtures and fireplaces; structure:
+ * columns and soffits). Those objects are left to that estimator so they are
+ * not counted twice.
+ */
+const DEFERRED_OBJECT_CATEGORIES: Record<string, string> = {
+  Appliances: 'fixtures',
+  Plumbing: 'fixtures',
+  Fireplaces: 'fixtures',
+  Structure: 'structure',
+};
+
+/** The core estimator that measures ceiling drywall by ceiling type (sloped, tray, coffered), when loaded. */
+const CEILING_DRYWALL_ESTIMATOR = 'ceilings';
 
 const SQIN_PER_SF = 144;
 
@@ -280,6 +296,8 @@ export function ceilingLines(app: App): TakeoffLine[] {
   const st = settingsOf(plan.estimateSettings);
   const coverage = coverageText(st.paintCoverage, st.paintCoats);
   const out: TakeoffLine[] = [];
+  // The ceilings feature measures ceiling drywall itself (on the slope, tray sides, coffer beams) when it is loaded.
+  const drywallElsewhere = !!estimators.get(CEILING_DRYWALL_ESTIMATOR);
   for (const level of plan.levels) {
     const above = store.levelAbove(level.id);
     // Stairwells in the floor above and rooms above that are open to this level cut the ceiling.
@@ -305,7 +323,7 @@ export function ceilingLines(app: App): TakeoffLine[] {
         });
         continue;
       }
-      out.push({
+      if (!drywallElsewhere) out.push({
         ...base,
         category: 'Drywall',
         item: `${isMetric() ? '12.5 mm' : formatLength(0.5, 'in')} ceiling drywall — hang, tape & finish`,
@@ -357,6 +375,8 @@ export function objectLines(app: App): TakeoffLine[] {
     const top = item.category.split('/')[0].trim();
     const category = COUNTED_OBJECT_CATEGORIES[top];
     if (!category) continue;
+    const owner = DEFERRED_OBJECT_CATEGORIES[top];
+    if (owner && estimators.get(owner)) continue;
     let rooms = roomsByLevel.get(o.levelId);
     if (!rooms) roomsByLevel.set(o.levelId, (rooms = store.rooms(o.levelId)));
     const room = roomAtPoint(rooms, { x: o.x, y: o.y });

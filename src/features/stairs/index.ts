@@ -42,7 +42,7 @@ export { layoutStair } from './layout';
 
 registerLayer({ id: 'stairs', name: 'Stairs, Ramps & Landings', group: 'Architectural', order: 35, has3d: true });
 registerLayer({ id: 'railings', name: 'Railings', group: 'Architectural', order: 34, has3d: true });
-registerToolGroup({ id: 'stairs', label: 'Stairs', order: 30 });
+registerToolGroup({ id: 'stairs', label: 'Stairs', order: 32 });
 
 // ---------------------------------------------------------------------------
 // Data

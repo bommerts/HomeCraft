@@ -8,7 +8,7 @@
 import './schedules.css';
 import type { App } from '../../core/app';
 import { dist, labelPoint, type Vec2 } from '../../core/geometry';
-import { catalog, materialDefs, registerCommand, registerSchedule, roomKind, roomTypes, schedules, type Schedule, type ScheduleColumn } from '../../core/registry';
+import { catalog, materialDefs, registerCommand, registerFeature, registerSchedule, roomKind, roomTypes, schedules, type Schedule, type ScheduleColumn } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { placeSchedule } from '../layout/actions';
 import { roomCeilingHeight, roomName } from '../rooms/index';
@@ -116,8 +116,31 @@ function objectSchedule(id: string, title: string, order: number, cats: string[]
 }
 
 registerSchedule(objectSchedule('furniture-schedule', 'Furniture Schedule', 60, ['Furniture', 'Decor'], 'F'));
-registerSchedule(objectSchedule('appliance-schedule', 'Appliance Schedule', 62, ['Appliances'], 'A'));
-registerSchedule(objectSchedule('fixture-schedule', 'Fixture Schedule', 64, ['Plumbing', 'Mechanical', 'Fireplaces'], 'P'));
+
+/**
+ * Richer schedules other features register for some library categories: the
+ * fixtures feature's 'fixtures' schedule (appliances, plumbing fixtures,
+ * fireplaces) and the plumbing-hvac feature's plumbing and HVAC schedules.
+ * The generic appliance/fixture schedules below leave those categories to
+ * them, and are not registered at all when nothing is left.
+ */
+const RICHER_SCHEDULES: Record<string, string[]> = {
+  Appliances: ['fixtures'],
+  Plumbing: ['fixtures', 'plumbing-fixture-schedule'],
+  Fireplaces: ['fixtures'],
+  Mechanical: ['plumbing-fixture-schedule', 'hvac-schedule'],
+};
+
+function registerGenericObjectSchedules(): void {
+  const uncovered = (cats: string[]): string[] => cats.filter((c) => !(RICHER_SCHEDULES[c] ?? []).some((id) => schedules.get(id)));
+  const appliances = uncovered(['Appliances']);
+  if (appliances.length) registerSchedule(objectSchedule('appliance-schedule', 'Appliance Schedule', 62, appliances, 'A'));
+  const fixtures = uncovered(['Plumbing', 'Mechanical', 'Fireplaces']);
+  if (fixtures.length) registerSchedule(objectSchedule('fixture-schedule', 'Fixture Schedule', 64, fixtures, 'P'));
+}
+
+// Decided in init(), once every feature folder has registered its schedules.
+registerFeature({ id: 'schedules', init: () => registerGenericObjectSchedules() });
 
 // ---------------------------------------------------------------------------
 // Annotate > Schedules…
