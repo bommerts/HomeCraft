@@ -218,7 +218,23 @@ export interface Room {
 
 /** Find enclosed rooms as the bounded faces of the planar wall graph. */
 export function detectRooms(walls: WallLike[]): Room[] {
+  return detectFaces(walls).rooms;
+}
+
+/**
+ * Outer outlines of the wall graph: for each connected group of rooms, the
+ * outside faces of its walls (centerline boundary offset outward by half the
+ * wall thickness), counter-clockwise in x/y algebra (positive area).
+ */
+export function detectOuterBoundaries(walls: WallLike[]): Vec2[][] {
+  return detectFaces(walls).outer;
+}
+
+/** Rooms (bounded faces) and outer outlines (see detectOuterBoundaries) in one pass. */
+export function detectFaces(walls: WallLike[]): { rooms: Room[]; outer: Vec2[][] } {
   const nodes = buildGraph(walls);
+  const thickness = new Map(walls.map((w) => [w.id, w.thickness]));
+  const outer: Vec2[][] = [];
 
   // Prune dangling walls (degree-1 nodes), repeatedly, so spikes don't enter rooms.
   const removed = new Set<WallLike>();
@@ -262,13 +278,19 @@ export function detectRooms(walls: WallLike[]): Room[] {
       }
       if (poly.length < 3) continue;
       const area = polygonArea(poly);
-      if (area <= 1) continue; // outer boundary has negative area
-      const thickness = new Map(walls.map((w) => [w.id, w.thickness]));
-      const inner = insetPolygon(poly, wallIds.map((id) => (thickness.get(id) ?? 0) / 2));
+      const insets = wallIds.map((id) => (thickness.get(id) ?? 0) / 2);
+      if (area < -1) {
+        // The outer boundary of a group of rooms (traced with the outside on
+        // its left): offsetting to the left moves it out to the wall faces.
+        outer.push(insetPolygon(poly, insets).reverse());
+        continue;
+      }
+      if (area <= 1) continue;
+      const inner = insetPolygon(poly, insets);
       rooms.push({ center: poly, inner, area: Math.abs(polygonArea(inner)), wallIds });
     }
   }
-  return rooms;
+  return { rooms, outer };
 }
 
 /** Offset each edge i (poly[i] -> poly[i+1]) to its left by insets[i]; positive-area input. */

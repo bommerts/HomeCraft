@@ -6,4 +6,7 @@ contextBridge.exposeInMainWorld('desktop', {
   savePlan: (text, suggestedPath, saveAs) => ipcRenderer.invoke('plan:save', { text, suggestedPath, saveAs }),
   openPlan: () => ipcRenderer.invoke('plan:open'),
   setTitle: (title) => ipcRenderer.invoke('window:set-title', title),
+  // Generic, binary-safe file access (exports, imports, textures...).
+  saveFile: (opts) => ipcRenderer.invoke('file:save', opts),
+  openFile: (opts) => ipcRenderer.invoke('file:open', opts),
 });

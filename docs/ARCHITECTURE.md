@@ -38,11 +38,23 @@ src/
     build3d.ts         Build3DContext implementation and 3D helpers (world UVs...)
     materials.ts       material + texture-generator resolution and a starter library
     catalog.ts         library objects: entity type, place tool, Library panel, ModelKit
-    ui/                menu bar, toolbar, side panels, dialogs, property fields
+    commands.ts        core File/Edit/View/Help commands, Preferences and Default Settings
+    ui/                shell.ts (Ui + key router), menus.ts, toolbar.ts, panels.ts
+                       (Properties, Layers), fields.ts (property widgets), dialog.ts
   features/
-    index.ts           imports ./*/index.ts automatically (import.meta.glob)
+    index.ts           imports the core-owned features, then ./all-features
+    all-features.ts    imports ./*/index.ts automatically (import.meta.glob)
     <feature>/index.ts one folder per feature; registers everything it adds
+    walls/ openings/ rooms/ levels/   core-owned features (see README)
 ```
+
+**Load order and overriding.** Core modules register first (including the
+core File/Edit/View/Help commands in core/commands.ts), then the core-owned
+features (walls, openings, rooms, levels), then every other feature folder in
+alphabetical order. A later registration with the same id replaces an earlier
+one, so a feature overrides a core default simply by registering the same id
+(a `ceilings` 3D builder, a `file.new` command, the `door` tool...), at
+module load or in `init()`.
 
 ## Rules for feature modules
 
@@ -87,9 +99,18 @@ src/
    panel tabs (`registerSidePanel`), workspace views (`registerWorkspaceView`),
    default-settings and preferences sections. Dialogs via `app.ui.dialog`.
 8. **Everything is undoable and saved in the plan** except user preferences
-   (`app.prefs`) and imported textures (outside undo).
+   (`app.prefs`), and these plan keys, which are saved but kept out of undo:
+   `textures`, `layerSets`, `activeLayerSet`, `layers3d` (change them with
+   `store.mutateWithoutHistory`; undo/redo leave them as they are). Large
+   feature collections (CAD linework, underlays, terrain grids) should do
+   the same with `registerHeavyKey('<key>')`.
 9. **No new runtime dependencies** without a strong reason. Prefer small
    self-written code (DXF/IFC/PDF writers, solar position...) over packages.
+10. **Failures are contained.** Drawers, builders, props, tools, migrations
+   and normalizers that throw are logged and skipped (one toast); a
+   `store.commit` whose edit throws is rolled back and rethrown. Undo/redo
+   are ignored while a drag preview is open, and commands cancel an open
+   drag first.
 
 ## Extension points (core/registry.ts)
 
@@ -103,6 +124,7 @@ src/
 | `registerLayer` | drawing layers (2D and 3D visibility, layer sets) |
 | `registerDrawer` | 2D display-list output for a level |
 | `registerSnapPoints` | extra snap targets |
+| `registerOverlay` | on-screen plan decorations (not printed), e.g. temporary dimensions; may consume Select-tool clicks |
 | `registerBuilder3D` | 3D geometry, lights, walk-through blockers/surfaces |
 | `registerFloorHoles` | holes cut in a level's floor (stairwells) |
 | `registerPick3D` | handle clicks in the 3D view (material painter...) |
@@ -116,6 +138,171 @@ src/
 | `registerDefaultsSection`, `registerPrefsSection` | settings dialogs |
 | `registerSidePanel`, `registerWorkspaceView` | panels and alternative workspaces |
 | `registerMigration`, `registerNormalizer` | data defaults and consistency |
+| `registerHeavyKey` | keep a large plan collection out of undo snapshots |
+
+Notes on some of these:
+
+- **Entity types**: `copy(app, id, selection)` gets the whole selection, so
+  an entity carried by another (a door in a copied wall) returns null rather
+  than being pasted twice. `followers(app, moving)` names unselected entities
+  that move/rotate with a selection (rooms use it so a room's name tag
+  follows its walls).
+- **Wall kinds** (`registerWallKind`): flags `boundsRooms`, `hostsOpenings`,
+  `snapsObjects`, `exterior` (all default true) and `defaults: {thickness,
+  height}` for new walls of the kind. Read them with `wallKindOf(wall)`;
+  never compare kind ids (core's `divider` is just a kind with
+  hostsOpenings/snapsObjects/exterior false and a 2" thickness).
+- **Floor holes** (`registerFloorHoles`) are cut from that level's floor
+  and from the ceiling of the level below; rooms typed `open-below` also
+  cut the ceiling below them.
+- **Workspace views**: `key` is a global shortcut that opens the view;
+  `keyDown(app, e)` sees keys first while the view is showing. Plan editing
+  keys and the Edit commands never reach the hidden plan behind a view.
+
+## Core services features can use
+
+- **Editor (`app.editor`, core/editor2d.ts)**: `buildDisplayList(levelId,
+  {print?, layerSetId?, zoom?})` (drawers run in order; on screen the level
+  below is drawn first as an unselectable faded ghost with `opts.ghost =
+  true`; pass the sheet scale in px per inch as `zoom` for layouts, print and
+  export so zoom-dependent sizes don't follow the screen),
+  `prims` (current screen list), `snap(p, opts)`, `screenToPlan` /
+  `planToScreen`, `zoom`, `mouse`, `selection` / `setSelection` /
+  `onSelectionChange`, `setTool` / `onToolChange`, `requestDraw()`,
+  `invalidate()` (drop the cached display list), `fitToPlan()`,
+  `setLengthEntry(text)` (the typed-length box), `cameraMarker`, and editing
+  operations (`deleteSelection`, `translateSelection`, `rotateSelection`,
+  `copySelection` / `paste` / `duplicate` / `cut`, `selectAll`,
+  `withFollowers(refs)`, `dragging`, `cancelPending()`). Switching to any
+  tool other than Select clears the selection. Snapping onto a wall lands on
+  whole grid units along it; angle-snapped lengths round to the grid.
+  `editor.pressHooks` lets a feature claim a mouse press in the select tool
+  before hit-testing (walls use it to drag unselected wall corners); the
+  drag starts only once the mouse moves, a plain click still selects.
+- **Select tool behaviour**: click selects the top hit (highest `pick`, then
+  last drawn); Shift toggles; drag on a selected/unselected entity moves it
+  (`EntityType.drag` for a single selection, else `translate` with a
+  grid-rounded delta); handles of a single selection win over hits; dragging
+  from empty space or a `pick <= 0` background (rooms) is a marquee
+  (left→right window, right→left crossing). Keys: Delete, Esc, arrows (1",
+  Shift 12"), R / Shift+R, Ctrl+C/V/D/X/A (Edit commands).
+- **3D view (`app.view3d`, core/view3d.ts)**: `scene`, `renderer`, `camera`
+  (active), `orbit`, `sun`, `hemi`, `ground`, `root` (the built house),
+  `frameHooks`, `renderOverride`, `onPick`, `setOrthographic({position,
+  target, height})` / `setPerspective()`, `captureImage(w, h)`,
+  `requestRebuild()`, `ensureBuilt()` (make `root`, `bounds`, `blockers`...
+  current now, even while the 3D pane is hidden: call it before exporting
+  or rendering `scene` elsewhere; `buildScene(app)` in core/build3d.ts
+  builds a private copy), `acceptRevision(rev)` (keep the build after a
+  geometry-free change such as a layer toggle), `applyVisibility()`,
+  `interiorLights`, `showLevelsAbove`, `frameHouse()` (fits the pane's
+  aspect), `updateHighlight()` (selected entities are outlined in 3D).
+  Builders that throw are skipped (console error + one toast); frame hooks,
+  `renderOverride`, `onRebuild` hooks and walk surfaces that throw are logged
+  and the loop keeps running. Registering builders, catalog items, wall
+  kinds, opening styles, room types or floor holes after start-up rebuilds
+  the model. The `ceilings` layer is hidden in the orbit view and shown
+  while walking; the ground is hidden in the orbit view while the current
+  level is below grade. The ground uses `plan.materials['ground']` (default
+  `ground-grass`).
+- **Walk-through**: stands on the highest `WalkSurface` at most 14" above the
+  feet (step up), otherwise falls to the next lower one (or the ground at
+  `gradeOf(settings)` from core/shared.ts, default 0); `Blocker`s block when
+  their [y0, y1] overlaps [feet + 14, feet + 64]; player radius 10". The
+  plan follows the walker's level and shows a camera marker. If the browser
+  refuses pointer lock, walking still works: keys move, left-drag looks.
+- **Build helpers (core/build3d.ts)**: `prismSides(poly, y0, y1,
+  sideMaterial(edgeIndex, outwardNormal), top, bottom, surfaces?)` (a mesh
+  with one material group per material + surface key; `y1` may be a
+  function of the plan point for sloped tops; with `surfaces.sideSurface`
+  etc. it sets `userData.surfaces[group]`), `prismGeometry`,
+  `applyWorldUVs` (applied automatically by `ctx.add` unless the meta or
+  the mesh's own userData has `keepUVs`). `ctx.add` keeps values a mesh
+  already has in userData (e.g. `surface`) unless the meta sets them.
+- **Material painter keys**: resolve a 3D hit's surface with
+  `userData.surfaces?.[hit.face.materialIndex] ?? userData.surface`. Walls
+  key their faces `w12:left` / `w12:right`; doors and windows
+  `o7:trim|frame|glass|leaf|hardware`; library objects `<objectId>:<slot>`;
+  rooms `<roomId>:floor|ceiling`. For an untagged (`auto:`) room, create a
+  tag first with `ensureRoomTag()` inside the commit and use the tag id, or
+  the override is lost when the walls move. Overrides follow walls when
+  they are split (`copyMaterialOverrides`), pasted or copied to a new floor.
+- **Walls (features/walls)**: `addWall` / `addWallPieces` (model.ts) split
+  existing walls where a new wall starts, ends or crosses them, break the
+  new wall where other walls meet it, and never duplicate a stretch that an
+  existing collinear wall covers; exact duplicates are removed by
+  normalization. `wallHooks.topProfile` (raise or clip a wall's top along a
+  profile, e.g. gable walls under roof planes) and `wallHooks.faceMaterial`
+  (default face materials, e.g. siding outside) extend the default builder;
+  `jointDrag`, `lengthDimension`, `wallPieces` are exported.
+- **Openings (features/openings)**: `freeOffset(wall, openings, width,
+  want)` (nearest spot that doesn't overlap other openings; placement,
+  dragging, pasting and resizing all use it), `startPlacingOpening(app,
+  styleId)` (start the Door/Window tool with a style; a non-default style's
+  `defaults` size is used), `openingKit`, `styleOf`.
+- **Plan geometry (`app.store`)**: `rooms(levelId)`, `outlines(levelId)`,
+  `footprints(levelId)` (outer outlines of the building's walls, for roofs,
+  foundations, exterior dimensions), `exteriorWalls(levelId)`.
+- **Materials (core/materials.ts)**: `getMaterial(id)` (cached; unknown ids
+  fall back to `default`), `invalidateMaterials()`, `onMaterialsChanged`.
+  Starter ids: `default`, `paint-white`, `paint-ceiling`, `trim-white`,
+  `window-frame-white`, `door-wood`, `metal-brushed`, `glass-clear`,
+  `floor-oak`, `concrete`, `ground-grass`, `floor-structure`; texture
+  generators `wood-planks` and `noise`.
+- **Library (core/catalog.ts)**: `startPlacing(app, itemId)`,
+  `placement(app, item, p, rotation)` (wall snapping/mounting rules),
+  `boxSymbol`, `drawObjectSymbol`, `itemThumbnail`, `lumensToIntensity`.
+- **UI (`app.ui`)**: dialogs (`dialog`, `confirm`, `prompt`, `toast`),
+  `renderFields` (same widgets as the properties panel, core/ui/fields.ts),
+  `refreshPanels`, `showPanel`, `setHint`, `rebuildChrome` (automatic when
+  commands, tools, tool groups or workspace views are registered after
+  start-up). Menus are built from commands and
+  from tools that set `menu`; top-level order File, Edit, View, Build,
+  Openings, Interior, Electrical, Site, Annotate, 3D, Tools, Help (others
+  go before Help). Command `key` strings like `"Ctrl+Shift+E"`, `"F5"`,
+  `"PageUp"`, and alternatives separated by `/` are bound globally (after the
+  active tool's `keyDown`, which sees keys first).
+- **Files (`app.files`, core/files.ts)**: `save(name, data, filters)` and
+  `open(filters, binary)` use native dialogs in Electron (`file:save` /
+  `file:open` IPC, binary-safe) and download links / file inputs in the
+  browser.
+- **Documents (`app`)**: `loadPlan(data, {path?, name?, confirm?})` replaces
+  the plan as a new document (asks before discarding unsaved work, resets
+  the file path, selection and history, fits the views); templates and
+  importers use it instead of `store.load`. `dirty`, `filePath`. Autosave
+  recovers unsaved work at start-up and keeps it marked unsaved.
+- **Prefs (`app.prefs`, core/prefs.ts)**: localStorage
+  `house-designer:prefs`; setting `units`/`fraction` switches
+  core/units.ts. Feature preferences may use their own keys.
+- Core command ids (registered when core/commands.ts loads, before any
+  feature): `file.new|open|save|saveAs|sample`,
+  `edit.undo|redo|cut|copy|paste|duplicate|delete|selectAll|prefs|defaults`,
+  `view.plan|split|3d|walk|fit|grid|levelsAbove|frame3d`, `help.keys|about`;
+  `levels.addAbove|addBelow|delete|settings|up|down`;
+  `openings.flipHinge|flipSwing`.
+
+## Conventions shared by all features
+
+- **Menus** (top level, in order): File, Edit, View, Build, Openings,
+  Interior, Electrical, Site, Annotate, 3D, Tools, Help. Use submenus
+  (`"Build/Roof"`, `"File/Export"`) rather than new top-level menus.
+- **Toolbar groups** (order): select 0, walls 10, doors 20, windows 25,
+  stairs 30, roof 35, foundation 40, structure 45, cabinets 50,
+  electrical 60, plumbing 65, materials 70, dimensions 80, text 85, cad 87,
+  site 90, cameras 95.
+- **Single-key tool shortcuts**: V select, W wall, I interior wall, D door,
+  N window, O opening, S stairs, B cabinets, E electrical outlet,
+  P material painter, M dimension, T text; R rotates and F flips (core).
+  Other tools have no single-key shortcut.
+- **Library categories** (top level of `CatalogItem.category`): Furniture,
+  Decor, Appliances, Plumbing, Cabinets, Lighting, Electrical, Mechanical,
+  Fireplaces, Structure, Plants, Outdoor, Shapes.
+- **Material ids**: use the canonical ids in docs/MATERIAL-IDS.md so the
+  Materials feature can supply textured versions.
+- **Shared data** owned by one feature and read by others is declared in
+  core/shared.ts (wall types, roof planes, saved cameras, grade).
+- **Room behaviour**: read it with `roomKind(room)` (interior, exterior,
+  garage, porch, attic, open-below), never by comparing type ids.
 
 ## Layers (ids)
 
@@ -129,5 +316,6 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
 - `npm run typecheck` — TypeScript, strict.
 - `npm test` — Vitest unit tests (`*.test.ts` next to the code). Test pure
   logic (geometry, generators, writers, parsers) without a DOM.
-- `npm run dev` — the browser build at http://localhost:5173 with
+- `npm run dev` — the browser build at http://localhost:5173 (any port: `npx vite --port 5181`;
+  set `VITE_CACHE_DIR` to give parallel dev servers separate dependency caches) with
   `window.__app` (the App) for inspection in dev builds.

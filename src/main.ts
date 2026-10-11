@@ -1,409 +1,429 @@
+// Bootstraps the app: creates the store, preferences, files, 2D editor, 3D
+// view and UI shell; imports every feature (src/features/*/index.ts) and
+// calls each feature's init(app); then builds menus, toolbar and panels.
+// Also owns file handling (new/open/save, autosave, window title) and the
+// layout (plan / split / 3D / walk-through / workspace views).
+
 import './style.css';
-import { PlanStore, PlanData, Opening, samplePlan, emptyPlan, wallDir, moveJoint, clampOpening } from './model';
-import { PlanEditor, Tool } from './plan2d';
-import { View3D } from './view3d';
-import { formatLength, parseLength } from './units';
-import { add, scale } from './geometry';
+import { setApp, type App, type LoadPlanOptions } from './core/app';
+// Core commands register at module load, before any feature (so features can override them).
+import { registerCoreCommands } from './core/commands';
+import { PlanEditor } from './core/editor2d';
+import { AppFiles } from './core/files';
+import { emptyPlan, PlanStore, samplePlan, setHookErrorReporter, type Level } from './core/model';
+import { LocalPrefs } from './core/prefs';
+import { commands, entityTypes, features, layers, workspaceViews, type EntityRef } from './core/registry';
+import { Shell } from './core/ui/shell';
+import { View3D } from './core/view3d';
+import './core/materials';
+import './core/catalog';
+import './features';
 
-// ---------------------------------------------------------------- desktop bridge
+const AUTOSAVE_KEY = 'house-designer:autosave';
+/** { path, name, clean } of the autosaved plan: its file, and whether it matched that file when saved. */
+const AUTOSAVE_META_KEY = 'house-designer:autosave-meta';
 
-interface DesktopApi {
-  savePlan(text: string, suggestedPath: string | null, saveAs: boolean): Promise<string | null>;
-  openPlan(): Promise<{ path: string; text: string } | null>;
-  setTitle(title: string): Promise<void>;
+interface AutosaveMeta {
+  path: string | null;
+  name: string | null;
+  clean: boolean;
 }
-const desktop = (window as unknown as { desktop?: DesktopApi }).desktop;
-
-// ---------------------------------------------------------------- setup
+const PLAN_FILTERS = [{ name: 'Open 3D House Designer plan', extensions: ['house'] }];
 
 const $ = <T extends HTMLElement>(sel: string): T => document.querySelector<T>(sel)!;
 
-const store = new PlanStore();
-const workspace = $('#workspace');
-const props = $('#props');
-const editor = new PlanEditor($<HTMLCanvasElement>('#plan-canvas'), store, $('#length-entry'));
-const view = new View3D($('#view-host'), store);
+class AppImpl implements App {
+  readonly store = new PlanStore();
+  readonly prefs = new LocalPrefs();
+  readonly files = new AppFiles();
+  readonly ui: Shell;
+  editor!: PlanEditor;
+  view3d!: View3D;
+  filePath: string | null = null;
+  /** Display name of the plan's file (browser files have a name but no path). */
+  fileName: string | null = null;
+  /** store.revision when the plan last matched its file; -1 = never (e.g. recovered from autosave). */
+  savedRevision = 0;
+  private _levelId = 'L1';
+  private _layout = 'split';
+  private mountedView: string | null = null;
 
-let filePath: string | null = null;
-let savedRevision = 0;
-type Layout = 'plan' | 'split' | '3d' | 'walk';
-let layout: Layout = 'split';
-
-editor.onStatus = (hint, coords) => {
-  $('#status-hint').textContent = hint;
-  $('#status-coords').textContent = coords;
-};
-editor.onSelectionChange = () => renderProps();
-view.onWalkerMove = (p, heading) => {
-  editor.cameraMarker = p ? { p, heading } : null;
-  editor.requestDraw();
-};
-view.onLockChange = (locked) => {
-  $('#walk-hint').hidden = locked || layout !== 'walk';
-};
-
-// ---------------------------------------------------------------- autosave & title
-
-const AUTOSAVE_KEY = 'house-designer:autosave';
-
-function loadInitial(): void {
-  let data: PlanData | null = null;
-  try {
-    const raw = localStorage.getItem(AUTOSAVE_KEY);
-    if (raw) data = JSON.parse(raw);
-  } catch {
-    data = null;
+  constructor() {
+    this.ui = new Shell(this);
   }
-  try {
-    store.load(data ?? samplePlan());
-  } catch {
-    store.load(samplePlan());
-  }
-  savedRevision = store.revision;
-}
 
-let autosaveTimer = 0;
-store.onChange(() => {
-  window.clearTimeout(autosaveTimer);
-  autosaveTimer = window.setTimeout(() => {
+  // ---------------------------------------------------------------- levels
+
+  get levelId(): string {
+    return this._levelId;
+  }
+
+  level(): Level {
+    return this.store.level(this._levelId) ?? this.store.data.levels[0];
+  }
+
+  setLevel(id: string): void {
+    if (!this.store.level(id)) return;
+    if (id !== this._levelId) {
+      this._levelId = id;
+      // Drop selected things that live on other levels.
+      const keep = this.selection.filter((r) => {
+        const lv = entityTypes.get(r.type)?.levelOf?.(this, r.id);
+        return lv === undefined || lv === id;
+      });
+      if (keep.length !== this.selection.length) this.editor.setSelection(keep);
+    }
+    this.editor.requestDraw();
+    this.view3d.applyVisibility();
+    this.ui.refreshPanels();
+  }
+
+  // ---------------------------------------------------------------- selection & tools
+
+  get selection(): EntityRef[] {
+    return this.editor.selection;
+  }
+
+  select(sel: EntityRef | EntityRef[] | null): void {
+    const list = sel === null ? [] : Array.isArray(sel) ? sel : [sel];
+    if (list.length) {
+      const lv = entityTypes.get(list[0].type)?.levelOf?.(this, list[0].id);
+      if (lv && lv !== this._levelId) this.setLevel(lv);
+    }
+    this.editor.setSelection(list);
+  }
+
+  get tool(): string {
+    return this.editor.tool;
+  }
+
+  setTool(id: string): void {
+    if (this._layout !== 'plan' && this._layout !== 'split') this.setLayout('split');
+    this.editor.setTool(id);
+  }
+
+  // ---------------------------------------------------------------- layout
+
+  get layout(): string {
+    return this._layout;
+  }
+
+  setLayout(next: string): void {
+    const builtIn = ['plan', 'split', '3d', 'walk'];
+    const view = workspaceViews.get(next);
+    if (!builtIn.includes(next) && !view) return;
+    const prev = this._layout;
+    if (prev === 'walk' && next !== 'walk') this.view3d.stopWalk();
+    if (this.mountedView && this.mountedView !== next) {
+      try {
+        workspaceViews.get(this.mountedView)?.unmount?.(this);
+      } catch (err) {
+        console.error(err);
+      }
+      this.mountedView = null;
+      $('#custom-pane').replaceChildren();
+    }
+    this._layout = next;
+    const ws = $('#workspace');
+    ws.className = view ? 'view-custom' : `view-${next}`;
+    $('#custom-pane').hidden = !view;
+    if (view && this.mountedView !== next) {
+      this.mountedView = next;
+      try {
+        view.mount(this, $('#custom-pane'));
+      } catch (err) {
+        console.error(err);
+        this.ui.toast(`"${view.label}" failed to open.`, 'error');
+      }
+    }
+    const hint = $('#walk-hint');
+    if (next === 'walk') {
+      if (this.editor.tool !== 'select') this.editor.setTool('select');
+      this.editor.cancelPending();
+      this.view3d.startWalk();
+      hint.hidden = false;
+    } else hint.hidden = true;
+    // Let the layout settle before refitting the plan to its new size.
+    if (prev !== next) requestAnimationFrame(() => requestAnimationFrame(() => this.editor.fitToPlan()));
+    this.ui.refreshPanels();
+  }
+
+  // ---------------------------------------------------------------- layers
+
+  isLayerVisible(layerId: string, layerSetId?: string): boolean {
+    const d = this.store.data;
+    const set = d.layerSets.find((s) => s.id === (layerSetId ?? d.activeLayerSet)) ?? d.layerSets[0];
+    const v = set?.overrides[layerId];
+    if (v !== undefined) return v;
+    return layers.get(layerId)?.visible ?? true;
+  }
+
+  isLayerVisible3d(layerId: string): boolean {
+    const v = this.store.data.layers3d[layerId];
+    if (v !== undefined) return v;
+    const l = layers.get(layerId);
+    return l ? l.visible3d ?? l.visible ?? true : true;
+  }
+
+  // ---------------------------------------------------------------- commands
+
+  runCommand(id: string): void {
+    const c = commands.get(id);
+    if (!c) {
+      console.warn(`Unknown command ${id}`);
+      return;
+    }
+    // A command (undo, delete, open...) during a drag would interleave with
+    // the drag's preview and scramble the undo history: drop the drag first.
+    if (this.store.previewing) this.editor.cancelPending();
     try {
-      localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(store.data));
+      const r = c.run(this);
+      if (r && typeof (r as Promise<void>).catch === 'function') {
+        (r as Promise<void>).catch((err) => {
+          console.error(err);
+          this.ui.toast(`${c.label}: ${err instanceof Error ? err.message : String(err)}`, 'error');
+        });
+      }
+    } catch (err) {
+      console.error(err);
+      this.ui.toast(`${c.label}: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  }
+
+  // ---------------------------------------------------------------- files
+
+  get dirty(): boolean {
+    return this.store.revision !== this.savedRevision;
+  }
+
+  /** The plan's display name without the .house extension. */
+  private displayName(): string {
+    const n = this.fileName ?? (this.filePath ? this.filePath.split(/[\\/]/).pop()! : null);
+    return n ? n.replace(/\.(house|json)$/i, '') : 'Untitled';
+  }
+
+  updateTitle(): void {
+    const title = `${this.displayName()}${this.dirty ? ' •' : ''} — Open 3D House Designer`;
+    if (document.title !== title) {
+      document.title = title;
+      void this.files.desktop?.setTitle(title);
+    }
+  }
+
+  async confirmDiscard(): Promise<boolean> {
+    return !this.dirty || this.ui.confirm('Discard unsaved changes to this plan?', 'Discard changes');
+  }
+
+  async loadPlan(data: unknown, opts: LoadPlanOptions = {}): Promise<boolean> {
+    if (opts.confirm !== false && !(await this.confirmDiscard())) return false;
+    if (this.store.previewing) this.editor.cancelPending();
+    this.store.load(data);
+    this.filePath = opts.path ?? null;
+    this.fileName = opts.name ?? null;
+    this.afterLoad();
+    return true;
+  }
+
+  async newPlan(data: unknown = emptyPlan()): Promise<void> {
+    await this.loadPlan(data);
+  }
+
+  async openPlan(): Promise<void> {
+    if (!(await this.confirmDiscard())) return;
+    let result: { path: string | null; name: string | null; text: string } | null = null;
+    const desktop = this.files.desktop;
+    if (desktop) {
+      const r = await desktop.openPlan();
+      result = r ? { path: r.path, name: null, text: r.text } : null;
+    } else {
+      const f = await this.files.open([...PLAN_FILTERS, { name: 'JSON', extensions: ['json'] }]);
+      result = f?.text !== undefined ? { path: f.path, name: f.name, text: f.text } : null;
+    }
+    if (!result) return;
+    try {
+      await this.loadPlan(JSON.parse(result.text), { path: result.path, name: result.name, confirm: false });
+    } catch (err) {
+      await this.ui.dialog({ title: "Couldn't open that file", body: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    if (result.path) this.prefs.addRecent(result.path);
+  }
+
+  async savePlan(saveAs: boolean): Promise<void> {
+    const text = JSON.stringify(this.store.data, null, 1);
+    const revision = this.store.revision;
+    const desktop = this.files.desktop;
+    if (desktop) {
+      const saved = await desktop.savePlan(text, this.filePath, saveAs);
+      if (!saved) return;
+      this.filePath = saved;
+      this.fileName = null;
+      this.prefs.addRecent(saved);
+    } else {
+      // Browser: a download named after the opened file.
+      const name = `${this.displayName() === 'Untitled' ? 'My House' : this.displayName()}.house`;
+      const saved = await this.files.save(name, text, PLAN_FILTERS);
+      if (!saved) return;
+      this.fileName = name;
+    }
+    this.savedRevision = revision;
+    this.updateTitle();
+    this.flushAutosave();
+    this.ui.toast('Plan saved', 'success');
+  }
+
+  private firstFloorId(): string {
+    const d = this.store.data;
+    return (d.levels.find((l) => l.kind === 'floor') ?? d.levels[0]).id;
+  }
+
+  afterLoad(): void {
+    this.savedRevision = this.store.revision;
+    this.editor.setSelection(null);
+    this.setLevel(this.firstFloorId());
+    this.editor.fitToPlan();
+    this.view3d.frameHouse();
+    this.updateTitle();
+  }
+
+  /**
+   * Start-up: recover the autosaved plan (only while autosave is on), else
+   * the sample. Recovered work that was never saved to a file counts as
+   * unsaved, so New/Open/closing still ask before discarding it.
+   */
+  loadInitial(): void {
+    let data: unknown = null;
+    let meta: AutosaveMeta | null = null;
+    if (this.prefs.get('autosave')) {
+      try {
+        const raw = localStorage.getItem(AUTOSAVE_KEY);
+        if (raw) data = JSON.parse(raw);
+        const m = localStorage.getItem(AUTOSAVE_META_KEY);
+        if (m) meta = JSON.parse(m) as AutosaveMeta;
+      } catch {
+        data = null;
+      }
+    }
+    let recovered = false;
+    try {
+      if (data) {
+        this.store.load(data);
+        recovered = true;
+      }
+    } catch (err) {
+      console.warn('Autosave could not be loaded; starting from the sample.', err);
+    }
+    if (!recovered) {
+      try {
+        this.store.load(samplePlan());
+      } catch (err) {
+        console.error('The sample plan could not be loaded', err);
+        this.store.load(emptyPlan());
+      }
+    }
+    this._levelId = this.firstFloorId();
+    this.filePath = recovered ? meta?.path ?? null : null;
+    this.fileName = recovered ? meta?.name ?? null : null;
+    this.savedRevision = recovered && !meta?.clean ? -1 : this.store.revision;
+  }
+
+  flushAutosave(): void {
+    if (!this.prefs.get('autosave')) return;
+    try {
+      localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(this.store.data));
+      const meta: AutosaveMeta = { path: this.filePath, name: this.fileName, clean: !this.dirty };
+      localStorage.setItem(AUTOSAVE_META_KEY, JSON.stringify(meta));
     } catch {
       // Storage full or unavailable; the explicit Save still works.
     }
-  }, 400);
-  updateTitle();
-  renderProps();
+  }
+
+  /** Forget the autosave (when the user turns autosave off). */
+  clearAutosave(): void {
+    try {
+      localStorage.removeItem(AUTOSAVE_KEY);
+      localStorage.removeItem(AUTOSAVE_META_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+// ---------------------------------------------------------------- start
+
+const app = new AppImpl();
+setApp(app);
+app.editor = new PlanEditor($<HTMLCanvasElement>('#plan-canvas'), app, $('#length-entry'));
+app.view3d = new View3D($('#view-host'), app);
+app.editor.onStatus = (hint, coords) => app.ui.setStatus(hint, coords);
+// A failing feature migration/normalizer is skipped (logged); tell the user once.
+setHookErrorReporter((kind) => app.ui.toast(`A feature's plan ${kind} failed and was skipped — see the console.`, 'error'));
+
+registerCoreCommands({
+  newPlan: () => app.newPlan(),
+  openPlan: () => app.openPlan(),
+  savePlan: (saveAs) => app.savePlan(saveAs),
+  loadSample: () => app.newPlan(samplePlan()),
 });
 
-function updateTitle(): void {
-  const name = filePath ? filePath.split(/[\\/]/).pop()!.replace(/\.house$/i, '') : 'Untitled';
-  const dirty = store.revision !== savedRevision ? ' •' : '';
-  const title = `${name}${dirty} — Open 3D House Designer`;
-  document.title = title;
-  void desktop?.setTitle(title);
-}
-
-// ---------------------------------------------------------------- file actions
-
-async function saveFile(saveAs = false): Promise<void> {
-  const text = JSON.stringify(store.data, null, 1);
-  if (desktop) {
-    const saved = await desktop.savePlan(text, filePath, saveAs);
-    if (!saved) return;
-    filePath = saved;
-  } else {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-    a.download = 'My House.house';
-    a.click();
-    URL.revokeObjectURL(a.href);
-  }
-  savedRevision = store.revision;
-  updateTitle();
-}
-
-async function openFile(): Promise<void> {
-  if (!confirmDiscard()) return;
-  let result: { path: string | null; text: string } | null = null;
-  if (desktop) {
-    result = await desktop.openPlan();
-  } else {
-    result = await new Promise((resolve) => {
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.accept = '.house,application/json';
-      input.onchange = async () => {
-        const f = input.files?.[0];
-        resolve(f ? { path: null, text: await f.text() } : null);
-      };
-      input.click();
-    });
-  }
-  if (!result) return;
+// Feature setup (registrations already ran when ./features was imported).
+for (const f of features.all()) {
   try {
-    store.load(JSON.parse(result.text));
+    f.init?.(app);
   } catch (err) {
-    alert(`Couldn't open that file.\n\n${err instanceof Error ? err.message : String(err)}`);
-    return;
+    console.error(`Feature "${f.id}" failed to start`, err);
+    app.ui.toast(`Feature "${f.id}" failed to start — see the console.`, 'error');
   }
-  filePath = result.path;
-  afterLoad();
 }
 
-function confirmDiscard(): boolean {
-  return store.revision === savedRevision || confirm('Discard unsaved changes to this plan?');
-}
+app.loadInitial();
 
-function newPlan(data: PlanData): void {
-  if (!confirmDiscard()) return;
-  store.load(data);
-  filePath = null;
-  afterLoad();
-}
-
-function afterLoad(): void {
-  savedRevision = store.revision;
-  editor.setSelection(null);
-  editor.fitToPlan();
-  view.frameHouse();
-  updateTitle();
-}
-
-// ---------------------------------------------------------------- layout & tools
-
-function setLayout(next: Layout): void {
-  if (layout === 'walk' && next !== 'walk') view.stopWalk();
-  layout = next;
-  workspace.className = `view-${next}`;
-  document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.view === next);
-  });
-  const walkBtn = $<HTMLButtonElement>('[data-action="walk"]');
-  walkBtn.textContent = next === 'walk' ? 'Exit walk-through' : 'Walk through';
-  walkBtn.classList.toggle('active', next === 'walk');
-  if (next === 'walk') {
-    editor.finishChain();
-    view.startWalk();
-    $('#walk-hint').hidden = false;
-  } else {
-    $('#walk-hint').hidden = true;
-  }
-  // Let the layout settle before refitting the plan to its new size.
-  requestAnimationFrame(() => requestAnimationFrame(() => editor.fitToPlan()));
-}
-
-function setTool(tool: Tool): void {
-  if (layout === '3d' || layout === 'walk') setLayout('split');
-  editor.setTool(tool);
-  document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.tool === tool);
-  });
-  renderProps();
-}
-
-document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) =>
-  b.addEventListener('click', () => setTool(b.dataset.tool as Tool)),
-);
-document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) =>
-  b.addEventListener('click', () => setLayout(b.dataset.view as Layout)),
-);
-
-const actions: Record<string, () => void> = {
-  new: () => newPlan(emptyPlan()),
-  open: () => void openFile(),
-  save: () => void saveFile(),
-  sample: () => newPlan(samplePlan()),
-  undo: () => store.undo(),
-  redo: () => store.redo(),
-  walk: () => setLayout(layout === 'walk' ? 'split' : 'walk'),
+// Walk-through wiring: the plan becomes a mini-map that follows the walker.
+app.view3d.onWalkerMove = (p, heading, levelId) => {
+  app.editor.cameraMarker = p ? { p, heading } : null;
+  if (levelId && levelId !== app.levelId) app.setLevel(levelId);
+  app.editor.requestDraw();
 };
-document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((b) =>
-  b.addEventListener('click', () => {
-    actions[b.dataset.action!]?.();
-    b.blur();
+app.view3d.onLockChange = (locked) => {
+  $('#walk-hint').hidden = locked || app.layout !== 'walk' || app.view3d.lockUnavailable;
+};
+app.view3d.onLockError = () => {
+  $('#walk-hint').hidden = true;
+  app.ui.toast('Mouse capture is not available here: drag to look around, W A S D or the arrow keys to move, Esc to stop.');
+};
+$('#walk-hint').addEventListener('click', () => app.view3d.lockPointer());
+
+let autosaveTimer = 0;
+app.store.onChange(() => {
+  if (!app.store.level(app.levelId)) app.setLevel(app.store.data.levels.find((l) => l.kind === 'floor')?.id ?? app.store.data.levels[0].id);
+  window.clearTimeout(autosaveTimer);
+  autosaveTimer = window.setTimeout(() => app.flushAutosave(), 400);
+  app.updateTitle();
+});
+app.prefs.onChange(() => {
+  // Turning autosave off forgets the autosave, so a later start doesn't bring back stale work.
+  if (!app.prefs.get('autosave')) app.clearAutosave();
+});
+window.addEventListener('beforeunload', (e) => {
+  app.flushAutosave();
+  // Without autosave, unsaved work would be lost: ask first (Electron shows its own prompt, see main.cjs).
+  if (app.dirty && !app.prefs.get('autosave')) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+app.ui.build();
+app.editor.setTool('select');
+app.setLayout('split');
+app.updateTitle();
+// Once the layout has settled, fit the loaded plan and frame it in 3D.
+requestAnimationFrame(() =>
+  requestAnimationFrame(() => {
+    app.editor.fitToPlan();
+    app.view3d.frameHouse();
   }),
 );
-$('#walk-hint').addEventListener('click', () => view.lockPointer());
-
-// ---------------------------------------------------------------- keyboard
-
-function isTyping(e: KeyboardEvent): boolean {
-  const t = e.target as HTMLElement | null;
-  return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
-}
-
-window.addEventListener('keydown', (e) => {
-  if (isTyping(e)) return;
-  if (layout === 'walk') {
-    // Movement keys belong to the walker; Esc (once the mouse is released) leaves.
-    if (e.key === 'Escape') setLayout('split');
-    return;
-  }
-  const ctrl = e.ctrlKey || e.metaKey;
-  if (ctrl) {
-    const k = e.key.toLowerCase();
-    const map: Record<string, () => void> = {
-      z: () => (e.shiftKey ? store.redo() : store.undo()),
-      y: () => store.redo(),
-      s: () => void saveFile(e.shiftKey),
-      o: () => void openFile(),
-      n: () => newPlan(emptyPlan()),
-    };
-    if (map[k]) {
-      e.preventDefault();
-      map[k]();
-    }
-    return;
-  }
-  if (editor.handleKey(e)) {
-    e.preventDefault();
-    return;
-  }
-  const shortcuts: Record<string, () => void> = {
-    v: () => setTool('select'),
-    w: () => setTool('wall'),
-    d: () => setTool('door'),
-    n: () => setTool('window'),
-    '1': () => setLayout('plan'),
-    '2': () => setLayout('split'),
-    '3': () => setLayout('3d'),
-    '4': () => setLayout('walk'),
-  };
-  const fn = shortcuts[e.key.toLowerCase()];
-  if (fn) {
-    e.preventDefault();
-    fn();
-  }
-});
-window.addEventListener('keyup', (e) => {
-  if (!isTyping(e)) editor.handleKey(e);
-});
-window.addEventListener('beforeunload', () => {
-  // Flush the autosave so the latest edit survives closing the window.
-  try {
-    localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(store.data));
-  } catch {
-    // Storage unavailable; nothing more to do.
-  }
-});
-
-// ---------------------------------------------------------------- properties panel
-
-interface Field {
-  label: string;
-  value: number;
-  min?: number;
-  apply: (v: number) => void;
-}
-
-function renderProps(): void {
-  const sel = editor.selection;
-  props.innerHTML = '';
-  const fields: Field[] = [];
-  let title = '';
-  const buttons: { label: string; onClick: () => void; danger?: boolean }[] = [];
-
-  if (sel?.type === 'wall') {
-    const w = store.wall(sel.id);
-    if (!w) return hideProps();
-    title = 'Wall';
-    fields.push(
-      {
-        label: 'Length',
-        value: Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y),
-        min: 1,
-        apply: (v) =>
-          store.commit((d) => {
-            const ww = d.walls.find((x) => x.id === w.id)!;
-            moveJoint(d, ww.b, add(ww.a, scale(wallDir(ww), v)));
-          }),
-      },
-      {
-        label: 'Thickness',
-        value: w.thickness,
-        min: 1,
-        apply: (v) => store.commit((d) => void (d.walls.find((x) => x.id === w.id)!.thickness = v)),
-      },
-      {
-        label: 'Height',
-        value: w.height,
-        min: 12,
-        apply: (v) => store.commit((d) => void (d.walls.find((x) => x.id === w.id)!.height = v)),
-      },
-    );
-    buttons.push({ label: 'Delete wall', danger: true, onClick: () => editor.deleteSelection() });
-  } else if (sel?.type === 'opening') {
-    const o = store.opening(sel.id);
-    if (!o) return hideProps();
-    title = o.kind === 'door' ? 'Door' : 'Window';
-    const edit = (fn: (oo: Opening) => void) =>
-      store.commit((d) => {
-        const oo = d.openings.find((x) => x.id === o.id)!;
-        fn(oo);
-        clampOpening(d.walls.find((x) => x.id === oo.wallId)!, oo);
-      });
-    fields.push(
-      { label: 'Width', value: o.width, min: 6, apply: (v) => edit((oo) => (oo.width = v)) },
-      { label: 'Height', value: o.height, min: 6, apply: (v) => edit((oo) => (oo.height = v)) },
-    );
-    if (o.kind === 'window') {
-      fields.push({ label: 'Sill height', value: o.sill, min: 0, apply: (v) => edit((oo) => (oo.sill = v)) });
-    } else {
-      buttons.push(
-        { label: 'Flip hinge side (F)', onClick: () => editor.flipSelectedDoor(false) },
-        { label: 'Flip swing (Shift+F)', onClick: () => editor.flipSelectedDoor(true) },
-      );
-    }
-    buttons.push({ label: `Delete ${title.toLowerCase()}`, danger: true, onClick: () => editor.deleteSelection() });
-  } else if (editor.tool === 'wall') {
-    title = 'New walls';
-    fields.push(
-      { label: 'Thickness', value: editor.wallThickness, min: 1, apply: (v) => (editor.wallThickness = v) },
-      { label: 'Height', value: editor.wallHeight, min: 12, apply: (v) => (editor.wallHeight = v) },
-    );
-  } else {
-    return hideProps();
-  }
-
-  props.hidden = false;
-  const h = document.createElement('h3');
-  h.textContent = title;
-  props.appendChild(h);
-  for (const f of fields) {
-    const row = document.createElement('label');
-    row.className = 'field';
-    const span = document.createElement('span');
-    span.textContent = f.label;
-    const input = document.createElement('input');
-    input.value = formatLength(f.value);
-    input.spellcheck = false;
-    const commit = (): void => {
-      const v = parseLength(input.value);
-      if (v === null || v < (f.min ?? 0)) {
-        input.value = formatLength(f.value);
-        input.classList.add('invalid');
-        setTimeout(() => input.classList.remove('invalid'), 600);
-        return;
-      }
-      if (Math.abs(v - f.value) > 1e-6) f.apply(v);
-      if (sel === null) renderProps();
-    };
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        commit();
-        input.blur();
-      } else if (e.key === 'Escape') {
-        input.value = formatLength(f.value);
-        input.blur();
-      }
-      e.stopPropagation();
-    });
-    input.addEventListener('change', commit);
-    row.append(span, input);
-    props.appendChild(row);
-  }
-  for (const b of buttons) {
-    const btn = document.createElement('button');
-    btn.textContent = b.label;
-    if (b.danger) btn.className = 'danger';
-    btn.addEventListener('click', b.onClick);
-    props.appendChild(btn);
-  }
-}
-
-function hideProps(): void {
-  props.hidden = true;
-  props.innerHTML = '';
-}
-
-// ---------------------------------------------------------------- go
-
-loadInitial();
-setTool('select');
-setLayout('split');
-updateTitle();
-requestAnimationFrame(() => view.frameHouse());
 
 // Debug handle for inspecting the app from the dev tools.
-if (import.meta.env.DEV) Object.assign(window, { __app: { store, editor, view } });
+if (import.meta.env.DEV) Object.assign(window, { __app: app });

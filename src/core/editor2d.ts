@@ -1,0 +1,1271 @@
+// The 2D plan editor: canvas viewport (zoom/pan), the display list built by
+// registered drawers, tools (from the registry), snapping, selection with
+// handles and marquee, keyboard editing (delete, nudge, rotate, copy/paste)
+// and the walk-through camera marker. All plan content is drawn through the
+// display list; only UI decorations (grid, handles, snap marks) are painted
+// directly.
+
+import type { App } from './app';
+import { DrawingBuilder, primBounds, type EntityRef, type Prim } from './drawing';
+import { add, closestOnSegment, dist, samePoint, sub, v, type Vec2 } from './geometry';
+import { beginFrame, hitTest, HOVER_COLOR, primsInRect, refsCenter, renderPrims, SELECT_COLOR, type Rect } from './render2d';
+import {
+  catalog,
+  drawers,
+  layers,
+  openingStyles,
+  roomTypes,
+  wallKinds,
+  entityTypes,
+  overlays,
+  registerTool,
+  registerToolGroup,
+  snapSources,
+  tools,
+  type DragSession,
+  type Handle,
+  type SnapOptions,
+  type SnapResult,
+  type Tool,
+  type ToolPointer,
+} from './registry';
+import { formatLength } from './units';
+
+const SNAP_PX = 12;
+const HANDLE_PX = 7;
+const DRAG_THRESHOLD_PX = 3;
+
+const COLORS = {
+  bg: '#f7f6f2',
+  gridMinor: '#e8e6df',
+  gridMajor: '#d6d3c9',
+  camera: '#e0552f',
+  marquee: '#2f7de1',
+};
+
+export interface CameraMarker {
+  p: Vec2;
+  heading: number;
+}
+
+/**
+ * Consulted by the select tool when the mouse is pressed, after the selected
+ * entity's handles and before normal hit-testing. Return a function that
+ * starts a drag (called only once the mouse actually moves; a click without
+ * movement selects `hit` as usual), or null to pass.
+ */
+export type PressHook = (app: App, e: ToolPointer, hit: EntityRef | null) => (() => DragSession | null) | null;
+
+interface Clipboard {
+  levelId: string;
+  items: { type: string; data: unknown }[];
+}
+
+type Pending =
+  | { kind: 'handle'; handle: Handle; start: Vec2; startScreen: Vec2; session?: DragSession | null }
+  | { kind: 'hook'; begin: () => DragSession | null; hit: EntityRef | null; start: Vec2; startScreen: Vec2; session?: DragSession | null }
+  | { kind: 'move'; ref: EntityRef; start: Vec2; startScreen: Vec2; wasSelected: boolean; session?: DragSession | null }
+  | { kind: 'marquee'; hit: EntityRef | null; shift: boolean; start: Vec2; startScreen: Vec2; rect?: Rect; crossing?: boolean };
+
+const refKey = (r: EntityRef): string => `${r.type}:${r.id}`;
+const sameRef = (a: EntityRef | null | undefined, b: EntityRef | null | undefined): boolean => !!a && !!b && a.type === b.type && a.id === b.id;
+
+export class PlanEditor {
+  readonly canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  /** Pixels per inch. */
+  zoom = 1.2;
+  /** Plan coordinate at the canvas's top-left corner. */
+  origin: Vec2 = v(-60, -60);
+  /** Last mouse position in plan coordinates. */
+  mouse: Vec2 = v(0, 0);
+  /** Position/heading of the walk-through camera, drawn as a marker when set. */
+  cameraMarker: CameraMarker | null = null;
+  /** See PressHook. The walls feature uses this to drag wall corners. */
+  pressHooks: PressHook[] = [];
+  onStatus: (hint: string, coords: string) => void = () => {};
+
+  private toolId = 'select';
+  private sel: EntityRef[] = [];
+  private hover: EntityRef | null = null;
+  private selectionListeners: (() => void)[] = [];
+  private toolListeners: (() => void)[] = [];
+  private needsDraw = true;
+  private hasFitted = false;
+  private spaceDown = false;
+  private pan: { startScreen: Vec2; startOrigin: Vec2; button: number; moved: boolean } | null = null;
+  private pending: Pending | null = null;
+  private lastSnap: SnapResult | null = null;
+  private clipboard: Clipboard | null = null;
+  private pasteCount = 0;
+  private cache: { key: string; prims: Prim[]; ghosts: Set<Prim> } | null = null;
+  private displayEpoch = 0;
+  private drawerErrors = new Set<string>();
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    private app: App,
+    private lengthEntry: HTMLElement | null,
+  ) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d')!;
+    canvas.tabIndex = 0;
+    app.store.onChange(() => {
+      this.validateSelection();
+      this.requestDraw();
+    });
+    app.prefs.onChange(() => this.invalidate());
+    // Anything that changes how the plan draws, registered after start-up, redraws it.
+    for (const reg of [drawers, layers, wallKinds, openingStyles, roomTypes, catalog]) reg.onChange(() => this.invalidate());
+    new ResizeObserver(() => this.resize()).observe(canvas.parentElement!);
+    canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
+    canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
+    canvas.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    canvas.addEventListener('pointercancel', (e) => this.onPointerUp(e));
+    canvas.addEventListener('dblclick', (e) => this.onDoubleClick(e));
+    canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('pointerleave', () => {
+      if (this.hover) {
+        this.hover = null;
+        this.requestDraw();
+      }
+    });
+    window.addEventListener('keyup', (e) => {
+      if (e.key === ' ') this.spaceDown = false;
+    });
+    window.addEventListener('blur', () => (this.spaceDown = false));
+    const loop = (): void => {
+      if (this.needsDraw) {
+        this.needsDraw = false;
+        try {
+          this.draw();
+        } catch (err) {
+          console.error('Plan draw failed', err);
+        }
+      }
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+    this.resize();
+  }
+
+  // ---------------------------------------------------------------- public API
+
+  requestDraw(): void {
+    this.needsDraw = true;
+  }
+
+  /** Throw away the cached display list (e.g. after a preference or registry change). */
+  invalidate(): void {
+    this.displayEpoch += 1;
+    this.cache = null;
+    this.requestDraw();
+  }
+
+  get tool(): string {
+    return this.toolId;
+  }
+
+  get selection(): EntityRef[] {
+    return this.sel;
+  }
+
+  onSelectionChange(fn: () => void): void {
+    this.selectionListeners.push(fn);
+  }
+
+  onToolChange(fn: () => void): void {
+    this.toolListeners.push(fn);
+  }
+
+  setSelection(sel: EntityRef | EntityRef[] | null): void {
+    const list = sel === null ? [] : Array.isArray(sel) ? sel : [sel];
+    const seen = new Set<string>();
+    const next = list.filter((r) => {
+      const k = refKey(r);
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    const same = next.length === this.sel.length && next.every((r, i) => sameRef(r, this.sel[i]));
+    this.sel = next;
+    if (!same) for (const fn of this.selectionListeners) fn();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  isSelected(ref: EntityRef): boolean {
+    return this.sel.some((r) => sameRef(r, ref));
+  }
+
+  setTool(id: string): void {
+    if (!tools.get(id)) return;
+    const old = tools.get(this.toolId);
+    this.cancelPending();
+    // Drawing tools start with nothing selected, so editing keys (Delete,
+    // Backspace, arrows, R) can't change the selection behind the tool.
+    if (id !== 'select') this.setSelection(null);
+    if (old && this.toolId !== id) {
+      try {
+        old.deactivate?.(this.app);
+      } catch (err) {
+        console.error(err);
+      }
+    }
+    this.toolId = id;
+    this.setLengthEntry(null);
+    const t = tools.get(id)!;
+    try {
+      t.activate?.(this.app);
+    } catch (err) {
+      console.error(err);
+    }
+    this.canvas.style.cursor = t.cursor ?? (id === 'select' ? 'default' : 'crosshair');
+    for (const fn of this.toolListeners) fn();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  screenToPlan(sx: number, sy: number): Vec2 {
+    return v(this.origin.x + sx / this.zoom, this.origin.y + sy / this.zoom);
+  }
+
+  planToScreen(p: Vec2): Vec2 {
+    return v((p.x - this.origin.x) * this.zoom, (p.y - this.origin.y) * this.zoom);
+  }
+
+  /** Show text in the typed-length box (null hides it). */
+  setLengthEntry(text: string | null): void {
+    if (!this.lengthEntry) return;
+    this.lengthEntry.hidden = !text;
+    this.lengthEntry.textContent = text ?? '';
+  }
+
+  /** Zoom and pan so the current level (else the whole plan) is visible. */
+  fitToPlan(): void {
+    const w = this.canvas.clientWidth;
+    const h = this.canvas.clientHeight;
+    if (w === 0 || h === 0) return;
+    const { prims, ghosts } = this.displayList();
+    let b = primBounds(prims.filter((p) => !ghosts.has(p) && p.k !== 'text'));
+    if (!b) {
+      const walls = this.app.store.data.walls;
+      if (walls.length) b = primBounds(walls.map((wl) => ({ k: 'poly', pts: [wl.a, wl.b], layer: 'x' }) as Prim));
+    }
+    if (!b) {
+      // Nothing to fit yet (e.g. the empty plan before the first load): fit
+      // again on the next resize instead of keeping this default view.
+      this.zoom = 1.2;
+      this.origin = v(-60, -60);
+    } else {
+      const pad = 48;
+      this.zoom = Math.min((w - pad * 2) / Math.max(b.maxX - b.minX, 60), (h - pad * 2) / Math.max(b.maxY - b.minY, 60));
+      this.zoom = Math.max(0.05, Math.min(10, this.zoom));
+      this.origin = v((b.minX + b.maxX) / 2 - w / 2 / this.zoom, (b.minY + b.maxY) / 2 - h / 2 / this.zoom);
+      this.hasFitted = true;
+    }
+    this.requestDraw();
+  }
+
+  /**
+   * The display list for a level: registered drawers sorted by order. On
+   * screen the level below is drawn first as a faded, unselectable ghost.
+   * Prims on hidden layers (in the active or given layer set) are dropped.
+   * `zoom` (px per inch the output will be viewed at, e.g. a sheet scale) is
+   * passed to drawers as DrawOptions.zoom; it defaults to the screen zoom.
+   */
+  buildDisplayList(levelId: string, opts: { print?: boolean; layerSetId?: string; zoom?: number } = {}): Prim[] {
+    return this.makeDisplayList(levelId, opts).prims;
+  }
+
+  private makeDisplayList(levelId: string, opts: { print?: boolean; layerSetId?: string; zoom?: number }): { prims: Prim[]; ghosts: Set<Prim> } {
+    const store = this.app.store;
+    const level = store.level(levelId);
+    const ghosts = new Set<Prim>();
+    if (!level) return { prims: [], ghosts };
+    const print = !!opts.print;
+    const zoom = opts.zoom ?? this.zoom;
+    const out: Prim[] = [];
+    const run = (lvl: typeof level, ghost: boolean): Prim[] => {
+      const d = new DrawingBuilder();
+      for (const dr of drawers.sorted()) {
+        try {
+          dr.draw(this.app, d, lvl, { ghost, print, zoom });
+        } catch (err) {
+          if (!this.drawerErrors.has(dr.id)) {
+            this.drawerErrors.add(dr.id);
+            console.error(`Drawer "${dr.id}" failed`, err);
+          }
+        }
+      }
+      return d.prims;
+    };
+    if (!print) {
+      const below = store.levelBelow(levelId);
+      if (below) {
+        for (const p of run(below, true)) {
+          delete p.ref;
+          delete p.pick;
+          ghosts.add(p);
+          out.push(p);
+        }
+      }
+    }
+    out.push(...run(level, false));
+    const visible = out.filter((p) => this.app.isLayerVisible(p.layer, opts.layerSetId));
+    return { prims: visible, ghosts };
+  }
+
+  /** The cached screen display list for the current level. */
+  private displayList(): { prims: Prim[]; ghosts: Set<Prim> } {
+    const key = `${this.app.store.revision}|${this.app.levelId}|${Math.round(Math.log2(this.zoom) * 4)}|${this.displayEpoch}`;
+    if (this.cache?.key !== key) {
+      const r = this.makeDisplayList(this.app.levelId, {});
+      this.cache = { key, ...r };
+    }
+    return this.cache;
+  }
+
+  /** Current screen prims (for hit-testing by features). */
+  get prims(): Prim[] {
+    return this.displayList().prims;
+  }
+
+  // ---------------------------------------------------------------- snapping
+
+  /**
+   * Snap priority: wall joints, registered snap points, then (relative to
+   * `from`) 15° angles with whole-inch lengths (also onto walls), then
+   * points on walls, else the grid.
+   */
+  snap(p: Vec2, opts: SnapOptions = {}): SnapResult {
+    const tol = SNAP_PX / this.zoom;
+    const levelId = this.app.levelId;
+    const ignore = opts.ignore ?? [];
+    const ignored = (q: Vec2): boolean => ignore.some((i) => samePoint(i, q));
+    const walls = this.app.store.wallsOn(levelId);
+    if (opts.joints !== false) {
+      let best: SnapResult | null = null;
+      let bestD = tol;
+      for (const w of walls) {
+        for (const q of [w.a, w.b]) {
+          const d = dist(p, q);
+          if (d < bestD && !ignored(q)) {
+            best = { point: { ...q }, kind: 'joint', wallId: w.id };
+            bestD = d;
+          }
+        }
+      }
+      if (best) return best;
+    }
+    if (opts.points !== false) {
+      let best: Vec2 | null = null;
+      let bestD = tol;
+      for (const s of snapSources.all()) {
+        let pts: Vec2[] = [];
+        try {
+          pts = s.points(this.app, levelId);
+        } catch (err) {
+          console.error(err);
+        }
+        for (const q of pts) {
+          const d = dist(p, q);
+          if (d < bestD && !ignored(q)) {
+            best = q;
+            bestD = d;
+          }
+        }
+      }
+      if (best) return { point: { ...best }, kind: 'point' };
+    }
+    const g = opts.grid ?? (Number(this.app.prefs.get('grid')) || 1);
+    const wallSnap = (q: Vec2): SnapResult | null => {
+      if (opts.walls === false) return null;
+      let best: SnapResult | null = null;
+      let bestD = tol;
+      for (const w of walls) {
+        if (ignored(w.a) || ignored(w.b)) continue;
+        const c = closestOnSegment(q, w.a, w.b);
+        if (c.d < bestD && c.t > 0 && c.t < 1) {
+          // Land on whole grid units along the wall (measured from its end a).
+          const L = dist(w.a, w.b);
+          const s = Math.max(0, Math.min(L, Math.round((c.t * L) / g) * g));
+          const t = L > 0 ? s / L : 0;
+          const pt = { x: w.a.x + (w.b.x - w.a.x) * t, y: w.a.y + (w.b.y - w.a.y) * t };
+          const r = (n: number): number => (Math.abs(n - Math.round(n)) < 1e-6 ? Math.round(n) : Math.round(n * 1000) / 1000);
+          best = { point: { x: r(pt.x), y: r(pt.y) }, kind: 'wall', wallId: w.id };
+          bestD = c.d;
+        }
+      }
+      return best;
+    };
+    if (opts.from && !opts.free) {
+      const from = opts.from;
+      const delta = sub(p, from);
+      const L = Math.round(dist(p, from) / g) * g;
+      const step = Math.PI / 12;
+      const ang = Math.round(Math.atan2(delta.y, delta.x) / step) * step;
+      const q = v(from.x + Math.cos(ang) * L, from.y + Math.sin(ang) * L);
+      q.x = Math.abs(q.x - Math.round(q.x)) < 1e-6 ? Math.round(q.x) : q.x;
+      q.y = Math.abs(q.y - Math.round(q.y)) < 1e-6 ? Math.round(q.y) : q.y;
+      return wallSnap(q) ?? { point: q, kind: 'angle' };
+    }
+    const onWall = wallSnap(p);
+    if (onWall) return onWall;
+    const r = (n: number): number => Math.round((Math.round(n / g) * g) * 1e6) / 1e6;
+    return { point: v(r(p.x), r(p.y)), kind: 'grid' };
+  }
+
+  /** Mouse position in canvas CSS pixels. */
+  private local(e: MouseEvent): Vec2 {
+    const r = this.canvas.getBoundingClientRect();
+    return v(e.clientX - r.left, e.clientY - r.top);
+  }
+
+  private pointer(e: PointerEvent | MouseEvent, button = e.button): ToolPointer {
+    const screen = this.local(e);
+    const p = this.screenToPlan(screen.x, screen.y);
+    return {
+      p,
+      screen,
+      button,
+      shift: e.shiftKey,
+      ctrl: e.ctrlKey || e.metaKey,
+      alt: e.altKey,
+      snap: (opts?: SnapOptions) => {
+        const r = this.snap(p, opts);
+        this.lastSnap = r;
+        return r;
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------- input
+
+  private currentTool(): Tool | undefined {
+    return tools.get(this.toolId);
+  }
+
+  private onPointerDown(e: PointerEvent): void {
+    try {
+      this.canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic events have no capturable pointer.
+    }
+    this.canvas.focus({ preventScroll: true });
+    const sp = this.local(e);
+    this.mouse = this.screenToPlan(sp.x, sp.y);
+    if (e.button === 1 || e.button === 2 || (e.button === 0 && this.spaceDown)) {
+      this.pan = { startScreen: sp, startOrigin: { ...this.origin }, button: e.button, moved: false };
+      return;
+    }
+    if (e.button !== 0) return;
+    this.lastSnap = null;
+    const t = this.currentTool();
+    try {
+      t?.pointerDown?.(this.app, this.pointer(e));
+    } catch (err) {
+      console.error(err);
+    }
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  private onPointerMove(e: PointerEvent): void {
+    const sp = this.local(e);
+    this.mouse = this.screenToPlan(sp.x, sp.y);
+    const pan = this.pan;
+    if (pan) {
+      const dx = sp.x - pan.startScreen.x;
+      const dy = sp.y - pan.startScreen.y;
+      if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) pan.moved = true;
+      if (pan.moved) {
+        this.canvas.style.cursor = 'grabbing';
+        this.origin = v(pan.startOrigin.x - dx / this.zoom, pan.startOrigin.y - dy / this.zoom);
+        this.requestDraw();
+      }
+      return;
+    }
+    this.lastSnap = null;
+    try {
+      this.currentTool()?.pointerMove?.(this.app, this.pointer(e));
+    } catch (err) {
+      console.error(err);
+    }
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  private onPointerUp(e: PointerEvent): void {
+    try {
+      if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const pan = this.pan;
+    if (pan) {
+      this.pan = null;
+      const t = this.currentTool();
+      this.canvas.style.cursor = t?.cursor ?? (this.toolId === 'select' ? 'default' : 'crosshair');
+      // A right click without dragging goes to the tool (e.g. finishes a wall chain).
+      if (!pan.moved && pan.button === 2) {
+        try {
+          t?.pointerDown?.(this.app, this.pointer(e, 2));
+          t?.pointerUp?.(this.app, this.pointer(e, 2));
+        } catch (err) {
+          console.error(err);
+        }
+        this.requestDraw();
+      }
+      return;
+    }
+    if (e.button !== 0) return;
+    try {
+      this.currentTool()?.pointerUp?.(this.app, this.pointer(e));
+    } catch (err) {
+      console.error(err);
+    }
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  private onDoubleClick(e: MouseEvent): void {
+    try {
+      this.currentTool()?.doubleClick?.(this.app, this.pointer(e, 0));
+    } catch (err) {
+      console.error(err);
+    }
+    this.requestDraw();
+  }
+
+  private onWheel(e: WheelEvent): void {
+    e.preventDefault();
+    const sp = this.local(e);
+    const before = this.screenToPlan(sp.x, sp.y);
+    const factor = Math.exp(-e.deltaY * 0.0015);
+    this.zoom = Math.max(0.05, Math.min(12, this.zoom * factor));
+    this.origin = v(before.x - sp.x / this.zoom, before.y - sp.y / this.zoom);
+    this.requestDraw();
+  }
+
+  /**
+   * Keyboard handling for the plan (the UI shell calls this for keys that
+   * are not typed into inputs). Returns true if handled.
+   */
+  handleKey(e: KeyboardEvent): boolean {
+    if (e.key === ' ') {
+      this.spaceDown = true;
+      return false;
+    }
+    const t = this.currentTool();
+    if (t?.keyDown) {
+      try {
+        if (t.keyDown(this.app, e)) {
+          this.requestDraw();
+          return true;
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    }
+    return false;
+  }
+
+  /** Editing keys that apply after tools and command shortcuts had their chance. */
+  handleEditKey(e: KeyboardEvent): boolean {
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl || e.altKey) return false;
+    // While a drag is in progress only Esc (cancel) applies; other edits would
+    // interleave with the drag's preview and scramble the undo history.
+    if (this.dragging && e.key !== 'Escape') return ['Delete', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'r', 'R'].includes(e.key);
+    switch (e.key) {
+      case 'Escape':
+        if (this.cancelPending()) return true;
+        if (this.sel.length) {
+          this.setSelection(null);
+          return true;
+        }
+        if (this.toolId !== 'select') {
+          this.app.setTool('select');
+          return true;
+        }
+        return false;
+      case 'Delete':
+      case 'Backspace':
+        if (!this.sel.length) return false;
+        this.deleteSelection();
+        return true;
+      case 'ArrowLeft':
+      case 'ArrowRight':
+      case 'ArrowUp':
+      case 'ArrowDown': {
+        if (!this.sel.length) return false;
+        const s = e.shiftKey ? 12 : 1;
+        const d = { ArrowLeft: v(-s, 0), ArrowRight: v(s, 0), ArrowUp: v(0, -s), ArrowDown: v(0, s) }[e.key];
+        this.translateSelection(d);
+        return true;
+      }
+      case 'r':
+      case 'R':
+        if (!this.sel.length) return false;
+        return this.rotateSelection(e.shiftKey ? -Math.PI / 2 : Math.PI / 2);
+    }
+    return false;
+  }
+
+  /** True while a select-tool drag (move, handle, corner) holds a store preview. */
+  get dragging(): boolean {
+    const p = this.pending;
+    return !!p && 'session' in p && !!p.session;
+  }
+
+  /** Cancel an in-progress drag/marquee. Returns true if there was one. */
+  cancelPending(): boolean {
+    const p = this.pending;
+    if (!p) return false;
+    this.pending = null;
+    if ('session' in p && p.session) this.app.store.cancelPreview();
+    this.requestDraw();
+    return true;
+  }
+
+  // ---------------------------------------------------------------- editing operations
+
+  deleteSelection(): void {
+    const sel = [...this.sel];
+    if (!sel.length) return;
+    this.app.store.commit((d) => {
+      for (const r of sel) entityTypes.get(r.type)?.remove?.(d, r.id);
+    });
+    this.setSelection(null);
+  }
+
+  /** The refs plus everything that follows them (EntityType.followers, e.g. room tags of moved walls). */
+  withFollowers(refs: EntityRef[]): EntityRef[] {
+    const out = [...refs];
+    const keys = new Set(refs.map(refKey));
+    for (const t of entityTypes.all()) {
+      if (!t.followers) continue;
+      let extra: EntityRef[] = [];
+      try {
+        extra = t.followers(this.app, refs);
+      } catch (err) {
+        console.error(err);
+      }
+      for (const r of extra) {
+        const k = refKey(r);
+        if (keys.has(k)) continue;
+        keys.add(k);
+        out.push(r);
+      }
+    }
+    return out;
+  }
+
+  translateSelection(delta: Vec2): void {
+    const sel = this.withFollowers([...this.sel]);
+    this.app.store.commit((d) => {
+      for (const r of sel) entityTypes.get(r.type)?.translate?.(d, r.id, delta, sel);
+    });
+  }
+
+  /** Rotate the selection about its center (radians, clockwise on screen). */
+  rotateSelection(angle: number): boolean {
+    const own = this.sel.filter((r) => entityTypes.get(r.type)?.rotate);
+    if (!own.length) return false;
+    const c = refsCenter(this.prims, own);
+    if (!c) return false;
+    const sel = this.withFollowers(own).filter((r) => entityTypes.get(r.type)?.rotate);
+    this.app.store.commit((d) => {
+      for (const r of sel) entityTypes.get(r.type)!.rotate!(d, r.id, angle, c);
+    });
+    return true;
+  }
+
+  copySelection(): boolean {
+    const items: Clipboard['items'] = [];
+    const selection = [...this.sel];
+    for (const r of selection) {
+      const t = entityTypes.get(r.type);
+      if (!t?.copy || !t.paste) continue;
+      const data = t.copy(this.app, r.id, selection);
+      if (data !== undefined && data !== null) items.push({ type: r.type, data: JSON.parse(JSON.stringify(data)) });
+    }
+    if (!items.length) return false;
+    this.clipboard = { levelId: this.app.levelId, items };
+    this.pasteCount = 0;
+    return true;
+  }
+
+  get canPaste(): boolean {
+    return !!this.clipboard?.items.length;
+  }
+
+  paste(): void {
+    const clip = this.clipboard;
+    if (!clip) return;
+    this.pasteCount += 1;
+    const sameLevel = clip.levelId === this.app.levelId;
+    const off = sameLevel ? 24 * this.pasteCount : 0;
+    const delta = v(off, off);
+    const created: EntityRef[] = [];
+    this.app.store.commit((d) => {
+      for (const it of clip.items) {
+        const t = entityTypes.get(it.type);
+        const id = t?.paste?.(d, JSON.parse(JSON.stringify(it.data)), this.app.levelId, delta);
+        if (id) created.push({ type: it.type, id });
+      }
+    });
+    this.setSelection(created.filter((r) => entityTypes.get(r.type)?.exists(this.app, r.id)));
+  }
+
+  duplicate(): void {
+    const saved = this.clipboard;
+    const savedCount = this.pasteCount;
+    if (this.copySelection()) this.paste();
+    if (saved) {
+      this.clipboard = saved;
+      this.pasteCount = savedCount;
+    }
+  }
+
+  cut(): void {
+    if (this.copySelection()) {
+      this.deleteSelection();
+      this.pasteCount = -1; // paste back in place first
+    }
+  }
+
+  /** Select everything selectable on the current level (rooms excluded). */
+  selectAll(): void {
+    const seen = new Set<string>();
+    const out: EntityRef[] = [];
+    for (const p of this.prims) {
+      if (!p.ref || (p.pick ?? 0) <= 0) continue;
+      const k = refKey(p.ref);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(p.ref);
+    }
+    this.setSelection(out);
+  }
+
+  private validateSelection(): void {
+    const ok = this.sel.filter((r) => {
+      const t = entityTypes.get(r.type);
+      try {
+        return !!t && t.exists(this.app, r.id);
+      } catch {
+        return false;
+      }
+    });
+    if (ok.length !== this.sel.length) this.setSelection(ok);
+    if (this.hover && !entityTypes.get(this.hover.type)?.exists(this.app, this.hover.id)) this.hover = null;
+  }
+
+  // ---------------------------------------------------------------- the select tool
+
+  private hitAt(p: Vec2): Prim | null {
+    return hitTest(this.prims, p, 4 / this.zoom, this.zoom);
+  }
+
+  private handles(): Handle[] {
+    if (this.sel.length !== 1) return [];
+    const r = this.sel[0];
+    try {
+      return entityTypes.get(r.type)?.handles?.(this.app, r.id) ?? [];
+    } catch (err) {
+      console.error(err);
+      return [];
+    }
+  }
+
+  private handleAt(screen: Vec2): Handle | null {
+    let best: Handle | null = null;
+    let bestD = HANDLE_PX + 2;
+    for (const h of this.handles()) {
+      const s = this.planToScreen(h.p);
+      const d = Math.hypot(s.x - screen.x, s.y - screen.y);
+      if (d <= bestD) {
+        best = h;
+        bestD = d;
+      }
+    }
+    return best;
+  }
+
+  /** @internal select tool */
+  selectDown(e: ToolPointer): void {
+    for (const o of overlays.sorted()) {
+      try {
+        if (o.click?.(this.app, e)) {
+          this.requestDraw();
+          return;
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    }
+    const handle = this.handleAt(e.screen);
+    if (handle) {
+      this.pending = { kind: 'handle', handle, start: e.p, startScreen: e.screen };
+      return;
+    }
+    const hit = this.hitAt(e.p);
+    const hitRef = hit?.ref ?? null;
+    if (!e.shift) {
+      for (const hook of this.pressHooks) {
+        let begin: (() => DragSession | null) | null = null;
+        try {
+          begin = hook(this.app, e, hitRef);
+        } catch (err) {
+          console.error(err);
+        }
+        if (begin) {
+          this.pending = { kind: 'hook', begin, hit: hitRef, start: e.p, startScreen: e.screen };
+          return;
+        }
+      }
+    }
+    if (hit && hitRef && (hit.pick ?? 0) > 0) {
+      if (e.shift) {
+        this.setSelection(this.isSelected(hitRef) ? this.sel.filter((r) => !sameRef(r, hitRef)) : [...this.sel, hitRef]);
+        return;
+      }
+      const wasSelected = this.isSelected(hitRef);
+      if (!wasSelected) this.setSelection(hitRef);
+      this.pending = { kind: 'move', ref: hitRef, start: e.p, startScreen: e.screen, wasSelected };
+      return;
+    }
+    this.pending = { kind: 'marquee', hit: hitRef, shift: e.shift, start: e.p, startScreen: e.screen };
+  }
+
+  /** @internal select tool */
+  selectMove(e: ToolPointer): void {
+    const pend = this.pending;
+    if (!pend) {
+      const h = this.handleAt(e.screen);
+      const hit = h ? null : this.hitAt(e.p);
+      const ref = hit && (hit.pick ?? 0) > 0 ? hit.ref ?? null : null;
+      if (!sameRef(ref, this.hover) || (!ref && this.hover)) {
+        this.hover = ref;
+        this.requestDraw();
+      }
+      this.canvas.style.cursor = h ? h.cursor ?? 'pointer' : ref ? 'move' : 'default';
+      return;
+    }
+    const moved = Math.hypot(e.screen.x - pend.startScreen.x, e.screen.y - pend.startScreen.y) > DRAG_THRESHOLD_PX;
+    if (pend.kind === 'marquee') {
+      if (!moved && !pend.rect) return;
+      pend.rect = {
+        minX: Math.min(pend.start.x, e.p.x),
+        minY: Math.min(pend.start.y, e.p.y),
+        maxX: Math.max(pend.start.x, e.p.x),
+        maxY: Math.max(pend.start.y, e.p.y),
+      };
+      pend.crossing = e.p.x < pend.start.x;
+      return;
+    }
+    const store = this.app.store;
+    if (pend.session === undefined) {
+      if (!moved) return;
+      store.beginPreview();
+      let session: DragSession | null = null;
+      try {
+        if (pend.kind === 'handle') session = pend.handle.drag(this.app, pend.start);
+        else if (pend.kind === 'hook') session = pend.begin();
+        else session = this.moveSession(pend.ref, pend.start);
+      } catch (err) {
+        console.error(err);
+      }
+      pend.session = session;
+      if (!pend.session) {
+        store.cancelPreview();
+        this.pending = null;
+        return;
+      }
+      this.hover = null;
+      store.preview(() => {});
+    }
+    const s = pend.session;
+    if (s) store.preview(() => s.move(e.p, e));
+  }
+
+  /** @internal select tool */
+  selectUp(_e: ToolPointer): void {
+    const pend = this.pending;
+    this.pending = null;
+    if (!pend) return;
+    const store = this.app.store;
+    if ((pend.kind === 'handle' || pend.kind === 'hook' || pend.kind === 'move') && pend.session) {
+      const s = pend.session;
+      if (s.end) store.preview(() => s.end!());
+      store.endPreview();
+      return;
+    }
+    if (pend.kind === 'hook') {
+      // A click without dragging: select what was under the mouse.
+      this.setSelection(pend.hit);
+      return;
+    }
+    if (pend.kind === 'move') {
+      if (pend.wasSelected && this.sel.length > 1) this.setSelection(pend.ref);
+      return;
+    }
+    if (pend.kind === 'marquee') {
+      if (pend.rect) {
+        const mode = pend.crossing ? 'crossing' : 'window';
+        let refs = primsInRect(this.prims, pend.rect, mode, this.zoom);
+        // Rooms (pick <= 0) are backgrounds: only take them when fully enclosed.
+        if (mode === 'crossing') {
+          const inside = new Set(primsInRect(this.prims, pend.rect, 'window', this.zoom).map(refKey));
+          const bg = new Set(this.prims.filter((p) => p.ref && (p.pick ?? 0) <= 0).map((p) => refKey(p.ref!)));
+          refs = refs.filter((r) => !bg.has(refKey(r)) || inside.has(refKey(r)));
+        }
+        this.setSelection(pend.shift ? [...this.sel, ...refs] : refs);
+      } else if (pend.hit) {
+        const hit = pend.hit;
+        if (pend.shift) this.setSelection(this.isSelected(hit) ? this.sel.filter((r) => !sameRef(r, hit)) : [...this.sel, hit]);
+        else this.setSelection(hit);
+      } else if (!pend.shift) this.setSelection(null);
+    }
+  }
+
+  /** @internal select tool */
+  selectDoubleClick(e: ToolPointer): void {
+    const hit = this.hitAt(e.p);
+    if (!hit?.ref) return;
+    const t = entityTypes.get(hit.ref.type);
+    if (!this.isSelected(hit.ref)) this.setSelection(hit.ref);
+    if (t?.open) t.open(this.app, hit.ref.id);
+    else this.app.ui.showPanel('properties');
+  }
+
+  private moveSession(ref: EntityRef, start: Vec2): DragSession | null {
+    if (this.sel.length === 1) {
+      const t = entityTypes.get(ref.type);
+      if (t?.drag) {
+        const s = t.drag(this.app, ref.id, start);
+        if (s) return s;
+      }
+    }
+    const sel = this.withFollowers(this.sel).filter((r) => entityTypes.get(r.type)?.translate);
+    if (!sel.length) return null;
+    let applied = v(0, 0);
+    const grid = Number(this.app.prefs.get('grid')) || 1;
+    return {
+      move: (p) => {
+        const raw = sub(p, start);
+        const delta = v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
+        const step = sub(delta, applied);
+        if (step.x === 0 && step.y === 0) return;
+        const d = this.app.store.data;
+        for (const r of sel) entityTypes.get(r.type)!.translate!(d, r.id, step, sel);
+        applied = delta;
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------- status
+
+  updateStatus(): void {
+    const t = this.currentTool();
+    let hint = '';
+    try {
+      hint = t?.hint?.(this.app) ?? t?.label ?? '';
+    } catch {
+      hint = t?.label ?? '';
+    }
+    const coords = `X ${formatLength(this.mouse.x)}  Y ${formatLength(this.mouse.y)}`;
+    this.onStatus(`${hint}  ·  Wheel = zoom, right-drag = pan`, coords);
+  }
+
+  // ---------------------------------------------------------------- drawing
+
+  private resize(): void {
+    const parent = this.canvas.parentElement!;
+    const dpr = window.devicePixelRatio || 1;
+    const w = parent.clientWidth;
+    const h = parent.clientHeight;
+    this.canvas.width = Math.max(1, Math.round(w * dpr));
+    this.canvas.height = Math.max(1, Math.round(h * dpr));
+    this.canvas.style.width = `${w}px`;
+    this.canvas.style.height = `${h}px`;
+    if (!this.hasFitted && w > 0 && h > 0) this.fitToPlan();
+    this.requestDraw();
+  }
+
+  private viewport(): { zoom: number; origin: Vec2 } {
+    return { zoom: this.zoom, origin: this.origin };
+  }
+
+  private draw(): void {
+    const ctx = this.ctx;
+    const dpr = window.devicePixelRatio || 1;
+    const W = this.canvas.width / dpr;
+    const H = this.canvas.height / dpr;
+    beginFrame(ctx, dpr);
+    ctx.fillStyle = COLORS.bg;
+    ctx.fillRect(0, 0, W, H);
+    if (this.app.prefs.get('showGrid')) this.drawGrid(W, H);
+
+    const vp = this.viewport();
+    const { prims, ghosts } = this.displayList();
+    renderPrims(ctx, prims, vp, { faded: (p) => ghosts.has(p), onImageLoad: () => this.requestDraw() });
+
+    const selKeys = new Set(this.sel.map(refKey));
+    if (this.hover && !selKeys.has(refKey(this.hover))) {
+      const hk = refKey(this.hover);
+      renderPrims(
+        ctx,
+        prims.filter((p) => p.ref && refKey(p.ref) === hk),
+        vp,
+        { highlight: HOVER_COLOR },
+      );
+    }
+    if (selKeys.size) {
+      renderPrims(
+        ctx,
+        prims.filter((p) => p.ref && selKeys.has(refKey(p.ref))),
+        vp,
+        { highlight: SELECT_COLOR },
+      );
+    }
+
+    // Decorations from the selected entity and the active tool (not layer-filtered).
+    // Several selected items get one overall size instead of a pile of dimensions.
+    const deco = new DrawingBuilder('overlay');
+    if (this.sel.length === 1) {
+      const r = this.sel[0];
+      try {
+        entityTypes.get(r.type)?.overlay?.(this.app, r.id, deco);
+      } catch (err) {
+        console.error(err);
+      }
+    } else if (this.sel.length > 1) {
+      this.selectionBoundsOverlay(deco, prims, selKeys);
+    }
+    for (const o of overlays.sorted()) {
+      try {
+        o.draw(this.app, deco);
+      } catch (err) {
+        console.error(err);
+      }
+    }
+    try {
+      this.currentTool()?.overlay?.(this.app, deco);
+    } catch (err) {
+      console.error(err);
+    }
+    renderPrims(ctx, deco.prims, vp, { onImageLoad: () => this.requestDraw() });
+
+    const pend = this.pending;
+    if (pend?.kind === 'marquee' && pend.rect) this.drawMarquee(pend.rect, !!pend.crossing);
+    if (!pend || !('session' in pend) || !pend.session) this.drawHandles();
+    this.drawCameraMarker();
+    this.drawSnapIndicator();
+  }
+
+  /** A dashed box around a multi-selection with its overall width and depth. */
+  private selectionBoundsOverlay(d: DrawingBuilder, prims: Prim[], selKeys: Set<string>): void {
+    const b = primBounds(prims.filter((p) => p.ref && p.k !== 'text' && (p.pick ?? 0) > 0 && selKeys.has(refKey(p.ref))));
+    if (!b) return;
+    const px = 1 / Math.max(this.zoom, 0.02);
+    const color = SELECT_COLOR;
+    d.polygon(
+      [
+        { x: b.minX, y: b.minY },
+        { x: b.maxX, y: b.minY },
+        { x: b.maxX, y: b.maxY },
+        { x: b.minX, y: b.maxY },
+      ],
+      { stroke: { color, width: 1, dash: [5, 4] } },
+    );
+    const label = { px: 11, bold: true, color, bg: 'rgba(255,255,255,0.92)' } as const;
+    const top = b.minY - 16 * px;
+    d.line({ x: b.minX, y: top }, { x: b.maxX, y: top }, { color });
+    d.text({ x: (b.minX + b.maxX) / 2, y: top }, formatLength(b.maxX - b.minX), label);
+    const left = b.minX - 16 * px;
+    d.line({ x: left, y: b.minY }, { x: left, y: b.maxY }, { color });
+    d.text({ x: left, y: (b.minY + b.maxY) / 2 }, formatLength(b.maxY - b.minY), label);
+  }
+
+  private drawGrid(W: number, H: number): void {
+    const ctx = this.ctx;
+    const minor = this.zoom * 12 >= 8 ? 12 : this.zoom * 48 >= 8 ? 48 : this.zoom * 120 >= 8 ? 120 : 480;
+    const major = minor === 12 ? 120 : minor === 48 ? 480 : minor === 120 ? 1200 : 4800;
+    const x0 = Math.floor(this.origin.x / minor) * minor;
+    const y0 = Math.floor(this.origin.y / minor) * minor;
+    const x1 = this.origin.x + W / this.zoom;
+    const y1 = this.origin.y + H / this.zoom;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([]);
+    for (const pass of ['minor', 'major'] as const) {
+      ctx.strokeStyle = pass === 'minor' ? COLORS.gridMinor : COLORS.gridMajor;
+      ctx.beginPath();
+      for (let x = x0; x <= x1; x += minor) {
+        const isMajor = Math.abs(x % major) < 1e-6;
+        if ((pass === 'major') !== isMajor) continue;
+        const sx = Math.round((x - this.origin.x) * this.zoom) + 0.5;
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, H);
+      }
+      for (let y = y0; y <= y1; y += minor) {
+        const isMajor = Math.abs(y % major) < 1e-6;
+        if ((pass === 'major') !== isMajor) continue;
+        const sy = Math.round((y - this.origin.y) * this.zoom) + 0.5;
+        ctx.moveTo(0, sy);
+        ctx.lineTo(W, sy);
+      }
+      ctx.stroke();
+    }
+  }
+
+  private drawMarquee(r: Rect, crossing: boolean): void {
+    const ctx = this.ctx;
+    const a = this.planToScreen({ x: r.minX, y: r.minY });
+    const b = this.planToScreen({ x: r.maxX, y: r.maxY });
+    ctx.save();
+    ctx.fillStyle = crossing ? 'rgba(22,163,74,0.08)' : 'rgba(47,125,225,0.08)';
+    ctx.strokeStyle = crossing ? '#16a34a' : COLORS.marquee;
+    ctx.setLineDash(crossing ? [5, 4] : []);
+    ctx.lineWidth = 1;
+    ctx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y);
+    ctx.strokeRect(a.x + 0.5, a.y + 0.5, b.x - a.x, b.y - a.y);
+    ctx.restore();
+  }
+
+  private drawHandles(): void {
+    const ctx = this.ctx;
+    const hs = HANDLE_PX / 1.4;
+    for (const h of this.handles()) {
+      const s = this.planToScreen(h.p);
+      ctx.save();
+      ctx.fillStyle = '#fff';
+      ctx.strokeStyle = SELECT_COLOR;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      switch (h.kind ?? 'corner') {
+        case 'edge':
+          ctx.moveTo(s.x, s.y - hs - 1);
+          ctx.lineTo(s.x + hs + 1, s.y);
+          ctx.lineTo(s.x, s.y + hs + 1);
+          ctx.lineTo(s.x - hs - 1, s.y);
+          ctx.closePath();
+          break;
+        case 'rotate':
+          ctx.arc(s.x, s.y, hs, 0, Math.PI * 2);
+          break;
+        case 'move':
+          ctx.arc(s.x, s.y, hs, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(s.x - hs + 1, s.y);
+          ctx.lineTo(s.x + hs - 1, s.y);
+          ctx.moveTo(s.x, s.y - hs + 1);
+          ctx.lineTo(s.x, s.y + hs - 1);
+          break;
+        default:
+          ctx.rect(s.x - hs, s.y - hs, hs * 2, hs * 2);
+      }
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  private drawCameraMarker(): void {
+    if (!this.cameraMarker) return;
+    const ctx = this.ctx;
+    const p = this.planToScreen(this.cameraMarker.p);
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(this.cameraMarker.heading);
+    ctx.fillStyle = 'rgba(224,85,47,0.18)';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, 60, -0.5, 0.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = COLORS.camera;
+    ctx.beginPath();
+    ctx.moveTo(10, 0);
+    ctx.lineTo(-6, -6);
+    ctx.lineTo(-6, 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawSnapIndicator(): void {
+    const s = this.lastSnap;
+    if (!s || s.kind === 'none') return;
+    const ctx = this.ctx;
+    const p = this.planToScreen(s.point);
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = s.kind === 'joint' ? '#16a34a' : s.kind === 'wall' ? '#d97706' : s.kind === 'point' ? '#9333ea' : SELECT_COLOR;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    if (s.kind === 'joint') ctx.rect(p.x - 5, p.y - 5, 10, 10);
+    else if (s.kind === 'point') {
+      ctx.moveTo(p.x, p.y - 6);
+      ctx.lineTo(p.x + 6, p.y);
+      ctx.lineTo(p.x, p.y + 6);
+      ctx.lineTo(p.x - 6, p.y);
+      ctx.closePath();
+    } else if (s.kind === 'wall') {
+      ctx.moveTo(p.x - 6, p.y - 6);
+      ctx.lineTo(p.x + 6, p.y + 6);
+      ctx.moveTo(p.x + 6, p.y - 6);
+      ctx.lineTo(p.x - 6, p.y + 6);
+    } else {
+      ctx.moveTo(p.x - 7, p.y);
+      ctx.lineTo(p.x + 7, p.y);
+      ctx.moveTo(p.x, p.y - 7);
+      ctx.lineTo(p.x, p.y + 7);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The core select tool. It drives the editor's selection machinery.
+
+registerToolGroup({ id: 'select', label: 'Select', order: 0 });
+
+registerTool({
+  id: 'select',
+  label: 'Select Objects',
+  group: 'select',
+  menu: 'Edit',
+  key: 'v',
+  order: 16,
+  icon: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 1.5 L3 13 L6 10 L8.5 15 L10.5 14 L8 9 L12.5 9 Z" fill="currentColor"/></svg>',
+  cursor: 'default',
+  hint: () =>
+    'Click to select (Shift adds). Drag to move; drag empty space to marquee-select (left→right: inside, right→left: touching). Delete removes, R rotates, arrows nudge.',
+  pointerDown: (app, e) => app.editor.selectDown(e),
+  pointerMove: (app, e) => app.editor.selectMove(e),
+  pointerUp: (app, e) => app.editor.selectUp(e),
+  doubleClick: (app, e) => app.editor.selectDoubleClick(e),
+});
+
+/** Helper for features: a delta-tracking drag that applies incremental moves. */
+export function deltaDrag(start: Vec2, apply: (step: Vec2, total: Vec2) => void, grid = 1): DragSession {
+  let applied = v(0, 0);
+  return {
+    move: (p) => {
+      const raw = sub(p, start);
+      const total = v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
+      const step = sub(total, applied);
+      if (step.x === 0 && step.y === 0) return;
+      apply(step, total);
+      applied = add(applied, step);
+    },
+  };
+}

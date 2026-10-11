@@ -95,6 +95,20 @@ export interface Ui {
   showPanel(id: string): void;
   /** Update the status bar hint. */
   setHint(text: string): void;
+  /**
+   * Rebuild the menu bar and toolbar. Happens automatically (debounced) when
+   * commands, tools, tool groups or workspace views are registered after start-up.
+   */
+  rebuildChrome(): void;
+}
+
+export interface LoadPlanOptions {
+  /** File path the plan now belongs to (desktop); null/absent = a new, unsaved plan. */
+  path?: string | null;
+  /** Display name (e.g. an opened browser file's name); defaults to the path's file name. */
+  name?: string | null;
+  /** Ask before discarding unsaved changes to the current plan. Default true. */
+  confirm?: boolean;
 }
 
 export interface App {
@@ -128,6 +142,17 @@ export interface App {
   runCommand(id: string): void;
   /** Current plan file path (desktop) or null. */
   readonly filePath: string | null;
+  /** True when the plan has changes that are not saved to a file. */
+  readonly dirty: boolean;
+  /**
+   * Replace the current plan as a whole document (templates, importers that
+   * open as a new plan, recovery): asks before discarding unsaved changes,
+   * loads the data (migrated like an opened file), resets the file path and
+   * name, selection and undo history, and fits the plan and 3D views.
+   * Resolves false if the user cancelled; throws if the data can't be read.
+   * Use this rather than store.load, which only swaps the data.
+   */
+  loadPlan(data: unknown, opts?: LoadPlanOptions): Promise<boolean>;
 }
 
 let current: App | null = null;

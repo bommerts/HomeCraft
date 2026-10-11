@@ -4,20 +4,23 @@
 // src/features/index.ts imports every feature automatically, so adding a
 // feature never requires editing a shared file.
 //
-// Registration order: core features first (alphabetical folder order), and
-// a later registration with the same id replaces an earlier one, which is how
-// a feature overrides a default (e.g. a richer 'ceilings' 3D builder).
+// Registration order: core modules (core/*.ts, including the core File/Edit/
+// View/Help commands) register first, then the core-owned features (walls,
+// openings, rooms, levels), then every other feature folder in alphabetical
+// order. A later registration with the same id replaces an earlier one,
+// which is how a feature overrides a default (e.g. a richer 'ceilings' 3D
+// builder, or 'file.new' from a templates feature) — at module load or in init().
 
 import type * as THREE from 'three';
 import type { App } from './app';
 import type { DrawingBuilder, EntityRef } from './drawing';
 import type { Vec2 } from './geometry';
 import type { Level, PlacedObject, PlanData, PlanStore, Room, Wall, Opening } from './model';
-import { nonRoomWallKinds } from './model';
+import { nonExteriorWallKinds, nonRoomWallKinds } from './model';
 import type { WallOutline } from './geometry';
 
 export type { EntityRef } from './drawing';
-export { registerMigration, registerNormalizer } from './model';
+export { registerHeavyKey, registerMigration, registerNormalizer } from './model';
 
 /** Registries keyed by id: later registrations replace earlier ones. */
 class Registry<T extends { id: string }> {
@@ -94,8 +97,12 @@ export interface EntityType {
   translate?(d: PlanData, id: string, delta: Vec2, moving: EntityRef[]): void;
   /** Rotate by angle (radians, clockwise on screen) about a point. */
   rotate?(d: PlanData, id: string, angle: number, about: Vec2): void;
-  /** Data to put on the clipboard. */
-  copy?(app: App, id: string): unknown;
+  /**
+   * Data to put on the clipboard. `selection` is everything being copied, so
+   * an entity carried by another one (a door in a copied wall) can return
+   * null to avoid being pasted twice.
+   */
+  copy?(app: App, id: string, selection?: EntityRef[]): unknown;
   /** Paste clipboard data onto a level offset by delta; returns the new id. */
   paste?(d: PlanData, data: unknown, levelId: string, delta: Vec2): string | null;
   /** Edit handles shown when this entity is the only selection. */
@@ -106,6 +113,12 @@ export interface EntityType {
   open?(app: App, id: string): void;
   /** Extra decorations while selected (e.g. a wall's length dimension), in plan coordinates. */
   overlay?(app: App, id: string, d: DrawingBuilder): void;
+  /**
+   * Entities of this type that should move/rotate along with `moving` although
+   * they are not selected (e.g. a room's name tag when all of its walls move).
+   * The editor adds them to translate/rotate/drag operations.
+   */
+  followers?(app: App, moving: EntityRef[]): EntityRef[];
 }
 export const entityTypes = new Registry<EntityType>();
 export function registerEntityType(t: EntityType): void {
@@ -153,7 +166,7 @@ export function registerProps(p: PropsProvider): void {
 // Tools (plan editing modes)
 
 export interface SnapOptions {
-  /** Angle-snap relative to this point (15° steps), with whole-inch lengths. */
+  /** Angle-snap relative to this point (15° steps), with lengths rounded to the grid. */
   from?: Vec2 | null;
   /** Disable angle snapping (e.g. Shift held). */
   free?: boolean;
@@ -283,7 +296,12 @@ export interface DrawOptions {
   ghost: boolean;
   /** Drawing for print/export rather than the screen (skip hover-only decorations). */
   print: boolean;
-  /** Current zoom in px per inch (screen) — use sparingly; prefer zoom-independent output. */
+  /**
+   * Pixels per inch the output will be viewed at: the screen zoom, or the
+   * sheet scale passed to buildDisplayList({zoom}) for layouts/print/export.
+   * Use it only for sizes meant to look constant on the page (dimension
+   * offsets, tick marks); prefer zoom-independent output.
+   */
   zoom: number;
 }
 
@@ -296,6 +314,26 @@ export interface Drawer {
 export const drawers = new Registry<Drawer>();
 export function registerDrawer(dr: Drawer): void {
   drawers.add(dr);
+}
+
+// ---------------------------------------------------------------------------
+// Plan overlays: decorations drawn on top of the plan every frame (not printed,
+// not layer-filtered), e.g. temporary dimensions for the selection.
+
+export interface Overlay {
+  id: string;
+  order?: number;
+  /** Draw in plan coordinates. Called on every redraw; keep it cheap. */
+  draw(app: App, d: DrawingBuilder): void;
+  /**
+   * The Select tool offers clicks to overlays before hit-testing; return true
+   * to consume the click (e.g. clicking a temporary dimension to type a value).
+   */
+  click?(app: App, e: ToolPointer): boolean;
+}
+export const overlays = new Registry<Overlay>();
+export function registerOverlay(o: Overlay): void {
+  overlays.add(o);
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +359,12 @@ export interface MeshMeta {
   levelId?: string;
   /** Material surface key (e.g. "w123:left") for the material painter. */
   surface?: string;
+  /**
+   * Per-material-group surface keys for meshes with several groups (walls:
+   * `w12:left` / `w12:right`, null for unpaintable faces). A painter resolves
+   * a hit with `userData.surfaces?.[hit.face.materialIndex] ?? userData.surface`.
+   */
+  surfaces?: (string | null)[];
   /** Cast and receive shadows. Default true. */
   shadows?: boolean;
   /** Keep the geometry's own UVs instead of world-space inch UVs. */
@@ -388,7 +432,11 @@ export function registerBuilder3D(b: Builder3D): void {
 
 export interface FloorHoleSource {
   id: string;
-  /** Polygons cut out of this level's floor (e.g. the stairwell above a stair). */
+  /**
+   * Polygons cut out of this level's floor (e.g. the stairwell above a stair).
+   * The core builders cut them from `level`'s floor and from the ceiling of
+   * the level below.
+   */
   holes(app: App, level: Level): Vec2[][];
 }
 export const floorHoleSources = new Registry<FloorHoleSource>();
@@ -416,6 +464,14 @@ export interface WallKind {
   label: string;
   /** Does this kind enclose rooms? (dividers and railings do). Default true. */
   boundsRooms?: boolean;
+  /** Can doors and windows be placed in it? Default true. */
+  hostsOpenings?: boolean;
+  /** Do wall-mounted / floor library objects back onto it? Default true. */
+  snapsObjects?: boolean;
+  /** Can it be an exterior wall (copied up by Add Floor, part of the footprint)? Default true. */
+  exterior?: boolean;
+  /** Defaults for new walls of this kind (else the plan's wall thickness and the floor height). */
+  defaults?: { thickness?: number; height?: number };
   /** Draw in the plan instead of the standard filled wall. */
   draw2d?(app: App, d: DrawingBuilder, wall: Wall, outline: WallOutline, opts: DrawOptions): void;
   /** Build in 3D instead of the standard wall. */
@@ -426,6 +482,15 @@ export function registerWallKind(k: WallKind): void {
   wallKinds.add(k);
   if (k.boundsRooms === false) nonRoomWallKinds.add(k.id);
   else nonRoomWallKinds.delete(k.id);
+  if (k.exterior === false) nonExteriorWallKinds.add(k.id);
+  else nonExteriorWallKinds.delete(k.id);
+}
+
+const PLAIN_WALL: WallKind = { id: 'wall', label: 'Wall' };
+
+/** The registered kind of a wall (a plain 'wall' kind when unregistered), for its flags. */
+export function wallKindOf(w: Pick<Wall, 'kind'>): WallKind {
+  return wallKinds.get(w.kind ?? 'wall') ?? PLAIN_WALL;
 }
 
 /** Geometry of an opening in its wall, for drawing and building. */
@@ -462,16 +527,32 @@ export function registerOpeningStyle(s: OpeningStyle): void {
   openingStyles.add(s);
 }
 
+/**
+ * How a room type behaves (Chief Architect's room "function"):
+ * interior — ceiling, roof above, counts as living area, moldings, outlets;
+ * exterior — deck/balcony/court: no ceiling, roof or moldings, weatherproof outlets;
+ * garage / porch — ceiling and roof but not living area;
+ * attic — no ceiling; open-below — no floor (stairwells), crown molding only.
+ */
+export type RoomKind = 'interior' | 'exterior' | 'garage' | 'porch' | 'attic' | 'open-below';
+
 export interface RoomType {
   id: string;
   label: string;
   order?: number;
+  /** Default 'interior'. */
+  kind?: RoomKind;
   /** Applied to a room's tag (and plan.materials) when the user picks this type. */
   apply?(d: PlanData, tagId: string): void;
 }
 export const roomTypes = new Registry<RoomType>();
 export function registerRoomType(t: RoomType): void {
   roomTypes.add(t);
+}
+
+/** The behaviour of a room, from its tag's room type (default 'interior'). */
+export function roomKind(room: Room): RoomKind {
+  return roomTypes.get(room.tag?.type ?? '')?.kind ?? 'interior';
 }
 
 // ---------------------------------------------------------------------------
@@ -492,7 +573,12 @@ export interface LightSpec {
   height?: number;
 }
 
-/** Helpers for building library models: everything in local inches. */
+/**
+ * Helpers for building library models: everything in local inches. Meshes
+ * made by the kit carry `userData.surface = "<objectId>:<slot>"` (the
+ * material painter's key). Meshes get world-space UVs unless a mesh sets
+ * `mesh.userData.keepUVs = true` (models with authored UVs, e.g. fabric).
+ */
 export interface ModelKit {
   /** Material for a slot of this object (user override, else the item's default). */
   mat(slot: string): THREE.Material;
@@ -681,9 +767,15 @@ export interface WorkspaceView {
   id: string;
   label: string;
   order?: number;
+  /** Shortcut that opens this view (bound globally like command keys). */
   key?: string;
   mount(app: App, el: HTMLElement): void;
   unmount?(app: App): void;
+  /**
+   * Keys while this view is showing; return true if handled. Plan editing
+   * keys and Edit commands never reach the (hidden) plan while it is shown.
+   */
+  keyDown?(app: App, e: KeyboardEvent): boolean;
 }
 export const workspaceViews = new Registry<WorkspaceView>();
 export function registerWorkspaceView(v: WorkspaceView): void {

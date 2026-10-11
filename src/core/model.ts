@@ -20,12 +20,14 @@ import {
   dist,
   dot,
   labelPoint,
+  lerp,
   norm,
+  perp,
   pointInPolygon,
   samePoint,
   scale,
   sub,
-  detectRooms,
+  detectFaces,
   computeWallOutlines,
   Room as GeoRoom,
   WallOutline,
@@ -281,6 +283,8 @@ const migrations: PlanHook[] = [];
 const normalizers: PlanHook[] = [];
 /** Wall kinds that do not bound rooms (registry.registerWallKind fills this). */
 export const nonRoomWallKinds = new Set<string>();
+/** Wall kinds that never count as exterior walls (registry.registerWallKind fills this). */
+export const nonExteriorWallKinds = new Set<string>(['divider']);
 
 /** Run on every loaded plan after core migration: fill your collections' defaults. */
 export function registerMigration(fn: PlanHook): void {
@@ -292,17 +296,57 @@ export function registerNormalizer(fn: PlanHook): void {
   normalizers.push(fn);
 }
 
+let hookErrorReporter: (kind: 'migration' | 'normalizer', err: unknown) => void = () => {};
+const reportedHooks = new Set<PlanHook>();
+
+/** Set by the app: called once per failing migration/normalizer (e.g. to show a toast). */
+export function setHookErrorReporter(fn: (kind: 'migration' | 'normalizer', err: unknown) => void): void {
+  hookErrorReporter = fn;
+}
+
+/** Migrations and normalizers that throw are logged and skipped, never fatal. */
+function runHook(kind: 'migration' | 'normalizer', fn: PlanHook, d: PlanData): void {
+  try {
+    fn(d);
+  } catch (err) {
+    console.error(`A plan ${kind} failed`, err);
+    if (!reportedHooks.has(fn)) {
+      reportedHooks.add(fn);
+      try {
+        hookErrorReporter(kind, err);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Store
 
 type Listener = () => void;
 
-/** Keys excluded from undo snapshots (large and edited outside the history). */
-const HEAVY_KEYS: (keyof PlanData)[] = ['textures'];
+/**
+ * Plan keys kept out of undo snapshots: large data (textures) and view state
+ * that is saved with the plan but deliberately not undoable (layer sets and
+ * 3D layer visibility). Undo/redo keep their current values; change them with
+ * store.mutateWithoutHistory.
+ */
+const NON_HISTORY_KEYS = new Set<string>(['textures', 'layerSets', 'activeLayerSet', 'layers3d']);
+
+/**
+ * Keep a (large) plan collection out of undo history, e.g. imported CAD
+ * linework, underlay images or terrain grids. Such data must be changed with
+ * store.mutateWithoutHistory; undo and redo leave it as it is.
+ */
+export function registerHeavyKey(key: string): void {
+  NON_HISTORY_KEYS.add(key);
+}
 
 interface Derived {
   rooms: Room[];
   outlines: Map<string, WallOutline>;
+  footprints: Vec2[][];
 }
 
 /** Holds the current plan plus history. Every edit goes through `commit` or a preview. */
@@ -333,21 +377,31 @@ export class PlanStore {
 
   private snapshot(): string {
     const light: Record<string, unknown> = { ...this.data };
-    for (const k of HEAVY_KEYS) delete light[k];
+    for (const k of NON_HISTORY_KEYS) delete light[k];
     return JSON.stringify(light);
   }
 
   private restore(snap: string): void {
-    const heavy: Record<string, unknown> = {};
-    for (const k of HEAVY_KEYS) heavy[k] = this.data[k];
-    this.data = { ...(JSON.parse(snap) as PlanData), ...heavy };
+    const keep: Record<string, unknown> = {};
+    const cur = this.data as unknown as Record<string, unknown>;
+    for (const k of NON_HISTORY_KEYS) if (k in cur) keep[k] = cur[k];
+    this.data = { ...(JSON.parse(snap) as PlanData), ...keep };
+    this.derivedCache.clear();
   }
 
-  /** Apply an edit as one undoable step. */
+  /**
+   * Apply an edit as one undoable step. If the edit (or core normalization)
+   * throws, the plan is rolled back and the error rethrown.
+   */
   commit(edit: (d: PlanData) => void): void {
     const before = this.snapshot();
-    edit(this.data);
-    this.normalize();
+    try {
+      edit(this.data);
+      this.normalize();
+    } catch (err) {
+      this.restore(before);
+      throw err;
+    }
     if (this.snapshot() === before) return;
     this.pushUndo(before);
     this.emit();
@@ -402,7 +456,9 @@ export class PlanStore {
     return this.redoStack.length > 0;
   }
 
+  /** Undo/redo are ignored while a drag preview is open (cancel the drag first). */
   undo(): void {
+    if (this.previewing) return;
     const prev = this.undoStack.pop();
     if (!prev) return;
     this.redoStack.push(this.snapshot());
@@ -411,6 +467,7 @@ export class PlanStore {
   }
 
   redo(): void {
+    if (this.previewing) return;
     const next = this.redoStack.pop();
     if (!next) return;
     this.undoStack.push(this.snapshot());
@@ -420,7 +477,9 @@ export class PlanStore {
 
   /** Replace the whole plan (open/new). Clears history. Throws on unreadable data. */
   load(raw: unknown): void {
-    this.data = migrate(raw);
+    const data = migrate(raw);
+    this.previewBase = null;
+    this.data = data;
     this.normalize();
     this.undoStack = [];
     this.redoStack = [];
@@ -502,6 +561,31 @@ export class PlanStore {
     return this.derived(levelId).outlines;
   }
 
+  /**
+   * The building's outer outline(s) on a level: the outside faces of the
+   * room-bounding walls around each connected group of rooms (one polygon per
+   * group). For roofs, foundations, exterior dimensions and framing.
+   */
+  footprints(levelId: string): Vec2[][] {
+    return this.derived(levelId).footprints;
+  }
+
+  /**
+   * Walls on a level that separate a room from the outside. Kinds registered
+   * with `exterior: false` (dividers, railings...) never count.
+   */
+  exteriorWalls(levelId: string): Wall[] {
+    const rooms = this.rooms(levelId);
+    const inside = (p: Vec2): boolean => rooms.some((r) => pointInPolygon(p, r.center));
+    return this.wallsOn(levelId).filter((w) => {
+      if (nonExteriorWallKinds.has(w.kind ?? 'wall')) return false;
+      const mid = scale(add(w.a, w.b), 0.5);
+      const n = perp(norm(sub(w.b, w.a)));
+      const off = w.thickness / 2 + 3;
+      return inside(add(mid, scale(n, off))) !== inside(sub(mid, scale(n, off)));
+    });
+  }
+
   /** Outline of any wall on any level. */
   outline(wallId: string): WallOutline | undefined {
     const w = this.wall(wallId);
@@ -529,9 +613,11 @@ export class PlanStore {
     if (!d) {
       const walls = this.wallsOn(levelId);
       const roomWalls = walls.filter((w) => !nonRoomWallKinds.has(w.kind ?? 'wall'));
+      const faces = detectFaces(roomWalls);
       d = {
-        rooms: matchRooms(levelId, detectRooms(roomWalls), this.data.roomTags),
+        rooms: matchRooms(levelId, faces.rooms, this.data.roomTags),
         outlines: computeWallOutlines(walls),
+        footprints: faces.outer,
       };
       this.derivedCache.set(levelId, d);
     }
@@ -546,6 +632,7 @@ export class PlanStore {
     restackLevels(d.levels);
     const levelIds = new Set(d.levels.map((l) => l.id));
     d.walls = d.walls.filter((w) => dist(w.a, w.b) >= 1 && levelIds.has(w.levelId));
+    removeDuplicateWalls(d);
     const wallIds = new Set(d.walls.map((w) => w.id));
     d.openings = d.openings.filter((o) => wallIds.has(o.wallId));
     for (const o of d.openings) clampOpening(this.wall(o.wallId)!, o);
@@ -562,8 +649,35 @@ export class PlanStore {
       }
     }
     this.derivedCache.clear();
-    for (const fn of normalizers) fn(d);
+    for (const fn of normalizers) runHook('normalizer', fn, d);
     this.derivedCache.clear();
+  }
+}
+
+/** Remove walls that exactly coincide with an earlier wall on the same level; their openings move over. */
+function removeDuplicateWalls(d: PlanData): void {
+  const keep: Wall[] = [];
+  const drop = new Map<string, { into: Wall; reversed: boolean }>();
+  for (const w of d.walls) {
+    const twin = keep.find(
+      (k) => k.levelId === w.levelId && ((samePoint(k.a, w.a) && samePoint(k.b, w.b)) || (samePoint(k.a, w.b) && samePoint(k.b, w.a))),
+    );
+    if (twin) drop.set(w.id, { into: twin, reversed: samePoint(twin.a, w.b) });
+    else keep.push(w);
+  }
+  if (!drop.size) return;
+  d.walls = keep;
+  for (const o of d.openings) {
+    const m = drop.get(o.wallId);
+    if (!m) continue;
+    o.wallId = m.into.id;
+    if (m.reversed) {
+      o.offset = wallLength(m.into) - o.offset;
+      if (o.hingeAtB) delete o.hingeAtB;
+      else o.hingeAtB = true;
+      if (o.swingRight) delete o.swingRight;
+      else o.swingRight = true;
+    }
   }
 }
 
@@ -687,7 +801,7 @@ export function migrate(input: unknown): PlanData {
   d.activeLayerSet = d.layerSets.some((s) => s.id === raw.activeLayerSet) ? String(raw.activeLayerSet) : d.layerSets[0].id;
   d.layers3d = raw.layers3d && typeof raw.layers3d === 'object' ? (raw.layers3d as Record<string, boolean>) : {};
   restackLevels(d.levels);
-  for (const fn of migrations) fn(d);
+  for (const fn of migrations) runHook('migration', fn, d);
   return d;
 }
 
@@ -705,6 +819,7 @@ export function splitWall(d: PlanData, wall: Wall, p: Vec2): Wall | null {
   const second: Wall = { ...clone(wall), id: newId('w'), a: { ...p }, b: { ...wall.b } };
   wall.b = { ...p };
   d.walls.push(second);
+  copyMaterialOverrides(d, wall.id, second.id);
   for (const o of d.openings) {
     if (o.wallId !== wall.id) continue;
     if (o.offset > t) {
@@ -725,6 +840,94 @@ export function splitAtPoint(d: PlanData, p: Vec2, levelId: string, exceptIds: s
   }
 }
 
+/** Copy the painted surface overrides of one entity ("<fromId>:<slot>") to another id. */
+export function copyMaterialOverrides(d: PlanData, fromId: string, toId: string): void {
+  const prefix = `${fromId}:`;
+  for (const [k, val] of Object.entries(d.materials)) {
+    if (k.startsWith(prefix)) d.materials[`${toId}:${k.slice(prefix.length)}`] = val;
+  }
+}
+
+const ON_LINE = 0.5;
+const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000 });
+
+/**
+ * Add a wall from a to b the way Chief Architect does: existing walls are
+ * split where the new wall starts, ends or crosses them; the new wall is
+ * broken wherever another wall meets or crosses it (so rooms are divided);
+ * and stretches already covered by a collinear wall are not added again.
+ * Returns the new pieces in order from a to b (none if all was covered).
+ */
+export function addWallPieces(
+  d: PlanData,
+  levelId: string,
+  a: Vec2,
+  b: Vec2,
+  thickness: number,
+  height: number,
+  extra: Partial<Wall> = {},
+): Wall[] {
+  const make = (p: Vec2, q: Vec2): Wall => ({ ...clone(extra), id: newId('w'), levelId, a: { ...p }, b: { ...q }, thickness, height });
+  const L = dist(a, b);
+  if (L < 1) {
+    // Degenerate; normalize() drops it.
+    const w = make(a, b);
+    d.walls.push(w);
+    return [w];
+  }
+  splitAtPoint(d, a, levelId);
+  splitAtPoint(d, b, levelId);
+  const u = scale(sub(b, a), 1 / L);
+  const n = perp(u);
+  const cuts: number[] = [0, L];
+  const covered: [number, number][] = [];
+  const interior = (t: number): boolean => t > ON_LINE && t < L - ON_LINE;
+  for (const w of [...d.walls]) {
+    if (w.levelId !== levelId) continue;
+    const da = dot(sub(w.a, a), n);
+    const db = dot(sub(w.b, a), n);
+    const ta = dot(sub(w.a, a), u);
+    const tb = dot(sub(w.b, a), u);
+    if (Math.abs(da) < ON_LINE && Math.abs(db) < ON_LINE) {
+      // Collinear: the part of the new wall it already covers is not added again.
+      const lo = Math.max(0, Math.min(ta, tb));
+      const hi = Math.min(L, Math.max(ta, tb));
+      if (hi - lo > 1) covered.push([lo, hi]);
+      for (const t of [ta, tb]) if (interior(t)) cuts.push(t);
+      continue;
+    }
+    // Another wall ending on the new wall's middle (a T): break the new wall there.
+    if (Math.abs(da) < ON_LINE && interior(ta)) cuts.push(ta);
+    if (Math.abs(db) < ON_LINE && interior(tb)) cuts.push(tb);
+    // A proper crossing: split the crossed wall and break the new one.
+    if ((da > ON_LINE && db < -ON_LINE) || (da < -ON_LINE && db > ON_LINE)) {
+      const p = round3(lerp(w.a, w.b, da / (da - db)));
+      const t = dot(sub(p, a), u);
+      if (!interior(t)) continue;
+      splitWall(d, w, p);
+      cuts.push(t);
+    }
+  }
+  cuts.sort((x, y) => x - y);
+  const ts: number[] = [];
+  for (const t of cuts) if (!ts.length || t - ts[ts.length - 1] > ON_LINE) ts.push(t);
+  ts[ts.length - 1] = L;
+  const at = (t: number): Vec2 => (t <= 0 ? { ...a } : t >= L ? { ...b } : round3(add(a, scale(u, t))));
+  const out: Wall[] = [];
+  for (let i = 0; i + 1 < ts.length; i++) {
+    const mid = (ts[i] + ts[i + 1]) / 2;
+    if (covered.some(([lo, hi]) => mid > lo && mid < hi)) continue;
+    const w = make(at(ts[i]), at(ts[i + 1]));
+    d.walls.push(w);
+    out.push(w);
+  }
+  return out;
+}
+
+/**
+ * Add a wall (see addWallPieces). Returns the first new piece, or the
+ * existing wall that already covers the segment when nothing was added.
+ */
 export function addWall(
   d: PlanData,
   levelId: string,
@@ -734,11 +937,10 @@ export function addWall(
   height: number,
   extra: Partial<Wall> = {},
 ): Wall {
-  splitAtPoint(d, a, levelId);
-  splitAtPoint(d, b, levelId);
-  const w: Wall = { ...extra, id: newId('w'), levelId, a: { ...a }, b: { ...b }, thickness, height };
-  d.walls.push(w);
-  return w;
+  const pieces = addWallPieces(d, levelId, a, b, thickness, height, extra);
+  if (pieces.length) return pieces[0];
+  const mid = scale(add(a, b), 0.5);
+  return d.walls.find((w) => w.levelId === levelId && closestOnSegment(mid, w.a, w.b).d < ON_LINE)!;
 }
 
 /** Move every wall end on the level that sits at `from` to `to`. */

@@ -1,0 +1,438 @@
+// Draws a display list (core/drawing.ts) to a 2D canvas, and hit-tests it.
+// Everything here works in plan inches except stroke widths, dashes and `px`
+// text sizes, which are screen pixels. Hit-testing and marquee helpers are
+// pure functions (no DOM), so they can be unit-tested in node.
+
+import type { EntityRef, Prim, Stroke, TextPrim } from './drawing';
+import { primBounds } from './drawing';
+import { closestOnSegment, pointInPolygon, Vec2 } from './geometry';
+
+/** Maps plan inches to canvas CSS pixels: screen = (p - origin) * zoom. */
+export interface Viewport {
+  /** Pixels per inch. */
+  zoom: number;
+  /** Plan point at the canvas's top-left corner. */
+  origin: Vec2;
+}
+
+export interface RenderOptions {
+  /** Layer visibility; prims on hidden layers are skipped. Default: all visible. */
+  visible?: (layer: string) => boolean;
+  /** Global opacity for everything drawn (e.g. a ghosted level). */
+  alpha?: number;
+  /** Prims drawn at reduced opacity (e.g. the level below). */
+  faded?: (p: Prim) => boolean;
+  /** Redraw everything in one tint (selection / hover highlight). */
+  highlight?: string;
+  /** Called when an image finishes loading so the caller can redraw. */
+  onImageLoad?: () => void;
+}
+
+export const SELECT_COLOR = '#2f7de1';
+export const HOVER_COLOR = '#6b6860';
+
+const FONT = 'system-ui, "Segoe UI", sans-serif';
+
+const images = new Map<string, HTMLImageElement>();
+
+function imageFor(src: string, onLoad?: () => void): HTMLImageElement | null {
+  let img = images.get(src);
+  if (!img) {
+    img = new Image();
+    img.decoding = 'async';
+    img.src = src;
+    images.set(src, img);
+  }
+  if (img.complete && img.naturalWidth > 0) return img;
+  if (onLoad) img.addEventListener('load', () => onLoad(), { once: true });
+  return null;
+}
+
+/** Device-pixel-ratio aware canvas setup: subsequent drawing is in CSS pixels. */
+export function beginFrame(ctx: CanvasRenderingContext2D, dpr = window.devicePixelRatio || 1): void {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+export function renderPrims(ctx: CanvasRenderingContext2D, prims: Prim[], vp: Viewport, opts: RenderOptions = {}): void {
+  const z = vp.zoom;
+  const sx = (p: Vec2): number => (p.x - vp.origin.x) * z;
+  const sy = (p: Vec2): number => (p.y - vp.origin.y) * z;
+  const tint = opts.highlight;
+  const baseAlpha = opts.alpha ?? 1;
+  for (const prim of prims) {
+    if (opts.visible && !opts.visible(prim.layer)) continue;
+    ctx.save();
+    ctx.globalAlpha = baseAlpha * (opts.faded?.(prim) ? 0.35 : 1);
+    try {
+      if (prim.k === 'poly') {
+        if (prim.pts.length < 2) continue;
+        const path = (): void => {
+          ctx.beginPath();
+          ctx.moveTo(sx(prim.pts[0]), sy(prim.pts[0]));
+          for (let i = 1; i < prim.pts.length; i++) ctx.lineTo(sx(prim.pts[i]), sy(prim.pts[i]));
+          if (prim.closed) ctx.closePath();
+        };
+        path();
+        if (prim.fill) {
+          const a = ctx.globalAlpha;
+          if (tint) ctx.globalAlpha = a * ((prim.pick ?? 1) <= 0 ? 0.16 : 0.55);
+          ctx.fillStyle = tint ?? prim.fill;
+          ctx.fill();
+          ctx.globalAlpha = a;
+        }
+        if (prim.hatch && !tint && prim.closed) {
+          ctx.save();
+          ctx.clip();
+          drawHatch(ctx, prim.pts.map((p) => ({ x: sx(p), y: sy(p) })), prim.hatch.spacing * z, prim.hatch.angle, prim.hatch.color);
+          if (prim.hatch.cross) drawHatch(ctx, prim.pts.map((p) => ({ x: sx(p), y: sy(p) })), prim.hatch.spacing * z, prim.hatch.angle + 90, prim.hatch.color);
+          ctx.restore();
+          path();
+        }
+        if (prim.stroke) {
+          applyStroke(ctx, prim.stroke, z, tint);
+          ctx.stroke();
+        } else if (tint && !prim.fill) {
+          ctx.strokeStyle = tint;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      } else if (prim.k === 'arc') {
+        ctx.beginPath();
+        ctx.arc(sx(prim.c), sy(prim.c), Math.max(0, prim.r * z), prim.a0, prim.a1, !prim.ccw);
+        if (prim.fill) {
+          const a = ctx.globalAlpha;
+          if (tint) ctx.globalAlpha = a * 0.55;
+          ctx.fillStyle = tint ?? prim.fill;
+          ctx.fill();
+          ctx.globalAlpha = a;
+        }
+        if (prim.stroke) {
+          applyStroke(ctx, prim.stroke, z, tint);
+          ctx.stroke();
+        }
+      } else if (prim.k === 'text') {
+        drawText(ctx, prim, sx(prim.at), sy(prim.at), z, tint);
+      } else if (prim.k === 'image') {
+        const x = sx(prim.at);
+        const y = sy(prim.at);
+        ctx.translate(x, y);
+        if (prim.angle) ctx.rotate(prim.angle);
+        const img = imageFor(prim.src, opts.onImageLoad);
+        if (img && !tint) {
+          ctx.globalAlpha *= prim.opacity ?? 1;
+          ctx.drawImage(img, 0, 0, prim.w * z, prim.h * z);
+        }
+        if (tint) {
+          ctx.strokeStyle = tint;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(0, 0, prim.w * z, prim.h * z);
+        }
+      }
+    } finally {
+      ctx.restore();
+    }
+  }
+}
+
+function applyStroke(ctx: CanvasRenderingContext2D, s: Stroke, z: number, tint?: string): void {
+  ctx.strokeStyle = tint ?? s.color;
+  const w = s.planWidth !== undefined ? s.planWidth * z : s.width ?? 1;
+  ctx.lineWidth = Math.max(tint ? w + 1 : w, 0.5);
+  ctx.setLineDash(s.dash ?? []);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'butt';
+}
+
+function drawHatch(ctx: CanvasRenderingContext2D, pts: Vec2[], spacingPx: number, angleDeg: number, color: string): void {
+  if (!(spacingPx >= 2)) {
+    // Too dense to read at this zoom: a light wash instead.
+    ctx.fillStyle = color;
+    ctx.globalAlpha *= 0.25;
+    ctx.fill();
+    return;
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    minX = Math.min(minX, p.x);
+    minY = Math.min(minY, p.y);
+    maxX = Math.max(maxX, p.x);
+    maxY = Math.max(maxY, p.y);
+  }
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const R = Math.hypot(maxX - minX, maxY - minY) / 2 + spacingPx;
+  // Counter-clockwise on screen: negate the angle because y runs down.
+  const a = (-angleDeg * Math.PI) / 180;
+  const dx = Math.cos(a);
+  const dy = Math.sin(a);
+  const nx = -dy;
+  const ny = dx;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 0.75;
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  for (let t = -R; t <= R; t += spacingPx) {
+    const ox = cx + nx * t;
+    const oy = cy + ny * t;
+    ctx.moveTo(ox - dx * R, oy - dy * R);
+    ctx.lineTo(ox + dx * R, oy + dy * R);
+  }
+  ctx.stroke();
+}
+
+function textPx(t: TextPrim, z: number): number {
+  return t.px ?? t.size * z;
+}
+
+function drawText(ctx: CanvasRenderingContext2D, t: TextPrim, x: number, y: number, z: number, tint?: string): void {
+  const px = textPx(t, z);
+  if (px < 3) return;
+  ctx.font = `${t.italic ? 'italic ' : ''}${t.bold ? '600 ' : ''}${px}px ${FONT}`;
+  ctx.textAlign = t.align ?? 'center';
+  ctx.textBaseline = t.baseline === 'top' ? 'top' : t.baseline === 'bottom' ? 'bottom' : 'middle';
+  ctx.translate(x, y);
+  if (t.angle) ctx.rotate(t.angle);
+  const lines = t.text.split('\n');
+  const lh = px * 1.2;
+  if (t.bg) {
+    const w = Math.max(...lines.map((l) => ctx.measureText(l).width)) + px * 0.6;
+    const h = lh * lines.length + px * 0.2;
+    const left = ctx.textAlign === 'left' ? -px * 0.3 : ctx.textAlign === 'right' ? -w + px * 0.3 : -w / 2;
+    const top = t.baseline === 'top' ? -px * 0.1 : t.baseline === 'bottom' ? -h + px * 0.1 : -h / 2;
+    ctx.fillStyle = t.bg;
+    ctx.fillRect(left, top, w, h);
+  }
+  ctx.fillStyle = tint ?? t.color ?? '#2a2925';
+  const startY = t.baseline === 'top' ? 0 : t.baseline === 'bottom' ? -(lines.length - 1) * lh : (-(lines.length - 1) * lh) / 2;
+  lines.forEach((line, i) => ctx.fillText(line, 0, startY + i * lh));
+}
+
+// ---------------------------------------------------------------------------
+// Hit-testing (pure)
+
+function rotate(p: Vec2, a: number): Vec2 {
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  return { x: p.x * c - p.y * s, y: p.x * s + p.y * c };
+}
+
+/** Approximate box of a text prim in its own frame (relative to `at`, before rotation), in plan inches. */
+function textBox(t: TextPrim, zoom: number): { x0: number; y0: number; x1: number; y1: number } {
+  const size = t.px !== undefined ? t.px / Math.max(zoom, 1e-6) : t.size;
+  const lines = t.text.split('\n');
+  const w = Math.max(...lines.map((l) => l.length)) * size * 0.6;
+  const h = size * 1.2 * lines.length;
+  const align = t.align ?? 'center';
+  const x0 = align === 'left' ? 0 : align === 'right' ? -w : -w / 2;
+  const y0 = t.baseline === 'top' ? 0 : t.baseline === 'bottom' ? -h : -h / 2;
+  return { x0, y0, x1: x0 + w, y1: y0 + h };
+}
+
+function arcContainsAngle(a0: number, a1: number, ccw: boolean | undefined, ang: number): boolean {
+  const TAU = Math.PI * 2;
+  const norm = (x: number): number => ((x % TAU) + TAU) % TAU;
+  // Sweep from a0 to a1 in the drawing direction.
+  const sweep = ccw ? a1 - a0 : a0 - a1;
+  if (Math.abs(sweep) >= TAU - 1e-9) return true;
+  const span = norm(sweep);
+  const rel = ccw ? norm(ang - a0) : norm(a0 - ang);
+  return rel <= span + 1e-9;
+}
+
+function strokeTol(prim: Prim, zoom: number): number {
+  const s = (prim as { stroke?: { width?: number; planWidth?: number } }).stroke;
+  if (!s) return 0;
+  return s.planWidth !== undefined ? s.planWidth / 2 : (s.width ?? 1) / 2 / Math.max(zoom, 1e-6);
+}
+
+/** Does a primitive cover plan point p (within tol inches)? */
+export function primHit(prim: Prim, p: Vec2, tol: number, zoom = 1): boolean {
+  const t = tol + strokeTol(prim, zoom);
+  if (prim.k === 'poly') {
+    const pts = prim.pts;
+    if (prim.closed && pts.length >= 3 && pointInPolygon(p, pts)) return true;
+    const n = prim.closed ? pts.length : pts.length - 1;
+    for (let i = 0; i < n; i++) {
+      if (closestOnSegment(p, pts[i], pts[(i + 1) % pts.length]).d <= t) return true;
+    }
+    return false;
+  }
+  if (prim.k === 'arc') {
+    const d = Math.hypot(p.x - prim.c.x, p.y - prim.c.y);
+    const full = Math.abs(prim.a1 - prim.a0) >= Math.PI * 2 - 1e-9;
+    if (prim.fill && full && d <= prim.r + t) return true;
+    if (Math.abs(d - prim.r) > t) return false;
+    return arcContainsAngle(prim.a0, prim.a1, prim.ccw, Math.atan2(p.y - prim.c.y, p.x - prim.c.x));
+  }
+  if (prim.k === 'text') {
+    const local = rotate({ x: p.x - prim.at.x, y: p.y - prim.at.y }, -(prim.angle ?? 0));
+    const b = textBox(prim, zoom);
+    return local.x >= b.x0 - t && local.x <= b.x1 + t && local.y >= b.y0 - t && local.y <= b.y1 + t;
+  }
+  const local = rotate({ x: p.x - prim.at.x, y: p.y - prim.at.y }, -(prim.angle ?? 0));
+  return local.x >= -t && local.x <= prim.w + t && local.y >= -t && local.y <= prim.h + t;
+}
+
+/**
+ * The top primitive with a `ref` under plan point p: highest `pick` wins,
+ * then the one drawn last. `tol` is in plan inches; `zoom` (px/inch) sizes
+ * pixel-based strokes and text.
+ */
+export function hitTest(prims: Prim[], p: Vec2, tol: number, zoom = 1): Prim | null {
+  let best: Prim | null = null;
+  let bestPick = -Infinity;
+  for (let i = 0; i < prims.length; i++) {
+    const prim = prims[i];
+    if (!prim.ref) continue;
+    const pick = prim.pick ?? 0;
+    if (pick < bestPick) continue;
+    if (primHit(prim, p, tol, zoom)) {
+      best = prim;
+      bestPick = pick;
+    }
+  }
+  return best;
+}
+
+export interface Rect {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+function primPoints(prim: Prim, zoom: number): Vec2[] {
+  if (prim.k === 'poly') return prim.pts;
+  if (prim.k === 'arc') {
+    const full = Math.abs(prim.a1 - prim.a0) >= Math.PI * 2 - 1e-9;
+    let sweep = prim.ccw ? prim.a1 - prim.a0 : prim.a0 - prim.a1;
+    if (full) sweep = Math.PI * 2;
+    else sweep = ((sweep % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+    const out: Vec2[] = [];
+    const n = 24;
+    for (let i = 0; i <= n; i++) {
+      const a = prim.a0 + (prim.ccw ? 1 : -1) * (sweep * i) / n;
+      out.push({ x: prim.c.x + Math.cos(a) * prim.r, y: prim.c.y + Math.sin(a) * prim.r });
+    }
+    return out;
+  }
+  if (prim.k === 'text') {
+    const b = textBox(prim, zoom);
+    return [
+      { x: b.x0, y: b.y0 },
+      { x: b.x1, y: b.y0 },
+      { x: b.x1, y: b.y1 },
+      { x: b.x0, y: b.y1 },
+    ].map((q) => {
+      const r = rotate(q, prim.angle ?? 0);
+      return { x: r.x + prim.at.x, y: r.y + prim.at.y };
+    });
+  }
+  return [
+    { x: 0, y: 0 },
+    { x: prim.w, y: 0 },
+    { x: prim.w, y: prim.h },
+    { x: 0, y: prim.h },
+  ].map((q) => {
+    const r = rotate(q, prim.angle ?? 0);
+    return { x: r.x + prim.at.x, y: r.y + prim.at.y };
+  });
+}
+
+const inRect = (p: Vec2, r: Rect): boolean => p.x >= r.minX && p.x <= r.maxX && p.y >= r.minY && p.y <= r.maxY;
+
+function segmentsCross(a: Vec2, b: Vec2, c: Vec2, d: Vec2): boolean {
+  const o = (p: Vec2, q: Vec2, r: Vec2): number => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  const d1 = o(c, d, a);
+  const d2 = o(c, d, b);
+  const d3 = o(a, b, c);
+  const d4 = o(a, b, d);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+function primTouchesRect(prim: Prim, r: Rect, zoom: number): boolean {
+  const pts = primPoints(prim, zoom);
+  if (pts.some((p) => inRect(p, r))) return true;
+  const corners = [
+    { x: r.minX, y: r.minY },
+    { x: r.maxX, y: r.minY },
+    { x: r.maxX, y: r.maxY },
+    { x: r.minX, y: r.maxY },
+  ];
+  const closed = prim.k !== 'poly' || !!prim.closed;
+  if (closed && pts.length >= 3 && corners.some((c) => pointInPolygon(c, pts))) return true;
+  const n = closed ? pts.length : pts.length - 1;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    for (let j = 0; j < 4; j++) if (segmentsCross(a, b, corners[j], corners[(j + 1) % 4])) return true;
+  }
+  return false;
+}
+
+function primInsideRect(prim: Prim, r: Rect, zoom: number): boolean {
+  return primPoints(prim, zoom).every((p) => inRect(p, r));
+}
+
+const refKey = (r: EntityRef): string => `${r.type}\u0000${r.id}`;
+
+/**
+ * Entities selected by a marquee: 'window' (dragged left to right) takes
+ * entities whose every primitive lies inside the rectangle; 'crossing'
+ * (right to left) takes entities with any primitive touching it.
+ */
+export function primsInRect(prims: Prim[], rect: Rect, mode: 'window' | 'crossing', zoom = 1): EntityRef[] {
+  const groups = new Map<string, { ref: EntityRef; prims: Prim[] }>();
+  for (const p of prims) {
+    if (!p.ref) continue;
+    const k = refKey(p.ref);
+    let g = groups.get(k);
+    if (!g) groups.set(k, (g = { ref: p.ref, prims: [] }));
+    g.prims.push(p);
+  }
+  const out: EntityRef[] = [];
+  for (const g of groups.values()) {
+    const ok = mode === 'window' ? g.prims.every((p) => primInsideRect(p, rect, zoom)) : g.prims.some((p) => primTouchesRect(p, rect, zoom));
+    if (ok) out.push(g.ref);
+  }
+  return out;
+}
+
+/** Center of the bounds of all prims owned by any of `refs`, or null. */
+export function refsCenter(prims: Prim[], refs: EntityRef[]): Vec2 | null {
+  const keys = new Set(refs.map(refKey));
+  const b = primBounds(prims.filter((p) => p.ref && keys.has(refKey(p.ref))));
+  return b ? { x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2 } : null;
+}
+
+/**
+ * Render prims into a new canvas of the given CSS size, fitted with padding
+ * (used for library thumbnails).
+ */
+export function renderThumbnail(prims: Prim[], width: number, height: number, opts: { padding?: number; background?: string } = {}): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+  beginFrame(ctx, dpr);
+  if (opts.background) {
+    ctx.fillStyle = opts.background;
+    ctx.fillRect(0, 0, width, height);
+  }
+  const b = primBounds(prims.filter((p) => p.k !== 'text'));
+  if (!b) return canvas;
+  const pad = opts.padding ?? 6;
+  const bw = Math.max(b.maxX - b.minX, 1);
+  const bh = Math.max(b.maxY - b.minY, 1);
+  const zoom = Math.min((width - pad * 2) / bw, (height - pad * 2) / bh);
+  const origin = { x: (b.minX + b.maxX) / 2 - width / 2 / zoom, y: (b.minY + b.maxY) / 2 - height / 2 / zoom };
+  renderPrims(ctx, prims, { zoom, origin });
+  return canvas;
+}
