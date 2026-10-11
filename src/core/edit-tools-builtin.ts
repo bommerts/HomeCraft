@@ -15,21 +15,13 @@ import { commands, entityTypes, registerTool, type DragSession, type ToolPointer
 import { primHit } from './render2d';
 import { parseAngle, parseLength, formatLength } from './units';
 import { sectionsFor } from './ui/panels';
-import { renderSections } from './ui/fields';
+import { openSpecDialog } from './ui/spec-dialog';
 
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number };
 const refKey = (r: EntityRef): string => `${r.type}:${r.id}`;
 const sameRef = (a: EntityRef, b: EntityRef): boolean => a.type === b.type && a.id === b.id;
 
 // ---------------------------------------------------------------- helpers
-
-function titleOf(app: App, r: EntityRef): string {
-  try {
-    return entityTypes.get(r.type)?.title(app, r.id) ?? r.type;
-  } catch {
-    return r.type;
-  }
-}
 
 /** Plan bounds of an entity: its `bounds` hook, else the bounds of its prims on screen. */
 export function boundsOf(app: App, r: EntityRef): Bounds | null {
@@ -93,55 +85,11 @@ const planVisible = (app: App): boolean => app.layout === 'plan' || app.layout =
 // ---------------------------------------------------------------- Open Object
 
 /**
- * Open Object (Ctrl+E, double-click): the entity's own dialog when it has
- * one, else a Specification dialog built from its property sections.
+ * Open Object (Ctrl+E, double-click, Edit Toolbar): the Specification dialog
+ * (spec-dialog.ts), which runs an entity's own open() when it has one.
  */
 export function openObject(app: App, refs: EntityRef[]): void {
-  if (!refs.length) return;
-  const first = refs[0];
-  const t = entityTypes.get(first.type);
-  if (refs.length === 1 && t?.open) {
-    t.open(app, first.id);
-    return;
-  }
-  if (refs.length > 1 && !refs.every((r) => r.type === first.type)) {
-    app.ui.showPanel('properties');
-    return;
-  }
-  const title = refs.length > 1 ? `${refs.length} ${titleOf(app, first)} Specification` : `${titleOf(app, first)} Specification`;
-  let open = true;
-  void app.ui
-    .dialog({
-      title,
-      width: '520px',
-      body: (el) => {
-        el.classList.add('spec-dialog-body');
-        const host = document.createElement('div');
-        el.append(host);
-        let initial = true;
-        const render = (): void => {
-          // The dialog body is filled before it is attached; later refreshes only while it is open.
-          if (!open || (!initial && !host.isConnected)) return;
-          initial = false;
-          const active = document.activeElement;
-          if (active && host.contains(active) && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
-          if (!entityTypes.get(first.type)?.exists(app, first.id)) return;
-          host.replaceChildren();
-          const sections = sectionsFor(app, first);
-          if (sections.length) renderSections(host, sections);
-          else {
-            const p = document.createElement('p');
-            p.className = 'muted';
-            p.textContent = 'This object has no editable properties.';
-            host.append(p);
-          }
-        };
-        render();
-        app.store.onChange(() => setTimeout(render, 0));
-      },
-      buttons: [{ id: 'ok', label: 'OK', primary: true }],
-    })
-    .then(() => (open = false));
+  if (refs.length) openSpecDialog(app, refs);
 }
 
 // ---------------------------------------------------------------- Copy/Paste and Multiple Copy modes

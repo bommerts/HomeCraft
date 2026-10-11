@@ -16,7 +16,6 @@ import { primBounds, type EntityRef, type Prim } from '../drawing';
 import { scale, sub, type Vec2 } from '../geometry';
 import { commands, registerCommand, registerTool, type SnapOptions, type SnapResult } from '../registry';
 import { activeViewType } from './chief-toolbars';
-import { openObject } from '../edit-tools-builtin';
 
 // ---------------------------------------------------------------- focus tracking
 
@@ -245,15 +244,7 @@ registerCommand({
     f?.select();
   },
 });
-registerCommand({
-  id: 'edit.openObject',
-  label: 'Open Object',
-  menu: 'Edit',
-  order: 17,
-  description: 'Open the specification dialog of the selected object.',
-  enabled: (app) => app.selection.length > 0,
-  run: (app) => openObject(app, app.selection),
-});
+// edit.openObject (Open Object, Ctrl+E) is registered by the dialogs branch in ./spec-dialog.
 registerCommand({
   id: 'edit.pasteHold',
   label: 'Paste Hold Position',

@@ -29,6 +29,7 @@ import {
 } from './chief-toolbars';
 import { focusedView, onFocusedViewChange } from './chief-commands';
 import { withHotkey, hotkeyText } from './chief-hotkeys';
+import { openDefaults as openDefaultSettings } from './defaults-dialog';
 import { installChiefUi, setToolbar, statusHelp } from './chief-ui';
 import { openContextMenu, type MenuEntry } from './contextmenu';
 import { iconFor } from './icons';
@@ -462,12 +463,12 @@ export class Toolbar {
     return wrap;
   }
 
-  /** Double-click a parent: its defaults dialog (a command), else Default Settings. */
+  /** Double-click a parent: its defaults dialog (a command), else Default Settings filtered to the family. */
   private openDefaults(spec: ParentSpec): void {
     this.closeFlyout();
     const d = spec.defaults;
     if (d && commands.get(d)) this.app.runCommand(d);
-    else if (commands.get('edit.defaults')) this.app.runCommand('edit.defaults');
+    else openDefaultSettings(spec.label, this.app);
   }
 
   private openFlyout(anchor: HTMLElement, spec: ParentSpec): void {

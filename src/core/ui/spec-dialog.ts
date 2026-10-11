@@ -235,6 +235,7 @@ registerCommand({
   menu: 'Edit',
   order: 16,
   key: 'Ctrl+E',
+  description: 'Open the specification dialog of the selected object.',
   enabled: (app) => planShowing(app) && app.selection.length > 0,
   run: (app) => openSpecDialog(app, app.selection),
 });
