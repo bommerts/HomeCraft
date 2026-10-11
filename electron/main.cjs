@@ -5,7 +5,7 @@ const { app, BrowserWindow, dialog, ipcMain, Menu } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
-const FILTERS = [{ name: 'House Designer plan', extensions: ['house'] }];
+const FILTERS = [{ name: 'Open 3D House Designer plan', extensions: ['house'] }];
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -13,7 +13,7 @@ function createWindow() {
     height: 920,
     minWidth: 900,
     minHeight: 600,
-    title: 'House Designer',
+    title: 'Open 3D House Designer',
     backgroundColor: '#f7f6f2',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

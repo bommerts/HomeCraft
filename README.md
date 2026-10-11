@@ -1,4 +1,4 @@
-# House Designer
+# Open 3D House Designer
 
 Draw a house in 2D and walk through it in 3D. Windows desktop app built with
 TypeScript, [three.js](https://threejs.org/) and [Electron](https://www.electronjs.org/)

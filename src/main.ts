@@ -79,7 +79,7 @@ store.onChange(() => {
 function updateTitle(): void {
   const name = filePath ? filePath.split(/[\\/]/).pop()!.replace(/\.house$/i, '') : 'Untitled';
   const dirty = store.revision !== savedRevision ? ' •' : '';
-  const title = `${name}${dirty} — House Designer`;
+  const title = `${name}${dirty} — Open 3D House Designer`;
   document.title = title;
   void desktop?.setTitle(title);
 }

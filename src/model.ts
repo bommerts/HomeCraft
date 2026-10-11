@@ -214,7 +214,7 @@ export function clampOpening(w: Wall, o: Opening): void {
 
 function sanitize(raw: PlanData): PlanData {
   if (!raw || raw.version !== 1 || !Array.isArray(raw.walls) || !Array.isArray(raw.openings)) {
-    throw new Error('This file is not a House Designer plan.');
+    throw new Error('This file is not a Open 3D House Designer plan.');
   }
   return {
     version: 1,
