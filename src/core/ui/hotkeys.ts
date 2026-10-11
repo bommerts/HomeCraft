@@ -22,6 +22,7 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   'file.open': ['Ctrl+O'],
   'file.save': ['Ctrl+S'],
   'file.saveAs': ['Ctrl+Shift+S'],
+  'window.closeView': ['Ctrl+W', 'Ctrl+F4'],
   'view.close': ['Ctrl+W', 'Ctrl+F4'],
   'cameras.exitView': ['Ctrl+W', 'Ctrl+F4'],
   'layout.sendToLayout': ['Ctrl+U'],
@@ -50,6 +51,7 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   'tools.toolSearch': ['Ctrl+F'],
   // View
   'view.refresh': ['F5'],
+  'window.side.library-browser': ['Ctrl+L'],
   'view.libraryBrowser': ['Ctrl+L'],
   'interior.library': ['Ctrl+L'],
   // Window

@@ -10,6 +10,7 @@ import {
   CHIEF_MENUS,
   fallbackPath,
   GROUP_FALLBACK,
+  isDynamicRef,
   KNOWN_SIDE_PANELS,
   layoutRefs,
   PLACED_ELSEWHERE,
@@ -260,7 +261,7 @@ export function unplacedItems(): { path: string[]; entry: FallbackEntry }[] {
   const placed = placedRefs();
   const out: { path: string[]; entry: FallbackEntry }[] = [];
   for (const c of commands.all()) {
-    if (placed.has(c.id)) continue;
+    if (placed.has(c.id) || isDynamicRef(c.id)) continue;
     out.push({ path: fallbackPath(c.menu, c.label), entry: { label: c.label, ref: c.id, order: c.order ?? 100 } });
   }
   for (const t of tools.all()) {
@@ -457,7 +458,7 @@ function dynamicItems(app: App, source: 'windows' | 'side-windows'): DynamicItem
     return sidePanels
       .sorted()
       .filter((p) => !KNOWN_SIDE_PANELS.includes(p.id))
-      .map((p) => ({ label: ((p as { title?: string }).title ?? p.label).replace(/&/g, '&&'), ref: `panel:${p.id}` }));
+      .map((p) => ({ label: ((p as { title?: string }).title ?? p.label).replace(/&/g, '&&'), ref: commands.get(`window.side.${p.id}`) ? `window.side.${p.id}` : `panel:${p.id}` }));
   }
   const views = viewsApi(app);
   if (views?.list) {
@@ -470,7 +471,7 @@ function dynamicItems(app: App, source: 'windows' | 'side-windows'): DynamicItem
       checked: v.id === activeId,
       run: () => views.activate?.(v.id),
     }));
-    if (list.length > 8) items.push({ label: '&More Windows…', ref: 'window.more' });
+    if (list.length > 8) items.push({ label: '&More Windows…', ref: commands.get('window.moreWindows') ? 'window.moreWindows' : 'window.more' });
     return items;
   }
   return WINDOW_LIST_FALLBACK.filter((w) => isRegistered(w.ref)).map((w, i) => ({

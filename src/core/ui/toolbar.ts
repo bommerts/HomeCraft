@@ -170,7 +170,24 @@ function isActiveTool(app: App, id: string): boolean {
   return app.tool === id;
 }
 
+/**
+ * Toolbar buttons that toggle one of the view-tabs branch's side windows
+ * (Chief's View Tools): button id → side window id.
+ */
+export const SIDE_WINDOW_BUTTONS: Readonly<Record<string, string>> = {
+  'interior.library': 'library-browser',
+  'cameras.panel': 'project-browser',
+  'panel.layers': 'layers',
+};
+
+function sideWindowsOf(app: App): App['ui']['sideWindows'] | undefined {
+  return (app.ui as Partial<App['ui']>).sideWindows;
+}
+
 function commandState(app: App, id: string): { enabled: boolean; checked: boolean } {
+  const side = SIDE_WINDOW_BUTTONS[id];
+  const sw = side ? sideWindowsOf(app) : undefined;
+  if (side && sw) return { enabled: true, checked: sw.isOpen(side) };
   const c = commands.get(id);
   if (!c) return { enabled: true, checked: false };
   try {
@@ -182,6 +199,9 @@ function commandState(app: App, id: string): { enabled: boolean; checked: boolea
 
 /** Activate a tool or run a command by id. */
 export function activate(app: App, id: string): void {
+  const side = SIDE_WINDOW_BUTTONS[id];
+  const sw = side ? sideWindowsOf(app) : undefined;
+  if (side && sw) return sw.toggle(side);
   if (id === 'panel.layers') return app.ui.showPanel('layers');
   if (tools.get(id)) return app.setTool(id);
   const c = commands.get(id);

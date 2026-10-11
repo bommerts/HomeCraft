@@ -126,9 +126,9 @@ const FILE: MenuSpec[] = [
   M('Open &Recent Documents', [I('Clear Recent Documents', 'file.clearRecent'), X('Clear Pinned Documents')]),
   I('Open Sa&mple Plan', 'file.sample'),
   S,
-  I('&Close View', ['view.close', 'cameras.exitView']),
-  I('Close All 3D Views', 'view.closeAll3d'),
-  I('Close All Views', 'view.closeAll'),
+  I('&Close View', ['window.closeView', 'view.close', 'cameras.exitView']),
+  I('Close All 3D Views', ['window.closeAll3d', 'view.closeAll3d']),
+  I('Close All Views', ['window.closeAll', 'view.closeAll']),
   S,
   I('&Save', 'file.save'),
   I('Save &As…', 'file.saveAs'),
@@ -179,7 +179,7 @@ const FILE: MenuSpec[] = [
   I('Export Materials List…', 'estimating.export'),
   S,
   I('Sen&d to Layout', ['layout.sendToLayout', 'layout.addPlan', 'layout.add3d']),
-  I('Show in Project Browser', 'view.showInProjectBrowser'),
+  I('Show in Project Browser', ['window.showInProjectBrowser', 'view.showInProjectBrowser']),
   S,
   M('&Print', [
     I('&Print…', 'layout.print'),
@@ -796,14 +796,15 @@ const THREE_D: MenuSpec[] = [
 const VIEW: MenuSpec[] = [
   I('&Refresh Display', 'view.refresh'),
   S,
-  I('&Library Browser', ['view.libraryBrowser', 'interior.library']),
-  I('&Project Browser', ['view.projectBrowser', 'cameras.panel']),
+  I('&Library Browser', ['window.side.library-browser', 'view.libraryBrowser', 'interior.library']),
+  I('&Project Browser', ['window.side.project-browser', 'view.projectBrowser', 'cameras.panel']),
   I('&Tool Palette', 'view.toolPalette'),
-  I('Active Layer &Display Options', ['view.layerDisplay', 'panel:layers']),
+  I('Active Layer &Display Options', ['window.side.layers', 'view.layerDisplay', 'panel:layers']),
   X('Walkthrough Preview'),
   I('Action &History', 'view.actionHistory'),
-  I('Object Propert&ies', ['view.objectProperties', 'panel:properties']),
+  I('Object Propert&ies', ['window.side.properties', 'view.objectProperties', 'panel:properties']),
   { kind: 'dynamic', source: 'side-windows' },
+  I('Restore Side Windows', 'window.restoreSideWindows'),
   S,
   I('&Status Bar', 'view.statusBar'),
   X('Scrollbars'),
@@ -1088,7 +1089,16 @@ export const WINDOW_LIST_FALLBACK: readonly { label: string; ref: string }[] = [
 ];
 
 /** Side panels the View menu already covers (by id). Others are listed after Object Properties. */
-export const KNOWN_SIDE_PANELS: readonly string[] = ['library', 'cameras', 'properties', 'layers', 'openings-library', 'estimate', 'materials'];
+export const KNOWN_SIDE_PANELS: readonly string[] = ['library', 'cameras', 'properties', 'layers', 'openings-library', 'estimate', 'materials', 'library-browser', 'project-browser'];
+
+/**
+ * Commands that menus show through a dynamic list rather than by id: the view
+ * tabs' open-view list (window.view1…8) and the side-window toggles
+ * (window.side.<panel>) that the View menu lists after Object Properties.
+ */
+export function isDynamicRef(id: string): boolean {
+  return /^window.viewd+$/.test(id) || id.startsWith('window.side.');
+}
 
 /** Every ref the static table names (for completeness checks and fallbacks). */
 export function layoutRefs(): Set<string> {
