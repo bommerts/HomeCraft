@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>House Designer</title>
+  </head>
+  <body>
+    <div id="app">
+      <header id="toolbar">
+        <div class="group">
+          <button data-action="new" title="New plan (Ctrl+N)">New</button>
+          <button data-action="open" title="Open plan (Ctrl+O)">Open</button>
+          <button data-action="save" title="Save plan (Ctrl+S)">Save</button>
+          <button data-action="sample" title="Load a sample house">Sample</button>
+        </div>
+        <div class="group">
+          <button data-action="undo" title="Undo (Ctrl+Z)">Undo</button>
+          <button data-action="redo" title="Redo (Ctrl+Y)">Redo</button>
+        </div>
+        <div class="group" id="tools">
+          <button data-tool="select" title="Select / move (V)">Select</button>
+          <button data-tool="wall" title="Draw walls (W)">Wall</button>
+          <button data-tool="door" title="Place doors (D)">Door</button>
+          <button data-tool="window" title="Place windows (N)">Window</button>
+        </div>
+        <div class="group" id="views">
+          <button data-view="plan" title="Floor plan only (1)">Plan</button>
+          <button data-view="split" title="Plan and 3D side by side (2)">Split</button>
+          <button data-view="3d" title="3D only (3)">3D</button>
+          <button data-action="walk" class="primary" title="Walk through in first person (4)">Walk through</button>
+        </div>
+      </header>
+      <main id="workspace" class="view-split">
+        <section id="plan-pane">
+          <canvas id="plan-canvas"></canvas>
+          <div id="length-entry" hidden></div>
+        </section>
+        <section id="view-pane">
+          <div id="view-host"></div>
+          <div id="walk-hint" hidden>
+            <strong>Click to walk</strong>
+            <span>W A S D to move · mouse to look · Shift to run · Esc to stop</span>
+          </div>
+        </section>
+        <aside id="props" hidden></aside>
+      </main>
+      <footer id="statusbar">
+        <span id="status-hint"></span>
+        <span id="status-coords"></span>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

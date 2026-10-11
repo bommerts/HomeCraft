@@ -1,0 +1,291 @@
+:root {
+  --bg: #f7f6f2;
+  --panel: #ffffff;
+  --line: #dedbd2;
+  --text: #2a2925;
+  --muted: #6f6c63;
+  --accent: #2f7de1;
+  --accent-soft: #e3eefc;
+  --danger: #c2412d;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-size: 13px;
+  color: var(--text);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+#app {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  height: 100%;
+}
+
+/* ---------------------------------------------------------------- toolbar */
+
+#toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+#toolbar .group {
+  display: flex;
+  gap: 2px;
+  padding-right: 10px;
+  border-right: 1px solid var(--line);
+}
+
+#toolbar .group:last-child {
+  border-right: none;
+  margin-left: auto;
+  padding-right: 0;
+}
+
+button {
+  font: inherit;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 5px 11px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #f0eee8;
+}
+
+button.active {
+  background: var(--accent-soft);
+  border-color: #b9d3f6;
+  color: #1d5fb8;
+  font-weight: 600;
+}
+
+button.primary {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+button.primary:hover {
+  background: #2569c2;
+}
+
+button.primary.active {
+  background: #2a2925;
+  border-color: #2a2925;
+  color: #fff;
+}
+
+/* ---------------------------------------------------------------- workspace */
+
+#workspace {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  min-height: 0;
+}
+
+#plan-pane,
+#view-pane {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#plan-pane {
+  border-right: 1px solid var(--line);
+}
+
+#plan-canvas {
+  display: block;
+  outline: none;
+  touch-action: none;
+}
+
+#view-host {
+  position: absolute;
+  inset: 0;
+}
+
+#view-host canvas {
+  display: block;
+}
+
+#workspace.view-plan {
+  grid-template-columns: 1fr 0;
+}
+
+#workspace.view-3d {
+  grid-template-columns: 0 1fr;
+}
+
+#workspace.view-plan #view-pane,
+#workspace.view-3d #plan-pane {
+  visibility: hidden;
+}
+
+/* Walk-through: full-size 3D with the plan as a mini-map in the corner. */
+#workspace.view-walk {
+  grid-template-columns: 1fr;
+}
+
+#workspace.view-walk #view-pane {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+#workspace.view-walk #plan-pane {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  width: 300px;
+  height: 220px;
+  z-index: 2;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+}
+
+#walk-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: rgba(20, 24, 30, 0.35);
+  color: #fff;
+  cursor: pointer;
+  z-index: 1;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+}
+
+#walk-hint[hidden] {
+  display: none;
+}
+
+#walk-hint strong {
+  font-size: 22px;
+}
+
+#length-entry {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--text);
+  color: #fff;
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+/* ---------------------------------------------------------------- properties */
+
+#props {
+  position: absolute;
+  top: 12px;
+  right: calc(50% + 12px);
+  width: 220px;
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 3;
+}
+
+#workspace.view-plan #props {
+  right: 12px;
+}
+
+#workspace.view-3d #props,
+#workspace.view-walk #props {
+  display: none;
+}
+
+#props h3 {
+  margin: 0 0 2px;
+  font-size: 13px;
+}
+
+#props .field {
+  display: grid;
+  grid-template-columns: 80px 1fr;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+
+#props input {
+  font: inherit;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--text);
+}
+
+#props input:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+
+#props input.invalid {
+  border-color: var(--danger);
+}
+
+#props button {
+  border-color: var(--line);
+  text-align: left;
+}
+
+#props button.danger {
+  color: var(--danger);
+}
+
+/* ---------------------------------------------------------------- status bar */
+
+#statusbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 5px 12px;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+#status-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+[hidden] {
+  display: none !important;
+}

@@ -1,0 +1,24 @@
+{
+  "name": "house-designer",
+  "productName": "House Designer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Draw houses in 2D and walk through them in 3D.",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "start": "npm run build && electron .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.170.0",
+    "electron": "^33.2.0",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}
