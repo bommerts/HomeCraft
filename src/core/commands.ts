@@ -8,17 +8,13 @@
 
 import type { App, UnitSystem } from './app';
 import type { PlanSettings } from './model';
-import {
-  commands,
-  defaultsSections,
-  prefsSections,
-  registerCommand,
-  registerDefaultsSection,
-  registerPrefsSection,
-  tools,
-  type PropSection,
-} from './registry';
-import { renderSections } from './ui/fields';
+import { DEFAULT_PREFS } from './prefs';
+import { commands, registerCommand, registerDefaultsSection, registerPrefsSection, tools } from './registry';
+import { openDefaults } from './ui/defaults-dialog';
+import { resetDialogPlacements } from './ui/dialog';
+import { openPreferences as openPreferencesDialog } from './ui/prefs-dialog';
+// Specification dialogs: the Open Object command (edit.openObject), double-click in 3D, Enter.
+import './ui/spec-dialog';
 
 export interface CoreActions {
   newPlan(): void | Promise<void>;
@@ -113,49 +109,14 @@ registerCommand({ id: 'help.about', label: 'About Open 3D House Designer', menu:
 // ---------------------------------------------------------------------------
 // Dialogs
 
-/** Re-renders the open Preferences dialog (sections can depend on other prefs, e.g. units). */
-let refreshPrefsDialog: (() => void) | null = null;
-let prefsSubscribed = false;
-
-export async function openPreferences(app: App): Promise<void> {
-  if (!prefsSubscribed) {
-    prefsSubscribed = true;
-    app.prefs.onChange(() => refreshPrefsDialog?.());
-  }
-  const sections = (): PropSection[] => prefsSections.sorted().map((s) => ({ title: s.title, fields: s.fields(app) }));
-  await app.ui.dialog({
-    title: 'Preferences',
-    width: '460px',
-    body: (el) => {
-      const host = document.createElement('div');
-      el.append(host);
-      const render = (): void => {
-        host.replaceChildren();
-        renderSections(host, sections());
-      };
-      render();
-      // After the change that triggered it has finished (the field may still be committing).
-      refreshPrefsDialog = () => setTimeout(() => host.isConnected && render(), 0);
-    },
-    buttons: [{ id: 'ok', label: 'Close', primary: true }],
-  });
-  refreshPrefsDialog = null;
+/** Edit > Preferences (Chief-style paneled dialog, core/ui/prefs-dialog.ts). */
+export async function openPreferences(app: App, panel?: string): Promise<void> {
+  openPreferencesDialog(panel, app);
 }
 
-export async function openDefaultSettings(app: App): Promise<void> {
-  const sections: PropSection[] = defaultsSections.sorted().map((s, i) => ({ title: s.title, fields: s.fields(app), collapsed: i > 3 }));
-  await app.ui.dialog({
-    title: 'Default Settings',
-    body: (el) => {
-      const p = document.createElement('p');
-      p.className = 'muted';
-      p.textContent = 'Defaults for new walls, floors, doors and windows in this plan. Saved with the plan; changes can be undone.';
-      el.append(p);
-    },
-    sections,
-    width: '480px',
-    buttons: [{ id: 'ok', label: 'Close', primary: true }],
-  });
+/** Edit > Default Settings (X18 searchable tree, core/ui/defaults-dialog.ts). */
+export async function openDefaultSettings(app: App, filter?: string): Promise<void> {
+  openDefaults(filter, app);
 }
 
 function showShortcuts(app: App): void {
@@ -227,8 +188,10 @@ export const METRIC_GRID = 10 / 25.4;
 
 registerPrefsSection({
   id: 'core',
-  title: 'Units and Drawing',
+  title: 'Units',
   order: 0,
+  path: ['New Plans'],
+  keywords: ['units', 'metric', 'imperial', 'fraction'],
   fields: (app) => {
     const units = app.prefs.get('units');
     return [
@@ -268,11 +231,94 @@ registerPrefsSection({
               set: (v: string) => app.prefs.set('fraction', Number(v)),
             },
           ]),
-      { kind: 'length', label: 'Snap grid', value: app.prefs.get('grid'), min: 0.03, set: (v) => app.prefs.set('grid', v) },
-      { kind: 'checkbox', label: 'Show grid', value: !!app.prefs.get('showGrid'), set: (v) => app.prefs.set('showGrid', v) },
-      { kind: 'checkbox', label: 'Autosave between sessions', value: !!app.prefs.get('autosave'), set: (v) => app.prefs.set('autosave', v) },
     ];
   },
+});
+
+// Chief's Preferences panels for the rest (core/ui/settings-trees.ts places them by id).
+registerPrefsSection({
+  id: 'core.snap',
+  title: 'Grid Snaps',
+  order: 1,
+  path: ['Snap Properties'],
+  keywords: ['grid', 'snap'],
+  fields: (app) => [
+    { kind: 'length', label: 'Snap grid', value: app.prefs.get('grid'), min: 0.03, set: (v) => app.prefs.set('grid', v) },
+    { kind: 'checkbox', label: 'Show grid', value: !!app.prefs.get('showGrid'), set: (v) => app.prefs.set('showGrid', v) },
+  ],
+});
+
+registerPrefsSection({
+  id: 'core.autosave',
+  title: 'Auto Save',
+  order: 2,
+  path: ['File Management'],
+  fields: (app) => [
+    { kind: 'checkbox', label: 'Autosave between sessions', value: !!app.prefs.get('autosave'), set: (v) => app.prefs.set('autosave', v) },
+  ],
+});
+
+registerPrefsSection({
+  id: 'core.dialogs',
+  title: 'Dialogs',
+  order: 3,
+  path: ['Dialogs/Side Windows'],
+  fields: (app) => [
+    {
+      kind: 'select',
+      label: 'Save Dialog Size/Position',
+      value: String(app.prefs.get('dialogMemory') ?? 'always'),
+      options: [
+        { value: 'always', label: 'Always' },
+        { value: 'session', label: 'Per Session' },
+        { value: 'never', label: 'Never' },
+      ],
+      set: (v) => app.prefs.set('dialogMemory', v),
+    },
+    {
+      kind: 'checkbox',
+      label: 'Open Dialogs to the Last Panel Visited',
+      value: !!app.prefs.get('dialogLastPanel'),
+      set: (v) => app.prefs.set('dialogLastPanel', v),
+    },
+    {
+      kind: 'select',
+      label: 'Dialog Previews',
+      value: app.prefs.get('dialogPreview') === 'vector' ? 'vector' : 'standard',
+      options: [
+        { value: 'standard', label: 'Standard' },
+        { value: 'vector', label: 'Vector View' },
+      ],
+      set: (v) => app.prefs.set('dialogPreview', v),
+    },
+  ],
+});
+
+registerPrefsSection({
+  id: 'core.reset',
+  title: 'Reset Options',
+  order: 99,
+  path: ['Reset Options'],
+  fields: (app) => [
+    {
+      kind: 'button',
+      label: 'Reset Dialog Sizes',
+      run: () => {
+        resetDialogPlacements();
+        app.ui.toast('Dialog sizes and positions are reset.', 'success');
+      },
+    },
+    {
+      kind: 'button',
+      label: 'Reset Preferences…',
+      danger: true,
+      run: async () => {
+        if (!(await app.ui.confirm('Restore all preferences to the values originally installed with the program?', 'Reset Preferences'))) return;
+        for (const [k, v] of Object.entries(DEFAULT_PREFS)) if (k !== 'recentFiles') app.prefs.set(k, structuredClone(v));
+        for (const k of ['dialogMemory', 'dialogLastPanel', 'dialogPreview']) app.prefs.set(k, undefined);
+      },
+    },
+  ],
 });
 
 // ---------------------------------------------------------------------------

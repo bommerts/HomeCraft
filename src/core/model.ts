@@ -360,8 +360,13 @@ export class PlanStore {
   /** Bumps on every change so views can cheaply tell whether to rebuild. */
   revision = 0;
 
-  onChange(fn: Listener): void {
+  /** Listen to every change; returns a function that stops listening. */
+  onChange(fn: Listener): () => void {
     this.listeners.push(fn);
+    return () => {
+      const i = this.listeners.indexOf(fn);
+      if (i >= 0) this.listeners.splice(i, 1);
+    };
   }
 
   /** Called after a whole new plan is loaded (new/open/template). */
@@ -372,7 +377,7 @@ export class PlanStore {
   private emit(): void {
     this.derivedCache.clear();
     this.revision += 1;
-    for (const fn of this.listeners) fn();
+    for (const fn of [...this.listeners]) fn();
   }
 
   private snapshot(): string {
@@ -414,6 +419,8 @@ export class PlanStore {
   }
 
   private pushUndo(snap: string): void {
+    // Inside a transaction the whole transaction becomes one step on commitTransaction().
+    if (this.txBases.length) return;
     this.undoStack.push(snap);
     if (this.undoStack.length > 200) this.undoStack.shift();
     this.redoStack = [];
@@ -449,6 +456,56 @@ export class PlanStore {
     this.emit();
   }
 
+  // --- Agent D: transactions (specification dialogs) -----------------------
+  //
+  // A transaction groups any number of commits (and drag previews) into ONE
+  // undo step. Every commit still applies, normalizes and notifies listeners
+  // at once, so views update live (a dialog's preview, the plan behind it),
+  // but nothing is pushed on the undo stack until commitTransaction(), and
+  // rollbackTransaction() restores the plan as it was at beginTransaction().
+  // Transactions nest: an inner commit folds into the outer one, an inner
+  // rollback restores the inner start. Undo/redo are ignored meanwhile.
+
+  /** Snapshots at the start of each open transaction (outermost first). */
+  private txBases: string[] = [];
+
+  /** True while a transaction is open. */
+  get inTransaction(): boolean {
+    return this.txBases.length > 0;
+  }
+
+  /** Start grouping commits into one undo step. */
+  beginTransaction(): void {
+    this.txBases.push(this.snapshot());
+  }
+
+  /**
+   * Close the innermost transaction keeping its changes. Closing the
+   * outermost one records a single undo step when the plan changed.
+   * Returns true if the transaction changed the plan.
+   */
+  commitTransaction(): boolean {
+    const base = this.txBases.pop();
+    if (base === undefined) return false;
+    const changed = this.snapshot() !== base;
+    if (!this.txBases.length && changed) {
+      this.pushUndo(base);
+      // Listeners (Undo menu state, title) learn about the new undo step.
+      this.emit();
+    }
+    return changed;
+  }
+
+  /** Close the innermost transaction and restore the plan to its start. */
+  rollbackTransaction(): void {
+    const base = this.txBases.pop();
+    if (base === undefined) return;
+    this.previewBase = null;
+    if (this.snapshot() === base) return;
+    this.restore(base);
+    this.emit();
+  }
+
   get canUndo(): boolean {
     return this.undoStack.length > 0;
   }
@@ -456,9 +513,9 @@ export class PlanStore {
     return this.redoStack.length > 0;
   }
 
-  /** Undo/redo are ignored while a drag preview is open (cancel the drag first). */
+  /** Undo/redo are ignored while a drag preview or a transaction is open (cancel the drag first). */
   undo(): void {
-    if (this.previewing) return;
+    if (this.previewing || this.inTransaction) return;
     const prev = this.undoStack.pop();
     if (!prev) return;
     this.redoStack.push(this.snapshot());
@@ -467,7 +524,7 @@ export class PlanStore {
   }
 
   redo(): void {
-    if (this.previewing) return;
+    if (this.previewing || this.inTransaction) return;
     const next = this.redoStack.pop();
     if (!next) return;
     this.undoStack.push(this.snapshot());
@@ -479,6 +536,7 @@ export class PlanStore {
   load(raw: unknown): void {
     const data = migrate(raw);
     this.previewBase = null;
+    this.txBases = [];
     this.data = data;
     this.normalize();
     this.undoStack = [];

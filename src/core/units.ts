@@ -24,6 +24,11 @@ export function unitSystem(): UnitSystem {
   return system;
 }
 
+/** Current imperial fraction precision (2, 4, 8, 16...). */
+export function fractionPrecision(): number {
+  return fractionSteps;
+}
+
 export function isMetric(units: UnitSystem = system): boolean {
   return units === 'mm' || units === 'cm' || units === 'm';
 }
