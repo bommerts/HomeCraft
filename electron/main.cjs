@@ -124,6 +124,80 @@ ipcMain.handle('window:set-title', (event, title) => {
   BrowserWindow.fromWebContents(event.sender)?.setTitle(String(title));
 });
 
+// DWG <-> DXF through the free ODA File Converter, when it is installed.
+// The page sends bytes, never paths; conversion runs in a private temp folder.
+let odaPath = null; // found converter (searched again while missing, so installing it needs no restart)
+async function findOdaConverter() {
+  if (odaPath) return odaPath;
+  const candidates = [];
+  const roots =
+    process.platform === 'win32'
+      ? [process.env['ProgramFiles'], process.env['ProgramFiles(x86)'], 'C:\\Program Files', 'C:\\Program Files (x86)'].filter(Boolean)
+      : [];
+  for (const root of new Set(roots)) {
+    const oda = path.join(root, 'ODA');
+    try {
+      const dirs = (await fs.readdir(oda)).filter((d) => /^ODAFileConverter/i.test(d)).sort().reverse();
+      for (const d of dirs) candidates.push(path.join(oda, d, 'ODAFileConverter.exe'));
+    } catch {
+      // not installed under this root
+    }
+  }
+  if (process.platform === 'darwin') candidates.push('/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter');
+  if (process.platform === 'linux') candidates.push('/usr/bin/ODAFileConverter', '/usr/local/bin/ODAFileConverter', '/opt/ODAFileConverter/ODAFileConverter');
+  for (const c of candidates) {
+    try {
+      await fs.access(c);
+      odaPath = c;
+      return c;
+    } catch {
+      // keep looking
+    }
+  }
+  return null;
+}
+
+const CAD_TYPES = new Set(['dwg', 'dxf']);
+const DWG_VERSIONS = new Set(['ACAD2000', 'ACAD2004', 'ACAD2007', 'ACAD2010', 'ACAD2013', 'ACAD2018']);
+
+ipcMain.handle('cad:convert', async (_event, opts) => {
+  const { probe, data, from, to, version } = opts || {};
+  const exe = await findOdaConverter();
+  if (probe) return { available: !!exe };
+  if (!exe) return { error: 'oda-missing' };
+  if (!CAD_TYPES.has(from) || !CAD_TYPES.has(to) || !(data instanceof Uint8Array)) return { error: 'bad-request', message: 'Unsupported conversion.' };
+  const outVersion = DWG_VERSIONS.has(version) ? version : 'ACAD2018';
+  const os = require('node:os');
+  const { execFile } = require('node:child_process');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'o3hd-cad-'));
+  try {
+    const inDir = path.join(dir, 'in');
+    const outDir = path.join(dir, 'out');
+    await fs.mkdir(inDir);
+    await fs.mkdir(outDir);
+    await fs.writeFile(path.join(inDir, `drawing.${from}`), Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+    // ODAFileConverter <in dir> <out dir> <version> <DWG|DXF> <recurse 0|1> <audit 0|1> [filter]
+    const runError = await new Promise((resolve) => {
+      execFile(exe, [inDir, outDir, outVersion, to.toUpperCase(), '0', '1', `*.${from.toUpperCase()}`], { timeout: 180000, windowsHide: true }, (err) =>
+        resolve(err || null),
+      );
+    });
+    // The converter's exit code is not reliable; the output file is.
+    const files = await fs.readdir(outDir);
+    const out = files.find((f) => f.toLowerCase().endsWith(`.${to}`));
+    if (!out) {
+      const why = runError && runError.message ? ` (${runError.message})` : '';
+      return { error: 'failed', message: `The ODA File Converter could not convert this drawing${why}.` };
+    }
+    const buf = await fs.readFile(path.join(outDir, out));
+    return { data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) };
+  } catch (err) {
+    return { error: 'failed', message: `The ODA File Converter failed: ${err && err.message ? err.message : String(err)}` };
+  } finally {
+    fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
 app.whenReady().then(() => {
   createWindow();
   app.on('activate', () => {
