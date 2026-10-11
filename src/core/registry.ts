@@ -639,8 +639,14 @@ export interface MaterialDef {
   name: string;
   /** Library path, e.g. "Paint", "Flooring/Wood", "Roofing". */
   category: string;
-  /** Base color (multiplies the texture). */
+  /** Base color (multiplies the texture unless `tint` is set; also the swatch colour in the UI). */
   color: string;
+  /**
+   * Colour multiplied with the texture in 3D when it should differ from
+   * `color`, e.g. '#ffffff' for a texture that already carries its colours
+   * (brick and mortar); `color` then stays the representative swatch colour.
+   */
+  tint?: string;
   roughness?: number;
   metalness?: number;
   /** < 1 for glass etc. */
@@ -670,6 +676,8 @@ export interface TextureGenerator {
   id: string;
   /** Draw one seamless tile. */
   generate(params: Record<string, unknown>): HTMLCanvasElement;
+  /** Optional matching height map (light = raised) for MaterialDef.bump; defaults to the colour tile. */
+  bump?(params: Record<string, unknown>): HTMLCanvasElement;
 }
 export const textureGenerators = new Registry<TextureGenerator>();
 export function registerTextureGenerator(g: TextureGenerator): void {
