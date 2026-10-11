@@ -1,0 +1,95 @@
+/* Room types: Area Summary and Auto-Name dialogs, self-refreshing field groups. */
+
+.rt-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.rt-summary h3 {
+  margin: 12px 0 4px;
+  font-size: 13px;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.rt-summary h3:first-child {
+  margin-top: 2px;
+}
+
+.rt-summary h3 .rt-sub {
+  font-weight: 400;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.rt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.rt-table th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.rt-table td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--line-2);
+  white-space: nowrap;
+}
+
+.rt-table .num {
+  text-align: right;
+}
+
+.rt-table tr.rt-total td {
+  font-weight: 600;
+  border-top: 1px solid var(--line);
+  border-bottom: none;
+}
+
+.rt-table tr.rt-muted td {
+  color: var(--muted);
+}
+
+.rt-table td.rt-check {
+  text-align: center;
+  color: var(--success);
+}
+
+.rt-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 10px;
+  gap: 8px;
+}
+
+.rt-actions .muted {
+  font-size: 12px;
+}
+
+.rt-actions button {
+  flex-shrink: 0;
+  white-space: nowrap;
+  border-color: var(--line);
+}
+
+.rt-list {
+  margin: 4px 0;
+  padding-left: 18px;
+  line-height: 1.6;
+}
+
+.rt-list .rt-reason {
+  color: var(--muted);
+}
