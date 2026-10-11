@@ -98,6 +98,7 @@ function createMaterial(def: MaterialDef): THREE.Material {
     ? new THREE.MeshPhysicalMaterial({ ...params, transmission: def.transmission, thickness: 0.25, ior: 1.5 })
     : new THREE.MeshStandardMaterial(params);
   if (def.texture) applyTexture(m, def);
+  if (m.map && def.tint) m.color.set(def.tint);
   return m;
 }
 
@@ -147,7 +148,21 @@ function applyTexture(m: THREE.MeshStandardMaterial, def: MaterialDef): void {
   configure(t, tile, true);
   m.map = t;
   if (def.bump) {
-    const b = new THREE.CanvasTexture(canvas);
+    let height = canvas;
+    if (gen.bump) {
+      const bumpKey = `bump:${key}`;
+      let hc = canvasCache.get(bumpKey);
+      if (!hc) {
+        try {
+          hc = gen.bump(params);
+          canvasCache.set(bumpKey, hc);
+        } catch (err) {
+          console.error(`Texture generator ${tex} (bump) failed`, err);
+        }
+      }
+      if (hc) height = hc;
+    }
+    const b = new THREE.CanvasTexture(height);
     configure(b, tile, false);
     m.bumpMap = b;
     m.bumpScale = def.bump;
