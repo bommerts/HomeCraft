@@ -1,0 +1,58 @@
+/* In-place editors over the plan canvas (annotations feature). */
+
+.anno-inline-text {
+  position: absolute;
+  z-index: 30;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 1px 3px;
+  border: 1px dashed var(--accent, #2f7de1);
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #22211e;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
+  box-shadow: 0 1px 6px rgba(47, 125, 225, 0.25);
+}
+
+.anno-inline-text::placeholder {
+  color: #9a968c;
+}
+
+.anno-inline-value {
+  position: absolute;
+  z-index: 30;
+  width: 116px;
+  box-sizing: border-box;
+  transform: translate(-50%, -50%);
+  padding: 4px 8px;
+  border: 1.5px solid var(--accent, #2f7de1);
+  border-radius: 5px;
+  background: #fff;
+  color: #1d5fb8;
+  font: 600 13px system-ui, 'Segoe UI', sans-serif;
+  text-align: center;
+  outline: none;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.18);
+}
+
+.anno-inline-value.invalid {
+  border-color: var(--danger, #c2412d);
+  color: var(--danger, #c2412d);
+  animation: anno-shake 0.25s;
+}
+
+@keyframes anno-shake {
+  0%,
+  100% {
+    transform: translate(-50%, -50%);
+  }
+  25% {
+    transform: translate(calc(-50% - 3px), -50%);
+  }
+  75% {
+    transform: translate(calc(-50% + 3px), -50%);
+  }
+}
