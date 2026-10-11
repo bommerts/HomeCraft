@@ -769,6 +769,12 @@ export function registerPrefsSection(s: PrefsSection): void {
   prefsSections.add(s);
 }
 
+// --- Agent C: view tabs and side windows
+/** Dock location of a side window. */
+export type SideDock = 'left' | 'right' | 'bottom';
+/** Type of a view tab (Chief's view window types). */
+export type ViewKind = 'plan' | 'camera' | 'overview' | 'elevation' | 'walk' | 'raytrace' | 'layout' | 'materials-list' | 'workspace';
+
 /** A tab in the right-hand side panel (Properties, Library, Layers, Materials, Cameras...). */
 export interface SidePanel {
   id: string;
@@ -776,6 +782,13 @@ export interface SidePanel {
   order: number;
   /** Render into `el` (called whenever the panel is shown or app.ui.refreshPanels() runs). */
   render(app: App, el: HTMLElement): void;
+  // --- Agent C: side windows (core/ui/sidewindows.ts)
+  /** Side window title (Chief name, e.g. "Library Browser"); defaults to `label`. */
+  title?: string;
+  /** Where the side window docks by default. Default 'right'. */
+  dock?: SideDock;
+  /** Open at first launch (and after Restore Side Windows). Default false. */
+  defaultVisible?: boolean;
 }
 export const sidePanels = new Registry<SidePanel>();
 export function registerSidePanel(p: SidePanel): void {
@@ -799,6 +812,9 @@ export interface WorkspaceView {
    * keys and Edit commands never reach the (hidden) plan while it is shown.
    */
   keyDown?(app: App, e: KeyboardEvent): boolean;
+  // --- Agent C: view tabs (core/ui/views.ts)
+  /** The view type of its tab (icon and title). Default: 'layout' for id 'layout', 'materials-list' for 'materials-list', else 'workspace'. */
+  kind?: ViewKind;
 }
 export const workspaceViews = new Registry<WorkspaceView>();
 export function registerWorkspaceView(v: WorkspaceView): void {

@@ -1,13 +1,16 @@
-// The UI shell: menu bar, toolbar, side panel tabs, status bar and the
-// global keyboard router. Implements the `Ui` part of the App.
+// The UI shell: menu bar, toolbar, side windows, status bar and the global
+// keyboard router. Implements the `Ui` part of the App. The view tabs live in
+// views.ts (app.views), the docked side windows in sidewindows.ts.
 
 import type { App, DialogOptions, Ui } from '../app';
-import { commands, entityTypes, sidePanels, toolGroups, tools, workspaceViews, type Field } from '../registry';
+import { commands, entityTypes, toolGroups, tools, workspaceViews, type Field } from '../registry';
 import { confirmDialog, isDialogOpen, promptDialog, showDialog, toast } from './dialog';
 import { renderFields } from './fields';
 import { findCommandForEvent, matchesShortcut, MenuBar, shortcutsOf } from './menus';
 import { Toolbar } from './toolbar';
 import './panels';
+// --- Agent C: side windows (the Library and Project Browsers are imported by main.ts, after the features)
+import { SideWindowManager } from './sidewindows';
 
 const TEXT_INPUTS = new Set(['text', 'number', 'search', 'email', 'password', 'url', 'tel', '']);
 
@@ -32,13 +35,14 @@ const $ = <T extends HTMLElement>(sel: string): T => {
 export class Shell implements Ui {
   menuBar: MenuBar | null = null;
   toolbar: Toolbar | null = null;
-  private activePanel = 'properties';
+  readonly sideWindows: SideWindowManager;
   private panelScheduled = false;
-  private panelDeferred = false;
   private built = false;
   private hint = '';
 
-  constructor(private app: App) {}
+  constructor(private app: App) {
+    this.sideWindows = new SideWindowManager(app);
+  }
 
   // ---------------------------------------------------------------- Ui
 
@@ -68,17 +72,13 @@ export class Shell implements Ui {
     requestAnimationFrame(() => {
       this.panelScheduled = false;
       this.toolbar?.refresh();
-      this.renderPanel();
+      this.sideWindows.refresh();
     });
   }
 
+  /** Open a side window (Chief's merged windows: 'library' opens the Library Browser...). */
   showPanel(id: string): void {
-    if (!sidePanels.get(id)) return;
-    this.activePanel = id;
-    const side = document.querySelector('#sidepanel');
-    if (side?.classList.contains('collapsed')) this.setCollapsed(false);
-    this.renderTabs();
-    this.renderPanel();
+    this.sideWindows.showPanel(id);
   }
 
   setHint(text: string): void {
@@ -103,20 +103,7 @@ export class Shell implements Ui {
     this.toolbar = new Toolbar(app, $('#toolbar'));
     this.toolbar.build();
     this.built = true;
-
-    const collapse = $('#side-collapse');
-    collapse.addEventListener('click', () => this.setCollapsed(!$('#sidepanel').classList.contains('collapsed')));
-    this.setCollapsed(!!app.prefs.get('sidePanelCollapsed'), false);
-    this.renderTabs();
-    this.renderPanel();
-
-    const body = $('#panel-body');
-    body.addEventListener('focusout', () => {
-      if (this.panelDeferred) {
-        this.panelDeferred = false;
-        setTimeout(() => this.refreshPanels(), 0);
-      }
-    });
+    this.sideWindows.build();
 
     app.store.onChange(() => {
       // The selected item's title can change (renamed room, door restyled...).
@@ -129,10 +116,7 @@ export class Shell implements Ui {
     });
     app.editor.onToolChange(() => this.refreshPanels());
     app.prefs.onChange(() => this.refreshPanels());
-    sidePanels.onChange(() => {
-      this.renderTabs();
-      this.refreshPanels();
-    });
+    app.views.onChange(() => this.refreshPanels());
     // Commands, tools and views registered after start-up show up in the menus and toolbar.
     for (const reg of [commands, tools, toolGroups, workspaceViews]) reg.onChange(() => this.rebuildChromeSoon());
 
@@ -156,51 +140,6 @@ export class Shell implements Ui {
     if (!this.built) return;
     this.menuBar?.build();
     this.toolbar?.build();
-  }
-
-  private setCollapsed(collapsed: boolean, save = true): void {
-    const side = $('#sidepanel');
-    side.classList.toggle('collapsed', collapsed);
-    $('#side-collapse').textContent = collapsed ? '‹' : '›';
-    $('#side-collapse').title = collapsed ? 'Show side panel' : 'Hide side panel';
-    if (save) this.app.prefs.set('sidePanelCollapsed', collapsed);
-  }
-
-  private renderTabs(): void {
-    const tabs = $('#panel-tabs');
-    tabs.replaceChildren();
-    const panels = sidePanels.sorted();
-    if (!panels.some((p) => p.id === this.activePanel) && panels[0]) this.activePanel = panels[0].id;
-    for (const p of panels) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'panel-tab' + (p.id === this.activePanel ? ' active' : '');
-      b.textContent = p.label;
-      b.addEventListener('click', () => this.showPanel(p.id));
-      tabs.append(b);
-    }
-  }
-
-  private renderPanel(): void {
-    const body = document.querySelector<HTMLElement>('#panel-body');
-    if (!body) return;
-    const active = document.activeElement;
-    if (active && body.contains(active) && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')) {
-      // Don't yank a field out from under the user; refresh when focus leaves.
-      this.panelDeferred = true;
-      return;
-    }
-    const panel = sidePanels.get(this.activePanel);
-    const scroll = body.scrollTop;
-    body.replaceChildren();
-    if (!panel) return;
-    try {
-      panel.render(this.app, body);
-    } catch (err) {
-      console.error(`Panel "${panel.id}" failed`, err);
-      body.textContent = 'This panel failed to load. See the console for details.';
-    }
-    body.scrollTop = scroll;
   }
 
   private updateSelectionStatus(): void {
@@ -230,10 +169,17 @@ export class Shell implements Ui {
       return;
     }
     if (app.layout === 'walk') {
-      // Movement keys belong to the walker; Esc (once the mouse is released) leaves.
+      // Movement keys belong to the walker; Esc (once the mouse is released) closes the walk-through.
       if (e.key === 'Escape') {
         e.preventDefault();
-        app.setLayout('split');
+        app.views.close(app.views.active.id);
+        return;
+      }
+      // Window commands (Close View, Swap Views, next tab...) still work.
+      const wc = findCommandForEvent(e);
+      if (wc && wc.id.startsWith('window.') && (e.ctrlKey || e.metaKey || e.key.startsWith('F'))) {
+        e.preventDefault();
+        app.runCommand(wc.id);
       }
       return;
     }

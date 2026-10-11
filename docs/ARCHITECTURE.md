@@ -263,6 +263,21 @@ Notes on some of these:
   go before Help). Command `key` strings like `"Ctrl+Shift+E"`, `"F5"`,
   `"PageUp"`, and alternatives separated by `/` are bound globally (after the
   active tool's `keyDown`, which sees keys first).
+- **View tabs and side windows (Chief layout, core/ui/views.ts,
+  sidewindows.ts)**: `app.views` opens views as tabs — `open(kind, {camId?,
+  workspace?})` with kind `plan | camera | overview | elevation | walk |
+  raytrace | layout | materials-list`, `activate`, `close`, `list()`,
+  `active`, `tile('v'|'h')`, `untile()`, `swap()`, `next()`, `prev()`,
+  `closeAll(only3d?)`, `onChange`. There is one 3D renderer; a 3D tab is a
+  view description (overview, saved camera, section, walk-through, ray
+  trace) replayed through the cameras feature when the tab becomes live, so
+  camera views opened by features get their own tab automatically.
+  `app.layout` / `setLayout` still work: 'plan', '3d', 'split' (plan and 3D
+  tiled), 'walk' and workspace ids map onto tabs. Every registered side
+  panel is a dockable side window (`dock`, `defaultVisible`, `title` on
+  `registerSidePanel`); `app.ui.sideWindows.show/hide/toggle/isOpen`, and
+  `app.ui.showPanel(id)` opens one ('library', 'openings-library' and
+  'materials' open the Library Browser, 'cameras' the Project Browser).
 - **Files (`app.files`, core/files.ts)**: `save(name, data, filters)` and
   `open(filters, binary)` use native dialogs in Electron (`file:save` /
   `file:open` IPC, binary-safe) and download links / file inputs in the

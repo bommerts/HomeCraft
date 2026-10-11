@@ -1,8 +1,9 @@
 // Bootstraps the app: creates the store, preferences, files, 2D editor, 3D
 // view and UI shell; imports every feature (src/features/*/index.ts) and
 // calls each feature's init(app); then builds menus, toolbar and panels.
-// Also owns file handling (new/open/save, autosave, window title) and the
-// layout (plan / split / 3D / walk-through / workspace views).
+// Also owns file handling (new/open/save, autosave, window title) and hands
+// the layout to the view tabs (core/ui/views.ts: Floor Plan, 3D views,
+// Layout and Materials List tabs, Window menu tiling).
 
 import './style.css';
 import { setApp, type App, type LoadPlanOptions } from './core/app';
@@ -12,12 +13,18 @@ import { PlanEditor } from './core/editor2d';
 import { AppFiles } from './core/files';
 import { emptyPlan, PlanStore, samplePlan, setHookErrorReporter, type Level } from './core/model';
 import { LocalPrefs } from './core/prefs';
-import { commands, entityTypes, features, layers, workspaceViews, type EntityRef } from './core/registry';
+import { commands, entityTypes, features, layers, type EntityRef } from './core/registry';
 import { Shell } from './core/ui/shell';
+import { windowTitle } from './core/ui/views-model';
 import { View3D } from './core/view3d';
 import './core/materials';
 import './core/catalog';
 import './features';
+// --- Agent C: view tabs and the Chief side windows. They read feature modules
+// (cameras, layout, schedules, openings, materials), so they load after them.
+import { ViewManager } from './core/ui/views';
+import './core/ui/library-browser';
+import './core/ui/project-browser';
 
 const AUTOSAVE_KEY = 'house-designer:autosave';
 /** { path, name, clean } of the autosaved plan: its file, and whether it matched that file when saved. */
@@ -39,14 +46,13 @@ class AppImpl implements App {
   readonly ui: Shell;
   editor!: PlanEditor;
   view3d!: View3D;
+  views!: ViewManager;
   filePath: string | null = null;
   /** Display name of the plan's file (browser files have a name but no path). */
   fileName: string | null = null;
   /** store.revision when the plan last matched its file; -1 = never (e.g. recovered from autosave). */
   savedRevision = 0;
   private _levelId = 'L1';
-  private _layout = 'split';
-  private mountedView: string | null = null;
 
   constructor() {
     this.ui = new Shell(this);
@@ -98,54 +104,20 @@ class AppImpl implements App {
   }
 
   setTool(id: string): void {
-    if (this._layout !== 'plan' && this._layout !== 'split') this.setLayout('split');
+    // Plan tools work in the Floor Plan: bring its tab forward unless it is on screen.
+    if (!this.views.planVisible()) this.views.activate('plan');
     this.editor.setTool(id);
   }
 
   // ---------------------------------------------------------------- layout
 
+  /** The legacy layout name, derived from the view tabs (see App.layout). */
   get layout(): string {
-    return this._layout;
+    return this.views.layoutName();
   }
 
   setLayout(next: string): void {
-    const builtIn = ['plan', 'split', '3d', 'walk'];
-    const view = workspaceViews.get(next);
-    if (!builtIn.includes(next) && !view) return;
-    const prev = this._layout;
-    if (prev === 'walk' && next !== 'walk') this.view3d.stopWalk();
-    if (this.mountedView && this.mountedView !== next) {
-      try {
-        workspaceViews.get(this.mountedView)?.unmount?.(this);
-      } catch (err) {
-        console.error(err);
-      }
-      this.mountedView = null;
-      $('#custom-pane').replaceChildren();
-    }
-    this._layout = next;
-    const ws = $('#workspace');
-    ws.className = view ? 'view-custom' : `view-${next}`;
-    $('#custom-pane').hidden = !view;
-    if (view && this.mountedView !== next) {
-      this.mountedView = next;
-      try {
-        view.mount(this, $('#custom-pane'));
-      } catch (err) {
-        console.error(err);
-        this.ui.toast(`"${view.label}" failed to open.`, 'error');
-      }
-    }
-    const hint = $('#walk-hint');
-    if (next === 'walk') {
-      if (this.editor.tool !== 'select') this.editor.setTool('select');
-      this.editor.cancelPending();
-      this.view3d.startWalk();
-      hint.hidden = false;
-    } else hint.hidden = true;
-    // Let the layout settle before refitting the plan to its new size.
-    if (prev !== next) requestAnimationFrame(() => requestAnimationFrame(() => this.editor.fitToPlan()));
-    this.ui.refreshPanels();
+    this.views.setLayout(next);
   }
 
   // ---------------------------------------------------------------- layers
@@ -202,11 +174,21 @@ class AppImpl implements App {
     return n ? n.replace(/\.(house|json)$/i, '') : 'Untitled';
   }
 
+  private nativeTitle = '';
+
   updateTitle(): void {
+    // The page title keeps "<plan> • — <app>" (features read the plan name from it);
+    // the desktop window shows Chief's "<plan> - [<view type>: <view name>] - <app>".
     const title = `${this.displayName()}${this.dirty ? ' •' : ''} — Open 3D House Designer`;
     if (document.title !== title) {
       document.title = title;
-      void this.files.desktop?.setTitle(title);
+      this.views?.refresh();
+    }
+    const v = this.views?.active;
+    const native = v ? windowTitle(this.displayName(), this.dirty, v.typeLabel, v.name, 'Open 3D House Designer') : title;
+    if (native !== this.nativeTitle) {
+      this.nativeTitle = native;
+      void this.files.desktop?.setTitle(native);
     }
   }
 
@@ -355,6 +337,8 @@ const app = new AppImpl();
 setApp(app);
 app.editor = new PlanEditor($<HTMLCanvasElement>('#plan-canvas'), app, $('#length-entry'));
 app.view3d = new View3D($('#view-host'), app);
+// View tabs: before the features start, so a new plan's reset runs first.
+app.views = new ViewManager(app);
 app.editor.onStatus = (hint, coords) => app.ui.setStatus(hint, coords);
 // A failing feature migration/normalizer is skipped (logged); tell the user once.
 setHookErrorReporter((kind) => app.ui.toast(`A feature's plan ${kind} failed and was skipped — see the console.`, 'error'));
@@ -387,6 +371,10 @@ app.view3d.onWalkerMove = (p, heading, levelId) => {
 app.view3d.onLockChange = (locked) => {
   $('#walk-hint').hidden = locked || app.layout !== 'walk' || app.view3d.lockUnavailable;
 };
+app.views.onChange(() => {
+  $('#walk-hint').hidden = app.layout !== 'walk' || app.view3d.look.isLocked || app.view3d.lockUnavailable;
+  app.updateTitle();
+});
 app.view3d.onLockError = () => {
   $('#walk-hint').hidden = true;
   app.ui.toast('Mouse capture is not available here: drag to look around, W A S D or the arrow keys to move, Esc to stop.');
@@ -413,15 +401,16 @@ window.addEventListener('beforeunload', (e) => {
   }
 });
 
+app.views.install();
 app.ui.build();
 app.editor.setTool('select');
-app.setLayout('split');
 app.updateTitle();
 // Once the layout has settled, fit the loaded plan and frame it in 3D.
 requestAnimationFrame(() =>
   requestAnimationFrame(() => {
     app.editor.fitToPlan();
-    app.view3d.frameHouse();
+    // Not once a 3D view is open (re-framing would leave its camera view).
+    if (app.views.list().every((v) => v.kind === 'plan')) app.view3d.frameHouse();
   }),
 );
 
