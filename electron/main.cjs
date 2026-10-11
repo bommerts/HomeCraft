@@ -1,7 +1,8 @@
 // Electron entry point: one window showing the built app, plus native
-// open/save dialogs exposed to the page through preload.cjs.
+// open/save dialogs exposed to the page through preload.cjs, and the native
+// menu bar the page describes (see "Native menu bar" below).
 
-const { app, BrowserWindow, dialog, ipcMain, Menu } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
@@ -22,6 +23,7 @@ function createWindow() {
       sandbox: true,
     },
   });
+  // No default Electron menu: the page sends the Chief menu bar ('menu:set').
   Menu.setApplicationMenu(null);
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
@@ -196,6 +198,136 @@ ipcMain.handle('cad:convert', async (_event, opts) => {
   } finally {
     fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+// ---------------------------------------------------------------------------
+// Native menu bar (Agent A: menus). The page resolves the Chief Architect menu
+// tree (src/core/ui/native-menu.ts) and sends it as a plain template; clicks
+// go back to the page by item id. Accelerators are display-only
+// (registerAccelerator: false): the page's key router runs every shortcut, so
+// nothing fires twice. When only enabled/checked states change, the existing
+// menu is updated in place instead of being rebuilt.
+
+const IS_MAC = process.platform === 'darwin';
+const MENU_ITEM_LIMIT = 5000;
+const menuIconCache = new Map();
+const windowMenus = new WeakMap(); // BrowserWindow -> { structure, menu }
+
+function menuIcon(url) {
+  if (typeof url !== 'string' || url.length > 200000 || !url.startsWith('data:image/png;base64,')) return undefined;
+  let img = menuIconCache.get(url);
+  if (!img) {
+    img = nativeImage.createFromBuffer(Buffer.from(url.slice('data:image/png;base64,'.length), 'base64'), { scaleFactor: 2 });
+    if (img.isEmpty()) return undefined;
+    if (menuIconCache.size > 1000) menuIconCache.clear();
+    menuIconCache.set(url, img);
+  }
+  return img;
+}
+
+const ACCELERATOR_RE =
+  /^(?:(?:CmdOrCtrl|Ctrl|Alt|Shift|Cmd|Super)\+)*(?:[A-Z0-9]|F(?:[1-9]|1\d|2[0-4])|Plus|Space|Tab|Backspace|Delete|Insert|Enter|Escape|Up|Down|Left|Right|Home|End|PageUp|PageDown|[-=[\];',./`\\])$/;
+
+/** A validated Electron template from the page's description (ids, labels, states, icons). */
+function cleanMenuItems(items, send, budget, depth = 0) {
+  if (!Array.isArray(items) || depth > 8) return [];
+  const out = [];
+  for (const it of items) {
+    if (!it || typeof it !== 'object' || ++budget.n > MENU_ITEM_LIMIT) break;
+    if (it.type === 'separator') {
+      out.push({ type: 'separator' });
+      continue;
+    }
+    const label = String(it.label ?? '').slice(0, 200);
+    if (it.role === 'quit') {
+      if (!IS_MAC) out.push({ role: 'quit', label, accelerator: 'Alt+F4', registerAccelerator: false });
+      continue;
+    }
+    const id = String(it.id ?? '').slice(0, 500);
+    const item = { id, label, enabled: it.enabled !== false };
+    if (it.type === 'submenu') {
+      item.submenu = cleanMenuItems(it.submenu, send, budget, depth + 1);
+      if (IS_MAC && depth === 0 && (it.role === 'window' || it.role === 'help')) item.role = it.role;
+    } else {
+      item.type = it.type === 'checkbox' ? 'checkbox' : 'normal';
+      if (item.type === 'checkbox') item.checked = !!it.checked;
+      if (typeof it.accelerator === 'string' && ACCELERATOR_RE.test(it.accelerator)) {
+        item.accelerator = it.accelerator;
+        item.registerAccelerator = false;
+      }
+      const icon = menuIcon(it.icon);
+      if (icon) item.icon = icon;
+      item.click = () => send(id);
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+/** The page's template without enabled/checked: when this is unchanged, states are patched in place. */
+function menuStructure(items) {
+  return JSON.stringify(items, (key, value) => (key === 'enabled' || key === 'checked' ? undefined : value));
+}
+
+function patchMenuStates(menu, items) {
+  for (const it of items) {
+    if (it.submenu) patchMenuStates(menu, it.submenu);
+    if (!it.id) continue;
+    const mi = menu.getMenuItemById(it.id);
+    if (!mi) continue;
+    if (mi.enabled !== it.enabled) mi.enabled = it.enabled;
+    if (it.type === 'checkbox' && mi.checked !== it.checked) mi.checked = it.checked;
+  }
+}
+
+function macAppMenu(send) {
+  return {
+    label: app.name,
+    submenu: [
+      { label: `About ${app.name}`, click: () => send('app:about') },
+      { type: 'separator' },
+      { label: 'Settings…', accelerator: 'Cmd+,', click: () => send('app:prefs') },
+      { type: 'separator' },
+      { role: 'services' },
+      { type: 'separator' },
+      { role: 'hide' },
+      { role: 'hideOthers' },
+      { role: 'unhide' },
+      { type: 'separator' },
+      { role: 'quit' },
+    ],
+  };
+}
+
+ipcMain.on('menu:set', (event, items) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed() || !Array.isArray(items)) return;
+  const send = (id) => {
+    if (!win.isDestroyed()) win.webContents.send('menu:invoke', id);
+  };
+  const template = cleanMenuItems(items, send, { n: 0 });
+  const structure = menuStructure(items);
+  const current = windowMenus.get(win);
+  if (current && current.structure === structure) {
+    patchMenuStates(current.menu, template);
+    return;
+  }
+  const menu = Menu.buildFromTemplate(IS_MAC ? [macAppMenu(send), ...template] : template);
+  // Ask the page for fresh enabled/checked states whenever a menu opens.
+  const willShow = () => {
+    if (!win.isDestroyed()) win.webContents.send('menu:will-show');
+  };
+  menu.on('menu-will-show', willShow);
+  for (const top of menu.items) top.submenu?.on('menu-will-show', willShow);
+  if (IS_MAC) Menu.setApplicationMenu(menu);
+  else win.setMenu(menu);
+  windowMenus.set(win, { structure, menu });
+});
+
+// Interface colours (Preferences > Colors > Interface Colors): native dialogs
+// and the menu bar follow the page's System / Light / Dark choice.
+ipcMain.handle('theme:set', (_event, mode) => {
+  if (mode === 'system' || mode === 'light' || mode === 'dark') nativeTheme.themeSource = mode;
 });
 
 app.whenReady().then(() => {
