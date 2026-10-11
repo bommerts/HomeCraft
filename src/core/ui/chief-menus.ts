@@ -9,7 +9,7 @@
 // `pick` chooses for the active view). An item none of whose refs is
 // registered is shown greyed out, like Chief's menus: that is how the
 // "MISSING" items of the spec appear until somebody registers them. Many of
-// them already name the id a feature should register (e.g. 'snaps.angle').
+// them already name the id a feature should register (e.g. 'tools.angleSnaps').
 //
 // Anything registered that this table does not mention still appears: see
 // FALLBACK_PATHS, which maps the old menu paths ("Openings", "Site",
@@ -178,7 +178,7 @@ const FILE: MenuSpec[] = [
   ]),
   I('Export Materials List…', 'estimating.export'),
   S,
-  I('Sen&d to Layout', ['file.sendToLayout', 'layout.addPlan', 'layout.add3d']),
+  I('Sen&d to Layout', ['layout.sendToLayout', 'layout.addPlan', 'layout.add3d']),
   I('Show in Project Browser', 'view.showInProjectBrowser'),
   S,
   M('&Print', [
@@ -208,6 +208,7 @@ const EDIT: MenuSpec[] = [
   S,
   I('Select &All', 'edit.selectAll'),
   I('Select Ob&jects', T('select')),
+  I('Open Object…', 'edit.openObject'),
   M('Edit Ar&ea', [I('Edit Area', 'edit.area'), X('Edit Area Visible'), X('Edit Area (All Floors)'), X('Edit Area (All Floors) Visible')]),
   X('Stretch CAD'),
   S,
@@ -223,7 +224,7 @@ const EDIT: MenuSpec[] = [
     X('Rotate/Resize About Current Point'),
   ]),
   M('Arc Creation &Modes', [X('Free Form Arc'), X('Center/Radius/End'), X('Start/End/On Arc'), X('Start/Tangent/End'), X('Arc About Center')]),
-  M('&Snap Settings', [I('&Object Snaps', 'snaps.object'), I('&Angle Snaps', 'snaps.angle'), I('&Grid Snaps', 'snaps.grid'), I('&Bumping/Pushing', 'snaps.bumping')]),
+  M('&Snap Settings', [I('&Object Snaps', 'tools.objectSnaps'), I('&Angle Snaps', 'tools.angleSnaps'), I('&Grid Snaps', 'tools.gridSnaps'), I('&Bumping/Pushing', 'snaps.bumping')]),
   S,
   I('&Find/Replace Text…', 'edit.findReplace'),
   X('Replace Fonts…'),
@@ -637,6 +638,7 @@ const TOOLS: MenuSpec[] = [
     I('Customize &Hotkeys…', 'hotkeys.customize'),
     I('Create Hotkey &List', 'help.keys'),
     I('L&ock Toolbars', 'toolbars.lock'),
+    I('Tool &Search', 'tools.toolSearch'),
     X('Gamepad Settings…'),
   ]),
 ];
@@ -668,9 +670,9 @@ const THREE_D: MenuSpec[] = [
   ]),
   S,
   M('Move Camera With &Mouse', [
-    I('Mouse-&Orbit Camera', 'view3d.mouseOrbit'),
-    I('Mouse-&Pan Camera', 'view3d.mousePan'),
-    I('Mouse-&Dolly Camera', 'view3d.mouseDolly'),
+    I('Mouse-&Orbit Camera', 'view3d.orbit'),
+    I('Mouse-&Pan Camera', 'view3d.pan'),
+    I('Mouse-&Dolly Camera', 'view3d.dolly'),
     I('Mouse-&Tilt Camera', 'view3d.mouseTilt'),
     S,
     X('3D Center Camera on Point'),
@@ -820,14 +822,14 @@ const VIEW: MenuSpec[] = [
 ];
 
 const WINDOW: MenuSpec[] = [
-  I('&Zoom', T('zoom')),
+  I('&Zoom', T('window-zoom')),
   I('Zoom &In', 'window.zoomIn'),
   I('Zoom &Out', 'window.zoomOut'),
   I('&Undo Zoom', 'window.undoZoom'),
   I('&Fill Window', ['window.fillWindow', 'view.fit', 'view.frame3d']),
   I('Fill Window &Building Only', 'window.fillBuilding'),
   I('Fill Window &Selected Objects', 'window.fillSelected'),
-  I('&Pan Window', T('pan-window')),
+  I('&Pan Window', T('window-pan')),
   S,
   I('S&wap Views', 'window.swap'),
   I('Select &Next Tab', 'window.nextTab'),
@@ -1069,6 +1071,11 @@ export function fallbackPath(oldPath: string, label = ''): string[] {
  */
 export const PLACED_ELSEWHERE: Readonly<Record<string, string>> = {
   'tool:place-object': 'internal: Library Browser placement mode',
+  'tool:edit-p2p-move': 'Edit Toolbar: Point to Point Move click mode',
+  'tool:edit-center': 'Edit Toolbar: Center Objects click mode',
+  'tool:edit-break': 'Edit Toolbar: Break Line click mode',
+  'tool:edit-parallel': 'Edit Toolbar: Make Parallel/Perpendicular click mode',
+  'tool:edit-reflect': 'Edit Toolbar: Reflect About Object click mode',
 };
 
 /** Refs the dynamic open-view list falls back to when there are no view tabs. */

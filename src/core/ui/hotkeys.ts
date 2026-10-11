@@ -24,7 +24,7 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   'file.saveAs': ['Ctrl+Shift+S'],
   'view.close': ['Ctrl+W', 'Ctrl+F4'],
   'cameras.exitView': ['Ctrl+W', 'Ctrl+F4'],
-  'file.sendToLayout': ['Ctrl+U'],
+  'layout.sendToLayout': ['Ctrl+U'],
   'layout.print': ['Ctrl+P'],
   // Edit
   'edit.undo': ['Ctrl+Z'],
@@ -37,8 +37,8 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   'edit.delete': ['Delete'],
   'edit.selectAll': ['Ctrl+A'],
   'edit.openObject': ['Ctrl+E'],
-  'snaps.grid': ['Ctrl+F9'],
-  'snaps.angle': ['F10'],
+  'tools.gridSnaps': ['Ctrl+F9'],
+  'tools.angleSnaps': ['F10'],
   // Build
   'roofs.build': ['Ctrl+R'],
   // Tools
@@ -47,13 +47,14 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   'levels.reference': ['F9'],
   'layout.prevSheet': ['Shift+N'],
   'layout.nextSheet': ['Shift+M'],
-  'toolSearch.focus': ['Ctrl+F'],
+  'tools.toolSearch': ['Ctrl+F'],
   // View
   'view.refresh': ['F5'],
   'view.libraryBrowser': ['Ctrl+L'],
   'interior.library': ['Ctrl+L'],
   // Window
   'window.fillWindow': ['F6'],
+  'view.fit': ['F6'],
   'window.tileV': ['Shift+F6'],
   'view.split': ['Shift+F6'],
   'window.swap': ['F7'],
@@ -63,6 +64,7 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   'view3d.spin': ['Ctrl+Alt+S'],
   // Help
   'help.launch': ['F1'],
+  'help.keys': ['F1'],
 };
 
 /**

@@ -168,117 +168,7 @@ button svg {
   background: var(--line-2);
 }
 
-/* ---------------------------------------------------------------- toolbar */
-
-#toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  padding: 5px 10px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line);
-}
-
-.tb-group {
-  display: flex;
-  gap: 2px;
-  align-items: center;
-  padding-right: 8px;
-  border-right: 1px solid var(--line);
-}
-
-/* With many feature tool groups the tools row wraps instead of overflowing. */
-.tb-group.tb-tools {
-  flex-wrap: wrap;
-  row-gap: 2px;
-}
-
-.tb-group:last-child {
-  border-right: none;
-  margin-left: auto;
-  padding-right: 0;
-}
-
-#toolbar button.icon {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 8px;
-}
-
-.tool-wrap {
-  display: inline-flex;
-  align-items: stretch;
-}
-
-.tool-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 9px;
-}
-
-.tool-icon {
-  display: inline-flex;
-  width: 16px;
-  height: 16px;
-  align-items: center;
-  justify-content: center;
-}
-
-.tool-icon.glyph {
-  font-weight: 700;
-  font-size: 12px;
-}
-
-.tool-icon svg {
-  width: 16px;
-  height: 16px;
-}
-
-/* Every label of a tool group sits in one grid cell, so the button is always
-   as wide as its longest label and switching tools never reflows the toolbar. */
-.tool-labels {
-  display: inline-grid;
-}
-
-.tool-labels > span {
-  grid-area: 1 / 1;
-  white-space: nowrap;
-}
-
-.tool-labels > span.inactive {
-  visibility: hidden;
-}
-
-.tool-arrow {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  padding: 0;
-  color: var(--muted);
-  margin-left: -2px;
-}
-
-.tool-arrow svg {
-  width: 12px;
-  height: 12px;
-}
-
-.level-select {
-  font: inherit;
-  padding: 4px 6px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel);
-  max-width: 140px;
-}
-
-.tb-levels button {
-  padding: 4px 7px;
-}
+/* ---------------------------------------------------------------- toolbar: see core/ui/css/toolbars.css (Agent B) */
 
 /* ---------------------------------------------------------------- popovers */
 
@@ -290,25 +180,6 @@ button svg {
   border-radius: 8px;
   box-shadow: var(--shadow);
   padding: 4px;
-}
-
-.tool-flyout {
-  display: flex;
-  flex-direction: column;
-  min-width: 220px;
-}
-
-.flyout-item {
-  display: grid;
-  grid-template-columns: 20px 1fr auto;
-  align-items: center;
-  gap: 8px;
-  text-align: left;
-}
-
-.flyout-icon svg {
-  width: 16px;
-  height: 16px;
 }
 
 /* ---------------------------------------------------------------- main area */
@@ -879,25 +750,4 @@ textarea.fld-input {
   opacity: 0;
 }
 
-/* ---------------------------------------------------------------- status bar */
-
-#statusbar {
-  display: flex;
-  gap: 16px;
-  padding: 4px 12px;
-  background: var(--panel);
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-}
-
-#status-hint {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-#status-sel {
-  color: var(--text);
-}
+/* ---------------------------------------------------------------- status bar: see core/ui/css/toolbars.css (Agent B) */

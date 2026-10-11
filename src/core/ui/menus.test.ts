@@ -123,7 +123,7 @@ describe('Chief menu layout', () => {
 
   it('greys out Chief items nobody has registered yet', () => {
     const { tops, actions } = model.resolveMenus(fakeApp(), env);
-    const n = find(tops, ['Edit', 'Snap Settings', 'Angle Snaps'])!;
+    const n = find(tops, ['Edit', 'Snap Settings', 'Bumping/Pushing'])!;
     expect(n.enabled).toBe(false);
     expect(actions.has(n.key)).toBe(false);
     expect(find(tops, ['Terrain', 'Road'])?.enabled).toBe(false);

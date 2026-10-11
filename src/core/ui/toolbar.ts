@@ -1,257 +1,661 @@
-// The toolbar: file/undo buttons, tool groups (flyouts when a group has
-// several tools), the level selector and the layout buttons.
+// The Chief Architect X18 toolbars (docs/CHIEF-UI.md §3): two docked rows
+// of icon-only 20 px buttons grouped into toolbars with a dotted grab bar,
+// laid out per view type and Toolbar Configuration (chief-toolbars.ts).
+// Parent buttons show the most recently used child of their family, carry
+// a small blue triangle in the lower-right corner and open their child list
+// from the arrow beside them or by click-and-hold. The active tool, and any
+// toggle that is on, is shaded with a small check mark. Tooltips read
+// "Name (hotkey)"; the status bar shows the longer description. Right-click
+// on a toolbar opens the Toolbars / Toolbar Configurations menu.
 
 import type { App } from '../app';
-import { commands, toolGroups, tools, workspaceViews, type Tool } from '../registry';
+import { commands, tools, workspaceViews } from '../registry';
+import {
+  activeViewType,
+  CONFIGS,
+  isControl,
+  isMissing,
+  isParent,
+  isRegistered,
+  rowsFor,
+  warnUnknown,
+  type ChildSpec,
+  type ControlSpec,
+  type ItemSpec,
+  type ParentSpec,
+  type ToolbarConfigId,
+  type ToolbarSpec,
+  type ViewType,
+} from './chief-toolbars';
+import { focusedView, onFocusedViewChange } from './chief-commands';
+import { withHotkey, hotkeyText } from './chief-hotkeys';
+import { installChiefUi, setToolbar, statusHelp } from './chief-ui';
+import { openContextMenu, type MenuEntry } from './contextmenu';
+import { iconFor } from './icons';
+import { TOOL_DESCRIPTIONS, ToolSearch } from './toolsearch';
+import './css/toolbars.css';
 
-const ICONS: Record<string, string> = {
-  new: '<svg viewBox="0 0 16 16"><path d="M4 1.5h5.5L13 5v9.5H4z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M9.5 1.5V5H13" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
-  open: '<svg viewBox="0 0 16 16"><path d="M1.5 3.5h4l1.5 1.5h7.5v8.5h-13z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
-  save: '<svg viewBox="0 0 16 16"><path d="M2.5 2.5h9l2 2v9h-11z" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="5" y="2.5" width="5" height="3.5" fill="currentColor"/><rect x="4.5" y="9" width="7" height="4.5" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>',
-  undo: '<svg viewBox="0 0 16 16"><path d="M5 4 2 7l3 3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 7H10a3.5 3.5 0 0 1 0 7H7" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
-  redo: '<svg viewBox="0 0 16 16"><path d="m11 4 3 3-3 3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M13.5 7H6a3.5 3.5 0 0 0 0 7h3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+const HOLD_MS = 350;
+const LAST_USED_KEY = 'house-designer:toolbar-last-used';
+let lastUsedCache: Record<string, string> | null = null;
+
+/** The most recently used child of each parent button (per user, like Chief). */
+function lastUsedMap(): Record<string, string> {
+  if (lastUsedCache) return lastUsedCache;
+  try {
+    const raw = localStorage.getItem(LAST_USED_KEY);
+    lastUsedCache = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  } catch {
+    lastUsedCache = {};
+  }
+  return lastUsedCache;
+}
+
+/** Label of a tool, command or placeholder. */
+export function labelOf(id: string | ChildSpec): string {
+  if (typeof id !== 'string') return id.label;
+  if (id === 'panel.layers') return 'Active Layer Display Options';
+  return CHIEF_LABELS[id] ?? tools.get(id)?.label ?? commands.get(id)?.label.replace(/…$/, '') ?? id;
+}
+
+/** Chief's names for buttons whose command label reads differently in our menus. */
+export const CHIEF_LABELS: Record<string, string> = {
+  'file.new': 'New Plan',
+  'file.open': 'Open Plan',
+  'layout.print': 'Print',
+  'view.fit': 'Fill Window',
+  'levels.down': 'Down One Floor',
+  'levels.up': 'Up One Floor',
+  'levels.addAbove': 'Build New Floor',
+  'levels.addBelow': 'Insert New Floor',
+  'levels.delete': 'Delete Current Floor',
+  'foundation.build': 'Build Foundation',
+  'foundation.delete': 'Delete Foundation',
+  camera: 'Full Camera',
+  'view.walk': 'Walkthrough (Full Camera, walk mode)',
+  'walk-path': 'Create Walkthrough Path',
+  'view.3d': 'Perspective Full Overview',
+  'cameras.perspectiveOverview': 'Perspective Overview',
+  'cameras.floorOverview': 'Perspective Floor Overview',
+  'framing.overview': 'Perspective Framing Overview',
+  'cameras.orthoOverview': 'Orthographic Full Overview',
+  'framing.overview2': 'Orthographic Framing Overview',
+  'cameras.isometric': 'Isometric Overview',
+  section: 'Cross Section/Elevation',
+  'cameras.elevationFront': 'Front Elevation',
+  'cameras.elevationBack': 'Back Elevation',
+  'cameras.elevationLeft': 'Left Elevation',
+  'cameras.elevationRight': 'Right Elevation',
+  'cameras.elevationAll': 'All Elevations',
+  select: 'Select Objects',
+  wall: 'Straight Exterior Wall',
+  'interior-wall': 'Straight Interior Wall',
+  'room-rect': 'Rectangular Room',
+  'cad.toWalls': 'CAD to Walls',
+  'wallTypes.edit': 'Define Wall Types',
+  railing: 'Straight Railing',
+  deck: 'Polygon Shaped Deck',
+  patio: 'Patio Slab',
+  'site-fence': 'Fencing',
+  'cabinet-base': 'Base Cabinet',
+  'cabinet-wall': 'Wall Cabinet',
+  'cabinet-tall': 'Full Height Cabinet',
+  'cabinet-island': 'Island Cabinet',
+  'cabinet-vanity': 'Vanity Cabinet',
+  door: 'Hinged Door',
+  opening: 'Doorway',
+  'dwl.place.door-pocket': 'Pocket Door',
+  'dwl.place.door-bifold-2': 'Bifold Door',
+  'dwl.place.door-fixed': 'Fixed Door',
+  'dwl.place.door-barn': 'Barn Door',
+  'dwl.place.door-shower': 'Shower Door',
+  window: 'Window',
+  'dwl.place.window-box': 'Box Window',
+  'dwl.place.opening-pass-through': 'Pass-Through',
+  'dwl.place.window-niche': 'Wall Niche',
+  stair: 'Draw Stairs',
+  'stair-l': 'L-Shaped Stairs',
+  'stair-u': 'U-Shaped Stairs',
+  'stair-curved': 'Curved Stairs',
+  'stair-winder': 'Winder Stairs',
+  'stair-spiral': 'Spiral Stairs',
+  'roofs.build': 'Build Roof',
+  dormer: 'Auto Dormer',
+  'ceilings.tray': 'Tray Ceiling',
+  'roofs.deleteAuto': 'Delete Roof Planes',
+  'framing.settings': 'Build Framing',
+  beam: 'Floor/Ceiling Beam',
+  column: 'Post',
+  'framing.plan': 'Framing Plan View',
+  wire: 'Electrical Connection',
+  'dim-manual': 'Manual Dimension',
+  'dim-tape': 'Tape Measure',
+  label: 'Marker',
+  arrow: 'Text Line with Arrow',
+  'north-arrow': 'North Pointer',
+  'cad-line': 'Draw Line',
+  'cad-arc': 'Draw Arc',
+  'cad-rect': 'Rectangular Polyline',
+  'interior.library': 'Library Browser',
+  'cameras.panel': 'Project Browser',
+  'site-terrain-perimeter': 'Create Terrain Perimeter',
+  'site-build-terrain': 'Build Terrain',
+  'site.deleteTerrain': 'Clear Terrain',
+  'site-patio': 'Polyline Feature',
+  'site-driveway': 'Straight Driveway',
+  'site-sidewalk': 'Straight Sidewalk',
+  'plants.growth': 'Grow All Plants',
+  'rendering.technique.lines': 'Vector View',
+  'rendering.technique.pbr': 'Physically Based',
+  'cad.export3dImage': 'Export Picture',
+  'cameras.recordStart': 'Record Walkthrough',
+  'cameras.recordStop': 'Stop Recording',
+  'cameras.playPath': 'Play Walkthrough',
+  'layout.prevSheet': 'Page Up',
+  'layout.nextSheet': 'Page Down',
+  'layout.newSheet': 'Insert Page After',
+  'layout.duplicateSheet': 'Duplicate Page',
+  'layout.deleteSheet': 'Delete Page',
+  'layout.titleBlock': 'Edit Page Information',
+  'layout.refresh3d': 'Update All Views',
+  'layout.exportSheetsPdf': 'Export PDF',
 };
 
-function button(label: string, title: string, onClick: () => void, icon?: string): HTMLButtonElement {
-  const b = document.createElement('button');
-  b.type = 'button';
-  b.title = title;
-  if (icon) {
-    b.innerHTML = icon;
-    b.classList.add('icon');
-    const s = document.createElement('span');
-    s.className = 'btn-label';
-    s.textContent = label;
-    b.append(s);
-  } else b.textContent = label;
-  b.addEventListener('click', () => {
-    onClick();
-    b.blur();
-  });
-  return b;
+/** Description for the status bar and Tool Search: the item's own, else a generic sentence. */
+export function descriptionOf(id: string): string {
+  return commands.get(id)?.description ?? tools.get(id)?.description ?? TOOL_DESCRIPTIONS[id] ?? '';
 }
 
-function group(...children: HTMLElement[]): HTMLElement {
-  const g = document.createElement('div');
-  g.className = 'tb-group';
-  g.append(...children);
-  return g;
+function isActiveTool(app: App, id: string): boolean {
+  return app.tool === id;
 }
 
-function shortcutText(c: string | undefined): string {
-  return c ? ` (${c})` : '';
+function commandState(app: App, id: string): { enabled: boolean; checked: boolean } {
+  const c = commands.get(id);
+  if (!c) return { enabled: true, checked: false };
+  try {
+    return { enabled: c.enabled ? c.enabled(app) : true, checked: c.checked ? c.checked(app) : false };
+  } catch {
+    return { enabled: false, checked: false };
+  }
+}
+
+/** Activate a tool or run a command by id. */
+export function activate(app: App, id: string): void {
+  if (id === 'panel.layers') return app.ui.showPanel('layers');
+  if (tools.get(id)) return app.setTool(id);
+  const c = commands.get(id);
+  if (!c) return;
+  if (!commandState(app, id).enabled) return;
+  app.runCommand(id);
+}
+
+// ---------------------------------------------------------------- toolbar
+
+interface BtnRef {
+  el: HTMLButtonElement;
+  id: string;
+}
+interface ParentRef {
+  el: HTMLButtonElement;
+  spec: ParentSpec;
+  face: string;
 }
 
 export class Toolbar {
-  private lastUsed = new Map<string, string>();
-  private toolButtons: { el: HTMLButtonElement; ids: string[]; group: string }[] = [];
-  private layoutButtons = new Map<string, HTMLButtonElement>();
-  private levelSelect: HTMLSelectElement | null = null;
-  private undoBtn: HTMLButtonElement | null = null;
-  private redoBtn: HTMLButtonElement | null = null;
+  private buttons: BtnRef[] = [];
+  private parents: ParentRef[] = [];
+  private controls: { kind: ControlSpec['control']; el: HTMLElement }[] = [];
+  private builtKey = '';
   private flyout: HTMLElement | null = null;
+  private search: ToolSearch | null = null;
 
   constructor(
     private app: App,
     private host: HTMLElement,
   ) {
-    document.addEventListener('pointerdown', (e) => {
-      if (this.flyout && !this.flyout.contains(e.target as Node)) this.closeFlyout();
+    installChiefUi(app);
+    setToolbar(this);
+    host.classList.add('chief-toolbars');
+    host.addEventListener('contextmenu', (e) => {
+      if ((e.target as HTMLElement).closest('input, select')) return;
+      e.preventDefault();
+      openContextMenu(app, null, { x: e.clientX, y: e.clientY }, 'toolbar');
     });
+    document.addEventListener('pointerdown', (e) => {
+      if (this.flyout && !this.flyout.contains(e.target as Node) && !(e.target as HTMLElement).closest?.('.tb-drop, .tb-parent')) this.closeFlyout();
+    });
+    window.addEventListener('blur', () => this.closeFlyout());
+    window.addEventListener('resize', () => this.closeFlyout());
+    onFocusedViewChange(() => this.refresh());
+  }
+
+  /** Toolbar Configuration (Default, Terrain, Extended). */
+  get config(): ToolbarConfigId {
+    const c = this.app.prefs.get('toolbarConfig');
+    return c === 'terrain' || c === 'extended' ? c : 'default';
+  }
+
+  setConfig(id: ToolbarConfigId): void {
+    this.app.prefs.set('toolbarConfig', id);
+    this.build();
+  }
+
+  /** Toolbars hidden with the toolbar contextual menu. */
+  get hidden(): string[] {
+    const h = this.app.prefs.get('toolbarsHidden');
+    return Array.isArray(h) ? (h as string[]) : [];
+  }
+
+  toggleToolbar(id: string): void {
+    const h = new Set(this.hidden);
+    if (h.has(id)) h.delete(id);
+    else h.add(id);
+    this.app.prefs.set('toolbarsHidden', [...h]);
+    this.build();
+  }
+
+  get viewType(): ViewType {
+    return activeViewType(this.app, focusedView());
+  }
+
+  /** Toolbars shown for the current view type (for the Toolbars ▸ menu). */
+  toolbarsForView(): ToolbarSpec[] {
+    return rowsFor(this.config, this.viewType).flat();
+  }
+
+  /** Entries for the toolbar contextual menu (Toolbars ▸, configurations, Customize). */
+  contextEntries(): MenuEntry[] {
+    const hidden = new Set(this.hidden);
+    const seen = new Set<string>();
+    const list = this.toolbarsForView().filter((t) => !seen.has(t.id) && seen.add(t.id));
+    return [
+      {
+        label: 'Toolbars',
+        children: list.map((t) => ({ label: t.label, checked: !hidden.has(t.id), run: () => this.toggleToolbar(t.id) })),
+      },
+      { separator: true },
+      ...CONFIGS.map((c) => ({ label: c.label, icon: 'view.toolbarConfig', radio: true, checked: this.config === c.id, run: () => this.setConfig(c.id) })),
+      { separator: true },
+      { label: 'Customize Toolbars…', disabled: true },
+    ];
   }
 
   build(): void {
     const app = this.app;
-    this.host.replaceChildren();
-    this.toolButtons = [];
-    this.layoutButtons.clear();
-    const cmd = (id: string): (() => void) => () => app.runCommand(id);
-    const key = (id: string): string => shortcutText(commands.get(id)?.key);
-
-    this.undoBtn = button('Undo', `Undo${key('edit.undo')}`, cmd('edit.undo'), ICONS.undo);
-    this.redoBtn = button('Redo', `Redo${key('edit.redo')}`, cmd('edit.redo'), ICONS.redo);
-    this.host.append(
-      group(
-        button('New', `New plan${key('file.new')}`, cmd('file.new'), ICONS.new),
-        button('Open', `Open plan${key('file.open')}`, cmd('file.open'), ICONS.open),
-        button('Save', `Save plan${key('file.save')}`, cmd('file.save'), ICONS.save),
-      ),
-      group(this.undoBtn, this.redoBtn),
-    );
-
-    // Tool groups
-    const toolsBox = group();
-    toolsBox.classList.add('tb-tools');
-    for (const g of toolGroups.sorted()) {
-      const members = tools
-        .all()
-        .filter((t) => t.group === g.id)
-        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.label.localeCompare(b.label));
-      if (!members.length) continue;
-      const main = document.createElement('button');
-      main.type = 'button';
-      main.className = 'tool-btn';
-      main.addEventListener('click', () => {
-        const id = this.lastUsed.get(g.id) ?? members[0].id;
-        app.setTool(id);
-        main.blur();
-      });
-      const wrap = document.createElement('div');
-      wrap.className = 'tool-wrap';
-      wrap.append(main);
-      if (members.length > 1) {
-        const arrow = document.createElement('button');
-        arrow.type = 'button';
-        arrow.className = 'tool-arrow';
-        arrow.title = `${g.label} tools`;
-        arrow.setAttribute('aria-label', `${g.label} tools`);
-        arrow.innerHTML = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-        arrow.addEventListener('click', (e) => {
-          e.stopPropagation();
-          this.openFlyout(arrow, members);
-        });
-        wrap.append(arrow);
-      }
-      toolsBox.append(wrap);
-      this.toolButtons.push({ el: main, ids: members.map((t) => t.id), group: g.id });
-    }
-    this.host.append(toolsBox);
-
-    // Levels
-    const sel = document.createElement('select');
-    sel.className = 'level-select';
-    sel.title = 'Current floor';
-    sel.addEventListener('change', () => {
-      app.setLevel(sel.value);
-      sel.blur();
-    });
-    sel.addEventListener('keydown', (e) => e.stopPropagation());
-    this.levelSelect = sel;
-    const levelBox = group(
-      sel,
-      button('▲', 'Floor up (PageUp)', () => this.stepLevel(1)),
-      button('▼', 'Floor down (PageDown)', () => this.stepLevel(-1)),
-      button('+ Floor', 'Add a floor above', () => {
-        if (commands.get('levels.addAbove')) app.runCommand('levels.addAbove');
-      }),
-    );
-    levelBox.classList.add('tb-levels');
-    this.host.append(levelBox);
-
-    // Layouts
-    const views = group();
-    views.classList.add('tb-views');
-    const layouts: { id: string; label: string; title: string; primary?: boolean }[] = [
-      { id: 'plan', label: 'Plan', title: 'Floor plan only (1)' },
-      { id: 'split', label: 'Split', title: 'Plan and 3D side by side (2)' },
-      { id: '3d', label: '3D', title: '3D only (3)' },
-    ];
-    for (const v of workspaceViews.sorted()) layouts.push({ id: v.id, label: v.label, title: v.label + shortcutText(v.key) });
-    layouts.push({ id: 'walk', label: 'Walk through', title: 'Walk through in first person (4)', primary: true });
-    for (const l of layouts) {
-      const b = button(l.label, l.title, () => {
-        if (l.id === 'walk' && app.layout === 'walk') app.setLayout('split');
-        else app.setLayout(l.id);
-      });
-      if (l.primary) b.classList.add('primary');
-      this.layoutButtons.set(l.id, b);
-      views.append(b);
-    }
-    this.host.append(views);
-    this.refresh();
-  }
-
-  private stepLevel(dir: number): void {
-    const levels = this.app.store.data.levels;
-    const i = levels.findIndex((l) => l.id === this.app.levelId);
-    const next = levels[i + dir];
-    if (next) this.app.setLevel(next.id);
-  }
-
-  private openFlyout(anchor: HTMLElement, members: Tool[]): void {
     this.closeFlyout();
-    const pop = document.createElement('div');
-    pop.className = 'popover tool-flyout';
-    for (const t of members) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'flyout-item' + (this.app.tool === t.id ? ' active' : '');
-      const icon = document.createElement('span');
-      icon.className = 'flyout-icon';
-      if (t.icon?.trim().startsWith('<')) icon.innerHTML = t.icon;
-      else icon.textContent = t.icon ?? '';
-      const lab = document.createElement('span');
-      lab.textContent = t.label;
-      const k = document.createElement('span');
-      k.className = 'menu-key';
-      k.textContent = t.key ? t.key.toUpperCase() : '';
-      b.append(icon, lab, k);
-      b.addEventListener('click', () => {
-        this.closeFlyout();
-        this.app.setTool(t.id);
-      });
-      pop.append(b);
+    this.host.replaceChildren();
+    this.buttons = [];
+    this.parents = [];
+    this.controls = [];
+    const hidden = new Set(this.hidden);
+    const view = this.viewType;
+    this.builtKey = `${this.config}|${view}|${[...hidden].join(',')}|${workspaceViews.all().length}`;
+    for (const row of rowsFor(this.config, view)) {
+      const rowEl = div('tb-row');
+      let spacer = false;
+      for (const tb of row) {
+        if (hidden.has(tb.id)) continue;
+        if (tb.right && !spacer) {
+          rowEl.append(div('tb-spacer'));
+          spacer = true;
+        }
+        const bar = div('tb-bar');
+        bar.dataset.toolbar = tb.id;
+        bar.title = '';
+        bar.append(div('tb-grip'));
+        for (const it of tb.items) {
+          const el = this.item(it);
+          if (el) bar.append(el);
+        }
+        if (bar.childElementCount > 1) rowEl.append(bar);
+      }
+      this.host.append(rowEl);
     }
+    this.refresh();
+    void app;
+  }
+
+  private item(it: ItemSpec): HTMLElement | null {
+    if (isControl(it)) return this.control(it);
+    if (isParent(it)) return this.parent(it);
+    if (isMissing(it)) {
+      const b = this.iconButton(it.id, `${it.label} (not available yet)`);
+      b.disabled = true;
+      b.classList.add('missing');
+      return b;
+    }
+    if (!isRegistered(it)) {
+      warnUnknown(it);
+      return null;
+    }
+    const b = this.iconButton(it, withHotkey(labelOf(it), it));
+    b.addEventListener('click', () => {
+      activate(this.app, it);
+      b.blur();
+    });
+    this.hoverHelp(b, it);
+    this.buttons.push({ el: b, id: it });
+    return b;
+  }
+
+  private iconButton(id: string, title: string): HTMLButtonElement {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'tb-btn';
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.dataset.id = id;
+    b.innerHTML = `<span class="ico">${iconFor(id, labelOf(id))}</span><span class="tb-check" aria-hidden="true"></span>`;
+    return b;
+  }
+
+  private hoverHelp(el: HTMLElement, id: string | (() => string)): void {
+    el.addEventListener('pointerenter', () => {
+      const key = typeof id === 'string' ? id : id();
+      const label = labelOf(key);
+      const desc = descriptionOf(key);
+      const hk = hotkeyText(key);
+      statusHelp(`${label}${desc ? `: ${desc}` : ''}${hk ? `  (${hk})` : ''}`);
+    });
+    el.addEventListener('pointerleave', () => statusHelp(null));
+  }
+
+  // ---------------------------------------------------------------- parent buttons
+
+  private lastUsed(family: string): string | undefined {
+    return lastUsedMap()[family];
+  }
+
+  private setLastUsed(family: string, id: string): void {
+    const m = lastUsedMap();
+    if (m[family] === id) return;
+    m[family] = id;
+    try {
+      localStorage.setItem(LAST_USED_KEY, JSON.stringify(m));
+    } catch {
+      // Private mode: remembered for this session only.
+    }
+  }
+
+  private registeredChildren(spec: ParentSpec): string[] {
+    return spec.children.filter((c): c is string => typeof c === 'string' && isRegistered(c));
+  }
+
+  /** The child shown on the parent's face: the active tool if it is in the family, else the last used. */
+  private faceOf(spec: ParentSpec): string | undefined {
+    const kids = this.registeredChildren(spec);
+    if (kids.includes(this.app.tool)) return this.app.tool;
+    const last = this.lastUsed(spec.family);
+    return last && kids.includes(last) ? last : kids[0];
+  }
+
+  private parent(spec: ParentSpec): HTMLElement | null {
+    const kids = this.registeredChildren(spec);
+    for (const c of spec.children) if (typeof c === 'string' && !isRegistered(c)) warnUnknown(c);
+    if (!kids.length) return null;
+    const wrap = div('tb-parent');
+    wrap.dataset.family = spec.family;
+    const face = this.faceOf(spec)!;
+    const b = this.iconButton(face, '');
+    b.classList.add('parent');
+    b.insertAdjacentHTML('beforeend', '<span class="tb-tri" aria-hidden="true"></span>');
+    const drop = document.createElement('button');
+    drop.type = 'button';
+    drop.className = 'tb-drop';
+    drop.title = `${spec.label} tools`;
+    drop.setAttribute('aria-label', `${spec.label} tools`);
+    drop.setAttribute('aria-haspopup', 'menu');
+    drop.innerHTML = '<svg viewBox="0 0 7 20" width="7" height="20" aria-hidden="true"><path d="M1 9l2.5 3L6 9z" fill="currentColor"/></svg>';
+    const ref: ParentRef = { el: b, spec, face };
+    let holdTimer = 0;
+    let held = false;
+    b.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      held = false;
+      window.clearTimeout(holdTimer);
+      holdTimer = window.setTimeout(() => {
+        held = true;
+        this.openFlyout(wrap, spec);
+      }, HOLD_MS);
+    });
+    const cancelHold = (): void => window.clearTimeout(holdTimer);
+    b.addEventListener('pointerup', cancelHold);
+    b.addEventListener('pointerleave', cancelHold);
+    b.addEventListener('click', () => {
+      cancelHold();
+      if (held) return;
+      const id = ref.face;
+      this.setLastUsed(spec.family, id);
+      activate(this.app, id);
+      b.blur();
+    });
+    b.addEventListener('dblclick', () => this.openDefaults(spec));
+    drop.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.flyout?.dataset.family === spec.family) this.closeFlyout();
+      else this.openFlyout(wrap, spec);
+    });
+    this.hoverHelp(b, () => ref.face);
+    wrap.append(b, drop);
+    this.parents.push(ref);
+    return wrap;
+  }
+
+  /** Double-click a parent: its defaults dialog (a command), else Default Settings. */
+  private openDefaults(spec: ParentSpec): void {
+    this.closeFlyout();
+    const d = spec.defaults;
+    if (d && commands.get(d)) this.app.runCommand(d);
+    else if (commands.get('edit.defaults')) this.app.runCommand('edit.defaults');
+  }
+
+  private openFlyout(anchor: HTMLElement, spec: ParentSpec): void {
+    this.closeFlyout();
+    const pop = div('tb-flyout');
+    pop.dataset.family = spec.family;
+    pop.setAttribute('role', 'menu');
+    const title = div('tb-flyout-title');
+    title.textContent = spec.label;
+    pop.append(title);
+    const face = this.faceOf(spec);
+    for (const ch of spec.children) {
+      const id = typeof ch === 'string' ? ch : ch.id;
+      if (typeof ch === 'string' && !isRegistered(ch)) continue;
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'tb-flyout-item';
+      row.setAttribute('role', 'menuitem');
+      const missing = isMissing(ch);
+      const state = missing ? { enabled: false, checked: false } : commandState(this.app, id);
+      const active = !missing && (isActiveTool(this.app, id) || state.checked);
+      if (active) row.classList.add('active');
+      if (id === face) row.classList.add('face');
+      row.disabled = missing || !state.enabled;
+      const label = labelOf(ch);
+      row.innerHTML = `<span class="ico">${iconFor(id, label)}</span><span class="lbl"></span><span class="key"></span>`;
+      row.querySelector('.lbl')!.textContent = missing ? `${label}` : label;
+      row.querySelector('.key')!.textContent = missing ? '' : hotkeyText(id) ?? '';
+      if (missing) row.title = 'Not available yet';
+      row.addEventListener('click', () => {
+        this.closeFlyout();
+        this.setLastUsed(spec.family, id);
+        activate(this.app, id);
+        this.refresh();
+      });
+      row.addEventListener('dblclick', () => this.openDefaults(spec));
+      if (!missing) this.hoverHelp(row, id);
+      pop.append(row);
+    }
+    pop.addEventListener('keydown', (e) => {
+      const items = [...pop.querySelectorAll<HTMLButtonElement>('.tb-flyout-item:not(:disabled)')];
+      const i = items.indexOf(document.activeElement as HTMLButtonElement);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeFlyout();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        const n = items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length];
+        n?.focus();
+      }
+    });
     document.body.append(pop);
     const r = anchor.getBoundingClientRect();
-    pop.style.left = `${Math.max(4, r.left - 120)}px`;
-    pop.style.top = `${r.bottom + 4}px`;
+    const pr = pop.getBoundingClientRect();
+    pop.style.left = `${Math.max(2, Math.min(window.innerWidth - pr.width - 2, r.left))}px`;
+    pop.style.top = `${Math.min(window.innerHeight - pr.height - 2, r.bottom + 1)}px`;
+    anchor.classList.add('open');
     this.flyout = pop;
+    (pop.querySelector('.tb-flyout-item.face:not(:disabled)') as HTMLElement | null)?.focus({ preventScroll: true });
   }
 
-  private closeFlyout(): void {
-    this.flyout?.remove();
+  closeFlyout(): void {
+    if (!this.flyout) return;
+    const fam = this.flyout.dataset.family;
+    this.host.querySelector(`.tb-parent[data-family="${fam}"]`)?.classList.remove('open');
+    this.flyout.remove();
     this.flyout = null;
+    statusHelp(null);
   }
 
-  /** Update active states, labels, level list and undo/redo enablement. */
+  // ---------------------------------------------------------------- controls
+
+  private control(c: ControlSpec): HTMLElement | null {
+    const app = this.app;
+    if (c.control === 'search') {
+      // One field for the life of the toolbar (rebuilds move it, keeping what was typed).
+      this.search ??= new ToolSearch(app);
+      return this.search.el;
+    }
+    if (c.control === 'floor') {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'tb-btn tb-floor';
+      b.title = 'Change Floor/Reference';
+      b.innerHTML = `<span class="ico">${iconFor('levels.change')}</span><span class="tb-floor-num"></span>`;
+      b.addEventListener('click', () => {
+        const r = b.getBoundingClientRect();
+        const levels = [...app.store.data.levels].reverse();
+        openContextMenu(app, null, { x: r.left, y: r.bottom + 1 }, 'custom', [
+          { label: 'Change Floor/Reference', header: true },
+          ...levels.map((l) => ({ label: l.name, radio: true, checked: l.id === app.levelId, run: () => app.setLevel(l.id) })),
+          { separator: true },
+          { label: 'Build New Floor…', icon: 'levels.addAbove', command: 'levels.addAbove' },
+          { label: 'Floor Settings…', icon: 'levels.settings', command: 'levels.settings' },
+        ]);
+      });
+      this.hoverHelp(b, 'levels.change');
+      this.controls.push({ kind: 'floor', el: b });
+      return b;
+    }
+    const sel = document.createElement('select');
+    sel.className = `tb-select tb-${c.control}`;
+    sel.addEventListener('keydown', (e) => e.stopPropagation());
+    if (c.control === 'planView') {
+      sel.title = 'Saved Plan View (layer set)';
+      sel.addEventListener('change', () => {
+        sel.blur();
+        const before = app.store.revision;
+        app.store.mutateWithoutHistory((d) => (d.activeLayerSet = sel.value));
+        app.view3d.acceptRevision(before);
+        app.editor.invalidate();
+        app.ui.refreshPanels();
+      });
+    } else {
+      sel.title = 'Select Current Tab';
+      sel.addEventListener('change', () => {
+        sel.blur();
+        app.setLayout(sel.value);
+      });
+    }
+    this.controls.push({ kind: c.control, el: sel });
+    return sel;
+  }
+
+  private refreshControls(): void {
+    const app = this.app;
+    for (const c of this.controls) {
+      if (c.kind === 'floor') {
+        const lv = app.level();
+        const floors = app.store.data.levels;
+        const num = c.el.querySelector('.tb-floor-num')!;
+        const idx = floors.findIndex((l) => l.id === lv.id);
+        const firstFloor = floors.findIndex((l) => l.kind === 'floor');
+        const n = idx - (firstFloor < 0 ? 0 : firstFloor) + 1;
+        num.textContent = String(n);
+        c.el.title = `Change Floor/Reference: ${lv.name}`;
+      } else if (c.kind === 'planView') {
+        const sel = c.el as HTMLSelectElement;
+        const d = app.store.data;
+        const sig = d.layerSets.map((s) => `${s.id}:${s.name}`).join('|');
+        if (sel.dataset.sig !== sig) {
+          sel.dataset.sig = sig;
+          sel.replaceChildren(...d.layerSets.map((s) => option(s.id, s.name)));
+        }
+        sel.value = d.activeLayerSet;
+      } else if (c.kind === 'viewTab') {
+        const sel = c.el as HTMLSelectElement;
+        const views = [
+          option('plan', 'Floor Plan'),
+          option('split', 'Floor Plan | 3D (Tiled)'),
+          option('3d', 'Perspective Full Overview'),
+          option('walk', 'Full Camera (Walkthrough)'),
+          ...workspaceViews.sorted().map((v) => option(v.id, v.label)),
+        ];
+        const sig = views.map((o) => o.value).join('|');
+        if (sel.dataset.sig !== sig) {
+          sel.dataset.sig = sig;
+          sel.replaceChildren(...views);
+        }
+        sel.value = app.layout;
+      }
+    }
+  }
+
+  /** Update active/checked/enabled states and parent faces (and rebuild when the view type changes). */
   refresh(): void {
     const app = this.app;
-    for (const tb of this.toolButtons) {
-      if (tb.ids.includes(app.tool)) this.lastUsed.set(tb.group, app.tool);
-      const id = this.lastUsed.get(tb.group) ?? tb.ids[0];
-      const t = tools.get(id);
-      if (!t) continue;
-      tb.el.classList.toggle('active', tb.ids.includes(app.tool));
-      tb.el.title = `${t.label}${t.key ? ` (${t.key.toUpperCase()})` : ''}`;
-      const html = t.icon?.trim().startsWith('<') ? `<span class="tool-icon">${t.icon}</span>` : t.icon ? `<span class="tool-icon glyph">${t.icon}</span>` : '<span class="tool-icon"></span>';
-      const label = t.label.replace(/ Tool$/, '');
-      const sig = `${id}|${label}|${tb.ids.join(',')}`;
-      if (tb.el.dataset.sig !== sig) {
-        tb.el.dataset.sig = sig;
-        tb.el.innerHTML = `${html}<span class="btn-label tool-labels"></span>`;
-        const box = tb.el.querySelector('.tool-labels')!;
-        // All labels of the group share one cell; only the current one is visible.
-        for (const mid of tb.ids) {
-          const s = document.createElement('span');
-          s.textContent = (tools.get(mid)?.label ?? mid).replace(/ Tool$/, '');
-          if (mid !== id) s.className = 'inactive';
-          box.append(s);
-        }
+    const key = `${this.config}|${this.viewType}|${this.hidden.join(',')}|${workspaceViews.all().length}`;
+    if (key !== this.builtKey) {
+      this.build();
+      return;
+    }
+    for (const b of this.buttons) {
+      const tool = tools.get(b.id);
+      const st = tool ? { enabled: true, checked: isActiveTool(app, b.id) } : commandState(app, b.id);
+      b.el.disabled = !st.enabled;
+      b.el.classList.toggle('active', st.checked);
+    }
+    for (const p of this.parents) {
+      const face = this.faceOf(p.spec);
+      if (!face) continue;
+      if (this.registeredChildren(p.spec).includes(app.tool)) this.setLastUsed(p.spec.family, app.tool);
+      if (face !== p.face) {
+        p.face = face;
+        p.el.dataset.id = face;
+        p.el.querySelector('.ico')!.innerHTML = iconFor(face, labelOf(face));
       }
+      const st = tools.get(face) ? { enabled: true, checked: isActiveTool(app, face) } : commandState(app, face);
+      p.el.classList.toggle('active', st.checked);
+      const title = withHotkey(labelOf(face), face);
+      p.el.title = title;
+      p.el.setAttribute('aria-label', `${title} (${p.spec.label} family)`);
     }
-    for (const [id, b] of this.layoutButtons) {
-      b.classList.toggle('active', app.layout === id);
-      if (id === 'walk') b.textContent = app.layout === 'walk' ? 'Exit walk-through' : 'Walk through';
-    }
-    if (this.undoBtn) this.undoBtn.disabled = !app.store.canUndo;
-    if (this.redoBtn) this.redoBtn.disabled = !app.store.canRedo;
-    const sel = this.levelSelect;
-    if (sel) {
-      const levels = [...app.store.data.levels].reverse();
-      const sig = levels.map((l) => `${l.id}:${l.name}`).join('|');
-      if (sel.dataset.sig !== sig) {
-        sel.dataset.sig = sig;
-        sel.replaceChildren(
-          ...levels.map((l) => {
-            const o = document.createElement('option');
-            o.value = l.id;
-            o.textContent = l.name;
-            return o;
-          }),
-        );
-      }
-      sel.value = app.levelId;
-    }
+    this.refreshControls();
   }
+}
+
+function div(cls: string): HTMLDivElement {
+  const d = document.createElement('div');
+  d.className = cls;
+  return d;
+}
+
+function option(value: string, label: string): HTMLOptionElement {
+  const o = document.createElement('option');
+  o.value = value;
+  o.textContent = label;
+  return o;
 }
