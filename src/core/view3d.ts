@@ -442,6 +442,14 @@ export class View3D {
     console.error(`3D view: ${where} failed`, err);
   }
 
+  /**
+   * Run one frame now (rebuild if needed, step, render). Useful for tests and
+   * automation in background tabs, where the browser pauses animation frames.
+   */
+  renderNow(): void {
+    this.frame();
+  }
+
   private frame(): void {
     // Never let an exception escape: three's animation loop would stop for good.
     try {

@@ -152,6 +152,12 @@ export class PlanEditor {
 
   // ---------------------------------------------------------------- public API
 
+  /** Draw the plan now (background tabs pause animation frames). */
+  drawNow(): void {
+    this.needsDraw = false;
+    this.draw();
+  }
+
   requestDraw(): void {
     this.needsDraw = true;
   }
