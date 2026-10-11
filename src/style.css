@@ -115,26 +115,9 @@ button svg {
   display: block;
 }
 
-/* ---------------------------------------------------------------- menu bar */
-
-#menubar {
-  display: flex;
-  gap: 1px;
-  padding: 2px 6px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line-2);
-  user-select: none;
-}
-
-.menu-top {
-  padding: 3px 9px;
-  border-radius: 4px;
-}
-
-.menu-top.open {
-  background: var(--accent-soft);
-  color: #1d5fb8;
-}
+/* ---------------------------------------------------------------- menus */
+/* The menu bar itself is styled in src/core/ui/css/menus.css; the classes
+   below are shared by other popups (toolbar flyouts, layout and estimate menus). */
 
 .menu-dropdown {
   position: fixed;
