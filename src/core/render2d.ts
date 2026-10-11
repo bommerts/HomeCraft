@@ -24,14 +24,33 @@ export interface RenderOptions {
   faded?: (p: Prim) => boolean;
   /** Redraw everything in one tint (selection / hover highlight). */
   highlight?: string;
+  /**
+   * With `highlight`: fills are drawn in this colour at `highlightFillAlpha`
+   * (Chief's Selection Fill) instead of the tint at a fixed opacity.
+   */
+  highlightFill?: string;
+  highlightFillAlpha?: number;
+  /** Opacity of highlight lines (Chief's Selection Line opacity). Default 1. */
+  highlightAlpha?: number;
+  /**
+   * Prims drawn as a reference (Chief's Reference Display, e.g. the floor
+   * below): outlines only, in `referenceColor` at reduced opacity.
+   */
+  reference?: (p: Prim) => boolean;
+  referenceColor?: string;
+  /** Draw only the fills ('fill') or only the lines and text ('line'), e.g. to composite a selection fill once. */
+  part?: 'fill' | 'line';
+  /** Map every colour before drawing (e.g. black lines on a dark plan background). */
+  mapColor?: (c: string) => string;
   /** Called when an image finishes loading so the caller can redraw. */
   onImageLoad?: () => void;
 }
 
-export const SELECT_COLOR = '#2f7de1';
-export const HOVER_COLOR = '#6b6860';
+/** Chief's default Selection Line colour (Preferences > Colors); the editor uses the user's View Colors. */
+export const SELECT_COLOR = '#0a64ff';
+export const HOVER_COLOR = '#7a8699';
 
-const FONT = 'system-ui, "Segoe UI", sans-serif';
+const FONT = '"Segoe UI", system-ui, -apple-system, sans-serif';
 
 const images = new Map<string, HTMLImageElement>();
 
@@ -57,12 +76,23 @@ export function renderPrims(ctx: CanvasRenderingContext2D, prims: Prim[], vp: Vi
   const z = vp.zoom;
   const sx = (p: Vec2): number => (p.x - vp.origin.x) * z;
   const sy = (p: Vec2): number => (p.y - vp.origin.y) * z;
-  const tint = opts.highlight;
+  const map = opts.mapColor ?? ((c: string): string => c);
   const baseAlpha = opts.alpha ?? 1;
+  const refColor = opts.referenceColor ?? '#e05050';
+  const fills = opts.part !== 'line';
+  const strokes = opts.part !== 'fill';
   for (const prim of prims) {
     if (opts.visible && !opts.visible(prim.layer)) continue;
+    const isRef = !!opts.reference?.(prim);
+    if (isRef && (prim.k === 'text' || prim.k === 'image')) continue;
+    const tint = isRef ? refColor : opts.highlight;
+    // Selection fill (Chief): its own colour and opacity; otherwise the tint at a fixed opacity.
+    const fillTint = isRef ? undefined : opts.highlight && opts.highlightFill ? opts.highlightFill : tint;
+    const fillAlpha = (pick: number | undefined): number =>
+      opts.highlight && opts.highlightFill ? opts.highlightFillAlpha ?? 0.12 : (pick ?? 1) <= 0 ? 0.16 : 0.55;
     ctx.save();
-    ctx.globalAlpha = baseAlpha * (opts.faded?.(prim) ? 0.35 : 1);
+    ctx.globalAlpha = baseAlpha * (isRef ? 0.6 : opts.faded?.(prim) ? 0.35 : 1);
+    const lineAlpha = tint && !isRef ? opts.highlightAlpha ?? 1 : 1;
     try {
       if (prim.k === 'poly') {
         if (prim.pts.length < 2) continue;
@@ -73,46 +103,57 @@ export function renderPrims(ctx: CanvasRenderingContext2D, prims: Prim[], vp: Vi
           if (prim.closed) ctx.closePath();
         };
         path();
-        if (prim.fill) {
+        if (prim.fill && !isRef && fills) {
           const a = ctx.globalAlpha;
-          if (tint) ctx.globalAlpha = a * ((prim.pick ?? 1) <= 0 ? 0.16 : 0.55);
-          ctx.fillStyle = tint ?? prim.fill;
+          if (fillTint) ctx.globalAlpha = a * fillAlpha(prim.pick);
+          ctx.fillStyle = fillTint ?? map(prim.fill);
           ctx.fill();
           ctx.globalAlpha = a;
         }
-        if (prim.hatch && !tint && prim.closed) {
+        if (prim.hatch && !tint && prim.closed && fills) {
           ctx.save();
           ctx.clip();
-          drawHatch(ctx, prim.pts.map((p) => ({ x: sx(p), y: sy(p) })), prim.hatch.spacing * z, prim.hatch.angle, prim.hatch.color);
-          if (prim.hatch.cross) drawHatch(ctx, prim.pts.map((p) => ({ x: sx(p), y: sy(p) })), prim.hatch.spacing * z, prim.hatch.angle + 90, prim.hatch.color);
+          drawHatch(ctx, prim.pts.map((p) => ({ x: sx(p), y: sy(p) })), prim.hatch.spacing * z, prim.hatch.angle, map(prim.hatch.color));
+          if (prim.hatch.cross) drawHatch(ctx, prim.pts.map((p) => ({ x: sx(p), y: sy(p) })), prim.hatch.spacing * z, prim.hatch.angle + 90, map(prim.hatch.color));
           ctx.restore();
           path();
         }
+        ctx.globalAlpha *= lineAlpha;
+        if (!strokes) continue;
         if (prim.stroke) {
-          applyStroke(ctx, prim.stroke, z, tint);
+          applyStroke(ctx, prim.stroke, z, tint, map, isRef);
           ctx.stroke();
-        } else if (tint && !prim.fill) {
+        } else if (tint && (!prim.fill || isRef)) {
           ctx.strokeStyle = tint;
-          ctx.lineWidth = 2;
+          ctx.lineWidth = isRef ? 1 : 2;
           ctx.stroke();
         }
       } else if (prim.k === 'arc') {
         ctx.beginPath();
         ctx.arc(sx(prim.c), sy(prim.c), Math.max(0, prim.r * z), prim.a0, prim.a1, !prim.ccw);
-        if (prim.fill) {
+        if (prim.fill && !isRef && fills) {
           const a = ctx.globalAlpha;
-          if (tint) ctx.globalAlpha = a * 0.55;
-          ctx.fillStyle = tint ?? prim.fill;
+          if (fillTint) ctx.globalAlpha = a * fillAlpha(prim.pick);
+          ctx.fillStyle = fillTint ?? map(prim.fill);
           ctx.fill();
           ctx.globalAlpha = a;
         }
+        ctx.globalAlpha *= lineAlpha;
+        if (!strokes) continue;
         if (prim.stroke) {
-          applyStroke(ctx, prim.stroke, z, tint);
+          applyStroke(ctx, prim.stroke, z, tint, map, isRef);
+          ctx.stroke();
+        } else if (isRef) {
+          ctx.strokeStyle = refColor;
+          ctx.lineWidth = 1;
           ctx.stroke();
         }
       } else if (prim.k === 'text') {
-        drawText(ctx, prim, sx(prim.at), sy(prim.at), z, tint);
+        if (!strokes) continue;
+        ctx.globalAlpha *= lineAlpha;
+        drawText(ctx, prim, sx(prim.at), sy(prim.at), z, tint, map);
       } else if (prim.k === 'image') {
+        if (!strokes) continue;
         const x = sx(prim.at);
         const y = sy(prim.at);
         ctx.translate(x, y);
@@ -123,6 +164,7 @@ export function renderPrims(ctx: CanvasRenderingContext2D, prims: Prim[], vp: Vi
           ctx.drawImage(img, 0, 0, prim.w * z, prim.h * z);
         }
         if (tint) {
+          ctx.globalAlpha *= lineAlpha;
           ctx.strokeStyle = tint;
           ctx.lineWidth = 2;
           ctx.strokeRect(0, 0, prim.w * z, prim.h * z);
@@ -134,10 +176,10 @@ export function renderPrims(ctx: CanvasRenderingContext2D, prims: Prim[], vp: Vi
   }
 }
 
-function applyStroke(ctx: CanvasRenderingContext2D, s: Stroke, z: number, tint?: string): void {
-  ctx.strokeStyle = tint ?? s.color;
+function applyStroke(ctx: CanvasRenderingContext2D, s: Stroke, z: number, tint: string | undefined, map: (c: string) => string, reference = false): void {
+  ctx.strokeStyle = tint ?? map(s.color);
   const w = s.planWidth !== undefined ? s.planWidth * z : s.width ?? 1;
-  ctx.lineWidth = Math.max(tint ? w + 1 : w, 0.5);
+  ctx.lineWidth = Math.max(reference ? Math.min(w, 1) : tint ? w + 1 : w, 0.5);
   ctx.setLineDash(s.dash ?? []);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'butt';
@@ -187,7 +229,7 @@ function textPx(t: TextPrim, z: number): number {
   return t.px ?? t.size * z;
 }
 
-function drawText(ctx: CanvasRenderingContext2D, t: TextPrim, x: number, y: number, z: number, tint?: string): void {
+function drawText(ctx: CanvasRenderingContext2D, t: TextPrim, x: number, y: number, z: number, tint: string | undefined, map: (c: string) => string): void {
   const px = textPx(t, z);
   if (px < 3) return;
   ctx.font = `${t.italic ? 'italic ' : ''}${t.bold ? '600 ' : ''}${px}px ${FONT}`;
@@ -202,10 +244,10 @@ function drawText(ctx: CanvasRenderingContext2D, t: TextPrim, x: number, y: numb
     const h = lh * lines.length + px * 0.2;
     const left = ctx.textAlign === 'left' ? -px * 0.3 : ctx.textAlign === 'right' ? -w + px * 0.3 : -w / 2;
     const top = t.baseline === 'top' ? -px * 0.1 : t.baseline === 'bottom' ? -h + px * 0.1 : -h / 2;
-    ctx.fillStyle = t.bg;
+    ctx.fillStyle = map(t.bg);
     ctx.fillRect(left, top, w, h);
   }
-  ctx.fillStyle = tint ?? t.color ?? '#2a2925';
+  ctx.fillStyle = tint ?? map(t.color ?? '#000000');
   const startY = t.baseline === 'top' ? 0 : t.baseline === 'bottom' ? -(lines.length - 1) * lh : (-(lines.length - 1) * lh) / 2;
   lines.forEach((line, i) => ctx.fillText(line, 0, startY + i * lh));
 }

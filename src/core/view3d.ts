@@ -25,6 +25,9 @@ import {
 } from './registry';
 import { SELECT_COLOR } from './render2d';
 import { gradeOf } from './shared';
+// --- Agent E: Chief 3D defaults (axes gizmo, selection bounding box in the Selection Line colour)
+import { viewColors } from './view-colors';
+import { AxesGizmo, boxOutline } from './view3d-chief';
 
 registerLayer({ id: 'ground', name: 'Ground', group: 'Site', order: 0, has3d: true });
 
@@ -105,6 +108,10 @@ export class View3D {
   /** Edge outlines of the selected entities. */
   private readonly highlight = new THREE.Group();
   private readonly highlightMat = new THREE.LineBasicMaterial({ color: SELECT_COLOR });
+  /** Chief's 3D selection bounding box (Selection Line colour, lighter than the edges). */
+  private readonly boxMat = new THREE.LineBasicMaterial({ color: SELECT_COLOR, transparent: true, opacity: 0.55, depthTest: false });
+  /** Floating coordinate axes at the lower left (Chief: Preferences > Coordinate System). */
+  readonly axesGizmo = new AxesGizmo();
 
   constructor(
     private host: HTMLElement,
@@ -209,6 +216,10 @@ export class View3D {
     // Registrations after start-up (async init, lazily loaded libraries...) rebuild the model.
     for (const reg of [builders3d, catalog, wallKinds, openingStyles, roomTypes, floorHoleSources]) reg.onChange(() => this.requestRebuild());
     app.editor?.onSelectionChange(() => this.updateHighlight());
+    // The Selection Line colour is a View Colors preference.
+    app.prefs?.onChange(() => {
+      if (app.selection?.length) this.updateHighlight();
+    });
 
     new ResizeObserver(() => this.resize()).observe(host);
     this.resize();
@@ -480,7 +491,10 @@ export class View3D {
           this.loopError('render override', err);
         }
       }
-      if (!drawn) this.renderer.render(this.scene, cam);
+      if (!drawn) {
+        this.renderer.render(this.scene, cam);
+        this.axesGizmo.render(this.renderer, cam);
+      }
     } catch (err) {
       this.loopError('frame', err);
     }
@@ -712,7 +726,11 @@ export class View3D {
     this.highlight.clear();
     const sel = this.app.selection ?? [];
     if (!sel.length) return;
+    const vc = viewColors(this.app.prefs);
+    this.highlightMat.color.set(vc.selectionLine);
+    this.boxMat.color.set(vc.selectionLine);
     const keys = new Set(sel.map((r) => `${r.type}:${r.id}`));
+    const box = new THREE.Box3();
     let count = 0;
     this.root.traverse((o) => {
       const mesh = o as THREE.Mesh;
@@ -724,8 +742,10 @@ export class View3D {
       line.matrix.copy(mesh.matrixWorld);
       line.renderOrder = 10;
       this.highlight.add(line);
+      box.expandByObject(mesh);
       count += 1;
     });
+    if (!box.isEmpty()) this.highlight.add(boxOutline(box.expandByScalar(0.5), this.boxMat));
   }
 }
 

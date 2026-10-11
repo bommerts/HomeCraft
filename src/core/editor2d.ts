@@ -8,7 +8,13 @@
 import type { App } from './app';
 import { DrawingBuilder, primBounds, type EntityRef, type Prim } from './drawing';
 import { add, closestOnSegment, dist, samePoint, sub, v, type Vec2 } from './geometry';
-import { beginFrame, hitTest, HOVER_COLOR, primsInRect, refsCenter, renderPrims, SELECT_COLOR, type Rect } from './render2d';
+import { beginFrame, hitTest, HOVER_COLOR, primsInRect, refsCenter, renderPrims, SELECT_COLOR, type Rect, type RenderOptions } from './render2d';
+// --- Agent E: Chief Architect plan look, edit handles and view colours
+import { applyPlanStyle } from './plan-style';
+import { entityCenter, handleCursor, handleProviders, hideStacked, toolCursor, type PlanHandle } from './plan-handles';
+import { editPrefs, grayscale, handlePixels, isDarkColor, planInk, viewColors, withAlpha, type EditPrefs, type ViewColors } from './view-colors';
+import './ui/theme';
+import './chief-plan';
 import {
   catalog,
   drawers,
@@ -29,19 +35,21 @@ import {
   type Tool,
   type ToolPointer,
 } from './registry';
-import { formatLength } from './units';
+import { formatLength, isMetric } from './units';
 
 const SNAP_PX = 12;
-const HANDLE_PX = 7;
 const DRAG_THRESHOLD_PX = 3;
+/** Rotation handles sit this many screen pixels outside the selection (Chief). */
+const ROTATE_OFFSET_PX = 18;
+/** Reference grid spacing (Chief's Residential template: 48"). */
+const REF_GRID = 48;
 
 const COLORS = {
-  bg: '#f7f6f2',
-  gridMinor: '#e8e6df',
-  gridMajor: '#d6d3c9',
   camera: '#e0552f',
-  marquee: '#2f7de1',
 };
+
+/** Selection colours features hard-code in their overlays (temporary dimensions...): drawn in the user's Selection Line colour. */
+const SELECTION_ALIASES = new Set([SELECT_COLOR, '#2f7de1']);
 
 export interface CameraMarker {
   p: Vec2;
@@ -101,6 +109,13 @@ export class PlanEditor {
   private cache: { key: string; prims: Prim[]; ghosts: Set<Prim> } | null = null;
   private displayEpoch = 0;
   private drawerErrors = new Set<string>();
+  // --- Agent E: snap/extension indicators, crosshairs, selected edge, dark plan colours
+  /** The `from` point of the last angle snap (drawn as an extension line). */
+  private lastSnapFrom: Vec2 | null = null;
+  private pointerInside = false;
+  /** Where the current selection was clicked: the nearest edge handle is the *selected edge*. */
+  private selectClick: Vec2 | null = null;
+  private inkCache: { bg: string; map: Map<string, string> } | null = null;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -125,11 +140,13 @@ export class PlanEditor {
     canvas.addEventListener('dblclick', (e) => this.onDoubleClick(e));
     canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('pointerenter', () => {
+      this.pointerInside = true;
+    });
     canvas.addEventListener('pointerleave', () => {
-      if (this.hover) {
-        this.hover = null;
-        this.requestDraw();
-      }
+      this.pointerInside = false;
+      if (this.hover) this.hover = null;
+      this.requestDraw();
     });
     window.addEventListener('keyup', (e) => {
       if (e.key === ' ') this.spaceDown = false;
@@ -227,7 +244,7 @@ export class PlanEditor {
     } catch (err) {
       console.error(err);
     }
-    this.canvas.style.cursor = t.cursor ?? (id === 'select' ? 'default' : 'crosshair');
+    this.canvas.style.cursor = this.toolPointer();
     for (const fn of this.toolListeners) fn();
     this.updateStatus();
     this.requestDraw();
@@ -318,7 +335,8 @@ export class PlanEditor {
         }
       }
     }
-    out.push(...run(level, false));
+    // Chief's default plan look (white walls with black outlines, no room fill...), for screen and print alike.
+    out.push(...applyPlanStyle(run(level, false), { print, wallFill: editPrefs(this.app.prefs).wallFill }));
     const visible = out.filter((p) => this.app.isLayerVisible(p.layer, opts.layerSetId));
     return { prims: visible, ghosts };
   }
@@ -442,6 +460,7 @@ export class PlanEditor {
       snap: (opts?: SnapOptions) => {
         const r = this.snap(p, opts);
         this.lastSnap = r;
+        this.lastSnapFrom = opts?.from ?? null;
         return r;
       },
     };
@@ -513,7 +532,7 @@ export class PlanEditor {
     if (pan) {
       this.pan = null;
       const t = this.currentTool();
-      this.canvas.style.cursor = t?.cursor ?? (this.toolId === 'select' ? 'default' : 'crosshair');
+      this.canvas.style.cursor = this.toolPointer();
       // A right click without dragging goes to the tool (e.g. finishes a wall chain).
       if (!pan.moved && pan.button === 2) {
         try {
@@ -776,29 +795,113 @@ export class PlanEditor {
     return hitTest(this.prims, p, 4 / this.zoom, this.zoom);
   }
 
-  private handles(): Handle[] {
-    if (this.sel.length !== 1) return [];
+  // --- Agent E: Chief edit handles -------------------------------------------
+
+  /** Screen centre of the selection (the move handle; resize pointers point away from it). */
+  private selectionCenter(): Vec2 | null {
+    if (!this.sel.length) return null;
+    if (this.sel.length === 1) {
+      const r = this.sel[0];
+      const c = entityCenter(this.app, r.type, r.id);
+      if (c) return c;
+      return refsCenter(this.prims, [r]);
+    }
+    const b = this.selectionBounds();
+    return b ? v((b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2) : null;
+  }
+
+  /** Bounds of the selected entities' (non-text, selectable) prims. */
+  private selectionBounds(): Rect | null {
+    const keys = new Set(this.sel.map(refKey));
+    return primBounds(this.prims.filter((p) => p.ref && p.k !== 'text' && (p.pick ?? 0) > 0 && keys.has(refKey(p.ref))));
+  }
+
+  /**
+   * The edit handles of the selection, as Chief shows them: the entity's own
+   * handles plus extra ones from `handleProviders`, a move handle at the
+   * centre, and for a multi-selection a move and a rotate handle for the group.
+   */
+  private handles(): PlanHandle[] {
+    if (!this.sel.length) return [];
+    if (this.sel.length > 1) return this.groupHandles();
     const r = this.sel[0];
+    const t = entityTypes.get(r.type);
+    let hs: PlanHandle[] = [];
     try {
-      return entityTypes.get(r.type)?.handles?.(this.app, r.id) ?? [];
+      hs = [...(t?.handles?.(this.app, r.id) ?? []), ...(handleProviders.get(r.type)?.(this.app, r.id) ?? [])];
     } catch (err) {
       console.error(err);
       return [];
     }
+    // Rooms (pick <= 0 backgrounds) have no move handle; everything movable does.
+    const movable = !!(t?.drag || t?.translate) && r.type !== 'room';
+    if (movable && !hs.some((h) => h.kind === 'move')) {
+      const c = this.selectionCenter();
+      if (c) hs.push({ p: c, kind: 'move', drag: (_a, start) => this.moveSession(r, start) as DragSession });
+    }
+    return hs;
+  }
+
+  private groupHandles(): PlanHandle[] {
+    const b = this.selectionBounds();
+    if (!b) return [];
+    const c = v((b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2);
+    const first = this.sel[0];
+    const hs: PlanHandle[] = [{ p: c, kind: 'move', drag: (_a, start) => this.moveSession(first, start) as DragSession }];
+    const rotatable = this.sel.filter((r) => entityTypes.get(r.type)?.rotate);
+    if (rotatable.length) {
+      hs.push({
+        p: v(c.x, b.minY - ROTATE_OFFSET_PX / this.zoom),
+        kind: 'rotate',
+        drag: (_a, start) => {
+          const own = this.withFollowers(rotatable).filter((r) => entityTypes.get(r.type)?.rotate);
+          const a0 = Math.atan2(start.y - c.y, start.x - c.x);
+          let applied = 0;
+          return {
+            move: (p, e) => {
+              let ang = Math.atan2(p.y - c.y, p.x - c.x) - a0;
+              if (!e.shift) ang = Math.round(ang / (Math.PI / 12)) * (Math.PI / 12);
+              const step = ang - applied;
+              if (Math.abs(step) < 1e-9) return;
+              const d = this.app.store.data;
+              for (const r of own) entityTypes.get(r.type)!.rotate!(d, r.id, step, c);
+              applied = ang;
+            },
+          };
+        },
+      });
+    }
+    return hs;
+  }
+
+  /** Handles with their screen positions, stacked ones hidden (Chief). */
+  private visibleHandles(): { h: PlanHandle; s: Vec2 }[] {
+    const px = handlePixels(editPrefs(this.app.prefs).handleSize);
+    return hideStacked(
+      this.handles().map((h) => ({ h, s: this.planToScreen(h.p) })),
+      px,
+    );
   }
 
   private handleAt(screen: Vec2): Handle | null {
     let best: Handle | null = null;
-    let bestD = HANDLE_PX + 2;
-    for (const h of this.handles()) {
-      const s = this.planToScreen(h.p);
-      const d = Math.hypot(s.x - screen.x, s.y - screen.y);
+    let bestD = handlePixels(editPrefs(this.app.prefs).handleSize) / 2 + 3;
+    for (const { h, s } of this.visibleHandles()) {
+      const d = Math.max(Math.abs(s.x - screen.x), Math.abs(s.y - screen.y));
       if (d <= bestD) {
         best = h;
         bestD = d;
       }
     }
     return best;
+  }
+
+  /** The pointer of the active tool: Chief's arrow for Select Objects, a cross with the tool's icon for drawing tools. */
+  private toolPointer(): string {
+    const t = this.currentTool();
+    if (this.toolId === 'select') return t?.cursor && t.cursor !== 'default' ? t.cursor : 'default';
+    if (t?.cursor && t.cursor !== 'crosshair') return t.cursor;
+    return toolCursor(t?.icon);
   }
 
   /** @internal select tool */
@@ -820,6 +923,7 @@ export class PlanEditor {
     }
     const hit = this.hitAt(e.p);
     const hitRef = hit?.ref ?? null;
+    this.selectClick = e.p;
     if (!e.shift) {
       for (const hook of this.pressHooks) {
         let begin: (() => DragSession | null) | null = null;
@@ -858,7 +962,10 @@ export class PlanEditor {
         this.hover = ref;
         this.requestDraw();
       }
-      this.canvas.style.cursor = h ? h.cursor ?? 'pointer' : ref ? 'move' : 'default';
+      if (h) {
+        const c = this.selectionCenter();
+        this.canvas.style.cursor = handleCursor(h, this.planToScreen(h.p), c ? this.planToScreen(c) : null);
+      } else this.canvas.style.cursor = this.toolPointer();
       return;
     }
     const moved = Math.hypot(e.screen.x - pend.startScreen.x, e.screen.y - pend.startScreen.y) > DRAG_THRESHOLD_PX;
@@ -1006,37 +1113,81 @@ export class PlanEditor {
     return { zoom: this.zoom, origin: this.origin };
   }
 
+  // --- Agent E: Chief Architect plan drawing ----------------------------------
+
+  /** Colour mapping for a dark Plan/Detail Background (black lines draw light), or undefined on a light one. */
+  private ink(vc: ViewColors, ep: EditPrefs): ((c: string) => string) | undefined {
+    const dark = isDarkColor(vc.planBackground);
+    if (!dark && ep.color) return undefined;
+    const key = `${vc.planBackground}|${ep.color}`;
+    if (this.inkCache?.bg !== key) this.inkCache = { bg: key, map: new Map() };
+    const cache = this.inkCache.map;
+    const bg = vc.planBackground;
+    return (c: string): string => {
+      let r = cache.get(c);
+      if (r === undefined) {
+        r = ep.color ? c : grayscale(c);
+        if (dark) r = planInk(r, bg);
+        cache.set(c, r);
+      }
+      return r;
+    };
+  }
+
   private draw(): void {
     const ctx = this.ctx;
     const dpr = window.devicePixelRatio || 1;
     const W = this.canvas.width / dpr;
     const H = this.canvas.height / dpr;
+    const vc = viewColors(this.app.prefs);
+    const ep = editPrefs(this.app.prefs);
     beginFrame(ctx, dpr);
-    ctx.fillStyle = COLORS.bg;
+    ctx.fillStyle = vc.planBackground;
     ctx.fillRect(0, 0, W, H);
-    if (this.app.prefs.get('showGrid')) this.drawGrid(W, H);
+    if (this.app.prefs.get('showGrid')) this.drawGrid(W, H, vc);
 
     const vp = this.viewport();
+    const ink = this.ink(vc, ep);
     const { prims, ghosts } = this.displayList();
-    renderPrims(ctx, prims, vp, { faded: (p) => ghosts.has(p), onImageLoad: () => this.requestDraw() });
+    const onImageLoad = (): void => this.requestDraw();
+    // The floor below is Chief's Reference Display: outlines in the reference colour.
+    renderPrims(ctx, prims, vp, { reference: (p) => ghosts.has(p), referenceColor: vc.reference, mapColor: ink, onImageLoad });
 
     const selKeys = new Set(this.sel.map(refKey));
-    if (this.hover && !selKeys.has(refKey(this.hover))) {
+    if (this.hover && !selKeys.has(refKey(this.hover)) && !this.dragging) {
       const hk = refKey(this.hover);
+      const hover = ink ? ink(HOVER_COLOR) : HOVER_COLOR;
       renderPrims(
         ctx,
         prims.filter((p) => p.ref && refKey(p.ref) === hk),
         vp,
-        { highlight: HOVER_COLOR },
+        { highlight: hover, highlightAlpha: 0.75, highlightFill: hover, highlightFillAlpha: 0.06 },
       );
     }
     if (selKeys.size) {
-      renderPrims(
-        ctx,
-        prims.filter((p) => p.ref && selKeys.has(refKey(p.ref))),
-        vp,
-        { highlight: SELECT_COLOR },
-      );
+      // Chief's Selection Line and Selection Fill (colour + opacity).
+      // The fill is composited once, so overlapping parts of a symbol don't stack up darker.
+      const selPrims = prims.filter((p) => p.ref && selKeys.has(refKey(p.ref)));
+      const sel: RenderOptions = {
+        highlight: vc.selectionLine,
+        highlightAlpha: vc.selectionLineOpacity,
+        highlightFill: vc.selectionFill,
+        highlightFillAlpha: 1,
+      };
+      const off = this.scratchCanvas();
+      const octx = off?.getContext('2d');
+      if (off && octx && vc.selectionFillOpacity > 0) {
+        octx.setTransform(1, 0, 0, 1, 0, 0);
+        octx.clearRect(0, 0, off.width, off.height);
+        beginFrame(octx, dpr);
+        renderPrims(octx, selPrims, vp, { ...sel, part: 'fill' });
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = vc.selectionFillOpacity;
+        ctx.drawImage(off, 0, 0);
+        ctx.restore();
+      }
+      renderPrims(ctx, selPrims, vp, { ...sel, part: 'line' });
     }
 
     // Decorations from the selected entity and the active tool (not layer-filtered).
@@ -1044,13 +1195,14 @@ export class PlanEditor {
     const deco = new DrawingBuilder('overlay');
     if (this.sel.length === 1) {
       const r = this.sel[0];
+      this.boundingBoxOverlay(deco, r, vc);
       try {
         entityTypes.get(r.type)?.overlay?.(this.app, r.id, deco);
       } catch (err) {
         console.error(err);
       }
     } else if (this.sel.length > 1) {
-      this.selectionBoundsOverlay(deco, prims, selKeys);
+      this.selectionBoundsOverlay(deco, prims, selKeys, vc);
     }
     for (const o of overlays.sorted()) {
       try {
@@ -1064,21 +1216,53 @@ export class PlanEditor {
     } catch (err) {
       console.error(err);
     }
-    renderPrims(ctx, deco.prims, vp, { onImageLoad: () => this.requestDraw() });
+    // Overlays drawn in "the selection colour" by features (temporary dimensions...) follow the user's Selection Line.
+    const decoColor = (c: string): string => (SELECTION_ALIASES.has(c.toLowerCase()) ? vc.selectionLine : ink ? ink(c) : c);
+    renderPrims(ctx, deco.prims, vp, { mapColor: decoColor, onImageLoad });
 
     const pend = this.pending;
-    if (pend?.kind === 'marquee' && pend.rect) this.drawMarquee(pend.rect, !!pend.crossing);
-    if (!pend || !('session' in pend) || !pend.session) this.drawHandles();
+    if (pend?.kind === 'marquee' && pend.rect) this.drawMarquee(pend.rect, !!pend.crossing, vc);
+    if (!pend || !('session' in pend) || !pend.session) {
+      this.drawHandles(vc, ep);
+      this.drawStartEnd(vc, ep);
+    }
     this.drawCameraMarker();
-    this.drawSnapIndicator();
+    this.drawSnapIndicator(vc);
+    this.drawCrosshairs(W, H, vc, ep);
+  }
+
+  private scratch: HTMLCanvasElement | null = null;
+
+  /** An offscreen canvas the size of the plan canvas (selection fill compositing). */
+  private scratchCanvas(): HTMLCanvasElement | null {
+    if (typeof document === 'undefined') return null;
+    const c = (this.scratch ??= document.createElement('canvas'));
+    if (c.width !== this.canvas.width || c.height !== this.canvas.height) {
+      c.width = this.canvas.width;
+      c.height = this.canvas.height;
+    }
+    return c;
+  }
+
+  /** A thin dashed box round a selected library object (its width x depth, turned with it). */
+  private boundingBoxOverlay(d: DrawingBuilder, r: EntityRef, vc: ViewColors): void {
+    if (r.type !== 'object') return;
+    const o = this.app.store.object(r.id);
+    if (!o) return;
+    const c = Math.cos(o.rotation);
+    const s = Math.sin(o.rotation);
+    const at = (x: number, y: number): Vec2 => v(o.x + x * c - y * s, o.y + x * s + y * c);
+    const w = o.width / 2;
+    const h = o.depth / 2;
+    d.polygon([at(-w, -h), at(w, -h), at(w, h), at(-w, h)], { stroke: { color: withAlpha(vc.selectionLine, 0.85), width: 1, dash: [4, 3] } });
   }
 
   /** A dashed box around a multi-selection with its overall width and depth. */
-  private selectionBoundsOverlay(d: DrawingBuilder, prims: Prim[], selKeys: Set<string>): void {
+  private selectionBoundsOverlay(d: DrawingBuilder, prims: Prim[], selKeys: Set<string>, vc: ViewColors): void {
     const b = primBounds(prims.filter((p) => p.ref && p.k !== 'text' && (p.pick ?? 0) > 0 && selKeys.has(refKey(p.ref))));
     if (!b) return;
     const px = 1 / Math.max(this.zoom, 0.02);
-    const color = SELECT_COLOR;
+    const color = vc.selectionLine;
     d.polygon(
       [
         { x: b.minX, y: b.minY },
@@ -1086,101 +1270,190 @@ export class PlanEditor {
         { x: b.maxX, y: b.maxY },
         { x: b.minX, y: b.maxY },
       ],
-      { stroke: { color, width: 1, dash: [5, 4] } },
+      { stroke: { color, width: 1, dash: [4, 3] } },
     );
-    const label = { px: 11, bold: true, color, bg: 'rgba(255,255,255,0.92)' } as const;
-    const top = b.minY - 16 * px;
-    d.line({ x: b.minX, y: top }, { x: b.maxX, y: top }, { color });
+    const label = { px: 11, color, bg: withAlpha(vc.planBackground, 0.92) } as const;
+    const top = b.maxY + 18 * px;
+    this.tempDimension(d, { x: b.minX, y: top }, { x: b.maxX, y: top }, color, px);
     d.text({ x: (b.minX + b.maxX) / 2, y: top }, formatLength(b.maxX - b.minX), label);
-    const left = b.minX - 16 * px;
-    d.line({ x: left, y: b.minY }, { x: left, y: b.maxY }, { color });
+    const left = b.minX - 18 * px;
+    this.tempDimension(d, { x: left, y: b.minY }, { x: left, y: b.maxY }, color, px);
     d.text({ x: left, y: (b.minY + b.maxY) / 2 }, formatLength(b.maxY - b.minY), label);
   }
 
-  private drawGrid(W: number, H: number): void {
+  /** A temporary dimension line with Chief's tick (slash) ends. */
+  private tempDimension(d: DrawingBuilder, a: Vec2, b: Vec2, color: string, px: number): void {
+    d.line(a, b, { color, width: 1 });
+    const L = dist(a, b);
+    if (L < 1e-9) return;
+    const u = v((b.x - a.x) / L, (b.y - a.y) / L);
+    const t = 4 * px;
+    // 45° ticks across each end.
+    const k = v((u.x - u.y) * t * 0.7071, (u.y + u.x) * t * 0.7071);
+    for (const p of [a, b]) d.line(sub(p, k), add(p, k), { color, width: 1.25 });
+  }
+
+  /** Chief's reference grid: lines every 48" (1 m in metric plans), a darker line every fifth. */
+  private drawGrid(W: number, H: number, vc: ViewColors): void {
     const ctx = this.ctx;
-    const minor = this.zoom * 12 >= 8 ? 12 : this.zoom * 48 >= 8 ? 48 : this.zoom * 120 >= 8 ? 120 : 480;
-    const major = minor === 12 ? 120 : minor === 48 ? 480 : minor === 120 ? 1200 : 4800;
-    const x0 = Math.floor(this.origin.x / minor) * minor;
-    const y0 = Math.floor(this.origin.y / minor) * minor;
+    const base = isMetric() ? 1000 / 25.4 : REF_GRID;
+    let step = base;
+    while (step * this.zoom < 9) step *= 5;
+    const major = step * 5;
+    const fine = step === base && base * this.zoom >= 160 ? (isMetric() ? 100 / 25.4 : 12) : 0;
     const x1 = this.origin.x + W / this.zoom;
     const y1 = this.origin.y + H / this.zoom;
+    ctx.save();
     ctx.lineWidth = 1;
     ctx.setLineDash([]);
-    for (const pass of ['minor', 'major'] as const) {
-      ctx.strokeStyle = pass === 'minor' ? COLORS.gridMinor : COLORS.gridMajor;
+    const lines = (every: number, keep: (n: number) => boolean, color: string, alpha = 1): void => {
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = alpha;
       ctx.beginPath();
-      for (let x = x0; x <= x1; x += minor) {
-        const isMajor = Math.abs(x % major) < 1e-6;
-        if ((pass === 'major') !== isMajor) continue;
+      for (let x = Math.floor(this.origin.x / every) * every; x <= x1; x += every) {
+        if (!keep(x)) continue;
         const sx = Math.round((x - this.origin.x) * this.zoom) + 0.5;
         ctx.moveTo(sx, 0);
         ctx.lineTo(sx, H);
       }
-      for (let y = y0; y <= y1; y += minor) {
-        const isMajor = Math.abs(y % major) < 1e-6;
-        if ((pass === 'major') !== isMajor) continue;
+      for (let y = Math.floor(this.origin.y / every) * every; y <= y1; y += every) {
+        if (!keep(y)) continue;
         const sy = Math.round((y - this.origin.y) * this.zoom) + 0.5;
         ctx.moveTo(0, sy);
         ctx.lineTo(W, sy);
       }
       ctx.stroke();
-    }
+    };
+    const on = (n: number, every: number): boolean => Math.abs(n / every - Math.round(n / every)) < 1e-6;
+    if (fine) lines(fine, (n) => !on(n, step), vc.referenceGrid, 0.5);
+    lines(step, (n) => !on(n, major), vc.referenceGrid);
+    lines(major, () => true, vc.referenceGridMajor);
+    ctx.restore();
   }
 
-  private drawMarquee(r: Rect, crossing: boolean): void {
+  private drawMarquee(r: Rect, crossing: boolean, vc: ViewColors): void {
     const ctx = this.ctx;
     const a = this.planToScreen({ x: r.minX, y: r.minY });
     const b = this.planToScreen({ x: r.maxX, y: r.maxY });
     ctx.save();
-    ctx.fillStyle = crossing ? 'rgba(22,163,74,0.08)' : 'rgba(47,125,225,0.08)';
-    ctx.strokeStyle = crossing ? '#16a34a' : COLORS.marquee;
-    ctx.setLineDash(crossing ? [5, 4] : []);
+    ctx.fillStyle = withAlpha(vc.selectionFill, Math.min(0.08, vc.selectionFillOpacity));
+    ctx.strokeStyle = vc.selectionLine;
+    ctx.setLineDash(crossing ? [6, 3] : [3, 3]);
     ctx.lineWidth = 1;
     ctx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y);
-    ctx.strokeRect(a.x + 0.5, a.y + 0.5, b.x - a.x, b.y - a.y);
+    ctx.strokeRect(Math.round(a.x) + 0.5, Math.round(a.y) + 0.5, Math.round(b.x - a.x), Math.round(b.y - a.y));
     ctx.restore();
   }
 
-  private drawHandles(): void {
+  /**
+   * Chief's edit handles: (2n+1) px squares for move (with a 4-arrow glyph)
+   * and resize, a triangle pointing away from the object for rotate,
+   * special handles in the Secondary Handle Fill and the selected edge's
+   * handle in the Selected Edge Handle Fill. They never scale with zoom.
+   */
+  private drawHandles(vc: ViewColors, ep: EditPrefs): void {
+    const items = this.visibleHandles();
+    if (!items.length) return;
     const ctx = this.ctx;
-    const hs = HANDLE_PX / 1.4;
-    for (const h of this.handles()) {
-      const s = this.planToScreen(h.p);
-      ctx.save();
-      ctx.fillStyle = '#fff';
-      ctx.strokeStyle = SELECT_COLOR;
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      switch (h.kind ?? 'corner') {
-        case 'edge':
-          ctx.moveTo(s.x, s.y - hs - 1);
-          ctx.lineTo(s.x + hs + 1, s.y);
-          ctx.lineTo(s.x, s.y + hs + 1);
-          ctx.lineTo(s.x - hs - 1, s.y);
-          ctx.closePath();
-          break;
-        case 'rotate':
-          ctx.arc(s.x, s.y, hs, 0, Math.PI * 2);
-          break;
-        case 'move':
-          ctx.arc(s.x, s.y, hs, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.moveTo(s.x - hs + 1, s.y);
-          ctx.lineTo(s.x + hs - 1, s.y);
-          ctx.moveTo(s.x, s.y - hs + 1);
-          ctx.lineTo(s.x, s.y + hs - 1);
-          break;
-        default:
-          ctx.rect(s.x - hs, s.y - hs, hs * 2, hs * 2);
+    const n = handlePixels(ep.handleSize);
+    const half = n / 2;
+    const cPlan = this.selectionCenter();
+    const cs = cPlan ? this.planToScreen(cPlan) : null;
+    // The selected edge: the resize handle nearest the click that selected the object.
+    let edge: PlanHandle | null = null;
+    if (this.selectClick && this.sel.length === 1) {
+      let best = Infinity;
+      const click = this.planToScreen(this.selectClick);
+      for (const { h, s } of items) {
+        if (h.kind !== 'edge' || h.secondary) continue;
+        const d = dist(s, click);
+        if (d < best) {
+          best = d;
+          edge = h;
+        }
       }
+    }
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.lineWidth = 1;
+    ctx.lineJoin = 'miter';
+    ctx.strokeStyle = vc.selectionLine;
+    for (const { h, s } of items) {
+      const x = Math.round(s.x);
+      const y = Math.round(s.y);
+      ctx.fillStyle = h.secondary ? vc.secondaryHandleFill : h === edge ? vc.selectedEdgeHandleFill : vc.handleFill;
+      ctx.beginPath();
+      if (h.kind === 'rotate' || h.secondary) {
+        // Triangle pointing away from the object's centre.
+        let dx = 0;
+        let dy = -1;
+        if (cs && Math.hypot(s.x - cs.x, s.y - cs.y) > 1) {
+          const L = Math.hypot(s.x - cs.x, s.y - cs.y);
+          dx = (s.x - cs.x) / L;
+          dy = (s.y - cs.y) / L;
+        }
+        const r = half + 1;
+        ctx.moveTo(x + dx * r, y + dy * r);
+        ctx.lineTo(x - dx * r * 0.7 - dy * r, y - dy * r * 0.7 + dx * r);
+        ctx.lineTo(x - dx * r * 0.7 + dy * r, y - dy * r * 0.7 - dx * r);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        continue;
+      }
+      ctx.rect(x - half + 0.5, y - half + 0.5, n - 1, n - 1);
       ctx.fill();
       ctx.stroke();
-      ctx.restore();
+      if (h.kind === 'move') {
+        // Tiny 4-headed arrow.
+        const a = half - 1.5;
+        const t = Math.max(1.5, a * 0.45);
+        ctx.fillStyle = vc.selectionLine;
+        ctx.beginPath();
+        for (const [ux, uy] of [
+          [1, 0],
+          [-1, 0],
+          [0, 1],
+          [0, -1],
+        ]) {
+          ctx.moveTo(x + 0.5 + ux * a, y + 0.5 + uy * a);
+          ctx.lineTo(x + 0.5 + ux * (a - t) - uy * t, y + 0.5 + uy * (a - t) + ux * t);
+          ctx.lineTo(x + 0.5 + ux * (a - t) + uy * t, y + 0.5 + uy * (a - t) - ux * t);
+          ctx.closePath();
+        }
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(x + 0.5 - a + t, y + 0.5);
+        ctx.lineTo(x + 0.5 + a - t, y + 0.5);
+        ctx.moveTo(x + 0.5, y + 0.5 - a + t);
+        ctx.lineTo(x + 0.5, y + 0.5 + a - t);
+        ctx.stroke();
+      }
     }
+    ctx.restore();
+  }
+
+  /** "S" and "E" at the start and end of a selected wall (Preferences > Edit > Show Start and End Indicators). */
+  private drawStartEnd(vc: ViewColors, ep: EditPrefs): void {
+    if (!ep.startEndIndicators || this.sel.length !== 1 || this.sel[0].type !== 'wall') return;
+    const w = this.app.store.wall(this.sel[0].id);
+    if (!w) return;
+    const a = this.planToScreen(w.a);
+    const b = this.planToScreen(w.b);
+    const L = dist(a, b);
+    if (L < 24) return;
+    const u = v((b.x - a.x) / L, (b.y - a.y) / L);
+    const n = v(-u.y, u.x);
+    const off = handlePixels(ep.handleSize) + 4;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.font = `600 9px "Segoe UI", system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = vc.selectionLine;
+    ctx.fillText('S', a.x + u.x * off + n.x * off, a.y + u.y * off + n.y * off);
+    ctx.fillText('E', b.x - u.x * off + n.x * off, b.y - u.y * off + n.y * off);
+    ctx.restore();
   }
 
   private drawCameraMarker(): void {
@@ -1206,34 +1479,81 @@ export class PlanEditor {
     ctx.restore();
   }
 
-  private drawSnapIndicator(): void {
+  /**
+   * Chief's object snap indicators (Snap Properties): Endpoint as a square,
+   * a snap point as a diamond, On Object as a dot, all 7 px in the snap
+   * colour; an angle snap shows a blue extension anchor (small circle) at
+   * the point it is measured from and a dashed blue extension line.
+   */
+  private drawSnapIndicator(vc: ViewColors): void {
     const s = this.lastSnap;
-    if (!s || s.kind === 'none') return;
+    if (!s || s.kind === 'none' || s.kind === 'grid') return;
     const ctx = this.ctx;
     const p = this.planToScreen(s.point);
+    const x = Math.round(p.x) + 0.5;
+    const y = Math.round(p.y) + 0.5;
+    const r = 3.5;
     ctx.save();
     ctx.setLineDash([]);
-    ctx.strokeStyle = s.kind === 'joint' ? '#16a34a' : s.kind === 'wall' ? '#d97706' : s.kind === 'point' ? '#9333ea' : SELECT_COLOR;
     ctx.lineWidth = 1.5;
+    ctx.strokeStyle = vc.snap;
+    ctx.fillStyle = vc.snap;
     ctx.beginPath();
-    if (s.kind === 'joint') ctx.rect(p.x - 5, p.y - 5, 10, 10);
-    else if (s.kind === 'point') {
-      ctx.moveTo(p.x, p.y - 6);
-      ctx.lineTo(p.x + 6, p.y);
-      ctx.lineTo(p.x, p.y + 6);
-      ctx.lineTo(p.x - 6, p.y);
+    if (s.kind === 'joint') {
+      ctx.rect(x - r, y - r, r * 2, r * 2);
+      ctx.stroke();
+    } else if (s.kind === 'point') {
+      ctx.moveTo(x, y - r - 1);
+      ctx.lineTo(x + r + 1, y);
+      ctx.lineTo(x, y + r + 1);
+      ctx.lineTo(x - r - 1, y);
       ctx.closePath();
+      ctx.stroke();
     } else if (s.kind === 'wall') {
-      ctx.moveTo(p.x - 6, p.y - 6);
-      ctx.lineTo(p.x + 6, p.y + 6);
-      ctx.moveTo(p.x + 6, p.y - 6);
-      ctx.lineTo(p.x - 6, p.y + 6);
-    } else {
-      ctx.moveTo(p.x - 7, p.y);
-      ctx.lineTo(p.x + 7, p.y);
-      ctx.moveTo(p.x, p.y - 7);
-      ctx.lineTo(p.x, p.y + 7);
+      ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (s.kind === 'angle') {
+      const from = this.lastSnapFrom;
+      ctx.strokeStyle = vc.extension;
+      ctx.lineWidth = 1;
+      if (from) {
+        const f = this.planToScreen(from);
+        const L = dist(f, p);
+        ctx.arc(f.x, f.y, 3.5, 0, Math.PI * 2);
+        ctx.stroke();
+        if (L > 1) {
+          // The extension line runs on past the pointer along the snapped angle.
+          const ux = (p.x - f.x) / L;
+          const uy = (p.y - f.y) / L;
+          ctx.beginPath();
+          ctx.setLineDash([4, 3]);
+          ctx.moveTo(p.x, p.y);
+          ctx.lineTo(p.x + ux * 60, p.y + uy * 60);
+          ctx.stroke();
+        }
+      }
     }
+    ctx.restore();
+  }
+
+  /** Blue crosshairs at the pointer (View > Crosshairs; colour and size in Preferences). */
+  private drawCrosshairs(W: number, H: number, vc: ViewColors, ep: EditPrefs): void {
+    if (!ep.crosshairs || !this.pointerInside || this.pan) return;
+    const p = this.planToScreen(this.mouse);
+    const x = Math.round(p.x) + 0.5;
+    const y = Math.round(p.y) + 0.5;
+    const reach = (Math.max(W, H) * ep.crosshairSize) / 100;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.strokeStyle = vc.crosshair;
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = 0.85;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(Math.max(0, x - reach), y);
+    ctx.lineTo(Math.min(W, x + reach), y);
+    ctx.moveTo(x, Math.max(0, y - reach));
+    ctx.lineTo(x, Math.min(H, y + reach));
     ctx.stroke();
     ctx.restore();
   }
