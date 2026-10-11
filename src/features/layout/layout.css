@@ -1,0 +1,281 @@
+/* Layout workspace: sheet list + properties on the left, sheet canvas on the right. */
+
+.lay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: 272px 1fr;
+  min-height: 0;
+  background: var(--bg);
+}
+
+.lay-sheets {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.lay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 6px 6px 12px;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.lay-title {
+  font-weight: 600;
+}
+
+.lay-head-btns {
+  display: flex;
+  gap: 1px;
+}
+
+.lay-head-btns .lay-btn {
+  padding: 4px 5px;
+}
+
+.lay-sheet-list {
+  flex: 0 1 auto;
+  max-height: 38%;
+  min-height: 48px;
+  overflow: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lay-sheet {
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  gap: 8px;
+  align-items: center;
+  text-align: left;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+
+.lay-sheet.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.lay-sheet-thumb {
+  justify-self: center;
+  background: #fff;
+  border: 1px solid #b9b5aa;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.lay-sheet.active .lay-sheet-thumb {
+  border-color: var(--accent);
+}
+
+.lay-sheet-text {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 7px;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.lay-sheet-num {
+  font-weight: 700;
+}
+
+.lay-sheet-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lay-sheet-meta {
+  grid-column: 1 / -1;
+}
+
+.lay-sheet-meta {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lay-sheets-foot {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.lay-sheets-foot button {
+  flex: 1 1 auto;
+  border-color: var(--line);
+  padding: 5px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.lay-props {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 12px 20px;
+}
+
+.lay-props .fld {
+  grid-template-columns: 96px 1fr;
+}
+
+.lay-main {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.lay-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 30px 4px 8px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.lay-group {
+  display: flex;
+  gap: 2px;
+  align-items: center;
+  padding-right: 6px;
+  border-right: 1px solid var(--line-2);
+}
+
+.lay-group.lay-right {
+  margin-left: auto;
+  border-right: none;
+  padding-right: 0;
+}
+
+.lay-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  white-space: nowrap;
+}
+
+.lay-btn svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.lay-zoom {
+  min-width: 42px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.lay-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  background: #d8d5cc;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.lay-wrap {
+  margin: auto;
+  padding: 36px;
+}
+
+.lay-page {
+  position: relative;
+  background: #fff;
+  box-shadow:
+    0 3px 14px rgba(0, 0, 0, 0.22),
+    0 0 0 1px rgba(0, 0, 0, 0.08);
+}
+
+.lay-svg,
+.lay-ovl {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+}
+
+.lay-svg {
+  white-space: pre;
+}
+
+.lay-ovl {
+  pointer-events: none;
+  overflow: visible;
+}
+
+.lay-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #d8d5cc;
+}
+
+.lay-empty-card {
+  max-width: 420px;
+  padding: 22px 26px 18px;
+  background: var(--panel);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+}
+
+.lay-empty-card h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+}
+
+.lay-empty-card p {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.lay-empty-btns {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.lay-empty-btns button {
+  border-color: var(--line);
+}
+
+.lay-hint {
+  margin: 6px 4px;
+  font-size: 12px;
+}
+
+.lay-menu {
+  display: flex;
+  flex-direction: column;
+  min-width: 230px;
+}
+
+.lay-note {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
