@@ -1,0 +1,265 @@
+// Saved cameras (plan.cameras, the SavedCamera shape from core/shared.ts,
+// which the layout feature reads) plus this feature's optional extensions,
+// walkthrough paths (plan.walkPaths) and per-plan camera defaults.
+
+import type { Vec2 } from '../../core/geometry';
+import { newId, registerMigration, registerNormalizer, type PlanData } from '../../core/model';
+import type { SavedCamera, Vec3Like } from '../../core/shared';
+import { sectionPlane, type SectionSpec } from './math';
+
+/** How a saved camera was made (Chief Architect's camera tools). */
+export type CameraView =
+  | 'camera' // Full Camera: perspective at eye height on a floor
+  | 'overview' // Perspective Full Overview
+  | 'floor-overview' // Perspective Floor Overview (one floor, no ceilings above)
+  | 'ortho-overview' // Orthographic Full Overview
+  | 'isometric'
+  | 'elevation' // exterior elevation (auto elevations)
+  | 'section' // Cross Section / Elevation tool
+  | 'wall-elevation'; // interior elevation of one wall of a room
+
+export type ElevationSide = 'front' | 'back' | 'left' | 'right';
+
+/** A section/elevation cut: the line drawn in the plan and which side it looks toward. */
+export interface SectionData extends SectionSpec {
+  /** For wall elevations: the room and wall face it was made from. */
+  roomId?: string;
+}
+
+declare module '../../core/shared' {
+  interface SavedCamera {
+    /** The camera tool that made it. Absent = 'camera' (perspective) or 'ortho-overview'. */
+    view?: CameraView;
+    /** The floor it belongs to (Full Cameras, Floor Overviews, Wall Elevations). */
+    levelId?: string;
+    /** Full Cameras: eye height above the floor of `levelId` (kept when floors change height). */
+    eyeHeight?: number;
+    /** Sections, elevations and wall elevations: the cut line. `clip` is derived from it. */
+    section?: SectionData | null;
+    /** Marker label (A, B... for sections). */
+    label?: string;
+    /** Re-frame the view to the model whenever it is opened (until the user saves a pan/zoom). */
+    fit?: boolean;
+    /** Floor overviews: include the floors below (Chief's "Show Lower Floors"). Default true. */
+    showLowerFloors?: boolean;
+    /** Auto elevations: which side. */
+    auto?: ElevationSide;
+    /** Isometric overviews: which corner (0 front-left, 1 front-right, 2 back-right, 3 back-left). */
+    iso?: number;
+  }
+}
+
+/** A walkthrough path: the camera follows a smooth curve through the points at eye height. */
+export interface WalkPath {
+  id: string;
+  levelId: string;
+  name: string;
+  points: Vec2[];
+  /** Eye height above the floor, inches. */
+  eyeHeight: number;
+  /** Inches per second. */
+  speed: number;
+  /** Tilt in degrees (negative looks down). */
+  pitch?: number;
+  /** Loop back to the start. */
+  closed?: boolean;
+}
+
+export interface CameraDefaults {
+  /** Full Camera eye height (Chief: 60"). */
+  eyeHeight: number;
+  /** Vertical field of view, degrees (Chief: 55°). */
+  fov: number;
+  /** Tilt, degrees. */
+  pitch: number;
+  pathEyeHeight: number;
+  /** Walkthrough speed, inches per second (3 ft/s). */
+  pathSpeed: number;
+  /** New sections: back clip depth (0 = none) and side clipping. */
+  sectionBackClip: number;
+  sectionClipSides: boolean;
+}
+
+export const CAMERA_DEFAULTS: CameraDefaults = {
+  eyeHeight: 60,
+  fov: 55,
+  pitch: 0,
+  pathEyeHeight: 60,
+  pathSpeed: 36,
+  sectionBackClip: 0,
+  sectionClipSides: false,
+};
+
+declare module '../../core/model' {
+  interface PlanData {
+    walkPaths?: WalkPath[];
+  }
+  interface PlanSettings {
+    /** Camera tool defaults for this plan (see CameraDefaults). */
+    cameraDefaults?: Partial<CameraDefaults>;
+  }
+}
+
+export function cameraDefaults(d: PlanData): CameraDefaults {
+  return { ...CAMERA_DEFAULTS, ...(d.settings.cameraDefaults ?? {}) };
+}
+
+export const SECTION_VIEWS: CameraView[] = ['section', 'elevation', 'wall-elevation'];
+
+export function viewOf(c: SavedCamera): CameraView {
+  return c.view ?? (c.kind === 'orthographic' ? 'ortho-overview' : 'camera');
+}
+
+export function isSectionView(c: SavedCamera): boolean {
+  return SECTION_VIEWS.includes(viewOf(c)) && !!c.section;
+}
+
+export function viewLabel(v: CameraView): string {
+  switch (v) {
+    case 'camera':
+      return 'Full Camera';
+    case 'overview':
+      return 'Perspective Overview';
+    case 'floor-overview':
+      return 'Floor Overview';
+    case 'ortho-overview':
+      return 'Orthographic Overview';
+    case 'isometric':
+      return 'Isometric Overview';
+    case 'elevation':
+      return 'Elevation';
+    case 'section':
+      return 'Cross Section';
+    case 'wall-elevation':
+      return 'Wall Elevation';
+  }
+}
+
+export function camerasOf(d: PlanData): SavedCamera[] {
+  return Array.isArray(d.cameras) ? d.cameras : [];
+}
+
+export function findCamera(d: PlanData, id: string): SavedCamera | undefined {
+  return camerasOf(d).find((c) => c.id === id);
+}
+
+export function pathsOf(d: PlanData): WalkPath[] {
+  return Array.isArray(d.walkPaths) ? d.walkPaths : [];
+}
+
+export function findPath(d: PlanData, id: string): WalkPath | undefined {
+  return pathsOf(d).find((p) => p.id === id);
+}
+
+export function newCameraId(): string {
+  return newId('cam');
+}
+
+export function newPathId(): string {
+  return newId('wp');
+}
+
+const num = (x: unknown, fallback: number): number => {
+  const n = Number(x);
+  return Number.isFinite(n) ? n : fallback;
+};
+const v3 = (p: unknown, fallback: Vec3Like): Vec3Like => {
+  const q = (p ?? {}) as Partial<Vec3Like>;
+  return { x: num(q.x, fallback.x), y: num(q.y, fallback.y), z: num(q.z, fallback.z) };
+};
+const v2 = (p: unknown): Vec2 => {
+  const q = (p ?? {}) as Partial<Vec2>;
+  return { x: num(q.x, 0), y: num(q.y, 0) };
+};
+
+/** Clip plane of a section camera, derived from its line. */
+export function sectionClip(s: SectionData): SavedCamera['clip'] {
+  const p = sectionPlane(s.a, s.b, s.look);
+  return { normal: { ...p.normal }, constant: p.constant };
+}
+
+// ---------------------------------------------------------------------------
+// Loading: sanitize whatever a file contains.
+
+registerMigration((d) => {
+  if (d.cameras !== undefined) {
+    const list = Array.isArray(d.cameras) ? (d.cameras as unknown[]) : [];
+    d.cameras = list
+      .filter((c): c is Record<string, unknown> => !!c && typeof c === 'object')
+      .map((raw, i) => {
+        const c = raw as unknown as SavedCamera;
+        const position = v3(c.position, { x: 0, y: 60, z: 0 });
+        const target = v3(c.target, { x: position.x + 100, y: position.y, z: position.z });
+        const kind: SavedCamera['kind'] = c.kind === 'orthographic' ? 'orthographic' : 'perspective';
+        const out: SavedCamera = {
+          ...c,
+          id: String(c.id ?? `cam${i + 1}`),
+          name: String(c.name ?? `Camera ${i + 1}`),
+          kind,
+          position,
+          target,
+          fov: num(c.fov, kind === 'perspective' ? CAMERA_DEFAULTS.fov : 480),
+        };
+        if (c.section) {
+          const s = c.section;
+          out.section = { ...s, a: v2(s.a), b: v2(s.b), look: s.look === -1 ? -1 : 1 };
+        }
+        return out;
+      });
+  }
+  if (d.walkPaths !== undefined) {
+    const list = Array.isArray(d.walkPaths) ? (d.walkPaths as unknown[]) : [];
+    d.walkPaths = list
+      .filter((p): p is Record<string, unknown> => !!p && typeof p === 'object')
+      .map((raw, i) => {
+        const p = raw as unknown as WalkPath;
+        return {
+          ...p,
+          id: String(p.id ?? `wp${i + 1}`),
+          levelId: String(p.levelId ?? d.levels[0]?.id ?? 'L1'),
+          name: String(p.name ?? `Path ${i + 1}`),
+          points: Array.isArray(p.points) ? p.points.map(v2) : [],
+          eyeHeight: num(p.eyeHeight, CAMERA_DEFAULTS.pathEyeHeight),
+          speed: Math.max(1, num(p.speed, CAMERA_DEFAULTS.pathSpeed)),
+        };
+      });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// After every edit: drop cameras and paths whose floor was deleted, keep
+// Full Cameras at their eye height when floors change, and keep each
+// section's clip plane in step with its line.
+
+registerNormalizer((d) => {
+  const levels = new Map(d.levels.map((l) => [l.id, l]));
+  if (Array.isArray(d.cameras)) {
+    d.cameras = d.cameras.filter((c) => !c.levelId || levels.has(c.levelId));
+    for (const c of d.cameras) {
+      const level = c.levelId ? levels.get(c.levelId) : undefined;
+      if (viewOf(c) === 'camera' && level && typeof c.eyeHeight === 'number') {
+        const y = level.elevation + c.eyeHeight;
+        if (Math.abs(c.position.y - y) > 1e-6) {
+          const rise = c.target.y - c.position.y;
+          c.position = { ...c.position, y };
+          c.target = { ...c.target, y: y + rise };
+        }
+      }
+      if (c.section && SECTION_VIEWS.includes(viewOf(c))) {
+        const clip = sectionClip(c.section);
+        const cur = c.clip;
+        if (
+          !cur ||
+          Math.abs(cur.constant - clip!.constant) > 1e-6 ||
+          Math.abs(cur.normal.x - clip!.normal.x) > 1e-9 ||
+          Math.abs(cur.normal.z - clip!.normal.z) > 1e-9 ||
+          Math.abs(cur.normal.y - clip!.normal.y) > 1e-9
+        )
+          c.clip = clip;
+      }
+    }
+  }
+  if (Array.isArray(d.walkPaths)) {
+    d.walkPaths = d.walkPaths.filter((p) => levels.has(p.levelId) && Array.isArray(p.points) && p.points.length >= 2);
+  }
+});
