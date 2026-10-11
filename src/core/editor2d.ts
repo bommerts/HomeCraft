@@ -30,6 +30,7 @@ import {
   type ToolPointer,
 } from './registry';
 import { formatLength } from './units';
+import { openSpecDialog } from './ui/spec-dialog';
 
 const SNAP_PX = 12;
 const HANDLE_PX = 7;
@@ -989,10 +990,9 @@ export class PlanEditor {
   selectDoubleClick(e: ToolPointer): void {
     const hit = this.hitAt(e.p);
     if (!hit?.ref) return;
-    const t = entityTypes.get(hit.ref.type);
     if (!this.isSelected(hit.ref)) this.setSelection(hit.ref);
-    if (t?.open) t.open(this.app, hit.ref.id);
-    else this.app.ui.showPanel('properties');
+    // Chief: double-click = Open Object (the type's own dialog, else its Specification dialog).
+    openSpecDialog(this.app, [hit.ref]);
   }
 
   private moveSession(ref: EntityRef, start: Vec2): DragSession | null {

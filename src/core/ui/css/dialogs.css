@@ -1,0 +1,594 @@
+/* Chief Architect style dialogs (docs/CHIEF-UI.md §8, §10.1): grey Windows
+   dialogs, Segoe UI 9 pt, a title bar with ? and X, group boxes, tree lists
+   on the left, 22–24 px field rows, OK / Cancel / Help at the bottom right.
+   Colours come from the shared tokens (§10.1) with light fallbacks, so dark
+   mode follows the interface theme. */
+
+.cdlg {
+  --cd-chrome: var(--chrome, #f0f0f0);
+  --cd-raised: var(--chrome-raised, #ffffff);
+  --cd-border: var(--chrome-border, #c8c8c8);
+  --cd-text: var(--text, #1a1a1a);
+  --cd-muted: var(--text-muted, #6b6b6b);
+  --cd-hover: var(--hover, #e5f1fb);
+  --cd-pressed: var(--pressed, #cce4f7);
+  --cd-accent: var(--accent, #0a64ff);
+  --cd-sel: var(--cd-accent);
+  --cd-field-border: #a9a9a9;
+}
+
+/* The interface theme (Agent E) sets data-theme on <html>; view colours (the preview) stay light [M p.126]. */
+:root[data-theme='dark'] .cdlg {
+  --cd-field-border: #5a5a5a;
+}
+
+.cdlg-backdrop {
+  background: rgba(0, 0, 0, 0.18);
+}
+
+/* A dialog opened from a dialog doesn't darken the window twice. */
+.cdlg-backdrop ~ .cdlg-backdrop {
+  background: transparent;
+}
+
+.modal.cdlg {
+  position: relative;
+  width: 420px;
+  min-width: 300px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  display: flex;
+  flex-direction: column;
+  background: var(--cd-chrome);
+  color: var(--cd-text);
+  border: 1px solid #7a7a7a;
+  border-radius: 0;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
+  font: 12px/1.35 'Segoe UI', system-ui, -apple-system, sans-serif;
+  outline: none;
+}
+
+.modal.cdlg.cdlg-pinned {
+  position: fixed;
+  margin: 0;
+}
+
+/* ---------------------------------------------------------------- title bar */
+
+.cdlg-titlebar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  height: 30px;
+  padding-left: 10px;
+  background: var(--cd-raised);
+  border-bottom: 1px solid var(--cd-border);
+  cursor: default;
+  user-select: none;
+  touch-action: none;
+}
+
+.modal.cdlg h2.cdlg-title {
+  flex: 1;
+  margin: 0;
+  padding: 0;
+  font: 400 12px/30px 'Segoe UI', system-ui, sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cdlg-tb-buttons {
+  display: flex;
+  height: 100%;
+}
+
+.cdlg-tb-btn {
+  width: 40px;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--cd-text);
+  font: 13px 'Segoe UI', system-ui, sans-serif;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  cursor: default;
+}
+
+.cdlg-tb-btn:hover {
+  background: var(--cd-hover);
+}
+
+.cdlg-tb-close:hover {
+  background: #e81123;
+  color: #fff;
+}
+
+/* ---------------------------------------------------------------- body and footer */
+
+.modal.cdlg .cdlg-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 10px 12px 6px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.modal.cdlg .cdlg-body p {
+  margin: 2px 0 4px;
+  line-height: 1.45;
+}
+
+.modal.cdlg .cdlg-footer {
+  flex: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 10px;
+  border-top: 0;
+}
+
+.cdlg-footer-left,
+.cdlg-footer-right {
+  display: flex;
+  gap: 6px;
+}
+
+.modal.cdlg .cdlg-footer button,
+.cdlg-btn {
+  min-width: 75px;
+  height: 23px;
+  padding: 0 10px;
+  font: 12px 'Segoe UI', system-ui, sans-serif;
+  color: var(--cd-text);
+  background: var(--cd-raised);
+  border: 1px solid #adadad;
+  border-radius: 0;
+  box-shadow: none;
+  cursor: default;
+}
+
+.modal.cdlg .cdlg-footer button:hover:not(:disabled),
+.cdlg-btn:hover:not(:disabled) {
+  background: var(--cd-hover);
+  border-color: #0078d7;
+}
+
+.modal.cdlg .cdlg-footer button:active:not(:disabled),
+.cdlg-btn:active:not(:disabled) {
+  background: var(--cd-pressed);
+}
+
+.modal.cdlg .cdlg-footer button.primary,
+.cdlg-btn.primary {
+  border: 1px solid #0078d7;
+  box-shadow: inset 0 0 0 1px #0078d7;
+  color: var(--cd-text);
+  background: var(--cd-raised);
+}
+
+.modal.cdlg .cdlg-footer button.danger {
+  color: var(--danger, #c2412d);
+}
+
+.modal.cdlg .cdlg-footer button:disabled,
+.cdlg-btn:disabled {
+  color: var(--cd-muted);
+  border-color: var(--cd-border);
+}
+
+.modal.cdlg button:focus-visible,
+.modal.cdlg .cdlg-tree:focus-visible {
+  outline: 1px dotted var(--cd-text);
+  outline-offset: -4px;
+}
+
+/* resize grip */
+.cdlg-grip {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  touch-action: none;
+  background:
+    linear-gradient(135deg, transparent 0 55%, #a0a0a0 55% 62%, transparent 62% 72%, #a0a0a0 72% 79%, transparent 79%);
+}
+
+.cdlg-note {
+  color: var(--cd-muted);
+  margin: 6px 2px;
+}
+
+/* ---------------------------------------------------------------- fields inside Chief dialogs */
+
+.cdlg .fld {
+  display: grid;
+  grid-template-columns: minmax(120px, 42%) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 24px;
+}
+
+.cdlg .fld-label {
+  color: var(--cd-text);
+  font-size: 12px;
+}
+
+.cdlg .fld-input,
+.cdlg .cdlg-select {
+  height: 22px;
+  padding: 1px 4px;
+  font: 12px 'Segoe UI', system-ui, sans-serif;
+  color: var(--cd-text);
+  background: var(--cd-raised);
+  border: 1px solid var(--cd-field-border);
+  border-radius: 0;
+  max-width: 260px;
+}
+
+.cdlg textarea.fld-input {
+  height: auto;
+  max-width: none;
+}
+
+.cdlg .fld-input:hover {
+  border-color: #000;
+}
+
+.cdlg .fld-input:focus {
+  outline: none;
+  border-color: #0078d7;
+  box-shadow: none;
+}
+
+.cdlg .fld-input.no-change,
+.cdlg .no-change {
+  color: var(--cd-muted);
+  font-style: italic;
+}
+
+.cdlg .fld-check {
+  gap: 6px;
+  min-height: 22px;
+}
+
+.cdlg input[type='checkbox'] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: #0078d7;
+}
+
+.cdlg button.fld-button {
+  justify-self: start;
+  min-width: 75px;
+  height: 23px;
+  padding: 0 10px;
+  font: 12px 'Segoe UI', system-ui, sans-serif;
+  color: var(--cd-text);
+  background: var(--cd-raised);
+  border: 1px solid #adadad;
+  border-radius: 0;
+  text-align: center;
+}
+
+.cdlg button.fld-button:hover {
+  background: var(--cd-hover);
+  border-color: #0078d7;
+}
+
+.cdlg button.fld-button.danger {
+  color: var(--danger, #c2412d);
+}
+
+.cdlg .fld.fld-button,
+.cdlg .fld.fld-checkbox,
+.cdlg .fld.fld-custom {
+  display: flex;
+  align-items: center;
+}
+
+.cdlg .fld.fld-custom {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.cdlg button.fld-material {
+  height: 24px;
+  max-width: 260px;
+  border: 1px solid var(--cd-field-border);
+  border-radius: 0;
+  background: var(--cd-raised);
+  color: var(--cd-text);
+}
+
+.cdlg input.fld-color {
+  border-radius: 0;
+  border-color: var(--cd-field-border);
+  height: 22px;
+}
+
+.cdlg .fld-info {
+  color: var(--cd-text);
+}
+
+.cdlg .prop-section {
+  border-top: 0;
+}
+
+/* group boxes */
+.cdlg-group {
+  margin: 0 0 8px;
+  padding: 6px 10px 8px;
+  border: 1px solid var(--cd-border);
+  border-radius: 0;
+  min-width: 0;
+}
+
+.cdlg-group > legend {
+  padding: 0 4px;
+  color: var(--cd-text);
+  font-weight: 400;
+}
+
+.cdlg-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* ---------------------------------------------------------------- paneled dialogs */
+
+.modal.cdlg-paneled {
+  width: 720px;
+  height: 580px;
+}
+
+.modal.cdlg .cdlg-body.cdlg-columns {
+  flex-direction: row;
+  gap: 0;
+  padding: 10px 10px 0;
+  overflow: hidden;
+}
+
+.cdlg-listcol {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 110px;
+  min-height: 0;
+}
+
+.cdlg-tree {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--cd-raised);
+  border: 1px solid var(--cd-field-border);
+  padding: 2px 0;
+  outline: none;
+  user-select: none;
+}
+
+.cdlg-tree-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 20px;
+  padding: 1px 8px;
+  white-space: nowrap;
+  cursor: default;
+  border: 1px solid transparent;
+}
+
+.cdlg-tree-item:hover:not(.disabled) {
+  background: var(--cd-hover);
+}
+
+.cdlg-tree-item.active {
+  background: var(--cd-pressed);
+  border-color: #99c9ef;
+}
+
+.cdlg-tree:focus .cdlg-tree-item.active {
+  background: #0078d7;
+  border-color: #0078d7;
+  color: #fff;
+}
+
+.cdlg-tree-item.disabled {
+  color: var(--cd-muted);
+  opacity: 0.75;
+}
+
+.cdlg-twisty {
+  flex: none;
+  width: 14px;
+  text-align: center;
+  font-size: 10px;
+  color: var(--cd-muted);
+}
+
+.cdlg-tree:focus .cdlg-tree-item.active .cdlg-twisty {
+  color: #fff;
+}
+
+.cdlg-splitter {
+  flex: none;
+  width: 9px;
+  display: grid;
+  place-items: center;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.cdlg-grab {
+  width: 3px;
+  height: 28px;
+  border-left: 1px solid #c4c4c4;
+  border-right: 1px solid #c4c4c4;
+}
+
+.cdlg-center {
+  flex: 1 1 auto;
+  min-width: 220px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cdlg-panel {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 4px 6px 2px;
+}
+
+.cdlg-previewcol {
+  flex: none;
+  min-width: 110px;
+  min-height: 0;
+  display: flex;
+}
+
+/* ---------------------------------------------------------------- spec preview */
+
+.spec-preview {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.spec-preview-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+}
+
+.cdlg .spec-tech {
+  width: auto;
+  max-width: 120px;
+  margin-right: 4px;
+}
+
+.spec-tool {
+  width: 24px;
+  height: 24px;
+  padding: 3px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0;
+  color: var(--cd-text);
+  cursor: default;
+}
+
+.spec-tool svg {
+  width: 16px;
+  height: 16px;
+}
+
+.spec-tool:hover:not(:disabled) {
+  background: var(--cd-hover);
+  border-color: #99c9ef;
+}
+
+.spec-tool.on {
+  background: var(--cd-pressed);
+  border-color: #3c8cd7;
+}
+
+.spec-tool:disabled {
+  opacity: 0.4;
+}
+
+.spec-preview-view {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--preview-bg, #ffffff);
+  border: 1px solid var(--cd-field-border);
+}
+
+.spec-preview-view.orbit {
+  cursor: move;
+}
+
+.spec-preview-canvas,
+.spec-preview-plan {
+  position: absolute;
+  inset: 0;
+  display: block;
+}
+
+.spec-preview-plan {
+  cursor: grab;
+}
+
+.spec-preview-labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.spec-side-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 1px 5px;
+  font: 11px 'Segoe UI', system-ui, sans-serif;
+  color: #1a1a1a;
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  white-space: nowrap;
+}
+
+.spec-preview-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #808080;
+}
+
+/* ---------------------------------------------------------------- Default Settings */
+
+.modal.cdlg-defaults {
+  width: 440px;
+  height: 540px;
+}
+
+.cdlg-defaults .cdlg-body {
+  gap: 6px;
+}
+
+.cdlg .cdlg-search {
+  flex: none;
+  max-width: none;
+  width: 100%;
+  padding-left: 22px;
+  background: var(--cd-raised)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='6.5' cy='6.5' r='4.5' fill='none' stroke='%23707070' stroke-width='1.4'/%3E%3Cpath d='M10 10l4 4' stroke='%23707070' stroke-width='1.6'/%3E%3C/svg%3E")
+    5px center / 12px no-repeat;
+}
+
+.cdlg-defaults-tree .cdlg-tree-item {
+  padding-right: 8px;
+}
+
+.modal.cdlg-small {
+  height: auto;
+}

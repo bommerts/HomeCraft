@@ -156,6 +156,9 @@ export interface PropSection {
   /** Sections sort by order; the entity's own section should use 0. */
   order?: number;
   collapsed?: boolean;
+  // --- Agent D: specification dialogs
+  /** Chief panel this section belongs to in the Specification dialog (overrides core/ui/spec-panels.ts). */
+  panel?: string;
 }
 
 export interface PropsProvider {
@@ -751,6 +754,11 @@ export interface DefaultsSection {
   title: string;
   order?: number;
   fields(app: App): Field[];
+  // --- Agent D: Default Settings tree
+  /** Place in the Default Settings tree, e.g. ['Floors and Rooms', 'Room Labels'] (see core/ui/defaults-dialog.ts). */
+  path?: string[];
+  /** Extra words the Default Settings search matches. */
+  keywords?: string[];
 }
 export const defaultsSections = new Registry<DefaultsSection>();
 export function registerDefaultsSection(s: DefaultsSection): void {
@@ -763,6 +771,11 @@ export interface PrefsSection {
   title: string;
   order?: number;
   fields(app: App): Field[];
+  // --- Agent D: Preferences panels
+  /** Preferences panel (first element) this section goes in, e.g. ['Render'] (see core/ui/prefs-dialog.ts). */
+  path?: string[];
+  /** Extra words for searching. */
+  keywords?: string[];
 }
 export const prefsSections = new Registry<PrefsSection>();
 export function registerPrefsSection(s: PrefsSection): void {

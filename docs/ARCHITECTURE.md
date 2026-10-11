@@ -78,7 +78,10 @@ module load or in `init()`.
 3. **Every edit goes through the store**: `store.commit(d => ...)` for one
    undoable step; `beginPreview / preview / endPreview` for drags. Never keep
    references to plan objects across commits (undo replaces them); look them
-   up by id.
+   up by id. `beginTransaction / commitTransaction / rollbackTransaction`
+   group any number of commits into one undo step (or none, on rollback);
+   the Specification and defaults dialogs run their fields inside one, so
+   setters keep calling `store.commit` as usual.
 4. **Draw the plan only through drawers** (`registerDrawer`), emitting
    primitives with a `layer` and, for selectable things, a `ref` and `pick`
    priority. Never paint plan content straight to a canvas: the display list
@@ -135,7 +138,7 @@ module load or in `init()`.
 | `registerMaterial`, `registerTextureGenerator` | materials and procedural textures |
 | `registerEstimator` | materials-list lines for estimating |
 | `registerSchedule` | door/window/room/... schedules |
-| `registerDefaultsSection`, `registerPrefsSection` | settings dialogs |
+| `registerDefaultsSection`, `registerPrefsSection` | settings dialogs (optional `path` places a section in the Default Settings tree or a Preferences panel, see core/ui/settings-trees.ts) |
 | `registerSidePanel`, `registerWorkspaceView` | panels and alternative workspaces |
 | `registerMigration`, `registerNormalizer` | data defaults and consistency |
 | `registerHeavyKey` | keep a large plan collection out of undo snapshots |
@@ -290,6 +293,16 @@ Notes on some of these:
 - **Prefs (`app.prefs`, core/prefs.ts)**: localStorage
   `house-designer:prefs`; setting `units`/`fraction` switches
   core/units.ts. Feature preferences may use their own keys.
+- **Specification dialogs (core/ui/spec-dialog.ts)**: `openSpecDialog(app,
+  refs)` is Open Object (`edit.openObject`, Ctrl+E, double-click in plan or
+  3D, Enter on a selection). A type's own `open()` still runs; one that only
+  shows the Properties panel gets the generated "<Object> Specification"
+  dialog: `registerProps` sections grouped into Chief's panels
+  (core/ui/spec-panels.ts; a section may name its `panel`), a live 3D
+  preview, OK = one undo step, Cancel = rolled back. `openDefaults(filter?)`
+  and `openDefaultsSection(id)` (core/ui/defaults-dialog.ts) and
+  `openPreferences(panel?)` (core/ui/prefs-dialog.ts) open the X18 Default
+  Settings tree and the Preferences panels.
 - Core command ids (registered when core/commands.ts loads, before any
   feature): `file.new|open|save|saveAs|sample`,
   `edit.undo|redo|cut|copy|paste|duplicate|delete|selectAll|prefs|defaults`,
