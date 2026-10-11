@@ -1,0 +1,311 @@
+// Railings as walls: the 'railing' wall kind (bounds rooms, so a railing can
+// enclose a deck or a loft; never an exterior wall; hosts no openings), its
+// plan symbol and 3D model (newels, balusters, rails / half-wall / glass /
+// cable), the Railing tool (walls toolbar group, Build > Railings) and the
+// "Railing" section in a railing wall's properties.
+
+import type { App } from '../../core/app';
+import { add, dist, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { addWallPieces, type PlanData, type Wall } from '../../core/model';
+import { registerProps, registerTool, registerWallKind, type Build3DContext, type Field } from '../../core/registry';
+import { formatLength, parseLength } from '../../core/units';
+import { lengthDimension } from '../walls/index';
+import { drawRailingSymbol, railingPosts } from './draw2d';
+import { railingMaterial, railingSlots, SLOT_LABELS, type StairSlot } from './materials';
+import { RAIL_STYLE_LABELS, stairDefaults, type RailStyle } from './model';
+import { buildRailRun, newRailAccs, type RailPost } from './rails3d';
+
+export const RAILING = 'railing';
+const DEFAULT_NEWEL_SPACING = 72;
+const DEFAULT_BALUSTER_SPACING = 4;
+
+const styleOf = (w: Wall): RailStyle => w.railStyle ?? 'balusters';
+const newelSpacingOf = (w: Wall): number => w.newelSpacing ?? DEFAULT_NEWEL_SPACING;
+const postSizeOf = (w: Wall): number => Math.max(2.5, Math.min(5.5, w.thickness));
+
+/** The railing wall with the lowest id among those ending at p builds the shared post. */
+function ownsPost(walls: Wall[], w: Wall, p: Vec2): boolean {
+  return !walls.some((o) => o.id !== w.id && o.kind === RAILING && (samePoint(o.a, p) || samePoint(o.b, p)) && o.id < w.id);
+}
+
+registerWallKind({
+  id: RAILING,
+  label: 'Railing',
+  boundsRooms: true,
+  hostsOpenings: false,
+  snapsObjects: false,
+  exterior: false,
+  defaults: { thickness: 3.5, height: 36 },
+  draw2d(_app, d, wall, outline, opts) {
+    const sym = {
+      left: [outline.aLeft, outline.bLeft] as [Vec2, Vec2],
+      right: [outline.aRight, outline.bRight] as [Vec2, Vec2],
+      a: wall.a,
+      b: wall.b,
+      posts: railingPosts(wall.a, wall.b, newelSpacingOf(wall)),
+      postSize: postSizeOf(wall),
+      solid: styleOf(wall) === 'solid',
+    };
+    if (opts.ghost) drawRailingSymbol(d, sym, { ghost: true });
+    else d.with({ layer: 'railings' }, () => drawRailingSymbol(d, sym));
+  },
+  build3d(ctx: Build3DContext, wall: Wall) {
+    const elev = ctx.elevation(wall.levelId);
+    const walls = ctx.store.wallsOn(wall.levelId);
+    const style = styleOf(wall);
+    const accs = newRailAccs();
+    const posts: RailPost[] = [];
+    for (const p of [wall.a, wall.b]) if (ownsPost(walls, wall, p)) posts.push({ p, y0: elev, ref: elev });
+    buildRailRun(
+      accs,
+      [{ a: wall.a, b: wall.b, ya: elev, yb: elev, floorAt: () => elev, spacing: wall.balusterSpacing ?? DEFAULT_BALUSTER_SPACING }],
+      posts,
+      { style, height: wall.height, postSize: postSizeOf(wall), bottomRail: true, maxPostSpacing: newelSpacingOf(wall), wallHalf: wall.thickness / 2 },
+    );
+    const meta = { layer: 'railings', ref: { type: 'wall', id: wall.id }, levelId: wall.levelId };
+    for (const [slot, acc] of Object.entries(accs) as [StairSlot, (typeof accs)[keyof typeof accs]][]) {
+      if (acc.empty) continue;
+      const surface = `${wall.id}:${slot}`;
+      const mesh = acc.mesh(ctx.mat(surface, railingMaterial(style, slot)));
+      if (mesh) ctx.add(mesh, { ...meta, surface, shadows: !(slot === 'panel' && style === 'glass') });
+    }
+    ctx.addBlocker({ a: wall.a, b: wall.b, thickness: Math.max(wall.thickness, 3), y0: elev, y1: elev + wall.height });
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Properties
+
+registerProps({
+  id: 'railing',
+  type: 'wall',
+  order: 5,
+  sections(app, ref) {
+    const w = app.store.wall(ref.id);
+    if (!w || w.kind !== RAILING) return null;
+    const edit = (fn: (x: Wall, d: PlanData) => void): void =>
+      app.store.commit((d) => {
+        const x = d.walls.find((q) => q.id === w.id);
+        if (x) fn(x, d);
+      });
+    const style = styleOf(w);
+    const fields: Field[] = [
+      {
+        kind: 'select',
+        label: 'Style',
+        value: style,
+        options: Object.entries(RAIL_STYLE_LABELS).map(([value, label]) => ({ value, label })),
+        set: (val) => edit((x) => (val === 'balusters' ? delete x.railStyle : (x.railStyle = val as RailStyle))),
+      },
+    ];
+    if (style === 'balusters') {
+      fields.push({
+        kind: 'length',
+        label: 'Baluster spacing',
+        value: w.balusterSpacing ?? DEFAULT_BALUSTER_SPACING,
+        min: 2,
+        max: 12,
+        set: (val) => edit((x) => (x.balusterSpacing = val)),
+      });
+    }
+    fields.push(
+      {
+        kind: 'checkbox',
+        label: 'Intermediate newel posts',
+        value: newelSpacingOf(w) > 0,
+        set: (on) => edit((x) => (on ? delete x.newelSpacing : (x.newelSpacing = 0))),
+      },
+      {
+        kind: 'length',
+        label: 'Max. newel spacing',
+        value: newelSpacingOf(w) || DEFAULT_NEWEL_SPACING,
+        min: 12,
+        set: (val) => edit((x) => (x.newelSpacing = val)),
+      },
+    );
+    for (const slot of railingSlots(style)) {
+      const key = `${w.id}:${slot}`;
+      fields.push({
+        kind: 'material',
+        label: slot === 'baluster' && style === 'cable' ? 'Cables' : SLOT_LABELS[slot],
+        value: app.store.data.materials[key] ?? null,
+        set: (m) =>
+          app.store.commit((d) => {
+            if (m) d.materials[key] = m;
+            else delete d.materials[key];
+          }),
+      });
+    }
+    return { title: 'Railing Style', order: 5, fields };
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Railing tool (chain drawing like the wall tools)
+
+const railSettings = { thickness: 3.5, height: null as number | null, style: null as RailStyle | null };
+
+function railHeight(app: App): number {
+  return railSettings.height ?? stairDefaults(app.store.data).railHeight;
+}
+
+const chain = {
+  start: null as Vec2 | null,
+  last: null as Vec2 | null,
+  snap: null as Vec2 | null,
+  typed: '',
+  drawn: 0,
+};
+let subscribed = false;
+
+function finish(app: App): void {
+  chain.start = null;
+  chain.last = null;
+  chain.typed = '';
+  chain.drawn = 0;
+  app.editor.setLengthEntry(null);
+}
+
+function place(app: App, pt: Vec2): void {
+  if (!chain.last) {
+    chain.start = pt;
+    chain.last = pt;
+    chain.drawn = 0;
+    return;
+  }
+  if (dist(pt, chain.last) < 1) return;
+  const from = chain.last;
+  const extra: Partial<Wall> = { kind: RAILING };
+  const style = railSettings.style ?? stairDefaults(app.store.data).railStyle;
+  if (style !== 'balusters') extra.railStyle = style;
+  app.store.commit((d) => addWallPieces(d, app.levelId, from, pt, railSettings.thickness, railHeight(app), extra));
+  chain.drawn += 1;
+  chain.typed = '';
+  app.editor.setLengthEntry(null);
+  if (chain.start && samePoint(pt, chain.start)) finish(app);
+  else chain.last = pt;
+}
+
+registerTool({
+  id: 'railing',
+  label: 'Railing',
+  group: 'walls',
+  menu: 'Build/Railings',
+  order: 15,
+  icon: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor"><path d="M1 5.5h14M1 10.5h14" stroke-width="1.1"/><path d="M1 8h14" stroke-width="0.7" stroke-dasharray="2 1.5"/><rect x="1" y="5.5" width="3" height="5" fill="currentColor" stroke="none"/><rect x="12" y="5.5" width="3" height="5" fill="currentColor" stroke="none"/></svg>',
+  hint: () =>
+    chain.last
+      ? 'Click the next point, or type a length and press Enter. Double-click, right-click or Esc finishes. Shift = free angle.'
+      : 'Click to start a railing (a 36" guard that encloses rooms like a wall).',
+  activate(app) {
+    if (subscribed) return;
+    subscribed = true;
+    app.store.onChange(() => {
+      const last = chain.last;
+      if (app.tool !== 'railing' || !last || chain.drawn === 0) return;
+      if (!app.store.wallsOn(app.levelId).some((w) => samePoint(w.a, last) || samePoint(w.b, last))) finish(app);
+    });
+  },
+  deactivate: (app) => finish(app),
+  pointerDown(app, e) {
+    if (e.button === 2) {
+      finish(app);
+      return;
+    }
+    const s = e.snap({ from: chain.last, free: e.shift });
+    place(app, s.point);
+    chain.snap = s.point;
+  },
+  pointerMove(_app, e) {
+    chain.snap = e.snap({ from: chain.last, free: e.shift }).point;
+  },
+  doubleClick: (app) => finish(app),
+  keyDown(app, e) {
+    if (!chain.last) return false;
+    if (e.ctrlKey || e.metaKey || e.altKey) return false;
+    if (/^[0-9.'"/ \-mcMC]$/.test(e.key) && !(e.key === ' ' && chain.typed === '') && !(/[mcMC]/.test(e.key) && chain.typed === '')) {
+      chain.typed += e.key;
+      app.editor.setLengthEntry(`Length: ${chain.typed}`);
+      return true;
+    }
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      chain.typed = chain.typed.slice(0, -1);
+      app.editor.setLengthEntry(chain.typed ? `Length: ${chain.typed}` : null);
+      return true;
+    }
+    if (e.key === 'Enter') {
+      const L = parseLength(chain.typed);
+      chain.typed = '';
+      app.editor.setLengthEntry(null);
+      if (L === null || L <= 0) return true;
+      let dir = norm(sub(chain.snap ?? app.editor.mouse, chain.last));
+      if (dir.x === 0 && dir.y === 0) dir = v(1, 0);
+      place(app, add(chain.last, scale(dir, L)));
+      return true;
+    }
+    if (e.key === 'Escape') {
+      finish(app);
+      return true;
+    }
+    return false;
+  },
+  overlay(app, d) {
+    const a = chain.last;
+    const b = chain.snap;
+    if (!a || !b || dist(a, b) < 0.5) return;
+    const t = railSettings.thickness;
+    const n = perp(norm(sub(b, a)));
+    const h = t / 2;
+    drawRailingSymbol(
+      d,
+      {
+        left: [add(a, scale(n, h)), add(b, scale(n, h))],
+        right: [sub(a, scale(n, h)), sub(b, scale(n, h))],
+        a,
+        b,
+        posts: railingPosts(a, b, DEFAULT_NEWEL_SPACING),
+        postSize: Math.max(2.5, Math.min(5.5, t)),
+        solid: railSettings.style === 'solid',
+      },
+      { color: '#2f7de1' },
+    );
+    lengthDimension(app, d, a, b, t);
+  },
+  idleProps: (app) => [
+    {
+      title: 'New railings',
+      fields: [
+        {
+          kind: 'select',
+          label: 'Style',
+          value: railSettings.style ?? stairDefaults(app.store.data).railStyle,
+          options: Object.entries(RAIL_STYLE_LABELS).map(([value, label]) => ({ value, label })),
+          set: (val) => {
+            railSettings.style = val as RailStyle;
+          },
+        },
+        {
+          kind: 'length',
+          label: 'Height',
+          value: railHeight(app),
+          min: 24,
+          max: 72,
+          set: (val) => {
+            railSettings.height = val;
+          },
+        },
+        {
+          kind: 'length',
+          label: 'Thickness',
+          value: railSettings.thickness,
+          min: 1.5,
+          max: 8,
+          set: (val) => {
+            railSettings.thickness = val;
+          },
+        },
+        { kind: 'info', label: 'Tip', value: `Railings enclose rooms; draw one around a loft or deck. Height ${formatLength(railHeight(app))}.` },
+      ],
+    },
+  ],
+});
