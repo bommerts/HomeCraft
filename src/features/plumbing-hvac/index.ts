@@ -1,0 +1,206 @@
+// Plumbing and HVAC layouts: pipes (cold, hot, drain, vent, gas) and ducts
+// (supply, return, flex) drawn as runs on each floor with the Pipe and Duct
+// tools; Mechanical/Plumbing and Mechanical/HVAC library items; Connect
+// Fixtures auto-routing; plumbing and HVAC schedules; estimator lines;
+// layers (hidden in 3D until shown) with Plumbing Plan / HVAC Plan layer
+// sets, and an X-ray 3D view that ghosts the building.
+
+import './style.css';
+import type { App } from '../../core/app';
+import {
+  materialDefs,
+  registerBuilder3D,
+  registerCommand,
+  registerDrawer,
+  registerFeature,
+  registerLayer,
+  registerMaterial,
+  registerMigration,
+  registerNormalizer,
+  registerTool,
+  registerToolGroup,
+} from '../../core/registry';
+import { isMetric } from '../../core/units';
+import { applyXray, buildRuns } from './build3d';
+import './catalog';
+import { autoRunsOn, connectFixtures } from './connect';
+import { drawRun } from './draw2d';
+import './entity';
+import { findTees, kindInfo, sanitizeRun, type RunKind } from './model';
+import { showSchedule } from './schedules';
+import { heightAboveFloor, runsOn } from './store';
+import { ductSettings, ductTool, pipeSettings, pipeTool, setToolKind } from './tools';
+
+// ---------------------------------------------------------------------------
+// Layers, tools
+
+registerLayer({ id: 'plumbing', name: 'Plumbing', group: 'Mechanical', order: 65, has3d: true, visible3d: false });
+registerLayer({ id: 'hvac', name: 'HVAC', group: 'Mechanical', order: 66, has3d: true, visible3d: false });
+registerToolGroup({ id: 'plumbing', label: 'Plumbing & HVAC', order: 65 });
+registerTool(pipeTool);
+registerTool(ductTool);
+
+// Fallback looks for the canonical materials used here; the Materials feature replaces them with textured ones.
+const FALLBACK_MATERIALS: [string, string, string, number, number][] = [
+  ['paint-blue', 'Paint, Blue', '#3d6fb6', 0.6, 0],
+  ['paint-red', 'Paint, Red', '#b8332b', 0.6, 0],
+  ['paint-yellow', 'Paint, Yellow', '#e2b628', 0.6, 0],
+  ['paint-cream', 'Paint, Cream', '#efe6cf', 0.8, 0],
+  ['paint-greige', 'Paint, Greige', '#cfc8ba', 0.75, 0],
+  ['paint-gray', 'Paint, Gray', '#a7a9ab', 0.7, 0],
+  ['paint-charcoal', 'Paint, Charcoal', '#3d3f42', 0.7, 0],
+  ['plastic-white', 'Plastic, White', '#f1f0ec', 0.45, 0],
+  ['plastic-black', 'Plastic, Black', '#222324', 0.5, 0],
+  ['metal-copper', 'Copper', '#c27c50', 0.4, 0.5],
+  ['metal-brass', 'Brass', '#c2a660', 0.4, 0.5],
+  ['metal-galvanized', 'Galvanized Steel', '#c3c7ca', 0.5, 0.35],
+  ['metal-aluminum', 'Aluminum', '#d3d6d9', 0.4, 0.4],
+  ['metal-black', 'Metal, Black', '#2a2a2b', 0.55, 0.4],
+  ['metal-iron', 'Cast Iron', '#4a4846', 0.75, 0.3],
+  ['metal-chrome', 'Chrome', '#e3e5e7', 0.15, 0.6],
+];
+for (const [id, name, color, roughness, metalness] of FALLBACK_MATERIALS) {
+  if (!materialDefs.get(id)) registerMaterial({ id, name, category: id.startsWith('paint') ? 'Paint' : id.startsWith('metal') ? 'Metals' : 'Plastic & Ceramic', color, roughness, metalness });
+}
+
+// ---------------------------------------------------------------------------
+// Data
+
+registerMigration((d) => {
+  if (!Array.isArray(d.mepRuns)) d.mepRuns = [];
+  // Plumbing Plan and HVAC Plan layer sets, added once per plan (deleting them sticks).
+  if (!d.mepLayerSets) {
+    if (!d.layerSets.some((s) => s.id === 'plumbing-plan')) d.layerSets.push({ id: 'plumbing-plan', name: 'Plumbing Plan', overrides: { hvac: false, electrical: false } });
+    if (!d.layerSets.some((s) => s.id === 'hvac-plan')) d.layerSets.push({ id: 'hvac-plan', name: 'HVAC Plan', overrides: { plumbing: false, electrical: false } });
+    d.mepLayerSets = true;
+  }
+});
+
+registerNormalizer((d) => {
+  if (!d.mepRuns) return;
+  const levels = new Set(d.levels.map((l) => l.id));
+  d.mepRuns = d.mepRuns.filter((r) => sanitizeRun(r, levels));
+});
+
+// ---------------------------------------------------------------------------
+// Plan and 3D
+
+registerDrawer({
+  id: 'plumbing-hvac',
+  order: 55,
+  draw(app, d, level, opts) {
+    if (opts.ghost) return;
+    const runs = runsOn(app, level.id);
+    if (!runs.length) return;
+    const tees = new Map<string, { x: number; y: number }[]>();
+    for (const t of findTees(runs)) tees.set(t.runId, [...(tees.get(t.runId) ?? []), t.at]);
+    const metric = isMetric();
+    // Ducts first so pipes read on top of them.
+    const sorted = [...runs].sort((a, b) => Number(kindInfo(a.kind).family === 'pipe') - Number(kindInfo(b.kind).family === 'pipe'));
+    for (const r of sorted) {
+      d.with({ layer: kindInfo(r.kind).layer, ref: { type: 'run', id: r.id }, pick: 3 }, () =>
+        drawRun(d, r, { zoom: opts.zoom, metric, tees: tees.get(r.id), heightAboveFloor: heightAboveFloor(app, r) }),
+      );
+    }
+  },
+});
+
+registerBuilder3D({
+  id: 'plumbing-hvac',
+  order: 55,
+  build: (ctx) => buildRuns(ctx, ctx.plan.mepRuns ?? []),
+});
+
+// ---------------------------------------------------------------------------
+// Commands
+
+let xray = false;
+let joistHintShown = false;
+
+function set3d(app: App, layer: string, on: boolean): void {
+  const before = app.store.revision;
+  app.store.mutateWithoutHistory((d) => {
+    d.layers3d[layer] = on;
+  });
+  app.view3d.acceptRevision(before);
+  app.ui.refreshPanels();
+}
+
+function toggle3d(app: App, layer: 'plumbing' | 'hvac'): void {
+  const on = !app.isLayerVisible3d(layer);
+  set3d(app, layer, on);
+  if (on && !xray && !joistHintShown && runsOn(app, app.levelId).some((r) => r.elevation !== 'custom')) {
+    joistHintShown = true;
+    app.ui.toast('Runs in floor joists and ceilings are hidden inside the structure: 3D > Plumbing & HVAC X-Ray shows them through the building.');
+  }
+}
+
+/** Start the Pipe/Duct tool with a given system. */
+function drawKind(app: App, kind: RunKind): void {
+  const duct = kindInfo(kind).family === 'duct';
+  setToolKind(duct ? ductSettings : pipeSettings, kind);
+  app.setTool(duct ? 'duct' : 'pipe');
+  app.ui.refreshPanels();
+}
+
+const PIPE_MENU: [RunKind, string][] = [
+  ['cold', 'Cold Water Pipe'],
+  ['hot', 'Hot Water Pipe'],
+  ['drain', 'Drain Pipe'],
+  ['vent', 'Vent Pipe'],
+  ['gas', 'Gas Pipe'],
+];
+PIPE_MENU.forEach(([kind, label], i) => registerCommand({ id: `plumbing.draw.${kind}`, label, menu: 'Build/Plumbing', order: 61 + i * 0.1, separator: i === 0, run: (app) => drawKind(app, kind) }));
+
+const DUCT_MENU: [RunKind, string][] = [
+  ['supply-duct', 'Supply Duct'],
+  ['return-duct', 'Return Duct'],
+  ['flex-duct', 'Flex Duct'],
+];
+DUCT_MENU.forEach(([kind, label], i) => registerCommand({ id: `hvac.draw.${kind}`, label, menu: 'Build/HVAC', order: 61 + i * 0.1, separator: i === 0, run: (app) => drawKind(app, kind) }));
+
+registerCommand({ id: 'plumbing.connect', label: 'Connect Fixtures…', menu: 'Build/Plumbing', order: 63, separator: true, run: (app) => connectFixtures(app) });
+registerCommand({
+  id: 'plumbing.removeAuto',
+  label: 'Remove Auto-Routed Pipes',
+  menu: 'Build/Plumbing',
+  order: 64,
+  enabled: (app) => autoRunsOn(app, app.levelId).length > 0,
+  run(app) {
+    const n = autoRunsOn(app, app.levelId).length;
+    app.store.commit((d) => {
+      d.mepRuns = (d.mepRuns ?? []).filter((r) => !(r.auto && r.levelId === app.levelId));
+    });
+    app.ui.toast(`Removed ${n} auto-routed pipe${n === 1 ? '' : 's'}.`, 'success');
+  },
+});
+registerCommand({ id: 'plumbing.schedule', label: 'Plumbing Fixture Schedule…', menu: 'Build/Plumbing', order: 66, separator: true, run: (app) => showSchedule(app, 'plumbing-fixture-schedule') });
+registerCommand({ id: 'hvac.schedule', label: 'HVAC Schedule…', menu: 'Build/HVAC', order: 66, separator: true, run: (app) => showSchedule(app, 'hvac-schedule') });
+
+registerCommand({ id: 'plumbing.show3d', label: 'Show Plumbing', menu: '3D', order: 60, separator: true, checked: (app) => app.isLayerVisible3d('plumbing'), run: (app) => toggle3d(app, 'plumbing') });
+registerCommand({ id: 'hvac.show3d', label: 'Show HVAC', menu: '3D', order: 61, checked: (app) => app.isLayerVisible3d('hvac'), run: (app) => toggle3d(app, 'hvac') });
+registerCommand({
+  id: 'mep.xray',
+  label: 'Plumbing & HVAC X-Ray',
+  menu: '3D',
+  order: 62,
+  checked: () => xray,
+  run(app) {
+    xray = !xray;
+    if (xray) {
+      if (!app.isLayerVisible3d('plumbing')) set3d(app, 'plumbing', true);
+      if (!app.isLayerVisible3d('hvac')) set3d(app, 'hvac', true);
+    }
+    app.view3d.requestRebuild();
+    app.ui.toast(xray ? 'X-ray on: the building is ghosted so pipes and ducts show through.' : 'X-ray off.');
+  },
+});
+
+registerFeature({
+  id: 'plumbing-hvac',
+  init(app) {
+    app.view3d.onRebuild.push(() => {
+      if (xray) applyXray(app.view3d.root, app.view3d.ground);
+    });
+  },
+});
