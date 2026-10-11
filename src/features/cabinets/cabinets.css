@@ -1,0 +1,27 @@
+/* Cabinet schedule dialog table (features/cabinets). */
+table.cab-schedule {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+table.cab-schedule th,
+table.cab-schedule td {
+  text-align: left;
+  padding: 4px 8px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  white-space: nowrap;
+}
+table.cab-schedule th {
+  font-weight: 600;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.25);
+}
+table.cab-schedule td:last-child,
+table.cab-schedule th:last-child {
+  text-align: right;
+}
+table.cab-schedule tr.total td {
+  font-weight: 600;
+  border-bottom: none;
+  border-top: 1px solid rgba(0, 0, 0, 0.25);
+}
