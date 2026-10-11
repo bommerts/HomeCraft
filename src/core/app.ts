@@ -5,7 +5,7 @@
 
 import type { EntityRef } from './drawing';
 import type { Level, PlanStore } from './model';
-import type { Field, PropSection } from './registry';
+import type { Field, PropSection, ViewKind } from './registry';
 import type { PlanEditor } from './editor2d';
 import type { View3D } from './view3d';
 
@@ -100,6 +100,71 @@ export interface Ui {
    * commands, tools, tool groups or workspace views are registered after start-up.
    */
   rebuildChrome(): void;
+  /** Agent C: the side windows (open, close, toggle by side panel id). */
+  readonly sideWindows: SideWindows;
+}
+
+// --- Agent C: view tabs (app.views) and side windows (app.ui.sideWindows)
+
+/** One open view window (a tab, or a tile while the views are tiled). */
+export interface ViewTabInfo {
+  id: string;
+  kind: ViewKind;
+  /** View type shown in the tab and title bar: "Floor Plan", "Full Camera", "Layout"... */
+  typeLabel: string;
+  /** Saved view name ("Camera 1", "Working Plan"), if the view has one. */
+  name: string | null;
+  /** Tab text: "<document> [<type>: <name>]". */
+  title: string;
+  /** The Floor Plan tab cannot be closed. */
+  closable: boolean;
+  active: boolean;
+  /** The saved camera a 3D tab looks through (plan.cameras id), if any. */
+  camId?: string | null;
+  /** The workspace view a Layout / Materials List tab shows. */
+  workspace?: string | null;
+}
+
+export interface ViewOpenOptions {
+  /** 'camera' / 'elevation' / 'overview': a saved camera (plan.cameras) to look through. */
+  camId?: string;
+  /** A registered workspace view id (kinds 'layout', 'materials-list', 'workspace'). */
+  workspace?: string;
+  /** Make the new tab active. Default true. */
+  activate?: boolean;
+}
+
+/** Chief's tabbed view windows and the Window menu (tiling, swapping, the open-view list). */
+export interface Views {
+  /** Open (or activate an open) view of a kind; returns its tab id. */
+  open(kind: ViewKind, opts?: ViewOpenOptions): string;
+  activate(id: string): void;
+  close(id: string): void;
+  /** Open views in tab order. */
+  list(): ViewTabInfo[];
+  readonly active: ViewTabInfo;
+  /** 'tabs' (Window > Tab Windows), or tiled vertically ('v', side by side) / horizontally ('h'). */
+  readonly tiling: 'tabs' | 'v' | 'h';
+  tile(dir: 'v' | 'h'): void;
+  untile(): void;
+  /** Window > Swap Views: the view that was active before this one. */
+  swap(): void;
+  next(): void;
+  prev(): void;
+  /** File > Close All Views (everything but the Floor Plan) / Close All 3D Views. */
+  closeAll(only3d?: boolean): void;
+  /** Called after tabs open, close or switch. */
+  onChange(fn: () => void): void;
+}
+
+/** Dockable side windows (Library Browser, Project Browser, Active Layer Display Options...). */
+export interface SideWindows {
+  show(id: string): void;
+  hide(id: string): void;
+  toggle(id: string): void;
+  isOpen(id: string): boolean;
+  /** Preferences > Reset Options > Restore Side Windows. */
+  restore(): void;
 }
 
 export interface LoadPlanOptions {
@@ -118,6 +183,8 @@ export interface App {
   ui: Ui;
   prefs: Prefs;
   files: Files;
+  /** Agent C: the view tabs (Floor Plan, cameras, overviews, elevations, Layout, Materials List). */
+  views: Views;
 
   /** The level being edited in the plan. */
   readonly levelId: string;
@@ -131,7 +198,12 @@ export interface App {
   readonly tool: string;
   setTool(id: string): void;
 
-  /** 'plan' | 'split' | '3d' | 'walk' or a registered workspace view id. */
+  /**
+   * The legacy layout name derived from the view tabs: 'plan' (Floor Plan tab
+   * active), '3d' (a 3D tab active), 'split' (plan and a 3D view tiled), 'walk'
+   * (walk-through tab active) or the active workspace view id. setLayout maps
+   * those names onto tabs and tiling (see core/ui/views.ts).
+   */
   readonly layout: string;
   setLayout(id: string): void;
 

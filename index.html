@@ -10,25 +10,25 @@
       <nav id="menubar" aria-label="Main menu"></nav>
       <header id="toolbar"></header>
       <main id="main">
-        <div id="workspace" class="view-split">
-          <section id="plan-pane">
-            <canvas id="plan-canvas"></canvas>
-            <div id="length-entry" hidden></div>
-          </section>
-          <section id="view-pane">
-            <div id="view-host"></div>
-            <div id="walk-hint" hidden>
-              <strong>Click to walk</strong>
-              <span>W A S D to move · mouse to look · Shift to run · Esc to stop</span>
-            </div>
-          </section>
-          <section id="custom-pane" hidden></section>
+        <!-- Agent C: side window docks around the tabbed view windows -->
+        <aside id="dock-left" class="sw-dock sw-dock-left" aria-label="Left side windows"></aside>
+        <div id="views">
+          <div id="view-tabs" aria-label="Open views"></div>
+          <div id="workspace">
+            <section id="plan-pane">
+              <canvas id="plan-canvas"></canvas>
+              <div id="length-entry" hidden></div>
+            </section>
+            <section id="view-pane">
+              <div id="view-host"></div>
+              <div id="walk-hint" hidden>
+                <strong>Click to walk</strong>
+                <span>W A S D to move · mouse to look · Shift to run · Esc to stop</span>
+              </div>
+            </section>
+          </div>
         </div>
-        <aside id="sidepanel">
-          <button id="side-collapse" type="button" title="Hide side panel">›</button>
-          <div id="panel-tabs"></div>
-          <div id="panel-body"></div>
-        </aside>
+        <aside id="dock-right" class="sw-dock sw-dock-right" aria-label="Right side windows"></aside>
       </main>
       <footer id="statusbar">
         <span id="status-hint"></span>

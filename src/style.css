@@ -328,34 +328,7 @@ button svg {
   height: 16px;
 }
 
-/* ---------------------------------------------------------------- main area */
-
-#main {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  min-height: 0;
-}
-
-#workspace {
-  position: relative;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  min-height: 0;
-  min-width: 0;
-}
-
-#plan-pane,
-#view-pane,
-#custom-pane {
-  position: relative;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-#plan-pane {
-  border-right: 1px solid var(--line);
-}
+/* ---------------------------------------------------------------- main area (layout in core/ui/css/views.css) */
 
 #plan-canvas {
   display: block;
@@ -372,50 +345,7 @@ button svg {
   display: block;
 }
 
-#workspace.view-plan {
-  grid-template-columns: 1fr 0;
-}
-
-#workspace.view-3d {
-  grid-template-columns: 0 1fr;
-}
-
-#workspace.view-plan #view-pane,
-#workspace.view-3d #plan-pane {
-  visibility: hidden;
-}
-
-#workspace.view-custom {
-  grid-template-columns: 0 0 1fr;
-}
-
-#workspace.view-custom #plan-pane,
-#workspace.view-custom #view-pane {
-  visibility: hidden;
-}
-
 /* Walk-through: full-size 3D with the plan as a mini-map in the corner. */
-#workspace.view-walk {
-  grid-template-columns: 1fr;
-}
-
-#workspace.view-walk #view-pane {
-  grid-column: 1;
-  grid-row: 1;
-}
-
-#workspace.view-walk #plan-pane {
-  position: absolute;
-  left: 14px;
-  bottom: 14px;
-  width: 300px;
-  height: 220px;
-  z-index: 2;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
-  pointer-events: none;
-}
 
 #walk-hint {
   position: absolute;
@@ -450,70 +380,7 @@ button svg {
   z-index: 2;
 }
 
-/* ---------------------------------------------------------------- side panel */
-
-#sidepanel {
-  position: relative;
-  width: 300px;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--panel);
-  border-left: 1px solid var(--line);
-}
-
-#sidepanel.collapsed {
-  width: 0;
-}
-
-#sidepanel.collapsed #panel-tabs,
-#sidepanel.collapsed #panel-body {
-  display: none;
-}
-
-#side-collapse {
-  position: absolute;
-  left: -22px;
-  top: 8px;
-  width: 22px;
-  height: 30px;
-  padding: 0;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-right: none;
-  border-radius: 6px 0 0 6px;
-  color: var(--muted);
-  z-index: 4;
-}
-
-#panel-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px;
-  padding: 6px 8px 0;
-  border-bottom: 1px solid var(--line);
-}
-
-.panel-tab {
-  border-radius: 6px 6px 0 0;
-  padding: 5px 10px;
-  margin-bottom: -1px;
-  color: var(--muted);
-}
-
-.panel-tab.active {
-  color: var(--text);
-  font-weight: 600;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-bottom-color: var(--panel);
-}
-
-#panel-body {
-  flex: 1;
-  overflow: auto;
-  padding: 10px 12px 20px;
-}
+/* ---------------------------------------------------------------- side windows (layout in core/ui/css/sidewindows.css) */
 
 .panel-title {
   margin: 2px 0 10px;
@@ -735,55 +602,6 @@ textarea.fld-input {
 .lib-item:hover {
   border-color: var(--accent-line);
   background: var(--accent-soft) !important;
-}
-
-/* ---------------------------------------------------------------- layers */
-
-.layer-sets {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 6px;
-  align-items: center;
-  margin-bottom: 10px;
-}
-
-.layer-sets button {
-  border-color: var(--line);
-  padding: 3px 8px;
-}
-
-.layer-sets > button:nth-of-type(1) {
-  grid-column: 1;
-}
-
-.layer-table {
-  width: 100%;
-  border-collapse: collapse;
-}
-
-.layer-table th {
-  text-align: left;
-  font-size: 11px;
-  color: var(--muted);
-  font-weight: 600;
-  padding: 4px;
-  border-bottom: 1px solid var(--line);
-}
-
-.layer-table td {
-  padding: 3px 4px;
-}
-
-.layer-table .c {
-  text-align: center;
-  width: 36px;
-}
-
-.layer-group td {
-  font-weight: 600;
-  padding-top: 10px;
-  color: var(--muted);
-  font-size: 12px;
 }
 
 /* ---------------------------------------------------------------- dialogs */
