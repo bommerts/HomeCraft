@@ -1,0 +1,718 @@
+// 3D roofs: each plane is a slab of real thickness (roofing on top, soffit
+// underneath) with boxed or sloped soffits at the eaves, fascia boards on
+// eaves and rakes, ridge caps on ridges and hips, K-style gutters along the
+// eaves with downspouts to grade, and small gable walls where a Dutch gable
+// sits on the roof. Gable-end walls are raised to the roof underside through
+// the walls feature's top-profile hook, so the gable triangle is real wall.
+
+import type * as THREE from 'three';
+import { add, cross, dist, dot, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
+import type { PlanStore, Wall } from '../../core/model';
+import { wallKindOf, type Build3DContext, type MeshMeta } from '../../core/registry';
+import { gradeOf, roofHeightAt, type RoofPlane } from '../../core/shared';
+import { wallHooks, type WallProfilePoint } from '../walls/index';
+import { analyzeRoof, ccwOutline, type LineKind, type RoofLine, type WallSpan } from './analysis';
+import { GeoBuilder, at, v3, type V3 } from './mesh';
+import { clipHalfPlane, lineInside } from './poly';
+import { roofSettings, type RoofSettings } from './types';
+
+export const ROOF_LAYER = 'roof';
+export const TRIM_LAYER = 'roof-trim';
+
+/** Every wall as a vertical span (for roof edges that run into walls). */
+export function wallSpans(store: PlanStore): WallSpan[] {
+  const out: WallSpan[] = [];
+  for (const level of store.data.levels) {
+    const below = store.levelBelow(level.id);
+    const bottom = below ? level.elevation - level.floorThickness : level.elevation;
+    for (const w of store.wallsOn(level.id)) {
+      if (wallKindOf(w).exterior === false) continue;
+      out.push({ a: w.a, b: w.b, thickness: w.thickness, bottom, top: level.elevation + w.height, levelId: level.id });
+    }
+  }
+  return out;
+}
+
+/** The material a level's exterior walls show outside (painted override, wall hook default, else paint). */
+export function exteriorMaterialId(ctx: Build3DContext, levelId: string): string {
+  const store = ctx.store;
+  const rooms = store.rooms(levelId);
+  for (const w of store.exteriorWalls(levelId)) {
+    const L = dist(w.a, w.b);
+    if (L < 1) continue;
+    const n = perp(scale(sub(w.b, w.a), 1 / L));
+    const mid = scale(add(w.a, w.b), 0.5);
+    const leftInside = rooms.some((r) => pointInPolygon(add(mid, scale(n, w.thickness / 2 + 3)), r.center));
+    const side: 'left' | 'right' = leftInside ? 'right' : 'left';
+    const painted = ctx.plan.materials[`${w.id}:${side}`];
+    if (painted) return painted;
+    for (const h of wallHooks.faceMaterial) {
+      try {
+        const m = h(w, side);
+        if (m) return m;
+      } catch {
+        // ignore a failing hook
+      }
+    }
+    return 'paint-white';
+  }
+  return 'paint-white';
+}
+
+// ---------------------------------------------------------------------------
+// Slab geometry
+
+interface Cut {
+  /** Distance from the baseline (along `up`) below which the soffit is flat. */
+  d: number;
+  /** Height of the flat soffit. */
+  y: number;
+  boxed: boolean;
+}
+
+export interface Slab {
+  plane: RoofPlane;
+  outline: Vec2[];
+  kinds: LineKind[];
+  h: (p: Vec2) => number;
+  /** Underside height at p; `flat` forces the side of the soffit cut. */
+  under: (p: Vec2, flat?: boolean) => number;
+  dOf: (p: Vec2) => number;
+  cut: Cut | null;
+}
+
+const EXTERIOR: LineKind[] = ['eave', 'rake', 'top'];
+
+export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): Slab {
+  const outline = ccwOutline(plane);
+  const T = Math.max(0.5, plane.thickness);
+  const k = plane.pitch / 12;
+  const h = (p: Vec2): number => roofHeightAt(plane, p);
+  const dOf = (p: Vec2): number => dot(sub(p, plane.baseA), plane.up);
+  let cut: Cut | null = null;
+  if (plane.pitch >= 0.5 && !plane.dormerId) {
+    let dEave = Infinity;
+    for (let i = 0; i < outline.length; i++) {
+      if (kinds[i] !== 'eave') continue;
+      dEave = Math.min(dEave, dOf(scale(add(outline[i], outline[(i + 1) % outline.length]), 0.5)));
+    }
+    if (Number.isFinite(dEave)) {
+      const eaveTop = plane.baseHeight + k * dEave;
+      const F = rs.fasciaHeight;
+      if (rs.soffit === 'boxed' && dEave < -2) cut = { d: 0, y: eaveTop - Math.max(F, 1), boxed: true };
+      else if (T > F + 0.01) cut = { d: dEave + (T - F) / k, y: eaveTop - F, boxed: false };
+    }
+  }
+  const under = (p: Vec2, flat?: boolean): number => {
+    const inFlat = flat ?? (cut ? dOf(p) < cut.d : false);
+    if (cut && inFlat) return cut.boxed ? cut.y : Math.max(h(p) - T, cut.y);
+    return h(p) - T;
+  };
+  return { plane, outline, kinds, h, under, dOf, cut };
+}
+
+/** Pieces of edge p-q split where it crosses the soffit cut, with the side each piece is on. */
+function edgePieces(s: Slab, p: Vec2, q: Vec2): { a: Vec2; b: Vec2; flat: boolean; start: boolean; end: boolean }[] {
+  if (!s.cut) return [{ a: p, b: q, flat: false, start: true, end: true }];
+  const dp = s.dOf(p) - s.cut.d;
+  const dq = s.dOf(q) - s.cut.d;
+  if (dp < 0 === dq < 0 || Math.abs(dp - dq) < 1e-9) return [{ a: p, b: q, flat: dp + dq < 0, start: true, end: true }];
+  const t = dp / (dp - dq);
+  const x = add(p, scale(sub(q, p), t));
+  return [
+    { a: p, b: x, flat: dp < 0, start: true, end: false },
+    { a: x, b: q, flat: dq < 0, start: false, end: true },
+  ];
+}
+
+interface SlabMats {
+  top: THREE.Material;
+  soffit: THREE.Material;
+  fascia: THREE.Material;
+  topKey: string;
+  soffitKey: string;
+  fasciaKey: string;
+}
+
+/** Top, underside, edge faces of one plane (own UVs: u along the eave, v up the slope). */
+export function buildSlab(gb: GeoBuilder, s: Slab, mats: SlabMats, holes: Vec2[][]): void {
+  const { plane, outline, h } = s;
+  const up = plane.up;
+  const along = { x: up.y, y: -up.x };
+  const sec = Math.sqrt(1 + (plane.pitch / 12) ** 2);
+  const uvTop = (p: Vec2): [number, number] => [dot(sub(p, plane.baseA), along), s.dOf(p) * sec];
+  const holesCcw = holes.filter((x) => x.length >= 3).map((x) => (area2(x) < 0 ? [...x].reverse() : x));
+  gb.polygon(mats.top, mats.topKey, outline, holesCcw, (p) => at(p, h(p)), v3(0, 1, 0), uvTop);
+  // Underside: flat soffit outside the cut, sloped elsewhere.
+  if (s.cut) {
+    const c = dot(plane.baseA, up) + s.cut.d;
+    const slopedPart = clipHalfPlane(outline, up, c);
+    const flatPart = clipHalfPlane(outline, scale(up, -1), -c);
+    const inSloped = (hole: Vec2[]): boolean => hole.every((p) => s.dOf(p) >= s.cut!.d - 0.01);
+    if (slopedPart.length >= 3) gb.polygon(mats.soffit, mats.soffitKey, slopedPart, holesCcw.filter(inSloped), (p) => at(p, s.under(p, false)), v3(0, -1, 0), uvTop);
+    if (flatPart.length >= 3) gb.polygon(mats.soffit, mats.soffitKey, flatPart, holesCcw.filter((x) => !inSloped(x)), (p) => at(p, s.under(p, true)), v3(0, -1, 0), uvTop);
+    if (s.cut.boxed) {
+      // The inner face of the box, just outside the wall line.
+      for (const [t0, t1] of lineInside(outline, plane.baseA, along)) {
+        const a = add(add(plane.baseA, scale(along, t0)), scale(up, -0.25));
+        const b = add(add(plane.baseA, scale(along, t1)), scale(up, -0.25));
+        const top = plane.baseHeight - plane.thickness;
+        if (top - s.cut.y < 0.1) continue;
+        gb.quad(mats.soffit, mats.soffitKey, at(a, s.cut.y), at(b, s.cut.y), at(b, top), at(a, top), v3(-up.x, 0, -up.y), [
+          [t0, s.cut.y],
+          [t1, s.cut.y],
+          [t1, top],
+          [t0, top],
+        ]);
+      }
+    }
+  } else {
+    gb.polygon(mats.soffit, mats.soffitKey, outline, holesCcw, (p) => at(p, s.under(p)), v3(0, -1, 0), uvTop);
+  }
+  // Edge faces: a thin band of roofing on top (the shingle edge), fascia below on outside edges.
+  const n = outline.length;
+  for (let i = 0; i < n; i++) {
+    const p = outline[i];
+    const q = outline[(i + 1) % n];
+    const L = dist(p, q);
+    if (L < 1e-6) continue;
+    const d = scale(sub(q, p), 1 / L);
+    const out = v3(d.y, 0, -d.x);
+    const exterior = EXTERIOR.includes(s.kinds[i]);
+    for (const piece of edgePieces(s, p, q)) {
+      const ua = dot(sub(piece.a, p), d);
+      const ub = dot(sub(piece.b, p), d);
+      const ta = h(piece.a);
+      const tb = h(piece.b);
+      const ba = s.under(piece.a, piece.flat);
+      const bb = s.under(piece.b, piece.flat);
+      if (exterior) {
+        const band = 0.75;
+        gb.quad(mats.top, mats.topKey, at(piece.a, ta), at(piece.b, tb), at(piece.b, tb - band), at(piece.a, ta - band), out, [
+          [ua, ta],
+          [ub, tb],
+          [ub, tb - band],
+          [ua, ta - band],
+        ]);
+        gb.quad(mats.fascia, mats.fasciaKey, at(piece.a, ta - band), at(piece.b, tb - band), at(piece.b, bb), at(piece.a, ba), out, [
+          [ua, ta - band],
+          [ub, tb - band],
+          [ub, bb],
+          [ua, ba],
+        ]);
+      } else {
+        gb.quad(mats.soffit, mats.soffitKey, at(piece.a, ta), at(piece.b, tb), at(piece.b, bb), at(piece.a, ba), out, [
+          [ua, ta],
+          [ub, tb],
+          [ub, bb],
+          [ua, ba],
+        ]);
+      }
+    }
+  }
+  // Hole sides (skylight and dormer openings) face into the hole.
+  for (const hole of holesCcw) {
+    for (let i = 0; i < hole.length; i++) {
+      const p = hole[i];
+      const q = hole[(i + 1) % hole.length];
+      const L = dist(p, q);
+      if (L < 1e-6) continue;
+      const d = scale(sub(q, p), 1 / L);
+      const want = v3(-d.y, 0, d.x);
+      gb.quad(mats.soffit, mats.soffitKey, at(p, h(p)), at(q, h(q)), at(q, s.under(q)), at(p, s.under(p)), want, [
+        [0, h(p)],
+        [L, h(q)],
+        [L, s.under(q)],
+        [0, s.under(p)],
+      ]);
+    }
+  }
+}
+
+function area2(poly: Vec2[]): number {
+  let a = 0;
+  for (let i = 0; i < poly.length; i++) a += poly[i].x * poly[(i + 1) % poly.length].y - poly[(i + 1) % poly.length].x * poly[i].y;
+  return a;
+}
+
+/** Fascia boards (1" proud of the slab edge) along a plane's eaves, rakes and free tops. */
+export function buildFascia(gb: GeoBuilder, s: Slab, mat: THREE.Material, key: string, fasciaHeight: number): void {
+  const { outline, h } = s;
+  const n = outline.length;
+  for (let i = 0; i < n; i++) {
+    if (!EXTERIOR.includes(s.kinds[i])) continue;
+    const p = outline[i];
+    const q = outline[(i + 1) % n];
+    const L = dist(p, q);
+    if (L < 0.5) continue;
+    const d = scale(sub(q, p), 1 / L);
+    const o = { x: d.y, y: -d.x };
+    const out3 = v3(o.x, 0, o.y);
+    for (const piece of edgePieces(s, p, q)) {
+      const a = piece.start ? sub(piece.a, d) : piece.a;
+      const b = piece.end ? add(piece.b, d) : piece.b;
+      const ta = h(piece.a) - 0.75;
+      const tb = h(piece.b) - 0.75;
+      const ba = Math.min(s.under(piece.a, piece.flat), h(piece.a) - fasciaHeight);
+      const bb = Math.min(s.under(piece.b, piece.flat), h(piece.b) - fasciaHeight);
+      const ao = add(a, o);
+      const bo = add(b, o);
+      gb.quad(mat, key, at(ao, ta), at(bo, tb), at(bo, bb), at(ao, ba), out3);
+      gb.quad(mat, key, at(a, ta), at(b, tb), at(bo, tb), at(ao, ta), v3(0, 1, 0));
+      gb.quad(mat, key, at(a, ba), at(b, bb), at(bo, bb), at(ao, ba), v3(0, -1, 0));
+      if (piece.start) gb.quad(mat, key, at(a, ta), at(ao, ta), at(ao, ba), at(a, ba), v3(-d.x, 0, -d.y));
+      if (piece.end) gb.quad(mat, key, at(b, tb), at(bo, tb), at(bo, bb), at(b, bb), v3(d.x, 0, d.y));
+    }
+  }
+}
+
+/** Ridge and hip caps: two narrow strips folded over the line. */
+export function buildRidgeCap(gb: GeoBuilder, line: RoofLine, mat: THREE.Material, key: string | null): void {
+  const [A, B] = line.planes;
+  if (!B) return;
+  let a = line.a;
+  let b = line.b;
+  let ha = line.ha;
+  let hb = line.hb;
+  const L0 = dist(a, b);
+  if (L0 < 4) return;
+  // Hips stop just short of the eave so the cap doesn't hang past the fascia.
+  if (line.kind === 'hip') {
+    const trim = Math.min(3, L0 / 4);
+    const t = trim / L0;
+    if (ha < hb) {
+      a = add(a, scale(sub(b, a), t));
+      ha += (hb - ha) * t;
+    } else {
+      b = add(b, scale(sub(a, b), t));
+      hb += (ha - hb) * t;
+    }
+  }
+  const L = dist(a, b);
+  const d = scale(sub(b, a), 1 / L);
+  const nA = perp(d);
+  const L3 = Math.hypot(L, hb - ha);
+  const apexA = at(a, ha + 0.9);
+  const apexB = at(b, hb + 0.9);
+  for (const [P, side] of [
+    [A, nA],
+    [B, scale(nA, -1)],
+  ] as [RoofPlane, Vec2][]) {
+    const w = 5.5;
+    const k = (P.pitch / 12) * dot(side, P.up);
+    const len3 = Math.hypot(1, k);
+    const off = scale(side, w / len3);
+    const rise = (w * k) / len3;
+    const pa = add(a, off);
+    const pb = add(b, off);
+    const ya = roofHeightAt(P, a) + rise + 0.4;
+    const yb = roofHeightAt(P, b) + rise + 0.4;
+    // Courses run across the cap (v along the line), like overlapping cap shingles.
+    gb.quad(mat, key, apexA, apexB, at(pb, yb), at(pa, ya), v3(0, 1, 0), [
+      [0, 0],
+      [0, L3],
+      [w, L3],
+      [w, 0],
+    ]);
+    gb.quad(mat, key, at(pa, ya), at(pb, yb), at(pb, yb - 0.5), at(pa, ya - 0.5), v3(side.x, 0, side.y), [
+      [w, 0],
+      [w, L3],
+      [w + 0.5, L3],
+      [w + 0.5, 0],
+    ]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Gutters and downspouts
+
+/** K-style gutter profile: (distance out from the fascia line, height below the roof edge). */
+const GUTTER: Vec2[] = [
+  { x: 1.0, y: -0.9 },
+  { x: 1.0, y: -5.9 },
+  { x: 4.6, y: -5.9 },
+  { x: 5.2, y: -5.2 },
+  { x: 5.2, y: -3.6 },
+  { x: 5.9, y: -2.9 },
+  { x: 5.9, y: -1.0 },
+  { x: 5.8, y: -1.0 },
+  { x: 5.8, y: -2.85 },
+  { x: 5.1, y: -3.55 },
+  { x: 5.1, y: -5.15 },
+  { x: 4.55, y: -5.8 },
+  { x: 1.1, y: -5.8 },
+  { x: 1.1, y: -0.9 },
+];
+
+export interface GutterRun {
+  pts: Vec2[];
+  closed: boolean;
+  /** Height of the roof edge (eave top). */
+  y: number;
+  /** Planes of the run's segments (for overhang and refs). */
+  planes: RoofPlane[];
+}
+
+/** Chain eave lines into gutter runs (level eaves that meet end to end). */
+export function gutterRuns(lines: RoofLine[]): GutterRun[] {
+  const eaves = lines.filter((l) => l.kind === 'eave' && l.planes[0].pitch >= 1 && !l.planes[0].dormerId && dist(l.a, l.b) > 0.5);
+  // Gutters hang on the main eaves of each level, not on high little eaves (a half hip's clipped end).
+  const lowest = new Map<string, number>();
+  for (const l of eaves) lowest.set(l.planes[0].levelId, Math.min(lowest.get(l.planes[0].levelId) ?? Infinity, l.ha, l.hb));
+  const segs = eaves
+    .filter((l) => Math.min(l.ha, l.hb) <= (lowest.get(l.planes[0].levelId) ?? 0) + 12)
+    .map((l) => ({ a: l.a, b: l.b, y: (l.ha + l.hb) / 2, plane: l.planes[0], used: false }));
+  const same = (p: Vec2, q: Vec2): boolean => dist(p, q) < 0.5;
+  const runs: GutterRun[] = [];
+  for (const s of segs) {
+    if (s.used) continue;
+    s.used = true;
+    const chain = [s];
+    // Extend forward then backward.
+    for (;;) {
+      const last = chain[chain.length - 1];
+      const next = segs.find((x) => !x.used && same(x.a, last.b) && Math.abs(x.y - last.y) < 0.5);
+      if (!next) break;
+      next.used = true;
+      chain.push(next);
+    }
+    for (;;) {
+      const first = chain[0];
+      const prev = segs.find((x) => !x.used && same(x.b, first.a) && Math.abs(x.y - first.y) < 0.5);
+      if (!prev) break;
+      prev.used = true;
+      chain.unshift(prev);
+    }
+    const closed = chain.length > 2 && same(chain[chain.length - 1].b, chain[0].a);
+    const pts = chain.map((c) => c.a);
+    if (!closed) pts.push(chain[chain.length - 1].b);
+    runs.push({ pts, closed, y: chain[0].y, planes: chain.map((c) => c.plane) });
+  }
+  return runs;
+}
+
+/** Sweep the gutter profile along a run (mitred corners, capped ends). */
+export function buildGutter(gb: GeoBuilder, run: GutterRun, mat: THREE.Material, key: string | null): void {
+  const pts = run.pts;
+  const n = pts.length;
+  const segCount = run.closed ? n : n - 1;
+  if (segCount < 1) return;
+  const normals: Vec2[] = [];
+  for (let i = 0; i < segCount; i++) {
+    const d = norm(sub(pts[(i + 1) % n], pts[i]));
+    normals.push({ x: d.y, y: -d.x });
+  }
+  // Offset direction at each path vertex (mitre).
+  const mitre = (i: number): Vec2 => {
+    const nIn = run.closed ? normals[(i - 1 + segCount) % segCount] : normals[Math.max(0, i - 1)];
+    const nOut = run.closed ? normals[i % segCount] : normals[Math.min(segCount - 1, i)];
+    if (!run.closed && i === 0) return nOut;
+    if (!run.closed && i === n - 1) return nIn;
+    const s = 1 + dot(nIn, nOut);
+    return s < 0.2 ? nOut : scale(add(nIn, nOut), 1 / s);
+  };
+  const ring = (i: number): V3[] => {
+    const m = mitre(i);
+    return GUTTER.map((g) => at(add(pts[i], scale(m, g.x)), run.y + g.y));
+  };
+  const rings = pts.map((_, i) => ring(i));
+  const m = GUTTER.length;
+  for (let i = 0; i < segCount; i++) {
+    const r0 = rings[i];
+    const r1 = rings[(i + 1) % n];
+    const centre = (k: number): V3 => {
+      const p = GUTTER[k];
+      const q = GUTTER[(k + 1) % m];
+      return v3(-(q.y - p.y), q.x - p.x, 0);
+    };
+    for (let k = 0; k < m; k++) {
+      const k2 = (k + 1) % m;
+      // Outward of the profile (2D, counter-clockwise check below) mapped to 3D.
+      const e = centre(k);
+      const nn = normals[i];
+      const want = v3(nn.x * -e.x, -e.y, nn.y * -e.x);
+      gb.quad(mat, key, r0[k], r1[k], r1[k2], r0[k2], want);
+    }
+  }
+  if (!run.closed) {
+    const cap = (i: number, dir: Vec2): void => {
+      const mm = mitre(i);
+      gb.polygon(mat, key, GUTTER, [], (g) => at(add(pts[i], scale(mm, g.x)), run.y + g.y), v3(dir.x, 0, dir.y));
+    };
+    cap(0, scale(norm(sub(pts[1], pts[0])), -1));
+    cap(n - 1, norm(sub(pts[n - 1], pts[n - 2])));
+  }
+}
+
+/** Where a gutter run's downspouts go: both ends of an open run, up to four outside corners of a closed one. */
+export function downspoutSpots(run: GutterRun): { p: Vec2; dIn: Vec2; plane: RoofPlane }[] {
+  const pts = run.pts;
+  const n = pts.length;
+  const spots: { p: Vec2; dIn: Vec2; plane: RoofPlane }[] = [];
+  if (run.closed) {
+    const corners: { p: Vec2; dIn: Vec2; plane: RoofPlane }[] = [];
+    for (let i = 0; i < n; i++) {
+      const dIn = norm(sub(pts[i], pts[(i - 1 + n) % n]));
+      const dOut = norm(sub(pts[(i + 1) % n], pts[i]));
+      if (cross(dIn, dOut) > 0.5) corners.push({ p: pts[i], dIn, plane: run.planes[(i - 1 + n) % n] });
+    }
+    const step = Math.max(1, Math.ceil(corners.length / 4));
+    for (let i = 0; i < corners.length; i += step) spots.push(corners[i]);
+  } else if (n >= 2) {
+    spots.push({ p: pts[0], dIn: scale(norm(sub(pts[1], pts[0])), -1), plane: run.planes[0] });
+    spots.push({ p: pts[n - 1], dIn: norm(sub(pts[n - 1], pts[n - 2])), plane: run.planes[run.planes.length - 1] });
+  }
+  return spots;
+}
+
+/**
+ * Downspouts at the ends of open runs and at outside corners of closed runs.
+ * `landing(p, below)` gives the height a downspout at p drains onto (a lower
+ * roof under it), or null to run down to grade.
+ */
+export function buildDownspouts(
+  gb: GeoBuilder,
+  run: GutterRun,
+  mat: THREE.Material,
+  key: string | null,
+  grade: number,
+  landing: (p: Vec2, below: number) => number | null = () => null,
+): void {
+  for (const s of downspoutSpots(run)) {
+    const o = { x: s.dIn.y, y: -s.dIn.x };
+    const g = add(sub(s.p, scale(s.dIn, 6)), scale(o, 3.5));
+    const overhang = Math.max(0, -dot(sub(s.p, s.plane.baseA), s.plane.up));
+    const toWall = overhang + 3.5 - 1.5;
+    const w = sub(g, scale(o, toWall > 3 ? toWall : 0));
+    const yTop = run.y - 5.4;
+    const y1 = yTop - 3;
+    const drop = dist(g, w);
+    const y2 = y1 - drop;
+    const roof = landing(w, y2 - 6);
+    const floor = roof ?? grade;
+    const yBottom = floor + (roof !== null ? 5 : 8);
+    if (y2 - yBottom < 6) continue;
+    const side = v3(s.dIn.x, 0, s.dIn.y);
+    gb.boxAlong(mat, key, at(g, yTop), at(g, y1), side, 3, 2);
+    if (drop > 0.5) gb.boxAlong(mat, key, at(g, y1 + 1), at(w, y2 - 1), side, 3, 2);
+    gb.boxAlong(mat, key, at(w, y2), at(w, yBottom), side, 3, 2);
+    // Kick-out at the bottom (onto a splash block, or onto the lower roof).
+    const kick = add(w, scale(o, roof !== null ? 6 : 10));
+    gb.boxAlong(mat, key, at(w, yBottom + 1), at(kick, (landing(kick, yBottom) ?? floor) + 2.5), side, 3, 2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wall top profiles (gable ends) and roof envelopes
+
+interface Piece {
+  s0: number;
+  s1: number;
+  y0: number;
+  slope: number;
+}
+
+/** Linear pieces of the roof underside (or top) along a line through `origin` in direction `u`. */
+function envelopePieces(planes: RoofPlane[], origin: Vec2, u: Vec2, lo: number, hi: number, underside: boolean, tol = 0): Piece[] {
+  const out: Piece[] = [];
+  for (const p of planes) {
+    const y = (s: number): number => roofHeightAt(p, add(origin, scale(u, s))) - (underside ? p.thickness : 0);
+    let spans: [number, number][];
+    if (tol > 0) {
+      // A line lying along the outline (e.g. a Dutch gable's base): the stretch of boundary on it.
+      const n = perp(u);
+      const ts = p.outline.filter((q) => Math.abs(dot(sub(q, origin), n)) <= tol).map((q) => dot(sub(q, origin), u));
+      spans = ts.length >= 2 ? [[Math.min(...ts), Math.max(...ts)]] : [];
+    } else spans = lineInside(p.outline, origin, u);
+    for (const [a, b] of spans) {
+      const s0 = Math.max(lo, a);
+      const s1 = Math.min(hi, b);
+      if (s1 - s0 < 1e-6) continue;
+      out.push({ s0, s1, y0: y(s0) - (y(s1) - y(s0)) / (s1 - s0) * s0, slope: (y(s1) - y(s0)) / (s1 - s0) });
+    }
+  }
+  return out;
+}
+
+/** Sorted (s, min height) samples of the lower envelope of pieces; `fallback` where nothing covers. */
+function envelope(pieces: Piece[], lo: number, hi: number, fallback: number | null): WallProfilePoint[] {
+  const cand = new Set<number>([lo, hi]);
+  for (const p of pieces) {
+    for (const s of [p.s0, p.s1]) {
+      cand.add(s);
+      cand.add(Math.max(lo, s - 0.01));
+      cand.add(Math.min(hi, s + 0.01));
+    }
+  }
+  for (let i = 0; i < pieces.length; i++) {
+    for (let j = i + 1; j < pieces.length; j++) {
+      const A = pieces[i];
+      const B = pieces[j];
+      if (Math.abs(A.slope - B.slope) < 1e-12) continue;
+      const s = (B.y0 - A.y0) / (A.slope - B.slope);
+      if (s > Math.max(A.s0, B.s0) && s < Math.min(A.s1, B.s1)) cand.add(s);
+    }
+  }
+  const out: WallProfilePoint[] = [];
+  for (const s of [...cand].sort((a, b) => a - b)) {
+    let y = Infinity;
+    for (const p of pieces) if (s >= p.s0 - 1e-9 && s <= p.s1 + 1e-9) y = Math.min(y, p.y0 + p.slope * s);
+    if (y === Infinity) {
+      if (fallback === null) continue;
+      y = fallback;
+    }
+    if (out.length && Math.abs(out[out.length - 1].s - s) < 1e-4) continue;
+    out.push({ s, y });
+  }
+  return out;
+}
+
+interface ProfileData {
+  exterior: Set<string>;
+  byLevel: Map<string, RoofPlane[]>;
+}
+
+function profileData(ctx: Build3DContext): ProfileData {
+  const cached = ctx.shared.get('roofs:profiles') as ProfileData | undefined;
+  if (cached) return cached;
+  const exterior = new Set<string>();
+  const byLevel = new Map<string, RoofPlane[]>();
+  for (const p of ctx.plan.roofPlanes ?? []) {
+    if (p.dormerId || p.outline.length < 3) continue;
+    byLevel.set(p.levelId, [...(byLevel.get(p.levelId) ?? []), p]);
+  }
+  for (const level of ctx.plan.levels) {
+    if (!byLevel.has(level.id)) continue;
+    for (const w of ctx.store.exteriorWalls(level.id)) exterior.add(w.id);
+  }
+  const data = { exterior, byLevel };
+  ctx.shared.set('roofs:profiles', data);
+  return data;
+}
+
+/** Top profile for an exterior wall under a roof edge: raised to the roof's underside (gable ends). */
+export function roofWallProfile(ctx: Build3DContext, wall: Wall): WallProfilePoint[] | null {
+  const data = profileData(ctx);
+  if (!data.exterior.has(wall.id)) return null;
+  const planes = data.byLevel.get(wall.levelId);
+  if (!planes?.length) return null;
+  const L = dist(wall.a, wall.b);
+  if (L < 1) return null;
+  const u = scale(sub(wall.b, wall.a), 1 / L);
+  const n = perp(u);
+  const flatTop = ctx.store.elevation(wall.levelId) + wall.height;
+  const lo = -wall.thickness;
+  const hi = L + wall.thickness;
+  const pieces = [
+    ...envelopePieces(planes, add(wall.a, scale(n, wall.thickness / 2)), u, lo, hi, true),
+    ...envelopePieces(planes, sub(wall.a, scale(n, wall.thickness / 2)), u, lo, hi, true),
+  ];
+  if (!pieces.length) return null;
+  const prof = envelope(pieces, lo, hi, flatTop).map((p) => ({ s: p.s, y: Math.max(flatTop, p.y) }));
+  if (!prof.some((p) => p.y - flatTop > 1)) return null;
+  return prof;
+}
+
+/** Vertical gable infill on a plane's free top edge below other planes (Dutch gables). */
+export function buildInfill(gb: GeoBuilder, line: RoofLine, others: RoofPlane[], mat: THREE.Material): void {
+  const L = dist(line.a, line.b);
+  if (L < 6) return;
+  const u = scale(sub(line.b, line.a), 1 / L);
+  const base = (line.ha + line.hb) / 2;
+  const pieces = envelopePieces(others, line.a, u, 0, L, true, 0.1);
+  const env = envelope(pieces, 0, L, null);
+  // Keep the part above the base, with the crossing points interpolated.
+  const top: WallProfilePoint[] = [];
+  for (let i = 0; i < env.length; i++) {
+    const p = env[i];
+    const prev = env[i - 1];
+    if (prev && (prev.y > base) !== (p.y > base) && Math.abs(p.y - prev.y) > 1e-9) {
+      const t = (base - prev.y) / (p.y - prev.y);
+      top.push({ s: prev.s + (p.s - prev.s) * t, y: base });
+    }
+    if (p.y > base) top.push(p);
+  }
+  if (top.length < 3 || top[top.length - 1].s - top[0].s < 6) return;
+  const s0 = top[0].s;
+  const s1 = top[top.length - 1].s;
+  const outline: Vec2[] = [{ x: s0, y: base - 1 }, { x: s1, y: base - 1 }, ...[...top].reverse().map((p) => ({ x: p.s, y: p.y }))];
+  gb.verticalSolid(mat, null, line.a, u, line.out, outline.reverse(), [], 3.5);
+}
+
+// ---------------------------------------------------------------------------
+// The builder
+
+export function buildRoofs(ctx: Build3DContext): void {
+  const d = ctx.plan;
+  const planes = (d.roofPlanes ?? []).filter((p) => p.outline.length >= 3 && Number.isFinite(p.baseHeight));
+  if (!planes.length) return;
+  const rs = roofSettings(d.settings);
+  const { lines, kinds } = analyzeRoof(planes, wallSpans(ctx.store));
+  const grade = gradeOf(d.settings);
+  const refOf = (p: RoofPlane): MeshMeta['ref'] => (p.dormerId ? { type: 'dormer', id: p.dormerId } : { type: 'roofPlane', id: p.id });
+  planes.forEach((plane, i) => {
+    const slab = slabFor(plane, kinds[i], rs);
+    const topKey = `${plane.id}:surface`;
+    const soffitKey = `${plane.id}:soffit`;
+    const fasciaKey = `${plane.id}:fascia`;
+    const owner = plane.dormerId ?? plane.id;
+    const mats: SlabMats = {
+      top: ctx.mat(topKey, plane.material ?? rs.roofMaterial),
+      soffit: ctx.mat(`${owner}:soffit`, 'trim-white'),
+      fascia: ctx.mat(`${owner}:fascia`, 'trim-white'),
+      topKey,
+      soffitKey: plane.dormerId ? `${owner}:soffit` : soffitKey,
+      fasciaKey: plane.dormerId ? `${owner}:fascia` : fasciaKey,
+    };
+    const gb = new GeoBuilder(true);
+    buildSlab(gb, slab, mats, [...(plane.holes ?? [])]);
+    const mesh = gb.mesh();
+    if (mesh) ctx.add(mesh, { layer: ROOF_LAYER, ref: refOf(plane), levelId: plane.levelId, keepUVs: true });
+    const trim = new GeoBuilder();
+    buildFascia(trim, slab, mats.fascia, mats.fasciaKey, rs.fasciaHeight);
+    const tm = trim.mesh();
+    if (tm) ctx.add(tm, { layer: TRIM_LAYER, ref: refOf(plane), levelId: plane.levelId });
+  });
+  // Ridge and hip caps.
+  for (const line of lines) {
+    if (line.kind !== 'ridge' && line.kind !== 'hip') continue;
+    const A = line.planes[0];
+    const gb = new GeoBuilder(true);
+    buildRidgeCap(gb, line, ctx.mat(`${A.id}:surface`, A.material ?? rs.roofMaterial), `${A.id}:surface`);
+    const mesh = gb.mesh();
+    if (mesh) ctx.add(mesh, { layer: ROOF_LAYER, ref: refOf(A), levelId: A.levelId, keepUVs: true });
+  }
+  // Dutch gables and other free tops under higher planes.
+  for (const line of lines) {
+    if (line.kind !== 'top') continue;
+    const A = line.planes[0];
+    if (A.dormerId) continue;
+    const others = planes.filter((p) => p !== A && p.levelId === A.levelId && !p.dormerId);
+    const gb = new GeoBuilder();
+    buildInfill(gb, line, others, ctx.mat(null, exteriorMaterialId(ctx, A.levelId)));
+    const mesh = gb.mesh();
+    if (mesh) ctx.add(mesh, { layer: ROOF_LAYER, ref: refOf(A), levelId: A.levelId });
+  }
+  // Gutters and downspouts (draining onto a lower roof where there is one).
+  const landing = (p: Vec2, below: number): number | null => {
+    let best: number | null = null;
+    for (const q of planes) {
+      if (!pointInPolygon(p, q.outline)) continue;
+      const h = roofHeightAt(q, p);
+      if (h < below && (best === null || h > best)) best = h;
+    }
+    return best;
+  };
+  if (rs.gutters) {
+    for (const run of gutterRuns(lines)) {
+      const P = run.planes[0];
+      const key = `${P.id}:gutter`;
+      const mat = ctx.mat(key, 'trim-white');
+      const gb = new GeoBuilder();
+      buildGutter(gb, run, mat, key);
+      buildDownspouts(gb, run, mat, key, grade, landing);
+      const mesh = gb.mesh();
+      if (mesh) ctx.add(mesh, { layer: TRIM_LAYER, ref: refOf(P), levelId: P.levelId });
+    }
+  }
+}
