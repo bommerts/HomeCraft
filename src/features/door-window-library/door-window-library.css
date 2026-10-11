@@ -1,0 +1,71 @@
+/* Doors & Windows library panel and opening properties. */
+
+.dwl-panel .lib-grid {
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+}
+
+.dwl-item {
+  background: var(--panel, #fff);
+  cursor: pointer;
+  color: var(--text, #2a2925);
+  font: inherit;
+  font-size: 11px;
+}
+
+.dwl-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 4px;
+  background: var(--panel-2, #fbfaf7);
+}
+
+.dwl-thumb svg {
+  display: block;
+  width: 52px;
+  height: 52px;
+}
+
+.dwl-note {
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted, #6f6c63);
+  background: var(--panel-2, #fbfaf7);
+  border: 1px solid var(--line-2, #ebe8e0);
+}
+
+.dwl-note.active {
+  color: var(--text, #2a2925);
+  background: var(--accent-soft, #e3eefc);
+  border-color: var(--accent-line, #b9d3f6);
+}
+
+.dwl-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 6px 6px;
+  border: 1px solid var(--line-2, #ebe8e0);
+  border-radius: 6px;
+  background: var(--panel-2, #fbfaf7);
+}
+
+.dwl-preview svg {
+  display: block;
+  max-width: 100%;
+}
+
+.dwl-preview-cap {
+  font-size: 11px;
+  color: var(--muted, #6f6c63);
+  font-variant-numeric: tabular-nums;
+}
+
+.dwl-row {
+  grid-column: 1 / -1;
+}
