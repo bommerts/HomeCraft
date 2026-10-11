@@ -626,8 +626,22 @@ export class PlanStore {
 
   // ---------------------------------------------------------------- normalize
 
-  /** Keep the plan consistent after an edit. */
+  /**
+   * Keep the plan consistent after an edit. Normalizers run in feature load
+   * order, so one that changes walls (e.g. wall types setting thicknesses)
+   * can run after ones that follow the walls (foundation, roof, room tags).
+   * When the normalizers changed any wall, the pass runs again (at most
+   * three passes) so the plan is settled within this edit, not the next one.
+   */
   private normalize(): void {
+    for (let pass = 0; pass < 3; pass++) {
+      const before = wallSignature(this.data);
+      this.normalizePass();
+      if (wallSignature(this.data) === before) break;
+    }
+  }
+
+  private normalizePass(): void {
     const d = this.data;
     restackLevels(d.levels);
     const levelIds = new Set(d.levels.map((l) => l.id));
@@ -652,6 +666,13 @@ export class PlanStore {
     for (const fn of normalizers) runHook('normalizer', fn, d);
     this.derivedCache.clear();
   }
+}
+
+/** The wall geometry that rooms, outlines and wall-following features derive from. */
+function wallSignature(d: PlanData): string {
+  let s = '';
+  for (const w of d.walls) s += `${w.id}|${w.levelId}|${w.kind ?? ''}|${w.a.x},${w.a.y}|${w.b.x},${w.b.y}|${w.thickness}|${w.height};`;
+  return s;
 }
 
 /** Remove walls that exactly coincide with an earlier wall on the same level; their openings move over. */
