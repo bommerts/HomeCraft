@@ -10,6 +10,7 @@ import { facingWallIds, type FacingWall } from './facing';
 import { DEFAULT_RENDER, cycleTechnique, nowInZone, renderOf, sanitizePartial, sanitizeRender, techniqueDefaultsOf, techniqueInfo, TECHNIQUES } from './settings';
 import { shadowPolygons, signedArea, simplifyClosed, traceOutlines } from './shadows';
 import { isBenignProgramLog } from './quiet';
+import { isMirrorMaterial, mirrorPlanes } from './reflections';
 import { nearSide, sliceLabel, slicePlane, slicesOf } from './slider';
 import { anglesOf, genericSunAngles, genericSunVector } from './sun';
 import { ViewStates } from './viewstate';
@@ -302,6 +303,33 @@ describe('alternate rendering technique', () => {
     vs.patchCamera('c2', { technique: techniqueDefaultsOf(t.app.store.data).cameraAlt });
     expect(vs.cameraSettings('c2').technique).toBe('pbr');
     expect(vs.cameraSettings('c1').technique).toBe('standard');
+  });
+});
+
+describe('reflections in mirrors', () => {
+  it('recognises mirror materials', () => {
+    const mirror = new THREE.MeshStandardMaterial({ metalness: 0.85, roughness: 0.03 });
+    mirror.name = 'mirror';
+    expect(isMirrorMaterial(mirror)).toBe(true);
+    expect(isMirrorMaterial(new THREE.MeshStandardMaterial({ metalness: 1, roughness: 0.02 }))).toBe(true);
+    expect(isMirrorMaterial(new THREE.MeshStandardMaterial({ metalness: 0.6, roughness: 0.3 }))).toBe(false);
+    expect(isMirrorMaterial(new THREE.MeshStandardMaterial({ metalness: 1, roughness: 0.02, transparent: true }))).toBe(false);
+  });
+
+  it('finds the two faces of a thin mirror box, not its edges', () => {
+    // A 30" x 40" mirror, 0.1" thick, facing +z at z = 10.
+    const geo = new THREE.BoxGeometry(30, 40, 0.1).toNonIndexed();
+    geo.translate(100, 60, 10);
+    const planes = mirrorPlanes(geo.getAttribute('position').array);
+    expect(planes.length).toBe(2);
+    const front = planes.find((p) => p.normal.z > 0.9)!;
+    expect(front.center.z).toBeCloseTo(10.05, 3);
+    expect(front.center.x).toBeCloseTo(100, 3);
+    expect(front.width).toBeCloseTo(30, 3);
+    expect(front.height).toBeCloseTo(40, 3);
+    // Vertical faces keep "up" in the plane (u horizontal, v vertical).
+    expect(Math.abs(front.v.y)).toBeCloseTo(1, 3);
+    expect(planes.some((p) => p.normal.z < -0.9)).toBe(true);
   });
 });
 

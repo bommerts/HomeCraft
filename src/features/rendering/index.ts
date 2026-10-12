@@ -232,6 +232,16 @@ registerCommand({
   run: () => rc().set({ shadows: !rc().settings.shadows }),
 });
 registerCommand({
+  id: 'rendering.reflections',
+  label: 'Toggle Reflections',
+  menu: '3D/Rendering',
+  order: 80.55,
+  description: 'Turn reflections in mirrors on or off in the active view (perspective views in Standard, Watercolor and Duotone; Physically Based traces its own).',
+  enabled: is3dView,
+  checked: () => live()?.settings.reflections ?? true,
+  run: () => rc().set({ reflections: !rc().settings.reflections }),
+});
+registerCommand({
   id: 'view3d.hideFacingWalls',
   label: 'Hide Camera-Facing Exterior Walls',
   menu: '3D/Rendering',

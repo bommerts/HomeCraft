@@ -125,6 +125,8 @@ export interface RenderSettings {
   // ------------------------------------------------ Camera View Options
   /** Toggle Shadows. */
   shadows: boolean;
+  /** Toggle Reflections (mirrors in Standard, Watercolor and Duotone perspective views). */
+  reflections: boolean;
   /** Toggle Sunlight (off = night: moon and interior lights only). */
   sunlight: boolean;
   /** Hide Camera-Facing Exterior Walls. */
@@ -223,6 +225,7 @@ export const DEFAULT_RENDER: RenderSettings = {
   saturation: 1,
   brightness: 1,
   shadows: true,
+  reflections: true,
   sunlight: true,
   hideFacingWalls: false,
   depthCue: false,

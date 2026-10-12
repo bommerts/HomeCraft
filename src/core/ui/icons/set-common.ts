@@ -296,6 +296,7 @@ export const COMMON_ICONS: Record<string, string> = {
   'rendering.backdrop': r(1.5, 3, 17, 14, C.blueL, C.line, 1) + p('M1.5 15l5-6l4 4l3-3l5 5v2h-17z', C.green, C.line, 0.7) + c(14, 7, 1.8, C.yellow, C.orange, 0.7),
   'rendering.backdrop.rotate': c(10, 10, 7, C.blueL, C.line, 1) + p('M3 10h14M10 3c-3 3.5-3 10.5 0 14M10 3c3 3.5 3 10.5 0 14', 'none', C.line, 0.7) + p('M4 15.5a8 3 0 0 0 12 0', 'none', C.red, 1.3) + arrow(16, 15.5, 'right', C.red, 0.45),
   'rendering.importBackdrop': pictureFrame() + arrow(15.5, 14.5, 'down', C.blue, 0.6),
+  'rendering.reflections': r(4, 2, 12, 16, C.glass, C.line, 1, 1) + p('M6 7l4-3M6 12l8-6M9 15l5-4', 'none', C.paper, 1.2) + p('M2 18.5h16', 'none', C.soft, 0.8),
   'view3d.shadows': p('M1.5 17.5h17', 'none', C.soft, 1) + p('M4 17.5v-6l4-3.5l4 3.5v6z', C.paper, C.line, 0.9) + p('M12 17.5v-6l6 6z', 'rgba(0,0,0,0.35)', 'none', 0) + c(15.5, 4.5, 2.4, C.yellow, C.orange, 0.8),
   'view3d.hideFacingWalls': p('M3 11v7h14v-7', C.paper, C.line, 1).replace('/>', ' stroke-dasharray="1.8 1.2"/>') + p('M1.5 11.5L10 4l8.5 7.5z', C.roof, C.line, 1) + r(5, 12.5, 4, 5.5, C.wood, C.line, 0.6) + r(11, 12.5, 4, 3, C.glass, C.line, 0.6) + p('M2 2l16 16', 'none', C.red, 1.2),
   'sun-angle': c(5.5, 14.5, 2.6, C.yellow, C.orange, 0.9) + p('M5.5 9.6v1.4M5.5 18v1M.8 14.5h1.4M2.2 11.2l1 1M8 17l.9.9', 'none', C.orange, 0.9) + p('M8.5 11.5L16.5 3.5', 'none', C.line, 1.4) + p('M17.6 2.4l-1.2 4.4l-3.2-3.2z', C.line, C.line, 0.6),

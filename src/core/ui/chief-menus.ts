@@ -733,7 +733,7 @@ const THREE_D: MenuSpec[] = [
   ]),
   M('Camera &View Options', [
     I('Toggle &Shadows', 'view3d.shadows'),
-    X('Toggle Reflections'),
+    I('Toggle R&eflections', 'rendering.reflections'),
     I('&Depth Cue…', 'rendering.depthCue'),
     I('Cross Section S&lider…', 'rendering.slider'),
     I('&Hide Camera-Facing Exterior Walls', 'view3d.hideFacingWalls'),

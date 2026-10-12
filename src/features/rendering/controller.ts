@@ -16,6 +16,7 @@ import { isShown } from './meshdata';
 import { PathTracer } from './pathtracer';
 import { PostFX } from './postfx';
 import { quietBenignShaderWarnings } from './quiet';
+import { MirrorReflections } from './reflections';
 import type { RenderSettings, TechniqueId } from './settings';
 import { slicePlane, slicesOf } from './slider';
 import { SunController } from './sun';
@@ -36,6 +37,7 @@ export class RenderingController {
   readonly techniques: TechniqueController;
   readonly postfx: PostFX;
   readonly pt: PathTracer;
+  readonly mirrors: MirrorReflections;
   private prevOverride: Override | null = null;
   private readonly override: Override;
   private inOverride = false;
@@ -75,6 +77,7 @@ export class RenderingController {
     this.techniques = new TechniqueController(app, this.sun, settings);
     this.postfx = new PostFX(v.renderer, v.scene);
     this.pt = new PathTracer(app, this.sun, settings);
+    this.mirrors = new MirrorReflections(app);
     setMaterialLookup((mesh) => this.techniques.originalMaterial(mesh));
     // Hidden walls still cast the sun's shadow (the rooms stay lit as they are).
     v.sun.shadow.camera.layers.enable(1);
@@ -261,6 +264,10 @@ export class RenderingController {
     this.updateHiddenWalls(r);
     this.updateSlices(r);
     this.updateDepthCue(r);
+    // Reflections in Mirrors: perspective views whose technique shows material textures [M p.1203].
+    const persp = !!(v.camera as THREE.PerspectiveCamera).isPerspectiveCamera;
+    const textured = r.technique === 'standard' || r.technique === 'watercolor' || r.technique === 'duotone';
+    this.mirrors.update(r.reflections && textured && persp && !this.pt.active);
   }
 
   /** Is the camera inside a room (Interior Ambient, light shadows)? */
