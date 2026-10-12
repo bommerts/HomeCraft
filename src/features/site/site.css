@@ -1,0 +1,155 @@
+/* Property line legs dialog and the legs list in the properties panel. */
+
+.site-legs .muted {
+  margin: 0 0 10px;
+  line-height: 1.45;
+}
+
+.site-legs-start {
+  display: grid;
+  grid-template-columns: auto 1fr auto 1fr;
+  gap: 6px 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.site-legs-start .fld-label {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.site-legs-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 6px;
+}
+
+.site-legs-table th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 2px 4px 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.site-legs-table td {
+  padding: 3px 4px;
+}
+
+.site-legs-table td:first-child {
+  width: 22px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.site-legs-table td:nth-child(2) {
+  width: 58%;
+}
+
+.site-legs-table .fld-input {
+  width: 100%;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 12px;
+}
+
+.site-legs-table .fld-input.invalid {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--field-bg, transparent));
+}
+
+.site-legs-start .fld-input.invalid {
+  border-color: var(--danger);
+}
+
+.site-legs-del {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.site-legs-tools {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 6px 0 10px;
+}
+
+.site-legs-bottom {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.site-legs-preview {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+
+.site-legs-summary {
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+
+.site-legs-error {
+  color: var(--danger);
+}
+
+.site-legs-list {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.site-legs-list td {
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--line-2);
+  white-space: nowrap;
+}
+
+.site-legs-list td.num {
+  text-align: right;
+}
+
+/* File > Import > Terrain Data. */
+
+.site-import .muted {
+  margin: 0 0 10px;
+}
+
+.site-import-grid {
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr);
+  gap: 6px 10px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.site-import-label {
+  font-size: 12.5px;
+}
+
+.site-import-grid .fld-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.site-import .fld-check {
+  display: flex;
+  margin: 4px 0;
+}
+
+.site-import-preview {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--chrome-border, var(--line));
+  border-radius: 4px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}

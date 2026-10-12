@@ -1,0 +1,472 @@
+/* Chief Architect X18 interface theme (CHIEF-UI §10): light and dark tokens
+   for the chrome (menus, toolbars, dialogs, side windows, status bar) and the
+   global base styles. theme.ts sets <html data-theme="light|dark">; the
+   prefers-color-scheme block covers "Use System" before the script runs.
+
+   The plan canvas and the 3D view use the *View Colors* (Preferences >
+   Colors), not these tokens: in Chief the plan stays white in dark mode.
+
+   Two sets of tokens:
+   - Chief tokens (--chrome, --chrome-raised, --chrome-border, --text,
+     --text-muted, --hover, --pressed, --pressed-border, --accent,
+     --tab-active, --tab-inactive, --menu-bg, --plan-bg, --sel-line,
+     --sel-fill, --handle-fill, --snap ...) for the new Chief UI;
+   - the original tokens (--bg, --panel, --panel-2, --line, --line-2,
+     --muted, --accent-soft, --accent-line, --danger, --success, --shadow)
+     mapped onto them, so every existing feature panel and dialog follows
+     the theme without changes. */
+
+:root {
+  /* Chief chrome, light */
+  --chrome: #f0f0f0;
+  --chrome-raised: #ffffff;
+  --chrome-border: #c8c8c8;
+  --chrome-border-soft: #dcdcdc;
+  --text: #1a1a1a;
+  --text-muted: #6b6b6b;
+  --hover: #e5f1fb;
+  --pressed: #cce4f7;
+  --pressed-border: #3c8cd7;
+  --accent: #0a64ff;
+  --accent-text: #0b57d0;
+  --on-accent: #ffffff;
+  --accent-strong: #0a64ff;
+  --tab-active: #ffffff;
+  --tab-inactive: #e1e1e1;
+  --menu-bg: #f9f9f9;
+  --field-bg: #ffffff;
+  --input-border: #b4b4b4;
+  --zebra: #f7f7f7;
+  --table-head: #ececec;
+  --warn-bg: #fff4e5;
+  --warn-border: #f0d29a;
+  --error-bg: #fdecea;
+  --error-border: #f1c0b8;
+  --overlay-bg: rgba(255, 255, 255, 0.94);
+  --backdrop: rgba(0, 0, 0, 0.28);
+  --scrollbar: #c1c1c1;
+  --scrollbar-hover: #a8a8a8;
+  /* On-view readouts (typed length) and notes (the layer window's "Show All Layers" banner) */
+  --hud-bg: #2a2925;
+  --hud-text: #ffffff;
+  --note-bg: #fff6d1;
+  --note-fg: #5e4a00;
+  --note-border: #e8d48a;
+
+  /* View Colors defaults (Preferences > Colors); the canvases read the user's values from preferences. */
+  --plan-bg: #ffffff;
+  --sel-line: #0a64ff;
+  --sel-fill: rgba(10, 100, 255, 0.12);
+  --handle-fill: #ffffff;
+  --handle-selected-edge: #ff8c00;
+  --handle-secondary: #00b050;
+  --grid-ref: #e6e6e6;
+  --snap: #ff00ff;
+  --reference: #e05050;
+
+  /* Original tokens, mapped onto Chief's */
+  --bg: var(--chrome);
+  --panel: var(--chrome-raised);
+  --panel-2: #f7f7f7;
+  --line: var(--chrome-border);
+  --line-2: var(--chrome-border-soft);
+  --muted: var(--text-muted);
+  --accent-soft: var(--pressed);
+  --accent-line: #9cc6ee;
+  --danger: #c42b1c;
+  --success: #2f8a4f;
+  --shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+
+  --font-ui: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  color: var(--text);
+  color-scheme: light;
+}
+
+/* Dark tokens: Force Dark, and Use System when the OS is dark. */
+:root[data-theme='dark'] {
+  --chrome: #2b2b2b;
+  --chrome-raised: #333333;
+  --chrome-border: #3f3f3f;
+  --chrome-border-soft: #393939;
+  --text: #e6e6e6;
+  --text-muted: #a0a0a0;
+  --hover: #3a4a5a;
+  --pressed: #2f4f6f;
+  --pressed-border: #5aa0e6;
+  --accent: #4c9bff;
+  --accent-text: #8cc0ff;
+  --on-accent: #ffffff;
+  --accent-strong: #2b6fd6;
+  --tab-active: #1e1e1e;
+  --tab-inactive: #2b2b2b;
+  --menu-bg: #2b2b2b;
+  --field-bg: #262626;
+  --input-border: #555555;
+  --zebra: #303030;
+  --table-head: #3a3a3a;
+  --warn-bg: #3d3220;
+  --warn-border: #6b5526;
+  --error-bg: #4a2522;
+  --error-border: #7a3a33;
+  --overlay-bg: rgba(43, 43, 43, 0.94);
+  --backdrop: rgba(0, 0, 0, 0.5);
+  --scrollbar: #555555;
+  --scrollbar-hover: #6a6a6a;
+  --hud-bg: #1b1b1b;
+  --hud-text: #ffffff;
+  --note-bg: #4a4224;
+  --note-fg: #e6e6e6;
+  --note-border: #6b5d2a;
+
+  --panel-2: #2f2f2f;
+  --accent-line: #3f6f9f;
+  --danger: #ff7b6b;
+  --success: #5cc486;
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --chrome: #2b2b2b;
+    --chrome-raised: #333333;
+    --chrome-border: #3f3f3f;
+    --chrome-border-soft: #393939;
+    --text: #e6e6e6;
+    --text-muted: #a0a0a0;
+    --hover: #3a4a5a;
+    --pressed: #2f4f6f;
+    --pressed-border: #5aa0e6;
+    --accent: #4c9bff;
+    --accent-text: #8cc0ff;
+    --accent-strong: #2b6fd6;
+    --tab-active: #1e1e1e;
+    --tab-inactive: #2b2b2b;
+    --menu-bg: #2b2b2b;
+    --field-bg: #262626;
+    --input-border: #555555;
+    --zebra: #303030;
+    --table-head: #3a3a3a;
+    --warn-bg: #3d3220;
+    --warn-border: #6b5526;
+    --error-bg: #4a2522;
+    --error-border: #7a3a33;
+    --overlay-bg: rgba(43, 43, 43, 0.94);
+    --backdrop: rgba(0, 0, 0, 0.5);
+    --scrollbar: #555555;
+    --scrollbar-hover: #6a6a6a;
+    --hud-bg: #1b1b1b;
+    --hud-text: #ffffff;
+    --note-bg: #4a4224;
+    --note-fg: #e6e6e6;
+    --note-border: #6b5d2a;
+    --panel-2: #2f2f2f;
+    --accent-line: #3f6f9f;
+    --danger: #ff7b6b;
+    --success: #5cc486;
+    --shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+    color-scheme: dark;
+  }
+}
+
+/* ---------------------------------------------------------------- global base styles (Chief: flat, dense, native) */
+
+html,
+body {
+  background: var(--chrome);
+  color: var(--text);
+}
+
+button {
+  border-radius: 3px;
+  padding: 4px 8px;
+}
+
+button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+button.active {
+  background: var(--pressed);
+  border-color: var(--pressed-border);
+  color: var(--text);
+  font-weight: 400;
+}
+
+button.primary {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--on-accent);
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  filter: brightness(1.1);
+}
+
+button.primary.active {
+  background: var(--accent-strong);
+  border-color: var(--text);
+  color: var(--on-accent);
+}
+
+input,
+select,
+textarea {
+  font: inherit;
+  color: var(--text);
+}
+
+select,
+input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='color']),
+textarea {
+  background-color: var(--field-bg);
+  border-color: var(--input-border);
+}
+
+input[type='checkbox'],
+input[type='radio'],
+input[type='range'] {
+  accent-color: var(--accent);
+}
+
+.fld-input,
+input.fld-color,
+.level-select {
+  background: var(--field-bg);
+  border-color: var(--input-border);
+  border-radius: 2px;
+  color: var(--text);
+}
+
+/* The colour field row also carries .fld-color: only the swatch input is a 48 px box. */
+div.fld.fld-color {
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.fld-input:focus {
+  outline: 1px solid var(--accent);
+  border-color: var(--accent);
+}
+
+.fld-input.invalid {
+  background: var(--error-bg);
+}
+
+.menu-top.open {
+  color: var(--text);
+}
+
+.toast {
+  background: #2b2b2b;
+  color: #ffffff;
+  border-radius: 3px;
+}
+
+:root[data-theme='dark'] .toast {
+  background: #454545;
+}
+
+.modal-backdrop {
+  background: var(--backdrop);
+}
+
+kbd {
+  background: var(--chrome);
+  border-color: var(--chrome-border);
+  color: var(--text);
+}
+
+/* Native-looking scrollbars that follow the theme. */
+* {
+  scrollbar-color: var(--scrollbar) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border: 3px solid transparent;
+  border-radius: 6px;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-hover);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* The plan canvas sits on the plan background colour while it loads. */
+#plan-pane {
+  background: var(--plan-bg);
+}
+
+/* ---------------------------------------------------------------- theme overrides for hard-coded colours in feature styles
+   (features keep their CSS; these rules only swap colours so every panel and
+   dialog stays readable in both themes) */
+
+:root .anno-inline-text {
+  background: var(--overlay-bg);
+  color: var(--text);
+}
+
+:root .anno-inline-value {
+  background: var(--field-bg);
+  color: var(--accent-text);
+}
+
+:root .cadx-layer-list,
+:root .rnd-select,
+:root .rnd-color,
+:root .rnd-panel input[type='date'],
+:root .rnd-panel input[type='time'],
+:root .rnd-dialog input[type='date'],
+:root .rnd-dialog input[type='time'],
+:root .est-cell:hover,
+:root .est-cell:focus {
+  background: var(--field-bg);
+}
+
+:root .cam-bar,
+:root .rnd-toolbar {
+  background: var(--overlay-bg);
+}
+
+:root .rnd-panel {
+  background: var(--chrome-raised);
+}
+
+:root .cam-now,
+:root .cam-path.active {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+:root .cam-thumb {
+  background: linear-gradient(var(--zebra), var(--table-head));
+}
+
+:root .est-warn,
+:root .est-cell.invalid,
+:root .lic-error,
+:root .site-legs-table .fld-input.invalid {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}
+
+:root .ifc-warnings {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+:root .est-row:hover td {
+  background: var(--hover);
+}
+
+:root .est-cat td,
+:root .sch-table th,
+:root .sch-table tfoot td {
+  background: var(--table-head);
+}
+
+:root .sch-table tr:nth-child(even) td {
+  background: var(--zebra);
+}
+
+:root .est-cell.src-plan,
+:root .p-src.src-plan,
+:root .wt-item-tag,
+:root .wt-btn.on,
+:root button.active.wt-btn {
+  color: var(--accent-text);
+}
+
+:root .wt-layers tr.main td {
+  background: var(--pressed);
+}
+
+:root .tpl-thumb {
+  background: var(--panel-2);
+}
+
+:root .tpl-card.selected .tpl-thumb {
+  background: var(--pressed);
+}
+
+:root .tpl-badge {
+  background: var(--table-head);
+}
+
+:root .lay-scroll,
+:root .lay-empty {
+  background: var(--chrome);
+}
+
+:root[data-theme='dark'] .lay-scroll,
+:root[data-theme='dark'] .lay-empty {
+  background: #1f1f1f;
+}
+
+/* Paper and previews keep a white page with dark ink in both themes. */
+:root .lay-page,
+:root .lay-sheet-thumb,
+:root .wt-preview,
+:root .plant-row img {
+  color: #1a1a1a;
+}
+
+:root[data-theme='dark'] .cadx-warn {
+  color: #f0b45a;
+}
+
+:root[data-theme='dark'] .tpl-badge.metric {
+  background: #24412f;
+  color: #8fd3a8;
+}
+
+:root[data-theme='dark'] .rnd-sun-btn.night {
+  color: #9db0e0;
+}
+
+:root[data-theme='dark'] table.cab-schedule th,
+:root[data-theme='dark'] table.cab-schedule td,
+:root[data-theme='dark'] table.cab-schedule tr.total td {
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+:root[data-theme='dark'] .mat-swatch,
+:root[data-theme='dark'] .mat-mini,
+:root[data-theme='dark'] .mat-tile img,
+:root[data-theme='dark'] .mat-plan-row img,
+:root[data-theme='dark'] .mat-edit-preview,
+:root[data-theme='dark'] .mat-active-swatch,
+:root[data-theme='dark'] .cadx-swatch,
+:root[data-theme='dark'] .elec-swatch {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+:root[data-theme='dark'] .wt-pv-label {
+  fill: #6b6b6b;
+}
+
+/* White text on an accent background: the stronger accent keeps it readable in both themes. */
+:root .tpl-badge.default,
+:root .mat-btn.on,
+:root .rnd-btn.rnd-trace.on {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}

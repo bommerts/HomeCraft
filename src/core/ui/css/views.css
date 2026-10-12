@@ -1,0 +1,329 @@
+/* Agent C: the main area (side window docks around the view windows), the
+   view tab bar and tiled view windows. Colours come from the §10 tokens
+   (with light fallbacks until the theme tokens land). */
+
+#main {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  min-height: 0;
+  min-width: 0;
+  background: var(--chrome, #f0f0f0);
+}
+
+#views {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* ---------------------------------------------------------------- tab bar */
+
+#view-tabs {
+  display: flex;
+  align-items: flex-end;
+  height: 25px;
+  flex: none;
+  padding: 0 2px 0 4px;
+  background: var(--chrome, #f0f0f0);
+  border-bottom: 1px solid var(--chrome-border, #c8c8c8);
+  user-select: none;
+  font-size: 12px;
+}
+
+#view-tabs.vt-hidden-tiled {
+  display: none;
+}
+
+.vt-scroll {
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.vt-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.vt-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  max-width: 280px;
+  height: 22px;
+  padding: 0 4px 0 7px;
+  margin-bottom: -1px;
+  background: var(--tab-inactive, #e1e1e1);
+  border: 1px solid var(--chrome-border, #c8c8c8);
+  color: var(--text, #1a1a1a);
+  cursor: default;
+  white-space: nowrap;
+}
+
+.vt-tab:hover:not(.active) {
+  background: var(--hover, #e5f1fb);
+}
+
+.vt-tab.active {
+  height: 24px;
+  background: var(--tab-active, #fff);
+  border-bottom-color: var(--tab-active, #fff);
+  z-index: 1;
+}
+
+.vt-tab.active::before {
+  /* The active tab carries an accent line along its top edge. */
+  content: '';
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  top: -1px;
+  height: 2px;
+  background: var(--accent, #0a64ff);
+}
+
+.vt-tab.dragging {
+  opacity: 0.5;
+}
+
+.vt-tab.drop-before {
+  box-shadow: inset 2px 0 0 var(--accent, #0a64ff);
+}
+
+.vt-tab.drop-after {
+  box-shadow: inset -2px 0 0 var(--accent, #0a64ff);
+}
+
+.vt-icon {
+  display: inline-flex;
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.vt-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.vt-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vt-close,
+.vt-head-btn {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  line-height: 13px;
+  font-size: 14px;
+  color: var(--text-muted, #6b6b6b);
+  background: transparent;
+}
+
+.vt-head-btn {
+  font-size: 12px;
+}
+
+.vt-close:hover,
+.vt-head-btn:hover {
+  background: var(--pressed, #cce4f7) !important;
+  border-color: #3c8cd7;
+  color: var(--text, #1a1a1a);
+}
+
+.vt-arrow,
+.vt-list {
+  flex: none;
+  align-self: center;
+  width: 18px;
+  height: 20px;
+  padding: 0;
+  border-radius: 2px;
+  font-size: 11px;
+  color: var(--text-muted, #6b6b6b);
+}
+
+.vt-list svg {
+  width: 12px;
+  height: 12px;
+  margin: auto;
+}
+
+/* ---------------------------------------------------------------- views */
+
+#workspace {
+  position: relative;
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+  background: var(--chrome, #f0f0f0);
+}
+
+#workspace.vt-tiled {
+  gap: 3px;
+  padding: 3px;
+}
+
+.vt-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  grid-area: 1 / 1;
+  background: var(--plan-bg, #fff);
+}
+
+#workspace.vt-tiled .vt-tile {
+  border: 1px solid var(--chrome-border, #c8c8c8);
+}
+
+#workspace.vt-tiled .vt-tile.vt-active {
+  border-color: var(--accent, #0a64ff);
+}
+
+.vt-tile-head {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  flex: none;
+  padding: 0 3px 0 6px;
+  font-size: 12px;
+  background: var(--tab-inactive, #e1e1e1);
+  color: var(--text-muted, #6b6b6b);
+  border-bottom: 1px solid var(--chrome-border, #c8c8c8);
+  user-select: none;
+}
+
+#workspace.vt-tiled .vt-tile-head {
+  display: flex;
+}
+
+.vt-tile.vt-active .vt-tile-head {
+  background: var(--tab-active, #fff);
+  color: var(--text, #1a1a1a);
+  box-shadow: inset 0 2px 0 var(--accent, #0a64ff);
+}
+
+.vt-head-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vt-tile-body {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.vt-tile-body > #plan-pane,
+.vt-tile-body > #view-pane {
+  position: absolute;
+  inset: 0;
+}
+
+.vt-tile-body.vt-workspace {
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.vt-tile-body.vt-workspace > * {
+  flex: 1;
+  min-height: 0;
+}
+
+#plan-pane,
+#view-pane {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#view-pane.vt-parked {
+  display: none;
+}
+
+/* A 3D tab without the live renderer shows its last picture. */
+.vt-snap {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.vt-tile-body.vt-snapshot {
+  background: #dfe5ec;
+  cursor: pointer;
+}
+
+/* Walk-through in a tab: the plan rides along as a mini-map in the corner. */
+.vt-tile.vt-minimap {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  width: 300px;
+  height: 220px;
+  z-index: 3;
+  border: 1px solid var(--chrome-border, #c8c8c8);
+  pointer-events: none;
+}
+
+.vt-tile.vt-minimap::after {
+  content: 'Floor Plan';
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 1px 6px;
+  font-size: 11px;
+  color: var(--text-muted, #555);
+  background: var(--chrome, #f0f0f0);
+  border-right: 1px solid var(--chrome-border, #c8c8c8);
+  border-bottom: 1px solid var(--chrome-border, #c8c8c8);
+}
+
+.vt-select-window {
+  width: 100%;
+  font: inherit;
+}
+
+/* The open-view list of the Window menu: unused slots stay out of sight. */
+.menu-item:disabled:has(.menu-label:empty) {
+  display: none;
+}
+
+/* A camera view's bar and the rendering toolbar both sit top-left in the 3D
+   view: stack them instead of overlapping. */
+#view-pane:has(> .cam-bar:not([hidden])) .rnd-toolbar {
+  top: 54px;
+}
+
+/* Our invented layout buttons row (Plan / Split / 3D / Layout / Walk) is
+   replaced by the view tabs and Window > Tile. */
+#toolbar .tb-views {
+  display: none !important;
+}

@@ -1,0 +1,500 @@
+/* Cameras feature: the 3D view's overlay bar, recording indicator and the Cameras panel. */
+
+.cam-bar {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 20px);
+  padding: 3px 4px 3px 10px;
+  /* Flat, square, chrome-coloured (CHIEF-UI §10.1). */
+  background: var(--chrome, #f0f0f0);
+  border: 1px solid var(--chrome-border, #c8c8c8);
+  border-radius: 0;
+  box-shadow: none;
+  font-size: 12px;
+  color: var(--text, #2a2925);
+}
+
+.cam-bar[hidden] {
+  display: none;
+}
+
+.cam-bar-kind {
+  color: var(--muted, #6f6c63);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cam-bar-title {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.cam-bar-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted, #6f6c63);
+}
+
+.cam-bar button {
+  padding: 3px 9px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.cam-bar .cam-bar-exit {
+  background: var(--hud-bg, #2a2925);
+  border-color: var(--hud-bg, #2a2925);
+  color: var(--hud-text, #fff);
+}
+
+.cam-bar .cam-bar-exit:hover {
+  background: var(--accent, #0a64ff);
+  border-color: var(--accent, #0a64ff);
+}
+
+.cam-bar-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cam-play {
+  top: auto;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.cam-rec {
+  position: absolute;
+  top: 10px;
+  /* Clear of the side panel's collapse button. */
+  right: 40px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 10px;
+  background: var(--hud-bg, rgba(24, 24, 27, 0.86));
+  color: var(--hud-text, #fff);
+  border-radius: 0;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+.cam-rec-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ef4444;
+  animation: cam-rec-blink 1s ease-in-out infinite;
+}
+
+/* Pause Recording: a steady amber light. */
+.cam-rec.paused .cam-rec-dot {
+  background: #f59e0b;
+  animation: none;
+}
+
+.cam-rec-time {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  opacity: 0.9;
+}
+
+.cam-rec button {
+  padding: 2px 9px;
+  font-size: 12px;
+  background: var(--chrome-raised, #fff);
+  color: var(--text, #18181b);
+  border-color: var(--chrome-border, #fff);
+}
+
+@keyframes cam-rec-blink {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+/* ---------------------------------------------------------------- panel */
+
+.cam-row,
+.cam-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.cam-chips button,
+.cam-row button,
+.cam-actions button,
+.cam-now button {
+  font-size: 12px;
+  padding: 4px 9px;
+  border-color: var(--line, #dedbd2);
+  background: var(--panel, #fff);
+}
+
+.cam-chips button:hover:not(:disabled),
+.cam-row button:hover:not(:disabled),
+.cam-actions button:hover:not(:disabled),
+.cam-now button:hover:not(:disabled) {
+  background: var(--hover, #f0eee8);
+}
+
+.cam-chips button.primary,
+.cam-row button.primary,
+.cam-actions button.primary {
+  background: var(--accent, #2f7de1);
+  border-color: var(--accent, #2f7de1);
+  color: #fff;
+}
+
+.cam-chips button.primary:hover:not(:disabled),
+.cam-row button.primary:hover:not(:disabled),
+.cam-actions button.primary:hover:not(:disabled) {
+  background: #2569c2;
+}
+
+.cam-chips-label {
+  align-self: center;
+  font-size: 11px;
+  color: var(--muted, #6f6c63);
+  margin-right: 2px;
+}
+
+.cam-now {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 0 2px;
+  padding: 6px 8px;
+  background: var(--warn-bg, #fdf0ea);
+  border: 1px solid var(--warn-border, #f3c7b5);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.cam-now button {
+  font-size: 12px;
+  padding: 2px 8px;
+}
+
+.cam-card {
+  display: grid;
+  grid-template-columns: 112px 1fr;
+  gap: 8px;
+  padding: 6px;
+  margin: 0 0 6px;
+  border: 1px solid var(--line-2, #ebe8e0);
+  border-radius: 7px;
+  background: var(--panel, #fff);
+}
+
+.cam-card.active {
+  border-color: #e0552f;
+  box-shadow: 0 0 0 1px #e0552f inset;
+}
+
+.cam-thumb {
+  position: relative;
+  width: 112px;
+  height: 70px;
+  padding: 0;
+  border: 1px solid var(--line, #dedbd2);
+  border-radius: 5px;
+  overflow: hidden;
+  background: linear-gradient(#e9f1f8, #dfe7ee);
+  cursor: pointer;
+}
+
+.cam-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.cam-thumb-wait {
+  color: var(--muted, #6f6c63);
+}
+
+.cam-badge {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 0 4px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #fff;
+  background: rgba(20, 24, 30, 0.6);
+  border-radius: 3px;
+}
+
+.cam-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cam-name {
+  font-weight: 600;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: default;
+}
+
+.cam-meta {
+  font-size: 11px;
+  color: var(--muted, #6f6c63);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cam-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.cam-actions button {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+
+.cam-path {
+  padding: 6px 8px;
+  margin: 0 0 6px;
+  border: 1px solid var(--line-2, #ebe8e0);
+  border-left: 3px solid #7c3aed;
+  border-radius: 7px;
+}
+
+.cam-path.active {
+  border-left-color: #e0552f;
+  background: var(--accent-soft, #fdf5f1);
+}
+
+/* ---------------------------------------------------------------- Walkthrough Path Specification › Key Frames */
+
+.cam-keys {
+  display: grid;
+  grid-template-columns: minmax(150px, 38%) minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.cam-keys-list {
+  max-height: 228px;
+  overflow-y: auto;
+  border: 1px solid var(--cd-field-border, var(--input-border, #a9a9a9));
+  background: var(--cd-raised, var(--field-bg, #fff));
+  font-size: 12px;
+  outline: none;
+}
+
+.cam-keys-list:focus-visible {
+  border-color: var(--cd-accent, var(--accent, #0a64ff));
+}
+
+.cam-keys-row {
+  display: grid;
+  grid-template-columns: 22px 1fr auto;
+  gap: 6px;
+  padding: 2px 6px;
+  color: var(--cd-text, var(--text, #1a1a1a));
+  cursor: default;
+  user-select: none;
+}
+
+.cam-keys-row:hover {
+  background: var(--cd-hover, var(--hover, #e5f1fb));
+}
+
+.cam-keys-row.key .cam-keys-what {
+  font-weight: 600;
+}
+
+.cam-keys-row.selected {
+  background: var(--cd-sel, var(--accent, #0a64ff));
+  color: var(--on-accent, #fff);
+}
+
+.cam-keys-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cam-keys-time {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.cam-keys-form {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cam-keys-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--cd-muted, var(--text-muted, #6b6b6b));
+}
+
+/* ---------------------------------------------------------------- Walkthrough Preview side window */
+
+.cam-wp {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 10px;
+  font-size: 12px;
+  color: var(--text, #1a1a1a);
+}
+
+.cam-wp-empty {
+  margin: 4px 0;
+  color: var(--text-muted, #6b6b6b);
+}
+
+.cam-wp-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.cam-wp-label {
+  flex: 1 0 100%;
+  font-weight: 600;
+}
+
+.cam-wp-select {
+  flex: 1 1 120px;
+  min-width: 0;
+  height: 22px;
+  font: inherit;
+  color: var(--text, #1a1a1a);
+  background: var(--field-bg, #fff);
+  border: 1px solid var(--input-border, #b4b4b4);
+  border-radius: 0;
+}
+
+.cam-wp-canvas {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  background: var(--plan-bg, #fff);
+  border: 1px solid var(--chrome-border, #c8c8c8);
+}
+
+.cam-wp-track {
+  position: relative;
+  padding-bottom: 8px;
+}
+
+.cam-wp-slider {
+  display: block;
+  width: 100%;
+  margin: 0;
+  accent-color: var(--handle-secondary, #00b050);
+}
+
+.cam-wp-marks {
+  position: absolute;
+  left: 7px;
+  right: 7px;
+  bottom: 0;
+  height: 8px;
+  pointer-events: none;
+}
+
+.cam-wp-mark {
+  position: absolute;
+  top: 1px;
+  width: 6px;
+  height: 6px;
+  margin-left: -3px;
+  background: var(--text-muted, #6b6b6b);
+  transform: rotate(45deg);
+}
+
+.cam-wp-mark.key {
+  background: var(--accent, #0a64ff);
+}
+
+.cam-wp-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted, #6b6b6b);
+}
+
+.cam-wp-btn,
+.cam-wp-text {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  font: inherit;
+  color: var(--text, #1a1a1a);
+  background: var(--chrome-raised, #fff);
+  border: 1px solid var(--chrome-border, #c8c8c8);
+  border-radius: 0;
+}
+
+.cam-wp-btn {
+  width: 26px;
+  padding: 0;
+}
+
+.cam-wp-btn:hover:not(:disabled),
+.cam-wp-text:hover:not(:disabled) {
+  background: var(--hover, #e5f1fb);
+  border-color: var(--pressed-border, #3c8cd7);
+}
+
+.cam-wp-btn:disabled {
+  opacity: 0.45;
+}
+
+.cam-wp-sep {
+  width: 6px;
+}
+
+.cam-wp-heading {
+  margin: 4px 0 2px;
+  font-weight: 600;
+}
+
+.cam-wp-keys .cam-keys {
+  grid-template-columns: 1fr;
+}
+
+.cam-wp-keys .cam-keys-list {
+  max-height: 140px;
+}

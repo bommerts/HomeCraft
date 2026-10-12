@@ -1,0 +1,215 @@
+/* CAD exchange dialogs and the CAD drawing properties. */
+
+.cadx-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cadx-summary {
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: var(--panel-2);
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.cadx-note {
+  margin: 2px 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.cadx-muted {
+  color: var(--muted);
+}
+
+.cadx-warn {
+  padding: 5px 8px;
+  border: 1px solid var(--warn-border);
+  border-radius: 5px;
+  background: var(--warn-bg);
+  color: var(--text);
+}
+
+.cadx-ok {
+  color: var(--success);
+}
+
+.cadx-layers-box {
+  border-top: 1px solid var(--line-2);
+  padding-top: 8px;
+}
+
+.cadx-layers-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.cadx-layers-title {
+  font-weight: 600;
+  flex: 1;
+}
+
+.cadx-link {
+  border: none;
+  background: none;
+  color: var(--accent);
+  padding: 2px 4px;
+  cursor: pointer;
+  font: inherit;
+}
+
+.cadx-link:hover {
+  text-decoration: underline;
+  background: none;
+}
+
+.cadx-layer-list {
+  max-height: 210px;
+  overflow: auto;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  padding: 2px 0;
+  background: var(--field-bg);
+}
+
+.prop-body .cadx-layer-list {
+  max-height: 260px;
+}
+
+.cadx-layer-row {
+  display: grid;
+  grid-template-columns: auto auto 1fr auto;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.cadx-layer-row:hover {
+  background: var(--hover);
+}
+
+.cadx-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  /* Visible on light and dark lists, also for black (ACI 7) and white layers. */
+  border: 1px solid var(--muted);
+}
+
+.cadx-layer-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cadx-layer-count {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Import Drawing: layer table (import, layer, entities, plan layer, Convert To). */
+.cadx-import-list {
+  max-height: 260px;
+}
+
+.cadx-import-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) 58px minmax(0, 150px) 132px;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 8px;
+  font-size: 12px;
+  min-height: 24px;
+}
+
+.cadx-import-row:hover {
+  background: var(--hover);
+}
+
+.cadx-import-head {
+  position: sticky;
+  top: -2px;
+  z-index: 1;
+  min-height: 20px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cadx-import-head:hover {
+  background: var(--panel-2);
+}
+
+.cadx-import-row .cadx-layer-count {
+  text-align: right;
+}
+
+.cadx-import-row label.cadx-layer-name {
+  cursor: pointer;
+}
+
+.cadx-off .cadx-layer-name,
+.cadx-off .cadx-layer-count,
+.cadx-off .cadx-map-target {
+  color: var(--muted);
+}
+
+.cadx-map-select {
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+  padding: 1px 4px;
+  height: 22px;
+}
+
+.cadx-map-target {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cadx-new {
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.cadx-layer-target {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.cadx-layer-target::before {
+  content: '→ ';
+}
+
+/* Layer Mapping dialog of a placed drawing. */
+.cadx-map-list {
+  max-height: 300px;
+  margin-top: 6px;
+}
+
+.cadx-map-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 220px);
+  align-items: center;
+  gap: 10px;
+  padding: 2px 8px;
+  font-size: 12px;
+  min-height: 24px;
+}
+
+.cadx-map-row:hover {
+  background: var(--hover);
+}

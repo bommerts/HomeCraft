@@ -10,15 +10,37 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "start": "npm run build && electron .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
-    "three": "^0.170.0"
+    "three": "0.183.2",
+    "three-gpu-pathtracer": "0.0.24",
+    "three-mesh-bvh": "0.9.14"
+  },
+  "build": {
+    "appId": "org.open3dhousedesigner.app",
+    "productName": "Open 3D House Designer",
+    "files": [
+      "dist/**",
+      "electron/**",
+      "package.json"
+    ],
+    "fileAssociations": [
+      {
+        "ext": "house",
+        "name": "Open 3D House Designer Plan",
+        "description": "Open 3D House Designer plan",
+        "mimeType": "application/x-open3dhousedesigner-plan",
+        "role": "Editor"
+      }
+    ]
   },
   "devDependencies": {
-    "@types/three": "^0.170.0",
+    "@types/three": "0.183.1",
     "electron": "^33.2.0",
     "typescript": "^5.6.3",
-    "vite": "^5.4.11"
+    "vite": "^5.4.11",
+    "vitest": "3.2.7"
   }
 }

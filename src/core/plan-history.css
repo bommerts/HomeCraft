@@ -1,0 +1,73 @@
+/* Action History side window (core/plan-history.ts). Uses the chrome tokens from core/ui/theme.css. */
+.ah-window {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  font-size: 12px;
+  color: var(--text);
+}
+.ah-bar {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-bottom: 1px solid var(--chrome-border);
+}
+.ah-bar button {
+  font: inherit;
+  padding: 2px 10px;
+  color: var(--text);
+  background: var(--chrome-raised);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.ah-bar button:hover:not(:disabled) {
+  background: var(--hover);
+}
+.ah-bar button:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+.ah-list {
+  list-style: none;
+  margin: 0;
+  padding: 2px 0;
+  overflow: auto;
+  flex: 1;
+  outline: none;
+}
+.ah-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ah-item:hover {
+  background: var(--hover);
+}
+.ah-item.current {
+  background: var(--accent);
+  color: #fff;
+}
+.ah-item.current .ah-time {
+  color: inherit;
+}
+.ah-item.undone {
+  color: var(--text-muted);
+  font-style: italic;
+}
+.ah-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ah-time {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ah-note {
+  margin: 8px;
+  color: var(--text-muted);
+}

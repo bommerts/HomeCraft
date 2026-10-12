@@ -1,0 +1,549 @@
+# Architecture
+
+Open 3D House Designer is a TypeScript + three.js app (Vite for the browser
+build, Electron for the desktop shell). This document is the contract that
+every feature module follows.
+
+## Units and coordinates
+
+- All lengths are **inches** (stored as numbers). Angles in data are radians
+  unless a field says degrees. Display/parse lengths only through
+  `core/units.ts` (`formatLength`, `parseLength`, `formatArea`), which follow
+  the user's unit preference (feet-inches, inches, mm, cm, m).
+- Plan: x runs right, y runs **down** the screen.
+- 3D world: X = plan x, Z = plan y, Y is up. A plan rotation θ (clockwise on
+  screen) is a world rotation of `-θ` about Y.
+- Level elevations are absolute heights of each level's finished floor; the
+  first non-basement level is at 0.
+
+## Layout of the source
+
+```
+src/
+  main.ts              bootstraps: creates the store, editor, 3D view and UI shell,
+                       imports every feature, calls each feature's init(app)
+  core/
+    model.ts           PlanData types, PlanStore (undo/redo, previews), migration,
+                       normalization, derived rooms/outlines per level, edit helpers
+    registry.ts        every extension point (see below)
+    drawing.ts         the 2D display list (DrawingBuilder, Prim types)
+    app.ts             the App interface handed to feature callbacks
+    geometry.ts        2D vector math, wall joins, room detection, polygons
+    units.ts           length/area formatting and parsing
+    prefs.ts           user preferences (localStorage)
+    files.ts           desktop bridge + browser fallbacks for save/open
+    render2d.ts        draws a display list to a canvas; hit-testing
+    editor2d.ts        PlanEditor: viewport, tools, selection, handles, snapping
+    view3d.ts          View3D: scene, orbit/walk cameras, builder pipeline, picking
+    build3d.ts         Build3DContext implementation and 3D helpers (world UVs...)
+    materials.ts       material + texture-generator resolution and a starter library
+    catalog.ts         library objects: entity type, place tool, Library panel, ModelKit
+    commands.ts        core File/Edit/View/Help commands, Preferences and Default Settings
+    edit-tools*.ts     the Edit Toolbar / contextual-menu registry and Chief's built-in edit tools
+    ui/                the Chief Architect X18 interface (docs/CHIEF-UI.md):
+      shell.ts           Ui object + key router; builds menus, toolbars, side windows
+      chief-menus.ts     the 12 Chief menus as data; menu-model.ts resolves them
+                         (labels, access keys, hotkeys, icons, states) for menus.ts
+                         (HTML menu bar) and native-menu.ts (Electron menu bar)
+      hotkeys.ts         Chief keymap by id; chief-hotkeys.ts applies it (Space,
+                         Tab, hold keys; pref hotkeyPreset 'classic' keeps old keys)
+      chief-toolbars.ts  toolbar rows per view type and configuration (data);
+                         toolbar.ts renders them, toolpalette.ts is the Child Tool
+                         Palette, toolsearch.ts Tool Search, icons/ the icon set
+      edittoolbar.ts, contextmenu.ts, statusbar.ts, popmenu.ts
+      views.ts           view tabs, tiling (views-model.ts, views-3d.ts)
+      sidewindows.ts     docked side windows (sidewindows-model.ts); library-browser.ts,
+                         project-browser.ts, layers-window.ts, panels.ts (Object Properties)
+      spec-dialog.ts     Specification dialogs (spec-panels.ts, spec-merge.ts,
+                         spec-preview.ts); defaults-dialog.ts, prefs-dialog.ts,
+                         paneled.ts, dialog.ts, fields.ts
+      theme.ts/.css      light and dark interface tokens, Appearance/Colors/Edit preferences
+  features/
+    index.ts           imports the core-owned features, then ./all-features
+    all-features.ts    imports ./*/index.ts automatically (import.meta.glob)
+    <feature>/index.ts one folder per feature; registers everything it adds
+    walls/ openings/ rooms/ levels/   core-owned features (see README)
+```
+
+**Load order and overriding.** Core modules register first (including the
+core File/Edit/View/Help commands in core/commands.ts), then the core-owned
+features (walls, openings, rooms, levels), then every other feature folder in
+alphabetical order. A later registration with the same id replaces an earlier
+one, so a feature overrides a core default simply by registering the same id
+(a `ceilings` 3D builder, a `file.new` command, the `door` tool...), at
+module load or in `init()`.
+
+## Rules for feature modules
+
+1. **Stay in your folder.** A feature is `src/features/<name>/` with an
+   `index.ts` that performs its registrations at module load. Put CSS in the
+   folder and import it from `index.ts`. Do not edit `src/core/*`, `main.ts`,
+   `index.html` or another feature's folder unless it is unavoidable; if it is,
+   keep the change small and additive.
+2. **Extend data with module augmentation**, never by editing `model.ts`:
+   ```ts
+   declare module '../../core/model' {
+     interface PlanData { stairs?: Stair[] }
+     interface Wall { typeId?: string }
+     interface PlanSettings { roofPitch?: number }
+   }
+   ```
+   Added fields must be optional. Fill defaults in `registerMigration` (runs on
+   load) and keep data consistent in `registerNormalizer` (runs after every
+   edit, e.g. to drop items whose wall was deleted). Unknown keys survive
+   save/load and undo automatically.
+3. **Every edit goes through the store**: `store.commit(d => ...)` for one
+   undoable step; `beginPreview / preview / endPreview` for drags. Never keep
+   references to plan objects across commits (undo replaces them); look them
+   up by id. `beginTransaction / commitTransaction / rollbackTransaction`
+   group any number of commits into one undo step (or none, on rollback);
+   the Specification and defaults dialogs run their fields inside one, so
+   setters keep calling `store.commit` as usual. `commit(edit, label?)`,
+   `endPreview(label?)` and `commitTransaction(label?)` name the step in the
+   Action History (else `store.withLabel`, then the command being run, while
+   it runs or until the promise it returns settles, then the active tool, the
+   workspace view in front or the selection; Edit Toolbar buttons name their
+   steps); `history()` and
+   `goToHistory(n)` list and jump; `maxUndos` / `undoEnabled` follow
+   Preferences > General.
+4. **Draw the plan only through drawers** (`registerDrawer`), emitting
+   primitives with a `layer` and, for selectable things, a `ref` and `pick`
+   priority. Never paint plan content straight to a canvas: the display list
+   is also used for hit-testing, printing, DXF/SVG/PDF export.
+5. **Build 3D only through builders** (`registerBuilder3D`). Use
+   `ctx.mat(surfaceKey, defaultMaterialId)` for every user-visible surface so
+   the material painter works; surface keys are `"<entityId>:<slot>"` (e.g.
+   `w12:left`, `w12:right`, `r3:floor`, `o7:body`). Pass a `MeshMeta` with a
+   layer and the entity `ref` so 3D clicks select it. Meshes get world-space
+   UVs in inches automatically (1 UV unit = 1 inch), so textures tile at real
+   size.
+6. **Selection and editing** work through `registerEntityType` (exists,
+   remove, translate, rotate, copy/paste, handles, custom drag) and
+   `registerProps` (property panel sections; several features may add
+   sections to the same entity type).
+7. **UI entry points**: tools (`registerTool`, grouped by `registerToolGroup`),
+   menu commands (`registerCommand`, menu paths like `"File/Export"`), side
+   panel tabs (`registerSidePanel`), workspace views (`registerWorkspaceView`),
+   default-settings and preferences sections. Dialogs via `app.ui.dialog`.
+8. **Everything is undoable and saved in the plan** except user preferences
+   (`app.prefs`), and these plan keys, which are saved but kept out of undo:
+   `textures`, `layerSets`, `activeLayerSet`, `layers3d` (change them with
+   `store.mutateWithoutHistory`; undo/redo leave them as they are). Large
+   feature collections (CAD linework, underlays, terrain grids) should do
+   the same with `registerHeavyKey('<key>')`.
+9. **No new runtime dependencies** without a strong reason. Prefer small
+   self-written code (DXF/IFC/PDF writers, solar position...) over packages.
+10. **Failures are contained.** Drawers, builders, props, tools, migrations
+   and normalizers that throw are logged and skipped (one toast); a
+   `store.commit` whose edit throws is rolled back and rethrown. Undo/redo
+   are ignored while a drag preview is open, and commands cancel an open
+   drag first.
+
+## Extension points (core/registry.ts)
+
+| Register | What it adds |
+|---|---|
+| `registerFeature({id, init})` | one-time setup with the running `App` |
+| `registerEntityType` | a selectable kind of thing (move/rotate/delete/copy/handles) |
+| `registerProps` | property-panel sections for an entity type (or `'*'`) |
+| `registerTool`, `registerToolGroup` | plan editing tools and toolbar groups |
+| `registerCommand` | menu items with optional shortcuts |
+| `registerLayer` | drawing layers (2D and 3D visibility, layer sets) |
+| `registerDrawer` | 2D display-list output for a level |
+| `registerSnapPoints` | extra snap targets |
+| `registerOverlay` | on-screen plan decorations (not printed), e.g. temporary dimensions; may consume Select-tool clicks |
+| `registerBuilder3D` | 3D geometry, lights, walk-through blockers/surfaces |
+| `registerFloorHoles` | holes cut in a level's floor (stairwells) |
+| `registerPick3D` | handle clicks in the 3D view (material painter...) |
+| `registerWallKind` | wall variants (railing, foundation, divider...) |
+| `registerOpeningStyle` | door/window/opening styles (2D symbol + 3D model) |
+| `registerRoomType` | room types and their defaults |
+| `registerCatalogItem` | library objects (furniture, cabinets, fixtures, electrical, plants...) |
+| `registerMaterial`, `registerTextureGenerator` | materials and procedural textures |
+| `registerEstimator` | materials-list lines for estimating (optional `estimateByLevel`: the same lines tagged with their floor, used for the Materials List's Floor column) |
+| `registerSchedule` | door/window/room/... schedules |
+| `registerDefaultsSection`, `registerPrefsSection` | settings dialogs (optional `path` places a section in the Default Settings tree or a Preferences panel, see core/ui/settings-trees.ts) |
+| `registerSidePanel`, `registerWorkspaceView` | panels and alternative workspaces |
+| `registerMigration`, `registerNormalizer` | data defaults and consistency |
+| `registerHeavyKey` | keep a large plan collection out of undo snapshots |
+| `registerEditTool`, `registerEditAction` | Edit Toolbar buttons and right-click menu entries for a selection (core/edit-tools.ts) |
+
+Notes on some of these:
+
+- **Entity types**: `copy(app, id, selection)` gets the whole selection, so
+  an entity carried by another (a door in a copied wall) returns null rather
+  than being pasted twice. `followers(app, moving)` names unselected entities
+  that move/rotate with a selection (rooms use it so a room's name tag
+  follows its walls).
+- **Wall kinds** (`registerWallKind`): flags `boundsRooms`, `hostsOpenings`,
+  `snapsObjects`, `exterior` (all default true) and `defaults: {thickness,
+  height}` for new walls of the kind. Read them with `wallKindOf(wall)`;
+  never compare kind ids (core's `divider` is just a kind with
+  hostsOpenings/snapsObjects/exterior false and a 2" thickness).
+- **Floor holes** (`registerFloorHoles`) are cut from that level's floor
+  and from the ceiling of the level below; rooms typed `open-below` also
+  cut the ceiling below them.
+- **Workspace views**: each opens as a view tab; `key` is a global shortcut
+  that opens the view (classic hotkey preset only);
+  `keyDown(app, e)` sees keys first while the view is showing. Plan editing
+  keys and the Edit commands never reach the hidden plan behind a view.
+  `takeTool(app, toolId)` lets the view run its own version of a plan tool
+  chosen while it is active (the layout maps CAD, text and dimension tools
+  onto its page tools) instead of bringing the Floor Plan forward;
+  `hint(app)` supplies its Active Status text.
+
+## Core services features can use
+
+- **Editor (`app.editor`, core/editor2d.ts)**: `buildDisplayList(levelId,
+  {print?, layerSetId?, zoom?})` (drawers run in order; on screen, while
+  Reference Display is on, the reference floor (the level below by
+  default) is drawn first as an unselectable faded ghost with `opts.ghost =
+  true`; pass the sheet scale in px per inch as `zoom` for layouts, print and
+  export so zoom-dependent sizes don't follow the screen),
+  `reference` (Reference Display: `{show, levelId}`, set by
+  core/ui/plan-commands.ts; F9), `prims` (current screen list; for what a
+  plan holds whether displayed or not use `planInventory` in
+  core/ui/plan-inventory.ts), `snap(p, opts)`, `screenToPlan` /
+  `planToScreen`, `zoom`, `mouse`, `selection` / `setSelection` /
+  `onSelectionChange`, `setTool` / `onToolChange`, `requestDraw()`,
+  `invalidate()` (drop the cached display list), `fitToPlan()`,
+  `setLengthEntry(text)` (the typed-length box), `cameraMarker`, and editing
+  operations (`deleteSelection`, `translateSelection`, `rotateSelection`,
+  `copySelection` / `paste` / `duplicate` / `cut`, `selectAll`,
+  `withFollowers(refs)`, `dragging`, `cancelPending()`). Switching to any
+  tool other than Select clears the selection. Snapping onto a wall lands on
+  whole grid units along it; angle-snapped lengths round to the grid.
+  `editor.pressHooks` lets a feature claim a mouse press in the select tool
+  before hit-testing (walls use it to drag unselected wall corners); the
+  drag starts only once the mouse moves, a plain click still selects.
+- **Select tool behaviour** (Chief [M p.258-261]): click selects the top hit
+  (highest `pick`, then last drawn); Shift+click or Ctrl+click adds, Ctrl+click
+  on a selected object removes it; drag on a selected/unselected entity moves
+  it (`EntityType.drag` for a single selection, else `translate` with a
+  grid-rounded delta); handles of a single selection win over hits; dragging
+  from empty space or a `pick <= 0` background (rooms) is a marquee whose
+  mode is the Edit preference Marquee Select (Contained by default,
+  Intersected, Center); Shift+marquee adds, Ctrl+marquee toggles. A
+  right-click selects whatever tool is active (the tool stays) and opens the
+  contextual menu (Preferences > Appearance > Contextual Menus). Keys:
+  Delete; Esc cancels, clears the selection, else returns to the previous
+  tool (`stepToolHistory`, Shift+Esc forward); arrows nudge the selection
+  (1", Shift 12") or pan when nothing is selected; Ctrl+C/X/D/A and
+  Ctrl+V = Paste mode (`beginPasteMode`: the copy follows the pointer, a
+  click places it); Edit > Paste Hold Position and Copy and Paste in Place
+  paste at the original spot. R / Shift+R rotate only with the classic
+  hotkey preset.
+- **Hold keys while drawing** (`holdAngles` in editor2d.ts): Ctrl =
+  unrestricted angles, Shift = 45°/90° only. Snapping maps a caller's
+  `free: e.shift` onto this, so every tool follows Chief; new tools may pass
+  `angleStep` in `SnapOptions`. Walls, Manual Dimension and Draw Line accept
+  click-and-drag (release sets the end) as well as a click per point.
+- **Tools in 3D views**: `app.setTool` brings the Floor Plan tab forward for
+  plan tools; Select Objects, the Material Painter and tools with
+  `views: ['3d']` stay in a 3D tab.
+- **3D view (`app.view3d`, core/view3d.ts)**: `scene`, `renderer`, `camera`
+  (active), `orbit`, `sun`, `hemi`, `ground`, `root` (the built house),
+  `frameHooks`, `renderOverride`, `onPick`, `setOrthographic({position,
+  target, height})` / `setPerspective()`, `captureImage(w, h)`,
+  `requestRebuild()`, `ensureBuilt()` (make `root`, `bounds`, `blockers`...
+  current now, even while the 3D pane is hidden: call it before exporting
+  or rendering `scene` elsewhere; `buildScene(app)` in core/build3d.ts
+  builds a private copy), `acceptRevision(rev)` (keep the build after a
+  geometry-free change such as a layer toggle), `applyVisibility()`,
+  `interiorLights`, `showLevelsAbove`, `frameHouse()` (fits the pane's
+  aspect), `updateHighlight()` (selected entities are outlined in 3D).
+  Builders that throw are skipped (console error + one toast); frame hooks,
+  `renderOverride`, `onRebuild` hooks and walk surfaces that throw are logged
+  and the loop keeps running. Registering builders, catalog items, wall
+  kinds, opening styles, room types or floor holes after start-up rebuilds
+  the model. The `ceilings` layer is hidden in the orbit view and shown
+  while walking; the ground is hidden in the orbit view while the current
+  level is below grade. The ground uses `plan.materials['ground']` (default
+  `ground-grass`).
+  **Drawing on demand**: a frame renders only when the camera, sun, lights,
+  ground, background, exposure or scene changed, after `requestRender()`,
+  briefly after user input, while walking, in VR or while ray tracing
+  (plus a slow safety refresh). Frame hooks still run every frame; a hook
+  that animates something else calls `requestRender()` or holds
+  `keepRendering(reason, true)`. The sun's shadow map updates only when the
+  model, sun or visibility change (`requestRender({ shadows: true })`).
+  **Rebuilds**: edits to keys in `PLAN_KEYS_2D` (dimensions, annotations,
+  CAD, layout, layer sets, saved cameras...; `store.changedKeysSince`) keep
+  the build; dragging library objects moves their models; other drags
+  rebuild at most every 150 ms. Library object models are shared per
+  (item, size, options, painted slots) and their parts merged per material
+  (an item whose `model` reads the object's x/y/rotation/level is built per
+  object; `CatalogItem.cacheModel: false` opts out). The model is not built
+  while no 3D view shows.
+  **Navigation** (`view3d.nav`, core/view3d-nav.ts): per-tab mouse and
+  keyboard modes, Move/Orbit/Tilt Camera commands, Full Camera wall bumping
+  and stair climbing, `raycast(x, y)`, `cameraFloorAt(p, levelId)`. Tools
+  with `place3d` (default: place-object and the doors, windows and cabinets
+  groups) work in camera views: a click goes to the tool at the plan point
+  where the pointer ray hits a wall face or floor.
+- **Layers of objects (core/plan-layers.ts)**: `plan.userLayers` become
+  registered layers (group "User Defined"); `plan.objectLayers["type:id"]`
+  puts an entity's prims and meshes on another layer (Specification >
+  Layer, Layer Painter).
+- **Walk-through**: stands on the highest `WalkSurface` at most 14" above the
+  feet (step up), otherwise falls to the next lower one (or the ground at
+  `gradeOf(settings)` from core/shared.ts, default 0); `Blocker`s block when
+  their [y0, y1] overlaps [feet + 14, feet + eye height]; the eye height is
+  the plan's Camera Defaults (`eyeHeightOf`, Chief 60"); player radius 10". The
+  plan follows the walker's level and shows a camera marker. If the browser
+  refuses pointer lock, walking still works: keys move, left-drag looks.
+- **Build helpers (core/build3d.ts)**: `prismSides(poly, y0, y1,
+  sideMaterial(edgeIndex, outwardNormal), top, bottom, surfaces?)` (a mesh
+  with one material group per material + surface key; `y1` may be a
+  function of the plan point for sloped tops; with `surfaces.sideSurface`
+  etc. it sets `userData.surfaces[group]`), `prismGeometry`,
+  `applyWorldUVs` (applied automatically by `ctx.add` unless the meta or
+  the mesh's own userData has `keepUVs`). `ctx.add` keeps values a mesh
+  already has in userData (e.g. `surface`) unless the meta sets them.
+- **Material painter keys**: resolve a 3D hit's surface with
+  `userData.surfaces?.[hit.face.materialIndex] ?? userData.surface`. Walls
+  key their faces `w12:left` / `w12:right`; doors and windows
+  `o7:trim|frame|glass|leaf|hardware`; library objects `<objectId>:<slot>`;
+  rooms `<roomId>:floor|ceiling`. For an untagged (`auto:`) room, create a
+  tag first with `ensureRoomTag()` inside the commit and use the tag id, or
+  the override is lost when the walls move. Overrides follow walls when
+  they are split (`copyMaterialOverrides`), pasted or copied to a new floor.
+- **Walls (features/walls)**: `addWall` / `addWallPieces` (model.ts) split
+  existing walls where a new wall starts, ends or crosses them, break the
+  new wall where other walls meet it, and never duplicate a stretch that an
+  existing collinear wall covers; exact duplicates are removed by
+  normalization. Core geometry also treats a wall end on another wall's
+  middle as a T-junction node (rooms, joins), and walls T-joined to a moved
+  wall follow it; `mergeCollinearWalls` (Chief's Auto Merge Collinear
+  Walls, with `registerWallMergeHook`) exists but is not run automatically
+  yet (`setAutoMergeCollinearWalls`). `wallHooks.topProfile` (raise or clip a wall's top along a
+  profile, e.g. gable walls under roof planes) and `wallHooks.faceMaterial`
+  (default face materials, e.g. siding outside) extend the default builder;
+  `jointDrag`, `lengthDimension`, `wallPieces` are exported.
+- **Openings (features/openings)**: `freeOffset(wall, openings, width,
+  want)` (nearest spot that doesn't overlap other openings; placement,
+  dragging, pasting and resizing all use it), `registerPlacementTool(spec)`
+  (a door/window tool: swing toward the clicked side, press-and-drag
+  hinge, doorway fill), `placementHooks` (the door-window-library supplies
+  the type defaults: `plan`, `openDefaults`, `title`; Door and Window
+  Defaults live in `settings.openingDefaults` by type, and options an
+  opening hasn't set follow them dynamically), `roughOpening(o)`
+  (openings/rough.ts: the Rough Opening and Framing panels' clearances,
+  header size, trimmers and kings, read by wall framing). Bay, box and bow
+  windows are one opening whose sections and component windows come from
+  `bayComponents` (door-window-library/bays.ts); with Show Component Labels
+  their components are labelled and scheduled as `<opening id>#<section>`.
+  `startPlacingOpening(app, styleId, {type?})` (place a library style with
+  the internal `place-opening` tool, so the Build > Door / Window tools
+  keep their own type; a non-default style's
+  `defaults` size is used), `openingKit`, `styleOf`.
+- **Room structure and ceilings (features/ceilings)**: Room Specification >
+  Structure data on the room tag — `ceiling` (type, height, `finish`...),
+  `structure` {`floorOffset`, `floorFinish`} for sunken / step-up rooms, and
+  `roofOver` (Roof Over This Room, read by the automatic roof). The core
+  'floors' and 'objects' builders are wrapped in init so a room's floor,
+  walk surface and the objects in it follow its floor offset
+  (`floorOffsetAt`). `ceilingHeightAt(app, levelId, p)` is the ceiling over a
+  point (sloped ceilings, ceiling planes and the roof's underside included).
+  A ceiling never rises into the floor structure of rooms above it
+  (`ceilingLimit`): edits stop there with a toast, and an older higher
+  ceiling is held under it (stepped where the floor above ends). Chief
+  raises the room above instead; floors above here don't step up for it.
+  `PlanData.ceilingPlanes` holds Chief's Ceiling Planes. Structure/Columns
+  and Structure/Soffits objects with `props.fitCeiling` (Floor to Ceiling /
+  Place Under Ceiling) are kept fitted to that ceiling by a structure
+  normalizer; `props.fitted` is the size last fitted, and editing the height
+  or elevation by hand turns the fit off.
+- **Plan geometry (`app.store`)**: `rooms(levelId)`, `outlines(levelId)`,
+  `footprints(levelId)` (outer outlines of the building's walls, for roofs,
+  foundations, exterior dimensions), `exteriorWalls(levelId)`.
+- **Materials (core/materials.ts)**: `getMaterial(id)` (cached; unknown ids
+  fall back to `default`), `invalidateMaterials()`, `onMaterialsChanged`.
+  Starter ids: `default`, `paint-white`, `paint-ceiling`, `trim-white`,
+  `window-frame-white`, `door-wood`, `metal-brushed`, `glass-clear`,
+  `floor-oak`, `concrete`, `ground-grass`, `floor-structure`; texture
+  generators `wood-planks` and `noise`. `MaterialDef.offset` / `angle`
+  place a texture (Chief's Offset and Angle: the texture origin sits at
+  the X/Y Position in inches, Y up on the surface, and the texture turns
+  counterclockwise). The Materials feature adds an optional
+  `MaterialDef.pattern` by module augmentation (Chief's material pattern
+  for Vector Views; `materialPattern(def)` in
+  features/materials/material-pattern.ts derives one from the texture when
+  a material has none, and `patternTile()` draws it as a repeating
+  texture). Plan materials
+  (`plan.customMaterials`: custom, imported, blended, and the plan's own
+  definitions of library ids) are registered only while their plan is
+  open (`materialDefs.remove` drops them, restoring a library definition);
+  User Catalog materials (`user:` ids) live in the user's profile and are
+  copied into a plan that paints with them; the Library Browser's
+  contextual menu opens (Define Material) or deletes them through
+  `itemActions` in core/ui/library-sources.ts.
+- **Library (core/catalog.ts)**: `startPlacing(app, itemId)`,
+  `placement(app, item, p, rotation)` (wall snapping/mounting rules),
+  `boxSymbol`, `drawObjectSymbol`, `itemThumbnail`, `lumensToIntensity`.
+- **UI (`app.ui`)**: dialogs (`dialog`, `confirm`, `prompt`, `toast`),
+  `renderFields` (same widgets as the properties panel, core/ui/fields.ts),
+  `refreshPanels`, `showPanel`, `setHint`, `rebuildChrome` (automatic when
+  commands, tools, tool groups or workspace views are registered after
+  start-up).
+- **Menus** (core/ui/chief-menus.ts): Chief's File, Edit, Build, Terrain,
+  CAD, Tools, 3D, View, Window, Library, Help, laid out as data by
+  id. A command or tool the table does not name is still shown: its old
+  `menu` path is mapped onto Chief's menus (`fallbackPath`), so features
+  keep using paths like `"Build/Roof"`. Items show their toolbar icon
+  (Preferences > Appearance > Show icons in menus), the Chief hotkey from
+  hotkeys.ts, and greyed placeholders for Chief items we lack. The same
+  resolved tree drives the HTML menu bar and, on the desktop, the native
+  Electron menu (greyed while a modal dialog is open; File > Open Recent
+  Documents lists recent plans). Command `key` strings like
+  `"Ctrl+Shift+E"`, `"F5"`, `"PageUp"`, and alternatives separated by `/`
+  are bound globally (after the active tool's `keyDown`, which sees keys
+  first); the Chief keymap adds and clears keys by id.
+- **Toolbars** (core/ui/chief-toolbars.ts): two rows per view type (plan;
+  3D for every camera, overview, elevation, walk-through and ray-trace tab;
+  layout; Materials List) and Toolbar Configuration (Default, Terrain,
+  Extended). Parent buttons hold a family of child tools: in Child Tool
+  Palette mode (the default) a click shows the family in the Child Tool
+  Palette side window (docked left; View > Tool Palette), in Drop Down mode
+  an arrow or click-and-hold opens a list (Preferences > Appearance >
+  Toolbars). Double-click a parent or child for the family's defaults.
+  Toolbars move by their grab bar; Button Size is a preference. Tools whose
+  group is in no family appear in the Extended configuration. Tool Search
+  (Ctrl+F) shows Chief labels and menu paths. Select Current Tab lists the
+  open views.
+- **Edit Toolbar and contextual menus** (core/edit-tools.ts):
+  `registerEditTool` / `registerEditAction` add buttons for a selection;
+  the right-click menu on an object lists the same entries under Cut /
+  Copy / Paste. Tab, side-window and browser menus use the same Chief
+  contextual menu (`popMenu`).
+- **Status bar** (core/ui/statusbar.ts): Active Status (hover help, else the
+  tool's hint; the Select tool's hint is the selection's type or "N objects
+  selected"; 3D, layout and Materials List tabs show their own text), Floor
+  or Layout Page, Object Layer, optional Drawing Group, Coordinates (plan
+  only), View Window Size, Render Status. Right-click picks the fields.
+- **Plan overlays**: the Floating Axes Indicator (lower left, X red, Y
+  green) and optional fixed axes / origin crosshair (View > Coordinate
+  System Indicator) are drawn on screen only, never printed.
+- **View tabs and side windows (Chief layout, core/ui/views.ts,
+  sidewindows.ts)**: `app.views` opens views as tabs — `open(kind, {camId?,
+  workspace?})` with kind `plan | camera | overview | elevation | walk |
+  raytrace | layout | materials-list`, `activate`, `close`, `list()`,
+  `active`, `tile('v'|'h')`, `untile()`, `swap()`, `next()`, `prev()`,
+  `closeAll(only3d?)`, `onChange`. There is one 3D renderer; a 3D tab is a
+  view description (overview, saved camera, section, walk-through, ray
+  trace) replayed through the cameras feature when the tab becomes live, so
+  camera views opened by features get their own tab automatically.
+  `app.layout` / `setLayout` still work: 'plan', '3d', 'split' (plan and 3D
+  tiled), 'walk' and workspace ids map onto tabs. Every registered side
+  panel is a dockable side window (`dock`, `defaultVisible`, `title` on
+  `registerSidePanel`); `app.ui.sideWindows.show/hide/toggle/isOpen/
+  isVisible` (toggle brings a window hidden behind another tab to the
+  front; only a visible one closes), and `app.ui.showPanel(id)` opens one
+  ('library', 'openings-library' and 'materials' open the Library Browser,
+  'cameras' the Project Browser). `showPanel('properties')` is ignored:
+  Object Properties is an optional side window the user opens from the
+  View menu; objects are edited in Specification dialogs. Each 3D tool
+  opens a new, numbered tab; saved views reuse theirs.
+- **Files (`app.files`, core/files.ts)**: `save(name, data, filters)` and
+  `open(filters, binary)` use native dialogs in Electron (`file:save` /
+  `file:open` IPC, binary-safe) and download links / file inputs in the
+  browser.
+- **Documents (`app`)**: `loadPlan(data, {path?, name?, confirm?})` replaces
+  the plan as a new document (asks Chief's "Save changes to <plan>?" with
+  Save / Don't Save / Cancel, resets the file path, selection and history,
+  fits the views); templates and importers use it instead of `store.load`.
+  `dirty`, `filePath`. Start-up opens a new plan from the default template
+  (or a plan named on the command line), then offers Auto Save files left
+  by a crash (core/ui/autosave.ts: one entry per document, written every N
+  minutes and on blur; desktop files under userData/Archives/AutoSave,
+  browser localStorage). Desktop saves are atomic and copy the replaced
+  file into the plan's Archive folder (Auto Archive Files); a second launch
+  hands its .house file to the running window (electron/main.cjs).
+- **Prefs (`app.prefs`, core/prefs.ts)**: localStorage
+  `house-designer:prefs`; setting `units`/`fraction` switches
+  core/units.ts. Feature preferences may use their own keys.
+- **Units of a plan (features/templates)**: every plan is U.S. Units or
+  Metric (`PlanData.units`, set by its template, fixed) and shows lengths
+  per `settings.unitDisplay` (Default Settings > Dimension > Primary
+  Format). The templates feature mirrors the open plan's display into the
+  `units`/`fraction` preferences (and `setMetricDecimals`), so read lengths
+  through core/units.ts as before; `newPlanUnits` and the default template
+  per system are the New Plans preferences.
+- **Specification dialogs (core/ui/spec-dialog.ts)**: `openSpecDialog(app,
+  refs)` is Open Object (`edit.openObject`, Ctrl+E, double-click in plan or
+  3D, Enter on a selection). A type's own `open()` still runs; one that only
+  shows the Properties panel gets the generated "<Object> Specification"
+  dialog: `registerProps` sections grouped into Chief's panels
+  (core/ui/spec-panels.ts; a section may name its `panel`), a live 3D
+  preview, OK = one undo step, Cancel = rolled back. `openDefaults(filter?)`
+  and `openDefaultsSection(id)` (core/ui/defaults-dialog.ts) and
+  `openPreferences(panel?)` (core/ui/prefs-dialog.ts) open the X18 Default
+  Settings tree and the Preferences panels.
+- Core command ids (registered when core/commands.ts loads, before any
+  feature): `file.new|open|save|saveAs|sample`,
+  `edit.undo|redo|cut|copy|paste|duplicate|delete|selectAll|prefs|defaults`,
+  `view.plan|split|3d|walk|fit|grid|levelsAbove|frame3d`, `help.keys|about`;
+  `levels.addAbove|addBelow|delete|settings|up|down`;
+  `openings.flipHinge|flipSwing`. The Chief UI adds (core/ui/chief-commands.ts
+  and friends) `edit.pasteHold|copyPasteInPlace|openObject`, `help.launch`
+  (F1), `view.toolPalette`, `view.axesFloating|axesFixed|axesOrigin`,
+  `window.*` (tabs, tiling, side windows) and the zoom/pan window tools.
+- **Dark mode**: core/ui/theme.css defines the chrome tokens (`--chrome`,
+  `--chrome-raised`, `--chrome-border`, `--text`, `--text-muted`, `--hover`,
+  `--accent`, `--field-bg`, `--hud-bg`/`--hud-text` for on-view readouts,
+  `--note-bg`/`--note-fg` for notes...) for light and dark; Preferences >
+  Colors > Interface Colors chooses System / Force Light / Force Dark.
+  Feature CSS should use these tokens, never `var(--text)` as a background
+  or hard-coded light colours. The plan and 3D view keep their View Colors.
+
+## Conventions shared by all features
+
+- **Menus**: Chief's top level (File, Edit, Build, Terrain, CAD, Tools, 3D,
+  View, Window, Library, Help). Place new items in
+  core/ui/chief-menus.ts by id; a `menu` path on the command is the
+  fallback (old names such as Openings, Interior, Site and Annotate are
+  mapped onto Chief's menus).
+- **Toolbar groups** (order): select 0, walls 10, doors 20, windows 25,
+  stairs 30, roof 35, foundation 40, structure 45, cabinets 50,
+  electrical 60, plumbing 65, materials 70, dimensions 80, text 85, cad 87,
+  site 90, cameras 95.
+- **Hotkeys**: Chief's keymap (core/ui/hotkeys.ts) owns the keys: Space
+  Select Objects, Ctrl+E Open Object, F6 Fill Window, Ctrl+L Library
+  Browser, Ctrl+R Build Roof, F1 Launch Help... Tools' own single-letter
+  `key`s (V, W, D...) apply only with the classic preset (pref
+  `hotkeyPreset`).
+- **Library categories** (top level of `CatalogItem.category`): Furniture,
+  Decor, Appliances, Plumbing, Cabinets, Lighting, Electrical, Mechanical,
+  Fireplaces, Structure, Plants, Outdoor, Shapes.
+- **Material ids**: use the canonical ids in docs/MATERIAL-IDS.md so the
+  Materials feature can supply textured versions.
+- **Shared data** owned by one feature and read by others is declared in
+  core/shared.ts (wall types, roof planes, saved cameras, grade).
+- **Room behaviour**: read it with `roomKind(room)` (interior, exterior,
+  garage, porch, slab, attic, open-below), never by comparing type ids.
+  Room types are plan data (Room Types dialog, `plan.roomTypeEdits`); the
+  rooms feature keeps the `roomTypes` registry in step with the plan, so
+  labels and kinds follow renamed, copied and re-functioned types.
+- **Decks and porches** (features/decks): Deck Railing is the
+  `deck-railing` wall kind (bounds rooms, never exterior); a room it
+  encloses becomes a Deck room. Deck rooms and first-floor Porch rooms get
+  their floor platform (planking and framing, or a porch slab) from the
+  decks feature (`platformsOn(store, levelId)`), cut out of the level's
+  floor as a floor hole; foundations leave them out, the automatic roof
+  covers porches but not decks.
+
+## Layers (ids)
+
+Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
+`objects`, `floors`, `ceilings`, `ground`. Features add their own (e.g.
+`roof`, `stairs`, `cabinets`, `electrical`, `plumbing`, `hvac`,
+`dimensions`, `text`, `framing`, `terrain`, `site`, `plants`, `cad`).
+
+## Testing
+
+- `npm run typecheck` — TypeScript, strict.
+- `npm test` — Vitest unit tests (`*.test.ts` next to the code). Test pure
+  logic (geometry, generators, writers, parsers) without a DOM.
+- `npm run dev` — the browser build at http://localhost:5173 (any port: `npx vite --port 5181`;
+  set `VITE_CACHE_DIR` to give parallel dev servers separate dependency caches) with
+  `window.__app` (the App) for inspection in dev builds.

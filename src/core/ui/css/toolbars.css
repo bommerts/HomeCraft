@@ -1,0 +1,763 @@
+/* Chief Architect X18 toolbars, Tool Search, Edit Toolbar, contextual menus
+   and status bar (docs/CHIEF-UI.md §3, §4, §1.6, §10). Colours come from the
+   §10 interface tokens when they exist (Agent E), with Chief's light values
+   as fallbacks. */
+
+:root {
+  --tb-chrome: var(--chrome, #f0f0f0);
+  --tb-raised: var(--chrome-raised, #ffffff);
+  --tb-border: var(--chrome-border, #c8c8c8);
+  --tb-text: var(--text, #1a1a1a);
+  --tb-muted: var(--text-muted, #6b6b6b);
+  --tb-hover: #e5f1fb;
+  --tb-hover-border: #cce4f7;
+  --tb-pressed: #cce4f7;
+  --tb-pressed-border: #3c8cd7;
+  --tb-accent: #0a64ff;
+  --tb-menu-bg: #f9f9f9;
+  --tb-menu-hover: #cce8ff;
+  --tb-menu-hover-border: #99d1ff;
+  --tb-check: #1a7f1a;
+  --tb-field: #ffffff;
+  --tb-field-border: #adadad;
+}
+
+:root[data-theme='dark'] {
+  --tb-hover: #3a4a5a;
+  --tb-hover-border: #4a5f74;
+  --tb-pressed: #2f4f6f;
+  --tb-pressed-border: #5aa0e6;
+  --tb-accent: #4c9bff;
+  --tb-menu-bg: #2b2b2b;
+  --tb-menu-hover: #3a4a5a;
+  --tb-menu-hover-border: #4f6a85;
+  --tb-check: #6fd36f;
+  --tb-field: #333333;
+  --tb-field-border: #555555;
+  /* Dark-mode toolbar images (X18): outlines and paper invert, colours stay. */
+  --ic-line: #d9dde2;
+  --ic-soft: #a6adb5;
+  --ic-paper: #474b51;
+  --ic-grey-l: #5a6068;
+  --ic-glass: #4f7894;
+  --ic-blue-l: #4d7aa8;
+  --ic-concrete: #8d8a82;
+}
+
+/* ---------------------------------------------------------------- toolbar rows */
+
+#toolbar.chief-toolbars {
+  display: block;
+  padding: 0;
+  gap: 0;
+  background: var(--tb-chrome);
+  border-bottom: 1px solid var(--tb-border);
+  font: 12px 'Segoe UI', system-ui, -apple-system, sans-serif;
+  color: var(--tb-text);
+  user-select: none;
+}
+
+.chief-toolbars .tb-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-height: 30px;
+  padding: 1px 2px;
+}
+
+.chief-toolbars .tb-row + .tb-row {
+  border-top: 1px solid color-mix(in srgb, var(--tb-border) 55%, transparent);
+}
+
+.tb-spacer {
+  flex: 1 1 auto;
+}
+
+.tb-bar {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  margin: 0 3px 0 0;
+  padding: 0 2px 0 0;
+}
+
+/* The dotted grab bar on the left of every toolbar. */
+.tb-grip {
+  width: 5px;
+  height: 20px;
+  margin: 0 3px 0 1px;
+  background-image: radial-gradient(circle, var(--tb-muted) 0.8px, transparent 1.1px);
+  background-size: 4px 4px;
+  background-position: 0 0;
+  opacity: 0.7;
+}
+
+.tb-sep {
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background: var(--tb-border);
+}
+
+/* ---------------------------------------------------------------- buttons */
+
+.tb-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 2px;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--tb-text);
+  cursor: default;
+  font: inherit;
+}
+
+.tb-btn .ico,
+.tb-flyout-item .ico,
+.ctx-icon,
+.ts-row .ico,
+.ts-icon {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.tb-btn .ico svg,
+.tb-flyout-item .ico svg,
+.ctx-icon svg,
+.ts-row .ico svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+.tb-btn:hover:not(:disabled) {
+  background: var(--tb-hover);
+  border-color: var(--tb-hover-border);
+}
+
+.tb-btn:active:not(:disabled) {
+  background: var(--tb-pressed);
+  border-color: var(--tb-pressed-border);
+}
+
+/* Active tool / toggle on: shaded with a small check mark at the lower right. */
+.tb-btn.active {
+  background: var(--tb-pressed);
+  border-color: var(--tb-pressed-border);
+}
+
+.tb-check {
+  display: none;
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 9px;
+  height: 9px;
+  background: no-repeat center / 9px 9px
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 9'%3E%3Cpath d='M1.2 4.8l2.2 2.2L7.8 1.8' fill='none' stroke='%23ffffff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M1.2 4.8l2.2 2.2L7.8 1.8' fill='none' stroke='%231a7f1a' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+.tb-btn.active .tb-check {
+  display: block;
+}
+
+.tb-btn.parent.active .tb-check {
+  right: 5px;
+}
+
+.tb-btn:disabled {
+  cursor: default;
+}
+
+.tb-btn:disabled .ico {
+  opacity: 0.38;
+  filter: grayscale(1);
+}
+
+.tb-btn.missing .ico {
+  opacity: 0.3;
+}
+
+/* Parent buttons: a small blue triangle in the lower-right corner, and the drop-down arrow beside it. */
+.tb-parent {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tb-tri {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-bottom: 5px solid var(--tb-accent);
+  pointer-events: none;
+}
+
+.tb-drop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 9px;
+  height: 26px;
+  padding: 0;
+  margin: 0 1px 0 -1px;
+  border: 1px solid transparent;
+  border-radius: 0 2px 2px 0;
+  background: transparent;
+  color: var(--tb-muted);
+  cursor: default;
+}
+
+.tb-drop svg {
+  width: 7px;
+  height: 20px;
+}
+
+.tb-drop:hover,
+.tb-parent.open .tb-drop {
+  background: var(--tb-hover);
+  border-color: var(--tb-hover-border);
+  color: var(--tb-text);
+}
+
+.tb-parent:hover .tb-btn.parent:not(.active) {
+  border-color: var(--tb-hover-border);
+}
+
+.tb-floor {
+  width: auto;
+  padding: 2px 4px 2px 2px;
+  gap: 2px;
+}
+
+.tb-floor-num {
+  min-width: 10px;
+  font-weight: 700;
+  font-size: 12px;
+  text-align: center;
+}
+
+.tb-select {
+  height: 22px;
+  margin: 0 2px;
+  padding: 0 2px 0 4px;
+  max-width: 180px;
+  border: 1px solid var(--tb-field-border);
+  border-radius: 0;
+  background: var(--tb-field);
+  color: var(--tb-text);
+  font: 12px 'Segoe UI', system-ui, sans-serif;
+}
+
+.tb-select:focus {
+  outline: 1px solid var(--tb-accent);
+  outline-offset: -1px;
+}
+
+/* ---------------------------------------------------------------- child tool list (drop down) */
+
+.tb-flyout,
+.ctx-menu,
+.ts-results {
+  position: fixed;
+  z-index: 90;
+  background: var(--tb-menu-bg);
+  color: var(--tb-text);
+  border: 1px solid var(--tb-border);
+  box-shadow: 2px 3px 8px rgba(0, 0, 0, 0.22);
+  padding: 2px;
+  font: 12px 'Segoe UI', system-ui, -apple-system, sans-serif;
+  user-select: none;
+}
+
+.tb-flyout {
+  display: flex;
+  flex-direction: column;
+  min-width: 230px;
+}
+
+.tb-flyout-title,
+.ctx-header {
+  padding: 3px 8px 3px 32px;
+  color: var(--tb-muted);
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.tb-flyout-item,
+.ctx-item {
+  display: grid;
+  grid-template-columns: 22px 1fr auto 12px;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  padding: 1px 4px 1px 3px;
+  border: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+  white-space: nowrap;
+}
+
+.tb-flyout-item {
+  grid-template-columns: 22px 1fr auto;
+}
+
+.tb-flyout-item:hover:not(:disabled),
+.tb-flyout-item:focus-visible,
+.ctx-item:hover:not(:disabled),
+.ctx-item:focus-visible,
+.ctx-item.sub-open {
+  background: var(--tb-menu-hover);
+  border-color: var(--tb-menu-hover-border);
+  outline: none;
+}
+
+.tb-flyout-item.face .lbl {
+  font-weight: 600;
+}
+
+.tb-flyout-item.active .ico,
+.ctx-item.checked .ctx-icon {
+  background: var(--tb-pressed);
+  outline: 1px solid var(--tb-pressed-border);
+  border-radius: 1px;
+}
+
+.tb-flyout-item:disabled,
+.ctx-item:disabled {
+  color: var(--tb-muted);
+  opacity: 0.6;
+}
+
+.tb-flyout-item:disabled .ico,
+.ctx-item:disabled .ctx-icon {
+  filter: grayscale(1);
+  opacity: 0.55;
+}
+
+.tb-flyout-item .key,
+.ctx-key {
+  color: var(--tb-muted);
+  padding-left: 16px;
+}
+
+/* ---------------------------------------------------------------- contextual menus */
+
+.ctx-menu {
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+}
+
+.ctx-menu.sub {
+  position: absolute;
+}
+
+.ctx-icon {
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+}
+
+.ctx-item.radio.checked .ctx-icon:empty::before {
+  content: '●';
+  font-size: 8px;
+}
+
+.ctx-arrow {
+  font-size: 10px;
+  color: var(--tb-muted);
+}
+
+.ctx-sep {
+  height: 1px;
+  margin: 3px 2px 3px 32px;
+  background: var(--tb-border);
+}
+
+/* ---------------------------------------------------------------- Tool Search */
+
+.tool-search {
+  display: inline-flex;
+  align-items: center;
+  width: 190px;
+  height: 22px;
+  margin: 0 4px 0 2px;
+  padding: 0 4px 0 2px;
+  border: 1px solid var(--tb-field-border);
+  background: var(--tb-field);
+}
+
+.tool-search:focus-within {
+  border-color: var(--tb-accent);
+}
+
+.ts-icon {
+  width: 16px;
+  height: 16px;
+  margin-right: 3px;
+  opacity: 0.85;
+}
+
+.ts-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.tool-search input {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  border: none;
+  outline: none;
+  padding: 0;
+  background: transparent;
+  color: var(--tb-text);
+  font: 12px 'Segoe UI', system-ui, sans-serif;
+}
+
+.ts-results {
+  max-height: 60vh;
+  overflow: auto;
+}
+
+.ts-row {
+  display: grid;
+  grid-template-columns: 22px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px 3px 4px;
+  border: 1px solid transparent;
+  cursor: default;
+}
+
+.ts-row.active {
+  background: var(--tb-menu-hover);
+  border-color: var(--tb-menu-hover-border);
+}
+
+.ts-row.disabled {
+  opacity: 0.55;
+}
+
+.ts-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ts-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-path,
+.ts-key,
+.ts-empty {
+  color: var(--tb-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ts-empty {
+  padding: 6px 10px;
+}
+
+/* ---------------------------------------------------------------- Edit Toolbar */
+
+.edit-toolbar {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  min-width: 0;
+  padding: 1px 2px;
+  background: var(--tb-chrome);
+  border-top: 1px solid var(--tb-border);
+  overflow: hidden;
+  user-select: none;
+  font: 12px 'Segoe UI', system-ui, sans-serif;
+}
+
+.edit-toolbar .edit-bar {
+  height: 28px;
+}
+
+/* ---------------------------------------------------------------- status bar */
+
+#statusbar.chief-status {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  height: 22px;
+  padding: 0;
+  background: var(--tb-chrome);
+  border-top: 1px solid var(--tb-border);
+  color: var(--tb-text);
+  font: 12px/20px 'Segoe UI', system-ui, -apple-system, sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  user-select: none;
+}
+
+.chief-status .sb-active {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chief-status .sb-active > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chief-status .sb-help {
+  color: var(--tb-text);
+}
+
+.chief-status .sb-field {
+  flex: none;
+  padding: 0 10px;
+  border-left: 1px solid var(--tb-border);
+  color: var(--tb-text);
+}
+
+.chief-status .sb-coords {
+  min-width: 180px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Xf dialog (Transform/Replicate) */
+
+.xf-dialog .xf-group {
+  border: 1px solid var(--tb-border);
+  margin: 0 0 10px;
+  padding: 6px 10px 8px;
+}
+
+.xf-dialog legend {
+  padding: 0 4px;
+  font-weight: 600;
+}
+
+.xf-row {
+  display: grid;
+  grid-template-columns: 1fr 140px;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+}
+
+.xf-presets {
+  display: flex;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.xf-presets button {
+  padding: 2px 10px;
+  border: 1px solid var(--tb-field-border);
+  border-radius: 2px;
+  background: var(--tb-field);
+}
+
+.xf-note {
+  font-size: 11px;
+}
+
+/* ---------------------------------------------------------------- Toolbars > Button Size (Preferences > Appearance) */
+
+.chief-toolbars.tb-size-24 .tb-bar {
+  height: 32px;
+}
+
+.chief-toolbars.tb-size-24 .tb-btn {
+  width: 30px;
+  height: 30px;
+}
+
+.chief-toolbars.tb-size-24 .tb-btn .ico,
+.chief-toolbars.tb-size-24 .tb-btn .ico svg {
+  width: 24px;
+  height: 24px;
+}
+
+.chief-toolbars.tb-size-32 .tb-bar {
+  height: 40px;
+}
+
+.chief-toolbars.tb-size-32 .tb-btn {
+  width: 38px;
+  height: 38px;
+}
+
+.chief-toolbars.tb-size-32 .tb-btn .ico,
+.chief-toolbars.tb-size-32 .tb-btn .ico svg {
+  width: 32px;
+  height: 32px;
+}
+
+/* ---------------------------------------------------------------- Child Tool Palette (toolpalette.ts) */
+
+.ctp {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--chrome, #f0f0f0);
+}
+
+.ctp-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 24px;
+  padding: 0 4px 0 6px;
+  border-bottom: 1px solid var(--chrome-border, #c8c8c8);
+}
+
+.ctp-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.ctp-note {
+  margin: 8px 8px;
+  color: var(--text-muted, #6b6b6b);
+  line-height: 1.4;
+}
+
+.ctp-settings {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted, #6b6b6b);
+}
+
+.ctp-settings:hover {
+  background: var(--hover, #e5f1fb);
+  border-color: var(--pressed-border, #3c8cd7);
+}
+
+.ctp-items {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 3px;
+}
+
+.ctp-grid .ctp-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 2px;
+}
+
+.ctp-list .ctp-items {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ctp-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--text, #1a1a1a);
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+
+.ctp-grid .ctp-item {
+  width: 30px;
+  height: 30px;
+  justify-content: center;
+}
+
+.ctp-grid .ctp-label {
+  display: none;
+}
+
+.ctp-list .ctp-item {
+  height: 26px;
+  padding: 2px 6px 2px 3px;
+}
+
+.ctp-item .ico,
+.ctp-item .ico svg {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.ctp-item:hover:not(:disabled) {
+  background: var(--tb-hover, var(--hover));
+  border-color: var(--tb-hover-border, var(--pressed-border));
+}
+
+.ctp-item.active {
+  background: var(--tb-pressed, var(--pressed));
+  border-color: var(--tb-pressed-border, var(--pressed-border));
+}
+
+.ctp-item:disabled {
+  opacity: 0.4;
+}
+
+.ctp-item:disabled .ico {
+  filter: grayscale(1);
+}
+
+/* ---------------------------------------------------------------- moving toolbars by their grab bar */
+
+.tb-grip {
+  cursor: move;
+}
+
+.tb-bar.tb-drop-before {
+  box-shadow: inset 2px 0 0 var(--accent, #0a64ff);
+}
+
+.tb-bar.tb-drop-after {
+  box-shadow: inset -2px 0 0 var(--accent, #0a64ff);
+}
+
+.tb-row.tb-drop-row {
+  outline: 1px dashed var(--accent, #0a64ff);
+  outline-offset: -1px;
+}
