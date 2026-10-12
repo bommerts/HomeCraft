@@ -308,7 +308,7 @@ describe('properties', () => {
     const sections = [...mainSection(app, app.store.opening(o.id)!), ...extraSections(app, app.store.opening(o.id)!)];
     // Chief's Window Specification panels, in order.
     const panels = [...new Set(sections.map((s) => s.panel))];
-    expect(panels).toEqual(['General', 'Options', 'Casing', 'Lintel', 'Sill/Threshold', 'Sash', 'Frame', 'Lites', 'Arch', 'Treatments', 'Shutters', 'Energy Values', 'Label']);
+    expect(panels).toEqual(['General', 'Options', 'Casing', 'Lintel', 'Sill/Threshold', 'Sash', 'Frame', 'Lites', 'Arch', 'Treatments', 'Shutters', 'Rough Opening', 'Framing', 'Energy Values', 'Label']);
     expect(sections[0].title).toBe('Double-Hung Window');
     field(sections, 'Arch').set!('elliptical');
     expect(app.store.opening(o.id)!.arch?.type).toBe('elliptical');

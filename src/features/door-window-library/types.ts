@@ -3,6 +3,7 @@
 // option lists shown in the properties panel.
 
 import type { Opening } from '../../core/model';
+import { sanitizeRough } from '../openings/rough';
 
 export type ArchType = 'none' | 'round' | 'elliptical' | 'gothic' | 'tudor' | 'segment';
 export type LiteStyle = 'none' | 'colonial' | 'prairie' | 'craftsman' | 'diamond';
@@ -326,6 +327,7 @@ export function sanitizeOpening(o: Opening): void {
     if (o[k] !== undefined && typeof o[k] !== 'boolean') delete o[k];
   }
   if (o.location !== undefined && o.location !== 'interior' && o.location !== 'exterior') delete o.location;
+  sanitizeRough(o);
   if (o.doorPanels !== undefined && !oneOf(o.doorPanels, DOOR_PANEL_OPTIONS)) delete o.doorPanels;
   if (o.topEdge !== undefined && !oneOf(o.topEdge, TOP_EDGE_OPTIONS)) delete o.topEdge;
   const clampMore = (k: 'thickness' | 'undercut' | 'uFactor' | 'shgc' | 'frameWidth' | 'sashWidth' | 'liteCols' | 'liteRows' | 'muntinWidth' | 'bottomSash', lo: number, hi: number, int = false): void => {

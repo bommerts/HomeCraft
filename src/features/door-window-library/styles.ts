@@ -177,6 +177,8 @@ const PROJECTING = new Set<Family>(['bay', 'box', 'bow', 'garden']);
 export const traits = {
   isDoor: (f: Family): boolean => DOOR_FAMILIES.has(f),
   projects: (f: Family): boolean => PROJECTING.has(f),
+  /** Framed in a stud wall with a rough opening and header (not niches, shower doors or mulled units). */
+  framed: (f: Family): boolean => f !== 'niche' && f !== 'shower' && f !== 'mulled',
   /** Has a swinging leaf (open angle, flip swing/hinge). */
   swings: (f: Family): boolean => f === 'hinged' || f === 'double' || f === 'entry' || f === 'shower' || f === 'bifold',
   /** Leaves that slide (open percent). */

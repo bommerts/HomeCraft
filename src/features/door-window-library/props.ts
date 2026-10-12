@@ -11,6 +11,7 @@ import { clampOpening, clone, type Opening, type PlanData } from '../../core/mod
 import { openingStyles, type Field, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { freeOffset } from '../openings/index';
+import { atFloor, HEADER_SIZES, roughOpening } from '../openings/rough';
 import { DYNAMIC_KEYS, placedDefaults, typeInfo, type DefaultsKey, type DynamicOptions, type TypeDefaults } from './defaults';
 import { BAY_LABEL_OPTIONS, BAY_UNIT_OPTIONS, bayComponents, bayOperable, componentLabel, hasBayAngle, hasComponents, type BayLabel, type BayUnit } from './bays';
 import { elevationSvg } from './elevation';
@@ -257,7 +258,7 @@ export interface SpecGroup {
 }
 
 /** Chief's panel order (shared with core/ui/spec-panels.ts). */
-export const PANEL_ORDER = ['General', 'Options', 'Casing', 'Lintel', 'Sill/Threshold', 'Sash', 'Frame', 'Lites', 'Arch', 'Hardware', 'Treatments', 'Shutters', 'Energy Values', 'Label'];
+export const PANEL_ORDER = ['General', 'Options', 'Casing', 'Lintel', 'Sill/Threshold', 'Sash', 'Frame', 'Lites', 'Arch', 'Hardware', 'Treatments', 'Shutters', 'Rough Opening', 'Framing', 'Energy Values', 'Label'];
 
 const SWINGS_IN_PLAN = (fam: string): boolean => traits.swings(fam as never);
 const HUNG = (fam: string): boolean => fam === 'single-hung' || fam === 'double-hung';
@@ -567,6 +568,49 @@ export function specGroups(t: Target): SpecGroup[] {
       f.push({ kind: 'info', label: 'Shown on', value: 'The exterior face of exterior walls' });
     }
     out.push({ panel: 'Shutters', title: 'Shutters', fields: f });
+  }
+
+  // ---- Rough Opening and Framing [M p.598-601]: clearance gaps, header size, trimmers and king studs
+  if (!t.defaults && traits.framed(fam)) {
+    const ro = roughOpening(o);
+    const floor = atFloor(o);
+    const gap = (label: string, value: number, k: 'roSide' | 'roTop' | 'roBottom'): Field => ({ kind: 'length', label, value, min: 0, max: 12, set: (v) => t.edit((x) => (x[k] = Math.max(0, Math.min(12, v)))) });
+    const roFields: Field[] = [
+      { kind: 'info', label: 'Total Width', value: formatLength(ro.width) },
+      { kind: 'info', label: 'Total Height', value: formatLength(ro.height) },
+      { kind: 'info', label: 'Header Bottom Height', value: formatLength(o.sill + o.height + ro.top) },
+      gap('Side Clearance', ro.side, 'roSide'),
+      gap('Top Clearance', ro.top, 'roTop'),
+    ];
+    if (!floor) roFields.push(gap('Bottom Clearance', ro.bottom, 'roBottom'));
+    roFields.push({
+      kind: 'button',
+      label: 'Use Default Clearances',
+      run: () =>
+        t.edit((x) => {
+          delete x.roSide;
+          delete x.roTop;
+          delete x.roBottom;
+        }),
+    });
+    out.push({ panel: 'Rough Opening', title: 'Rough Opening', fields: roFields });
+    const count = (label: string, value: number, k: 'trimmers' | 'kings'): Field => ({ kind: 'number', label, value, min: 0, max: 4, step: 1, set: (v) => t.edit((x) => (x[k] = Math.max(0, Math.min(4, Math.round(v))))) });
+    out.push({
+      panel: 'Framing',
+      title: 'Header and Supports',
+      fields: [
+        {
+          kind: 'select',
+          label: 'Header Size',
+          value: ro.headerSize ?? 'auto',
+          options: [{ value: 'auto', label: 'Calculate From Width' }, ...HEADER_SIZES.map((h) => ({ value: h, label: h }))],
+          set: (v) => t.edit((x) => (v === 'auto' ? delete x.headerSize : (x.headerSize = v))),
+        },
+        count('Trimmer Count (each side)', ro.trimmers, 'trimmers'),
+        count('King Stud Count (each side)', ro.kings, 'kings'),
+        { kind: 'info', label: 'Built', value: 'When wall framing is built (3D > Build Framing)' },
+      ],
+    });
   }
 
   // ---- Energy Values
