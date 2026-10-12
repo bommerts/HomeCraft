@@ -5,6 +5,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('desktop', {
   savePlan: (text, suggestedPath, saveAs) => ipcRenderer.invoke('plan:save', { text, suggestedPath, saveAs }),
   openPlan: () => ipcRenderer.invoke('plan:open'),
+  // Reopen a recent plan (main only accepts paths its own dialogs returned).
+  openPlanPath: (filePath) => ipcRenderer.invoke('plan:openPath', filePath),
   setTitle: (title) => ipcRenderer.invoke('window:set-title', title),
   // Generic, binary-safe file access (exports, imports, textures...).
   saveFile: (opts) => ipcRenderer.invoke('file:save', opts),

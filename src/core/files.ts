@@ -8,6 +8,8 @@ export interface DesktopApi {
   /** Save a plan as UTF-8 text; asks for a path when `saveAs` or no suggested path. */
   savePlan(text: string, suggestedPath: string | null, saveAs: boolean): Promise<string | null>;
   openPlan(): Promise<{ path: string; text: string } | null>;
+  /** Reopen a recent plan; main accepts only paths its own dialogs returned. */
+  openPlanPath?(path: string): Promise<{ path: string; text: string } | null>;
   setTitle(title: string): Promise<void>;
   /** Save any file through a native dialog. Returns the saved path or null. */
   saveFile(opts: { suggestedName: string; filters?: FileFilter[]; data: string | Uint8Array }): Promise<string | null>;

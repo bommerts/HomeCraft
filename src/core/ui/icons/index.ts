@@ -91,6 +91,18 @@ export function hasChiefIcon(id: string): boolean {
   return iconBody(id) !== null;
 }
 
+/**
+ * The designed icon for an id (central set, prefix rule, or the command's or
+ * tool's own SVG), without the lettered placeholder; undefined when there is
+ * none. Menus use this, so an item shows the same icon as its toolbar button.
+ */
+export function designedIcon(id: string): string | undefined {
+  const body = iconBody(id);
+  if (body) return svg(body);
+  const reg = (commands.get(id) as { icon?: string } | undefined)?.icon ?? tools.get(id)?.icon;
+  return reg && isSvgMarkup(reg) ? reg : undefined;
+}
+
 /** A lettered tile used when nothing else draws an id. */
 export function letterIcon(label: string): string {
   const ch = (label.replace(/[^A-Za-z0-9]/g, '')[0] ?? '?').toUpperCase();

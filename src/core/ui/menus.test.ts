@@ -287,6 +287,20 @@ describe('key router', () => {
   });
 });
 
+describe('menu icons', () => {
+  it('shows each item toolbar icon (Show Icons) and none when the preference is off', () => {
+    const { tops } = model.resolveMenus(fakeApp(), env);
+    for (const path of [['Edit', 'Undo'], ['Edit', 'Copy'], ['File', 'Save'], ['View', 'Library Browser'], ['Build', 'Door', 'Pocket Door']]) {
+      const n = find(tops, path);
+      if (!n) continue; // item named differently in this build
+      expect(n.icon, path.join(' > ')).toMatch(/^<svg/);
+    }
+    expect(find(tops, ['Edit', 'Undo'])?.icon).toMatch(/^<svg/);
+    const off = model.resolveMenus(fakeApp({ prefs: { get: (k: string) => (k === 'menuShowIcons' ? false : undefined) } }), env);
+    expect(find(off.tops, ['Edit', 'Undo'])?.icon).toBeUndefined();
+  });
+});
+
 describe('native template', () => {
   it('serialises labels, access keys, accelerators and toggles with unique ids', () => {
     const { tops } = model.resolveMenus(fakeApp(), { desktop: true, mac: false, native: true });

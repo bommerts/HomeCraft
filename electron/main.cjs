@@ -4,9 +4,46 @@
 
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme } = require('electron');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const path = require('node:path');
 
 const FILTERS = [{ name: 'Open 3D House Designer plan', extensions: ['house'] }];
+
+// Small JSON files under userData: the interface theme (applied before the
+// window is created, so it never starts in the wrong colours) and the plan
+// paths this process itself returned from its open/save dialogs (the only
+// paths File > Open Recent Documents may reopen).
+const stateFile = (name) => path.join(app.getPath('userData'), name);
+function readState(name, fallback) {
+  try {
+    return JSON.parse(fsSync.readFileSync(stateFile(name), 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+function writeState(name, value) {
+  fs.mkdir(app.getPath('userData'), { recursive: true })
+    .then(() => fs.writeFile(stateFile(name), JSON.stringify(value), 'utf8'))
+    .catch(() => {});
+}
+
+let knownPlans = null; // Set of resolved paths
+function knownPlanSet() {
+  if (!knownPlans) {
+    const list = readState('known-plans.json', []);
+    knownPlans = new Set(Array.isArray(list) ? list.filter((p) => typeof p === 'string') : []);
+  }
+  return knownPlans;
+}
+function rememberPlan(filePath) {
+  const set = knownPlanSet();
+  const p = path.resolve(filePath);
+  set.delete(p);
+  set.add(p);
+  // Keep the most recent 50.
+  while (set.size > 50) set.delete(set.values().next().value);
+  writeState('known-plans.json', [...set]);
+}
 
 // Window background before the page paints: the theme's chrome colour (theme.css --chrome).
 const windowBackground = () => (nativeTheme.shouldUseDarkColors ? '#2b2b2b' : '#f0f0f0');
@@ -67,6 +104,7 @@ ipcMain.handle('plan:save', async (event, { text, suggestedPath, saveAs }) => {
     filePath = result.filePath;
   }
   await fs.writeFile(filePath, text, 'utf8');
+  rememberPlan(filePath);
   return filePath;
 });
 
@@ -80,7 +118,21 @@ ipcMain.handle('plan:open', async (event) => {
   if (result.canceled || result.filePaths.length === 0) return null;
   const filePath = result.filePaths[0];
   const text = await fs.readFile(filePath, 'utf8');
+  rememberPlan(filePath);
   return { path: filePath, text };
+});
+
+// File > Open Recent Documents: reopen a .house file, but only one that main
+// itself returned from its open/save dialogs (never an arbitrary page-supplied path).
+ipcMain.handle('plan:openPath', async (_event, requested) => {
+  if (typeof requested !== 'string' || requested.length > 4096) return null;
+  const filePath = path.resolve(requested);
+  if (path.extname(filePath).toLowerCase() !== '.house' || !knownPlanSet().has(filePath)) return null;
+  try {
+    return { path: filePath, text: await fs.readFile(filePath, 'utf8') };
+  } catch {
+    return null;
+  }
 });
 
 function cleanFilters(filters) {
@@ -260,7 +312,12 @@ function cleanMenuItems(items, send, budget, depth = 0) {
       }
       const icon = menuIcon(it.icon);
       if (icon) item.icon = icon;
-      item.click = () => send(id);
+      // Electron flips a check box before calling click; undo that so only the
+      // page's reported state (sent back right after) sets the mark.
+      item.click = (mi) => {
+        if (mi && mi.type === 'checkbox') mi.checked = !mi.checked;
+        send(id);
+      };
     }
     out.push(item);
   }
@@ -330,11 +387,17 @@ ipcMain.on('menu:set', (event, items) => {
 // Interface colours (Preferences > Colors > Interface Colors): native dialogs
 // and the menu bar follow the page's System / Light / Dark choice.
 ipcMain.handle('theme:set', (_event, mode) => {
-  if (mode === 'system' || mode === 'light' || mode === 'dark') nativeTheme.themeSource = mode;
+  if (mode === 'system' || mode === 'light' || mode === 'dark') {
+    if (nativeTheme.themeSource !== mode) writeState('theme.json', { mode });
+    nativeTheme.themeSource = mode;
+  }
   for (const w of BrowserWindow.getAllWindows()) w.setBackgroundColor(windowBackground());
 });
 
 app.whenReady().then(() => {
+  // Electron does not persist themeSource: restore the saved choice before the window exists.
+  const saved = readState('theme.json', null);
+  if (saved && (saved.mode === 'system' || saved.mode === 'light' || saved.mode === 'dark')) nativeTheme.themeSource = saved.mode;
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

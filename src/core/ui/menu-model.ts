@@ -20,6 +20,27 @@ import {
   type TopSpec,
 } from './chief-menus';
 import { CHIEF_KEYMAP, formatKey, hotkeyText, keysFor, normalizeKey, toElectronAccelerator } from './hotkeys';
+import { designedIcon } from './icons';
+
+/** Side-window toggles share their toolbar button's icon. */
+const SIDE_WINDOW_ICONS: Record<string, string> = {
+  'library-browser': 'interior.library',
+  library: 'interior.library',
+  'project-browser': 'cameras.panel',
+  cameras: 'cameras.panel',
+  layers: 'panel.layers',
+  'window.side.library-browser': 'interior.library',
+  'window.side.project-browser': 'cameras.panel',
+  'window.side.layers': 'panel.layers',
+  'view.libraryBrowser': 'interior.library',
+  'view.projectBrowser': 'cameras.panel',
+  'view.layerDisplay': 'panel.layers',
+};
+
+/** The icon a menu item shows: its toolbar button's (Chief: Preferences > Appearance > Menus > Show Icons). */
+function menuIcon(id: string, own?: string): string | undefined {
+  return designedIcon(SIDE_WINDOW_ICONS[id] ?? id) ?? (own && own.trim().startsWith('<svg') ? own : undefined);
+}
 
 export interface MenuEnv {
   /** Running in the Electron desktop app. */
@@ -192,7 +213,7 @@ function refState(app: App, ref: string): RefState | null {
       label: t.label,
       enabled: true,
       checked: app.tool === t.id,
-      icon: t.icon,
+      icon: menuIcon(t.id, t.icon),
       description: (t as { description?: string }).description,
       run: () => app.setTool(t.id),
     };
@@ -206,6 +227,7 @@ function refState(app: App, ref: string): RefState | null {
       label: (p as { title?: string }).title ?? p.label,
       enabled: true,
       checked: sw?.isOpen ? safe(ref, () => !!sw.isOpen!(id), false) : undefined,
+      icon: menuIcon(id),
       run: () => (sw?.toggle ? sw.toggle(id) : app.ui.showPanel(id)),
     };
   }
@@ -222,7 +244,7 @@ function refState(app: App, ref: string): RefState | null {
     label: c.label,
     enabled: c.enabled ? safe(ref, () => c.enabled!(app), false) : true,
     checked: c.checked ? safe(ref + ':checked', () => c.checked!(app), false) : undefined,
-    icon: extra.icon,
+    icon: menuIcon(c.id, extra.icon),
     description: extra.description,
     run: () => app.runCommand(c.id),
   };
@@ -345,6 +367,8 @@ function boundKeys(): Set<string> {
 export function resolveMenus(app: App, env: MenuEnv): ResolvedMenus {
   const actions = new Map<string, () => void>();
   let bound: Set<string> | null = null;
+  // Preferences > Appearance > Menus > Show Icons (on by default).
+  const showIcons = safe('prefs', () => app.prefs?.get('menuShowIcons') !== false, true);
   const tops = layoutWithFallbacks();
 
   const resolveList = (items: MenuSpec[], parentKey: string): MenuNode[] => {
@@ -367,7 +391,7 @@ export function resolveMenus(app: App, env: MenuEnv): ResolvedMenus {
           if (!st) continue;
           const run = d.run ?? st.run;
           actions.set(key, run);
-          nodes.push({ key, type: 'item', label: '', access: -1, enabled: st.enabled, checked: d.checked ?? st.checked, raw: d.label });
+          nodes.push({ key, type: 'item', label: '', access: -1, enabled: st.enabled, checked: d.checked ?? st.checked, description: d.description, raw: d.label });
         }
         continue;
       }
@@ -401,7 +425,7 @@ export function resolveMenus(app: App, env: MenuEnv): ResolvedMenus {
         access: -1,
         enabled: !!st && st.enabled,
         checked: st?.checked,
-        icon: st?.icon,
+        icon: showIcons ? st?.icon : undefined,
         description: st?.description,
         hotkey,
         raw: s.label,
@@ -449,11 +473,23 @@ interface DynamicItem {
   label: string;
   ref: string;
   checked?: boolean;
+  description?: string;
   run?: () => void;
 }
 
-/** The open-view list (Window menu) and extra side windows (View menu). */
-function dynamicItems(app: App, source: 'windows' | 'side-windows'): DynamicItem[] {
+/** The open-view list (Window menu), extra side windows (View menu) and recent plans (File menu, desktop). */
+function dynamicItems(app: App, source: 'windows' | 'side-windows' | 'recent'): DynamicItem[] {
+  if (source === 'recent') {
+    const opener = app as unknown as { openPlanPath?: (p: string) => Promise<void>; files?: { desktop?: { openPlanPath?: unknown } } };
+    if (!opener.openPlanPath || !opener.files?.desktop?.openPlanPath) return [];
+    const list = safe('recentFiles', () => (app.prefs.get('recentFiles') ?? []) as string[], []);
+    return list.slice(0, 10).map((p, i) => ({
+      label: `&${(i + 1) % 10} ${(p.split(/[\\/]/).pop() ?? p).replace(/&/g, '&&')}`,
+      ref: `recent:${i}`,
+      description: p,
+      run: () => void opener.openPlanPath!(p),
+    }));
+  }
   if (source === 'side-windows') {
     return sidePanels
       .sorted()
@@ -498,7 +534,7 @@ export interface NativeItem {
 }
 
 /** The serialisable template the Electron main process builds the menu bar from. */
-export function toNativeTemplate(tops: MenuNode[], iconFor: (icon: string) => string | undefined = () => undefined): NativeItem[] {
+export function toNativeTemplate(tops: MenuNode[], iconFor: (icon: string, pressed: boolean) => string | undefined = () => undefined): NativeItem[] {
   const conv = (n: MenuNode): NativeItem => {
     if (n.type === 'sep') return { type: 'separator' };
     const item: NativeItem = {
@@ -514,7 +550,8 @@ export function toNativeTemplate(tops: MenuNode[], iconFor: (icon: string) => st
     if (n.role) item.role = n.role;
     if (n.topRole) item.role = n.topRole;
     if (n.icon && item.type === 'normal') {
-      const png = iconFor(n.icon);
+      // The active tool's icon is drawn pressed (a checked menu item with an image).
+      const png = iconFor(n.icon, !!(n.tool && n.checked));
       if (png) item.icon = png;
     }
     return item;

@@ -231,6 +231,25 @@ class AppImpl implements App {
     if (result.path) this.prefs.addRecent(result.path);
   }
 
+  /** File > Open Recent Documents (desktop): reopen a plan by path. */
+  async openPlanPath(path: string): Promise<void> {
+    const desktop = this.files.desktop;
+    if (!desktop?.openPlanPath || !(await this.confirmDiscard())) return;
+    const r = await desktop.openPlanPath(path);
+    if (!r) {
+      this.ui.toast(`Couldn't open ${path}`, 'error');
+      this.prefs.set('recentFiles', this.prefs.get('recentFiles').filter((p) => p !== path));
+      return;
+    }
+    try {
+      await this.loadPlan(JSON.parse(r.text), { path: r.path, confirm: false });
+    } catch (err) {
+      await this.ui.dialog({ title: "Couldn't open that file", body: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    this.prefs.addRecent(r.path);
+  }
+
   async savePlan(saveAs: boolean): Promise<void> {
     const text = JSON.stringify(this.store.data, null, 1);
     const revision = this.store.revision;

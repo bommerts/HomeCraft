@@ -44,7 +44,7 @@ export interface SepSpec {
 /** Items computed when the menu opens: the open-view list, extra side windows. */
 export interface DynamicSpec {
   kind: 'dynamic';
-  source: 'windows' | 'side-windows';
+  source: 'windows' | 'side-windows' | 'recent';
 }
 
 export type MenuSpec = ItemSpec | SubSpec | SepSpec | DynamicSpec;
@@ -123,7 +123,7 @@ const FILE: MenuSpec[] = [
   ]),
   I('&Open Plan…', 'file.open'),
   I('Open La&yout…', ['layout.open', 'view.layout']),
-  M('Open &Recent Documents', [I('Clear Recent Documents', 'file.clearRecent'), X('Clear Pinned Documents')]),
+  M('Open &Recent Documents', [{ kind: 'dynamic', source: 'recent' }, S, I('Clear Recent Documents', 'file.clearRecent'), X('Clear Pinned Documents')]),
   I('Open Sa&mple Plan', 'file.sample'),
   S,
   I('&Close View', ['window.closeView', 'view.close', 'cameras.exitView']),

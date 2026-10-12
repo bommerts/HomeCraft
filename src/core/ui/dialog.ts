@@ -22,6 +22,23 @@ export function isDialogOpen(): boolean {
   return stack.length > 0;
 }
 
+const stackListeners: (() => void)[] = [];
+
+/** Called whenever a modal dialog opens or closes (the native menu greys out while one is up). */
+export function onDialogStackChange(fn: () => void): void {
+  stackListeners.push(fn);
+}
+
+function stackChanged(): void {
+  for (const fn of stackListeners) {
+    try {
+      fn();
+    } catch (err) {
+      console.error(err);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Remembered sizes and positions (Preferences > Dialogs/Side Windows)
 
@@ -289,6 +306,7 @@ export function openFrame(opts: FrameOptions): DialogFrame {
       if (i >= 0) stack.splice(i, 1);
       window.removeEventListener('keydown', onKey, true);
       backdrop.remove();
+      stackChanged();
     },
   };
   const onKey = (e: KeyboardEvent): void => {
@@ -313,6 +331,7 @@ export function openFrame(opts: FrameOptions): DialogFrame {
   window.addEventListener('keydown', onKey, true);
   document.body.append(backdrop);
   stack.push(token);
+  stackChanged();
   return frame;
 }
 
