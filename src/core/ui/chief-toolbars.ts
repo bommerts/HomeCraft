@@ -50,7 +50,8 @@ export interface ToolbarSpec {
 
 export type RowSpec = ToolbarSpec[];
 
-const miss = (id: string, label: string): MissingSpec => ({ missing: true, id, label });
+/** A greyed placeholder for a Chief tool we do not have yet (every family entry is real at the moment). */
+export const miss = (id: string, label: string): MissingSpec => ({ missing: true, id, label });
 
 // ---------------------------------------------------------------- families
 

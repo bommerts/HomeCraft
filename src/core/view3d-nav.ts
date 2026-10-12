@@ -1052,6 +1052,36 @@ function registerNavCommands(): void {
       },
     });
   }
+  const tilts: [string, string, (n: View3DNav) => void][] = [
+    ['view3d.tiltUp', 'Tilt Camera Upward', (n) => n.tiltBy(0, n.rotateStep())],
+    ['view3d.tiltDown', 'Tilt Camera Downward', (n) => n.tiltBy(0, -n.rotateStep())],
+    ['view3d.turnLeft', 'Turn Camera Left', (n) => n.tiltBy(-n.rotateStep(), 0)],
+    ['view3d.turnRight', 'Turn Camera Right', (n) => n.tiltBy(n.rotateStep(), 0)],
+  ];
+  for (const [id, label, fn] of tilts) {
+    registerCommand({
+      id,
+      label,
+      menu: '3D/Tilt Camera',
+      order: 60,
+      description: `${label}: turns the camera in place by the Incremental Rotate Angle.`,
+      enabled: perspective,
+      run: (app) => {
+        const n = nav(app);
+        if (n) fn(n);
+      },
+    });
+  }
+}
+
+/**
+ * Core defaults for 3D > Camera View Options > Toggle Shadows and Hide
+ * Camera-Facing Exterior Walls. Registered once, at load, so a feature can
+ * replace them (the rendering feature keeps both in each view's rendering
+ * settings and applies them itself); unlike the navigation commands they
+ * are not registered again when features start.
+ */
+function registerViewOptionCommands(): void {
   registerCommand({
     id: 'view3d.shadows',
     label: 'Toggle Shadows',
@@ -1077,28 +1107,9 @@ function registerNavCommands(): void {
       app.view3d.hideFacingWalls = !app.view3d.hideFacingWalls;
     },
   });
-  const tilts: [string, string, (n: View3DNav) => void][] = [
-    ['view3d.tiltUp', 'Tilt Camera Upward', (n) => n.tiltBy(0, n.rotateStep())],
-    ['view3d.tiltDown', 'Tilt Camera Downward', (n) => n.tiltBy(0, -n.rotateStep())],
-    ['view3d.turnLeft', 'Turn Camera Left', (n) => n.tiltBy(-n.rotateStep(), 0)],
-    ['view3d.turnRight', 'Turn Camera Right', (n) => n.tiltBy(n.rotateStep(), 0)],
-  ];
-  for (const [id, label, fn] of tilts) {
-    registerCommand({
-      id,
-      label,
-      menu: '3D/Tilt Camera',
-      order: 60,
-      description: `${label}: turns the camera in place by the Incremental Rotate Angle.`,
-      enabled: perspective,
-      run: (app) => {
-        const n = nav(app);
-        if (n) fn(n);
-      },
-    });
-  }
 }
 
+registerViewOptionCommands();
 registerNavCommands();
 // Registered again when features start, after core/ui/chief-commands has registered
 // its global Mouse-Orbit/Pan/Dolly commands: these per-tab versions replace them.

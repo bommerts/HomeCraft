@@ -237,3 +237,16 @@ describe('techniques', () => {
     expect(techniqueTraits('glass').shadows).toBe(false);
   });
 });
+
+describe('3D view option commands', () => {
+  it('keeps the rendering feature\'s Toggle Shadows and Hide Camera-Facing Exterior Walls after the camera navigation re-registers', async () => {
+    const reg = await import('../../core/registry');
+    await import('../../core/view3d-nav');
+    await import('./index');
+    // Features start: camera navigation registers its per-tab commands again.
+    reg.features.get('core.camera-navigation')!.init!({} as never);
+    expect(reg.commands.get('view3d.shadows')!.menu).toBe('3D/Rendering');
+    expect(reg.commands.get('view3d.hideFacingWalls')!.menu).toBe('3D/Rendering');
+    expect(reg.commands.get('view3d.orbit')!.menu).toBe('3D/Move Camera With Mouse');
+  });
+});
