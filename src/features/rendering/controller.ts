@@ -15,6 +15,7 @@ import { applyHidden, hiddenForCamera } from './facing';
 import { isShown } from './meshdata';
 import { PathTracer } from './pathtracer';
 import { PostFX } from './postfx';
+import { quietBenignShaderWarnings } from './quiet';
 import type { RenderSettings, TechniqueId } from './settings';
 import { slicePlane, slicesOf } from './slider';
 import { SunController } from './sun';
@@ -67,6 +68,7 @@ export class RenderingController {
 
   constructor(readonly app: App) {
     const v = app.view3d;
+    quietBenignShaderWarnings();
     this.views = new ViewStates(app);
     const settings = (): RenderSettings => this.views.current();
     this.sun = new SunController(app, settings);
@@ -164,7 +166,7 @@ export class RenderingController {
     if (wantPt && !this.pt.active) void this.startPt();
     else if (!wantPt && this.pt.active) this.stopPt();
     this.applyToneMapping();
-    if (!this.pt.active) v.renderer.toneMappingExposure = r.exposure;
+    if (!this.pt.active) v.renderer.toneMappingExposure = r.exposure * techniqueTraits(raster).exposure;
     (v.scene.userData as { renderTechnique?: string }).renderTechnique = wantPt ? 'physically-based' : raster;
     const ptSig = JSON.stringify([r.ptBounces, r.ptTransBounces, r.ptEnvironment, r.ptNightEnvironment, r.ptOnlyBackdrop, r.backdrop, r.backdropImage, r.clouds, r.dof, r.fStop, r.focusDistance, r.sunlight, this.views.key]);
     if (ptSig !== this.ptSig) {
@@ -231,7 +233,8 @@ export class RenderingController {
     this.techniques.suspend(false);
     this.techniques.setOverlaysVisible(true);
     this.applyToneMapping();
-    this.app.view3d.renderer.toneMappingExposure = this.settings.exposure;
+    const r = this.settings;
+    this.app.view3d.renderer.toneMappingExposure = r.exposure * techniqueTraits(r.technique === 'pbr' ? 'standard' : r.technique).exposure;
     this.emit();
   }
 
@@ -287,7 +290,7 @@ export class RenderingController {
     if (Math.abs(fill.intensity - this.fillWritten) > 1e-6) this.fillBase = fill.intensity;
     const day = this.sun.state?.light.daylight ?? 1;
     // At night the fixtures light the room: little fill, so light pools and shadows show.
-    const k = r.interiorAmbient * (r.sunlight ? 0.12 + 0.88 * Math.min(1, day * 1.4) : 0.12);
+    const k = r.interiorAmbient * (r.sunlight ? 0.2 + 0.8 * Math.min(1, day * 1.4) : 0.2);
     const want = this.fillBase * k;
     fill.intensity = want;
     this.fillWritten = want;
@@ -486,7 +489,8 @@ export class RenderingController {
         const focus = r.focusDistance > 0 ? r.focusDistance : camera.position.distanceTo(this.app.view3d.orbit.target);
         this.postfx.render(camera, {
           ...fx,
-          aoIntensity: r.aoIntensity,
+          // Clay leans on its ambient occlusion (contact shadows where surfaces meet).
+          aoIntensity: r.technique === 'clay' ? Math.min(2, r.aoIntensity * 1.5) : r.aoIntensity,
           bloomStrength: r.bloomStrength,
           watercolorEdges: r.watercolorEdges,
           watercolorGrain: r.watercolorGrain,

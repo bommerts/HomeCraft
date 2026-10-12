@@ -306,9 +306,12 @@ export class SunController {
 
     // Background, fog and the generated sky (not in orthographic views: elevations use a plain backdrop).
     const ortho = !!(v.camera as THREE.OrthographicCamera).isOrthographicCamera;
-    const image = this.backdropTexture && !this.forceBackground ? this.backdropTexture : null;
+    // A technique's own background (white paper for Vector View...) replaces the generated sky; a
+    // backdrop the user chose for the view (an image, a custom color) still shows.
+    const image = this.backdropTexture;
     const showSky = !image && render.backdrop === 'sky' && this.skyAllowed && !ortho && !this.forceBackground;
-    const bg = this.forceBackground ?? (render.backdrop !== 'sky' && render.backgroundColor ? render.backgroundColor : light.horizon);
+    const custom = render.backdrop !== 'sky' && render.backgroundColor ? render.backgroundColor : null;
+    const bg = custom ?? this.forceBackground ?? light.horizon;
     if (image) {
       if (v.scene.background !== image) v.scene.background = image;
       (v.scene as THREE.Scene & { backgroundRotation?: THREE.Euler }).backgroundRotation?.set(0, (render.backdropRotation * Math.PI) / 180, 0);

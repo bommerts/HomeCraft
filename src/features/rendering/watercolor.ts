@@ -1,9 +1,15 @@
-// Watercolor post-process (display-space image in, painted image out):
-//   - colour bleed: the image is sampled through a low-frequency wobble so
-//     edges flow a little, and abstracted with a small blur
-//   - pigment density (Bousseau et al. 2006): C' = C - (C - C²)(d - 1),
-//     where d grows with turbulence (pooling), edge darkening and paper grain
-//   - paper: fine grain plus fibres, and a slight lift toward warm paper white
+// Watercolor post-process (display-space image in, painted image out),
+// after Bousseau et al. 2006 / Montesdeoca et al. 2017:
+//   - abstraction: fine texture detail is washed out (a wide disc average
+//     replaces the image where it is locally flat, edges are kept)
+//   - colour bleed: the lookup wobbles with low-frequency noise so washes
+//     run a little past their edges
+//   - pigment density, C' = C - (C - C²)(d - 1), where d grows with
+//     turbulence (pooling), edge darkening (pigment collecting at the rim of
+//     each wash), granulation (pigment settling in the paper's dips, more in
+//     dark washes) and paper grain
+//   - paper: fibres and grain, and unpainted paper showing through the
+//     lightest washes
 
 import * as THREE from 'three';
 
@@ -67,50 +73,45 @@ export const WatercolorShader = {
       vec2 frag = vUv * resolution / pixelScale;
 
       // Colour bleed: wobble the lookup with low-frequency noise.
-      vec2 wob = vec2( fbm( frag / 70.0 + 3.1 ), fbm( frag / 70.0 + 8.7 ) ) - 0.5;
-      vec2 uv = vUv + wob * px * pixelScale * 7.0 * bleed;
+      vec2 wob = vec2( fbm( frag / 60.0 + 3.1 ), fbm( frag / 60.0 + 8.7 ) ) - 0.5;
+      vec2 uv = vUv + wob * px * pixelScale * 8.0 * bleed;
 
-      // Abstraction: a small blur (smooths fine texture detail like a wet wash).
-      float r = 1.6 * pixelScale;
-      vec3 c = tap( uv ) * 0.28;
-      c += tap( uv + vec2( r, 0.0 ) * px ) * 0.12;
-      c += tap( uv - vec2( r, 0.0 ) * px ) * 0.12;
-      c += tap( uv + vec2( 0.0, r ) * px ) * 0.12;
-      c += tap( uv - vec2( 0.0, r ) * px ) * 0.12;
-      c += tap( uv + vec2( r, r ) * px ) * 0.06;
-      c += tap( uv - vec2( r, r ) * px ) * 0.06;
-      c += tap( uv + vec2( r, -r ) * px ) * 0.06;
-      c += tap( uv - vec2( r, -r ) * px ) * 0.06;
+      // Abstraction: a small and a wide disc average. Where the two agree the
+      // area is flat (texture detail): take the wide wash. Edges keep the small one.
+      vec3 c0 = tap( uv );
+      vec3 small = c0 * 0.2;
+      vec3 wide = vec3( 0.0 );
+      float rs = 1.5 * pixelScale;
+      float rw = ( 3.5 + 2.5 * bleed ) * pixelScale;
+      for ( int i = 0; i < 8; i ++ ) {
+        float a = float( i ) * 0.785398 + 0.3;
+        vec2 d = vec2( cos( a ), sin( a ) );
+        small += tap( uv + d * rs * px ) * 0.1;
+        wide += tap( uv + d * rw * px ) * 0.08 + tap( uv + d * rw * 0.5 * px ) * 0.045;
+      }
+      float edge = clamp( length( small - wide ) * 4.0, 0.0, 1.0 );
+      vec3 c = mix( wide, small, smoothstep( 0.15, 0.6, edge ) );
 
-      // Edge darkening: pigment collects where the wash changes (Sobel on luminance).
-      float e = 1.3 * pixelScale;
-      float tl = luma( tap( uv + vec2( -e, e ) * px ) );
-      float tc = luma( tap( uv + vec2( 0.0, e ) * px ) );
-      float tr = luma( tap( uv + vec2( e, e ) * px ) );
-      float ml = luma( tap( uv + vec2( -e, 0.0 ) * px ) );
-      float mr = luma( tap( uv + vec2( e, 0.0 ) * px ) );
-      float bl = luma( tap( uv + vec2( -e, -e ) * px ) );
-      float bc = luma( tap( uv + vec2( 0.0, -e ) * px ) );
-      float br = luma( tap( uv + vec2( e, -e ) * px ) );
-      float gx = ( tr + 2.0 * mr + br ) - ( tl + 2.0 * ml + bl );
-      float gy = ( tl + 2.0 * tc + tr ) - ( bl + 2.0 * bc + br );
-      float edge = smoothstep( 0.04, 0.45, sqrt( gx * gx + gy * gy ) );
+      // Edge darkening: pigment collects at the rim of a wash (where it meets a lighter one).
+      float rim = clamp( ( luma( wide ) - luma( small ) ) * 6.0, 0.0, 1.0 ) + edge * 0.35;
 
-      // Turbulence (pooling) and paper grain.
-      float turb = fbm( frag / 110.0 ) - 0.5;
-      float paper = vnoise( frag / 1.7 ) * 0.55 + vnoise( frag / 4.5 ) * 0.45 - 0.5;
+      // Turbulence (pooling), granulation and paper grain.
+      float turb = fbm( frag / 90.0 ) - 0.5;
+      float gran = vnoise( frag / 2.2 ) * 0.6 + vnoise( frag / 6.0 ) * 0.4 - 0.5;
+      float paper = vnoise( frag / 1.6 ) * 0.5 + vnoise( frag / 4.0 ) * 0.5 - 0.5;
       float fibre = vnoise( vec2( frag.x / 2.0, frag.y / 26.0 ) + fbm( frag / 40.0 ) * 6.0 ) - 0.5;
+      float dark = 1.0 - luma( c );
 
-      float density = 1.0 + turb * 0.55 + edge * 0.55 * edgeStrength + paper * 0.32 * grain;
+      float density = 1.0 + turb * 0.7 + rim * 0.75 * edgeStrength + gran * 0.45 * grain * ( 0.3 + dark ) + paper * 0.2 * grain;
       vec3 col = c - ( c - c * c ) * ( density - 1.0 );
 
-      // Wash toward paper: lift and slightly desaturate, warm paper white.
+      // Wash toward paper: lift and soften the colour, warm paper white.
       vec3 paperWhite = vec3( 0.985, 0.97, 0.94 );
-      col = mix( col, vec3( luma( col ) ), 0.1 );
-      col = mix( col, paperWhite, 0.07 );
-      col *= 1.0 + fibre * 0.035 * grain;
+      col = mix( col, vec3( luma( col ) ), 0.12 );
+      col = mix( col, paperWhite, 0.1 );
+      col *= 1.0 + fibre * 0.04 * grain;
       // Unpainted paper shows through the lightest washes.
-      col = mix( col, paperWhite, smoothstep( 0.9, 1.0, luma( c ) ) * 0.6 );
+      col = mix( col, paperWhite, smoothstep( 0.86, 1.0, luma( c ) ) * 0.7 );
 
       gl_FragColor = vec4( clamp( col, 0.0, 1.0 ), 1.0 );
     }

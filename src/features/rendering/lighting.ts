@@ -27,7 +27,9 @@ export interface Daylight {
 /** Base intensities, matched to the core 3D view's defaults. */
 export const SUN_INTENSITY = 2.6;
 export const HEMI_INTENSITY = 1.45;
-const MOON_INTENSITY = 0.3;
+// Moonlight is dim (the electrical feature also treats a key light under 0.15 as "the sun is
+// down" and switches the interior lights on).
+const MOON_INTENSITY = 0.14;
 const NIGHT_HEMI = 0.4;
 
 export function smoothstep(a: number, b: number, x: number): number {

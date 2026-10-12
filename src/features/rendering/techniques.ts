@@ -84,17 +84,21 @@ export interface TechniqueTraits {
   sketch: boolean;
   /** Sky fill scale (more contrast in Clay). */
   ambient: number;
+  /** Exposure multiplier (Clay's light surfaces would otherwise burn out). */
+  exposure: number;
 }
 
 export function techniqueTraits(id: TechniqueId): TechniqueTraits {
-  const base: TechniqueTraits = { edges: false, swap: false, shadows: true, background: null, flat: false, ao: false, sketch: false, ambient: 1 };
+  const base: TechniqueTraits = { edges: false, swap: false, shadows: true, background: null, flat: false, ao: false, sketch: false, ambient: 1, exposure: 1 };
   switch (id) {
     case 'clay':
-      return { ...base, swap: true, ao: true, ambient: 0.6 };
+      // Soft grey creases (like the shading of a clay model's edges) over strong ambient occlusion.
+      return { ...base, edges: true, swap: true, ao: true, ambient: 0.55, exposure: 0.8 };
     case 'glass':
       return { ...base, edges: true, swap: true, shadows: false, background: '#f3f6fa', flat: true };
     case 'technical':
-      return { ...base, edges: true, swap: true, flat: true };
+      // An illustration on white (the generated sky, untoned, turned cyan).
+      return { ...base, edges: true, swap: true, flat: true, background: '#ffffff' };
     case 'lines':
       return { ...base, edges: true, swap: true, flat: true, background: '#ffffff' };
     case 'handdrawn':
@@ -209,11 +213,13 @@ const NPR_MAIN = /* glsl */ `
 		float k = nprContrast > 0.5 ? 0.66 + 0.34 * ( 0.5 + 0.5 * dot( nprW, normalize( vec3( -0.42, 0.78, 0.46 ) ) ) ) : 1.0;
 		nprCol = nprBase * k * mix( 1.0, nprSh, nprShadow );
 	} else {
-		// Technical Illustration (Gooch): warm toward the key light, cool away from it.
+		// Technical Illustration (Gooch): warm toward the key light, cool away from it, over a
+		// lightened material colour (an illustration, not a photograph).
 		float t = clamp( 0.5 + 0.5 * dot( nprN, nprL ), 0.0, 1.0 ) * mix( 1.0, nprSh, nprShadow );
-		vec3 warmC = mix( nprBase, nprWarm, nprWarmBlend );
-		vec3 coolC = mix( nprBase * 0.85, nprCool, nprCoolBlend );
-		nprCol = mix( coolC, warmC, t );
+		vec3 base = mix( nprBase, vec3( 1.0 ), 0.3 );
+		vec3 warmC = mix( base, nprWarm, nprWarmBlend );
+		vec3 coolC = mix( base * 0.78, nprCool, nprCoolBlend );
+		nprCol = mix( coolC, warmC, t ) * ( 0.84 + 0.2 * t );
 		vec3 nprR = reflect( -nprL, nprN );
 		float spec = pow( max( dot( nprR, normalize( vViewPosition ) ), 0.0 ), 28.0 ) * nprSh;
 		nprCol += vec3( 0.35 ) * spec;
@@ -221,10 +227,11 @@ const NPR_MAIN = /* glsl */ `
 	gl_FragColor = vec4( nprCol, diffuseColor.a );
 `;
 
-function nprMaterial(color: THREE.Color, side: THREE.Side): THREE.MeshLambertMaterial {
+/** `mode` fixes this material's look (0 Vector View, 1 Technical Illustration) instead of following the technique. */
+function nprMaterial(color: THREE.Color, side: THREE.Side, mode?: number): THREE.MeshLambertMaterial {
   const m = new THREE.MeshLambertMaterial({ color, side, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
   m.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, npr);
+    Object.assign(shader.uniforms, npr, mode === undefined ? {} : { nprMode: { value: mode } });
     shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>\n${NPR_PARS}`).replace('#include <opaque_fragment>', NPR_MAIN);
   };
   m.customProgramCacheKey = () => 'technique-npr';
@@ -254,6 +261,14 @@ export class TechniqueController {
     private settings: () => RenderSettings,
   ) {
     this.edges.name = 'technique-edges';
+    // Lines sit exactly on the surfaces' edges: pull them a little toward the camera so they win the
+    // depth test against materials that are not offset (Watercolor and Hand Drawn Lines on Top keep
+    // the standard materials; a roof's hips and ridges were lost in the wash).
+    for (const m of [this.lineMat, this.sketchMat]) {
+      m.polygonOffset = true;
+      m.polygonOffsetFactor = -1;
+      m.polygonOffsetUnits = -4;
+    }
     app.view3d.scene.add(this.edges);
     app.view3d.onRebuild.push(() => this.onRebuild());
     app.view3d.frameHooks.push(() => this.syncVisibility());
@@ -413,7 +428,8 @@ export class TechniqueController {
       case 'glass':
         return this.mat('ground-glass', () => new THREE.MeshBasicMaterial({ color: '#f3f6fa' }));
       case 'technical':
-        return this.mat('ground-ti', () => nprMaterial(new THREE.Color('#e9e6dc'), THREE.FrontSide));
+        // A neutral paper-like ground that still shows the shadows.
+        return this.mat('ground-ti', () => nprMaterial(new THREE.Color('#f1efe8'), THREE.FrontSide, 0));
       case 'lines':
         return this.mat('ground-lines', () => nprMaterial(new THREE.Color('#ffffff'), THREE.FrontSide));
       case 'handdrawn':
@@ -502,10 +518,18 @@ export class TechniqueController {
     const m = this.lineMat;
     const tech = this.active;
     m.linewidth = r.lineWidth;
-    m.transparent = tech === 'glass' || tech === 'watercolor';
-    m.opacity = tech === 'glass' ? 0.85 : tech === 'watercolor' ? 0.55 : 1;
+    // Glass House lines are drawn opaque, before the see-through faces: in the transparent pass the
+    // faces of the roof (drawn in no reliable order) hid its hip and ridge lines.
+    const transparent = tech === 'watercolor';
+    if (m.transparent !== transparent) {
+      m.transparent = transparent;
+      m.needsUpdate = true;
+    }
+    // Watercolor: pencil lines under the wash, strong enough to keep hips and ridges readable.
+    m.opacity = tech === 'watercolor' ? 0.72 : 1;
     if (tech === 'glass') m.color.set(new THREE.Color(r.glassColor).multiplyScalar(0.55));
     else if (tech === 'watercolor') m.color.set('#4a4339');
+    else if (tech === 'clay') m.color.set('#a39d92');
     else m.color.set(tech === 'lines' ? '#1a1a1a' : '#202020');
     this.sketchMat.color.set(r.hdColor);
     this.sketchMat.opacity = tech === 'handdrawn' ? 0.92 : 0.8;
@@ -607,7 +631,7 @@ export class TechniqueController {
     // Keep lines the same weight relative to the image when capturing at a larger size.
     const r = this.settings();
     const scale = Math.max(1, size.y / Math.max(1, cssH));
-    const k = this.active === 'watercolor' ? 0.8 : 1;
+    const k = this.active === 'watercolor' ? 0.8 : this.active === 'clay' ? 0.7 : 1;
     this.lineMat.linewidth = r.lineWidth * k * scale;
     this.sketchMat.linewidth = r.hdThickness * scale;
   }

@@ -206,7 +206,19 @@ export class PathTracer {
       const v = this.app.view3d;
       v.ensureBuilt();
       if (!this.tracer) {
-        this.tracer = new this.mod.WebGLPathTracer(v.renderer);
+        // The library's constructor builds an empty scene with options three-mesh-bvh and three.js
+        // have since renamed (we pass the new names from configure()): keep those notices quiet.
+        const warn = console.warn;
+        console.warn = (...args: unknown[]) => {
+          const m = String(args[0] ?? '');
+          if (m.includes('maxLeafTris') || m.includes('THREE.Clock')) return;
+          warn.apply(console, args);
+        };
+        try {
+          this.tracer = new this.mod.WebGLPathTracer(v.renderer);
+        } finally {
+          console.warn = warn;
+        }
         this.patchClamp();
       }
       this.configure();

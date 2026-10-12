@@ -14,6 +14,7 @@ import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
 import { newId, type PlanData } from '../../core/model';
+import { registerEditTool } from '../../core/edit-tools';
 import {
   registerDrawer,
   registerEntityType,
@@ -182,18 +183,20 @@ function drawAngle(app: App, d: DrawingBuilder, s: SunAngle, color: string): voi
   const hs = Math.max(4, Math.min(s.length * 0.22, 14 / zoom));
   const n = { x: -dir.y, y: dir.x };
   const base = { x: head.x - dir.x * hs, y: head.y - dir.y * hs };
+  // The arrow points toward the sun (its Solar Direction from north); a small sun sits past the arrowhead.
   d.line(s.at, base, { color, width: 1.5, dash: below ? [6, 4] : undefined });
   d.polygon([head, { x: base.x + n.x * hs * 0.45, y: base.y + n.y * hs * 0.45 }, { x: base.x - n.x * hs * 0.45, y: base.y - n.y * hs * 0.45 }], { fill: color, stroke: { color, width: 1 } });
-  // A small sun at the tail.
-  const r = hs * 0.42;
-  d.circle(s.at, r, { fill: '#ffffff', stroke: { color, width: 1.25 } });
+  d.circle(s.at, hs * 0.12, { fill: color });
+  const r = hs * 0.38;
+  const sc = { x: head.x + dir.x * r * 2.4, y: head.y + dir.y * r * 2.4 };
+  d.circle(sc, r, { fill: below ? '#ffffff' : '#f5c542', stroke: { color, width: 1.25 } });
   for (let i = 0; i < 8; i++) {
     const a = (i * Math.PI) / 4;
-    d.line({ x: s.at.x + Math.cos(a) * r * 1.35, y: s.at.y + Math.sin(a) * r * 1.35 }, { x: s.at.x + Math.cos(a) * r * 1.9, y: s.at.y + Math.sin(a) * r * 1.9 }, { color, width: 1 });
+    d.line({ x: sc.x + Math.cos(a) * r * 1.35, y: sc.y + Math.sin(a) * r * 1.35 }, { x: sc.x + Math.cos(a) * r * 1.9, y: sc.y + Math.sin(a) * r * 1.9 }, { color, width: 1 });
   }
   if (s.showDate) {
     const h24 = ['mm', 'cm', 'm'].includes(String(app.prefs?.get('units')));
-    const at = { x: head.x + dir.x * hs * 0.6, y: head.y + dir.y * hs * 0.6 };
+    const at = { x: sc.x + dir.x * r * 2.4, y: sc.y + dir.y * r * 2.4 };
     const align = dir.x > 0.35 ? 'left' : dir.x < -0.35 ? 'right' : 'center';
     const baseline = dir.y > 0.35 ? 'top' : dir.y < -0.35 ? 'bottom' : 'middle';
     d.text(at, angleLabel(s, h24), { size: Math.max(4, 8 / Math.sqrt(zoom)), color, align, baseline, bg: 'rgba(255,255,255,0.75)' });
@@ -470,6 +473,38 @@ function inputField(label: string, type: string, value: string, set: (v: string)
   };
 }
 
+/** Make Shadow / Delete Shadow side by side (one widget: Specification dialogs drop plain Delete buttons). */
+function shadowButtons(app: App, id: string): Field {
+  return {
+    kind: 'custom',
+    render(box) {
+      const row = document.createElement('div');
+      row.className = 'fld fld-custom rnd-shadow-buttons';
+      const mk = (label: string, run: () => void): HTMLButtonElement => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'fld-button';
+        b.textContent = label;
+        b.addEventListener('click', run);
+        return b;
+      };
+      const del = mk('Delete Shadow', () => {
+        deleteShadow(app, id);
+        del.disabled = true;
+      });
+      del.disabled = !hasShadow(app, id);
+      row.append(
+        mk('Make Shadow', () => {
+          makeShadow(app, id);
+          del.disabled = !hasShadow(app, id);
+        }),
+        del,
+      );
+      box.append(row);
+    },
+  };
+}
+
 function toTime(m: number): string {
   return `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 }
@@ -518,8 +553,7 @@ export function sunAngleSections(app: App, id: string): PropSection[] {
       fields: [
         { kind: 'length', label: 'Length of Plan Symbol', value: s.length, min: 6, set: (v) => edit(app, id, (x) => (x.length = Math.max(6, v))) },
         { kind: 'checkbox', label: 'Show Date on Sun Angle', value: s.showDate, set: (v) => edit(app, id, (x) => (x.showDate = v)) },
-        { kind: 'button', label: 'Make Shadow', run: () => void makeShadow(app, id) },
-        { kind: 'button', label: 'Delete Shadow', run: () => deleteShadow(app, id) },
+        shadowButtons(app, id),
         { kind: 'checkbox', label: 'Always Update', value: s.alwaysUpdate, set: (v) => edit(app, id, (x) => (x.alwaysUpdate = v)) },
       ],
     },
@@ -586,6 +620,30 @@ registerProps({
         { kind: 'button', label: 'Make Shadow', run: () => void makeShadow(app, ref.id) },
       ],
     };
+  },
+});
+
+// Edit Toolbar: Make Shadow / Delete Shadow for a selected Sun Angle [M p.1219].
+registerEditTool({
+  id: 'sunangle.makeShadow',
+  label: 'Make Shadow',
+  icon: 'sun-angle',
+  order: 210,
+  types: ['sunangle'],
+  description: 'Draw (or redraw) the sun shadow of the selected Sun Angle in plan view.',
+  run: (app, refs) => {
+    for (const r of refs) makeShadow(app, r.id);
+  },
+});
+registerEditTool({
+  id: 'sunangle.deleteShadow',
+  label: 'Delete Shadow',
+  icon: 'sun-angle',
+  order: 211,
+  types: ['sunangle'],
+  enabled: (app, refs) => refs.some((r) => hasShadow(app, r.id)),
+  run: (app, refs) => {
+    for (const r of refs) deleteShadow(app, r.id);
   },
 });
 
