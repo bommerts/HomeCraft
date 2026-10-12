@@ -147,7 +147,7 @@ module load or in `init()`.
 | `registerFeature({id, init})` | one-time setup with the running `App` |
 | `registerEntityType` | a selectable kind of thing (move/rotate/delete/copy/handles) |
 | `registerProps` | property-panel sections for an entity type (or `'*'`) |
-| `registerTool`, `registerToolGroup` | plan editing tools (optional `rightDrag`, `cancel`; see Tools below) and toolbar groups |
+| `registerTool`, `registerToolGroup` | plan editing tools (optional `rightDrag`, `cancel`, `subMode`; see Tools below) and toolbar groups |
 | `registerCommand` | menu items with optional shortcuts |
 | `registerLayer` | drawing layers (2D and 3D visibility, layer sets) |
 | `registerDrawer` | 2D display-list output for a level |
@@ -186,13 +186,20 @@ Notes on some of these:
   cut the ceiling below them.
 - **Tools**: `rightDrag: true` makes a right-button drag a drawing gesture
   for a tool other than Select Objects (pointerDown at the press point once
-  the pointer moves more than 3 px, then pointerMove and pointerUp, all
-  with button 2 and no contextual menu; a right click stays a right click).
+  the pointer moves more than 6 px, then pointerMove and pointerUp, all
+  with button 2 and no contextual menu; a right click, or a right press
+  that moves less, stays a right click).
   `cancel(app)` ends the gesture or chain in progress; the editor calls it
-  for two mouse buttons and for a pointercancel after a press the tool
+  for two mouse buttons, and for a pointercancel or a lost release (a move
+  with no button down, a lost pointer capture, the window losing the focus,
+  a new press) after a press the tool
   received, and `installChiefHotkeys` on every floor change (after the
   floor has changed), so it must be harmless with nothing in progress. A
   tool without `cancel` gets an Esc `keyDown` from the editor instead.
+  `subMode: true` marks an Edit Toolbar click mode (a mode of the
+  selection, kept out of the Esc tool history); an internal tool (no group
+  or menu) that an Edit Toolbar entry switches to as it runs gets it
+  automatically (`runEditTool`), unless it sets `subMode: false`.
 - **Workspace views**: each opens as a view tab; `key` is a global shortcut
   that opens the view (classic hotkey preset only);
   `keyDown(app, e)` sees keys first while the view is showing. Plan editing
@@ -225,7 +232,9 @@ Notes on some of these:
   `filter` limits the candidates, e.g. walls only for a wall tool's click),
   `pickAllAt(p)` (every candidate, best first; Select Next Object cycles
   them), `gestureActive` (true from a left or right press in the plan
-  until its release, and while a two-button cancel waits for every button
+  until its release, or until a move with no button down, a lost pointer
+  capture or the window losing the focus shows the release was lost, and
+  while a two-button cancel waits for every button
   to come up; a middle-button pan does not count) and `escHooks` (asked by
   Esc after a drag is cancelled and before the selection is cleared; return
   true to take the Esc). Switching to any tool other than Select clears the
@@ -236,7 +245,8 @@ Notes on some of these:
   angle ray, and an on-wall snap lands where the ray crosses the wall's
   centreline. `SnapOptions.joinDistance` joins the end to another wall's end,
   else its centreline, when the pointer is within that distance or the
-  other wall's thickness, whichever is larger, even with Object Snaps off.
+  other wall's thickness, whichever is larger, even with Object Snaps off
+  (never onto `from`, the corner the wall starts at).
   `editor.pressHooks` lets a feature claim a mouse press in the select tool
   before hit-testing (walls use it to drag a corner when the press is on a
   wall near its end, and that wall turns about its far end at Allowed
@@ -245,31 +255,39 @@ Notes on some of these:
   once the mouse moves, a plain click still selects.
 - **Select tool behaviour** (Chief [M p.258-261]): a click selects within
   the Snap Distance (Preferences > Snap Properties, default 12 screen px):
-  objects with `pick > 0` within 4 px by highest `pick`, then the nearest,
+  objects with `pick > 0` within 4 px (the Snap Distance when smaller) by
+  highest `pick`, then the nearest,
   then the last drawn; else the nearest selectable object within the Snap
   Distance; rooms (`pick <= 0`) only as background. Shift+click or
   Ctrl+click adds, Ctrl+click on a selected object removes it; drag on a
   selected/unselected entity moves it (`EntityType.drag` for a single
-  selection, else `translate` with a grid-rounded delta; Ctrl moves off the
-  grid); handles of a single selection win over hits (a single straight
+  selection, else `translate` with a grid-rounded delta from the plan as
+  the drag found it, so the way the pointer went does not matter
+  (`translateDrag` in core/plan-handles.ts, also Copy/Paste drags); Ctrl
+  moves off the grid); handles of a single selection win over hits (a single straight
   wall also shows Chief's Rotate handle); dragging from empty space or a
   `pick <= 0` background (rooms) is a marquee whose mode is the Edit
   preference Marquee Select (Contained by default, Intersected, Center);
   Shift+drag and Ctrl+drag are marquees even when they start on an object:
   Shift adds, Ctrl toggles. Tab (Select Next Object) selects the next of
-  `pickAllAt` at the last left click; it leaves a group selection alone. A
+  `pickAllAt` at the last left or right click; it leaves a group selection alone. A
   right-click selects whatever tool is active (the tool stays) and opens the
   contextual menu (Preferences > Appearance > Contextual Menus). Two mouse
   buttons pressed together (a press or move that carries both) cancel like
   Esc: the drag, marquee or tool gesture ends (the tool's `cancel`), and so
-  does the selection when nothing was being dragged; the rest of that
-  gesture is ignored until every button is up. A pointercancel ends the
+  does the selection when nothing was being dragged (an Edit Toolbar click
+  mode, as with Esc, returns to Main Edit Mode with it); the rest of that
+  gesture is ignored until every button is up. A pointercancel, or a
+  release that never reached the plan (a move with no button down, a lost
+  pointer capture, the window losing the focus), ends the
   gesture the same way but never the selection. The middle button is the
   only pan (Space+drag is gone: Space is Select Objects). Keys: Delete; Esc
   cancels, then `escHooks` (Copy/Paste and Multiple Copy return to Main Edit
   Mode), clears the selection, else returns to the previous tool
-  (`stepToolHistory`, Shift+Esc forward; an Edit Toolbar click mode counts
-  as Select Objects in that history, so Esc never brings one back); arrows
+  (`stepToolHistory`, Shift+Esc forward, once for a held Esc; an Edit
+  Toolbar click mode
+  (`Tool.subMode`) counts as Select Objects in that history, so Esc never
+  brings one back); arrows
   nudge the selection by the Snap Grid Unit, Shift+arrow by the Reference
   Grid (48", 1 m metric), and with nothing selected scroll the plan 12"
   (300 mm); Ctrl+C/X/A and Ctrl+V = Paste mode (`beginPasteMode`: the copy
@@ -298,7 +316,11 @@ Notes on some of these:
   `stopWhenConnected`, default true). With a wall tool, a press away from
   walls while something is selected only clears the selection (Chief,
   Selecting Objects > Right-Clicking); the straight and curved wall tools do
-  this through `deselectOnly` in walls/chain.ts.
+  this through `deselectOnly` in walls/chain.ts. With any other drawing
+  tool (no `rightDrag`), the editor does it for an object selected by a
+  right-click, on the first left press only: a press away from every object
+  (rooms are background) only clears it, and a double-click that press is
+  part of is ignored; a press on an object clears it and goes to the tool.
 - **Hit-testing (core/render2d.ts)**: `rankHits(prims, p, tol, zoom,
   near?)` lists every entity at p, best first, one primitive each:
   selectable ones (`pick > 0`) within `tol` by highest `pick`, then the

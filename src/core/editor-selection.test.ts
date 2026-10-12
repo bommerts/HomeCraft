@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { createTestEditor, type TestEditor } from './editor-test-env';
 import { addWall } from './model';
+import { editTools, runEditTool } from './edit-tools';
 import { installEditTools, selectNext } from './edit-tools-builtin';
 import { layers } from './registry';
 import { EDIT_PREFS_KEY } from './view-colors';
@@ -79,6 +80,19 @@ describe('click tolerance and picking', () => {
     t.click(P(120, 11));
     expect(t.sel()).toEqual([]);
     t.app.prefs.set(EDIT_PREFS_KEY, {});
+  });
+
+  it('a Snap Distance below 4 px narrows the click too (Chief: a lower value helps with small objects)', async () => {
+    const t = await editor();
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.app.prefs.set(EDIT_PREFS_KEY, { snapDistance: 2 });
+    t.setTool('select');
+    // The wall face is at y = 3: 5 px beside it is beyond 2 px (and its outline).
+    t.click(P(120, 8));
+    expect(t.sel()).toEqual([]);
+    expect(t.editor.pickAt(P(120, 8))).toBeNull();
+    t.click(P(120, 4));
+    expect(t.sel()).toEqual([`wall:${id}`]);
   });
 
   it('pickAt returns what a click selects, optionally filtered by type', async () => {
@@ -165,6 +179,52 @@ describe('nudging with the arrow keys', () => {
   });
 });
 
+describe('moving a group', () => {
+  /** A 360" x 240" box with a partition across it at y = 120 (7 walls); top and bottom selected. */
+  async function box(): Promise<{ t: TestEditor; before: string[]; undo: number }> {
+    const t = await editor();
+    wall(t, P(0, 0), P(360, 0));
+    wall(t, P(360, 0), P(360, 240));
+    wall(t, P(360, 240), P(0, 240));
+    wall(t, P(0, 240), P(0, 0));
+    wall(t, P(0, 120), P(360, 120));
+    const before = t.walls();
+    expect(before).toHaveLength(7);
+    t.setTool('select');
+    t.click(P(180, 0));
+    t.click(P(180, 240), { shift: true });
+    expect(t.sel()).toHaveLength(2);
+    return { t, before, undo: t.app.store.history().undo.length };
+  }
+
+  /** Press at a, go down by 10" steps to `depth` below it and back up to a, then release. */
+  function downAndBack(t: TestEditor, a: { x: number; y: number }, depth: number): void {
+    t.move(a, { buttons: 0 });
+    t.down(a);
+    for (let y = 10; y <= depth; y += 10) t.move(P(a.x, a.y + y));
+    for (let y = depth - 10; y >= 0; y -= 10) t.move(P(a.x, a.y + y));
+    t.up(a);
+  }
+
+  it('lands where the pointer is, whatever the way: over the partition and back changes nothing', async () => {
+    const { t, before, undo } = await box();
+    // The group's Move handle, at the centre of the two walls.
+    downAndBack(t, P(180, 120), 150);
+    expect(t.walls()).toEqual(before);
+    expect(t.app.store.history().undo.length).toBe(undo);
+  });
+
+  it('a Copy/Paste drag over the partition and back leaves the walls and no copies', async () => {
+    const { t, before, undo } = await box();
+    installEditTools(t.app);
+    runEditTool(t.app, editTools.get('edit.copyPaste')!, t.app.selection);
+    // A drag on the top wall itself, which is selected.
+    downAndBack(t, P(100, 0), 150);
+    expect(t.walls()).toEqual(before);
+    expect(t.app.store.history().undo.length).toBe(undo);
+  });
+});
+
 describe('group rotate handle', () => {
   /** Two walls selected; drag the group rotate handle by `deg` degrees about the group centre. */
   const rotate = async (deg: number, mods: { shift?: boolean; ctrl?: boolean }): Promise<number> => {
@@ -228,5 +288,28 @@ describe('Select Next Object (Tab)', () => {
     expect(t.sel()[0]).toMatch(/^room:/);
     selectNext(t.app);
     expect(t.sel()).toEqual([`wall:${top}`]);
+  });
+
+  it('cycles at a right click that selected (Chief: a right-click selects whatever tool is active)', async () => {
+    const t = await editor();
+    const a = wall(t, P(0, 0), P(240, 0));
+    const b = wall(t, P(400, 300), P(600, 300));
+    const c = wall(t, P(600, 300), P(600, 500));
+    installEditTools(t.app);
+    // The contextual menu's right click selects what is under the pointer (core/ui/contextmenu.ts).
+    t.editor.onContextClick = (_e, _client, hit) => {
+      if (hit) t.app.select(hit);
+    };
+    t.setTool('select');
+    t.click(P(120, 0));
+    expect(t.sel()).toEqual([`wall:${a}`]);
+    // A right click on the corner of walls B and C.
+    t.click(P(600, 300), { button: 2 });
+    const first = t.sel()[0];
+    expect([`wall:${b}`, `wall:${c}`]).toContain(first);
+    // Tab: the other wall at that corner, never wall A at the older left click.
+    selectNext(t.app);
+    expect(t.sel()).toHaveLength(1);
+    expect([`wall:${b}`, `wall:${c}`].filter((r) => r !== first)).toEqual(t.sel());
   });
 });

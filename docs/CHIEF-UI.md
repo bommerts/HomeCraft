@@ -905,7 +905,7 @@ The order is [M p.264], taken from the line-based object list, which is the long
 
 | # | Button | What it does [M] | Our support |
 |---|---|---|---|
-| 1 | **Select Next Object** (Tab) | cycles through the objects stacked under the click point [M p.258] | → `edit.selectNext`: the next of `editor.pickAllAt` at the last left click (the click's own order and Snap Distance); a group selection is left as it is |
+| 1 | **Select Next Object** (Tab) | cycles through the objects stacked under the click point [M p.258] | → `edit.selectNext`: the next of `editor.pickAllAt` at the last left or right click (the click's own order and Snap Distance); a group selection is left as it is |
 | 2 | **Open Object** (**Ctrl+E** [T]) | opens the Specification dialog; double-click does the same [M p.21] | all types: `open()` if present, else the Spec dialog built from `registerProps` sections (§8) |
 | 3 | **Copy/Paste** | toggles copy mode: the next move, rotate or Point to Point Move leaves the original in place [M p.200] | types with `copy` + `paste` (all except `room`, `wire`, `foundation`) |
 | 4 | **Delete** | deletes [M p.312] | all types with `remove` (all) |
@@ -1205,7 +1205,7 @@ List's Ctrl+F find, the walk-through's W A S D.
 | F | Fillet | MISSING (skip) |
 | S | suspend Object Snaps (extension snaps still work) | editor, whenever S is down: hovering before a click, between the clicks of continuous drawing, during a drag |
 | 1 | clear extension anchors | MISSING (cheap) |
-| any two mouse buttons | cancel the operation (same as Esc) | editor: a press or move that carries two buttons; the selection ends too when nothing was being dragged |
+| any two mouse buttons | cancel the operation (same as Esc) | editor: a press or move that carries two buttons; the selection ends too when nothing was being dragged (a click mode keeps it, as with Esc) |
 
 Shift, Ctrl, Alt and S take effect when pressed or released, without moving the mouse.
 
@@ -1270,9 +1270,9 @@ X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 | Mouse wheel | Zoom about the pointer, about 10% per notch. Some mouse drivers need Ctrl+wheel. | [M p.185] |
 | **Middle button drag** | Pan; the pointer becomes a hand | [M p.15, p.186] |
 | Middle click on a tab | Close that tab | [M p.15] |
-| Left click (Select Objects) | Select the object (also its label). Click tolerance is 12 screen px (= Snap Distance). The edge nearest the click becomes the *selected edge*. Ours: objects within 4 px by pick priority, then the nearest; else the nearest object within the Snap Distance (Preferences > Snap Properties); rooms only as background. | [M p.258] |
+| Left click (Select Objects) | Select the object (also its label). Click tolerance is 12 screen px (= Snap Distance). The edge nearest the click becomes the *selected edge*. Ours: objects within 4 px (the Snap Distance when smaller) by pick priority, then the nearest; else the nearest object within the Snap Distance (Preferences > Snap Properties); rooms only as background. | [M p.258] |
 | Left click with a drawing tool active | Selects only objects of that tool's type (e.g. the Wall tool selects walls). Ours: the straight and curved wall tools select walls (Shift adds, Ctrl toggles), and a double-click with a straight wall tool opens the wall's Specification dialog; a drag draws. | [M p.258] |
-| **Right click** | Selects any object whatever tool is active, **and opens the contextual menu**. If a drawing tool is active, a left click on empty space then deselects without using the tool. Ours: with a wall tool, while anything is selected, the first press away from walls only deselects; the next one draws. | [M p.258] |
+| **Right click** | Selects any object whatever tool is active, **and opens the contextual menu**. If a drawing tool is active, a left click on empty space then deselects without using the tool. Ours: with a wall tool, while anything is selected, the first press away from walls only deselects; the next one draws. With any other drawing tool, after a right-click selection, the first left press deselects: away from every object it only deselects, on an object the tool uses it. | [M p.258] |
 | Right drag | Alternate edit behaviour while editing or drawing; continuous drawing. Ours: with the straight wall tools (and Foundation Wall, Deck Railing) a right drag draws a wall and starts continuous drawing, as Alt+drag and Alt+click do; right-drag editing in Select Objects is MISSING. | [M p.15, p.253] |
 | **Double-click** an object (Select Objects or that object's tool) | Open Object: the Specification dialog | [M p.22] |
 | Double-click a toolbar parent or child button | Open its Defaults dialog | [M p.102] |

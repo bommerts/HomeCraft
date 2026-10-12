@@ -51,6 +51,12 @@ export interface TestEditor {
   setTool(id: string): void;
   /** Walls on the current level as "(ax,ay)-(bx,by)" with whole inches. */
   walls(): string[];
+  /** Every held button is let go where the plan never hears of it (outside the window): no event, the buttons read 0 from now on. */
+  loseRelease(): void;
+  /** The window loses the focus (Alt+Tab...): its blur listeners run. */
+  blur(): void;
+  /** The canvas loses the pointer capture with no button down (Chromium, after a release outside the window). */
+  lostCapture(p: Vec2): void;
 }
 
 /** window listeners added after the stubs are installed (the editor's keyup / blur...). */
@@ -275,6 +281,13 @@ export async function createTestEditor(opts: { width?: number; height?: number; 
       store
         .wallsOn(levelId)
         .map((w) => `(${Math.round(w.a.x)},${Math.round(w.a.y)})-(${Math.round(w.b.x)},${Math.round(w.b.y)})`),
+    loseRelease: () => {
+      held = 0;
+    },
+    blur: () => {
+      for (const l of [...windowListeners]) if (l.type === 'blur') l.fn({ type: 'blur' });
+    },
+    lostCapture: (p) => fire('lostpointercapture', evt(p, { button: -1, buttons: 0 })),
   };
   return te;
 }

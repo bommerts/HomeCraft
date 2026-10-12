@@ -67,6 +67,33 @@ describe('right-button drags', () => {
     expect(log).toEqual(['down 2 10,10', 'up 2 10,10']);
   });
 
+  it('a right press that moves less than a drawing drag (6 px) is still a right click: the contextual menu opens', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    const hits: string[] = [];
+    t.editor.onContextClick = (_e, _c, hit) => void hits.push(hit ? `${hit.type}:${hit.id}` : 'none');
+    t.setTool('test-draw');
+    log.length = 0;
+    t.down(P(0, 100), { button: 2 });
+    t.move(P(5, 100));
+    t.up(P(5, 100), { button: 2 });
+    expect(log).toEqual(['move 5,100', 'down 2 5,100', 'up 2 5,100']);
+    expect(hits).toEqual(['none']);
+    // A wall tool: a right click on a wall with a little hand jitter selects it with the menu.
+    t.setTool('wall');
+    t.down(P(120, 0), { button: 2 });
+    t.move(P(120, 4.5));
+    t.up(P(120, 4.5), { button: 2 });
+    expect(hits).toEqual(['none', `wall:${id}`]);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    // Farther than that it is a drawing drag.
+    t.down(P(0, 100), { button: 2 });
+    t.move(P(0, 160));
+    t.up(P(0, 160), { button: 2 });
+    expect(hits).toHaveLength(2);
+    expect(t.walls()).toContain('(0,100)-(0,160)');
+  });
+
   it('a tool without rightDrag never sees a right drag as a press', async () => {
     const t = await createTestEditor({ zoom: 1 });
     t.setTool('test-click');
@@ -267,6 +294,85 @@ describe('lost and cancelled presses', () => {
     expect(t.editor.gestureActive).toBe(false);
   });
 
+  it('a move with no button down ends a press whose release was lost: keys reach the selection again, which stays', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(120, 0));
+    // A marquee from empty space; the button is let go outside the window (Alt+Tab mid-drag).
+    t.down(P(300, 300));
+    t.move(P(310, 310));
+    t.loseRelease();
+    t.move(P(400, 400));
+    t.move(P(500, 500));
+    expect(t.editor.gestureActive).toBe(false);
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    // Delete is no longer held back for a drag that is over.
+    expect(t.key('Delete')).toBe(true);
+    expect(t.walls()).toEqual([]);
+  });
+
+  it('a wall tool forgets a press whose release was lost: the next drag draws from its own press', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('wall');
+    t.down(P(0, 0));
+    t.move(P(60, 0));
+    t.loseRelease();
+    t.move(P(200, 100));
+    expect(t.editor.gestureActive).toBe(false);
+    t.drag(P(300, 300), P(300, 500));
+    expect(t.walls()).toEqual(['(300,300)-(300,500)']);
+  });
+
+  it('a press while the tool still has an older press cancels the tool first', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('wall');
+    t.down(P(0, 0));
+    t.move(P(60, 0));
+    t.loseRelease();
+    // No move in between: the next press is the first the plan hears of it.
+    t.down(P(300, 300));
+    t.move(P(300, 400));
+    t.move(P(300, 500));
+    t.up(P(300, 500));
+    expect(t.walls()).toEqual(['(300,300)-(300,500)']);
+  });
+
+  it('the window losing the focus or the canvas losing the capture mid-press cancels like a pointercancel', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-draw');
+    log.length = 0;
+    t.down(P(0, 0));
+    t.move(P(30, 0));
+    t.blur();
+    expect(t.editor.gestureActive).toBe(false);
+    expect(log).toEqual(['down 0 0,0', 'move 30,0', 'cancel']);
+    t.loseRelease();
+    log.length = 0;
+    // A right drag the tool draws with, its capture lost after a release outside the window.
+    t.down(P(0, 0), { button: 2 });
+    t.move(P(40, 0));
+    t.loseRelease();
+    t.lostCapture(P(40, 0));
+    expect(t.editor.gestureActive).toBe(false);
+    expect(log).toEqual(['down 2 0,0', 'move 40,0', 'cancel']);
+    // An ordinary release after the capture went with it changes nothing.
+    t.up(P(40, 0), { button: 2 });
+    expect(log).toEqual(['down 2 0,0', 'move 40,0', 'cancel']);
+  });
+
+  it('a press carrying one button after a lost right click starts a new gesture without cancelling the tool', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-draw');
+    log.length = 0;
+    // A right press the tool never got (no drag), then a left press: nothing to cancel.
+    t.down(P(0, 0), { button: 2 });
+    t.loseRelease();
+    t.down(P(10, 0));
+    t.up(P(10, 0));
+    expect(log).toEqual(['down 0 10,0', 'up 0 10,0']);
+  });
+
   it('a press that does carry two buttons is still a two-button cancel', async () => {
     const t = await createTestEditor({ zoom: 1 });
     t.setTool('test-draw');
@@ -276,6 +382,106 @@ describe('lost and cancelled presses', () => {
     t.up(P(0, 0));
     t.up(P(0, 0), { button: 2 });
     expect(log).toEqual(['down 0 0,0', 'cancel']);
+  });
+});
+
+describe('a drawing tool while something is selected (Chief: Selecting Objects > Right-Clicking)', () => {
+  // A drawing tool without rightDrag that logs what it is sent, double-clicks included.
+  const probe: string[] = [];
+  registerTool({
+    id: 'test-place',
+    label: 'Place probe',
+    pointerDown: (_app, e) => void probe.push(`down ${fmt(e.p)}`),
+    pointerMove: (_app, e) => void probe.push(`move ${fmt(e.p)}`),
+    pointerUp: (_app, e) => void probe.push(`up ${fmt(e.p)}`),
+    doubleClick: (_app, e) => void probe.push(`dbl ${fmt(e.p)}`),
+  });
+
+  /** A wall, the tool, and the wall selected by a right click (the contextual menu's click selects). */
+  async function rightClicked(tool: string): Promise<{ t: TestEditor; id: string }> {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.editor.onContextClick = (_e, _c, hit) => {
+      if (hit) t.app.select(hit);
+    };
+    t.setTool(tool);
+    t.click(P(120, 0), { button: 2 });
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    return { t, id };
+  }
+
+  it('the first press in empty space only deselects; the next one uses the tool', async () => {
+    const { t } = await rightClicked('test-place');
+    probe.length = 0;
+    t.drag(P(300, 200), P(400, 200), { steps: 2 });
+    expect(t.sel()).toEqual([]);
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual([]);
+    expect(t.app.tool).toBe('test-place');
+    t.click(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 300,300', 'up 300,300']);
+  });
+
+  it('a first press on an object uses the tool and ends the right-click selection: later presses in empty space use the tool too', async () => {
+    const { t } = await rightClicked('test-place');
+    probe.length = 0;
+    t.click(P(60, 0));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 60,0', 'up 60,0']);
+    expect(t.sel()).toEqual([]);
+    t.click(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 60,0', 'up 60,0', 'down 300,300', 'up 300,300']);
+  });
+
+  it('a double-click whose first press only deselected does nothing', async () => {
+    const { t } = await rightClicked('test-place');
+    // Deselect, then a double-click there: its second click is the tool's, the dblclick is not.
+    probe.length = 0;
+    t.click(P(300, 300));
+    t.click(P(300, 300));
+    t.dblclick(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 300,300', 'up 300,300']);
+    t.click(P(300, 300));
+    t.click(P(300, 300));
+    t.dblclick(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 300,300', 'up 300,300', 'down 300,300', 'up 300,300', 'down 300,300', 'up 300,300', 'dbl 300,300']);
+  });
+
+  it('a selection the tool made itself (a slab it just drew...) is left to the tool', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('test-place');
+    t.app.select({ type: 'wall', id });
+    probe.length = 0;
+    t.click(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 300,300', 'up 300,300']);
+    expect(t.sel()).toEqual([`wall:${id}`]);
+  });
+
+  it('CAD Draw Line deselects first as the wall tools do', async () => {
+    const { t } = await rightClicked('cad-line');
+    const shapes = (): number => ((t.app.store.data as unknown as { cadShapes?: unknown[] }).cadShapes ?? []).length;
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.sel()).toEqual([]);
+    expect(shapes()).toBe(0);
+    t.drag(P(300, 200), P(400, 200));
+    expect(shapes()).toBe(1);
+  });
+
+  it('CAD Draw Line: a line whose first click lands on the right-clicked wall ends with a click in empty space', async () => {
+    const { t } = await rightClicked('cad-line');
+    const lines = (): string[] =>
+      ((t.app.store.data as unknown as { cadShapes?: { pts: { x: number; y: number }[] }[] }).cadShapes ?? []).map((s) => s.pts.map(fmt).join(' '));
+    t.click(P(60, 0));
+    t.click(P(60, 200));
+    expect(lines()).toEqual(['60,3 60,200']);
+  });
+
+  it('the wall tools keep their own rule (a press in empty space deselects, the next one draws)', async () => {
+    const { t } = await rightClicked('wall');
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.sel()).toEqual([]);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(300,200)-(400,200)']);
   });
 });
 
@@ -290,6 +496,36 @@ describe('keys', () => {
     expect(t.key(' ')).toBe(true);
     t.key('6');
     expect(t.app.tool).toBe('wall');
+  });
+
+  it('a held Esc goes back one tool, not one per auto-repeat (a held key runs once)', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    for (const id of ['wall', 'door', 'window', 'cad-line', 'text', 'select']) t.setTool(id);
+    const esc = (repeat: boolean, shift = false): boolean => {
+      const e = { ...keyEvent('Escape', { shift }), repeat } as KeyboardEvent;
+      return t.editor.handleKey(e) || t.editor.handleEditKey(e);
+    };
+    expect(esc(false)).toBe(true);
+    expect(t.app.tool).toBe('text');
+    // The repeats are still used (nothing else may act on them), but change no tool.
+    for (let i = 0; i < 4; i++) expect(esc(true)).toBe(true);
+    expect(t.app.tool).toBe('text');
+    expect(esc(false)).toBe(true);
+    expect(t.app.tool).toBe('cad-line');
+    // Shift+Esc held goes forward once.
+    expect(esc(false, true)).toBe(true);
+    for (let i = 0; i < 3; i++) esc(true, true);
+    expect(t.app.tool).toBe('text');
+    // A held Esc still ends what is in progress: here the selection.
+    wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(120, 0));
+    t.key('Escape');
+    expect(t.sel()).toEqual([]);
+    t.click(P(120, 0));
+    expect(esc(true)).toBe(true);
+    expect(t.sel()).toEqual([]);
+    expect(t.app.tool).toBe('select');
   });
 
   it('Space no longer turns a left press into a pan: the click selects', async () => {

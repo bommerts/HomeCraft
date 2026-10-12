@@ -88,6 +88,27 @@ describe('walls join within the wall thickness (joinDistance)', () => {
     expect(snapAt(t, P(0, 8), { from: P(0, 80), preferAngle: true, joinDistance: 4, ...off })).toMatchObject({ kind: 'joint', point: { x: 0, y: 0 } });
   });
 
+  it('never joins a wall end to the corner it starts from: a short wall from a corner can be drawn', async () => {
+    const t = await createTestEditor({ zoom: 4 });
+    wall(t, P(0, 0), P(240, 0), 7.1875);
+    const opts: SnapOptions = { from: P(240, 0), preferAngle: true, joinDistance: 7.1875 };
+    expect(snapAt(t, P(240, 6), opts)).toMatchObject({ kind: 'angle', point: { x: 240, y: 6 } });
+    // Ctrl (unrestricted) still joins other walls, never the start corner.
+    t.move(P(240, 6), { ctrl: true });
+    expect(t.editor.snap(P(240, 6), opts)).toMatchObject({ kind: 'none', point: { x: 240, y: 6 } });
+    t.move(P(240, 6));
+    // The Straight Exterior Wall tool draws the 6" wall from the corner.
+    t.setTool('wall');
+    t.drag(P(240, 0), P(240, 6));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,6)']);
+    // Drawing continuously, a click 6" from the last corner adds a jog instead of ending the drawing there.
+    t.click(P(0, 200), { alt: true });
+    t.click(P(120, 200));
+    t.click(P(120, 206));
+    t.key('Escape');
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,6)', '(0,200)-(120,200)', '(120,200)-(120,206)']);
+  });
+
   it('joins a start point (no `from`) too', async () => {
     const t = await createTestEditor({ zoom: 5 });
     wall(t, P(0, 0), P(80, 0), 7);

@@ -51,6 +51,45 @@ describe('edit sub-modes and Esc', () => {
     });
   }
 
+  it('Esc, Esc, Esc after a CAD edit click mode (Add Break) goes back to the CAD tool, not to the stale mode', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.app.store.commit((d) => {
+      (d as unknown as { cadShapes: unknown[] }).cadShapes = [{ id: 'cl1', levelId: t.app.levelId, kind: 'line', pts: [P(0, 300), P(240, 300)] }];
+    });
+    t.setTool('cad-line');
+    t.setTool('select');
+    t.app.select({ type: 'cad', id: 'cl1' });
+    run(t, 'cad.addBreak');
+    expect(t.app.tool).toBe('edit-cad-pick');
+    t.key('Escape');
+    expect(t.app.tool).toBe('select');
+    expect(t.sel()).toEqual(['cad:cl1']);
+    t.key('Escape');
+    expect(t.sel()).toEqual([]);
+    t.key('Escape');
+    expect(t.app.tool).toBe('cad-line');
+    t.key('Escape', { shift: true });
+    expect(t.app.tool).toBe('select');
+  });
+
+  it('Esc, Esc after Join Roof Planes goes back to the tool before it, not to the stale mode', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.app.store.commit((d) => {
+      (d as unknown as { roofPlanes: unknown[] }).roofPlanes = [
+        { id: 'rp1', levelId: t.app.levelId, outline: [P(0, 0), P(240, 0), P(240, 120), P(0, 120)], baseHeight: 96, pitch: 6 },
+      ];
+    });
+    t.setTool('wall');
+    t.setTool('select');
+    t.app.select({ type: 'roofPlane', id: 'rp1' });
+    run(t, 'roofs.join');
+    expect(t.app.tool).toBe('edit-roof-join');
+    t.key('Escape');
+    expect(t.app.tool).toBe('select');
+    t.key('Escape');
+    expect(t.app.tool).toBe('wall');
+  });
+
   it('a tool chosen from a click mode goes back to Select Objects on Esc (the mode belongs to the selection)', async () => {
     const t = await createTestEditor({ zoom: 1 });
     wall(t, P(0, 0), P(240, 0));
@@ -70,6 +109,22 @@ describe('edit sub-modes and Esc', () => {
     expect(t.app.tool).toBe('select');
     t.key('Escape');
     expect(t.app.tool).toBe('wall');
+  });
+
+  it('two mouse buttons in a click mode return to Main Edit Mode with the selection kept, as Esc does', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    wall(t, P(0, 100), P(240, 100));
+    t.setTool('select');
+    t.click(P(120, 0));
+    run(t, 'edit.parallel');
+    expect(t.app.tool).toBe('edit-parallel');
+    // The right button goes down, then the left joins it (a move holding both).
+    t.down(P(300, 300), { button: 2 });
+    t.move(P(300, 300), { buttons: 3 });
+    t.move(P(300, 300), { buttons: 0 });
+    expect(t.app.tool).toBe('select');
+    expect(t.sel()).toEqual([`wall:${id}`]);
   });
 
   it('Esc in Copy/Paste mode returns to Main Edit Mode first; a second Esc deselects', async () => {
