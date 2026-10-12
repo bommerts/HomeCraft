@@ -1,11 +1,14 @@
 // Room types with automatic labels and defaults (Chief Architect's Room
 // Types, Room Labels and Living Area):
-// - the full room type list, each with a function (RoomKind) and defaults
-//   applied when it is picked (floor and ceiling finishes, moldings);
-// - room labels: name, interior dimensions (layer room-dims) and area, with
-//   per-room toggles (Label section) and plan defaults (Room Labels);
-// - Tools > Area Summary (living area per floor, copyable) and
-//   Tools > Auto-Name Rooms (types from the rooms' contents);
+// - the plan's room types: the built-in table plus the plan's edits and own
+//   types (Default Settings > Floors and Rooms > Room Types), each with a
+//   Function and defaults applied when it is picked (finishes, moldings,
+//   label content, fill, living and conditioned area);
+// - room labels as objects of their own: name, interior dimensions (layer
+//   room-dims) and area, which can be selected, dragged, rotated and given a
+//   fixed position (Label panel), with per-room toggles and plan defaults;
+// - Tools > Area Summary (living and conditioned area per floor, copyable)
+//   and Tools > Auto-Name Rooms (types from the rooms' contents);
 // - optional 3D room labels (layer room-labels-3d).
 
 import './room-types.css';
@@ -23,22 +26,40 @@ import {
   registerMigration,
   registerNormalizer,
   registerProps,
-  registerRoomType,
-  roomKind,
   roomTypes,
   type Field,
 } from '../../core/registry';
 import { formatArea } from '../../core/units';
-import { areaRows, countsAsLiving, floorSummaries, listName, roomStandardArea, totalSummary } from './area';
+import { areaRows, countsAsConditioned, countsAsLiving, floorSummaries, listName, roomStandardArea, totalSummary, typeCountsAsConditioned, typeCountsAsLiving } from './area';
 import { autoNameSuggestions } from './autoname';
-import { applyTypeDefaults, CORE_TYPE_IDS, ROOM_TYPE_DEFS, syncTypeDefaults, type RoomTypeDef } from './defs';
-import { fitLabel, formatRoomDims, LABEL_DEFAULTS, labelDefaults, labelParts, roomFrame, type LabelLine, type RoomLabelDefaults } from './labels';
+import { roomLabelAnchor } from './label-entity';
+import {
+  cleanLabelSpec,
+  fitLabel,
+  formatRoomDims,
+  labelDefaults,
+  labelParts,
+  layoutLabel,
+  migrateLabelDefaults,
+  roomFrame,
+  setLabelRelative,
+  type LabelLine,
+  type RoomLabelDefaults,
+  type RoomLabelSpec,
+} from './labels';
 import { registerLabels3D, type Label3D } from './labels3d';
+import { isUnspecified, labelName } from './naming';
+import './types-dialog';
+import { applyTypeDefaults, planType, syncTypeDefaults } from './types';
 import { copyText, editRoomTag, table, tsv } from './ui';
+import { roomFloorOffset } from '../rooms/structure';
 
-export { applyTypeDefaults, typeDef, trimClassOf, ROOM_TYPE_DEFS } from './defs';
+export { applyTypeDefaults, planType, planTypes, typeApplyHooks } from './types';
+export { typeDef, trimClassOf, ROOM_TYPE_DEFS } from './defs';
 export { labelDefaults, roomFrame, formatRoomDims } from './labels';
-export { areaRows, floorSummaries, countsAsLiving, roomStandardArea } from './area';
+export { areaRows, floorSummaries, countsAsLiving, countsAsConditioned, roomStandardArea } from './area';
+export { labelName } from './naming';
+export { openRoomTypes, openRoomTypeDefaults } from './types-dialog';
 
 registerLayer({ id: 'room-dims', name: 'Room Dimensions', group: 'Annotation', order: 86 });
 registerLayer({ id: 'room-labels-3d', name: 'Room Labels (3D)', group: 'Annotation', order: 87, has3d: true, visible3d: false });
@@ -67,18 +88,10 @@ const FINISHES: { id: string; name: string; category: string; color: string; rou
 for (const m of FINISHES) registerMaterial(m);
 
 // ---------------------------------------------------------------------------
-// Room types
-
-function registerType(def: RoomTypeDef): void {
-  registerRoomType({ id: def.id, label: def.label, order: def.order, kind: def.kind, apply: (d, tagId) => applyTypeDefaults(d, tagId, def.id) });
-}
-// New ids register now, unless a feature that loaded earlier already owns
-// one (e.g. a decks or stairs feature); init() registers the core ids again
-// so these richer versions win whatever order feature folders load in.
-for (const def of ROOM_TYPE_DEFS) if (CORE_TYPE_IDS.includes(def.id) || !roomTypes.get(def.id)) registerType(def);
+// Data
 
 registerMigration((d) => {
-  d.settings.roomLabels = { ...LABEL_DEFAULTS, ...(d.settings.roomLabels ?? {}) };
+  d.settings.roomLabels = migrateLabelDefaults(d.settings.roomLabels);
   syncTypeDefaults(d);
 });
 registerNormalizer(syncTypeDefaults);
@@ -89,28 +102,25 @@ registerNormalizer(syncTypeDefaults);
 const NAME_COLOR = '#2d2a24';
 const SIZE_COLOR = '#5b5446';
 
-function isUnspecified(room: Room): boolean {
-  return !room.tag?.type || room.tag.type === 'unspecified';
-}
-
-/** The name a room's label shows ('' for an unnamed Unspecified room). */
-export function labelName(room: Room): string {
-  if (room.tag?.name) return room.tag.name;
-  if (isUnspecified(room)) return '';
-  return roomTypes.get(room.tag!.type!)?.label ?? '';
-}
-
 function areaFor(app: App, room: Room, defaults: RoomLabelDefaults, ext: () => Set<string>): number {
   return defaults.areaKind === 'standard' ? roomStandardArea(app.store, room, ext()) : room.area;
 }
 
+/** The lines of a room's label (none when it is suppressed). */
 function labelLines(app: App, room: Room, defaults: RoomLabelDefaults, ext: () => Set<string>, visible: (layer: string) => boolean): LabelLine[] {
-  const parts = labelParts(room.tag, defaults);
+  if (room.tag?.labelOptions?.show === false) return [];
+  const type = planType(app.store.data, room.tag?.type);
+  const parts = labelParts(room.tag, defaults, type?.labelParts);
+  const spec = room.tag?.labelSpec;
+  const custom = spec?.text?.trim();
   const name = labelName(room);
-  const showSize = !(isUnspecified(room) && !room.tag?.name && defaults.unspecified === 'none');
-  const small = defaults.size * 0.72;
+  const showSize = !!custom || !(isUnspecified(room) && !room.tag?.name && defaults.unspecified === 'none');
+  const size = spec?.size ?? defaults.size;
+  const small = size * 0.72;
   const lines: LabelLine[] = [];
-  if (parts.name && name) lines.push({ text: defaults.uppercase ? name.toUpperCase() : name, size: defaults.size, bold: true, layer: 'room-labels' });
+  if (custom) {
+    for (const t of custom.split(/\r?\n/)) if (t.trim()) lines.push({ text: t, size, bold: true, layer: 'room-labels' });
+  } else if (parts.name && name) lines.push({ text: defaults.uppercase ? name.toUpperCase() : name, size, bold: true, layer: 'room-labels' });
   if (showSize && parts.dims && visible('room-dims')) {
     const f = roomFrame(room.inner);
     lines.push({ text: formatRoomDims(f.width, f.depth), size: small, bold: false, layer: 'room-dims' });
@@ -128,15 +138,17 @@ function drawRoomLabels(app: App, d: DrawingBuilder, level: Level, opts: { ghost
   for (const r of app.store.rooms(level.id)) {
     if (r.area < 144 * 2) continue;
     const f = roomFrame(r.inner);
-    const lines = fitLabel(labelLines(app, r, defaults, extIds, visible), f.width, f.depth);
+    const spec = r.tag?.labelSpec;
+    // A label the user placed keeps its size; an automatic one shrinks to fit its room.
+    const raw = labelLines(app, r, defaults, extIds, visible);
+    const lines = spec?.x !== undefined || spec?.y !== undefined || spec?.size ? raw : fitLabel(raw, f.width, f.depth);
     if (!lines.length) continue;
-    const p = labelPoint(r.inner);
-    const heights = lines.map((l) => l.size * 1.35);
-    let y = p.y - heights.reduce((s, h) => s + h, 0) / 2;
-    lines.forEach((l, i) => {
-      const at = { x: p.x, y: y + heights[i] / 2 };
-      y += heights[i];
-      d.with({ layer: l.layer }, () => d.text(at, l.text, { size: l.size, bold: l.bold, color: l.bold ? NAME_COLOR : SIZE_COLOR }));
+    const { lines: placed, box } = layoutLabel(lines, roomLabelAnchor(r), spec?.angle ?? 0);
+    const angle = ((spec?.angle ?? 0) * Math.PI) / 180;
+    // The label is an object of its own: clicking it selects the label, not what lies under it.
+    d.with({ layer: 'room-labels', ref: { type: 'room-label', id: r.id }, pick: 3 }, () => {
+      if (spec?.fill || spec?.border) d.polygon(box, { fill: spec.fill || undefined, stroke: spec.border ? { color: NAME_COLOR, width: 1 } : undefined });
+      for (const l of placed) d.with({ layer: l.layer }, () => d.text(l.at, l.text, { size: l.size, bold: l.bold, color: l.bold ? NAME_COLOR : SIZE_COLOR, angle: angle || undefined }));
     });
   }
 }
@@ -150,20 +162,26 @@ registerLabels3D((app, levelId) => {
   const extIds = (): Set<string> => (ext ??= new Set(app.store.exteriorWalls(levelId).map((w) => w.id)));
   const out: Label3D[] = [];
   for (const room of app.store.rooms(levelId)) {
-    const name = labelName(room);
-    const parts = labelParts(room.tag, defaults);
-    if (!name || !parts.name) continue;
-    const f = roomFrame(room.inner);
-    const lines: string[] = [];
-    if (parts.dims) lines.push(formatRoomDims(f.width, f.depth));
-    if (parts.area) lines.push(formatArea(areaFor(app, room, defaults, extIds)));
-    out.push({ roomId: room.id, levelId, name: defaults.uppercase ? name.toUpperCase() : name, lines });
+    const lines = labelLines(app, room, defaults, extIds, () => true);
+    const head = lines.find((l) => l.bold);
+    if (!head) continue;
+    out.push({ roomId: room.id, levelId, name: head.text, lines: lines.filter((l) => l !== head).map((l) => l.text), at: roomLabelAnchor(room), floor: roomFloorOffset(room.tag) });
   }
   return out;
 });
 
 // ---------------------------------------------------------------------------
-// Properties: Label section
+// Room Specification: LABEL panel
+
+function editSpec(app: App, roomId: string, fn: (s: RoomLabelSpec, center: { x: number; y: number }) => RoomLabelSpec | undefined | void): void {
+  editRoomTag(app, roomId, (t) => {
+    const room = app.store.room(roomId);
+    const center = room ? labelPoint(room.inner) : t.at;
+    const s: RoomLabelSpec = { ...(t.labelSpec ?? {}) };
+    const r = fn(s, center);
+    t.labelSpec = cleanLabelSpec(r === undefined ? s : r ?? {});
+  });
+}
 
 registerProps({
   id: 'room-label',
@@ -173,10 +191,12 @@ registerProps({
     const room = app.store.room(ref.id);
     if (!room) return null;
     const defaults = labelDefaults(app.store.data.settings);
-    const parts = labelParts(room.tag, defaults);
-    const f = roomFrame(room.inner);
-    const ext = new Set(app.store.exteriorWalls(room.levelId).map((w) => w.id));
-    const livingByKind = roomKind(room) === 'interior';
+    const type = planType(app.store.data, room.tag?.type);
+    const parts = labelParts(room.tag, defaults, type?.labelParts);
+    const spec = room.tag?.labelSpec ?? {};
+    const center = labelPoint(room.inner);
+    const anchor = roomLabelAnchor(room);
+    const relative = !spec.absolute;
     const toggle = (key: 'name' | 'dims' | 'area', label: string): Field => ({
       kind: 'checkbox',
       label,
@@ -184,27 +204,147 @@ registerProps({
       set: (v) =>
         editRoomTag(app, ref.id, (t) => {
           const o = { ...(t.labelOptions ?? {}) };
-          if (v === defaults[key]) delete o[key];
+          const byType = type?.labelParts[key] ?? defaults[key];
+          if (v === byType) delete o[key];
           else o[key] = v;
           t.labelOptions = Object.keys(o).length ? o : undefined;
         }),
     });
+    const display: Field[] = [
+      {
+        kind: 'checkbox',
+        label: 'Suppress label in all views',
+        value: room.tag?.labelOptions?.show === false,
+        set: (v) =>
+          editRoomTag(app, ref.id, (t) => {
+            const o = { ...(t.labelOptions ?? {}) };
+            if (v) o.show = false;
+            else delete o.show;
+            t.labelOptions = Object.keys(o).length ? o : undefined;
+          }),
+      },
+      toggle('name', 'Show room name'),
+      toggle('dims', 'Show interior dimensions'),
+      toggle('area', `Show ${defaults.areaKind === 'standard' ? 'standard' : 'interior'} area`),
+    ];
+    const content: Field[] = [
+      {
+        kind: 'select',
+        label: 'Label',
+        value: spec.text ? 'specify' : 'auto',
+        options: [
+          { value: 'auto', label: 'Automatic label' },
+          { value: 'specify', label: 'Specify label' },
+        ],
+        set: (v) => editSpec(app, ref.id, (s) => void (s.text = v === 'specify' ? s.text || labelName(app.store.room(ref.id) ?? room) || 'Room' : undefined)),
+      },
+    ];
+    if (spec.text) content.push({ kind: 'text', label: 'Text', value: spec.text, multiline: true, set: (v) => editSpec(app, ref.id, (s) => void (s.text = v)) });
+    const appearance: Field[] = [
+      { kind: 'checkbox', label: 'Display border', value: !!spec.border, set: (v) => editSpec(app, ref.id, (s) => void (s.border = v)) },
+      {
+        kind: 'select',
+        label: 'Fill',
+        value: spec.fill ? 'color' : 'none',
+        options: [
+          { value: 'none', label: 'No Fill' },
+          { value: 'color', label: 'Solid Color' },
+        ],
+        set: (v) => editSpec(app, ref.id, (s) => void (s.fill = v === 'color' ? s.fill || '#ffffff' : undefined)),
+      },
+    ];
+    if (spec.fill) appearance.push({ kind: 'color', label: 'Fill color', value: spec.fill, set: (v) => editSpec(app, ref.id, (s) => void (s.fill = v)) });
+    appearance.push(
+      { kind: 'checkbox', label: 'Use text style (Room Labels default size)', value: !spec.size, set: (v) => editSpec(app, ref.id, (s) => void (s.size = v ? undefined : defaults.size)) },
+    );
+    if (spec.size) appearance.push({ kind: 'length', label: 'Character height', value: spec.size, min: 1, max: 96, set: (v) => editSpec(app, ref.id, (s) => void (s.size = v)) });
+    const position: Field[] = [
+      {
+        kind: 'checkbox',
+        label: 'Relative (to the room’s centre)',
+        value: relative,
+        set: (v) => editSpec(app, ref.id, (s, c) => setLabelRelative(s, c, v) ?? {}),
+      },
+      {
+        kind: 'length',
+        label: relative ? 'X offset' : 'X position',
+        value: relative ? anchor.x - center.x : anchor.x,
+        set: (v) => editSpec(app, ref.id, (s) => void (s.x = v)),
+      },
+      {
+        kind: 'length',
+        label: relative ? 'Y offset' : 'Y position',
+        value: relative ? anchor.y - center.y : anchor.y,
+        set: (v) => editSpec(app, ref.id, (s) => void (s.y = v)),
+      },
+      { kind: 'angle', label: 'Angle', value: spec.angle ?? 0, set: (v) => editSpec(app, ref.id, (s) => void (s.angle = ((((v + 180) % 360) + 360) % 360) - 180)) },
+    ];
+    if (spec.x !== undefined || spec.y !== undefined || spec.absolute || spec.angle)
+      position.push({ kind: 'button', label: 'Automatic position (room centre)', run: () => editSpec(app, ref.id, (s) => void (delete s.x, delete s.y, delete s.absolute, delete s.angle)) });
+    const f = roomFrame(room.inner);
+    const ext = new Set(app.store.exteriorWalls(room.levelId).map((w) => w.id));
+    return [
+      { title: 'Display Options', order: 20, panel: 'Label', fields: display },
+      { title: 'Label Content', order: 20.1, panel: 'Label', fields: content },
+      { title: 'Appearance', order: 20.2, panel: 'Label', fields: appearance },
+      { title: 'Position and Orientation', order: 20.3, panel: 'Label', fields: position },
+      {
+        title: 'Room Size',
+        order: 20.4,
+        panel: 'Label',
+        fields: [
+          { kind: 'info', label: 'Interior dimensions', value: formatRoomDims(f.width, f.depth) },
+          { kind: 'info', label: 'Interior area', value: formatArea(room.area) },
+          { kind: 'info', label: 'Standard area', value: formatArea(roomStandardArea(app.store, room, ext)) },
+        ],
+      },
+    ];
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Room Specification: GENERAL panel (Living and Conditioned Area)
+
+registerProps({
+  id: 'room-areas',
+  type: 'room',
+  order: 5,
+  sections(app, ref) {
+    const room = app.store.room(ref.id);
+    if (!room) return null;
+    const living = typeCountsAsLiving(app.store, room);
+    const conditioned = typeCountsAsConditioned(app.store, room);
+    const tri = (v: boolean | undefined): string => (v === undefined ? 'default' : v ? 'yes' : 'no');
+    const from = (v: string): boolean | undefined => (v === 'default' ? undefined : v === 'yes');
     return {
-      title: 'Label',
-      order: 20,
+      title: 'Living Area',
+      order: 5,
+      panel: 'General',
       fields: [
-        toggle('name', 'Show name'),
-        toggle('dims', 'Show interior dimensions'),
-        toggle('area', `Show ${defaults.areaKind === 'standard' ? 'standard' : 'interior'} area`),
         {
-          kind: 'checkbox',
-          label: 'Include in living area',
-          value: countsAsLiving(app.store, room),
-          set: (v) => editRoomTag(app, ref.id, (t) => (t.livingArea = v === livingByKind ? undefined : v)),
+          kind: 'select',
+          label: 'Living area',
+          value: tri(room.tag?.livingArea),
+          options: [
+            { value: 'default', label: `Use Default for Room Type (${living ? 'Included' : 'Excluded'})` },
+            { value: 'yes', label: 'Include in Total Living Area Calculation' },
+            { value: 'no', label: 'Exclude from Total Living Area Calculation' },
+          ],
+          set: (v) => editRoomTag(app, ref.id, (t) => (t.livingArea = from(v))),
         },
-        { kind: 'info', label: 'Interior size', value: formatRoomDims(f.width, f.depth) },
-        { kind: 'info', label: 'Interior area', value: formatArea(room.area) },
-        { kind: 'info', label: 'Standard area', value: formatArea(roomStandardArea(app.store, room, ext)) },
+        {
+          kind: 'select',
+          label: 'Conditioned',
+          value: tri(room.tag?.conditioned),
+          options: [
+            { value: 'default', label: `Use Default for Room Type (${conditioned ? 'Conditioned' : 'Unconditioned'})` },
+            { value: 'yes', label: 'Conditioned' },
+            { value: 'no', label: 'Unconditioned' },
+          ],
+          set: (v) => editRoomTag(app, ref.id, (t) => (t.conditioned = from(v))),
+        },
+        { kind: 'info', label: 'In living area', value: countsAsLiving(app.store, room) ? 'Yes' : 'No' },
+        { kind: 'info', label: 'In conditioned area', value: countsAsConditioned(app.store, room) ? 'Yes' : 'No' },
       ],
     };
   },
@@ -242,10 +382,10 @@ function labelDefaultFields(app: App): Field[] {
       label: 'Unspecified rooms',
       value: s.unspecified,
       options: [
+        { value: 'none', label: 'No label (Chief default)' },
         { value: 'size', label: 'Show size only' },
-        { value: 'none', label: 'No label' },
       ],
-      set: (v) => setLabelDefaults(app, (x) => (x.unspecified = v === 'none' ? 'none' : 'size')),
+      set: (v) => setLabelDefaults(app, (x) => (x.unspecified = v === 'size' ? 'size' : 'none')),
     },
     { kind: 'checkbox', label: 'Names in capitals', value: s.uppercase, set: (v) => setLabelDefaults(app, (x) => (x.uppercase = v)) },
     { kind: 'length', label: 'Name text size', value: s.size, min: 2, max: 48, set: (v) => setLabelDefaults(app, (x) => (x.size = v)) },
@@ -262,13 +402,13 @@ function areaSummary(app: App): void {
   const floors = floorSummaries(app.store, rows);
   const total = totalSummary(floors);
   const sf = (sqin: number): string => (sqin > 0 ? formatArea(sqin) : '—');
-  const summaryHeaders = ['Floor', 'Living Area', 'Garage', 'Porches', 'Decks & Patios', 'Other', 'Interior (all rooms)'];
-  const summaryRows = floors.map((f) => [f.levelName, sf(f.living), sf(f.garage), sf(f.porch), sf(f.exterior), sf(f.other), sf(f.interior)]);
-  const totalRow = ['Total', sf(total.living), sf(total.garage), sf(total.porch), sf(total.exterior), sf(total.other), sf(total.interior)];
-  const roomHeaders = ['Room', 'Type', 'Interior Size', 'Interior Area', 'Standard Area', 'Living'];
+  const summaryHeaders = ['Floor', 'Living Area', 'Garage', 'Porches', 'Decks & Patios', 'Other', 'Conditioned', 'Interior (all rooms)'];
+  const summaryRows = floors.map((f) => [f.levelName, sf(f.living), sf(f.garage), sf(f.porch), sf(f.exterior), sf(f.other), sf(f.conditioned), sf(f.interior)]);
+  const totalRow = ['Total', sf(total.living), sf(total.garage), sf(total.porch), sf(total.exterior), sf(total.other), sf(total.conditioned), sf(total.interior)];
+  const roomHeaders = ['Room', 'Type', 'Interior Size', 'Interior Area', 'Standard Area', 'Living', 'Conditioned'];
   void app.ui.dialog({
     title: 'Area Summary',
-    width: '720px',
+    width: '780px',
     body: (el) => {
       const box = document.createElement('div');
       box.className = 'rt-summary';
@@ -301,7 +441,7 @@ function areaSummary(app: App): void {
               .slice()
               .sort((a, b) => b.standard - a.standard)
               .map((r) => ({
-                cells: [r.name, r.type, r.dims, formatArea(r.interior), r.kind === 'open-below' ? '—' : formatArea(r.standard), r.living ? 'Yes' : ''],
+                cells: [r.name, r.type, r.dims, formatArea(r.interior), r.kind === 'open-below' ? '—' : formatArea(r.standard), r.living ? 'Yes' : '', r.conditioned ? 'Yes' : ''],
                 className: r.living ? undefined : 'rt-muted',
               })),
           ),
@@ -311,7 +451,7 @@ function areaSummary(app: App): void {
       actions.className = 'rt-actions';
       const note = document.createElement('span');
       note.className = 'muted';
-      note.textContent = 'Interior rooms count as living area; garages, porches, decks and open-below rooms do not. Change a room in its Label section.';
+      note.textContent = 'Room types set Living and Conditioned Area (Room Types); change a room on its General panel.';
       const copy = document.createElement('button');
       copy.type = 'button';
       copy.textContent = 'Copy as Text';
@@ -323,7 +463,7 @@ function areaSummary(app: App): void {
           parts.push(
             `${f.levelName}\n${tsv(
               roomHeaders,
-              list.map((r) => [r.name, r.type, r.dims, formatArea(r.interior), formatArea(r.standard), r.living ? 'Yes' : 'No']),
+              list.map((r) => [r.name, r.type, r.dims, formatArea(r.interior), formatArea(r.standard), r.living ? 'Yes' : 'No', r.conditioned ? 'Yes' : 'No']),
             )}`,
           );
         }
@@ -386,8 +526,8 @@ async function autoNameRooms(app: App): Promise<void> {
       el.append(p, ul);
     },
     buttons: [
-      { id: 'undo', label: 'Undo' },
       { id: 'ok', label: 'OK', primary: true },
+      { id: 'undo', label: 'Undo' },
     ],
   });
   if (r === 'undo') app.store.undo();
@@ -401,7 +541,6 @@ registerCommand({ id: 'rooms.autoName', label: 'Auto-Name Rooms', menu: 'Tools',
 registerFeature({
   id: 'room-types',
   init() {
-    for (const def of ROOM_TYPE_DEFS) if (CORE_TYPE_IDS.includes(def.id)) registerType(def);
     registerDrawer({ id: 'room-labels', order: 85, draw: (a, d, level, opts) => drawRoomLabels(a, d, level, opts) });
   },
 });

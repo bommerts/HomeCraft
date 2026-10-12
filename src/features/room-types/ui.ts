@@ -85,6 +85,22 @@ export function tsv(headers: string[], rows: (string | number)[][]): string {
 }
 
 /**
+ * Give an untagged room a tag before a dialog edits it, so the dialog (and
+ * its 3D preview) keep one id for the room; returns the room's id. The tag
+ * is empty (the room looks and behaves the same), so no undo step is added.
+ */
+export function tagRoomForEditing(app: App, roomId: string): string {
+  if (!roomId.startsWith('auto:')) return roomId;
+  const room = app.store.room(roomId);
+  if (!room) return roomId;
+  let id = roomId;
+  app.store.mutateWithoutHistory((d) => {
+    id = ensureRoomTag(d, room).id;
+  });
+  return id;
+}
+
+/**
  * Edit a room's tag (creating one for an untagged room) in one undoable
  * step, and keep the room selected under its tag id.
  */

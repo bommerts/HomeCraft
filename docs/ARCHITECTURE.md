@@ -447,7 +447,10 @@ Notes on some of these:
 - **Shared data** owned by one feature and read by others is declared in
   core/shared.ts (wall types, roof planes, saved cameras, grade).
 - **Room behaviour**: read it with `roomKind(room)` (interior, exterior,
-  garage, porch, attic, open-below), never by comparing type ids.
+  garage, porch, slab, attic, open-below), never by comparing type ids.
+  Room types are plan data (Room Types dialog, `plan.roomTypeEdits`); the
+  rooms feature keeps the `roomTypes` registry in step with the plan, so
+  labels and kinds follow renamed, copied and re-functioned types.
 - **Decks and porches** (features/decks): Deck Railing is the
   `deck-railing` wall kind (bounds rooms, never exterior); a room it
   encloses becomes a Deck room. Deck rooms and first-floor Porch rooms get

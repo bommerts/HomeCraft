@@ -252,6 +252,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
   },
   structure: { family: 'family.structure', label: 'Structure', children: ['beam', 'column', 'soffit'], icon: 'family.structure' },
   slab: { family: 'family.slab', label: 'Slab', children: ['slab', 'slab-hole', 'slab-with-footing', 'pier-round', 'pad-square'], icon: 'slab' },
+  trim: { family: 'family.trim', label: 'Trim', children: ['moldings.line', 'moldings.polyline', 'moldings.cornerBoards', 'moldings.quoins', 'moldings.replace'], defaults: 'moldings' },
   technique: {
     family: 'family.technique',
     label: 'Rendering Technique',
@@ -334,7 +335,7 @@ const TERRAIN_ROW2: RowSpec = [
 
 const EXTENDED_ROW2: RowSpec = [
   ARCH,
-  { id: 'extendedBuild', label: 'Extended', items: [F.plumbing, F.structure, F.slab] },
+  { id: 'extendedBuild', label: 'Extended', items: [F.plumbing, F.structure, F.slab, F.trim] },
   ANNOT,
   MATS,
   { id: 'rendering', label: 'Rendering', items: [F.technique] },

@@ -6,11 +6,14 @@
 
 import type { Vec2 } from '../../core/geometry';
 
-export type MoldingKind = 'base' | 'crown' | 'chair';
+/** A profile's shape family: base and chair rail rise from y = 0, crown hangs from the ceiling, boards are flat stock. */
+export type MoldingKind = 'base' | 'crown' | 'chair' | 'board';
 
 export interface MoldingProfile {
   id: string;
   kind: MoldingKind;
+  /** Library folder it is listed in (Moldings library). */
+  folder: string;
   /** "Colonial 5 1/4"" */
   label: string;
   /** Nominal height (crown: vertical drop) in inches. */
@@ -81,9 +84,32 @@ function dedupe(pts: Vec2[]): Vec2[] {
   return out;
 }
 
-const profile = (p: Omit<MoldingProfile, 'pts'> & { pts: Vec2[] }): MoldingProfile => ({ ...p, pts: ccw(dedupe(p.pts)) });
+const FOLDER: Record<MoldingKind, string> = { base: 'Base Moldings', crown: 'Crown Moldings', chair: 'Chair Rails', board: 'Boards' };
 
-export const PROFILES: MoldingProfile[] = [
+const profile = (p: Omit<MoldingProfile, 'pts' | 'folder' | 'depth'> & { pts: Vec2[]; depth?: number; folder?: string }): MoldingProfile => {
+  const pts = ccw(dedupe(p.pts));
+  return { ...p, folder: p.folder ?? FOLDER[p.kind], depth: Math.max(...pts.map((q) => q.x)), pts };
+};
+
+/** A copy of a profile scaled uniformly (another size of the same shape). */
+function scaledProfile(src: MoldingProfile, id: string, label: string, size: number, unitCost: number): MoldingProfile {
+  const k = size / src.size;
+  return profile({ id, kind: src.kind, label, size, unitCost, pts: src.pts.map((q) => P(q.x * k, q.y * k)) });
+}
+
+/** Flat stock: a board `thick` deep and `size` tall with a slightly eased top front edge. */
+function board(id: string, label: string, size: number, thick: number, unitCost: number): MoldingProfile {
+  return profile({
+    id,
+    kind: 'board',
+    label,
+    size,
+    unitCost,
+    pts: [P(0, 0), P(thick, 0), P(thick, size - 0.06), P(thick - 0.06, size), P(0, size)],
+  });
+}
+
+const CORE_PROFILES: MoldingProfile[] = [
   // ------------------------------------------------------------- base
   profile({
     id: 'base-flat',
@@ -216,6 +242,72 @@ export const PROFILES: MoldingProfile[] = [
   }),
 ];
 
+const core = (id: string): MoldingProfile => CORE_PROFILES.find((p) => p.id === id)!;
+
+/** The Moldings library: the core profiles plus more sizes, shoe and cap moldings, picture rail and flat stock. */
+export const PROFILES: MoldingProfile[] = [
+  ...CORE_PROFILES,
+  // ------------------------------------------------------------- base
+  profile({
+    id: 'base-ranch',
+    kind: 'base',
+    label: 'Ranch 3 1/4"',
+    size: 3.25,
+    unitCost: 1.25,
+    pts: [P(0, 0), P(0.5625, 0), P(0.5625, 2.2), ...arc(P(0.1, 2.2), 0.4625, 1.05, 0, Math.PI / 2, 8), P(0, 3.25)],
+  }),
+  profile({
+    id: 'base-square',
+    kind: 'base',
+    label: 'Square Edge 5 1/2"',
+    size: 5.5,
+    unitCost: 1.7,
+    pts: [P(0, 0), P(0.75, 0), P(0.75, 5.375), ...arc(P(0.625, 5.375), 0.125, 0.125, 0, Math.PI / 2, 3), P(0, 5.5)],
+  }),
+  profile({
+    id: 'base-shoe',
+    kind: 'base',
+    label: 'Base Shoe 3/4"',
+    size: 0.75,
+    unitCost: 0.65,
+    pts: [P(0, 0), ...arc(P(0, 0), 0.5, 0.75, 0, Math.PI / 2, 8)],
+  }),
+  profile({
+    id: 'base-cap',
+    kind: 'base',
+    label: 'Base Cap 1 1/8"',
+    size: 1.125,
+    unitCost: 0.95,
+    pts: [P(0, 0), ...arc(P(0.3, 0.55), 0.3875, 0.55, -Math.PI / 2, Math.PI / 2, 10), P(0.15, 1.125), P(0, 1.125)],
+  }),
+  // ------------------------------------------------------------- crown
+  scaledProfile(core('crown-classic'), 'crown-small', 'Crown 3 5/8"', 3.625, 2.1),
+  scaledProfile(core('crown-classic'), 'crown-large', 'Crown 7 1/4"', 7.25, 3.6),
+  scaledProfile(core('crown-cove'), 'bed-mold', 'Bed Mold 2 1/4"', 2.25, 1.2),
+  // ------------------------------------------------------------- chair rail
+  scaledProfile(core('chair-rail'), 'chair-colonial', 'Chair Rail 3"', 3, 2.3),
+  profile({
+    id: 'picture-rail',
+    kind: 'chair',
+    label: 'Picture Rail 1 3/4"',
+    size: 1.75,
+    unitCost: 1.6,
+    pts: [P(0, 0), P(0.25, 0), ...arc(P(0.25, 0.875), 0.55, 0.875, -Math.PI / 2, Math.PI / 2, 10), P(0, 1.75)],
+  }),
+  profile({
+    id: 'wainscot-cap',
+    kind: 'chair',
+    label: 'Wainscot Cap 1 1/4"',
+    size: 1.25,
+    unitCost: 1.4,
+    pts: [P(0, 0), P(0.75, 0), ...arc(P(0.75, 0.625), 0.4, 0.625, -Math.PI / 2, Math.PI / 2, 8), P(0, 1.25)],
+  }),
+  // ------------------------------------------------------------- boards
+  board('board-1x4', '1x4 Board 3 1/2"', 3.5, 0.75, 0.9),
+  board('board-1x6', '1x6 Board 5 1/2"', 5.5, 0.75, 1.35),
+  board('board-1x8', '1x8 Board 7 1/4"', 7.25, 0.75, 1.8),
+];
+
 const byId = new Map(PROFILES.map((p) => [p.id, p]));
 
 export function profileById(id: string | undefined): MoldingProfile | undefined {
@@ -226,24 +318,31 @@ export function profilesOf(kind: MoldingKind): MoldingProfile[] {
   return PROFILES.filter((p) => p.kind === kind);
 }
 
+/** Library folders in order, with their profiles. */
+export function profileFolders(): { folder: string; profiles: MoldingProfile[] }[] {
+  const order = ['Base Moldings', 'Crown Moldings', 'Chair Rails', 'Boards'];
+  return order.map((folder) => ({ folder, profiles: PROFILES.filter((p) => p.folder === folder) })).filter((f) => f.profiles.length);
+}
+
 /** Default profile per kind. */
-export const DEFAULT_PROFILE: Record<MoldingKind, string> = { base: 'base-colonial', crown: 'crown-classic', chair: 'chair-rail' };
+export const DEFAULT_PROFILE: Record<MoldingKind, string> = { base: 'base-colonial', crown: 'crown-classic', chair: 'chair-rail', board: 'board-1x4' };
 
 /**
- * A profile's outline sized for a molding: base moldings stretch vertically
- * to `height` (same thickness), crown scales uniformly to a `height` drop,
- * chair rails keep their natural size.
+ * A profile's outline sized for a molding: base, chair rail and board
+ * profiles stretch vertically to `height` (same thickness), crown scales
+ * uniformly to a `height` drop. `width` (optional) sets the projection.
  */
-export function sizedOutline(p: MoldingProfile, height: number): Vec2[] {
-  if (!(height > 0) || Math.abs(height - p.size) < 1e-6 || p.kind === 'chair') return p.pts;
-  const k = height / p.size;
-  if (p.kind === 'base') return p.pts.map((q) => P(q.x, q.y * k));
-  return p.pts.map((q) => P(q.x * k, q.y * k));
+export function sizedOutline(p: MoldingProfile, height: number, width?: number): Vec2[] {
+  const yk = height > 0 ? height / p.size : 1;
+  let xk = p.kind === 'crown' ? yk : 1;
+  if (width !== undefined && width > 0 && p.depth > 0) xk = width / p.depth;
+  if (Math.abs(yk - 1) < 1e-9 && Math.abs(xk - 1) < 1e-9) return p.pts;
+  return p.pts.map((q) => P(q.x * xk, q.y * yk));
 }
 
 /** Vertical extent [y0, y1] (relative to the reference: floor for base/chair, ceiling for crown) and projection of a sized profile. */
-export function sizedExtent(p: MoldingProfile, height: number): { y0: number; y1: number; depth: number } {
-  const pts = sizedOutline(p, height);
+export function sizedExtent(p: MoldingProfile, height: number, width?: number): { y0: number; y1: number; depth: number } {
+  const pts = sizedOutline(p, height, width);
   let y0 = Infinity;
   let y1 = -Infinity;
   let depth = 0;

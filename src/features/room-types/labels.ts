@@ -19,8 +19,14 @@ export interface RoomLabelDefaults {
   size: number;
   /** Print names in capitals (KITCHEN). */
   uppercase: boolean;
-  /** Unspecified rooms without a name: show their size, or nothing. */
+  /**
+   * Unspecified rooms without a name: show their size, or nothing (Chief:
+   * Show Room Label is unchecked for Unspecified rooms, so new rooms have no
+   * label until they are typed or named [M p.465]).
+   */
   unspecified: 'size' | 'none';
+  /** Settings revision; 2 = the Unspecified default is Chief's 'none'. */
+  rev?: number;
 }
 
 declare module '../../core/model' {
@@ -37,7 +43,8 @@ export const LABEL_DEFAULTS: RoomLabelDefaults = {
   areaKind: 'interior',
   size: 9,
   uppercase: false,
-  unspecified: 'size',
+  unspecified: 'none',
+  rev: 2,
 };
 
 /** The plan's label defaults with every key filled in. */
@@ -45,10 +52,142 @@ export function labelDefaults(settings: Pick<PlanSettings, 'roomLabels'>): RoomL
   return { ...LABEL_DEFAULTS, ...(settings.roomLabels ?? {}) };
 }
 
-/** Which label parts a room shows (per-room toggles over the plan defaults). */
-export function labelParts(tag: RoomTag | undefined, defaults: RoomLabelDefaults): { name: boolean; dims: boolean; area: boolean } {
+/**
+ * Room Labels defaults as stored by a plan, brought up to date: plans saved
+ * before revision 2 had 'Show size only' for Unspecified rooms written in by
+ * the loader rather than chosen, so it reverts to Chief's default (no label).
+ */
+export function migrateLabelDefaults(saved: Partial<RoomLabelDefaults> | undefined): RoomLabelDefaults {
+  const s: Partial<RoomLabelDefaults> = { ...(saved ?? {}) };
+  if ((s.rev ?? 0) < 2) delete s.unspecified;
+  return { ...LABEL_DEFAULTS, ...s, rev: 2 };
+}
+
+/**
+ * A room label's own settings (Chief's Room Specification LABEL panel
+ * [M p.730–734]): its position — an offset from the room's centre
+ * (Relative) or a fixed plan position — its angle, a custom text, and its
+ * appearance.
+ */
+export interface RoomLabelSpec {
+  /** Offset from the room's centre (Relative), or the plan position when `absolute`. */
+  x?: number;
+  y?: number;
+  absolute?: boolean;
+  /** Degrees, clockwise on screen. */
+  angle?: number;
+  /** Specify Label: text in place of the automatic name (lines split at line breaks). */
+  text?: string;
+  /** Character height of the name (else the Room Labels default). */
+  size?: number;
+  /** Display Border. */
+  border?: boolean;
+  /** Fill colour behind the label (absent = none). */
+  fill?: string;
+}
+
+declare module '../../core/model' {
+  interface RoomTag {
+    /** The room label's position, text and appearance. */
+    labelSpec?: RoomLabelSpec;
+  }
+}
+
+/** Which label parts a type shows by default (Room Type Defaults > Label). */
+export interface LabelPartDefaults {
+  name?: boolean;
+  dims?: boolean;
+  area?: boolean;
+}
+
+/** Which label parts a room shows (per-room toggles over its type's, over the plan defaults). */
+export function labelParts(tag: RoomTag | undefined, defaults: RoomLabelDefaults, byType: LabelPartDefaults = {}): { name: boolean; dims: boolean; area: boolean } {
   const o = tag?.labelOptions ?? {};
-  return { name: o.name ?? defaults.name, dims: o.dims ?? defaults.dims, area: o.area ?? defaults.area };
+  return { name: o.name ?? byType.name ?? defaults.name, dims: o.dims ?? byType.dims ?? defaults.dims, area: o.area ?? byType.area ?? defaults.area };
+}
+
+/** Where a room's label is centred: its fixed position, else the room's centre plus its offset. */
+export function labelAnchor(center: Vec2, spec: RoomLabelSpec | undefined): Vec2 {
+  if (spec?.absolute && Number.isFinite(spec.x) && Number.isFinite(spec.y)) return { x: spec.x!, y: spec.y! };
+  const dx = Number.isFinite(spec?.x) ? spec!.x! : 0;
+  const dy = Number.isFinite(spec?.y) ? spec!.y! : 0;
+  return { x: center.x + dx, y: center.y + dy };
+}
+
+/** The label moved by `delta`, keeping Relative or Absolute (empty specs collapse to undefined). */
+export function movedLabelSpec(spec: RoomLabelSpec | undefined, center: Vec2, delta: Vec2): RoomLabelSpec | undefined {
+  const at = labelAnchor(center, spec);
+  const next: RoomLabelSpec = { ...(spec ?? {}) };
+  if (spec?.absolute) {
+    next.x = round(at.x + delta.x);
+    next.y = round(at.y + delta.y);
+  } else {
+    next.x = round(at.x + delta.x - center.x);
+    next.y = round(at.y + delta.y - center.y);
+  }
+  return cleanLabelSpec(next);
+}
+
+/** Switch a label between Relative (offset from the centre) and Absolute, keeping where it is. */
+export function setLabelRelative(spec: RoomLabelSpec | undefined, center: Vec2, relative: boolean): RoomLabelSpec | undefined {
+  const at = labelAnchor(center, spec);
+  const next: RoomLabelSpec = { ...(spec ?? {}) };
+  if (relative) {
+    delete next.absolute;
+    next.x = round(at.x - center.x);
+    next.y = round(at.y - center.y);
+  } else {
+    next.absolute = true;
+    next.x = round(at.x);
+    next.y = round(at.y);
+  }
+  return cleanLabelSpec(next);
+}
+
+const round = (v: number): number => Math.round(v * 100) / 100;
+
+/** Drop default values; undefined when nothing is left. */
+export function cleanLabelSpec(spec: RoomLabelSpec): RoomLabelSpec | undefined {
+  const s: RoomLabelSpec = { ...spec };
+  if (!s.absolute) {
+    delete s.absolute;
+    if (!s.x) delete s.x;
+    if (!s.y) delete s.y;
+  }
+  if (!s.angle || !Number.isFinite(s.angle)) delete s.angle;
+  if (!s.text?.trim()) delete s.text;
+  if (!(Number(s.size) > 0)) delete s.size;
+  if (!s.border) delete s.border;
+  if (!s.fill) delete s.fill;
+  return Object.keys(s).length ? s : undefined;
+}
+
+export interface PlacedLabelLine extends LabelLine {
+  at: Vec2;
+}
+
+/**
+ * Lay out label lines centred on `anchor`, stacked along the label's own
+ * down direction and turned by `angleDeg` (clockwise on screen). Returns the
+ * lines with positions and the label's box corners (for border and fill).
+ */
+export function layoutLabel(lines: LabelLine[], anchor: Vec2, angleDeg = 0): { lines: PlacedLabelLine[]; box: Vec2[] } {
+  const a = (angleDeg * Math.PI) / 180;
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  const heights = lines.map((l) => l.size * 1.35);
+  const total = heights.reduce((t, h) => t + h, 0);
+  const width = Math.max(0, ...lines.map((l) => textWidth(l.text, l.size)));
+  const rot = (x: number, y: number): Vec2 => ({ x: anchor.x + x * c - y * s, y: anchor.y + x * s + y * c });
+  let y = -total / 2;
+  const placed = lines.map((l, i) => {
+    const at = rot(0, y + heights[i] / 2);
+    y += heights[i];
+    return { ...l, at };
+  });
+  const mx = width / 2 + 3;
+  const my = total / 2 + 1.5;
+  return { lines: placed, box: [rot(-mx, -my), rot(mx, -my), rot(mx, my), rot(-mx, my)] };
 }
 
 // ---------------------------------------------------------------------------

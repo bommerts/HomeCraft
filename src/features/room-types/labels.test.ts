@@ -1,7 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, PlanStore } from '../../core/model';
-import { fitLabel, formatRoomDims, formatRoomLength, labelParts, LABEL_DEFAULTS, roomDimsText, roomFrame, standardArea, type LabelLine } from './labels';
+import {
+  fitLabel,
+  formatRoomDims,
+  formatRoomLength,
+  labelAnchor,
+  labelParts,
+  LABEL_DEFAULTS,
+  layoutLabel,
+  migrateLabelDefaults,
+  movedLabelSpec,
+  roomDimsText,
+  roomFrame,
+  setLabelRelative,
+  standardArea,
+  type LabelLine,
+} from './labels';
 import { roomStandardArea } from './area';
 
 const rect = (x: number, y: number, w: number, h: number): Vec2[] => [
@@ -110,5 +125,53 @@ describe('label layout', () => {
   it('per-room toggles override the plan defaults', () => {
     expect(labelParts(undefined, LABEL_DEFAULTS)).toEqual({ name: true, dims: true, area: true });
     expect(labelParts({ id: 'r', levelId: 'L1', at: { x: 0, y: 0 }, labelOptions: { dims: false } }, LABEL_DEFAULTS)).toEqual({ name: true, dims: false, area: true });
+    // A room type's label content sits between the two.
+    expect(labelParts({ id: 'r', levelId: 'L1', at: { x: 0, y: 0 } }, LABEL_DEFAULTS, { area: false })).toEqual({ name: true, dims: true, area: false });
+  });
+});
+
+describe('room label position', () => {
+  const c = { x: 100, y: 50 };
+
+  it('is relative to the room centre unless fixed', () => {
+    expect(labelAnchor(c, undefined)).toEqual(c);
+    expect(labelAnchor(c, { x: 10, y: -5 })).toEqual({ x: 110, y: 45 });
+    expect(labelAnchor(c, { absolute: true, x: 7, y: 8 })).toEqual({ x: 7, y: 8 });
+  });
+
+  it('moves by a drag, keeping Relative or Absolute', () => {
+    expect(movedLabelSpec(undefined, c, { x: 12, y: 0 })).toEqual({ x: 12 });
+    expect(movedLabelSpec({ absolute: true, x: 7, y: 8 }, c, { x: 1, y: 2 })).toEqual({ absolute: true, x: 8, y: 10 });
+    // Back to the centre: nothing left to store.
+    expect(movedLabelSpec({ x: 12 }, c, { x: -12, y: 0 })).toBeUndefined();
+  });
+
+  it('switches between Relative and Absolute without moving', () => {
+    const abs = setLabelRelative({ x: 10, y: 0, angle: 30 }, c, false)!;
+    expect(abs).toEqual({ absolute: true, x: 110, y: 50, angle: 30 });
+    expect(setLabelRelative(abs, c, true)).toEqual({ x: 10, angle: 30 });
+  });
+
+  it('lays lines out down the label and turns them with it', () => {
+    const lines: LabelLine[] = [
+      { text: 'Kitchen', size: 9, bold: true, layer: 'room-labels' },
+      { text: '12 x 10', size: 6.5, bold: false, layer: 'room-dims' },
+    ];
+    const flat = layoutLabel(lines, c, 0);
+    expect(flat.lines[0].at.y).toBeLessThan(flat.lines[1].at.y);
+    expect(flat.lines[0].at.x).toBeCloseTo(100, 9);
+    const turned = layoutLabel(lines, c, 90);
+    // Turned 90° clockwise on screen: the second line sits to the left of the first.
+    expect(turned.lines[1].at.x).toBeLessThan(turned.lines[0].at.x);
+    expect(turned.box).toHaveLength(4);
+  });
+});
+
+describe('room label defaults', () => {
+  it('hide Unspecified rooms like Chief, also in plans saved before', () => {
+    expect(LABEL_DEFAULTS.unspecified).toBe('none');
+    expect(migrateLabelDefaults({ ...LABEL_DEFAULTS, unspecified: 'size', rev: undefined }).unspecified).toBe('none');
+    // A choice made since is kept.
+    expect(migrateLabelDefaults({ ...LABEL_DEFAULTS, unspecified: 'size', rev: 2 }).unspecified).toBe('size');
   });
 });
