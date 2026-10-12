@@ -181,6 +181,8 @@ interface FaceOptions {
   framed: boolean;
   stile: number;
   reveal: number;
+  /** Traditional overlay: how far fronts overlap the frame. */
+  overlap: number;
   openDoors: boolean;
   openDrawers: boolean;
   swing: number;
@@ -250,7 +252,7 @@ function buildFace(p: Parts, face: Face, o: FaceOptions): void {
       const op = openingOf(it, o);
       if (o.overlay === 'inset') rect = [op[0] + 0.0625, op[1] - 0.0625, op[2] + 0.0625, op[3] - 0.0625];
       else if (o.overlay === 'traditional') {
-        const ov = Math.min(0.5, o.stile / 2 - 0.0625);
+        const ov = Math.min(o.overlap, o.stile / 2 - 0.0625);
         rect = [op[0] - ov, op[1] + ov, op[2] - ov, op[3] + ov];
       }
     }
@@ -563,6 +565,7 @@ function faceOptions(plan: PlanLike | undefined, o: PlacedObject, extra: FaceOpt
     framed,
     stile: Math.max(0.5, Math.min(4, opt(plan, o, 'stile'))),
     reveal: Math.max(0, Math.min(1, opt(plan, o, 'reveal'))),
+    overlap: Math.max(0, opt(plan, o, 'overlap')),
     openDoors: !!props.openDoors,
     openDrawers: !!props.openDrawers,
     swing: Math.max(0, Math.min(180, props.swingAngle ?? 90)),

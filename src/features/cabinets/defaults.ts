@@ -132,6 +132,7 @@ export function familyFields(app: App, fam: DefaultsFamily): Field[] {
   if (val('construction') === 'framed') {
     f.push({ kind: 'select', label: 'Door/Drawer Overlay', value: val('overlay'), options: OVERLAYS, set: (v) => set((x) => (x.overlay = v as Overlay)) });
     f.push({ kind: 'length', label: 'Stiles / Separation', value: val('stile'), min: 0.5, max: 4, set: (v) => set((x) => (x.stile = v)) });
+    if (val('overlay') === 'traditional') f.push({ kind: 'length', label: 'Overlap', value: val('overlap'), min: 0, max: 2, set: (v) => set((x) => (x.overlap = v)) });
   }
   if (val('construction') === 'frameless' || val('overlay') === 'full') {
     f.push({ kind: 'length', label: 'Reveal', value: val('reveal'), min: 0, max: 1, set: (v) => set((x) => (x.reveal = v)) });

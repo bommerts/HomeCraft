@@ -110,6 +110,8 @@ export interface CabinetProps {
   stile?: number;
   /** Full overlay: gap between fronts. */
   reveal?: number;
+  /** Traditional overlay: how far fronts overlap the face frame. */
+  overlap?: number;
   /** Custom front (top to bottom); unset = the automatic front of the kind. */
   face?: FaceRow[];
   /** Side types of the back, left and right sides. */
@@ -163,6 +165,8 @@ export interface FamilyDefaults {
   overlay?: Overlay;
   stile?: number;
   reveal?: number;
+  /** Traditional overlay: how far fronts overlap the face frame. */
+  overlap?: number;
   /** Default materials by slot ('box' and 'door' are the cabinet finish). */
   mat?: Partial<Record<Slot, string>>;
 }
@@ -229,6 +233,7 @@ const COMMON: Omit<ResolvedFamily, 'width' | 'depth' | 'height' | 'bottom' | 'to
   overlay: 'full',
   stile: 1.5,
   reveal: 0.125,
+  overlap: 0.5,
   mat: BASE_MAT,
 };
 
@@ -754,6 +759,7 @@ type Resolvable =
   | 'overlay'
   | 'stile'
   | 'reveal'
+  | 'overlap'
   | 'counterEdge';
 
 /** An option with fallbacks: the cabinet's own value, its kind's default, the family default, the built-in default. */

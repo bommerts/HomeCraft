@@ -85,7 +85,7 @@ export function setMat(d: PlanData, o: PlacedObject, slot: Slot, value: string |
   delete d.materials[`${o.id}:${slot}`];
 }
 
-type Inheritable = 'toeKick' | 'crown' | 'lightRail' | 'toeHeight' | 'toeDepth' | 'counterThickness' | 'overhang' | 'backsplashHeight' | 'stile' | 'reveal';
+type Inheritable = 'toeKick' | 'crown' | 'lightRail' | 'toeHeight' | 'toeDepth' | 'counterThickness' | 'overhang' | 'backsplashHeight' | 'stile' | 'reveal' | 'overlap';
 
 /** The value an option would have without the cabinet's own setting (kind, plan or built-in default). */
 function inherited<K extends Inheritable>(plan: PlanData, o: PlacedObject, key: K): NonNullable<CabinetProps[K]> {
@@ -456,6 +456,7 @@ function cabinetSections(app: App, o: PlacedObject): PropSection[] {
         set: (v) => edit((x) => setProp(x, 'overlay', (v || undefined) as Overlay | undefined)),
       });
       bc.push({ kind: 'length', label: 'Stiles / separation', value: opt(plan, o, 'stile'), min: 0.5, max: 4, set: (v) => edit((x, d) => setDynamic(x, d, 'stile', v)) });
+      if (opt(plan, o, 'overlay') === 'traditional') bc.push({ kind: 'length', label: 'Overlap', value: opt(plan, o, 'overlap'), min: 0, max: 2, set: (v) => edit((x, d) => setDynamic(x, d, 'overlap', v)) });
     }
     if (cons === 'frameless' || opt(plan, o, 'overlay') === 'full') {
       bc.push({ kind: 'length', label: 'Reveal', value: opt(plan, o, 'reveal'), min: 0, max: 1, set: (v) => edit((x, d) => setDynamic(x, d, 'reveal', v)) });
