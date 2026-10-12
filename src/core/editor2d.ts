@@ -750,6 +750,11 @@ export class PlanEditor {
         this.translateSelection(d);
         return true;
       }
+      case 'r':
+      case 'R':
+        // Chief has no rotate key (use the rotate handle or Transform/Replicate); the Classic hotkey preset keeps R / Shift+R.
+        if (this.app.prefs.get('hotkeyPreset') !== 'classic' || !this.sel.length) return false;
+        return this.rotateSelection(e.shiftKey ? -Math.PI / 2 : Math.PI / 2);
     }
     return false;
   }
