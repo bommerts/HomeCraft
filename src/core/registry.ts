@@ -763,6 +763,10 @@ export interface DefaultsSection {
   path?: string[];
   /** Extra words the Default Settings search matches. */
   keywords?: string[];
+  /** A defaults dialog with several panels (Chief's paneled defaults dialogs); `fields` stays the single-panel form. */
+  panels?(app: App): { name: string; groups: { title?: string; fields: Field[] }[] }[];
+  /** Title of its defaults dialog (default: "<tree label> Defaults"). */
+  dialogTitle?: string;
 }
 export const defaultsSections = new Registry<DefaultsSection>();
 export function registerDefaultsSection(s: DefaultsSection): void {

@@ -62,23 +62,32 @@ export function openDefaultsSections(app: App, ids: string[], labels: Record<str
       app.ui.refreshPanels();
       resolve();
     };
-    const title = list.length === 1 ? defaultsTitle(labelOf(list[0])) : 'Default Settings';
+    const title = list.length === 1 ? defaultsSections.get(list[0])?.dialogTitle ?? defaultsTitle(labelOf(list[0])) : 'Default Settings';
+    const paneled = list.length === 1 && !!defaultsSections.get(list[0])?.panels;
     const dlg = new PaneledDialog({
       title,
       key: list.length === 1 ? `defaults:${list[0]}` : 'defaults:multi',
       className: 'defaults-section-dialog',
-      width: list.length === 1 ? 600 : 680,
-      height: list.length === 1 ? 460 : 540,
+      width: list.length === 1 && !paneled ? 600 : 720,
+      height: list.length === 1 && !paneled ? 460 : 560,
       panels: () =>
-        list.map((id) => {
+        list.flatMap((id) => {
           const s = defaultsSections.get(id);
+          // A section with its own panels (e.g. Dimension Defaults) shows them, as one dialog in Chief.
+          if (s?.panels && list.length === 1) {
+            try {
+              return s.panels(app);
+            } catch (err) {
+              console.error(`Defaults "${id}" failed`, err);
+            }
+          }
           let fields: ReturnType<NonNullable<typeof s>['fields']> = [];
           try {
             fields = s ? s.fields(app) : [];
           } catch (err) {
             console.error(`Defaults "${id}" failed`, err);
           }
-          return { name: labelOf(id), groups: [{ fields }] };
+          return [{ name: labelOf(id), groups: [{ fields }] }];
         }),
       onOk: () => finish(true),
       onCancel: () => finish(false),
