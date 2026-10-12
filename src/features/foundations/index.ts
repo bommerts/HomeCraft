@@ -8,7 +8,7 @@
 
 import type { App } from '../../core/app';
 import type { Vec2 } from '../../core/geometry';
-import type { PlanData, Wall } from '../../core/model';
+import { migrationSourceVersion, type PlanData, type Wall } from '../../core/model';
 import {
   registerBuilder3D,
   registerCommand,
@@ -91,7 +91,8 @@ registerMigration((d) => {
   // Older plans and new ones get a crawlspace that follows Floor 1, unless
   // something already sits below Floor 1 (a basement drawn by hand).
   const floor1 = d.levels.findIndex((l) => l.kind === 'floor');
-  const hasBelow = floor1 > 0;
+  // A file from the oldest format opens unchanged, as in Chief (Build Foundation adds one).
+  const hasBelow = floor1 > 0 || migrationSourceVersion() === 1;
   d.foundation = { ...DEFAULT_FOUNDATION, built: !hasBelow, auto: !hasBelow };
 });
 

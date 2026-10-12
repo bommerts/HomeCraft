@@ -761,6 +761,20 @@ export class View3D {
     return this.groundHeight(p, near);
   }
 
+  /**
+   * What a camera placed at plan point p on a level stands on [M p.1152]:
+   * the level's floor inside a room; outside, the terrain, deck or ground
+   * there (finished grade when the 3D model has not been built).
+   */
+  cameraFloorAt(p: Vec2, levelId: string): number {
+    const store = this.app.store;
+    const level = store.level(levelId);
+    const elev = level?.elevation ?? 0;
+    if (store.roomAt(levelId, p)) return elev;
+    if (!this.surfaces.length) return gradeOf(store.data.settings);
+    return this.groundHeight(p, elev + (level?.height ?? 96));
+  }
+
   /** Is plan point (x, z) inside a wall (or other blocker) for something with its eye at `eye` and feet at `feet`? */
   blockedAt(x: number, z: number, feet: number, eye: number, radius = PLAYER_RADIUS): boolean {
     const p = { x, y: z };

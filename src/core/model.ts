@@ -1302,6 +1302,18 @@ const pt = (p: unknown): Vec2 => {
   return { x: num(q.x, 0), y: num(q.y, 0) };
 };
 
+let migrating: { version: number } | null = null;
+
+/**
+ * While migrations run: the format version of the plan being loaded (1 for
+ * the oldest files). A migration can use it to leave content of older files
+ * alone (Chief opens an older plan unchanged: roofs and foundations are only
+ * built when asked for). Null outside migrate().
+ */
+export function migrationSourceVersion(): number | null {
+  return migrating?.version ?? null;
+}
+
 /** Turn any supported file contents (v1 or v2) into a valid v2 plan. */
 export function migrate(input: unknown): PlanData {
   const raw = clone(input) as Record<string, unknown> | null;
@@ -1375,7 +1387,13 @@ export function migrate(input: unknown): PlanData {
   d.activeLayerSet = d.layerSets.some((s) => s.id === raw.activeLayerSet) ? String(raw.activeLayerSet) : d.layerSets[0].id;
   d.layers3d = raw.layers3d && typeof raw.layers3d === 'object' ? (raw.layers3d as Record<string, boolean>) : {};
   restackLevels(d.levels);
-  for (const fn of migrations) runHook('migration', fn, d);
+  const outer = migrating;
+  migrating = { version: raw.version };
+  try {
+    for (const fn of migrations) runHook('migration', fn, d);
+  } finally {
+    migrating = outer;
+  }
   return d;
 }
 

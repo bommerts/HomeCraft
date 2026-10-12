@@ -3,7 +3,17 @@
 // collinear-wall merge.
 
 import { describe, expect, it } from 'vitest';
-import { emptyPlan, mergeCollinearWalls, PlanStore, registerWallMergeHook, samplePlan, type PlanData, type Wall } from './model';
+import {
+  emptyPlan,
+  mergeCollinearWalls,
+  migrationSourceVersion,
+  PlanStore,
+  registerMigration,
+  registerWallMergeHook,
+  samplePlan,
+  type PlanData,
+  type Wall,
+} from './model';
 
 const P = (x: number, y: number): { x: number; y: number } => ({ x, y });
 const wall = (id: string, a: { x: number; y: number }, b: { x: number; y: number }, extra: Partial<Wall> = {}): Wall => ({
@@ -194,5 +204,22 @@ describe('mergeCollinearWalls', () => {
     d.materials = {};
     mergeCollinearWalls(d);
     expect(d.walls).toHaveLength(8);
+  });
+});
+
+describe('loading older files', () => {
+  it('tells migrations and the app which format version is being converted', () => {
+    const seen: (number | null)[] = [];
+    registerMigration(() => {
+      seen.push(migrationSourceVersion());
+    });
+    const s = new PlanStore();
+    s.load({ version: 1, walls: [{ id: 'w1', a: { x: 0, y: 0 }, b: { x: 120, y: 0 }, thickness: 6, height: 96 }] });
+    expect(seen.at(-1)).toBe(1);
+    expect(s.loadedVersion).toBe(1);
+    s.load(emptyPlan());
+    expect(seen.at(-1)).toBe(2);
+    expect(s.loadedVersion).toBe(2);
+    expect(migrationSourceVersion()).toBeNull();
   });
 });
