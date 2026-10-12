@@ -296,8 +296,9 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
   /**
    * Add a wall from `from` to `end`. In continuous drawing the next wall
    * starts at its end unless it closed a shape; otherwise the gesture is over.
+   * `exact`: the end was typed (a length, or Enter Coordinates), not clicked.
    */
-  const placeWall = (app: App, end: Vec2): void => {
+  const placeWall = (app: App, end: Vec2, exact = false): void => {
     const from0 = st.from;
     if (!from0) return;
     const { thickness: t, height: h } = spec.sizes(app);
@@ -305,10 +306,12 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     const first = !st.continuous || st.drawn === 0;
     const from = first ? trimOvershoot(walls, end, from0, t) : from0;
     const to = trimOvershoot(walls, from, end, t);
-    // A wall shorter than this is two clicks at the same spot, never a wall (Chief).
-    if (dist(to, from) < minWallLength(app, t)) {
+    // A clicked wall shorter than this is two clicks at the same spot, never
+    // a wall (Chief); a typed length is meant however short or far zoomed out.
+    if (dist(to, from) < (exact ? 1 : minWallLength(app, t))) {
       st.typed = '';
       showTyped(app);
+      if (exact) app.ui.toast('No wall was drawn: the length is too short.');
       if (!st.continuous) finish(app);
       return;
     }
@@ -349,7 +352,7 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       if (app.tool !== spec.id || !st.from || !samePoint(st.from, from)) return;
       if (end) {
         if (continuous && !st.continuous) beginContinuous(from);
-        placeWall(app, end);
+        placeWall(app, end, true);
         if (st.from) st.snap = { ...end };
       } else if (!st.continuous) finish(app);
       app.editor.requestDraw();
@@ -363,7 +366,7 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     if (dir.x === 0 && dir.y === 0) dir = v(1, 0);
     if (st.press?.continuous && !st.continuous) beginContinuous(from);
     st.press = null;
-    placeWall(app, add(from, scale(dir, length)));
+    placeWall(app, add(from, scale(dir, length)), true);
   };
   return {
     rightDrag: true,

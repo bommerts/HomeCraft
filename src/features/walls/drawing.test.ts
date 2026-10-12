@@ -11,6 +11,12 @@ vi.mock('../../core/ui/spec-dialog', async (importOriginal) => ({
   openSpecDialog: vi.fn(),
 }));
 
+// Enter Coordinates as it is, unless a test says what OK returns.
+vi.mock('./coords', async (importOriginal) => {
+  const real = await importOriginal<typeof import('./coords')>();
+  return { ...real, enterCoordinates: vi.fn(real.enterCoordinates) };
+});
+
 import type { App } from '../../core/app';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { closestOnSegment, lerp, type Vec2 } from '../../core/geometry';
@@ -19,6 +25,7 @@ import { tools, type EntityRef, type SnapOptions, type Tool, type ToolPointer } 
 import { openSpecDialog } from '../../core/ui/spec-dialog';
 import { formatLength } from '../../core/units';
 import { defaultType } from '../wall-types/logic';
+import { enterCoordinates } from './coords';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
@@ -218,6 +225,54 @@ describe('typed lengths and Enter Coordinates end a drag', () => {
     expect(t.walls()).toEqual(['(0,0)-(120,0)']);
     t.drag(P(300, 200), P(400, 200));
     expect(t.walls()).toEqual(['(0,0)-(120,0)', '(300,200)-(400,200)']);
+  });
+
+  it('draws an exact length however far the plan is zoomed out (typed, or Enter Coordinates; Exterior Wall, Deck Railing)', async () => {
+    for (const id of ['wall', 'deck-railing']) {
+      // 1/4 px per inch: a click-drawn wall must be 16" (4 px) long, an exact one only 1".
+      const typedDrag = await wallEditor({ zoom: 0.25 });
+      typedDrag.setTool(id);
+      typedDrag.move(P(0, 0));
+      typedDrag.down(P(0, 0));
+      typedDrag.move(P(100, 0));
+      typedDrag.move(P(200, 0));
+      for (const k of '12') typedDrag.key(k);
+      typedDrag.key('Enter');
+      typedDrag.up(P(200, 0));
+      expect(typedDrag.walls()).toEqual(['(0,0)-(12,0)']);
+
+      const typed = await wallEditor({ zoom: 0.25 });
+      typed.setTool(id);
+      typed.click(P(0, 0), { alt: true });
+      typed.move(P(200, 0));
+      for (const k of '12') typed.key(k);
+      typed.key('Enter');
+      expect(typed.walls()).toEqual(['(0,0)-(12,0)']);
+
+      const coords = await wallEditor({ zoom: 0.25 });
+      coords.setTool(id);
+      vi.mocked(enterCoordinates).mockResolvedValueOnce(P(12, 0));
+      coords.click(P(0, 0), { alt: true });
+      coords.move(P(200, 0));
+      coords.key('Tab');
+      await flush();
+      expect(coords.walls()).toEqual(['(0,0)-(12,0)']);
+    }
+  });
+
+  it('says so when an exact length is too short for any wall', async () => {
+    const t = await wallEditor();
+    const toast = vi.fn();
+    (t.app.ui as { toast: unknown }).toast = toast;
+    t.click(P(0, 0), { alt: true });
+    t.move(P(200, 0));
+    for (const k of '0.5') t.key(k);
+    t.key('Enter');
+    expect(t.walls()).toEqual([]);
+    expect(toast).toHaveBeenCalledTimes(1);
+    // A click on the corner is no exact length: it just ends drawing.
+    t.click(P(0, 0));
+    expect(toast).toHaveBeenCalledTimes(1);
   });
 
   it('Cancel in Enter Coordinates draws nothing and ends the drag', async () => {
