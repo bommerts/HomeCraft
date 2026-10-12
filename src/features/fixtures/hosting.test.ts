@@ -281,6 +281,18 @@ describe('Inserts into Countertop', () => {
     expect(store.object(sink.id)!.x).toBeCloseTo(60, 6);
   });
 
+  it('centres a cooktop on an island cabinet box, clear of the seating overhang', () => {
+    const island = obj('cab-island', 100, 100);
+    const store = storeWith([island]);
+    const ck = place(store, obj('fx-cooktop-gas-30', 104, 92));
+    const isl = store.object(island.id)!;
+    expect(ck.host?.id).toBe(isl.id);
+    expect(ck.x).toBeCloseTo(100, 6);
+    // Seating (12") at the back: the box's centre is 6" forward, plus half the 1" overhang.
+    expect(ck.y).toBeCloseTo(100 + 6 + 0.5, 6);
+    expect(ck.elevation).toBeCloseTo(isl.elevation + isl.height + 1.5 - 0.5, 6);
+  });
+
   it('leaves a sink dropped on the floor where it is', () => {
     const store = storeWith([]);
     const sink = place(store, obj('fx-sink-kitchen-single-33', 48, 15));

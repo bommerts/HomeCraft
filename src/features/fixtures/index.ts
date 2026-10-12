@@ -13,6 +13,11 @@
 // item options in the properties panel, chimneys/stovepipes (3D, plan on the
 // floors above, floor holes, walk-through blockers), hoods and fireplaces
 // that follow the ceiling, menu entries, a fixture schedule and estimate lines.
+// Chief's Special Placement (hosting.ts): sinks and cooktops are inserted
+// into the cabinet they are dropped on (countertop cut-out, moving, copying
+// and deleting with it) and table lamps, vases and books sit on the table or
+// cabinet under them. Masonry fireplaces are built into the wall they are
+// dropped against (inwall.ts: the wall is cut around the masonry).
 
 import type { App } from '../../core/app';
 import { startPlacing } from '../../core/catalog';

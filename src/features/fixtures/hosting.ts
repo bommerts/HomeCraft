@@ -25,7 +25,7 @@ import { frame } from '../../core/drawing';
 import { pointInPolygon, type Vec2 } from '../../core/geometry';
 import { clone, newId, type PlacedObject, type PlanData } from '../../core/model';
 import { catalog, entityTypes, registerEntityType, type DragSession, type EntityType, type Handle } from '../../core/registry';
-import { hasCountertop, isCabinet, kindOf, opt, type CabinetProps } from '../cabinets/spec';
+import { hasCountertop, isCabinet, kindOf, opt, seatingOf, type CabinetProps } from '../cabinets/spec';
 import { planCounterFootprint } from '../cabinets/shapes';
 import { defOf } from './defs';
 import { COUNTER } from './sinks';
@@ -201,12 +201,15 @@ function centreIn(plan: PlanData, o: PlacedObject, cab: PlacedObject): void {
   const quarter = Math.round(normAngle(o.rotation - cab.rotation) / (Math.PI / 2)) * (Math.PI / 2);
   const c = Math.cos(cab.rotation);
   const s = Math.sin(cab.rotation);
+  const kind = kindOf(cab);
   let lx = 0;
-  if (kindOf(cab)?.type === 'vanity-double') {
+  if (kind?.type === 'vanity-double') {
     const at = (o.x - cab.x) * c + (o.y - cab.y) * s;
     lx = (at < 0 ? -1 : 1) * (cab.width / 4 + 1);
   }
-  const ly = Math.max(0, opt(plan, cab, 'overhang')) / 2;
+  // An island's seating overhang is at its back: centre on the cabinet box in front of it.
+  const seating = kind?.type === 'island' ? seatingOf(cab) : 0;
+  const ly = seating / 2 + Math.max(0, opt(plan, cab, 'overhang')) / 2;
   o.rotation = normAngle(cab.rotation + quarter);
   o.x = r3(cab.x + lx * c - ly * s);
   o.y = r3(cab.y + lx * s + ly * c);

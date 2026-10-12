@@ -1,9 +1,12 @@
-// Furniture and decor library: 80+ library objects (living, dining, bedroom,
-// office, storage & laundry, garage, outdoor, decor) with parametric 3D
-// models and CAD-style plan symbols. Everything is a core library object
-// (entity type 'object'); this folder adds the items, their materials, the
-// Furniture layer, an Interior > Library… shortcut, the rug draw order and
-// lamp-shade glow when interior lighting is on.
+// Furniture and decor library: 90+ library objects (living, dining, bedroom,
+// office, storage & laundry, garage, outdoor, decor, window treatments, bath
+// accessories) with parametric 3D models and CAD-style plan symbols.
+// Everything is a core library object (entity type 'object'); this folder
+// adds the items, their materials, the Furniture layer, an Interior >
+// Library… shortcut, the rug draw order, lamp-shade glow when interior
+// lighting is on, and window treatments (treatments.ts): curtains and blinds
+// on windows and patio doors, set in their Treatments panel or by dropping a
+// library treatment on the window.
 
 import type * as THREE from 'three';
 import { getMaterial } from '../../core/materials';
