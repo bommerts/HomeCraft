@@ -553,10 +553,11 @@ export function registerOpeningStyle(s: OpeningStyle): void {
  * How a room type behaves (Chief Architect's room "function"):
  * interior — ceiling, roof above, counts as living area, moldings, outlets;
  * exterior — deck/balcony/court: no ceiling, roof or moldings, weatherproof outlets;
- * garage / porch — ceiling and roof but not living area;
+ * garage / porch / slab — ceiling and roof but not living area (slab: a
+ * concrete slab floor, like a garage without its foundation curbs);
  * attic — no ceiling; open-below — no floor (stairwells), crown molding only.
  */
-export type RoomKind = 'interior' | 'exterior' | 'garage' | 'porch' | 'attic' | 'open-below';
+export type RoomKind = 'interior' | 'exterior' | 'garage' | 'porch' | 'slab' | 'attic' | 'open-below';
 
 export interface RoomType {
   id: string;

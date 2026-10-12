@@ -354,6 +354,7 @@ const FLOOR: MenuSpec[] = [
   I('Exchange With Floor B&elow', 'levels.exchangeBelow'),
   I('&Delete Current Floor', 'levels.delete'),
   I('Floor De&faults…', 'levels.settings'),
+  I('Room &Types…', 'levels.roomTypes'),
   S,
   I('Build Fo&undation…', 'foundation.build'),
   I('Auto Rebuild Foundation', 'foundation.auto'),
@@ -442,8 +443,8 @@ const BUILD: MenuSpec[] = [
   M('&Plumbing and HVAC', PLUMBING),
   S,
   M('&Trim', [
-    X('Molding Line'),
-    X('Molding Polyline'),
+    I('Molding &Line', T('moldings.line')),
+    I('Molding &Polyline', T('moldings.polyline')),
     X('Corner Boards'),
     X('Quoins'),
     X('Auto Place Corner Boards'),
