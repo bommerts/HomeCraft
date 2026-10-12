@@ -92,6 +92,13 @@ function cornersClosed(t: TestEditor): boolean {
   return walls.every((w) => [w.a, w.b].every((p) => walls.filter((o) => o !== w && (samePoint(o.a, p) || samePoint(o.b, p))).length === 1));
 }
 
+/** An open run of walls has exactly two free ends (no corner came apart). */
+function cornersClosedOpen(t: TestEditor): boolean {
+  const walls = t.app.store.wallsOn(t.app.levelId);
+  const free = walls.flatMap((w) => [w.a, w.b].map((p) => walls.filter((o) => o !== w && (samePoint(o.a, p) || samePoint(o.b, p))).length)).filter((n) => n === 0).length;
+  return free === 2;
+}
+
 describe('walls joined to a moved wall', () => {
   it('extend along their own lines when the Move handle is dragged (a bay keeps its 45° walls)', async () => {
     const t = await editor();
@@ -191,6 +198,58 @@ describe('walls joined to a moved wall', () => {
     t.app.store.commit((d) => entityTypes.get('wall')!.translate!(d, long.id, P(48, 0), moving));
     expect(shape(t)).toEqual([seg(P(48, 0), P(240, 0)), seg(P(240, 0), P(240, 120))].sort());
     expect(x()).toBe(148);
+  });
+
+  it('follow a wall that nearly lines up with the moved wall instead of stopping the move', async () => {
+    for (const [deg, by] of [
+      [1, 36],
+      [1, -36],
+      [3, 24],
+      [3, -24],
+    ]) {
+      const t = await editor();
+      const far = P(120 + 200 * Math.cos((deg * Math.PI) / 180), Math.round(200 * Math.sin((deg * Math.PI) / 180) * 1000) / 1000);
+      run(t, [P(0, 0), P(120, 0), far], { open: true });
+      const w = wallBetween(t, P(0, 0), P(120, 0))!;
+      select(t, w);
+      t.drag(P(60, 0), P(60, by));
+      const after = t.app.store.wall(w.id)!;
+      expect(Math.min(after.a.x, after.b.x)).toBe(0);
+      expect(after.a.y).toBe(by);
+      expect(after.b.y).toBe(by);
+      expect(dist(after.a, after.b)).toBeCloseTo(120, 3);
+      expect(cornersClosedOpen(t)).toBe(true);
+    }
+  });
+
+  it('follow the moved wall when a wall within about 15° of its line would turn around', async () => {
+    const t = await editor();
+    // A 100" wall 10° off the moved wall's line: a 24" move would slide the corner 138" along it.
+    run(t, [P(0, 0), P(120, 0), P(218.481, 17.365)], { open: true });
+    const w = wallBetween(t, P(0, 0), P(120, 0))!;
+    select(t, w);
+    t.drag(P(60, 0), P(60, 24));
+    expect(shape(t)).toEqual([seg(P(0, 24), P(120, 24)), seg(P(120, 24), P(218.481, 17.365))].sort());
+  });
+
+  it('still stop a wall dragged past the walls it meets (they would turn around)', async () => {
+    const t = await editor();
+    run(t, BOX);
+    select(t, wallBetween(t, P(0, 0), P(360, 0))!);
+    t.drag(P(180, 0), P(180, 300));
+    expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(4);
+    expect(cornersClosed(t)).toBe(true);
+    const top = t.app.store.wallsOn(t.app.levelId).find((x) => x.a.y === x.b.y && x.a.y < 240)!;
+    expect(top.a.y).toBeGreaterThan(0);
+  });
+
+  it('keep their length when nudged across a wall that nearly lines up with them', async () => {
+    const t = await editor();
+    run(t, [P(0, 0), P(120, 0), P(320, 3.5)], { open: true });
+    const w = wallBetween(t, P(0, 0), P(120, 0))!;
+    select(t, w);
+    for (let i = 0; i < 12; i++) t.key('ArrowUp');
+    expect(shape(t)).toEqual([seg(P(0, -12), P(120, -12)), seg(P(120, -12), P(320, 3.5))].sort());
   });
 });
 
@@ -292,6 +351,17 @@ describe('rotating a wall', () => {
     const bottom = t.app.store.wallsOn(t.app.levelId).find((x) => x.id !== right.id && x.a.y === 240 && x.b.y === 240);
     expect(top).toBeDefined();
     expect(bottom).toBeDefined();
+  });
+
+  it('keeps a wall that nearly lines up with it joined (its end follows the turned wall)', async () => {
+    const t = await editor();
+    // The right wall is 1° off the left one's line.
+    run(t, [P(0, 0), P(120, 0), P(320, 3.5)], { open: true });
+    const w = wallBetween(t, P(0, 0), P(120, 0))!;
+    t.app.store.commit((d) => entityTypes.get('wall')!.rotate!(d, w.id, Math.PI / 90, P(60, 0)));
+    expect(cornersClosedOpen(t)).toBe(true);
+    const x = t.app.store.wall(w.id)!;
+    expect(dist(x.a, x.b)).toBeCloseTo(120, 2);
   });
 
   it('leaves the walls a turned pasted copy lands on alone (Transform/Replicate)', async () => {
