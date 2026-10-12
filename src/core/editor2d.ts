@@ -54,6 +54,14 @@ const RAY_TOL = 1 / 16;
 /** The Reference Grid size: 48", or 1 m in metric plans. */
 const refGridSize = (): number => (isMetric() ? 1000 / 25.4 : REF_GRID);
 
+/** Keys that would edit the selection: while a mouse button is down only Esc applies (Chief). */
+const GESTURE_KEYS = new Set(['Tab', 'Enter', 'Delete', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']);
+const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Meta', 'Alt']);
+
+/** The Esc a tool without cancel() gets when two mouse buttons cancel its gesture. */
+const escapeKey = (): KeyboardEvent =>
+  ({ key: 'Escape', code: 'Escape', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} }) as unknown as KeyboardEvent;
+
 /** Round a computed snap point: whole inches stay whole, others keep three decimals. */
 const tidy = (p: Vec2): Vec2 => {
   const r = (n: number): number => (Math.abs(n - Math.round(n)) < 1e-6 ? Math.round(n) : Math.round(n * 1000) / 1000);
@@ -162,11 +170,23 @@ export function levelSignature(d: PlanData, levelId: string): string {
 
 /**
  * Chief's hold keys while drawing or dragging [M p.195] (§5.1): Ctrl =
- * unrestricted (no angle snap), Shift = restrict to 45°/90°. Tools written
- * for the old rule pass `free: e.shift`; snapping maps that here, so every
- * tool follows Chief without changes. Updated from each plan pointer event.
+ * unrestricted (no angle snap; snap() then applies no snaps at all), Shift =
+ * restrict to 45°/90°, S (while a button is down) = Object Snaps suspended.
+ * Tools written for the old rule pass `free: e.shift`; snapping maps that
+ * here, so every tool follows Chief without changes. Updated from each plan
+ * pointer event and from the hold keys themselves (PlanEditor.handleKey).
  */
-const hold = { shift: false, ctrl: false, s: false };
+const hold = { shift: false, ctrl: false, alt: false, s: false };
+
+/** Take a key event's modifier keys as the held ones; true when they changed. */
+function holdModifiers(e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean }): boolean {
+  const ctrl = e.ctrlKey || e.metaKey;
+  const changed = hold.shift !== e.shiftKey || hold.ctrl !== ctrl || hold.alt !== e.altKey;
+  hold.shift = e.shiftKey;
+  hold.ctrl = ctrl;
+  hold.alt = e.altKey;
+  return changed;
+}
 
 /** The angle-snap options in force for a caller's `free` flag under Chief's hold keys. */
 export function holdAngles(free: boolean | undefined, step?: number): { free: boolean; step: number | undefined } {
@@ -225,9 +245,15 @@ export class PlanEditor {
   private toolListeners: (() => void)[] = [];
   private needsDraw = true;
   private hasFitted = false;
-  private spaceDown = false;
   private pan: { startScreen: Vec2; startOrigin: Vec2; button: number; moved: boolean } | null = null;
-  private rightDown: { screen: Vec2; moved: boolean } | null = null;
+  /** The left button is down: the tool got pointerDown and waits for pointerUp. */
+  private leftDown: { screen: Vec2; moved: boolean } | null = null;
+  /** The right button is down; `drawing` once a rightDrag tool took the drag as its gesture. */
+  private rightDown: { screen: Vec2; moved: boolean; press: PointerEvent; drawing: boolean } | null = null;
+  /** Two buttons were pressed together: the rest of that gesture is ignored until every button is up. */
+  private chorded = false;
+  /** The last plan pointer event (hold keys repeat the move there). */
+  private lastPointer: PointerEvent | null = null;
   private pending: Pending | null = null;
   private lastSnap: SnapResult | null = null;
   private clipboard: Clipboard | null = null;
@@ -281,10 +307,15 @@ export class PlanEditor {
       if (this.hover) this.hover = null;
       this.requestDraw();
     });
+    // Releasing a hold key applies at once too (see handleKey).
     window.addEventListener('keyup', (e) => {
-      if (e.key === ' ') this.spaceDown = false;
+      const s = e.key === 's' || e.key === 'S';
+      if (s) hold.s = false;
+      else if (MODIFIER_KEYS.has(e.key)) holdModifiers(e);
+      else return;
+      this.repeatMove(e);
     });
-    window.addEventListener('blur', () => (this.spaceDown = false));
+    window.addEventListener('blur', () => (hold.s = false));
     const loop = (): void => {
       // A hidden plan (a 3D, layout or other tab in front) draws when it shows again.
       if (this.needsDraw && this.canvas.clientWidth > 0) {
@@ -711,6 +742,7 @@ export class PlanEditor {
   private pointer(e: PointerEvent | MouseEvent, button = e.button): ToolPointer {
     hold.shift = e.shiftKey;
     hold.ctrl = e.ctrlKey || e.metaKey;
+    hold.alt = e.altKey;
     const screen = this.local(e);
     const p = this.screenToPlan(screen.x, screen.y);
     return {
@@ -744,16 +776,32 @@ export class PlanEditor {
     this.canvas.focus({ preventScroll: true });
     const sp = this.local(e);
     this.mouse = this.screenToPlan(sp.x, sp.y);
-    // Chief: middle-drag (or Space+drag) pans; a right click selects and opens the contextual menu.
-    if (e.button === 1 || (e.button === 0 && this.spaceDown)) {
+    this.lastPointer = e;
+    const buttons = e.buttons ?? 0;
+    // After two buttons, wait until every button is up (a lone press means we missed the last release).
+    if (this.chorded && (buttons & (buttons - 1)) !== 0) return;
+    this.chorded = false;
+    // A left press while the last one never got its release (it happened outside): start over.
+    if (this.leftDown && e.button === 0) {
+      this.leftDown = null;
+      this.cancelPending();
+    }
+    // Chief: any two mouse buttons pressed at the same time cancel, like Esc.
+    if (this.pan || this.leftDown || this.rightDown) {
+      this.chord();
+      return;
+    }
+    // Chief: middle-drag pans; a right click selects and opens the contextual menu.
+    if (e.button === 1) {
       this.pan = { startScreen: sp, startOrigin: { ...this.origin }, button: e.button, moved: false };
       return;
     }
     if (e.button === 2) {
-      this.rightDown = { screen: sp, moved: false };
+      this.rightDown = { screen: sp, moved: false, press: e, drawing: false };
       return;
     }
     if (e.button !== 0) return;
+    this.leftDown = { screen: sp, moved: false };
     this.lastSnap = null;
     const t = this.currentTool();
     try {
@@ -768,6 +816,17 @@ export class PlanEditor {
   private onPointerMove(e: PointerEvent): void {
     const sp = this.local(e);
     this.mouse = this.screenToPlan(sp.x, sp.y);
+    this.lastPointer = e;
+    const buttons = e.buttons ?? 0;
+    if (this.chorded) {
+      if (!buttons) this.chorded = false;
+      return;
+    }
+    // A second button pressed during a drag arrives as a pointermove holding two buttons.
+    if ((this.pan || this.leftDown || this.rightDown) && (buttons & (buttons - 1)) !== 0) {
+      this.chord();
+      return;
+    }
     const pan = this.pan;
     if (pan) {
       const dx = sp.x - pan.startScreen.x;
@@ -780,11 +839,25 @@ export class PlanEditor {
       }
       return;
     }
-    const rd = this.rightDown;
-    if (rd && Math.hypot(sp.x - rd.screen.x, sp.y - rd.screen.y) > DRAG_THRESHOLD_PX) rd.moved = true;
+    const ld = this.leftDown;
+    if (ld && Math.hypot(sp.x - ld.screen.x, sp.y - ld.screen.y) > DRAG_THRESHOLD_PX) ld.moved = true;
     this.lastSnap = null;
+    const t = this.currentTool();
+    const rd = this.rightDown;
+    if (rd && !rd.moved && Math.hypot(sp.x - rd.screen.x, sp.y - rd.screen.y) > DRAG_THRESHOLD_PX) {
+      rd.moved = true;
+      // Chief: a right drag draws with a tool that takes it (walls); the press is its pointerDown.
+      if (t?.rightDrag && this.toolId !== 'select') {
+        rd.drawing = true;
+        try {
+          t.pointerDown?.(this.app, this.pointer(rd.press, 2));
+        } catch (err) {
+          console.error(err);
+        }
+      }
+    }
     try {
-      this.currentTool()?.pointerMove?.(this.app, this.pointer(e));
+      t?.pointerMove?.(this.app, this.pointer(e));
     } catch (err) {
       console.error(err);
     }
@@ -798,22 +871,109 @@ export class PlanEditor {
     } catch {
       // ignore
     }
+    this.lastPointer = e;
+    if (this.chorded) {
+      if (!e.buttons) this.chorded = false;
+      return;
+    }
     const pan = this.pan;
     if (pan) {
       this.pan = null;
       this.canvas.style.cursor = this.toolPointer();
       return;
     }
-    // A right click without dragging: the drawing tool first, then the contextual menu (rightClick).
+    // A right drag a tool drew with ends as its pointerUp; a right click without
+    // dragging goes to the drawing tool first, then the contextual menu (rightClick).
     const rd = this.rightDown;
     if (rd && e.button === 2) {
       this.rightDown = null;
-      if (!rd.moved) this.rightClick(e);
+      if (rd.drawing) {
+        try {
+          this.currentTool()?.pointerUp?.(this.app, this.pointer(e, 2));
+        } catch (err) {
+          console.error(err);
+        }
+        this.updateStatus();
+        this.requestDraw();
+      } else if (!rd.moved) this.rightClick(e);
+      return;
+    }
+    // A left gesture ended by another button (or cancelled by the system): both were held.
+    if (this.leftDown && e.button !== 0) {
+      this.chord();
+      if (!e.buttons) this.chorded = false;
       return;
     }
     if (e.button !== 0) return;
+    this.leftDown = null;
     try {
       this.currentTool()?.pointerUp?.(this.app, this.pointer(e));
+    } catch (err) {
+      console.error(err);
+    }
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  /**
+   * Two mouse buttons pressed at the same time (Chief): like Esc, cancel the
+   * Select drag or marquee and the tool's gesture or chain (its cancel(),
+   * else its Esc); with nothing being dragged the selection ends. The rest of
+   * the gesture is ignored until every button is up: no pointerUp, no
+   * contextual menu.
+   */
+  private chord(): void {
+    const p = this.pending;
+    const dragging = this.dragging || (p?.kind === 'marquee' && !!p.rect) || !!this.leftDown?.moved || !!this.rightDown?.drawing;
+    this.chorded = true;
+    this.leftDown = null;
+    this.rightDown = null;
+    this.pan = null;
+    this.cancelPending();
+    const t = this.currentTool();
+    try {
+      if (t?.cancel) t.cancel(this.app);
+      else if (t && this.toolId !== 'select') t.keyDown?.(this.app, escapeKey());
+    } catch (err) {
+      console.error(err);
+    }
+    if (!dragging) this.setSelection(null);
+    this.canvas.style.cursor = this.toolPointer();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  /**
+   * True while a mouse button is down in the plan for a drag, a drawing or a
+   * marquee (not a middle-button pan). Keys that would edit the selection
+   * wait for it (Chief).
+   */
+  get gestureActive(): boolean {
+    return !!this.leftDown || !!this.rightDown || this.chorded;
+  }
+
+  /**
+   * Run the tool's pointerMove (the Select drag too) again at the last
+   * pointer position with the modifier keys of `mods`, so a hold key pressed
+   * or released without moving the mouse applies at once (Chief: Shift
+   * "at any time while editing").
+   */
+  private repeatMove(mods: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean }): void {
+    const last = this.lastPointer;
+    if (!last || this.chorded || this.pan || (!this.gestureActive && this.toolId === 'select')) return;
+    const e = {
+      clientX: last.clientX,
+      clientY: last.clientY,
+      button: -1,
+      buttons: last.buttons,
+      shiftKey: mods.shiftKey,
+      ctrlKey: mods.ctrlKey,
+      metaKey: mods.metaKey,
+      altKey: mods.altKey,
+    } as PointerEvent;
+    this.lastSnap = null;
+    try {
+      this.currentTool()?.pointerMove?.(this.app, this.pointer(e));
     } catch (err) {
       console.error(err);
     }
@@ -879,12 +1039,27 @@ export class PlanEditor {
 
   /**
    * Keyboard handling for the plan (the UI shell calls this for keys that
-   * are not typed into inputs). Returns true if handled.
+   * are not typed into inputs, before command shortcuts). Returns true if
+   * handled. Hold keys come first; then the active tool sees the key, Space
+   * included (a typed length "12 6"): only a Space the tool passes on is
+   * Select Objects (the shell's). While a mouse button is down, keys that
+   * would edit the selection (and Undo / Redo) are swallowed; Esc still
+   * cancels.
    */
   handleKey(e: KeyboardEvent): boolean {
-    if (e.key === ' ') {
-      this.spaceDown = true;
-      return false;
+    // Chief's hold keys apply at once mid-drag: Shift (45°/90°), Ctrl (unrestricted), Alt.
+    if (MODIFIER_KEYS.has(e.key)) {
+      if (holdModifiers(e)) this.repeatMove(e);
+      // Taken while a button is down (a lone Alt must not open the menu bar mid-drag).
+      return this.gestureActive;
+    }
+    // S held while a button is down suspends Object Snaps (Chief); otherwise S is an ordinary key.
+    if ((e.key === 's' || e.key === 'S') && !(e.ctrlKey || e.metaKey || e.altKey) && this.gestureActive) {
+      if (!hold.s) {
+        hold.s = true;
+        this.repeatMove(e);
+      }
+      return true;
     }
     const t = this.currentTool();
     if (t?.keyDown) {
@@ -897,7 +1072,8 @@ export class PlanEditor {
         console.error(err);
       }
     }
-    return false;
+    // Undo / Redo would drop the drag and undo the step before it.
+    return this.gestureActive && (GESTURE_KEYS.has(e.key) || ((e.ctrlKey || e.metaKey) && /^[zy]$/i.test(e.key)));
   }
 
   /** Editing keys that apply after tools and command shortcuts had their chance. */
@@ -906,7 +1082,7 @@ export class PlanEditor {
     if (ctrl || e.altKey) return false;
     // While a drag is in progress only Esc (cancel) applies; other edits would
     // interleave with the drag's preview and scramble the undo history.
-    if (this.dragging && e.key !== 'Escape') return ['Delete', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key);
+    if ((this.dragging || this.gestureActive) && e.key !== 'Escape') return GESTURE_KEYS.has(e.key);
     switch (e.key) {
       case 'Escape':
         // Chief: Cancel Selection / Previous Command. With nothing to cancel,

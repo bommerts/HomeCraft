@@ -108,4 +108,19 @@ describe('hold keys', () => {
     t.move(P(237.3, 2.6));
     expect(lastSnap!.kind).toBe('joint');
   });
+
+  it('holding S during a drag suspends Object Snaps but keeps the grid', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    wall(t, P(0, 0), P(240, 0));
+    snapOpts = {};
+    t.setTool('test-snap');
+    t.down(P(100, 100));
+    t.move(P(237.3, 2.6));
+    expect(lastSnap!.kind).toBe('joint');
+    expect(t.key('s')).toBe(true);
+    expect(lastSnap).toMatchObject({ kind: 'grid', point: { x: 237, y: 3 } });
+    t.keyUp('s');
+    expect(lastSnap!.kind).toBe('joint');
+    t.up(P(237.3, 2.6));
+  });
 });

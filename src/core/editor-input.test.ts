@@ -1,0 +1,239 @@
+// Plan mouse and keyboard input against Chief Architect X18: right-button
+// drags for drawing tools, two mouse buttons cancel like Esc, Shift / Ctrl
+// apply at once mid-drag, Space goes to the tool before Select Objects (and
+// no longer pans), and keys that would edit the selection wait for the drag.
+
+import { describe, expect, it } from 'vitest';
+import { createTestEditor, type TestEditor } from './editor-test-env';
+import { addWall } from './model';
+import { registerTool } from './registry';
+
+const P = (x: number, y: number): { x: number; y: number } => ({ x, y });
+
+function wall(t: TestEditor, a: { x: number; y: number }, b: { x: number; y: number }): string {
+  let id = '';
+  t.app.store.commit((d) => {
+    id = addWall(d, t.app.levelId, a, b, 6, 96).id;
+  });
+  return id;
+}
+
+const wallAt = (t: TestEditor, id: string): string => {
+  const w = t.app.store.wall(id)!;
+  return `(${Math.round(w.a.x)},${Math.round(w.a.y)})-(${Math.round(w.b.x)},${Math.round(w.b.y)})`;
+};
+
+/** A key event like the shell hands to PlanEditor.handleKey. */
+const keyEvent = (key: string, mods: { shift?: boolean; ctrl?: boolean } = {}): KeyboardEvent =>
+  ({ key, code: key, shiftKey: !!mods.shift, ctrlKey: !!mods.ctrl, altKey: false, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} }) as unknown as KeyboardEvent;
+
+// A drawing tool that logs what it is sent.
+const log: string[] = [];
+const fmt = (p: { x: number; y: number }): string => `${Math.round(p.x)},${Math.round(p.y)}`;
+registerTool({
+  id: 'test-draw',
+  label: 'Draw probe',
+  rightDrag: true,
+  pointerDown: (_app, e) => void log.push(`down ${e.button} ${fmt(e.p)}`),
+  pointerMove: (_app, e) => void log.push(`move ${fmt(e.p)}${e.shift ? ' shift' : ''}${e.ctrl ? ' ctrl' : ''}`),
+  pointerUp: (_app, e) => void log.push(`up ${e.button} ${fmt(e.p)}`),
+  cancel: () => void log.push('cancel'),
+});
+registerTool({
+  id: 'test-click',
+  label: 'Click probe',
+  pointerDown: (_app, e) => void log.push(`down ${e.button}`),
+  pointerUp: (_app, e) => void log.push(`up ${e.button}`),
+});
+
+describe('right-button drags', () => {
+  it('a tool with rightDrag gets the right drag as a drawing gesture from the press point', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-draw');
+    log.length = 0;
+    t.down(P(0, 0), { button: 2 });
+    t.move(P(20, 0));
+    t.move(P(40, 0));
+    t.up(P(40, 0), { button: 2 });
+    expect(log).toEqual(['down 2 0,0', 'move 20,0', 'move 40,0', 'up 2 40,0']);
+  });
+
+  it('a right click without moving keeps the right-click path', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-draw');
+    log.length = 0;
+    t.down(P(10, 10), { button: 2 });
+    t.up(P(10, 10), { button: 2 });
+    expect(log).toEqual(['down 2 10,10', 'up 2 10,10']);
+  });
+
+  it('a tool without rightDrag never sees a right drag as a press', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-click');
+    log.length = 0;
+    t.down(P(0, 0), { button: 2 });
+    t.move(P(40, 0));
+    t.up(P(40, 0), { button: 2 });
+    expect(log).toEqual([]);
+  });
+});
+
+describe('two mouse buttons at once cancel (Chief)', () => {
+  it('cancels a Select Objects drag and never commits it, whichever button is released last', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(120, 0));
+    const undo = t.app.store.history().undo.length;
+    t.down(P(120, 0));
+    t.move(P(120, 20));
+    t.move(P(120, 40));
+    expect(t.editor.dragging).toBe(true);
+    // The right button joins in: a chorded pointermove (buttons = 3).
+    t.move(P(120, 40), { buttons: 3 });
+    expect(t.editor.dragging).toBe(false);
+    expect(wallAt(t, id)).toBe('(0,0)-(240,0)');
+    // Left released first, then right.
+    t.move(P(120, 50), { buttons: 2 });
+    t.pointer('pointerup', P(120, 50), { button: 2, buttons: 0 });
+    expect(t.app.store.previewing).toBe(false);
+    expect(wallAt(t, id)).toBe('(0,0)-(240,0)');
+    expect(t.app.store.history().undo.length).toBe(undo);
+    // The selection stays (the drag was what got cancelled).
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    expect(t.editor.gestureActive).toBe(false);
+  });
+
+  it('with nothing being dragged it clears the selection', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(120, 0));
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    t.down(P(120, 0));
+    t.down(P(120, 0), { button: 2 });
+    t.up(P(120, 0));
+    t.up(P(120, 0), { button: 2 });
+    expect(t.sel()).toEqual([]);
+  });
+
+  it('cancels a drawing tool: cancel() instead of pointerUp, no context menu', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-draw');
+    let menus = 0;
+    t.editor.onContextClick = () => void (menus += 1);
+    log.length = 0;
+    t.down(P(0, 0));
+    t.move(P(30, 0));
+    t.move(P(40, 0), { buttons: 3 });
+    t.move(P(50, 0), { buttons: 1 });
+    t.up(P(50, 0), { buttons: 0 });
+    expect(log).toEqual(['down 0 0,0', 'move 30,0', 'cancel']);
+    expect(menus).toBe(0);
+  });
+
+  it('a wall drag cancelled with both buttons draws no wall', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('wall');
+    t.down(P(0, 0));
+    t.move(P(60, 0));
+    t.move(P(120, 0));
+    t.move(P(120, 0), { buttons: 3 });
+    // Right released first, then left.
+    t.move(P(130, 0), { buttons: 1 });
+    t.up(P(130, 0), { buttons: 0 });
+    expect(t.walls()).toEqual([]);
+    // The next drag draws normally.
+    t.drag(P(0, 100), P(120, 100));
+    expect(t.walls()).toEqual(['(0,100)-(120,100)']);
+  });
+});
+
+describe('gestures', () => {
+  it('gestureActive is true while a button is down', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-draw');
+    expect(t.editor.gestureActive).toBe(false);
+    t.down(P(0, 0));
+    expect(t.editor.gestureActive).toBe(true);
+    t.up(P(0, 0));
+    expect(t.editor.gestureActive).toBe(false);
+  });
+
+  it('Shift and Ctrl pressed or released mid-drag apply at once', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    // Its own tool: the harness keeps earlier editors' key listeners, whose tools repeat their moves too.
+    const live: string[] = [];
+    registerTool({
+      id: 'test-live',
+      label: 'Live probe',
+      pointerDown: (_app, e) => void live.push(`down ${e.button} ${fmt(e.p)}`),
+      pointerMove: (_app, e) => void live.push(`move ${fmt(e.p)}${e.shift ? ' shift' : ''}${e.ctrl ? ' ctrl' : ''}`),
+      pointerUp: (_app, e) => void live.push(`up ${e.button} ${fmt(e.p)}`),
+    });
+    t.setTool('test-live');
+    t.down(P(0, 0));
+    t.move(P(30, 10));
+    expect(t.key('Shift', { shift: true })).toBe(true);
+    t.keyUp('Shift');
+    expect(t.key('Control', { ctrl: true })).toBe(true);
+    t.keyUp('Control');
+    t.up(P(30, 10));
+    expect(live).toEqual(['down 0 0,0', 'move 30,10', 'move 30,10 shift', 'move 30,10', 'move 30,10 ctrl', 'move 30,10', 'up 0 30,10']);
+  });
+
+  it('a new press after a lost release cancels the stale Select drag first', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(120, 0));
+    t.down(P(120, 0));
+    t.move(P(120, 30));
+    expect(t.app.store.previewing).toBe(true);
+    // The release never arrived; the next press starts over.
+    t.click(P(500, 500));
+    expect(t.app.store.previewing).toBe(false);
+    expect(wallAt(t, id)).toBe('(0,0)-(240,0)');
+  });
+});
+
+describe('keys', () => {
+  it('Space goes to the tool first (a typed length "12 6"), then means Select Objects', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('wall');
+    t.click(P(0, 0));
+    t.key('1');
+    t.key('2');
+    expect(t.key(' ')).toBe(true);
+    t.key('6');
+    expect(t.app.tool).toBe('wall');
+  });
+
+  it('Space no longer turns a left press into a pan: the click selects', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    const origin = { ...t.editor.origin };
+    t.key(' ');
+    t.drag(P(120, 0), P(122, 1), { steps: 1 });
+    t.keyUp(' ');
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    expect(t.editor.origin).toEqual(origin);
+  });
+
+  it('Tab, Enter, Delete and Backspace wait for a Select drag to end', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(120, 0));
+    t.down(P(120, 0));
+    t.move(P(120, 30));
+    for (const k of ['Tab', 'Enter', 'Delete', 'Backspace']) expect(t.editor.handleKey(keyEvent(k))).toBe(true);
+    // Undo and Redo wait too (the shell runs commands after handleKey).
+    expect(t.editor.handleKey(keyEvent('z', { ctrl: true }))).toBe(true);
+    expect(t.editor.handleKey(keyEvent('y', { ctrl: true }))).toBe(true);
+    expect(t.editor.dragging).toBe(true);
+    t.up(P(120, 30));
+    expect(wallAt(t, id)).toBe('(0,30)-(240,30)');
+  });
+});
