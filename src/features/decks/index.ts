@@ -33,7 +33,7 @@ import { buildDeck, buildDeckRoom } from './build3d';
 import { drawDecks } from './draw2d';
 import { deckEstimate } from './estimate';
 import { KIND_LABEL, decksOf, normalizeDeck, type Deck, type DeckKind } from './model';
-import { offsetOutline, platformsOn, typeDeckRooms } from './rooms';
+import { dropStackedDeckTags, offsetOutline, platformsOn, typeDeckRooms } from './rooms';
 import { deckSections } from './props';
 import { deckTool, snapDeckPoint } from './tool';
 
@@ -66,6 +66,9 @@ registerMigration((d) => {
       return deck;
     });
 });
+
+// Plans saved with stacked Deck tags (a sliver made one on every edit) lose the extra copies.
+registerMigration((d) => dropStackedDeckTags(d));
 
 // A room enclosed by Deck Railing becomes a Deck room (unless it has a type).
 registerNormalizer((d) => typeDeckRooms(d));

@@ -19,12 +19,13 @@ import {
   norm,
   perp,
   pointInPolygon,
+  polygonArea,
   samePoint,
   scale,
   sub,
   type Vec2,
 } from '../../core/geometry';
-import { newId, nonRoomWallKinds, type Level, type PlanData, type PlanStore, type Room, type RoomTag, type Wall } from '../../core/model';
+import { definesRooms, newId, type Level, type PlanData, type PlanStore, type Room, type RoomTag, type Wall } from '../../core/model';
 import { roomTypes, wallKindOf } from '../../core/registry';
 import { gradeOf } from '../../core/shared';
 import { cutRuns, deckLayout, stepsLayout, type DeckLayout, type Seg, type StepsLayout } from './layout';
@@ -423,6 +424,9 @@ export function railPosts(store: PlanStore, w: Wall, c: RailContext): { own: Rai
 // ---------------------------------------------------------------------------
 // Rooms enclosed by Deck Railing become Deck rooms (Chief)
 
+/** The smallest room a Deck Railing makes a Deck (smaller faces are slivers between walls). */
+const MIN_DECK_AREA = 144;
+
 /**
  * Give every room bounded by Deck Railing that has no room type the type
  * "Deck" (a tag is created for an untagged room). Runs as a normalizer; the
@@ -433,7 +437,8 @@ export function typeDeckRooms(d: PlanData): void {
     const walls = d.walls.filter((w) => w.levelId === level.id);
     const railIds = new Set(walls.filter((w) => isDeckRailing(w)).map((w) => w.id));
     if (!railIds.size) continue;
-    const faces = detectFaces(walls.filter((w) => !nonRoomWallKinds.has(w.kind ?? 'wall')));
+    // The same faces, matched to tags the same way, as the plan's rooms.
+    const faces = detectFaces(walls.filter(definesRooms));
     const tags = d.roomTags.filter((t) => t.levelId === level.id);
     const used = new Set<string>();
     for (const r of faces.rooms) {
@@ -442,13 +447,41 @@ export function typeDeckRooms(d: PlanData): void {
       if (!r.wallIds.some((id) => railIds.has(id))) continue;
       if (tag && tag.type && tag.type !== 'unspecified') continue;
       if (!tag) {
+        // A sliver (a railing ending just short of a wall corner) has an inside
+        // outline that folds over itself: its label point lies outside it, in
+        // the next room, so a tag there would never be its own. Skip those.
+        if (r.area < MIN_DECK_AREA || polygonArea(r.inner) <= 0) continue;
         const p = labelPoint(r.inner);
-        tag = { id: newId('r'), levelId: level.id, at: { x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100 } };
+        const at = { x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100 };
+        if (!pointInPolygon(at, r.center) || tags.some((t) => dist(t.at, at) < 0.5)) continue;
+        tag = { id: newId('r'), levelId: level.id, at };
         d.roomTags.push(tag);
+        tags.push(tag);
         used.add(tag.id);
       }
       tag.type = 'deck';
       roomTypes.get('deck')?.apply?.(d, tag.id);
     }
+  }
+}
+
+/**
+ * Plans saved while slivers between a Deck Railing and a wall made a new
+ * Deck tag on every edit hold piles of identical tags at one point: keep the
+ * first, drop the other unnamed Deck tags there and their material overrides.
+ */
+export function dropStackedDeckTags(d: PlanData): void {
+  const seen = new Set<string>();
+  const drop = new Set<string>();
+  for (const t of d.roomTags) {
+    const k = `${t.levelId}|${Math.round(t.at.x * 100)}|${Math.round(t.at.y * 100)}`;
+    if (!seen.has(k)) seen.add(k);
+    else if (t.type === 'deck' && !t.name) drop.add(t.id);
+  }
+  if (!drop.size) return;
+  d.roomTags = d.roomTags.filter((t) => !drop.has(t.id));
+  for (const key of Object.keys(d.materials)) {
+    const i = key.indexOf(':');
+    if (i > 0 && drop.has(key.slice(0, i))) delete d.materials[key];
   }
 }

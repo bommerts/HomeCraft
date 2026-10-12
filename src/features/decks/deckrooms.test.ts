@@ -198,6 +198,36 @@ describe('Deck Railing and Deck rooms', () => {
     expect(qty('railing-')).toBeGreaterThan(30);
   });
 
+  it('makes no Deck of a sliver between a railing and the walls, and adds no tag on later edits', () => {
+    const store = load(house());
+    // A 2" wall stub off the corner and a railing back to the wall: a 4" x 4" triangle.
+    store.commit((d) => {
+      addWallPieces(d, 'L1', { x: 240, y: 0 }, { x: 244, y: 0 }, 2, 96);
+      addWallPieces(d, 'L1', { x: 244, y: 0 }, { x: 240, y: 4 }, 3.5, 36, { kind: DECK_RAILING });
+    });
+    expect(store.rooms('L1').some((r) => Math.abs(polygonArea(r.center)) < 20)).toBe(true);
+    const n = store.data.roomTags.length;
+    for (let i = 1; i <= 3; i++) store.commit((d) => (d.settings.northAngle = i));
+    expect(store.data.roomTags).toHaveLength(n);
+    expect(store.data.roomTags.some((t) => t.type === 'deck')).toBe(false);
+    expect(load(store.data).data.roomTags).toHaveLength(n);
+  });
+
+  it('drops stacked copies of a Deck tag (and their floor materials) from older plans', () => {
+    const d = house();
+    const at = { x: 43.42, y: 217.94 };
+    d.roomTags.push({ id: 'keep', levelId: 'L1', at: { ...at }, type: 'deck' }, { id: 'named', levelId: 'L1', at: { ...at }, type: 'deck', name: 'Mine' });
+    for (let i = 0; i < 5; i++) {
+      d.roomTags.push({ id: `dup${i}`, levelId: 'L1', at: { ...at }, type: 'deck' });
+      d.materials[`dup${i}:floor`] = 'decking-cedar';
+    }
+    d.materials['keep:floor'] = 'decking-cedar';
+    const store = load(d);
+    expect(store.data.roomTags.map((t) => t.id).filter((id) => id === 'keep' || id === 'named' || id.startsWith('dup'))).toEqual(['keep', 'named']);
+    expect(Object.keys(store.data.materials).filter((k) => k.startsWith('dup'))).toEqual([]);
+    expect(store.data.materials['keep:floor']).toBe('decking-cedar');
+  });
+
   it('survives save/load and undo', () => {
     const store = load(house());
     store.commit((d) => void addDeckRoom(d, 'L1', 'deck', rect(24, 195, 216, 339)));
