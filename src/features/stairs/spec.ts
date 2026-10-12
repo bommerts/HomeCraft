@@ -826,6 +826,12 @@ function railingSections(app: App, s: Stair, info: StairInfo, commit: (fn: (x: S
       { kind: 'checkbox', label: 'Railing On Left', value: s.railLeft !== false, set: (on) => commit((x) => (x.railLeft = on)) },
       { kind: 'checkbox', label: 'Railing On Right', value: s.railRight !== false, set: (on) => commit((x) => (x.railRight = on)) },
     );
+    if (s.type !== 'ramp') {
+      rails.push(
+        { kind: 'checkbox', label: 'Railing at Wall Left', value: !!s.wallRailLeft, set: (on) => commit((x) => (on ? (x.wallRailLeft = true) : delete x.wallRailLeft)) },
+        { kind: 'checkbox', label: 'Railing at Wall Right', value: !!s.wallRailRight, set: (on) => commit((x) => (on ? (x.wallRailRight = true) : delete x.wallRailRight)) },
+      );
+    }
   }
   rails.push(styleSel);
   // Per section: Automatic (railed unless against a wall) / Has Railing / No Railing.

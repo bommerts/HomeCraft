@@ -12,8 +12,8 @@ import { add, dist, dot, norm, perp, scale, sub, type Vec2 } from '../../core/ge
 import type { App } from '../../core/app';
 import { footprint, toPlan, type Piece } from './layout';
 import type { StairInfo } from './heights';
-import { openLandingEdges, railInsetOf } from './build3d';
-import { WALKLINE, type BreakDisplay } from './model';
+import { WALL_RAIL_CLEAR, openLandingEdges, railInsetOf } from './build3d';
+import { HANDRAIL_WIDTH, WALKLINE, type BreakDisplay } from './model';
 import { stairRails } from './railsides';
 
 const RAIL_INSET = 1.75;
@@ -196,6 +196,12 @@ export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairI
       const sq = [add(add(c, scale(u, -h)), scale(n, -h)), add(add(c, scale(u, h)), scale(n, -h)), add(add(c, scale(u, h)), scale(n, h)), add(add(c, scale(u, -h)), scale(n, h))];
       d.polygon(sq.map(P), { stroke: { ...pen.outline, width: 0.75, dash: pen.outline.dash }, fill: mode === 'preview' ? undefined : '#ffffff' });
     }
+  }
+
+  // Railing at Wall: the handrail line just off the wall.
+  if (rails) {
+    const off = WALL_RAIL_CLEAR + (s.handrailWidth ?? HANDRAIL_WIDTH) / 2;
+    for (const seg of rails.wall) line(add(seg.a, scale(seg.inward, off)), add(seg.b, scale(seg.inward, off)), seg.piece, 'rail');
   }
 
   // Landing railings on open edges (and edges set to Has Railing).

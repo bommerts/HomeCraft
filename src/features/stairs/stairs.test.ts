@@ -418,6 +418,29 @@ describe('railings per section', () => {
     expect(wallCover({ x: -18, y: 0 }, { x: -18, y: -157.5 }, { x: -1, y: 0 }, d.walls)[0]).toEqual([0, 60]);
   });
 
+  it('Railing at Wall puts a handrail on the wall where the railing was dropped', () => {
+    const d = twoStorey();
+    const f1 = d.levels[0].id;
+    addWall(d, f1, { x: -21, y: 0 }, { x: -21, y: -60 }, 6, 96);
+    const s = stair(d, 'straight');
+    withStair(d, s);
+    expect(stairRails(d, stairInfo(d, s)).wall).toHaveLength(0);
+    s.wallRailLeft = true;
+    const rails = stairRails(d, stairInfo(d, s));
+    expect(rails.wall).toHaveLength(1);
+    const w = rails.wall[0];
+    expect([w.a.y, w.b.y]).toEqual([expect.closeTo(0, 6), expect.closeTo(60, 6)]);
+    expect(w.hb).toBeGreaterThan(w.ha);
+    // The guard railing still starts where the wall ends.
+    expect(rails.left.segs[0].a.y).toBeCloseTo(60, 6);
+    // Builds: a rail and its brackets.
+    const { ctx, meshes } = headless(d);
+    buildStair(ctx, stairInfo(d, s));
+    expect(meshes()).toBeGreaterThan(0);
+    // Ramps have no Railing at Wall.
+    expect(stairRails(d, stairInfo(d, { ...s, type: 'ramp' })).wall).toHaveLength(0);
+  });
+
   it('keeps old per-side settings and repairs bad section values on load', () => {
     const raw = { id: 'a', type: 'u', levelId: 'L1', x: 0, y: 0, rotation: 0, width: 36, tread: 10.5, nosing: 1, railLeft: false, railEdges: { 'left:f1': 'on', 'right:f2': 'maybe', 7: 'off' } };
     const s = sanitizeStair(raw, new Set(['L1']), 'L1')!;

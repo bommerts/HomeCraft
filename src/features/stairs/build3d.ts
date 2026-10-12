@@ -13,7 +13,7 @@ import { roomKind, type Build3DContext, type MeshMeta } from '../../core/registr
 import { dirToPlan, footprint, surfaceUnder, toLocal, toPlan, type FlightPiece, type SidePath, type SideSeg } from './layout';
 import { stairInfo, stairsOf, stairsOn, type StairInfo } from './heights';
 import { MeshAcc } from './mesh';
-import { NEWEL_WIDTH, STRINGER_ABOVE, STRINGER_BELOW, stairDefaults, type RailStyle, type Stair } from './model';
+import { HANDRAIL_HEIGHT, HANDRAIL_WIDTH, NEWEL_WIDTH, STRINGER_ABOVE, STRINGER_BELOW, stairDefaults, type RailStyle, type Stair } from './model';
 import { buildRailRun, newRailAccs, type RailAccs, type RailPost, type RailSeg3, type RailSpec } from './rails3d';
 import { stairMaterial, type StairSlot } from './materials';
 import { guardingWalls, stairRails } from './railsides';
@@ -247,10 +247,44 @@ export function buildStair(ctx: Build3DContext, info: StairInfo): void {
     const rails = stairRails(ctx.plan, info);
     const dh = (s.landingRailHeight ?? spec.height) - spec.height;
     for (const side of [rails.left, rails.right]) if (side.segs.length) railRunForSide(info, side, accs, spec, railInsetOf(s), dh);
+    buildWallRails(info, rails.wall, accs, spec);
   }
   emit(ctx, s, accs, meta);
   addWalk(ctx, info);
   addBlockers(ctx, info);
+}
+
+/** Clearance between a wall and a wall-mounted handrail. */
+export const WALL_RAIL_CLEAR = 1.5;
+/** Wall handrail brackets: at most this far apart. */
+const BRACKET_SPACING = 48;
+
+/** Railing at Wall: a handrail held off the wall on brackets, over each stretch of stair edge along a wall. */
+function buildWallRails(info: StairInfo, segs: SideSeg[], accs: Accs, spec: RailSpec): void {
+  if (!segs.length) return;
+  const { f, h } = info;
+  const base = h.base;
+  const P = (p: Vec2): Vec2 => toPlan(f, p);
+  const W = spec.railW ?? HANDRAIL_WIDTH;
+  const RH = spec.railH ?? HANDRAIL_HEIGHT;
+  const off = WALL_RAIL_CLEAR + W / 2;
+  for (const seg of segs) {
+    const len = dist(seg.a, seg.b);
+    if (len < 1) continue;
+    const a = P(add(seg.a, scale(seg.inward, off)));
+    const b = P(add(seg.b, scale(seg.inward, off)));
+    const ya = base + seg.ha + spec.height;
+    const yb = base + seg.hb + spec.height;
+    accs.rail.slab(a, b, W / 2, ya - RH, ya, yb - RH, yb);
+    // Brackets from the wall face to the underside of the rail.
+    const k = Math.max(2, Math.ceil(len / BRACKET_SPACING) + 1);
+    for (let i = 0; i < k; i++) {
+      const t = (i + 0.5) / k;
+      const onEdge = add(seg.a, scale(sub(seg.b, seg.a), t));
+      const y = ya + (yb - ya) * t - RH;
+      accs.rail.slab(P(onEdge), P(add(onEdge, scale(seg.inward, off))), 0.375, y - 1.25, y, y - 1.25, y);
+    }
+  }
 }
 
 /** The last riser up to the floor (or landing) at the top, and the nosing on the platform edge. */

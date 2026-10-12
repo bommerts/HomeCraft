@@ -68,6 +68,9 @@ export interface Stair {
   railStyle?: RailStyle;
   /** Handrail height above the nosing line (guards on landings use the same height). */
   railHeight?: number;
+  /** Railing at Wall: a wall-mounted handrail where the left / right edge runs along a wall. Default off. */
+  wallRailLeft?: boolean;
+  wallRailRight?: boolean;
   /** Rail height on landings and level parts of the stair, above the landing surface. Default 36". */
   landingRailHeight?: number;
   /** Horizontal Offset of the railings from their default place at the stair edge (positive = inward). */

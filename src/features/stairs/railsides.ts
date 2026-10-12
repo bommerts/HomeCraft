@@ -35,6 +35,17 @@ export interface StairRails {
   right: SidePath;
   /** Every railing section of the stair, in order, with its state. */
   sections: RailSection[];
+  /**
+   * Railing at Wall: handrail stretches (local frame, on the stair's edge)
+   * along the walls beside sloped sections, on sides where it is turned on.
+   */
+  wall: SideSeg[];
+}
+
+/** Is Railing at Wall on for a side (not for ramps, landings or spirals)? */
+export function wallRailOn(s: Stair, side: Side): boolean {
+  if (s.type === 'ramp' || s.type === 'landing' || s.type === 'spiral') return false;
+  return side === 'left' ? !!s.wallRailLeft : !!s.wallRailRight;
 }
 
 /** Is the side's switch on (spirals have one railing, the outer one)? */
@@ -114,14 +125,22 @@ export function stairRails(d: PlanData | null, info: StairInfo): StairRails {
   const { s, L, f } = info;
   const walls = d ? guardingWalls(d, s.levelId) : [];
   const sections: RailSection[] = [];
+  const wall: SideSeg[] = [];
   const build = (side: Side, path: SidePath): SidePath => {
     if (s.type === 'landing' || !path.segs.length) return path;
     const on = sideOn(s, side);
+    const atWall = wallRailOn(s, side);
     const keep: SideSeg[] = [];
     let changed = false;
     for (const seg of path.segs) {
       const id = `${side}:${seg.key}`;
       const mode = s.railEdges?.[id];
+      // Railing at Wall: a handrail on the wall wherever a sloped edge runs along one (and no railing is forced there).
+      if (atWall && mode !== 'on' && seg.kind !== 'flat') {
+        const outward = dirToPlan(f, { x: -seg.inward.x, y: -seg.inward.y });
+        const len = dist(seg.a, seg.b);
+        for (const [s0, s1] of wallCover(toPlan(f, seg.a), toPlan(f, seg.b), outward, walls)) if (s1 - s0 >= MIN_PIECE) wall.push(piece(seg, s0, s1, len));
+      }
       let sec = sections.find((x) => x.id === id);
       if (!sec) {
         sec = { id, side, key: seg.key, label: sectionLabel(s, side, seg.key), mode: mode ?? 'auto', atWall: false };
@@ -153,7 +172,7 @@ export function stairRails(d: PlanData | null, info: StairInfo): StairRails {
   };
   const left = build('left', L.left);
   const right = build('right', L.right);
-  return { left, right, sections };
+  return { left, right, sections, wall };
 }
 
 /** Railing sections of a layout without a plan (tool previews, tests). */
