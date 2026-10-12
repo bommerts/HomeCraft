@@ -11,12 +11,14 @@
 // visible step.
 
 import * as THREE from 'three';
-import { dot, scale, type Vec2 } from '../../core/geometry';
+import { computeWallOutlines, dot, scale, type Vec2 } from '../../core/geometry';
 import { onMaterialsChanged } from '../../core/materials';
+import type { PlanData, Wall } from '../../core/model';
 import type { Build3DContext } from '../../core/registry';
+import type { WallType } from '../../core/shared';
 import { clipBand, clipHalfPlane, frameOf, solidPieces } from './clip';
-import { displayMaterial } from './library';
-import { faceLayer, faceOnSide, findType, isLayeredWall, ponyBand } from './logic';
+import { displayMaterial, materialClass } from './library';
+import { CAP_HEIGHT, CAP_OVERHANG, exteriorSign, faceLayer, faceOnSide, findType, isLayeredWall, ponyBand } from './logic';
 import { lowerOutlines } from './plan2d';
 
 /** Lift the lower part's faces this far off the wall's faces (keeps ray tracers from mixing them too). */
@@ -135,6 +137,7 @@ export function buildPonyWalls(ctx: Build3DContext): void {
     const walls = ctx.store.wallsOn(level.id);
     if (!walls.some((w) => w.pony)) continue;
     const outlines = lowerOutlines(d, walls);
+    const capFootprints = capFootprintsOf(d, walls);
     const elev = level.elevation;
     const y0 = ctx.store.levelBelow(level.id) ? elev - level.floorThickness : elev;
     for (const w of walls) {
@@ -144,7 +147,7 @@ export function buildPonyWalls(ctx: Build3DContext): void {
       if (!findType(d, w.typeId) || !lower || !outline) continue;
       const split = Math.min(Math.max(w.pony.height, 1), w.height - 1);
       const splitY = elev + split;
-      const band = ponyBand(w, lower);
+      const band = ponyBand(w, lower, findType(d, w.typeId));
       const half = w.thickness / 2;
       const lo = Math.min(band.lo, -half - LIFT);
       const hi = Math.max(band.hi, half + LIFT);
@@ -217,6 +220,64 @@ export function buildPonyWalls(ctx: Build3DContext): void {
       });
       const mesh = faces.mesh();
       if (mesh) ctx.add(mesh, { layer: 'walls', ref: { type: 'wall', id: w.id }, levelId: level.id });
+      // The cap (water table) over the lower wall, wherever the lower part reaches the split.
+      if (w.pony.cap) {
+        const capped: Interval[] = [];
+        for (const st of strips) {
+          if (!st.solid.some(([, yb]) => yb >= splitY - 0.01)) continue;
+          const last = capped[capped.length - 1];
+          if (last && Math.abs(last[1] - st.s0) < 0.02) last[1] = st.s1;
+          else capped.push([st.s0, st.s1]);
+        }
+        const capFoot = capFootprints.get(w.id);
+        if (capFoot && capped.length) {
+          const mat = ctx.mat(`${w.id}:cap`, capMaterial(lower));
+          for (const [s0, s1] of capped) {
+            let poly = clipHalfPlane(capFoot, w.a, u, s0 - (s0 <= sMin + 0.02 ? 1e3 : 0));
+            if (poly.length >= 3) poly = clipHalfPlane(poly, w.a, scale(u, -1), -(s1 + (s1 >= sMax - 0.02 ? 1e3 : 0)));
+            if (poly.length < 3) continue;
+            ctx.prism(poly, splitY, splitY + CAP_HEIGHT, mat, { layer: 'walls', ref: { type: 'wall', id: w.id }, levelId: level.id, surface: `${w.id}:cap` });
+          }
+        }
+      }
     }
   }
+}
+
+/** Cast stone over masonry, painted trim over anything else. */
+function capMaterial(lower: WallType): string {
+  const face = faceLayer(lower, 'exterior');
+  const cls = face ? materialClass(face.material) : 'other';
+  return cls === 'stone' || cls === 'brick' || cls === 'block' || cls === 'concrete' ? 'concrete' : 'trim-white';
+}
+
+/**
+ * Plan footprints of the caps of a level's capped pony walls: the band from
+ * the upper wall's exterior face out past the lower part's face, mitred at
+ * the corners where capped walls meet.
+ */
+function capFootprintsOf(d: PlanData, walls: Wall[]): Map<string, Vec2[]> {
+  const out = new Map<string, Vec2[]>();
+  const reach = (w: Wall): number => {
+    const lower = w.pony?.cap ? findType(d, w.pony.lowerTypeId) : undefined;
+    if (!lower) return w.thickness / 2;
+    const band = ponyBand(w, lower, findType(d, w.typeId));
+    return Math.max(band.faceAt, w.thickness / 2) + CAP_OVERHANG;
+  };
+  const wide = walls.map((w) => ({ ...w, thickness: 2 * reach(w) }));
+  const outlines = computeWallOutlines(wide);
+  for (const w of wide) {
+    if (!w.pony?.cap) continue;
+    const outline = outlines.get(w.id);
+    if (!outline) continue;
+    const [whole] = solidPieces(w, outline, []);
+    if (!whole) continue;
+    const sign = exteriorSign(w);
+    const half = (walls.find((x) => x.id === w.id)?.thickness ?? 0) / 2;
+    const inner = sign * (half - 0.25);
+    const outer = sign * (w.thickness / 2);
+    const foot = clipBand(whole.poly, w.a, frameOf(w).n, Math.min(inner, outer), Math.max(inner, outer));
+    if (foot.length >= 3) out.set(w.id, foot);
+  }
+  return out;
 }

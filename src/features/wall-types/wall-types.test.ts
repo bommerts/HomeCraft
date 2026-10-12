@@ -10,7 +10,7 @@ import './hooks';
 import { clipBand, gapsOf, lineInPolygon, solidPieces } from './clip';
 import { estimateWallLayers } from './estimate';
 import { defaultWallTypes } from './library';
-import { exteriorSign, findType, layerBands, ponyBand, typeThickness, wallPosition, levelRegions } from './logic';
+import { exteriorSign, findType, layerBands, newPony, ponyBand, typeThickness, wallPosition, levelRegions } from './logic';
 import { subtractIntervals } from './pony3d';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -217,6 +217,53 @@ describe('pony walls', () => {
     w.pony.align = 'exterior';
     b = ponyBand(w, lower);
     expect(s > 0 ? b.hi : -b.lo).toBeCloseTo(T / 2, 6);
+  });
+
+  it('aligns main layers (Chief: Main Layer Inside / Outside)', () => {
+    const store = load(roomPlan());
+    const lib = store.data.wallTypes!;
+    const w = { ...store.data.walls.find((x) => !isInteriorWall(x))! };
+    const upper = findType(store.data, w.typeId)!;
+    const lower = lib.find((t) => t.id === 'stone-8')!;
+    const s = exteriorSign(w);
+    w.pony = { height: 36, lowerTypeId: lower.id, align: 'main-inside' };
+    // Both have 2x6 studs and 1/2" drywall inside: the stone's extra 3/4" projects outside.
+    const b = ponyBand(w, lower, upper);
+    expect(b.faceAt).toBeCloseTo(w.thickness / 2 + 0.75, 6);
+    expect(s > 0 ? b.hi : -b.lo).toBeCloseTo(w.thickness / 2 + 0.75, 6);
+    w.pony.align = 'main-outside';
+    expect(ponyBand(w, lower, upper).faceAt).toBeCloseTo(w.thickness / 2 + 0.75, 6);
+    w.pony.align = 'center';
+    expect(ponyBand(w, lower, upper).faceAt).toBeCloseTo(typeThickness(lower) / 2, 6);
+  });
+
+  it('starts new pony walls from the Pony Wall Defaults', () => {
+    const store = load(roomPlan());
+    const d = store.data;
+    const ext = d.walls.find((x) => !isInteriorWall(x))!;
+    const p = newPony(d, ext);
+    expect(p.lowerTypeId).toBe('stone-8');
+    expect(p.height).toBe(36);
+    expect(p.align).toBe('main-inside');
+    expect(p.cap).toBe(true);
+    d.settings.ponyDefaults = { height: 48, lowerTypeId: 'brick-10', align: 'interior', cap: false };
+    const q = newPony(d, ext);
+    expect(q).toEqual({ height: 48, lowerTypeId: 'brick-10' });
+    // Interior walls keep their own type below.
+    const int = d.walls.find(isInteriorWall)!;
+    expect(newPony(d, int).lowerTypeId).toBe(int.typeId);
+  });
+
+  it('gives plans the Glass Wall type (a single glass layer)', () => {
+    const d = roomPlan();
+    d.wallTypes = defaultWallTypes().filter((t) => t.id !== 'glass-wall');
+    const store = load(d);
+    const g = findType(store.data, 'glass-wall')!;
+    expect(g.layers.length).toBe(1);
+    expect(g.layers[0].material).toBe('glass-clear');
+    store.commit((dd) => addWall(dd, 'L1', P(20, 20), P(80, 20), typeThickness(g), 96, { typeId: 'glass-wall' }));
+    const w = store.data.walls.find((x) => x.typeId === 'glass-wall')!;
+    expect(w.thickness).toBeCloseTo(0.5, 6);
   });
 
   it('leaves the lower part solid below a window sill and open through a door', () => {

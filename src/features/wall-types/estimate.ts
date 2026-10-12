@@ -40,7 +40,7 @@ export function wallLayerAreas(d: PlanData, w: Wall, outline: WallOutline | unde
   const lower = w.pony && findType(d, w.pony.lowerTypeId);
   if (w.pony && lower) {
     const split = Math.min(Math.max(w.pony.height, 1), w.height - 1);
-    zones.push({ type: lower, y0: 0, y1: split, faceAt: ponyBand(w, lower).faceAt });
+    zones.push({ type: lower, y0: 0, y1: split, faceAt: ponyBand(w, lower, t).faceAt });
     zones.push({ type: t, y0: split, y1: w.height });
   } else zones.push({ type: t, y0: 0, y1: w.height });
   const L = wallLength(w);

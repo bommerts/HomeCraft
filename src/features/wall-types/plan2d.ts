@@ -29,7 +29,7 @@ export function lowerOutlines(d: PlanData, walls: Wall[]): Map<string, WallOutli
 export function coverThickness(d: PlanData, w: Wall): number {
   const lower = w.pony && findType(d, w.pony.lowerTypeId);
   if (!lower || !findType(d, w.typeId)) return w.thickness;
-  const b = ponyBand(w, lower);
+  const b = ponyBand(w, lower, findType(d, w.typeId));
   return Math.max(w.thickness, 2 * Math.max(-b.lo, b.hi));
 }
 
@@ -93,7 +93,7 @@ function drawPonyLower(app: App, d: DrawingBuilder, w: Wall, outline: WallOutlin
   const upper = findType(data, w.typeId);
   const lower = w.pony && findType(data, w.pony.lowerTypeId);
   if (!upper || !lower || !outline || !w.pony) return;
-  const band = ponyBand(w, lower);
+  const band = ponyBand(w, lower, upper);
   const cover = coverThickness(data, w);
   const { u, n, L } = frameOf(w);
   // Doors and low windows cut the lower part; windows above the split do not.

@@ -69,6 +69,7 @@ export function defaultWallTypes(): WallType[] {
       main: 0,
       use: 'foundation',
     },
+    glassWallType(),
     {
       id: 'railing',
       name: 'Railing',
@@ -77,6 +78,13 @@ export function defaultWallTypes(): WallType[] {
       use: 'railing',
     },
   ];
+}
+
+export const GLASS_WALL = 'glass-wall';
+
+/** Chief's Glass Wall type: a single layer of 1/2" glass (Straight Glass Wall / Glass Pony Wall tools). */
+export function glassWallType(): WallType {
+  return { id: GLASS_WALL, name: 'Glass Wall', layers: [{ name: 'Glass', thickness: 0.5, material: 'glass-clear', role: 'standard' }], main: 0, use: 'other' };
 }
 
 export const DEFAULT_EXTERIOR = 'siding-6';
