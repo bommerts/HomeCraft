@@ -10,7 +10,7 @@ import { add, scale, type Vec2 } from '../../core/geometry';
 import type { Opening } from '../../core/model';
 import { componentFrame, mullComponents } from './mulled';
 import type { OpeningFrame } from '../../core/registry';
-import { bayPolyline } from './model3d';
+import { BAY_END, bayComponents, bayPolyline } from './bays';
 import { resolve, roomBeside, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
 import { offsetPolyline } from './shapes';
 import type { StyleSpec } from './styles';
@@ -511,8 +511,9 @@ function projecting(c: C): void {
   const W = c.W;
   const h = c.h;
   const fam = c.spec.family;
-  const pts = bayPolyline(fam === 'garden' ? 'box' : fam, W, h, c.r.bayDepth, c.r.bowSections);
-  const ud = fam === 'garden' ? 2 : 3.5;
+  const garden = fam === 'garden';
+  const pts = garden ? bayPolyline('box', W, h, c.r.bayDepth, 0, 90) : bayPolyline(fam, W, h, c.r.bayDepth, c.r.bowSections, c.r.bayAngle);
+  const ud = garden ? 2 : 3.5;
   const outer = offsetPolyline(pts, ud / 2);
   const inner = offsetPolyline(pts, -ud / 2);
   // Seat / shelf board and wall jambs.
@@ -520,17 +521,39 @@ function projecting(c: C): void {
   rect(c, W / 2 - 0.75, -h, W / 2, h, { fill: FILL, stroke: S_THIN });
   rect(c, -W / 2 - 1.5, -h - 1.25, W / 2 + 1.5, -h, { fill: FILL, stroke: S_THIN });
   casingTicks(c);
-  // Unit outline: outer and inner faces with glass lines.
+  // Unit outline: outer and inner faces with glass lines (two for hung components).
   const ring = [...outer.map((p) => c.Q(p.x, p.y)), ...[...inner].reverse().map((p) => c.Q(p.x, p.y))];
   c.d.polygon(ring, { fill: FILL, stroke: S_MED });
-  for (let i = 0; i + 1 < pts.length; i++) {
+  const units = new Map(garden ? [] : bayComponents(fam, W, h, c.r).map((k) => [k.i, k]));
+  const nSeg = pts.length - 1;
+  for (let i = 0; i < nSeg; i++) {
     const a = pts[i];
     const b = pts[i + 1];
     const L = Math.hypot(b.x - a.x, b.y - a.y);
+    if (L < 1) continue;
     const ux = (b.x - a.x) / L;
     const uy = (b.y - a.y) / L;
+    // Outward normal of the section (the polyline runs with the exterior on its left).
+    const nx = -uy;
+    const ny = ux;
     const m0 = 2;
-    c.d.line(c.Q(a.x + ux * m0, a.y + uy * m0), c.Q(b.x - ux * m0, b.y - uy * m0), S_GLASS);
+    const unit = units.get(i)?.unit ?? 'fixed';
+    const offs = unit === 'double-hung' || unit === 'single-hung' ? [-0.7, 0.7] : [0];
+    for (const k of offs) c.d.line(c.Q(a.x + ux * m0 + nx * k, a.y + uy * m0 + ny * k), c.Q(b.x - ux * m0 + nx * k, b.y - uy * m0 + ny * k), S_GLASS);
+    // Show Open in 2D: a casement component's sash swings out from its wall-side jamb.
+    if (unit === 'casement' && c.r.showOpen2d) {
+      const right = i === nSeg - 1;
+      const hx = right ? b.x - ux * BAY_END : a.x + ux * BAY_END;
+      const hy = right ? b.y - uy * BAY_END : a.y + uy * BAY_END;
+      const len = units.get(i)!.width;
+      const th = (Math.max(5, Math.min(90, c.r.openAngle)) * Math.PI) / 180;
+      const d = right ? -1 : 1;
+      const at = (t: number): Vec2 => c.Q(hx + (d * ux * Math.cos(t) + nx * Math.sin(t)) * len, hy + (d * uy * Math.cos(t) + ny * Math.sin(t)) * len);
+      c.d.line(c.Q(hx, hy), at(th), S_HIDDEN);
+      const arc: Vec2[] = [];
+      for (let s = 0; s <= 12; s++) arc.push(at((th * s) / 12));
+      c.d.poly(arc, { stroke: S_HIDDEN });
+    }
   }
   for (let i = 1; i + 1 < pts.length; i++) {
     const p = pts[i];

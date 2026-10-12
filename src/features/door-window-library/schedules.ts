@@ -8,6 +8,7 @@ import type { Opening, PlanSettings } from '../../core/model';
 import { openingStyles, registerDefaultsSection, registerEstimator, registerSchedule, roomKind, type EstimateLine } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { roomName } from '../rooms/index';
+import { bayComponents, componentOpenings, hasComponents } from './bays';
 import { mullComponents } from './mulled';
 import { resolve, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
 import { archCurve, sizeCode } from './shapes';
@@ -25,6 +26,24 @@ export interface OpeningInfo {
   rooms: string[];
   /** Kinds of the rooms on either side, for hardware choice. */
   roomTypes: string[];
+  /** A component window of this unit (bays, boxes and bows showing component labels). */
+  partOf?: string;
+}
+
+/**
+ * Schedule entries: Chief counts a bay, box or bow window as one object when
+ * it shows a single label, and its component windows otherwise [M p.614].
+ */
+export function scheduleInfos(app: App): OpeningInfo[] {
+  return collectOpenings(app).flatMap((info) => {
+    const fam = info.spec.family;
+    if (!hasComponents(fam) || info.r.bayLabel === 'single') return [info];
+    const unit = openingStyles.get(info.o.style ?? '')?.label ?? info.spec.label;
+    return componentOpenings(info.o, bayComponents(fam, info.o.width, 0, info.r), { lites: info.r.lites, glass: info.r.glass }).map((o) => {
+      const spec = specFor(o);
+      return { ...info, o, spec, r: resolve(o, spec), partOf: unit };
+    });
+  });
 }
 
 /** Every opening with its resolved options, level and adjoining rooms, in level order. */
@@ -63,6 +82,7 @@ function styleLabel(info: OpeningInfo): string {
   }
   const s = openingStyles.get(info.o.style ?? '') ?? openingStyles.get(info.spec.id);
   let label = s?.label ?? info.spec.label;
+  if (info.partOf) return `${label} (${info.partOf} component)`;
   if (info.r.pair && info.spec.family === 'hinged') label = `Double ${label}`;
   if (info.r.pair && info.spec.family === 'pocket') label = 'Double Pocket Door';
   if (info.spec.family === 'bifold' && info.r.bifoldPanels === 4 && !/double/i.test(label)) label = `Double ${label}`;
@@ -180,7 +200,7 @@ export function scheduleLabelSettings(settings: PlanSettings): { door: LabelForm
 /** Rows of a schedule (similar openings summed unless the preference is off), in schedule order. */
 function scheduleGroups(app: App, kind: 'door' | 'window'): Row[] {
   const sum = app.prefs.get(SUM_SIMILAR_PREF) !== false;
-  const list = collectOpenings(app).filter((i) => (kind === 'door' ? i.o.kind !== 'window' : i.o.kind === 'window'));
+  const list = scheduleInfos(app).filter((i) => (kind === 'door' ? i.o.kind !== 'window' : i.o.kind === 'window'));
   const rows: Row[] = [];
   const byKey = new Map<string, Row>();
   for (const info of list) {

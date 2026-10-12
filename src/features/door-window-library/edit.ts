@@ -9,6 +9,7 @@ import { add, dot, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { wallDir, type Opening } from '../../core/model';
 import { handleProviders, type PlanHandle } from '../../core/plan-handles';
 import type { EntityRef } from '../../core/registry';
+import { bayOperable } from './bays';
 import { resolve, specFor } from './resolve';
 import { traits } from './styles';
 
@@ -102,12 +103,18 @@ export function installSwingHandle(): void {
 // ---------------------------------------------------------------------------
 // Show Open / Show Closed edit tools
 
-const openingsOf = (app: App, refs: EntityRef[]): Opening[] => refs.map((r) => app.store.opening(r.id)).filter((o): o is Opening => !!o);
+const openingsOf = (app: App, refs: EntityRef[]): Opening[] =>
+  refs
+    .filter((r) => r.type === 'opening')
+    .map((r) => app.store.data.openings.find((o) => o.id === r.id))
+    .filter((o): o is Opening => !!o);
 
 /** Doors and operable windows (not hung windows in plan: Chief can't draw those open). */
 function canOpen(o: Opening, view: '2d' | '3d'): boolean {
   const fam = specFor(o).family;
   if (traits.isDoor(fam)) return fam !== 'fixed-door';
+  // Bays, boxes and bows: when a component window opens (casements also in plan).
+  if (traits.projects(fam)) return bayOperable(fam, resolve(o), view);
   if (view === '2d') return fam === 'casement' || fam === 'awning' || fam === 'hopper' || fam === 'win-sliding';
   return fam === 'casement' || fam === 'awning' || fam === 'hopper' || fam === 'win-sliding' || fam === 'single-hung' || fam === 'double-hung';
 }

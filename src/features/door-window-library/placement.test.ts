@@ -18,6 +18,7 @@ import { openingFrame } from '../openings/index';
 import { defaultsSource } from './defaults';
 import { buildOpening3d } from './model3d';
 import { canMull, explodeMulled, makeMulled, MULLION } from './mulled';
+import { bayComponents, bayPolyline, componentLabel } from './bays';
 import { drawOpening2d } from './plan2d';
 import { autoLabel, editDefaults } from './props';
 import { resolve } from './resolve';
@@ -343,5 +344,103 @@ describe('mulled units', () => {
     const { app, ids } = twoWindows();
     app.store.commit((d) => (d.openings.find((o) => o.id === ids[1])!.offset = 30));
     expect(canMull(ids.map((id) => app.store.opening(id)!))).toBe(false);
+  });
+});
+
+describe('bay, box and bow windows', () => {
+  function bayApp(): { app: TestApp; id: string } {
+    const app = testApp();
+    app.setTool('bay-window');
+    click(app, 362, 120);
+    app.setTool('select');
+    return { app, id: last(app).id };
+  }
+
+  function meshBounds(app: App, o: Opening): THREE.Box3 {
+    const f = openingFrame(app, o)!;
+    const box = new THREE.Box3();
+    const ctx = {
+      app,
+      plan: app.store.data,
+      store: app.store,
+      add: (m: THREE.Object3D) => box.expandByObject(m),
+      mat: () => new THREE.MeshStandardMaterial(),
+      prism: () => null,
+      addBlocker() {},
+      addWalkSurface() {},
+      addLight() {},
+      elevation: () => 0,
+      floorHoles: () => [],
+    } as unknown as Build3DContext;
+    buildOpening3d(ctx, o, f);
+    return box;
+  }
+
+  it('lays the sides out at the Bay Angle (bay 45°, box 90°), keeping a front at least a foot wide', () => {
+    const at = (pts: { x: number; y: number }[]) => pts.map((p) => [Math.round(p.x * 100) / 100, Math.round(p.y * 100) / 100]);
+    expect(at(bayPolyline('bay', 72, 0, 16, 0))).toEqual([[-36, 0], [-20, 16], [20, 16], [36, 0]]);
+    expect(at(bayPolyline('box', 50, 0, 18, 0))).toEqual([[-25, 0], [-25, 18], [25, 18], [25, 0]]);
+    const steep = bayPolyline('bay', 72, 0, 16, 0, 60);
+    expect(steep[1].x + 36).toBeCloseTo(16 / Math.tan(Math.PI / 3), 6);
+    // A narrow bay keeps a 12" front: the depth gives way.
+    const narrow = bayPolyline('bay', 30, 0, 16, 0, 45);
+    expect(narrow[2].x - narrow[1].x).toBeCloseTo(12, 6);
+    expect(narrow[1].y).toBeCloseTo(9, 6);
+  });
+
+  it('builds Center and Side component windows; double hung sides and a fixed center by default', () => {
+    const { app, id } = bayApp();
+    const o = app.store.opening(id)!;
+    const r = resolve(o);
+    expect([r.bayAngle, r.bayCenter, r.baySides, r.bayLabel]).toEqual([45, 'fixed', 'double-hung', 'single']);
+    const comps = bayComponents('bay', o.width, 0, r);
+    expect(comps.map((c) => c.unit)).toEqual(['double-hung', 'fixed', 'double-hung']);
+    expect(comps.map((c) => componentLabel(c, o.height).split(' ')[1])).toEqual(['DH', 'FX', 'DH']);
+    // A box has square sides; a bow's end units take the Side type.
+    expect(bayComponents('box', 50, 0, { ...r, bayAngle: 90, bayDepth: 18 })).toHaveLength(3);
+    const bow = bayComponents('bow', 96, 0, { ...r, bowSections: 5 });
+    expect(bow.map((c) => c.unit)).toEqual(['double-hung', 'fixed', 'fixed', 'fixed', 'double-hung']);
+  });
+
+  it('casement components swing out when shown open in 3D', () => {
+    const { app, id } = bayApp();
+    app.store.commit((d) => {
+      const x = d.openings.find((q) => q.id === id)!;
+      x.bayCenter = 'casement';
+      x.baySides = 'casement';
+    });
+    const closed = meshBounds(app, app.store.opening(id)!);
+    app.store.commit((d) => {
+      const x = d.openings.find((q) => q.id === id)!;
+      x.showOpen3d = true;
+      x.openAngle = 60;
+    });
+    const open = meshBounds(app, app.store.opening(id)!);
+    // The bay projects toward +x (it is in the east wall); open sashes reach further out.
+    expect(open.max.x).toBeGreaterThan(closed.max.x + 5);
+  });
+
+  it('Show Component Labels labels each component and schedules it; Suppress All Labels hides them', () => {
+    const { app, id } = bayApp();
+    const draw = (): string[] => {
+      const d = new DrawingBuilder('t');
+      drawers.get('door-window-labels')!.draw(app, d, app.store.data.levels[0], { ghost: false, print: false, zoom: 1 });
+      return d.prims.filter((p) => p.k === 'text').map((p) => (p.k === 'text' ? p.text : ''));
+    };
+    expect(draw()).toContain(autoLabel(app.store.opening(id)!));
+    expect(schedules.get('window-schedule')!.rows(app)).toHaveLength(1);
+    app.store.commit((d) => (d.openings.find((q) => q.id === id)!.bayLabel = 'components'));
+    const texts = draw();
+    expect(texts.filter((t) => / DH$/.test(t))).toHaveLength(2);
+    expect(texts.filter((t) => / FX$/.test(t))).toHaveLength(1);
+    // The two sides are alike: one row of two, and the center.
+    const rows = schedules.get('window-schedule')!.rows(app);
+    expect(rows.map((r) => Number(r.qty)).sort()).toEqual([1, 2]);
+    expect(String(rows[0].style)).toMatch(/\(Bay Window component\)$/);
+    expect(texts).toContain('W1');
+    expect(texts).toContain('W2');
+    app.store.commit((d) => (d.openings.find((q) => q.id === id)!.bayLabel = 'none'));
+    expect(draw()).toEqual([]);
+    expect(schedules.get('window-schedule')!.rows(app).reduce((s, r) => s + Number(r.qty), 0)).toBe(3);
   });
 });

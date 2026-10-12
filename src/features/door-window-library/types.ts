@@ -15,6 +15,24 @@ export type CasingStyle = 'none' | 'flat' | 'colonial' | 'craftsman' | 'brickmou
 export type SillTrim = 'none' | 'stool-apron' | 'exterior' | 'both';
 export type GlassKind = 'clear' | 'frosted' | 'tinted';
 export type HardwareFinish = 'nickel' | 'chrome' | 'black' | 'bronze' | 'brass' | 'stainless' | 'galvanized';
+/** Component window types of a bay, box or bow window. */
+export type BayUnit = 'fixed' | 'double-hung' | 'single-hung' | 'casement' | 'awning';
+/** Chief's Bay, Box and Bow label options [M p.614]. */
+export type BayLabel = 'single' | 'components' | 'none';
+
+export const BAY_UNIT_OPTIONS: { value: BayUnit; label: string }[] = [
+  { value: 'double-hung', label: 'Double Hung' },
+  { value: 'single-hung', label: 'Single Hung' },
+  { value: 'casement', label: 'Casement' },
+  { value: 'awning', label: 'Awning' },
+  { value: 'fixed', label: 'Fixed Glass' },
+];
+
+export const BAY_LABEL_OPTIONS: { value: BayLabel; label: string }[] = [
+  { value: 'single', label: 'Show Single Label for Entire Unit' },
+  { value: 'components', label: 'Show Component Labels' },
+  { value: 'none', label: 'Suppress All Labels' },
+];
 
 export interface CasingSpec {
   /** Interior casing profile (also the exterior one unless extStyle is set). */
@@ -131,6 +149,13 @@ declare module '../../core/model' {
     bayDepth?: number;
     /** Bow windows: number of units (2-12). */
     bowSections?: number;
+    /** Bay and box windows: angle of the side sections to the wall (Chief: bay 45°, box 90°). */
+    bayAngle?: number;
+    /** Bay, box and bow windows: component window types of the middle and end sections. */
+    bayCenter?: BayUnit;
+    baySides?: BayUnit;
+    /** Bay, box and bow windows: one label for the unit, a label per component, or none. */
+    bayLabel?: BayLabel;
     /** Garage doors: glazed top section. */
     garageWindows?: boolean;
     /** Wall niches: recess depth. */
@@ -265,7 +290,7 @@ export function sanitizeOpening(o: Opening): void {
       if (Number.isFinite(Number(c.extWidth)) && c.extWidth !== undefined) o.casing.extWidth = Math.max(0.5, Math.min(16, Number(c.extWidth)));
     }
   }
-  const clampNum = (k: 'openAngle' | 'openPct' | 'bayDepth' | 'bowSections' | 'nicheDepth', lo: number, hi: number): void => {
+  const clampNum = (k: 'openAngle' | 'openPct' | 'bayDepth' | 'bowSections' | 'bayAngle' | 'nicheDepth', lo: number, hi: number): void => {
     const v = o[k];
     if (v === undefined) return;
     if (!Number.isFinite(v)) delete o[k];
@@ -275,6 +300,10 @@ export function sanitizeOpening(o: Opening): void {
   clampNum('openPct', 0, 100);
   clampNum('bayDepth', 4, 48);
   clampNum('bowSections', 2, 12);
+  clampNum('bayAngle', 15, 90);
+  if (o.bayCenter !== undefined && !oneOf(o.bayCenter, BAY_UNIT_OPTIONS)) delete o.bayCenter;
+  if (o.baySides !== undefined && !oneOf(o.baySides, BAY_UNIT_OPTIONS)) delete o.baySides;
+  if (o.bayLabel !== undefined && !oneOf(o.bayLabel, BAY_LABEL_OPTIONS)) delete o.bayLabel;
   clampNum('nicheDepth', 1, 24);
   if (o.bowSections !== undefined) o.bowSections = Math.round(o.bowSections);
   if (o.labelText !== undefined && typeof o.labelText !== 'string') delete o.labelText;

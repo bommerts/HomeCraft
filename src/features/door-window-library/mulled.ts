@@ -134,7 +134,11 @@ export function explodeMulled(d: PlanData, id: string): string[] {
 // ---------------------------------------------------------------------------
 // Edit tools
 
-const openingsOf = (app: App, refs: EntityRef[]): Opening[] => refs.filter((r) => r.type === 'opening').map((r) => app.store.opening(r.id)).filter((o): o is Opening => !!o);
+const openingsOf = (app: App, refs: EntityRef[]): Opening[] =>
+  refs
+    .filter((r) => r.type === 'opening')
+    .map((r) => app.store.data.openings.find((o) => o.id === r.id))
+    .filter((o): o is Opening => !!o);
 
 registerEditTool({
   id: 'dwl.makeMulled',

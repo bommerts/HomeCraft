@@ -12,6 +12,7 @@ import { openingStyles, type Field, type PropSection } from '../../core/registry
 import { formatLength } from '../../core/units';
 import { freeOffset } from '../openings/index';
 import { DYNAMIC_KEYS, placedDefaults, typeInfo, type DefaultsKey, type DynamicOptions, type TypeDefaults } from './defaults';
+import { BAY_LABEL_OPTIONS, BAY_UNIT_OPTIONS, bayComponents, bayOperable, componentLabel, hasBayAngle, hasComponents, type BayLabel, type BayUnit } from './bays';
 import { elevationSvg } from './elevation';
 import { explodeMulled, mullComponents, relayout } from './mulled';
 import { resolve, sideInfo, specFor, type Resolved } from './resolve';
@@ -280,14 +281,32 @@ export function specGroups(t: Target): SpecGroup[] {
   const gen: Field[] = [preview(t)];
   const groups = styleGroups(o.kind, typeInf?.families);
   gen.push(groupedSelect(door ? 'Door Style' : isWindow ? 'Window Type' : 'Style', o.style ?? spec.id, groups, (id) => t.edit((x) => applyStyle(x, id))));
-  if (SWINGS_IN_PLAN(fam) || fam === 'casement' || fam === 'awning' || fam === 'hopper') {
-    const max = fam === 'bifold' || (r.pair && fam === 'double') ? 90 : fam === 'casement' || fam === 'awning' || fam === 'hopper' ? 90 : 180;
+  // Bays: the swing of casement / awning components and the lift of hung ones.
+  const bayUnits = hasComponents(fam) ? (fam === 'bow' && r.bowSections < 3 ? [r.bayCenter] : [r.bayCenter, r.baySides]) : [];
+  const baySwings = bayUnits.some((u) => u === 'casement' || u === 'awning');
+  const bayHung = bayUnits.some((u) => u === 'double-hung' || u === 'single-hung');
+  if (SWINGS_IN_PLAN(fam) || fam === 'casement' || fam === 'awning' || fam === 'hopper' || baySwings) {
+    const max = fam === 'bifold' || (r.pair && fam === 'double') ? 90 : fam === 'casement' || fam === 'awning' || fam === 'hopper' || baySwings ? 90 : 180;
     gen.push({ kind: 'angle', label: 'Swing Angle', value: r.openAngle, set: (v) => t.edit((x) => (x.openAngle = Math.max(0, Math.min(max, v)))) });
   }
-  if (traits.slides(fam) || HUNG(fam) || fam === 'win-sliding') {
+  if (traits.slides(fam) || HUNG(fam) || fam === 'win-sliding' || bayHung) {
     gen.push({ kind: 'number', label: 'Percent Open', value: r.openPct, min: 0, max: 100, step: 5, unit: '%', set: (v) => t.edit((x) => (x.openPct = v)) });
   }
   out.push({ panel: 'General', title: label, fields: gen });
+  // Chief's Bay/Box and Bow Window Specification: Sections (Bay Angle or Quantity).
+  if (hasBayAngle(fam)) {
+    out.push({
+      panel: 'General',
+      title: 'Sections',
+      fields: [{ kind: 'angle', label: 'Bay Angle', value: r.bayAngle, set: (v) => t.edit((x) => (x.bayAngle = Math.max(15, Math.min(90, Math.round(v))))) }],
+    });
+  } else if (fam === 'bow') {
+    out.push({
+      panel: 'General',
+      title: 'Sections',
+      fields: [{ kind: 'number', label: 'Quantity', value: r.bowSections, min: 2, max: 12, step: 1, set: (v) => t.edit((x) => (x.bowSections = Math.round(v))) }],
+    });
+  }
 
   const size: Field[] = [];
   const presets = sizePresets(spec);
@@ -313,6 +332,7 @@ export function specGroups(t: Target): SpecGroup[] {
     { kind: 'length', label: 'Width', value: o.width, min: 6, set: (v) => t.edit((x) => (x.width = v)) },
     { kind: 'length', label: 'Height', value: o.height, min: 6, set: (v) => t.edit((x) => (x.height = v)) },
   );
+  if (traits.projects(fam)) size.push({ kind: 'length', label: 'Depth', value: r.bayDepth, min: 4, max: 48, set: (v) => t.edit((x) => (x.bayDepth = v)) });
   if (door && fam !== 'garage') size.push({ kind: 'length', label: 'Thickness', value: r.thickness, min: 0.25, max: 4, set: (v) => t.edit((x) => (x.thickness = v)) });
   out.push({ panel: 'General', title: 'Size', fields: size });
 
@@ -378,13 +398,20 @@ export function specGroups(t: Target): SpecGroup[] {
       fields: [{ kind: 'select', label: 'Wall surface lines', value: o.topEdge ?? 'auto', options: opt(TOP_EDGE_OPTIONS), set: (v) => t.edit((x) => (v === 'auto' ? delete x.topEdge : (x.topEdge = v as TopEdge))) }],
     });
   }
-  const openable = door ? fam !== 'fixed-door' : SASHED(fam);
+  const openable = door ? fam !== 'fixed-door' : SASHED(fam) || bayOperable(fam, r, '3d');
   if (openable) {
-    out.push({
-      panel: 'Options',
-      title: 'Open/Close Display',
-      fields: [check(t, 'Show Open in 2D', r.showOpen2d, 'showOpen2d'), check(t, 'Show Open in 3D', r.showOpen3d, 'showOpen3d')],
-    });
+    const shows: Field[] = [];
+    if (!hasComponents(fam) || bayOperable(fam, r, '2d')) shows.push(check(t, 'Show Open in 2D', r.showOpen2d, 'showOpen2d'));
+    shows.push(check(t, 'Show Open in 3D', r.showOpen3d, 'showOpen3d'));
+    out.push({ panel: 'Options', title: 'Open/Close Display', fields: shows });
+  }
+  if (hasComponents(fam)) {
+    const unitSel = (lab: string, value: BayUnit, k: 'bayCenter' | 'baySides'): Field => ({ kind: 'select', label: lab, value, options: opt(BAY_UNIT_OPTIONS), set: (v) => t.edit((x) => (x[k] = v as BayUnit)) });
+    const comps: Field[] =
+      fam === 'bow'
+        ? [unitSel('Middle Units', r.bayCenter, 'bayCenter'), ...(r.bowSections >= 3 ? [unitSel('End Units', r.baySides, 'baySides')] : [])]
+        : [unitSel('Center Unit', r.bayCenter, 'bayCenter'), unitSel('Side Units', r.baySides, 'baySides')];
+    out.push({ panel: 'Options', title: 'Components', fields: comps });
   }
   if (fam === 'hinged' || fam === 'double') out.push({ panel: 'Options', title: 'Door Swing', fields: [check(t, 'Swings Both Directions', r.swingBoth, 'swingBoth')] });
   const safety: Field[] = [];
@@ -395,10 +422,6 @@ export function specGroups(t: Target): SpecGroup[] {
   }
   if (safety.length) out.push({ panel: 'Options', title: 'Safety', fields: safety });
   const unit: Field[] = [];
-  if (traits.projects(fam)) {
-    unit.push({ kind: 'length', label: 'Projection', value: r.bayDepth, min: 4, max: 48, set: (v) => t.edit((x) => (x.bayDepth = v)) });
-    if (fam === 'bow') unit.push({ kind: 'number', label: 'Units', value: r.bowSections, min: 2, max: 12, step: 1, set: (v) => t.edit((x) => (x.bowSections = Math.round(v))) });
-  }
   if (fam === 'garage') unit.push(check(t, 'Windows in the top section', r.garageWindows, 'garageWindows'));
   if (fam === 'niche') unit.push({ kind: 'length', label: 'Niche depth', value: r.nicheDepth, min: 1, max: 24, set: (v) => t.edit((x) => (x.nicheDepth = v)) });
   if (!t.defaults) unit.push({ kind: 'info', label: 'Location', value: t.exterior ? 'Exterior wall' : 'Interior wall' });
@@ -571,6 +594,12 @@ export function specGroups(t: Target): SpecGroup[] {
         { kind: 'info', label: 'Shown on', value: `Layer "${o.kind === 'window' ? (fam === 'niche' ? 'Wall Niches, Labels' : 'Windows, Labels') : 'Doors, Labels'}"` },
       ],
     });
+  }
+  // Bays, boxes and bows: one label, the components' labels (and schedule rows), or none [M p.614].
+  if (hasComponents(fam)) {
+    const lf: Field[] = [{ kind: 'select', label: 'Label Display', value: r.bayLabel, options: opt(BAY_LABEL_OPTIONS), set: (v) => t.edit((x) => (x.bayLabel = v as BayLabel)) }];
+    if (r.bayLabel === 'components') lf.push({ kind: 'info', label: 'Component labels', value: bayComponents(fam, o.width, 0, r).map((k) => componentLabel(k, o.height)).join(', ') });
+    out.push({ panel: 'Label', title: 'Bay, Box and Bow Labels', fields: lf });
   }
   return out;
 }

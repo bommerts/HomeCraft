@@ -19,16 +19,19 @@ import {
   registerOpeningStyle,
   registerPrefsSection,
   registerProps,
+  type OpeningFrame,
   type OpeningStyle,
 } from '../../core/registry';
-import { add, scale, type Vec2 } from '../../core/geometry';
+import { add, scale, sub, type Vec2 } from '../../core/geometry';
+import type { Opening } from '../../core/model';
 import type { DrawingBuilder } from '../../core/drawing';
 import { hostsOpenings, openingFrame } from '../openings/index';
 import { buildOpening3d } from './model3d';
 import { drawOpening2d } from './plan2d';
 import { extraSections, mainSection } from './props';
-import { resolve, sideInfo, specFor } from './resolve';
-import { scheduleLabelSettings, scheduleMarks, SUM_SIMILAR_PREF } from './schedules';
+import { bayComponents, componentLabel, hasComponents } from './bays';
+import { resolve, sideInfo, specFor, type Resolved } from './resolve';
+import { scheduleLabelSettings, scheduleMarks, SUM_SIMILAR_PREF, type LabelFormat } from './schedules';
 import { STYLE_SPECS, traits, type StyleSpec } from './styles';
 import { sanitizeOpening } from './types';
 import { defaultsSource, migrateDefaults } from './defaults';
@@ -135,6 +138,16 @@ registerDrawer({
       const mode = o.kind === 'window' ? modes.window : modes.door;
       const ref = { type: 'opening', id: o.id };
       const labelOff = f.wall.thickness / 2 + 8 + extra;
+      // Bays, boxes and bows: Suppress All Labels, or a label (and callout) per component window.
+      if (hasComponents(spec.family)) {
+        const r = resolve(o, spec);
+        if (r.bayLabel === 'none') continue;
+        if (r.bayLabel === 'components') {
+          if (mode !== 'label') marks ??= scheduleMarks(app);
+          drawComponentLabels(d, o, f, side.E, r, mode, marks, layer, ref);
+          continue;
+        }
+      }
       if (mode !== 'callout') {
         const at = add(c, scale(f.n, sgn * labelOff));
         const text = o.labelText?.trim() || autoLabel(o, spec);
@@ -151,6 +164,46 @@ registerDrawer({
     }
   },
 });
+
+/**
+ * Show Component Labels: each component window's label ("2046 DH") outside
+ * its section, along it, and its schedule callout beyond that.
+ */
+function drawComponentLabels(
+  d: DrawingBuilder,
+  o: Opening,
+  f: OpeningFrame,
+  E: 1 | -1,
+  r: Resolved,
+  mode: LabelFormat,
+  marks: Map<string, string> | null,
+  layer: string,
+  ref: { type: string; id: string },
+): void {
+  const h = f.wall.thickness / 2;
+  const c = add(f.wall.a, scale(f.u, o.offset));
+  // Opening-local (x along the wall, y out of the wall's exterior face) to plan.
+  const Q = (x: number, y: number): Vec2 => add(add(c, scale(f.u, x)), scale(f.n, E * y));
+  for (const k of bayComponents(specFor(o).family, o.width, h, r)) {
+    const L = Math.hypot(k.b.x - k.a.x, k.b.y - k.a.y) || 1;
+    const ux = (k.b.x - k.a.x) / L;
+    const uy = (k.b.y - k.a.y) / L;
+    // The section's outward normal (the polyline has the exterior on its left).
+    const nx = -uy;
+    const ny = ux;
+    const mx = (k.a.x + k.b.x) / 2;
+    const my = (k.a.y + k.b.y) / 2;
+    const dir = sub(Q(ux, uy), Q(0, 0));
+    const angle = readableAngle(Math.atan2(dir.y, dir.x));
+    let out = 9;
+    if (mode !== 'callout') {
+      d.with({ layer, ref, pick: 3 }, () => d.text(Q(mx + nx * out, my + ny * out), componentLabel(k, o.height), { size: 5, color: LABEL_COLOR, angle, align: 'center', baseline: 'middle', bg: 'rgba(255,255,255,0.85)' }));
+      out += 12;
+    }
+    const mark = mode === 'label' ? undefined : marks?.get(`${o.id}#${k.i}`);
+    if (mark) d.with({ layer, ref, pick: 3 }, () => drawCallout(d, Q(mx + nx * out, my + ny * out), mark, 'hexagon'));
+  }
+}
 
 /** A schedule callout: the number inside a circle (doors) or hexagon (windows). */
 function drawCallout(d: DrawingBuilder, at: Vec2, text: string, shape: 'circle' | 'hexagon'): void {

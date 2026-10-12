@@ -12,6 +12,7 @@ import { wallHooks } from '../walls/index';
 import { leafLayout, type Rect } from './designs';
 import { M, Parts, type SlotInfo, type V3 } from './parts';
 import { storedDefaults } from './defaults';
+import { BAY_END, BAY_POST, bayComponents, bayPolyline, type BayUnit } from './bays';
 import { componentFrame, mullComponents } from './mulled';
 import { resolve, roomBeside, sideInfo, slotDefault, specFor, type Resolved, type SideInfo } from './resolve';
 import { archCurve, liteLines, offsetPolygon, offsetPolyline, openingOutline, shapeOutline, type PanePos } from './shapes';
@@ -1222,34 +1223,8 @@ function buildWindow(b: B): void {
 // ---------------------------------------------------------------------------
 // Bay, box, bow and garden windows
 
-/** Plan polyline of a projecting unit in the exterior-positive frame: (x, z) as Vec2(x, y=z). */
-export function bayPolyline(family: string, W: number, h: number, depth: number, sections: number): Vec2[] {
-  const d = Math.max(4, depth);
-  if (family === 'bow') {
-    const P = Math.min(d, W / 2 - 1);
-    const R = (W * W) / 4 / (2 * P) + P / 2;
-    const cz = h + P - R;
-    const a0 = Math.atan2(h - cz, -W / 2);
-    const a1 = Math.atan2(h - cz, W / 2);
-    const n = Math.max(2, Math.min(12, sections));
-    const pts: Vec2[] = [];
-    for (let i = 0; i <= n; i++) {
-      const a = a0 + ((a1 - a0) * i) / n;
-      pts.push({ x: R * Math.cos(a), y: cz + R * Math.sin(a) });
-    }
-    pts[0] = { x: -W / 2, y: h };
-    pts[n] = { x: W / 2, y: h };
-    return pts;
-  }
-  const side = family === 'bay' ? Math.min(d, (W - 12) / 2) : 0;
-  const dd = family === 'bay' ? side : d;
-  return [
-    { x: -W / 2, y: h },
-    { x: -W / 2 + side, y: h + dd },
-    { x: W / 2 - side, y: h + dd },
-    { x: W / 2, y: h },
-  ];
-}
+// The plan shape lives in bays.ts (shared with the plan symbol and labels).
+export { bayPolyline };
 
 /** Extrude a plan polygon (x, z) between heights y0..y1 in the current frame. */
 function prismY(P: Parts, polyXZ: Vec2[], y0: number, y1: number, slots: Parameters<Parts['prism']>[3]): void {
@@ -1260,8 +1235,7 @@ function buildProjecting(b: B): void {
   const { P, W, H, h } = b;
   const fam = b.spec.family;
   const garden = fam === 'garden';
-  const depth = b.r.bayDepth;
-  const pts = bayPolyline(fam === 'garden' ? 'box' : fam, W, h, depth, b.r.bowSections);
+  const pts = garden ? bayPolyline('box', W, h, b.r.bayDepth, 0, 90) : bayPolyline(fam, W, h, b.r.bayDepth, b.r.bowSections, b.r.bayAngle);
   const ud = garden ? 2 : 3.5;
   const outer = offsetPolyline(pts, ud / 2);
   const innerL = offsetPolyline(pts, -ud / 2);
@@ -1287,31 +1261,25 @@ function buildProjecting(b: B): void {
   if (c.interior && c.style !== 'none') P.box(-W / 2 + REVEAL - c.width, -1.5 - 3.5, -h - 0.6, W / 2 - REVEAL + c.width, -1.5, -h, 'casing');
   const head: Vec2[] = [{ x: W / 2, y: -h }, ...[...innerL].reverse(), { x: -W / 2, y: -h }];
   if (!garden) prismY(P, head, H - 0.75, H, 'casing');
-  // Units along each segment, with corner posts.
-  const unitFamily = (i: number, n: number): 'fixed' | 'hung' => (fam === 'bay' || fam === 'box' ? (i === 1 ? 'fixed' : 'hung') : fam === 'bow' && n > 3 && (i === 0 || i === n - 1) ? 'hung' : 'fixed');
+  // Component windows along each section (Chief: Center and Side types), with corner posts.
+  const units = new Map<number, BayUnit>(garden ? [] : bayComponents(fam, W, h, b.r).map((k) => [k.i, k.unit]));
   const nSeg = pts.length - 1;
   for (let i = 0; i < nSeg; i++) {
     const a = pts[i];
     const q = pts[i + 1];
     const L = Math.hypot(q.x - a.x, q.y - a.y);
+    if (L < 1) continue;
     P.with(M.alongXZ(a.x, a.y, q.x, q.y), () => {
-      const post = i === 0 || i === nSeg - 1 ? 1.0 : 1.75;
-      const x0 = i === 0 ? 0.5 : post;
-      const x1 = L - (i === nSeg - 1 ? 0.5 : post);
-      const z0 = -ud / 2;
-      const z1 = ud / 2;
+      const x0 = i === 0 ? BAY_END : BAY_POST;
+      const x1 = L - (i === nSeg - 1 ? BAY_END : BAY_POST);
+      if (x1 - x0 < 2) return;
       const top = garden ? headY : H;
       const ring = rectPoly(x0, 0, x1, top);
       const inner = offsetPolygon(ring, -(garden ? 0.75 : FRAME_W));
-      P.prism(ring, z0, z1, { front: 'frame', back: 'frame', side: 'frame' }, [inner]);
-      const ib = inner[0];
-      const it = inner[2];
-      if (garden || unitFamily(i, nSeg) === 'fixed') pane(P, inner, 0, b.r.lites, 'single');
-      else {
-        const mid = (ib.y + it.y) / 2;
-        sash(P, ib.x, mid - 0.6, it.x, it.y, 0.1, 1.5, { side: 1.75, top: 1.75, bottom: 1.25 }, b.r.lites, 'upper');
-        sash(P, ib.x, ib.y, it.x, mid + 0.6, -1.5, -0.1, { side: 1.75, top: 1.25, bottom: 2.5 }, b.r.lites, 'lower');
-      }
+      P.prism(ring, -ud / 2, ud / 2, { front: 'frame', back: 'frame', side: 'frame' }, [inner]);
+      const unit = garden ? 'fixed' : units.get(i) ?? 'fixed';
+      // Side units hinge on the wall's side, so they swing open beside the house.
+      bayUnit(b, inner[0].x, inner[0].y, inner[2].x, inner[2].y, unit, i === nSeg - 1 ? 'right' : 'left');
     });
   }
   // Corner posts.
@@ -1336,6 +1304,55 @@ function buildProjecting(b: B): void {
     const skirt = Math.min(12, b.o.sill + 0.01);
     if (skirt > 1) prismY(P, basePoly, -skirt, 0, { front: null, back: 'skirt', side: (i) => (i === basePoly.length - 1 ? null : 'skirt') });
     bayRoof(b, outer, H);
+  }
+}
+
+/**
+ * One component window of a bay, box or bow in its section's frame opening
+ * (x0..x1 by y0..y1; +z outside): fixed glass, hung sashes (the lower one
+ * lifts when shown open), or a casement / awning sash that swings out.
+ */
+function bayUnit(b: B, x0: number, y0: number, x1: number, y1: number, unit: BayUnit, hinge: 'left' | 'right'): void {
+  const { P } = b;
+  const lites = b.r.lites;
+  switch (unit) {
+    case 'fixed':
+      pane(P, rectPoly(x0, y0, x1, y1), 0, lites, 'single');
+      return;
+    case 'double-hung':
+    case 'single-hung': {
+      const sw = b.r.sashWidth;
+      const mid = y0 + ((y1 - y0) * b.r.bottomSash) / 100;
+      const lift = (openPct3d(b) / 100) * Math.max(0, mid - y0 - 2 * sw);
+      sash(P, x0, mid - 0.6, x1, y1, 0.1, 1.5, { side: sw, top: sw, bottom: Math.max(1, sw - 0.5) }, lites, 'upper');
+      P.with(M.T(0, lift, 0), () => {
+        sash(P, x0, y0, x1, mid + 0.6, -1.5, -0.1, { side: sw, top: Math.max(1, sw - 0.5), bottom: sw + 0.75 }, b.r.topSashOnly ? 'none' : lites, 'lower');
+        const cx = (x0 + x1) / 2;
+        P.box(cx - 1.2, mid + 0.6, -1.6, cx + 1.2, mid + 1.0, -0.6, 'hardware');
+      });
+      return;
+    }
+    case 'casement':
+    case 'awning': {
+      const ang = (swingDeg(b) * Math.PI) / 180;
+      const sw = b.r.sashWidth + 0.5;
+      const zh = 0.9;
+      let m: THREE.Matrix4 | null = null;
+      if (ang > 0) {
+        if (unit === 'casement') {
+          const hx = hinge === 'left' ? x0 : x1;
+          m = M.mul(M.T(hx, 0, zh), M.RY(hinge === 'left' ? -ang : ang), M.T(-hx, 0, -zh));
+        } else m = M.mul(M.T(0, y1, zh), M.RX(-ang), M.T(0, -y1, -zh));
+      }
+      const build = (): void => sash(P, x0, y0, x1, y1, -0.9, 0.9, { side: sw, top: sw, bottom: sw + 0.25 }, lites, 'single');
+      if (m) P.with(m, build);
+      else build();
+      // Crank operator on the inside of the frame.
+      const hx = unit === 'casement' ? (hinge === 'left' ? x1 - 4 : x0 + 4) : (x0 + x1) / 2;
+      P.box(hx - 1.5, y0 + 0.6, -1.6, hx + 1.5, y0 + 1.8, -0.9, 'hardware');
+      P.box(hx - 0.3, y0 + 0.9, -2.4, hx + 2.6, y0 + 1.5, -1.6, 'hardware');
+      return;
+    }
   }
 }
 

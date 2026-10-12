@@ -8,12 +8,15 @@ import { add, pointInPolygon, scale } from '../../core/geometry';
 import type { Opening, Wall } from '../../core/model';
 import { roomKind } from '../../core/registry';
 import { dynamicOption, keyForOpening, storedDefaults, type DefaultsKey, type DynamicOptions } from './defaults';
+import { defaultBayAngle, hasComponents } from './bays';
 import { defaultRise, effectiveRise } from './shapes';
 import { MULLED_SPEC, specOf, traits, type Slot, type StyleSpec } from './styles';
 import {
   GLASS_MATERIAL,
   HARDWARE_MATERIAL,
   type ArchType,
+  type BayLabel,
+  type BayUnit,
   type CasingStyle,
   type DoorPanels,
   type GlassKind,
@@ -63,6 +66,11 @@ export interface Resolved {
   bifoldPanels: number;
   bayDepth: number;
   bowSections: number;
+  /** Bays and boxes: side angle; bays, boxes and bows: component types and label display. */
+  bayAngle: number;
+  bayCenter: BayUnit;
+  baySides: BayUnit;
+  bayLabel: BayLabel;
   garageWindows: boolean;
   nicheDepth: number;
   /** Door leaf thickness and the gap under it. */
@@ -136,7 +144,8 @@ export function resolve(o: Opening, spec: StyleSpec = specFor(o)): Resolved {
     extWidth: cs.extWidth ?? (extStyle === 'brickmould' ? 2 : 3.5),
   };
   const fam = spec.family;
-  const swingDefault = spec.openAngle ?? (fam === 'hinged' || fam === 'double' || fam === 'entry' ? 90 : fam === 'casement' ? 90 : fam === 'awning' || fam === 'hopper' ? 30 : 0);
+  // Bays: the swing of casement and awning components.
+  const swingDefault = spec.openAngle ?? (fam === 'hinged' || fam === 'double' || fam === 'entry' ? 90 : fam === 'casement' ? 90 : fam === 'awning' || fam === 'hopper' || hasComponents(fam) ? 30 : 0);
   const panels = dyn('doorPanels') ?? 'auto';
   const pair = isPair(spec, W, panels);
   const bifoldPanels = fam === 'bifold' ? (panels === 'single' ? 2 : panels === 'double' || spec.panels === 4 || W > 36 ? 4 : 2) : 0;
@@ -166,6 +175,10 @@ export function resolve(o: Opening, spec: StyleSpec = specFor(o)): Resolved {
     bifoldPanels,
     bayDepth: dyn('bayDepth') ?? spec.bayDepth ?? 16,
     bowSections: dyn('bowSections') ?? spec.bowSections ?? 5,
+    bayAngle: dyn('bayAngle') ?? defaultBayAngle(fam),
+    bayCenter: dyn('bayCenter') ?? 'fixed',
+    baySides: dyn('baySides') ?? 'double-hung',
+    bayLabel: dyn('bayLabel') ?? 'single',
     garageWindows: dyn('garageWindows') ?? false,
     nicheDepth: dyn('nicheDepth') ?? 4,
     thickness: dyn('thickness') ?? (fam === 'shower' ? 0.375 : fam === 'bypass' || fam === 'pocket' ? 1.375 : fam === 'bifold' ? 1.125 : 1.75),

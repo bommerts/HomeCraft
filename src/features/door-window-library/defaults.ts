@@ -12,7 +12,7 @@
 
 import type { Opening, OpeningKind, PlanData, PlanSettings } from '../../core/model';
 import type { Family, StyleSpec } from './styles';
-import type { CasingSpec, DoorPanels, GlassKind, HardwareFinish, LintelSpec, LiteStyle, ShutterSpec, SillTrim, TopEdge, TreatmentSpec } from './types';
+import type { BayLabel, BayUnit, CasingSpec, DoorPanels, GlassKind, HardwareFinish, LintelSpec, LiteStyle, ShutterSpec, SillTrim, TopEdge, TreatmentSpec } from './types';
 
 export type DefaultsKey =
   | 'door-interior'
@@ -66,6 +66,10 @@ export interface DynamicOptions {
   shgc?: number;
   bayDepth?: number;
   bowSections?: number;
+  bayAngle?: number;
+  bayCenter?: BayUnit;
+  baySides?: BayUnit;
+  bayLabel?: BayLabel;
   nicheDepth?: number;
   garageWindows?: boolean;
 }
@@ -102,6 +106,10 @@ export const DYNAMIC_KEYS: (keyof DynamicOptions)[] = [
   'shgc',
   'bayDepth',
   'bowSections',
+  'bayAngle',
+  'bayCenter',
+  'baySides',
+  'bayLabel',
   'nicheDepth',
   'garageWindows',
 ];
