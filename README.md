@@ -73,7 +73,7 @@ The keys are Chief Architect X18's defaults (the full table is in
 | Ctrl+C / Ctrl+X / Ctrl+A | Copy / cut / select all |
 | Ctrl+V | Paste mode: click where the copy goes (Ctrl+Alt+V pastes in place) |
 | Del | Delete the selection |
-| Arrows (Shift) | Nudge the selection 1" (12"); pan the plan when nothing is selected |
+| Arrows (Shift) | Nudge the selection one snap grid unit (one reference grid step, 48"); scroll the plan 12" when nothing is selected |
 | Shift+Q / Shift+E / Shift+W | Straight Exterior Wall / Hinged Door / Window |
 | W / E / K / Y | Draw Line / Draw Arc / Circle / Text |
 | Ctrl+D / Ctrl+G / 3 | Make Parallel/Perpendicular / Center Object / Add Break (selected object) |
@@ -95,23 +95,37 @@ X18 does not use (I, D, N, O, B in the plan; 4, 5, Home; R rotate) are
 available as the classic hotkey preset (preference `hotkeyPreset:
 'classic'`).
 
-**Selecting:** click to select; Shift+click or Ctrl+click adds, Ctrl+click
-on a selected object removes it. Drag from empty space to marquee-select
-(Preferences > Edit > Marquee Select: Contained by default, Intersected or
-Center; Shift adds, Ctrl toggles). Right-click selects an object without
-leaving the current tool and opens its contextual menu. A single selection
-shows Chief's edit handles (move, rotate, resize, wall ends).
+**Selecting:** click to select (a click reaches objects within the Snap
+Distance, Preferences > Snap Properties, 12 px by default); Shift+click or
+Ctrl+click adds, Ctrl+click on a selected object removes it; Tab selects
+the next object under the last click. Drag from empty space to
+marquee-select (Preferences > Edit > Marquee Select: Contained by default,
+Intersected or Center); Shift+drag adds and Ctrl+drag toggles, even when
+the drag starts on an object. Right-click selects an object without
+leaving the current tool and opens its contextual menu. Pressing both
+mouse buttons cancels, like Esc. A single selection shows Chief's edit
+handles (move, rotate, resize, wall ends).
 
-**Walls:** with a wall tool, click and drag a wall to its length (releasing
-creates it), or click each corner; click the first corner to close the
-room (double-click / right-click / Esc stops). While drawing, type a length
-such as `12'6`, `150`, or `3.2m` and press Enter. Walls snap to corners, to
-other walls and to 15° angles; hold **Shift** to restrict to 45°/90° and
-**Ctrl** for any angle (the same for every drawing tool). Walls drawn
-across other walls split them, and drawing over an existing wall doesn't
-duplicate it. Drag a wall to move it (connected walls stretch), drag a
-corner to reshape. Rooms are found automatically. Room names travel with
-their walls when you move or rotate them.
+**Walls:** with a straight wall tool, click and drag to draw one wall; a
+plain click selects a wall (Shift adds, Ctrl toggles) and a double-click
+opens its Specification dialog. Right-drag, Alt+drag or Alt+click draws
+walls continuously: each click adds a wall from the last corner, and so
+does a drag from the last corner. It
+stops on Esc, a double-click, a click on the last corner, both mouse
+buttons, another tool or floor, or when the walls close a room. While
+something is selected, the first press in empty space only deselects; the
+next one draws. While drawing, type a length such as `12'6`, `150`, or
+`3.2m` and press Enter, or press Tab to enter coordinates; the status bar
+shows the length and angle. Walls snap to 15° angles first (corners and
+walls count where that line meets them) and join a wall within their
+thickness; hold **Shift** to restrict to 45°/90°, **Ctrl** for no snaps
+and **S** to suspend object snaps (the same for every drawing tool). Walls
+drawn across other walls split them, drawing over an existing wall doesn't
+duplicate it, and drawing along a Room Divider replaces it. Drag a wall to
+move it (the walls joined to it extend or shorten along their own lines),
+drag an end or a corner to reshape, and turn a selected wall with its
+rotate handle. Rooms are found automatically. Room names travel with their
+walls when you move or rotate them.
 
 **Doors and windows:** click on a wall to place. Drag to slide along the wall
 (or onto a nearby wall); doors and windows never overlap each other. Styles,

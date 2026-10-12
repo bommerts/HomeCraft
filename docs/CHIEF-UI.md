@@ -905,7 +905,7 @@ The order is [M p.264], taken from the line-based object list, which is the long
 
 | # | Button | What it does [M] | Our support |
 |---|---|---|---|
-| 1 | **Select Next Object** (Tab) | cycles through the objects stacked under the click point [M p.258] | cheap: the editor keeps the hit list of the last click |
+| 1 | **Select Next Object** (Tab) | cycles through the objects stacked under the click point [M p.258] | → `edit.selectNext`: the next of `editor.pickAllAt` at the last left click (the click's own order and Snap Distance); a group selection is left as it is |
 | 2 | **Open Object** (**Ctrl+E** [T]) | opens the Specification dialog; double-click does the same [M p.21] | all types: `open()` if present, else the Spec dialog built from `registerProps` sections (§8) |
 | 3 | **Copy/Paste** | toggles copy mode: the next move, rotate or Point to Point Move leaves the original in place [M p.200] | types with `copy` + `paste` (all except `room`, `wire`, `foundation`) |
 | 4 | **Delete** | deletes [M p.312] | all types with `remove` (all) |
@@ -1170,8 +1170,8 @@ every view unless a view is named.
 |---|---|---|---|
 | **Esc** | Cancel Selection / Previous Command [20151]: cancels the selection or the action in progress; with nothing to cancel, reactivates the previous tool | [M p.169] | editor |
 | **Shift+Esc** | Next Command [20142] (walks forward through up to 100 recent tools) | [M p.169] | editor |
-| **Arrow keys** | Nudge the selection by the Snap Unit. With nothing selected: pan in plan, move the camera in 3D | [M p.237, p.1163] | editor |
-| **Shift+Arrow** | Nudge Further (Reference Grid size). X18: nudges by the grid. With nothing selected in plan: scroll the view | [M p.185, p.237][N] | editor |
+| **Arrow keys** | Nudge the selection by the Snap Unit. With nothing selected: scroll the plan by the Arrow Key Scroll Distance (12", 300 mm), move the camera in 3D | [M p.237, p.1163] | editor |
+| **Shift+Arrow** | Nudge Further (Reference Grid size: 48", 1 m metric). X18: nudges by the grid. With nothing selected in plan: scroll the view | [M p.185, p.237][N] | editor |
 | Enter | Closes most dialogs and applies (OK) | [M p.24] | dialogs |
 | Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+F6 / Ctrl+Shift+F6) **inside dialogs** | next / previous panel | [M p.20] | Agent D |
 
@@ -1195,17 +1195,19 @@ List's Ctrl+F find, the walk-through's W A S D.
 
 | Hold | Effect | Our support |
 |---|---|---|
-| Ctrl | unrestricted movement (no snaps, no bumping) | editor |
+| Ctrl | unrestricted movement (no snaps, no bumping) | editor: no angle, grid or object snaps (walls still join within the wall thickness); a Select drag moves off the grid |
 | Shift | restrict angles to 90°/45° (Restrictive Angle Snaps) | editor |
-| Alt (or right mouse button) | Alternate edit behaviour; continuous drawing. Alt tapped during a drag never focuses the menu bar | MISSING (cheap) |
+| Alt (or right mouse button) | Alternate edit behaviour; continuous drawing. Alt tapped during a drag never focuses the menu bar | continuous drawing: the straight wall tools, Foundation Wall and Deck Railing (right-drag, Alt+drag or Alt+click); Alternate: a wall's Move handle with Alt moves in any direction at Allowed Angles. Right-button editing and Alternate for other objects: MISSING. Alt and the menu bar: menus.ts |
 | Z or / | Move edit behaviour | MISSING (cheap) |
 | Alt+Z or Alt+/ | Default edit behaviour | MISSING (cheap) |
 | X or . | Resize | MISSING (skip) |
 | C | Concentric | MISSING (skip) |
 | F | Fillet | MISSING (skip) |
-| S | suspend Object Snaps (extension snaps still work) | editor |
+| S | suspend Object Snaps (extension snaps still work) | editor, whenever S is down: hovering before a click, between the clicks of continuous drawing, during a drag |
 | 1 | clear extension anchors | MISSING (cheap) |
-| any two mouse buttons | cancel the operation (same as Esc) | editor |
+| any two mouse buttons | cancel the operation (same as Esc) | editor: a press or move that carries two buttons; the selection ends too when nothing was being dragged |
+
+Shift, Ctrl, Alt and S take effect when pressed or released, without moving the mouse.
 
 ### 5.2 Conflicts with our earlier keys, and the decision
 
@@ -1268,22 +1270,23 @@ X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 | Mouse wheel | Zoom about the pointer, about 10% per notch. Some mouse drivers need Ctrl+wheel. | [M p.185] |
 | **Middle button drag** | Pan; the pointer becomes a hand | [M p.15, p.186] |
 | Middle click on a tab | Close that tab | [M p.15] |
-| Left click (Select Objects) | Select the object (also its label). Click tolerance is 12 screen px (= Snap Distance). The edge nearest the click becomes the *selected edge*. | [M p.258] |
-| Left click with a drawing tool active | Selects only objects of that tool's type (e.g. the Wall tool selects walls) | [M p.258] |
-| **Right click** | Selects any object whatever tool is active, **and opens the contextual menu**. If a drawing tool is active, a left click on empty space then deselects without using the tool. | [M p.258] |
-| Right drag | Alternate edit behaviour while editing or drawing; continuous drawing | [M p.15, p.253] |
+| Left click (Select Objects) | Select the object (also its label). Click tolerance is 12 screen px (= Snap Distance). The edge nearest the click becomes the *selected edge*. Ours: objects within 4 px by pick priority, then the nearest; else the nearest object within the Snap Distance (Preferences > Snap Properties); rooms only as background. | [M p.258] |
+| Left click with a drawing tool active | Selects only objects of that tool's type (e.g. the Wall tool selects walls). Ours: the straight and curved wall tools select walls (Shift adds, Ctrl toggles), and a double-click with a straight wall tool opens the wall's Specification dialog; a drag draws. | [M p.258] |
+| **Right click** | Selects any object whatever tool is active, **and opens the contextual menu**. If a drawing tool is active, a left click on empty space then deselects without using the tool. Ours: with a wall tool, while anything is selected, the first press away from walls only deselects; the next one draws. | [M p.258] |
+| Right drag | Alternate edit behaviour while editing or drawing; continuous drawing. Ours: with the straight wall tools (and Foundation Wall, Deck Railing) a right drag draws a wall and starts continuous drawing, as Alt+drag and Alt+click do; right-drag editing in Select Objects is MISSING. | [M p.15, p.253] |
 | **Double-click** an object (Select Objects or that object's tool) | Open Object: the Specification dialog | [M p.22] |
 | Double-click a toolbar parent or child button | Open its Defaults dialog | [M p.102] |
 | Drawing walls, lines, dimensions, stairs | **click-and-drag** from start to end. Doors, windows, cabinets and symbols: **single click**. | [M p.14] |
 | Drag an edit handle | Move, resize or rotate according to the handle (§7.2) and the current Edit Behaviour. Esc or both mouse buttons cancels. | [M p.24] |
-| **Shift + drag** on empty space (Select Objects) | Marquee; adds to the selection | [M p.260] |
-| **Ctrl + drag** on empty space | Marquee; toggles (objects already selected are deselected) | [M p.260] |
-| Shift + drag with a drawing tool active | Marquee-select only objects of that tool's type | [M p.260] |
+| **Shift + drag** on empty space (Select Objects) | Marquee; adds to the selection. Ours: also when the drag starts on an object. | [M p.260] |
+| **Ctrl + drag** on empty space | Marquee; toggles (objects already selected are deselected). Ours: also from an object. | [M p.260] |
+| Shift + drag with a drawing tool active | Marquee-select only objects of that tool's type. Ours: MISSING (with a wall tool, Shift+drag draws a wall at 45°/90°). | [M p.260] |
 | Shift / Ctrl + click | Add to the selection / toggle | [M p.261] |
 | Marquee mode (Preferences > Edit) | *Select Intersected* · *Select Contained* · *Select by Center* | [M p.146] |
 | Plain drag on empty space | **Decision [I]: marquee (Contained)**, as today. The manual documents only Shift/Ctrl marquee, but removing plain marquee would break muscle memory. Our left→right / right→left AutoCAD distinction is removed: the mode comes from the preference. |  |
-| Drag on an object's body | Move it (walls move perpendicular to themselves). Ctrl = unrestricted. Bumping/Pushing applies when on. | [M p.236–237][I for body drag] |
-| Arrow keys | Nudge by the Snap Unit (default 1"). Shift+arrow nudges by the Reference Grid size. With nothing selected, pan. Directions follow the Snap Grid. | [M p.237, p.185] |
+| Drag on an object's body | Move it (walls move perpendicular to themselves). Ctrl = unrestricted. Bumping/Pushing applies when on. Ours: walls move in snap-grid steps and stick at their original position while Object Snaps are on; the walls joined to them extend or contract along their own lines; Alt moves a wall in any direction at Allowed Angles. | [M p.236–237][I for body drag] |
+| Arrow keys | Nudge by the Snap Unit (default 1"). Shift+arrow nudges by the Reference Grid size. With nothing selected, scroll by the Arrow Key Scroll Distance (12", 300 mm). Directions follow the Snap Grid. | [M p.237, p.185] |
+| Any two mouse buttons | Cancel, like Esc (a drag, a marquee or a drawing in progress) | [M p.24] |
 | Esc | Cancel the action or selection. Press it again with nothing to cancel to return to the previous tool. | [M p.169] |
 | Space | Select Objects | [M p.258] |
 | Pointer at the view edge while dragging | Auto-scroll (X18); speed set in Preferences > Edit | [M p.146][N] |
@@ -1329,13 +1332,13 @@ X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 | · Move | **Square at the centre** of a box or polyline object or a group. Pointer = 4-headed arrow. Moves orthogonal to the edges [M p.24]. | `move`: 9×9 square with a tiny 4-arrow glyph (was a cross) |
 | · Resize/Reshape | **Squares on edges and corners**. Pointer = 2-headed arrow. Not shown for multi-selection [M p.24]. | `corner` and `edge`: squares (edge was a diamond) |
 | · Rotate | **Triangle**, placed by the selected edge or the object's front. Pointer = circular arrow. Always shown when zoomed out [M p.25]. | `rotate`: 9 px filled triangle pointing away from the object, 18 px outside the front edge (was a circle) |
-| · Line-based (walls, CAD lines) | **End handles** at both ends + a **middle handle** that moves the line perpendicular to itself [M p.263]. Arc-based: 7 handles [M p.265]. *S* and *E* start/end indicators on a selected wall or edge (Preferences > Edit, default on) [M p.145]. | Walls: 2 end squares + middle move square. Draw "S" / "E" 9 px labels at the ends. |
+| · Line-based (walls, CAD lines) | **End handles** at both ends + a **middle handle** that moves the line perpendicular to itself [M p.263]. Arc-based: 7 handles [M p.265]. *S* and *E* start/end indicators on a selected wall or edge (Preferences > Edit, default on) [M p.145]. | Walls: 2 end squares + middle move square, and a Rotate triangle beside a straight wall (it snaps the wall's direction to Allowed Angles). An end handle turns the wall about its far end at Allowed Angles. Draw "S" / "E" 9 px labels at the ends. |
 | · Special | Door Change Swing/Hinge handle; dimension extension handles; label move/rotate handles; schedule column handles [M p.25] | Keep the existing feature handles; restyle them as squares |
 | Temporary dimensions | Appear on selection (View > Temporary Dimensions, default on). They locate the selected edge to parallel objects within **Reach**, up to the *Dimension Row Limit*. In 3D they report the width and height of doors, windows and cabinet sides [M p.500, p.482]. Click the number to type a new value; this moves the object; math allowed [M p.511, p.20]. Minimum on-screen size in Preferences > Appearance [M p.125]. Look [I]: dimension style in the selection colour. | Draw in `--sel-line` with tick ends, text 11 px min. Keep the click-to-type overlay. |
 | Reference grid | View > Reference Grid. Lines or dots; colour in Preferences > Colors; size per plan (Angle/Grid panel) [M p.122, p.194]. **On by default in the Residential template** [T]. Size [I] 48". | grid lines `--grid-ref #E6E6E6` every 48", major `#D0D0D0` |
 | Snap grid | Snap Unit **1"** (plans), 1/16" (layout); *Show Snap Grid* option [M p.122] | 1"; not shown by default |
 | Angle snaps | **15°** increments by default; Shift restricts to 45/90 [M p.192] | 15° |
-| Object snap indicators | Size and colour in Preferences > Snap Properties. **Snap Distance 12 px** [M p.150]. Extension anchors = **small blue circles**; extension lines = **blue dashed** [M p.191]. Marker shapes [I]: Endpoint □, Midpoint △, Center ○, Quadrant ◇, Intersection ✕, On Object ·, Perpendicular ⊥. | `--snap #FF00FF` markers 7 px; extension `#1E78FF` dashed 4-3 |
+| Object snap indicators | Size and colour in Preferences > Snap Properties. **Snap Distance 12 px** [M p.150]. Extension anchors = **small blue circles**; extension lines = **blue dashed** [M p.191]. Marker shapes [I]: Endpoint □, Midpoint △, Center ○, Quadrant ◇, Intersection ✕, On Object ·, Perpendicular ⊥. | `--snap #FF00FF` markers 7 px; extension `#1E78FF` dashed 4-3. Snap Distance is a preference (Snap Properties > Options, default 12, 1–50 px): the reach of a click and of object snaps |
 | Crosshairs | **Blue** crosshairs at the pointer; on by default in plan and elevation views; colour, width, size (% of window) and aperture are preferences [M p.16, p.145] | `#3C78FF` 1 px, 100% size, 0 aperture; toggle View > Crosshairs |
 | Pointer | White arrow (Select); tool icon + cross; hand while panning; 4-arrow over Move; ↔ over Resize; ⟳ over Rotate; behaviour icons trail the pointer [M p.16, p.24] | see §1.7 |
 | Coordinate indicators | Floating axes at the lower left; fixed axes and origin optional [M p.176] | X red, Y green (Z blue in 3D), 40 px |
@@ -1560,13 +1563,13 @@ Panels in the manual's order [M p.123–155]:
     - Marquee Selection mode.
     - Automatic View Scrolling + 2D/3D speed.
 19. **Coordinate System**: axes and origin indicators per view type, colours, line length, label height, Sun/Moon indicator.
-20. **Behaviors**: Rotate/Resize About (Object Center / Current Point), Rotate Jump, Center/Reflect Find Angles, Primary Movement (Orthogonal / Polar), Continuous Drawing *Stop When Connected*, Edit Type (Default…Fillet), Concentric Jump, Behavior Indicators.
+20. **Behaviors**: Rotate/Resize About (Object Center / Current Point), Rotate Jump, Center/Reflect Find Angles, Primary Movement (Orthogonal / Polar), Continuous Drawing *Stop When Connected*, Edit Type (Default…Fillet), Concentric Jump, Behavior Indicators. Ours: the wall tools read Stop When Connected from pref `stopWhenConnected` (default on); there is no checkbox yet.
 21. **Snap Properties**:
     - Objects in History.
-    - **Snap Distance 12**.
+    - **Snap Distance 12**. Ours: Snap Properties > Options (`editPrefs().snapDistance`, 1–50 px).
     - Maximum Bump Distance.
     - Snap Cabinets After Paste.
-    - Always Snap Walls on Allowed Angles.
+    - Always Snap Walls on Allowed Angles. Ours: walls always do while Angle Snaps are on (`SnapOptions.preferAngle`); no checkbox.
     - Snap Indicator size and colour; Extension and Angle Snap Grid colours.
     - Object Snaps (Endpoint, Midpoint, Center, Quadrant, On Object, Points/Markers, Intersection) and Extension Snaps (Tangent, Perpendicular, Orthogonal).
     - Bumping/Pushing, Bumping for Type-in, Dimension Line Separation Snaps, Angle Snaps, Angle Increment Override (Shift).

@@ -10,8 +10,11 @@ import { PRODUCT_NAME, versionLine } from './product';
 import type { App, UnitSystem } from './app';
 import type { PlanSettings } from './model';
 import { DEFAULT_PREFS } from './prefs';
+import { editTools } from './edit-tools';
 import { commands, entityTypes, registerCommand, registerDefaultsSection, registerPrefsSection, tools } from './registry';
+import { CHIEF_MENUS, type MenuSpec } from './ui/chief-menus';
 import { openDefaults } from './ui/defaults-dialog';
+import { CHIEF_KEYMAP, formatKey, KEY_SCOPES, keysFor, type KeyScope } from './ui/hotkeys';
 import { resetDialogPlacements } from './ui/dialog';
 import { openPreferences as openPreferencesDialog } from './ui/prefs-dialog';
 // Specification dialogs: the Open Object command (edit.openObject), double-click in 3D, Enter.
@@ -130,6 +133,34 @@ export async function openDefaultSettings(app: App, filter?: string): Promise<vo
   openDefaults(filter, app);
 }
 
+/** Where a hotkey limited to some views works (KEY_SCOPES), for the hotkey list. */
+const SCOPE_TEXT: Record<KeyScope, string> = { plan: 'plan', '3d': '3D views', layout: 'layout', model: 'plan and 3D views' };
+
+/** A menu label without its access-key marks ("&&" is a literal "&") and trailing ellipsis. */
+const plainLabel = (s: string): string => s.replace(/&&/g, '\u0000').replace(/&/g, '').replace(/\u0000/g, '&').replace(/(…|\.\.\.)$/, '');
+
+/** Chief's menu path of every id the menus name ("Build › Wall › Straight Exterior Wall"), first place wins. */
+function menuPaths(): Map<string, string> {
+  const out = new Map<string, string>();
+  const walk = (items: readonly MenuSpec[], path: string[]): void => {
+    for (const s of items) {
+      if (s.kind === 'sub') walk(s.items, [...path, plainLabel(s.label)]);
+      else if (s.kind === 'item')
+        for (const r of s.refs) {
+          const id = r.replace(/^(tool|panel|view):/, '');
+          if (!out.has(id)) out.set(id, [...path, plainLabel(s.label)].join(' › '));
+        }
+    }
+  };
+  for (const t of CHIEF_MENUS) walk(t.items, [plainLabel(t.label)]);
+  return out;
+}
+
+/**
+ * Help > Create Hotkey List: the keys that run something, from the X18 keymap
+ * (core/ui/hotkeys.ts) and the commands' and tools' own keys, then the plan
+ * editor's keys and hold keys.
+ */
 function showShortcuts(app: App): void {
   void app.ui.dialog({
     title: 'Keyboard Shortcuts',
@@ -157,20 +188,55 @@ function showShortcuts(app: App): void {
         tr.append(td);
         table.append(tr);
       };
-      head('Tools');
-      for (const t of tools.all().filter((x) => x.key).sort((a, b) => a.key!.localeCompare(b.key!))) row(t.key!.toUpperCase(), t.label);
-      head('Commands');
-      for (const c of commands.all().filter((x) => x.key).sort((a, b) => a.menu.localeCompare(b.menu) || (a.order ?? 0) - (b.order ?? 0)))
-        row(c.key!, `${c.menu.replace(/\//g, ' › ')} › ${c.label}`);
+      // The X18 keymap in its order, by Chief menu path: one row per key and view, for what is registered.
+      head('Hotkeys (Chief Architect X18 defaults)');
+      const paths = menuPaths();
+      const listed = new Set<string>();
+      for (const id of Object.keys(CHIEF_KEYMAP)) {
+        // Ids nobody registered keep their key reserved but run nothing: not listed.
+        const own = commands.get(id)?.label ?? tools.get(id)?.label;
+        const et = own ? undefined : editTools.get(id)?.label;
+        if (!own && !et) continue;
+        const label = paths.get(id) ?? (et ? `Edit Toolbar › ${et}` : own!);
+        const keys = keysFor(id);
+        const scope = KEY_SCOPES[id];
+        const seen = `${keys[0] ?? ''}|${scope ?? ''}`;
+        if (!keys.length || listed.has(seen)) continue;
+        listed.add(seen);
+        row(keys.map(formatKey).join(' / '), plainLabel(label) + (scope ? ` (${SCOPE_TEXT[scope]})` : ''));
+      }
+      // Keys outside the keymap: commands' own keys (never an X18 key) and, with the classic preset, tool keys (plan only).
+      const other: [string, string][] = [];
+      for (const c of commands.all()) {
+        const keys = c.id in CHIEF_KEYMAP ? [] : keysFor(c.id);
+        if (keys.length) other.push([keys.map(formatKey).join(' / '), plainLabel(c.label)]);
+      }
+      for (const t of tools.all()) {
+        const k = t.key && formatKey(t.key.length === 1 ? t.key.toUpperCase() : t.key);
+        if (k && !keysFor(t.id).map(formatKey).includes(k)) other.push([k, `${plainLabel(t.label)} (plan)`]);
+      }
+      if (other.length) head('Other keys');
+      for (const [k, what] of other) row(k, what);
       head('Plan editing');
-      row('Esc', 'Cancel the current action / clear the selection');
+      row('Esc', 'Cancel the action in progress, else clear the selection, else go back to the previous tool');
+      row('Shift+Esc', 'Go forward to the next tool');
       row('Delete / Backspace', 'Delete the selection');
-      row('Arrows (Shift)', 'Nudge the selection 1" (12")');
-      row('R / Shift+R', 'Rotate the selection 90° clockwise / counter-clockwise');
-      row('Shift+click', 'Add to or remove from the selection');
-      row('Wheel', 'Zoom about the cursor');
-      row('Right / middle drag, Space+drag', 'Pan the plan');
-      row('Shift (while drawing)', 'Free angle (no 15° snapping)');
+      row('Enter', 'Open the selected object (as Ctrl+E or a double-click)');
+      row('Arrows', 'Nudge the selection one Snap Grid unit; with nothing selected, scroll the plan 12" (300 mm)');
+      row('Shift+arrows', 'Nudge the selection one Reference Grid step (48", 1 m)');
+      if (app.prefs.get('hotkeyPreset') === 'classic') row('R / Shift+R', 'Rotate the selection 90° clockwise / counter-clockwise (classic keys)');
+      row('Tab / Enter (drawing walls)', 'Enter Coordinates; after a typed length, Enter draws a wall that long');
+      row('Shift+click / Ctrl+click', 'Add to the selection / toggle in or out of it');
+      row('Shift+drag / Ctrl+drag', 'Marquee that adds / toggles');
+      row('Right-click', 'Select the object and open its contextual menu (the tool stays)');
+      row('Two mouse buttons', 'Cancel, like Esc');
+      row('Wheel', 'Zoom about the pointer');
+      row('Middle drag', 'Pan the plan');
+      head('Hold keys while drawing or dragging');
+      row('Shift', 'Restrict angles to 45° / 90°');
+      row('Ctrl', 'Unrestricted: no angle, grid or object snaps');
+      row('S', 'Suspend Object Snaps');
+      row('Alt, right drag', 'Wall tools: draw continuously. A wall\'s Move handle: move at Allowed Angles');
       head('Walk-through');
       row('W A S D / arrows', 'Move (Shift to run), mouse to look');
       row('Esc', 'Release the mouse; Esc again leaves walk-through');

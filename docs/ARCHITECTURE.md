@@ -147,7 +147,7 @@ module load or in `init()`.
 | `registerFeature({id, init})` | one-time setup with the running `App` |
 | `registerEntityType` | a selectable kind of thing (move/rotate/delete/copy/handles) |
 | `registerProps` | property-panel sections for an entity type (or `'*'`) |
-| `registerTool`, `registerToolGroup` | plan editing tools and toolbar groups |
+| `registerTool`, `registerToolGroup` | plan editing tools (optional `rightDrag`, `cancel`; see Tools below) and toolbar groups |
 | `registerCommand` | menu items with optional shortcuts |
 | `registerLayer` | drawing layers (2D and 3D visibility, layer sets) |
 | `registerDrawer` | 2D display-list output for a level |
@@ -184,6 +184,15 @@ Notes on some of these:
 - **Floor holes** (`registerFloorHoles`) are cut from that level's floor
   and from the ceiling of the level below; rooms typed `open-below` also
   cut the ceiling below them.
+- **Tools**: `rightDrag: true` makes a right-button drag a drawing gesture
+  for a tool other than Select Objects (pointerDown at the press point once
+  the pointer moves more than 3 px, then pointerMove and pointerUp, all
+  with button 2 and no contextual menu; a right click stays a right click).
+  `cancel(app)` ends the gesture or chain in progress; the editor calls it
+  for two mouse buttons and for a pointercancel after a press the tool
+  received, and `installChiefHotkeys` on every floor change (after the
+  floor has changed), so it must be harmless with nothing in progress. A
+  tool without `cancel` gets an Esc `keyDown` from the editor instead.
 - **Workspace views**: each opens as a view tab; `key` is a global shortcut
   that opens the view (classic hotkey preset only);
   `keyDown(app, e)` sees keys first while the view is showing. Plan editing
@@ -211,35 +220,93 @@ Notes on some of these:
   `setLengthEntry(text)` (the typed-length box), `cameraMarker`, and editing
   operations (`deleteSelection`, `translateSelection`, `rotateSelection`,
   `copySelection` / `paste` / `duplicate` / `cut`, `selectAll`,
-  `withFollowers(refs)`, `dragging`, `cancelPending()`). Switching to any
-  tool other than Select clears the selection. Snapping onto a wall lands on
-  whole grid units along it; angle-snapped lengths round to the grid.
+  `withFollowers(refs)`, `dragging`, `cancelPending()`), `pickAt(p,
+  filter?)` (what a click at p selects, picked as Select Objects picks;
+  `filter` limits the candidates, e.g. walls only for a wall tool's click),
+  `pickAllAt(p)` (every candidate, best first; Select Next Object cycles
+  them), `gestureActive` (true from a left or right press in the plan
+  until its release, and while a two-button cancel waits for every button
+  to come up; a middle-button pan does not count) and `escHooks` (asked by
+  Esc after a drag is cancelled and before the selection is cleared; return
+  true to take the Esc). Switching to any tool other than Select clears the
+  selection. Snapping onto a wall lands on whole grid units along it;
+  angle-snapped lengths round to the grid. The snap tolerance is the Snap
+  Distance. `SnapOptions.preferAngle` (walls) puts Allowed Angles before
+  Object Snaps: with `from` set, a wall end or snap point counts only on the
+  angle ray, and an on-wall snap lands where the ray crosses the wall's
+  centreline. `SnapOptions.joinDistance` joins the end to another wall's end,
+  else its centreline, when the pointer is within that distance or the
+  other wall's thickness, whichever is larger, even with Object Snaps off.
   `editor.pressHooks` lets a feature claim a mouse press in the select tool
-  before hit-testing (walls use it to drag unselected wall corners); the
-  drag starts only once the mouse moves, a plain click still selects.
-- **Select tool behaviour** (Chief [M p.258-261]): click selects the top hit
-  (highest `pick`, then last drawn); Shift+click or Ctrl+click adds, Ctrl+click
-  on a selected object removes it; drag on a selected/unselected entity moves
-  it (`EntityType.drag` for a single selection, else `translate` with a
-  grid-rounded delta); handles of a single selection win over hits; dragging
-  from empty space or a `pick <= 0` background (rooms) is a marquee whose
-  mode is the Edit preference Marquee Select (Contained by default,
-  Intersected, Center); Shift+marquee adds, Ctrl+marquee toggles. A
+  before hit-testing (walls use it to drag a corner when the press is on a
+  wall near its end, and that wall turns about its far end at Allowed
+  Angles; a press on empty space or a room near a corner is a marquee, and
+  walls on locked or hidden layers are never dragged); the drag starts only
+  once the mouse moves, a plain click still selects.
+- **Select tool behaviour** (Chief [M p.258-261]): a click selects within
+  the Snap Distance (Preferences > Snap Properties, default 12 screen px):
+  objects with `pick > 0` within 4 px by highest `pick`, then the nearest,
+  then the last drawn; else the nearest selectable object within the Snap
+  Distance; rooms (`pick <= 0`) only as background. Shift+click or
+  Ctrl+click adds, Ctrl+click on a selected object removes it; drag on a
+  selected/unselected entity moves it (`EntityType.drag` for a single
+  selection, else `translate` with a grid-rounded delta; Ctrl moves off the
+  grid); handles of a single selection win over hits (a single straight
+  wall also shows Chief's Rotate handle); dragging from empty space or a
+  `pick <= 0` background (rooms) is a marquee whose mode is the Edit
+  preference Marquee Select (Contained by default, Intersected, Center);
+  Shift+drag and Ctrl+drag are marquees even when they start on an object:
+  Shift adds, Ctrl toggles. Tab (Select Next Object) selects the next of
+  `pickAllAt` at the last left click; it leaves a group selection alone. A
   right-click selects whatever tool is active (the tool stays) and opens the
-  contextual menu (Preferences > Appearance > Contextual Menus). Keys:
-  Delete; Esc cancels, clears the selection, else returns to the previous
-  tool (`stepToolHistory`, Shift+Esc forward); arrows nudge the selection
-  (1", Shift 12") or pan when nothing is selected; Ctrl+C/X/A and
-  Ctrl+V = Paste mode (`beginPasteMode`: the copy follows the pointer, a
-  click places it); Edit > Paste Hold Position (Ctrl+Alt+V) and Copy and
-  Paste in Place paste at the original spot (Edit > Paste > Duplicate has
-  no key: Ctrl+D is Make Parallel/Perpendicular). R / Shift+R rotate only
-  with the classic hotkey preset (R moves a 3D camera).
+  contextual menu (Preferences > Appearance > Contextual Menus). Two mouse
+  buttons pressed together (a press or move that carries both) cancel like
+  Esc: the drag, marquee or tool gesture ends (the tool's `cancel`), and so
+  does the selection when nothing was being dragged; the rest of that
+  gesture is ignored until every button is up. A pointercancel ends the
+  gesture the same way but never the selection. The middle button is the
+  only pan (Space+drag is gone: Space is Select Objects). Keys: Delete; Esc
+  cancels, then `escHooks` (Copy/Paste and Multiple Copy return to Main Edit
+  Mode), clears the selection, else returns to the previous tool
+  (`stepToolHistory`, Shift+Esc forward; an Edit Toolbar click mode counts
+  as Select Objects in that history, so Esc never brings one back); arrows
+  nudge the selection by the Snap Grid Unit, Shift+arrow by the Reference
+  Grid (48", 1 m metric), and with nothing selected scroll the plan 12"
+  (300 mm); Ctrl+C/X/A and Ctrl+V = Paste mode (`beginPasteMode`: the copy
+  follows the pointer, a click places it); Edit > Paste Hold Position
+  (Ctrl+Alt+V) and Copy and Paste in Place paste at the original spot
+  (Edit > Paste > Duplicate has no key: Ctrl+D is Make
+  Parallel/Perpendicular). R / Shift+R rotate only with the classic hotkey
+  preset (R moves a 3D camera).
 - **Hold keys while drawing** (`holdAngles` in editor2d.ts): Ctrl =
-  unrestricted angles, Shift = 45°/90° only. Snapping maps a caller's
-  `free: e.shift` onto this, so every tool follows Chief; new tools may pass
-  `angleStep` in `SnapOptions`. Walls, Manual Dimension and Draw Line accept
-  click-and-drag (release sets the end) as well as a click per point.
+  unrestricted, meaning no angle, grid or object snaps (walls still join
+  through `joinDistance`); Shift = 45°/90° only; S held suspends Object
+  Snaps (wall ends, snap points, on-wall snaps; angles and grid stay)
+  whenever it is down: hovering before a click, between the clicks of
+  continuous drawing and during a drag. Shift, Ctrl, Alt and S apply at
+  once, without moving the mouse (the editor repeats the last move).
+  Snapping maps a caller's `free: e.shift` onto this, so every tool follows
+  Chief; new tools may pass `angleStep` in `SnapOptions`. Manual Dimension
+  and Draw Line accept click-and-drag (release sets the end) as well as a
+  click per point. The straight wall tools draw like Chief's
+  (walls/chain.ts): a drag draws one wall; a plain click selects a wall
+  (Shift adds, Ctrl toggles; the curved wall tools do the same) and a
+  double-click on a wall opens its Specification dialog; right-drag,
+  Alt+drag or Alt+click draws continuously until Esc, a double-click, a
+  click on the last corner, two mouse buttons, another tool or floor, or a
+  wall that closes a room (Stop When Connected: pref
+  `stopWhenConnected`, default true). With a wall tool, a press away from
+  walls while something is selected only clears the selection (Chief,
+  Selecting Objects > Right-Clicking); the straight and curved wall tools do
+  this through `deselectOnly` in walls/chain.ts.
+- **Hit-testing (core/render2d.ts)**: `rankHits(prims, p, tol, zoom,
+  near?)` lists every entity at p, best first, one primitive each:
+  selectable ones (`pick > 0`) within `tol` by highest `pick`, then the
+  nearest, then the last drawn; then selectable ones within `near` by
+  distance; then backgrounds (`pick <= 0`) within `tol`. `hitTest(prims, p,
+  tol, zoom, near?)` returns the first. `primDistance(prim, p, zoom)` is the
+  plan distance from p to what a primitive draws (0 inside a closed shape),
+  and `primHit` compares it with the tolerance.
 - **Tools in 3D views**: `app.setTool` brings the Floor Plan tab forward for
   plan tools; Select Objects, the Material Painter and tools with
   `views: ['3d']` stay in a 3D tab.
@@ -313,7 +380,8 @@ Notes on some of these:
 - **Walls (features/walls)**: `addWall` / `addWallPieces` (model.ts) split
   existing walls where a new wall starts, ends or crosses them, break the
   new wall where other walls meet it, and never duplicate a stretch that an
-  existing collinear wall covers; exact duplicates are removed by
+  existing collinear wall covers, except a Room Divider, which gives way to
+  a new wall of another kind drawn along it; exact duplicates are removed by
   normalization. Core geometry also treats a wall end on another wall's
   middle as a T-junction node (rooms, joins), and walls T-joined to a moved
   wall follow it; `mergeCollinearWalls` (Chief's Auto Merge Collinear
@@ -321,7 +389,36 @@ Notes on some of these:
   yet (`setAutoMergeCollinearWalls`). `wallHooks.topProfile` (raise or clip a wall's top along a
   profile, e.g. gable walls under roof planes) and `wallHooks.faceMaterial`
   (default face materials, e.g. siding outside) extend the default builder;
-  `jointDrag`, `lengthDimension`, `wallPieces` are exported.
+  `jointDrag(app, from, ownerId?)` (the optional owner is the wall whose end
+  is dragged), `lengthDimension`, `wallPieces` are exported.
+  Drawing: every straight wall tool runs `wallChain` (walls/chain.ts; the
+  Foundation Wall and Deck Railing of features/foundations use it too).
+  `wallSnapOptions(e, from, thickness)` (walls/common.ts) gives the snap
+  options for drawing or dragging walls (the hold keys, `preferAngle`, and
+  `joinDistance` = the wall's thickness); `toolWallType` gives the Wall
+  Type of a tool's walls, so walls drawn by the Exterior and Interior tools
+  at their default thickness keep `typeAuto: 'exterior'` or `'interior'`.
+  Editing (Chief's open-polyline editing; anchors.ts `segmentMoves`,
+  `followTurnedWalls`, `TurnedCorners`): walls joined end to end to a moved,
+  nudged or turned wall extend or contract along their own lines. A joined
+  wall within 5° of the moved wall's line follows it like a collinear one,
+  and when a corner cannot slide along a wall within about 15° of in line,
+  that wall follows the moved wall instead of stopping the move. A wall
+  moved on its own while joined at an angle to walls that stay moves only
+  across itself. The doors and windows of a moved wall move with its line
+  (a wall held at both ends by the walls it meets cannot move along itself,
+  and neither can its openings); those of the walls that stretch stay put.
+  Turning walls (`rotate`: the group rotate handle, Make
+  Parallel/Perpendicular, Transform) keeps their corners after every turn,
+  so a drag's preview matches its drop. Handles: the Move handle (or a drag
+  on the wall) moves a wall across itself in snap-grid steps, sticking at
+  its original position while Object Snaps are on; Ctrl moves it freely,
+  Alt in any direction at Allowed Angles. A selected straight wall has a
+  Rotate handle that snaps the wall's direction to Allowed Angles while
+  Angle Snaps are on (Shift 45°/90°; Ctrl or Angle Snaps off turn it
+  freely). End handles turn the wall about its far end at Allowed Angles,
+  snap back to a connected corner when dragged less than the wall's
+  thickness, and never collapse a wall.
 - **Openings (features/openings)**: `freeOffset(wall, openings, width,
   want)` (nearest spot that doesn't overlap other openings; placement,
   dragging, pasting and resizing all use it), `registerPlacementTool(spec)`
