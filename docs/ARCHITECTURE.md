@@ -278,8 +278,15 @@ Notes on some of these:
 - **Openings (features/openings)**: `freeOffset(wall, openings, width,
   want)` (nearest spot that doesn't overlap other openings; placement,
   dragging, pasting and resizing all use it), `startPlacingOpening(app,
-  styleId)` (start the Door/Window tool with a style; a non-default style's
-  `defaults` size is used), `openingKit`, `styleOf`.
+  styleId, {type?})` (place a library style with the internal
+  `place-opening` tool, so the Build > Door / Window tools always place
+  their own type), `registerPlacementTool(spec)` (a door/window tool:
+  swing toward the clicked side, press-and-drag hinge, doorway fill),
+  `placementHooks` (the door-window-library supplies the type defaults:
+  `plan`, `openDefaults`, `title`), `openingKit`, `styleOf`. Door and
+  Window Defaults live in `settings.openingDefaults` by type
+  (door-window-library/defaults.ts); options an opening hasn't set follow
+  them dynamically.
 - **Plan geometry (`app.store`)**: `rooms(levelId)`, `outlines(levelId)`,
   `footprints(levelId)` (outer outlines of the building's walls, for roofs,
   foundations, exterior dimensions), `exteriorWalls(levelId)`.

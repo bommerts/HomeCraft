@@ -11,7 +11,7 @@ import { clampOpening, clone, type Opening, type PlanData } from '../../core/mod
 import { openingStyles, type Field, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { freeOffset } from '../openings/index';
-import { DYNAMIC_KEYS, keyForFamily, placedDefaults, typeInfo, type DefaultsKey, type DynamicOptions, type TypeDefaults } from './defaults';
+import { DYNAMIC_KEYS, placedDefaults, typeInfo, type DefaultsKey, type DynamicOptions, type TypeDefaults } from './defaults';
 import { elevationSvg } from './elevation';
 import { explodeMulled, mullComponents, relayout } from './mulled';
 import { resolve, sideInfo, specFor, type Resolved } from './resolve';
@@ -652,12 +652,6 @@ export function extraSections(app: App, o: Opening): PropSection[] {
   return specGroups(openingTarget(app, o))
     .filter((g) => g.panel !== 'General')
     .map((g) => ({ title: g.title, order: 1 + PANEL_ORDER.indexOf(g.panel) * 0.1, fields: g.fields, panel: g.panel, collapsed: g.panel !== 'Options' }));
-}
-
-/** The defaults type a family follows by default (for the Library). */
-export function defaultsKeyOf(styleId: string, exterior = false): DefaultsKey | null {
-  const s = specs.get(styleId);
-  return s ? keyForFamily(s.family, exterior) : null;
 }
 
 /** Style spec by id (for other modules). */

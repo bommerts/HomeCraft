@@ -610,13 +610,6 @@ const placeStates = new Map<string, PlaceState>();
 /** The tool placing library / menu presets. */
 export const PLACE_OPENING_TOOL = 'place-opening';
 
-/** The style a placement tool currently places, if it is the active tool. */
-export function placingStyle(app: App, toolId = PLACE_OPENING_TOOL): string | null {
-  if (app.tool !== toolId) return null;
-  const st = placeStates.get(toolId);
-  return st ? st.hover?.plan.style ?? st.style ?? st.spec.style : null;
-}
-
 /** The core plan: the style's own size, or the plan's door/window defaults for the kind's default style. */
 function corePlan(app: App, req: PlacementRequest, st: PlaceState): PlacementPlan | null {
   const style = openingStyles.get(req.style ?? st.spec.style ?? DEFAULT_STYLE[st.spec.noun === 'window' ? 'window' : 'door']);
@@ -732,10 +725,6 @@ function outline(d: DrawingBuilder, f: OpeningFrame, ok: boolean, fill = true): 
     fill: fill ? (ok ? 'rgba(47,125,225,0.16)' : 'rgba(194,65,45,0.25)') : undefined,
     stroke: { color: ok ? PREVIEW : PREVIEW_BAD, width: 1 },
   });
-}
-
-function sameKindStyles(kind: OpeningKind): { value: string; label: string }[] {
-  return styleOptions(kind);
 }
 
 /** Register a door / window placement tool (the Build > Door and Window children). */
@@ -874,7 +863,7 @@ export function registerPlacementTool(spec: PlacementToolSpec): void {
           kind: 'select',
           label: 'Style',
           value: styleId ?? DEFAULT_STYLE[kind],
-          options: sameKindStyles(openingStyles.get(styleId ?? '')?.kind ?? kind),
+          options: styleOptions(openingStyles.get(styleId ?? '')?.kind ?? kind),
           set: (v) => {
             Object.assign(st, { style: v, typeMode: false, width: null, height: null, sill: null });
             app.ui.refreshPanels();

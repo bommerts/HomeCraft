@@ -66,7 +66,12 @@ export function planPlacement(app: App, req: PlacementRequest): PlacementPlan | 
 }
 
 placementHooks.plan = planPlacement;
-placementHooks.title = (o) => (o.mulled ? 'Mulled Unit' : null);
+// Chief names door dialogs by type ("Exterior Door Specification") and units "Mulled Unit".
+placementHooks.title = (o) => {
+  if (o.mulled) return 'Mulled Unit';
+  if (o.kind === 'door' && o.location) return o.location === 'exterior' ? 'Exterior Door' : 'Interior Door';
+  return null;
+};
 placementHooks.openDefaults = (app, toolId, style) => {
   const keys: DefaultsKey[] = [];
   if (style === null || toolId !== PLACE_OPENING_TOOL) {
