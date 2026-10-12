@@ -154,13 +154,14 @@ class SpecDialog {
     window.clearTimeout(this.refreshTimer);
     this.refreshTimer = window.setTimeout(() => {
       if (this.done) return;
-      const live = this.refs.filter((r) => exists(this.app, r));
+      // An untagged room gets a new id when an edit gives it a tag: follow it.
+      const live = this.refs.map((r) => (r.type === 'room' ? { type: 'room', id: this.app.store.room(r.id)?.id ?? r.id } : r)).filter((r) => exists(this.app, r));
       if (!live.length) {
         // The objects were deleted from inside the dialog (e.g. an action button): keep that.
         this.finish(true);
         return;
       }
-      if (live.length !== this.refs.length) {
+      if (live.length !== this.refs.length || live.some((r, i) => r.id !== this.refs[i].id)) {
         this.refs = live;
         this.preview.setRefs(live);
       }

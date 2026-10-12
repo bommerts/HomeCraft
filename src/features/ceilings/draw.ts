@@ -115,7 +115,8 @@ export function ceilingNote(r: ResolvedCeiling, level: Level): string | null {
     case 'vaulted':
       return `VAULTED CLG ${pitchText(s.pitch)}`;
     case 'cathedral':
-      return r.followsRoof ? 'CATHEDRAL CLG (ROOF)' : `CATHEDRAL CLG ${pitchText(s.pitch)}`;
+      if (r.followsRoof) return r.ceilingPlanes ? 'VAULTED CLG (CLG PLANES)' : 'CATHEDRAL CLG (ROOF)';
+      return `CATHEDRAL CLG ${pitchText(s.pitch)}`;
     case 'tray':
       return `TRAY CLG${height}`;
     case 'coffered':

@@ -922,8 +922,10 @@ export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] 
     try {
       ext = st
         .rooms(level.id)
-        .filter((r) => roomKind(r) === 'exterior')
-        .map((r) => exteriorHole(st, r));
+        // Room Specification > Roof Over This Room (tag.roofOver; absent = every room but exterior ones).
+        .filter((r) => (r.tag?.roofOver ?? roomKind(r) !== 'exterior') === false)
+        // Exterior rooms (decks, porches) are cut out to their railings' outer faces, so no roof slivers over them.
+        .map((r) => (roomKind(r) === 'exterior' ? exteriorHole(st, r) : r.inner));
     } catch {
       ext = [];
     }

@@ -334,30 +334,34 @@ export function flatField(h: number): CeilingField {
 }
 
 /**
+ * The plane of a shed vault: height `h` along the low wall (at t0, or t1
+ * when `lowAtMax`), rising at `pitch` / 12 across the room.
+ */
+export function vaultedPiece(f: RoomFrame, h: number, pitch: number, lowAtMax: boolean): PlanePiece {
+  const k = pitch / 12;
+  return lowAtMax ? { c: h + k * f.t1, g: scale(f.v, -k) } : { c: h - k * f.t0, g: scale(f.v, k) };
+}
+
+/** The two planes of a cathedral: height `h` at both long walls, rising at `pitch` / 12 to a ridge down the middle. */
+export function cathedralPieces(f: RoomFrame, h: number, pitch: number): PlanePiece[] {
+  const k = pitch / 12;
+  return [
+    { c: h - k * f.t0, g: scale(f.v, k) },
+    { c: h + k * f.t1, g: scale(f.v, -k) },
+  ];
+}
+
+/**
  * A shed vault: height `h` along the low wall (at t0, or t1 when `lowAtMax`),
  * rising at `pitch` / 12 across the room.
  */
 export function vaultedField(f: RoomFrame, h: number, pitch: number, lowAtMax: boolean): CeilingField {
-  const k = pitch / 12;
-  const low = lowAtMax ? f.t1 : f.t0;
-  return {
-    at: (p) => {
-      const t = dot(p, f.v);
-      return h + k * Math.max(0, lowAtMax ? low - t : t - low);
-    },
-    creases: [lineAlongU(f, low)],
-  };
+  return envelopeField([vaultedPiece(f, h, pitch, lowAtMax)], h);
 }
 
 /** A cathedral: height `h` at both long walls, rising at `pitch` / 12 to a ridge down the middle. */
 export function cathedralField(f: RoomFrame, h: number, pitch: number): CeilingField {
-  const k = pitch / 12;
-  const mid = (f.t0 + f.t1) / 2;
-  const half = (f.t1 - f.t0) / 2;
-  return {
-    at: (p) => h + k * Math.max(0, half - Math.abs(dot(p, f.v) - mid)),
-    creases: [lineAlongU(f, mid), lineAlongU(f, f.t0), lineAlongU(f, f.t1)],
-  };
+  return envelopeField(cathedralPieces(f, h, pitch), h);
 }
 
 /** Peak height of a vault or cathedral. */
@@ -448,26 +452,53 @@ function distToLine(p: Vec2, l: Line): number {
   return Math.abs(cross(l.d, sub(p, l.p)));
 }
 
-/** A planar surface h = c + g·p (heights above the room's floor). */
+/**
+ * A planar surface h = c + g·p (heights above the room's floor), limited to
+ * the plan polygon `outline` when there is one (roof planes, the rooms of
+ * the floor above) or covering everything (a vault's own slope).
+ */
 export interface PlanePiece {
-  outline: Vec2[];
+  outline?: Vec2[];
   c: number;
   g: Vec2;
 }
 
+export function pieceHeight(pl: PlanePiece, p: Vec2): number {
+  return pl.c + dot(pl.g, p);
+}
+
+type Box = { x0: number; y0: number; x1: number; y1: number } | null;
+
+function boxOf(poly: Vec2[] | undefined): Box {
+  if (!poly) return null;
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const p of poly) {
+    x0 = Math.min(x0, p.x);
+    y0 = Math.min(y0, p.y);
+    x1 = Math.max(x1, p.x);
+    y1 = Math.max(y1, p.y);
+  }
+  return { x0, y0, x1, y1 };
+}
+
+const boxesMeet = (a: Box, b: Box): boolean => !a || !b || (a.x0 <= b.x1 + 1e-6 && b.x0 <= a.x1 + 1e-6 && a.y0 <= b.y1 + 1e-6 && b.y0 <= a.y1 + 1e-6);
+
 /**
- * The underside of roof planes over the room (a cathedral that follows the
- * roof): at each point the lowest plane covering it, never below `h`; `h`
- * where no plane covers the point.
+ * The lower envelope of planar pieces, never below `h`: at each point the
+ * lowest piece covering it (`h` where none does). This is a cathedral that
+ * follows the underside of the roof planes, a vault capped by the roof and
+ * the floor structure above it, or both slopes of a plain cathedral.
  */
-export function roofField(planes: PlanePiece[], h: number): CeilingField {
-  const heightOf = (pl: PlanePiece, p: Vec2): number => pl.c + dot(pl.g, p);
+export function envelopeField(pieces: PlanePiece[], h: number): CeilingField {
   const pick = (r: Vec2): PlanePiece | null => {
     let best: PlanePiece | null = null;
     let bestH = Infinity;
-    for (const pl of planes) {
-      if (!pointInPolygon(r, pl.outline)) continue;
-      const y = heightOf(pl, r);
+    for (const pl of pieces) {
+      if (pl.outline && !pointInPolygon(r, pl.outline)) continue;
+      const y = pieceHeight(pl, r);
       if (y < bestH) {
         bestH = y;
         best = pl;
@@ -475,15 +506,17 @@ export function roofField(planes: PlanePiece[], h: number): CeilingField {
     }
     return best;
   };
+  const boxes = pieces.map((pl) => boxOf(pl.outline));
   const creases: Line[] = [];
-  for (let i = 0; i < planes.length; i++) {
-    const a = planes[i];
-    creases.push(...edgeLines(a.outline));
+  for (let i = 0; i < pieces.length; i++) {
+    const a = pieces[i];
+    if (a.outline) creases.push(...edgeLines(a.outline));
     // Where the plane reaches the flat ceiling height.
     const gl = Math.hypot(a.g.x, a.g.y);
     if (gl > 1e-9) creases.push({ p: scale(a.g, (h - a.c) / (gl * gl)), d: norm(perp(a.g)) });
-    for (let j = i + 1; j < planes.length; j++) {
-      const b = planes[j];
+    for (let j = i + 1; j < pieces.length; j++) {
+      if (!boxesMeet(boxes[i], boxes[j])) continue;
+      const b = pieces[j];
       const n = sub(a.g, b.g);
       const nl = Math.hypot(n.x, n.y);
       if (nl < 1e-9) continue;
@@ -492,13 +525,22 @@ export function roofField(planes: PlanePiece[], h: number): CeilingField {
   }
   return {
     at: (p, region) => {
-      const pl = pick(region ?? p);
-      if (!pl) return h;
       const r = region ?? p;
-      return heightOf(pl, r) > h ? Math.max(h, heightOf(pl, p)) : h;
+      const pl = pick(r);
+      if (!pl) return h;
+      return pieceHeight(pl, r) > h ? Math.max(h, pieceHeight(pl, p)) : h;
     },
     creases,
   };
+}
+
+/**
+ * The underside of roof planes over the room (a cathedral that follows the
+ * roof): at each point the lowest plane covering it, never below `h`; `h`
+ * where no plane covers the point.
+ */
+export function roofField(planes: PlanePiece[], h: number): CeilingField {
+  return envelopeField(planes, h);
 }
 
 // ---------------------------------------------------------------------------

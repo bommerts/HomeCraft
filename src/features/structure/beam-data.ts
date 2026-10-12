@@ -63,10 +63,15 @@ export function inchText(v: number): string {
   return whole ? `${whole} ${frac}/${den}` : `${frac}/${den}`;
 }
 
+/** A built-up beam: plies of nominal 2x lumber side by side (its width is the plies' total). */
+export function isBuiltUp(b: Pick<Beam, 'width' | 'depth' | 'plies'>): boolean {
+  return !!nominalFor(b.depth) && Math.abs(b.width - b.plies * PLY) < 0.06;
+}
+
 /** The automatic label: "3-2x10 BEAM" for built-up lumber, else "5 1/2x11 7/8 BEAM". */
 export function autoBeamLabel(b: Pick<Beam, 'width' | 'depth' | 'plies'>): string {
   const nominal = nominalFor(b.depth);
-  if (nominal && Math.abs(b.width - b.plies * PLY) < 0.06) return b.plies > 1 ? `${b.plies}-${nominal} BEAM` : `${nominal} BEAM`;
+  if (nominal && isBuiltUp(b)) return b.plies > 1 ? `${b.plies}-${nominal} BEAM` : `${nominal} BEAM`;
   return `${inchText(b.width)}x${inchText(b.depth)} BEAM`;
 }
 

@@ -1,6 +1,6 @@
 // Library columns (Structure/Columns) and soffits (Structure/Soffits).
-// Columns are placed floor to ceiling and soffits against the ceiling (see
-// fit.ts); both can be refitted from their properties.
+// Columns stand floor to ceiling and soffits reach up to the ceiling, and
+// they stay fitted as the ceiling changes until resized by hand (fit.ts).
 
 import type * as THREE from 'three';
 import type { DrawingBuilder, Stroke } from '../../core/drawing';

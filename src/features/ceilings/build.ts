@@ -10,10 +10,10 @@ import { roomKind } from '../../core/registry';
 import { holesIn } from '../rooms/index';
 import { beamRect, liftTriangles, offsetPolygon, triangulateRing, type LiftedTri } from './geom';
 import { resolveCeiling, type ResolvedCeiling } from './resolve';
-import { TRAY_CROWN } from './spec';
+import { CEILING_FINISH, TRAY_CROWN } from './spec';
 
-/** Visible thickness of the ceiling finish (its underside is 1/2" below the nominal height, like the core ceiling). */
-export const FINISH = 0.5;
+/** Default thickness of the ceiling finish (its underside is 1/2" below the ceiling height, like the core ceiling). */
+export const FINISH = CEILING_FINISH;
 
 /** Collects triangles, each oriented to face a wanted direction. */
 export class TriSink {
@@ -54,11 +54,11 @@ const V = (p: Vec2, y: number): THREE.Vector3 => new THREE.Vector3(p.x, y, p.y);
 const UP = new THREE.Vector3(0, 1, 0);
 const DOWN = new THREE.Vector3(0, -1, 0);
 
-/** The ceiling finish over lifted triangles: an underside facing down and a top facing up. */
-export function addSheet(sink: TriSink, tris: LiftedTri[], elev: number): void {
+/** The ceiling finish over lifted triangles: an underside `finish` below the ceiling facing down and a top facing up. */
+export function addSheet(sink: TriSink, tris: LiftedTri[], elev: number, finish = FINISH): void {
   for (const t of tris) {
     const [a, b, c] = t.p;
-    sink.tri(V(a, elev + t.h[0] - FINISH), V(b, elev + t.h[1] - FINISH), V(c, elev + t.h[2] - FINISH), DOWN);
+    sink.tri(V(a, elev + t.h[0] - finish), V(b, elev + t.h[1] - finish), V(c, elev + t.h[2] - finish), DOWN);
     sink.tri(V(a, elev + t.h[0]), V(b, elev + t.h[1]), V(c, elev + t.h[2]), UP);
   }
 }
@@ -160,15 +160,16 @@ export function buildRoomCeiling(ctx: Build3DContext, r: ResolvedCeiling, holesA
     ctx.add(mesh, { ...meta, surface });
   };
 
+  const fin = r.spec.finish;
   const ceiling = new TriSink();
   const tris = liftTriangles(room.inner, cut.holes, r.field);
-  addSheet(ceiling, tris, elev);
+  addSheet(ceiling, tris, elev, fin);
 
   if (r.type === 'tray' && r.tray && !r.tray.sloped) {
-    addSkirt(ceiling, r.tray.inner, elev + r.tray.bandY - FINISH, elev + r.tray.topY - FINISH);
+    addSkirt(ceiling, r.tray.inner, elev + r.tray.bandY - fin, elev + r.tray.topY - fin);
     if (r.spec.trayCrown) {
       const crown = new TriSink();
-      addTrayCrown(crown, r.tray.inner, elev + r.tray.topY - FINISH, Math.min(TRAY_CROWN, (r.tray.topY - r.tray.bandY) * 0.8));
+      addTrayCrown(crown, r.tray.inner, elev + r.tray.topY - fin, Math.min(TRAY_CROWN, (r.tray.topY - r.tray.bandY) * 0.8));
       add3(crown, `${room.id}:crown`, 'trim-white');
     }
   }
@@ -176,7 +177,7 @@ export function buildRoomCeiling(ctx: Build3DContext, r: ResolvedCeiling, holesA
 
   if (r.type === 'coffered' && r.coffers?.band) {
     const beams = new TriSink();
-    const y1 = elev + r.base - FINISH;
+    const y1 = elev + r.base - fin;
     const y0 = y1 - r.spec.beamDepth;
     addPerimeterBeam(beams, room.inner, r.coffers.band, y0, y1);
     for (const b of r.coffers.beams) {

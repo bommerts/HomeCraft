@@ -3,6 +3,7 @@
 // double line with a "3-2x10 BEAM" label) and the 3D box hanging from the
 // ceiling.
 
+import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { DrawingBuilder, Stroke } from '../../core/drawing';
 import { add, dist, norm, perp, scale, sub, v, type Vec2 } from '../../core/geometry';
@@ -12,6 +13,7 @@ import {
   registerDrawer,
   registerEntityType,
   registerLayer,
+  registerMaterial,
   registerProps,
   registerSnapPoints,
   registerTool,
@@ -24,10 +26,15 @@ import {
 import { formatLength, parseLength } from '../../core/units';
 import { lengthDimension } from '../walls/index';
 import { ceilingHeightAt } from '../ceilings/resolve';
-import { BEAM_DEFAULTS, LUMBER, PLY, beamLabel, beamLength, nominalFor, type Beam, type BeamMaterial } from './beam-data';
+import { BEAM_DEFAULTS, LUMBER, PLY, beamLabel, beamLength, isBuiltUp, nominalFor, type Beam, type BeamMaterial } from './beam-data';
+import { beamGeometry } from './beam-mesh';
 
 registerLayer({ id: 'beams', name: 'Beams & Columns', group: 'Architectural', order: 33, has3d: true });
 registerToolGroup({ id: 'structure', label: 'Structure', order: 45 });
+
+/** Exposed beams are framing lumber (the Materials feature supplies the textured SPF in its init). */
+export const BEAM_WOOD = 'lumber-spf';
+registerMaterial({ id: BEAM_WOOD, name: 'Lumber (SPF)', category: 'Wood & Lumber', color: '#dcbf8f', roughness: 0.82 });
 
 const INK = '#34322d';
 const PREVIEW = '#2f7de1';
@@ -140,7 +147,6 @@ function sizeOptions(): { value: string; label: string }[] {
 /** Fields shared by a beam's properties and the Beam tool's settings. */
 function sizeFields(get: () => Pick<Beam, 'plies' | 'width' | 'depth' | 'material' | 'top'>, set: (fn: (b: Beam | NewBeam) => void) => void, ceilingNow: number): Field[] {
   const b = get();
-  const nominal = nominalFor(b.depth);
   const fields: Field[] = [
     {
       kind: 'number',
@@ -160,9 +166,23 @@ function sizeFields(get: () => Pick<Beam, 'plies' | 'width' | 'depth' | 'materia
     {
       kind: 'select',
       label: 'Lumber',
-      value: nominal ? String(b.depth) : 'custom',
+      value: isBuiltUp(b) ? String(b.depth) : 'custom',
       options: sizeOptions(),
-      set: (val) => set((x) => (val === 'custom' ? undefined : (x.depth = Number(val)))),
+      set: (val) =>
+        set((x) => {
+          if (val !== 'custom') {
+            // Dimensional lumber: whole plies of 1 1/2" boards.
+            if (!isBuiltUp(x)) {
+              x.plies = Math.max(1, Math.min(8, Math.round(x.width / PLY)));
+              x.width = x.plies * PLY;
+            }
+            x.depth = Number(val);
+            return;
+          }
+          // Custom: a solid beam (LVL, glulam) of the same overall size, its width and depth set freely.
+          x.plies = 1;
+          if (nominalFor(x.depth) && Math.abs(x.width - PLY) < 0.06) x.width = 3.5;
+        }),
     },
     { kind: 'length', label: 'Width', value: b.width, min: 0.5, max: 48, set: (w) => set((x) => (x.width = w)) },
     { kind: 'length', label: 'Depth', value: b.depth, min: 0.5, max: 48, set: (dd) => set((x) => (x.depth = dd)) },
@@ -266,13 +286,15 @@ registerBuilder3D({
       const top = elev + beamTop(ctx.app, b);
       // A hair's difference keeps the undersides of crossing beams from flickering.
       const bottom = top - b.depth - (i % 4) * 0.02;
-      const mat = ctx.mat(`${b.id}:body`, b.material === 'drywall' ? 'paint-ceiling' : 'wood-pine');
-      ctx.prism(beamOutline(b), bottom, top, mat, {
-        layer: 'beams',
-        ref: { type: 'beam', id: b.id },
-        levelId: b.levelId,
-        surface: `${b.id}:body`,
-      });
+      const meta = { layer: 'beams', ref: { type: 'beam', id: b.id }, levelId: b.levelId, surface: `${b.id}:body` };
+      if (b.material === 'drywall') {
+        ctx.prism(beamOutline(b), bottom, top, ctx.mat(`${b.id}:body`, 'paint-ceiling'), meta);
+      } else {
+        // Exposed lumber: one board per ply, the grain running along the beam.
+        const builtUp = isBuiltUp(b);
+        const geo = beamGeometry({ a: b.a, b: b.b, width: b.width, plies: builtUp ? b.plies : 1 }, bottom, top);
+        ctx.add(new THREE.Mesh(geo, ctx.mat(`${b.id}:body`, BEAM_WOOD)), { ...meta, keepUVs: true });
+      }
       ctx.addBlocker({ a: b.a, b: b.b, thickness: b.width, y0: bottom, y1: top });
     });
   },
@@ -288,11 +310,14 @@ const tool = {
   start: null as Vec2 | null,
   cursor: null as Vec2 | null,
   typed: '',
+  /** The mouse is still down on the start point (Chief: click and drag a beam). */
+  dragging: false,
 };
 
 function resetTool(app: App): void {
   tool.start = null;
   tool.typed = '';
+  tool.dragging = false;
   app.editor.setLengthEntry(null);
 }
 
@@ -313,7 +338,7 @@ registerTool({
   hint: () =>
     tool.start
       ? 'Click the beam’s other end, or type a length and press Enter. Shift: 45°/90° only; Ctrl: any angle. Esc cancels.'
-      : 'Click the start of a beam (it hangs from the ceiling; set its size in the Properties panel).',
+      : 'Floor/Ceiling Beam: drag from one end to the other, or click both ends. Beams hang from the ceiling; open one to set its size.',
   deactivate: (app) => resetTool(app),
   pointerDown(app, e) {
     if (e.button === 2) {
@@ -323,6 +348,7 @@ registerTool({
     const p = e.snap({ from: tool.start, free: e.shift }).point;
     if (!tool.start) {
       tool.start = p;
+      tool.dragging = true;
       return;
     }
     placeBeam(app, tool.start, p);
@@ -330,6 +356,15 @@ registerTool({
   },
   pointerMove(_app, e) {
     tool.cursor = e.snap({ from: tool.start, free: e.shift }).point;
+  },
+  pointerUp(app, e) {
+    // Click and drag draws the beam on release; a click without dragging waits for a second click.
+    if (!tool.dragging || !tool.start) return;
+    tool.dragging = false;
+    const p = e.snap({ from: tool.start, free: e.shift }).point;
+    if (dist(tool.start, p) < 12) return;
+    placeBeam(app, tool.start, p);
+    resetTool(app);
   },
   keyDown(app, e) {
     if (e.key === 'Escape') {

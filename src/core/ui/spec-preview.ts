@@ -267,6 +267,14 @@ export class SpecPreview {
     const keys = new Set(this.refs.map(keyOf));
     // A wall is shown with its doors and windows in it.
     const walls = new Set(this.refs.filter((r) => r.type === 'wall').map((r) => r.id));
+    // A room is shown with the walls around it (and their doors and windows).
+    for (const r of this.refs) {
+      if (r.type !== 'room') continue;
+      for (const id of this.app.store.room(r.id)?.wallIds ?? []) {
+        keys.add(`wall:${id}`);
+        walls.add(id);
+      }
+    }
     if (walls.size) for (const o of this.app.store.data.openings) if (walls.has(o.wallId)) keys.add(`opening:${o.id}`);
     const root = this.app.view3d.root;
     root.updateMatrixWorld(true);

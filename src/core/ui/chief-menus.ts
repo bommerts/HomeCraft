@@ -345,7 +345,7 @@ const ROOF: MenuSpec[] = [
   S,
   I('&Edit All Roof Planes…', 'roofs.editAll'),
   I('De&lete Roof Planes', 'roofs.deleteAuto'),
-  I('Delete Ceili&ng Planes', 'roofs.deleteCeilingPlanes'),
+  I('Delete Ceili&ng Planes', 'roof.deleteCeilingPlanes'),
 ];
 
 const FLOOR: MenuSpec[] = [

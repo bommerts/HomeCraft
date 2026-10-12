@@ -1,0 +1,77 @@
+/* Room Specification > Structure: the cross-section diagram. Colours come
+   from the interface tokens so it reads in light and dark themes. */
+
+.clg-section-box {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 2px;
+}
+
+.clg-section {
+  max-width: 100%;
+  height: auto;
+  overflow: visible;
+  font: 11px 'Segoe UI', system-ui, sans-serif;
+}
+
+.clg-section .clg-d-struct {
+  fill: color-mix(in srgb, #b8895a 45%, transparent);
+  stroke: var(--text-muted, #6b6b6b);
+  stroke-width: 0.75;
+}
+
+.clg-section .clg-d-slab {
+  fill: color-mix(in srgb, #9a9a9a 45%, transparent);
+  stroke: var(--text-muted, #6b6b6b);
+  stroke-width: 0.75;
+}
+
+.clg-section .clg-d-finish {
+  fill: color-mix(in srgb, var(--text, #1a1a1a) 12%, transparent);
+  stroke: var(--text-muted, #6b6b6b);
+  stroke-width: 0.75;
+}
+
+.clg-section .clg-d-wall {
+  fill: color-mix(in srgb, var(--text, #1a1a1a) 22%, transparent);
+  stroke: var(--text-muted, #6b6b6b);
+  stroke-width: 0.75;
+}
+
+.clg-section .clg-d-ceil,
+.clg-section .clg-d-ceil-fin {
+  fill: none;
+  stroke: var(--text, #1a1a1a);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.clg-section .clg-d-ceil-fin {
+  stroke: var(--text-muted, #6b6b6b);
+  stroke-width: 1;
+}
+
+.clg-section .clg-d-faint {
+  stroke: var(--text-muted, #6b6b6b);
+  stroke-dasharray: 4 3;
+  stroke-width: 0.75;
+}
+
+.clg-section .clg-d-dim {
+  stroke: var(--accent, #0a64ff);
+  stroke-width: 1;
+}
+
+.clg-section .clg-d-arrowhead {
+  fill: var(--accent, #0a64ff);
+}
+
+.clg-section .clg-d-letter {
+  fill: var(--accent, #0a64ff);
+  font-weight: 600;
+}
+
+.clg-section .clg-d-dimtext,
+.clg-section .clg-d-note {
+  fill: var(--text-muted, #6b6b6b);
+}

@@ -2,15 +2,17 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
 import { emptyPlan, PlanStore, type PlacedObject, type PlanData } from '../../core/model';
-import { catalog, entityTypes, type ModelKit } from '../../core/registry';
+import { catalog, entityTypes, propsProviders, tools, type ModelKit, type PropSection } from '../../core/registry';
 import '../walls/index';
 import '../rooms/index';
 import '../ceilings/index';
 import './index';
-import { autoBeamLabel, beamLabel, inchText, migrateBeams, nominalFor, sanitizeBeam, type Beam } from './beam-data';
+import { autoBeamLabel, beamLabel, inchText, isBuiltUp, migrateBeams, nominalFor, sanitizeBeam, type Beam } from './beam-data';
+import { beamGeometry } from './beam-mesh';
 import { beamLines } from './estimate';
 import { beamOutline } from './beams';
 import { COLUMN_IDS, SOFFIT_IDS } from './columns';
+import { fitSize } from './fit';
 
 const beam = (over: Partial<Beam> = {}): Beam => ({
   id: 'b1',
@@ -97,6 +99,69 @@ describe('beam data', () => {
     expect(ys[3]).toBeCloseTo(2.25);
   });
 
+  it('runs the wood grain along the beam, one board per ply', () => {
+    // A beam running diagonally in plan; the grain (texture v) must follow its length on every long face.
+    const geo = beamGeometry({ a: { x: 40, y: 200 }, b: { x: 260, y: 420 }, width: 4.5, plies: 3 }, 100, 109.25);
+    const pos = geo.getAttribute('position');
+    const uv = geo.getAttribute('uv');
+    const nrm = geo.getAttribute('normal');
+    expect(pos.count % 3).toBe(0);
+    const L = Math.hypot(220, 220);
+    const dir = { x: 220 / L, z: 220 / L };
+    let longFaces = 0;
+    for (let i = 0; i < pos.count; i += 3) {
+      const n = { x: nrm.getX(i), y: nrm.getY(i), z: nrm.getZ(i) };
+      if (Math.abs(n.x * dir.x + n.z * dir.z) > 0.5) continue; // end grain
+      longFaces++;
+      // Along the triangle, dv / ds = 1 for the distance travelled along the beam axis.
+      for (const [j, k] of [
+        [i, i + 1],
+        [i + 1, i + 2],
+      ]) {
+        const ds = (pos.getX(k) - pos.getX(j)) * dir.x + (pos.getZ(k) - pos.getZ(j)) * dir.z;
+        expect(uv.getY(k) - uv.getY(j)).toBeCloseTo(ds, 4);
+      }
+    }
+    // 3 plies: top and bottom of each (6 quads) and the two outer sides.
+    expect(longFaces / 2).toBe(8);
+    geo.computeBoundingBox();
+    expect(geo.boundingBox!.min.y).toBeCloseTo(100);
+    expect(geo.boundingBox!.max.y).toBeCloseTo(109.25);
+    expect(isBuiltUp(beam())).toBe(true);
+    expect(isBuiltUp(beam({ width: 5.5, depth: 11.875 }))).toBe(false);
+  });
+
+  it('draws a beam by click and drag (or two clicks), and switches between lumber and a custom solid size', () => {
+    const d = emptyPlan();
+    const store = storeWith(d);
+    const app = { store, levelId: 'L1', editor: { setLengthEntry() {}, mouse: { x: 0, y: 0 } }, ui: { refreshPanels() {} }, prefs: { get: () => undefined } } as unknown as App;
+    const beamTool = tools.get('beam')!;
+    const ptr = (x: number, y: number) => ({ p: { x, y }, screen: { x: 0, y: 0 }, button: 0, shift: false, ctrl: false, alt: false, snap: () => ({ point: { x, y }, kind: 'none' as const }) });
+    beamTool.pointerDown!(app, ptr(40, 200));
+    beamTool.pointerUp!(app, ptr(260, 200));
+    expect(store.data.beams).toHaveLength(1);
+    expect(store.data.beams![0].b).toEqual({ x: 260, y: 200 });
+    // A click without dragging waits for the second click.
+    beamTool.pointerDown!(app, ptr(0, 0));
+    beamTool.pointerUp!(app, ptr(0, 0));
+    expect(store.data.beams).toHaveLength(1);
+    beamTool.pointerDown!(app, ptr(0, 100));
+    expect(store.data.beams).toHaveLength(2);
+    const id = store.data.beams![0].id;
+    const sections = (propsProviders.all().find((p) => p.id === 'beam')!.sections(app, { type: 'beam', id }) as PropSection).fields;
+    const lumber = sections.find((f) => f.kind === 'select' && f.label === 'Lumber') as { value: string; set(v: string): void };
+    expect(lumber.value).toBe('9.25');
+    lumber.set('custom');
+    const solid = store.data.beams!.find((b) => b.id === id)!;
+    expect(isBuiltUp(solid)).toBe(false);
+    expect(autoBeamLabel(solid)).toBe('4 1/2x9 1/4 BEAM');
+    const again = (propsProviders.all().find((p) => p.id === 'beam')!.sections(app, { type: 'beam', id }) as PropSection).fields;
+    const lumber2 = again.find((f) => f.kind === 'select' && f.label === 'Lumber') as { value: string; set(v: string): void };
+    expect(lumber2.value).toBe('custom');
+    lumber2.set('11.25');
+    expect(autoBeamLabel(store.data.beams!.find((b) => b.id === id)!)).toBe('3-2x12 BEAM');
+  });
+
   it('estimates beams in linear feet by size', () => {
     const lines = beamLines([beam(), beam({ id: 'b2', b: { x: 100, y: 0 } }), beam({ id: 'b3', material: 'drywall', plies: 2, width: 3, depth: 11.25 })]);
     const b310 = lines.find((l) => l.code === 'beam-3-2x10')!;
@@ -170,6 +235,16 @@ describe('columns and soffits', () => {
     }
   });
 
+  it('offers R to rotate while placing only with the classic hotkey preset', () => {
+    const appWith = (preset?: string) => ({ prefs: { get: (k: string) => (k === 'hotkeyPreset' ? preset : undefined) } }) as unknown as App;
+    const column = tools.get('column')!;
+    expect(column.hint!(appWith())).not.toMatch(/\bR rotates/);
+    expect(column.hint!(appWith('classic'))).toMatch(/R rotates 90°/);
+    const key = { key: 'r', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false } as KeyboardEvent;
+    expect(column.keyDown!(appWith(), key)).toBe(false);
+    expect(column.keyDown!(appWith('classic'), key)).toBe(true);
+  });
+
   it('fits a new column floor to ceiling and a soffit up to the ceiling', () => {
     const d = emptyPlan();
     d.levels[0].height = 109;
@@ -181,10 +256,50 @@ describe('columns and soffits', () => {
     const c = store.object('c1')!;
     const s = store.object('s1')!;
     expect(c.height).toBe(109);
-    expect(c.props).toBeUndefined();
-    expect(s.elevation).toBe(97);
-    // Fitting happens once: later edits keep the user's sizes.
+    expect(c.props).toEqual({ fitCeiling: true, fitted: [109, 0] });
+    // Chief's Place Under Ceiling: the soffit keeps its bottom (over the cabinets) and reaches the ceiling.
+    expect(s.elevation).toBe(84);
+    expect(s.height).toBe(25);
+  });
+
+  it('keeps fitted objects fitted as the ceiling changes, until resized by hand', () => {
+    const store = storeWith(emptyPlan());
+    const h0 = store.data.levels[0].height;
+    store.commit((x) => {
+      x.objects.push({ id: 'c1', levelId: 'L1', catalogId: 'col-square-post', x: 0, y: 0, rotation: 0, width: 5.5, depth: 5.5, height: 96, elevation: 0, props: { autoFit: true } });
+      x.objects.push({ id: 's1', levelId: 'L1', catalogId: 'soffit-bulkhead', x: 50, y: 0, rotation: 0, width: 48, depth: 24, height: 14, elevation: 82, props: { autoFit: true } });
+    });
+    // A taller ceiling (the level's height here, as no rooms are drawn): both follow in the same step.
+    store.commit((x) => (x.levels[0].height = 120));
+    expect(store.object('c1')!.height).toBe(120);
+    expect(store.object('s1')!).toMatchObject({ elevation: 82, height: 38 });
+    store.undo();
+    expect(store.object('c1')!.height).toBe(h0);
+    store.redo();
+    // A height typed by hand turns the fit off, as Chief unchecks Automatic Height.
     store.commit((x) => (x.objects.find((o) => o.id === 'c1')!.height = 80));
     expect(store.object('c1')!.height).toBe(80);
+    expect(store.object('c1')!.props).toBeUndefined();
+    store.commit((x) => (x.levels[0].height = 100));
+    expect(store.object('c1')!.height).toBe(80);
+    expect(store.object('s1')!.height).toBe(18);
+    // A soffit whose bottom is above the ceiling keeps its height and hangs from it.
+    expect(fitSize(90, { height: 14, elevation: 96 }, 'soffit')).toEqual({ height: 14, elevation: 76 });
+    expect(fitSize(108.5, { height: 1, elevation: 7 }, 'column')).toEqual({ height: 108.5, elevation: 0 });
+  });
+
+  it('offers the fit as a check box that refits when turned back on', () => {
+    const store = storeWith(emptyPlan());
+    const h0 = store.data.levels[0].height;
+    store.commit((x) => x.objects.push({ id: 's1', levelId: 'L1', catalogId: 'soffit-box', x: 0, y: 0, rotation: 0, width: 36, depth: 14, height: 10, elevation: 84 }));
+    const app = { store } as unknown as App;
+    const fields = () => catalog.get('soffit-box')!.props!(app, store.object('s1')!);
+    const box = () => fields().find((f) => f.kind === 'checkbox' && f.label === 'Place Under Ceiling') as { value: boolean; set(v: boolean): void };
+    expect(box().value).toBe(false);
+    box().set(true);
+    expect(store.object('s1')!).toMatchObject({ elevation: 84, height: h0 - 84 });
+    expect(box().value).toBe(true);
+    box().set(false);
+    expect(store.object('s1')!.props).toBeUndefined();
   });
 });

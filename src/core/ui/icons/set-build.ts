@@ -299,6 +299,7 @@ export const BUILD_ICONS: Record<string, string> = {
   'roof.floatingDormer': dormer(),
   'roof.gableLine': gableLine(),
   'roof.ceilingPlane': ceilingPlane(),
+  'roof.deleteCeilingPlanes': ceilingPlane() + cross(15.5, 15.5),
   'roofs.deleteAuto': deleteRoof(),
   'roofs.defaults': roofHouse() + gear(16, 15.5, 0.7),
   // Framing
