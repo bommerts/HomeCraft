@@ -296,6 +296,23 @@ registerProps({
         );
       }
     }
+    // Bay/Box/Bow: for the walls of a bump-out (select them all and open the specification).
+    head('Bay/Box/Bow Roof');
+    fields.push(
+      {
+        kind: 'select',
+        label: 'Roof Over Bump-out',
+        value: r.bayRoof ?? '',
+        options: [
+          { value: '', label: 'Treat as Part of Bay/Box/Bow (hip)' },
+          { value: 'existing', label: 'Use Existing Roof' },
+          { value: 'extend', label: 'Extend Existing Roof Over' },
+          { value: 'rect', label: 'Rectangular Roof Over' },
+        ],
+        set: (v) => edit((x) => (x.bayRoof = v === 'existing' || v === 'extend' || v === 'rect' ? v : undefined)),
+      },
+      { kind: 'info', label: 'Note', value: 'Applies to a run of walls standing out from a straight wall; give every wall of the bump-out the same option.' },
+    );
     const first = sections[0].fields;
     if (w.roof) first.push({ kind: 'button', label: 'Reset to Roof Defaults', run: () => edit((x) => Object.keys(x).forEach((k) => delete x[k as keyof WallRoofDirectives])) });
     if (!rs.autoRoof) {

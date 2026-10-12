@@ -33,7 +33,17 @@ export interface WallRoofDirectives {
   noFrieze?: boolean;
   /** Auto Roof Return (Full Gable Walls). */
   roofReturn?: RoofReturn;
+  /**
+   * Bay/Box/Bow roof options for the walls of a bump-out [M p.429]: Use
+   * Existing Roof (the main roof ignores the bump-out), Extend Existing Roof
+   * Over (the main plane continues down over its footprint) or Rectangular
+   * Roof Over (a hip roof over its bounding rectangle). Unset: the roof
+   * follows the bump-out with hips.
+   */
+  bayRoof?: BayRoof;
 }
+
+export type BayRoof = 'existing' | 'extend' | 'rect';
 
 /** Chief's Auto Roof Return on a gable wall [M p.429, p.875]. */
 export interface RoofReturn {

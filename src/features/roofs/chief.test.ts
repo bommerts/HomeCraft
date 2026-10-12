@@ -12,7 +12,7 @@ import { downspoutSpots, gutterRuns, returnFloor } from './build3d';
 import { generateRoofPlanes, rebuildAutoRoof } from './generate';
 import { joinOutline } from './join';
 import { planeHeights, setPlaneHeight, setPlaneOverhang, setPlanePitch } from './planeedit';
-import { degreesToPitch, pitchText, pitchToDegrees, roofSettings, verticalThickness, type RoofReturn, type WallRoofDirectives } from './types';
+import { degreesToPitch, pitchText, pitchToDegrees, roofSettings, verticalThickness, type BayRoof, type RoofReturn, type WallRoofDirectives } from './types';
 import './normalize';
 
 const ft = (n: number): number => n * 12;
@@ -212,6 +212,47 @@ describe('Extend Slope Downward and roof returns', () => {
     // Away from the returns there is nothing under the rake.
     expect(floor({ x: rake, y: 180 })).toBe(-Infinity);
     expect(returnFloor(planes.find((p) => p.returnOf)!, planes)).toBeUndefined();
+  });
+});
+
+describe('Bay/Box/Bow roof options', () => {
+  // A 45-degree bay, 8' across the front and 2' deep, in the 40' south wall.
+  const BAY: [number, number][] = [[0, 0], [40, 0], [40, 30], [26, 30], [24, 32], [16, 32], [14, 30], [0, 30]];
+  const withBay = (mode?: BayRoof): PlanData => plan(BAY, (i) => (mode && i >= 3 && i <= 5 ? { bayRoof: mode } : undefined));
+  const south = (planes: RoofPlane[]): RoofPlane[] => planes.filter((p) => p.up.y < -0.99);
+
+  it('hips the bay into the main roof by default', () => {
+    expect(generateRoofPlanes(withBay()).length).toBeGreaterThan(4);
+  });
+
+  it('Extend Existing Roof Over carries the main plane down over the bay’s footprint', () => {
+    const planes = generateRoofPlanes(withBay('extend'));
+    expect(planes).toHaveLength(4);
+    const [s] = south(planes);
+    // Out past the bay's front wall (outer face at 32' + 3") by the eave overhang.
+    expect(Math.max(...s.outline.map((q) => q.y))).toBeCloseTo(ft(32) + 3 + 18, 0);
+    // The angled sides follow the bay: the corner beside the bay stays open.
+    expect(pointInPolygon({ x: ft(14) - 6, y: ft(32) + 12 }, s.outline)).toBe(false);
+    expect(s.clipWalls).toHaveLength(3);
+  });
+
+  it('Use Existing Roof runs the main eave straight past the bay', () => {
+    const planes = generateRoofPlanes(withBay('existing'));
+    expect(planes).toHaveLength(4);
+    const [s] = south(planes);
+    expect(Math.max(...s.outline.map((q) => q.y))).toBeCloseTo(ft(30) + 3 + 18, 3);
+    expect(s.clipWalls).toHaveLength(3);
+  });
+
+  it('Rectangular Roof Over roofs the bay’s bounding rectangle', () => {
+    const planes = generateRoofPlanes(withBay('rect'));
+    // The triangle beside the angled side is under the roof now.
+    const corner = { x: ft(14) + 6, y: ft(32) };
+    expect(planes.some((p) => pointInPolygon(corner, p.outline))).toBe(true);
+    // Square to the house: no plane faces the bay's 45-degree sides (the default roof has two).
+    const diagonal = (ps: RoofPlane[]): number => ps.filter((p) => Math.abs(p.up.x) > 0.1 && Math.abs(p.up.y) > 0.1).length;
+    expect(diagonal(planes)).toBe(0);
+    expect(diagonal(generateRoofPlanes(withBay()))).toBe(2);
   });
 });
 
