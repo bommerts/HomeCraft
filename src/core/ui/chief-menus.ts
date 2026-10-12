@@ -1092,7 +1092,7 @@ export const WINDOW_LIST_FALLBACK: readonly { label: string; ref: string }[] = [
 ];
 
 /** Side panels the View menu already covers (by id). Others are listed after Object Properties. */
-export const KNOWN_SIDE_PANELS: readonly string[] = ['library', 'cameras', 'properties', 'layers', 'openings-library', 'estimate', 'materials', 'library-browser', 'project-browser'];
+export const KNOWN_SIDE_PANELS: readonly string[] = ['library', 'cameras', 'properties', 'layers', 'openings-library', 'estimate', 'materials', 'library-browser', 'project-browser', 'tool-palette'];
 
 /**
  * Commands that menus show through a dynamic list rather than by id: the view

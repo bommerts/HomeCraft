@@ -34,6 +34,7 @@ import { installChiefUi, setToolbar, statusHelp } from './chief-ui';
 import { openContextMenu, type MenuEntry } from './contextmenu';
 import { iconFor } from './icons';
 import { TOOL_DESCRIPTIONS, ToolSearch } from './toolsearch';
+import { showPaletteFamily } from './toolpalette';
 import './css/toolbars.css';
 
 const HOLD_MS = 350;
@@ -50,6 +51,23 @@ function lastUsedMap(): Record<string, string> {
     lastUsedCache = {};
   }
   return lastUsedCache;
+}
+
+/** The remembered child of a family (the palette and parent faces share it). */
+export function lastUsedChild(family: string): string | undefined {
+  return lastUsedMap()[family];
+}
+
+/** Remember the child last used from a family (shown on the parent button's face). */
+export function rememberChild(family: string, id: string): void {
+  const m = lastUsedMap();
+  if (m[family] === id) return;
+  m[family] = id;
+  try {
+    localStorage.setItem(LAST_USED_KEY, JSON.stringify(m));
+  } catch {
+    // Private mode: remembered for this session only.
+  }
 }
 
 /** Label of a tool, command or placeholder. */
@@ -189,7 +207,7 @@ function sideWindowsOf(app: App): App['ui']['sideWindows'] | undefined {
   return (app.ui as Partial<App['ui']>).sideWindows;
 }
 
-function commandState(app: App, id: string): { enabled: boolean; checked: boolean } {
+export function commandState(app: App, id: string): { enabled: boolean; checked: boolean } {
   const side = SIDE_WINDOW_BUTTONS[id];
   const sw = side ? sideWindowsOf(app) : undefined;
   if (side && sw) return { enabled: true, checked: sw.isVisible ? sw.isVisible(side) : sw.isOpen(side) };
@@ -213,6 +231,19 @@ export function activate(app: App, id: string): void {
   if (!c) return;
   if (!commandState(app, id).enabled) return;
   app.runCommand(id);
+}
+
+/** Double-click on a parent or child button (toolbar or Child Tool Palette): the family's defaults. */
+export function openFamilyDefaults(app: App, spec: ParentSpec): void {
+  const d = spec.defaults;
+  if (d && commands.get(d)) app.runCommand(d);
+  else if (d && defaultsSections.get(d)) openDefaultsSection(d, app);
+  else openDefaultSettings(d ?? spec.label, app);
+}
+
+/** Preferences > Appearance > Toolbars: Child Tool Palette (default) or Drop Down. */
+export function toolbarMode(app: App): 'palette' | 'dropdown' {
+  return app.prefs.get('toolbarMode') === 'dropdown' ? 'dropdown' : 'palette';
 }
 
 // ---------------------------------------------------------------- toolbar
@@ -308,6 +339,11 @@ export class Toolbar {
     ];
   }
 
+  private key(): string {
+    const app = this.app;
+    return `${this.config}|${this.viewType}|${this.hidden.join(',')}|${workspaceViews.all().length}|${toolbarMode(app)}|${app.prefs.get('toolbarButtonSize') ?? 20}`;
+  }
+
   build(): void {
     const app = this.app;
     this.closeFlyout();
@@ -317,7 +353,11 @@ export class Toolbar {
     this.controls = [];
     const hidden = new Set(this.hidden);
     const view = this.viewType;
-    this.builtKey = `${this.config}|${view}|${[...hidden].join(',')}|${workspaceViews.all().length}`;
+    this.builtKey = this.key();
+    const size = Number(app.prefs.get('toolbarButtonSize'));
+    this.host.classList.toggle('tb-size-24', size === 24);
+    this.host.classList.toggle('tb-size-32', size === 32);
+    this.host.classList.toggle('tb-palette-mode', toolbarMode(app) === 'palette');
     for (const row of rowsFor(this.config, view)) {
       const rowEl = div('tb-row');
       let spacer = false;
@@ -395,14 +435,7 @@ export class Toolbar {
   }
 
   private setLastUsed(family: string, id: string): void {
-    const m = lastUsedMap();
-    if (m[family] === id) return;
-    m[family] = id;
-    try {
-      localStorage.setItem(LAST_USED_KEY, JSON.stringify(m));
-    } catch {
-      // Private mode: remembered for this session only.
-    }
+    rememberChild(family, id);
   }
 
   private registeredChildren(spec: ParentSpec): string[] {
@@ -438,7 +471,8 @@ export class Toolbar {
     let holdTimer = 0;
     let held = false;
     b.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+      // Child Tool Palette mode has no drop-down: a click shows the family in the palette.
+      if (e.button !== 0 || toolbarMode(this.app) === 'palette') return;
       held = false;
       window.clearTimeout(holdTimer);
       holdTimer = window.setTimeout(() => {
@@ -454,6 +488,7 @@ export class Toolbar {
       if (held) return;
       const id = ref.face;
       this.setLastUsed(spec.family, id);
+      if (toolbarMode(this.app) === 'palette') showPaletteFamily(this.app, spec);
       activate(this.app, id);
       b.blur();
     });
@@ -464,7 +499,8 @@ export class Toolbar {
       else this.openFlyout(wrap, spec);
     });
     this.hoverHelp(b, () => ref.face);
-    wrap.append(b, drop);
+    wrap.append(b);
+    if (toolbarMode(this.app) === 'dropdown') wrap.append(drop);
     this.parents.push(ref);
     return wrap;
   }
@@ -477,10 +513,7 @@ export class Toolbar {
    */
   private openDefaults(spec: ParentSpec): void {
     this.closeFlyout();
-    const d = spec.defaults;
-    if (d && commands.get(d)) this.app.runCommand(d);
-    else if (d && defaultsSections.get(d)) openDefaultsSection(d, this.app);
-    else openDefaultSettings(d ?? spec.label, this.app);
+    openFamilyDefaults(this.app, spec);
   }
 
   private openFlyout(anchor: HTMLElement, spec: ParentSpec): void {
@@ -649,8 +682,7 @@ export class Toolbar {
   /** Update active/checked/enabled states and parent faces (and rebuild when the view type changes). */
   refresh(): void {
     const app = this.app;
-    const key = `${this.config}|${this.viewType}|${this.hidden.join(',')}|${workspaceViews.all().length}`;
-    if (key !== this.builtKey) {
+    if (this.key() !== this.builtKey) {
       this.build();
       return;
     }

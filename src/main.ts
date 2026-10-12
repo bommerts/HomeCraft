@@ -27,6 +27,7 @@ import './features';
 // (cameras, layout, schedules, openings, materials), so they load after them.
 import { ViewManager } from './core/ui/views';
 import './core/ui/library-browser';
+import './core/ui/toolpalette';
 import './core/ui/project-browser';
 
 const AUTOSAVE_KEY = 'house-designer:autosave';

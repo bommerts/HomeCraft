@@ -174,6 +174,12 @@ export class SideWindowManager implements SideWindows {
     this.apply(defaultLayout(this.wins()));
   }
 
+  /** Set the width of the dock a window is in (the Child Tool Palette's Fit Palette). */
+  setWidthFor(id: string, width: number): void {
+    const at = locate(this.layout, id);
+    if (at) this.apply(setWidth(this.layout, at.dock, width));
+  }
+
   /** app.ui.showPanel: open a window, following Chief's merged windows. */
   showPanel(id: string): void {
     const alias = PANEL_ALIASES[id];
