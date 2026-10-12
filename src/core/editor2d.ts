@@ -255,8 +255,13 @@ export class PlanEditor {
   private needsDraw = true;
   private hasFitted = false;
   private pan: { startScreen: Vec2; startOrigin: Vec2; button: number; moved: boolean } | null = null;
-  /** The left button is down: the tool got pointerDown and waits for pointerUp. */
-  private leftDown: { screen: Vec2; moved: boolean } | null = null;
+  /** The left button is down: the tool got pointerDown and waits for pointerUp (`deselect`: the press only cleared the selection, the tool never got it). */
+  private leftDown: { screen: Vec2; moved: boolean; deselect?: boolean } | null = null;
+  /** Left presses so far, and the number of the last one that only cleared the selection (a double-click it is part of is ignored). */
+  private presses = 0;
+  private deselectPress = -2;
+  /** The selection a right-click made, while it lasts (see deselectsFirst). */
+  private contextSelection: EntityRef[] | null = null;
   /** The right button is down; `drawing` once a rightDrag tool took the drag as its gesture. */
   private rightDown: { screen: Vec2; moved: boolean; press: PointerEvent; drawing: boolean } | null = null;
   /** Two buttons were pressed together: the rest of that gesture is ignored until every button is up. */
@@ -788,6 +793,23 @@ export class PlanEditor {
     return tools.get(this.toolId);
   }
 
+  /**
+   * Chief [M Selecting Objects > Right-Clicking]: with a drawing tool active,
+   * an object selected by a right-click (which selects whatever tool is
+   * active) is unselected by a left press at plan point p away from every
+   * object, and the tool is not used for it; the next press uses the tool.
+   * A selection the tool made itself is the tool's own business. Not for
+   * Select Objects, click modes and the transient tools, nor for tools with
+   * right drags: the wall tools do this themselves for any selection
+   * (walls/chain.ts deselectOnly).
+   */
+  private deselectsFirst(t: Tool | undefined, p: Vec2): boolean {
+    if (!t || this.toolId === 'select' || !this.sel.length || this.sel !== this.contextSelection) return false;
+    if (t.rightDrag || t.subMode || TRANSIENT_TOOLS.has(this.toolId)) return false;
+    // Rooms are background: a press inside one is still away from every object.
+    return (this.hitsAt(p)[0]?.pick ?? 0) <= 0;
+  }
+
   private onPointerDown(e: PointerEvent): void {
     try {
       this.canvas.setPointerCapture(e.pointerId);
@@ -814,7 +836,7 @@ export class PlanEditor {
     // tool that got the old press is cancelled; a right press it never got (the
     // relayed one) is only dropped.
     if (this.pan || this.leftDown || this.rightDown) {
-      const toolHad = !!this.leftDown || !!this.rightDown?.drawing;
+      const toolHad = (!!this.leftDown && !this.leftDown.deselect) || !!this.rightDown?.drawing;
       this.pan = null;
       this.leftDown = null;
       this.rightDown = null;
@@ -831,9 +853,16 @@ export class PlanEditor {
       return;
     }
     if (e.button !== 0) return;
-    this.leftDown = { screen: sp, moved: false };
+    this.presses += 1;
     this.lastSnap = null;
     const t = this.currentTool();
+    if (this.deselectsFirst(t, this.mouse)) {
+      this.leftDown = { screen: sp, moved: false, deselect: true };
+      this.deselectPress = this.presses;
+      this.setSelection(null);
+      return;
+    }
+    this.leftDown = { screen: sp, moved: false };
     try {
       t?.pointerDown?.(this.app, this.pointer(e));
     } catch (err) {
@@ -939,7 +968,10 @@ export class PlanEditor {
       return;
     }
     if (e.button !== 0) return;
+    const ld = this.leftDown;
     this.leftDown = null;
+    // A press that only cleared the selection has no release for the tool either.
+    if (ld?.deselect) return;
     try {
       this.currentTool()?.pointerUp?.(this.app, this.pointer(e));
     } catch (err) {
@@ -1012,7 +1044,7 @@ export class PlanEditor {
    * unlike two buttons, the selection stays.
    */
   private abortPress(): void {
-    const pressed = !!this.leftDown || !!this.rightDown?.drawing;
+    const pressed = (!!this.leftDown && !this.leftDown.deselect) || !!this.rightDown?.drawing;
     this.leftDown = null;
     this.rightDown = null;
     this.pan = null;
@@ -1091,15 +1123,19 @@ export class PlanEditor {
     }
     const p = this.screenToPlan(this.local(e).x, this.local(e).y);
     const hit = this.hitAt(p);
+    const before = this.sel;
     try {
       this.onContextClick?.(this.pointer(e, 2), v(e.clientX, e.clientY), hit?.ref ?? null, busy);
     } catch (err) {
       console.error(err);
     }
+    if (this.sel !== before && this.sel.length) this.contextSelection = this.sel;
     this.updateStatus();
   }
 
   private onDoubleClick(e: MouseEvent): void {
+    // One of its two presses only cleared the selection: the tool had no click to double.
+    if (this.presses - this.deselectPress <= 1) return;
     try {
       this.currentTool()?.doubleClick?.(this.app, this.pointer(e, 0));
     } catch (err) {

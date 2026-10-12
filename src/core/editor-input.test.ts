@@ -385,6 +385,91 @@ describe('lost and cancelled presses', () => {
   });
 });
 
+describe('a drawing tool while something is selected (Chief: Selecting Objects > Right-Clicking)', () => {
+  // A drawing tool without rightDrag that logs what it is sent, double-clicks included.
+  const probe: string[] = [];
+  registerTool({
+    id: 'test-place',
+    label: 'Place probe',
+    pointerDown: (_app, e) => void probe.push(`down ${fmt(e.p)}`),
+    pointerMove: (_app, e) => void probe.push(`move ${fmt(e.p)}`),
+    pointerUp: (_app, e) => void probe.push(`up ${fmt(e.p)}`),
+    doubleClick: (_app, e) => void probe.push(`dbl ${fmt(e.p)}`),
+  });
+
+  /** A wall, the tool, and the wall selected by a right click (the contextual menu's click selects). */
+  async function rightClicked(tool: string): Promise<{ t: TestEditor; id: string }> {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.editor.onContextClick = (_e, _c, hit) => {
+      if (hit) t.app.select(hit);
+    };
+    t.setTool(tool);
+    t.click(P(120, 0), { button: 2 });
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    return { t, id };
+  }
+
+  it('the first press in empty space only deselects; the next one uses the tool', async () => {
+    const { t } = await rightClicked('test-place');
+    probe.length = 0;
+    t.drag(P(300, 200), P(400, 200), { steps: 2 });
+    expect(t.sel()).toEqual([]);
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual([]);
+    expect(t.app.tool).toBe('test-place');
+    t.click(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 300,300', 'up 300,300']);
+  });
+
+  it('a press on an object still uses the tool, and a double-click whose first press only deselected does nothing', async () => {
+    const { t, id } = await rightClicked('test-place');
+    probe.length = 0;
+    t.click(P(60, 0));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 60,0', 'up 60,0']);
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    // Deselect, then a double-click there: its second click is the tool's, the dblclick is not.
+    probe.length = 0;
+    t.click(P(300, 300));
+    t.click(P(300, 300));
+    t.dblclick(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 300,300', 'up 300,300']);
+    t.click(P(300, 300));
+    t.click(P(300, 300));
+    t.dblclick(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 300,300', 'up 300,300', 'down 300,300', 'up 300,300', 'down 300,300', 'up 300,300', 'dbl 300,300']);
+  });
+
+  it('a selection the tool made itself (a slab it just drew...) is left to the tool', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('test-place');
+    t.app.select({ type: 'wall', id });
+    probe.length = 0;
+    t.click(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 300,300', 'up 300,300']);
+    expect(t.sel()).toEqual([`wall:${id}`]);
+  });
+
+  it('CAD Draw Line deselects first as the wall tools do', async () => {
+    const { t } = await rightClicked('cad-line');
+    const shapes = (): number => ((t.app.store.data as unknown as { cadShapes?: unknown[] }).cadShapes ?? []).length;
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.sel()).toEqual([]);
+    expect(shapes()).toBe(0);
+    t.drag(P(300, 200), P(400, 200));
+    expect(shapes()).toBe(1);
+  });
+
+  it('the wall tools keep their own rule (a press in empty space deselects, the next one draws)', async () => {
+    const { t } = await rightClicked('wall');
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.sel()).toEqual([]);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(300,200)-(400,200)']);
+  });
+});
+
 describe('keys', () => {
   it('Space goes to the tool first (a typed length "12 6"), then means Select Objects', async () => {
     const t = await createTestEditor({ zoom: 1 });
