@@ -5,6 +5,9 @@
 // carry the floor on a grid of posts. Garages get a lowered slab with a
 // curb. With auto rebuild on (the default) the foundation follows Floor 1
 // as it is edited. Owns PlanSettings.grade (finished grade, see gradeOf).
+// Also the Foundation Wall tool, the Foundation panel of the Wall
+// Specification (footings, sill plates, footings under bearing walls) and
+// Build > Slab (slabs.ts).
 
 import type { App } from '../../core/app';
 import type { Vec2 } from '../../core/geometry';
@@ -23,8 +26,10 @@ import {
   registerNormalizer,
   registerProps,
   registerRoomType,
+  registerTool,
   registerToolGroup,
   registerWallKind,
+  wallKindOf,
   type Field,
   type PropSection,
 } from '../../core/registry';
@@ -32,18 +37,25 @@ import { gradeOf } from '../../core/shared';
 import { formatLength } from '../../core/units';
 import { buildFoundation, buildFoundationWall } from './build3d';
 import { drawFoundation, drawFoundationWall } from './draw2d';
-import { foundationEstimate } from './estimate';
+import { foundationEstimate, sillSize } from './estimate';
+import { chainWallTool } from './chain';
 import { applyFoundation, classifyRooms, removeFoundation, syncFoundation } from './generate';
+import './slabs';
 import {
   DEFAULT_FOUNDATION,
+  SILL_HEIGHT,
+  SILL_WIDTH,
   TYPE_LABELS,
   firstFloor,
+  footingOffsetOf,
   foundationLevel,
   foundationOf,
   gradeFor,
   levelHeightFor,
   usesLevel,
+  wallSill,
   withDefaults,
+  type FootingAlign,
   type FoundationSettings,
   type FoundationType,
 } from './model';
@@ -208,7 +220,14 @@ function settingsFields(app: App, f: FoundationSettings, set: (fn: (x: Foundatio
     slab.push(
       { kind: 'length', label: 'Thickened edge depth', value: f.slabEdgeDepth, min: 2, max: 96, set: (v) => set((x) => (x.slabEdgeDepth = v)) },
       ...(opts.all ? [] : [{ kind: 'length' as const, label: 'Thickened edge width', value: f.footingWidth, min: 2, max: 96, set: (v: number) => set((x) => (x.footingWidth = v)) }]),
+      { kind: 'checkbox', label: 'Add chamfer on monolithic slab', value: f.slabChamfer, set: (v) => set((x) => (x.slabChamfer = v)) },
     );
+    if (f.slabChamfer || opts.all) {
+      slab.push(
+        { kind: 'length', label: 'Chamfer width', value: f.chamferWidth, min: 0, max: 48, set: (v) => set((x) => (x.chamferWidth = v)) },
+        { kind: 'length', label: 'Chamfer height', value: f.chamferHeight, min: 0, max: 48, set: (v) => set((x) => (x.chamferHeight = v)) },
+      );
+    }
   }
   slab.push({ kind: 'length', label: 'Garage floor drop', value: f.garageDrop, min: 0, max: 48, set: (v) => set((x) => (x.garageDrop = v)) });
   const piers: Field[] = [];
@@ -257,7 +276,9 @@ registerProps({
   },
 });
 
-// Foundation walls: footing size and what auto rebuild means for them.
+// Foundation walls: the Wall Specification's Foundation panel (Chief [M
+// p.430]): Footing (width, height, offset, centred on the main layer or
+// aligned on the outside) and Sill Plate (width, height, count).
 registerProps({
   id: 'foundation-wall',
   type: 'wall',
@@ -265,25 +286,154 @@ registerProps({
   sections(app, ref) {
     const w = app.store.wall(ref.id);
     if (!w || w.kind !== 'foundation') return null;
-    const f = foundationOf(app.store.data);
+    const d = app.store.data;
+    const f = foundationOf(d);
     const edit = (fn: (x: Wall) => void): void =>
-      app.store.commit((d) => {
-        const x = d.walls.find((q) => q.id === w.id);
+      app.store.commit((data) => {
+        const x = data.walls.find((q) => q.id === w.id);
         if (x) fn(x);
       });
-    const fields: Field[] = [
-      { kind: 'length', label: 'Footing width', value: w.footingWidth ?? f.footingWidth, min: 0, max: 120, set: (v) => edit((x) => (x.footingWidth = v)) },
-      { kind: 'length', label: 'Footing depth', value: w.footingDepth ?? f.footingDepth, min: 0, max: 60, set: (v) => edit((x) => (x.footingDepth = v)) },
-    ];
+    /** Store a value, or drop it when it is the default. */
+    const put = <K extends 'footingWidth' | 'footingDepth' | 'sillWidth' | 'sillHeight' | 'sillCount'>(k: K, v: number, def: number): void =>
+      edit((x) => {
+        if (Math.abs(v - def) < 1e-6) delete x[k];
+        else x[k] = v;
+      });
+    const sections: PropSection[] = [];
+
+    const general: Field[] = [];
     if (w.foundationAuto && f.auto && f.built) {
-      fields.push({ kind: 'info', label: 'Generated', value: "Follows Floor 1's walls (auto rebuild is on)" });
-      fields.push({ kind: 'button', label: 'Foundation settings…', run: () => void openFoundationDialog(app) });
+      general.push({ kind: 'info', label: 'Generated', value: "Follows Floor 1's walls (auto rebuild is on)" });
+      general.push({ kind: 'button', label: 'Foundation settings…', run: () => void openFoundationDialog(app) });
     } else if (w.foundationAuto) {
-      fields.push({ kind: 'button', label: 'Rebuild foundation', run: () => rebuild(app) });
+      general.push({ kind: 'button', label: 'Rebuild foundation', run: () => rebuild(app) });
     }
-    return { title: 'Foundation', order: 5, fields };
+    if (general.length) sections.push({ title: 'Foundation', order: 5, panel: 'Foundation', fields: general });
+
+    const footing: Field[] = [
+      { kind: 'checkbox', label: 'Footing', value: w.footing !== false, set: (v) => edit((x) => (v ? delete x.footing : (x.footing = false))) },
+    ];
+    if (w.footing !== false) {
+      footing.push(
+        { kind: 'length', label: 'Width', value: w.footingWidth ?? f.footingWidth, min: 1, max: 120, set: (v) => put('footingWidth', v, f.footingWidth) },
+        { kind: 'length', label: 'Height', value: w.footingDepth ?? f.footingDepth, min: 1, max: 60, set: (v) => put('footingDepth', v, f.footingDepth) },
+      );
+      if (w.footingAlign) footing.push({ kind: 'info', label: 'Footing offset', value: formatLength(footingOffsetOf(w, f, d.wallTypes)) });
+      else
+        footing.push({
+          kind: 'length',
+          label: 'Footing offset',
+          value: w.footingOffset ?? 0,
+          min: -48,
+          max: 48,
+          set: (v) => edit((x) => (v ? (x.footingOffset = v) : delete x.footingOffset)),
+        });
+      const align = (mode: FootingAlign) => (v: boolean): void =>
+        edit((x) => {
+          if (v) x.footingAlign = mode;
+          else if (x.footingAlign === mode) delete x.footingAlign;
+        });
+      footing.push(
+        { kind: 'checkbox', label: 'Center footing on main layer', value: w.footingAlign === 'main', set: align('main') },
+        { kind: 'checkbox', label: 'Align footing on outside', value: w.footingAlign === 'outside', set: align('outside') },
+      );
+    }
+    sections.push({ title: 'Footing', order: 6, panel: 'Foundation', fields: footing });
+
+    const s = wallSill(w, f);
+    const sillOn = w.sillPlate ?? f.sillPlate;
+    const sill: Field[] = [
+      { kind: 'checkbox', label: 'Sill plate', value: sillOn, set: (v) => edit((x) => (v === f.sillPlate ? delete x.sillPlate : (x.sillPlate = v))) },
+    ];
+    if (sillOn) {
+      sill.push(
+        { kind: 'length', label: 'Width', value: s.width, min: 0.5, max: 48, set: (v) => put('sillWidth', v, SILL_WIDTH) },
+        { kind: 'length', label: 'Height', value: s.height, min: 0, max: 12, set: (v) => put('sillHeight', v, SILL_HEIGHT) },
+        { kind: 'number', label: 'Count', value: s.count, min: 1, max: 4, step: 1, set: (v) => put('sillCount', Math.round(v), 1) },
+        {
+          kind: 'info',
+          label: 'Sill plates',
+          value: s.height > 0 ? `Treated ${sillSize(s.width)}, ${formatLength(s.total)} on top of the concrete, flush with the outside` : 'None (the height is zero)',
+        },
+      );
+    }
+    sections.push({ title: 'Sill Plate', order: 7, panel: 'Foundation', fields: sill });
+    return sections;
   },
 });
+
+// Floor 1 walls: a bearing wall inside the house can get its own footing (Chief
+// builds footings only under exterior walls; interior bearing walls need one).
+registerProps({
+  id: 'foundation-bearing',
+  type: 'wall',
+  order: 6,
+  sections(app, ref) {
+    const w = app.store.wall(ref.id);
+    const d = app.store.data;
+    const f = foundationOf(d);
+    if (!w || !f.built || w.kind === 'foundation' || firstFloor(d)?.id !== w.levelId) return null;
+    const k = wallKindOf(w);
+    if (k.hostsOpenings === false || k.build3d) return null;
+    // Only walls with house rooms on both sides: the foundation already runs under walls next to the outside, a garage, deck or porch.
+    const sides = classifyRooms(d, w.levelId)
+      .filter((r) => r.wallIds.includes(w.id))
+      .map((r) => r.side);
+    const fields: Field[] = [];
+    if (sides.length < 2 || sides.some((s) => s !== 'house')) {
+      if (!sides.length) return null;
+      fields.push({ kind: 'info', label: 'Footing', value: 'The foundation runs under this wall.' });
+    } else {
+      fields.push({
+        kind: 'checkbox',
+        label: 'Create wall/footing below',
+        value: !!w.bearingFooting,
+        set: (v) =>
+          app.store.commit((x) => {
+            const ww = x.walls.find((q) => q.id === w.id);
+            if (!ww) return;
+            if (v) ww.bearingFooting = true;
+            else delete ww.bearingFooting;
+            if (!x.foundation?.auto) applyFoundation(x, foundationOf(x));
+          }),
+      });
+      fields.push({ kind: 'info', label: 'Note', value: f.type === 'slab' ? 'A thickened footing is cast under the slab.' : 'A foundation wall with a footing is built below it.' });
+    }
+    return { title: 'Foundation', order: 6, panel: 'Foundation', fields };
+  },
+});
+
+// The Foundation Wall tool (Build > Wall > Straight Foundation Wall): concrete
+// walls with footings, drawn like walls (e.g. under interior bearing walls).
+registerTool(
+  chainWallTool({
+    id: 'foundation-wall',
+    label: 'Foundation Wall',
+    group: 'walls',
+    menu: 'Build/Walls',
+    order: 6,
+    icon: '<svg viewBox="0 0 16 16"><rect x="4" y="2" width="8" height="9" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="1.5" y="11" width="13" height="3.5" fill="currentColor"/></svg>',
+    description: 'Draw concrete foundation walls with footings (usually on the foundation floor).',
+    noun: 'a foundation wall',
+    thickness: (app) => foundationOf(app.store.data).wallThickness,
+    height: (app) => app.level().height,
+    extra: () => ({ kind: 'foundation' }),
+    idleProps: (app) => {
+      const f = foundationOf(app.store.data);
+      return [
+        {
+          title: 'New foundation walls',
+          fields: [
+            { kind: 'info', label: 'Thickness', value: formatLength(f.wallThickness) },
+            { kind: 'info', label: 'Footing', value: `${formatLength(f.footingWidth)} wide, ${formatLength(f.footingDepth)} deep` },
+            { kind: 'info', label: 'Height', value: `${formatLength(app.level().height)} (the floor's height)` },
+            { kind: 'button', label: 'Foundation defaults…', run: () => void import('../../core/ui/defaults-dialog').then((m) => m.openDefaultsSection('foundation', app)) },
+          ],
+        },
+      ];
+    },
+  }),
+);
 
 registerDefaultsSection({
   id: 'foundation',
@@ -332,7 +482,7 @@ export async function openFoundationDialog(app: App): Promise<void> {
   const floor1 = firstFloor(d0);
   if (!floor1) return;
   const r = await app.ui.dialog({
-    title: cur.built ? 'Foundation' : 'Build Foundation',
+    title: 'Build Foundation',
     width: '520px',
     body: (el) => {
       const intro = document.createElement('p');
@@ -344,10 +494,11 @@ export async function openFoundationDialog(app: App): Promise<void> {
       const render = (): void => {
         host.replaceChildren();
         for (const s of settingsFields(app, form, (fn) => {
-          const before = form.type + String(form.gradeAuto);
+          const key = (): string => `${form.type}|${form.gradeAuto}|${form.slabChamfer}`;
+          const before = key();
           fn(form);
-          // Different types show different fields.
-          if (before !== form.type + String(form.gradeAuto)) setTimeout(render, 0);
+          // Different types (and check boxes) show different fields.
+          if (before !== key()) setTimeout(render, 0);
         }, { dialog: true })) {
           const h = document.createElement('h4');
           h.textContent = s.title;

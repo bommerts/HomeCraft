@@ -43,7 +43,7 @@ import {
   type FoundationSettings,
 } from './model';
 
-/** What is under a room of Floor 1: house (stem walls / basement / piers), garage (slab), nothing (decks, courts). */
+/** What is under a room of Floor 1: house (stem walls / basement / piers), garage (slab), nothing (decks, porches, courts). */
 export type RoomSide = 'house' | 'garage' | 'none';
 
 export interface SidedRoom {
@@ -67,7 +67,8 @@ export function classifyRooms(d: PlanData, levelId: string): SidedRoom[] {
     const tag = tags.find((t) => !used.has(t.id) && pointInPolygon(t.at, r.center));
     if (tag) used.add(tag.id);
     const kind = roomTypes.get(tag?.type ?? '')?.kind ?? 'interior';
-    const side: RoomSide = kind === 'exterior' ? 'none' : kind === 'garage' ? 'garage' : 'house';
+    // Decks (exterior rooms) and porches carry their own platforms and supports (the decks feature).
+    const side: RoomSide = kind === 'exterior' || kind === 'porch' ? 'none' : kind === 'garage' ? 'garage' : 'house';
     return { center: r.center, inner: r.inner, wallIds: r.wallIds, side, tagId: tag?.id };
   });
 }
@@ -132,7 +133,15 @@ export function foundationSegments(d: PlanData, levelId: string, thickness: numb
   }
   const segs: RawSeg[] = [];
   for (const [id, s] of sides) {
-    if (s.left === s.right) continue;
+    if (s.left === s.right) {
+      // An interior bearing wall marked for a footing: a line centred under it.
+      const w = walls.get(id)!;
+      if (s.left === 'house' && w.bearingFooting && !opts.exteriorOnly) {
+        const u = wallDir(w);
+        segs.push({ pa: w.a, pb: w.b, u, n: perp(u), o: 0, exterior: false, garage: false });
+      }
+      continue;
+    }
     const exterior = s.left === 'none' || s.right === 'none';
     if (opts.exteriorOnly && !exterior) continue;
     const w = walls.get(id)!;
@@ -392,6 +401,39 @@ function coveringWalls(walls: Wall[], a: Vec2, b: Vec2): Wall[] | null {
   return Math.abs(cur - L) <= tol ? parts.map((p) => p.w) : null;
 }
 
+/** A foundation wall's own Foundation panel settings (footing and sill plate). */
+export const WALL_FOUNDATION_KEYS = ['footing', 'footingWidth', 'footingDepth', 'footingOffset', 'footingAlign', 'sillPlate', 'sillWidth', 'sillHeight', 'sillCount'] as const;
+
+/**
+ * Copy the Foundation panel settings of the old wall `w` replaces onto `w`:
+ * the nearest parallel old wall beside its middle (collinear when the wall
+ * was split, a little way off when Floor 1's wall above was moved), so a
+ * generated stem wall keeps its footing and sill when Floor 1 changes.
+ */
+export function carryFoundationSettings(w: Wall, old: Wall[]): void {
+  const L = wallLength(w);
+  if (L < 1e-6) return;
+  const u = wallDir(w);
+  const mid = add(w.a, scale(u, L / 2));
+  let src: Wall | null = null;
+  let best = 60;
+  for (const o of old) {
+    const ol = wallLength(o);
+    if (ol < 1e-6 || Math.abs(cross(u, wallDir(o))) > 1e-3) continue;
+    const t = dot(sub(mid, o.a), wallDir(o));
+    if (t < -0.5 || t > ol + 0.5) continue;
+    const off = Math.abs(dot(sub(mid, o.a), perp(wallDir(o))));
+    if (off < best) {
+      best = off;
+      src = o;
+    }
+  }
+  if (!src) return;
+  const from = src as unknown as Record<string, unknown>;
+  const to = w as unknown as Record<string, unknown>;
+  for (const k of WALL_FOUNDATION_KEYS) if (from[k] !== undefined && to[k] === undefined) to[k] = from[k];
+}
+
 /** Make the foundation level's generated walls match `segs`; returns true if walls changed. */
 function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: FoundationSettings): boolean {
   const T = f.wallThickness;
@@ -422,8 +464,12 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
     const w = removed.has(o.wallId) ? d.walls.find((x) => x.id === o.wallId) : undefined;
     if (w) orphans.push({ o, at: add(w.a, scale(wallDir(w), o.offset)) });
   }
+  const gone = d.walls.filter((w) => removed.has(w.id));
   d.walls = d.walls.filter((w) => !removed.has(w.id));
+  const before = new Set(d.walls.map((w) => w.id));
   for (const s of missing) addWallPieces(d, level.id, s.a, s.b, T, H, { kind: 'foundation', foundationAuto: true });
+  // A replaced wall's Foundation panel settings carry over to the new walls along it.
+  for (const w of d.walls) if (w.levelId === level.id && !before.has(w.id)) carryFoundationSettings(w, gone);
   for (const { o, at } of orphans) {
     let best: { w: Wall; dd: number } | null = null;
     for (const w of d.walls) {

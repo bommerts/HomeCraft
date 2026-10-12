@@ -4,7 +4,7 @@
 // drawer and the 3D builder use it, and the estimator counts it.
 
 import { add, dist, dot, lineIntersect, norm, perp, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
-import { BOARD_THICKNESS, MAX_RISE, OVERHANG, RUN, type ResolvedDeck } from './model';
+import { BOARD_THICKNESS, MAX_RISE, RUN, type ResolvedDeck } from './model';
 
 export interface Seg {
   a: Vec2;
@@ -41,9 +41,13 @@ export interface DeckLayout {
   /** Board direction and the joist direction across it. */
   u: Vec2;
   v: Vec2;
-  /** Decking boards (plan quads), top at `top`. */
+  /** Decking boards (plan quads), top at `top`: the field, split at butt joints. */
   boards: Vec2[][];
-  /** Total length of the boards. */
+  /** Border planks along the edges (plan quads, mitred at the corners). */
+  borders: Vec2[][];
+  /** Butt joints across the field boards (plan segments). */
+  joints: Seg[];
+  /** Total length of the boards (field and border). */
   boardLength: number;
   /** Outline of the framing (decking overhang removed on the open edges). */
   framing: Vec2[];
@@ -54,6 +58,9 @@ export interface DeckLayout {
   ledgers: Seg[];
   beamTop: number;
   beamBottom: number;
+  /** Beam width (plies) and post size. */
+  beamWidth: number;
+  postSize: number;
   beams: Seg[];
   posts: Vec2[];
   /** Post footings (also under beams that sit on blocks). */
@@ -68,6 +75,7 @@ export interface DeckLayout {
   openRuns: Seg[];
 }
 
+/** Default beam (2-ply 2x10) and post (6x6) sizes; a deck's own come from its settings. */
 export const BEAM_PLY = 1.5;
 export const BEAM_PLIES = 2;
 export const BEAM_DEPTH = 9.25;
@@ -180,6 +188,165 @@ export function layBoards(outline: Vec2[], u: Vec2, width: number, gap: number):
   return { boards, length };
 }
 
+/**
+ * Border planks (Chief: Number of Border Planks): rings of planks following
+ * the outline's edges, mitred at the corners, one plank width and gap each;
+ * none along the house with No Border Against Walls. Returns the planks, their
+ * length, and the field left inside them for the ordinary planks ([] when the
+ * border fills the deck).
+ */
+export function borderPlanks(outline: Vec2[], attached: boolean[], r: Pick<ResolvedDeck, 'borderPlanks' | 'noBorderAgainstWalls' | 'boardWidth' | 'boardGap'>): { borders: Vec2[][]; field: Vec2[]; length: number } {
+  const n = outline.length;
+  const bordered = outline.map((_, i) => !(attached[i] && r.noBorderAgainstWalls));
+  if (r.borderPlanks <= 0 || n < 3 || !bordered.some(Boolean)) return { borders: [], field: outline, length: 0 };
+  const pitch = r.boardWidth + r.boardGap;
+  const dirs = outline.map((p, i) => norm(sub(outline[(i + 1) % n], p)));
+  /** An inset edge that kept its direction (did not turn round on a short edge). */
+  const along = (a: Vec2, b: Vec2, i: number): boolean => dot(sub(b, a), dirs[i]) > 0.25;
+  const borders: Vec2[][] = [];
+  let length = 0;
+  for (let k = 0; k < r.borderPlanks; k++) {
+    const o0 = insetPolygon(outline, bordered.map((b) => (b ? k * pitch : 0)));
+    const o1 = insetPolygon(outline, bordered.map((b) => (b ? k * pitch + r.boardWidth : 0)));
+    for (let i = 0; i < n; i++) {
+      if (!bordered[i]) continue;
+      const j = (i + 1) % n;
+      const q = [o0[i], o0[j], o1[j], o1[i]];
+      if (!along(q[0], q[1], i) || !along(q[3], q[2], i)) continue;
+      borders.push(q);
+      length += (dist(q[0], q[1]) + dist(q[3], q[2])) / 2;
+    }
+  }
+  const field = insetPolygon(outline, bordered.map((b) => (b ? r.borderPlanks * pitch : 0)));
+  const ok = field.every((p, i) => along(p, field[(i + 1) % n], i)) && polygonArea(field) > 1;
+  return { borders, field: ok ? field : [], length };
+}
+
+/** Positions (along the planks) of the joist lines under them. */
+export function joistLines(smin: number, smax: number, spacing: number): number[] {
+  const out: number[] = [];
+  for (let s = smin + spacing; s < smax - 3; s += spacing) out.push(s);
+  return out;
+}
+
+/**
+ * Split planks longer than `maxLen` with butt joints over joist lines (Chief:
+ * Max Plank Length), staggered from row to row: the first piece of a row is
+ * a full, two-thirds or one-third length in turn. Each joint leaves a 1/8"
+ * gap. Planks keep their angled ends at the deck's edge.
+ */
+export function splitBoards(boards: Vec2[][], u: Vec2, maxLen: number, joists: number[], pitch: number): { boards: Vec2[][]; joints: Seg[]; length: number } {
+  const v = perp(u);
+  const out: Vec2[][] = [];
+  const joints: Seg[] = [];
+  let length = 0;
+  const tmin = boards.length ? Math.min(...boards.map((q) => dot(q[0], v))) : 0;
+  for (const q of boards) {
+    const s = q.map((p) => dot(p, u));
+    const t0 = dot(q[0], v);
+    const t1 = dot(q[3], v);
+    const start = Math.min(s[0], s[3]);
+    const end = Math.max(s[1], s[2]);
+    // Cuts must cross the plank where both long edges run (not in its angled ends).
+    const lo = Math.max(s[0], s[3]);
+    const hi = Math.min(s[1], s[2]);
+    const row = Math.round((t0 - tmin) / Math.max(pitch, 1e-6));
+    const cuts: number[] = [];
+    if (end - start > maxLen + 1e-6) {
+      let cur = start;
+      let limit = maxLen * (1 - (((row % 3) + 3) % 3) / 3);
+      while (end - cur > limit + 1e-6) {
+        const target = cur + limit;
+        const onJoist = joists.filter((j) => j > cur + 12 && j <= target + 1e-6);
+        const cut = onJoist.length ? onJoist[onJoist.length - 1] : target;
+        if (cut <= lo + 1 || cut >= hi - 1 || cut >= end - 12) break;
+        cuts.push(cut);
+        cur = cut;
+        limit = maxLen;
+      }
+    }
+    length += (s[1] - s[0] + s[2] - s[3]) / 2;
+    if (!cuts.length) {
+      out.push(q);
+      continue;
+    }
+    const at = (sv: number, t: number): Vec2 => add(scale(u, sv), scale(v, t));
+    const g = 1 / 16;
+    let a0 = q[0];
+    let b0 = q[3];
+    for (const c of cuts) {
+      out.push([a0, at(c - g, t0), at(c - g, t1), b0]);
+      joints.push({ a: at(c, t0), b: at(c, t1) });
+      a0 = at(c + g, t0);
+      b0 = at(c + g, t1);
+    }
+    out.push([a0, q[1], q[2], b0]);
+  }
+  return { boards: out, joints, length };
+}
+
+/**
+ * Steps from a deck edge a-b (the opening; `out` points away from the deck)
+ * down to grade: equal risers no taller than 7 3/4", 11" runs, two boards per
+ * tread, stringers and a concrete landing. Null when the deck is less than 3"
+ * above grade or the opening is narrower than 18".
+ */
+export function stepsLayout(a: Vec2, b: Vec2, out: Vec2, top: number, grade: number, boardGap: number): StepsLayout | null {
+  const W = dist(a, b);
+  const H = top - grade;
+  if (W < 18 || H <= 3) return null;
+  const along = norm(sub(b, a));
+  const risers = Math.max(1, Math.ceil(H / MAX_RISE - 1e-9));
+  const rise = H / risers;
+  const treads: StepsLayout['treads'] = [];
+  const boardW = (RUN - boardGap) / 2;
+  for (let k = 1; k < risers; k++) {
+    const y = top - k * rise;
+    for (let j = 0; j < 2; j++) {
+      const d0 = (k - 1) * RUN + j * (boardW + boardGap);
+      const d1 = d0 + boardW + (j === 1 ? 1 : 0);
+      treads.push({ poly: [add(a, scale(out, d0)), add(b, scale(out, d0)), add(b, scale(out, d1)), add(a, scale(out, d1))], top: y });
+    }
+  }
+  const runLen = (risers - 1) * RUN;
+  const stringers = [add(a, scale(along, 1.5)), add(b, scale(along, -1.5))];
+  if (W > 40) stringers.push(add(a, scale(along, W / 2)));
+  const pad = 6;
+  const l0 = runLen;
+  const l1 = runLen + 36;
+  const landing = [add(add(a, scale(along, -pad)), scale(out, l0)), add(add(b, scale(along, pad)), scale(out, l0)), add(add(b, scale(along, pad)), scale(out, l1)), add(add(a, scale(along, -pad)), scale(out, l1))];
+  return { risers, rise, treads, stringers, out, run: runLen, landing, a, b, width: W };
+}
+
+/** Parts of runs outside the given openings (each opening a segment lying on a run). */
+export function cutRuns(runs: Seg[], openings: Seg[]): Seg[] {
+  const out: Seg[] = [];
+  for (const s of runs) {
+    const L = dist(s.a, s.b);
+    if (L < 1e-6) continue;
+    const u = scale(sub(s.b, s.a), 1 / L);
+    const nrm = perp(u);
+    const cuts: [number, number][] = [];
+    for (const o of openings) {
+      // Only openings along this run (parallel, within a few inches of its line).
+      if (Math.abs(dot(sub(o.a, s.a), nrm)) > 4 || Math.abs(dot(sub(o.b, s.a), nrm)) > 4) continue;
+      const t0 = dot(sub(o.a, s.a), u);
+      const t1 = dot(sub(o.b, s.a), u);
+      const lo = Math.max(0, Math.min(t0, t1));
+      const hi = Math.min(L, Math.max(t0, t1));
+      if (hi - lo > 0.5) cuts.push([lo, hi]);
+    }
+    cuts.sort((x, y) => x[0] - y[0]);
+    let cur = 0;
+    for (const [lo, hi] of cuts) {
+      if (lo - cur > 1) out.push({ a: add(s.a, scale(u, cur)), b: add(s.a, scale(u, lo)) });
+      cur = Math.max(cur, hi);
+    }
+    if (L - cur > 1) out.push({ a: add(s.a, scale(u, cur)), b: s.b });
+  }
+  return out;
+}
+
 export interface LayoutInput {
   outline: Vec2[];
   attached: boolean[];
@@ -210,6 +377,8 @@ export function deckLayout(input: LayoutInput): DeckLayout {
     u: { x: 1, y: 0 },
     v: { x: 0, y: 1 },
     boards: [],
+    borders: [],
+    joints: [],
     boardLength: 0,
     framing: outline,
     joistTop: top,
@@ -219,6 +388,8 @@ export function deckLayout(input: LayoutInput): DeckLayout {
     ledgers: [],
     beamTop: top,
     beamBottom: top,
+    beamWidth: r.beamWidth,
+    postSize: r.postWidth,
     beams: [],
     posts: [],
     footings: [],
@@ -242,29 +413,7 @@ export function deckLayout(input: LayoutInput): DeckLayout {
     const W = Math.min(r.steps.width, L - 2);
     if (W >= 18) {
       const c = Math.min(L - W / 2, Math.max(W / 2, r.steps.at * L));
-      const a = add(e.a, scale(along, c - W / 2));
-      const b = add(e.a, scale(along, c + W / 2));
-      const H = top - grade;
-      const risers = Math.max(1, Math.ceil(H / MAX_RISE - 1e-9));
-      const rise = H / risers;
-      const treads: StepsLayout['treads'] = [];
-      const boardW = (RUN - r.boardGap) / 2;
-      for (let k = 1; k < risers; k++) {
-        const y = top - k * rise;
-        for (let j = 0; j < 2; j++) {
-          const d0 = (k - 1) * RUN + j * (boardW + r.boardGap);
-          const d1 = d0 + boardW + (j === 1 ? 1 : 0);
-          treads.push({ poly: [add(a, scale(out, d0)), add(b, scale(out, d0)), add(b, scale(out, d1)), add(a, scale(out, d1))], top: y });
-        }
-      }
-      const runLen = (risers - 1) * RUN;
-      const stringers = [add(a, scale(along, 1.5)), add(b, scale(along, -1.5))];
-      if (W > 40) stringers.push(add(a, scale(along, W / 2)));
-      const l0 = runLen;
-      const l1 = runLen + 36;
-      const pad = 6;
-      const landing = [add(add(a, scale(along, -pad)), scale(out, l0)), add(add(b, scale(along, pad)), scale(out, l0)), add(add(b, scale(along, pad)), scale(out, l1)), add(add(a, scale(along, -pad)), scale(out, l1))];
-      steps = { risers, rise, treads, stringers, out, run: runLen, landing, a, b, width: W };
+      steps = stepsLayout(add(e.a, scale(along, c - W / 2)), add(e.a, scale(along, c + W / 2)), out, top, grade, r.boardGap);
     }
   }
   /** Split a run along edge i around the step opening (projected onto the run). */
@@ -286,15 +435,16 @@ export function deckLayout(input: LayoutInput): DeckLayout {
 
   if (r.kind === 'patio') return { ...empty, steps: null, openRuns: [] };
 
-  // Decking.
+  // Decking: border planks along the edges, the field inside them (split at butt joints below).
   const u = boardDirection(outline, attached, input.boardAngle);
   const v = perp(u);
-  const { boards, length } = layBoards(outline, u, r.boardWidth, r.boardGap);
+  const deckingParts = borderPlanks(outline, attached, r);
+  const field = deckingParts.field.length >= 3 ? layBoards(deckingParts.field, u, r.boardWidth, r.boardGap) : { boards: [], length: 0 };
 
   // Framing: the decking overhangs the rims on the open edges.
   const framing = insetPolygon(
     outline,
-    attached.map((x) => (x ? 0 : OVERHANG)),
+    attached.map((x) => (x ? 0 : r.overhang)),
   );
   const joistTop = top - BOARD_THICKNESS;
   const joistBottom = joistTop - r.joistDepth;
@@ -319,23 +469,30 @@ export function deckLayout(input: LayoutInput): DeckLayout {
     }
   }
 
-  // Beams parallel to the boards, under the joists (or flush with them when the deck is low).
-  let beamTop = joistBottom;
-  let beamBottom = beamTop - BEAM_DEPTH;
+  // Field planks longer than the maximum are butt-jointed over joists, staggered row to row.
+  const { boards, joints, length: fieldLength } = r.maxPlankLength
+    ? splitBoards(field.boards, u, r.maxPlankLength, joistLines(smin, smax, r.joistSpacing), r.boardWidth + r.boardGap)
+    : { boards: field.boards, joints: [] as Seg[], length: field.length };
+  const length = fieldLength + deckingParts.length;
+
+  // Beams parallel to the boards, under the joists (or with them, tops level; also when a low deck has no room below).
+  const beamDepth = r.beamDepth;
+  let beamTop = r.beamPosition === 'with' ? joistTop : joistBottom;
+  let beamBottom = beamTop - beamDepth;
   const beams: Seg[] = [];
   const posts: Vec2[] = [];
   const footings: Vec2[] = [];
   const postBottom = grade + 2;
   if (beamBottom < grade + 4) {
     beamTop = joistTop;
-    beamBottom = beamTop - BEAM_DEPTH;
+    beamBottom = beamTop - beamDepth;
   }
   if (r.beams && beamBottom > grade - 6) {
     const tsF = framing.map((p) => dot(p, v));
     const tmin = Math.min(...tsF);
     const tmax = Math.max(...tsF);
     const span = tmax - tmin;
-    const setback = Math.min(12, span / 4);
+    const setback = Math.min(r.beamEdgeOffset, span / 4);
     const houseTs: number[] = [];
     for (let i = 0; i < fn; i++) if (attached[i]) houseTs.push((dot(framing[i], v) + dot(framing[(i + 1) % fn], v)) / 2);
     const positions: number[] = [];
@@ -358,9 +515,9 @@ export function deckLayout(input: LayoutInput): DeckLayout {
       }
     }
     for (const b of beams) {
-      for (const p of spaced(b.a, b.b, r.postSpacing, POST_SIZE / 2 + 3)) {
-        if (footings.some((q) => dist(p, q) < 6)) continue;
-        footings.push(p);
+      for (const p of spaced(b.a, b.b, r.postSpacing, r.postWidth / 2 + 3)) {
+        if (footings.some((q) => dist(p, q) < 6) || posts.some((q) => dist(p, q) < 6)) continue;
+        if (r.footings) footings.push(p);
         if (r.posts && beamBottom - postBottom > 1) posts.push(p);
       }
     }
@@ -405,6 +562,8 @@ export function deckLayout(input: LayoutInput): DeckLayout {
     u,
     v,
     boards,
+    borders: deckingParts.borders,
+    joints,
     boardLength: length,
     framing,
     joistTop,
@@ -414,6 +573,8 @@ export function deckLayout(input: LayoutInput): DeckLayout {
     ledgers,
     beamTop,
     beamBottom,
+    beamWidth: r.beamWidth,
+    postSize: r.postWidth,
     beams,
     posts,
     footings,

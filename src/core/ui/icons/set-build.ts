@@ -35,6 +35,12 @@ const deck = (): string =>
   p('M1.5 9l7-4l10 4l-7 5z', C.wood, C.line, 0.9) + p('M4 7.6l10 4M6.3 6.3l10 4', 'none', C.woodD, 0.6) + p('M11.5 14v3.5M18.5 9v3.5M1.5 9v3.5', 'none', C.woodD, 1.2) + p('M11.5 14L1.5 9', 'none', C.line, 0.8) + p('M11.5 11l7-4.5', 'none', C.woodD, 1.6);
 const porch = (): string => p('M2 9h16v8H2z', C.wood, C.line, 0.9) + p('M1 9l9-6l9 6z', C.roof, C.line, 0.9) + p('M4 9v8M16 9v8', 'none', C.paper, 1.6) + p('M4 9v8M16 9v8', 'none', C.line, 0.4);
 const patio = (): string => p('M1.5 7.5l8.5-4l8.5 4l-8.5 4z', C.concrete, C.line, 0.9) + p('M1.5 7.5v2.5l8.5 4l8.5-4V7.5', C.grey, C.line, 0.9) + p('M6 5.6l8.5 4M5.8 9.5l8.5-4', 'none', C.paper, 0.7);
+// Slabs, piers and pads (Build > Slab).
+const slab = (): string => p('M1.5 9.5l8.5-4l8.5 4l-8.5 4z', C.concrete, C.line, 0.9) + p('M1.5 9.5v2.5l8.5 4l8.5-4V9.5', C.grey, C.line, 0.9);
+const slabFooting = (): string => slab() + p('M1.5 12v3.5l3 1.4v-3.5zM18.5 12v3.5l-3 1.4v-3.5z', C.concrete, C.line, 0.7);
+const slabHole = (): string => slab() + p('M6.5 9.4l3.5-1.6l3.5 1.6l-3.5 1.6z', C.paper, C.red, 1);
+const pierRound = (): string => p('M6 6.5v8.5a4 1.6 0 0 0 8 0V6.5', C.grey, C.line, 0.9) + p('M6 6.5a4 1.6 0 1 0 8 0a4 1.6 0 1 0-8 0z', C.concrete, C.line, 0.9);
+const padSquare = (): string => p('M2 10.5l8-3.5l8 3.5l-8 3.5z', C.concrete, C.line, 0.9) + p('M2 10.5v3l8 3.5l8-3.5v-3', C.grey, C.line, 0.9);
 const fence = (): string =>
   [2.5, 6.5, 10.5, 14.5].map((x) => p(`M${x} 18V6l1.5-2l1.5 2v12z`, C.paper, C.line, 0.8)).join('') + p('M1 9h18M1 14h18', 'none', C.woodD, 1.3);
 
@@ -221,6 +227,13 @@ export const BUILD_ICONS: Record<string, string> = {
   // Railing and deck
   railing: railing(),
   'railing.deck': railing() + p('M1 18h18', 'none', C.wood, 2),
+  'deck-railing': railing() + p('M1 18h18', 'none', C.wood, 2),
+  'foundation-wall': foundationWall(),
+  slab: slab(),
+  'slab-footing': slabFooting(),
+  'slab-hole': slabHole(),
+  'pier-round': pierRound(),
+  'pad-square': padSquare(),
   deck: deck(),
   porch: porch(),
   patio: patio(),

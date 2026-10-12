@@ -6,7 +6,7 @@ import { dist, polygonArea, type Vec2 } from '../../core/geometry';
 import { wallLength, type PlanData } from '../../core/model';
 import type { EstimateLine } from '../../core/registry';
 import { classifyRooms, footprintLoops, foundationSegments, pierLayout } from './generate';
-import { BEAM_WIDTH, PIER_EMBED, SILL_HEIGHT, firstFloor, foundationLevel, foundationOf } from './model';
+import { BEAM_WIDTH, PIER_EMBED, chamferOf, firstFloor, foundationLevel, foundationOf, hasFooting, wallSill } from './model';
 
 const CU_IN_PER_CY = 46656;
 const cy = (cubicInches: number): number => Math.ceil((cubicInches / CU_IN_PER_CY) * 10) / 10;
@@ -24,9 +24,12 @@ export function foundationEstimate(d: PlanData): EstimateLine[] {
   let footing = 0;
   let wallConcrete = 0;
   let rebar = 0;
-  let sillLen = 0;
+  /** Sill plate board length by nominal size ("2x6"...). */
+  const sills = new Map<string, number>();
+  let sillRun = 0;
   let bolts = 0;
   let wallLen = 0;
+  let footingLen = 0;
   for (const w of d.walls) {
     if (w.kind !== 'foundation') continue;
     const level = d.levels.find((l) => l.id === w.levelId);
@@ -34,20 +37,28 @@ export function foundationEstimate(d: PlanData): EstimateLine[] {
     const fw = w.footingWidth ?? f.footingWidth;
     const fd = w.footingDepth ?? f.footingDepth;
     const carriesFloor = !!level && w.height >= level.height - 0.01 && d.levels.indexOf(level) < d.levels.length - 1;
-    const sill = f.sillPlate && carriesFloor ? SILL_HEIGHT : 0;
+    const s = wallSill(w, f);
+    const sill = s.on && carriesFloor ? s.total : 0;
     const h = Math.max(0, w.height - sill);
     wallLen += L;
-    footing += L * fw * fd;
+    if (hasFooting(w, f)) {
+      footing += L * fw * fd;
+      footingLen += L;
+      // Two continuous bars in the footing.
+      rebar += 2 * L;
+    }
     wallConcrete += L * w.thickness * h;
-    // Two continuous bars in the footing, horizontal bars every 24", verticals every 48".
-    rebar += 2 * L + Math.max(1, Math.ceil(h / 24)) * L + (L / 48 + 1) * h;
+    // Horizontal bars every 24", verticals every 48".
+    rebar += Math.max(1, Math.ceil(h / 24)) * L + (L / 48 + 1) * h;
     if (sill) {
-      sillLen += L;
+      const size = sillSize(s.width);
+      sills.set(size, (sills.get(size) ?? 0) + L * s.count);
+      sillRun += L;
       // 1/2" anchor bolts at 6' on centre and within 12" of each end.
       bolts += Math.ceil((L - 24) / 72) + 1;
     }
   }
-  if (footing) line(`Concrete, wall footings (${f.footingWidth}" x ${f.footingDepth}")`, 'concrete-footing', cy(footing), 'cy', 165, `${lf(wallLen)} lf of footing`);
+  if (footing) line(`Concrete, wall footings (${f.footingWidth}" x ${f.footingDepth}")`, 'concrete-footing', cy(footing), 'cy', 165, `${lf(footingLen)} lf of footing`);
   if (wallConcrete) line('Concrete, foundation walls', 'concrete-wall', cy(wallConcrete), 'cy', 175, `${lf(wallLen)} lf of wall`);
 
   const floor1 = firstFloor(d);
@@ -65,6 +76,9 @@ export function foundationEstimate(d: PlanData): EstimateLine[] {
       slabArea = area;
       slabPerimeter = loops.reduce((s, p) => s + perimeter(p), 0);
       edgeConcrete = slabPerimeter * f.footingWidth * Math.max(0, f.slabEdgeDepth - f.slabThickness);
+      // The chamfer along the inside of the thickened edge (a triangle in section).
+      const ch = chamferOf(f);
+      if (ch) edgeConcrete += footprintLoops(d, floor1.id, f.footingWidth, rooms).reduce((s, p) => s + perimeter(p), 0) * ((ch.width * ch.height) / 2);
     } else if (level) {
       for (const r of classifyRooms(d, level.id)) {
         const tag = d.roomTags.find((t) => t.id === r.tagId);
@@ -107,9 +121,14 @@ export function foundationEstimate(d: PlanData): EstimateLine[] {
   }
   if (rebar) line('Rebar #4 (1/2")', 'rebar-4', lf(rebar * 1.1), 'lf', 0.85, 'Includes 10% for laps');
   if (bolts) line('Anchor bolt 1/2" x 10" with nut and washer', 'anchor-bolt', bolts, 'ea', 2.75);
-  if (sillLen) {
-    line('Sill plate, treated 2x6', 'sill-pt-2x6', lf(sillLen * 1.05), 'lf', 1.85);
-    line('Sill seal gasket', 'sill-gasket', lf(sillLen), 'lf', 0.3);
-  }
+  for (const [size, len] of sills) line(`Sill plate, treated ${size}`, `sill-pt-${size}`, lf(len * 1.05), 'lf', SILL_COST[size] ?? 1.85);
+  if (sillRun) line('Sill seal gasket', 'sill-gasket', lf(sillRun), 'lf', 0.3);
   return out;
+}
+
+const SILL_COST: Record<string, number> = { '2x4': 1.35, '2x6': 1.85, '2x8': 2.6, '2x10': 3.4, '2x12': 4.3 };
+
+/** Nominal lumber for a sill plate width (5 1/2" = 2x6). */
+export function sillSize(width: number): string {
+  return width <= 3.5 + 0.01 ? '2x4' : width <= 5.5 + 0.01 ? '2x6' : width <= 7.25 + 0.01 ? '2x8' : width <= 9.25 + 0.01 ? '2x10' : '2x12';
 }

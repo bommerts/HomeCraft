@@ -419,6 +419,13 @@ Notes on some of these:
   core/shared.ts (wall types, roof planes, saved cameras, grade).
 - **Room behaviour**: read it with `roomKind(room)` (interior, exterior,
   garage, porch, attic, open-below), never by comparing type ids.
+- **Decks and porches** (features/decks): Deck Railing is the
+  `deck-railing` wall kind (bounds rooms, never exterior); a room it
+  encloses becomes a Deck room. Deck rooms and first-floor Porch rooms get
+  their floor platform (planking and framing, or a porch slab) from the
+  decks feature (`platformsOn(store, levelId)`), cut out of the level's
+  floor as a floor hole; foundations leave them out, the automatic roof
+  covers porches but not decks.
 
 ## Layers (ids)
 

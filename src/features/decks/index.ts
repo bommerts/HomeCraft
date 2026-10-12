@@ -1,6 +1,8 @@
-// Decks, porches and patios (Build > Decks): the 'deck' entity (a polygon on
-// a level), the Deck / Porch / Patio tools, plan symbols, 3D models with
-// framing, railings and steps, walk-through surfaces, properties and the
+// Decks, porches and patios (Build > Railing and Deck): Deck Railing walls
+// and the Deck / Porch rooms they enclose (rooms.ts, railwall.ts), the
+// Polygon Shaped Deck and Porch tools (which make those rooms), the Patio
+// Slab and older polygon decks (the 'deck' entity), plan symbols, 3D models
+// with framing, railings and steps, walk-through surfaces, properties and the
 // materials list.
 
 import type { App } from '../../core/app';
@@ -11,25 +13,32 @@ import {
   registerDrawer,
   registerEntityType,
   registerEstimator,
+  registerFloorHoles,
   registerLayer,
   registerMigration,
   registerNormalizer,
   registerProps,
+  registerRoomType,
   registerSnapPoints,
   registerTool,
   registerToolGroup,
+  roomTypes,
   type Handle,
 } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import './materials';
-import { buildDeck } from './build3d';
+import './railwall';
+import './roomprops';
+import { buildDeck, buildDeckRoom } from './build3d';
 import { drawDecks } from './draw2d';
 import { deckEstimate } from './estimate';
 import { KIND_LABEL, decksOf, normalizeDeck, type Deck, type DeckKind } from './model';
+import { offsetOutline, platformsOn, typeDeckRooms } from './rooms';
 import { deckSections } from './props';
 import { deckTool, snapDeckPoint } from './tool';
 
 export type { Deck, DeckKind } from './model';
+export { platformsOn, railContext, type Platform } from './rooms';
 
 registerLayer({ id: 'decks', name: 'Decks, Porches & Patios', group: 'Architectural', order: 14, has3d: true });
 // Shared with the foundations feature (same definition; either may load first).
@@ -57,6 +66,12 @@ registerMigration((d) => {
       return deck;
     });
 });
+
+// A room enclosed by Deck Railing becomes a Deck room (unless it has a type).
+registerNormalizer((d) => typeDeckRooms(d));
+
+// The Deck room type, for plans and tests without the room-types feature (which replaces it).
+if (!roomTypes.get('deck')) registerRoomType({ id: 'deck', label: 'Deck', order: 72, kind: 'exterior' });
 
 registerNormalizer((d) => {
   if (!d.decks) return;
@@ -213,7 +228,27 @@ registerBuilder3D({
         console.error(`Deck ${deck.id} failed to build`, err);
       }
     }
+    const levels = ctx.plan.levels;
+    levels.forEach((level, i) => {
+      // Posts don't go down through rooms on the floors below (a deck over the house).
+      const below = levels.slice(0, i).filter((l) => l.kind === 'floor');
+      const supported = (q: { x: number; y: number }): boolean => !below.some((l) => ctx.store.roomAt(l.id, q));
+      for (const p of platformsOn(ctx.store, level.id)) {
+        try {
+          buildDeckRoom(ctx, p, supported);
+        } catch (err) {
+          console.error(`Deck room ${p.tagId} failed to build`, err);
+        }
+      }
+    });
   },
+});
+
+// Deck and Porch rooms get a platform instead of the level's floor: cut the floor out
+// (a hair inside the room, so the neighbouring rooms' floors are not touched).
+registerFloorHoles({
+  id: 'deck-rooms',
+  holes: (app, level) => platformsOn(app.store, level.id).map((p) => offsetOutline(p.room.center, p.room.center.map(() => 0.1)).pts),
 });
 
 registerSnapPoints({
@@ -221,4 +256,4 @@ registerSnapPoints({
   points: (app, levelId) => decksOf(app.store.data).filter((x) => x.levelId === levelId).flatMap((x) => x.pts),
 });
 
-registerEstimator({ id: 'decks', estimate: (app) => deckEstimate(app.store.data) });
+registerEstimator({ id: 'decks', estimate: (app) => deckEstimate(app.store.data, app.store.data.levels.flatMap((l) => platformsOn(app.store, l.id))) });

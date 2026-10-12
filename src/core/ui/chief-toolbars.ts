@@ -83,7 +83,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
     children: [
       'wall',
       'interior-wall',
-      miss('wall.foundation', 'Straight Foundation Wall'),
+      'foundation-wall',
       miss('wall.pony', 'Straight Pony Wall'),
       miss('wall.glass', 'Straight Glass Wall'),
       miss('wall.half', 'Straight Half-Wall'),
@@ -102,7 +102,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
   railing: {
     family: 'family.railing',
     label: 'Railing and Deck',
-    children: ['railing', miss('railing.deck', 'Straight Deck Railing'), 'deck', 'porch', 'patio', 'site-fence'],
+    children: ['railing', 'deck-railing', 'deck', 'porch', 'patio', 'site-fence'],
     defaults: 'foundation',
   },
   cabinet: {
@@ -218,6 +218,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
     icon: 'family.plumbing',
   },
   structure: { family: 'family.structure', label: 'Structure', children: ['beam', 'column', 'soffit'], icon: 'family.structure' },
+  slab: { family: 'family.slab', label: 'Slab', children: ['slab', 'slab-hole', 'slab-footing', 'pier-round', 'pad-square'], icon: 'slab' },
   technique: {
     family: 'family.technique',
     label: 'Rendering Technique',
@@ -300,7 +301,7 @@ const TERRAIN_ROW2: RowSpec = [
 
 const EXTENDED_ROW2: RowSpec = [
   ARCH,
-  { id: 'extendedBuild', label: 'Extended', items: [F.plumbing, F.structure] },
+  { id: 'extendedBuild', label: 'Extended', items: [F.plumbing, F.structure, F.slab] },
   ANNOT,
   MATS,
   { id: 'rendering', label: 'Rendering', items: [F.technique] },

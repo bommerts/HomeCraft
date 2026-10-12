@@ -11,15 +11,75 @@ import { gradeOf } from '../../core/shared';
 import { outlinePolygon, wallFrame, wallPieces } from '../walls/pieces';
 import { classifyRooms, footprintLoops, foundationSegments, pierLayout, type SidedRoom } from './generate';
 import { MeshBatch } from './mesh';
-import { BEAM_DEPTH, BEAM_WIDTH, SILL_HEIGHT, firstFloor, foundationLevel, foundationOf } from './model';
+import { BEAM_DEPTH, BEAM_WIDTH, chamferOf, firstFloor, footingOffsetOf, foundationLevel, foundationOf, hasFooting, wallSill, type WallSill } from './model';
 
 export const FOUNDATION_REF: EntityRef = { type: 'foundation', id: 'foundation' };
 
-/** Footing outlines of the foundation walls on a level (mitred like walls, `footingWidth` wide). */
+/**
+ * Footing outlines of the foundation walls on a level that have footings
+ * (mitred like walls, `footingWidth` wide), each moved by its footing offset.
+ */
 export function footingOutlines(store: PlanStore, levelId: string): Map<string, WallOutline> {
   const f = foundationOf(store.data);
-  const walls = store.wallsOn(levelId).filter((w) => w.kind === 'foundation');
-  return computeWallOutlines(walls.map((w) => ({ id: w.id, a: w.a, b: w.b, thickness: w.footingWidth ?? f.footingWidth })));
+  const walls = store.wallsOn(levelId).filter((w) => w.kind === 'foundation' && hasFooting(w, f));
+  const out = computeWallOutlines(walls.map((w) => ({ id: w.id, a: w.a, b: w.b, thickness: w.footingWidth ?? f.footingWidth })));
+  for (const w of walls) {
+    const o = out.get(w.id);
+    const s = footingShift(store, w);
+    if (!o || (!s.x && !s.y)) continue;
+    const mv = (p: Vec2): Vec2 => ({ x: p.x + s.x, y: p.y + s.y });
+    out.set(w.id, { aLeft: mv(o.aLeft), aRight: mv(o.aRight), bLeft: mv(o.bLeft), bRight: mv(o.bRight) });
+  }
+  return out;
+}
+
+/**
+ * How far a foundation wall's footing is moved: its footing offset (Chief:
+ * positive toward the wall's interior surface), from Center Footing on Main
+ * Layer, Align Footing on Outside or the Footing Offset value.
+ */
+export function footingShift(store: PlanStore, w: Wall): Vec2 {
+  const off = footingOffsetOf(w, foundationOf(store.data), store.data.wallTypes);
+  if (Math.abs(off) < 1e-9) return { x: 0, y: 0 };
+  const { n } = wallFrame(w);
+  // Toward the inside: away from the face that is outside the level's rooms (left when neither is).
+  const inside = -(outsideSide(store, w) || 1);
+  return { x: n.x * off * inside, y: n.y * off * inside };
+}
+
+/** The footing's plan polygon (the wall's ends moved with the footing). */
+export function footingPolygon(store: PlanStore, w: Wall, fo: WallOutline): Vec2[] {
+  const s = footingShift(store, w);
+  return outlinePolygon({ ...w, a: { x: w.a.x + s.x, y: w.a.y + s.y }, b: { x: w.b.x + s.x, y: w.b.y + s.y } }, fo);
+}
+
+/**
+ * The band of a wall's plan polygon that carries its sill plates: `width`
+ * wide, flush with the outside face (centred when neither face is outside).
+ */
+export function sillBand(poly: Vec2[], w: Wall, side: number, width: number): Vec2[] {
+  const h = w.thickness / 2;
+  if (width >= w.thickness - 1e-6) return poly;
+  const lo = side > 0 ? h - width : side < 0 ? -h : -width / 2;
+  const hi = lo + width;
+  const { n } = wallFrame(w);
+  const t = (p: Vec2): number => (p.x - w.a.x) * n.x + (p.y - w.a.y) * n.y;
+  const clip = (pts: Vec2[], keep: (p: Vec2) => number): Vec2[] => {
+    const out: Vec2[] = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const q = pts[(i + 1) % pts.length];
+      const fp = keep(p);
+      const fq = keep(q);
+      if (fp >= 0) out.push(p);
+      if ((fp >= 0) !== (fq >= 0)) {
+        const k = fp / (fp - fq);
+        out.push({ x: p.x + (q.x - p.x) * k, y: p.y + (q.y - p.y) * k });
+      }
+    }
+    return out;
+  };
+  return clip(clip(poly, (p) => t(p) - lo), (p) => hi - t(p));
 }
 
 /** Which face of a wall is outside the level's rooms: 1 = left, -1 = right, 0 = both/neither. */
@@ -34,13 +94,15 @@ export function outsideSide(store: PlanStore, w: Wall): number {
   return l === r ? 0 : l ? -1 : 1;
 }
 
-/** Top of the sill plate / concrete of a foundation wall. */
-function wallTops(ctx: Build3DContext, w: Wall, level: Level): { top: number; concrete: number; sill: number } {
+/** Top of the sill plates / concrete of a foundation wall. */
+function wallTops(ctx: Build3DContext, w: Wall, level: Level): { top: number; concrete: number; sill: WallSill } {
   const f = foundationOf(ctx.plan);
   const top = level.elevation + w.height;
-  // The sill plate only sits on walls that carry the floor above.
-  const sill = f.sillPlate && w.height >= level.height - 0.01 && !!ctx.store.levelAbove(level.id) ? SILL_HEIGHT : 0;
-  return { top, concrete: top - sill, sill };
+  // Sill plates only sit on walls that carry the floor above.
+  const s = wallSill(w, f);
+  const carries = w.height >= level.height - 0.01 && !!ctx.store.levelAbove(level.id);
+  const sill = carries ? s : { ...s, on: false, total: 0 };
+  return { top, concrete: top - sill.total, sill };
 }
 
 /** Build one foundation wall (registered as the 'foundation' wall kind's build3d). */
@@ -83,9 +145,17 @@ export function buildFoundationWall(ctx: Build3DContext, w: Wall, outline: WallO
   const block = (s0: number, s1: number, ya: number, yb: number): void => {
     if (yb - ya > 0.01 && s1 - s0 > 0.01) ctx.addBlocker({ a: at(s0), b: at(s1), thickness: w.thickness, y0: ya, y1: yb });
   };
+  const outSide = sill.on ? outsideSide(store, w) : 0;
+  const sillOn = (poly: Vec2[]): void => {
+    if (!sill.on) return;
+    const band = sillBand(poly, w, outSide, sill.width);
+    if (band.length < 3) return;
+    // Stacked plates, a hairline apart so each board reads.
+    for (let k = 0; k < sill.count; k++) sillBatch.prism(band, concrete + k * sill.height, concrete + (k + 1) * sill.height - (k + 1 < sill.count ? 0.02 : 0));
+  };
   for (const p of pieces) {
     add(p.poly, y0, concrete);
-    if (sill) sillBatch.prism(p.poly, concrete, top);
+    sillOn(p.poly);
     block(p.s0, p.s1, y0, top);
   }
   for (const g of gaps) {
@@ -95,7 +165,7 @@ export function buildFoundationWall(ctx: Build3DContext, w: Wall, outline: WallO
     add(g.rect, y0, sillY);
     if (headY < concrete) {
       add(g.rect, headY, concrete);
-      if (sill) sillBatch.prism(g.rect, concrete, top);
+      sillOn(g.rect);
     }
     if (o.kind === 'window') block(g.s0, g.s1, y0, top);
     else {
@@ -112,9 +182,9 @@ export function buildFoundationWall(ctx: Build3DContext, w: Wall, outline: WallO
   if (!footings) ctx.shared.set(key, (footings = footingOutlines(store, level.id)));
   const fo = footings.get(w.id);
   const depth = w.footingDepth ?? f.footingDepth;
-  if (fo && depth > 0) {
+  if (fo && hasFooting(w, f)) {
     const fb = new MeshBatch();
-    fb.prism(outlinePolygon(w, fo), y0 - depth, y0 - 0.05);
+    fb.prism(footingPolygon(store, w, fo), y0 - depth, y0 - 0.05);
     const mesh = fb.mesh(ctx.mat(`${w.id}:footing`, 'concrete'));
     if (mesh) ctx.add(mesh, { layer: 'footings', ref: { type: 'wall', id: w.id }, levelId: level.id, surface: `${w.id}:footing` });
   }
@@ -208,7 +278,24 @@ export function buildFoundation(ctx: Build3DContext): void {
       const ring = inner.filter((h) => pointInPolygon(h[0], loop) && Math.abs(polygonArea(h)) < Math.abs(polygonArea(loop)));
       if (f.slabEdgeDepth > f.slabThickness) {
         ctx.prism(loop, E1 - f.slabEdgeDepth, E1 - f.slabThickness, ctx.mat('foundation:footing', 'concrete'), { layer: 'footings', ref: FOUNDATION_REF, levelId: floor1.id, surface: 'foundation:footing' }, ring);
+        // Chamfer where the thickened edge meets the underside of the slab.
+        const ch = chamferOf(f);
+        if (ch) {
+          const cb = new MeshBatch();
+          for (const h of ring) cb.chamfer(h, ch.width, ch.height, E1 - f.slabThickness);
+          const mesh = cb.mesh(ctx.mat('foundation:footing', 'concrete'));
+          if (mesh) ctx.add(mesh, { layer: 'footings', ref: FOUNDATION_REF, levelId: floor1.id, surface: 'foundation:footing' });
+        }
       }
+    }
+    // Thickened footings under interior bearing walls.
+    if (f.slabEdgeDepth > f.slabThickness) {
+      const fb = new MeshBatch();
+      for (const s of foundationSegments(d, floor1.id, f.footingWidth, { rooms })) {
+        if (!s.exterior && !s.garage) fb.bar(s.a, s.b, f.footingWidth, E1 - f.slabEdgeDepth, E1 - f.slabThickness);
+      }
+      const mesh = fb.mesh(ctx.mat('foundation:footing', 'concrete'));
+      if (mesh) ctx.add(mesh, { layer: 'footings', ref: FOUNDATION_REF, levelId: floor1.id, surface: 'foundation:footing' });
     }
     return;
   }

@@ -14,6 +14,7 @@ import {
   registerRoomType,
   roomKind,
   roomTypes,
+  wallKindOf,
   type RoomType,
 } from '../../core/registry';
 import { formatArea, formatLength } from '../../core/units';
@@ -63,9 +64,17 @@ function perimeter(poly: Vec2[]): number {
   return s;
 }
 
-/** Ceiling height of a room: the lowest wall around it. */
+/**
+ * Ceiling height of a room: the lowest wall around it. Railings and room
+ * dividers (kinds that host no openings and are never exterior) don't
+ * count: a porch or loft bounded by railings keeps the floor's height.
+ */
 export function roomCeilingHeight(app: App, room: Room): number {
-  const hs = room.wallIds.map((id) => app.store.wall(id)?.height).filter((h): h is number => typeof h === 'number');
+  const hs = room.wallIds
+    .map((id) => app.store.wall(id))
+    .filter((w) => !!w && !(wallKindOf(w).hostsOpenings === false && wallKindOf(w).exterior === false))
+    .map((w) => w!.height)
+    .filter((h): h is number => typeof h === 'number');
   return hs.length ? Math.min(...hs) : app.store.level(room.levelId)?.height ?? 96;
 }
 
