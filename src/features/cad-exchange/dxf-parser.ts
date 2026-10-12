@@ -9,7 +9,7 @@
 // stripped), ATTRIB, SOLID, TRACE, 3DFACE, HATCH (solid fills and line
 // patterns, polyline and edge boundaries), POINT, LEADER, INSERT, DIMENSION.
 
-import { ACI_TABLE, rgbToHex } from './color';
+import { ACI_TABLE, FOREGROUND, rgbToHex } from './color';
 
 export interface P {
   x: number;
@@ -20,7 +20,10 @@ export interface DxfLayer {
   name: string;
   /** ACI index (1..255) or 0 when a true colour is used. */
   aci: number;
-  /** Hex colour (#rrggbb) as defined (white stays white). */
+  /**
+   * Hex colour (#rrggbb): ACI 7 (white on a dark CAD screen, black on paper)
+   * is FOREGROUND; true white (ACI 255 or RGB) stays white.
+   */
   color: string;
   /** Layer on (a negative colour number means off). */
   on: boolean;
@@ -40,10 +43,17 @@ interface ShapeStyle {
   lw?: number;
 }
 
+/**
+ * Elevations (drawing units) of a model-space line, polyline or point, kept
+ * for converting survey layers to terrain data: one value for the whole
+ * shape, or one per point. Absent when every elevation is 0.
+ */
+export type Elevations = number[];
+
 export type DxfShape = ShapeStyle &
   (
-    | { kind: 'line'; a: P; b: P }
-    | { kind: 'polyline'; pts: P[]; bulges?: number[]; closed: boolean; fill?: boolean; hatch?: { angle: number; spacing: number } }
+    | { kind: 'line'; a: P; b: P; z?: Elevations }
+    | { kind: 'polyline'; pts: P[]; bulges?: number[]; closed: boolean; fill?: boolean; hatch?: { angle: number; spacing: number }; z?: Elevations }
     | { kind: 'circle'; c: P; r: number; fill?: boolean }
     | { kind: 'arc'; c: P; r: number; /** degrees, counter-clockwise */ start: number; end: number }
     | {
@@ -57,7 +67,7 @@ export type DxfShape = ShapeStyle &
         halign: 'left' | 'center' | 'right';
         valign: 'baseline' | 'bottom' | 'middle' | 'top';
       }
-    | { kind: 'point'; at: P }
+    | { kind: 'point'; at: P; z?: Elevations }
   );
 
 export interface DxfDocument {
@@ -648,6 +658,15 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
     }
   };
 
+  /** Attach elevations to the shape just emitted (model space only, as Chief ignores them in blocks). */
+  const elevate = (from: number, ctx: Ctx, z: number[] | null): void => {
+    if (ctx.depth !== 0 || !z || !z.some((v) => v !== 0 && Number.isFinite(v)) || out.length !== from + 1) return;
+    const s = out[from];
+    if (s.kind === 'line' || s.kind === 'polyline' || s.kind === 'point') s.z = z;
+  };
+  /** True when an entity's extrusion is +Z (its elevation is a height). */
+  const upright = (r: Rec): boolean => r.num(230, 1) > 0 && Math.abs(r.num(210, 0)) < 1e-9 && Math.abs(r.num(220, 0)) < 1e-9;
+
   const expandOne = (ent: RawEnt, ctx: Ctx): void => {
     const r = new Rec(ent.pairs);
     if (ctx.depth === 0 && r.num(67) === 1) {
@@ -657,12 +676,15 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
     if (r.num(60) === 1) return; // invisible
     const st = styleOf(r, ctx);
     const m = ctx.m;
+    const first = out.length;
     switch (ent.type) {
       case 'LINE':
         emit({ ...st, kind: 'line', a: ap(m, { x: r.num(10), y: r.num(20) }), b: ap(m, { x: r.num(11), y: r.num(21) }) });
+        elevate(first, ctx, [r.num(30), r.num(31)]);
         return;
       case 'POINT':
         emit({ ...st, kind: 'point', at: ap(m, r.pt(10)) });
+        elevate(first, ctx, [r.num(30)]);
         return;
       case 'CIRCLE':
         circleOut(st, r.pt(10), r.num(40), mul(m, r.ext()));
@@ -681,6 +703,7 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
           else if (c === 42 && pts.length) bulges[bulges.length - 1] = Number(v) || 0;
         }
         polyOut(st, dedupe(pts, bulges), bulges, (r.num(70) & 1) === 1, mul(m, r.ext()));
+        if (upright(r)) elevate(first, ctx, [r.num(38)]);
         return;
       }
       case 'POLYLINE': {
@@ -692,13 +715,21 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
         const is3d = (flags & 8) !== 0;
         const pts: P[] = [];
         const bulges: number[] = [];
+        const zs: number[] = [];
         for (const vp of ent.children ?? []) {
           const vr = new Rec(vp);
           if (vr.num(70) & 16) continue; // spline frame control point
           pts.push(vr.pt(10));
           bulges.push(is3d ? 0 : vr.num(42));
+          zs.push(vr.num(30));
+        }
+        if (is3d) {
+          // Keep the elevations of the points dedupe() keeps.
+          for (let k = pts.length - 1; k > 0; k--) if (samePt(pts[k], pts[k - 1])) zs.splice(k, 1);
         }
         polyOut(st, dedupe(pts, bulges), bulges, (flags & 1) === 1, is3d ? m : mul(m, r.ext()));
+        if (is3d) elevate(first, ctx, zs);
+        else if (upright(r)) elevate(first, ctx, [r.num(30)]);
         return;
       }
       case 'ELLIPSE': {
@@ -1027,7 +1058,8 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
 const ACI_HEX: string[] = ACI_TABLE.map((c) => rgbToHex(c[0], c[1], c[2]));
 
 function aciHex(aci: number): string {
-  return ACI_HEX[aci] ?? '#ffffff';
+  if (aci === 7) return FOREGROUND;
+  return ACI_HEX[aci] ?? FOREGROUND;
 }
 
 function hexOf(n: number): string {

@@ -8,8 +8,19 @@
 // scaling, hiding layers, copying and deleting are ordinary undoable edits.
 
 import type { Vec2 } from '../../core/geometry';
+import { FOREGROUND } from './color';
 import { arcExtremes, bulgeToArc, type DxfDocument, type DxfShape } from './dxf-parser';
 import { inchesPer, type CadUnit } from './units';
+
+/** The plan layer imported drawings are on unless their layers are mapped (Layer Display Options: "Imported CAD"). */
+export const CAD_LAYER = 'cad-import';
+
+/** Plan layers created for a drawing's layers ("Layers with the same names" mapping) are 'cad:<DXF layer name>'. */
+export const CAD_LAYER_PREFIX = 'cad:';
+
+export function cadLayerId(dxfLayer: string): string {
+  return `${CAD_LAYER_PREFIX}${dxfLayer}`;
+}
 
 /** Dash styles of imported linetypes. */
 export type DashStyle = 'dashed' | 'hidden' | 'center' | 'dot';
@@ -41,7 +52,15 @@ export type CadShape = ShapeBase &
     | { t: 'pt'; x: number; y: number }
   );
 
+/**
+ * Version of the stored colours: 2 = ACI 7 stored as FOREGROUND and white as
+ * true white. Older data stored ACI 7 as #ffffff (see migrateCadColors).
+ */
+export const CAD_DATA_VERSION = 2;
+
 export interface CadData {
+  /** Colour convention (CAD_DATA_VERSION); absent in plans saved before it. */
+  v?: number;
   id: string;
   /** File name it came from. */
   name: string;
@@ -71,6 +90,16 @@ export interface CadImport {
   hidden?: string[];
   /** Draw everything in one dark colour instead of the drawing's colours. */
   mono?: boolean;
+  /**
+   * Layer Mapping (Chief's Import Drawing Assistant): DXF layer name -> plan
+   * layer id. Layers not listed are on the Imported CAD layer.
+   */
+  layerMap?: Record<string, string>;
+}
+
+/** The plan layer a drawing's DXF layer is drawn on. */
+export function planLayerOf(imp: Pick<CadImport, 'layerMap'>, dxfLayer: string): string {
+  return imp.layerMap?.[dxfLayer] ?? CAD_LAYER;
 }
 
 declare module '../../core/model' {
@@ -101,6 +130,12 @@ export interface ConvertOptions {
   text?: boolean;
   fills?: boolean;
   points?: boolean;
+  /** Join lines that share end points into polylines (Chief's Polylines option). Default true. */
+  join?: boolean;
+  /** Shapes to leave out (e.g. converted to terrain data). */
+  skip?: Set<DxfShape>;
+  /** Extents that place the drawing (drawing units), when they should cover more than the shapes kept. */
+  extents?: { minX: number; minY: number; maxX: number; maxY: number } | null;
 }
 
 const r3 = (n: number): number => Math.round(n * 1000) / 1000;
@@ -149,8 +184,9 @@ export function shapeExtents(shapes: DxfShape[]): { minX: number; minY: number; 
  * drawing's own coordinates, as plan inches (for "keep coordinates").
  */
 export function toCadData(doc: DxfDocument, id: string, name: string, opts: ConvertOptions): { data: CadData; origin: Vec2 } {
-  const shapes = includedShapes(doc, opts);
-  const ext = shapeExtents(shapes) ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+  const all = includedShapes(doc, opts);
+  const shapes = opts.skip?.size ? all.filter((s) => !opts.skip!.has(s)) : all;
+  const ext = opts.extents ?? shapeExtents(shapes) ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   const u = inchesPer(opts.units);
   const X = (x: number): number => r3((x - ext.minX) * u);
   const Y = (y: number): number => r3((ext.maxY - y) * u);
@@ -161,7 +197,7 @@ export function toCadData(doc: DxfDocument, id: string, name: string, opts: Conv
     let i = usedLayers.get(nm);
     if (i === undefined) {
       const src = doc.layers.find((l) => l.name === nm);
-      const layer: CadLayer = { name: nm, color: src?.color ?? '#ffffff' };
+      const layer: CadLayer = { name: nm, color: src?.color ?? FOREGROUND };
       const dash = dashStyleOf(src?.ltype, doc.ltypes[(src?.ltype ?? '').toUpperCase()]);
       if (dash) layer.dash = dash;
       if (src?.lw !== undefined) layer.lw = src.lw;
@@ -248,9 +284,31 @@ export function toCadData(doc: DxfDocument, id: string, name: string, opts: Conv
     }
   }
   return {
-    data: { id, name, units: opts.units, layers, shapes: chainLines(out), count: shapes.length, w: r3((ext.maxX - ext.minX) * u), h: r3((ext.maxY - ext.minY) * u) },
+    data: {
+      v: CAD_DATA_VERSION,
+      id,
+      name,
+      units: opts.units,
+      layers,
+      shapes: opts.join === false ? out : chainLines(out),
+      count: shapes.length,
+      w: r3((ext.maxX - ext.minX) * u),
+      h: r3((ext.maxY - ext.minY) * u),
+    },
     origin: { x: ext.minX * u, y: -ext.maxY * u },
   };
+}
+
+/**
+ * Bring linework saved before CAD_DATA_VERSION 2 up to date: it stored ACI 7
+ * (black on paper) as white, which now means a white masking fill.
+ */
+export function migrateCadColors(data: CadData): void {
+  if ((data.v ?? 1) >= CAD_DATA_VERSION) return;
+  const fix = (c: string | undefined): string | undefined => (c && c.toLowerCase() === '#ffffff' ? FOREGROUND : c);
+  for (const l of data.layers ?? []) l.color = fix(l.color) ?? FOREGROUND;
+  for (const s of data.shapes ?? []) if (s.c) s.c = fix(s.c);
+  data.v = CAD_DATA_VERSION;
 }
 
 /**
@@ -391,14 +449,19 @@ export function segmentsOf(imp: CadImport, data: CadData, layers?: Set<string>):
   return out;
 }
 
-/** Snap points of a placed drawing: polyline vertices, circle and arc centres, arc ends, points. */
-export function snapPointsOf(imp: CadImport, data: CadData, limit = 20000): Vec2[] {
+/**
+ * Snap points of a placed drawing: polyline vertices, circle and arc
+ * centres, arc ends, points (`visible` filters by DXF layer, e.g. for plan
+ * layers that are off).
+ */
+export function snapPointsOf(imp: CadImport, data: CadData, limit = 20000, visible?: (dxfLayer: string) => boolean): Vec2[] {
   const T = placement(imp);
   const hidden = new Set(imp.hidden ?? []);
+  const shown = data.layers.map((l) => !hidden.has(l.name) && (!visible || visible(l.name)));
   const out: Vec2[] = [];
   for (const s of data.shapes) {
     if (out.length >= limit) break;
-    if (hidden.has(data.layers[s.l]?.name ?? '')) continue;
+    if (!shown[s.l]) continue;
     if (s.t === 'pl') {
       if (s.h || s.fill) continue;
       for (let i = 0; i + 1 < s.p.length; i += 2) out.push(T(s.p[i], s.p[i + 1]));

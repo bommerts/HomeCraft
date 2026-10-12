@@ -9,7 +9,7 @@ export interface Rgba {
   a: number;
 }
 
-/** HSV (h in degrees, s/v 0..1) to 0..255 RGB. */
+/** HSV (h in degrees, s 0..1, v 0..255) to 0..255 RGB, truncated like AutoCAD's table. */
 function hsv(h: number, s: number, v: number): [number, number, number] {
   const c = v * s;
   const hp = (((h % 360) + 360) % 360) / 60;
@@ -22,13 +22,15 @@ function hsv(h: number, s: number, v: number): [number, number, number] {
   else if (hp < 5) rgb = [x, 0, c];
   else rgb = [c, 0, x];
   const m = v - c;
-  return rgb.map((n) => Math.round((n + m) * 255)) as [number, number, number];
+  return rgb.map((n) => Math.floor(n + m + 1e-6)) as [number, number, number];
 }
 
 /**
- * The 256-entry ACI table (index 0 = ByBlock and 256 = ByLayer are not
- * colours). Indices 10–249 cycle through 24 hues in 15° steps, each with five
- * brightness levels in a saturated and a pastel variant, as AutoCAD does.
+ * AutoCAD's 256-entry ACI table (index 0 = ByBlock and 256 = ByLayer are
+ * not colours): 1–7 the primaries and white, 8 and 9 dark and light grey;
+ * 10–249 cycle through 24 hues in 15° steps, each at brightness 255, 204,
+ * 153, 127 and 76, full and half saturated (ACI 10 = 255,0,0, 11 =
+ * 255,127,127, 12 = 204,0,0...); 250–255 six greys up to white.
  */
 export const ACI_TABLE: [number, number, number][] = (() => {
   const t: [number, number, number][] = new Array(256);
@@ -40,16 +42,15 @@ export const ACI_TABLE: [number, number, number][] = (() => {
   t[5] = [0, 0, 255];
   t[6] = [255, 0, 255];
   t[7] = [255, 255, 255];
-  t[8] = [65, 65, 65];
-  t[9] = [128, 128, 128];
-  const levels = [255, 189, 129, 104, 79];
+  t[8] = [128, 128, 128];
+  t[9] = [192, 192, 192];
+  const levels = [255, 204, 153, 127, 76];
   for (let i = 10; i <= 249; i++) {
     const hue = Math.floor((i - 10) / 10) * 15;
     const k = (i - 10) % 10;
-    const v = levels[k >> 1] / 255;
-    t[i] = hsv(hue, k % 2 === 1 ? 1 / 3 : 1, v);
+    t[i] = hsv(hue, k % 2 === 1 ? 0.5 : 1, levels[k >> 1]);
   }
-  const grays = [51, 80, 105, 130, 190, 255];
+  const grays = [51, 91, 132, 173, 214, 255];
   for (let i = 0; i < 6; i++) t[250 + i] = [grays[i], grays[i], grays[i]];
   return t;
 })();
@@ -60,10 +61,18 @@ export function rgbToHex(r: number, g: number, b: number): string {
   return `#${hex2(r)}${hex2(g)}${hex2(b)}`;
 }
 
+/**
+ * The colour of ACI 7 (and ByBlock/ByLayer fallbacks) on a light plan:
+ * AutoCAD draws ACI 7 white on a dark screen and black on paper, lines and
+ * solid fills alike. True white (ACI 255, or true colour 255,255,255) stays
+ * white, which is how CAD drawings mask what lies below a fill.
+ */
+export const FOREGROUND = '#1f1f1f';
+
 /** Hex colour of an ACI index (7 = white/black is returned as near-black for paper). */
 export function aciToHex(aci: number, paper = true): string {
   const i = Math.abs(Math.round(aci));
-  if (i === 7 || i === 0 || i >= 256) return paper ? '#1f1f1f' : '#ffffff';
+  if (i === 7 || i === 0 || i >= 256) return paper ? FOREGROUND : '#ffffff';
   const c = ACI_TABLE[i] ?? ACI_TABLE[7];
   return rgbToHex(c[0], c[1], c[2]);
 }
@@ -77,12 +86,16 @@ export function trueColorToHex(n: number): string {
  * Nearest ACI colour (1..255). Following Chief Architect, black, white and
  * very dark neutral colours map to ACI 7, which AutoCAD shows black on paper
  * and white on a dark screen.
+ *
+ * Fills (`fill`) are different: a white fill is there to mask what lies below
+ * it, and an ACI 7 solid hatch prints as a black block, so white fills map to
+ * ACI 255 (pure white in every AutoCAD colour table).
  */
-export function nearestAci(r: number, g: number, b: number): number {
+export function nearestAci(r: number, g: number, b: number, fill = false): number {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   if (max <= 72 && max - min <= 24) return 7;
-  if (min >= 245) return 7;
+  if (min >= 245) return fill ? 255 : 7;
   let best = 7;
   let bestD = Infinity;
   for (let i = 1; i < 256; i++) {
@@ -168,8 +181,27 @@ export function luminance(r: number, g: number, b: number): number {
 }
 
 /**
+ * The colour of an imported fill (solid hatch, SOLID, filled circle) on the
+ * plan: exactly as defined. Unlike lines, fills are never darkened: a white
+ * or light grey fill masks or tones the area below it.
+ */
+export function fillColor(hex: string): string {
+  const c = parseCssColor(hex);
+  return c ? rgbToHex(c.r, c.g, c.b) : FOREGROUND;
+}
+
+/** A fill in monochrome: the grey of the same lightness (white stays white). */
+export function monoFill(hex: string): string {
+  const c = parseCssColor(hex);
+  if (!c) return FOREGROUND;
+  const y = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+  return rgbToHex(y, y, y);
+}
+
+/**
  * A colour readable on the light plan background: very light colours
  * (yellow, cyan, white lines from a dark-screen CAD drawing) are darkened.
+ * For lines and text only; see fillColor for fills.
  */
 export function paperSafe(hex: string): string {
   const c = parseCssColor(hex);

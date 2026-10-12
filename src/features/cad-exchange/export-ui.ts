@@ -1,14 +1,13 @@
 // The export dialogs: DXF/DWG (File > Export > DXF/DWG), 3D model, plan
 // image and 3D image.
 
-import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { Prim } from '../../core/drawing';
 import { layers as layerRegistry } from '../../core/registry';
 import { formatLength, isMetric } from '../../core/units';
-import { DxfWriter } from './dxf-writer';
+import { DXF_VERSIONS, DxfWriter, type DxfVersion } from './dxf-writer';
 import { DWG_VERSIONS, dwgAvailable, dxfToDwg, showDwgHelp } from './dwg';
-import { DEFAULT_EXPORT_3D, export3D, FORMATS_3D, OBJ_UNITS, type Export3DOptions, type Format3D, type ObjUnit } from './export3d';
+import { DEFAULT_EXPORT_3D, export3D, exportSize, FORMATS_3D, OBJ_UNITS, type Export3DOptions, type Format3D, type ObjUnit } from './export3d';
 import { busy, formDialog, note, planBaseName, sections } from './form';
 import { IMAGE_FORMATS, planImageLayout, render3DImage, renderPlanImage, view3dSize, type ImageFormat } from './image-export';
 import { CAD_UNITS, type CadUnit } from './units';
@@ -39,7 +38,10 @@ const dxfState = {
   fills: true,
   patterns: true,
   format: 'dxf' as 'dxf' | 'dwg',
+  dxfVersion: 'AC1015' as DxfVersion,
   dwgVersion: 'ACAD2018',
+  /** Chief's "Export AutoCAD Index Colors" (else RGB true colours). */
+  aci: true,
 };
 
 /** DXF layer name for a display-list primitive. */
@@ -48,8 +50,11 @@ function layerName(p: Prim): string {
 }
 
 /** Write the plan as DXF text. */
-export function planToDxf(app: App, opts: { floors: 'current' | 'all'; layerSetId?: string; units: CadUnit; zoom: number; fills: boolean; patterns: boolean }): { text: string; count: number } {
-  const w = new DxfWriter({ units: opts.units, zoom: opts.zoom, fills: opts.fills, patterns: opts.patterns });
+export function planToDxf(
+  app: App,
+  opts: { floors: 'current' | 'all'; layerSetId?: string; units: CadUnit; zoom: number; fills: boolean; patterns: boolean; version?: DxfVersion; trueColor?: boolean },
+): { text: string; count: number } {
+  const w = new DxfWriter({ units: opts.units, zoom: opts.zoom, fills: opts.fills, patterns: opts.patterns, version: opts.version, trueColor: opts.trueColor });
   const levels = opts.floors === 'all' ? app.store.data.levels : [app.level()];
   for (const lv of levels) {
     const prims = app.editor.buildDisplayList(lv.id, { print: true, layerSetId: opts.layerSetId, zoom: opts.zoom });
@@ -58,14 +63,19 @@ export function planToDxf(app: App, opts: { floors: 'current' | 'all'; layerSetI
   return { text: w.toString(), count: w.count };
 }
 
-export async function exportDxfDialog(app: App): Promise<void> {
+/**
+ * File > Export > Export Drawing: `floors` presets the Floors choice
+ * (Current View… exports the current floor, All Floors… every floor).
+ */
+export async function exportDxfDialog(app: App, floors?: 'current' | 'all'): Promise<void> {
   const st = dxfState;
+  if (floors) st.floors = floors;
   st.units ??= isMetric() ? 'mm' : 'in';
   const plan = app.store.data;
   let layerSet = plan.activeLayerSet;
   const desktopDwg = await dwgAvailable(app);
   const r = await formDialog(app, {
-    title: 'Export DXF/DWG',
+    title: st.floors === 'all' ? 'Export Drawing – All Floors' : 'Export Drawing – Current View',
     width: '470px',
     build(host, refresh) {
       sections(host, [
@@ -80,7 +90,10 @@ export async function exportDxfDialog(app: App): Promise<void> {
                 { value: 'current', label: `Current floor (${app.level().name})` },
                 { value: 'all', label: 'All floors (layers named per floor)' },
               ],
-              set: (v) => (st.floors = v as 'current' | 'all'),
+              set: (v) => {
+                st.floors = v as 'current' | 'all';
+                refresh();
+              },
             },
             {
               kind: 'select',
@@ -103,8 +116,17 @@ export async function exportDxfDialog(app: App): Promise<void> {
               options: DRAWING_SCALES.map((s) => ({ value: s.id, label: s.label })),
               set: (v) => (st.scale = v),
             },
-            { kind: 'checkbox', label: 'Export filled areas (walls as solid hatches)', value: st.fills, set: (v) => (st.fills = v) },
-            { kind: 'checkbox', label: 'Export hatch patterns', value: st.patterns, set: (v) => (st.patterns = v) },
+            { kind: 'checkbox', label: 'Export Filled Areas (solid hatches)', value: st.fills, set: (v) => (st.fills = v) },
+            { kind: 'checkbox', label: 'Export Pattern Lines', value: st.patterns, set: (v) => (st.patterns = v) },
+            {
+              kind: 'checkbox',
+              label: 'Export AutoCAD Index Colors',
+              value: st.aci,
+              set: (v) => {
+                st.aci = v;
+                refresh();
+              },
+            },
           ],
         },
         {
@@ -115,7 +137,7 @@ export async function exportDxfDialog(app: App): Promise<void> {
               label: 'Format',
               value: st.format,
               options: [
-                { value: 'dxf', label: 'DXF (AutoCAD 2000, ASCII)' },
+                { value: 'dxf', label: 'DXF (ASCII)' },
                 { value: 'dwg', label: desktopDwg ? 'DWG (via ODA File Converter)' : 'DWG (needs the ODA File Converter)' },
               ],
               set: (v) => {
@@ -123,21 +145,26 @@ export async function exportDxfDialog(app: App): Promise<void> {
                 refresh();
               },
             },
-            ...(st.format === 'dwg'
-              ? [
-                  {
-                    kind: 'select' as const,
-                    label: 'DWG version',
-                    value: st.dwgVersion,
-                    options: DWG_VERSIONS.map((v) => ({ value: v.id, label: v.label })),
-                    set: (v: string) => (st.dwgVersion = v),
-                  },
-                ]
-              : []),
+            st.format === 'dwg'
+              ? {
+                  kind: 'select' as const,
+                  label: 'AutoCAD version',
+                  value: st.dwgVersion,
+                  options: DWG_VERSIONS.map((v) => ({ value: v.id, label: v.label })),
+                  set: (v: string) => (st.dwgVersion = v),
+                }
+              : {
+                  kind: 'select' as const,
+                  label: 'AutoCAD version',
+                  value: st.aci ? st.dxfVersion : 'AC1018',
+                  options: DXF_VERSIONS.filter((v) => st.aci || v.id === 'AC1018').map((v) => ({ value: v.id, label: v.label })),
+                  set: (v: string) => (st.dxfVersion = v as DxfVersion),
+                },
           ],
         },
       ]);
       host.append(note('Text and symbols sized on screen are written at the chosen drawing scale; walls, rooms and objects are always full size. Plan y runs up in the file, as in AutoCAD.'));
+      if (!st.aci) host.append(note('Colours are written as RGB true colours (AutoCAD 2004 or later); black and white lines stay AutoCAD colour 7.'));
       if (st.format === 'dwg' && !desktopDwg) host.append(note('DWG export needs the desktop app with the free ODA File Converter installed. DXF opens in AutoCAD and every other CAD program.', 'warn'));
     },
     buttons: [
@@ -151,7 +178,17 @@ export async function exportDxfDialog(app: App): Promise<void> {
     return;
   }
   const zoom = DRAWING_SCALES.find((s) => s.id === st.scale)?.zoom ?? 2;
-  const { text, count } = planToDxf(app, { floors: st.floors, layerSetId: layerSet, units: st.units!, zoom, fills: st.fills, patterns: st.patterns });
+  const { text, count } = planToDxf(app, {
+    floors: st.floors,
+    layerSetId: layerSet,
+    units: st.units!,
+    zoom,
+    fills: st.fills,
+    patterns: st.patterns,
+    // DWG goes through an AutoCAD 2004 DXF; the converter writes the chosen version.
+    version: st.format === 'dwg' ? 'AC1018' : st.dxfVersion,
+    trueColor: !st.aci,
+  });
   if (!count) {
     app.ui.toast('Nothing to export: the floor is empty in this layer set.', 'error');
     return;
@@ -179,20 +216,27 @@ const opts3d: Export3DOptions = { ...DEFAULT_EXPORT_3D };
 const FORMAT_NOTES: Record<Format3D, string> = {
   glb: 'Metres, Y up, with textures. Opens in Blender, three.js, Windows 3D Viewer, Unreal and Unity.',
   gltf: 'Metres, Y up, a single JSON file with embedded textures.',
-  dae: 'Inches, with material colours. SketchUp imports it natively (File › Import › COLLADA).',
-  obj: 'Material colours in an MTL file. Widely supported; choose the units your program expects.',
+  dae: 'Inches, with materials and textures. SketchUp imports it natively (File › Import › COLLADA); unzip the archive first.',
+  obj: 'Materials in an MTL file, textures in the archive. Widely supported; choose the units your program expects.',
+  '3ds': '3D Studio mesh, Z up, with material colours. Opens in 3ds Max, Blender, Revit and older programs.',
+  dxf: 'Every triangle as a 3DFACE, Z up, one layer per floor and layer, coloured by material. Opens in AutoCAD and other CAD programs.',
   stl: 'Binary STL in millimetres, Z up, sitting on the print bed. Geometry only (no colours).',
   usdz: 'Metres, for AR Quick Look on iPhone and iPad (open the file from Files or Messages).',
 };
 
+/** 3D DXF can be saved as DWG through the ODA File Converter (Chief: 3D DWG/DXF). */
+const dxf3dFile = { as: 'dxf' as 'dxf' | 'dwg', version: 'ACAD2018' };
+
 export async function export3DDialog(app: App): Promise<void> {
   const o = opts3d;
   app.view3d.ensureBuilt();
-  const size = app.view3d.bounds.isEmpty() ? null : app.view3d.bounds.getSize(new THREE.Vector3());
+  const desktopDwg = await dwgAvailable(app);
   const r = await formDialog(app, {
     title: 'Export 3D Model',
     width: '470px',
     build(host, refresh) {
+      // The size of exactly what the Include options export.
+      const size = exportSize(app, o);
       const fields = [];
       if (o.format === 'stl') {
         fields.push({
@@ -210,26 +254,50 @@ export async function export3DDialog(app: App): Promise<void> {
           fields.push({ kind: 'info' as const, label: 'Print size', value: `${mm(size.x)} × ${mm(size.z)} × ${mm(size.y)} high` });
         }
       }
-      if (o.format === 'obj') {
-        fields.push(
-          {
-            kind: 'select' as const,
-            label: 'Units',
-            value: o.objUnits,
-            options: OBJ_UNITS.map((u) => ({ value: u.id, label: u.label })),
-            set: (v: string) => (o.objUnits = v as ObjUnit),
+      if (o.format === 'obj' || o.format === 'dxf' || o.format === '3ds') {
+        fields.push({
+          kind: 'select' as const,
+          label: 'Units',
+          value: o.objUnits,
+          options: OBJ_UNITS.map((u) => ({ value: u.id, label: u.label })),
+          set: (v: string) => (o.objUnits = v as ObjUnit),
+        });
+      }
+      if (o.format === 'dxf') {
+        fields.push({
+          kind: 'select' as const,
+          label: 'Save as',
+          value: dxf3dFile.as,
+          options: [
+            { value: 'dxf', label: 'DXF (ASCII)' },
+            { value: 'dwg', label: desktopDwg ? 'DWG (via ODA File Converter)' : 'DWG (needs the ODA File Converter)' },
+          ],
+          set: (v: string) => {
+            dxf3dFile.as = v as 'dxf' | 'dwg';
+            refresh();
           },
-          {
+        });
+        if (dxf3dFile.as === 'dwg')
+          fields.push({
             kind: 'select' as const,
-            label: 'Save as',
-            value: o.objZip ? 'zip' : 'files',
-            options: [
-              { value: 'zip', label: 'One .zip with the .obj and .mtl' },
-              { value: 'files', label: 'Separate .obj and .mtl files' },
-            ],
-            set: (v: string) => (o.objZip = v === 'zip'),
-          },
-        );
+            label: 'AutoCAD version',
+            value: dxf3dFile.version,
+            options: DWG_VERSIONS.map((v) => ({ value: v.id, label: v.label })),
+            set: (v: string) => (dxf3dFile.version = v),
+          });
+      }
+      if (o.format === 'obj' || o.format === 'dae') {
+        const model = o.format === 'obj' ? '.obj and .mtl' : '.dae';
+        fields.push({
+          kind: 'select' as const,
+          label: 'Save as',
+          value: o.objZip ? 'zip' : 'files',
+          options: [
+            { value: 'zip', label: `One .zip with the ${model} and textures` },
+            { value: 'files', label: o.format === 'obj' ? 'Separate .obj and .mtl files (colours only)' : 'The .dae file alone (colours only)' },
+          ],
+          set: (v: string) => (o.objZip = v === 'zip'),
+        });
       }
       sections(host, [
         {
@@ -251,16 +319,17 @@ export async function export3DDialog(app: App): Promise<void> {
         {
           title: 'Include',
           fields: [
-            { kind: 'checkbox', label: 'Terrain, site and plants', value: o.terrain, set: (v) => (o.terrain = v) },
-            { kind: 'checkbox', label: 'Furniture, fixtures and cabinets', value: o.furniture, set: (v) => (o.furniture = v) },
-            { kind: 'checkbox', label: 'Roof', value: o.roof, set: (v) => (o.roof = v) },
-            { kind: 'checkbox', label: 'Visible 3D layers only', value: o.visibleOnly, set: (v) => (o.visibleOnly = v) },
-            { kind: 'checkbox', label: `Current floor only (${app.level().name})`, value: o.currentFloorOnly, set: (v) => (o.currentFloorOnly = v) },
+            { kind: 'checkbox', label: 'Terrain, site and plants', value: o.terrain, set: (v) => ((o.terrain = v), refresh()) },
+            { kind: 'checkbox', label: 'Furniture, fixtures and cabinets', value: o.furniture, set: (v) => ((o.furniture = v), refresh()) },
+            { kind: 'checkbox', label: 'Roof', value: o.roof, set: (v) => ((o.roof = v), refresh()) },
+            { kind: 'checkbox', label: 'Visible 3D layers only', value: o.visibleOnly, set: (v) => ((o.visibleOnly = v), refresh()) },
+            { kind: 'checkbox', label: `Current floor only (${app.level().name})`, value: o.currentFloorOnly, set: (v) => ((o.currentFloorOnly = v), refresh()) },
           ],
         },
       ]);
       host.append(note(FORMAT_NOTES[o.format]));
-      if (size) host.append(note(`Model size: ${formatLength(size.x)} × ${formatLength(size.z)} × ${formatLength(size.y)} high.`));
+      if (o.format === 'dxf' && dxf3dFile.as === 'dwg' && !desktopDwg) host.append(note('DWG export needs the desktop app with the free ODA File Converter installed.', 'warn'));
+      host.append(size ? note(`Model size: ${formatLength(size.x)} × ${formatLength(size.z)} × ${formatLength(size.y)} high.`) : note('Nothing to export with these options.', 'warn'));
     },
     buttons: [
       { id: 'cancel', label: 'Cancel' },
@@ -268,9 +337,19 @@ export async function export3DDialog(app: App): Promise<void> {
     ],
   });
   if (r !== 'export') return;
+  const toDwg = o.format === 'dxf' && dxf3dFile.as === 'dwg';
+  if (toDwg && !desktopDwg) {
+    await showDwgHelp(app, 'export');
+    return;
+  }
   const base = planBaseName(app);
   try {
     const result = await busy(app, 'Preparing the 3D model…', () => export3D(app, { ...o }, base));
+    if (toDwg) {
+      const dxf = result.files[0];
+      const bytes = await busy(app, 'Converting to DWG with the ODA File Converter…', () => dxfToDwg(app, String(dxf.data), dxf3dFile.version));
+      result.files = [{ ext: 'dwg', data: bytes, filter: { name: 'AutoCAD drawing', extensions: ['dwg'] } }];
+    }
     let saved = 0;
     for (const f of result.files) {
       const data = f.data instanceof Uint8Array ? (f.data.buffer.slice(f.data.byteOffset, f.data.byteOffset + f.data.byteLength) as ArrayBuffer) : f.data;

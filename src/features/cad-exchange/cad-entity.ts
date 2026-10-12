@@ -1,12 +1,16 @@
 // The 'cad-import' entity: imported DXF/DWG drawings placed on a level.
-// Drawn on the 'cad-import' layer; select, move, rotate (R or the rotate
-// handle), scale (corner handle or the Scale field), copy/paste, delete;
-// per-DXF-layer visibility and display colours in the properties panel.
+// Drawn on the 'cad-import' layer (Imported CAD), or with Layer Mapping on
+// plan layers chosen per DXF layer ('cad:<name>' layers are created for
+// them), so the plan's Layer Display Options control the linework. Select,
+// move, rotate (R or the rotate handle), scale (corner handle or the Scale
+// field), copy/paste, delete; per-DXF-layer visibility and display colours
+// in the properties panel.
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder, Prim, Stroke } from '../../core/drawing';
 import { clone, newId, type PlanData } from '../../core/model';
 import {
+  layers as layerRegistry,
   registerDrawer,
   registerEntityType,
   registerHeavyKey,
@@ -19,14 +23,15 @@ import {
   type Field,
   type Handle,
   type PropSection,
+  unregisterLayer,
 } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import { paperSafe } from './color';
+import { fillColor, monoFill, paperSafe } from './color';
 import { TEXT_CAP } from './dxf-writer';
-import { corners, placement, snapPointsOf, type CadData, type CadImport, type DashStyle } from './cad-model';
+import { CAD_LAYER, CAD_LAYER_PREFIX, corners, migrateCadColors, placement, planLayerOf, snapPointsOf, type CadData, type CadImport, type DashStyle } from './cad-model';
 import { unitLabel } from './units';
 
-export const CAD_LAYER = 'cad-import';
+export { CAD_LAYER } from './cad-model';
 const PICK = 0.5;
 const MONO = '#3d3d3d';
 
@@ -48,8 +53,17 @@ export function dataOf(d: PlanData, imp: CadImport): CadData | undefined {
 // ---------------------------------------------------------------------------
 // Data hygiene
 
+function cleanLayerMap(m: unknown): Record<string, string> | undefined {
+  if (!m || typeof m !== 'object') return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(m as Record<string, unknown>)) if (typeof v === 'string' && v) out[k] = v;
+  return Object.keys(out).length ? out : undefined;
+}
+
 registerMigration((d) => {
   const data = d.cadData && typeof d.cadData === 'object' ? d.cadData : {};
+  // Linework saved before white fills were kept white stored ACI 7 as white.
+  for (const v of Object.values(data)) if (v && typeof v === 'object' && Array.isArray(v.shapes)) migrateCadColors(v);
   const levels = new Set(d.levels.map((l) => l.id));
   const firstLevel = d.levels.find((l) => l.kind === 'floor')?.id ?? d.levels[0]?.id ?? 'L1';
   d.cadImports = (Array.isArray(d.cadImports) ? d.cadImports : [])
@@ -63,7 +77,12 @@ registerMigration((d) => {
       y: Number.isFinite(i.y) ? i.y : 0,
       rotation: Number.isFinite(i.rotation) ? i.rotation : 0,
       scale: Number.isFinite(i.scale) && i.scale > 0 ? i.scale : 1,
-    }));
+      layerMap: cleanLayerMap(i.layerMap),
+    }))
+    .map((i) => {
+      if (!i.layerMap) delete i.layerMap;
+      return i;
+    });
   // Linework no placed drawing uses any more (deleted before saving) is dropped on load,
   // when no undo step can bring the drawing back.
   const used = new Set(d.cadImports.map((i) => i.src));
@@ -71,6 +90,38 @@ registerMigration((d) => {
   if (!d.cadImports.length) delete d.cadImports;
   if (!Object.keys(d.cadData).length) delete d.cadData;
 });
+
+// ---------------------------------------------------------------------------
+// Plan layers created for mapped DXF layers
+
+/** 'cad:<name>' layers this feature registered for the current plan. */
+const createdLayers = new Set<string>();
+
+/** Display name of a plan layer created for a DXF layer. */
+export function createdLayerName(id: string): string {
+  return id.slice(CAD_LAYER_PREFIX.length);
+}
+
+/**
+ * Keep the layer registry in step with the plan: every 'cad:<name>' layer a
+ * placed drawing maps to is listed in Layer Display Options (group Imported
+ * CAD); ones no drawing uses any more (deleted, undone, another plan) go.
+ */
+export function syncCadLayers(d: PlanData): void {
+  const wanted = new Set<string>();
+  for (const imp of d.cadImports ?? []) for (const id of Object.values(imp.layerMap ?? {})) if (id.startsWith(CAD_LAYER_PREFIX)) wanted.add(id);
+  for (const id of wanted) {
+    if (createdLayers.has(id) && layerRegistry.get(id)) continue;
+    if (layerRegistry.get(id) && !createdLayers.has(id)) continue;
+    registerLayer({ id, name: createdLayerName(id), group: 'Imported CAD', order: 87.5 });
+    createdLayers.add(id);
+  }
+  for (const id of [...createdLayers]) {
+    if (wanted.has(id)) continue;
+    unregisterLayer(id);
+    createdLayers.delete(id);
+  }
+}
 
 registerNormalizer((d) => {
   if (!d.cadImports) return;
@@ -107,6 +158,8 @@ export interface DrawImportOptions {
   zoom?: number;
   /** Shared count of primitives still allowed; drawing stops at 0. */
   budget?: { left: number };
+  /** Plan layers that are hidden (their DXF layers are skipped). */
+  layerHidden?: (planLayer: string) => boolean;
 }
 
 /** Draw a placed drawing's visible linework (plan coordinates). Returns false if the budget ran out. */
@@ -116,25 +169,40 @@ export function drawImport(d: DrawingBuilder, imp: CadImport, data: CadData, opt
   const T = placement(imp);
   const hidden = new Set(imp.hidden ?? []);
   const colorCache = new Map<string, string>();
+  /** Lines and text: readable on paper (light lines from a dark-screen drawing are darkened). */
   const colorOf = (c: string): string => {
     if (imp.mono) return MONO;
     let v = colorCache.get(c);
     if (!v) colorCache.set(c, (v = paperSafe(c)));
     return v;
   };
+  const fillCache = new Map<string, string>();
+  /** Fills: exactly as defined (a white fill masks, a light grey one tones); grey in monochrome. */
+  const fillOf = (c: string): string => {
+    let v = fillCache.get(c);
+    if (!v) fillCache.set(c, (v = imp.mono ? monoFill(c) : fillColor(c)));
+    return v;
+  };
   const rot = imp.rotation;
   const sc = imp.scale;
-  const tag = (name: string, from: number): void => {
-    for (let i = from; i < d.prims.length; i++) (d.prims[i] as Prim & { dxfLayer?: string }).dxfLayer = name;
+  // Each DXF layer's plan layer (Layer Mapping); prims keep their DXF layer name for DXF export.
+  const planLayers = data.layers.map((l) => planLayerOf(imp, l.name));
+  const tag = (name: string, planLayer: string, from: number): void => {
+    for (let i = from; i < d.prims.length; i++) {
+      const pr = d.prims[i] as Prim & { dxfLayer?: string };
+      pr.dxfLayer = name;
+      if (planLayer !== CAD_LAYER) pr.layer = planLayer;
+    }
   };
-  const layerVisible = data.layers.map((l) => !hidden.has(l.name));
+  const layerVisible = data.layers.map((l, i) => !hidden.has(l.name) && !opts.layerHidden?.(planLayers[i]));
   for (const s of data.shapes) {
     if (!layerVisible[s.l]) continue;
     if (s.t === 'tx' && (s.h * sc) / TEXT_CAP < minText) continue;
     if (budget.left <= 0) return false;
     budget.left -= 1;
     const layer = data.layers[s.l];
-    const color = colorOf(s.c ?? layer.color);
+    const raw = s.c ?? layer.color;
+    const color = colorOf(raw);
     const dash = s.dash ?? layer.dash;
     const stroke: Stroke = { color, width: widthPx(s.lw ?? layer.lw) };
     if (dash) stroke.dash = DASH[dash];
@@ -143,7 +211,7 @@ export function drawImport(d: DrawingBuilder, imp: CadImport, data: CadData, opt
       case 'pl': {
         const pts = [];
         for (let i = 0; i + 1 < s.p.length; i += 2) pts.push(T(s.p[i], s.p[i + 1]));
-        if (s.fill) d.polygon(pts, { fill: color });
+        if (s.fill) d.polygon(pts, { fill: fillOf(raw) });
         else if (s.h) {
           const angle = s.h[0] - (rot * 180) / Math.PI;
           d.polygon(pts, { hatch: { spacing: Math.max(s.h[1] * sc, 0.01), angle, color } });
@@ -151,7 +219,7 @@ export function drawImport(d: DrawingBuilder, imp: CadImport, data: CadData, opt
         break;
       }
       case 'ci':
-        d.circle(T(s.x, s.y), s.r * sc, s.fill ? { fill: color } : { stroke });
+        d.circle(T(s.x, s.y), s.r * sc, s.fill ? { fill: fillOf(raw) } : { stroke });
         break;
       case 'ar':
         d.arc(T(s.x, s.y), s.r * sc, s.a0 + rot, s.a1 + rot, { stroke, ccw: true });
@@ -171,7 +239,7 @@ export function drawImport(d: DrawingBuilder, imp: CadImport, data: CadData, opt
         break;
       }
     }
-    tag(layer.name, start);
+    tag(layer.name, planLayers[s.l], start);
   }
   return true;
 }
@@ -192,7 +260,10 @@ registerDrawer({
       if (!data) continue;
       let complete = true;
       d.with({ layer: CAD_LAYER, ref: { type: 'cad-import', id: imp.id }, pick: PICK }, () => {
-        complete = drawImport(d, imp, data, { zoom: opts.print ? undefined : opts.zoom, budget });
+        // On screen, plan layers the active layer set hides are filtered from the display list
+        // anyway: skipping them here saves the budget. (Print and export may use another layer set.)
+        const layerHidden = imp.layerMap && !opts.print ? (l: string) => !app.isLayerVisible(l) : undefined;
+        complete = drawImport(d, imp, data, { zoom: opts.print ? undefined : opts.zoom, budget, layerHidden });
       });
       if (!complete && !opts.print && !warnedLarge.has(imp.id)) {
         warnedLarge.add(imp.id);
@@ -212,12 +283,11 @@ registerDrawer({
 registerSnapPoints({
   id: 'cad-import',
   points(app, levelId) {
-    if (!app.isLayerVisible(CAD_LAYER)) return [];
     const out = [];
     for (const imp of importsOf(app.store.data)) {
       if (imp.levelId !== levelId) continue;
       const data = dataOf(app.store.data, imp);
-      if (data) out.push(...snapPointsOf(imp, data));
+      if (data) out.push(...snapPointsOf(imp, data, undefined, (name) => app.isLayerVisible(planLayerOf(imp, name))));
     }
     return out;
   },
@@ -385,7 +455,13 @@ function uprightAngle(a: number): number {
 /** Actions provided by the dialogs module (avoids an import cycle). */
 export const cadActions = {
   convertToWalls: (_app: App, _id?: string): void => {},
+  mapLayers: (_app: App, _id: string): void => {},
 };
+
+/** Name of a plan layer for display. */
+export function planLayerName(id: string): string {
+  return layerRegistry.get(id)?.name ?? (id.startsWith(CAD_LAYER_PREFIX) ? createdLayerName(id) : id);
+}
 
 function editImport(app: App, id: string, fn: (imp: CadImport, d: PlanData) => void): void {
   app.store.commit((d) => {
@@ -419,11 +495,18 @@ function layerList(app: App, imp: CadImport, data: CadData): (el: HTMLElement) =
       });
       const sw = document.createElement('span');
       sw.className = 'cadx-swatch';
-      sw.style.background = imp.mono ? MONO : paperSafe(l.color);
+      sw.style.background = imp.mono ? MONO : fillColor(l.color); // the layer's own colour, as in AutoCAD's layer list
       const name = document.createElement('span');
       name.className = 'cadx-layer-name';
       name.textContent = l.name;
       name.title = l.name;
+      if (imp.layerMap) {
+        // The plan layer it is drawn on (Layer Mapping).
+        const target = document.createElement('span');
+        target.className = 'cadx-layer-target';
+        target.textContent = planLayerName(planLayerOf(imp, l.name));
+        name.append(target);
+      }
       const count = document.createElement('span');
       count.className = 'cadx-layer-count';
       count.textContent = String(counts.get(i) ?? 0);
@@ -490,6 +573,17 @@ registerProps({
           app.select({ type: 'cad-import', id: imp.id });
         },
       },
+      {
+        kind: 'info',
+        label: 'Plan layers',
+        value: !imp.layerMap
+          ? 'Imported CAD'
+          : (() => {
+              const used = new Set(data.layers.map((l) => planLayerOf(imp, l.name)));
+              return used.size === 1 ? planLayerName([...used][0]) : `${used.size} layers (mapped per DXF layer)`;
+            })(),
+      },
+      { kind: 'button', label: 'Layer Mapping…', run: () => cadActions.mapLayers(app, imp.id) },
       { kind: 'button', label: 'Convert CAD to Walls…', primary: true, run: () => cadActions.convertToWalls(app, imp.id) },
       { kind: 'button', label: 'Delete drawing', danger: true, run: () => app.editor.deleteSelection() },
     ];
