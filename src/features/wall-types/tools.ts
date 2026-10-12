@@ -23,7 +23,8 @@ function toolPony(app: App, height: number): Partial<Wall> {
   return { pony: newPony(app.store.data, { height, typeId: undefined, extSide: undefined }, true) };
 }
 
-const ponySettings: NewWallSettings = { thickness: null, height: null, kind: 'wall', interior: false };
+// Above the split a pony wall is the plan's exterior Wall Type, wherever it is drawn (walls/common toolWallType).
+const ponySettings: NewWallSettings = { thickness: null, height: null, kind: 'wall', interior: false, wallType: 'exterior' };
 const ponyIcon = '<svg viewBox="0 0 16 16"><rect x="1.5" y="3" width="13" height="5" fill="currentColor" opacity=".45"/><rect x="1.5" y="8" width="13" height="5.5" fill="currentColor"/></svg>';
 
 /** "Lower wall: Stone-8, split at 3'" for the tools' settings. */
