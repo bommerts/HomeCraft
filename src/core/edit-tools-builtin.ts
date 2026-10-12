@@ -12,7 +12,6 @@ import { editTools, registerEditTool, type EditTool } from './edit-tools';
 import { add, closestOnSegment, dist, dot, norm, scale, sub, v, type Vec2 } from './geometry';
 import { splitWall, type Wall } from './model';
 import { commands, entityTypes, registerTool, type DragSession, type ToolPointer } from './registry';
-import { primHit } from './render2d';
 import { parseAngle, parseLength, formatLength } from './units';
 import { sectionsFor } from './ui/panels';
 import { openSpecDialog } from './ui/spec-dialog';
@@ -446,30 +445,24 @@ registerTool({
 // ---------------------------------------------------------------- Select Next Object
 
 let lastClick: Vec2 | null = null;
-/** Remember the plan point of the last click (Select Next Object cycles the objects under it). */
+/** Remember the plan point of the last left click (Select Next Object cycles the objects under it). */
 export function noteClick(p: Vec2): void {
   lastClick = p;
 }
 
+/**
+ * Select Next Object (Tab): the next of the objects a click at the last left
+ * click could select, in pick order (the same tolerance as a click). Chief:
+ * not for a group selection, which is left as it is (returns false).
+ */
 export function selectNext(app: App): boolean {
+  if (app.selection.length > 1) return false;
   const p = lastClick ?? app.editor.mouse;
-  const zoom = app.editor.zoom;
-  const tol = 4 / zoom;
-  const hits: { ref: EntityRef; pick: number }[] = [];
-  const seen = new Set<string>();
-  const prims = app.editor.prims;
-  for (let i = prims.length - 1; i >= 0; i--) {
-    const pr = prims[i];
-    if (!pr.ref || seen.has(refKey(pr.ref))) continue;
-    if (!primHit(pr, p, tol, zoom)) continue;
-    seen.add(refKey(pr.ref));
-    hits.push({ ref: pr.ref, pick: pr.pick ?? 0 });
-  }
+  const hits = app.editor.pickAllAt(p);
   if (!hits.length) return false;
-  hits.sort((a, b) => b.pick - a.pick);
   const cur = app.selection[0];
-  const idx = cur ? hits.findIndex((h) => sameRef(h.ref, cur)) : -1;
-  app.select(hits[(idx + 1) % hits.length].ref);
+  const idx = cur ? hits.findIndex((h) => sameRef(h, cur)) : -1;
+  app.select(hits[(idx + 1) % hits.length]);
   return true;
 }
 
@@ -758,7 +751,9 @@ export function installEditTools(app: App): void {
     if (copyMode === 'off' || !hit || !a.editor.isSelected(hit) || e.shift) return null;
     return () => copyDrag(a, e.p);
   });
+  // Select Next Object cycles at the last left click (not a middle-button pan or a right click).
   app.editor.canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
     const r = app.editor.canvas.getBoundingClientRect();
     noteClick(app.editor.screenToPlan(e.clientX - r.left, e.clientY - r.top));
   }, true);

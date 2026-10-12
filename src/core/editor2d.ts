@@ -8,7 +8,7 @@
 import type { App } from './app';
 import { DrawingBuilder, primBounds, type EntityRef, type Prim } from './drawing';
 import { add, closestOnSegment, dist, samePoint, sub, v, type Vec2 } from './geometry';
-import { beginFrame, hitTest, HOVER_COLOR, primsInRect, refsCenter, renderPrims, SELECT_COLOR, watchPixelRatio, type Rect, type RenderOptions } from './render2d';
+import { beginFrame, HOVER_COLOR, primsInRect, rankHits, refsCenter, renderPrims, SELECT_COLOR, watchPixelRatio, type Rect, type RenderOptions } from './render2d';
 import type { PlanData } from './model';
 import { installPlanHistory } from './plan-history';
 import { applyLayerOverrides, layerOverride, syncUserLayers } from './plan-layers';
@@ -41,12 +41,16 @@ import {
 import { formatLength, isMetric } from './units';
 import { openSpecDialog } from './ui/spec-dialog';
 
-const SNAP_PX = 12;
+/** A click this near an object picks it by priority; farther, up to the Snap Distance, the nearest object wins. */
+const PICK_PX = 4;
 const DRAG_THRESHOLD_PX = 3;
 /** Rotation handles sit this many screen pixels outside the selection (Chief). */
 const ROTATE_OFFSET_PX = 18;
 /** Reference grid spacing (Chief's Residential template: 48"). */
 const REF_GRID = 48;
+
+/** The Reference Grid size: 48", or 1 m in metric plans. */
+const refGridSize = (): number => (isMetric() ? 1000 / 25.4 : REF_GRID);
 
 const COLORS = {
   camera: '#e0552f',
@@ -499,13 +503,18 @@ export class PlanEditor {
 
   // ---------------------------------------------------------------- snapping
 
+  /** Chief's Snap Distance in screen pixels (Preferences > Snap Properties, default 12). */
+  private snapPixels(): number {
+    return editPrefs(this.app.prefs).snapDistance;
+  }
+
   /**
    * Snap priority: wall joints, registered snap points, then (relative to
    * `from`) 15° angles with whole-inch lengths (also onto walls), then
    * points on walls, else the grid.
    */
   snap(p: Vec2, opts: SnapOptions = {}): SnapResult {
-    const tol = SNAP_PX / this.zoom;
+    const tol = this.snapPixels() / this.zoom;
     const levelId = this.app.levelId;
     const ignore = opts.ignore ?? [];
     const ignored = (q: Vec2): boolean => ignore.some((i) => samePoint(i, q));
@@ -821,15 +830,15 @@ export class PlanEditor {
       case 'ArrowUp':
       case 'ArrowDown': {
         if (!this.sel.length) {
-          // Chief: with nothing selected an arrow key pans the view (a quarter of the window).
-          const w = this.canvas.clientWidth / this.zoom / 4;
-          const h = this.canvas.clientHeight / this.zoom / 4;
-          const pan = { ArrowLeft: v(-w, 0), ArrowRight: v(w, 0), ArrowUp: v(0, -h), ArrowDown: v(0, h) }[e.key];
+          // Chief: with nothing selected an arrow key scrolls the view by the Arrow Key Scroll Distance (12", 300 mm).
+          const s = isMetric() ? 300 / 25.4 : 12;
+          const pan = { ArrowLeft: v(-s, 0), ArrowRight: v(s, 0), ArrowUp: v(0, -s), ArrowDown: v(0, s) }[e.key];
           this.origin = v(this.origin.x + pan.x, this.origin.y + pan.y);
           this.requestDraw();
           return true;
         }
-        const s = e.shiftKey ? 12 : 1;
+        // Chief's Nudge: one Snap Grid Unit; Shift (Nudge Further) one Reference Grid step.
+        const s = e.shiftKey ? refGridSize() : Number(this.app.prefs.get('grid')) || 1;
         const d = { ArrowLeft: v(-s, 0), ArrowRight: v(s, 0), ArrowUp: v(0, -s), ArrowDown: v(0, s) }[e.key];
         this.translateSelection(d);
         return true;
@@ -1061,8 +1070,29 @@ export class PlanEditor {
 
   // ---------------------------------------------------------------- the select tool
 
+  /** Every entity a click at p could select, best first (rankHits with Chief's Snap Distance). */
+  private hitsAt(p: Vec2, filter?: (ref: EntityRef) => boolean): Prim[] {
+    const prims = filter ? this.prims.filter((pr) => pr.ref && filter(pr.ref)) : this.prims;
+    return rankHits(prims, p, PICK_PX / this.zoom, this.zoom, this.snapPixels() / this.zoom);
+  }
+
   private hitAt(p: Vec2): Prim | null {
-    return hitTest(this.prims, p, 4 / this.zoom, this.zoom);
+    return this.hitsAt(p)[0] ?? null;
+  }
+
+  /**
+   * The object a click at plan point p selects, as Select Objects picks it:
+   * within the Snap Distance (12 screen px by default), selectable objects
+   * by priority, then the nearest, rooms only as background. `filter`
+   * restricts the candidates (e.g. walls only for a wall tool's click).
+   */
+  pickAt(p: Vec2, filter?: (ref: EntityRef) => boolean): EntityRef | null {
+    return this.hitsAt(p, filter)[0]?.ref ?? null;
+  }
+
+  /** Every object a click at p could select, best first (Select Next Object cycles them). */
+  pickAllAt(p: Vec2): EntityRef[] {
+    return this.hitsAt(p).map((pr) => pr.ref!);
   }
 
   // --- Agent E: Chief edit handles -------------------------------------------
@@ -1128,9 +1158,11 @@ export class PlanEditor {
           const a0 = Math.atan2(start.y - c.y, start.x - c.x);
           let applied = 0;
           return {
-            move: (p, e) => {
+            move: (p) => {
               let ang = Math.atan2(p.y - c.y, p.x - c.x) - a0;
-              if (!e.shift) ang = Math.round(ang / (Math.PI / 12)) * (Math.PI / 12);
+              // Allowed Angles (15°); Shift 45°/90°, Ctrl (or Angle Snaps off) unrestricted.
+              const ha = holdAngles(this.app.prefs.get('snapAngles') === false, Math.PI / 12);
+              if (!ha.free && ha.step) ang = Math.round(ang / ha.step) * ha.step;
               const step = ang - applied;
               if (Math.abs(step) < 1e-9) return;
               const d = this.app.store.data;
@@ -1176,6 +1208,8 @@ export class PlanEditor {
 
   /** @internal select tool */
   selectDown(e: ToolPointer): void {
+    // A drag whose release never arrived must not leave its preview open.
+    if (this.pending) this.cancelPending();
     for (const o of overlays.sorted()) {
       try {
         if (o.click?.(this.app, e)) {
@@ -1209,16 +1243,14 @@ export class PlanEditor {
         }
       }
     }
-    if (hit && hitRef && (hit.pick ?? 0) > 0) {
-      if (mod !== 'replace') {
-        this.setSelection(this.modSelect([hitRef], mod));
-        return;
-      }
+    if (hit && hitRef && (hit.pick ?? 0) > 0 && mod === 'replace') {
       const wasSelected = this.isSelected(hitRef);
       if (!wasSelected) this.setSelection(hitRef);
       this.pending = { kind: 'move', ref: hitRef, start: e.p, startScreen: e.screen, wasSelected };
       return;
     }
+    // Empty space or a room, or Shift / Ctrl on anything: a drag is a marquee
+    // (Chief: Shift adds, Ctrl toggles); a click selects, adds or toggles the hit.
     this.pending = { kind: 'marquee', hit: hitRef, mod, start: e.p, startScreen: e.screen };
   }
 
@@ -1637,7 +1669,7 @@ export class PlanEditor {
   /** Chief's reference grid: lines every 48" (1 m in metric plans), a darker line every fifth. */
   private drawGrid(W: number, H: number, vc: ViewColors): void {
     const ctx = this.ctx;
-    const base = isMetric() ? 1000 / 25.4 : REF_GRID;
+    const base = refGridSize();
     let step = base;
     while (step * this.zoom < 9) step *= 5;
     const major = step * 5;
