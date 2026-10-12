@@ -73,6 +73,19 @@ function rightDrag(t: TestEditor, a: Vec2, b: Vec2): void {
   tl.pointerUp?.(t.app, ptr(t, b, { button: 2 }));
 }
 
+/** Run `fn` with Date.now under the test's control: `later(ms)` moves the clock on (presses farther apart than a quick double-click). */
+function withClock(fn: (later: (ms: number) => void) => void): void {
+  let now = 1_000_000;
+  const spy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  try {
+    fn((ms) => {
+      now += ms;
+    });
+  } finally {
+    spy.mockRestore();
+  }
+}
+
 /** A key straight to the active tool's keyDown (the editor offers it first). */
 function toolKey(t: TestEditor, key: string): boolean {
   const e = { key, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, preventDefault() {} } as unknown as KeyboardEvent;
@@ -316,6 +329,24 @@ describe('continuous drawing (Chief: right-drag, Alt+click, Alt+drag)', () => {
     expect(openSpecDialog).not.toHaveBeenCalledWith(t.app, expect.anything());
     t.click(P(400, 200));
     expect(t.walls()).toEqual(['(0,0)-(303,0)']);
+  });
+
+  it('a drag that starts on the last corner adds a wall from it; a click on the corner ends drawing', async () => {
+    const t = await wallEditor();
+    withClock((later) => {
+      rightDrag(t, P(0, 0), P(240, 0));
+      later(600);
+      t.drag(P(240, 0), P(240, 120));
+      expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,120)']);
+      later(600);
+      t.drag(P(240, 120), P(0, 120));
+      expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,120)', '(240,120)-(0,120)']);
+      later(600);
+      t.click(P(0, 120));
+      later(600);
+      t.click(P(0, 300));
+    });
+    expect(t.walls()).toHaveLength(3);
   });
 
   it('two mouse buttons at once (tool.cancel) end it like Esc', async () => {

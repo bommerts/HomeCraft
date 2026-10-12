@@ -8,9 +8,10 @@
 //    (Shift adds, Ctrl toggles) or clears the selection, and a double-click
 //    on a wall opens its Specification dialog [M Selecting Objects];
 //  - right-drag, Alt+drag or Alt+click starts continuous drawing: each click
-//    (or drag) then adds a wall from the last corner, until Esc, a
-//    double-click, two mouse buttons, another tool or floor, or a wall that
-//    closes a shape (Preferences > Behaviors > Stop When Connected);
+//    (or drag, even one from the last corner) then adds a wall from the last
+//    corner, until Esc, a double-click or a click on the last corner, two
+//    mouse buttons, another tool or floor, or a wall that closes a shape
+//    (Preferences > Behaviors > Stop When Connected);
 //  - while drawing, type a length and press Enter, or press Tab (or Enter
 //    with nothing typed) for Chief's Enter Coordinates dialog; either ends a
 //    drag.
@@ -233,8 +234,12 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     /** The snapped pointer. */
     snap: null as Vec2 | null,
     typed: '',
-    /** The button held: where it went down, and whether the gesture draws continuously (right button or Alt). */
-    press: null as { screen: Vec2; button: number; continuous: boolean } | null,
+    /**
+     * The button held: where it went down, whether the gesture draws
+     * continuously (right button or Alt), and whether it went down on the
+     * corner continuous drawing goes on from (a click there ends drawing).
+     */
+    press: null as { screen: Vec2; button: number; continuous: boolean; onCorner: boolean } | null,
     /** The previous press, to tell the second press of a double-click. */
     prev: null as { screen: Vec2; time: number; drawing: boolean } | null,
     /** The rest of a double-click that ended drawing is ignored (its release and its dblclick). */
@@ -375,10 +380,10 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       st.prev = { screen: e.screen, time: now, drawing: st.continuous };
       st.swallowUp = false;
       st.swallowDbl = false;
-      // The second press of a double-click, or a click on the corner just
-      // placed, ends continuous drawing there instead of making a stub wall.
+      // The second press of a double-click ends continuous drawing there
+      // instead of making a stub wall.
       const second = !!prev?.drawing && now - prev.time < DBL_MS && Math.hypot(e.screen.x - prev.screen.x, e.screen.y - prev.screen.y) < DBL_PX;
-      if (second || (st.continuous && st.from && samePoint(snapPoint(app, e, st.from), st.from))) {
+      if (second) {
         finish(app);
         st.swallowUp = true;
         st.swallowDbl = true;
@@ -388,8 +393,10 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
         st.from = snapPoint(app, e, null);
         st.levelId = app.levelId;
       }
-      st.press = { screen: e.screen, button: e.button, continuous: st.continuous || e.button === 2 || e.alt };
       st.snap = st.continuous ? snapPoint(app, e, st.from) : st.from;
+      // A press that snaps onto the last corner: a click there ends drawing, a drag draws from it (pointerUp).
+      const onCorner = st.continuous && !!st.from && !!st.snap && samePoint(st.snap, st.from);
+      st.press = { screen: e.screen, button: e.button, continuous: st.continuous || e.button === 2 || e.alt, onCorner };
     },
     pointerMove(app, e) {
       checkLevel(app);
@@ -409,12 +416,19 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       if (!press || !st.from) return;
       const end = snapPoint(app, e, st.from);
       st.snap = end;
+      const dragged = Math.hypot(e.screen.x - press.screen.x, e.screen.y - press.screen.y) > DRAG_PX;
       // Continuous drawing: a click, or the end of a drag, adds a wall from the last corner.
       if (st.continuous) {
+        if (press.onCorner && !dragged) {
+          // A click on the corner just placed (the second click of a double-click) ends drawing there: no stub wall.
+          finish(app);
+          st.swallowDbl = true;
+          return;
+        }
         placeWall(app, end);
         return;
       }
-      if (Math.hypot(e.screen.x - press.screen.x, e.screen.y - press.screen.y) > DRAG_PX) {
+      if (dragged) {
         // A drag: one wall; with the right button or Alt, continuous drawing goes on from its end.
         if (press.continuous) beginContinuous(st.from);
         placeWall(app, end);
