@@ -23,7 +23,7 @@ import { LIB_ICONS, twisty } from './view-icons';
 import { popMenu } from './popmenu';
 import { sideWindowHooks } from './sidewindows';
 import { ancestors, buildTree, countItems, filterItems, findFolder, ROOT_NAMES, type LibFolder, type LibItem } from './library-data';
-import { activateItem, collectItems, fillThumb, hasPlantChooser, itemDetails, onSourcesChange, replacesSelection } from './library-sources';
+import { activateItem, collectItems, fillThumb, hasPlantChooser, itemActions, itemDetails, onSourcesChange, replacesSelection } from './library-sources';
 
 const PREF_KEY = 'libraryBrowser';
 const MAX_RESULTS = 800;
@@ -514,6 +514,7 @@ class LibraryBrowser {
           { label: fav ? 'Remove from Favorites' : 'Add to Favorites', separator: true, run: () => this.toggleFavorite(it) },
           { label: 'Show in Folder', run: () => this.reveal([it.catalog, ...it.path].join('/')) },
           { label: 'Copy Item Name', run: () => void navigator.clipboard?.writeText(it.name).catch(() => undefined) },
+          ...itemActions(this.app, it),
         ]);
       });
       box.append(b);

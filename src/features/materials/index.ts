@@ -23,7 +23,7 @@ import { materialsPanel } from './panel';
 import { initPainter3D, paintTarget, surfaceIndex, targetSurfaces } from './painter';
 import { loadPainterPrefs, onPainterChange, painter } from './state';
 import { setAssetSource } from './thumbs';
-import { registerUserLibrary, userImage } from './user-library';
+import { libraryItemActions, registerUserLibrary, userEntries, userImage } from './user-library';
 import { materialPattern } from './material-pattern';
 
 registerSidePanel({
@@ -71,7 +71,7 @@ registerFeature({
     });
     if (import.meta.env?.DEV)
       Object.assign(window, {
-        __materials: { painter, adjustAt, paintTarget, surfaceIndex, targetSurfaces, syncCustomMaterials, texgenStats, textureCanvasAsync, materialPattern },
+        __materials: { painter, adjustAt, paintTarget, surfaceIndex, targetSurfaces, syncCustomMaterials, texgenStats, textureCanvasAsync, userEntries, libraryItemActions, materialPattern },
       });
   },
 });

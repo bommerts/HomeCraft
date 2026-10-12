@@ -296,6 +296,29 @@ export function isPlanOnly(id: string): boolean {
   return registered.has(id) && !replaced.get(id);
 }
 
+/**
+ * Register a library (User Catalog) definition. While the open plan has its
+ * own copy of that id, the copy stays in the registry and the library
+ * definition comes back when the plan lets go of it.
+ */
+export function registerOriginal(def: MaterialDef): void {
+  if (registered.has(def.id)) replaced.set(def.id, def);
+  else registerMaterial(def);
+}
+
+/**
+ * A library (User Catalog) material was deleted: drop it from the registry,
+ * or, while the open plan has its own copy, keep the copy as a plan-only
+ * material. Re-syncs with `plan`.
+ */
+export function unregisterOriginal(id: string, plan: PlanData): void {
+  if (registered.has(id)) {
+    // The copy's folder followed the library definition: it is registered again as a plan material.
+    replaced.set(id, null);
+    syncCustomMaterials(plan);
+  } else materialDefs.remove(id);
+}
+
 // Only validate here: migrations also run on plans that are read but not
 // opened (Import Defaults, factory settings), which must not touch the
 // registry. The feature syncs on every change of the open plan.

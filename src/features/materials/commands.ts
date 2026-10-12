@@ -8,9 +8,11 @@ import type { App } from '../../core/app';
 import { registerEditTool } from '../../core/edit-tools';
 import { commands, materialDefs, registerCommand } from '../../core/registry';
 import { blankDraft, draftFrom, unusedTextures } from './custom';
+import { materialsInPlan } from './painter';
 import { SCOPES } from './painter-core';
 import { activeScope, painter, painterChanged, setActiveMaterial, setScope } from './state';
 import { startPainting } from './panel';
+import { createPlanMaterialsLibrary } from './user-library';
 
 // The dialogs (and their three.js preview) load when first used.
 const defineModule = (): Promise<typeof import('./define')> => import('./define');
@@ -127,6 +129,21 @@ export function registerMaterialCommands(): void {
       painter.blend = !painter.blend;
       painterChanged(app);
       app.ui.toast(painter.blend ? 'Blend Colors With Materials is on: solid colours tint textured surfaces.' : 'Blend Colors With Materials is off.');
+    },
+  });
+  registerCommand({
+    id: 'materials.createPlanLibrary',
+    label: 'Create Plan Materials Library',
+    menu: '3D/Materials',
+    order: 26,
+    description: "Add every material used in this plan to a User Catalog folder named after the plan.",
+    run: (app) => {
+      const ids = [...materialsInPlan(app).keys()].filter((id) => !!materialDefs.get(id));
+      if (!ids.length) {
+        app.ui.toast('Nothing in this plan uses a material yet.');
+        return;
+      }
+      createPlanMaterialsLibrary(app, ids, app.filePath?.split(/[\\/]/).pop() ?? 'Untitled');
     },
   });
   registerCommand({ id: 'materials.replace', label: 'Replace Material in Plan…', menu: 'Tools', order: 70, separator: true, run: async (app) => (await planMaterialsModule()).replaceDialog(app, painter.material) });

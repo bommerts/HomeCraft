@@ -784,7 +784,7 @@ const THREE_D: MenuSpec[] = [
     I('&Replace Material in Plan…', 'materials.replace'),
     I('Remove &Unused Textures…', 'materials.purgeTextures'),
     X('Convert Textures'),
-    X('Create Plan Materials Library'),
+    I('Create Plan Materials &Library', 'materials.createPlanLibrary'),
   ]),
   X('Material Builder…'),
   M('Adjust 3D Cladding', []),

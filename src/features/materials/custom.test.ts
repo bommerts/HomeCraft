@@ -1,11 +1,23 @@
 import { describe, expect, it } from 'vitest';
+import type { App } from '../../core/app';
 import { addWall, emptyPlan, migrate, PlanStore } from '../../core/model';
 import { materialDefs, registerMaterial, type MaterialDef } from '../../core/registry';
 import { blendedMaterial, paintBlended, PAINTED } from './blend';
-import { customDef, draftFrom, isPlanOnly, originalDef, PLAN_CATEGORY, sanitizeCustom, syncCustomMaterials, usageCount, type CustomMaterial } from './custom';
+import {
+  customDef,
+  draftFrom,
+  isPlanOnly,
+  originalDef,
+  PLAN_CATEGORY,
+  registerOriginal,
+  sanitizeCustom,
+  syncCustomMaterials,
+  usageCount,
+  type CustomMaterial,
+} from './custom';
 import { registerGenerators } from './texgen';
 import { LIBRARY } from './library';
-import { adoptUserMaterials, userEntries } from './user-library';
+import { adoptUserMaterials, createPlanMaterialsLibrary, deleteFromLibrary, userEntries } from './user-library';
 
 registerGenerators();
 for (const m of LIBRARY) registerMaterial(m);
@@ -213,5 +225,60 @@ describe('User Catalog', () => {
     expect(plan.customMaterials).toHaveLength(1);
     expect(plan.textures).toHaveLength(1);
     userEntries().pop();
+  });
+
+  const fakeApp = (store: PlanStore): App =>
+    ({ store, ui: { toast: () => undefined, confirm: async () => true } }) as unknown as App;
+
+  it('Create Plan Materials Library files the plan materials under the plan name, once', () => {
+    const store = new PlanStore();
+    open(store, emptyPlan());
+    const app = fakeApp(store);
+    const n0 = userEntries().length;
+    expect(createPlanMaterialsLibrary(app, ['brick-red', 'floor-oak'], 'Smith House.plan')).toBe(2);
+    const added = userEntries().slice(n0);
+    expect(added.map((e) => e.material.name)).toEqual([materialDefs.get('brick-red')!.name, materialDefs.get('floor-oak')!.name]);
+    expect(added.map((e) => materialDefs.get(e.material.id)?.category)).toEqual(['My Materials/Smith House', 'My Materials/Smith House']);
+    expect(createPlanMaterialsLibrary(app, ['brick-red'], 'Smith House.plan')).toBe(0);
+    for (const e of added) userEntries().splice(userEntries().indexOf(e), 1);
+    for (const e of added) materialDefs.remove(e.material.id);
+  });
+
+  it('deletes a User Catalog material; a plan using it keeps its own copy until it closes', async () => {
+    const store = new PlanStore();
+    open(store, emptyPlan());
+    const app = fakeApp(store);
+    const n0 = userEntries().length;
+    createPlanMaterialsLibrary(app, ['brick-red'], 'Lib');
+    const id = userEntries()[n0].material.id;
+    // Paint with it: the plan adopts a copy.
+    store.commit((d) => (d.materials['w9:left'] = id));
+    syncCustomMaterials(store.data);
+    expect(store.data.customMaterials?.map((m) => m.id)).toContain(id);
+    expect(await deleteFromLibrary(app, id)).toBe(true);
+    expect(userEntries().some((e) => e.material.id === id)).toBe(false);
+    // Still painted in this plan, now as a plan material.
+    expect(materialDefs.get(id)?.category).toBe(`${PLAN_CATEGORY}/Lib`);
+    expect(isPlanOnly(id)).toBe(true);
+    open(store, emptyPlan());
+    expect(materialDefs.get(id)).toBeUndefined();
+  });
+
+  it('editing a User Catalog material keeps an open plan’s copy in the registry', () => {
+    const store = new PlanStore();
+    open(store, emptyPlan());
+    const app = fakeApp(store);
+    const n0 = userEntries().length;
+    createPlanMaterialsLibrary(app, ['floor-oak'], 'Lib');
+    const entry = userEntries()[n0];
+    store.commit((d) => (d.materials['w9:left'] = entry.material.id));
+    syncCustomMaterials(store.data);
+    const planName = materialDefs.get(entry.material.id)!.name;
+    registerOriginal(customDef({ ...entry.material, name: 'Renamed in library' }, undefined, true));
+    expect(materialDefs.get(entry.material.id)!.name).toBe(planName);
+    open(store, emptyPlan());
+    expect(materialDefs.get(entry.material.id)!.name).toBe('Renamed in library');
+    userEntries().splice(n0, 1);
+    materialDefs.remove(entry.material.id);
   });
 });

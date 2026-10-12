@@ -49,7 +49,7 @@ import {
 import { textureCanvas } from './texgen';
 import { MaterialPreview } from './preview3d';
 import { renderSwatch } from './thumbs';
-import { addToLibrary } from './user-library';
+import { addToLibrary, userImage } from './user-library';
 
 export interface DefineOptions {
   /** Dialog title; Chief's is always "Define Material". */
@@ -58,6 +58,12 @@ export interface DefineOptions {
   note?: string;
   /** An image to start with (Import Texture as Material): stored in the plan on OK. */
   image?: { prepared: PreparedImage; name: string };
+  /**
+   * Where an image chosen with Browse… goes on OK, returning its texture id
+   * (User Catalog materials keep theirs in the library). Default: the plan.
+   * Editing a library entry also hides Add to Library.
+   */
+  storeImage?: (name: string, img: PreparedImage, tile: [number, number]) => string;
 }
 
 const PENDING = 'asset:pending';
@@ -91,7 +97,8 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
   let retainAspect = true;
   let blendOn = !!d.tint && !(d.texture?.startsWith('asset:') && /^#f{6}$/i.test(d.tint));
   let colorTouched = !!draft.basedOn || !ownMaterial(draft.id) || draft.name !== 'New Material';
-  const library = !ownMaterial(d.id) && !!originalDef(d.id);
+  // The plan's own definition of a library material (not a User Catalog entry being edited itself).
+  const library = !opts.storeImage && !ownMaterial(d.id) && !!originalDef(d.id);
   let patRetain = true;
 
   const isAsset = (): boolean => !!d.texture?.startsWith('asset:');
@@ -133,7 +140,7 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
     d.pattern = p;
     changed(structural);
   };
-  const assetUrl = (tid: string): string | null => (tid === 'pending' ? (pending?.dataUrl ?? null) : assetDataUrl(app, tid));
+  const assetUrl = (tid: string): string | null => (tid === 'pending' ? (pending?.dataUrl ?? null) : (assetDataUrl(app, tid) ?? userImage(tid)));
 
   const preview = new MaterialPreview(app, assetUrl);
   const texBox = h('div', 'mat-def-texprev');
@@ -618,14 +625,18 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
       numberStyle: false,
       onOk: () => {
         if (!d.name.trim()) d.name = 'Material';
-        if (d.texture === PENDING && pending) d.texture = addTextureAsset(app, pendingName || d.name, pending, d.tile ?? [48, 48]);
+        if (d.texture === PENDING && pending) {
+          const tile = d.tile ?? [48, 48];
+          d.texture = opts.storeImage ? `asset:${opts.storeImage(pendingName || d.name, pending, tile)}` : addTextureAsset(app, pendingName || d.name, pending, tile);
+        }
         if (!d.texture?.startsWith('asset:')) delete d.imageColor;
         finish(d);
       },
       onCancel: () => finish(null),
     });
     // Chief: Add to Library at the bottom of Define Material [M p.1117].
-    dlg.frame.footerLeft.append(
+    if (!opts.storeImage)
+      dlg.frame.footerLeft.append(
       dialogButton(
         'Add to Library',
         () => {

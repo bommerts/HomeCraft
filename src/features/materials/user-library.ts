@@ -8,7 +8,7 @@
 import type { App } from '../../core/app';
 import { newId, registerNormalizer, type PlanData } from '../../core/model';
 import { materialDefs, registerMaterial } from '../../core/registry';
-import { customDef, draftFrom, putCustom, type CustomMaterial } from './custom';
+import { customDef, draftFrom, putCustom, registerOriginal, unregisterOriginal, type CustomMaterial } from './custom';
 
 const KEY = 'house-designer:user-materials';
 
@@ -82,14 +82,12 @@ export function materialForLibrary(id: string): CustomMaterial | null {
   return def ? draftFrom(def, true) : null;
 }
 
-/**
- * Add a material to the User Catalog. `image` is its texture when that is
- * not stored anywhere yet (an image just chosen in Define Material).
- * Returns the User Catalog id.
- */
-export function addToLibrary(app: App, source: CustomMaterial, image?: Omit<UserImage, 'id'>): string | null {
-  const name = source.name;
+type AddResult = { id: string; added: boolean } | { id: null; added: false; full: true };
+
+/** Add one material to the User Catalog (no messages). `folder` files it in a sub-folder. */
+function addEntry(app: App, source: CustomMaterial, image?: Omit<UserImage, 'id'>, folder?: string): AddResult {
   const copy: CustomMaterial = { ...JSON.parse(JSON.stringify(source)), id: `user:${newId('m')}`, basedOn: source.basedOn ?? source.id };
+  if (folder !== undefined) copy.category = folder;
   const entry: UserEntry = { material: copy };
   if (image) {
     const id = newId('txu');
@@ -97,10 +95,7 @@ export function addToLibrary(app: App, source: CustomMaterial, image?: Omit<User
     entry.image = { ...image, id };
   }
   const same = findSame(copy);
-  if (same) {
-    app.ui.toast(`${name} is already in the User Catalog.`);
-    return same.material.id;
-  }
+  if (same) return { id: same.material.id, added: false };
   if (!entry.image && copy.texture?.startsWith('asset:')) {
     const tex = app.store.data.textures.find((t) => t.id === copy.texture!.slice(6)) ?? userEntries().find((e) => e.image?.id === copy.texture!.slice(6))?.image;
     if (tex) entry.image = { id: tex.id, name: tex.name, dataUrl: tex.dataUrl, width: tex.width, height: tex.height };
@@ -108,12 +103,100 @@ export function addToLibrary(app: App, source: CustomMaterial, image?: Omit<User
   userEntries().push(entry);
   if (!persist()) {
     userEntries().pop();
-    app.ui.toast('The User Catalog is full: the material could not be added.', 'error');
-    return null;
+    return { id: null, added: false, full: true };
   }
   registerMaterial(customDef(copy, undefined, true));
-  app.ui.toast(`Added ${name} to the User Catalog.`, 'success');
-  return copy.id;
+  return { id: copy.id, added: true };
+}
+
+/**
+ * Add a material to the User Catalog. `image` is its texture when that is
+ * not stored anywhere yet (an image just chosen in Define Material).
+ * Returns the User Catalog id.
+ */
+export function addToLibrary(app: App, source: CustomMaterial, image?: Omit<UserImage, 'id'>): string | null {
+  const r = addEntry(app, source, image);
+  if (!r.id) app.ui.toast('The User Catalog is full: the material could not be added.', 'error');
+  else if (!r.added) app.ui.toast(`${source.name} is already in the User Catalog.`);
+  else app.ui.toast(`Added ${source.name} to the User Catalog.`, 'success');
+  return r.id;
+}
+
+/**
+ * 3D > Materials > Create Plan Materials Library [M p.1113]: every material
+ * the plan uses goes into a User Catalog folder named after the plan.
+ * Returns how many were added.
+ */
+export function createPlanMaterialsLibrary(app: App, ids: string[], planName: string): number {
+  const folder = planName.replace(/\.[^.]+$/, '').replace(/\//g, '-').trim() || 'Untitled';
+  let added = 0;
+  for (const id of ids) {
+    const cm = materialForLibrary(id);
+    if (!cm) continue;
+    const r = addEntry(app, cm, undefined, folder);
+    if (!r.id) {
+      app.ui.toast(`The User Catalog is full: ${added} of ${ids.length} materials were added.`, 'error');
+      return added;
+    }
+    if (r.added) added++;
+  }
+  app.ui.toast(added ? `Added ${added} material${added === 1 ? '' : 's'} to User Catalog > Materials > ${folder}.` : 'Every plan material is already in the User Catalog.', added ? 'success' : 'info');
+  return added;
+}
+
+/** Delete a material from the User Catalog. Plans that use it keep their own copy. */
+export async function deleteFromLibrary(app: App, id: string): Promise<boolean> {
+  const list = userEntries();
+  const i = list.findIndex((e) => e.material.id === id);
+  if (i < 0) return false;
+  const name = list[i].material.name;
+  if (!(await app.ui.confirm(`Delete "${name}" from the User Catalog? Plans that use it keep their own copy.`, 'Delete'))) return false;
+  const [gone] = list.splice(i, 1);
+  if (!persist()) {
+    list.splice(i, 0, gone);
+    app.ui.toast('The User Catalog could not be saved.', 'error');
+    return false;
+  }
+  unregisterOriginal(id, app.store.data);
+  app.ui.toast(`Deleted ${name} from the User Catalog.`, 'success');
+  return true;
+}
+
+/** Open Object on a User Catalog material: edit it in Define Material (the library entry, not a plan copy). */
+export async function editLibraryMaterial(app: App, id: string): Promise<boolean> {
+  const entry = userEntries().find((e) => e.material.id === id);
+  if (!entry) return false;
+  let newImage: UserImage | null = null;
+  const { defineMaterialDialog } = await import('./define');
+  const out = await defineMaterialDialog(app, JSON.parse(JSON.stringify(entry.material)), {
+    note: 'User Catalog material: changes apply to the library. Plans that already use it keep their own copy.',
+    storeImage: (name, img, tile) => {
+      newImage = { id: newId('txu'), name, dataUrl: img.dataUrl, width: tile[0], height: tile[1] };
+      return newImage.id;
+    },
+  });
+  if (!out) return false;
+  const before = JSON.stringify(entry);
+  out.id = id;
+  entry.material = out;
+  if (newImage) entry.image = newImage;
+  else if (!out.texture?.startsWith('asset:') || out.texture.slice(6) !== entry.image?.id) delete entry.image;
+  if (!persist()) {
+    Object.assign(entry, JSON.parse(before));
+    app.ui.toast('The User Catalog could not be saved.', 'error');
+    return false;
+  }
+  registerOriginal(customDef(out, undefined, true));
+  return true;
+}
+
+/** Library Browser contextual menu rows for a material (User Catalog ones can be opened and deleted). */
+export function libraryItemActions(app: App, id: string): { label: string; run: () => void; separator?: boolean }[] {
+  if (!userEntries().some((e) => e.material.id === id)) return [];
+  return [
+    { label: 'Open Object…', separator: true, run: () => void editLibraryMaterial(app, id) },
+    { label: 'Delete', run: () => void deleteFromLibrary(app, id) },
+  ];
 }
 
 /**
