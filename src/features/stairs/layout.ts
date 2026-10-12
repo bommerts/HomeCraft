@@ -14,6 +14,7 @@ import {
   RAMP_MAX_RISE,
   RAMP_SLOPE,
   TREAD_THICKNESS,
+  WALKLINE,
   riserCount,
   splitOf,
   type Stair,
@@ -111,7 +112,27 @@ export interface SideSeg {
   /** Flights: tread depth and first tread index. */
   t?: number;
   j0?: number;
+  /**
+   * Railing section the edge belongs to: "f1" / "f2" (first / second flight),
+   * "land-side", "land-back", "land-far" (landing edges), "gap" (the landing
+   * edge between U flights), "winders", "arc". Several edges may share one.
+   */
+  key: string;
+  /** The edge was cut short at its start (a railing piece ending at a wall): a post there stands on the tread. */
+  cutA?: boolean;
 }
+
+/** Labels of railing sections (Railing panel). */
+export const SECTION_LABELS: Record<string, string> = {
+  f1: 'flight',
+  f2: 'upper flight',
+  'land-side': 'landing side',
+  'land-back': 'landing back',
+  'land-far': 'landing far side',
+  gap: 'landing between flights',
+  winders: 'winders',
+  arc: 'curve',
+};
 
 /** A newel post: bottom (standing surface) and reference height (rail top = top + rail height). */
 export interface Post {
@@ -208,7 +229,7 @@ function flightTreads(f: FlightPiece, rH: number, piece: number): TreadGeom[] {
   return out;
 }
 
-function flightSides(f: FlightPiece, rH: number, piece: number, rise: number): { left: SideSeg; right: SideSeg } {
+function flightSides(f: FlightPiece, rH: number, piece: number, rise: number, key = 'f1'): { left: SideSeg; right: SideSeg } {
   const ha = f.ramp ? 0 : (f.j0 + 1) * rH;
   const hb = f.ramp ? rise : (f.j0 + f.m + 1) * rH;
   const floor = f.ramp ? 0 : f.j0 * rH;
@@ -216,8 +237,8 @@ function flightSides(f: FlightPiece, rH: number, piece: number, rise: number): {
   const end = scale(f.dir, f.len);
   const r0 = add(f.a, scale(f.across, f.width));
   return {
-    left: { a: f.a, b: add(f.a, end), ha, hb, kind, inward: f.across, piece, floor, t: f.t, j0: f.j0 },
-    right: { a: r0, b: add(r0, end), ha, hb, kind, inward: scale(f.across, -1), piece, floor, t: f.t, j0: f.j0 },
+    left: { a: f.a, b: add(f.a, end), ha, hb, kind, inward: f.across, piece, floor, t: f.t, j0: f.j0, key },
+    right: { a: r0, b: add(r0, end), ha, hb, kind, inward: scale(f.across, -1), piece, floor, t: f.t, j0: f.j0, key },
   };
 }
 
@@ -238,8 +259,8 @@ function flightPath(f: FlightPiece, piece: number): PathPart {
   return { piece, pts: [c, add(c, scale(f.dir, f.len))] };
 }
 
-function flat(a: Vec2, b: Vec2, h: number, inward: Vec2, piece: number): SideSeg {
-  return { a, b, ha: h, hb: h, kind: 'flat', inward, piece, floor: h };
+function flat(a: Vec2, b: Vec2, h: number, inward: Vec2, piece: number, key: string): SideSeg {
+  return { a, b, ha: h, hb: h, kind: 'flat', inward, piece, floor: h, key };
 }
 
 
@@ -260,7 +281,7 @@ function angleBetween(a: Vec2, b: Vec2): number {
 export function sidePosts(segs: SideSeg[], rH: number, opts: { toFloorAtJumps?: boolean } = {}): Post[] {
   const posts: Post[] = [];
   if (!segs.length) return posts;
-  const startBottom = (s: SideSeg): number => Math.max(0, surfaceUnder(s.ha, rH, s.kind) - (s.kind === 'flight' ? rH : 0));
+  const startBottom = (s: SideSeg): number => Math.max(0, surfaceUnder(s.ha, rH, s.kind) - (s.kind === 'flight' && !s.cutA ? rH : 0));
   posts.push({ p: segs[0].a, bottom: startBottom(segs[0]), top: segs[0].ha });
   for (let i = 1; i < segs.length; i++) {
     const prev = segs[i - 1];
@@ -336,9 +357,21 @@ function finishSides(L: StairLayout, opts: { toFloorAtJumps?: boolean } = {}): v
   L.right.posts = sidePosts(L.right.segs, L.rH, opts);
 }
 
-/** Find the break line: across the tread whose top first reaches 4' above the base. */
-function computeBreak(L: StairLayout): void {
+/**
+ * Find the break line: across the tread whose top first reaches 4' above
+ * the base, or `at` (Chief's Distance from Start) along the centre line.
+ */
+function computeBreak(L: StairLayout, at?: number): void {
   if (L.type === 'ramp' || L.type === 'landing' || L.rH <= 0) return;
+  if (at !== undefined) {
+    const hit = pathPointAt(L, at);
+    if (!hit) return;
+    const p = L.pieces[hit.piece];
+    if (!p) return;
+    if (p.kind === 'poly') L.brk = { piece: hit.piece, a: p.front[0], b: p.front[1], normal: null };
+    else L.brk = flightBreak(p, hit.piece, dot(sub(hit.p, p.a), p.dir));
+    return;
+  }
   const lastJ = L.treads.length ? Math.max(...L.treads.map((t) => t.j)) : -1;
   const jb = Math.max(0, Math.ceil(BREAK_HEIGHT / L.rH - 1e-9) - 1);
   if (jb >= lastJ) return;
@@ -349,10 +382,14 @@ function computeBreak(L: StairLayout): void {
     L.brk = { piece: pieceIndex, a: p.front[0], b: p.front[1], normal: null };
     return;
   }
+  L.brk = flightBreak(p, pieceIndex, (jb - p.j0 + 0.5) * p.t);
+}
+
+/** The slanted (30°) break line across a flight, centred `uc` up the flight. */
+function flightBreak(p: FlightPiece, pieceIndex: number, uc: number): BreakLine {
   const w = p.width;
   let sl = ((w + 4) / 2) * TAN30;
   if (p.len < 2 * sl + 1) sl = 0;
-  let uc = (jb - p.j0 + 0.5) * p.t;
   uc = Math.max(sl, Math.min(p.len - sl, uc));
   const a = add(add(p.a, scale(p.dir, uc - sl)), scale(p.across, -2));
   const b = add(add(p.a, scale(p.dir, uc + sl)), scale(p.across, w + 2));
@@ -360,7 +397,39 @@ function computeBreak(L: StairLayout): void {
   const ln = Math.hypot(n.x, n.y) || 1;
   n = scale(n, 1 / ln);
   if (dot(n, p.dir) < 0) n = scale(n, -1);
-  L.brk = { piece: pieceIndex, a, b, normal: n };
+  return { piece: pieceIndex, a, b, normal: n };
+}
+
+/** The point `at` along the centre line (from the front of the stair) and its piece; null past the top. */
+function pathPointAt(L: StairLayout, at: number): { p: Vec2; piece: number } | null {
+  let left = Math.max(0, at);
+  for (const part of L.path) {
+    for (let i = 1; i < part.pts.length; i++) {
+      const a = part.pts[i - 1];
+      const b = part.pts[i];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (left <= len) return { p: len > 1e-9 ? add(a, scale(sub(b, a), left / len)) : a, piece: part.piece };
+      left -= len;
+    }
+  }
+  return null;
+}
+
+/** Distance along the centre line from the front of the stair to its break line (Distance from Start), or null. */
+export function breakDistance(L: StairLayout): number | null {
+  const brk = L.brk;
+  if (!brk) return null;
+  const m = scale(add(brk.a, brk.b), 0.5);
+  let s = 0;
+  for (const part of L.path) {
+    if (part.piece === brk.piece) {
+      const p = L.pieces[brk.piece];
+      if (p.kind === 'flight') return s + Math.max(0, dot(sub(m, part.pts[0]), p.dir));
+      return s;
+    }
+    for (let i = 1; i < part.pts.length; i++) s += Math.hypot(part.pts[i].x - part.pts[i - 1].x, part.pts[i].y - part.pts[i - 1].y);
+  }
+  return null;
 }
 
 function straightLayout(s: Stair, rise: number, opts: LayoutOptions): StairLayout {
@@ -445,7 +514,7 @@ function lLayout(s: Stair, rise: number, opts: LayoutOptions, winders: boolean):
     L.treads.push({ poly, front: [poly[0], poly[1]], top: h, j, landing: true, piece: pi });
     L.walk.push({ poly, height: () => h });
     L.path.push({ piece: pi, pts: [v(0, Y1), v(0, Y1 + w / 2), v(w / 2, Y1 + w / 2)] });
-    left.push(flat(v(-w / 2, Y1), v(-w / 2, Y1 + w), h, v(1, 0), pi), flat(v(-w / 2, Y1 + w), v(w / 2, Y1 + w), h, v(0, -1), pi));
+    left.push(flat(v(-w / 2, Y1), v(-w / 2, Y1 + w), h, v(1, 0), pi, 'land-side'), flat(v(-w / 2, Y1 + w), v(w / 2, Y1 + w), h, v(0, -1), pi, 'land-back'));
     j0f2 = m1 + 1;
   } else {
     const k = w * TAN30;
@@ -471,11 +540,12 @@ function lLayout(s: Stair, rise: number, opts: LayoutOptions, winders: boolean):
       L.path.push({ piece: first + i, pts });
     });
     const H = (x: number): number => (m1 + x) * rH;
+    const key = 'winders';
     left.push(
-      { a: v(-w / 2, Y1), b: v(-w / 2, Y1 + k), ha: H(1), hb: H(2), kind: 'winder', inward: v(1, 0), piece: first, floor: H(0) },
-      { a: v(-w / 2, Y1 + k), b: v(-w / 2, Y1 + w), ha: H(2), hb: H(2.5), kind: 'winder', inward: v(1, 0), piece: first + 1, floor: H(1) },
-      { a: v(-w / 2, Y1 + w), b: v(w / 2 - k, Y1 + w), ha: H(2.5), hb: H(3), kind: 'winder', inward: v(0, -1), piece: first + 1, floor: H(1) },
-      { a: v(w / 2 - k, Y1 + w), b: v(w / 2, Y1 + w), ha: H(3), hb: H(4), kind: 'winder', inward: v(0, -1), piece: first + 2, floor: H(2) },
+      { a: v(-w / 2, Y1), b: v(-w / 2, Y1 + k), ha: H(1), hb: H(2), kind: 'winder', inward: v(1, 0), piece: first, floor: H(0), key },
+      { a: v(-w / 2, Y1 + k), b: v(-w / 2, Y1 + w), ha: H(2), hb: H(2.5), kind: 'winder', inward: v(1, 0), piece: first + 1, floor: H(1), key },
+      { a: v(-w / 2, Y1 + w), b: v(w / 2 - k, Y1 + w), ha: H(2.5), hb: H(3), kind: 'winder', inward: v(0, -1), piece: first + 1, floor: H(1), key },
+      { a: v(w / 2 - k, Y1 + w), b: v(w / 2, Y1 + w), ha: H(3), hb: H(4), kind: 'winder', inward: v(0, -1), piece: first + 2, floor: H(2), key },
     );
     j0f2 = m1 + 3;
   }
@@ -485,7 +555,7 @@ function lLayout(s: Stair, rise: number, opts: LayoutOptions, winders: boolean):
   L.treads.push(...flightTreads(f2, rH, pi2));
   L.walk.push(flightWalk(f2, rH, rise));
   L.path.push(flightPath(f2, pi2));
-  const s2 = flightSides(f2, rH, pi2, rise);
+  const s2 = flightSides(f2, rH, pi2, rise, 'f2');
   left.push(s2.left);
   right.push(s2.right);
   L.left.segs = left;
@@ -500,12 +570,13 @@ function uLayout(s: Stair, rise: number, opts: LayoutOptions): StairLayout {
   const w = s.width;
   const g = Math.max(0, s.gap ?? 4);
   const L = emptyLayout('u', w);
-  const n = Math.max(3, riserCount(s, rise, opts.defaults));
+  const splitLanding = !!s.splitLanding;
+  const n = Math.max(splitLanding ? 4 : 3, riserCount(s, rise, opts.defaults));
   const rH = rise / n;
   const t = s.tread;
-  const split = splitOf({ type: 'u', split: s.split }, n);
+  const split = splitOf({ type: 'u', split: s.split, splitLanding }, n);
   const m1 = split - 1;
-  const m2 = n - split - 1;
+  const m2 = n - split - (splitLanding ? 2 : 1);
   const Y1 = m1 * t;
   const W = w / 2 + g + w;
   Object.assign(L, { n, rH, rise, t });
@@ -517,37 +588,61 @@ function uLayout(s: Stair, rise: number, opts: LayoutOptions): StairLayout {
   L.path.push(flightPath(f1, 0));
   const j = m1;
   const h = (j + 1) * rH;
-  const poly = [v(-w / 2, Y1), v(W, Y1), v(W, Y1 + w), v(-w / 2, Y1 + w)];
-  const front: [Vec2, Vec2] = [v(-w / 2, Y1), v(w / 2, Y1)];
+  // One landing across the back, or (Split Landing) two, the second one riser higher.
+  const xm = splitLanding ? w / 2 + g / 2 : W;
+  const h2 = splitLanding ? h + rH : h;
   const pi = 1;
+  const poly = [v(-w / 2, Y1), v(xm, Y1), v(xm, Y1 + w), v(-w / 2, Y1 + w)];
+  const front: [Vec2, Vec2] = [v(-w / 2, Y1), v(w / 2, Y1)];
   L.pieces.push({ kind: 'poly', poly, front, j, landing: true });
   L.treads.push({ poly, front, top: h, j, landing: true, piece: pi });
   L.walk.push({ poly, height: () => h });
-  L.path.push({ piece: pi, pts: [v(0, Y1), v(0, Y1 + w / 2), v(W - w / 2, Y1 + w / 2), v(W - w / 2, Y1)] });
-  const f2 = flight(v(W, Y1), v(0, -1), v(-1, 0), w, m2, t, m1 + 1);
-  const pi2 = 2;
+  let pi2 = 2;
+  if (splitLanding) {
+    const poly2 = [v(xm, Y1), v(W, Y1), v(W, Y1 + w), v(xm, Y1 + w)];
+    const front2: [Vec2, Vec2] = [v(xm, Y1 + w), v(xm, Y1)];
+    L.pieces.push({ kind: 'poly', poly: poly2, front: front2, j: j + 1, landing: true });
+    L.treads.push({ poly: poly2, front: front2, top: h2, j: j + 1, landing: true, piece: 2 });
+    L.walk.push({ poly: poly2, height: () => h2 });
+    L.path.push({ piece: pi, pts: [v(0, Y1), v(0, Y1 + w / 2), v(xm, Y1 + w / 2)] });
+    L.path.push({ piece: 2, pts: [v(xm, Y1 + w / 2), v(W - w / 2, Y1 + w / 2), v(W - w / 2, Y1)] });
+    pi2 = 3;
+  } else {
+    L.path.push({ piece: pi, pts: [v(0, Y1), v(0, Y1 + w / 2), v(W - w / 2, Y1 + w / 2), v(W - w / 2, Y1)] });
+  }
+  const f2 = flight(v(W, Y1), v(0, -1), v(-1, 0), w, m2, t, m1 + (splitLanding ? 2 : 1));
   L.pieces.push(f2);
   L.treads.push(...flightTreads(f2, rH, pi2));
   L.walk.push(flightWalk(f2, rH, rise));
   L.path.push(flightPath(f2, pi2));
-  const s2 = flightSides(f2, rH, pi2, rise);
+  const s2 = flightSides(f2, rH, pi2, rise, 'f2');
+  const pl2 = splitLanding ? 2 : pi;
   L.left.segs = [
     ...(m1 > 0 ? [s1.left] : []),
-    flat(v(-w / 2, Y1), v(-w / 2, Y1 + w), h, v(1, 0), pi),
-    flat(v(-w / 2, Y1 + w), v(W, Y1 + w), h, v(0, -1), pi),
-    flat(v(W, Y1 + w), v(W, Y1), h, v(-1, 0), pi),
+    flat(v(-w / 2, Y1), v(-w / 2, Y1 + w), h, v(1, 0), pi, 'land-side'),
+    ...(splitLanding
+      ? [flat(v(-w / 2, Y1 + w), v(xm, Y1 + w), h, v(0, -1), pi, 'land-back'), flat(v(xm, Y1 + w), v(W, Y1 + w), h2, v(0, -1), pl2, 'land-back')]
+      : [flat(v(-w / 2, Y1 + w), v(W, Y1 + w), h, v(0, -1), pi, 'land-back')]),
+    flat(v(W, Y1 + w), v(W, Y1), h2, v(-1, 0), pl2, 'land-far'),
     s2.left,
   ];
-  L.right.segs = [...(m1 > 0 ? [s1.right] : []), ...(g > 0.5 ? [flat(v(w / 2, Y1), v(w / 2 + g, Y1), h, v(0, 1), pi)] : []), s2.right];
+  const gapSegs: SideSeg[] =
+    g <= 0.5
+      ? []
+      : splitLanding
+        ? [flat(v(w / 2, Y1), v(xm, Y1), h, v(0, 1), pi, 'gap'), flat(v(xm, Y1), v(w / 2 + g, Y1), h2, v(0, 1), pl2, 'gap')]
+        : [flat(v(w / 2, Y1), v(w / 2 + g, Y1), h, v(0, 1), pi, 'gap')];
+  L.right.segs = [...(m1 > 0 ? [s1.right] : []), ...gapSegs, s2.right];
   L.bottom = [v(-w / 2, 0), v(w / 2, 0)];
   L.top = [add(f2.a, scale(f2.dir, f2.len)), add(add(f2.a, scale(f2.dir, f2.len)), scale(f2.across, w))];
   finishSides(L);
   return L;
 }
 
-/** Radius of the walkline of an arc stair. */
-export function walklineRadius(s: Pick<Stair, 'innerRadius' | 'width'>): number {
-  return (s.innerRadius ?? 0) + s.width / 2;
+/** Radius of the walkline of an arc stair (Chief: 12" from the inner edge; spirals: the centre of the tread). */
+export function walklineRadius(s: Pick<Stair, 'innerRadius' | 'width' | 'walkline' | 'type'>): number {
+  if (s.type === 'spiral') return (s.innerRadius ?? 0) + s.width / 2;
+  return (s.innerRadius ?? 0) + Math.min(s.width, s.walkline ?? WALKLINE);
 }
 
 function arcLayout(s: Stair, rise: number, opts: LayoutOptions): StairLayout {
@@ -559,7 +654,9 @@ function arcLayout(s: Stair, rise: number, opts: LayoutOptions): StairLayout {
   const n = Math.max(2, riserCount(s, rise, opts.defaults));
   const m = n - 1;
   const rH = rise / n;
-  const rw = r0 + w / 2;
+  // Treads are measured on the walkline; the direction arrow runs down the centre.
+  const rw = walklineRadius({ ...s, innerRadius: r0 });
+  const rc = r0 + w / 2;
   const da = spiral ? ((s.treadAngle ?? 30) * Math.PI) / 180 : s.tread / rw;
   const sign: 1 | -1 = s.turn === 'left' ? 1 : -1;
   const a0 = sign === -1 ? Math.PI : 0;
@@ -590,13 +687,13 @@ function arcLayout(s: Stair, rise: number, opts: LayoutOptions): StairLayout {
       },
     });
     const pts: Vec2[] = [];
-    for (let k = 0; k <= steps; k++) pts.push(at(p0 + ((p1 - p0) * k) / steps, rw));
+    for (let k = 0; k <= steps; k++) pts.push(at(p0 + ((p1 - p0) * k) / steps, rc));
     L.path.push({ piece: i, pts });
     const radial = (phi: number): Vec2 => v(Math.cos(a0 + sign * phi), Math.sin(a0 + sign * phi));
     const ha = (i + 1) * rH;
     const hb = (i + 2) * rH;
-    outerSegs.push({ a: at(p0, r1), b: at(p1, r1), ha, hb, kind: 'winder', inward: scale(radial(mid), -1), piece: i, floor: i * rH });
-    if (!spiral) innerSegs.push({ a: at(p0, r0), b: at(p1, r0), ha, hb, kind: 'winder', inward: radial(mid), piece: i, floor: i * rH });
+    outerSegs.push({ a: at(p0, r1), b: at(p1, r1), ha, hb, kind: 'winder', inward: scale(radial(mid), -1), piece: i, floor: i * rH, key: 'arc' });
+    if (!spiral) innerSegs.push({ a: at(p0, r0), b: at(p1, r0), ha, hb, kind: 'winder', inward: radial(mid), piece: i, floor: i * rH, key: 'arc' });
   }
   // Turning right (clockwise going up) the centre is on the climber's right.
   if (sign === -1) {
@@ -684,7 +781,7 @@ export function layoutStair(s: Stair, rise: number, opts: LayoutOptions = {}): S
       L = straightLayout(s, r, opts);
   }
   L.treadThickness = s.treadThickness ?? TREAD_THICKNESS;
-  computeBreak(L);
+  computeBreak(L, s.breakAt);
   return L;
 }
 

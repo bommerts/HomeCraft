@@ -146,7 +146,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
   stairs: {
     family: 'family.stairs',
     label: 'Stairs',
-    children: ['stair', 'stair-l', 'stair-u', 'stair-curved', 'stair-winder', 'stair-spiral', 'landing', 'ramp'],
+    children: ['stair', 'stair-straight', 'stair-l', 'stair-u', 'stair-curved', 'stair-winder', 'stair-spiral', 'landing', 'ramp'],
     defaults: 'stairs',
   },
   roof: {

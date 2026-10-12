@@ -7,9 +7,10 @@
 
 import { add, cross, dist, dot, norm, polygonArea, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
 import type { Level, PlanData } from '../../core/model';
-import { spiralWellHalf, toPlan, type StairLayout } from './layout';
+import { dirToPlan, spiralWellHalf, toPlan, type StairLayout } from './layout';
 import { stairInfo, stairsOn } from './heights';
-import { stairDefaults } from './model';
+import { stairDefaults, type Stair } from './model';
+import { stairRails } from './railsides';
 
 export interface Rect {
   x0: number;
@@ -19,13 +20,34 @@ export interface Rect {
 }
 
 export interface GuardRun {
+  /** The stretch of the opening's outline the guard runs along. */
   a: Vec2;
   b: Vec2;
   /** Unit normal pointing away from the opening (onto the floor). */
   out: Vec2;
   /** Stair whose railing settings the guard uses. */
   stairId: string;
+  /**
+   * The guard's centre line: set in from the outline by GUARD_INSET so it
+   * lines up with the stairs' own railings below (one balustrade, not two
+   * side by side), with the ends of runs meeting at corners.
+   */
+  ra: Vec2;
+  rb: Vec2;
+  /**
+   * Where the guard runs along a railed edge of the stair below: that
+   * railing's handrail top (absolute) at ra and rb. The guard's infill stays
+   * above it, so the stair's railing rises into the guard instead of
+   * doubling it.
+   */
+  follow?: { ya: number; yb: number };
+  /** Build newels at ra / rb (not where the stair's own railing continues). */
+  postA: boolean;
+  postB: boolean;
 }
+
+/** How far guards sit in from the opening's edge (the stairs' rail inset). */
+export const GUARD_INSET = 1.75;
 
 export interface Stairwell {
   /** Openings (plan polygons) cut from the upper floor and the ceiling below, inset a hair so they never touch walls. */
@@ -273,6 +295,79 @@ function collinearCover(a: Vec2, u: Vec2, p: Vec2, q: Vec2, tol: number, pad: nu
 }
 
 // ---------------------------------------------------------------------------
+// Railed stair edges
+
+/** A railed edge of a stair (plan), with the handrail top (absolute) at each end. */
+export interface RailedEdge {
+  a: Vec2;
+  b: Vec2;
+  ya: number;
+  yb: number;
+  /** Unit vector into the stair. */
+  inward: Vec2;
+}
+
+/** The railed edges of the stairs on a level (after walls and section settings). */
+export function railedEdges(d: PlanData, levelId: string): RailedEdge[] {
+  return railedEdgesOf(d, stairsOn(d, levelId));
+}
+
+/** The railed edges of some stairs. */
+export function railedEdgesOf(d: PlanData, stairs: Stair[]): RailedEdge[] {
+  const def = stairDefaults(d);
+  const out: RailedEdge[] = [];
+  for (const s of stairs) {
+    if (s.type === 'landing') continue;
+    const info = stairInfo(d, s);
+    const rails = stairRails(d, info);
+    const H = s.railHeight ?? def.railHeight;
+    const HL = s.landingRailHeight ?? H;
+    for (const side of [rails.left, rails.right]) {
+      for (const seg of side.segs) {
+        const h = seg.kind === 'flat' ? HL : H;
+        out.push({
+          a: toPlan(info.f, seg.a),
+          b: toPlan(info.f, seg.b),
+          ya: info.h.base + seg.ha + h,
+          yb: info.h.base + seg.hb + h,
+          inward: dirToPlan(info.f, seg.inward),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Stretches [s0, s1] of the line a + u*s (s in [0, len]) that run along a
+ * railed stair edge `off` inches out from it on the stair's outside, with
+ * the stair's handrail top at s.
+ */
+export function followStretches(a: Vec2, u: Vec2, len: number, out: Vec2, railed: RailedEdge[], off = 0): { s0: number; s1: number; at: (s: number) => number }[] {
+  const res: { s0: number; s1: number; at: (s: number) => number }[] = [];
+  for (const r of railed) {
+    if (dot(r.inward, out) > -0.9) continue;
+    // The stair's edge moved out to the line (which is `off` outside it).
+    const edgeA = add(r.a, scale(out, off));
+    const edgeB = add(r.b, scale(out, off));
+    const c = collinearCover(a, u, edgeA, edgeB, 0.75, 0);
+    if (!c) continue;
+    const rl = dist(r.a, r.b);
+    if (rl < 1e-6) continue;
+    const ru = scale(sub(r.b, r.a), 1 / rl);
+    const at = (s: number): number => {
+      const p = add(add(a, scale(u, s)), scale(out, -off));
+      const t = Math.max(0, Math.min(1, dot(sub(p, r.a), ru) / rl));
+      return r.ya + (r.yb - r.ya) * t;
+    };
+    const s0 = Math.max(0, c[0]);
+    const s1 = Math.min(len, c[1]);
+    if (s1 - s0 > 1) res.push({ s0, s1, at });
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------------------
 // Stairwell of a level
 
 /**
@@ -287,7 +382,9 @@ export function stairwellFor(d: PlanData, upper: Level, rooms?: Vec2[][]): Stair
   const groups = new Map<number, { angle: number; rects: Rect[]; ids: string[] }>();
   const curved: { poly: Vec2[]; id: string }[] = [];
   const arrivals: { a: Vec2; b: Vec2; id: string }[] = [];
-  for (const s of stairsOn(d, lower.id)) {
+  // Stairs coming up from the floor below, and stairs drawn down from this floor through it.
+  const sources = [...stairsOn(d, lower.id).filter((s) => !s.down), ...stairsOn(d, upper.id).filter((s) => s.down && s.type !== 'landing')];
+  for (const s of sources) {
     if (s.autoStairwell === false) continue;
     const info = stairInfo(d, s);
     const underside = upper.elevation - upper.floorThickness - info.h.base;
@@ -310,17 +407,29 @@ export function stairwellFor(d: PlanData, upper: Level, rooms?: Vec2[][]): Stair
       g.ids.push(s.id);
     }
     for (const poly of parts.polys) curved.push({ poly: poly.map((p) => toPlan(info.f, p)), id: s.id });
-    if (info.h.reachesAbove) for (const [a, b] of info.L.exits ?? [info.L.top]) arrivals.push({ a: toPlan(info.f, a), b: toPlan(info.f, b), id: s.id });
+    if (info.h.reachesAbove || (s.down && s.levelId === upper.id)) for (const [a, b] of info.L.exits ?? [info.L.top]) arrivals.push({ a: toPlan(info.f, a), b: toPlan(info.f, b), id: s.id });
   }
   const outlines: { poly: Vec2[]; id: string }[] = [];
+  const railed = railedEdgesOf(d, sources);
   for (const g of groups.values()) {
     const c = Math.cos(g.angle);
     const sn = Math.sin(g.angle);
     const back = (p: Vec2): Vec2 => ({ x: p.x * c - p.y * sn, y: p.x * sn + p.y * c });
     for (const loop of unionRects(g.rects)) {
       const poly = loop.map(back);
-      // The stair whose rectangle holds the loop supplies the railing style.
-      const id = g.ids[0];
+      // The stair with most of its opening in the loop owns it (its railing style, its 3D).
+      const share = new Map<string, number>();
+      g.rects.forEach((r, k) => {
+        if (pointInPolygon({ x: (r.x0 + r.x1) / 2, y: (r.y0 + r.y1) / 2 }, loop)) share.set(g.ids[k], (share.get(g.ids[k]) ?? 0) + area(r));
+      });
+      let id = g.ids[0];
+      let most = -1;
+      for (const [sid, a] of share) {
+        if (a > most) {
+          most = a;
+          id = sid;
+        }
+      }
       outlines.push({ poly, id });
     }
   }
@@ -328,10 +437,12 @@ export function stairwellFor(d: PlanData, upper: Level, rooms?: Vec2[][]): Stair
   if (!outlines.length) return EMPTY;
   const walls = d.walls.filter((w) => w.levelId === upper.id);
   const guards: GuardRun[] = [];
+  const floorY = upper.elevation;
   for (const o of outlines) {
     const poly = polygonArea(o.poly) > 0 ? o.poly : [...o.poly].reverse();
     // No floor above (no room there): nothing to guard.
     if (rooms && !rooms.some((r) => poly.some((p) => pointInPolygon(p, r)) || pointInPolygon(interiorPoint(poly), r))) continue;
+    const runs: GuardRun[] = [];
     for (let e = 0; e < poly.length; e++) {
       const a = poly[e];
       const b = poly[(e + 1) % poly.length];
@@ -352,17 +463,94 @@ export function stairwellFor(d: PlanData, upper: Level, rooms?: Vec2[][]): Stair
         const c = collinearCover(a, u, w.a, w.b, w.thickness / 2 + 2, w.thickness / 2);
         if (c) cuts.push(c);
       }
+      // Railed stair edges below this edge of the opening.
+      const follows = followStretches(a, u, len, out, railed);
       for (const [s0, s1] of subtractIntervals(len, cuts)) {
         if (s1 - s0 < 2) continue;
-        guards.push({ a: add(a, scale(u, s0)), b: add(a, scale(u, s1)), out, stairId: o.id });
+        // Split at the ends of the railed stretches.
+        const marks = [s0, s1, ...follows.flatMap((f) => [f.s0, f.s1]).filter((m) => m > s0 + 1 && m < s1 - 1)].sort((x, y) => x - y);
+        for (let k = 0; k + 1 < marks.length; k++) {
+          const p0 = marks[k];
+          const p1 = marks[k + 1];
+          if (p1 - p0 < 1e-3) continue;
+          const mid = (p0 + p1) / 2;
+          const f = follows.find((x) => mid > x.s0 && mid < x.s1);
+          const pa = add(a, scale(u, p0));
+          const pb = add(a, scale(u, p1));
+          const run: GuardRun = { a: pa, b: pb, out, stairId: o.id, ra: pa, rb: pb, postA: true, postB: true };
+          if (f) {
+            run.follow = { ya: f.at(p0), yb: f.at(p1) };
+            // Where the stair's handrail is up at the guard, its own newel and rail carry on.
+            run.postA = f.at(p0) < floorY + 1;
+            run.postB = f.at(p1) < floorY + 1;
+          }
+          runs.push(run);
+        }
       }
     }
+    // A guard stands on floor: none where the opening runs into a room
+    // without one (Open Below) or out of the house.
+    const floored = rooms ? runs.flatMap((r) => onFloor(r, rooms)) : runs;
+    joinGuardCorners(floored, GUARD_INSET);
+    guards.push(...floored);
   }
   return {
     holes: outlines.map((o) => offsetPolygon(polygonArea(o.poly) > 0 ? o.poly : [...o.poly].reverse(), -0.25)),
     outlines: outlines.map((o) => o.poly),
     guards,
   };
+}
+
+/**
+ * Set the guards' centre lines `inset` into the opening; where two runs meet
+ * at a corner of the outline, their lines end where the offset lines cross.
+ */
+export function joinGuardCorners(runs: GuardRun[], inset: number): void {
+  for (const r of runs) {
+    const off = scale(r.out, -inset);
+    r.ra = add(r.a, off);
+    r.rb = add(r.b, off);
+  }
+  for (const r of runs) {
+    for (const q of runs) {
+      if (q === r || dist(r.b, q.a) > 0.01) continue;
+      const u = norm(sub(r.b, r.a));
+      const w = norm(sub(q.b, q.a));
+      const den = cross(u, w);
+      if (Math.abs(den) < 1e-6) continue;
+      // r.rb + u * t on q's offset line.
+      const t = cross(sub(q.ra, r.rb), w) / den;
+      const p = add(r.rb, scale(u, t));
+      r.rb = p;
+      q.ra = p;
+    }
+  }
+}
+
+/** The parts of a guard run with floor (a room) just outside them. */
+function onFloor(r: GuardRun, rooms: Vec2[][]): GuardRun[] {
+  const len = dist(r.a, r.b);
+  const steps = Math.max(1, Math.ceil(len / 2));
+  const at = (t: number): Vec2 => add(r.a, scale(sub(r.b, r.a), t));
+  const floor = (t: number): boolean => rooms.some((room) => pointInPolygon(add(at(t), scale(r.out, 4)), room));
+  // Sample the middles of short steps; runs of floored steps become guards.
+  const spans: [number, number][] = [];
+  for (let k = 0; k < steps; k++) {
+    if (!floor((k + 0.5) / steps)) continue;
+    const last = spans[spans.length - 1];
+    if (last && Math.abs(last[1] - k / steps) < 1e-9) last[1] = (k + 1) / steps;
+    else spans.push([k / steps, (k + 1) / steps]);
+  }
+  if (spans.length === 1 && spans[0][0] === 0 && spans[0][1] === 1) return [r];
+  return spans
+    .filter(([t0, t1]) => (t1 - t0) * len >= 2)
+    .map(([t0, t1]): GuardRun => {
+      const a = at(t0);
+      const b = at(t1);
+      const out: GuardRun = { ...r, a, b, ra: a, rb: b, postA: t0 > 0 || r.postA, postB: t1 < 1 || r.postB };
+      if (r.follow) out.follow = { ya: r.follow.ya + (r.follow.yb - r.follow.ya) * t0, yb: r.follow.ya + (r.follow.yb - r.follow.ya) * t1 };
+      return out;
+    });
 }
 
 /** A point inside a polygon (centroid of a triangle at a convex vertex, falling back to the vertex average). */

@@ -1,25 +1,34 @@
-// Stair tools (toolbar group "Stairs", menu Build > Stairs):
-//   Straight Stair (S) — drag from the bottom toward the top; a click places
-//                        a full-height stair facing the preview's direction.
-//   L-Shaped, Winder, U-Shaped, Spiral and Curved stairs — click to place
-//                        (drag to aim the first flight).
-//   Ramp               — drag its length (1:12); a click places a 30" ramp.
-//   Landing            — click for a 39" square; drag a rectangle.
-// Stairs snap their sides to nearby wall faces; a side against a wall gets
-// no railing. R rotates the preview by 90°.
+// Stair tools (toolbar group "Stairs", menu Build > Stairs) [M p.775-780]:
+//   Draw Stairs       — drag from the bottom toward the top (Alt: drag a
+//                       stair going down, DN, from this floor); a click
+//                       places a full-height stair facing the preview's way.
+//                       Treads never get shallower than the code minimum: a
+//                       short drag makes a longer stair, not a steep one.
+//   Straight Stairs   — the preview follows the pointer; a click places a
+//                       stair up to the next floor, or, near the low side of
+//                       a landing, a stair up to that landing.
+//   L-Shaped, U-Shaped — the New Shaped Staircase dialog (direction, winders,
+//                       gap, split landing) opens with the tool; a click
+//                       places the stair, its landing snapping into a room
+//                       corner near the pointer (drag to aim the first flight).
+//   Winder, Spiral, Curved stairs — click to place (drag to aim).
+//   Ramp              — drag its length (1:12); a click places a 30' ramp.
+//   Landing           — click for a 39" square; drag a rectangle.
+// Stairs snap their sides to nearby wall faces (Ctrl: no snapping); edges
+// against a wall get no railing. R rotates the preview by 90°.
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import { cross, dist, dot, norm, sub, type Vec2 } from '../../core/geometry';
 import { newId } from '../../core/model';
-import { registerTool, type Field, type PropSection, type ToolPointer } from '../../core/registry';
+import { registerTool, type Field, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { lengthDimension } from '../walls/index';
 import { drawStairSymbol } from './draw2d';
 import { riserSummary, rotationOf } from './entity';
-import { resolveHeights, stairInfo, startPoint, treadForRun } from './heights';
-import { footprint, layoutBounds, toLocal, toPlan, type SidePath } from './layout';
-import { RAIL_STYLE_LABELS, TYPE_LABELS, clampStair, isTurning, makeStair, stairDefaults, type RailStyle, type Stair, type StairType } from './model';
+import { fitRun, landingHeight, riseRunIssues, stairInfo, stairsOn, startPoint } from './heights';
+import { footprint, layoutBounds, stairFrame, toLocal, toPlan } from './layout';
+import { RAIL_STYLE_LABELS, TYPE_LABELS, bestFitRisers, clampStair, isTurning, makeStair, stairDefaults, type RailStyle, type Stair, type StairType } from './model';
 
 // ---------------------------------------------------------------------------
 // Settings for new stairs (shared by the stair tools; start from plan defaults)
@@ -29,19 +38,48 @@ interface NewStairSettings {
   tread: number | null;
   rails: 'both' | 'left' | 'right' | 'none';
   railStyle: RailStyle | null;
-  turn: 'left' | 'right';
 }
 
-const settings: NewStairSettings = { width: {}, tread: null, rails: 'both', railStyle: null, turn: 'right' };
+const settings: NewStairSettings = { width: {}, tread: null, rails: 'both', railStyle: null };
+
+/** Chief's New Shaped Staircase dialog settings (global, kept between sessions). */
+export interface ShapedSettings {
+  /** Default Direction going up: clockwise = turning right. */
+  turn: 'left' | 'right';
+  winders: boolean;
+  gap: number;
+  splitLanding: boolean;
+  onlyOnDoubleClick: boolean;
+}
+
+const SHAPED_KEY = 'stairs.newShaped';
+const SHAPED_DEFAULTS: ShapedSettings = { turn: 'right', winders: false, gap: 4, splitLanding: false, onlyOnDoubleClick: false };
+
+export function shapedSettings(app: App): ShapedSettings {
+  const raw = app.prefs.get(SHAPED_KEY) as Partial<ShapedSettings> | undefined;
+  const s = { ...SHAPED_DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) };
+  if (s.turn !== 'left') s.turn = 'right';
+  if (!(typeof s.gap === 'number' && s.gap >= 0 && s.gap <= 120)) s.gap = SHAPED_DEFAULTS.gap;
+  return s;
+}
+
+function setShaped(app: App, patch: Partial<ShapedSettings>): void {
+  app.prefs.set(SHAPED_KEY, { ...shapedSettings(app), ...patch });
+}
 
 /** A new stair for the tools: plan defaults plus the tool settings. */
 function newStair(app: App, type: StairType, at: Vec2, rotation: number): Stair {
+  const shaped = shapedSettings(app);
   const s = makeStair(app.store.data, type, 'preview', app.levelId, Math.round(at.x * 1000) / 1000, Math.round(at.y * 1000) / 1000, rotation);
   const w = settings.width[type];
   if (w) s.width = w;
   if (settings.tread && type !== 'ramp' && type !== 'landing' && type !== 'spiral') s.tread = settings.tread;
   if (settings.railStyle) s.railStyle = settings.railStyle;
-  if (isTurning(s)) s.turn = settings.turn;
+  if (isTurning(s) && type !== 'spiral' && type !== 'curved') s.turn = shaped.turn;
+  if (type === 'u') {
+    s.gap = shaped.gap;
+    if (shaped.splitLanding) s.splitLanding = true;
+  }
   if (type !== 'landing' && type !== 'spiral') {
     s.railLeft = settings.rails === 'both' || settings.rails === 'left';
     s.railRight = settings.rails === 'both' || settings.rails === 'right';
@@ -56,7 +94,8 @@ function newStair(app: App, type: StairType, at: Vec2, rotation: number): Stair 
 /**
  * Shift a stair so edges of its footprint that run close and parallel to a
  * wall face sit against it (along the stair's local x only, or x and y).
- * Sides that end up against a wall lose their railing.
+ * Edges that end up against a wall lose their railing by themselves
+ * (railings are per section, see railsides.ts); open sides keep theirs.
  */
 export function snapToWalls(app: App, s: Stair, axes: 'x' | 'xy'): Stair {
   const d = app.store.data;
@@ -65,8 +104,7 @@ export function snapToWalls(app: App, s: Stair, axes: 'x' | 'xy'): Stair {
   const tol = Math.min(18, Math.max(2, 14 / Math.max(app.editor.zoom, 0.01)));
   const b = layoutBounds(L);
   const centre = toPlan(f, { x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2 });
-  type Hit = { off: number; a: Vec2; b: Vec2 };
-  const best: { x: Hit | null; y: Hit | null } = { x: null, y: null };
+  const best: { x: number | null; y: number | null } = { x: null, y: null };
   const walls = app.store.wallsOn(s.levelId).filter((w) => w.thickness >= 2.5);
   // The ends where people step on and off never snap against a wall.
   const onEnd = (a: Vec2, b: Vec2): boolean =>
@@ -102,43 +140,200 @@ export function snapToWalls(app: App, s: Stair, axes: 'x' | 'xy'): Stair {
         const lx = Math.abs(dot(wn, f.right));
         if (lx > 0.99) {
           const o = dot(along, f.right);
-          if (!best.x || Math.abs(o) < Math.abs(best.x.off)) best.x = { off: o, a: pl, b: ql };
+          if (best.x === null || Math.abs(o) < Math.abs(best.x)) best.x = o;
         } else if (axes === 'xy' && Math.abs(dot(wn, f.fwd)) > 0.99) {
           const o = dot(along, f.fwd);
-          if (!best.y || Math.abs(o) < Math.abs(best.y.off)) best.y = { off: o, a: pl, b: ql };
+          if (best.y === null || Math.abs(o) < Math.abs(best.y)) best.y = o;
         }
       }
     }
   }
   const out = { ...s };
-  // A side of the stair that ends up against a wall needs no railing.
-  const onSide = (path: SidePath, a: Vec2, b: Vec2): boolean => {
-    const u = norm(sub(b, a));
-    return path.segs.some((sg) => {
-      if (Math.abs(cross(u, sub(sg.a, a))) > 0.5 || Math.abs(cross(u, sub(sg.b, a))) > 0.5) return false;
-      const s0 = dot(sub(sg.a, a), u);
-      const s1 = dot(sub(sg.b, a), u);
-      return Math.min(Math.max(s0, s1), dist(a, b)) - Math.max(Math.min(s0, s1), 0) > 3;
-    });
-  };
-  for (const [hit, axis] of [
+  for (const [off, axis] of [
     [best.x, f.right],
     [best.y, f.fwd],
   ] as const) {
-    if (!hit) continue;
-    out.x = Math.round((out.x + axis.x * hit.off) * 1000) / 1000;
-    out.y = Math.round((out.y + axis.y * hit.off) * 1000) / 1000;
-    if (s.type === 'spiral' || s.type === 'landing') continue;
-    if (onSide(L.left, hit.a, hit.b)) out.railLeft = false;
-    if (onSide(L.right, hit.a, hit.b)) out.railRight = false;
+    if (off === null) continue;
+    out.x = Math.round((out.x + axis.x * off) * 1000) / 1000;
+    out.y = Math.round((out.y + axis.y * off) * 1000) / 1000;
   }
   return out;
+}
+
+/** A wall face near a point, seen from the room side. */
+interface Face {
+  /** Unit vector from the point toward the wall (into it). */
+  toward: Vec2;
+  /** Distance from the point to the face. */
+  d: number;
+  /** A point on the face line. */
+  on: Vec2;
+}
+
+function facesNear(app: App, levelId: string, p: Vec2, reach: number): Face[] {
+  const out: Face[] = [];
+  for (const w of app.store.wallsOn(levelId)) {
+    if (w.thickness < 2.5) continue;
+    const len = dist(w.a, w.b);
+    if (len < 1) continue;
+    const u = norm(sub(w.b, w.a));
+    const t = dot(sub(p, w.a), u);
+    if (t < -6 || t > len + 6) continue;
+    const n = { x: -u.y, y: u.x };
+    const sd = dot(sub(p, w.a), n);
+    const side = sd >= 0 ? 1 : -1;
+    const d = Math.abs(sd) - w.thickness / 2;
+    if (d < 0 || d > reach) continue;
+    const toward = { x: -n.x * side, y: -n.y * side };
+    out.push({ toward, d, on: { x: p.x + toward.x * d, y: p.y + toward.y * d } });
+  }
+  return out;
+}
+
+/**
+ * L- and U-shaped stairs moved into a room corner [M p.780]: the landing goes
+ * into the corner and the stair keeps its Default Direction. Null when the
+ * pointer is not near two perpendicular walls.
+ */
+export function cornerPlacement(app: App, s: Stair, p: Vec2): Stair | null {
+  if (s.type !== 'l' && s.type !== 'u' && s.type !== 'winder') return null;
+  const faces = facesNear(app, s.levelId, p, Math.max(24, s.width));
+  let pair: [Face, Face] | null = null;
+  for (let i = 0; i < faces.length; i++) {
+    for (let j = i + 1; j < faces.length; j++) {
+      if (Math.abs(dot(faces[i].toward, faces[j].toward)) > 0.02) continue;
+      if (!pair || faces[i].d + faces[j].d < pair[0].d + pair[1].d) pair = [faces[i], faces[j]];
+    }
+  }
+  if (!pair) return null;
+  const [A, B] = pair;
+  const right = s.turn === 'left';
+  // Turning right the landing's outer corner is on the climber's left and ahead (local -x, +y); turning left, right and ahead.
+  const pick = (side: Face, ahead: Face): { fwd: Vec2; rgt: Vec2 } | null => {
+    const fwd = ahead.toward;
+    const rgt = { x: -fwd.y, y: fwd.x };
+    const want = right ? side.toward : { x: -side.toward.x, y: -side.toward.y };
+    return dot(rgt, want) > 0.9 ? { fwd, rgt } : null;
+  };
+  const o = pick(A, B) ?? pick(B, A);
+  if (!o) return null;
+  const out: Stair = { ...s, rotation: rotationOf(o.fwd), x: 0, y: 0 };
+  const L = stairInfo(app.store.data, out).L;
+  const b = layoutBounds(L);
+  const local = { x: right ? b.maxX : b.minX, y: b.maxY };
+  // The corner of the two faces.
+  const C = {
+    x: p.x + A.toward.x * A.d + B.toward.x * B.d,
+    y: p.y + A.toward.y * A.d + B.toward.y * B.d,
+  };
+  const off = toPlan(stairFrame(out), local);
+  out.x = Math.round((C.x - off.x) * 1000) / 1000;
+  out.y = Math.round((C.y - off.y) * 1000) / 1000;
+  return out;
+}
+
+/**
+ * Straight Stairs near the low side of a landing: a stair whose top meets the
+ * landing's nearest edge, centred on the pointer. Null when no landing is
+ * within a few feet.
+ */
+function stairUpToLanding(app: App, base: Stair, p: Vec2): Stair | null {
+  const d = app.store.data;
+  let best: { D: number; top: Vec2; inward: Vec2; h: number } | null = null;
+  for (const l of stairsOn(d, app.levelId)) {
+    if (l.type !== 'landing') continue;
+    const f = stairFrame(l);
+    const q = toLocal(f, p);
+    const hw = l.width / 2;
+    const hl = (l.length ?? l.width) / 2;
+    if (Math.abs(q.x) <= hw && Math.abs(q.y) <= hl) continue;
+    // The edge the pointer faces.
+    const edges = [
+      { n: { x: 0, y: -1 }, D: -q.y - hl, half: hw, mid: { x: 0, y: -hl } },
+      { n: { x: 0, y: 1 }, D: q.y - hl, half: hw, mid: { x: 0, y: hl } },
+      { n: { x: -1, y: 0 }, D: -q.x - hw, half: hl, mid: { x: -hw, y: 0 } },
+      { n: { x: 1, y: 0 }, D: q.x - hw, half: hl, mid: { x: hw, y: 0 } },
+    ];
+    for (const e of edges) {
+      if (e.D < 0 || e.D > 60) continue;
+      const along = { x: Math.abs(e.n.y), y: Math.abs(e.n.x) };
+      let t = dot(sub(q, e.mid), along);
+      if (Math.abs(t) > e.half) continue;
+      if (best && best.D <= e.D) continue;
+      // Keep the whole stair width on the landing's edge.
+      const room = Math.max(0, e.half - base.width / 2);
+      t = Math.max(-room, Math.min(room, t));
+      const toPl = (v: Vec2): Vec2 => ({ x: f.right.x * v.x + f.fwd.x * v.y, y: f.right.y * v.x + f.fwd.y * v.y });
+      best = { D: e.D, top: toPlan(f, { x: e.mid.x + along.x * t, y: e.mid.y + along.y * t }), inward: toPl({ x: -e.n.x, y: -e.n.y }), h: landingHeight(d, l) };
+    }
+  }
+  if (!best) return null;
+  const s: Stair = { ...base, rotation: rotationOf(best.inward) };
+  const def = stairDefaults(d);
+  const n = s.risers ?? bestFitRisers(best.h, def.targetRiser, def.maxRiser);
+  const run = Math.max(1, n - 1) * s.tread;
+  s.x = Math.round((best.top.x - best.inward.x * run) * 1000) / 1000;
+  s.y = Math.round((best.top.y - best.inward.y * run) * 1000) / 1000;
+  return s;
+}
+
+// ---------------------------------------------------------------------------
+// New Shaped Staircase dialog
+
+/** Chief's New Shaped Staircase dialog for the L- and U-Shaped Stairs tools. */
+export async function newShapedDialog(app: App, kind: 'l' | 'u'): Promise<boolean> {
+  const before = shapedSettings(app);
+  const cur = { ...before };
+  const fields: Field[] = [
+    {
+      kind: 'select',
+      label: 'Default Direction',
+      value: cur.turn,
+      options: [
+        { value: 'right', label: 'Clockwise' },
+        { value: 'left', label: 'Counterclockwise' },
+      ],
+      set: (v) => (cur.turn = v === 'left' ? 'left' : 'right'),
+    },
+  ];
+  if (kind === 'l') fields.push({ kind: 'checkbox', label: 'Make Winders', value: cur.winders, set: (v) => (cur.winders = v) });
+  if (kind === 'u') {
+    fields.push(
+      { kind: 'length', label: 'Gap', value: cur.gap, min: 0, max: 120, set: (v) => (cur.gap = v) },
+      { kind: 'checkbox', label: 'Split Landing', value: cur.splitLanding, set: (v) => (cur.splitLanding = v) },
+    );
+  }
+  fields.push(
+    {
+      kind: 'custom',
+      render(el) {
+        const div = document.createElement('div');
+        div.className = 'stair-note muted';
+        div.textContent = 'The direction applies when the stairs are not placed against a wall. Moving the pointer into a room corner puts the landing there.';
+        el.append(div);
+      },
+    },
+    { kind: 'checkbox', label: 'Only Show This Dialog on Double Click', value: cur.onlyOnDoubleClick, set: (v) => (cur.onlyOnDoubleClick = v) },
+  );
+  const res = await app.ui.dialog({
+    title: 'New Shaped Staircase',
+    width: '420px',
+    sections: [{ title: kind === 'l' ? 'L-Shaped Stairs' : 'U-Shaped Stairs', fields }],
+    buttons: [
+      { id: 'ok', label: 'OK', primary: true },
+      { id: 'cancel', label: 'Cancel' },
+    ],
+  });
+  if (res !== 'ok') return false;
+  setShaped(app, cur);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
 // Tool factory
 
-type DragMode = 'run' | 'orient' | 'rect';
+/** run: drag a length; orient: click, drag to aim; rect: drag a rectangle; follow: click (the preview follows the pointer). */
+type DragMode = 'run' | 'orient' | 'rect' | 'follow';
 
 interface ToolOpts {
   id: string;
@@ -149,6 +344,8 @@ interface ToolOpts {
   icon: string;
   drag: DragMode;
   hint: string;
+  /** Show the New Shaped Staircase dialog when the tool is chosen. */
+  shaped?: 'l' | 'u';
 }
 
 function commitStair(app: App, s: Stair): void {
@@ -165,19 +362,27 @@ function stairTool(o: ToolOpts): void {
     cur: null as Vec2 | null,
     rotation: 0,
     preview: null as Stair | null,
+    /** Drawing down (Alt held when the drag started). */
+    downward: false,
+    /** Ctrl: no snapping to walls. */
+    free: false,
   };
   const reset = (): void => {
     st.down = null;
     st.preview = null;
+    st.downward = false;
   };
+  /** The type a tool makes now (L-Shaped with Make Winders makes winders). */
+  const typeNow = (app: App): StairType => (o.shaped === 'l' && shapedSettings(app).winders ? 'winder' : o.type);
   /** The stair the tool would create now. */
-  const build = (app: App, e: ToolPointer | null): Stair | null => {
+  const build = (app: App): Stair | null => {
     const cur = st.cur;
     if (!cur) return null;
     const down = st.down;
     const dragged = !!down && dist(down, cur) >= 12;
+    const type = typeNow(app);
     if (o.drag === 'rect' && down && dragged) {
-      const s = newStair(app, o.type, cur, st.rotation);
+      const s = newStair(app, type, cur, st.rotation);
       const f = { o: down, right: { x: Math.cos(st.rotation), y: Math.sin(st.rotation) }, fwd: { x: Math.sin(st.rotation), y: -Math.cos(st.rotation) } };
       const q = toLocal(f, cur);
       s.width = Math.max(12, Math.round(Math.abs(q.x)));
@@ -188,27 +393,45 @@ function stairTool(o: ToolOpts): void {
       return s;
     }
     if (o.drag === 'run' && down && dragged) {
-      const rot = rotationOf(sub(cur, down));
-      const s = newStair(app, o.type, down, rot);
       const run = Math.round(dist(down, cur));
-      if (o.type === 'ramp') s.length = run;
-      else s.tread = treadForRun(app.store.data, s, resolveHeights(app.store.data, s).rise, run);
+      // Drawn down (Alt): the drag starts at the top, on this floor.
+      const s = st.downward ? newStair(app, type, cur, rotationOf(sub(down, cur))) : newStair(app, type, down, rotationOf(sub(cur, down)));
+      if (st.downward) s.down = true;
+      if (type === 'ramp') s.length = run;
+      // Draw Stairs keeps a code-sized tread: a short drag makes a longer stair, never a steep one.
+      else fitRun(app.store.data, s, run, { minTread: stairDefaults(app.store.data).minTread });
       clampStair(s);
-      return snapToWalls(app, s, 'x');
+      if (st.downward) {
+        // Keep the top (where the drag started) in place if the run grew.
+        const L = stairInfo(app.store.data, s).L;
+        const f = stairFrame(s);
+        const len = L.top[0].y;
+        s.x = Math.round((down.x - f.fwd.x * len) * 1000) / 1000;
+        s.y = Math.round((down.y - f.fwd.y * len) * 1000) / 1000;
+      }
+      return st.free ? s : snapToWalls(app, s, 'x');
     }
     const rot = o.drag === 'orient' && down && dragged ? rotationOf(sub(cur, down)) : st.rotation;
     const at = o.drag === 'orient' && down ? down : cur;
-    let s = newStair(app, o.type, at, rot);
-    if (o.type === 'curved') {
+    let s = newStair(app, type, at, rot);
+    if (type === 'curved') {
       // The click is the bottom of the walkline; the stair's reference point is its arc centre.
       const sp = startPoint(s);
       s.x = Math.round((s.x + at.x - sp.x) * 1000) / 1000;
       s.y = Math.round((s.y + at.y - sp.y) * 1000) / 1000;
     }
-    if (o.type !== 'landing') s = snapToWalls(app, s, o.type === 'straight' || o.type === 'ramp' ? 'x' : 'xy');
-    void e;
+    if (o.drag === 'follow' && !st.free) {
+      const up = stairUpToLanding(app, s, cur);
+      if (up) return up;
+    }
+    if (!st.free && !(o.drag === 'orient' && dragged)) {
+      const corner = cornerPlacement(app, s, at);
+      if (corner) return corner;
+    }
+    if (type !== 'landing' && !st.free) s = snapToWalls(app, s, type === 'straight' || type === 'ramp' ? 'x' : 'xy');
     return s;
   };
+  const isDraw = o.drag === 'run' && o.type === 'straight';
   registerTool({
     id: o.id,
     label: o.label,
@@ -217,7 +440,22 @@ function stairTool(o: ToolOpts): void {
     key: o.key,
     order: o.order,
     icon: o.icon,
-    hint: () => (st.down ? 'Release to place. Esc cancels.' : `${o.hint} R rotates 90°. Shift: 45°/90° only; Ctrl: any angle.`),
+    hint: () =>
+      st.down
+        ? `${st.downward ? 'Drawing down (DN). ' : ''}Release to place. Esc cancels.`
+        : `${o.hint} R rotates 90°. Shift: 45°/90° only; Ctrl: any angle, no wall snapping.${isDraw ? ' Alt-drag draws stairs going down.' : ''}`,
+    activate(app) {
+      if (!o.shaped || shapedSettings(app).onlyOnDoubleClick) return;
+      // Chief opens the New Shaped Staircase dialog with the tool; Cancel leaves the tool.
+      void newShapedDialog(app, o.shaped).then((ok) => {
+        if (!ok && app.tool === o.id) app.setTool('select');
+        else {
+          st.preview = build(app);
+          app.ui.refreshPanels();
+          app.editor.requestDraw();
+        }
+      });
+    },
     deactivate: () => {
       reset();
       st.cur = null;
@@ -227,21 +465,25 @@ function stairTool(o: ToolOpts): void {
         reset();
         return;
       }
+      st.free = e.ctrl;
+      st.downward = isDraw && e.alt;
       st.cur = e.snap().point;
       st.down = st.cur;
-      st.preview = build(app, e);
+      st.preview = build(app);
     },
     pointerMove(app, e) {
+      st.free = e.ctrl;
       st.cur = st.down && o.drag !== 'rect' ? e.snap({ from: st.down, free: e.shift }).point : e.snap().point;
-      st.preview = build(app, e);
+      st.preview = build(app);
     },
     pointerUp(app, e) {
       if (!st.down || e.button !== 0) return;
+      st.free = e.ctrl;
       st.cur = o.drag !== 'rect' ? e.snap({ from: st.down, free: e.shift }).point : e.snap().point;
-      const s = build(app, e);
+      const s = build(app);
       reset();
       if (s) commitStair(app, s);
-      st.preview = build(app, e);
+      st.preview = build(app);
     },
     keyDown(app, e) {
       if (e.key === 'Escape' && st.down) {
@@ -250,7 +492,7 @@ function stairTool(o: ToolOpts): void {
       }
       if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey && !e.altKey && !st.down) {
         st.rotation = (st.rotation + (e.shiftKey ? -Math.PI / 2 : Math.PI / 2) + Math.PI * 2) % (Math.PI * 2);
-        st.preview = build(app, null);
+        st.preview = build(app);
         return true;
       }
       return false;
@@ -262,19 +504,26 @@ function stairTool(o: ToolOpts): void {
         const info = stairInfo(app.store.data, s);
         drawStairSymbol(d, app, info, 'preview');
         const px = 1 / Math.max(app.editor.zoom, 0.02);
-        if (st.down && st.cur && dist(st.down, st.cur) >= 12 && o.drag === 'run') lengthDimension(app, d, st.down, st.cur, s.width + 8 * px);
+        if (st.down && st.cur && dist(st.down, st.cur) >= 12 && o.drag === 'run') {
+          // The stair's real length (a short drag makes a longer stair).
+          const a = s.down ? toPlan(info.f, { x: 0, y: info.L.top[0].y }) : { x: s.x, y: s.y };
+          const b = s.down ? { x: s.x, y: s.y } : toPlan(info.f, { x: 0, y: info.L.top[0].y });
+          lengthDimension(app, d, a, b, s.width + 8 * px);
+        }
         const b = layoutBounds(info.L);
         const at = toPlan(info.f, { x: (b.minX + b.maxX) / 2, y: b.minY - 30 * px });
-        d.text(at, `${TYPE_LABELS[s.type]} · ${riserSummary(info)}`, { px: 11, bold: true, color: '#2f7de1', bg: 'rgba(255,255,255,0.92)' });
+        const issues = riseRunIssues(app.store.data, info);
+        const warn = issues.riser || issues.tread;
+        d.text(at, `${TYPE_LABELS[s.type]}${s.down ? ' (down)' : ''} · ${riserSummary(info)}`, { px: 11, bold: true, color: warn ? '#c2412d' : '#2f7de1', bg: 'rgba(255,255,255,0.92)' });
       } catch (err) {
         console.error(err);
       }
     },
-    idleProps: (app) => toolProps(app, o.type),
+    idleProps: (app) => toolProps(app, typeNow(app), o.shaped),
   });
 }
 
-function toolProps(app: App, type: StairType): PropSection[] {
+function toolProps(app: App, type: StairType, shaped?: 'l' | 'u'): PropSection[] {
   const def = stairDefaults(app.store.data);
   const sample = makeStair(app.store.data, type, 'x', app.levelId, 0, 0);
   const fields: Field[] = [];
@@ -312,20 +561,19 @@ function toolProps(app: App, type: StairType): PropSection[] {
       },
     });
   }
-  if (isTurning({ type })) {
+  if (isTurning({ type }) && type !== 'spiral' && type !== 'curved') {
     fields.push({
       kind: 'select',
-      label: 'Turns',
-      value: settings.turn,
+      label: 'Default Direction',
+      value: shapedSettings(app).turn,
       options: [
-        { value: 'right', label: 'Right (clockwise going up)' },
-        { value: 'left', label: 'Left (counter-clockwise)' },
+        { value: 'right', label: 'Clockwise' },
+        { value: 'left', label: 'Counterclockwise' },
       ],
-      set: (v) => {
-        settings.turn = v === 'left' ? 'left' : 'right';
-      },
+      set: (v) => setShaped(app, { turn: v === 'left' ? 'left' : 'right' }),
     });
   }
+  if (shaped) fields.push({ kind: 'button', label: 'New Shaped Staircase…', run: () => void newShapedDialog(app, shaped).then(refresh) });
   if (type !== 'landing' && type !== 'spiral') {
     fields.push({
       kind: 'select',
@@ -377,7 +625,7 @@ const I = (body: string): string => `<svg viewBox="0 0 16 16" fill="none" stroke
 stairTool({
   id: 'stair',
   type: 'straight',
-  label: 'Straight Stair',
+  label: 'Draw Stairs',
   key: 's',
   order: 0,
   drag: 'run',
@@ -386,19 +634,30 @@ stairTool({
 });
 
 stairTool({
+  id: 'stair-straight',
+  type: 'straight',
+  label: 'Straight Stairs',
+  order: 0.5,
+  drag: 'follow',
+  hint: 'Click to place a stair up to the next floor; click just off a landing to run a stair up to it.',
+  icon: I('<rect x="4" y="1.5" width="8" height="13"/><path d="M4 4.7h8M4 7.9h8M4 11.1h8" stroke-width="0.9"/><path d="M8 13V6" stroke-width="0.8"/>'),
+});
+
+stairTool({
   id: 'stair-l',
   type: 'l',
-  label: 'L-Shaped Stair',
+  label: 'L-Shaped Stairs',
   order: 1,
   drag: 'orient',
-  hint: 'Click to place an L-shaped stair with a landing (drag to aim the first flight).',
+  shaped: 'l',
+  hint: 'Click to place an L-shaped stair with a landing; move into a room corner to put the landing there (drag to aim the first flight).',
   icon: I('<path d="M2 14.5V2h12v5.5H7.5v7z"/><path d="M2 11h5.5M2 8h5.5M10 2v5.5M12 2v5.5" stroke-width="0.9"/>'),
 });
 
 stairTool({
   id: 'stair-winder',
   type: 'winder',
-  label: 'Winder Stair',
+  label: 'Winder Stairs',
   order: 2,
   drag: 'orient',
   hint: 'Click to place an L-shaped stair with winder treads in the turn (drag to aim the first flight).',
@@ -408,17 +667,18 @@ stairTool({
 stairTool({
   id: 'stair-u',
   type: 'u',
-  label: 'U-Shaped Stair',
+  label: 'U-Shaped Stairs',
   order: 3,
   drag: 'orient',
-  hint: 'Click to place a U-shaped stair with a landing (drag to aim the first flight).',
+  shaped: 'u',
+  hint: 'Click to place a U-shaped stair with a landing; move into a room corner to put the landing there (drag to aim the first flight).',
   icon: I('<path d="M1.5 14.5V2h13v12.5h-5V6.5h-3v8z"/><path d="M1.5 11h5M1.5 8h5M9.5 11h5M9.5 8h5" stroke-width="0.9"/>'),
 });
 
 stairTool({
   id: 'stair-spiral',
   type: 'spiral',
-  label: 'Spiral Stair',
+  label: 'Spiral Stairs',
   order: 4,
   drag: 'orient',
   hint: 'Click to place a spiral stair centred at the pointer (drag to aim the first tread).',
@@ -428,7 +688,7 @@ stairTool({
 stairTool({
   id: 'stair-curved',
   type: 'curved',
-  label: 'Curved Stair',
+  label: 'Curved Stairs',
   order: 5,
   drag: 'orient',
   hint: 'Click at the bottom of a curved stair (drag to aim it).',

@@ -1,12 +1,13 @@
-// Railings in 3D: newel posts, balusters, handrail and bottom rail, or a
-// solid half-wall with a cap, glass panels or cable infill. Shared by stair
-// railings, stairwell guards and railing walls. A run is a list of straight
-// segments with reference heights at their ends (the nosing line on stairs,
-// the floor for level railings); the rail top sits `height` above it.
+// Railings in 3D: newel posts, balusters, handrail and bottom rail; Open
+// (newels only) and Open with Middle Rail; or panels: a solid half-wall with
+// a cap, glass panels or cable infill. Shared by stair railings, stairwell
+// guards and railing walls. A run is a list of straight segments with
+// reference heights at their ends (the nosing line on stairs, the floor for
+// level railings); the rail top sits `height` above it.
 
 import { add, dist, scale, sub, type Vec2 } from '../../core/geometry';
 import { MeshAcc } from './mesh';
-import type { RailStyle } from './model';
+import { BALUSTER_WIDTH, HANDRAIL_HEIGHT, HANDRAIL_WIDTH, type RailStyle } from './model';
 
 export interface RailSeg3 {
   a: Vec2;
@@ -42,6 +43,13 @@ export interface RailSpec {
   maxPostSpacing: number;
   /** Solid style: half the thickness of the half-wall. Default 2.25". */
   wallHalf?: number;
+  /** Newel posts (Chief: Has Newel Posts). Default true. */
+  newels?: boolean;
+  /** Baluster width. Default 1 1/4". */
+  balusterSize?: number;
+  /** Handrail width and height. Defaults 2 1/2" x 1 3/4". */
+  railW?: number;
+  railH?: number;
 }
 
 export interface RailAccs {
@@ -53,10 +61,9 @@ export interface RailAccs {
 
 export const newRailAccs = (): RailAccs => ({ rail: new MeshAcc(), baluster: new MeshAcc(), newel: new MeshAcc(), panel: new MeshAcc() });
 
-const RAIL_W = 2.5;
-const RAIL_H = 1.75;
-const BAL = 1.25;
 const POST_CAP = 2;
+/** Open styles keep newels at most this far apart when no spacing is given. */
+const OPEN_POST_SPACING = 48;
 
 /** Positions (fractions) of intermediate posts on a segment so posts are at most `max` apart. */
 function intermediate(len: number, max: number): number[] {
@@ -67,9 +74,15 @@ function intermediate(len: number, max: number): number[] {
   return out;
 }
 
+/** Styles whose posts carry the railing (they need posts at least every few feet). */
+const postBorne = (style: RailStyle): boolean => style === 'glass' || style === 'cable' || style === 'open' || style === 'middle';
+
 /** Build one railing run into the accumulators. */
 export function buildRailRun(acc: RailAccs, segs: RailSeg3[], posts: RailPost[], spec: RailSpec): void {
   const H = spec.height;
+  const RAIL_W = spec.railW ?? HANDRAIL_WIDTH;
+  const RAIL_H = spec.railH ?? HANDRAIL_HEIGHT;
+  const BAL = spec.balusterSize ?? BALUSTER_WIDTH;
   const allPosts: RailPost[] = [...posts];
   for (const s of segs) {
     const len = dist(s.a, s.b);
@@ -78,7 +91,8 @@ export function buildRailRun(acc: RailAccs, segs: RailSeg3[], posts: RailPost[],
     const at = (t: number): Vec2 => add(s.a, scale(sub(s.b, s.a), t));
     const refAt = (t: number): number => s.ya + (s.yb - s.ya) * t;
     // Breaks along the segment: its ends and intermediate posts.
-    const mids = spec.style === 'glass' || spec.style === 'cable' || spec.maxPostSpacing > 0 ? intermediate(len, spec.maxPostSpacing || 48) : [];
+    const spacing = spec.maxPostSpacing || (postBorne(spec.style) ? (spec.style === 'open' || spec.style === 'middle' ? OPEN_POST_SPACING : 48) : 0);
+    const mids = postBorne(spec.style) || spec.maxPostSpacing > 0 ? intermediate(len, spacing) : [];
     for (const t of mids) allPosts.push({ p: at(t), y0: s.floorAt(t), ref: refAt(t) });
     const stops = [0, ...mids, 1];
     if (spec.style === 'solid') {
@@ -95,6 +109,12 @@ export function buildRailRun(acc: RailAccs, segs: RailSeg3[], posts: RailPost[],
     if (bottom) acc.rail.slab(s.a, s.b, 1.5 / 2 + 0.5, s.floorAt(0) + 2, s.floorAt(0) + bottom, s.floorAt(1) + 2, s.floorAt(1) + bottom);
     const lowAt = (t: number): number => (s.sloped ? refAt(t) + 2 : s.floorAt(t) + Math.max(bottom, 2));
     const highAt = (t: number): number => refAt(t) + H - RAIL_H;
+    if (spec.style === 'open') continue;
+    if (spec.style === 'middle') {
+      const mid = (t: number): number => (lowAt(t) + highAt(t)) / 2;
+      acc.rail.slab(s.a, s.b, RAIL_W / 2 - 0.5, mid(0) - 0.75, mid(0) + 0.75, mid(1) - 0.75, mid(1) + 0.75);
+      continue;
+    }
     if (spec.style === 'glass') {
       for (let i = 0; i + 1 < stops.length; i++) {
         const t0 = stops[i] + spec.postSize / 2 / len + 0.25 / len;
@@ -120,13 +140,14 @@ export function buildRailRun(acc: RailAccs, segs: RailSeg3[], posts: RailPost[],
     for (let k = 0; k < n; k++) {
       const t = (k + 0.5) / n;
       const d = t * len;
-      if (stops.some((st) => Math.abs(st * len - d) < spec.postSize / 2 + BAL)) continue;
+      if (spec.newels !== false && stops.some((st) => Math.abs(st * len - d) < spec.postSize / 2 + BAL)) continue;
       const p = at(t);
       const y0 = s.sloped ? s.floorAt(t) : s.floorAt(t) + bottom;
       const y1 = highAt(t);
       if (y1 - y0 > 1) acc.baluster.post(p, u, BAL, y0, y1);
     }
   }
+  if (spec.newels === false) return;
   // Posts (deduplicated by position).
   const seen: RailPost[] = [];
   for (const p of allPosts) {

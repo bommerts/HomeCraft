@@ -371,7 +371,7 @@ drawing tools, so it goes right after Electrical.
 | Custom Countertop · Custom Counter Hole · Custom Backsplash | MISSING (skip) |
 | **Stairs ▸** | |
 | Draw Stairs | → `stair` |
-| Straight Stairs | MISSING (cheap: a single click places a full-height straight stair) |
+| Straight Stairs | → `stair-straight` (click: full-height stair, or up to a nearby landing) |
 | L-Shaped Stairs | → `stair-l` |
 | U-Shaped Stairs | → `stair-u` |
 | Curve to Left · Curve to Right | → `stair-curved` |
@@ -799,7 +799,7 @@ and a dark set (X18 ships dark-mode toolbar images [N]).
 | 4 | **Cabinet ▸** Base Cabinet · Wall Cabinet · Full Height Cabinet · Island (OURS) · Vanity (OURS) · Cabinet Filler · Soffit · Shelf · Partition | `cabinet-base`, `cabinet-wall`, `cabinet-tall`, `cabinet-island`, `cabinet-vanity`, MISSING, `soffit`, MISSING, MISSING | 3D wood-tone cabinet: base = drawer over two doors with a countertop; wall = upper box with two doors; full height = tall pantry; soffit = plain box against a ceiling line |
 | 5 | **Door ▸** Hinged Door · Doorway · Sliding Door · Pocket Door · Bifold Door · Garage Door · Fixed Door · Barn Door · Shower Door | `door`, `opening`, `sliding-door`, `dwl.place.door-pocket`, `dwl.place.door-bifold-2`, `garage-door`, `dwl.place.door-fixed`, `dwl.place.door-barn`, `dwl.place.door-shower` | plan door: wall gap with a leaf and a quarter-circle swing arc. Doorway = gap with casing ticks. Sliding = two offset panels with an arrow. Pocket = leaf half inside the wall. Bifold = zig-zag. Garage = sectional door in elevation. Barn = panel on a rail. |
 | 6 | **Window ▸** Window · Bay Window · Box Window · Bow Window · Pass-Through · Wall Niche | `window`, `bay-window`, `dwl.place.window-box`, `bow-window`, `dwl.place.opening-pass-through`, `dwl.place.window-niche` | plan window: wall gap with three thin parallel glass lines; bay = angled three-part projection; bow = arc; box = square projection; niche = recess |
-| 7 | **Stairs ▸** Draw Stairs · Straight Stairs · L-Shaped Stairs · U-Shaped Stairs · Curve to Left · Curve to Right · Winder (OURS) · Spiral (OURS) · Landing · Ramp | `stair`, MISSING, `stair-l`, `stair-u`, `stair-curved`, `stair-curved`, `stair-winder`, `stair-spiral`, `landing`, `ramp` | 3D wood staircase rising left to right; L/U show the turn in plan with an UP arrow; ramp = inclined plane |
+| 7 | **Stairs ▸** Draw Stairs · Straight Stairs · L-Shaped Stairs · U-Shaped Stairs · Curve to Left · Curve to Right · Winder (OURS) · Spiral (OURS) · Landing · Ramp | `stair`, `stair-straight`, `stair-l`, `stair-u`, `stair-curved`, `stair-curved`, `stair-winder`, `stair-spiral`, `landing`, `ramp` | 3D wood staircase rising left to right; L/U show the turn in plan with an UP arrow; ramp = inclined plane |
 | 8 | **Roof ▸** Build Roof · Roof Plane · Skylight · Auto Dormer · Auto Floating Dormer · Gable/Roof Line · Tray Ceiling Polyline · Ceiling Plane · Delete Roof Planes | `roofs.build`, `roof-plane`, `skylight`, `dormer`, `dormer`, MISSING, `ceilings.tray`, MISSING, `roofs.deleteAuto` | house with a red/brown hip roof; Roof Plane = single sloped plane with a pitch triangle; skylight = glass rectangle on a plane; dormer = small gable on a roof |
 | 9 | **Floor ▸** Build New Floor · Insert New Floor · Delete Current Floor · Build Foundation · Delete Foundation (double-click opens the current Floor Defaults dialog [M p.762]) | `levels.addAbove`, `levels.addBelow`, `levels.delete`, `foundation.build`, `foundation.delete` | stacked floor slabs with a green +; foundation = grey concrete stem wall with a footing |
 | 10 | **Framing ▸** Build Framing · Floor/Ceiling Beam · Post · Framing Plan View (OURS) | `framing.settings`, `beam`, `column`, `framing.plan` | wood stud wall frame; beam = timber with end grain; post = vertical timber |
@@ -969,8 +969,8 @@ These appear between rows 11 and 12 above.
 | **Roof plane** (`roofPlane`) | **Join Roof Planes** (hotkey **2** [T]) | MISSING (skip v1) |
 | | Make Parallel/Perpendicular · Intersect/Join Two Lines · Place Roof Plane Intersection Point · Make Coplanar · Straighten Curved Edge · Delete Gable Over Opening | MISSING (skip) |
 | **Dormer / skylight** | Explode Auto Dormer · Edit Skylight Shape | MISSING (skip) |
-| **Stairs** (`stair`) | **Auto Stairwell** | MISSING (cheap if the stairs feature can drive a floor hole from a stair) |
-| | Add Breakline · Remove Breakline | MISSING (cheap: plan display flag) |
+| **Stairs** (`stair`) | **Auto Stairwell** | → `stairs.autoStairwell` (Open Below "Stairwell" room enclosed by railings) |
+| | Add Breakline · Remove Breakline | → `stairs.addBreakline`, `stairs.removeBreakline` (Has Breakline) |
 | | Flare/Curve Stairs · Starter Tread · Add Break · Complete Break · Disconnect Selected Subsection | MISSING (skip) |
 | **Library symbol** (fixture, furniture, appliance; `object`) | **Replace From Library** (scoping: this object / all identical) [M p.1019] | MISSING (cheap: swap the catalog item id) |
 | | Open Symbol · Edit Cutout Polyline | MISSING (skip) |
@@ -2116,7 +2116,8 @@ positions see §4.
 | tool | `site-path` | Garden Path | group site; Site/Paths | Terrain > Sidewalk > Garden Path | OURS (Chief: Stepping Stone tools) |
 | tool | `site-patio` | Paved Area | group site; Site/Paths | Terrain > Terrain Feature > Polyline Feature |  |
 | tool | `site-fence` | Fence | group site; Site/Fences | Build > Fencing > Fencing |  |
-| tool | `stair` | Straight Stair | group stairs; Build/Stairs [S] | Build > Stairs > Draw Stairs | key S dropped (Chief: hold S = suspend Object Snaps) |
+| tool | `stair` | Draw Stairs | group stairs; Build/Stairs [S] | Build > Stairs > Draw Stairs | key S dropped (Chief: hold S = suspend Object Snaps) |
+| tool | `stair-straight` | Straight Stairs | group stairs; Build/Stairs | Build > Stairs > Straight Stairs |  |
 | tool | `stair-l` | L-Shaped Stair | group stairs; Build/Stairs | Build > Stairs > L-Shaped Stairs |  |
 | tool | `stair-winder` | Winder Stair | group stairs; Build/Stairs | Build > Stairs > Winder Stairs | OURS (Chief: winders are a stair option) |
 | tool | `stair-u` | U-Shaped Stair | group stairs; Build/Stairs | Build > Stairs > U-Shaped Stairs |  |

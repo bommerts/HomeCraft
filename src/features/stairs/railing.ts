@@ -1,11 +1,12 @@
 // Railings as walls: the 'railing' wall kind (bounds rooms, so a railing can
-// enclose a deck or a loft; never an exterior wall; hosts no openings), its
-// plan symbol and 3D model (newels, balusters, rails / half-wall / glass /
-// cable), the Railing tool (walls toolbar group, Build > Railings) and the
-// "Railing" section in a railing wall's properties.
+// enclose a deck or a loft; never an exterior wall; hosts no openings, but
+// stairs that start or arrive at one open it automatically), its plan symbol
+// and 3D model (newels, balusters, rails / half-wall / glass / cable), the
+// Railing tool (walls toolbar group, Build > Railings) and the "Railing"
+// section in a railing wall's properties.
 
 import type { App } from '../../core/app';
-import { add, dist, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { add, dist, dot, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, type PlanData, type Wall } from '../../core/model';
 import { registerProps, registerTool, registerWallKind, type Build3DContext, type Field } from '../../core/registry';
 import { formatLength, parseLength } from '../../core/units';
@@ -13,7 +14,9 @@ import { lengthDimension } from '../walls/index';
 import { drawRailingSymbol, railingPosts } from './draw2d';
 import { railingMaterial, railingSlots, SLOT_LABELS, type StairSlot } from './materials';
 import { RAIL_STYLE_LABELS, stairDefaults, type RailStyle } from './model';
-import { buildRailRun, newRailAccs, type RailPost } from './rails3d';
+import { railingGaps, stairDoorsCached } from './railgaps';
+import { buildRailRun, newRailAccs, type RailPost, type RailSeg3 } from './rails3d';
+import { followStretches, railedEdges, subtractIntervals, type RailedEdge } from './stairwell';
 
 export const RAILING = 'railing';
 const DEFAULT_NEWEL_SPACING = 72;
@@ -22,6 +25,23 @@ const DEFAULT_BALUSTER_SPACING = 4;
 const styleOf = (w: Wall): RailStyle => w.railStyle ?? 'balusters';
 const newelSpacingOf = (w: Wall): number => w.newelSpacing ?? DEFAULT_NEWEL_SPACING;
 const postSizeOf = (w: Wall): number => Math.max(2.5, Math.min(5.5, w.thickness));
+
+let edgesCache: { data: PlanData | null; rev: number; byLevel: Map<string, RailedEdge[]> } = { data: null, rev: -1, byLevel: new Map() };
+
+/** Railed stair edges on the level below a railing wall that run along its face, on either side. */
+function stairsBeside(d: PlanData, rev: number, wall: Wall, elev: number): { s0: number; s1: number; at: (s: number) => number }[] {
+  const i = d.levels.findIndex((l) => l.id === wall.levelId);
+  const below = i > 0 ? d.levels[i - 1] : null;
+  if (!below || !(elev > below.elevation) || !d.stairs?.length) return [];
+  if (edgesCache.data !== d || edgesCache.rev !== rev) edgesCache = { data: d, rev, byLevel: new Map() };
+  let edges = edgesCache.byLevel.get(below.id);
+  if (!edges) edgesCache.byLevel.set(below.id, (edges = railedEdges(d, below.id)));
+  if (!edges.length) return [];
+  const len = dist(wall.a, wall.b);
+  const u = scale(sub(wall.b, wall.a), 1 / len);
+  const n = perp(u);
+  return [...followStretches(wall.a, u, len, n, edges, wall.thickness / 2), ...followStretches(wall.a, u, len, scale(n, -1), edges, wall.thickness / 2)];
+}
 
 /** The railing wall with the lowest id among those ending at p builds the shared post. */
 function ownsPost(walls: Wall[], w: Wall, p: Vec2): boolean {
@@ -36,7 +56,7 @@ registerWallKind({
   snapsObjects: false,
   exterior: false,
   defaults: { thickness: 3.5, height: 36 },
-  draw2d(_app, d, wall, outline, opts) {
+  draw2d(app, d, wall, outline, opts) {
     const sym = {
       left: [outline.aLeft, outline.bLeft] as [Vec2, Vec2],
       right: [outline.aRight, outline.bRight] as [Vec2, Vec2],
@@ -46,22 +66,106 @@ registerWallKind({
       postSize: postSizeOf(wall),
       solid: styleOf(wall) === 'solid',
     };
-    if (opts.ghost) drawRailingSymbol(d, sym, { ghost: true });
-    else d.with({ layer: 'railings' }, () => drawRailingSymbol(d, sym));
+    if (opts.ghost) {
+      drawRailingSymbol(d, sym, { ghost: true });
+      return;
+    }
+    // Automatic Railing Openings: the railing is drawn in pieces around the stairs' openings.
+    const data = app.store.data;
+    const gaps = railingGaps(data, wall, stairDoorsCached(data, app.store.revision));
+    const len = dist(wall.a, wall.b);
+    const pieces = gaps.length ? subtractIntervals(len, gaps).filter(([s0, s1]) => s1 - s0 > 0.5) : [];
+    d.with({ layer: 'railings' }, () => {
+      if (!gaps.length) {
+        drawRailingSymbol(d, sym);
+        return;
+      }
+      // Wholly open: a faint outline keeps the railing findable.
+      if (!pieces.length) {
+        drawRailingSymbol(d, sym, { ghost: true });
+        return;
+      }
+      const u = scale(sub(wall.b, wall.a), 1 / len);
+      // The point of an outline line (p0-p1, along the wall) across from distance s on the centre line.
+      const across = (p0: Vec2, p1: Vec2, s: number, end: Vec2 | null): Vec2 => {
+        if (end) return end;
+        const k = dot(sub(p1, p0), u);
+        const t = Math.abs(k) < 1e-9 ? 0 : (s - dot(sub(p0, wall.a), u)) / k;
+        return add(p0, scale(sub(p1, p0), t));
+      };
+      for (const [s0, s1] of pieces) {
+        const atA = s0 < 0.01;
+        const atB = s1 > len - 0.01;
+        const a = add(wall.a, scale(u, s0));
+        const b = add(wall.a, scale(u, s1));
+        drawRailingSymbol(d, {
+          ...sym,
+          left: [across(outline.aLeft, outline.bLeft, s0, atA ? outline.aLeft : null), across(outline.aLeft, outline.bLeft, s1, atB ? outline.bLeft : null)],
+          right: [across(outline.aRight, outline.bRight, s0, atA ? outline.aRight : null), across(outline.aRight, outline.bRight, s1, atB ? outline.bRight : null)],
+          a,
+          b,
+          posts: railingPosts(a, b, newelSpacingOf(wall)),
+        });
+      }
+    });
   },
   build3d(ctx: Build3DContext, wall: Wall) {
     const elev = ctx.elevation(wall.levelId);
     const walls = ctx.store.wallsOn(wall.levelId);
     const style = styleOf(wall);
     const accs = newRailAccs();
-    const posts: RailPost[] = [];
-    for (const p of [wall.a, wall.b]) if (ownsPost(walls, wall, p)) posts.push({ p, y0: elev, ref: elev });
-    buildRailRun(
-      accs,
-      [{ a: wall.a, b: wall.b, ya: elev, yb: elev, floorAt: () => elev, spacing: wall.balusterSpacing ?? DEFAULT_BALUSTER_SPACING }],
-      posts,
-      { style, height: wall.height, postSize: postSizeOf(wall), bottomRail: true, maxPostSpacing: newelSpacingOf(wall), wallHalf: wall.thickness / 2 },
-    );
+    const spec = { style, height: wall.height, postSize: postSizeOf(wall), bottomRail: true, maxPostSpacing: newelSpacingOf(wall), wallHalf: wall.thickness / 2 };
+    const spacing = wall.balusterSpacing ?? DEFAULT_BALUSTER_SPACING;
+    const owns = [wall.a, wall.b].map((p) => ownsPost(walls, wall, p));
+    const len = dist(wall.a, wall.b);
+    // A railing around a stairwell, beside the railing of the stair below: where
+    // the stair's handrail rises above this floor, the infill sits on it.
+    const follows = len > 1 ? stairsBeside(ctx.plan, ctx.store.revision, wall, elev) : [];
+    // Automatic Railing Openings: no railing where a stair starts or arrives.
+    const gaps = len > 1 ? railingGaps(ctx.plan, wall, stairDoorsCached(ctx.plan, ctx.store.revision)) : [];
+    const u = len > 1e-9 ? scale(sub(wall.b, wall.a), 1 / len) : { x: 1, y: 0 };
+    const at = (s: number): Vec2 => add(wall.a, scale(u, s));
+    const atGap = (s: number): boolean => gaps.some(([g0, g1]) => Math.abs(s - g0) < 0.01 || Math.abs(s - g1) < 0.01);
+    if (!follows.length && !gaps.length) {
+      const posts: RailPost[] = [];
+      [wall.a, wall.b].forEach((p, i) => owns[i] && posts.push({ p, y0: elev, ref: elev }));
+      buildRailRun(accs, [{ a: wall.a, b: wall.b, ya: elev, yb: elev, floorAt: () => elev, spacing }], posts, spec);
+    } else {
+      // Where the stair's handrail top is above the floor: [s0, s1] with the top at s.
+      const over: { s0: number; s1: number; top: (s: number) => number }[] = [];
+      for (const f of follows) {
+        const ya = f.at(f.s0);
+        const yb = f.at(f.s1);
+        let c0 = f.s0;
+        let c1 = f.s1;
+        if (Math.abs(yb - ya) > 1e-6) {
+          const sc = f.s0 + ((elev - ya) / (yb - ya)) * (f.s1 - f.s0);
+          if (yb > ya) c0 = Math.max(f.s0, sc);
+          else c1 = Math.min(f.s1, sc);
+        } else if (ya <= elev) continue;
+        if (c1 - c0 > 0.5) over.push({ s0: c0, s1: c1, top: f.at });
+      }
+      const cuts = [...over.map((o): [number, number] => [o.s0, o.s1]), ...gaps];
+      const level: RailSeg3[] = [];
+      const posts: RailPost[] = [];
+      for (const [s0, s1] of subtractIntervals(len, cuts)) {
+        if (s1 - s0 < 0.5) continue;
+        level.push({ a: at(s0), b: at(s1), ya: elev, yb: elev, floorAt: () => elev, spacing });
+        // Newels at the railing's ends and beside openings; none where the
+        // stair's handrail passes up through the railing.
+        if ((s0 < 0.01 && owns[0]) || atGap(s0)) posts.push({ p: at(s0), y0: elev, ref: elev });
+        if ((s1 > len - 0.01 && owns[1]) || atGap(s1)) posts.push({ p: at(s1), y0: elev, ref: elev });
+      }
+      if (level.length) buildRailRun(accs, level, posts, spec);
+      for (const o of over) {
+        for (const [p0, p1] of subtractIntervals(len, gaps)) {
+          const s0 = Math.max(p0, o.s0);
+          const s1 = Math.min(p1, o.s1);
+          if (s1 - s0 < 0.5) continue;
+          buildRailRun(accs, [{ a: at(s0), b: at(s1), ya: elev, yb: elev, floorAt: (t) => o.top(s0 + (s1 - s0) * t), spacing }], [], { ...spec, bottomRail: false, maxPostSpacing: 0 });
+        }
+      }
+    }
     const meta = { layer: 'railings', ref: { type: 'wall', id: wall.id }, levelId: wall.levelId };
     for (const [slot, acc] of Object.entries(accs) as [StairSlot, (typeof accs)[keyof typeof accs]][]) {
       if (acc.empty) continue;
@@ -69,7 +173,11 @@ registerWallKind({
       const mesh = acc.mesh(ctx.mat(surface, railingMaterial(style, slot)));
       if (mesh) ctx.add(mesh, { ...meta, surface, shadows: !(slot === 'panel' && style === 'glass') });
     }
-    ctx.addBlocker({ a: wall.a, b: wall.b, thickness: Math.max(wall.thickness, 3), y0: elev, y1: elev + wall.height });
+    // Walk-through: the openings let people pass.
+    for (const [s0, s1] of gaps.length ? subtractIntervals(len, gaps) : [[0, len] as [number, number]]) {
+      if (s1 - s0 < 0.5 && gaps.length) continue;
+      ctx.addBlocker({ a: at(s0), b: at(s1), thickness: Math.max(wall.thickness, 3), y0: elev, y1: elev + wall.height });
+    }
   },
 });
 
@@ -123,6 +231,14 @@ registerProps({
         set: (val) => edit((x) => (x.newelSpacing = val)),
       },
     );
+    const gaps = railingGaps(app.store.data, w, stairDoorsCached(app.store.data, app.store.revision));
+    if (gaps.length) {
+      fields.push({
+        kind: 'info',
+        label: 'Stair openings',
+        value: `${gaps.map(([s0, s1]) => formatLength(s1 - s0)).join(', ')} (Automatic Railing Openings)`,
+      });
+    }
     for (const slot of railingSlots(style)) {
       const key = `${w.id}:${slot}`;
       fields.push({

@@ -9,8 +9,9 @@ import { stairwellOf } from './build3d';
 import { stairInfo, stairsOf } from './heights';
 import { treadsOf, type SidePath } from './layout';
 import { RAIL_STYLE_LABELS, stairDefaults, type RailStyle } from './model';
+import { stairRails } from './railsides';
 
-const RAILING_COST: Record<RailStyle, number> = { balusters: 55, solid: 40, glass: 180, cable: 95 };
+const RAILING_COST: Record<RailStyle, number> = { balusters: 55, open: 30, middle: 36, solid: 40, glass: 180, cable: 95 };
 
 export interface StairTakeoff {
   treads: number;
@@ -27,16 +28,16 @@ export interface StairTakeoff {
   railingLf: Partial<Record<RailStyle, number>>;
 }
 
-function sideRail(side: SidePath, style: RailStyle, out: StairTakeoff): void {
+function sideRail(side: SidePath, style: RailStyle, out: StairTakeoff, perTread = 2, newels = true): void {
   for (const seg of side.segs) {
     const run = dist(seg.a, seg.b);
     const len3 = Math.hypot(run, seg.hb - seg.ha);
     out.handrailLf += len3 / 12;
     if (style !== 'balusters') continue;
-    const spacing = seg.kind === 'flight' ? (seg.t ?? 10) / 2 : 4.25;
+    const spacing = seg.kind === 'flight' ? (seg.t ?? 10) / perTread : 4.25;
     out.balusters += Math.max(0, Math.round(run / spacing) - 1);
   }
-  out.newels += side.posts.length;
+  if (newels) out.newels += side.posts.length;
 }
 
 /** Quantities for the whole plan. */
@@ -77,12 +78,8 @@ export function stairTakeoff(app: App): StairTakeoff {
       }
     }
     const style = s.railStyle ?? def.railStyle;
-    if (s.type === 'spiral') {
-      if (s.railLeft !== false || s.railRight !== false) for (const side of [L.left, L.right]) if (side.segs.length) sideRail(side, style, out);
-    } else {
-      if (s.railLeft !== false) sideRail(L.left, style, out);
-      if (s.railRight !== false) sideRail(L.right, style, out);
-    }
+    const rails = stairRails(d, info);
+    for (const side of [rails.left, rails.right]) if (side.segs.length) sideRail(side, style, out, s.balustersPerTread ?? 2, s.newels !== false);
   }
   const addRailing = (style: RailStyle, inches: number): void => {
     out.railingLf[style] = (out.railingLf[style] ?? 0) + inches / 12;

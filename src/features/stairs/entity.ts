@@ -1,33 +1,17 @@
 // The 'stair' entity: selection, move/rotate/copy/paste, edit handles
 // (rotate, run length, width), the selection overlay (dimensions and the
-// rise/run summary), the property panel, and snap points.
+// rise/run summary) and snap points. The specification is in spec.ts.
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import { add, dist, dot, scale, sub, type Vec2 } from '../../core/geometry';
 import { clone, newId, type PlanData } from '../../core/model';
-import { registerEntityType, registerProps, registerSnapPoints, type Field, type Handle, type PropSection } from '../../core/registry';
-import { formatAngle, formatLength } from '../../core/units';
+import { registerEntityType, registerSnapPoints, type Handle } from '../../core/registry';
+import { formatLength } from '../../core/units';
 import { lengthDimension } from '../walls/index';
-import { findStair, stairInfo, stairsOf, stairsOn, treadForRun, type StairInfo } from './heights';
-import { dirToPlan, layoutBounds, pathLength, toLocal, toPlan, treadsOf, walklineRadius } from './layout';
-import { SLOT_LABELS, stairSlots, type StairSlot } from './materials';
-import {
-  RAIL_STYLE_LABELS,
-  RAMP_MAX_RISE,
-  TYPE_LABELS,
-  clampStair,
-  hasTreads,
-  isArc,
-  isTurning,
-  minRisers,
-  splitOf,
-  stairDefaults,
-  type RailStyle,
-  type Stair,
-  type StairType,
-  type StringerStyle,
-} from './model';
+import { findStair, fitRun, riseRunIssues, stairInfo, stairsOf, stairsOn, type StairInfo } from './heights';
+import { dirToPlan, layoutBounds, toLocal, toPlan, treadsOf } from './layout';
+import { TYPE_LABELS, clampStair, isArc, isTurning, minRisers, splitOf, type Stair, type StairType } from './model';
 
 const normAngle = (a: number): number => {
   const t = Math.PI * 2;
@@ -75,12 +59,28 @@ export function reverseStair(d: PlanData, s: Stair): void {
   const fwd = scale(dirToPlan(f, dirLocal), -1);
   if (s.type === 'l' || s.type === 'u' || s.type === 'winder') {
     const split = splitOf(s, L.n);
-    s.split = s.type === 'winder' ? L.n - split - 2 : L.n - split;
+    s.split = s.type === 'winder' ? L.n - split - 2 : s.type === 'u' && s.splitLanding ? L.n - split - 1 : L.n - split;
     s.turn = s.turn === 'left' ? 'right' : 'left';
   }
   s.x = round3(topMid.x);
   s.y = round3(topMid.y);
   s.rotation = rotationOf(fwd);
+  // The climber's sides swap, and so do the first and second flights.
+  const rl = s.railLeft;
+  s.railLeft = s.railRight;
+  s.railRight = rl;
+  if (s.railEdges) {
+    const swapKey = (k: string): string => {
+      const [side, sec] = k.split(':');
+      const other = side === 'left' ? 'right' : side === 'right' ? 'left' : side;
+      const map: Record<string, string> =
+        s.type === 'l' ? { f1: 'f2', f2: 'f1', 'land-side': 'land-back', 'land-back': 'land-side' } : s.type === 'u' ? { f1: 'f2', f2: 'f1', 'land-side': 'land-far', 'land-far': 'land-side' } : { f1: 'f2', f2: 'f1' };
+      return `${other}:${s.type === 'straight' || s.type === 'ramp' ? sec : map[sec] ?? sec}`;
+    };
+    const edges: NonNullable<Stair['railEdges']> = {};
+    for (const [k, m] of Object.entries(s.railEdges)) edges[swapKey(k)] = m;
+    s.railEdges = edges;
+  }
 }
 
 /** Change a stair's shape, keeping its footprint centred where it was (inside a commit). */
@@ -98,8 +98,11 @@ export function convertStair(d: PlanData, s: Stair, type: StairType): void {
   }
   if (isTurning(s)) s.turn ??= 'right';
   if (type === 'u') s.gap ??= 4;
-  if (s.risers !== undefined && s.risers < minRisers(type)) delete s.risers;
+  else delete s.splitLanding;
+  if (s.risers !== undefined && s.risers < minRisers(type, s.splitLanding)) delete s.risers;
   delete s.split;
+  // Section keys differ between shapes: keep only the side switches.
+  delete s.railEdges;
   const after = stairCenter(stairInfo(d, s));
   s.x = round3(s.x + before.x - after.x);
   s.y = round3(s.y + before.y - after.y);
@@ -225,7 +228,8 @@ function stairHandles(app: App, s: Stair): Handle[] {
             edit(a, id, (x, dd) => {
               const run = Math.max(12, Math.round(toLocal(f, p).y));
               if (x.type === 'ramp') x.length = run;
-              else x.tread = treadForRun(dd, x, stairInfo(dd, x).h.rise, run);
+              // Automatic / Lock Number of Treads change the depth; Lock Tread Depth the number of treads.
+              else fitRun(dd, x, run);
             });
           },
         };
@@ -386,250 +390,10 @@ function stairOverlay(app: App, d: DrawingBuilder, info: StairInfo): void {
   const cx = (Math.min(...corners.map((p) => p.x)) + Math.max(...corners.map((p) => p.x))) / 2;
   const rot = toPlan(f, { x: (b.minX + b.maxX) / 2, y: b.minY - 24 });
   const at = { x: cx, y: Math.max(maxY + 30 * px, rot.y + 24 * px) };
-  d.text(at, riserSummary(info), { px: 11, color: '#2f7de1', bold: true, bg: 'rgba(255,255,255,0.92)' });
+  const issues = riseRunIssues(app.store.data, info);
+  const warn = issues.riser || issues.tread;
+  d.text(at, `${riserSummary(info)}${warn ? ` · ${issues.riser ? 'risers too high' : 'treads too shallow'}` : ''}`, { px: 11, color: warn ? '#c2412d' : '#2f7de1', bold: true, bg: 'rgba(255,255,255,0.92)' });
 }
-
-// ---------------------------------------------------------------------------
-// Properties
-
-const SHAPES: { value: StairType; label: string }[] = [
-  { value: 'straight', label: 'Straight' },
-  { value: 'l', label: 'L-shaped (landing)' },
-  { value: 'winder', label: 'L-shaped (winders)' },
-  { value: 'u', label: 'U-shaped' },
-  { value: 'spiral', label: 'Spiral' },
-  { value: 'curved', label: 'Curved' },
-];
-
-function materialFields(app: App, s: Stair, slots: StairSlot[]): Field[] {
-  return slots.map((slot) => {
-    const key = `${s.id}:${slot}`;
-    return {
-      kind: 'material' as const,
-      label: SLOT_LABELS[slot],
-      value: app.store.data.materials[key] ?? null,
-      set: (m: string | null) =>
-        app.store.commit((d) => {
-          if (m) d.materials[key] = m;
-          else delete d.materials[key];
-        }),
-    };
-  });
-}
-
-function stairSections(app: App, s: Stair): PropSection[] {
-  const d0 = app.store.data;
-  const info = stairInfo(d0, s);
-  const { L, h } = info;
-  const def = stairDefaults(d0);
-  const id = s.id;
-  const commit = (fn: (x: Stair, d: PlanData) => void): void =>
-    app.store.commit((d) => {
-      const x = findStair(d, id);
-      if (!x) return;
-      fn(x, d);
-      clampStair(x);
-    });
-  const sections: PropSection[] = [];
-  const general: Field[] = [];
-
-  // ----- General
-  if (s.type === 'landing') {
-    general.push(
-      { kind: 'length', label: 'Width', value: s.width, min: 12, set: (v) => commit((x) => (x.width = v)) },
-      { kind: 'length', label: 'Depth', value: s.length ?? s.width, min: 12, set: (v) => commit((x) => (x.length = v)) },
-      { kind: 'checkbox', label: 'Automatic height (mid-floor)', value: s.rise === undefined, set: (on) => commit((x) => (on ? delete x.rise : (x.rise = L.rise))) },
-      { kind: 'length', label: 'Height', value: L.rise, min: 1, set: (v) => commit((x) => (x.rise = v)) },
-    );
-  } else if (s.type === 'ramp') {
-    general.push(
-      { kind: 'length', label: 'Width', value: s.width, min: 12, set: (v) => commit((x) => (x.width = v)) },
-      { kind: 'length', label: 'Length', value: L.t, min: 12, set: (v) => commit((x) => (x.length = v)) },
-      {
-        kind: 'checkbox',
-        label: `Automatic rise (1:12, max ${formatLength(RAMP_MAX_RISE)})`,
-        value: s.rise === undefined,
-        set: (on) => commit((x) => (on ? delete x.rise : (x.rise = L.rise))),
-      },
-      { kind: 'length', label: 'Total rise', value: L.rise, min: 1, set: (v) => commit((x) => (x.rise = v)) },
-      { kind: 'info', label: 'Slope', value: `1:${(L.t / Math.max(L.rise, 0.01)).toFixed(1)} (${formatAngle((Math.atan2(L.rise, L.t) * 180) / Math.PI)})` },
-    );
-  } else {
-    general.push({
-      kind: 'select',
-      label: 'Shape',
-      value: s.type,
-      options: SHAPES,
-      set: (v) => commit((x, d) => convertStair(d, x, v as StairType)),
-    });
-    if (s.type === 'spiral') {
-      const r0 = s.innerRadius ?? 2.25;
-      general.push(
-        { kind: 'length', label: 'Diameter', value: 2 * (r0 + s.width), min: 36, set: (v) => commit((x) => (x.width = v / 2 - (x.innerRadius ?? 2.25))) },
-        { kind: 'number', label: 'Turn per tread', value: s.treadAngle ?? 30, min: 10, max: 60, step: 1, unit: '°', set: (v) => commit((x) => (x.treadAngle = v)) },
-      );
-    } else {
-      general.push({ kind: 'length', label: 'Width', value: s.width, min: 12, set: (v) => commit((x) => (x.width = v)) });
-      general.push({ kind: 'length', label: s.type === 'curved' ? 'Tread depth (walkline)' : 'Tread depth', value: L.t, min: 4, set: (v) => commit((x) => (x.tread = v)) });
-    }
-    general.push({ kind: 'length', label: 'Nosing', value: s.nosing, min: 0, max: 3, set: (v) => commit((x) => (x.nosing = v)) });
-    general.push(
-      { kind: 'info', label: 'Risers', value: `${L.n} @ ${formatLength(L.rH)}` },
-      { kind: 'info', label: 'Treads', value: `${treadsOf(L)} @ ${formatLength(L.t)}` },
-      { kind: 'checkbox', label: 'Best-fit riser count', value: s.risers === undefined, set: (on) => commit((x) => (on ? delete x.risers : (x.risers = L.n))) },
-      { kind: 'number', label: 'Number of risers', value: L.n, min: minRisers(s.type), max: 80, step: 1, set: (v) => commit((x) => (x.risers = Math.round(v))) },
-      { kind: 'checkbox', label: 'Automatic total rise', value: s.rise === undefined, set: (on) => commit((x) => (on ? delete x.rise : (x.rise = L.rise))) },
-      { kind: 'length', label: 'Total rise', value: L.rise, min: 1, set: (v) => commit((x) => (x.rise = v)) },
-    );
-    if (s.type === 'l' || s.type === 'u' || s.type === 'winder') {
-      const hi = s.type === 'winder' ? L.n - 3 : L.n - 1;
-      general.push({
-        kind: 'number',
-        label: s.type === 'winder' ? 'Risers before winders' : 'Risers to landing',
-        value: splitOf(s, L.n),
-        min: 1,
-        max: hi,
-        step: 1,
-        set: (v) => commit((x) => (x.split = Math.round(v))),
-      });
-    }
-    if (s.type === 'u') general.push({ kind: 'length', label: 'Gap between flights', value: s.gap ?? 4, min: 0, set: (v) => commit((x) => (x.gap = v)) });
-    if (s.type === 'curved') general.push({ kind: 'length', label: 'Inner radius', value: s.innerRadius ?? 48, min: 6, set: (v) => commit((x) => (x.innerRadius = v)) });
-    if (isTurning(s)) {
-      general.push({
-        kind: 'select',
-        label: 'Turns',
-        value: s.turn ?? 'right',
-        options: [
-          { value: 'right', label: 'Right (clockwise going up)' },
-          { value: 'left', label: 'Left (counter-clockwise)' },
-        ],
-        set: (v) => commit((x) => (x.turn = v === 'left' ? 'left' : 'right')),
-      });
-    }
-    const angle = (Math.atan2(L.rH, Math.max(L.t, 0.01)) * 180) / Math.PI;
-    general.push({ kind: 'info', label: 'Rise angle', value: formatAngle(angle) });
-    general.push({ kind: 'info', label: 'Total run', value: formatLength(pathLength(L)) });
-    if (isArc(s)) general.push({ kind: 'info', label: 'Walkline radius', value: formatLength(walklineRadius(s)) });
-  }
-  const startsOn = h.baseLanding ? `Landing (${formatLength(h.base - h.floor)} up)` : 'Floor';
-  const endsOn =
-    s.type === 'landing'
-      ? ''
-      : h.topLanding
-        ? 'Landing'
-        : s.rise !== undefined
-          ? 'Custom height'
-          : h.reachesAbove && h.above
-            ? h.above.name
-            : s.type === 'ramp'
-              ? 'Ramp height'
-              : 'Next floor height (no floor above)';
-  general.push({ kind: 'info', label: 'Starts on', value: startsOn });
-  if (endsOn) general.push({ kind: 'info', label: 'Rises to', value: endsOn });
-  if (hasTreads(s) && L.rH > def.maxRiser + 1e-6 && s.type !== 'spiral') general.push({ kind: 'info', label: 'Warning', value: `Risers exceed ${formatLength(def.maxRiser)}` });
-  sections.push({ title: TYPE_LABELS[s.type], order: 0, fields: general });
-
-  // ----- Style and materials
-  const style: Field[] = [];
-  if (hasTreads(s)) {
-    style.push({ kind: 'checkbox', label: 'Open risers', value: !!s.openRisers, set: (on) => commit((x) => (on ? (x.openRisers = true) : delete x.openRisers)) });
-    if (s.type !== 'spiral') {
-      style.push({
-        kind: 'select',
-        label: 'Stringers',
-        value: s.stringers ?? 'closed',
-        options: [
-          { value: 'closed', label: 'Closed (skirt boards)' },
-          { value: 'open', label: 'Open (cut stringers)' },
-          { value: 'center', label: 'Centre beam (mono)' },
-        ],
-        set: (v) => commit((x) => (x.stringers = v as StringerStyle)),
-      });
-    }
-  }
-  style.push(...materialFields(app, s, stairSlots(s)));
-  sections.push({ title: 'Style and Materials', order: 10, fields: style });
-
-  // ----- Railings
-  const rails: Field[] = [];
-  if (s.type === 'landing') {
-    rails.push({ kind: 'checkbox', label: 'Railings on open sides', value: !!s.railLeft, set: (on) => commit((x) => (x.railLeft = on)) });
-  } else if (s.type === 'spiral') {
-    rails.push({
-      kind: 'checkbox',
-      label: 'Outer railing',
-      value: s.railLeft !== false || s.railRight !== false,
-      set: (on) =>
-        commit((x) => {
-          x.railLeft = on;
-          x.railRight = on;
-        }),
-    });
-  } else {
-    rails.push(
-      { kind: 'checkbox', label: 'Left railing', value: s.railLeft !== false, set: (on) => commit((x) => (x.railLeft = on)) },
-      { kind: 'checkbox', label: 'Right railing', value: s.railRight !== false, set: (on) => commit((x) => (x.railRight = on)) },
-    );
-  }
-  rails.push(
-    {
-      kind: 'select',
-      label: 'Style',
-      value: s.railStyle ?? def.railStyle,
-      options: Object.entries(RAIL_STYLE_LABELS).map(([value, label]) => ({ value, label })),
-      set: (v) => commit((x) => (x.railStyle = v as RailStyle)),
-    },
-    { kind: 'length', label: s.type === 'landing' ? 'Guard height' : 'Handrail height', value: s.railHeight ?? def.railHeight, min: 24, max: 60, set: (v) => commit((x) => (x.railHeight = v)) },
-  );
-  sections.push({ title: 'Railings', order: 20, fields: rails });
-
-  // ----- Plan display
-  if (s.type !== 'landing') {
-    sections.push({
-      title: 'Plan Display and Stairwell',
-      order: 30,
-      collapsed: true,
-      fields: [
-        { kind: 'checkbox', label: 'Show on floor above (DN)', value: s.displayAbove !== false, set: (on) => commit((x) => (on ? delete x.displayAbove : (x.displayAbove = false))) },
-        { kind: 'checkbox', label: 'Break line', value: s.breakline !== false, set: (on) => commit((x) => (on ? delete x.breakline : (x.breakline = false))) },
-        {
-          kind: 'checkbox',
-          label: 'Auto stairwell in floor above',
-          value: s.autoStairwell !== false,
-          set: (on) => commit((x) => (on ? delete x.autoStairwell : (x.autoStairwell = false))),
-        },
-      ],
-    });
-  } else {
-    sections.push({
-      title: 'Stairwell',
-      order: 30,
-      collapsed: true,
-      fields: [{ kind: 'checkbox', label: 'Open the floor above if headroom is short', value: s.autoStairwell !== false, set: (on) => commit((x) => (on ? delete x.autoStairwell : (x.autoStairwell = false))) }],
-    });
-  }
-
-  // ----- Actions
-  const actions: Field[] = [];
-  if (s.type !== 'landing') actions.push({ kind: 'button', label: 'Reverse direction', run: () => commit((x, d) => reverseStair(d, x)) });
-  actions.push(
-    { kind: 'button', label: 'Rotate 90°', run: () => app.editor.rotateSelection(Math.PI / 2) },
-    { kind: 'button', label: `Delete ${TYPE_LABELS[s.type].toLowerCase()}`, danger: true, run: () => app.editor.deleteSelection() },
-  );
-  sections.push({ title: 'Actions', order: 40, fields: actions });
-  return sections;
-}
-
-registerProps({
-  id: 'stair',
-  type: 'stair',
-  order: 0,
-  sections(app, ref) {
-    const s = findStair(app.store.data, ref.id);
-    return s ? stairSections(app, s) : null;
-  },
-});
 
 // ---------------------------------------------------------------------------
 // Snap points: stair ends and landing corners / edge midpoints.
