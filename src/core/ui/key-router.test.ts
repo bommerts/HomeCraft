@@ -271,6 +271,89 @@ describe('Chief X18 hotkeys by view', () => {
     t.app.setLevel('L-above');
     expect(cancel).toHaveBeenCalledTimes(3);
   });
+
+  it('ends an Edit Toolbar click mode on a floor change without going back to the floor left', async () => {
+    const t = await createTestEditor();
+    addFloorAbove(t);
+    levelListeners(t);
+    router.installChiefHotkeys(t.app);
+    // App.select makes the floor of what it selects current (src/main.ts).
+    const select = t.app.select;
+    (t.app as any).select = (s: any) => {
+      const list = s === null ? [] : Array.isArray(s) ? s : [s];
+      const lv = list.length ? reg.entityTypes.get(list[0].type)?.levelOf?.(t.app, list[0].id) : undefined;
+      if (lv && lv !== t.app.levelId) t.app.setLevel(lv);
+      select(s);
+    };
+    (t.app as any).runCommand = (id: string) => reg.commands.get(id)?.run(t.app);
+    const floor1 = t.app.levelId;
+    t.app.setLevel('L-above');
+    wallSelected(t, P(0, 100), P(240, 100));
+    t.app.setLevel(floor1);
+    wallSelected(t);
+    press(t, '3');
+    expect(t.app.tool).toBe('edit-break');
+    press(t, 'N', { shift: true });
+    expect(t.app.levelId).toBe('L-above');
+    expect(t.app.tool).toBe('select');
+    // A click on the Floor 2 wall selects it; nothing breaks.
+    t.click(P(120, 100));
+    expect(t.walls()).toEqual(['(0,100)-(240,100)']);
+    expect(t.sel()).toHaveLength(1);
+    expect(t.app.levelId).toBe('L-above');
+  });
+
+  it('ends a press of a tool without cancel() and a Select drag on a floor change', async () => {
+    const t = await createTestEditor();
+    addFloorAbove(t);
+    levelListeners(t);
+    router.installChiefHotkeys(t.app);
+    const floor1 = t.app.levelId;
+    let pressing = false;
+    let made = 0;
+    const esc = vi.fn((app: App, e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return false;
+      // Like several placement tools: Esc with nothing in progress goes back to Select Objects.
+      if (!pressing) app.setTool('select');
+      pressing = false;
+      return true;
+    });
+    reg.registerTool({
+      id: 'test.press',
+      label: 'Press',
+      pointerDown: () => (pressing = true),
+      pointerUp: () => {
+        if (pressing) made++;
+        pressing = false;
+      },
+      keyDown: esc,
+    } as never);
+    t.setTool('test.press');
+    t.move(P(0, 0), { buttons: 0 });
+    t.down(P(0, 0));
+    t.move(P(30, 0));
+    t.app.setLevel('L-above');
+    t.up(P(30, 0));
+    expect(made).toBe(0);
+    expect(esc).toHaveBeenCalledTimes(1);
+    // With nothing in progress the tool stays active on the other floor.
+    t.app.setLevel(floor1);
+    expect(esc).toHaveBeenCalledTimes(1);
+    expect(t.app.tool).toBe('test.press');
+    // A Select drag is dropped, not finished on the other floor.
+    t.setTool('select');
+    wallSelected(t);
+    t.move(P(120, 0), { buttons: 0 });
+    t.down(P(120, 0));
+    t.move(P(120, 30));
+    t.move(P(120, 60));
+    expect(t.app.store.previewing).toBe(true);
+    t.app.setLevel('L-above');
+    expect(t.app.store.previewing).toBe(false);
+    t.up(P(120, 60));
+    t.app.setLevel(floor1);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+  });
 });
 
 describe('hold keys during a mouse gesture', () => {

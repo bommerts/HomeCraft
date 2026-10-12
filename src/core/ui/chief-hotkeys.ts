@@ -215,10 +215,29 @@ function commandEnabled(app: App, c: Command): boolean {
   }
 }
 
-/** End the active tool's drawing in progress (a wall chain), as a two-button chord does. */
+/** Edit Toolbar click modes (editor2d.ts CLICK_MODES): their Esc reselects the objects, and so their floor. */
+const CLICK_MODES = new Set(['edit-p2p-move', 'edit-center', 'edit-break', 'edit-parallel', 'edit-reflect']);
+
+/** The Esc a tool without cancel() gets, as from the editor's two-button cancel. */
+const escapeKey = (): KeyboardEvent =>
+  ({ key: 'Escape', code: 'Escape', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} }) as unknown as KeyboardEvent;
+
+/**
+ * End the drawing or edit in progress after a floor change: the tool's
+ * cancel() (a wall chain); else the Select drag or marquee, an Edit Toolbar
+ * click mode (back to Select Objects, without reselecting objects on the
+ * floor left) and a press the tool is drawing with (its Esc). An idle tool
+ * stays active on the new floor.
+ */
 function cancelActiveTool(app: App): void {
+  const id = app.tool;
+  const t = tools.get(id) as (Tool & { cancel?(app: App): void }) | undefined;
   try {
-    (tools.get(app.tool) as (Tool & { cancel?(app: App): void }) | undefined)?.cancel?.(app);
+    if (t?.cancel) return t.cancel(app);
+    const pressed = gestureActive(app);
+    app.editor.cancelPending();
+    if (CLICK_MODES.has(id)) app.setTool('select');
+    else if (pressed && id !== 'select') t?.keyDown?.(app, escapeKey());
   } catch (err) {
     console.error(err);
   }
