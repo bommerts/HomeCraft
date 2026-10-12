@@ -51,11 +51,25 @@ async function failed(app: App, err: unknown): Promise<void> {
   });
 }
 
-/** File > Import > DXF or DWG… */
+/** File > Import > Import Drawing (DWG/DXF)… */
 export async function importCad(app: App): Promise<void> {
   const f = await app.files.open(FILTERS, true);
   if (!f?.data) return;
-  let bytes: Uint8Array = new Uint8Array(f.data);
+  await importCadFile(app, f.name, new Uint8Array(f.data));
+}
+
+/** Is this a drawing file Import Drawing reads (by name)? */
+export function isCadFileName(name: string): boolean {
+  return /\.(dxf|dwg)$/i.test(name);
+}
+
+/**
+ * Import a drawing file's bytes (from the file dialog, or a .dxf/.dwg file
+ * dropped on the window, as in Chief): read it, then the Import Drawing dialog.
+ */
+export async function importCadFile(app: App, name: string, data: Uint8Array): Promise<void> {
+  const f = { name };
+  let bytes: Uint8Array = data;
   const isDwg = /\.dwg$/i.test(f.name) || looksLikeDwg(bytes);
   if (isDwg) {
     if (!(await dwgAvailable(app))) {
@@ -84,6 +98,8 @@ export async function importCad(app: App): Promise<void> {
 }
 
 type PlacementMode = 'beside' | 'origin' | 'keep';
+
+const count = (n: number, one: string, many: string): string => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 /** Bounds of what is already drawn on a level (null when empty). */
 function levelBounds(app: App, levelId: string): ReturnType<typeof primBounds> {
@@ -145,7 +161,7 @@ export async function importDialog(app: App, doc: DxfDocument, fileName: string)
     build(host, refresh) {
       const head = el('div', 'cadx-summary');
       head.append(el('strong', '', fileName));
-      head.append(el('span', 'muted', ` · ${version} · ${total.toLocaleString()} entities · ${layers.length} layers`));
+      head.append(el('span', 'muted', ` · ${version} · ${count(total, 'entity', 'entities')} · ${count(layers.length, 'layer', 'layers')}`));
       host.append(head);
       if (skipped) host.append(note(`Not imported: ${skipped}.`));
       if (doc.truncated) host.append(note('This drawing is very large; only the first 400,000 entities were read.', 'warn'));
@@ -169,7 +185,7 @@ export async function importDialog(app: App, doc: DxfDocument, fileName: string)
                 refresh();
               },
             },
-            { kind: 'info', label: 'Size', value: `${size} (${shapes.length.toLocaleString()} entities)` },
+            { kind: 'info', label: 'Size', value: `${size} (${count(shapes.length, 'entity', 'entities')})` },
           ],
         },
         {

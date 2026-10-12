@@ -9,7 +9,7 @@ import './cad-exchange.css';
 import { registerCommand, registerFeature } from '../../core/registry';
 import { cadActions, importsOf, syncCadLayers } from './cad-entity';
 import { export3DDialog, export3DImageDialog, exportDxfDialog, exportPlanImageDialog } from './export-ui';
-import { importCad } from './import-dxf';
+import { importCad, importCadFile, isCadFileName } from './import-dxf';
 import { layerMappingDialog } from './layer-mapping';
 import { convertCadToWalls } from './walls-dialog';
 
@@ -84,5 +84,26 @@ registerFeature({
     // Plan layers created for mapped DXF layers follow the plan (load, undo, delete).
     syncCadLayers(app.store.data);
     app.store.onChange(() => syncCadLayers(app.store.data));
+    // Chief: dragging a .dxf/.dwg file onto the window opens Import Drawing.
+    // Any other dropped file is ignored rather than replacing the app page.
+    if (typeof window !== 'undefined') {
+      const hasFiles = (e: DragEvent): boolean => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+      window.addEventListener('dragover', (e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        if (e.dataTransfer && !e.defaultPrevented) e.dataTransfer.dropEffect = 'copy';
+      });
+      window.addEventListener('drop', (e) => {
+        if (!hasFiles(e)) return;
+        const handled = e.defaultPrevented;
+        e.preventDefault();
+        if (handled) return;
+        const files = [...(e.dataTransfer?.files ?? [])].filter((f) => isCadFileName(f.name));
+        if (!files.length) return;
+        void (async () => {
+          for (const f of files) await importCadFile(app, f.name, new Uint8Array(await f.arrayBuffer()));
+        })();
+      });
+    }
   },
 });
