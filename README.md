@@ -7,6 +7,13 @@ software such as Chief Architect; see [ROADMAP.md](ROADMAP.md).
 
 ## Run it
 
+**In VS Code:** open the folder and press **F5**. The first run installs the
+npm packages; then it starts the dev server (live reload) and opens the
+desktop app. The Run and Debug list also has "Browser (Edge)", "Browser
+(Chrome)" and "Desktop app + page debugging" (breakpoints in `src/`).
+
+From a terminal:
+
 ```bash
 npm install
 npm start          # builds, then opens the desktop app
