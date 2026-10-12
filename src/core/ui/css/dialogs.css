@@ -595,6 +595,126 @@
   height: auto;
 }
 
+/* ---------------------------------------------------------------- Delete Objects */
+
+.delobj-scopes {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 4px;
+}
+
+.delobj-radio,
+.delobj-row,
+.delobj-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 20px;
+}
+
+.delobj-radio input,
+.delobj-row input,
+.delobj-head input {
+  margin: 0;
+}
+
+.delobj-all {
+  display: flex;
+  gap: 6px;
+  padding: 6px 4px 2px;
+}
+
+.cdlg-group.delobj-list {
+  flex: 1 1 auto;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+}
+
+.delobj-tree {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 2px 4px;
+  background: var(--cd-raised);
+  border: 1px solid var(--cd-border);
+}
+
+.delobj-head {
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.delobj-group .delobj-row {
+  padding-left: 20px;
+}
+
+.delobj-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.delobj-count {
+  color: var(--cd-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.delobj-summary {
+  color: var(--cd-muted);
+  padding: 2px 4px;
+}
+
+.inputline-status {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------- Find/Replace Text */
+
+.findtext-results {
+  flex: 1 1 auto;
+  min-height: 120px;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--cd-border);
+  background: var(--cd-raised);
+}
+
+.findtext-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 6px;
+  border: 0;
+  border-bottom: 1px solid var(--chrome-border-soft, #dcdcdc);
+  background: transparent;
+  color: var(--cd-text);
+  text-align: left;
+  font: inherit;
+}
+
+.findtext-row:hover {
+  background: var(--cd-hover);
+}
+
+.findtext-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.findtext-where {
+  flex: none;
+  color: var(--cd-muted);
+  font-size: 11px;
+}
+
 /* ---------------------------------------------------------------- Recover Unsaved Plans / Auto Save Files */
 
 .modal.cdlg.recover-dialog {

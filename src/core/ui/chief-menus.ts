@@ -481,7 +481,7 @@ const TERRAIN: MenuSpec[] = [
   M('&Road', []),
   M('Dri&veway', [I('&Straight Driveway', T('site-driveway')), X('Spline Driveway'), X('Polyline Driveway')]),
   M('Side&walk', [I('&Straight Sidewalk', T('site-sidewalk')), I('&Garden Path', T('site-path'))]),
-  I('Property &Line', T('site-property-line')),
+  M('Property &Line', [I('Property &Line', T('site-property-line')), I('Property Line by &Bearings…', 'site.propertyBearings')]),
   S,
   M('Pl&ant', [I('Plant &Chooser…', 'plants.chooser'), I('&Grow All Plants…', 'plants.growth'), I('Plant &Library', 'plants.library'), X('Show Hardiness Zones')]),
   M('Sprin&kler', []),
@@ -490,17 +490,21 @@ const TERRAIN: MenuSpec[] = [
 const CAD: MenuSpec[] = [
   M('&Points', [X('Place Point'), X('Input Point'), X('Point Marker'), X('Delete Temporary Points')]),
   M('&Lines', [
-    I('&Draw Line', T('cad-line')),
+    // In a layout window the CAD tools draw on the layout page (Chief's layout has its own CAD).
+    I('&Draw Line', [T('cad-line'), 'layout.draw.line'], { pick: (app) => (isLayoutActive(app) ? 'layout.draw.line' : T('cad-line')) }),
     I('&Polyline', T('cad-polyline')),
     I('Line With &Arrow', T('arrow')),
-    I('&Input Line…', 'site.propertyBearings'),
+    I('&Input Line…', 'cad.inputLine'),
     X('Input Arc…'),
     X('Construction Line'),
     X('Disconnect Edges'),
     X('Line Style Management'),
   ]),
   M('&Arcs', [I('&Draw Arc', T('cad-arc'))]),
-  M('&Boxes', [I('&Rectangular Polyline', T('cad-rect')), I('&Box', T('cad-box'))]),
+  M('&Boxes', [
+    I('&Rectangular Polyline', [T('cad-rect'), 'layout.draw.rect'], { pick: (app) => (isLayoutActive(app) ? 'layout.draw.rect' : T('cad-rect')) }),
+    I('&Box', T('cad-box')),
+  ]),
   M('&Circles', [I('&Circle', T('cad-circle')), X('Circle About Center'), X('Ellipse'), X('Oval')]),
   X('Spline'),
   I('&Revision Cloud', T('revision-cloud')),
@@ -528,7 +532,7 @@ const CAD: MenuSpec[] = [
     X('Auto Story Pole Dimensions'),
   ]),
   M('&Text', [
-    I('&Text', T('text')),
+    I('&Text', [T('text'), 'layout.draw.text'], { pick: (app) => (isLayoutActive(app) ? 'layout.draw.text' : T('text')) }),
     I('&Rich Text', T('rich-text')),
     I('&Callout', T('callout')),
     I('&Marker', T('label')),

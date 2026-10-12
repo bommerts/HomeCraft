@@ -187,6 +187,15 @@ export const COMMON_ICONS: Record<string, string> = {
   'levels.delete': slabs(6, 11) + cross(15.5, 15.5),
   'levels.settings': slabs(5, 10) + gear(15, 15, 0.8),
   'tools.referenceDisplay': p('M4 3h13v11H4z', C.greyL, C.grey, 0.9).replace('/>', ' stroke-dasharray="1.6 1"/>') + p('M2 6h13v11H2z', C.paper, C.line, 1) + p('M2 11h7v6M9 6v5', 'none', C.line, 1.4),
+  'levels.reference': p('M4 3h13v11H4z', C.greyL, C.grey, 0.9).replace('/>', ' stroke-dasharray="1.6 1"/>') + p('M2 6h13v11H2z', C.paper, C.line, 1) + p('M2 11h7v6M9 6v5', 'none', C.line, 1.4),
+  // Edit > Find/Replace Text: a magnified "A"
+  'edit.findReplace': magnifier(8, 8, 5.5, t(8, 10.6, 'A', 7, C.line, 700)),
+  // Build > Floor > Rebuild Walls/Floors/Ceilings: floor slabs with a refresh arrow
+  'build.rebuild': slabs(9, 14) + p('M14 2.5a3.5 3.5 0 1 1-2.6 1.2', 'none', C.blue, 1.3) + p('M10.6 2.2l.9 1.6l1.6-.8', 'none', C.blue, 1.2),
+  // View > Line Weights: three lines of growing weight
+  'view.lineWeights': l(3, 5, 17, 5, C.line, 0.8) + l(3, 10, 17, 10, C.line, 1.8) + l(3, 15.5, 17, 15.5, C.line, 3),
+  // Edit > Delete Objects: a few objects and a red X
+  'edit.deleteObjects': r(2, 2.5, 6, 5, C.paper, C.line, 0.9) + c(5, 13.5, 3, C.paper, C.line, 0.9) + r(10, 4, 7, 4, C.greyL, C.line, 0.9) + p('M11 12l6 6M17 12l-6 6', 'none', C.red, 2),
   'foundation.build': p('M2 9h16v4H2z', C.concrete, C.line, 0.9) + p('M0.8 13h18.4v4.5H0.8z', C.concrete, C.line, 0.9) + p('M4 10.5h1M8 11.5h1M12 10.5h1M15 11.5h1M3 15h1M7 16h1M11 15h1M16 16h1', 'none', C.soft, 1) + plus(15.5, 4.5),
   'foundation.delete': p('M2 9h16v4H2z', C.concrete, C.line, 0.9) + p('M0.8 13h18.4v4.5H0.8z', C.concrete, C.line, 0.9) + cross(15.5, 4.5),
   'foundation.auto': p('M2 9h16v4H2z', C.concrete, C.line, 0.9) + p('M0.8 13h18.4v4.5H0.8z', C.concrete, C.line, 0.9) + p('M14 2.5a3.5 3.5 0 1 1-2.6 1.2', 'none', C.blue, 1.2),

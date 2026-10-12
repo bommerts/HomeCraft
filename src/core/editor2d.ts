@@ -222,6 +222,23 @@ export class PlanEditor {
     this.requestDraw();
   }
 
+  /**
+   * Chief's Reference Display (Tools > Floor/Reference Display, F9): which
+   * floor is drawn faded under the current one on screen. `show` false hides
+   * it; `levelId` null is Automatic (the floor below, else the floor above).
+   * Set by core/ui/plan-commands.ts; call invalidate() after changing it.
+   */
+  reference: { show: boolean; levelId: string | null } = { show: true, levelId: null };
+
+  /** The reference floor for a level, or undefined when none is shown. */
+  referenceLevelFor(levelId: string): import('./model').Level | undefined {
+    if (!this.reference.show) return undefined;
+    const store = this.app.store;
+    const chosen = this.reference.levelId ? store.level(this.reference.levelId) : undefined;
+    if (chosen && chosen.id !== levelId) return chosen;
+    return store.levelBelow(levelId) ?? store.levelAbove(levelId);
+  }
+
   get tool(): string {
     return this.toolId;
   }
@@ -390,7 +407,7 @@ export class PlanEditor {
       return d.prims;
     };
     if (!print) {
-      const below = store.levelBelow(levelId);
+      const below = this.referenceLevelFor(levelId);
       if (below) {
         for (const p of run(below, true)) {
           delete p.ref;
