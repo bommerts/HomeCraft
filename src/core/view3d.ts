@@ -177,7 +177,7 @@ export class View3D {
   private settleUntil = 0;
   private lastBuildAt = -Infinity;
   private lastBuildMs = 0;
-  private readonly signature = new Float64Array(48);
+  private readonly signature = new Float64Array(64);
   private readonly keepAlive = new Set<string>();
 
   constructor(
@@ -283,6 +283,8 @@ export class View3D {
     // Any user input may change what the view shows (commands, dialogs, hover effects): draw for a moment.
     const poke = (): void => this.poke();
     for (const type of ['pointerdown', 'pointerup', 'keydown', 'keyup', 'wheel', 'input', 'change'] as const) window.addEventListener(type, poke, { capture: true, passive: true });
+    // Hover effects of 3D tools (painter, placement): draw while the pointer moves over the view.
+    this.renderer.domElement.addEventListener('pointermove', () => this.requestRender(), { passive: true });
 
     app.store.onChange(() => syncTextureAssets());
     onMaterialsChanged(() => (this.dirty = true));
@@ -628,6 +630,8 @@ export class View3D {
       this.renderer.toneMappingExposure,
       bg && (bg as THREE.Color).isColor ? bg.r + bg.g * 2 + bg.b * 4 : bg ? 9 : -1,
       this.highlight.children.length,
+      this.scene.children.length,
+      this.root.children.length,
       this.root.id,
       this.renderer.getPixelRatio(),
       this.renderOverride ? 1 : 0,
