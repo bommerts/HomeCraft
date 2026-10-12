@@ -6,12 +6,19 @@
 // and corner presses (a marquee from empty space; locked and hidden walls
 // are left alone).
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+// The inline value editor a temporary dimension opens when it takes a press (no DOM here).
+vi.mock('../annotations/inline', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../annotations/inline')>()),
+  openValueEditor: vi.fn(),
+}));
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { dist, samePoint, type Vec2 } from '../../core/geometry';
 import { addWallPieces, samplePlan, type Wall } from '../../core/model';
 import { entityTypes, features, layers, type Handle, type SnapOptions, type SnapResult } from '../../core/registry';
 import { EDIT_PREFS_KEY, editPrefs } from '../../core/view-colors';
+import { openValueEditor } from '../annotations/inline';
 import { curveChain } from './curved';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -36,6 +43,18 @@ async function editor(zoom = 1): Promise<TestEditor> {
   t.editor.invalidate();
   t.setTool('select');
   return t;
+}
+
+let revisionBase = 0;
+
+/**
+ * features/annotations keeps what is on a floor by store revision alone, so
+ * a new plan at a revision another test's plan had would show that plan's
+ * temporary dimensions: give this one revisions of its own.
+ */
+function ownRevisions(t: TestEditor): void {
+  revisionBase += 1_000_000;
+  t.app.store.revision += revisionBase;
 }
 
 /** Hide one more layer than the layer set does. */
@@ -409,6 +428,39 @@ describe('rotating a wall', () => {
     // One undo step puts the box back.
     t.app.store.undo();
     expect(shape(t)).toEqual([seg(P(0, 0), P(0, 240)), seg(P(0, 0), P(360, 0)), seg(P(0, 240), P(360, 240)), seg(P(360, 0), P(360, 240))].sort());
+  });
+
+  it('by its Rotate handle even beside a parallel wall: the handle is never under a temporary dimension', async () => {
+    const cases: { zoom: number; plan: 'sample' | 'hall'; a: Vec2; b: Vec2 }[] = [];
+    for (const zoom of [0.5, 1]) {
+      cases.push({ zoom, plan: 'sample', a: P(288, 228), b: P(408, 228) });
+      cases.push({ zoom, plan: 'sample', a: P(408, 228), b: P(528, 228) });
+    }
+    for (const zoom of [0.75, 1, 1.5]) for (const y of [0, 40.5]) cases.push({ zoom, plan: 'hall', a: P(0, y), b: P(96, y) });
+    for (const c of cases) {
+      const t = await editor(c.zoom);
+      if (c.plan === 'sample') t.app.store.load(samplePlan());
+      else {
+        // A hallway: two 96" walls with 36" between their faces.
+        run(t, [P(0, 0), P(96, 0)], { open: true, thickness: 4.5 });
+        run(t, [P(0, 40.5), P(96, 40.5)], { open: true, thickness: 4.5 });
+      }
+      ownRevisions(t);
+      t.editor.invalidate();
+      const w = wallBetween(t, c.a, c.b)!;
+      t.app.select({ type: 'wall', id: w.id });
+      vi.mocked(openValueEditor).mockClear();
+      const h = (t.editor as unknown as { handles(): Handle[] }).handles().find((x) => x.kind === 'rotate')!;
+      const mid = P((c.a.x + c.b.x) / 2, (c.a.y + c.b.y) / 2);
+      // Turn the handle 30° about the wall's middle, well past the drag threshold.
+      const r = P(3 * (h.p.x - mid.x), 3 * (h.p.y - mid.y));
+      const k = Math.PI / 6;
+      t.drag(h.p, P(mid.x + r.x * Math.cos(k) - r.y * Math.sin(k), mid.y + r.x * Math.sin(k) + r.y * Math.cos(k)));
+      const where = `${c.plan} (${c.a.x},${c.a.y})-(${c.b.x},${c.b.y}) at zoom ${c.zoom}`;
+      expect(vi.mocked(openValueEditor).mock.calls.length, where).toBe(0);
+      const x = t.app.store.wall(w.id)!;
+      expect(Math.abs(Math.sin(Math.atan2(x.b.y - x.a.y, x.b.x - x.a.x))), where).toBeCloseTo(0.5, 3);
+    }
   });
 
   it('by its Rotate handle snaps the wall itself to Allowed Angles, not the amount it turns', async () => {

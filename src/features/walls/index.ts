@@ -17,7 +17,8 @@ import { prismSides } from '../../core/build3d';
 import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
-import { editPrefs } from '../../core/view-colors';
+import { formatLength } from '../../core/units';
+import { editPrefs, handlePixels } from '../../core/view-colors';
 import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, TurnedCorners, wallsWithEndAt, type WallEnd } from './anchors';
 import { chainTool, newWallFields } from './chain';
 import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, minWallLength, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
@@ -296,6 +297,90 @@ function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
 /** The Rotate handle sits this many screen pixels beside a selected wall (as the editor's group rotate handle). */
 const ROTATE_PX = 18;
 
+/** A number written on the plan: its middle and half its width and height, in screen px. */
+interface NumberBox {
+  at: Vec2;
+  half: Vec2;
+}
+
+/**
+ * The temporary dimensions of a selected wall (wallTempDims in
+ * features/annotations/tempdims.ts; its overlay draws them and takes a press
+ * on one to type a new distance): from each face to the nearest parallel
+ * wall beside it, 30% along the stretch they share, with the distance written
+ * halfway across in 11 px figures (a press within 5 px of the number or 4 px
+ * of the line is the dimension's). Walls at any distance count, so none is
+ * missed. `out` and `reach` are how far the number and the far end of the
+ * line are from the wall's centreline (plan, signed along its left normal).
+ */
+function tempDimSpots(app: App, w: Wall): { a: Vec2; b: Vec2; label: NumberBox; out: number; reach: number }[] {
+  const u = norm(sub(w.b, w.a));
+  const n = perp(u);
+  const L = dist(w.a, w.b);
+  const h = w.thickness / 2;
+  const best = new Map<number, { gap: number; s0: number; s1: number }>();
+  for (const o of app.store.wallsOn(w.levelId)) {
+    if (o.id === w.id || Math.abs(cross(norm(sub(o.b, o.a)), u)) > 0.0175) continue;
+    const dc = dot(sub(o.a, w.a), n);
+    const gap = Math.abs(dc) - h - o.thickness / 2;
+    const ta = dot(sub(o.a, w.a), u);
+    const tb = dot(sub(o.b, w.a), u);
+    const s0 = Math.max(0, Math.min(ta, tb));
+    const s1 = Math.min(L, Math.max(ta, tb));
+    if (gap < 0.5 || s1 - s0 < 1) continue;
+    const side = dc > 0 ? 1 : -1;
+    const cur = best.get(side);
+    if (!cur || gap < cur.gap) best.set(side, { gap, s0, s1 });
+  }
+  return [...best].map(([side, b]) => {
+    const a = add(add(w.a, scale(u, b.s0 + (b.s1 - b.s0) * 0.3)), scale(n, side * h));
+    const pb = add(a, scale(n, side * b.gap));
+    const label = { at: app.editor.planToScreen(scale(add(a, pb), 0.5)), half: v((formatLength(b.gap).length * 11 * 0.6) / 2 + 5, 11 * 0.75 + 3) };
+    return { a: app.editor.planToScreen(a), b: app.editor.planToScreen(pb), label, out: side * (h + b.gap / 2), reach: side * (h + b.gap) };
+  });
+}
+
+/**
+ * Where a selected straight wall's Rotate handle goes: beside its middle,
+ * opposite its length dimension. A press on a temporary dimension types a
+ * new distance for it instead, so the handle never sits on one: where one
+ * is in the way it goes to the nearest clear place beside the middle of
+ * either side, past a dimension's number (or the length dimension's) or the
+ * end of its line, or a little along the wall.
+ */
+function rotateHandleAt(app: App, w: Wall): Vec2 {
+  const zoom = Math.max(app.editor.zoom, 0.01);
+  const u = norm(sub(w.b, w.a));
+  const n = perp(u);
+  const L = dist(w.a, w.b);
+  const h = w.thickness / 2;
+  const at = (along: number, out: number): Vec2 => add(add(w.a, scale(u, along)), scale(n, out));
+  const home = at(L / 2, -(h + ROTATE_PX / zoom));
+  // A press this far from a handle's middle (either way, screen px) takes it (the editor's handleAt), and 2 px to spare.
+  const grab = handlePixels(editPrefs(app.prefs).handleSize) / 2 + 3 + 2;
+  const dims = tempDimSpots(app, w);
+  // The wall's own length dimension (lengthDimension): its 12 px number on the middle of its line, ROTATE_PX out on the left.
+  const own: NumberBox = { at: app.editor.planToScreen(at(L / 2, h + ROTATE_PX / zoom)), half: v((formatLength(L).length * 12 * 0.6) / 2 + 4, 8) };
+  const boxes = [own, ...dims.map((d) => d.label)];
+  const clear = (p: Vec2): boolean => {
+    const s = app.editor.planToScreen(p);
+    const offBoxes = boxes.every((b) => Math.abs(s.x - b.at.x) > b.half.x + grab || Math.abs(s.y - b.at.y) > b.half.y + grab);
+    return offBoxes && dims.every((d) => closestOnSegment(s, d.a, d.b).d > 4 + grab);
+  };
+  // Past a number or a line's end across the wall: how far it reaches along the normal, then a handle's grab.
+  const past = (out: number, px: number): number => Math.sign(out) * (Math.abs(out) + (px + grab) / zoom);
+  const across = (b: NumberBox): number => Math.abs(n.x) * b.half.x + Math.abs(n.y) * b.half.y;
+  const outs = [-(h + ROTATE_PX / zoom), past(h + ROTATE_PX / zoom, across(own))];
+  for (const d of dims) outs.push(past(d.out, across(d.label)), past(d.reach, 4));
+  const places: Vec2[] = [];
+  for (let k = -3; k <= 3; k++) {
+    const along = L / 2 + (k * ROTATE_PX) / zoom;
+    if (along > 0 && along < L) for (const out of outs) places.push(at(along, out));
+  }
+  places.sort((p, q) => dist(p, home) - dist(q, home));
+  return places.find(clear) ?? home;
+}
+
 /**
  * Remember wall `id`, the walls joined at its ends and their doors and
  * windows as they are; the returned function puts them back. A drag starts
@@ -531,10 +616,9 @@ registerEntityType({
       drag: (a: App) => jointDrag(a, { ...p }, id),
     }));
     if (w.curve) return ends.filter((h) => !facetJoint(app, w.levelId, h.p));
-    // Chief's Rotate handle, beside the wall's middle (opposite its length dimension).
+    // Chief's Rotate handle, beside the wall's middle (opposite its length dimension, clear of temporary dimensions).
     const mid = scale(add(w.a, w.b), 0.5);
-    const off = w.thickness / 2 + ROTATE_PX / Math.max(app.editor.zoom, 0.01);
-    return [...ends, { p: sub(mid, scale(perp(norm(sub(w.b, w.a))), off)), kind: 'rotate', drag: (a, start) => turnSession(a, id, mid, start) }];
+    return [...ends, { p: rotateHandleAt(app, w), kind: 'rotate', drag: (a, start) => turnSession(a, id, mid, start) }];
   },
   drag(app, id, start) {
     const w = app.store.wall(id);
