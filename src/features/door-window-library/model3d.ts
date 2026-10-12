@@ -14,7 +14,7 @@ import { M, Parts, type SlotInfo, type V3 } from './parts';
 import { storedDefaults } from './defaults';
 import { BAY_END, BAY_POST, bayComponents, bayPolyline, type BayUnit } from './bays';
 import { componentFrame, mullComponents } from './mulled';
-import { hingedLeaves, resolve, roomBeside, sideInfo, slotDefault, specFor, type Resolved, type SideInfo } from './resolve';
+import { hasOwnTreatments, hingedLeaves, resolve, roomBeside, sideInfo, slotDefault, specFor, type Resolved, type SideInfo } from './resolve';
 import { archCurve, liteLines, offsetPolygon, offsetPolyline, openingOutline, shapeOutline, type PanePos } from './shapes';
 import type { LeafDesign, Slot, StyleSpec } from './styles';
 import type { CasingStyle, LiteStyle } from './types';
@@ -214,7 +214,7 @@ export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame,
   const { solid, glass } = P.meshes();
   if (solid) add(solid, meta());
   if (glass) add(glass, meta({ shadows: false }));
-  if (o.kind === 'window' && r.treatment.kind !== 'none' && TREATED.has(spec.family)) {
+  if (o.kind === 'window' && r.treatment.kind !== 'none' && TREATED.has(spec.family) && !hasOwnTreatments(o)) {
     // Curtains, blinds and shades on their own layer (Chief: "Windows, Curtains & Blinds").
     const TP = new Parts(resolveSlot, base.clone().multiply(M.S(1, 1, side.E)));
     treatments(b, TP);

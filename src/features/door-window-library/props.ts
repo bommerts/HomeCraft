@@ -16,7 +16,7 @@ import { DYNAMIC_KEYS, placedDefaults, typeInfo, type DefaultsKey, type DynamicO
 import { BAY_LABEL_OPTIONS, BAY_UNIT_OPTIONS, bayComponents, bayOperable, componentLabel, hasBayAngle, hasComponents, type BayLabel, type BayUnit } from './bays';
 import { elevationSvg } from './elevation';
 import { explodeMulled, mullComponents, relayout } from './mulled';
-import { resolve, sideInfo, specFor, type Resolved } from './resolve';
+import { hasOwnTreatments, resolve, sideInfo, specFor, type Resolved } from './resolve';
 import { defaultRise, sizeCode, windowLabel } from './shapes';
 import { sizePresets, specs, traits, type StyleSpec } from './styles';
 import {
@@ -580,6 +580,7 @@ export function specGroups(t: Target): SpecGroup[] {
     const tr = r.treatment;
     const f: Field[] = [{ kind: 'select', label: 'Treatment', value: tr.kind, options: opt(TREATMENT_OPTIONS), set: (v) => t.edit((x) => (x.treatment = { kind: v as TreatmentKind, color: resolve(x, spec).treatment.color })) }];
     if (tr.kind !== 'none') f.push({ kind: 'color', label: 'Color', value: tr.color, set: (v) => t.edit((x) => (x.treatment = { kind: resolve(x, spec).treatment.kind, color: v })) });
+    if (tr.kind !== 'none' && hasOwnTreatments(o)) f.push({ kind: 'info', label: 'Note', value: 'This window has its own Curtains or Blinds, which are shown instead.' });
     out.push({ panel: 'Treatments', title: 'Window Treatments', fields: f });
   }
   if ((isWindow && WINDOW_UNIT(fam)) || fam === 'hinged' || fam === 'double' || fam === 'entry') {

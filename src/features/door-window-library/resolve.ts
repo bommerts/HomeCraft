@@ -109,6 +109,17 @@ export interface Resolved {
 /** A spec for openings whose style is unknown to the library (another feature's style). */
 const FALLBACK: StyleSpec = { id: '?', kind: 'door', label: 'Opening', category: 'Openings', order: 0, family: 'cased', defaults: { width: 36, height: 80, sill: 0 }, cost: 0 };
 
+/**
+ * Curtains or blinds set on the window itself (Opening.treatments, from
+ * features/furniture/treatments.ts). When there are any, they are the
+ * window's treatments and this library's simple Treatment is not built.
+ */
+export function hasOwnTreatments(o: Opening): boolean {
+  const t = (o as { treatments?: { curtains?: unknown; blinds?: unknown } }).treatments;
+  const set = (v: unknown): boolean => typeof v === 'string' && v !== 'none';
+  return !!t && (set(t.curtains) || set(t.blinds));
+}
+
 export function specFor(o: Opening): StyleSpec {
   if (o.mulled && o.mulled.components.length >= 2) return o.kind === MULLED_SPEC.kind ? MULLED_SPEC : { ...MULLED_SPEC, kind: o.kind };
   const s = specOf(o.style);

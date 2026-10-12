@@ -173,6 +173,24 @@ describe('every style', () => {
   }
 });
 
+describe('window treatments', () => {
+  it('builds the simple Treatment unless the window has Curtains or Blinds of its own', () => {
+    const treated = (own?: Record<string, string>): number => {
+      const plan = roomPlan();
+      place(plan.d, plan.ext, 'double-hung', { treatment: { kind: 'curtains', color: '#aabbcc' }, ...(own ? { treatments: own } : {}) } as Partial<Opening>);
+      const app = fakeApp(plan.d);
+      const op = app.store.data.openings[0];
+      const ctx = fakeCtx(app);
+      buildOpening3d(ctx, op, openingFrame(app, op)!);
+      return ctx.metas.filter((m) => m.layer === 'window-treatments').length;
+    };
+    expect(treated()).toBeGreaterThan(0);
+    expect(treated({ curtains: 'none', blinds: 'none' })).toBeGreaterThan(0);
+    expect(treated({ blinds: 'roman' })).toBe(0);
+    expect(treated({ curtains: 'panels' })).toBe(0);
+  });
+});
+
 describe('build cache', () => {
   it('reuses an unchanged opening and rebuilds one whose data, wall or paint changed', () => {
     const plan = roomPlan();
