@@ -177,9 +177,9 @@ export function objectAxes(o: PlacedObject): { ux: Vec2; uy: Vec2 } {
 }
 
 /** Plan point of an opening position on a face (side 0 = centerline). */
-export function openingPoint(w: Wall, o: Opening, at: 'c' | 's0' | 's1', side: -1 | 0 | 1): Vec2 {
+export function openingPoint(w: Wall, o: Opening, at: 'c' | 's0' | 's1', side: -1 | 0 | 1, d = 0): Vec2 {
   const u = wallU(w);
-  const s = at === 'c' ? o.offset : at === 's0' ? o.offset - o.width / 2 : o.offset + o.width / 2;
+  const s = at === 'c' ? o.offset : at === 's0' ? o.offset - o.width / 2 - d : o.offset + o.width / 2 + d;
   return add(add(w.a, scale(u, s)), scale(perp(u), (side * w.thickness) / 2));
 }
 
@@ -207,7 +207,7 @@ export function resolveAnchor(world: AnchorWorld, an: DimAnchor, prev?: Vec2): V
       const o = world.openings.get(an.o);
       const w = o && world.ix.walls.get(o.wallId);
       if (!o || !w) return null;
-      return openingPoint(w, o, an.at, an.side);
+      return openingPoint(w, o, an.at, an.side, an.d ?? 0);
     }
     case 'obj': {
       const o = world.objects.get(an.o);

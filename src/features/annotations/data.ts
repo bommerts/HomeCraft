@@ -1,14 +1,35 @@
 // Plan data plumbing for dimensions and annotations: defaults (migration),
 // consistency (normalizer: drop items on deleted floors, re-resolve
-// associative dimension points, drop labels whose target is gone), the
-// Dimensioned Plan layer set, and small lookups shared by the modules.
+// associative dimension points, drop the extensions of a dimension string
+// whose objects were deleted, drop labels whose target is gone), the
+// Dimensioned Plan layer set, text styles, and small lookups shared by the
+// modules.
 
 import type { App } from '../../core/app';
 import type { PlanData, PlanSettings } from '../../core/model';
-import { registerMigration, registerNormalizer, type Field } from '../../core/registry';
-import { isMetric, unitSystem } from '../../core/units';
+import { layers, registerMigration, registerNormalizer, type Field } from '../../core/registry';
+import { unitSystem } from '../../core/units';
 import { buildAnchorWorld, resolveAnchor, type AnchorWorld } from './anchors';
-import { DEFAULT_DIM_STYLE, type Annotation, type AnnotationKind, type Dimension, type DimStyle } from './types';
+import { removeDimPoint } from './dimedit';
+import {
+  DEFAULT_DIM_STYLE,
+  DEFAULT_FORMAT,
+  DEFAULT_LOCATE,
+  DEFAULT_NOTE_TYPES,
+  DEFAULT_TEXT_STYLES,
+  LAYER_OF,
+  type Annotation,
+  type AnnotationKind,
+  type DimFormat,
+  type Dimension,
+  type DimStyle,
+  type LocateSettings,
+  type LocateTool,
+  type NoteType,
+  type TextNote,
+  type TextStyle,
+  type TextStyleProps,
+} from './types';
 
 /** A full-width explanatory note in a property panel or tool settings. */
 export function hintField(text: string): Field {
@@ -23,13 +44,84 @@ export function hintField(text: string): Field {
   };
 }
 
+/** The plan's dimension defaults with every field filled. */
 export function dimStyleOf(s: PlanSettings): DimStyle {
-  return { ...DEFAULT_DIM_STYLE, ...(s.dimStyle ?? {}) };
+  const cur = (s.dimStyle ?? {}) as Partial<DimStyle>;
+  const locate = {} as Record<LocateTool, LocateSettings>;
+  for (const k of Object.keys(DEFAULT_LOCATE) as LocateTool[]) locate[k] = { ...DEFAULT_LOCATE[k], ...(cur.locate?.[k] ?? {}) };
+  return {
+    ...DEFAULT_DIM_STYLE,
+    ...cur,
+    locate,
+    fmt: { ...DEFAULT_FORMAT, ...(cur.fmt ?? {}) },
+    fmt2: { ...DEFAULT_DIM_STYLE.fmt2, ...(cur.fmt2 ?? {}) },
+  };
 }
 
-export function textSizeDefault(s: PlanSettings): number {
-  return s.textDefaults?.size ?? 6;
+/** A dimension's primary format (its own overrides on the defaults). */
+export function dimFormatOf(style: DimStyle, dim?: Pick<Dimension, 'fmt'>): DimFormat {
+  return { ...style.fmt, ...(dim?.fmt ?? {}) };
 }
+
+/** A dimension's secondary format, or null when it has none. */
+export function dimFormat2Of(style: DimStyle, dim?: Pick<Dimension, 'fmt2'>): DimFormat | null {
+  const f = { ...style.fmt2, ...(dim?.fmt2 ?? {}) };
+  return f.on ? f : null;
+}
+
+// ---------------------------------------------------------------------------
+// Text styles
+
+export function textStylesOf(s: PlanSettings): TextStyle[] {
+  return s.textStyles?.length ? s.textStyles : DEFAULT_TEXT_STYLES;
+}
+
+export function textStyleById(s: PlanSettings, id: string | undefined): TextStyle {
+  const list = textStylesOf(s);
+  return list.find((x) => x.id === (id ?? s.textDefaults?.style ?? 'default')) ?? list[0];
+}
+
+/** Character height of new text, callouts and markers: the default text style's. */
+export function textSizeDefault(s: PlanSettings): number {
+  return textStyleById(s, s.textDefaults?.style).size;
+}
+
+/** A text object's formatting: its text style with the object's own settings on top. */
+export function resolvedTextStyle(s: PlanSettings, t: Pick<TextNote, 'style' | 'size' | 'bold' | 'italic' | 'underline' | 'color' | 'fill'>): TextStyleProps {
+  const st = textStyleById(s, t.style);
+  return {
+    size: t.size ?? st.size,
+    bold: t.bold ?? st.bold,
+    italic: t.italic ?? st.italic,
+    underline: t.underline ?? st.underline,
+    color: t.color ?? st.color,
+    fill: t.fill ?? st.fill,
+  };
+}
+
+export function noteTypesOf(s: PlanSettings): NoteType[] {
+  return s.noteTypes?.length ? s.noteTypes : DEFAULT_NOTE_TYPES;
+}
+
+/** The number each Note shows: its fixed number, else the next free one in placing order. */
+export function noteNumbers(list: readonly Annotation[] | undefined): Map<string, number> {
+  const out = new Map<string, number>();
+  const notes = (list ?? []).filter((a): a is Extract<Annotation, { kind: 'note' }> => a.kind === 'note');
+  const used = new Set(notes.flatMap((n) => (n.num ? [n.num] : [])));
+  let next = 1;
+  for (const n of notes) {
+    if (n.num) {
+      out.set(n.id, n.num);
+      continue;
+    }
+    while (used.has(next)) next++;
+    out.set(n.id, next);
+    used.add(next);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 
 export const findDim = (d: PlanData, id: string): Dimension | undefined => d.dimensions?.find((x) => x.id === id);
 export const findAnno = (d: PlanData, id: string): Annotation | undefined => d.annotations?.find((x) => x.id === id);
@@ -37,6 +129,24 @@ export const findAnno = (d: PlanData, id: string): Annotation | undefined => d.a
 export function annoOfKind<K extends AnnotationKind>(d: PlanData, id: string, kind: K): Extract<Annotation, { kind: K }> | undefined {
   const a = findAnno(d, id);
   return a && a.kind === kind ? (a as Extract<Annotation, { kind: K }>) : undefined;
+}
+
+/** The layer an annotation draws on. */
+export function annoLayer(a: Annotation): string {
+  return a.layer ?? LAYER_OF[a.kind];
+}
+
+/** The layer a dimension draws on. */
+export function dimLayer(dim: Dimension, style?: DimStyle): string {
+  return dim.layer ?? (dim.auto ? 'dimensions-auto' : style?.layer ?? 'dimensions');
+}
+
+/** Is a layer shown in the active layer set? */
+export function layerShown(d: PlanData, layerId: string): boolean {
+  const set = d.layerSets?.find((s) => s.id === d.activeLayerSet) ?? d.layerSets?.[0];
+  const o = set?.overrides?.[layerId];
+  if (o !== undefined) return o;
+  return layers.get(layerId)?.visible ?? true;
 }
 
 /** All points of a dimension in anchor order: [a, ...mid, b] (+ c for angular). */
@@ -65,11 +175,22 @@ export function resolvedPoints(dim: Dimension, world: AnchorWorld | null): impor
   });
 }
 
+/** Rounding step for dimension numbers in a format: its smallest fraction (or 1 mm, or its decimals). */
+export function formatStep(app: App | null, f?: DimFormat): number {
+  const units = !f || f.units === 'default' ? unitSystem() : f.units;
+  if (units === 'mm' || units === 'cm' || units === 'm') {
+    if (!f || f.units === 'default') return 1 / 25.4;
+    const unitIn = units === 'mm' ? 1 / 25.4 : units === 'cm' ? 1 / 2.54 : 1 / 0.0254;
+    return unitIn / Math.pow(10, Math.max(0, f.decimals));
+  }
+  if (units === 'ft') return 12 / Math.pow(10, Math.max(0, f?.decimals ?? 0));
+  const frac = f && f.fraction > 0 ? f.fraction : Number(app?.prefs.get('fraction')) || 8;
+  return 1 / frac;
+}
+
 /** Rounding step for dimension numbers: the display precision (1/fraction inch or 1 mm). */
 export function roundingStep(app: App): number {
-  if (isMetric(unitSystem())) return 1 / 25.4;
-  const f = Number(app.prefs.get('fraction')) || 8;
-  return 1 / f;
+  return formatStep(app, dimStyleOf(app.store.data.settings).fmt);
 }
 
 // ---------------------------------------------------------------------------
@@ -96,8 +217,13 @@ export const DIMENSIONED_SET = 'dimensioned';
 registerMigration((d) => {
   if (!Array.isArray(d.dimensions)) d.dimensions = [];
   if (!Array.isArray(d.annotations)) d.annotations = [];
-  d.settings.dimStyle = { ...DEFAULT_DIM_STYLE, ...(d.settings.dimStyle ?? {}) };
+  d.settings.dimStyle = dimStyleOf(d.settings);
   d.settings.textDefaults = { size: 6, ...(d.settings.textDefaults ?? {}) };
+  if (!Array.isArray(d.settings.textStyles) || !d.settings.textStyles.length) {
+    // The plan's old single "text size" becomes the Default text style's size.
+    d.settings.textStyles = DEFAULT_TEXT_STYLES.map((s) => (s.id === 'default' ? { ...s, size: d.settings.textDefaults?.size ?? s.size } : { ...s }));
+  }
+  if (!Array.isArray(d.settings.noteTypes) || !d.settings.noteTypes.length) d.settings.noteTypes = DEFAULT_NOTE_TYPES.map((t) => ({ ...t }));
   for (const dim of d.dimensions) {
     if (typeof dim.offset !== 'number' || !Number.isFinite(dim.offset)) dim.offset = 0;
     if (!dim.kind) dim.kind = 'aligned';
@@ -135,16 +261,28 @@ registerNormalizer((d) => {
       const w = world(dim.levelId);
       let had = false;
       let live = false;
+      const pts = dimPoints(dim);
+      const dead: number[] = [];
       dim.anchors = dim.anchors.map((an, i) => {
         if (!an) return null;
         had = true;
-        const p = resolveAnchor(w, an, dimPoints(dim)[i]);
-        if (!p) return null;
+        const p = resolveAnchor(w, an, pts[i]);
+        if (!p) {
+          dead.push(i);
+          return null;
+        }
         live = true;
         setDimPoint(dim, i, p);
         return an;
       });
-      if (!live) delete dim.anchors;
+      // A string loses the extensions of what was deleted (Chief); two points stay as they were.
+      if (dim.kind !== 'angular') {
+        for (const i of dead.sort((x, y) => y - x)) {
+          if (dimPoints(dim).length <= 2) break;
+          removeDimPoint(dim, i);
+        }
+      }
+      if (!dim.anchors?.some(Boolean)) delete dim.anchors;
       // Automatic dimensions disappear with everything they located.
       return !(dim.auto && had && !live);
     });

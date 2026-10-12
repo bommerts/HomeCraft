@@ -222,16 +222,21 @@ export const FAMILIES: Record<string, ParentSpec> = {
   dimension: {
     family: 'family.dimension',
     label: 'Dimension',
-    children: ['dim-manual', 'dim-end-to-end', miss('dim.p2p', 'Point to Point Dimension'), 'dim-interior', 'dim-angular', 'dim-tape', 'annotate.autoExterior'],
+    children: ['dim-manual', 'dim-end-to-end', 'dim-point-to-point', 'dim-interior', 'dim-baseline', 'dim-running', 'dim-centerline', 'dim-angular', 'dim-tape', 'annotate.autoExterior'],
     defaults: 'annotate.dimDefaults',
   },
   text: {
     family: 'family.text',
     label: 'Text',
-    children: ['text', miss('text.rich', 'Rich Text'), 'callout', 'label', 'arrow', 'north-arrow', 'sun-angle', 'revision-cloud'],
+    children: ['text', 'rich-text', 'leader-line', 'callout', 'marker', 'note', 'note-schedule', 'arrow', 'label', 'north-arrow', 'sun-angle', 'revision-cloud'],
     defaults: 'text',
   },
-  cad: { family: 'family.cad', label: 'CAD', children: ['cad-line', 'cad-polyline', 'cad-arc', 'cad-rect', 'cad-circle', miss('cad.box', 'Box')] },
+  cad: {
+    family: 'family.cad',
+    label: 'CAD',
+    children: ['cad-line', 'cad-line-arrow', 'cad-polyline', 'cad-construction', 'cad-arc', 'cad-rect', 'cad-box', 'cad-circle', 'cad-circle-center', 'cad-oval', 'cad-ellipse', 'cad-spline', 'cad-point', 'cad-point-marker'],
+    defaults: 'cad-general',
+  },
   painter: { family: 'family.painter', label: 'Material Painter', children: ['paint', 'paint-eyedropper', 'paint-adjust'] },
   // Extended configuration (OURS families)
   plumbing: {

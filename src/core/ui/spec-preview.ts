@@ -568,7 +568,9 @@ export class SpecPreview {
     }
     const v = this.planView;
     const origin = { x: v.cx - w / 2 / v.zoom, y: v.cy - hgt / 2 / v.zoom };
-    renderPrims(ctx, prims, { zoom: v.zoom, origin }, { highlight: this.color ? undefined : '#000000', onImageLoad: () => this.drawPlan() });
+    // Text stays legible at any preview scale (e.g. the numbers of a long dimension string).
+    const legible = prims.map((p) => (p.k === 'text' && p.px === undefined && p.size * v.zoom < 7 ? ({ ...p, px: 7 } as Prim) : p));
+    renderPrims(ctx, legible, { zoom: v.zoom, origin }, { highlight: this.color ? undefined : '#000000', onImageLoad: () => this.drawPlan() });
   }
 
   // ---------------------------------------------------------------- cleanup

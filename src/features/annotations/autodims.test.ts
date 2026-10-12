@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { dist, dot, type Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, newId, PlanStore, type PlanData } from '../../core/model';
 import { buildAnchorWorld, resolveAnchor, walkRun } from './anchors';
-import { autoExteriorDims, autoInteriorDims, type NewDimension } from './autodims';
+import { autoExteriorDims, autoInteriorDims, autoRoomDims, roomLabelBox, type NewDimension } from './autodims';
 import { linearLayout, measureAxis } from './dimgeom';
 import './data';
 
@@ -209,5 +209,144 @@ describe('auto interior dimensions', () => {
     const depths = dims.filter((x) => x.kind === 'vertical').map((x) => Math.round(dist(x.a, x.b) * 100) / 100);
     expect(depths).toEqual([ft(20) - T, ft(20) - T]);
     expect(dims.every((x) => x.anchors?.every(Boolean))).toBe(true);
+  });
+});
+
+describe('auto exterior: decks and set-back walls', () => {
+  it('runs the rows outside a deck attached to that side', () => {
+    const d = polygonHouse([
+      { x: 0, y: 0 },
+      { x: ft(30), y: 0 },
+      { x: ft(30), y: ft(20) },
+      { x: 0, y: ft(20) },
+    ]);
+    const store = storeOf(d);
+    const world = buildAnchorWorld(store.data, 'L1', store.outlines('L1'));
+    const deck = [
+      { x: ft(5), y: -ft(12) },
+      { x: ft(25), y: -ft(12) },
+      { x: ft(25), y: -T / 2 },
+      { x: ft(5), y: -T / 2 },
+    ];
+    const dims = autoExteriorDims(
+      { levelId: 'L1', ix: world.ix, footprints: store.footprints('L1'), exteriorWallIds: new Set(store.exteriorWalls('L1').map((w) => w.id)), openings: [], decks: [deck] },
+      { firstOffset: 40, separation: 20 },
+    );
+    const top = dims.filter((x) => x.kind === 'horizontal' && linePos(x) < 0);
+    // Past the deck's outer edge, not across its boards.
+    expect(top.length).toBeGreaterThan(0);
+    for (const t of top) expect(linePos(t)).toBeLessThan(-ft(12) - 30);
+    const bottom = dims.filter((x) => x.kind === 'horizontal' && linePos(x) > 0);
+    expect(linePos(bottom[0])).toBeCloseTo(ft(20) + T / 2 + 40);
+  });
+
+  it('gives walls set back further than Reach their own rows', () => {
+    // A 40' wide L: the right wing's bottom wall is 15' above the left part's.
+    const d = polygonHouse([
+      { x: 0, y: 0 },
+      { x: ft(40), y: 0 },
+      { x: ft(40), y: ft(15) },
+      { x: ft(20), y: ft(15) },
+      { x: ft(20), y: ft(30) },
+      { x: 0, y: ft(30) },
+    ]);
+    const store = storeOf(d);
+    const world = buildAnchorWorld(store.data, 'L1', store.outlines('L1'));
+    const dims = autoExteriorDims(
+      { levelId: 'L1', ix: world.ix, footprints: store.footprints('L1'), exteriorWallIds: new Set(store.exteriorWalls('L1').map((w) => w.id)), openings: [] },
+      { firstOffset: 40, separation: 20, extReach: 120 },
+    );
+    const bottom = dims.filter((x) => x.kind === 'horizontal' && linePos(x) > 0).sort((p, q) => linePos(p) - linePos(q));
+    // The set-back wall's row sits just below it; the others below the deep part.
+    const setBack = bottom.filter((x) => linePos(x) < ft(30));
+    expect(setBack).toHaveLength(1);
+    expect(linePos(setBack[0])).toBeCloseTo(ft(15) + T / 2 + 40);
+    expect(values(setBack[0])).toEqual([ft(20)]);
+    const outer = bottom.filter((x) => linePos(x) > ft(30));
+    expect(outer.map(values)).toEqual([[ft(20) + T], [ft(40) + T]]);
+  });
+});
+
+describe('auto room dimensions', () => {
+  it('dimensions each wall inside the room, with its openings, skipping repeats', () => {
+    const d = polygonHouse([
+      { x: 0, y: 0 },
+      { x: ft(20), y: 0 },
+      { x: ft(20), y: ft(12) },
+      { x: 0, y: ft(12) },
+    ]);
+    const top = d.walls.find((w) => w.a.y === 0 && w.b.y === 0)!;
+    d.openings.push({ id: 'w1', wallId: top.id, kind: 'window', offset: Math.abs(ft(10) - top.a.x), width: 36, height: 48, sill: 32 });
+    const store = storeOf(d);
+    const world = buildAnchorWorld(store.data, 'L1', store.outlines('L1'));
+    const room = store.rooms('L1')[0];
+    const dims = autoRoomDims(room, world.ix, store.data.openings, { offset: 18 });
+    // Top wall (with the window sides) and the bottom wall's plain length; the right wall repeats the left.
+    const h = dims.filter((x) => x.kind === 'horizontal');
+    const v = dims.filter((x) => x.kind === 'vertical');
+    expect(h).toHaveLength(2);
+    expect(v).toHaveLength(1);
+    const withWindow = h.find((x) => (x.mid?.length ?? 0) > 0)!;
+    expect(values(withWindow)).toEqual([ft(10) - T / 2 - 18, 36, ft(10) - T / 2 - 18]);
+    // Inside the room, 18" from the wall.
+    expect(linePos(withWindow)).toBeCloseTo(T / 2 + 18);
+    expect(dims.every((x) => x.auto && x.autoKind === 'room' && x.anchors?.every(Boolean))).toBe(true);
+  });
+
+  it('keeps the rows of a narrow room clear of its label, with the text on the wall side', () => {
+    // A 20' x 4'-8" hall: 18" rows would run through the centred label.
+    const d = polygonHouse([
+      { x: 0, y: 0 },
+      { x: ft(20), y: 0 },
+      { x: ft(20), y: 56 + T },
+      { x: 0, y: 56 + T },
+    ]);
+    const store = storeOf(d);
+    const world = buildAnchorWorld(store.data, 'L1', store.outlines('L1'));
+    const room = store.rooms('L1')[0];
+    const label = roomLabelBox({ x: ft(10), y: (56 + T) / 2 }, 'Hall');
+    const dims = autoRoomDims(room, world.ix, [], { offset: 18, label, textPos: 'above', allowDuplicates: true });
+    const h = dims.filter((x) => x.kind === 'horizontal');
+    expect(h).toHaveLength(2);
+    for (const x of h) {
+      const y = linePos(x);
+      // The line stays outside the label box...
+      expect(Math.abs(y - label.at.y)).toBeGreaterThan(label.hh);
+      // ...and its text goes toward the wall it measures: above for the top wall, below for the bottom one.
+      expect(x.textPos).toBe(y < label.at.y ? 'above' : 'below');
+    }
+    // The end walls, far from the label, keep the 18" offset (a vertical line's position is -x).
+    const v = dims.filter((x) => x.kind === 'vertical');
+    expect(v.map((x) => Math.round(Math.min(Math.abs(-linePos(x) - T / 2), Math.abs(-linePos(x) - (ft(20) - T / 2)))))).toEqual([18, 18]);
+    expect(v.map((x) => x.textPos).sort()).toEqual(['above', 'below']);
+  });
+});
+
+describe('auto refresh', () => {
+  it('regenerates auto exterior dimensions in the edit that changes the model', async () => {
+    const { exteriorDimsFor, autoSignature } = await import('./dim-tools');
+    const d = polygonHouse([
+      { x: 0, y: 0 },
+      { x: ft(30), y: 0 },
+      { x: ft(30), y: ft(20) },
+      { x: 0, y: ft(20) },
+    ]);
+    const store = storeOf(d);
+    store.commit((x) => {
+      for (const nd of exteriorDimsFor(x, 'L1')) (x.dimensions ??= []).push({ ...nd, id: newId('dim') });
+      x.settings.autoDimSig = { 'L1:ext': autoSignature(x, 'L1') };
+    });
+    const before = store.data.dimensions!.filter((x) => x.auto).length;
+    const top = store.data.walls.find((w) => w.a.y === 0 && w.b.y === 0)!;
+    store.commit((x) => {
+      x.openings.push({ id: 'w1', wallId: top.id, kind: 'window', offset: Math.abs(ft(10) - top.a.x), width: 36, height: 48, sill: 32 });
+    });
+    const after = store.data.dimensions!.filter((x) => x.auto);
+    // The window is now located (a new row on the top side).
+    expect(after.length).toBe(before + 1);
+    expect(after.some((x) => x.anchors?.some((an) => an?.k === 'open'))).toBe(true);
+    // One undo step takes back the window and its dimensions together.
+    store.undo();
+    expect(store.data.dimensions!.filter((x) => x.auto).length).toBe(before);
   });
 });

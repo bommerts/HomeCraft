@@ -1,27 +1,36 @@
 // Plan drawing for dimensions and annotations. Everything is emitted into
 // the display list (so it prints and exports) in plan inches, with thin
 // professional line weights: dimension and extension lines 0.6–0.75 px,
-// architectural ticks 1.5 px, text sized in plan inches.
+// architectural ticks 1.5 px, text sized in plan inches. Dimension labels
+// are filled with the background colour by default (Chief), so lines never
+// show through them.
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder, EntityRef } from '../../core/drawing';
-import { add, dist, labelPoint, norm, perp, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
+import { add, dist, dot, labelPoint, norm, perp, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
+import type { PlanData, PlanSettings } from '../../core/model';
 import { catalog, entityTypes, registerDrawer } from '../../core/registry';
-import { formatAngle } from '../../core/units';
-import { anchorWorld, dimStyleOf, resolvedPoints, roundingStep } from './data';
-import { angularLayout, dimLabel, linearLayout, measureAxis, textWidth, tickDir, type DimDrawStyle, type DimLayout } from './dimgeom';
-import { openingPoint } from './anchors';
+import { anchorWorld, annoLayer, dimFormat2Of, dimFormatOf, dimLayer, dimStyleOf, formatStep, noteNumbers, noteTypesOf, resolvedPoints, resolvedTextStyle } from './data';
+import { angularLayout, dimLabel, formatDimNumber, linearLayout, measureAxis, roundMarks, textWidth, tickDir, type DimDrawStyle, type DimLayout, type LinearOptions } from './dimgeom';
+import { openingPoint, type AnchorWorld } from './anchors';
+import { expandMacros } from './macros';
 import {
   ANNO_COLOR,
-  LAYER_OF,
   ENTITY_OF,
+  type Annotation,
   type ArrowNote,
   type ArrowStyle,
   type CalloutNote,
+  type DimAnchor,
   type Dimension,
+  type DimStyle,
   type LabelNote,
+  type MarkerNote,
   type NorthArrow,
+  type NoteNote,
+  type NoteSchedule,
   type RevisionCloud,
+  type TextLeader,
   type TextNote,
 } from './types';
 
@@ -32,6 +41,8 @@ export const PICK_ANNO = 5;
 
 /** Ids of annotations currently open in the inline text editor (drawn by the editor instead). */
 export const editingIds = new Set<string>();
+
+const r3 = (v: number): number => Math.round(v * 1000) / 1000;
 
 // ---------------------------------------------------------------------------
 // Arrowheads
@@ -68,39 +79,131 @@ export function drawMark(d: DrawingBuilder, tip: Vec2, dir: Vec2, style: ArrowSt
 // ---------------------------------------------------------------------------
 // Dimensions
 
-export function dimDrawStyle(app: App, dim: Pick<Dimension, 'arrow' | 'textSize'>): DimDrawStyle & { color: string } {
-  const s = dimStyleOf(app.store.data.settings);
-  return { textSize: dim.textSize ?? s.textSize, arrow: dim.arrow ?? s.arrow, extGap: s.extGap, extOver: s.extOver, color: s.color };
+export interface DimEmitStyle extends DimDrawStyle {
+  color: string;
+  weight: number;
+  arrowSize: number;
+  textColor: string;
+  bold: boolean;
+  italic: boolean;
+  fill: boolean;
+  centerOffset: number;
+  centerSameAngle: boolean;
+}
+
+export function dimDrawStyle(app: App, dim: Partial<Pick<Dimension, 'arrow' | 'textSize' | 'arrowSize' | 'color' | 'weight'>>): DimEmitStyle {
+  return dimStyleFrom(dimStyleOf(app.store.data.settings), dim);
+}
+
+export function dimStyleFrom(s: DimStyle, dim: Partial<Pick<Dimension, 'arrow' | 'textSize' | 'arrowSize' | 'color' | 'weight'>>): DimEmitStyle {
+  const textSize = dim.textSize ?? s.textSize;
+  const arrow = dim.arrow ?? s.arrow;
+  const size = dim.arrowSize ?? (s.arrowSize > 0 ? s.arrowSize : arrow === 'tick' ? textSize : textSize * 0.75);
+  const color = dim.color ?? s.color;
+  return {
+    textSize,
+    arrow,
+    extGap: s.extGap,
+    extOver: s.extOver,
+    color,
+    weight: dim.weight ?? s.weight,
+    arrowSize: size,
+    textColor: s.textColor || color,
+    bold: s.textBold,
+    italic: s.textItalic,
+    fill: s.textFill,
+    centerOffset: s.centerOffset,
+    centerSameAngle: s.centerSameAngle,
+  };
+}
+
+/** Do two anchors locate the two faces of one wall (a wall-width segment)? */
+export function wallWidthPair(a: DimAnchor | null, b: DimAnchor | null): boolean {
+  if (!a || !b || (a.k !== 'wpt' && a.k !== 'wend') || (b.k !== 'wpt' && b.k !== 'wend')) return false;
+  return a.w === b.w && a.side !== 0 && a.side === -b.side;
+}
+
+/** The label function of a dimension: its primary format, rounded value marks and text override. */
+export function dimLabelFn(s: DimStyle, dim: Dimension): (v: number, raw: number) => string {
+  const f = dimFormatOf(s, dim);
+  return (v, raw) => dimLabel(v, dim.textOverride, (x) => roundMarks(formatDimNumber(x, f), v, raw, s.roundPlus, s.roundTilde));
+}
+
+/** Layout options of a dimension (segments, extensions, formats, wall widths). */
+export function dimLayoutOptions(s: DimStyle, dim: Dimension): LinearOptions {
+  const f2 = dimFormat2Of(s, dim);
+  const exts = dim.exts;
+  return {
+    textPos: dim.textPos ?? s.textPos,
+    label2: f2 ? (v) => formatDimNumber(v, f2) : undefined,
+    seg: exts ? (i) => exts[i]?.seg : undefined,
+    ext: exts ? (i) => exts[i] ?? undefined : undefined,
+    blank: dim.wallWidths === false ? (i, j) => wallWidthPair(dim.anchors?.[i] ?? null, dim.anchors?.[j] ?? null) : undefined,
+    extToward: s.extMode === 'toward' ? s.extToward : undefined,
+    rounding: s.rounding,
+    running: !!dim.running,
+    leaders: s.leader !== 'none',
+  };
 }
 
 /** Layout of a dimension with given (resolved) points. */
-export function layoutDim(dim: Dimension, pts: Vec2[], style: DimDrawStyle, step: number): DimLayout {
+export function layoutDim(dim: Dimension, pts: Vec2[], style: DimDrawStyle, step: number, s?: DimStyle): DimLayout {
   if (dim.kind === 'angular') {
     const c = pts[pts.length - 1];
-    return angularLayout(c, pts[0], pts[pts.length - 2], dim.offset, style, (deg) => dimLabel(deg, dim.textOverride, (v) => formatAngle(Math.round(v * 10) / 10)));
+    const dec = s ? dimFormatOf(s, dim).angleDecimals : 1;
+    const k = Math.pow(10, dec);
+    return angularLayout(c, pts[0], pts[pts.length - 2], dim.offset, style, (deg) => dimLabel(deg, dim.textOverride, (v) => `${(Math.round(v * k) / k).toFixed(dec).replace(/\.0+$/, '')}°`));
   }
   const axis = measureAxis(dim.kind, pts[0], pts[pts.length - 1], dim.dir);
-  return linearLayout(pts, axis, dim.offset, style, (v) => dimLabel(v, dim.textOverride), step);
+  if (!s) return linearLayout(pts, axis, dim.offset, style, (v) => dimLabel(v, dim.textOverride), step);
+  return linearLayout(pts, axis, dim.offset, style, dimLabelFn(s, dim), step, dimLayoutOptions(s, dim));
 }
 
 /** The current layout of a stored dimension (anchors resolved). */
 export function currentLayout(app: App, dim: Dimension): DimLayout {
+  const s = dimStyleOf(app.store.data.settings);
   const pts = resolvedPoints(dim, anchorWorld(app, dim.levelId));
-  return layoutDim(dim, pts, dimDrawStyle(app, dim), roundingStep(app));
+  return layoutDim(dim, pts, dimStyleFrom(s, dim), formatStep(app, dimFormatOf(s, dim)), s);
+}
+
+/** Chief's centerline symbol (℄) centred at p. */
+export function drawCenterlineMark(d: DrawingBuilder, p: Vec2, size: number, color: string, angle = 0): void {
+  const r = size * 0.42;
+  const u = { x: Math.cos(angle), y: Math.sin(angle) };
+  const up = { x: Math.sin(angle), y: -Math.cos(angle) };
+  const P = (x: number, y: number): Vec2 => add(p, add(scale(u, x), scale(up, y)));
+  // The C: an arc open to the right; the L: an upright with a foot.
+  const pts: Vec2[] = [];
+  for (let i = 0; i <= 14; i++) {
+    const a = Math.PI * 0.28 + (i / 14) * Math.PI * 1.44;
+    pts.push(P(Math.cos(a) * r, Math.sin(a) * r));
+  }
+  d.poly(pts, { stroke: { color, width: 0.9 } });
+  d.line(P(-r * 0.05, r * 1.05), P(-r * 0.05, -r * 1.05), { color, width: 0.9 });
+  d.line(P(-r * 0.05, -r * 1.05), P(r * 0.75, -r * 1.05), { color, width: 0.9 });
 }
 
 /** Emit a dimension layout. Extension lines get a low pick so walls under them stay clickable. */
-export function emitDimension(d: DrawingBuilder, L: DimLayout, style: DimDrawStyle & { color: string }, opts: { ref?: EntityRef | null; layer?: string; color?: string } = {}): void {
+export function emitDimension(d: DrawingBuilder, L: DimLayout, style: DimDrawStyle & Partial<DimEmitStyle> & { color: string }, opts: { ref?: EntityRef | null; layer?: string; color?: string } = {}): void {
   const color = opts.color ?? style.color;
+  const textColor = opts.color ?? style.textColor ?? color;
   const size = style.textSize;
   const layer = opts.layer;
+  const weight = style.weight ?? 0.75;
   d.with({ layer, ref: opts.ref ?? null, pick: PICK_DIM_EXT }, () => {
-    for (const [a, b] of L.exts) d.line(a, b, { color, width: 0.6 });
+    L.exts.forEach(([a, b], k) => {
+      if (L.extCenter[k]) {
+        d.line(a, b, { color, width: weight * 0.8, dash: [10, 3, 2, 3] });
+        const dir = norm(sub(b, a));
+        const at = add(b, scale(dir, (style.centerOffset ?? 2) + size * 0.45));
+        drawCenterlineMark(d, at, size, color, style.centerSameAngle ? L.angle : 0);
+      } else d.line(a, b, { color, width: weight * 0.8 });
+    });
   });
   d.with({ layer, ref: opts.ref ?? null, pick: PICK_DIM }, () => {
-    for (const [a, b] of L.lines) d.line(a, b, { color, width: 0.75 });
-    for (const arc of L.arcs) d.arc(arc.c, arc.r, arc.a0, arc.a1, { stroke: { color, width: 0.75 }, ccw: arc.ccw });
-    const markSize = style.arrow === 'tick' ? size : size * 0.75;
+    for (const [a, b] of L.lines) d.line(a, b, { color, width: weight });
+    for (const arc of L.arcs) d.arc(arc.c, arc.r, arc.a0, arc.a1, { stroke: { color, width: weight }, ccw: arc.ccw });
+    const markSize = style.arrowSize ?? (style.arrow === 'tick' ? size : size * 0.75);
     if (style.arrow === 'tick' || style.arrow === 'dot') {
       if (L.arcs.length) {
         const arc = L.arcs[0];
@@ -110,16 +213,46 @@ export function emitDimension(d: DrawingBuilder, L: DimLayout, style: DimDrawSty
         }
       } else {
         const t = tickDir(L.angle);
-        for (const f of L.feet) drawMark(d, f, L.u, style.arrow, markSize, color, t);
+        L.feet.forEach((f, k) => {
+          if (L.origin && k === 0) return;
+          drawMark(d, f, L.u, style.arrow, markSize, color, t);
+        });
       }
     } else {
-      for (const m of L.marks) drawMark(d, m.at, m.dir, style.arrow, markSize, color);
+      for (const m of L.marks) {
+        if (L.origin && dist(m.at, L.origin) < 1e-6) continue;
+        drawMark(d, m.at, m.dir, style.arrow, markSize, color);
+      }
     }
+    if (L.origin) d.circle(L.origin, Math.max(1, markSize * 0.4), { stroke: { color, width: weight } });
     for (const t of L.texts) {
       if (t.leader) d.line(t.leader[0], t.leader[1], { color, width: 0.6 });
-      d.text(t.at, t.text, { size, color, angle: t.angle, baseline: 'bottom', align: 'center' });
+      d.text(t.at, t.text, {
+        size,
+        color: textColor,
+        angle: t.angle,
+        baseline: t.baseline,
+        align: 'center',
+        bold: style.bold || undefined,
+        italic: style.italic || undefined,
+        bg: style.fill ? '#ffffff' : undefined,
+      });
     }
   });
+}
+
+/** Draw the dimensions of a level (shared by the drawer and tests). */
+export function drawDimensions(d: DrawingBuilder, data: PlanData, levelId: string, world: AnchorWorld, stepFor: (s: DimStyle, dim: Dimension) => number): void {
+  const dims = data.dimensions?.filter((x) => x.levelId === levelId);
+  if (!dims?.length) return;
+  const s = dimStyleOf(data.settings);
+  for (const dim of dims) {
+    const pts = resolvedPoints(dim, world);
+    if (pts.length < 2) continue;
+    const style = dimStyleFrom(s, dim);
+    const L = layoutDim(dim, pts, style, stepFor(s, dim), s);
+    emitDimension(d, L, style, { ref: { type: 'dimension', id: dim.id }, layer: dimLayer(dim, s) });
+  }
 }
 
 registerDrawer({
@@ -127,22 +260,13 @@ registerDrawer({
   order: 82,
   draw(app, d, level, opts) {
     if (opts.ghost) return;
-    const dims = app.store.data.dimensions?.filter((x) => x.levelId === level.id);
-    if (!dims?.length) return;
-    const world = anchorWorld(app, level.id);
-    const step = roundingStep(app);
-    for (const dim of dims) {
-      const pts = resolvedPoints(dim, world);
-      if (pts.length < 2) continue;
-      const style = dimDrawStyle(app, dim);
-      const L = layoutDim(dim, pts, style, step);
-      emitDimension(d, L, style, { ref: { type: 'dimension', id: dim.id }, layer: dim.auto ? 'dimensions-auto' : 'dimensions' });
-    }
+    if (!app.store.data.dimensions?.some((x) => x.levelId === level.id)) return;
+    drawDimensions(d, app.store.data, level.id, anchorWorld(app, level.id), (s, dim) => formatStep(app, dimFormatOf(s, dim)));
   },
 });
 
 // ---------------------------------------------------------------------------
-// Annotation symbols
+// Text
 
 /** Unit vector of north for a plan's north angle (degrees clockwise from plan up). */
 export function northVector(northAngleDeg: number): Vec2 {
@@ -156,21 +280,168 @@ export function textHalfSize(text: string, size: number): { hw: number; hh: numb
   return { hw: textWidth(text, size) / 2, hh: (size * 1.2 * lines.length) / 2 };
 }
 
-export function drawTextNote(d: DrawingBuilder, t: TextNote): void {
-  d.text(t.at, t.text || ' ', {
-    size: t.size,
-    color: t.color ?? ANNO_COLOR,
-    bold: t.bold,
-    italic: t.italic,
-    align: t.align ?? 'left',
+/** Average character width of the plan font as a fraction of the character height. */
+const CHAR_W = 0.6;
+
+/** Wrap text into lines no wider than `width` plan inches (Rich Text). */
+export function wrapText(text: string, size: number, width: number | undefined): string[] {
+  const paras = text.split('\n');
+  if (!width || width <= 0) return paras;
+  const max = Math.max(1, Math.floor(width / (size * CHAR_W)));
+  const out: string[] = [];
+  for (const p of paras) {
+    if (p.length <= max) {
+      out.push(p);
+      continue;
+    }
+    let line = '';
+    for (const word of p.split(/(\s+)/)) {
+      if (!word) continue;
+      if ((line + word).length <= max) line += word;
+      else if (!line.trim()) {
+        // A word longer than the box: break it.
+        let w = word;
+        while (w.length > max) {
+          out.push(w.slice(0, max));
+          w = w.slice(max);
+        }
+        line = w;
+      } else {
+        out.push(line.replace(/\s+$/, ''));
+        line = /^\s+$/.test(word) ? '' : word;
+      }
+    }
+    out.push(line.replace(/\s+$/, ''));
+  }
+  return out;
+}
+
+export interface TextBox {
+  lines: string[];
+  size: number;
+  /** Box in the text's own frame (x right, y down from `at`), before rotation. */
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  /** Map a point of the text's frame to the plan. */
+  toPlan(p: Vec2): Vec2;
+}
+
+/** Lines and box of a text object. */
+export function textBoxOf(s: PlanSettings, t: TextNote): TextBox {
+  const st = resolvedTextStyle(s, t);
+  const size = st.size;
+  const lines = wrapText(expandMacros(t.text, t.levelId) || ' ', size, t.rich ? t.width : undefined);
+  const w = t.rich && t.width ? t.width : Math.max(...lines.map((l) => l.length), 1) * size * CHAR_W * (st.bold ? 1.05 : 1);
+  const align = t.align ?? 'left';
+  const x0 = align === 'left' ? 0 : align === 'right' ? -w : -w / 2;
+  const h = lines.length * size * 1.2;
+  const c = Math.cos(t.angle ?? 0);
+  const sn = Math.sin(t.angle ?? 0);
+  return {
+    lines,
+    size,
+    x0,
+    y0: 0,
+    x1: x0 + w,
+    y1: h,
+    toPlan: (p) => ({ x: t.at.x + p.x * c - p.y * sn, y: t.at.y + p.x * sn + p.y * c }),
+  };
+}
+
+/** Where a leader leaves its text: the middle of the first line on the side nearer `toward`. */
+export function leaderAttach(s: PlanSettings, t: TextNote, toward: Vec2): Vec2 {
+  const b = textBoxOf(s, t);
+  const ym = Math.min(b.y1, b.size * 0.6);
+  const pad = b.size * 0.3;
+  const left = b.toPlan({ x: b.x0 - pad, y: ym });
+  const right = b.toPlan({ x: b.x1 + pad, y: ym });
+  return dist(left, toward) <= dist(right, toward) ? left : right;
+}
+
+/** Points of a leader or arrow path (a smooth Catmull-Rom curve when curved). */
+export function smoothPath(p: Vec2[], curved: boolean | undefined): Vec2[] {
+  if (!curved || p.length < 3) return p;
+  const out: Vec2[] = [];
+  for (let i = 0; i + 1 < p.length; i++) {
+    const p0 = p[Math.max(0, i - 1)];
+    const p1 = p[i];
+    const p2 = p[i + 1];
+    const p3 = p[Math.min(p.length - 1, i + 2)];
+    for (let k = 0; k < 12; k++) {
+      const t = k / 12;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const f = (a0: number, a1: number, a2: number, a3: number): number =>
+        0.5 * (2 * a1 + (-a0 + a2) * t + (2 * a0 - 5 * a1 + 4 * a2 - a3) * t2 + (-a0 + 3 * a1 - 3 * a2 + a3) * t3);
+      out.push({ x: f(p0.x, p1.x, p2.x, p3.x), y: f(p0.y, p1.y, p2.y, p3.y) });
+    }
+  }
+  out.push(p[p.length - 1]);
+  return out;
+}
+
+/** The full path of a text leader, from the text to the tip. */
+export function leaderPath(s: PlanSettings, t: TextNote, l: TextLeader): Vec2[] {
+  if (!l.pts.length) return [];
+  return smoothPath([leaderAttach(s, t, l.pts[0]), ...l.pts], l.curved);
+}
+
+export function drawTextNote(d: DrawingBuilder, t: TextNote, s: PlanSettings, color?: string): void {
+  const st = resolvedTextStyle(s, t);
+  const col = color ?? st.color ?? t.color ?? ANNO_COLOR;
+  const b = textBoxOf(s, t);
+  const size = b.size;
+  if (st.fill || t.border) {
+    const pad = size * 0.3;
+    const box = [
+      { x: b.x0 - pad, y: b.y0 - pad * 0.6 },
+      { x: b.x1 + pad, y: b.y0 - pad * 0.6 },
+      { x: b.x1 + pad, y: b.y1 + pad * 0.3 },
+      { x: b.x0 - pad, y: b.y1 + pad * 0.3 },
+    ].map(b.toPlan);
+    d.polygon(box, { fill: st.fill || undefined, stroke: t.border ? { color: col, width: 0.9 } : undefined });
+  }
+  const align = t.align ?? 'left';
+  const anchorX = align === 'left' ? b.x0 : align === 'right' ? b.x1 : (b.x0 + b.x1) / 2;
+  d.text(b.toPlan({ x: anchorX, y: 0 }), b.lines.join('\n') || ' ', {
+    size,
+    color: col,
+    bold: st.bold,
+    italic: st.italic,
+    align,
     baseline: 'top',
     angle: t.angle || undefined,
   });
+  if (st.underline) {
+    b.lines.forEach((line, i) => {
+      if (!line.trim()) return;
+      const w = line.length * size * CHAR_W * (st.bold ? 1.05 : 1);
+      const lx0 = align === 'left' ? b.x0 : align === 'right' ? b.x1 - w : (b.x0 + b.x1) / 2 - w / 2;
+      const y = (i + 1) * size * 1.2 - size * 0.12;
+      d.line(b.toPlan({ x: lx0, y }), b.toPlan({ x: lx0 + w, y }), { color: col, width: 0.8 });
+    });
+  }
+  for (const l of t.leaders ?? []) {
+    const path = leaderPath(s, t, l);
+    if (path.length < 2) continue;
+    d.poly(path, { stroke: { color: col, width: 0.9 } });
+    const n = path.length;
+    drawMark(d, path[n - 1], sub(path[n - 1], path[n - 2]), l.head, size * 1.25, col);
+  }
 }
 
-/** Outline of a callout's shape around text centred at `at`. */
+// ---------------------------------------------------------------------------
+// Callouts
+
+/** Outline of a callout's shape around its text centred at `at`. */
 export function calloutOutline(c: CalloutNote): Vec2[] {
-  const { hw, hh } = textHalfSize(c.text || ' ', c.size);
+  const upper = expandMacros(c.text, c.levelId);
+  const lower = expandMacros(c.lower ?? '', c.levelId);
+  const split = !!lower.trim();
+  const text = split ? `${upper || ' '}\n${lower}` : upper || ' ';
+  const { hw, hh } = textHalfSize(text, c.size);
   const pad = c.size * 0.5;
   const w = hw + pad;
   const h = hh + pad * 0.6;
@@ -220,7 +491,7 @@ export function calloutOutline(c: CalloutNote): Vec2[] {
 }
 
 /** Where the segment from inside point `from` toward `to` leaves polygon `poly`. */
-function exitPoint(poly: Vec2[], from: Vec2, to: Vec2): Vec2 {
+export function exitPoint(poly: Vec2[], from: Vec2, to: Vec2): Vec2 {
   const dir = sub(to, from);
   let best = 1;
   for (let i = 0; i < poly.length; i++) {
@@ -237,41 +508,173 @@ function exitPoint(poly: Vec2[], from: Vec2, to: Vec2): Vec2 {
   return add(from, scale(dir, best));
 }
 
-export function drawCallout(d: DrawingBuilder, c: CalloutNote): void {
-  const color = c.color ?? ANNO_COLOR;
+/** The cross-section "hat" of a callout: a solid wedge pointing at angle `hat`. */
+export function calloutHat(c: CalloutNote, outline: Vec2[]): Vec2[] {
+  const hat = c.hat ?? 0;
+  const R = Math.max(...outline.map((p) => dist(p, c.at)));
+  const dir = { x: Math.cos(hat), y: Math.sin(hat) };
+  const side = (a: number): Vec2 => exitPoint(outline, c.at, add(c.at, { x: Math.cos(hat + a) * R * 3, y: Math.sin(hat + a) * R * 3 }));
+  return [side(-0.62), add(c.at, scale(dir, R * 1.75)), side(0.62)];
+}
+
+export function drawCallout(d: DrawingBuilder, c: CalloutNote, color?: string): void {
+  const col = color ?? c.color ?? ANNO_COLOR;
   const outline = calloutOutline(c);
-  d.polygon(outline, { fill: '#ffffff', stroke: { color, width: 1 } });
-  d.text(c.at, c.text || ' ', { size: c.size, color, bold: c.bold, align: 'center', baseline: 'middle' });
+  if (c.hat !== undefined) d.polygon(calloutHat(c, outline), { fill: col });
+  d.polygon(outline, { fill: '#ffffff', stroke: { color: col, width: 1 } });
+  const upper = expandMacros(c.text, c.levelId);
+  const lower = expandMacros(c.lower ?? '', c.levelId);
+  if (lower.trim()) {
+    const xs = outline.map((p) => p.x);
+    const span = (Math.max(...xs) - Math.min(...xs)) / 2;
+    const inset = c.shape === 'circle' ? 0 : c.size * 0.2;
+    const w = c.shape === 'hexagon' ? span * 0.98 : span - inset;
+    d.line({ x: c.at.x - w, y: c.at.y }, { x: c.at.x + w, y: c.at.y }, { color: col, width: 0.9 });
+    d.text({ x: c.at.x, y: c.at.y - c.size * 0.2 }, upper || ' ', { size: c.size, color: col, bold: c.bold, align: 'center', baseline: 'bottom' });
+    d.text({ x: c.at.x, y: c.at.y + c.size * 0.2 }, lower, { size: c.size, color: col, bold: c.bold, align: 'center', baseline: 'top' });
+  } else d.text(c.at, upper || ' ', { size: c.size, color: col, bold: c.bold, align: 'center', baseline: 'middle' });
   if (dist(c.at, c.tip) > 1) {
     const start = exitPoint(outline, c.at, c.tip);
     if (dist(start, c.tip) > c.size * 0.5) {
-      d.line(start, c.tip, { color, width: 0.9 });
-      drawMark(d, c.tip, sub(c.tip, start), c.arrow ?? 'arrow', c.size * 1.25, color);
+      d.line(start, c.tip, { color: col, width: 0.9 });
+      drawMark(d, c.tip, sub(c.tip, start), c.arrow ?? 'arrow', c.size * 1.25, col);
     }
   }
 }
 
-/** Points of an arrow's path (a smooth Catmull-Rom curve when curved). */
-export function arrowPath(a: ArrowNote): Vec2[] {
-  if (!a.curved || a.pts.length < 3) return a.pts;
-  const p = a.pts;
-  const out: Vec2[] = [];
-  for (let i = 0; i + 1 < p.length; i++) {
-    const p0 = p[Math.max(0, i - 1)];
-    const p1 = p[i];
-    const p2 = p[i + 1];
-    const p3 = p[Math.min(p.length - 1, i + 2)];
-    for (let k = 0; k < 12; k++) {
-      const t = k / 12;
-      const t2 = t * t;
-      const t3 = t2 * t;
-      const f = (a0: number, a1: number, a2: number, a3: number): number =>
-        0.5 * (2 * a1 + (-a0 + a2) * t + (2 * a0 - 5 * a1 + 4 * a2 - a3) * t2 + (-a0 + 3 * a1 - 3 * a2 + a3) * t3);
-      out.push({ x: f(p0.x, p1.x, p2.x, p3.x), y: f(p0.y, p1.y, p2.y, p3.y) });
+// ---------------------------------------------------------------------------
+// Markers (Point Marker, Test Boring, Level Line, Target)
+
+export function drawMarker(d: DrawingBuilder, m: MarkerNote, textSize: number, color?: string): void {
+  const col = color ?? m.color ?? ANNO_COLOR;
+  const mText = m.text ? expandMacros(m.text, m.levelId) : m.text;
+  const mLower = m.lower ? expandMacros(m.lower, m.levelId) : m.lower;
+  const r = m.size / 2;
+  const c = m.at;
+  const quartered = (fillTopRight: boolean): void => {
+    d.circle(c, r, { fill: '#ffffff', stroke: { color: col, width: 1 } });
+    const q = (a0: number): Vec2[] => {
+      const pts: Vec2[] = [c];
+      for (let i = 0; i <= 8; i++) {
+        const a = a0 + (i / 8) * (Math.PI / 2);
+        pts.push({ x: c.x + Math.cos(a) * r, y: c.y + Math.sin(a) * r });
+      }
+      return pts;
+    };
+    d.polygon(q(fillTopRight ? -Math.PI / 2 : 0), { fill: col });
+    d.polygon(q(fillTopRight ? Math.PI / 2 : Math.PI), { fill: col });
+    d.line({ x: c.x - r, y: c.y }, { x: c.x + r, y: c.y }, { color: col, width: 0.8 });
+    d.line({ x: c.x, y: c.y - r }, { x: c.x, y: c.y + r }, { color: col, width: 0.8 });
+  };
+  let textAt = { x: c.x + r + textSize * 0.4, y: c.y };
+  let align: 'left' | 'center' = 'left';
+  switch (m.style) {
+    case 'point': {
+      const k = r * 0.8;
+      d.line({ x: c.x - k, y: c.y - k }, { x: c.x + k, y: c.y + k }, { color: col, width: 1.1 });
+      d.line({ x: c.x - k, y: c.y + k }, { x: c.x + k, y: c.y - k }, { color: col, width: 1.1 });
+      break;
+    }
+    case 'boring':
+      quartered(false);
+      break;
+    case 'target':
+      quartered(true);
+      break;
+    case 'level': {
+      const len = m.length ?? 48;
+      quartered(true);
+      d.line({ x: c.x + r, y: c.y }, { x: c.x + r + len, y: c.y }, { color: col, width: 1 });
+      textAt = { x: c.x + r + len / 2, y: c.y };
+      align = 'center';
+      if (mText) d.text({ x: textAt.x, y: c.y - textSize * 0.3 }, mText, { size: textSize, color: col, align, baseline: 'bottom' });
+      if (mLower) d.text({ x: textAt.x, y: c.y + textSize * 0.3 }, mLower, { size: textSize, color: col, align, baseline: 'top' });
+      return;
     }
   }
-  out.push(p[p.length - 1]);
-  return out;
+  const lines = [mText, mLower].filter((x): x is string => !!x?.trim());
+  if (lines.length) d.text(textAt, lines.join('\n'), { size: textSize, color: col, align, baseline: 'middle' });
+}
+
+// ---------------------------------------------------------------------------
+// Notes and the Note Schedule
+
+/** Outline of a note's numbered symbol. */
+export function noteOutline(n: NoteNote, shape: CalloutNote['shape'], num: number): Vec2[] {
+  return calloutOutline({ kind: 'callout', id: n.id, levelId: n.levelId, at: n.at, tip: n.at, text: String(num), size: n.size, shape });
+}
+
+export function drawNote(d: DrawingBuilder, n: NoteNote, num: number, shape: CalloutNote['shape'], color?: string): void {
+  const col = color ?? n.color ?? ANNO_COLOR;
+  const outline = noteOutline(n, shape, num);
+  d.polygon(outline, { fill: '#ffffff', stroke: { color: col, width: 1 } });
+  d.text(n.at, String(num), { size: n.size, color: col, bold: true, align: 'center', baseline: 'middle' });
+  if (dist(n.at, n.tip) > 1) {
+    const start = exitPoint(outline, n.at, n.tip);
+    if (dist(start, n.tip) > n.size * 0.5) {
+      d.line(start, n.tip, { color: col, width: 0.9 });
+      drawMark(d, n.tip, sub(n.tip, start), 'arrow', n.size * 1.25, col);
+    }
+  }
+}
+
+/** The rows of a Note Schedule: number and text of each note it lists. */
+export function scheduleRows(data: PlanData, sch: NoteSchedule): { num: number; text: string }[] {
+  const nums = noteNumbers(data.annotations);
+  return (data.annotations ?? [])
+    .filter((a): a is NoteNote => a.kind === 'note' && (sch.allFloors || a.levelId === sch.levelId) && (!sch.type || a.type === sch.type))
+    .map((a) => ({ num: nums.get(a.id) ?? 0, text: expandMacros(a.text, a.levelId) }))
+    .sort((a, b) => a.num - b.num);
+}
+
+/** Geometry of a Note Schedule table (also used for its box when selecting). */
+export function scheduleLayout(data: PlanData, sch: NoteSchedule): { w: number; h: number; numW: number; rows: { num: number; lines: string[]; y: number; h: number }[]; titleH: number } {
+  const size = sch.size;
+  const rows = scheduleRows(data, sch);
+  const numW = size * 4;
+  const longest = Math.max(12, ...rows.map((r) => r.text.length));
+  const textW = Math.min(longest, 56) * size * CHAR_W + size * 1.2;
+  const titleH = size * 2.4;
+  let y = titleH + size * 2;
+  const out = rows.map((r) => {
+    const lines = wrapText(r.text || ' ', size, textW - size * 1.2);
+    const h = Math.max(1, lines.length) * size * 1.2 + size * 0.8;
+    const row = { num: r.num, lines, y, h };
+    y += h;
+    return row;
+  });
+  return { w: numW + textW, h: y, numW, rows: out, titleH };
+}
+
+export function drawNoteSchedule(d: DrawingBuilder, data: PlanData, sch: NoteSchedule, color?: string): void {
+  const col = color ?? sch.color ?? ANNO_COLOR;
+  const size = sch.size;
+  const L = scheduleLayout(data, sch);
+  const o = sch.at;
+  const P = (x: number, y: number): Vec2 => ({ x: o.x + x, y: o.y + y });
+  const stroke = { color: col, width: 1 };
+  d.polygon([P(0, 0), P(L.w, 0), P(L.w, L.h), P(0, L.h)], { fill: '#ffffff', stroke: { color: col, width: 1.25 } });
+  d.text(P(L.w / 2, L.titleH / 2), (sch.title || 'NOTES').toUpperCase(), { size: size * 1.15, color: col, bold: true, align: 'center', baseline: 'middle' });
+  d.line(P(0, L.titleH), P(L.w, L.titleH), stroke);
+  const headY = L.titleH + size;
+  d.text(P(L.numW / 2, headY), 'NO.', { size: size * 0.85, color: col, bold: true, align: 'center', baseline: 'middle' });
+  d.text(P(L.numW + size * 0.6, headY), 'DESCRIPTION', { size: size * 0.85, color: col, bold: true, align: 'left', baseline: 'middle' });
+  d.line(P(0, L.titleH + size * 2), P(L.w, L.titleH + size * 2), stroke);
+  d.line(P(L.numW, L.titleH), P(L.numW, L.h), stroke);
+  L.rows.forEach((r, i) => {
+    d.text(P(L.numW / 2, r.y + size * 0.4), String(r.num), { size, color: col, bold: true, align: 'center', baseline: 'top' });
+    d.text(P(L.numW + size * 0.6, r.y + size * 0.4), r.lines.join('\n'), { size, color: col, align: 'left', baseline: 'top' });
+    if (i < L.rows.length - 1) d.line(P(0, r.y + r.h), P(L.w, r.y + r.h), { color: col, width: 0.6 });
+  });
+  if (!L.rows.length) d.text(P(L.numW + size * 0.6, L.titleH + size * 2.6), 'No notes yet: place notes with CAD > Text > Note.', { size: size * 0.85, color: col, italic: true, align: 'left', baseline: 'top' });
+}
+
+// ---------------------------------------------------------------------------
+// Arrows
+
+/** Points of an arrow's path (a smooth Catmull-Rom curve when curved). */
+export function arrowPath(a: ArrowNote): Vec2[] {
+  return smoothPath(a.pts, a.curved);
 }
 
 export function drawArrow(d: DrawingBuilder, a: ArrowNote): void {
@@ -397,7 +800,7 @@ export function sizeCode(width: number, height: number): string {
 
 /** The text a label shows for its target (its name, or a size code for doors and windows). */
 export function labelText(app: App, l: LabelNote): string {
-  if (l.text?.trim()) return l.text;
+  if (l.text?.trim()) return expandMacros(l.text, l.levelId);
   const { type, id } = l.target;
   if (type === 'opening') {
     const o = app.store.opening(id);
@@ -449,6 +852,53 @@ export function drawLabel(app: App, d: DrawingBuilder, l: LabelNote): void {
   drawMark(d, tip, sub(tip, knee), l.arrow ?? 'dot', l.size * 0.8, color);
 }
 
+/** A linked callout shows its layout page's number as the lower text. */
+export function linkedCallout(data: PlanData, c: CalloutNote): CalloutNote {
+  if (!c.linkPage) return c;
+  const sheets = (data as unknown as { layout?: { sheets?: { id: string }[] } }).layout?.sheets ?? [];
+  const i = sheets.findIndex((s) => s.id === c.linkPage);
+  return i >= 0 ? { ...c, lower: String(i + 1) } : c;
+}
+
+/** Draw one annotation (shared by the drawer and previews). */
+export function drawAnnotation(app: App, d: DrawingBuilder, a: Annotation, color?: string, nums?: Map<string, number>): void {
+  const s = app.store.data.settings;
+  switch (a.kind) {
+    case 'text':
+      drawTextNote(d, a, s, color);
+      break;
+    case 'callout':
+      drawCallout(d, linkedCallout(app.store.data, a), color);
+      break;
+    case 'marker':
+      drawMarker(d, a, Math.max(3, a.size * 0.5), color);
+      break;
+    case 'note': {
+      const num = (nums ?? noteNumbers(app.store.data.annotations)).get(a.id) ?? 0;
+      const shape = noteTypesOf(s).find((t) => t.id === a.type)?.shape ?? 'hexagon';
+      drawNote(d, a, num, shape, color);
+      break;
+    }
+    case 'note-schedule':
+      drawNoteSchedule(d, app.store.data, a, color);
+      break;
+    case 'arrow':
+      drawArrow(d, color ? { ...a, color } : a);
+      break;
+    case 'north':
+      drawNorthArrow(d, color ? { ...a, color } : a, s.northAngle ?? 0);
+      break;
+    case 'cloud':
+      drawCloud(d, color ? { ...a, color } : a);
+      break;
+    case 'label':
+      drawLabel(app, d, color ? { ...a, color } : a);
+      break;
+  }
+}
+
+const TEXTY = new Set(['text', 'callout', 'label', 'marker', 'note', 'note-schedule']);
+
 registerDrawer({
   id: 'annotations',
   order: 86,
@@ -456,34 +906,22 @@ registerDrawer({
     if (opts.ghost) return;
     const list = app.store.data.annotations;
     if (!list?.length) return;
-    const north = app.store.data.settings.northAngle ?? 0;
+    const nums = noteNumbers(list);
     for (const a of list) {
       // North arrows show on every floor.
       if (a.kind !== 'north' && a.levelId !== level.id) continue;
       if (editingIds.has(a.id)) continue;
       const ref = { type: ENTITY_OF[a.kind], id: a.id };
-      d.with({ layer: LAYER_OF[a.kind], ref, pick: a.kind === 'text' || a.kind === 'callout' || a.kind === 'label' ? PICK_TEXT : PICK_ANNO }, () => {
-        switch (a.kind) {
-          case 'text':
-            drawTextNote(d, a);
-            break;
-          case 'callout':
-            drawCallout(d, a);
-            break;
-          case 'arrow':
-            drawArrow(d, a);
-            break;
-          case 'north':
-            drawNorthArrow(d, a, north);
-            break;
-          case 'cloud':
-            drawCloud(d, a);
-            break;
-          case 'label':
-            drawLabel(app, d, a);
-            break;
-        }
-      });
+      d.with({ layer: annoLayer(a), ref, pick: TEXTY.has(a.kind) ? PICK_TEXT : PICK_ANNO }, () => drawAnnotation(app, d, a, undefined, nums));
     }
   },
 });
+
+/** Distance from p to the dimension line of a layout, and the position along it. */
+export function onDimLine(L: DimLayout, p: Vec2): { d: number; s: number } {
+  if (!L.feet.length) return { d: Infinity, s: 0 };
+  const lineC = dot(L.feet[0], L.n);
+  return { d: Math.abs(dot(p, L.n) - lineC), s: dot(p, L.u) };
+}
+
+export { r3 as round3 };

@@ -11,12 +11,12 @@ import { add, dist, dot, perp, scale, sub, type Vec2 } from '../../core/geometry
 import { clampOpening, wallDir } from '../../core/model';
 import { entityTypes, registerOverlay, type ToolPointer } from '../../core/registry';
 import { SELECT_COLOR } from '../../core/render2d';
-import { formatLength, parseLength } from '../../core/units';
+import { parseLength } from '../../core/units';
 import { freeOffset } from '../openings/index';
 import { outlinePolygon } from '../walls/pieces';
 import { anchorRefersTo } from './anchors';
-import { anchorWorld, resolvedPoints } from './data';
-import { textWidth } from './dimgeom';
+import { anchorWorld, dimFormatOf, dimStyleOf, resolvedPoints } from './data';
+import { formatDimNumber, textWidth } from './dimgeom';
 import { applyWallResize, dimWallResize } from './dim-entity';
 import { currentLayout, dimDrawStyle } from './draw';
 import { openValueEditor } from './inline';
@@ -45,17 +45,19 @@ export function currentTempDims(app: App): TempDim[] {
   const key = `${app.store.revision}|${app.levelId}|${ref.type}:${ref.id}`;
   if (cache?.key === key) return cache.dims;
   let dims: TempDim[] = [];
+  // Setup Temporary: how far temporary dimensions reach.
+  const reach = dimStyleOf(app.store.data.settings).tempReach;
   try {
     if (ref.type === 'object') {
       const o = app.store.object(ref.id);
-      if (o && o.levelId === app.levelId) dims = objectTempDims(o, wallPolys(app, o.levelId));
+      if (o && o.levelId === app.levelId) dims = objectTempDims(o, wallPolys(app, o.levelId), reach);
     } else if (ref.type === 'opening') {
       const o = app.store.opening(ref.id);
       const w = o && app.store.wall(o.wallId);
       if (o && w && w.levelId === app.levelId) dims = openingTempDims(anchorWorld(app, w.levelId).ix, o, app.store.openingsOn(w.levelId));
     } else if (ref.type === 'wall') {
       const w = app.store.wall(ref.id);
-      if (w && w.levelId === app.levelId) dims = wallTempDims(anchorWorld(app, w.levelId).ix, w);
+      if (w && w.levelId === app.levelId) dims = wallTempDims(anchorWorld(app, w.levelId).ix, w, reach);
     }
   } catch (err) {
     console.error('Temporary dimensions failed', err);
@@ -77,7 +79,7 @@ function place(app: App, t: TempDim): Placed {
   const off = t.n && t.offPx ? scale(t.n, t.offPx * px) : { x: 0, y: 0 };
   const a = add(t.a, off);
   const b = add(t.b, off);
-  return { t, a, b, mid: scale(add(a, b), 0.5), text: formatLength(t.value) };
+  return { t, a, b, mid: scale(add(a, b), 0.5), text: formatDimNumber(t.value, dimFormatOf(dimStyleOf(app.store.data.settings))) };
 }
 
 function drawTemp(app: App, d: DrawingBuilder, p: Placed): void {
@@ -155,7 +157,7 @@ export function moveSelectionBy(app: App, ref: EntityRef, delta: Vec2): boolean 
 function askValue(app: App, at: Vec2, current: number, title: string, apply: (v: number) => boolean): void {
   openValueEditor(app, {
     at,
-    value: formatLength(current),
+    value: formatDimNumber(current, dimFormatOf(dimStyleOf(app.store.data.settings))),
     title,
     commit: (text) => {
       const v = parseLength(text);
@@ -177,6 +179,7 @@ function clickPlacedDimension(app: App, e: ToolPointer): boolean {
     if (!isSelected && !dim.anchors?.some(Boolean)) continue;
     const L = currentLayout(app, dim);
     for (const t of L.texts) {
+      if (t.secondary) continue;
       const s = app.editor.planToScreen(t.center);
       const size = dimDrawStyle(app, dim).textSize * zoom;
       const w = Math.max(textWidth(t.text, size) / 2, 10) + 4;
