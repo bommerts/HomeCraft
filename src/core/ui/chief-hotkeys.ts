@@ -351,11 +351,20 @@ function inDrawingArea(app: App, e: KeyboardEvent): boolean {
   }
 }
 
+/** The router used the last Space press (Select Objects, a typed length...): its release must not click a button. */
+let spaceUsed = false;
+
 /**
  * The shell's key handling for one keydown (see the top of this file). Calls
  * preventDefault for every key it uses.
  */
 export function routeKey(app: App, e: KeyboardEvent): void {
+  const prevented = e.defaultPrevented;
+  routeKeyDown(app, e);
+  if (e.key === ' ') spaceUsed = !prevented && e.defaultPrevented;
+}
+
+function routeKeyDown(app: App, e: KeyboardEvent): void {
   if (e.defaultPrevented || isDialogOpen() || isTyping(e) || e.isComposing || e.key === 'Process') return;
   if (app.layout === 'walk') {
     // Movement keys belong to the walker; Esc (once the mouse is released) closes the walk-through.
@@ -429,9 +438,12 @@ export function installChiefHotkeys(app: App): void {
   // Build New Floor, Change Floor/Reference, the toolbar's floor list, the Project Browser):
   // a wall chain never goes on from a corner on the floor left behind.
   (app as App & { onLevelChange?(fn: () => void): void }).onLevelChange?.(() => cancelActiveTool(app));
-  // Space is Select Objects: keep it from "clicking" a focused toolbar button on release.
+  // Space is Select Objects: keep it from "clicking" a focused toolbar button on release. A Space
+  // the router left alone (a dialog's OK, Cancel or tab buttons) still presses the button.
   window.addEventListener('keyup', (e) => {
-    if (e.key === ' ' && !isTyping(e) && (e.target as HTMLElement | null)?.tagName === 'BUTTON') e.preventDefault();
+    if (e.key !== ' ') return;
+    if (spaceUsed && !isDialogOpen() && !isTyping(e) && (e.target as HTMLElement | null)?.tagName === 'BUTTON') e.preventDefault();
+    spaceUsed = false;
   });
   // Alt held or tapped during a drag belongs to the drag (Chief's Alternate behaviour): it never
   // hands the keyboard to the native menu bar (the HTML menu bar checks the same in menus.ts).
@@ -456,6 +468,7 @@ export function installChiefHotkeys(app: App): void {
   window.addEventListener('blur', () => {
     buttons = 0;
     altCombo = false;
+    spaceUsed = false;
   });
   for (const type of ['keydown', 'keyup'] as const)
     window.addEventListener(type, (e) => {

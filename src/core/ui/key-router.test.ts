@@ -120,6 +120,31 @@ function levelListeners(t: TestEditor): void {
   };
 }
 
+/** installChiefHotkeys on the harness app: `win` fires the window listeners it added, `altUp` an Alt keyup through them. */
+function nativeAlt(t: TestEditor): { win: (type: string, e: object) => void; altUp: () => KeyboardEvent } {
+  const g = globalThis as any;
+  const added: { type: string; fn: (e: unknown) => void }[] = [];
+  const add = g.addEventListener;
+  g.addEventListener = (type: string, fn: (e: unknown) => void, opt?: unknown): void => {
+    added.push({ type, fn });
+    add(type, fn, opt);
+  };
+  try {
+    router.installChiefHotkeys(t.app);
+  } finally {
+    g.addEventListener = add;
+  }
+  const win = (type: string, e: object): void => {
+    for (const l of added) if (l.type === type) l.fn(e);
+  };
+  const altUp = (): KeyboardEvent => {
+    const e = { ...keyEvent('Alt', { code: 'AltLeft' }), key: 'Alt' } as KeyboardEvent;
+    win('keyup', e);
+    return e;
+  };
+  return { win, altUp };
+}
+
 describe('Chief X18 hotkeys by view', () => {
   it('W is Draw Line in the plan and the layout page line tool in a layout', async () => {
     const t = await createTestEditor();
@@ -483,6 +508,28 @@ describe('Tab and the keyboard focus (kb-07)', () => {
     const button = { tagName: 'BUTTON' };
     expect(press(t, 'Tab', { target: button }).defaultPrevented).toBe(false);
   });
+
+  it('keeps the release of a Space that ran Select Objects from clicking a button, and only that one', async () => {
+    const t = await createTestEditor();
+    const { win } = nativeAlt(t);
+    const button = { tagName: 'BUTTON' };
+    const spaceUp = (): KeyboardEvent => {
+      const e = keyEvent(' ', { code: 'Space', target: button });
+      win('keyup', e);
+      return e;
+    };
+    // Space on a focused toolbar button is Select Objects, not a click on the button.
+    t.setTool('wall');
+    expect(press(t, ' ', { code: 'Space', target: button }).defaultPrevented).toBe(true);
+    expect(t.app.tool).toBe('select');
+    expect(spaceUp().defaultPrevented).toBe(true);
+    // A key the router never gets (a dialog is open: OK, Cancel, a tab button) presses the button.
+    expect(spaceUp().defaultPrevented).toBe(false);
+    // Nor does a Space the router left alone (it belongs to the walk-through).
+    (t.app as any).layout = 'walk';
+    expect(press(t, ' ', { code: 'Space', target: button }).defaultPrevented).toBe(false);
+    expect(spaceUp().defaultPrevented).toBe(false);
+  });
 });
 
 describe('classic hotkey preset', () => {
@@ -531,31 +578,6 @@ describe('the menu bar and Alt (kb-08)', () => {
   }
 
   const alt = (type: 'down' | 'up'): KeyboardEvent => ({ ...keyEvent('Alt', { alt: type === 'down', code: 'AltLeft' }), key: 'Alt' }) as KeyboardEvent;
-
-  /** installChiefHotkeys on the harness app: `win` fires the window listeners it added, `altUp` an Alt keyup through them. */
-  function nativeAlt(t: TestEditor): { win: (type: string, e: object) => void; altUp: () => KeyboardEvent } {
-    const g = globalThis as any;
-    const added: { type: string; fn: (e: unknown) => void }[] = [];
-    const add = g.addEventListener;
-    g.addEventListener = (type: string, fn: (e: unknown) => void, opt?: unknown): void => {
-      added.push({ type, fn });
-      add(type, fn, opt);
-    };
-    try {
-      router.installChiefHotkeys(t.app);
-    } finally {
-      g.addEventListener = add;
-    }
-    const win = (type: string, e: object): void => {
-      for (const l of added) if (l.type === type) l.fn(e);
-    };
-    const altUp = (): KeyboardEvent => {
-      const e = { ...keyEvent('Alt', { code: 'AltLeft' }), key: 'Alt' } as KeyboardEvent;
-      win('keyup', e);
-      return e;
-    };
-    return { win, altUp };
-  }
 
   it('focuses the menu bar on a lone Alt tap, but not when Alt is tapped during a drag', async () => {
     const t = await createTestEditor();
