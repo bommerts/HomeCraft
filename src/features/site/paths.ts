@@ -406,7 +406,9 @@ registerProps({
           }),
       },
     ];
-    // The surface material is chosen on the Materials panel (one control, Chief's).
+    // The surface material is chosen on the Materials panel (one control, Chief's); General only names it.
+    const mat = pavedMaterial(app.store.data, p);
+    fields.push({ kind: 'info', label: 'Material', value: PAVING_MATERIALS.find((m) => m.id === mat)?.label ?? mat });
     if (p.shape === 'line') fields.push({ kind: 'length', label: 'Width', value: p.width, min: 6, max: 100 * 12, set: (v) => edit((x) => (x.width = v)) });
     fields.push({ kind: 'length', label: 'Thickness', value: p.thickness, min: 0.5, max: 24, set: (v) => edit((x) => (x.thickness = v)) });
     if (def.feature) {

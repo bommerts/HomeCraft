@@ -115,6 +115,9 @@ export interface Terrain {
   /** Object Information. */
   description?: string;
   comments?: string;
+  /** Label panel: show a label in the plan (default text "Terrain"). */
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 export type PavedKind = 'driveway' | 'sidewalk' | 'path' | 'patio' | 'garden-bed' | 'pond' | 'grass' | 'stepping';

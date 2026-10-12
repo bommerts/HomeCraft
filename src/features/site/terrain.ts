@@ -350,7 +350,14 @@ registerDrawer({
     }
     // The perimeter is selectable along its line only (an open polyline), so clicks inside reach rooms.
     const stroke = { color: t.lineColor ?? COLORS.perimeter, width: t.lineWeight ?? 1.5, dash: DASH[t.linePattern ?? 'dash-dot'] };
-    d.with({ layer: 'terrain', ref: TERRAIN_REF, pick: 1 }, () => d.poly([...per, per[0]], { stroke }));
+    d.with({ layer: 'terrain', ref: TERRAIN_REF, pick: 1 }, () => {
+      d.poly([...per, per[0]], { stroke });
+      if (t.showLabel) {
+        const b = bboxOf(per);
+        const pxs = 1 / Math.max(opts.zoom, 0.02);
+        d.text({ x: b.minX + 12 * pxs + 24, y: b.minY + 12 * pxs + 24 }, (t.labelText || 'Terrain').toUpperCase(), { size: Math.max(8, 11 * pxs), color: t.lineColor ?? COLORS.perimeter, bold: true, align: 'left', baseline: 'top' });
+      }
+    });
   },
 });
 
@@ -1367,6 +1374,15 @@ registerProps({
       fields: [
         { kind: 'material', label: 'Surface', value: t.material, set: (v) => editTerrain(app, (tt, d) => ((tt.material = v ?? 'ground-grass'), delete d.materials['terrain:surface'])) },
         { kind: 'material', label: 'Skirt', value: t.skirtMaterial, set: (v) => editTerrain(app, (tt, d) => ((tt.skirtMaterial = v ?? 'dirt'), delete d.materials['terrain:skirt'])) },
+      ],
+    });
+    out.push({
+      title: 'Label',
+      order: 45,
+      panel: 'Label',
+      fields: [
+        { kind: 'checkbox', label: 'Show label', value: !!t.showLabel, set: (v) => editTerrain(app, (tt) => (tt.showLabel = v || undefined)) },
+        { kind: 'text', label: 'Label text', value: t.labelText ?? '', set: (v) => editTerrain(app, (tt) => (tt.labelText = v.trim() || undefined)) },
       ],
     });
     out.push({
