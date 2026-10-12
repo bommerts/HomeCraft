@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { pointInPolygon } from '../../core/geometry';
 import { addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
-import { applyPaint, scopeSurfaces, splitKey, wallFaceAt, wallSidesFacing, type SurfaceIndex } from './painter-core';
+import {
+  applyPaint,
+  collinearRun,
+  continuedWallSides,
+  matchingSide,
+  scopeSurfaces,
+  splitKey,
+  wallFaceAt,
+  wallSideAt,
+  wallSidesFacing,
+  type SurfaceIndex,
+} from './painter-core';
 
 /**
  * Two rooms side by side: a 240" x 144" box split by an interior wall at
@@ -74,14 +85,67 @@ describe('painter scopes', () => {
     expect(new Set(keys)).toEqual(new Set(sides));
   });
 
-  it('Room scope without matching also takes the floor and ceiling', () => {
+  it('Room scope without matching only takes the clicked kind of surface', () => {
     const store = twoRooms();
     const index = indexFor(store);
     const a = roomAt(store, 60, 72);
-    const keys = scopeSurfaces(store, index, { surface: `${a.id}:floor`, levelId: 'L1' }, 'room', false);
-    expect(keys).toContain(`${a.id}:floor`);
-    expect(keys).toContain(`${a.id}:ceiling`);
-    expect(keys.filter((k) => !k.startsWith(a.id))).toHaveLength(4);
+    const sides = wallSidesFacing(store.wallsOn('L1'), a);
+    // One wall side already shows a different material: without matching it is repainted too.
+    index.set(sides[1], { material: 'paint-red', levelId: 'L1' });
+    expect(scopeSurfaces(store, index, { surface: `${a.id}:floor`, levelId: 'L1' }, 'room', false)).toEqual([`${a.id}:floor`]);
+    expect(scopeSurfaces(store, index, { surface: `${a.id}:ceiling`, levelId: 'L1' }, 'room', false)).toEqual([`${a.id}:ceiling`]);
+    const walls = scopeSurfaces(store, index, { surface: sides[0], levelId: 'L1', at: { x: 60, y: 72 } }, 'room', false);
+    expect(new Set(walls)).toEqual(new Set(sides));
+    // With matching, the differently painted side is left alone, and floors/ceilings never join a wall click.
+    const matched = scopeSurfaces(store, index, { surface: sides[0], levelId: 'L1', at: { x: 60, y: 72 } }, 'room', true);
+    expect(matched).not.toContain(sides[1]);
+    expect(matched.some((k) => k.endsWith(':floor') || k.endsWith(':ceiling'))).toBe(false);
+  });
+
+  it('Room scope with matching takes the room’s moldings showing the clicked material', () => {
+    const store = twoRooms();
+    const index = indexFor(store);
+    const a = roomAt(store, 60, 72);
+    index.set(`${a.id}:base-molding`, { material: 'paint-white', levelId: 'L1' });
+    index.set(`${a.id}:crown-molding`, { material: 'trim-white', levelId: 'L1' });
+    const sides = wallSidesFacing(store.wallsOn('L1'), a);
+    const keys = scopeSurfaces(store, index, { surface: sides[0], levelId: 'L1', at: { x: 60, y: 72 } }, 'room', true);
+    expect(keys).toContain(`${a.id}:base-molding`);
+    expect(keys).not.toContain(`${a.id}:crown-molding`);
+  });
+
+  it('Component scope paints a whole straight facade outside, split walls included', () => {
+    const store = twoRooms();
+    const index = indexFor(store);
+    // The interior wall at x = 120 splits the front (y = 144) and back (y = 0) walls in two.
+    const front = store.wallsOn('L1').filter((w) => w.thickness === 6 && w.a.y === 144 && w.b.y === 144);
+    expect(front).toHaveLength(2);
+    expect(collinearRun(store.wallsOn('L1'), front[0]).map((w) => w.id).sort()).toEqual(front.map((w) => w.id).sort());
+    const outside = (w: (typeof front)[number]): string => `${w.id}:${wallSideAt(w, { x: (w.a.x + w.b.x) / 2, y: 160 })}`;
+    const inside = (w: (typeof front)[number]): string => `${w.id}:${wallSideAt(w, { x: (w.a.x + w.b.x) / 2, y: 130 })}`;
+    const keys = scopeSurfaces(store, index, { surface: outside(front[0]), levelId: 'L1' }, 'component', true);
+    expect(new Set(keys)).toEqual(new Set(front.map(outside)));
+    // Inside, each part bounds a different room: only the clicked part.
+    expect(scopeSurfaces(store, index, { surface: inside(front[0]), levelId: 'L1' }, 'component', true)).toEqual([inside(front[0])]);
+    // A part already painted differently is left alone.
+    index.set(outside(front[1]), { material: 'brick-red', levelId: 'L1' });
+    expect(scopeSurfaces(store, index, { surface: outside(front[0]), levelId: 'L1' }, 'component', true)).toEqual([outside(front[0])]);
+  });
+
+  it('continues a wall side whichever way the parts were drawn', () => {
+    const d = emptyPlan();
+    addWall(d, 'L1', { x: 0, y: 0 }, { x: 100, y: 0 }, 6, 96);
+    addWall(d, 'L1', { x: 200, y: 0 }, { x: 100, y: 0 }, 6, 96);
+    addWall(d, 'L1', { x: 300, y: 0 }, { x: 400, y: 0 }, 6, 96); // not connected
+    const store = new PlanStore();
+    store.load(d);
+    const [w1, w2] = store.wallsOn('L1');
+    const run = collinearRun(store.wallsOn('L1'), w1);
+    expect(run.map((w) => w.id).sort()).toEqual([w1.id, w2.id].sort());
+    // The side facing +y is 'left' on one part and 'right' on the reversed one.
+    const s1 = wallSideAt(w1, { x: 50, y: 10 });
+    expect(matchingSide(w1, s1, w2)).toBe(wallSideAt(w2, { x: 150, y: 10 }));
+    expect(continuedWallSides(store, new Map(), `${w1.id}:${s1}`)).toEqual([`${w2.id}:${matchingSide(w1, s1, w2)}`]);
   });
 
   it('Object scope covers both sides of a wall, Floor and Plan replace by material', () => {
