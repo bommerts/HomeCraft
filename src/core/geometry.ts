@@ -109,35 +109,142 @@ export interface WallLike {
   thickness: number;
 }
 
+/** One side of a stretch of wall leaving a node. */
+interface GraphEdge {
+  wall: WallLike;
+  /** Unique id of the stretch (a wall is cut into stretches where other walls end on it). */
+  sid: string;
+  atA: boolean;
+  dir: Vec2;
+  angle: number;
+  other: string;
+  /** This end of the stretch is the wall's own end (not a point where another wall meets its middle). */
+  real: boolean;
+}
+
 interface Node {
   key: string;
   p: Vec2;
   /** Walls touching this node, with the direction pointing away from the node. */
-  edges: { wall: WallLike; atA: boolean; dir: Vec2; angle: number; other: string }[];
+  edges: GraphEdge[];
 }
 
 function nodeKey(p: Vec2): string {
   return `${Math.round(p.x / POINT_EPS)},${Math.round(p.y / POINT_EPS)}`;
 }
 
+/** A bucket grid of points for "is there a point within POINT_EPS" lookups (cells of 1"). */
+class PointGrid<T> {
+  private cells = new Map<string, { p: Vec2; v: T }[]>();
+  private static cell(x: number): number {
+    return Math.floor(x / (2 * POINT_EPS));
+  }
+  add(p: Vec2, v: T): void {
+    const k = `${PointGrid.cell(p.x)},${PointGrid.cell(p.y)}`;
+    let list = this.cells.get(k);
+    if (!list) this.cells.set(k, (list = []));
+    list.push({ p, v });
+  }
+  /** Every value stored within POINT_EPS of p. */
+  near(p: Vec2): T[] {
+    const cx = PointGrid.cell(p.x);
+    const cy = PointGrid.cell(p.y);
+    const out: T[] = [];
+    for (let i = -1; i <= 1; i++) {
+      for (let j = -1; j <= 1; j++) {
+        const list = this.cells.get(`${cx + i},${cy + j}`);
+        if (list) for (const e of list) if (samePoint(e.p, p)) out.push(e.v);
+      }
+    }
+    return out;
+  }
+}
+
+/**
+ * For each wall, the points along it (sorted from a to b) where the end of
+ * another wall meets its middle: a T-junction. Chief keeps the through wall
+ * whole there; room detection and corner joins treat the point as a node.
+ */
+export function teePoints(walls: WallLike[]): Map<string, Vec2[]> {
+  const out = new Map<string, Vec2[]>();
+  if (walls.length < 2) return out;
+  // Bucket wall ends on a coarse grid; test every wall against the ends in the cells its box covers.
+  const CELL = 96;
+  const grid = new Map<string, Vec2[]>();
+  for (const w of walls) {
+    for (const p of [w.a, w.b]) {
+      const k = `${Math.floor(p.x / CELL)},${Math.floor(p.y / CELL)}`;
+      let list = grid.get(k);
+      if (!list) grid.set(k, (list = []));
+      list.push(p);
+    }
+  }
+  for (const w of walls) {
+    const L = dist(w.a, w.b);
+    if (L < 3 * POINT_EPS) continue;
+    const x0 = Math.floor((Math.min(w.a.x, w.b.x) - POINT_EPS) / CELL);
+    const x1 = Math.floor((Math.max(w.a.x, w.b.x) + POINT_EPS) / CELL);
+    const y0 = Math.floor((Math.min(w.a.y, w.b.y) - POINT_EPS) / CELL);
+    const y1 = Math.floor((Math.max(w.a.y, w.b.y) + POINT_EPS) / CELL);
+    const u = scale(sub(w.b, w.a), 1 / L);
+    let hits: { t: number; p: Vec2 }[] | null = null;
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cy = y0; cy <= y1; cy++) {
+        const list = grid.get(`${cx},${cy}`);
+        if (!list) continue;
+        for (const p of list) {
+          const t = dot(sub(p, w.a), u);
+          if (t <= POINT_EPS || t >= L - POINT_EPS) continue;
+          if (Math.abs(cross(u, sub(p, w.a))) >= POINT_EPS) continue;
+          (hits ??= []).push({ t, p });
+        }
+      }
+    }
+    if (!hits) continue;
+    hits.sort((m, n) => m.t - n.t);
+    const pts: Vec2[] = [];
+    let last = -Infinity;
+    for (const h of hits) {
+      if (h.t - last < POINT_EPS) continue;
+      pts.push(h.p);
+      last = h.t;
+    }
+    out.set(w.id, pts);
+  }
+  return out;
+}
+
 function buildGraph(walls: WallLike[]): Map<string, Node> {
   const nodes = new Map<string, Node>();
+  const index = new PointGrid<Node>();
   const keyFor = (p: Vec2): string => {
     // Snap to an existing node within tolerance so near-coincident ends join.
-    for (const n of nodes.values()) if (samePoint(n.p, p)) return n.key;
-    const key = nodeKey(p);
-    nodes.set(key, { key, p, edges: [] });
+    const near = index.near(p);
+    if (near.length) return near[0].key;
+    let key = nodeKey(p);
+    while (nodes.has(key)) key += "'";
+    const n: Node = { key, p, edges: [] };
+    nodes.set(key, n);
+    index.add(p, n);
     return key;
   };
+  const tees = teePoints(walls);
   for (const w of walls) {
     if (dist(w.a, w.b) < POINT_EPS) continue;
-    const ka = keyFor(w.a);
-    const kb = keyFor(w.b);
-    if (ka === kb) continue;
-    const dA = norm(sub(w.b, w.a));
-    const dB = scale(dA, -1);
-    nodes.get(ka)!.edges.push({ wall: w, atA: true, dir: dA, angle: Math.atan2(dA.y, dA.x), other: kb });
-    nodes.get(kb)!.edges.push({ wall: w, atA: false, dir: dB, angle: Math.atan2(dB.y, dB.x), other: ka });
+    // Stretches between the wall's ends and the T-junctions along it.
+    const pts = [w.a, ...(tees.get(w.id) ?? []), w.b];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const pa = pts[i];
+      const pb = pts[i + 1];
+      const ka = keyFor(pa);
+      const kb = keyFor(pb);
+      if (ka === kb) continue;
+      const dA = norm(sub(pb, pa));
+      const dB = scale(dA, -1);
+      const sid = `${w.id}#${i}`;
+      nodes.get(ka)!.edges.push({ wall: w, sid, atA: true, dir: dA, angle: Math.atan2(dA.y, dA.x), other: kb, real: i === 0 });
+      nodes.get(kb)!.edges.push({ wall: w, sid, atA: false, dir: dB, angle: Math.atan2(dB.y, dB.x), other: ka, real: i + 2 === pts.length });
+    }
   }
   for (const n of nodes.values()) n.edges.sort((e1, e2) => e1.angle - e2.angle);
   return nodes;
@@ -188,8 +295,9 @@ export function computeWallOutlines(walls: WallLike[]): Map<string, WallOutline>
       const c1 = corner ?? p1;
       const c2 = corner ?? p2;
       // e1's "left of outward direction"; e2's "right of outward direction".
-      setCorner(out.get(e1.wall.id)!, e1.atA, 'leftOfOutward', c1);
-      setCorner(out.get(e2.wall.id)!, e2.atA, 'rightOfOutward', c2);
+      // A wall running through a T-junction keeps its straight faces there.
+      if (e1.real) setCorner(out.get(e1.wall.id)!, e1.atA, 'leftOfOutward', c1);
+      if (e2.real) setCorner(out.get(e2.wall.id)!, e2.atA, 'rightOfOutward', c2);
     }
   }
   return out;
@@ -237,25 +345,25 @@ export function detectFaces(walls: WallLike[]): { rooms: Room[]; outer: Vec2[][]
   const outer: Vec2[][] = [];
 
   // Prune dangling walls (degree-1 nodes), repeatedly, so spikes don't enter rooms.
-  const removed = new Set<WallLike>();
+  const removed = new Set<string>();
   let changed = true;
   while (changed) {
     changed = false;
     for (const n of nodes.values()) {
-      const live = n.edges.filter((e) => !removed.has(e.wall));
+      const live = n.edges.filter((e) => !removed.has(e.sid));
       if (live.length === 1) {
-        removed.add(live[0].wall);
+        removed.add(live[0].sid);
         changed = true;
       }
     }
   }
-  for (const n of nodes.values()) n.edges = n.edges.filter((e) => !removed.has(e.wall));
+  for (const n of nodes.values()) n.edges = n.edges.filter((e) => !removed.has(e.sid));
 
-  const visited = new Set<string>(); // half-edge "from|wallId"
+  const visited = new Set<string>(); // half-edge "from|stretch id"
   const rooms: Room[] = [];
   for (const start of nodes.values()) {
     for (const startEdge of start.edges) {
-      const startId = `${start.key}|${startEdge.wall.id}`;
+      const startId = `${start.key}|${startEdge.sid}`;
       if (visited.has(startId)) continue;
       const poly: Vec2[] = [];
       const wallIds: string[] = [];
@@ -263,14 +371,14 @@ export function detectFaces(walls: WallLike[]): { rooms: Room[]; outer: Vec2[][]
       let edge = startEdge;
       let guard = 0;
       while (guard++ < 10000) {
-        const id = `${node.key}|${edge.wall.id}`;
+        const id = `${node.key}|${edge.sid}`;
         if (visited.has(id)) break;
         visited.add(id);
         poly.push(node.p);
         wallIds.push(edge.wall.id);
         const next = nodes.get(edge.other)!;
         // Arriving at `next` along edge; take the next edge clockwise from the way back.
-        const backIdx = next.edges.findIndex((e) => e.wall === edge.wall && e.other === node.key);
+        const backIdx = next.edges.findIndex((e) => e.sid === edge.sid && e.other === node.key);
         const m = next.edges.length;
         const nextEdge = next.edges[(backIdx - 1 + m) % m];
         node = next;

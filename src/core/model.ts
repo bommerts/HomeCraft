@@ -29,6 +29,7 @@ import {
   sub,
   detectFaces,
   computeWallOutlines,
+  teePoints,
   Room as GeoRoom,
   WallOutline,
 } from './geometry';
@@ -349,16 +350,81 @@ interface Derived {
   footprints: Vec2[][];
 }
 
+/**
+ * An undo snapshot: the JSON of each plan key kept in history. Keys that did
+ * not change share their string with the previous snapshot, so a long undo
+ * history of small edits costs little memory.
+ */
+type Snap = Map<string, string>;
+
+/** One step in the undo (or redo) history. */
+export interface HistoryEntry {
+  /** What the step did ("Move", "Straight Exterior Wall"...), for the Action History. */
+  label: string;
+  /** Date.now() when the step was recorded. */
+  time: number;
+}
+
+interface HistoryStep extends HistoryEntry {
+  /** The plan before the step (undo stack) or after it (redo stack). */
+  snap: Snap;
+}
+
+function sameSnap(a: Snap, b: Snap): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) if (b.get(k) !== v) return false;
+  return true;
+}
+
+function changedSnapKeys(a: Snap, b: Snap): string[] {
+  const out: string[] = [];
+  for (const [k, v] of a) if (b.get(k) !== v) out.push(k);
+  for (const k of b.keys()) if (!a.has(k)) out.push(k);
+  return out;
+}
+
+/** Chief's default Maximum Undos (Preferences > General). */
+export const DEFAULT_MAX_UNDOS = 50;
+
+/** A wall end that meets the middle of another wall (a T-junction), followed when that wall moves. */
+interface Tee {
+  stem: string;
+  end: 'a' | 'b';
+  host: string;
+  hostA: Vec2;
+  hostB: Vec2;
+  /** Where the stem end was when the T was found, and where it was last put. */
+  base: Vec2;
+  last: Vec2;
+}
+
 /** Holds the current plan plus history. Every edit goes through `commit` or a preview. */
 export class PlanStore {
   data: PlanData = emptyPlan();
-  private undoStack: string[] = [];
-  private redoStack: string[] = [];
+  private undoStack: HistoryStep[] = [];
+  private redoStack: HistoryStep[] = [];
   private listeners: Listener[] = [];
   private loadListeners: Listener[] = [];
   private derivedCache = new Map<string, Derived>();
   /** Bumps on every change so views can cheaply tell whether to rebuild. */
   revision = 0;
+  /** Chief Preferences > General > Maximum Undos (1–100). Older steps are dropped. */
+  maxUndos = DEFAULT_MAX_UNDOS;
+  /** Chief Preferences > General > Undo. When off, edits record no history. */
+  undoEnabled = true;
+  /**
+   * Names the step being recorded when a commit passes no label (the app
+   * sets it to the active tool's or command's name).
+   */
+  labelProvider: (() => string | null) | null = null;
+  /** Version of the file the current plan was loaded from (1 = converted from the oldest format). */
+  loadedVersion = 2;
+  /** The snapshot of the plan as it is now, when known (reused so unchanged keys share memory). */
+  private current: Snap | null = null;
+  /** Revision at which each plan key last changed, and the last revision whose changes are unknown. */
+  private keyRevisions = new Map<string, number>();
+  private unknownRevision = 0;
+  private labelOverride: string | null = null;
 
   /** Listen to every change; returns a function that stops listening. */
   onChange(fn: Listener): () => void {
@@ -374,86 +440,264 @@ export class PlanStore {
     this.loadListeners.push(fn);
   }
 
-  private emit(): void {
+  private emit(keys: Iterable<string> | null = null): void {
     this.derivedCache.clear();
     this.revision += 1;
+    if (keys) for (const k of keys) this.keyRevisions.set(k, this.revision);
+    else this.unknownRevision = this.revision;
     for (const fn of [...this.listeners]) fn();
   }
 
-  private snapshot(): string {
-    const light: Record<string, unknown> = { ...this.data };
-    for (const k of NON_HISTORY_KEYS) delete light[k];
-    return JSON.stringify(light);
+  /**
+   * The plan keys that changed after `revision` (e.g. 'walls', 'objects',
+   * 'dimensions'), or 'all' when that is not known (a load, a drag preview,
+   * a change outside history, or history older than the store keeps).
+   * Views use it to skip work (the 3D view ignores 2D-only keys).
+   */
+  changedKeysSince(revision: number): Set<string> | 'all' {
+    if (this.unknownRevision > revision || revision < 0) return 'all';
+    const out = new Set<string>();
+    for (const [k, r] of this.keyRevisions) if (r > revision) out.add(k);
+    return out;
   }
 
-  private restore(snap: string): void {
+  /** Run `fn` with every step it records named `label` in the Action History. */
+  withLabel<T>(label: string, fn: () => T): T {
+    const prev = this.labelOverride;
+    this.labelOverride = label;
+    try {
+      return fn();
+    } finally {
+      this.labelOverride = prev;
+    }
+  }
+
+  private stepLabel(label?: string): string {
+    let s = label ?? this.labelOverride;
+    if (!s) {
+      try {
+        s = this.labelProvider?.() ?? null;
+      } catch {
+        s = null;
+      }
+    }
+    return s || 'Edit';
+  }
+
+  private snapshot(): Snap {
+    const prev = this.current;
+    const snap: Snap = new Map();
+    const d = this.data as unknown as Record<string, unknown>;
+    for (const k of Object.keys(d)) {
+      if (NON_HISTORY_KEYS.has(k)) continue;
+      const json = JSON.stringify(d[k]);
+      if (json === undefined) continue;
+      const old = prev?.get(k);
+      snap.set(k, old === json ? old : json);
+    }
+    return snap;
+  }
+
+  private restore(snap: Snap): void {
     const keep: Record<string, unknown> = {};
     const cur = this.data as unknown as Record<string, unknown>;
     for (const k of NON_HISTORY_KEYS) if (k in cur) keep[k] = cur[k];
-    this.data = { ...(JSON.parse(snap) as PlanData), ...keep };
+    const next: Record<string, unknown> = {};
+    for (const [k, json] of snap) next[k] = JSON.parse(json);
+    this.data = { ...(next as unknown as PlanData), ...keep };
+    this.current = snap;
     this.derivedCache.clear();
   }
 
   /**
    * Apply an edit as one undoable step. If the edit (or core normalization)
-   * throws, the plan is rolled back and the error rethrown.
+   * throws, the plan is rolled back and the error rethrown. `label` names the
+   * step in the Action History (default: the active tool or command).
    */
-  commit(edit: (d: PlanData) => void): void {
+  commit(edit: (d: PlanData) => void, label?: string): void {
     const before = this.snapshot();
     try {
+      const tees = this.captureTees();
       edit(this.data);
+      this.followTees(tees);
       this.normalize();
     } catch (err) {
       this.restore(before);
       throw err;
     }
-    if (this.snapshot() === before) return;
-    this.pushUndo(before);
-    this.emit();
+    const after = this.snapshot();
+    if (sameSnap(after, before)) {
+      this.current = after;
+      return;
+    }
+    this.current = after;
+    this.pushUndo(before, label);
+    this.emit(changedSnapKeys(before, after));
   }
 
-  /** Change something outside undo history (e.g. textures, view settings). */
-  mutateWithoutHistory(edit: (d: PlanData) => void): void {
+  /**
+   * Change something outside undo history (e.g. textures, view settings).
+   * `keys` names the plan keys the edit changes, when known (views skip work
+   * for keys that do not concern them).
+   */
+  mutateWithoutHistory(edit: (d: PlanData) => void, keys?: string[]): void {
     edit(this.data);
-    this.emit();
+    this.current = null;
+    this.emit(keys ?? null);
   }
 
-  private pushUndo(snap: string): void {
+  private pushUndo(snap: Snap, label?: string): void {
     // Inside a transaction the whole transaction becomes one step on commitTransaction().
     if (this.txBases.length) return;
-    this.undoStack.push(snap);
-    if (this.undoStack.length > 200) this.undoStack.shift();
     this.redoStack = [];
+    if (!this.undoEnabled) {
+      this.undoStack = [];
+      return;
+    }
+    this.undoStack.push({ snap, label: this.stepLabel(label), time: Date.now() });
+    const max = Math.max(1, Math.min(100, Math.round(this.maxUndos) || DEFAULT_MAX_UNDOS));
+    if (this.undoStack.length > max) this.undoStack.splice(0, this.undoStack.length - max);
+  }
+
+  /** Drop history beyond the Maximum Undos (after the preference changes). */
+  trimHistory(): void {
+    if (!this.undoEnabled) {
+      this.undoStack = [];
+      this.redoStack = [];
+    }
+    const max = Math.max(1, Math.min(100, Math.round(this.maxUndos) || DEFAULT_MAX_UNDOS));
+    if (this.undoStack.length > max) this.undoStack.splice(0, this.undoStack.length - max);
+    if (this.redoStack.length > max) this.redoStack.splice(0, this.redoStack.length - max);
   }
 
   /**
    * For drags: snapshot once at drag start, then mutate freely with `preview`,
    * then `endPreview` to record a single undo step.
    */
-  private previewBase: string | null = null;
+  private previewBase: Snap | null = null;
+  private previewTees: Tee[] = [];
+  /** Keys known to have changed during the open preview. */
+  private previewKeys = new Set<string>();
   get previewing(): boolean {
     return this.previewBase !== null;
   }
   beginPreview(): void {
     this.previewBase = this.snapshot();
+    this.current = this.previewBase;
+    this.previewKeys = new Set();
+    try {
+      this.previewTees = this.captureTees();
+    } catch {
+      this.previewTees = [];
+    }
   }
   preview(edit: (d: PlanData) => void): void {
     edit(this.data);
-    this.emit();
+    this.followTees(this.previewTees);
+    this.emit(this.previewChanges());
   }
-  endPreview(): void {
+  /** The keys that differ from the preview's start (only keys not yet known to differ are compared). */
+  private previewChanges(): string[] | null {
+    const base = this.previewBase;
+    if (!base) return null;
+    const d = this.data as unknown as Record<string, unknown>;
+    const keys = new Set([...Object.keys(d), ...base.keys()]);
+    for (const k of keys) {
+      if (NON_HISTORY_KEYS.has(k) || this.previewKeys.has(k)) continue;
+      if (JSON.stringify(d[k]) !== base.get(k)) this.previewKeys.add(k);
+    }
+    // Report every key changed so far: views compare against their own last build.
+    return [...this.previewKeys];
+  }
+  endPreview(label?: string): void {
     if (this.previewBase === null) return;
     const base = this.previewBase;
     this.previewBase = null;
+    this.previewTees = [];
     this.normalize();
-    if (this.snapshot() !== base) this.pushUndo(base);
-    this.emit();
+    this.current = base;
+    const after = this.snapshot();
+    this.current = after;
+    const changed = !sameSnap(after, base);
+    if (changed) this.pushUndo(base, label);
+    this.emit(changedSnapKeys(base, after));
   }
   cancelPreview(): void {
     if (this.previewBase === null) return;
-    this.restore(this.previewBase);
+    const base = this.previewBase;
+    this.restore(base);
     this.previewBase = null;
-    this.emit();
+    this.previewTees = [];
+    const keys = [...this.previewKeys];
+    this.emit(keys);
+  }
+
+  // ---------------------------------------------------------------- T-junctions
+
+  /** Wall ends lying on the middle of another wall of the same level (T-junctions). */
+  private captureTees(): Tee[] {
+    const walls = this.data.walls;
+    if (walls.length < 2) return [];
+    const out: Tee[] = [];
+    const byLevel = new Map<string, Wall[]>();
+    for (const w of walls) {
+      let list = byLevel.get(w.levelId);
+      if (!list) byLevel.set(w.levelId, (list = []));
+      list.push(w);
+    }
+    for (const list of byLevel.values()) {
+      const tees = teePoints(list);
+      if (!tees.size) continue;
+      for (const host of list) {
+        const pts = tees.get(host.id);
+        if (!pts) continue;
+        for (const p of pts) {
+          for (const w of list) {
+            if (w === host) continue;
+            for (const end of ['a', 'b'] as const) {
+              if (!samePoint(w[end], p)) continue;
+              out.push({ stem: w.id, end, host: host.id, hostA: { ...host.a }, hostB: { ...host.b }, base: { ...w[end] }, last: { ...w[end] } });
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Keep T-joined walls attached when the wall they meet moves (Chief: the
+   * walls connected to a moved wall stretch with it): a stem end the edit did
+   * not move itself slides along its own line onto the host's new centerline.
+   */
+  private followTees(tees: Tee[]): void {
+    for (const t of tees) {
+      const host = this.wall(t.host);
+      const stem = this.wall(t.stem);
+      if (!host || !stem || host.levelId !== stem.levelId) continue;
+      // Only follow a host that moved.
+      if (dist(host.a, t.hostA) + dist(host.b, t.hostB) < 1e-9) continue;
+      const cur = stem[t.end];
+      if (!samePoint(cur, t.last) && !samePoint(cur, t.base)) continue;
+      const other = stem[t.end === 'a' ? 'b' : 'a'];
+      const L = dist(host.a, host.b);
+      if (L < 1) continue;
+      const hu = scale(sub(host.b, host.a), 1 / L);
+      const sd = sub(cur, other);
+      let q: Vec2 | null = null;
+      if (dist(cur, other) > 1e-6 && Math.abs(sd.x * hu.y - sd.y * hu.x) > 1e-9) {
+        // Where the stem's line crosses the host's centerline.
+        const den = sd.x * hu.y - sd.y * hu.x;
+        const s = ((host.a.x - other.x) * hu.y - (host.a.y - other.y) * hu.x) / den;
+        q = add(other, scale(sd, s));
+      }
+      if (!q) continue;
+      const along = dot(sub(q, host.a), hu);
+      if (along < -ON_LINE || along > L + ON_LINE) continue;
+      const next = round3(q);
+      stem[t.end] = next;
+      t.last = { ...next };
+    }
   }
 
   // --- Agent D: transactions (specification dialogs) -----------------------
@@ -467,7 +711,7 @@ export class PlanStore {
   // rollback restores the inner start. Undo/redo are ignored meanwhile.
 
   /** Snapshots at the start of each open transaction (outermost first). */
-  private txBases: string[] = [];
+  private txBases: Snap[] = [];
 
   /** True while a transaction is open. */
   get inTransaction(): boolean {
@@ -476,22 +720,27 @@ export class PlanStore {
 
   /** Start grouping commits into one undo step. */
   beginTransaction(): void {
-    this.txBases.push(this.snapshot());
+    const snap = this.snapshot();
+    this.current = snap;
+    this.txBases.push(snap);
   }
 
   /**
    * Close the innermost transaction keeping its changes. Closing the
-   * outermost one records a single undo step when the plan changed.
+   * outermost one records a single undo step when the plan changed
+   * (named `label` in the Action History).
    * Returns true if the transaction changed the plan.
    */
-  commitTransaction(): boolean {
+  commitTransaction(label?: string): boolean {
     const base = this.txBases.pop();
     if (base === undefined) return false;
-    const changed = this.snapshot() !== base;
+    const now = this.snapshot();
+    this.current = now;
+    const changed = !sameSnap(now, base);
     if (!this.txBases.length && changed) {
-      this.pushUndo(base);
+      this.pushUndo(base, label);
       // Listeners (Undo menu state, title) learn about the new undo step.
-      this.emit();
+      this.emit([]);
     }
     return changed;
   }
@@ -501,9 +750,11 @@ export class PlanStore {
     const base = this.txBases.pop();
     if (base === undefined) return;
     this.previewBase = null;
-    if (this.snapshot() === base) return;
+    this.previewTees = [];
+    const now = this.snapshot();
+    if (sameSnap(now, base)) return;
     this.restore(base);
-    this.emit();
+    this.emit(changedSnapKeys(now, base));
   }
 
   get canUndo(): boolean {
@@ -513,50 +764,109 @@ export class PlanStore {
     return this.redoStack.length > 0;
   }
 
+  /**
+   * The Action History: undoable steps (oldest first) and redoable steps
+   * (next first). `undo.length` is the current position.
+   */
+  history(): { undo: HistoryEntry[]; redo: HistoryEntry[] } {
+    const plain = (s: HistoryStep): HistoryEntry => ({ label: s.label, time: s.time });
+    return { undo: this.undoStack.map(plain), redo: [...this.redoStack].reverse().map(plain) };
+  }
+
+  /**
+   * Go to a point in the Action History: the state after `count` of the
+   * steps listed by history() (undo steps first, then redo steps) as one change.
+   */
+  goToHistory(count: number): void {
+    if (this.previewing || this.inTransaction) return;
+    const target = Math.max(0, Math.min(this.undoStack.length + this.redoStack.length, Math.round(count)));
+    if (target === this.undoStack.length) return;
+    const start = this.snapshot();
+    this.current = start;
+    let cur = start;
+    while (this.undoStack.length > target) {
+      const prev = this.undoStack.pop()!;
+      this.redoStack.push({ snap: cur, label: prev.label, time: prev.time });
+      cur = prev.snap;
+    }
+    while (this.undoStack.length < target && this.redoStack.length) {
+      const next = this.redoStack.pop()!;
+      this.undoStack.push({ snap: cur, label: next.label, time: next.time });
+      cur = next.snap;
+    }
+    this.restore(cur);
+    this.emit(changedSnapKeys(start, cur));
+  }
+
   /** Undo/redo are ignored while a drag preview or a transaction is open (cancel the drag first). */
   undo(): void {
-    if (this.previewing || this.inTransaction) return;
-    const prev = this.undoStack.pop();
-    if (!prev) return;
-    this.redoStack.push(this.snapshot());
-    this.restore(prev);
-    this.emit();
+    if (this.previewing || this.inTransaction || !this.undoStack.length) return;
+    this.goToHistory(this.undoStack.length - 1);
   }
 
   redo(): void {
-    if (this.previewing || this.inTransaction) return;
-    const next = this.redoStack.pop();
-    if (!next) return;
-    this.undoStack.push(this.snapshot());
-    this.restore(next);
-    this.emit();
+    if (this.previewing || this.inTransaction || !this.redoStack.length) return;
+    this.goToHistory(this.undoStack.length + 1);
   }
 
   /** Replace the whole plan (open/new). Clears history. Throws on unreadable data. */
   load(raw: unknown): void {
+    const version = Number((raw as { version?: unknown } | null)?.version);
     const data = migrate(raw);
     this.previewBase = null;
+    this.previewTees = [];
     this.txBases = [];
     this.data = data;
+    this.loadedVersion = Number.isFinite(version) ? version : 2;
+    this.current = null;
     this.normalize();
     this.undoStack = [];
     this.redoStack = [];
+    this.keyRevisions.clear();
     this.emit();
     for (const fn of this.loadListeners) fn();
   }
 
   // ---------------------------------------------------------------- lookups
 
+  /** id -> array position, per looked-up array (rebuilt when the array or its length changes). */
+  private lookupIndex = new WeakMap<object, { length: number; map: Map<string, number> }>();
+
+  /** Find an item by id through an index (the plan arrays are edited in place, so hits are verified). */
+  private byId<T extends { id: string }>(arr: T[], id: string): T | undefined {
+    if (!arr) return undefined;
+    const build = (): { length: number; map: Map<string, number> } => {
+      const map = new Map<string, number>();
+      for (let i = 0; i < arr.length; i++) if (!map.has(arr[i].id)) map.set(arr[i].id, i);
+      const idx = { length: arr.length, map };
+      this.lookupIndex.set(arr, idx);
+      return idx;
+    };
+    let idx = this.lookupIndex.get(arr);
+    if (!idx || idx.length !== arr.length) idx = build();
+    let i = idx.map.get(id);
+    if (i !== undefined && arr[i]?.id === id) return arr[i];
+    if (i !== undefined) {
+      // Items moved inside the array: re-index once.
+      i = build().map.get(id);
+      return i !== undefined ? arr[i] : undefined;
+    }
+    // Not indexed: items may have been replaced in place, so look the slow way.
+    const hit = arr.find((x) => x.id === id);
+    if (hit) build();
+    return hit;
+  }
+
   wall(id: string): Wall | undefined {
-    return this.data.walls.find((w) => w.id === id);
+    return this.byId(this.data.walls, id);
   }
 
   opening(id: string): Opening | undefined {
-    return this.data.openings.find((o) => o.id === id);
+    return this.byId(this.data.openings, id);
   }
 
   object(id: string): PlacedObject | undefined {
-    return this.data.objects.find((o) => o.id === id);
+    return this.byId(this.data.objects, id);
   }
 
   level(id: string): Level | undefined {
@@ -564,7 +874,7 @@ export class PlanStore {
   }
 
   roomTag(id: string): RoomTag | undefined {
-    return this.data.roomTags.find((t) => t.id === id);
+    return this.byId(this.data.roomTags, id);
   }
 
   /** Level of a wall, opening, object or room tag id; undefined if unknown. */
@@ -705,6 +1015,7 @@ export class PlanStore {
     const levelIds = new Set(d.levels.map((l) => l.id));
     d.walls = d.walls.filter((w) => dist(w.a, w.b) >= 1 && levelIds.has(w.levelId));
     removeDuplicateWalls(d);
+    if (autoMergeWalls) mergeCollinearWalls(d);
     const wallIds = new Set(d.walls.map((w) => w.id));
     d.openings = d.openings.filter((o) => wallIds.has(o.wallId));
     for (const o of d.openings) clampOpening(this.wall(o.wallId)!, o);
@@ -733,16 +1044,58 @@ function wallSignature(d: PlanData): string {
   return s;
 }
 
+/** Buckets of walls by the 1" cell of an end point, for "walls ending near p" lookups. */
+class WallEndIndex {
+  private cells = new Map<string, Wall[]>();
+  private static key(x: number, y: number): string {
+    return `${Math.floor(x)},${Math.floor(y)}`;
+  }
+  add(w: Wall, points: Vec2[] = [w.a, w.b]): void {
+    for (const p of points) {
+      const k = WallEndIndex.key(p.x, p.y);
+      let list = this.cells.get(k);
+      if (!list) this.cells.set(k, (list = []));
+      if (!list.includes(w)) list.push(w);
+    }
+  }
+  /** Forget `w` at the given end points (call before moving them). */
+  remove(w: Wall, points: Vec2[] = [w.a, w.b]): void {
+    for (const p of points) {
+      const list = this.cells.get(WallEndIndex.key(p.x, p.y));
+      const i = list ? list.indexOf(w) : -1;
+      if (i >= 0) list!.splice(i, 1);
+    }
+  }
+  /** Walls with an end within POINT_EPS of p. */
+  near(p: Vec2): Wall[] {
+    const out: Wall[] = [];
+    const cx = Math.floor(p.x);
+    const cy = Math.floor(p.y);
+    for (let i = -1; i <= 1; i++) {
+      for (let j = -1; j <= 1; j++) {
+        for (const w of this.cells.get(`${cx + i},${cy + j}`) ?? []) {
+          if ((samePoint(w.a, p) || samePoint(w.b, p)) && !out.includes(w)) out.push(w);
+        }
+      }
+    }
+    return out;
+  }
+}
+
 /** Remove walls that exactly coincide with an earlier wall on the same level; their openings move over. */
 function removeDuplicateWalls(d: PlanData): void {
   const keep: Wall[] = [];
+  const index = new WallEndIndex();
   const drop = new Map<string, { into: Wall; reversed: boolean }>();
   for (const w of d.walls) {
-    const twin = keep.find(
-      (k) => k.levelId === w.levelId && ((samePoint(k.a, w.a) && samePoint(k.b, w.b)) || (samePoint(k.a, w.b) && samePoint(k.b, w.a))),
-    );
+    const twin = index
+      .near(w.a)
+      .find((k) => k.levelId === w.levelId && ((samePoint(k.a, w.a) && samePoint(k.b, w.b)) || (samePoint(k.a, w.b) && samePoint(k.b, w.a))));
     if (twin) drop.set(w.id, { into: twin, reversed: samePoint(twin.a, w.b) });
-    else keep.push(w);
+    else {
+      keep.push(w);
+      index.add(w);
+    }
   }
   if (!drop.size) return;
   d.walls = keep;
@@ -758,6 +1111,148 @@ function removeDuplicateWalls(d: PlanData): void {
       else o.swingRight = true;
     }
   }
+}
+
+/**
+ * Run mergeCollinearWalls after every edit (Chief's "Auto Merge Collinear
+ * Walls", General Wall Defaults). Off for now: features still look for wall
+ * ends at T-junctions (auto/temporary dimensions, wall runs, ceilings, paint
+ * takeoff, painter room sides, IFC dividers) and Add Break must mark its
+ * breaks first. Core geometry already handles unsplit T-junctions.
+ */
+let autoMergeWalls = false;
+export function setAutoMergeCollinearWalls(on: boolean): void {
+  autoMergeWalls = on;
+}
+
+/** Told when normalization merges wall `droppedId` into `kept` (see registerWallMergeHook). */
+export interface WallMerge {
+  kept: Wall;
+  droppedId: string;
+  /** Distance along `kept` (from its end a) where the dropped wall started. */
+  shift: number;
+}
+const wallMergeHooks: ((d: PlanData, m: WallMerge) => void)[] = [];
+
+/**
+ * Collinear walls with identical specifications joined end to end become one
+ * wall (Chief: Connecting Walls [M p.388], Aligning Collinear Walls [M p.405]),
+ * also where other walls meet them from one side (a T-junction). Openings and
+ * painted faces move over automatically; a feature that keeps its own
+ * references to wall ids (and distances along walls) re-homes them here.
+ */
+export function registerWallMergeHook(fn: (d: PlanData, m: WallMerge) => void): void {
+  wallMergeHooks.push(fn);
+}
+
+/** The specification of a wall (everything but its id and position), for "identical specifications". */
+function wallSpecKey(w: Wall): string {
+  const rec = w as unknown as Record<string, unknown>;
+  const keys = Object.keys(rec)
+    .filter((k) => k !== 'id' && k !== 'a' && k !== 'b' && rec[k] !== undefined)
+    .sort();
+  return JSON.stringify(keys.map((k) => [k, rec[k]]));
+}
+
+/**
+ * Merge collinear, same-direction walls of identical specification (and
+ * painted faces) that meet end to end, unless walls meet that point from both
+ * sides (a crossing) or another wall runs through it. Rooms and wall joins
+ * treat the T-junctions this leaves along a wall as nodes (core/geometry.ts).
+ */
+export function mergeCollinearWalls(d: PlanData): void {
+  if (d.walls.length < 2) return;
+  const slots = new Map<string, [string, string][]>();
+  for (const [k, m] of Object.entries(d.materials)) {
+    const i = k.indexOf(':');
+    if (i <= 0) continue;
+    const id = k.slice(0, i);
+    let list = slots.get(id);
+    if (!list) slots.set(id, (list = []));
+    list.push([k.slice(i + 1), m]);
+  }
+  const slotKey = (id: string): string => JSON.stringify((slots.get(id) ?? []).sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)));
+  const specs = new Map<Wall, string>();
+  const spec = (w: Wall): string => {
+    let s = specs.get(w);
+    if (s === undefined) specs.set(w, (s = `${wallSpecKey(w)}|${slotKey(w.id)}`));
+    return s;
+  };
+  const index = new WallEndIndex();
+  for (const w of d.walls) index.add(w);
+  const dropped = new Set<string>();
+  let any = false;
+  let changed = true;
+  for (let guard = 0; changed && guard < 50; guard++) {
+    changed = false;
+    for (const p1 of d.walls) {
+      if (dropped.has(p1.id)) continue;
+      const J = p1.b;
+      const L1 = dist(p1.a, J);
+      if (L1 < 1) continue;
+      const u = scale(sub(J, p1.a), 1 / L1);
+      const at = index.near(J).filter((w) => w !== p1 && !dropped.has(w.id) && w.levelId === p1.levelId);
+      if (!at.length) continue;
+      const p2 = at.find((w) => {
+        if (!samePoint(w.a, J) || samePoint(w.b, J)) return false;
+        const L2 = dist(w.a, w.b);
+        if (L2 < 1) return false;
+        const u2 = scale(sub(w.b, w.a), 1 / L2);
+        if (dot(u, u2) < 1 - 1e-6) return false;
+        if (Math.abs(u.x * (w.b.y - p1.a.y) - u.y * (w.b.x - p1.a.x)) > 0.25) return false;
+        return spec(w) === spec(p1);
+      });
+      if (!p2) continue;
+      // Other walls ending here must all come from one side (a T), not both (a crossing).
+      let side = 0;
+      let ok = true;
+      for (const o of at) {
+        if (o === p2) continue;
+        const far = samePoint(o.a, J) ? o.b : o.a;
+        const c = u.x * (far.y - J.y) - u.y * (far.x - J.x);
+        if (Math.abs(c) < ON_LINE) {
+          ok = false;
+          break;
+        }
+        const s = Math.sign(c);
+        if (side && s !== side) {
+          ok = false;
+          break;
+        }
+        side = s;
+      }
+      if (!ok) continue;
+      // A wall running through the joint (crossing it unsplit) keeps the pieces apart too.
+      const through = d.walls.some((w) => {
+        if (w === p1 || w === p2 || dropped.has(w.id) || w.levelId !== p1.levelId) return false;
+        if (samePoint(w.a, J) || samePoint(w.b, J)) return false;
+        return closestOnSegment(J, w.a, w.b).d < ON_LINE;
+      });
+      if (through) continue;
+      index.remove(p1, [J]);
+      index.remove(p2);
+      p1.b = { ...p2.b };
+      index.add(p1, [p1.b]);
+      dropped.add(p2.id);
+      for (const o of d.openings) {
+        if (o.wallId !== p2.id) continue;
+        o.wallId = p1.id;
+        o.offset += L1;
+      }
+      const prefix = `${p2.id}:`;
+      for (const k of Object.keys(d.materials)) if (k.startsWith(prefix)) delete d.materials[k];
+      for (const fn of wallMergeHooks) {
+        try {
+          fn(d, { kept: p1, droppedId: p2.id, shift: L1 });
+        } catch (err) {
+          console.error('A wall merge hook failed', err);
+        }
+      }
+      any = true;
+      changed = true;
+    }
+  }
+  if (any) d.walls = d.walls.filter((w) => !dropped.has(w.id));
 }
 
 function matchRooms(levelId: string, rooms: GeoRoom[], tags: RoomTag[]): Room[] {
