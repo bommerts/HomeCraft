@@ -318,13 +318,13 @@ export function contourLabel(level: number, units: ContourLabelUnits, interval: 
   switch (u) {
     case 'ft': {
       const dec = decimalsFor(interval / 12);
-      return `${(level / 12).toFixed(dec)}'`;
+      return `${Number((level / 12).toFixed(dec))}'`;
     }
     case 'mm':
       return `${Math.round(level * 25.4)} mm`;
     case 'm': {
       const dec = decimalsFor(interval * 0.0254);
-      return `${(level * 0.0254).toFixed(Math.min(3, dec))} m`;
+      return `${Number((level * 0.0254).toFixed(Math.min(3, dec)))} m`;
     }
     default:
       return formatLength(Math.round(level), 'ft-in').replace(/ 0"$/, '');
