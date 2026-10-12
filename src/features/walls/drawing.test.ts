@@ -794,4 +794,67 @@ describe('drawing along a wall that is already there', () => {
       expect(toast).toHaveBeenCalledTimes(1);
     }
   });
+
+  it('goes on from the end of a stretch traced along a wall while drawing continuously (click, typed length, Alt-drag, right-drag)', async () => {
+    const traces: [string, (t: TestEditor) => void][] = [
+      ['clicks', (t) => {
+        t.click(P(0, 0), { alt: true });
+        t.click(P(240, 0));
+      }],
+      ['typed length', (t) => {
+        t.click(P(0, 0), { alt: true });
+        t.move(P(200, 0));
+        for (const k of '240') t.key(k);
+        t.key('Enter');
+      }],
+      ['Alt-drag', (t) => t.drag(P(0, 0), P(240, 0), { alt: true })],
+      ['right-drag', (t) => rightDrag(t, P(0, 0), P(240, 0))],
+    ];
+    for (const [, trace] of traces) {
+      const t = await wallEditor();
+      (t.app.ui as { toast: unknown }).toast = vi.fn();
+      t.drag(P(0, 0), P(240, 0));
+      t.key('Escape');
+      t.setTool('wall');
+      const steps = t.app.store.history().undo.length;
+      trace(t);
+      expect(t.app.store.history().undo.length).toBe(steps);
+      t.click(P(240, 240));
+      expect(t.walls().sort()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,240)']);
+    }
+    // Part of the way along: the next wall tees into the wall there.
+    const t = await wallEditor();
+    (t.app.ui as { toast: unknown }).toast = vi.fn();
+    t.drag(P(0, 0), P(240, 0));
+    t.key('Escape');
+    t.setTool('wall');
+    t.click(P(0, 0), { alt: true });
+    t.click(P(120, 0));
+    t.click(P(120, 240));
+    expect(t.walls().sort()).toEqual(['(0,0)-(120,0)', '(120,0)-(120,240)', '(120,0)-(240,0)']);
+    // A corner on a wall's middle after walls were drawn: another edit meanwhile does not end drawing there.
+    t.key('Escape');
+    t.setTool('wall');
+    t.click(P(360, -120), { alt: true });
+    t.click(P(240, 0));
+    t.click(P(180, 0));
+    t.app.store.commit((d) => {
+      addWallPieces(d, t.app.levelId, P(0, 600), P(240, 600), 6, 96);
+    });
+    t.click(P(180, 240));
+    expect(t.walls()).toContain('(180,0)-(180,240)');
+  });
+
+  it('ends continuous drawing when the stretch traced along walls comes back to its first corner (Stop When Connected)', async () => {
+    const t = await wallEditor();
+    (t.app.ui as { toast: unknown }).toast = vi.fn();
+    t.setTool('room-rect');
+    t.drag(P(0, 0), P(240, 240));
+    t.setTool('wall');
+    const before = t.walls().sort();
+    t.click(P(0, 0), { alt: true });
+    for (const p of [P(240, 0), P(240, 240), P(0, 240), P(0, 0)]) t.click(p);
+    t.click(P(120, 120));
+    expect(t.walls().sort()).toEqual(before);
+  });
 });

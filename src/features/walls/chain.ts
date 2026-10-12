@@ -349,15 +349,18 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       return;
     }
     const extra = spec.extra(app);
+    if (st.chainStart && samePoint(st.chainStart, from0)) st.chainStart = from;
     if (coveredAlong(walls, from, to, extra.kind ?? 'wall')) {
-      // Nothing to add, so nothing changes: no break is left in the wall that is there.
+      // Nothing to add, so nothing changes: no break is left in the wall that
+      // is there. Continuous drawing goes on from the end as if the wall had
+      // been drawn (the next wall makes the corner or T there).
       app.ui.toast('No wall was drawn: another wall already runs along there.');
       st.typed = '';
       showTyped(app);
-      if (!st.continuous) finish(app);
+      if (!st.continuous || (!!st.chainStart && samePoint(to, st.chainStart) && stopWhenConnected(app))) finish(app);
+      else st.from = to;
       return;
     }
-    if (st.chainStart && samePoint(st.chainStart, from0)) st.chainStart = from;
     const rooms = st.continuous ? app.store.rooms(app.levelId).length : 0;
     const rev = app.store.revision;
     let ids: string[] = [];
@@ -425,11 +428,13 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       if (watchedStore !== app.store) {
         watchedStore = app.store;
         // Undo/redo (or any other edit) can remove the wall drawing goes on
-        // from: end it instead of continuing from a corner that no longer exists.
+        // from: end it instead of continuing from a corner that no longer
+        // exists. (The corner can be on a wall's middle, after a stretch
+        // traced along that wall.)
         app.store.onChange(() => {
           const from = st.from;
           if (app.tool !== spec.id || !st.continuous || !from || st.drawn === 0) return;
-          if (!app.store.wallsOn(app.levelId).some((w) => samePoint(w.a, from) || samePoint(w.b, from))) finish(app);
+          if (!app.store.wallsOn(app.levelId).some((w) => closestOnSegment(from, w.a, w.b).d < ON_LINE)) finish(app);
         });
       }
       if (watchedApp !== app) {
