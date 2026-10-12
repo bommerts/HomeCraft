@@ -645,6 +645,12 @@
   font-weight: 600;
 }
 
+.ctp-note {
+  margin: 8px 8px;
+  color: var(--text-muted, #6b6b6b);
+  line-height: 1.4;
+}
+
 .ctp-settings {
   display: inline-flex;
   align-items: center;
