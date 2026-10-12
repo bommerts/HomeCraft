@@ -9,7 +9,7 @@ import type { DrawOptions } from '../../core/registry';
 import { wallFrame, wallPieces } from '../walls/pieces';
 import { FOUNDATION_REF, footingOutlines, footingPolygon, padSize } from './build3d';
 import { classifyRooms, footprintLoops, foundationSegments, pierLayout } from './generate';
-import { BEAM_WIDTH, firstFloor, foundationLevel, foundationOf } from './model';
+import { BEAM_WIDTH, firstFloor, foundationLevel } from './model';
 
 export const CONCRETE_FILL = '#e4e0d6';
 export const CONCRETE_HATCH = { spacing: 4, angle: 45, color: '#a39d90' };
@@ -59,14 +59,17 @@ export function drawFoundationWall(app: App, d: DrawingBuilder, w: Wall, outline
       if (!toEnd || capB) d.poly(toEnd ? [outline.bLeft, w.b, outline.bRight] : [l1, r1], { stroke: s });
     }
   });
-  const fo = cached(store, `footings:${w.levelId}`, () => footingOutlines(store, w.levelId)).get(w.id);
-  if (!fo || (w.footingDepth ?? foundationOf(store.data).footingDepth) <= 0) return;
+  const footings = cached(store, `footings:${w.levelId}`, () => footingOutlines(store, w.levelId));
+  const fo = footings.get(w.id);
+  if (!fo) return;
+  // A footing end stays open where another wall's footing continues it.
+  const footingAt = (p: Vec2): boolean => store.wallsOn(w.levelId).some((o) => o.id !== w.id && footings.has(o.id) && (samePoint(o.a, p) || samePoint(o.b, p)));
   d.with({ layer: 'footings' }, () => {
     d.line(fo.aLeft, fo.bLeft, FOOTING);
     d.line(fo.aRight, fo.bRight, FOOTING);
     const poly = footingPolygon(store, w, fo);
-    if (capA) d.poly([fo.aLeft, poly[5], fo.aRight], { stroke: FOOTING });
-    if (capB) d.poly([fo.bLeft, poly[2], fo.bRight], { stroke: FOOTING });
+    if (!footingAt(w.a)) d.poly([fo.aLeft, poly[5], fo.aRight], { stroke: FOOTING });
+    if (!footingAt(w.b)) d.poly([fo.bLeft, poly[2], fo.bRight], { stroke: FOOTING });
   });
 }
 

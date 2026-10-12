@@ -15,7 +15,8 @@
 //   slab                   no foundation level; a monolithic slab under Floor 1
 //                          with thickened edges; grade 8" below the slab top.
 
-import type { Level, PlanData } from '../../core/model';
+import type { Level, PlanData, Wall } from '../../core/model';
+import type { WallType } from '../../core/shared';
 
 export type FoundationType = 'crawlspace' | 'basement' | 'slab' | 'piers';
 
@@ -39,6 +40,10 @@ export interface FoundationSettings {
   slabThickness: number;
   /** Monolithic slab: top of slab to the bottom of the thickened edge. */
   slabEdgeDepth: number;
+  /** Monolithic slab: a chamfer where the thickened edge meets the underside of the slab. */
+  slabChamfer: boolean;
+  chamferWidth: number;
+  chamferHeight: number;
   /** A 1 1/2" treated sill plate on top of the stem walls. */
   sillPlate: boolean;
   /** Crawlspace vents in the exposed stem walls. */
@@ -66,10 +71,22 @@ declare module '../../core/model' {
     /** Foundation walls: footing size (default: the plan's foundation settings). */
     footingWidth?: number;
     footingDepth?: number;
-    /** Foundation walls: footing centre moved toward the outside of the building (inches). */
+    /**
+     * Foundation walls (Chief's Footing Offset): distance from the wall's
+     * centre to the footing's centre; positive toward the wall's interior
+     * surface, negative toward its exterior.
+     */
     footingOffset?: number;
+    /** Foundation walls: false = no footing under this wall (Chief's Footing check box). */
+    footing?: boolean;
+    /** Foundation walls: Center Footing on Main Layer / Align Footing on Outside (the offset is then derived). */
+    footingAlign?: FootingAlign;
     /** Foundation walls: treated sill plate on top (default: the plan's foundation settings). */
     sillPlate?: boolean;
+    /** Foundation walls: sill plate size and how many are stacked (defaults 5 1/2" x 1 1/2", one). */
+    sillWidth?: number;
+    sillHeight?: number;
+    sillCount?: number;
     /** Floor 1 interior walls: a bearing wall with a footing (foundation wall) under it. */
     bearingFooting?: boolean;
   }
@@ -79,7 +96,11 @@ declare module '../../core/model' {
   }
 }
 
+export type FootingAlign = 'main' | 'outside';
+
+/** Default treated sill plate: a 2x6 laid flat, flush with the outside of the stem wall. */
 export const SILL_HEIGHT = 1.5;
+export const SILL_WIDTH = 5.5;
 /** Grade below the top of a stem wall / below the top of a monolithic slab / above pier pads. */
 export const STEM_EXPOSURE = 6;
 export const SLAB_EXPOSURE = 8;
@@ -100,6 +121,9 @@ export const DEFAULT_FOUNDATION: FoundationSettings = {
   footingDepth: 8,
   slabThickness: 4,
   slabEdgeDepth: 20,
+  slabChamfer: true,
+  chamferWidth: 8,
+  chamferHeight: 8,
   sillPlate: true,
   vents: true,
   garageDrop: 4,
@@ -134,12 +158,14 @@ export function withDefaults(raw: Partial<FoundationSettings> | undefined | null
   num('footingDepth', 1);
   num('slabThickness', 1);
   num('slabEdgeDepth', 2);
+  num('chamferWidth', 0);
+  num('chamferHeight', 0);
   num('garageDrop', 0);
   num('pierSpacing', 24);
   num('pierDiameter', 4);
   const g = Number(f.grade);
   f.grade = Number.isFinite(g) ? g : DEFAULT_FOUNDATION.grade;
-  for (const k of ['built', 'auto', 'sillPlate', 'vents', 'gradeAuto'] as const) f[k] = !!f[k];
+  for (const k of ['built', 'auto', 'sillPlate', 'vents', 'gradeAuto', 'slabChamfer'] as const) f[k] = !!f[k];
   if (typeof f.levelId !== 'string' || !f.levelId) delete f.levelId;
   return f;
 }
@@ -196,4 +222,73 @@ export function gradeFor(f: FoundationSettings, floor1Thickness: number): number
 /** Top of the concrete of stem walls (absolute). */
 export function stemTop(f: FoundationSettings, floor1Thickness: number): number {
   return -floor1Thickness - sillOf(f);
+}
+
+/**
+ * The monolithic slab's chamfer (Chief: Add Chamfer on Monolithic Slab),
+ * kept inside the thickened edge's depth; null when there is none.
+ */
+export function chamferOf(f: Pick<FoundationSettings, 'slabChamfer' | 'chamferWidth' | 'chamferHeight' | 'slabEdgeDepth' | 'slabThickness'>): { width: number; height: number } | null {
+  if (!f.slabChamfer) return null;
+  const width = Math.max(0, Number(f.chamferWidth) || 0);
+  const height = Math.min(Math.max(0, Number(f.chamferHeight) || 0), Math.max(0, f.slabEdgeDepth - f.slabThickness));
+  return width > 0.01 && height > 0.01 ? { width, height } : null;
+}
+
+// ---------------------------------------------------------------------------
+// One foundation wall's Foundation panel settings, resolved
+
+const clamp = (v: unknown, lo: number, hi: number, def: number): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def;
+};
+
+export interface WallSill {
+  /** Sill plates are built (checked, with a height above zero). */
+  on: boolean;
+  width: number;
+  height: number;
+  count: number;
+  /** Height the sill plates take off the top of the concrete (0 when off). */
+  total: number;
+}
+
+/** A foundation wall's sill plates (Chief: Sill Plate, Width, Height, Count). */
+export function wallSill(w: Pick<Wall, 'sillPlate' | 'sillWidth' | 'sillHeight' | 'sillCount'>, f: Pick<FoundationSettings, 'sillPlate'>): WallSill {
+  const width = clamp(w.sillWidth, 0.5, 48, SILL_WIDTH);
+  const height = clamp(w.sillHeight, 0, 12, SILL_HEIGHT);
+  const count = Math.round(clamp(w.sillCount, 1, 4, 1));
+  const on = !!(w.sillPlate ?? f.sillPlate) && height > 0;
+  return { on, width, height, count, total: on ? height * count : 0 };
+}
+
+/** Does a foundation wall have a footing (checked, with a size)? */
+export function hasFooting(w: Pick<Wall, 'footing' | 'footingWidth' | 'footingDepth'>, f: Pick<FoundationSettings, 'footingWidth' | 'footingDepth'>): boolean {
+  return w.footing !== false && (w.footingWidth ?? f.footingWidth) > 0 && (w.footingDepth ?? f.footingDepth) > 0;
+}
+
+/**
+ * Distance from a wall's centre to the centre of its wall type's main layer,
+ * toward the interior surface (0 for a wall without a layered type). Layers
+ * are listed from the exterior face to the interior face.
+ */
+export function mainLayerOffset(w: Pick<Wall, 'typeId'>, types: WallType[] | undefined): number {
+  const t = w.typeId ? types?.find((x) => x.id === w.typeId) : undefined;
+  if (!t || !t.layers.length || t.main < 0 || t.main >= t.layers.length) return 0;
+  const th = t.layers.map((l) => Math.max(0, Number(l.thickness) || 0));
+  const total = th.reduce((s, x) => s + x, 0);
+  const before = th.slice(0, t.main).reduce((s, x) => s + x, 0);
+  return before + th[t.main] / 2 - total / 2;
+}
+
+/**
+ * The footing offset in effect (Chief's sign: positive toward the wall's
+ * interior surface): centred on the main layer, flush with the outside
+ * face, or the wall's own Footing Offset.
+ */
+export function footingOffsetOf(w: Pick<Wall, 'footingAlign' | 'footingOffset' | 'footingWidth' | 'thickness' | 'typeId'>, f: Pick<FoundationSettings, 'footingWidth'>, types: WallType[] | undefined): number {
+  if (w.footingAlign === 'outside') return ((w.footingWidth ?? f.footingWidth) - w.thickness) / 2;
+  if (w.footingAlign === 'main') return mainLayerOffset(w, types);
+  const off = Number(w.footingOffset);
+  return Number.isFinite(off) ? off : 0;
 }

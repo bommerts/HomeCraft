@@ -128,6 +128,42 @@ export class MeshBatch {
     ], width);
   }
 
+  /**
+   * A chamfer along the inside of a footing ring: the sloped face from the
+   * ring's inner face `loop` at `yTop - height` up to the underside of the
+   * slab at `yTop`, `width` further in. (The other two faces of the wedge lie
+   * against the footing and the slab.)
+   */
+  chamfer(loop: Vec2[], width: number, height: number, yTop: number): void {
+    let pts = dedupe(loop);
+    if (pts.length < 3 || width <= 0 || height <= 0) return;
+    if (polygonArea(pts) < 0) pts = [...pts].reverse();
+    const n = pts.length;
+    // Each edge moved inward (left of a counter-clockwise loop) by `width`, corners re-intersected.
+    const lines = pts.map((p, i) => {
+      const u = norm(sub(pts[(i + 1) % n], p));
+      return { p: add(p, scale(perp(u), width)), u, inward: perp(u) };
+    });
+    const inner = lines.map((cur, i) => {
+      const prev = lines[(i - 1 + n) % n];
+      const den = prev.u.x * cur.u.y - prev.u.y * cur.u.x;
+      if (Math.abs(den) < 1e-9) return cur.p;
+      const t = ((cur.p.x - prev.p.x) * cur.u.y - (cur.p.y - prev.p.y) * cur.u.x) / den;
+      return add(prev.p, scale(prev.u, t));
+    });
+    // Too narrow a loop for the chamfer (an inset edge turned round): leave it off.
+    for (let i = 0; i < n; i++) {
+      const e = sub(inner[(i + 1) % n], inner[i]);
+      if (e.x * lines[i].u.x + e.y * lines[i].u.y <= 1e-6) return;
+    }
+    const y0 = yTop - height;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const want = new THREE.Vector3(lines[i].inward.x * height, -width, lines[i].inward.y * height);
+      this.quad(V(pts[i], y0), V(pts[j], y0), V(inner[j], yTop), V(inner[i], yTop), want);
+    }
+  }
+
   /** A vertical cylinder (or prism with `segments` sides). */
   cylinder(c: Vec2, r: number, y0: number, y1: number, segments = 12): void {
     const pts: Vec2[] = [];

@@ -36,6 +36,16 @@ export interface SlabFooting {
   width: number;
   /** How far the footing reaches past the slab's edges (0 = flush). */
   offset?: number;
+  /** Chamfer where the footing meets the underside of the slab (Chief: Chamfer Width / Height; 0 = none). */
+  chamferWidth?: number;
+  chamferHeight?: number;
+}
+
+/** A slab footing's chamfer, kept within the footing's depth below the slab; null when there is none. */
+export function slabChamfer(f: SlabFooting, thickness: number): { width: number; height: number } | null {
+  const width = Math.max(0, Number(f.chamferWidth) || 0);
+  const height = Math.min(Math.max(0, Number(f.chamferHeight) || 0), Math.max(0, f.depth - thickness));
+  return width > 0.01 && height > 0.01 ? { width, height } : null;
 }
 
 export interface Slab {
@@ -138,6 +148,8 @@ export function slabVolume(d: PlanData, s: Slab): number {
     const outer = grow(s.pts, f.offset ?? 0);
     const inner = grow(s.pts, (f.offset ?? 0) - f.width);
     v += (Math.abs(polygonArea(outer)) - Math.abs(polygonArea(inner))) * (f.depth - t);
+    const ch = slabChamfer(f, t);
+    if (ch) v += inner.reduce((a, p, i) => a + dist(p, inner[(i + 1) % inner.length]), 0) * ((ch.width * ch.height) / 2);
   }
   return v;
 }
@@ -402,6 +414,8 @@ registerProps({
           { kind: 'length', label: 'Footing depth (below top)', value: f.depth, min: thickness, max: 120, set: (v) => editSlab(app, s.id, (x) => x.footing && (x.footing.depth = v)) },
           { kind: 'length', label: 'Footing width', value: f.width, min: 2, max: 96, set: (v) => editSlab(app, s.id, (x) => x.footing && (x.footing.width = v)) },
           { kind: 'length', label: 'Footing offset', value: f.offset ?? 0, min: 0, max: 48, set: (v) => editSlab(app, s.id, (x) => x.footing && (x.footing.offset = v)) },
+          { kind: 'length', label: 'Chamfer width', value: f.chamferWidth ?? 0, min: 0, max: 48, set: (v) => editSlab(app, s.id, (x) => x.footing && (x.footing.chamferWidth = v)) },
+          { kind: 'length', label: 'Chamfer height', value: f.chamferHeight ?? 0, min: 0, max: 48, set: (v) => editSlab(app, s.id, (x) => x.footing && (x.footing.chamferHeight = v)) },
         );
       }
       sections.push({ title: 'Footing', order: 1, panel: 'General', fields: footing });
@@ -538,6 +552,13 @@ registerBuilder3D({
           const inner = grow(s.pts, (f.offset ?? 0) - f.width);
           const innerOk = polygonArea(inner) > 1;
           ctx.prism(outer, top - f.depth, bottom, ctx.mat(`${s.id}:footing`, 'concrete'), { ...meta, layer: 'footings', surface: `${s.id}:footing` }, innerOk ? [inner] : []);
+          const ch = slabChamfer(f, top - bottom);
+          if (ch && innerOk) {
+            const cb = new MeshBatch();
+            cb.chamfer(inner, ch.width, ch.height, bottom);
+            const mesh = cb.mesh(ctx.mat(`${s.id}:footing`, 'concrete'));
+            if (mesh) ctx.add(mesh, { ...meta, layer: 'footings', surface: `${s.id}:footing` });
+          }
         }
         const poly = s.pts;
         ctx.addWalkSurface({ contains: (p) => pointInPolygon(p, poly) && !holes.some((h) => pointInPolygon(p, h)), heightAt: () => top });

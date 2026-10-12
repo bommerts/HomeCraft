@@ -37,20 +37,25 @@ import { gradeOf } from '../../core/shared';
 import { formatLength } from '../../core/units';
 import { buildFoundation, buildFoundationWall } from './build3d';
 import { drawFoundation, drawFoundationWall } from './draw2d';
-import { foundationEstimate } from './estimate';
+import { foundationEstimate, sillSize } from './estimate';
 import { chainWallTool } from './chain';
 import { applyFoundation, classifyRooms, removeFoundation, syncFoundation } from './generate';
 import './slabs';
 import {
   DEFAULT_FOUNDATION,
+  SILL_HEIGHT,
+  SILL_WIDTH,
   TYPE_LABELS,
   firstFloor,
+  footingOffsetOf,
   foundationLevel,
   foundationOf,
   gradeFor,
   levelHeightFor,
   usesLevel,
+  wallSill,
   withDefaults,
+  type FootingAlign,
   type FoundationSettings,
   type FoundationType,
 } from './model';
@@ -215,7 +220,14 @@ function settingsFields(app: App, f: FoundationSettings, set: (fn: (x: Foundatio
     slab.push(
       { kind: 'length', label: 'Thickened edge depth', value: f.slabEdgeDepth, min: 2, max: 96, set: (v) => set((x) => (x.slabEdgeDepth = v)) },
       ...(opts.all ? [] : [{ kind: 'length' as const, label: 'Thickened edge width', value: f.footingWidth, min: 2, max: 96, set: (v: number) => set((x) => (x.footingWidth = v)) }]),
+      { kind: 'checkbox', label: 'Add chamfer on monolithic slab', value: f.slabChamfer, set: (v) => set((x) => (x.slabChamfer = v)) },
     );
+    if (f.slabChamfer || opts.all) {
+      slab.push(
+        { kind: 'length', label: 'Chamfer width', value: f.chamferWidth, min: 0, max: 48, set: (v) => set((x) => (x.chamferWidth = v)) },
+        { kind: 'length', label: 'Chamfer height', value: f.chamferHeight, min: 0, max: 48, set: (v) => set((x) => (x.chamferHeight = v)) },
+      );
+    }
   }
   slab.push({ kind: 'length', label: 'Garage floor drop', value: f.garageDrop, min: 0, max: 48, set: (v) => set((x) => (x.garageDrop = v)) });
   const piers: Field[] = [];
@@ -264,7 +276,9 @@ registerProps({
   },
 });
 
-// Foundation walls: footing size and what auto rebuild means for them.
+// Foundation walls: the Wall Specification's Foundation panel (Chief [M
+// p.430]): Footing (width, height, offset, centred on the main layer or
+// aligned on the outside) and Sill Plate (width, height, count).
 registerProps({
   id: 'foundation-wall',
   type: 'wall',
@@ -272,37 +286,79 @@ registerProps({
   sections(app, ref) {
     const w = app.store.wall(ref.id);
     if (!w || w.kind !== 'foundation') return null;
-    const f = foundationOf(app.store.data);
+    const d = app.store.data;
+    const f = foundationOf(d);
     const edit = (fn: (x: Wall) => void): void =>
-      app.store.commit((d) => {
-        const x = d.walls.find((q) => q.id === w.id);
+      app.store.commit((data) => {
+        const x = data.walls.find((q) => q.id === w.id);
         if (x) fn(x);
       });
-    const fields: Field[] = [
-      { kind: 'length', label: 'Footing width', value: w.footingWidth ?? f.footingWidth, min: 0, max: 120, set: (v) => edit((x) => (x.footingWidth = v)) },
-      { kind: 'length', label: 'Footing depth', value: w.footingDepth ?? f.footingDepth, min: 0, max: 60, set: (v) => edit((x) => (x.footingDepth = v)) },
-      {
-        kind: 'length',
-        label: 'Footing offset (toward outside)',
-        value: w.footingOffset ?? 0,
-        min: -48,
-        max: 48,
-        set: (v) => edit((x) => (v ? (x.footingOffset = v) : delete x.footingOffset)),
-      },
-      {
-        kind: 'checkbox',
-        label: 'Sill plate (treated, on top of the wall)',
-        value: w.sillPlate ?? f.sillPlate,
-        set: (v) => edit((x) => (v === f.sillPlate ? delete x.sillPlate : (x.sillPlate = v))),
-      },
-    ];
+    /** Store a value, or drop it when it is the default. */
+    const put = <K extends 'footingWidth' | 'footingDepth' | 'sillWidth' | 'sillHeight' | 'sillCount'>(k: K, v: number, def: number): void =>
+      edit((x) => {
+        if (Math.abs(v - def) < 1e-6) delete x[k];
+        else x[k] = v;
+      });
+    const sections: PropSection[] = [];
+
+    const general: Field[] = [];
     if (w.foundationAuto && f.auto && f.built) {
-      fields.push({ kind: 'info', label: 'Generated', value: "Follows Floor 1's walls (auto rebuild is on)" });
-      fields.push({ kind: 'button', label: 'Foundation settings…', run: () => void openFoundationDialog(app) });
+      general.push({ kind: 'info', label: 'Generated', value: "Follows Floor 1's walls (auto rebuild is on)" });
+      general.push({ kind: 'button', label: 'Foundation settings…', run: () => void openFoundationDialog(app) });
     } else if (w.foundationAuto) {
-      fields.push({ kind: 'button', label: 'Rebuild foundation', run: () => rebuild(app) });
+      general.push({ kind: 'button', label: 'Rebuild foundation', run: () => rebuild(app) });
     }
-    return { title: 'Foundation', order: 5, panel: 'Foundation', fields };
+    if (general.length) sections.push({ title: 'Foundation', order: 5, panel: 'Foundation', fields: general });
+
+    const footing: Field[] = [
+      { kind: 'checkbox', label: 'Footing', value: w.footing !== false, set: (v) => edit((x) => (v ? delete x.footing : (x.footing = false))) },
+    ];
+    if (w.footing !== false) {
+      footing.push(
+        { kind: 'length', label: 'Width', value: w.footingWidth ?? f.footingWidth, min: 1, max: 120, set: (v) => put('footingWidth', v, f.footingWidth) },
+        { kind: 'length', label: 'Height', value: w.footingDepth ?? f.footingDepth, min: 1, max: 60, set: (v) => put('footingDepth', v, f.footingDepth) },
+      );
+      if (w.footingAlign) footing.push({ kind: 'info', label: 'Footing offset', value: formatLength(footingOffsetOf(w, f, d.wallTypes)) });
+      else
+        footing.push({
+          kind: 'length',
+          label: 'Footing offset',
+          value: w.footingOffset ?? 0,
+          min: -48,
+          max: 48,
+          set: (v) => edit((x) => (v ? (x.footingOffset = v) : delete x.footingOffset)),
+        });
+      const align = (mode: FootingAlign) => (v: boolean): void =>
+        edit((x) => {
+          if (v) x.footingAlign = mode;
+          else if (x.footingAlign === mode) delete x.footingAlign;
+        });
+      footing.push(
+        { kind: 'checkbox', label: 'Center footing on main layer', value: w.footingAlign === 'main', set: align('main') },
+        { kind: 'checkbox', label: 'Align footing on outside', value: w.footingAlign === 'outside', set: align('outside') },
+      );
+    }
+    sections.push({ title: 'Footing', order: 6, panel: 'Foundation', fields: footing });
+
+    const s = wallSill(w, f);
+    const sillOn = w.sillPlate ?? f.sillPlate;
+    const sill: Field[] = [
+      { kind: 'checkbox', label: 'Sill plate', value: sillOn, set: (v) => edit((x) => (v === f.sillPlate ? delete x.sillPlate : (x.sillPlate = v))) },
+    ];
+    if (sillOn) {
+      sill.push(
+        { kind: 'length', label: 'Width', value: s.width, min: 0.5, max: 48, set: (v) => put('sillWidth', v, SILL_WIDTH) },
+        { kind: 'length', label: 'Height', value: s.height, min: 0, max: 12, set: (v) => put('sillHeight', v, SILL_HEIGHT) },
+        { kind: 'number', label: 'Count', value: s.count, min: 1, max: 4, step: 1, set: (v) => put('sillCount', Math.round(v), 1) },
+        {
+          kind: 'info',
+          label: 'Sill plates',
+          value: s.height > 0 ? `Treated ${sillSize(s.width)}, ${formatLength(s.total)} on top of the concrete, flush with the outside` : 'None (the height is zero)',
+        },
+      );
+    }
+    sections.push({ title: 'Sill Plate', order: 7, panel: 'Foundation', fields: sill });
+    return sections;
   },
 });
 
@@ -330,7 +386,7 @@ registerProps({
     } else {
       fields.push({
         kind: 'checkbox',
-        label: 'Bearing wall: footing under this wall',
+        label: 'Create wall/footing below',
         value: !!w.bearingFooting,
         set: (v) =>
           app.store.commit((x) => {
@@ -438,10 +494,11 @@ export async function openFoundationDialog(app: App): Promise<void> {
       const render = (): void => {
         host.replaceChildren();
         for (const s of settingsFields(app, form, (fn) => {
-          const before = form.type + String(form.gradeAuto);
+          const key = (): string => `${form.type}|${form.gradeAuto}|${form.slabChamfer}`;
+          const before = key();
           fn(form);
-          // Different types show different fields.
-          if (before !== form.type + String(form.gradeAuto)) setTimeout(render, 0);
+          // Different types (and check boxes) show different fields.
+          if (before !== key()) setTimeout(render, 0);
         }, { dialog: true })) {
           const h = document.createElement('h4');
           h.textContent = s.title;
