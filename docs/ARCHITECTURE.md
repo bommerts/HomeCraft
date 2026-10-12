@@ -288,6 +288,10 @@ Notes on some of these:
   walk surface and the objects in it follow its floor offset
   (`floorOffsetAt`). `ceilingHeightAt(app, levelId, p)` is the ceiling over a
   point (sloped ceilings, ceiling planes and the roof's underside included).
+  A ceiling never rises into the floor structure of rooms above it
+  (`ceilingLimit`): edits stop there with a toast, and an older higher
+  ceiling is held under it (stepped where the floor above ends). Chief
+  raises the room above instead; floors above here don't step up for it.
   `PlanData.ceilingPlanes` holds Chief's Ceiling Planes. Structure/Columns
   and Structure/Soffits objects with `props.fitCeiling` (Floor to Ceiling /
   Place Under Ceiling) are kept fitted to that ceiling by a structure

@@ -9,7 +9,7 @@ import type { App } from '../../core/app';
 import { ensureRoomTag, type PlanData, type Room, type RoomTag } from '../../core/model';
 import { registerCommand, registerProps, roomKind, type Field, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import { resolveCeiling, type ResolvedCeiling } from './resolve';
+import { ceilingLimit, resolveCeiling, type ResolvedCeiling } from './resolve';
 import { sectionDiagram, type SectionInput } from './section-diagram';
 import { CEILING_FINISH, CEILING_TYPES, FLOOR_FINISH, roomStructure, sanitizeStructure, type CeilingSpec, type CeilingType, type RoomStructure } from './spec';
 import { adjustWallsToCeiling } from './walls';
@@ -52,10 +52,25 @@ export function editStructure(app: App, roomId: string, fn: (st: RoomStructure, 
   });
 }
 
-/** Set a room's ceiling height (above its level's floor), moving its walls when the room asks for that. */
-function setHeight(app: App, roomId: string, h: number | undefined): void {
+/**
+ * Set a room's ceiling height (above its level's floor), moving its walls
+ * when the room asks for that. Under rooms on the floor above, the ceiling
+ * stops at the underside of that floor's structure (our floors above don't
+ * step up for it as Chief's do), with a toast saying how to raise it.
+ */
+export function setHeight(app: App, roomId: string, h: number | undefined): void {
   const room = app.store.room(roomId);
   if (!room) return;
+  const limit = h === undefined ? undefined : ceilingLimit(app, room);
+  if (h !== undefined && limit !== undefined && h > limit + 0.01) {
+    const above = app.store.levelAbove(room.levelId);
+    const level = app.store.level(room.levelId);
+    app.ui?.toast(
+      `${above?.name ?? 'The floor above'} is over this room, so its ceiling stops under that floor at ${formatLength(limit).replace(/ /g, ' ')}. ` +
+        `To raise it, raise ${level?.name ?? 'this floor'}'s ceiling height in Build > Floor > Floor Defaults.`,
+    );
+    h = limit;
+  }
   editCeiling(app, roomId, (spec, _tag, d) => {
     if (h === undefined) delete spec.height;
     else spec.height = Math.round(h * 1000) / 1000;
@@ -134,6 +149,8 @@ function ceilingFields(app: App, room: Room, roomId: string, r: ResolvedCeiling)
     fields.push({ kind: 'info', label: 'Peak height', value: formatLength(r.peak) });
     if (r.capped === 'roof') fields.push({ kind: 'info', label: 'Note', value: 'Held under the roof: where its own slope would pass through the roof, the ceiling follows the roof.' });
     else if (r.capped === 'floor') fields.push({ kind: 'info', label: 'Note', value: 'Held under the floor structure of the rooms above.' });
+  } else if (r.capped === 'floor') {
+    fields.push({ kind: 'info', label: 'Note', value: `Held under the floor structure of the rooms above (${formatLength(ceilingLimit(app, room) ?? r.base)}).` });
   }
   if (s.type === 'tray') {
     fields.push({ kind: 'length', label: 'Tray inset', value: s.trayInset, min: 1, max: 240, set: (v) => edit((spec) => (spec.trayInset = v)) });
@@ -222,7 +239,7 @@ export function structureSections(app: App, roomId: string): PropSection[] | nul
             editCeiling(app, roomId, (spec, _t, d) => {
               if (v) {
                 delete spec.adjustWalls;
-                if (spec.height !== undefined) adjustWallsToCeiling(app, d, room, spec.height);
+                if (spec.height !== undefined) adjustWallsToCeiling(app, d, room, Math.min(spec.height, ceilingLimit(app, room) ?? Infinity));
               } else spec.adjustWalls = false;
             }),
         },

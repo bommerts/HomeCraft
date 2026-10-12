@@ -11,8 +11,8 @@ import '../rooms/index';
 import '../roofs/normalize';
 import './index';
 import { buildCeilings } from './build';
-import { applyCeilingType, editRoomTag } from './props';
-import { resolveCeiling } from './resolve';
+import { applyCeilingType, editRoomTag, setHeight } from './props';
+import { ceilingLimit, resolveCeiling } from './resolve';
 import { fakeApp, fakeCtx } from './test-kit';
 import { ceilingWallProfile } from './walls';
 
@@ -144,5 +144,62 @@ describe('sloped ceilings under an automatic hip roof', () => {
     // Floor 2's structure is 96" above Floor 1 (its 12" structure sits on Floor 1's 96" ceiling).
     expect(r.field!.at({ x: 200, y: 120 })).toBeLessThanOrEqual(96 + 1e-6);
     expect(r.field!.at({ x: 100, y: 400 })).toBeGreaterThan(96);
+  });
+});
+
+describe('ceilings under a floor above', () => {
+  /** The L house with a Floor 2 over its north wing (0..480 x 0..240) and no roof. */
+  function twoStorey(): PlanData {
+    const d = lHouse();
+    (d.settings as unknown as Record<string, unknown>).autoRoof = false;
+    d.roofPlanes = [];
+    d.levels.push({ id: 'L2', name: 'Floor 2', height: 96, floorThickness: 12, kind: 'floor', elevation: 0 });
+    const P = (x: number, y: number) => ({ x, y });
+    const pts = [P(0, 0), P(480, 0), P(480, 240), P(0, 240)];
+    for (let i = 0; i < pts.length; i++) addWall(d, 'L2', pts[i], pts[(i + 1) % pts.length], 6, 96);
+    return d;
+  }
+
+  it('an edit stops the ceiling under the floor above, with a toast, and leaves the walls under it', () => {
+    const app = fakeApp(twoStorey());
+    const toasts: string[] = [];
+    (app.ui as unknown as { toast(m: string): void }).toast = (m) => toasts.push(m);
+    const room = app.store.rooms('L1')[0];
+    expect(ceilingLimit(app, room)).toBe(96);
+    setHeight(app, room.id, 120);
+    const r = resolveCeiling(app, app.store.rooms('L1')[0]);
+    expect(r.base).toBe(96);
+    expect(r.capped).toBeUndefined();
+    expect(app.store.data.walls.filter((w) => w.levelId === 'L1').every((w) => w.height === 96)).toBe(true);
+    expect(toasts).toHaveLength(1);
+    // The height stays on one line (a no-break space).
+    expect(toasts[0]).toMatch(/Floor 2 is over this room.*8' 0".*Floor Defaults/);
+    // Lower ceilings are unaffected.
+    setHeight(app, app.store.rooms('L1')[0].id, 90);
+    expect(resolveCeiling(app, app.store.rooms('L1')[0]).base).toBe(90);
+    expect(toasts).toHaveLength(1);
+  });
+
+  it('a ceiling already above the floor over it is held under that floor, stepped where the floor above ends', () => {
+    const d = twoStorey();
+    // A 10' ceiling from before Floor 2 was built.
+    for (const w of d.walls) if (w.levelId === 'L1') w.height = 120;
+    const app = fakeApp(d);
+    const room = app.store.rooms('L1')[0];
+    editRoomTag(app, room.id, (t) => (t.ceiling = { type: 'flat', height: 120 }));
+    const r = resolveCeiling(app, app.store.rooms('L1')[0]);
+    expect(r.capped).toBe('floor');
+    expect(r.field!.at({ x: 240, y: 120 })).toBe(96);
+    expect(r.field!.at({ x: 140, y: 400 })).toBe(120);
+    expect(r.peak).toBe(120);
+    // Trays and coffers drop as a whole.
+    editRoomTag(app, app.store.rooms('L1')[0].id, (t) => (t.ceiling = { type: 'coffered', height: 120 }));
+    const c = resolveCeiling(app, app.store.rooms('L1')[0]);
+    expect(c.base).toBe(96);
+    expect(c.capped).toBe('floor');
+    // The 3D ceiling builds.
+    const ctx = fakeCtx(app);
+    buildCeilings(ctx);
+    expect(ctx.meshes.length).toBeGreaterThan(0);
   });
 });

@@ -124,6 +124,17 @@ export function floorAbovePieces(app: App, room: Room): PlanePiece[] {
     .map((r) => ({ outline: r.center, c: under, g: { x: 0, y: 0 } }));
 }
 
+/**
+ * The highest a room's ceiling can be (above its floor) under the floor
+ * structure of the rooms over it, or undefined when no rooms (other than open
+ * below ones) are over it. Chief ties a room's ceiling to the floor of the
+ * room above; here the floor above stays put, so the ceiling stops under it.
+ */
+export function ceilingLimit(app: App, room: Room): number | undefined {
+  const caps = floorAbovePieces(app, room);
+  return caps.length ? Math.min(...caps.map((c) => c.c)) : undefined;
+}
+
 /** True when the plan has roof planes over this room's level. */
 export function hasRoofOver(app: App, room: Room): boolean {
   return roofPieces(app, room).length > 0;
@@ -174,25 +185,42 @@ function compute(app: App, room: Room): ResolvedCeiling {
   // vaults and cathedrals from the roof's underside and ceiling planes, so
   // walls never rise through the roof).
   const roof = sloped ? roofPieces(app, room) : [];
-  const floorCaps = sloped ? floorAbovePieces(app, room) : [];
+  const floorCaps = type === 'none' ? [] : floorAbovePieces(app, room);
+  const under = floorCaps.length ? Math.min(...floorCaps.map((c) => c.c)) : undefined;
+  // A ceiling higher than the floor structure over it (a floor built above it
+  // later, an older plan) is held under that floor: stepped where the rooms
+  // above cover only part of the room. `low` is the lowest a ceiling goes.
+  const held = under !== undefined && base > under + 0.01 ? under : undefined;
+  const low = held ?? base;
   const r: ResolvedCeiling = { room, spec, type, noCeilingReason, base, explicit, field: null, frame, peak: base, ownPeak: base, hasRoof: roof.length > 0, floorAbove };
-  const lift = (field: CeilingField): number => maxHeight(liftTriangles(room.inner, [], field), base);
+  const lift = (field: CeilingField): number => maxHeight(liftTriangles(room.inner, [], field), low);
   const markCapped = (): void => {
     if (r.peak >= r.ownPeak - 0.5) return;
-    const under = floorCaps[0]?.c;
-    r.capped = under !== undefined && Math.abs(r.peak - Math.max(base, under)) < 0.5 ? 'floor' : 'roof';
+    r.capped = under !== undefined && Math.abs(r.peak - Math.max(low, under)) < 0.5 ? 'floor' : 'roof';
   };
+  if (held !== undefined && (type === 'tray' || type === 'coffered')) {
+    // Trays and coffers drop to the floor above as a whole.
+    r.base = held;
+    r.peak = held;
+    r.capped = 'floor';
+  }
   switch (type) {
     case 'none':
       break;
     case 'flat':
-      r.field = flatField(base);
+      if (held !== undefined) {
+        r.field = envelopeField([{ c: base, g: { x: 0, y: 0 } }, ...floorCaps], held);
+        r.peak = lift(r.field);
+        r.capped = 'floor';
+        // Covered all over: the whole ceiling sits under the floor above.
+        if (r.peak <= held + 0.01) r.base = held;
+      } else r.field = flatField(base);
       break;
     case 'vaulted': {
       const lowAtMax = lowSideAtMax(app, room, frame) !== spec.flip;
       r.lowAtMax = lowAtMax;
       r.ownPeak = slopedPeak(frame, base, spec.pitch, 'vaulted');
-      r.field = envelopeField([vaultedPiece(frame, base, spec.pitch, lowAtMax), ...roof, ...floorCaps], base);
+      r.field = envelopeField([vaultedPiece(frame, base, spec.pitch, lowAtMax), ...roof, ...floorCaps], low);
       r.peak = lift(r.field);
       markCapped();
       break;
@@ -203,12 +231,12 @@ function compute(app: App, room: Room): ResolvedCeiling {
       if (spec.followRoof && (roof.length || planes.length)) {
         // Flat Ceiling Over This Room unchecked: the ceiling is the underside of the roof, or the ceiling planes under it.
         r.followsRoof = true;
-        r.field = envelopeField([...roof, ...planes, ...floorCaps], base);
+        r.field = envelopeField([...roof, ...planes, ...floorCaps], low);
         r.peak = lift(r.field);
         r.ownPeak = r.peak;
       } else {
         r.ownPeak = slopedPeak(frame, base, spec.pitch, 'cathedral');
-        r.field = envelopeField([...cathedralPieces(frame, base, spec.pitch), ...roof, ...floorCaps], base);
+        r.field = envelopeField([...cathedralPieces(frame, base, spec.pitch), ...roof, ...floorCaps], low);
         r.peak = lift(r.field);
         markCapped();
       }
@@ -218,14 +246,14 @@ function compute(app: App, room: Room): ResolvedCeiling {
       // A tray can't be raised into a floor structure that carries rooms above: drop its band instead.
       const recess = spec.trayRecess && !floorAbove;
       r.trayDropped = spec.trayRecess && floorAbove;
-      const tray = trayLayout(room.inner, base, { inset: spec.trayInset, rise: spec.trayRise, sides: spec.traySides, recess });
+      const tray = trayLayout(room.inner, r.base, { inset: spec.trayInset, rise: spec.trayRise, sides: spec.traySides, recess });
       r.tray = tray;
-      r.field = tray ? trayField(tray) : flatField(base);
-      r.peak = tray ? tray.topY : base;
+      r.field = tray ? trayField(tray) : flatField(r.base);
+      r.peak = tray ? tray.topY : r.base;
       break;
     }
     case 'coffered':
-      r.field = flatField(base);
+      r.field = flatField(r.base);
       r.coffers = cofferLayout(room.inner, [], frame, spec.cofferSpacing, spec.beamWidth);
       break;
   }
