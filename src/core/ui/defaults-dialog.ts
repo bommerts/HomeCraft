@@ -62,22 +62,21 @@ export function openDefaultsSections(app: App, ids: string[], labels: Record<str
       app.ui.refreshPanels();
       resolve();
     };
-    const title = list.length === 1 ? defaultsTitle(labelOf(list[0])) : 'Default Settings';
+    const title = list.length === 1 ? defaultsSections.get(list[0])?.dialogTitle ?? defaultsTitle(labelOf(list[0])) : 'Default Settings';
+    const paneled = list.length === 1 && !!defaultsSections.get(list[0])?.panels;
     const dlg = new PaneledDialog({
       title,
       key: list.length === 1 ? `defaults:${list[0]}` : 'defaults:multi',
       className: 'defaults-section-dialog',
-      width: list.length === 1 ? 600 : 680,
-      height: list.length === 1 ? 460 : 540,
+      width: list.length === 1 && !paneled ? 600 : 720,
+      height: list.length === 1 && !paneled ? 460 : 560,
       panels: () =>
         list.flatMap((id) => {
           const s = defaultsSections.get(id);
-          // A paneled section (Door / Window Defaults): its own panels, or one panel per section when several are open.
-          if (s?.panels) {
+          // A section with its own panels (e.g. Dimension Defaults) shows them, as one dialog in Chief.
+          if (s?.panels && list.length === 1) {
             try {
-              const ps = s.panels(app);
-              if (list.length === 1) return ps;
-              return [{ name: labelOf(id), groups: ps.flatMap((p) => p.groups.map((g) => ({ title: g.title && g.title !== p.name ? `${p.name}: ${g.title}` : p.name, fields: g.fields }))) }];
+              return s.panels(app);
             } catch (err) {
               console.error(`Defaults "${id}" failed`, err);
             }
@@ -88,7 +87,7 @@ export function openDefaultsSections(app: App, ids: string[], labels: Record<str
           } catch (err) {
             console.error(`Defaults "${id}" failed`, err);
           }
-          return { name: labelOf(id), groups: [{ fields }] };
+          return [{ name: labelOf(id), groups: [{ fields }] }];
         }),
       onOk: () => finish(true),
       onCancel: () => finish(false),

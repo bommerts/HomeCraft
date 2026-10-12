@@ -2,11 +2,12 @@
 // door and window type, built from the Specification dialog's panels [M
 // p.571: "The Door Defaults dialogs look nearly the same as the Door
 // Specification dialog"]. Double-clicking a Build tool's button opens its
-// type's defaults (Hinged and Sliding Door: Interior and Exterior).
+// type's defaults (Hinged and Sliding Door: Default Settings at Interior and
+// Exterior).
 
 import type { App } from '../../core/app';
 import { registerDefaultsSection, type Field } from '../../core/registry';
-import { openDefaultsSections } from '../../core/ui/defaults-dialog';
+import { openDefaults, openDefaultsSections } from '../../core/ui/defaults-dialog';
 import { TYPES, type DefaultsKey } from './defaults';
 import { defaultsTarget, PANEL_ORDER, specGroups } from './props';
 
@@ -41,7 +42,12 @@ TYPES.forEach((t, i) => {
   });
 });
 
-/** Open the defaults dialog of one or more types. */
+/**
+ * Open a type's defaults dialog; for several (Hinged Door: Interior and
+ * Exterior Door), Default Settings with the first selected, where Chief's
+ * Door Defaults are chosen [M p.571].
+ */
 export function openTypeDefaults(app: App, keys: DefaultsKey[]): void {
-  void openDefaultsSections(app, keys.map(sectionId));
+  if (keys.length > 1) openDefaults(sectionId(keys[0]), app);
+  else if (keys.length === 1) void openDefaultsSections(app, [sectionId(keys[0])]);
 }

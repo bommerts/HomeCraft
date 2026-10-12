@@ -29,7 +29,7 @@ import {
 } from './chief-toolbars';
 import { focusedView, onFocusedViewChange } from './chief-commands';
 import { withHotkey, hotkeyText } from './chief-hotkeys';
-import { openDefaults as openDefaultSettings, openDefaultsSection, openDefaultsSections } from './defaults-dialog';
+import { openDefaults as openDefaultSettings, openDefaultsSection } from './defaults-dialog';
 import { installChiefUi, setToolbar, statusHelp } from './chief-ui';
 import { openContextMenu, type MenuEntry } from './contextmenu';
 import { iconFor } from './icons';
@@ -236,11 +236,14 @@ export function activate(app: App, id: string): void {
 /**
  * Double-click on a parent or child button (toolbar or Child Tool Palette):
  * the child's own defaults when it names them (Chief: Pocket Door opens the
- * Pocket Door Defaults), else the family's defaults.
+ * Pocket Door Defaults; Hinged Door, with Interior and Exterior Door
+ * Defaults, opens Default Settings at them), else the family's defaults.
  */
 export function openFamilyDefaults(app: App, spec: ParentSpec, childId?: string): void {
   const own = childId ? tools.get(childId)?.defaults ?? commands.get(childId)?.defaults : undefined;
-  if (Array.isArray(own) && own.some((id) => defaultsSections.get(id))) return void openDefaultsSections(app, own);
+  const sections = Array.isArray(own) ? own.filter((id) => defaultsSections.get(id)) : [];
+  if (sections.length > 1) return openDefaultSettings(sections[0], app);
+  if (sections.length === 1) return openDefaultsSection(sections[0], app);
   if (typeof own === 'string' && commands.get(own)) return app.runCommand(own);
   if (typeof own === 'string' && defaultsSections.get(own)) return openDefaultsSection(own, app);
   const d = spec.defaults;
