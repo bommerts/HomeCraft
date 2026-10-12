@@ -9,7 +9,7 @@ import type { PlanData } from '../../core/model';
 import type { EstimateLine } from '../../core/registry';
 import { materialName } from './materials';
 import { deckContextOf } from './context';
-import { BEAM_PLIES, FOOTING_DIAMETER, type DeckLayout, type StepsLayout } from './layout';
+import { FOOTING_DIAMETER, type DeckLayout, type StepsLayout } from './layout';
 import { RAILING_LABEL, decksOf, type RailingStyle, type ResolvedDeck } from './model';
 import { isDeckRailing, resolveRail, type Platform } from './rooms';
 
@@ -40,12 +40,13 @@ function framedLines(add: Add, r: ResolvedDeck, layout: DeckLayout, steps: Steps
   }
   add('Hardware', `Joist hanger, ${r.joistSize}`, `joist-hanger-${r.joistSize}`, layout.joists.length * 2, 'ea', 1.6);
   const beam = layout.beams.reduce((s, q) => s + dist(q.a, q.b), 0);
-  if (beam) add(cat, `Beam, ${BEAM_PLIES}-ply 2x10 treated`, 'beam-pt-2-2x10', lf(beam), 'lf', 6.5);
+  if (beam) add(cat, `Beam, ${r.beamPlies}-ply ${r.beamSize} treated`, `beam-pt-${r.beamPlies}-${r.beamSize}`, lf(beam), 'lf', 3.25 * r.beamPlies * (r.beamDepth / 9.25));
   if (layout.posts.length) {
     const h = layout.beamBottom - layout.postBottom;
     const ft = stockFeet(h + 12);
-    add(cat, `Post, 6x6 treated, ${ft}'`, `post-pt-6x6-${ft}`, layout.posts.length, 'ea', ft * 4.5);
-    add('Hardware', 'Post base, 6x6', 'post-base-6x6', layout.posts.length, 'ea', 22);
+    const ps = r.postSize;
+    add(cat, `Post, ${ps} treated, ${ft}'`, `post-pt-${ps}-${ft}`, layout.posts.length, 'ea', ft * (ps === '4x4' ? 2.2 : 4.5));
+    add('Hardware', `Post base, ${ps}`, `post-base-${ps}`, layout.posts.length, 'ea', ps === '4x4' ? 14 : 22);
   }
   if (layout.footings.length) {
     const vol = Math.PI * (FOOTING_DIAMETER / 2) ** 2 * 42;

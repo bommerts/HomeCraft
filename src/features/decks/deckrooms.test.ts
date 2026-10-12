@@ -11,7 +11,7 @@ import { generateRoofPlanes } from '../roofs/generate';
 import { classifyRooms } from '../foundations/generate';
 import { deckEstimate } from './estimate';
 import { DECK_RAILING } from './model';
-import { addDeckRoom, houseOffsets, stepsEdge } from './roomtool';
+import { addDeckRoom, houseCenter, houseOffsets, stepsEdge } from './roomtool';
 import { offsetOutline, platformsOn, railContext, railPosts, resolveRail, typeDeckRooms } from './rooms';
 import type { App } from '../../core/app';
 
@@ -73,6 +73,15 @@ describe('deck outlines', () => {
     const b = ccw[(i + 1) % 4];
     expect(a.y).toBe(288);
     expect(b.y).toBe(288);
+  });
+
+  it('turns the steps of a free-standing deck away from the house', () => {
+    // 100" below the house (bounds 0..240 x 0..192), its long edges equal: the far one gets the steps.
+    const ccw = rect(24, 292, 216, 388);
+    const none = ccw.map(() => false);
+    const i = stepsEdge(ccw, none, 48, houseCenter(house().walls))!;
+    expect(ccw[i].y).toBe(388);
+    expect(ccw[(i + 1) % 4].y).toBe(388);
   });
 });
 

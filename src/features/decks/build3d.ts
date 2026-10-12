@@ -9,7 +9,7 @@ import { add, dist, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '..
 import type { Build3DContext, MeshMeta } from '../../core/registry';
 import { MeshBatch } from '../foundations/mesh';
 import { deckContext } from './context';
-import { BEAM_PLIES, BEAM_PLY, FOOTING_DIAMETER, POST_SIZE, RAIL_INSET, RAIL_POST, spaced, type DeckLayout, type Seg, type StepsLayout } from './layout';
+import { BEAM_PLY, FOOTING_DIAMETER, RAIL_INSET, RAIL_POST, spaced, type DeckLayout, type Seg, type StepsLayout } from './layout';
 import { BOARD_THICKNESS, RUN, type Deck, type RailingStyle, type ResolvedDeck } from './model';
 import type { Platform } from './rooms';
 
@@ -88,7 +88,7 @@ export function buildFramedPlatform(ctx: Build3DContext, add3: Add3, r: Resolved
   const top = lay.top;
   // Decking (and the step treads, in the same boards).
   const boards = new MeshBatch();
-  for (const q of lay.boards) boards.prism(q, top - BOARD_THICKNESS, top);
+  for (const q of [...lay.borders, ...lay.boards]) boards.prism(q, top - BOARD_THICKNESS, top);
   for (const st of steps) for (const t of st.treads) boards.prism(t.poly, t.top - BOARD_THICKNESS, t.top);
   add3(boards, deckingSlot, r.material);
 
@@ -99,8 +99,15 @@ export function buildFramedPlatform(ctx: Build3DContext, add3: Add3, r: Resolved
     const inner = shift(s, 0.75);
     framing.bar(inner.a, inner.b, 1.5, lay.joistBottom, lay.joistTop);
   }
-  for (const b of lay.beams) framing.bar(b.a, b.b, BEAM_PLY * BEAM_PLIES, lay.beamBottom, lay.beamTop);
-  for (const p of lay.posts) framing.post(p, POST_SIZE, lay.postBottom, lay.beamBottom, lay.u);
+  // Built-up beams: one board per ply, a hairline apart.
+  const plies = Math.max(1, Math.round(lay.beamWidth / BEAM_PLY));
+  for (const b of lay.beams) {
+    for (let k = 0; k < plies; k++) {
+      const ply = shift(b, (k - (plies - 1) / 2) * BEAM_PLY);
+      framing.bar(ply.a, ply.b, BEAM_PLY - 0.03, lay.beamBottom, lay.beamTop);
+    }
+  }
+  for (const p of lay.posts) framing.post(p, lay.postSize, lay.postBottom, lay.beamBottom, lay.u);
   for (const st of steps) buildStringers(framing, st, top, lay.grade);
   add3(framing, 'framing', 'lumber-treated');
 

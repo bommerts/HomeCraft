@@ -153,6 +153,76 @@ describe('deck layout', () => {
   });
 });
 
+describe('planking and support options (Room Specification > Deck, Deck Support)', () => {
+  const free = (extra: Partial<Deck> = {}, attached = [false, false, false, false], grade = -60) =>
+    deckLayout({
+      outline: rect(0, 0, 240, 144),
+      attached,
+      levelElevation: 0,
+      grade,
+      deck: resolve({ id: 'f', levelId: 'L1', kind: 'deck', pts: rect(0, 0, 240, 144), ...extra }, 0, grade),
+      boardAngle: 0,
+    });
+
+  it('frames the field with border planks, mitred at the corners', () => {
+    const plain = free();
+    expect(plain.borders).toHaveLength(0);
+    const one = free({ borderPlanks: 1 });
+    // One plank per edge.
+    expect(one.borders).toHaveLength(4);
+    // The field shrinks by one plank and gap (5 3/4") on every side.
+    const ys = one.boards.flatMap((q) => q.map((p) => p.y));
+    expect(Math.min(...ys)).toBeCloseTo(5.75, 6);
+    const xs = one.boards.flatMap((q) => q.map((p) => p.x));
+    expect(Math.min(...xs)).toBeCloseTo(5.75, 6);
+    expect(Math.max(...xs)).toBeCloseTo(240 - 5.75, 6);
+    // Mitred: the top border runs corner to corner on the outside and is shorter inside by a plank width at each end.
+    const top = one.borders.find((q) => Math.abs(q[0].y) < 1e-6 && Math.abs(q[1].y) < 1e-6)!;
+    expect(dist(top[0], top[1])).toBeCloseTo(240, 6);
+    expect(dist(top[3], top[2])).toBeCloseTo(240 - 2 * 5.5, 6);
+    expect(one.boardLength).toBeGreaterThan(plain.boardLength - 300);
+    expect(free({ borderPlanks: 2 }).borders).toHaveLength(8);
+  });
+
+  it('leaves the border off the house wall unless asked', () => {
+    const against = [true, false, false, false];
+    expect(free({ borderPlanks: 1 }, against).borders).toHaveLength(3);
+    expect(free({ borderPlanks: 1, noBorderAgainstWalls: false }, against).borders).toHaveLength(4);
+  });
+
+  it('butt-joints planks longer than the maximum over the joists, staggered', () => {
+    const lay = free({ maxPlankLength: 96 });
+    expect(lay.joints.length).toBeGreaterThan(0);
+    const pieces = lay.boards.map((q) => Math.max(dist(q[0], q[1]), dist(q[3], q[2])));
+    expect(Math.max(...pieces)).toBeLessThanOrEqual(96 + 1e-6);
+    // Joints sit on joist lines (16" o.c. from the framing edge at x = 1.5).
+    for (const j of lay.joints) expect(((j.a.x - 1.5) / 16) % 1).toBeCloseTo(0, 6);
+    // Neighbouring rows don't share a joint position.
+    const rows = new Map<number, number[]>();
+    for (const j of lay.joints) rows.set(Math.round(j.a.y * 100), [...(rows.get(Math.round(j.a.y * 100)) ?? []), j.a.x]);
+    const keys = [...rows.keys()].sort((a, b) => a - b);
+    expect(keys.length).toBeGreaterThan(2);
+    expect(rows.get(keys[0])![0]).not.toBeCloseTo(rows.get(keys[1])![0], 3);
+    // Same total length as uncut planks (less the 1/8" joint gaps).
+    expect(lay.boardLength).toBeCloseTo(free().boardLength, 0);
+  });
+
+  it('sizes beams and posts and places beams with or under the joists', () => {
+    const under = free({ beamSize: '2x12', beamPlies: 3, postSize: '4x4' });
+    expect(under.beamWidth).toBe(4.5);
+    expect(under.postSize).toBe(3.5);
+    expect(under.beamTop).toBe(under.joistBottom);
+    expect(under.beamTop - under.beamBottom).toBe(11.25);
+    const level = free({ beamPosition: 'with' });
+    expect(level.beamTop).toBe(level.joistTop);
+    // Offset from the deck edge: the outer beams move in.
+    const near = free({ beamEdgeOffset: 0 });
+    const far = free({ beamEdgeOffset: 24 });
+    const minY = (l: typeof near): number => Math.min(...l.beams.map((b) => b.a.y));
+    expect(minY(far) - minY(near)).toBeCloseTo(24, 6);
+  });
+});
+
 describe('decks in the plan', () => {
   it('survives save/load and drops decks whose floor is deleted', () => {
     const store = load(houseWithDeck());

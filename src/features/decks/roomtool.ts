@@ -69,12 +69,16 @@ export function houseOffsets(pts: Vec2[], walls: Wall[]): number[] {
   });
 }
 
-/** The open edge best for steps: facing away from the house, else the longest; null if none is long enough. */
-export function stepsEdge(pts: Vec2[], attached: boolean[], width: number): number | null {
+/**
+ * The open edge best for steps: facing away from the house (the edges
+ * against it, else `houseCenter` for a free-standing deck), else the
+ * longest; null if none is long enough.
+ */
+export function stepsEdge(pts: Vec2[], attached: boolean[], width: number, houseCenter: Vec2 | null = null): number | null {
   const n = pts.length;
   const mids = pts.map((p, i) => scale(add(p, pts[(i + 1) % n]), 0.5));
   const house = mids.filter((_, i) => attached[i]);
-  const center = house.length ? scale(house.reduce((s, m) => add(s, m), { x: 0, y: 0 }), 1 / house.length) : null;
+  const center = house.length ? scale(house.reduce((s, m) => add(s, m), { x: 0, y: 0 }), 1 / house.length) : houseCenter;
   let best: number | null = null;
   let bestScore = -Infinity;
   for (let i = 0; i < n; i++) {
@@ -93,6 +97,15 @@ export function stepsEdge(pts: Vec2[], attached: boolean[], width: number): numb
     }
   }
   return best;
+}
+
+/** The middle of the house on a level (the centre of its walls' bounds), or null without walls. */
+export function houseCenter(walls: Wall[]): Vec2 | null {
+  const pts = walls.filter(houseWall).flatMap((w) => [w.a, w.b]);
+  if (!pts.length) return null;
+  const xs = pts.map((p) => p.x);
+  const ys = pts.map((p) => p.y);
+  return { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 };
 }
 
 /**
@@ -120,7 +133,7 @@ export function addDeckRoom(d: PlanData, levelId: string, kind: PlatformKind, ra
   let stepsAt = -1;
   if (o.steps !== false && above > 4) {
     const width = kind === 'porch' ? 60 : 48;
-    const i = stepsEdge(poly, attached, width);
+    const i = stepsEdge(poly, attached, width, houseCenter(walls));
     if (i !== null) {
       const a = poly[i];
       const b = poly[(i + 1) % poly.length];

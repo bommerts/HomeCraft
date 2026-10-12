@@ -55,7 +55,21 @@ export interface Deck {
   steps?: DeckSteps | null;
   /** Patio slab / paver bed thickness. */
   thickness?: number;
+  /** Planking and support details shared with Deck rooms (see DeckRoomSettings). */
+  borderPlanks?: number;
+  noBorderAgainstWalls?: boolean;
+  maxPlankLength?: number | null;
+  beamSize?: JoistSize;
+  beamPlies?: number;
+  beamPosition?: BeamPosition;
+  beamEdgeOffset?: number;
+  postSize?: PostSize;
 }
+
+/** Chief's beam Position: tops level with the joists' tops, or the joists sitting on them. */
+export type BeamPosition = 'under' | 'with';
+export type PostSize = '4x4' | '6x6';
+export const POST_WIDTH: Record<PostSize, number> = { '4x4': 3.5, '6x6': 5.5 };
 
 /**
  * What one Deck Railing wall segment is (Chief draws decks with Deck Railing
@@ -92,6 +106,20 @@ export interface DeckRoomSettings {
   postSpacing?: number;
   footings?: boolean;
   skirt?: boolean;
+  /** Chief's Number of Border Planks: planks following the deck's edges (a picture frame). */
+  borderPlanks?: number;
+  /** No border planks along the walls of the house (absent = true). */
+  noBorderAgainstWalls?: boolean;
+  /** Chief's Max Plank Length: longer runs are butt-jointed over the joists, staggered (absent = full length). */
+  maxPlankLength?: number | null;
+  /** Beam board size and ply count (absent: 2-ply 2x10). */
+  beamSize?: JoistSize;
+  beamPlies?: number;
+  /** Beams under the joists (default) or with them (tops level). */
+  beamPosition?: BeamPosition;
+  /** Chief's Offset from Deck Edge: beam centre to the deck edge parallel to it (absent: 12"). */
+  beamEdgeOffset?: number;
+  postSize?: PostSize;
 }
 
 declare module '../../core/model' {
@@ -164,7 +192,23 @@ export interface ResolvedDeck {
   railingMaterial: string;
   steps: DeckSteps | null;
   thickness: number;
+  borderPlanks: number;
+  noBorderAgainstWalls: boolean;
+  /** Longest plank before a butt joint, or null for full-length planks. */
+  maxPlankLength: number | null;
+  beamSize: JoistSize;
+  beamDepth: number;
+  beamPlies: number;
+  /** Total beam width (plies x 1 1/2"). */
+  beamWidth: number;
+  beamPosition: BeamPosition;
+  beamEdgeOffset: number;
+  postSize: PostSize;
+  postWidth: number;
 }
+
+/** One ply of a built-up beam (a 2x board). */
+export const PLY_WIDTH = 1.5;
 
 export function defaultMaterial(kind: DeckKind): string {
   return kind === 'patio' ? 'concrete-broom' : kind === 'porch' ? 'decking-composite-gray' : 'decking-composite-brown';
@@ -176,7 +220,22 @@ export function resolve(deck: Deck, levelElevation: number, grade: number): Reso
   const autoRel = kind === 'patio' ? grade - levelElevation : kind === 'porch' ? -1 : -7.5;
   const joistSize = deck.joistSize && JOIST_DEPTH[deck.joistSize] ? deck.joistSize : '2x8';
   const railingStyle = deck.railingStyle && RAILING_LABEL[deck.railingStyle] ? deck.railingStyle : 'balusters';
+  const beamSize = deck.beamSize && JOIST_DEPTH[deck.beamSize] ? deck.beamSize : '2x10';
+  const beamPlies = Math.round(Math.min(4, Math.max(1, Number(deck.beamPlies ?? 2) || 2)));
+  const postSize: PostSize = deck.postSize === '4x4' ? '4x4' : '6x6';
+  const maxLen = Number(deck.maxPlankLength);
   return {
+    borderPlanks: Math.round(Math.min(4, Math.max(0, Number(deck.borderPlanks ?? 0) || 0))),
+    noBorderAgainstWalls: deck.noBorderAgainstWalls ?? true,
+    maxPlankLength: deck.maxPlankLength != null && Number.isFinite(maxLen) && maxLen > 0 ? Math.max(24, maxLen) : null,
+    beamSize,
+    beamDepth: JOIST_DEPTH[beamSize],
+    beamPlies,
+    beamWidth: beamPlies * PLY_WIDTH,
+    beamPosition: deck.beamPosition === 'with' ? 'with' : 'under',
+    beamEdgeOffset: Math.max(0, Math.min(48, Number(deck.beamEdgeOffset ?? 12) || 0)),
+    postSize,
+    postWidth: POST_WIDTH[postSize],
     kind,
     rel: typeof deck.height === 'number' && Number.isFinite(deck.height) ? deck.height : autoRel,
     heightAuto: typeof deck.height !== 'number',

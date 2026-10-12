@@ -9,7 +9,7 @@ import type { Level } from '../../core/model';
 import type { DrawOptions } from '../../core/registry';
 import { formatArea } from '../../core/units';
 import { deckContext } from './context';
-import { FOOTING_DIAMETER, POST_SIZE, RAIL_POST } from './layout';
+import { FOOTING_DIAMETER, RAIL_POST, type DeckLayout } from './layout';
 import { KIND_LABEL, deckArea, decksOf, type Deck } from './model';
 import { platformsOn, type Platform } from './rooms';
 
@@ -71,6 +71,16 @@ export function drawDecks(app: App, d: DrawingBuilder, level: Level, opts: DrawO
   }
 }
 
+/** Plank lines: a line at each joint between field planks, the butt joints, and the border planks. */
+function drawPlanks(d: DrawingBuilder, lay: DeckLayout): void {
+  const tmin = Math.min(...lay.outline.map((q) => dot(q, lay.v)));
+  // With a border the field's first row needs its line too (it meets the border).
+  const edge = lay.borders.length ? -Infinity : tmin + 0.05;
+  for (const q of lay.boards) if (dot(q[0], lay.v) > edge) d.line(q[0], q[1], BOARD);
+  for (const j of lay.joints) d.line(j.a, j.b, BOARD);
+  for (const q of lay.borders) d.polygon(q, { stroke: BOARD });
+}
+
 /**
  * A Deck or Porch room's platform: plank joints and the posts and footings
  * below (dashed), or a light hatch for a concrete porch. Not selectable on
@@ -86,9 +96,8 @@ function drawPlatform(d: DrawingBuilder, p: Platform): void {
       return;
     }
     d.polygon(outline, { fill: FILL[p.kind] });
-    const tmin = Math.min(...outline.map((q) => dot(q, lay.v)));
-    for (const q of lay.boards) if (dot(q[0], lay.v) > tmin + 0.05) d.line(q[0], q[1], BOARD);
-    for (const q of lay.posts) d.polygon(square(q, POST_SIZE, lay.u), { stroke: POST });
+    drawPlanks(d, lay);
+    for (const q of lay.posts) d.polygon(square(q, lay.postSize, lay.u), { stroke: POST });
     for (const q of lay.footings) if (!lay.posts.some((o) => o.x === q.x && o.y === q.y)) d.circle(q, FOOTING_DIAMETER / 2, { stroke: POST });
     // The deck's edge where it runs past the railings and along the house.
     for (const e of p.edges) if (!e.wall || e.attached) d.line(e.a, e.b, OUTLINE);
@@ -105,10 +114,8 @@ function drawDeck(app: App, d: DrawingBuilder, deck: Deck): void {
     if (r.kind === 'patio') {
       for (const h of patioHatches(r.material)) d.polygon(outline, { hatch: h });
     } else {
-      // A line at each joint between boards.
-      const tmin = Math.min(...outline.map((p) => dot(p, lay.v)));
-      for (const q of lay.boards) if (dot(q[0], lay.v) > tmin + 0.05) d.line(q[0], q[1], BOARD);
-      for (const p of lay.posts) d.polygon(square(p, POST_SIZE, lay.u), { stroke: POST });
+      drawPlanks(d, lay);
+      for (const p of lay.posts) d.polygon(square(p, lay.postSize, lay.u), { stroke: POST });
       // Footings without posts (a low deck's beams sit right on them).
       for (const p of lay.footings) if (!lay.posts.some((q) => q.x === p.x && q.y === p.y)) d.circle(p, FOOTING_DIAMETER / 2, { stroke: POST });
     }

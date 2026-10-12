@@ -116,7 +116,28 @@ export function convertDeckToRoom(app: App, id: string): string | null {
   const deck = app.store.data.decks?.find((x) => x.id === id);
   if (!deck || deck.kind === 'patio') return null;
   const settings: DeckRoomSettings = {};
-  for (const k of ['boardWidth', 'boardGap', 'boardAngle', 'overhang', 'joistSize', 'joistSpacing', 'beams', 'beamSpacing', 'posts', 'postSpacing', 'footings', 'skirt'] as const) {
+  for (const k of [
+    'boardWidth',
+    'boardGap',
+    'boardAngle',
+    'overhang',
+    'joistSize',
+    'joistSpacing',
+    'beams',
+    'beamSpacing',
+    'posts',
+    'postSpacing',
+    'footings',
+    'skirt',
+    'borderPlanks',
+    'noBorderAgainstWalls',
+    'maxPlankLength',
+    'beamSize',
+    'beamPlies',
+    'beamPosition',
+    'beamEdgeOffset',
+    'postSize',
+  ] as const) {
     if (deck[k] !== undefined) (settings as Record<string, unknown>)[k] = deck[k];
   }
   const kind = deck.kind;
