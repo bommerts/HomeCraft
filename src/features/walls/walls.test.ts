@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { dist, type Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, newId, PlanStore, type PlanData, type Wall } from '../../core/model';
+import { addWall, addWallPieces, deleteWall, emptyPlan, newId, PlanStore, type PlanData, type Wall } from '../../core/model';
 import { DrawingBuilder } from '../../core/drawing';
 import { drawers, entityTypes, tools, wallKinds } from '../../core/registry';
 import './index';
@@ -13,6 +13,7 @@ import { coordInputFor, coordTarget, polarPoint, screenAngle } from './coords';
 import { arcPoints, arcThrough, arcWithRadius, curveChain, normalizeCurves, setCurve, wholeCurves } from './curved';
 import { isRaked, pastedCurveId, resizedEnds, rotatedEnds, wallAngle } from './data';
 import { SLAB_FOOTING, slabFootingDefaults, slabFootingEstimate } from './footing';
+import { addRegion, faceRange, quadsArea, rectSpan, regionQuads, regionSurface } from './regions';
 import { fixWallConnections, polygonCorners } from './tools';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -311,6 +312,83 @@ describe('Slab Footing', () => {
     expect(concrete.unit).toBe('cy');
     expect(lines.find((l) => l.code === 'rebar-4')!.qty).toBe(44);
     expect(slabFootingEstimate([{ a: P(0, 0), b: P(10, 0), thickness: 6, height: 96 }])).toEqual([]);
+  });
+});
+
+describe('Wall Material Regions', () => {
+  /** A 20' wall with a 3' x 4' window at its middle (sill 36"). */
+  function windowWall(): { store: PlanStore; w: Wall } {
+    const d = boxPlan();
+    const w = d.walls.find((x) => x.a.y === 0 && x.b.y === 0)!;
+    d.openings.push({ id: 'o1', wallId: w.id, kind: 'window', offset: 120, width: 36, height: 48, sill: 36 });
+    const store = storeOf(d);
+    return { store, w: store.data.walls.find((x) => x.id === w.id)! };
+  }
+
+  it('covers the whole face, cut around the window, with a single click', () => {
+    const { store, w } = windowWall();
+    const r = { id: 'r', wallId: w.id, side: 'left' as const, s0: 0, s1: 0, y0: 0, y1: 0, full: true };
+    const outline = store.outlines('L1').get(w.id);
+    const [f0, f1] = faceRange(w, outline, 'left');
+    // The inside face between two corners: 240" less half a 6" wall at each end.
+    expect(f1 - f0).toBeCloseTo(234, 6);
+    const quads = regionQuads(w, r, outline, store.data.openings, null);
+    // Face area minus the window.
+    expect(quadsArea(quads)).toBeCloseTo((f1 - f0) * 96 - 36 * 48, 3);
+    // Below and above the window, nothing in it.
+    const inWindow = quads.filter((q) => q.sa >= 102 - 1e-6 && q.sb <= 138 + 1e-6);
+    expect(inWindow.map((q) => [q.bottom, q.topA])).toEqual([
+      [0, 36],
+      [84, 96],
+    ]);
+  });
+
+  it('keeps a drawn rectangle within the face and under a sloped top', () => {
+    const { store, w } = windowWall();
+    const outline = store.outlines('L1').get(w.id);
+    const r = { id: 'r', wallId: w.id, side: 'left' as const, s0: 20, s1: 60, y0: 10, y1: 200 };
+    // A raked top from 96" to 120" over the wall's 240".
+    const quads = regionQuads(w, r, outline, [], [
+      { s: 0, y: 96 },
+      { s: 240, y: 120 },
+    ]);
+    expect(quads.length).toBe(1);
+    expect(quads[0].sa).toBe(20);
+    expect(quads[0].sb).toBe(60);
+    expect(quads[0].topA).toBeCloseTo(98, 6);
+    expect(quads[0].topB).toBeCloseTo(102, 6);
+  });
+
+  it('spreads a rectangle over the collinear walls it crosses', () => {
+    const d = boxPlan();
+    // An interior wall tees into the top wall at x = 120, splitting it.
+    addWallPieces(d, 'L1', P(120, 0), P(120, 240), 4.5, 96, {});
+    const store = storeOf(d);
+    const top = store.data.walls.filter((w) => w.a.y === 0 && w.b.y === 0);
+    expect(top.length).toBe(2);
+    const first = top.find((w) => Math.min(w.a.x, w.b.x) === 0)!;
+    const span = rectSpan(store.data, first, 'left', P(60, 0), P(180, 0));
+    expect(span.length).toBe(2);
+    expect(span.reduce((s, p) => s + (p.s1 - p.s0), 0)).toBeCloseTo(120, 6);
+    // Both pieces' regions are on the same (inside or outside) face.
+    const sides = span.map((p) => {
+      const L = dist(p.wall.a, p.wall.b);
+      const n = { x: -(p.wall.b.y - p.wall.a.y) / L, y: (p.wall.b.x - p.wall.a.x) / L };
+      return Math.sign((p.side === 'left' ? 1 : -1) * n.y);
+    });
+    expect(sides[0]).toBe(sides[1]);
+  });
+
+  it('goes with its wall', () => {
+    const { store, w } = windowWall();
+    store.commit((d) => {
+      addRegion(d, { wallId: w.id, side: 'left', s0: 0, s1: 240, y0: 0, y1: 96, full: true });
+    });
+    const id = store.data.wallRegions![0].id;
+    store.commit((d) => (d.materials[regionSurface(id)] = 'tile-white-12'));
+    store.commit((d) => deleteWall(d, w.id));
+    expect(store.data.wallRegions ?? []).toEqual([]);
+    expect(store.data.materials[regionSurface(id)]).toBeUndefined();
   });
 });
 

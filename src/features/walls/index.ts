@@ -5,7 +5,9 @@
 //   - Foundation, Pony, Glass, Half-Wall tools, Polygon Shaped Room and
 //     Fix Wall Connections (tools.ts), Curved walls (curved.ts)
 // The Wall Specification's General and Structure panels are in general.ts,
-// Chief's Enter Coordinates dialog (Tab while drawing) in coords.ts.
+// Chief's Enter Coordinates dialog (Tab while drawing) in coords.ts, Slab
+// Footings in footing.ts, Wall Hatching in hatching.ts and Wall Material
+// Regions in regions.ts.
 
 import type * as THREE from 'three';
 import type { App } from '../../core/app';
@@ -616,3 +618,4 @@ import './footing';
 import './general';
 import './tools';
 import './hatching';
+import './regions';

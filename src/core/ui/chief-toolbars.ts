@@ -98,6 +98,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
       'polygon-room',
       'room-rect',
       'wall-hatching',
+      'wall-material-region',
       'walls.fixConnections',
       'cad.toWalls',
       'wallTypes.edit',

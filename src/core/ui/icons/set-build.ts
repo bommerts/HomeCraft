@@ -222,6 +222,7 @@ export const BUILD_ICONS: Record<string, string> = {
   'polygon-room': polyRoom(),
   'walls.polygonRoom': polyRoom(),
   'wall-hatching': wallPlan(7, 6, C.paper, C.soft),
+  'wall-material-region': r(2, 2.5, 16, 15, C.greyL, C.line, 1) + r(4, 9, 12, 7, C.brick, C.line, 0.8) + p('M4 11.5h12M4 14h12M8 9v2.5M12 11.5v2.5M8 14v2', 'none', C.paper, 0.6),
   'walls.fixConnections': p('M2 14h8V4', 'none', C.line, 3) + c(10, 14, 2.6, C.green, C.paper, 0.8),
   'build.rebuild': wallPlan(4, 6) + gear(15.5, 15.5, 0.7),
   'wallTypes.edit': wallTypes(),
