@@ -96,13 +96,14 @@ registerDrawer({
       const rooms = app.store.rooms(level.id);
       for (const s of stairsOn(data, below.id)) {
         if (s.displayAbove === false || s.down || s.type === 'landing' || s.type === 'ramp') continue;
+        const always = s.displayAbove === 'always';
         const info = stairInfo(data, s);
-        if (!info.h.reachesAbove) continue;
-        // Only where the floor above is (not for a stair up to nowhere outside the house).
+        if (!info.h.reachesAbove && !always) continue;
+        // Automatic: only where the floor above is (not for a stair up to nowhere outside the house).
         const lastPiece = footprint(info.L).pop() ?? [];
         const inside = lastPiece.map((p) => toPlan(info.f, p));
         const c = inside.reduce((m, p) => ({ x: m.x + p.x / inside.length, y: m.y + p.y / inside.length }), { x: 0, y: 0 });
-        if (!rooms.some((r) => pointInPolygon(c, r.center))) continue;
+        if (!always && !rooms.some((r) => pointInPolygon(c, r.center))) continue;
         d.with({ layer: 'stairs', ref: null }, () => drawStairSymbol(d, app, info, 'above'));
       }
     }

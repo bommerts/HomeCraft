@@ -655,12 +655,13 @@ export function stairSections(app: App, s: Stair): PropSection[] {
       {
         kind: 'select',
         label: 'Display on Floor Above',
-        value: s.displayAbove === false ? 'never' : 'auto',
+        value: s.displayAbove === false ? 'never' : s.displayAbove === 'always' ? 'always' : 'auto',
         options: [
           { value: 'auto', label: 'Automatic' },
+          { value: 'always', label: 'Always' },
           { value: 'never', label: 'Never' },
         ],
-        set: (v) => commit((x) => (v === 'never' ? (x.displayAbove = false) : delete x.displayAbove)),
+        set: (v) => commit((x) => (v === 'never' ? (x.displayAbove = false) : v === 'always' ? (x.displayAbove = 'always') : delete x.displayAbove)),
       },
       { kind: 'checkbox', label: 'Has Breakline', value: s.breakline !== false, set: (on) => commit((x) => (on ? delete x.breakline : (x.breakline = false))) },
     ];

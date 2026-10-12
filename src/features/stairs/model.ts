@@ -79,8 +79,8 @@ export interface Stair {
   /** Rails panel: handrail width and height (depth). */
   handrailWidth?: number;
   handrailHeight?: number;
-  /** Show the upper part of the stair, with DN, on the floor above. Default true. */
-  displayAbove?: boolean;
+  /** Display on Floor Above: absent/true = Automatic (where the floor above has a room), 'always', false = never. */
+  displayAbove?: boolean | 'always';
   /** Cut a stairwell in the floor above (with guard railings). Default true. */
   autoStairwell?: boolean;
   /** Draw a break line about 4' above the floor. Default true. */
@@ -355,6 +355,7 @@ export function sanitizeStair(raw: unknown, levelIds: Set<string>, fallbackLevel
   if (out.railStyle && !(out.railStyle in RAIL_STYLE_LABELS)) delete out.railStyle;
   if (out.stringers && out.stringers !== 'closed' && out.stringers !== 'open' && out.stringers !== 'center') delete out.stringers;
   if (out.treadLock !== undefined && out.treadLock !== 'depth' && out.treadLock !== 'count') delete out.treadLock;
+  if (out.displayAbove !== undefined && typeof out.displayAbove !== 'boolean' && out.displayAbove !== 'always') delete out.displayAbove;
   if (out.railEdges !== undefined) {
     const edges: Record<string, RailEdgeMode> = {};
     if (out.railEdges && typeof out.railEdges === 'object') {

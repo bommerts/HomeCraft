@@ -304,7 +304,15 @@ export async function newShapedDialog(app: App, kind: 'l' | 'u'): Promise<boolea
     );
   }
   fields.push(
-    { kind: 'info', label: '', value: 'The direction applies when the stairs are not placed against a wall. Moving the pointer into a room corner puts the landing there.' },
+    {
+      kind: 'custom',
+      render(el) {
+        const div = document.createElement('div');
+        div.className = 'stair-note muted';
+        div.textContent = 'The direction applies when the stairs are not placed against a wall. Moving the pointer into a room corner puts the landing there.';
+        el.append(div);
+      },
+    },
     { kind: 'checkbox', label: 'Only Show This Dialog on Double Click', value: cur.onlyOnDoubleClick, set: (v) => (cur.onlyOnDoubleClick = v) },
   );
   const res = await app.ui.dialog({
