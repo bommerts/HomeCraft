@@ -81,3 +81,35 @@ describe('schedule tables', () => {
     expect(t.totals).toEqual(['3', '', '290 sq ft']);
   });
 });
+
+describe('rows from the plan', () => {
+  it('lists the plan Notes by number, and a room\'s base and crown profiles', async () => {
+    const { PlanStore, samplePlan } = await import('../../core/model');
+    await import('../walls/index');
+    await import('../rooms/index');
+    const { noteRows, roomFinishes } = await import('./rows');
+    const store = new PlanStore();
+    store.load(samplePlan());
+    const app = { store } as unknown as import('../../core/app').App;
+    const level = store.data.levels[0];
+    const room = store.rooms(level.id).find((r) => r.inner.length >= 3)!;
+    const at = room.inner.reduce((s, p) => ({ x: s.x + p.x / room.inner.length, y: s.y + p.y / room.inner.length }), { x: 0, y: 0 });
+    const data = store.data as unknown as { annotations?: unknown[] };
+    data.annotations = [
+      { kind: 'note', id: 'n1', levelId: level.id, at, tip: at, text: 'Second', num: 2, size: 8 },
+      { kind: 'note', id: 'n2', levelId: level.id, at, tip: at, text: 'First\nline', size: 8 },
+      { kind: 'callout', id: 'c1', levelId: level.id, at, text: 'Not a note' },
+    ];
+    expect(noteRows(app).map((r) => [r.no, r.note])).toEqual([
+      ['1', 'First line'],
+      ['2', 'Second'],
+    ]);
+    // Without Notes, callouts with text are listed.
+    data.annotations = [{ kind: 'callout', id: 'c1', levelId: level.id, at, text: 'Callout' }];
+    expect(noteRows(app).map((r) => r.note)).toEqual(['Callout']);
+    const f = roomFinishes(app, room);
+    // The living room's type gets the floor default moldings.
+    expect(f.base).toMatch(/Colonial/);
+    expect(f.crown).toMatch(/Crown/);
+  });
+});

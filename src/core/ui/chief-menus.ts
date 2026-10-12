@@ -611,7 +611,7 @@ const TOOLS: MenuSpec[] = [
     I('&Plumbing Fixture Schedule', 'plumbing.schedule'),
     I('&HVAC Schedule', 'hvac.schedule'),
     I('&Molding Report', 'moldings.report'),
-    I('&Note Schedule', T('note-schedule')),
+    I('Place N&ote Schedule', T('note-schedule')),
     S,
     I('Send Schedule to &Layout…', 'layout.addSchedule'),
     X('Manage Custom Schedule Categories'),

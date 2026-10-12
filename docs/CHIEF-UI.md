@@ -503,7 +503,7 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Callout | → `callout` |
 | Marker | → `marker` (Point Marker, Test Boring, Level Line; Label (OURS) → `label`) |
 | Text Line with Arrow | → `arrow` (the same tool also appears under Lines) |
-| Note · Leader Line · Note Type Management · Text Macro Management | → `note`, `leader-line`, `annotate.noteTypes`, `annotate.textMacros` (Tools > Schedules > Note Schedule → `note-schedule`) |
+| Note · Leader Line · Note Type Management · Text Macro Management | → `note`, `leader-line`, `annotate.noteTypes`, `annotate.textMacros` (Tools > Schedules > Place Note Schedule → `note-schedule`, the table placed in the plan; Tools > Schedules > Note Schedule → `schedules.note` lists the same Notes in the Schedules dialog) |
 | ——— North Pointer | → `north-arrow` |
 | Sun Angle | MISSING (cheap: a placeable sun symbol whose Open Object runs `rendering.sun.settings`) |
 | Plan Footprint | MISSING (cheap: polyline around the exterior walls) |

@@ -8,8 +8,12 @@ import { add, dist, labelPoint, pointInPolygon, scale, type Vec2 } from '../../c
 import type { Room, Wall } from '../../core/model';
 import { catalog, materialDefs, roomKind, roomTypes, wallKinds, type ScheduleColumn } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import { effectiveMoldings, moldingDefaults } from '../moldings/settings';
+import { noteNumbers } from '../annotations/data';
+import { expandMacros } from '../annotations/macros';
+import type { Annotation } from '../annotations/types';
+import { roomMoldingList } from '../moldings/plan';
 import { profileById } from '../moldings/profiles';
+import type { MoldingType } from '../moldings/settings';
 import { roomCeilingHeight, roomName } from '../rooms/index';
 import { wallHooks } from '../walls/index';
 import { wallFrame } from '../walls/pieces';
@@ -74,9 +78,11 @@ export function roomFinishes(app: App, r: Room): { floor: string; walls: string;
   let base = none;
   let crown = none;
   try {
-    const m = effectiveMoldings(r.tag, kind, moldingDefaults(app.store.data.settings));
-    if (m.base) base = `${profileById(m.base.profile)?.label ?? m.base.profile}`;
-    if (m.crown) crown = `${profileById(m.crown.profile)?.label ?? m.crown.profile}`;
+    // The room's molding list (its own, its type's or the floor defaults); stacked profiles are listed together.
+    const list = roomMoldingList(app.store, r);
+    const names = (t: MoldingType): string => [...new Set(list.filter((x) => x.type === t).map((x) => profileById(x.profile)?.label ?? x.profile))].join(', ') || none;
+    base = names('base');
+    crown = names('crown');
   } catch {
     // moldings unavailable
   }
@@ -250,9 +256,26 @@ interface NoteLike {
   text?: string;
 }
 
-/** The plan's callout notes, numbered in reading order per floor. */
+/**
+ * The plan's Notes (the annotations feature's numbered Note objects) in
+ * number order, as the Note Schedule placed in the plan lists them. A plan
+ * without Notes lists its callouts with text, numbered in reading order per
+ * floor.
+ */
 export function noteRows(app: App): Record<string, Cell>[] {
   const all = (app.store.data as { annotations?: NoteLike[] }).annotations ?? [];
+  const notes = all.filter((a) => a && a.kind === 'note' && typeof a.text === 'string' && a.at);
+  if (notes.length) {
+    const nums = noteNumbers(all as unknown as Annotation[]);
+    const levelName = new Map(app.store.data.levels.map((l) => [l.id, l.name]));
+    return notes
+      .map((a) => ({ a, n: nums.get(a.id) ?? 0 }))
+      .sort((x, y) => x.n - y.n)
+      .map(({ a, n }) => {
+        const room = app.store.roomAt(a.levelId, a.at!);
+        return { no: String(n), note: expandMacros(a.text!, a.levelId).replace(/\s*\n\s*/g, ' '), floor: levelName.get(a.levelId) ?? '', room: room ? roomName(room) : '' };
+      });
+  }
   const rows: Record<string, Cell>[] = [];
   let n = 0;
   for (const level of orderedLevels(app)) {
