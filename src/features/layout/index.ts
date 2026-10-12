@@ -47,8 +47,25 @@ registerCommand({
   menu: 'File/Export',
   order: 71,
   enabled: hasSheets,
-  run: (app) => A.exportPdf(app, getLayout(app).sheets, getLayout(app).titleBlock.project || 'Plans'),
+  run: (app) => exportPdfDialog(app),
 });
+
+/** File > Export > Export PDF on a layout: one dialog, All Pages or Current Page. */
+async function exportPdfDialog(app: App): Promise<void> {
+  const sheets = getLayout(app).sheets;
+  const cur = currentSheet(app);
+  const r = await app.ui.dialog({
+    title: 'Export PDF',
+    body: 'Which pages of the layout should go into the PDF?',
+    buttons: [
+      { id: 'cancel', label: 'Cancel' },
+      ...(cur ? [{ id: 'one', label: `Current Page (${cur.number})` }] : []),
+      { id: 'all', label: `All Pages (${sheets.length})`, primary: true },
+    ],
+  });
+  if (r === 'all') await A.exportPdf(app, sheets, getLayout(app).titleBlock.project || 'Plans');
+  else if (r === 'one' && cur) await A.exportPdf(app, [cur], `${cur.number} ${cur.name}`);
+}
 registerCommand({
   id: 'layout.exportSheetPdf',
   label: 'Current Sheet as PDF…',

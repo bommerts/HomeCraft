@@ -5,7 +5,7 @@
 // line and box drawing tools).
 
 import type { App } from '../../core/app';
-import { schedules, type Field, type PropSection } from '../../core/registry';
+import { registerCommand, schedules, type Field, type PropSection } from '../../core/registry';
 import { renderSections } from '../../core/ui/fields';
 import * as A from './actions';
 import { currentPose, toJpegDataUrl } from './capture';
@@ -115,7 +115,7 @@ export class LayoutView {
   private fit = true;
   private composed: ComposedSheet | null = null;
   private groupEls = new Map<string, { svg: string; el: SVGGElement; dx: number; dy: number }>();
-  private tool: ToolMode = 'select';
+  tool: ToolMode = 'select';
   private drag: Drag | null = null;
   private guides: { x?: number; y?: number }[] = [];
   private hoverId: string | null = null;
@@ -154,7 +154,9 @@ export class LayoutView {
     const tb = h('button', 'lay-wide', 'Title Block…');
     tb.type = 'button';
     tb.addEventListener('click', () => void A.titleBlockDialog(app));
-    foot.append(def, tb);
+    // "Create Default Sheets" is offered once (the empty-layout card); the footer keeps Title Block.
+    void def;
+    foot.append(tb);
 
     // Canvas
     const main = h('section', 'lay-main');
@@ -218,7 +220,9 @@ export class LayoutView {
     row.append(blank, cta);
     card.append(row);
     this.emptyEl.append(card);
-    main.append(bar, this.scrollEl, this.emptyEl);
+    // The insert, draw, zoom and output buttons live on Chief's Layout toolbar row (the commands below), not in a third row here.
+    void bar;
+    main.append(this.scrollEl, this.emptyEl);
 
     // Properties (below the sheet list)
     this.propsEl = h('div', 'lay-props');
@@ -1008,7 +1012,7 @@ export class LayoutView {
     setTimeout(() => document.addEventListener('pointerdown', outside, true), 0);
   }
 
-  private async addImage(): Promise<void> {
+  async addImage(): Promise<void> {
     const f = await this.app.files.open([{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] }], true);
     if (!f?.data) return;
     const ext = f.name.split('.').pop()?.toLowerCase() ?? 'png';
@@ -1424,3 +1428,27 @@ export function activeLayoutView(): LayoutView | null {
   return active;
 }
 
+
+// ---------------------------------------------------------------- Layout toolbar commands (Chief's Layout row 2)
+
+const onLayout = (): boolean => !!active;
+for (const [mode, label, desc] of [
+  ['text', 'Layout Text', 'Click on the sheet to place a text box.'],
+  ['line', 'Layout Line', 'Drag on the sheet to draw a line.'],
+  ['rect', 'Layout Box', 'Drag on the sheet to draw a rectangle.'],
+] as const) {
+  registerCommand({
+    id: `layout.draw.${mode}`,
+    label,
+    menu: 'Tools/Layout',
+    order: 630,
+    description: desc,
+    enabled: onLayout,
+    checked: () => active?.tool === mode,
+    run: () => active?.setTool(active.tool === mode ? 'select' : mode),
+  });
+}
+registerCommand({ id: 'layout.addImage', label: 'Add Image…', menu: 'Tools/Layout', order: 614, description: 'Add an image or logo to the sheet.', enabled: onLayout, run: () => void active?.addImage() });
+registerCommand({ id: 'layout.zoomIn', label: 'Zoom In (Layout)', menu: 'Tools/Layout', order: 640, enabled: onLayout, run: () => active?.zoomBy(1.25) });
+registerCommand({ id: 'layout.zoomOut', label: 'Zoom Out (Layout)', menu: 'Tools/Layout', order: 641, enabled: onLayout, run: () => active?.zoomBy(1 / 1.25) });
+registerCommand({ id: 'layout.fitSheet', label: 'Fill Window (Layout)', menu: 'Tools/Layout', order: 642, description: 'Fit the sheet to the window.', enabled: onLayout, run: () => active?.fitView() });

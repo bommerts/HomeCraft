@@ -319,7 +319,9 @@ const VIEW3D_ROW2: RowSpec = [
 
 const LAYOUT_ROW2: RowSpec = [
   { id: 'pages', label: 'Pages', items: ['layout.prevSheet', 'layout.nextSheet', 'layout.newSheet', 'layout.duplicateSheet', 'layout.deleteSheet', 'layout.titleBlock'] },
-  { id: 'layoutViews', label: 'Layout Views', items: ['layout.addPlan', 'layout.add3d', 'layout.refresh3d'] },
+  { id: 'layoutViews', label: 'Layout Views', items: ['layout.addPlan', 'layout.add3d', 'layout.addSchedule', 'layout.addImage', 'layout.refresh3d'] },
+  { id: 'layoutDraw', label: 'Layout CAD', items: ['layout.draw.text', 'layout.draw.line', 'layout.draw.rect'] },
+  { id: 'layoutZoom', label: 'Layout Zoom', items: ['layout.zoomOut', 'layout.zoomIn', 'layout.fitSheet'] },
   { id: 'layoutOutput', label: 'Output', items: ['layout.exportSheetsPdf', 'layout.print'] },
   SIDE,
 ];

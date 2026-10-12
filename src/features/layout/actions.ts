@@ -673,7 +673,7 @@ const orientationOptions = [
   { value: 'portrait', label: 'Portrait' },
 ];
 export const stripOptions: { value: StripPos; label: string }[] = [
-  { value: 'auto', label: 'Automatic (right on large sheets)' },
+  { value: 'auto', label: 'Auto (right, large sheets)' },
   { value: 'right', label: 'Right side' },
   { value: 'bottom', label: 'Bottom' },
   { value: 'none', label: 'None (border only)' },
