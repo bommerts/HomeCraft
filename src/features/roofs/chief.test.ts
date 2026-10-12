@@ -7,10 +7,12 @@ import { pointInPolygon } from '../../core/geometry';
 import { addLevel, addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { buildRoofPanels, storeRoofSettings, type BuildRoofForm } from './buildroof';
+import { analyzeRoof } from './analysis';
+import { downspoutSpots, gutterRuns, returnFloor } from './build3d';
 import { generateRoofPlanes, rebuildAutoRoof } from './generate';
 import { joinOutline } from './join';
 import { planeHeights, setPlaneHeight, setPlaneOverhang, setPlanePitch } from './planeedit';
-import { degreesToPitch, pitchText, pitchToDegrees, roofSettings, verticalThickness, type WallRoofDirectives } from './types';
+import { degreesToPitch, pitchText, pitchToDegrees, roofSettings, verticalThickness, type RoofReturn, type WallRoofDirectives } from './types';
 import './normalize';
 
 const ft = (n: number): number => n * 12;
@@ -186,6 +188,55 @@ describe('Extend Slope Downward and roof returns', () => {
     // Full returns span the gable in one plane.
     const d2 = plan(RECT, (i) => (i === 1 ? { gable: true, roofReturn: { length: 24, extend: 0, style: 'full', sloping: true } } : i === 3 ? { gable: true } : undefined));
     expect(generateRoofPlanes(d2).filter((p) => p.returnOf)).toHaveLength(1);
+  });
+
+  it('carries the return’s Include options onto its planes, gutters off unless asked', () => {
+    const ret = (extra: Partial<RoofReturn>): PlanData =>
+      plan(RECT, (i) => (i === 1 ? { gable: true, roofReturn: { length: 24, extend: 0, style: 'hip', sloping: true, ...extra } } : i === 3 ? { gable: true } : undefined));
+    const plain = generateRoofPlanes(ret({})).filter((p) => p.returnOf);
+    for (const p of plain) expect(p.options).toEqual({ gutters: false });
+    const all = generateRoofPlanes(ret({ gutters: true, shadowBoards: true, ridgeCaps: false })).filter((p) => p.returnOf);
+    for (const p of all) expect(p.options).toEqual({ gutters: true, shadowBoards: true, ridgeCaps: false });
+  });
+
+  it('rests the gable’s rake trim on the returns', () => {
+    const d = plan(RECT, (i) => (i === 1 ? { gable: true, roofReturn: { length: 24, extend: 0, style: 'hip', sloping: true } } : i === 3 ? { gable: true } : undefined));
+    const planes = generateRoofPlanes(d).map((p, i) => ({ ...p, id: `p${i}` }));
+    const main = planes.find((p) => !p.returnOf && p.up.y < -0.99)!;
+    const floor = returnFloor(main, planes)!;
+    expect(floor).toBeDefined();
+    // At the east rake (outside the gable wall), near the south eave: on the return's roof.
+    const rake = Math.max(...main.outline.map((q) => q.x));
+    const southEave = Math.max(...main.outline.map((q) => q.y));
+    expect(floor({ x: rake, y: southEave - 6 })).toBeGreaterThan(90);
+    // Away from the returns there is nothing under the rake.
+    expect(floor({ x: rake, y: 180 })).toBe(-Infinity);
+    expect(returnFloor(planes.find((p) => p.returnOf)!, planes)).toBeUndefined();
+  });
+});
+
+describe('Downspouts', () => {
+  it('stand against the walls at both ends of a gable house’s eaves', () => {
+    const d = plan(RECT, (i) => (i === 1 || i === 3 ? { gable: true } : undefined));
+    const s = new PlanStore();
+    s.load(d);
+    const planes = s.data.roofPlanes!;
+    const runs = gutterRuns(analyzeRoof(planes).lines);
+    expect(runs).toHaveLength(2);
+    const house = [
+      { x: -3, y: -3 },
+      { x: 483, y: -3 },
+      { x: 483, y: 363 },
+      { x: -3, y: 363 },
+    ];
+    for (const run of runs) {
+      for (const spot of downspoutSpots(run)) {
+        // "out" leaves the building at both ends of the run.
+        const near = { x: spot.p.x - spot.dIn.x * 30, y: spot.p.y - spot.dIn.y * 30 };
+        expect(pointInPolygon({ x: near.x - spot.out.x * 30, y: near.y - spot.out.y * 30 }, house)).toBe(true);
+        expect(pointInPolygon({ x: near.x + spot.out.x * 30, y: near.y + spot.out.y * 30 }, house)).toBe(false);
+      }
+    }
   });
 });
 

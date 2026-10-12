@@ -684,24 +684,38 @@ export function buildGutter(gb: GeoBuilder, run: GutterRun, mat: THREE.Material,
 }
 
 /** Where a gutter run's downspouts go: both ends of an open run, up to four outside corners of a closed one. */
-export function downspoutSpots(run: GutterRun): { p: Vec2; dIn: Vec2; plane: RoofPlane }[] {
+export function downspoutSpots(run: GutterRun): DownspoutSpot[] {
   const pts = run.pts;
   const n = pts.length;
-  const spots: { p: Vec2; dIn: Vec2; plane: RoofPlane }[] = [];
+  const spots: DownspoutSpot[] = [];
   if (run.closed) {
-    const corners: { p: Vec2; dIn: Vec2; plane: RoofPlane }[] = [];
+    const corners: DownspoutSpot[] = [];
     for (let i = 0; i < n; i++) {
       const dIn = norm(sub(pts[i], pts[(i - 1 + n) % n]));
       const dOut = norm(sub(pts[(i + 1) % n], pts[i]));
-      if (cross(dIn, dOut) > 0.5) corners.push({ p: pts[i], dIn, plane: run.planes[(i - 1 + n) % n] });
+      if (cross(dIn, dOut) > 0.5) corners.push({ p: pts[i], dIn, out: { x: dIn.y, y: -dIn.x }, len: dist(pts[i], pts[(i - 1 + n) % n]), plane: run.planes[(i - 1 + n) % n] });
     }
     const step = Math.max(1, Math.ceil(corners.length / 4));
     for (let i = 0; i < corners.length; i += step) spots.push(corners[i]);
   } else if (n >= 2) {
-    spots.push({ p: pts[0], dIn: scale(norm(sub(pts[1], pts[0])), -1), plane: run.planes[0] });
-    spots.push({ p: pts[n - 1], dIn: norm(sub(pts[n - 1], pts[n - 2])), plane: run.planes[run.planes.length - 1] });
+    const d0 = norm(sub(pts[1], pts[0]));
+    const d1 = norm(sub(pts[n - 1], pts[n - 2]));
+    // Outside is to the right of the run's direction at both ends.
+    spots.push({ p: pts[0], dIn: scale(d0, -1), out: { x: d0.y, y: -d0.x }, len: dist(pts[0], pts[1]), plane: run.planes[0] });
+    spots.push({ p: pts[n - 1], dIn: d1, out: { x: d1.y, y: -d1.x }, len: dist(pts[n - 1], pts[n - 2]), plane: run.planes[run.planes.length - 1] });
   }
   return spots;
+}
+
+export interface DownspoutSpot {
+  p: Vec2;
+  /** Along the gutter, toward the end the downspout sits at. */
+  dIn: Vec2;
+  /** Away from the building (the gutter's outside). */
+  out: Vec2;
+  /** Length of the gutter segment that ends at the spot. */
+  len: number;
+  plane: RoofPlane;
 }
 
 /**
@@ -716,12 +730,33 @@ export function buildDownspouts(
   key: string | null,
   grade: number,
   landing: (p: Vec2, below: number) => number | null = () => null,
+  wallGap: (p: Vec2, dir: Vec2, levelId: string) => number | null = () => null,
 ): void {
   for (const s of downspoutSpots(run)) {
-    const o = { x: s.dIn.y, y: -s.dIn.x };
-    const g = add(sub(s.p, scale(s.dIn, 6)), scale(o, 3.5));
+    const o = s.out;
+    const back = scale(o, -1);
+    const lvl = s.plane.levelId;
+    // Back to the wall under the eave (which need not be the plane's baseline: a slope
+    // extended down over a bump-out, a roof return), else across the plane's overhang.
+    // Past a gable overhang the end of the gutter is beyond the wall's corner: slide in
+    // along the gutter until the downspout is in front of the wall the eave runs over.
+    const along = (t: number): Vec2 => add(sub(s.p, scale(s.dIn, t)), scale(o, 3.5));
+    const ref = wallGap(along(Math.min(s.len / 2, 120)), back, lvl);
+    let t = 6;
+    let gap = wallGap(along(t), back, lvl);
+    if (ref !== null && (gap === null || gap > ref + 1)) {
+      for (let k = 7; k <= Math.min(48, s.len / 2); k += 1) {
+        const gk = wallGap(along(k), back, lvl);
+        if (gk !== null && gk <= ref + 1) {
+          t = k + 2;
+          gap = wallGap(along(t), back, lvl);
+          break;
+        }
+      }
+    }
+    const g = along(t);
     const overhang = Math.max(0, -dot(sub(s.p, s.plane.baseA), s.plane.up));
-    const toWall = overhang + 3.5 - 1.5;
+    const toWall = gap !== null ? gap - 1.5 : overhang + 3.5 - 1.5;
     const w = sub(g, scale(o, toWall > 3 ? toWall : 0));
     const yTop = run.y - 5.4;
     const y1 = yTop - 3;
@@ -977,13 +1012,29 @@ export function buildRoofs(ctx: Build3DContext): void {
     const level = ctx.store.level(levelId);
     return (level ? level.elevation + level.height : 0) + roofRaise(rs);
   };
+  /** Distance from p along dir to the outside face of the level's walls (within 20'), or null. */
+  const wallGap = (p: Vec2, dir: Vec2, levelId: string): number | null => {
+    let best: number | null = null;
+    for (const poly of ctx.store.footprints(levelId)) {
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i];
+        const e = sub(poly[(i + 1) % poly.length], a);
+        const den = cross(dir, e);
+        if (Math.abs(den) < 1e-9) continue;
+        const t = cross(sub(a, p), e) / den;
+        const v = cross(sub(a, p), dir) / den;
+        if (t > 0.01 && t < 240 && v >= -1e-6 && v <= 1 + 1e-6 && (best === null || t < best)) best = t;
+      }
+    }
+    return best;
+  };
   for (const run of gutterRuns(lines, plateTop, (p) => !!settingsOf.get(p)?.gutters)) {
     const P = run.planes[0];
     const key = `${P.id}:gutter`;
     const mat = ctx.mat(key, rs.gutterMaterial);
     const gb = new GeoBuilder();
     buildGutter(gb, run, mat, key, rs.gutterStyle);
-    buildDownspouts(gb, run, mat, key, grade, landing);
+    buildDownspouts(gb, run, mat, key, grade, landing, wallGap);
     const mesh = gb.mesh();
     if (mesh) ctx.add(mesh, { layer: TRIM_LAYER, ref: refOf(P), levelId: P.levelId });
   }
