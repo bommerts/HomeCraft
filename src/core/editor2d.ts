@@ -8,7 +8,9 @@
 import type { App } from './app';
 import { DrawingBuilder, primBounds, type EntityRef, type Prim } from './drawing';
 import { add, closestOnSegment, dist, samePoint, sub, v, type Vec2 } from './geometry';
-import { beginFrame, hitTest, HOVER_COLOR, primsInRect, refsCenter, renderPrims, SELECT_COLOR, type Rect, type RenderOptions } from './render2d';
+import { beginFrame, hitTest, HOVER_COLOR, primsInRect, refsCenter, renderPrims, SELECT_COLOR, watchPixelRatio, type Rect, type RenderOptions } from './render2d';
+import type { PlanData } from './model';
+import { installPlanHistory } from './plan-history';
 // --- Agent E: Chief Architect plan look, edit handles and view colours
 import { applyPlanStyle } from './plan-style';
 import { entityCenter, handleCursor, handleProviders, hideStacked, toolCursor, type PlanHandle } from './plan-handles';
@@ -82,6 +84,25 @@ type Pending =
 type SelectMod = 'replace' | 'add' | 'toggle';
 
 const refKey = (r: EntityRef): string => `${r.type}:${r.id}`;
+
+/**
+ * What a level's drawing is made of: the items of every plan collection that
+ * sit on the level (by `levelId`; openings by their wall), plus the levels
+ * and settings. Edits on other levels leave it unchanged.
+ */
+export function levelSignature(d: PlanData, levelId: string): string {
+  const rec = d as unknown as Record<string, unknown>;
+  const walls = new Set<string>();
+  for (const w of d.walls) if (w.levelId === levelId) walls.add(w.id);
+  const parts: unknown[] = [d.levels, d.settings];
+  for (const k of Object.keys(rec).sort()) {
+    const v = rec[k];
+    if (!Array.isArray(v) || k === 'levels' || k === 'textures' || k === 'layerSets') continue;
+    const mine = k === 'openings' ? d.openings.filter((o) => walls.has(o.wallId)) : v.filter((x) => x && typeof x === 'object' && (x as { levelId?: unknown }).levelId === levelId);
+    if (mine.length) parts.push(k, mine);
+  }
+  return JSON.stringify(parts);
+}
 
 /**
  * Chief's hold keys while drawing or dragging [M p.195] (§5.1): Ctrl =
@@ -169,6 +190,10 @@ export class PlanEditor {
     // Anything that changes how the plan draws, registered after start-up, redraws it.
     for (const reg of [drawers, layers, wallKinds, openingStyles, roomTypes, catalog]) reg.onChange(() => this.invalidate());
     new ResizeObserver(() => this.resize()).observe(canvas.parentElement!);
+    // Moving to a monitor with other scaling changes the pixel ratio without a resize.
+    watchPixelRatio(() => this.resize());
+    // Preferences > General > Undo / Maximum Undos, and Action History step names.
+    installPlanHistory(app);
     canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
     canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
     canvas.addEventListener('pointerup', (e) => this.onPointerUp(e));
@@ -392,19 +417,32 @@ export class PlanEditor {
     if (!print) {
       const below = store.levelBelow(levelId);
       if (below) {
-        for (const p of run(below, true)) {
-          delete p.ref;
-          delete p.pick;
+        // The faded level below rarely changes while the current level is edited: reuse its prims.
+        const key = `${below.id}|${Math.round(Math.log2(zoom) * 4)}|${this.displayEpoch}|${levelSignature(store.data, below.id)}`;
+        let prims = this.ghostCache?.key === key ? this.ghostCache.prims : null;
+        if (!prims) {
+          prims = run(below, true);
+          for (const p of prims) {
+            delete p.ref;
+            delete p.pick;
+          }
+          this.ghostCache = { key, prims };
+        }
+        // (Appended in a loop: spreading a huge array into push() overflows the call stack.)
+        for (const p of prims) {
           ghosts.add(p);
           out.push(p);
         }
       }
     }
     // Chief's default plan look (white walls with black outlines, no room fill...), for screen and print alike.
-    out.push(...applyPlanStyle(run(level, false), { print, wallFill: editPrefs(this.app.prefs).wallFill }));
+    for (const p of applyPlanStyle(run(level, false), { print, wallFill: editPrefs(this.app.prefs).wallFill })) out.push(p);
     const visible = out.filter((p) => this.app.isLayerVisible(p.layer, opts.layerSetId));
     return { prims: visible, ghosts };
   }
+
+  /** Prims of the faded level below, and what they were drawn from. */
+  private ghostCache: { key: string; prims: Prim[] } | null = null;
 
   /** The cached screen display list for the current level. */
   private displayList(): { prims: Prim[]; ghosts: Set<Prim> } {
@@ -787,7 +825,7 @@ export class PlanEditor {
     if (!sel.length) return;
     this.app.store.commit((d) => {
       for (const r of sel) entityTypes.get(r.type)?.remove?.(d, r.id);
-    });
+    }, 'Delete');
     this.setSelection(null);
   }
 
@@ -817,7 +855,7 @@ export class PlanEditor {
     const sel = this.withFollowers([...this.sel]);
     this.app.store.commit((d) => {
       for (const r of sel) entityTypes.get(r.type)?.translate?.(d, r.id, delta, sel);
-    });
+    }, 'Move');
   }
 
   /** Rotate the selection about its center (radians, clockwise on screen). */
@@ -829,7 +867,7 @@ export class PlanEditor {
     const sel = this.withFollowers(own).filter((r) => entityTypes.get(r.type)?.rotate);
     this.app.store.commit((d) => {
       for (const r of sel) entityTypes.get(r.type)!.rotate!(d, r.id, angle, c);
-    });
+    }, 'Rotate');
     return true;
   }
 
@@ -896,7 +934,7 @@ export class PlanEditor {
     const pm = this.pasteMode;
     const store = this.app.store;
     if (!pm || !store.previewing) return [];
-    store.endPreview();
+    store.endPreview('Paste');
     this.pasteMode = { delta: null, created: [] };
     return pm.created.filter((r) => entityTypes.get(r.type)?.exists(this.app, r.id));
   }
@@ -925,7 +963,7 @@ export class PlanEditor {
         const id = t?.paste?.(d, JSON.parse(JSON.stringify(it.data)), this.app.levelId, delta);
         if (id) created.push({ type: it.type, id });
       }
-    });
+    }, 'Paste');
     this.setSelection(created.filter((r) => entityTypes.get(r.type)?.exists(this.app, r.id)));
   }
 
@@ -1206,7 +1244,7 @@ export class PlanEditor {
     if ((pend.kind === 'handle' || pend.kind === 'hook' || pend.kind === 'move') && pend.session) {
       const s = pend.session;
       if (s.end) store.preview(() => s.end!());
-      store.endPreview();
+      store.endPreview(pend.kind === 'move' ? 'Move' : pend.kind === 'handle' ? 'Edit Handle' : undefined);
       return;
     }
     if (pend.kind === 'hook') {
