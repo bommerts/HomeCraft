@@ -301,6 +301,17 @@ describe('hotkeys', () => {
     expect([zoomOut?.hotkey, zoomOut?.accelerator]).toEqual(['Num -', 'numsub']);
     expect(JSON.stringify(model.toNativeTemplate(tops))).toContain('"accelerator":"numadd"');
   });
+
+  it('shows ` on both Display Options items (View, and Tools > Layer Settings as in Chief)', () => {
+    // The running shell registers the side windows' toggles (SideWindowManager).
+    if (!reg.commands.get('window.side.layers')) reg.registerCommand({ id: 'window.side.layers', label: 'Active Layer Display Options', menu: 'View', run: noop });
+    for (const e of [env, { desktop: true, mac: false, native: true }]) {
+      const { tops } = model.resolveMenus(fakeApp(), e);
+      expect(find(tops, ['View', 'Active Layer Display Options'])?.hotkey).toBe('`');
+      const tools = find(tops, ['Tools', 'Layer Settings', 'Display Options…']);
+      expect([tools?.hotkey, tools?.accelerator]).toEqual(['`', '`']);
+    }
+  });
 });
 
 describe('key router', () => {

@@ -524,7 +524,7 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Change Floor/Reference… | | MISSING (cheap: dialog picking the current floor and the reference floor) |
 | Reference Display | **F9** [T] | MISSING (cheap: the editor already draws a `ghost` level; make it a toggle) |
 | Edit Reference Document Offset | | MISSING (skip) |
-| **Layer Settings ▸** Display Options… | | → side panel `layers` as a dialog form (Layer Display Options dialog [M p.208]) |
+| **Layer Settings ▸** Display Options… | **`** | → side panel `layers` as a dialog form (Layer Display Options dialog [M p.208]) |
 | Layer Settings ▸ Layer Set Management · Layer Painter · Layer Eyedropper · Layer Hider | | MISSING (skip) |
 | ——— **Checks ▸** Plan Check… | | MISSING (cheap: room-type guessing already exists in `rooms.autoName`, plus overlap warnings) |
 | Checks ▸ Auto-Name Rooms | | → `rooms.autoName` (OURS) |
