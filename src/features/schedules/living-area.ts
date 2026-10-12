@@ -5,7 +5,7 @@
 // it for that floor (the Living Area Labels layer hides them all).
 
 import type { App } from '../../core/app';
-import { labelPoint, polygonArea, type Vec2 } from '../../core/geometry';
+import { labelPoint, pointInPolygon, polygonArea, type Vec2 } from '../../core/geometry';
 import { registerDrawer, registerEntityType, registerLayer } from '../../core/registry';
 import { formatArea } from '../../core/units';
 import { countsAsLiving, roomStandardArea } from '../room-types/area';
@@ -39,10 +39,32 @@ export function livingArea(app: App, levelId: string): { area: number; at: Vec2 
   const fps = store.footprints(levelId);
   if (!fps.length) return null;
   const big = fps.reduce((a, b) => (Math.abs(polygonArea(b)) > Math.abs(polygonArea(a)) ? b : a));
-  const c = labelPoint(big);
   const own = store.data.livingAreaLabels?.[levelId];
-  // Default: a little below the building's label point, clear of the room name there.
-  return { area, at: { x: c.x + (own?.dx ?? 0), y: c.y + 30 + (own?.dy ?? 0) } };
+  const c = autoSpot(big, store.rooms(levelId).map((r) => r.tag?.at ?? labelPoint(r.inner)));
+  return { area, at: { x: c.x + (own?.dx ?? 0), y: c.y + (own?.dy ?? 0) } };
+}
+
+/**
+ * Where the label goes by itself: near the building's label point, at the
+ * spot inside the building farthest from the room labels around it.
+ */
+export function autoSpot(footprint: Vec2[], roomLabels: Vec2[]): Vec2 {
+  const c = labelPoint(footprint);
+  let best = c;
+  let bestScore = -Infinity;
+  for (const dy of [0, 30, -30, 60, -60, 90, -90])
+    for (const dx of [0, 48, -48, 96, -96]) {
+      const p = { x: c.x + dx, y: c.y + dy };
+      if (!pointInPolygon(p, footprint)) continue;
+      // Room labels are about 60" wide and 30" tall: measure clearance in that shape.
+      const clear = roomLabels.length ? Math.min(...roomLabels.map((q) => Math.hypot((p.x - q.x) / 2, p.y - q.y))) : 100;
+      const score = Math.min(clear, 40) - Math.hypot(dx, dy) * 0.05;
+      if (score > bestScore) {
+        bestScore = score;
+        best = p;
+      }
+    }
+  return best;
 }
 
 registerDrawer({
