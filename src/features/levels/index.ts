@@ -379,6 +379,76 @@ registerCommand({
   },
 });
 
+// ---------------------------------------------------------------------------
+// Reference Display (F9) and Change Floor/Reference [M p.89]: the floor below
+// drawn faded under the current floor (the 'walls-ghost' layer of the
+// active Saved Plan View; a view setting, not an undo step).
+
+function referenceOn(app: App): boolean {
+  return app.isLayerVisible('walls-ghost');
+}
+
+function setReference(app: App, on: boolean): void {
+  const before = app.store.revision;
+  app.store.mutateWithoutHistory((d) => {
+    const set = d.layerSets.find((s) => s.id === d.activeLayerSet) ?? d.layerSets[0];
+    if (set) set.overrides['walls-ghost'] = on;
+  });
+  app.view3d.acceptRevision(before);
+  app.editor.invalidate();
+  app.editor.requestDraw();
+}
+
+registerCommand({
+  id: 'levels.reference',
+  label: 'Reference Display',
+  menu: 'View',
+  order: 12,
+  run(app) {
+    const on = !referenceOn(app);
+    setReference(app, on);
+    app.ui.toast(on ? 'Reference Display on: the floor below shows under this floor.' : 'Reference Display off.');
+  },
+});
+
+registerCommand({
+  id: 'levels.change',
+  label: 'Change Floor/Reference…',
+  menu: 'View',
+  order: 11.5,
+  async run(app) {
+    const d = app.store.data;
+    let floor = app.levelId;
+    let reference = referenceOn(app);
+    const r = await app.ui.dialog({
+      title: 'Change Floor/Reference',
+      width: '400px',
+      sections: [
+        {
+          title: 'Floors',
+          fields: [
+            {
+              kind: 'select',
+              label: 'Current floor',
+              value: floor,
+              options: [...d.levels].reverse().map((l) => ({ value: l.id, label: `${l.name}${l.kind === 'floor' ? '' : ' (Floor 0)'}` })),
+              set: (v) => (floor = v),
+            },
+            { kind: 'checkbox', label: 'Reference Display (the floor below)', value: reference, set: (v) => (reference = v) },
+          ],
+        },
+      ],
+      buttons: [
+        { id: 'ok', label: 'OK', primary: true },
+        { id: 'cancel', label: 'Cancel' },
+      ],
+    });
+    if (r !== 'ok') return;
+    if (floor !== app.levelId) app.setLevel(floor);
+    if (reference !== referenceOn(app)) setReference(app, reference);
+  },
+});
+
 function step(app: App, dir: number): void {
   const levels = app.store.data.levels;
   const i = levels.findIndex((l) => l.id === app.levelId);
