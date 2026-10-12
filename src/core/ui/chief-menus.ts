@@ -537,7 +537,7 @@ const CAD: MenuSpec[] = [
     I('&Note', T('note')),
     I('&Leader Line', T('leader-line')),
     I('Note T&ype Management…', 'annotate.noteTypes'),
-    X('Text Macro Management'),
+    I('Te&xt Macro Management…', 'annotate.textMacros'),
     I('La&bel', T('label')),
   ]),
   S,

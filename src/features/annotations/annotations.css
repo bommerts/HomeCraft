@@ -169,6 +169,52 @@ textarea.anno-text-entry {
   cursor: default;
 }
 
+/* Text Macro Management: the macro list beside its values and buttons. */
+.anno-macros {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.anno-macros .anno-macro-list {
+  flex: 0 0 42%;
+  width: auto;
+}
+
+.anno-macro-list tr[tabindex] {
+  cursor: pointer;
+}
+
+.anno-macro-list td.anno-empty {
+  color: var(--text-muted, #6b6b6b);
+  font-style: italic;
+}
+
+.anno-macro-side {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.anno-macro-label {
+  margin-bottom: 3px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.anno-macro-side textarea.anno-text-entry {
+  min-height: 64px;
+  resize: none;
+}
+
+.anno-macro-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 @keyframes anno-shake {
   0%,
   100% {

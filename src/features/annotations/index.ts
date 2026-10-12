@@ -5,8 +5,9 @@
 // lines, callouts, markers, notes and note schedules, text lines with
 // arrows, labels, the north pointer and revision clouds; Dimension Defaults
 // and Text, Callouts and Markers defaults (text styles, note types); Find/
-// Replace Text. Layers dimensions, dimensions-auto, text and annotations,
-// and a "Dimensioned Plan" layer set.
+// Replace Text; text macros (%name%) and Text Macro Management. Layers
+// dimensions, dimensions-auto, text and annotations, and a "Dimensioned
+// Plan" layer set.
 
 import { registerFeature, registerLayer, registerPrefsSection, registerToolGroup } from '../../core/registry';
 import './data';
@@ -17,8 +18,10 @@ import './dim-tools';
 import './anno-tools';
 import './dim-defaults';
 import './text-defaults';
+import './macro-dialog';
 import './overlay';
 import { closeInlineEditors } from './inline';
+import { setMacroEnv } from './macros';
 import { dimPick } from './dim-entity';
 import { TEMP_DIMS_PREF, tempDimsOn } from './dim-tools';
 
@@ -53,6 +56,12 @@ registerPrefsSection({
 registerFeature({
   id: 'annotations',
   init(app) {
+    // Global text macros: the plan file and floor names.
+    setMacroEnv({
+      settings: () => app.store.data.settings,
+      fileName: () => (app.filePath ? (app.filePath.split(/[\\/]/).pop() ?? '').replace(/\.[^.]+$/, '') : 'Untitled'),
+      levelName: (id) => app.store.data.levels.find((l) => l.id === id)?.name,
+    });
     // An open inline editor never outlives a tool change, a new plan or a floor change.
     app.editor.onToolChange(() => closeInlineEditors(true));
     app.store.onLoad(() => closeInlineEditors(false));

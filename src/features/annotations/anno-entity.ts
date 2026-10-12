@@ -18,6 +18,7 @@ import { reflectPoint, rotateAbout } from '../cad-tools/geom';
 import { annoLayer, annoOfKind, findAnno, hintField, noteNumbers, noteTypesOf, resolvedTextStyle, textStyleById, textStylesOf } from './data';
 import { editingIds, labelText, leaderAttach, northVector, textBoxOf } from './draw';
 import { openTextEditor } from './inline';
+import { GLOBAL_MACROS, userMacros } from './macros';
 import { annoSnap } from './snapping';
 import { ARROW_OPTIONS } from './arrows';
 import {
@@ -418,6 +419,16 @@ export function textEntryField(value: string, set: (v: string) => void, rows = 8
   };
 }
 
+/** Chief's Insert Macro button: adds "%name%" to the end of the text. */
+export function insertMacroField(app: App, insert: (name: string) => void): Field {
+  const options = [
+    { value: '', label: 'Insert Macro…' },
+    ...userMacros(app.store.data.settings).map((m) => ({ value: m.name, label: `User Defined: ${m.name}` })),
+    ...GLOBAL_MACROS.map((g) => ({ value: g.name, label: `${g.group}: ${g.label} (%${g.name}%)` })),
+  ];
+  return { kind: 'select', label: 'Insert Macro', value: '', options, set: (v) => v && insert(v) };
+}
+
 function textSections(app: App, a: TextNote): PropSection[] {
   const id = a.id;
   const s = app.store.data.settings;
@@ -440,6 +451,7 @@ function textSections(app: App, a: TextNote): PropSection[] {
         }
       }),
   });
+  textFields.push(insertMacroField(app, (name) => edit(app, id, 'text', (x) => (x.text = `${x.text}%${name}%`))));
   textFields.push(hintField(a.rich ? 'Rich Text wraps inside its box; drag the box edge or set its width on the ATTRIBUTES panel. Edit Text in Place shows the Edit Bar.' : 'Ctrl+Enter or OK finishes; Enter starts a new line.'));
   sections.push({ title: a.rich ? 'Rich Text' : 'Text', panel: 'Text', order: 0, fields: textFields });
   const attr: Field[] = [
@@ -624,6 +636,7 @@ registerProps({
         const num = noteNumbers(app.store.data.annotations).get(a.id) ?? 0;
         fields.push(
           textEntryField(a.text, (v) => edit(app, id, 'note', (x) => (x.text = v)), 5),
+          insertMacroField(app, (name) => edit(app, id, 'note', (x) => (x.text = `${x.text}%${name}%`))),
           {
             kind: 'select',
             label: 'Note Type',

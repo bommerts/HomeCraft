@@ -13,6 +13,7 @@ import { catalog, entityTypes, registerDrawer } from '../../core/registry';
 import { anchorWorld, annoLayer, dimFormat2Of, dimFormatOf, dimLayer, dimStyleOf, formatStep, noteNumbers, noteTypesOf, resolvedPoints, resolvedTextStyle } from './data';
 import { angularLayout, dimLabel, formatDimNumber, linearLayout, measureAxis, roundMarks, textWidth, tickDir, type DimDrawStyle, type DimLayout, type LinearOptions } from './dimgeom';
 import { openingPoint, type AnchorWorld } from './anchors';
+import { expandMacros } from './macros';
 import {
   ANNO_COLOR,
   ENTITY_OF,
@@ -331,7 +332,7 @@ export interface TextBox {
 export function textBoxOf(s: PlanSettings, t: TextNote): TextBox {
   const st = resolvedTextStyle(s, t);
   const size = st.size;
-  const lines = wrapText(t.text || ' ', size, t.rich ? t.width : undefined);
+  const lines = wrapText(expandMacros(t.text, t.levelId) || ' ', size, t.rich ? t.width : undefined);
   const w = t.rich && t.width ? t.width : Math.max(...lines.map((l) => l.length), 1) * size * CHAR_W * (st.bold ? 1.05 : 1);
   const align = t.align ?? 'left';
   const x0 = align === 'left' ? 0 : align === 'right' ? -w : -w / 2;
@@ -436,8 +437,10 @@ export function drawTextNote(d: DrawingBuilder, t: TextNote, s: PlanSettings, co
 
 /** Outline of a callout's shape around its text centred at `at`. */
 export function calloutOutline(c: CalloutNote): Vec2[] {
-  const split = !!c.lower?.trim();
-  const text = split ? `${c.text || ' '}\n${c.lower}` : c.text || ' ';
+  const upper = expandMacros(c.text, c.levelId);
+  const lower = expandMacros(c.lower ?? '', c.levelId);
+  const split = !!lower.trim();
+  const text = split ? `${upper || ' '}\n${lower}` : upper || ' ';
   const { hw, hh } = textHalfSize(text, c.size);
   const pad = c.size * 0.5;
   const w = hw + pad;
@@ -519,15 +522,17 @@ export function drawCallout(d: DrawingBuilder, c: CalloutNote, color?: string): 
   const outline = calloutOutline(c);
   if (c.hat !== undefined) d.polygon(calloutHat(c, outline), { fill: col });
   d.polygon(outline, { fill: '#ffffff', stroke: { color: col, width: 1 } });
-  if (c.lower?.trim()) {
+  const upper = expandMacros(c.text, c.levelId);
+  const lower = expandMacros(c.lower ?? '', c.levelId);
+  if (lower.trim()) {
     const xs = outline.map((p) => p.x);
     const span = (Math.max(...xs) - Math.min(...xs)) / 2;
     const inset = c.shape === 'circle' ? 0 : c.size * 0.2;
     const w = c.shape === 'hexagon' ? span * 0.98 : span - inset;
     d.line({ x: c.at.x - w, y: c.at.y }, { x: c.at.x + w, y: c.at.y }, { color: col, width: 0.9 });
-    d.text({ x: c.at.x, y: c.at.y - c.size * 0.2 }, c.text || ' ', { size: c.size, color: col, bold: c.bold, align: 'center', baseline: 'bottom' });
-    d.text({ x: c.at.x, y: c.at.y + c.size * 0.2 }, c.lower, { size: c.size, color: col, bold: c.bold, align: 'center', baseline: 'top' });
-  } else d.text(c.at, c.text || ' ', { size: c.size, color: col, bold: c.bold, align: 'center', baseline: 'middle' });
+    d.text({ x: c.at.x, y: c.at.y - c.size * 0.2 }, upper || ' ', { size: c.size, color: col, bold: c.bold, align: 'center', baseline: 'bottom' });
+    d.text({ x: c.at.x, y: c.at.y + c.size * 0.2 }, lower, { size: c.size, color: col, bold: c.bold, align: 'center', baseline: 'top' });
+  } else d.text(c.at, upper || ' ', { size: c.size, color: col, bold: c.bold, align: 'center', baseline: 'middle' });
   if (dist(c.at, c.tip) > 1) {
     const start = exitPoint(outline, c.at, c.tip);
     if (dist(start, c.tip) > c.size * 0.5) {
@@ -542,6 +547,8 @@ export function drawCallout(d: DrawingBuilder, c: CalloutNote, color?: string): 
 
 export function drawMarker(d: DrawingBuilder, m: MarkerNote, textSize: number, color?: string): void {
   const col = color ?? m.color ?? ANNO_COLOR;
+  const mText = m.text ? expandMacros(m.text, m.levelId) : m.text;
+  const mLower = m.lower ? expandMacros(m.lower, m.levelId) : m.lower;
   const r = m.size / 2;
   const c = m.at;
   const quartered = (fillTopRight: boolean): void => {
@@ -580,12 +587,12 @@ export function drawMarker(d: DrawingBuilder, m: MarkerNote, textSize: number, c
       d.line({ x: c.x + r, y: c.y }, { x: c.x + r + len, y: c.y }, { color: col, width: 1 });
       textAt = { x: c.x + r + len / 2, y: c.y };
       align = 'center';
-      if (m.text) d.text({ x: textAt.x, y: c.y - textSize * 0.3 }, m.text, { size: textSize, color: col, align, baseline: 'bottom' });
-      if (m.lower) d.text({ x: textAt.x, y: c.y + textSize * 0.3 }, m.lower, { size: textSize, color: col, align, baseline: 'top' });
+      if (mText) d.text({ x: textAt.x, y: c.y - textSize * 0.3 }, mText, { size: textSize, color: col, align, baseline: 'bottom' });
+      if (mLower) d.text({ x: textAt.x, y: c.y + textSize * 0.3 }, mLower, { size: textSize, color: col, align, baseline: 'top' });
       return;
     }
   }
-  const lines = [m.text, m.lower].filter((x): x is string => !!x?.trim());
+  const lines = [mText, mLower].filter((x): x is string => !!x?.trim());
   if (lines.length) d.text(textAt, lines.join('\n'), { size: textSize, color: col, align, baseline: 'middle' });
 }
 
@@ -616,7 +623,7 @@ export function scheduleRows(data: PlanData, sch: NoteSchedule): { num: number; 
   const nums = noteNumbers(data.annotations);
   return (data.annotations ?? [])
     .filter((a): a is NoteNote => a.kind === 'note' && (sch.allFloors || a.levelId === sch.levelId) && (!sch.type || a.type === sch.type))
-    .map((a) => ({ num: nums.get(a.id) ?? 0, text: a.text }))
+    .map((a) => ({ num: nums.get(a.id) ?? 0, text: expandMacros(a.text, a.levelId) }))
     .sort((a, b) => a.num - b.num);
 }
 
@@ -793,7 +800,7 @@ export function sizeCode(width: number, height: number): string {
 
 /** The text a label shows for its target (its name, or a size code for doors and windows). */
 export function labelText(app: App, l: LabelNote): string {
-  if (l.text?.trim()) return l.text;
+  if (l.text?.trim()) return expandMacros(l.text, l.levelId);
   const { type, id } = l.target;
   if (type === 'opening') {
     const o = app.store.opening(id);
