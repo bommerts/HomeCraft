@@ -1050,6 +1050,31 @@ function registerNavCommands(): void {
       },
     });
   }
+  registerCommand({
+    id: 'view3d.shadows',
+    label: 'Toggle Shadows',
+    menu: '3D/Camera View Options',
+    order: 70,
+    description: 'Show or hide the shadows the sun casts in 3D views.',
+    checked: (app) => !!app.view3d?.sun.castShadow,
+    run: (app) => {
+      const v = app.view3d;
+      v.sun.castShadow = !v.sun.castShadow;
+      v.requestRender({ shadows: true });
+    },
+  });
+  registerCommand({
+    id: 'view3d.hideFacingWalls',
+    label: 'Hide Camera-Facing Exterior Walls',
+    menu: '3D/Camera View Options',
+    order: 71,
+    description: 'Hide the exterior walls (with their doors and windows) between the camera and the house, to look inside from outside.',
+    enabled: (app) => !!app.view3d && !app.view3d.orthoCamera,
+    checked: (app) => !!app.view3d?.hideFacingWalls,
+    run: (app) => {
+      app.view3d.hideFacingWalls = !app.view3d.hideFacingWalls;
+    },
+  });
   const tilts: [string, string, (n: View3DNav) => void][] = [
     ['view3d.tiltUp', 'Tilt Camera Upward', (n) => n.tiltBy(0, n.rotateStep())],
     ['view3d.tiltDown', 'Tilt Camera Downward', (n) => n.tiltBy(0, -n.rotateStep())],

@@ -669,6 +669,7 @@ export class View3D {
           this.loopError('frame hook', err);
         }
       }
+      this.updateFacingWalls();
       const change = this.changedSinceRender();
       if (change === 'scene') this.shadowDirty = true;
       const continuous = this.mode === 'walk' || this.keepAlive.size > 0 || this.renderer.xr.isPresenting || this.rayTracing();
@@ -1004,6 +1005,7 @@ export class View3D {
 
     this.computeBounds();
     this.indexObjectModels();
+    this.facingWalls = null;
     if (!this.bounds.isEmpty()) {
       const c = this.bounds.getCenter(new THREE.Vector3());
       const s = this.bounds.getSize(new THREE.Vector3());
@@ -1087,10 +1089,87 @@ export class View3D {
       if (meta.layer === 'ceilings' && !walking && !this.orthoCamera) vis = false;
       if (vis && hideAbove && meta.levelId && index(meta.levelId) > current) vis = false;
       o.visible = vis;
+      (o.userData as { baseVisible?: boolean }).baseVisible = vis;
     });
+    // Re-apply Hide Camera-Facing Exterior Walls over the new visibility.
+    this.facingKey = '';
+    this.updateFacingWalls();
     this.shadowDirty = true;
     this.requestRender();
     this.updateHighlight();
+  }
+
+  // ---------------------------------------------------------------- Hide Camera-Facing Exterior Walls
+
+  private _hideFacing = false;
+  /** Exterior walls (with their doors and windows) and the direction their outside faces; null = not computed for this build. */
+  private facingWalls: { mid: Vec2; out: Vec2; meshes: THREE.Object3D[] }[] | null = null;
+  private facingKey = '';
+
+  /** Chief's Hide Camera-Facing Exterior Walls (3D > Camera View Options): see into the house from outside. */
+  get hideFacingWalls(): boolean {
+    return this._hideFacing;
+  }
+  set hideFacingWalls(on: boolean) {
+    this._hideFacing = on;
+    this.facingKey = on ? '' : this.facingKey;
+    this.updateFacingWalls(true);
+    this.requestRender({ shadows: true });
+  }
+
+  private computeFacingWalls(): { mid: Vec2; out: Vec2; meshes: THREE.Object3D[] }[] {
+    const store = this.app.store;
+    const out: { mid: Vec2; out: Vec2; meshes: THREE.Object3D[] }[] = [];
+    const byWall = new Map<string, number>();
+    for (const level of store.data.levels) {
+      for (const w of store.exteriorWalls(level.id)) {
+        const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
+        if (L < 1) continue;
+        const n = { x: -(w.b.y - w.a.y) / L, y: (w.b.x - w.a.x) / L };
+        const mid = { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 };
+        const off = w.thickness / 2 + 3;
+        const leftInside = !!store.roomAt(level.id, { x: mid.x + n.x * off, y: mid.y + n.y * off });
+        byWall.set(w.id, out.length);
+        out.push({ mid, out: leftInside ? { x: -n.x, y: -n.y } : n, meshes: [] });
+      }
+    }
+    if (!out.length) return out;
+    const openingWall = new Map(store.data.openings.map((o) => [o.id, o.wallId]));
+    this.root.traverse((o) => {
+      const ref = (o.userData as MeshMeta).ref;
+      if (!ref || !(o as THREE.Mesh).isMesh) return;
+      const wallId = ref.type === 'wall' ? ref.id : ref.type === 'opening' ? openingWall.get(ref.id) : undefined;
+      const i = wallId !== undefined ? byWall.get(wallId) : undefined;
+      if (i !== undefined) out[i].meshes.push(o);
+    });
+    return out;
+  }
+
+  /** Hide the exterior walls whose outside faces the camera (only when the set changes). */
+  private updateFacingWalls(force = false): void {
+    const active = this._hideFacing && this.mode !== 'walk' && !this.orthoCamera;
+    if (!active) {
+      if (!this.facingKey && !force) return;
+      this.facingKey = '';
+      for (const f of this.facingWalls ?? []) for (const m of f.meshes) m.visible = (m.userData as { baseVisible?: boolean }).baseVisible ?? true;
+      this.requestRender({ shadows: true });
+      return;
+    }
+    this.facingWalls ??= this.computeFacingWalls();
+    const c = this.camera.position;
+    let key = '+';
+    const hidden: boolean[] = [];
+    for (const f of this.facingWalls) {
+      const h = (c.x - f.mid.x) * f.out.x + (c.z - f.mid.y) * f.out.y > 0;
+      hidden.push(h);
+      key += h ? '1' : '0';
+    }
+    if (key === this.facingKey && !force) return;
+    this.facingKey = key;
+    this.facingWalls.forEach((f, i) => {
+      for (const m of f.meshes) m.visible = ((m.userData as { baseVisible?: boolean }).baseVisible ?? true) && !hidden[i];
+    });
+    this.requestRender({ shadows: true });
   }
 
   /** Outline the meshes of the selected entities (so a 3D-only layout shows what is selected). */
