@@ -351,6 +351,10 @@ registerEntityType({
       if (i === 0 || isKeyFrame(q.key)) return;
       d.text({ x: q.x + 6 * px, y: q.y - 6 * px }, String(i + 1), { px: 10, color: '#6d28d9', bg: 'rgba(255,255,255,0.85)', align: 'left', baseline: 'bottom' });
     });
+    // The Selected Key Frame (Chief: the Selected Edge Handle Fill colour).
+    const picked = pickedFrame.get(path.id);
+    const at = picked !== undefined ? path.points[picked] : undefined;
+    if (at) d.circle(at, 7 * px, { stroke: { color: '#ff8c00', width: 2 } });
   },
 });
 
@@ -436,6 +440,11 @@ export function pickKeyFrame(pathId: string, index: number): void {
   pickedFrame.set(pathId, index);
 }
 
+/** The frame picked on a path (its Selected Key Frame), if any. */
+export function pickedKeyFrame(pathId: string): number | undefined {
+  return pickedFrame.get(pathId);
+}
+
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -481,6 +490,8 @@ export function keyFramesField(app: App, p: WalkPath): Field {
         const pick = (i: number, focus: boolean): void => {
           pickedFrame.set(p.id, Math.max(0, Math.min(n - 1, i)));
           draw(focus);
+          // The plan rings the selected frame.
+          app.editor.requestDraw();
         };
         for (let i = 0; i < n; i++) {
           const key = p.points[i].key;

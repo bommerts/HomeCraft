@@ -24,8 +24,8 @@ import { registerCommand, registerDefaultsSection, registerFeature, registerOver
 import { openDefaultsSection } from '../../core/ui/defaults-dialog';
 import * as ic from '../../core/ui/icons/parts';
 import { findCamera, findPath, pathsOf, viewOf, type ElevationSide } from './data';
-import { pickKeyFrame } from './entities';
-import { addKeyFrameAt, nearestOnPath, pathDuration } from './keys';
+import { pickedKeyFrame, pickKeyFrame } from './entities';
+import { addKeyFrameAt, isKeyFrame, nearestOnPath, pathDuration } from './keys';
 import { formatDuration, samplePath } from './math';
 import { NOTE_TOOLS, SectionNotes, setNotesController } from './notes';
 import { invalidateThumb } from './panel';
@@ -621,6 +621,38 @@ registerCommand({
     const sel = app.selection.find((s) => s.type === 'walkpath')?.id;
     const shown = walkPreviewOpen(app) ? previewPath(app)?.id : undefined;
     void playPathDialog(app, { record: true, pathId: shown ?? sel });
+  },
+});
+
+registerEditTool({
+  id: 'cameras.deleteKeyFrame',
+  icon: ic.svg(
+    ic.p('M2 16c3-1 4-6 8-7s5 2 8-1', 'none', ic.C.purple, 1.4) +
+      ic.r(6.5, 6.5, 5.5, 4.5, ic.C.paper, ic.C.line, 0.9) +
+      ic.p('M12 7.6l2.4-1.3v4.3L12 9.4z', ic.C.line, ic.C.line, 0.7) +
+      ic.l(12.5, 12.5, 18, 18, ic.C.red, 1.6) +
+      ic.l(18, 12.5, 12.5, 18, ic.C.red, 1.6),
+  ),
+  label: 'Delete Key Frame',
+  order: 272.5,
+  types: ['walkpath'],
+  multi: false,
+  views: ['plan'],
+  description: 'Remove the selected key frame (the one nearest where the path was clicked): the camera goes back to following the path there.',
+  enabled: (app, refs) => {
+    const path = findPath(app.store.data, refs[0]?.id ?? '');
+    const i = path ? pickedKeyFrame(path.id) : undefined;
+    return !!path && i !== undefined && isKeyFrame(path.points[i]?.key);
+  },
+  run: (app, refs) => {
+    const id = one(refs, 'walkpath');
+    const i = id ? pickedKeyFrame(id) : undefined;
+    if (!id || i === undefined) return;
+    app.store.commit((d) => {
+      const p = findPath(d, id);
+      if (p?.points[i]) delete p.points[i].key;
+    });
+    app.ui.setHint(`Key frame ${i + 1} removed.`);
   },
 });
 

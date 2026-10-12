@@ -981,7 +981,7 @@ These appear between rows 11 and 12 above.
 | **CAD** (`cad`, `cad-import`) | **CAD to Walls** | → `cad.toWalls` |
 | | Change Line/Arc · Fillet Lines · Chamfer Lines · Trim · Extend · Convert Polyline · Close Polyline · Add Break · Complete Break | MISSING (skip v1; Close Polyline and Add Break are cheap) |
 | **Camera / elevation symbol** (`camera`) | **Open View** (opens or activates its tab) · Update View | cheap: the cameras feature already has "Open View in 3D" |
-| **Walkthrough path** (`walkpath`) | Walkthrough Along Path · Record Walkthrough Along Path · Add Key Frame · Walkthrough Preview · Delete Key Frame · Create Camera View | → `cameras.playPath`, `cameras.recordAlongPath`, `cameras.addKeyFrame`, `cameras.walkPreview`; Create Camera View is in the Walkthrough Preview; key frames are cleared in the path's specification |
+| **Walkthrough path** (`walkpath`) | Walkthrough Along Path · Record Walkthrough Along Path · Add Key Frame · Walkthrough Preview · Delete Key Frame · Create Camera View | → `cameras.playPath`, `cameras.recordAlongPath`, `cameras.addKeyFrame`, `cameras.deleteKeyFrame`, `cameras.walkPreview`; Create Camera View is in the Walkthrough Preview |
 | **Terrain** (`terrain`, `terrain-mod`, `elev-*`, `paved`) | Hole(s) Around Building(s) · Convert to Terrain Feature | MISSING (skip) |
 | **Schedule** (layout or plan) | **Send to Layout** · Open Row Object(s) · Find Object in Plan | → `layout.addSchedule`; the others are cheap |
 | **Material Painter active** | scoping modes **Component · Object · Room · Floor · Plan** [M p.305] | → `materials.scope.component` / `.object` / `.room` / `.floor` / `.plan` |
