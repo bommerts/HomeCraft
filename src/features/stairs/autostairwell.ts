@@ -9,8 +9,8 @@
 import type { App } from '../../core/app';
 import { registerEditTool } from '../../core/edit-tools';
 import * as Ic from '../../core/ui/icons/parts';
-import { cross, dist, dot, norm, polygonArea, pointInPolygon, scale, sub, add, type Vec2 } from '../../core/geometry';
-import { addWallPieces, newId, type PlanData } from '../../core/model';
+import { add, closestOnSegment, cross, detectRooms, dist, dot, labelPoint, norm, polygonArea, pointInPolygon, scale, sub, type Room as GeoRoom, type Vec2 } from '../../core/geometry';
+import { addWallPieces, definesRooms, newId, type PlanData, type RoomTag } from '../../core/model';
 import { findStair, stairInfo, stairsOn } from './heights';
 import { toPlan } from './layout';
 import { stairDefaults, type Stair } from './model';
@@ -58,6 +58,9 @@ export function makeStairwell(d: PlanData, stairId: string): string | null {
   const poly = open.poly;
   const n = poly.length;
   const walls = d.walls.filter((w) => w.levelId === upper.id && w.thickness >= 2.5);
+  // The floor above as it is now: its room-bounding walls and rooms.
+  const roomWalls = d.walls.filter((w) => w.levelId === upper.id && definesRooms(w));
+  const roomsBefore = detectRooms(roomWalls);
   const H = s.railHeight ?? stairDefaults(d).railHeight;
   // Each edge's line: an existing wall's centre line when the wall runs along
   // the edge, else the edge moved out by half a railing.
@@ -98,6 +101,22 @@ export function makeStairwell(d: PlanData, stairId: string): string | null {
     return add(e0.p, scale(e0.u, t));
   };
   const pts = edges.map((_, i) => corner(edges[(i + n - 1) % n], edges[i]));
+  // Room tags inside the opening (or on its railings). A tag whose room is
+  // about the opening's size (a stairwell room drawn by hand) or that names no
+  // room becomes the Stairwell; the tag of a bigger room around the opening
+  // (a hall the stair rises into) keeps its room and moves out of the opening.
+  const inOpening = (p: Vec2): boolean => pointInPolygon(p, poly) || pointInPolygon(p, pts);
+  const openArea = Math.abs(polygonArea(poly));
+  const roomOf = (p: Vec2): GeoRoom | undefined =>
+    roomsBefore.filter((r) => pointInPolygon(p, r.center)).sort((a, b) => Math.abs(polygonArea(a.center)) - Math.abs(polygonArea(b.center)))[0];
+  let tag: RoomTag | undefined;
+  const moved: { tag: RoomTag; room: GeoRoom }[] = [];
+  for (const t of d.roomTags) {
+    if (t.levelId !== upper.id || !inOpening(t.at)) continue;
+    const r = roomOf(t.at);
+    if (!tag && (!r || r.area <= openArea * 1.5)) tag = t;
+    else if (r) moved.push({ tag: t, room: r });
+  }
   for (let i = 0; i < n; i++) {
     const e = edges[i];
     if (e.kind === 'wall') continue;
@@ -107,12 +126,40 @@ export function makeStairwell(d: PlanData, stairId: string): string | null {
     if (e.kind === 'divider') addWallPieces(d, upper.id, a, b, 2, upper.height, { kind: 'divider' });
     else addWallPieces(d, upper.id, a, b, RAIL_T, H, { kind: 'railing', ...(s.railStyle && s.railStyle !== 'balusters' ? { railStyle: s.railStyle } : {}) });
   }
+  // Chief [M p.800]: an Open Below room in the middle of another room is
+  // joined to a wall by an invisible wall, so the room around it is one room
+  // that goes around the stairwell rather than a room drawn over it.
+  const touches = roomWalls.some((w) => pts.some((p, i) => segmentDistance(p, pts[(i + 1) % n], w.a, w.b) < 0.5));
+  if (!touches) {
+    let best: { from: Vec2; to: Vec2; len: number } | null = null;
+    for (const p of pts) {
+      for (const w of roomWalls) {
+        const q = closestOnSegment(p, w.a, w.b);
+        if (q.d < 1 || (best && q.d >= best.len)) continue;
+        // Leave the opening outward, not across it.
+        if (pointInPolygon(add(p, scale(norm(sub(q.point, p)), 1)), pts)) continue;
+        best = { from: p, to: q.point, len: q.d };
+      }
+    }
+    if (best) addWallPieces(d, upper.id, best.from, best.to, 2, upper.height, { kind: 'divider' });
+  }
+  // Tags moved out of the opening go to the biggest part of their old room
+  // outside the stairwell.
+  if (moved.length) {
+    const after = detectRooms(d.walls.filter((w) => w.levelId === upper.id && definesRooms(w)));
+    for (const m of moved) {
+      const parts = after
+        .map((r) => ({ r, at: labelPoint(r.inner) }))
+        .filter(({ at }) => pointInPolygon(at, m.room.center) && !inOpening(at))
+        .sort((a, b) => b.r.area - a.r.area);
+      if (parts.length) m.tag.at = { x: Math.round(parts[0].at.x * 100) / 100, y: Math.round(parts[0].at.y * 100) / 100 };
+    }
+  }
   // The room: Open Below, labelled Stairwell.
-  const inside = interior(poly);
-  let tag = d.roomTags.find((t) => t.levelId === upper.id && pointInPolygon(t.at, poly));
   if (!tag) {
-    tag = { id: newId('r'), levelId: upper.id, at: inside };
-    d.roomTags.push(tag);
+    // First in the list, so it names the stairwell before any stray tag there.
+    tag = { id: newId('r'), levelId: upper.id, at: interior(poly) };
+    d.roomTags.unshift(tag);
   }
   tag.name = 'Stairwell';
   tag.type = 'open-below';
@@ -138,7 +185,7 @@ export function runAutoStairwell(app: App, stairId: string): void {
   let tagId: string | null = null;
   app.store.commit((d) => {
     tagId = makeStairwell(d, stairId);
-  });
+  }, 'Auto Stairwell');
   app.ui.toast(tagId ? 'Stairwell room created on the floor above (Open Below, enclosed by railings).' : 'No stairwell was needed.', tagId ? 'success' : 'info');
 }
 
@@ -201,6 +248,16 @@ registerEditTool({
   appliesTo: (app, refs) => breakable(app, refs).length === refs.length && refs.some((r) => findStair(app.store.data, r.id)?.breakline !== false),
   run: (app, refs) => setBreakline(app, refs, false),
 });
+
+/** Shortest distance between segments ab and cd (0 when they cross). */
+function segmentDistance(a: Vec2, b: Vec2, c: Vec2, e: Vec2): number {
+  const d1 = cross(sub(b, a), sub(c, a));
+  const d2 = cross(sub(b, a), sub(e, a));
+  const d3 = cross(sub(e, c), sub(a, c));
+  const d4 = cross(sub(e, c), sub(b, c));
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return 0;
+  return Math.min(closestOnSegment(a, c, e).d, closestOnSegment(b, c, e).d, closestOnSegment(c, a, b).d, closestOnSegment(e, a, b).d);
+}
 
 function interior(poly: Vec2[]): Vec2 {
   const c = { x: poly.reduce((m, p) => m + p.x, 0) / poly.length, y: poly.reduce((m, p) => m + p.y, 0) / poly.length };

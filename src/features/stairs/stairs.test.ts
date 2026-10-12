@@ -12,7 +12,7 @@ import { wallKinds, type Blocker, type Build3DContext, type WalkSurface } from '
 import '../walls/index';
 import '../rooms/index';
 import './index';
-import { autoStairwellProblem, makeStairwell } from './autostairwell';
+import { autoStairwellProblem, makeStairwell, stairOpening } from './autostairwell';
 import { buildStair } from './build3d';
 import { fitRun, resolveHeights, stairInfo } from './heights';
 import { breakDistance, layoutStair, pathLength, toLocal, toPlan, walkHeightAt } from './layout';
@@ -576,6 +576,51 @@ describe('stairwell openings', () => {
     expect(Math.abs(polygonArea(room!.inner))).toBeGreaterThan(30 * 100);
     expect(store.data.stairs![0].autoStairwell).toBe(false);
     expect(stairwellFor(store.data, store.data.levels[1]).holes).toHaveLength(0);
+  });
+
+  it('Auto Stairwell under a room tag leaves that room alone and makes its own Stairwell room', () => {
+    const d = twoStorey();
+    const f1 = d.levels[0].id;
+    const f2 = d.levels[1].id;
+    box(d, f1, 0, 0, 300, 480);
+    box(d, f2, 0, 0, 300, 480);
+    // A straight stair in the middle of the floor, clear of every wall.
+    const s = stair(d, 'straight', 150, 326, 0, 'st');
+    withStair(d, s);
+    const open = stairOpening(d, s)!;
+    expect(open).not.toBeNull();
+    // The hallway's tag (at its centre) sits inside the stair's opening.
+    const at = { x: open.poly.reduce((m, p) => m + p.x, 0) / open.poly.length, y: open.poly.reduce((m, p) => m + p.y, 0) / open.poly.length };
+    d.roomTags.push({ id: 'hall', levelId: f2, at, name: 'Hall', type: 'hall' });
+    const store = new PlanStore();
+    store.load(d);
+    let tagId: string | null = null;
+    store.commit((x) => {
+      tagId = makeStairwell(x, 'st');
+    });
+    expect(tagId).not.toBeNull();
+    expect(tagId).not.toBe('hall');
+    const hall = store.data.roomTags.find((t) => t.id === 'hall')!;
+    expect(hall.name).toBe('Hall');
+    expect(hall.type).toBe('hall');
+    // The hall's tag left the opening and still names the big room.
+    expect(pointInPolygon(hall.at, open.poly)).toBe(false);
+    const hallRoom = store.rooms(f2).find((r) => r.tag?.id === 'hall');
+    expect(hallRoom).toBeDefined();
+    expect(hallRoom!.area).toBeGreaterThan(200 * 400);
+    // Chief: the stairwell is joined to a wall by an invisible wall, so the hall goes around it.
+    expect(store.data.walls.filter((w) => w.levelId === f2 && w.kind === 'divider').length).toBeGreaterThan(0);
+    expect(hallRoom!.area).toBeLessThan(294 * 474 - Math.abs(polygonArea(open.poly)));
+    expect(pointInPolygon(at, hallRoom!.center)).toBe(false);
+    const well = store.rooms(f2).find((r) => r.tag?.id === tagId)!;
+    expect(well.tag?.type).toBe('open-below');
+    expect(well.area).toBeLessThan(Math.abs(polygonArea(open.poly)) * 1.5);
+    // Settled: another edit keeps both tags where they are.
+    store.commit((x) => {
+      x.settings.northAngle = 10;
+    });
+    expect(store.rooms(f2).find((r) => r.tag?.id === 'hall')!.area).toBeGreaterThan(200 * 400);
+    expect(store.rooms(f2).find((r) => r.tag?.id === tagId)!.tag?.type).toBe('open-below');
   });
 
   it('merges an L stair into one opening and skips guards against walls', () => {
