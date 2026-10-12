@@ -1061,3 +1061,5 @@ placementHooks.push((app, item, o) => {
 // Exposed for tests.
 export const __test = { finishPlacement, setWidth, changeKind, exposureOf, isUndercounter, blindFor, defaultsFamilyOf, BUILTIN_FAMILY };
 export { displayLabel, doorStyleOf, opt };
+/** Countertop runs of a level (moved to context.ts; other features, e.g. fixtures, import it from here). */
+export { runsFor };
