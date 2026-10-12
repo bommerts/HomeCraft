@@ -10,7 +10,7 @@ import type { App } from '../../core/app';
 import '../openings/index';
 import '../door-window-library/index';
 import './index';
-import { Model } from './mesh';
+import { FOLDS, Model } from './mesh';
 import { buildBlinds, buildCurtains, resolveTreatments, treatable, type TreatmentRect, type Treatments } from './treatments';
 import { testKit } from './test-helpers';
 
@@ -40,6 +40,49 @@ describe('treatment geometry', () => {
     const c = built((m) => buildCurtains(m, WINDOW, resolveTreatments({ curtains: 'panels', above: 10, floor: 6 })));
     expect(c.max.y).toBeCloseTo(36 + 48 + 3.5 + 10, 0);
     expect(c.min.y).toBeCloseTo(6, 1);
+  });
+
+  it('shades the folds of pleated fabric smoothly but keeps the hem sharp', () => {
+    const o = { id: 'f', levelId: 'L1', catalogId: 'x', x: 0, y: 0, rotation: 0, width: 1, depth: 1, height: 1, elevation: 0 } as PlacedObject;
+    const pleat = (crease: number): THREE.BufferGeometry => {
+      const m = new Model(o, testKit(o));
+      const front: [number, number][] = [];
+      const back: [number, number][] = [];
+      for (let i = 0; i <= 32; i++) {
+        const x = i * 0.5;
+        const z = 1.5 * Math.sin((x / 4) * Math.PI * 2);
+        front.push([x, z + 0.1]);
+        back.push([x, z - 0.1]);
+      }
+      m.prismXZ('fabric', [...front, ...back.reverse()], 0, 40, 0, crease);
+      return (m.build().children[0] as THREE.Mesh).geometry;
+    };
+    // Fold edges: points of the side faces where the faces meeting there are shaded with different normals.
+    const sideNormals = (g: THREE.BufferGeometry): { creased: number; vertical: number } => {
+      const p = g.getAttribute('position');
+      const n = g.getAttribute('normal');
+      const at = new Map<string, Set<string>>();
+      let vertical = 0;
+      for (let i = 0; i < n.count; i++) {
+        if (Math.abs(n.getY(i)) > 0.99) {
+          vertical++;
+          continue;
+        }
+        const key = `${p.getX(i).toFixed(3)},${p.getY(i).toFixed(3)},${p.getZ(i).toFixed(3)}`;
+        const set = at.get(key) ?? new Set<string>();
+        set.add(`${n.getX(i).toFixed(3)},${n.getZ(i).toFixed(3)}`);
+        at.set(key, set);
+      }
+      return { creased: [...at.values()].filter((s) => s.size > 1).length, vertical };
+    };
+    const flat = sideNormals(pleat(0));
+    const smooth = sideNormals(pleat(FOLDS));
+    expect(flat.creased).toBeGreaterThan(100);
+    // At most the corners where a thin end turns back on a steep fold stay crisp.
+    expect(smooth.creased).toBeLessThanOrEqual(4);
+    // The top and bottom caps keep straight up/down normals.
+    expect(smooth.vertical).toBe(flat.vertical);
+    expect(smooth.vertical).toBeGreaterThan(0);
   });
 
   it('mounts blinds inside the window and lets them down by the lowered percentage', () => {

@@ -6,7 +6,7 @@ import type { App } from '../../../core/app';
 import type { PlacedObject } from '../../../core/model';
 import type { Field, LightSpec } from '../../../core/registry';
 import { defineItem, propOf, setProp, type Sym } from '../define';
-import { clamp, rng, shellProfile, type Model, type P2 } from '../mesh';
+import { clamp, FOLDS, rng, shellProfile, type Model, type P2 } from '../mesh';
 import { FILL, LINE, PLANT_FILL } from '../pen';
 
 const OUT = { fill: FILL, stroke: LINE.outline };
@@ -553,7 +553,7 @@ defineItem({
     for (const [x0, x1] of L.panels) {
       const front = wave(x0, x1, L.zc, L.a, L.lambda, L.t / 2);
       const back = wave(x0, x1, L.zc, L.a, L.lambda, -L.t / 2).reverse();
-      m.prismXZ('fabric', [...front, ...back], 0.5, L.rodY - 0.3);
+      m.prismXZ('fabric', [...front, ...back], 0.5, L.rodY - 0.3, 0, FOLDS);
       // Rings on the rod
       for (let x = x0 + 0.5; x <= x1; x += L.lambda) m.torus('rod', 0.75, 0.1, x, L.rodY, L.zc, 10, 4, Math.PI * 2, { rz: Math.PI / 2 });
     }

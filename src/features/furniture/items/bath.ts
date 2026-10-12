@@ -4,6 +4,7 @@
 // (towel bar 48", grab bar 34" to the bar's centre, paper holder 26").
 
 import { defineItem } from '../define';
+import { FOLDS } from '../mesh';
 import { FILL, LINE } from '../pen';
 
 const CAT = 'Decor/Bath Accessories';
@@ -240,7 +241,7 @@ defineItem({
       pts.push([x, z + 0.08]);
       back.push([x, z - 0.08]);
     }
-    m.prismXZ('curtain', [...pts, ...back.reverse()], 0, y - 0.8);
+    m.prismXZ('curtain', [...pts, ...back.reverse()], 0, y - 0.8, 0, FOLDS);
     for (let i = 0; i <= n; i++) m.torus('metal', 0.7, 0.08, -W / 2 + 1 + ((W * 0.78) * i) / n, y, 0, 10, 4, Math.PI * 2, { rz: Math.PI / 2 });
   },
   draw: (s) => {

@@ -13,7 +13,7 @@ import { registerBuilder3D, registerLayer, registerProps, type Field, type Model
 import { resolve, sideInfo, specFor } from '../door-window-library/resolve';
 import { traits } from '../door-window-library/styles';
 import { openingFrame } from '../openings/index';
-import { clamp, Model } from './mesh';
+import { clamp, FOLDS, Model } from './mesh';
 
 export type CurtainStyle = 'none' | 'panels' | 'panels-closed' | 'valance' | 'sheers' | 'cafe';
 export type BlindStyle = 'none' | 'mini-blinds' | 'blinds' | 'vertical' | 'roller' | 'roman' | 'cellular';
@@ -129,7 +129,7 @@ function pleats(m: Model, slot: string, x0: number, x1: number, y0: number, y1: 
   if (x1 - x0 < 0.5 || y1 - y0 < 0.5) return;
   const front = wave(x0, x1, zc, a, lambda, t / 2);
   const back = wave(x0, x1, zc, a, lambda, -t / 2).reverse();
-  m.prismXZ(slot, [...front, ...back], y0, y1);
+  m.prismXZ(slot, [...front, ...back], y0, y1, 0, FOLDS);
 }
 
 function rod(m: Model, R: number, y: number, z: number, r = 0.55, finials = true): void {
@@ -183,7 +183,8 @@ export function buildCurtains(m: Model, r: TreatmentRect, t: Required<Treatments
     // A gathered valance across the top, in front of the rod.
     const zv = zr + 1.8;
     pleats(m, 'curtain', -R - 2, R + 2, rodY - 13, top + 0.5, zv, 0.8, 3.0);
-    m.box('rod', 2 * R + 4, 0.75, zv + 0.5, 0, top + 0.5, (zv + 0.5) / 2);
+    // The dust board it hangs from, wrapped in the same fabric.
+    m.box('curtain', 2 * R + 4.4, 0.75, zv + 1.1, 0, top + 0.5, (zv + 1.1) / 2);
   }
 }
 

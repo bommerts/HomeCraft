@@ -12,6 +12,9 @@ import type { ModelKit, PlacedObject } from '../../core/registry';
 export type V3 = readonly [number, number, number];
 export type P2 = readonly [number, number];
 
+/** Crease angle (radians) that shades the folds of pleated fabric (curtains, drapes) smoothly; prismXZ keeps the hem and top flat. */
+export const FOLDS = 2.6;
+
 export interface PartOpts {
   /** Rotation about the part's own centre in radians (applied Z, then X, then Y). */
   rx?: number;
@@ -139,6 +142,31 @@ function prep(g: THREE.BufferGeometry, keepUv: boolean): THREE.BufferGeometry {
   geo.morphAttributes = {};
   geo.clearGroups();
   return geo;
+}
+
+/**
+ * Smooth the shading of an extrusion's side walls across edges sharper than
+ * `crease` radians, keeping its caps (ExtrudeGeometry group 0) flat, so
+ * fabric folds read as soft curves while the hem and top stay crisp.
+ */
+function smoothSides(g: THREE.BufferGeometry, crease: number): THREE.BufferGeometry {
+  if (g.index || !g.groups.length) return toCreasedNormals(g, crease);
+  const pos = g.getAttribute('position');
+  const nrm = g.getAttribute('normal');
+  const parts: THREE.BufferGeometry[] = [];
+  for (const gr of g.groups) {
+    const a = Math.max(0, gr.start);
+    const b = Math.min(pos.count, gr.start + gr.count);
+    if (b <= a) continue;
+    let part = new THREE.BufferGeometry();
+    part.setAttribute('position', new THREE.Float32BufferAttribute(Array.from(pos.array).slice(a * 3, b * 3), 3));
+    if (gr.materialIndex === 0 && nrm) part.setAttribute('normal', new THREE.Float32BufferAttribute(Array.from(nrm.array).slice(a * 3, b * 3), 3));
+    else part = toCreasedNormals(part, crease);
+    parts.push(part);
+  }
+  const merged = parts.length ? mergeGeometries(parts, false) : null;
+  for (const p of parts) p.dispose();
+  return merged ?? g;
 }
 
 interface CachedModel {
@@ -307,12 +335,16 @@ export class Model {
     return this.geo(slot, new THREE.BoxGeometry(w, len, t), along(a, b, side));
   }
 
-  /** Extrude a plan outline ([x, z] points) between heights y0 and y1. */
-  prismXZ(slot: string, outline: P2[], y0: number, y1: number, bevel = 0): this {
+  /**
+   * Extrude a plan outline ([x, z] points) between heights y0 and y1.
+   * `crease` (radians) smooths the shading across side faces that meet at a
+   * smaller angle, e.g. the folds of a pleated drape; 0 keeps every face flat.
+   */
+  prismXZ(slot: string, outline: P2[], y0: number, y1: number, bevel = 0, crease = 0): this {
     if (y1 - y0 <= 0.001 || outline.length < 3) return this;
     const shape = new THREE.Shape(outline.map(([x, z]) => new THREE.Vector2(x, -z)));
     const bt = Math.min(bevel, (y1 - y0) / 2 - 0.001);
-    const g = new THREE.ExtrudeGeometry(shape, {
+    let g: THREE.BufferGeometry = new THREE.ExtrudeGeometry(shape, {
       depth: y1 - y0 - 2 * Math.max(bt, 0),
       bevelEnabled: bt > 0,
       bevelThickness: Math.max(bt, 0),
@@ -321,6 +353,11 @@ export class Model {
       bevelSegments: 2,
       curveSegments: 8,
     });
+    if (crease > 0) {
+      const smooth = smoothSides(g, crease);
+      if (smooth !== g) g.dispose();
+      g = smooth;
+    }
     g.rotateX(-Math.PI / 2);
     g.translate(0, y0 + Math.max(bt, 0), 0);
     return this.geo(slot, g);
