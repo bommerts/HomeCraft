@@ -24,6 +24,7 @@ import { camerasOf, findCamera, isSectionView, onAllFloors, sectionClip, toolLab
 import { refitStored } from './entities';
 import { cameraAngleOf, directionOfAngle, headingPitch, lineFrame, sectionDirection, targetFrom, uniqueName } from './math';
 import { runtime } from './runtime';
+import { clipNear, DEFAULT_NEAR } from './views';
 
 /** What a camera dialog edits: a saved camera in the plan, or a detached copy of an unsaved view. */
 export interface CameraTarget {
@@ -149,6 +150,19 @@ function optionsFields(t: CameraTarget, c: SavedCamera): Field[] {
   if (view === 'floor-overview') fields.push(pocheField(t, c));
   if (c.kind === 'perspective') {
     fields.push({ kind: 'number', label: 'Field of View', value: Math.round(c.fov * 10) / 10, min: 10, max: 120, step: 1, unit: '°', set: (v) => t.edit((cc) => (cc.fov = v)) });
+    // Nothing nearer the camera than this is drawn [M p.1189] (e.g. to look through the wall in front of it).
+    fields.push({
+      kind: 'length',
+      label: 'Clip Surfaces Within',
+      value: Math.round(clipNear(c.clipWithin) * 100) / 100,
+      min: 0.5,
+      max: 20000,
+      set: (v) =>
+        t.edit((cc) => {
+          if (Math.abs(v - DEFAULT_NEAR) < 1e-6) delete cc.clipWithin;
+          else cc.clipWithin = clipNear(v);
+        }),
+    });
   }
   // [M p.1189, p.1205]: exterior walls facing an outside camera (with their doors and windows) are left out.
   fields.push({

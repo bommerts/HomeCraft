@@ -64,6 +64,8 @@ declare module '../../core/shared' {
     noLabel?: boolean;
     /** CAMERA panel › Hide Camera-Facing Exterior Walls (3D › Camera View Options). */
     hideFacing?: boolean;
+    /** CAMERA panel › Clip Surfaces Within: nothing nearer the camera than this is drawn (inches; perspective views). */
+    clipWithin?: number;
   }
 }
 

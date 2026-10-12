@@ -87,6 +87,14 @@ export interface SceneSpec {
   hideFacing?: boolean;
 }
 
+/** Default nearest distance drawn in a perspective view (inches). */
+export const DEFAULT_NEAR = 2;
+
+/** The near clip of a perspective camera for a Clip Surfaces Within distance. */
+export function clipNear(within: number | undefined): number {
+  return typeof within === 'number' && Number.isFinite(within) ? Math.max(0.5, Math.min(within, 20000)) : DEFAULT_NEAR;
+}
+
 const NO_SPEC: SceneSpec = {
   clips: [],
   poche: false,
@@ -204,7 +212,7 @@ export class CameraViews {
   escHandlers: (() => boolean)[] = [];
 
   private spec: SceneSpec = NO_SPEC;
-  private saved: { fov: number; maxPolar: number; minDist: number; maxDist: number; enabled: boolean } | null = null;
+  private saved: { fov: number; near: number; maxPolar: number; minDist: number; maxDist: number; enabled: boolean } | null = null;
   private earth: THREE.Group | null = null;
   private caps: THREE.Mesh | null = null;
   private readonly capMat = new THREE.MeshBasicMaterial({ color: POCHE_COLOR, side: THREE.DoubleSide, fog: false, toneMapped: false });
@@ -1176,6 +1184,7 @@ export class CameraViews {
     if (!this.saved) {
       this.saved = {
         fov: v.perspCamera.fov,
+        near: v.perspCamera.near,
         maxPolar: Math.PI / 2 - 0.03,
         minDist: v.orbit.minDistance,
         maxDist: v.orbit.maxDistance,
@@ -1190,6 +1199,7 @@ export class CameraViews {
     const s = this.saved;
     if (!s) return;
     v.perspCamera.fov = s.fov;
+    v.perspCamera.near = s.near;
     v.perspCamera.updateProjectionMatrix();
     v.orbit.maxPolarAngle = s.maxPolar;
     v.orbit.minDistance = s.minDist;
@@ -1229,7 +1239,7 @@ export class CameraViews {
   }
 
   /** Look through a perspective camera (position, target, vertical FOV). */
-  private setPerspectiveCamera(position: THREE.Vector3, target: THREE.Vector3, fov: number): void {
+  private setPerspectiveCamera(position: THREE.Vector3, target: THREE.Vector3, fov: number, near = DEFAULT_NEAR): void {
     const v = this.v;
     this.stopOrbitMomentum();
     if (v.orthoCamera) {
@@ -1242,6 +1252,8 @@ export class CameraViews {
     }
     const pc = v.perspCamera;
     pc.fov = Math.max(5, Math.min(140, fov));
+    // Clip Surfaces Within.
+    pc.near = clipNear(near);
     pc.updateProjectionMatrix();
     pc.position.copy(position);
     v.orbit.target.copy(target);
@@ -1336,7 +1348,7 @@ export class CameraViews {
         base.iso = cam.iso;
       }
     } else {
-      this.setPerspectiveCamera(pos, tgt, cam.fov);
+      this.setPerspectiveCamera(pos, tgt, cam.fov, cam.clipWithin);
       if (view === 'camera') base.levelId = cam.levelId;
     }
     base.spec = this.specFor(cam);
@@ -1488,6 +1500,13 @@ export class CameraViews {
       a.spec = this.sectionSpec(a.section, a.kind, look);
     } else if (a.kind === 'camera' && cam) {
       a.spec = this.specFor(cam);
+      // Clip Surfaces Within follows the saved camera (an edit, undo or redo).
+      const pc = this.v.perspCamera;
+      const near = clipNear(cam.clipWithin);
+      if (!this.v.orthoCamera && Math.abs(pc.near - near) > 1e-6) {
+        pc.near = near;
+        pc.updateProjectionMatrix();
+      }
     } else if (a.kind === 'ortho-overview' || a.kind === 'isometric' || a.kind === 'overview') {
       a.spec = this.withLook({ ...NO_SPEC }, look, 'sky', true);
     } else return;
@@ -1594,6 +1613,8 @@ export class CameraViews {
     v.orbit.minDistance = 1;
     v.orbit.maxDistance = 200000;
     v.orbit.maxPolarAngle = Math.PI - 0.02;
+    v.perspCamera.near = DEFAULT_NEAR;
+    v.perspCamera.updateProjectionMatrix();
     this.setActive({ kind, camId: null, title, ortho: false, spec: { ...NO_SPEC, ...spec }, pathId });
   }
 
@@ -1763,6 +1784,8 @@ export class CameraViews {
     } else target = { x: v.orbit.target.x, y: v.orbit.target.y, z: v.orbit.target.z };
     const interior = v.mode === 'walk' || a?.kind === 'camera' || a?.kind === 'playback';
     const cam: SavedCamera = { id: newCameraId(), name, kind: 'perspective', position, target, fov: pc.fov };
+    // Clip Surfaces Within, when the view sets one.
+    if (Math.abs(pc.near - DEFAULT_NEAR) > 1e-6 && v.mode !== 'walk') cam.clipWithin = pc.near;
     this.copyLook(cam);
     if (a?.kind === 'floor-overview') {
       cam.view = 'floor-overview';
@@ -2004,6 +2027,7 @@ export class CameraViews {
     } else if (!a.ortho) {
       const pc = v.perspCamera;
       pc.fov = Math.max(5, Math.min(140, cam.fov));
+      pc.near = clipNear(cam.clipWithin);
       pc.updateProjectionMatrix();
       pc.position.set(cam.position.x, cam.position.y, cam.position.z);
       v.orbit.target.set(cam.target.x, cam.target.y, cam.target.z);
@@ -2036,7 +2060,7 @@ export class CameraViews {
       c.updateMatrixWorld();
       return c;
     }
-    const c = new THREE.PerspectiveCamera(Math.max(5, Math.min(140, cam.fov)), aspect, 2, 60000);
+    const c = new THREE.PerspectiveCamera(Math.max(5, Math.min(140, cam.fov)), aspect, clipNear(cam.clipWithin), 60000);
     c.position.set(cam.position.x, cam.position.y, cam.position.z);
     c.lookAt(cam.target.x, cam.target.y, cam.target.z);
     c.updateMatrixWorld();
