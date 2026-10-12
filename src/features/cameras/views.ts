@@ -2174,6 +2174,10 @@ export class CameraViews {
     if (e.key !== 'Escape' || e.defaultPrevented || isDialogOpen() || isTyping(e)) return;
     // An open menu or popover takes Esc first.
     if (document.querySelector('.menu-dropdown, .popover')) return;
+    // Workspace views (Layout, Materials List) handle their own Esc: placing a
+    // view in the middle of the page, clearing a selection, cancelling a tool.
+    const layout = this.app.layout;
+    if (layout !== 'plan' && layout !== 'split' && layout !== '3d' && layout !== 'walk') return;
     for (const h of this.escHandlers) {
       if (h()) {
         e.preventDefault();
