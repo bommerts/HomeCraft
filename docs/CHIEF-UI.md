@@ -505,7 +505,8 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | ——— North Pointer | → `north-arrow` |
 | Sun Angle | MISSING (cheap: a placeable sun symbol whose Open Object runs `rendering.sun.settings`) |
 | Plan Footprint | MISSING (cheap: polyline around the exterior walls) |
-| CAD Detail · CAD Detail From View · CAD Detail Management · CAD Blocks ▸ · Patterns ▸ · Current CAD Layer · Auto Detail | MISSING (skip) |
+| CAD Block Management | → `cad.blockManagement` (rename, insert); the Edit Toolbar has Make CAD Block `cad.makeBlock` and Explode CAD Block `cad.explodeBlock` |
+| CAD Detail · CAD Detail From View · CAD Detail Management · CAD Blocks ▸ Add Insertion Point · Patterns ▸ · Current CAD Layer · Auto Detail | MISSING (skip) |
 
 ### 2.6 Tools
 

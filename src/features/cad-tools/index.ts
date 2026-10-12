@@ -5,7 +5,8 @@
 // 'cad-construction' layers; object snaps (ends,
 // midpoints, centres, quadrants, intersections, perpendicular, on object);
 // CAD edit tools (break, join, fillet, chamfer, trim, extend, change
-// line/arc, convert, offset); Edit > Stretch CAD; Default Settings > CAD.
+// line/arc, convert, offset); Edit > Stretch CAD; CAD blocks (Make /
+// Explode CAD Block, CAD Block Management); Default Settings > CAD.
 
 import { registerLayer, registerToolGroup } from '../../core/registry';
 import './data';
@@ -14,6 +15,7 @@ import './entity';
 import './tools';
 import './arcs';
 import './stretch';
+import './blocks';
 import './edit';
 import './defaults';
 

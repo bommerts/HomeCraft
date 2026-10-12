@@ -547,7 +547,8 @@ const CAD: MenuSpec[] = [
   X('CAD Detail'),
   X('CAD Detail From View'),
   X('CAD Detail Management'),
-  M('CAD Bloc&ks', []),
+  M('CAD Bloc&ks', [X('Add Insertion Point')]),
+  I('CAD Block Mana&gement…', 'cad.blockManagement'),
   M('Patt&erns', []),
   X('Current CAD Layer'),
   X('Auto Detail'),
@@ -1096,6 +1097,7 @@ export const PLACED_ELSEWHERE: Readonly<Record<string, string>> = {
   'tool:edit-parallel': 'Edit Toolbar: Make Parallel/Perpendicular click mode',
   'tool:edit-reflect': 'Edit Toolbar: Reflect About Object click mode',
   'tool:edit-cad-pick': 'Edit Toolbar: CAD edit click modes (Add Break, Join, Fillet, Chamfer, Trim, Extend)',
+  'tool:edit-insert-cad-block': 'CAD > CAD Block Management: Insert click mode',
 };
 
 /** Refs the dynamic open-view list falls back to when there are no view tabs. */
