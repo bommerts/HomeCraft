@@ -256,6 +256,20 @@ describe('hotkeys', () => {
     expect(hk.toElectronAccelerator('')).toBeUndefined();
     expect(hk.toElectronAccelerator('Ctrl+Wheel')).toBeUndefined();
   });
+
+  it('shows no accelerator without Cmd or Alt in the macOS menu bar, which would take the key from the page', () => {
+    const mac = { desktop: true, mac: true, native: true };
+    const win = { desktop: true, mac: false, native: true };
+    expect(model.nativeAccelerator('Shift+Q', mac)).toBeUndefined();
+    expect(model.nativeAccelerator('W', mac)).toBeUndefined();
+    expect(model.nativeAccelerator('Delete', mac)).toBeUndefined();
+    expect(model.nativeAccelerator('Ctrl+S', mac)).toBe('CmdOrCtrl+S');
+    expect(model.nativeAccelerator('Alt+Q', mac)).toBe('Alt+Q');
+    expect(model.nativeAccelerator('Shift+Q', win)).toBe('Shift+Q');
+    const { tops } = model.resolveMenus(fakeApp(), mac);
+    expect(find(tops, ['Build', 'Wall', 'Straight Exterior Wall'])?.accelerator).toBeUndefined();
+    expect(find(tops, ['File', 'Save'])?.accelerator).toBe('CmdOrCtrl+S');
+  });
 });
 
 describe('key router', () => {
