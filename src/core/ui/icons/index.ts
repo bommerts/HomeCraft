@@ -40,6 +40,9 @@ const PREFIX_RULES: [string, () => string][] = [
   ['view3d.keyDolly', () => ICONS['view3d.dolly']],
   ['view3d.', () => ICONS['view3d.orbit']],
   ['view.actionHistory', () => ICONS['edit.undo']],
+  // Layer Painter / Layer Eyedropper (core/plan-layers.ts).
+  ['layer-painter', () => ICONS['edit.objectLayer']],
+  ['layer-eyedropper', () => ICONS['paint-eyedropper']],
   ['dwl.place.door-', MOTIFS.hinged],
   ['dwl.place.window-', MOTIFS.winFront],
   ['dwl.place.opening-', MOTIFS.doorway],

@@ -302,6 +302,8 @@ const EXTENDED_ROW2: RowSpec = [
   ANNOT,
   MATS,
   { id: 'rendering', label: 'Rendering', items: [F.technique] },
+  // Tools > Layer Settings (core/plan-layers.ts).
+  { id: 'layerTools', label: 'Layers', items: ['layer-painter', 'layer-eyedropper'] },
   SIDE,
 ];
 

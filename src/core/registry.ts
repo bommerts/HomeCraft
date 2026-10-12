@@ -33,6 +33,11 @@ class Registry<T extends { id: string }> {
   get(id: string): T | undefined {
     return this.map.get(id);
   }
+  /** Unregister an id (e.g. a user-defined layer that was deleted). */
+  remove(id: string): void {
+    if (!this.map.delete(id)) return;
+    for (const fn of this.listeners) fn();
+  }
   all(): T[] {
     return [...this.map.values()];
   }

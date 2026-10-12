@@ -343,6 +343,9 @@ export class BuildContext implements Build3DContext {
    * `meta` sets that key.
    */
   add(obj: THREE.Object3D, meta: MeshMeta): void {
+    // An entity the user put on another layer (core/plan-layers) shows and hides with that layer.
+    const over = meta.ref ? this.plan.objectLayers?.[`${meta.ref.type}:${meta.ref.id}`] : undefined;
+    if (over) meta = { ...meta, layer: over };
     obj.updateMatrixWorld(true);
     const shadows = meta.shadows !== false;
     const defined = Object.fromEntries(Object.entries(meta).filter(([, val]) => val !== undefined));

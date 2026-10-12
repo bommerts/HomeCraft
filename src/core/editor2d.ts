@@ -11,6 +11,7 @@ import { add, closestOnSegment, dist, samePoint, sub, v, type Vec2 } from './geo
 import { beginFrame, hitTest, HOVER_COLOR, primsInRect, refsCenter, renderPrims, SELECT_COLOR, watchPixelRatio, type Rect, type RenderOptions } from './render2d';
 import type { PlanData } from './model';
 import { installPlanHistory } from './plan-history';
+import { applyLayerOverrides, layerOverride, syncUserLayers } from './plan-layers';
 // --- Agent E: Chief Architect plan look, edit handles and view colours
 import { applyPlanStyle } from './plan-style';
 import { entityCenter, handleCursor, handleProviders, hideStacked, toolCursor, type PlanHandle } from './plan-handles';
@@ -69,7 +70,7 @@ export type PressHook = (app: App, e: ToolPointer, hit: EntityRef | null) => (()
 
 interface Clipboard {
   levelId: string;
-  items: { type: string; data: unknown }[];
+  items: { type: string; data: unknown; layer?: string }[];
   /** Centre of the copied objects (Paste mode places it under the pointer). */
   center: Vec2 | null;
 }
@@ -194,6 +195,9 @@ export class PlanEditor {
     watchPixelRatio(() => this.resize());
     // Preferences > General > Undo / Maximum Undos, and Action History step names.
     installPlanHistory(app);
+    // The plan's user-defined layers are registered as layers.
+    syncUserLayers(app.store.data);
+    app.store.onChange(() => syncUserLayers(app.store.data));
     canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
     canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
     canvas.addEventListener('pointerup', (e) => this.onPointerUp(e));
@@ -413,6 +417,8 @@ export class PlanEditor {
           }
         }
       }
+      // Objects the user put on another layer (Specification > Layer, Layer Painter).
+      applyLayerOverrides(store.data, d.prims);
       return d.prims;
     };
     if (!print) {
@@ -879,7 +885,7 @@ export class PlanEditor {
       const t = entityTypes.get(r.type);
       if (!t?.copy || !t.paste) continue;
       const data = t.copy(this.app, r.id, selection);
-      if (data !== undefined && data !== null) items.push({ type: r.type, data: JSON.parse(JSON.stringify(data)) });
+      if (data !== undefined && data !== null) items.push({ type: r.type, data: JSON.parse(JSON.stringify(data)), layer: layerOverride(this.app.store.data, r) });
     }
     if (!items.length) return false;
     this.clipboard = { levelId: this.app.levelId, items, center: refsCenter(this.prims, selection) };
@@ -921,6 +927,7 @@ export class PlanEditor {
           const t = entityTypes.get(it.type);
           const id = t?.paste?.(d, JSON.parse(JSON.stringify(it.data)), this.app.levelId, delta);
           if (id) created.push({ type: it.type, id });
+          if (id && it.layer) (d.objectLayers ??= {})[`${it.type}:${id}`] = it.layer;
         }
       });
     } catch (err) {
@@ -963,6 +970,7 @@ export class PlanEditor {
         const t = entityTypes.get(it.type);
         const id = t?.paste?.(d, JSON.parse(JSON.stringify(it.data)), this.app.levelId, delta);
         if (id) created.push({ type: it.type, id });
+        if (id && it.layer) (d.objectLayers ??= {})[`${it.type}:${id}`] = it.layer;
       }
     }, 'Paste');
     this.setSelection(created.filter((r) => entityTypes.get(r.type)?.exists(this.app, r.id)));
