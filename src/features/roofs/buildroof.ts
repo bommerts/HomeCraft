@@ -46,6 +46,7 @@ export function storeRoofSettings(s: Record<string, unknown>, f: RoofSettings): 
   s.roofSameEaves = f.sameEaves;
   s.roofMinAlcove = f.minAlcove;
   s.roofCut = f.cut;
+  s.roofFlushEave = f.flushEave;
   s.roofRidgeCaps = f.ridgeCaps;
   s.roofGutterStyle = f.gutterStyle;
   s.roofRafterTails = f.rafterTails;
@@ -160,6 +161,7 @@ export function buildRoofPanels(f: BuildRoofForm, changed: () => void): PanelDef
             set: (v) => (f.cut = v === 'square' ? 'square' : 'plumb'),
           },
           cb('Boxed Eave', f.soffit === 'boxed', again((v) => (f.soffit = v ? 'boxed' : 'sloped'))),
+          ...(f.soffit === 'boxed' ? [cb('Flush Eave', f.flushEave, (v) => (f.flushEave = v))] : []),
         ],
       },
       {

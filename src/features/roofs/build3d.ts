@@ -68,6 +68,23 @@ interface Cut {
   /** Height of the flat soffit. */
   y: number;
   boxed: boolean;
+  /**
+   * Flush Eave: the box stops at the gable walls, between these distances
+   * along the baseline (from baseA); outside, the rake overhang keeps its
+   * sloped soffit. Absent: the box runs out to the gable fascia.
+   */
+  s0?: number;
+  s1?: number;
+}
+
+/** A point's distance along a plane's baseline from baseA. */
+const alongOfPlane = (plane: RoofPlane, p: Vec2): number => (p.x - plane.baseA.x) * plane.up.y - (p.y - plane.baseA.y) * plane.up.x;
+
+/** Is p within a flush box's run along the eave (always, without Flush Eave)? */
+function inBox(cut: Cut, plane: RoofPlane, p: Vec2): boolean {
+  if (cut.s0 === undefined && cut.s1 === undefined) return true;
+  const s = alongOfPlane(plane, p);
+  return s >= (cut.s0 ?? -Infinity) - 1e-6 && s <= (cut.s1 ?? Infinity) + 1e-6;
 }
 
 export interface Slab {
@@ -161,8 +178,29 @@ export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): 
       // A level box needs one eave height: a plane stepped down over a bump-out gets sloped soffits.
       // Dormer roofs keep open eaves, their rafter tails cut plumb at the fascia height.
       const boxed = !plane.dormerId && rs.soffit === 'boxed' && dEave < -2 && dHigh - dEave < 1;
-      if (boxed) cut = { d: 0, y: eaveTop - Math.max(F, 1), boxed: true };
-      else if (rs.cut === 'square') {
+      if (boxed) {
+        cut = { d: 0, y: eaveTop - Math.max(F, 1), boxed: true };
+        if (rs.flushEave) {
+          // Flush Eave: at an end of the eave where a rake (gable) begins, stop the box at the wall line.
+          const sb = alongOfPlane(plane, plane.baseB);
+          const lo = Math.min(0, sb);
+          const hi = Math.max(0, sb);
+          const n = outline.length;
+          for (let i = 0; i < n; i++) {
+            if (kinds[i] !== 'eave') continue;
+            const ends: [Vec2, LineKind][] = [
+              [outline[i], kinds[(i - 1 + n) % n]],
+              [outline[(i + 1) % n], kinds[(i + 1) % n]],
+            ];
+            for (const [pt, kind] of ends) {
+              if (kind !== 'rake') continue;
+              const s = alongOfPlane(plane, pt);
+              if (s < lo - 0.5) cut.s0 = lo;
+              else if (s > hi + 0.5) cut.s1 = hi;
+            }
+          }
+        }
+      } else if (rs.cut === 'square') {
         // Rafter tails cut square to the slope: the end face leans back by k*T/(1+k^2).
         const shift = (k * T) / (1 + k * k);
         const line = dEave + shift;
@@ -174,25 +212,37 @@ export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): 
     }
   }
   const under = (p: Vec2, flat?: boolean): number => {
-    const inFlat = flat ?? (cut ? dOf(p) < cut.d : false);
+    const inFlat = (flat ?? (cut ? dOf(p) < cut.d : false)) && (!cut || inBox(cut, plane, p));
     if (cut && inFlat) return cut.boxed ? cut.y : Math.max(h(p) - T, cut.y);
     return h(p) - T;
   };
   return { plane, outline, kinds, h, under, dOf, cut, foot };
 }
 
-/** Pieces of edge p-q split where it crosses the soffit cut, with the side each piece is on. */
+/** Pieces of edge p-q split where it crosses the soffit cut (and a flush box's ends), with the side each piece is on. */
 function edgePieces(s: Slab, p: Vec2, q: Vec2): { a: Vec2; b: Vec2; flat: boolean; start: boolean; end: boolean }[] {
-  if (!s.cut) return [{ a: p, b: q, flat: false, start: true, end: true }];
-  const dp = s.dOf(p) - s.cut.d;
-  const dq = s.dOf(q) - s.cut.d;
-  if (dp < 0 === dq < 0 || Math.abs(dp - dq) < 1e-9) return [{ a: p, b: q, flat: dp + dq < 0, start: true, end: true }];
-  const t = dp / (dp - dq);
-  const x = add(p, scale(sub(q, p), t));
-  return [
-    { a: p, b: x, flat: dp < 0, start: true, end: false },
-    { a: x, b: q, flat: dq < 0, start: false, end: true },
-  ];
+  const cut = s.cut;
+  if (!cut) return [{ a: p, b: q, flat: false, start: true, end: true }];
+  const ts: number[] = [];
+  const crossing = (fp: number, fq: number): void => {
+    if (fp < 0 !== fq < 0 && Math.abs(fp - fq) > 1e-9) {
+      const t = fp / (fp - fq);
+      if (t > 1e-6 && t < 1 - 1e-6) ts.push(t);
+    }
+  };
+  crossing(s.dOf(p) - cut.d, s.dOf(q) - cut.d);
+  for (const sx of [cut.s0, cut.s1]) if (sx !== undefined) crossing(alongOfPlane(s.plane, p) - sx, alongOfPlane(s.plane, q) - sx);
+  ts.sort((x, y) => x - y);
+  const at = (t: number): Vec2 => add(p, scale(sub(q, p), t));
+  const cuts = [0, ...ts, 1];
+  const out: { a: Vec2; b: Vec2; flat: boolean; start: boolean; end: boolean }[] = [];
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const a = i === 0 ? p : at(cuts[i]);
+    const b = i + 2 === cuts.length ? q : at(cuts[i + 1]);
+    const mid = at((cuts[i] + cuts[i + 1]) / 2);
+    out.push({ a, b, flat: s.dOf(mid) < cut.d && inBox(cut, s.plane, mid), start: i === 0, end: i + 2 === cuts.length });
+  }
+  return out;
 }
 
 interface SlabMats {
@@ -202,6 +252,35 @@ interface SlabMats {
   topKey: string;
   soffitKey: string;
   fasciaKey: string;
+}
+
+/** Flush Eave: close a boxed eave's ends at the gable walls (and the rake soffit's side that hangs below the box). */
+function buildBoxEnds(gb: GeoBuilder, s: Slab, mats: SlabMats): void {
+  const cut = s.cut;
+  if (!cut?.boxed) return;
+  const { plane } = s;
+  const along = { x: plane.up.y, y: -plane.up.x };
+  const k = plane.pitch / 12;
+  const T = Math.max(0.5, plane.thickness);
+  const dE = Math.min(...s.outline.map((p) => s.dOf(p)));
+  const ends: [number | undefined, 1 | -1][] = [
+    [cut.s0, -1],
+    [cut.s1, 1],
+  ];
+  for (const [sx, sign] of ends) {
+    if (sx === undefined) continue;
+    const P = (d: number): Vec2 => add(add(plane.baseA, scale(along, sx)), scale(plane.up, d));
+    const und = (d: number): number => s.h(P(d)) - T;
+    // Where the sloped underside comes down to the box's bottom.
+    const dStar = k > 1e-9 ? (cut.y - und(0)) / k : -Infinity;
+    const out = v3(along.x * sign, 0, along.y * sign);
+    const d0 = Math.max(dE, dStar);
+    if (d0 < -0.01) gb.quad(mats.soffit, mats.soffitKey, at(P(d0), cut.y), at(P(0), cut.y), at(P(0), und(0)), at(P(d0), und(d0)), out);
+    if (dStar > dE + 0.01) {
+      const d1 = Math.min(dStar, 0);
+      gb.tri(mats.soffit, mats.soffitKey, at(P(dE), und(dE)), at(P(dE), cut.y), at(P(d1), cut.y), v3(-out.x, 0, -out.z));
+    }
+  }
 }
 
 /** Top, underside, edge faces of one plane (own UVs: u along the eave, v up the slope). */
@@ -215,15 +294,33 @@ export function buildSlab(gb: GeoBuilder, s: Slab, mats: SlabMats, holes: Vec2[]
   gb.polygon(mats.top, mats.topKey, outline, holesCcw, (p) => at(p, h(p)), v3(0, 1, 0), uvTop);
   // Underside: flat soffit outside the cut, sloped elsewhere.
   if (s.cut) {
-    const c = dot(plane.baseA, up) + s.cut.d;
+    const cut = s.cut;
+    const c = dot(plane.baseA, up) + cut.d;
     const slopedPart = clipHalfPlane(outline, up, c);
-    const flatPart = clipHalfPlane(outline, scale(up, -1), -c);
-    const inSloped = (hole: Vec2[]): boolean => hole.every((p) => s.dOf(p) >= s.cut!.d - 0.01);
+    let flatPart = clipHalfPlane(outline, scale(up, -1), -c);
+    const inSloped = (hole: Vec2[]): boolean => hole.every((p) => s.dOf(p) >= cut.d - 0.01);
     if (slopedPart.length >= 3) gb.polygon(mats.soffit, mats.soffitKey, slopedPart, holesCcw.filter(inSloped), (p) => at(p, s.under(p, false)), v3(0, -1, 0), uvTop);
+    // Flush Eave: past the box's ends the rake overhang keeps its sloped soffit.
+    const a0 = dot(plane.baseA, along);
+    const below = flatPart;
+    if (cut.s0 !== undefined) {
+      const rest = clipHalfPlane(below, scale(along, -1), -(a0 + cut.s0));
+      if (rest.length >= 3) gb.polygon(mats.soffit, mats.soffitKey, rest, [], (p) => at(p, s.under(p, false)), v3(0, -1, 0), uvTop);
+      flatPart = clipHalfPlane(flatPart, along, a0 + cut.s0);
+    }
+    if (cut.s1 !== undefined) {
+      const rest = clipHalfPlane(below, along, a0 + cut.s1);
+      if (rest.length >= 3) gb.polygon(mats.soffit, mats.soffitKey, rest, [], (p) => at(p, s.under(p, false)), v3(0, -1, 0), uvTop);
+      flatPart = clipHalfPlane(flatPart, scale(along, -1), -(a0 + cut.s1));
+    }
     if (flatPart.length >= 3) gb.polygon(mats.soffit, mats.soffitKey, flatPart, holesCcw.filter((x) => !inSloped(x)), (p) => at(p, s.under(p, true)), v3(0, -1, 0), uvTop);
-    if (s.cut.boxed) {
+    if (cut.boxed) buildBoxEnds(gb, s, mats);
+    if (cut.boxed) {
       // The inner face of the box, just outside the wall line.
-      for (const [t0, t1] of lineInside(outline, plane.baseA, along)) {
+      for (let [t0, t1] of lineInside(outline, plane.baseA, along)) {
+        t0 = Math.max(t0, cut.s0 ?? -Infinity);
+        t1 = Math.min(t1, cut.s1 ?? Infinity);
+        if (t1 - t0 < 0.01) continue;
         const a = add(add(plane.baseA, scale(along, t0)), scale(up, -0.25));
         const b = add(add(plane.baseA, scale(along, t1)), scale(up, -0.25));
         const top = plane.baseHeight - plane.thickness;

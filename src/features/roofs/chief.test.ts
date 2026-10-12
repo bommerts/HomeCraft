@@ -8,11 +8,11 @@ import { addLevel, addWall, emptyPlan, PlanStore, type PlanData, type Wall } fro
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { buildRoofPanels, storeRoofSettings, type BuildRoofForm } from './buildroof';
 import { analyzeRoof } from './analysis';
-import { downspoutSpots, gutterRuns, returnFloor } from './build3d';
+import { downspoutSpots, gutterRuns, returnFloor, slabFor } from './build3d';
 import { generateRoofPlanes, rebuildAutoRoof } from './generate';
 import { joinOutline } from './join';
 import { planeHeights, setPlaneHeight, setPlaneOverhang, setPlanePitch } from './planeedit';
-import { degreesToPitch, pitchText, pitchToDegrees, roofSettings, verticalThickness, type BayRoof, type RoofReturn, type WallRoofDirectives } from './types';
+import { degreesToPitch, pitchText, pitchToDegrees, planeSettings, roofSettings, verticalThickness, type BayRoof, type RoofReturn, type WallRoofDirectives } from './types';
 import './normalize';
 
 const ft = (n: number): number => n * 12;
@@ -253,6 +253,38 @@ describe('Bay/Box/Bow roof options', () => {
     const diagonal = (ps: RoofPlane[]): number => ps.filter((p) => Math.abs(p.up.x) > 0.1 && Math.abs(p.up.y) > 0.1).length;
     expect(diagonal(planes)).toBe(0);
     expect(diagonal(generateRoofPlanes(withBay()))).toBe(2);
+  });
+});
+
+describe('Flush Eave', () => {
+  const slabs = (d: PlanData): ReturnType<typeof slabFor>[] => {
+    const planes = generateRoofPlanes(d).map((p, i) => ({ ...p, id: `p${i}` }));
+    const { kinds } = analyzeRoof(planes);
+    return planes.map((p, i) => slabFor(p, kinds[i], planeSettings(roofSettings(d.settings), p)));
+  };
+
+  it('stops a gable roof’s boxed eave at the gable walls', () => {
+    const d = plan(RECT, (i) => (i === 1 || i === 3 ? { gable: true } : undefined));
+    for (const s of slabs(d)) expect(s.cut?.s0 ?? s.cut?.s1).toBeUndefined();
+    d.settings.roofFlushEave = true;
+    for (const s of slabs(d)) {
+      expect(s.cut?.boxed).toBe(true);
+      const [lo, hi] = [s.cut!.s0!, s.cut!.s1!].sort((x, y) => x - y);
+      // The box spans the 40' eave wall exactly (outer faces 6" walls: 40' + 6").
+      expect(hi - lo).toBeCloseTo(ft(40) + 6, 3);
+      // Under the rake overhang the soffit slopes; under the box it is flat.
+      const s0 = s.cut!.s0!;
+      const out = { x: s.plane.baseA.x + (s0 - 6) * s.plane.up.y - 9 * s.plane.up.x, y: s.plane.baseA.y - (s0 - 6) * s.plane.up.x - 9 * s.plane.up.y };
+      const inn = { x: s.plane.baseA.x + (s0 + 6) * s.plane.up.y - 9 * s.plane.up.x, y: s.plane.baseA.y - (s0 + 6) * s.plane.up.x - 9 * s.plane.up.y };
+      expect(s.under(inn)).toBeCloseTo(s.cut!.y, 6);
+      expect(s.under(out)).toBeCloseTo(s.h(out) - s.plane.thickness, 6);
+    }
+  });
+
+  it('leaves a hip roof’s boxes meeting at the corners', () => {
+    const d = plan(RECT);
+    d.settings.roofFlushEave = true;
+    for (const s of slabs(d)) expect(s.cut?.s0 ?? s.cut?.s1).toBeUndefined();
   });
 });
 

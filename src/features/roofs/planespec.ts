@@ -168,6 +168,7 @@ function sectionsFor(app: App, p: RoofPlane): PropSection[] {
     },
     { kind: 'checkbox', label: 'Boxed Eave', value: eff.soffit === 'boxed', set: (v) => setOpt('soffit', v ? 'boxed' : 'sloped') },
   ];
+  if (eff.soffit === 'boxed') options.push({ kind: 'checkbox', label: 'Flush Eave', value: eff.flushEave, set: (v) => setOpt('flushEave', v) });
   if (p.options) options.push({ kind: 'button', label: 'Use Build Roof Defaults', run: () => edit((x) => delete x.options) });
 
   const area = planeArea(p);

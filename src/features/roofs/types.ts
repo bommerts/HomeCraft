@@ -154,6 +154,7 @@ export interface RoofSupply {
 export interface RoofPlaneOptions {
   soffit?: SoffitStyle;
   cut?: 'plumb' | 'square';
+  flushEave?: boolean;
   gutters?: boolean;
   frieze?: boolean;
   shadowBoards?: boolean;
@@ -198,6 +199,8 @@ declare module '../../core/model' {
     roofSameEaves?: boolean;
     roofMinAlcove?: number;
     roofCut?: 'plumb' | 'square';
+    /** Flush Eave: boxed eaves stop at the gable walls instead of running out to the gable fascia. */
+    roofFlushEave?: boolean;
     roofRidgeCaps?: boolean;
     roofGutterStyle?: 'k' | 'half-round';
     roofRafterTails?: boolean;
@@ -263,6 +266,7 @@ export interface RoofSettings {
   sameEaves: boolean;
   minAlcove: number;
   cut: 'plumb' | 'square';
+  flushEave: boolean;
   ridgeCaps: boolean;
   gutterStyle: 'k' | 'half-round';
   rafterTails: boolean;
@@ -308,6 +312,7 @@ export const ROOF_OPTION_DEFAULTS = {
   sameEaves: false,
   minAlcove: 24,
   cut: 'plumb' as 'plumb' | 'square',
+  flushEave: false,
   ridgeCaps: true,
   gutterStyle: 'k' as 'k' | 'half-round',
   rafterTails: false,
@@ -354,6 +359,7 @@ export function roofSettings(s: Partial<PlanSettings> | undefined): RoofSettings
     sameEaves,
     minAlcove: Math.max(0, num(src.roofMinAlcove, D.minAlcove)),
     cut: src.roofCut === 'square' ? 'square' : 'plumb',
+    flushEave: src.roofFlushEave === true,
     ridgeCaps: src.roofRidgeCaps !== false,
     gutterStyle: src.roofGutterStyle === 'half-round' ? 'half-round' : 'k',
     rafterTails: src.roofRafterTails === true,
@@ -384,6 +390,7 @@ export function planeSettings(rs: RoofSettings, plane: { options?: RoofPlaneOpti
     ...rs,
     soffit: o.soffit ?? rs.soffit,
     cut: o.cut ?? rs.cut,
+    flushEave: o.flushEave ?? rs.flushEave,
     gutters: o.gutters ?? rs.gutters,
     frieze: o.frieze ?? rs.frieze,
     shadowBoards: o.shadowBoards ?? rs.shadowBoards,
