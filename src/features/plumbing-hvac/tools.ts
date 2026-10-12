@@ -102,6 +102,8 @@ function runTool(opts: ToolOpts): Tool {
     /** Extending the run at its first point (prepending). */
     atStart: false,
     start: null as Vec2 | null,
+    /** The fixture connection the new run starts on, if any. */
+    startAttach: undefined as string | undefined,
     cursor: null as MepSnap | null,
     angles: 'ortho' as AngleMode,
     typed: '',
@@ -114,6 +116,7 @@ function runTool(opts: ToolOpts): Tool {
     st.runId = null;
     st.atStart = false;
     st.start = null;
+    st.startAttach = undefined;
     st.typed = '';
     app.editor.setLengthEntry(null);
   };
@@ -153,7 +156,8 @@ function runTool(opts: ToolOpts): Tool {
     return null;
   };
 
-  const addPoints = (app: App, pts: Vec2[]): void => {
+  /** Add points after the current end; `attach` is the fixture connection the last one lands on. */
+  const addPoints = (app: App, pts: Vec2[], attach?: string): void => {
     const from = last(app);
     if (!from) return;
     const clean = pts.filter((p, i) => Math.hypot(p.x - (i ? pts[i - 1] : from).x, p.y - (i ? pts[i - 1] : from).y) > 0.25);
@@ -163,11 +167,16 @@ function runTool(opts: ToolOpts): Tool {
       if (st.runId) {
         const r = findRun(d, st.runId);
         if (!r) return;
+        const end = st.atStart ? 'startAt' : 'endAt';
         if (st.atStart) r.pts.unshift(...[...clean].reverse());
         else r.pts.push(...clean);
+        if (attach) r[end] = attach;
+        else delete r[end];
         return;
       }
       const run = makeRun(newId('run'), app.levelId, s.kind, [from, ...clean], specOf(s));
+      if (st.startAttach) run.startAt = st.startAttach;
+      if (attach) run.endAt = attach;
       ensureRuns(d).push(run);
       st.runId = run.id;
       st.atStart = false;
@@ -183,11 +192,14 @@ function runTool(opts: ToolOpts): Tool {
       if (join) {
         st.runId = join.id;
         st.atStart = join.atStart;
-      } else st.start = { ...s.point };
+      } else {
+        st.start = { ...s.point };
+        st.startAttach = s.attach;
+      }
       return;
     }
     if (Math.hypot(s.point.x - from.x, s.point.y - from.y) < 0.5) return;
-    addPoints(app, legsTo(app, from, s, angles));
+    addPoints(app, legsTo(app, from, s, angles), s.attach);
   };
 
   const snapAt = (app: App, e: ToolPointer): MepSnap => {

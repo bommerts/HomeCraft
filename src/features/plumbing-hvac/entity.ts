@@ -42,13 +42,20 @@ registerEntityType({
   remove(d, id) {
     d.mepRuns = (d.mepRuns ?? []).filter((r) => r.id !== id);
   },
+  // Moving a run on purpose lets go of the fixtures its ends were drawn to.
   translate(d, id, delta) {
     const r = findRun(d, id);
-    if (r) r.pts = r.pts.map((p) => ({ x: p.x + delta.x, y: p.y + delta.y }));
+    if (!r) return;
+    r.pts = r.pts.map((p) => ({ x: p.x + delta.x, y: p.y + delta.y }));
+    delete r.startAt;
+    delete r.endAt;
   },
   rotate(d, id, angle, about) {
     const r = findRun(d, id);
-    if (r) r.pts = r.pts.map((p) => rot(p, about, angle));
+    if (!r) return;
+    r.pts = r.pts.map((p) => rot(p, about, angle));
+    delete r.startAt;
+    delete r.endAt;
   },
   copy: (app, id) => {
     const r = runById(app, id);
@@ -59,6 +66,8 @@ registerEntityType({
     if (!src || !Array.isArray(src.pts) || src.pts.length < 2) return null;
     const run: MepRun = { ...clone(src), id: newId('run'), levelId, pts: src.pts.map((p) => ({ x: p.x + delta.x, y: p.y + delta.y })) };
     delete run.auto;
+    delete run.startAt;
+    delete run.endAt;
     ensureRuns(d).push(run);
     copyMaterialOverrides(d, src.id, run.id);
     return run.id;
@@ -80,6 +89,12 @@ registerEntityType({
             const s = snapMep(a, e, { from: null, angles: 'free', exceptRunId: id, system: kindInfo(run.kind).system });
             const q = s.kind === 'grid' && !e.ctrl ? alignToNeighbours(s.point, neighbours, 8 / Math.max(a.editor.zoom, 0.01)) : s.point;
             run.pts[i] = q;
+            // An end dropped on a fixture connection follows that fixture; anywhere else lets go.
+            const end = i === 0 ? 'startAt' : i === run.pts.length - 1 ? 'endAt' : null;
+            if (end) {
+              if (s.attach) run[end] = s.attach;
+              else delete run[end];
+            }
           },
         }),
       });
@@ -218,6 +233,12 @@ registerProps({
             else x.riseStart = e;
             if (s === undefined) delete x.riseEnd;
             else x.riseEnd = s;
+            const a = x.startAt;
+            const b = x.endAt;
+            if (b === undefined) delete x.startAt;
+            else x.startAt = b;
+            if (a === undefined) delete x.endAt;
+            else x.endAt = a;
           }),
       },
       { kind: 'button', label: `Delete ${info.family === 'duct' ? 'duct' : 'pipe'}`, danger: true, run: () => app.editor.deleteSelection() },

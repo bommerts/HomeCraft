@@ -13,6 +13,7 @@ import { catalog } from '../../core/registry';
 import { sinkLayout } from '../cabinets/shapes';
 import { isCabinet } from '../cabinets/spec';
 import { MEP_ITEMS } from './catalog';
+import type { RunSystem } from './model';
 import { fixtureProfile, gasProfile, KITCHEN_SINK, LAVATORY, type FixtureProfile, type GasProfile } from './routing';
 
 export interface FixturePorts {
@@ -103,6 +104,41 @@ export function gasUnit(o: PlacedObject): GasUnit | null {
   const port = round(local({ x: Math.min(o.width / 4, 6), y: -o.depth / 2 + Math.min(2, o.depth / 2) }));
   return { key: o.id, o, gas: { ...g, height: Math.max(g.height, o.elevation) }, port, name: o.label || item.name };
 }
+
+/** A connection point a pipe can be drawn to, keyed `<fixture unit>|<port>`. */
+export interface ObjectPort {
+  key: string;
+  p: Vec2;
+  system: RunSystem;
+}
+
+/**
+ * Every connection point of an object: hot, cold, drain and vent of each
+ * fixture unit, gas, and a water heater's hot outlet and cold inlet.
+ */
+export function objectPorts(o: PlacedObject): ObjectPort[] {
+  const out: ObjectPort[] = [];
+  for (const u of fixtureUnits(o)) {
+    if (u.ports.hot) out.push({ key: `${u.key}|hot`, p: u.ports.hot, system: 'hot' });
+    if (u.ports.cold) out.push({ key: `${u.key}|cold`, p: u.ports.cold, system: 'cold' });
+    if (u.ports.drain) {
+      out.push({ key: `${u.key}|drain`, p: u.ports.drain, system: 'dwv' });
+      if (u.prof.vented) out.push({ key: `${u.key}|vent`, p: u.vent, system: 'dwv' });
+    }
+  }
+  const gas = gasUnit(o);
+  if (gas) out.push({ key: `${o.id}|gas`, p: gas.port, system: 'gas' });
+  if (MEP_ITEMS.get(o.catalogId)?.role === 'water-heater') {
+    const local = frame({ x: o.x, y: o.y }, o.rotation, !!o.mirrored);
+    const r = Math.min(o.width, o.depth) / 2;
+    out.push({ key: `${o.id}|wh-hot`, p: round(local({ x: r * 0.62, y: -r * 0.2 })), system: 'hot' });
+    out.push({ key: `${o.id}|wh-cold`, p: round(local({ x: -r * 0.62, y: -r * 0.2 })), system: 'cold' });
+  }
+  return out;
+}
+
+/** The object id of a port key (`<id>|port` or `<id>#2|port`). */
+export const portObjectId = (key: string): string => key.split('|')[0].split('#')[0];
 
 /** Does the object need water or gas (it belongs in the Plumbing Fixture Schedule)? */
 export function hasPlumbing(o: PlacedObject): boolean {

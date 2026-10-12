@@ -7,7 +7,7 @@ import type { Vec2 } from '../../core/geometry';
 import type { PlanData } from '../../core/model';
 import { catalog, type ToolPointer } from '../../core/registry';
 import { isHvacCategory, isPlumbingCategory } from './catalog';
-import { fixtureUnits, gasUnit } from './fixtures';
+import { objectPorts } from './fixtures';
 import { diagPoint, kindInfo, orthoPoint, runBaseHeight, type MepRun, type RunSystem } from './model';
 
 export function allRuns(app: App): MepRun[] {
@@ -59,10 +59,12 @@ export function angleModeOf(e: Pick<ToolPointer, 'shift' | 'ctrl'>): AngleMode {
 export interface MepSnap {
   point: Vec2;
   kind: MepSnapKind;
+  /** A fixture connection's port key (objectPorts): a run end drawn there follows the fixture. */
+  attach?: string;
 }
 
 interface Targets {
-  points: { p: Vec2; kind: 'vertex' | 'fixture' }[];
+  points: { p: Vec2; kind: 'vertex' | 'fixture'; attach?: string }[];
   segments: [Vec2, Vec2][];
 }
 
@@ -78,15 +80,10 @@ function targets(app: App, levelId: string, system: RunSystem | undefined, excep
   for (const o of app.store.objectsOn(levelId)) {
     const item = catalog.get(o.catalogId);
     if (!item) continue;
-    const units = fixtureUnits(o);
-    const gas = gasUnit(o);
-    if (units.length || gas) {
+    const ports = objectPorts(o);
+    if (ports.length) {
       // Only the connections that match the system being drawn.
-      for (const u of units) {
-        const want = system === 'hot' ? [u.ports.hot] : system === 'cold' ? [u.ports.cold] : system === 'dwv' ? [u.ports.drain, u.vent] : system ? [] : [u.ports.hot, u.ports.cold, u.ports.drain];
-        for (const p of want) if (p) points.push({ p, kind: 'fixture' });
-      }
-      if (gas && (!system || system === 'gas')) points.push({ p: gas.port, kind: 'fixture' });
+      for (const port of ports) if (!system || port.system === system) points.push({ p: port.p, kind: 'fixture', attach: port.key });
     } else if (isPlumbingCategory(item.category) || isHvacCategory(item.category)) {
       points.push({ p: { x: o.x, y: o.y }, kind: 'fixture' });
     }
@@ -120,7 +117,7 @@ export function snapMep(app: App, e: ToolPointer, opts: { from?: Vec2 | null; an
     const d = Math.hypot(q.p.x - p.x, q.p.y - p.y);
     if (d < bestD) {
       bestD = d;
-      best = { point: { x: q.p.x, y: q.p.y }, kind: q.kind };
+      best = { point: { x: q.p.x, y: q.p.y }, kind: q.kind, ...(q.attach ? { attach: q.attach } : {}) };
     }
   }
   if (best) return best;

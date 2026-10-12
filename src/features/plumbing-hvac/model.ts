@@ -37,6 +37,9 @@ export interface MepRun {
   label?: string;
   /** Created by Connect Fixtures / Connect Registers: replaced when that runs again or its fixtures move. */
   auto?: boolean;
+  /** Fixture connection the first / last point was drawn to (`<fixture>|<port>`, see objectPorts): the end follows it when the fixture moves. */
+  startAt?: string;
+  endAt?: string;
 }
 
 /** The parts of a run its tool defaults set (Default Settings > Plumbing and HVAC). */
@@ -658,7 +661,36 @@ export function sanitizeRun(r: MepRun, levelIds: Set<string>): boolean {
   if (r.kind !== 'drain') delete r.slope;
   if (r.material && !PIPE_MATERIALS.some((m) => m.id === r.material && m.kinds.includes(r.kind))) delete r.material;
   for (const k of ['riseStart', 'riseEnd', 'z'] as const) if (r[k] !== undefined && !Number.isFinite(r[k])) delete r[k];
+  for (const k of ['startAt', 'endAt'] as const) if (r[k] !== undefined && typeof r[k] !== 'string') delete r[k];
   return true;
+}
+
+/**
+ * Move one end of a run to `q`, keeping the leg next to it square: the
+ * neighbouring vertex slides along with it, and a two-point run gets an
+ * elbow.
+ */
+export function moveRunEnd(pts: Vec2[], atStart: boolean, q: Vec2): Vec2[] {
+  if (pts.length < 2) return pts;
+  const out = pts.map((p) => ({ x: p.x, y: p.y }));
+  const i = atStart ? 0 : out.length - 1;
+  const j = atStart ? 1 : out.length - 2;
+  const old = out[i];
+  const nb = out[j];
+  const horizontal = Math.abs(old.y - nb.y) < 1e-6;
+  const vertical = Math.abs(old.x - nb.x) < 1e-6;
+  out[i] = { x: q.x, y: q.y };
+  if (out.length > 2) {
+    if (horizontal) out[j] = { x: nb.x, y: q.y };
+    else if (vertical) out[j] = { x: q.x, y: nb.y };
+    return cleanPoints(out);
+  }
+  if ((horizontal || vertical) && Math.abs(q.x - nb.x) > 1e-6 && Math.abs(q.y - nb.y) > 1e-6) {
+    // Keep the far end's leg as it was and turn square into the moved end.
+    const corner = horizontal ? { x: q.x, y: nb.y } : { x: nb.x, y: q.y };
+    return cleanPoints(atStart ? [out[0], corner, nb] : [nb, corner, out[1]]);
+  }
+  return cleanPoints(out);
 }
 
 /** A kind's built-in tool defaults (before the plan's Default Settings). */

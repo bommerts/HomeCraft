@@ -21,8 +21,8 @@ import { newId, type Level, type PlacedObject, type PlanData } from '../../core/
 import { catalog, wallKindOf, type Field } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { MEP_ITEMS } from './catalog';
-import { fixtureUnits, gasUnit, type FixtureUnit, type GasUnit } from './fixtures';
-import { isDuct, makeRun, planLength, type MepRun, type RunElevation, type RunKind } from './model';
+import { fixtureUnits, gasUnit, objectPorts, portObjectId, type FixtureUnit, type GasUnit } from './fixtures';
+import { isDuct, makeRun, moveRunEnd, planLength, type MepRun, type RunElevation, type RunKind } from './model';
 import { chooseTrunk, legCoords, lineRoute, type CombRoute, type RouteWall } from './routing';
 import { allRuns, ensureRuns } from './store';
 
@@ -451,6 +451,42 @@ export function followFixtures(d: PlanData): void {
     if (!st.plumbing && !st.hvac) delete auto[levelId];
   }
   if (!Object.keys(auto).length) delete d.mepAuto;
+}
+
+/**
+ * Normalizer: the ends of drawn runs that were attached to a fixture
+ * connection follow it when the fixture moves (the leg next to the end
+ * stays square); an end whose fixture or connection is gone lets go.
+ */
+export function followAttachments(d: PlanData): void {
+  const runs = d.mepRuns;
+  if (!runs?.some((r) => r.startAt || r.endAt)) return;
+  const portsOf = new Map<string, Map<string, Vec2> | null>();
+  const port = (key: string, levelId: string): Vec2 | null => {
+    const id = portObjectId(key);
+    let ports = portsOf.get(id);
+    if (ports === undefined) {
+      const o = d.objects.find((x) => x.id === id);
+      ports = o ? new Map(objectPorts(o).map((p) => [p.key, p.p])) : null;
+      if (o && o.levelId !== levelId) ports = null;
+      portsOf.set(id, ports);
+    }
+    return ports?.get(key) ?? null;
+  };
+  for (const r of runs) {
+    for (const end of ['startAt', 'endAt'] as const) {
+      const key = r[end];
+      if (!key) continue;
+      const q = port(key, r.levelId);
+      if (!q) {
+        delete r[end];
+        continue;
+      }
+      const atStart = end === 'startAt';
+      const cur = atStart ? r.pts[0] : r.pts[r.pts.length - 1];
+      if (cur && Math.hypot(cur.x - q.x, cur.y - q.y) > 0.01) r.pts = moveRunEnd(r.pts, atStart, q);
+    }
+  }
 }
 
 /** Store auto-routed runs and remember how they were made (call inside a commit). */

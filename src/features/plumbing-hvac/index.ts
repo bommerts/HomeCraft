@@ -25,7 +25,7 @@ import {
 import { isMetric } from '../../core/units';
 import { applyXray, buildRuns, setXrayRuns, type XrayObjectLook } from './build3d';
 import { MEP_ITEMS } from './catalog';
-import { autoRunsOn, connectFixtures, connectRegisters, followFixtures } from './connect';
+import { autoRunsOn, connectFixtures, connectRegisters, followAttachments, followFixtures } from './connect';
 import { drawRun } from './draw2d';
 import './entity';
 import { specFields } from './fields';
@@ -116,8 +116,10 @@ registerNormalizer((d) => {
   if (!d.mepRuns) return;
   const levels = new Set(d.levels.map((l) => l.id));
   d.mepRuns = d.mepRuns.filter((r) => sanitizeRun(r, levels));
-  // Auto-routed runs follow their fixtures, equipment and walls.
+  // Auto-routed runs follow their fixtures, equipment and walls; drawn runs keep their ends on the fixtures they were drawn to.
   followFixtures(d);
+  followAttachments(d);
+  d.mepRuns = d.mepRuns.filter((r) => r.pts.length >= 2);
 });
 
 // ---------------------------------------------------------------------------

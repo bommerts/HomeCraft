@@ -8,8 +8,8 @@ import '../fixtures/index';
 import './index';
 import { runGeometry } from './build3d';
 import { planFixtureRuns, planRegisterRuns, routeWalls, type ConnectOptions } from './connect';
-import { fixtureUnits, gasUnit } from './fixtures';
-import { diagLegs, diagPoint, makeRun, runBaseHeight, sanitizeDefaults, type MepRun } from './model';
+import { fixtureUnits, gasUnit, objectPorts } from './fixtures';
+import { diagLegs, diagPoint, makeRun, moveRunEnd, runBaseHeight, sanitizeDefaults, type MepRun } from './model';
 import { chooseTrunk, fixtureProfile, gasProfile, hugLeg, KITCHEN_SINK, LAVATORY, trunkAt, type RouteWall } from './routing';
 import { connectionsText, ductRows, plumbingScheduleObjects } from './schedules';
 import { kindDefaults, setKindDefaults } from './tools';
@@ -246,6 +246,36 @@ describe('connect fixtures in a house', () => {
       d.mepRuns = d.mepRuns!.filter((r) => !r.auto);
     });
     expect(store.data.mepAuto).toBeUndefined();
+  });
+});
+
+describe('drawn pipes follow their fixtures', () => {
+  it('moves an attached end and keeps the leg next to it square', () => {
+    expect(moveRunEnd([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 50 }], false, { x: 110, y: 50 })).toEqual([{ x: 0, y: 0 }, { x: 110, y: 0 }, { x: 110, y: 50 }]);
+    expect(moveRunEnd([{ x: 0, y: 0 }, { x: 100, y: 0 }], false, { x: 100, y: 20 })).toEqual([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 20 }]);
+    expect(moveRunEnd([{ x: 0, y: 0 }, { x: 0, y: 80 }], true, { x: 10, y: 0 })).toEqual([{ x: 10, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 80 }]);
+  });
+
+  it('keeps a pipe drawn to a toilet on it when the toilet moves, in one undo step', () => {
+    const store = house();
+    const portOf = () => objectPorts(store.data.objects.find((o) => o.id === 'wc')!).find((p) => p.key === 'wc|cold')!.p;
+    const p0 = portOf();
+    store.commit((d) => {
+      d.mepRuns = [makeRun('p', 'L1', 'cold', [{ x: 300, y: 120 }, { x: p0.x, y: 120 }, p0], { endAt: 'wc|cold' })];
+    });
+    store.commit((d) => {
+      d.objects.find((o) => o.id === 'wc')!.x += 10;
+    });
+    const r = store.data.mepRuns![0];
+    expect(r.pts[r.pts.length - 1]).toEqual(portOf());
+    for (let i = 1; i < r.pts.length; i++) expect(Math.min(Math.abs(r.pts[i].x - r.pts[i - 1].x), Math.abs(r.pts[i].y - r.pts[i - 1].y))).toBeLessThan(1e-6);
+    store.undo();
+    expect(store.data.mepRuns![0].pts[2]).toEqual(p0);
+    // Without its fixture the end lets go.
+    store.commit((d) => {
+      d.objects = d.objects.filter((o) => o.id !== 'wc');
+    });
+    expect(store.data.mepRuns![0].endAt).toBeUndefined();
   });
 });
 
