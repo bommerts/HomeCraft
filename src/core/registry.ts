@@ -199,6 +199,19 @@ export interface SnapOptions {
   grid?: number;
   /** Points to ignore (e.g. the joint being dragged). */
   ignore?: Vec2[];
+  /**
+   * Walls (Chief): Allowed Angles take priority over Object Snaps. With `from`
+   * set, a wall end or snap point is used only if it lies on the angle ray,
+   * and an on-wall snap lands where the ray crosses the wall's centreline;
+   * a wall end within `joinDistance` of the pointer still wins.
+   */
+  preferAngle?: boolean;
+  /**
+   * Plan inches: an end within this distance (or the other wall's thickness,
+   * whichever is larger) joins another wall's end or centreline, even with
+   * Object Snaps off (Chief joins walls within the larger wall thickness).
+   */
+  joinDistance?: number;
 }
 
 export interface SnapResult {
@@ -256,6 +269,15 @@ export interface Tool {
   pointerMove?(app: App, e: ToolPointer): void;
   pointerUp?(app: App, e: ToolPointer): void;
   doubleClick?(app: App, e: ToolPointer): void;
+  /**
+   * The tool takes right-button drags as drawing gestures (Chief: a right
+   * drag draws a wall and starts continuous drawing): pointerDown at the
+   * press point, pointerMove, pointerUp, all with button 2 and no contextual
+   * menu. A right click without a drag stays a right click.
+   */
+  rightDrag?: boolean;
+  /** Abort the gesture or chain in progress (two mouse buttons pressed at once, like Esc). */
+  cancel?(app: App): void;
   /** Return true if the key was handled. */
   keyDown?(app: App, e: KeyboardEvent): boolean;
   /** Draw previews (plan coordinates) on top of the plan. */
