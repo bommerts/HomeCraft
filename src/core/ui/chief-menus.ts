@@ -601,7 +601,7 @@ const TOOLS: MenuSpec[] = [
     I('&Reference Display', 'levels.reference'),
     X('Edit Reference Document Offset'),
   ]),
-  M('&Layer Settings', [I('&Display Options…', ['view.layerDisplay', 'panel:layers']), X('Layer Set Management'), I('Layer &Painter', T('layer-painter')), I('Layer &Eyedropper', T('layer-eyedropper')), X('Layer Hider')]),
+  M('&Layer Settings', [I('&Display Options…', ['window.side.layers', 'view.layerDisplay', 'panel:layers']), X('Layer Set Management'), I('Layer &Painter', T('layer-painter')), I('Layer &Eyedropper', T('layer-eyedropper')), X('Layer Hider')]),
   S,
   M('&Checks', [
     I('&Plan Check…', 'tools.planCheck'),

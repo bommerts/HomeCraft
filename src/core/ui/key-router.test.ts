@@ -70,6 +70,21 @@ function recordCommands(t: TestEditor): string[] {
   return ran;
 }
 
+/** Run commands like App.runCommand (src/main.ts): a drag's preview is dropped first, errors are caught. Returns the ids run. */
+function appCommands(t: TestEditor): string[] {
+  const ran: string[] = [];
+  (t.app as any).runCommand = (id: string) => {
+    ran.push(id);
+    if (t.app.store.previewing) t.editor.cancelPending();
+    try {
+      void reg.commands.get(id)?.run(t.app);
+    } catch {
+      // App.runCommand shows a toast (a dialog command without a DOM here)
+    }
+  };
+  return ran;
+}
+
 /** Make the active view a 3D camera tab (or another kind). */
 function showView(t: TestEditor, kind: string, layout: string): void {
   (t.app as any).views.active = { kind, id: kind };
@@ -103,6 +118,31 @@ function levelListeners(t: TestEditor): void {
     set(id);
     if (t.app.levelId !== was) for (const fn of fns) fn();
   };
+}
+
+/** installChiefHotkeys on the harness app: `win` fires the window listeners it added, `altUp` an Alt keyup through them. */
+function nativeAlt(t: TestEditor): { win: (type: string, e: object) => void; altUp: () => KeyboardEvent } {
+  const g = globalThis as any;
+  const added: { type: string; fn: (e: unknown) => void }[] = [];
+  const add = g.addEventListener;
+  g.addEventListener = (type: string, fn: (e: unknown) => void, opt?: unknown): void => {
+    added.push({ type, fn });
+    add(type, fn, opt);
+  };
+  try {
+    router.installChiefHotkeys(t.app);
+  } finally {
+    g.addEventListener = add;
+  }
+  const win = (type: string, e: object): void => {
+    for (const l of added) if (l.type === type) l.fn(e);
+  };
+  const altUp = (): KeyboardEvent => {
+    const e = { ...keyEvent('Alt', { code: 'AltLeft' }), key: 'Alt' } as KeyboardEvent;
+    win('keyup', e);
+    return e;
+  };
+  return { win, altUp };
 }
 
 describe('Chief X18 hotkeys by view', () => {
@@ -197,6 +237,71 @@ describe('Chief X18 hotkeys by view', () => {
     expect(router.hotkeyText('edit.addBreak')).toBe('3');
   });
 
+  it('F6 fills a layout window with its page, never the hidden Floor Plan', async () => {
+    const t = await createTestEditor();
+    expect(router.bindingsForKey('F6', 'layout')[0]).toBe('layout.fitSheet');
+    expect(router.commandForKey('F6', 'plan')).toBe('window.fillWindow');
+    expect(hk.hotkeyText('layout.fitSheet')).toBe('F6');
+    const fitPlan = vi.spyOn(t.editor, 'fitToPlan').mockImplementation(() => {});
+    showView(t, 'layout', 'layout');
+    const ran = appCommands(t);
+    // A layout view is mounted: Fill Window (Layout) can run.
+    const sheet = reg.commands.get('layout.fitSheet')!;
+    const { enabled, run } = sheet;
+    const fitPage = vi.fn();
+    Object.assign(sheet, { enabled: () => true, run: fitPage });
+    try {
+      expect(press(t, 'F6').defaultPrevented).toBe(true);
+      expect(ran).toEqual(['layout.fitSheet']);
+      expect(fitPage).toHaveBeenCalledTimes(1);
+      // Window > Fill Window (the menu, the toolbar) fits the page too.
+      ran.length = 0;
+      t.app.runCommand('window.fillWindow');
+      expect(ran).toEqual(['window.fillWindow', 'layout.fitSheet']);
+      expect(fitPage).toHaveBeenCalledTimes(2);
+    } finally {
+      Object.assign(sheet, { enabled, run });
+    }
+    expect(fitPlan).not.toHaveBeenCalled();
+  });
+
+  it('Esc clears the rows selected in a Materials List, and never closes the view', async () => {
+    const t = await createTestEditor();
+    const { materialsList } = await import('../../features/estimating/index');
+    showView(t, 'materials-list', 'materials-list');
+    const setLayout = vi.fn();
+    (t.app as any).setLayout = setLayout;
+    const selected = (materialsList(t.app) as unknown as { selected: Set<string> }).selected;
+    selected.add('row-1').add('row-2');
+    // Cancel Selection: the rows picked for Delete are no longer selected.
+    expect(press(t, 'Escape').defaultPrevented).toBe(true);
+    expect(selected.size).toBe(0);
+    // Nothing to cancel: views close with Ctrl+W, not Esc.
+    expect(press(t, 'Escape').defaultPrevented).toBe(true);
+    expect(setLayout).not.toHaveBeenCalled();
+  });
+
+  it('Break Wall (Ctrl+B) leaves walls on a locked or hidden layer alone', async () => {
+    await import('./layers-window');
+    for (const how of ['locked', 'hidden', 'shown'] as const) {
+      const t = await createTestEditor();
+      t.setTool('wall');
+      t.drag(P(0, 0), P(240, 0));
+      t.key('Escape');
+      t.setTool('select');
+      if (how === 'locked') t.app.store.mutateWithoutHistory((d) => (d.layerLocks = { walls: true }));
+      if (how === 'hidden') {
+        const shown = t.app.isLayerVisible;
+        (t.app as any).isLayerVisible = (id: string, set?: string) => id !== 'walls' && shown(id, set);
+      }
+      t.editor.invalidate();
+      press(t, 'b', { ctrl: true });
+      expect(t.app.tool).toBe('edit-break-wall');
+      t.click(P(80, 0));
+      expect(t.walls().sort(), how).toEqual(how === 'shown' ? ['(0,0)-(80,0)', '(80,0)-(240,0)'] : ['(0,0)-(240,0)']);
+    }
+  });
+
   it('runs a held key once, except camera moves, zoom and undo', async () => {
     const t = await createTestEditor();
     const e = press(t, 'Q', { shift: true, repeat: true });
@@ -256,6 +361,131 @@ describe('Chief X18 hotkeys by view', () => {
     t.app.setLevel('L-above');
     expect(cancel).toHaveBeenCalledTimes(3);
   });
+
+  it('ends an Edit Toolbar click mode on a floor change without going back to the floor left', async () => {
+    const t = await createTestEditor();
+    addFloorAbove(t);
+    levelListeners(t);
+    router.installChiefHotkeys(t.app);
+    // App.select makes the floor of what it selects current (src/main.ts).
+    const select = t.app.select;
+    (t.app as any).select = (s: any) => {
+      const list = s === null ? [] : Array.isArray(s) ? s : [s];
+      const lv = list.length ? reg.entityTypes.get(list[0].type)?.levelOf?.(t.app, list[0].id) : undefined;
+      if (lv && lv !== t.app.levelId) t.app.setLevel(lv);
+      select(s);
+    };
+    (t.app as any).runCommand = (id: string) => reg.commands.get(id)?.run(t.app);
+    const floor1 = t.app.levelId;
+    t.app.setLevel('L-above');
+    wallSelected(t, P(0, 100), P(240, 100));
+    t.app.setLevel(floor1);
+    wallSelected(t);
+    press(t, '3');
+    expect(t.app.tool).toBe('edit-break');
+    press(t, 'N', { shift: true });
+    expect(t.app.levelId).toBe('L-above');
+    expect(t.app.tool).toBe('select');
+    // A click on the Floor 2 wall selects it; nothing breaks.
+    t.click(P(120, 100));
+    expect(t.walls()).toEqual(['(0,100)-(240,100)']);
+    expect(t.sel()).toHaveLength(1);
+    expect(t.app.levelId).toBe('L-above');
+  });
+
+  it('ends the CAD edit and Join Roof Planes click modes on a floor change too', async () => {
+    const t = await createTestEditor();
+    addFloorAbove(t);
+    levelListeners(t);
+    router.installChiefHotkeys(t.app);
+    (t.app as any).runCommand = (id: string) => reg.commands.get(id)?.run(t.app);
+    const floor1 = t.app.levelId;
+    const cadLines = (): string[] =>
+      (t.app.store.data.cadShapes ?? []).map((s) => `${s.levelId === floor1 ? 'L1' : s.levelId}:(${s.pts.map((p) => `${p.x},${p.y}`).join(')-(')})`);
+    t.app.store.commit((d) => {
+      (d.cadShapes ??= []).push({ id: 'cad-line', levelId: floor1, kind: 'line', pts: [P(0, 300), P(240, 300)] } as never);
+    });
+    t.click(P(60, 300));
+    expect(t.sel()).toEqual(['cad:cad-line']);
+    // 3 is CAD Add Break with a CAD line selected.
+    press(t, '3');
+    expect(t.app.tool).toBe('edit-cad-pick');
+    press(t, 'N', { shift: true });
+    expect(t.app.levelId).toBe('L-above');
+    expect(t.app.tool).toBe('select');
+    // A click on Floor 2 where the line is on Floor 1 breaks nothing.
+    t.click(P(120, 300));
+    expect(cadLines()).toEqual(['L1:(0,300)-(240,300)']);
+    expect(t.app.levelId).toBe('L-above');
+    // Join Roof Planes, from a roof plane selected on Floor 1.
+    t.app.setLevel(floor1);
+    const plane = { id: 'rp-a', levelId: floor1, outline: [P(0, 0), P(100, 0), P(100, 100), P(0, 100)], baseA: P(0, 0), baseB: P(100, 0), up: P(0, 1), baseHeight: 100, pitch: 6, thickness: 6 };
+    t.app.store.commit((d) => {
+      (d.roofPlanes ??= []).push(plane);
+    });
+    t.app.select({ type: 'roofPlane', id: 'rp-a' } as never);
+    editTools.runEditTool(t.app, editTools.editTools.get('roofs.join')!, [{ type: 'roofPlane', id: 'rp-a' }]);
+    expect(t.app.tool).toBe('edit-roof-join');
+    t.app.setLevel('L-above');
+    expect(t.app.tool).toBe('select');
+    // Any tool marked as a click mode of the selection (Tool.subMode).
+    reg.registerTool({ id: 'test.clickMode', label: 'Click mode', subMode: true } as never);
+    t.setTool('test.clickMode');
+    t.app.setLevel(floor1);
+    expect(t.app.tool).toBe('select');
+  });
+
+  it('ends a press of a tool without cancel() and a Select drag on a floor change', async () => {
+    const t = await createTestEditor();
+    addFloorAbove(t);
+    levelListeners(t);
+    router.installChiefHotkeys(t.app);
+    const floor1 = t.app.levelId;
+    let pressing = false;
+    let made = 0;
+    const esc = vi.fn((app: App, e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return false;
+      // Like several placement tools: Esc with nothing in progress goes back to Select Objects.
+      if (!pressing) app.setTool('select');
+      pressing = false;
+      return true;
+    });
+    reg.registerTool({
+      id: 'test.press',
+      label: 'Press',
+      pointerDown: () => (pressing = true),
+      pointerUp: () => {
+        if (pressing) made++;
+        pressing = false;
+      },
+      keyDown: esc,
+    } as never);
+    t.setTool('test.press');
+    t.move(P(0, 0), { buttons: 0 });
+    t.down(P(0, 0));
+    t.move(P(30, 0));
+    t.app.setLevel('L-above');
+    t.up(P(30, 0));
+    expect(made).toBe(0);
+    expect(esc).toHaveBeenCalledTimes(1);
+    // With nothing in progress the tool stays active on the other floor.
+    t.app.setLevel(floor1);
+    expect(esc).toHaveBeenCalledTimes(1);
+    expect(t.app.tool).toBe('test.press');
+    // A Select drag is dropped, not finished on the other floor.
+    t.setTool('select');
+    wallSelected(t);
+    t.move(P(120, 0), { buttons: 0 });
+    t.down(P(120, 0));
+    t.move(P(120, 30));
+    t.move(P(120, 60));
+    expect(t.app.store.previewing).toBe(true);
+    t.app.setLevel('L-above');
+    expect(t.app.store.previewing).toBe(false);
+    t.up(P(120, 60));
+    t.app.setLevel(floor1);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+  });
 });
 
 describe('hold keys during a mouse gesture', () => {
@@ -276,6 +506,34 @@ describe('hold keys during a mouse gesture', () => {
     press(t, 'Escape');
     t.up(P(120, 60));
     expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+  });
+
+  it('runs no Ctrl or Alt hotkey while a selection is dragged with Ctrl or Alt held', async () => {
+    const t = await createTestEditor();
+    const id = wallSelected(t);
+    const ran = appCommands(t);
+    t.move(P(120, 0), { buttons: 0 });
+    t.down(P(120, 0));
+    t.move(P(120, 30));
+    t.move(P(120, 60), { ctrl: true });
+    expect(t.editor.dragging).toBe(true);
+    // Ctrl (unrestricted) and X (Resize) are both Chief hold keys mid-drag: Ctrl+X is not Cut.
+    press(t, 'Control', { ctrl: true, code: 'ControlLeft' });
+    for (const k of ['x', 'd', 'b', 'a', 'v', 'n', ' ']) expect(press(t, k, { ctrl: true, code: k === ' ' ? 'Space' : undefined }).defaultPrevented).toBe(true);
+    for (const k of ['q', 'l', 'F2', 'F3']) expect(press(t, k, { alt: true }).defaultPrevented).toBe(true);
+    expect(press(t, 'v', { ctrl: true, alt: true }).defaultPrevented).toBe(true);
+    expect(ran).toEqual([]);
+    expect(t.app.tool).toBe('select');
+    expect(t.sel()).toEqual([id]);
+    expect(t.editor.dragging).toBe(true);
+    expect(t.walls()).toHaveLength(1);
+    // Esc still cancels the drag.
+    press(t, 'Escape');
+    t.up(P(120, 60));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    // Once the button is up the hotkeys work again.
+    press(t, 'a', { ctrl: true });
+    expect(ran).toEqual(['edit.selectAll']);
   });
 
   it('still sends typed wall lengths to the wall tool while drawing', async () => {
@@ -307,6 +565,28 @@ describe('Tab and the keyboard focus (kb-07)', () => {
     t.app.select(null);
     const button = { tagName: 'BUTTON' };
     expect(press(t, 'Tab', { target: button }).defaultPrevented).toBe(false);
+  });
+
+  it('keeps the release of a Space that ran Select Objects from clicking a button, and only that one', async () => {
+    const t = await createTestEditor();
+    const { win } = nativeAlt(t);
+    const button = { tagName: 'BUTTON' };
+    const spaceUp = (): KeyboardEvent => {
+      const e = keyEvent(' ', { code: 'Space', target: button });
+      win('keyup', e);
+      return e;
+    };
+    // Space on a focused toolbar button is Select Objects, not a click on the button.
+    t.setTool('wall');
+    expect(press(t, ' ', { code: 'Space', target: button }).defaultPrevented).toBe(true);
+    expect(t.app.tool).toBe('select');
+    expect(spaceUp().defaultPrevented).toBe(true);
+    // A key the router never gets (a dialog is open: OK, Cancel, a tab button) presses the button.
+    expect(spaceUp().defaultPrevented).toBe(false);
+    // Nor does a Space the router left alone (it belongs to the walk-through).
+    (t.app as any).layout = 'walk';
+    expect(press(t, ' ', { code: 'Space', target: button }).defaultPrevented).toBe(false);
+    expect(spaceUp().defaultPrevented).toBe(false);
   });
 });
 
@@ -357,31 +637,6 @@ describe('the menu bar and Alt (kb-08)', () => {
 
   const alt = (type: 'down' | 'up'): KeyboardEvent => ({ ...keyEvent('Alt', { alt: type === 'down', code: 'AltLeft' }), key: 'Alt' }) as KeyboardEvent;
 
-  /** installChiefHotkeys on the harness app: `win` fires the window listeners it added, `altUp` an Alt keyup through them. */
-  function nativeAlt(t: TestEditor): { win: (type: string, e: object) => void; altUp: () => KeyboardEvent } {
-    const g = globalThis as any;
-    const added: { type: string; fn: (e: unknown) => void }[] = [];
-    const add = g.addEventListener;
-    g.addEventListener = (type: string, fn: (e: unknown) => void, opt?: unknown): void => {
-      added.push({ type, fn });
-      add(type, fn, opt);
-    };
-    try {
-      router.installChiefHotkeys(t.app);
-    } finally {
-      g.addEventListener = add;
-    }
-    const win = (type: string, e: object): void => {
-      for (const l of added) if (l.type === type) l.fn(e);
-    };
-    const altUp = (): KeyboardEvent => {
-      const e = { ...keyEvent('Alt', { code: 'AltLeft' }), key: 'Alt' } as KeyboardEvent;
-      win('keyup', e);
-      return e;
-    };
-    return { win, altUp };
-  }
-
   it('focuses the menu bar on a lone Alt tap, but not when Alt is tapped during a drag', async () => {
     const t = await createTestEditor();
     const { bar, doc } = await menuBar(t);
@@ -413,6 +668,37 @@ describe('the menu bar and Alt (kb-08)', () => {
     win('pointerdown', { buttons: 1 });
     expect(altUp().defaultPrevented).toBe(true);
     win('pointerup', { buttons: 0 });
+    expect(altUp().defaultPrevented).toBe(false);
+  });
+
+  it('keeps the Alt release after an Alt+F-key or Ctrl+Alt hotkey from the native menu bar', async () => {
+    const t = await createTestEditor();
+    const { win, altUp } = nativeAlt(t);
+    const altDown = (): void => win('keydown', { ...keyEvent('Alt', { alt: true, code: 'AltLeft' }), key: 'Alt' });
+    /** A keydown through the window listeners, then the shell's router. */
+    const combo = (key: string, o: KeyOpts): KeyboardEvent => {
+      const e = keyEvent(key, o);
+      win('keydown', e);
+      router.routeKey(t.app, e);
+      return e;
+    };
+    // Print Preview, Drawing Sheet and Paste Hold Position type no character, so the menu bar
+    // never learns the key went by: Alt released first (F2 still held) must not focus it.
+    for (const [key, o] of [
+      ['F2', { alt: true }],
+      ['F3', { alt: true }],
+      ['v', { ctrl: true, alt: true }],
+    ] as const) {
+      altDown();
+      expect(combo(key, o).defaultPrevented).toBe(true);
+      expect(altUp().defaultPrevented).toBe(true);
+    }
+    // A lone Alt tap still reaches the menu bar, also after the window lost the keyboard mid-combo.
+    altDown();
+    expect(altUp().defaultPrevented).toBe(false);
+    altDown();
+    combo('F2', { alt: true });
+    win('blur', {});
     expect(altUp().defaultPrevented).toBe(false);
   });
 
@@ -480,5 +766,20 @@ describe('key names and display text', () => {
     expect(hk.matchesShortcut(keyEvent('`', { code: 'Backquote' }), hk.parseShortcut('~')!)).toBe(false);
     expect(hk.toElectronAccelerator('~')).toBe('~');
     expect(hk.toElectronAccelerator('NumAdd')).toBe('numadd');
+  });
+
+  it('never runs Display Options from an IME or dead key on the ` key', async () => {
+    const t = await createTestEditor();
+    const ran = recordCommands(t);
+    // 半角/全角 on a Japanese keyboard has the code Backquote.
+    for (const key of ['Zenkaku', 'Hankaku', 'ZenkakuHankaku', 'KanjiMode', 'Dead']) {
+      expect(hk.eventKey(keyEvent(key, { code: 'Backquote' }))).toBe(key.toLowerCase());
+      expect(press(t, key, { code: 'Backquote' }).defaultPrevented).toBe(false);
+    }
+    expect(ran).toEqual([]);
+    expect(hk.eventKey(keyEvent('`', { code: 'Backquote' }))).toBe('`');
+    expect(router.resolveKey(t.app, keyEvent('`', { code: 'Backquote' }))?.id).toBe('view.layerDisplay');
+    press(t, '~', { shift: true, code: 'Backquote' });
+    expect(ran).toEqual(['edit.prefs']);
   });
 });

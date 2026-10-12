@@ -7,7 +7,7 @@
 // a field, in this order: the walk-through's own keys, the workspace view in
 // front (layout, materials list), the active plan tool (typed lengths, Tab =
 // Enter Coordinates) when the Floor Plan is the active view, the hold-key
-// gate (no letter, digit, Delete, Tab, Enter or Ctrl+Z/Y hotkey runs while a
+// gate (no letter, digit, Delete, Tab, Enter, Ctrl or Alt hotkey runs while a
 // mouse gesture is in progress), the hotkeys (resolveKey), then the plan
 // editing keys (Esc, Delete, arrows).
 //
@@ -215,10 +215,35 @@ function commandEnabled(app: App, c: Command): boolean {
   }
 }
 
-/** End the active tool's drawing in progress (a wall chain), as a two-button chord does. */
+/**
+ * Edit Toolbar click modes (Tool.subMode), modes of the selection: the
+ * built-in wall and object modes declare it, and runEditTool marks the CAD
+ * edit clicks and Join Roof Planes as they run. Their Esc reselects the
+ * objects on the floor left (the wall modes make it current again), so a
+ * floor change only returns to Select Objects.
+ */
+const isClickMode = (t: Tool | undefined): boolean => !!t?.subMode;
+
+/** The Esc a tool without cancel() gets, as from the editor's two-button cancel. */
+const escapeKey = (): KeyboardEvent =>
+  ({ key: 'Escape', code: 'Escape', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} }) as unknown as KeyboardEvent;
+
+/**
+ * End the drawing or edit in progress after a floor change: the tool's
+ * cancel() (a wall chain); else the Select drag or marquee, an Edit Toolbar
+ * click mode (back to Select Objects, without reselecting objects on the
+ * floor left) and a press the tool is drawing with (its Esc). An idle tool
+ * stays active on the new floor.
+ */
 function cancelActiveTool(app: App): void {
+  const id = app.tool;
+  const t = tools.get(id) as (Tool & { cancel?(app: App): void }) | undefined;
   try {
-    (tools.get(app.tool) as (Tool & { cancel?(app: App): void }) | undefined)?.cancel?.(app);
+    if (t?.cancel) return t.cancel(app);
+    const pressed = gestureActive(app);
+    app.editor.cancelPending();
+    if (isClickMode(t)) app.setTool('select');
+    else if (pressed && id !== 'select') t?.keyDown?.(app, escapeKey());
   } catch (err) {
     console.error(err);
   }
@@ -308,10 +333,15 @@ export function commandForKey(key: string, view: KeyView = 'plan'): string | und
   return bindingsForKey(key, view)[0];
 }
 
-/** Keys that never run a hotkey while a mouse gesture is in progress: letters, digits, Space, Delete, Tab, Enter, Ctrl+Z / Ctrl+Y. */
+/**
+ * Keys that never run a hotkey while a mouse gesture is in progress: letters,
+ * digits, Space, Delete, Tab, Enter, and any key with Ctrl, Alt or Meta down
+ * except Esc. Ctrl and Alt are hold keys mid-drag (unrestricted, alternate),
+ * so Ctrl+X while dragging with Ctrl held is Resize, not Cut.
+ */
 function heldDuringGesture(e: KeyboardEvent): boolean {
   const k = eventKey(e);
-  if (e.ctrlKey || e.metaKey) return !e.altKey && (k === 'z' || k === 'y');
+  if (e.ctrlKey || e.metaKey || e.altKey) return k !== 'escape';
   return k.length === 1 || k === 'space' || k === 'delete' || k === 'backspace' || k === 'tab' || k === 'enter';
 }
 
@@ -327,11 +357,20 @@ function inDrawingArea(app: App, e: KeyboardEvent): boolean {
   }
 }
 
+/** The router used the last Space press (Select Objects, a typed length...): its release must not click a button. */
+let spaceUsed = false;
+
 /**
  * The shell's key handling for one keydown (see the top of this file). Calls
  * preventDefault for every key it uses.
  */
 export function routeKey(app: App, e: KeyboardEvent): void {
+  const prevented = e.defaultPrevented;
+  routeKeyDown(app, e);
+  if (e.key === ' ') spaceUsed = !prevented && e.defaultPrevented;
+}
+
+function routeKeyDown(app: App, e: KeyboardEvent): void {
   if (e.defaultPrevented || isDialogOpen() || isTyping(e) || e.isComposing || e.key === 'Process') return;
   if (app.layout === 'walk') {
     // Movement keys belong to the walker; Esc (once the mouse is released) closes the walk-through.
@@ -349,12 +388,6 @@ export function routeKey(app: App, e: KeyboardEvent): void {
     return;
   }
   const view = keyView(app);
-  // Chief: Esc in a Materials List (or schedule) window has nothing to cancel; views close
-  // with File > Close View (Ctrl+W), never by Esc. Inline edits handle their own Esc.
-  if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && view === 'materials-list') {
-    e.preventDefault();
-    return;
-  }
   const planShowing = app.layout === 'plan' || app.layout === 'split' || app.layout === '3d';
   const ws = planShowing ? undefined : workspaceViews.get(app.layout);
   if (ws?.keyDown) {
@@ -369,12 +402,19 @@ export function routeKey(app: App, e: KeyboardEvent): void {
       return;
     }
   }
+  // Chief: Esc in a Materials List (or schedule) window cancels the row selection (the view's
+  // own keyDown) and nothing else; views close with File > Close View (Ctrl+W), never by Esc.
+  // Inline edits handle their own Esc.
+  if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && view === 'materials-list') {
+    e.preventDefault();
+    return;
+  }
   // The active plan tool: typed lengths, Tab / Enter = Enter Coordinates, its own Esc.
   if (view === 'plan' && app.editor.handleKey(e)) {
     e.preventDefault();
     return;
   }
-  // During a drag, Chief's hold keys (S, Z, X, C, F, 1...) and Shift+letters never run hotkeys.
+  // During a drag, Chief's hold keys (S, Z, X, C, F, 1...), Shift+letters and Ctrl/Alt combinations never run hotkeys.
   if (gestureActive(app) && heldDuringGesture(e)) {
     e.preventDefault();
     return;
@@ -405,9 +445,12 @@ export function installChiefHotkeys(app: App): void {
   // Build New Floor, Change Floor/Reference, the toolbar's floor list, the Project Browser):
   // a wall chain never goes on from a corner on the floor left behind.
   (app as App & { onLevelChange?(fn: () => void): void }).onLevelChange?.(() => cancelActiveTool(app));
-  // Space is Select Objects: keep it from "clicking" a focused toolbar button on release.
+  // Space is Select Objects: keep it from "clicking" a focused toolbar button on release. A Space
+  // the router left alone (a dialog's OK, Cancel or tab buttons) still presses the button.
   window.addEventListener('keyup', (e) => {
-    if (e.key === ' ' && !isTyping(e) && (e.target as HTMLElement | null)?.tagName === 'BUTTON') e.preventDefault();
+    if (e.key !== ' ') return;
+    if (spaceUsed && !isDialogOpen() && !isTyping(e) && (e.target as HTMLElement | null)?.tagName === 'BUTTON') e.preventDefault();
+    spaceUsed = false;
   });
   // Alt held or tapped during a drag belongs to the drag (Chief's Alternate behaviour): it never
   // hands the keyboard to the native menu bar (the HTML menu bar checks the same in menus.ts).
@@ -415,9 +458,29 @@ export function installChiefHotkeys(app: App): void {
   // window) never leaves Alt kept from the native menu bar.
   let buttons = 0;
   for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const) window.addEventListener(type, (e) => (buttons = e.buttons), true);
-  window.addEventListener('blur', () => (buttons = 0));
+  // Nor is the Alt release after a key pressed with Alt held a lone Alt tap. A hotkey that types
+  // no character (Alt+F2, Alt+F3, Ctrl+Alt+V...) never reaches Electron's menu bar, which would
+  // take the keyboard from the dialog or view it opened when Alt is let go before the key.
+  // Seen in the capture phase: a dialog may stop a key it uses.
+  let altCombo = false;
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key === 'Alt') {
+        if (!e.repeat) altCombo = false;
+      } else if (e.altKey && e.key !== 'AltGraph') altCombo = true;
+    },
+    true,
+  );
+  window.addEventListener('blur', () => {
+    buttons = 0;
+    altCombo = false;
+    spaceUsed = false;
+  });
   for (const type of ['keydown', 'keyup'] as const)
     window.addEventListener(type, (e) => {
-      if (e.key === 'Alt' && (buttons !== 0 || gestureActive(app))) e.preventDefault();
+      if (e.key !== 'Alt') return;
+      if (buttons !== 0 || gestureActive(app) || (type === 'keyup' && altCombo)) e.preventDefault();
+      if (type === 'keyup') altCombo = false;
     });
 }

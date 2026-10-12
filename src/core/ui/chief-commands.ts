@@ -413,6 +413,8 @@ registerCommand({
   label: 'Fill Window',
   menu: 'Window',
   run: (app) => {
+    // Chief fills the active window: in a layout, its page (never the plan behind it).
+    if (viewType(app) === 'layout' && commands.get('layout.fitSheet')) return app.runCommand('layout.fitSheet');
     if (in3d(app)) {
       if (commands.get('view.frame3d')) app.runCommand('view.frame3d');
       else app.view3d.frameHouse();
@@ -628,15 +630,16 @@ registerTool({
   },
 });
 
-/** The wall nearest a plan point on the current floor, within 10 screen px. */
+/**
+ * The wall a click at a plan point picks, as Select Objects picks it (within
+ * the Snap Distance, never one on a locked or hidden layer), and the nearest
+ * point on it.
+ */
 function wallNear(app: App, p: Vec2): { wall: Wall; point: Vec2 } | null {
-  const tol = 10 / app.editor.zoom;
-  let best: { wall: Wall; point: Vec2; d: number } | null = null;
-  for (const w of app.store.wallsOn(app.levelId)) {
-    const c = closestOnSegment(p, w.a, w.b);
-    if (c.d <= tol && (!best || c.d < best.d)) best = { wall: w, point: c.point, d: c.d };
-  }
-  return best;
+  const ref = app.editor.pickAt(p, (r) => r.type === 'wall');
+  const wall = ref ? app.store.wall(ref.id) : undefined;
+  if (!wall || wall.levelId !== app.levelId) return null;
+  return { wall, point: closestOnSegment(p, wall.a, wall.b).point };
 }
 
 let installed = false;

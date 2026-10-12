@@ -292,6 +292,26 @@ describe('hotkeys', () => {
     expect(find(tops, ['Build', 'Wall', 'Straight Exterior Wall'])?.accelerator).toBeUndefined();
     expect(find(tops, ['File', 'Save'])?.accelerator).toBe('CmdOrCtrl+S');
   });
+
+  it('gives Zoom In / Zoom Out their keypad accelerators in the native menu bar', () => {
+    const { tops } = model.resolveMenus(fakeApp(), { desktop: true, mac: false, native: true });
+    const zoomIn = find(tops, ['Window', 'Zoom In']);
+    const zoomOut = find(tops, ['Window', 'Zoom Out']);
+    expect([zoomIn?.hotkey, zoomIn?.accelerator]).toEqual(['Num +', 'numadd']);
+    expect([zoomOut?.hotkey, zoomOut?.accelerator]).toEqual(['Num -', 'numsub']);
+    expect(JSON.stringify(model.toNativeTemplate(tops))).toContain('"accelerator":"numadd"');
+  });
+
+  it('shows ` on both Display Options items (View, and Tools > Layer Settings as in Chief)', () => {
+    // The running shell registers the side windows' toggles (SideWindowManager).
+    if (!reg.commands.get('window.side.layers')) reg.registerCommand({ id: 'window.side.layers', label: 'Active Layer Display Options', menu: 'View', run: noop });
+    for (const e of [env, { desktop: true, mac: false, native: true }]) {
+      const { tops } = model.resolveMenus(fakeApp(), e);
+      expect(find(tops, ['View', 'Active Layer Display Options'])?.hotkey).toBe('`');
+      const tools = find(tops, ['Tools', 'Layer Settings', 'Display Options…']);
+      expect([tools?.hotkey, tools?.accelerator]).toEqual(['`', '`']);
+    }
+  });
 });
 
 describe('key router', () => {

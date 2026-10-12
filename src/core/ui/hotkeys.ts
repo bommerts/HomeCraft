@@ -162,7 +162,8 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   'window-zoom': ['Shift+Z'], // Zoom [401]
   'window.zoomIn': ['NumAdd'], // [590]
   'window.zoomOut': ['NumSub'], // [403]
-  'window.fillWindow': ['F6'], // Fill Window [404]
+  'layout.fitSheet': ['F6'], // Fill Window [404] (layout)
+  'window.fillWindow': ['F6'],
   'view.fit': ['F6'],
   'window.tileV': ['Shift+F6'], // Tile Vertically [4005]
   'view.split': ['Shift+F6'],
@@ -204,6 +205,7 @@ export const KEY_SCOPES: Readonly<Record<string, KeyScope>> = {
   'layout.draw.circle': 'layout',
   'layout.draw.rect': 'layout',
   'layout.draw.text': 'layout',
+  'layout.fitSheet': 'layout',
   'cameras.orthoOverview': 'model',
   'cameras.orthoFloorOverview': 'model',
   'cameras.perspectiveOverview': 'model',
@@ -443,7 +445,9 @@ export function eventKey(e: KeyboardEvent): string {
   if (code.startsWith('Key') && code.length === 4) return code.slice(3).toLowerCase();
   if (code.startsWith('Digit')) return code.slice(5);
   if (code.startsWith('Numpad') && /^\d$/.test(e.key)) return e.key;
-  if (CODE_KEYS[code]) return CODE_KEYS[code];
+  // Only when the key types a character: an IME key (半角/全角 on a Japanese keyboard is
+  // Backquote) or a dead key keeps its own name and runs no hotkey.
+  if (CODE_KEYS[code] && e.key.length === 1) return CODE_KEYS[code];
   const k = e.key.toLowerCase();
   if (k === ' ') return 'space';
   if (k === 'del') return 'delete';

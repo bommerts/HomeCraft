@@ -195,7 +195,9 @@ Notes on some of these:
   a new press) after a press the tool
   received, and `installChiefHotkeys` on every floor change (after the
   floor has changed), so it must be harmless with nothing in progress. A
-  tool without `cancel` gets an Esc `keyDown` from the editor instead.
+  tool without `cancel` gets an Esc `keyDown` from the editor instead (on a
+  floor change only while a button is down; an Edit Toolbar click mode then
+  returns to Select Objects, and a Select drag is dropped).
   `subMode: true` marks an Edit Toolbar click mode (a mode of the
   selection, kept out of the Esc tool history); an internal tool (no group
   or menu) that an Edit Toolbar entry switches to as it runs gets it
@@ -653,7 +655,7 @@ Notes on some of these:
   (Shift+M: Down One Floor in plan, Page Down in a layout). The one key
   router is `routeKey` (core/ui/chief-hotkeys.ts): workspace view
   `keyDown`, the plan tool's `keyDown` (Floor Plan active only), the hold-key
-  gate (no letter, digit, Delete, Tab, Enter or Ctrl+Z/Y hotkey runs while
+  gate (no letter, digit, Delete, Tab, Enter, Ctrl or Alt hotkey runs while
   `editor.gestureActive`), the keymap, then the plan editing keys. A
   command's own `key` and a feature's key never take an X18 key
   (`X18_RESERVED_KEYS`); tools' own single-letter `key`s apply only with

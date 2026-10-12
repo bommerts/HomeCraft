@@ -352,12 +352,10 @@ export class MaterialsListView {
     const ctrl = e.ctrlKey || e.metaKey;
     const inField = (e.target as HTMLElement | null)?.closest?.('input, select, textarea');
     if (e.key === 'Escape') {
-      if (this.selected.size) {
-        this.selected.clear();
-        this.render();
-        return true;
-      }
-      this.close();
+      // Cancel Selection; with nothing selected Esc does nothing (Chief closes views with Ctrl+W).
+      if (!this.selected.size) return false;
+      this.selected.clear();
+      this.render();
       return true;
     }
     if (ctrl && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
