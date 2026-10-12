@@ -75,7 +75,7 @@ const st = { planeId: null as string | null };
 const planeOf = (app: App, id: string): RoofPlane | undefined => findPlane(app.store.data, id) ?? findCeilingPlane(app.store.data, id);
 
 registerTool({
-  id: 'roof.join',
+  id: 'edit-roof-join',
   label: 'Join Roof Planes',
   hint: () => 'Click the roof plane to join the selected plane to (near the edge that should meet it). Esc cancels.',
   deactivate() {
@@ -117,7 +117,7 @@ registerTool({
 registerEditTool({
   id: 'roofs.join',
   label: 'Join Roof Planes',
-  icon: 'roof-plane',
+  icon: 'roofs.join',
   order: 310,
   types: ['roofPlane', 'ceilingPlane'],
   multi: false,
@@ -126,7 +126,7 @@ registerEditTool({
   run(app, refs) {
     const ref = refs[0];
     if (!ref) return;
-    app.setTool('roof.join');
+    app.setTool('edit-roof-join');
     st.planeId = ref.id;
     app.editor.updateStatus();
   },

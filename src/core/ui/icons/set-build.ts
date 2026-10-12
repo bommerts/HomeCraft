@@ -82,6 +82,9 @@ const roofHole = (): string =>
   l(10, 7, 15, 7, C.line, 0.9, '1.4 0.9') +
   l(15, 7, 11.5, 12.5, C.line, 0.9, '1.4 0.9') +
   l(11.5, 12.5, 6.5, 12.5, C.line, 0.9, '1.4 0.9');
+// Join Roof Planes: a porch plane extended up to meet the main roof along a blue line.
+const joinRoof = (): string =>
+  p('M1 9L10 2l9 7z', C.roof, C.line, 1) + p('M3 18L6 11h11l-3 7z', C.roof, C.line, 1) + l(5, 12.5, 15.5, 12.5, C.blue, 1.3) + p('M10.5 17v-3.6M9 15l1.5-1.6L12 15', 'none', C.blue, 1);
 
 // ---- stairs
 
@@ -277,6 +280,8 @@ export const BUILD_ICONS: Record<string, string> = {
   'roof-plane': roofPlane(),
   skylight: skylight(),
   'roof.hole': roofHole(),
+  'roofs.join': joinRoof(),
+  'edit-roof-join': joinRoof(),
   dormer: dormer(),
   'roof.floatingDormer': dormer(),
   'roof.gableLine': gableLine(),

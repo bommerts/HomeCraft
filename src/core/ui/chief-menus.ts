@@ -1093,6 +1093,7 @@ export const PLACED_ELSEWHERE: Readonly<Record<string, string>> = {
   'tool:edit-break': 'Edit Toolbar: Break Line click mode',
   'tool:edit-parallel': 'Edit Toolbar: Make Parallel/Perpendicular click mode',
   'tool:edit-reflect': 'Edit Toolbar: Reflect About Object click mode',
+  'tool:edit-roof-join': 'Edit Toolbar: Join Roof Planes click mode',
 };
 
 /** Refs the dynamic open-view list falls back to when there are no view tabs. */
