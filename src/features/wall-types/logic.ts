@@ -3,7 +3,7 @@
 // every wall's type, thickness and layer orientation consistent.
 
 import { add, detectFaces, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, definesRooms, newId, type PlanData, type Wall } from '../../core/model';
+import { clone, definesRooms, migrationSourceVersion, newId, type PlanData, type Wall } from '../../core/model';
 import { roomTypes, wallKindOf } from '../../core/registry';
 import type { WallLayer, WallType } from '../../core/shared';
 import { formatLength } from '../../core/units';
@@ -303,16 +303,24 @@ export function syncDefaultThickness(d: PlanData): void {
 // ---------------------------------------------------------------------------
 // Migration and normalization
 
-/** Run on load: create the library for plans that have none and let their walls pick types by position. */
+/**
+ * Run on load: create the library for plans that have none and let their
+ * walls pick types by position. Walls of the oldest files (v1) keep their
+ * thickness, as Chief opens an older plan unchanged: each gets the type its
+ * thickness and position call for (normalization gives a wall at a thickness
+ * of its own a copy of the default type sized to it).
+ */
 export function migrateWallTypes(d: PlanData): void {
   const fresh = ensureLibrary(d);
   // Plans from before the Glass Wall tool get its type.
   if (!findType(d, GLASS_WALL)) d.wallTypes!.push(glassWallType());
   if (fresh) {
+    const keepThickness = migrationSourceVersion() === 1;
     for (const w of d.walls) {
       if (!isLayeredWall(w)) continue;
       delete w.typeId;
-      w.typeAuto = 'position';
+      if (keepThickness) delete w.typeAuto;
+      else w.typeAuto = 'position';
     }
   }
   syncDefaultThickness(d);

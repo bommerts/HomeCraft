@@ -150,6 +150,34 @@ describe('typing walls by location', () => {
     expect(w.typeAuto).toBe('interior');
   });
 
+  it('opens a v1 plan with its walls at their own thickness', () => {
+    // As saved by version 0.1 (no levels, no wall types): 6" outside walls, a 4 1/2" partition.
+    const v1 = {
+      version: 1,
+      walls: [
+        { id: 'w1', a: P(0, 0), b: P(240, 0), thickness: 6, height: 96 },
+        { id: 'w2', a: P(240, 0), b: P(240, 180), thickness: 6, height: 96 },
+        { id: 'w3', a: P(240, 180), b: P(0, 180), thickness: 6, height: 96 },
+        { id: 'w4', a: P(0, 180), b: P(0, 0), thickness: 6, height: 96 },
+        { id: 'w5', a: P(120, 0), b: P(120, 180), thickness: 4.5, height: 96 },
+      ],
+      openings: [{ id: 'o1', wallId: 'w1', kind: 'door', offset: 60, width: 36, height: 80, sill: 0 }],
+    };
+    const store = new PlanStore();
+    store.load(JSON.parse(JSON.stringify(v1)));
+    const thick = (s: PlanStore): number[] => ['w1', 'w2', 'w3', 'w4', 'w5'].map((id) => s.data.walls.find((w) => w.id === id)!.thickness);
+    expect(thick(store)).toEqual([6, 6, 6, 6, 4.5]);
+    // Every wall has a type: the outside walls a copy of the siding wall sized to 6".
+    expect(store.data.walls.every((w) => !!findType(store.data, w.typeId))).toBe(true);
+    const ext = findType(store.data, store.data.walls.find((w) => w.id === 'w1')!.typeId)!;
+    expect(typeThickness(ext)).toBeCloseTo(6, 6);
+    expect(ext.layers.some((l) => /siding/i.test(l.name))).toBe(true);
+    // Edits and a save/load leave them so.
+    store.commit((d) => (d.settings.northAngle = 10));
+    expect(thick(store)).toEqual([6, 6, 6, 6, 4.5]);
+    expect(thick(load(store.data))).toEqual([6, 6, 6, 6, 4.5]);
+  });
+
   it('converts the sample house and survives a save/load round trip', () => {
     const store = load(samplePlan());
     expect(store.data.walls.every((w) => !!findType(store.data, w.typeId))).toBe(true);
