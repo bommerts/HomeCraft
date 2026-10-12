@@ -232,13 +232,14 @@ function runFromKey(app: App, id: string): void {
 /** What the keymap id does in this view: null when it does not apply here (the next binding gets the key). */
 function keymapMatch(app: App, id: string, view: KeyView, repeat: boolean): KeyMatch | null {
   if (!scopeIncludes(KEY_SCOPES[id], view)) return null;
-  const once = !repeat || REPEATS.has(id);
+  // A held key runs once, except the REPEATS.
+  const mayRun = !repeat || REPEATS.has(id);
   const c = commands.get(id);
-  if (c) return { id, run: once && commandEnabled(app, c) ? () => runFromKey(app, id) : null };
+  if (c) return { id, run: mayRun && commandEnabled(app, c) ? () => runFromKey(app, id) : null };
   const t = tools.get(id);
   if (t) {
     if (!toolAvailable(t, view)) return null;
-    if (!once) return { id, run: null };
+    if (!mayRun) return { id, run: null };
     return {
       id,
       run: () => {
@@ -252,7 +253,7 @@ function keymapMatch(app: App, id: string, view: KeyView, repeat: boolean): KeyM
     if (view !== 'plan' && view !== '3d') return null;
     if (et.views && !et.views.includes(view)) return null;
     const refs = [...app.selection];
-    const ok = once && editToolApplies(app, et, refs, view) && editToolEnabled(app, et, refs);
+    const ok = mayRun && editToolApplies(app, et, refs, view) && editToolEnabled(app, et, refs);
     return { id, run: ok ? () => runEditTool(app, et, refs) : null };
   }
   // Not registered yet: the key stays reserved for it (a greyed menu placeholder).
@@ -378,7 +379,7 @@ export function routeKey(app: App, e: KeyboardEvent): void {
     e.preventDefault();
     return;
   }
-  // Chief's hold keys (S, Z, X, C, F, 1...) and Shift during a drag never run hotkeys.
+  // During a drag, Chief's hold keys (S, Z, X, C, F, 1...) and Shift+letters never run hotkeys.
   if (gestureActive(app) && heldDuringGesture(e)) {
     e.preventDefault();
     return;
