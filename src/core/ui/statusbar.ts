@@ -169,7 +169,9 @@ export class StatusBar {
     const pane = view === '3d' ? app.view3d.renderer.domElement : app.editor.canvas;
     this.setField('size', pane.clientWidth ? `${pane.clientWidth} × ${pane.clientHeight}` : '');
     // Render status
-    this.setField('render', view === '3d' ? (app.layout === 'walk' ? 'Walkthrough' : 'Finished Rendering') : '');
+    // A renderer can report its own status (the ray tracer's samples) in scene.userData.renderStatus.
+    const renderStatus = (app.view3d.scene.userData as { renderStatus?: string }).renderStatus;
+    this.setField('render', view === '3d' ? (renderStatus ?? (app.layout === 'walk' ? 'Walkthrough' : 'Finished Rendering')) : '');
     for (const [id, f] of this.fields) f.hidden = !shown.has(id) || (!f.textContent && (id !== 'coords' || view !== 'plan'));
     void this.host;
   }

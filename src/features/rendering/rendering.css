@@ -115,86 +115,10 @@
   padding: 0 4px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #fff;
+  background: var(--field-bg, #fff);
   color: var(--text);
   font: inherit;
   cursor: pointer;
-}
-
-/* ---------------------------------------------------------------- ray tracing bar */
-
-.rnd-trace-bar {
-  position: absolute;
-  left: 50%;
-  bottom: 12px;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: calc(100% - 24px);
-  padding: 5px 6px 5px 12px;
-  transform: translateX(-50%);
-  background: rgba(22, 26, 34, 0.86);
-  color: #fff;
-  border-radius: 10px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.rnd-trace-bar .rnd-trace-text {
-  min-width: 170px;
-  font-variant-numeric: tabular-nums;
-}
-
-.rnd-trace-bar button {
-  height: 26px;
-  padding: 0 10px;
-  color: #fff;
-  border-color: rgba(255, 255, 255, 0.22);
-}
-
-.rnd-trace-bar button:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.rnd-trace-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #6fb1ff;
-  flex: none;
-}
-
-.rnd-trace-bar.tracing .rnd-trace-dot {
-  animation: rnd-pulse 1.2s ease-in-out infinite;
-}
-
-.rnd-trace-bar.done .rnd-trace-dot {
-  background: #5ccf86;
-}
-
-.rnd-trace-bar.paused .rnd-trace-dot {
-  background: #e0b04a;
-}
-
-.rnd-progress {
-  width: 80px;
-  height: 4px;
-  overflow: hidden;
-  border-radius: 2px;
-  background: rgba(255, 255, 255, 0.18);
-}
-
-.rnd-progress > div {
-  height: 100%;
-  background: #6fb1ff;
-}
-
-@keyframes rnd-pulse {
-  50% {
-    opacity: 0.35;
-  }
 }
 
 /* ---------------------------------------------------------------- sun study */
@@ -235,9 +159,10 @@
   width: 330px;
   max-width: calc(100% - 20px);
   padding: 10px 12px 12px;
-  background: rgba(255, 255, 255, 0.97);
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  background: var(--chrome-raised, #fff);
+  color: var(--text);
+  border: 1px solid var(--chrome-border, #c8c8c8);
+  border-radius: 0;
   box-shadow: var(--shadow);
   font-size: 12px;
 }
@@ -323,9 +248,9 @@
   height: 26px;
   padding: 2px 6px;
   border: 1px solid var(--line);
-  border-radius: 5px;
+  border-radius: 0;
   color: var(--text);
-  background: #fff;
+  background: var(--field-bg, #fff);
 }
 
 /* ---------------------------------------------------------------- dialogs */
@@ -452,10 +377,118 @@
 
 .rnd-color {
   width: 56px;
-  height: 26px;
+  height: 24px;
   padding: 1px 3px;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  background: #fff;
+  border: 1px solid var(--input-border, var(--line));
+  border-radius: 0;
+  background: var(--field-bg, #fff);
   cursor: pointer;
+}
+
+.rnd-progress {
+  width: 80px;
+  height: 4px;
+  overflow: hidden;
+  background: var(--chrome-border-soft, #ddd);
+}
+
+.rnd-progress > div {
+  height: 100%;
+  background: var(--accent);
+}
+
+.rnd-dialog .rnd-small-btn,
+.rnd-dialog .rnd-quick button {
+  min-width: 0;
+  padding: 1px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.rnd-dialog legend .rnd-radio {
+  font-weight: 600;
+}
+
+.rnd-dialog fieldset.is-disabled > :not(legend) {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.rnd-dialog .rnd-wrap {
+  flex-wrap: wrap;
+}
+
+.rnd-dialog .rnd-grow,
+.rnd-row .rnd-grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.rnd-note {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+}
+
+.rnd-sun-readout {
+  margin: 6px 2px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------- Move Sun / Move Moon indicator */
+
+.rnd-sun-indicator {
+  position: absolute;
+  left: 76px;
+  bottom: 10px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.rnd-sun-indicator[hidden] {
+  display: none;
+}
+
+.rnd-sun-indicator-text {
+  padding: 1px 6px;
+  background: var(--hud-bg, #2a2925);
+  color: var(--hud-text, #fff);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------- Cross Section Slider */
+
+.rnd-slider-panel {
+  left: auto;
+  right: 10px;
+  bottom: 10px;
+  width: 300px;
+}
+
+.rnd-slider-panel .rnd-slice-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+}
+
+.rnd-slider-panel .rnd-slice-row {
+  margin-top: 2px;
+}
+
+.rnd-slider-panel .rnd-slice-text {
+  width: 84px;
+  flex: none;
+}
+
+.rnd-slider-panel .rnd-flip {
+  padding: 0 8px;
+  border: 1px solid var(--chrome-border, #c8c8c8);
+  background: var(--chrome, #f0f0f0);
+  color: var(--text);
 }

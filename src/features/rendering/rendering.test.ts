@@ -228,7 +228,11 @@ describe('techniques', () => {
   it('describes each technique', () => {
     expect(techniqueTraits('standard').swap).toBe(false);
     expect(techniqueTraits('clay').ao).toBe(true);
-    expect(techniqueTraits('lines')).toMatchObject({ edges: true, shadows: false, flat: true, background: '#ffffff' });
+    // Vector View: shadows (at its Shadow Intensity) like Chief, flat colours, white background.
+    expect(techniqueTraits('lines')).toMatchObject({ edges: true, shadows: true, flat: true, background: '#ffffff' });
+    expect(techniqueTraits('handdrawn')).toMatchObject({ edges: true, sketch: true, shadows: false });
+    expect(techniqueTraits('duotone').swap).toBe(false);
+    expect(techniqueTraits('clay').ambient).toBeLessThan(1);
     expect(techniqueTraits('technical').edges).toBe(true);
     expect(techniqueTraits('glass').shadows).toBe(false);
   });
