@@ -387,7 +387,7 @@ Notes on some of these:
   commands, tools, tool groups or workspace views are registered after
   start-up).
 - **Menus** (core/ui/chief-menus.ts): Chief's File, Edit, Build, Terrain,
-  CAD, Tools, 3D, View, Window, Library, Account, Help, laid out as data by
+  CAD, Tools, 3D, View, Window, Library, Help, laid out as data by
   id. A command or tool the table does not name is still shown: its old
   `menu` path is mapped onto Chief's menus (`fallbackPath`), so features
   keep using paths like `"Build/Roof"`. Items show their toolbar icon
@@ -499,7 +499,7 @@ Notes on some of these:
 ## Conventions shared by all features
 
 - **Menus**: Chief's top level (File, Edit, Build, Terrain, CAD, Tools, 3D,
-  View, Window, Library, Account, Help). Place new items in
+  View, Window, Library, Help). Place new items in
   core/ui/chief-menus.ts by id; a `menu` path on the command is the
   fallback (old names such as Openings, Interior, Site and Annotate are
   mapped onto Chief's menus).

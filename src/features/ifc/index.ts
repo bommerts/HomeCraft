@@ -9,7 +9,7 @@ import './ifc.css';
 import './data';
 import type { App } from '../../core/app';
 import { catalog, materialDefs, registerCommand, registerMaterial, registerMigration, type MaterialDef } from '../../core/registry';
-import { APP_VERSION } from '../licensing/product';
+import { APP_VERSION } from '../../core/product';
 import { exportIfc, type IfcExportCounts } from './export';
 import { randomUuid } from './guid';
 import { importIfc, type IfcImportSummary } from './import';

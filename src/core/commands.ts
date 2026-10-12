@@ -6,6 +6,7 @@
 // re-registering 'file.new' and calling app.loadPlan). main.ts supplies the
 // file actions with registerCoreCommands().
 
+import { PRODUCT_NAME, versionLine } from './product';
 import type { App, UnitSystem } from './app';
 import type { PlanSettings } from './model';
 import { DEFAULT_PREFS } from './prefs';
@@ -179,9 +180,8 @@ function showShortcuts(app: App): void {
 
 function showAbout(app: App): void {
   void app.ui.dialog({
-    title: 'Open 3D House Designer',
-    body:
-      'Draw a house in 2D and walk through it in 3D.\n\nBuilt with TypeScript, three.js and Electron (MIT-licensed). Plans are saved as .house files (JSON); lengths are stored in inches.',
+    title: `About ${PRODUCT_NAME}`,
+    body: `${PRODUCT_NAME}\n${versionLine()}\n\nDraw a house in 2D and walk through it in 3D.\n\nBuilt with TypeScript, three.js and Electron (MIT-licensed). Plans are saved as .house files (JSON); lengths are stored in inches.`,
     buttons: [{ id: 'ok', label: 'Close', primary: true }],
   });
 }

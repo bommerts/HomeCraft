@@ -106,8 +106,8 @@ export function isLayoutActive(app: App): boolean {
 // ---------------------------------------------------------------------------
 // The menus
 
-/** Top-level order (§2): File · Edit · Build · Terrain · CAD · Tools · 3D · View · Window · Library · Account · Help. */
-export const MENU_ORDER = ['File', 'Edit', 'Build', 'Terrain', 'CAD', 'Tools', '3D', 'View', 'Window', 'Library', 'Account', 'Help'] as const;
+/** Top-level order (§2): File · Edit · Build · Terrain · CAD · Tools · 3D · View · Window · Library · Help. */
+export const MENU_ORDER = ['File', 'Edit', 'Build', 'Terrain', 'CAD', 'Tools', '3D', 'View', 'Window', 'Library', 'Help'] as const;
 
 const FILE: MenuSpec[] = [
   I('Dashboard', 'file.dashboard'),
@@ -1011,7 +1011,6 @@ const LIBRARY: MenuSpec[] = [
   M('&Quick Place', QUICK_PLACE),
 ];
 
-const ACCOUNT: MenuSpec[] = [X('Not Signed In'), S, X('Sign In…'), X('Sign Out'), X('My Account'), I('&Purchase…', 'license.purchase'), S, I('&Activate Full Version…', 'license.activate')];
 
 const HELP: MenuSpec[] = [
   I('&Launch Help', 'help.launch'),
@@ -1039,7 +1038,6 @@ export const CHIEF_MENUS: readonly TopSpec[] = [
   { label: '&View', items: VIEW },
   { label: '&Window', items: WINDOW, role: 'window' },
   { label: '&Library', items: LIBRARY },
-  { label: '&Account', items: ACCOUNT },
   { label: '&Help', items: HELP, role: 'help' },
 ];
 
@@ -1102,7 +1100,6 @@ export const FALLBACK_PATHS: readonly (readonly [string, readonly string[]])[] =
   ['Tools', ['Tools']],
   ['Window', ['Window']],
   ['Library', ['Library']],
-  ['Account', ['Account']],
   ['Help', ['Help']],
 ];
 

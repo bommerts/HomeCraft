@@ -191,7 +191,7 @@ object or edit handle opens Help on that topic [M p.33].
 
 ## 2. The menu bar
 
-**Top-level order:** **File · Edit · Build · Terrain · CAD · Tools · 3D · View · Window · Library · Account · Help**.
+**Top-level order:** **File · Edit · Build · Terrain · CAD · Tools · 3D · View · Window · Library · Account · Help**. (Our app omits Account: it has no licensing or online account.)
 
 - All twelve menus exist [M]. Each is used as a `Menu>` path prefix in the manual: File 126×, Build 158×, Tools 138×, Edit 95×, CAD 91×, 3D 86×, View 52×, Terrain 38×, Window 23×, Library 10×, Help 9×, Account 5×.
 - The order is [I]. It follows the long-standing Chief/Home Designer sequence `File Edit Build Terrain CAD Tools 3D View Window Help`, with Library and Account inserted before Help. (`ca-x18-reference.md` lists `… Tools, 3D, CAD, View …`. If a screenshot settles it, change only `MENU_ORDER`.)
@@ -700,8 +700,7 @@ These are the Window and Zoom tools [M p.181–186].
 | Item | Mapping |
 |---|---|
 | (signed-in status line) · Sign In to … Account · Sign Out · My Account | MISSING (skip) |
-| Purchase… | → `license.purchase` (OURS: editions and the store link) |
-| Activate Full Version… | → `license.activate` [M p.32: Chief's Account menu] |
+| (Account menu omitted: the app has no licensing or online account.) | |
 
 ### 2.12 Help
 
@@ -1987,8 +1986,6 @@ positions see §4.
 | command | `layout.refresh3d` | Refresh 3D Views | Tools/Layout | Tools > Layout > Update Layout Views > Update All Views |  |
 | command | `layout.prevSheet` | Previous Sheet | Tools/Layout | Tools > Layout > Page Up |  |
 | command | `layout.nextSheet` | Next Sheet | Tools/Layout | Tools > Layout > Page Down |  |
-| command | `license.activate` | Activate Full Version… | Account | Account > Activate Full Version… | Chief has an Account menu |
-| command | `license.purchase` | Purchase… | Account | Account > Purchase… | |
 | command | `materials.library` | Materials Library | 3D/Materials | View > Library Browser (Materials catalog) |  |
 | command | `materials.planMaterials` | Plan Materials… | 3D/Materials | 3D > Materials > Plan Materials… |  |
 | command | `materials.new` | Define New Material… | 3D/Materials | 3D > Materials > Define New Material… | also Library Browser > User Catalog > New > Material |

@@ -81,7 +81,7 @@ function find(nodes: import('./menu-model').MenuNode[], path: string[]): import(
 describe('Chief menu layout', () => {
   it('has the twelve Chief menus in order', () => {
     const tops = model.resolveMenus(fakeApp(), env).tops.map((t) => t.label);
-    expect(tops).toEqual(['File', 'Edit', 'Build', 'Terrain', 'CAD', 'Tools', '3D', 'View', 'Window', 'Library', 'Account', 'Help']);
+    expect(tops).toEqual(['File', 'Edit', 'Build', 'Terrain', 'CAD', 'Tools', '3D', 'View', 'Window', 'Library', 'Help']);
     expect(menus.MENU_ORDER).toEqual(tops);
   });
 
@@ -112,7 +112,6 @@ describe('Chief menu layout', () => {
     expect(find(tops, ['Tools', 'Floor/Reference Display', 'Up One Floor'])?.hotkey).toBe('PgUp');
     expect(find(tops, ['Window', 'Fill Window'])?.hotkey).toBe('F6');
     expect(find(tops, ['Window', 'Zoom In'])?.enabled).toBe(true);
-    expect(find(tops, ['Account', 'Activate Full Version…'])).toBeTruthy();
   });
 
   it('never shows the old top-level menus or the Split layout', () => {
@@ -305,7 +304,7 @@ describe('native template', () => {
   it('serialises labels, access keys, accelerators and toggles with unique ids', () => {
     const { tops } = model.resolveMenus(fakeApp(), { desktop: true, mac: false, native: true });
     const tpl = model.toNativeTemplate(tops, () => 'data:image/png;base64,AAAA');
-    expect(tpl.map((t) => t.label)).toEqual(['&File', '&Edit', '&Build', 'Te&rrain', '&CAD', '&Tools', '&3D', '&View', '&Window', '&Library', '&Account', '&Help']);
+    expect(tpl.map((t) => t.label)).toEqual(['&File', '&Edit', '&Build', 'Te&rrain', '&CAD', '&Tools', '&3D', '&View', '&Window', '&Library', '&Help']);
     const ids = new Set<string>();
     const all: import('./menu-model').NativeItem[] = [];
     const walk = (items: import('./menu-model').NativeItem[]): void => {

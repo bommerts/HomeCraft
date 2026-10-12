@@ -21,7 +21,7 @@ The interface follows **Chief Architect Premier X18** (see
 [docs/CHIEF-UI.md](docs/CHIEF-UI.md)):
 
 - **Menu bar**: File, Edit, Build, Terrain, CAD, Tools, 3D, View, Window,
-  Library, Account, Help. Items show their toolbar icon and hotkey; items
+  Library, Help. Items show their toolbar icon and hotkey; items
   we do not have yet are shown greyed, as in Chief. The desktop app uses a
   native menu bar with the same contents.
 - **Toolbars**: two rows that change with the active view (plan, 3D,

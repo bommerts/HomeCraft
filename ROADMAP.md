@@ -101,13 +101,11 @@ specification dialogs, view tabs, side windows, hotkeys). See
 
 ### Selling the app
 
-- [x] Licensing and activation (offline-verified license keys; see docs/LICENSING.md)
 - [x] Saved user preferences, such as feet-and-inches or metric units
 
 ## Still to do
 
 - [ ] A Windows installer and auto-updates
-- [ ] Replace the development license key pair with a production one before release
 - [ ] Float side windows and toolbars (they dock left or right today)
 - [ ] Verify DWG conversion with the ODA File Converter installed, and IFC files in Revit/ArchiCAD
 - [ ] Split the main JavaScript bundle (about 3.9 MB) into smaller chunks

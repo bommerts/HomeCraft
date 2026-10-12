@@ -3,4 +3,3 @@ dist/
 release/
 *.log
 .vite-cache/
-license-private-key.json

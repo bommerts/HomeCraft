@@ -379,8 +379,6 @@ export const COMMON_ICONS: Record<string, string> = {
   'help.keys': r(1.5, 5, 17, 10, C.paper, C.line, 1, 1.5) + [3.5, 6.5, 9.5, 12.5].map((x) => r(x, 7, 2, 2, C.greyL, C.line, 0.6)).join('') + r(5, 11, 10, 2, C.greyL, C.line, 0.6) + r(15, 7, 2, 2, C.greyL, C.line, 0.6),
   'help.about': c(10, 10, 8, C.blue, C.line, 1) + t(10, 14.5, 'i', 12, '#fff', 800),
   'help.launch': c(10, 10, 8, C.blue, C.line, 1) + t(10, 14.5, '?', 12, '#fff', 800),
-  'license.activate': p('M3 13a4 4 0 1 1 5.5-3.7L18 9.3v3h-2v2h-2.5v-2H8.5A4 4 0 0 1 3 13z', C.yellow, C.line, 0.9) + c(4.8, 9.3, 1.2, C.paper, C.line, 0.6),
-  'license.purchase': p('M1.5 3.5h3l2 9h9.5l2-6.5H5.5', 'none', C.line, 1.2) + p('M6 6h11.5l-1.6 5H7.2z', C.blueL, C.line, 0.7) + c(8, 16, 1.5, C.paper, C.line, 0.9) + c(15, 16, 1.5, C.paper, C.line, 0.9),
   'templates.new': sheet() + r(5.5, 8, 6, 6, C.blueL, C.line, 0.7).replace('/>', ' stroke-dasharray="1.4 1"/>'),
   'templates.save': floppy(),
   'templates.saveDefaults': floppy() + gear(15.5, 15.5, 0.7),
