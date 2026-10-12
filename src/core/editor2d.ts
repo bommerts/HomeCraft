@@ -214,7 +214,8 @@ export class PlanEditor {
     });
     window.addEventListener('blur', () => (this.spaceDown = false));
     const loop = (): void => {
-      if (this.needsDraw) {
+      // A hidden plan (a 3D, layout or other tab in front) draws when it shows again.
+      if (this.needsDraw && this.canvas.clientWidth > 0) {
         this.needsDraw = false;
         try {
           this.draw();

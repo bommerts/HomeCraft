@@ -686,10 +686,10 @@ const THREE_D: MenuSpec[] = [
     I('Mouse-&Orbit Camera', 'view3d.orbit'),
     I('Mouse-&Pan Camera', 'view3d.pan'),
     I('Mouse-&Dolly Camera', 'view3d.dolly'),
-    I('Mouse-&Tilt Camera', 'view3d.mouseTilt'),
+    I('Mouse-&Tilt Camera', ['view3d.mouseTilt', 'view3d.tilt']),
     S,
-    X('3D Center Camera on Point'),
-    X('3D Focus on Object'),
+    I('3D &Center Camera on Point', 'view3d.centerOnPoint'),
+    I('3D &Focus on Object', 'view3d.focus'),
   ]),
   M('Move Camera With &Keyboard', [
     I('Keyboard-&Orbit Camera', 'view3d.keyOrbit'),
@@ -713,7 +713,7 @@ const THREE_D: MenuSpec[] = [
     I('&Left', 'view3d.orbitLeft'),
     I('&Right', 'view3d.orbitRight'),
   ]),
-  M('&Tilt Camera', [I('Tilt &Up', 'view3d.tiltUp'), I('Tilt &Down', 'view3d.tiltDown')]),
+  M('&Tilt Camera', [I('Tilt &Up', 'view3d.tiltUp'), I('Tilt &Down', 'view3d.tiltDown'), I('Turn &Left', 'view3d.turnLeft'), I('Turn &Right', 'view3d.turnRight')]),
   S,
   M('&Rendering Techniques', [
     I('&Standard', 'rendering.technique.standard'),

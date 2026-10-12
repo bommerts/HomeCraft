@@ -2,6 +2,13 @@
 // pipeline (every registered Builder3D, rebuilt when the plan changes), 3D
 // picking and the first-person walk-through. World units are inches;
 // world X = plan x, world Z = plan y, Y is up.
+//
+// The view draws on demand (Chief only redraws a 3D view when it changes):
+// a frame renders when the camera, lights or scene changed, when something
+// asked for it (requestRender), while walking or ray tracing, and briefly
+// after any user input. Camera navigation (mouse and keyboard modes, the
+// Move/Orbit/Tilt Camera commands, 3D placement of library objects, doors
+// and windows) lives in core/view3d-nav.ts.
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
@@ -13,6 +20,7 @@ import { getMaterial, onMaterialsChanged, syncTextureAssets } from './materials'
 import {
   builders3d,
   catalog,
+  commands,
   floorHoleSources,
   openingStyles,
   pick3dHandlers,
@@ -23,20 +31,52 @@ import {
   type MeshMeta,
   type WalkSurface,
 } from './registry';
-import { SELECT_COLOR } from './render2d';
-import { gradeOf } from './shared';
+import { SELECT_COLOR, watchPixelRatio } from './render2d';
+import type { PlacedObject } from './model';
+import { DEFAULT_EYE_HEIGHT, eyeHeightOf, gradeOf } from './shared';
 // --- Agent E: Chief 3D defaults (axes gizmo, selection bounding box in the Selection Line colour)
 import { viewColors } from './view-colors';
 import { AxesGizmo, boxOutline } from './view3d-chief';
+import { View3DNav } from './view3d-nav';
 
 registerLayer({ id: 'ground', name: 'Ground', group: 'Site', order: 0, has3d: true });
 
-export const EYE_HEIGHT = 64;
+/** Chief's default camera height above the floor (the plan's Camera Defaults may change it: see eyeHeight). */
+export const EYE_HEIGHT = DEFAULT_EYE_HEIGHT;
 export const STEP_HEIGHT = 14;
 const PLAYER_RADIUS = 10;
 const WALK_SPEED = 66; // inches per second (~3.75 mph)
 const RUN_SPEED = 150;
 const FALL_SPEED = 360;
+/** While nothing changes, redraw this often anyway (catches changes made outside the tracked state). */
+const IDLE_REFRESH_MS = 2000;
+/** Keep drawing this long after user input (hover effects, commands that change materials...). */
+const SETTLE_MS = 350;
+
+/**
+ * Plan keys that only change the 2D drawing or view state: edits to them
+ * never rebuild the 3D model (dimensions, text, CAD, layout sheets, prices...).
+ * Features with other 2D-only collections may add their keys.
+ */
+export const PLAN_KEYS_2D = new Set<string>([
+  'dimensions',
+  'annotations',
+  'cadShapes',
+  'cadImports',
+  'cadData',
+  'layout',
+  'layoutImages',
+  'layerSets',
+  'activeLayerSet',
+  'layerLocks',
+  'costs',
+  'estimateSettings',
+  'walkPaths',
+  'cameras',
+  'framingOverview',
+]);
+/** Plan keys that only change what is visible in 3D (applyVisibility, no rebuild). */
+const PLAN_KEYS_VISIBILITY = new Set<string>(['layers3d']);
 
 export type RenderOverride = (renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera) => boolean;
 
@@ -48,6 +88,17 @@ export interface OrthoOptions {
   height: number;
   up?: THREE.Vector3;
 }
+
+/** Where a 3D click landed (see View3D.raycast). */
+export interface Hit3D {
+  hit: THREE.Intersection;
+  /** World-space normal of the face that was hit (facing the camera). */
+  normal: THREE.Vector3;
+  meta: MeshMeta;
+}
+
+/** Overview direction (from the target toward the camera): the front-left corner, about 20° above the horizon (sky shows at the top). */
+const OVERVIEW_DIR = new THREE.Vector3(-0.62, 0.43, 1).normalize();
 
 export class View3D {
   readonly renderer: THREE.WebGLRenderer;
@@ -69,6 +120,8 @@ export class View3D {
   renderOverride: RenderOverride | null = null;
   /** Extra pick callback after registered handlers, before default selection; return true if handled. */
   onPick: ((hit: THREE.Intersection, e: PointerEvent) => boolean) | null = null;
+  /** Mouse/keyboard camera modes, Move/Orbit/Tilt Camera, 3D placement (core/view3d-nav.ts). */
+  readonly nav: View3DNav;
 
   mode: 'orbit' | 'walk' = 'orbit';
   /** Called with the walker's plan position, heading and level while walking (null when leaving). */
@@ -88,6 +141,8 @@ export class View3D {
   surfaces: WalkSurface[] = [];
   lights: BuiltLight[] = [];
   readonly bounds = new THREE.Box3();
+  /** The surface clicked last in 3D (Chief nudges a selection relative to it). */
+  lastPick: { ref: MeshMeta['ref']; normal: THREE.Vector3; point: THREE.Vector3 } | null = null;
 
   private _interiorLights = false;
   private _showLevelsAbove = true;
@@ -96,6 +151,8 @@ export class View3D {
   private keys = new Set<string>();
   private lastTime = performance.now();
   private hasFramed = false;
+  /** frameHouse() was asked for while the pane was hidden: do it when the pane shows. */
+  private needsFraming = false;
   private feet = 0;
   private walkerLevel: string | null = null;
   private down: { x: number; y: number; button: number } | null = null;
@@ -113,6 +170,16 @@ export class View3D {
   /** Floating coordinate axes at the lower left (Chief: Preferences > Coordinate System). */
   readonly axesGizmo = new AxesGizmo();
 
+  // --- drawing on demand
+  private needsRender = true;
+  private shadowDirty = true;
+  private lastRenderAt = 0;
+  private settleUntil = 0;
+  private lastBuildAt = -Infinity;
+  private lastBuildMs = 0;
+  private readonly signature = new Float64Array(48);
+  private readonly keepAlive = new Set<string>();
+
   constructor(
     private host: HTMLElement,
     private app: App,
@@ -122,6 +189,8 @@ export class View3D {
     this.renderer.shadowMap.enabled = true;
     // PCFSoftShadowMap is deprecated in three r183 (it falls back to PCF with a warning).
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    // The sun's shadow map is redrawn only when the model, the sun or visibility change, not as the camera moves.
+    this.renderer.shadowMap.autoUpdate = false;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
     this.renderer.localClippingEnabled = true;
@@ -162,6 +231,7 @@ export class View3D {
     this.orbit.maxDistance = 15000;
     this.orbit.screenSpacePanning = false;
     this.orbit.addEventListener('start', () => (this.userOrbited = true));
+    this.orbit.addEventListener('change', () => this.requestRender());
 
     this.look = new PointerLockControls(this.perspCamera, this.renderer.domElement);
     this.look.addEventListener('lock', () => this.onLockChange(true));
@@ -197,7 +267,7 @@ export class View3D {
       this.down = null;
       if (!d || d.button !== 0 || e.button !== 0 || this.mode !== 'orbit') return;
       if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) return;
-      this.pickAt(e);
+      this.pick(e);
     });
     el.ownerDocument.addEventListener('pointerlockerror', () => this.lockRefused());
 
@@ -210,6 +280,9 @@ export class View3D {
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));
     window.addEventListener('blur', () => this.keys.clear());
+    // Any user input may change what the view shows (commands, dialogs, hover effects): draw for a moment.
+    const poke = (): void => this.poke();
+    for (const type of ['pointerdown', 'pointerup', 'keydown', 'keyup', 'wheel', 'input', 'change'] as const) window.addEventListener(type, poke, { capture: true, passive: true });
 
     app.store.onChange(() => syncTextureAssets());
     onMaterialsChanged(() => (this.dirty = true));
@@ -219,9 +292,14 @@ export class View3D {
     // The Selection Line colour is a View Colors preference.
     app.prefs?.onChange(() => {
       if (app.selection?.length) this.updateHighlight();
+      this.requestRender();
     });
 
+    this.nav = new View3DNav(this, app);
+
     new ResizeObserver(() => this.resize()).observe(host);
+    // Moving the window to a monitor with other scaling changes the pixel ratio without a resize.
+    watchPixelRatio(() => this.resize());
     this.resize();
     this.renderer.setAnimationLoop(() => this.frame());
   }
@@ -247,9 +325,37 @@ export class View3D {
     this.applyVisibility();
   }
 
+  /** The 3D pane is on screen (has a size). */
+  get visible(): boolean {
+    return this.host.clientWidth > 0 && this.host.clientHeight > 0;
+  }
+
   /** Rebuild the 3D model on the next frame. */
   requestRebuild(): void {
     this.dirty = true;
+    this.requestRender();
+  }
+
+  /** Draw the view on the next frame (the view only redraws when something changed). */
+  requestRender(opts: { shadows?: boolean } = {}): void {
+    this.needsRender = true;
+    if (opts.shadows) this.shadowDirty = true;
+  }
+
+  /**
+   * Keep drawing every frame while `on` (e.g. an animation or a progressive
+   * renderer), identified by `reason`. Walking, VR and ray tracing already do.
+   */
+  keepRendering(reason: string, on: boolean): void {
+    if (on) this.keepAlive.add(reason);
+    else this.keepAlive.delete(reason);
+    this.requestRender();
+  }
+
+  /** User input: draw now and for a short while after. */
+  private poke(): void {
+    this.needsRender = true;
+    this.settleUntil = performance.now() + SETTLE_MS;
   }
 
   /**
@@ -308,6 +414,11 @@ export class View3D {
 
   // ---------------------------------------------------------------- modes
 
+  /** Eye height above the floor for Full Cameras and the walk-through (the plan's Camera Defaults, Chief: 60"). */
+  get eyeHeight(): number {
+    return eyeHeightOf(this.app.store.data.settings);
+  }
+
   startWalk(): void {
     this.setPerspective();
     this.rebuildIfNeeded(true);
@@ -327,12 +438,14 @@ export class View3D {
       const c = this.bounds.isEmpty() ? new THREE.Vector3() : this.bounds.getCenter(new THREE.Vector3());
       const size = this.bounds.isEmpty() ? new THREE.Vector3(240, 0, 240) : this.bounds.getSize(new THREE.Vector3());
       p = { x: c.x, y: c.z + size.z / 2 + 240 };
-      this.feet = Math.max(0, elev);
+      // Outside, stand on the ground (finished grade), not on the floor height.
+      this.feet = this.groundBelow(p, elev);
     }
+    const eye = this.eyeHeight;
     const cam = this.perspCamera;
-    cam.position.set(p.x, this.feet + EYE_HEIGHT, p.y);
+    cam.position.set(p.x, this.feet + eye, p.y);
     cam.rotation.set(0, 0, 0, 'YXZ');
-    cam.lookAt(p.x + 1, this.feet + EYE_HEIGHT, p.y);
+    cam.lookAt(p.x + 1, this.feet + eye, p.y);
     this.walkerLevel = levelId;
     this.applyVisibility();
     this.reportWalker();
@@ -369,25 +482,30 @@ export class View3D {
     this.frameHouse();
   }
 
-  /** Point the orbit camera at the whole house, fitting it to the pane's shape. */
+  /**
+   * Point the orbit camera at the whole house from the front-left corner,
+   * filling the pane (Chief's Perspective Full Overview). While the 3D pane is
+   * hidden nothing is built: the framing happens when the pane shows.
+   */
   frameHouse(): void {
-    this.rebuildIfNeeded(true);
     this.userOrbited = false;
+    if (!this.visible) {
+      this.needsFraming = true;
+      return;
+    }
+    this.needsFraming = false;
+    this.rebuildIfNeeded(true);
     const cam = this.perspCamera;
+    this.requestRender();
     if (this.bounds.isEmpty()) {
       this.orbit.target.set(0, 0, 0);
       cam.position.set(-300, 700, 1100);
       this.orbit.update();
       return;
     }
-    const sphere = this.bounds.getBoundingSphere(new THREE.Sphere());
-    const r = Math.max(sphere.radius, 120);
-    const vFov = THREE.MathUtils.degToRad(cam.fov);
-    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * cam.aspect);
-    const distance = (r / Math.sin(Math.min(vFov, hFov) / 2)) * 1.02;
-    const dir = new THREE.Vector3(-0.55, 0.75, 1.05).normalize();
-    this.orbit.target.copy(sphere.center);
-    cam.position.copy(sphere.center).addScaledVector(dir, distance);
+    const fit = fitBoxView(this.bounds, OVERVIEW_DIR, cam.fov, cam.aspect, 0.92);
+    this.orbit.target.copy(fit.target);
+    cam.position.copy(fit.position);
     cam.lookAt(this.orbit.target);
     this.orbit.update();
   }
@@ -402,12 +520,14 @@ export class View3D {
     r.setPixelRatio(1);
     r.setSize(width, height, false);
     this.setAspect(width / height);
+    r.shadowMap.needsUpdate = true;
     if (!this.renderOverride?.(r, this.scene, cam)) r.render(this.scene, cam);
     return new Promise<Blob>((resolve, reject) => {
       r.domElement.toBlob((b) => {
         r.setPixelRatio(prevRatio);
         r.setSize(prevSize.x, prevSize.y);
         this.setAspect(prevSize.x / Math.max(prevSize.y, 1));
+        this.requestRender();
         if (b) resolve(b);
         else reject(new Error('Could not capture the 3D view'));
       }, 'image/png');
@@ -439,8 +559,16 @@ export class View3D {
     const h = this.host.clientHeight;
     if (w === 0 || h === 0) return;
     const before = this.perspCamera.aspect;
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio);
     this.renderer.setSize(w, h);
     this.setAspect(w / h);
+    this.requestRender();
+    // A plan opened while the 3D pane was hidden is framed when the pane first shows.
+    if (this.needsFraming && this.mode === 'orbit' && !this.orthoCamera) {
+      this.frameHouse();
+      return;
+    }
     // Keep the whole house in view when the pane changes shape, until the user orbits.
     if (!this.userOrbited && this.hasFramed && this.mode === 'orbit' && !this.orthoCamera && Math.abs(before - w / h) > 1e-3) this.frameHouse();
   }
@@ -458,7 +586,61 @@ export class View3D {
    * automation in background tabs, where the browser pauses animation frames.
    */
   renderNow(): void {
+    this.needsRender = true;
     this.frame();
+  }
+
+  /** The path tracer (rendering feature) accumulates samples every frame while it is on. */
+  private rayTracing(): boolean {
+    const c = commands.get('rendering.raytrace');
+    if (!c?.checked) return false;
+    try {
+      return !!c.checked(this.app);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Compare what the next frame would show with the last drawn one: the
+   * camera (32 numbers) and the lights, ground, background, exposure and
+   * selection outline. Returns 'camera' when only the camera moved.
+   */
+  private changedSinceRender(): 'none' | 'camera' | 'scene' {
+    const s = this.signature;
+    const cam = this.camera;
+    cam.updateMatrixWorld();
+    const vals: number[] = [];
+    vals.push(...cam.matrixWorld.elements, ...cam.projectionMatrix.elements);
+    const sun = this.sun;
+    const bg = this.scene.background as THREE.Color | null;
+    vals.push(
+      sun.position.x,
+      sun.position.y,
+      sun.position.z,
+      sun.intensity,
+      sun.visible ? 1 : 0,
+      sun.castShadow ? 1 : 0,
+      this.hemi.intensity,
+      this.indoorFill.intensity,
+      this.ground.position.y,
+      this.ground.visible ? 1 : 0,
+      this.renderer.toneMappingExposure,
+      bg && (bg as THREE.Color).isColor ? bg.r + bg.g * 2 + bg.b * 4 : bg ? 9 : -1,
+      this.highlight.children.length,
+      this.root.id,
+      this.renderer.getPixelRatio(),
+      this.renderOverride ? 1 : 0,
+    );
+    let camera = false;
+    let scene = false;
+    for (let i = 0; i < vals.length && i < s.length; i++) {
+      if (s[i] === vals[i]) continue;
+      if (i < 32) camera = true;
+      else scene = true;
+      s[i] = vals[i];
+    }
+    return scene ? 'scene' : camera ? 'camera' : 'none';
   }
 
   private frame(): void {
@@ -474,13 +656,29 @@ export class View3D {
         this.loopError('rebuild', err);
       }
       if (this.mode === 'walk') this.walkStep(dt);
-      else this.orbit.update();
+      else if (this.orbit.enabled) this.orbit.update();
+      try {
+        this.nav.tick(dt);
+      } catch (err) {
+        this.loopError('navigation', err);
+      }
       for (const fn of this.frameHooks) {
         try {
           fn(dt);
         } catch (err) {
           this.loopError('frame hook', err);
         }
+      }
+      const change = this.changedSinceRender();
+      if (change === 'scene') this.shadowDirty = true;
+      const continuous = this.mode === 'walk' || this.keepAlive.size > 0 || this.renderer.xr.isPresenting || this.rayTracing();
+      const due = this.needsRender || change !== 'none' || continuous || now < this.settleUntil || now - this.lastRenderAt > IDLE_REFRESH_MS;
+      if (!due) return;
+      this.needsRender = false;
+      this.lastRenderAt = now;
+      if (this.shadowDirty) {
+        this.renderer.shadowMap.needsUpdate = true;
+        this.shadowDirty = false;
       }
       const cam = this.camera;
       let drawn = false;
@@ -528,14 +726,14 @@ export class View3D {
     const target = this.groundHeight(p);
     if (target > this.feet) this.feet = target;
     else if (target < this.feet) this.feet = Math.max(target, this.feet - FALL_SPEED * dt);
-    cam.position.y = this.feet + EYE_HEIGHT;
+    cam.position.y = this.feet + this.eyeHeight;
     this.reportWalker();
   }
 
   /** Height to stand at: the highest walk surface at p no more than a step above the feet. */
-  private groundHeight(p: Vec2): number {
+  private groundHeight(p: Vec2, feet = this.feet): number {
     let best = -Infinity;
-    const limit = this.feet + STEP_HEIGHT;
+    const limit = feet + STEP_HEIGHT;
     for (const s of this.surfaces) {
       try {
         if (!s.contains(p)) continue;
@@ -548,20 +746,35 @@ export class View3D {
     // The ground plane catches you outside the house.
     if (best === -Infinity) {
       const g = gradeOf(this.app.store.data.settings);
-      best = g <= limit ? g : this.feet;
+      best = g <= limit ? g : feet;
     }
     return best;
   }
 
-  private blocked(x: number, z: number): boolean {
+  /**
+   * The floor or ground under plan point p for something standing at about
+   * `near` (Chief: a camera is placed above the room's floor inside a room,
+   * above the terrain outside): the highest walk surface at p no higher than
+   * a step above `near`, else finished grade.
+   */
+  groundBelow(p: Vec2, near: number): number {
+    return this.groundHeight(p, near);
+  }
+
+  /** Is plan point (x, z) inside a wall (or other blocker) for something with its eye at `eye` and feet at `feet`? */
+  blockedAt(x: number, z: number, feet: number, eye: number, radius = PLAYER_RADIUS): boolean {
     const p = { x, y: z };
-    const lo = this.feet + STEP_HEIGHT;
-    const hi = this.feet + EYE_HEIGHT;
+    const lo = feet + STEP_HEIGHT;
+    const hi = Math.max(eye, lo + 1);
     for (const b of this.blockers) {
       if (b.y1 <= lo || b.y0 >= hi) continue;
-      if (closestOnSegment(p, b.a, b.b).d < b.thickness / 2 + PLAYER_RADIUS) return true;
+      if (closestOnSegment(p, b.a, b.b).d < b.thickness / 2 + radius) return true;
     }
     return false;
+  }
+
+  private blocked(x: number, z: number): boolean {
+    return this.blockedAt(x, z, this.feet, this.feet + this.eyeHeight);
   }
 
   private reportWalker(): void {
@@ -586,26 +799,51 @@ export class View3D {
 
   // ---------------------------------------------------------------- picking
 
-  private pickAt(e: PointerEvent): void {
+  /** The first shown mesh under a client (window) point, with the world normal of the face hit. */
+  raycast(clientX: number, clientY: number): Hit3D | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
-    const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+    if (rect.width === 0 || rect.height === 0) return null;
+    const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
     const ray = new THREE.Raycaster();
     ray.setFromCamera(ndc, this.camera);
     const hits = ray.intersectObject(this.root, true).filter((h) => isShown(h.object) && (h.object as THREE.Mesh).isMesh);
-    const hit = hits[0];
-    if (!hit) {
+    let hit: THREE.Intersection | undefined = hits[0];
+    let meta: MeshMeta | null = hit ? (hit.object.userData as MeshMeta) : null;
+    if (!hit && this.ground.visible) {
+      const g = ray.intersectObject(this.ground, false)[0];
+      if (g) {
+        hit = g;
+        meta = this.ground.userData as MeshMeta;
+      }
+    }
+    if (!hit || !meta) return null;
+    const normal = new THREE.Vector3(0, 1, 0);
+    if (hit.face) {
+      normal.copy(hit.face.normal).transformDirection(hit.object.matrixWorld);
+      if (normal.dot(ray.ray.direction) > 0) normal.negate();
+    }
+    return { hit, normal, meta };
+  }
+
+  /** Select (or hand to a pick handler) what is under a click. */
+  pick(e: PointerEvent): void {
+    if (this.nav.handleClick(e)) return;
+    const h = this.raycast(e.clientX, e.clientY);
+    const hit = h && h.meta.layer !== 'ground' ? h.hit : null;
+    if (!hit || !h) {
       this.app.select(null);
       return;
     }
-    for (const h of pick3dHandlers.all()) {
+    for (const handler of pick3dHandlers.all()) {
       try {
-        if (h.pick(this.app, hit, e)) return;
+        if (handler.pick(this.app, hit, e)) return;
       } catch (err) {
         console.error(err);
       }
     }
     if (this.onPick?.(hit, e)) return;
-    const meta = hit.object.userData as MeshMeta;
+    const meta = h.meta;
+    this.lastPick = meta.ref ? { ref: meta.ref, normal: h.normal.clone(), point: hit.point.clone() } : null;
     this.app.select(meta.ref ?? null);
   }
 
@@ -613,15 +851,114 @@ export class View3D {
 
   private rebuildIfNeeded(force: boolean): void {
     if (!force && this.host.clientWidth === 0) return;
-    if (!this.dirty && this.builtRevision === this.app.store.revision) return;
+    const store = this.app.store;
+    if (!this.dirty && this.builtRevision === store.revision) return;
+    if (!this.dirty && this.builtRevision >= 0) {
+      // Changes that cannot alter the model (dimensions, text, layout, layer sets...) keep the build.
+      const keys = store.changedKeysSince(this.builtRevision);
+      if (keys !== 'all') {
+        let visibilityOnly = false;
+        let geometry = false;
+        for (const k of keys) {
+          if (PLAN_KEYS_2D.has(k)) continue;
+          if (PLAN_KEYS_VISIBILITY.has(k)) visibilityOnly = true;
+          else geometry = true;
+        }
+        if (!geometry) {
+          this.builtRevision = store.revision;
+          if (visibilityOnly) this.applyVisibility();
+          return;
+        }
+      }
+      if (!force && store.previewing) {
+        // Dragging library objects: move their models instead of rebuilding (the full
+        // rebuild follows when the drag ends).
+        if (keys !== 'all' && [...keys].every((k) => k === 'objects' || PLAN_KEYS_2D.has(k)) && this.moveObjectsInPlace()) {
+          this.builtRevision = store.revision;
+          return;
+        }
+        // Other drags rebuild at most every few frames, slow builds further apart, so the pointer keeps up.
+        if (performance.now() - this.lastBuildAt < Math.max(150, this.lastBuildMs * 2.5)) return;
+      }
+    }
     this.dirty = false;
-    this.builtRevision = this.app.store.revision;
+    this.builtRevision = store.revision;
     const wasEmpty = this.bounds.isEmpty();
+    const t0 = performance.now();
     this.build();
+    this.lastBuildAt = performance.now();
+    this.lastBuildMs = this.lastBuildAt - t0;
     if ((!this.hasFramed || wasEmpty) && !this.bounds.isEmpty() && this.mode === 'orbit') {
       this.hasFramed = true;
       this.frameHouse();
     }
+  }
+
+  /** Each library object's model (a child of root) and what it was built from, for moving it without a rebuild. */
+  private objectModels = new Map<string, { node: THREE.Object3D; rest: string }>();
+
+  private static objectRest(o: PlacedObject): string {
+    const { x: _x, y: _y, rotation: _r, ...rest } = o;
+    return JSON.stringify(rest);
+  }
+
+  /** Every library object as it was built (JSON), to tell which ones a drag changed. */
+  private builtObjects = new Map<string, string>();
+
+  private indexObjectModels(): void {
+    this.objectModels.clear();
+    this.builtObjects = new Map(this.app.store.data.objects.map((o) => [o.id, JSON.stringify(o)]));
+    const byId = new Map(this.app.store.data.objects.map((o) => [o.id, o]));
+    for (const child of this.root.children) {
+      let id: string | null = null;
+      let mixed = false;
+      child.traverse((c) => {
+        const ref = (c.userData as MeshMeta).ref;
+        if (!(c as THREE.Mesh).isMesh) return;
+        if (ref?.type !== 'object') {
+          mixed = true;
+          return;
+        }
+        if (id === null) id = ref.id;
+        else if (id !== ref.id) mixed = true;
+      });
+      const o = id ? byId.get(id) : undefined;
+      if (!o || mixed || this.objectModels.has(o.id)) {
+        if (o) this.objectModels.delete(o.id);
+        continue;
+      }
+      this.objectModels.set(o.id, { node: child, rest: View3D.objectRest(o) });
+    }
+  }
+
+  /** During a drag that only moves or turns library objects, move their models. False when a rebuild is needed. */
+  private moveObjectsInPlace(): boolean {
+    const objects = this.app.store.data.objects;
+    if (objects.length !== this.builtObjects.size || !objects.length) return false;
+    const moves: [THREE.Object3D, PlacedObject][] = [];
+    for (const o of objects) {
+      const built = this.builtObjects.get(o.id);
+      if (built === undefined) return false;
+      const m = this.objectModels.get(o.id);
+      if (!m) {
+        // Not movable on its own (e.g. a cabinet with a shared countertop): it must be unchanged.
+        if (built !== JSON.stringify(o)) return false;
+        continue;
+      }
+      if (m.rest !== View3D.objectRest(o)) return false;
+      moves.push([m.node, o]);
+    }
+    for (const [node, o] of moves) {
+      const y = this.app.store.elevation(o.levelId) + o.elevation;
+      if (node.position.x === o.x && node.position.z === o.y && node.rotation.y === -o.rotation && node.position.y === y) continue;
+      node.position.set(o.x, y, o.y);
+      node.rotation.y = -o.rotation;
+      node.updateMatrixWorld(true);
+    }
+    this.shadowDirty = true;
+    this.requestRender();
+    this.updateHighlight();
+    return true;
   }
 
   private build(): void {
@@ -651,16 +988,8 @@ export class View3D {
     // and the ground can be painted (plan.materials['ground']).
     this.ground.material = getMaterial(this.app.store.data.materials['ground'] ?? 'ground-grass');
 
-    this.bounds.makeEmpty();
-    this.root.traverse((o) => {
-      const mesh = o as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      const layer = (mesh.userData as MeshMeta).layer;
-      if (layer === 'ground' || layer === 'terrain' || layer === 'site') return;
-      mesh.geometry.computeBoundingBox();
-      const bb = mesh.geometry.boundingBox;
-      if (bb) this.bounds.union(bb.clone().applyMatrix4(mesh.matrixWorld));
-    });
+    this.computeBounds();
+    this.indexObjectModels();
     if (!this.bounds.isEmpty()) {
       const c = this.bounds.getCenter(new THREE.Vector3());
       const s = this.bounds.getSize(new THREE.Vector3());
@@ -677,6 +1006,8 @@ export class View3D {
       cam.far = r * 4 + 2000;
       cam.updateProjectionMatrix();
     }
+    this.shadowDirty = true;
+    this.requestRender();
     this.applyVisibility();
     for (const fn of this.onRebuild) {
       try {
@@ -685,6 +1016,32 @@ export class View3D {
         this.loopError('onRebuild hook', err);
       }
     }
+  }
+
+  /**
+   * The building's extent (camera framing, sun and shadow bounds). Doors,
+   * windows and library objects sit inside it, so their (many) meshes are
+   * skipped unless nothing else was built; boxes geometries already have are reused.
+   */
+  private computeBounds(): void {
+    this.bounds.makeEmpty();
+    const box = new THREE.Box3();
+    const measure = (inner: boolean): void => {
+      this.root.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const meta = mesh.userData as MeshMeta;
+        const layer = meta.layer;
+        if (layer === 'ground' || layer === 'terrain' || layer === 'site') return;
+        const type = meta.ref?.type;
+        if (!inner && (type === 'object' || type === 'opening')) return;
+        const geo = mesh.geometry;
+        if (!geo.boundingBox) geo.computeBoundingBox();
+        if (geo.boundingBox) this.bounds.union(box.copy(geo.boundingBox).applyMatrix4(mesh.matrixWorld));
+      });
+    };
+    measure(false);
+    if (this.bounds.isEmpty()) measure(true);
   }
 
   /** Re-apply layer, level, ceiling and light visibility without rebuilding. */
@@ -717,6 +1074,8 @@ export class View3D {
       if (vis && hideAbove && meta.levelId && index(meta.levelId) > current) vis = false;
       o.visible = vis;
     });
+    this.shadowDirty = true;
+    this.requestRender();
     this.updateHighlight();
   }
 
@@ -724,6 +1083,7 @@ export class View3D {
   updateHighlight(): void {
     for (const c of this.highlight.children) (c as THREE.LineSegments).geometry.dispose();
     this.highlight.clear();
+    this.requestRender();
     const sel = this.app.selection ?? [];
     if (!sel.length) return;
     const vc = viewColors(this.app.prefs);
@@ -752,4 +1112,59 @@ export class View3D {
 function isShown(o: THREE.Object3D): boolean {
   for (let p: THREE.Object3D | null = o; p; p = p.parent) if (!p.visible) return false;
   return true;
+}
+
+/**
+ * Camera position and target that show a box from direction `dir` (from the
+ * target toward the camera) as large as fits a perspective view with the
+ * given vertical field of view (degrees) and aspect, its projected corners
+ * within `margin` of the view's edges (1 = touching).
+ */
+export function fitBoxView(box: THREE.Box3, dir: THREE.Vector3, fovDeg: number, aspect: number, margin = 0.92): { position: THREE.Vector3; target: THREE.Vector3 } {
+  const center = box.getCenter(new THREE.Vector3());
+  const back = dir.clone().normalize();
+  const fwd = back.clone().negate();
+  const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0));
+  if (right.lengthSq() < 1e-9) right.set(1, 0, 0);
+  right.normalize();
+  const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
+  const tanV = Math.tan(THREE.MathUtils.degToRad(fovDeg) / 2) * margin;
+  const tanH = tanV * Math.max(aspect, 1e-3);
+  const corners: THREE.Vector3[] = [];
+  for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) corners.push(new THREE.Vector3(x, y, z));
+  let target = center.clone();
+  let distance = 0;
+  for (let pass = 0; pass < 3; pass++) {
+    // The smallest distance from `target` (back along `fwd`) at which every corner is in view.
+    distance = 1;
+    for (const c of corners) {
+      const rel = c.clone().sub(target);
+      const a = rel.dot(right);
+      const b = rel.dot(up);
+      const e = rel.dot(fwd);
+      distance = Math.max(distance, Math.abs(a) / tanH - e, Math.abs(b) / tanV - e);
+    }
+    // Centre the projected corners on screen, then fit again.
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const c of corners) {
+      const rel = c.clone().sub(target);
+      const depth = distance + rel.dot(fwd);
+      if (depth <= 1e-6) continue;
+      const x = rel.dot(right) / depth;
+      const y = rel.dot(up) / depth;
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y);
+      maxY = Math.max(maxY, y);
+    }
+    if (!Number.isFinite(minX)) break;
+    const dx = ((minX + maxX) / 2) * distance;
+    const dy = ((minY + maxY) / 2) * distance;
+    if (Math.abs(dx) + Math.abs(dy) < 0.5) break;
+    target = target.clone().addScaledVector(right, dx).addScaledVector(up, dy);
+  }
+  return { position: target.clone().addScaledVector(back, distance), target };
 }

@@ -28,22 +28,65 @@ const e1 = new THREE.Vector3();
 const e2 = new THREE.Vector3();
 const nrm = new THREE.Vector3();
 
+/** Which box face a triangle with world normal `n` projects onto: 0 top/bottom, 1/2 ±x, 3/4 ±z. */
+function projectionCode(n: THREE.Vector3): number {
+  const ax = Math.abs(n.x);
+  const ay = Math.abs(n.y);
+  const az = Math.abs(n.z);
+  if (ay >= ax && ay >= az) return 0;
+  if (ax >= az) return n.x > 0 ? 1 : 2;
+  return n.z > 0 ? 3 : 4;
+}
+
+/** The box-projected UV of world point p for a projection code. */
+function projectUV(p: THREE.Vector3, code: number, out: Float32Array, at: number): void {
+  let u: number;
+  let v: number;
+  switch (code) {
+    case 0:
+      u = p.x;
+      v = -p.z;
+      break;
+    case 1:
+      u = -p.z;
+      v = p.y;
+      break;
+    case 2:
+      u = p.z;
+      v = p.y;
+      break;
+    case 3:
+      u = p.x;
+      v = p.y;
+      break;
+    default:
+      u = -p.x;
+      v = p.y;
+  }
+  out[at] = u;
+  out[at + 1] = v;
+}
+
 /**
  * Give a mesh world-space box-projected UVs in inches (1 UV unit = 1 inch):
  * each triangle is projected along its dominant normal axis. The mesh's
- * matrixWorld must be current. Indexed geometry is converted to non-indexed.
+ * matrixWorld must be current. Indexed geometry stays indexed: only vertices
+ * shared by triangles that project onto different box faces are split (a
+ * box keeps its 24 vertices instead of becoming 36).
  */
 export function applyWorldUVs(mesh: THREE.Mesh): void {
-  let geo = mesh.geometry as THREE.BufferGeometry;
+  const geo = mesh.geometry as THREE.BufferGeometry;
   const posAttr = geo.getAttribute('position');
   if (!posAttr) return;
   if (geo.index) {
+    if (indexedWorldUVs(mesh, geo)) return;
+    // Interleaved or morphed geometry: fall back to one vertex per triangle corner.
     const flat = geo.toNonIndexed();
     geo.dispose();
-    geo = flat;
-    mesh.geometry = geo;
+    mesh.geometry = flat;
   }
-  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  const pos = (mesh.geometry as THREE.BufferGeometry).getAttribute('position') as THREE.BufferAttribute;
+  const geoFlat = mesh.geometry as THREE.BufferGeometry;
   if (pos.count % 3 !== 0) return;
   const m = mesh.matrixWorld;
   const uv = new Float32Array(pos.count * 2);
@@ -56,28 +99,86 @@ export function applyWorldUVs(mesh: THREE.Mesh): void {
     e2.subVectors(vc, va);
     nrm.crossVectors(e1, e2);
     // Mirrored transforms flip winding; the axis choice only needs |n|.
-    const ax = Math.abs(nrm.x);
-    const ay = Math.abs(nrm.y);
-    const az = Math.abs(nrm.z);
+    const code = projectionCode(nrm);
+    for (let k = 0; k < 3; k++) projectUV(verts[k], code, uv, (i + k) * 2);
+  }
+  geoFlat.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+}
+
+/** World UVs for indexed geometry (see applyWorldUVs). Returns false when the geometry cannot be handled here. */
+function indexedWorldUVs(mesh: THREE.Mesh, geo: THREE.BufferGeometry): boolean {
+  const index = geo.index!;
+  if (Object.keys(geo.morphAttributes).length) return false;
+  for (const a of Object.values(geo.attributes)) if ((a as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute) return false;
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  const m = mesh.matrixWorld;
+  const n = index.count;
+  // World positions of the vertices, once.
+  const world = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    va.fromBufferAttribute(pos, i).applyMatrix4(m);
+    world[i * 3] = va.x;
+    world[i * 3 + 1] = va.y;
+    world[i * 3 + 2] = va.z;
+  }
+  const at = (i: number, out: THREE.Vector3): THREE.Vector3 => out.set(world[i * 3], world[i * 3 + 1], world[i * 3 + 2]);
+  // (vertex, projection) -> output vertex; a vertex is copied once per extra projection it needs.
+  const slot = new Int32Array(pos.count * 5).fill(-1);
+  const src: number[] = [];
+  const codes: number[] = [];
+  const newIndex = new Uint32Array(n);
+  for (let t = 0; t + 2 < n; t += 3) {
+    const i0 = index.getX(t);
+    const i1 = index.getX(t + 1);
+    const i2 = index.getX(t + 2);
+    at(i0, va);
+    at(i1, vb);
+    at(i2, vc);
+    e1.subVectors(vb, va);
+    e2.subVectors(vc, va);
+    nrm.crossVectors(e1, e2);
+    const code = projectionCode(nrm);
     for (let k = 0; k < 3; k++) {
-      const p = verts[k];
-      let u: number;
-      let v: number;
-      if (ay >= ax && ay >= az) {
-        u = p.x;
-        v = -p.z;
-      } else if (ax >= az) {
-        u = nrm.x > 0 ? -p.z : p.z;
-        v = p.y;
-      } else {
-        u = nrm.z > 0 ? p.x : -p.x;
-        v = p.y;
+      const vi = k === 0 ? i0 : k === 1 ? i1 : i2;
+      let out = slot[vi * 5 + code];
+      if (out < 0) {
+        out = src.length;
+        src.push(vi);
+        codes.push(code);
+        slot[vi * 5 + code] = out;
       }
-      uv[(i + k) * 2] = u;
-      uv[(i + k) * 2 + 1] = v;
+      newIndex[t + k] = out;
     }
   }
-  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  const count = src.length;
+  const uv = new Float32Array(count * 2);
+  for (let i = 0; i < count; i++) projectUV(at(src[i], va), codes[i], uv, i * 2);
+  const identity = count === pos.count && src.every((s, i) => s === i);
+  if (identity) {
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    return true;
+  }
+  const out = new THREE.BufferGeometry();
+  for (const [name, attr] of Object.entries(geo.attributes) as [string, THREE.BufferAttribute][]) {
+    if (name === 'uv') continue;
+    const size = attr.itemSize;
+    const Ctor = attr.array.constructor as new (len: number) => THREE.TypedArray;
+    const arr = new Ctor(count * size);
+    const from = attr.array;
+    for (let i = 0; i < count; i++) {
+      const s = src[i] * size;
+      for (let c = 0; c < size; c++) arr[i * size + c] = from[s + c];
+    }
+    out.setAttribute(name, new THREE.BufferAttribute(arr, size, attr.normalized));
+  }
+  out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  out.setIndex(new THREE.BufferAttribute(count < 65536 ? Uint16Array.from(newIndex) : newIndex, 1));
+  for (const g of geo.groups) out.addGroup(g.start, g.count, g.materialIndex);
+  out.userData = { ...geo.userData };
+  out.name = geo.name;
+  geo.dispose();
+  mesh.geometry = out;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -324,11 +425,15 @@ export function buildScene(app: App): BuildResult {
   return { root, blockers: ctx.blockers, surfaces: ctx.surfaces, lights: ctx.lights, failed };
 }
 
-/** Dispose geometries under a group (materials are shared and cached). */
+/**
+ * Dispose geometries under a group (materials are shared and cached).
+ * Geometries shared through a cache (`geometry.userData.shared`, e.g.
+ * library object models reused across rebuilds) are left to their owner.
+ */
 export function disposeTree(obj: THREE.Object3D): void {
   obj.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if (mesh.isMesh) mesh.geometry.dispose();
+    if (mesh.isMesh && !mesh.geometry.userData?.shared) mesh.geometry.dispose();
     const light = o as THREE.DirectionalLight;
     if (light.isLight && light.shadow?.map) light.shadow.map.dispose();
   });

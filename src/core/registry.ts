@@ -230,6 +230,15 @@ export interface Tool {
   cursor?: string;
   /** View types the tool works in (default: the plan only). With '3d', choosing it in a 3D tab does not bring the Floor Plan forward. */
   views?: ('plan' | '3d')[];
+  /**
+   * A click-to-place tool (Chief: doors, windows, cabinets, library objects)
+   * that also works in camera views: a click there is handed to pointerMove,
+   * pointerDown and pointerUp at the plan point where the pointer ray hits a
+   * wall (just outside the clicked face) or a floor, on that floor's level.
+   * Default: true for the place-object tool and the doors, windows and
+   * cabinets tool groups (core/view3d-nav.ts), false otherwise.
+   */
+  place3d?: boolean;
   /** Status-bar hint. */
   hint?(app: App): string;
   activate?(app: App): void;
@@ -642,8 +651,16 @@ export interface CatalogItem {
    * at -d/2 and the front at +d/2.
    */
   symbol(d: DrawingBuilder, o: PlacedObject, local: (p: Vec2) => Vec2): void;
-  /** 3D model in local inches: origin at bottom-center, X = width, Y = up, front faces +Z. */
+  /**
+   * 3D model in local inches: origin at bottom-center, X = width, Y = up, front faces +Z.
+   * Models are built once per distinct (item, size, elevation, mirrored,
+   * props, painted slots) and shared by every object that matches, so a
+   * model must depend only on those (models that read the object's position,
+   * rotation or level are detected and built per object).
+   */
   model(o: PlacedObject, kit: ModelKit): THREE.Object3D;
+  /** Set false to build this item's model for every object (never shared). */
+  cacheModel?: boolean;
   /** Extra property fields (item options). */
   props?(app: App, o: PlacedObject): Field[];
   lights?(o: PlacedObject): LightSpec[];

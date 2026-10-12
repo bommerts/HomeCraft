@@ -4,6 +4,7 @@
 // 3D builder with the ModelKit, the place-object tool and the Library panel.
 
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { App } from './app';
 import { DrawingBuilder, frame, type Prim } from './drawing';
 import { add, closestOnSegment, dot, norm, perp, scale, sub, type Vec2 } from './geometry';
@@ -23,10 +24,13 @@ import {
   type Field,
   type Handle,
   type LightSpec,
+  type MeshMeta,
   type ModelKit,
   wallKindOf,
 } from './registry';
-import type { BuildContext } from './build3d';
+import { applyWorldUVs, type BuildContext } from './build3d';
+import { onMaterialsChanged } from './materials';
+import { setPlacingSource } from './view3d-nav';
 import { formatLength } from './units';
 
 registerLayer({ id: 'objects', name: 'Furniture & Objects', group: 'Interior', order: 50, has3d: true });
@@ -323,21 +327,239 @@ function makeLight(spec: LightSpec): THREE.Light {
   return l;
 }
 
+// ---------------------------------------------------------------------------
+// Shared object models: identical library objects (same item, size, options
+// and painted slots) share one model, built once and kept across rebuilds.
+// Each placed object is a light clone (shared geometry and materials); the
+// model's parts are merged into one mesh per object with a material group
+// per slot, so a sofa is a few draw calls instead of dozens. UVs are
+// box-projected in the model's own space (texture mapping fixed to the object).
+
+interface Template {
+  /** The prepared model (null: this item reads its position, so it is built per object). */
+  model: THREE.Object3D | null;
+  /** The object id the model was built for (its surface keys start with it). */
+  ownerId: string;
+  /** Under 16" in every direction: casts no shadow (outlets, switches, small decor). */
+  small: boolean;
+  used: number;
+}
+
+const templates = new Map<string, Template>();
+let objectBuilds = 0;
+/** Object fields a shared model must not depend on. */
+const PLACEMENT_FIELDS = new Set(['x', 'y', 'rotation', 'levelId']);
+
+function disposeTemplate(t: Template): void {
+  t.model?.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (mesh.isMesh) mesh.geometry.dispose();
+  });
+}
+
+/** How many object models are shared, and the catalog ids built per object (diagnostics, tests). */
+export function objectModelStats(): { shared: number; perObject: string[] } {
+  let shared = 0;
+  const perObject = new Set<string>();
+  for (const [key, t] of templates) {
+    if (t.model) shared += 1;
+    else perObject.add(String(JSON.parse(key)[0]));
+  }
+  return { shared, perObject: [...perObject] };
+}
+
+/** Forget every shared object model (catalog or materials changed). */
+export function clearObjectModelCache(): void {
+  for (const t of templates.values()) disposeTemplate(t);
+  templates.clear();
+}
+onMaterialsChanged(() => clearObjectModelCache());
+catalog.onChange(() => clearObjectModelCache());
+
+/** Painted slot overrides by entity id, from plan.materials ("<id>:<slot>"). */
+function slotsById(materials: Record<string, string>): Map<string, [string, string][]> {
+  const out = new Map<string, [string, string][]>();
+  for (const [k, m] of Object.entries(materials)) {
+    const i = k.indexOf(':');
+    if (i <= 0) continue;
+    const id = k.slice(0, i);
+    let list = out.get(id);
+    if (!list) out.set(id, (list = []));
+    list.push([k.slice(i + 1), m]);
+  }
+  return out;
+}
+
+function templateKey(o: PlacedObject, slots: [string, string][] | undefined): string {
+  const s = slots ? [...slots].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) : [];
+  return JSON.stringify([o.catalogId, o.width, o.depth, o.height, o.elevation, !!o.mirrored, o.props ?? null, o.label ?? null, s]);
+}
+
+/** Can these meshes be merged into one geometry (same attributes, plain meshes)? */
+function attrSignature(mesh: THREE.Mesh): string | null {
+  const geo = mesh.geometry as THREE.BufferGeometry;
+  if (Array.isArray(mesh.material) || (mesh as THREE.InstancedMesh).isInstancedMesh || (mesh as THREE.SkinnedMesh).isSkinnedMesh) return null;
+  if (Object.keys(geo.morphAttributes).length || mesh.renderOrder !== 0 || mesh.children.length) return null;
+  const extra = Object.keys(mesh.userData).filter((k) => k !== 'surface' && k !== 'keepUVs');
+  if (extra.length) return null;
+  const parts: string[] = [];
+  for (const [name, a] of Object.entries(geo.attributes)) {
+    if ((a as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute) return null;
+    parts.push(`${name}:${a.itemSize}:${(a as THREE.BufferAttribute).normalized ? 1 : 0}:${a.array.constructor.name}`);
+  }
+  return parts.sort().join(',');
+}
+
+/** Merge a model's meshes into one mesh per attribute layout, with a material group per (material, slot). */
+function mergeModel(root: THREE.Object3D): THREE.Object3D {
+  const meshes: THREE.Mesh[] = [];
+  let mergeable = true;
+  root.traverse((o) => {
+    if (o === root) return;
+    const mesh = o as THREE.Mesh;
+    if (mesh.isMesh) {
+      if (attrSignature(mesh) === null) mergeable = false;
+      meshes.push(mesh);
+    } else if (o.type !== 'Group' && o.type !== 'Object3D') mergeable = false;
+  });
+  if (!mergeable || meshes.length < 2) return root;
+  // Layout -> (material, surface) -> geometries in the model's space.
+  const layouts = new Map<string, Map<string, { mat: THREE.Material; surface: string | null; geos: THREE.BufferGeometry[] }>>();
+  for (const mesh of meshes) {
+    const sig = attrSignature(mesh)!;
+    let buckets = layouts.get(sig);
+    if (!buckets) layouts.set(sig, (buckets = new Map()));
+    const mat = mesh.material as THREE.Material;
+    const surface = (mesh.userData.surface as string | undefined) ?? null;
+    const key = `${mat.uuid}|${surface ?? ''}`;
+    let b = buckets.get(key);
+    if (!b) buckets.set(key, (b = { mat, surface, geos: [] }));
+    const geo = (mesh.geometry as THREE.BufferGeometry).clone();
+    geo.applyMatrix4(mesh.matrixWorld);
+    if (!geo.index) {
+      const n = geo.getAttribute('position').count;
+      geo.setIndex(Array.from({ length: n }, (_, i) => i));
+    }
+    if (mesh.matrixWorld.determinant() < 0) {
+      // A mirrored part: flip its winding so it still faces out.
+      const idx = geo.index!;
+      for (let i = 0; i + 2 < idx.count; i += 3) {
+        const t = idx.getX(i + 1);
+        idx.setX(i + 1, idx.getX(i + 2));
+        idx.setX(i + 2, t);
+      }
+    }
+    geo.clearGroups();
+    b.geos.push(geo);
+  }
+  const out = new THREE.Group();
+  for (const buckets of layouts.values()) {
+    const geos: THREE.BufferGeometry[] = [];
+    const mats: THREE.Material[] = [];
+    const surfaces: (string | null)[] = [];
+    for (const b of buckets.values()) {
+      const one = b.geos.length === 1 ? b.geos[0] : mergeGeometries(b.geos, false);
+      if (!one) return root;
+      geos.push(one);
+      mats.push(b.mat);
+      surfaces.push(b.surface);
+    }
+    const merged = geos.length === 1 ? geos[0] : mergeGeometries(geos, true);
+    if (!merged) return root;
+    if (geos.length === 1) merged.addGroup(0, merged.index ? merged.index.count : merged.getAttribute('position').count, 0);
+    const mesh = new THREE.Mesh(merged, mats);
+    mesh.userData = { keepUVs: true, surfaces };
+    out.add(mesh);
+  }
+  return out;
+}
+
+/** Build and prepare the shared model of an object, or null when its model depends on where it is. */
+function buildTemplate(ctx: BuildContext, o: PlacedObject, item: CatalogItem): { template: Template | null; model: THREE.Object3D } {
+  const touched = new Set<string>();
+  const watched = new Proxy(o, {
+    get(t, k, r) {
+      if (typeof k === 'string') touched.add(k);
+      return Reflect.get(t, k, r);
+    },
+  });
+  const model = item.model(watched, makeKit(ctx, o, item));
+  if (item.cacheModel === false || [...touched].some((k) => PLACEMENT_FIELDS.has(k))) return { template: null, model };
+  const root = new THREE.Group();
+  root.add(model);
+  root.updateMatrixWorld(true);
+  root.traverse((c) => {
+    const mesh = c as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    // Own copies: feature caches may share geometry between their models.
+    mesh.geometry = (mesh.geometry as THREE.BufferGeometry).clone();
+    if (!mesh.geometry.getAttribute('normal')) mesh.geometry.computeVertexNormals();
+    if (!mesh.userData.keepUVs) applyWorldUVs(mesh);
+    mesh.userData.keepUVs = true;
+  });
+  const prepared = mergeModel(root);
+  const box = new THREE.Box3();
+  prepared.updateMatrixWorld(true);
+  prepared.traverse((c) => {
+    const mesh = c as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const geo = mesh.geometry as THREE.BufferGeometry;
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    geo.userData.shared = true;
+    if (geo.boundingBox) box.union(geo.boundingBox.clone().applyMatrix4(mesh.matrixWorld));
+  });
+  const size = box.isEmpty() ? new THREE.Vector3() : box.getSize(new THREE.Vector3());
+  const template: Template = { model: prepared, ownerId: o.id, small: Math.max(size.x, size.y, size.z) < 16, used: objectBuilds };
+  return { template, model: prepared.clone(true) };
+}
+
+/** A placed object's copy of a shared model, with its own painter surface keys. */
+function instantiate(t: Template, o: PlacedObject): THREE.Object3D {
+  const inst = t.model!.clone(true);
+  if (t.ownerId === o.id) return inst;
+  const from = `${t.ownerId}:`;
+  const to = `${o.id}:`;
+  const swap = (s: unknown): unknown => (typeof s === 'string' && s.startsWith(from) ? to + s.slice(from.length) : s);
+  inst.traverse((c) => {
+    const u = c.userData;
+    if (u.surface) u.surface = swap(u.surface);
+    if (Array.isArray(u.surfaces)) u.surfaces = u.surfaces.map(swap);
+  });
+  return inst;
+}
+
 registerBuilder3D({
   id: 'objects',
   order: 50,
   build(c) {
     const ctx = c as BuildContext;
+    objectBuilds += 1;
+    const slots = slotsById(ctx.plan.materials);
     for (const o of ctx.plan.objects) {
       const item = catalog.get(o.catalogId);
-      const meta = { layer: item?.layer ?? 'objects', ref: { type: 'object', id: o.id }, levelId: o.levelId };
+      const meta: MeshMeta = { layer: item?.layer ?? 'objects', ref: { type: 'object', id: o.id }, levelId: o.levelId };
       const g = new THREE.Group();
       g.position.set(o.x, ctx.elevation(o.levelId) + o.elevation, o.y);
       g.rotation.y = -o.rotation;
       if (o.mirrored) g.scale.x = -1;
       let model: THREE.Object3D;
       try {
-        model = item ? item.model(o, makeKit(ctx, o, item)) : placeholderModel(o, ctx);
+        if (!item) model = placeholderModel(o, ctx);
+        else {
+          const key = templateKey(o, slots.get(o.id));
+          let t = templates.get(key);
+          if (t?.model) model = instantiate(t, o);
+          else if (t) model = item.model(o, makeKit(ctx, o, item));
+          else {
+            const built = buildTemplate(ctx, o, item);
+            t = built.template ?? { model: null, ownerId: o.id, small: false, used: objectBuilds };
+            templates.set(key, t);
+            model = built.model;
+          }
+          t.used = objectBuilds;
+          if (t.small) meta.shadows = false;
+        }
       } catch (err) {
         console.error(`Model for ${o.catalogId} failed`, err);
         model = placeholderModel(o, ctx);
@@ -354,6 +576,12 @@ registerBuilder3D({
           ctx.addLight(l, { kind: 'interior', levelId: o.levelId, ref: meta.ref });
         }
       }
+    }
+    // Drop models no object has used for a few builds.
+    for (const [key, t] of templates) {
+      if (objectBuilds - t.used <= 3) continue;
+      disposeTemplate(t);
+      templates.delete(key);
     }
   },
 });
@@ -374,6 +602,8 @@ interface PlaceState {
   ok: boolean;
 }
 const place: PlaceState = { itemId: null, rotation: 0, preview: null, ok: false };
+// The 3D view shows the object being placed as a ghost where it would go.
+setPlacingSource({ preview: () => place.preview, ok: () => place.ok });
 
 /** Start placing a library item (switches to the place-object tool). */
 export function startPlacing(app: App, itemId: string): void {
