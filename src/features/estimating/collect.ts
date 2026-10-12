@@ -410,8 +410,12 @@ export function normalizeLine(l: TakeoffLine): TakeoffLine {
   return out;
 }
 
-/** A room's finish line (Chief's room list): floor/ceiling finishes, wallboard, moldings, subflooring, but no structure. */
+/** Estimators of doors and windows: a room's list leaves them (and their casings) out, as Chief does. */
+const OPENING_ESTIMATORS = new Set(['door-window-library', 'openings']);
+
+/** A room's finish line (Chief's room list): floor/ceiling finishes, wallboard, moldings, subflooring, but no structure, doors or windows. */
 export function isRoomFinish(l: TakeoffLine): boolean {
+  if (l.source && OPENING_ESTIMATORS.has(l.source)) return false;
   const n = normalizeLine(l);
   return ROOM_FINISH_CATEGORIES.has(n.category) && !STRUCTURAL_SOURCE_CATEGORIES.has((n.sourceCategory ?? '').trim().toLowerCase());
 }

@@ -152,6 +152,14 @@ registerEstimator({
   },
 });
 
+/** Door casing counted per room side (like the door and window library). */
+registerEstimator({
+  id: 'door-window-library',
+  estimate(app) {
+    return app.store.allRooms().map(() => ({ category: 'Interior Trim', item: 'Casing, colonial', code: 'casing', qty: 17, unit: 'lf' as const }));
+  },
+});
+
 /** Wall layers (like the wall-types feature): drywall sheets on both faces, studs. */
 registerEstimator({
   id: 'test-walls',
@@ -461,6 +469,9 @@ describe('collecting from other features’ estimators', () => {
     expect(sum(lines, 'base-molding', L1)).toBeCloseTo(per);
     expect(lines.find((l) => l.code === 'base-molding')).toMatchObject({ category: 'Interior Trim', roomId: a.id });
     expect(lines.some((l) => l.code === 'ceiling-joist' || l.code === 'stud' || l.code === 'plate-2x6' || l.code === 'joist')).toBe(false);
+    // Doors and windows (and their casings) are not part of a room's list.
+    expect(lines.some((l) => l.code === 'casing')).toBe(false);
+    expect(collectLines(app, { kind: 'all' }).lines.some((l) => l.code === 'casing')).toBe(true);
     // The wallboard of the walls around the room, less the far face of the shared wall.
     const { walls, ratio } = roomWalls(app, new Set([a.id]));
     expect(ratio).toBeGreaterThan(0.5);

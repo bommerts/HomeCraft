@@ -11,6 +11,7 @@
 import './estimating.css';
 import type { App } from '../../core/app';
 import {
+  commands,
   registerCommand,
   registerDefaultsSection,
   registerEstimator,
@@ -170,28 +171,12 @@ registerCommand({
 });
 registerCommand({ id: 'estimating.settings', label: 'Materials List Management…', menu: MENU, order: 21, run: (app) => openManagement(app, materialsList(app)) });
 registerCommand({
-  id: 'estimating.save',
-  label: 'Save Materials List…',
-  menu: MENU,
-  order: 22,
-  enabled: listShowing,
-  run: (app) => void materialsList(app).saveAs(),
-});
-registerCommand({
   id: 'estimating.report',
   label: 'Generate a Report…',
   menu: MENU,
   order: 23,
   enabled: (app) => listShowing(app) && !materialsList(app).source.report,
   run: (app) => void materialsList(app).generateReport(),
-});
-registerCommand({
-  id: 'estimating.spec',
-  label: 'Materials List Specification…',
-  menu: MENU,
-  order: 24,
-  enabled: listShowing,
-  run: (app) => openSpecDialog(app, materialsList(app)),
 });
 registerCommand({
   id: 'estimating.fromMaster',
@@ -274,10 +259,35 @@ async function exportDialog(app: App): Promise<void> {
   if (saved) app.ui.toast(`Saved ${saved.split(/[\\/]/).pop()}`, 'success');
 }
 
+/**
+ * Tools › Active View › Edit Active View / Save Active View act on the
+ * Materials List while it is the active view (Chief opens its Materials
+ * List Specification dialog and saves the list); in other views they keep
+ * doing whatever another feature registered for them.
+ */
+function activeViewCommand(id: string, label: string, run: (app: App) => void): void {
+  const prev = commands.get(id);
+  registerCommand({
+    ...(prev ?? { menu: 'Tools/Active View' }),
+    id,
+    label: prev?.label ?? label,
+    enabled: (app) => listShowing(app) || (prev ? (prev.enabled ? prev.enabled(app) : true) : false),
+    run: (app) => (listShowing(app) ? run(app) : prev?.run(app)),
+  });
+}
+
 registerFeature({
   id: 'estimating',
   init(app) {
     // Create the view now so it follows plan changes from the start.
     materialsList(app);
+    activeViewCommand('view.editActive', 'Edit Active View…', (a) => openSpecDialog(a, materialsList(a)));
+    activeViewCommand('view.saveActive', 'Save Active View', (a) => {
+      const v = materialsList(a);
+      const s = v.saved;
+      // A saved list keeps its specification and Report edits as they are made (each an undo step).
+      if (s) a.ui.toast(`“${s.name}” is saved with the plan.`, 'success');
+      else void v.saveAs();
+    });
   },
 });
