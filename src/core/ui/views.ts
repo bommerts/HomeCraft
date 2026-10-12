@@ -50,6 +50,7 @@ import {
   isRayTracing,
   playbackActive,
   sameDesc,
+  savedViewClosed,
   setRayTracing,
   type Pose,
   type ViewDesc,
@@ -256,6 +257,8 @@ export class ViewManager implements Views {
   close(id: string): void {
     const t = this.tabs.get(id);
     if (!t || id === PLAN) return;
+    // A saved camera's view: the cameras feature offers to keep a moved camera's position (after the tab is gone).
+    const savedView = t.desc?.type === 'saved' && !t.rt && t.pose ? { camId: t.desc.camId, pose: t.pose, moved: !!t.userMoved } : null;
     if (this.current3d === id) {
       this.restoring += 1;
       try {
@@ -284,6 +287,7 @@ export class ViewManager implements Views {
       this.render();
       this.emit();
     }
+    if (savedView) savedViewClosed(savedView.camId, savedView.pose, savedView.moved);
   }
 
   closeAll(only3d = false): void {

@@ -9,6 +9,7 @@ import { formatLength } from '../../core/units';
 import { camerasOf, findCamera, isSectionView, pathsOf, viewLabel, viewOf } from './data';
 import { formatDuration, samplePath, uniqueName } from './math';
 import { runtime } from './runtime';
+import { openCameraSpec } from './spec';
 
 const THUMB_W = 192;
 const THUMB_H = 120;
@@ -166,6 +167,7 @@ function cameraCard(app: App, c: SavedCamera): HTMLElement {
         app.ui.toast(`"${c.name}" updated.`, 'success');
       },
     ),
+    button('Edit…', 'Open its specification dialog', () => openCameraSpec(app, c.id)),
     button('Rename', 'Rename this view', () => void rename(app, c.id)),
   );
   // Overviews have no plan symbol to find.
@@ -265,8 +267,8 @@ registerSidePanel({
     recRow.append(
       rt?.recorder.active
         ? button('■ Stop Recording', 'Stop and save the video', () => app.runCommand('cameras.recordStop'), 'danger')
-        : button('● Start Recording', 'Record the 3D view to a WebM video while you orbit or walk', () => app.runCommand('cameras.recordStart')),
-      button('Turntable…', 'Record an orbit around the model', () => app.runCommand('cameras.turntable')),
+        : button('● Record…', 'Record the 3D view to a video while you orbit or walk', () => app.runCommand('cameras.recordStart')),
+      button('Orbital Path', 'Create Orbital Walkthrough Path: a circle around the 3D view’s focal point', () => app.runCommand('cameras.turntable')),
     );
     const expRow = el('div', 'cam-chips');
     expRow.append(

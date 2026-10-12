@@ -9,33 +9,22 @@ import { newId, type PlanData } from '../../core/model';
 import { registerDrawer, registerEntityType, registerLayer, registerProps, type Field, type Handle, type PropSection } from '../../core/registry';
 import type { SavedCamera } from '../../core/shared';
 import { formatLength, isMetric } from '../../core/units';
-import {
-  camerasOf,
-  findCamera,
-  findPath,
-  isSectionView,
-  newCameraId,
-  newPathId,
-  pathsOf,
-  sectionClip,
-  viewLabel,
-  viewOf,
-  type WalkPath,
-} from './data';
-import { bearingToHeading, formatDuration, headingPitch, headingToBearing, lineFrame, nextLetterLabel, nextNumberedName, samplePath, targetFrom, uniqueName } from './math';
+import { camerasOf, cameraDefaults, findCamera, findPath, isSectionView, newCameraId, newPathId, onAllFloors, pathsOf, sectionClip, viewOf, type WalkPath } from './data';
+import { formatDuration, headingPitch, nextLetterLabel, nextNumberedName, samplePath, targetFrom, uniqueName } from './math';
 import { runtime } from './runtime';
+import { cameraSections, openCameraSpec, storedTarget } from './spec';
 import { drawCamera, drawSectionMarker, drawWalkPath, symbolScale } from './symbols';
+
+/** Layer the open view's symbol is drawn on when Always Display Active Cameras keeps it showing (not a listed layer, so always visible). */
+const ACTIVE_LAYER = 'cameras-active';
 
 registerLayer({ id: 'cameras', name: 'Cameras', group: 'Annotation', order: 92 });
 registerLayer({ id: 'section-markers', name: 'Section & Elevation Markers', group: 'Annotation', order: 93 });
 registerLayer({ id: 'walk-paths', name: 'Walkthrough Paths', group: 'Annotation', order: 94 });
 
-const PERSPECTIVE_ON_LEVEL = new Set(['camera', 'floor-overview']);
-
-/** The floor a camera's plan symbol shows on (undefined = every floor). */
+/** The floor a camera's plan symbol shows on (undefined = every floor; PLAN DISPLAY › Display on All Floors). */
 export function cameraLevel(c: SavedCamera): string | undefined {
-  const v = viewOf(c);
-  return PERSPECTIVE_ON_LEVEL.has(v) || v === 'wall-elevation' ? c.levelId : undefined;
+  return onAllFloors(c) ? undefined : c.levelId;
 }
 
 function rot(p: Vec2, about: Vec2, angle: number): Vec2 {
@@ -44,13 +33,6 @@ function rot(p: Vec2, about: Vec2, angle: number): Vec2 {
   const x = p.x - about.x;
   const y = p.y - about.y;
   return { x: Math.round((about.x + x * c - y * s) * 1000) / 1000, y: Math.round((about.y + x * s + y * c) * 1000) / 1000 };
-}
-
-function editCamera(app: App, id: string, fn: (c: SavedCamera, d: PlanData) => void): void {
-  app.store.commit((d) => {
-    const c = findCamera(d, id);
-    if (c) fn(c, d);
-  });
 }
 
 /** Re-fit a section camera's stored view after its line moved (fit views follow the model). */
@@ -239,8 +221,9 @@ registerEntityType({
     });
     return hs;
   },
-  open(_app, id) {
-    runtime()?.views.open(id);
+  // Open Object / double-click: the camera's Specification dialog (Chief); Open Camera View opens the view.
+  open(app, id) {
+    openCameraSpec(app, id);
   },
   overlay(app, id, d) {
     const c = findCamera(app.store.data, id);
@@ -371,21 +354,24 @@ registerDrawer({
   draw(app, d, level, opts) {
     if (opts.ghost) return;
     const views = runtime()?.views;
+    const alwaysActive = cameraDefaults(app.store.data).alwaysShowActive;
     for (const c of camerasOf(app.store.data)) {
       const lv = cameraLevel(c);
       if (lv !== undefined && lv !== level.id) continue;
       const ref = { type: 'camera', id: c.id };
       const active = !!views?.isActive(c.id);
+      // 3D View Defaults › Always Display Active Cameras: the open view's symbol shows whatever its layer.
+      const layerOf = (own: string): string => (active && alwaysActive && !opts.print && !app.isLayerVisible(own) ? ACTIVE_LAYER : own);
       if (isSectionView(c)) {
-        d.with({ layer: 'section-markers' }, () =>
-          drawSectionMarker(d, c.section!, { zoom: opts.zoom, kind: viewOf(c), label: c.label ?? '', ref, active, name: c.name }),
+        d.with({ layer: layerOf('section-markers') }, () =>
+          drawSectionMarker(d, c.section!, { zoom: opts.zoom, kind: viewOf(c), label: c.label ?? '', ref, active, name: c.noLabel ? undefined : c.name }),
         );
       } else if (c.kind === 'perspective' && viewOf(c) === 'camera') {
         // Camera symbols are an on-screen reference (Chief doesn't print them).
         // Overviews look at the whole model from far away; they live in the
-        // Cameras panel rather than stretching the plan out to their position.
+        // Project Browser rather than stretching the plan out to their position.
         if (opts.print) continue;
-        d.with({ layer: 'cameras' }, () => drawCamera(d, c, { zoom: opts.zoom, ref, active, label: true }));
+        d.with({ layer: layerOf('cameras') }, () => drawCamera(d, c, { zoom: opts.zoom, ref, active, label: !c.noLabel }));
       }
     }
   },
@@ -407,224 +393,13 @@ registerDrawer({
 // ---------------------------------------------------------------------------
 // Properties
 
-function viewButtons(app: App, c: SavedCamera): Field[] {
-  const rt = runtime();
-  return [
-    { kind: 'button', label: rt?.views.isActive(c.id) ? 'Viewing in 3D' : 'Open View in 3D', primary: true, run: () => rt?.views.open(c.id) },
-    {
-      kind: 'button',
-      label: 'Update from Current 3D View',
-      run: () => {
-        rt?.views.updateFromView(c.id);
-        app.ui.toast(`"${c.name}" updated from the 3D view.`, 'success');
-      },
-    },
-    { kind: 'button', label: 'Delete', danger: true, run: () => app.editor.deleteSelection() },
-  ];
-}
-
-function nameField(app: App, c: SavedCamera): Field {
-  return {
-    kind: 'text',
-    label: 'Name',
-    value: c.name,
-    set: (v) => {
-      const name = v.trim();
-      if (!name) return;
-      editCamera(app, c.id, (cc, d) => {
-        cc.name = uniqueName(
-          name,
-          camerasOf(d)
-            .filter((x) => x.id !== cc.id)
-            .map((x) => x.name),
-        );
-      });
-    },
-  };
-}
-
 registerProps({
   id: 'camera',
   type: 'camera',
   order: 0,
   sections(app, ref): PropSection[] | null {
-    const c = findCamera(app.store.data, ref.id);
-    if (!c) return null;
-    const view = viewOf(c);
-    const level = c.levelId ? app.store.level(c.levelId) : undefined;
-    const fields: Field[] = [nameField(app, c), { kind: 'info', label: 'Type', value: viewLabel(view) }];
-    if (level) fields.push({ kind: 'info', label: 'Floor', value: level.name });
-    const sections: PropSection[] = [{ title: 'Camera', order: 0, fields }];
-
-    if (c.kind === 'perspective') {
-      const hp = headingPitch(c.position, c.target);
-      if (view === 'camera') {
-        const eye = c.eyeHeight ?? c.position.y - (level?.elevation ?? 0);
-        fields.push({
-          kind: 'length',
-          label: 'Eye height',
-          value: eye,
-          min: 6,
-          max: 1200,
-          set: (v) =>
-            editCamera(app, c.id, (cc, d) => {
-              const elev = d.levels.find((l) => l.id === cc.levelId)?.elevation ?? 0;
-              const rise = cc.target.y - cc.position.y;
-              cc.eyeHeight = v;
-              cc.position = { ...cc.position, y: elev + v };
-              cc.target = { ...cc.target, y: elev + v + rise };
-            }),
-        });
-      }
-      fields.push(
-        { kind: 'number', label: 'Field of view', value: Math.round(c.fov * 10) / 10, min: 10, max: 120, step: 1, unit: '°', set: (v) => editCamera(app, c.id, (cc) => (cc.fov = v)) },
-        {
-          kind: 'angle',
-          label: 'Tilt',
-          value: Math.round(((hp.pitch * 180) / Math.PI) * 10) / 10,
-          set: (v) =>
-            editCamera(app, c.id, (cc) => {
-              const h0 = headingPitch(cc.position, cc.target);
-              cc.target = targetFrom(cc.position, h0.heading, (Math.max(-80, Math.min(80, v)) * Math.PI) / 180, h0.distance);
-            }),
-        },
-      );
-      if (view === 'camera') {
-        fields.push(
-          {
-            kind: 'angle',
-            label: 'Direction',
-            value: headingToBearing(hp.heading),
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                const h0 = headingPitch(cc.position, cc.target);
-                cc.target = targetFrom(cc.position, bearingToHeading(v), h0.pitch, h0.distance);
-              }),
-          },
-          {
-            kind: 'length',
-            label: 'Line of sight',
-            value: hp.distance,
-            min: 12,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                const h0 = headingPitch(cc.position, cc.target);
-                cc.target = targetFrom(cc.position, h0.heading, h0.pitch, v);
-              }),
-          },
-          {
-            kind: 'length',
-            label: 'X',
-            value: c.position.x,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                const dx = v - cc.position.x;
-                cc.position = { ...cc.position, x: v };
-                cc.target = { ...cc.target, x: cc.target.x + dx };
-              }),
-          },
-          {
-            kind: 'length',
-            label: 'Y',
-            value: c.position.z,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                const dz = v - cc.position.z;
-                cc.position = { ...cc.position, z: v };
-                cc.target = { ...cc.target, z: cc.target.z + dz };
-              }),
-          },
-        );
-      }
-      if (view === 'floor-overview') {
-        fields.push({
-          kind: 'checkbox',
-          label: 'Show lower floors',
-          value: c.showLowerFloors !== false,
-          set: (v) =>
-            editCamera(app, c.id, (cc) => {
-              if (v) delete cc.showLowerFloors;
-              else cc.showLowerFloors = false;
-            }),
-        });
-      }
-    } else if (isSectionView(c)) {
-      const sec = c.section!;
-      const { length } = lineFrame(sec.a, sec.b);
-      fields.push({
-        kind: 'text',
-        label: 'Label',
-        value: c.label ?? '',
-        set: (v) => editCamera(app, c.id, (cc) => (cc.label = v.trim().slice(0, 4) || undefined)),
-      });
-      if (view === 'section') {
-        fields.push(
-          { kind: 'info', label: 'Cut line length', value: formatLength(length) },
-          {
-            kind: 'checkbox',
-            label: 'Back clip',
-            value: !!sec.backClip && sec.backClip > 0,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                if (cc.section) cc.section.backClip = v ? 120 : 0;
-              }),
-          },
-        );
-        if (sec.backClip && sec.backClip > 0) {
-          fields.push({
-            kind: 'length',
-            label: 'Back clip depth',
-            value: sec.backClip,
-            min: 1,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                if (cc.section) cc.section.backClip = v;
-              }),
-          });
-        }
-        fields.push({
-          kind: 'checkbox',
-          label: 'Clip sides at line ends',
-          value: !!sec.clipSides,
-          set: (v) =>
-            editCamera(app, c.id, (cc) => {
-              if (!cc.section) return;
-              cc.section.clipSides = v || undefined;
-              if (cc.fit !== false) refitStored(cc);
-            }),
-        });
-        fields.push({
-          kind: 'button',
-          label: 'Flip View Direction',
-          run: () =>
-            editCamera(app, c.id, (cc) => {
-              if (!cc.section) return;
-              cc.section.look = cc.section.look === 1 ? -1 : 1;
-              refitStored(cc);
-            }),
-        });
-      } else fields.push({ kind: 'info', label: 'Width', value: formatLength(length) });
-      if (c.fit === false) {
-        fields.push({
-          kind: 'button',
-          label: 'Fit View to Model',
-          run: () => {
-            editCamera(app, c.id, (cc) => refitStored(cc));
-            if (runtime()?.views.isActive(c.id)) runtime()?.views.open(c.id);
-          },
-        });
-      }
-    } else {
-      fields.push({
-        kind: 'length',
-        label: 'View height',
-        value: c.fov,
-        min: 12,
-        set: (v) => editCamera(app, c.id, (cc) => (cc.fov = v)),
-      });
-    }
-    sections.push({ title: 'View', order: 1, fields: viewButtons(app, c) });
-    return sections;
+    if (!findCamera(app.store.data, ref.id)) return null;
+    return cameraSections(app, storedTarget(app, ref.id));
   },
 });
 

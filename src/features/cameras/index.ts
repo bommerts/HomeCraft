@@ -1,45 +1,65 @@
 // Cameras: saved camera views (plan.cameras, read by the layout feature),
 // the Camera tool (Chief Architect's Full Camera), perspective / orthographic
-// / floor / isometric overviews, exterior elevations, cross sections and
-// interior wall elevations (orthographic views with clip planes, poché and
-// an earth fill below grade), recorded walkthrough videos (live recording,
-// walkthrough paths, turntables), 360° panoramas and WebXR VR.
+// full and floor overviews, isometric overviews, exterior elevations, cross
+// sections (also back clipped) and interior wall elevations (orthographic
+// views with clip planes, poché and an earth fill below grade), camera
+// specification dialogs, walkthrough videos (live recording, walkthrough and
+// orbital paths rendered frame by frame to MP4), 360° panoramas and WebXR VR.
 //
-//   3D › Cameras   Camera tool, Save Camera View…, overviews
-//   3D › Views     elevations, Section/Elevation and Wall Elevation tools, Exit View
-//   3D › Record    recording, Walkthrough Path tool, playback, turntable
-//   3D             Export 360° Panorama…, Enter VR
+//   3D › Create Perspective / Orthographic View, Create Auto Elevations
+//   3D › Camera View Options   Reset Saved Camera, Camera Info Bar
+//   3D › Walkthroughs          paths, recording (pause, save frame), playback
+//   3D › 3D View Defaults…     and Default Settings › Camera Tools
+//   Tools › Active View         Edit Active View…, Save Active View
+//   Edit Toolbar: Open Camera View (cameras), Record Walkthrough Along Path,
+//   Create Orbital Walkthrough Path.
 //   Toolbar group "Cameras", side panel "Cameras", layers cameras /
 //   section-markers / walk-paths.
 
 import './cameras.css';
 import type { App } from '../../core/app';
-import { registerCommand, registerDefaultsSection, registerFeature, registerPick3D } from '../../core/registry';
-import { camerasOf, pathsOf, viewOf, type ElevationSide } from './data';
+import type { EntityRef } from '../../core/drawing';
+import { registerEditTool } from '../../core/edit-tools';
+import { registerCommand, registerDefaultsSection, registerFeature, registerPick3D, type Field } from '../../core/registry';
+import { openDefaultsSection } from '../../core/ui/defaults-dialog';
+import { findCamera, findPath, pathsOf, viewOf, type ElevationSide } from './data';
 import './entities';
 import { formatDuration, samplePath } from './math';
 import { invalidateThumb } from './panel';
 import { maxPanoramaWidth, panoramaOrigin, PANORAMA_SIZES, renderPanorama } from './panorama';
-import { Player } from './playback';
-import { Recorder, VIDEO_SIZES, type VideoSize } from './record';
+import { createOrbitalPath, Player } from './playback';
+import { availableFormats, canEncodeOffline, DEFAULT_RECORD, docTitle, FRAME_RATES, QUALITIES, Recorder, VIDEO_SIZES, type RecordOptions } from './record';
 import { runtime, setRuntime } from './runtime';
-import { cameraDefaultFields, pathDefaultFields, sectionDefaultFields } from './tools';
-import { CameraViews, sideName, type ActiveView } from './views';
+import { openActiveViewSpec } from './spec';
+import {
+  backClippedDefaultFields,
+  cameraDefaultFields,
+  floorOverviewDefaultFields,
+  orthoOverviewDefaultFields,
+  pathDefaultFields,
+  sectionDefaultFields,
+  viewDefaultFields,
+  wallElevationDefaultFields,
+} from './tools';
+import { CameraViews, CLIPPED_PICK, sideName, type ActiveView } from './views';
 import { VRSessionManager } from './vr';
 
 // ---------------------------------------------------------------------------
-// Per-user preferences for the dialogs (video size, panorama size...).
+// Per-user preferences for the dialogs (video options, panorama size...).
 
 interface CameraPrefs {
-  videoSize: VideoSize;
+  video: RecordOptions;
   panoSize: string;
-  turntableSeconds: number;
   recordPath: boolean;
+  /** Camera Info Bar in 3D views (off: Chief has no chrome inside its views). */
+  infoBar: boolean;
 }
 
 function prefs(app: App): CameraPrefs {
-  const raw = (app.prefs.get('cameras') ?? {}) as Partial<CameraPrefs>;
-  return { videoSize: raw.videoSize ?? 'view', panoSize: raw.panoSize ?? '4096', turntableSeconds: raw.turntableSeconds ?? 15, recordPath: raw.recordPath ?? true };
+  const raw = (app.prefs.get('cameras') ?? {}) as Partial<CameraPrefs> & { videoSize?: RecordOptions['size'] };
+  const video = { ...DEFAULT_RECORD, ...(raw.video ?? {}) };
+  if (!raw.video && raw.videoSize) video.size = raw.videoSize;
+  return { video, panoSize: raw.panoSize ?? '4096', recordPath: raw.recordPath ?? false, infoBar: raw.infoBar === true };
 }
 
 function setPrefs(app: App, p: Partial<CameraPrefs>): void {
@@ -48,24 +68,30 @@ function setPrefs(app: App, p: Partial<CameraPrefs>): void {
 
 const rt = () => runtime();
 
+/** A camera or overview view (not playback or VR) is showing. */
+function cameraViewShowing(): ActiveView | null {
+  const a = rt()?.views.active;
+  return a && a.kind !== 'playback' && a.kind !== 'vr' ? a : null;
+}
+
 // ---------------------------------------------------------------------------
-// Commands: 3D › Cameras
+// 3D › Create Perspective / Orthographic View
 
 async function saveView(app: App): Promise<void> {
   const r = rt();
   if (!r) return;
   if (r.vr.active) return;
-  const name = (await app.ui.prompt('Save Camera View — name', r.views.defaultName()))?.trim();
+  const name = (await app.ui.prompt('Save Active View As — name', r.views.defaultName()))?.trim();
   if (!name) return;
   const id = r.views.saveCurrent(name);
   invalidateThumb(id);
-  app.ui.toast(`Saved camera view "${name}".`, 'success');
+  app.ui.toast(`Saved the view "${name}".`, 'success');
 }
 
-registerCommand({ id: 'cameras.save', label: 'Save Camera View…', menu: '3D/Cameras', order: 10, run: (app) => saveView(app) });
+registerCommand({ id: 'cameras.save', label: 'Save Active View As…', menu: '3D/Cameras', order: 10, run: (app) => saveView(app) });
 registerCommand({
   id: 'cameras.perspectiveOverview',
-  label: 'Perspective Overview',
+  label: 'Perspective Full Overview',
   menu: '3D/Cameras',
   order: 20,
   separator: true,
@@ -73,26 +99,30 @@ registerCommand({
 });
 registerCommand({
   id: 'cameras.orthoOverview',
-  label: 'Orthographic Overview',
+  label: 'Orthographic Full Overview',
   menu: '3D/Cameras',
   order: 21,
-  checked: () => rt()?.views.active?.kind === 'ortho-overview',
   run: () => rt()?.views.orthoOverview(),
 });
 registerCommand({
   id: 'cameras.floorOverview',
-  label: 'Floor Overview',
+  label: 'Perspective Floor Overview',
   menu: '3D/Cameras',
   order: 22,
-  checked: () => rt()?.views.active?.kind === 'floor-overview',
-  run: () => rt()?.views.floorOverview(),
+  run: () => rt()?.views.floorOverview(undefined, false),
+});
+registerCommand({
+  id: 'cameras.orthoFloorOverview',
+  label: 'Orthographic Floor Overview',
+  menu: '3D/Cameras',
+  order: 22.5,
+  run: () => rt()?.views.floorOverview(undefined, true),
 });
 registerCommand({
   id: 'cameras.isometric',
-  label: 'Isometric',
+  label: 'Isometric Overview',
   menu: '3D/Cameras',
   order: 23,
-  checked: () => rt()?.views.active?.kind === 'isometric',
   run: () => {
     const v = rt()?.views;
     if (!v) return;
@@ -109,7 +139,7 @@ registerCommand({
   run: (app) => app.ui.showPanel('cameras'),
 });
 
-// 3D › Views
+// 3D › Create Auto Elevations
 
 const sides: ElevationSide[] = ['front', 'back', 'left', 'right'];
 sides.forEach((side, i) => {
@@ -119,10 +149,6 @@ sides.forEach((side, i) => {
     label: `${cap} Elevation`,
     menu: '3D/Views',
     order: 101 + i,
-    checked: () => {
-      const a = rt()?.views.active;
-      return a?.kind === 'elevation' && a.auto === side;
-    },
     run: () => void rt()?.views.elevation(side),
   });
 });
@@ -152,19 +178,135 @@ registerCommand({
   },
 });
 
-// 3D › Record
+// ---------------------------------------------------------------------------
+// Tools › Active View, 3D › Camera View Options
+
+registerCommand({
+  id: 'view.editActive',
+  label: 'Edit Active View…',
+  menu: 'Tools/Active View',
+  order: 1,
+  description: 'Open the specification dialog of the camera, overview or section shown in the active view.',
+  enabled: () => !!cameraViewShowing(),
+  run: (app) => openActiveViewSpec(app),
+});
+registerCommand({
+  id: 'view.saveActive',
+  label: 'Save Active View',
+  menu: 'Tools/Active View',
+  order: 2,
+  description: 'Save the active camera view with the plan (its current position, for a saved view).',
+  enabled: () => !!cameraViewShowing(),
+  run: (app) => {
+    const r = rt();
+    const a = cameraViewShowing();
+    if (!r || !a) return;
+    if (!a.camId) {
+      void saveView(app);
+      return;
+    }
+    const c = findCamera(app.store.data, a.camId);
+    if (!c) return;
+    r.views.updateFromView(a.camId);
+    invalidateThumb(a.camId);
+    app.ui.toast(`Saved "${c.name}".`, 'success');
+  },
+});
+const savedShowing = (): boolean => !!cameraViewShowing()?.camId;
+registerCommand({
+  id: 'cameras.resetSavedAll',
+  label: 'Reset Saved Camera (All)',
+  menu: '3D/Camera View Options',
+  order: 900,
+  description: 'Undo every change made to the active saved view since it was opened.',
+  enabled: savedShowing,
+  run: () => void rt()?.views.resetSaved(),
+});
+registerCommand({
+  id: 'cameras.resetSavedPosition',
+  label: 'Reset Saved Camera (Position)',
+  menu: '3D/Camera View Options',
+  order: 901,
+  description: 'Put the active saved view’s camera back where it is saved.',
+  enabled: savedShowing,
+  run: () => void rt()?.views.resetSaved(),
+});
+registerCommand({
+  id: 'cameras.showBar',
+  label: 'Camera Info Bar in 3D Views',
+  menu: '3D/Camera View Options',
+  order: 902,
+  description: 'Show the view’s name and quick buttons at the top of camera views.',
+  checked: (app) => prefs(app).infoBar,
+  run: (app) => {
+    const on = !prefs(app).infoBar;
+    setPrefs(app, { infoBar: on });
+    const v = rt()?.views;
+    if (v) {
+      v.showBar = on;
+      v.updateBar();
+    }
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 3D › Walkthroughs
+
+function recordFields(form: RecordOptions): Field[] {
+  return [
+    { kind: 'select', label: 'Video Format', value: form.format, options: availableFormats(), set: (v) => (form.format = v as RecordOptions['format']) },
+    { kind: 'select', label: 'Resolution', value: form.size, options: VIDEO_SIZES, set: (v) => (form.size = v as RecordOptions['size']) },
+    { kind: 'select', label: 'Frame Rate', value: String(form.fps), options: FRAME_RATES.map((f) => ({ value: String(f), label: `${f} frames per second` })), set: (v) => (form.fps = Number(v) || 30) },
+    { kind: 'select', label: 'Quality', value: form.quality, options: QUALITIES, set: (v) => (form.quality = v as RecordOptions['quality']) },
+  ];
+}
+
+/** Record Walkthrough Options [M p.1277]. Returns the options, or null if cancelled. */
+async function recordOptionsDialog(app: App, title: string, note: string): Promise<RecordOptions | null> {
+  const form: RecordOptions = { ...prefs(app).video };
+  if (!availableFormats().some((f) => f.value === form.format)) form.format = availableFormats()[0].value;
+  const res = await app.ui.dialog({
+    title,
+    width: '460px',
+    body: (el) => {
+      const t = document.createElement('p');
+      t.className = 'muted';
+      t.textContent = note;
+      el.append(t);
+    },
+    sections: [{ title: 'Video', fields: recordFields(form) }],
+    buttons: [
+      { id: 'cancel', label: 'Cancel' },
+      { id: 'ok', label: 'Record', primary: true },
+    ],
+  });
+  if (res !== 'ok') return null;
+  setPrefs(app, { video: { ...form, fileName: undefined } });
+  return form;
+}
 
 registerCommand({
   id: 'cameras.recordStart',
-  label: 'Start Recording',
+  label: 'Record Walkthrough',
   menu: '3D/Record',
   order: 201,
   enabled: () => !rt()?.recorder.active,
-  run: (app) => {
+  run: async (app) => {
     const r = rt();
     if (!r) return;
-    if (r.recorder.start({ size: 'view' })) app.ui.toast('Recording the 3D view — orbit, walk or play a path. Stop saves the video.');
+    const opts = await recordOptionsDialog(app, 'Record Walkthrough Options', 'The 3D view is recorded as you move the camera. Pause Recording lets you move it without recording; Save Frame then adds single views. Stop Recording saves the video.');
+    if (!opts) return;
+    if (r.recorder.start(opts)) app.ui.toast('Recording the 3D view — orbit, walk or play a path. Stop Recording saves the video.');
   },
+});
+registerCommand({
+  id: 'cameras.recordPause',
+  label: 'Pause Recording',
+  menu: '3D/Record',
+  order: 201.5,
+  enabled: () => !!rt()?.recorder.active,
+  checked: () => !!rt()?.recorder.paused,
+  run: () => rt()?.recorder.togglePause(),
 });
 registerCommand({
   id: 'cameras.recordStop',
@@ -179,15 +321,24 @@ registerCommand({
     else void r.recorder.stop(true);
   },
 });
+registerCommand({
+  id: 'cameras.saveFrame',
+  label: 'Save Frame',
+  menu: '3D/Record',
+  order: 202.5,
+  description: 'While recording is paused, add the current view to the video as one frame.',
+  enabled: () => !!rt()?.recorder.paused,
+  run: () => rt()?.recorder.saveFrame(),
+});
 
-async function playPathDialog(app: App): Promise<void> {
+async function playPathDialog(app: App, opts: { record?: boolean; pathId?: string } = {}): Promise<void> {
   const r = rt();
   if (!r) return;
   const paths = pathsOf(app.store.data);
   if (!paths.length) {
     const go = await app.ui.dialog({
-      title: 'Play Walkthrough Path',
-      body: 'There are no walkthrough paths yet. Draw one with 3D › Record › Walkthrough Path: click points along the route through the house, then double-click to finish.',
+      title: 'Play Walkthrough',
+      body: 'There are no walkthrough paths yet. Draw one with 3D › Walkthroughs › Create Walkthrough Path: click points along the route through the house, then double-click to finish.',
       buttons: [
         { id: 'cancel', label: 'Close' },
         { id: 'draw', label: 'Draw a Path', primary: true },
@@ -196,12 +347,13 @@ async function playPathDialog(app: App): Promise<void> {
     if (go === 'draw') app.setTool('walk-path');
     return;
   }
-  const sel = app.selection.find((s) => s.type === 'walkpath')?.id;
+  const sel = opts.pathId ?? app.selection.find((s) => s.type === 'walkpath')?.id;
   const p = prefs(app);
+  const video: RecordOptions = { ...p.video };
+  if (!availableFormats().some((f) => f.value === video.format)) video.format = availableFormats()[0].value;
   const form = {
     pathId: sel && paths.some((x) => x.id === sel) ? sel : (paths.find((x) => x.levelId === app.levelId) ?? paths[0]).id,
-    record: p.recordPath,
-    size: p.videoSize,
+    record: opts.record ?? p.recordPath,
   };
   const label = (id: string): string => {
     const x = paths.find((q) => q.id === id)!;
@@ -209,65 +361,70 @@ async function playPathDialog(app: App): Promise<void> {
     return `${x.name} — ${app.store.level(x.levelId)?.name ?? ''}, ${formatDuration(s.length / Math.max(x.speed, 1))}`;
   };
   const res = await app.ui.dialog({
-    title: 'Play Walkthrough Path',
-    width: '440px',
+    title: opts.record ? 'Record Walkthrough Along Path' : 'Play Walkthrough',
+    width: '480px',
+    body: (el) => {
+      const t = document.createElement('p');
+      t.className = 'muted';
+      t.textContent = canEncodeOffline()
+        ? 'A recorded walkthrough is rendered frame by frame, so the video is smooth however long each frame takes. Esc or Stop cancels.'
+        : 'The walkthrough is recorded as it plays.';
+      el.append(t);
+    },
     sections: [
       {
         title: 'Walkthrough',
         fields: [
           { kind: 'select', label: 'Path', value: form.pathId, options: paths.map((x) => ({ value: x.id, label: label(x.id) })), set: (v) => (form.pathId = v) },
-          { kind: 'checkbox', label: 'Record a video (WebM)', value: form.record, set: (v) => (form.record = v) },
-          { kind: 'select', label: 'Video size', value: form.size, options: VIDEO_SIZES, set: (v) => (form.size = v as VideoSize) },
+          { kind: 'checkbox', label: 'Record a video', value: form.record, set: (v) => (form.record = v) },
         ],
       },
+      { title: 'Record Walkthrough Options', fields: recordFields(video) },
     ],
     buttons: [
       { id: 'cancel', label: 'Cancel' },
-      { id: 'play', label: 'Play', primary: true },
+      { id: 'play', label: form.record ? 'Record' : 'Play', primary: true },
     ],
   });
   if (res !== 'play') return;
-  setPrefs(app, { recordPath: form.record, videoSize: form.size });
-  r.player.playPath(form.pathId, { record: form.record, size: form.size });
+  setPrefs(app, { recordPath: opts.record ? p.recordPath : form.record, video });
+  const path = findPath(app.store.data, form.pathId);
+  r.player.playPath(form.pathId, { record: form.record ? { ...video, fileName: `${docTitle()} ${path?.name ?? 'walkthrough'}` } : null });
 }
 
-registerCommand({ id: 'cameras.playPath', label: 'Play Walkthrough Path…', menu: '3D/Record', order: 241, run: (app) => playPathDialog(app) });
+registerCommand({ id: 'cameras.playPath', label: 'Play Walkthrough…', menu: '3D/Record', order: 241, run: (app) => playPathDialog(app) });
 
-async function turntableDialog(app: App): Promise<void> {
-  const r = rt();
-  if (!r) return;
-  const p = prefs(app);
-  const form = { seconds: p.turntableSeconds, record: true, size: p.videoSize };
-  const res = await app.ui.dialog({
-    title: 'Record Turntable',
-    width: '420px',
-    body: (el) => {
-      const t = document.createElement('p');
-      t.className = 'muted';
-      t.textContent = 'The camera orbits once around the model from the current overview height.';
-      el.append(t);
-    },
-    sections: [
-      {
-        title: 'Turntable',
-        fields: [
-          { kind: 'number', label: 'Duration', value: form.seconds, min: 3, max: 300, step: 1, unit: 's', set: (v) => (form.seconds = v) },
-          { kind: 'checkbox', label: 'Record a video (WebM)', value: form.record, set: (v) => (form.record = v) },
-          { kind: 'select', label: 'Video size', value: form.size, options: VIDEO_SIZES, set: (v) => (form.size = v as VideoSize) },
-        ],
-      },
-    ],
-    buttons: [
-      { id: 'cancel', label: 'Cancel' },
-      { id: 'go', label: 'Start', primary: true },
-    ],
-  });
-  if (res !== 'go') return;
-  setPrefs(app, { turntableSeconds: form.seconds, videoSize: form.size });
-  r.player.turntable({ seconds: form.seconds, record: form.record, size: form.size });
+/** The camera an orbital path is made around: the selected camera symbol, else the active camera view or overview. */
+function orbitSource(app: App): { position: { x: number; y: number; z: number }; target: { x: number; y: number; z: number }; levelId?: string } | null {
+  const selected = app.selection.length === 1 && app.selection[0].type === 'camera' ? findCamera(app.store.data, app.selection[0].id) : undefined;
+  if (selected && selected.kind === 'perspective') return selected;
+  const v = app.view3d;
+  if (v.orthoCamera || v.mode === 'walk') return null;
+  const a = rt()?.views.active;
+  if (a && (a.kind === 'playback' || a.kind === 'vr')) return null;
+  const p = v.perspCamera.position;
+  const t = v.orbit.target;
+  return { position: { x: p.x, y: p.y, z: p.z }, target: { x: t.x, y: t.y, z: t.z }, levelId: a?.levelId };
 }
 
-registerCommand({ id: 'cameras.turntable', label: 'Record Turntable…', menu: '3D/Record', order: 242, run: (app) => turntableDialog(app) });
+registerCommand({
+  id: 'cameras.turntable',
+  label: 'Create Orbital Walkthrough Path',
+  menu: '3D/Record',
+  order: 242,
+  description: 'A circular walkthrough path around the camera’s focal point, every frame facing it.',
+  enabled: (app) => !!orbitSource(app) && (app.selection.some((s) => s.type === 'camera') || !!app.views?.active && app.views.active.kind !== 'plan'),
+  run: (app) => {
+    const src = orbitSource(app);
+    if (!src) return;
+    const id = createOrbitalPath(app, src);
+    if (!id) return;
+    const path = findPath(app.store.data, id);
+    if (path && path.levelId !== app.levelId) app.setLevel(path.levelId);
+    app.select({ type: 'walkpath', id });
+    app.ui.toast(`${path?.name ?? 'Orbital path'} created. Record it with Record Walkthrough Along Path on the Edit Toolbar.`, 'success');
+  },
+});
 registerCommand({
   id: 'cameras.stopPlayback',
   label: 'Stop Playback',
@@ -277,7 +434,8 @@ registerCommand({
   run: () => rt()?.player.stop(),
 });
 
-// 3D › Export 360° Panorama…, Enter VR
+// ---------------------------------------------------------------------------
+// 3D › Export 360° Panorama…, Virtual Reality
 
 async function panoramaDialog(app: App): Promise<void> {
   const r = rt();
@@ -315,8 +473,7 @@ async function panoramaDialog(app: App): Promise<void> {
   app.ui.toast('Rendering the panorama…');
   await new Promise((res2) => setTimeout(res2, 30));
   const blob = await renderPanorama(app, origin.position, origin.yaw, Number(form.size));
-  const title = document.title.split(' — ')[0].replace(/[•*]/g, '').trim() || 'House';
-  const saved = await app.files.save(`${title} 360.png`.replace(/[\\/:*?"<>|]/g, '-'), blob, [{ name: 'PNG image', extensions: ['png'] }]);
+  const saved = await app.files.save(`${docTitle()} 360.png`.replace(/[\\/:*?"<>|]/g, '-'), blob, [{ name: 'PNG image', extensions: ['png'] }]);
   if (saved) app.ui.toast('Panorama exported.', 'success');
 }
 
@@ -336,22 +493,131 @@ registerCommand({
 });
 
 // ---------------------------------------------------------------------------
-// Default Settings, 3D picking through clipped geometry
+// Default Settings › Camera Tools [M p.1147–1150]
 
+const TOOLS = ['Camera Tools'];
+registerDefaultsSection({ id: 'cameras', title: '3D View Defaults', order: 70, path: [...TOOLS, '3D View Defaults'], keywords: ['camera', '3d view', 'bump', 'walls'], fields: viewDefaultFields });
+registerDefaultsSection({ id: 'cameras.fullCamera', title: 'Full Camera Defaults', order: 71, path: [...TOOLS, 'Full Camera'], keywords: ['camera', 'eye height', 'field of view'], fields: cameraDefaultFields });
 registerDefaultsSection({
-  id: 'cameras',
-  title: 'Cameras & Walkthroughs',
-  order: 70,
-  fields: (app) => [...cameraDefaultFields(app), ...sectionDefaultFields(app), ...pathDefaultFields(app)],
+  id: 'cameras.perspectiveFloorOverview',
+  title: 'Perspective Floor Overview Defaults',
+  order: 72,
+  path: [...TOOLS, 'Perspective Floor Overview'],
+  keywords: ['overview', 'floor overview'],
+  fields: (app) => floorOverviewDefaultFields(app, false),
+});
+registerDefaultsSection({
+  id: 'cameras.orthoFullOverview',
+  title: 'Orthographic Full Overview Defaults',
+  order: 73,
+  path: [...TOOLS, 'Orthographic Full Overview'],
+  keywords: ['overview', 'orthographic', 'isometric'],
+  fields: orthoOverviewDefaultFields,
+});
+registerDefaultsSection({
+  id: 'cameras.orthoFloorOverview',
+  title: 'Orthographic Floor Overview Defaults',
+  order: 74,
+  path: [...TOOLS, 'Orthographic Floor Overview'],
+  keywords: ['overview', 'floor overview', 'orthographic'],
+  fields: (app) => floorOverviewDefaultFields(app, true),
+});
+registerDefaultsSection({
+  id: 'cameras.section',
+  title: 'Cross Section/Elevation Defaults',
+  order: 75,
+  path: [...TOOLS, 'Cross Section/Elevation'],
+  keywords: ['section', 'elevation', 'poche'],
+  fields: sectionDefaultFields,
+});
+registerDefaultsSection({
+  id: 'cameras.backClipped',
+  title: 'Back Clipped Cross Section Defaults',
+  order: 76,
+  path: [...TOOLS, 'Back Clipped Cross Section'],
+  keywords: ['section', 'back clip'],
+  fields: backClippedDefaultFields,
+});
+registerDefaultsSection({
+  id: 'cameras.wallElevation',
+  title: 'Wall Elevation Defaults',
+  order: 77,
+  path: [...TOOLS, 'Wall Elevation'],
+  keywords: ['wall elevation', 'interior elevation'],
+  fields: wallElevationDefaultFields,
+});
+registerDefaultsSection({
+  id: 'cameras.walkPath',
+  title: 'Walkthrough Path Defaults',
+  order: 78,
+  path: [...TOOLS, 'Walkthrough Path'],
+  keywords: ['walkthrough', 'path', 'video'],
+  fields: pathDefaultFields,
 });
 
+registerCommand({
+  id: 'cameras.viewDefaults',
+  label: '3D View Defaults…',
+  menu: '3D',
+  order: 290,
+  run: (app) => openDefaultsSection('cameras', app),
+});
+
+// ---------------------------------------------------------------------------
+// Edit Toolbar
+
+const one = (refs: EntityRef[], type: string): string | null => (refs.length === 1 && refs[0].type === type ? refs[0].id : null);
+
+registerEditTool({
+  id: 'camera.openView',
+  label: 'Open Camera View',
+  order: 260,
+  types: ['camera'],
+  multi: false,
+  description: 'Open (or bring forward) the 3D view of this camera.',
+  run: (app, refs) => {
+    const id = one(refs, 'camera');
+    if (!id) return;
+    const c = findCamera(app.store.data, id);
+    if (!c) return;
+    // A saved view's own tab comes back; otherwise it opens in a new one.
+    const v = viewOf(c);
+    app.views.open(v === 'camera' ? 'camera' : v === 'section' || v === 'elevation' || v === 'wall-elevation' ? 'elevation' : 'overview', { camId: id });
+  },
+});
+registerEditTool({
+  id: 'cameras.orbitalFromCamera',
+  icon: 'cameras.turntable',
+  label: 'Create Orbital Walkthrough Path',
+  order: 262,
+  types: ['camera'],
+  multi: false,
+  views: ['plan'],
+  description: 'A circular walkthrough path around this camera’s focal point.',
+  appliesTo: (app, refs) => findCamera(app.store.data, refs[0]?.id ?? '')?.kind === 'perspective',
+  run: (app) => app.runCommand('cameras.turntable'),
+});
+registerEditTool({
+  id: 'cameras.recordAlongPath',
+  icon: 'cameras.recordStart',
+  label: 'Record Walkthrough Along Path',
+  order: 271,
+  types: ['walkpath'],
+  multi: false,
+  description: 'Render this walkthrough path to a video.',
+  run: (app, refs) => void playPathDialog(app, { record: true, pathId: one(refs, 'walkpath') ?? undefined }),
+});
+
+// ---------------------------------------------------------------------------
+// 3D picking through clipped geometry
+
 registerPick3D({
-  id: 'cameras-clipped',
+  id: CLIPPED_PICK,
   pick: (_app, hit, e) => rt()?.views.pickClipped(hit, e) ?? false,
 });
 
 // ---------------------------------------------------------------------------
-// Overlay bar controls for the active view
+// Camera Info Bar (opt-in) controls for the active view
 
 function barButton(label: string, title: string, run: () => void, cls = ''): HTMLButtonElement {
   const b = document.createElement('button');
@@ -389,27 +655,9 @@ function barExtras(app: App, bar: HTMLElement, view: ActiveView): void {
       barButton('⟳', 'Rotate to the next corner', () => r.views.isometric(q + 1)),
     );
   }
-  if (view.camId) {
-    const cam = camerasOf(app.store.data).find((c) => c.id === view.camId);
-    if (cam && viewOf(cam) === 'section') {
-      bar.append(
-        barButton('Flip', 'Look the other way across the cut line', () => {
-          app.store.commit((d) => {
-            const c = camerasOf(d).find((x) => x.id === cam.id);
-            if (c?.section) c.section.look = c.section.look === 1 ? -1 : 1;
-          });
-          r.views.open(cam.id);
-        }),
-      );
-    }
-    bar.append(
-      barButton('Update View', 'Save the current position and zoom into this camera view', () => {
-        r.views.updateFromView(view.camId!);
-        invalidateThumb(view.camId!);
-        app.ui.toast('Camera view updated.', 'success');
-      }),
-    );
-  } else bar.append(barButton('Save View…', 'Save this view as a named camera view', () => app.runCommand('cameras.save')));
+  bar.append(barButton('Edit View…', 'Edit Active View: this view’s specification', () => openActiveViewSpec(app)));
+  if (view.camId) bar.append(barButton('Save View', 'Save Active View: keep the camera where it is now', () => app.runCommand('view.saveActive')));
+  else bar.append(barButton('Save View…', 'Save Active View As: save this view with the plan', () => app.runCommand('cameras.save')));
 }
 
 // ---------------------------------------------------------------------------
@@ -422,6 +670,7 @@ registerFeature({
     const player = new Player(app, views, recorder);
     const vr = new VRSessionManager(app, views);
     setRuntime({ views, recorder, player, vr });
+    views.showBar = prefs(app).infoBar;
     views.barExtras.push((bar, view) => barExtras(app, bar, view));
     const refresh = (): void => app.ui.refreshPanels();
     views.onChange.push(refresh);

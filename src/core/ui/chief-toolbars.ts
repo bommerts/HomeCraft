@@ -55,19 +55,20 @@ const miss = (id: string, label: string): MissingSpec => ({ missing: true, id, l
 // ---------------------------------------------------------------- families
 
 export const FAMILIES: Record<string, ParentSpec> = {
-  camera: { family: 'family.camera', label: 'Camera', children: ['camera', 'view.walk', 'walk-path'], defaults: 'cameras' },
+  camera: { family: 'family.camera', label: 'Camera', children: ['camera', 'view.walk', 'walk-path'], defaults: 'cameras.fullCamera' },
   overview: {
     family: 'family.overview',
     label: 'Overview',
-    children: ['view.3d', 'cameras.perspectiveOverview', 'cameras.floorOverview', 'framing.overview', 'cameras.orthoOverview', 'framing.overview2', 'cameras.isometric'],
-    defaults: 'cameras',
+    children: ['view.3d', 'cameras.floorOverview', 'framing.overview', 'cameras.orthoOverview', 'cameras.orthoFloorOverview', 'framing.overview2', 'cameras.isometric'],
+    // Chief: double-clicking the overview tools opens Default Settings at Camera Tools [M p.1147].
+    defaults: 'Camera Tools',
   },
   section: {
     family: 'family.section',
     label: 'Cross Section/Elevation',
     children: [
       'section',
-      miss('section.backClipped', 'Back Clipped Cross Section'),
+      'section-back-clipped',
       'wall-elevation',
       'cameras.elevationFront',
       'cameras.elevationBack',
@@ -75,7 +76,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
       'cameras.elevationRight',
       'cameras.elevationAll',
     ],
-    defaults: 'cameras',
+    defaults: 'cameras.section',
   },
   wall: {
     family: 'family.wall',

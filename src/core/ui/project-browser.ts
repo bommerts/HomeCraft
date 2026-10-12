@@ -27,6 +27,7 @@ import { commands, registerCommand, registerSidePanel, schedules, workspaceViews
 import type { SavedCamera } from '../shared';
 import { camerasOf, isSectionView, viewOf } from '../../features/cameras/data';
 import { runtime } from '../../features/cameras/runtime';
+import { openCameraSpec } from '../../features/cameras/spec';
 import { getLayout, setCurrentSheet, currentSheet } from '../../features/layout/state';
 import { openSchedulesDialog } from '../../features/schedules/index';
 import { popMenu, type PopItem } from './popmenu';
@@ -347,6 +348,7 @@ class ProjectBrowser {
     const tab = app.views.list().find((v) => v.camId === c.id);
     return [
       { label: 'Open View', run: () => app.views.open(kind, { camId: c.id }) },
+      { label: 'Edit View…', run: () => openCameraSpec(app, c.id) },
       { label: 'Close View', disabled: !isOpen || !tab, run: () => tab && app.views.close(tab.id) },
       { label: 'Rename…', separator: true, run: () => void this.renameCamera(c.id) },
       {

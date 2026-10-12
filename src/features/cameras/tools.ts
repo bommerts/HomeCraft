@@ -10,7 +10,7 @@ import { isMetric } from '../../core/units';
 import { roomCeilingHeight, roomName } from '../rooms/index';
 import { cameraDefaults, camerasOf, newCameraId, pathsOf, sectionClip, viewOf, type CameraDefaults, type SectionData } from './data';
 import { newPath, refitStored } from './entities';
-import { catmullRom, chooseLookSide, cleanPath, lineFrame, nextLetterLabel, nextNumberedName, targetFrom } from './math';
+import { catmullRom, chooseLookSide, cleanPath, lineFrame, nextLetterLabel, nextNumberedName, targetFrom, uniqueName } from './math';
 import { runtime } from './runtime';
 import { drawCamera, drawSectionMarker, drawWalkPath, PATH } from './symbols';
 
@@ -23,6 +23,8 @@ const ICONS = {
     '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="4.5" width="9" height="7" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.5 7.2 14.5 5v6l-4-2.2z" fill="currentColor"/><path d="M3.5 4.5V3h3v1.5" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>',
   section:
     '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M5 11.5h6" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2.2 1.1 0.8 1.1"/><path d="M0.9 10.2 2.9 4.2l2 6zM11.1 10.2l2-6 2 6z" fill="currentColor"/><circle cx="2.9" cy="11.5" r="2.1" fill="var(--panel, #fff)" stroke="currentColor" stroke-width="1.2"/><circle cx="13.1" cy="11.5" r="2.1" fill="var(--panel, #fff)" stroke="currentColor" stroke-width="1.2"/></svg>',
+  backClipped:
+    '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.5 4.5h13" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.6 1.2 0.8 1.2"/><path d="M1.5 13.5h13" stroke="currentColor" stroke-width="1" stroke-dasharray="1.6 1.4"/><path d="M8 5.5v6.2" stroke="currentColor" stroke-width="1.2"/><path d="m5.6 9.6 2.4 3 2.4-3z" fill="currentColor"/><circle cx="8" cy="4.5" r="1.8" fill="var(--panel, #fff)" stroke="currentColor" stroke-width="1.1"/></svg>',
   wall: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="1.5" width="13" height="9" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="4" y="3.8" width="3.2" height="4.4" fill="none" stroke="currentColor" stroke-width="1"/><path d="M9.5 10.5V5.5h3v5" fill="none" stroke="currentColor" stroke-width="1"/><path d="M8 15.5v-3.2M6.4 13.6 8 12l1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
   path: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2 13.5c3.5 0 2.5-5 6-5s2.5-5 6-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="2" cy="13.5" r="1.6" fill="currentColor"/><path d="m11.4 1.6 3 1.8-2.2 2.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>',
 };
@@ -35,22 +37,75 @@ function setDefaults(app: App, fn: (c: Partial<CameraDefaults>) => void): void {
   });
 }
 
-/** Fields shared by the tool settings panel and Default Settings. */
+type BoolKey = { [K in keyof CameraDefaults]: CameraDefaults[K] extends boolean ? K : never }[keyof CameraDefaults];
+
+function check(app: App, label: string, key: BoolKey): Field {
+  return { kind: 'checkbox', label, value: cameraDefaults(app.store.data)[key], set: (v) => setDefaults(app, (x) => (x[key] = v)) };
+}
+
+function backdropDefault(app: App, mode: 'sectionBackdrop' | 'wallBackdrop', color: 'sectionBackdropColor' | 'wallBackdropColor'): Field[] {
+  const c = cameraDefaults(app.store.data);
+  const fields: Field[] = [
+    {
+      kind: 'select',
+      label: 'Background',
+      value: c[mode],
+      options: [
+        { value: 'plan', label: 'Use Plan/Detail Background' },
+        { value: 'custom', label: 'Use Custom Color' },
+      ],
+      set: (v) => setDefaults(app, (x) => (x[mode] = v === 'custom' ? 'custom' : 'plan')),
+    },
+  ];
+  if (c[mode] === 'custom') fields.push({ kind: 'color', label: 'Color', value: c[color], set: (v) => setDefaults(app, (x) => (x[color] = v)) });
+  return fields;
+}
+
+/** 3D View Defaults: options for every 3D view [M p.1149]. */
+export function viewDefaultFields(app: App): Field[] {
+  return [check(app, 'Camera Bumps Off Walls', 'bumpWalls'), check(app, 'Always Display Active Cameras', 'alwaysShowActive')];
+}
+
+/** Full Camera Defaults (also the Camera tool's settings while nothing is selected). */
 export function cameraDefaultFields(app: App): Field[] {
   const c = cameraDefaults(app.store.data);
   return [
-    { kind: 'length', label: 'Camera eye height', value: c.eyeHeight, min: 6, max: 1200, set: (v) => setDefaults(app, (x) => (x.eyeHeight = v)) },
-    { kind: 'number', label: 'Field of view', value: c.fov, min: 10, max: 120, step: 1, unit: '°', set: (v) => setDefaults(app, (x) => (x.fov = v)) },
-    { kind: 'angle', label: 'Camera tilt', value: c.pitch, set: (v) => setDefaults(app, (x) => (x.pitch = Math.max(-80, Math.min(80, v)))) },
+    { kind: 'number', label: 'Field of View', value: c.fov, min: 10, max: 120, step: 1, unit: '°', set: (v) => setDefaults(app, (x) => (x.fov = v)) },
+    { kind: 'length', label: 'Height Above Floor', value: c.eyeHeight, min: 6, max: 1200, set: (v) => setDefaults(app, (x) => (x.eyeHeight = v)) },
+    { kind: 'angle', label: 'Tilt Angle', value: c.pitch, set: (v) => setDefaults(app, (x) => (x.pitch = Math.max(-80, Math.min(80, v)))) },
+    check(app, 'Show Shadows', 'cameraShadows'),
   ];
 }
 
-export function sectionDefaultFields(app: App): Field[] {
+/** Perspective / Orthographic Floor Overview Defaults. */
+export function floorOverviewDefaultFields(app: App, ortho: boolean): Field[] {
   const c = cameraDefaults(app.store.data);
+  if (ortho) return [check(app, 'Poché', 'orthoFloorPoche'), check(app, 'Show Lower Floors', 'orthoFloorLower'), check(app, 'Show Shadows', 'orthoShadows')];
   return [
-    { kind: 'length', label: 'Back clip depth (0 = none)', value: c.sectionBackClip, min: 0, set: (v) => setDefaults(app, (x) => (x.sectionBackClip = v)) },
-    { kind: 'checkbox', label: 'Clip sides at line ends', value: c.sectionClipSides, set: (v) => setDefaults(app, (x) => (x.sectionClipSides = v)) },
+    check(app, 'Poché', 'floorPoche'),
+    { kind: 'number', label: 'Field of View', value: c.floorFov, min: 10, max: 120, step: 1, unit: '°', set: (v) => setDefaults(app, (x) => (x.floorFov = v)) },
+    check(app, 'Show Lower Floors', 'floorLower'),
   ];
+}
+
+/** Orthographic Full Overview Defaults (isometric overviews too). */
+export function orthoOverviewDefaultFields(app: App): Field[] {
+  return [check(app, 'Show Shadows', 'orthoShadows')];
+}
+
+/** Cross Section/Elevation Defaults (auto elevations too). */
+export function sectionDefaultFields(app: App): Field[] {
+  return [check(app, 'Poché', 'sectionPoche'), check(app, 'Clip Sides', 'sectionClipSides'), ...backdropDefault(app, 'sectionBackdrop', 'sectionBackdropColor')];
+}
+
+/** Back Clipped Cross Section Defaults (its back clip is set by the drag). */
+export function backClippedDefaultFields(app: App): Field[] {
+  return [check(app, 'Poché', 'backClippedPoche'), check(app, 'Clip Sides', 'sectionClipSides'), ...backdropDefault(app, 'sectionBackdrop', 'sectionBackdropColor')];
+}
+
+/** Wall Elevation Defaults. */
+export function wallElevationDefaultFields(app: App): Field[] {
+  return [check(app, 'Poché', 'wallPoche'), ...backdropDefault(app, 'wallBackdrop', 'wallBackdropColor')];
 }
 
 export function pathDefaultFields(app: App): Field[] {
@@ -58,10 +113,10 @@ export function pathDefaultFields(app: App): Field[] {
   const metric = isMetric();
   const per = metric ? 39.37007874 : 12;
   return [
-    { kind: 'length', label: 'Path eye height', value: c.pathEyeHeight, min: 6, max: 600, set: (v) => setDefaults(app, (x) => (x.pathEyeHeight = v)) },
+    { kind: 'length', label: 'Height Above Floor', value: c.pathEyeHeight, min: 6, max: 600, set: (v) => setDefaults(app, (x) => (x.pathEyeHeight = v)) },
     {
       kind: 'number',
-      label: 'Walking speed',
+      label: 'Speed',
       value: Math.round((c.pathSpeed / per) * 100) / 100,
       min: 0.1,
       max: 60,
@@ -136,6 +191,7 @@ registerTool({
     const c = previewCamera(app, start, end);
     c.id = newCameraId();
     c.name = nextNumberedName('Camera', camerasOf(app.store.data).map((x) => x.name));
+    Object.assign(c, runtime()?.views.initialLook('camera', false) ?? {});
     app.store.commit((d) => {
       d.cameras ??= [];
       d.cameras.push(c);
@@ -156,7 +212,7 @@ registerTool({
     if (!cam.start || !cam.cur || dist(cam.start, cam.cur) < 1) return;
     drawCamera(d, previewCamera(app, cam.start, cam.cur), { zoom: app.editor.zoom, active: true });
   },
-  idleProps: (app): PropSection[] => [{ title: 'Camera Defaults', fields: cameraDefaultFields(app) }],
+  idleProps: (app): PropSection[] => [{ title: 'Full Camera Defaults', fields: cameraDefaultFields(app) }],
 });
 
 // ---------------------------------------------------------------------------
@@ -186,9 +242,60 @@ function modelCenter(app: App): Vec2 {
 function previewSection(app: App, a: Vec2, b: Vec2): SectionData {
   const defs = cameraDefaults(app.store.data);
   const s: SectionData = { a, b, look: chooseLookSide(a, b, modelCenter(app)) };
-  if (defs.sectionBackClip > 0) s.backClip = defs.sectionBackClip;
   if (defs.sectionClipSides) s.clipSides = true;
   return s;
+}
+
+/**
+ * Back Clipped Cross Section [M p.1155]: the click is the camera on the cut
+ * line, the drag is its line of sight and the release point the back clip.
+ * The cut line runs square to the drag, across the whole model.
+ */
+export function backClippedSection(app: App, p: Vec2, q: Vec2, bounds?: { min: Vec2; max: Vec2 }): SectionData {
+  const depth = Math.max(dist(p, q), 1);
+  const dir = { x: (q.x - p.x) / depth, y: (q.y - p.y) / depth };
+  // The line's right normal (lineFrame) is the look direction.
+  const u = { x: dir.y, y: -dir.x };
+  let half = 120;
+  if (bounds) {
+    for (const x of [bounds.min.x, bounds.max.x]) for (const y of [bounds.min.y, bounds.max.y]) half = Math.max(half, Math.abs((x - p.x) * u.x + (y - p.y) * u.y) + 24);
+  }
+  half = Math.round(half);
+  const s: SectionData = { a: { x: p.x - u.x * half, y: p.y - u.y * half }, b: { x: p.x + u.x * half, y: p.y + u.y * half }, look: 1, backClip: Math.round(depth * 100) / 100 };
+  if (cameraDefaults(app.store.data).sectionClipSides) s.clipSides = true;
+  return s;
+}
+
+function planBounds(): { min: Vec2; max: Vec2 } | undefined {
+  const b = runtime()?.views.modelBounds();
+  return b ? { min: { x: b.min.x, y: b.min.z }, max: { x: b.max.x, y: b.max.z } } : undefined;
+}
+
+function addSection(app: App, s: SectionData, backClipped: boolean): void {
+  const label = nextLetterLabel(sectionLabels(app.store.data));
+  const c: SavedCamera = {
+    id: newCameraId(),
+    name: uniqueName(`Section ${label}`, camerasOf(app.store.data).map((x) => x.name)),
+    kind: 'orthographic',
+    position: { x: 0, y: 0, z: 0 },
+    target: { x: 0, y: 0, z: 1 },
+    fov: 240,
+    view: 'section',
+    section: s,
+    clip: sectionClip(s),
+    label,
+    fit: true,
+    ...(runtime()?.views.initialLook('section', true, backClipped) ?? {}),
+  };
+  if (backClipped) c.backClipped = true;
+  refitStored(c);
+  app.store.commit((d) => {
+    d.cameras ??= [];
+    d.cameras.push(c);
+  });
+  app.setTool('select');
+  app.select({ type: 'camera', id: c.id });
+  runtime()?.views.open(c.id);
 }
 
 function sectionLabels(d: PlanData): string[] {
@@ -207,7 +314,7 @@ registerTool({
   cursor: 'crosshair',
   hint: () =>
     sec.start
-      ? 'Release to finish the cut line. The view looks toward the building (flip it in the properties). Esc cancels.'
+      ? 'Release to finish the cut line. The view looks toward the building (turn it with Camera Angle in its specification). Esc cancels.'
       : 'Section/Elevation: drag a line across the plan to cut a cross section (or beside the house for an elevation).',
   activate: () => {
     sec.start = null;
@@ -234,29 +341,7 @@ registerTool({
       app.ui.setHint('Drag a line across the plan where the section should cut.');
       return;
     }
-    const s = previewSection(app, a, b);
-    const label = nextLetterLabel(sectionLabels(app.store.data));
-    const c: SavedCamera = {
-      id: newCameraId(),
-      name: `Section ${label}`,
-      kind: 'orthographic',
-      position: { x: 0, y: 0, z: 0 },
-      target: { x: 0, y: 0, z: 1 },
-      fov: 240,
-      view: 'section',
-      section: s,
-      clip: sectionClip(s),
-      label,
-      fit: true,
-    };
-    refitStored(c);
-    app.store.commit((d) => {
-      d.cameras ??= [];
-      d.cameras.push(c);
-    });
-    app.setTool('select');
-    app.select({ type: 'camera', id: c.id });
-    runtime()?.views.open(c.id);
+    addSection(app, previewSection(app, a, b), false);
   },
   keyDown(_app, e) {
     if (e.key === 'Escape' && sec.start) {
@@ -271,7 +356,65 @@ registerTool({
     const s = previewSection(app, sec.start, sec.cur);
     drawSectionMarker(d, s, { zoom: app.editor.zoom, kind: 'section', label: nextLetterLabel(sectionLabels(app.store.data)), active: true, preview: true });
   },
-  idleProps: (app): PropSection[] => [{ title: 'Section Defaults', fields: sectionDefaultFields(app) }],
+  idleProps: (app): PropSection[] => [{ title: 'Cross Section/Elevation Defaults', fields: sectionDefaultFields(app) }],
+});
+
+const bcs: { start: Vec2 | null; cur: Vec2 | null } = { start: null, cur: null };
+
+registerTool({
+  id: 'section-back-clipped',
+  label: 'Back Clipped Cross Section',
+  group: 'cameras',
+  menu: '3D/Views',
+  order: 120.5,
+  icon: ICONS.backClipped,
+  cursor: 'crosshair',
+  hint: () =>
+    bcs.start
+      ? 'Release where the view should end: only what lies between the cut line and here is shown. Esc cancels.'
+      : 'Back Clipped Cross Section: click where the cut goes and drag the line of sight into the model.',
+  activate: () => {
+    bcs.start = null;
+    bcs.cur = null;
+  },
+  deactivate: () => {
+    bcs.start = null;
+    bcs.cur = null;
+  },
+  pointerDown(_app, e) {
+    bcs.start = e.snap({ joints: false, walls: false }).point;
+    bcs.cur = bcs.start;
+  },
+  pointerMove(_app, e) {
+    if (bcs.start) bcs.cur = e.snap({ from: bcs.start, free: e.shift, joints: false, walls: false }).point;
+  },
+  pointerUp(app) {
+    const p = bcs.start;
+    const q = bcs.cur;
+    bcs.start = null;
+    bcs.cur = null;
+    if (!p || !q) return;
+    if (dist(p, q) < MIN_DRAG) {
+      app.ui.setHint('Drag from the cut line in the direction the view looks; release where it should end.');
+      return;
+    }
+    addSection(app, backClippedSection(app, p, q, planBounds()), true);
+  },
+  keyDown(_app, e) {
+    if (e.key === 'Escape' && bcs.start) {
+      bcs.start = null;
+      bcs.cur = null;
+      return true;
+    }
+    return false;
+  },
+  overlay(app, d) {
+    if (!bcs.start || !bcs.cur || dist(bcs.start, bcs.cur) < 1) return;
+    const s = backClippedSection(app, bcs.start, bcs.cur, planBounds());
+    d.line(bcs.start, bcs.cur, { color: '#2f7de1', width: 1, dash: [4, 3] });
+    drawSectionMarker(d, s, { zoom: app.editor.zoom, kind: 'section', label: nextLetterLabel(sectionLabels(app.store.data)), active: true, preview: true });
+  },
+  idleProps: (app): PropSection[] => [{ title: 'Back Clipped Cross Section Defaults', fields: backClippedDefaultFields(app) }],
 });
 
 // ---------------------------------------------------------------------------
@@ -443,6 +586,7 @@ registerTool({
       clip: sectionClip(s),
       label,
       fit: true,
+      ...(runtime()?.views.initialLook('wall-elevation', true) ?? {}),
     };
     refitStored(c);
     app.store.commit((d) => {
@@ -453,6 +597,7 @@ registerTool({
     app.select({ type: 'camera', id: c.id });
     runtime()?.views.open(c.id);
   },
+  idleProps: (app): PropSection[] => [{ title: 'Wall Elevation Defaults', fields: wallElevationDefaultFields(app) }],
   keyDown(_app, e) {
     if (e.key === 'Escape' && wel.start) {
       wel.start = null;
@@ -476,12 +621,13 @@ registerTool({
 // ---------------------------------------------------------------------------
 // Walkthrough Path tool: click points; double-click, Enter or right-click finishes.
 
-const wp: { points: Vec2[]; hover: Vec2 | null } = { points: [], hover: null };
+const wp: { points: Vec2[]; hover: Vec2 | null; lastRaw: Vec2 | null } = { points: [], hover: null, lastRaw: null };
 
 function finishPath(app: App): void {
   const pts = cleanPath(wp.points, false, 2);
   wp.points = [];
   wp.hover = null;
+  wp.lastRaw = null;
   if (pts.length < 2) {
     app.ui.setHint('A walkthrough path needs at least two points.');
     return;
@@ -497,7 +643,7 @@ function finishPath(app: App): void {
   });
   app.setTool('select');
   if (id) app.select({ type: 'walkpath', id });
-  app.ui.toast('Walkthrough path added — Play it from its properties or 3D › Record.', 'success');
+  app.ui.toast('Walkthrough path added. Play it with Walkthrough Along Path on the Edit Toolbar, or 3D › Walkthroughs › Play Walkthrough.', 'success');
 }
 
 registerTool({
@@ -515,10 +661,12 @@ registerTool({
   activate: () => {
     wp.points = [];
     wp.hover = null;
+    wp.lastRaw = null;
   },
   deactivate: () => {
     wp.points = [];
     wp.hover = null;
+    wp.lastRaw = null;
   },
   pointerDown(app, e) {
     if (e.button === 2) {
@@ -526,10 +674,14 @@ registerTool({
       return;
     }
     const last = wp.points[wp.points.length - 1];
-    // A second click on the same spot (the double-click that finishes) adds nothing.
-    if (last && dist(last, e.p) < 8 / Math.max(app.editor.zoom, 0.01)) return;
+    // A second press where the last one was (the double-click that finishes) adds nothing. Compare
+    // where the mouse was, not the snapped point: snapping from the new point can land somewhere else.
+    if (last && wp.lastRaw && dist(wp.lastRaw, e.p) < 8 / Math.max(app.editor.zoom, 0.01)) return;
     const q = e.snap({ from: last ?? null, free: e.shift, joints: false, walls: false }).point;
-    if (!last || dist(last, q) > 1) wp.points.push(q);
+    if (!last || dist(last, q) > 1) {
+      wp.points.push(q);
+      wp.lastRaw = { ...e.p };
+    }
   },
   pointerMove(_app, e) {
     const last = wp.points[wp.points.length - 1];
@@ -545,10 +697,12 @@ registerTool({
     }
     if (e.key === 'Escape' && wp.points.length) {
       wp.points = [];
+      wp.lastRaw = null;
       return true;
     }
     if (e.key === 'Backspace' && wp.points.length) {
       wp.points.pop();
+      wp.lastRaw = null;
       return true;
     }
     return false;
@@ -564,7 +718,7 @@ registerTool({
       drawWalkPath(d, { points: pts, name: '' }, { zoom: app.editor.zoom, preview: true });
     } else d.circle(pts[0], 3, { fill: PATH });
   },
-  idleProps: (app): PropSection[] => [{ title: 'Walkthrough Defaults', fields: pathDefaultFields(app) }],
+  idleProps: (app): PropSection[] => [{ title: 'Walkthrough Path Defaults', fields: pathDefaultFields(app) }],
 });
 
 /** Number of walkthrough paths on a level (for menus). */
