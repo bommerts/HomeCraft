@@ -19,25 +19,32 @@ import { startPlacing } from '../../core/catalog';
 import type { Vec2 } from '../../core/geometry';
 import type { PlacedObject, PlanData } from '../../core/model';
 import {
+  catalog,
   registerBuilder3D,
   registerCommand,
   registerDrawer,
   registerEstimator,
+  registerFeature,
   registerFloorHoles,
   registerLayer,
   registerMigration,
   registerNormalizer,
+  registerProps,
   registerSchedule,
   type EstimateLine,
   type Field,
 } from '../../core/registry';
 import { formatLength } from '../../core/units';
+import { runsFor } from '../cabinets/index';
+import { insertedCutouts as cabinetCutouts } from '../cabinets/runs';
+import { roomName as roomLabel } from '../rooms/index';
 import './kitchen';
 import './laundry';
 import './sinks';
 import './bath';
 import './fireplaces';
-import { bool, defOf, familyOf, fixtureDefs, registerFixtureMaterials, setFieldsHook, FIREPLACES_LAYER, FIXTURES_LAYER, type FixtureDef } from './defs';
+import { bool, defOf, familyOf, fixtureDefs, registerFixtureMaterials, setCutCheck, setFieldsHook, FIREPLACES_LAYER, FIXTURES_LAYER, type FixtureDef } from './defs';
+import { attach, counterIsCut, counterTop, insertedCutouts, migrateHosted, setPlacingPointer, specialOf, supportAt, surfaceTop, syncHosted, wrapObjectEntity } from './hosting';
 import { allStacks, buildStacks, passesFloor, showsOn, stackOf } from './stacks';
 import { INK2 } from './symbols';
 import { COUNTER } from './sinks';
@@ -82,25 +89,6 @@ export function replaceFixture(d: PlanData, id: string, next: FixtureDef): void 
 // ---------------------------------------------------------------------------
 // Properties
 
-/** Top of the highest object (cabinet, counter...) under a fixture's center, below the fixture's own top. */
-export function counterTopBelow(app: Pick<App, 'store'>, o: PlacedObject): number | null {
-  let best: number | null = null;
-  for (const c of app.store.objectsOn(o.levelId)) {
-    if (c.id === o.id || defOf(c)?.fx.counter) continue;
-    const cos = Math.cos(c.rotation);
-    const sin = Math.sin(c.rotation);
-    const dx = o.x - c.x;
-    const dy = o.y - c.y;
-    const lx = dx * cos + dy * sin;
-    const ly = -dx * sin + dy * cos;
-    if (Math.abs(lx) > c.width / 2 || Math.abs(ly) > c.depth / 2) continue;
-    const top = c.elevation + c.height;
-    if (top > o.elevation + o.height + 12) continue;
-    if (best === null || top > best) best = top;
-  }
-  return best;
-}
-
 setFieldsHook((def, app, o) => {
   const edit = (fn: (x: PlacedObject) => void): void =>
     app.store.commit((d) => {
@@ -124,18 +112,6 @@ setFieldsHook((def, app, o) => {
   if (def.fx.counter) {
     const inset = def.fx.counter === 'in' ? COUNTER : 0;
     fields.push({ kind: 'info', label: def.fx.counter === 'in' ? 'Rim on counter at' : 'Stands on counter at', value: formatLength(o.elevation + inset) });
-    fields.push({
-      kind: 'button',
-      label: 'Set onto the counter below',
-      run: () => {
-        const top = counterTopBelow(app, o);
-        if (top === null) {
-          app.ui.toast('There is no cabinet or counter under this fixture.');
-          return;
-        }
-        edit((x) => (x.elevation = Math.round((top - inset) * 1000) / 1000));
-      },
-    });
   }
   if (def.fx.toCeiling && !def.fields) {
     fields.push({
@@ -182,6 +158,78 @@ registerNormalizer((d) => {
     const h = Math.round((level.height - o.elevation) * 1000) / 1000;
     if (h >= 6 && Math.abs(o.height - h) > 1e-6) o.height = h;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Special Placement: Sits on Cabinet or Table / Inserts into Countertop (hosting.ts)
+
+registerMigration(migrateHosted);
+registerNormalizer(syncHosted);
+if (!cabinetCutouts.includes(insertedCutouts)) cabinetCutouts.push(insertedCutouts);
+
+/** Rest an object on whatever is under its center (one undo step); false when there is nothing. */
+function seatOnSupport(app: App, id: string): boolean {
+  const o = app.store.object(id);
+  if (!o) return false;
+  if (!supportAt(app.store.data, o, { x: o.x, y: o.y })) return false;
+  app.store.commit((d) => {
+    const x = findObj(d, id);
+    const s = x && supportAt(d, x, { x: x.x, y: x.y });
+    if (x && s) attach(d, x, s.host);
+  });
+  return true;
+}
+
+registerProps({
+  id: 'fixtures.special-placement',
+  type: 'object',
+  order: 5,
+  sections(app, ref) {
+    const o = app.store.object(ref.id);
+    const sp = o ? specialOf(o) : undefined;
+    if (!o || !sp) return null;
+    const counter = sp === 'counter';
+    const host = o.host?.id ? app.store.object(o.host.id) : undefined;
+    const top = host ? (counter ? counterTop(app.store.data, host) : surfaceTop(app.store.data, host)) : null;
+    const inset = defOf(o)?.fx.counter === 'in' ? COUNTER : 0;
+    const fields: Field[] = [{ kind: 'info', label: 'Special placement', value: counter ? 'Inserts into countertop' : 'Sits on cabinet or table' }];
+    if (host && top !== null) {
+      fields.push({ kind: 'info', label: counter ? 'Inserted into' : 'Sits on', value: host.label || catalog.get(host.catalogId)?.name || 'Object' });
+      fields.push({
+        kind: 'length',
+        // Chief: 0 = flush with the countertop (a sink rim resting on it) / standing on the surface.
+        label: counter ? 'Vertical offset' : 'Offset from surface',
+        value: Math.round((o.elevation - top + inset) * 1000) / 1000,
+        set: (v) =>
+          app.store.commit((d) => {
+            const x = findObj(d, o.id);
+            if (x) x.elevation = Math.round((top + v - inset) * 1000) / 1000;
+          }),
+      });
+    } else {
+      fields.push({ kind: 'info', label: counter ? 'Inserted into' : 'Sits on', value: 'Nothing: stands on its own' });
+      fields.push({
+        kind: 'button',
+        label: counter ? 'Insert into the cabinet below' : 'Set onto the surface below',
+        run: () => {
+          if (!seatOnSupport(app, o.id)) app.ui.toast(counter ? 'There is no cabinet with a countertop under this fixture.' : 'There is no cabinet, table or shelf under this object.');
+        },
+      });
+    }
+    return { title: 'Special Placement', fields, order: 5, panel: 'Options' };
+  },
+});
+
+registerFeature({
+  id: 'fixtures',
+  init(app) {
+    // Inserted fixtures move, copy and delete with their cabinet; things on a table follow it.
+    wrapObjectEntity();
+    // A library object dropped on a table near a wall lands on the table, not against the wall.
+    setPlacingPointer(() => (app.tool === 'place-object' ? { ...app.editor.mouse } : null));
+    // Sinks drop their depth mask once the countertop is really cut for them.
+    setCutCheck((o) => app.store.object(o.id) === o && counterIsCut(runsFor(app, o.levelId), o));
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -274,9 +322,10 @@ for (const [menu, order] of [
 // ---------------------------------------------------------------------------
 // Fixture schedule and estimate
 
+/** The room a fixture stands in: its name, else its type (Kitchen, Bath...), as the door and room schedules show it. */
 function roomName(app: App, o: PlacedObject): string {
   const r = app.store.roomAt(o.levelId, { x: o.x, y: o.y });
-  return r?.tag?.name ?? '';
+  return r ? roomLabel(r) : '';
 }
 
 registerSchedule({

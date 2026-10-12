@@ -61,6 +61,24 @@ export interface RunEnv {
   isAppliance?(o: PlacedObject): boolean;
 }
 
+/**
+ * Countertop cut-outs (plan coordinates) of objects other features insert
+ * into a cabinet, e.g. library sinks and cooktops (features/fixtures/hosting.ts).
+ */
+export const insertedCutouts: ((plan: PlanData, cabinet: PlacedObject) => Vec2[][])[] = [];
+
+function cutoutsOf(plan: PlanData, cabinet: PlacedObject): Vec2[][] {
+  const out: Vec2[][] = [];
+  for (const fn of insertedCutouts) {
+    try {
+      out.push(...fn(plan, cabinet));
+    } catch (err) {
+      console.error('Countertop cut-out failed', err);
+    }
+  }
+  return out;
+}
+
 /** Build the environment for a level from plan data (wall outlines included). */
 export function runEnv(
   plan: PlanData,
@@ -538,6 +556,9 @@ export function computeRuns(env: RunEnv): CounterRun[] {
     const loops = chainLoops(raw);
     const holes: Vec2[][] = [];
     for (const i of cabinets) holes.push(...counterHoles(members[i].o));
+    // Inserted fixtures only cut where their whole cut-out is on the counter.
+    const inserted: Vec2[][] = [];
+    for (const i of cabinets) inserted.push(...cutoutsOf(plan, members[i].o));
     const run: CounterRun = {
       levelId: env.levelId,
       rep: rep.o.id,
@@ -611,6 +632,7 @@ export function computeRuns(env: RunEnv): CounterRun[] {
         const c = h.reduce((acc, p) => add(acc, scale(p, 1 / h.length)), { x: 0, y: 0 });
         if (pointInPolygon(c, off.pts)) shapeHoles.push(h);
       }
+      for (const h of inserted) if (h.length >= 3 && h.every((p) => pointInPolygon(p, off.pts))) shapeHoles.push(h);
       run.shapes.push({ outer: off.pts, holes: shapeHoles });
       run.area += Math.abs(polygonArea(off.pts)) - shapeHoles.reduce((s, h) => s + Math.abs(polygonArea(h)), 0);
       outer.loop.forEach((p, i) => {

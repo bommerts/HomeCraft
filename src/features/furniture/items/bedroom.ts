@@ -415,6 +415,8 @@ defineItem({
   height: 60,
   slots: { body: 'cabinet-white', pulls: 'metal-brass', mirror: 'mirror' },
   keywords: ['dressing table', 'makeup', 'mirror', 'vanity desk'],
+  // Things sit on the table top, under the mirror.
+  surface: 30,
   front: 'back',
   build: (m) => {
     const { W, D, H } = m;

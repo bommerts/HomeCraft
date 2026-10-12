@@ -338,12 +338,17 @@ range('fx-range-electric-30', 30, 'electric', 1100);
 range('fx-range-gas-36', 36, 'gas', 3800);
 range('fx-range-electric-36', 36, 'electric', 2900);
 
+/** Depth of a drop-in cooktop's burner box below the counter surface. */
+const COOKTOP_BOX = 3.5;
+
 function cooktopModel(m: Parts, o: PlacedObject, fuel: Fuel): void {
   const W = o.width;
   const D = o.depth;
   const H = o.height;
   // The cooktop's underside is 0.5" below the counter surface it sits in.
   const y = 0.5;
+  // The burner box drops through the countertop cut-out.
+  m.span(-W / 2 + 1.25, W / 2 - 1.25, y - COOKTOP_BOX, y, -D / 2 + 1.25, D / 2 - 1.25, 'trim');
   if (fuel === 'gas') {
     m.span(-W / 2, W / 2, y, y + 0.35, -D / 2, D / 2, 'top');
     const kz = D / 2 - 1.8;
@@ -381,7 +386,7 @@ function cooktop(id: string, w: number, fuel: Fuel, cost: number): void {
     elevation: 35.5,
     slots: { top: fuel === 'gas' ? 'metal-stainless' : 'fx-glass-ceramic', grate: 'metal-iron', burner: 'metal-brushed', knobs: 'plastic-black', element: 'fx-cooktop-marking', trim: 'metal-stainless', display: 'fx-display' },
     keywords: ['cooktop', 'hob', 'stovetop', fuel, 'countertop'],
-    fx: { family: 'cooktop', variant: label, kind: 'Appliance', counter: 'in', cost, spec: fuel === 'gas' ? 'Gas, drop-in' : 'Electric radiant, drop-in' },
+    fx: { family: 'cooktop', variant: label, kind: 'Appliance', counter: 'in', recess: COOKTOP_BOX - 0.5, cost, spec: fuel === 'gas' ? 'Gas, drop-in' : 'Electric radiant, drop-in' },
     draw: (p) => {
       p.rect(-p.w / 2, -p.d / 2, p.w / 2, p.d / 2, OUTLINE);
       surfaceSymbol(p, fuel, -p.w / 2, p.w / 2, -p.d / 2, p.d / 2 - (fuel === 'gas' ? 3.6 : 3));
@@ -391,6 +396,13 @@ function cooktop(id: string, w: number, fuel: Fuel, cost: number): void {
       }
     },
     build: (m, o) => cooktopModel(m, o, fuel),
+    // The chassis drops through the counter; the cut is 1" inside the top's edge.
+    cutout: (o) => [
+      [-o.width / 2 + 1, -o.depth / 2 + 1],
+      [o.width / 2 - 1, -o.depth / 2 + 1],
+      [o.width / 2 - 1, o.depth / 2 - 1],
+      [-o.width / 2 + 1, o.depth / 2 - 1],
+    ],
   });
 }
 

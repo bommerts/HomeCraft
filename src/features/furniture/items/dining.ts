@@ -113,6 +113,8 @@ function diningTable(id: string, name: string, width: number, depth: number, key
     slots: { top: 'wood-oak', legs: 'wood-oak', frame: 'wood-oak', seat: 'fabric-linen' },
     defaultProps: { chairs: true },
     keywords: ['dining table', 'table', 'kitchen table', 'dining set', ...keywords],
+    // Things sit on the table top (the object's height is the chair backs').
+    surface: (o) => tableLayout(id, o.width, o.depth, o.height, o.props?.chairs !== false).table.h,
     build: (m) => {
       const L = tableLayout(id, m.W, m.D, m.H, m.prop('chairs', true));
       if (L.table.round) {

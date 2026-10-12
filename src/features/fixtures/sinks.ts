@@ -5,8 +5,11 @@
 // Counter sinks follow one convention: the object's elevation is 1/2" below
 // the countertop surface the rim rests on (35 1/2" for a 36" kitchen
 // counter, 34" for a 34 1/2" vanity), and the basin hangs below the
-// elevation (FixtureMeta.recess). A depth mask over the opening lets the
-// basin show through a solid countertop drawn by the cabinets feature.
+// elevation (FixtureMeta.recess). Dropped on a base cabinet or vanity they
+// are inserted into it (hosting.ts) and the countertop is cut to `cutout`;
+// a sink standing on its own (or a farmhouse apron sink, whose counter is
+// not cut) has a depth mask over the opening so the basin shows through a
+// solid countertop.
 
 import type { PlacedObject } from '../../core/model';
 import { barFaucet, drain, kitchenFaucet, lavFaucet } from './common';
@@ -245,6 +248,17 @@ function counterLav(m: Parts, o: PlacedObject, under: boolean): void {
   lavFaucet(m, [0, c, -D / 2 + 2], 'faucet', under ? 'widespread' : 'single');
 }
 
+/** The countertop cut-out of a drop-in (under the rim) or undermount (the visible edge) basin. */
+function lavCutout(o: PlacedObject, under: boolean): P2[] {
+  const W = o.width;
+  const D = o.depth;
+  const a = W / 2 - (under ? 1.25 : 0.25);
+  const b = (D - 4.5) / 2 - (under ? 0.75 : 0);
+  const cz = D / 2 - b - (under ? 1 : 0.25);
+  const inset = under ? 0 : 0.75;
+  return implicitRing(superF(a - inset, b - inset, under ? 3.2 : 2.2, 0, cz), 0, cz, 0, 40).map(([x, , z]) => [x, z] as P2);
+}
+
 function counterLavSymbol(p: Pen, under: boolean): void {
   const { w, d } = p;
   const a = w / 2 - (under ? 1.25 : 0.25);
@@ -277,6 +291,7 @@ defineFixture({
   fx: { family: 'bath-sink', variant: 'Drop-in oval', kind: 'Plumbing', recess: 5.5, counter: 'in', frontSlot: 'basin', cost: 280, spec: 'Self-rimming oval lavatory, single-hole faucet' },
   draw: (p) => counterLavSymbol(p, false),
   build: (m, o) => counterLav(m, o, false),
+  cutout: (o) => lavCutout(o, false),
 });
 
 defineFixture({
@@ -292,6 +307,7 @@ defineFixture({
   fx: { family: 'bath-sink', variant: 'Undermount', kind: 'Plumbing', recess: 5.5, counter: 'in', frontSlot: 'basin', cost: 320, spec: 'Undermount lavatory, widespread faucet' },
   draw: (p) => counterLavSymbol(p, true),
   build: (m, o) => counterLav(m, o, true),
+  cutout: (o) => lavCutout(o, true),
 });
 
 // ---------------------------------------------------------------------------
@@ -365,6 +381,8 @@ function kitchenSink(id: string, name: string, variant: string, w: number, d: nu
     fx: { family: bar ? 'bar-sink' : 'kitchen-sink', variant, kind: 'Plumbing', recess: depth - 0.28, counter: 'in', frontSlot: 'sink', cost, spec: `${variant}, ${depth}" deep, stainless` },
     draw: (p) => sinkSymbol(p, kitchenBowls(p.w, p.d, count, bar ? 3.2 : 4.5, bar ? 1.4 : 1.75, bar ? 1.4 : 1.5), true),
     build: (m, o) => stainlessSink(m, o, kitchenBowls(o.width, o.depth, count, bar ? 3.2 : 4.5, bar ? 1.4 : 1.75, bar ? 1.4 : 1.5), depth, bar ? 'bar' : 'kitchen'),
+    // Cut under the rim, 1" in from its edge.
+    cutout: (o) => roundedRect(o.width - 2, o.depth - 2, 1, 6),
   });
 }
 

@@ -8,6 +8,7 @@ import type { DrawingBuilder } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
 import type { PlacedObject } from '../../core/model';
 import { registerCatalogItem, type CatalogItem, type Field, type LightSpec } from '../../core/registry';
+import type {} from '../fixtures/hosting';
 import { Model } from './mesh';
 import { Pen } from './pen';
 
@@ -62,6 +63,10 @@ export interface ItemDef {
   front?: 'back' | 'wall';
   /** Floor coverings (rugs): kept first in the plan's object list so other furniture draws over them. */
   underlay?: boolean;
+  /** Chief's Special Placement: 'sits' = Sits on Cabinet or Table (lamps, vases, books; see fixtures/hosting.ts). */
+  special?: CatalogItem['special'];
+  /** Height of the top things sit on when it is not the full height (a dressing table under its mirror); false: nothing sits on it. */
+  surface?: CatalogItem['surface'];
 }
 
 /** Everything this feature registered, in registration order (tests iterate it). */
@@ -88,6 +93,8 @@ export function defineItem(def: ItemDef): void {
     model: (o, kit) => Model.cached(o, kit, (m) => def.build(m), { fit: def.fit }),
     props: def.props,
     lights: def.lights,
+    special: def.special,
+    surface: def.surface,
     def,
   };
   furnitureItems.push(item);
