@@ -110,14 +110,19 @@ export function startPoint(s: Stair): Vec2 {
   return { x: s.x, y: s.y };
 }
 
-/** How far a stair drawn down from a level drops: to the terrain when it is lower, else to the floor below (30" without one). */
+/**
+ * How far a stair drawn down from a level drops: to the floor below when
+ * there is a living floor there, else to the terrain when it is lower
+ * (Chief: porch and deck steps), else 30".
+ */
 export function downDrop(d: PlanData, levelId: string): number {
   const i = d.levels.findIndex((l) => l.id === levelId);
   const floor = d.levels[i]?.elevation ?? 0;
+  const below = i > 0 ? d.levels[i - 1] : null;
+  // A crawl space or stem-wall foundation is no floor to walk down to.
+  if (below && (below.kind === 'floor' || below.height >= 72) && floor - below.elevation >= 6) return floor - below.elevation;
   const toGrade = floor - gradeOf(d.settings);
   if (toGrade >= 6) return toGrade;
-  const below = i > 0 ? d.levels[i - 1] : null;
-  if (below && floor - below.elevation >= 6) return floor - below.elevation;
   return 30;
 }
 

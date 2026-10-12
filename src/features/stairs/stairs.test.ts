@@ -173,7 +173,7 @@ describe('drawing stairs', () => {
     expect(stairInfo(d, s).L.top[0].y).toBeCloseTo(126, 6);
   });
 
-  it('draws stairs down from a floor to the floor below', () => {
+  it('draws stairs down from a floor to the floor below, opening that floor', () => {
     const d = twoStorey();
     const s = makeStair(d, 'straight', 'dn', d.levels[1].id, 0, 0, 0);
     s.down = true;
@@ -182,6 +182,22 @@ describe('drawing stairs', () => {
     expect(h.down).toBe(true);
     expect(h.base + h.rise).toBeCloseTo(d.levels[1].elevation, 6);
     expect(h.base).toBeCloseTo(d.levels[0].elevation, 6);
+    // The stair passes down through its own floor: the opening is cut there, open at the top where one steps on.
+    const well = stairwellFor(d, d.levels[1]);
+    expect(well.outlines).toHaveLength(1);
+    expect(Math.min(...well.outlines[0].map((p) => p.y))).toBeCloseTo(-157.5, 6);
+    expect(well.guards.some((g) => Math.abs(g.a.y + 157.5) < 0.5 && Math.abs(g.b.y + 157.5) < 0.5)).toBe(false);
+  });
+
+  it('drops stairs drawn down from the first floor to the terrain', () => {
+    const d = twoStorey();
+    d.settings.grade = -24;
+    const s = stair(d, 'straight');
+    s.down = true;
+    withStair(d, s);
+    const h = resolveHeights(d, s);
+    expect(h.rise).toBeCloseTo(24, 6);
+    expect(h.base).toBeCloseTo(-24, 6);
   });
 });
 

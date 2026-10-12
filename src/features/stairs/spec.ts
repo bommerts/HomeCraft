@@ -249,11 +249,12 @@ function sectionsTable(app: App, info: StairInfo, commit: (fn: (x: Stair, d: Pla
         if (cls) td.className = cls;
         tr.append(td);
       };
-      const input = (tr: HTMLTableRowElement, value: number, kind: 'length' | 'count', apply: (v: number) => void, title: string): void => {
+      const input = (tr: HTMLTableRowElement, value: number, kind: 'length' | 'count', apply: (v: number) => void, title: string, long = false): void => {
         const td = document.createElement('td');
         const inp = document.createElement('input');
         inp.title = title;
         if (kind === 'count') inp.className = 'count';
+        else if (long) inp.className = 'long';
         const show = (): string => (kind === 'length' ? formatDialogLength(value) : String(Math.round(value)));
         inp.value = show();
         let reverting = false;
@@ -294,13 +295,13 @@ function sectionsTable(app: App, info: StairInfo, commit: (fn: (x: Stair, d: Pla
         const last = i === rows.length - 1;
         if (r.kind === 'flight' || r.kind === 'arc') {
           const fl = r.flight ?? 1;
-          if (r.kind === 'flight') input(tr, r.length, 'length', (v) => commit((x, d) => setFlightLength(d, x, fl, v)), 'Length (run) of this section');
+          if (r.kind === 'flight') input(tr, r.length, 'length', (v) => commit((x, d) => setFlightLength(d, x, fl, v)), 'Length (run) of this section', true);
           else cell(tr, formatLength(r.length), 'ro');
           input(tr, r.width, 'length', (v) => commit((x) => (x.width = v)), 'Width of the stair');
           input(tr, r.tread ?? 0, 'length', (v) => commit((x) => (x.tread = v)), 'Tread depth (run per tread)');
           input(tr, r.treads ?? 0, 'count', (v) => commit((x, d) => setFlightTreads(d, x, fl, v)), 'Number of treads in this section');
         } else if (r.kind === 'ramp') {
-          input(tr, r.length, 'length', (v) => commit((x) => (x.length = v)), 'Length of the ramp');
+          input(tr, r.length, 'length', (v) => commit((x) => (x.length = v)), 'Length of the ramp', true);
           input(tr, r.width, 'length', (v) => commit((x) => (x.width = v)), 'Width of the ramp');
           cell(tr, '—', 'ro');
           cell(tr, '—', 'ro');

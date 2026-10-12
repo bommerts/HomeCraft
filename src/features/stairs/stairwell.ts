@@ -9,7 +9,7 @@ import { add, cross, dist, dot, norm, polygonArea, pointInPolygon, scale, sub, t
 import type { Level, PlanData } from '../../core/model';
 import { dirToPlan, spiralWellHalf, toPlan, type StairLayout } from './layout';
 import { stairInfo, stairsOn } from './heights';
-import { stairDefaults } from './model';
+import { stairDefaults, type Stair } from './model';
 import { stairRails } from './railsides';
 
 export interface Rect {
@@ -309,9 +309,14 @@ export interface RailedEdge {
 
 /** The railed edges of the stairs on a level (after walls and section settings). */
 export function railedEdges(d: PlanData, levelId: string): RailedEdge[] {
+  return railedEdgesOf(d, stairsOn(d, levelId));
+}
+
+/** The railed edges of some stairs. */
+export function railedEdgesOf(d: PlanData, stairs: Stair[]): RailedEdge[] {
   const def = stairDefaults(d);
   const out: RailedEdge[] = [];
-  for (const s of stairsOn(d, levelId)) {
+  for (const s of stairs) {
     if (s.type === 'landing') continue;
     const info = stairInfo(d, s);
     const rails = stairRails(d, info);
@@ -342,9 +347,9 @@ export function followStretches(a: Vec2, u: Vec2, len: number, out: Vec2, railed
   const res: { s0: number; s1: number; at: (s: number) => number }[] = [];
   for (const r of railed) {
     if (dot(r.inward, out) > -0.9) continue;
-    // The stair's edge, seen from the line: `off` inward of it.
-    const edgeA = sub(r.a, scale(out, off));
-    const edgeB = sub(r.b, scale(out, off));
+    // The stair's edge moved out to the line (which is `off` outside it).
+    const edgeA = add(r.a, scale(out, off));
+    const edgeB = add(r.b, scale(out, off));
     const c = collinearCover(a, u, edgeA, edgeB, 0.75, 0);
     if (!c) continue;
     const rl = dist(r.a, r.b);
@@ -377,7 +382,9 @@ export function stairwellFor(d: PlanData, upper: Level, rooms?: Vec2[][]): Stair
   const groups = new Map<number, { angle: number; rects: Rect[]; ids: string[] }>();
   const curved: { poly: Vec2[]; id: string }[] = [];
   const arrivals: { a: Vec2; b: Vec2; id: string }[] = [];
-  for (const s of stairsOn(d, lower.id)) {
+  // Stairs coming up from the floor below, and stairs drawn down from this floor through it.
+  const sources = [...stairsOn(d, lower.id).filter((s) => !s.down), ...stairsOn(d, upper.id).filter((s) => s.down && s.type !== 'landing')];
+  for (const s of sources) {
     if (s.autoStairwell === false) continue;
     const info = stairInfo(d, s);
     const underside = upper.elevation - upper.floorThickness - info.h.base;
@@ -400,10 +407,10 @@ export function stairwellFor(d: PlanData, upper: Level, rooms?: Vec2[][]): Stair
       g.ids.push(s.id);
     }
     for (const poly of parts.polys) curved.push({ poly: poly.map((p) => toPlan(info.f, p)), id: s.id });
-    if (info.h.reachesAbove) for (const [a, b] of info.L.exits ?? [info.L.top]) arrivals.push({ a: toPlan(info.f, a), b: toPlan(info.f, b), id: s.id });
+    if (info.h.reachesAbove || (s.down && s.levelId === upper.id)) for (const [a, b] of info.L.exits ?? [info.L.top]) arrivals.push({ a: toPlan(info.f, a), b: toPlan(info.f, b), id: s.id });
   }
   const outlines: { poly: Vec2[]; id: string }[] = [];
-  const railed = railedEdges(d, lower.id);
+  const railed = railedEdgesOf(d, sources);
   for (const g of groups.values()) {
     const c = Math.cos(g.angle);
     const sn = Math.sin(g.angle);

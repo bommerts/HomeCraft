@@ -81,15 +81,16 @@ registerDrawer({
   draw(app, d, level, opts) {
     if (opts.ghost) return;
     const data = app.store.data;
+    // The stairwell openings read as voids (white), with the upper part of
+    // stairs coming up from the floor below (DN) and stairs going down from
+    // this floor drawn over them.
+    const well = stairwellOf(app, level);
+    if (well.outlines.length) d.with({ layer: 'stairs', ref: null }, () => well.outlines.forEach((o) => d.polygon(o, { fill: '#ffffff' })));
     // Stairs on this floor.
     for (const s of stairsOn(data, level.id)) {
       const info = stairInfo(data, s);
       d.with({ layer: 'stairs', ref: { type: 'stair', id: s.id }, pick: 2 }, () => drawStairSymbol(d, app, info, 'below'));
     }
-    // The stairwell openings read as voids (white), with the upper part of
-    // stairs coming up from the floor below (DN) drawn over them.
-    const well = stairwellOf(app, level);
-    if (well.outlines.length) d.with({ layer: 'stairs', ref: null }, () => well.outlines.forEach((o) => d.polygon(o, { fill: '#ffffff' })));
     const below = app.store.levelBelow(level.id);
     if (below) {
       const rooms = app.store.rooms(level.id);
