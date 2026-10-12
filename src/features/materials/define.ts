@@ -31,7 +31,8 @@ import {
   type MaterialClass,
   type PreparedImage,
 } from './custom';
-import { generatorInfo, generatorList, textureCanvas } from './generators';
+import { generatorInfo, generatorList } from './generators';
+import { textureCanvas } from './texgen';
 import { MaterialPreview } from './preview3d';
 import { renderSwatch } from './thumbs';
 

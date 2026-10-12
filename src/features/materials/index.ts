@@ -11,12 +11,13 @@
 // Library materials and generators are registered in init() so they replace
 // the core starter set and other features' simple fallbacks.
 
+import type * as THREE from 'three';
 import './materials.css';
 import { registerFeature, registerMaterial, registerSidePanel } from '../../core/registry';
 import { adjustAt } from './adjust';
 import { registerMaterialCommands, registerMaterialEditTools } from './commands';
 import { setPlanSource, syncCustomMaterials } from './custom';
-import { registerGenerators } from './generators';
+import { onTilesReady, registerGenerators, texgenStats, textureCanvasAsync } from './texgen';
 import { LIBRARY } from './library';
 import { materialsPanel } from './panel';
 import { initPainter3D, paintTarget, surfaceIndex, targetSurfaces } from './painter';
@@ -53,6 +54,18 @@ registerFeature({
       app.editor.requestDraw();
     });
     initPainter3D(app);
-    if (import.meta.env?.DEV) Object.assign(window, { __materials: { painter, adjustAt, paintTarget, surfaceIndex, targetSurfaces, syncCustomMaterials } });
+    // A texture tile finished in the background: re-upload the textures drawn from it.
+    onTilesReady((canvases) => {
+      app.view3d.scene.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+          const std = m as THREE.MeshStandardMaterial;
+          if (std.map && canvases.has(std.map.image as HTMLCanvasElement)) std.map.needsUpdate = true;
+          if (std.bumpMap && canvases.has(std.bumpMap.image as HTMLCanvasElement)) std.bumpMap.needsUpdate = true;
+        }
+      });
+    });
+    if (import.meta.env?.DEV) Object.assign(window, { __materials: { painter, adjustAt, paintTarget, surfaceIndex, targetSurfaces, syncCustomMaterials, texgenStats, textureCanvasAsync } });
   },
 });

@@ -3,7 +3,7 @@ import { addWall, emptyPlan, migrate, PlanStore } from '../../core/model';
 import { materialDefs, registerMaterial, type MaterialDef } from '../../core/registry';
 import { blendedMaterial, paintBlended, PAINTED } from './blend';
 import { customDef, draftFrom, isPlanOnly, originalDef, PLAN_CATEGORY, sanitizeCustom, syncCustomMaterials, usageCount, type CustomMaterial } from './custom';
-import { registerGenerators } from './generators';
+import { registerGenerators } from './texgen';
 import { LIBRARY } from './library';
 import { adoptUserMaterials, userEntries } from './user-library';
 

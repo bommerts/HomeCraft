@@ -14,7 +14,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { TeapotGeometry } from 'three/examples/jsm/geometries/TeapotGeometry.js';
 import type { App } from '../../core/app';
 import type { MaterialDef } from '../../core/registry';
-import { textureCanvas } from './generators';
+import { textureCanvas } from './texgen';
 
 export type PreviewShape = 'teapot' | 'sphere' | 'cube' | 'plane';
 
