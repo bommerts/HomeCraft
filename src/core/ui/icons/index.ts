@@ -23,6 +23,8 @@ for (const [tool, btn] of [
   ['edit-break', 'edit.addBreak'],
   ['edit-parallel', 'edit.parallel'],
   ['edit-reflect', 'edit.reflect'],
+  ['edit-cad-pick', 'cad.trim'],
+  ['cad.addBreak', 'edit.addBreak'],
 ]) ICONS[tool] = ICONS[btn];
 
 const fridge = (): string => r(5, 1.5, 10, 17, C.paper, C.line, 1, 1) + l(5, 7, 15, 7, C.line, 0.8) + l(7, 3, 7, 5.5, C.soft, 1.1) + l(7, 9, 7, 13, C.soft, 1.1);

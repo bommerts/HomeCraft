@@ -222,11 +222,12 @@ export const SPEC_PANELS: Record<string, SpecPanelTable> = {
     panels: ['Camera', 'Positioning', 'Below Grade', 'Selected Defaults', 'Plan Display', 'Backdrop', 'Layer', 'Label'],
     titles: { Camera: 'Camera', View: 'Camera' },
   },
-  // Dimension Specification [M p.478–492]
+  // Dimension Line Specification [M p.513–520]
   dimension: {
-    dialog: 'Dimension',
-    panels: ['General', 'Locate', 'Extensions', 'Primary Format', 'Secondary Format', 'Layer', 'Arrow', 'Text Style'],
-    titles: { Locating: 'Locate' },
+    dialog: 'Dimension Line',
+    general: 'Dimension',
+    panels: ['Dimension', 'Extensions/Markers', 'Segments', 'Primary Format', 'Secondary Format', 'Arrow', 'Line Style', 'Text Style', 'Layer'],
+    titles: { Locating: 'Dimension' },
   },
   // Railing/deck rooms in Chief; our deck is its own entity.
   deck: {
