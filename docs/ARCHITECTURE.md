@@ -39,8 +39,25 @@ src/
     materials.ts       material + texture-generator resolution and a starter library
     catalog.ts         library objects: entity type, place tool, Library panel, ModelKit
     commands.ts        core File/Edit/View/Help commands, Preferences and Default Settings
-    ui/                shell.ts (Ui + key router), menus.ts, toolbar.ts, panels.ts
-                       (Properties, Layers), fields.ts (property widgets), dialog.ts
+    edit-tools*.ts     the Edit Toolbar / contextual-menu registry and Chief's built-in edit tools
+    ui/                the Chief Architect X18 interface (docs/CHIEF-UI.md):
+      shell.ts           Ui object + key router; builds menus, toolbars, side windows
+      chief-menus.ts     the 12 Chief menus as data; menu-model.ts resolves them
+                         (labels, access keys, hotkeys, icons, states) for menus.ts
+                         (HTML menu bar) and native-menu.ts (Electron menu bar)
+      hotkeys.ts         Chief keymap by id; chief-hotkeys.ts applies it (Space,
+                         Tab, hold keys; pref hotkeyPreset 'classic' keeps old keys)
+      chief-toolbars.ts  toolbar rows per view type and configuration (data);
+                         toolbar.ts renders them, toolpalette.ts is the Child Tool
+                         Palette, toolsearch.ts Tool Search, icons/ the icon set
+      edittoolbar.ts, contextmenu.ts, statusbar.ts, popmenu.ts
+      views.ts           view tabs, tiling (views-model.ts, views-3d.ts)
+      sidewindows.ts     docked side windows (sidewindows-model.ts); library-browser.ts,
+                         project-browser.ts, layers-window.ts, panels.ts (Object Properties)
+      spec-dialog.ts     Specification dialogs (spec-panels.ts, spec-merge.ts,
+                         spec-preview.ts); defaults-dialog.ts, prefs-dialog.ts,
+                         paneled.ts, dialog.ts, fields.ts
+      theme.ts/.css      light and dark interface tokens, Appearance/Colors/Edit preferences
   features/
     index.ts           imports the core-owned features, then ./all-features
     all-features.ts    imports ./*/index.ts automatically (import.meta.glob)
@@ -159,7 +176,8 @@ Notes on some of these:
 - **Floor holes** (`registerFloorHoles`) are cut from that level's floor
   and from the ceiling of the level below; rooms typed `open-below` also
   cut the ceiling below them.
-- **Workspace views**: `key` is a global shortcut that opens the view;
+- **Workspace views**: each opens as a view tab; `key` is a global shortcut
+  that opens the view (classic hotkey preset only);
   `keyDown(app, e)` sees keys first while the view is showing. Plan editing
   keys and the Edit commands never reach the hidden plan behind a view.
 
@@ -183,13 +201,31 @@ Notes on some of these:
   `editor.pressHooks` lets a feature claim a mouse press in the select tool
   before hit-testing (walls use it to drag unselected wall corners); the
   drag starts only once the mouse moves, a plain click still selects.
-- **Select tool behaviour**: click selects the top hit (highest `pick`, then
-  last drawn); Shift toggles; drag on a selected/unselected entity moves it
-  (`EntityType.drag` for a single selection, else `translate` with a
+- **Select tool behaviour** (Chief [M p.258-261]): click selects the top hit
+  (highest `pick`, then last drawn); Shift+click or Ctrl+click adds, Ctrl+click
+  on a selected object removes it; drag on a selected/unselected entity moves
+  it (`EntityType.drag` for a single selection, else `translate` with a
   grid-rounded delta); handles of a single selection win over hits; dragging
-  from empty space or a `pick <= 0` background (rooms) is a marquee
-  (left→right window, right→left crossing). Keys: Delete, Esc, arrows (1",
-  Shift 12"), R / Shift+R, Ctrl+C/V/D/X/A (Edit commands).
+  from empty space or a `pick <= 0` background (rooms) is a marquee whose
+  mode is the Edit preference Marquee Select (Contained by default,
+  Intersected, Center); Shift+marquee adds, Ctrl+marquee toggles. A
+  right-click selects whatever tool is active (the tool stays) and opens the
+  contextual menu (Preferences > Appearance > Contextual Menus). Keys:
+  Delete; Esc cancels, clears the selection, else returns to the previous
+  tool (`stepToolHistory`, Shift+Esc forward); arrows nudge the selection
+  (1", Shift 12") or pan when nothing is selected; Ctrl+C/X/D/A and
+  Ctrl+V = Paste mode (`beginPasteMode`: the copy follows the pointer, a
+  click places it); Edit > Paste Hold Position and Copy and Paste in Place
+  paste at the original spot. R / Shift+R rotate only with the classic
+  hotkey preset.
+- **Hold keys while drawing** (`holdAngles` in editor2d.ts): Ctrl =
+  unrestricted angles, Shift = 45°/90° only. Snapping maps a caller's
+  `free: e.shift` onto this, so every tool follows Chief; new tools may pass
+  `angleStep` in `SnapOptions`. Walls, Manual Dimension and Draw Line accept
+  click-and-drag (release sets the end) as well as a click per point.
+- **Tools in 3D views**: `app.setTool` brings the Floor Plan tab forward for
+  plan tools; Select Objects, the Material Painter and tools with
+  `views: ['3d']` stay in a 3D tab.
 - **3D view (`app.view3d`, core/view3d.ts)**: `scene`, `renderer`, `camera`
   (active), `orbit`, `sun`, `hemi`, `ground`, `root` (the built house),
   `frameHooks`, `renderOverride`, `onPick`, `setOrthographic({position,
@@ -260,12 +296,45 @@ Notes on some of these:
   `renderFields` (same widgets as the properties panel, core/ui/fields.ts),
   `refreshPanels`, `showPanel`, `setHint`, `rebuildChrome` (automatic when
   commands, tools, tool groups or workspace views are registered after
-  start-up). Menus are built from commands and
-  from tools that set `menu`; top-level order File, Edit, View, Build,
-  Openings, Interior, Electrical, Site, Annotate, 3D, Tools, Help (others
-  go before Help). Command `key` strings like `"Ctrl+Shift+E"`, `"F5"`,
-  `"PageUp"`, and alternatives separated by `/` are bound globally (after the
-  active tool's `keyDown`, which sees keys first).
+  start-up).
+- **Menus** (core/ui/chief-menus.ts): Chief's File, Edit, Build, Terrain,
+  CAD, Tools, 3D, View, Window, Library, Account, Help, laid out as data by
+  id. A command or tool the table does not name is still shown: its old
+  `menu` path is mapped onto Chief's menus (`fallbackPath`), so features
+  keep using paths like `"Build/Roof"`. Items show their toolbar icon
+  (Preferences > Appearance > Show icons in menus), the Chief hotkey from
+  hotkeys.ts, and greyed placeholders for Chief items we lack. The same
+  resolved tree drives the HTML menu bar and, on the desktop, the native
+  Electron menu (greyed while a modal dialog is open; File > Open Recent
+  Documents lists recent plans). Command `key` strings like
+  `"Ctrl+Shift+E"`, `"F5"`, `"PageUp"`, and alternatives separated by `/`
+  are bound globally (after the active tool's `keyDown`, which sees keys
+  first); the Chief keymap adds and clears keys by id.
+- **Toolbars** (core/ui/chief-toolbars.ts): two rows per view type (plan;
+  3D for every camera, overview, elevation, walk-through and ray-trace tab;
+  layout; Materials List) and Toolbar Configuration (Default, Terrain,
+  Extended). Parent buttons hold a family of child tools: in Child Tool
+  Palette mode (the default) a click shows the family in the Child Tool
+  Palette side window (docked left; View > Tool Palette), in Drop Down mode
+  an arrow or click-and-hold opens a list (Preferences > Appearance >
+  Toolbars). Double-click a parent or child for the family's defaults.
+  Toolbars move by their grab bar; Button Size is a preference. Tools whose
+  group is in no family appear in the Extended configuration. Tool Search
+  (Ctrl+F) shows Chief labels and menu paths. Select Current Tab lists the
+  open views.
+- **Edit Toolbar and contextual menus** (core/edit-tools.ts):
+  `registerEditTool` / `registerEditAction` add buttons for a selection;
+  the right-click menu on an object lists the same entries under Cut /
+  Copy / Paste. Tab, side-window and browser menus use the same Chief
+  contextual menu (`popMenu`).
+- **Status bar** (core/ui/statusbar.ts): Active Status (hover help, else the
+  tool's hint; the Select tool's hint is the selection's type or "N objects
+  selected"; 3D, layout and Materials List tabs show their own text), Floor
+  or Layout Page, Object Layer, optional Drawing Group, Coordinates (plan
+  only), View Window Size, Render Status. Right-click picks the fields.
+- **Plan overlays**: the Floating Axes Indicator (lower left, X red, Y
+  green) and optional fixed axes / origin crosshair (View > Coordinate
+  System Indicator) are drawn on screen only, never printed.
 - **View tabs and side windows (Chief layout, core/ui/views.ts,
   sidewindows.ts)**: `app.views` opens views as tabs — `open(kind, {camId?,
   workspace?})` with kind `plan | camera | overview | elevation | walk |
@@ -278,9 +347,14 @@ Notes on some of these:
   `app.layout` / `setLayout` still work: 'plan', '3d', 'split' (plan and 3D
   tiled), 'walk' and workspace ids map onto tabs. Every registered side
   panel is a dockable side window (`dock`, `defaultVisible`, `title` on
-  `registerSidePanel`); `app.ui.sideWindows.show/hide/toggle/isOpen`, and
-  `app.ui.showPanel(id)` opens one ('library', 'openings-library' and
-  'materials' open the Library Browser, 'cameras' the Project Browser).
+  `registerSidePanel`); `app.ui.sideWindows.show/hide/toggle/isOpen/
+  isVisible` (toggle brings a window hidden behind another tab to the
+  front; only a visible one closes), and `app.ui.showPanel(id)` opens one
+  ('library', 'openings-library' and 'materials' open the Library Browser,
+  'cameras' the Project Browser). `showPanel('properties')` is ignored:
+  Object Properties is an optional side window the user opens from the
+  View menu; objects are edited in Specification dialogs. Each 3D tool
+  opens a new, numbered tab; saved views reuse theirs.
 - **Files (`app.files`, core/files.ts)**: `save(name, data, filters)` and
   `open(filters, binary)` use native dialogs in Electron (`file:save` /
   `file:open` IPC, binary-safe) and download links / file inputs in the
@@ -308,21 +382,34 @@ Notes on some of these:
   `edit.undo|redo|cut|copy|paste|duplicate|delete|selectAll|prefs|defaults`,
   `view.plan|split|3d|walk|fit|grid|levelsAbove|frame3d`, `help.keys|about`;
   `levels.addAbove|addBelow|delete|settings|up|down`;
-  `openings.flipHinge|flipSwing`.
+  `openings.flipHinge|flipSwing`. The Chief UI adds (core/ui/chief-commands.ts
+  and friends) `edit.pasteHold|copyPasteInPlace|openObject`, `help.launch`
+  (F1), `view.toolPalette`, `view.axesFloating|axesFixed|axesOrigin`,
+  `window.*` (tabs, tiling, side windows) and the zoom/pan window tools.
+- **Dark mode**: core/ui/theme.css defines the chrome tokens (`--chrome`,
+  `--chrome-raised`, `--chrome-border`, `--text`, `--text-muted`, `--hover`,
+  `--accent`, `--field-bg`, `--hud-bg`/`--hud-text` for on-view readouts,
+  `--note-bg`/`--note-fg` for notes...) for light and dark; Preferences >
+  Colors > Interface Colors chooses System / Force Light / Force Dark.
+  Feature CSS should use these tokens, never `var(--text)` as a background
+  or hard-coded light colours. The plan and 3D view keep their View Colors.
 
 ## Conventions shared by all features
 
-- **Menus** (top level, in order): File, Edit, View, Build, Openings,
-  Interior, Electrical, Site, Annotate, 3D, Tools, Help. Use submenus
-  (`"Build/Roof"`, `"File/Export"`) rather than new top-level menus.
+- **Menus**: Chief's top level (File, Edit, Build, Terrain, CAD, Tools, 3D,
+  View, Window, Library, Account, Help). Place new items in
+  core/ui/chief-menus.ts by id; a `menu` path on the command is the
+  fallback (old names such as Openings, Interior, Site and Annotate are
+  mapped onto Chief's menus).
 - **Toolbar groups** (order): select 0, walls 10, doors 20, windows 25,
   stairs 30, roof 35, foundation 40, structure 45, cabinets 50,
   electrical 60, plumbing 65, materials 70, dimensions 80, text 85, cad 87,
   site 90, cameras 95.
-- **Single-key tool shortcuts**: V select, W wall, I interior wall, D door,
-  N window, O opening, S stairs, B cabinets, E electrical outlet,
-  P material painter, M dimension, T text; R rotates and F flips (core).
-  Other tools have no single-key shortcut.
+- **Hotkeys**: Chief's keymap (core/ui/hotkeys.ts) owns the keys: Space
+  Select Objects, Ctrl+E Open Object, F6 Fill Window, Ctrl+L Library
+  Browser, Ctrl+R Build Roof, F1 Launch Help... Tools' own single-letter
+  `key`s (V, W, D...) apply only with the classic preset (pref
+  `hotkeyPreset`).
 - **Library categories** (top level of `CatalogItem.category`): Furniture,
   Decor, Appliances, Plumbing, Cabinets, Lighting, Electrical, Mechanical,
   Fireplaces, Structure, Plants, Outdoor, Shapes.
