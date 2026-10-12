@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { dist, samePoint, type Vec2 } from '../../core/geometry';
 import { addWallPieces, type Wall } from '../../core/model';
-import { entityTypes, features, layers } from '../../core/registry';
+import { entityTypes, features, layers, type SnapOptions, type SnapResult } from '../../core/registry';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 
@@ -34,6 +34,14 @@ async function editor(zoom = 1): Promise<TestEditor> {
   t.editor.invalidate();
   t.setTool('select');
   return t;
+}
+
+/** Hide one more layer than the layer set does. */
+function hideLayer(t: TestEditor, layer: string): void {
+  const app = t.app as unknown as { isLayerVisible: (id: string, setId?: string) => boolean };
+  const shown = app.isLayerVisible;
+  app.isLayerVisible = (id, setId) => id !== layer && shown(id, setId);
+  t.editor.invalidate();
 }
 
 /** Walls along a run of points, closed into a loop unless `open`. */
@@ -246,5 +254,116 @@ describe('rotating a wall', () => {
       type.rotate!(d, id, Math.PI / 2, P(180, 0));
     });
     expect(shape(t)).toEqual([seg(P(0, 0), P(120, 0)), seg(P(180, -60), P(180, 60))].sort());
+  });
+});
+
+describe('wall end handles', () => {
+  it('never collapse a wall onto its own other end (its doors and windows would go with it)', async () => {
+    const t = await editor();
+    run(t, [P(0, 0), P(48, 0)], { open: true });
+    const w = wallBetween(t, P(0, 0), P(48, 0))!;
+    select(t, w);
+    // 10 px from the far end: the joint snap used to land on it and normalization deleted the wall.
+    t.drag(P(48, 0), P(10, 0));
+    const after = t.app.store.wall(w.id);
+    expect(after).toBeDefined();
+    expect(dist(after!.a, after!.b)).toBeGreaterThanOrEqual(4);
+  });
+
+  it('turn a connected wall about its far end at Allowed Angles, carrying the corner', async () => {
+    const t = await editor();
+    run(t, BOX);
+    const top = wallBetween(t, P(0, 0), P(360, 0))!;
+    select(t, top);
+    // A 2" drift of the mouse no longer tilts the wall off 0°.
+    t.drag(P(360, 0), P(384, 2));
+    expect(shape(t)).toEqual([seg(P(0, 0), P(0, 240)), seg(P(0, 0), P(384, 0)), seg(P(0, 240), P(360, 240)), seg(P(360, 240), P(384, 0))].sort());
+  });
+
+  it('follow Shift (45°/90° only) at a connected corner', async () => {
+    const t = await editor();
+    run(t, BOX);
+    const top = wallBetween(t, P(0, 0), P(360, 0))!;
+    select(t, top);
+    t.drag(P(360, 0), P(370, 60), { shift: true });
+    const w = t.app.store.wall(top.id)!;
+    expect(w.a.y).toBe(0);
+    expect(w.b.y).toBe(0);
+    expect(w.b.x).toBe(375);
+  });
+
+  it('snap back to the existing corner when dragged less than the wall thickness', async () => {
+    const t = await editor();
+    run(t, BOX);
+    const before = shape(t);
+    select(t, wallBetween(t, P(0, 0), P(360, 0))!);
+    t.drag(P(360, 0), P(364, 1));
+    expect(shape(t)).toEqual(before);
+  });
+
+  it('ask the snapping for Allowed Angles first and for wall joins within the wall thickness', async () => {
+    const t = await editor();
+    run(t, BOX);
+    const seen: SnapOptions[] = [];
+    const ed = t.editor as unknown as { snap(p: Vec2, o?: SnapOptions): SnapResult };
+    const orig = ed.snap.bind(t.editor);
+    ed.snap = (p: Vec2, o?: SnapOptions): SnapResult => {
+      seen.push(o ?? {});
+      return orig(p, o);
+    };
+    select(t, wallBetween(t, P(0, 0), P(360, 0))!);
+    t.drag(P(360, 0), P(400, 30));
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((o) => (o as { preferAngle?: boolean }).preferAngle === true && (o as { joinDistance?: number }).joinDistance === 6)).toBe(true);
+  });
+});
+
+describe('pressing near a wall corner', () => {
+  it('starts a marquee from empty space instead of dragging the corner', async () => {
+    // Zoomed out (0.5 px per inch), 7 px from the corner and 5.5 px outside the left wall: no wall under the pointer.
+    const t = await editor(0.5);
+    run(t, BOX);
+    const before = shape(t);
+    t.drag(P(-14, 0), P(400, 300));
+    expect(shape(t)).toEqual(before);
+    // The marquee took the bottom wall (the only wall it contains).
+    expect(t.sel()).toContain(`wall:${wallBetween(t, P(0, 240), P(360, 240))!.id}`);
+  });
+
+  it('still drags the corner from a press on the wall itself', async () => {
+    const t = await editor();
+    run(t, BOX);
+    t.drag(P(0, 3), P(-24, -24));
+    expect(shape(t)).not.toContain(seg(P(0, 0), P(0, 240)));
+  });
+
+  it('leaves walls on a locked or hidden layer alone', async () => {
+    await import('../../core/ui/layers-window');
+    for (const how of ['locked', 'hidden'] as const) {
+      const t = await editor();
+      run(t, BOX);
+      if (how === 'locked') t.app.store.mutateWithoutHistory((d) => (d.layerLocks = { walls: true }));
+      else hideLayer(t, 'walls');
+      t.editor.invalidate();
+      const before = shape(t);
+      t.drag(P(0, 3), P(-24, -24));
+      expect(shape(t)).toEqual(before);
+    }
+  });
+
+  it("doesn't carry a locked or hidden wall that shares the dragged corner", async () => {
+    await import('../../core/ui/layers-window');
+    for (const how of ['locked', 'hidden'] as const) {
+      const t = await editor();
+      // A railing (on the Railings layer) cornered with walls (on the Walls layer).
+      run(t, BOX, { kinds: ['railing'] });
+      if (how === 'locked') t.app.store.mutateWithoutHistory((d) => (d.layerLocks = { walls: true }));
+      else hideLayer(t, 'walls');
+      t.editor.invalidate();
+      select(t, wallBetween(t, P(0, 0), P(360, 0))!);
+      t.drag(P(360, 0), P(384, 0));
+      expect(wallBetween(t, P(360, 0), P(360, 240))).toBeDefined();
+      expect(wallBetween(t, P(0, 0), P(384, 0))).toBeDefined();
+    }
   });
 });

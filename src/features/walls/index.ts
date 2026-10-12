@@ -11,14 +11,15 @@
 
 import type * as THREE from 'three';
 import type { App } from '../../core/app';
-import type { Build3DContext, DragSession, Handle, Tool, ToolPointer } from '../../core/registry';
+import type { Prim } from '../../core/drawing';
+import type { Build3DContext, DragSession, Handle, SnapOptions, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
 import { add, closestOnSegment, cross, dist, dot, len, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, wallsWithEndAt, type WallEnd } from './anchors';
 import { chainTool, newWallFields } from './chain';
-import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
+import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, minWallLength, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
 import { curveChain, drawCurveReadout } from './curved';
 import { isRaked, pastedCurveId, rotateCurve, translateCurve } from './data';
 import { clipToStrip, outlinePolygon, wallFrame, wallPieces } from './pieces';
@@ -129,30 +130,80 @@ function setEnds(d: PlanData, ends: WallEnd[], to: Vec2): void {
 }
 
 /**
+ * Snapping for dragged wall ends (core/editor2d reads the extra options):
+ * Allowed Angles before Object Snaps, and ends that join other walls within
+ * `joinDistance` inches even with Object Snaps off.
+ */
+type WallSnapOptions = SnapOptions & { preferAngle?: boolean; joinDistance?: number };
+
+/**
+ * The walls a click can select on the current floor. Chief edits only
+ * objects that are unlocked and displayed, so walls on locked or hidden
+ * layers are never dragged along. Null when the editor has no display list.
+ */
+function selectableWalls(app: App): Set<string> | null {
+  let prims: Prim[] | undefined;
+  try {
+    prims = app.editor.prims;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(prims)) return null;
+  const out = new Set<string>();
+  for (const p of prims) if (p.ref?.type === 'wall' && (p.pick ?? 0) > 0) out.add(p.ref.id);
+  return out;
+}
+
+/**
  * Drag the joint at `from`: the wall ends there when the drag starts move
  * together (passing over or stopping on another corner never picks up that
  * corner's walls); T-joins on drop. Doors and windows in the stretched
- * walls stay where they are.
+ * walls stay where they are. The wall `ownerId` (whose end handle is
+ * dragged), or a lone wall end, turns about its far end at Allowed Angles
+ * (Chief's Extend/Change Angle; Shift 45°/90°, Ctrl unrestricted). Walls on
+ * locked or hidden layers stay put, a connected end dragged less than the
+ * wall's thickness snaps back to its corner (Chief: Editing Walls > Wall
+ * Length), and no wall is ever dragged onto its own far end.
  */
-export function jointDrag(app: App, from: Vec2): DragSession {
+export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const levelId = app.levelId;
   let current = { ...from };
-  const ends = endsAt(app, levelId, from);
-  const anchor = ends.length === 1 ? (() => {
-    const w = app.store.wall(ends[0].id)!;
-    return ends[0].end === 'a' ? { ...w.b } : { ...w.a };
-  })() : null;
+  const editable = selectableWalls(app);
+  const ends = endsAt(app, levelId, from).filter((e) => e.id === ownerId || !editable || editable.has(e.id));
+  const owner = ends.find((e) => e.id === ownerId) ?? (ends.length === 1 ? ends[0] : undefined);
+  const farOf = (e: WallEnd): Vec2 => {
+    const w = app.store.wall(e.id)!;
+    return e.end === 'a' ? { ...w.b } : { ...w.a };
+  };
+  const anchor = owner ? farOf(owner) : null;
+  // Wall ends join other walls within the wall's thickness (Chief: Connecting Walls > Wall Snapping).
+  const thick = ends.map((e) => app.store.wall(e.id)!.thickness);
+  const join = Math.max(1, owner ? app.store.wall(owner.id)!.thickness : Math.max(0, ...thick));
+  // The joint never lands on the far end of a wall it stretches: the wall would vanish with its doors and windows.
+  const fars = ends.map((e, i) => ({ p: farOf(e), min: minWallLength(app, thick[i]) }));
+  const tooShort = (q: Vec2): boolean => fars.some((f) => dist(q, f.p) < f.min);
   const anchors = anchorOpenings(app.store.data, ends.map((e) => e.id));
   return {
-    move(_p: Vec2, e: ToolPointer) {
-      const target = e.snap({ from: anchor, ...drawSnap(e), ignore: [current] }).point;
+    move(p: Vec2, e: ToolPointer) {
+      if (!ends.length) return;
+      let target: Vec2;
+      if (ends.length > 1 && !e.ctrl && dist(p, from) < join) target = { ...from };
+      else {
+        const opts: WallSnapOptions = { from: anchor, ...drawSnap(e), preferAngle: true, joinDistance: join, ignore: [current] };
+        target = e.snap(opts).point;
+        if (tooShort(target)) {
+          const free: WallSnapOptions = { ...opts, joints: false };
+          target = e.snap(free).point;
+        }
+        if (tooShort(target)) return;
+      }
       if (dist(target, current) < 1e-6) return;
       setEnds(app.store.data, ends, target);
       restoreOpenings(app.store.data, anchors);
       current = { ...target };
     },
     end() {
-      splitAtPoint(app.store.data, current, levelId);
+      if (ends.length) splitAtPoint(app.store.data, current, levelId);
     },
   };
 }
@@ -160,7 +211,9 @@ export function jointDrag(app: App, from: Vec2): DragSession {
 function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
   let best: Vec2 | null = null;
   let bestD = tolPx;
+  const editable = selectableWalls(app);
   for (const w of app.store.wallsOn(app.levelId)) {
+    if (editable && !editable.has(w.id)) continue;
     for (const q of [w.a, w.b]) {
       const s = app.editor.planToScreen(q);
       const d = Math.hypot(s.x - screen.x, s.y - screen.y);
@@ -413,7 +466,7 @@ registerEntityType({
       p: { ...p },
       kind: 'corner' as const,
       cursor: 'crosshair',
-      drag: (a: App) => jointDrag(a, { ...p }),
+      drag: (a: App) => jointDrag(a, { ...p }, id),
     }));
     if (w.curve) return ends;
     // Chief's Rotate handle, beside the wall's middle (opposite its length dimension).
@@ -463,14 +516,19 @@ registerEntityType({
   },
 });
 
-// Dragging an unselected wall corner reshapes the walls that meet there.
+// Pressing on a wall near one of its corners and dragging reshapes the walls
+// that meet there; the wall pressed turns about its far end. A press on
+// empty space or a room near a corner is a marquee (Chief).
 registerFeature({
   id: 'walls',
   init(app) {
     app.editor.pressHooks.push((a, e, hit) => {
-      if (hit && hit.type !== 'wall' && hit.type !== 'room') return null;
+      if (hit?.type !== 'wall') return null;
       const j = jointNear(a, e.screen);
-      return j ? () => jointDrag(a, j) : null;
+      if (!j) return null;
+      const w = a.store.wall(hit.id);
+      const owner = w && (samePoint(w.a, j) || samePoint(w.b, j)) ? w.id : undefined;
+      return () => jointDrag(a, j, owner);
     });
   },
 });
