@@ -323,7 +323,7 @@ export class TechniqueController {
   /** Called when the view's settings change: update colours, rebuild what depends on the settings. */
   settingsChanged(): void {
     const r = this.settings();
-    const struct = JSON.stringify([r.opaqueGlass, this.sketchOn(r), r.hdExtend, r.hdAmplitude, r.hdFrequency]);
+    const struct = JSON.stringify([r.opaqueGlass, r.clayUseMaterial, this.sketchOn(r), r.hdExtend, r.hdAmplitude, r.hdFrequency]);
     if (struct !== this.structSig) {
       this.structSig = struct;
       this.reapply();
@@ -385,6 +385,9 @@ export class TechniqueController {
           return this.mat(k('clay-glass'), () => new THREE.MeshStandardMaterial({ color: '#e6eef3', roughness: 0.05, transparent: true, opacity: 0.3, depthWrite: false, side }));
         if (isEmissive(orig))
           return this.mat(k('clay-light'), () => new THREE.MeshStandardMaterial({ color: '#ffffff', emissive: '#fff4dc', emissiveIntensity: 1.2, side }));
+        // Use Material Color: each material's own color, matte and without its textures.
+        if (r.clayUseMaterial)
+          return this.mat(`clay-mat:${orig.uuid}:${side}`, () => new THREE.MeshStandardMaterial({ color: materialColor(orig), roughness: 0.9, metalness: 0, side }));
         return this.mat(k('clay'), () => new THREE.MeshStandardMaterial({ color: r.clayColor, roughness: 0.9, metalness: 0, side }));
       case 'glass': {
         if (SHELL_LAYERS.has(layer) || glass)
@@ -446,7 +449,7 @@ export class TechniqueController {
     const r = this.settings();
     const t = this.traits();
     this.appliedSig = '';
-    this.structSig = JSON.stringify([r.opaqueGlass, this.sketchOn(r), r.hdExtend, r.hdAmplitude, r.hdFrequency]);
+    this.structSig = JSON.stringify([r.opaqueGlass, r.clayUseMaterial, this.sketchOn(r), r.hdExtend, r.hdAmplitude, r.hdFrequency]);
     // Background / sky.
     this.sun.forceBackground = t.background;
     this.sun.skyAllowed = !t.background;

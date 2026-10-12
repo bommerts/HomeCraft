@@ -619,7 +619,7 @@ const PANEL_KEYS: Record<TechniqueId, (keyof RenderSettings)[]> = {
   standard: ['opaqueGlass', 'interiorAmbient', 'daytimeAmbient', 'nighttimeAmbient', 'handDrawnOnTop', 'exposure', 'toneMapping', 'ao', 'aoIntensity', 'bloom', 'bloomStrength'],
   lines: ['opaqueGlass', 'shadowIntensity', 'shadingContrast', 'lineWidth'],
   pbr: ['autoExposure', 'exposure', 'toneMapping', 'ptBounces', 'ptTransBounces', 'ptMaxSamples', 'ptDenoise', 'ptEnvironment', 'ptNightEnvironment', 'ptOnlyBackdrop', 'hue', 'saturation', 'brightness'],
-  clay: ['clayColor', 'opaqueGlass', 'aoIntensity', 'exposure', 'toneMapping', 'handDrawnOnTop'],
+  clay: ['clayColor', 'clayUseMaterial', 'opaqueGlass', 'aoIntensity', 'exposure', 'toneMapping', 'handDrawnOnTop'],
   glass: ['glassColor', 'glassOpacity', 'lineWidth'],
   technical: ['opaqueGlass', 'warmColor', 'coolColor', 'warmBlend', 'coolBlend', 'shadowIntensity', 'lineWidth'],
   watercolor: ['opaqueGlass', 'watercolorBleed', 'watercolorGrain', 'watercolorEdges', 'handDrawnOnTop'],
@@ -730,7 +730,17 @@ function techniqueGroups(rc: RenderingController, id: TechniqueId, after: () => 
         {
           title: 'Color',
           fields: [
-            { kind: 'color', label: 'Clay Color', value: r.clayColor, set: (v) => set({ clayColor: v }) },
+            {
+              kind: 'select',
+              label: 'Surface Color',
+              value: r.clayUseMaterial ? 'material' : 'custom',
+              options: [
+                { value: 'material', label: 'Use Material Color' },
+                { value: 'custom', label: 'Use Custom Color' },
+              ],
+              set: (v) => set({ clayUseMaterial: v === 'material' }),
+            },
+            { kind: 'color', label: 'Custom Color', value: r.clayColor, set: (v) => set({ clayColor: v, clayUseMaterial: false }) },
             { kind: 'number', label: 'Occlusion Amount', value: pct(r.aoIntensity), min: 0, max: 200, step: 10, unit: '%', set: (v) => set({ aoIntensity: v / 100 }) },
           ],
         },

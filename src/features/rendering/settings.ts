@@ -81,6 +81,8 @@ export interface RenderSettings {
   glassColor: string;
   glassOpacity: number;
   clayColor: string;
+  /** Clay: Use Material Color (each material's own color, no textures) instead of one Custom Color. */
+  clayUseMaterial: boolean;
 
   // ------------------------------------------------ Technical Illustration
   warmColor: string;
@@ -198,6 +200,7 @@ export const DEFAULT_RENDER: RenderSettings = {
   glassColor: '#7fa6cf',
   glassOpacity: 0.22,
   clayColor: '#ebe8e2',
+  clayUseMaterial: false,
   warmColor: '#ffd98a',
   coolColor: '#7896d2',
   warmBlend: 0.3,
