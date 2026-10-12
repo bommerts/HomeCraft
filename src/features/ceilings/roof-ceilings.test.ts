@@ -11,7 +11,7 @@ import '../rooms/index';
 import '../roofs/normalize';
 import './index';
 import { buildCeilings } from './build';
-import { applyCeilingType } from './props';
+import { applyCeilingType, editRoomTag } from './props';
 import { resolveCeiling } from './resolve';
 import { fakeApp, fakeCtx } from './test-kit';
 import { ceilingWallProfile } from './walls';
@@ -110,6 +110,23 @@ describe('sloped ceilings under an automatic hip roof', () => {
     expect(r.hasRoof).toBe(false);
     expect(r.followsRoof).toBeFalsy();
     expect(r.peak).toBeCloseTo(r.ownPeak);
+  });
+
+  it('Roof Over This Room unchecked keeps the automatic roof off the room', () => {
+    const d = lHouse();
+    const P = (x: number, y: number) => ({ x, y });
+    // Split off the east wing (x > 288) with an interior wall.
+    addWall(d, 'L1', P(288, 0), P(288, 240), 4.5, 96);
+    const app = fakeApp(d);
+    const east = app.store.roomAt('L1', P(400, 120))!;
+    const covered = (p: { x: number; y: number }): boolean => roofUnderside(app, p) < Infinity;
+    expect(covered(P(400, 120))).toBe(true);
+    editRoomTag(app, east.id, (t) => (t.roofOver = false));
+    expect(covered(P(400, 120))).toBe(false);
+    expect(covered(P(140, 300))).toBe(true);
+    // Back on: the roof returns.
+    editRoomTag(app, app.store.roomAt('L1', P(400, 120))!.id, (t) => delete t.roofOver);
+    expect(covered(P(400, 120))).toBe(true);
   });
 
   it('a vault under a floor above stops at the floor structure', () => {

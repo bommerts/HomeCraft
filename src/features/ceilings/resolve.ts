@@ -27,7 +27,7 @@ import {
   type RoomFrame,
   type TrayLayout,
 } from './geom';
-import { fullSpec, type CeilingType, type FullCeilingSpec } from './spec';
+import { CEILING_FINISH, fullSpec, type CeilingType, type FullCeilingSpec } from './spec';
 
 export interface ResolvedCeiling {
   room: Room;
@@ -233,14 +233,17 @@ export function raisesWalls(r: ResolvedCeiling): boolean {
 }
 
 /**
- * Ceiling height above the floor at a plan point on a level: the ceiling of
- * the room there (sloped ceilings at that point), else the level's height.
+ * Ceiling height above the level's floor at a plan point, where objects meet
+ * it (columns, beams, soffits): the ceiling of the room there (sloped ceilings
+ * at that point), else the level's height. Objects tuck into a default 1/2"
+ * finish; a thicker finish (a lowered ceiling) brings the ceiling down.
  */
 export function ceilingHeightAt(app: App, levelId: string, p: Vec2, fresh = false): number {
   const room = app.store.roomAt(levelId, p);
   const levelHeight = app.store.level(levelId)?.height ?? app.store.data.settings.ceilingHeight;
   if (!room) return levelHeight;
   const r = resolveCeiling(app, room, fresh);
-  if (!r.field) return r.base;
-  return r.field.at(p);
+  const lowered = Math.max(0, r.spec.finish - CEILING_FINISH);
+  if (!r.field) return r.base - lowered;
+  return r.field.at(p) - lowered;
 }

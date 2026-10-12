@@ -14,12 +14,17 @@
 // - The plan shows tray/coffer outlines, vault arrows, ridge lines and a
 //   ceiling note under the room label (layer 'ceiling-lines').
 // - The estimator lists ceiling drywall by type, tray crown and coffer beams.
+// - Room Specification > Structure (props.ts): absolute and relative heights,
+//   Roof / Flat Ceiling Over This Room, finishes, a section diagram, and the
+//   room's floor height (room-floor.ts: sunken and step-up rooms).
 
 import { registerBuilder3D, registerFeature, registerMigration, registerNormalizer } from '../../core/registry';
 import { wallHooks } from '../walls/index';
 import { buildCeilings } from './build';
+import { installRoomFloors } from './room-floor';
 import { sanitizePlanCeilings } from './spec';
 import { topProfileHook } from './walls';
+import './ceilings.css';
 import './draw';
 import './props';
 import './estimate';
@@ -38,5 +43,7 @@ registerFeature({
   init() {
     // Replace the core flat-ceiling builder (same id) after every module has loaded.
     registerBuilder3D({ id: 'ceilings', order: 30, build: buildCeilings });
+    // Sunken and step-up rooms: the floors and the objects in them follow the room's floor height.
+    installRoomFloors();
   },
 });

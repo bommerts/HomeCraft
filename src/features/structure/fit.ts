@@ -8,6 +8,7 @@ import type { PlacedObject, PlanData } from '../../core/model';
 import { catalog, type Field } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { ceilingHeightAt } from '../ceilings/resolve';
+import { floorOffsetAt } from '../ceilings/room-floor';
 
 export type FitKind = 'column' | 'soffit';
 
@@ -32,9 +33,10 @@ function ceilingOver(app: App | null, d: PlanData, o: PlacedObject, fresh: boole
 
 const r2 = (x: number): number => Math.round(x * 100) / 100;
 
-/** Fit an object (inside a commit): columns floor to ceiling, soffits up against the ceiling. */
+/** Fit an object (inside a commit): columns floor to ceiling, soffits up against the ceiling (in a sunken or step-up room, from its own floor). */
 export function fitObject(app: App | null, d: PlanData, o: PlacedObject, kind: FitKind, fresh = false): void {
-  const ceiling = ceilingOver(app, d, o, fresh);
+  const floor = app && app.store.data === d ? floorOffsetAt(app.store, o.levelId, { x: o.x, y: o.y }) : 0;
+  const ceiling = ceilingOver(app, d, o, fresh) - floor;
   if (kind === 'column') {
     o.elevation = 0;
     o.height = r2(Math.max(12, ceiling));
@@ -66,7 +68,7 @@ export function autoFitNormalizer(d: PlanData): void {
 /** Item property fields: the ceiling height there and a refit button. */
 export function fitFields(kind: FitKind): (app: App, o: PlacedObject) => Field[] {
   return (app, o) => {
-    const ceiling = ceilingHeightAt(app, o.levelId, { x: o.x, y: o.y });
+    const ceiling = ceilingHeightAt(app, o.levelId, { x: o.x, y: o.y }) - floorOffsetAt(app.store, o.levelId, { x: o.x, y: o.y });
     return [
       { kind: 'info', label: 'Ceiling here', value: formatLength(ceiling) },
       {

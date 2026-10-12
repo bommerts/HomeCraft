@@ -68,7 +68,7 @@ function autoSignature(d: PlanData): string {
   return JSON.stringify([
     d.levels.map((l) => [l.id, l.kind, r2(l.elevation), r2(l.height)]),
     d.walls.map((w) => [w.id, w.levelId, r2(w.a.x), r2(w.a.y), r2(w.b.x), r2(w.b.y), w.thickness, w.height, w.kind ?? '', w.roof ?? 0]),
-    d.roomTags.filter((t) => t.type && exteriorTypes.has(t.type)).map((t) => [t.levelId, r2(t.at.x), r2(t.at.y)]),
+    d.roomTags.filter((t) => (t.type && exteriorTypes.has(t.type)) || t.roofOver !== undefined).map((t) => [t.levelId, r2(t.at.x), r2(t.at.y), t.roofOver ?? null]),
     roofSettings(d.settings),
     (d.roofPlanes ?? []).filter((p) => !p.auto && !p.dormerId).map((p) => [p.id, p.levelId, p.pitch, r2(p.baseHeight), p.outline.length]),
   ]);
