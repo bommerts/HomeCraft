@@ -1,7 +1,9 @@
 // Plan symbols. On its own floor a stair shows its outline and tread lines,
 // railings with newel posts, a walkline with an arrow and "UP", and a break
-// line about 4' above the floor; everything past the break is dashed. On the
-// floor above, the part past the break shows solid with "DN". Ramps show an
+// line about 4' above the floor (or at its Distance from Start); past the
+// break is dashed (Current Floor Display: Normal / Outline / Nothing). On the
+// floor above, the part past the break shows solid with "DN" (and the part
+// before it per Floor Above Display, default Nothing). Ramps show an
 // arrow; landings a plain platform. Railing walls (and stairwell guards) are
 // a thin double line with a dashed centre line and newel squares.
 
@@ -11,7 +13,7 @@ import type { App } from '../../core/app';
 import { footprint, toPlan, type Piece } from './layout';
 import type { StairInfo } from './heights';
 import { openLandingEdges, railInsetOf } from './build3d';
-import { WALKLINE } from './model';
+import { WALKLINE, type BreakDisplay } from './model';
 import { stairRails } from './railsides';
 
 const RAIL_INSET = 1.75;
@@ -32,7 +34,8 @@ interface Pen {
   text: string;
 }
 
-function pens(mode: SymbolMode, after: boolean): Pen {
+/** Pens for a part of a stair: preview, dashed (Outline: past the break on its own floor) or normal. */
+function pens(mode: SymbolMode, dashed: boolean): Pen {
   if (mode === 'preview') {
     return {
       outline: { color: PREVIEW, width: 1.25 },
@@ -43,7 +46,7 @@ function pens(mode: SymbolMode, after: boolean): Pen {
       text: PREVIEW,
     };
   }
-  if (after && mode === 'below') {
+  if (dashed) {
     return {
       outline: { color: DASHED, width: 1, dash: [6, 4] },
       tread: { color: DASHED, width: 0.6, dash: [4, 3] },
@@ -107,11 +110,19 @@ export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairI
       { a: m, b, after: fb > 0 },
     ];
   };
-  const show = (after: boolean): boolean => mode !== 'above' || after || !brk;
+  // Chief's Current Floor Display (past the break, on the stair's floor) and
+  // Floor Above Display (before the break, seen from the floor above).
+  const look = (after: boolean): BreakDisplay => {
+    if (!brk || mode === 'preview') return 'normal';
+    if (mode === 'below') return after ? s.breakAfter ?? 'outline' : 'normal';
+    return after ? 'normal' : s.breakBefore ?? 'nothing';
+  };
+  const show = (after: boolean): boolean => look(after) !== 'nothing';
+  const penOf = (after: boolean): Pen => pens(mode, mode !== 'preview' && look(after) === 'outline');
   const line = (a: Vec2, b: Vec2, pi: number, which: 'outline' | 'tread' | 'walk' | 'rail'): void => {
     for (const part of split(a, b, pi)) {
       if (!show(part.after) || dist(part.a, part.b) < 0.01) continue;
-      d.line(P(part.a), P(part.b), pens(mode, part.after)[which]);
+      d.line(P(part.a), P(part.b), penOf(part.after)[which]);
     }
   };
 
@@ -124,7 +135,7 @@ export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairI
         const part = clipHalf(poly, brk.a, brk.normal, keep);
         const after = keep === 1;
         if (part.length >= 3 && show(after)) {
-          const fill = pens(mode, after).fill;
+          const fill = penOf(after).fill;
           if (fill) d.polygon(part.map(P), { fill });
         }
       }
@@ -132,7 +143,7 @@ export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairI
     }
     const after = !!brk && pi > brk.piece - (brk.normal ? 0 : 1);
     if (!show(after)) return;
-    const fill = pens(mode, after).fill;
+    const fill = penOf(after).fill;
     if (fill) d.polygon(poly.map(P), { fill });
   });
 
@@ -155,7 +166,7 @@ export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairI
 
   // Spiral centre column.
   if (L.arc && s.type === 'spiral') {
-    const pen = pens(mode, false);
+    const pen = penOf(false);
     d.circle(P({ x: 0, y: 0 }), L.arc.r0, { stroke: pen.outline, fill: pen.fill ?? undefined });
   }
 
@@ -178,7 +189,7 @@ export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairI
       const pi = touching[0]?.piece ?? 0;
       const after = split(c, c, pi)[0].after;
       if (!show(after)) continue;
-      const pen = pens(mode, after);
+      const pen = penOf(after);
       const u = touching[0] ? norm(sub(touching[0].b, touching[0].a)) : { x: 1, y: 0 };
       const n = perp(u);
       const h = hw;
@@ -192,7 +203,7 @@ export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairI
     for (const e of openLandingEdges(app.store.data, info)) {
       if (!s.railLeft && s.railEdges?.[`edge:${e.edge}`] !== 'on') continue;
       const off = scale(e.inward, RAIL_INSET + (s.railOffset ?? 0));
-      d.line(add(e.a, off), add(e.b, off), pens(mode, false).rail);
+      d.line(add(e.a, off), add(e.b, off), penOf(false).rail);
     }
   }
 
@@ -246,10 +257,15 @@ export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairI
   }
   for (const sgm of flat) line(sgm.a, sgm.b, sgm.piece, 'walk');
   const first = flat[0];
-  const last = flat[flat.length - 1];
-  const endAfter = split(last.b, last.b, last.piece)[0].after;
+  // The arrow ends the visible walkline (at the break when nothing shows past it).
+  let end: { p: Vec2; dir: Vec2; after: boolean } | null = null;
+  for (const sgm of flat) {
+    for (const part of split(sgm.a, sgm.b, sgm.piece)) {
+      if (show(part.after) && dist(part.a, part.b) > 0.01) end = { p: part.b, dir: norm(sub(sgm.b, sgm.a)), after: part.after };
+    }
+  }
   d.circle(P(first.a), 1.25, { fill: pen.walk.color });
-  arrowHead(d, P(last.b), dirPlan(f, norm(sub(last.b, last.a))), arrowSize, pens(mode, endAfter).walk.color);
+  if (end) arrowHead(d, P(end.p), dirPlan(f, end.dir), arrowSize, penOf(end.after).walk.color);
   const fwd = norm(sub(first.b, first.a));
   label(d, P(add(first.a, scale(fwd, Math.min(dist(first.a, first.b) * 0.5, Math.max(7, (s.type === 'ramp' ? 24 : L.t) * 0.7))))), 'UP', pen.text);
   if (s.type === 'ramp' && L.rise > 0) {

@@ -14,7 +14,7 @@ import { autoStairwellProblem, runAutoStairwell } from './autostairwell';
 import { LANDING_EDGE_LABELS, landingRailed, openLandingEdges } from './build3d';
 import { convertStair, reverseStair } from './entity';
 import { findStair, riseRunIssues, stairInfo, type StairInfo } from './heights';
-import { pathLength, toPlan, treadsOf, type FlightPiece } from './layout';
+import { breakDistance, pathLength, toPlan, treadsOf, type FlightPiece } from './layout';
 import { SLOT_LABELS, stairSlots, type StairSlot } from './materials';
 import {
   BALUSTER_WIDTH,
@@ -35,6 +35,7 @@ import {
   minRisers,
   splitOf,
   stairDefaults,
+  type BreakDisplay,
   type RailEdgeMode,
   type RailStyle,
   type Stair,
@@ -681,6 +682,37 @@ export function stairSections(app: App, s: Stair): PropSection[] {
       },
       { kind: 'checkbox', label: 'Has Breakline', value: s.breakline !== false, set: (on) => commit((x) => (on ? delete x.breakline : (x.breakline = false))) },
     ];
+    if (s.breakline !== false && s.type !== 'ramp' && s.type !== 'spiral') {
+      const looks = [
+        { value: 'normal', label: 'Normal' },
+        { value: 'outline', label: 'Outline' },
+        { value: 'nothing', label: 'Nothing' },
+      ];
+      fields.push(
+        {
+          kind: 'length',
+          label: 'Distance from Start',
+          value: s.breakAt ?? breakDistance(L) ?? pathLength(L),
+          min: 0,
+          max: pathLength(L),
+          set: (v) => commit((x) => (x.breakAt = v)),
+        },
+        {
+          kind: 'select',
+          label: 'Current Floor Display (after break)',
+          value: s.breakAfter ?? 'outline',
+          options: looks,
+          set: (v) => commit((x) => (v === 'outline' ? delete x.breakAfter : (x.breakAfter = v as BreakDisplay))),
+        },
+        {
+          kind: 'select',
+          label: 'Floor Above Display (before break)',
+          value: s.breakBefore ?? 'nothing',
+          options: looks,
+          set: (v) => commit((x) => (v === 'nothing' ? delete x.breakBefore : (x.breakBefore = v as BreakDisplay))),
+        },
+      );
+    }
     if (s.type !== 'ramp') {
       fields.push({
         kind: 'checkbox',

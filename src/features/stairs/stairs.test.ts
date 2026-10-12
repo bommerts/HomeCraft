@@ -15,7 +15,8 @@ import './index';
 import { autoStairwellProblem, makeStairwell } from './autostairwell';
 import { buildStair } from './build3d';
 import { fitRun, resolveHeights, stairInfo } from './heights';
-import { layoutStair, toLocal, toPlan, walkHeightAt } from './layout';
+import { breakDistance, layoutStair, pathLength, toLocal, toPlan, walkHeightAt } from './layout';
+import { editToolApplies, editTools } from '../../core/edit-tools';
 import { bestFitRisers, makeStair, riserCount, sanitizeStair, stairDefaults, type Stair, type StairType } from './model';
 import { railingGaps, stairDoors } from './railgaps';
 import { stairRails, wallCover } from './railsides';
@@ -133,6 +134,45 @@ describe('riser and tread arithmetic', () => {
     const c0 = landings[0].poly.reduce((m, p) => ({ x: m.x + p.x / 4, y: m.y + p.y / 4 }), { x: 0, y: 0 });
     const c1 = landings[1].poly.reduce((m, p) => ({ x: m.x + p.x / 4, y: m.y + p.y / 4 }), { x: 0, y: 0 });
     expect(walkHeightAt(L, c1, inside)! - walkHeightAt(L, c0, inside)!).toBeCloseTo(L.rH, 6);
+  });
+});
+
+describe('breaklines', () => {
+  it('puts the break where the treads pass 4\' unless a Distance from Start is set', () => {
+    const d = twoStorey();
+    const s = stair(d, 'straight');
+    // 16 risers at 6 3/4": the 8th tread (index 7) is the first at or above 48"; its middle is 7.5 treads up.
+    expect(breakDistance(stairInfo(d, s).L)).toBeCloseTo(7.5 * 10.5, 6);
+    s.breakAt = 60;
+    const L = stairInfo(d, s).L;
+    expect(L.brk?.piece).toBe(0);
+    expect(breakDistance(L)).toBeCloseTo(60, 6);
+    // Past the top: no break.
+    s.breakAt = 400;
+    expect(stairInfo(d, s).L.brk).toBeNull();
+    // On a U stair the distance runs along the centre line, past the landing into the second flight.
+    const u = stair(d, 'u', 0, 0, 0, 'u');
+    const Lu = layoutStair({ ...u, breakAt: pathLength(stairInfo(d, u).L) - 20 }, 108);
+    const second = Lu.pieces.length - 1;
+    expect(Lu.brk?.piece).toBe(second);
+  });
+
+  it('Add Breakline / Remove Breakline edit buttons toggle Has Breakline', () => {
+    const d = twoStorey();
+    withStair(d, stair(d, 'straight'));
+    const store = new PlanStore();
+    store.load(d);
+    const app = { store } as unknown as App;
+    const refs = [{ type: 'stair', id: 's1' }];
+    const add = editTools.get('stairs.addBreakline')!;
+    const remove = editTools.get('stairs.removeBreakline')!;
+    expect(editToolApplies(app, add, refs, 'plan')).toBe(false);
+    expect(editToolApplies(app, remove, refs, 'plan')).toBe(true);
+    remove.run!(app, refs);
+    expect(store.data.stairs![0].breakline).toBe(false);
+    expect(editToolApplies(app, add, refs, 'plan')).toBe(true);
+    add.run!(app, refs);
+    expect(store.data.stairs![0].breakline).toBeUndefined();
   });
 });
 

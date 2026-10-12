@@ -970,7 +970,7 @@ These appear between rows 11 and 12 above.
 | | Make Parallel/Perpendicular · Intersect/Join Two Lines · Place Roof Plane Intersection Point · Make Coplanar · Straighten Curved Edge · Delete Gable Over Opening | MISSING (skip) |
 | **Dormer / skylight** | Explode Auto Dormer · Edit Skylight Shape | MISSING (skip) |
 | **Stairs** (`stair`) | **Auto Stairwell** | → `stairs.autoStairwell` (Open Below "Stairwell" room enclosed by railings) |
-| | Add Breakline · Remove Breakline | MISSING (cheap: plan display flag) |
+| | Add Breakline · Remove Breakline | → `stairs.addBreakline`, `stairs.removeBreakline` (Has Breakline) |
 | | Flare/Curve Stairs · Starter Tread · Add Break · Complete Break · Disconnect Selected Subsection | MISSING (skip) |
 | **Library symbol** (fixture, furniture, appliance; `object`) | **Replace From Library** (scoping: this object / all identical) [M p.1019] | MISSING (cheap: swap the catalog item id) |
 | | Open Symbol · Edit Cutout Polyline | MISSING (skip) |

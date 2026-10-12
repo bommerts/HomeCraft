@@ -11,6 +11,8 @@ export type StringerStyle = 'closed' | 'open' | 'center';
 export type Turn = 'left' | 'right';
 /** A railing section's setting: 'on' always has a railing, 'off' never; absent = automatic. */
 export type RailEdgeMode = 'on' | 'off';
+/** Plan display of one side of a stair's breakline (Chief: Normal, Outline, Nothing). */
+export type BreakDisplay = 'normal' | 'outline' | 'nothing';
 /** How tread depth follows length changes (Chief's Advanced Options); absent = Automatic Treads. */
 export type TreadLock = 'depth' | 'count';
 
@@ -85,6 +87,12 @@ export interface Stair {
   autoStairwell?: boolean;
   /** Draw a break line about 4' above the floor. Default true. */
   breakline?: boolean;
+  /** Breakline Distance from Start, along the centre line; absent = where the treads pass 4'. */
+  breakAt?: number;
+  /** Current Floor Display after the breakline; absent = 'outline' (dashed, see-through). */
+  breakAfter?: BreakDisplay;
+  /** Floor Above Display before the breakline; absent = 'nothing'. */
+  breakBefore?: BreakDisplay;
   /** Drawn going down (DN) from this floor: the top meets the floor, the bottom the terrain or the floor below. */
   down?: boolean;
   /** Manual heights (Automatic Heights off): absolute height of the bottom; the top is bottom + rise. */
@@ -358,6 +366,9 @@ export function sanitizeStair(raw: unknown, levelIds: Set<string>, fallbackLevel
   if (out.stringers && out.stringers !== 'closed' && out.stringers !== 'open' && out.stringers !== 'center') delete out.stringers;
   if (out.treadLock !== undefined && out.treadLock !== 'depth' && out.treadLock !== 'count') delete out.treadLock;
   if (out.displayAbove !== undefined && typeof out.displayAbove !== 'boolean' && out.displayAbove !== 'always') delete out.displayAbove;
+  for (const k of ['breakAfter', 'breakBefore'] as const) {
+    if (out[k] !== undefined && out[k] !== 'normal' && out[k] !== 'outline' && out[k] !== 'nothing') delete out[k];
+  }
   if (out.railEdges !== undefined) {
     const edges: Record<string, RailEdgeMode> = {};
     if (out.railEdges && typeof out.railEdges === 'object') {
@@ -392,6 +403,7 @@ const NUMERIC_KEYS = [
   'walkline',
   'stringerAbove',
   'stringerBelow',
+  'breakAt',
 ] as const;
 
 /** Clamp a stair's values to buildable ranges (in place). */
@@ -422,4 +434,5 @@ export function clampStair(s: Stair): void {
   if (s.walkline !== undefined) s.walkline = Math.min(s.width, Math.max(1, s.walkline));
   if (s.stringerAbove !== undefined) s.stringerAbove = Math.min(12, Math.max(0, s.stringerAbove));
   if (s.stringerBelow !== undefined) s.stringerBelow = Math.min(24, Math.max(1, s.stringerBelow));
+  if (s.breakAt !== undefined) s.breakAt = Math.min(1200, Math.max(0, s.breakAt));
 }

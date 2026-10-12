@@ -8,6 +8,7 @@
 
 import type { App } from '../../core/app';
 import { registerEditTool } from '../../core/edit-tools';
+import * as Ic from '../../core/ui/icons/parts';
 import { cross, dist, dot, norm, polygonArea, pointInPolygon, scale, sub, add, type Vec2 } from '../../core/geometry';
 import { addWallPieces, newId, type PlanData } from '../../core/model';
 import { findStair, stairInfo, stairsOn } from './heights';
@@ -141,9 +142,17 @@ export function runAutoStairwell(app: App, stairId: string): void {
   app.ui.toast(tagId ? 'Stairwell room created on the floor above (Open Below, enclosed by railings).' : 'No stairwell was needed.', tagId ? 'success' : 'info');
 }
 
+// Edit Toolbar icons in the central (Chief-coloured) style: a wooden stair in plan.
+const { C } = Ic;
+const stairPlan = (): string => Ic.r(6, 2, 8, 16, C.wood, C.line, 0.9) + Ic.p('M6 5.2h8M6 8.4h8M6 11.6h8M6 14.8h8', 'none', C.woodD, 0.7);
+const breakZig = (stroke: string, dash = ''): string =>
+  `<path d="M3 12.5l5-2.6 1.2 2.4 2.4-3.6 5.4-2.7" fill="none" stroke="${stroke}" stroke-width="1.3"${dash ? ` stroke-dasharray="${dash}"` : ''}/>`;
+
 registerEditTool({
   id: 'stairs.autoStairwell',
   label: 'Auto Stairwell',
+  // A stair seen from above inside a railed opening.
+  icon: Ic.svg(Ic.r(1.5, 1.5, 17, 17, C.greyL, C.line, 0.8) + stairPlan() + Ic.l(4.6, 2, 4.6, 18, C.blue, 1.2, '1.8 1.1') + Ic.l(15.4, 2, 15.4, 18, C.blue, 1.2, '1.8 1.1')),
   order: 220,
   types: ['stair'],
   multi: false,
@@ -153,6 +162,44 @@ registerEditTool({
     return !!s && !autoStairwellProblem(app.store.data, s);
   },
   run: (app, refs) => runAutoStairwell(app, refs[0].id),
+});
+
+// Add Breakline / Remove Breakline [M p.782]: the plan break line on the
+// selected stairs (the Has Breakline box in Plan Display).
+const breakable = (app: App, refs: { id: string }[]): Stair[] =>
+  refs.map((r) => findStair(app.store.data, r.id)).filter((s): s is Stair => !!s && s.type !== 'landing' && s.type !== 'ramp');
+
+function setBreakline(app: App, refs: { id: string }[], on: boolean): void {
+  const ids = new Set(breakable(app, refs).map((s) => s.id));
+  app.store.commit((d) => {
+    for (const s of d.stairs ?? []) {
+      if (!ids.has(s.id)) continue;
+      if (on) delete s.breakline;
+      else s.breakline = false;
+    }
+  });
+}
+
+registerEditTool({
+  id: 'stairs.addBreakline',
+  label: 'Add Breakline',
+  icon: Ic.svg(stairPlan() + breakZig(C.line) + Ic.plus(15.5, 15.5)),
+  order: 221,
+  types: ['stair'],
+  description: 'Show a break line across the selected stairs in plan.',
+  appliesTo: (app, refs) => breakable(app, refs).length === refs.length && refs.some((r) => findStair(app.store.data, r.id)?.breakline === false),
+  run: (app, refs) => setBreakline(app, refs, true),
+});
+
+registerEditTool({
+  id: 'stairs.removeBreakline',
+  label: 'Remove Breakline',
+  icon: Ic.svg(stairPlan() + breakZig(C.soft, '1.6 1.1') + Ic.cross(15.5, 15.5)),
+  order: 222,
+  types: ['stair'],
+  description: 'Draw the selected stairs in plan without a break line.',
+  appliesTo: (app, refs) => breakable(app, refs).length === refs.length && refs.some((r) => findStair(app.store.data, r.id)?.breakline !== false),
+  run: (app, refs) => setBreakline(app, refs, false),
 });
 
 function interior(poly: Vec2[]): Vec2 {

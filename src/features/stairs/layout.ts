@@ -357,9 +357,21 @@ function finishSides(L: StairLayout, opts: { toFloorAtJumps?: boolean } = {}): v
   L.right.posts = sidePosts(L.right.segs, L.rH, opts);
 }
 
-/** Find the break line: across the tread whose top first reaches 4' above the base. */
-function computeBreak(L: StairLayout): void {
+/**
+ * Find the break line: across the tread whose top first reaches 4' above
+ * the base, or `at` (Chief's Distance from Start) along the centre line.
+ */
+function computeBreak(L: StairLayout, at?: number): void {
   if (L.type === 'ramp' || L.type === 'landing' || L.rH <= 0) return;
+  if (at !== undefined) {
+    const hit = pathPointAt(L, at);
+    if (!hit) return;
+    const p = L.pieces[hit.piece];
+    if (!p) return;
+    if (p.kind === 'poly') L.brk = { piece: hit.piece, a: p.front[0], b: p.front[1], normal: null };
+    else L.brk = flightBreak(p, hit.piece, dot(sub(hit.p, p.a), p.dir));
+    return;
+  }
   const lastJ = L.treads.length ? Math.max(...L.treads.map((t) => t.j)) : -1;
   const jb = Math.max(0, Math.ceil(BREAK_HEIGHT / L.rH - 1e-9) - 1);
   if (jb >= lastJ) return;
@@ -370,10 +382,14 @@ function computeBreak(L: StairLayout): void {
     L.brk = { piece: pieceIndex, a: p.front[0], b: p.front[1], normal: null };
     return;
   }
+  L.brk = flightBreak(p, pieceIndex, (jb - p.j0 + 0.5) * p.t);
+}
+
+/** The slanted (30°) break line across a flight, centred `uc` up the flight. */
+function flightBreak(p: FlightPiece, pieceIndex: number, uc: number): BreakLine {
   const w = p.width;
   let sl = ((w + 4) / 2) * TAN30;
   if (p.len < 2 * sl + 1) sl = 0;
-  let uc = (jb - p.j0 + 0.5) * p.t;
   uc = Math.max(sl, Math.min(p.len - sl, uc));
   const a = add(add(p.a, scale(p.dir, uc - sl)), scale(p.across, -2));
   const b = add(add(p.a, scale(p.dir, uc + sl)), scale(p.across, w + 2));
@@ -381,7 +397,39 @@ function computeBreak(L: StairLayout): void {
   const ln = Math.hypot(n.x, n.y) || 1;
   n = scale(n, 1 / ln);
   if (dot(n, p.dir) < 0) n = scale(n, -1);
-  L.brk = { piece: pieceIndex, a, b, normal: n };
+  return { piece: pieceIndex, a, b, normal: n };
+}
+
+/** The point `at` along the centre line (from the front of the stair) and its piece; null past the top. */
+function pathPointAt(L: StairLayout, at: number): { p: Vec2; piece: number } | null {
+  let left = Math.max(0, at);
+  for (const part of L.path) {
+    for (let i = 1; i < part.pts.length; i++) {
+      const a = part.pts[i - 1];
+      const b = part.pts[i];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (left <= len) return { p: len > 1e-9 ? add(a, scale(sub(b, a), left / len)) : a, piece: part.piece };
+      left -= len;
+    }
+  }
+  return null;
+}
+
+/** Distance along the centre line from the front of the stair to its break line (Distance from Start), or null. */
+export function breakDistance(L: StairLayout): number | null {
+  const brk = L.brk;
+  if (!brk) return null;
+  const m = scale(add(brk.a, brk.b), 0.5);
+  let s = 0;
+  for (const part of L.path) {
+    if (part.piece === brk.piece) {
+      const p = L.pieces[brk.piece];
+      if (p.kind === 'flight') return s + Math.max(0, dot(sub(m, part.pts[0]), p.dir));
+      return s;
+    }
+    for (let i = 1; i < part.pts.length; i++) s += Math.hypot(part.pts[i].x - part.pts[i - 1].x, part.pts[i].y - part.pts[i - 1].y);
+  }
+  return null;
 }
 
 function straightLayout(s: Stair, rise: number, opts: LayoutOptions): StairLayout {
@@ -733,7 +781,7 @@ export function layoutStair(s: Stair, rise: number, opts: LayoutOptions = {}): S
       L = straightLayout(s, r, opts);
   }
   L.treadThickness = s.treadThickness ?? TREAD_THICKNESS;
-  computeBreak(L);
+  computeBreak(L, s.breakAt);
   return L;
 }
 
