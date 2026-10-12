@@ -133,6 +133,8 @@ export function applyMetricDefaults(d: PlanData): PlanData {
     stringers: 'closed',
     targetRiser: mm(175),
     maxRiser: mm(190),
+    // Shallowest tread Draw Stairs makes (code minimum going), a little under the default tread as in imperial plans.
+    minTread: mm(240),
     headroom: mm(2000),
   };
   // Site: driveway, sidewalk, path widths and fence posts.
