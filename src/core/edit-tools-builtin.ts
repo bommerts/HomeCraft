@@ -446,14 +446,14 @@ registerTool({
 // ---------------------------------------------------------------- Select Next Object
 
 let lastClick: Vec2 | null = null;
-/** Remember the plan point of the last left click (Select Next Object cycles the objects under it). */
+/** Remember the plan point of the last left or right click (Select Next Object cycles the objects under it). */
 export function noteClick(p: Vec2): void {
   lastClick = p;
 }
 
 /**
  * Select Next Object (Tab): the next of the objects a click at the last left
- * click could select, in pick order (the same tolerance as a click). Chief:
+ * or right click could select, in pick order (the same tolerance as a click). Chief:
  * not for a group selection, which is left as it is (returns false).
  */
 export function selectNext(app: App): boolean {
@@ -752,9 +752,10 @@ export function installEditTools(app: App): void {
     if (copyMode === 'off' || !hit || !a.editor.isSelected(hit) || e.shift) return null;
     return () => copyDrag(a, e.p);
   });
-  // Select Next Object cycles at the last left click (not a middle-button pan or a right click).
+  // Select Next Object cycles at the last left or right click (Chief: a right-click
+  // selects whatever tool is active), not at a middle-button pan.
   app.editor.canvas.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 && e.button !== 2) return;
     const r = app.editor.canvas.getBoundingClientRect();
     noteClick(app.editor.screenToPlan(e.clientX - r.left, e.clientY - r.top));
   }, true);

@@ -905,7 +905,7 @@ The order is [M p.264], taken from the line-based object list, which is the long
 
 | # | Button | What it does [M] | Our support |
 |---|---|---|---|
-| 1 | **Select Next Object** (Tab) | cycles through the objects stacked under the click point [M p.258] | → `edit.selectNext`: the next of `editor.pickAllAt` at the last left click (the click's own order and Snap Distance); a group selection is left as it is |
+| 1 | **Select Next Object** (Tab) | cycles through the objects stacked under the click point [M p.258] | → `edit.selectNext`: the next of `editor.pickAllAt` at the last left or right click (the click's own order and Snap Distance); a group selection is left as it is |
 | 2 | **Open Object** (**Ctrl+E** [T]) | opens the Specification dialog; double-click does the same [M p.21] | all types: `open()` if present, else the Spec dialog built from `registerProps` sections (§8) |
 | 3 | **Copy/Paste** | toggles copy mode: the next move, rotate or Point to Point Move leaves the original in place [M p.200] | types with `copy` + `paste` (all except `room`, `wire`, `foundation`) |
 | 4 | **Delete** | deletes [M p.312] | all types with `remove` (all) |

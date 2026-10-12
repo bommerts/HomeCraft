@@ -229,4 +229,27 @@ describe('Select Next Object (Tab)', () => {
     selectNext(t.app);
     expect(t.sel()).toEqual([`wall:${top}`]);
   });
+
+  it('cycles at a right click that selected (Chief: a right-click selects whatever tool is active)', async () => {
+    const t = await editor();
+    const a = wall(t, P(0, 0), P(240, 0));
+    const b = wall(t, P(400, 300), P(600, 300));
+    const c = wall(t, P(600, 300), P(600, 500));
+    installEditTools(t.app);
+    // The contextual menu's right click selects what is under the pointer (core/ui/contextmenu.ts).
+    t.editor.onContextClick = (_e, _client, hit) => {
+      if (hit) t.app.select(hit);
+    };
+    t.setTool('select');
+    t.click(P(120, 0));
+    expect(t.sel()).toEqual([`wall:${a}`]);
+    // A right click on the corner of walls B and C.
+    t.click(P(600, 300), { button: 2 });
+    const first = t.sel()[0];
+    expect([`wall:${b}`, `wall:${c}`]).toContain(first);
+    // Tab: the other wall at that corner, never wall A at the older left click.
+    selectNext(t.app);
+    expect(t.sel()).toHaveLength(1);
+    expect([`wall:${b}`, `wall:${c}`].filter((r) => r !== first)).toEqual(t.sel());
+  });
 });

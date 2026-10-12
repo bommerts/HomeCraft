@@ -262,7 +262,7 @@ Notes on some of these:
   preference Marquee Select (Contained by default, Intersected, Center);
   Shift+drag and Ctrl+drag are marquees even when they start on an object:
   Shift adds, Ctrl toggles. Tab (Select Next Object) selects the next of
-  `pickAllAt` at the last left click; it leaves a group selection alone. A
+  `pickAllAt` at the last left or right click; it leaves a group selection alone. A
   right-click selects whatever tool is active (the tool stays) and opens the
   contextual menu (Preferences > Appearance > Contextual Menus). Two mouse
   buttons pressed together (a press or move that carries both) cancel like
