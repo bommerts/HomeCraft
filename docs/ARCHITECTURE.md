@@ -288,7 +288,11 @@ Notes on some of these:
   walk surface and the objects in it follow its floor offset
   (`floorOffsetAt`). `ceilingHeightAt(app, levelId, p)` is the ceiling over a
   point (sloped ceilings, ceiling planes and the roof's underside included).
-  `PlanData.ceilingPlanes` holds Chief's Ceiling Planes.
+  `PlanData.ceilingPlanes` holds Chief's Ceiling Planes. Structure/Columns
+  and Structure/Soffits objects with `props.fitCeiling` (Floor to Ceiling /
+  Place Under Ceiling) are kept fitted to that ceiling by a structure
+  normalizer; `props.fitted` is the size last fitted, and editing the height
+  or elevation by hand turns the fit off.
 - **Plan geometry (`app.store`)**: `rooms(levelId)`, `outlines(levelId)`,
   `footprints(levelId)` (outer outlines of the building's walls, for roofs,
   foundations, exterior dimensions), `exteriorWalls(levelId)`.

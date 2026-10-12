@@ -1,7 +1,7 @@
 // Column and Soffit tools (toolbar group "Structure", Build > Structure):
 // pick a style in the Properties panel, click to place it. Placement follows
 // the library's rules (backs onto a nearby wall) and the new object is fitted
-// to the ceiling (see fit.ts).
+// to the ceiling and kept fitted (see fit.ts).
 
 import type { App } from '../../core/app';
 import { DrawingBuilder, frame } from '../../core/drawing';
@@ -124,7 +124,7 @@ function placeTool(opts: { id: string; label: string; order: number; icon: strin
             {
               kind: 'info',
               label: 'Height',
-              value: opts.noun === 'column' ? 'Floor to ceiling' : `${formatLength(it?.height ?? 0)}, up against the ceiling`,
+              value: opts.noun === 'column' ? 'Floor to ceiling' : `Bottom at ${formatLength(it?.elevation ?? 0)}, up to the ceiling`,
             },
             {
               kind: 'button',

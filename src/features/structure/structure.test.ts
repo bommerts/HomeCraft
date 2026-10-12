@@ -12,6 +12,7 @@ import { beamGeometry } from './beam-mesh';
 import { beamLines } from './estimate';
 import { beamOutline } from './beams';
 import { COLUMN_IDS, SOFFIT_IDS } from './columns';
+import { fitSize } from './fit';
 
 const beam = (over: Partial<Beam> = {}): Beam => ({
   id: 'b1',
@@ -255,10 +256,50 @@ describe('columns and soffits', () => {
     const c = store.object('c1')!;
     const s = store.object('s1')!;
     expect(c.height).toBe(109);
-    expect(c.props).toBeUndefined();
-    expect(s.elevation).toBe(97);
-    // Fitting happens once: later edits keep the user's sizes.
+    expect(c.props).toEqual({ fitCeiling: true, fitted: [109, 0] });
+    // Chief's Place Under Ceiling: the soffit keeps its bottom (over the cabinets) and reaches the ceiling.
+    expect(s.elevation).toBe(84);
+    expect(s.height).toBe(25);
+  });
+
+  it('keeps fitted objects fitted as the ceiling changes, until resized by hand', () => {
+    const store = storeWith(emptyPlan());
+    const h0 = store.data.levels[0].height;
+    store.commit((x) => {
+      x.objects.push({ id: 'c1', levelId: 'L1', catalogId: 'col-square-post', x: 0, y: 0, rotation: 0, width: 5.5, depth: 5.5, height: 96, elevation: 0, props: { autoFit: true } });
+      x.objects.push({ id: 's1', levelId: 'L1', catalogId: 'soffit-bulkhead', x: 50, y: 0, rotation: 0, width: 48, depth: 24, height: 14, elevation: 82, props: { autoFit: true } });
+    });
+    // A taller ceiling (the level's height here, as no rooms are drawn): both follow in the same step.
+    store.commit((x) => (x.levels[0].height = 120));
+    expect(store.object('c1')!.height).toBe(120);
+    expect(store.object('s1')!).toMatchObject({ elevation: 82, height: 38 });
+    store.undo();
+    expect(store.object('c1')!.height).toBe(h0);
+    store.redo();
+    // A height typed by hand turns the fit off, as Chief unchecks Automatic Height.
     store.commit((x) => (x.objects.find((o) => o.id === 'c1')!.height = 80));
     expect(store.object('c1')!.height).toBe(80);
+    expect(store.object('c1')!.props).toBeUndefined();
+    store.commit((x) => (x.levels[0].height = 100));
+    expect(store.object('c1')!.height).toBe(80);
+    expect(store.object('s1')!.height).toBe(18);
+    // A soffit whose bottom is above the ceiling keeps its height and hangs from it.
+    expect(fitSize(90, { height: 14, elevation: 96 }, 'soffit')).toEqual({ height: 14, elevation: 76 });
+    expect(fitSize(108.5, { height: 1, elevation: 7 }, 'column')).toEqual({ height: 108.5, elevation: 0 });
+  });
+
+  it('offers the fit as a check box that refits when turned back on', () => {
+    const store = storeWith(emptyPlan());
+    const h0 = store.data.levels[0].height;
+    store.commit((x) => x.objects.push({ id: 's1', levelId: 'L1', catalogId: 'soffit-box', x: 0, y: 0, rotation: 0, width: 36, depth: 14, height: 10, elevation: 84 }));
+    const app = { store } as unknown as App;
+    const fields = () => catalog.get('soffit-box')!.props!(app, store.object('s1')!);
+    const box = () => fields().find((f) => f.kind === 'checkbox' && f.label === 'Place Under Ceiling') as { value: boolean; set(v: boolean): void };
+    expect(box().value).toBe(false);
+    box().set(true);
+    expect(store.object('s1')!).toMatchObject({ elevation: 84, height: h0 - 84 });
+    expect(box().value).toBe(true);
+    box().set(false);
+    expect(store.object('s1')!.props).toBeUndefined();
   });
 });
