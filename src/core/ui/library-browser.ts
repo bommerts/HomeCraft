@@ -23,7 +23,8 @@ import { LIB_ICONS, twisty } from './view-icons';
 import { popMenu } from './popmenu';
 import { sideWindowHooks } from './sidewindows';
 import { ancestors, buildTree, countItems, filterItems, findFolder, ROOT_NAMES, type LibFolder, type LibItem } from './library-data';
-import { activateItem, collectItems, fillThumb, hasPlantChooser, itemDetails, onSourcesChange, replacesSelection } from './library-sources';
+import { registerEditTool } from '../edit-tools';
+import { activateItem, collectItems, fillThumb, hasPlantChooser, itemDetails, onSourcesChange, replaceCount, replacesSelection } from './library-sources';
 
 const PREF_KEY = 'libraryBrowser';
 const MAX_RESULTS = 800;
@@ -78,6 +79,8 @@ class LibraryBrowser {
   private selected: string | null = null;
   private expanded: Set<string>;
   private searchTimer = 0;
+  /** The folder was chosen by a tool (reveal), not by the user. */
+  private forcedFolder = false;
   private io: IntersectionObserver | null = null;
 
   private input = el('input', 'lb-search-input');
@@ -142,6 +145,7 @@ class LibraryBrowser {
     this.input.addEventListener('input', () => {
       window.clearTimeout(this.searchTimer);
       this.searchTimer = window.setTimeout(() => {
+        if (this.input.value.trim()) this.widenForcedFolder();
         this.text = this.input.value;
         this.renderFilters();
         this.renderResults();
@@ -303,6 +307,7 @@ class LibraryBrowser {
   private commitText(): void {
     const t = this.input.value.trim();
     if (!t) return;
+    this.widenForcedFolder();
     this.input.value = '';
     this.text = '';
     this.setState({ ...this.state, terms: [...this.state.terms, t] });
@@ -317,15 +322,42 @@ class LibraryBrowser {
   }
 
   private selectFolder(key: string): void {
+    this.forcedFolder = false;
     if (this.state.folder === key) return;
     this.setState({ ...this.state, folder: key });
   }
 
-  /** Show a folder (showPanel aliases, Library > Quick Place > More…). */
+  /** A search starts while the folder was chosen by a tool: search all catalogs instead. */
+  private widenForcedFolder(): void {
+    if (!this.forcedFolder) return;
+    this.forcedFolder = false;
+    if (this.state.folder === null) return;
+    this.state = { ...this.state, folder: null };
+    this.renderTree();
+  }
+
+  /** Focus the search field (Replace From Library). */
+  focusSearch(): void {
+    requestAnimationFrame(() => {
+      if (this.root.isConnected) this.input.focus({ preventScroll: true });
+    });
+  }
+
+  /**
+   * Show a folder (showPanel aliases, the Material Painter, Library > Quick
+   * Place > More…). The folder replaces the whole search: an old query, chip
+   * or preview would otherwise hide the folder's items; and since a tool,
+   * not the user, chose the folder, the next search looks in all catalogs.
+   */
   reveal(key: string): void {
     this.ensureData();
     if (!findFolder(this.tree, key)) return;
     for (const a of ancestors(key)) this.expanded.add(a);
+    window.clearTimeout(this.searchTimer);
+    this.input.value = '';
+    this.text = '';
+    this.selected = null;
+    this.forcedFolder = true;
     this.state = { folder: key, terms: [], favOnly: false };
     this.pushHistory();
     this.savePrefs();
@@ -599,7 +631,7 @@ class LibraryBrowser {
   }
 
   private renderHint(): void {
-    const sel = this.app.selection.filter((r) => r.type === 'opening').length;
+    const sel = replaceCount(this.app, 'any');
     const placing = this.app.tool === 'place-object' || this.app.tool === 'paint';
     this.hintBox.textContent = sel ? `Replace From Library: ${sel} selected` : placing ? 'Esc ends placing' : '';
   }
@@ -623,6 +655,25 @@ registerSidePanel({
 sideWindowHooks['library-browser'] = {
   reveal: (folder) => browser?.reveal(folder),
 };
+
+// Replace From Library (Edit Toolbar and contextual menu, [M p.996]): the
+// Library Browser opens; the next object (or door/window style) chosen
+// replaces the selected objects, keeping their position, rotation and layer.
+registerEditTool({
+  id: 'edit.replaceFromLibrary',
+  label: 'Replace From Library',
+  icon: 'interior.library',
+  order: 450,
+  types: ['object', 'opening'],
+  description: 'Choose an item in the Library Browser to replace the selected objects with it.',
+  appliesTo: (_app, refs) => refs.length > 0 && refs.every((r) => r.type === refs[0].type),
+  run: (app, refs) => {
+    app.ui.sideWindows.show('library-browser');
+    const what = refs[0].type === 'opening' ? 'door or window' : 'library object';
+    app.ui.setHint(`Replace From Library: click a ${what} in the Library Browser to replace the ${refs.length === 1 ? 'selected object' : `${refs.length} selected objects`}.`);
+    browser?.focusSearch();
+  },
+});
 
 /** Library > Quick Place > More in the Library… and similar: open the browser on a folder. */
 export function revealLibraryFolder(app: App, folder: string): void {
