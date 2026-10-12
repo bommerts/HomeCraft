@@ -23,8 +23,8 @@ const FIRST = ['door-schedule', 'window-schedule', 'room-finish-schedule'];
 
 /** Make sure the plan has the printing layer sets (Floor Plan, Foundation Plan, Roof Plan). Kept out of undo. */
 export function ensurePrintLayerSets(app: App): void {
-  const sets = app.store.data.layerSets;
-  if (!(['floor-plan', 'foundation-plan', 'roof-plan'] as const).every((id) => sets.some((s) => s.id === id))) {
+  const probe = JSON.parse(JSON.stringify(app.store.data.layerSets)) as typeof app.store.data.layerSets;
+  if (addPrintLayerSets(probe)) {
     app.store.mutateWithoutHistory((d) => {
       addPrintLayerSets(d.layerSets);
     });

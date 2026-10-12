@@ -204,7 +204,7 @@ function active3d(app: App): { camId: string | null; pose: CameraPose; name: str
 /** File > Send to Layout from a 3D view [M p.1399-1401]: Live View, Plot Lines or a picture. */
 export async function send3dDialog(app: App): Promise<void> {
   const src = active3d(app);
-  const pos = sendPosition(app, currentSheet(app)?.id && currentSheet(app)!.id !== MASTER_ID ? currentSheet(app)!.id : 'new');
+  const pos = sendPosition(app, defaultPlanPage(app));
   const ortho = src.ortho && !!src.camId;
   let style: string = ortho ? lastSend.elevStyle : lastSend.style;
   let scale = lastSend.scale && lastSend.scale !== 'auto' ? lastSend.scale : drawingScale(app);
@@ -367,7 +367,7 @@ export async function addElevationDialog(app: App): Promise<void> {
   const cams = (app.store.data.cameras ?? []).filter((c) => c.kind === 'orthographic');
   let choice = 'all';
   let scale = 'auto';
-  const pos = sendPosition(app, currentSheet(app)?.id && currentSheet(app)!.id !== MASTER_ID && !currentSheet(app)!.items.length ? currentSheet(app)!.id : 'new');
+  const pos = sendPosition(app, defaultPlanPage(app));
   const r = await app.ui.dialog({
     title: 'Add Elevation View',
     width: '480px',
@@ -921,11 +921,20 @@ function quickSheets(app: App, levelIds: string[], setup: PlanSheetSetup, scale:
   return { sheets, defaults };
 }
 
+/** The drawing scale when the floor fits the paper at it, else 'auto' (the largest scale that fits). */
+function printScale(app: App, levelId: string, setup: PlanSheetSetup, layerSet: string): string {
+  const d = getLayout(app).defaults;
+  const f = sheetFrame(setup.paper, setup.orientation, setup.titleBlock ? d : { ...d, strip: 'none', border: false });
+  const e = A.planExtent(app, levelId, layerSet);
+  const r = scaleById(setup.scale).ratio;
+  return (e.maxX - e.minX) * r <= f.drawable.w - 0.6 && (e.maxY - e.minY) * r <= f.drawable.h - A.LABEL_SPACE - 0.6 ? setup.scale : 'auto';
+}
+
 /** File > Export > Export PDF and File > Print from a plan view: floor(s), layer set, paper, scale, colour. */
 export async function quickPlanDialog(app: App, mode: 'pdf' | 'print'): Promise<void> {
   const setup = planSheetSetup(app);
   let levelId = app.levelId;
-  let scale = setup.scale;
+  let scale = printScale(app, levelId, setup, app.store.data.activeLayerSet);
   let layerSet = app.store.data.activeLayerSet;
   const prefs = { ...outputPrefs };
   const pv = previewBox();
@@ -1064,7 +1073,7 @@ export async function printPreviewDialog(app: App): Promise<void> {
   if (inLayout && layout.sheets.length) sheets = A.printablePages(layout.sheets);
   else {
     const setup = planSheetSetup(app);
-    const q = quickSheets(app, [app.levelId], setup, setup.scale, app.store.data.activeLayerSet);
+    const q = quickSheets(app, [app.levelId], setup, printScale(app, app.levelId, setup, app.store.data.activeLayerSet), app.store.data.activeLayerSet);
     sheets = q.sheets;
     defaults = q.defaults;
   }

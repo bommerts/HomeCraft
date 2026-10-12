@@ -180,6 +180,10 @@ Notes on some of these:
   that opens the view (classic hotkey preset only);
   `keyDown(app, e)` sees keys first while the view is showing. Plan editing
   keys and the Edit commands never reach the hidden plan behind a view.
+  `takeTool(app, toolId)` lets the view run its own version of a plan tool
+  chosen while it is active (the layout maps CAD, text and dimension tools
+  onto its page tools) instead of bringing the Floor Plan forward;
+  `hint(app)` supplies its Active Status text.
 
 ## Core services features can use
 

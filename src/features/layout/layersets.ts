@@ -55,12 +55,25 @@ export const PRINT_LAYER_SETS: LayerSet[] = [
   },
 ];
 
-/** Add the printing layer sets a plan is missing (by id). Returns true when something was added. */
+/** Other features' trade plan sets: printed floor plans that leave roof planes out too (unless a set says otherwise). */
+const TRADE_SETS = ['electrical-plan', 'plumbing-plan', 'hvac-plan'];
+
+/**
+ * Add the printing layer sets a plan is missing (by id), and keep roof
+ * planes off the trade plan sets that do not choose for themselves.
+ * Returns true when something changed.
+ */
 export function addPrintLayerSets(sets: LayerSet[]): boolean {
   let added = false;
   for (const s of PRINT_LAYER_SETS) {
     if (sets.some((x) => x.id === s.id)) continue;
     sets.push({ id: s.id, name: s.name, overrides: { ...s.overrides } });
+    added = true;
+  }
+  for (const s of sets) {
+    if (!TRADE_SETS.includes(s.id) || !s.overrides || 'roof' in s.overrides) continue;
+    s.overrides.roof = false;
+    s.overrides['roof-trim'] = false;
     added = true;
   }
   return added;

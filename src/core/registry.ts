@@ -835,6 +835,8 @@ export interface WorkspaceView {
    * layout's dimension, text and CAD tools); the Floor Plan then stays hidden.
    */
   takeTool?(app: App, toolId: string): boolean;
+  /** Active Status text while this view is showing (e.g. the hint of its own tool); null for the default. */
+  hint?(app: App): string | null;
   // --- Agent C: view tabs (core/ui/views.ts)
   /** The view type of its tab (icon and title). Default: 'layout' for id 'layout', 'materials-list' for 'materials-list', else 'workspace'. */
   kind?: ViewKind;

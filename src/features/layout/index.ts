@@ -25,7 +25,7 @@ import { clearLinked, onLinkedRendered, seedLegacy, type LinkedItem } from './li
 import { migrateLayout, normalizeLayout } from './model';
 import { currentSheet, editingMaster, editLayout, getLayout, MASTER_ID, onLayoutState, selectItem, setCurrentSheet, trackChanges } from './state';
 import './tools';
-import { layoutKeyDown, layoutTakeTool, mountLayout, refreshLayoutView, unmountLayout } from './view';
+import { layoutHint, layoutKeyDown, layoutTakeTool, mountLayout, refreshLayoutView, unmountLayout } from './view';
 
 registerHeavyKey('layoutImages');
 
@@ -47,6 +47,7 @@ registerWorkspaceView({
   unmount: () => unmountLayout(),
   keyDown: (_app, e) => layoutKeyDown(e),
   takeTool: (_app, id) => layoutTakeTool(id),
+  hint: () => layoutHint(),
 });
 
 /** Show the Layout workspace (for commands run from other views). */
@@ -252,6 +253,6 @@ registerFeature({
     seedLegacy(legacyRenders);
     legacyRenders = new Map();
     onLayoutState(() => refreshLayoutView());
-    onLinkedRendered(() => refreshLayoutView(false));
+    onLinkedRendered(() => refreshLayoutView());
   },
 });

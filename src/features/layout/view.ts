@@ -64,20 +64,24 @@ interface Drag {
   scroll?: P;
   end?: P;
   started: boolean;
+  /** Drawing by clicks: the first click set `start`, the next one finishes. */
+  click?: boolean;
 }
 
 /** Tools drawn by dragging (two points or a box); the others place with a click. */
 const DRAG_TOOLS = new Set<ToolMode>(['line', 'arrow', 'rect', 'circle', 'cloud', 'dim']);
 
+const DEFAULT_HINT = 'Layout: send views to the page from the plan or 3D (Send to Layout); Page Up / Page Down change pages.';
+
 const HINTS: Record<ToolMode, string> = {
   select: '',
   text: 'Click on the page to place a text box. Esc to cancel.',
-  line: 'Drag on the page to draw a line (Shift: 45° steps).',
-  arrow: 'Drag on the page to draw an arrow, from its tail to its head (Shift: 45° steps).',
-  rect: 'Drag on the page to draw a box.',
-  circle: 'Drag on the page to draw a circle or oval (Shift: circle).',
-  cloud: 'Drag around the change to draw a revision cloud.',
-  dim: 'Drag from the first point to the second to dimension them (Shift: 45° steps). Over a view the dimension measures at its scale.',
+  line: 'Click the start and end of the line, or drag (Shift: 45° steps).',
+  arrow: 'Click the tail and then the head of the arrow, or drag (Shift: 45° steps).',
+  rect: 'Click two opposite corners of the box, or drag.',
+  circle: 'Click two opposite corners of the circle or oval, or drag (Shift: circle).',
+  cloud: 'Click two opposite corners around the change, or drag, to draw a revision cloud.',
+  dim: 'Click the two points to dimension, or drag between them (Shift: 45° steps). Over a view the dimension measures at its scale.',
   callout: 'Click on the page to place a callout.',
   pageTable: 'Click on the page to place the Layout Page Table.',
   revisionTable: 'Click on the page to place the Layout Revision Table.',
@@ -333,6 +337,7 @@ export class LayoutView {
     }
     this.renderOverlay();
     this.renderPropsIfFree();
+    this.showHint();
   }
 
   private layoutPage(): void {
@@ -566,7 +571,7 @@ export class LayoutView {
     if (currentSheet(this.app)?.id !== sheetId) setCurrentSheet(sheetId);
     this.setTool('select');
     this.placing = { item, sheetId, at: null };
-    this.app.ui.setHint(`Click on the page to place the ${ITEM_LABELS[item.kind].toLowerCase()}. Esc places it in the middle of the page.`);
+    this.showHint();
     this.scrollEl.style.cursor = 'copy';
     this.renderOverlay();
     return true;
@@ -591,7 +596,7 @@ export class LayoutView {
     const pl = this.placing;
     if (!pl) return;
     this.placing = null;
-    this.app.ui.setHint('');
+    this.showHint();
     this.scrollEl.style.cursor = '';
     if (this.disposed) {
       A.addItem(this.app, pl.item, pl.sheetId);
@@ -615,8 +620,28 @@ export class LayoutView {
   setTool(mode: ToolMode): void {
     this.tool = mode;
     this.scrollEl.style.cursor = mode === 'select' ? '' : 'crosshair';
-    this.app.ui.setHint(HINTS[mode]);
+    this.showHint();
     this.app.ui.rebuildChrome();
+  }
+
+  private lastHint = '';
+
+  /** Put the layout's Active Status text in the status bar. */
+  showHint(): void {
+    const t = this.hint() ?? DEFAULT_HINT;
+    if (t === this.lastHint) return;
+    this.lastHint = t;
+    this.app.ui.setHint(t);
+  }
+
+  /** Active Status text: placing a sent view, the active drawing tool, or the selection. */
+  hint(): string | null {
+    if (this.placing) return `Click on the page to place the ${ITEM_LABELS[this.placing.item.kind].toLowerCase()}. Esc places it in the middle of the page.`;
+    if (this.tool !== 'select') return HINTS[this.tool];
+    const sel = selectedItem(this.app);
+    if (sel) return `${ITEM_LABELS[sel.kind]} selected: drag to move, handles resize; Delete removes it; double-click or Ctrl+E to edit.`;
+    if (editingMaster()) return 'Page 0 (page template): what you draw here appears on every page.';
+    return null;
   }
 
   /** A plan tool chosen while the layout is showing: run the layout's own version. */
@@ -724,6 +749,18 @@ export class LayoutView {
     const p = this.toPaper(e.clientX, e.clientY);
     if (this.placing) {
       this.finishPlacing(p);
+      return;
+    }
+    if (this.drag?.kind === 'draw' && this.drag.click) {
+      // Second click of a click-click drawing.
+      const d = this.drag;
+      let q = this.snapPoint(p, undefined, e.altKey);
+      if ((this.tool === 'line' || this.tool === 'arrow' || this.tool === 'dim') && e.shiftKey) q = constrain45(d.start, q);
+      d.end = q;
+      this.drag = null;
+      this.guides = [];
+      this.finishDraw(d);
+      this.invalidate();
       return;
     }
     if (this.tool === 'text' || this.tool === 'callout' || this.tool === 'pageTable' || this.tool === 'revisionTable') {
@@ -974,12 +1011,18 @@ export class LayoutView {
       // ignore
     }
     const d = this.drag;
+    if (d?.kind === 'draw' && d.click) return;
     this.drag = null;
     this.guides = [];
     if (!d) return;
     if (d.started && (d.kind === 'move' || d.kind === 'resize' || d.kind === 'pan-plan')) {
       endLayoutPreview(this.app);
     } else if (d.kind === 'draw') {
+      if (!d.started) {
+        // A click without a drag: the next click sets the second point.
+        this.drag = { ...d, started: true, click: true };
+        return;
+      }
       this.finishDraw(d);
     }
     this.invalidate();
@@ -1741,6 +1784,11 @@ export function unmountLayout(): void {
 
 export function layoutKeyDown(e: KeyboardEvent): boolean {
   return active ? active.keyDown(e) : false;
+}
+
+/** Active Status text of the layout view (null = the default). */
+export function layoutHint(): string | null {
+  return active ? active.hint() : null;
 }
 
 /** A plan tool chosen while the layout tab is active. */
