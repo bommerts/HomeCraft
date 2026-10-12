@@ -309,9 +309,9 @@
   font: inherit;
   width: 100%;
   border: 1px solid transparent;
-  border-radius: 4px;
+  border-radius: 0;
   background: transparent;
-  padding: 3px 6px;
+  padding: 2px 4px;
   color: var(--text);
   text-align: inherit;
   font-variant-numeric: tabular-nums;
@@ -324,13 +324,13 @@
 
 .est-cell:hover {
   border-color: var(--line);
-  background: #fff;
+  background: var(--field-bg, #fff);
 }
 
 .est-cell:focus {
-  outline: 2px solid var(--accent-soft);
+  outline: none;
   border-color: var(--accent);
-  background: #fff;
+  background: var(--field-bg, #fff);
 }
 
 .est-cell.src-plan {
@@ -423,7 +423,7 @@
 }
 
 .est-grand-value {
-  font-size: 22px;
+  font-size: 13px;
   font-weight: 700;
 }
 

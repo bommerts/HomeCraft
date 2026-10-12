@@ -304,9 +304,9 @@ export class MaterialsListView {
       b.setAttribute('aria-selected', String(this.tab === id));
       tabs.append(b);
     }
-    const title = h('div', 'est-plan', planName(this.app));
-    const close = button('Close', () => this.close(), { cls: 'est-close', title: 'Back to the plan (Esc)' });
-    head.append(tabs, title, close);
+    // The same document name as the tab and title bar; the tab's own × closes the view (no extra Close button).
+    const title = h('div', 'est-plan', document.title.split(' — ')[0].replace(/\s*•\s*$/, '').trim() || 'Untitled');
+    head.append(tabs, title);
     return head;
   }
 
@@ -410,7 +410,7 @@ export class MaterialsListView {
       button('Settings…', () => void openSettingsDialog(app), { title: 'Markup, sales tax, waste and paint settings' }),
       button('Print…', () => this.print(), { title: 'Print the list (Ctrl+P)' }),
     );
-    const exp = button('Export ▾', () => this.exportMenu(exp), { cls: 'primary', title: 'Save the list as CSV, Excel, HTML or text' });
+    const exp = button('Export ▾', () => this.exportMenu(exp), { title: 'Save the list as CSV, Excel, HTML or text' });
     bar.append(exp);
     body.append(bar);
 
