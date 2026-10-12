@@ -19,7 +19,7 @@ import type { Level } from '../../core/model';
 import type { DrawOptions } from '../../core/registry';
 import { wallPieces } from '../walls/pieces';
 import { lumber } from './lumber';
-import { memberCorners, memberFootprint, type DirectionNote, type Member } from './members';
+import { convexHull, memberCorners, memberFootprint, type DirectionNote, type Member } from './members';
 import { framingModel } from './model';
 import { LINE_NAMES, lineRef, linesOf, type FramingLine } from './objects';
 import { framingSettings, platformSettings } from './settings';
@@ -192,6 +192,25 @@ function textObstacles(app: App, prims: Prim[], zoom: number, print: boolean): V
   return out;
 }
 
+/** Door swings (arcs) already on the plan, as convex sectors. */
+function swingObstacles(app: App, prims: Prim[], print: boolean): Vec2[][] {
+  const out: Vec2[][] = [];
+  for (const p of prims) {
+    if (p.k !== 'arc' || p.r < 12) continue;
+    if (!print && p.layer && !app.isLayerVisible(p.layer)) continue;
+    let sweep = p.ccw ? p.a1 - p.a0 : p.a0 - p.a1;
+    sweep = ((sweep % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+    if (sweep < 1e-3 || sweep > Math.PI * 0.75) continue;
+    const pts: Vec2[] = [p.c];
+    for (let i = 0; i <= 6; i++) {
+      const a = p.a0 + (p.ccw ? 1 : -1) * (sweep * i) / 6;
+      pts.push({ x: p.c.x + Math.cos(a) * p.r, y: p.c.y + Math.sin(a) * p.r });
+    }
+    out.push(convexHull(pts));
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // The framing plan
 
@@ -228,6 +247,7 @@ export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts:
             if (m.group !== 'wall') d.polygon(memberFootprint(m), { stroke: thin, fill: 'rgba(154,101,52,0.18)' });
             break;
           case 'rafter':
+          case 'lookout':
             d.polygon(memberFootprint(m), { stroke: roof, fill: m.storedId ? 'rgba(138,85,48,0.06)' : undefined });
             break;
           case 'truss-chord':
@@ -307,6 +327,8 @@ export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts:
 
   d.with({ layer: 'framing-labels', ref: null }, () => {
     const placed: Vec2[][] = [];
+    const texts = textObstacles(app, d.prims, opts.zoom, opts.print);
+    const swings = swingObstacles(app, d.prims, opts.print);
     for (const m of members) {
       if (m.role !== 'header' || !m.label) continue;
       const o = m.ref?.type === 'opening' ? app.store.opening(m.ref.id) : undefined;
@@ -314,16 +336,29 @@ export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts:
       let mid = { x: (m.a.x + m.b.x) / 2, y: (m.a.z + m.b.z) / 2 };
       const dir = norm({ x: m.b.x - m.a.x, y: m.b.z - m.a.z });
       const ang = upright(dir);
-      // Centred on the wall, just outside its face on the side the text reads from.
+      // Centred on the wall, just outside its face: on the side the text reads from, unless a
+      // door swing or other text is there.
       if (w) mid = add(w.a, scale(dir, (mid.x - w.a.x) * dir.x + (mid.y - w.a.y) * dir.y));
       const side = perp({ x: Math.cos(ang), y: Math.sin(ang) });
       const off = (w ? w.thickness / 2 : 3) + 1.5;
-      const at = add(mid, scale(side, -off));
-      d.text(at, m.label, { size: 4.5, color: LABEL_COLOR, angle: ang, align: 'center', baseline: 'bottom' });
-      placed.push(textCorners({ at, text: m.label, size: 4.5, angle: ang, align: 'center', baseline: 'bottom' }, opts.zoom));
+      const label = m.label;
+      const at0 = add(mid, scale(side, -off));
+      const box = (at: Vec2, baseline: 'bottom' | 'top'): Vec2[] => textCorners({ at, text: label, size: 4.5, angle: ang, align: 'center', baseline }, opts.zoom);
+      const clear = (b: Vec2[]): boolean => [...swings, ...texts, ...placed].every((x) => !boxesOverlap(b, x));
+      let at = at0;
+      let baseline: 'bottom' | 'top' = 'bottom';
+      if (!clear(box(at0, 'bottom'))) {
+        const at1 = add(mid, scale(side, off));
+        if (clear(box(at1, 'top'))) {
+          at = at1;
+          baseline = 'top';
+        }
+      }
+      d.text(at, label, { size: 4.5, color: LABEL_COLOR, angle: ang, align: 'center', baseline });
+      placed.push(box(at, baseline));
     }
     // Direction notes: rafters first (their planes are crowded with pitch labels), then joists.
-    const obstacles = [...textObstacles(app, d.prims, opts.zoom, opts.print), ...placed];
+    const obstacles = [...texts, ...swings, ...placed];
     const notes = model.notes.filter((n) => n.planLevelId === level.id).sort((a, b) => (a.kind === 'roof' ? 0 : 1) - (b.kind === 'roof' ? 0 : 1));
     for (const n of notes) {
       const lay = placeNote(n, obstacles, opts.zoom);

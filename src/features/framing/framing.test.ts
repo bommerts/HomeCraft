@@ -346,6 +346,20 @@ describe('roof framing', () => {
     expect(count(r.members, 'subfascia')).toBe(2);
     // Collar ties on every other rafter pair over the building (none in the rake overhangs).
     expect(count(r.members, 'collar-tie')).toBe(11);
+    // Lookouts carry the 12" rake overhangs: from the fly rafter back to the second rafter, every 24" up the slope.
+    const lookouts = r.members.filter((m) => m.role === 'lookout');
+    expect(lookouts.length).toBe(4 * 7);
+    expect(lookouts.every((m) => m.size === '2x4' && Math.abs(m.a.y - m.b.y) < 1e-6)).toBe(true);
+    expect(Math.hypot(lookouts[0].b.x - lookouts[0].a.x, lookouts[0].b.z - lookouts[0].a.z)).toBeCloseTo(33.75, 3);
+    // Their tops stay under the roof surface (6/12, 104" at the baseline, 9" roof with 2x8 rafters).
+    for (const m of lookouts) {
+      const p = gable().roofPlanes!.find((q) => (m.a.z < 168 ? q.id === 'p1' : q.id === 'p2'))!;
+      const run = (m.a.z - p.baseA.y) * p.up.y;
+      expect(m.a.y + m.depth / 2).toBeLessThanOrEqual(104 + 0.5 * (run - 0.75) + 1e-6);
+    }
+    // Unchecked in Build Framing: none.
+    const none = frameRoofs(storeOf(gable()), { ...S, lookouts: false });
+    expect(count(none.members, 'lookout')).toBe(0);
     // Rafters slope at 6/12 and stop at the ridge board.
     const raf = p1[5];
     expect((raf.b.y - raf.a.y) / Math.abs(raf.b.z - raf.a.z)).toBeCloseTo(0.5, 5);

@@ -336,6 +336,8 @@ function panels(app: App, once: Record<Assembly, boolean> & { floorLevel: string
           fields: [
             { kind: 'checkbox', label: 'Ridge board', value: s.ridgeBoard, set: set('ridgeBoard') },
             { kind: 'checkbox', label: 'Eave subfascia', value: s.subfascia, set: set('subfascia') },
+            { kind: 'checkbox', label: 'Lookouts (gable overhangs)', value: s.lookouts, set: set('lookouts') },
+            spacingField('Lookout spacing', s.lookoutSpacing, set('lookoutSpacing')),
             { kind: 'info', label: 'Rafters', value: "Sized from each roof plane's rafter depth; planes framed with trusses get trusses." },
           ],
         },

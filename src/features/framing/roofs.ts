@@ -326,6 +326,44 @@ function frameRoofPlane(
     if (!overhang) index += 1;
   }
 
+  // Lookouts (Chief: Roof Lookouts) carry gable overhangs: 2x4s on edge from the fly
+  // rafter back over the gable wall to the second rafter inside, on lookout spacing up the slope.
+  if (!trusses && s.lookouts) {
+    const inner = lines.filter((l) => !l.overhang);
+    const look = lumber('2x4');
+    for (const fly of lines.filter((l) => l.overhang)) {
+      const dirIn = inner.length && fly.sp < inner[0].sp ? 1 : -1;
+      const ordered = dirIn > 0 ? inner : [...inner].reverse();
+      const target = ordered[1] ?? ordered[0];
+      if (!target) continue;
+      const s0 = fly.sp + dirIn * 0.75;
+      const s1 = target.sp - dirIn * 0.75;
+      if (Math.abs(s1 - s0) < 6) continue;
+      for (const iv of clipLine(point(fly.sp, 0), f.up, o)) {
+        // Start one spacing up from the eave (clear of the subfascia), stop short of the ridge.
+        for (let r = iv.t0 + s.lookoutSpacing; r < iv.t1 - 6; r += s.lookoutSpacing) {
+          const pa = point(s0, r);
+          const pb = point(s1, r);
+          // Level along the baseline: its top meets the sheathing at the downhill face.
+          const y = f.topOf(point(s0, r - look.width / 2)) - look.depth / 2;
+          res.members.push({
+            role: 'lookout',
+            group: 'roof',
+            size: '2x4',
+            a: at3(pa, y),
+            b: at3(pb, y),
+            width: look.width,
+            depth: look.depth,
+            depthDir: UP,
+            levelId,
+            planLevelId: levelId,
+            ref,
+          });
+        }
+      }
+    }
+  }
+
   // Subfascia along the eaves (outer face flush with the outline).
   o.forEach((a, i) => {
     if (cls[i] !== 'eave' || !s.subfascia) return;

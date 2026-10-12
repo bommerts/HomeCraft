@@ -45,6 +45,7 @@ export const ROLE_NAMES: Record<MemberRole, string> = {
   'truss-web': 'Truss web',
   'roof-beam': 'Roof beam',
   'general-framing': 'General framing',
+  lookout: 'Lookout',
 };
 
 const rot = (p: Vec2, about: Vec2, angle: number): Vec2 => {

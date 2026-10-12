@@ -55,7 +55,8 @@ export type MemberRole =
   | 'truss-chord'
   | 'truss-web'
   | 'roof-beam'
-  | 'general-framing';
+  | 'general-framing'
+  | 'lookout';
 
 /** Which assembly a member belongs to (material slot `framing:<group>`). */
 export type MemberGroup = 'wall' | 'floor' | 'ceiling' | 'roof' | 'general';

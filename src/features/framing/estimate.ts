@@ -134,6 +134,7 @@ export function framingEstimate(model: FramingModel): EstimateLine[] {
   // Roofs.
   byLength(t, of('rafter'), 'rafter', 'rafter');
   byLength(t, of('roof-beam'), 'roof beam ply', 'rbeam');
+  byBoards(t, of('lookout'), 'lookout', 'lookout', 8);
   byLength(t, of('general-framing'), 'framing', 'gen');
   byLength(t, of('ridge'), 'ridge board', 'ridge');
   byLength(t, of('hip'), 'hip rafter', 'hip');

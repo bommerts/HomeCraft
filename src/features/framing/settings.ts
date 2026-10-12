@@ -74,6 +74,9 @@ declare module '../../core/model' {
     /** Ridge boards and eave subfascia when roof framing is built. */
     ridgeBoard?: boolean;
     subfascia?: boolean;
+    /** Lookouts under gable overhangs, and their spacing up the slope. */
+    lookouts?: boolean;
+    lookoutSpacing?: number;
     /** Truss chord and web lumber. */
     trussChord?: string;
     /** Manual framing defaults (General Framing, Roof Beam, Blocking tools). */
@@ -114,6 +117,8 @@ export interface FramingSettings {
   wallBlockingInt: boolean;
   ridgeBoard: boolean;
   subfascia: boolean;
+  lookouts: boolean;
+  lookoutSpacing: number;
   trussChord: string;
   generalFramingSize: string;
   roofBeamSize: string;
@@ -147,6 +152,8 @@ export const FRAMING_DEFAULTS: FramingSettings = {
   wallBlockingInt: false,
   ridgeBoard: true,
   subfascia: true,
+  lookouts: true,
+  lookoutSpacing: 24,
   trussChord: '2x4',
   generalFramingSize: '2x6',
   roofBeamSize: '2x10',
@@ -209,6 +216,8 @@ export function framingSettings(s: PlanSettings): FramingSettings {
     wallBlockingInt: bool(s.wallBlockingInt, D.wallBlockingInt),
     ridgeBoard: bool(s.ridgeBoard, D.ridgeBoard),
     subfascia: bool(s.subfascia, D.subfascia),
+    lookouts: bool(s.lookouts, D.lookouts),
+    lookoutSpacing: clampNum(s.lookoutSpacing, 12, 48, D.lookoutSpacing),
     trussChord: oneOf(s.trussChord, ['2x4', '2x6'] as const, '2x4'),
     generalFramingSize: sizeOr(s.generalFramingSize, D.generalFramingSize, false),
     roofBeamSize: sizeOr(s.roofBeamSize, D.roofBeamSize, false),
@@ -255,7 +264,7 @@ export function platformSettings(s: FramingSettings, level: Pick<Level, 'framing
 export function migrateFramingSettings(d: PlanData): void {
   const clean = framingSettings(d.settings);
   const target = d.settings as unknown as Record<string, unknown>;
-  for (const k of KEYS) target[k] = JSON.parse(JSON.stringify(clean[k]));
+  for (const k of KEYS) if (clean[k] !== undefined) target[k] = structuredClone(clean[k]);
 }
 
 /** Normalizer: keep stored values valid (never adds keys that are absent). */
@@ -266,6 +275,6 @@ export function normalizeFramingSettings(d: PlanData): void {
   for (const k of KEYS) {
     if (!(k in target)) continue;
     const want = clean[k];
-    if (JSON.stringify(target[k]) !== JSON.stringify(want)) target[k] = JSON.parse(JSON.stringify(want));
+    if (want !== undefined && JSON.stringify(target[k]) !== JSON.stringify(want)) target[k] = structuredClone(want);
   }
 }
