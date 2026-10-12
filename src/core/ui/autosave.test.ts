@@ -62,13 +62,17 @@ describe('browser Auto Save storage', () => {
     expect(recoverable(await b.list(), 's1')).toEqual([]);
   });
 
-  it('a closing tab releases its entries at once', async () => {
+  it('a tab that closes normally releases its entries, marked closed (not offered at start-up)', async () => {
     const ls = new MemStore();
     const b = new LocalAutosaveBackend(ls, () => 5000);
     await b.write({ key: 'doc-a', session: 's1', name: 'A', path: null, text: '{}' });
     expect(recoverable(await b.list(), 's9')).toEqual([]);
     b.release('s1');
-    expect(recoverable(await b.list(), 's9').map((e) => e.key)).toEqual(['doc-a']);
+    const [e] = recoverable(await b.list(), 's9');
+    expect(e).toMatchObject({ key: 'doc-a', closed: true });
+    // Recovering it makes it a live document's entry again.
+    await b.claim('doc-a', 's9');
+    expect((await b.list())[0].closed).toBeUndefined();
   });
 
   it('claims, removes, and moves the old single autosave into an entry', async () => {

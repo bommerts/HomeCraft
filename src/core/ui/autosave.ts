@@ -34,6 +34,8 @@ export interface AutosaveEntry {
   size: number;
   /** The program/tab that wrote it is still running (not recoverable from here). */
   live?: boolean;
+  /** Its program/tab closed normally: listed in Manage Auto Archives, not offered at start-up. */
+  closed?: boolean;
 }
 
 export interface AutosaveWrite {
@@ -236,7 +238,7 @@ export class LocalAutosaveBackend implements AutosaveBackend {
   async claim(key: string, session: string): Promise<void> {
     try {
       const now = this.now();
-      this.saveIndex(this.index().map((x) => (x.key === key ? { ...x, session, alive: now } : x)));
+      this.saveIndex(this.index().map((x) => (x.key === key ? { ...x, session, alive: now, closed: undefined } : x)));
     } catch {
       // ignore
     }
@@ -246,16 +248,20 @@ export class LocalAutosaveBackend implements AutosaveBackend {
     this.markAlive(session, this.now());
   }
 
-  /** The tab is closing: its entries become recoverable at once. */
+  /**
+   * The tab closed normally (the user answered the browser's Leave question):
+   * its entries stay available from File > Manage Auto Archives, but, like
+   * Chief after a normal shutdown, are not offered at the next start.
+   */
   release(session: string): void {
-    this.markAlive(session, 0);
+    this.markAlive(session, 0, true);
   }
 
-  private markAlive(session: string, alive: number): void {
+  private markAlive(session: string, alive: number, closed = false): void {
     try {
       const list = this.index();
       if (!list.some((x) => x.session === session)) return;
-      this.saveIndex(list.map((x) => (x.session === session ? { ...x, alive } : x)));
+      this.saveIndex(list.map((x) => (x.session === session ? { ...x, alive, ...(closed ? { closed: true } : {}) } : x)));
     } catch {
       // ignore
     }

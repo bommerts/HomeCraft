@@ -503,7 +503,9 @@ class AppImpl implements App {
       if (commands.get('file.new')) this.runCommand('file.new');
       else await this.loadPlan(emptyPlan(), { confirm: false });
     }
-    const left = await this.autosave.recoverable();
+    // Like Chief, only work cut off by an improper shutdown is offered; files of a
+    // normal close stay in File > Manage Auto Archives.
+    const left = (await this.autosave.recoverable()).filter((e) => !e.closed);
     if (left.length) await openRecoveryDialog(this.autosave, left, { startup: true, open: (e) => this.recover(e) });
   }
 }
@@ -614,7 +616,11 @@ app.autosave.start();
 // Closing with unsaved changes asks first: the browser shows its own "Leave site?"
 // question; the desktop app asks Save / Don't Save / Cancel (electron/main.cjs).
 window.addEventListener('beforeunload', (e) => {
-  if (!app.dirty) return;
+  if (!app.dirty) {
+    // Nothing unsaved (e.g. every change undone): no Auto Save file to keep.
+    void app.autosave.backend.remove(app.autosave.key).catch(() => undefined);
+    return;
+  }
   // Browser: keep the work recoverable whatever is answered (the desktop question removes it on Don't Save).
   if (!app.docs) void app.autosave.writeNow();
   e.preventDefault();
