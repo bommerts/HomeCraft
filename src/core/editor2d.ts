@@ -82,7 +82,8 @@ function rayCrossing(from: Vec2, dir: Vec2, a: Vec2, b: Vec2): Vec2 | null {
  * larger of `reach` (the new wall's thickness) and another wall's thickness,
  * the end q joins that wall, even with Object Snaps off: onto its end, else
  * onto its centreline along the new wall's own line (from `from` through q;
- * straight across it when there is no `from`). Null when nothing is near.
+ * straight across it when there is no `from`). Never onto `from` itself,
+ * the corner the wall starts at. Null when nothing is near.
  */
 function joinWall(p: Vec2, q: Vec2, from: Vec2 | null, walls: Wall[], reach: number, ignored: (q: Vec2) => boolean): SnapResult | null {
   if (!(reach > 0)) return null;
@@ -91,7 +92,7 @@ function joinWall(p: Vec2, q: Vec2, from: Vec2 | null, walls: Wall[], reach: num
   for (const w of walls) {
     for (const e of [w.a, w.b]) {
       const d = dist(p, e);
-      if (d <= Math.max(reach, w.thickness) && d < bestD && !ignored(e)) {
+      if (d <= Math.max(reach, w.thickness) && d < bestD && !ignored(e) && !(from && samePoint(e, from))) {
         best = { point: { ...e }, kind: 'joint', wallId: w.id };
         bestD = d;
       }
@@ -652,7 +653,8 @@ export class PlanEditor {
     }
     if (opts.preferAngle && opts.from && angled) {
       // Walls: Allowed Angles first [M Creating_Walls]. An end or snap point counts
-      // only on the angle ray; an end within the join distance of the pointer still wins.
+      // only on the angle ray; an end within the join distance of the pointer still
+      // wins, except the corner the wall starts at (a short wall from a corner).
       const from = opts.from;
       const { q, dir } = angled;
       const onRay = (x: Vec2): boolean => dot(sub(x, from), dir) > 0 && Math.abs(cross(dir, sub(x, from))) <= RAY_TOL;
@@ -662,7 +664,7 @@ export class PlanEditor {
         for (const e of [w.a, w.b]) {
           const d = dist(p, e);
           if (d >= bestD || ignored(e)) continue;
-          if ((joints && d < tol && onRay(e)) || (reach > 0 && d <= Math.max(reach, w.thickness))) {
+          if ((joints && d < tol && onRay(e)) || (reach > 0 && d <= Math.max(reach, w.thickness) && !samePoint(e, from))) {
             best = { point: { ...e }, kind: 'joint', wallId: w.id };
             bestD = d;
           }
