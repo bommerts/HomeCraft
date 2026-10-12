@@ -928,7 +928,7 @@ export class CameraViews {
       sunShadows: look.shadows ?? shadows,
       sunlight: look.sunlight !== false,
       background: this.backdropColor(look, backdrop),
-      hideFacing: !!look.hideFacing && !spec.clips.length,
+      hideFacing: !!look.hideFacing,
     };
   }
 

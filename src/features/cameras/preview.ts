@@ -157,7 +157,8 @@ function drawPending(app: App): void {
 function tick(app: App, dt: number): void {
   const path = previewPath(app);
   const run = state.run;
-  if (!path || !run) {
+  // Closing the window (or losing the path) stops the preview.
+  if (!path || !run || !canvas?.isConnected) {
     stopPreview();
     return;
   }
