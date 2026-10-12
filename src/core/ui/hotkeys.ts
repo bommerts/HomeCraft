@@ -162,7 +162,8 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   'window-zoom': ['Shift+Z'], // Zoom [401]
   'window.zoomIn': ['NumAdd'], // [590]
   'window.zoomOut': ['NumSub'], // [403]
-  'window.fillWindow': ['F6'], // Fill Window [404]
+  'layout.fitSheet': ['F6'], // Fill Window [404] (layout)
+  'window.fillWindow': ['F6'],
   'view.fit': ['F6'],
   'window.tileV': ['Shift+F6'], // Tile Vertically [4005]
   'view.split': ['Shift+F6'],
@@ -204,6 +205,7 @@ export const KEY_SCOPES: Readonly<Record<string, KeyScope>> = {
   'layout.draw.circle': 'layout',
   'layout.draw.rect': 'layout',
   'layout.draw.text': 'layout',
+  'layout.fitSheet': 'layout',
   'cameras.orthoOverview': 'model',
   'cameras.orthoFloorOverview': 'model',
   'cameras.perspectiveOverview': 'model',

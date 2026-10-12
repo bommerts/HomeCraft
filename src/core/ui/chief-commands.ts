@@ -413,6 +413,8 @@ registerCommand({
   label: 'Fill Window',
   menu: 'Window',
   run: (app) => {
+    // Chief fills the active window: in a layout, its page (never the plan behind it).
+    if (viewType(app) === 'layout' && commands.get('layout.fitSheet')) return app.runCommand('layout.fitSheet');
     if (in3d(app)) {
       if (commands.get('view.frame3d')) app.runCommand('view.frame3d');
       else app.view3d.frameHouse();

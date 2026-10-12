@@ -212,6 +212,34 @@ describe('Chief X18 hotkeys by view', () => {
     expect(router.hotkeyText('edit.addBreak')).toBe('3');
   });
 
+  it('F6 fills a layout window with its page, never the hidden Floor Plan', async () => {
+    const t = await createTestEditor();
+    expect(router.bindingsForKey('F6', 'layout')[0]).toBe('layout.fitSheet');
+    expect(router.commandForKey('F6', 'plan')).toBe('window.fillWindow');
+    expect(hk.hotkeyText('layout.fitSheet')).toBe('F6');
+    const fitPlan = vi.spyOn(t.editor, 'fitToPlan').mockImplementation(() => {});
+    showView(t, 'layout', 'layout');
+    const ran = appCommands(t);
+    // A layout view is mounted: Fill Window (Layout) can run.
+    const sheet = reg.commands.get('layout.fitSheet')!;
+    const { enabled, run } = sheet;
+    const fitPage = vi.fn();
+    Object.assign(sheet, { enabled: () => true, run: fitPage });
+    try {
+      expect(press(t, 'F6').defaultPrevented).toBe(true);
+      expect(ran).toEqual(['layout.fitSheet']);
+      expect(fitPage).toHaveBeenCalledTimes(1);
+      // Window > Fill Window (the menu, the toolbar) fits the page too.
+      ran.length = 0;
+      t.app.runCommand('window.fillWindow');
+      expect(ran).toEqual(['window.fillWindow', 'layout.fitSheet']);
+      expect(fitPage).toHaveBeenCalledTimes(2);
+    } finally {
+      Object.assign(sheet, { enabled, run });
+    }
+    expect(fitPlan).not.toHaveBeenCalled();
+  });
+
   it('Break Wall (Ctrl+B) leaves walls on a locked or hidden layer alone', async () => {
     await import('./layers-window');
     for (const how of ['locked', 'hidden', 'shown'] as const) {

@@ -1158,7 +1158,7 @@ every view unless a view is named.
 | **Alt+F3** | Drawing Sheet [20064] | `view.drawingSheet` |
 | **Shift+Z** | Zoom [401] | tool `window-zoom` |
 | **Num + / Num -** | Zoom In [590] / Zoom Out [403] (names inferred from the numbers) | `window.zoomIn` / `window.zoomOut` |
-| **F6** | Fill Window [404] [M p.185][T] | `window.fillWindow` |
+| **F6** | Fill Window [404] [M p.185][T] | `window.fillWindow`; `layout.fitSheet` in a layout (the page) |
 | **Shift+F6** | Tile Vertically [4005] [M p.182][T] | `window.tileV` |
 | **F7** | Swap Views [434] [M p.182] | `window.swap` |
 | **Ctrl+Tab / Ctrl+Shift+Tab** | Select Next / Previous Tab [M p.182][T] | `window.nextTab` / `window.prevTab` |

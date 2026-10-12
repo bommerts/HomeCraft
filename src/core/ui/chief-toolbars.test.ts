@@ -170,7 +170,7 @@ describe('Chief hotkeys', () => {
     // Several ids for one action (whichever is registered), or one action per object type.
     const ALTERNATIVES = [
       ['window.closeView', 'view.close', 'cameras.exitView'],
-      ['window.fillWindow', 'view.fit'],
+      ['layout.fitSheet', 'window.fillWindow', 'view.fit'],
       ['window.tileV', 'view.split'],
       ['window.side.library-browser', 'view.libraryBrowser', 'interior.library'],
       ['view3d.mouseTilt', 'view3d.tilt'],
