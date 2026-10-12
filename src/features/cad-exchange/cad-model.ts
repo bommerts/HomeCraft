@@ -8,6 +8,7 @@
 // scaling, hiding layers, copying and deleting are ordinary undoable edits.
 
 import type { Vec2 } from '../../core/geometry';
+import { FOREGROUND } from './color';
 import { arcExtremes, bulgeToArc, type DxfDocument, type DxfShape } from './dxf-parser';
 import { inchesPer, type CadUnit } from './units';
 
@@ -41,7 +42,15 @@ export type CadShape = ShapeBase &
     | { t: 'pt'; x: number; y: number }
   );
 
+/**
+ * Version of the stored colours: 2 = ACI 7 stored as FOREGROUND and white as
+ * true white. Older data stored ACI 7 as #ffffff (see migrateCadColors).
+ */
+export const CAD_DATA_VERSION = 2;
+
 export interface CadData {
+  /** Colour convention (CAD_DATA_VERSION); absent in plans saved before it. */
+  v?: number;
   id: string;
   /** File name it came from. */
   name: string;
@@ -161,7 +170,7 @@ export function toCadData(doc: DxfDocument, id: string, name: string, opts: Conv
     let i = usedLayers.get(nm);
     if (i === undefined) {
       const src = doc.layers.find((l) => l.name === nm);
-      const layer: CadLayer = { name: nm, color: src?.color ?? '#ffffff' };
+      const layer: CadLayer = { name: nm, color: src?.color ?? FOREGROUND };
       const dash = dashStyleOf(src?.ltype, doc.ltypes[(src?.ltype ?? '').toUpperCase()]);
       if (dash) layer.dash = dash;
       if (src?.lw !== undefined) layer.lw = src.lw;
@@ -248,9 +257,31 @@ export function toCadData(doc: DxfDocument, id: string, name: string, opts: Conv
     }
   }
   return {
-    data: { id, name, units: opts.units, layers, shapes: chainLines(out), count: shapes.length, w: r3((ext.maxX - ext.minX) * u), h: r3((ext.maxY - ext.minY) * u) },
+    data: {
+      v: CAD_DATA_VERSION,
+      id,
+      name,
+      units: opts.units,
+      layers,
+      shapes: chainLines(out),
+      count: shapes.length,
+      w: r3((ext.maxX - ext.minX) * u),
+      h: r3((ext.maxY - ext.minY) * u),
+    },
     origin: { x: ext.minX * u, y: -ext.maxY * u },
   };
+}
+
+/**
+ * Bring linework saved before CAD_DATA_VERSION 2 up to date: it stored ACI 7
+ * (black on paper) as white, which now means a white masking fill.
+ */
+export function migrateCadColors(data: CadData): void {
+  if ((data.v ?? 1) >= CAD_DATA_VERSION) return;
+  const fix = (c: string | undefined): string | undefined => (c && c.toLowerCase() === '#ffffff' ? FOREGROUND : c);
+  for (const l of data.layers ?? []) l.color = fix(l.color) ?? FOREGROUND;
+  for (const s of data.shapes ?? []) if (s.c) s.c = fix(s.c);
+  data.v = CAD_DATA_VERSION;
 }
 
 /**

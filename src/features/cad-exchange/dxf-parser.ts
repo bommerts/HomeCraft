@@ -9,7 +9,7 @@
 // stripped), ATTRIB, SOLID, TRACE, 3DFACE, HATCH (solid fills and line
 // patterns, polyline and edge boundaries), POINT, LEADER, INSERT, DIMENSION.
 
-import { ACI_TABLE, rgbToHex } from './color';
+import { ACI_TABLE, FOREGROUND, rgbToHex } from './color';
 
 export interface P {
   x: number;
@@ -20,7 +20,10 @@ export interface DxfLayer {
   name: string;
   /** ACI index (1..255) or 0 when a true colour is used. */
   aci: number;
-  /** Hex colour (#rrggbb) as defined (white stays white). */
+  /**
+   * Hex colour (#rrggbb): ACI 7 (white on a dark CAD screen, black on paper)
+   * is FOREGROUND; true white (ACI 255 or RGB) stays white.
+   */
   color: string;
   /** Layer on (a negative colour number means off). */
   on: boolean;
@@ -1027,7 +1030,8 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
 const ACI_HEX: string[] = ACI_TABLE.map((c) => rgbToHex(c[0], c[1], c[2]));
 
 function aciHex(aci: number): string {
-  return ACI_HEX[aci] ?? '#ffffff';
+  if (aci === 7) return FOREGROUND;
+  return ACI_HEX[aci] ?? FOREGROUND;
 }
 
 function hexOf(n: number): string {
