@@ -547,6 +547,26 @@ function lightRail(p: Parts, x0: number, x1: number, z0: number, z1: number, ex:
   if (ex.right) p.box('door', x1 - 0.5, x1 + 0.25, -1.25, 0, z0 + 0.5, z1 - 0.75);
 }
 
+/** Height and projection of a cabinet base molding. */
+export const BASE_MOLDING = { height: 3.25, out: 0.5 };
+
+/**
+ * Base molding along the front and exposed ends at the bottom of a base or
+ * full height cabinet: on the toe kick face when there is one (no taller than
+ * the toe kick), else on the front of the box, standing proud of the doors.
+ */
+function baseMolding(p: Parts, x0: number, x1: number, zBack: number, zFace: number, toe: number, toeDepth: number, ex: Exposure): void {
+  const h = toe > 0 ? Math.min(BASE_MOLDING.height, toe) : BASE_MOLDING.height;
+  const o = BASE_MOLDING.out;
+  // The toe kick plate's face (set back), else the face of the doors.
+  const zf = toe > 0 ? zFace - T - toeDepth : zFace;
+  const lx = ex.left ? x0 - o : x0;
+  const rx = ex.right ? x1 + o : x1;
+  p.box('door', lx, rx, 0, h, zf, zf + o);
+  if (ex.left) p.box('door', x0 - o, x0, 0, h, zBack, zf);
+  if (ex.right) p.box('door', x1, x1 + o, 0, h, zBack, zf);
+}
+
 /** Shelves for a cabinet's height. */
 function shelfCount(h: number, base: boolean): number {
   if (base) return 1;
@@ -601,6 +621,7 @@ export function buildParts(input: ModelInput): Parts {
   const props = propsOf(o);
   const crownOn = (k.family === 'wall' || k.family === 'tall') && opt(plan, o, 'crown');
   const lightRailOn = k.family === 'wall' && opt(plan, o, 'lightRail');
+  const baseOn = k.family !== 'wall' && k.family !== 'shelf' && k.family !== 'partition' && k.type !== 'fridge' && opt(plan, o, 'baseMolding');
   const extra = (it: FrontItem, r: [number, number, number, number]): void => {
     if (it.kind === 'oven' || it.kind === 'appliance') ovenUnit(p, r[0], r[1], r[2], r[3]);
   };
@@ -679,7 +700,7 @@ export function buildParts(input: ModelInput): Parts {
       const y0 = k.family === 'wall' ? 0 : toe;
       p.box('door', x0, x1, y0, h, zFront - T, zFront);
       p.box('box', x0, x1, y0, h, zBack, zBack + BACK);
-      if (k.family !== 'wall') plinth(p, x0, x1, toe, zBack, zFront, toeDepth);
+      if (k.family !== 'wall') plinth(p, x0, x1, toe, zBack, zFront - T, toeDepth);
       else p.box('box', x0, x1, 0, SIDE, zBack + BACK, zFront - T);
       break;
     }
@@ -737,6 +758,10 @@ export function buildParts(input: ModelInput): Parts {
   if (crownOn && k.type !== 'wall-corner' && k.type !== 'filler') crown(p, x0, x1, h, zBack, zFront, ex);
   if (crownOn && k.type === 'filler') crown(p, x0, x1, h, zBack, zFront, { left: false, right: false });
   if (lightRailOn && k.type !== 'wall-corner') lightRail(p, x0, x1, zBack, zFront, k.type === 'filler' ? { left: false, right: false } : ex);
+  // Base molding on rectangular boxes (special shapes keep their own outline).
+  const rectBox = k.type !== 'corner' && k.type !== 'end' && k.type !== 'shelf-end' && k.type !== 'island';
+  if (baseOn && rectBox) baseMolding(p, x0, x1, zBack, zFront, toe, toeDepth, k.type === 'filler' ? { left: false, right: false } : ex);
+  if (baseOn && k.type === 'island') baseMolding(p, x0, x1, zFront - islandBoxDepth(o), zFront, toe, toeDepth, ex);
   return p;
 }
 

@@ -106,6 +106,8 @@ export interface CabinetProps {
   toeDepth?: number;
   crown?: boolean;
   lightRail?: boolean;
+  /** Base molding along the bottom of the front and exposed ends (on the toe kick when there is one). */
+  baseMolding?: boolean;
   construction?: Construction;
   overlay?: Overlay;
   /** Stile width / separation of framed cabinets. */
@@ -163,6 +165,7 @@ export interface FamilyDefaults {
   backsplashHeight?: number;
   crown?: boolean;
   lightRail?: boolean;
+  baseMolding?: boolean;
   construction?: Construction;
   overlay?: Overlay;
   stile?: number;
@@ -231,6 +234,7 @@ const COMMON: Omit<ResolvedFamily, 'width' | 'depth' | 'height' | 'bottom' | 'to
   backsplashHeight: 4,
   crown: false,
   lightRail: false,
+  baseMolding: false,
   construction: 'framed',
   overlay: 'full',
   stile: 1.5,
@@ -757,6 +761,7 @@ type Resolvable =
   | 'toeDepth'
   | 'crown'
   | 'lightRail'
+  | 'baseMolding'
   | 'construction'
   | 'overlay'
   | 'stile'

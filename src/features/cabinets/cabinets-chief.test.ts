@@ -697,6 +697,30 @@ describe('countertop edge profiles', () => {
   });
 });
 
+describe('base molding', () => {
+  it('runs along the toe kick, or in front of the doors without one, and from the Base defaults', () => {
+    const plain = buildParts({ plan: undefined, o: cab('cab-base', 0, 0) });
+    const onToe = buildParts({ plan: undefined, o: cab('cab-base', 0, 0, {}, { baseMolding: true }) });
+    expect(onToe.triangles).toBeGreaterThan(plain.triangles);
+    // On the toe kick it stays behind the doors and returns along the exposed ends.
+    expect(onToe.bounds().max.z).toBeCloseTo(plain.bounds().max.z);
+    expect(onToe.bounds().min.x).toBeCloseTo(-12.5);
+    const noToe = buildParts({ plan: undefined, o: cab('cab-base', 0, 0, {}, { baseMolding: true, toeKick: false, hardware: 'none' }) });
+    expect(noToe.bounds().max.z).toBeCloseTo(12.5);
+    // Walls never take one; the Base Cabinet Defaults turn it on for new cabinets.
+    expect(opt(withDefaults(emptyPlan(), { base: { baseMolding: true } }), cab('cab-base', 0, 0), 'baseMolding')).toBe(true);
+    expect(opt(withDefaults(emptyPlan(), { base: { baseMolding: true } }), cab('cab-wall', 0, 0), 'baseMolding')).toBe(false);
+  });
+
+  it('continues across automatic fillers', () => {
+    const d = kitchenPlan();
+    d.objects.push(cab('cab-base', 12, 15, {}, { baseMolding: true }), cab('cab-base', 38, 15, {}, { baseMolding: true }));
+    const [f] = fillersFor(d, 'L1');
+    const owner = d.objects.find((o) => o.id === f.owner)!;
+    expect(fillerSolids(d, f, owner)).toHaveLength(3);
+  });
+});
+
 describe('side panels and peninsula backs', () => {
   it('applies Paneled ends and Match Front backs outside the box', () => {
     const o = cab('cab-base', 0, 0, {}, { sides: { left: 'paneled', back: 'match-front' } });

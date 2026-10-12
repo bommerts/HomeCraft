@@ -290,7 +290,9 @@ export function fillerSolids(plan: PlanLike | undefined, f: AutoFiller, owner: P
   const out: FillerSolid[] = [];
   const wall = f.family === 'wall';
   out.push({ pts: panel(0, STD.doorT), y0: f.bottom + (wall ? 0 : f.toe), y1: f.top, slot: 'door' });
-  if (!wall && f.toe > 0) out.push({ pts: panel(f.toeDepth, f.toeDepth + STD.side), y0: f.bottom, y1: f.bottom + f.toe, slot: 'toe' });
+  // The toe kick plate lines up with the cabinets': the toe depth behind the box front (the doors' thickness behind the face).
+  const toeFace = STD.doorT + f.toeDepth;
+  if (!wall && f.toe > 0) out.push({ pts: panel(toeFace, toeFace + STD.side), y0: f.bottom, y1: f.bottom + f.toe, slot: 'toe' });
   if (wall) out.push({ pts: panel(STD.doorT, Math.max(STD.doorT + 0.5, owner.depth - STD.back)), y0: f.bottom, y1: f.bottom + STD.side, slot: 'box' });
   if (f.family !== 'base' && opt(plan, owner, 'crown')) {
     const steps: [number, number, number][] = [
@@ -301,6 +303,12 @@ export function fillerSolids(plan: PlanLike | undefined, f: AutoFiller, owner: P
     for (const [ya, yb, o] of steps) out.push({ pts: panel(-o, 0.01), y0: f.top + ya, y1: f.top + yb, slot: 'door' });
   }
   if (wall && opt(plan, owner, 'lightRail')) out.push({ pts: panel(-0.25, 0.75), y0: f.bottom - 1.25, y1: f.bottom, slot: 'door' });
+  // Base molding continues across the filler (on its toe kick when there is one).
+  if (!wall && opt(plan, owner, 'baseMolding')) {
+    const face = f.toe > 0 ? toeFace : 0;
+    const h = f.toe > 0 ? Math.min(3.25, f.toe) : 3.25;
+    out.push({ pts: panel(face - 0.5, face), y0: f.bottom, y1: f.bottom + h, slot: 'door' });
+  }
   return out;
 }
 

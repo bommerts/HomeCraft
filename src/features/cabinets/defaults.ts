@@ -157,11 +157,10 @@ export function familyFields(app: App, fam: DefaultsFamily): Field[] {
     set: (v) => set((x) => setFamMat(x, ['hardware'], v)),
   });
 
-  if (fam !== 'base') {
-    f.push(heading('Moldings'));
-    f.push({ kind: 'checkbox', label: 'Crown Molding', value: val('crown'), set: (v) => set((x) => (x.crown = v)) });
-    if (fam === 'wall') f.push({ kind: 'checkbox', label: 'Light Rail', value: val('lightRail'), set: (v) => set((x) => (x.lightRail = v)) });
-  }
+  f.push(heading('Moldings'));
+  if (fam !== 'base') f.push({ kind: 'checkbox', label: 'Crown Molding', value: val('crown'), set: (v) => set((x) => (x.crown = v)) });
+  if (fam === 'wall') f.push({ kind: 'checkbox', label: 'Light Rail', value: val('lightRail'), set: (v) => set((x) => (x.lightRail = v)) });
+  if (fam !== 'wall') f.push({ kind: 'checkbox', label: 'Base Molding', value: val('baseMolding'), set: (v) => set((x) => (x.baseMolding = v)) });
 
   f.push(heading('Materials'));
   f.push({

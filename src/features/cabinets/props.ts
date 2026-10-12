@@ -5,7 +5,7 @@
 //   Box Construction  — framed / frameless, overlay, stiles, reveal, blind
 //   Front/Sides/Back  — the face item editor and Show Open options
 //   Door/Drawer       — door and drawer styles, doors, hinge, hardware
-//   Moldings          — crown, light rail
+//   Moldings          — crown, light rail, base molding
 //   Materials         — cabinet finish
 //   Label             — automatic and custom label
 // Shelves and partitions get their own short General panel.
@@ -85,7 +85,7 @@ export function setMat(d: PlanData, o: PlacedObject, slot: Slot, value: string |
   delete d.materials[`${o.id}:${slot}`];
 }
 
-type Inheritable = 'toeKick' | 'crown' | 'lightRail' | 'toeHeight' | 'toeDepth' | 'counterThickness' | 'overhang' | 'backsplashHeight' | 'stile' | 'reveal' | 'overlap';
+type Inheritable = 'toeKick' | 'crown' | 'lightRail' | 'baseMolding' | 'toeHeight' | 'toeDepth' | 'counterThickness' | 'overhang' | 'backsplashHeight' | 'stile' | 'reveal' | 'overlap';
 
 /** The value an option would have without the cabinet's own setting (kind, plan or built-in default). */
 function inherited<K extends Inheritable>(plan: PlanData, o: PlacedObject, key: K): NonNullable<CabinetProps[K]> {
@@ -581,11 +581,16 @@ function cabinetSections(app: App, o: PlacedObject): PropSection[] {
     sections.push({ title: 'Doors & Drawers', order: 9, panel: 'Door/Drawer', fields: df });
   }
 
-  // ======== Moldings
-  if (k.family === 'wall' || k.family === 'tall') {
-    const mf: Field[] = [{ kind: 'checkbox', label: 'Crown molding', value: opt(plan, o, 'crown'), set: (v) => edit((x, d) => setDynamic(x, d, 'crown', v)) }];
+  // ======== Moldings [M p.663]: crown and light rail on wall and full height cabinets, base molding on base and full height ones
+  if (k.type !== 'fridge') {
+    const mf: Field[] = [];
+    if (k.family === 'wall' || k.family === 'tall') mf.push({ kind: 'checkbox', label: 'Crown molding', value: opt(plan, o, 'crown'), set: (v) => edit((x, d) => setDynamic(x, d, 'crown', v)) });
     if (k.family === 'wall') mf.push({ kind: 'checkbox', label: 'Light rail', value: opt(plan, o, 'lightRail'), set: (v) => edit((x, d) => setDynamic(x, d, 'lightRail', v)) });
-    sections.push({ title: 'Moldings', order: 10, panel: 'Moldings', fields: mf });
+    if (k.family !== 'wall') {
+      mf.push({ kind: 'checkbox', label: 'Base molding', value: opt(plan, o, 'baseMolding'), set: (v) => edit((x, d) => setDynamic(x, d, 'baseMolding', v)) });
+      mf.push({ kind: 'info', label: '', value: 'Base molding runs along the bottom of the front and exposed ends, on the toe kick when there is one.' });
+    }
+    if (mf.length) sections.push({ title: 'Moldings', order: 10, panel: 'Moldings', fields: mf });
   }
 
   // ======== Materials

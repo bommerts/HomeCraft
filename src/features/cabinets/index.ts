@@ -879,7 +879,7 @@ export function setCabinetAsDefault(d: PlanData, o: PlacedObject): boolean {
   const c: CabinetDefaults = { ...(d.settings.cabinets ?? {}) };
   const f: FamilyDefaults = { ...(c[fam] ?? {}), width: o.width, depth: o.depth, height: o.height };
   if (fam === 'wall') f.bottom = o.elevation;
-  const keys = ['doorStyle', 'hardware', 'construction', 'overlay', 'stile', 'reveal', 'overlap', 'toeKick', 'toeHeight', 'toeDepth', 'crown', 'lightRail', 'counterThickness', 'overhang', 'backsplash', 'backsplashHeight', 'counterEdge'] as const;
+  const keys = ['doorStyle', 'hardware', 'construction', 'overlay', 'stile', 'reveal', 'overlap', 'toeKick', 'toeHeight', 'toeDepth', 'crown', 'lightRail', 'baseMolding', 'counterThickness', 'overhang', 'backsplash', 'backsplashHeight', 'counterEdge'] as const;
   for (const key of keys) (f as Record<string, unknown>)[key] = opt(d, o, key);
   const ds = propsOf(o).drawerStyle;
   if (ds) f.drawerStyle = ds;
