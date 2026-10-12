@@ -43,7 +43,7 @@ import {
 } from '../../core/registry';
 import { registerEditTool } from '../../core/edit-tools';
 import { formatLength } from '../../core/units';
-import { storeOwners } from './build';
+import { dropOwners, storeOwners } from './build';
 import { buildAllFraming, openBuildFraming } from './dialog';
 import { ROLE_NAMES, storedCount } from './entities';
 import { framingEstimate } from './estimate';
@@ -53,7 +53,7 @@ import { lumber, studStock, typicalSpan } from './lumber';
 import { memberLength, memberRun, type Member, type MemberGroup } from './members';
 import { membersEdges, membersGeometry, outlineGeometry } from './mesh';
 import { derivedFraming, framingModel, isLive } from './model';
-import { isRetained, migrateFramingObjects, normalizeFramingObjects } from './objects';
+import { findStored, isRetained, migrateFramingObjects, normalizeFramingObjects } from './objects';
 import { drawFramingLines, drawFramingPlan } from './plan2d';
 import { framingSettings, migrateFramingSettings, normalizeFramingSettings, platformSettings } from './settings';
 import { setRetained } from './build';
@@ -576,6 +576,41 @@ registerEditTool({
     let n = 0;
     app.store.commit((d) => (n = storeOwners(d, derived, frozen)));
     app.ui.toast(`Framing built: ${n} members.`, 'success');
+  },
+});
+
+/** Wall, platform or roof plane owners of selected built framing members (drawn members have none). */
+function parentOwners(app: App, refs: EntityRef[]): string[] {
+  const out = new Set<string>();
+  for (const r of refs) {
+    if (r.type !== 'framing-member') continue;
+    const owner = findStored(app.store.data, r.id)?.owner;
+    if (owner && !isRetained(app.store.data, owner)) out.add(owner);
+  }
+  return [...out];
+}
+
+registerEditTool({
+  id: 'framing.buildParent',
+  label: 'Build Framing for Parent Object(s)',
+  icon: 'framing.settings',
+  order: 331,
+  types: ['framing-member'],
+  description: 'Rebuild the framing of the wall, floor or ceiling platform, or roof plane the selected framing members were built for. Edits to that framing are replaced.',
+  enabled: (app, refs) => parentOwners(app, refs).length > 0,
+  run: (app, refs) => {
+    const owners = new Set(parentOwners(app, refs));
+    if (!owners.size) return;
+    const derived = derivedFraming(app).members;
+    let n = 0;
+    app.store.commit((d) => {
+      // An owner that produces no framing any more just loses its old members.
+      const producing = new Set([...owners].filter((o) => derived.some((m) => m.owner === o)));
+      dropOwners(d, (o) => owners.has(o) && !producing.has(o));
+      n = storeOwners(d, derived, producing);
+    });
+    app.select(null);
+    app.ui.toast(`Framing rebuilt: ${n} members.`, 'success');
   },
 });
 

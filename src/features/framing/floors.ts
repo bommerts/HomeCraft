@@ -48,10 +48,12 @@ export function floorJoistSize(s: FramingSettings, level: Level): string {
 /** Does this level's floor get a framed platform? */
 export function hasFloorFraming(store: PlanStore, level: Level, s: FramingSettings): boolean {
   if (store.levelBelow(level.id)) return true;
+  // A foundation or basement at the bottom of the plan stands on a slab, whatever Build floor framing says.
+  if (level.kind !== 'floor') return false;
   if (s.frameFirstFloor === 'yes') return true;
   if (s.frameFirstFloor === 'no') return false;
   // Lowest level: framed over a crawlspace when finished grade is below the floor structure.
-  return level.kind === 'floor' && gradeOf(store.data.settings) < level.elevation - level.floorThickness + 0.5;
+  return gradeOf(store.data.settings) < level.elevation - level.floorThickness + 0.5;
 }
 
 /** Distance from a wall's centreline to the outer face of its stud layer, toward `out`. */

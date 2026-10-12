@@ -303,6 +303,24 @@ describe('floor framing', () => {
     const r = frameFloorsAndCeilings(storeOf(d), S);
     expect(r.members.filter((m) => m.role === 'floor-joist' && m.a.y < 0).length).toBe(13);
   });
+
+  it('never frames the slab of a foundation or basement at the bottom of the plan', () => {
+    // Build floor framing "Always" means Floor 1; a foundation level below it is concrete.
+    const d = box();
+    const foundation = addLevel(d, 'below');
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 186.5, y: 0 },
+      { x: 186.5, y: 138.5 },
+      { x: 0, y: 138.5 },
+    ];
+    for (let i = 0; i < 4; i++) addWall(d, foundation.id, pts[i], pts[(i + 1) % 4], 8, 30, { kind: 'foundation' });
+    const r = frameFloorsAndCeilings(storeOf(d), { ...S, frameFirstFloor: 'yes' });
+    expect(r.bays.has(`floor:${foundation.id}`)).toBe(false);
+    // Floor 1 is framed on the foundation, as before.
+    expect(r.bays.has('floor:L1')).toBe(true);
+    expect(r.members.some((m) => m.owner === `floor:${foundation.id}`)).toBe(false);
+  });
 });
 
 describe('roof framing', () => {
