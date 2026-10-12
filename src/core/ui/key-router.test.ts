@@ -70,6 +70,21 @@ function recordCommands(t: TestEditor): string[] {
   return ran;
 }
 
+/** Run commands like App.runCommand (src/main.ts): a drag's preview is dropped first, errors are caught. Returns the ids run. */
+function appCommands(t: TestEditor): string[] {
+  const ran: string[] = [];
+  (t.app as any).runCommand = (id: string) => {
+    ran.push(id);
+    if (t.app.store.previewing) t.editor.cancelPending();
+    try {
+      void reg.commands.get(id)?.run(t.app);
+    } catch {
+      // App.runCommand shows a toast (a dialog command without a DOM here)
+    }
+  };
+  return ran;
+}
+
 /** Make the active view a 3D camera tab (or another kind). */
 function showView(t: TestEditor, kind: string, layout: string): void {
   (t.app as any).views.active = { kind, id: kind };
@@ -276,6 +291,34 @@ describe('hold keys during a mouse gesture', () => {
     press(t, 'Escape');
     t.up(P(120, 60));
     expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+  });
+
+  it('runs no Ctrl or Alt hotkey while a selection is dragged with Ctrl or Alt held', async () => {
+    const t = await createTestEditor();
+    const id = wallSelected(t);
+    const ran = appCommands(t);
+    t.move(P(120, 0), { buttons: 0 });
+    t.down(P(120, 0));
+    t.move(P(120, 30));
+    t.move(P(120, 60), { ctrl: true });
+    expect(t.editor.dragging).toBe(true);
+    // Ctrl (unrestricted) and X (Resize) are both Chief hold keys mid-drag: Ctrl+X is not Cut.
+    press(t, 'Control', { ctrl: true, code: 'ControlLeft' });
+    for (const k of ['x', 'd', 'b', 'a', 'v', 'n', ' ']) expect(press(t, k, { ctrl: true, code: k === ' ' ? 'Space' : undefined }).defaultPrevented).toBe(true);
+    for (const k of ['q', 'l', 'F2', 'F3']) expect(press(t, k, { alt: true }).defaultPrevented).toBe(true);
+    expect(press(t, 'v', { ctrl: true, alt: true }).defaultPrevented).toBe(true);
+    expect(ran).toEqual([]);
+    expect(t.app.tool).toBe('select');
+    expect(t.sel()).toEqual([id]);
+    expect(t.editor.dragging).toBe(true);
+    expect(t.walls()).toHaveLength(1);
+    // Esc still cancels the drag.
+    press(t, 'Escape');
+    t.up(P(120, 60));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    // Once the button is up the hotkeys work again.
+    press(t, 'a', { ctrl: true });
+    expect(ran).toEqual(['edit.selectAll']);
   });
 
   it('still sends typed wall lengths to the wall tool while drawing', async () => {

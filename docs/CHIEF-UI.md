@@ -1191,7 +1191,7 @@ key): Ctrl+Shift+Z redo, Backspace delete, PageUp / PageDown floor up /
 down, Ctrl+F4 close view, the layout's - = + and Home zoom, the Materials
 List's Ctrl+F find, the walk-through's W A S D.
 
-**Hold-keys while dragging an edit handle or drawing.** These are temporary edit behaviours [M p.253–256, p.190–192]. While a mouse button is held in a drag, draw or marquee, the key router never runs a hotkey for a letter, digit, Space, Del, Tab, Enter or Ctrl+Z / Ctrl+Y (so holding Shift and pressing Z mid-drag is not Zoom); the active tool still gets typed lengths and Tab first, and Esc still cancels.
+**Hold-keys while dragging an edit handle or drawing.** These are temporary edit behaviours [M p.253–256, p.190–192]. While a mouse button is held in a drag, draw or marquee, the key router never runs a hotkey for a letter, digit, Space, Del, Tab, Enter or any Ctrl or Alt combination (so holding Shift and pressing Z mid-drag is not Zoom, and Ctrl+X with Ctrl held is not Cut); the active tool still gets typed lengths and Tab first, and Esc still cancels.
 
 | Hold | Effect | Our support |
 |---|---|---|

@@ -619,7 +619,7 @@ Notes on some of these:
   (Shift+M: Down One Floor in plan, Page Down in a layout). The one key
   router is `routeKey` (core/ui/chief-hotkeys.ts): workspace view
   `keyDown`, the plan tool's `keyDown` (Floor Plan active only), the hold-key
-  gate (no letter, digit, Delete, Tab, Enter or Ctrl+Z/Y hotkey runs while
+  gate (no letter, digit, Delete, Tab, Enter, Ctrl or Alt hotkey runs while
   `editor.gestureActive`), the keymap, then the plan editing keys. A
   command's own `key` and a feature's key never take an X18 key
   (`X18_RESERVED_KEYS`); tools' own single-letter `key`s apply only with

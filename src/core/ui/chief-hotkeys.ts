@@ -7,7 +7,7 @@
 // a field, in this order: the walk-through's own keys, the workspace view in
 // front (layout, materials list), the active plan tool (typed lengths, Tab =
 // Enter Coordinates) when the Floor Plan is the active view, the hold-key
-// gate (no letter, digit, Delete, Tab, Enter or Ctrl+Z/Y hotkey runs while a
+// gate (no letter, digit, Delete, Tab, Enter, Ctrl or Alt hotkey runs while a
 // mouse gesture is in progress), the hotkeys (resolveKey), then the plan
 // editing keys (Esc, Delete, arrows).
 //
@@ -308,10 +308,15 @@ export function commandForKey(key: string, view: KeyView = 'plan'): string | und
   return bindingsForKey(key, view)[0];
 }
 
-/** Keys that never run a hotkey while a mouse gesture is in progress: letters, digits, Space, Delete, Tab, Enter, Ctrl+Z / Ctrl+Y. */
+/**
+ * Keys that never run a hotkey while a mouse gesture is in progress: letters,
+ * digits, Space, Delete, Tab, Enter, and any key with Ctrl, Alt or Meta down
+ * except Esc. Ctrl and Alt are hold keys mid-drag (unrestricted, alternate),
+ * so Ctrl+X while dragging with Ctrl held is Resize, not Cut.
+ */
 function heldDuringGesture(e: KeyboardEvent): boolean {
   const k = eventKey(e);
-  if (e.ctrlKey || e.metaKey) return !e.altKey && (k === 'z' || k === 'y');
+  if (e.ctrlKey || e.metaKey || e.altKey) return k !== 'escape';
   return k.length === 1 || k === 'space' || k === 'delete' || k === 'backspace' || k === 'tab' || k === 'enter';
 }
 
@@ -374,7 +379,7 @@ export function routeKey(app: App, e: KeyboardEvent): void {
     e.preventDefault();
     return;
   }
-  // During a drag, Chief's hold keys (S, Z, X, C, F, 1...) and Shift+letters never run hotkeys.
+  // During a drag, Chief's hold keys (S, Z, X, C, F, 1...), Shift+letters and Ctrl/Alt combinations never run hotkeys.
   if (gestureActive(app) && heldDuringGesture(e)) {
     e.preventDefault();
     return;
