@@ -17,6 +17,7 @@ import { isTyping } from '../../core/ui/shell';
 import { viewColors } from '../../core/view-colors';
 import { resolveCeiling } from '../ceilings/resolve';
 import { ceilingPlatform, joistDepth, sectionCaps, sliceMesh, type CapSlab, type CapWall, type SlicePlane, type SlicePolygon } from './caps';
+import type { SectionNotes } from './notes';
 import {
   cameraDefaults,
   findCamera,
@@ -339,7 +340,7 @@ export class CameraViews {
     if (spec.caps) {
       this.caps = this.buildCaps(spec.caps);
       if (this.caps) v.scene.add(this.caps);
-    }
+    } else this.capPoints = [];
     // Lighting (remember the sun's shadow setting when leaving the plain view).
     if (prev === NO_SPEC && spec !== NO_SPEC) this.savedSun = v.sun.castShadow;
     v.sun.castShadow = spec === NO_SPEC ? this.savedSun : spec.sunShadows && this.savedSun;
@@ -398,15 +399,23 @@ export class CameraViews {
       before.apply(scene, args);
       try {
         this.beforeRender();
+        // A section view's annotations show when its camera is rendered (live, thumbnail or layout sheet).
+        this.notes?.show(args[2]);
       } catch (err) {
         console.error('Camera view render setup failed', err);
       }
     };
     scene.onAfterRender = (...args: Parameters<THREE.Scene['onAfterRender']>) => {
+      this.notes?.hide();
       this.afterRender();
       after.apply(scene, args);
     };
   }
+
+  /** Annotations of section views (notes.ts), set by the feature's init. */
+  notes: SectionNotes | null = null;
+  /** Corners of the cut faces of the active section view, as (t along the cut line, height), for snapping. */
+  capPoints: Vec2[] = [];
 
   private beforeRender(): void {
     const s = this.spec;
@@ -494,7 +503,7 @@ export class CameraViews {
     const r = Math.max(sphere.radius, 120);
     const vFov = THREE.MathUtils.degToRad(cam.fov);
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * cam.aspect);
-    const distance = (r / Math.sin(Math.min(vFov, hFov) / 2)) * 1.02;
+    const distance = (r / Math.sin(Math.min(vFov, hFov) / 2)) * 1.06;
     v.orbit.target.copy(sphere.center);
     cam.position.copy(sphere.center).addScaledVector(FRONT_DIR, distance);
     cam.lookAt(v.orbit.target);
@@ -668,6 +677,10 @@ export class CameraViews {
     const { u } = lineFrame(sec.a, sec.b);
     const dir = sectionDirection(sec.a, sec.b, sec.look);
     const polys = this.sliceStructure({ origin: [sec.a.x, 0, sec.a.y], normal: [dir.x, 0, dir.y], u: [u.x, 0, u.y], v: [0, 1, 0] });
+    const pts: Vec2[] = [];
+    for (const r of rects) pts.push({ x: r.t0, y: r.y0 }, { x: r.t1, y: r.y0 }, { x: r.t1, y: r.y1 }, { x: r.t0, y: r.y1 });
+    for (const poly of polys) for (const ring of [poly.outer, ...poly.holes]) pts.push(...ring);
+    this.capPoints = pts;
     if (!rects.length && !polys.length) return null;
     const off = 0.25;
     const pos: number[] = [];
@@ -1952,6 +1965,7 @@ export class CameraViews {
     out.width = width;
     out.height = height;
     const savedOverride = this.overrideFn;
+    if (this.notes) this.notes.renderingCam = cam.id;
     try {
       this.applySpec(spec);
       if (spec.indoorFill) v.indoorFill.intensity = spec.indoorFill;
@@ -1964,6 +1978,7 @@ export class CameraViews {
       console.error('Camera thumbnail failed', err);
       return null;
     } finally {
+      if (this.notes) this.notes.renderingCam = null;
       r.setPixelRatio(prevRatio);
       // The canvas's CSS size was never touched (it may be locked for a recording).
       r.setSize(prevSize.x, prevSize.y, false);

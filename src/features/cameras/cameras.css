@@ -87,12 +87,12 @@
   align-items: center;
   gap: 8px;
   padding: 4px 6px 4px 10px;
-  background: rgba(24, 24, 27, 0.86);
-  color: #fff;
-  border-radius: 8px;
+  background: var(--hud-bg, rgba(24, 24, 27, 0.86));
+  color: var(--hud-text, #fff);
+  border-radius: 0;
   font-size: 12px;
   font-weight: 600;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
 }
 
 .cam-rec-dot {
@@ -101,6 +101,12 @@
   border-radius: 50%;
   background: #ef4444;
   animation: cam-rec-blink 1s ease-in-out infinite;
+}
+
+/* Pause Recording: a steady amber light. */
+.cam-rec.paused .cam-rec-dot {
+  background: #f59e0b;
+  animation: none;
 }
 
 .cam-rec-time {
@@ -112,9 +118,9 @@
 .cam-rec button {
   padding: 2px 9px;
   font-size: 12px;
-  background: #fff;
-  color: #18181b;
-  border-color: #fff;
+  background: var(--chrome-raised, #fff);
+  color: var(--text, #18181b);
+  border-color: var(--chrome-border, #fff);
 }
 
 @keyframes cam-rec-blink {

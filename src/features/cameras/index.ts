@@ -25,6 +25,7 @@ import { openDefaultsSection } from '../../core/ui/defaults-dialog';
 import { findCamera, findPath, pathsOf, viewOf, type ElevationSide } from './data';
 import './entities';
 import { formatDuration, samplePath } from './math';
+import { NOTE_TOOLS, SectionNotes, setNotesController } from './notes';
 import { invalidateThumb } from './panel';
 import { maxPanoramaWidth, panoramaOrigin, PANORAMA_SIZES, renderPanorama } from './panorama';
 import { createOrbitalPath, Player } from './playback';
@@ -670,6 +671,20 @@ registerFeature({
     const player = new Player(app, views, recorder);
     const vr = new VRSessionManager(app, views);
     setRuntime({ views, recorder, player, vr });
+    // Annotating section and elevation views: Manual Dimension, Text and Draw Line work in them.
+    const notes = new SectionNotes(app, views);
+    views.notes = notes;
+    setNotesController(notes);
+    const coreSetTool = app.setTool.bind(app);
+    app.setTool = (id: string) => {
+      const kind = NOTE_TOOLS[id];
+      if (kind && notes.sectionInFront()) {
+        notes.arm(kind);
+        return;
+      }
+      notes.disarm();
+      coreSetTool(id);
+    };
     views.showBar = prefs(app).infoBar;
     views.barExtras.push((bar, view) => barExtras(app, bar, view));
     const refresh = (): void => app.ui.refreshPanels();
