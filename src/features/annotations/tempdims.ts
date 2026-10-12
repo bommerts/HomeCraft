@@ -51,7 +51,7 @@ export function rayCast(polys: Vec2[][], p: Vec2, dir: Vec2, maxT = REACH): { at
 }
 
 /** Distances from a library object's four sides to the nearest wall surfaces (wall polygons = plan outlines). */
-export function objectTempDims(o: PlacedObject, wallPolys: Vec2[][]): TempDim[] {
+export function objectTempDims(o: PlacedObject, wallPolys: Vec2[][], reach = REACH): TempDim[] {
   const { ux, uy } = objectAxes(o);
   const c = { x: o.x, y: o.y };
   const out: TempDim[] = [];
@@ -64,7 +64,7 @@ export function objectTempDims(o: PlacedObject, wallPolys: Vec2[][]): TempDim[] 
   for (const s of sides) {
     // A quarter of the way along the side, clear of the object's own size labels.
     const origin = add(add(c, scale(s.dir, s.half)), scale(s.along, -s.alongHalf * 0.5));
-    const hit = rayCast(wallPolys, add(origin, scale(s.dir, -0.01)), s.dir);
+    const hit = rayCast(wallPolys, add(origin, scale(s.dir, -0.01)), s.dir, reach);
     if (!hit) continue;
     const value = dist(origin, hit.at);
     if (value < 0.05) continue;
@@ -113,7 +113,7 @@ export function openingTempDims(ix: WallIndex, o: Opening, openings: Opening[], 
 }
 
 /** Surface-to-surface distances from a wall to the nearest parallel wall on each side. */
-export function wallTempDims(ix: WallIndex, w: Wall): TempDim[] {
+export function wallTempDims(ix: WallIndex, w: Wall, reach = REACH): TempDim[] {
   const u = wallU(w);
   const n = perp(u);
   const L = dist(w.a, w.b);
@@ -125,7 +125,7 @@ export function wallTempDims(ix: WallIndex, w: Wall): TempDim[] {
     if (Math.abs(vu.x * u.y - vu.y * u.x) > 0.0175) continue; // not parallel (1°)
     const dc = dot(sub(v.a, w.a), n);
     const gap = Math.abs(dc) - h - v.thickness / 2;
-    if (gap < 0.5 || gap > REACH) continue;
+    if (gap < 0.5 || gap > reach) continue;
     const ta = dot(sub(v.a, w.a), u);
     const tb = dot(sub(v.b, w.a), u);
     const s0 = Math.max(0, Math.min(ta, tb));

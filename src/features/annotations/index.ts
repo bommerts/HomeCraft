@@ -1,23 +1,26 @@
-// Annotations: dimensions (manual, end-to-end, interior, angular, tape
-// measure, auto exterior and interior, temporary dimensions you can type
-// into), text, callouts, labels, arrows, the north arrow and revision
-// clouds. Menu Annotate > Dimensions / Text; toolbar groups Dimensions and
-// Text; layers dimensions, dimensions-auto, text and annotations; and a
-// "Dimensioned Plan" layer set.
+// Annotations, as in Chief X18's CAD menu: dimensions (Manual, End-to-End,
+// Point to Point, Interior, Baseline, Running, Centerline, Angular, Tape
+// Measure; Auto Exterior and Auto Room Dimensions with Auto Refresh;
+// temporary dimensions you can type into), text and rich text, leader
+// lines, callouts, markers, notes and note schedules, text lines with
+// arrows, labels, the north pointer and revision clouds; Dimension Defaults
+// and Text, Callouts and Markers defaults (text styles, note types); Find/
+// Replace Text. Layers dimensions, dimensions-auto, text and annotations,
+// and a "Dimensioned Plan" layer set.
 
-import { registerDefaultsSection, registerFeature, registerLayer, registerPrefsSection, registerToolGroup } from '../../core/registry';
-import { formatLength } from '../../core/units';
+import { registerFeature, registerLayer, registerPrefsSection, registerToolGroup } from '../../core/registry';
 import './data';
 import './draw';
 import './dim-entity';
 import './anno-entity';
 import './dim-tools';
 import './anno-tools';
+import './dim-defaults';
+import './text-defaults';
 import './overlay';
 import { closeInlineEditors } from './inline';
-import { dimDefaultsFields, TEMP_DIMS_PREF, tempDimsOn } from './dim-tools';
-import { textSizeDefault } from './data';
-import { TEXT_SIZES } from './types';
+import { dimPick } from './dim-entity';
+import { TEMP_DIMS_PREF, tempDimsOn } from './dim-tools';
 
 registerLayer({ id: 'dimensions', name: 'Dimensions', group: 'Annotation', order: 80 });
 registerLayer({ id: 'dimensions-auto', name: 'Auto Dimensions', group: 'Annotation', order: 81 });
@@ -26,36 +29,6 @@ registerLayer({ id: 'annotations', name: 'Arrows, North Arrow & Clouds', group: 
 
 registerToolGroup({ id: 'dimensions', label: 'Dimensions', order: 80 });
 registerToolGroup({ id: 'text', label: 'Text', order: 85 });
-
-registerDefaultsSection({
-  id: 'dimensions',
-  title: 'Dimensions',
-  order: 80,
-  fields: (app) => dimDefaultsFields(app),
-});
-
-registerDefaultsSection({
-  id: 'text',
-  title: 'Text',
-  order: 85,
-  fields: (app) => [
-    {
-      kind: 'select',
-      label: 'Text size',
-      value: String(textSizeDefault(app.store.data.settings)),
-      options: [
-        ...TEXT_SIZES.map((t) => ({ value: String(t.value), label: `${t.label} (${formatLength(t.value)})` })),
-        ...(TEXT_SIZES.some((t) => t.value === textSizeDefault(app.store.data.settings))
-          ? []
-          : [{ value: String(textSizeDefault(app.store.data.settings)), label: formatLength(textSizeDefault(app.store.data.settings)) }]),
-      ],
-      set: (v) =>
-        app.store.commit((d) => {
-          d.settings.textDefaults = { ...(d.settings.textDefaults ?? { size: 6 }), size: Number(v) };
-        }),
-    },
-  ],
-});
 
 registerPrefsSection({
   id: 'annotations',
@@ -68,6 +41,12 @@ registerPrefsSection({
       value: tempDimsOn(app),
       set: (v) => app.prefs.set(TEMP_DIMS_PREF, v),
     },
+    {
+      kind: 'checkbox',
+      label: 'Dimension Line Separation Snaps (moved lines snap to the First Line Offset and Line Separation)',
+      value: app.prefs.get('dimSeparationSnaps') !== false,
+      set: (v) => app.prefs.set('dimSeparationSnaps', v),
+    },
   ],
 });
 
@@ -77,5 +56,9 @@ registerFeature({
     // An open inline editor never outlives a tool change, a new plan or a floor change.
     app.editor.onToolChange(() => closeInlineEditors(true));
     app.store.onLoad(() => closeInlineEditors(false));
+    // Edit Extensions mode ends when the selection changes.
+    app.editor.onSelectionChange(() => {
+      if (dimPick.editExt && !(app.selection.length === 1 && app.selection[0].id === dimPick.editExt)) dimPick.editExt = null;
+    });
   },
 });
