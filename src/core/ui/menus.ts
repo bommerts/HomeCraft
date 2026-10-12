@@ -394,8 +394,9 @@ export class MenuBar {
     const ch = e.key.length === 1 ? e.key : '';
     if (!this.isOpen) {
       // Alt+letter opens that menu, unless it is a hotkey here (Chief: hotkeys win over access keys).
+      // A held key's repeats never open one: a held hotkey runs once and the router uses its repeats.
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^[a-z0-9]$/i.test(ch)) {
-        if (this.dragging() || (!isTyping(e) && resolveKey(this.app, e)?.run)) return;
+        if (e.repeat || this.dragging() || (!isTyping(e) && resolveKey(this.app, e)?.run)) return;
         const i = this.topForChar(ch);
         if (i >= 0) {
           e.preventDefault();

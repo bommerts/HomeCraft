@@ -414,6 +414,14 @@ describe('the menu bar and Alt (kb-08)', () => {
     bar.onKeyDown(keyEvent('l', { alt: true }));
     expect(bar.openMenu).not.toHaveBeenCalled();
     expect(router.resolveKey(t.app, keyEvent('l', { alt: true }))?.id).toBe('leader-line');
+    // Held past the keyboard's repeat delay: the repeats never open the menu either,
+    // they go on to the router, which uses them without running Leader Line again.
+    const held = keyEvent('l', { alt: true, repeat: true });
+    bar.onKeyDown(held);
+    expect(bar.openMenu).not.toHaveBeenCalled();
+    expect(held.defaultPrevented).toBe(false);
+    expect(press(t, 'l', { alt: true, repeat: true }).defaultPrevented).toBe(true);
+    expect(t.app.tool).toBe('select');
   });
 });
 
