@@ -197,6 +197,88 @@ describe('gestures', () => {
   });
 });
 
+describe('lost and cancelled presses', () => {
+  /** A pointercancel (the system took the pointer): no button is reported, and no pointerup follows. */
+  const cancel = (t: TestEditor, p: { x: number; y: number }): void => t.pointer('pointercancel' as never, p, { button: -1, buttons: 0 });
+
+  it('a pointercancel during a right press ends it: keys are not held back and the next click is an ordinary click', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-click');
+    let menus = 0;
+    t.editor.onContextClick = () => void (menus += 1);
+    log.length = 0;
+    t.down(P(0, 0), { button: 2 });
+    expect(t.editor.gestureActive).toBe(true);
+    cancel(t, P(0, 0));
+    expect(t.editor.gestureActive).toBe(false);
+    expect(t.editor.handleKey(keyEvent('Delete'))).toBe(false);
+    expect(t.editor.handleKey(keyEvent('z', { ctrl: true }))).toBe(false);
+    // The harness still counts the right button as held: give the real buttons.
+    t.pointer('pointerdown', P(10, 0), { button: 0, buttons: 1 });
+    t.pointer('pointerup', P(10, 0), { button: 0, buttons: 0 });
+    expect(log).toEqual(['down 0', 'up 0']);
+    expect(menus).toBe(0);
+  });
+
+  it('a pointercancel never ends the selection; it cancels the tool gesture without a pointerUp', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(120, 0));
+    // A press on empty space (a marquee waiting for a drag) cancelled by the system.
+    t.down(P(300, 300));
+    cancel(t, P(300, 300));
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    expect(t.editor.gestureActive).toBe(false);
+    // A drawing tool's drag: cancel(), never pointerUp.
+    t.setTool('test-draw');
+    log.length = 0;
+    t.pointer('pointerdown', P(0, 0), { button: 0, buttons: 1 });
+    t.pointer('pointermove', P(30, 0), { buttons: 1 });
+    cancel(t, P(30, 0));
+    expect(log).toEqual(['down 0 0,0', 'move 30,0', 'cancel']);
+    expect(t.editor.gestureActive).toBe(false);
+  });
+
+  it('a press carrying one button after a lost release starts a new gesture, not a two-button cancel', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    // A tool without rightDrag (as the camera tools, whose right drags rendering/alternate.ts relays as left drags).
+    const relay: string[] = [];
+    registerTool({
+      id: 'test-relay',
+      label: 'Relay probe',
+      pointerDown: (_app, e) => void relay.push(`down ${e.button} ${fmt(e.p)}`),
+      pointerMove: (_app, e) => void relay.push(`move ${fmt(e.p)}`),
+      pointerUp: (_app, e) => void relay.push(`up ${e.button} ${fmt(e.p)}`),
+      cancel: () => void relay.push('cancel'),
+    });
+    t.setTool('test-relay');
+    let menus = 0;
+    t.editor.onContextClick = () => void (menus += 1);
+    // The right button goes down; a left press (one button) arrives while the editor still has the right press.
+    t.down(P(0, 0), { button: 2 });
+    t.pointer('pointerdown', P(0, 0), { button: 0, buttons: 1 });
+    t.move(P(10, 0), { buttons: 2 });
+    t.move(P(20, 0), { buttons: 2 });
+    t.pointer('pointerup', P(20, 0), { button: 0, buttons: 0 });
+    t.pointer('pointerup', P(20, 0), { button: 2, buttons: 0 });
+    expect(relay).toEqual(['down 0 0,0', 'move 10,0', 'move 20,0', 'up 0 20,0']);
+    expect(menus).toBe(0);
+    expect(t.editor.gestureActive).toBe(false);
+  });
+
+  it('a press that does carry two buttons is still a two-button cancel', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-draw');
+    log.length = 0;
+    t.down(P(0, 0));
+    t.down(P(0, 0), { button: 2 });
+    t.up(P(0, 0));
+    t.up(P(0, 0), { button: 2 });
+    expect(log).toEqual(['down 0 0,0', 'cancel']);
+  });
+});
+
 describe('keys', () => {
   it('Space goes to the tool first (a typed length "12 6"), then means Select Objects', async () => {
     const t = await createTestEditor({ zoom: 1 });

@@ -297,7 +297,7 @@ export class PlanEditor {
     canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
     canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
     canvas.addEventListener('pointerup', (e) => this.onPointerUp(e));
-    canvas.addEventListener('pointercancel', (e) => this.onPointerUp(e));
+    canvas.addEventListener('pointercancel', (e) => this.onPointerCancel(e));
     canvas.addEventListener('dblclick', (e) => this.onDoubleClick(e));
     canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -783,18 +783,23 @@ export class PlanEditor {
     this.mouse = this.screenToPlan(sp.x, sp.y);
     this.lastPointer = e;
     const buttons = e.buttons ?? 0;
+    const twoButtons = (buttons & (buttons - 1)) !== 0;
     // After two buttons, wait until every button is up (a lone press means we missed the last release).
-    if (this.chorded && (buttons & (buttons - 1)) !== 0) return;
+    if (this.chorded && twoButtons) return;
     this.chorded = false;
-    // A left press while the last one never got its release (it happened outside): start over.
-    if (this.leftDown && e.button === 0) {
-      this.leftDown = null;
-      this.cancelPending();
-    }
-    // Chief: any two mouse buttons pressed at the same time cancel, like Esc.
-    if (this.pan || this.leftDown || this.rightDown) {
+    // Chief: any two mouse buttons pressed at the same time cancel, like Esc. A
+    // mouse reports a second button as a pointermove; a press that carries two counts too.
+    if (twoButtons) {
       this.chord();
       return;
+    }
+    // A press while the last one never got its release (it happened outside, or
+    // rendering/alternate.ts relays a right drag as a left one): start over.
+    if (this.pan || this.leftDown || this.rightDown) {
+      this.pan = null;
+      this.leftDown = null;
+      this.rightDown = null;
+      this.cancelPending();
     }
     // Chief: middle-drag pans; a right click selects and opens the contextual menu.
     if (e.button === 1) {
@@ -903,7 +908,7 @@ export class PlanEditor {
       } else if (!rd.moved) this.rightClick(e);
       return;
     }
-    // A left gesture ended by another button (or cancelled by the system): both were held.
+    // A left gesture ended by another button: both were held.
     if (this.leftDown && e.button !== 0) {
       this.chord();
       if (!e.buttons) this.chorded = false;
@@ -935,6 +940,15 @@ export class PlanEditor {
     this.rightDown = null;
     this.pan = null;
     this.cancelPending();
+    this.cancelTool();
+    if (!dragging) this.setSelection(null);
+    this.canvas.style.cursor = this.toolPointer();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  /** Abort the active tool's gesture or chain: its cancel(), else its Esc (Select Objects has pending only). */
+  private cancelTool(): void {
     const t = this.currentTool();
     try {
       if (t?.cancel) t.cancel(this.app);
@@ -942,7 +956,27 @@ export class PlanEditor {
     } catch (err) {
       console.error(err);
     }
-    if (!dragging) this.setSelection(null);
+  }
+
+  /**
+   * The system took the pointer (pointercancel): the press is over without a
+   * release. The Select drag or marquee is dropped and a tool that got the
+   * press is cancelled (no pointerUp); unlike two buttons, the selection stays.
+   */
+  private onPointerCancel(e: PointerEvent): void {
+    try {
+      if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    this.lastPointer = e;
+    const pressed = !!this.leftDown || !!this.rightDown?.drawing;
+    this.leftDown = null;
+    this.rightDown = null;
+    this.pan = null;
+    this.chorded = false;
+    this.cancelPending();
+    if (pressed) this.cancelTool();
     this.canvas.style.cursor = this.toolPointer();
     this.updateStatus();
     this.requestDraw();
@@ -1055,7 +1089,9 @@ export class PlanEditor {
     // Chief's hold keys apply at once mid-drag: Shift (45°/90°), Ctrl (unrestricted), Alt.
     if (MODIFIER_KEYS.has(e.key)) {
       if (holdModifiers(e)) this.repeatMove(e);
-      // Taken while a button is down (a lone Alt must not open the menu bar mid-drag).
+      // Taken while a button is down, so the shell routes nothing for it. The HTML
+      // menu bar (core/ui/menus.ts) sees Alt first, in the capture phase, so it must
+      // check gestureActive itself before a lone Alt focuses the bar.
       return this.gestureActive;
     }
     // S held suspends Object Snaps (Chief): while hovering before a click, between
