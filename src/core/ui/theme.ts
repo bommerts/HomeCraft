@@ -294,6 +294,18 @@ registerPrefsSection({
   },
 });
 
+// Chief's Snap Distance (Preferences > Snap Properties > Options): how near a click selects and snaps take hold.
+registerPrefsSection({
+  id: 'snap-distance',
+  title: 'Options',
+  order: 2,
+  path: ['Snap Properties'],
+  keywords: ['snap', 'distance', 'select', 'pixels'],
+  fields: (a) => [
+    { kind: 'number', label: 'Snap distance', value: editPrefs(a.prefs).snapDistance, min: 1, max: 50, step: 1, unit: 'px', set: (v) => setEdit(a, { snapDistance: v }) },
+  ],
+});
+
 // View > Crosshairs and View > Color (Chief's toggles). Registered only if nobody else owns the ids.
 if (!commands.get('view.crosshairs')) {
   registerCommand({
