@@ -594,3 +594,69 @@
 .modal.cdlg-small {
   height: auto;
 }
+
+/* ---------------------------------------------------------------- Recover Unsaved Plans / Auto Save Files */
+
+.modal.cdlg.recover-dialog {
+  height: auto;
+  max-height: min(560px, 90vh);
+}
+
+.recover-wrap {
+  border: 1px solid var(--cd-border);
+  background: var(--cd-raised);
+  max-height: 320px;
+  overflow: auto;
+}
+
+.recover-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.recover-table th {
+  position: sticky;
+  top: 0;
+  text-align: left;
+  font-weight: 400;
+  color: var(--cd-muted);
+  background: var(--table-head, #ececec);
+  border-bottom: 1px solid var(--cd-border);
+  padding: 3px 8px;
+}
+
+.recover-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--chrome-border-soft, #dcdcdc);
+  vertical-align: middle;
+}
+
+.recover-name strong {
+  display: block;
+  font-weight: 600;
+}
+
+.recover-path {
+  display: block;
+  color: var(--cd-muted);
+  font-size: 11px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recover-time,
+.recover-size {
+  white-space: nowrap;
+}
+
+.recover-actions {
+  white-space: nowrap;
+  text-align: right;
+}
+
+.recover-actions .cdlg-btn {
+  min-width: 64px;
+  margin-left: 4px;
+}

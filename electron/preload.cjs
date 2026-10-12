@@ -1,11 +1,12 @@
 // Exposes a small, explicit file API to the page. Nothing else from Node is reachable.
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('desktop', {
-  savePlan: (text, suggestedPath, saveAs) => ipcRenderer.invoke('plan:save', { text, suggestedPath, saveAs }),
+  // archive: the Auto Archive Files mode ('previous' | 'daily' | 'hourly' | 'off'); the file is written atomically.
+  savePlan: (text, suggestedPath, saveAs, archive) => ipcRenderer.invoke('plan:save', { text, suggestedPath, saveAs, archive }),
   openPlan: () => ipcRenderer.invoke('plan:open'),
-  // Reopen a recent plan (main only accepts paths its own dialogs returned).
+  // Reopen a recent plan (main only accepts paths its own dialogs returned or the system handed it).
   openPlanPath: (filePath) => ipcRenderer.invoke('plan:openPath', filePath),
   setTitle: (title) => ipcRenderer.invoke('window:set-title', title),
   // Generic, binary-safe file access (exports, imports, textures...).
@@ -26,4 +27,42 @@ contextBridge.exposeInMainWorld('desktop', {
   },
   // Interface colours: 'system' | 'light' | 'dark' (nativeTheme.themeSource).
   setTheme: (mode) => ipcRenderer.invoke('theme:set', mode),
+
+  // --- Documents (src/main.ts): the close question, files from the system, drops.
+  /** { name, dirty, key }: the open plan's name and state (for "Do you want to save changes to <name>?"). */
+  setDocState: (state) => ipcRenderer.send('doc:state', state),
+  /** "Save" was chosen when closing: save, then call finishClose(). */
+  onSaveAndClose: (fn) => {
+    ipcRenderer.on('app:save-and-close', () => fn());
+  },
+  finishClose: () => ipcRenderer.send('app:finish-close'),
+  /** Plans named on the command line at start-up (also marks the page ready for later requests). */
+  pendingPlans: () => ipcRenderer.invoke('plan:pending'),
+  /** A plan to open: a second launch, Finder's Open With... */
+  onOpenRequest: (fn) => {
+    ipcRenderer.on('plan:open-request', (_event, p) => fn(String(p)));
+  },
+  /** The path of a dropped File (Electron no longer exposes File.path). */
+  pathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file) || null;
+    } catch {
+      return null;
+    }
+  },
+  /** Read a dropped .house file by its path. */
+  openDroppedPlan: (filePath) => ipcRenderer.invoke('plan:dropped', filePath),
+
+  // --- Auto Save and Auto Archive (userData/Archives)
+  autosave: {
+    write: (entry) => ipcRenderer.invoke('autosave:write', entry),
+    list: () => ipcRenderer.invoke('autosave:list'),
+    read: (key) => ipcRenderer.invoke('autosave:read', key),
+    remove: (key) => ipcRenderer.invoke('autosave:remove', key),
+    claim: (key, session) => ipcRenderer.invoke('autosave:claim', { key, session }),
+  },
+  archives: {
+    open: (planPath) => ipcRenderer.invoke('archives:open', planPath),
+    count: (planPath) => ipcRenderer.invoke('archives:count', planPath),
+  },
 });
