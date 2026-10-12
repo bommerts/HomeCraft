@@ -365,10 +365,10 @@ drawing tools, so it goes right after Electrical.
 | Wall Cabinet | → `cabinet-wall` |
 | Full Height Cabinet | → `cabinet-tall` |
 | Island Cabinet · Vanity Cabinet | → `cabinet-island`, `cabinet-vanity` (OURS) |
-| Cabinet Filler · Wall Filler · Full Height Filler | MISSING (cheap: narrow catalog items) |
+| Cabinet Filler · Wall Filler · Full Height Filler | → `cabinet-filler`, `wall-filler`, `tall-filler` (3" fillers; gaps up to 3" also get automatic fillers) |
 | Soffit | → `soffit` |
-| Shelf · Partition | MISSING (cheap) |
-| Custom Countertop · Custom Counter Hole · Custom Backsplash | MISSING (skip) |
+| Shelf · Partition | → `shelf`, `partition` |
+| Custom Countertop · Custom Counter Hole · Custom Backsplash | → `custom-countertop`, `counter-hole`, `custom-backsplash` (drag a rectangle or click; backsplash: drag along a wall in plan) |
 | **Stairs ▸** | |
 | Draw Stairs | → `stair` |
 | Straight Stairs | MISSING (cheap: a single click places a full-height straight stair) |
@@ -796,7 +796,7 @@ and a dark set (X18 ships dark-mode toolbar images [N]).
 | 1 | Select Objects | `select` | white arrow pointer with a black outline |
 | 2 | **Wall ▸** Straight Exterior Wall · Straight Interior Wall · Straight Foundation Wall · Straight Pony Wall · Straight Glass Wall · Straight Half-Wall · Room Divider · Curved Exterior Wall · Curved Interior Wall · Polygon Shaped Room · Rectangular Room (OURS) · Wall Hatching · Fix Wall Connections · CAD to Walls · Define Wall Types | `wall`, `interior-wall`, MISSING, MISSING, MISSING, MISSING, `divider`, MISSING, MISSING, MISSING, `room-rect`, MISSING, MISSING, `cad.toWalls`, `wallTypes.edit` | Exterior: short thick wall slab in plan, siding hatch on one face and a grey framing core. Interior: thinner plain grey slab. Foundation: concrete-stipple slab with a footing. Divider: dashed thin line. Glass: pale-blue slab. Polygon room: hexagon of walls. Define Wall Types: wall cross-section showing its layers. |
 | 3 | **Railing and Deck ▸** Straight Railing · Straight Deck Railing · Polygon Shaped Deck · Porch (OURS) · Fencing | `railing`, MISSING, `deck`, `porch`, `site-fence` | railing: balusters under a top rail; deck: planks with a railing corner; fencing: picket fence |
-| 4 | **Cabinet ▸** Base Cabinet · Wall Cabinet · Full Height Cabinet · Island (OURS) · Vanity (OURS) · Cabinet Filler · Soffit · Shelf · Partition | `cabinet-base`, `cabinet-wall`, `cabinet-tall`, `cabinet-island`, `cabinet-vanity`, MISSING, `soffit`, MISSING, MISSING | 3D wood-tone cabinet: base = drawer over two doors with a countertop; wall = upper box with two doors; full height = tall pantry; soffit = plain box against a ceiling line |
+| 4 | **Cabinet ▸** Base Cabinet · Wall Cabinet · Full Height Cabinet · Island (OURS) · Vanity (OURS) · Base/Wall/Full Height Filler · Soffit · Shelf · Partition · Custom Countertop · Custom Counter Hole · Custom Backsplash | `cabinet-base`, `cabinet-wall`, `cabinet-tall`, `cabinet-island`, `cabinet-vanity`, `cabinet-filler`, `wall-filler`, `tall-filler`, `soffit`, `shelf`, `partition`, `custom-countertop`, `counter-hole`, `custom-backsplash` | 3D wood-tone cabinet: base = drawer over two doors with a countertop; wall = upper box with two doors; full height = tall pantry; soffit = plain box against a ceiling line |
 | 5 | **Door ▸** Hinged Door · Doorway · Sliding Door · Pocket Door · Bifold Door · Garage Door · Fixed Door · Barn Door · Shower Door | `door`, `opening`, `sliding-door`, `dwl.place.door-pocket`, `dwl.place.door-bifold-2`, `garage-door`, `dwl.place.door-fixed`, `dwl.place.door-barn`, `dwl.place.door-shower` | plan door: wall gap with a leaf and a quarter-circle swing arc. Doorway = gap with casing ticks. Sliding = two offset panels with an arrow. Pocket = leaf half inside the wall. Bifold = zig-zag. Garage = sectional door in elevation. Barn = panel on a rail. |
 | 6 | **Window ▸** Window · Bay Window · Box Window · Bow Window · Pass-Through · Wall Niche | `window`, `bay-window`, `dwl.place.window-box`, `bow-window`, `dwl.place.opening-pass-through`, `dwl.place.window-niche` | plan window: wall gap with three thin parallel glass lines; bay = angled three-part projection; bow = arc; box = square projection; niche = recess |
 | 7 | **Stairs ▸** Draw Stairs · Straight Stairs · L-Shaped Stairs · U-Shaped Stairs · Curve to Left · Curve to Right · Winder (OURS) · Spiral (OURS) · Landing · Ramp | `stair`, MISSING, `stair-l`, `stair-u`, `stair-curved`, `stair-curved`, `stair-winder`, `stair-spiral`, `landing`, `ramp` | 3D wood staircase rising left to right; L/U show the turn in plan with an UP arrow; ramp = inclined plane |
@@ -953,8 +953,8 @@ These appear between rows 11 and 12 above.
 | | Add to Library | MISSING (cheap: user door-and-window catalog) |
 | | Center Object | see §4.2 |
 | **Window** (`opening`) | Gable Over Door/Window · Make Mulled Unit · Show Open / Closed · **Change Wall Side** (Wall Niche only) | MISSING (cheap for Change Wall Side: flip the opening side) |
-| **Cabinet** (`object` with a cabinet item) | **Open Cabinet Doors/Drawers · Close Cabinet Doors/Drawers** | MISSING (cheap if the cabinets feature renders an open state) |
-| | Generate Custom Countertop · Make Cabinet Molding Polyline | MISSING (skip) |
+| **Cabinet** (`object` with a cabinet item) | **Open Cabinet Doors/Drawers · Close Cabinet Doors/Drawers** | → `cabinets.openDoors`, `cabinets.closeDoors`, `cabinets.openDrawers`, `cabinets.closeDrawers` |
+| | Generate Custom Countertop · Make Cabinet Molding Polyline | Generate Custom Countertop → `cabinets.generateCountertop`; Make Cabinet Molding Polyline MISSING (skip) |
 | | Select Next Object (a fixture inserted in the cabinet) · Open Symbol | Select Next: cheap; Open Symbol: skip |
 | | Add to Library / Add to Library As (Cabinet Module / Doors and Drawers) | cheap |
 | **Room** (`room`) | **Calculate Materials for Room** | → `estimating.room` |
@@ -1358,7 +1358,7 @@ The behaviour is [M p.101–102].
 **Tree** (categories [M]; order [I], alphabetical as in X18). Our `registerDefaultsSection` ids are in brackets. `← id` names an existing command that opens that node directly.
 
 ```
-Cabinets ▸ Base Cabinet · Wall Cabinet · Full Height Cabinet · Soffit · Shelf    [cabinets] ← cabinets.defaults
+Cabinets ▸ Base Cabinet · Wall Cabinet · Full Height Cabinet · General Cabinet    [cabinets-base|wall|tall|general] ← cabinets.defaults opens all four (the active cabinet tool's first)
 CAD ▸ General CAD · Arrows · Line Styles                                          (MISSING skip)
 Camera Tools ▸ 3D View Defaults · Full Camera · Overviews · Cross Section/Elevation · Wall Elevation · Walkthroughs   [cameras]
 Default Sets                                                                       (MISSING skip)
@@ -2073,6 +2073,14 @@ positions see §4.
 | tool | `cabinet-tall` | Full Height | group cabinets; Interior/Cabinets | Build > Cabinet > Full Height Cabinet |  |
 | tool | `cabinet-island` | Island | group cabinets; Interior/Cabinets | Build > Cabinet > Island Cabinet | OURS |
 | tool | `cabinet-vanity` | Vanity | group cabinets; Interior/Cabinets | Build > Cabinet > Vanity Cabinet | OURS |
+| tool | `cabinet-filler` | Base Cabinet Filler | group cabinets; Interior/Cabinets | Build > Cabinet > Cabinet Filler |  |
+| tool | `wall-filler` | Wall Cabinet Filler | group cabinets; Interior/Cabinets | Build > Cabinet > Wall Filler |  |
+| tool | `tall-filler` | Full Height Filler | group cabinets; Interior/Cabinets | Build > Cabinet > Full Height Filler |  |
+| tool | `shelf` | Shelf | group cabinets; Interior/Cabinets | Build > Cabinet > Shelf |  |
+| tool | `partition` | Partition | group cabinets; Interior/Cabinets | Build > Cabinet > Partition |  |
+| tool | `custom-countertop` | Custom Countertop | group cabinets; Interior/Cabinets | Build > Cabinet > Custom Countertop |  |
+| tool | `counter-hole` | Custom Counter Hole | group cabinets; Interior/Cabinets | Build > Cabinet > Custom Counter Hole |  |
+| tool | `custom-backsplash` | Custom Backsplash | group cabinets; Interior/Cabinets | Build > Cabinet > Custom Backsplash | drawn in plan along a wall (Chief: elevation/camera views) |
 | tool | `cad-line` | Line | group cad; Annotate/CAD | CAD > Lines > Draw Line |  |
 | tool | `cad-polyline` | Polyline | group cad; Annotate/CAD | CAD > Lines > Polyline | OURS (Chief: continuous Draw Line) |
 | tool | `cad-rect` | Rectangle | group cad; Annotate/CAD | CAD > Boxes > Rectangular Polyline |  |
