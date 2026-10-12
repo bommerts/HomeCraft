@@ -68,15 +68,20 @@ export function autoLabel(o: PlacedObject, plan?: PlanLike, ctx: LabelContext = 
     return s + labelNum(o.height);
   };
   const sw = (): string => swing(o, plan, ctx);
-  const custom = !!propsOf(o).face?.length;
+  const face = propsOf(o).face;
+  const custom = !!face?.length;
+  // A front of drawers only is a drawer bank (#DB).
+  const bank = custom && face!.every((r) => r.type === 'drawer') ? face!.reduce((s, r) => s + Math.max(1, r.n ?? 1), 0) : 0;
   switch (k.type) {
     case 'base': {
+      if (bank) return `${bc}${base(`${bank}DB`)}`;
       const drawers = custom ? 1 : drawersOf(o);
       if (drawers === 0 && sw()) return `${bc}${base('FHB')}${sw()}`;
       return `${bc}${base('B')}${sw()}`;
     }
     case 'drawer': {
-      const n = drawersOf(o);
+      if (custom && !bank) return `${bc}${base('B')}${sw()}`;
+      const n = bank || drawersOf(o);
       return `${bc}${base(`${n}DB`)}`;
     }
     case 'sink':

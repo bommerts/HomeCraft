@@ -290,6 +290,13 @@ describe('custom fronts (face items)', () => {
     expect(left[0].hinge).toBe('left');
   });
 
+  it('labels a custom front of drawers only as a drawer bank', () => {
+    const bank = cab('cab-base', 0, 0, {}, { face: [{ type: 'drawer', h: 6 }, { type: 'drawer', h: 10 }, { type: 'drawer' }] });
+    expect(autoLabel(bank)).toBe('3DB24');
+    const mixed = cab('cab-drawer-base', 0, 0, { width: 15 }, { face: [{ type: 'drawer', h: 6 }, { type: 'door', hinge: 'left' }] });
+    expect(autoLabel(mixed)).toBe('B15L');
+  });
+
   it('builds a custom front in 3D (an opening shows the inside)', () => {
     const o = cab('cab-base', 0, 0, {}, { face: [{ type: 'false-drawer', h: 6 }, { type: 'opening' }] });
     const p = buildParts({ plan: undefined, o });

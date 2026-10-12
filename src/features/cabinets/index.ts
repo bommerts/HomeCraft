@@ -642,16 +642,17 @@ function cabinetTool(spec: ToolSpec): Tool {
       if (span && Number.isFinite(span[0]) && Number.isFinite(span[1])) {
         const room = span[1] - span[0];
         const k = kindOf(o)!;
-        const w = k.type === 'filler' ? room : Math.floor((room + 1e-6) / inc) * inc;
-        if (w >= Math.min(minW, k.type === 'filler' ? 0.25 : minW) && w < o.width) {
-          // Butt the smaller cabinet against the side nearer the click.
+        const w = Math.min(o.width, k.type === 'filler' ? room : Math.floor((room + 1e-6) / inc) * inc);
+        if (w >= Math.min(minW, k.type === 'filler' ? 0.25 : minW)) {
           const at = dot(p, ux);
-          const lo = at - span[0] <= span[1] - at ? span[0] : span[1] - w;
           const along = dot({ x: o.x, y: o.y }, ux);
+          // A narrower cabinet butts against the side nearer the click; one that fits slides into the space.
+          const lo = w < o.width ? (at - span[0] <= span[1] - at ? span[0] : span[1] - w) : Math.max(span[0], Math.min(span[1] - w, along - w / 2));
           const shift = lo + w / 2 - along;
           o.x = Math.round((o.x + ux.x * shift) * 1000) / 1000;
           o.y = Math.round((o.y + ux.y * shift) * 1000) / 1000;
           o.width = w;
+          ok = !overlapsAnything(o, env);
         } else ok = false;
       } else ok = false;
     }
