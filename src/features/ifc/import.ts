@@ -19,6 +19,7 @@ import { closestOnSegment, cross, dist, dot, labelPoint, norm, perp, pointInPoly
 import { addWallPieces, emptyPlan, PlanStore, type Level, type Opening, type OpeningKind, type PlanData, type PlacedObject, type RoomTag, type Wall } from '../../core/model';
 import { catalog, openingStyles, roomTypes } from '../../core/registry';
 import type { WallLayer, WallType } from '../../core/shared';
+import { TYPED_OBJECT_CLASSES } from './classes';
 import { expandGuid, isIfcGuid } from './guid';
 import { isEnum, isRef, isTyped, parseStep, type StepEntity, type StepFile, type StepValue } from './step';
 
@@ -1305,7 +1306,12 @@ export function importIfc(text: string): IfcImportResult {
     o: Omit<PlacedObject, 'id' | 'levelId' | 'elevation'> & { bottom: number };
   }
   const objects: ObjInfo[] = [];
-  for (const e of m.all(...FURNITURE_TYPES)) {
+  for (const e of m.all(...FURNITURE_TYPES, ...TYPED_OBJECT_CLASSES)) {
+    // Fixtures, equipment, columns and plants come back as library objects when they
+    // name one of ours (our own export); from other programs only furniture is read.
+    const tagged = str(e.args[7]);
+    if (!FURNITURE_TYPES.includes(e.type) && !(tagged && catalog.get(tagged))) continue;
+    if (imp.consumed.has(e.id)) continue;
     const P = imp.placement(e.args[5]);
     const world = imp.productPoints(e);
     if (!world.length) {
@@ -1388,6 +1394,10 @@ export function importIfc(text: string): IfcImportResult {
   };
 
   const plan = emptyPlan();
+  // U.S. Units or Metric: what our own export recorded, else the file's length unit.
+  const marked = m.all('IFCPROPERTYSINGLEVALUE').find((e) => str(e.args[0]) === 'PlanUnits');
+  const markedUnits = marked ? str(marked.args[2]) : undefined;
+  plan.units = markedUnits === 'imperial' || markedUnits === 'metric' ? markedUnits : /feet|inch/.test(imp.unitLabel) ? 'imperial' : 'metric';
   const modeHeight = (idx: number): number | undefined => {
     const counts = new Map<number, number>();
     for (const w of walls) if (levelOfStorey(w.storey) === idx) counts.set(Math.round(w.height), (counts.get(Math.round(w.height)) ?? 0) + 1);

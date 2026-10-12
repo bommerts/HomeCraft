@@ -1,4 +1,4 @@
-/* New Plan from Template: template cards */
+/* New Plan From Template: template cards (theme tokens: light and dark) */
 
 .tpl-picker {
   display: flex;
@@ -6,13 +6,19 @@
   gap: 8px;
 }
 
+.tpl-scroll {
+  max-height: min(62vh, 560px);
+  overflow-y: auto;
+  padding: 2px 4px 4px 2px;
+}
+
 .tpl-section {
-  margin: 6px 0 0;
+  margin: 6px 0 6px;
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--muted);
+  color: var(--text-muted);
 }
 
 .tpl-grid {
@@ -24,9 +30,10 @@
 .tpl-card {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel);
+  border: 1px solid var(--chrome-border);
+  border-radius: 6px;
+  background: var(--chrome-raised);
+  color: var(--text);
   overflow: hidden;
   cursor: pointer;
   outline: none;
@@ -40,26 +47,29 @@
 }
 
 .tpl-card:focus-visible {
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-line);
 }
 
 .tpl-card.selected {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
 }
 
+/* The preview is a little plan view: plans stay white in dark mode (Chief's View Colors). */
 .tpl-thumb {
   position: relative;
   height: 112px;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: #fbfaf6;
-  border-bottom: 1px solid var(--line-2);
+  background: var(--plan-bg, #ffffff);
+  border-bottom: 1px solid var(--chrome-border-soft, var(--chrome-border));
 }
 
-.tpl-card.selected .tpl-thumb {
-  background: #f6f9fe;
+/* The preview is paper with dark ink in both themes (more specific than the theme's generic rules). */
+.tpl-picker .tpl-card .tpl-thumb,
+.tpl-picker .tpl-card.selected .tpl-thumb {
+  background: var(--plan-bg, #ffffff);
 }
 
 .tpl-thumb svg {
@@ -78,18 +88,22 @@
   font-size: 10px;
   line-height: 1;
   padding: 3px 5px;
-  border-radius: 4px;
+  border-radius: 3px;
+}
+
+/* Badges sit on the paper preview: light in both themes. */
+.tpl-picker .tpl-card .tpl-thumb .tpl-badge {
   background: #ece9e1;
-  color: var(--muted);
+  color: #4f4c45;
 }
 
-.tpl-badge.metric {
-  background: #e6f1ea;
-  color: #2f6b45;
+.tpl-picker .tpl-card .tpl-thumb .tpl-badge.metric {
+  background: #dcefe2;
+  color: #24593a;
 }
 
-.tpl-badge.default {
-  background: var(--accent);
+.tpl-picker .tpl-card .tpl-thumb .tpl-badge.default {
+  background: var(--accent-strong, var(--accent));
   color: #fff;
 }
 
@@ -107,7 +121,7 @@
 
 .tpl-desc {
   font-size: 12px;
-  color: var(--muted);
+  color: var(--text-muted);
   line-height: 1.35;
   display: -webkit-box;
   -webkit-line-clamp: 3;
@@ -119,19 +133,38 @@
   margin-top: auto;
   font-size: 11px;
   color: var(--text);
-  opacity: 0.8;
+  opacity: 0.85;
 }
 
 .tpl-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 4px;
+}
+
+/* Dialog push buttons (the global button style is the flat toolbar one). */
+.tpl-picker button.tpl-act,
+.tpl-picker button.tpl-import,
+.tpl-np button.tpl-np-browse {
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-raised);
+  border-radius: 3px;
+}
+
+.tpl-picker button.tpl-act:hover:not(:disabled),
+.tpl-picker button.tpl-import:hover:not(:disabled),
+.tpl-np button.tpl-np-browse:hover:not(:disabled) {
+  background: var(--hover);
 }
 
 .tpl-act {
   font-size: 11px;
   padding: 2px 8px;
-  border-color: var(--line);
+}
+
+.tpl-act.danger {
+  color: var(--danger);
 }
 
 .tpl-act.danger.confirm {
@@ -158,25 +191,83 @@
 .tpl-options {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px 22px;
-  margin-top: 6px;
+  margin-top: 2px;
   padding-top: 10px;
-  border-top: 1px solid var(--line-2);
+  border-top: 1px solid var(--chrome-border-soft, var(--chrome-border));
 }
 
-.tpl-options .fld-check.disabled {
-  color: var(--muted);
+.tpl-options .tpl-spacer {
+  flex: 1;
+}
+
+.tpl-options .fld-check.disabled,
+.tpl-group .fld-check.disabled {
+  color: var(--text-muted);
   cursor: default;
 }
 
-/* Saved defaults summaries */
+/* Settings summaries (Save Defaults, Import Settings) */
 
 .tpl-summary {
-  border: 1px solid var(--line-2);
-  border-radius: 6px;
-  background: var(--panel-2);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  background: var(--field-bg);
+  color: var(--text);
   padding: 8px 10px;
   font-size: 12px;
   line-height: 1.6;
   margin-bottom: 4px;
+}
+
+/* Reset to Defaults: Chief's group boxes */
+
+.tpl-group {
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  margin: 8px 0 0;
+  padding: 4px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tpl-group legend {
+  padding: 0 4px;
+  color: var(--text);
+}
+
+.tpl-note {
+  margin: 2px 0 4px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* Preferences > New Plans */
+
+.tpl-np {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tpl-np-sys {
+  font-weight: 600;
+}
+
+.tpl-np-row {
+  display: grid;
+  grid-template-columns: 96px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px 24px;
+}
+
+.tpl-np-row.off {
+  opacity: 0.7;
+}
+
+.tpl-np-browse {
+  white-space: nowrap;
 }

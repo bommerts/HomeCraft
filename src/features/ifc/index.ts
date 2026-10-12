@@ -1,13 +1,15 @@
-// IFC (BIM) exchange: File › Export › IFC… writes the plan as an IFC4 file
+// IFC (BIM) exchange: File › Export › Export IFC (BIM)… writes the plan as an IFC4 file
 // (storeys, walls with material layers, doors and windows in openings,
-// spaces, floor slabs, roofs, furnishings); File › Import › IFC… reads an
+// spaces, floor slabs, roofs, stairs, decks, fixtures and furniture by class, and the
+// site: terrain, property lines, paving, fences, plants); File › Import › IFC… reads an
 // IFC2x3/IFC4 file from Revit, ArchiCAD, Vectorworks, BricsCAD... into a new
 // plan and reports what was imported and what was skipped.
 
 import './ifc.css';
 import './data';
 import type { App } from '../../core/app';
-import { materialDefs, registerCommand, registerMaterial, registerMigration, type MaterialDef } from '../../core/registry';
+import { catalog, materialDefs, registerCommand, registerMaterial, registerMigration, type MaterialDef } from '../../core/registry';
+import { APP_VERSION } from '../licensing/product';
 import { exportIfc, type IfcExportCounts } from './export';
 import { randomUuid } from './guid';
 import { importIfc, type IfcImportSummary } from './import';
@@ -42,11 +44,14 @@ interface IfcPrefs {
   slabs: boolean;
   roofs: boolean;
   objects: boolean;
+  stairs: boolean;
+  decks: boolean;
+  site: boolean;
 }
 
 function ifcPrefs(app: App): IfcPrefs {
   const stored = (app.prefs.get('ifc') ?? {}) as Partial<IfcPrefs>;
-  return { author: '', organization: '', spaces: true, slabs: true, roofs: true, objects: true, ...stored };
+  return { author: '', organization: '', spaces: true, slabs: true, roofs: true, objects: true, stairs: true, decks: true, site: true, ...stored };
 }
 
 function planName(app: App): string {
@@ -62,27 +67,35 @@ function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-function describeCounts(c: IfcExportCounts): string {
+export function describeCounts(c: IfcExportCounts): string {
   const parts = [plural(c.walls, 'wall'), plural(c.doors, 'door'), plural(c.windows, 'window')];
   if (c.spaces) parts.push(plural(c.spaces, 'space'));
   if (c.roofs) parts.push(plural(c.roofs, 'roof plane'));
+  if (c.stairs) parts.push(plural(c.stairs, 'stair'));
+  if (c.railings) parts.push(plural(c.railings, 'railing'));
+  if (c.decks) parts.push(plural(c.decks, 'deck'));
   if (c.objects) parts.push(plural(c.objects, 'object'));
+  const site = [c.terrain ? 'terrain' : '', c.propertyLines ? plural(c.propertyLines, 'property line') : '', c.paving ? plural(c.paving, 'paved area') : '', c.fences ? plural(c.fences, 'fence') : '', c.plants ? plural(c.plants, 'plant') : ''].filter(Boolean);
+  if (site.length) parts.push(`site (${site.join(', ')})`);
   return parts.join(', ');
 }
 
 async function exportCommand(app: App): Promise<void> {
   const p = ifcPrefs(app);
   const form = { project: planName(app), ...p };
-  const d = app.store.data;
+  const d = app.store.data as typeof app.store.data & { decks?: unknown[]; terrain?: unknown; propertyLines?: unknown[]; paved?: unknown[]; fences?: unknown[] };
   const walls = d.walls.length;
   const roofs = (d.roofPlanes ?? []).length;
+  const stairs = (d.stairs ?? []).length;
+  const decks = (d.decks ?? []).length;
+  const hasSite = !!d.terrain || !!d.propertyLines?.length || !!d.paved?.length || !!d.fences?.length || d.objects.some((o) => /^plants\b/i.test(catalog.get(o.catalogId)?.category ?? ''));
   const r = await app.ui.dialog({
     title: 'Export IFC',
-    width: '460px',
+    width: '480px',
     body: (el) => {
       const intro = document.createElement('p');
       intro.className = 'muted';
-      intro.textContent = `Writes an IFC4 building model in metres: ${plural(d.levels.length, 'floor')}, ${plural(walls, 'wall')} with their material layers, doors and windows${roofs ? ', roofs' : ''}, and optionally rooms, floor slabs and furniture. Opens in Revit, ArchiCAD, BIM viewers and energy tools.`;
+      intro.textContent = `Writes an IFC4 building model in metres: ${plural(d.levels.length, 'storey')}, ${plural(walls, 'wall')} with their material layers, doors and windows${roofs ? ', roofs' : ''}, and optionally rooms, floor slabs, stairs, decks, fixtures and furniture, and the site. Opens in Revit, ArchiCAD, BIM viewers and energy tools.`;
       el.append(intro);
     },
     sections: [
@@ -100,7 +113,15 @@ async function exportCommand(app: App): Promise<void> {
           { kind: 'checkbox', label: 'Rooms as spaces (names, areas)', value: form.spaces, set: (v) => (form.spaces = v) },
           { kind: 'checkbox', label: 'Floor slabs under rooms', value: form.slabs, set: (v) => (form.slabs = v) },
           ...(roofs ? [{ kind: 'checkbox' as const, label: 'Roofs', value: form.roofs, set: (v: boolean) => (form.roofs = v) }] : []),
-          { kind: 'checkbox', label: 'Furniture and fixtures (as boxes)', value: form.objects, set: (v) => (form.objects = v) },
+          ...(stairs ? [{ kind: 'checkbox' as const, label: 'Stairs, ramps and landings with their railings', value: form.stairs, set: (v: boolean) => (form.stairs = v) }] : []),
+          ...(decks ? [{ kind: 'checkbox' as const, label: 'Decks, porches and patios', value: form.decks, set: (v: boolean) => (form.decks = v) }] : []),
+          { kind: 'checkbox', label: 'Fixtures, electrical, MEP, cabinets and furniture (as boxes)', value: form.objects, set: (v) => (form.objects = v) },
+          {
+            kind: 'checkbox',
+            label: hasSite ? 'Include site (terrain, property lines, paving, fences and plants)' : 'Include site (this plan has no terrain or site objects)',
+            value: form.site,
+            set: (v) => (form.site = v),
+          },
         ],
       },
     ],
@@ -121,7 +142,11 @@ async function exportCommand(app: App): Promise<void> {
     slabs: form.slabs,
     roofs: form.roofs,
     objects: form.objects,
+    stairs: form.stairs,
+    decks: form.decks,
+    site: form.site,
     fileName: `${name}.ifc`,
+    appVersion: APP_VERSION,
   });
   const saved = await app.files.save(`${name}.ifc`, text, IFC_FILTERS);
   if (saved) app.ui.toast(`IFC exported: ${describeCounts(counts)}`, 'success');

@@ -29,6 +29,20 @@ export function fractionPrecision(): number {
   return fractionSteps;
 }
 
+let metricDecimalPlaces: number | null = null; // null = 0 for mm, 1 for cm, 3 for m
+
+/**
+ * Decimal places for metric lengths (the plan's Dimension Defaults >
+ * Accuracy); null restores the per-unit default (mm 0, cm 1, m 3).
+ */
+export function setMetricDecimals(places: number | null): void {
+  metricDecimalPlaces = places === null || !Number.isFinite(places) ? null : Math.max(0, Math.min(4, Math.round(places)));
+}
+
+export function metricDecimals(): number | null {
+  return metricDecimalPlaces;
+}
+
 export function isMetric(units: UnitSystem = system): boolean {
   return units === 'mm' || units === 'cm' || units === 'm';
 }
@@ -71,15 +85,19 @@ export function formatLength(inches: number, units: UnitSystem = system): string
     case 'in':
       return sign + formatImperialInches(abs, false);
     case 'mm': {
+      if (metricDecimalPlaces) {
+        const v = trimZeros((abs * MM_PER_INCH).toFixed(metricDecimalPlaces));
+        return v === '0' ? '0 mm' : `${sign}${v} mm`;
+      }
       const v = Math.round(abs * MM_PER_INCH);
       return v === 0 ? '0 mm' : `${sign}${v} mm`;
     }
     case 'cm': {
-      const v = trimZeros((abs * 2.54).toFixed(1));
+      const v = trimZeros((abs * 2.54).toFixed(metricDecimalPlaces ?? 1));
       return v === '0' ? '0 cm' : `${sign}${v} cm`;
     }
     case 'm': {
-      const v = trimZeros((abs * 0.0254).toFixed(3));
+      const v = trimZeros((abs * 0.0254).toFixed(metricDecimalPlaces ?? 3));
       return v === '0' ? '0 m' : `${sign}${v} m`;
     }
   }

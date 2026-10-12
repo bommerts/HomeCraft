@@ -1,15 +1,18 @@
-// Licensing and activation: Help › Activate License… (name, email, key),
-// Help › About showing "Licensed to …" or "Community edition — unlicensed",
-// and deactivation. Keys are verified offline (license.ts); nothing in the
-// app is ever disabled without one. Other features can read isLicensed() /
+// Licensing and activation (Chief Architect's Account menu [M p.32]):
+// Account › Activate Full Version… (name, email, key), Account › Purchase…
+// (editions and where to buy), Help › About showing the version and
+// "Licensed to …" or "Community edition — unlicensed", and deactivation.
+// Keys are verified offline (license.ts); nothing in the app is ever
+// disabled without one. Other features can read isLicensed() /
 // licenseInfo() / onLicenseChange().
 
 import './licensing.css';
 import type { App } from '../../core/app';
 import { registerCommand, registerFeature } from '../../core/registry';
 import { decodeLicenseKey, isExpired, expiryTime, maskEmail, normalizeKey, sameText, verifyLicenseKey, type LicensePayload } from './license';
+import { EDITIONS, PRODUCT_NAME, PURCHASE_URL, versionLine } from './product';
 import { LICENSE_PUBLIC_KEY } from './public-key';
-import { licenseInfo, setLicense, type LicenseInfo, type StoredLicense } from './state';
+import { isLicensed, licenseInfo, setLicense, type LicenseInfo, type StoredLicense } from './state';
 
 export { isLicensed, licenseInfo, onLicenseChange, type LicenseInfo } from './state';
 
@@ -87,14 +90,14 @@ async function deactivate(app: App): Promise<void> {
 async function showAbout(app: App): Promise<void> {
   const info = licenseInfo();
   const r = await app.ui.dialog({
-    title: 'About Open 3D House Designer',
+    title: `About ${PRODUCT_NAME}`,
     width: '480px',
     body: (body) => {
       const head = el('div', 'about-head');
       const icon = el('div', 'about-icon');
       icon.innerHTML = HOUSE_ICON;
       const text = el('div');
-      text.append(el('div', 'about-name', 'Open 3D House Designer'), el('div', 'muted', 'Draw a house in 2D and walk through it in 3D.'));
+      text.append(el('div', 'about-name', PRODUCT_NAME), el('div', 'about-version', versionLine()), el('div', 'muted', 'Draw a house in 2D and walk through it in 3D.'));
       head.append(icon, text);
       body.append(head, licenseCard(info));
       body.append(
@@ -107,12 +110,67 @@ async function showAbout(app: App): Promise<void> {
     },
     buttons: [
       ...(info ? [{ id: 'deactivate', label: 'Deactivate', danger: true }] : []),
-      { id: 'activate', label: info ? 'Change License…' : 'Activate License…' },
+      ...(isLicensed() ? [] : [{ id: 'purchase', label: 'Purchase…' }]),
+      { id: 'activate', label: info ? 'Change License…' : 'Activate Full Version…' },
       { id: 'ok', label: 'Close', primary: true },
     ],
   });
   if (r === 'activate') await activateDialog(app);
   else if (r === 'deactivate') await deactivate(app);
+  else if (r === 'purchase') await purchaseDialog(app);
+}
+
+/** Account › Purchase…: the editions and the store page (opened in the browser, or copied). */
+async function purchaseDialog(app: App): Promise<void> {
+  const r = await app.ui.dialog({
+    title: 'Purchase',
+    width: '480px',
+    body: (body) => {
+      body.append(
+        el('p', '', `${PRODUCT_NAME} is fully functional without a license. A license supports continued development and shows your name in Help › About.`),
+      );
+      const list = el('ul', 'lic-editions');
+      for (const e of EDITIONS) {
+        const li = el('li');
+        li.append(el('b', '', `${e.name} edition`), document.createTextNode(` — ${e.text}`));
+        list.append(li);
+      }
+      body.append(list);
+      const link = el('div', 'lic-link');
+      const a = el('a', '', PURCHASE_URL);
+      a.href = PURCHASE_URL;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      link.append(el('span', 'fld-label', 'Store'), a);
+      body.append(link, el('p', 'muted about-small', 'Your license key arrives by email: enter it with Account › Activate Full Version…'));
+    },
+    buttons: [
+      { id: 'copy', label: 'Copy Link' },
+      { id: 'activate', label: 'Activate Full Version…' },
+      { id: 'cancel', label: 'Close' },
+      { id: 'open', label: 'Open Store Page', primary: true },
+    ],
+  });
+  if (r === 'activate') return activateDialog(app);
+  if (r === 'copy') return copyLink(app);
+  if (r !== 'open') return;
+  // The desktop app opens no windows of its own; fall back to copying the link.
+  let opened: Window | null = null;
+  try {
+    opened = window.open(PURCHASE_URL, '_blank', 'noopener');
+  } catch {
+    opened = null;
+  }
+  if (!opened && app.files.isDesktop) await copyLink(app, 'Paste it into your web browser to visit the store.');
+}
+
+async function copyLink(app: App, then = ''): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(PURCHASE_URL);
+    app.ui.toast(`Store link copied. ${then}`.trim(), 'success');
+  } catch {
+    app.ui.toast(`Visit ${PURCHASE_URL} to purchase a license.`);
+  }
 }
 
 interface ActivationForm {
@@ -126,7 +184,7 @@ async function activateDialog(app: App, initial?: ActivationForm): Promise<void>
   const current = licenseInfo();
   const form: ActivationForm = initial ?? { name: '', email: '', key: '' };
   const r = await app.ui.dialog({
-    title: 'Activate License',
+    title: 'Activate Full Version',
     width: '520px',
     body: (body) => {
       const wrap = el('div', 'lic-form');
@@ -222,7 +280,8 @@ export async function activate(app: App, form: Pick<ActivationForm, 'name' | 'em
   return null;
 }
 
-registerCommand({ id: 'license.activate', label: 'Activate License…', menu: 'Help', order: 3, separator: true, run: (app) => activateDialog(app) });
+registerCommand({ id: 'license.activate', label: 'Activate Full Version…', menu: 'Account', order: 3, separator: true, run: (app) => activateDialog(app) });
+registerCommand({ id: 'license.purchase', label: 'Purchase…', menu: 'Account', order: 2, run: (app) => purchaseDialog(app) });
 
 registerFeature({
   id: 'licensing',

@@ -1,37 +1,166 @@
-// Built-in plan templates: blank imperial and metric plans with sensible
-// defaults, and starter houses (ranch, two-story, cottage/ADU, garage).
-// Each template builds a fresh plan (new ids) every time it is used.
+// Built-in plan templates: blank U.S. Units plans (9' and 8' plates, Chief
+// Architect's template heights) and a blank metric plan with metric wall
+// types and sizes, plus starter houses (ranch, two-story, cottage/ADU,
+// garage). Each template builds a fresh plan (new ids) every time it is used.
 
 import { closestOnSegment, dist, dot, perp, sub, type Vec2 } from '../../core/geometry';
 import { addLevel, addWall, clampOpening, emptyPlan, newId, samplePlan, wallDir, type Level, type Opening, type PlanData, type PlanSettings } from '../../core/model';
 import { openingStyles, roomTypes } from '../../core/registry';
+import type { WallLayer, WallType } from '../../core/shared';
+import { defaultDisplay, type PlanUnits } from './plan-units';
 
-export type TemplateUnits = 'imperial' | 'metric';
+export type TemplateUnits = PlanUnits;
 
 export interface TemplateDef {
   id: string;
   name: string;
   description: string;
   units: TemplateUnits;
-  /** After creating the plan, offer to switch the display units to the template's system. */
-  offerUnits?: boolean;
   /** Plan data (a new copy each call). */
   build(): PlanData;
 }
 
 const MM = 1 / 25.4;
+const mm = (n: number): number => n * MM;
 const ft = (n: number): number => n * 12;
 const P = (x: number, y: number): Vec2 => ({ x: ft(x), y: ft(y) });
 
-/** Metric-friendly defaults (stored in inches like every length). */
+// ---------------------------------------------------------------------------
+// Chief Architect's template heights (ca-x18-reference §3): the rough
+// ceiling (subfloor to the top of the plates) of a 9' plate is 109 1/8",
+// of an 8' plate 97 1/8"; the floor structure is 3/4" OSB over 11 7/8"
+// I-joists.
+
+export const PLATE_9 = 109.125;
+export const PLATE_8 = 97.125;
+export const FLOOR_STRUCTURE = 12.625;
+
+/** Plan heights: settings, every floor, and the walls drawn at a floor's old height. */
+export function setPlanHeights(d: PlanData, ceiling: number, floor: number, perLevel: Record<string, number> = {}): PlanData {
+  d.settings.ceilingHeight = ceiling;
+  d.settings.floorThickness = floor;
+  for (const l of d.levels) {
+    const old = l.height;
+    l.height = perLevel[l.id] ?? ceiling;
+    l.floorThickness = floor;
+    for (const w of d.walls) if (w.levelId === l.id && Math.abs(w.height - old) < 1e-6) w.height = l.height;
+  }
+  return d;
+}
+
+// ---------------------------------------------------------------------------
+// Metric plans: metric wall types, sizes and spacings (stored in inches like
+// every length).
+
+/** Metric-friendly defaults. */
 export const METRIC_SETTINGS: Pick<PlanSettings, 'exteriorWallThickness' | 'interiorWallThickness' | 'ceilingHeight' | 'floorThickness' | 'door' | 'window'> = {
-  exteriorWallThickness: 200 * MM,
-  interiorWallThickness: 100 * MM,
-  ceilingHeight: 2400 * MM,
-  floorThickness: 300 * MM,
-  door: { width: 900 * MM, height: 2100 * MM },
-  window: { width: 1200 * MM, height: 1200 * MM, sill: 900 * MM },
+  exteriorWallThickness: mm(200),
+  interiorWallThickness: mm(100),
+  ceilingHeight: mm(2400),
+  floorThickness: mm(260),
+  door: { width: mm(900), height: mm(2100) },
+  window: { width: mm(1200), height: mm(1200), sill: mm(900) },
 };
+
+const STUD_600 = mm(600);
+
+const layer = (name: string, thicknessMm: number, material: string, role: WallLayer['role'] = 'standard', extra: Partial<WallLayer> = {}): WallLayer => ({
+  name,
+  thickness: mm(thicknessMm),
+  material,
+  role,
+  ...extra,
+});
+const studs = (depthMm: number, insulated: boolean, spacing = STUD_600): WallLayer =>
+  layer(`${depthMm} mm Studs`, depthMm, 'lumber-spf', 'framing', { stud: `${depthMm}x45`, spacing, ...(insulated ? { insulation: true } : {}) });
+const plasterboard = (t = 12.5): WallLayer => layer('Plasterboard', t, 'drywall');
+
+export const METRIC_EXTERIOR = 'm-weatherboard-200';
+export const METRIC_INTERIOR = 'm-interior-100';
+
+/** Metric wall type definitions (Chief's metric templates: 140 mm studs, 200 mm exterior and 100 mm interior walls). */
+export function metricWallTypes(): WallType[] {
+  const ext = (id: string, name: string, finish: WallLayer[], core = 140): WallType => {
+    const layers = [...finish, layer('Sheathing', 10, 'osb'), studs(core, true), plasterboard(10)];
+    return { id, name, layers, main: layers.length - 2, use: 'exterior' };
+  };
+  return [
+    ext(METRIC_EXTERIOR, 'Weatherboard-200', [layer('Weatherboards', 20, 'siding-lap-white', 'cladding'), layer('Cavity', 20, 'default', 'air')]),
+    ext('m-brick-veneer-260', 'Brick Veneer-260', [layer('Brick Veneer', 110, 'brick-red'), layer('Cavity', 40, 'default', 'air')], 90),
+    ext('m-render-200', 'Render-200', [layer('Render', 20, 'stucco-white', 'cladding'), layer('Cavity', 20, 'default', 'air')]),
+    {
+      id: 'm-block-200',
+      name: 'Rendered Block-200',
+      layers: [layer('Render', 10, 'stucco-white', 'cladding'), layer('Concrete Block', 190, 'block-concrete')],
+      main: 1,
+      use: 'exterior',
+    },
+    { id: METRIC_INTERIOR, name: 'Interior-100', layers: [plasterboard(), studs(75, false), plasterboard()], main: 1, use: 'interior' },
+    { id: 'm-interior-115', name: 'Interior-115 (wet wall)', layers: [plasterboard(), studs(90, false), plasterboard()], main: 1, use: 'interior' },
+    {
+      id: 'm-garage-120',
+      name: 'Garage-120',
+      layers: [layer('Weatherboards', 20, 'siding-lap-white', 'cladding'), layer('Sheathing', 10, 'osb'), studs(90, false)],
+      main: 2,
+      use: 'exterior',
+    },
+    { id: 'm-foundation-200', name: 'Foundation-200', layers: [layer('Concrete', 200, 'concrete')], main: 0, use: 'foundation' },
+    { id: 'm-railing', name: 'Railing', layers: [layer('Rail', 50, 'trim-white')], main: 0, use: 'railing' },
+  ];
+}
+
+/** Every metric default the plan's features read (each feature's migration fills in the rest). */
+export function applyMetricDefaults(d: PlanData): PlanData {
+  const s = d.settings as PlanSettings & Record<string, unknown>;
+  Object.assign(s, JSON.parse(JSON.stringify(METRIC_SETTINGS)));
+  d.wallTypes = metricWallTypes();
+  s.exteriorWallType = METRIC_EXTERIOR;
+  s.interiorWallType = METRIC_INTERIOR;
+  // Framing (Build > Framing): studs and rafters at 600 mm, joists at 450 mm.
+  s.studSpacing = STUD_600;
+  s.joistSpacing = mm(450);
+  s.rafterSpacing = STUD_600;
+  // Roofs: overhangs.
+  s.eaveOverhang = mm(450);
+  s.gableOverhang = mm(300);
+  // Stairs and ramps.
+  s.stairs = {
+    width: mm(900),
+    tread: mm(250),
+    nosing: mm(25),
+    railHeight: mm(900),
+    railStyle: 'balusters',
+    stringers: 'closed',
+    targetRiser: mm(175),
+    maxRiser: mm(190),
+    headroom: mm(2000),
+  };
+  // Site: driveway, sidewalk, path widths and fence posts.
+  s.site = { drivewayWidth: mm(3600), sidewalkWidth: mm(1200), pathWidth: mm(900), pavingThickness: mm(100), postSpacing: mm(2400) };
+  // Foundation (Build > Floor > Build Foundation).
+  (d as unknown as Record<string, unknown>).foundation = {
+    stemHeight: mm(600),
+    basementHeight: mm(2400),
+    wallThickness: mm(200),
+    footingWidth: mm(400),
+    footingDepth: mm(200),
+    slabThickness: mm(100),
+  };
+  setPlanHeights(d, METRIC_SETTINGS.ceilingHeight, METRIC_SETTINGS.floorThickness);
+  d.units = 'metric';
+  s.unitDisplay = defaultDisplay('metric');
+  return d;
+}
+
+/** A U.S. Units plan: units, display and Chief's template heights for a plate height. */
+function imperial(d: PlanData, plate = PLATE_9, perLevel: Record<string, number> = {}): PlanData {
+  setPlanHeights(d, plate, FLOOR_STRUCTURE, perLevel);
+  d.units = 'imperial';
+  d.settings.unitDisplay = defaultDisplay('imperial');
+  return d;
+}
+
+// ---------------------------------------------------------------------------
 
 /** A small helper for drawing starter plans in feet. */
 class Draft {
@@ -188,7 +317,8 @@ function twoStory(): PlanData {
   t.room(f2, P(7, 22), 'Primary Bedroom', 'bedroom');
   t.room(f2, P(18, 22), 'Primary Bath', 'bath');
   t.room(f2, P(29, 20), 'Hall / Loft', 'hall');
-  return t.d;
+  // A 9' plate downstairs, an 8' plate upstairs.
+  return imperial(t.d, PLATE_8, { [f1.id]: PLATE_9 });
 }
 
 function cottage(): PlanData {
@@ -209,7 +339,7 @@ function cottage(): PlanData {
   t.room(f, P(5.5, 6), 'Bedroom', 'bedroom');
   t.room(f, P(5.5, 16), 'Bath', 'bath');
   t.room(f, P(17.5, 10), 'Living / Kitchen', 'living');
-  return t.d;
+  return imperial(t.d, PLATE_8);
 }
 
 /** A door style for a garage door if a feature registered one (else a cased opening). */
@@ -235,46 +365,39 @@ function garage(): PlanData {
   const g2 = t.room(f, P(12, 12), 'Garage', 'garage');
   // A concrete slab (a room type's own defaults, applied afterwards, may refine it).
   t.d.materials[`${g2}:floor`] = 'concrete';
-  return t.d;
+  return imperial(t.d, PLATE_9);
 }
 
-function blankMetric(): PlanData {
-  const d = emptyPlan();
-  Object.assign(d.settings, structuredCloneSafe(METRIC_SETTINGS));
-  for (const l of d.levels) {
-    l.height = d.settings.ceilingHeight;
-    l.floorThickness = d.settings.floorThickness;
-  }
-  return d;
-}
-
-function structuredCloneSafe<T>(x: T): T {
-  return JSON.parse(JSON.stringify(x)) as T;
-}
+const imperialBlank = (plate: number) => (): PlanData => imperial(emptyPlan(), plate);
 
 export const BUILTIN_TEMPLATES: TemplateDef[] = [
   {
     id: 'blank',
     name: 'Blank (Imperial)',
-    description: 'An empty plan with U.S. defaults: 6" exterior and 4 1/2" interior walls, 8\' ceilings, 3\'-0" × 6\'-8" doors.',
+    description: 'An empty U.S. Units plan: Siding-6 exterior and Interior-4 walls, 9\' plate (109 1/8" ceilings), 12 5/8" floor structure, 3\'-0" × 6\'-8" doors.',
     units: 'imperial',
-    offerUnits: true,
-    build: () => emptyPlan(),
+    build: imperialBlank(PLATE_9),
+  },
+  {
+    id: 'blank-8ft',
+    name: "Blank, 8' Plate (Imperial)",
+    description: 'An empty U.S. Units plan with 8\' plates (97 1/8" ceilings) and a 12 5/8" floor structure; otherwise like Blank (Imperial).',
+    units: 'imperial',
+    build: imperialBlank(PLATE_8),
   },
   {
     id: 'blank-metric',
     name: 'Blank (Metric)',
-    description: 'An empty plan with metric defaults: 200 mm exterior and 100 mm interior walls, 2.4 m ceilings, 900 × 2100 mm doors.',
+    description: 'An empty metric plan: 200 mm exterior (140 mm studs) and 100 mm interior walls, studs at 600 mm, 2400 mm ceilings, 900 × 2100 mm doors.',
     units: 'metric',
-    offerUnits: true,
-    build: blankMetric,
+    build: () => applyMetricDefaults(emptyPlan()),
   },
   {
     id: 'ranch',
     name: 'Ranch Starter',
-    description: "A 44' × 32' single-story house: great room, three bedrooms, bath and hall.",
+    description: "A 44' × 32' single-story house with 8' plates: great room, three bedrooms, bath and hall.",
     units: 'imperial',
-    build: () => applyRoomTypes(samplePlan()),
+    build: () => applyRoomTypes(imperial(samplePlan(), PLATE_8)),
   },
   {
     id: 'two-story',
@@ -302,3 +425,6 @@ export const BUILTIN_TEMPLATES: TemplateDef[] = [
 export function builtinTemplate(id: string): TemplateDef | undefined {
   return BUILTIN_TEMPLATES.find((t) => t.id === id);
 }
+
+/** The blank template of a system (the fallback default for new plans). */
+export const BLANK_TEMPLATE: Record<TemplateUnits, string> = { imperial: 'blank', metric: 'blank-metric' };
