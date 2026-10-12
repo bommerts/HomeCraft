@@ -284,31 +284,39 @@ export function computeShadow(app: App, s: SunAngle): Vec2[][] {
   return shadowPolygons(tris, dir, gradeOf(plan.settings), { cell: 2 });
 }
 
-/** Make Shadow: (re)generate a Sun Angle's plan shadow. */
-export function makeShadow(app: App, id: string): number {
+/**
+ * Store (or remove, with null) a Sun Angle's plan shadow without rebuilding
+ * the 3D model: as an undo step when the user asked for it (Make Shadow,
+ * Delete Shadow), outside the history when Always Update regenerates it.
+ */
+function writeShadow(app: App, id: string, polys: Vec2[][] | null, undoable: boolean): void {
+  const edit = (d: PlanData): void => {
+    const next = { ...(d.sunShadows ?? {}) };
+    if (polys) next[id] = polys;
+    else delete next[id];
+    d.sunShadows = next;
+  };
+  const before = app.store.revision;
+  if (undoable) app.store.commit(edit);
+  else app.store.mutateWithoutHistory(edit);
+  if (app.store.revision !== before) app.view3d.acceptRevision(before);
+}
+
+/** Make Shadow: (re)generate a Sun Angle's plan shadow (one undo step unless `undoable` is false). */
+export function makeShadow(app: App, id: string, undoable = true): number {
   const s = findSunAngle(app.store.data, id);
   if (!s) return 0;
   const polys = computeShadow(app, s).map((p) => p.map((q) => ({ x: Math.round(q.x * 100) / 100, y: Math.round(q.y * 100) / 100 })));
-  const before = app.store.revision;
-  app.store.mutateWithoutHistory((d) => {
-    d.sunShadows = { ...(d.sunShadows ?? {}), [id]: polys };
-  });
-  app.view3d.acceptRevision(before);
+  writeShadow(app, id, polys, undoable);
   lastSig.set(id, shadowSig(app, s));
-  if (!polys.length) app.ui.toast('No sun shadow: the sun is below the horizon or too low at this date and time.');
+  if (!polys.length && undoable) app.ui.toast('No sun shadow: the sun is below the horizon or too low at this date and time.');
   return polys.length;
 }
 
-/** Delete Shadow. */
+/** Delete Shadow (one undo step). */
 export function deleteShadow(app: App, id: string): void {
   if (!app.store.data.sunShadows?.[id]) return;
-  const before = app.store.revision;
-  app.store.mutateWithoutHistory((d) => {
-    const next = { ...(d.sunShadows ?? {}) };
-    delete next[id];
-    d.sunShadows = next;
-  });
-  app.view3d.acceptRevision(before);
+  writeShadow(app, id, null, true);
   lastSig.delete(id);
 }
 
@@ -334,7 +342,7 @@ export function startShadowUpdates(app: App): void {
     if (!todo.length) return;
     try {
       app.view3d.ensureBuilt();
-      for (const s of todo) if (lastSig.get(s.id) !== shadowSig(app, s)) makeShadow(app, s.id);
+      for (const s of todo) if (lastSig.get(s.id) !== shadowSig(app, s)) makeShadow(app, s.id, false);
     } catch (err) {
       console.error('Sun shadow update failed', err);
     }
@@ -426,7 +434,8 @@ registerEntityType({
   bounds(app, id) {
     const s = findSunAngle(app.store.data, id);
     if (!s) return null;
-    const r = Math.max(12, s.length);
+    // The arrow, plus the sun drawn past its head (Specification dialog preview, zoom to selection).
+    const r = Math.max(12, s.length * 1.4);
     return { minX: s.at.x - r, minY: s.at.y - r, maxX: s.at.x + r, maxY: s.at.y + r };
   },
   layerOf: () => SUN_LAYER,
@@ -565,6 +574,8 @@ export function sunAngleSections(app: App, id: string): PropSection[] {
         { kind: 'info', label: 'Latitude', value: `${st.latitude.toFixed(4)}°` },
         { kind: 'info', label: 'Longitude', value: `${st.longitude.toFixed(4)}°` },
         { kind: 'info', label: 'Time Zone', value: formatUtcOffset(sunOf(plan).utcOffset) },
+        // Chief: Define Defaults opens the plan's location settings.
+        { kind: 'button', label: 'Define Defaults…', run: () => app.runCommand('rendering.sun.dateTime') },
       ],
     },
     {
@@ -627,7 +638,6 @@ registerProps({
 registerEditTool({
   id: 'sunangle.makeShadow',
   label: 'Make Shadow',
-  icon: 'sun-angle',
   order: 210,
   types: ['sunangle'],
   description: 'Draw (or redraw) the sun shadow of the selected Sun Angle in plan view.',
@@ -638,7 +648,6 @@ registerEditTool({
 registerEditTool({
   id: 'sunangle.deleteShadow',
   label: 'Delete Shadow',
-  icon: 'sun-angle',
   order: 211,
   types: ['sunangle'],
   enabled: (app, refs) => refs.some((r) => hasShadow(app, r.id)),

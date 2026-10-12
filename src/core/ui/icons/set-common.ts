@@ -299,6 +299,9 @@ export const COMMON_ICONS: Record<string, string> = {
   'view3d.shadows': p('M1.5 17.5h17', 'none', C.soft, 1) + p('M4 17.5v-6l4-3.5l4 3.5v6z', C.paper, C.line, 0.9) + p('M12 17.5v-6l6 6z', 'rgba(0,0,0,0.35)', 'none', 0) + c(15.5, 4.5, 2.4, C.yellow, C.orange, 0.8),
   'view3d.hideFacingWalls': p('M3 11v7h14v-7', C.paper, C.line, 1).replace('/>', ' stroke-dasharray="1.8 1.2"/>') + p('M1.5 11.5L10 4l8.5 7.5z', C.roof, C.line, 1) + r(5, 12.5, 4, 5.5, C.wood, C.line, 0.6) + r(11, 12.5, 4, 3, C.glass, C.line, 0.6) + p('M2 2l16 16', 'none', C.red, 1.2),
   'sun-angle': c(5.5, 14.5, 2.6, C.yellow, C.orange, 0.9) + p('M5.5 9.6v1.4M5.5 18v1M.8 14.5h1.4M2.2 11.2l1 1M8 17l.9.9', 'none', C.orange, 0.9) + p('M8.5 11.5L16.5 3.5', 'none', C.line, 1.4) + p('M17.6 2.4l-1.2 4.4l-3.2-3.2z', C.line, C.line, 0.6),
+  // Sun Angle edit tools: a hatched plan shadow beside a small house, with the sun (Make) or a red cross (Delete).
+  'sunangle.makeShadow': p('M7 18.5l4-6h7.5l-4 6z', C.greyL, C.soft, 0.8) + p('M9 17.5l2.6-4M11.6 18l3-4.5M14.2 18l2.6-4', 'none', C.soft, 0.6) + r(2.5, 11, 6, 7.5, C.paper, C.line, 0.9) + p('M1.5 11.5l4-3.5l4 3.5z', C.roof, C.line, 0.9) + c(15, 4.5, 2.6, C.yellow, C.orange, 0.9),
+  'sunangle.deleteShadow': p('M7 18.5l4-6h7.5l-4 6z', C.greyL, C.soft, 0.8) + p('M9 17.5l2.6-4M11.6 18l3-4.5M14.2 18l2.6-4', 'none', C.soft, 0.6) + r(2.5, 11, 6, 7.5, C.paper, C.line, 0.9) + p('M1.5 11.5l4-3.5l4 3.5z', C.roof, C.line, 0.9) + p('M12 2l6 6M18 2l-6 6', 'none', C.red, 1.6),
   'electrical.interiorLights': c(10, 8, 5, C.yellow, C.orange, 1) + r(7.5, 13, 5, 4, C.grey, C.line, 0.8) + l(8, 18.5, 12, 18.5, C.line, 1),
   'electrical.lightsOn': c(10, 8, 5, C.yellow, C.orange, 1) + r(7.5, 13, 5, 4, C.grey, C.line, 0.8) + p('M2 3l2 2M18 3l-2 2M1 9h2M17 9h2', 'none', C.orange, 1.1),
   'electrical.lightsOff': c(10, 8, 5, C.greyL, C.soft, 1) + r(7.5, 13, 5, 4, C.grey, C.line, 0.8),

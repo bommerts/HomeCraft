@@ -8,7 +8,7 @@ import { formatLength, parseLength } from '../../core/units';
 import type { RenderingController } from './controller';
 import { openAdjustSunlight, openExportPicture, openRenderOptions } from './dialogs';
 import { TECHNIQUES, commitSun, sunOf, type RenderSettings, type TechniqueId } from './settings';
-import { SLICE_LABELS, axisRange, type SliceAxis } from './slider';
+import { SLICE_LABELS, axisRange, nearSide, sliceLabel, type SliceAxis } from './slider';
 import { compassName, formatClock, formatDateLabel, monthName, parseDate } from './solar';
 import { DAY_SPEEDS, StudyPlayer, YEAR_SPEEDS, type StudyMode } from './study';
 
@@ -448,7 +448,7 @@ const AXES: { axis: SliceAxis; on: keyof RenderSettings; pos: keyof RenderSettin
 
 class SliderPanel {
   private panel = el('div', 'rnd-panel rnd-slider-panel');
-  private rows: { check: HTMLInputElement; range: HTMLInputElement; text: HTMLInputElement; flip: HTMLButtonElement | null; axis: (typeof AXES)[number] }[] = [];
+  private rows: { check: HTMLInputElement; range: HTMLInputElement; text: HTMLInputElement; flip: HTMLButtonElement | null; name: HTMLSpanElement; axis: (typeof AXES)[number] }[] = [];
   private closed = false;
   private stop: () => void;
 
@@ -469,7 +469,8 @@ class SliderPanel {
       const lab = el('label', 'fld-check rnd-slice-label');
       const check = el('input');
       check.type = 'checkbox';
-      lab.append(check, el('span', '', SLICE_LABELS[a.axis]));
+      const name = el('span', '', SLICE_LABELS[a.axis]);
+      lab.append(check, name);
       const range = el('input', 'rnd-grow');
       range.type = 'range';
       range.min = '0';
@@ -481,12 +482,12 @@ class SliderPanel {
         flip.type = 'button';
         flip.title = 'Cut from the other side';
       }
-      check.addEventListener('change', () => this.rc.set({ [a.on]: check.checked } as Partial<RenderSettings>));
-      range.addEventListener('input', () => this.rc.set({ [a.on]: true, [a.pos]: Number(range.value) } as Partial<RenderSettings>));
+      check.addEventListener('change', () => this.rc.set({ [a.on]: check.checked, ...(check.checked ? this.startSide(a) : {}) } as Partial<RenderSettings>));
+      range.addEventListener('input', () => this.rc.set({ [a.on]: true, [a.pos]: Number(range.value), ...this.startSide(a) } as Partial<RenderSettings>));
       text.addEventListener('change', () => {
         const v = parseLength(text.value);
         if (v === null || !Number.isFinite(v)) return;
-        this.rc.set({ [a.on]: true, [a.pos]: Math.max(0, v) } as Partial<RenderSettings>);
+        this.rc.set({ [a.on]: true, [a.pos]: Math.max(0, v), ...this.startSide(a) } as Partial<RenderSettings>);
       });
       flip?.addEventListener('click', () => {
         const cur = this.rc.settings[a.from!] as number;
@@ -497,7 +498,7 @@ class SliderPanel {
       if (flip) top.append(flip);
       row.append(range, text);
       p.append(top, row);
-      this.rows.push({ check, range, text, flip, axis: a });
+      this.rows.push({ check, range, text, flip, name, axis: a });
     }
     const actions = el('div', 'rnd-actions');
     const done = el('button', 'primary', 'Done');
@@ -520,11 +521,19 @@ class SliderPanel {
       const on = r[row.axis.on] as boolean;
       const pos = r[row.axis.pos] as number;
       row.check.checked = on;
+      row.name.textContent = sliceLabel(row.axis.axis, row.axis.from ? (r[row.axis.from] as number) : 1);
       row.range.max = String(Math.ceil(span));
       if (document.activeElement !== row.range) row.range.value = String(Math.min(pos, span));
       if (document.activeElement !== row.text) row.text.value = formatLength(pos);
       row.range.disabled = false;
     }
+  }
+
+  /** A plane that is switched on starts cutting from the side facing the camera (it opens the model up). */
+  private startSide(a: (typeof AXES)[number]): Partial<RenderSettings> {
+    if (!a.from || this.rc.settings[a.on]) return {};
+    const v = this.app.view3d;
+    return { [a.from]: nearSide(a.axis, v.bounds, v.camera.position) } as Partial<RenderSettings>;
   }
 
   close(): void {

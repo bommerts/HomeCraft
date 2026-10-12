@@ -8,6 +8,7 @@ import type { App } from '../../core/app';
 import type { Field } from '../../core/registry';
 import { PaneledDialog, type PanelDef } from '../../core/ui/paneled';
 import { openSpecDialog } from '../../core/ui/spec-dialog';
+import { formatLength, parseLength } from '../../core/units';
 import { backdropsOf, findBackdrop, importBackdrop, removeBackdrop, setBackdropSpherical } from './backdrop';
 import { CITIES, cityAt, cityByName } from './cities';
 import type { RenderingController } from './controller';
@@ -70,6 +71,25 @@ function numberInput(value: number, step: number, onChange: (v: number) => void,
       return;
     }
     onChange(v);
+  });
+  return i;
+}
+
+/** A length typed in the user's units (feet-inches, mm...). */
+function lengthInput(value: number, onChange: (v: number) => void, min = 0): HTMLInputElement {
+  const i = el('input', 'fld-input rnd-num');
+  i.type = 'text';
+  i.value = formatLength(value);
+  stopKeys(i);
+  i.addEventListener('change', () => {
+    const v = parseLength(i.value);
+    if (v === null || !Number.isFinite(v) || v < min) {
+      i.classList.add('invalid');
+      setTimeout(() => i.classList.remove('invalid'), 700);
+      return;
+    }
+    onChange(v);
+    i.value = formatLength(v);
   });
   return i;
 }
@@ -957,8 +977,8 @@ export async function openBackdrop(app: App, rc: RenderingController): Promise<v
       drow('', dofOn.wrap);
       const fstop = numberInput(4, 0.5, (v) => rc.set({ fStop: v }), 0.5, 64);
       drow('F-Stop', fstop);
-      const focus = numberInput(0, 12, (v) => rc.set({ focusDistance: v }), 0, 100000);
-      drow('Focus Distance', focus, el('span', 'muted', 'in (0 = the focal point)'));
+      const focus = lengthInput(0, (v) => rc.set({ focusDistance: Math.min(100000, v) }));
+      drow('Focus Distance', focus, el('span', 'muted', '0 = the camera’s focal point'));
       root.append(bd, dof);
 
       refresh = (): void => {
@@ -990,7 +1010,7 @@ export async function openBackdrop(app: App, rc: RenderingController): Promise<v
         del.disabled = !asset;
         dofOn.input.checked = r.dof;
         fstop.value = String(r.fStop);
-        focus.value = String(Math.round(r.focusDistance));
+        if (document.activeElement !== focus) focus.value = formatLength(r.focusDistance);
       };
       refresh();
     },

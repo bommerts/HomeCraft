@@ -65,3 +65,22 @@ export const SLICE_LABELS: Record<SliceAxis, string> = {
   y: 'Back to Front',
   z: 'Top to Bottom',
 };
+
+/** The label of a plane as it cuts now (plan left/right, back = top of the plan). */
+export function sliceLabel(axis: SliceAxis, from: number): string {
+  if (axis === 'x') return from >= 0 ? 'Left to Right' : 'Right to Left';
+  if (axis === 'y') return from >= 0 ? 'Back to Front' : 'Front to Back';
+  return SLICE_LABELS.z;
+}
+
+/**
+ * The side a plane should start cutting from so it opens the model up toward
+ * the camera (+1 low side, -1 high side): moving the slider then removes what
+ * stands between the camera and the rooms.
+ */
+export function nearSide(axis: SliceAxis, box: THREE.Box3, camera: { x: number; z: number }): number {
+  if (axis === 'z' || box.isEmpty()) return 1;
+  const [lo, hi] = axisRange(box, axis);
+  const at = axis === 'x' ? camera.x : camera.z;
+  return at <= (lo + hi) / 2 ? 1 : -1;
+}

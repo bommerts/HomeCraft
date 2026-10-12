@@ -8,7 +8,8 @@ import { exposureFor, logAverage } from './exposure';
 import { facingWallIds, type FacingWall } from './facing';
 import { DEFAULT_RENDER, cycleTechnique, nowInZone, renderOf, sanitizePartial, sanitizeRender, techniqueDefaultsOf, techniqueInfo, TECHNIQUES } from './settings';
 import { shadowPolygons, signedArea, simplifyClosed, traceOutlines } from './shadows';
-import { slicePlane, slicesOf } from './slider';
+import { isBenignProgramLog } from './quiet';
+import { nearSide, sliceLabel, slicePlane, slicesOf } from './slider';
 import { anglesOf, genericSunAngles, genericSunVector } from './sun';
 import { ViewStates } from './viewstate';
 
@@ -258,6 +259,33 @@ describe('cross section slider', () => {
     const flip = slicePlane({ axis: 'y', position: 100, from: -1 }, box);
     expect(flip.distanceToPoint(new THREE.Vector3(0, 0, 250))).toBeLessThan(0);
     expect(flip.distanceToPoint(new THREE.Vector3(0, 0, 150))).toBeGreaterThan(0);
+  });
+
+  it('starts cutting from the side facing the camera, and names the direction', () => {
+    const box = new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(400, 200, 300));
+    // A camera in front of the house (plan bottom, +z) cuts front to back; one on the left cuts left to right.
+    expect(nearSide('y', box, { x: 200, z: 900 })).toBe(-1);
+    expect(nearSide('y', box, { x: 200, z: -500 })).toBe(1);
+    expect(nearSide('x', box, { x: -300, z: 150 })).toBe(1);
+    expect(nearSide('x', box, { x: 900, z: 150 })).toBe(-1);
+    expect(nearSide('z', box, { x: 0, z: 0 })).toBe(1);
+    expect(sliceLabel('y', -1)).toBe('Front to Back');
+    expect(sliceLabel('y', 1)).toBe('Back to Front');
+    expect(sliceLabel('x', -1)).toBe('Right to Left');
+    // From the front, a plane 100" in removes the part of the model nearest the camera.
+    const p = slicePlane({ axis: 'y', position: 100, from: nearSide('y', box, { x: 200, z: 900 }) }, box);
+    expect(p.distanceToPoint(new THREE.Vector3(200, 50, 280))).toBeLessThan(0);
+    expect(p.distanceToPoint(new THREE.Vector3(200, 50, 20))).toBeGreaterThan(0);
+  });
+});
+
+describe('console', () => {
+  it('recognises benign Direct3D shader compiler logs only', () => {
+    expect(isBenignProgramLog('C:\\fakepath(100,1-6): warning X4000: use of potentially uninitialized variable (dyn_index_vec3_int)\n\n')).toBe(true);
+    expect(isBenignProgramLog('C:\\fakepath(10,1): warning X3557: loop only executes for 1 iteration(s)\nC:\\fakepath(3,1): warning X4000: x')).toBe(true);
+    expect(isBenignProgramLog('ERROR: 0:12: undeclared identifier')).toBe(false);
+    expect(isBenignProgramLog('warning X4000: a\nerror X3004: undeclared identifier')).toBe(false);
+    expect(isBenignProgramLog('')).toBe(false);
   });
 });
 
