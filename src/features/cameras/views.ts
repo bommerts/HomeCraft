@@ -10,23 +10,27 @@ import * as THREE from 'three';
 import type { App } from '../../core/app';
 import { pointInPolygon, type Vec2 } from '../../core/geometry';
 import type { Level } from '../../core/model';
-import { roomKind, wallKindOf, type MeshMeta } from '../../core/registry';
+import { pick3dHandlers, roomKind, wallKindOf, type MeshMeta } from '../../core/registry';
 import { gradeOf, type SavedCamera } from '../../core/shared';
 import { isDialogOpen } from '../../core/ui/dialog';
 import { isTyping } from '../../core/ui/shell';
-import { EYE_HEIGHT } from '../../core/view3d';
-import { sectionCaps, type CapSlab, type CapWall } from './caps';
+import { viewColors } from '../../core/view-colors';
+import { resolveCeiling } from '../ceilings/resolve';
+import { ceilingPlatform, joistDepth, sectionCaps, sliceMesh, type CapSlab, type CapWall, type SlicePlane, type SlicePolygon } from './caps';
 import {
+  cameraDefaults,
   findCamera,
   newCameraId,
   sectionClip,
   viewLabel,
   viewOf,
+  type Backdrop,
   type CameraView,
   type ElevationSide,
   type SectionData,
 } from './data';
 import {
+  bumpsWall,
   chooseLookSide,
   fitOrthoHeight,
   keptByPlanes,
@@ -66,11 +70,17 @@ export interface SceneSpec {
   allLevels: boolean;
   /** Hide meshes entirely above this height (Floor Overviews). */
   hideAboveY: number | null;
+  /** Hide these layers on this floor and the floors above (Floor Overviews: the roof over the cut floor). */
+  hideLayersFrom?: { layers: string[]; levelId: string } | null;
   sunShadows: boolean;
   /** Indoor fill light intensity (0 = off). */
   indoorFill: number;
-  /** Scene background colour while the view shows (absent = leave the sky). */
+  /** Scene background colour while the view shows (absent = the generated sky / time-of-day colour). */
   background?: string | null;
+  /** Use Sunlight (false turns the sun off in this view). */
+  sunlight?: boolean;
+  /** Drafting views (sections, elevations): light them like daytime whatever the sun's time. */
+  daylight?: boolean;
 }
 
 const NO_SPEC: SceneSpec = {
@@ -83,6 +93,20 @@ const NO_SPEC: SceneSpec = {
   sunShadows: true,
   indoorFill: 0,
 };
+
+/** A view's lighting and backdrop settings (a saved camera's fields, or a tool's defaults). */
+export type ViewLook = Pick<SavedCamera, 'shadows' | 'sunlight' | 'poche' | 'backdrop' | 'backdropColor'>;
+export const LOOK_KEYS = ['shadows', 'sunlight', 'poche', 'backdrop', 'backdropColor'] as const;
+
+/** Where a view's camera is (a view tab's remembered pose; core/ui/views-3d.ts Pose). */
+export interface PoseLike {
+  ortho: boolean;
+  position: THREE.Vector3;
+  target: THREE.Vector3;
+  zoom: number;
+  /** Ortho: visible world height before zoom. */
+  height: number;
+}
 
 export type ActiveKind = CameraView | 'playback' | 'vr';
 
@@ -98,16 +122,34 @@ export interface ActiveView {
   showLowerFloors?: boolean;
   iso?: number;
   auto?: ElevationSide;
+  /** Walkthrough playback: the path being played (null for an orbit around the model). */
+  pathId?: string | null;
+  /** Unsaved views: their lighting and backdrop (a tool's defaults, or Edit Active View). */
+  look?: ViewLook;
   /** Re-frame the view when the 3D pane changes shape (until the user pans or zooms). */
   refit?: (() => void) | null;
   fitAspect?: number;
 }
 
 const POCHE_COLOR = '#30343b';
+/** Daytime lighting for drafting views at night (the core 3D view's own daylight values). */
+const DAY_SKY = '#eaf4ff';
+const DAY_GROUND = '#a39d8a';
+const DAY_HEMI = 1.45;
+const DAY_SUN = '#fff3e0';
+const DAY_SUN_INTENSITY = 2.6;
+/** Roof layers that a Floor Overview leaves out over the cut floor. */
+const ROOF_LAYERS = ['roof', 'roof-trim'];
+/** Built structure whose cut faces are sliced from its meshes in sections (walls, floors and ceilings come from the plan). */
+const SLICE_LAYERS = new Set(['roof', 'roof-trim', 'foundation', 'footings', 'stairs', 'railings', 'beams', 'decks', 'framing']);
 /** Overview direction (from the target toward the camera), like core's frameHouse. */
 const FRONT_DIR = new THREE.Vector3(-0.55, 0.75, 1.05).normalize();
 /** Floor Overviews look down more steeply, into the rooms. */
 const FLOOR_DIR = new THREE.Vector3(-0.45, 1.15, 0.85).normalize();
+/** Id of the 3D click handler that sees through clipped-away geometry (index.ts registers it). */
+export const CLIPPED_PICK = 'cameras-clipped';
+/** How close a Full Camera may come to a wall's face when it bumps off walls. */
+const CAMERA_RADIUS = 6;
 const ISO_DIRS: [number, number][] = [
   [-1, 1],
   [1, 1],
@@ -178,7 +220,18 @@ export class CameraViews {
   private minYCache = new WeakMap<THREE.Mesh, number>();
   private internal = 0;
   private savedSun = true;
-  private savedBackground: THREE.Color | THREE.Texture | null = null;
+  private readonly bgColor = new THREE.Color();
+  /** What beforeRender changed for one render, restored by afterRender. */
+  private renderSaved: {
+    background?: THREE.Scene['background'];
+    fog?: THREE.Scene['fog'];
+    sky?: THREE.Object3D;
+    sunVisible?: boolean;
+    sun?: { color: THREE.Color; intensity: number };
+    hemi?: { color: THREE.Color; ground: THREE.Color; intensity: number };
+  } | null = null;
+  /** Full Camera: the last position that did not pass through a wall (Camera Bumps Off Walls). */
+  private bumpFrom: THREE.Vector3 | null = null;
   private bar: HTMLElement | null = null;
   private markerKey = '';
   private planes: THREE.Plane[] = [];
@@ -210,8 +263,11 @@ export class CameraViews {
         }
       }
       coreFrame();
+      // Chief's Full Overview fills the window with the whole model, terrain and site included.
+      if (v.mode === 'orbit' && !v.orthoCamera) this.fitSite();
     };
     v.frameHooks.push(() => this.tick());
+    this.installRenderHooks();
     // The user panning or zooming keeps their framing from then on.
     v.orbit.addEventListener('start', () => {
       if (this.active && !this.settingUp) this.active.refit = null;
@@ -223,8 +279,8 @@ export class CameraViews {
         a.camId = null;
         this.emit();
       }
-      // Sections and floor overviews follow the model as it changes (once per frame).
-      if (a && (a.kind === 'section' || a.kind === 'elevation' || a.kind === 'floor-overview') && !this.refreshQueued) {
+      // Views follow the model and their saved camera's settings as they change (once per frame).
+      if (a && a.kind !== 'playback' && a.kind !== 'vr' && !this.refreshQueued) {
         this.refreshQueued = true;
         requestAnimationFrame(() => {
           this.refreshQueued = false;
@@ -288,12 +344,7 @@ export class CameraViews {
     if (prev === NO_SPEC && spec !== NO_SPEC) this.savedSun = v.sun.castShadow;
     v.sun.castShadow = spec === NO_SPEC ? this.savedSun : spec.sunShadows && this.savedSun;
     if (v.mode !== 'walk') v.indoorFill.intensity = spec.indoorFill;
-    // Background (interior elevations read best on a plain drafting background).
-    if (prev.background && !spec.background) v.scene.background = this.savedBackground;
-    if (spec.background) {
-      if (!prev.background) this.savedBackground = v.scene.background as THREE.Color | THREE.Texture | null;
-      v.scene.background = new THREE.Color(spec.background);
-    }
+    // The background, sunlight and drafting daylight are applied around every render (beforeRender).
     // Poché render pass.
     if (spec.poche && spec.clips.length) this.installOverride();
     else this.uninstallOverride();
@@ -330,6 +381,124 @@ export class CameraViews {
     if (this.overrideFn && v.renderOverride === this.overrideFn) v.renderOverride = this.prevOverride;
     this.overrideFn = null;
     this.prevOverride = null;
+  }
+
+  /**
+   * Wrap every render of the scene (the live view, thumbnails, exports): the
+   * view's backdrop colour replaces the time-of-day sky, Use Sunlight off
+   * hides the sun, and drafting views are lit like daytime. The rendering
+   * feature's sun controller keeps owning these values; they are swapped in
+   * for the render only and put back afterwards.
+   */
+  private installRenderHooks(): void {
+    const scene = this.v.scene;
+    const before = scene.onBeforeRender;
+    const after = scene.onAfterRender;
+    scene.onBeforeRender = (...args: Parameters<THREE.Scene['onBeforeRender']>) => {
+      before.apply(scene, args);
+      try {
+        this.beforeRender();
+      } catch (err) {
+        console.error('Camera view render setup failed', err);
+      }
+    };
+    scene.onAfterRender = (...args: Parameters<THREE.Scene['onAfterRender']>) => {
+      this.afterRender();
+      after.apply(scene, args);
+    };
+  }
+
+  private beforeRender(): void {
+    const s = this.spec;
+    if (this.renderSaved || (!s.background && s.sunlight !== false && !s.daylight)) return;
+    const v = this.v;
+    const scene = v.scene;
+    const saved: NonNullable<CameraViews['renderSaved']> = {};
+    // A pass that clears nothing (scene.background null, e.g. the poché pass) keeps it that way.
+    if (s.background && scene.background !== null) {
+      saved.background = scene.background;
+      saved.fog = scene.fog;
+      scene.background = this.bgColor.set(s.background);
+      scene.fog = null;
+      const sky = scene.getObjectByName('generated-sky');
+      if (sky?.visible) {
+        sky.visible = false;
+        saved.sky = sky;
+      }
+    }
+    if (s.daylight && v.hemi.intensity < DAY_HEMI - 0.03) {
+      // Night or twilight: a construction drawing still looks like daytime (Chief: no generated sky here).
+      saved.hemi = { color: v.hemi.color.clone(), ground: v.hemi.groundColor.clone(), intensity: v.hemi.intensity };
+      saved.sun = { color: v.sun.color.clone(), intensity: v.sun.intensity };
+      saved.sunVisible = v.sun.visible;
+      v.hemi.color.set(DAY_SKY);
+      v.hemi.groundColor.set(DAY_GROUND);
+      v.hemi.intensity = DAY_HEMI;
+      v.sun.color.set(DAY_SUN);
+      v.sun.intensity = DAY_SUN_INTENSITY;
+      v.sun.visible = true;
+    }
+    if (s.sunlight === false) {
+      if (saved.sunVisible === undefined) saved.sunVisible = v.sun.visible;
+      v.sun.visible = false;
+    }
+    this.renderSaved = saved;
+  }
+
+  private afterRender(): void {
+    const saved = this.renderSaved;
+    if (!saved) return;
+    this.renderSaved = null;
+    const v = this.v;
+    if ('background' in saved) {
+      v.scene.background = saved.background ?? null;
+      v.scene.fog = saved.fog ?? null;
+    }
+    if (saved.sky) saved.sky.visible = true;
+    if (saved.hemi) {
+      v.hemi.color.copy(saved.hemi.color);
+      v.hemi.groundColor.copy(saved.hemi.ground);
+      v.hemi.intensity = saved.hemi.intensity;
+    }
+    if (saved.sun) {
+      v.sun.color.copy(saved.sun.color);
+      v.sun.intensity = saved.sun.intensity;
+    }
+    if (saved.sunVisible !== undefined) v.sun.visible = saved.sunVisible;
+  }
+
+  /** After Frame House: widen the view to take in the terrain, fences and site objects. */
+  private fitSite(): void {
+    const v = this.v;
+    if (v.bounds.isEmpty()) return;
+    const box = v.bounds.clone();
+    let grew = false;
+    v.root.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const layer = (mesh.userData as MeshMeta).layer;
+      if (layer !== 'terrain' && layer !== 'site') return;
+      for (let q: THREE.Object3D | null = mesh; q; q = q.parent) if (!q.visible) return;
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      const bb = mesh.geometry.boundingBox;
+      if (!bb || bb.isEmpty()) return;
+      const wb = bb.clone().applyMatrix4(mesh.matrixWorld);
+      if (!box.containsBox(wb)) {
+        box.union(wb);
+        grew = true;
+      }
+    });
+    if (!grew) return;
+    const cam = v.perspCamera;
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    const r = Math.max(sphere.radius, 120);
+    const vFov = THREE.MathUtils.degToRad(cam.fov);
+    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * cam.aspect);
+    const distance = (r / Math.sin(Math.min(vFov, hFov) / 2)) * 1.02;
+    v.orbit.target.copy(sphere.center);
+    cam.position.copy(sphere.center).addScaledVector(FRONT_DIR, distance);
+    cam.lookAt(v.orbit.target);
+    v.orbit.update();
   }
 
   /**
@@ -406,12 +575,14 @@ export class CameraViews {
   /** Visibility tweaks of the current view, after core's applyVisibility. */
   private adjustVisibility(): void {
     const s = this.spec;
-    if (!s.showCeilings && !s.allLevels && s.hideAboveY === null) return;
+    if (!s.showCeilings && !s.allLevels && s.hideAboveY === null && !s.hideLayersFrom) return;
     const app = this.app;
     const v = this.v;
     const levels = app.store.data.levels;
     const index = new Map(levels.map((l, i) => [l.id, i]));
     const current = index.get(app.levelId) ?? 0;
+    const hideFrom = s.hideLayersFrom ? (index.get(s.hideLayersFrom.levelId) ?? 0) : Infinity;
+    const hideLayers = new Set(s.hideLayersFrom?.layers ?? []);
     const layerCache = new Map<string, boolean>();
     const layerOn = (id: string): boolean => {
       let on = layerCache.get(id);
@@ -422,6 +593,11 @@ export class CameraViews {
     v.root.traverse((o) => {
       const meta = o.userData as MeshMeta & { isLight?: boolean };
       if (meta.isLight || !meta.layer) return;
+      if (o.visible && hideLayers.has(meta.layer) && (meta.levelId === undefined || (index.get(meta.levelId) ?? 0) >= hideFrom)) {
+        o.visible = false;
+        changed = true;
+        return;
+      }
       if (s.hideAboveY !== null && (o as THREE.Mesh).isMesh && o.visible && this.worldMinY(o as THREE.Mesh) >= s.hideAboveY) {
         o.visible = false;
         changed = true;
@@ -456,6 +632,7 @@ export class CameraViews {
     const slabs: CapSlab[] = [];
     const wallsOn = app.isLayerVisible3d('walls');
     const floorsOn = app.isLayerVisible3d('floors');
+    const ceilingsOn = app.isLayerVisible3d('ceilings');
     for (const level of store.data.levels) {
       const below = store.levelBelow(level.id);
       if (wallsOn) {
@@ -485,11 +662,13 @@ export class CameraViews {
           slabs.push({ poly: r.center, y0: level.elevation - level.floorThickness, y1: level.elevation });
         }
       }
+      if (ceilingsOn) slabs.push(...this.ceilingPlatforms(level));
     }
     const rects = sectionCaps(sec.a, sec.b, walls, slabs);
-    if (!rects.length) return null;
     const { u } = lineFrame(sec.a, sec.b);
     const dir = sectionDirection(sec.a, sec.b, sec.look);
+    const polys = this.sliceStructure({ origin: [sec.a.x, 0, sec.a.y], normal: [dir.x, 0, dir.y], u: [u.x, 0, u.y], v: [0, 1, 0] });
+    if (!rects.length && !polys.length) return null;
     const off = 0.25;
     const pos: number[] = [];
     const P = (t: number, y: number): void => {
@@ -503,6 +682,16 @@ export class CameraViews {
       P(r.t1, r.y1);
       P(r.t0, r.y1);
     }
+    for (const poly of polys) {
+      const outer = poly.outer.map((p) => new THREE.Vector2(p.x, p.y));
+      const holes = poly.holes.map((h) => h.map((p) => new THREE.Vector2(p.x, p.y)));
+      const all = [...outer, ...holes.flat()];
+      try {
+        for (const f of THREE.ShapeUtils.triangulateShape(outer, holes)) for (const k of f) P(all[k].x, all[k].y);
+      } catch {
+        // a degenerate outline: leave it to the back-face fill
+      }
+    }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     g.computeBoundingSphere();
@@ -510,6 +699,80 @@ export class CameraViews {
     mesh.name = 'section-caps';
     mesh.renderOrder = 1;
     return mesh;
+  }
+
+  /**
+   * Exact cut faces of the built roof planes, foundations, stairs and other
+   * structure on a section plane, sliced from their meshes (the back-face
+   * fill cannot fill a solid that also runs past a back clip).
+   */
+  private sliceStructure(plane: SlicePlane): SlicePolygon[] {
+    const v = this.v;
+    v.ensureBuilt();
+    v.root.updateMatrixWorld(true);
+    const out: SlicePolygon[] = [];
+    const n = new THREE.Vector3(...plane.normal);
+    const o = new THREE.Vector3(...plane.origin);
+    const box = new THREE.Box3();
+    const p = new THREE.Vector3();
+    v.root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || (mesh as unknown as THREE.InstancedMesh).isInstancedMesh) return;
+      const meta = mesh.userData as MeshMeta;
+      if (!SLICE_LAYERS.has(meta.layer)) return;
+      for (let q: THREE.Object3D | null = mesh; q; q = q.parent) if (!q.visible) return;
+      const geo = mesh.geometry;
+      const posAttr = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+      if (!posAttr || posAttr.count > 200000) return;
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      if (!geo.boundingBox) return;
+      box.copy(geo.boundingBox).applyMatrix4(mesh.matrixWorld);
+      // Only meshes the plane passes through.
+      let pos = false;
+      let neg = false;
+      for (const x of [box.min.x, box.max.x])
+        for (const y of [box.min.y, box.max.y])
+          for (const z of [box.min.z, box.max.z]) {
+            const s = p.set(x, y, z).sub(o).dot(n);
+            if (s > 0) pos = true;
+            else neg = true;
+          }
+      if (!pos || !neg) return;
+      const index = geo.getIndex();
+      const count = index ? index.count : posAttr.count;
+      const tris = new Float32Array(count * 3);
+      for (let i = 0; i < count; i++) {
+        p.fromBufferAttribute(posAttr, index ? index.getX(i) : i).applyMatrix4(mesh.matrixWorld);
+        tris[i * 3] = p.x;
+        tris[i * 3 + 1] = p.y;
+        tris[i * 3 + 2] = p.z;
+      }
+      try {
+        out.push(...sliceMesh(tris, plane));
+      } catch (err) {
+        console.error('Section cut failed', err);
+      }
+    });
+    return out;
+  }
+
+  /** Ceiling platforms of a floor's rooms with flat ceilings (finish, plus joists under an attic). */
+  private ceilingPlatforms(level: Level): CapSlab[] {
+    const app = this.app;
+    const joist = joistDepth(app.store.data.settings.ceilingJoistSize);
+    const out: CapSlab[] = [];
+    for (const r of app.store.rooms(level.id)) {
+      let c: ReturnType<typeof resolveCeiling>;
+      try {
+        c = resolveCeiling(app, r);
+      } catch {
+        continue;
+      }
+      // Sloped (vaulted, cathedral) ceilings are not flat platforms; rooms without a ceiling have none.
+      if (c.type !== 'flat' && c.type !== 'tray' && c.type !== 'coffered') continue;
+      out.push(ceilingPlatform(r.center, level.elevation + c.base, c.floorAbove, joist));
+    }
+    return out;
   }
 
   /** The earth below grade, as a face just behind the section cut, with openings for basements. */
@@ -607,8 +870,27 @@ export class CameraViews {
 
   // ---------------------------------------------------------------- specs
 
+  /** The colour a backdrop setting gives (null: the generated sky / time-of-day background). */
+  backdropColor(look: ViewLook, fallback: Backdrop): string | null {
+    const mode = look.backdrop ?? fallback;
+    if (mode === 'custom' && look.backdropColor) return look.backdropColor;
+    if (mode === 'sky') return null;
+    // Use Plan/Detail Background (Preferences › Colors) [M p.1193].
+    return viewColors(this.app.prefs).planBackground;
+  }
+
+  /** Lighting and backdrop of a view (Show Shadows, Use Sunlight, Backdrop). */
+  private withLook(spec: SceneSpec, look: ViewLook, backdrop: Backdrop, shadows: boolean): SceneSpec {
+    return {
+      ...spec,
+      sunShadows: look.shadows ?? shadows,
+      sunlight: look.sunlight !== false,
+      background: this.backdropColor(look, backdrop),
+    };
+  }
+
   /** Scene spec for a section/elevation/wall elevation. */
-  sectionSpec(sec: SectionData, kind: CameraView): SceneSpec {
+  sectionSpec(sec: SectionData, kind: CameraView, look: ViewLook = {}): SceneSpec {
     const clips = sectionPlanes(sec);
     const b = this.modelBounds();
     const corners: { x: number; y: number; z: number }[] = [];
@@ -616,8 +898,12 @@ export class CameraViews {
     const front = clips.slice(0, 1);
     const kept = corners.filter((p) => keptByPlanes(front, p)).length;
     const cuts = kind === 'wall-elevation' || (kept > 0 && kept < corners.length);
+    const poche = look.poche !== false;
+    // Drafting views: the plan background, daytime light whatever the sun's time [M p.1193].
+    const drafting = { daylight: true };
     if (kind === 'wall-elevation') {
-      return { clips, poche: true, earth: null, showCeilings: true, allLevels: true, hideAboveY: null, sunShadows: false, indoorFill: 0.8, background: '#f3f4f5' };
+      const base: SceneSpec = { clips, poche, earth: null, showCeilings: true, allLevels: true, hideAboveY: null, sunShadows: false, indoorFill: 0.8, ...drafting };
+      return this.withLook(base, look, 'plan', false);
     }
     const app = this.app;
     const grade = gradeOf(app.store.data.settings);
@@ -628,25 +914,39 @@ export class CameraViews {
         for (const [t0, t1] of lineIntervals(sec.a, sec.b, poly)) holes.push([t0, t1, level.elevation - level.floorThickness - 1]);
       }
     }
-    return {
+    const base: SceneSpec = {
       clips,
-      poche: cuts,
+      poche: cuts && poche,
       earth: { a: sec.a, b: sec.b, look: sec.look, grade, holes },
-      caps: cuts ? { a: sec.a, b: sec.b, look: sec.look } : null,
+      caps: cuts && poche ? { a: sec.a, b: sec.b, look: sec.look } : null,
       showCeilings: true,
       allLevels: true,
       hideAboveY: null,
       sunShadows: !cuts,
       indoorFill: cuts ? 0.6 : 0,
+      ...drafting,
     };
+    return this.withLook(base, look, 'plan', !cuts);
   }
 
-  floorSpec(levelId: string, lower: boolean): SceneSpec {
+  floorSpec(levelId: string, lower: boolean, look: ViewLook = {}): SceneSpec {
     const level = this.app.store.level(levelId) ?? this.app.level();
     const cutY = level.elevation + level.height - 0.25;
     const clips: PlaneLike[] = [{ normal: { x: 0, y: -1, z: 0 }, constant: cutY }];
     if (!lower) clips.push({ normal: { x: 0, y: 1, z: 0 }, constant: -(level.elevation - level.floorThickness - 0.5) });
-    return { clips, poche: true, earth: null, showCeilings: false, allLevels: false, hideAboveY: cutY - 0.75, sunShadows: true, indoorFill: 0.35 };
+    const base: SceneSpec = {
+      clips,
+      poche: look.poche !== false,
+      earth: null,
+      showCeilings: false,
+      allLevels: false,
+      hideAboveY: cutY - 0.75,
+      // Chief: the current floor with its ceiling removed, nothing over it — not even the eaves of its roof.
+      hideLayersFrom: { layers: ROOF_LAYERS, levelId: level.id },
+      sunShadows: true,
+      indoorFill: 0.35,
+    };
+    return this.withLook(base, look, 'sky', true);
   }
 
   /** Is a plan point inside a room on a level? */
@@ -661,16 +961,37 @@ export class CameraViews {
     switch (view) {
       case 'camera': {
         const inside = this.insideRoom(cam.levelId, { x: cam.position.x, y: cam.position.z });
-        return { ...NO_SPEC, showCeilings: true, indoorFill: inside ? 0.9 : 0 };
+        return this.withLook({ ...NO_SPEC, showCeilings: true, indoorFill: inside ? 0.9 : 0 }, cam, 'sky', true);
       }
       case 'floor-overview':
-        return this.floorSpec(cam.levelId ?? this.app.levelId, cam.showLowerFloors !== false);
+        return this.floorSpec(cam.levelId ?? this.app.levelId, cam.showLowerFloors !== false, cam);
       case 'section':
       case 'elevation':
       case 'wall-elevation':
-        return cam.section ? this.sectionSpec(cam.section, view) : NO_SPEC;
+        return cam.section ? this.sectionSpec(cam.section, view, cam) : NO_SPEC;
       default:
-        return NO_SPEC;
+        return this.withLook({ ...NO_SPEC }, cam, 'sky', true);
+    }
+  }
+
+  /** The look of a view a tool makes, from its Camera Tools defaults. */
+  defaultLook(kind: CameraView, ortho: boolean, backClipped = false): ViewLook {
+    const d = cameraDefaults(this.app.store.data);
+    switch (kind) {
+      case 'camera':
+        return { shadows: d.cameraShadows };
+      case 'floor-overview':
+        return ortho ? { poche: d.orthoFloorPoche, shadows: d.orthoShadows } : { poche: d.floorPoche };
+      case 'ortho-overview':
+      case 'isometric':
+        return { shadows: d.orthoShadows };
+      case 'section':
+      case 'elevation':
+        return { poche: backClipped ? d.backClippedPoche : d.sectionPoche, backdrop: d.sectionBackdrop, backdropColor: d.sectionBackdropColor };
+      case 'wall-elevation':
+        return { poche: d.wallPoche, backdrop: d.wallBackdrop, backdropColor: d.wallBackdropColor };
+      default:
+        return {};
     }
   }
 
@@ -857,13 +1178,21 @@ export class CameraViews {
     this.setOrthoCamera(c.clone().addScaledVector(dir, size + 600), c, height, false);
   }
 
-  private frameFloor(level: Level): void {
+  private frameFloor(level: Level, ortho = false): void {
     const box = this.levelBounds(level);
+    if (ortho) {
+      const c = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3()).length();
+      const height = fitOrthoHeight(box.min, box.max, FLOOR_DIR.clone().negate(), { x: 0, y: 1, z: 0 }, this.aspect(), 1.08);
+      this.setOrthoCamera(c.clone().addScaledVector(FLOOR_DIR, size + 600), c, height, true);
+      return;
+    }
     const sphere = box.getBoundingSphere(new THREE.Sphere());
-    const vFov = THREE.MathUtils.degToRad(50);
+    const fov = cameraDefaults(this.app.store.data).floorFov;
+    const vFov = THREE.MathUtils.degToRad(fov);
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * this.aspect());
     const dist = (Math.max(sphere.radius, 120) / Math.sin(Math.min(vFov, hFov) / 2)) * 0.98;
-    this.setPerspectiveCamera(sphere.center.clone().addScaledVector(FLOOR_DIR, dist), sphere.center, 50);
+    this.setPerspectiveCamera(sphere.center.clone().addScaledVector(FLOOR_DIR, dist), sphere.center, fov);
   }
 
   /** Open a saved camera in the 3D view. */
@@ -880,6 +1209,10 @@ export class CameraViews {
     if (cam.levelId && (view === 'camera' || view === 'floor-overview' || view === 'wall-elevation') && cam.levelId !== this.app.levelId) {
       this.app.setLevel(cam.levelId);
     }
+    if (view === 'floor-overview') {
+      base.levelId = cam.levelId ?? this.app.levelId;
+      base.showLowerFloors = cam.showLowerFloors !== false;
+    }
     if (cam.kind === 'orthographic') {
       if (cam.section && (view === 'section' || view === 'elevation' || view === 'wall-elevation')) {
         const sec = cam.section;
@@ -890,28 +1223,26 @@ export class CameraViews {
           base.refit = () => this.frameSection(sec, view);
         } else this.setOrthoCamera(pos, tgt, Math.max(cam.fov, 12), false);
       } else {
-        this.setOrthoCamera(pos, tgt, Math.max(cam.fov, 12), view === 'ortho-overview');
+        this.setOrthoCamera(pos, tgt, Math.max(cam.fov, 12), view === 'ortho-overview' || view === 'floor-overview');
         base.iso = cam.iso;
       }
     } else {
       this.setPerspectiveCamera(pos, tgt, cam.fov);
-      if (view === 'floor-overview') {
-        base.levelId = cam.levelId ?? this.app.levelId;
-        base.showLowerFloors = cam.showLowerFloors !== false;
-      }
       if (view === 'camera') base.levelId = cam.levelId;
     }
     base.spec = this.specFor(cam);
+    this.bumpFrom = null;
     this.setActive(base);
   }
 
   /** Open an unsaved section view (used while editing). */
-  openSection(sec: SectionData, kind: CameraView, title: string): void {
+  openSection(sec: SectionData, kind: CameraView, title: string, look?: ViewLook): void {
     this.show3d();
     this.leaveForNewView();
     this.begin();
     this.frameSection(sec, kind);
-    this.setActive({ kind, camId: null, title, ortho: true, spec: this.sectionSpec(sec, kind), section: sec, refit: () => this.frameSection(sec, kind) });
+    const l = look ?? this.defaultLook(kind, true, !!sec.backClip);
+    this.setActive({ kind, camId: null, title, ortho: true, spec: this.sectionSpec(sec, kind, l), look: l, section: sec, refit: () => this.frameSection(sec, kind) });
   }
 
   /** If another view is showing, drop its scene state (but keep the camera). */
@@ -935,7 +1266,16 @@ export class CameraViews {
     this.leaveForNewView();
     this.begin();
     this.frameOrthoOverview();
-    this.setActive({ kind: 'ortho-overview', camId: null, title: 'Orthographic Overview', ortho: true, spec: NO_SPEC, refit: () => this.frameOrthoOverview() });
+    const look = this.defaultLook('ortho-overview', true);
+    this.setActive({
+      kind: 'ortho-overview',
+      camId: null,
+      title: 'Orthographic Overview',
+      ortho: true,
+      spec: this.withLook({ ...NO_SPEC }, look, 'sky', true),
+      look,
+      refit: () => this.frameOrthoOverview(),
+    });
   }
 
   isometric(q = 0): void {
@@ -945,25 +1285,42 @@ export class CameraViews {
     const k = ((q % 4) + 4) % 4;
     this.frameIsometric(k);
     const corner = ['Front Left', 'Front Right', 'Back Right', 'Back Left'][k];
-    this.setActive({ kind: 'isometric', camId: null, title: `Isometric — ${corner}`, ortho: true, spec: NO_SPEC, iso: k, refit: () => this.frameIsometric(k) });
+    const look = this.defaultLook('isometric', true);
+    this.setActive({
+      kind: 'isometric',
+      camId: null,
+      title: `Isometric — ${corner}`,
+      ortho: true,
+      spec: this.withLook({ ...NO_SPEC }, look, 'sky', true),
+      look,
+      iso: k,
+      refit: () => this.frameIsometric(k),
+    });
   }
 
-  /** Floor Overview: the current floor with its ceilings, the roof and the floors above removed. */
-  floorOverview(lower = true): void {
+  /**
+   * Floor Overview (perspective, or orthographic with `ortho`): the current
+   * floor with its ceilings, the roof and the floors above removed.
+   */
+  floorOverview(lower?: boolean, ortho = false): void {
     this.show3d();
     this.leaveForNewView();
     this.begin();
     const level = this.app.level();
-    this.frameFloor(level);
+    const d = cameraDefaults(this.app.store.data);
+    const show = lower ?? (ortho ? d.orthoFloorLower : d.floorLower);
+    this.frameFloor(level, ortho);
+    const look = this.defaultLook('floor-overview', ortho);
     this.setActive({
       kind: 'floor-overview',
       camId: null,
       title: `Floor Overview — ${level.name}`,
-      ortho: false,
-      spec: this.floorSpec(level.id, lower),
+      ortho,
+      spec: this.floorSpec(level.id, show, look),
+      look,
       levelId: level.id,
-      showLowerFloors: lower,
-      refit: () => this.frameFloor(this.app.level()),
+      showLowerFloors: show,
+      refit: () => this.frameFloor(this.app.level(), ortho),
     });
   }
 
@@ -984,7 +1341,8 @@ export class CameraViews {
     const a = this.active;
     if (!a || a.kind !== 'floor-overview') return;
     a.showLowerFloors = on;
-    a.spec = this.floorSpec(a.levelId ?? this.app.levelId, on);
+    const cam = a.camId ? findCamera(this.app.store.data, a.camId) : undefined;
+    a.spec = this.floorSpec(a.levelId ?? this.app.levelId, on, cam ?? a.look ?? {});
     if (a.camId) {
       const id = a.camId;
       this.app.store.commit((d) => {
@@ -1003,10 +1361,11 @@ export class CameraViews {
   private refreshSpec(): void {
     const a = this.active;
     if (!a) return;
+    const cam = a.camId ? findCamera(this.app.store.data, a.camId) : undefined;
+    const look: ViewLook = cam ?? a.look ?? {};
     if (a.kind === 'floor-overview') {
-      a.spec = this.floorSpec(a.levelId ?? this.app.levelId, a.showLowerFloors !== false);
+      a.spec = this.floorSpec(a.levelId ?? this.app.levelId, a.showLowerFloors !== false, look);
     } else if (a.section && (a.kind === 'section' || a.kind === 'elevation' || a.kind === 'wall-elevation')) {
-      const cam = a.camId ? findCamera(this.app.store.data, a.camId) : undefined;
       if (cam?.section && JSON.stringify(cam.section) !== JSON.stringify(a.section)) {
         // The cut line was edited in the plan: follow it.
         const sec = cam.section;
@@ -1017,9 +1376,26 @@ export class CameraViews {
           a.refit = () => this.frameSection(sec, kind);
         }
       }
-      a.spec = this.sectionSpec(a.section, a.kind);
+      a.spec = this.sectionSpec(a.section, a.kind, look);
+    } else if (a.kind === 'camera' && cam) {
+      a.spec = this.specFor(cam);
+    } else if (a.kind === 'ortho-overview' || a.kind === 'isometric' || a.kind === 'overview') {
+      a.spec = this.withLook({ ...NO_SPEC }, look, 'sky', true);
     } else return;
     this.applySpec(a.spec);
+  }
+
+  /** Re-apply the active view's settings after its saved camera (or unsaved look) was edited. */
+  refresh(): void {
+    this.refreshSpec();
+    this.emit();
+  }
+
+  /** The initial lighting and backdrop a tool gives a new saved camera (its Camera Tools defaults). */
+  initialLook(kind: CameraView, ortho: boolean, backClipped = false): ViewLook {
+    const l = this.defaultLook(kind, ortho, backClipped);
+    if (l.backdrop !== 'custom') delete l.backdropColor;
+    return l;
   }
 
   /** Open an exterior elevation of one side, creating (or updating) its saved camera. */
@@ -1051,6 +1427,7 @@ export class CameraViews {
             auto: side,
             label: labels[side],
             fit: true,
+            ...this.initialLook('elevation', true),
           };
           d.cameras.push(c);
         }
@@ -1091,7 +1468,7 @@ export class CameraViews {
   }
 
   /** Begin a scripted camera (walkthrough playback, turntable, VR): perspective, orbit off. */
-  beginScripted(kind: 'playback' | 'vr', title: string, spec: Partial<SceneSpec> = {}): void {
+  beginScripted(kind: 'playback' | 'vr', title: string, spec: Partial<SceneSpec> = {}, pathId: string | null = null): void {
     this.show3d();
     this.leaveForNewView();
     this.begin();
@@ -1108,7 +1485,7 @@ export class CameraViews {
     v.orbit.minDistance = 1;
     v.orbit.maxDistance = 200000;
     v.orbit.maxPolarAngle = Math.PI - 0.02;
-    this.setActive({ kind, camId: null, title, ortho: false, spec: { ...NO_SPEC, ...spec } });
+    this.setActive({ kind, camId: null, title, ortho: false, spec: { ...NO_SPEC, ...spec }, pathId });
   }
 
   // ---------------------------------------------------------------- per frame
@@ -1138,11 +1515,72 @@ export class CameraViews {
       // Floor Overviews follow the current floor (Floor Up / Floor Down).
       a.levelId = this.app.levelId;
       a.title = `Floor Overview — ${this.app.level().name}`;
-      a.spec = this.floorSpec(a.levelId, a.showLowerFloors !== false);
+      a.spec = this.floorSpec(a.levelId, a.showLowerFloors !== false, a.look ?? {});
       this.applySpec(a.spec);
       this.emit();
     }
+    if (a.kind === 'camera') {
+      this.followFloor(a);
+      this.bump();
+    }
     if (a.kind === 'camera' || a.kind === 'playback') this.updateMarker();
+  }
+
+  /** Is this view's tab the one in front (not the plan or another view)? */
+  private inFront(a: ActiveView): boolean {
+    const tab = this.app.views?.active;
+    return !!tab && !!a.camId && tab.camId === a.camId;
+  }
+
+  /**
+   * Up One Floor / Down One Floor in a Full Camera tab moves the camera to
+   * that floor, keeping its height above the floor [M p.1160].
+   */
+  private followFloor(a: ActiveView): void {
+    const app = this.app;
+    if (!a.levelId || a.levelId === app.levelId || !this.inFront(a)) return;
+    const from = app.store.level(a.levelId);
+    const to = app.store.level(app.levelId);
+    a.levelId = app.levelId;
+    if (!from || !to) return;
+    const dy = to.elevation - from.elevation;
+    const v = this.v;
+    v.perspCamera.position.y += dy;
+    v.orbit.target.y += dy;
+    v.orbit.update();
+    this.bumpFrom = null;
+    // The camera's own floor decides its lighting (indoors or out).
+    const cam = a.camId ? findCamera(app.store.data, a.camId) : undefined;
+    if (cam) {
+      a.spec = this.specFor({ ...cam, levelId: to.id, position: { ...cam.position, y: v.perspCamera.position.y } });
+      this.applySpec(a.spec);
+    }
+    this.emit();
+  }
+
+  /** Camera Bumps Off Walls (3D View Defaults): a Full Camera stops at walls instead of passing through them. */
+  private bump(): void {
+    const v = this.v;
+    const pc = v.perspCamera;
+    if (!cameraDefaults(this.app.store.data).bumpWalls || !v.orbit.enabled) {
+      this.bumpFrom = null;
+      return;
+    }
+    const from = this.bumpFrom;
+    if (from && from.distanceToSquared(pc.position) > 1e-6) {
+      const p0 = { x: from.x, y: from.z };
+      const p1 = { x: pc.position.x, y: pc.position.z };
+      const y = pc.position.y;
+      const hit = v.blockers.some((b) => y >= b.y0 - 6 && y <= b.y1 + 6 && bumpsWall(p0, p1, b.a, b.b, b.thickness, CAMERA_RADIUS));
+      if (hit) {
+        // Stay where the camera was, still looking at its focal point.
+        pc.position.copy(from);
+        pc.lookAt(v.orbit.target);
+        v.orbit.update();
+        return;
+      }
+    }
+    this.bumpFrom = pc.position.clone();
   }
 
   private updateMarker(): void {
@@ -1187,8 +1625,13 @@ export class CameraViews {
         position: { x: o.position.x, y: o.position.y, z: o.position.z },
         target: { x: v.orbit.target.x, y: v.orbit.target.y, z: v.orbit.target.z },
         fov: height,
-        view: a && (a.kind === 'section' || a.kind === 'elevation' || a.kind === 'wall-elevation' || a.kind === 'isometric') ? a.kind : 'ortho-overview',
+        view: a && (a.kind === 'section' || a.kind === 'elevation' || a.kind === 'wall-elevation' || a.kind === 'isometric' || a.kind === 'floor-overview') ? a.kind : 'ortho-overview',
       };
+      this.copyLook(cam);
+      if (a?.kind === 'floor-overview') {
+        cam.levelId = a.levelId ?? app.levelId;
+        if (a.showLowerFloors === false) cam.showLowerFloors = false;
+      }
       if (a?.section) {
         cam.section = JSON.parse(JSON.stringify(a.section)) as SectionData;
         cam.clip = sectionClip(a.section);
@@ -1210,17 +1653,42 @@ export class CameraViews {
     } else target = { x: v.orbit.target.x, y: v.orbit.target.y, z: v.orbit.target.z };
     const interior = v.mode === 'walk' || a?.kind === 'camera' || a?.kind === 'playback';
     const cam: SavedCamera = { id: newCameraId(), name, kind: 'perspective', position, target, fov: pc.fov };
+    this.copyLook(cam);
     if (a?.kind === 'floor-overview') {
       cam.view = 'floor-overview';
       cam.levelId = a.levelId ?? app.levelId;
       if (a.showLowerFloors === false) cam.showLowerFloors = false;
     } else if (interior) {
       cam.view = 'camera';
-      const levelId = this.levelAtHeight(position.y - EYE_HEIGHT + 1) ?? app.levelId;
+      const levelId = this.levelForEye(position.y, a?.levelId ?? app.levelId) ?? app.levelId;
       cam.levelId = levelId;
       cam.eyeHeight = Math.round((position.y - app.store.elevation(levelId)) * 100) / 100;
     } else cam.view = 'overview';
     return cam;
+  }
+
+  /** Carry the showing view's lighting and backdrop over to a camera made from it. */
+  private copyLook(cam: SavedCamera): void {
+    const a = this.active;
+    if (!a) return;
+    const src = a.camId ? findCamera(this.app.store.data, a.camId) : undefined;
+    const look: ViewLook = src ?? a.look ?? {};
+    for (const k of LOOK_KEYS) {
+      const val = look[k];
+      if (val !== undefined) (cam as unknown as Record<string, unknown>)[k] = val;
+    }
+    if (src?.backClipped) cam.backClipped = true;
+  }
+
+  /**
+   * The floor a camera at eye level `y` stands on: the preferred floor when
+   * the eye is within its storey, else the highest floor at least a foot below it.
+   */
+  private levelForEye(y: number, preferred?: string | null): string | null {
+    const levels = this.app.store.data.levels;
+    const p = preferred ? levels.find((l) => l.id === preferred) : undefined;
+    if (p && y > p.elevation && y < p.elevation + p.height + 24) return p.id;
+    return this.levelAtHeight(y - 12) ?? preferred ?? null;
   }
 
   /** The level whose floor is the highest at or below a height. */
@@ -1291,6 +1759,149 @@ export class CameraViews {
   /** Is the given saved camera the one showing? */
   isActive(id: string): boolean {
     return this.active?.camId === id;
+  }
+
+  // ---------------------------------------------------------------- changed saved views (Reset Saved Camera)
+
+  /** Where the live 3D camera is now. */
+  currentPose(): PoseLike {
+    const v = this.v;
+    const o = v.orthoCamera;
+    const cam = o ?? v.perspCamera;
+    return { ortho: !!o, position: cam.position.clone(), target: v.orbit.target.clone(), zoom: cam.zoom, height: o ? o.top - o.bottom : 0 };
+  }
+
+  /**
+   * Has the camera of a saved view been moved away from what is saved? A
+   * section that fits itself to the model only counts once the user panned
+   * or zoomed it.
+   */
+  poseDiffers(cam: SavedCamera, pose: PoseLike, userMoved = true): boolean {
+    const view = viewOf(cam);
+    let position = new THREE.Vector3(cam.position.x, cam.position.y, cam.position.z);
+    let target = new THREE.Vector3(cam.target.x, cam.target.y, cam.target.z);
+    let height = cam.fov;
+    if (cam.kind === 'orthographic' && cam.section && cam.fit !== false && (view === 'section' || view === 'elevation' || view === 'wall-elevation')) {
+      if (!userMoved) return false;
+      const f = this.sectionFrame(cam.section, view, this.aspect());
+      position = f.position;
+      target = f.target;
+      height = f.height;
+    }
+    if ((cam.kind === 'orthographic') !== pose.ortho) return true;
+    const tol = 0.5;
+    if (pose.ortho) {
+      // An orthographic view's direction and framing: where it looks along the line of sight does not matter.
+      const dir = target.clone().sub(position).normalize();
+      const pdir = pose.target.clone().sub(pose.position).normalize();
+      if (dir.angleTo(pdir) > 0.002) return true;
+      const off = pose.target.clone().sub(target);
+      off.addScaledVector(dir, -off.dot(dir));
+      if (off.length() > tol) return true;
+      return Math.abs(pose.height / Math.max(pose.zoom, 1e-6) - height) > Math.max(tol, height * 0.002);
+    }
+    if (pose.position.distanceTo(position) > tol) return true;
+    const dir = target.clone().sub(position).normalize();
+    const pdir = pose.target.clone().sub(pose.position).normalize();
+    return dir.angleTo(pdir) > 0.002;
+  }
+
+  /** Does the live view of a saved camera differ from what is saved? */
+  liveDiffers(id: string): boolean {
+    const cam = findCamera(this.app.store.data, id);
+    return !!cam && this.isActive(id) && this.poseDiffers(cam, this.currentPose(), !this.active?.refit);
+  }
+
+  /** Store a pose in a saved camera (position, direction, zoom; Full Cameras keep their floor and eye height). */
+  storePose(id: string, pose: PoseLike): void {
+    const app = this.app;
+    app.store.commit((d) => {
+      const c = findCamera(d, id);
+      if (!c) return;
+      c.position = { x: pose.position.x, y: pose.position.y, z: pose.position.z };
+      c.target = { x: pose.target.x, y: pose.target.y, z: pose.target.z };
+      if (pose.ortho) c.fov = pose.height / Math.max(pose.zoom, 1e-6);
+      if (c.section) c.fit = false;
+      if (viewOf(c) === 'camera') {
+        const levelId = this.levelForEye(pose.position.y, c.levelId) ?? app.levelId;
+        c.levelId = levelId;
+        c.eyeHeight = Math.round((pose.position.y - (d.levels.find((l) => l.id === levelId)?.elevation ?? 0)) * 100) / 100;
+      }
+    });
+  }
+
+  private closePrompts: Promise<void> = Promise.resolve();
+
+  /**
+   * A saved camera's view was closed (core/ui/views.ts). If its camera was
+   * moved, Chief asks whether to save the new position or restore the
+   * original one [M p.1170, p.1184].
+   */
+  savedViewClosed(id: string, pose: PoseLike, userMoved: boolean): void {
+    const cam = findCamera(this.app.store.data, id);
+    if (!cam || !this.poseDiffers(cam, pose, userMoved)) return;
+    const snapshot: PoseLike = { ...pose, position: pose.position.clone(), target: pose.target.clone() };
+    this.closePrompts = this.closePrompts.then(async () => {
+      const c = findCamera(this.app.store.data, id);
+      if (!c) return;
+      const res = await this.app.ui.dialog({
+        title: 'Save Camera Changes',
+        width: '440px',
+        body: `The view "${c.name}" was changed. Save its new position and settings, or restore the original camera?`,
+        buttons: [
+          { id: 'restore', label: 'Restore Original' },
+          { id: 'save', label: 'Save Changes', primary: true },
+        ],
+      });
+      if (res !== 'save') return;
+      this.storePose(id, snapshot);
+      this.app.ui.toast(`"${c.name}" saved.`, 'success');
+    });
+  }
+
+  /**
+   * Reset Saved Camera (3D › Camera View Options): put the showing saved
+   * view back the way it is saved. `all` also drops changes made in the view
+   * to its other settings (only its position and zoom can change in a view
+   * here; other settings are saved as they are edited).
+   */
+  resetSaved(): boolean {
+    const a = this.active;
+    if (!a?.camId || !findCamera(this.app.store.data, a.camId)) return false;
+    this.open(a.camId);
+    return true;
+  }
+
+  /** Apply an edited unsaved view (Edit Active View on an overview or unsaved section) to the live view. */
+  applyUnsaved(cam: SavedCamera): void {
+    const a = this.active;
+    if (!a || a.camId || a.kind === 'playback' || a.kind === 'vr') return;
+    const v = this.v;
+    a.look = {};
+    for (const k of LOOK_KEYS) if (cam[k] !== undefined) (a.look as Record<string, unknown>)[k] = cam[k];
+    if (a.kind === 'floor-overview') a.showLowerFloors = cam.showLowerFloors !== false;
+    if (a.section && cam.section) {
+      const sec = cam.section;
+      const kind = a.kind;
+      a.section = sec;
+      this.settingUp = true;
+      try {
+        this.frameSection(sec, kind);
+      } finally {
+        this.settingUp = false;
+      }
+      a.refit = () => this.frameSection(sec, kind);
+    } else if (!a.ortho) {
+      const pc = v.perspCamera;
+      pc.fov = Math.max(5, Math.min(140, cam.fov));
+      pc.updateProjectionMatrix();
+      pc.position.set(cam.position.x, cam.position.y, cam.position.z);
+      v.orbit.target.set(cam.target.x, cam.target.y, cam.target.z);
+      pc.lookAt(v.orbit.target);
+      v.orbit.update();
+    }
+    this.refreshSpec();
+    this.emit();
   }
 
   // ---------------------------------------------------------------- offscreen rendering
@@ -1380,8 +1991,26 @@ export class CameraViews {
       return true;
     };
     const hits = ray.intersectObject(v.root, true).filter((h) => (h.object as THREE.Mesh).isMesh && shown(h.object) && this.planes.every((pl) => pl.distanceToPoint(h.point) >= -0.01));
-    const ref = (hits[0]?.object.userData as MeshMeta | undefined)?.ref ?? null;
-    this.app.select(ref);
+    const first = hits[0];
+    if (!first) {
+      this.app.select(null);
+      return true;
+    }
+    // The other 3D click handlers (Material Painter, Eyedropper...) get what is actually visible.
+    for (const h of pick3dHandlers.all()) {
+      if (h.id === CLIPPED_PICK) continue;
+      try {
+        if (h.pick(this.app, first, e)) return true;
+      } catch (err) {
+        console.error(err);
+      }
+    }
+    try {
+      if (v.onPick?.(first, e)) return true;
+    } catch (err) {
+      console.error(err);
+    }
+    this.app.select((first.object.userData as MeshMeta | undefined)?.ref ?? null);
     return true;
   }
 
@@ -1409,6 +2038,8 @@ export class CameraViews {
 
   /** Extra controls in the overlay bar (set by index.ts: save/update buttons...). */
   barExtras: ((bar: HTMLElement, view: ActiveView) => void)[] = [];
+  /** Show the Camera Info Bar in 3D views (a preference; off as in Chief). */
+  showBar = false;
 
   private buildBar(): void {
     const host = document.getElementById('view-pane');
@@ -1426,7 +2057,8 @@ export class CameraViews {
     if (!bar) return;
     const a = this.active;
     bar.replaceChildren();
-    if (!a || a.kind === 'vr' || a.kind === 'playback') {
+    // Chief has no chrome inside its 3D views; the bar is an opt-in (3D › Camera View Options).
+    if (!a || a.kind === 'vr' || a.kind === 'playback' || !this.showBar) {
       bar.hidden = true;
       return;
     }
