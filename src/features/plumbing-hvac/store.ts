@@ -1,15 +1,14 @@
 // Run lookups against the app's store, heights in context, and the snapping
 // used by the Pipe/Duct tools and run editing (run vertices and segments,
-// fixture connection points, orthogonal legs).
+// fixture connection points, square or 45° legs).
 
 import type { App } from '../../core/app';
-import { frame } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
-import type { PlacedObject, PlanData } from '../../core/model';
+import type { PlanData } from '../../core/model';
 import { catalog, type ToolPointer } from '../../core/registry';
-import { isHvacCategory, isPlumbingCategory, MEP_ITEMS } from './catalog';
-import { kindInfo, orthoPoint, runBaseHeight, type MepRun, type RunSystem } from './model';
-import { fixtureProfile, type FixtureProfile } from './routing';
+import { isHvacCategory, isPlumbingCategory } from './catalog';
+import { fixtureUnits, gasUnit } from './fixtures';
+import { diagPoint, kindInfo, orthoPoint, runBaseHeight, type MepRun, type RunSystem } from './model';
 
 export function allRuns(app: App): MepRun[] {
   return app.store.data.mepRuns ?? [];
@@ -45,41 +44,17 @@ export function heightAboveFloor(app: App, run: Pick<MepRun, 'levelId' | 'elevat
 }
 
 // ---------------------------------------------------------------------------
-// Fixture connection points
-
-export interface FixturePorts {
-  hot?: Vec2;
-  cold?: Vec2;
-  drain?: Vec2;
-}
-
-const round = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 4) / 4, y: Math.round(p.y * 4) / 4 });
-
-/** Where a fixture's hot (left), cold (right) and drain connect, in plan coordinates. */
-export function fixturePorts(o: PlacedObject, prof: FixtureProfile): FixturePorts {
-  const local = frame({ x: o.x, y: o.y }, o.rotation, !!o.mirrored);
-  const back = -o.depth / 2;
-  const off = Math.min(4, o.width / 3);
-  const out: FixturePorts = {};
-  if (prof.hot) out.hot = round(local({ x: prof.cold ? -off : 0, y: back + Math.min(2, o.depth / 2) }));
-  if (prof.cold) out.cold = round(local({ x: prof.hot ? off : 0, y: back + Math.min(2, o.depth / 2) }));
-  if (prof.drain) out.drain = round(local({ x: 0, y: back + Math.min(prof.drainFromBack, o.depth / 2) }));
-  return out;
-}
-
-/** The plumbing profile of a placed object (null when it has no water connections). */
-export function profileOf(o: PlacedObject): FixtureProfile | null {
-  const item = catalog.get(o.catalogId);
-  if (!item) return null;
-  const info = MEP_ITEMS.get(item.id);
-  if (info && info.role !== 'plumbing-fixture') return null;
-  return fixtureProfile(item);
-}
-
-// ---------------------------------------------------------------------------
 // Snapping
 
-export type MepSnapKind = 'vertex' | 'run' | 'fixture' | 'ortho' | 'align' | 'grid';
+export type MepSnapKind = 'vertex' | 'run' | 'fixture' | 'ortho' | 'diag' | 'align' | 'grid';
+
+/** How legs are drawn: square (default), 45° and 90° (Shift held), any angle (Ctrl held). */
+export type AngleMode = 'ortho' | 'diag' | 'free';
+
+/** Chief's hold keys while drawing: Ctrl = any angle, Shift = 45°/90°, else square legs. */
+export function angleModeOf(e: Pick<ToolPointer, 'shift' | 'ctrl'>): AngleMode {
+  return e.ctrl ? 'free' : e.shift ? 'diag' : 'ortho';
+}
 
 export interface MepSnap {
   point: Vec2;
@@ -103,12 +78,15 @@ function targets(app: App, levelId: string, system: RunSystem | undefined, excep
   for (const o of app.store.objectsOn(levelId)) {
     const item = catalog.get(o.catalogId);
     if (!item) continue;
-    const prof = profileOf(o);
-    if (prof) {
-      // Only the connection that matches the system being drawn.
-      const ports = fixturePorts(o, prof);
-      const want = system === 'hot' ? [ports.hot] : system === 'cold' ? [ports.cold] : system === 'dwv' ? [ports.drain] : system ? [] : [ports.hot, ports.cold, ports.drain];
-      for (const p of want) if (p) points.push({ p, kind: 'fixture' });
+    const units = fixtureUnits(o);
+    const gas = gasUnit(o);
+    if (units.length || gas) {
+      // Only the connections that match the system being drawn.
+      for (const u of units) {
+        const want = system === 'hot' ? [u.ports.hot] : system === 'cold' ? [u.ports.cold] : system === 'dwv' ? [u.ports.drain, u.vent] : system ? [] : [u.ports.hot, u.ports.cold, u.ports.drain];
+        for (const p of want) if (p) points.push({ p, kind: 'fixture' });
+      }
+      if (gas && (!system || system === 'gas')) points.push({ p: gas.port, kind: 'fixture' });
     } else if (isPlumbingCategory(item.category) || isHvacCategory(item.category)) {
       points.push({ p: { x: o.x, y: o.y }, kind: 'fixture' });
     }
@@ -127,11 +105,11 @@ function closestOnSegment(p: Vec2, a: Vec2, b: Vec2): { point: Vec2; d: number }
 
 /**
  * Snap the cursor for drawing or editing runs: run vertices and fixture
- * connections first, then (relative to `from`) an orthogonal leg — onto a
- * run it crosses, or lined up with a nearby target — else a point on a run,
- * else the editor's grid/wall snapping.
+ * connections first, then (relative to `from`) a square or 45° leg — onto a
+ * run it crosses, or (square legs) lined up with a nearby target — else a
+ * point on a run, else the editor's grid/wall snapping.
  */
-export function snapMep(app: App, e: ToolPointer, opts: { from?: Vec2 | null; ortho: boolean; exceptRunId?: string; system?: RunSystem }): MepSnap {
+export function snapMep(app: App, e: ToolPointer, opts: { from?: Vec2 | null; angles: AngleMode; exceptRunId?: string; system?: RunSystem }): MepSnap {
   const zoom = Math.max(app.editor.zoom, 0.01);
   const tol = 8 / zoom;
   const p = e.p;
@@ -148,36 +126,44 @@ export function snapMep(app: App, e: ToolPointer, opts: { from?: Vec2 | null; or
   if (best) return best;
   const grid = Number(app.prefs.get('grid')) || 1;
   const from = opts.from;
-  if (from && opts.ortho) {
-    const q = orthoPoint(from, p, grid);
-    const horizontal = q.y === from.y;
+  if (from && opts.angles !== 'free') {
+    const q = opts.angles === 'diag' ? diagPoint(from, p, grid) : orthoPoint(from, p, grid);
+    const len = Math.hypot(q.x - from.x, q.y - from.y);
+    const kind: MepSnapKind = opts.angles === 'diag' && Math.abs(q.x - from.x) > 1e-6 && Math.abs(q.y - from.y) > 1e-6 ? 'diag' : 'ortho';
+    if (len < 1e-6) return { point: q, kind };
+    const u = { x: (q.x - from.x) / len, y: (q.y - from.y) / len };
     // Onto a run the leg crosses.
     let hit: Vec2 | null = null;
     let hitD = tol;
     for (const [a, b] of t.segments) {
-      const [ua, ub, va, vb] = horizontal ? [a.y, b.y, a.x, b.x] : [a.x, b.x, a.y, b.y];
-      const c = horizontal ? from.y : from.x;
-      if ((ua - c) * (ub - c) > 0 || Math.abs(ub - ua) < 1e-9) continue;
-      const along = va + ((vb - va) * (c - ua)) / (ub - ua);
-      const cur = horizontal ? q.x : q.y;
-      if (Math.abs(along - cur) < hitD) {
-        hitD = Math.abs(along - cur);
-        hit = horizontal ? { x: along, y: from.y } : { x: from.x, y: along };
+      const sx = b.x - a.x;
+      const sy = b.y - a.y;
+      const den = u.x * sy - u.y * sx;
+      if (Math.abs(den) < 1e-9) continue;
+      const tt = ((a.x - from.x) * sy - (a.y - from.y) * sx) / den;
+      const ss = ((a.x - from.x) * u.y - (a.y - from.y) * u.x) / den;
+      if (ss < -1e-9 || ss > 1 + 1e-9 || tt < 0.5) continue;
+      if (Math.abs(tt - len) < hitD) {
+        hitD = Math.abs(tt - len);
+        hit = { x: Math.round((from.x + u.x * tt) * 100) / 100, y: Math.round((from.y + u.y * tt) * 100) / 100 };
       }
     }
     if (hit) return { point: hit, kind: 'run' };
-    // Line up with a target's x (vertical legs: y).
-    let al: number | null = null;
-    let alD = tol;
-    for (const tp of t.points) {
-      const dd = horizontal ? Math.abs(tp.p.x - q.x) : Math.abs(tp.p.y - q.y);
-      if (dd < alD) {
-        alD = dd;
-        al = horizontal ? tp.p.x : tp.p.y;
+    if (kind === 'ortho') {
+      // Line up with a target's x (vertical legs: y).
+      const horizontal = Math.abs(q.y - from.y) < 1e-9;
+      let al: number | null = null;
+      let alD = tol;
+      for (const tp of t.points) {
+        const dd = horizontal ? Math.abs(tp.p.x - q.x) : Math.abs(tp.p.y - q.y);
+        if (dd < alD) {
+          alD = dd;
+          al = horizontal ? tp.p.x : tp.p.y;
+        }
       }
+      if (al !== null) return { point: horizontal ? { x: al, y: from.y } : { x: from.x, y: al }, kind: 'align' };
     }
-    if (al !== null) return { point: horizontal ? { x: al, y: from.y } : { x: from.x, y: al }, kind: 'align' };
-    return { point: q, kind: 'ortho' };
+    return { point: q, kind };
   }
   let seg: Vec2 | null = null;
   let segD = tol;

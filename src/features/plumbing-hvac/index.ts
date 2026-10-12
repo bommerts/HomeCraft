@@ -1,9 +1,10 @@
 // Plumbing and HVAC layouts: pipes (cold, hot, drain, vent, gas) and ducts
 // (supply, return, flex) drawn as runs on each floor with the Pipe and Duct
 // tools; Mechanical/Plumbing and Mechanical/HVAC library items; Connect
-// Fixtures auto-routing; plumbing and HVAC schedules; estimator lines;
-// layers (hidden in 3D until shown) with Plumbing Plan / HVAC Plan layer
-// sets, and an X-ray 3D view that ghosts the building.
+// Fixtures and Connect Registers auto-routing (routed again when fixtures
+// move); plumbing and HVAC schedules; estimator lines; Pipe/Duct defaults in
+// Default Settings; layers (hidden in 3D until shown) with Plumbing Plan /
+// HVAC Plan layer sets, and an X-ray 3D view that ghosts the building.
 
 import './style.css';
 import type { App } from '../../core/app';
@@ -11,6 +12,7 @@ import {
   materialDefs,
   registerBuilder3D,
   registerCommand,
+  registerDefaultsSection,
   registerDrawer,
   registerFeature,
   registerLayer,
@@ -21,15 +23,17 @@ import {
   registerToolGroup,
 } from '../../core/registry';
 import { isMetric } from '../../core/units';
-import { applyXray, buildRuns } from './build3d';
-import './catalog';
-import { autoRunsOn, connectFixtures } from './connect';
+import { applyXray, buildRuns, setXrayRuns, type XrayObjectLook } from './build3d';
+import { MEP_ITEMS } from './catalog';
+import { autoRunsOn, connectFixtures, connectRegisters, followFixtures } from './connect';
 import { drawRun } from './draw2d';
 import './entity';
-import { findTees, kindInfo, sanitizeRun, type RunKind } from './model';
+import { specFields } from './fields';
+import { hasPlumbing } from './fixtures';
+import { ALL_KINDS, findTees, isRunKind, kindInfo, sanitizeDefaults, sanitizeRun, type RunKind } from './model';
 import { showSchedule } from './schedules';
 import { heightAboveFloor, runsOn } from './store';
-import { ductSettings, ductTool, pipeSettings, pipeTool, setToolKind } from './tools';
+import { defaultsId, ductTool, kindDefaults, openMepDefaults, pipeTool, setKindDefaults, toolKind } from './tools';
 
 // ---------------------------------------------------------------------------
 // Layers, tools
@@ -66,20 +70,54 @@ for (const [id, name, color, roughness, metalness] of FALLBACK_MATERIALS) {
 // ---------------------------------------------------------------------------
 // Data
 
+/**
+ * Plan views keep to their own trade: the Electrical and Framing Plans hide
+ * pipes and ducts, the Plumbing and HVAC Plans hide electrical connections
+ * (and each other). Applied once per plan; keys the user already set stay.
+ */
+const LAYER_SET_PATCHES: Record<string, Record<string, boolean>> = {
+  'electrical-plan': { plumbing: false, hvac: false },
+  'framing-plan': { plumbing: false, hvac: false },
+  'plumbing-plan': { hvac: false, electrical: false, 'electrical-wiring': false },
+  'hvac-plan': { plumbing: false, electrical: false, 'electrical-wiring': false },
+};
+export const MEP_LAYER_SETS_VERSION = 2;
+
 registerMigration((d) => {
   if (!Array.isArray(d.mepRuns)) d.mepRuns = [];
   // Plumbing Plan and HVAC Plan layer sets, added once per plan (deleting them sticks).
   if (!d.mepLayerSets) {
-    if (!d.layerSets.some((s) => s.id === 'plumbing-plan')) d.layerSets.push({ id: 'plumbing-plan', name: 'Plumbing Plan', overrides: { hvac: false, electrical: false } });
-    if (!d.layerSets.some((s) => s.id === 'hvac-plan')) d.layerSets.push({ id: 'hvac-plan', name: 'HVAC Plan', overrides: { plumbing: false, electrical: false } });
+    if (!d.layerSets.some((s) => s.id === 'plumbing-plan')) d.layerSets.push({ id: 'plumbing-plan', name: 'Plumbing Plan', overrides: { ...LAYER_SET_PATCHES['plumbing-plan'] } });
+    if (!d.layerSets.some((s) => s.id === 'hvac-plan')) d.layerSets.push({ id: 'hvac-plan', name: 'HVAC Plan', overrides: { ...LAYER_SET_PATCHES['hvac-plan'] } });
     d.mepLayerSets = true;
   }
+  if ((d.mepLayerSetsVersion ?? 0) < MEP_LAYER_SETS_VERSION) {
+    for (const [id, patch] of Object.entries(LAYER_SET_PATCHES)) {
+      const set = d.layerSets.find((s) => s.id === id);
+      if (!set) continue;
+      for (const [layer, on] of Object.entries(patch)) if (set.overrides[layer] === undefined) set.overrides[layer] = on;
+    }
+    d.mepLayerSetsVersion = MEP_LAYER_SETS_VERSION;
+  }
+  // Pipe/Duct defaults: keep valid values only.
+  const defs = d.settings.mepDefaults as unknown;
+  if (defs !== undefined) {
+    if (!defs || typeof defs !== 'object') delete d.settings.mepDefaults;
+    else {
+      const out: NonNullable<typeof d.settings.mepDefaults> = {};
+      for (const [k, v] of Object.entries(defs as Record<string, unknown>)) if (isRunKind(k)) out[k] = sanitizeDefaults(k, v);
+      d.settings.mepDefaults = out;
+    }
+  }
+  if (d.mepAuto !== undefined && (!d.mepAuto || typeof d.mepAuto !== 'object' || Array.isArray(d.mepAuto))) delete d.mepAuto;
 });
 
 registerNormalizer((d) => {
   if (!d.mepRuns) return;
   const levels = new Set(d.levels.map((l) => l.id));
   d.mepRuns = d.mepRuns.filter((r) => sanitizeRun(r, levels));
+  // Auto-routed runs follow their fixtures, equipment and walls.
+  followFixtures(d);
 });
 
 // ---------------------------------------------------------------------------
@@ -112,6 +150,22 @@ registerBuilder3D({
 });
 
 // ---------------------------------------------------------------------------
+// Pipe and Duct defaults (Default Settings > Plumbing and HVAC)
+
+ALL_KINDS.forEach((kind, i) => {
+  const info = kindInfo(kind);
+  registerDefaultsSection({
+    id: defaultsId(kind),
+    title: info.title,
+    order: 650 + i,
+    path: ['Plumbing and HVAC', info.title],
+    keywords: ['plumbing', 'hvac', info.family, info.label.toLowerCase(), 'size', 'material'],
+    // Every field but the system picker (a section is one system).
+    fields: (app) => specFields(kindDefaults(app.store.data, kind), (patch) => setKindDefaults(app, kind, patch), { resetSizeOnKind: false }).slice(1),
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Commands
 
 let xray = false;
@@ -137,9 +191,9 @@ function toggle3d(app: App, layer: 'plumbing' | 'hvac'): void {
 
 /** Start the Pipe/Duct tool with a given system. */
 function drawKind(app: App, kind: RunKind): void {
-  const duct = kindInfo(kind).family === 'duct';
-  setToolKind(duct ? ductSettings : pipeSettings, kind);
-  app.setTool(duct ? 'duct' : 'pipe');
+  const family = kindInfo(kind).family;
+  toolKind[family] = kind;
+  app.setTool(family === 'duct' ? 'duct' : 'pipe');
   app.ui.refreshPanels();
 }
 
@@ -160,6 +214,7 @@ const DUCT_MENU: [RunKind, string][] = [
 DUCT_MENU.forEach(([kind, label], i) => registerCommand({ id: `hvac.draw.${kind}`, label, menu: 'Build/HVAC', order: 61 + i * 0.1, separator: i === 0, run: (app) => drawKind(app, kind) }));
 
 registerCommand({ id: 'plumbing.connect', label: 'Connect Fixtures…', menu: 'Build/Plumbing', order: 63, separator: true, run: (app) => connectFixtures(app) });
+registerCommand({ id: 'hvac.connect', label: 'Connect Registers…', menu: 'Build/HVAC', order: 63.5, run: (app) => connectRegisters(app) });
 registerCommand({
   id: 'plumbing.removeAuto',
   label: 'Remove Auto-Routed Pipes',
@@ -170,9 +225,17 @@ registerCommand({
     const n = autoRunsOn(app, app.levelId).length;
     app.store.commit((d) => {
       d.mepRuns = (d.mepRuns ?? []).filter((r) => !(r.auto && r.levelId === app.levelId));
+      if (d.mepAuto) delete d.mepAuto[app.levelId];
     });
-    app.ui.toast(`Removed ${n} auto-routed pipe${n === 1 ? '' : 's'}.`, 'success');
+    app.ui.toast(`Removed ${n} auto-routed pipe${n === 1 ? '' : 's'} and duct${n === 1 ? '' : 's'}.`, 'success');
   },
+});
+registerCommand({
+  id: 'plumbing.defaults',
+  label: 'Plumbing and HVAC Defaults…',
+  menu: 'Build/Plumbing',
+  order: 65,
+  run: (app) => openMepDefaults(app, app.tool === 'duct' ? toolKind.duct : toolKind.pipe),
 });
 registerCommand({ id: 'plumbing.schedule', label: 'Plumbing Fixture Schedule…', menu: 'Build/Plumbing', order: 66, separator: true, run: (app) => showSchedule(app, 'plumbing-fixture-schedule') });
 registerCommand({ id: 'hvac.schedule', label: 'HVAC Schedule…', menu: 'Build/HVAC', order: 66, separator: true, run: (app) => showSchedule(app, 'hvac-schedule') });
@@ -187,20 +250,31 @@ registerCommand({
   checked: () => xray,
   run(app) {
     xray = !xray;
+    setXrayRuns(xray);
     if (xray) {
       if (!app.isLayerVisible3d('plumbing')) set3d(app, 'plumbing', true);
       if (!app.isLayerVisible3d('hvac')) set3d(app, 'hvac', true);
     }
     app.view3d.requestRebuild();
-    app.ui.toast(xray ? 'X-ray on: the building is ghosted so pipes and ducts show through.' : 'X-ray off.');
+    app.ui.toast(xray ? 'X-ray on: the building is ghosted so pipes and ducts show through, colour-coded as in the plan.' : 'X-ray off.');
   },
 });
+
+/** X-ray look of a library object: mechanical equipment solid, plumbing fixtures a firm ghost, the rest faint. */
+function xrayLook(app: App, id: string): XrayObjectLook {
+  const o = app.store.data.objects.find((x) => x.id === id);
+  if (!o) return 'ghost';
+  if (MEP_ITEMS.has(o.catalogId)) return 'solid';
+  return hasPlumbing(o) ? 'fixture' : 'ghost';
+}
 
 registerFeature({
   id: 'plumbing-hvac',
   init(app) {
     app.view3d.onRebuild.push(() => {
-      if (xray) applyXray(app.view3d.root, app.view3d.ground);
+      if (!xray) return;
+      const b = app.view3d.bounds;
+      applyXray(app.view3d.root, app.view3d.ground, (id) => xrayLook(app, id), b.isEmpty() ? undefined : b.min.y);
     });
   },
 });

@@ -5,8 +5,10 @@
 import type { App } from '../../core/app';
 import type { PlacedObject } from '../../core/model';
 import { catalog, registerEstimator, registerSchedule, schedules, type EstimateLine, type ScheduleColumn } from '../../core/registry';
-import { formatLength } from '../../core/units';
-import { capacityText, isHvacCategory, isPlumbingCategory, MEP_ITEMS } from './catalog';
+import { formatLength, isMetric } from '../../core/units';
+import { isCabinet } from '../cabinets/spec';
+import { capacityText, isHvacCategory, MEP_ITEMS } from './catalog';
+import { fixtureUnits, gasUnit, hasPlumbing } from './fixtures';
 import {
   ductShape,
   findTees,
@@ -17,11 +19,14 @@ import {
   pipeSizeLabel,
   runElbows,
   runPath3D,
+  runWidth,
   sizeText,
   type MepRun,
 } from './model';
-import { fixtureProfile } from './routing';
+import { KITCHEN_SINK } from './routing';
 import { allRuns, baseHeightOf } from './store';
+
+type ScheduleRow = Record<string, string | number>;
 
 // ---------------------------------------------------------------------------
 // Schedules
@@ -35,10 +40,10 @@ function levelIndex(app: App, id: string): number {
   return app.store.data.levels.findIndex((l) => l.id === id);
 }
 
-function groupObjects(app: App, objs: PlacedObject[]): Group[] {
+function groupObjects(app: App, objs: PlacedObject[], extra: (o: PlacedObject) => string = () => ''): Group[] {
   const groups = new Map<string, Group>();
   for (const o of objs) {
-    const key = [o.catalogId, o.label ?? '', Math.round(o.width), Math.round(o.depth), Math.round(o.height), o.levelId, capacityText(o)].join('|');
+    const key = [o.catalogId, o.label ?? '', Math.round(o.width), Math.round(o.depth), Math.round(o.height), o.levelId, capacityText(o), extra(o)].join('|');
     let g = groups.get(key);
     if (!g) groups.set(key, (g = { key, objs: [] }));
     g.objs.push(o);
@@ -54,20 +59,43 @@ function groupObjects(app: App, objs: PlacedObject[]): Group[] {
 
 const sizeOf = (o: PlacedObject): string => `${formatLength(o.width)} × ${formatLength(o.depth)} × ${formatLength(o.height)}`;
 
-/** "HW 1/2", CW 1/2", DR 1-1/2"" for an item, or an em dash. */
-export function connectionsText(itemId: string): string {
-  const item = catalog.get(itemId);
-  if (!item) return '—';
-  const info = MEP_ITEMS.get(itemId);
-  if (info?.role === 'water-heater') return 'CW in, HW out';
-  if (info && info.role !== 'plumbing-fixture') return '—';
-  const p = fixtureProfile(item);
-  if (!p) return '—';
+/** "HW 1/2", CW 1/2", DR 1-1/2"" (a double vanity: "2 × (...)"; gas: "G 1/2"") for an object, or an em dash. */
+export function connectionsText(o: PlacedObject): string {
   const parts: string[] = [];
-  if (p.hot) parts.push(`HW ${pipeSizeLabel(p.supplySize)}`);
-  if (p.cold) parts.push(`CW ${pipeSizeLabel(p.supplySize)}`);
-  if (p.drain) parts.push(`DR ${pipeSizeLabel(p.drainSize)}`);
+  if (MEP_ITEMS.get(o.catalogId)?.role === 'water-heater') parts.push('CW in, HW out');
+  const units = fixtureUnits(o);
+  if (units.length) {
+    const p = units[0].prof;
+    const each: string[] = [];
+    if (p.hot) each.push(`HW ${pipeSizeLabel(p.supplySize)}`);
+    if (p.cold) each.push(`CW ${pipeSizeLabel(p.supplySize)}`);
+    if (p.drain) each.push(`DR ${pipeSizeLabel(p.drainSize)}`);
+    if (each.length) parts.push(units.length > 1 ? `${units.length} × (${each.join(', ')})` : each.join(', '));
+  }
+  const g = gasUnit(o);
+  if (g) parts.push(`G ${pipeSizeLabel(g.gas.size)}`);
   return parts.join(', ') || '—';
+}
+
+const PLUMBING_ROLES = new Set(['water-heater', 'plumbing-equipment', 'plumbing-fixture']);
+
+/** Objects the Plumbing Fixture Schedule lists: plumbing equipment, and anything with water or gas connections. */
+export function plumbingScheduleObjects(objects: PlacedObject[]): PlacedObject[] {
+  return objects.filter((o) => {
+    if (!catalog.get(o.catalogId)) return false;
+    const role = MEP_ITEMS.get(o.catalogId)?.role;
+    return (role !== undefined && PLUMBING_ROLES.has(role)) || hasPlumbing(o);
+  });
+}
+
+/** Schedule description: the name, plus what a cabinet holds ("Double Vanity — 2 lavatories"). */
+function describe(o: PlacedObject): string {
+  const name = o.label || catalog.get(o.catalogId)?.name || 'Fixture';
+  if (!isCabinet(o)) return name;
+  const units = fixtureUnits(o);
+  if (!units.length) return name;
+  if (units[0].prof === KITCHEN_SINK) return `${name} — kitchen sink`;
+  return units.length > 1 ? `${name} — ${units.length} lavatories` : `${name} — lavatory`;
 }
 
 const PLUMBING_COLUMNS: ScheduleColumn[] = [
@@ -87,20 +115,17 @@ registerSchedule({
   order: 60,
   columns: PLUMBING_COLUMNS,
   rows(app) {
-    const objs = app.store.data.objects.filter((o) => {
-      const item = catalog.get(o.catalogId);
-      return !!item && isPlumbingCategory(item.category);
-    });
-    return groupObjects(app, objs).map((g, i) => {
+    const objs = plumbingScheduleObjects(app.store.data.objects);
+    return groupObjects(app, objs, connectionsText).map((g, i) => {
       const o = g.objs[0];
       const item = catalog.get(o.catalogId)!;
       return {
         mark: `P${i + 1}`,
         qty: g.objs.length,
-        description: o.label || item.name,
+        description: describe(o),
         category: item.category,
         size: sizeOf(o),
-        connections: connectionsText(item.id),
+        connections: connectionsText(o),
         rating: capacityText(o) || '—',
         floor: app.store.level(o.levelId)?.name ?? '',
       };
@@ -132,7 +157,7 @@ registerSchedule({
       return role === 'supply-register' ? 'Supply' : role === 'return-grille' ? 'Return' : role === 'terminal' ? 'Heating terminal' : 'Equipment';
     };
     const counters = new Map<string, number>();
-    return groupObjects(app, objs).map((g) => {
+    const rows: ScheduleRow[] = groupObjects(app, objs).map((g) => {
       const o = g.objs[0];
       const item = catalog.get(o.catalogId)!;
       const role = MEP_ITEMS.get(item.id)?.role;
@@ -151,8 +176,41 @@ registerSchedule({
         floor: app.store.level(o.levelId)?.name ?? '',
       };
     });
+    return [...rows, ...ductRows(app)];
   },
 });
+
+/** Duct summary rows of the HVAC Schedule: one per floor, duct type, size and height, with the total length. */
+export function ductRows(app: App): ScheduleRow[] {
+  const groups = new Map<string, { run: MepRun; n: number; len: number }>();
+  for (const r of allRuns(app)) {
+    if (!isDuct(r)) continue;
+    const key = [levelIndex(app, r.levelId), r.levelId, r.kind, sizeText(r), r.elevation, r.elevation === 'custom' ? r.z ?? 0 : ''].join('|');
+    const e = groups.get(key) ?? { run: r, n: 0, len: 0 };
+    e.n += 1;
+    e.len += length3D(runPath3D(r, baseHeightOf(app, r), app.store.elevation(r.levelId)));
+    groups.set(key, e);
+  }
+  const order: string[] = ['supply-duct', 'return-duct', 'flex-duct'];
+  const metric = isMetric();
+  return [...groups.values()]
+    .sort((a, b) => levelIndex(app, a.run.levelId) - levelIndex(app, b.run.levelId) || order.indexOf(a.run.kind) - order.indexOf(b.run.kind) || runWidth(b.run) - runWidth(a.run))
+    .map((e, i) => {
+      const r = e.run;
+      const shape = r.kind === 'flex-duct' ? 'flex' : ductShape(r) === 'rect' ? 'rectangular' : 'round';
+      const where = r.elevation === 'ceiling' ? 'In ceiling' : r.elevation === 'joists' ? 'In floor joists' : `${formatLength(r.z ?? 0)} AFF`;
+      return {
+        mark: `D${i + 1}`,
+        qty: e.n,
+        description: `${kindInfo(r.kind).title}, ${shape}`,
+        type: r.kind === 'supply-duct' ? 'Supply duct' : r.kind === 'return-duct' ? 'Return duct' : 'Flex duct',
+        size: sizeText(r, metric),
+        rating: `${formatLength(e.len)} total`,
+        mounting: where,
+        floor: app.store.level(r.levelId)?.name ?? '',
+      };
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Estimator
@@ -212,7 +270,8 @@ export function estimateLines(app: App, runs: MepRun[], objects: PlacedObject[])
   for (const o of objects) {
     const info = MEP_ITEMS.get(o.catalogId);
     const item = catalog.get(o.catalogId);
-    if (!info || !item) continue;
+    // Utility-owned items (the gas meter) cost nothing.
+    if (!info || !item || info.cost <= 0) continue;
     const cap = capacityText(o);
     const key = `${o.catalogId}|${cap}`;
     // Rating parts already in the name ("50 gal") aren't repeated.
@@ -254,8 +313,8 @@ export async function showSchedule(app: App, id: string): Promise<void> {
         p.className = 'muted';
         p.textContent =
           id === 'hvac-schedule'
-            ? 'No HVAC equipment or registers yet. Place them from the Library under Mechanical > HVAC.'
-            : 'No plumbing fixtures yet. Place them from the Library under Plumbing, Appliances or Mechanical > Plumbing.';
+            ? 'No HVAC equipment, registers or ducts yet. Place equipment and registers from the Library under Mechanical > HVAC, then draw ducts or use Build > Plumbing and HVAC > Connect Registers.'
+            : 'No plumbing fixtures yet. Place them from the Library under Plumbing, Appliances, Cabinets (sink bases and vanities) or Mechanical > Plumbing.';
         el.append(p);
         return;
       }

@@ -150,6 +150,9 @@ function drawRisers(d: DrawingBuilder, run: MepRun, opts: RunDrawOptions): void 
   }
 }
 
+/** Where along its longest leg each system puts its label, so side-by-side runs (hot beside cold) don't stack their labels. */
+const LABEL_AT: Partial<Record<MepRun['kind'], number>> = { hot: 0.3, cold: 0.5, gas: 0.7, drain: 0.4, vent: 0.62 };
+
 function drawLabel(d: DrawingBuilder, run: MepRun, opts: RunDrawOptions): void {
   const text = runLabel(run, opts.metric);
   const i = longestSegment(run.pts);
@@ -163,7 +166,9 @@ function drawLabel(d: DrawingBuilder, run: MepRun, opts: RunDrawOptions): void {
   let ang = Math.atan2(b.y - a.y, b.x - a.x);
   if (ang > Math.PI / 2 + 1e-6) ang -= Math.PI;
   else if (ang < -Math.PI / 2 + 1e-6) ang += Math.PI;
-  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  const margin = textW / 2 + (duct ? 3 : 5);
+  const s = clamp((LABEL_AT[run.kind] ?? 0.5) * L, margin, L - margin) / L;
+  const mid = { x: a.x + (b.x - a.x) * s, y: a.y + (b.y - a.y) * s };
   d.text(mid, text, {
     size,
     angle: ang,

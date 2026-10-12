@@ -77,8 +77,8 @@ registerEntityType({
             const run = findRun(a.store.data, id);
             if (!run || !run.pts[i]) return;
             const neighbours = [run.pts[i - 1], run.pts[i + 1]].filter(Boolean) as Vec2[];
-            const s = snapMep(a, e, { from: null, ortho: false, exceptRunId: id, system: kindInfo(run.kind).system });
-            const q = s.kind === 'grid' && !e.shift ? alignToNeighbours(s.point, neighbours, 8 / Math.max(a.editor.zoom, 0.01)) : s.point;
+            const s = snapMep(a, e, { from: null, angles: 'free', exceptRunId: id, system: kindInfo(run.kind).system });
+            const q = s.kind === 'grid' && !e.ctrl ? alignToNeighbours(s.point, neighbours, 8 / Math.max(a.editor.zoom, 0.01)) : s.point;
             run.pts[i] = q;
           },
         }),
@@ -199,7 +199,12 @@ registerProps({
       { kind: 'info', label: 'Centerline', value: centerline(heightAboveFloor(app, r)) },
       { kind: 'info', label: 'Fittings', value: `${elbows} elbow${elbows === 1 ? '' : 's'}${tees ? `, ${tees} tee${tees === 1 ? '' : 's'}` : ''}` },
     );
-    if (r.auto) fields.push({ kind: 'info', label: 'Origin', value: 'Connect Fixtures (replaced when it runs again)' });
+    if (r.auto)
+      fields.push({
+        kind: 'info',
+        label: 'Origin',
+        value: `${info.family === 'duct' ? 'Connect Registers' : 'Connect Fixtures'} (routed again when it runs again or a connected fixture or wall moves)`,
+      });
     fields.push(
       {
         kind: 'button',

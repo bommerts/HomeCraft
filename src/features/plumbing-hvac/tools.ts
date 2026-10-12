@@ -1,32 +1,61 @@
-// The Pipe and Duct tools: click points to draw a run. Legs snap orthogonal
-// (Shift: 45°/90° only; Ctrl: any angle); clicking a pipe end, a fixture connection or another
-// run adds the elbow needed to get there squarely. Each click is one undo
-// step; double-click, right-click or Esc finishes. Typing a length and Enter
-// places the next point at that distance. Starting on the free end of a run
-// of the same size continues that run.
+// The Pipe and Duct tools: click points to draw a run. Legs stay square;
+// hold Shift for 45° legs, Ctrl for any angle (Chief's hold keys). Clicking
+// a pipe end, a fixture connection or another run adds the elbows needed to
+// get there. Each click is one undo step; double-click, right-click or Esc
+// finishes. Typing a length and Enter places the next point at that
+// distance. Starting on the free end of a run of the same size continues it.
+//
+// What the tools draw comes from the plan's Pipe/Duct defaults per system
+// (Default Settings > Plumbing and HVAC, also opened by double-clicking the
+// toolbar button); the system drawn next is chosen by the menu item.
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
-import { newId } from '../../core/model';
+import { newId, type PlanData } from '../../core/model';
 import type { PropSection, Tool, ToolPointer } from '../../core/registry';
+import { openDefaults, openDefaultsSection } from '../../core/ui/defaults-dialog';
 import { formatLength, isMetric, parseLength } from '../../core/units';
 import { drawRun } from './draw2d';
-import { kindChange, specFields, type RunSpec } from './fields';
-import { ductShape, kindInfo, makeRun, orthoLegs, type MepRun, type RunKind } from './model';
-import { ensureRuns, findRun, heightAboveFloor, runById, runsOn, snapMep, type MepSnap } from './store';
+import { specFields, type RunSpec } from './fields';
+import { builtinDefaults, diagLegs, ductShape, kindInfo, makeRun, orthoLegs, pipeMaterial, sizeText, type MepRun, type RunKind } from './model';
+import { angleModeOf, ensureRuns, findRun, heightAboveFloor, runById, runsOn, snapMep, type AngleMode, type MepSnap } from './store';
 
 const PREVIEW = '#2f7de1';
 
-/** Settings for new runs drawn with a tool (kept for the session). */
-export const pipeSettings: RunSpec = { kind: 'cold', size: 0.75, elevation: 'joists' };
-export const ductSettings: RunSpec = { kind: 'supply-duct', size: 6, shape: 'round', ductWidth: 14, ductHeight: 8, elevation: 'ceiling' };
+/** The system each tool draws next (for the session; set by the menu items and the System field). */
+export const toolKind: Record<'pipe' | 'duct', RunKind> = { pipe: 'cold', duct: 'supply-duct' };
 
-function applyPatch(spec: RunSpec, patch: Partial<RunSpec>): void {
-  for (const [k, v] of Object.entries(patch)) {
-    if (v === undefined) delete (spec as Record<string, unknown>)[k];
-    else (spec as Record<string, unknown>)[k] = v;
-  }
+/** A system's tool defaults: built in, overridden by the plan's Default Settings. */
+export function kindDefaults(d: PlanData, kind: RunKind): RunSpec {
+  return { kind, ...builtinDefaults(kind), ...(d.settings.mepDefaults?.[kind] ?? {}) };
+}
+
+/** Change a system's defaults (one undo step, saved with the plan). */
+export function setKindDefaults(app: App, kind: RunKind, patch: Partial<RunSpec>): void {
+  app.store.commit((d) => {
+    const all = (d.settings.mepDefaults ??= {});
+    const cur: Record<string, unknown> = { ...(all[kind] ?? {}) };
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === 'kind') continue;
+      if (v === undefined) delete cur[k];
+      else cur[k] = v;
+    }
+    all[kind] = cur;
+  });
+}
+
+/** Default Settings section id of a system's defaults. */
+export const defaultsId = (kind: RunKind): string => `mep-defaults-${kind}`;
+
+/** Open a system's defaults dialog (Default Settings > Plumbing and HVAC > ...). */
+export function openKindDefaults(app: App, kind: RunKind): void {
+  openDefaultsSection(defaultsId(kind), app);
+}
+
+/** Open Default Settings at the Plumbing and HVAC category, the given system selected. */
+export function openMepDefaults(app: App, kind: RunKind): void {
+  openDefaults(defaultsId(kind), app);
 }
 
 /** The new run's fields from tool settings. */
@@ -49,11 +78,19 @@ function sameSpec(r: MepRun, s: RunSpec): boolean {
   return ductShape(r) === ductShape(s) && Math.abs(r.size - s.size) < 1e-6;
 }
 
+/** "3/4" PEX cold water pipe in the floor joists". */
+export function specText(s: RunSpec, metric = isMetric()): string {
+  const info = kindInfo(s.kind);
+  const run = makeRun('spec', '', s.kind, [], specOf(s));
+  const what = info.family === 'pipe' ? `${pipeMaterial(s).label} ${info.title.toLowerCase()}` : `${ductShape(s) === 'rect' ? 'rectangular' : 'round'} ${info.title.toLowerCase()}`;
+  const where = s.elevation === 'custom' ? `${formatLength(s.z ?? 48)} above the floor` : s.elevation === 'ceiling' ? 'in the ceiling' : 'in the floor joists';
+  return `${sizeText(run, metric)} ${what} ${where}`;
+}
+
 interface ToolOpts {
   id: string;
   label: string;
   family: 'pipe' | 'duct';
-  settings: RunSpec;
   menu: string;
   order: number;
   icon: string;
@@ -66,10 +103,12 @@ function runTool(opts: ToolOpts): Tool {
     atStart: false,
     start: null as Vec2 | null,
     cursor: null as MepSnap | null,
+    angles: 'ortho' as AngleMode,
     typed: '',
   };
   let subscribed = false;
   const word = opts.family === 'duct' ? 'duct' : 'pipe';
+  const spec = (app: App): RunSpec => kindDefaults(app.store.data, toolKind[opts.family]);
 
   const reset = (app: App): void => {
     st.runId = null;
@@ -96,15 +135,16 @@ function runTool(opts: ToolOpts): Tool {
   const showTyped = (app: App): void => app.editor.setLengthEntry(st.typed ? `Length: ${st.typed}` : null);
 
   /** The points a click at `s` adds after `from`. */
-  const legsTo = (app: App, from: Vec2, s: MepSnap, free: boolean): Vec2[] => {
-    if (free || s.kind === 'ortho' || s.kind === 'align') return [s.point];
-    return orthoLegs(from, s.point, prevDir(app));
+  const legsTo = (app: App, from: Vec2, s: MepSnap, angles: AngleMode): Vec2[] => {
+    if (angles === 'free' || s.kind === 'ortho' || s.kind === 'diag' || s.kind === 'align') return [s.point];
+    return angles === 'diag' ? diagLegs(from, s.point) : orthoLegs(from, s.point, prevDir(app));
   };
 
   /** A same-size run whose free end (no riser) is at p, to continue drawing from. */
   const joinable = (app: App, p: Vec2): { id: string; atStart: boolean } | null => {
+    const s = spec(app);
     for (const r of runsOn(app, app.levelId)) {
-      if (!sameSpec(r, opts.settings)) continue;
+      if (!sameSpec(r, s)) continue;
       const a = r.pts[0];
       const b = r.pts[r.pts.length - 1];
       if (Math.hypot(b.x - p.x, b.y - p.y) < 0.5 && r.riseEnd === undefined) return { id: r.id, atStart: false };
@@ -118,6 +158,7 @@ function runTool(opts: ToolOpts): Tool {
     if (!from) return;
     const clean = pts.filter((p, i) => Math.hypot(p.x - (i ? pts[i - 1] : from).x, p.y - (i ? pts[i - 1] : from).y) > 0.25);
     if (!clean.length) return;
+    const s = spec(app);
     app.store.commit((d) => {
       if (st.runId) {
         const r = findRun(d, st.runId);
@@ -126,7 +167,7 @@ function runTool(opts: ToolOpts): Tool {
         else r.pts.push(...clean);
         return;
       }
-      const run = makeRun(newId('run'), app.levelId, opts.settings.kind, [from, ...clean], specOf(opts.settings));
+      const run = makeRun(newId('run'), app.levelId, s.kind, [from, ...clean], specOf(s));
       ensureRuns(d).push(run);
       st.runId = run.id;
       st.atStart = false;
@@ -135,7 +176,7 @@ function runTool(opts: ToolOpts): Tool {
     showTyped(app);
   };
 
-  const click = (app: App, s: MepSnap, free: boolean): void => {
+  const click = (app: App, s: MepSnap, angles: AngleMode): void => {
     const from = last(app);
     if (!from) {
       const join = joinable(app, s.point);
@@ -146,10 +187,13 @@ function runTool(opts: ToolOpts): Tool {
       return;
     }
     if (Math.hypot(s.point.x - from.x, s.point.y - from.y) < 0.5) return;
-    addPoints(app, legsTo(app, from, s, free));
+    addPoints(app, legsTo(app, from, s, angles));
   };
 
-  const snapAt = (app: App, e: ToolPointer): MepSnap => snapMep(app, e, { from: last(app), ortho: !e.shift, system: kindInfo(opts.settings.kind).system });
+  const snapAt = (app: App, e: ToolPointer): MepSnap => {
+    st.angles = angleModeOf(e);
+    return snapMep(app, e, { from: last(app), angles: st.angles, system: kindInfo(toolKind[opts.family]).system });
+  };
 
   return {
     id: opts.id,
@@ -161,10 +205,9 @@ function runTool(opts: ToolOpts): Tool {
     cursor: 'crosshair',
     hint: (app) =>
       last(app)
-        ? `Click the next point (or type a length and press Enter). Legs stay square; Shift: 45°/90° only; Ctrl: any angle. Double-click, right-click or Esc finishes the ${word}.`
-        : `Click to start a ${kindInfo(opts.settings.kind).label.toLowerCase()} ${word}. Start on the end of a matching ${word} to continue it. Set the system and size in Properties.`,
+        ? `Click the next point (or type a length and press Enter). Legs stay square; hold Shift for 45° legs, Ctrl for any angle. Double-click, right-click or Esc finishes the ${word}.`
+        : `Click to start a ${specText(spec(app))}. Start on the end of a matching ${word} to continue it. Double-click the toolbar button to change the ${word} defaults.`,
     activate(app) {
-      app.ui.showPanel('properties');
       if (subscribed) return;
       subscribed = true;
       // Undo can remove the run being drawn: stop drawing it rather than continue from nowhere.
@@ -181,7 +224,7 @@ function runTool(opts: ToolOpts): Tool {
       }
       const s = snapAt(app, e);
       st.cursor = s;
-      click(app, s, e.shift);
+      click(app, s, st.angles);
     },
     pointerMove(app, e) {
       st.cursor = snapAt(app, e);
@@ -215,26 +258,42 @@ function runTool(opts: ToolOpts): Tool {
         const toward = st.cursor?.point ?? app.editor.mouse;
         const dx = toward.x - from.x;
         const dy = toward.y - from.y;
-        const dir = Math.abs(dx) >= Math.abs(dy) ? { x: Math.sign(dx) || 1, y: 0 } : { x: 0, y: Math.sign(dy) || 1 };
-        addPoints(app, [{ x: from.x + dir.x * L, y: from.y + dir.y * L }]);
+        let dir: Vec2;
+        if (st.angles === 'ortho') dir = Math.abs(dx) >= Math.abs(dy) ? { x: Math.sign(dx) || 1, y: 0 } : { x: 0, y: Math.sign(dy) || 1 };
+        else {
+          const step = st.angles === 'diag' ? Math.PI / 4 : 0;
+          const a = Math.atan2(dy, dx);
+          const ang = step ? Math.round(a / step) * step : a;
+          dir = Math.hypot(dx, dy) < 1e-6 ? { x: 1, y: 0 } : { x: Math.cos(ang), y: Math.sin(ang) };
+        }
+        const r = (n: number): number => Math.round(n * 1000) / 1000;
+        addPoints(app, [{ x: r(from.x + dir.x * L), y: r(from.y + dir.y * L) }]);
         return true;
       }
       return false;
     },
     overlay(app, d) {
-      drawToolOverlay(app, d, st.cursor, last(app), (from, s) => legsTo(app, from, s, false), opts.settings);
+      drawToolOverlay(app, d, st.cursor, last(app), (from, s) => legsTo(app, from, s, st.angles), spec(app));
     },
     idleProps: (app): PropSection[] => {
-      const s = opts.settings;
+      const s = spec(app);
       const fields = specFields(
         s,
         (patch) => {
-          applyPatch(s, patch);
-          app.ui.refreshPanels();
+          if (patch.kind && patch.kind !== s.kind) {
+            toolKind[opts.family] = patch.kind;
+            app.ui.refreshPanels();
+            app.editor.requestDraw();
+            return;
+          }
+          setKindDefaults(app, s.kind, patch);
         },
         { resetSizeOnKind: true },
       );
-      fields.push({ kind: 'info', label: 'Tip', value: 'Shift draws at any angle; Esc or double-click finishes.' });
+      fields.push(
+        { kind: 'info', label: 'Tip', value: 'Legs stay square; Shift: 45°; Ctrl: any angle. Esc or double-click finishes. These are the plan’s defaults for this system.' },
+        { kind: 'button', label: `${kindInfo(s.kind).title} Defaults…`, run: () => openKindDefaults(app, s.kind) },
+      );
       return [{ title: `New ${kindInfo(s.kind).label} ${word}s`, fields }];
     },
   };
@@ -277,7 +336,6 @@ export const pipeTool = runTool({
   id: 'pipe',
   label: 'Pipe',
   family: 'pipe',
-  settings: pipeSettings,
   menu: 'Build/Plumbing',
   order: 60,
   icon: '<svg viewBox="0 0 16 16"><path d="M1.5 11.5h6.5V4.5h6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/><circle cx="8" cy="11.5" r="1.4" fill="currentColor"/><circle cx="8" cy="4.5" r="1.4" fill="currentColor"/></svg>',
@@ -287,13 +345,7 @@ export const ductTool = runTool({
   id: 'duct',
   label: 'Duct',
   family: 'duct',
-  settings: ductSettings,
   menu: 'Build/HVAC',
   order: 61,
   icon: '<svg viewBox="0 0 16 16"><path d="M1 4.5h10.5V15M1 9.5h5.5V15" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 9.5l3-5M5.5 9.5l3-5M8 9.5l3.5-3.5M6.5 12l5-3M6.5 15l5-3" fill="none" stroke="currentColor" stroke-width="0.8"/></svg>',
 });
-
-/** Switch a tool's new-run kind (used by menu shortcuts like "Hot Water Pipe"). */
-export function setToolKind(spec: RunSpec, kind: RunKind): void {
-  applyPatch(spec, kindChange(spec, kind, true));
-}

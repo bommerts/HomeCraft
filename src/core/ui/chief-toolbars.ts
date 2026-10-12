@@ -212,8 +212,10 @@ export const FAMILIES: Record<string, ParentSpec> = {
       'hvac.draw.return-duct',
       'hvac.draw.flex-duct',
       'plumbing.connect',
+      'hvac.connect',
     ],
     icon: 'family.plumbing',
+    defaults: 'plumbing.defaults',
   },
   structure: { family: 'family.structure', label: 'Structure', children: ['beam', 'column', 'soffit'], icon: 'family.structure' },
   technique: {
