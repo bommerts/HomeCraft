@@ -229,6 +229,7 @@ export const BUILD_ICONS: Record<string, string> = {
   'cabinets.library': baseCab() + plus(16, 4.5, C.blue),
   // Doors
   door: hinged(),
+  'place-opening': hinged(),
   'dwl.place.hinged': hinged(),
   opening: doorway(),
   'dwl.place.cased-opening': doorway(),

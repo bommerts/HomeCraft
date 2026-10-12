@@ -117,7 +117,7 @@ function render(app: App, host: HTMLElement): void {
       activate(app, id);
       app.ui.refreshPanels();
     });
-    b.addEventListener('dblclick', () => openFamilyDefaults(app, spec));
+    b.addEventListener('dblclick', () => openFamilyDefaults(app, spec, id));
     list.append(b);
   }
   root.append(head, list);

@@ -29,7 +29,7 @@ import {
 } from './chief-toolbars';
 import { focusedView, onFocusedViewChange } from './chief-commands';
 import { withHotkey, hotkeyText } from './chief-hotkeys';
-import { openDefaults as openDefaultSettings, openDefaultsSection } from './defaults-dialog';
+import { openDefaults as openDefaultSettings, openDefaultsSection, openDefaultsSections } from './defaults-dialog';
 import { installChiefUi, setToolbar, statusHelp } from './chief-ui';
 import { openContextMenu, type MenuEntry } from './contextmenu';
 import { iconFor } from './icons';
@@ -233,8 +233,16 @@ export function activate(app: App, id: string): void {
   app.runCommand(id);
 }
 
-/** Double-click on a parent or child button (toolbar or Child Tool Palette): the family's defaults. */
-export function openFamilyDefaults(app: App, spec: ParentSpec): void {
+/**
+ * Double-click on a parent or child button (toolbar or Child Tool Palette):
+ * the child's own defaults when it names them (Chief: Pocket Door opens the
+ * Pocket Door Defaults), else the family's defaults.
+ */
+export function openFamilyDefaults(app: App, spec: ParentSpec, childId?: string): void {
+  const own = childId ? tools.get(childId)?.defaults ?? commands.get(childId)?.defaults : undefined;
+  if (Array.isArray(own) && own.some((id) => defaultsSections.get(id))) return void openDefaultsSections(app, own);
+  if (typeof own === 'string' && commands.get(own)) return app.runCommand(own);
+  if (typeof own === 'string' && defaultsSections.get(own)) return openDefaultsSection(own, app);
   const d = spec.defaults;
   if (d && commands.get(d)) app.runCommand(d);
   else if (d && defaultsSections.get(d)) openDefaultsSection(d, app);
@@ -591,7 +599,7 @@ export class Toolbar {
       activate(this.app, id);
       b.blur();
     });
-    b.addEventListener('dblclick', () => this.openDefaults(spec));
+    b.addEventListener('dblclick', () => this.openDefaults(spec, ref.face));
     drop.addEventListener('click', (e) => {
       e.stopPropagation();
       if (this.flyout?.dataset.family === spec.family) this.closeFlyout();
@@ -610,9 +618,9 @@ export class Toolbar {
    * else the Default Settings section, e.g. Door Defaults), else Default
    * Settings with the family selected.
    */
-  private openDefaults(spec: ParentSpec): void {
+  private openDefaults(spec: ParentSpec, childId?: string): void {
     this.closeFlyout();
-    openFamilyDefaults(this.app, spec);
+    openFamilyDefaults(this.app, spec, childId);
   }
 
   private openFlyout(anchor: HTMLElement, spec: ParentSpec): void {
@@ -648,7 +656,7 @@ export class Toolbar {
         activate(this.app, id);
         this.refresh();
       });
-      row.addEventListener('dblclick', () => this.openDefaults(spec));
+      row.addEventListener('dblclick', () => this.openDefaults(spec, id));
       if (!missing) this.hoverHelp(row, id);
       pop.append(row);
     }

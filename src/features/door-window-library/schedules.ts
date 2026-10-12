@@ -4,8 +4,8 @@
 
 import type { App } from '../../core/app';
 import { add, pointInPolygon, scale } from '../../core/geometry';
-import type { Opening } from '../../core/model';
-import { openingStyles, registerEstimator, registerSchedule, roomKind, type EstimateLine } from '../../core/registry';
+import type { Opening, PlanSettings } from '../../core/model';
+import { openingStyles, registerDefaultsSection, registerEstimator, registerSchedule, roomKind, type EstimateLine } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { roomName } from '../rooms/index';
 import { resolve, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
@@ -129,31 +129,109 @@ interface Row {
   qty: number;
   levels: Set<string>;
   rooms: Set<string>;
+  /** Openings listed on this row. */
+  ids: string[];
 }
 
-function scheduleRows(app: App, kind: 'door' | 'window', prefix: string): Record<string, string | number>[] {
+// ---------------------------------------------------------------------------
+// Schedule labels: Chief's Schedule Specification > Labels [M p.726-728]
+
+export type LabelFormat = 'label' | 'callout' | 'both';
+
+export interface ScheduleLabels {
+  /** Use Label (size code only), Use Callout (schedule number only) or Use Both. */
+  format: LabelFormat;
+  /** Schedule Number Prefix ("D", "W"). */
+  prefix: string;
+  /** Schedule Start Number. */
+  start: number;
+}
+
+declare module '../../core/model' {
+  interface PlanSettings {
+    /** Door and window schedule label settings (callouts with schedule numbers on the plan). */
+    scheduleLabels?: { door?: Partial<ScheduleLabels>; window?: Partial<ScheduleLabels> };
+  }
+}
+
+const LABEL_DEFAULTS: Record<'door' | 'window', ScheduleLabels> = {
+  door: { format: 'both', prefix: 'D', start: 1 },
+  window: { format: 'both', prefix: 'W', start: 1 },
+};
+
+export function scheduleLabels(settings: PlanSettings, kind: 'door' | 'window'): ScheduleLabels {
+  const s = settings.scheduleLabels?.[kind] ?? {};
+  const d = LABEL_DEFAULTS[kind];
+  const format = s.format === 'label' || s.format === 'callout' || s.format === 'both' ? s.format : d.format;
+  const start = Number.isFinite(Number(s.start)) ? Math.max(0, Math.round(Number(s.start))) : d.start;
+  return { format, prefix: typeof s.prefix === 'string' ? s.prefix.slice(0, 6) : d.prefix, start };
+}
+
+/** The label format of each schedule. */
+export function scheduleLabelSettings(settings: PlanSettings): { door: LabelFormat; window: LabelFormat } {
+  return { door: scheduleLabels(settings, 'door').format, window: scheduleLabels(settings, 'window').format };
+}
+
+/** Rows of a schedule (similar openings summed unless the preference is off), in schedule order. */
+function scheduleGroups(app: App, kind: 'door' | 'window'): Row[] {
   const sum = app.prefs.get(SUM_SIMILAR_PREF) !== false;
   const list = collectOpenings(app).filter((i) => (kind === 'door' ? i.o.kind !== 'window' : i.o.kind === 'window'));
   const rows: Row[] = [];
   const byKey = new Map<string, Row>();
   for (const info of list) {
-    const key = [styleLabel(info), info.o.width, info.o.height, info.o.kind === 'door' ? '' : info.o.sill, handing(info), glassLabel(info), info.r.arch, info.side.exterior ? 'ext' : 'int'].join('|');
+    const key = [styleLabel(info), info.o.width, info.o.height, info.o.kind === 'door' ? '' : info.o.sill, handing(info), glassLabel(info), info.r.arch, isExterior(info) ? 'ext' : 'int', notes(info)].join('|');
     const existing = sum ? byKey.get(key) : undefined;
     if (existing) {
       existing.qty += 1;
       existing.levels.add(info.level);
+      existing.ids.push(info.o.id);
       for (const r of info.rooms) existing.rooms.add(r);
       continue;
     }
-    const row: Row = { key, info, qty: 1, levels: new Set([info.level]), rooms: new Set(info.rooms) };
+    const row: Row = { key, info, qty: 1, levels: new Set([info.level]), rooms: new Set(info.rooms), ids: [info.o.id] };
     rows.push(row);
     byKey.set(key, row);
   }
   rows.sort((a, b) => a.info.levelIndex - b.info.levelIndex || (a.info.o.kind === b.info.o.kind ? 0 : a.info.o.kind === 'door' ? -1 : 1) || b.info.o.width - a.info.o.width);
-  return rows.map((row, i) => {
+  return rows;
+}
+
+function markOf(settings: PlanSettings, kind: 'door' | 'window', i: number): string {
+  const l = scheduleLabels(settings, kind);
+  return `${l.prefix}${l.start + i}`;
+}
+
+/** Schedule number (callout text) of every door and window: "D1", "W3"... */
+export function scheduleMarks(app: App): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const kind of ['door', 'window'] as const) {
+    scheduleGroups(app, kind).forEach((row, i) => {
+      const mark = markOf(app.store.data.settings, kind, i);
+      for (const id of row.ids) out.set(id, mark);
+    });
+  }
+  return out;
+}
+
+/** Interior / exterior as placed (Chief), else from the rooms. */
+function isExterior(info: OpeningInfo): boolean {
+  return info.o.location ? info.o.location === 'exterior' : info.side.exterior;
+}
+
+/** Safety notes for the schedule (tempered, egress, fire door). */
+function notes(info: OpeningInfo): string {
+  const n: string[] = [];
+  if (info.r.tempered && (traits.glazed(info.spec.family, info.spec.design) || info.o.kind === 'window')) n.push('Tempered');
+  if (info.o.kind === 'window' && info.r.egress) n.push('Egress');
+  if (info.o.kind === 'door' && info.r.fireDoor) n.push('Fire door');
+  return n.join(', ');
+}
+
+function scheduleRows(app: App, kind: 'door' | 'window'): Record<string, string | number>[] {
+  return scheduleGroups(app, kind).map((row, i) => {
     const { info } = row;
     const base: Record<string, string | number> = {
-      mark: `${prefix}${i + 1}`,
+      mark: markOf(app.store.data.settings, kind, i),
       qty: row.qty,
       size: info.o.labelText?.trim() || sizeCode(info.o.width, info.o.height),
       width: formatLength(info.o.width),
@@ -163,12 +241,50 @@ function scheduleRows(app: App, kind: 'door' | 'window', prefix: string): Record
       glass: glassLabel(info),
       level: [...row.levels].join(', '),
       room: [...row.rooms].join(' / ') || '—',
+      notes: notes(info) || '—',
+      ufactor: info.r.uFactor !== null ? info.r.uFactor.toFixed(2) : '—',
     };
     if (kind === 'window') {
       base.sill = formatLength(info.o.sill);
       base.top = formatLength(info.o.sill + info.o.height);
-    } else base.location = info.side.exterior ? 'Exterior' : 'Interior';
+    } else base.location = isExterior(info) ? 'Exterior' : 'Interior';
     return base;
+  });
+}
+
+/** Schedules > Door / Window Schedule defaults: label format, prefix and start number. */
+for (const kind of ['door', 'window'] as const) {
+  const name = kind === 'door' ? 'Door Schedule' : 'Window Schedule';
+  registerDefaultsSection({
+    id: `schedules.${kind}`,
+    title: `${name} Defaults`,
+    order: 90 + (kind === 'door' ? 0 : 0.01),
+    path: ['Schedules', name],
+    keywords: ['schedule', 'callout', 'label', 'number', kind],
+    fields: (app) => {
+      const l = scheduleLabels(app.store.data.settings, kind);
+      const set = (patch: Partial<ScheduleLabels>): void =>
+        app.store.commit((d) => {
+          const all = (d.settings.scheduleLabels ??= {});
+          all[kind] = { ...l, ...patch };
+        });
+      return [
+        {
+          kind: 'select',
+          label: 'Label Format',
+          value: l.format,
+          options: [
+            { value: 'both', label: 'Use Both Callout and Label' },
+            { value: 'callout', label: 'Use Callout' },
+            { value: 'label', label: 'Use Label' },
+          ],
+          set: (v) => set({ format: v as LabelFormat }),
+        },
+        { kind: 'text', label: 'Schedule Number Prefix', value: l.prefix, set: (v) => set({ prefix: v.trim().slice(0, 6) }) },
+        { kind: 'number', label: 'Schedule Start Number', value: l.start, min: 0, max: 999, step: 1, set: (v) => set({ start: Math.round(v) }) },
+        { kind: 'info', label: 'Callouts', value: `${kind === 'door' ? 'Circles' : 'Hexagons'} on the "${kind === 'door' ? 'Doors' : 'Windows'}, Labels" layer` },
+      ];
+    },
   });
 }
 
@@ -186,10 +302,11 @@ registerSchedule({
     { key: 'swing', label: 'Swing / Handing', align: 'center' },
     { key: 'glass', label: 'Glass' },
     { key: 'location', label: 'Int/Ext', align: 'center' },
+    { key: 'notes', label: 'Notes' },
     { key: 'level', label: 'Floor' },
     { key: 'room', label: 'Room' },
   ],
-  rows: (app) => scheduleRows(app, 'door', 'D'),
+  rows: (app) => scheduleRows(app, 'door'),
 });
 
 registerSchedule({
@@ -207,10 +324,12 @@ registerSchedule({
     { key: 'glass', label: 'Glass' },
     { key: 'sill', label: 'Sill Height', align: 'right' },
     { key: 'top', label: 'Top Height', align: 'right' },
+    { key: 'ufactor', label: 'U-Factor', align: 'right' },
+    { key: 'notes', label: 'Notes' },
     { key: 'level', label: 'Floor' },
     { key: 'room', label: 'Room' },
   ],
-  rows: (app) => scheduleRows(app, 'window', 'W'),
+  rows: (app) => scheduleRows(app, 'window'),
 });
 
 // ---------------------------------------------------------------------------

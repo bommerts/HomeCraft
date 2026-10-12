@@ -1,212 +1,83 @@
-// Placement tools: Empty Opening (O) plus quick tools for sliding doors,
-// garage doors, bay and bow windows. Clicking a wall places the opening at
-// the nearest free spot; doors swing toward the side of the wall you click
-// (as in Chief Architect). Menu commands under Openings > Doors / Windows /
-// Doorways & Niches start placing any library style.
+// Placement tools and their door / window types. The Build > Door and Window
+// children each place their own type from that type's defaults (Chief
+// Architect [M p.572-574, p.604]): Hinged Door and Sliding Door pick the
+// interior or exterior defaults from the rooms on either side of the wall;
+// Doorway, Garage, Bay and Bow Window tools, and the Pocket, Bifold, Fixed,
+// Barn, Shower, Box Window, Pass-Through and Wall Niche menu items, place
+// their type. Library styles place through the core's 'place-opening' tool
+// (and fill a doorway they are clicked on). The plan hook here turns a click
+// into a style, size and interior/exterior choice.
 
 import type { App } from '../../core/app';
-import { DrawingBuilder } from '../../core/drawing';
-import { closestOnSegment, dot, perp, sub, type Vec2 } from '../../core/geometry';
-import { clampOpening, newId, pointOnWall, wallDir, wallLength, type Opening, type Wall } from '../../core/model';
-import { openingStyles, registerCommand, registerTool, type Field, type OpeningFrame, type PropSection } from '../../core/registry';
-import { formatLength } from '../../core/units';
-import { freeOffset, hostsOpenings, startPlacingOpening } from '../openings/index';
-import { drawOpening2d } from './plan2d';
-import { sizeCode } from './shapes';
+import { wallDir, type Opening, type Wall } from '../../core/model';
+import { openingStyles, registerCommand, tools } from '../../core/registry';
+import { perp } from '../../core/geometry';
+import { PLACE_OPENING_TOOL, placementHooks, placingPreset, registerPlacementTool, startPlacingOpening, type PlacementPlan, type PlacementRequest } from '../openings/index';
+import { keyForFamily, placedDefaults, TOOL_TYPES, TYPE_COMMANDS, typeInfo, type DefaultsKey } from './defaults';
+import { openTypeDefaults, sectionId } from './defaults-ui';
+import { sideInfo } from './resolve';
 import { specs } from './styles';
 
-interface ToolState {
-  style: string;
-  width: number | null;
-  height: number | null;
-  sill: number | null;
-  hover: { wallId: string; offset: number; ok: boolean; side: number } | null;
-}
-
-function nearestWall(app: App, p: Vec2, maxD: number): { wall: Wall; point: Vec2; d: number } | null {
-  let best: { wall: Wall; point: Vec2; d: number } | null = null;
-  for (const w of app.store.wallsOn(app.levelId)) {
-    if (!hostsOpenings(w)) continue;
-    const c = closestOnSegment(p, w.a, w.b);
-    if (c.d < maxD + w.thickness / 2 && (!best || c.d < best.d)) best = { wall: w, point: c.point, d: c.d };
+/** Is a door at this spot of the wall an exterior door (Chief: an interior room on one side only)? */
+export function exteriorAt(app: App, wall: Wall, offset: number): boolean {
+  const o: Opening = { id: 'probe', wallId: wall.id, kind: 'door', offset, width: 30, height: 80, sill: 0 };
+  const u = wallDir(wall);
+  try {
+    return sideInfo(app, o, wall, u, perp(u)).exterior;
+  } catch {
+    return false;
   }
-  return best;
 }
 
-function fits(w: Wall, width: number): boolean {
-  return wallLength(w) >= width + w.thickness + 2;
+/** The door / window type a tool or preset places at this spot. */
+export function typeFor(app: App, req: Pick<PlacementRequest, 'toolId' | 'style' | 'typeMode' | 'wall' | 'offset'>): { key: DefaultsKey; exterior: boolean } | null {
+  const exterior = exteriorAt(app, req.wall, req.offset);
+  if (req.style === null) {
+    const t = TOOL_TYPES[req.toolId];
+    return t ? { key: t(exterior), exterior } : null;
+  }
+  const spec = specs.get(req.style);
+  if (!spec) return null;
+  return { key: keyForFamily(spec.family, exterior), exterior };
 }
 
-function sizeOf(st: ToolState): { width: number; height: number; sill: number } {
-  const spec = specs.get(st.style);
-  const def = openingStyles.get(st.style)?.defaults ?? spec?.defaults ?? { width: 36, height: 80, sill: 0 };
-  const kind = openingStyles.get(st.style)?.kind ?? spec?.kind ?? 'opening';
-  return { width: st.width ?? def.width, height: st.height ?? def.height, sill: kind === 'door' ? 0 : st.sill ?? def.sill };
+/** Chief's placement: a type's style and size from its defaults, or a library style at its own size. */
+export function planPlacement(app: App, req: PlacementRequest): PlacementPlan | null {
+  const t = typeFor(app, req);
+  if (!t) return null;
+  const info = typeInfo.get(t.key)!;
+  const d = placedDefaults(t.key, app.store.data.settings);
+  const styleId = req.style === null || req.typeMode ? d.style : req.style;
+  const style = openingStyles.get(styleId) ?? openingStyles.get(info.style);
+  if (!style) return null;
+  const fromDefaults = style.id === d.style;
+  const size = fromDefaults ? d : style.defaults;
+  const extra: Partial<Opening> = {};
+  if (style.kind === 'door') extra.location = t.exterior ? 'exterior' : 'interior';
+  return {
+    style: style.id,
+    kind: style.kind,
+    width: size.width,
+    height: size.height,
+    sill: style.kind === 'door' ? 0 : size.sill,
+    extra,
+    label: fromDefaults ? info.label : style.label,
+  };
 }
 
-/** The opening the tool would place for the cursor at p (or null). */
-function candidate(app: App, st: ToolState, p: Vec2): { o: Opening; wall: Wall; ok: boolean } | null {
-  const size = sizeOf(st);
-  const hit = nearestWall(app, p, 24 / Math.max(app.editor.zoom, 0.05) + 6);
-  if (!hit) return null;
-  const w = hit.wall;
-  const want = Math.round(dot(sub(hit.point, w.a), wallDir(w)));
-  const free = fits(w, size.width) ? freeOffset(w, app.store.data.openings, size.width, want) : null;
-  const kind = openingStyles.get(st.style)?.kind ?? specs.get(st.style)?.kind ?? 'opening';
-  const side = dot(sub(p, hit.point), perp(wallDir(w)));
-  const o: Opening = { id: 'preview', wallId: w.id, kind, style: st.style, offset: free ?? want, width: size.width, height: size.height, sill: size.sill };
-  if (kind === 'door' && side < 0) o.swingRight = true;
-  o.height = Math.max(6, Math.min(o.height, w.height - o.sill - 2));
-  return { o, wall: w, ok: free !== null };
-}
-
-function frameFor(app: App, o: Opening, w: Wall): OpeningFrame {
-  const u = wallDir(w);
-  const s0 = o.offset - o.width / 2;
-  const s1 = o.offset + o.width / 2;
-  return { wall: w, u, n: perp(u), s0, s1, c0: pointOnWall(w, s0), c1: pointOnWall(w, s1), floorY: app.store.elevation(w.levelId) };
-}
-
-interface PlaceToolOptions {
-  id: string;
-  label: string;
-  group: 'doors' | 'windows';
-  key?: string;
-  order: number;
-  icon: string;
-  /** Styles offered in the tool's settings (first is the default). */
-  styles: string[];
-  noun: string;
-}
-
-const states = new Map<string, ToolState>();
-
-/** Pick the style a placement tool uses (e.g. from a menu command). */
-export function setToolStyle(toolId: string, styleId: string): void {
-  const st = states.get(toolId);
-  if (st) Object.assign(st, { style: styleId, width: null, height: null, sill: null });
-}
-
-function placeTool(opts: PlaceToolOptions): void {
-  const st: ToolState = { style: opts.styles[0], width: null, height: null, sill: null, hover: null };
-  states.set(opts.id, st);
-  registerTool({
-    id: opts.id,
-    label: opts.label,
-    group: opts.group,
-    menu: 'Openings',
-    key: opts.key,
-    order: opts.order,
-    icon: opts.icon,
-    hint: () => {
-      const s = openingStyles.get(st.style);
-      return `Click on a wall to place ${s ? `a ${s.label.toLowerCase()}` : `an ${opts.noun}`}${s?.kind === 'door' ? ' — it swings toward the side you click' : ''}. Esc ends.`;
-    },
-    deactivate() {
-      st.hover = null;
-    },
-    pointerMove(app, e) {
-      const c = candidate(app, st, e.p);
-      st.hover = c ? { wallId: c.wall.id, offset: c.o.offset, ok: c.ok, side: c.o.swingRight ? -1 : 1 } : null;
-      app.editor.requestDraw();
-    },
-    pointerDown(app, e) {
-      if (e.button !== 0) {
-        app.setTool('select');
-        return;
-      }
-      const c = candidate(app, st, e.p);
-      if (!c) return;
-      const size = sizeOf(st);
-      if (!fits(c.wall, size.width)) {
-        app.ui.toast(`That wall is too short for a ${formatLength(size.width)} ${opts.noun}.`);
-        return;
-      }
-      if (!c.ok) {
-        app.ui.toast(`There isn't room for a ${formatLength(size.width)} ${opts.noun} there without overlapping another door or window.`);
-        return;
-      }
-      const o: Opening = { ...c.o, id: newId('o') };
-      const w = c.wall;
-      app.store.commit((d) => {
-        clampOpening(w, o);
-        d.openings.push(o);
-      });
-    },
-    keyDown(app, e) {
-      if (e.key === 'Escape') {
-        app.setTool('select');
-        return true;
-      }
-      return false;
-    },
-    overlay(app, d) {
-      const hv = st.hover;
-      if (!hv) return;
-      const w = app.store.wall(hv.wallId);
-      if (!w) return;
-      const size = sizeOf(st);
-      const o: Opening = { id: 'preview', wallId: w.id, kind: openingStyles.get(st.style)?.kind ?? 'opening', style: st.style, offset: hv.offset, width: size.width, height: size.height, sill: size.sill };
-      if (hv.side < 0 && o.kind === 'door') o.swingRight = true;
-      const f = frameFor(app, o, w);
-      const h = w.thickness / 2 + 1;
-      const ok = hv.ok;
-      const q = (c: Vec2, s: number): Vec2 => ({ x: c.x + f.n.x * s, y: c.y + f.n.y * s });
-      d.polygon([q(f.c0, h), q(f.c1, h), q(f.c1, -h), q(f.c0, -h)], {
-        fill: ok ? 'rgba(47,125,225,0.22)' : 'rgba(194,65,45,0.25)',
-        stroke: { color: ok ? '#2f7de1' : '#c2412d', width: 1 },
-      });
-      if (!ok) return;
-      const sub2 = new DrawingBuilder('overlay');
-      try {
-        drawOpening2d(app, sub2, o, f);
-      } catch {
-        return;
-      }
-      for (const p of sub2.prims) {
-        p.layer = 'overlay';
-        if (p.k === 'poly' && p.stroke) p.stroke = { ...p.stroke, color: '#2f7de1' };
-        if (p.k === 'arc' && p.stroke) p.stroke = { ...p.stroke, color: '#2f7de1' };
-        if (p.k === 'poly' && p.fill && p.fill !== 'transparent') p.fill = 'rgba(255,255,255,0.85)';
-        d.add(p);
-      }
-    },
-    idleProps(app) {
-      const size = sizeOf(st);
-      const kind = openingStyles.get(st.style)?.kind;
-      const fields: Field[] = [];
-      if (opts.styles.length > 1) {
-        fields.push({
-          kind: 'select',
-          label: 'Style',
-          value: st.style,
-          options: opts.styles.filter((id) => openingStyles.get(id)).map((id) => ({ value: id, label: openingStyles.get(id)!.label })),
-          set: (v) => {
-            Object.assign(st, { style: v, width: null, height: null, sill: null });
-            app.ui.refreshPanels();
-          },
-        });
-      }
-      fields.push(
-        { kind: 'length', label: 'Width', value: size.width, min: 6, set: (v) => (st.width = v) },
-        { kind: 'length', label: 'Height', value: size.height, min: 6, set: (v) => (st.height = v) },
-      );
-      if (kind !== 'door') fields.push({ kind: 'length', label: 'Sill height', value: size.sill, min: 0, set: (v) => (st.sill = v) });
-      fields.push({ kind: 'info', label: 'Size code', value: sizeCode(size.width, size.height) });
-      fields.push({
-        kind: 'button',
-        label: 'Use style defaults',
-        run: () => {
-          Object.assign(st, { width: null, height: null, sill: null });
-          app.ui.refreshPanels();
-        },
-      });
-      fields.push({ kind: 'button', label: 'Browse all doors & windows…', run: () => app.ui.showPanel('openings-library') });
-      const sections: PropSection[] = [{ title: `New ${opts.noun}s`, fields }];
-      return sections;
-    },
-  });
-}
+placementHooks.plan = planPlacement;
+placementHooks.openDefaults = (app, toolId, style) => {
+  const keys: DefaultsKey[] = [];
+  if (style === null || toolId !== PLACE_OPENING_TOOL) {
+    const t = TOOL_TYPES[toolId];
+    if (t) keys.push(...new Set([t(false), t(true)]));
+  }
+  if (!keys.length && style) {
+    const spec = specs.get(style);
+    if (spec) keys.push(...new Set([keyForFamily(spec.family, false), keyForFamily(spec.family, true)]));
+  }
+  if (keys.length) openTypeDefaults(app, keys);
+};
 
 const ICON = {
   opening: '<svg viewBox="0 0 16 16"><path d="M1.5 6h3v4h-3zM11.5 6h3v4h-3z" fill="currentColor"/><path d="M4.5 4.5c1-2 6-2 7 0" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4.5 8h7" stroke="currentColor" stroke-width="1" stroke-dasharray="1.5 1.5"/></svg>',
@@ -216,70 +87,51 @@ const ICON = {
   bow: '<svg viewBox="0 0 16 16"><path d="M1 6h2.5" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 6q4.5 6 9 0" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12.5 6H15" stroke="currentColor" stroke-width="1.5"/></svg>',
 };
 
-placeTool({
-  id: 'opening',
-  label: 'Empty Opening',
-  group: 'doors',
-  key: 'o',
-  order: 5,
-  icon: ICON.opening,
-  styles: ['cased-opening', 'opening-arched', 'opening-wrapped', 'opening-pass-through', 'window-niche'],
-  noun: 'opening',
-});
-placeTool({ id: 'sliding-door', label: 'Sliding Door', group: 'doors', order: 10, icon: ICON.sliding, styles: ['door-sliding-2', 'door-sliding-3', 'door-bypass', 'door-pocket', 'door-barn'], noun: 'sliding door' });
-placeTool({ id: 'garage-door', label: 'Garage Door', group: 'doors', order: 20, icon: ICON.garage, styles: ['door-garage-16', 'door-garage-9'], noun: 'garage door' });
-placeTool({ id: 'bay-window', label: 'Bay Window', group: 'windows', order: 10, icon: ICON.bay, styles: ['window-bay', 'window-box', 'window-garden'], noun: 'bay window' });
-placeTool({ id: 'bow-window', label: 'Bow Window', group: 'windows', order: 11, icon: ICON.bow, styles: ['window-bow'], noun: 'bow window' });
+/** Default Settings sections a tool's type uses (Hinged and Sliding Door: interior and exterior). */
+function toolDefaults(toolId: string): string[] {
+  const t = TOOL_TYPES[toolId];
+  return t ? [...new Set([t(false), t(true)])].map(sectionId) : [];
+}
+
+registerPlacementTool({ id: 'opening', label: 'Doorway', group: 'doors', menu: 'Openings', key: 'o', order: 5, icon: ICON.opening, style: 'cased-opening', noun: 'doorway', defaults: toolDefaults('opening'), description: 'Place a doorway (a cased opening without a door) from the Doorway Defaults.' });
+registerPlacementTool({ id: 'sliding-door', label: 'Sliding Door', group: 'doors', menu: 'Openings', order: 10, icon: ICON.sliding, style: 'door-sliding-2', noun: 'door', defaults: toolDefaults('sliding-door'), description: 'Place a sliding door: bypass doors in interior walls, a glass patio door in exterior walls.' });
+registerPlacementTool({ id: 'garage-door', label: 'Garage Door', group: 'doors', menu: 'Openings', order: 20, icon: ICON.garage, style: 'door-garage-16', noun: 'door', defaults: toolDefaults('garage-door'), description: 'Place a sectional garage door from the Garage Door Defaults.' });
+registerPlacementTool({ id: 'bay-window', label: 'Bay Window', group: 'windows', menu: 'Openings', order: 10, icon: ICON.bay, style: 'window-bay', noun: 'window', defaults: toolDefaults('bay-window'), description: 'Place a bay window (three units at 45°).' });
+registerPlacementTool({ id: 'bow-window', label: 'Bow Window', group: 'windows', menu: 'Openings', order: 11, icon: ICON.bow, style: 'window-bow', noun: 'window', defaults: toolDefaults('bow-window'), description: 'Place a bow window (a curved series of units).' });
+// The core's Hinged Door and Window tools.
+for (const id of ['door', 'window']) {
+  const t = tools.get(id);
+  if (t) t.defaults = toolDefaults(id);
+}
 
 // ---------------------------------------------------------------------------
-// Menu commands: Openings > Doors / Windows / Doorways & Niches
+// Menu commands: Openings > Doors / Windows / Doorways & Niches (also the Library Browser's items)
 
-/** Quick tools that own a style: their menu entries use the quick tool. */
-const QUICK: Record<string, string> = {
-  'door-sliding-2': 'sliding-door',
-  'door-sliding-3': 'sliding-door',
-  'door-garage-16': 'garage-door',
-  'door-garage-9': 'garage-door',
-  'window-bay': 'bay-window',
-  'window-box': 'bay-window',
-  'window-garden': 'bay-window',
-  'window-bow': 'bow-window',
-  'cased-opening': 'opening',
-  'opening-arched': 'opening',
-  'opening-wrapped': 'opening',
-  'opening-pass-through': 'opening',
-  'window-niche': 'opening',
-};
-
-/** Start placing a style: with its quick tool when it has one, else the core Door/Window tool. */
+/** Start placing a style; Build menu presets that stand for a type place that type from its defaults. */
 export function placeStyle(app: App, styleId: string): void {
-  const tool = QUICK[styleId];
-  if (tool && states.has(tool)) {
-    setToolStyle(tool, styleId);
-    app.select(null);
-    if (app.tool === tool) app.editor.setTool(tool);
-    else app.setTool(tool);
-    app.ui.refreshPanels();
-    return;
-  }
-  startPlacingOpening(app, styleId);
+  startPlacingOpening(app, styleId, { type: !!TYPE_COMMANDS[styleId] });
 }
 
 const MENU: [string, string[]][] = [
   ['Openings/Doors', ['hinged', 'door-slab', 'door-shaker', 'door-double', 'door-entry', 'door-sliding-2', 'door-bypass', 'door-pocket', 'door-bifold-2', 'door-barn', 'door-garage-16', 'door-fixed', 'door-shower']],
-  ['Openings/Windows', ['double-hung', 'window-single-hung', 'window-fixed', 'window-casement', 'window-awning', 'window-hopper', 'window-sliding-2', 'window-bay', 'window-box', 'window-bow', 'window-garden', 'window-round-top', 'window-transom', 'window-octagon', 'window-round']],
-  ['Openings/Doorways & Niches', ['cased-opening', 'opening-arched', 'opening-wrapped', 'opening-pass-through', 'window-niche']],
+  ['Openings/Windows', ['double-hung', 'window-single-hung', 'window-fixed', 'window-casement', 'window-awning', 'window-hopper', 'window-sliding-2', 'window-bay', 'window-box', 'window-bow', 'window-garden', 'window-round-top', 'window-transom', 'window-octagon', 'window-round', 'opening-pass-through', 'window-niche']],
+  ['Openings/Doorways', ['cased-opening', 'opening-arched', 'opening-wrapped']],
 ];
 
 MENU.forEach(([menu, ids], mi) => {
   ids.forEach((id, i) => {
     const s = specs.get(id);
     if (!s) return;
+    const type = TYPE_COMMANDS[id];
+    const defaults = type ? [sectionId(type)] : [...new Set([keyForFamily(s.family, false), keyForFamily(s.family, true)])].map(sectionId);
     registerCommand({
       id: `dwl.place.${id}`,
-      label: s.family === 'garage' ? 'Garage Door' : s.label,
+      label: type ? typeInfo.get(type)!.label : s.family === 'garage' ? 'Garage Door' : s.label,
       menu,
       order: 100 + mi * 100 + i,
+      description: type ? `Place a ${typeInfo.get(type)!.label.toLowerCase()} from its defaults.` : `Place a ${s.label.toLowerCase()} from the library.`,
+      checked: (app) => placingPreset(app) === id,
+      defaults,
       run: (app) => placeStyle(app, id),
     });
   });

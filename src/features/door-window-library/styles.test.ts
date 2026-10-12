@@ -251,13 +251,16 @@ describe('properties', () => {
 
   it('offers grouped sections and edits arch, lites and casing as single undo steps', () => {
     const { app, o } = editableApp();
-    const sections = [mainSection(app, app.store.opening(o.id)!), ...extraSections(app, app.store.opening(o.id)!)];
-    expect(sections.map((s) => s.title)).toEqual(['Double-Hung Window', 'Window', 'Glass & Lites', 'Arch', 'Casing & Sill', 'Label']);
+    const sections = [...mainSection(app, app.store.opening(o.id)!), ...extraSections(app, app.store.opening(o.id)!)];
+    // Chief's Window Specification panels, in order.
+    const panels = [...new Set(sections.map((s) => s.panel))];
+    expect(panels).toEqual(['General', 'Options', 'Casing', 'Lintel', 'Sill/Threshold', 'Sash', 'Frame', 'Lites', 'Arch', 'Treatments', 'Shutters', 'Energy Values', 'Label']);
+    expect(sections[0].title).toBe('Double-Hung Window');
     field(sections, 'Arch').set!('elliptical');
     expect(app.store.opening(o.id)!.arch?.type).toBe('elliptical');
     field(sections, 'Lites (muntins)').set!('prairie');
     expect(app.store.opening(o.id)!.lites).toBe('prairie');
-    field(sections, 'Interior style').set!('craftsman');
+    field(sections, 'Profile').set!('craftsman');
     expect(app.store.opening(o.id)!.casing?.style).toBe('craftsman');
     app.store.undo();
     expect(app.store.opening(o.id)!.casing).toBeUndefined();

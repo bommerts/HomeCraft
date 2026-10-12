@@ -5,7 +5,8 @@
 // openings, pass-throughs and niches) with plan symbols and detailed 3D
 // models; arches, lites, casing, sills, glass and hardware options; size-code
 // labels; the Doors & Windows panel; placement tools; door and window
-// schedules; and estimating.
+// schedules with schedule callouts on the plan; Door and Window Defaults
+// per type; and estimating.
 
 import './door-window-library.css';
 import type { App } from '../../core/app';
@@ -20,20 +21,23 @@ import {
   registerProps,
   type OpeningStyle,
 } from '../../core/registry';
-import { add, scale } from '../../core/geometry';
+import { add, scale, type Vec2 } from '../../core/geometry';
+import type { DrawingBuilder } from '../../core/drawing';
 import { hostsOpenings, openingFrame } from '../openings/index';
 import { buildOpening3d } from './model3d';
 import { drawOpening2d } from './plan2d';
 import { extraSections, mainSection } from './props';
 import { resolve, sideInfo, specFor } from './resolve';
-import { SUM_SIMILAR_PREF } from './schedules';
-import { sizeCode } from './shapes';
+import { scheduleLabelSettings, scheduleMarks, SUM_SIMILAR_PREF } from './schedules';
 import { STYLE_SPECS, traits, type StyleSpec } from './styles';
 import { sanitizeOpening } from './types';
+import { defaultsSource, migrateDefaults } from './defaults';
+import { autoLabel } from './props';
 import './tools';
 import './panel';
+import './defaults-ui';
 
-export { sizeCode, archCurve, openingOutline } from './shapes';
+export { sizeCode, windowLabel, archCurve, openingOutline } from './shapes';
 export { STYLE_SPECS } from './styles';
 
 // ---------------------------------------------------------------------------
@@ -58,7 +62,12 @@ for (const m of FALLBACK_MATERIALS) registerMaterial(m);
 // ---------------------------------------------------------------------------
 // Layers
 
-registerLayer({ id: 'opening-labels', name: 'Door & Window Labels', group: 'Annotation', order: 86, visible: false });
+// Chief's label layers [M p.577, p.614]: shown in the default plan view.
+registerLayer({ id: 'door-labels', name: 'Doors, Labels', group: 'Annotation', order: 86 });
+registerLayer({ id: 'window-labels', name: 'Windows, Labels', group: 'Annotation', order: 87 });
+registerLayer({ id: 'niche-labels', name: 'Wall Niches, Labels', group: 'Annotation', order: 88 });
+registerMaterial({ id: 'shutter-paint', name: 'Painted Shutter', category: 'Paint', color: '#2e3a34', roughness: 0.6 });
+registerMaterial({ id: 'fabric-curtain', name: 'Curtain Fabric', category: 'Fabric', color: '#e9e2d4', roughness: 0.95 });
 
 // ---------------------------------------------------------------------------
 // Styles
@@ -80,13 +89,35 @@ function toStyle(spec: StyleSpec): OpeningStyle {
 for (const spec of STYLE_SPECS) if (!spec.core) registerOpeningStyle(toStyle(spec));
 
 // ---------------------------------------------------------------------------
-// Size-code labels (layer "Door & Window Labels", hidden by default)
+// Labels ("Doors, Labels" / "Windows, Labels" layers) and schedule callouts
+
+/**
+ * Text angle readable from the bottom or the right of the sheet (drafting
+ * convention, as Chief): plan angles in [-90°, 90°), so text on a vertical
+ * wall reads bottom to top.
+ */
+export function readableAngle(a: number): number {
+  let x = Math.atan2(Math.sin(a), Math.cos(a));
+  if (x >= Math.PI / 2 - 1e-6) x -= Math.PI;
+  else if (x < -Math.PI / 2 - 1e-6) x += Math.PI;
+  return x;
+}
+
+/** Label layer of an opening. */
+export function labelLayer(o: { kind: string }, family: string): string {
+  if (o.kind !== 'window') return 'door-labels';
+  return family === 'niche' ? 'niche-labels' : 'window-labels';
+}
+
+const LABEL_COLOR = '#2b2a26';
 
 registerDrawer({
   id: 'door-window-labels',
   order: 82,
   draw(app, d, level, opts) {
     if (opts.ghost) return;
+    let marks: Map<string, string> | null = null;
+    const modes = scheduleLabelSettings(app.store.data.settings);
     for (const o of app.store.openingsOn(level.id)) {
       const f = openingFrame(app, o);
       if (!f || !hostsOpenings(f.wall)) continue;
@@ -96,23 +127,49 @@ registerDrawer({
       const sgn = traits.isDoor(spec.family) && spec.family !== 'garage' ? -side.S : -side.E;
       const extra = traits.projects(spec.family) && sgn === side.E ? resolve(o, spec).bayDepth + 4 : 0;
       const c = add(f.wall.a, scale(f.u, o.offset));
-      const at = add(c, scale(f.n, sgn * (f.wall.thickness / 2 + 8 + extra)));
-      let angle = Math.atan2(f.u.y, f.u.x);
-      if (angle > Math.PI / 2) angle -= Math.PI;
-      if (angle <= -Math.PI / 2) angle += Math.PI;
-      const text = o.labelText?.trim() || sizeCode(o.width, o.height);
-      d.with({ layer: 'opening-labels', ref: { type: 'opening', id: o.id }, pick: 3 }, () =>
-        d.text(at, text, { size: 5.5, color: '#2b2a26', angle, align: 'center', baseline: 'middle', bg: 'rgba(255,255,255,0.85)' }),
-      );
+      const angle = readableAngle(Math.atan2(f.u.y, f.u.x));
+      const layer = labelLayer(o, spec.family);
+      const mode = o.kind === 'window' ? modes.window : modes.door;
+      const ref = { type: 'opening', id: o.id };
+      const labelOff = f.wall.thickness / 2 + 8 + extra;
+      if (mode !== 'callout') {
+        const at = add(c, scale(f.n, sgn * labelOff));
+        const text = o.labelText?.trim() || autoLabel(o, spec);
+        d.with({ layer, ref, pick: 3 }, () => d.text(at, text, { size: 5.5, color: LABEL_COLOR, angle, align: 'center', baseline: 'middle', bg: 'rgba(255,255,255,0.85)' }));
+      }
+      if (mode === 'label') continue;
+      marks ??= scheduleMarks(app);
+      const mark = marks.get(o.id);
+      if (!mark) continue;
+      // Callouts: windows on the exterior side, doors beyond their label (Chief's schedule callout labels).
+      const out = o.kind === 'window' ? side.E * (f.wall.thickness / 2 + 12 + (traits.projects(spec.family) ? resolve(o, spec).bayDepth + 4 : 0)) : sgn * (mode === 'callout' ? labelOff + 2 : labelOff + 15);
+      const at = add(c, scale(f.n, out));
+      d.with({ layer, ref, pick: 3 }, () => drawCallout(d, at, mark, o.kind === 'window' ? 'hexagon' : 'circle'));
     }
   },
 });
+
+/** A schedule callout: the number inside a circle (doors) or hexagon (windows). */
+function drawCallout(d: DrawingBuilder, at: Vec2, text: string, shape: 'circle' | 'hexagon'): void {
+  const r = Math.max(6.5, 2.4 + text.length * 2.1);
+  const style = { fill: '#ffffff', stroke: { color: LABEL_COLOR, width: 0.9 } };
+  if (shape === 'circle') d.circle(at, r, style);
+  else {
+    const pts: Vec2[] = [];
+    for (let i = 0; i < 6; i++) pts.push({ x: at.x + r * Math.cos((i * Math.PI) / 3), y: at.y + r * Math.sin((i * Math.PI) / 3) });
+    d.polygon(pts, style);
+  }
+  d.text(at, text, { size: 4.6, color: LABEL_COLOR, align: 'center', baseline: 'middle', bold: true });
+}
 
 // ---------------------------------------------------------------------------
 // Data: defaults and consistency
 
 registerMigration((d) => {
+  migrateDefaults(d);
   for (const o of d.openings) {
+    // Chief: a Pass-Through is a window type (it was a doorway-like opening before).
+    if (o.style === 'opening-pass-through' && o.kind === 'opening') o.kind = 'window';
     sanitizeOpening(o);
     // The core styles painted casing and jambs as "trim": carry those overrides to the new slots.
     const trim = d.materials[`${o.id}:trim`];
@@ -159,7 +216,9 @@ registerProps({
 
 registerFeature({
   id: 'door-window-library',
-  init(_app: App) {
+  init(app: App) {
+    // Dynamic defaults follow the live plan.
+    defaultsSource.get = () => app.store?.data?.settings?.openingDefaults;
     // Replace the core styles and the core opening properties section (registered in init so they win).
     for (const spec of STYLE_SPECS) if (spec.core) registerOpeningStyle(toStyle(spec));
     registerProps({

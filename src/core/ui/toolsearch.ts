@@ -149,7 +149,7 @@ export function searchIndex(): SearchItem[] {
   const menus = menuIndex();
   const out: SearchItem[] = [];
   for (const t of tools.all()) {
-    if (t.id === 'place-object' || t.id === 'paste-mode' || t.id.startsWith('edit-')) continue;
+    if (t.id === 'place-object' || t.id === 'place-opening' || t.id === 'paste-mode' || t.id.startsWith('edit-')) continue;
     out.push({
       id: t.id,
       kind: 'tool',

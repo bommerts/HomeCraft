@@ -70,8 +70,18 @@ export function openDefaultsSections(app: App, ids: string[], labels: Record<str
       width: list.length === 1 ? 600 : 680,
       height: list.length === 1 ? 460 : 540,
       panels: () =>
-        list.map((id) => {
+        list.flatMap((id) => {
           const s = defaultsSections.get(id);
+          // A paneled section (Door / Window Defaults): its own panels, or one panel per section when several are open.
+          if (s?.panels) {
+            try {
+              const ps = s.panels(app);
+              if (list.length === 1) return ps;
+              return [{ name: labelOf(id), groups: ps.flatMap((p) => p.groups.map((g) => ({ title: g.title && g.title !== p.name ? `${p.name}: ${g.title}` : p.name, fields: g.fields }))) }];
+            } catch (err) {
+              console.error(`Defaults "${id}" failed`, err);
+            }
+          }
           let fields: ReturnType<NonNullable<typeof s>['fields']> = [];
           try {
             fields = s ? s.fields(app) : [];

@@ -6,6 +6,7 @@
 
 import type { Vec2 } from '../../core/geometry';
 import { isMetric } from '../../core/units';
+import { WINDOW_ABBR } from './styles';
 import type { ArchType, LiteStyle } from './types';
 
 // ---------------------------------------------------------------------------
@@ -25,6 +26,13 @@ function ftInDigits(inches: number): string {
 export function sizeCode(width: number, height: number, metric = isMetric()): string {
   if (metric) return `${Math.round(width * 25.4)}x${Math.round(height * 25.4)}`;
   return `${ftInDigits(width)}${ftInDigits(height)}`;
+}
+
+/** Chief's automatic window label: width and height, then the type ("3040 DH") [M p.614]. */
+export function windowLabel(width: number, height: number, family: string, metric = isMetric()): string {
+  const abbr = WINDOW_ABBR[family as keyof typeof WINDOW_ABBR];
+  const code = sizeCode(width, height, metric);
+  return abbr ? `${code} ${abbr}` : code;
 }
 
 // ---------------------------------------------------------------------------
