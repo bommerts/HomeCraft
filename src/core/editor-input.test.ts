@@ -421,12 +421,18 @@ describe('a drawing tool while something is selected (Chief: Selecting Objects >
     expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 300,300', 'up 300,300']);
   });
 
-  it('a press on an object still uses the tool, and a double-click whose first press only deselected does nothing', async () => {
-    const { t, id } = await rightClicked('test-place');
+  it('a first press on an object uses the tool and ends the right-click selection: later presses in empty space use the tool too', async () => {
+    const { t } = await rightClicked('test-place');
     probe.length = 0;
     t.click(P(60, 0));
     expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 60,0', 'up 60,0']);
-    expect(t.sel()).toEqual([`wall:${id}`]);
+    expect(t.sel()).toEqual([]);
+    t.click(P(300, 300));
+    expect(probe.filter((x) => !x.startsWith('move'))).toEqual(['down 60,0', 'up 60,0', 'down 300,300', 'up 300,300']);
+  });
+
+  it('a double-click whose first press only deselected does nothing', async () => {
+    const { t } = await rightClicked('test-place');
     // Deselect, then a double-click there: its second click is the tool's, the dblclick is not.
     probe.length = 0;
     t.click(P(300, 300));
@@ -458,6 +464,15 @@ describe('a drawing tool while something is selected (Chief: Selecting Objects >
     expect(shapes()).toBe(0);
     t.drag(P(300, 200), P(400, 200));
     expect(shapes()).toBe(1);
+  });
+
+  it('CAD Draw Line: a line whose first click lands on the right-clicked wall ends with a click in empty space', async () => {
+    const { t } = await rightClicked('cad-line');
+    const lines = (): string[] =>
+      ((t.app.store.data as unknown as { cadShapes?: { pts: { x: number; y: number }[] }[] }).cadShapes ?? []).map((s) => s.pts.map(fmt).join(' '));
+    t.click(P(60, 0));
+    t.click(P(60, 200));
+    expect(lines()).toEqual(['60,3 60,200']);
   });
 
   it('the wall tools keep their own rule (a press in empty space deselects, the next one draws)', async () => {

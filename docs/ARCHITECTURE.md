@@ -318,8 +318,9 @@ Notes on some of these:
   Selecting Objects > Right-Clicking); the straight and curved wall tools do
   this through `deselectOnly` in walls/chain.ts. With any other drawing
   tool (no `rightDrag`), the editor does it for an object selected by a
-  right-click: a left press away from every object (rooms are background)
-  only clears it, and a double-click that press is part of is ignored.
+  right-click, on the first left press only: a press away from every object
+  (rooms are background) only clears it, and a double-click that press is
+  part of is ignored; a press on an object clears it and goes to the tool.
 - **Hit-testing (core/render2d.ts)**: `rankHits(prims, p, tol, zoom,
   near?)` lists every entity at p, best first, one primitive each:
   selectable ones (`pick > 0`) within `tol` by highest `pick`, then the
