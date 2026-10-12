@@ -5,6 +5,7 @@
 import type { Vec2 } from '../../core/geometry';
 import { newId, registerMigration, registerNormalizer, type PlanData } from '../../core/model';
 import type { SavedCamera, Vec3Like } from '../../core/shared';
+import { cleanKey, type KeyFrame } from './keys';
 import { sectionPlane, type SectionSpec } from './math';
 
 /** How a saved camera was made (Chief Architect's camera tools). */
@@ -67,18 +68,23 @@ declare module '../../core/shared' {
 /** Camera BACKDROP panel: sky (perspective views only), the plan background, or a custom colour. */
 export type Backdrop = 'sky' | 'plan' | 'custom';
 
+/** A walkthrough path point; a key frame sets the camera from there on (keys.ts). */
+export type WalkPoint = Vec2 & { key?: KeyFrame };
+
 /** A walkthrough path: the camera follows a smooth curve through the points at eye height. */
 export interface WalkPath {
   id: string;
   levelId: string;
   name: string;
-  points: Vec2[];
+  points: WalkPoint[];
   /** Eye height above the floor, inches. */
   eyeHeight: number;
   /** Inches per second. */
   speed: number;
   /** Tilt in degrees (negative looks down). */
   pitch?: number;
+  /** CAMERA panel › Field of View, degrees (absent = the Full Camera default). */
+  fov?: number;
   /** Loop back to the start. */
   closed?: boolean;
   /**
@@ -277,6 +283,14 @@ const v2 = (p: unknown): Vec2 => {
   return { x: num(q.x, 0), y: num(q.y, 0) };
 };
 
+/** A path point from a file: its position and, if it has one, a clean key frame. */
+function walkPoint(p: unknown): WalkPoint {
+  const out: WalkPoint = v2(p);
+  const key = cleanKey((p as { key?: unknown } | null)?.key);
+  if (key) out.key = key;
+  return out;
+}
+
 /** Clip plane of a section camera, derived from its line. */
 export function sectionClip(s: SectionData): SavedCamera['clip'] {
   const p = sectionPlane(s.a, s.b, s.look);
@@ -323,7 +337,7 @@ registerMigration((d) => {
           id: String(p.id ?? `wp${i + 1}`),
           levelId: String(p.levelId ?? d.levels[0]?.id ?? 'L1'),
           name: String(p.name ?? `Path ${i + 1}`),
-          points: Array.isArray(p.points) ? p.points.map(v2) : [],
+          points: Array.isArray(p.points) ? p.points.map(walkPoint) : [],
           eyeHeight: num(p.eyeHeight, CAMERA_DEFAULTS.pathEyeHeight),
           speed: Math.max(1, num(p.speed, CAMERA_DEFAULTS.pathSpeed)),
         };

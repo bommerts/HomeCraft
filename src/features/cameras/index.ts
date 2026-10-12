@@ -20,15 +20,18 @@ import './cameras.css';
 import type { App } from '../../core/app';
 import type { EntityRef } from '../../core/drawing';
 import { registerEditTool } from '../../core/edit-tools';
-import { registerCommand, registerDefaultsSection, registerFeature, registerPick3D, type Field } from '../../core/registry';
+import { registerCommand, registerDefaultsSection, registerFeature, registerOverlay, registerPick3D, type Field } from '../../core/registry';
 import { openDefaultsSection } from '../../core/ui/defaults-dialog';
+import * as ic from '../../core/ui/icons/parts';
 import { findCamera, findPath, pathsOf, viewOf, type ElevationSide } from './data';
-import './entities';
+import { pickKeyFrame } from './entities';
+import { addKeyFrameAt, nearestOnPath, pathDuration } from './keys';
 import { formatDuration, samplePath } from './math';
 import { NOTE_TOOLS, SectionNotes, setNotesController } from './notes';
 import { invalidateThumb } from './panel';
 import { maxPanoramaWidth, panoramaOrigin, PANORAMA_SIZES, renderPanorama } from './panorama';
 import { createOrbitalPath, Player } from './playback';
+import { previewFrameHook, previewPath, PREVIEW_WINDOW, showWalkPreview, walkPreviewOpen } from './preview';
 import { availableFormats, canEncodeOffline, DEFAULT_RECORD, docTitle, FRAME_RATES, QUALITIES, Recorder, VIDEO_SIZES, type RecordOptions } from './record';
 import { runtime, setRuntime } from './runtime';
 import { openActiveViewSpec } from './spec';
@@ -358,8 +361,7 @@ async function playPathDialog(app: App, opts: { record?: boolean; pathId?: strin
   };
   const label = (id: string): string => {
     const x = paths.find((q) => q.id === id)!;
-    const s = samplePath(x.points, { closed: !!x.closed });
-    return `${x.name} — ${app.store.level(x.levelId)?.name ?? ''}, ${formatDuration(s.length / Math.max(x.speed, 1))}`;
+    return `${x.name} — ${app.store.level(x.levelId)?.name ?? ''}, ${formatDuration(pathDuration(x))}`;
   };
   const res = await app.ui.dialog({
     title: opts.record ? 'Record Walkthrough Along Path' : 'Play Walkthrough',
@@ -608,6 +610,133 @@ registerEditTool({
   description: 'Render this walkthrough path to a video.',
   run: (app, refs) => void playPathDialog(app, { record: true, pathId: one(refs, 'walkpath') ?? undefined }),
 });
+registerCommand({
+  id: 'cameras.recordPath',
+  label: 'Record Walkthrough Along Path…',
+  menu: '3D/Record',
+  order: 241.5,
+  description: 'Render a walkthrough path to a video: the selected path, or the one in the Walkthrough Preview.',
+  enabled: (app) => pathsOf(app.store.data).length > 0,
+  run: (app) => {
+    const sel = app.selection.find((s) => s.type === 'walkpath')?.id;
+    const shown = walkPreviewOpen(app) ? previewPath(app)?.id : undefined;
+    void playPathDialog(app, { record: true, pathId: shown ?? sel });
+  },
+});
+
+/** A preview pane with a play triangle. */
+const PREVIEW_ICON = ic.svg(
+  ic.r(2, 4, 16, 11, ic.C.glass, ic.C.line, 0.9, 1) + ic.p('M8 7.2l5 2.3-5 2.3z', ic.C.line, ic.C.line, 0.7) + ic.l(4, 17.5, 16, 17.5, ic.C.purple, 1.2) + ic.c(9, 17.5, 1.3, ic.C.blue, ic.C.paper, 0.6),
+);
+
+registerEditTool({
+  id: 'cameras.walkPreview',
+  icon: PREVIEW_ICON,
+  label: 'Walkthrough Preview',
+  order: 273,
+  types: ['walkpath'],
+  multi: false,
+  description: 'Open the Walkthrough Preview side window on this path.',
+  checked: (app, refs) => walkPreviewOpen(app) && previewPath(app)?.id === refs[0]?.id,
+  run: (app, refs) => {
+    const id = one(refs, 'walkpath');
+    if (!id) return;
+    if (walkPreviewOpen(app) && previewPath(app)?.id === id) app.ui.sideWindows.hide(PREVIEW_WINDOW);
+    else showWalkPreview(app, id);
+  },
+});
+
+// Add Key Frame [M p.1268]: the next click on the selected path adds a key frame there, with the
+// camera's height, angles and speed at that place; Open Object then edits it (GENERAL › Key Frames).
+let addingKeyTo: string | null = null;
+
+/** Arm or end Add Key Frame (the Edit Toolbar shows the button pressed while armed). */
+function setAddingKey(id: string | null): void {
+  addingKeyTo = id;
+  document.querySelectorAll<HTMLElement>('[data-id="cameras.addKeyFrame"]').forEach((b) => b.classList.toggle('active', !!id));
+}
+
+function keyTolerance(app: App): number {
+  return 12 / Math.max(app.editor.zoom, 0.01);
+}
+
+function addingKeyPath(app: App): ReturnType<typeof findPath> {
+  const id = addingKeyTo;
+  if (!id) return undefined;
+  if (app.tool !== 'select' || !app.selection.some((s) => s.type === 'walkpath' && s.id === id)) {
+    setAddingKey(null);
+    return undefined;
+  }
+  const path = findPath(app.store.data, id);
+  if (!path) setAddingKey(null);
+  return path;
+}
+
+/** A walkthrough path with a key frame camera on it and a plus. */
+const ADD_KEY_ICON = ic.svg(
+  ic.p('M2 16c3-1 4-6 8-7s5 2 8-1', 'none', ic.C.purple, 1.4) +
+    ic.r(6.5, 6.5, 5.5, 4.5, ic.C.paper, ic.C.line, 0.9) +
+    ic.p('M12 7.6l2.4-1.3v4.3L12 9.4z', ic.C.line, ic.C.line, 0.7) +
+    ic.c(15.5, 15.5, 3.3, ic.C.green, ic.C.paper, 0.8) +
+    ic.l(15.5, 13.6, 15.5, 17.4, ic.C.paper, 1.2) +
+    ic.l(13.6, 15.5, 17.4, 15.5, ic.C.paper, 1.2),
+);
+
+registerEditTool({
+  id: 'cameras.addKeyFrame',
+  icon: ADD_KEY_ICON,
+  label: 'Add Key Frame',
+  order: 272,
+  types: ['walkpath'],
+  multi: false,
+  views: ['plan'],
+  description: 'Click on the selected walkthrough path to add a key frame there.',
+  checked: (_app, refs) => !!addingKeyTo && addingKeyTo === refs[0]?.id,
+  run: (app, refs) => {
+    const id = one(refs, 'walkpath');
+    if (!id) return;
+    setAddingKey(addingKeyTo === id ? null : id);
+    app.ui.setHint(addingKeyTo ? 'Add Key Frame: click on the selected path where the camera should change. Esc cancels.' : '');
+    app.editor.requestDraw();
+  },
+});
+
+registerOverlay({
+  id: 'cameras.addKeyFrame',
+  order: 5,
+  draw(app, d) {
+    const path = addingKeyPath(app);
+    if (!path) return;
+    const near = nearestOnPath(samplePath(path.points, { closed: !!path.closed, step: 3 }), app.editor.mouse);
+    if (near.distance > keyTolerance(app)) return;
+    const px = 1 / Math.max(app.editor.zoom, 0.01);
+    d.circle(near.at, 5 * px, { stroke: { color: '#e0552f', width: 1.5 }, fill: 'rgba(224,85,47,0.25)' });
+  },
+  click(app, e) {
+    const path = addingKeyPath(app);
+    if (!path) return false;
+    const id = path.id;
+    setAddingKey(null);
+    app.ui.setHint('');
+    const near = nearestOnPath(samplePath(path.points, { closed: !!path.closed, step: 3 }), e.p);
+    // A click away from the path ends the mode and selects as usual.
+    if (near.distance > keyTolerance(app)) return false;
+    let index = -1;
+    app.store.commit((d) => {
+      const p = findPath(d, id);
+      if (!p) return;
+      const r = addKeyFrameAt(p, e.p);
+      p.points = r.points;
+      index = r.index;
+    });
+    if (index >= 0) {
+      pickKeyFrame(id, index);
+      app.ui.setHint(`Key frame ${index + 1} added. Open Object (Ctrl+E) sets its camera angle, tilt, height, speed and pause.`);
+    }
+    app.ui.refreshPanels();
+    return true;
+  },
+});
 
 // ---------------------------------------------------------------------------
 // 3D picking through clipped geometry
@@ -685,6 +814,26 @@ registerFeature({
       notes.disarm();
       coreSetTool(id);
     };
+    // Walkthrough Preview frames are drawn just before the 3D view's own frame (no flicker).
+    app.view3d.frameHooks.push((dt) => previewFrameHook(app, dt));
+    // Chief: the key frame nearest the click that selects a walkthrough path is its selected key frame.
+    app.editor.onSelectionChange(() => {
+      const sel = app.selection;
+      if (sel.length !== 1 || sel[0].type !== 'walkpath') return;
+      const path = findPath(app.store.data, sel[0].id);
+      if (!path) return;
+      const m = app.editor.mouse;
+      let best = 0;
+      let bestDist = Infinity;
+      path.points.forEach((q, i) => {
+        const dd = Math.hypot(q.x - m.x, q.y - m.y);
+        if (dd < bestDist) {
+          bestDist = dd;
+          best = i;
+        }
+      });
+      pickKeyFrame(path.id, best);
+    });
     views.showBar = prefs(app).infoBar;
     views.barExtras.push((bar, view) => barExtras(app, bar, view));
     const refresh = (): void => app.ui.refreshPanels();

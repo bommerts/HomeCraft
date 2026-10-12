@@ -7,6 +7,7 @@ import { registerSidePanel } from '../../core/registry';
 import type { SavedCamera } from '../../core/shared';
 import { formatLength } from '../../core/units';
 import { camerasOf, findCamera, isSectionView, pathsOf, viewLabel, viewOf } from './data';
+import { pathDuration } from './keys';
 import { formatDuration, samplePath, uniqueName } from './math';
 import { runtime } from './runtime';
 import { openCameraSpec } from './spec';
@@ -241,7 +242,7 @@ registerSidePanel({
       const row = el('div', 'cam-path' + (rt?.player.playingPathId === p.id ? ' active' : ''));
       const info = el('div', 'cam-info');
       const level = app.store.level(p.levelId)?.name ?? '';
-      info.append(el('div', 'cam-name', p.name), el('div', 'cam-meta', `${level} · ${formatLength(s.length)} · ${formatDuration(s.length / Math.max(p.speed, 1))}`));
+      info.append(el('div', 'cam-name', p.name), el('div', 'cam-meta', `${level} · ${formatLength(s.length)} · ${formatDuration(pathDuration(p))}`));
       const actions = el('div', 'cam-actions');
       actions.append(
         rt?.player.playingPathId === p.id

@@ -184,8 +184,8 @@
   gap: 8px;
   margin: 6px 0 2px;
   padding: 6px 8px;
-  background: #fdf0ea;
-  border: 1px solid #f3c7b5;
+  background: var(--warn-bg, #fdf0ea);
+  border: 1px solid var(--warn-border, #f3c7b5);
   border-radius: 6px;
   font-size: 12px;
 }
@@ -294,5 +294,207 @@
 
 .cam-path.active {
   border-left-color: #e0552f;
-  background: #fdf5f1;
+  background: var(--accent-soft, #fdf5f1);
+}
+
+/* ---------------------------------------------------------------- Walkthrough Path Specification › Key Frames */
+
+.cam-keys {
+  display: grid;
+  grid-template-columns: minmax(150px, 38%) minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.cam-keys-list {
+  max-height: 228px;
+  overflow-y: auto;
+  border: 1px solid var(--cd-field-border, var(--input-border, #a9a9a9));
+  background: var(--cd-raised, var(--field-bg, #fff));
+  font-size: 12px;
+  outline: none;
+}
+
+.cam-keys-list:focus-visible {
+  border-color: var(--cd-accent, var(--accent, #0a64ff));
+}
+
+.cam-keys-row {
+  display: grid;
+  grid-template-columns: 22px 1fr auto;
+  gap: 6px;
+  padding: 2px 6px;
+  color: var(--cd-text, var(--text, #1a1a1a));
+  cursor: default;
+  user-select: none;
+}
+
+.cam-keys-row:hover {
+  background: var(--cd-hover, var(--hover, #e5f1fb));
+}
+
+.cam-keys-row.key .cam-keys-what {
+  font-weight: 600;
+}
+
+.cam-keys-row.selected {
+  background: var(--cd-sel, var(--accent, #0a64ff));
+  color: var(--on-accent, #fff);
+}
+
+.cam-keys-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cam-keys-time {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.cam-keys-form {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cam-keys-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--cd-muted, var(--text-muted, #6b6b6b));
+}
+
+/* ---------------------------------------------------------------- Walkthrough Preview side window */
+
+.cam-wp {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 10px;
+  font-size: 12px;
+  color: var(--text, #1a1a1a);
+}
+
+.cam-wp-empty {
+  margin: 4px 0;
+  color: var(--text-muted, #6b6b6b);
+}
+
+.cam-wp-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.cam-wp-label {
+  flex: 1 0 100%;
+  font-weight: 600;
+}
+
+.cam-wp-select {
+  flex: 1 1 120px;
+  min-width: 0;
+  height: 22px;
+  font: inherit;
+  color: var(--text, #1a1a1a);
+  background: var(--field-bg, #fff);
+  border: 1px solid var(--input-border, #b4b4b4);
+  border-radius: 0;
+}
+
+.cam-wp-canvas {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  background: var(--plan-bg, #fff);
+  border: 1px solid var(--chrome-border, #c8c8c8);
+}
+
+.cam-wp-track {
+  position: relative;
+  padding-bottom: 8px;
+}
+
+.cam-wp-slider {
+  display: block;
+  width: 100%;
+  margin: 0;
+  accent-color: var(--handle-secondary, #00b050);
+}
+
+.cam-wp-marks {
+  position: absolute;
+  left: 7px;
+  right: 7px;
+  bottom: 0;
+  height: 8px;
+  pointer-events: none;
+}
+
+.cam-wp-mark {
+  position: absolute;
+  top: 1px;
+  width: 6px;
+  height: 6px;
+  margin-left: -3px;
+  background: var(--text-muted, #6b6b6b);
+  transform: rotate(45deg);
+}
+
+.cam-wp-mark.key {
+  background: var(--accent, #0a64ff);
+}
+
+.cam-wp-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted, #6b6b6b);
+}
+
+.cam-wp-btn,
+.cam-wp-text {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  font: inherit;
+  color: var(--text, #1a1a1a);
+  background: var(--chrome-raised, #fff);
+  border: 1px solid var(--chrome-border, #c8c8c8);
+  border-radius: 0;
+}
+
+.cam-wp-btn {
+  width: 26px;
+  padding: 0;
+}
+
+.cam-wp-btn:hover:not(:disabled),
+.cam-wp-text:hover:not(:disabled) {
+  background: var(--hover, #e5f1fb);
+  border-color: var(--pressed-border, #3c8cd7);
+}
+
+.cam-wp-btn:disabled {
+  opacity: 0.45;
+}
+
+.cam-wp-sep {
+  width: 6px;
+}
+
+.cam-wp-heading {
+  margin: 4px 0 2px;
+  font-weight: 600;
+}
+
+.cam-wp-keys .cam-keys {
+  grid-template-columns: 1fr;
+}
+
+.cam-wp-keys .cam-keys-list {
+  max-height: 140px;
 }

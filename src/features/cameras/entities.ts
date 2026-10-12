@@ -10,6 +10,7 @@ import { registerDrawer, registerEntityType, registerLayer, registerProps, type 
 import type { SavedCamera } from '../../core/shared';
 import { formatLength, isMetric } from '../../core/units';
 import { camerasOf, cameraDefaults, findCamera, findPath, isSectionView, newCameraId, newPathId, onAllFloors, pathsOf, sectionClip, viewOf, type WalkPath } from './data';
+import { isKeyFrame, pathDuration, pathTracks, type KeyFrame, type KeyName } from './keys';
 import { formatDuration, headingPitch, nextLetterLabel, nextNumberedName, samplePath, targetFrom, uniqueName } from './math';
 import { runtime } from './runtime';
 import { cameraSections, openCameraSpec, storedTarget } from './spec';
@@ -264,11 +265,11 @@ registerEntityType({
   },
   translate(d, id, delta) {
     const p = findPath(d, id);
-    if (p) p.points = p.points.map((q) => ({ x: q.x + delta.x, y: q.y + delta.y }));
+    if (p) p.points = p.points.map((q) => ({ ...q, x: q.x + delta.x, y: q.y + delta.y }));
   },
   rotate(d, id, angle, about) {
     const p = findPath(d, id);
-    if (p) p.points = p.points.map((q) => rot(q, about, angle));
+    if (p) p.points = p.points.map((q) => ({ ...q, ...rot(q, about, angle) }));
   },
   copy: (app, id) => findPath(app.store.data, id),
   paste(d, data, levelId, delta) {
@@ -278,7 +279,7 @@ registerEntityType({
     p.id = newPathId();
     p.levelId = levelId;
     p.name = uniqueName(src.name, pathsOf(d).map((x) => x.name));
-    p.points = p.points.map((q) => ({ x: q.x + delta.x, y: q.y + delta.y }));
+    p.points = p.points.map((q) => ({ ...q, x: q.x + delta.x, y: q.y + delta.y }));
     d.walkPaths ??= [];
     d.walkPaths.push(p);
     return p.id;
@@ -297,7 +298,9 @@ registerEntityType({
             const pp = findPath(app.store.data, id);
             if (!pp || !pp.points[i]) return;
             const prev = pp.points[i - 1] ?? pp.points[i + 1];
-            pp.points[i] = { ...e.snap({ from: prev ?? null, free: e.shift }).point };
+            const q = e.snap({ from: prev ?? null, free: e.shift }).point;
+            // A key frame stays on its point.
+            pp.points[i] = { ...pp.points[i], x: q.x, y: q.y };
           },
         }),
       });
@@ -318,7 +321,8 @@ registerEntityType({
             move(_p, e) {
               const pp = findPath(app.store.data, id);
               if (!pp) return;
-              const q = { ...e.snap({ free: e.shift }).point };
+              const sp = e.snap({ free: e.shift }).point;
+              const q = { x: sp.x, y: sp.y };
               if (!inserted) {
                 pp.points.splice(i + 1, 0, q);
                 inserted = true;
@@ -336,11 +340,16 @@ registerEntityType({
     const sampled = samplePath(path.points, { closed: !!path.closed });
     const px = 1 / Math.max(app.editor.zoom, 0.02);
     const p0 = path.points[0];
-    d.text({ x: p0.x, y: p0.y + 14 * px }, `${formatLength(sampled.length)} · ${formatDuration(sampled.length / Math.max(path.speed, 1))}`, {
+    d.text({ x: p0.x, y: p0.y + 14 * px }, `${formatLength(sampled.length)} · ${formatDuration(pathDuration(path))}`, {
       px: 11,
       color: '#2f7de1',
       bg: 'rgba(255,255,255,0.92)',
       bold: true,
+    });
+    // Frame numbers, as the Walkthrough Path Specification's Key Frames list names them.
+    path.points.forEach((q, i) => {
+      if (i === 0 || isKeyFrame(q.key)) return;
+      d.text({ x: q.x + 6 * px, y: q.y - 6 * px }, String(i + 1), { px: 10, color: '#6d28d9', bg: 'rgba(255,255,255,0.85)', align: 'left', baseline: 'bottom' });
     });
   },
 });
@@ -419,6 +428,142 @@ function speedField(app: App, p: WalkPath): Field {
   };
 }
 
+/** The frame picked in each path's Key Frames list (by path id), kept while its dialog refreshes. */
+const pickedFrame = new Map<string, number>();
+
+/** Pick a path's frame in the Key Frames list (e.g. the one nearest a click). */
+export function pickKeyFrame(pathId: string, index: number): void {
+  pickedFrame.set(pathId, index);
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+
+/** Degrees in (-180, 180]. */
+const wrapDeg = (a: number): number => {
+  const w = ((((a + 180) % 360) + 360) % 360) - 180;
+  return w === -180 ? 180 : w;
+};
+
+/**
+ * GENERAL panel › Key Frames [M p.1270]: the path's frames on the left (its
+ * points; key frames marked), the selected frame's Camera Angle (relative
+ * to the path), Tilt Angle, Height, Speed After and Pause on the right.
+ * Values show what the camera does there; changing one makes the point a
+ * key frame.
+ */
+export function keyFramesField(app: App, p: WalkPath): Field {
+  return {
+    kind: 'custom',
+    render(box) {
+      const sampled = samplePath(p.points, { closed: !!p.closed, step: 3 });
+      const tracks = pathTracks(p, sampled);
+      const n = p.points.length;
+      const metric = isMetric();
+      const per = metric ? 39.37007874 : 12;
+      const last = (i: number): boolean => !p.closed && i === n - 1;
+      const clear = (sel: number): void =>
+        editPath(app, p.id, (pp) => {
+          if (pp.points[sel]) delete pp.points[sel].key;
+        });
+      const draw = (focusList = false): void => {
+        const sel = Math.max(0, Math.min(pickedFrame.get(p.id) ?? 0, n - 1));
+        box.replaceChildren();
+        const wrap = el('div', 'cam-keys');
+        const list = el('div', 'cam-keys-list');
+        list.setAttribute('role', 'listbox');
+        list.setAttribute('aria-label', 'Key Frames');
+        list.tabIndex = 0;
+        const pick = (i: number, focus: boolean): void => {
+          pickedFrame.set(p.id, Math.max(0, Math.min(n - 1, i)));
+          draw(focus);
+        };
+        for (let i = 0; i < n; i++) {
+          const key = p.points[i].key;
+          const row = el('div', `cam-keys-row${i === sel ? ' selected' : ''}${isKeyFrame(key) ? ' key' : ''}`);
+          row.setAttribute('role', 'option');
+          row.setAttribute('aria-selected', String(i === sel));
+          const what = i === 0 ? 'Start' : last(i) ? 'End' : isKeyFrame(key) ? 'Key Frame' : 'Point';
+          row.append(
+            el('span', 'cam-keys-num', String(i + 1)),
+            el('span', 'cam-keys-what', key?.pause ? `${what} (pause)` : what),
+            el('span', 'cam-keys-time', `${(tracks.frameTimes[i] ?? 0).toFixed(1)} s`),
+          );
+          row.addEventListener('click', () => pick(i, true));
+          list.append(row);
+        }
+        list.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+            e.preventDefault();
+            e.stopPropagation();
+            pick(e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : sel + (e.key === 'ArrowDown' ? 1 : -1), true);
+          }
+        });
+        const form = el('div', 'cam-keys-form');
+        const key: KeyFrame = p.points[sel]?.key ?? {};
+        const at = tracks.frameDists[sel] ?? 0;
+        const setKey = (name: KeyName, v: number | undefined): void =>
+          editPath(app, p.id, (pp) => {
+            const pt = pp.points[sel];
+            if (!pt) return;
+            const next: KeyFrame = { ...(pt.key ?? {}) };
+            if (v === undefined) delete next[name];
+            else next[name] = v;
+            if (isKeyFrame(next)) pt.key = next;
+            else delete pt.key;
+          });
+        const fields: Field[] = [
+          { kind: 'info', label: 'Frame', value: `${sel + 1} of ${n}${isKeyFrame(key) ? ' (key frame)' : ''}` },
+          { kind: 'info', label: 'Time', value: `${(tracks.frameTimes[sel] ?? 0).toFixed(1)} s` },
+        ];
+        if (!p.focus) {
+          fields.push(
+            { kind: 'angle', label: 'Camera Angle', value: Math.round(wrapDeg(tracks.angle(at)) * 10) / 10, set: (v) => setKey('angle', Math.round(wrapDeg(v) * 10) / 10) },
+            { kind: 'angle', label: 'Tilt Angle', value: Math.round(tracks.pitch(at) * 10) / 10, set: (v) => setKey('pitch', Math.max(-80, Math.min(80, v))) },
+          );
+        }
+        fields.push({ kind: 'length', label: 'Height', value: Math.round(tracks.eyeHeight(at) * 100) / 100, min: 6, max: 1200, set: (v) => setKey('eyeHeight', v) });
+        if (!last(sel)) {
+          fields.push({
+            kind: 'number',
+            label: 'Speed After',
+            value: Math.round((tracks.speed(at) / per) * 100) / 100,
+            min: 0.1,
+            max: 60,
+            step: 0.1,
+            unit: metric ? 'm/s' : 'ft/s',
+            set: (v) => setKey('speed', Math.max(1, v * per)),
+          });
+        }
+        fields.push({ kind: 'checkbox', label: 'Pause Key Frame', value: !!key.pause, set: (v) => setKey('pause', v ? key.pause || 2 : undefined) });
+        if (key.pause) fields.push({ kind: 'number', label: 'Pause Duration', value: key.pause, min: 0.1, max: 600, step: 0.5, unit: 's', set: (v) => setKey('pause', Math.max(0.1, v)) });
+        if (isKeyFrame(key)) {
+          // Start and end frames go back to the path's own settings; others stop being key frames.
+          fields.push({ kind: 'button', label: sel === 0 || last(sel) ? 'Use Path Settings' : 'Clear Key Frame', run: () => clear(sel) });
+        }
+        app.ui.renderFields(form, fields);
+        form.append(
+          el(
+            'div',
+            'cam-keys-note',
+            p.focus
+              ? 'Every frame faces the orbit’s focal point.'
+              : 'Camera Angle is measured counterclockwise from the direction of the path. Height, angles and speed change from one key frame to the next.',
+          ),
+        );
+        wrap.append(list, form);
+        box.append(wrap);
+        if (focusList) list.focus();
+      };
+      draw();
+    },
+  };
+}
+
 registerProps({
   id: 'walkpath',
   type: 'walkpath',
@@ -445,12 +590,23 @@ registerProps({
           { kind: 'length', label: 'Eye height', value: p.eyeHeight, min: 6, max: 600, set: (v) => editPath(app, p.id, (pp) => (pp.eyeHeight = v)) },
           speedField(app, p),
           { kind: 'angle', label: 'Tilt', value: p.pitch ?? 0, set: (v) => editPath(app, p.id, (pp) => (pp.pitch = Math.max(-60, Math.min(60, v)) || undefined)) },
+          {
+            kind: 'number',
+            label: 'Field of View',
+            value: Math.round((p.fov ?? cameraDefaults(app.store.data).fov) * 10) / 10,
+            min: 10,
+            max: 120,
+            step: 1,
+            unit: '°',
+            set: (v) => editPath(app, p.id, (pp) => (pp.fov = Math.max(10, Math.min(120, v)))),
+          },
           { kind: 'checkbox', label: 'Closed loop', value: !!p.closed, set: (v) => editPath(app, p.id, (pp) => (pp.closed = v || undefined)) },
           { kind: 'info', label: 'Length', value: formatLength(sampled.length) },
-          { kind: 'info', label: 'Duration', value: formatDuration(sampled.length / Math.max(p.speed, 1)) },
+          { kind: 'info', label: 'Duration', value: formatDuration(pathDuration(p)) },
           { kind: 'info', label: 'Points', value: String(p.points.length) },
         ],
       },
+      { title: 'Key Frames', panel: 'General', order: 0.5, fields: [keyFramesField(app, p)] },
       {
         title: 'Walkthrough',
         order: 1,

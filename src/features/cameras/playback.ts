@@ -26,18 +26,125 @@ import {
   type Recorder,
 } from './record';
 import type { CameraViews } from './views';
+import { distanceAtTime, pathTracks, type PathTracks } from './keys';
 
-interface PathRun {
+export interface PathRun {
   path: WalkPath;
   sampled: SampledPath;
   /** Standing height (feet) at each sample. */
   feet: number[];
-  s: number;
+  /** Height, tilt, angle and speed along the path (its key frames). */
+  tracks: PathTracks;
+  /** Seconds since the start. */
+  time: number;
+  /** Heading the camera turns toward along the path (before a key frame's camera angle). */
   yaw: number;
-  pitch: number;
 }
 
 const LOOK_AHEAD = 54;
+
+/** Field of view of a walkthrough path's camera (the Full Camera default unless the path sets one). */
+export function pathFov(app: App, path: WalkPath): number {
+  const fov = typeof path.fov === 'number' && Number.isFinite(path.fov) ? path.fov : cameraDefaults(app.store.data).fov;
+  return Math.max(10, Math.min(120, fov));
+}
+
+/** Standing heights along a path: like walking, it climbs stairs and steps down but never jumps up a floor. */
+export function feetAlong(app: App, path: WalkPath, pts: Vec2[]): number[] {
+  const v = app.view3d;
+  v.ensureBuilt();
+  const level = app.store.level(path.levelId);
+  let feet = level?.elevation ?? 0;
+  // An orbital path circles the model at one height.
+  if (path.focus) return pts.map(() => feet);
+  const grade = gradeOf(app.store.data.settings);
+  const out: number[] = [];
+  for (const p of pts) {
+    let best = -Infinity;
+    const limit = feet + STEP_HEIGHT;
+    for (const s of v.surfaces) {
+      try {
+        if (!s.contains(p)) continue;
+        const h = s.heightAt(p);
+        if (Number.isFinite(h) && h <= limit + 1e-6 && h > best) best = h;
+      } catch {
+        // ignore a failing surface
+      }
+    }
+    if (best === -Infinity) best = grade <= limit ? grade : feet;
+    feet = best;
+    out.push(feet);
+  }
+  return out;
+}
+
+/** Everything needed to move a camera along a path (null when the path is too short). */
+export function makeRun(app: App, path: WalkPath): PathRun | null {
+  const sampled = samplePath(path.points, { closed: !!path.closed, step: 3 });
+  if (sampled.length < 1) return null;
+  const copy = JSON.parse(JSON.stringify(path)) as WalkPath;
+  const start = pointAtDistance(sampled, 0);
+  const ahead = pointAtDistance(sampled, LOOK_AHEAD);
+  const yaw = Math.atan2(ahead.p.y - start.p.y, ahead.p.x - start.p.x);
+  return { path: copy, sampled, feet: feetAlong(app, copy, sampled.pts), tracks: pathTracks(copy, sampled), time: 0, yaw };
+}
+
+/**
+ * The camera at distance s along a run's path: turning smoothly toward
+ * where the path goes (frame-rate independent; dt is the time since the
+ * last pose), turned by the key frames' Camera Angle and Tilt, or facing an
+ * orbital path's focal point. Updates the run's heading.
+ */
+export function poseAt(run: PathRun, s: number, dt = 1 / 60): { position: THREE.Vector3; look: THREE.Vector3 } {
+  const here = pointAtDistance(run.sampled, s);
+  const i = Math.min(run.feet.length - 1, Math.max(0, here.index));
+  const along = run.sampled.closed ? ((s % run.sampled.length) + run.sampled.length) % run.sampled.length : s;
+  const y = run.feet[i] + run.tracks.eyeHeight(along);
+  const position = new THREE.Vector3(here.p.x, y, here.p.y);
+  const focus = run.path.focus;
+  if (focus) return { position, look: new THREE.Vector3(focus.x, run.feet[i] + (run.path.focusHeight ?? run.path.eyeHeight), focus.y) };
+  let ax: number;
+  let ay: number;
+  if (run.sampled.closed || s + LOOK_AHEAD <= run.sampled.length) {
+    const ahead = pointAtDistance(run.sampled, s + LOOK_AHEAD).p;
+    ax = ahead.x - here.p.x;
+    ay = ahead.y - here.p.y;
+  } else {
+    ax = here.tangent.x;
+    ay = here.tangent.y;
+  }
+  if (Math.hypot(ax, ay) > 1e-6) {
+    const want = Math.atan2(ay, ax);
+    let diff = want - run.yaw;
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+    run.yaw += diff * (1 - Math.exp(-dt * 7));
+  }
+  // A key frame's Camera Angle turns the view from the path's direction (counterclockwise in plan,
+  // which is negative here as plan y runs down); its Tilt Angle raises or lowers it.
+  const yaw = run.yaw - (run.tracks.angle(along) * Math.PI) / 180;
+  const pitch = (Math.max(-80, Math.min(80, run.tracks.pitch(along))) * Math.PI) / 180;
+  return { position, look: new THREE.Vector3(here.p.x + Math.cos(yaw) * 100, y + Math.tan(pitch) * 100, here.p.y + Math.sin(yaw) * 100) };
+}
+
+/** Step a run's heading forward from the start to time t (as playback would), so a pose there matches playback. */
+export function runTo(run: PathRun, t: number, fps = 30): void {
+  const lap = run.tracks.duration;
+  const dt = 1 / fps;
+  for (let time = 0; time < t - 1e-9; time += dt) {
+    const at = run.sampled.closed && lap > 0 ? time % lap : time;
+    poseAt(run, distanceAtTime(run.tracks, at), time === 0 ? 1 : dt);
+  }
+  run.time = t;
+}
+
+/** The camera at time t of a path, as playback shows it. */
+export function pathPoseAt(app: App, path: WalkPath, t: number): { position: THREE.Vector3; look: THREE.Vector3; fov: number } | null {
+  const run = makeRun(app, path);
+  if (!run) return null;
+  const time = Math.max(0, Math.min(t, run.tracks.duration));
+  runTo(run, time);
+  return { ...poseAt(run, distanceAtTime(run.tracks, time), time > 0 ? 1 / 30 : 1), fov: pathFov(app, path) };
+}
 
 export class Player {
   private run: PathRun | null = null;
@@ -76,58 +183,30 @@ export class Player {
     return this.run?.path.id ?? null;
   }
 
-  /** Standing heights along a path: like walking, it climbs stairs and steps down but never jumps up a floor. */
-  private feetAlong(path: WalkPath, pts: Vec2[]): number[] {
-    const v = this.app.view3d;
-    v.ensureBuilt();
-    const level = this.app.store.level(path.levelId);
-    let feet = level?.elevation ?? 0;
-    // An orbital path circles the model at one height.
-    if (path.focus) return pts.map(() => feet);
-    const grade = gradeOf(this.app.store.data.settings);
-    const out: number[] = [];
-    for (const p of pts) {
-      let best = -Infinity;
-      const limit = feet + STEP_HEIGHT;
-      for (const s of v.surfaces) {
-        try {
-          if (!s.contains(p)) continue;
-          const h = s.heightAt(p);
-          if (Number.isFinite(h) && h <= limit + 1e-6 && h > best) best = h;
-        } catch {
-          // ignore a failing surface
-        }
-      }
-      if (best === -Infinity) best = grade <= limit ? grade : feet;
-      feet = best;
-      out.push(feet);
-    }
-    return out;
-  }
-
   /**
    * Play a walkthrough path in its own view. With `record`, it is recorded:
    * rendered frame by frame to an MP4 where WebCodecs can encode it, else
    * recorded live as it plays.
    */
-  playPath(pathId: string, opts: { record?: RecordOptions | null } = {}): void {
+  playPath(pathId: string, opts: { record?: RecordOptions | null; from?: number } = {}): void {
     const path = findPath(this.app.store.data, pathId);
     if (!path) return;
     this.stop();
-    const sampled = samplePath(path.points, { closed: !!path.closed, step: 3 });
-    if (sampled.length < 1) {
+    const run = makeRun(this.app, path);
+    if (!run) {
       this.app.ui.toast('This path is too short to play.', 'error');
       return;
     }
-    const feet = this.feetAlong(path, sampled.pts);
-    const start = pointAtDistance(sampled, 0);
-    const ahead = pointAtDistance(sampled, LOOK_AHEAD);
-    const yaw = Math.atan2(ahead.p.y - start.p.y, ahead.p.x - start.p.x);
     this.views.beginScripted('playback', path.name, { showCeilings: !path.focus, indoorFill: path.focus ? 0 : 0.9 }, path.id);
-    const run: PathRun = { path: JSON.parse(JSON.stringify(path)) as WalkPath, sampled, feet, s: 0, yaw, pitch: ((path.pitch ?? 0) * Math.PI) / 180 };
+    const pc = this.app.view3d.perspCamera;
+    pc.fov = pathFov(this.app, path);
+    pc.updateProjectionMatrix();
+    // Play Walkthrough Preview from Current Frame: start part way along (heading as it would be there).
+    const from = !opts.record && opts.from && opts.from > 0 && opts.from < run.tracks.duration ? opts.from : 0;
+    if (from) runTo(run, from);
     this.run = run;
-    this.duration = sampled.length / Math.max(path.speed, 1);
-    this.elapsed = 0;
+    this.duration = run.tracks.duration;
+    this.elapsed = from;
     this.recording = false;
     const rec = opts.record;
     if (rec && rec.format === 'mp4' && canEncodeOffline()) {
@@ -146,7 +225,7 @@ export class Player {
     }
     this.showHud(path.name, this.recording ? 'Recording' : 'Playing');
     this.emit();
-    this.place(0);
+    this.place(distanceAtTime(run.tracks, from), from ? 1 / 30 : 1);
   }
 
   /** Render every frame of a path at a fixed time step and save the MP4. */
@@ -157,9 +236,7 @@ export class Player {
     const [w, h] = videoSize(rec.size, canvas.width, canvas.height);
     const fps = Math.max(1, rec.fps);
     const dt = 1 / fps;
-    const speed = Math.max(run.path.speed, 1);
-    const length = run.sampled.length;
-    const frames = Math.max(2, Math.round((length / speed) * fps) + (run.sampled.closed ? 0 : 1));
+    const frames = Math.max(2, Math.round(run.tracks.duration * fps) + (run.sampled.closed ? 0 : 1));
     const restore = lockRenderSize(app, w, h);
     // The video shows the model only: no axes indicator or selection outline.
     const hideChrome = videoChrome(app);
@@ -175,7 +252,7 @@ export class Player {
         frames,
         render: (i) => {
           if (this.run !== run) return;
-          this.place(Math.min(i * dt * speed, run.sampled.closed ? length * 2 : length), i === 0 ? 1 : dt);
+          this.place(distanceAtTime(run.tracks, i * dt), i === 0 ? 1 : dt);
           v.renderNow();
         },
         onProgress: (done) => {
@@ -231,41 +308,14 @@ export class Player {
     }
   }
 
-  /** Put the camera at distance `s` along the path (turning toward where it goes, or facing its focal point). */
+  /** Put the camera at distance s along the path (turning toward where it goes, or facing its focal point). */
   private place(s: number, dt = 1 / 60): void {
     const run = this.run;
     if (!run) return;
     const v = this.app.view3d;
-    const pc = v.perspCamera;
-    const here = pointAtDistance(run.sampled, s);
-    const i = Math.min(run.feet.length - 1, Math.max(0, here.index));
-    const y = run.feet[i] + run.path.eyeHeight;
-    pc.position.set(here.p.x, y, here.p.y);
-    let look: THREE.Vector3;
-    const focus = run.path.focus;
-    if (focus) {
-      look = new THREE.Vector3(focus.x, run.feet[i] + (run.path.focusHeight ?? run.path.eyeHeight), focus.y);
-    } else {
-      let ax: number;
-      let ay: number;
-      if (run.sampled.closed || s + LOOK_AHEAD <= run.sampled.length) {
-        const ahead = pointAtDistance(run.sampled, s + LOOK_AHEAD).p;
-        ax = ahead.x - here.p.x;
-        ay = ahead.y - here.p.y;
-      } else {
-        ax = here.tangent.x;
-        ay = here.tangent.y;
-      }
-      if (Math.hypot(ax, ay) > 1e-6) {
-        const want = Math.atan2(ay, ax);
-        let diff = want - run.yaw;
-        diff = Math.atan2(Math.sin(diff), Math.cos(diff));
-        // Turn smoothly toward where the path goes (frame-rate independent).
-        run.yaw += diff * (1 - Math.exp(-dt * 7));
-      }
-      look = new THREE.Vector3(here.p.x + Math.cos(run.yaw) * 100, y + Math.tan(run.pitch) * 100, here.p.y + Math.sin(run.yaw) * 100);
-    }
-    pc.lookAt(look);
+    const { position, look } = poseAt(run, s, dt);
+    v.perspCamera.position.copy(position);
+    v.perspCamera.lookAt(look);
     v.orbit.target.copy(look);
   }
 
@@ -277,18 +327,20 @@ export class Player {
       return;
     }
     this.elapsed += dt;
-    run.s += Math.max(run.path.speed, 1) * dt;
-    if (!run.sampled.closed && run.s >= run.sampled.length) {
+    run.time += dt;
+    const lap = run.tracks.duration;
+    if (!run.sampled.closed && run.time >= lap) {
       this.place(run.sampled.length);
       this.finish(true);
       return;
     }
-    if (run.sampled.closed && this.recording && run.s >= run.sampled.length) {
+    if (run.sampled.closed && this.recording && run.time >= lap) {
       // A recorded loop ends after one lap.
       this.finish(true);
       return;
     }
-    this.place(run.s, dt);
+    const t = run.sampled.closed && lap > 0 ? run.time % lap : run.time;
+    this.place(distanceAtTime(run.tracks, t), dt);
     if (this.hudText) this.hudText.textContent = `${formatDuration(this.elapsed)} / ${formatDuration(this.duration)}`;
   }
 

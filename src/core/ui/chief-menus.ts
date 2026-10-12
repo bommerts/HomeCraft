@@ -803,8 +803,11 @@ const THREE_D: MenuSpec[] = [
     I('P&ause Recording', 'cameras.recordPause'),
     I('S&top Recording', 'cameras.recordStop'),
     I('&Play Walkthrough', 'cameras.playPath'),
+    I('Record Walkthrough Along Pat&h…', 'cameras.recordPath'),
     I('Stop P&layback', 'cameras.stopPlayback'),
     I('Save &Frame', 'cameras.saveFrame'),
+    S,
+    I('Walkthrough Pre&view', 'window.side.walkthrough-preview'),
   ]),
   I('V&irtual Reality', 'cameras.vr'),
   S,
@@ -818,7 +821,7 @@ const VIEW: MenuSpec[] = [
   I('&Project Browser', ['window.side.project-browser', 'view.projectBrowser', 'cameras.panel']),
   I('&Tool Palette', 'view.toolPalette'),
   I('Active Layer &Display Options', ['window.side.layers', 'view.layerDisplay', 'panel:layers']),
-  X('Walkthrough Preview'),
+  I('Walkthrough Pre&view', 'window.side.walkthrough-preview'),
   I('Action &History', 'view.actionHistory'),
   I('Object Propert&ies', ['window.side.properties', 'view.objectProperties', 'panel:properties']),
   { kind: 'dynamic', source: 'side-windows' },
@@ -1108,7 +1111,7 @@ export const WINDOW_LIST_FALLBACK: readonly { label: string; ref: string }[] = [
 ];
 
 /** Side panels the View menu already covers (by id). Others are listed after Object Properties. */
-export const KNOWN_SIDE_PANELS: readonly string[] = ['library', 'cameras', 'properties', 'layers', 'openings-library', 'estimate', 'materials', 'library-browser', 'project-browser', 'tool-palette'];
+export const KNOWN_SIDE_PANELS: readonly string[] = ['library', 'cameras', 'properties', 'layers', 'openings-library', 'estimate', 'materials', 'library-browser', 'project-browser', 'tool-palette', 'walkthrough-preview'];
 
 /**
  * Commands that menus show through a dynamic list rather than by id: the view
