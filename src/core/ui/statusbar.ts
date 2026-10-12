@@ -88,6 +88,8 @@ export class StatusBar {
     app.prefs.onChange(() => this.schedule());
     app.editor.onToolChange(() => this.schedule());
     app.views?.onChange(() => this.schedule());
+    // Floor Level follows Up/Down One Floor, the Floor control and walking between floors [M p.25].
+    (app as App & { onLevelChange?(fn: () => void): void }).onLevelChange?.(() => this.schedule());
     onLayoutState(() => this.schedule());
     const ro = new ResizeObserver(() => this.schedule());
     ro.observe(app.editor.canvas);
