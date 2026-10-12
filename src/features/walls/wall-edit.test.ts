@@ -601,19 +601,26 @@ describe('pressing near a wall corner', () => {
     }
   });
 
-  it("doesn't carry a locked or hidden wall that shares the dragged corner", async () => {
+  it('carries a locked or hidden wall that shares the dragged corner, so the corner stays joined (Chief: locking does not prevent modification)', async () => {
     await import('../../core/ui/layers-window');
     for (const how of ['locked', 'hidden'] as const) {
-      const t = await editor();
-      // A railing (on the Railings layer) cornered with walls (on the Walls layer).
-      run(t, BOX, { kinds: ['railing'] });
-      if (how === 'locked') t.app.store.mutateWithoutHistory((d) => (d.layerLocks = { walls: true }));
-      else hideLayer(t, 'walls');
-      t.editor.invalidate();
-      select(t, wallBetween(t, P(0, 0), P(360, 0))!);
-      t.drag(P(360, 0), P(384, 0));
-      expect(wallBetween(t, P(360, 0), P(360, 240))).toBeDefined();
-      expect(wallBetween(t, P(0, 0), P(384, 0))).toBeDefined();
+      for (const to of [P(384, 0), P(372, -60)]) {
+        const t = await editor();
+        // A railing (on the Railings layer) cornered with walls (on the Walls layer).
+        run(t, BOX, { kinds: ['railing'] });
+        expect(t.app.store.rooms(t.app.levelId)).toHaveLength(1);
+        if (how === 'locked') t.app.store.mutateWithoutHistory((d) => (d.layerLocks = { walls: true }));
+        else hideLayer(t, 'walls');
+        t.editor.invalidate();
+        const rail = wallBetween(t, P(0, 0), P(360, 0))!;
+        select(t, rail);
+        t.drag(P(360, 0), to);
+        const r = t.app.store.wall(rail.id)!;
+        const corner = samePoint(r.a, P(0, 0)) ? r.b : r.a;
+        expect(samePoint(corner, P(360, 0))).toBe(false);
+        expect(wallBetween(t, corner, P(360, 240))).toBeDefined();
+        expect(t.app.store.rooms(t.app.levelId)).toHaveLength(1);
+      }
     }
   });
 });

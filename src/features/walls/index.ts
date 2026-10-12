@@ -138,9 +138,9 @@ function setEnds(d: PlanData, ends: WallEnd[], to: Vec2): void {
 type WallSnapOptions = SnapOptions & { preferAngle?: boolean; joinDistance?: number };
 
 /**
- * The walls a click can select on the current floor. Chief edits only
- * objects that are unlocked and displayed, so walls on locked or hidden
- * layers are never dragged along. Null when the editor has no display list.
+ * The walls a click can select on the current floor: walls on locked or
+ * hidden layers cannot be picked (Chief), so a press never drags their
+ * corners. Null when the editor has no display list.
  */
 function selectableWalls(app: App): Set<string> | null {
   let prims: Prim[] | undefined;
@@ -162,15 +162,16 @@ function selectableWalls(app: App): Set<string> | null {
  * walls stay where they are. The wall `ownerId` (whose end handle is
  * dragged), or a lone wall end, turns about its far end at Allowed Angles
  * (Chief's Extend/Change Angle; Shift 45°/90°, Ctrl unrestricted). Walls on
- * locked or hidden layers stay put, a connected end dragged less than the
- * wall's thickness snaps back to its corner (Chief: Editing Walls > Wall
- * Length), and no wall is ever dragged onto its own far end.
+ * locked or hidden layers move with the corner too ("Locking a layer does
+ * not prevent objects on that layer from being modified", Chief: Layer
+ * Attributes), a connected end dragged less than the wall's thickness snaps
+ * back to its corner (Chief: Editing Walls > Wall Length), and no wall is
+ * ever dragged onto its own far end.
  */
 export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const levelId = app.levelId;
   let current = { ...from };
-  const editable = selectableWalls(app);
-  const ends = endsAt(app, levelId, from).filter((e) => e.id === ownerId || !editable || editable.has(e.id));
+  const ends = endsAt(app, levelId, from);
   const owner = ends.find((e) => e.id === ownerId) ?? (ends.length === 1 ? ends[0] : undefined);
   const farOf = (e: WallEnd): Vec2 => {
     const w = app.store.wall(e.id)!;
