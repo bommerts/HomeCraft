@@ -9,7 +9,8 @@ import { catalog, estimators, materialDefs, schedules, type ModelKit } from '../
 import type { RoofPlane } from '../../core/shared';
 import '../../core/materials';
 import './index';
-import { counterTopBelow, replaceFixture } from './index';
+import { replaceFixture } from './index';
+import { supportAt } from './hosting';
 import { chimneyTop, highestRoofNear } from './chimney';
 import { buildModel, defOf, fixtureDefs, type FixtureDef } from './defs';
 import { kitchenBowls } from './sinks';
@@ -449,18 +450,20 @@ describe('editing', () => {
     expect(store.object('f')!.catalogId).toBe(french.id);
   });
 
-  it('finds the counter under a counter fixture', () => {
+  it('finds the countertop under a counter fixture (cabinets only, not any box)', () => {
     const d = emptyPlan();
     const sink = fixtureDefs.get('fx-sink-kitchen-single-33')!;
     d.objects.push(
-      { id: 'cab', levelId: 'L1', catalogId: 'shape-box', x: 100, y: 50, rotation: Math.PI / 2, width: 36, depth: 25, height: 36.75, elevation: 0 },
+      { id: 'cab', levelId: 'L1', catalogId: 'cab-base', x: 100, y: 50, rotation: Math.PI / 2, width: 36, depth: 24, height: 34.5, elevation: 0, props: { counterThickness: 2.25 } },
+      { id: 'box', levelId: 'L1', catalogId: 'shape-box', x: 300, y: 50, rotation: 0, width: 36, depth: 25, height: 36.75, elevation: 0 },
       { ...sample(sink), id: 's', x: 102, y: 48, elevation: 10 },
     );
     const store = new PlanStore();
     store.load(d);
-    expect(counterTopBelow({ store }, store.object('s')!)).toBeCloseTo(36.75);
-    store.commit((dd) => (dd.objects[1].x = 300));
-    expect(counterTopBelow({ store }, store.object('s')!)).toBeNull();
+    const s = supportAt(store.data, store.object('s')!, { x: 102, y: 48 });
+    expect(s?.host.id).toBe('cab');
+    expect(s?.top).toBeCloseTo(36.75);
+    expect(supportAt(store.data, store.object('s')!, { x: 300, y: 50 })).toBeNull();
   });
 
   it('lists fixtures in the schedule and the estimate', () => {

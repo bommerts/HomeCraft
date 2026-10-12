@@ -6,7 +6,7 @@ import type { App } from '../../../core/app';
 import type { PlacedObject } from '../../../core/model';
 import type { Field, LightSpec } from '../../../core/registry';
 import { defineItem, propOf, setProp, type Sym } from '../define';
-import { clamp, rng, shellProfile, type Model, type P2 } from '../mesh';
+import { clamp, FOLDS, rng, shellProfile, type Model, type P2 } from '../mesh';
 import { FILL, LINE, PLANT_FILL } from '../pen';
 
 const OUT = { fill: FILL, stroke: LINE.outline };
@@ -117,6 +117,7 @@ defineItem({
   depth: 16,
   height: 26,
   elevation: 30,
+  special: 'sits',
   slots: { shade: 'furn-lampshade', base: 'ceramic-white', metal: 'metal-brass', bulb: 'light-bulb' },
   defaultProps: { lumens: 800, kelvin: 2700 },
   keywords: ['lamp', 'table lamp', 'bedside lamp', 'desk lamp', 'light', 'lighting'],
@@ -538,7 +539,7 @@ defineItem({
   height: 92,
   mount: 'wall',
   slots: { fabric: 'fabric-linen', rod: 'metal-black' },
-  defaultProps: { state: 'open' },
+  defaultProps: { state: 'open', _attach: true },
   keywords: ['curtains', 'drapes', 'drapery', 'window treatment', 'panels', 'rod'],
   front: 'wall',
   build: (m) => {
@@ -552,7 +553,7 @@ defineItem({
     for (const [x0, x1] of L.panels) {
       const front = wave(x0, x1, L.zc, L.a, L.lambda, L.t / 2);
       const back = wave(x0, x1, L.zc, L.a, L.lambda, -L.t / 2).reverse();
-      m.prismXZ('fabric', [...front, ...back], 0.5, L.rodY - 0.3);
+      m.prismXZ('fabric', [...front, ...back], 0.5, L.rodY - 0.3, 0, FOLDS);
       // Rings on the rod
       for (let x = x0 + 0.5; x <= x1; x += L.lambda) m.torus('rod', 0.75, 0.1, x, L.rodY, L.zc, 10, 4, Math.PI * 2, { rz: Math.PI / 2 });
     }
@@ -583,6 +584,7 @@ defineItem({
   depth: 8,
   height: 14,
   elevation: 30,
+  special: 'sits',
   slots: { ceramic: 'ceramic-white' },
   keywords: ['vase', 'pottery', 'urn', 'decor', 'tabletop'],
   fit: true,
@@ -624,6 +626,7 @@ defineItem({
   depth: 12,
   height: 22,
   elevation: 30,
+  special: 'sits',
   slots: { ceramic: 'glass-clear', stems: 'foliage-green', flowers: 'foliage-flowering' },
   keywords: ['flowers', 'bouquet', 'vase', 'centerpiece', 'tabletop'],
   fit: true,
@@ -661,6 +664,7 @@ defineItem({
   depth: 12,
   height: 5,
   elevation: 30,
+  special: 'sits',
   slots: { bowl: 'wood-walnut', fruit: 'paint-red', fruit2: 'paint-green' },
   keywords: ['bowl', 'fruit', 'centerpiece', 'kitchen', 'tabletop'],
   fit: true,
@@ -697,6 +701,7 @@ defineItem({
   depth: 8,
   height: 5,
   elevation: 30,
+  special: 'sits',
   slots: { books: 'fabric-navy', books2: 'fabric-red', books3: 'fabric-linen', pages: 'furn-book-pages' },
   keywords: ['books', 'coffee table books', 'tabletop', 'decor'],
   fit: true,

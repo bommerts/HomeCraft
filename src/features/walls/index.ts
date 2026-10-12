@@ -56,6 +56,13 @@ export const wallHooks = {
   topProfile: [] as ((ctx: Build3DContext, wall: Wall) => WallProfilePoint[] | null)[],
   /** Default material id for a face (before any painted override), e.g. siding outside, drywall inside. */
   faceMaterial: [] as ((wall: Wall, side: 'left' | 'right' | 'end') => string | undefined)[],
+  /**
+   * Holes through a wall that are not doors or windows, e.g. a masonry
+   * fireplace built into it: spans along the wall (`offset` of the centre
+   * from end a, `width`) from `sill` to `sill + height` above the floor. The
+   * 3D wall is cut there; the hook's owner builds what fills the hole.
+   */
+  cuts: [] as ((plan: PlanData, wall: Wall) => Pick<Opening, 'id' | 'offset' | 'width' | 'sill' | 'height'>[])[],
 };
 
 // A raked wall (different top heights at its two ends, Wall Specification >
@@ -388,6 +395,19 @@ function profileAt(profile: WallProfilePoint[], s: number): number {
   return profile[profile.length - 1].y;
 }
 
+/** The extra cuts of a wall (wallHooks.cuts) as cut-only openings. */
+function wallCuts(plan: PlanData, w: Wall): Opening[] {
+  const out: Opening[] = [];
+  for (const h of wallHooks.cuts) {
+    try {
+      for (const c of h(plan, w)) out.push({ ...c, wallId: w.id, kind: 'opening' });
+    } catch (err) {
+      console.error('Wall cut hook failed', err);
+    }
+  }
+  return out;
+}
+
 registerBuilder3D({
   id: 'walls',
   order: 10,
@@ -460,7 +480,7 @@ registerBuilder3D({
         const { pieces, gaps } = wallPieces(
           w,
           outline,
-          store.data.openings.filter((o) => o.wallId === w.id),
+          [...store.data.openings.filter((o) => o.wallId === w.id), ...wallCuts(store.data, w)],
         );
         const seg = (s0: number, s1: number, ya: number, yb: number): void => {
           if (yb - ya < 0.01 || s1 - s0 < 0.01) return;

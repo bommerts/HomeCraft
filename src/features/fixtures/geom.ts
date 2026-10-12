@@ -18,8 +18,8 @@ export type V3 = [number, number, number];
 export type Ring = V3[];
 export type P2 = [number, number];
 
-/** Basin parts draw before everything else (see `mask`). */
-export type Pass = 'normal' | 'basin';
+/** Basin parts draw before everything else (see `mask`); glow parts are textured, additive cards (flames). */
+export type Pass = 'normal' | 'basin' | 'glow';
 
 export const DEG = Math.PI / 180;
 
@@ -44,6 +44,23 @@ interface Bucket {
 // sink opening writes depth only (renderOrder -1), so the countertop drawn
 // afterwards fails the depth test inside the opening and the basin stays
 // visible, exactly as if the countertop had a cut-out.
+
+/** The additive, unlit-looking version of a material for glow cards (its texture also drives the glow). */
+const glowCache = new WeakMap<THREE.Material, THREE.Material>();
+function glowMaterial(base: THREE.Material): THREE.Material {
+  let m = glowCache.get(base);
+  if (!m) {
+    const g = base.clone() as THREE.MeshStandardMaterial;
+    g.transparent = true;
+    g.depthWrite = false;
+    g.blending = THREE.AdditiveBlending;
+    g.side = THREE.DoubleSide;
+    if (g.map) g.emissiveMap = g.map;
+    g.name = `${base.name || 'glow'}-glow`;
+    glowCache.set(base, (m = g));
+  }
+  return m;
+}
 
 let maskMaterial: THREE.MeshBasicMaterial | null = null;
 let noShadowDepth: THREE.MeshDepthMaterial | null = null;
@@ -183,8 +200,8 @@ function placed(geo: THREE.BufferGeometry, at: V3, r?: V3): THREE.BufferGeometry
   return geo;
 }
 
-/** Keep only position + normal, non-indexed, so geometries can be concatenated. */
-function normalize(geo: THREE.BufferGeometry): THREE.BufferGeometry {
+/** Keep only position + normal (and uv for textured cards), non-indexed, so geometries can be concatenated. */
+function normalize(geo: THREE.BufferGeometry, keepUv = false): THREE.BufferGeometry {
   let g = geo;
   if (g.index) {
     const flat = g.toNonIndexed();
@@ -192,7 +209,7 @@ function normalize(geo: THREE.BufferGeometry): THREE.BufferGeometry {
     g = flat;
   }
   if (!g.getAttribute('normal')) g.computeVertexNormals();
-  for (const name of Object.keys(g.attributes)) if (name !== 'position' && name !== 'normal') g.deleteAttribute(name);
+  for (const name of Object.keys(g.attributes)) if (name !== 'position' && name !== 'normal' && !(keepUv && name === 'uv')) g.deleteAttribute(name);
   g.clearGroups();
   return g;
 }
@@ -202,18 +219,22 @@ function concat(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
   for (const g of geos) count += g.getAttribute('position').count;
   const pos = new Float32Array(count * 3);
   const nrm = new Float32Array(count * 3);
+  const withUv = geos.length > 0 && geos.every((g) => !!g.getAttribute('uv'));
+  const uv = withUv ? new Float32Array(count * 2) : null;
   let off = 0;
   for (const g of geos) {
     const p = g.getAttribute('position') as THREE.BufferAttribute;
     const n = g.getAttribute('normal') as THREE.BufferAttribute;
     pos.set(p.array as Float32Array, off * 3);
     nrm.set(n.array as Float32Array, off * 3);
+    if (uv) uv.set((g.getAttribute('uv') as THREE.BufferAttribute).array as Float32Array, off * 2);
     off += p.count;
     g.dispose();
   }
   const out = new THREE.BufferGeometry();
   out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   out.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  if (uv) out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   out.computeBoundingBox();
   out.computeBoundingSphere();
   return out;
@@ -390,7 +411,7 @@ export class Parts {
     const key = `${slot}|${pass}`;
     let b = this.buckets.get(key);
     if (!b) this.buckets.set(key, (b = { slot, pass, geos: [] }));
-    b.geos.push(normalize(geo));
+    b.geos.push(normalize(geo, pass === 'glow'));
   }
 
   /** Box with its bottom center at (x, y, z). */
@@ -535,6 +556,20 @@ export class Parts {
    * Mark a countertop opening (a convex ring at the countertop surface): the
    * basin parts (pass 'basin') stay visible through a solid countertop there.
    */
+  /**
+   * A glowing card w x h standing on (x, y, z), turned by ry about the
+   * vertical: its texture (UV 0..1 across the card) is drawn additively and
+   * it casts no shadow (flames).
+   */
+  card(x: number, y: number, z: number, w: number, h: number, ry: number, slot: string): void {
+    if (w <= 0 || h <= 0) return;
+    const g = new THREE.PlaneGeometry(w, h);
+    g.translate(0, h / 2, 0);
+    g.rotateY(ry);
+    g.translate(x, y, z);
+    this.add(g, slot, 'glow');
+  }
+
   mask(ring: Ring, slot: string): void {
     const g = capGeometry(ring, 'up');
     if (this.frame) g.applyMatrix4(this.frame);
@@ -588,9 +623,9 @@ export function instantiate(data: ModelData, kit: Pick<ModelKit, 'mat'>, surface
   for (const p of data.parts) {
     const src = p.geometry;
     const geo = new THREE.BufferGeometry();
-    for (const name of ['position', 'normal']) {
-      const a = src.getAttribute(name) as THREE.BufferAttribute;
-      geo.setAttribute(name, new THREE.BufferAttribute((a.array as Float32Array).slice(), a.itemSize));
+    for (const name of ['position', 'normal', 'uv']) {
+      const a = src.getAttribute(name) as THREE.BufferAttribute | undefined;
+      if (a) geo.setAttribute(name, new THREE.BufferAttribute((a.array as Float32Array).slice(), a.itemSize));
     }
     if (src.boundingBox) geo.boundingBox = src.boundingBox.clone();
     if (src.boundingSphere) geo.boundingSphere = src.boundingSphere.clone();
@@ -605,6 +640,14 @@ export function instantiate(data: ModelData, kit: Pick<ModelKit, 'mat'>, surface
     } else {
       mesh = new THREE.Mesh(geo, kit.mat(p.slot));
       if (p.pass === 'basin') mesh.renderOrder = -2;
+      if (p.pass === 'glow') {
+        mesh.material = glowMaterial(mesh.material as THREE.Material);
+        mesh.renderOrder = 2;
+        mesh.userData.keepUVs = true;
+        const mats = maskMaterials();
+        mesh.customDepthMaterial = mats.depth;
+        mesh.customDistanceMaterial = mats.distance;
+      }
     }
     mesh.userData.surface = surfaceOf(p.slot);
     mesh.userData.slot = p.slot;

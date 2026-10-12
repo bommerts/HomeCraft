@@ -8,6 +8,7 @@ import { frame } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
 import type { PlacedObject, PlanStore } from '../../core/model';
 import type { Build3DContext } from '../../core/registry';
+import { gradeOf } from '../../core/shared';
 import { chimneyTop } from './chimney';
 import { defOf } from './defs';
 import { flues } from './fireplaces';
@@ -30,6 +31,8 @@ export interface Stack {
   roof: number | null;
   /** The pipe stops at the ceiling (no chimney above it). */
   toCeilingOnly: boolean;
+  /** An exterior chimney (outside the fireplace, from the ground up): shown on the fireplace's own floor too. */
+  exterior?: boolean;
 }
 
 let cacheRev = -1;
@@ -60,7 +63,8 @@ function computeStack(store: PlanStore, o: PlacedObject): Stack | null {
   if (!level) return null;
   const L = frame({ x: o.x, y: o.y }, o.rotation, !!o.mirrored);
   const elev = level.elevation;
-  const base = elev + o.elevation + flue.baseY;
+  const exterior = flue.kind === 'masonry' && !!flue.fromGround;
+  const base = exterior ? Math.min(gradeOf(store.data.settings), elev + o.elevation) : elev + o.elevation + flue.baseY;
   const ceiling = elev + level.height;
   let poly: Vec2[];
   let center: Vec2;
@@ -89,7 +93,7 @@ function computeStack(store: PlanStore, o: PlacedObject): Stack | null {
   }
   if (!Number.isFinite(wallTop)) wallTop = ceiling;
   const res = chimneyTop({ footprint: poly, planes: store.data.roofPlanes ?? [], wallTop, base });
-  return { objectId: o.id, levelId: o.levelId, kind: flue.kind, poly, center, r, base, top: res.top, ceiling, roof: res.roof, toCeilingOnly: false };
+  return { objectId: o.id, levelId: o.levelId, kind: flue.kind, poly, center, r, base, top: res.top, ceiling, roof: res.roof, toCeilingOnly: false, exterior };
 }
 
 /** Every stack in the plan. */
@@ -113,7 +117,7 @@ export function passesFloor(store: PlanStore, s: Stack, levelId: string): boolea
 
 /** Does a stack show on a level's plan (passes through that storey, above the fireplace's own level)? */
 export function showsOn(store: PlanStore, s: Stack, levelId: string): boolean {
-  if (levelId === s.levelId) return false;
+  if (levelId === s.levelId) return !!s.exterior;
   const lv = store.level(levelId);
   if (!lv) return false;
   const top = s.toCeilingOnly ? s.ceiling : s.top;

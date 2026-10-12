@@ -6,7 +6,7 @@ import type { App } from '../../core/app';
 import type { PlacedObject } from '../../core/model';
 import { materialDefs, registerCatalogItem, registerMaterial, type CatalogItem, type Field, type MaterialDef, type ModelKit } from '../../core/registry';
 import type * as THREE from 'three';
-import { instantiate, partsFor, type ModelData, type Parts } from './geom';
+import { instantiate, partsFor, type ModelData, type P2, type Parts } from './geom';
 import { makePen, type Pen } from './symbols';
 
 export const FIXTURES_LAYER = 'fixtures';
@@ -50,6 +50,12 @@ export interface FixtureDef extends Omit<CatalogItem, 'symbol' | 'model' | 'prop
   build(m: Parts, o: PlacedObject): void;
   /** Item-specific property fields. */
   fields?(app: App, o: PlacedObject, edit: PropEditor): Field[];
+  /**
+   * Counter fixtures: the hole they need in the countertop, in local (x, z)
+   * inches. Once the fixture is inserted into a cabinet the countertop is
+   * cut (features/cabinets/runs.ts) and the depth mask is no longer built.
+   */
+  cutout?(o: PlacedObject): P2[];
 }
 
 /** Commits a change to one object's props (one undo step). */
@@ -79,13 +85,31 @@ export function setFieldsHook(fn: (def: FixtureDef, app: App, o: PlacedObject) =
 const modelCache = new Map<string, ModelData>();
 const MODEL_CACHE_SIZE = 240;
 
-function modelKey(def: FixtureDef, o: PlacedObject): string {
-  return `${def.id}|${o.width}|${o.depth}|${o.height}|${JSON.stringify(o.props ?? {})}`;
+// Is the countertop under an inserted fixture really cut for it (index.ts asks the cabinets' runs)?
+let cutCheck: ((o: PlacedObject) => boolean) | null = null;
+export function setCutCheck(fn: ((o: PlacedObject) => boolean) | null): void {
+  cutCheck = fn;
+}
+
+/** Inserted into a cabinet whose countertop is cut for it: the depth mask is not needed. */
+function cutIn(def: FixtureDef, o: PlacedObject): boolean {
+  if (!def.cutout || !o.host?.id || !cutCheck) return false;
+  try {
+    return cutCheck(o);
+  } catch (err) {
+    console.error('Countertop cut check failed', err);
+    return false;
+  }
+}
+
+function modelKey(def: FixtureDef, o: PlacedObject, cut: boolean): string {
+  return `${def.id}|${o.width}|${o.depth}|${o.height}|${cut ? 'cut' : ''}|${JSON.stringify(o.props ?? {})}`;
 }
 
 /** Build the 3D model of a fixture with a ModelKit (used by the catalog builder and the tests). */
 export function buildModel(def: FixtureDef, o: PlacedObject, kit: Pick<ModelKit, 'mat'>): THREE.Group {
-  const key = modelKey(def, o);
+  const cut = cutIn(def, o);
+  const key = modelKey(def, o, cut);
   let data = modelCache.get(key);
   if (data) {
     // Refresh its place in the LRU order.
@@ -94,6 +118,10 @@ export function buildModel(def: FixtureDef, o: PlacedObject, kit: Pick<ModelKit,
     const parts = partsFor(o.id, kit);
     def.build(parts, o);
     data = parts.data();
+    if (cut) {
+      for (const p of data.parts) if (p.pass === 'mask') p.geometry.dispose();
+      data = { ...data, parts: data.parts.filter((p) => p.pass !== 'mask') };
+    }
   }
   modelCache.set(key, data);
   if (modelCache.size > MODEL_CACHE_SIZE) {
@@ -122,7 +150,15 @@ export function defineFixture(def: FixtureDef): FixtureDef {
     defaultProps: def.defaultProps,
     keywords: def.keywords,
     lights: def.lights,
-    symbol: (d, o, local) => def.draw(makePen(d, o, local), o),
+    // Counter fixtures are inserted into the cabinet they are dropped on (Chief's Inserts into Countertop).
+    special: def.fx.counter ? 'counter' : def.special,
+    surface: def.surface,
+    symbol: (d, o, local) => {
+      // Chief: a click on a fixture inserted into a cabinet selects the cabinet;
+      // Select Next Object (Tab) then selects the fixture.
+      if (def.fx.counter && o.host?.id) d.with({ pick: 1 }, () => def.draw(makePen(d, o, local), o));
+      else def.draw(makePen(d, o, local), o);
+    },
     model: (o, kit) => buildModel(def, o, kit),
     props: (app, o) => (fieldsHook ? fieldsHook(def, app, o) : []),
   };
@@ -192,9 +228,10 @@ const FALLBACKS: MaterialDef[] = [
 ];
 
 const OWN: MaterialDef[] = [
-  { id: 'fx-flame', name: 'Fire (Flame)', category: 'Fireplaces', color: '#ff8a2a', roughness: 1, emissive: '#ff5a0a', emissiveIntensity: 1.6, opacity: 0.78, doubleSided: true },
+  // Flames are glowing cards (Parts.card): the texture is the tongues' shape and colour, drawn additively.
+  { id: 'fx-flame', name: 'Fire (Flame)', category: 'Fireplaces', color: '#ffb46a', roughness: 1, emissive: '#ff9a48', emissiveIntensity: 1.5, opacity: 0.99, doubleSided: true, texture: 'fx-flame', tile: [1, 1] },
   { id: 'fx-fireplace-glass', name: 'Fireplace Glass', category: 'Fireplaces', color: '#1d2226', roughness: 0.05, metalness: 0.2, opacity: 0.22, doubleSided: true },
-  { id: 'fx-flame-core', name: 'Fire (Core)', category: 'Fireplaces', color: '#ffe08a', roughness: 1, emissive: '#ffbf3a', emissiveIntensity: 1.7, opacity: 0.95, doubleSided: true },
+  { id: 'fx-flame-core', name: 'Fire (Core)', category: 'Fireplaces', color: '#ffe6a8', roughness: 1, emissive: '#ffd27a', emissiveIntensity: 1.6, opacity: 0.99, doubleSided: true, texture: 'fx-flame', textureParams: { core: true }, tile: [1, 1] },
   { id: 'fx-embers', name: 'Glowing Embers', category: 'Fireplaces', color: '#3b1b0e', roughness: 1, emissive: '#d9480f', emissiveIntensity: 1.3 },
   { id: 'fx-logs', name: 'Charred Logs', category: 'Fireplaces', color: '#4d3a2c', roughness: 0.95 },
   { id: 'fx-firebrick', name: 'Firebrick', category: 'Fireplaces', color: '#7d4f37', roughness: 0.95 },

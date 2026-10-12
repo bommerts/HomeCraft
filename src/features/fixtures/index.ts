@@ -13,31 +13,45 @@
 // item options in the properties panel, chimneys/stovepipes (3D, plan on the
 // floors above, floor holes, walk-through blockers), hoods and fireplaces
 // that follow the ceiling, menu entries, a fixture schedule and estimate lines.
+// Chief's Special Placement (hosting.ts): sinks and cooktops are inserted
+// into the cabinet they are dropped on (countertop cut-out, moving, copying
+// and deleting with it) and table lamps, vases and books sit on the table or
+// cabinet under them. Masonry fireplaces are built into the wall they are
+// dropped against (inwall.ts: the wall is cut around the masonry).
 
 import type { App } from '../../core/app';
 import { startPlacing } from '../../core/catalog';
 import type { Vec2 } from '../../core/geometry';
 import type { PlacedObject, PlanData } from '../../core/model';
 import {
+  catalog,
   registerBuilder3D,
   registerCommand,
   registerDrawer,
   registerEstimator,
+  registerFeature,
   registerFloorHoles,
   registerLayer,
   registerMigration,
   registerNormalizer,
+  registerProps,
   registerSchedule,
   type EstimateLine,
   type Field,
 } from '../../core/registry';
 import { formatLength } from '../../core/units';
+import { runsFor } from '../cabinets/index';
+import { insertedCutouts as cabinetCutouts } from '../cabinets/runs';
+import { roomName as roomLabel } from '../rooms/index';
+import { wallHooks } from '../walls/index';
 import './kitchen';
 import './laundry';
 import './sinks';
 import './bath';
 import './fireplaces';
-import { bool, defOf, familyOf, fixtureDefs, registerFixtureMaterials, setFieldsHook, FIREPLACES_LAYER, FIXTURES_LAYER, type FixtureDef } from './defs';
+import { bool, defOf, familyOf, fixtureDefs, registerFixtureMaterials, setCutCheck, setFieldsHook, FIREPLACES_LAYER, FIXTURES_LAYER, type FixtureDef } from './defs';
+import { attach, counterIsCut, counterTop, insertedCutouts, migrateHosted, setPlacingPointer, specialOf, supportAt, surfaceTop, syncHosted, wrapObjectEntity } from './hosting';
+import { buildIntoWall, masonryCuts, MASONRY_ID, pullOutOfWall, wallBehind, wallThrough } from './inwall';
 import { allStacks, buildStacks, passesFloor, showsOn, stackOf } from './stacks';
 import { INK2 } from './symbols';
 import { COUNTER } from './sinks';
@@ -70,10 +84,10 @@ export function replaceFixture(d: PlanData, id: string, next: FixtureDef): void 
   o.depth = next.depth;
   o.height = next.height;
   if (!keepElevation) o.elevation = next.elevation ?? 0;
-  const defaults = next.defaultProps ?? {};
+  const defaults = optionDefaults(next);
   const kept: Record<string, unknown> = {};
   for (const k of Object.keys(defaults)) if (o.props && k in o.props) kept[k] = o.props[k];
-  o.props = Object.keys(defaults).length ? { ...JSON.parse(JSON.stringify(defaults)), ...kept } : undefined;
+  o.props = Object.keys(defaults).length ? { ...defaults, ...kept } : undefined;
   if (!o.props) delete o.props;
   o.x = Math.round((back.x + (uy.x * next.depth) / 2) * 1000) / 1000;
   o.y = Math.round((back.y + (uy.y * next.depth) / 2) * 1000) / 1000;
@@ -81,25 +95,6 @@ export function replaceFixture(d: PlanData, id: string, next: FixtureDef): void 
 
 // ---------------------------------------------------------------------------
 // Properties
-
-/** Top of the highest object (cabinet, counter...) under a fixture's center, below the fixture's own top. */
-export function counterTopBelow(app: Pick<App, 'store'>, o: PlacedObject): number | null {
-  let best: number | null = null;
-  for (const c of app.store.objectsOn(o.levelId)) {
-    if (c.id === o.id || defOf(c)?.fx.counter) continue;
-    const cos = Math.cos(c.rotation);
-    const sin = Math.sin(c.rotation);
-    const dx = o.x - c.x;
-    const dy = o.y - c.y;
-    const lx = dx * cos + dy * sin;
-    const ly = -dx * sin + dy * cos;
-    if (Math.abs(lx) > c.width / 2 || Math.abs(ly) > c.depth / 2) continue;
-    const top = c.elevation + c.height;
-    if (top > o.elevation + o.height + 12) continue;
-    if (best === null || top > best) best = top;
-  }
-  return best;
-}
 
 setFieldsHook((def, app, o) => {
   const edit = (fn: (x: PlacedObject) => void): void =>
@@ -124,18 +119,21 @@ setFieldsHook((def, app, o) => {
   if (def.fx.counter) {
     const inset = def.fx.counter === 'in' ? COUNTER : 0;
     fields.push({ kind: 'info', label: def.fx.counter === 'in' ? 'Rim on counter at' : 'Stands on counter at', value: formatLength(o.elevation + inset) });
-    fields.push({
-      kind: 'button',
-      label: 'Set onto the counter below',
-      run: () => {
-        const top = counterTopBelow(app, o);
-        if (top === null) {
-          app.ui.toast('There is no cabinet or counter under this fixture.');
-          return;
-        }
-        edit((x) => (x.elevation = Math.round((top - inset) * 1000) / 1000));
-      },
-    });
+  }
+  if (def.id === MASONRY_ID) {
+    // Chief's Fireplace tool: in a wall (a wall opening filled with masonry) or freestanding against it.
+    const inWall = !!wallThrough(app.store.data, o);
+    if (inWall || wallBehind(app.store.data, o))
+      fields.push({
+        kind: 'checkbox',
+        label: 'Built into the wall',
+        value: inWall,
+        set: (v) =>
+          app.store.commit((d) => {
+            const x = findObj(d, o.id);
+            if (x) (v ? buildIntoWall : pullOutOfWall)(d, x);
+          }),
+      });
   }
   if (def.fx.toCeiling && !def.fields) {
     fields.push({
@@ -165,11 +163,28 @@ setFieldsHook((def, app, o) => {
 // ---------------------------------------------------------------------------
 // Data: defaults on load, and tops that follow the ceiling
 
+/** An item's default options, without placement markers (keys starting with "_"). */
+function optionDefaults(def: FixtureDef): Record<string, unknown> {
+  const out: Record<string, unknown> = JSON.parse(JSON.stringify(def.defaultProps ?? {}));
+  for (const k of Object.keys(out)) if (k.startsWith('_')) delete out[k];
+  return out;
+}
+
 registerMigration((d) => {
   for (const o of d.objects) {
     const def = defOf(o);
     if (!def?.defaultProps) continue;
-    o.props = { ...JSON.parse(JSON.stringify(def.defaultProps)), ...(o.props ?? {}) };
+    o.props = { ...optionDefaults(def), ...(o.props ?? {}) };
+    if ('_wall' in o.props) delete o.props._wall;
+  }
+});
+
+// A masonry fireplace dropped against a wall is built into it: its back flush with the wall's far face.
+registerNormalizer((d) => {
+  for (const o of d.objects) {
+    if (!o.props || !('_wall' in o.props)) continue;
+    delete o.props._wall;
+    if (o.catalogId === MASONRY_ID) buildIntoWall(d, o);
   }
 });
 
@@ -182,6 +197,82 @@ registerNormalizer((d) => {
     const h = Math.round((level.height - o.elevation) * 1000) / 1000;
     if (h >= 6 && Math.abs(o.height - h) > 1e-6) o.height = h;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Special Placement: Sits on Cabinet or Table / Inserts into Countertop (hosting.ts)
+
+registerMigration(migrateHosted);
+registerNormalizer(syncHosted);
+if (!cabinetCutouts.includes(insertedCutouts)) cabinetCutouts.push(insertedCutouts);
+
+/** Rest an object on whatever is under its center (one undo step); false when there is nothing. */
+function seatOnSupport(app: App, id: string): boolean {
+  const o = app.store.object(id);
+  if (!o) return false;
+  if (!supportAt(app.store.data, o, { x: o.x, y: o.y })) return false;
+  app.store.commit((d) => {
+    const x = findObj(d, id);
+    const s = x && supportAt(d, x, { x: x.x, y: x.y });
+    if (x && s) attach(d, x, s.host);
+  });
+  return true;
+}
+
+registerProps({
+  id: 'fixtures.special-placement',
+  type: 'object',
+  order: 5,
+  sections(app, ref) {
+    const o = app.store.object(ref.id);
+    const sp = o ? specialOf(o) : undefined;
+    if (!o || !sp) return null;
+    const counter = sp === 'counter';
+    const host = o.host?.id ? app.store.object(o.host.id) : undefined;
+    const top = host ? (counter ? counterTop(app.store.data, host) : surfaceTop(app.store.data, host)) : null;
+    const inset = defOf(o)?.fx.counter === 'in' ? COUNTER : 0;
+    const fields: Field[] = [{ kind: 'info', label: 'Special placement', value: counter ? 'Inserts into countertop' : 'Sits on cabinet or table' }];
+    if (host && top !== null) {
+      fields.push({ kind: 'info', label: counter ? 'Inserted into' : 'Sits on', value: host.label || catalog.get(host.catalogId)?.name || 'Object' });
+      fields.push({
+        kind: 'length',
+        // Chief: 0 = flush with the countertop (a sink rim resting on it) / standing on the surface.
+        label: counter ? 'Vertical offset' : 'Offset from surface',
+        value: Math.round((o.elevation - top + inset) * 1000) / 1000,
+        set: (v) =>
+          app.store.commit((d) => {
+            const x = findObj(d, o.id);
+            if (x) x.elevation = Math.round((top + v - inset) * 1000) / 1000;
+          }),
+      });
+    } else {
+      fields.push({ kind: 'info', label: counter ? 'Inserted into' : 'Sits on', value: 'Nothing: stands on its own' });
+      fields.push({
+        kind: 'button',
+        label: counter ? 'Insert into the cabinet below' : 'Set onto the surface below',
+        run: () => {
+          if (!seatOnSupport(app, o.id)) app.ui.toast(counter ? 'There is no cabinet with a countertop under this fixture.' : 'There is no cabinet, table or shelf under this object.');
+        },
+      });
+    }
+    return { title: 'Special Placement', fields, order: 5, panel: 'Options' };
+  },
+});
+
+registerFeature({
+  id: 'fixtures',
+  init(app) {
+    // Inserted fixtures move, copy and delete with their cabinet; things on a table follow it.
+    wrapObjectEntity();
+    // A library object dropped on a table near a wall lands on the table, not against the wall.
+    setPlacingPointer(() => (app.tool === 'place-object' ? { ...app.editor.mouse } : null));
+    // Walls are cut where a masonry fireplace is built into them or a chimney passes through.
+    wallHooks.cuts.push((plan, wall) =>
+      plan === app.store.data ? masonryCuts(plan, wall, allStacks(app.store), app.store.level(wall.levelId)?.elevation ?? 0) : masonryCuts(plan, wall, [], 0),
+    );
+    // Sinks drop their depth mask once the countertop is really cut for them.
+    setCutCheck((o) => app.store.object(o.id) === o && counterIsCut(runsFor(app, o.levelId), o));
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -274,9 +365,10 @@ for (const [menu, order] of [
 // ---------------------------------------------------------------------------
 // Fixture schedule and estimate
 
+/** The room a fixture stands in: its name, else its type (Kitchen, Bath...), as the door and room schedules show it. */
 function roomName(app: App, o: PlacedObject): string {
   const r = app.store.roomAt(o.levelId, { x: o.x, y: o.y });
-  return r?.tag?.name ?? '';
+  return r ? roomLabel(r) : '';
 }
 
 registerSchedule({

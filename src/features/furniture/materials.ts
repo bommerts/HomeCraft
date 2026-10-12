@@ -100,6 +100,7 @@ const OWN: MaterialDef[] = [
   { id: 'furn-rug-modern', name: 'Rug — Modern Stripe', category: 'Decor/Rugs', color: '#ffffff', roughness: 1, texture: 'furn-rug', textureParams: { style: 'modern' }, tile: [60, 96] },
   { id: 'furn-rug-round', name: 'Rug — Round Medallion', category: 'Decor/Rugs', color: '#ffffff', roughness: 1, texture: 'furn-rug', textureParams: { style: 'round' }, tile: [72, 72] },
   { id: 'furn-rug-runner', name: 'Rug — Runner', category: 'Decor/Rugs', color: '#ffffff', roughness: 1, texture: 'furn-rug', textureParams: { style: 'runner' }, tile: [30, 96] },
+  { id: 'furn-sheer', name: 'Sheer Curtain Fabric', category: 'Fabric', color: '#fbf8f2', roughness: 0.9, opacity: 0.5, doubleSided: true },
 ];
 
 /** Every material id this feature registers (canonical fallbacks + its own). */
