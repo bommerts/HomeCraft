@@ -10,7 +10,7 @@
 //   File › Import › Import Settings…         settings from another plan
 //   Edit › Reset to Defaults…                Chief's object reset (room/wall heights, roof
 //                                            directives, dimension text)
-//   Default Settings › Plan › Reset Default Settings   factory or My Defaults
+//   Default Settings › Plan › Restore Defaults         factory or My Defaults
 //   Default Settings › Dimension › Primary Format      the plan's display units
 //   Preferences › New Plans                  U.S. / Metric units, a template for each, My Defaults
 //
@@ -91,9 +91,9 @@ registerDefaultsSection({
 
 registerDefaultsSection({
   id: 'templates.resetSettings',
-  title: 'Reset Default Settings',
+  title: 'Restore Defaults',
   order: 99,
-  path: ['Plan', 'Reset Default Settings'],
+  path: ['Plan', 'Restore Defaults'],
   keywords: ['reset', 'factory', 'my defaults', 'restore'],
   fields: (app) => resetSettingsFields(app),
 });

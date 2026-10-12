@@ -3,7 +3,7 @@
 //   File › Templates › Save Defaults as My Defaults   (ours; one set per unit system)
 //   File › Import › Import Settings…                   (Chief [M p.114])
 //   Edit › Reset to Defaults…                          (Chief [M p.118], reset.ts)
-//   Default Settings › Plan › Reset Default Settings   (factory / My Defaults; undoable)
+//   Default Settings › Plan › Restore Defaults         (factory / My Defaults; undoable)
 //   Default Settings › Dimension › Primary Format      (the plan's display units and accuracy)
 //   Preferences › New Plans                            (U.S. / Metric units, a template for each, My Defaults)
 
@@ -248,7 +248,7 @@ export async function resetObjectsDialog(app: App): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Default Settings › Plan › Reset Default Settings
+// Default Settings › Plan › Restore Defaults
 
 /** Factory defaults of a unit system: its blank template's settings after every feature's migration. */
 export function factorySettings(units: PlanUnits): PlanData['settings'] {

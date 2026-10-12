@@ -306,7 +306,7 @@ function card(app: App, c: Choice, state: PickerState, refresh: () => void, crea
 export async function exportTemplate(app: App, t: UserTemplate): Promise<void> {
   try {
     const saved = await app.files.save(templateFileName(t.name), templateFileText(t), [TEMPLATE_FILTERS[0]]);
-    if (saved) app.ui.toast(`Template "${t.name}" exported. Import it on any computer with New Plan From Template › Import Template….`, 'success');
+    if (saved) app.ui.toast(`Template "${t.name}" exported. Import it on any computer with Import Template in New Plan From Template.`, 'success');
   } catch (err) {
     app.ui.toast(`The template could not be exported: ${errorText(err)}`, 'error');
   }
@@ -410,7 +410,7 @@ export async function saveAsTemplate(app: App): Promise<void> {
   }
   if (form.makeDefault) setDefaultTemplate(app, units, t.id);
   app.ui.toast(
-    `Template "${name}" saved${form.makeDefault ? ` and used for new ${sys} plans` : ''}. Find it in File › Templates › New Plan From Template….`,
+    `Template "${name}" saved${form.makeDefault ? ` and used for new ${sys} plans` : ''}. Find it in File › Templates › New Plan From Template.`,
     'success',
   );
   if (form.openNew) {
