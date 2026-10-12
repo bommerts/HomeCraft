@@ -543,7 +543,8 @@ registerFeature({
         ];
       },
     });
-    watchRaisedCeilings(app);
+    // Only in the running app (a store with history and a UI to ask with).
+    if (typeof app.store?.onLoad === 'function' && typeof app.ui?.dialog === 'function') watchRaisedCeilings(app);
   },
 });
 

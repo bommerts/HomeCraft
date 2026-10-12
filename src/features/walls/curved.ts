@@ -257,7 +257,7 @@ export function wholeCurves(d: PlanData, ids: string[]): string[] {
 registerFeature({
   id: 'walls-curved',
   init(app) {
-    app.editor.onSelectionChange(() => {
+    app.editor?.onSelectionChange?.(() => {
       const sel = app.editor.selection;
       const wallIds = sel.filter((r) => r.type === 'wall').map((r) => r.id);
       if (!wallIds.length) return;
