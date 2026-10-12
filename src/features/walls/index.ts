@@ -261,6 +261,17 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   };
 }
 
+/**
+ * Is p where two facets of one curved wall meet? That is no corner: Chief
+ * edits a curved wall as one arc, with corners only at its two ends.
+ */
+function facetJoint(app: App, levelId: string, p: Vec2): boolean {
+  const ends = endsAt(app, levelId, p);
+  if (ends.length < 2) return false;
+  const curves = new Set(ends.map((e) => app.store.wall(e.id)?.curve?.id));
+  return curves.size === 1 && !curves.has(undefined);
+}
+
 function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
   let best: Vec2 | null = null;
   let bestD = tolPx;
@@ -270,7 +281,7 @@ function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
     for (const q of [w.a, w.b]) {
       const s = app.editor.planToScreen(q);
       const d = Math.hypot(s.x - screen.x, s.y - screen.y);
-      if (d < bestD) {
+      if (d < bestD && !(w.curve && facetJoint(app, app.levelId, q))) {
         best = q;
         bestD = d;
       }
@@ -519,7 +530,7 @@ registerEntityType({
       cursor: 'crosshair',
       drag: (a: App) => jointDrag(a, { ...p }, id),
     }));
-    if (w.curve) return ends;
+    if (w.curve) return ends.filter((h) => !facetJoint(app, w.levelId, h.p));
     // Chief's Rotate handle, beside the wall's middle (opposite its length dimension).
     const mid = scale(add(w.a, w.b), 0.5);
     const off = w.thickness / 2 + ROTATE_PX / Math.max(app.editor.zoom, 0.01);

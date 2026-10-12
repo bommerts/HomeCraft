@@ -12,6 +12,7 @@ import { dist, samePoint, type Vec2 } from '../../core/geometry';
 import { addWallPieces, samplePlan, type Wall } from '../../core/model';
 import { entityTypes, features, layers, type Handle, type SnapOptions, type SnapResult } from '../../core/registry';
 import { EDIT_PREFS_KEY, editPrefs } from '../../core/view-colors';
+import { curveChain } from './curved';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 
@@ -635,6 +636,49 @@ describe('the end of a wall that tees into another', () => {
     const before = shape(t);
     t.drag(P(123, 120), P(160, 170), { steps: 12 });
     expect(shape(t)).toEqual(before);
+  });
+});
+
+describe('a curved wall', () => {
+  /** A curved wall drawn with its tool from (0,0) to (240,0) through (120,60); its facets in order. */
+  async function arc(t: TestEditor): Promise<Wall[]> {
+    features.get('walls-curved')?.init?.(t.app);
+    t.setTool('curved-wall');
+    t.drag(P(0, 0), P(240, 0));
+    t.click(P(120, 60));
+    t.setTool('select');
+    const facets = t.app.store.wallsOn(t.app.levelId).filter((w) => w.curve);
+    expect(facets.length).toBeGreaterThan(8);
+    return curveChain(t.app.store.data, facets[0].curve!.id)!.walls;
+  }
+
+  it('has no corners between its facets: a press near one moves the whole wall, which stays curved', async () => {
+    for (const zoom of [1, 3]) {
+      const t = await editor(zoom);
+      const facets = await arc(t);
+      const n = facets.length;
+      const [f6, f7] = [facets[5], facets[6]];
+      const joint = [f6.a, f6.b].find((q) => samePoint(q, f7.a) || samePoint(q, f7.b))!;
+      const far = samePoint(f7.a, joint) ? f7.b : f7.a;
+      const L = dist(joint, far);
+      // 3 px from the joint along facet 7.
+      const press = P(joint.x + ((far.x - joint.x) / L) * (3 / zoom), joint.y + ((far.y - joint.y) / L) * (3 / zoom));
+      t.drag(press, P(press.x, press.y + 30));
+      const after = t.app.store.wallsOn(t.app.levelId);
+      expect(after).toHaveLength(n);
+      expect(after.filter((w) => w.curve)).toHaveLength(n);
+    }
+  });
+
+  it('shows end handles only at its own two ends, none between facets', async () => {
+    const t = await editor();
+    const facets = await arc(t);
+    const ch = curveChain(t.app.store.data, facets[0].curve!.id)!;
+    const type = entityTypes.get('wall')!;
+    const corners = facets.flatMap((w) => type.handles!(t.app, w.id).filter((h) => h.kind === 'corner').map((h) => h.p));
+    expect(corners).toHaveLength(2);
+    expect(corners.some((p) => samePoint(p, ch.start))).toBe(true);
+    expect(corners.some((p) => samePoint(p, ch.end))).toBe(true);
   });
 });
 
