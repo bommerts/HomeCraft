@@ -14,6 +14,7 @@ import type { Opening, PlacedObject, PlanData, Wall } from '../../core/model';
 import { wallKindOf } from '../../core/registry';
 import { outlinePolygon } from '../walls/pieces';
 import type { AutoFiller } from './fillers';
+import type { HalfPlane, RunCell } from './split3d';
 import { counterHoles, planCounterFootprint, planFootprint, type EdgeRole, type TaggedPoly } from './shapes';
 import { hasCountertop, kindOf, materialOf, opt, propsOf, STD, type Backsplash } from './spec';
 
@@ -50,6 +51,12 @@ export interface CounterRun {
   area: number;
   /** Backsplash face area in square inches. */
   splashArea: number;
+  /**
+   * Each cabinet's (or undercounter appliance's) share of the counter, in
+   * member order: the 3D counter and backsplash are split along these so each
+   * piece belongs to the cabinet below it. Fillers share their owner's id.
+   */
+  cells: RunCell[];
 }
 
 export interface RunEnv {
@@ -181,6 +188,25 @@ function sharedInterval(e: Edge, f: Edge): [number, number] | null {
   const lo = Math.max(0, Math.min(t0, t1));
   const hi = Math.min(e.L, Math.max(t0, t1));
   return hi - lo > 1e-6 ? [lo, hi] : null;
+}
+
+/**
+ * The inner half-planes of a counter-clockwise polygon along the edges it
+ * shares with any of `others` (at least 1/2" of edge): its share of a run.
+ */
+export function sharedEdgePlanes(p: TaggedPoly, others: TaggedPoly[]): HalfPlane[] {
+  const out: HalfPlane[] = [];
+  const theirs = edgesOf(others, others.map((_, i) => i + 1));
+  for (const e of edgesOf([p], [0])) {
+    if (!theirs.some((f) => {
+      const iv = sharedInterval(e, f);
+      return !!iv && iv[1] - iv[0] >= 0.5;
+    })) continue;
+    const n = { x: -e.u.y, y: e.u.x };
+    const c = dot(e.a, n);
+    if (!out.some((h) => dot(h.n, n) > 0.9999 && Math.abs(h.c - c) < 1e-6)) out.push({ n, c });
+  }
+  return out;
 }
 
 /** Do two counter-clockwise polygons share a stretch of edge at least `min` long? */
@@ -586,6 +612,11 @@ export function computeRuns(env: RunEnv): CounterRun[] {
       splashes: [],
       area: 0,
       splashArea: 0,
+      cells: g.map((i, k) => {
+        const m = members[i];
+        const others = g.filter((_, j) => j !== k).map((j) => members[j].poly);
+        return { id: m.fillerOf ? m.fillerOf.o.id : m.o.id, planes: sharedEdgePlanes(m.poly, others) };
+      }),
     };
     const ownerMember = (k: number): Member => {
       const m = members[g[k]];

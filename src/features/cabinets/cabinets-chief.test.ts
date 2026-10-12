@@ -24,6 +24,7 @@ import { setFiller } from './props';
 import { computeRuns, runEnv } from './runs';
 import { DOORS_LAYER, drawCabinetSymbol } from './symbols';
 import { counterGeometry } from './edges';
+import { splitByCells, surfaceArea } from './split3d';
 import { generalValue, kindById, opt, placedSize, type CabinetDefaults, type CabinetProps } from './spec';
 
 let seq = 0;
@@ -696,3 +697,51 @@ describe('side panels and peninsula backs', () => {
   });
 });
 
+describe('countertop pieces per cabinet', () => {
+  it('splits a run counter (with a filler and an edge profile) into exact pieces over each cabinet', () => {
+    const d = kitchenPlan();
+    // B24 at 0..24, 2" filler, B24 at 26..50, SB36 at 50..86.
+    d.objects.push(cab('cab-base', 12, 15), cab('cab-base', 38, 15), cab('cab-sink-base', 68, 15));
+    const fillers = fillersFor(d, 'L1');
+    expect(fillers).toHaveLength(1);
+    const [run] = computeRuns(runEnv(d, 'L1', undefined, undefined, { fillers }));
+    expect(run.members).toHaveLength(3);
+    const s = run.shapes[0];
+    const geo = counterGeometry(s.outer, 34.5, 36, s.holes, 'bevel')!;
+    const pieces = splitByCells(geo, run.cells, run.rep);
+    expect([...pieces.keys()].sort()).toEqual(d.objects.map((o) => o.id).sort());
+    // Nothing lost or doubled.
+    const total = [...pieces.values()].reduce((a, g) => a + surfaceArea(g), 0);
+    expect(total).toBeCloseTo(surfaceArea(geo), 3);
+    const xr = (id: string): [number, number] => {
+      const g = pieces.get(id)!;
+      g.computeBoundingBox();
+      return [g.boundingBox!.min.x, g.boundingBox!.max.x];
+    };
+    const [a, b, c] = d.objects.map((o) => o.id);
+    // The first cabinet takes its end overhang and the filler beside it.
+    expect(xr(a)[0]).toBeCloseTo(-1);
+    expect(xr(a)[1]).toBeCloseTo(26);
+    expect(xr(b)[0]).toBeCloseTo(26);
+    expect(xr(b)[1]).toBeCloseTo(50);
+    expect(xr(c)[0]).toBeCloseTo(50);
+    expect(xr(c)[1]).toBeCloseTo(87);
+  });
+
+  it('gives the inside corner of an L-shaped run to the corner cabinet', () => {
+    const d = cornerPlan();
+    d.objects.push(cab('cab-corner-base', 3 + 18, 3 + 18), cab('cab-base', 3 + 36 + 12, 15), cab('cab-base', 15, 3 + 36 + 12, { rotation: -Math.PI / 2 }));
+    const [run] = computeRuns(runEnv(d, 'L1'));
+    expect(run.members).toHaveLength(3);
+    const s = run.shapes[0];
+    const geo = counterGeometry(s.outer, 34.5, 36, s.holes, 'square')!;
+    const pieces = splitByCells(geo, run.cells, run.rep);
+    expect(pieces.size).toBe(3);
+    const total = [...pieces.values()].reduce((a, g) => a + surfaceArea(g), 0);
+    expect(total).toBeCloseTo(surfaceArea(geo), 3);
+    const corner = pieces.get(d.objects[0].id)!;
+    corner.computeBoundingBox();
+    expect(corner.boundingBox!.max.x).toBeLessThanOrEqual(39 + 1e-6);
+    expect(corner.boundingBox!.max.z).toBeLessThanOrEqual(39 + 1e-6);
+  });
+});

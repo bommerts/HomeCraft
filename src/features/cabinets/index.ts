@@ -19,6 +19,7 @@ import './props';
 import './countertops';
 import * as THREE from 'three';
 import type { App } from '../../core/app';
+import { prismGeometry } from '../../core/build3d';
 import { drawObjectSymbol, placement, placementHooks } from '../../core/catalog';
 import { DrawingBuilder, frame } from '../../core/drawing';
 import { registerEditTool } from '../../core/edit-tools';
@@ -71,6 +72,7 @@ import {
 import { countertopLevels, countertopMaterial, countertopHoles } from './countertops';
 import { counterGeometry } from './edges';
 import { fillerSolids } from './fillers';
+import { splitByCells } from './split3d';
 import { autoLabel, displayLabel } from './labels';
 import { cabinetModel, shaded } from './model3d';
 import { frontContext, materialName, setMat, setWidth, changeKind } from './props';
@@ -342,22 +344,28 @@ registerBuilder3D({
     for (const level of plan.levels) {
       const elev = ctx.elevation(level.id);
       for (const r of runsFor(app, level.id)) {
-        const ref = { type: 'object', id: r.rep };
         const surface = `${r.rep}:countertop-run`;
         const mat = ctx.mat(surface, r.material);
         const y0 = elev + r.bottom;
         const y1 = y0 + r.thickness;
         const repObj = findObj(plan, r.rep);
         const edge = repObj ? opt(plan, repObj, 'counterEdge') : 'square';
-        for (const s of r.shapes) {
-          const geo = counterGeometry(s.outer, y0, y1, s.holes, edge);
-          if (geo) ctx.add(new THREE.Mesh(geo, mat), { layer: 'cabinets', ref, levelId: level.id, surface });
-        }
+        // One continuous counter, split into the pieces over each cabinet: clicking the counter
+        // selects the cabinet below, and each cabinet's preview shows its own part. Painting
+        // any piece paints the whole run (the run's surface key).
+        const addSplit = (geo: THREE.BufferGeometry | null, m: THREE.Material, key: string): void => {
+          if (!geo) return;
+          for (const [id, piece] of splitByCells(geo, r.cells, r.rep)) {
+            ctx.add(new THREE.Mesh(piece, m), { layer: 'cabinets', ref: { type: 'object', id }, levelId: level.id, surface: key });
+          }
+          geo.dispose();
+        };
+        for (const s of r.shapes) addSplit(counterGeometry(s.outer, y0, y1, s.holes, edge), mat, surface);
         const sSurface = `${r.rep}:backsplash-run`;
         const smat = ctx.mat(sSurface, r.splashMaterial);
         for (const sp of r.splashes) {
           const poly = [sp.a, sp.b, sub(sp.b, scale(sp.n, sp.thickness)), sub(sp.a, scale(sp.n, sp.thickness))];
-          ctx.prism(poly, y1, y1 + sp.height, smat, { layer: 'cabinets', ref, levelId: level.id, surface: sSurface });
+          addSplit(prismGeometry(poly, y1, y1 + sp.height), smat, sSurface);
         }
       }
       // Automatic fillers: a front surface (and toe kick), in their cabinet's finish.
