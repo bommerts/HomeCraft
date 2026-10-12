@@ -150,7 +150,7 @@ General behaviour [M p.17]:
 | **Child Tool Palette** | left [M p.158] | yes in Child-Tool-Palette mode [I] | View > Tool Palette; Settings button: Fit Palette / Grid View / List View / Maintain Width [M p.159] |
 | **Active Layer Display Options** | right [M p.211] | no [I] | View > Active Layer Display Options |
 | **Action History** | right [M p.317] | no | View > Action History. MISSING (cheap: list of undo-stack labels, click to roll back) |
-| **Walkthrough Preview** | | no | View > Walkthrough Preview. MISSING (skip) |
+| **Walkthrough Preview** | right | no | View > Walkthrough Preview, 3D > Walkthroughs, Edit Toolbar on a path (cameras/preview.ts) |
 | *Object Properties* (OURS) | right, tabbed with the others | **no** | Our current Properties panel, kept as an optional side window. Chief edits objects through Specification dialogs (§8) |
 
 ### 1.5 Edit Toolbar placement
@@ -641,7 +641,7 @@ These are the View Tools [M p.183–184].
 | Project Browser | | → `cameras.panel` |
 | Tool Palette | | (Agent B) the Child Tool Palette side window |
 | Active Layer Display Options | | → side panel `layers` |
-| Walkthrough Preview | | MISSING (skip) |
+| Walkthrough Preview | | → side window `walkthrough-preview` |
 | Action History | | MISSING (cheap) |
 | Object Properties | | → side panel `properties` (OURS, off by default) |
 | ——— Status Bar | | MISSING (cheap toggle) |
@@ -981,7 +981,7 @@ These appear between rows 11 and 12 above.
 | **CAD** (`cad`, `cad-import`) | **CAD to Walls** | → `cad.toWalls` |
 | | Change Line/Arc · Fillet Lines · Chamfer Lines · Trim · Extend · Convert Polyline · Close Polyline · Add Break · Complete Break | MISSING (skip v1; Close Polyline and Add Break are cheap) |
 | **Camera / elevation symbol** (`camera`) | **Open View** (opens or activates its tab) · Update View | cheap: the cameras feature already has "Open View in 3D" |
-| **Walkthrough path** (`walkpath`) | Walkthrough Along Path · Delete Key Frame · Create Camera View | cheap: Play → `cameras.playPath` |
+| **Walkthrough path** (`walkpath`) | Walkthrough Along Path · Record Walkthrough Along Path · Add Key Frame · Walkthrough Preview · Delete Key Frame · Create Camera View | → `cameras.playPath`, `cameras.recordAlongPath`, `cameras.addKeyFrame`, `cameras.walkPreview`; Create Camera View is in the Walkthrough Preview; key frames are cleared in the path's specification |
 | **Terrain** (`terrain`, `terrain-mod`, `elev-*`, `paved`) | Hole(s) Around Building(s) · Convert to Terrain Feature | MISSING (skip) |
 | **Schedule** (layout or plan) | **Send to Layout** · Open Row Object(s) · Find Object in Plan | → `layout.addSchedule`; the others are cheap |
 | **Material Painter active** | scoping modes **Component · Object · Room · Floor · Plan** [M p.305] | → `materials.scope.component` / `.object` / `.room` / `.floor` / `.plan` |

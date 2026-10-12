@@ -204,8 +204,8 @@ function drawKeyFrames(d: DrawingBuilder, path: Pick<WalkPath, 'points' | 'close
     const f = { x: Math.cos(a), y: Math.sin(a) };
     const r = { x: -f.y, y: f.x };
     const L = (lx: number, ly: number): Vec2 => add(add(pt, mul(f, lx * s)), mul(r, ly * s));
-    d.polygon([L(-7, -3.5), L(0, -3.5), L(0, 3.5), L(-7, 3.5)], { fill: '#ffffff', stroke: { color, width: 1 } });
-    d.polygon([L(0, -1.5), L(3.5, -3), L(3.5, 3), L(0, 1.5)], { fill: color, stroke: { color, width: 0.75 } });
-    d.text(L(-3.5, 0), String(i + 1), { size: 4.2 * s, color, bold: true });
+    d.polygon([L(-11, -5), L(0, -5), L(0, 5), L(-11, 5)], { fill: '#ffffff', stroke: { color, width: 1.25 } });
+    d.polygon([L(0, -2), L(5, -4.5), L(5, 4.5), L(0, 2)], { fill: color, stroke: { color, width: 0.75 } });
+    d.text(L(-5.5, 0), String(i + 1), { size: 6 * s, color, bold: true });
   });
 }
