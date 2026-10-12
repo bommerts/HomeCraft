@@ -31,6 +31,8 @@ declare module '../../core/model' {
     lock?: WallLock;
     /** Wall Hatching: a fill pattern over the wall in plan views. */
     hatch?: WallHatch;
+    /** No Room Definition: shown and built as usual, but it does not divide or enclose rooms. */
+    noRoomDef?: boolean;
   }
 }
 

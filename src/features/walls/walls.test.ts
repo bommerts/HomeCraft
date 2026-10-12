@@ -1,17 +1,18 @@
 // Walls: doors and windows stay put when attached walls move, Lock Start /
-// Center / End, Enter Coordinates, curved walls, Polygon Shaped Room and
-// Fix Wall Connections.
+// Center / End, Enter Coordinates, curved walls, Polygon Shaped Room, Fix
+// Wall Connections, slab footings and No Room Definition.
 
 import { describe, expect, it } from 'vitest';
 import { dist, type Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, newId, PlanStore, type PlanData, type Wall } from '../../core/model';
 import { DrawingBuilder } from '../../core/drawing';
-import { drawers, entityTypes } from '../../core/registry';
+import { drawers, entityTypes, tools, wallKinds } from '../../core/registry';
 import './index';
 import { anchorOpenings, moveWallEnd, restoreOpenings } from './anchors';
 import { coordInputFor, coordTarget, polarPoint, screenAngle } from './coords';
 import { arcPoints, arcThrough, arcWithRadius, curveChain, normalizeCurves, setCurve, wholeCurves } from './curved';
 import { isRaked, pastedCurveId, resizedEnds, rotatedEnds, wallAngle } from './data';
+import { SLAB_FOOTING, slabFootingDefaults, slabFootingEstimate } from './footing';
 import { fixWallConnections, polygonCorners } from './tools';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -261,5 +262,70 @@ describe('Fix Wall Connections', () => {
     expect(d.walls.filter((w) => w.a.y === 0 && w.b.y === 0).length).toBe(2);
     // The far wall is untouched.
     expect(d.walls.some((w) => w.a.x === 400 && w.a.y === 0 && w.b.y === 100)).toBe(true);
+  });
+});
+
+/** A 20' x 20' room of four walls on L1. */
+function boxPlan(): PlanData {
+  const d = emptyPlan();
+  const pts = [P(0, 0), P(240, 0), P(240, 240), P(0, 240)];
+  for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+  return d;
+}
+
+function storeOf(d: PlanData): PlanStore {
+  const store = new PlanStore();
+  store.load(JSON.parse(JSON.stringify(d)));
+  return store;
+}
+
+describe('Slab Footing', () => {
+  it('is a concrete footing wall that defines no rooms and takes no openings or wall type', () => {
+    const k = wallKinds.get(SLAB_FOOTING)!;
+    expect(k.label).toBe('Slab Footing');
+    expect(k.boundsRooms).toBe(false);
+    expect(k.hostsOpenings).toBe(false);
+    expect(k.exterior).toBe(false);
+    expect(tools.get('slab-footing')).toBeTruthy();
+  });
+
+  it('takes its width and depth from the Foundation Defaults (16" x 20" without them)', () => {
+    expect(slabFootingDefaults({})).toEqual({ thickness: 16, height: 20 });
+    expect(slabFootingDefaults({ foundation: { footingWidth: 20, slabEdgeDepth: 24 } })).toEqual({ thickness: 20, height: 24 });
+  });
+
+  it('does not split the room it crosses', () => {
+    const d = boxPlan();
+    addWall(d, 'L1', P(0, 120), P(240, 120), 16, 20, { kind: SLAB_FOOTING });
+    expect(storeOf(d).rooms('L1').length).toBe(1);
+  });
+
+  it('lists its concrete and rebar for the Materials List', () => {
+    const lines = slabFootingEstimate([
+      { kind: SLAB_FOOTING, a: P(0, 0), b: P(240, 0), thickness: 16, height: 20 },
+      { a: P(0, 0), b: P(0, 240), thickness: 6, height: 96 },
+    ]);
+    const concrete = lines.find((l) => l.code === 'concrete-slab-footing')!;
+    // 240" x 16" x 20" = 76,800 cu in = 1.65 cy, rounded up to a tenth.
+    expect(concrete.qty).toBeCloseTo(1.7, 6);
+    expect(concrete.unit).toBe('cy');
+    expect(lines.find((l) => l.code === 'rebar-4')!.qty).toBe(44);
+    expect(slabFootingEstimate([{ a: P(0, 0), b: P(10, 0), thickness: 6, height: 96 }])).toEqual([]);
+  });
+});
+
+describe('No Room Definition', () => {
+  it('leaves a wall out of room definition while keeping it in the plan', () => {
+    const d = boxPlan();
+    addWall(d, 'L1', P(120, 0), P(120, 240), 4.5, 96);
+    const store = storeOf(d);
+    expect(store.rooms('L1').length).toBe(2);
+    store.commit((dd) => {
+      for (const w of dd.walls) if (w.a.x === 120 && w.b.x === 120) w.noRoomDef = true;
+    });
+    expect(store.rooms('L1').length).toBe(1);
+    const kept = store.wallsOn('L1').find((w) => w.noRoomDef);
+    expect(kept).toBeTruthy();
+    expect(store.outlines('L1').get(kept!.id)).toBeTruthy();
   });
 });

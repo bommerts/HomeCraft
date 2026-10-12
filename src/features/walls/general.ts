@@ -9,13 +9,17 @@
 
 import type { App } from '../../core/app';
 import { dist } from '../../core/geometry';
-import type { PlanData, Wall } from '../../core/model';
+import { nonRoomWallKinds, nonRoomWallTests, type PlanData, type Wall } from '../../core/model';
 import { registerProps, wallKindOf, wallKinds, type Field, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { moveWallEnd } from './anchors';
 import { findWall, wallTitle } from './common';
 import { curveInfo, setCurve } from './curved';
 import { isRaked, resizedEnds, rotatedEnds, wallAngle, type WallLock } from './data';
+import { SLAB_FOOTING, slabFootingDefaults } from './footing';
+
+// A wall with No Room Definition checked is left out when rooms are found.
+nonRoomWallTests.push((w) => !!w.noRoomDef);
 
 function editWall(app: App, id: string, fn: (w: Wall, d: PlanData) => void): void {
   app.store.commit((d) => {
@@ -32,8 +36,9 @@ function setEnds(d: PlanData, w: Wall, ends: { a: { x: number; y: number }; b: {
   if (dist(b0, ends.b) > 1e-6) moveWallEnd(d, w.levelId, b0, ends.b);
 }
 
-const KIND_FLAGS: { kind: string; label: string; height?: number }[] = [
+const KIND_FLAGS: { kind: string; label: string; height?: number; sizes?: (d: PlanData) => { thickness: number; height: number } }[] = [
   { kind: 'foundation', label: 'Foundation Wall' },
+  { kind: SLAB_FOOTING, label: 'Slab Footing', sizes: slabFootingDefaults },
   { kind: 'railing', label: 'Railing', height: 36 },
   { kind: 'divider', label: 'Invisible (room divider)' },
 ];
@@ -50,24 +55,45 @@ function generalSection(app: App, w: Wall): PropSection {
       label: f.label,
       value: w.kind === f.kind,
       set: (on) =>
-        editWall(app, id, (x) => {
+        editWall(app, id, (x, d) => {
           const was = x.kind;
           if (on) {
             x.kind = f.kind;
             const def = wallKinds.get(f.kind)?.defaults;
-            if (f.height !== undefined || def?.height !== undefined) x.height = def?.height ?? f.height!;
+            const sizes = f.sizes?.(d);
+            if (sizes) {
+              // A slab footing is as wide as the footings and reaches below the floor.
+              x.thickness = sizes.thickness;
+              x.height = sizes.height;
+            } else if (f.height !== undefined || def?.height !== undefined) x.height = def?.height ?? f.height!;
+            // Back above the floor from a footing: up to the ceiling.
+            else if (was === SLAB_FOOTING && level) x.height = level.height;
             delete x.heightB;
           } else if (x.kind === f.kind) {
             delete x.kind;
-            // A railing turned back into a wall reaches the ceiling again.
-            if (was === 'railing' && level) x.height = level.height;
+            // A railing or footing turned back into a wall reaches the ceiling again.
+            if ((was === 'railing' || was === SLAB_FOOTING) && level) x.height = level.height;
           }
+        }),
+    });
+  }
+  // Options: No Room Definition (only for walls that would define rooms).
+  if (!nonRoomWallKinds.has(w.kind ?? 'wall')) {
+    fields.push({
+      kind: 'checkbox',
+      label: 'No Room Definition',
+      value: !!w.noRoomDef,
+      set: (on) =>
+        editWall(app, id, (x) => {
+          if (on) x.noRoomDef = true;
+          else delete x.noRoomDef;
         }),
     });
   }
   const other = w.kind && w.kind !== 'wall' && !KIND_FLAGS.some((f) => f.kind === w.kind);
   if (other) fields.push({ kind: 'info', label: 'Kind', value: wallKindOf(w).label });
-  fields.push({ kind: 'length', label: 'Thickness', value: w.thickness, min: 0.5, set: (t) => editWall(app, id, (x) => (x.thickness = t)) });
+  const footing = w.kind === SLAB_FOOTING;
+  fields.push({ kind: 'length', label: footing ? 'Width' : 'Thickness', value: w.thickness, min: 0.5, set: (t) => editWall(app, id, (x) => (x.thickness = t)) });
   const curve = w.curve ? curveInfo(app.store.data, w.curve.id) : null;
   if (w.curve && curve) {
     fields.push(
@@ -124,9 +150,9 @@ function generalSection(app: App, w: Wall): PropSection {
   }
   fields.push({
     kind: 'length',
-    label: 'Height',
+    label: footing ? 'Depth below floor' : 'Height',
     value: w.height,
-    min: 6,
+    min: footing ? 1 : 6,
     set: (h) =>
       editWall(app, id, (x) => {
         // A raked wall keeps its slope: both ends move by the same amount.

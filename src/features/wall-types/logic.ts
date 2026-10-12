@@ -3,7 +3,7 @@
 // every wall's type, thickness and layer orientation consistent.
 
 import { add, detectFaces, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, newId, nonRoomWallKinds, type PlanData, type Wall } from '../../core/model';
+import { clone, definesRooms, newId, type PlanData, type Wall } from '../../core/model';
 import { roomTypes, wallKindOf } from '../../core/registry';
 import type { WallLayer, WallType } from '../../core/shared';
 import { formatLength } from '../../core/units';
@@ -211,7 +211,7 @@ export interface RoomRegion {
 
 /** Rooms on a level as plain polygons (centerline outlines), from the walls alone. */
 export function levelRegions(d: PlanData, levelId: string): RoomRegion[] {
-  const walls = d.walls.filter((w) => w.levelId === levelId && !nonRoomWallKinds.has(w.kind ?? 'wall'));
+  const walls = d.walls.filter((w) => w.levelId === levelId && definesRooms(w));
   if (walls.length < 3) return [];
   const tags = d.roomTags.filter((t) => t.levelId === levelId);
   return detectFaces(walls).rooms.map((r) => {

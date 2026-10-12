@@ -34,6 +34,8 @@ export interface ChainToolOptions {
   dashed?: boolean;
   /** Defaults that come from the plan (e.g. Foundation Defaults) instead of the kind, until a value is typed for the tool. */
   defaults?: (app: App) => { thickness?: number; height?: number };
+  /** Names of the tool's Thickness and Height settings (e.g. a slab footing's Width and Depth). */
+  sizeLabels?: { thickness: string; height: string };
 }
 
 /** Thickness and height the tool draws with: typed for the tool, else its plan defaults, else the kind's / floor's. */
@@ -53,13 +55,14 @@ export function newWallFields(
   title: string,
   more: Field[] = [],
   defaults?: (app: App) => { thickness?: number; height?: number },
+  labels: { thickness: string; height: string } = { thickness: 'Thickness', height: 'Height' },
 ): PropSection[] {
   const kind = kindFixed ?? set.kind;
   const sizes = toolSizes(app, kind, set, defaults);
   const fields: Field[] = [];
   fields.push({
     kind: 'length',
-    label: 'Thickness',
+    label: labels.thickness,
     value: sizes.thickness,
     min: 0.5,
     set: (t) => {
@@ -68,9 +71,10 @@ export function newWallFields(
   });
   fields.push({
     kind: 'length',
-    label: 'Height',
+    label: labels.height,
     value: sizes.height,
-    min: 6,
+    // A footing's depth can be shallow; a wall is at least 6" high.
+    min: labels.height === 'Height' ? 6 : 1,
     set: (h) => {
       set.height = h;
     },
@@ -295,6 +299,7 @@ export function chainTool(opts: ChainToolOptions): Tool {
         opts.propsTitle ?? (opts.kind === 'divider' ? 'New room dividers' : opts.settings.interior ? 'New interior walls' : 'New walls'),
         opts.moreFields?.(app) ?? [],
         opts.defaults,
+        opts.sizeLabels,
       ),
   };
 }

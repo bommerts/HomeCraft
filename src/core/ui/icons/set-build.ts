@@ -209,6 +209,7 @@ export const BUILD_ICONS: Record<string, string> = {
   'wall.fixConnections': p('M2 14h8V4', 'none', C.line, 3) + c(10, 14, 2.6, C.green, C.paper, 0.8),
   // The registered wall tools and commands (features/walls, features/wall-types)
   'foundation-wall': foundationWall(),
+  'slab-footing': r(1, 5, 18, 3, C.greyL, C.line, 0.8) + r(4, 8, 12, 9, C.concrete, C.line, 1) + p('M6 10h1M10 12h1M13 10h1M7 14.5h1M12 15h1', 'none', C.soft, 1),
   'pony-wall': r(1.5, 4, 17, 6, C.greyL, C.line, 0.9) + r(1.5, 10, 17, 7, C.concrete, C.line, 0.9),
   'glass-wall': glassWall(),
   'half-wall': r(1.5, 10, 17, 5, C.greyL, C.line, 1) + p('M1.5 10h17', 'none', C.wood, 2),

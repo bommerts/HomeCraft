@@ -84,6 +84,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
       'wall',
       'interior-wall',
       'foundation-wall',
+      'slab-footing',
       'pony-wall',
       'glass-wall',
       'glass-pony-wall',

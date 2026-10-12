@@ -240,7 +240,7 @@ const WALL: MenuSpec[] = [
   I('Straight E&xterior Wall', T('wall')),
   I('Straight &Interior Wall', T('interior-wall')),
   I('Straight &Foundation Wall', T('foundation-wall')),
-  X('Straight Slab Footing'),
+  I('Straight &Slab Footing', T('slab-footing')),
   I('Straight &Pony Wall', T('pony-wall')),
   I('Straight Glass Pony Wall', T('glass-pony-wall')),
   I('Straight &Glass Wall', T('glass-wall')),
