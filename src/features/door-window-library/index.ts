@@ -37,6 +37,7 @@ import './tools';
 import './panel';
 import './defaults-ui';
 import { installSwingHandle } from './edit';
+import { relayout } from './mulled';
 
 export { sizeCode, windowLabel, archCurve, openingOutline } from './shapes';
 export { STYLE_SPECS } from './styles';
@@ -183,7 +184,11 @@ registerMigration((d) => {
 });
 
 registerNormalizer((d) => {
-  for (const o of d.openings) sanitizeOpening(o);
+  for (const o of d.openings) {
+    sanitizeOpening(o);
+    // Mulled units keep the size of their components (Chief: they can't be resized).
+    if (o.mulled) relayout(o);
+  }
 });
 
 // ---------------------------------------------------------------------------

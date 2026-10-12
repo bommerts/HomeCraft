@@ -8,6 +8,7 @@ import type { App } from '../../core/app';
 import type { DrawingBuilder, Stroke } from '../../core/drawing';
 import { add, scale, type Vec2 } from '../../core/geometry';
 import type { Opening } from '../../core/model';
+import { componentFrame, mullComponents } from './mulled';
 import type { OpeningFrame } from '../../core/registry';
 import { bayPolyline } from './model3d';
 import { resolve, roomBeside, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
@@ -111,6 +112,8 @@ function casingTicks(c: C): void {
     const y0 = s * c.h;
     const y1 = s * (c.h + t);
     for (const k of [-1, 1]) {
+      // Mulled units: one shared mullion casing instead of two legs.
+      if ((k < 0 && c.o.mullL) || (k > 0 && c.o.mullR)) continue;
       const xa = k * (W / 2 - 0.5);
       const xb = k * (W / 2 - 0.5 + cw);
       rect(c, Math.min(xa, xb), Math.min(y0, y1), Math.max(xa, xb), Math.max(y0, y1), { fill: FILL, stroke: S_THIN });
@@ -423,15 +426,18 @@ function windowSills(c: C, zu0: number): void {
   const trim = t === 'auto' ? (c.side.exterior ? 'both' : 'stool-apron') : t;
   const cs = c.r.casing;
   const W = c.W;
+  // Mulled units: sills meet at the mullion centre.
+  const xl = (xs: number): number => (c.o.mullL ? -(W / 2 + 1) : -xs);
+  const xr = (xs: number): number => (c.o.mullR ? W / 2 + 1 : xs);
   if (trim === 'stool-apron' || trim === 'both') {
     const cw = cs.interior && cs.style !== 'none' ? cs.width : 0;
     const xs = W / 2 - 0.5 + cw + 0.75;
-    rect(c, -xs, -c.h - 1.25, xs, zu0, { fill: FILL, stroke: S_THIN });
+    rect(c, xl(xs), -c.h - 1.25, xr(xs), zu0, { fill: FILL, stroke: S_THIN });
   }
   if ((trim === 'exterior' || trim === 'both') && c.side.exterior) {
     const ecw = cs.exterior && cs.extStyle !== 'none' ? cs.extWidth : 0;
     const xs = W / 2 - 0.5 + ecw + 1;
-    rect(c, -xs, c.h - 1.5, xs, c.h + 1.75, { fill: FILL, stroke: S_THIN });
+    rect(c, xl(xs), c.h - 1.5, xr(xs), c.h + 1.75, { fill: FILL, stroke: S_THIN });
   }
 }
 
@@ -574,7 +580,22 @@ function passThrough(c: C): void {
   line(c, -W / 2 + 0.75, 0, W / 2 - 0.75, 0, S_HIDDEN);
 }
 
+// ---------------------------------------------------------------------------
+// Mulled units
+
+function mulled(c: C): void {
+  const subs = mullComponents(c.o);
+  for (const sub of subs) drawOpening2d(c.app, c.d, sub, componentFrame(c.f, sub));
+  // The mullions between the components.
+  for (let k = 0; k + 1 < subs.length; k++) {
+    const xa = subs[k].offset + subs[k].width / 2 - c.o.offset;
+    const xb = subs[k + 1].offset - subs[k + 1].width / 2 - c.o.offset;
+    rect(c, xa, -c.h, xb, c.h, { fill: FILL, stroke: S_MED });
+  }
+}
+
 const PLAN: Record<StyleSpec['family'], (c: C) => void> = {
+  mulled,
   hinged,
   double: hinged,
   entry,

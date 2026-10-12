@@ -8,6 +8,7 @@ import type { Opening, PlanSettings } from '../../core/model';
 import { openingStyles, registerDefaultsSection, registerEstimator, registerSchedule, roomKind, type EstimateLine } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { roomName } from '../rooms/index';
+import { mullComponents } from './mulled';
 import { resolve, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
 import { archCurve, sizeCode } from './shapes';
 import { traits, type StyleSpec } from './styles';
@@ -56,6 +57,10 @@ export function collectOpenings(app: App): OpeningInfo[] {
 }
 
 function styleLabel(info: OpeningInfo): string {
+  if (info.spec.family === 'mulled') {
+    const parts = mullComponents(info.o).map((c) => openingStyles.get(c.style ?? '')?.label ?? specFor(c).label);
+    return `Mulled Unit (${parts.join(' + ')})`;
+  }
   const s = openingStyles.get(info.o.style ?? '') ?? openingStyles.get(info.spec.id);
   let label = s?.label ?? info.spec.label;
   if (info.r.pair && info.spec.family === 'hinged') label = `Double ${label}`;
@@ -358,7 +363,9 @@ export function estimateLines(app: App): EstimateLine[] {
     if (hit) hit.qty = round1(hit.qty + line.qty);
     else units.set(line.code, { ...line, qty: round1(line.qty) });
   };
-  for (const info of collectOpenings(app)) {
+  // Mulled units are priced as their doors and windows.
+  const infos = collectOpenings(app).flatMap((info) => (info.o.mulled ? mullComponents(info.o).map((sub) => ({ ...info, o: sub, spec: specFor(sub), r: resolve(sub) })) : [info]));
+  for (const info of infos) {
     const { o, spec, r, side } = info;
     const fam = spec.family;
     const isDoor = traits.isDoor(fam);

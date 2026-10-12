@@ -4,17 +4,22 @@
 // library door fills a doorway; Door/Window Defaults (interior / exterior,
 // per type, dynamic options); the swing handle; labels and schedule callouts.
 
+import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
 import { DrawingBuilder } from '../../core/drawing';
 import { addWall, emptyPlan, migrate, PlanStore, type Opening, type PlanData } from '../../core/model';
-import { commands, drawers, tools, type ToolPointer } from '../../core/registry';
+import { commands, drawers, schedules, tools, type Build3DContext, type ToolPointer } from '../../core/registry';
 import '../walls/index';
 import '../openings/index';
 import '../rooms/index';
 import './index';
+import { openingFrame } from '../openings/index';
 import { defaultsSource } from './defaults';
-import { editDefaults } from './props';
+import { buildOpening3d } from './model3d';
+import { canMull, explodeMulled, makeMulled, MULLION } from './mulled';
+import { drawOpening2d } from './plan2d';
+import { autoLabel, editDefaults } from './props';
 import { resolve } from './resolve';
 import { scheduleMarks } from './schedules';
 import { windowLabel } from './shapes';
@@ -260,5 +265,83 @@ describe('labels and schedule callouts', () => {
     const d2b = new DrawingBuilder('t');
     drawers.get('door-window-labels')!.draw(app, d2b, app.store.data.levels[0], { ghost: false, print: false, zoom: 1 });
     expect(d2b.prims.some((p) => p.k === 'text' && /^[DW]\d+$/.test(p.text))).toBe(false);
+  });
+});
+
+describe('mulled units', () => {
+  function twoWindows(): { app: TestApp; ids: string[] } {
+    const app = testApp();
+    app.setTool('window');
+    click(app, 100, -2);
+    const a = last(app).id;
+    click(app, 142, -2);
+    const b = last(app).id;
+    app.setTool('select');
+    return { app, ids: [a, b] };
+  }
+
+  it('Make Mulled Unit joins side-by-side windows into one unit with one label and one schedule row', () => {
+    const { app, ids } = twoWindows();
+    const [a, b] = ids.map((id) => app.store.opening(id)!);
+    expect(canMull([a, b])).toBe(true);
+    let unitId: string | null = null;
+    app.store.commit((d) => (unitId = makeMulled(d, ids)));
+    expect(app.store.data.openings).toHaveLength(1);
+    const unit = app.store.opening(unitId!)!;
+    expect(unit.mulled?.components).toHaveLength(2);
+    expect(unit.width).toBe(36 + MULLION + 36);
+    expect(unit.kind).toBe('window');
+    expect(autoLabel(unit)).toBe('6240 DH');
+    const rows = schedules.get('window-schedule')!.rows(app);
+    expect(rows).toHaveLength(1);
+    expect(String(rows[0].style)).toMatch(/^Mulled Unit \(Double-Hung Window \+ Double-Hung Window\)/);
+    // Drawn and built as its components, every mesh selecting the unit (or its wall).
+    const f = openingFrame(app, unit)!;
+    const d = new DrawingBuilder('t');
+    drawOpening2d(app, d, unit, f);
+    expect(d.prims.length).toBeGreaterThan(10);
+    const metas: { ref?: { id: string } }[] = [];
+    const ctx = {
+      app,
+      plan: app.store.data,
+      store: app.store,
+      add: (_o: unknown, m: { ref?: { id: string } }) => metas.push(m),
+      mat: () => new THREE.MeshStandardMaterial(),
+      prism: () => null,
+      addBlocker() {},
+      addWalkSurface() {},
+      addLight() {},
+      elevation: () => 0,
+      floorHoles: () => [],
+    } as unknown as Build3DContext;
+    buildOpening3d(ctx, unit, f);
+    expect(metas.length).toBeGreaterThan(2);
+    for (const m of metas) expect([unit.id, f.wall.id]).toContain(m.ref?.id);
+  });
+
+  it('a unit with a door is treated as a door; Explode Mulled Unit splits it again', () => {
+    const app = testApp();
+    app.setTool('door');
+    click(app, 100, 4);
+    const door = last(app).id;
+    app.runCommand('dwl.place.door-fixed');
+    click(app, 130, 4);
+    const side = last(app).id;
+    let unitId: string | null = null;
+    app.store.commit((d) => (unitId = makeMulled(d, [door, side])));
+    expect(app.store.opening(unitId!)!.kind).toBe('door');
+    expect(schedules.get('door-schedule')!.rows(app).some((r) => String(r.style).startsWith('Mulled Unit'))).toBe(true);
+    let out: string[] = [];
+    app.store.commit((d) => (out = explodeMulled(d, unitId!)));
+    expect(out).toHaveLength(2);
+    const parts = out.map((id) => app.store.opening(id)!).sort((p, q) => p.offset - q.offset);
+    expect(parts[1].offset - parts[1].width / 2 - (parts[0].offset + parts[0].width / 2)).toBeCloseTo(MULLION, 6);
+    expect(parts.map((p) => p.style)).toEqual(['door-half-lite', 'door-fixed']);
+  });
+
+  it('only mulls openings in one wall within 24"', () => {
+    const { app, ids } = twoWindows();
+    app.store.commit((d) => (d.openings.find((o) => o.id === ids[1])!.offset = 30));
+    expect(canMull(ids.map((id) => app.store.opening(id)!))).toBe(false);
   });
 });

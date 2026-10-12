@@ -12,6 +12,7 @@ import { wallHooks } from '../walls/index';
 import { leafLayout, type Rect } from './designs';
 import { M, Parts, type SlotInfo, type V3 } from './parts';
 import { storedDefaults } from './defaults';
+import { componentFrame, mullComponents } from './mulled';
 import { resolve, roomBeside, sideInfo, slotDefault, specFor, type Resolved, type SideInfo } from './resolve';
 import { archCurve, liteLines, offsetPolygon, offsetPolyline, openingOutline, shapeOutline, type PanePos } from './shapes';
 import type { LeafDesign, Slot, StyleSpec } from './styles';
@@ -43,6 +44,8 @@ export interface B {
 
 const JAMB = 0.75;
 const REVEAL = 0.5;
+/** Half the mullion between a mulled unit's components (see mulled.ts). */
+const MULL_HALF = 1;
 
 /** Lite grid and muntin width of the opening being built (set per opening). */
 let liteOpts: { cols: number; rows: number; muntin: number } = { cols: 0, rows: 0, muntin: 0.75 };
@@ -139,8 +142,8 @@ function cacheKey(ctx: Build3DContext, o: Opening, f: OpeningFrame, side: SideIn
   ]);
 }
 
-/** Build one opening into the 3D context. */
-export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame): void {
+/** Build one opening into the 3D context (`owner`: the mulled unit a component belongs to). */
+export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame, owner = o.id): void {
   if (ctx !== passCtx) startPass(ctx);
   const spec = specFor(o);
   const r = resolve(o, spec);
@@ -159,7 +162,8 @@ export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame)
   };
   let key = '';
   try {
-    key = cacheKey(ctx, o, f, side, r);
+    // A mulled unit is cheap itself; its components cache on their own.
+    if (spec.family !== 'mulled') key = cacheKey(ctx, o, f, side, r) + owner;
   } catch {
     key = '';
   }
@@ -205,7 +209,7 @@ export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame)
   FAMILY_BUILDERS[spec.family](b);
   if (r.rise > 0) archFill(b);
   if (r.shutters.style !== 'none' && side.exterior) shutters(b);
-  const meta = (extra: Partial<MeshMeta> = {}): MeshMeta => ({ layer: o.kind === 'window' ? 'windows' : 'doors', ref: { type: 'opening', id: o.id }, levelId: w.levelId, ...extra });
+  const meta = (extra: Partial<MeshMeta> = {}): MeshMeta => ({ layer: o.kind === 'window' ? 'windows' : 'doors', ref: { type: 'opening', id: owner }, levelId: w.levelId, ...extra });
   const { solid, glass } = P.meshes();
   if (solid) add(solid, meta());
   if (glass) add(glass, meta({ shadows: false }));
@@ -349,11 +353,14 @@ function casingFace(b: B, face: 1 | -1, style: CasingStyle, cw: number, opts: { 
     for (const [d0, d1, t0, t1] of strips) {
       const yb = opts.bottomPiece ? opts.legBottom - d0 : opts.legBottom;
       const legTop = arch ? b.sp : lintelOn ? yi : yi + d0;
-      P.box(-xi - d1, yb, z + t0, -xi - d0, legTop, z + t1, 'casing');
-      P.box(xi + d0, yb, z + t0, xi + d1, legTop, z + t1, 'casing');
+      // Mulled units: no leg at a mullion (the unit draws one shared mullion casing); the head runs to its centre.
+      if (!b.o.mullL) P.box(-xi - d1, yb, z + t0, -xi - d0, legTop, z + t1, 'casing');
+      if (!b.o.mullR) P.box(xi + d0, yb, z + t0, xi + d1, legTop, z + t1, 'casing');
+      const hx0 = b.o.mullL ? -W / 2 - MULL_HALF : -xi - d1;
+      const hx1 = b.o.mullR ? W / 2 + MULL_HALF : xi + d1;
       if (arch) P.prism(band(curve, d0, d1), z + t0, z + t1, 'casing');
-      else if (style !== 'craftsman' && !lintelOn) P.box(-xi - d1, yi + d0, z + t0, xi + d1, yi + d1, z + t1, 'casing');
-      if (opts.bottomPiece) P.box(-xi - d1, opts.legBottom - d1, z + t0, xi + d1, opts.legBottom - d0, z + t1, 'casing');
+      else if (style !== 'craftsman' && !lintelOn) P.box(hx0, yi + d0, z + t0, hx1, yi + d1, z + t1, 'casing');
+      if (opts.bottomPiece) P.box(b.o.mullL ? -W / 2 - MULL_HALF : -xi - d1, opts.legBottom - d1, z + t0, b.o.mullR ? W / 2 + MULL_HALF : xi + d1, opts.legBottom - d0, z + t1, 'casing');
     }
     if (style === 'craftsman' && !arch && !lintelOn) {
       const hb = cw * 1.3;
@@ -389,17 +396,20 @@ function windowSills(b: B, zu0: number): { stool: boolean } {
   const { P, W, h } = b;
   const c = b.r.casing;
   const stool = trim === 'stool-apron' || trim === 'both';
+  // Mulled units: stools, aprons and sills meet at the mullion centre.
+  const xl = (x: number): number => (b.o.mullL ? -W / 2 - MULL_HALF : -x);
+  const xr = (x: number): number => (b.o.mullR ? W / 2 + MULL_HALF : x);
   if (stool) {
     const cw = c.interior && c.style !== 'none' ? c.width : 0;
     const xs = W / 2 - REVEAL + cw + 0.75;
-    P.box(-xs, -0.75, -h - 1.25, xs, 0, zu0, 'casing');
+    P.box(xl(xs), -0.75, -h - 1.25, xr(xs), 0, zu0, 'casing');
     const xa = W / 2 - REVEAL + cw;
-    P.box(-xa, -0.75 - Math.max(2.5, cw * 0.9), -h - 0.6, xa, -0.75, -h, 'casing');
+    P.box(xl(xa), -0.75 - Math.max(2.5, cw * 0.9), -h - 0.6, xr(xa), -0.75, -h, 'casing');
   }
   if ((trim === 'exterior' || trim === 'both') && b.side.exterior) {
     const ecw = c.exterior && c.extStyle !== 'none' ? c.extWidth : 0;
     const xs = W / 2 - REVEAL + ecw + 1;
-    P.box(-xs, -1.25, h - 1.5, xs, 0, h + 1.75, 'casing');
+    P.box(xl(xs), -1.25, h - 1.5, xr(xs), 0, h + 1.75, 'casing');
   }
   return { stool };
 }
@@ -1438,7 +1448,48 @@ function buildNiche(b: B): void {
   if (c.interior && c.style !== 'none') casingFace(b, -1, c.style, c.width, { legBottom: REVEAL, bottomPiece: !(trim === 'stool-apron' || trim === 'both') });
 }
 
+// ---------------------------------------------------------------------------
+// Mulled units
+
+/** The components, with mullion posts and shared mullion casing between them and wall fill around shorter ones. */
+function buildMulled(b: B): void {
+  const { P, h, o } = b;
+  const subs = mullComponents(o);
+  for (const sub of subs) buildOpening3d(b.ctx, sub, componentFrame(b.f, sub), o.id);
+  const local = (sub: Opening): { x0: number; x1: number; y0: number; y1: number } => ({
+    x0: sub.offset - sub.width / 2 - o.offset,
+    x1: sub.offset + sub.width / 2 - o.offset,
+    y0: sub.sill - o.sill,
+    y1: sub.sill + sub.height - o.sill,
+  });
+  const fillSlots = { front: 'L', back: 'R', side: 'E' };
+  for (const sub of subs) {
+    const L = local(sub);
+    if (L.y1 < b.H - 0.01) b.wallP.prism(rectPoly(L.x0, L.y1, L.x1, b.H), -h, h, fillSlots);
+    if (L.y0 > 0.01) b.wallP.prism(rectPoly(L.x0, 0, L.x1, L.y0), -h, h, fillSlots);
+  }
+  for (let k = 0; k + 1 < subs.length; k++) {
+    const A = local(subs[k]);
+    const N = local(subs[k + 1]);
+    P.box(A.x1, 0, -h, N.x0, b.H, h, 'frame');
+    if (!subs[k].mullR) continue;
+    // One mullion casing over the joint on each face.
+    const yb = Math.min(A.y0, N.y0);
+    const yt = Math.min(A.y1, N.y1) - REVEAL;
+    const rk = resolve(subs[k]);
+    for (const face of [-1, 1] as const) {
+      const ext = face === 1 && b.side.exterior;
+      const on = ext ? rk.casing.exterior && rk.casing.extStyle !== 'none' : rk.casing.interior && rk.casing.style !== 'none';
+      if (!on) continue;
+      const cw = Math.max(2, Math.min(ext ? rk.casing.extWidth : rk.casing.width, 3.5));
+      const xm = (A.x1 + N.x0) / 2;
+      onFace(P, face, () => P.box(xm - cw / 2 - REVEAL, yb, h, xm + cw / 2 + REVEAL, yt, h + 0.75, 'casing'));
+    }
+  }
+}
+
 const FAMILY_BUILDERS: Record<StyleSpec['family'], (b: B) => void> = {
+  mulled: buildMulled,
   hinged: buildHinged,
   double: buildHinged,
   entry: buildEntry,

@@ -56,6 +56,8 @@ export function installSwingHandle(): void {
     const base = core?.(app, id) ?? [];
     const o = app.store.opening(id);
     const w = o && app.store.wall(o.wallId);
+    // Chief: mulled units can't be resized and have no swing handle (their doors swing on their own).
+    if (o?.mulled) return base.filter((h) => !h.secondary && h.kind !== 'edge');
     if (!o || !w || o.kind !== 'door') return base;
     const spec = specFor(o);
     if (!HINGED.has(spec.family)) return base;

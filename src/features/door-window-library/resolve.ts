@@ -9,7 +9,7 @@ import type { Opening, Wall } from '../../core/model';
 import { roomKind } from '../../core/registry';
 import { dynamicOption, keyForOpening, storedDefaults, type DefaultsKey, type DynamicOptions } from './defaults';
 import { defaultRise, effectiveRise } from './shapes';
-import { specOf, traits, type Slot, type StyleSpec } from './styles';
+import { MULLED_SPEC, specOf, traits, type Slot, type StyleSpec } from './styles';
 import {
   GLASS_MATERIAL,
   HARDWARE_MATERIAL,
@@ -95,6 +95,7 @@ export interface Resolved {
 const FALLBACK: StyleSpec = { id: '?', kind: 'door', label: 'Opening', category: 'Openings', order: 0, family: 'cased', defaults: { width: 36, height: 80, sill: 0 }, cost: 0 };
 
 export function specFor(o: Opening): StyleSpec {
+  if (o.mulled && o.mulled.components.length >= 2) return o.kind === MULLED_SPEC.kind ? MULLED_SPEC : { ...MULLED_SPEC, kind: o.kind };
   const s = specOf(o.style);
   if (s && s.kind === o.kind) return s;
   const def = o.kind === 'door' ? 'hinged' : o.kind === 'window' ? 'double-hung' : 'cased-opening';

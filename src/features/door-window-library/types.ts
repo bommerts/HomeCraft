@@ -64,8 +64,21 @@ export interface TreatmentSpec {
   color: string;
 }
 
+/** One door or window of a mulled unit, `x` inches from the unit's left (wall end a) edge. */
+export type MullComponent = Omit<Opening, 'id' | 'wallId' | 'offset' | 'mulled' | 'mullL' | 'mullR'> & { x: number };
+
+/** Chief's mulled unit: doors and windows joined into one unit with shared mullions [M p.609]. */
+export interface MullSpec {
+  components: MullComponent[];
+}
+
 declare module '../../core/model' {
   interface Opening {
+    /** A mulled unit (Make Mulled Unit): the opening spans its components. */
+    mulled?: MullSpec;
+    /** Internal, on a mulled unit's components while drawn or built: a mullion on the -x / +x side. */
+    mullL?: boolean;
+    mullR?: boolean;
     /** Doors: interior or exterior door (which Door Defaults it follows); absent = by the rooms. */
     location?: 'interior' | 'exterior';
     /** Show the door or window open in plan (doors default on) and in 3D views (doors on, windows off). */
@@ -265,6 +278,21 @@ export function sanitizeOpening(o: Opening): void {
   clampNum('nicheDepth', 1, 24);
   if (o.bowSections !== undefined) o.bowSections = Math.round(o.bowSections);
   if (o.labelText !== undefined && typeof o.labelText !== 'string') delete o.labelText;
+  delete o.mullL;
+  delete o.mullR;
+  if (o.mulled !== undefined) {
+    const m = o.mulled as Partial<MullSpec> | null;
+    const ok = (c: unknown): c is MullComponent => {
+      const x = c as Partial<MullComponent> | null;
+      return !!x && typeof x.style === 'string' && (x.kind === 'door' || x.kind === 'window' || x.kind === 'opening') && [x.x, x.width, x.height, x.sill].every((v) => Number.isFinite(v));
+    };
+    const comps = Array.isArray(m?.components) ? m.components.filter(ok) : [];
+    if (comps.length < 2) delete o.mulled;
+    else {
+      for (const c of comps) sanitizeOpening(c as unknown as Opening);
+      o.mulled = { components: comps };
+    }
+  }
   for (const k of ['garageWindows', 'reverseSides', 'showOpen2d', 'showOpen3d', 'swingBoth', 'tempered', 'fireDoor', 'egress', 'topSashOnly'] as const) {
     if (o[k] !== undefined && typeof o[k] !== 'boolean') delete o[k];
   }

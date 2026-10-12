@@ -35,7 +35,9 @@ export type Family =
   // openings
   | 'cased'
   | 'wrapped'
-  | 'pass-through';
+  | 'pass-through'
+  // mulled units
+  | 'mulled';
 
 export type LeafDesign = 'slab' | 'six-panel' | 'shaker' | 'full-lite' | 'half-lite' | 'louvered' | 'glass-slab' | 'craftsman' | 'barn' | 'flush-glass';
 
@@ -141,6 +143,9 @@ export const STYLE_SPECS: StyleSpec[] = [
 
 export const specs = new Map(STYLE_SPECS.map((s) => [s.id, s]));
 
+/** The spec of a mulled unit (not a library style: units are made from placed doors and windows). */
+export const MULLED_SPEC: StyleSpec = { id: 'mulled-unit', kind: 'window', label: 'Mulled Unit', category: 'Windows', order: 99, family: 'mulled', defaults: { width: 72, height: 48, sill: 32 }, casing: { style: 'none', interior: false, exterior: false }, sillTrim: 'none', cost: 0 };
+
 /** Window type abbreviations for automatic labels ("3040 DH") [M p.614]. */
 export const WINDOW_ABBR: Partial<Record<Family, string>> = {
   'win-fixed': 'FX',
@@ -183,10 +188,10 @@ export const traits = {
   glazed: (f: Family, design?: LeafDesign): boolean => {
     if (['cased', 'wrapped', 'pass-through', 'niche', 'bypass', 'pocket', 'bifold', 'barn'].includes(f)) return design === 'full-lite' || design === 'half-lite' || design === 'flush-glass';
     if (f === 'hinged' || f === 'double') return design === 'full-lite' || design === 'half-lite' || design === 'flush-glass' || design === 'glass-slab';
-    return true;
+    return f !== 'mulled';
   },
   /** Gets a door/opening style jamb (vs a window unit). */
-  hasHardware: (f: Family): boolean => !['cased', 'wrapped', 'pass-through', 'niche', 'win-fixed', 'shaped'].includes(f),
+  hasHardware: (f: Family): boolean => !['cased', 'wrapped', 'pass-through', 'niche', 'win-fixed', 'shaped', 'mulled'].includes(f),
 };
 
 /** Common sizes offered as presets: [width, height]. */

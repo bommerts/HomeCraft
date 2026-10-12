@@ -66,6 +66,7 @@ export function planPlacement(app: App, req: PlacementRequest): PlacementPlan | 
 }
 
 placementHooks.plan = planPlacement;
+placementHooks.title = (o) => (o.mulled ? 'Mulled Unit' : null);
 placementHooks.openDefaults = (app, toolId, style) => {
   const keys: DefaultsKey[] = [];
   if (style === null || toolId !== PLACE_OPENING_TOOL) {

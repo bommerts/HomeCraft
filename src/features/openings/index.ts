@@ -128,7 +128,8 @@ registerEntityType({
   id: 'opening',
   title: (app, id) => {
     const o = app.store.opening(id);
-    return o ? styleOf(o)?.label ?? (o.kind === 'door' ? 'Door' : o.kind === 'window' ? 'Window' : 'Opening') : 'Opening';
+    if (!o) return 'Opening';
+    return placementHooks.title?.(o) ?? styleOf(o)?.label ?? (o.kind === 'door' ? 'Door' : o.kind === 'window' ? 'Window' : 'Opening');
   },
   exists: (app, id) => !!app.store.opening(id),
   levelOf: (app, id) => app.store.levelIdOf(id),
@@ -556,6 +557,8 @@ export const placementHooks: {
   plan?: (app: App, req: PlacementRequest) => PlacementPlan | null;
   /** Open the defaults dialog that a tool uses (from its idle properties). */
   openDefaults?: (app: App, toolId: string, style: string | null) => void;
+  /** An opening's name when its style's label doesn't fit (e.g. "Mulled Unit"). */
+  title?: (o: Opening) => string | null;
 } = {};
 
 export interface PlacementToolSpec {

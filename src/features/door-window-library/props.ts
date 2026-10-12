@@ -13,6 +13,7 @@ import { formatLength } from '../../core/units';
 import { freeOffset } from '../openings/index';
 import { DYNAMIC_KEYS, keyForFamily, placedDefaults, typeInfo, type DefaultsKey, type DynamicOptions, type TypeDefaults } from './defaults';
 import { elevationSvg } from './elevation';
+import { explodeMulled, mullComponents, relayout } from './mulled';
 import { resolve, sideInfo, specFor, type Resolved } from './resolve';
 import { defaultRise, sizeCode, windowLabel } from './shapes';
 import { sizePresets, specs, traits, type StyleSpec } from './styles';
@@ -230,8 +231,13 @@ function preview(t: Target): Field {
   };
 }
 
-/** Chief's automatic label: size code, plus the type for windows ("3040 DH"). */
+/** Chief's automatic label: size code, plus the type for windows ("3040 DH"); a mulled unit's overall size. */
 export function autoLabel(o: Opening, spec: StyleSpec = specFor(o)): string {
+  if (spec.family === 'mulled') {
+    const fams = new Set(mullComponents(o).map((c) => specFor(c).family));
+    const [only] = [...fams];
+    return fams.size === 1 && o.kind === 'window' ? windowLabel(o.width, o.height, only) : sizeCode(o.width, o.height);
+  }
   return spec.kind === 'window' ? windowLabel(o.width, o.height, spec.family) : sizeCode(o.width, o.height);
 }
 
@@ -263,6 +269,7 @@ const WINDOW_UNIT = (fam: string): boolean => SASHED(fam) || fam === 'win-fixed'
 export function specGroups(t: Target): SpecGroup[] {
   const { app, o, spec, r } = t;
   const fam = spec.family;
+  if (fam === 'mulled') return mulledGroups(t);
   const door = traits.isDoor(fam);
   const isWindow = o.kind === 'window';
   const typeInf = t.defaults ? typeInfo.get(t.defaults) : undefined;
@@ -562,6 +569,71 @@ export function specGroups(t: Target): SpecGroup[] {
         { kind: 'info', label: 'Automatic label', value: autoLabel(o, spec) },
         { kind: 'text', label: 'Label text', value: o.labelText ?? '', set: (v) => t.edit((x) => (v.trim() ? (x.labelText = v.trim()) : delete x.labelText)) },
         { kind: 'info', label: 'Shown on', value: `Layer "${o.kind === 'window' ? (fam === 'niche' ? 'Wall Niches, Labels' : 'Windows, Labels') : 'Doors, Labels'}"` },
+      ],
+    });
+  }
+  return out;
+}
+
+/** A mulled unit: its components (style and width each), Treat as Door, Explode. */
+function mulledGroups(t: Target): SpecGroup[] {
+  const { app, o } = t;
+  const comps = mullComponents(o);
+  const fields: Field[] = [preview(t)];
+  comps.forEach((c, k) => {
+    const cs = specFor(c);
+    fields.push(
+      groupedSelect(`Unit ${k + 1}`, c.style ?? cs.id, styleGroups(c.kind), (id) =>
+        t.edit((x) => {
+          const comp = x.mulled?.components[k];
+          if (!comp) return;
+          applyStyle(comp as unknown as Opening, id);
+          relayout(x);
+        }),
+      ),
+      {
+        kind: 'length',
+        label: `Unit ${k + 1} width`,
+        value: c.width,
+        min: 6,
+        set: (v) =>
+          t.edit((x) => {
+            const comp = x.mulled?.components[k];
+            if (!comp) return;
+            comp.width = v;
+            relayout(x);
+          }),
+      },
+    );
+  });
+  const out: SpecGroup[] = [
+    { panel: 'General', title: 'Mulled Unit', fields },
+    {
+      panel: 'General',
+      title: 'Options',
+      fields: [
+        { kind: 'info', label: 'Size', value: `${formatLength(o.width)} × ${formatLength(o.height)}` },
+        { kind: 'info', label: 'Treat as Door', value: o.kind === 'door' ? 'Yes (the unit has a door)' : 'No' },
+        {
+          kind: 'button',
+          label: 'Explode Mulled Unit',
+          run: () => {
+            let ids: string[] = [];
+            app.store.commit((d) => (ids = explodeMulled(d, o.id)));
+            app.select(ids.map((id) => ({ type: 'opening', id })) as never);
+          },
+        },
+        { kind: 'button', label: 'Delete mulled unit', danger: true, run: () => app.editor.deleteSelection() },
+      ],
+    },
+  ];
+  if (!t.defaults) {
+    out.push({
+      panel: 'Label',
+      title: 'Label',
+      fields: [
+        { kind: 'info', label: 'Automatic label', value: autoLabel(o) },
+        { kind: 'text', label: 'Label text', value: o.labelText ?? '', set: (v) => t.edit((x) => (v.trim() ? (x.labelText = v.trim()) : delete x.labelText)) },
       ],
     });
   }

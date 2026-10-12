@@ -7,7 +7,8 @@
 import type { Vec2 } from '../../core/geometry';
 import type { Opening } from '../../core/model';
 import { leafLayout, type Rect } from './designs';
-import { resolve, type Resolved } from './resolve';
+import { mullComponents } from './mulled';
+import { resolve, specFor, type Resolved } from './resolve';
 import { liteLines, offsetPolygon, openingOutline, shapeOutline, type PanePos } from './shapes';
 import type { LeafDesign, StyleSpec } from './styles';
 import type { LiteStyle } from './types';
@@ -133,10 +134,24 @@ function sash(g: Svg, r: Rect, m: number, lites: LiteStyle, pos: PanePos): void 
 }
 
 /** Draw an opening's elevation into g (x centred, y up from its sill). */
-function drawElevation(g: Svg, spec: StyleSpec, r: Resolved, o: Pick<Opening, 'hingeAtB'>): void {
+function drawElevation(g: Svg, spec: StyleSpec, r: Resolved, o: Pick<Opening, 'hingeAtB'> & Partial<Opening>): void {
   const W = r.W;
   const H = r.H;
   const fam = spec.family;
+  if (fam === 'mulled' && o.mulled) {
+    // A mulled unit: each component in place, with the mullions between them.
+    const unit = o as Opening;
+    g.rect({ x0: -W / 2, y0: 0, x1: W / 2, y1: H }, LEAF, INK, 0.8);
+    for (const sub of mullComponents(unit)) {
+      const cs = specFor(sub);
+      const dx = sub.offset - unit.offset;
+      const dy = sub.sill - unit.sill;
+      g.parts.push(`<g transform="translate(${dx.toFixed(2)} ${(-dy).toFixed(2)})">`);
+      drawElevation(g, cs, resolve(sub, cs), sub);
+      g.parts.push('</g>');
+    }
+    return;
+  }
   const outline = openingOutline(W, H, r.arch, r.rise, 32);
   const hingeLeft = !o.hingeAtB;
   // Casing.
