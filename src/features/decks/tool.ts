@@ -217,7 +217,7 @@ export function deckTool(kind: DeckKind, order: number, icon: string): Tool {
       st.rect
         ? 'Release at the opposite corner.'
         : st.pts.length
-          ? 'Click the next corner (snaps to wall faces). Click the first corner, double-click, Enter or right-click to finish; Backspace removes a corner; Esc cancels. Shift = free angle.'
+          ? 'Click the next corner (snaps to wall faces). Click the first corner, double-click, Enter or right-click to finish; Backspace removes a corner; Esc cancels. Shift: 45°/90° only; Ctrl: any angle.'
           : `Drag a rectangle for the ${label.toLowerCase()}, or click its corners. Edges against the house get no railing.`,
     deactivate: () => reset(),
     pointerDown(app, e) {

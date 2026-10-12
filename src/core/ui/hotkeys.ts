@@ -65,8 +65,8 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   // 3D
   'view3d.spin': ['Ctrl+Alt+S'],
   // Help
+  // F1 is Launch Help; Create Hotkey List has no default key.
   'help.launch': ['F1'],
-  'help.keys': ['F1'],
 };
 
 /**

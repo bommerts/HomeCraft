@@ -319,7 +319,7 @@ registerTool({
   menu: 'Annotate/Text',
   order: 103,
   icon: ICONS.arrow,
-  hint: () => (arrowState.pts.length ? 'Click more points; double-click, Enter or right-click puts the arrowhead on the last point. Shift = any angle.' : 'Click where the arrow starts.'),
+  hint: () => (arrowState.pts.length ? 'Click more points; double-click, Enter or right-click puts the arrowhead on the last point. Shift: 45°/90° only; Ctrl: any angle.' : 'Click where the arrow starts.'),
   deactivate(app) {
     finishArrow(app);
   },

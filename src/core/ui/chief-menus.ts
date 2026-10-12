@@ -203,6 +203,7 @@ const EDIT: MenuSpec[] = [
   S,
   I('Cu&t', 'edit.cut'),
   I('&Copy', 'edit.copy'),
+  I('Copy and Paste &in Place', 'edit.copyPasteInPlace'),
   M('&Paste', [I('&Paste', 'edit.paste'), I('Paste &Hold Position', 'edit.pasteHold'), X('Paste &Special…'), I('&Duplicate', 'edit.duplicate')]),
   I('&Delete', 'edit.delete'),
   I('Delete &Objects…', 'edit.deleteObjects'),
@@ -1073,6 +1074,7 @@ export function fallbackPath(oldPath: string, label = ''): string[] {
  */
 export const PLACED_ELSEWHERE: Readonly<Record<string, string>> = {
   'tool:place-object': 'internal: Library Browser placement mode',
+  'tool:paste-mode': 'internal: Edit > Paste mode (click to place the clipboard)',
   'tool:edit-p2p-move': 'Edit Toolbar: Point to Point Move click mode',
   'tool:edit-center': 'Edit Toolbar: Center Objects click mode',
   'tool:edit-break': 'Edit Toolbar: Break Line click mode',

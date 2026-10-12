@@ -403,6 +403,7 @@ function chainTool(opts: { id: string; label: string; order: number; icon: strin
     if (close && clean.length >= 3) addShape(app, newShape(app, 'polyline', clean, { closed: true }));
     else addShape(app, newShape(app, 'polyline', clean));
   };
+  let linePress: { x: number; y: number } | null = null;
   const place = (app: App, p: Vec2): void => {
     const last = st.pts[st.pts.length - 1];
     if (last && dist(last, p) < 0.05) return;
@@ -428,8 +429,8 @@ function chainTool(opts: { id: string; label: string; order: number; icon: strin
       !st.pts.length
         ? `Click to start the ${opts.polyline ? 'polyline' : 'line'}.`
         : opts.polyline
-          ? 'Click the next point (or type a length and Enter). Click the first point to close; double-click, right-click or Enter finishes. Shift = any angle.'
-          : 'Click the end point (or type a length and Enter); lines continue from there. Right-click, double-click or Esc stops. Shift = any angle.',
+          ? 'Click the next point (or type a length and Enter). Click the first point to close; double-click, right-click or Enter finishes. Shift: 45°/90° only; Ctrl: any angle.'
+          : 'Click the end point (or type a length and Enter); lines continue from there. Right-click, double-click or Esc stops. Shift: 45°/90° only; Ctrl: any angle.',
     deactivate: (app) => finish(app),
     pointerDown(app, e) {
       if (e.button === 2) {
@@ -440,10 +441,21 @@ function chainTool(opts: { id: string; label: string; order: number; icon: strin
       const last = st.pts[st.pts.length - 1];
       const s = annoSnap(app, e.p, { from: last ?? null, free: e.shift });
       place(app, s.point);
+      linePress = opts.polyline ? null : { ...e.screen };
     },
     pointerMove(app, e) {
       const last = st.pts[st.pts.length - 1];
       st.hover = annoSnap(app, e.p, { from: last ?? null, free: e.shift });
+    },
+    // Chief: Draw Line is click-and-drag; releasing ends the line (clicking each end still works).
+    pointerUp(app, e) {
+      const press = linePress;
+      linePress = null;
+      if (!press || e.button !== 0 || !st.pts.length) return;
+      if (Math.hypot(e.screen.x - press.x, e.screen.y - press.y) <= 6) return;
+      const last = st.pts[st.pts.length - 1];
+      place(app, annoSnap(app, e.p, { from: last ?? null, free: e.shift }).point);
+      finish(app);
     },
     doubleClick: (app) => finish(app),
     keyDown(app, e) {

@@ -217,7 +217,7 @@ function stairTool(o: ToolOpts): void {
     key: o.key,
     order: o.order,
     icon: o.icon,
-    hint: () => (st.down ? 'Release to place. Esc cancels.' : `${o.hint} R rotates 90°. Shift = free angle.`),
+    hint: () => (st.down ? 'Release to place. Esc cancels.' : `${o.hint} R rotates 90°. Shift: 45°/90° only; Ctrl: any angle.`),
     deactivate: () => {
       reset();
       st.cur = null;

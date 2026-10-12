@@ -575,6 +575,18 @@ registerEditTool({
   run: () => setCopyMode(copyMode === 'once' ? 'off' : 'once'),
 });
 registerEditTool({
+  id: 'edit.pasteHoldPosition',
+  label: 'Paste Hold Position',
+  icon: 'edit.pasteHold',
+  order: 65,
+  views: ['plan'],
+  description: 'Paste the clipboard at the position it was copied from.',
+  enabled: (app) => app.editor.canPaste,
+  run: (app) => {
+    if (commands.get('edit.pasteHold')) app.runCommand('edit.pasteHold');
+  },
+});
+registerEditTool({
   id: 'edit.delete',
   label: 'Delete',
   order: 40,

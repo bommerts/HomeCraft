@@ -48,7 +48,7 @@ function allLayoutItems(): { ids: string[]; missing: string[]; families: import(
 describe('toolbar layout', () => {
   it('places every registered toolbar tool (only internal modes are left out)', () => {
     const placed = layout.placedIds();
-    const internal = (id: string): boolean => id === 'place-object' || id.startsWith('edit-');
+    const internal = (id: string): boolean => id === 'place-object' || id === 'paste-mode' || id.startsWith('edit-');
     const unplaced = reg.tools
       .all()
       .map((t) => t.id)

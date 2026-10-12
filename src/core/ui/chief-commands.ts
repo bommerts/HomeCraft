@@ -258,6 +258,42 @@ registerCommand({
     app.editor.paste();
   },
 });
+registerCommand({
+  id: 'help.launch',
+  label: 'Launch Help',
+  menu: 'Help',
+  order: 0,
+  key: 'F1',
+  description: 'How the program window works, with a link to the hotkey list.',
+  run: async (app) => {
+    const res = await app.ui.dialog({
+      title: 'Open 3D House Designer Help',
+      width: '520px',
+      body:
+        'The window works like Chief Architect: menus and two toolbar rows at the top (parent buttons open their child tools in the Child Tool Palette, or in a drop-down list), view tabs in the middle, side windows (Library Browser, Project Browser, Active Layer Display Options) at the sides, and the Edit Toolbar and status bar at the bottom.\n\n' +
+        'Select an object to see its Edit Toolbar; double-click it (or Ctrl+E) to open its Specification dialog. Double-click a toolbar button for its defaults. Esc cancels, or goes back to the previous tool. Tool Search (top right) finds any tool or command by name.',
+      buttons: [
+        { id: 'keys', label: 'Create Hotkey List' },
+        { id: 'ok', label: 'OK', primary: true },
+      ],
+    });
+    if (res === 'keys' && commands.get('help.keys')) app.runCommand('help.keys');
+  },
+});
+registerCommand({
+  id: 'edit.copyPasteInPlace',
+  label: 'Copy and Paste in Place',
+  menu: 'Edit',
+  order: 11.5,
+  description: 'Make a copy of the selection at the same location and leave the copy selected (not for walls, railings or fencing).',
+  enabled: (app) =>
+    planShowing(app) && app.selection.length > 0 && !app.selection.some((r) => r.type === 'wall' || /fenc|railing/i.test(r.type)),
+  run: (app) => {
+    if (!app.editor.copySelection()) return;
+    (app.editor as unknown as { pasteCount: number }).pasteCount = -1;
+    app.editor.paste();
+  },
+});
 for (const [mode, label, desc] of [
   ['orbit', 'Mouse-Orbit Camera', 'Left-drag orbits the camera around the model.'],
   ['pan', 'Mouse-Pan Camera', 'Left-drag moves the camera without turning it.'],

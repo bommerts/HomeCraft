@@ -6,6 +6,7 @@
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
+import { holdAngles } from '../../core/editor2d';
 import { add, closestOnSegment, dist, dot, lineIntersect, scale, sub, type Vec2 } from '../../core/geometry';
 import { anchorWorld } from './data';
 import { faceAnchor, faceLines, snapCandidates, type AnchorWorld, type SnapCandidate, type SnapKind } from './anchors';
@@ -26,7 +27,7 @@ function candidates(world: AnchorWorld): SnapCandidate[] {
   return c;
 }
 
-/** Snap a plan point for an annotation tool. `from` enables 15° angle steps (Shift = free). */
+/** Snap a plan point for an annotation tool. `from` enables 15° angle steps (Chief hold keys: Shift 45°/90°, Ctrl free). */
 export function annoSnap(app: App, p: Vec2, opts: { from?: Vec2 | null; free?: boolean; objects?: boolean } = {}): AnnoSnap {
   const tol = SNAP_PX / Math.max(app.editor.zoom, 0.01);
   const world = anchorWorld(app, app.levelId);
@@ -42,9 +43,10 @@ export function annoSnap(app: App, p: Vec2, opts: { from?: Vec2 | null; free?: b
   }
   if (best) return { point: { ...best.p }, kind: best.kind, anchor: best.anchor };
   const faces = faceLines(world);
-  if (opts.from && !opts.free) {
+  const ha = holdAngles(opts.free);
+  if (opts.from && !ha.free) {
     const from = opts.from;
-    const step = Math.PI / 12;
+    const step = ha.step ?? Math.PI / 12;
     const ang = Math.round(Math.atan2(p.y - from.y, p.x - from.x) / step) * step;
     const dir = { x: Math.cos(ang), y: Math.sin(ang) };
     const q = add(from, scale(dir, Math.max(0, dot(sub(p, from), dir))));

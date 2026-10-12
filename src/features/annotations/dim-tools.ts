@@ -104,6 +104,9 @@ function manualDim(app: App, m: Vec2): Omit<Dimension, 'id'> | null {
   return dim;
 }
 
+/** Where the first point was pressed (a drag from it to a release sets the second point). */
+let manualPress: { x: number; y: number } | null = null;
+
 const manualTool: Tool = {
   id: 'dim-manual',
   label: 'Manual Dimension',
@@ -116,7 +119,7 @@ const manualTool: Tool = {
     !manual.a
       ? 'Click the first point to dimension (snaps to wall corners and surfaces, door/window sides and centres, object corners).'
       : !manual.b
-        ? 'Click the second point. Shift = any angle. Esc goes back.'
+        ? 'Click the second point. Shift: 45°/90° only; Ctrl: any angle. Esc goes back.'
         : 'Move to place the dimension line, then click. Esc goes back.',
   deactivate: () => resetManual(),
   pointerDown(app, e) {
@@ -127,6 +130,7 @@ const manualTool: Tool = {
     if (isRepeatPress(e)) return;
     if (!manual.a) {
       manual.a = annoSnap(app, e.p);
+      manualPress = { ...e.screen };
       return;
     }
     if (!manual.b) {
@@ -143,6 +147,17 @@ const manualTool: Tool = {
   pointerMove(app, e) {
     manual.mouse = e.p;
     if (!manual.b) manual.hover = annoSnap(app, e.p, { from: manual.a?.point ?? null, free: e.shift });
+  },
+  // Chief: click and drag between the two points; releasing sets the second point (a click still works too).
+  pointerUp(app, e) {
+    const press = manualPress;
+    manualPress = null;
+    if (!press || !manual.a || manual.b || e.button !== 0) return;
+    if (Math.hypot(e.screen.x - press.x, e.screen.y - press.y) <= 6) return;
+    const s = annoSnap(app, e.p, { from: manual.a.point, free: e.shift });
+    if (dist(s.point, manual.a.point) < 0.5) return;
+    manual.b = s;
+    manual.hover = null;
   },
   keyDown(_app, e) {
     if (e.key === 'Escape' && (manual.a || manual.b)) {

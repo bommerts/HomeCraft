@@ -66,7 +66,8 @@ registerCommand({
   order: 12,
   key: 'Ctrl+V',
   enabled: (app) => planShowing(app) && app.editor.canPaste,
-  run: (app) => app.editor.paste(),
+  // Chief: Paste turns on Paste mode; a click in the plan places the copy (Paste Hold Position pastes in place).
+  run: (app) => app.editor.beginPasteMode(),
 });
 registerCommand({ id: 'edit.duplicate', label: 'Duplicate', menu: 'Edit', order: 13, key: 'Ctrl+D', enabled: hasSel, run: (app) => app.editor.duplicate() });
 registerCommand({ id: 'edit.delete', label: 'Delete', menu: 'Edit', order: 14, key: 'Delete', enabled: hasSel, run: (app) => app.editor.deleteSelection() });

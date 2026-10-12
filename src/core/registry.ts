@@ -179,8 +179,10 @@ export function registerProps(p: PropsProvider): void {
 export interface SnapOptions {
   /** Angle-snap relative to this point (15° steps), with lengths rounded to the grid. */
   from?: Vec2 | null;
-  /** Disable angle snapping (e.g. Shift held). */
+  /** Disable angle snapping (Chief: Ctrl held while drawing = unrestricted). */
   free?: boolean;
+  /** Angle-snap step in radians (default 15°; Chief: Shift held restricts to 45°/90°, use Math.PI / 4). */
+  angleStep?: number;
   /** Snap to wall joints / points on walls / registered snap points. Default true. */
   joints?: boolean;
   walls?: boolean;

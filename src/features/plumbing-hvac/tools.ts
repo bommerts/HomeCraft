@@ -1,5 +1,5 @@
 // The Pipe and Duct tools: click points to draw a run. Legs snap orthogonal
-// (Shift = any angle); clicking a pipe end, a fixture connection or another
+// (Shift: 45°/90° only; Ctrl: any angle); clicking a pipe end, a fixture connection or another
 // run adds the elbow needed to get there squarely. Each click is one undo
 // step; double-click, right-click or Esc finishes. Typing a length and Enter
 // places the next point at that distance. Starting on the free end of a run
@@ -161,7 +161,7 @@ function runTool(opts: ToolOpts): Tool {
     cursor: 'crosshair',
     hint: (app) =>
       last(app)
-        ? `Click the next point (or type a length and press Enter). Legs stay square; Shift = any angle. Double-click, right-click or Esc finishes the ${word}.`
+        ? `Click the next point (or type a length and press Enter). Legs stay square; Shift: 45°/90° only; Ctrl: any angle. Double-click, right-click or Esc finishes the ${word}.`
         : `Click to start a ${kindInfo(opts.settings.kind).label.toLowerCase()} ${word}. Start on the end of a matching ${word} to continue it. Set the system and size in Properties.`,
     activate(app) {
       app.ui.showPanel('properties');

@@ -312,7 +312,7 @@ registerTool({
   icon: '<svg viewBox="0 0 16 16"><rect x="1.5" y="5.5" width="13" height="5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.6 1.4"/></svg>',
   hint: () =>
     tool.start
-      ? 'Click the beam’s other end, or type a length and press Enter. Shift = free angle. Esc cancels.'
+      ? 'Click the beam’s other end, or type a length and press Enter. Shift: 45°/90° only; Ctrl: any angle. Esc cancels.'
       : 'Click the start of a beam (it hangs from the ceiling; set its size in the Properties panel).',
   deactivate: (app) => resetTool(app),
   pointerDown(app, e) {

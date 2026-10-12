@@ -80,6 +80,12 @@ export interface EditPrefs {
   wallFill: 'none' | 'solid';
   /** View > Color: off draws the plan in grayscale. */
   color: boolean;
+  /** Marquee Select (Preferences > Edit): objects entirely inside, touched, or whose centre is inside. Chief default: contained. */
+  marquee: 'contained' | 'intersected' | 'center';
+  /** View > Coordinate System Indicator: Floating (lower-left axes), Fixed (axes at the origin), Origin (crosshair). */
+  axesFloating: boolean;
+  axesFixed: boolean;
+  axesOrigin: boolean;
 }
 
 export const DEFAULT_EDIT_PREFS: EditPrefs = {
@@ -89,6 +95,10 @@ export const DEFAULT_EDIT_PREFS: EditPrefs = {
   crosshairSize: 100,
   wallFill: 'none',
   color: true,
+  marquee: 'contained',
+  axesFloating: true,
+  axesFixed: false,
+  axesOrigin: false,
 };
 
 export const VIEW_COLORS_KEY = 'viewColors';
@@ -121,6 +131,10 @@ export function resolveEditPrefs(stored: unknown): EditPrefs {
     crosshairSize: Number.isFinite(ch) ? Math.max(1, Math.min(100, Math.round(ch))) : DEFAULT_EDIT_PREFS.crosshairSize,
     wallFill: s.wallFill === 'solid' ? 'solid' : 'none',
     color: typeof s.color === 'boolean' ? s.color : true,
+    marquee: s.marquee === 'intersected' || s.marquee === 'center' ? s.marquee : 'contained',
+    axesFloating: typeof s.axesFloating === 'boolean' ? s.axesFloating : true,
+    axesFixed: s.axesFixed === true,
+    axesOrigin: s.axesOrigin === true,
   };
 }
 

@@ -68,15 +68,39 @@ export type PressHook = (app: App, e: ToolPointer, hit: EntityRef | null) => (()
 interface Clipboard {
   levelId: string;
   items: { type: string; data: unknown }[];
+  /** Centre of the copied objects (Paste mode places it under the pointer). */
+  center: Vec2 | null;
 }
 
 type Pending =
   | { kind: 'handle'; handle: Handle; start: Vec2; startScreen: Vec2; session?: DragSession | null }
   | { kind: 'hook'; begin: () => DragSession | null; hit: EntityRef | null; start: Vec2; startScreen: Vec2; session?: DragSession | null }
   | { kind: 'move'; ref: EntityRef; start: Vec2; startScreen: Vec2; wasSelected: boolean; session?: DragSession | null }
-  | { kind: 'marquee'; hit: EntityRef | null; shift: boolean; start: Vec2; startScreen: Vec2; rect?: Rect; crossing?: boolean };
+  | { kind: 'marquee'; hit: EntityRef | null; mod: SelectMod; start: Vec2; startScreen: Vec2; rect?: Rect };
+
+/** Chief's selection modifiers [M p.260]: Shift or Ctrl adds; Ctrl on a selected object (or a Ctrl+marquee) toggles. */
+type SelectMod = 'replace' | 'add' | 'toggle';
 
 const refKey = (r: EntityRef): string => `${r.type}:${r.id}`;
+
+/**
+ * Chief's hold keys while drawing or dragging [M p.195] (§5.1): Ctrl =
+ * unrestricted (no angle snap), Shift = restrict to 45°/90°. Tools written
+ * for the old rule pass `free: e.shift`; snapping maps that here, so every
+ * tool follows Chief without changes. Updated from each plan pointer event.
+ */
+const hold = { shift: false, ctrl: false };
+
+/** The angle-snap options in force for a caller's `free` flag under Chief's hold keys. */
+export function holdAngles(free: boolean | undefined, step?: number): { free: boolean; step: number | undefined } {
+  return {
+    free: hold.ctrl || (!!free && !hold.shift),
+    step: hold.shift ? Math.PI / 4 : step,
+  };
+}
+
+/** Modes that are not "tools" in the Esc history (Zoom / Pan Window return by themselves; Paste mode). */
+const TRANSIENT_TOOLS = new Set(['window-zoom', 'window-pan', 'paste-mode']);
 const sameRef = (a: EntityRef | null | undefined, b: EntityRef | null | undefined): boolean => !!a && !!b && a.type === b.type && a.id === b.id;
 
 export class PlanEditor {
@@ -101,6 +125,10 @@ export class PlanEditor {
   onContextClick: ((e: ToolPointer, client: Vec2, hit: EntityRef | null, toolBusy: boolean) => void) | null = null;
 
   private toolId = 'select';
+  /** Chief's tool history: Esc with nothing to cancel goes back, Shift+Esc forward (last 100 tools). */
+  private toolBack: string[] = [];
+  private toolFwd: string[] = [];
+  private historyLock = false;
   private sel: EntityRef[] = [];
   private hover: EntityRef | null = null;
   private selectionListeners: (() => void)[] = [];
@@ -230,8 +258,13 @@ export class PlanEditor {
     return this.sel.some((r) => sameRef(r, ref));
   }
 
-  setTool(id: string): void {
+  setTool(id: string, opts: { history?: boolean } = {}): void {
     if (!tools.get(id)) return;
+    if (!this.historyLock && opts.history !== false && id !== this.toolId && !TRANSIENT_TOOLS.has(this.toolId)) {
+      this.toolBack.push(this.toolId);
+      if (this.toolBack.length > 100) this.toolBack.shift();
+      this.toolFwd = [];
+    }
     const old = tools.get(this.toolId);
     this.cancelPending();
     // Drawing tools start with nothing selected, so editing keys (Delete,
@@ -256,6 +289,30 @@ export class PlanEditor {
     for (const fn of this.toolListeners) fn();
     this.updateStatus();
     this.requestDraw();
+  }
+
+  /** The tool active before the current one (Paste mode returns to it). */
+  get previousTool(): string {
+    return this.toolBack[this.toolBack.length - 1] ?? 'select';
+  }
+
+  /** Esc with nothing to cancel: the previously used tool (Shift+Esc: the next one). Returns false at the end of the history. */
+  stepToolHistory(dir: -1 | 1): boolean {
+    const from = dir < 0 ? this.toolBack : this.toolFwd;
+    const to = dir < 0 ? this.toolFwd : this.toolBack;
+    while (from.length) {
+      const id = from.pop()!;
+      if (!tools.get(id) || id === this.toolId) continue;
+      if (!TRANSIENT_TOOLS.has(this.toolId)) to.push(this.toolId);
+      this.historyLock = true;
+      try {
+        this.app.setTool(id);
+      } finally {
+        this.historyLock = false;
+      }
+      return true;
+    }
+    return false;
   }
 
   screenToPlan(sx: number, sy: number): Vec2 {
@@ -432,11 +489,12 @@ export class PlanEditor {
       }
       return best;
     };
-    if (opts.from && !opts.free) {
+    const ha = holdAngles(opts.free, opts.angleStep);
+    if (opts.from && !ha.free) {
       const from = opts.from;
       const delta = sub(p, from);
       const L = Math.round(dist(p, from) / g) * g;
-      const step = Math.PI / 12;
+      const step = ha.step && ha.step > 0 ? ha.step : Math.PI / 12;
       const ang = Math.round(Math.atan2(delta.y, delta.x) / step) * step;
       const q = v(from.x + Math.cos(ang) * L, from.y + Math.sin(ang) * L);
       q.x = Math.abs(q.x - Math.round(q.x)) < 1e-6 ? Math.round(q.x) : q.x;
@@ -456,6 +514,8 @@ export class PlanEditor {
   }
 
   private pointer(e: PointerEvent | MouseEvent, button = e.button): ToolPointer {
+    hold.shift = e.shiftKey;
+    hold.ctrl = e.ctrlKey || e.metaKey;
     const screen = this.local(e);
     const p = this.screenToPlan(screen.x, screen.y);
     return {
@@ -651,14 +711,17 @@ export class PlanEditor {
     if (ctrl || e.altKey) return false;
     // While a drag is in progress only Esc (cancel) applies; other edits would
     // interleave with the drag's preview and scramble the undo history.
-    if (this.dragging && e.key !== 'Escape') return ['Delete', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'r', 'R'].includes(e.key);
+    if (this.dragging && e.key !== 'Escape') return ['Delete', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key);
     switch (e.key) {
       case 'Escape':
+        // Chief: Cancel Selection / Previous Command. With nothing to cancel,
+        // Esc activates the previously used tool (Shift+Esc the next one).
         if (this.cancelPending()) return true;
         if (this.sel.length) {
           this.setSelection(null);
           return true;
         }
+        if (this.stepToolHistory(e.shiftKey ? 1 : -1)) return true;
         if (this.toolId !== 'select') {
           this.app.setTool('select');
           return true;
@@ -673,16 +736,20 @@ export class PlanEditor {
       case 'ArrowRight':
       case 'ArrowUp':
       case 'ArrowDown': {
-        if (!this.sel.length) return false;
+        if (!this.sel.length) {
+          // Chief: with nothing selected an arrow key pans the view (a quarter of the window).
+          const w = this.canvas.clientWidth / this.zoom / 4;
+          const h = this.canvas.clientHeight / this.zoom / 4;
+          const pan = { ArrowLeft: v(-w, 0), ArrowRight: v(w, 0), ArrowUp: v(0, -h), ArrowDown: v(0, h) }[e.key];
+          this.origin = v(this.origin.x + pan.x, this.origin.y + pan.y);
+          this.requestDraw();
+          return true;
+        }
         const s = e.shiftKey ? 12 : 1;
         const d = { ArrowLeft: v(-s, 0), ArrowRight: v(s, 0), ArrowUp: v(0, -s), ArrowDown: v(0, s) }[e.key];
         this.translateSelection(d);
         return true;
       }
-      case 'r':
-      case 'R':
-        if (!this.sel.length) return false;
-        return this.rotateSelection(e.shiftKey ? -Math.PI / 2 : Math.PI / 2);
     }
     return false;
   }
@@ -695,6 +762,11 @@ export class PlanEditor {
 
   /** Cancel an in-progress drag/marquee. Returns true if there was one. */
   cancelPending(): boolean {
+    // Paste mode's preview is dropped too (a command must never see or save it); it reappears on the next move.
+    if (this.pasteMode?.delta && this.app.store.previewing) {
+      this.app.store.cancelPreview();
+      this.pasteMode = { delta: null, created: [] };
+    }
     const p = this.pending;
     if (!p) return false;
     this.pending = null;
@@ -766,9 +838,68 @@ export class PlanEditor {
       if (data !== undefined && data !== null) items.push({ type: r.type, data: JSON.parse(JSON.stringify(data)) });
     }
     if (!items.length) return false;
-    this.clipboard = { levelId: this.app.levelId, items };
+    this.clipboard = { levelId: this.app.levelId, items, center: refsCenter(this.prims, selection) };
     this.pasteCount = 0;
     return true;
+  }
+
+  // --- Paste mode (Chief [M p.198]): Edit > Paste turns it on; a click places the clipboard there.
+
+  private pasteMode: { delta: Vec2 | null; created: EntityRef[] } | null = null;
+
+  /** Edit > Paste: start Paste mode (the clipboard follows the pointer; click to place, Esc cancels). */
+  beginPasteMode(): void {
+    if (!this.clipboard?.items.length) return;
+    this.app.setTool('paste-mode');
+  }
+
+  /** @internal paste-mode tool */
+  pasteModeStart(): void {
+    this.pasteMode = { delta: null, created: [] };
+  }
+
+  /** @internal paste-mode tool: show the clipboard with its centre at `p` (a preview, nothing committed). */
+  pasteModeMove(p: Vec2): void {
+    const pm = this.pasteMode;
+    const clip = this.clipboard;
+    if (!pm || !clip) return;
+    const grid = Number(this.app.prefs.get('grid')) || 1;
+    const c = clip.center ?? p;
+    const delta = v(Math.round((p.x - c.x) / grid) * grid, Math.round((p.y - c.y) / grid) * grid);
+    if (pm.delta && pm.delta.x === delta.x && pm.delta.y === delta.y) return;
+    const store = this.app.store;
+    if (store.previewing) store.cancelPreview();
+    store.beginPreview();
+    const created: EntityRef[] = [];
+    try {
+      store.preview((d) => {
+        for (const it of clip.items) {
+          const t = entityTypes.get(it.type);
+          const id = t?.paste?.(d, JSON.parse(JSON.stringify(it.data)), this.app.levelId, delta);
+          if (id) created.push({ type: it.type, id });
+        }
+      });
+    } catch (err) {
+      console.error(err);
+    }
+    pm.delta = delta;
+    pm.created = created;
+  }
+
+  /** @internal paste-mode tool: commit the copy where it is shown. Returns the new objects. */
+  pasteModeCommit(): EntityRef[] {
+    const pm = this.pasteMode;
+    const store = this.app.store;
+    if (!pm || !store.previewing) return [];
+    store.endPreview();
+    this.pasteMode = { delta: null, created: [] };
+    return pm.created.filter((r) => entityTypes.get(r.type)?.exists(this.app, r.id));
+  }
+
+  /** @internal paste-mode tool: drop the preview. */
+  pasteModeCancel(): void {
+    if (this.pasteMode && this.app.store.previewing) this.app.store.cancelPreview();
+    this.pasteMode = null;
   }
 
   get canPaste(): boolean {
@@ -972,7 +1103,8 @@ export class PlanEditor {
     const hit = this.hitAt(e.p);
     const hitRef = hit?.ref ?? null;
     this.selectClick = e.p;
-    if (!e.shift) {
+    const mod: SelectMod = e.ctrl ? 'toggle' : e.shift ? 'add' : 'replace';
+    if (mod === 'replace') {
       for (const hook of this.pressHooks) {
         let begin: (() => DragSession | null) | null = null;
         try {
@@ -987,8 +1119,8 @@ export class PlanEditor {
       }
     }
     if (hit && hitRef && (hit.pick ?? 0) > 0) {
-      if (e.shift) {
-        this.setSelection(this.isSelected(hitRef) ? this.sel.filter((r) => !sameRef(r, hitRef)) : [...this.sel, hitRef]);
+      if (mod !== 'replace') {
+        this.setSelection(this.modSelect([hitRef], mod));
         return;
       }
       const wasSelected = this.isSelected(hitRef);
@@ -996,7 +1128,15 @@ export class PlanEditor {
       this.pending = { kind: 'move', ref: hitRef, start: e.p, startScreen: e.screen, wasSelected };
       return;
     }
-    this.pending = { kind: 'marquee', hit: hitRef, shift: e.shift, start: e.p, startScreen: e.screen };
+    this.pending = { kind: 'marquee', hit: hitRef, mod, start: e.p, startScreen: e.screen };
+  }
+
+  /** The selection after adding (Shift/Ctrl) or toggling (Ctrl) `refs`. */
+  private modSelect(refs: EntityRef[], mod: SelectMod): EntityRef[] {
+    if (mod === 'replace') return refs;
+    if (mod === 'add') return [...this.sel, ...refs.filter((r) => !this.isSelected(r))];
+    const keys = new Set(refs.map(refKey));
+    return [...this.sel.filter((r) => !keys.has(refKey(r))), ...refs.filter((r) => !this.isSelected(r))];
   }
 
   /** @internal select tool */
@@ -1025,7 +1165,6 @@ export class PlanEditor {
         maxX: Math.max(pend.start.x, e.p.x),
         maxY: Math.max(pend.start.y, e.p.y),
       };
-      pend.crossing = e.p.x < pend.start.x;
       return;
     }
     const store = this.app.store;
@@ -1076,20 +1215,30 @@ export class PlanEditor {
     }
     if (pend.kind === 'marquee') {
       if (pend.rect) {
-        const mode = pend.crossing ? 'crossing' : 'window';
-        let refs = primsInRect(this.prims, pend.rect, mode, this.zoom);
+        // Preferences > Edit > Marquee Select (Chief: Select Contained by default; not the drag direction).
+        const mode = editPrefs(this.app.prefs).marquee;
+        let refs: EntityRef[];
+        if (mode === 'center') {
+          const r = pend.rect;
+          const seen = new Set<string>();
+          refs = [];
+          for (const p of this.prims) {
+            if (!p.ref || seen.has(refKey(p.ref))) continue;
+            seen.add(refKey(p.ref));
+            const c = refsCenter(this.prims, [p.ref]);
+            if (c && c.x >= r.minX && c.x <= r.maxX && c.y >= r.minY && c.y <= r.maxY) refs.push(p.ref);
+          }
+        } else refs = primsInRect(this.prims, pend.rect, mode === 'intersected' ? 'crossing' : 'window', this.zoom);
         // Rooms (pick <= 0) are backgrounds: only take them when fully enclosed.
-        if (mode === 'crossing') {
+        if (mode !== 'contained') {
           const inside = new Set(primsInRect(this.prims, pend.rect, 'window', this.zoom).map(refKey));
           const bg = new Set(this.prims.filter((p) => p.ref && (p.pick ?? 0) <= 0).map((p) => refKey(p.ref!)));
           refs = refs.filter((r) => !bg.has(refKey(r)) || inside.has(refKey(r)));
         }
-        this.setSelection(pend.shift ? [...this.sel, ...refs] : refs);
+        this.setSelection(this.modSelect(refs, pend.mod));
       } else if (pend.hit) {
-        const hit = pend.hit;
-        if (pend.shift) this.setSelection(this.isSelected(hit) ? this.sel.filter((r) => !sameRef(r, hit)) : [...this.sel, hit]);
-        else this.setSelection(hit);
-      } else if (!pend.shift) this.setSelection(null);
+        this.setSelection(this.modSelect([pend.hit], pend.mod));
+      } else if (pend.mod === 'replace') this.setSelection(null);
     }
   }
 
@@ -1268,7 +1417,7 @@ export class PlanEditor {
     renderPrims(ctx, deco.prims, vp, { mapColor: decoColor, onImageLoad });
 
     const pend = this.pending;
-    if (pend?.kind === 'marquee' && pend.rect) this.drawMarquee(pend.rect, !!pend.crossing, vc);
+    if (pend?.kind === 'marquee' && pend.rect) this.drawMarquee(pend.rect, ep.marquee === 'intersected', vc);
     if (!pend || !('session' in pend) || !pend.session) {
       this.drawHandles(vc, ep);
       this.drawStartEnd(vc, ep);
@@ -1276,6 +1425,60 @@ export class PlanEditor {
     this.drawCameraMarker();
     this.drawSnapIndicator(vc);
     this.drawCrosshairs(W, H, vc, ep);
+    this.drawAxes(H, ep);
+  }
+
+  /**
+   * Coordinate System Indicator (View menu) [M p.176]: the Floating Axes
+   * Indicator in the lower-left corner (X red, Y green, 40 px), axes fixed at
+   * the origin, and an origin crosshair. Screen-only, never printed.
+   */
+  private drawAxes(H: number, ep: EditPrefs): void {
+    const ctx = this.ctx;
+    const axis = (o: Vec2, dx: number, dy: number, color: string, label: string): void => {
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(o.x, o.y);
+      ctx.lineTo(o.x + dx, o.y + dy);
+      ctx.stroke();
+      const len = Math.hypot(dx, dy) || 1;
+      const ux = dx / len;
+      const uy = dy / len;
+      const tip = v(o.x + dx, o.y + dy);
+      ctx.beginPath();
+      ctx.moveTo(tip.x, tip.y);
+      ctx.lineTo(tip.x - ux * 7 - uy * 3.5, tip.y - uy * 7 + ux * 3.5);
+      ctx.lineTo(tip.x - ux * 7 + uy * 3.5, tip.y - uy * 7 - ux * 3.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillText(label, tip.x + ux * 9 - 3, tip.y + uy * 9 + 4);
+    };
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([]);
+    ctx.font = 'bold 11px Segoe UI, Arial, sans-serif';
+    if (ep.axesFloating) {
+      // Plan y runs down the screen, so the Y axis points down.
+      const o = v(16.5, H - 58.5);
+      axis(o, 40, 0, '#d8392b', 'X');
+      axis(o, 0, 40, '#2e9a3a', 'Y');
+    }
+    const origin = this.planToScreen(v(0, 0));
+    if (ep.axesFixed) {
+      axis(origin, 40, 0, '#d8392b', 'X');
+      axis(origin, 0, 40, '#2e9a3a', 'Y');
+    }
+    if (ep.axesOrigin) {
+      ctx.strokeStyle = '#2a78d6';
+      ctx.beginPath();
+      ctx.moveTo(origin.x - 10, origin.y);
+      ctx.lineTo(origin.x + 10, origin.y);
+      ctx.moveTo(origin.x, origin.y - 10);
+      ctx.lineTo(origin.x, origin.y + 10);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   private scratch: HTMLCanvasElement | null = null;
@@ -1639,6 +1842,33 @@ registerTool({
   pointerMove: (app, e) => app.editor.selectMove(e),
   pointerUp: (app, e) => app.editor.selectUp(e),
   doubleClick: (app, e) => app.editor.selectDoubleClick(e),
+});
+
+// Paste mode: a transient tool started by Edit > Paste (Ctrl+V). The pasted
+// objects follow the pointer as a preview; a left or right click places them
+// (they stay selected, back in the previous tool); Esc cancels.
+registerTool({
+  id: 'paste-mode',
+  label: 'Paste',
+  cursor: 'copy',
+  hint: () => 'Paste: click where the copy goes (its centre lands at the pointer). Esc cancels.',
+  activate: (app) => app.editor.pasteModeStart(),
+  deactivate: (app) => app.editor.pasteModeCancel(),
+  pointerMove: (app, e) => app.editor.pasteModeMove(e.snap({ walls: false, joints: false }).point),
+  pointerDown: (app, e) => {
+    app.editor.pasteModeMove(e.snap({ walls: false, joints: false }).point);
+    const created = app.editor.pasteModeCommit();
+    const back = app.editor.previousTool;
+    app.editor.setTool(back === 'paste-mode' ? 'select' : back, { history: false });
+    if (created.length) app.editor.setSelection(created);
+  },
+  keyDown: (app, e) => {
+    if (e.key !== 'Escape') return false;
+    app.editor.pasteModeCancel();
+    const back = app.editor.previousTool;
+    app.editor.setTool(back === 'paste-mode' ? 'select' : back, { history: false });
+    return true;
+  },
 });
 
 /** Helper for features: a delta-tracking drag that applies incremental moves. */

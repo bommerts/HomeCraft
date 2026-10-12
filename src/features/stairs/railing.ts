@@ -195,7 +195,7 @@ registerTool({
   icon: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor"><path d="M1 5.5h14M1 10.5h14" stroke-width="1.1"/><path d="M1 8h14" stroke-width="0.7" stroke-dasharray="2 1.5"/><rect x="1" y="5.5" width="3" height="5" fill="currentColor" stroke="none"/><rect x="12" y="5.5" width="3" height="5" fill="currentColor" stroke="none"/></svg>',
   hint: () =>
     chain.last
-      ? 'Click the next point, or type a length and press Enter. Double-click, right-click or Esc finishes. Shift = free angle.'
+      ? 'Click the next point, or type a length and press Enter. Double-click, right-click or Esc finishes. Shift: 45°/90° only; Ctrl: any angle.'
       : 'Click to start a railing (a 36" guard that encloses rooms like a wall).',
   activate(app) {
     if (subscribed) return;

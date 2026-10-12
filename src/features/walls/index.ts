@@ -149,6 +149,14 @@ function setEnds(d: PlanData, ends: WallEnd[], to: Vec2): void {
   }
 }
 
+/** Chief's hold keys while drawing or dragging [M p.195]: Ctrl = unrestricted, Shift = 45°/90° only (see holdAngles in core/editor2d). */
+export function drawSnap(e: ToolPointer): { free: boolean; angleStep?: number } {
+  return { free: e.ctrl, angleStep: e.shift ? Math.PI / 4 : undefined };
+}
+
+/** Pointer travel (screen px) that turns a press into a click-and-drag. */
+const DRAG_PX = 6;
+
 /**
  * Drag the joint at `from`: the wall ends there when the drag starts move
  * together (passing over or stopping on another corner never picks up that
@@ -164,7 +172,7 @@ export function jointDrag(app: App, from: Vec2): DragSession {
   })() : null;
   return {
     move(_p: Vec2, e: ToolPointer) {
-      const target = e.snap({ from: anchor, free: e.shift, ignore: [current] }).point;
+      const target = e.snap({ from: anchor, ...drawSnap(e), ignore: [current] }).point;
       if (dist(target, current) < 1e-6) return;
       setEnds(app.store.data, ends, target);
       current = { ...target };
@@ -618,6 +626,8 @@ function chainTool(opts: {
     typed: '',
     /** Walls drawn in the current chain. */
     drawn: 0,
+    /** The press of a possible click-and-drag. */
+    press: null as { screen: Vec2 } | null,
   };
   let subscribed = false;
   const kindOf = (): string => opts.kind ?? opts.settings.kind;
@@ -659,8 +669,8 @@ function chainTool(opts: {
     icon: opts.icon,
     hint: () =>
       st.last
-        ? `Click the next corner, or type a length (e.g. 12'6 or 3.2m) and press Enter. Double-click, right-click or Esc finishes. Shift = free angle.`
-        : `Click to start ${opts.kind === 'divider' ? 'a room divider' : opts.settings.interior ? 'an interior wall' : 'a wall'}.`,
+        ? `Release (or click) at the next corner, or type a length (e.g. 12'6 or 3.2m) and press Enter. Double-click, right-click or Esc finishes. Shift: 45°/90° only; Ctrl: any angle.`
+        : `Click and drag to draw ${opts.kind === 'divider' ? 'a room divider' : opts.settings.interior ? 'an interior wall' : 'a wall'} (or click each corner). Shift: 45°/90° only; Ctrl: any angle.`,
     activate(app) {
       if (subscribed) return;
       subscribed = true;
@@ -678,12 +688,25 @@ function chainTool(opts: {
         finish(app);
         return;
       }
-      const s = e.snap({ from: st.last, free: e.shift });
+      const s = e.snap({ from: st.last, ...drawSnap(e) });
       placePoint(app, s.point);
       st.snap = s.point;
+      st.press = { screen: e.screen };
     },
     pointerMove(_app, e) {
-      st.snap = e.snap({ from: st.last, free: e.shift }).point;
+      st.snap = e.snap({ from: st.last, ...drawSnap(e) }).point;
+    },
+    // Chief: click and drag a wall to its length; releasing creates it [M p.195, p.374].
+    pointerUp(app, e) {
+      const press = st.press;
+      st.press = null;
+      if (!press || !st.last || e.button !== 0) return;
+      if (Math.hypot(e.screen.x - press.screen.x, e.screen.y - press.screen.y) <= DRAG_PX) return; // a click: keep clicking corners
+      const s = e.snap({ from: st.last, ...drawSnap(e) });
+      const before = st.drawn;
+      placePoint(app, s.point);
+      // One drag draws one wall; the next drag (from its end, which snaps) draws the next.
+      if (st.drawn > before) finish(app);
     },
     doubleClick: (app) => finish(app),
     keyDown(app, e) {

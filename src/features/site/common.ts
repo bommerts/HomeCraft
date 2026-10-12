@@ -114,7 +114,7 @@ export function polyTool(o: PolyToolOptions): Tool {
     hint: () => {
       if (!st.pts.length) return `Click to start the ${o.noun}.`;
       const close = o.close === 'never' ? '' : o.close === 'always' ? ' Click the first point (or double-click) to close it.' : ' Click the first point to close it.';
-      return `Click the next point, or type a length and press Enter.${close} Double-click, right-click or Enter finishes; Backspace removes a point; Esc cancels. Shift = free angle.`;
+      return `Click the next point, or type a length and press Enter.${close} Double-click, right-click or Enter finishes; Backspace removes a point; Esc cancels. Shift: 45°/90° only; Ctrl: any angle.`;
     },
     activate(app) {
       ensureSiteLevel(app);
