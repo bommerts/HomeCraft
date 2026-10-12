@@ -883,7 +883,8 @@ export class View3DNav {
         d = { x: wn.x * k, y: wn.y * k };
       }
     }
-    const round = (x: number): number => Math.round(x * 1000) / 1000;
+    // A surface (or view) within a few degrees of the plan axes nudges exactly along them.
+    const round = (x: number): number => (Math.abs(x) < step * 0.05 ? 0 : Math.round(x * 1000) / 1000);
     d = { x: round(d.x), y: round(d.y) };
     if (Math.abs(d.x) + Math.abs(d.y) < 1e-6) return;
     if (!sel.some((r) => entityTypes.get(r.type)?.translate)) return;
