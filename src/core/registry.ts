@@ -33,6 +33,12 @@ class Registry<T extends { id: string }> {
   get(id: string): T | undefined {
     return this.map.get(id);
   }
+  /** Remove an item; listeners run when it was there. */
+  remove(id: string): boolean {
+    if (!this.map.delete(id)) return false;
+    for (const fn of this.listeners) fn();
+    return true;
+  }
   all(): T[] {
     return [...this.map.values()];
   }
@@ -690,6 +696,9 @@ export interface MaterialDef {
   textureParams?: Record<string, unknown>;
   /** Real-world size one texture tile covers, in inches: [width, height]. */
   tile?: [number, number];
+  /** Texture origin offset in inches [x, y] and angle in degrees (counterclockwise), Chief's Offset and Angle. */
+  offset?: [number, number];
+  angle?: number;
   /** Generate a matching bump map from the texture. */
   bump?: number;
   doubleSided?: boolean;

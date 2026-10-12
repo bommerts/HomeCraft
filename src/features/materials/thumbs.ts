@@ -5,13 +5,17 @@
 // cached as data URLs.
 
 import type { MaterialDef } from '../../core/registry';
-import { textureCanvas } from './generators';
+import { hasGenerator } from './generators';
+import { textureCanvas, textureCanvasAsync } from './texgen';
 
 type Done = (url: string) => void;
 
+/** Resolution of the texture tile a swatch is drawn from. */
+const SWATCH_TILE = 192;
+
 const cache = new Map<string, string>();
 const waiting = new Map<string, Done[]>();
-const queue: { key: string; def: MaterialDef; size: number; image: HTMLImageElement | null }[] = [];
+const queue: { key: string; def: MaterialDef; size: number; image: HTMLImageElement | null; tex?: HTMLCanvasElement | null }[] = [];
 let scheduled = false;
 
 /** Image data for imported textures ("asset:<id>"), supplied by the feature. */
@@ -94,10 +98,22 @@ function schedule(): void {
         );
         continue;
       }
+      const gen = job.def.texture && hasGenerator(job.def.texture) ? job.def.texture : null;
+      if (gen && job.tex === undefined) {
+        // The pattern tile is made in the background (texture worker), then the swatch.
+        queue.shift();
+        job.tex = null;
+        void textureCanvasAsync(gen, job.def.textureParams ?? {}, SWATCH_TILE).then((c) => {
+          job.tex = c;
+          queue.push(job);
+          schedule();
+        });
+        continue;
+      }
       queue.shift();
       let url = '';
       try {
-        url = renderSwatch(job.def, job.size, job.image).toDataURL();
+        url = renderSwatch(job.def, job.size, job.image, job.tex).toDataURL();
       } catch (err) {
         console.error('Material swatch failed', job.def.id, err);
       }
@@ -112,8 +128,8 @@ function schedule(): void {
   window.setTimeout(run, 4);
 }
 
-/** Draw a swatch now (size in CSS px; drawn at 2x). */
-export function renderSwatch(def: MaterialDef, size: number, image: HTMLImageElement | null = null): HTMLCanvasElement {
+/** Draw a swatch now (size in CSS px; drawn at 2x). `tex` is the pattern tile when already made. */
+export function renderSwatch(def: MaterialDef, size: number, image: HTMLImageElement | null = null, tex?: HTMLCanvasElement | null): HTMLCanvasElement {
   const px = Math.round(size * 2);
   const c = document.createElement('canvas');
   c.width = px;
@@ -141,7 +157,7 @@ export function renderSwatch(def: MaterialDef, size: number, image: HTMLImageEle
         srcH = image.naturalHeight;
       }
     } else {
-      const t = textureCanvas(def.texture, def.textureParams ?? {}, 192);
+      const t = tex ?? textureCanvas(def.texture, def.textureParams ?? {}, SWATCH_TILE);
       if (t) {
         src = t;
         srcW = t.width;
@@ -154,7 +170,14 @@ export function renderSwatch(def: MaterialDef, size: number, image: HTMLImageEle
     const tile = def.tile ?? [48, 48];
     const pat = g.createPattern(src, 'repeat');
     if (pat) {
-      pat.setTransform(new DOMMatrix().scale((px * tile[0]) / span / srcW, (px * tile[1]) / span / srcH));
+      // The texture origin at the X/Y Position (Y up on the surface, so up the swatch).
+      const off = def.offset ?? [0, 0];
+      pat.setTransform(
+        new DOMMatrix()
+          .translate((px * off[0]) / span, (-px * off[1]) / span)
+          .rotate(-(def.angle ?? 0))
+          .scale((px * tile[0]) / span / srcW, (px * tile[1]) / span / srcH),
+      );
       g.fillStyle = pat;
       g.imageSmoothingQuality = 'high';
       g.fillRect(0, 0, px, px);

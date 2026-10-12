@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { generatorList, renderPattern } from './generators';
+import { generatorList, hasGenerator, renderPattern, renderTile } from './generators';
 import { LIBRARY } from './library';
 
 describe('texture generators', () => {
@@ -30,6 +30,17 @@ describe('texture generators', () => {
       if (r) expect(r.rgba.length).toBe(16 * 16 * 4);
       expect(g.tile[0]).toBeGreaterThan(0);
     }
+  });
+
+  it('render worker tiles (colour and height) without a DOM', () => {
+    const r = renderTile('brick', { color: '#a0503c' }, 32)!;
+    expect(r.rgba.length).toBe(32 * 32 * 4);
+    expect(r.height.length).toBe(32 * 32);
+    expect(Buffer.from(r.rgba).equals(Buffer.from(renderPattern('brick', { color: '#a0503c' }, 32)!.rgba))).toBe(true);
+    // Canvas-drawn patterns need a canvas (the worker passes an OffscreenCanvas).
+    expect(hasGenerator('damask')).toBe(true);
+    expect(renderTile('damask', {}, 32)).toBeNull();
+    expect(renderTile('no-such-pattern', {}, 32)).toBeNull();
   });
 
   it('keep the main colour close to the representative swatch colour', () => {

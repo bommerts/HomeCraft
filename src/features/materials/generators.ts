@@ -3,13 +3,13 @@
 // Each generator builds a per-pixel shader over the nominal tile (tex.ts)
 // that also outputs a height value, used as the material's bump map. A few
 // are drawn with canvas 2D instead (damask, OSB). Generators are
-// deterministic for given params (seed included) and are registered with the
-// core in the Materials feature's init().
+// deterministic for given params (seed included). This module is pure (no
+// core imports, no DOM at load) so the texture worker can run it; texgen.ts
+// caches the tiles and registers the generators with the core.
 //
 // Noise objects (makeFbm / makeCells) are created when a shader is built,
 // never per pixel.
 
-import { registerTextureGenerator, textureGenerators } from '../../core/registry';
 import {
   chevron,
   courseUnit,
@@ -59,9 +59,14 @@ export interface GenInfo {
   bump: number;
 }
 
+/** A 2D context: a page canvas, or an OffscreenCanvas in the texture worker. */
+export type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+/** Makes a size × size canvas for the canvas-drawn generators. */
+export type CanvasFactory = (size: number) => HTMLCanvasElement | OffscreenCanvas;
+
 interface Gen extends GenInfo {
   shader?: (p: P) => Shader;
-  draw?: (p: P, g: CanvasRenderingContext2D, size: number) => void;
+  draw?: (p: P, g: Ctx2D, size: number) => void;
 }
 
 const GENS = new Map<string, Gen>();
@@ -1992,101 +1997,30 @@ function toCss(c: RGB, f: number): string {
 }
 
 // ---------------------------------------------------------------------------
-// Rendering, caching and registration
+// Rendering (pure: also runs in the texture worker, see texgen.ts)
 
-interface Entry {
-  color: HTMLCanvasElement;
-  rendered: Rendered | null;
-  height: HTMLCanvasElement | null;
-}
-
-const big = new Map<string, Entry>();
-const small = new Map<string, HTMLCanvasElement>();
-const BIG_LIMIT = 14;
-const SMALL_LIMIT = 400;
-
-function keyOf(id: string, params: Params, size: number): string {
-  return `${id}|${size}|${JSON.stringify(params ?? {})}`;
-}
-
-function canvasFrom(size: number, data: Uint8ClampedArray, gray = false): HTMLCanvasElement {
-  const c = document.createElement('canvas');
-  c.width = size;
-  c.height = size;
-  const g = c.getContext('2d')!;
-  const img = g.createImageData(size, size);
-  if (gray) {
-    for (let i = 0; i < size * size; i++) {
-      const v = data[i];
-      img.data[i * 4] = v;
-      img.data[i * 4 + 1] = v;
-      img.data[i * 4 + 2] = v;
-      img.data[i * 4 + 3] = 255;
-    }
-  } else img.data.set(data);
-  g.putImageData(img, 0, 0);
-  return c;
-}
-
-function produce(g: Gen, params: Params, size: number): Entry {
-  const p = new P(params ?? {});
-  if (g.draw) {
-    const c = document.createElement('canvas');
-    c.width = size;
-    c.height = size;
-    g.draw(p, c.getContext('2d')!, size);
-    return { color: c, rendered: null, height: null };
-  }
-  const rendered = renderShader(size, g.shader!(p));
-  return { color: canvasFrom(size, rendered.rgba), rendered, height: null };
-}
-
-function entry(id: string, params: Params, size: number): Entry | null {
-  const g = GENS.get(id);
-  if (!g) return null;
-  const key = keyOf(id, params, size);
-  const hit = big.get(key);
-  if (hit) {
-    big.delete(key);
-    big.set(key, hit);
-    return hit;
-  }
-  const e = produce(g, params, size);
-  big.set(key, e);
-  while (big.size > BIG_LIMIT) big.delete(big.keys().next().value!);
-  return e;
-}
-
-/** A height canvas (light = raised) for a generator's tile. */
-function heightCanvas(id: string, params: Params): HTMLCanvasElement {
-  const e = entry(id, params, S)!;
-  if (!e.height) e.height = e.rendered ? canvasFrom(S, e.rendered.height, true) : e.color;
-  return e.height;
+export function hasGenerator(id: string): boolean {
+  return GENS.has(id);
 }
 
 /**
- * A tile of a texture at the given size (for thumbnails). Uses our own
- * generators directly at that resolution; other features' generators are
- * drawn at their native size.
+ * A generator's tile at `size` px: colour (RGBA) and height (light =
+ * raised). Canvas-drawn generators need `newCanvas`; their height is the
+ * colour's luminance. Null for unknown ids (or a drawn one without a canvas).
  */
-export function textureCanvas(id: string, params: Params, size = 128): HTMLCanvasElement | null {
-  if (GENS.has(id)) {
-    const key = keyOf(id, params, size);
-    let c = small.get(key);
-    if (!c) {
-      c = size >= S ? entry(id, params, size)!.color : produce(GENS.get(id)!, params, size).color;
-      small.set(key, c);
-      while (small.size > SMALL_LIMIT) small.delete(small.keys().next().value!);
-    }
-    return c;
-  }
-  const g = textureGenerators.get(id);
+export function renderTile(id: string, params: Params, size: number, newCanvas?: CanvasFactory): Rendered | null {
+  const g = GENS.get(id);
   if (!g) return null;
-  try {
-    return g.generate(params ?? {});
-  } catch {
-    return null;
-  }
+  const p = new P(params ?? {});
+  if (g.shader) return renderShader(size, g.shader(p));
+  if (!g.draw || !newCanvas) return null;
+  const ctx = newCanvas(size).getContext('2d') as Ctx2D | null;
+  if (!ctx) return null;
+  g.draw(p, ctx, size);
+  const rgba = new Uint8ClampedArray(ctx.getImageData(0, 0, size, size).data);
+  const height = new Uint8ClampedArray(size * size);
+  for (let i = 0; i < height.length; i++) height[i] = rgba[i * 4] * 0.299 + rgba[i * 4 + 1] * 0.587 + rgba[i * 4 + 2] * 0.114;
+  return { size, rgba, height };
 }
 
 /** Evaluate a per-pixel generator without a DOM (null for canvas-drawn ones). For tests and tools. */
@@ -2095,13 +2029,6 @@ export function renderPattern(id: string, params: Params, size: number): Rendere
   return g?.shader ? renderShader(size, g.shader(new P(params ?? {}))) : null;
 }
 
-/** Register every generator with the core (replacing core and fallback versions of the same ids). */
-export function registerGenerators(): void {
-  for (const g of GENS.values()) {
-    registerTextureGenerator({
-      id: g.id,
-      generate: (params) => entry(g.id, params, S)!.color,
-      bump: (params) => heightCanvas(g.id, params),
-    });
-  }
-}
+/** The tile size of the 3D textures. */
+export const TILE_PX = S;
+

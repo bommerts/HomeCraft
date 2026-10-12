@@ -293,96 +293,374 @@
   padding-top: 6px;
 }
 
-/* Material editor and import dialogs */
+/* ------------------------------------------------------------------ material preview (Define Material, Plan Materials) */
 
-.mat-edit {
-  display: grid;
-  grid-template-columns: 150px 1fr;
-  gap: 16px;
-  align-items: start;
-}
-
-.mat-edit-left {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.mat-edit-preview {
-  width: 150px;
-  height: 150px;
-  border-radius: 8px;
-  border: 1px solid rgba(0, 0, 0, 0.14);
-  object-fit: cover;
-}
-
-.mat-edit-caption {
-  font-size: 11.5px;
-  line-height: 1.35;
-}
-
-.mat-edit-fields {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
+.mat-prev {
+  flex: 1;
   min-width: 0;
-}
-
-/* The colour row shares its class with the colour input; keep the input's box styling off the row. */
-.mat-edit-fields .fld.fld-color {
-  width: auto;
-  height: auto;
-  padding: 0;
-  border: none;
-  border-radius: 0;
-  background: none;
-}
-
-/* Plan Materials dialog */
-
-.mat-plan-list {
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  max-height: 55vh;
-  overflow: auto;
-  border-top: 1px solid var(--line-2);
+  gap: 4px;
 }
 
-.mat-plan-row {
-  display: grid;
-  grid-template-columns: 32px 1fr auto auto auto;
-  gap: 10px;
+.mat-prev-bar {
+  flex: none;
+  display: flex;
   align-items: center;
-  padding: 6px 2px;
-  border-bottom: 1px solid var(--line-2);
+  gap: 2px;
+  height: 24px;
 }
 
-.mat-plan-row.active {
-  background: var(--accent-soft);
+.mat-prev-btn {
+  width: 24px;
+  height: 24px;
+  padding: 3px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0;
+  color: var(--text);
 }
 
-.mat-plan-row img {
-  border-radius: 5px;
-  border: 1px solid rgba(0, 0, 0, 0.12);
+.mat-prev-btn svg {
+  width: 16px;
+  height: 16px;
 }
 
-.mat-plan-name {
+.mat-prev-btn:hover {
+  background: var(--hover);
+  border-color: var(--accent-line);
+}
+
+.mat-prev-btn.on {
+  background: var(--pressed);
+  border-color: var(--pressed-border);
+}
+
+.mat-prev-bar .mat-prev-tech {
+  flex: none;
+  width: 108px;
   min-width: 0;
-  font-size: 12.5px;
+  height: 24px;
+  padding: 0 4px;
+  font-size: 12px;
 }
 
-.mat-plan-name > div {
+.mat-prev-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--line);
+}
+
+.mat-prev-stage {
+  position: relative;
+  flex: 1;
+  min-height: 180px;
+  border: 1px solid var(--input-border);
+  background: var(--panel);
+}
+
+.mat-prev-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+  touch-action: none;
+}
+
+.mat-prev-canvas:active {
+  cursor: grabbing;
+}
+
+.mat-prev-caption {
+  flex: none;
+  font-size: 11.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.mat-plan-name .muted {
-  font-size: 11px;
+/* ------------------------------------------------------------------ Define Material */
+
+.mat-def-side {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.mat-plan-count {
+.mat-def-texprev {
+  flex: none;
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  column-gap: 8px;
+  align-items: center;
+}
+
+.mat-def-texlabel {
+  grid-column: 1 / -1;
   font-size: 11.5px;
-  color: var(--muted);
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+
+.mat-def-texprev canvas {
+  width: 64px;
+  height: 64px;
+  border: 1px solid var(--input-border);
+}
+
+.mat-def-texcap {
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.mat-def-patbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.mat-def-patprev {
+  flex: none;
+  width: 176px;
+  height: 176px;
+  border: 1px solid var(--input-border);
+  image-rendering: auto;
+}
+
+.mat-def-patcap {
+  font-size: 11.5px;
+  line-height: 1.4;
+  max-width: 220px;
+}
+
+.mat-def-note {
+  margin: 2px 0 8px;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--note-fg);
+  background: var(--note-bg);
+  border: 1px solid var(--note-border);
+}
+
+/* ------------------------------------------------------------------ Create Copy of Material */
+
+.mat-copyask {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.mat-copyask label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mat-copyask-name {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 8px;
+  padding-left: 24px;
+}
+
+.mat-copyask-name input:disabled {
+  opacity: 0.55;
+}
+
+/* ------------------------------------------------------------------ Plan Materials */
+
+.mat-pm {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 118px 250px;
+  gap: 12px;
+  height: min(480px, 62vh);
+  min-height: 0;
+}
+
+.mat-pm-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.mat-pm-search {
+  flex: none;
+}
+
+.mat-pm-table {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--input-border);
+  background: var(--field-bg);
+  outline: none;
+}
+
+.mat-pm-table:focus-visible {
+  outline: 1px dotted var(--text);
+  outline-offset: 1px;
+}
+
+.mat-pm-head,
+.mat-pm-row {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 56px 64px;
+  align-items: center;
+  column-gap: 6px;
+}
+
+.mat-pm-head {
+  flex: none;
+  background: var(--table-head);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.mat-pm-col {
+  padding: 3px 4px;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  background: none;
+  border: none;
+  border-radius: 0;
   white-space: nowrap;
 }
+
+button.mat-pm-col:hover {
+  background: var(--hover);
+}
+
+.mat-pm-col[data-sort='asc']::after {
+  content: ' ▲';
+  font-size: 9px;
+}
+
+.mat-pm-col[data-sort='desc']::after {
+  content: ' ▼';
+  font-size: 9px;
+}
+
+.mat-pm-col.use,
+.mat-pm-col.count {
+  text-align: center;
+}
+
+.mat-pm-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.mat-pm-row {
+  padding: 2px 0 2px 3px;
+  font-size: 12.5px;
+  cursor: default;
+  user-select: none;
+}
+
+.mat-pm-row:nth-child(even) {
+  background: var(--zebra);
+}
+
+.mat-pm-row:hover {
+  background: var(--hover);
+}
+
+.mat-pm-row.sel {
+  background: var(--pressed);
+  box-shadow: inset 0 0 0 1px var(--pressed-border);
+}
+
+.mat-pm-row.active .mat-pm-name {
+  font-weight: 600;
+}
+
+.mat-pm-sw {
+  width: 22px;
+  height: 22px;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+}
+
+.mat-pm-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mat-pm-count {
+  text-align: center;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mat-pm-use {
+  text-align: center;
+  color: var(--success);
+  font-weight: 700;
+}
+
+.mat-pm-empty {
+  padding: 14px 10px;
+}
+
+.mat-pm-total {
+  flex: none;
+  font-size: 11.5px;
+}
+
+.mat-pm-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mat-pm-buttons .cdlg-btn {
+  width: 100%;
+  min-width: 0;
+}
+
+.mat-pm-gap {
+  flex: 1;
+}
+
+.mat-pm-right {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.mat-pm-info {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.mat-pm-kv {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr);
+  gap: 6px;
+}
+
+.mat-pm-kv span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+

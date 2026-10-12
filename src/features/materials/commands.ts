@@ -1,115 +1,54 @@
-// Menu commands (3D > Materials, Tools) and their dialogs: Plan Materials
-// (what the plan uses, with replace), Replace Material, New / Edit / Import,
-// painter scope, and removing unused imported textures.
+// Menu commands (3D > Material Painter, 3D > Materials, Tools) and the
+// Material Painter's Edit Toolbar: scoping modes (shared with Adjust
+// Material Definition, which keeps its own mode), Only Replace the Clicked
+// Material, Copy Selected Material, Use Default Material and Blend Colors
+// With Materials [M p.1103-1104].
 
 import type { App } from '../../core/app';
-import { materialDefs, registerCommand } from '../../core/registry';
-import { blankDraft, draftFrom, editMaterialDialog, importTexture, unusedTextures } from './custom';
-import { materialsInPlan, startPainting } from './panel';
-import { materialName, surfaceIndex } from './painter';
-import { applyPaint, SCOPES } from './painter-core';
-import { painter, painterChanged, setActiveMaterial, setScope } from './state';
-import { swatchURL } from './thumbs';
+import { registerEditTool } from '../../core/edit-tools';
+import { commands, materialDefs, registerCommand } from '../../core/registry';
+import { blankDraft, draftFrom, unusedTextures } from './custom';
+import { materialsInPlan } from './painter';
+import { SCOPES } from './painter-core';
+import { activeScope, painter, painterChanged, setActiveMaterial, setScope } from './state';
+import { startPainting } from './panel';
+import { createPlanMaterialsLibrary } from './user-library';
 
-/** Replace a material everywhere in the plan (one undo step). Returns how many surfaces changed. */
-export function replaceMaterial(app: App, from: string, to: string | null): number {
-  const idx = surfaceIndex(app);
-  const keys = [...idx].filter(([, info]) => info.material === from).map(([k]) => k);
-  for (const [k, m] of Object.entries(app.store.data.materials)) if (m === from && !idx.has(k)) keys.push(k);
-  return applyPaint(app.store, keys, to);
+// The dialogs (and their three.js preview) load when first used.
+const defineModule = (): Promise<typeof import('./define')> => import('./define');
+const planMaterialsModule = (): Promise<typeof import('./plan-materials')> => import('./plan-materials');
+
+/** Define Material for a plan material and save it; resolves the id or null. */
+export async function editAndSave(app: App, draft: ReturnType<typeof blankDraft>): Promise<string | null> {
+  return (await defineModule()).editAndSave(app, draft);
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
+const COPY_ICON =
+  '<svg viewBox="0 0 20 20"><rect x="2" y="5" width="10" height="10" rx="1" fill="#c8693f" stroke="currentColor" stroke-width=".8"/><path d="M2 8.4h10M2 11.7h10M5.5 5v3.4M8.5 8.4v3.3" stroke="#f5ede6" stroke-width=".7"/><rect x="8" y="2" width="10" height="10" rx="1" fill="#fff" stroke="currentColor" stroke-width=".8" opacity=".92"/><path d="M13 4.5v5M10.5 7h5" stroke="#2a7de1" stroke-width="1.5"/></svg>';
+const DEFAULT_ICON =
+  '<svg viewBox="0 0 20 20"><path d="M3 3h10v4.5H3z" fill="#9a9a9a" stroke="currentColor" stroke-width=".8"/><path d="M13 5h3v5H9v3" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="7.8" y="13" width="2.4" height="5" rx=".6" fill="currentColor"/><path d="M12.5 13.5l4.5 4.5M17 13.5l-4.5 4.5" stroke="#c42b1c" stroke-width="1.4"/></svg>';
+const BLEND_ICON =
+  '<svg viewBox="0 0 20 20"><rect x="2" y="2" width="11" height="11" fill="#b98a5a" stroke="currentColor" stroke-width=".8"/><path d="M2 5.7h11M2 9.3h11M6 2v3.7M9.5 5.7v3.6M6 9.3V13" stroke="#e8d9c4" stroke-width=".7"/><rect x="7" y="7" width="11" height="11" fill="#2a7de1" fill-opacity=".55" stroke="currentColor" stroke-width=".8"/></svg>';
 
-async function replaceDialog(app: App, from: string | null): Promise<void> {
-  let find = from;
-  let to: string | null = painter.material;
-  const r = await app.ui.dialog({
-    title: 'Replace Material',
-    body: 'Every surface in the plan showing the first material is repainted with the second (one undo step).',
-    sections: [
-      {
-        title: 'Materials',
-        fields: [
-          { kind: 'material', label: 'Find', value: find, set: (v) => (find = v) },
-          { kind: 'material', label: 'Replace with', value: to, set: (v) => (to = v) },
-        ],
-      },
-    ],
-    buttons: [
-      { id: 'cancel', label: 'Cancel' },
-      { id: 'ok', label: 'Replace', primary: true },
-    ],
-  });
-  if (r !== 'ok' || !find) return;
-  if (find === to) return;
-  const n = replaceMaterial(app, find, to);
-  app.ui.toast(n ? `Replaced ${materialName(find)} on ${n} surface${n === 1 ? '' : 's'}.` : `${materialName(find)} isn't used in this plan.`, n ? 'success' : 'info');
-}
+const materialTool = (app: App): boolean => app.tool === 'paint' || app.tool === 'paint-adjust';
 
-async function planMaterialsDialog(app: App): Promise<void> {
-  const table = el('div', 'mat-plan-list');
-  const fill = (): void => {
-    table.replaceChildren();
-    const rows = [...materialsInPlan(app)].sort((a, b) => b[1] - a[1] || materialName(a[0]).localeCompare(materialName(b[0])));
-    if (!rows.length) table.append(el('p', 'muted', 'Nothing in this plan uses a material yet.'));
-    for (const [id, count] of rows) {
-      const def = materialDefs.get(id);
-      const row = el('div', 'mat-plan-row' + (id === painter.material ? ' active' : ''));
-      const img = el('img');
-      img.width = 30;
-      img.height = 30;
-      img.alt = '';
-      img.style.background = def?.color ?? '#ccc';
-      if (def) {
-        const url = swatchURL(def, 30, (u) => (img.src = u), true);
-        if (url) img.src = url;
-      }
-      const name = el('div', 'mat-plan-name');
-      name.append(el('div', '', materialName(id)), el('div', 'muted', def ? def.category.replace(/\//g, ' › ') : 'Unknown material'));
-      const use = el('button', 'mat-btn', 'Paint with');
-      use.type = 'button';
-      use.title = 'Load this material into the painter';
-      use.addEventListener('click', () => {
-        setActiveMaterial(app, id);
-        fill();
-      });
-      const rep = el('button', 'mat-btn', 'Replace…');
-      rep.type = 'button';
-      rep.addEventListener('click', async () => {
-        await replaceDialog(app, id);
-        fill();
-      });
-      row.append(img, name, el('span', 'mat-plan-count', `${count} surface${count === 1 ? '' : 's'}`), use, rep);
-      table.append(row);
-    }
-  };
-  fill();
-  await app.ui.dialog({
-    title: 'Plan Materials',
-    width: '620px',
-    body: (b) => {
-      b.append(el('p', 'muted', 'Materials shown by the model, by number of surfaces.'), table);
-    },
-    buttons: [{ id: 'ok', label: 'Close', primary: true }],
-  });
-}
-
-async function editActive(app: App): Promise<void> {
+/** Copy Selected Material: a copy of the painter's material in Define Material, loaded into the painter on OK. */
+export async function copySelectedMaterial(app: App): Promise<void> {
   const id = painter.material;
   const def = id ? materialDefs.get(id) : undefined;
   if (!def) {
-    app.ui.toast('Pick a material in the Materials panel first.');
+    app.ui.toast('Choose a material for the Material Painter first.');
     return;
   }
-  const cm = app.store.data.customMaterials?.find((m) => m.id === def.id);
-  const out = await editMaterialDialog(app, cm ? JSON.parse(JSON.stringify(cm)) : draftFrom(def), !!cm);
+  const out = await editAndSave(app, draftFrom(def));
   if (out && materialDefs.get(out)) setActiveMaterial(app, out);
+}
+
+/** Use Default Material: the painter removes painted materials (again: back to the last material). */
+export function toggleUseDefault(app: App): void {
+  if (painter.material === null) setActiveMaterial(app, painter.recent[0] ?? 'paint-white');
+  else setActiveMaterial(app, null);
+  if (app.tool !== 'paint') startPainting(app);
 }
 
 export function registerMaterialCommands(): void {
@@ -121,47 +60,50 @@ export function registerMaterialCommands(): void {
     separator: true,
     run: (app) => app.ui.showPanel('materials'),
   });
-  registerCommand({ id: 'materials.planMaterials', label: 'Plan Materials…', menu: '3D/Materials', order: 21, run: (app) => planMaterialsDialog(app) });
+  registerCommand({
+    id: 'materials.planMaterials',
+    label: 'Plan Materials…',
+    menu: '3D/Materials',
+    order: 21,
+    run: async (app) => (await planMaterialsModule()).planMaterialsDialog(app),
+  });
   registerCommand({
     id: 'materials.new',
-    label: 'New Material…',
+    label: 'Define New Material…',
     menu: '3D/Materials',
     order: 22,
     run: async (app) => {
-      const id = await editMaterialDialog(app, blankDraft(), false);
+      const id = await editAndSave(app, blankDraft());
       if (id && materialDefs.get(id)) setActiveMaterial(app, id);
     },
   });
   registerCommand({
     id: 'materials.edit',
-    label: 'Copy / Edit Active Material…',
+    label: 'Adjust Material Definition…',
     menu: '3D/Materials',
     order: 23,
-    run: (app) => editActive(app),
+    run: (app) => app.setTool('paint-adjust'),
   });
   registerCommand({
     id: 'materials.import',
-    label: 'Import Texture…',
+    label: 'Import Texture as Material…',
     menu: '3D/Materials',
     order: 24,
     run: async (app) => {
-      const id = await importTexture(app);
-      if (id) {
-        setActiveMaterial(app, id);
-        app.ui.showPanel('materials');
-      }
+      const id = await (await defineModule()).importTexture(app);
+      if (id) setActiveMaterial(app, id);
     },
   });
   SCOPES.forEach((s, i) => {
     registerCommand({
       id: `materials.scope.${s.id}`,
-      label: s.label,
+      label: `${s.label} Mode`,
       menu: '3D/Materials/Painter Scope',
       order: 30 + i,
-      checked: () => painter.scope === s.id,
+      checked: (app) => activeScope(app) === s.id,
       run: (app) => {
         setScope(app, s.id);
-        startPainting(app);
+        if (!materialTool(app)) startPainting(app);
       },
     });
   });
@@ -177,7 +119,34 @@ export function registerMaterialCommands(): void {
       painterChanged(app);
     },
   });
-  registerCommand({ id: 'materials.replace', label: 'Replace Material in Plan…', menu: 'Tools', order: 70, separator: true, run: (app) => replaceDialog(app, painter.material) });
+  registerCommand({
+    id: 'materials.blend',
+    label: 'Blend Colors With Materials',
+    menu: '3D/Material Painter',
+    order: 41,
+    checked: () => painter.blend,
+    run: (app) => {
+      painter.blend = !painter.blend;
+      painterChanged(app);
+      app.ui.toast(painter.blend ? 'Blend Colors With Materials is on: solid colours tint textured surfaces.' : 'Blend Colors With Materials is off.');
+    },
+  });
+  registerCommand({
+    id: 'materials.createPlanLibrary',
+    label: 'Create Plan Materials Library',
+    menu: '3D/Materials',
+    order: 26,
+    description: "Add every material used in this plan to a User Catalog folder named after the plan.",
+    run: (app) => {
+      const ids = [...materialsInPlan(app).keys()].filter((id) => !!materialDefs.get(id));
+      if (!ids.length) {
+        app.ui.toast('Nothing in this plan uses a material yet.');
+        return;
+      }
+      createPlanMaterialsLibrary(app, ids, app.filePath?.split(/[\\/]/).pop() ?? 'Untitled');
+    },
+  });
+  registerCommand({ id: 'materials.replace', label: 'Replace Material in Plan…', menu: 'Tools', order: 70, separator: true, run: async (app) => (await planMaterialsModule()).replaceDialog(app, painter.material) });
   registerCommand({
     id: 'materials.purgeTextures',
     label: 'Remove Unused Textures…',
@@ -200,3 +169,61 @@ export function registerMaterialCommands(): void {
     },
   });
 }
+
+/**
+ * The Material Painter's Edit Toolbar. Registered in init(), after core's
+ * own painter entries, so the scoping modes also show for Adjust Material
+ * Definition (Chief [M p.1109]).
+ */
+export function registerMaterialEditTools(): void {
+  SCOPES.forEach((s, i) => {
+    const id = `materials.scope.${s.id}`;
+    registerEditTool({
+      id,
+      label: `${s.label} Mode`,
+      icon: id,
+      order: 400 + i,
+      noSelection: true,
+      description: s.title,
+      appliesTo: (app) => materialTool(app) && !!commands.get(id),
+      checked: (app) => activeScope(app) === s.id,
+      run: (app) => app.runCommand(id),
+    });
+  });
+  const painting = (app: App): boolean => app.tool === 'paint';
+  registerEditTool({
+    id: 'materials.copySelected',
+    label: 'Copy Selected Material',
+    icon: COPY_ICON,
+    order: 406,
+    noSelection: true,
+    separator: true,
+    description: 'Copy the material being painted, adjust the copy in Define Material and paint with it.',
+    appliesTo: painting,
+    enabled: () => !!painter.material,
+    run: (app) => copySelectedMaterial(app),
+  });
+  registerEditTool({
+    id: 'materials.useDefault',
+    label: 'Use Default Material',
+    icon: DEFAULT_ICON,
+    order: 407,
+    noSelection: true,
+    description: 'Paint surfaces back to their default material (removes painted materials).',
+    appliesTo: painting,
+    checked: () => painter.material === null,
+    run: (app) => toggleUseDefault(app),
+  });
+  registerEditTool({
+    id: 'materials.blend',
+    label: 'Blend Colors With Materials',
+    icon: BLEND_ICON,
+    order: 408,
+    noSelection: true,
+    description: 'Painting a solid colour onto a textured surface blends the colour into the texture (a new plan material).',
+    appliesTo: painting,
+    checked: () => painter.blend,
+    run: (app) => app.runCommand('materials.blend'),
+  });
+}
+

@@ -16,6 +16,7 @@ import { specs, type StyleSpec } from '../../features/door-window-library/styles
 import { CUSTOM_CATEGORY } from '../../features/materials/custom';
 import { setActiveMaterial } from '../../features/materials/state';
 import { swatchURL } from '../../features/materials/thumbs';
+import { libraryItemActions } from '../../features/materials/user-library';
 import { materialPath, objectPath, openingPath, type LibItem } from './library-data';
 
 /** Every library item, from the live registries. */
@@ -188,6 +189,11 @@ export function activateItem(app: App, it: LibItem): void {
   // The style presets run their own command (same as the Build menu), else place the style directly.
   if (commands.get(`dwl.place.${it.id}`)) app.runCommand(`dwl.place.${it.id}`);
   else startPlacingOpening(app, it.id);
+}
+
+/** Extra contextual menu rows for an item: User Catalog materials can be opened (Define Material) and deleted. */
+export function itemActions(app: App, it: LibItem): { label: string; run: () => void; separator?: boolean }[] {
+  return it.kind === 'material' ? libraryItemActions(app, it.id) : [];
 }
 
 /** The Plant Chooser (Library Browser toolbar). */

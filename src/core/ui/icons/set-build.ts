@@ -425,6 +425,7 @@ export const BUILD_ICONS: Record<string, string> = {
   // Painter
   paint: bucket(),
   'paint-eyedropper': eyedropper(),
+  'paint-adjust': r(2, 2, 12, 12, C.wood, C.line, 0.9) + p('M2 6c4 1 8-1 12 0M2 10c4 1 8-1 12 0', 'none', C.paper, 0.8) + gear(15, 15, 0.8),
   // Terrain
   'site-terrain-perimeter': terrainPerimeter(),
   'site.terrainSpec': terrainSpec(),

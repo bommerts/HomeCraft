@@ -15,6 +15,10 @@ export interface PainterState {
   roomSlot: 'floor' | 'ceiling';
   /** Most recently used materials, newest first. */
   recent: string[];
+  /** Blend Colors With Materials: a solid colour painted on a textured surface tints it (a new blended material). */
+  blend: boolean;
+  /** Scoping mode of the Adjust Material Definition tool (Chief: Plan by default). */
+  adjustScope: Scope;
 }
 
 export const painter: PainterState = {
@@ -23,6 +27,8 @@ export const painter: PainterState = {
   match: true,
   roomSlot: 'floor',
   recent: [],
+  blend: false,
+  adjustScope: 'plan',
 };
 
 const listeners: (() => void)[] = [];
@@ -44,8 +50,8 @@ export function painterChanged(app: App): void {
   }
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
-    const { material, scope, match, roomSlot, recent } = painter;
-    app.prefs.set('materials', { material, scope, match, roomSlot, recent });
+    const { material, scope, match, roomSlot, recent, blend, adjustScope } = painter;
+    app.prefs.set('materials', { material, scope, match, roomSlot, recent, blend, adjustScope });
   }, 600);
 }
 
@@ -58,6 +64,8 @@ export function loadPainterPrefs(app: App): void {
   if (raw.scope && SCOPE_IDS.includes(raw.scope)) painter.scope = raw.scope;
   if (typeof raw.match === 'boolean') painter.match = raw.match;
   if (raw.roomSlot === 'floor' || raw.roomSlot === 'ceiling') painter.roomSlot = raw.roomSlot;
+  if (typeof raw.blend === 'boolean') painter.blend = raw.blend;
+  if (raw.adjustScope && SCOPE_IDS.includes(raw.adjustScope)) painter.adjustScope = raw.adjustScope;
   if (Array.isArray(raw.recent)) painter.recent = raw.recent.filter((x): x is string => typeof x === 'string').slice(0, 12);
 }
 
@@ -69,6 +77,12 @@ export function setActiveMaterial(app: App, id: string | null): void {
 }
 
 export function setScope(app: App, scope: Scope): void {
-  painter.scope = scope;
+  if (app.tool === 'paint-adjust') painter.adjustScope = scope;
+  else painter.scope = scope;
   painterChanged(app);
+}
+
+/** The scoping mode of the active material tool (the painter's, or Adjust Material Definition's). */
+export function activeScope(app: App): Scope {
+  return app.tool === 'paint-adjust' ? painter.adjustScope : painter.scope;
 }

@@ -606,13 +606,14 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Lighting ▸ Turn On All Lights on This Floor · Turn Off All Lights on This Floor | | → `electrical.lightsOn`, `electrical.lightsOff` (OURS) |
 | **Material Painter ▸** Material Painter | | → tool `paint` |
 | Material Painter ▸ Material Eyedropper | | → tool `paint-eyedropper` |
-| Material Painter ▸ Blend Colors With Materials | | MISSING (skip) |
+| Material Painter ▸ Blend Colors With Materials | | → `materials.blend` (makes "<texture>--PAINTED: <colour>" plan materials) |
 | **Materials ▸** Plan Materials… | | → `materials.planMaterials` |
 | Materials ▸ Define New Material… | | → `materials.new` |
-| Materials ▸ Adjust Material Definition… | | → `materials.edit` |
+| Materials ▸ Adjust Material Definition… | | → tool `paint-adjust` (`materials.edit` starts it; own scoping mode, Plan by default) |
 | Materials ▸ Replace Material in Plan… | | → `materials.replace` (OURS alias) |
 | Materials ▸ Remove Unused Textures… | | → `materials.purgeTextures` (OURS) |
-| Materials ▸ Convert Textures · Create Plan Materials Library | | MISSING (skip) |
+| Materials ▸ Convert Textures | | MISSING (skip) |
+| Materials ▸ Create Plan Materials Library | | → `materials.createPlanLibrary` (User Catalog > Materials > *plan name*) |
 | Material Builder… · Adjust 3D Cladding ▸ | | MISSING (skip) |
 | ——— **Walkthroughs ▸** Create Walkthrough Path | | → tool `walk-path` |
 | Create Orbital Walkthrough Path | | → `cameras.turntable` |
@@ -985,7 +986,7 @@ These appear between rows 11 and 12 above.
 | **Terrain** (`terrain`, `terrain-mod`, `elev-*`, `paved`) | Hole(s) Around Building(s) · Convert to Terrain Feature | MISSING (skip) |
 | **Schedule** (layout or plan) | **Send to Layout** · Open Row Object(s) · Find Object in Plan | → `layout.addSchedule`; the others are cheap |
 | **Material Painter active** | scoping modes **Component · Object · Room · Floor · Plan** [M p.305] | → `materials.scope.component` / `.object` / `.room` / `.floor` / `.plan` |
-| | OURS toggle *Only Replace the Clicked Material* | → `materials.match` |
+| | OURS toggle *Only Replace the Clicked Material* · Copy Selected Material · Use Default Material · Blend Colors With Materials [M p.1103-1104] | → `materials.match`, edit tools `materials.copySelected` / `.useDefault` / `.blend` |
 
 ### 4.4 Contextual menus
 
@@ -1496,6 +1497,7 @@ Other placement rules:
 - Library items **snap and auto-mount**: on the floor, on a counter, on a wall within 8", or under a wall cabinet.
 
 **Contextual menu** (items vary by type): Update · Cut/Copy/Paste · Copy to User Catalog · Copy Item List · Search in Folder(s) · New ▸ · Regenerate Thumbnail · Delete · Duplicate · Rename (F2) · Add Link · Move to Folder · Tags ▸ · Export Library · Adjust Lights · Open Object/Open Symbol · Manage Folders · Search Attributes · Download Catalog · Expand All/Collapse All · Show in Folder · Restore from Trash. Keyboard: F2 renames, Delete deletes.
+Ours: Paint With / Place · Add to Favorites · Show in Folder · Copy Item Name; User Catalog materials also have Open Object… (Define Material on the library entry) and Delete.
 
 **Mapping our data**
 
@@ -1984,15 +1986,17 @@ positions see §4.
 | command | `license.activate` | Activate License… | Help | Account > Activate Full Version… | Chief has an Account menu |
 | command | `materials.library` | Materials Library | 3D/Materials | View > Library Browser (Materials catalog) |  |
 | command | `materials.planMaterials` | Plan Materials… | 3D/Materials | 3D > Materials > Plan Materials… |  |
-| command | `materials.new` | New Material… | 3D/Materials | 3D > Materials > Define New Material… | also Library Browser > User Catalog > New > Material |
-| command | `materials.edit` | Copy / Edit Active Material… | 3D/Materials | 3D > Materials > Adjust Material Definition… |  |
-| command | `materials.import` | Import Texture… | 3D/Materials | File > Import > Import Texture as Material… | OURS (Chief imports textures inside Define Material) |
+| command | `materials.new` | Define New Material… | 3D/Materials | 3D > Materials > Define New Material… | also Library Browser > User Catalog > New > Material |
+| command | `materials.edit` | Adjust Material Definition… | 3D/Materials | 3D > Materials > Adjust Material Definition… | starts tool `paint-adjust` |
+| command | `materials.import` | Import Texture as Material… | 3D/Materials | File > Import > Import Texture as Material… | OURS (Chief imports textures inside Define Material) |
 | command | `materials.scope.component` | Component | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Component scoping mode |  |
 | command | `materials.scope.object` | Object | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Object scoping mode |  |
 | command | `materials.scope.room` | Room | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Room scoping mode |  |
 | command | `materials.scope.floor` | Floor | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Floor scoping mode |  |
 | command | `materials.scope.plan` | Plan | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Plan scoping mode |  |
 | command | `materials.match` | Only Replace the Clicked Material | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Only Replace the Clicked Material | OURS |
+| command | `materials.blend` | Blend Colors With Materials | 3D/Material Painter | 3D > Material Painter > Blend Colors With Materials |  |
+| command | `materials.createPlanLibrary` | Create Plan Materials Library | 3D/Materials | 3D > Materials > Create Plan Materials Library |  |
 | command | `materials.replace` | Replace Material in Plan… | Tools | 3D > Materials > Replace Material in Plan… (and the Plan Materials dialog) | OURS menu alias |
 | command | `materials.purgeTextures` | Remove Unused Textures… | Tools | 3D > Materials > Remove Unused Textures… | OURS |
 | command | `moldings.defaults` | Molding Defaults… | Interior/Moldings | Edit > Default Settings > Floors and Rooms > Floor N Defaults > MOLDINGS panel |  |
@@ -2109,6 +2113,7 @@ positions see §4.
 | tool | `wire` | Wire | group electrical; Electrical | Build > Electrical > Electrical Connection |  |
 | tool | `paint` | Material Painter | group materials; 3D/Materials [P] | 3D > Material Painter > Material Painter | key P dropped |
 | tool | `paint-eyedropper` | Material Eyedropper | group materials; 3D/Materials | 3D > Material Painter > Material Eyedropper |  |
+| tool | `paint-adjust` | Adjust Material Definition | 3D/Materials | 3D > Materials > Adjust Material Definition… | Material Painter family |
 | tool | `pipe` | Pipe | group plumbing; Build/Plumbing | Build > Plumbing and HVAC > Pipe | OURS |
 | tool | `duct` | Duct | group plumbing; Build/HVAC | Build > Plumbing and HVAC > Duct | OURS |
 | tool | `roof-plane` | Roof Plane | group roof; Build/Roof | Build > Roof > Roof Plane |  |

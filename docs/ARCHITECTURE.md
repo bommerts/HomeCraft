@@ -317,7 +317,22 @@ Notes on some of these:
   Starter ids: `default`, `paint-white`, `paint-ceiling`, `trim-white`,
   `window-frame-white`, `door-wood`, `metal-brushed`, `glass-clear`,
   `floor-oak`, `concrete`, `ground-grass`, `floor-structure`; texture
-  generators `wood-planks` and `noise`.
+  generators `wood-planks` and `noise`. `MaterialDef.offset` / `angle`
+  place a texture (Chief's Offset and Angle: the texture origin sits at
+  the X/Y Position in inches, Y up on the surface, and the texture turns
+  counterclockwise). The Materials feature adds an optional
+  `MaterialDef.pattern` by module augmentation (Chief's material pattern
+  for Vector Views; `materialPattern(def)` in
+  features/materials/material-pattern.ts derives one from the texture when
+  a material has none, and `patternTile()` draws it as a repeating
+  texture). Plan materials
+  (`plan.customMaterials`: custom, imported, blended, and the plan's own
+  definitions of library ids) are registered only while their plan is
+  open (`materialDefs.remove` drops them, restoring a library definition);
+  User Catalog materials (`user:` ids) live in the user's profile and are
+  copied into a plan that paints with them; the Library Browser's
+  contextual menu opens (Define Material) or deletes them through
+  `itemActions` in core/ui/library-sources.ts.
 - **Library (core/catalog.ts)**: `startPlacing(app, itemId)`,
   `placement(app, item, p, rotation)` (wall snapping/mounting rules),
   `boxSymbol`, `drawObjectSymbol`, `itemThumbnail`, `lumensToIntensity`.
