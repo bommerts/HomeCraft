@@ -123,4 +123,49 @@ describe('hold keys', () => {
     expect(lastSnap!.kind).toBe('joint');
     t.up(P(237.3, 2.6));
   });
+
+  it('holding S while a drawing tool hovers suspends Object Snaps too (before the click, between clicks)', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    wall(t, P(0, 0), P(240, 0));
+    snapOpts = {};
+    t.setTool('test-snap');
+    t.move(P(237.3, 2.6));
+    expect(lastSnap!.kind).toBe('joint');
+    expect(t.key('s')).toBe(true);
+    expect(lastSnap).toMatchObject({ kind: 'grid', point: { x: 237, y: 3 } });
+    t.move(P(237.4, 2.5));
+    expect(lastSnap!.kind).toBe('grid');
+    t.keyUp('s');
+    expect(lastSnap!.kind).toBe('joint');
+  });
+
+  it('S pressed in Select Objects before a drag is held for that drag', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    wall(t, P(0, 0), P(100, 0));
+    wall(t, P(240, 0), P(240, 200));
+    t.setTool('select');
+    t.click(P(50, 0));
+    // Nothing is in progress: S is not taken (it binds nothing), but it is held.
+    expect(t.key('s')).toBe(false);
+    // Dragging the corner handle near the other wall's end does not snap onto it.
+    t.drag(P(100, 0), P(229, 3));
+    t.keyUp('s');
+    expect(t.walls()).toContain('(0,0)-(229,0)');
+  });
+
+  it('S held past the mouse release stays a hold key: its autorepeat never reaches the router', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('select');
+    const s = { key: 's', code: 'KeyS', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, preventDefault() {}, stopPropagation() {} };
+    t.down(P(300, 300));
+    t.move(P(340, 340));
+    expect(t.key('s')).toBe(true);
+    t.up(P(340, 340));
+    expect(t.editor.gestureActive).toBe(false);
+    expect(t.editor.handleKey({ ...s, repeat: true } as unknown as KeyboardEvent)).toBe(true);
+    t.keyUp('s');
+    // Released, a plain S in Select Objects with nothing in progress is an ordinary key again.
+    expect(t.editor.handleKey({ ...s, repeat: false } as unknown as KeyboardEvent)).toBe(false);
+    t.keyUp('s');
+  });
 });

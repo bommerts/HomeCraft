@@ -171,7 +171,7 @@ export function levelSignature(d: PlanData, levelId: string): string {
 /**
  * Chief's hold keys while drawing or dragging [M p.195] (§5.1): Ctrl =
  * unrestricted (no angle snap; snap() then applies no snaps at all), Shift =
- * restrict to 45°/90°, S (while a button is down) = Object Snaps suspended.
+ * restrict to 45°/90°, S (held, hovering or dragging) = Object Snaps suspended.
  * Tools written for the old rule pass `free: e.shift`; snapping maps that
  * here, so every tool follows Chief without changes. Updated from each plan
  * pointer event and from the hold keys themselves (PlanEditor.handleKey).
@@ -1053,13 +1053,18 @@ export class PlanEditor {
       // Taken while a button is down (a lone Alt must not open the menu bar mid-drag).
       return this.gestureActive;
     }
-    // S held while a button is down suspends Object Snaps (Chief); otherwise S is an ordinary key.
-    if ((e.key === 's' || e.key === 'S') && !(e.ctrlKey || e.metaKey || e.altKey) && this.gestureActive) {
+    // S held suspends Object Snaps (Chief): while hovering before a click, between
+    // the clicks of a chain and during a drag. S binds nothing else (chief-hotkeys
+    // RESERVED_HOLD); it is taken with a drawing tool, mid-gesture and while held
+    // (autorepeat), so it never reaches the router. Idle in Select Objects it is
+    // still held for a drag that starts while it is down.
+    if ((e.key === 's' || e.key === 'S') && !(e.ctrlKey || e.metaKey || e.altKey)) {
+      const taken = hold.s || this.gestureActive || this.toolId !== 'select';
       if (!hold.s) {
         hold.s = true;
         this.repeatMove(e);
       }
-      return true;
+      if (taken) return true;
     }
     const t = this.currentTool();
     if (t?.keyDown) {
