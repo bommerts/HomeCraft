@@ -245,7 +245,8 @@ Notes on some of these:
   angle ray, and an on-wall snap lands where the ray crosses the wall's
   centreline. `SnapOptions.joinDistance` joins the end to another wall's end,
   else its centreline, when the pointer is within that distance or the
-  other wall's thickness, whichever is larger, even with Object Snaps off.
+  other wall's thickness, whichever is larger, even with Object Snaps off
+  (never onto `from`, the corner the wall starts at).
   `editor.pressHooks` lets a feature claim a mouse press in the select tool
   before hit-testing (walls use it to drag a corner when the press is on a
   wall near its end, and that wall turns about its far end at Allowed
