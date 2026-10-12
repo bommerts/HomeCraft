@@ -539,7 +539,7 @@ defineItem({
   height: 92,
   mount: 'wall',
   slots: { fabric: 'fabric-linen', rod: 'metal-black' },
-  defaultProps: { state: 'open' },
+  defaultProps: { state: 'open', _attach: true },
   keywords: ['curtains', 'drapes', 'drapery', 'window treatment', 'panels', 'rod'],
   front: 'wall',
   build: (m) => {
