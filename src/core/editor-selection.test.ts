@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { createTestEditor, type TestEditor } from './editor-test-env';
 import { addWall } from './model';
+import { editTools, runEditTool } from './edit-tools';
 import { installEditTools, selectNext } from './edit-tools-builtin';
 import { layers } from './registry';
 import { EDIT_PREFS_KEY } from './view-colors';
@@ -175,6 +176,52 @@ describe('nudging with the arrow keys', () => {
     const x0 = t.editor.origin.x;
     t.key('ArrowRight');
     expect(t.editor.origin.x - x0).toBeCloseTo(12, 6);
+  });
+});
+
+describe('moving a group', () => {
+  /** A 360" x 240" box with a partition across it at y = 120 (7 walls); top and bottom selected. */
+  async function box(): Promise<{ t: TestEditor; before: string[]; undo: number }> {
+    const t = await editor();
+    wall(t, P(0, 0), P(360, 0));
+    wall(t, P(360, 0), P(360, 240));
+    wall(t, P(360, 240), P(0, 240));
+    wall(t, P(0, 240), P(0, 0));
+    wall(t, P(0, 120), P(360, 120));
+    const before = t.walls();
+    expect(before).toHaveLength(7);
+    t.setTool('select');
+    t.click(P(180, 0));
+    t.click(P(180, 240), { shift: true });
+    expect(t.sel()).toHaveLength(2);
+    return { t, before, undo: t.app.store.history().undo.length };
+  }
+
+  /** Press at a, go down by 10" steps to `depth` below it and back up to a, then release. */
+  function downAndBack(t: TestEditor, a: { x: number; y: number }, depth: number): void {
+    t.move(a, { buttons: 0 });
+    t.down(a);
+    for (let y = 10; y <= depth; y += 10) t.move(P(a.x, a.y + y));
+    for (let y = depth - 10; y >= 0; y -= 10) t.move(P(a.x, a.y + y));
+    t.up(a);
+  }
+
+  it('lands where the pointer is, whatever the way: over the partition and back changes nothing', async () => {
+    const { t, before, undo } = await box();
+    // The group's Move handle, at the centre of the two walls.
+    downAndBack(t, P(180, 120), 150);
+    expect(t.walls()).toEqual(before);
+    expect(t.app.store.history().undo.length).toBe(undo);
+  });
+
+  it('a Copy/Paste drag over the partition and back leaves the walls and no copies', async () => {
+    const { t, before, undo } = await box();
+    installEditTools(t.app);
+    runEditTool(t.app, editTools.get('edit.copyPaste')!, t.app.selection);
+    // A drag on the top wall itself, which is selected.
+    downAndBack(t, P(100, 0), 150);
+    expect(t.walls()).toEqual(before);
+    expect(t.app.store.history().undo.length).toBe(undo);
   });
 });
 

@@ -260,8 +260,10 @@ Notes on some of these:
   Distance; rooms (`pick <= 0`) only as background. Shift+click or
   Ctrl+click adds, Ctrl+click on a selected object removes it; drag on a
   selected/unselected entity moves it (`EntityType.drag` for a single
-  selection, else `translate` with a grid-rounded delta; Ctrl moves off the
-  grid); handles of a single selection win over hits (a single straight
+  selection, else `translate` with a grid-rounded delta from the plan as
+  the drag found it, so the way the pointer went does not matter
+  (`translateDrag` in core/plan-handles.ts, also Copy/Paste drags); Ctrl
+  moves off the grid); handles of a single selection win over hits (a single straight
   wall also shows Chief's Rotate handle); dragging from empty space or a
   `pick <= 0` background (rooms) is a marquee whose mode is the Edit
   preference Marquee Select (Contained by default, Intersected, Center);

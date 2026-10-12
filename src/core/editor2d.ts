@@ -14,7 +14,7 @@ import { installPlanHistory } from './plan-history';
 import { applyLayerOverrides, layerOverride, syncUserLayers } from './plan-layers';
 // --- Agent E: Chief Architect plan look, edit handles and view colours
 import { applyPlanStyle } from './plan-style';
-import { entityCenter, handleCursor, handleProviders, hideStacked, toolCursor, type PlanHandle } from './plan-handles';
+import { entityCenter, handleCursor, handleProviders, hideStacked, toolCursor, translateDrag, type PlanHandle } from './plan-handles';
 import { editPrefs, grayscale, handlePixels, isDarkColor, planInk, viewColors, withAlpha, type EditPrefs, type ViewColors } from './view-colors';
 import './ui/theme';
 import './chief-plan';
@@ -1761,20 +1761,7 @@ export class PlanEditor {
     }
     const sel = this.withFollowers(this.sel).filter((r) => entityTypes.get(r.type)?.translate);
     if (!sel.length) return null;
-    let applied = v(0, 0);
-    const grid = Number(this.app.prefs.get('grid')) || 1;
-    return {
-      move: (p, e) => {
-        const raw = sub(p, start);
-        // Ctrl: unrestricted movement, off the grid (Chief).
-        const delta = e?.ctrl ? raw : v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
-        const step = sub(delta, applied);
-        if (step.x === 0 && step.y === 0) return;
-        const d = this.app.store.data;
-        for (const r of sel) entityTypes.get(r.type)!.translate!(d, r.id, step, sel);
-        applied = delta;
-      },
-    };
+    return translateDrag(this.app, sel, start);
   }
 
   // ---------------------------------------------------------------- status
