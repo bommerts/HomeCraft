@@ -9,7 +9,7 @@ export interface Rgba {
   a: number;
 }
 
-/** HSV (h in degrees, s/v 0..1) to 0..255 RGB. */
+/** HSV (h in degrees, s 0..1, v 0..255) to 0..255 RGB, truncated like AutoCAD's table. */
 function hsv(h: number, s: number, v: number): [number, number, number] {
   const c = v * s;
   const hp = (((h % 360) + 360) % 360) / 60;
@@ -22,13 +22,15 @@ function hsv(h: number, s: number, v: number): [number, number, number] {
   else if (hp < 5) rgb = [x, 0, c];
   else rgb = [c, 0, x];
   const m = v - c;
-  return rgb.map((n) => Math.round((n + m) * 255)) as [number, number, number];
+  return rgb.map((n) => Math.floor(n + m + 1e-6)) as [number, number, number];
 }
 
 /**
- * The 256-entry ACI table (index 0 = ByBlock and 256 = ByLayer are not
- * colours). Indices 10–249 cycle through 24 hues in 15° steps, each with five
- * brightness levels in a saturated and a pastel variant, as AutoCAD does.
+ * AutoCAD's 256-entry ACI table (index 0 = ByBlock and 256 = ByLayer are
+ * not colours): 1–7 the primaries and white, 8 and 9 dark and light grey;
+ * 10–249 cycle through 24 hues in 15° steps, each at brightness 255, 204,
+ * 153, 127 and 76, full and half saturated (ACI 10 = 255,0,0, 11 =
+ * 255,127,127, 12 = 204,0,0...); 250–255 six greys up to white.
  */
 export const ACI_TABLE: [number, number, number][] = (() => {
   const t: [number, number, number][] = new Array(256);
@@ -40,16 +42,15 @@ export const ACI_TABLE: [number, number, number][] = (() => {
   t[5] = [0, 0, 255];
   t[6] = [255, 0, 255];
   t[7] = [255, 255, 255];
-  t[8] = [65, 65, 65];
-  t[9] = [128, 128, 128];
-  const levels = [255, 189, 129, 104, 79];
+  t[8] = [128, 128, 128];
+  t[9] = [192, 192, 192];
+  const levels = [255, 204, 153, 127, 76];
   for (let i = 10; i <= 249; i++) {
     const hue = Math.floor((i - 10) / 10) * 15;
     const k = (i - 10) % 10;
-    const v = levels[k >> 1] / 255;
-    t[i] = hsv(hue, k % 2 === 1 ? 1 / 3 : 1, v);
+    t[i] = hsv(hue, k % 2 === 1 ? 0.5 : 1, levels[k >> 1]);
   }
-  const grays = [51, 80, 105, 130, 190, 255];
+  const grays = [51, 91, 132, 173, 214, 255];
   for (let i = 0; i < 6; i++) t[250 + i] = [grays[i], grays[i], grays[i]];
   return t;
 })();
@@ -187,6 +188,14 @@ export function luminance(r: number, g: number, b: number): number {
 export function fillColor(hex: string): string {
   const c = parseCssColor(hex);
   return c ? rgbToHex(c.r, c.g, c.b) : FOREGROUND;
+}
+
+/** A fill in monochrome: the grey of the same lightness (white stays white). */
+export function monoFill(hex: string): string {
+  const c = parseCssColor(hex);
+  if (!c) return FOREGROUND;
+  const y = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+  return rgbToHex(y, y, y);
 }
 
 /**

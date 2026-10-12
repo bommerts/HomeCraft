@@ -63,12 +63,17 @@ export function note(text: string, kind: 'muted' | 'warn' | 'ok' = 'muted'): HTM
   return el('p', `cadx-note cadx-${kind}`, text);
 }
 
-/** The plan's base file name (without extension) for exports. */
+/**
+ * The plan's base file name (without extension) for exports: the plan file's
+ * name, or "My House" for an untitled plan (as File > Save As and the other
+ * exports name it).
+ */
 export function planBaseName(app: App): string {
   const path = app.filePath;
-  if (path) return path.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, '') || 'House';
+  const fromPath = path ? path.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, '') : '';
   const title = typeof document !== 'undefined' ? document.title.split(' — ')[0].replace(/\s*•\s*$/, '').trim() : '';
-  return title && title !== 'Untitled' ? title : 'House';
+  const name = fromPath || (title && title !== 'Untitled' && title !== 'Open 3D House Designer' ? title : '') || 'My House';
+  return name.replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim() || 'My House';
 }
 
 /** Show a toast while an async job runs (lets the toast paint first). */

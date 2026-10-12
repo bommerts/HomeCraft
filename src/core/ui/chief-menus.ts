@@ -161,7 +161,7 @@ const FILE: MenuSpec[] = [
     I('Hotkeys…', 'hotkeys.import'),
   ]),
   M('&Export', [
-    M('Export Drawing', [I('Current View…', 'cad.exportDxf'), I('All Floors…', 'cad.exportDxf')]),
+    M('Export Drawing', [I('Current View…', 'cad.exportDxf'), I('All Floors…', ['cad.exportDxfAll', 'cad.exportDxf'])]),
     I('Export IFC (BIM)…', 'ifc.export'),
     I('Export PDF…', ['layout.exportPlanPdf', 'layout.exportSheetsPdf'], { pick: (app) => (isLayoutActive(app) ? 'layout.exportSheetsPdf' : 'layout.exportPlanPdf') }),
     I('Export Picture…', ['cad.exportPlanImage', 'rendering.saveImage', 'cad.export3dImage'], {

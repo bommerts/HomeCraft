@@ -1,18 +1,26 @@
-// AutoCAD R2000 (AC1015) ASCII DXF writer for 2D display lists.
+// AutoCAD ASCII DXF writer (AutoCAD 2000 or 2004 format) for 2D display
+// lists and 3D faces.
 //
-// Writes the structure AutoCAD needs to open an R2000 file without repairs:
+// Writes the structure AutoCAD needs to open the file without repairs:
 // HEADER ($ACADVER, $HANDSEED, $INSUNITS, extents), an empty CLASSES section,
 // the nine symbol tables (with LTYPE Continuous/DASHED/HIDDEN and one LAYER
 // per exported layer, coloured with the nearest ACI colour of its content),
 // the model/paper space blocks, ENTITIES (LINE, LWPOLYLINE, ARC, CIRCLE,
-// HATCH, TEXT, MTEXT) and the root OBJECTS dictionary. Every table entry and
-// entity has a handle and an owner.
+// HATCH, TEXT, MTEXT, 3DFACE) and the root OBJECTS dictionary. Every table
+// entry and entity has a handle and an owner.
+//
+// Colours follow Chief Architect's Export Drawing dialog: AutoCAD Index
+// Colors (nearest ACI; black and white lines are ACI 7, which AutoCAD shows
+// black on paper and white on a dark screen), or, unchecked, true colours
+// (group 420, AutoCAD 2004 format). White fills are ACI 255 (true white), so
+// they mask what lies below like they do in the plan instead of printing as
+// black blocks.
 //
 // Plan coordinates are inches with y pointing down; DXF y points up, so y is
 // negated and angles change sign.
 
 import type { ArcPrim, PolyPrim, Prim, Stroke, TextPrim } from '../../core/drawing';
-import { nearestAci, parseCssColor } from './color';
+import { nearestAci, parseCssColor, type Rgba } from './color';
 import { inchesPer, insunitsOf, type CadUnit } from './units';
 
 /** DXF text height (cap height) as a fraction of the plan's font size. */
@@ -29,7 +37,18 @@ export interface DxfWriterOptions {
   patterns?: boolean;
   /** Fills more transparent than this (room tints...) are not exported. Default 0.5. */
   minFillAlpha?: number;
+  /** File format: AutoCAD 2000 (AC1015, default) or 2004 (AC1018). */
+  version?: DxfVersion;
+  /** Write RGB true colours (group 420) as well as the nearest ACI colour; needs AC1018. Default false. */
+  trueColor?: boolean;
 }
+
+export type DxfVersion = 'AC1015' | 'AC1018';
+
+export const DXF_VERSIONS: { id: DxfVersion; label: string }[] = [
+  { id: 'AC1018', label: 'AutoCAD 2004 and later' },
+  { id: 'AC1015', label: 'AutoCAD 2000/LT 2000' },
+];
 
 type Pair = [number, string | number];
 
@@ -38,6 +57,8 @@ interface Ent {
   layer: string;
   /** ACI colour of the entity. */
   aci: number;
+  /** True colour (0xRRGGBB) when written. */
+  rgb?: number;
   ltype?: string;
   /** Lineweight in 1/100 mm. */
   lw?: number;
@@ -98,6 +119,8 @@ const deg = (rad: number): number => {
 export class DxfWriter {
   readonly units: CadUnit;
   readonly zoom: number;
+  readonly version: DxfVersion;
+  private readonly trueColor: boolean;
   private readonly fills: boolean;
   private readonly patterns: boolean;
   private readonly minFillAlpha: number;
@@ -118,6 +141,9 @@ export class DxfWriter {
     this.fills = opts.fills ?? true;
     this.patterns = opts.patterns ?? true;
     this.minFillAlpha = opts.minFillAlpha ?? 0.5;
+    this.trueColor = !!opts.trueColor;
+    // True colours need the AutoCAD 2004 format.
+    this.version = this.trueColor ? 'AC1018' : (opts.version ?? 'AC1015');
     this.f = 1 / inchesPer(this.units);
   }
 
@@ -168,10 +194,21 @@ export class DxfWriter {
     this.ents.push(e);
   }
 
-  private strokeProps(s: Stroke | undefined): { aci: number; ltype?: string; lw?: number } {
+  /**
+   * ACI (and true colour) of a colour. Lines and text in black, white or
+   * very dark greys are ACI 7; fills map white to ACI 255.
+   */
+  private colorProps(c: Rgba, fill = false): { aci: number; rgb?: number } {
+    const aci = nearestAci(c.r, c.g, c.b, fill);
+    if (!this.trueColor || aci === 7) return { aci };
+    const rgb = (Math.round(c.r) << 16) | (Math.round(c.g) << 8) | Math.round(c.b);
+    return { aci, rgb };
+  }
+
+  private strokeProps(s: Stroke | undefined, fill = false): { aci: number; rgb?: number; ltype?: string; lw?: number } {
     const c = parseCssColor(s?.color) ?? { r: 0, g: 0, b: 0, a: 1 };
     const px = s ? (s.planWidth !== undefined ? s.planWidth * this.zoom : s.width ?? 1) : 1;
-    const out: { aci: number; ltype?: string; lw?: number } = { aci: nearestAci(c.r, c.g, c.b), lw: lineweightForPx(px) };
+    const out: { aci: number; rgb?: number; ltype?: string; lw?: number } = { ...this.colorProps(c, fill), lw: lineweightForPx(px) };
     if (s?.dash && s.dash.length >= 2 && s.dash.some((d) => d > 0)) out.ltype = s.dash[0] >= 5 ? 'DASHED' : 'HIDDEN';
     return out;
   }
@@ -182,7 +219,7 @@ export class DxfWriter {
     this.push({ type: 'LINE', layer, ...this.strokeProps(stroke), body: [[100, 'AcDbLine'], ...this.xy(10, a.x, a.y), ...this.xy(11, b.x, b.y)] });
   }
 
-  polyline(layer: string, pts: { x: number; y: number }[], closed: boolean, stroke?: Stroke): void {
+  polyline(layer: string, pts: { x: number; y: number }[], closed: boolean, stroke?: Stroke, outlineOfFill = false): void {
     if (pts.length < 2) return;
     if (pts.length === 2 && !closed) {
       this.line(layer, pts[0], pts[1], stroke);
@@ -198,13 +235,13 @@ export class DxfWriter {
       this.track(p.x, p.y);
       body.push([10, fmt(this.X(p.x))], [20, fmt(this.Y(p.y))]);
     }
-    this.push({ type: 'LWPOLYLINE', layer, ...this.strokeProps(stroke), body });
+    this.push({ type: 'LWPOLYLINE', layer, ...this.strokeProps(stroke, outlineOfFill), body });
   }
 
-  circle(layer: string, c: { x: number; y: number }, r: number, stroke?: Stroke): void {
+  circle(layer: string, c: { x: number; y: number }, r: number, stroke?: Stroke, outlineOfFill = false): void {
     this.track(c.x - r, c.y - r);
     this.track(c.x + r, c.y + r);
-    this.push({ type: 'CIRCLE', layer, ...this.strokeProps(stroke), body: [[100, 'AcDbCircle'], ...this.xy(10, c.x, c.y), [40, fmt(this.L(r))]] });
+    this.push({ type: 'CIRCLE', layer, ...this.strokeProps(stroke, outlineOfFill), body: [[100, 'AcDbCircle'], ...this.xy(10, c.x, c.y), [40, fmt(this.L(r))]] });
   }
 
   /**
@@ -277,7 +314,8 @@ export class DxfWriter {
       }
     }
     body.push([98, 1], [10, fmt(this.X(sx / pts.length))], [20, fmt(this.Y(sy / pts.length))]);
-    this.push({ type: 'HATCH', layer, aci: nearestAci(c.r, c.g, c.b), body });
+    // Solid fills keep white as white (ACI 255); pattern lines are linework.
+    this.push({ type: 'HATCH', layer, ...this.colorProps(c, !pattern), body });
   }
 
   /**
@@ -293,7 +331,7 @@ export class DxfWriter {
     opts: { angle?: number; align?: 'left' | 'center' | 'right'; baseline?: 'top' | 'middle' | 'bottom'; color?: string } = {},
   ): void {
     const c = parseCssColor(opts.color) ?? { r: 42, g: 41, b: 37, a: 1 };
-    const aci = nearestAci(c.r, c.g, c.b);
+    const colour = this.colorProps(c);
     const h = this.L(height);
     const rot = -(opts.angle ?? 0);
     const align = opts.align ?? 'center';
@@ -314,7 +352,7 @@ export class DxfWriter {
         rest = rest.slice(250);
       }
       body.push([1, rest], [7, 'Standard'], [11, fmt(Math.cos(rot))], [21, fmt(Math.sin(rot))], [31, '0.0']);
-      this.push({ type: 'MTEXT', layer, aci, body });
+      this.push({ type: 'MTEXT', layer, ...colour, body });
       return;
     }
     const h72 = align === 'left' ? 0 : align === 'center' ? 1 : 2;
@@ -324,9 +362,28 @@ export class DxfWriter {
     this.push({
       type: 'TEXT',
       layer,
-      aci,
+      ...colour,
       body: [[100, 'AcDbText'], ...p, [40, fmt(h)], [1, encodeText(text)], [50, fmt(deg(rot))], [7, 'Standard'], [72, h72], ...q, [100, 'AcDbText'], [73, v73]],
     });
+  }
+
+  /**
+   * A 3DFACE (a triangle or quad) with corners already in drawing units
+   * (x, y, z with z up), in a colour (white stays white).
+   */
+  face3d(layer: string, pts: [number, number, number][], color: string): void {
+    if (pts.length < 3) return;
+    const c = parseCssColor(color) ?? { r: 200, g: 200, b: 200, a: 1 };
+    const q = pts.length === 3 ? [pts[0], pts[1], pts[2], pts[2]] : pts.slice(0, 4);
+    const body: Pair[] = [[100, 'AcDbFace']];
+    q.forEach((p, i) => {
+      if (p[0] < this.minX) this.minX = p[0];
+      if (p[0] > this.maxX) this.maxX = p[0];
+      if (p[1] < this.minY) this.minY = p[1];
+      if (p[1] > this.maxY) this.maxY = p[1];
+      body.push([10 + i, fmt(p[0])], [20 + i, fmt(p[1])], [30 + i, fmt(p[2])]);
+    });
+    this.push({ type: '3DFACE', layer, ...this.colorProps(c, true), body });
   }
 
   // ------------------------------------------------------------ display-list prims
@@ -349,8 +406,8 @@ export class DxfWriter {
     if (filled && this.fills) this.hatch(layer, p.pts, p.fill!);
     if (closed && p.hatch && this.patterns) this.hatch(layer, p.pts, p.hatch.color, { angle: p.hatch.angle, spacing: p.hatch.spacing, cross: p.hatch.cross });
     if (p.stroke) this.polyline(layer, p.pts, !!p.closed, p.stroke);
-    // A fill without a stroke still gets an outline so it reads in wireframe views.
-    else if (filled) this.polyline(layer, p.pts, true, { color: p.fill!, width: 0.5 });
+    // A fill without a stroke still gets an outline (in the fill's colour) so it reads in wireframe views.
+    else if (filled) this.polyline(layer, p.pts, true, { color: p.fill!, width: 0.5 }, true);
   }
 
   private addArc(layer: string, p: ArcPrim): void {
@@ -360,9 +417,10 @@ export class DxfWriter {
       // A disc: a closed two-vertex polyline boundary with half-circle bulges.
       this.hatch(layer, [{ x: p.c.x - p.r, y: p.c.y }, { x: p.c.x + p.r, y: p.c.y }], p.fill!, undefined, [1, 1]);
     }
-    const stroke = p.stroke ?? (fill && fill.a >= this.minFillAlpha ? { color: p.fill!, width: 0.5 } : undefined);
+    const outline = !p.stroke && !!fill && fill.a >= this.minFillAlpha;
+    const stroke = p.stroke ?? (outline ? { color: p.fill!, width: 0.5 } : undefined);
     if (!stroke) return;
-    if (full) this.circle(layer, p.c, p.r, stroke);
+    if (full) this.circle(layer, p.c, p.r, stroke, outline);
     else this.arc(layer, p.c, p.r, p.a0, p.a1, !!p.ccw, stroke);
   }
 
@@ -440,7 +498,7 @@ export class DxfWriter {
     g(0, 'SECTION');
     g(2, 'HEADER');
     g(9, '$ACADVER');
-    g(1, 'AC1015');
+    g(1, this.version);
     g(9, '$DWGCODEPAGE');
     g(3, 'ANSI_1252');
     g(9, '$INSBASE');
@@ -661,6 +719,7 @@ export class DxfWriter {
       g(8, e.layer);
       if (e.ltype) g(6, e.ltype);
       if (e.aci !== layerAci.get(e.layer)) g(62, e.aci);
+      if (e.rgb !== undefined) g(420, e.rgb);
       if (e.lw !== undefined) g(370, e.lw);
       for (const [c, v] of e.body) g(c, v);
     });

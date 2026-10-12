@@ -338,6 +338,8 @@ export const BUILD_ICONS: Record<string, string> = {
   'cad.box': cadBox(),
   'cad.import': r(2, 2, 13, 16, C.paper, C.line, 1) + p('M4.5 14l3-7l3 5l2-3', 'none', C.blue, 1) + arrow(15.5, 13, 'down', C.green, 0.6),
   'cad.exportDxf': r(2, 2, 13, 16, C.paper, C.line, 1) + p('M4.5 14l3-7l3 5l2-3', 'none', C.blue, 1) + arrow(15.5, 13, 'right', C.green, 0.6),
+  // Export Drawing > All Floors: stacked floor sheets.
+  'cad.exportDxfAll': r(4.5, 1.5, 11, 14, C.paper, C.line, 0.8) + r(2, 4, 11, 14, C.paper, C.line, 1) + p('M4 15l2.5-6l2.5 4l2-2.5', 'none', C.blue, 1) + arrow(15.5, 14, 'right', C.green, 0.6),
   'cad.export3d': r(2, 2, 13, 16, C.paper, C.line, 1) + p('M8.5 5l4 2.2v4.6l-4 2.2l-4-2.2V7.2z', C.blueL, C.line, 0.8) + arrow(15.5, 15, 'right', C.green, 0.6),
   'ifc.import': r(2, 2, 13, 16, C.paper, C.line, 1) + t(8.5, 12, 'IFC', 5, C.blue, 800) + arrow(15.5, 14, 'down', C.green, 0.6),
   'ifc.export': r(2, 2, 13, 16, C.paper, C.line, 1) + t(8.5, 12, 'IFC', 5, C.blue, 800) + arrow(15.5, 14, 'right', C.green, 0.6),
