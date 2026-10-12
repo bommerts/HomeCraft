@@ -594,13 +594,16 @@ export class View3D {
 
   /** The path tracer (rendering feature) accumulates samples every frame while it is on. */
   private rayTracing(): boolean {
-    const c = commands.get('rendering.raytrace');
-    if (!c?.checked) return false;
-    try {
-      return !!c.checked(this.app);
-    } catch {
-      return false;
+    for (const id of ['rendering.raytrace', 'rendering.technique.pbr']) {
+      const c = commands.get(id);
+      if (!c?.checked) continue;
+      try {
+        if (c.checked(this.app)) return true;
+      } catch {
+        // not available
+      }
     }
+    return false;
   }
 
   /**

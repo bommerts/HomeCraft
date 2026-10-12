@@ -145,7 +145,7 @@ export class View3DNav {
       // Chief: Full Camera views open with Mouse-Dolly, overviews with Mouse-Orbit.
       const cam = t.kind === 'camera' || t.kind === 'walk';
       const ortho = t.kind === 'elevation';
-      s = cam ? { mouse: 'dolly', key: 'dolly' } : ortho ? { mouse: 'pan', key: 'pan' } : { mouse: 'orbit', key: 'orbit' };
+      s = cam ? { mouse: 'dolly', key: 'dolly' } : ortho ? { mouse: 'orbit', key: 'pan' } : { mouse: 'orbit', key: 'orbit' };
       this.tabs.set(t.id, s);
     }
     return s;
@@ -486,7 +486,9 @@ export class View3DNav {
       // Right-drag: Orbit and Dolly tilt, Pan and Tilt orbit [M p.1162].
       action = s.mouse === 'orbit' || s.mouse === 'dolly' ? 'tilt' : 'orbit';
     }
-    if (this.v.orthoCamera && action !== 'pan' && !(action === 'orbit' && this.canOrbit())) action = e.button === 0 ? 'pan' : null;
+    // Orthographic views: only Mouse-Orbit, and only in an Orthographic Overview [M p.1162]; the
+    // middle button still pans and the wheel zooms.
+    if (this.v.orthoCamera && !(action === 'orbit' && this.canOrbit())) action = null;
     this.drag = { button: e.button, x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, moved: false, action, lastT: performance.now(), vx: 0 };
     this.suppressMenu = false;
   }
@@ -966,7 +968,7 @@ function registerNavCommands(): void {
       menu: '3D/Move Camera With Mouse',
       order: 10,
       description,
-      enabled: (app) => navActive(app) && (mode === 'pan' || !app.view3d.orthoCamera || (mode === 'orbit' && app.views?.active.kind === 'overview')),
+      enabled: (app) => navActive(app) && (!app.view3d.orthoCamera || (mode === 'orbit' && app.views?.active.kind === 'overview')),
       checked: (app) => navActive(app) && nav(app)!.mouseMode === mode && !nav(app)!.clickMode,
       run: (app) => nav(app)?.setMouseMode(mode),
     });
