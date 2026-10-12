@@ -563,6 +563,37 @@ describe('the menu bar and Alt (kb-08)', () => {
     expect(altUp().defaultPrevented).toBe(false);
   });
 
+  it('keeps the Alt release after an Alt+F-key or Ctrl+Alt hotkey from the native menu bar', async () => {
+    const t = await createTestEditor();
+    const { win, altUp } = nativeAlt(t);
+    const altDown = (): void => win('keydown', { ...keyEvent('Alt', { alt: true, code: 'AltLeft' }), key: 'Alt' });
+    /** A keydown through the window listeners, then the shell's router. */
+    const combo = (key: string, o: KeyOpts): KeyboardEvent => {
+      const e = keyEvent(key, o);
+      win('keydown', e);
+      router.routeKey(t.app, e);
+      return e;
+    };
+    // Print Preview, Drawing Sheet and Paste Hold Position type no character, so the menu bar
+    // never learns the key went by: Alt released first (F2 still held) must not focus it.
+    for (const [key, o] of [
+      ['F2', { alt: true }],
+      ['F3', { alt: true }],
+      ['v', { ctrl: true, alt: true }],
+    ] as const) {
+      altDown();
+      expect(combo(key, o).defaultPrevented).toBe(true);
+      expect(altUp().defaultPrevented).toBe(true);
+    }
+    // A lone Alt tap still reaches the menu bar, also after the window lost the keyboard mid-combo.
+    altDown();
+    expect(altUp().defaultPrevented).toBe(false);
+    altDown();
+    combo('F2', { alt: true });
+    win('blur', {});
+    expect(altUp().defaultPrevented).toBe(false);
+  });
+
   it('lets an Alt+letter hotkey run instead of opening the menu with that access key', async () => {
     const t = await createTestEditor();
     const { bar } = await menuBar(t);

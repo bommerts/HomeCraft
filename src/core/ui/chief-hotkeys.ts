@@ -439,9 +439,28 @@ export function installChiefHotkeys(app: App): void {
   // window) never leaves Alt kept from the native menu bar.
   let buttons = 0;
   for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const) window.addEventListener(type, (e) => (buttons = e.buttons), true);
-  window.addEventListener('blur', () => (buttons = 0));
+  // Nor is the Alt release after a key pressed with Alt held a lone Alt tap. A hotkey that types
+  // no character (Alt+F2, Alt+F3, Ctrl+Alt+V...) never reaches Electron's menu bar, which would
+  // take the keyboard from the dialog or view it opened when Alt is let go before the key.
+  // Seen in the capture phase: a dialog may stop a key it uses.
+  let altCombo = false;
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key === 'Alt') {
+        if (!e.repeat) altCombo = false;
+      } else if (e.altKey && e.key !== 'AltGraph') altCombo = true;
+    },
+    true,
+  );
+  window.addEventListener('blur', () => {
+    buttons = 0;
+    altCombo = false;
+  });
   for (const type of ['keydown', 'keyup'] as const)
     window.addEventListener(type, (e) => {
-      if (e.key === 'Alt' && (buttons !== 0 || gestureActive(app))) e.preventDefault();
+      if (e.key !== 'Alt') return;
+      if (buttons !== 0 || gestureActive(app) || (type === 'keyup' && altCombo)) e.preventDefault();
+      if (type === 'keyup') altCombo = false;
     });
 }
