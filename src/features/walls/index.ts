@@ -556,12 +556,17 @@ registerEntityType({
     translateCurve(w, step);
   },
   rotate(d, id, angle, about) {
-    const w = findWall(d, id);
-    if (!w) return;
     const e = editOf(d);
+    if (e.pasted.has(id)) {
+      const w = findWall(d, id);
+      if (!w) return;
+      turnWall(w, angle, about);
+      e.turns.moved(w);
+      return;
+    }
     // The walls that stayed keep their corners with the turned walls after every turn (see `edit`).
-    if (e.pasted.has(id)) turnWall(w, angle, about);
-    else e.turns.turn(d, w, () => turnWall(w, angle, about));
+    const w = e.turns.wall(d, id);
+    if (w) e.turns.turn(d, w, () => turnWall(w, angle, about));
   },
   copy(app, id) {
     const w = app.store.wall(id);

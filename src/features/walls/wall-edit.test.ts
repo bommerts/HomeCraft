@@ -539,6 +539,66 @@ describe('rotating a wall', () => {
   });
 });
 
+describe('turning many walls at once', () => {
+  /** A grid of n x n rooms 120" square, walls split where they cross. */
+  function rooms(t: TestEditor, n: number): void {
+    t.app.store.commit((d) => {
+      for (let i = 0; i <= n; i++) {
+        addWallPieces(d, t.app.levelId, P(0, i * 120), P(n * 120, i * 120), 6, 96);
+        addWallPieces(d, t.app.levelId, P(i * 120, 0), P(i * 120, n * 120), 6, 96);
+      }
+    });
+  }
+
+  /** Turn `ids` by 15° about the grid's middle in one commit; how many times it read an entry of the plan's wall list, per wall in the plan. */
+  function readsPerWall(t: TestEditor, n: number, ids: string[]): number {
+    const walls = t.app.store.data.walls.length;
+    let reads = 0;
+    t.app.store.commit((d) => {
+      const raw = d.walls;
+      d.walls = new Proxy(raw, {
+        get(target, k, r) {
+          if (typeof k === 'string' && /^\d+$/.test(k)) reads++;
+          return Reflect.get(target, k, r);
+        },
+      });
+      try {
+        for (const id of ids) entityTypes.get('wall')!.rotate!(d, id, Math.PI / 12, P(n * 60, n * 60));
+      } finally {
+        d.walls = raw;
+      }
+    });
+    return reads / walls;
+  }
+
+  it('works out each corner from the walls near it, not the whole plan: an edit takes time in proportion to the plan (a whole floor or one row of rooms)', async () => {
+    for (const row of [false, true]) {
+      const per: number[] = [];
+      for (const n of [4, 10]) {
+        const t = await editor();
+        rooms(t, n);
+        const walls = t.app.store.wallsOn(t.app.levelId);
+        // The whole floor, or the walls of the first row of rooms (its corners with the rest follow along their lines).
+        const ids = walls.filter((w) => !row || Math.max(w.a.y, w.b.y) <= 120).map((w) => w.id);
+        per.push(readsPerWall(t, n, ids));
+      }
+      // Six times the walls (and over twice the turned walls in a row): a scan of the plan per turn would read that much more per wall.
+      expect(per[1]).toBeLessThan(per[0] * 2);
+    }
+  });
+
+  it('turns a whole floor as one: every corner stays joined', async () => {
+    const t = await editor();
+    rooms(t, 3);
+    const before = t.app.store.wallsOn(t.app.levelId).map((w) => dist(w.a, w.b)).sort((a, b) => a - b);
+    t.app.store.commit((d) => {
+      for (const w of [...d.walls]) entityTypes.get('wall')!.rotate!(d, w.id, Math.PI / 12, P(180, 180));
+    });
+    const after = t.app.store.wallsOn(t.app.levelId).map((w) => dist(w.a, w.b)).sort((a, b) => a - b);
+    expect(after.map((x) => Math.round(x * 100) / 100)).toEqual(before.map((x) => Math.round(x * 100) / 100));
+  });
+});
+
 describe('wall end handles', () => {
   it('never collapse a wall onto its own other end (its doors and windows would go with it)', async () => {
     const t = await editor();

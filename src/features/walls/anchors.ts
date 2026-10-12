@@ -12,7 +12,7 @@
 // edges extend or contract to maintain contact"). Pure: no DOM.
 
 import { add, closestOnSegment, cross, dist, dot, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
-import type { PlanData, Wall } from '../../core/model';
+import type { Opening, PlanData, Wall } from '../../core/model';
 
 /** Absolute plan position of each opening's center, by opening id. */
 export type OpeningAnchors = Map<string, Vec2>;
@@ -67,8 +67,11 @@ export function moveWallEnd(d: PlanData, levelId: string, from: Vec2, to: Vec2):
   restoreOpenings(d, anchors);
 }
 
+/** Wall ids to leave out (a Set, or the keys of a Map). */
+type Ids = { has(id: string): boolean };
+
 /** Walls on a level (other than `except`) with an end at p. */
-export function wallsWithEndAt(d: PlanData, levelId: string, p: Vec2, except: Set<string>): Wall[] {
+export function wallsWithEndAt(d: PlanData, levelId: string, p: Vec2, except: Ids): Wall[] {
   return d.walls.filter((w) => w.levelId === levelId && !except.has(w.id) && (samePoint(w.a, p) || samePoint(w.b, p)));
 }
 
@@ -84,6 +87,113 @@ export interface WallEnd {
 /** A wall end and where it goes. */
 export interface EndMove extends WallEnd {
   to: Vec2;
+}
+
+// ---------------------------------------------------------------------------
+// Finding what is at a point without going through the whole plan (turning
+// a whole floor works every corner out: a scan per corner made that
+// quadratic in the walls)
+
+/** Side (inches) of the cells walls and points are filed under. */
+const CELL = 48;
+
+const cellOf = (x: number): number => Math.floor(x / CELL);
+const cellKey = (levelId: string, i: number, j: number): string => `${levelId}\n${i}\n${j}`;
+
+/** The cells a square of half-side r (under CELL) about p overlaps: at most four. */
+function cellsAbout(levelId: string, p: Vec2, r: number): string[] {
+  const out: string[] = [];
+  for (const i of new Set([cellOf(p.x - r), cellOf(p.x + r)])) for (const j of new Set([cellOf(p.y - r), cellOf(p.y + r)])) out.push(cellKey(levelId, i, j));
+  return out;
+}
+
+/** Things at points of a plan's floors (filed by point, so those at a point are found at once). */
+class PointIndex<T extends { levelId: string; p: Vec2 }> {
+  private cells = new Map<string, T[]>();
+
+  add(x: T): void {
+    for (const k of cellsAbout(x.levelId, x.p, POINT_EPS)) {
+      const list = this.cells.get(k);
+      if (list) list.push(x);
+      else this.cells.set(k, [x]);
+    }
+  }
+
+  remove(x: T): void {
+    for (const k of cellsAbout(x.levelId, x.p, POINT_EPS)) {
+      const list = this.cells.get(k);
+      const i = list ? list.indexOf(x) : -1;
+      if (i >= 0) list!.splice(i, 1);
+    }
+  }
+
+  /** Those at p (within POINT_EPS) on the level, in the order they were added. */
+  at(levelId: string, p: Vec2): T[] {
+    return (this.cells.get(cellKey(levelId, cellOf(p.x), cellOf(p.y))) ?? []).filter((x) => x.levelId === levelId && samePoint(x.p, p));
+  }
+}
+
+/**
+ * The walls of a plan filed by the cells they run through, so the walls at
+ * a corner (ending there or teeing into it) are found without going through
+ * every wall. A wall whose ends move afterwards is filed again (`update`).
+ */
+class WallGrid {
+  private cells = new Map<string, Wall[]>();
+  private filed = new Map<Wall, string[]>();
+  /** Each wall's place in the plan's wall list: walls near a point come in that order, as a scan of the plan finds them. */
+  private order = new Map<Wall, number>();
+
+  constructor(walls: readonly Wall[]) {
+    walls.forEach((w, i) => {
+      this.order.set(w, i);
+      this.file(w);
+    });
+  }
+
+  /** Walls that may pass within POINT_EPS of p on the level (each still to be checked), in plan order. */
+  near(levelId: string, p: Vec2): Wall[] {
+    const list = this.cells.get(cellKey(levelId, cellOf(p.x), cellOf(p.y)));
+    return list ? [...list].sort((x, y) => this.order.get(x)! - this.order.get(y)!) : [];
+  }
+
+  /** File a wall again after its ends moved. */
+  update(w: Wall): void {
+    if (!this.order.has(w)) return;
+    for (const k of this.filed.get(w) ?? []) {
+      const list = this.cells.get(k)!;
+      list.splice(list.indexOf(w), 1);
+    }
+    this.file(w);
+  }
+
+  // Points along the wall at most CELL / 2 apart, each with the cells within
+  // CELL / 2 of it: any point within POINT_EPS of the wall lies in one of them.
+  private file(w: Wall): void {
+    const keys = new Set<string>();
+    const steps = Math.max(1, Math.ceil(dist(w.a, w.b) / (CELL / 2)));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      for (const k of cellsAbout(w.levelId, { x: w.a.x + (w.b.x - w.a.x) * t, y: w.a.y + (w.b.y - w.a.y) * t }, CELL / 2)) keys.add(k);
+    }
+    for (const k of keys) {
+      const list = this.cells.get(k);
+      if (list) list.push(w);
+      else this.cells.set(k, [w]);
+    }
+    this.filed.set(w, [...keys]);
+  }
+}
+
+/** An end of a turned wall as it was before the turn. */
+type TurnedEnd = WallEnd & { levelId: string; p: Vec2 };
+
+/** What turnedCorner looks up at a corner. */
+interface Lookup {
+  /** Walls that may be at p on the level (each still to be checked), in plan order. */
+  walls(levelId: string, p: Vec2): readonly Wall[];
+  /** Ends of turned walls that were at p before they turned, in the order the walls turned. */
+  turnedAt(levelId: string, p: Vec2): TurnedEnd[];
 }
 
 /** Turned walls closer than this to parallel (the sine of 0.5°) end along one line. */
@@ -130,9 +240,10 @@ interface Corner {
  * point (they just follow it); with `slack`, neither do walls the corner
  * would slide along more than MAX_SLIDE times the distance the new line
  * passes from it. Returns null when a wall would vanish or turn around, or
- * a tee would slide off the wall it meets.
+ * a tee would slide off the wall it meets. `walls`: the plan's walls, or
+ * at least all those at `c`.
  */
-function cornerOnLine(d: PlanData, levelId: string, c: Vec2, line: { p: Vec2; u: Vec2 }, was: Vec2, except: Set<string>, slack = false): Corner | null {
+function cornerOnLine(walls: readonly Wall[], levelId: string, c: Vec2, line: { p: Vec2; u: Vec2 }, was: Vec2, except: Ids, slack = false): Corner | null {
   const out: Corner = { point: null, ends: [], curved: false };
   const pts: Vec2[] = [];
   const off = Math.abs(cross(line.u, sub(c, line.p)));
@@ -141,7 +252,7 @@ function cornerOnLine(d: PlanData, levelId: string, c: Vec2, line: { p: Vec2; u:
     const x = lineIntersect(q, u, line.p, line.u);
     return x && slack && dist(x, c) > MAX_SLIDE * off + 0.01 ? null : x;
   };
-  for (const o of d.walls) {
+  for (const o of walls) {
     if (o.levelId !== levelId || except.has(o.id)) continue;
     let joined = false;
     for (const end of ['a', 'b'] as const) {
@@ -172,10 +283,11 @@ function cornerOnLine(d: PlanData, levelId: string, c: Vec2, line: { p: Vec2; u:
   return out;
 }
 
-/** Ends of walls on a level (other than `except`) at p. */
-function endsAtPoint(d: PlanData, levelId: string, p: Vec2, except: Set<string>): WallEnd[] {
+/** Ends of walls on a level (other than `except`) at p; `walls`: the plan's walls, or at least all those at p. */
+function endsAtPoint(walls: readonly Wall[], levelId: string, p: Vec2, except: Ids): WallEnd[] {
   const out: WallEnd[] = [];
-  for (const w of wallsWithEndAt(d, levelId, p, except)) {
+  for (const w of walls) {
+    if (w.levelId !== levelId || except.has(w.id)) continue;
     if (samePoint(w.a, p)) out.push({ id: w.id, end: 'a' });
     if (samePoint(w.b, p)) out.push({ id: w.id, end: 'b' });
   }
@@ -207,9 +319,9 @@ function segmentAlong(d: PlanData, w: Wall, delta: Vec2, moving: Set<string>, sl
     const c = w[end];
     const shared = d.walls.some((o) => o.id !== w.id && o.levelId === w.levelId && moving.has(o.id) && (samePoint(o.a, c) || samePoint(o.b, c)));
     let ends: WallEnd[];
-    if (w.curve || shared) ends = endsAtPoint(d, w.levelId, c, moving);
+    if (w.curve || shared) ends = endsAtPoint(d.walls, w.levelId, c, moving);
     else {
-      const corner = cornerOnLine(d, w.levelId, c, line, was, moving, slack);
+      const corner = cornerOnLine(d.walls, w.levelId, c, line, was, moving, slack);
       if (!corner) return null;
       if (corner.point) to[end] = corner.point;
       ends = corner.ends;
@@ -226,7 +338,7 @@ export function plainMoves(d: PlanData, w: Wall, delta: Vec2, moving: Set<string
   for (const end of ['a', 'b'] as const) {
     const to = add(w[end], delta);
     out.push({ id: w.id, end, to });
-    for (const e of endsAtPoint(d, w.levelId, w[end], moving)) out.push({ ...e, to });
+    for (const e of endsAtPoint(d.walls, w.levelId, w[end], moving)) out.push({ ...e, to });
   }
   return out;
 }
@@ -303,16 +415,24 @@ export function acrossWall(w: Pick<Wall, 'a' | 'b'>, delta: Vec2): Vec2 {
  */
 export function followTurnedWalls(d: PlanData, turned: Map<string, { a: Vec2; b: Vec2 }>): void {
   const walls = new Map(d.walls.map((w) => [w.id, w]));
+  // Every corner looks only at the walls near it: one index of the plan for the whole call.
+  const grid = new WallGrid(d.walls);
+  const wasEnds = new PointIndex<TurnedEnd>();
+  for (const [id, was] of turned) {
+    const w = walls.get(id);
+    if (w) for (const end of ['a', 'b'] as const) wasEnds.add({ id, end, levelId: w.levelId, p: was[end] });
+  }
+  const look: Lookup = { walls: (levelId, p) => grid.near(levelId, p), turnedAt: (levelId, p) => wasEnds.at(levelId, p) };
   const moves: EndMove[] = [];
-  const done: { levelId: string; c: Vec2 }[] = [];
+  const done = new PointIndex<{ levelId: string; p: Vec2 }>();
   for (const [id, was] of turned) {
     const w = walls.get(id);
     if (!w) continue;
     for (const end of ['a', 'b'] as const) {
       const c = was[end];
-      if (done.some((x) => x.levelId === w.levelId && samePoint(x.c, c))) continue;
-      done.push({ levelId: w.levelId, c });
-      moves.push(...turnedCorner(d, w.levelId, c, turned, walls));
+      if (done.at(w.levelId, c).length) continue;
+      done.add({ levelId: w.levelId, p: c });
+      moves.push(...turnedCorner(w.levelId, c, turned, walls, look));
     }
   }
   if (!moves.length) return;
@@ -332,20 +452,17 @@ export function followTurnedWalls(d: PlanData, turned: Map<string, { a: Vec2; b:
  * they turned) with the walls that stayed, as followTurnedWalls describes.
  * Empty when the corner stays as the turn put it.
  */
-function turnedCorner(d: PlanData, levelId: string, c: Vec2, turned: Map<string, { a: Vec2; b: Vec2 }>, walls: Map<string, Wall>): EndMove[] {
+function turnedCorner(levelId: string, c: Vec2, turned: Map<string, { a: Vec2; b: Vec2 }>, walls: Map<string, Wall>, look: Lookup): EndMove[] {
   // The turned walls that ended here, which must all end at one point now.
-  const group: WallEnd[] = [];
-  for (const [id, was] of turned) {
-    const g = walls.get(id);
-    if (!g || g.levelId !== levelId) continue;
-    for (const e of ['a', 'b'] as const) if (samePoint(was[e], c)) group.push({ id, end: e });
-  }
+  const group: WallEnd[] = look.turnedAt(levelId, c).flatMap((e) => (walls.get(e.id)?.levelId === levelId ? [{ id: e.id, end: e.end }] : []));
   if (!group.length) return [];
   const w = walls.get(group[0].id)!;
   const end = group[0].end;
   const q = w[end];
   if (group.some((e) => walls.get(e.id)!.curve || !samePoint(walls.get(e.id)![e.end], q))) return [];
-  const except = new Set(turned.keys());
+  // The walls that stayed are those not turned.
+  const except = turned;
+  const near = look.walls(levelId, c);
   // Walls that stayed go to the turned walls' end (none curved, none vanishing).
   const follow = (ends: WallEnd[]): EndMove[] =>
     ends.every((e) => {
@@ -359,11 +476,11 @@ function turnedCorner(d: PlanData, levelId: string, c: Vec2, turned: Map<string,
     const g = walls.get(e.id)!;
     return Math.abs(cross(norm(sub(g[e.end], g[otherEnd(e.end)])), u)) < PARALLEL;
   });
-  if (!inLine) return follow(endsAtPoint(d, levelId, c, except));
+  if (!inLine) return follow(endsAtPoint(near, levelId, c, except));
   const was = turned.get(w.id)!;
   const line = { p: q, u };
   const dir = norm(sub(was[end], was[otherEnd(end)]));
-  const corner = cornerOnLine(d, levelId, c, line, dir, except) ?? cornerOnLine(d, levelId, c, line, dir, except, true);
+  const corner = cornerOnLine(near, levelId, c, line, dir, except) ?? cornerOnLine(near, levelId, c, line, dir, except, true);
   if (!corner || corner.curved) return [];
   const p = corner.point;
   if (!p) return follow(corner.ends);
@@ -376,76 +493,130 @@ function turnedCorner(d: PlanData, levelId: string, c: Vec2, turned: Map<string,
   return ok ? [...group, ...corner.ends].map((e) => ({ ...e, to: p })) : [];
 }
 
+/** A corner kept by TurnedCorners: where turned walls ended before, and the wall ends moved to keep it. */
+interface KeptCorner {
+  levelId: string;
+  p: Vec2;
+  moves: EndMove[];
+}
+
 /**
  * Keeps the corners of walls turned one at a time in one edit (a selection
  * turned by the group rotate handle, Make Parallel/Perpendicular, Transform)
  * after every turn, as followTurnedWalls would once the whole edit is done,
  * so a drag's preview already shows what its drop will hold. Each turn works
  * the corners at the turned wall's ends out again from the walls as they
- * were and as turned, so the order the walls turn in does not matter.
+ * were and as turned, so the order the walls turn in does not matter. The
+ * plan is indexed once for the edit (its walls by id and by where they run,
+ * its doors and windows by wall), so turning every wall of a floor takes
+ * time in proportion to its walls.
  */
 export class TurnedCorners {
   /** Turned walls: their ends before the edit. */
   private was = new Map<string, { a: Vec2; b: Vec2 }>();
+  /** The same ends, by where they were. */
+  private wasEnds = new PointIndex<TurnedEnd>();
   /** Turned walls: their ends as turned, before their corners moved them. */
   private turned = new Map<string, { a: Vec2; b: Vec2 }>();
   /** Walls that stayed and were stretched to a corner: their ends before the edit. */
   private stayed = new Map<string, { a: Vec2; b: Vec2 }>();
   /** Offsets before the edit of the openings in those walls. */
   private offsets = new Map<string, number>();
-  /** The wall ends moved to keep each corner (where turned walls ended before). */
-  private corners: { levelId: string; c: Vec2; moves: EndMove[] }[] = [];
+  /** The wall ends moved to keep each corner, by where turned walls ended before. */
+  private corners = new PointIndex<KeptCorner>();
+  /** The plan as indexed for the edit (again when walls or openings are added or removed). */
+  private ix: { walls: readonly Wall[]; count: number; byId: Map<string, Wall>; grid: WallGrid; openings: readonly Opening[]; openingCount: number; byWall: Map<string, Opening[]> } | null = null;
 
   /** Turn wall `w` (`turn` turns it in place), keeping the corners at its ends. */
   turn(d: PlanData, w: Wall, turn: () => void): void {
-    const walls = new Map(d.walls.map((x) => [x.id, x]));
+    const ix = this.index(d);
+    const walls = ix.byId;
+    const look: Lookup = { walls: (levelId, p) => ix.grid.near(levelId, p), turnedAt: (levelId, p) => this.wasEnds.at(levelId, p) };
     const moved = new Set([w.id]);
     // Its corners go back to how the turns alone left them (a wall that stayed so far, to how it was).
     const at = this.was.get(w.id) ?? this.stayed.get(w.id) ?? { a: { ...w.a }, b: { ...w.b } };
-    this.corners = this.corners.filter((k) => {
-      if (k.levelId !== w.levelId || !(samePoint(k.c, at.a) || samePoint(k.c, at.b))) return true;
-      for (const m of k.moves) {
-        const x = walls.get(m.id);
-        const back = this.turned.get(m.id) ?? this.stayed.get(m.id);
-        if (x && back) x[m.end] = { ...back[m.end] };
-        moved.add(m.id);
+    for (const c of [at.a, at.b]) {
+      for (const k of this.corners.at(w.levelId, c)) {
+        for (const m of k.moves) {
+          const x = walls.get(m.id);
+          const back = this.turned.get(m.id) ?? this.stayed.get(m.id);
+          if (x && back) x[m.end] = { ...back[m.end] };
+          moved.add(m.id);
+        }
+        this.corners.remove(k);
       }
-      return false;
-    });
+    }
     if (!this.was.has(w.id)) {
       this.was.set(w.id, { a: { ...at.a }, b: { ...at.b } });
-      this.keepOffsets(d, w.id);
+      for (const end of ['a', 'b'] as const) this.wasEnds.add({ id: w.id, end, levelId: w.levelId, p: { ...at[end] } });
+      this.keepOffsets(ix.byWall, w.id);
     }
     turn();
     this.turned.set(w.id, { a: { ...w.a }, b: { ...w.b } });
+    for (const id of moved) this.refile(ix, id);
     for (const c of [at.a, at.b]) {
-      if (this.corners.some((k) => k.levelId === w.levelId && samePoint(k.c, c))) continue;
-      const moves = turnedCorner(d, w.levelId, c, this.was, walls);
+      if (this.corners.at(w.levelId, c).length) continue;
+      const moves = turnedCorner(w.levelId, c, this.was, walls, look);
       if (!moves.length) continue;
       for (const m of moves) {
         const x = walls.get(m.id)!;
         if (!this.was.has(m.id) && !this.stayed.has(m.id)) {
           this.stayed.set(m.id, { a: { ...x.a }, b: { ...x.b } });
-          this.keepOffsets(d, m.id);
+          this.keepOffsets(ix.byWall, m.id);
         }
         moved.add(m.id);
       }
       for (const m of moves) walls.get(m.id)![m.end] = { ...m.to };
-      this.corners.push({ levelId: w.levelId, c: { ...c }, moves });
+      for (const m of moves) this.refile(ix, m.id);
+      this.corners.add({ levelId: w.levelId, p: { ...c }, moves });
     }
     // Doors and windows stay where they were (those in turned walls where the turn put them).
-    for (const o of d.openings) {
-      const x = moved.has(o.wallId) ? walls.get(o.wallId) : undefined;
-      const back = this.turned.get(o.wallId) ?? this.stayed.get(o.wallId);
-      const off = this.offsets.get(o.id);
-      if (!x || !back || off === undefined) continue;
+    for (const id of moved) {
+      const x = walls.get(id);
+      const back = this.turned.get(id) ?? this.stayed.get(id);
+      if (!x || !back) continue;
       const u = norm(sub(x.b, x.a));
       if (u.x === 0 && u.y === 0) continue;
-      o.offset = round3(dot(sub(add(back.a, scale(norm(sub(back.b, back.a)), off)), x.a), u));
+      for (const o of ix.byWall.get(id) ?? []) {
+        const off = this.offsets.get(o.id);
+        if (off === undefined || o.wallId !== id) continue;
+        o.offset = round3(dot(sub(add(back.a, scale(norm(sub(back.b, back.a)), off)), x.a), u));
+      }
     }
   }
 
-  private keepOffsets(d: PlanData, wallId: string): void {
-    for (const o of d.openings) if (o.wallId === wallId && !this.offsets.has(o.id)) this.offsets.set(o.id, o.offset);
+  /** A wall the edit moved some other way (a pasted copy turned on its own): the index files it again. */
+  moved(w: Wall): void {
+    this.ix?.grid.update(w);
+  }
+
+  /** The plan's wall `id`, found through the edit's index. */
+  wall(d: PlanData, id: string): Wall | undefined {
+    return this.index(d).byId.get(id);
+  }
+
+  /** The plan indexed for the edit; indexed again once walls or openings have been added or removed (a paste). */
+  private index(d: PlanData): NonNullable<TurnedCorners['ix']> {
+    let ix = this.ix;
+    if (!ix || ix.walls !== d.walls || ix.count !== d.walls.length || ix.openings !== d.openings || ix.openingCount !== d.openings.length) {
+      const byWall = new Map<string, Opening[]>();
+      for (const o of d.openings) {
+        const list = byWall.get(o.wallId);
+        if (list) list.push(o);
+        else byWall.set(o.wallId, [o]);
+      }
+      ix = { walls: d.walls, count: d.walls.length, byId: new Map(d.walls.map((x) => [x.id, x])), grid: new WallGrid(d.walls), openings: d.openings, openingCount: d.openings.length, byWall };
+      this.ix = ix;
+    }
+    return ix;
+  }
+
+  private refile(ix: NonNullable<TurnedCorners['ix']>, id: string): void {
+    const x = ix.byId.get(id);
+    if (x) ix.grid.update(x);
+  }
+
+  private keepOffsets(byWall: Map<string, Opening[]>, wallId: string): void {
+    for (const o of byWall.get(wallId) ?? []) if (o.wallId === wallId && !this.offsets.has(o.id)) this.offsets.set(o.id, o.offset);
   }
 }
