@@ -67,6 +67,33 @@ describe('right-button drags', () => {
     expect(log).toEqual(['down 2 10,10', 'up 2 10,10']);
   });
 
+  it('a right press that moves less than a drawing drag (6 px) is still a right click: the contextual menu opens', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    const hits: string[] = [];
+    t.editor.onContextClick = (_e, _c, hit) => void hits.push(hit ? `${hit.type}:${hit.id}` : 'none');
+    t.setTool('test-draw');
+    log.length = 0;
+    t.down(P(0, 100), { button: 2 });
+    t.move(P(5, 100));
+    t.up(P(5, 100), { button: 2 });
+    expect(log).toEqual(['move 5,100', 'down 2 5,100', 'up 2 5,100']);
+    expect(hits).toEqual(['none']);
+    // A wall tool: a right click on a wall with a little hand jitter selects it with the menu.
+    t.setTool('wall');
+    t.down(P(120, 0), { button: 2 });
+    t.move(P(120, 4.5));
+    t.up(P(120, 4.5), { button: 2 });
+    expect(hits).toEqual(['none', `wall:${id}`]);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    // Farther than that it is a drawing drag.
+    t.down(P(0, 100), { button: 2 });
+    t.move(P(0, 160));
+    t.up(P(0, 160), { button: 2 });
+    expect(hits).toHaveLength(2);
+    expect(t.walls()).toContain('(0,100)-(0,160)');
+  });
+
   it('a tool without rightDrag never sees a right drag as a press', async () => {
     const t = await createTestEditor({ zoom: 1 });
     t.setTool('test-click');

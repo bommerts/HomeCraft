@@ -44,6 +44,12 @@ import { openSpecDialog } from './ui/spec-dialog';
 /** A click this near an object picks it by priority; farther, up to the Snap Distance, the nearest object wins. */
 const PICK_PX = 4;
 const DRAG_THRESHOLD_PX = 3;
+/**
+ * A right press moves this far (screen px) before it is a drawing tool's
+ * right drag (Tool.rightDrag); less is a right click, with its contextual
+ * menu. The wall tools' own click-and-drag distance (walls/common.ts DRAG_PX).
+ */
+const RIGHT_DRAG_PX = 6;
 /** Rotation handles sit this many screen pixels outside the selection (Chief). */
 const ROTATE_OFFSET_PX = 18;
 /** Reference grid spacing (Chief's Residential template: 48"). */
@@ -871,10 +877,11 @@ export class PlanEditor {
     this.lastSnap = null;
     const t = this.currentTool();
     const rd = this.rightDown;
-    if (rd && !rd.moved && Math.hypot(sp.x - rd.screen.x, sp.y - rd.screen.y) > DRAG_THRESHOLD_PX) {
+    const draws = !!t?.rightDrag && this.toolId !== 'select';
+    if (rd && !rd.moved && Math.hypot(sp.x - rd.screen.x, sp.y - rd.screen.y) > (draws ? RIGHT_DRAG_PX : DRAG_THRESHOLD_PX)) {
       rd.moved = true;
       // Chief: a right drag draws with a tool that takes it (walls); the press is its pointerDown.
-      if (t?.rightDrag && this.toolId !== 'select') {
+      if (draws) {
         rd.drawing = true;
         try {
           t.pointerDown?.(this.app, this.pointer(rd.press, 2));

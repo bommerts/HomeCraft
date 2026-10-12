@@ -186,8 +186,9 @@ Notes on some of these:
   cut the ceiling below them.
 - **Tools**: `rightDrag: true` makes a right-button drag a drawing gesture
   for a tool other than Select Objects (pointerDown at the press point once
-  the pointer moves more than 3 px, then pointerMove and pointerUp, all
-  with button 2 and no contextual menu; a right click stays a right click).
+  the pointer moves more than 6 px, then pointerMove and pointerUp, all
+  with button 2 and no contextual menu; a right click, or a right press
+  that moves less, stays a right click).
   `cancel(app)` ends the gesture or chain in progress; the editor calls it
   for two mouse buttons, and for a pointercancel or a lost release (a move
   with no button down, a lost pointer capture, the window losing the focus,
