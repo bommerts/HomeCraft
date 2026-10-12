@@ -6,6 +6,7 @@ import type { App } from '../../core/app';
 import type { PlanData, Wall } from '../../core/model';
 import type { Field, PropSection } from '../../core/registry';
 import type { WallType } from '../../core/shared';
+import { formatLength } from '../../core/units';
 import { fmtThk, layerSwatch, openWallTypesDialog } from './dialog';
 import { ALIGN_LABELS, CAP_HEIGHT, CAP_OVERHANG, canHaveType, defaultType, faceOnSide, findType, isLayeredWall, newPony, PONY_ALIGNS, typeThickness, type PonyAlign, type TypeAuto } from './logic';
 
@@ -23,8 +24,12 @@ export function setWallType(w: Wall, t: WallType): void {
   w.thickness = typeThickness(t);
 }
 
-/** "Siding-6 (7 3/16")"; copies made by a thickness edit already carry their thickness in the name. */
-export const typeLabel = (t: WallType): string => (/\)\s*$/.test(t.name) ? t.name : `${t.name} (${fmtThk(typeThickness(t))})`);
+/**
+ * "Siding-6 (7 1/4")": the thickness in the active number style, as the
+ * Wall Specification's Thickness shows it. Copies made by a thickness edit
+ * already carry their thickness in the name.
+ */
+export const typeLabel = (t: WallType): string => (/\)\s*$/.test(t.name) ? t.name : `${t.name} (${formatLength(typeThickness(t))})`);
 
 function typeOptions(d: PlanData): { value: string; label: string }[] {
   return (d.wallTypes ?? []).map((t) => ({ value: t.id, label: typeLabel(t) }));
@@ -107,7 +112,7 @@ export function wallTypeSections(app: App, id: string): PropSection[] | null {
     },
   ];
   if (t) {
-    fields.push({ kind: 'info', label: 'Thickness', value: `${fmtThk(typeThickness(t))} (${t.layers.length} layer${t.layers.length === 1 ? '' : 's'})` });
+    fields.push({ kind: 'info', label: 'Thickness', value: `${formatLength(typeThickness(t))} (${t.layers.length} layer${t.layers.length === 1 ? '' : 's'})` });
     fields.push(layerList(t));
     if (w.extSide) {
       const outward = faceOnSide(w, w.extSide) === 'exterior';
