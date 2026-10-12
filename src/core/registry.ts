@@ -33,6 +33,12 @@ class Registry<T extends { id: string }> {
   get(id: string): T | undefined {
     return this.map.get(id);
   }
+  /** Remove an item (e.g. a layer created for imported data that is gone). */
+  remove(id: string): boolean {
+    const had = this.map.delete(id);
+    if (had) for (const fn of this.listeners) fn();
+    return had;
+  }
   all(): T[] {
     return [...this.map.values()];
   }
@@ -308,6 +314,10 @@ export interface Layer {
 export const layers = new Registry<Layer>();
 export function registerLayer(l: Layer): void {
   layers.add(l);
+}
+/** Remove a layer registered at run time (plan-specific layers such as imported CAD layers). */
+export function unregisterLayer(id: string): void {
+  layers.remove(id);
 }
 
 // ---------------------------------------------------------------------------

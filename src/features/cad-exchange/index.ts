@@ -1,14 +1,16 @@
-// CAD exchange: DXF/DWG import (placed 'cad-import' drawings with layer
-// control) and Convert CAD to Walls; DXF/DWG export of the plan; 3D model
-// export (glTF/GLB, OBJ + MTL, STL, COLLADA for SketchUp, USDZ); plan and
-// 3D image export. DWG goes through the free ODA File Converter in the
-// desktop app (electron/main.cjs 'cad:convert').
+// CAD exchange: DXF/DWG import (placed 'cad-import' drawings with Layer
+// Mapping onto plan layers, layers converted to terrain data) and Convert CAD
+// to Walls; DXF/DWG export of the current floor or all floors; 3D model
+// export (glTF/GLB, OBJ + MTL, COLLADA for SketchUp, 3DS, 3D DXF, STL,
+// USDZ); plan and 3D image export. DWG goes through the free ODA File
+// Converter in the desktop app (electron/main.cjs 'cad:convert').
 
 import './cad-exchange.css';
 import { registerCommand, registerFeature } from '../../core/registry';
-import { cadActions, importsOf } from './cad-entity';
+import { cadActions, importsOf, syncCadLayers } from './cad-entity';
 import { export3DDialog, export3DImageDialog, exportDxfDialog, exportPlanImageDialog } from './export-ui';
 import { importCad } from './import-dxf';
+import { layerMappingDialog } from './layer-mapping';
 import { convertCadToWalls } from './walls-dialog';
 
 registerCommand({
@@ -24,12 +26,24 @@ registerCommand({
   label: 'DXF/DWG (AutoCAD)…',
   menu: 'File/Export',
   order: 70,
-  run: (app) => exportDxfDialog(app),
+  description: 'Export the current floor as an AutoCAD DXF or DWG drawing.',
+  run: (app) => exportDxfDialog(app, 'current'),
+});
+
+// File > Export > Export Drawing > All Floors… (Chief): the same dialog set
+// to every floor, each on its own layers ("Floor 2 - Walls").
+registerCommand({
+  id: 'cad.exportDxfAll',
+  label: 'Export Drawing – All Floors…',
+  menu: 'File/Export',
+  order: 71,
+  description: 'Export every floor to one AutoCAD DXF or DWG drawing, with layers named per floor.',
+  run: (app) => exportDxfDialog(app, 'all'),
 });
 
 registerCommand({
   id: 'cad.export3d',
-  label: '3D Model (glTF, OBJ, STL, DAE, USDZ)…',
+  label: '3D Model (glTF, OBJ, DAE, 3DS, DXF, STL, USDZ)…',
   menu: 'File/Export',
   order: 72,
   run: (app) => export3DDialog(app),
@@ -64,7 +78,11 @@ registerCommand({
 
 registerFeature({
   id: 'cad-exchange',
-  init() {
-    cadActions.convertToWalls = (app, id) => void convertCadToWalls(app, id);
+  init(app) {
+    cadActions.convertToWalls = (a, id) => void convertCadToWalls(a, id);
+    cadActions.mapLayers = (a, id) => void layerMappingDialog(a, id);
+    // Plan layers created for mapped DXF layers follow the plan (load, undo, delete).
+    syncCadLayers(app.store.data);
+    app.store.onChange(() => syncCadLayers(app.store.data));
   },
 });
