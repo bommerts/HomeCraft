@@ -12,7 +12,7 @@ import * as THREE from 'three';
 import type { App } from '../app';
 import { commands, type ViewKind } from '../registry';
 import type { SectionData } from '../../features/cameras/data';
-import { findCamera, findPath, viewLabel, viewOf } from '../../features/cameras/data';
+import { findCamera, findPath, toolLabel, viewLabel, viewOf } from '../../features/cameras/data';
 import { runtime } from '../../features/cameras/runtime';
 import type { ActiveView } from '../../features/cameras/views';
 
@@ -102,7 +102,8 @@ export function describe(app: App, d: ViewDesc, raytrace: boolean): { kind: View
         if (!c) return { kind: 'camera', typeLabel: 'Full Camera', name: null };
         const v = viewOf(c);
         const kind: ViewKind = v === 'section' || v === 'elevation' || v === 'wall-elevation' ? 'elevation' : v === 'camera' ? 'camera' : 'overview';
-        return { kind, typeLabel: chiefLabel(v), name: c.name };
+        // The tool that made it: "Back Clipped Cross Section", "Orthographic Floor Overview"...
+        return { kind, typeLabel: v === 'elevation' ? chiefLabel(v) : toolLabel(c), name: c.name };
       }
       case 'kind': {
         const a = runtime()?.views.active;
