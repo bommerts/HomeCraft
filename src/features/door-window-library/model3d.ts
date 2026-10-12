@@ -14,7 +14,7 @@ import { M, Parts, type SlotInfo, type V3 } from './parts';
 import { storedDefaults } from './defaults';
 import { BAY_END, BAY_POST, bayComponents, bayPolyline, type BayUnit } from './bays';
 import { componentFrame, mullComponents } from './mulled';
-import { resolve, roomBeside, sideInfo, slotDefault, specFor, type Resolved, type SideInfo } from './resolve';
+import { hingedLeaves, resolve, roomBeside, sideInfo, slotDefault, specFor, type Resolved, type SideInfo } from './resolve';
 import { archCurve, liteLines, offsetPolygon, offsetPolyline, openingOutline, shapeOutline, type PanePos } from './shapes';
 import type { LeafDesign, Slot, StyleSpec } from './styles';
 import type { CasingStyle, LiteStyle } from './types';
@@ -608,17 +608,12 @@ function leafTop(b: B): number {
 function buildHinged(b: B): void {
   doorTrim(b);
   const design = b.spec.design ?? 'six-panel';
-  const clear = b.W - 2 * JAMB;
   const lh = leafTop(b) - b.r.undercut;
   const ext = b.side.exterior;
   const hw = ext ? 'handleset' : 'lever';
-  if (b.r.pair) {
-    const lw = clear / 2 - 0.12;
-    swingLeaf(b, -b.W / 2 + JAMB, 1, lw, lh, design, { hardware: hw });
-    swingLeaf(b, b.W / 2 - JAMB, -1, lw, lh, design, { hardware: hw });
-  } else {
-    const hx = b.hingeLeft ? -b.W / 2 + JAMB : b.W / 2 - JAMB;
-    swingLeaf(b, hx, b.hingeLeft ? 1 : -1, clear - 0.25, lh, design, { hardware: hw });
+  // One leaf, or a pair (hinged at the jambs or the centre; one may stay closed).
+  for (const leaf of hingedLeaves(b.o, b.r, -b.W / 2 + JAMB, b.W / 2 - JAMB, b.r.pair ? 0.12 : 0.25)) {
+    swingLeaf(b, leaf.hx, leaf.dir, leaf.len, lh, design, { hardware: hw, angle: leaf.swings ? swingDeg(b) : 0 });
   }
   if (b.r.rise > 0) archTransom(b, b.sp, 0, b.r.lites);
 }

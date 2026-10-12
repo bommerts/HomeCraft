@@ -23,6 +23,8 @@ import {
   type HardwareFinish,
   type LintelSpec,
   type LiteStyle,
+  type OpaqueGlass,
+  type PairSwing,
   type ShutterSpec,
   type SillTrim,
   type TreatmentSpec,
@@ -77,6 +79,11 @@ export interface Resolved {
   thickness: number;
   undercut: number;
   swingBoth: boolean;
+  /** Double doors: which leaves swing; hinged at the centre. */
+  pairSwing: PairSwing;
+  swingFromCenter: boolean;
+  /** Glass drawn as an opaque solid colour. */
+  opaqueGlass: OpaqueGlass;
   /** Dashed wall-surface lines above the opening in plan. */
   topEdge: boolean;
   lintel: LintelSpec;
@@ -184,6 +191,9 @@ export function resolve(o: Opening, spec: StyleSpec = specFor(o)): Resolved {
     thickness: dyn('thickness') ?? (fam === 'shower' ? 0.375 : fam === 'bypass' || fam === 'pocket' ? 1.375 : fam === 'bifold' ? 1.125 : 1.75),
     undercut: dyn('undercut') ?? 0.5,
     swingBoth: dyn('swingBoth') ?? false,
+    pairSwing: dyn('pairSwing') ?? 'both',
+    swingFromCenter: dyn('swingFromCenter') ?? false,
+    opaqueGlass: dyn('opaqueGlass') ?? 'auto',
     topEdge: topEdge === 'show' ? true : topEdge === 'hide' ? false : spec.kind === 'opening',
     lintel: lintel ?? { interior: false, exterior: false, width: 5.5, extend: 0.75 },
     shutters: sh ?? { style: 'none', width: 0 },
@@ -210,7 +220,7 @@ export function slotDefault(spec: StyleSpec, r: Resolved, slot: Slot): string {
   const door = traits.isDoor(spec.family);
   switch (slot) {
     case 'glass':
-      return GLASS_MATERIAL[r.glass];
+      return r.opaqueGlass === 'opaque' ? 'glass-opaque' : GLASS_MATERIAL[r.glass];
     case 'hardware':
       return HARDWARE_MATERIAL[r.hardware];
     case 'frame':
@@ -228,6 +238,45 @@ export function slotDefault(spec: StyleSpec, r: Resolved, slot: Slot): string {
     case 'treatment':
       return 'fabric-curtain';
   }
+}
+
+export interface HingedLeaf {
+  /** Hinge position along the wall (opening-local x), leaf width, and the direction of its free edge. */
+  hx: number;
+  len: number;
+  dir: 1 | -1;
+  /** Shown at its swing angle (Chief's Door Swing: a double door can have one fixed leaf). */
+  swings: boolean;
+}
+
+/**
+ * The leaves of a hinged door between its jambs (inner0..inner1, along the
+ * wall): one leaf at its hinge side, or a pair hinged at the jambs or, with
+ * Swings from Center, at the middle. Left / Right Swing Only keep the other
+ * leaf closed; left and right are as seen from the side the doors swing away
+ * from (as door handing is) [M p.588].
+ */
+export function hingedLeaves(o: Pick<Opening, 'hingeAtB' | 'swingRight'>, r: Pick<Resolved, 'pair' | 'pairSwing' | 'swingFromCenter'>, inner0: number, inner1: number, gap = 0): HingedLeaf[] {
+  const clear = inner1 - inner0;
+  if (!r.pair) {
+    const left = !o.hingeAtB;
+    return [{ hx: left ? inner0 : inner1, len: clear - gap, dir: left ? 1 : -1, swings: true }];
+  }
+  const half = clear / 2 - gap;
+  // Facing the doors from the side they swing away from, the left leaf is at +x when they swing toward +normal.
+  const S = o.swingRight ? -1 : 1;
+  const swings = (side: 1 | -1): boolean => r.pairSwing === 'both' || (r.pairSwing === 'left' ? side === S : side === -S);
+  if (r.swingFromCenter) {
+    const mid = (inner0 + inner1) / 2;
+    return [
+      { hx: mid, len: half, dir: -1, swings: swings(-1) },
+      { hx: mid, len: half, dir: 1, swings: swings(1) },
+    ];
+  }
+  return [
+    { hx: inner0, len: half, dir: 1, swings: swings(-1) },
+    { hx: inner1, len: half, dir: -1, swings: swings(1) },
+  ];
 }
 
 /**

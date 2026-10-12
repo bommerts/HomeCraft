@@ -21,7 +21,7 @@ import { canMull, explodeMulled, makeMulled, MULLION } from './mulled';
 import { bayComponents, bayPolyline, componentLabel } from './bays';
 import { drawOpening2d } from './plan2d';
 import { autoLabel, editDefaults } from './props';
-import { resolve } from './resolve';
+import { hingedLeaves, resolve, slotDefault } from './resolve';
 import { scheduleMarks } from './schedules';
 import { windowLabel } from './shapes';
 import { swingDrag } from './edit';
@@ -442,5 +442,51 @@ describe('bay, box and bow windows', () => {
     app.store.commit((d) => (d.openings.find((q) => q.id === id)!.bayLabel = 'none'));
     expect(draw()).toEqual([]);
     expect(schedules.get('window-schedule')!.rows(app).reduce((s, r) => s + Number(r.qty), 0)).toBe(3);
+  });
+});
+
+describe('Door Swing and Opaque Glass', () => {
+  const pair = { pair: true, pairSwing: 'both' as const, swingFromCenter: false };
+
+  it('lays out one leaf, a pair at the jambs, or a pair hinged at the centre', () => {
+    expect(hingedLeaves({}, { ...pair, pair: false }, -18, 18)).toEqual([{ hx: -18, len: 36, dir: 1, swings: true }]);
+    expect(hingedLeaves({ hingeAtB: true }, { ...pair, pair: false }, -18, 18)[0]).toMatchObject({ hx: 18, dir: -1 });
+    expect(hingedLeaves({}, pair, -30, 30).map((l) => [l.hx, l.len, l.dir, l.swings])).toEqual([
+      [-30, 30, 1, true],
+      [30, 30, -1, true],
+    ]);
+    expect(hingedLeaves({}, { ...pair, swingFromCenter: true }, -30, 30).map((l) => [l.hx, l.dir])).toEqual([
+      [0, -1],
+      [0, 1],
+    ]);
+  });
+
+  it('Left / Right Swing Only keep the other leaf closed, as seen from the side the doors swing away from', () => {
+    const swinging = (o: { swingRight?: boolean }, side: 'left' | 'right'): number[] => hingedLeaves(o, { ...pair, pairSwing: side }, -30, 30).filter((l) => l.swings).map((l) => l.hx);
+    // Swinging toward the wall's left normal, the viewer's left is +x; swung the other way, it is -x.
+    expect(swinging({}, 'left')).toEqual([30]);
+    expect(swinging({}, 'right')).toEqual([-30]);
+    expect(swinging({ swingRight: true }, 'left')).toEqual([-30]);
+  });
+
+  it('draws a double door with one fixed leaf, and opaque glass as a solid colour', () => {
+    const app = testApp();
+    app.runCommand('dwl.place.door-double');
+    click(app, 90, 4);
+    const id = last(app).id;
+    const arcs = (): number => {
+      const o = app.store.opening(id)!;
+      const d = new DrawingBuilder('t');
+      drawOpening2d(app, d, o, openingFrame(app, o)!);
+      return d.prims.length;
+    };
+    const both = arcs();
+    app.store.commit((d) => (d.openings.find((q) => q.id === id)!.pairSwing = 'left'));
+    expect(arcs()).toBeLessThan(both);
+    const r = resolve(app.store.opening(id)!);
+    expect(slotDefault(r.spec, r, 'glass')).not.toBe('glass-opaque');
+    app.store.commit((d) => (d.openings.find((q) => q.id === id)!.opaqueGlass = 'opaque'));
+    const r2 = resolve(app.store.opening(id)!);
+    expect(slotDefault(r2.spec, r2, 'glass')).toBe('glass-opaque');
   });
 });

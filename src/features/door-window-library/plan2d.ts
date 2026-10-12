@@ -11,7 +11,7 @@ import type { Opening } from '../../core/model';
 import { componentFrame, mullComponents } from './mulled';
 import type { OpeningFrame } from '../../core/registry';
 import { BAY_END, bayComponents, bayPolyline } from './bays';
-import { resolve, roomBeside, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
+import { hingedLeaves, resolve, roomBeside, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
 import { offsetPolyline } from './shapes';
 import type { StyleSpec } from './styles';
 
@@ -181,16 +181,11 @@ function hinged(c: C): void {
   const glass = c.spec.design === 'full-lite' || c.spec.design === 'glass-slab';
   const fill = glass ? '#eef5fa' : FILL;
   const t = c.r.thickness;
-  const leaves: [number, number, 1 | -1][] = c.r.pair
-    ? [
-        [-W / 2 + 0.75, (W - 1.5) / 2, 1],
-        [W / 2 - 0.75, (W - 1.5) / 2, -1],
-      ]
-    : [[c.hingeLeft ? -W / 2 + 0.75 : W / 2 - 0.75, W - 1.5, c.hingeLeft ? 1 : -1]];
-  for (const [hx, L, dir] of leaves) {
-    swing(c, hx, hy, L, dir, sy, deg, { leafFill: fill, t });
+  for (const { hx, len: L, dir, swings } of hingedLeaves(c.o, c.r, -W / 2 + 0.75, W / 2 - 0.75)) {
+    const a = swings ? deg : 0;
+    swing(c, hx, hy, L, dir, sy, a, { leafFill: fill, t });
     // Swings both directions: the arc on the other side too.
-    if (c.r.swingBoth && deg > 0) arcBack(c, hx, -hy, L, dir, (-sy) as 1 | -1, (Math.min(deg, 180) * Math.PI) / 180, S_HIDDEN);
+    if (c.r.swingBoth && a > 0) arcBack(c, hx, -hy, L, dir, (-sy) as 1 | -1, (Math.min(a, 180) * Math.PI) / 180, S_HIDDEN);
   }
 }
 

@@ -27,6 +27,8 @@ import {
   GLASS_OPTIONS,
   HARDWARE_OPTIONS,
   LITE_OPTIONS,
+  OPAQUE_GLASS_OPTIONS,
+  PAIR_SWING_OPTIONS,
   SHUTTER_OPTIONS,
   SILL_OPTIONS,
   TOP_EDGE_OPTIONS,
@@ -39,6 +41,8 @@ import {
   type HardwareFinish,
   type LintelSpec,
   type LiteStyle,
+  type OpaqueGlass,
+  type PairSwing,
   type ShutterSpec,
   type ShutterStyle,
   type SillTrim,
@@ -246,7 +250,7 @@ export function autoLabel(o: Opening, spec: StyleSpec = specFor(o)): string {
 const opt = <T extends string>(list: { value: T; label: string }[]): { value: string; label: string }[] => list.map((x) => ({ value: x.value, label: x.label }));
 
 /** A checkbox for a boolean option ("unset" falls back to the resolved default). */
-function check(t: Target, label: string, value: boolean, k: 'showOpen2d' | 'showOpen3d' | 'swingBoth' | 'tempered' | 'fireDoor' | 'egress' | 'topSashOnly' | 'garageWindows'): Field {
+function check(t: Target, label: string, value: boolean, k: 'showOpen2d' | 'showOpen3d' | 'swingBoth' | 'swingFromCenter' | 'tempered' | 'fireDoor' | 'egress' | 'topSashOnly' | 'garageWindows'): Field {
   return { kind: 'checkbox', label, value, set: (v) => t.edit((x) => ((x as DynamicOptions)[k] = v)) };
 }
 
@@ -414,7 +418,26 @@ export function specGroups(t: Target): SpecGroup[] {
         : [unitSel('Center Unit', r.bayCenter, 'bayCenter'), unitSel('Side Units', r.baySides, 'baySides')];
     out.push({ panel: 'Options', title: 'Components', fields: comps });
   }
-  if (fam === 'hinged' || fam === 'double') out.push({ panel: 'Options', title: 'Door Swing', fields: [check(t, 'Swings Both Directions', r.swingBoth, 'swingBoth')] });
+  if (fam === 'hinged' || fam === 'double') {
+    // Chief's Door Swing [M p.588]: double doors choose which leaves swing and where they hinge.
+    const swing: Field[] = [];
+    if (r.pair) {
+      swing.push(
+        { kind: 'select', label: 'Door Swing', value: r.pairSwing, options: opt(PAIR_SWING_OPTIONS), set: (v) => t.edit((x) => (x.pairSwing = v as PairSwing)) },
+        check(t, 'Swings from Center', r.swingFromCenter, 'swingFromCenter'),
+      );
+    }
+    swing.push(check(t, 'Swings Both Directions', r.swingBoth, 'swingBoth'));
+    out.push({ panel: 'Options', title: 'Door Swing', fields: swing });
+  }
+  // Opaque Glass for glazed doors [M p.588]: Automatic follows the view (glass is transparent here).
+  if (door && (traits.glazed(fam, spec.design) || fam === 'garage' || fam === 'fixed-door')) {
+    out.push({
+      panel: 'Options',
+      title: 'Opaque Glass',
+      fields: [{ kind: 'select', label: 'Glass', value: r.opaqueGlass, options: opt(OPAQUE_GLASS_OPTIONS), set: (v) => t.edit((x) => (v === 'auto' ? delete x.opaqueGlass : (x.opaqueGlass = v as OpaqueGlass))) }],
+    });
+  }
   const safety: Field[] = [];
   if (door) {
     safety.push(check(t, 'Tempered Glass', r.tempered, 'tempered'), check(t, 'Fire Door', r.fireDoor, 'fireDoor'));

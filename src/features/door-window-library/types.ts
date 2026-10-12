@@ -16,6 +16,23 @@ export type CasingStyle = 'none' | 'flat' | 'colonial' | 'craftsman' | 'brickmou
 export type SillTrim = 'none' | 'stool-apron' | 'exterior' | 'both';
 export type GlassKind = 'clear' | 'frosted' | 'tinted';
 export type HardwareFinish = 'nickel' | 'chrome' | 'black' | 'bronze' | 'brass' | 'stainless' | 'galvanized';
+/** Chief's Door Swing for double doors: both leaves, or only the left / right one (seen from the side they swing away from). */
+export type PairSwing = 'both' | 'left' | 'right';
+/** Chief's Opaque Glass: by the view (transparent here), or always opaque / transparent. */
+export type OpaqueGlass = 'auto' | 'opaque' | 'transparent';
+
+export const PAIR_SWING_OPTIONS: { value: PairSwing; label: string }[] = [
+  { value: 'both', label: 'Both Doors Swing' },
+  { value: 'left', label: 'Left Swing Only' },
+  { value: 'right', label: 'Right Swing Only' },
+];
+
+export const OPAQUE_GLASS_OPTIONS: { value: OpaqueGlass; label: string }[] = [
+  { value: 'auto', label: 'Automatic' },
+  { value: 'opaque', label: 'Opaque' },
+  { value: 'transparent', label: 'Transparent' },
+];
+
 /** Component window types of a bay, box or bow window. */
 export type BayUnit = 'fixed' | 'double-hung' | 'single-hung' | 'casement' | 'awning';
 /** Chief's Bay, Box and Bow label options [M p.614]. */
@@ -111,6 +128,11 @@ declare module '../../core/model' {
     doorPanels?: DoorPanels;
     /** Hinged doors: swing both directions (double-acting). */
     swingBoth?: boolean;
+    /** Double doors: which leaves swing, and hinges at the centre instead of the jambs. */
+    pairSwing?: PairSwing;
+    swingFromCenter?: boolean;
+    /** Glass drawn as an opaque solid colour (Chief's Opaque Glass). */
+    opaqueGlass?: OpaqueGlass;
     topEdge?: TopEdge;
     /** Safety (schedules): tempered glass, fire door, egress window. */
     tempered?: boolean;
@@ -323,7 +345,9 @@ export function sanitizeOpening(o: Opening): void {
       o.mulled = { components: comps };
     }
   }
-  for (const k of ['garageWindows', 'reverseSides', 'showOpen2d', 'showOpen3d', 'swingBoth', 'tempered', 'fireDoor', 'egress', 'topSashOnly'] as const) {
+  if (o.pairSwing !== undefined && !oneOf(o.pairSwing, PAIR_SWING_OPTIONS)) delete o.pairSwing;
+  if (o.opaqueGlass !== undefined && !oneOf(o.opaqueGlass, OPAQUE_GLASS_OPTIONS)) delete o.opaqueGlass;
+  for (const k of ['garageWindows', 'reverseSides', 'showOpen2d', 'showOpen3d', 'swingBoth', 'swingFromCenter', 'tempered', 'fireDoor', 'egress', 'topSashOnly'] as const) {
     if (o[k] !== undefined && typeof o[k] !== 'boolean') delete o[k];
   }
   if (o.location !== undefined && o.location !== 'interior' && o.location !== 'exterior') delete o.location;

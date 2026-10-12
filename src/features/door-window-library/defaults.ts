@@ -12,7 +12,7 @@
 
 import type { Opening, OpeningKind, PlanData, PlanSettings } from '../../core/model';
 import type { Family, StyleSpec } from './styles';
-import type { BayLabel, BayUnit, CasingSpec, DoorPanels, GlassKind, HardwareFinish, LintelSpec, LiteStyle, ShutterSpec, SillTrim, TopEdge, TreatmentSpec } from './types';
+import type { BayLabel, BayUnit, CasingSpec, DoorPanels, OpaqueGlass, PairSwing, GlassKind, HardwareFinish, LintelSpec, LiteStyle, ShutterSpec, SillTrim, TopEdge, TreatmentSpec } from './types';
 
 export type DefaultsKey =
   | 'door-interior'
@@ -48,6 +48,9 @@ export interface DynamicOptions {
   undercut?: number;
   doorPanels?: DoorPanels;
   swingBoth?: boolean;
+  pairSwing?: PairSwing;
+  swingFromCenter?: boolean;
+  opaqueGlass?: OpaqueGlass;
   topEdge?: TopEdge;
   lintel?: LintelSpec;
   shutters?: ShutterSpec;
@@ -88,6 +91,9 @@ export const DYNAMIC_KEYS: (keyof DynamicOptions)[] = [
   'undercut',
   'doorPanels',
   'swingBoth',
+  'pairSwing',
+  'swingFromCenter',
+  'opaqueGlass',
   'topEdge',
   'lintel',
   'shutters',

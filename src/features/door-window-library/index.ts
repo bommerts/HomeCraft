@@ -74,6 +74,8 @@ registerLayer({ id: 'niche-labels', name: 'Wall Niches, Labels', group: 'Annotat
 registerLayer({ id: 'window-treatments', name: 'Windows, Curtains & Blinds', group: 'Architectural', order: 42, has3d: true });
 registerMaterial({ id: 'shutter-paint', name: 'Painted Shutter', category: 'Paint', color: '#2e3a34', roughness: 0.6 });
 registerMaterial({ id: 'fabric-curtain', name: 'Curtain Fabric', category: 'Fabric', color: '#e9e2d4', roughness: 0.95 });
+// Chief's Opaque Glass: a solid, slightly reflective dark glass colour.
+registerMaterial({ id: 'glass-opaque', name: 'Opaque Glass', category: 'Glass', color: '#46525c', roughness: 0.2, metalness: 0.15 });
 
 // ---------------------------------------------------------------------------
 // Styles
