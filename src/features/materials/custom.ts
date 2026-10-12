@@ -14,6 +14,7 @@ import type { App } from '../../core/app';
 import { newId, registerMigration, type PlanData } from '../../core/model';
 import { materialDefs, registerMaterial, type MaterialDef } from '../../core/registry';
 import { generatorInfo } from './generators';
+import { sanitizePattern, type MaterialPattern } from './material-pattern';
 import { hex, toHex, type RGB } from './tex';
 
 /** Chief's Material Classes [M p.1124]: each limits which properties apply. */
@@ -70,6 +71,10 @@ export interface CustomMaterial {
   transmission?: number;
   doubleSided?: boolean;
   materialClass?: MaterialClass;
+  /** Chief's PATTERN panel (Vector Views); absent = derived from the texture. */
+  pattern?: MaterialPattern;
+  /** Keep Pattern/Texture in Sync: scale, offset and angle edits apply to both. */
+  patternSync?: boolean;
   /** Material this was copied from. */
   basedOn?: string;
 }
@@ -119,6 +124,12 @@ export function sanitizeCustom(list: unknown): CustomMaterial[] {
     if (r.tint !== undefined) cm.tint = colorOr(r.tint, '#ffffff');
     if (r.emissive !== undefined) cm.emissive = colorOr(r.emissive, cm.color);
     if (r.materialClass !== undefined && !CLASS_IDS.has(r.materialClass)) delete cm.materialClass;
+    if (r.pattern !== undefined) {
+      const pat = sanitizePattern(r.pattern);
+      if (pat) cm.pattern = pat;
+      else delete cm.pattern;
+    }
+    if (r.patternSync !== undefined) cm.patternSync = !!r.patternSync;
     out.push(cm);
   }
   return out;
@@ -201,6 +212,7 @@ export function customDef(cm: CustomMaterial, base?: MaterialDef, library = fals
     def.doubleSided = true;
   }
   if (cm.doubleSided) def.doubleSided = true;
+  if (cm.pattern) def.pattern = { ...cm.pattern };
   if (p.transmission) def.transmission = p.transmission;
   if (p.glow > 0) {
     def.emissive = cm.emissive ?? cm.color;
@@ -349,6 +361,7 @@ export function draftFrom(def: MaterialDef, keepId = false): CustomMaterial {
   }
   if (def.transmission) cm.transmission = def.transmission;
   if (def.doubleSided && (def.opacity ?? 1) >= 1) cm.doubleSided = true;
+  if (def.pattern) cm.pattern = { ...def.pattern };
   return cm;
 }
 

@@ -339,6 +339,15 @@
   border-color: var(--pressed-border);
 }
 
+.mat-prev-bar .mat-prev-tech {
+  flex: none;
+  width: 108px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  font-size: 12px;
+}
+
 .mat-prev-sep {
   width: 1px;
   height: 16px;
@@ -410,6 +419,26 @@
 .mat-def-texcap {
   font-size: 11.5px;
   line-height: 1.35;
+}
+
+.mat-def-patbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.mat-def-patprev {
+  flex: none;
+  width: 176px;
+  height: 176px;
+  border: 1px solid var(--input-border);
+  image-rendering: auto;
+}
+
+.mat-def-patcap {
+  font-size: 11.5px;
+  line-height: 1.4;
+  max-width: 220px;
 }
 
 .mat-def-note {

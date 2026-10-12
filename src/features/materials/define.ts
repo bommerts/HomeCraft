@@ -1,10 +1,12 @@
 // Chief Architect's Define Material dialog [M p.1117-1125] as a paneled
-// dialog: GENERAL (name, group, Material Color), PATTERN (plan-view
-// hatching: not available yet, greyed like Chief's panels we lack),
-// TEXTURE (procedural pattern or an image file via Browse…, scale with
-// Retain Aspect Ratio, X/Y position and angle, Blend with Texture, Set
-// Material Color Using Texture, bump map) and PROPERTIES (Material Class
-// and the settings it allows), with a live 3D preview on the right.
+// dialog: GENERAL (name, group, Material Color), PATTERN (the line pattern
+// of Vector Views: type, colours, line weight, Shading Contrast, scale,
+// offsets and angle, with a square Pattern Preview), TEXTURE (procedural
+// pattern or an image file via Browse…, scale with Retain Aspect Ratio,
+// X/Y position and angle, Blend with Texture, Set Material Color Using
+// Texture, bump map) and PROPERTIES (Material Class and the settings it
+// allows), with a live 3D preview on the right. Keep Pattern/Texture in
+// Sync carries scale, offset and angle edits from one to the other.
 //
 // The dialog only edits a draft; callers decide what OK does (save the
 // plan material, apply it in a painter scope...).
@@ -33,6 +35,17 @@ import {
   type PreparedImage,
 } from './custom';
 import { generatorInfo, generatorList } from './generators';
+import {
+  drawPatternPreview,
+  materialPattern,
+  PATTERN_DEFAULTS,
+  PATTERN_TYPES,
+  patternTypeInfo,
+  scalePattern,
+  withPatternType,
+  type MaterialPattern,
+  type PatternType,
+} from './material-pattern';
 import { textureCanvas } from './texgen';
 import { MaterialPreview } from './preview3d';
 import { renderSwatch } from './thumbs';
@@ -79,8 +92,47 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
   let blendOn = !!d.tint && !(d.texture?.startsWith('asset:') && /^#f{6}$/i.test(d.tint));
   let colorTouched = !!draft.basedOn || !ownMaterial(draft.id) || draft.name !== 'New Material';
   const library = !ownMaterial(d.id) && !!originalDef(d.id);
+  let patRetain = true;
 
   const isAsset = (): boolean => !!d.texture?.startsWith('asset:');
+
+  // PATTERN panel: the draft's own pattern, else the one its texture gives it.
+  const currentPattern = (): MaterialPattern => materialPattern(customDef(d));
+  const patCanvas = h('canvas', 'mat-def-patprev');
+  patCanvas.width = 176;
+  patCanvas.height = 176;
+  patCanvas.setAttribute('role', 'img');
+  patCanvas.setAttribute('aria-label', 'Pattern Preview');
+  const norm360 = (a: number): number => ((a % 360) + 360) % 360;
+  /** Keep Pattern/Texture in Sync: move the texture with the pattern (offset and angle changes). */
+  const moveTexture = (dx: number, dy: number, da: number): void => {
+    if (!d.patternSync || !d.texture) return;
+    const off: [number, number] = [(d.offset?.[0] ?? 0) + dx, (d.offset?.[1] ?? 0) + dy];
+    if (off[0] || off[1]) d.offset = off;
+    else delete d.offset;
+    const a = norm360((d.angle ?? 0) + da);
+    if (a) d.angle = a;
+    else delete d.angle;
+  };
+  /** Keep Pattern/Texture in Sync: move and scale the material's own pattern with the texture. */
+  const followTexture = (kx: number, ky: number, dx: number, dy: number, da: number): void => {
+    if (!d.patternSync || !d.pattern) return;
+    const p = scalePattern(d.pattern, kx, ky);
+    const off: [number, number] = [(p.offset?.[0] ?? 0) + dx, (p.offset?.[1] ?? 0) + dy];
+    if (off[0] || off[1]) p.offset = off;
+    else delete p.offset;
+    const a = norm360((p.angle ?? 0) + da);
+    if (a) p.angle = a;
+    else delete p.angle;
+    d.pattern = p;
+  };
+  /** Edit the pattern: from now on it is the material's own. */
+  const editPattern = (fn: (p: MaterialPattern) => void, structural = false): void => {
+    const p = currentPattern();
+    fn(p);
+    d.pattern = p;
+    changed(structural);
+  };
   const assetUrl = (tid: string): string | null => (tid === 'pending' ? (pending?.dataUrl ?? null) : assetDataUrl(app, tid));
 
   const preview = new MaterialPreview(app, assetUrl);
@@ -115,6 +167,7 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
     texCanvas.height = c.height;
     texCanvas.getContext('2d')!.drawImage(c, 0, 0);
     texCap.textContent = def.texture && def.tile ? `One tile: ${formatLength(def.tile[0])} × ${formatLength(def.tile[1])}` : 'No Texture';
+    drawPatternPreview(patCanvas, materialPattern(def), d.color);
   };
 
   let dlg: PaneledDialog;
@@ -215,11 +268,13 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
     const tile = d.tile ?? [48, 48];
     const setSize = (axis: 0 | 1, v: number): void => {
       const t: [number, number] = [...(d.tile ?? tile)];
+      const before: [number, number] = [...t];
       const k = v / Math.max(t[axis], 0.01);
       t[axis] = v;
       if (retainAspect) t[1 - axis] = Math.round(t[1 - axis] * k * 1000) / 1000;
       d.tile = t;
-      changed(retainAspect);
+      followTexture(t[0] / before[0], t[1] / before[1], 0, 0, 0);
+      changed(retainAspect || !!d.patternSync);
     };
     const out: Field[] = [
       { kind: 'length', label: 'Width (X Scale)', value: tile[0], min: 0.1, set: (v) => setSize(0, v) },
@@ -238,6 +293,7 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
         run: () => {
           const t = d.tile ?? tile;
           d.tile = [t[0], Math.round(t[0] * natural * 1000) / 1000];
+          followTexture(1, d.tile[1] / t[1], 0, 0, 0);
           changed(true);
         },
       });
@@ -247,10 +303,41 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
   const fieldsPlacement = (): Field[] => {
     if (!d.texture) return [];
     const off = d.offset ?? [0, 0];
+    const sync = (): boolean => !!d.patternSync && !!d.pattern;
     return [
-      { kind: 'length', label: 'X Position', value: off[0], set: (v) => ((d.offset = [v, (d.offset ?? off)[1]]), changed()) },
-      { kind: 'length', label: 'Y Position', value: off[1], set: (v) => ((d.offset = [(d.offset ?? off)[0], v]), changed()) },
-      { kind: 'angle', label: 'Angle', value: d.angle ?? 0, set: (v) => ((d.angle = ((v % 360) + 360) % 360 || undefined), changed()) },
+      {
+        kind: 'length',
+        label: 'X Position',
+        value: off[0],
+        set: (v) => {
+          const o = d.offset ?? off;
+          followTexture(1, 1, v - o[0], 0, 0);
+          d.offset = [v, o[1]];
+          changed(sync());
+        },
+      },
+      {
+        kind: 'length',
+        label: 'Y Position',
+        value: off[1],
+        set: (v) => {
+          const o = d.offset ?? off;
+          followTexture(1, 1, 0, v - o[1], 0);
+          d.offset = [o[0], v];
+          changed(sync());
+        },
+      },
+      {
+        kind: 'angle',
+        label: 'Angle',
+        value: d.angle ?? 0,
+        set: (v) => {
+          const a = norm360(v);
+          followTexture(1, 1, 0, 0, a - (d.angle ?? 0));
+          d.angle = a || undefined;
+          changed(sync());
+        },
+      },
     ];
   };
 
@@ -294,6 +381,130 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
   const fieldsMaps = (): Field[] => {
     if (!d.texture) return [];
     return [{ kind: 'number', label: 'Bump Map Strength', value: d.bump ?? 0, min: 0, max: 3, step: 0.05, set: (v) => ((d.bump = v || undefined), changed()) }];
+  };
+
+  const fieldSync = (): Field => ({
+    kind: 'checkbox',
+    label: 'Keep Pattern/Texture in Sync',
+    value: !!d.patternSync,
+    set: (v) => {
+      if (v) d.patternSync = true;
+      else delete d.patternSync;
+    },
+  });
+
+  const fieldsPatternColors = (): Field[] => {
+    const p = currentPattern();
+    return [
+      {
+        kind: 'color',
+        label: 'Material Color',
+        value: d.color,
+        set: (v) => {
+          d.color = v;
+          colorTouched = true;
+          changed();
+        },
+      },
+      { kind: 'color', label: 'Line Color', value: p.lineColor ?? PATTERN_DEFAULTS.lineColor, set: (v) => editPattern((q) => (q.lineColor = v)) },
+      { kind: 'number', label: 'Line Weight', value: p.lineWeight ?? PATTERN_DEFAULTS.lineWeight, min: 1, max: 20, step: 1, set: (v) => editPattern((q) => (q.lineWeight = v)) },
+      {
+        kind: 'number',
+        label: 'Shading Contrast',
+        unit: '%',
+        value: p.shading ?? PATTERN_DEFAULTS.shading,
+        min: 0,
+        max: 100,
+        step: 5,
+        set: (v) => editPattern((q) => (q.shading = Math.max(0, Math.min(100, v)))),
+      },
+    ];
+  };
+
+  const fieldsPatternType = (): Field[] => [
+    {
+      kind: 'select',
+      label: 'Type',
+      value: currentPattern().type,
+      options: PATTERN_TYPES.map((t) => ({ value: t.id, label: t.label })),
+      set: (v) => {
+        d.pattern = withPatternType(currentPattern(), v as PatternType);
+        changed(true);
+      },
+    },
+  ];
+
+  const fieldsPatternScale = (): Field[] => {
+    const p = currentPattern();
+    const info = patternTypeInfo(p.type);
+    const setSize = (axis: 0 | 1, v: number): void => {
+      const q = currentPattern();
+      const old: [number, number] = [q.width, info.height ? q.height : q.width];
+      const now: [number, number] = [...old];
+      now[axis] = v;
+      if (patRetain && info.height) now[1 - axis] = Math.round(old[1 - axis] * (v / Math.max(old[axis], 1e-6)) * 1000) / 1000;
+      if (!info.height) now[1] = now[0];
+      q.width = now[0];
+      q.height = now[1];
+      d.pattern = q;
+      // Keep Pattern/Texture in Sync: the texture scales by the same amount.
+      if (d.patternSync && d.texture) {
+        const t = d.tile ?? customDef(d).tile ?? [48, 48];
+        const r = (x: number): number => Math.round(x * 1000) / 1000;
+        d.tile = [r((t[0] * now[0]) / old[0]), r((t[1] * now[1]) / old[1])];
+      }
+      changed(true);
+    };
+    const out: Field[] = [{ kind: 'length', label: info.spacing ? 'Spacing' : 'Width', value: p.width, min: 0.05, set: (v) => setSize(0, v) }];
+    if (info.height)
+      out.push(
+        { kind: 'length', label: 'Height', value: p.height, min: 0.05, set: (v) => setSize(1, v) },
+        { kind: 'checkbox', label: 'Retain Aspect Ratio', value: patRetain, set: (v) => (patRetain = v) },
+      );
+    return out;
+  };
+
+  const fieldsPatternPlacement = (): Field[] => {
+    const p = currentPattern();
+    const info = patternTypeInfo(p.type);
+    const off = p.offset ?? [0, 0];
+    const out: Field[] = [];
+    if (info.rowOffset)
+      out.push({
+        kind: 'number',
+        label: 'Row Offset',
+        unit: '%',
+        value: Math.round((p.rowOffset ?? 0.5) * 1000) / 10,
+        min: 0,
+        max: 100,
+        step: 5,
+        set: (v) => editPattern((q) => (q.rowOffset = Math.max(0, Math.min(1, v / 100)))),
+      });
+    const setOffset = (axis: 0 | 1, v: number): void =>
+      editPattern((q) => {
+        const o: [number, number] = [...(q.offset ?? [0, 0])];
+        moveTexture(axis === 0 ? v - o[0] : 0, axis === 1 ? v - o[1] : 0, 0);
+        o[axis] = v;
+        if (o[0] || o[1]) q.offset = o;
+        else delete q.offset;
+      }, !!d.patternSync);
+    out.push(
+      { kind: 'length', label: 'Horizontal Offset', value: off[0], set: (v) => setOffset(0, v) },
+      { kind: 'length', label: 'Vertical Offset', value: off[1], set: (v) => setOffset(1, v) },
+      {
+        kind: 'angle',
+        label: 'Angle',
+        value: p.angle ?? 0,
+        set: (v) =>
+          editPattern((q) => {
+            const a = norm360(v);
+            moveTexture(0, 0, a - (q.angle ?? 0));
+            if (a) q.angle = a;
+            else delete q.angle;
+          }, !!d.patternSync),
+      },
+    );
+    return out;
   };
 
   const fieldsProps = (): Field[] => {
@@ -343,10 +554,36 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
       render: opts.note ? (el) => el.append(h('p', 'mat-def-note', opts.note!)) : undefined,
       groups: [{ fields: fieldsGeneral() }],
     },
-    { name: 'Pattern', disabled: true, note: 'Plan-view patterns (hatching) are not available yet.' },
+    {
+      name: 'Pattern',
+      groups: [
+        { fields: [fieldSync()] },
+        { title: 'Colors', fields: fieldsPatternColors() },
+        { title: 'Pattern', fields: fieldsPatternType() },
+        ...(currentPattern().type !== 'none'
+          ? [
+              { title: 'Scale', fields: fieldsPatternScale() },
+              { title: 'Offset and Angle', fields: fieldsPatternPlacement() },
+            ]
+          : []),
+        {
+          title: 'Pattern Preview',
+          fields: [
+            {
+              kind: 'custom' as const,
+              render: (el: HTMLElement) => {
+                el.classList.add('mat-def-patbox');
+                el.append(patCanvas, h('div', 'muted mat-def-patcap', 'Pattern lines show in Vector Views (choose Vector View above the 3D preview).'));
+              },
+            },
+          ],
+        },
+      ],
+    },
     {
       name: 'Texture',
       groups: [
+        ...(d.texture ? [{ fields: [fieldSync()] }] : []),
         { title: 'Texture Source', fields: fieldsSource() },
         ...(d.texture
           ? [

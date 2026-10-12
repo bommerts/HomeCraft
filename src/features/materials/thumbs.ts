@@ -170,10 +170,11 @@ export function renderSwatch(def: MaterialDef, size: number, image: HTMLImageEle
     const tile = def.tile ?? [48, 48];
     const pat = g.createPattern(src, 'repeat');
     if (pat) {
+      // The texture origin at the X/Y Position (Y up on the surface, so up the swatch).
       const off = def.offset ?? [0, 0];
       pat.setTransform(
         new DOMMatrix()
-          .translate((px * off[0]) / span, (px * off[1]) / span)
+          .translate((px * off[0]) / span, (-px * off[1]) / span)
           .rotate(-(def.angle ?? 0))
           .scale((px * tile[0]) / span / srcW, (px * tile[1]) / span / srcH),
       );

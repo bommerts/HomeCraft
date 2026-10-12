@@ -2,8 +2,10 @@
 // [M p.1116, p.1120]: the material on a Teapot (Chief's default), Sphere,
 // Cube or Plane in a small three.js view of its own, lit by a soft room
 // environment so metals and gloss read. Drag to orbit, wheel to zoom;
-// Restore Original View resets. The shape is shared by both dialogs and
-// remembered (Chief keeps it between sessions).
+// Restore Original View resets. Like Chief, the preview can show the
+// material rendered (Standard) or as a Vector View: the Material Color with
+// the material's pattern lines, outlines and Shading Contrast. The
+// technique and shape are shared by both dialogs and remembered.
 //
 // The preview builds its own three.js material from the definition, so a
 // draft can be previewed without registering it (registering would rebuild
@@ -14,9 +16,16 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { TeapotGeometry } from 'three/examples/jsm/geometries/TeapotGeometry.js';
 import type { App } from '../../core/app';
 import type { MaterialDef } from '../../core/registry';
+import { materialPattern, PATTERN_DEFAULTS, patternRepeat, patternTile } from './material-pattern';
 import { textureCanvas } from './texgen';
 
 export type PreviewShape = 'teapot' | 'sphere' | 'cube' | 'plane';
+export type PreviewTechnique = 'standard' | 'vector';
+
+const TECHNIQUES: { id: PreviewTechnique; label: string }[] = [
+  { id: 'standard', label: 'Standard' },
+  { id: 'vector', label: 'Vector View' },
+];
 
 const SHAPES: { id: PreviewShape; label: string; icon: string }[] = [
   {
@@ -36,6 +45,11 @@ const RESTORE_ICON =
 const SHAPE_SIZE = 30;
 
 const PREF = 'materials.previewShape';
+const TECH_PREF = 'materials.previewTechnique';
+
+/** Lighting of the preview (see initGL). */
+const ENV_INTENSITY = 0.5;
+const KEY_INTENSITY = 1.1;
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);
@@ -70,6 +84,23 @@ function geometryFor(shape: PreviewShape): THREE.BufferGeometry {
   }
 }
 
+/**
+ * Place a repeating texture like the 3D views do (core/materials.ts): one
+ * tile per `tile` inches, origin at `offset` inches, turned counterclockwise
+ * by `angle` degrees. `span` is how many inches the shape's 0..1 UVs cover.
+ */
+function placeTexture(t: THREE.Texture, span: [number, number], tile: [number, number], offset?: [number, number], angle?: number): void {
+  const tx = Math.max(tile[0], 0.01);
+  const ty = Math.max(tile[1], 0.01);
+  t.repeat.set(span[0] / tx, span[1] / ty);
+  const a = ((angle ?? 0) * Math.PI) / 180;
+  t.rotation = a;
+  const [ox, oy] = offset ?? [0, 0];
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  t.offset.set(-(c * ox + s * oy) / tx, -(-s * ox + c * oy) / ty);
+}
+
 /** Texture repeat for a shape: its UVs run 0..1 across about SHAPE_SIZE inches (twice round a sphere). */
 function uvSpan(shape: PreviewShape): [number, number] {
   if (shape === 'sphere') return [Math.PI * SHAPE_SIZE, (Math.PI * SHAPE_SIZE) / 2];
@@ -87,7 +118,13 @@ export class MaterialPreview {
   private readonly camera = new THREE.PerspectiveCamera(30, 1, 1, 1000);
   private readonly pivot = new THREE.Group();
   private mesh: THREE.Mesh | null = null;
+  /** Vector View: the outline (an inverted hull) and crease edges drawn with the shape. */
+  private lines: THREE.Object3D[] = [];
   private material: THREE.Material | null = null;
+  private technique: PreviewTechnique;
+  private key: THREE.DirectionalLight | null = null;
+  private readonly ambient = new THREE.AmbientLight(0xffffff, 0);
+  private environment: THREE.Texture | null = null;
   private def: MaterialDef | null = null;
   private shape: PreviewShape;
   private yaw = -0.5;
@@ -103,9 +140,22 @@ export class MaterialPreview {
   ) {
     const saved = app.prefs.get(PREF);
     this.shape = SHAPES.some((s) => s.id === saved) ? (saved as PreviewShape) : 'teapot';
+    this.technique = app.prefs.get(TECH_PREF) === 'vector' ? 'vector' : 'standard';
     const bar = h('div', 'mat-prev-bar');
     bar.setAttribute('role', 'toolbar');
-    bar.setAttribute('aria-label', 'Preview shape');
+    bar.setAttribute('aria-label', 'Preview');
+    const techSel = h('select', 'fld-input mat-prev-tech');
+    techSel.title = 'Rendering Technique';
+    techSel.setAttribute('aria-label', 'Rendering Technique');
+    for (const t of TECHNIQUES) {
+      const o = h('option', '', t.label);
+      o.value = t.id;
+      techSel.append(o);
+    }
+    techSel.value = this.technique;
+    techSel.addEventListener('change', () => this.setTechnique(techSel.value === 'vector' ? 'vector' : 'standard'));
+    techSel.addEventListener('keydown', (e) => e.stopPropagation());
+    bar.append(techSel, h('span', 'mat-prev-sep'));
     for (const s of SHAPES) {
       const b = h('button', 'mat-prev-btn');
       b.type = 'button';
@@ -144,16 +194,23 @@ export class MaterialPreview {
       r.toneMappingExposure = 1.05;
       this.renderer = r;
       const pm = new THREE.PMREMGenerator(r);
-      this.scene.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
+      this.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
+      this.scene.environment = this.environment;
+      // The room environment alone is a bright studio: with the key light at
+      // full strength light colours wash out to white. Keep a diffuse surface
+      // close to its swatch colour (as in the 3D views) while metals and gloss
+      // still pick up reflections.
+      this.scene.environmentIntensity = ENV_INTENSITY;
       pm.dispose();
     } catch {
       this.renderer = null;
       this.caption.textContent = '3D preview unavailable';
       return;
     }
-    const key = new THREE.DirectionalLight(0xffffff, 1.4);
+    const key = new THREE.DirectionalLight(0xffffff, KEY_INTENSITY);
     key.position.set(-60, 90, 70);
-    this.scene.add(key, new THREE.AmbientLight(0xffffff, 0.25), this.pivot);
+    this.key = key;
+    this.scene.add(key, this.ambient, this.pivot);
     // A soft floor disc so shapes sit somewhere.
     const floor = new THREE.Mesh(new THREE.CircleGeometry(2000, 48), new THREE.MeshStandardMaterial({ color: 0xd6d3cc, roughness: 1, envMapIntensity: 0.35 }));
     floor.rotation.x = -Math.PI / 2;
@@ -198,6 +255,13 @@ export class MaterialPreview {
     }
   }
 
+  setTechnique(technique: PreviewTechnique): void {
+    if (technique === this.technique) return;
+    this.technique = technique;
+    this.app.prefs.set(TECH_PREF, technique);
+    this.rebuild();
+  }
+
   setShape(shape: PreviewShape): void {
     if (shape === this.shape) return;
     this.shape = shape;
@@ -220,13 +284,15 @@ export class MaterialPreview {
       this.pivot.remove(this.mesh);
       this.mesh.geometry.dispose();
     }
+    this.disposeLines();
     this.disposeMaterial();
     if (!this.def) {
       this.mesh = null;
       this.render();
       return;
     }
-    this.material = this.makeMaterial(this.def);
+    const vector = this.technique === 'vector';
+    this.material = vector ? this.makeVectorMaterial(this.def) : this.makeMaterial(this.def);
     this.mesh = new THREE.Mesh(geometryFor(this.shape), this.material);
     if (this.shape === 'teapot') {
       const bb = this.mesh.geometry.boundingBox!;
@@ -234,6 +300,7 @@ export class MaterialPreview {
     } else if (this.shape === 'plane') this.mesh.position.y = -SHAPE_SIZE / 2 + 0.2;
     else if (this.shape === 'cube') this.mesh.position.y = -SHAPE_SIZE / 2 + SHAPE_SIZE * 0.4;
     this.pivot.add(this.mesh);
+    if (vector) this.addLines(this.mesh);
     this.render();
   }
 
@@ -278,9 +345,7 @@ export class MaterialPreview {
         tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
         tex.colorSpace = THREE.SRGBColorSpace;
         tex.anisotropy = 4;
-        tex.repeat.set(span[0] / Math.max(tile[0], 0.01), span[1] / Math.max(tile[1], 0.01));
-        if (def.offset) tex.offset.set(def.offset[0] / tile[0], def.offset[1] / tile[1]);
-        if (def.angle) tex.rotation = (def.angle * Math.PI) / 180;
+        placeTexture(tex, span, tile, def.offset, def.angle);
         m.map = tex;
         m.color.set(def.tint ?? def.color);
         if (def.bump) {
@@ -290,6 +355,67 @@ export class MaterialPreview {
       }
     }
     return m;
+  }
+
+  /** Vector View: the Material Color with the pattern's lines (a texture drawn to scale), lit by Shading Contrast. */
+  private makeVectorMaterial(def: MaterialDef): THREE.Material {
+    const pat = materialPattern(def);
+    const params: THREE.MeshLambertMaterialParameters = { color: new THREE.Color(def.color), side: def.doubleSided ? THREE.DoubleSide : THREE.FrontSide };
+    if (def.opacity !== undefined && def.opacity < 1) {
+      params.transparent = true;
+      params.opacity = Math.max(def.opacity, 0.35);
+      params.depthWrite = false;
+    }
+    const m = new THREE.MeshLambertMaterial(params);
+    const tile = patternTile(pat, def.color);
+    if (tile) {
+      const tex = new THREE.CanvasTexture(tile);
+      const [rx, ry] = patternRepeat(pat);
+      const span = uvSpan(this.shape);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 4;
+      placeTexture(tex, span, [rx, ry], pat.offset, pat.angle);
+      m.map = tex;
+      m.color.set('#ffffff');
+    }
+    // Shading Contrast: how much faces at different angles to each other differ
+    // [M p.1118]. A face square to the light shows the Material Color; one
+    // turned away is darker by up to 70 % (three.js lights are in units of π).
+    const c = (pat.shading ?? PATTERN_DEFAULTS.shading) / 100;
+    this.ambient.intensity = Math.PI * (1 - 0.7 * c);
+    if (this.key) this.key.intensity = Math.PI * 0.7 * c;
+    return m;
+  }
+
+  /** Vector View outlines: a black inverted hull for the silhouette, and the shape's crease edges. */
+  private addLines(mesh: THREE.Mesh): void {
+    const ink = new THREE.Color('#111111');
+    const geo = mesh.geometry;
+    if (!geo.boundingBox) geo.computeBoundingBox();
+    if (this.shape !== 'plane') {
+      const bb = geo.boundingBox!;
+      const c = bb.getCenter(new THREE.Vector3());
+      const k = 1 + 0.5 / Math.max(bb.max.x - bb.min.x, bb.max.y - bb.min.y, 1e-3);
+      const hullGeo = geo.clone().translate(-c.x, -c.y, -c.z).scale(k, k, k).translate(c.x, c.y, c.z);
+      const hull = new THREE.Mesh(hullGeo, new THREE.MeshBasicMaterial({ color: ink, side: THREE.BackSide }));
+      hull.position.copy(mesh.position);
+      this.lines.push(hull);
+    }
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 40), new THREE.LineBasicMaterial({ color: ink }));
+    edges.position.copy(mesh.position);
+    this.lines.push(edges);
+    for (const l of this.lines) this.pivot.add(l);
+  }
+
+  private disposeLines(): void {
+    for (const l of this.lines) {
+      this.pivot.remove(l);
+      const o = l as THREE.Mesh;
+      o.geometry?.dispose();
+      (o.material as THREE.Material | undefined)?.dispose();
+    }
+    this.lines = [];
   }
 
   private disposeMaterial(): void {
@@ -312,9 +438,20 @@ export class MaterialPreview {
       r.setSize(w, hh, false);
     }
     const dark = document.documentElement.dataset.theme === 'dark';
-    this.scene.background = new THREE.Color(dark ? 0x3a3a3c : 0xe9e7e2);
+    const vector = this.technique === 'vector';
+    // Vector View: flat colours, without the studio reflections, floor or tone mapping.
+    r.toneMapping = vector ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping;
+    this.scene.environment = vector ? null : this.environment;
+    if (!vector) {
+      this.ambient.intensity = 0;
+      if (this.key) this.key.intensity = KEY_INTENSITY;
+    }
+    this.scene.background = new THREE.Color(vector ? (dark ? 0x4a4a4c : 0xffffff) : dark ? 0x3a3a3c : 0xe9e7e2);
     const floor = this.scene.getObjectByName('floor') as THREE.Mesh | undefined;
-    if (floor) ((floor.material as THREE.MeshStandardMaterial).color as THREE.Color).set(dark ? 0x58585a : 0xd6d3cc);
+    if (floor) {
+      floor.visible = !vector;
+      ((floor.material as THREE.MeshStandardMaterial).color as THREE.Color).set(dark ? 0x58585a : 0xb4b1aa);
+    }
     this.camera.aspect = w / hh;
     this.camera.position.set(Math.sin(this.yaw) * Math.cos(this.pitch) * this.dist, Math.sin(this.pitch) * this.dist, Math.cos(this.yaw) * Math.cos(this.pitch) * this.dist);
     this.camera.lookAt(0, -2, 0);
@@ -327,8 +464,9 @@ export class MaterialPreview {
     this.disposed = true;
     window.clearTimeout(this.timer);
     if (this.mesh) this.mesh.geometry.dispose();
+    this.disposeLines();
     this.disposeMaterial();
-    this.scene.environment?.dispose();
+    this.environment?.dispose();
     this.renderer?.dispose();
     this.renderer?.forceContextLoss();
     this.renderer = null;

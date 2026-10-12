@@ -24,6 +24,7 @@ import { initPainter3D, paintTarget, surfaceIndex, targetSurfaces } from './pain
 import { loadPainterPrefs, onPainterChange, painter } from './state';
 import { setAssetSource } from './thumbs';
 import { registerUserLibrary, userImage } from './user-library';
+import { materialPattern } from './material-pattern';
 
 registerSidePanel({
   id: 'materials',
@@ -68,6 +69,9 @@ registerFeature({
         }
       });
     });
-    if (import.meta.env?.DEV) Object.assign(window, { __materials: { painter, adjustAt, paintTarget, surfaceIndex, targetSurfaces, syncCustomMaterials, texgenStats, textureCanvasAsync } });
+    if (import.meta.env?.DEV)
+      Object.assign(window, {
+        __materials: { painter, adjustAt, paintTarget, surfaceIndex, targetSurfaces, syncCustomMaterials, texgenStats, textureCanvasAsync, materialPattern },
+      });
   },
 });

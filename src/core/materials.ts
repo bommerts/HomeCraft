@@ -175,9 +175,17 @@ function configure(t: THREE.Texture, tile: [number, number], color: boolean, def
   t.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   t.anisotropy = 8;
   t.repeat.set(1 / Math.max(tile[0], 0.01), 1 / Math.max(tile[1], 0.01));
-  // Offset and Angle (UVs are world inches: rotate there, then scale to tiles).
-  if (def?.offset) t.offset.set(def.offset[0] / Math.max(tile[0], 0.01), def.offset[1] / Math.max(tile[1], 0.01));
-  if (def?.angle) t.rotation = (def.angle * Math.PI) / 180;
+  // Offset and Angle: the texture origin sits at the X/Y Position (inches) and
+  // the texture turns counterclockwise by the Angle. UVs are world inches;
+  // three.js rotates them, scales them to tiles, then adds the offset.
+  const a = ((def?.angle ?? 0) * Math.PI) / 180;
+  if (a) t.rotation = a;
+  const [ox, oy] = def?.offset ?? [0, 0];
+  if (ox || oy) {
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    t.offset.set(-(c * ox + s * oy) / Math.max(tile[0], 0.01), -(-s * ox + c * oy) / Math.max(tile[1], 0.01));
+  }
 }
 
 // ---------------------------------------------------------------------------
