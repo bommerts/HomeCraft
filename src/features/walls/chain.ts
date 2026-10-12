@@ -395,7 +395,14 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     deactivate: (app) => finish(app),
     cancel: (app) => finish(app),
     pointerDown(app, e) {
-      if ((e.button !== 0 && e.button !== 2) || st.press) return;
+      if (e.button !== 0 && e.button !== 2) return;
+      if (st.press) {
+        // The press before this one was let go where its release never came
+        // (outside the window): drop it, so nothing is drawn from its point
+        // and its button no longer holds up this gesture.
+        st.press = null;
+        if (!st.continuous) st.from = null;
+      }
       checkLevel(app);
       const now = Date.now();
       const prev = st.prev;

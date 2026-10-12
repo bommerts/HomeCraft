@@ -163,6 +163,33 @@ describe('drawing walls by click and drag (Chief: Clicking and Dragging)', () =>
   });
 });
 
+describe('a press whose release never came (let go outside the window)', () => {
+  it('is dropped by the next press: no wall is drawn from the old press point', async () => {
+    const t = await wallEditor();
+    t.move(P(0, 0));
+    t.down(P(0, 0));
+    t.move(P(60, 0));
+    t.move(P(120, 0));
+    // The release is lost; the next press comes with one button down.
+    t.move(P(200, 100), { buttons: 0 });
+    t.down(P(200, 100), { buttons: 1 });
+    t.up(P(200, 100));
+    expect(t.walls()).toEqual([]);
+    t.drag(P(0, 200), P(240, 200));
+    expect(t.walls()).toEqual(['(0,200)-(240,200)']);
+  });
+
+  it('a right drag whose release was lost does not block the next left drag', async () => {
+    const t = await wallEditor();
+    t.move(P(0, 0), { buttons: 0 });
+    t.down(P(0, 0), { button: 2 });
+    t.move(P(60, 0), { buttons: 2 });
+    t.move(P(120, 0), { buttons: 2 });
+    t.drag(P(0, 200), P(240, 200), { buttons: 1 });
+    expect(t.walls()).toEqual(['(0,200)-(240,200)']);
+  });
+});
+
 describe('typed lengths and Enter Coordinates end a drag', () => {
   it('draws the typed length on Enter with the button still down; the release adds nothing', async () => {
     const t = await wallEditor();
