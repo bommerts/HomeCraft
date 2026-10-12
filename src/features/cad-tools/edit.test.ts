@@ -7,6 +7,7 @@ import { breakShape, cornerLines, extendShape, trimShape } from './edit';
 import { arcThrough, chamferLines, filletLines, joinChains, offsetPolyline, dropCollinear, shapePieces, intersectPieces } from './geom';
 import { arcFromAngles } from './tools';
 import { arcAbout, freeFormArc, tangentArc } from './arcs';
+import { stretchMovers } from './stretch';
 import type { CadShape } from './types';
 
 const line = (id: string, a: Vec2, b: Vec2, extra: Partial<CadShape> = {}): CadShape => ({ id, levelId: 'L1', kind: 'line', pts: [a, b], ...extra });
@@ -170,6 +171,31 @@ describe('CAD edit tools', () => {
     const upper = shapePieces({ id: 'a', levelId: 'L1', kind: 'arc', pts: [{ x: -10, y: 0 }, { x: 0, y: -10 }, { x: 10, y: 0 }] })[0];
     const low = shapePieces(line('m', { x: -20, y: 5 }, { x: 20, y: 5 }))[0];
     expect(intersectPieces(low, upper)).toHaveLength(0);
+  });
+});
+
+describe('Stretch CAD', () => {
+  it('moves the points inside the rectangle: lines crossing it stretch, shapes inside move, text moves whole', () => {
+    const d = emptyPlan();
+    d.cadShapes = [
+      line('l', { x: 0, y: 0 }, { x: 100, y: 0 }),
+      { id: 'r', levelId: 'L1', kind: 'polyline', closed: true, rect: true, pts: [{ x: 0, y: 20 }, { x: 100, y: 20 }, { x: 100, y: 60 }, { x: 0, y: 60 }] },
+      { id: 'c', levelId: 'L1', kind: 'circle', pts: [{ x: 95, y: 90 }], r: 10 },
+      { id: 'o', levelId: 'L2', kind: 'line', pts: [{ x: 0, y: 0 }, { x: 100, y: 0 }] },
+    ];
+    d.annotations = [{ kind: 'text', id: 't', levelId: 'L1', at: { x: 98, y: 100 }, text: 'A', size: 6, leaders: [{ pts: [{ x: 50, y: 120 }], head: 'arrow' }] }];
+    const movers = stretchMovers(d, 'L1', { a: { x: 80, y: -10 }, b: { x: 120, y: 110 } });
+    for (const m of movers) m(d, { x: 24, y: 0 });
+    const [l, r, c, o] = d.cadShapes;
+    expect(l.pts).toEqual([{ x: 0, y: 0 }, { x: 124, y: 0 }]);
+    expect(r.pts.map((p) => p.x)).toEqual([0, 124, 124, 0]);
+    // Still a rectangle after a straight stretch.
+    expect(r.rect).toBe(true);
+    expect(c.pts[0]).toEqual({ x: 119, y: 90 });
+    expect(o.pts[1]).toEqual({ x: 100, y: 0 });
+    const t = d.annotations[0] as { at: Vec2; leaders: { pts: Vec2[] }[] };
+    expect(t.at).toEqual({ x: 122, y: 100 });
+    expect(t.leaders[0].pts[0]).toEqual({ x: 74, y: 120 });
   });
 });
 

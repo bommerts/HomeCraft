@@ -212,7 +212,7 @@ const EDIT: MenuSpec[] = [
   I('Select Ob&jects', T('select')),
   I('Open Object…', 'edit.openObject'),
   M('Edit Ar&ea', [I('Edit Area', 'edit.area'), X('Edit Area Visible'), X('Edit Area (All Floors)'), X('Edit Area (All Floors) Visible')]),
-  X('Stretch CAD'),
+  I('Stretc&h CAD', T('edit-stretch-cad')),
   S,
   M('Edit &Behaviors', [
     I('&Default', 'behavior.default'),
