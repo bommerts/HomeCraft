@@ -7,9 +7,9 @@
 
 import type { App } from './app';
 import { DrawingBuilder, primBounds, type EntityRef, type Prim } from './drawing';
-import { add, closestOnSegment, dist, samePoint, sub, v, type Vec2 } from './geometry';
+import { add, closestOnSegment, cross, dist, dot, lineIntersect, samePoint, sub, v, type Vec2 } from './geometry';
 import { beginFrame, HOVER_COLOR, primsInRect, rankHits, refsCenter, renderPrims, SELECT_COLOR, watchPixelRatio, type Rect, type RenderOptions } from './render2d';
-import type { PlanData } from './model';
+import type { PlanData, Wall } from './model';
 import { installPlanHistory } from './plan-history';
 import { applyLayerOverrides, layerOverride, syncUserLayers } from './plan-layers';
 // --- Agent E: Chief Architect plan look, edit handles and view colours
@@ -48,9 +48,60 @@ const DRAG_THRESHOLD_PX = 3;
 const ROTATE_OFFSET_PX = 18;
 /** Reference grid spacing (Chief's Residential template: 48"). */
 const REF_GRID = 48;
+/** A wall end or snap point this near the angle ray (plan inches) lies on it (walls: Allowed Angles before Object Snaps). */
+const RAY_TOL = 1 / 16;
 
 /** The Reference Grid size: 48", or 1 m in metric plans. */
 const refGridSize = (): number => (isMetric() ? 1000 / 25.4 : REF_GRID);
+
+/** Round a computed snap point: whole inches stay whole, others keep three decimals. */
+const tidy = (p: Vec2): Vec2 => {
+  const r = (n: number): number => (Math.abs(n - Math.round(n)) < 1e-6 ? Math.round(n) : Math.round(n * 1000) / 1000);
+  return v(r(p.x), r(p.y));
+};
+
+/** Where the ray from `from` in direction `dir` crosses segment ab (strictly between its ends), or null. */
+function rayCrossing(from: Vec2, dir: Vec2, a: Vec2, b: Vec2): Vec2 | null {
+  const ab = sub(b, a);
+  const x = lineIntersect(from, dir, a, ab);
+  if (!x || dot(sub(x, from), dir) <= 0) return null;
+  const t = dot(sub(x, a), ab) / Math.max(dot(ab, ab), 1e-9);
+  return t > 0 && t < 1 ? x : null;
+}
+
+/**
+ * Chief's wall joining [M Connecting_Walls]: with the pointer p within the
+ * larger of `reach` (the new wall's thickness) and another wall's thickness,
+ * the end q joins that wall, even with Object Snaps off: onto its end, else
+ * onto its centreline along the new wall's own line (from `from` through q;
+ * straight across it when there is no `from`). Null when nothing is near.
+ */
+function joinWall(p: Vec2, q: Vec2, from: Vec2 | null, walls: Wall[], reach: number, ignored: (q: Vec2) => boolean): SnapResult | null {
+  if (!(reach > 0)) return null;
+  let best: SnapResult | null = null;
+  let bestD = Infinity;
+  for (const w of walls) {
+    for (const e of [w.a, w.b]) {
+      const d = dist(p, e);
+      if (d <= Math.max(reach, w.thickness) && d < bestD && !ignored(e)) {
+        best = { point: { ...e }, kind: 'joint', wallId: w.id };
+        bestD = d;
+      }
+    }
+  }
+  if (best) return best;
+  const dir = from && dist(from, q) > 1e-6 ? sub(q, from) : null;
+  for (const w of walls) {
+    if (ignored(w.a) || ignored(w.b)) continue;
+    const c = closestOnSegment(p, w.a, w.b);
+    if (c.t <= 0 || c.t >= 1 || c.d > Math.max(reach, w.thickness) || c.d >= bestD) continue;
+    const at = from && dir ? rayCrossing(from, dir, w.a, w.b) : c.point;
+    if (!at) continue;
+    best = { point: tidy(at), kind: 'wall', wallId: w.id };
+    bestD = c.d;
+  }
+  return best;
+}
 
 const COLORS = {
   camera: '#e0552f',
@@ -115,7 +166,7 @@ export function levelSignature(d: PlanData, levelId: string): string {
  * for the old rule pass `free: e.shift`; snapping maps that here, so every
  * tool follows Chief without changes. Updated from each plan pointer event.
  */
-const hold = { shift: false, ctrl: false };
+const hold = { shift: false, ctrl: false, s: false };
 
 /** The angle-snap options in force for a caller's `free` flag under Chief's hold keys. */
 export function holdAngles(free: boolean | undefined, step?: number): { free: boolean; step: number | undefined } {
@@ -511,7 +562,11 @@ export class PlanEditor {
   /**
    * Snap priority: wall joints, registered snap points, then (relative to
    * `from`) 15° angles with whole-inch lengths (also onto walls), then
-   * points on walls, else the grid.
+   * points on walls, else the grid. With `preferAngle` (walls, Chief) the
+   * angle comes first and Object Snaps count only on its ray; `joinDistance`
+   * joins wall ends within the wall thickness whatever the Object Snaps.
+   * Hold keys: Ctrl = unrestricted (no snaps at all; walls still join), S
+   * suspends Object Snaps (ends, points, on-wall) and keeps angle and grid.
    */
   snap(p: Vec2, opts: SnapOptions = {}): SnapResult {
     const tol = this.snapPixels() / this.zoom;
@@ -519,7 +574,83 @@ export class PlanEditor {
     const ignore = opts.ignore ?? [];
     const ignored = (q: Vec2): boolean => ignore.some((i) => samePoint(i, q));
     const walls = this.app.store.wallsOn(levelId);
-    if (opts.joints !== false) {
+    const reach = opts.joinDistance ?? 0;
+    const join = (q: Vec2, from: Vec2 | null): SnapResult | null => joinWall(p, q, from, walls, reach, ignored);
+    if (hold.ctrl) return join(p, opts.from ?? null) ?? { point: { ...p }, kind: 'none' };
+    const joints = !hold.s && opts.joints !== false;
+    const points = !hold.s && opts.points !== false;
+    const onWalls = !hold.s && opts.walls !== false;
+    const snapPoints = (): Vec2[] => {
+      const out: Vec2[] = [];
+      for (const s of snapSources.all()) {
+        try {
+          for (const q of s.points(this.app, levelId)) out.push(q);
+        } catch (err) {
+          console.error(err);
+        }
+      }
+      return out;
+    };
+    const g = opts.grid ?? (Number(this.app.prefs.get('grid')) || 1);
+    const ha = holdAngles(opts.free, opts.angleStep);
+    let angled: { q: Vec2; dir: Vec2 } | null = null;
+    if (opts.from && !ha.free) {
+      const from = opts.from;
+      const delta = sub(p, from);
+      const L = Math.round(dist(p, from) / g) * g;
+      const step = ha.step && ha.step > 0 ? ha.step : Math.PI / 12;
+      const ang = Math.round(Math.atan2(delta.y, delta.x) / step) * step;
+      const dir = v(Math.cos(ang), Math.sin(ang));
+      const q = v(from.x + dir.x * L, from.y + dir.y * L);
+      q.x = Math.abs(q.x - Math.round(q.x)) < 1e-6 ? Math.round(q.x) : q.x;
+      q.y = Math.abs(q.y - Math.round(q.y)) < 1e-6 ? Math.round(q.y) : q.y;
+      angled = { q, dir };
+    }
+    if (opts.preferAngle && opts.from && angled) {
+      // Walls: Allowed Angles first [M Creating_Walls]. An end or snap point counts
+      // only on the angle ray; an end within the join distance of the pointer still wins.
+      const from = opts.from;
+      const { q, dir } = angled;
+      const onRay = (x: Vec2): boolean => dot(sub(x, from), dir) > 0 && Math.abs(cross(dir, sub(x, from))) <= RAY_TOL;
+      let best: SnapResult | null = null;
+      let bestD = Infinity;
+      for (const w of walls) {
+        for (const e of [w.a, w.b]) {
+          const d = dist(p, e);
+          if (d >= bestD || ignored(e)) continue;
+          if ((joints && d < tol && onRay(e)) || (reach > 0 && d <= Math.max(reach, w.thickness))) {
+            best = { point: { ...e }, kind: 'joint', wallId: w.id };
+            bestD = d;
+          }
+        }
+      }
+      if (best) return best;
+      if (points) {
+        for (const x of snapPoints()) {
+          const d = dist(p, x);
+          if (d < tol && d < bestD && !ignored(x) && onRay(x)) {
+            best = { point: { ...x }, kind: 'point' };
+            bestD = d;
+          }
+        }
+        if (best) return best;
+      }
+      // On a wall: where the ray crosses its centreline, near the pointer
+      // (Object Snaps) or with the pointer within the join distance of the wall.
+      for (const w of walls) {
+        if (ignored(w.a) || ignored(w.b)) continue;
+        const x = rayCrossing(from, dir, w.a, w.b);
+        if (!x) continue;
+        const d = dist(p, x);
+        if (d >= bestD) continue;
+        if ((onWalls && d < tol) || (reach > 0 && closestOnSegment(p, w.a, w.b).d <= Math.max(reach, w.thickness))) {
+          best = { point: tidy(x), kind: 'wall', wallId: w.id };
+          bestD = d;
+        }
+      }
+      return best ?? { point: q, kind: 'angle' };
+    }
+    if (joints) {
       let best: SnapResult | null = null;
       let bestD = tol;
       for (const w of walls) {
@@ -533,29 +664,20 @@ export class PlanEditor {
       }
       if (best) return best;
     }
-    if (opts.points !== false) {
+    if (points) {
       let best: Vec2 | null = null;
       let bestD = tol;
-      for (const s of snapSources.all()) {
-        let pts: Vec2[] = [];
-        try {
-          pts = s.points(this.app, levelId);
-        } catch (err) {
-          console.error(err);
-        }
-        for (const q of pts) {
-          const d = dist(p, q);
-          if (d < bestD && !ignored(q)) {
-            best = q;
-            bestD = d;
-          }
+      for (const q of snapPoints()) {
+        const d = dist(p, q);
+        if (d < bestD && !ignored(q)) {
+          best = q;
+          bestD = d;
         }
       }
       if (best) return { point: { ...best }, kind: 'point' };
     }
-    const g = opts.grid ?? (Number(this.app.prefs.get('grid')) || 1);
     const wallSnap = (q: Vec2): SnapResult | null => {
-      if (opts.walls === false) return null;
+      if (!onWalls) return null;
       let best: SnapResult | null = null;
       let bestD = tol;
       for (const w of walls) {
@@ -566,30 +688,18 @@ export class PlanEditor {
           const L = dist(w.a, w.b);
           const s = Math.max(0, Math.min(L, Math.round((c.t * L) / g) * g));
           const t = L > 0 ? s / L : 0;
-          const pt = { x: w.a.x + (w.b.x - w.a.x) * t, y: w.a.y + (w.b.y - w.a.y) * t };
-          const r = (n: number): number => (Math.abs(n - Math.round(n)) < 1e-6 ? Math.round(n) : Math.round(n * 1000) / 1000);
-          best = { point: { x: r(pt.x), y: r(pt.y) }, kind: 'wall', wallId: w.id };
+          best = { point: tidy({ x: w.a.x + (w.b.x - w.a.x) * t, y: w.a.y + (w.b.y - w.a.y) * t }), kind: 'wall', wallId: w.id };
           bestD = c.d;
         }
       }
       return best;
     };
-    const ha = holdAngles(opts.free, opts.angleStep);
-    if (opts.from && !ha.free) {
-      const from = opts.from;
-      const delta = sub(p, from);
-      const L = Math.round(dist(p, from) / g) * g;
-      const step = ha.step && ha.step > 0 ? ha.step : Math.PI / 12;
-      const ang = Math.round(Math.atan2(delta.y, delta.x) / step) * step;
-      const q = v(from.x + Math.cos(ang) * L, from.y + Math.sin(ang) * L);
-      q.x = Math.abs(q.x - Math.round(q.x)) < 1e-6 ? Math.round(q.x) : q.x;
-      q.y = Math.abs(q.y - Math.round(q.y)) < 1e-6 ? Math.round(q.y) : q.y;
-      return wallSnap(q) ?? { point: q, kind: 'angle' };
-    }
+    if (angled) return wallSnap(angled.q) ?? join(angled.q, opts.from ?? null) ?? { point: angled.q, kind: 'angle' };
     const onWall = wallSnap(p);
     if (onWall) return onWall;
     const r = (n: number): number => Math.round((Math.round(n / g) * g) * 1e6) / 1e6;
-    return { point: v(r(p.x), r(p.y)), kind: 'grid' };
+    const gp = v(r(p.x), r(p.y));
+    return join(gp, opts.from ?? null) ?? { point: gp, kind: 'grid' };
   }
 
   /** Mouse position in canvas CSS pixels. */
@@ -1387,9 +1497,10 @@ export class PlanEditor {
     let applied = v(0, 0);
     const grid = Number(this.app.prefs.get('grid')) || 1;
     return {
-      move: (p) => {
+      move: (p, e) => {
         const raw = sub(p, start);
-        const delta = v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
+        // Ctrl: unrestricted movement, off the grid (Chief).
+        const delta = e?.ctrl ? raw : v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
         const step = sub(delta, applied);
         if (step.x === 0 && step.y === 0) return;
         const d = this.app.store.data;

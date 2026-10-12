@@ -127,9 +127,10 @@ function copyDrag(app: App, start: Vec2): DragSession | null {
   let applied = v(0, 0);
   const levelId = app.levelId;
   return {
-    move: (p) => {
+    move: (p, e) => {
       const raw = sub(p, start);
-      const delta = v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
+      // Ctrl: unrestricted movement, off the grid (Chief).
+      const delta = e?.ctrl ? raw : v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
       const step = sub(delta, applied);
       if (!step.x && !step.y) return;
       const d = app.store.data;
