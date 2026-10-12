@@ -151,6 +151,7 @@ interface SideWindowsLike {
   toggle?(id: string): void;
   show?(id: string): void;
   isOpen?(id: string): boolean;
+  isVisible?(id: string): boolean;
 }
 
 interface ViewEntry {
@@ -226,7 +227,7 @@ function refState(app: App, ref: string): RefState | null {
     return {
       label: (p as { title?: string }).title ?? p.label,
       enabled: true,
-      checked: sw?.isOpen ? safe(ref, () => !!sw.isOpen!(id), false) : undefined,
+      checked: sw?.isVisible ? safe(ref, () => !!sw.isVisible!(id), false) : sw?.isOpen ? safe(ref, () => !!sw.isOpen!(id), false) : undefined,
       icon: menuIcon(id),
       run: () => (sw?.toggle ? sw.toggle(id) : app.ui.showPanel(id)),
     };

@@ -926,7 +926,7 @@ function cabinetTool(spec: { id: string; label: string; family: string; items: s
     order: spec.order,
     icon: spec.icon,
     cursor: 'copy',
-    hint: () => `Click to place a ${item()?.name ?? 'cabinet'}: it backs onto the nearest wall and butts against neighbouring cabinets. R rotates, the Properties panel picks the type and width. Esc ends.`,
+    hint: () => `Click to place a ${item()?.name ?? 'cabinet'}: it backs onto the nearest wall and butts against neighbouring cabinets. R rotates; double-click the Cabinet button for Cabinet Defaults. Esc ends.`,
     activate(app) {
       if (!catalog.get(st.itemId)) st.itemId = spec.items[0];
       st.preview = null;

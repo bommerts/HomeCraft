@@ -76,8 +76,15 @@ export class Shell implements Ui {
     });
   }
 
-  /** Open a side window (Chief's merged windows: 'library' opens the Library Browser...). */
+  /**
+   * Open a side window (Chief's merged windows: 'library' opens the Library
+   * Browser...). 'properties' is ignored: Object Properties is an optional
+   * side window the user opens from the View menu (Chief edits objects in
+   * Specification and Defaults dialogs), so tools and commands that ask for
+   * it no longer open it or pull it in front of the Library Browser.
+   */
   showPanel(id: string): void {
+    if (id === 'properties') return;
     this.sideWindows.showPanel(id);
   }
 

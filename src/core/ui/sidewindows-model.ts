@@ -171,8 +171,21 @@ export function show(l: SideLayout, w: WinInfo): SideLayout {
   return next;
 }
 
+/** Open and on screen: the front tab of its group, in a dock that is not collapsed. */
+export function isVisible(l: SideLayout, id: string): boolean {
+  const at = locate(l, id);
+  if (!at) return false;
+  const dock = l.docks[at.dock];
+  const g = dock.groups[at.group];
+  return !dock.collapsed && (g.active === id || g.ids.length === 1 || !g.ids.includes(g.active));
+}
+
+/**
+ * The View menu / toolbar toggle: a window hidden behind another tab of its
+ * group (or in a collapsed dock) comes to the front; only a visible one closes.
+ */
 export function toggle(l: SideLayout, w: WinInfo): SideLayout {
-  return isOpen(l, w.id) ? hide(l, w.id) : show(l, w);
+  return isVisible(l, w.id) ? hide(l, w.id) : show(l, w);
 }
 
 export type DropTarget =

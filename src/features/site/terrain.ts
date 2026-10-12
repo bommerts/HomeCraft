@@ -28,6 +28,7 @@ import { pointAt, polylineLength, readableAngle, rotatePoint, signedArea } from 
 import { FT, newTerrain, siteLevelId, type ElevationLine, type ElevationPoint, type Terrain, type TerrainModifier } from './model';
 import { meshRegion, ringSamples, ringWall } from './region-mesh';
 import { autoPerimeter, bboxOf, clipPolyline, contourLines, smoothPolyline, type ModifierKind, type TerrainField } from './terrain-math';
+import { openSpecDialog } from '../../core/ui/spec-dialog';
 
 export const TERRAIN_REF = { type: 'terrain', id: 'terrain' };
 
@@ -660,7 +661,8 @@ registerCommand({
     ensureSiteLevel(app);
     app.setTool('select');
     app.select(TERRAIN_REF);
-    app.ui.showPanel('properties');
+    // Chief: Terrain > Terrain Specification opens the Terrain Specification dialog.
+    openSpecDialog(app, [TERRAIN_REF]);
   },
 });
 

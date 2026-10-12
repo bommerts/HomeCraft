@@ -249,6 +249,15 @@ body.sw-resizing-v * {
   text-overflow: ellipsis;
 }
 
+.sw-tabs.compact .sw-tab:not(.active) {
+  flex: none;
+  padding: 0 5px;
+}
+
+.sw-tabs.compact .sw-tab:not(.active) .sw-tab-label {
+  display: none;
+}
+
 /* Auto-hidden dock: a strip of vertical tabs along the edge. */
 .sw-dock.collapsed {
   width: 24px;

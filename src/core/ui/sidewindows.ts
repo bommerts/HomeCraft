@@ -24,6 +24,7 @@ import {
   dockOf,
   hide,
   isOpen,
+  isVisible,
   locate,
   move,
   parseLayout,
@@ -134,7 +135,7 @@ export class SideWindowManager implements SideWindows {
       this.registered.add(p.id);
       registerCommand({
         ...sideWindowCommand(p),
-        checked: () => this.isOpen(p.id),
+        checked: () => this.isVisible(p.id),
         run: () => this.toggle(p.id),
       });
     }
@@ -148,6 +149,11 @@ export class SideWindowManager implements SideWindows {
 
   isOpen(id: string): boolean {
     return isOpen(this.layout, id);
+  }
+
+  /** Open and in front (what the View menu and toolbar buttons show as checked). */
+  isVisible(id: string): boolean {
+    return isVisible(this.layout, id);
   }
 
   show(id: string): void {
@@ -333,7 +339,8 @@ export class SideWindowManager implements SideWindows {
 
     box.append(title, bodyHost);
     if (ids.length > 1) {
-      const tabs = el('div', 'sw-tabs');
+      // Three or more tabs: the others shrink to their icons (full name in the tooltip), the front one keeps its name.
+      const tabs = el('div', 'sw-tabs' + (ids.length > 2 ? ' compact' : ''));
       tabs.setAttribute('role', 'tablist');
       for (const id of ids) {
         const p = sidePanels.get(id)!;

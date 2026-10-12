@@ -192,7 +192,7 @@ function sideWindowsOf(app: App): App['ui']['sideWindows'] | undefined {
 function commandState(app: App, id: string): { enabled: boolean; checked: boolean } {
   const side = SIDE_WINDOW_BUTTONS[id];
   const sw = side ? sideWindowsOf(app) : undefined;
-  if (side && sw) return { enabled: true, checked: sw.isOpen(side) };
+  if (side && sw) return { enabled: true, checked: sw.isVisible ? sw.isVisible(side) : sw.isOpen(side) };
   const c = commands.get(id);
   if (!c) return { enabled: true, checked: false };
   try {

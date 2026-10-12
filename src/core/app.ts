@@ -163,6 +163,8 @@ export interface SideWindows {
   hide(id: string): void;
   toggle(id: string): void;
   isOpen(id: string): boolean;
+  /** Open and the front tab of its group (toggles close only a visible window). */
+  isVisible?(id: string): boolean;
   /** Preferences > Reset Options > Restore Side Windows. */
   restore(): void;
 }

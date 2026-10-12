@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { defaultLayout, hide, isOpen, locate, move, parseLayout, reconcile, setWidth, show, toggle, visibleTabs, type WinInfo } from './sidewindows-model';
+import { defaultLayout, hide, isOpen, isVisible, locate, move, parseLayout, reconcile, setWidth, show, toggle, visibleTabs, type WinInfo } from './sidewindows-model';
 
 const WINS: WinInfo[] = [
   { id: 'library-browser', dock: 'right', defaultVisible: true, order: 1 },
@@ -27,6 +27,17 @@ describe('side window layout', () => {
     l = show(l, WINS[1]);
     expect(locate(l, 'project-browser')?.dock).toBe('left');
     expect(l.docks.left.groups.find((g) => g.ids.includes('project-browser'))?.active).toBe('project-browser');
+  });
+
+  it('toggling a window hidden behind another tab brings it to the front instead of closing it', () => {
+    let l = defaultLayout(WINS);
+    l = show(l, WINS[3]); // Object Properties takes the front of the right group
+    expect(isOpen(l, 'library-browser')).toBe(true);
+    expect(isVisible(l, 'library-browser')).toBe(false);
+    l = toggle(l, WINS[0]);
+    expect(isVisible(l, 'library-browser')).toBe(true);
+    l = toggle(l, WINS[0]);
+    expect(isOpen(l, 'library-browser')).toBe(false);
   });
 
   it('opens a never-opened window as a tab of its dock and toggles it', () => {
