@@ -829,6 +829,12 @@ export interface WorkspaceView {
    * keys and Edit commands never reach the (hidden) plan while it is shown.
    */
   keyDown?(app: App, e: KeyboardEvent): boolean;
+  /**
+   * A plan tool chosen while this view is active (menus, toolbars, Tool
+   * Search). Return true when the view runs its own version of the tool (the
+   * layout's dimension, text and CAD tools); the Floor Plan then stays hidden.
+   */
+  takeTool?(app: App, toolId: string): boolean;
   // --- Agent C: view tabs (core/ui/views.ts)
   /** The view type of its tab (icon and title). Default: 'layout' for id 'layout', 'materials-list' for 'materials-list', else 'workspace'. */
   kind?: ViewKind;

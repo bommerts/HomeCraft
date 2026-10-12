@@ -13,7 +13,7 @@ import { PlanEditor } from './core/editor2d';
 import { AppFiles } from './core/files';
 import { emptyPlan, PlanStore, samplePlan, setHookErrorReporter, type Level } from './core/model';
 import { LocalPrefs } from './core/prefs';
-import { commands, entityTypes, features, layers, tools, type EntityRef } from './core/registry';
+import { commands, entityTypes, features, layers, tools, workspaceViews, type EntityRef } from './core/registry';
 import { Shell } from './core/ui/shell';
 import { is3dKind, windowTitle } from './core/ui/views-model';
 
@@ -113,6 +113,9 @@ class AppImpl implements App {
     // 3D (the Material Painter) stay in a 3D tab.
     if (!this.views.planVisible() && id !== 'select') {
       const kind = this.views.active.kind;
+      // A workspace view (the layout) may run its own version of the tool.
+      const ws = this.views.active.workspace;
+      if (ws && workspaceViews.get(ws)?.takeTool?.(this, id)) return;
       const works3d = THREE_D_TOOLS.has(id) || !!tools.get(id)?.views?.includes('3d');
       if (!(works3d && is3dKind(kind))) this.views.activate('plan');
     }

@@ -1,19 +1,24 @@
 // Composes a layout sheet into vector elements (elements.ts) in paper inches:
-// the border and title block, plan viewports (the print display list scaled
-// to paper and clipped to the frame), 3D view images, schedule tables, text,
-// images, lines and rectangles. Both the SVG preview/print path and the PDF
-// writer draw from this. Pure: plan data comes in through ComposeContext.
+// the border and title block, the page template (page 0) items, plan
+// viewports (the print display list scaled to paper and clipped to the
+// frame), linked 3D and elevation views, schedule tables (wrapped into
+// columns), layout tables, text, pictures and the CAD objects drawn on the
+// page. Both the SVG preview/print path and the PDF writer draw from this.
+// Pure: plan data comes in through ComposeContext.
 
 import type { Prim, Stroke } from '../../core/drawing';
+import type { ScheduleSpec } from '../schedules/spec';
 import type { ScheduleTable } from '../schedules/table';
 import { BLACK, colorOr, parseColor, toGray, toInk, type Rgba } from './color';
-import { arcSegs, arcSweep, hatchSegments, normRect, rectSegs, rectsOverlap, type El, type PathEl, type Rect, type Seg, type StrokeStyle, type TextEl } from './elements';
+import { composeCallout, composeCircle, composeCloud, composeDim, composeLine, composeRect } from './compose-cad';
+import { pendingPlaceholder, plotLineElements, staleTag, type LinkedView } from './compose-views';
+import { arcSegs, arcSweep, hatchSegments, rectsOverlap, type El, type Rect, type Seg, type StrokeStyle, type TextEl } from './elements';
+import { CAPTION, lineEl, MM, PT as PT_, rectEl, stroke, textEl } from './els';
 import { CAP_HEIGHT, fitSize, textWidth, wrapText } from './fonts';
-import type { LayoutDefaults, PlanViewItem, ScheduleItem, Sheet, SheetItem, TextItem, TitleBlock, View3DItem } from './model';
+import { layerOfItem, type ElevationItem, type LayoutDefaults, type PlanViewItem, type Revision, type ScheduleItem, type Sheet, type SheetItem, type TableItem, type TextItem, type TitleBlock, type View3DItem } from './model';
 import { PX_IN, scaleById, sheetSize, zoomForScale, type Orientation } from './paper';
 
-export const PT = 1 / 72;
-const MM = 1 / 25.4;
+export const PT = PT_;
 const TAU = Math.PI * 2;
 
 export interface ImageInfo {
@@ -23,14 +28,35 @@ export interface ImageInfo {
   h: number;
 }
 
+/** A page as Layout Page Tables list it. */
+export interface PageInfo {
+  id: string;
+  number: string;
+  name: string;
+  description?: string;
+  inTable?: boolean;
+}
+
 /** What the composer needs from the running app (fakes in tests). */
 export interface ComposeContext {
   /** The print display list of a level (`zoom` = display px per plan inch). */
   planPrims(levelId: string, layerSetId: string | undefined, zoom: number): Prim[];
   /** Name of a level, or null if it no longer exists. */
   levelName(levelId: string): string | null;
-  schedule(id: string, sumSimilar: boolean): ScheduleTable | null;
+  schedule(id: string, sumSimilar: boolean, spec?: ScheduleSpec): ScheduleTable | null;
   image(id: string | undefined): ImageInfo | undefined;
+  /** A linked view's content (3D views, elevations); null when there is none yet. */
+  linked?(it: View3DItem | ElevationItem): LinkedView | null;
+  /** Every page, in order (Layout Page Tables). */
+  pages?: PageInfo[];
+  /** Layout revisions (Revision Tables). */
+  revisions?: Revision[];
+  /** Page template (page 0) items drawn under every page's own. */
+  master?: SheetItem[];
+  /** Layout layers that are turned off (Layout Page Display Options). */
+  hidden?: string[];
+  /** A measured length as dimension text (default: inches). */
+  formatLength?(inches: number): string;
   titleBlock: TitleBlock;
   defaults: LayoutDefaults;
   /** Today's date as shown in title blocks. */
@@ -130,36 +156,13 @@ export function expandMacros(text: string, vars: MacroVars): string {
 
 /** The sheet's scale for the title block: one plan scale, "AS NOTED" for several, "" for none. */
 export function sheetScaleText(sheet: Sheet): string {
-  const scales = new Set(sheet.items.filter((i): i is PlanViewItem => i.kind === 'plan').map((i) => scaleById(i.scale).label));
+  const scales = new Set(sheet.items.filter((i): i is PlanViewItem | ElevationItem => i.kind === 'plan' || i.kind === 'elevation').map((i) => scaleById(i.scale).label));
   if (scales.size === 1) return [...scales][0];
   return scales.size > 1 ? 'AS NOTED' : '';
 }
 
 // ---------------------------------------------------------------------------
 // Small element builders
-
-function stroke(color: Rgba, width: number, dash?: number[]): StrokeStyle {
-  return dash?.length ? { color, width, dash } : { color, width };
-}
-
-function rectEl(r: Rect, opts: { stroke?: StrokeStyle; fill?: Rgba }): PathEl {
-  return { t: 'path', segs: rectSegs(r), ...opts };
-}
-
-function lineEl(x1: number, y1: number, x2: number, y2: number, s: StrokeStyle): PathEl {
-  return {
-    t: 'path',
-    segs: [
-      { k: 'M', x: x1, y: y1 },
-      { k: 'L', x: x2, y: y2 },
-    ],
-    stroke: s,
-  };
-}
-
-function textEl(x: number, y: number, text: string, size: number, opts: Partial<Omit<TextEl, 't' | 'x' | 'y' | 'text' | 'size'>> = {}): TextEl {
-  return { t: 'text', x, y, text, size, color: opts.color ?? BLACK, align: opts.align ?? 'left', ...(opts.bold ? { bold: true } : {}), ...(opts.italic ? { italic: true } : {}), ...(opts.angle ? { angle: opts.angle } : {}) };
-}
 
 /**
  * Wrapped text in a box starting at baseline y: returns elements and the
@@ -198,7 +201,6 @@ function textBlock(
 // Title block
 
 const RULE = 0.25 * MM;
-const CAPTION = { r: 96, g: 94, b: 88, a: 1 };
 
 function caption(x: number, y: number, text: string, size: number): TextEl {
   return textEl(x, y, text.toUpperCase(), size, { color: CAPTION, bold: true });
@@ -520,99 +522,247 @@ function composePlanView(ctx: ComposeContext, it: PlanViewItem): ItemResult {
 function composeView3D(ctx: ComposeContext, it: View3DItem): ItemResult {
   const frame: Rect = { x: 0, y: 0, w: it.w, h: it.h };
   const out: El[] = [];
-  const img = ctx.image(it.imageId);
-  if (img && img.w > 0 && img.h > 0) {
+  const link = ctx.linked?.(it) ?? null;
+  const legacy = !link && it.imageId ? ctx.image(it.imageId) : undefined;
+  const img = link?.image ?? legacy;
+  if (link?.lines && link.view) {
+    // Plot Lines on white: the view's half height fills half the frame.
+    const v = link.view;
+    const k = it.h / 2 / Math.max(v.halfH, 1e-9);
+    out.push({ t: 'group', clip: frame, children: plotLineElements(link.lines, (x, y) => ({ x: it.w / 2 + (x - v.cx) * k, y: it.h / 2 - (y - v.cy) * k })) });
+  } else if (img && img.w > 0 && img.h > 0) {
     // Cover the frame, cropping the overflow.
     const k = Math.max(it.w / img.w, it.h / img.h);
     const w = img.w * k;
     const h = img.h * k;
     out.push({ t: 'group', clip: frame, children: [{ t: 'image', x: (it.w - w) / 2, y: (it.h - h) / 2, w, h, src: img.src }] });
   } else if (ctx.screen) {
-    out.push(rectEl(frame, { fill: { r: 236, g: 234, b: 228, a: 1 } }));
-    out.push(textEl(it.w / 2, it.h / 2, '3D view not rendered yet — click Refresh', Math.min(10 * PT, it.w / 30), { align: 'center', color: CAPTION }));
+    pendingPlaceholder(out, frame, link?.pending || ctx.linked ? 'Generating 3D view…' : '3D view not generated yet — use Update View');
   }
   if (it.border !== false) out.push(rectEl(frame, { stroke: stroke(BLACK, 0.35 * MM) }));
+  if (ctx.screen) staleTag(out, frame, link);
   const lh = it.showTitle ? viewLabel(out, 0, it.h, it.title, '') : 0;
   return { elements: out, frame, extent: { x: 0, y: 0, w: it.w, h: it.h + lh } };
 }
 
-/** Lay out a schedule table at the item's width. */
-export function composeSchedule(table: ScheduleTable | null, it: Pick<ScheduleItem, 'w' | 'fontSize' | 'showTitle'>): { elements: El[]; height: number; naturalWidth: number } {
+function composeElevation(ctx: ComposeContext, it: ElevationItem): ItemResult {
+  const sc = scaleById(it.scale);
+  const s = sc.ratio;
+  const frame: Rect = { x: 0, y: 0, w: it.w, h: it.h };
   const out: El[] = [];
-  const thin = stroke(BLACK, 0.18 * MM);
-  const heavy = stroke(BLACK, 0.5 * MM);
-  if (!table) {
-    out.push(rectEl({ x: 0, y: 0, w: it.w, h: 0.5 }, { stroke: thin }));
-    out.push(textEl(it.w / 2, 0.3, 'Schedule not available', 8 * PT, { align: 'center', color: CAPTION }));
-    return { elements: out, height: 0.5, naturalWidth: it.w };
+  const link = ctx.linked?.(it) ?? null;
+  if (link?.lines) {
+    const map = (x: number, y: number): { x: number; y: number } => ({ x: it.w / 2 + (x - it.cx) * s, y: it.h / 2 - (y - it.cy) * s });
+    out.push({ t: 'group', clip: frame, children: plotLineElements(link.lines, map) });
+  } else if (ctx.screen) {
+    pendingPlaceholder(out, frame, 'Generating elevation…');
   }
-  let size = Math.max(4, it.fontSize) * PT;
-  const pad = (s: number): number => s * 0.55;
-  const natural = (s: number): number[] =>
+  if (it.border) out.push(rectEl(frame, { stroke: stroke(BLACK, 0.35 * MM) }));
+  if (ctx.screen) staleTag(out, frame, link);
+  const lh = it.showTitle ? viewLabel(out, 0, it.h, it.title, `SCALE: ${sc.label}`) : 0;
+  return { elements: out, frame, extent: { x: 0, y: 0, w: Math.max(it.w, lh ? 1.5 : 0), h: it.h + lh } };
+}
+
+// ---------------------------------------------------------------------------
+// Schedules and layout tables
+
+/** Gap between wrapped tables of one schedule. */
+export const WRAP_GAP = 0.25;
+
+interface TableMetrics {
+  size: number;
+  widths: number[];
+  W: number;
+  rowH: number;
+  titleH: number;
+  headH: number;
+  pad: number;
+}
+
+/** Column widths and row heights of a table laid out at width w (type shrinks to fit, down to 4 pt). */
+function tableMetrics(table: ScheduleTable, w: number, fontSize: number, showTitle: boolean): TableMetrics & { naturalWidth: number } {
+  let size = Math.max(4, fontSize) * PT;
+  const pad = (z: number): number => z * 0.55;
+  const natural = (z: number): number[] =>
     table.columns.map((c, i) => {
-      let w = textWidth(c.label.toUpperCase(), s * 0.92, true);
-      for (const r of table.rows) w = Math.max(w, textWidth(r[i] ?? '', s));
-      if (table.totals) w = Math.max(w, textWidth(table.totals[i] ?? '', s, true));
-      return w + 2 * pad(s);
+      let cw = table.headings === false ? 0 : textWidth(c.label.toUpperCase(), z * 0.92, true);
+      for (const r of table.rows) cw = Math.max(cw, textWidth(r[i] ?? '', z));
+      if (table.totals) cw = Math.max(cw, textWidth(table.totals[i] ?? '', z, true));
+      return cw + 2 * pad(z);
     });
   let widths = natural(size);
   let total = widths.reduce((a, b) => a + b, 0);
   const naturalWidth = total;
-  if (total > it.w && total > 0) {
-    // Too wide: shrink the type to fit (down to 4 pt).
-    size = Math.max(4 * PT, (size * it.w) / total);
+  if (total > w && total > 0) {
+    size = Math.max(4 * PT, (size * w) / total);
     widths = natural(size);
     total = widths.reduce((a, b) => a + b, 0);
   }
-  const extra = Math.max(0, it.w - total);
-  widths = widths.map((w) => w + (total > 0 ? (extra * w) / total : 0));
+  const extra = Math.max(0, w - total);
+  widths = widths.map((cw) => cw + (total > 0 ? (extra * cw) / total : 0));
   const W = widths.reduce((a, b) => a + b, 0);
   const rowH = size * 1.85;
+  return { size, widths, W, rowH, titleH: showTitle ? size * 1.3 * 1.85 : 0, headH: table.headings === false ? 0 : rowH, pad: pad(size), naturalWidth };
+}
+
+/** One table block: optional title, heading row, the given rows, optional totals. */
+function tableBlock(table: ScheduleTable, m: TableMetrics, rows: string[][], opts: { title: string | null; titleSpace: boolean; totals: boolean; emptyText?: string }): { elements: El[]; height: number } {
+  const out: El[] = [];
+  const thin = stroke(BLACK, 0.18 * MM);
+  const heavy = stroke(BLACK, 0.5 * MM);
+  const { size, widths, W, rowH } = m;
   let y = 0;
-  if (it.showTitle) {
+  if (opts.title !== null) {
     const ts = size * 1.3;
-    out.push(textEl(W / 2, y + ts * 1.25, table.title.toUpperCase(), fitSize(table.title.toUpperCase(), W, ts, true), { bold: true, align: 'center' }));
-    y += ts * 1.85;
+    const t = opts.title.toUpperCase();
+    out.push(textEl(W / 2, y + ts * 1.25, t, fitSize(t, W, ts, true), { bold: true, align: 'center' }));
   }
+  if (opts.title !== null || opts.titleSpace) y += m.titleH;
   const top = y;
   const xs: number[] = [0];
   for (const w of widths) xs.push(xs[xs.length - 1] + w);
-  const cellText = (i: number, text: string, yy: number, bold: boolean, s: number): void => {
-    if (!text) return;
+  const ax = (i: number, s: number): number => {
     const col = table.columns[i];
-    const x = col.align === 'right' ? xs[i + 1] - pad(s) : col.align === 'center' ? (xs[i] + xs[i + 1]) / 2 : xs[i] + pad(s);
-    out.push(textEl(x, yy + rowH / 2 + (CAP_HEIGHT * s) / 2, text, s, { bold, align: col.align }));
+    return col.align === 'right' ? xs[i + 1] - s * 0.55 : col.align === 'center' ? (xs[i] + xs[i + 1]) / 2 : xs[i] + s * 0.55;
   };
-  // Header
-  out.push(rectEl({ x: 0, y, w: W, h: rowH }, { fill: { r: 232, g: 230, b: 224, a: 1 } }));
-  table.columns.forEach((c, i) => {
-    const hs = size * 0.92;
-    const label = c.label.toUpperCase();
-    const col = table.columns[i];
-    const x = col.align === 'right' ? xs[i + 1] - pad(size) : col.align === 'center' ? (xs[i] + xs[i + 1]) / 2 : xs[i] + pad(size);
-    out.push(textEl(x, y + rowH / 2 + (CAP_HEIGHT * hs) / 2, label, fitSize(label, widths[i] - pad(size), hs, true), { bold: true, align: col.align }));
-  });
-  y += rowH;
-  out.push(lineEl(0, y, W, y, stroke(BLACK, 0.35 * MM)));
-  if (!table.rows.length) {
-    out.push(textEl(W / 2, y + rowH / 2 + (CAP_HEIGHT * size) / 2, 'No items', size, { align: 'center', color: CAPTION, italic: true }));
+  if (table.headings !== false) {
+    out.push(rectEl({ x: 0, y, w: W, h: rowH }, { fill: { r: 232, g: 230, b: 224, a: 1 } }));
+    table.columns.forEach((c, i) => {
+      const hs = size * 0.92;
+      const label = c.label.toUpperCase();
+      out.push(textEl(ax(i, size), y + rowH / 2 + (CAP_HEIGHT * hs) / 2, label, fitSize(label, widths[i] - m.pad, hs, true), { bold: true, align: c.align }));
+    });
     y += rowH;
-  }
-  table.rows.forEach((r, ri) => {
-    if (ri % 2 === 1) out.push(rectEl({ x: 0, y, w: W, h: rowH }, { fill: { r: 247, g: 246, b: 242, a: 1 } }));
-    r.forEach((cell, i) => cellText(i, cell, y, false, size));
-    y += rowH;
-    if (ri < table.rows.length - 1) out.push(lineEl(0, y, W, y, thin));
-  });
-  if (table.totals) {
     out.push(lineEl(0, y, W, y, stroke(BLACK, 0.35 * MM)));
-    table.totals.forEach((cell, i) => cellText(i, cell, y, true, size));
+  }
+  if (!rows.length && opts.emptyText) {
+    out.push(textEl(W / 2, y + rowH / 2 + (CAP_HEIGHT * size) / 2, opts.emptyText, size, { align: 'center', color: CAPTION, italic: true }));
     y += rowH;
   }
-  // Grid: verticals and the outer frame.
+  rows.forEach((r, ri) => {
+    if (ri % 2 === 1) out.push(rectEl({ x: 0, y, w: W, h: rowH }, { fill: { r: 247, g: 246, b: 242, a: 1 } }));
+    r.forEach((cell, i) => {
+      if (cell) out.push(textEl(ax(i, size), y + rowH / 2 + (CAP_HEIGHT * size) / 2, cell, size, { align: table.columns[i].align }));
+    });
+    y += rowH;
+    if (ri < rows.length - 1) out.push(lineEl(0, y, W, y, thin));
+  });
+  if (opts.totals && table.totals) {
+    out.push(lineEl(0, y, W, y, stroke(BLACK, 0.35 * MM)));
+    table.totals.forEach((cell, i) => {
+      if (cell) out.push(textEl(ax(i, size), y + rowH / 2 + (CAP_HEIGHT * size) / 2, cell, size, { bold: true, align: table.columns[i].align }));
+    });
+    y += rowH;
+  }
   for (let i = 1; i < xs.length - 1; i++) out.push(lineEl(xs[i], top, xs[i], y, thin));
-  out.push(rectEl({ x: 0, y: top, w: W, h: y - top }, { stroke: heavy }));
-  return { elements: out, height: y, naturalWidth };
+  if (y > top) out.push(rectEl({ x: 0, y: top, w: W, h: y - top }, { stroke: heavy }));
+  return { elements: out, height: y };
+}
+
+export interface ScheduleLayout {
+  elements: El[];
+  /** Overall size of all wrapped tables. */
+  width: number;
+  height: number;
+  /** Width of one table at its natural size (no shrinking). */
+  naturalWidth: number;
+  /** Number of wrapped tables. */
+  tables: number;
+}
+
+/**
+ * Lay out a schedule item: rows [rowFrom, rowTo), wrapped into tables at
+ * most `wrap` tall placed left to right [M p.722], each table `w` wide and
+ * repeating the heading row. The title shows on the first table only, with
+ * room kept above the others so their headings line up; the totals row ends
+ * the last table.
+ */
+export function composeSchedule(
+  table: ScheduleTable | null,
+  it: Pick<ScheduleItem, 'w' | 'fontSize' | 'showTitle'> & Partial<Pick<ScheduleItem, 'wrap' | 'rowFrom' | 'rowTo'>>,
+): ScheduleLayout {
+  if (!table) {
+    const out: El[] = [rectEl({ x: 0, y: 0, w: it.w, h: 0.5 }, { stroke: stroke(BLACK, 0.18 * MM) })];
+    out.push(textEl(it.w / 2, 0.3, 'Schedule not available', 8 * PT, { align: 'center', color: CAPTION }));
+    return { elements: out, width: it.w, height: 0.5, naturalWidth: it.w, tables: 1 };
+  }
+  const m = tableMetrics(table, it.w, it.fontSize, it.showTitle);
+  const from = Math.max(0, Math.min(table.rows.length, it.rowFrom ?? 0));
+  const to = Math.max(from, Math.min(table.rows.length, it.rowTo ?? table.rows.length));
+  const rows = table.rows.slice(from, to);
+  const last = to >= table.rows.length;
+  const title = it.showTitle ? (from > 0 ? `${table.title} (continued)` : table.title) : null;
+  const chunks = wrapRows(rows.length, m, it.wrap, last && !!table.totals);
+  const out: El[] = [];
+  let x = 0;
+  let height = 0;
+  chunks.forEach(([a, b], i) => {
+    const blk = tableBlock(table, m, rows.slice(a, b), {
+      title: i === 0 ? title : null,
+      titleSpace: i > 0 && !!title,
+      totals: last && i === chunks.length - 1,
+      emptyText: rows.length ? undefined : 'No items',
+    });
+    out.push(i === 0 ? { t: 'group', children: blk.elements } : { t: 'group', dx: x, children: blk.elements });
+    height = Math.max(height, blk.height);
+    x += m.W + WRAP_GAP;
+  });
+  return { elements: out, width: x - WRAP_GAP, height, naturalWidth: m.naturalWidth, tables: chunks.length };
+}
+
+/** Row and heading heights of a schedule laid out at width w (for flowing tables onto pages). */
+export function scheduleMetrics(table: ScheduleTable, w: number, fontSize: number, showTitle = true): { rowH: number; titleH: number; headH: number; tableW: number; naturalWidth: number } {
+  const m = tableMetrics(table, w, fontSize, showTitle);
+  return { rowH: m.rowH, titleH: m.titleH, headH: m.headH, tableW: m.W, naturalWidth: m.naturalWidth };
+}
+
+/** Split n rows into tables no taller than `wrap` (all in one table without it). */
+export function wrapRows(n: number, m: Pick<TableMetrics, 'rowH' | 'titleH' | 'headH'>, wrap: number | undefined, totals: boolean): [number, number][] {
+  if (!wrap || !(wrap > 0) || n === 0) return [[0, n]];
+  const per = Math.max(1, Math.floor((wrap - m.titleH - m.headH + 1e-9) / m.rowH));
+  const out: [number, number][] = [];
+  for (let a = 0; a < n; a += per) out.push([a, Math.min(n, a + per)]);
+  // The totals row must fit under the last table too.
+  if (totals) {
+    const lastRows = out[out.length - 1][1] - out[out.length - 1][0];
+    if (lastRows + 1 > per) {
+      const [a, b] = out[out.length - 1];
+      if (b - a > 1) {
+        out[out.length - 1] = [a, b - 1];
+        out.push([b - 1, b]);
+      }
+    }
+  }
+  return out;
+}
+
+/** The display table of a Layout Page Table or Revision Table. */
+export function layoutTable(ctx: Pick<ComposeContext, 'pages' | 'revisions'>, it: TableItem, sheetId: string | null): ScheduleTable {
+  if (it.table === 'revisions') {
+    const revs = (ctx.revisions ?? []).filter((r) => !r.sheetId || r.sheetId === sheetId);
+    return {
+      title: 'Revisions',
+      columns: [
+        { key: 'number', label: 'Rev.', align: 'center' },
+        { key: 'date', label: 'Date', align: 'left' },
+        { key: 'description', label: 'Description', align: 'left' },
+        { key: 'by', label: 'By', align: 'center' },
+      ],
+      rows: revs.map((r) => [r.number, r.date, r.description, r.by]),
+      totals: null,
+    };
+  }
+  const pages = (ctx.pages ?? []).filter((p) => p.inTable !== false);
+  return {
+    title: 'Sheet Index',
+    columns: [
+      { key: 'number', label: 'Sheet', align: 'center' },
+      { key: 'name', label: 'Title', align: 'left' },
+      { key: 'description', label: 'Description', align: 'left' },
+    ],
+    rows: pages.map((p) => [p.number, p.name, p.description ?? '']),
+    totals: null,
+  };
 }
 
 function composeText(it: TextItem, vars: MacroVars): ItemResult {
@@ -634,15 +784,43 @@ function composeText(it: TextItem, vars: MacroVars): ItemResult {
   return { elements: out, frame, extent: frame };
 }
 
-export function composeItem(ctx: ComposeContext, it: SheetItem, vars: MacroVars): ItemResult {
+/** Defaults for dimension text when the context gives no formatter: inches to 1/16. */
+export function inchText(v: number): string {
+  const sixteenths = Math.round(Math.abs(v) * 16);
+  const whole = Math.floor(sixteenths / 16);
+  let frac = sixteenths - whole * 16;
+  let den = 16;
+  while (frac && frac % 2 === 0) {
+    frac /= 2;
+    den /= 2;
+  }
+  const f = frac ? `${frac}/${den}` : '';
+  return `${v < 0 ? '-' : ''}${whole || !f ? whole : ''}${whole && f ? ' ' : ''}${f}"`;
+}
+
+/** Composition extras the sheet passes to items. */
+interface ItemEnv {
+  sheetId: string | null;
+  /** Paper inches per measured inch for a dimension (resolved from the view under it). */
+  dimRatio?: number;
+}
+
+export function composeItem(ctx: ComposeContext, it: SheetItem, vars: MacroVars, env: ItemEnv = { sheetId: null }): ItemResult {
   switch (it.kind) {
     case 'plan':
       return composePlanView(ctx, it);
     case 'view3d':
       return composeView3D(ctx, it);
+    case 'elevation':
+      return composeElevation(ctx, it);
     case 'schedule': {
-      const r = composeSchedule(ctx.schedule(it.scheduleId, it.sumSimilar), it);
-      const frame = { x: 0, y: 0, w: it.w, h: r.height };
+      const r = composeSchedule(ctx.schedule(it.scheduleId, it.sumSimilar, it.spec), it);
+      const frame = { x: 0, y: 0, w: r.width, h: r.height };
+      return { elements: r.elements, frame, extent: frame };
+    }
+    case 'table': {
+      const r = composeSchedule(layoutTable(ctx, it, env.sheetId), { w: it.w, fontSize: it.fontSize, showTitle: it.showTitle });
+      const frame = { x: 0, y: 0, w: r.width, h: r.height };
       return { elements: r.elements, frame, extent: frame };
     }
     case 'text':
@@ -656,43 +834,76 @@ export function composeItem(ctx: ComposeContext, it: SheetItem, vars: MacroVars)
         out.push({ t: 'image', x: (it.w - img.w * k) / 2, y: (it.h - img.h * k) / 2, w: img.w * k, h: img.h * k, src: img.src });
       } else if (ctx.screen) {
         out.push(rectEl(frame, { fill: { r: 236, g: 234, b: 228, a: 1 } }));
-        out.push(textEl(it.w / 2, it.h / 2, 'No image', 9 * PT, { align: 'center', color: CAPTION }));
+        out.push(textEl(it.w / 2, it.h / 2, 'No picture', 9 * PT, { align: 'center', color: CAPTION }));
       }
       if (it.border) out.push(rectEl(frame, { stroke: stroke(BLACK, 0.35 * MM) }));
       return { elements: out, frame, extent: frame };
     }
-    case 'line': {
-      const c = colorOr(it.color, BLACK);
-      const wd = Math.max(0.05, it.weight) * MM;
-      const out: El[] = [lineEl(0, 0, it.w, it.h, { color: c, width: wd, cap: 'round', ...(it.dash ? { dash: [Math.max(0.08, wd * 8), Math.max(0.05, wd * 5)] } : {}) })];
-      const r = normRect({ x: 0, y: 0, w: it.w, h: it.h });
-      return { elements: out, frame: r, extent: r };
+    case 'line':
+      return composeLine(it);
+    case 'rect':
+      return composeRect(it);
+    case 'circle':
+      return composeCircle(it);
+    case 'cloud':
+      return composeCloud(it);
+    case 'dim': {
+      const ratio = env.dimRatio ?? 1;
+      const fmt = ratio === 1 && (it.measure === 'page' || !it.measure || it.measure === 'auto') ? inchText : ctx.formatLength ?? inchText;
+      return composeDim(it, ratio, fmt);
     }
-    case 'rect': {
-      const frame: Rect = { x: 0, y: 0, w: it.w, h: it.h };
-      const fill = it.fill ? parseColor(it.fill) ?? undefined : undefined;
-      const st = it.weight > 0 ? stroke(colorOr(it.color, BLACK), it.weight * MM) : undefined;
-      return { elements: [rectEl(frame, { ...(st ? { stroke: st } : {}), ...(fill ? { fill } : {}) })], frame, extent: frame };
-    }
+    case 'callout':
+      return composeCallout(it);
   }
 }
 
-/** Compose a whole sheet. `page` is 1-based. */
-export function composeSheet(ctx: ComposeContext, sheet: Sheet, page: number, pages: number): ComposedSheet {
+/** The drawing scale a dimension measures at: its own, or that of the view under its middle (else 1:1 paper). */
+export function dimRatio(it: Extract<SheetItem, { kind: 'dim' }>, items: SheetItem[]): number {
+  if (it.measure && it.measure !== 'auto' && it.measure !== 'page') return scaleById(it.measure).ratio;
+  if (it.measure === 'page') return 1;
+  const mx = it.x + it.w / 2;
+  const my = it.y + it.h / 2;
+  // The view under the dimension's middle, else the nearest view within an inch of it (a dimension drawn just outside a view's frame).
+  let best: { d: number; ratio: number } | null = null;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const v = items[i];
+    if (v.kind !== 'plan' && v.kind !== 'elevation') continue;
+    const dx = Math.max(v.x - mx, 0, mx - (v.x + v.w));
+    const dy = Math.max(v.y - my, 0, my - (v.y + v.h));
+    const d = Math.hypot(dx, dy);
+    if (d === 0) return scaleById(v.scale).ratio;
+    if (d <= 1 && (!best || d < best.d)) best = { d, ratio: scaleById(v.scale).ratio };
+  }
+  return best?.ratio ?? 1;
+}
+
+/** Group id prefix of page template (page 0) items drawn on a page. */
+export const MASTER_PREFIX = 'm:';
+
+/**
+ * Compose a whole sheet. `page` is 1-based. `opts.master` = the sheet is
+ * the page template itself (its items are the page's own; nothing is
+ * drawn under them).
+ */
+export function composeSheet(ctx: ComposeContext, sheet: Sheet, page: number, pages: number, opts: { master?: boolean } = {}): ComposedSheet {
   const f = sheetFrame(sheet.paper, sheet.orientation, ctx.defaults);
   const vars = macroVars(ctx, sheet, page, pages);
   const groups: ComposedGroup[] = [{ id: '__frame', dx: 0, dy: 0, elements: titleBlockElements(f, sheet, vars, ctx.titleBlock, ctx.defaults.border !== false), bounds: f.border, extent: f.border }];
-  for (const it of sheet.items) {
+  const hidden = new Set(ctx.hidden ?? []);
+  const add = (it: SheetItem, prefix: string, all: SheetItem[]): void => {
+    if (hidden.has(layerOfItem(it.kind))) return;
     let r: ItemResult;
     try {
-      r = composeItem(ctx, it, vars);
+      r = composeItem(ctx, it, vars, { sheetId: opts.master ? null : sheet.id, ...(it.kind === 'dim' ? { dimRatio: dimRatio(it, all) } : {}) });
     } catch (err) {
       console.error(`Layout item ${it.kind} failed`, err);
       r = { elements: [], frame: { x: 0, y: 0, w: Math.abs(it.w), h: Math.abs(it.h) }, extent: { x: 0, y: 0, w: Math.abs(it.w), h: Math.abs(it.h) } };
     }
     const abs = (q: Rect): Rect => ({ x: q.x + it.x, y: q.y + it.y, w: q.w, h: q.h });
-    groups.push({ id: it.id, item: it, dx: it.x, dy: it.y, elements: r.elements, bounds: abs(r.frame), extent: abs(r.extent) });
-  }
+    groups.push({ id: prefix + it.id, item: prefix ? undefined : it, dx: it.x, dy: it.y, elements: r.elements, bounds: abs(r.frame), extent: abs(r.extent) });
+  };
+  if (!opts.master && !sheet.noMaster) for (const it of ctx.master ?? []) add(it, MASTER_PREFIX, ctx.master ?? []);
+  for (const it of sheet.items) add(it, '', sheet.items);
   return { ...f, groups };
 }
 
@@ -701,3 +912,44 @@ export function sheetElements(c: ComposedSheet): El[] {
   return c.groups.map((g) => ({ t: 'group', dx: g.dx, dy: g.dy, children: g.elements }) as El);
 }
 
+// ---------------------------------------------------------------------------
+// Print styles
+
+export type ColorMode = 'color' | 'gray' | 'bw';
+
+/**
+ * Restyle composed elements for output: Print in Color off gives grayscale
+ * (fills grey, lines and text black) or black & white (everything black or
+ * white); without line weights every line prints as a fine line.
+ */
+export function printStyle(els: El[], opts: { color?: ColorMode; lineWeights?: boolean }): El[] {
+  const mode = opts.color ?? 'color';
+  const weights = opts.lineWeights !== false;
+  if (mode === 'color' && weights) return els;
+  const ink = (c: Rgba): Rgba => (mode === 'color' ? c : toInk(c));
+  const paint = (c: Rgba): Rgba => (mode === 'color' ? c : mode === 'gray' ? toGray(c) : lightnessBW(c));
+  const fine = 0.13 * MM;
+  const walk = (list: El[]): El[] =>
+    list.map((el) => {
+      switch (el.t) {
+        case 'group':
+          return { ...el, children: walk(el.children) };
+        case 'text':
+          return { ...el, color: ink(el.color) };
+        case 'path':
+          return {
+            ...el,
+            ...(el.fill ? { fill: paint(el.fill) } : {}),
+            ...(el.stroke ? { stroke: { ...el.stroke, color: ink(el.stroke.color), width: weights ? el.stroke.width : Math.min(el.stroke.width, fine) } } : {}),
+          };
+        default:
+          return el;
+      }
+    });
+  return walk(els);
+}
+
+function lightnessBW(c: Rgba): Rgba {
+  const l = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+  return l > 127 ? { r: 255, g: 255, b: 255, a: c.a } : { r: 0, g: 0, b: 0, a: c.a };
+}

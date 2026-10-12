@@ -130,9 +130,32 @@ function emit(): void {
   for (const fn of listeners) fn();
 }
 
+/** Id of page 0, the page template whose items appear on every page [M p.1418]. */
+export const MASTER_ID = '__master';
+
+/** Page 0 as a sheet: its items are the layout's page template items (the same array). */
+export function masterSheet(layout: LayoutData): Sheet {
+  layout.master ??= [];
+  return { id: MASTER_ID, number: '0', name: 'Page Template', paper: layout.defaults.paper, orientation: layout.defaults.orientation, items: layout.master };
+}
+
+/** A page by id, including page 0. */
+export function sheetById(layout: LayoutData, id: string | null | undefined): Sheet | null {
+  if (!id) return null;
+  if (id === MASTER_ID) return masterSheet(layout);
+  return layout.sheets.find((s) => s.id === id) ?? null;
+}
+
 export function currentSheet(app: App): Sheet | null {
-  const sheets = getLayout(app).sheets;
+  const layout = getLayout(app);
+  if (currentSheetId === MASTER_ID) return masterSheet(layout);
+  const sheets = layout.sheets;
   return sheets.find((s) => s.id === currentSheetId) ?? sheets[0] ?? null;
+}
+
+/** Is page 0 (the page template) the page being edited? */
+export function editingMaster(): boolean {
+  return currentSheetId === MASTER_ID;
 }
 
 export function sheetIndex(app: App, id: string | undefined): number {
@@ -157,11 +180,36 @@ export function selectItem(id: string | null): void {
   emit();
 }
 
-/** Find an item (and its sheet) by id inside an edit. */
+/** Find an item (and its sheet, page 0 included) by id inside an edit. */
 export function findItem(layout: LayoutData, id: string): { sheet: Sheet; item: SheetItem; index: number } | null {
   for (const sheet of layout.sheets) {
     const index = sheet.items.findIndex((i) => i.id === id);
     if (index >= 0) return { sheet, item: sheet.items[index], index };
   }
+  if (layout.master?.length) {
+    const index = layout.master.findIndex((i) => i.id === id);
+    if (index >= 0) return { sheet: masterSheet(layout), item: layout.master[index], index };
+  }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Placing a view sent to layout: the layout view attaches it to the pointer
+// (click to place). Without an open layout view it goes straight onto the page.
+
+type Placer = (item: SheetItem, sheetId: string) => boolean;
+let placer: Placer | null = null;
+
+export function setPlacer(fn: Placer | null): void {
+  placer = fn;
+}
+
+export function requestPlacement(app: App, item: SheetItem, sheetId: string): void {
+  // The layout view mounts when its tab opens; give it a moment.
+  setTimeout(() => {
+    if (placer?.(item, sheetId)) return;
+    editLayout(app, (l) => sheetById(l, sheetId)?.items.push(item));
+    setCurrentSheet(sheetId);
+    selectItem(item.id);
+  }, 30);
 }

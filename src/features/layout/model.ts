@@ -6,9 +6,10 @@
 // Pure: no DOM.
 
 import type { Vec3Like } from '../../core/shared';
+import type { ScheduleSpec } from '../schedules/spec';
 import { DEFAULT_PAPER, DEFAULT_SCALE, isPaperId, isScaleId, type Orientation, type PaperId } from './paper';
 
-export type { Orientation, PaperId };
+export type { Orientation, PaperId, ScheduleSpec };
 
 /** Where the title strip sits inside the border. 'auto' = right on large sheets, bottom on small ones. */
 export type StripPos = 'auto' | 'right' | 'bottom' | 'none';
@@ -109,33 +110,6 @@ export interface ElevationItem extends ItemBase {
   title: string;
   showTitle: boolean;
   border?: boolean;
-}
-
-/** Schedule Specification options a schedule item can override [M p.719-722]. */
-export interface ScheduleSpec {
-  /** Main title (absent = the schedule's own). */
-  title?: string;
-  /** Columns to Include, left to right (absent = the schedule's default columns). */
-  columns?: string[];
-  /** Renamed column headings by key. */
-  labels?: Record<string, string>;
-  /** Columns that Calculate Total (absent = the schedule's defaults). */
-  totals?: string[];
-  /** Display Column Headings (default true). */
-  headings?: boolean;
-  /** Automatically Sort by this column. */
-  sortBy?: string;
-  sortDesc?: boolean;
-  /** Include Objects from Floor: level names (absent = all floors). */
-  floors?: string[];
-  /** Include Objects from Room: room names (absent = all rooms). */
-  rooms?: string[];
-  /** Schedule Number format: prefix, first number, leading zero (absent = the schedule's own marks). */
-  prefix?: string;
-  start?: number;
-  leadingZero?: boolean;
-  /** Minimum Rows (blank rows are added). */
-  minRows?: number;
 }
 
 export interface ScheduleItem extends ItemBase {
@@ -264,6 +238,10 @@ export interface Sheet {
   items: SheetItem[];
   /** Leave page 0 (the master page) off this page. */
   noMaster?: boolean;
+  /** Layout Page Information: description and comments shown in the Layout Page Table. */
+  description?: string;
+  /** Include in Layout Page Tables (default true). */
+  inTable?: boolean;
 }
 
 /** A row of the Layout Revision Table. */
@@ -384,6 +362,26 @@ export function nextSheetNumber(sheets: Sheet[]): string {
     if (m) max = Math.max(max, Number(m[2]));
   }
   return `A-${max + 1}`;
+}
+
+/** Parse a page range like "1-3, 5" (1-based page positions) into indices; null if it cannot be read. */
+export function parsePageRange(text: string, count: number): number[] | null {
+  const out: number[] = [];
+  const parts = text.split(/[,;]+/).map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  for (const p of parts) {
+    const m = /^(\d+)\s*(?:-|–|to)\s*(\d+)$/i.exec(p);
+    if (m) {
+      let a = Number(m[1]);
+      let b = Number(m[2]);
+      if (a > b) [a, b] = [b, a];
+      for (let i = a; i <= b; i++) if (i >= 1 && i <= count && !out.includes(i - 1)) out.push(i - 1);
+    } else if (/^\d+$/.test(p)) {
+      const i = Number(p);
+      if (i >= 1 && i <= count && !out.includes(i - 1)) out.push(i - 1);
+    } else return null;
+  }
+  return out.length ? out : null;
 }
 
 /**
@@ -534,10 +532,14 @@ export function migrateLayout(d: { layout?: unknown; layoutImages?: unknown; lev
       let id = str(s.id) || layoutId('sh');
       if (ids.has(id)) id = layoutId('sh');
       ids.add(id);
+      const number = str(s.number) || `A-${i + 1}`;
+      // Numbers typed by hand in older files (not "A-3" style) are kept as typed.
+      const custom = s.customNumber === true || (s.customNumber === undefined && !/^\s*[A-Za-z]+\s*-\s*\d+\s*$/.test(number));
       return {
         ...s,
         id,
-        number: str(s.number) || `A-${i + 1}`,
+        number,
+        ...(custom ? { customNumber: true } : { customNumber: undefined }),
         name: str(s.name) || 'Sheet',
         paper: isPaperId(s.paper) ? s.paper : defaults.paper,
         orientation: s.orientation === 'portrait' ? 'portrait' : s.orientation === 'landscape' ? 'landscape' : defaults.orientation,
@@ -548,6 +550,7 @@ export function migrateLayout(d: { layout?: unknown; layoutImages?: unknown; lev
     .filter((r): r is Record<string, unknown> => !!r && typeof r === 'object')
     .map((r) => ({ id: str(r.id) || layoutId('rv'), number: str(r.number), date: str(r.date), description: str(r.description), by: str(r.by), ...(r.sheetId ? { sheetId: str(r.sheetId) } : {}) }));
   const hidden = Array.isArray(raw.hidden) ? raw.hidden.filter((h): h is string => typeof h === 'string') : [];
+  autoNumberSheets(sheets);
   d.layout = { ...raw, sheets, master: items(raw.master), titleBlock, defaults, revisions, ...(hidden.length ? { hidden } : { hidden: undefined }) } as LayoutData;
   // Pictures: keep only those still used. 3D view renders leave the plan.
   const imgs = (d.layoutImages && typeof d.layoutImages === 'object' ? d.layoutImages : {}) as Record<string, unknown>;
@@ -589,4 +592,6 @@ export function normalizeLayout(d: { layout?: LayoutData }): void {
     fix(s.items);
   }
   fix(layout.master);
+  // Pages are numbered by position unless their number was typed.
+  autoNumberSheets(layout.sheets);
 }

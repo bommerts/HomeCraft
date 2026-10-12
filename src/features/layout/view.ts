@@ -1,32 +1,41 @@
-// The Layout workspace: the sheet list with the selected item's (or the
-// sheet's) properties below it on the left, and the sheet canvas on the
-// right (vector SVG preview with zoom and pan; select, move and resize items
-// with handles, snapping to the margins, title strip and other items; text,
-// line and box drawing tools).
+// The Layout workspace: the page list (page 0, the page template, then the
+// numbered pages, with thumbnails) with the selected item's (or the page's)
+// properties below it on the left, and the page canvas on the right (vector
+// SVG preview with zoom and pan; select, move and resize items with handles,
+// snapping to the margins, title strip and other items). The layout's own
+// tools draw text, callouts, manual dimensions, lines, arrows, boxes,
+// circles, revision clouds and layout tables on the page; views sent to
+// layout are attached to the pointer and clicked into place.
 
 import type { App } from '../../core/app';
-import { registerCommand, schedules, type Field, type PropSection } from '../../core/registry';
+import { schedules, type Field, type PropSection } from '../../core/registry';
 import { renderSections } from '../../core/ui/fields';
 import * as A from './actions';
 import { currentPose, toJpegDataUrl } from './capture';
-import { composeSheet, type ComposedGroup, type ComposedSheet } from './compose';
+import { composeSheet, MASTER_PREFIX, type ComposedGroup, type ComposedSheet } from './compose';
 import { composeContext } from './context';
+import * as D from './dialogs';
 import type { Rect } from './elements';
-import { ITEM_LABELS, LINE_WEIGHTS, layoutId, planTitleFor, type ImageItem, type PlanViewItem, type Sheet, type SheetItem, type TextItem, type View3DItem } from './model';
+import { linkedSize, linkedState } from './linked';
+import { isTwoPoint, ITEM_LABELS, LINE_WEIGHTS, layoutId, planTitleFor, type CalloutItem, type DimItem, type ImageItem, type Sheet, type SheetItem, type TableItem, type TextItem } from './model';
 import { PAPERS, scaleById, sheetSize, type Orientation, type PaperId } from './paper';
+import { scheduleSpecDialog } from './spec-dialog';
 import {
   beginLayoutPreview,
   cancelLayoutPreview,
   currentSheet,
+  editingMaster,
   editLayout,
   endLayoutPreview,
   findItem,
   getLayout,
+  MASTER_ID,
   previewLayout,
   selectItem,
   selectedItem,
   setCurrentSheet,
   setLayoutImage,
+  setPlacer,
 } from './state';
 import { svgFragment } from './svg';
 
@@ -34,10 +43,11 @@ const SVGNS = 'http://www.w3.org/2000/svg';
 const PAD = 36;
 const HANDLE = 8;
 const SNAP_PX = 7;
+/** Layout snap grid: 1/16" [M p.122]. */
 const GRID = 1 / 16;
 
-type ToolMode = 'select' | 'text' | 'line' | 'rect';
-type HandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'a' | 'b';
+export type ToolMode = 'select' | 'text' | 'line' | 'arrow' | 'rect' | 'circle' | 'cloud' | 'dim' | 'callout' | 'pageTable' | 'revisionTable';
+type HandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'a' | 'b' | 'o';
 interface P {
   x: number;
   y: number;
@@ -56,24 +66,39 @@ interface Drag {
   started: boolean;
 }
 
-const ICONS: Record<string, string> = {
-  plan: '<svg viewBox="0 0 16 16"><path d="M2 2.5h12v11H2z M2 8h5 M9 2.5v4 M9 9.5v4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
-  view3d: '<svg viewBox="0 0 16 16"><path d="M8 1.8 13.8 5v6L8 14.2 2.2 11V5z M2.2 5 8 8.2 13.8 5 M8 8.2v6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
-  schedule: '<svg viewBox="0 0 16 16"><path d="M2 2.5h12v11H2z M2 6h12 M2 9.5h12 M6.5 2.5v11" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
-  text: '<svg viewBox="0 0 16 16"><path d="M3 3.5h10 M8 3.5v10 M6 13.5h4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
-  image: '<svg viewBox="0 0 16 16"><path d="M2 3h12v10H2z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="m2.5 12 4-4.5 3 3 1.8-1.8 2.2 2.3" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="11" cy="6" r="1.2" fill="currentColor"/></svg>',
-  line: '<svg viewBox="0 0 16 16"><path d="M3 13 13 3" stroke="currentColor" stroke-width="1.5"/></svg>',
-  rect: '<svg viewBox="0 0 16 16"><path d="M2.5 4h11v8h-11z" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  zoomIn: '<svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.5 10.5 14 14 M5 7h4 M7 5v4" stroke="currentColor" stroke-width="1.3"/></svg>',
-  zoomOut: '<svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.5 10.5 14 14 M5 7h4" stroke="currentColor" stroke-width="1.3"/></svg>',
-  fit: '<svg viewBox="0 0 16 16"><path d="M2 5.5V2h3.5 M10.5 2H14v3.5 M14 10.5V14h-3.5 M5.5 14H2v-3.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
-  pdf: '<svg viewBox="0 0 16 16"><path d="M3.5 1.5h6l3 3v10h-9z M9.5 1.5v3h3" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5.5 11.5h5 M5.5 9h5" stroke="currentColor" stroke-width="1.1"/></svg>',
-  print: '<svg viewBox="0 0 16 16"><path d="M4.5 6V2h7v4 M4.5 11.5h-2.5v-5.5h12v5.5h-2.5 M4.5 9.5h7V14h-7z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
-  add: '<svg viewBox="0 0 16 16"><path d="M8 3v10 M3 8h10" stroke="currentColor" stroke-width="1.5"/></svg>',
-  dup: '<svg viewBox="0 0 16 16"><path d="M5.5 5.5h8v8h-8z M3 10.5H2.5v-8h8V3" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
-  up: '<svg viewBox="0 0 16 16"><path d="m4 9.5 4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
-  down: '<svg viewBox="0 0 16 16"><path d="m4 6.5 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
-  del: '<svg viewBox="0 0 16 16"><path d="M3 4.5h10 M6.5 4.5V2.8h3v1.7 M4.5 4.5l.7 9h5.6l.7-9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
+/** Tools drawn by dragging (two points or a box); the others place with a click. */
+const DRAG_TOOLS = new Set<ToolMode>(['line', 'arrow', 'rect', 'circle', 'cloud', 'dim']);
+
+const HINTS: Record<ToolMode, string> = {
+  select: '',
+  text: 'Click on the page to place a text box. Esc to cancel.',
+  line: 'Drag on the page to draw a line (Shift: 45° steps).',
+  arrow: 'Drag on the page to draw an arrow, from its tail to its head (Shift: 45° steps).',
+  rect: 'Drag on the page to draw a box.',
+  circle: 'Drag on the page to draw a circle or oval (Shift: circle).',
+  cloud: 'Drag around the change to draw a revision cloud.',
+  dim: 'Drag from the first point to the second to dimension them (Shift: 45° steps). Over a view the dimension measures at its scale.',
+  callout: 'Click on the page to place a callout.',
+  pageTable: 'Click on the page to place the Layout Page Table.',
+  revisionTable: 'Click on the page to place the Layout Revision Table.',
+};
+
+/** Plan tools chosen in the layout tab and the layout tool that does their job. */
+const PLAN_TOOL_MAP: Record<string, ToolMode> = {
+  'dim-manual': 'dim',
+  'dim-end-to-end': 'dim',
+  'dim-interior': 'dim',
+  'dim-tape': 'dim',
+  text: 'text',
+  label: 'text',
+  callout: 'callout',
+  arrow: 'arrow',
+  'revision-cloud': 'cloud',
+  'cad-line': 'line',
+  'cad-polyline': 'line',
+  'cad-rect': 'rect',
+  'cad-circle': 'circle',
+  'cad-arc': 'circle',
 };
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -83,13 +108,20 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: s
   return e;
 }
 
-function iconButton(icon: string, label: string, title: string, onClick: () => void, showLabel = true): HTMLButtonElement {
+const ICONS: Record<string, string> = {
+  add: '<svg viewBox="0 0 16 16"><path d="M8 3v10 M3 8h10" stroke="currentColor" stroke-width="1.5"/></svg>',
+  dup: '<svg viewBox="0 0 16 16"><path d="M5.5 5.5h8v8h-8z M3 10.5H2.5v-8h8V3" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
+  up: '<svg viewBox="0 0 16 16"><path d="m4 9.5 4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  down: '<svg viewBox="0 0 16 16"><path d="m4 6.5 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  del: '<svg viewBox="0 0 16 16"><path d="M3 4.5h10 M6.5 4.5V2.8h3v1.7 M4.5 4.5l.7 9h5.6l.7-9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
+};
+
+function iconButton(icon: string, label: string, onClick: () => void): HTMLButtonElement {
   const b = h('button', 'lay-btn');
   b.type = 'button';
-  b.title = title;
+  b.title = label;
   b.innerHTML = ICONS[icon] ?? '';
-  if (showLabel) b.append(h('span', '', label));
-  else b.setAttribute('aria-label', label);
+  b.setAttribute('aria-label', label);
   b.addEventListener('click', () => {
     onClick();
     b.blur();
@@ -109,8 +141,6 @@ export class LayoutView {
   private ovlEl: SVGSVGElement;
   private propsEl: HTMLElement;
   private emptyEl: HTMLElement;
-  private zoomLabel: HTMLElement;
-  private toolButtons = new Map<ToolMode, HTMLButtonElement>();
   private ppi = 48;
   private fit = true;
   private composed: ComposedSheet | null = null;
@@ -126,72 +156,32 @@ export class LayoutView {
   private shownSheet: string | null = null;
   private disposed = false;
   private ro: ResizeObserver;
+  /** A view sent to layout, following the pointer until a click places it. */
+  private placing: { item: SheetItem; sheetId: string; at: P | null } | null = null;
+  private focusTextField = false;
   private onKeyUp = (e: KeyboardEvent): void => {
     if (e.key === ' ') this.space = false;
   };
 
   constructor(private app: App) {
     this.root = h('div', 'lay');
-    // Sheet list
+    // Page list
     const side = h('aside', 'lay-sheets');
     const head = h('div', 'lay-head');
-    head.append(h('span', 'lay-title', 'Sheets'));
+    head.append(h('span', 'lay-title', 'Pages'));
     const hb = h('div', 'lay-head-btns');
     hb.append(
-      iconButton('add', 'New sheet', 'New sheet', () => A.addSheet(app, 'Sheet', currentSheet(app)?.id), false),
-      iconButton('dup', 'Duplicate sheet', 'Duplicate sheet', () => this.withSheet((s) => A.duplicateSheet(app, s.id)), false),
-      iconButton('up', 'Move up', 'Move sheet up', () => this.withSheet((s) => A.moveSheet(app, s.id, -1)), false),
-      iconButton('down', 'Move down', 'Move sheet down', () => this.withSheet((s) => A.moveSheet(app, s.id, 1)), false),
-      iconButton('del', 'Delete sheet', 'Delete sheet', () => this.withSheet((s) => void A.deleteSheet(app, s.id)), false),
+      iconButton('add', 'Insert page after', () => this.withSheet((s) => A.addSheet(app, 'Sheet', s.id), () => A.addSheet(app, 'Sheet'))),
+      iconButton('dup', 'Duplicate page', () => this.withSheet((s) => A.duplicateSheet(app, s.id))),
+      iconButton('up', 'Exchange with previous page', () => this.withSheet((s) => A.moveSheet(app, s.id, -1))),
+      iconButton('down', 'Exchange with next page', () => this.withSheet((s) => A.moveSheet(app, s.id, 1))),
+      iconButton('del', 'Delete page', () => this.withSheet((s) => void A.deleteSheet(app, s.id))),
     );
     head.append(hb);
     this.listEl = h('div', 'lay-sheet-list');
-    const foot = h('div', 'lay-sheets-foot');
-    const def = h('button', 'lay-wide', 'Create Default Sheets');
-    def.type = 'button';
-    def.title = 'One plan sheet per floor, a 3D views sheet and a schedules sheet';
-    def.addEventListener('click', () => void A.createDefaultSheets(app));
-    const tb = h('button', 'lay-wide', 'Title Block…');
-    tb.type = 'button';
-    tb.addEventListener('click', () => void A.titleBlockDialog(app));
-    // "Create Default Sheets" is offered once (the empty-layout card); the footer keeps Title Block.
-    void def;
-    foot.append(tb);
 
     // Canvas
     const main = h('section', 'lay-main');
-    const bar = h('div', 'lay-bar');
-    const insert = h('div', 'lay-group');
-    insert.append(
-      iconButton('plan', 'Plan View', 'Add a plan view of a floor at a scale', () => void A.addPlanViewDialog(app)),
-      iconButton('view3d', '3D View', 'Add a rendered 3D view', () => void A.add3DViewDialog(app, () => currentPose(app))),
-      iconButton('schedule', 'Schedule', 'Add a schedule table', () => void A.addScheduleDialog(app)),
-      iconButton('image', 'Image', 'Add an image or logo', () => void this.addImage()),
-    );
-    const draw = h('div', 'lay-group');
-    for (const [mode, icon, label, title] of [
-      ['text', 'text', 'Text', 'Text: click on the sheet to place a text box'],
-      ['line', 'line', 'Line', 'Line: drag on the sheet'],
-      ['rect', 'rect', 'Box', 'Rectangle: drag on the sheet'],
-    ] as const) {
-      const b = iconButton(icon, label, title, () => this.setTool(this.tool === mode ? 'select' : mode));
-      this.toolButtons.set(mode, b);
-      draw.append(b);
-    }
-    const zoom = h('div', 'lay-group');
-    this.zoomLabel = h('span', 'lay-zoom', '100%');
-    zoom.append(
-      iconButton('zoomOut', 'Zoom out', 'Zoom out (-)', () => this.zoomBy(1 / 1.25), false),
-      this.zoomLabel,
-      iconButton('zoomIn', 'Zoom in', 'Zoom in (=)', () => this.zoomBy(1.25), false),
-      iconButton('fit', 'Fit', 'Fit sheet to window (Home)', () => this.fitView(), false),
-    );
-    const out = h('div', 'lay-group lay-right');
-    out.append(
-      iconButton('pdf', 'Export PDF', 'Export sheets as PDF', () => this.exportMenu()),
-      iconButton('print', 'Print', 'Print sheets', () => this.printMenu()),
-    );
-    bar.append(insert, draw, zoom, out);
     this.scrollEl = h('div', 'lay-scroll');
     const wrap = h('div', 'lay-wrap');
     this.pageEl = h('div', 'lay-page');
@@ -208,23 +198,21 @@ export class LayoutView {
     this.scrollEl.append(wrap);
     this.emptyEl = h('div', 'lay-empty');
     const card = h('div', 'lay-empty-card');
-    card.append(h('h3', '', 'No sheets yet'));
-    card.append(h('p', 'muted', 'Layout sheets hold scaled floor plans, 3D views, schedules and notes inside a border with a title block, ready to print or save as PDF.'));
-    const cta = h('button', 'primary', 'Create Default Sheets');
+    card.append(h('h3', '', 'No layout pages yet'));
+    card.append(h('p', 'muted', 'Layout pages hold scaled floor plans, elevations, 3D views, schedules and notes inside a border with a title block, ready to print or save as PDF. Use File > Send to Layout (Ctrl+U) in a plan or 3D view to send it here.'));
+    const cta = h('button', 'primary', 'Create Default Pages');
     cta.type = 'button';
-    cta.addEventListener('click', () => void A.createDefaultSheets(app));
-    const blank = h('button', '', 'New Blank Sheet');
+    cta.addEventListener('click', () => app.runCommand('layout.defaultSheets'));
+    const blank = h('button', '', 'New Blank Page');
     blank.type = 'button';
     blank.addEventListener('click', () => A.addSheet(app));
     const row = h('div', 'lay-empty-btns');
-    row.append(blank, cta);
+    row.append(cta, blank);
     card.append(row);
     this.emptyEl.append(card);
-    // The insert, draw, zoom and output buttons live on Chief's Layout toolbar row (the commands below), not in a third row here.
-    void bar;
     main.append(this.scrollEl, this.emptyEl);
 
-    // Properties (below the sheet list)
+    // Properties (below the page list)
     this.propsEl = h('div', 'lay-props');
     this.propsEl.addEventListener('focusout', () => {
       setTimeout(() => {
@@ -232,7 +220,7 @@ export class LayoutView {
       }, 0);
     });
 
-    side.append(head, this.listEl, foot, this.propsEl);
+    side.append(head, this.listEl, this.propsEl);
     this.root.append(side, main);
 
     const sc = this.scrollEl;
@@ -240,6 +228,12 @@ export class LayoutView {
     sc.addEventListener('pointermove', (e) => this.onMove(e));
     sc.addEventListener('pointerup', (e) => this.onUp(e));
     sc.addEventListener('pointercancel', (e) => this.onUp(e));
+    sc.addEventListener('pointerleave', () => {
+      if (this.placing) {
+        this.placing.at = null;
+        this.renderOverlay();
+      }
+    });
     sc.addEventListener('dblclick', (e) => this.onDblClick(e));
     sc.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     sc.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -254,14 +248,16 @@ export class LayoutView {
     this.disposed = true;
     if (this.drag?.started && this.drag.kind !== 'scroll' && this.drag.kind !== 'draw') cancelLayoutPreview(this.app);
     this.drag = null;
+    if (this.placing) this.finishPlacing(null);
     this.ro.disconnect();
     window.removeEventListener('keyup', this.onKeyUp);
     this.app.ui.setHint('');
   }
 
-  private withSheet(fn: (s: Sheet) => void): void {
+  private withSheet(fn: (s: Sheet) => void, none?: () => void): void {
     const s = currentSheet(this.app);
-    if (s) fn(s);
+    if (s && s.id !== MASTER_ID) fn(s);
+    else none?.();
   }
 
   // ---------------------------------------------------------------- rendering
@@ -295,8 +291,10 @@ export class LayoutView {
       this.fit = true;
     }
     const sheets = getLayout(app).sheets;
-    const idx = sheets.indexOf(sheet);
-    this.composed = composeSheet(composeContext(app, { screen: true }), sheet, idx + 1, sheets.length);
+    const idx = sheets.indexOf(sheets.find((s) => s.id === sheet.id)!);
+    // Linked views are requested (rendered in the background) only while nothing is being dragged.
+    const ctx = composeContext(app, { screen: true, request: !this.drag?.started });
+    this.composed = composeSheet(ctx, sheet, idx + 1, sheets.length, { master: sheet.id === MASTER_ID });
     const c = this.composed;
     if (this.fit) this.ppi = this.fitPpi(c.w, c.h);
     this.layoutPage();
@@ -322,6 +320,8 @@ export class LayoutView {
         entry.dx = g.dx;
         entry.dy = g.dy;
       }
+      // Page template items are drawn faded while another page is edited.
+      entry.el.setAttribute('opacity', key.startsWith(MASTER_PREFIX) ? '0.55' : '1');
       if (prev.nextSibling !== entry.el) prev.after(entry.el);
       prev = entry.el;
     }
@@ -333,7 +333,6 @@ export class LayoutView {
     }
     this.renderOverlay();
     this.renderPropsIfFree();
-    for (const [mode, b] of this.toolButtons) b.classList.toggle('active', this.tool === mode);
   }
 
   private layoutPage(): void {
@@ -350,7 +349,6 @@ export class LayoutView {
     this.svgEl.setAttribute('viewBox', `0 0 ${c.w * 72} ${c.h * 72}`);
     this.paperRect.setAttribute('width', String(c.w * 72));
     this.paperRect.setAttribute('height', String(c.h * 72));
-    this.zoomLabel.textContent = `${Math.round((this.ppi / 96) * 100)}%`;
   }
 
   private fitPpi(w: number, hh: number): number {
@@ -388,40 +386,61 @@ export class LayoutView {
     return { x: (clientX - r.left) / this.ppi, y: (clientY - r.top) / this.ppi };
   }
 
+  /** A schematic thumbnail of a page: border, title strip and its items' frames. */
+  private thumb(s: Sheet, size: number): HTMLElement {
+    const { w, h: hh } = sheetSize(s.paper, s.orientation);
+    const k = size / Math.max(w, hh);
+    const box = h('span', 'lay-sheet-thumb');
+    box.style.width = `${Math.round(w * k)}px`;
+    box.style.height = `${Math.round(hh * k)}px`;
+    const frame = composeSheet(composeContext(this.app, { request: false }), { ...s, items: [] }, 1, 1);
+    const parts: string[] = [];
+    const rect = (r: Rect, cls: string): void => {
+      parts.push(`<rect class="${cls}" x="${(r.x * k).toFixed(1)}" y="${(r.y * k).toFixed(1)}" width="${Math.max(0.6, r.w * k).toFixed(1)}" height="${Math.max(0.6, r.h * k).toFixed(1)}"/>`);
+    };
+    rect(frame.border, 'tb');
+    if (frame.strip) rect(frame.strip, 'ts');
+    const items = s.id === MASTER_ID ? s.items : [...(s.noMaster ? [] : getLayout(this.app).master ?? []), ...s.items];
+    for (const it of items) {
+      const r = { x: Math.min(it.x, it.x + it.w), y: Math.min(it.y, it.y + it.h), w: Math.abs(it.w), h: Math.abs(it.h) };
+      const cls = it.kind === 'plan' || it.kind === 'elevation' ? 'tv' : it.kind === 'view3d' || it.kind === 'image' ? 'tp' : it.kind === 'schedule' || it.kind === 'table' ? 'tt' : 'tc';
+      rect(r, cls);
+    }
+    box.innerHTML = `<svg width="100%" height="100%" viewBox="0 0 ${(w * k).toFixed(1)} ${(hh * k).toFixed(1)}">${parts.join('')}</svg>`;
+    return box;
+  }
+
   private renderList(current: Sheet | null): void {
-    const sheets = getLayout(this.app).sheets;
-    const sig = `${current?.id}|${sheets.map((s) => `${s.id}:${s.number}:${s.name}:${s.paper}:${s.orientation}:${s.items.length}`).join('|')}`;
+    const layout = getLayout(this.app);
+    const sheets = layout.sheets;
+    const itemSig = (s: Sheet): string => s.items.map((i) => `${i.kind}${Math.round(i.x * 4)},${Math.round(i.y * 4)},${Math.round(i.w * 4)},${Math.round(i.h * 4)}`).join(';');
+    const sig = `${current?.id}|${(layout.master ?? []).length}|${sheets.map((s) => `${s.id}:${s.number}:${s.name}:${s.paper}:${s.orientation}:${s.noMaster ? 1 : 0}:${itemSig(s)}`).join('|')}`;
     if (sig === this.listSig) return;
     this.listSig = sig;
     this.listEl.replaceChildren();
-    for (const s of sheets) {
-      const row = h('button', 'lay-sheet' + (s.id === current?.id ? ' active' : ''));
-      row.type = 'button';
-      const { w, h: hh } = sheetSize(s.paper, s.orientation);
-      const thumb = h('span', 'lay-sheet-thumb');
-      const k = 26 / Math.max(w, hh);
-      thumb.style.width = `${Math.round(w * k)}px`;
-      thumb.style.height = `${Math.round(hh * k)}px`;
+    const row = (s: Sheet, meta: string, title: string): HTMLButtonElement => {
+      const b = h('button', 'lay-sheet' + (s.id === current?.id ? ' active' : '') + (s.id === MASTER_ID ? ' master' : ''));
+      b.type = 'button';
       const text = h('span', 'lay-sheet-text');
-      text.append(h('span', 'lay-sheet-num', s.number), h('span', 'lay-sheet-name', s.name));
-      const paper = PAPERS.find((p) => p.id === s.paper);
-      text.append(h('span', 'lay-sheet-meta', `${paper?.label.replace(/\s*\(.*\)/, '') ?? s.paper} · ${s.items.length} item${s.items.length === 1 ? '' : 's'}`));
-      row.append(thumb, text);
-      row.title = 'Click to open; double-click to rename';
-      row.addEventListener('click', () => {
+      text.append(h('span', 'lay-sheet-num', s.number), h('span', 'lay-sheet-name', s.name), h('span', 'lay-sheet-meta', meta));
+      b.append(this.thumb(s, 30), text);
+      b.title = title;
+      b.addEventListener('click', () => {
         setCurrentSheet(s.id);
-        row.blur();
+        b.blur();
       });
-      row.addEventListener('dblclick', async () => {
-        const name = await this.app.ui.prompt('Sheet name', s.name);
-        if (name && name.trim()) editLayout(this.app, (l) => {
-          const x = l.sheets.find((q) => q.id === s.id);
-          if (x) x.name = name.trim();
-        });
-      });
-      this.listEl.append(row);
+      return b;
+    };
+    if (sheets.length || (layout.master ?? []).length) {
+      const m = A.masterAsSheet(this.app);
+      this.listEl.append(row(m, `Page template · ${m.items.length} item${m.items.length === 1 ? '' : 's'}`, 'Page 0: items drawn on every page (title block art, border, logo, notes)'));
     }
-    if (!sheets.length) this.listEl.append(h('p', 'muted lay-hint', 'No sheets. Use Create Default Sheets or + to add one.'));
+    for (const s of sheets) {
+      const b = row(s, `${PAPERS.find((p) => p.id === s.paper)?.label.replace(/\s*\(.*\)/, '') ?? s.paper} · ${s.items.length} item${s.items.length === 1 ? '' : 's'}`, 'Click to open; double-click for Layout Page Information');
+      b.addEventListener('dblclick', () => void D.pageInfoDialog(this.app, s.id));
+      this.listEl.append(b);
+    }
+    if (!sheets.length) this.listEl.append(h('p', 'muted lay-hint', 'No pages. Use Create Default Pages or + to add one.'));
   }
 
   // ---------------------------------------------------------------- overlay
@@ -432,19 +451,25 @@ export class LayoutView {
 
   private handles(g: ComposedGroup): { id: HandleId; x: number; y: number }[] {
     const it = g.item!;
-    if (it.kind === 'line') {
-      return [
+    if (isTwoPoint(it.kind)) {
+      const out: { id: HandleId; x: number; y: number }[] = [
         { id: 'a', x: it.x, y: it.y },
         { id: 'b', x: it.x + it.w, y: it.y + it.h },
       ];
+      if (it.kind === 'dim') {
+        const o = dimOffsetPoint(it);
+        out.push({ id: 'o', x: o.x, y: o.y });
+      }
+      return out;
     }
     const b = g.bounds;
     const xm = b.x + b.w / 2;
     const ym = b.y + b.h / 2;
-    if (it.kind === 'schedule' || it.kind === 'text') {
+    if (it.kind === 'schedule' || it.kind === 'text' || it.kind === 'table') {
       return [
         { id: 'w', x: b.x, y: ym },
         { id: 'e', x: b.x + b.w, y: ym },
+        ...(it.kind === 'schedule' ? [{ id: 's' as HandleId, x: xm, y: b.y + b.h }] : []),
       ];
     }
     return [
@@ -466,32 +491,49 @@ export class LayoutView {
     const px = (v: number): string => (Math.round(v * k * 10) / 10).toString();
     const parts: string[] = [];
     const sel = selectedItem(this.app);
-    // Frames of borderless plan views (screen only).
+    const accent = '#2f7de1';
+    // Frames of borderless plan and elevation views (screen only).
     for (const g of c.groups) {
-      if (g.item?.kind === 'plan' && !g.item.border && g.id !== sel?.id) {
+      if ((g.item?.kind === 'plan' || g.item?.kind === 'elevation') && !g.item.border && g.id !== sel?.id) {
         const b = g.bounds;
         parts.push(`<rect x="${px(b.x)}" y="${px(b.y)}" width="${px(b.w)}" height="${px(b.h)}" fill="none" stroke="#9cbbe6" stroke-width="1" stroke-dasharray="5 4"/>`);
       }
     }
+    // The drawable area of page 0 (screen only), so its border art lines up.
+    if (editingMaster()) {
+      const d = c.drawable;
+      parts.push(`<rect x="${px(d.x)}" y="${px(d.y)}" width="${px(d.w)}" height="${px(d.h)}" fill="none" stroke="#b07a00" stroke-width="1" stroke-dasharray="2 4"/>`);
+    }
     const hov = this.group(this.hoverId);
     if (hov && hov.id !== sel?.id && !this.drag) {
       const b = hov.extent;
-      parts.push(`<rect x="${px(b.x) }" y="${px(b.y)}" width="${px(b.w)}" height="${px(b.h)}" fill="none" stroke="#2f7de1" stroke-opacity="0.45" stroke-width="1"/>`);
+      parts.push(`<rect x="${px(b.x)}" y="${px(b.y)}" width="${px(b.w)}" height="${px(b.h)}" fill="none" stroke="${accent}" stroke-opacity="0.45" stroke-width="1"/>`);
     }
     const g = this.group(sel?.id);
     if (g?.item) {
-      if (g.item.kind === 'line') {
+      if (isTwoPoint(g.item.kind)) {
         const it = g.item;
-        parts.push(`<line x1="${px(it.x)}" y1="${px(it.y)}" x2="${px(it.x + it.w)}" y2="${px(it.y + it.h)}" stroke="#2f7de1" stroke-width="1" stroke-dasharray="4 3"/>`);
+        parts.push(`<line x1="${px(it.x)}" y1="${px(it.y)}" x2="${px(it.x + it.w)}" y2="${px(it.y + it.h)}" stroke="${accent}" stroke-width="1" stroke-dasharray="4 3"/>`);
       } else {
         const b = g.bounds;
-        parts.push(`<rect x="${px(b.x)}" y="${px(b.y)}" width="${px(b.w)}" height="${px(b.h)}" fill="none" stroke="#2f7de1" stroke-width="1.25"/>`);
+        parts.push(`<rect x="${px(b.x)}" y="${px(b.y)}" width="${px(b.w)}" height="${px(b.h)}" fill="none" stroke="${accent}" stroke-width="1.25"/>`);
         const e = g.extent;
-        if (e.h > b.h + 1e-6 || e.w > b.w + 1e-6) parts.push(`<rect x="${px(e.x)}" y="${px(e.y)}" width="${px(e.w)}" height="${px(e.h)}" fill="none" stroke="#2f7de1" stroke-opacity="0.5" stroke-width="1" stroke-dasharray="3 3"/>`);
+        if (e.h > b.h + 1e-6 || e.w > b.w + 1e-6) parts.push(`<rect x="${px(e.x)}" y="${px(e.y)}" width="${px(e.w)}" height="${px(e.h)}" fill="none" stroke="${accent}" stroke-opacity="0.5" stroke-width="1" stroke-dasharray="3 3"/>`);
       }
       for (const hd of this.handles(g)) {
         const s = HANDLE;
-        parts.push(`<rect x="${Math.round(hd.x * k - s / 2)}" y="${Math.round(hd.y * k - s / 2)}" width="${s}" height="${s}" fill="#ffffff" stroke="#2f7de1" stroke-width="1.25"/>`);
+        if (hd.id === 's' && g.item.kind === 'schedule') {
+          // Chief's diamond Wrap Schedule handle.
+          const cx = Math.round(hd.x * k);
+          const cy = Math.round(hd.y * k);
+          parts.push(`<path d="M${cx} ${cy - 6}L${cx + 6} ${cy}L${cx} ${cy + 6}L${cx - 6} ${cy}Z" fill="#ffffff" stroke="${accent}" stroke-width="1.25"/>`);
+          continue;
+        }
+        if (hd.id === 'o') {
+          parts.push(`<circle cx="${Math.round(hd.x * k)}" cy="${Math.round(hd.y * k)}" r="4.5" fill="#ffffff" stroke="${accent}" stroke-width="1.25"/>`);
+          continue;
+        }
+        parts.push(`<rect x="${Math.round(hd.x * k - s / 2)}" y="${Math.round(hd.y * k - s / 2)}" width="${s}" height="${s}" fill="#ffffff" stroke="${accent}" stroke-width="1.25"/>`);
       }
     }
     for (const gd of this.guides) {
@@ -502,10 +544,70 @@ export class LayoutView {
     if (d?.kind === 'draw' && d.end && d.started) {
       const a = d.start;
       const b = d.end;
-      if (this.tool === 'line') parts.push(`<line x1="${px(a.x)}" y1="${px(a.y)}" x2="${px(b.x)}" y2="${px(b.y)}" stroke="#2f7de1" stroke-width="1.5"/>`);
-      else parts.push(`<rect x="${px(Math.min(a.x, b.x))}" y="${px(Math.min(a.y, b.y))}" width="${px(Math.abs(b.x - a.x))}" height="${px(Math.abs(b.y - a.y))}" fill="rgba(47,125,225,0.08)" stroke="#2f7de1" stroke-width="1.5"/>`);
+      if (this.tool === 'line' || this.tool === 'arrow' || this.tool === 'dim') parts.push(`<line x1="${px(a.x)}" y1="${px(a.y)}" x2="${px(b.x)}" y2="${px(b.y)}" stroke="${accent}" stroke-width="1.5"/>`);
+      else if (this.tool === 'circle') parts.push(`<ellipse cx="${px((a.x + b.x) / 2)}" cy="${px((a.y + b.y) / 2)}" rx="${px(Math.abs(b.x - a.x) / 2)}" ry="${px(Math.abs(b.y - a.y) / 2)}" fill="rgba(47,125,225,0.08)" stroke="${accent}" stroke-width="1.5"/>`);
+      else parts.push(`<rect x="${px(Math.min(a.x, b.x))}" y="${px(Math.min(a.y, b.y))}" width="${px(Math.abs(b.x - a.x))}" height="${px(Math.abs(b.y - a.y))}" fill="rgba(47,125,225,0.08)" stroke="${accent}" stroke-width="1.5"/>`);
+    }
+    // A sent view following the pointer.
+    const pl = this.placing;
+    if (pl?.at) {
+      const r = this.placeRect(pl.item, pl.at);
+      parts.push(`<rect x="${px(r.x)}" y="${px(r.y)}" width="${px(r.w)}" height="${px(r.h)}" fill="rgba(47,125,225,0.10)" stroke="${accent}" stroke-width="1.5" stroke-dasharray="6 4"/>`);
+      parts.push(`<text x="${px(r.x) }" y="${Math.max(12, Math.round(r.y * k) - 6)}" font-size="12" fill="${accent}" font-family="Segoe UI, Arial, sans-serif">${escapeText(ITEM_LABELS[pl.item.kind])}: click to place</text>`);
     }
     this.ovlEl.innerHTML = parts.join('');
+  }
+
+  // ---------------------------------------------------------------- placing sent views
+
+  /** Attach an item to the pointer; a click on the page places it (Esc places it where it is). */
+  beginPlace(item: SheetItem, sheetId: string): boolean {
+    if (this.disposed) return false;
+    if (currentSheet(this.app)?.id !== sheetId) setCurrentSheet(sheetId);
+    this.setTool('select');
+    this.placing = { item, sheetId, at: null };
+    this.app.ui.setHint(`Click on the page to place the ${ITEM_LABELS[item.kind].toLowerCase()}. Esc places it in the middle of the page.`);
+    this.scrollEl.style.cursor = 'copy';
+    this.renderOverlay();
+    return true;
+  }
+
+  /** Where an item being placed goes when the pointer is at p: centred on it, snapped, kept on the page. */
+  private placeRect(item: SheetItem, p: P): Rect {
+    const c = this.composed;
+    const w = Math.abs(item.w);
+    const hh = Math.abs(item.h);
+    let x = Math.round((p.x - w / 2) / GRID) * GRID;
+    let y = Math.round((p.y - hh / 2) / GRID) * GRID;
+    if (c) {
+      const a = c.drawable;
+      x = Math.max(a.x, Math.min(a.x + a.w - w, x));
+      y = Math.max(a.y, Math.min(a.y + a.h - hh, y));
+    }
+    return { x, y, w, h: hh };
+  }
+
+  private finishPlacing(at: P | null): void {
+    const pl = this.placing;
+    if (!pl) return;
+    this.placing = null;
+    this.app.ui.setHint('');
+    this.scrollEl.style.cursor = '';
+    if (this.disposed) {
+      A.addItem(this.app, pl.item, pl.sheetId);
+      return;
+    }
+    const item = { ...pl.item };
+    if (at) {
+      const r = this.placeRect(item, at);
+      item.x = r.x;
+      item.y = r.y;
+    } else if (this.composed) {
+      const a = this.composed.drawable;
+      item.x = a.x + (a.w - Math.abs(item.w)) / 2;
+      item.y = a.y + (a.h - Math.abs(item.h)) / 2;
+    }
+    A.addItem(this.app, item as SheetItem, pl.sheetId);
   }
 
   // ---------------------------------------------------------------- tools and input
@@ -513,10 +615,16 @@ export class LayoutView {
   setTool(mode: ToolMode): void {
     this.tool = mode;
     this.scrollEl.style.cursor = mode === 'select' ? '' : 'crosshair';
-    this.app.ui.setHint(
-      mode === 'text' ? 'Click on the sheet to place a text box. Esc to cancel.' : mode === 'line' ? 'Drag on the sheet to draw a line (Shift: 45° steps).' : mode === 'rect' ? 'Drag on the sheet to draw a rectangle.' : '',
-    );
-    for (const [m, b] of this.toolButtons) b.classList.toggle('active', this.tool === m);
+    this.app.ui.setHint(HINTS[mode]);
+    this.app.ui.rebuildChrome();
+  }
+
+  /** A plan tool chosen while the layout is showing: run the layout's own version. */
+  takeTool(id: string): boolean {
+    const mode = PLAN_TOOL_MAP[id];
+    if (!mode) return false;
+    this.setTool(mode);
+    return true;
   }
 
   private hitTest(p: P): ComposedGroup | null {
@@ -526,16 +634,19 @@ export class LayoutView {
     for (let i = c.groups.length - 1; i >= 0; i--) {
       const g = c.groups[i];
       if (!g.item) continue;
-      if (g.item.kind === 'line') {
+      if (isTwoPoint(g.item.kind)) {
         const it = g.item;
-        const ax = it.x;
-        const ay = it.y;
-        const bx = it.x + it.w;
-        const by = it.y + it.h;
-        const L2 = (bx - ax) ** 2 + (by - ay) ** 2;
-        const t = L2 > 0 ? Math.max(0, Math.min(1, ((p.x - ax) * (bx - ax) + (p.y - ay) * (by - ay)) / L2)) : 0;
-        const d = Math.hypot(p.x - (ax + t * (bx - ax)), p.y - (ay + t * (by - ay)));
-        if (d <= tol + (it.weight / 25.4) / 2) return g;
+        const segs: [P, P][] = [[{ x: it.x, y: it.y }, { x: it.x + it.w, y: it.y + it.h }]];
+        if (it.kind === 'dim') {
+          const o = dimLine(it);
+          segs.push(o);
+        }
+        const wd = it.kind === 'line' ? it.weight / 25.4 / 2 : 0.02;
+        if (segs.some(([a, b]) => segDist(p, a, b) <= tol + wd)) return g;
+        if (it.kind === 'dim') {
+          const e = g.extent;
+          if (p.x >= e.x && p.x <= e.x + e.w && p.y >= e.y && p.y <= e.y + e.h && segDist(p, ...dimLine(it)) <= 0.25) return g;
+        }
         continue;
       }
       const e = g.extent;
@@ -570,7 +681,7 @@ export class LayoutView {
     add(c.drawable);
     add(c.border, false);
     if (c.strip) add(c.strip, false);
-    for (const g of c.groups) if (g.item && g.id !== excludeId) add(g.bounds);
+    for (const g of c.groups) if (g.id !== excludeId && g.id !== '__frame') add(g.bounds);
     return { xs, ys };
   }
 
@@ -611,16 +722,17 @@ export class LayoutView {
     }
     if (e.button !== 0) return;
     const p = this.toPaper(e.clientX, e.clientY);
-    if (this.tool === 'text') {
-      const q = this.snapPoint(p, undefined, e.altKey);
-      this.guides = [];
-      const it: TextItem = { id: layoutId('it'), kind: 'text', x: q.x, y: q.y, w: 3, h: 0.3, text: 'Text', fontSize: 12 };
-      A.addItem(this.app, it);
-      this.setTool('select');
-      this.focusTextField = true;
+    if (this.placing) {
+      this.finishPlacing(p);
       return;
     }
-    if (this.tool === 'line' || this.tool === 'rect') {
+    if (this.tool === 'text' || this.tool === 'callout' || this.tool === 'pageTable' || this.tool === 'revisionTable') {
+      const q = this.snapPoint(p, undefined, e.altKey);
+      this.guides = [];
+      this.placeClickTool(this.tool, q);
+      return;
+    }
+    if (DRAG_TOOLS.has(this.tool)) {
       const q = this.snapPoint(p, undefined, e.altKey);
       this.drag = { kind: 'draw', start: q, end: q, client, started: false };
       return;
@@ -642,10 +754,32 @@ export class LayoutView {
     }
   }
 
-  private focusTextField = false;
+  /** Tools that place an item with one click. */
+  private placeClickTool(mode: ToolMode, q: P): void {
+    const app = this.app;
+    const sheet = currentSheet(app);
+    const font = sheet ? A.scheduleFontFor(sheet) : 8;
+    let it: SheetItem | null = null;
+    if (mode === 'text') {
+      it = { id: layoutId('it'), kind: 'text', x: q.x, y: q.y, w: 3, h: 0.3, text: 'Text', fontSize: 12 } satisfies TextItem;
+      this.focusTextField = true;
+    } else if (mode === 'callout') {
+      const d = 0.5;
+      it = { id: layoutId('it'), kind: 'callout', shape: 'split', x: q.x - d / 2, y: q.y - d / 2, w: d, h: d, text: '1', sub: sheet && sheet.id !== MASTER_ID ? sheet.number : '', fontSize: 10, weight: 0.35 } satisfies CalloutItem;
+    } else if (mode === 'pageTable' || mode === 'revisionTable') {
+      it = { id: layoutId('it'), kind: 'table', table: mode === 'pageTable' ? 'pages' : 'revisions', x: q.x, y: q.y, w: mode === 'pageTable' ? 4.5 : 5, h: 1, fontSize: font, showTitle: true } satisfies TableItem;
+    }
+    if (it) A.addItem(app, it);
+    this.setTool('select');
+  }
 
   private onMove(e: PointerEvent): void {
     const d = this.drag;
+    if (this.placing && !d) {
+      this.placing.at = this.toPaper(e.clientX, e.clientY);
+      this.renderOverlay();
+      return;
+    }
     if (!d) {
       this.updateHover(e);
       return;
@@ -663,7 +797,11 @@ export class LayoutView {
         return;
       case 'draw': {
         let q = this.snapPoint(p, undefined, e.altKey);
-        if (this.tool === 'line' && e.shiftKey) q = constrain45(d.start, q);
+        if ((this.tool === 'line' || this.tool === 'arrow' || this.tool === 'dim') && e.shiftKey) q = constrain45(d.start, q);
+        if (this.tool === 'circle' && e.shiftKey) {
+          const s = Math.max(Math.abs(q.x - d.start.x), Math.abs(q.y - d.start.y));
+          q = { x: d.start.x + Math.sign(q.x - d.start.x || 1) * s, y: d.start.y + Math.sign(q.y - d.start.y || 1) * s };
+        }
         d.end = q;
         this.renderOverlay();
         return;
@@ -675,7 +813,8 @@ export class LayoutView {
         this.dragResize(d, p, e);
         return;
       case 'pan-plan': {
-        const o = d.orig as PlanViewItem;
+        const o = d.orig;
+        if (o?.kind !== 'plan') return;
         const s = scaleById(o.scale).ratio;
         previewLayout(this.app, (l) => {
           const f = findItem(l, d.id!);
@@ -725,7 +864,20 @@ export class LayoutView {
     const b = d.origBounds!;
     const hd = d.handle!;
     this.guides = [];
-    if (o.kind === 'line') {
+    if (isTwoPoint(o.kind)) {
+      if (hd === 'o' && o.kind === 'dim') {
+        // Offset: the pointer's distance from the measured line, along its normal.
+        const len = Math.hypot(o.w, o.h) || 1;
+        const nx = o.h / len;
+        const ny = -o.w / len;
+        let off = (p.x - o.x) * nx + (p.y - o.y) * ny;
+        if (!e.altKey) off = Math.round(off / GRID) * GRID;
+        previewLayout(this.app, (l) => {
+          const f = findItem(l, o.id);
+          if (f?.item.kind === 'dim') f.item.offset = off;
+        });
+        return;
+      }
       let q = this.snapPoint(p, o.id, e.altKey);
       const ax = o.x;
       const ay = o.y;
@@ -737,6 +889,17 @@ export class LayoutView {
         if (!f) return;
         if (hd === 'a') Object.assign(f.item, { x: q.x, y: q.y, w: bx - q.x, h: by - q.y });
         else Object.assign(f.item, { w: q.x - ax, h: q.y - ay });
+      });
+      return;
+    }
+    if (o.kind === 'schedule' && hd === 's') {
+      // Wrap Schedule handle: drag up to wrap into side-by-side tables, down to unwrap.
+      const wrap = Math.max(0.75, p.y - b.y);
+      previewLayout(this.app, (l) => {
+        const f = findItem(l, o.id);
+        if (f?.item.kind !== 'schedule') return;
+        if (wrap >= (o.wrap ?? Infinity) + 0.01 || (!o.wrap && wrap >= b.h - 0.05)) delete f.item.wrap;
+        else f.item.wrap = wrap;
       });
       return;
     }
@@ -771,7 +934,7 @@ export class LayoutView {
     if (x1 - x0 < min) hd.includes('w') ? (x0 = x1 - min) : (x1 = x0 + min);
     if (y1 - y0 < min) hd.includes('n') ? (y0 = y1 - min) : (y1 = y0 + min);
     const corner = hd.length === 2;
-    if ((o.kind === 'image' || (o.kind === 'view3d' && e.shiftKey)) && corner) {
+    if ((o.kind === 'image' || o.kind === 'callout' || ((o.kind === 'view3d' || o.kind === 'circle') && e.shiftKey)) && corner) {
       // Keep the aspect ratio from the opposite corner.
       const k = Math.max((x1 - x0) / b.w, (y1 - y0) / b.h);
       const w = b.w * k;
@@ -786,16 +949,20 @@ export class LayoutView {
       if (!f) return;
       const it = f.item;
       it.x = x0;
-      it.w = x1 - x0;
-      if (it.kind !== 'schedule' && it.kind !== 'text') {
+      if (it.kind === 'schedule' && o.kind === 'schedule') {
+        // A wrapped schedule's width is per table.
+        const tables = Math.max(1, Math.round((b.w + 0.25) / (o.w + 0.25)));
+        it.w = Math.max(0.5, (x1 - x0 - 0.25 * (tables - 1)) / tables);
+      } else it.w = x1 - x0;
+      if (it.kind !== 'schedule' && it.kind !== 'text' && it.kind !== 'table') {
         it.y = y0;
         it.h = y1 - y0;
       }
-      if (it.kind === 'plan' && o.kind === 'plan') {
+      if ((it.kind === 'plan' && o.kind === 'plan') || (it.kind === 'elevation' && o.kind === 'elevation')) {
         // Crop: the drawing stays where it is on the paper.
         const s = scaleById(o.scale).ratio;
         it.cx = o.cx + (x0 + x1 - (b.x * 2 + b.w)) / 2 / s;
-        it.cy = o.cy + (y0 + y1 - (b.y * 2 + b.h)) / 2 / s;
+        it.cy = o.cy + ((it.kind === 'elevation' ? -1 : 1) * (y0 + y1 - (b.y * 2 + b.h))) / 2 / s;
       }
     });
   }
@@ -813,19 +980,41 @@ export class LayoutView {
     if (d.started && (d.kind === 'move' || d.kind === 'resize' || d.kind === 'pan-plan')) {
       endLayoutPreview(this.app);
     } else if (d.kind === 'draw') {
-      const a = d.start;
-      let b = d.end ?? a;
-      const tiny = Math.hypot(b.x - a.x, b.y - a.y) < 0.1;
-      if (this.tool === 'line') {
-        if (tiny) b = { x: a.x + 2, y: a.y };
-        A.addItem(this.app, { id: layoutId('it'), kind: 'line', x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y, weight: 0.35, color: '#000000' });
-      } else {
-        if (tiny) b = { x: a.x + 2, y: a.y + 1.25 };
-        A.addItem(this.app, { id: layoutId('it'), kind: 'rect', x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y), weight: 0.35, color: '#000000' });
-      }
-      this.setTool('select');
+      this.finishDraw(d);
     }
     this.invalidate();
+  }
+
+  private finishDraw(d: Drag): void {
+    const a = d.start;
+    let b = d.end ?? a;
+    const tiny = Math.hypot(b.x - a.x, b.y - a.y) < 0.1;
+    const id = layoutId('it');
+    const box = (dw: number, dh: number): Rect => {
+      if (tiny) b = { x: a.x + dw, y: a.y + dh };
+      return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
+    };
+    switch (this.tool) {
+      case 'line':
+      case 'arrow':
+        if (tiny) b = { x: a.x + 2, y: a.y };
+        A.addItem(this.app, { id, kind: 'line', x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y, weight: 0.35, color: '#000000', ...(this.tool === 'arrow' ? { arrowEnd: true } : {}) });
+        break;
+      case 'dim':
+        if (tiny) b = { x: a.x + 2, y: a.y };
+        A.addItem(this.app, { id, kind: 'dim', x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y, offset: 0.375, measure: 'auto', fontSize: 9 } satisfies DimItem);
+        break;
+      case 'rect':
+        A.addItem(this.app, { id, kind: 'rect', ...box(2, 1.25), weight: 0.35, color: '#000000' });
+        break;
+      case 'circle':
+        A.addItem(this.app, { id, kind: 'circle', ...box(1, 1), weight: 0.35, color: '#000000' });
+        break;
+      case 'cloud':
+        A.addItem(this.app, { id, kind: 'cloud', ...box(2, 1.25), weight: 0.35, color: '#c62828' });
+        break;
+    }
+    this.setTool('select');
   }
 
   private updateHover(e: PointerEvent): void {
@@ -834,7 +1023,7 @@ export class LayoutView {
     let hover: string | null = null;
     if (this.tool === 'select') {
       const hd = this.handleAt(e.clientX, e.clientY);
-      if (hd) cursor = hd === 'a' || hd === 'b' ? 'crosshair' : `${hd}-resize`;
+      if (hd) cursor = hd === 'a' || hd === 'b' ? 'crosshair' : hd === 'o' ? 'move' : `${hd}-resize`;
       else {
         const g = this.hitTest(this.toPaper(e.clientX, e.clientY));
         hover = g?.id ?? null;
@@ -852,11 +1041,13 @@ export class LayoutView {
     const g = this.hitTest(this.toPaper(e.clientX, e.clientY));
     if (!g?.item) return;
     selectItem(g.id);
-    if (g.item.kind === 'text') {
+    const it = g.item;
+    if (it.kind === 'text' || it.kind === 'callout') {
       this.focusTextField = true;
       this.propsDirty = true;
       this.renderProps();
-    } else if (g.item.kind === 'view3d') void A.refreshViews(this.app, [g.id]);
+    } else if (it.kind === 'schedule') void scheduleSpecDialog(this.app, it.id);
+    else if (it.kind === 'view3d' || it.kind === 'elevation') void A.updateViews(this.app, [it.id]);
   }
 
   private onWheel(e: WheelEvent): void {
@@ -876,6 +1067,10 @@ export class LayoutView {
       return true;
     }
     if (e.key === 'Escape') {
+      if (this.placing) {
+        this.finishPlacing(null);
+        return true;
+      }
       if (this.drag) {
         if (this.drag.started && this.drag.kind !== 'scroll' && this.drag.kind !== 'draw') cancelLayoutPreview(app);
         this.drag = null;
@@ -893,7 +1088,7 @@ export class LayoutView {
       }
       return false;
     }
-    if (this.drag) return false;
+    if (this.drag || this.placing) return false;
     if (!ctrl && (e.key === 'Delete' || e.key === 'Backspace') && sel) {
       this.deleteItem(sel.id);
       return true;
@@ -914,7 +1109,7 @@ export class LayoutView {
     if (ctrl && !e.shiftKey && !e.altKey) {
       const k = e.key.toLowerCase();
       if (k === 'd' && sel) {
-        A.addItem(app, A.cloneItem(app, sel, 0.25, 0.25));
+        A.addItem(app, A.cloneItem(app, sel, 0.25, 0.25), currentSheet(app)?.id);
         return true;
       }
       if (k === 'c' && sel) {
@@ -929,15 +1124,20 @@ export class LayoutView {
       }
       if (k === 'v' && clipboard) {
         const same = currentSheet(app)?.items.some((i) => i.id === clipboard!.id);
-        A.addItem(app, A.cloneItem(app, clipboard, same ? 0.25 : 0, same ? 0.25 : 0));
+        A.addItem(app, A.cloneItem(app, clipboard, same ? 0.25 : 0, same ? 0.25 : 0), currentSheet(app)?.id);
+        return true;
+      }
+      if (k === 'e' && sel) {
+        this.openSpec(sel);
         return true;
       }
     }
+    if (!ctrl && e.key === 'Enter' && sel) {
+      this.openSpec(sel);
+      return true;
+    }
     if (!ctrl && (e.key === 'PageUp' || e.key === 'PageDown')) {
-      const sheets = getLayout(app).sheets;
-      const i = sheets.findIndex((s) => s.id === currentSheet(app)?.id);
-      const next = sheets[i + (e.key === 'PageUp' ? -1 : 1)];
-      if (next) setCurrentSheet(next.id);
+      app.runCommand(e.key === 'PageUp' ? 'layout.prevSheet' : 'layout.nextSheet');
       return true;
     }
     if (!ctrl && !e.altKey && (e.key === '=' || e.key === '+')) {
@@ -955,61 +1155,22 @@ export class LayoutView {
     return false;
   }
 
+  /** Open Object on a layout item: a schedule's specification, else its properties. */
+  private openSpec(it: SheetItem): void {
+    if (it.kind === 'schedule') void scheduleSpecDialog(this.app, it.id);
+    else {
+      this.propsDirty = true;
+      this.renderProps();
+      this.propsEl.querySelector<HTMLElement>('input, select, textarea')?.focus();
+    }
+  }
+
   private deleteItem(id: string): void {
     editLayout(this.app, (l) => {
       const f = findItem(l, id);
       if (f) f.sheet.items.splice(f.index, 1);
     });
     selectItem(null);
-  }
-
-  private exportMenu(): void {
-    const sheets = getLayout(this.app).sheets;
-    const cur = currentSheet(this.app);
-    this.popMenu([
-      { label: `All sheets (${sheets.length})…`, run: () => void A.exportPdf(this.app, sheets, getLayout(this.app).titleBlock.project || 'Plans'), disabled: !sheets.length },
-      { label: cur ? `This sheet (${cur.number})…` : 'This sheet…', run: () => cur && void A.exportPdf(this.app, [cur], `${cur.number} ${cur.name}`), disabled: !cur },
-      { label: 'Floor plan only (quick)…', run: () => void A.quickPlanDialog(this.app, 'pdf') },
-    ]);
-  }
-
-  private printMenu(): void {
-    const sheets = getLayout(this.app).sheets;
-    const cur = currentSheet(this.app);
-    this.popMenu([
-      { label: `All sheets (${sheets.length})…`, run: () => void A.printSheets(this.app, sheets, getLayout(this.app).titleBlock.project || 'Plans'), disabled: !sheets.length },
-      { label: cur ? `This sheet (${cur.number})…` : 'This sheet…', run: () => cur && void A.printSheets(this.app, [cur], `${cur.number} ${cur.name}`), disabled: !cur },
-      { label: 'Floor plan only (quick)…', run: () => void A.quickPlanDialog(this.app, 'print') },
-    ]);
-  }
-
-  private popMenu(items: { label: string; run: () => void; disabled?: boolean }[]): void {
-    const active = document.activeElement as HTMLElement | null;
-    const anchor = active && this.root.contains(active) ? active : null;
-    const pop = h('div', 'popover lay-menu');
-    for (const it of items) {
-      const b = h('button', 'menu-item');
-      b.type = 'button';
-      b.disabled = !!it.disabled;
-      b.append(h('span', ''), h('span', 'menu-label', it.label), h('span', ''));
-      b.addEventListener('click', () => {
-        close();
-        it.run();
-      });
-      pop.append(b);
-    }
-    const close = (): void => {
-      pop.remove();
-      document.removeEventListener('pointerdown', outside, true);
-    };
-    const outside = (ev: Event): void => {
-      if (!pop.contains(ev.target as Node)) close();
-    };
-    document.body.append(pop);
-    const r = (anchor ?? this.root).getBoundingClientRect();
-    pop.style.top = `${r.bottom + 4}px`;
-    pop.style.left = `${Math.max(8, Math.min(r.right - 230, window.innerWidth - 240))}px`;
-    setTimeout(() => document.addEventListener('pointerdown', outside, true), 0);
   }
 
   async addImage(): Promise<void> {
@@ -1022,8 +1183,8 @@ export class LayoutView {
       const jpg = await toJpegDataUrl(url, 2400);
       const imageId = layoutId('img');
       setLayoutImage(this.app, imageId, jpg.url);
-      const sid = A.ensureSheet(this.app);
-      const sheet = getLayout(this.app).sheets.find((s) => s.id === sid)!;
+      const sid = currentSheet(this.app)?.id ?? A.ensureSheet(this.app);
+      const sheet = currentSheet(this.app)!;
       const area = A.drawableOf(this.app, sheet);
       const w = Math.min(3, area.w);
       const hh = (w * jpg.h) / jpg.w;
@@ -1053,32 +1214,32 @@ export class LayoutView {
     const sheet = currentSheet(app);
     if (!sheet) {
       el.append(h('h3', 'panel-title', 'Layout'));
-      el.append(h('p', 'muted hint', 'Create sheets to lay out floor plans, 3D views and schedules for printing.'));
-      renderSections(el, [this.titleBlockSection()]);
+      el.append(h('p', 'muted hint', 'Create pages to lay out floor plans, elevations, 3D views and schedules for printing.'));
+      renderSections(el, [D.titleBlockSection(app)]);
       return;
     }
     const sel = selectedItem(app);
     if (sel) {
       el.append(h('h3', 'panel-title', ITEM_LABELS[sel.kind]));
       renderSections(el, this.itemSections(sel));
+    } else if (sheet.id === MASTER_ID) {
+      el.append(h('h3', 'panel-title', 'Page Template (Page 0)'));
+      el.append(h('p', 'muted hint', 'Items drawn here appear on every page (unless a page turns the template off): border art, a logo, a stamp, general notes. Use the layout tools to draw them; text can use macros such as %sheet_number% and %page%.'));
+      renderSections(el, [D.titleBlockSection(app)]);
     } else {
-      el.append(h('h3', 'panel-title', `Sheet ${sheet.number}`));
+      el.append(h('h3', 'panel-title', `Page ${sheet.number}`));
       renderSections(el, this.sheetSections(sheet));
-      el.append(h('p', 'muted hint', 'Click an item on the sheet to edit it. Drag to move, use the handles to resize; Alt+drag pans a plan view inside its frame.'));
+      el.append(h('p', 'muted hint', 'Click an item on the page to edit it. Drag to move, use the handles to resize; Alt+drag pans a plan view inside its frame. Double-click a schedule for its specification.'));
     }
     el.scrollTop = scroll;
     if (this.focusTextField) {
       this.focusTextField = false;
-      const ta = el.querySelector('textarea');
+      const ta = el.querySelector('textarea') ?? el.querySelector<HTMLInputElement>('input[type="text"], input:not([type])');
       if (ta) {
         ta.focus();
         ta.select();
       }
     }
-  }
-
-  private titleBlockSection(): PropSection {
-    return { title: 'Title Block', order: 50, fields: [{ kind: 'button', label: 'Edit title block…', run: () => void A.titleBlockDialog(this.app) }] };
   }
 
   private sheetSections(sheet: Sheet): PropSection[] {
@@ -1089,14 +1250,26 @@ export class LayoutView {
         if (s) fn(s);
       });
     const { w, h: hh } = sheetSize(sheet.paper, sheet.orientation);
-    const d = getLayout(app).defaults;
     return [
       {
-        title: 'Sheet',
+        title: 'Page',
         order: 0,
         fields: [
-          { kind: 'text', label: 'Number', value: sheet.number, set: (v) => edit((s) => (s.number = v.trim() || s.number)) },
-          { kind: 'text', label: 'Name', value: sheet.name, set: (v) => edit((s) => (s.name = v.trim() || s.name)) },
+          {
+            kind: 'text',
+            label: 'Label',
+            value: sheet.number,
+            set: (v) =>
+              edit((s) => {
+                const t = v.trim();
+                if (!t) delete s.customNumber;
+                else {
+                  s.number = t;
+                  s.customNumber = true;
+                }
+              }),
+          },
+          { kind: 'text', label: 'Title', value: sheet.name, set: (v) => edit((s) => (s.name = v.trim() || s.name)) },
           { kind: 'select', label: 'Paper', value: sheet.paper, options: PAPERS.map((p) => ({ value: p.id, label: p.label })), set: (v) => A.setSheetPaper(app, sheet.id, v as PaperId) },
           {
             kind: 'select',
@@ -1108,29 +1281,19 @@ export class LayoutView {
             ],
             set: (v) => A.setSheetPaper(app, sheet.id, undefined, v as Orientation),
           },
-          { kind: 'info', label: 'Size', value: `${fmtIn(w)} × ${fmtIn(hh)}` },
-          {
-            kind: 'button',
-            label: 'Use this paper for all sheets',
-            run: () => A.setSheetPaper(app, sheet.id, sheet.paper, sheet.orientation, true),
-          },
+          { kind: 'info', label: 'Size', value: `${D.paperText(w)} × ${D.paperText(hh)}` },
+          { kind: 'checkbox', label: 'Show the page template (page 0)', value: !sheet.noMaster, set: (v) => edit((s) => (v ? delete s.noMaster : (s.noMaster = true))) },
+          { kind: 'button', label: 'Use this paper for all pages', run: () => A.setSheetPaper(app, sheet.id, sheet.paper, sheet.orientation, true) },
+          { kind: 'button', label: 'Layout Page Information…', run: () => void D.pageInfoDialog(app, sheet.id) },
         ],
       },
-      {
-        title: 'Border',
-        order: 10,
-        fields: [
-          { kind: 'select', label: 'Title strip', value: d.strip, options: A.stripOptions, set: (v) => editLayout(app, (l) => (l.defaults.strip = v as typeof d.strip)) },
-          A.paperLengthField('Margin', d.margin, (v) => editLayout(app, (l) => (l.defaults.margin = Math.max(0.1, Math.min(2, v)))), 0.1),
-        ],
-      },
-      this.titleBlockSection(),
+      D.titleBlockSection(app),
       {
         title: 'Output',
         order: 60,
         fields: [
-          { kind: 'button', label: 'Export this sheet as PDF…', run: () => void A.exportPdf(app, [sheet], `${sheet.number} ${sheet.name}`) },
-          { kind: 'button', label: 'Print this sheet…', run: () => void A.printSheets(app, [sheet], `${sheet.number} ${sheet.name}`) },
+          { kind: 'button', label: 'Export this page as PDF…', run: () => void A.exportPdf(app, [sheet], `${sheet.number} ${sheet.name}`) },
+          { kind: 'button', label: 'Print…', run: () => void D.layoutOutputDialog(app, 'print') },
         ],
       },
     ];
@@ -1145,11 +1308,21 @@ export class LayoutView {
       });
     const out: PropSection[] = [];
     const frameFields = (withSize: 'both' | 'width' | 'none'): Field[] => [
-      A.paperLengthField('X', it.x, (v) => edit((x) => (x.x = v))),
-      A.paperLengthField('Y', it.y, (v) => edit((x) => (x.y = v))),
-      ...(withSize !== 'none' ? [A.paperLengthField('Width', it.w, (v) => edit((x) => (x.w = Math.max(0.25, v))), 0.25)] : []),
-      ...(withSize === 'both' ? [A.paperLengthField('Height', it.h, (v) => edit((x) => (x.h = Math.max(0.25, v))), 0.25)] : []),
+      D.paperLengthField('X', it.x, (v) => edit((x) => (x.x = v))),
+      D.paperLengthField('Y', it.y, (v) => edit((x) => (x.y = v))),
+      ...(withSize !== 'none' ? [D.paperLengthField('Width', it.w, (v) => edit((x) => (x.w = Math.max(0.25, v))), 0.25)] : []),
+      ...(withSize === 'both' ? [D.paperLengthField('Height', it.h, (v) => edit((x) => (x.h = Math.max(0.25, v))), 0.25)] : []),
     ];
+    const weightField = (value: number, allowNone: boolean, set: (v: number) => void): Field => {
+      const weights = allowNone ? [0, ...LINE_WEIGHTS] : LINE_WEIGHTS;
+      return {
+        kind: 'select',
+        label: 'Line weight',
+        value: String(value),
+        options: [...weights.map((w) => ({ value: String(w), label: w === 0 ? 'No outline' : `${w} mm` })), ...(weights.includes(value) ? [] : [{ value: String(value), label: `${value} mm` }])],
+        set: (v) => set(Number(v)),
+      };
+    };
     switch (it.kind) {
       case 'plan': {
         const sc = scaleById(it.scale);
@@ -1161,7 +1334,7 @@ export class LayoutView {
               kind: 'select',
               label: 'Floor',
               value: it.levelId,
-              options: [...A.levelOptions(app), ...(app.store.level(it.levelId) ? [] : [{ value: it.levelId, label: '(deleted floor)' }])],
+              options: [...D.levelOptions(app), ...(app.store.level(it.levelId) ? [] : [{ value: it.levelId, label: '(deleted floor)' }])],
               set: (v) =>
                 edit((x) => {
                   if (x.kind !== 'plan') return;
@@ -1173,24 +1346,15 @@ export class LayoutView {
                   if (name && auto) x.title = planTitleFor(name);
                 }),
             },
-            {
-              kind: 'select',
-              label: 'Scale',
-              value: it.scale,
-              options: A.scaleOptions(),
-              set: (v) =>
-                edit((x) => {
-                  if (x.kind === 'plan') x.scale = v;
-                }),
-            },
-            { kind: 'select', label: 'Layer set', value: it.layerSetId ?? '', options: A.layerSetOptions(app), set: (v) => edit((x) => x.kind === 'plan' && (v ? (x.layerSetId = v) : delete x.layerSetId)) },
+            { kind: 'select', label: 'Scale', value: it.scale, options: D.scaleOptions(), set: (v) => edit((x) => x.kind === 'plan' && (x.scale = v)) },
+            { kind: 'select', label: 'Layer set', value: it.layerSetId ?? app.store.data.activeLayerSet, options: D.layerSetOptions(app, it.layerSetId), set: (v) => edit((x) => x.kind === 'plan' && (x.layerSetId = v)) },
             { kind: 'text', label: 'Title', value: it.title, set: (v) => edit((x) => x.kind === 'plan' && (x.title = v)) },
             { kind: 'checkbox', label: 'Show title and scale', value: it.showTitle, set: (v) => edit((x) => x.kind === 'plan' && (x.showTitle = v)) },
             { kind: 'checkbox', label: 'Frame border', value: !!it.border, set: (v) => edit((x) => x.kind === 'plan' && (x.border = v)) },
             { kind: 'checkbox', label: 'Black & white', value: !!it.mono, set: (v) => edit((x) => x.kind === 'plan' && (x.mono = v)) },
             { kind: 'button', label: 'Fit floor in frame (largest scale)', run: () => A.refitPlanView(app, it.id) },
             { kind: 'button', label: 'Centre floor in frame', run: () => A.centerPlanView(app, it.id) },
-            A.noteField(`1 paper inch = ${fmtPlan(1 / sc.ratio)} on the plan. Alt+drag pans the drawing inside its frame.`),
+            D.noteField(`1 paper inch = ${fmtPlan(1 / sc.ratio)} on the plan. The view keeps its layer set when the plan’s active set changes. Alt+drag pans the drawing inside its frame.`),
           ],
         });
         out.push({ title: 'Frame', order: 10, fields: frameFields('both') });
@@ -1198,6 +1362,7 @@ export class LayoutView {
       }
       case 'view3d': {
         const cams = app.store.data.cameras ?? [];
+        const st = linkedState(app, it);
         out.push({
           title: '3D View',
           order: 0,
@@ -1207,19 +1372,73 @@ export class LayoutView {
               label: 'Camera',
               value: it.cameraId ?? '',
               options: [{ value: '', label: 'Captured view' }, ...cams.map((c) => ({ value: c.id, label: c.name }))],
-              set: (v) => {
-                edit((x) => {
-                  if (x.kind === 'view3d') x.cameraId = v || null;
-                });
-                void A.refreshViews(app, [it.id]);
-              },
+              set: (v) => edit((x) => x.kind === 'view3d' && (x.cameraId = v || null)),
             },
-            { kind: 'button', label: 'Refresh rendering', primary: true, run: () => void A.refreshViews(app, [it.id]) },
+            {
+              kind: 'select',
+              label: 'Shown as',
+              value: it.style === 'lines' ? 'lines' : it.always ? 'always' : 'image',
+              options: [
+                { value: 'image', label: 'Live View — Update on Demand' },
+                { value: 'always', label: 'Live View — Always Update' },
+                { value: 'lines', label: 'Plot Lines' },
+              ],
+              set: (v) =>
+                edit((x) => {
+                  if (x.kind !== 'view3d') return;
+                  if (v === 'lines') x.style = 'lines';
+                  else delete x.style;
+                  if (v === 'always') x.always = true;
+                  else delete x.always;
+                }),
+            },
+            { kind: 'button', label: 'Update View', primary: true, run: () => void A.updateViews(app, [it.id]) },
             { kind: 'button', label: 'Use the current 3D view', run: () => void A.useCurrent3DView(app, it.id, currentPose(app)) },
             { kind: 'text', label: 'Title', value: it.title, set: (v) => edit((x) => x.kind === 'view3d' && (x.title = v)) },
             { kind: 'checkbox', label: 'Show title', value: it.showTitle, set: (v) => edit((x) => x.kind === 'view3d' && (x.showTitle = v)) },
             { kind: 'checkbox', label: 'Frame border', value: it.border !== false, set: (v) => edit((x) => x.kind === 'view3d' && (x.border = v)) },
-            A.noteField(renderedInfo(app, it)),
+            D.noteField(linkedInfo(st.result ? (st.stale ? 'out of date' : 'up to date') : st.pending ? 'updating' : 'not generated yet', linkedSize(it.id))),
+          ],
+        });
+        out.push({ title: 'Frame', order: 10, fields: frameFields('both') });
+        break;
+      }
+      case 'elevation': {
+        const st = linkedState(app, it);
+        const cams = (app.store.data.cameras ?? []).filter((c) => c.kind === 'orthographic');
+        out.push({
+          title: 'Elevation View',
+          order: 0,
+          fields: [
+            {
+              kind: 'select',
+              label: 'View',
+              value: it.cameraId ? `cam:${it.cameraId}` : it.side ?? 'front',
+              options: [
+                { value: 'front', label: 'Front elevation' },
+                { value: 'back', label: 'Rear elevation' },
+                { value: 'left', label: 'Left elevation' },
+                { value: 'right', label: 'Right elevation' },
+                ...cams.map((c) => ({ value: `cam:${c.id}`, label: `Saved view: ${c.name}` })),
+              ],
+              set: (v) =>
+                edit((x) => {
+                  if (x.kind !== 'elevation') return;
+                  if (v.startsWith('cam:')) {
+                    x.cameraId = v.slice(4);
+                    delete x.side;
+                  } else {
+                    x.side = v as NonNullable<typeof x.side>;
+                    delete x.cameraId;
+                  }
+                }),
+            },
+            { kind: 'select', label: 'Scale', value: it.scale, options: D.scaleOptions(), set: (v) => edit((x) => x.kind === 'elevation' && (x.scale = v)) },
+            { kind: 'button', label: 'Update View', primary: true, run: () => void A.updateViews(app, [it.id]) },
+            { kind: 'text', label: 'Title', value: it.title, set: (v) => edit((x) => x.kind === 'elevation' && (x.title = v)) },
+            { kind: 'checkbox', label: 'Show title and scale', value: it.showTitle, set: (v) => edit((x) => x.kind === 'elevation' && (x.showTitle = v)) },
+            { kind: 'checkbox', label: 'Frame border', value: !!it.border, set: (v) => edit((x) => x.kind === 'elevation' && (x.border = v)) },
+            D.noteField(`Plot Lines (${st.result ? (st.stale ? 'out of date — they update when printed or exported' : 'up to date') : 'generating'}). Draw dimensions over the view with the Manual Dimension tool: they measure at its scale.`),
           ],
         });
         out.push({ title: 'Frame', order: 10, fields: frameFields('both') });
@@ -1236,11 +1455,19 @@ export class LayoutView {
               label: 'Schedule',
               value: it.scheduleId,
               options: [...list.map((s) => ({ value: s.id, label: s.title })), ...(list.some((s) => s.id === it.scheduleId) ? [] : [{ value: it.scheduleId, label: `${it.scheduleId} (unavailable)` }])],
-              set: (v) => edit((x) => x.kind === 'schedule' && (x.scheduleId = v)),
+              set: (v) => edit((x) => x.kind === 'schedule' && ((x.scheduleId = v), delete x.spec)),
             },
+            { kind: 'button', label: 'Schedule Specification…', primary: true, run: () => void scheduleSpecDialog(app, it.id) },
             { kind: 'checkbox', label: 'Sum similar rows', value: it.sumSimilar, set: (v) => edit((x) => x.kind === 'schedule' && (x.sumSimilar = v)) },
             { kind: 'checkbox', label: 'Show title', value: it.showTitle, set: (v) => edit((x) => x.kind === 'schedule' && (x.showTitle = v)) },
-            { kind: 'number', label: 'Text size', value: it.fontSize, min: 4, max: 24, step: 0.5, unit: 'pt', set: (v) => edit((x) => x.kind === 'schedule' && (x.fontSize = v)) },
+            D.textSizeField('Text size', it.fontSize, (v) => edit((x) => x.kind === 'schedule' && (x.fontSize = v))),
+            {
+              kind: 'checkbox',
+              label: 'Wrapping (tables side by side)',
+              value: !!it.wrap,
+              set: (v) => edit((x) => x.kind === 'schedule' && (v ? (x.wrap = Math.max(1, x.h / 2)) : delete x.wrap)),
+            },
+            ...(it.wrap ? [D.paperLengthField('Max table height', it.wrap, (v) => edit((x) => x.kind === 'schedule' && (x.wrap = Math.max(0.75, v))), 0.75)] : []),
             {
               kind: 'button',
               label: 'Fit width to contents',
@@ -1249,66 +1476,138 @@ export class LayoutView {
                 edit((x) => (x.w = fresh.w));
               },
             },
+            D.noteField('Drag the diamond handle on the bottom edge up to wrap the schedule into side-by-side tables.'),
           ],
         });
         out.push({ title: 'Position', order: 10, fields: frameFields('width') });
         break;
       }
+      case 'table':
+        out.push({
+          title: it.table === 'pages' ? 'Layout Page Table' : 'Layout Revision Table',
+          order: 0,
+          fields: [
+            { kind: 'checkbox', label: 'Show title', value: it.showTitle, set: (v) => edit((x) => x.kind === 'table' && (x.showTitle = v)) },
+            D.textSizeField('Text size', it.fontSize, (v) => edit((x) => x.kind === 'table' && (x.fontSize = v))),
+            ...(it.table === 'revisions' ? [{ kind: 'button', label: 'Add Layout Revision…', run: () => void D.revisionDialog(app) } as Field] : []),
+            D.noteField(it.table === 'pages' ? 'Lists every page whose Layout Page Information includes it in the table.' : 'Lists the revisions of the page it is on (placed on page 0, each page lists its own).'),
+          ],
+        });
+        out.push({ title: 'Position', order: 10, fields: frameFields('width') });
+        break;
       case 'text':
         out.push({
           title: 'Text',
           order: 0,
           fields: [
             { kind: 'text', label: 'Text', value: it.text, multiline: true, set: (v) => edit((x) => x.kind === 'text' && (x.text = v)) },
-            A.noteField('Macros: %project% %address% %client% %designer% %company% %date% %page% %numpages% %sheet_name% %sheet_number% %scale%. Ctrl+Enter applies.'),
-            { kind: 'number', label: 'Size', value: it.fontSize, min: 3, max: 144, step: 1, unit: 'pt', set: (v) => edit((x) => x.kind === 'text' && (x.fontSize = v)) },
+            D.noteField('Macros: %project% %address% %client% %designer% %company% %date% %page% %numpages% %sheet_name% %sheet_number% %scale%. Ctrl+Enter applies.'),
+            D.textSizeField('Character height', it.fontSize, (v) => edit((x) => x.kind === 'text' && (x.fontSize = v))),
             { kind: 'checkbox', label: 'Bold', value: !!it.bold, set: (v) => edit((x) => x.kind === 'text' && (x.bold = v)) },
             {
               kind: 'select',
-              label: 'Align',
+              label: 'Justification',
               value: it.align ?? 'left',
               options: [
                 { value: 'left', label: 'Left' },
-                { value: 'center', label: 'Centre' },
+                { value: 'center', label: 'Center' },
                 { value: 'right', label: 'Right' },
               ],
               set: (v) => edit((x) => x.kind === 'text' && (x.align = v as TextItem['align'])),
             },
-            { kind: 'color', label: 'Colour', value: it.color ?? '#000000', set: (v) => edit((x) => x.kind === 'text' && (x.color = v)) },
+            { kind: 'color', label: 'Color', value: it.color ?? '#000000', set: (v) => edit((x) => x.kind === 'text' && (x.color = v)) },
             { kind: 'checkbox', label: 'Box around text', value: !!it.border, set: (v) => edit((x) => x.kind === 'text' && (x.border = v)) },
           ],
         });
         out.push({ title: 'Position', order: 10, fields: frameFields('width') });
         break;
-      case 'image':
+      case 'callout':
         out.push({
-          title: 'Image',
+          title: 'Callout',
           order: 0,
           fields: [
-            { kind: 'button', label: 'Replace image…', run: () => void this.replaceImage(it.id) },
+            {
+              kind: 'select',
+              label: 'Shape',
+              value: it.shape,
+              options: [
+                { value: 'split', label: 'Circle, split (detail / page)' },
+                { value: 'circle', label: 'Circle' },
+                { value: 'hexagon', label: 'Hexagon' },
+                { value: 'box', label: 'Box' },
+              ],
+              set: (v) => edit((x) => x.kind === 'callout' && (x.shape = v as CalloutItem['shape'])),
+            },
+            { kind: 'text', label: it.shape === 'split' ? 'Upper text' : 'Text', value: it.text, set: (v) => edit((x) => x.kind === 'callout' && (x.text = v)) },
+            ...(it.shape === 'split' ? [{ kind: 'text', label: 'Lower text', value: it.sub ?? '', set: (v: string) => edit((x) => x.kind === 'callout' && (x.sub = v)) } as Field] : []),
+            D.textSizeField('Character height', it.fontSize, (v) => edit((x) => x.kind === 'callout' && (x.fontSize = v))),
+            weightField(it.weight, false, (v) => edit((x) => x.kind === 'callout' && (x.weight = v))),
+          ],
+        });
+        out.push({ title: 'Frame', order: 10, fields: frameFields('both') });
+        break;
+      case 'dim': {
+        const views = (currentSheet(app)?.items ?? []).some((v) => v.kind === 'plan' || v.kind === 'elevation');
+        out.push({
+          title: 'Dimension',
+          order: 0,
+          fields: [
+            {
+              kind: 'select',
+              label: 'Measures',
+              value: it.measure ?? 'auto',
+              options: [
+                { value: 'auto', label: views ? 'At the scale of the view under it' : 'Automatic (view under it, else the page)' },
+                { value: 'page', label: 'The page (paper inches)' },
+                ...D.scaleOptions().map((s) => ({ value: s.value, label: `At ${s.label}` })),
+              ],
+              set: (v) => edit((x) => x.kind === 'dim' && (x.measure = v)),
+            },
+            D.paperLengthField('Offset', it.offset, (v) => edit((x) => x.kind === 'dim' && (x.offset = v))),
+            D.textSizeField('Number height', it.fontSize, (v) => edit((x) => x.kind === 'dim' && (x.fontSize = v))),
+          ],
+        });
+        out.push({
+          title: 'Ends',
+          order: 10,
+          fields: [
+            D.paperLengthField('Start X', it.x, (v) => edit((x) => ((x.w += x.x - v), (x.x = v)))),
+            D.paperLengthField('Start Y', it.y, (v) => edit((x) => ((x.h += x.y - v), (x.y = v)))),
+            D.paperLengthField('End X', it.x + it.w, (v) => edit((x) => (x.w = v - x.x))),
+            D.paperLengthField('End Y', it.y + it.h, (v) => edit((x) => (x.h = v - x.y))),
+          ],
+        });
+        break;
+      }
+      case 'image':
+        out.push({
+          title: 'Picture',
+          order: 0,
+          fields: [
+            { kind: 'button', label: 'Replace picture…', run: () => void this.replaceImage(it.id) },
             { kind: 'checkbox', label: 'Frame border', value: !!it.border, set: (v) => edit((x) => x.kind === 'image' && (x.border = v)) },
-            A.noteField('Corner handles keep the proportions.'),
+            D.noteField('Corner handles keep the proportions.'),
           ],
         });
         out.push({ title: 'Frame', order: 10, fields: frameFields('both') });
         break;
       case 'line':
-      case 'rect': {
-        const weights = it.kind === 'rect' ? [0, ...LINE_WEIGHTS] : LINE_WEIGHTS;
+      case 'rect':
+      case 'circle':
+      case 'cloud': {
         const fields: Field[] = [
-          {
-            kind: 'select',
-            label: 'Line weight',
-            value: String(it.weight),
-            options: [...weights.map((w) => ({ value: String(w), label: w === 0 ? 'No outline' : `${w} mm` })), ...(weights.includes(it.weight) ? [] : [{ value: String(it.weight), label: `${it.weight} mm` }])],
-            set: (v) => edit((x) => (x.kind === 'line' || x.kind === 'rect') && (x.weight = Number(v))),
-          },
-          { kind: 'color', label: 'Colour', value: it.color, set: (v) => edit((x) => (x.kind === 'line' || x.kind === 'rect') && (x.color = v)) },
+          weightField(it.weight, it.kind === 'rect' || it.kind === 'circle', (v) => edit((x) => (x.kind === 'line' || x.kind === 'rect' || x.kind === 'circle' || x.kind === 'cloud') && (x.weight = v))),
+          { kind: 'color', label: 'Color', value: it.color, set: (v) => edit((x) => (x.kind === 'line' || x.kind === 'rect' || x.kind === 'circle' || x.kind === 'cloud') && (x.color = v)) },
         ];
-        if (it.kind === 'line') fields.push({ kind: 'checkbox', label: 'Dashed', value: !!it.dash, set: (v) => edit((x) => x.kind === 'line' && (x.dash = v)) });
-        else {
-          fields.push({ kind: 'checkbox', label: 'Filled', value: !!it.fill, set: (v) => edit((x) => x.kind === 'rect' && (v ? (x.fill = x.fill ?? '#e8e6e0') : delete x.fill)) });
-          if (it.fill) fields.push({ kind: 'color', label: 'Fill colour', value: it.fill, set: (v) => edit((x) => x.kind === 'rect' && (x.fill = v)) });
+        if (it.kind === 'line') {
+          fields.push(
+            { kind: 'checkbox', label: 'Dashed', value: !!it.dash, set: (v) => edit((x) => x.kind === 'line' && (x.dash = v)) },
+            { kind: 'checkbox', label: 'Arrow at start', value: !!it.arrowStart, set: (v) => edit((x) => x.kind === 'line' && (v ? (x.arrowStart = true) : delete x.arrowStart)) },
+            { kind: 'checkbox', label: 'Arrow at end', value: !!it.arrowEnd, set: (v) => edit((x) => x.kind === 'line' && (v ? (x.arrowEnd = true) : delete x.arrowEnd)) },
+          );
+        } else if (it.kind === 'rect' || it.kind === 'circle') {
+          fields.push({ kind: 'checkbox', label: 'Filled', value: !!it.fill, set: (v) => edit((x) => (x.kind === 'rect' || x.kind === 'circle') && (v ? (x.fill = x.fill ?? '#e8e6e0') : delete x.fill)) });
+          if (it.fill) fields.push({ kind: 'color', label: 'Fill color', value: it.fill, set: (v) => edit((x) => (x.kind === 'rect' || x.kind === 'circle') && (x.fill = v)) });
         }
         out.push({ title: ITEM_LABELS[it.kind], order: 0, fields });
         out.push({
@@ -1317,10 +1616,10 @@ export class LayoutView {
           fields:
             it.kind === 'line'
               ? [
-                  A.paperLengthField('Start X', it.x, (v) => edit((x) => ((x.w += x.x - v), (x.x = v)))),
-                  A.paperLengthField('Start Y', it.y, (v) => edit((x) => ((x.h += x.y - v), (x.y = v)))),
-                  A.paperLengthField('End X', it.x + it.w, (v) => edit((x) => (x.w = v - x.x))),
-                  A.paperLengthField('End Y', it.y + it.h, (v) => edit((x) => (x.h = v - x.y))),
+                  D.paperLengthField('Start X', it.x, (v) => edit((x) => ((x.w += x.x - v), (x.x = v)))),
+                  D.paperLengthField('Start Y', it.y, (v) => edit((x) => ((x.h += x.y - v), (x.y = v)))),
+                  D.paperLengthField('End X', it.x + it.w, (v) => edit((x) => (x.w = v - x.x))),
+                  D.paperLengthField('End Y', it.y + it.h, (v) => edit((x) => (x.h = v - x.y))),
                 ]
               : frameFields('both'),
         });
@@ -1333,7 +1632,7 @@ export class LayoutView {
       fields: [
         { kind: 'button', label: 'Bring to front', run: () => reorder(app, it.id, 'front') },
         { kind: 'button', label: 'Send to back', run: () => reorder(app, it.id, 'back') },
-        { kind: 'button', label: 'Duplicate (Ctrl+D)', run: () => A.addItem(app, A.cloneItem(app, it, 0.25, 0.25)) },
+        { kind: 'button', label: 'Duplicate (Ctrl+D)', run: () => A.addItem(app, A.cloneItem(app, it, 0.25, 0.25), currentSheet(app)?.id) },
         { kind: 'button', label: 'Delete (Del)', danger: true, run: () => this.deleteItem(it.id) },
       ],
     });
@@ -1383,8 +1682,27 @@ function constrain45(from: P, to: P): P {
   return { x: from.x + Math.cos(a) * L, y: from.y + Math.sin(a) * L };
 }
 
-function fmtIn(v: number): string {
-  return `${Math.round(v * 100) / 100}"`;
+function segDist(p: P, a: P, b: P): number {
+  const L2 = (b.x - a.x) ** 2 + (b.y - a.y) ** 2;
+  const t = L2 > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / L2)) : 0;
+  return Math.hypot(p.x - (a.x + t * (b.x - a.x)), p.y - (a.y + t * (b.y - a.y)));
+}
+
+/** A dimension's dimension line on the page. */
+function dimLine(it: DimItem): [P, P] {
+  const len = Math.hypot(it.w, it.h) || 1;
+  const nx = it.h / len;
+  const ny = -it.w / len;
+  return [
+    { x: it.x + nx * it.offset, y: it.y + ny * it.offset },
+    { x: it.x + it.w + nx * it.offset, y: it.y + it.h + ny * it.offset },
+  ];
+}
+
+function dimOffsetPoint(it: Extract<SheetItem, { kind: 'line' | 'dim' }>): P {
+  if (it.kind !== 'dim') return { x: it.x, y: it.y };
+  const [a, b] = dimLine(it);
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 }
 
 function fmtPlan(inches: number): string {
@@ -1392,10 +1710,13 @@ function fmtPlan(inches: number): string {
   return Number.isInteger(Math.round(ft * 100) / 100) ? `${Math.round(ft)}'` : `${Math.round(inches)}"`;
 }
 
-function renderedInfo(app: App, it: View3DItem): string {
-  const src = it.imageId ? app.store.data.layoutImages?.[it.imageId] : undefined;
-  if (!src) return 'Not rendered yet.';
-  return `Rendered image ${Math.round((src.length * 0.75) / 1024)} KB. Refresh after changing the model.`;
+function linkedInfo(state: string, bytes: number): string {
+  const size = bytes ? ` · ${Math.round(bytes / 1024)} KB in memory` : '';
+  return `Linked view: ${state}${size}. Rendered from the model when shown, printed or exported; never stored in the plan file.`;
+}
+
+function escapeText(s: string): string {
+  return s.replace(/[<&>]/g, (c) => ({ '<': '&lt;', '&': '&amp;', '>': '&gt;' })[c]!);
 }
 
 // Workspace view plumbing ------------------------------------------------------
@@ -1404,19 +1725,27 @@ let active: LayoutView | null = null;
 
 export function mountLayout(app: App, el: HTMLElement): void {
   active?.dispose();
-  active = new LayoutView(app);
-  el.append(active.root);
-  active.render();
+  const view = new LayoutView(app);
+  active = view;
+  el.append(view.root);
+  setPlacer((item, sheetId) => (active === view ? view.beginPlace(item, sheetId) : false));
+  view.render();
   requestAnimationFrame(() => active?.fitView());
 }
 
 export function unmountLayout(): void {
   active?.dispose();
   active = null;
+  setPlacer(null);
 }
 
 export function layoutKeyDown(e: KeyboardEvent): boolean {
   return active ? active.keyDown(e) : false;
+}
+
+/** A plan tool chosen while the layout tab is active. */
+export function layoutTakeTool(id: string): boolean {
+  return active ? active.takeTool(id) : false;
 }
 
 /** Re-render the open layout view (no-op when it isn't showing). */
@@ -1427,28 +1756,3 @@ export function refreshLayoutView(props = true): void {
 export function activeLayoutView(): LayoutView | null {
   return active;
 }
-
-
-// ---------------------------------------------------------------- Layout toolbar commands (Chief's Layout row 2)
-
-const onLayout = (): boolean => !!active;
-for (const [mode, label, desc] of [
-  ['text', 'Layout Text', 'Click on the sheet to place a text box.'],
-  ['line', 'Layout Line', 'Drag on the sheet to draw a line.'],
-  ['rect', 'Layout Box', 'Drag on the sheet to draw a rectangle.'],
-] as const) {
-  registerCommand({
-    id: `layout.draw.${mode}`,
-    label,
-    menu: 'Tools/Layout',
-    order: 630,
-    description: desc,
-    enabled: onLayout,
-    checked: () => active?.tool === mode,
-    run: () => active?.setTool(active.tool === mode ? 'select' : mode),
-  });
-}
-registerCommand({ id: 'layout.addImage', label: 'Add Image…', menu: 'Tools/Layout', order: 614, description: 'Add an image or logo to the sheet.', enabled: onLayout, run: () => void active?.addImage() });
-registerCommand({ id: 'layout.zoomIn', label: 'Zoom In (Layout)', menu: 'Tools/Layout', order: 640, enabled: onLayout, run: () => active?.zoomBy(1.25) });
-registerCommand({ id: 'layout.zoomOut', label: 'Zoom Out (Layout)', menu: 'Tools/Layout', order: 641, enabled: onLayout, run: () => active?.zoomBy(1 / 1.25) });
-registerCommand({ id: 'layout.fitSheet', label: 'Fill Window (Layout)', menu: 'Tools/Layout', order: 642, description: 'Fit the sheet to the window.', enabled: onLayout, run: () => active?.fitView() });

@@ -15,6 +15,13 @@ declare module '../../core/registry' {
     /** Report the column's sum in a Totals row (numeric values only). */
     total?: boolean;
   }
+  interface Schedule {
+    /**
+     * Columns the rows also carry that are not shown by default: offered in
+     * the Schedule Specification's Columns to Include list.
+     */
+    extraColumns?: ScheduleColumn[];
+  }
 }
 
 export type Cell = string | number;
@@ -32,6 +39,8 @@ export interface ScheduleTable {
   rows: string[][];
   /** Display text of the Totals row, or null when no column totals. */
   totals: string[] | null;
+  /** Display Column Headings (default true). */
+  headings?: boolean;
 }
 
 export interface TableOptions {

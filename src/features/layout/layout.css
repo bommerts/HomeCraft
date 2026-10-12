@@ -279,3 +279,169 @@
   font-size: 12px;
   line-height: 1.4;
 }
+
+/* Page list thumbnails: border, title strip and item frames on white paper. */
+.lay-sheet-thumb svg {
+  display: block;
+}
+.lay-sheet-thumb rect {
+  fill: none;
+  stroke: #8c887d;
+  stroke-width: 0.6;
+}
+.lay-sheet-thumb rect.ts {
+  fill: #e8e5dc;
+  stroke: none;
+}
+.lay-sheet-thumb rect.tv {
+  fill: #c9d9ee;
+  stroke: #6f8fb8;
+}
+.lay-sheet-thumb rect.tp {
+  fill: #d7d2c6;
+  stroke: #8c887d;
+}
+.lay-sheet-thumb rect.tt {
+  fill: #ede7d5;
+  stroke: #a39770;
+}
+.lay-sheet-thumb rect.tc {
+  stroke: #5b5850;
+}
+.lay-sheet.master .lay-sheet-num {
+  color: var(--muted);
+}
+
+/* Print / Export PDF / Print Preview dialogs: a live page preview above the options. */
+.lay-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin-bottom: 8px;
+}
+.lay-preview-page {
+  background: #6f6d68;
+  padding: 10px;
+  border-radius: 4px;
+  display: flex;
+  justify-content: center;
+}
+.lay-preview-page svg {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: 38vh;
+  background: #fff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+.lay-output-wide .lay-preview-page svg {
+  height: 62vh;
+}
+.lay-preview-cap {
+  font-size: 12px;
+}
+.lay-preview-nav {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+/* Schedule Specification dialog */
+.spec-dialog .spec-grid {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 12px;
+}
+.spec-dialog .spec-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.spec-dialog .spec-group {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 6px 10px 10px;
+  margin: 0;
+  min-width: 0;
+}
+.spec-dialog .spec-group legend {
+  padding: 0 4px;
+  font-weight: 600;
+}
+.spec-dialog .spec-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.spec-dialog .spec-row {
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+.spec-dialog input[type='text'],
+.spec-dialog input[type='number'],
+.spec-dialog select:not(.spec-list) {
+  min-width: 0;
+  height: 24px;
+  padding: 1px 6px;
+  background: var(--field-bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font: inherit;
+}
+.spec-dialog .spec-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 120px;
+  overflow: auto;
+  padding: 4px 6px;
+  border: 1px solid var(--line-2);
+  border-radius: 3px;
+  background: var(--field-bg);
+}
+.spec-dialog .spec-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 18px;
+}
+.spec-dialog .spec-note {
+  margin: 0;
+  font-size: 12px;
+}
+.spec-dialog .spec-lists {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.spec-dialog .spec-listcol {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.spec-dialog .spec-list-cap {
+  font-size: 12px;
+  color: var(--muted);
+}
+.spec-dialog .spec-list {
+  width: 100%;
+  min-height: 170px;
+  background: var(--field-bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+.spec-dialog .spec-list-btns {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.spec-dialog .spec-list-btns button {
+  white-space: nowrap;
+}

@@ -9,8 +9,10 @@
 import type { App } from '../../core/app';
 import type { SavedCamera } from '../../core/shared';
 import { framedPose, poseOfCamera, renderPose, renderSize } from './capture';
+import type { LinkedView } from './compose-views';
+import { jpegDataUrlSize } from './images';
 import type { CameraPose, ElevationItem, View3DItem } from './model';
-import { computePlotLines, poseCamera, sideCamera, type PlotCamera, type PlotLines } from './plotlines';
+import { computePlotLines, poseCamera, sideCamera, viewPoint, type PlotCamera, type PlotLines } from './plotlines';
 import { modelRev } from './state';
 
 export interface LinkedResult {
@@ -20,6 +22,8 @@ export interface LinkedResult {
   rev: number;
   image?: { src: string; w: number; h: number };
   lines?: PlotLines;
+  /** Plot Lines of a 3D view: the view-plane point at the frame centre and the half height shown. */
+  view?: { cx: number; cy: number; halfH: number };
   /** Loaded from an older file (shown until updated). */
   legacy?: boolean;
 }
@@ -52,7 +56,10 @@ export function clearLinked(): void {
 
 /** Renders of an older file's 3D views, shown until each view is updated. */
 export function seedLegacy(images: Map<string, string>): void {
-  for (const [id, src] of images) cache.set(id, { sig: '', rev: -1, image: { src, w: 0, h: 0 }, legacy: true });
+  for (const [id, src] of images) {
+    const size = jpegDataUrlSize(src) ?? { w: 4, h: 3 };
+    cache.set(id, { sig: '', rev: -1, image: { src, w: size.w, h: size.h }, legacy: true });
+  }
 }
 
 /** Copy a render to a duplicated item. */
@@ -110,7 +117,18 @@ function specFor(app: App, it: LinkedItem): Spec {
   if (it.style === 'lines') {
     return {
       sig: `lines|${poseKey(pose)}|${clipKey(clip)}|${aspect.toFixed(3)}`,
-      make: () => ({ sig: '', rev: 0, lines: computePlotLines(app, poseCamera(pose, clip, aspect)) }),
+      make: () => {
+        const cam = poseCamera(pose, clip, aspect);
+        let view: LinkedResult['view'];
+        if (pose.kind === 'orthographic') {
+          const c = viewPoint(cam, pose.target);
+          view = { cx: c.x, cy: c.y, halfH: Math.max(pose.fov, 1) / 2 };
+        } else view = { cx: 0, cy: 0, halfH: Math.tan(((Math.max(5, Math.min(120, pose.fov || 55)) * Math.PI) / 180) / 2) };
+        const hw = view.halfH * aspect * 1.05;
+        const hh = view.halfH * 1.05;
+        const lines = computePlotLines(app, cam, { window: [view.cx - hw, view.cy - hh, view.cx + hw, view.cy + hh] });
+        return { sig: '', rev: 0, lines, view };
+      },
     };
   }
   const size = renderSize(Math.abs(it.w), Math.abs(it.h));
@@ -221,6 +239,20 @@ export async function updateLinked(app: App, items: LinkedItem[], opts: { onlyMi
 export async function forceUpdate(app: App, items: LinkedItem[]): Promise<void> {
   for (const it of items) cache.delete(it.id);
   await updateLinked(app, items);
+}
+
+/** A linked item's content for the composer; with `request`, missing or changed views are queued. */
+export function linkedView(app: App, it: LinkedItem, request = false): LinkedView | null {
+  const s = linkedState(app, it, request);
+  const r = s.result;
+  if (!r) return s.pending ? { stale: false, pending: true } : null;
+  return {
+    ...(r.image && r.image.w > 0 ? { image: r.image } : {}),
+    ...(r.lines ? { lines: r.lines } : {}),
+    ...(r.view ? { view: r.view } : {}),
+    stale: s.stale,
+    pending: s.pending,
+  };
 }
 
 /** Approximate memory the renders hold, for the item's info line. */
