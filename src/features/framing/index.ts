@@ -218,7 +218,9 @@ registerPick3D({
     // Vertex order is never changed (an index added later may be), so the vertex tells the triangle.
     const m = tris?.[Math.floor(hit.face.a / 3)];
     if (!m || !isAutoMember(m)) return false;
-    app.select(autoRef(m));
+    // Stay on the current floor (a floor platform's joists belong to the floor below, and going
+    // there would hide the floor they carry in 3D).
+    app.editor.setSelection(autoRef(m));
     return true;
   },
 });
