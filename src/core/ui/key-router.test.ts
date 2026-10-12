@@ -357,6 +357,31 @@ describe('the menu bar and Alt (kb-08)', () => {
 
   const alt = (type: 'down' | 'up'): KeyboardEvent => ({ ...keyEvent('Alt', { alt: type === 'down', code: 'AltLeft' }), key: 'Alt' }) as KeyboardEvent;
 
+  /** installChiefHotkeys on the harness app: `win` fires the window listeners it added, `altUp` an Alt keyup through them. */
+  function nativeAlt(t: TestEditor): { win: (type: string, e: object) => void; altUp: () => KeyboardEvent } {
+    const g = globalThis as any;
+    const added: { type: string; fn: (e: unknown) => void }[] = [];
+    const add = g.addEventListener;
+    g.addEventListener = (type: string, fn: (e: unknown) => void, opt?: unknown): void => {
+      added.push({ type, fn });
+      add(type, fn, opt);
+    };
+    try {
+      router.installChiefHotkeys(t.app);
+    } finally {
+      g.addEventListener = add;
+    }
+    const win = (type: string, e: object): void => {
+      for (const l of added) if (l.type === type) l.fn(e);
+    };
+    const altUp = (): KeyboardEvent => {
+      const e = { ...keyEvent('Alt', { code: 'AltLeft' }), key: 'Alt' } as KeyboardEvent;
+      win('keyup', e);
+      return e;
+    };
+    return { win, altUp };
+  }
+
   it('focuses the menu bar on a lone Alt tap, but not when Alt is tapped during a drag', async () => {
     const t = await createTestEditor();
     const { bar, doc } = await menuBar(t);
@@ -377,23 +402,7 @@ describe('the menu bar and Alt (kb-08)', () => {
 
   it('keeps Alt during a drag from the native menu bar (the key is used)', async () => {
     const t = await createTestEditor();
-    const g = globalThis as any;
-    const added: { type: string; fn: (e: unknown) => void }[] = [];
-    const add = g.addEventListener;
-    g.addEventListener = (type: string, fn: (e: unknown) => void, opt?: unknown): void => {
-      added.push({ type, fn });
-      add(type, fn, opt);
-    };
-    try {
-      router.installChiefHotkeys(t.app);
-    } finally {
-      g.addEventListener = add;
-    }
-    const altUp = (): KeyboardEvent => {
-      const e = { ...keyEvent('Alt', { code: 'AltLeft' }), key: 'Alt' } as KeyboardEvent;
-      for (const l of added) if (l.type === 'keyup') l.fn(e);
-      return e;
-    };
+    const { win, altUp } = nativeAlt(t);
     expect(altUp().defaultPrevented).toBe(false);
     wallSelected(t);
     t.move(P(120, 0), { buttons: 0 });
@@ -401,9 +410,9 @@ describe('the menu bar and Alt (kb-08)', () => {
     t.move(P(120, 40));
     expect(altUp().defaultPrevented).toBe(true);
     t.up(P(120, 40));
-    for (const l of added) if (l.type === 'pointerdown') l.fn({ buttons: 1 });
+    win('pointerdown', { buttons: 1 });
     expect(altUp().defaultPrevented).toBe(true);
-    for (const l of added) if (l.type === 'pointerup') l.fn({ buttons: 0 });
+    win('pointerup', { buttons: 0 });
     expect(altUp().defaultPrevented).toBe(false);
   });
 
@@ -422,6 +431,35 @@ describe('the menu bar and Alt (kb-08)', () => {
     expect(held.defaultPrevented).toBe(false);
     expect(press(t, 'l', { alt: true, repeat: true }).defaultPrevented).toBe(true);
     expect(t.app.tool).toBe('select');
+  });
+
+  it('gets over a pointer release it never saw on the next mouse move', async () => {
+    const t = await createTestEditor();
+    const { bar, doc } = await menuBar(t);
+    // A window listener (a section view's annotation tool) stopped the release on its way to the bar.
+    doc('pointerdown', { target: t.editor.canvas, buttons: 1 });
+    doc('pointermove', { target: t.editor.canvas, buttons: 0 });
+    bar.onKeyDown(alt('down'));
+    bar.onKeyUp(alt('up'));
+    expect(bar.isOpen).toBe(true);
+    bar.close();
+    // A move with the button still held is still a drag.
+    doc('pointerdown', { target: t.editor.canvas, buttons: 1 });
+    doc('pointermove', { target: t.editor.canvas, buttons: 1 });
+    bar.onKeyDown(alt('down'));
+    bar.onKeyUp(alt('up'));
+    expect(bar.isOpen).toBe(false);
+  });
+
+  it('lets Alt reach the native menu bar again after a lost pointer release, on the next mouse move', async () => {
+    const t = await createTestEditor();
+    const { win, altUp } = nativeAlt(t);
+    win('pointerdown', { buttons: 1 });
+    win('pointermove', { buttons: 1 });
+    expect(altUp().defaultPrevented).toBe(true);
+    // The release never came (stopped by another window listener, or let go outside the window).
+    win('pointermove', { buttons: 0 });
+    expect(altUp().defaultPrevented).toBe(false);
   });
 });
 

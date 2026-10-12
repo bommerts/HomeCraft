@@ -411,8 +411,10 @@ export function installChiefHotkeys(app: App): void {
   });
   // Alt held or tapped during a drag belongs to the drag (Chief's Alternate behaviour): it never
   // hands the keyboard to the native menu bar (the HTML menu bar checks the same in menus.ts).
+  // Moves re-read the buttons too, so a release another listener stopped (or let go outside the
+  // window) never leaves Alt kept from the native menu bar.
   let buttons = 0;
-  for (const type of ['pointerdown', 'pointerup', 'pointercancel'] as const) window.addEventListener(type, (e) => (buttons = e.buttons), true);
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const) window.addEventListener(type, (e) => (buttons = e.buttons), true);
   window.addEventListener('blur', () => (buttons = 0));
   for (const type of ['keydown', 'keyup'] as const)
     window.addEventListener(type, (e) => {

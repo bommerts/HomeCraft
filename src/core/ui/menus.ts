@@ -334,10 +334,13 @@ export class MenuBar {
       },
       true,
     );
-    // Alt pressed or released during a drag is part of the drag, not a lone Alt tap.
+    // Alt pressed or released during a drag is part of the drag, not a lone Alt tap. Every move
+    // also re-reads the buttons: a release stopped by another window listener (a section view's
+    // annotation tool) or let go outside the window never leaves the bar thinking a drag goes on.
     document.addEventListener(
       'pointermove',
       (e) => {
+        this.pointerHeld = e.buttons !== 0;
         if (e.buttons !== 0) this.altArmed = false;
       },
       true,
