@@ -231,6 +231,8 @@ describe('connect fixtures in a house', () => {
       d.mepRuns = runs;
       d.mepAuto = { L1: { plumbing: { opts: { ...ALL } as Record<string, unknown>, sig: plumbingSignature(d, 'L1') } } };
     });
+    // The plan keeps a short hash, not the whole wall and fixture list.
+    expect(store.data.mepAuto!.L1.plumbing!.sig.length).toBeLessThan(16);
     const drainEnds = () => JSON.stringify(app.store.data.mepRuns!.filter((r) => r.kind === 'drain').map((r) => r.pts[0]));
     const before = drainEnds();
     store.commit((d) => {

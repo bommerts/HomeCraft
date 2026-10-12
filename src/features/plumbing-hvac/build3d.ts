@@ -192,6 +192,13 @@ const KEEP = new Set(['plumbing', 'hvac']);
 const EDGED = new Set(['walls', 'roof', 'floors', 'stairs', 'foundation']);
 /** No edge lines for very heavy meshes. */
 const MAX_EDGE_TRIANGLES = 60000;
+/** Edge geometries of the current X-ray build: the core disposes only meshes, so they are freed here. */
+const edgeGeometries: THREE.BufferGeometry[] = [];
+
+/** Free the X-ray edge lines of the previous build (call after each rebuild, before applyXray). */
+export function disposeXrayEdges(): void {
+  for (const g of edgeGeometries.splice(0)) g.dispose();
+}
 
 /**
  * Ghost the building meshes under `root` (call after each rebuild while X-ray
@@ -236,7 +243,9 @@ export function applyXray(root: THREE.Object3D, ground?: THREE.Mesh, lookOf: (ob
     if (!EDGED.has(layer) || !mesh.geometry) continue;
     const tris = (mesh.geometry.index?.count ?? mesh.geometry.getAttribute('position')?.count ?? 0) / 3;
     if (tris > MAX_EDGE_TRIANGLES) continue;
-    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(mesh.geometry, 30), EDGE);
+    const edgeGeo = new THREE.EdgesGeometry(mesh.geometry, 30);
+    edgeGeometries.push(edgeGeo);
+    const edges = new THREE.LineSegments(edgeGeo, EDGE);
     edges.name = 'mep-xray-edges';
     edges.raycast = noRaycast;
     mesh.add(edges);

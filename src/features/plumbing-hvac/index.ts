@@ -23,7 +23,7 @@ import {
   registerToolGroup,
 } from '../../core/registry';
 import { isMetric } from '../../core/units';
-import { applyXray, buildRuns, setXrayRuns, type XrayObjectLook } from './build3d';
+import { applyXray, buildRuns, disposeXrayEdges, setXrayRuns, type XrayObjectLook } from './build3d';
 import { MEP_ITEMS } from './catalog';
 import { autoRunsOn, connectFixtures, connectRegisters, followAttachments, followFixtures } from './connect';
 import { drawRun } from './draw2d';
@@ -277,6 +277,8 @@ registerFeature({
   id: 'plumbing-hvac',
   init(app) {
     app.view3d.onRebuild.push(() => {
+      // The previous build's edge lines went with its root.
+      disposeXrayEdges();
       if (!xray) return;
       const b = app.view3d.bounds;
       applyXray(app.view3d.root, app.view3d.ground, (id) => xrayLook(app, id), b.isEmpty() ? undefined : b.min.y);

@@ -400,20 +400,34 @@ function baseSig(d: PlanData, levelId: string): string {
   return `${levels}|${walls}`;
 }
 
-/** Everything Connect Fixtures' runs on a level depend on. */
+/** A short hash of a long signature (53-bit, cyrb53), so plans store a few characters per floor. */
+export function hashText(s: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 2654435761);
+    h2 = Math.imul(h2 ^ c, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+/** Everything Connect Fixtures' runs on a level depend on (hashed). */
 export function plumbingSignature(d: PlanData, levelId: string): string {
   const sources = new Set(['mep-main-shutoff', 'mep-gas-meter']);
   const objs = d.objects.filter((o) => (o.levelId === levelId && (fixtureUnits(o).length > 0 || !!gasUnit(o))) || sources.has(o.catalogId) || MEP_ITEMS.get(o.catalogId)?.role === 'water-heater');
-  return `${baseSig(d, levelId)}|${objs.map(objSig).join(';')}`;
+  return hashText(`${baseSig(d, levelId)}|${objs.map(objSig).join(';')}`);
 }
 
-/** Everything Connect Registers' ducts on a level depend on. */
+/** Everything Connect Registers' ducts on a level depend on (hashed). */
 export function hvacSignature(d: PlanData, levelId: string): string {
   const objs = d.objects.filter((o) => {
     const role = MEP_ITEMS.get(o.catalogId)?.role;
     return (o.levelId === levelId && (role === 'supply-register' || role === 'return-grille')) || AIR_EQUIPMENT.has(o.catalogId);
   });
-  return `${baseSig(d, levelId)}|${objs.map(objSig).join(';')}`;
+  return hashText(`${baseSig(d, levelId)}|${objs.map(objSig).join(';')}`);
 }
 
 export type AutoFamily = 'plumbing' | 'hvac';
