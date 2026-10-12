@@ -11,7 +11,7 @@ import { memberCorners, type Member } from './members';
 import { buildFraming } from './model';
 import { classifyEdges, frameRoofs } from './roofs';
 import { FRAMING_DEFAULTS, framingSettings, migrateFramingSettings } from './settings';
-import { frameWalls } from './walls';
+import { collinearRun, frameWalls } from './walls';
 import { framingEstimate } from './estimate';
 import './index';
 
@@ -35,9 +35,12 @@ describe('lumber', () => {
   });
 
   it('picks joists that fit the floor structure', () => {
-    expect(autoJoistSize(12)).toBe('2x12');
+    // Chief's default floor: 3/4" OSB over 11 7/8" I-joists (our default 12" floor gets them too).
+    expect(autoJoistSize(12)).toBe('I-11.875');
     expect(autoJoistSize(12.625)).toBe('I-11.875');
+    expect(autoJoistSize(14.75)).toBe('I-14');
     expect(autoJoistSize(10)).toBe('2x10');
+    expect(autoJoistSize(9)).toBe('2x8');
   });
 
   it('rounds to stock lengths and precut studs', () => {
@@ -188,10 +191,12 @@ describe('floor framing', () => {
     expect(count(floor, 'rim-joist')).toBe(2);
     expect(count(floor, 'blocking')).toBe(12);
     const j = floor.find((m) => m.role === 'floor-joist')!;
-    // 2x12 under a 3/4" subfloor in a 12" floor, running the short way between the rims.
-    expect(j.size).toBe('2x12');
+    // Chief's default floor: 11 7/8" I-joists under 3/4" OSB, running the short way between the rims.
+    expect(j.size).toBe('I-11.875');
     expect(Math.hypot(j.b.x - j.a.x, j.b.z - j.a.z)).toBeCloseTo(144 - 3, 3);
     expect(Math.abs(j.b.z - j.a.z)).toBeGreaterThan(100);
+    // The joists sit on the underside of the 12" floor structure (Floor 2 is at 96 + 12 = 108).
+    expect(j.a.y - j.depth / 2).toBeCloseTo(96, 3);
     // The lower floor has a floor above it: no ceiling joists; the top floor gets 2x6 ceiling joists.
     expect(r.members.filter((m) => m.role === 'ceiling-joist' && m.levelId === 'L1')).toHaveLength(0);
     expect(r.members.filter((m) => m.role === 'ceiling-joist' && m.levelId === upper)).toHaveLength(13);
@@ -201,21 +206,86 @@ describe('floor framing', () => {
     expect(r.platforms[0].area).toBeCloseTo(192 * 144, 0);
   });
 
-  it('bears upper-floor joists on the walls below', () => {
-    // The sample house with a second floor of its exterior walls only: the
-    // floor joists still span between Floor 1's walls, not across the whole house.
+  /** The sample house (44' x 32') with a second floor of its exterior walls only. */
+  function twoStorey(edit?: (d: PlanData) => void): PlanStore {
     const d = samplePlan();
     const upper = addLevel(d, 'above');
     for (const w of storeOf(d).exteriorWalls('L1')) d.walls.push({ ...w, id: `${w.id}u`, levelId: upper.id });
-    const store = storeOf(d);
+    edit?.(d);
+    return storeOf(d);
+  }
+  const runOf = (m: Member): number => Math.hypot(m.b.x - m.a.x, m.b.z - m.a.z);
+  const floorJoists = (store: PlanStore): Member[] => frameFloorsAndCeilings(store, framingSettings(store.data.settings)).members.filter((m) => m.role === 'floor-joist');
+
+  it('spans non-bearing walls the shortest way, like Chief', () => {
+    const store = twoStorey();
     const r = frameFloorsAndCeilings(store, S);
     const joists = r.members.filter((m) => m.role === 'floor-joist');
-    expect(joists.length).toBeGreaterThan(40);
-    expect(Math.max(...joists.map((m) => Math.hypot(m.b.x - m.a.x, m.b.z - m.a.z)))).toBeLessThan(24 * 12 + 6);
+    // No Bearing Walls: one bay, joists run front to back (32') across the interior walls.
+    expect(joists.every((m) => Math.abs(m.b.x - m.a.x) < 0.01)).toBe(true);
+    expect(Math.max(...joists.map(runOf))).toBeGreaterThan(30 * 12);
     // Drawn on Floor 1's plan (a "second floor framing plan").
     expect(joists.every((m) => m.planLevelId === 'L1')).toBe(true);
     // One subfloor platform for the single room upstairs.
     expect(r.platforms).toHaveLength(1);
+  });
+
+  /** Mark the wall at x = 24' (split where the hall walls meet it) as a Bearing Wall, as the Wall Specification does. */
+  const bearing24 = (d: PlanData): void => {
+    const w = d.walls.find((x) => x.levelId === 'L1' && x.a.x === 288 && x.b.x === 288)!;
+    const run = collinearRun(d, w);
+    expect(run).toHaveLength(3);
+    for (const x of run) x.bearing = true;
+  };
+
+  it('breaks joists over a Bearing Wall and turns each bay the short way', () => {
+    // The wall at x = 24' runs front to back: the bays either side (24' and 20' wide) now span side to side.
+    const store = twoStorey(bearing24);
+    const joists = floorJoists(store);
+    expect(joists.every((m) => Math.abs(m.b.z - m.a.z) < 0.01)).toBe(true);
+    expect(Math.max(...joists.map(runOf))).toBeLessThan(24 * 12 + 6);
+    // Joists lap 8" centred on the bearing wall, side by side.
+    const ends = joists.flatMap((m) => [m.a.x, m.b.x]);
+    expect(ends.some((x) => Math.abs(x - (288 + 4)) < 0.01)).toBe(true);
+    expect(ends.some((x) => Math.abs(x - (288 - 4)) < 0.01)).toBe(true);
+    const left = joists.filter((m) => Math.min(m.a.x, m.b.x) < 100).map((m) => m.a.z);
+    const right = joists.filter((m) => Math.min(m.a.x, m.b.x) > 200).map((m) => m.a.z);
+    expect(right.some((z) => left.some((l) => Math.abs(Math.abs(z - l) - 2.5) < 0.01))).toBe(true);
+    // Butting instead: both end on the wall's centre line, in line.
+    const butt = twoStorey((d) => {
+      bearing24(d);
+      d.settings.bearJoists = 'butt';
+    });
+    const bj = floorJoists(butt);
+    expect(bj.flatMap((m) => [m.a.x, m.b.x]).filter((x) => Math.abs(x - 288) < 0.01).length).toBeGreaterThan(20);
+  });
+
+  it('follows a Joist Direction line and breaks at a Bearing Line', () => {
+    const jd = twoStorey((d) => {
+      d.framingLines = [{ id: 'jd', kind: 'joist-direction', levelId: 'L1', a: { x: 100, y: 150 }, b: { x: 300, y: 150 } }];
+    });
+    const js = floorJoists(jd);
+    expect(js.every((m) => Math.abs(m.b.z - m.a.z) < 0.01)).toBe(true);
+    expect(Math.max(...js.map(runOf))).toBeGreaterThan(40 * 12);
+    // A Bearing Line across the house at 16': joists still run front to back but lap over it.
+    const bl = twoStorey((d) => {
+      d.framingLines = [{ id: 'bl', kind: 'bearing-line', levelId: 'L1', a: { x: -24, y: 192 }, b: { x: 44 * 12 + 24, y: 192 } }];
+    });
+    const jb = floorJoists(bl);
+    expect(jb.every((m) => Math.abs(m.b.x - m.a.x) < 0.01)).toBe(true);
+    expect(Math.max(...jb.map(runOf))).toBeLessThan(17 * 12 + 6);
+    expect(jb.flatMap((m) => [m.a.z, m.b.z]).some((z) => Math.abs(z - 196) < 0.01)).toBe(true);
+  });
+
+  it('lays joists out from a Framing Reference Marker when asked', () => {
+    const store = twoStorey((d) => {
+      d.framingLines = [{ id: 'fr', kind: 'reference-marker', levelId: 'L1', a: { x: 5, y: 0 }, b: { x: 5, y: 0 } }];
+      d.settings.floorFramingRef = true;
+    });
+    const xs = floorJoists(store).map((m) => m.a.x);
+    // Joists on 16" centres from x = 5 (plus the end joists flush with the platform's edges).
+    expect(xs.some((x) => Math.abs(x - 21) < 0.01)).toBe(true);
+    expect(xs.some((x) => Math.abs(x - 101) < 0.01)).toBe(true);
   });
 
   it('frames Floor 1 over a crawlspace when grade is below the floor', () => {
@@ -332,7 +402,7 @@ describe('framing model', () => {
     expect(item(/^2x4 stud, 92 5\/8" precut$/)[0].qty).toBeGreaterThan(20);
     expect(item(/^2x6 plate, 16'$/)[0].notes).toMatch(/lf/);
     expect(item(/^2-2x6 header, /).length).toBeGreaterThan(0);
-    expect(item(/^2x12 floor joist, \d+'$/).length).toBeGreaterThan(0);
+    expect(item(/^11 7\/8" I-joist floor joist, \d+'$/).length).toBeGreaterThan(0);
     expect(item(/rim board/).length).toBe(1);
     const sub = lines.find((l) => l.category === 'Subfloor')!;
     // The upper floor out to the framing's outer faces: 44' 5 1/2" x 32' 5 1/2" = 1443 sf -> 49 sheets with 8% waste.

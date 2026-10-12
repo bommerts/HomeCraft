@@ -5,12 +5,13 @@
 // opposing rafters. Planes framed with trusses get king-post or Fink trusses
 // (common, mono and jack) instead of rafters, ridge boards and collar ties.
 
-import { add, cross, dot, labelPoint, norm, perp, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
+import { add, cross, dot, labelPoint, norm, perp, pointInPolygon, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
 import type { EntityRef } from '../../core/drawing';
 import type { PlanStore } from '../../core/model';
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { deepestFitting, LUMBER_ORDER, lumber, sizeAtLeast, sizeForDepth, sizeUp } from './lumber';
 import { at3, cross3, dir3, norm3, sub3, UP, dot3, scale3, type DirectionNote, type Member, type MemberRole, type V3 } from './members';
+import { referenceMarker } from './floors';
 import { clipLine, layoutPositions, subtractIntervals } from './poly';
 import type { FramingSettings } from './settings';
 
@@ -93,6 +94,23 @@ function planeFrame(p: RoofPlane) {
   return { up, t, tan, cos, size, d, dV, drop, topOf, rOf, sOf };
 }
 
+/**
+ * The roof framing over a plan point: the highest roof plane containing it,
+ * the top of its rafters there, the plane's cosine (vertical depth = depth /
+ * cos) and rafter size. Null when no plane covers the point.
+ */
+export function roofFramingAt(store: PlanStore, q: Vec2): { plane: RoofPlane; top: number; cos: number; tan: number; up: Vec2; size: string; dV: number } | null {
+  let best: { plane: RoofPlane; top: number; cos: number; tan: number; up: Vec2; size: string; dV: number } | null = null;
+  for (const p of store.data.roofPlanes ?? []) {
+    if (!Array.isArray(p.outline) || p.outline.length < 3 || !store.level(p.levelId)) continue;
+    if (!pointInPolygon(q, p.outline) || (p.holes ?? []).some((h) => pointInPolygon(q, h))) continue;
+    const f = planeFrame(p);
+    const top = f.topOf(q);
+    if (!best || top > best.top) best = { plane: p, top, cos: f.cos, tan: f.tan, up: f.up, size: f.size, dV: f.dV };
+  }
+  return best;
+}
+
 export interface RoofFramingResult {
   members: Member[];
   notes: DirectionNote[];
@@ -108,7 +126,7 @@ export interface RoofFramingOptions {
 }
 
 /** A member whose depth runs perpendicular to its axis in the vertical plane through it. */
-function sloped(role: MemberRole, size: string, a: V3, b: V3, width: number, depth: number, levelId: string, ref: EntityRef | undefined, plumb = true): Member {
+export function sloped(role: MemberRole, size: string, a: V3, b: V3, width: number, depth: number, levelId: string, ref: EntityRef | undefined, plumb = true): Member {
   const axis = norm3(sub3(b, a));
   let D = norm3(sub3(UP, scale3(axis, dot3(UP, axis))));
   if (D.x === 0 && D.y === 0 && D.z === 0) D = { x: 1, y: 0, z: 0 };
@@ -165,7 +183,9 @@ export function frameRoofs(store: PlanStore, s: FramingSettings, opts: RoofFrami
 
   for (const p of planes) {
     try {
+      const before = res.members.length;
       frameRoofPlane(store, p, classes.get(p.id)!, s, opts, res, partnerAcross);
+      for (let i = before; i < res.members.length; i++) res.members[i].owner ??= `roof:${p.id}`;
     } catch (err) {
       console.error('Framing a roof plane failed', err);
     }
@@ -178,8 +198,9 @@ export function frameRoofs(store: PlanStore, s: FramingSettings, opts: RoofFrami
     const lum = lumber(e.size);
     const run = Math.hypot(e.b.x - e.a.x, e.b.y - e.a.y);
     if (run < 3) continue;
+    const owner = `roof:${p.id}`;
     if (e.kind === 'ridge') {
-      if (e.planes.every((q) => q.framing === 'trusses')) continue;
+      if (e.planes.every((q) => q.framing === 'trusses') || !s.ridgeBoard) continue;
       const y = Math.max(e.ya, e.yb) - lum.depth / 2;
       res.members.push({
         role: 'ridge',
@@ -193,6 +214,7 @@ export function frameRoofs(store: PlanStore, s: FramingSettings, opts: RoofFrami
         levelId: p.levelId,
         planLevelId: p.levelId,
         ref,
+        owner,
       });
       continue;
     }
@@ -200,7 +222,9 @@ export function frameRoofs(store: PlanStore, s: FramingSettings, opts: RoofFrami
     const slope = (e.yb - e.ya) / run;
     const cosH = 1 / Math.sqrt(1 + slope * slope);
     const dropC = lum.depth / cosH / 2;
-    res.members.push(sloped(e.kind, e.size, at3(e.a, e.ya - dropC), at3(e.b, e.yb - dropC), 1.5, lum.depth, p.levelId, ref));
+    const m = sloped(e.kind, e.size, at3(e.a, e.ya - dropC), at3(e.b, e.yb - dropC), 1.5, lum.depth, p.levelId, ref);
+    m.owner = owner;
+    res.members.push(m);
   }
   return res;
 }
@@ -239,13 +263,13 @@ function frameRoofPlane(
     if (edge < 0) return 3;
     const k = cls[edge];
     const sin = Math.max(0.2, Math.abs(cross(f.up, edgeDir(edge))));
-    if (k === 'ridge') return trusses ? 0 : 0.75;
+    if (k === 'ridge') return trusses || !s.ridgeBoard ? 0 : 0.75;
     if (k === 'hip' || k === 'valley') return 0.75 / sin;
-    if (k === 'eave') return 1.5;
+    if (k === 'eave') return s.subfascia ? 1.5 : 0;
     return 0;
   };
   const point = (sAt: number, r: number): Vec2 => add(add(p.baseA, scale(f.t, sAt)), scale(f.up, r));
-  const chordSize = trusses ? '2x4' : f.size;
+  const chordSize = trusses ? s.trussChord : f.size;
   const chord = lumber(chordSize);
   const chordDV = chord.depth / f.cos;
   /** Centre-line height of a sloped member of vertical depth dv whose top is on the framing top. */
@@ -266,7 +290,9 @@ function frameRoofPlane(
     lo = smin;
     hi = smax;
   }
-  const lines: { sp: number; overhang: boolean }[] = layoutPositions(lo, hi, spacing, 1.5).map((sp) => ({ sp, overhang: false }));
+  // Use Framing Reference: rafters on layout from the marker (or 0,0) instead of from the plane's ends.
+  const marker = s.roofFramingRef ? referenceMarker(store, levelId) ?? { x: 0, y: 0 } : null;
+  const lines: { sp: number; overhang: boolean }[] = layoutPositions(lo, hi, spacing, 1.5, marker ? f.sOf(marker) : lo).map((sp) => ({ sp, overhang: false }));
   if (lo - smin > 3) lines.unshift({ sp: smin + 0.75, overhang: true });
   if (smax - hi > 3) lines.push({ sp: smax - 0.75, overhang: true });
   const tieEvery = Math.max(1, Math.round(48 / spacing));
@@ -302,7 +328,7 @@ function frameRoofPlane(
 
   // Subfascia along the eaves (outer face flush with the outline).
   o.forEach((a, i) => {
-    if (cls[i] !== 'eave') return;
+    if (cls[i] !== 'eave' || !s.subfascia) return;
     const b = o[(i + 1) % o.length];
     const e = norm(sub(b, a));
     const len = Math.hypot(b.x - a.x, b.y - a.y);
@@ -375,6 +401,8 @@ function frameRoofPlane(
     length: Math.max(24, Math.min(run * 0.5, 96)),
     label: trusses ? `Trusses @ ${spacing}" O.C.` : `${lum.label} rafters @ ${spacing}" O.C.`,
     kind: 'roof',
+    owner: `roof:${p.id}`,
+    region: o,
   });
 }
 
@@ -492,6 +520,8 @@ function frameTrussLine(
     const ft = Math.floor(total / 12);
     const inch = total - ft * 12;
     const label = `${highOnRidge && partner ? 'Common' : 'Mono/jack'} truss, ${ft}'${inch ? `-${inch}"` : ''} span, ${Math.round(p.pitch * 100) / 100}/12`;
+    // The truss is counted by its first half's bottom chord (so built-once trusses still count).
+    bc.truss = { label, span };
     const row = res.trusses.find((x) => x.label === label);
     if (row) row.count += 1;
     else res.trusses.push({ label, span, count: 1 });

@@ -1,16 +1,27 @@
-// Framing: wall, floor, ceiling and roof framing derived from the model —
-// studs, plates, headers, cripples and rough sills in walls; joists, rim
-// joists, blocking and subfloor outlines in floor platforms; ceiling joists
-// under unfloored space; rafters, ridges, hips, valleys, subfascia, collar
-// ties or trusses under roof planes. Shown in 3D on the 'framing' layer
-// (3D > Framing Overview hides every surface), as a framing plan in 2D
-// ('framing' / 'framing-labels' layers and the "Framing Plan" layer set),
-// listed by the estimator and the Framing Schedule. Only the settings
-// (Build > Framing > Framing Settings) are stored in the plan.
+// Framing (Chief Architect's Build > Framing): wall, floor, ceiling and roof
+// framing built from the model — studs, plates, headers, cripples and rough
+// sills in walls; joists, rim joists, blocking and subfloor outlines in floor
+// platforms; ceiling joists under unfloored space; rafters, ridges, hips,
+// valleys, subfascia, collar ties or trusses under roof planes.
+//
+// - Build > Framing > Build Framing… (dialog.ts): which assemblies rebuild
+//   automatically, Build Framing Once, and the framing defaults per floor,
+//   for walls, openings, roofs, trusses and manual framing. Build All Framing.
+// - Floor and ceiling platforms split at exterior walls, Bearing Walls
+//   (Wall Specification > Structure), beams and Bearing Lines; Joist Direction
+//   lines set which way joists run (floors.ts).
+// - The manual framing tools (tools.ts) and framing objects (objects.ts,
+//   entities.ts): drawn members, blocking runs, trusses, bearing lines, joist
+//   direction lines and framing reference markers; built-once and retained
+//   framing is stored and edited member by member.
+// - Shown in 3D on the 'framing' layer (3D > Framing Overview hides every
+//   surface), as a framing plan in 2D (Framing Plan View), listed by the
+//   estimator and the Framing Schedule.
 
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { EntityRef } from '../../core/drawing';
+import { pointInPolygon } from '../../core/geometry';
 import type { PlanData } from '../../core/model';
 import {
   layers,
@@ -28,22 +39,33 @@ import {
   registerProps,
   registerSchedule,
   type Field,
-  type PropSection,
 } from '../../core/registry';
+import { registerEditTool } from '../../core/edit-tools';
 import { formatLength } from '../../core/units';
+import { storeOwners } from './build';
+import { buildAllFraming, openBuildFraming } from './dialog';
+import { ROLE_NAMES, storedCount } from './entities';
 import { framingEstimate } from './estimate';
+import { spacingField } from './fields';
 import { floorJoistSize, hasFloorFraming } from './floors';
-import { IJOIST_ORDER, LUMBER, LUMBER_ORDER, lumber, studStock } from './lumber';
+import { lumber, studStock, typicalSpan } from './lumber';
 import { memberLength, memberRun, type Member, type MemberGroup } from './members';
 import { membersEdges, membersGeometry, outlineGeometry } from './mesh';
-import { framingModel } from './model';
-import { drawFramingPlan } from './plan2d';
-import { FRAMING_DEFAULTS, framingSettings, migrateFramingSettings, normalizeFramingSettings, type FramingSettings } from './settings';
-import { isFramedWall, wallStrip } from './walls';
+import { derivedFraming, framingModel, isLive } from './model';
+import { isRetained, migrateFramingObjects, normalizeFramingObjects } from './objects';
+import { drawFramingLines, drawFramingPlan } from './plan2d';
+import { framingSettings, migrateFramingSettings, normalizeFramingSettings, platformSettings } from './settings';
+import { setRetained } from './build';
+import { FRAMING_TOOL_IDS } from './tools';
+import { ensureFramingLayerSet, FRAMING_LAYER_SET, framing3d, mutateView, setFramingPlan } from './view';
+import { collinearRun, isFramedWall, wallStrip } from './walls';
+import './entities';
 
-export { buildFraming, framingModel } from './model';
+export { buildFraming, deriveFraming, framingModel } from './model';
 export type { FramingModel, Member } from './members';
 export { framingSettings } from './settings';
+export { FRAMING_LAYER_SET } from './view';
+export { FRAMING_TOOL_IDS };
 
 declare module '../../core/model' {
   interface PlanData {
@@ -62,38 +84,32 @@ registerHeavyKey('framingOverview');
 
 registerLayer({ id: 'framing', name: 'Framing', group: 'Framing', order: 90, visible: false, visible3d: false, has3d: true });
 registerLayer({ id: 'framing-labels', name: 'Framing Labels', group: 'Framing', order: 91, visible: false });
+registerLayer({ id: 'framing-lines', name: 'Framing, Direction Lines & Markers', group: 'Framing', order: 92 });
 
 // Simple fallbacks; the Materials feature supplies textured versions.
 registerMaterial({ id: 'lumber-spf', name: 'Lumber (SPF)', category: 'Wood & Lumber', color: '#dcbf8f', roughness: 0.82 });
 registerMaterial({ id: 'osb', name: 'OSB', category: 'Wood & Lumber', color: '#c79f62', roughness: 0.9 });
 
-export const FRAMING_LAYER_SET = 'framing-plan';
-
 // ---------------------------------------------------------------------------
-// Data: settings defaults, the Framing Plan layer set
+// Data: settings defaults, framing objects, the Framing Plan layer set
 
 registerMigration((d: PlanData) => {
   migrateFramingSettings(d);
-  if (!d.layerSets.some((s) => s.id === FRAMING_LAYER_SET)) {
-    d.layerSets.push({
-      id: FRAMING_LAYER_SET,
-      name: 'Framing Plan',
-      overrides: { framing: true, 'framing-labels': true, rooms: false, 'room-labels': false, objects: false },
-    });
-  }
+  migrateFramingObjects(d);
+  ensureFramingLayerSet(d);
 });
 registerNormalizer(normalizeFramingSettings);
+registerNormalizer(normalizeFramingObjects);
 
 // ---------------------------------------------------------------------------
-// 2D framing plan
+// 2D: the framing plan, and the framing objects (bearing lines, joist directions...)
 
 registerDrawer({ id: 'framing', order: 65, draw: drawFramingPlan });
+registerDrawer({ id: 'framing-lines', order: 66, draw: drawFramingLines });
 
 // ---------------------------------------------------------------------------
 // 3D
 
-/** Was framing generated in the last 3D build? (It is skipped while the layer is hidden.) */
-let builtWithFraming = false;
 let edgeMaterial: THREE.LineBasicMaterial | null = null;
 let lineMaterial: THREE.LineBasicMaterial | null = null;
 
@@ -102,12 +118,14 @@ registerBuilder3D({
   order: 45,
   build(ctx) {
     const app = ctx.app;
-    builtWithFraming = app.isLayerVisible3d('framing');
-    if (!builtWithFraming) return;
+    framing3d.built = app.isLayerVisible3d('framing');
+    if (!framing3d.built) return;
     const model = framingModel(app);
+    // Generated framing is merged per assembly (a few dozen draw calls per house);
+    // stored members are meshes of their own so each can be clicked and outlined.
     const buckets = new Map<string, { members: Member[]; group: MemberGroup; levelId: string; ref?: EntityRef }>();
     for (const m of model.members) {
-      const key = `${m.levelId}|${m.group}|${m.ref ? `${m.ref.type}:${m.ref.id}` : ''}`;
+      const key = m.storedId ? `s|${m.storedId}` : `${m.levelId}|${m.group}|${m.ref ? `${m.ref.type}:${m.ref.id}` : ''}`;
       let b = buckets.get(key);
       if (!b) buckets.set(key, (b = { members: [], group: m.group, levelId: m.levelId, ref: m.ref }));
       b.members.push(m);
@@ -151,33 +169,6 @@ registerBuilder3D({
 
 registerEstimator({ id: 'framing', estimate: (app) => framingEstimate(framingModel(app)) });
 
-const ROLE_NAMES: Record<Member['role'], string> = {
-  stud: 'Stud',
-  'end-stud': 'Stud (end)',
-  'corner-stud': 'Stud (corner/backing)',
-  king: 'King stud',
-  jack: 'Jack stud',
-  cripple: 'Cripple',
-  'bottom-plate': 'Bottom plate',
-  'top-plate': 'Top plate',
-  header: 'Header ply',
-  'rough-sill': 'Rough sill',
-  'floor-joist': 'Floor joist',
-  'rim-joist': 'Rim joist',
-  blocking: 'Blocking',
-  'trimmer-joist': 'Trimmer joist',
-  'hole-header': 'Header (floor/roof opening)',
-  'ceiling-joist': 'Ceiling joist',
-  rafter: 'Rafter',
-  ridge: 'Ridge board',
-  hip: 'Hip rafter',
-  valley: 'Valley rafter',
-  subfascia: 'Subfascia',
-  'collar-tie': 'Collar tie',
-  'truss-chord': 'Truss chord',
-  'truss-web': 'Truss web',
-};
-
 registerSchedule({
   id: 'framing',
   title: 'Framing Schedule',
@@ -216,150 +207,7 @@ registerSchedule({
 });
 
 // ---------------------------------------------------------------------------
-// Settings dialog
-
-const studOptions = (auto: string): { value: string; label: string }[] => [
-  { value: 'auto', label: auto },
-  ...['2x3', '2x4', '2x6', '2x8'].map((s) => ({ value: s, label: s })),
-];
-const lumberOptions = LUMBER_ORDER.filter((s) => s !== '2x3').map((s) => ({ value: s, label: s }));
-const joistOptions = [
-  { value: 'auto', label: 'Automatic (fits the floor thickness)' },
-  ...lumberOptions.filter((o) => o.value !== '2x4'),
-  ...IJOIST_ORDER.map((s) => ({ value: s, label: LUMBER[s].label })),
-];
-
-function settingsSections(draft: FramingSettings): PropSection[] {
-  const set = <K extends keyof FramingSettings>(k: K) => (v: FramingSettings[K]): void => {
-    draft[k] = v;
-  };
-  const header: Field[] = [];
-  draft.headerTable.forEach((row, i) => {
-    const last = i === draft.headerTable.length - 1;
-    if (!last) {
-      header.push({
-        kind: 'length',
-        label: `Openings up to`,
-        value: row.upTo,
-        min: 6,
-        set: (v) => {
-          draft.headerTable[i] = { ...draft.headerTable[i], upTo: v };
-        },
-      });
-    }
-    header.push({
-      kind: 'select',
-      label: last ? 'Wider openings' : `  … header`,
-      value: row.size,
-      options: lumberOptions.filter((o) => o.value !== '2x4'),
-      set: (v) => {
-        draft.headerTable[i] = { ...draft.headerTable[i], size: v };
-      },
-    });
-  });
-  return [
-    {
-      title: 'Walls',
-      fields: [
-        { kind: 'length', label: 'Stud spacing (on centre)', value: draft.studSpacing, min: 8, max: 48, set: set('studSpacing') },
-        { kind: 'select', label: 'Exterior wall studs', value: draft.exteriorStudSize, options: studOptions('Automatic (wall type, else 2x6 in walls 6" or thicker)'), set: set('exteriorStudSize') },
-        { kind: 'select', label: 'Interior wall studs', value: draft.interiorStudSize, options: studOptions('Automatic (wall type, else 2x4 in walls under 6")'), set: set('interiorStudSize') },
-        {
-          kind: 'select',
-          label: 'Top plates',
-          value: String(draft.topPlates),
-          options: [
-            { value: '1', label: 'Single' },
-            { value: '2', label: 'Double' },
-            { value: '3', label: 'Triple' },
-          ],
-          set: (v) => (draft.topPlates = Number(v)),
-        },
-        {
-          kind: 'select',
-          label: 'Bottom plates',
-          value: String(draft.bottomPlates),
-          options: [
-            { value: '1', label: 'Single' },
-            { value: '2', label: 'Double' },
-          ],
-          set: (v) => (draft.bottomPlates = Number(v)),
-        },
-        { kind: 'info', label: 'Wall types', value: 'A wall type\'s framing layer sets its stud size and spacing.' },
-      ],
-    },
-    {
-      title: 'Headers',
-      fields: [
-        {
-          kind: 'select',
-          label: 'Plies',
-          value: String(draft.headerPlies),
-          options: [1, 2, 3].map((n) => ({ value: String(n), label: `${n} (e.g. ${n}-2x10)` })),
-          set: (v) => (draft.headerPlies = Number(v)),
-        },
-        ...header,
-      ],
-    },
-    {
-      title: 'Floors & Ceilings',
-      fields: [
-        { kind: 'length', label: 'Joist spacing (on centre)', value: draft.joistSpacing, min: 8, max: 48, set: set('joistSpacing') },
-        { kind: 'select', label: 'Floor joists', value: draft.joistSize, options: joistOptions, set: set('joistSize') },
-        { kind: 'select', label: 'Ceiling joists', value: draft.ceilingJoistSize, options: lumberOptions, set: set('ceilingJoistSize') },
-        { kind: 'checkbox', label: 'Rim joists', value: draft.rimJoists, set: set('rimJoists') },
-        { kind: 'checkbox', label: 'Blocking at mid-span', value: draft.midspanBlocking, set: set('midspanBlocking') },
-        {
-          kind: 'select',
-          label: 'Lowest floor platform',
-          value: draft.frameFirstFloor,
-          options: [
-            { value: 'auto', label: 'Automatic (framed over a crawlspace)' },
-            { value: 'yes', label: 'Always framed' },
-            { value: 'no', label: 'Slab (not framed)' },
-          ],
-          set: (v) => (draft.frameFirstFloor = v as FramingSettings['frameFirstFloor']),
-        },
-      ],
-    },
-    {
-      title: 'Roof',
-      fields: [
-        { kind: 'length', label: 'Rafter / truss spacing', value: draft.rafterSpacing, min: 8, max: 48, set: set('rafterSpacing') },
-        { kind: 'checkbox', label: 'Collar ties', value: draft.collarTies, set: set('collarTies') },
-        { kind: 'info', label: 'Rafters', value: 'Sized from each roof plane\'s rafter depth; planes framed with trusses get trusses.' },
-      ],
-    },
-  ];
-}
-
-async function openFramingSettings(app: App): Promise<void> {
-  const draft: FramingSettings = JSON.parse(JSON.stringify(framingSettings(app.store.data.settings)));
-  const r = await app.ui.dialog({
-    title: 'Framing Settings',
-    width: '520px',
-    body: (el) => {
-      const p = document.createElement('p');
-      p.className = 'muted';
-      p.textContent = 'Framing is generated from the walls, floors and roof planes whenever it is shown (3D > Framing Overview, or the Framing layers). These settings are saved with the plan.';
-      el.append(p);
-    },
-    sections: settingsSections(draft),
-    buttons: [
-      { id: 'defaults', label: 'Reset to Defaults' },
-      { id: 'cancel', label: 'Cancel' },
-      { id: 'ok', label: 'Apply', primary: true },
-    ],
-  });
-  if (r === 'defaults') {
-    app.store.commit((d) => Object.assign(d.settings, JSON.parse(JSON.stringify(FRAMING_DEFAULTS))));
-    app.ui.toast('Framing settings reset to defaults.');
-    return;
-  }
-  if (r !== 'ok') return;
-  draft.headerTable = draft.headerTable.map((row, i, all) => (i === all.length - 1 ? { ...row, upTo: 9999 } : row)).sort((a, b) => a.upTo - b.upTo);
-  app.store.commit((d) => Object.assign(d.settings, JSON.parse(JSON.stringify(draft))));
-}
+// Default Settings > Framing (plan-wide; the Build Framing dialog has the rest)
 
 registerDefaultsSection({
   id: 'framing',
@@ -369,16 +217,26 @@ registerDefaultsSection({
     const s = framingSettings(app.store.data.settings);
     const commit = (fn: (x: PlanData['settings']) => void): void => app.store.commit((d) => fn(d.settings));
     return [
-      { kind: 'length', label: 'Stud spacing', value: s.studSpacing, min: 8, max: 48, set: (v) => commit((x) => (x.studSpacing = v)) },
-      { kind: 'length', label: 'Joist spacing', value: s.joistSpacing, min: 8, max: 48, set: (v) => commit((x) => (x.joistSpacing = v)) },
-      { kind: 'length', label: 'Rafter / truss spacing', value: s.rafterSpacing, min: 8, max: 48, set: (v) => commit((x) => (x.rafterSpacing = v)) },
-      { kind: 'info', label: 'More', value: 'Build > Framing > Framing Settings…' },
+      spacingField('Stud spacing', s.studSpacing, (v) => commit((x) => (x.studSpacing = v))),
+      spacingField('Joist spacing', s.joistSpacing, (v) => commit((x) => (x.joistSpacing = v))),
+      spacingField('Rafter / truss spacing', s.rafterSpacing, (v) => commit((x) => (x.rafterSpacing = v))),
+      {
+        kind: 'select',
+        label: 'Bear joists on supports',
+        value: s.bearJoists,
+        options: [
+          { value: 'lap', label: 'Lap (8")' },
+          { value: 'butt', label: 'Butt' },
+        ],
+        set: (v) => commit((x) => (x.bearJoists = v as 'lap' | 'butt')),
+      },
+      { kind: 'button', label: 'Build Framing…', run: () => void openBuildFraming(app) },
     ];
   },
 });
 
 // ---------------------------------------------------------------------------
-// Views: Framing Overview, Show Framing, Framing Plan
+// Views: Framing Overview, Show Framing, Framing Plan View
 
 /** 3D layers left on in the framing overview (besides framing). */
 const OVERVIEW_KEEP = new Set(['framing', 'ground', 'terrain']);
@@ -389,19 +247,10 @@ function overviewActive(app: App): boolean {
   return Object.keys(stash.layers).every((id) => !app.isLayerVisible3d(id));
 }
 
-/** Change 3D layer visibility (not undoable) and refresh the 3D view and panels. */
-function mutate3d(app: App, fn: (d: PlanData) => void): void {
-  const before = app.store.revision;
-  app.store.mutateWithoutHistory(fn);
-  if (app.isLayerVisible3d('framing') && !builtWithFraming) app.view3d.requestRebuild();
-  app.view3d.acceptRevision(before);
-  app.ui.refreshPanels();
-}
-
 function toggleOverview(app: App): void {
   if (overviewActive(app)) {
     const stash = app.store.data.framingOverview!;
-    mutate3d(app, (d) => {
+    mutateView(app, (d) => {
       for (const [id, v] of Object.entries(stash.layers)) {
         if (v === null) delete d.layers3d[id];
         else d.layers3d[id] = v;
@@ -413,7 +262,7 @@ function toggleOverview(app: App): void {
     app.ui.toast('Framing Overview off.');
     return;
   }
-  mutate3d(app, (d) => {
+  mutateView(app, (d) => {
     // Re-entering after turning some layers back on by hand: layers still hidden keep
     // the visibility they had before the first overview.
     const old = d.framingOverview;
@@ -428,6 +277,13 @@ function toggleOverview(app: App): void {
     d.layers3d.framing = true;
   });
   if (app.layout === 'plan') app.setLayout('3d');
+  if (!framingModel(app).members.length) {
+    // Chief offers the Build Framing dialog when a Framing Overview finds no framing.
+    void app.ui.confirm('There is no framing in this plan yet. Open Build Framing?', 'Build Framing…').then((ok) => {
+      if (ok) void openBuildFraming(app);
+    });
+    return;
+  }
   app.ui.toast('Framing Overview: run it again to bring the walls, floors and roof back.');
 }
 
@@ -449,7 +305,7 @@ registerCommand({
   checked: (app) => app.isLayerVisible3d('framing'),
   run: (app) => {
     const on = !app.isLayerVisible3d('framing');
-    mutate3d(app, (d) => {
+    mutateView(app, (d) => {
       d.layers3d.framing = on;
       // Hiding framing also ends a Framing Overview: bring back the layers it hid.
       if (!on && d.framingOverview) {
@@ -463,45 +319,43 @@ registerCommand({
   },
 });
 
-let layerSetBeforePlan: string | null = null;
-
 registerCommand({
   id: 'framing.settings',
-  label: 'Framing Settings…',
+  label: 'Build Framing…',
   menu: 'Build/Framing',
   order: 1,
-  run: (app) => openFramingSettings(app),
+  description: 'Choose which framing rebuilds automatically, build framing once, and set the framing defaults.',
+  run: (app) => openBuildFraming(app),
+});
+
+registerCommand({
+  id: 'framing.buildAll',
+  label: 'Build All Framing',
+  menu: 'Build/Framing',
+  order: 2,
+  description: 'Build or rebuild all floor, ceiling, wall and roof framing in the plan (retained framing is kept).',
+  run: (app) => buildAllFraming(app),
 });
 
 registerCommand({
   id: 'framing.plan',
-  label: 'Framing Plan (2D)',
+  label: 'Framing Plan View',
   menu: 'Build/Framing',
   order: 10,
   separator: true,
+  description: 'Show the framing plan: studs, joists, rafters, headers and their labels.',
   checked: (app) => app.store.data.activeLayerSet === FRAMING_LAYER_SET,
   run: (app) => {
-    const d0 = app.store.data;
-    const on = d0.activeLayerSet === FRAMING_LAYER_SET;
-    const back = layerSetBeforePlan && d0.layerSets.some((s) => s.id === layerSetBeforePlan) ? layerSetBeforePlan : d0.layerSets.find((s) => s.id !== FRAMING_LAYER_SET)?.id;
-    if (!on) layerSetBeforePlan = d0.activeLayerSet;
-    mutate3d(app, (d) => {
-      if (on) d.activeLayerSet = back ?? d.layerSets[0].id;
-      else {
-        if (!d.layerSets.some((s) => s.id === FRAMING_LAYER_SET)) {
-          d.layerSets.push({ id: FRAMING_LAYER_SET, name: 'Framing Plan', overrides: { framing: true, 'framing-labels': true, rooms: false, 'room-labels': false, objects: false } });
-        }
-        d.activeLayerSet = FRAMING_LAYER_SET;
-      }
-    });
-    if (!on && app.layout === '3d') app.setLayout('split');
+    const on = app.store.data.activeLayerSet !== FRAMING_LAYER_SET;
+    setFramingPlan(app, on);
+    if (on && app.layout === '3d') app.setLayout('split');
   },
 });
 
 registerCommand({ id: 'framing.overview2', label: 'Framing Overview (3D)', menu: 'Build/Framing', order: 11, checked: overviewActive, run: toggleOverview });
 
 // ---------------------------------------------------------------------------
-// Property panel sections
+// Specification dialog sections
 
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
 
@@ -513,27 +367,58 @@ registerProps({
     const w = app.store.wall(ref.id);
     if (!w) return null;
     const d = app.store.data;
-    if (!isFramedWall(d, w)) return { title: 'Framing', order: 60, collapsed: true, fields: [{ kind: 'info', label: 'Framing', value: 'Not stud-framed' }] };
+    const owner = `wall:${w.id}`;
+    const structure = {
+      title: 'Framing',
+      panel: 'Structure',
+      order: 60,
+      fields: [
+        {
+          kind: 'checkbox',
+          label: 'Bearing Wall',
+          value: !!w.bearing,
+          set: (on: boolean) =>
+            app.store.commit((x) => {
+              const ww = x.walls.find((q) => q.id === w.id);
+              if (!ww) return;
+              // The whole straight wall, through the joints where other walls meet it.
+              for (const q of collinearRun(x, ww)) {
+                if (on) q.bearing = true;
+                else delete q.bearing;
+              }
+            }),
+        },
+        { kind: 'info', label: '', value: 'Joists of the platforms over this wall lap or butt on it instead of spanning across.' },
+        { kind: 'checkbox', label: 'Retain Wall Framing', value: !!w.retainFraming, set: (on: boolean) => setRetained(app, owner, on) },
+      ] as Field[],
+    };
+    if (!isFramedWall(d, w)) return [structure, { title: 'Framing', order: 60, collapsed: true, fields: [{ kind: 'info', label: 'Framing', value: 'Not stud-framed' }] }];
     const exterior = app.store.exteriorWalls(w.levelId).some((x) => x.id === w.id);
-    const st = wallStrip(d, w, exterior, framingSettings(d.settings));
-    const ms = framingModel(app).members.filter((m) => m.group === 'wall' && (m.ref?.id === w.id || (m.ref?.type === 'opening' && app.store.opening(m.ref.id)?.wallId === w.id)));
+    const s = framingSettings(d.settings);
+    const st = wallStrip(d, w, exterior, s);
+    const ms = framingModel(app).members.filter((m) => m.group === 'wall' && m.owner === owner);
     const n = (...roles: Member['role'][]): number => ms.filter((m) => roles.includes(m.role)).length;
     const studs = ms.filter((m) => m.role === 'stud' || m.role === 'end-stud' || m.role === 'corner-stud');
     const precut = studs.length ? studStock(memberLength(studs[0])).label : '—';
     const headers = ms.filter((m) => m.role === 'header' && m.label).map((m) => `${m.label!.replace(' HDR', '')} × ${formatLength(memberRun(m))}`);
-    return {
-      title: 'Framing',
-      order: 60,
-      collapsed: true,
-      fields: [
-        { kind: 'info', label: 'Studs', value: `${st.size} @ ${st.spacing}" O.C.${st.typed ? ' (wall type)' : ''}` },
-        { kind: 'info', label: 'Stud count', value: `${n('stud', 'end-stud', 'corner-stud')} (${precut})` },
-        { kind: 'info', label: 'Openings', value: n('king', 'jack') ? `${plural(n('king'), 'king')}, ${plural(n('jack'), 'jack')}, ${plural(n('cripple'), 'cripple')}` : 'None' },
-        { kind: 'info', label: 'Headers', value: headers.length ? headers.join(', ') : 'None' },
-        { kind: 'info', label: 'Plates', value: `${n('bottom-plate') ? 'Bottom' : '—'} + ${framingSettings(d.settings).topPlates === 2 ? 'double' : framingSettings(d.settings).topPlates === 3 ? 'triple' : 'single'} top` },
-        { kind: 'button', label: 'Framing Settings…', run: () => void openFramingSettings(app) },
-      ],
-    };
+    const live = isLive(app.store, s, owner);
+    return [
+      structure,
+      {
+        title: 'Framing',
+        order: 60,
+        collapsed: true,
+        fields: [
+          { kind: 'info', label: 'Studs', value: `${st.size} @ ${st.spacing}" O.C.${st.typed ? ' (wall type)' : ''}` },
+          { kind: 'info', label: 'Stud count', value: `${n('stud', 'end-stud', 'corner-stud')} (${precut})` },
+          { kind: 'info', label: 'Openings', value: n('king', 'jack') ? `${plural(n('king'), 'king')}, ${plural(n('jack'), 'jack')}, ${plural(n('cripple'), 'cripple')}` : 'None' },
+          { kind: 'info', label: 'Headers', value: headers.length ? headers.join(', ') : 'None' },
+          { kind: 'info', label: 'Plates', value: `${n('bottom-plate') ? 'Bottom' : '—'} + ${s.topPlates === 2 ? 'double' : s.topPlates === 3 ? 'triple' : 'single'} top` },
+          { kind: 'info', label: 'Built', value: live ? 'Rebuilds automatically' : storedCount(d, owner) ? `Stored (${storedCount(d, owner)} members)` : 'Not built' },
+          { kind: 'button', label: 'Build Framing…', run: () => void openBuildFraming(app, 'Wall') },
+        ],
+      },
+    ];
   },
 });
 
@@ -571,21 +456,115 @@ registerProps({
     if (!room) return null;
     const level = app.store.level(room.levelId);
     if (!level) return null;
-    const s = framingSettings(app.store.data.settings);
-    const ms = framingModel(app).members.filter((m) => m.ref?.type === 'room' && m.ref.id === room.id);
-    const floor = ms.filter((m) => m.role === 'floor-joist');
-    const ceiling = ms.filter((m) => m.role === 'ceiling-joist');
+    const store = app.store;
+    const s = framingSettings(store.data.settings);
+    const model = framingModel(app);
+    const ms = model.members.filter((m) => m.ref?.type === 'room' && m.ref.id === room.id);
     const fields: Field[] = [];
-    if (hasFloorFraming(app.store, level, s)) {
-      const size = lumber(floorJoistSize(s, level)).label;
-      fields.push({ kind: 'info', label: 'Floor joists', value: floor.length ? `${floor.length} × ${size} @ ${s.joistSpacing}" O.C., ${formatLength(Math.max(...floor.map(memberRun)))} span` : `${size} (none here)` });
+    // The bay of a platform the room is in: its direction and longest span.
+    const bayAt = (owner: string) => {
+      const p = room.inner.length ? room.inner[0] : room.center[0];
+      const bays = model.bays.get(owner) ?? [];
+      return bays.find((b) => b.pieces.some((pc) => pc.region.roomId === room.id)) ?? bays.find((b) => b.pieces.some((pc) => pointInPolygon(p, pc.poly)));
+    };
+    const direction = (dir: { x: number; y: number }): string => (Math.abs(dir.x) > 0.92 ? 'left to right' : Math.abs(dir.y) > 0.92 ? 'top to bottom' : 'on an angle');
+    const describe = (kind: 'floor' | 'ceiling', members: Member[], owner: string, size: string, spacing: number): void => {
+      const label = kind === 'floor' ? 'Floor joists' : 'Ceiling joists';
+      if (!members.length) return;
+      const bay = bayAt(owner);
+      const span = Math.max(...members.map(memberRun));
+      fields.push({ kind: 'info', label, value: `${members.length} × ${lumber(size).label} @ ${spacing}" O.C., ${formatLength(span)} longest` });
+      if (bay) fields.push({ kind: 'info', label: 'Direction', value: `${direction(bay.dir)}${bay.jd ? ' (Joist Direction line)' : ' (shortest span)'}` });
+      const max = typicalSpan(size, spacing, kind);
+      if (max && span > max + 1) {
+        fields.push({
+          kind: 'info',
+          label: 'Long span',
+          value: `Over the typical ${formatLength(Math.round(max))} for ${lumber(size).label} @ ${spacing}". Specify a Bearing Wall below, or draw a beam or Bearing Line.`,
+        });
+      }
+    };
+    const floorOwner = `floor:${level.id}`;
+    const ceilingOwner = `ceiling:${level.id}`;
+    if (hasFloorFraming(store, level, s)) {
+      const ps = platformSettings(s, level, 'floor');
+      const floor = ms.filter((m) => m.role === 'floor-joist' && m.owner === floorOwner);
+      if (floor.length) describe('floor', floor, floorOwner, floorJoistSize(s, level), ps.spacing);
+      else fields.push({ kind: 'info', label: 'Floor joists', value: `${lumber(floorJoistSize(s, level)).label} (none here)` });
     } else fields.push({ kind: 'info', label: 'Floor', value: 'On slab / foundation' });
-    fields.push({
-      kind: 'info',
-      label: 'Ceiling joists',
-      value: ceiling.length ? `${ceiling.length} × ${lumber(s.ceilingJoistSize).label} @ ${s.joistSpacing}" O.C.` : 'None (floor or trusses above)',
-    });
+    const pc = platformSettings(s, level, 'ceiling');
+    const ceiling = ms.filter((m) => m.role === 'ceiling-joist');
+    if (ceiling.length) describe('ceiling', ceiling, ceilingOwner, pc.size, pc.spacing);
+    else fields.push({ kind: 'info', label: 'Ceiling joists', value: 'None (floor or trusses above)' });
+    fields.push(
+      { kind: 'checkbox', label: 'Retain Floor Framing', value: isRetained(store.data, floorOwner), set: (on) => setRetained(app, floorOwner, on) },
+      { kind: 'checkbox', label: 'Retain Ceiling Framing', value: isRetained(store.data, ceilingOwner), set: (on) => setRetained(app, ceilingOwner, on) },
+      { kind: 'info', label: 'Retain', value: `Applies to the whole ${level.name} floor or ceiling platform.` },
+      { kind: 'button', label: 'Build Framing…', run: () => void openBuildFraming(app, level.name) },
+    );
     return { title: 'Framing', order: 60, collapsed: true, fields };
+  },
+});
+
+registerProps({
+  id: 'framing-roof-plane',
+  type: 'roofPlane',
+  order: 70,
+  sections(app, ref) {
+    const plane = (app.store.data.roofPlanes ?? []).find((p) => p.id === ref.id);
+    if (!plane) return null;
+    const owner = `roof:${plane.id}`;
+    const ms = framingModel(app).members.filter((m) => m.owner === owner);
+    const rafters = ms.filter((m) => m.role === 'rafter');
+    return {
+      title: 'Framing',
+      panel: 'Structure',
+      order: 70,
+      fields: [
+        { kind: 'info', label: 'Framing', value: plane.framing === 'trusses' ? 'Trusses' : rafters.length ? `${rafters.length} × ${lumber(rafters[0].size).label} rafters` : 'Rafters' },
+        { kind: 'checkbox', label: 'Retain Framing', value: isRetained(app.store.data, owner), set: (on) => setRetained(app, owner, on) },
+      ],
+    };
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Edit Toolbar: Build Framing for Selected Object(s)
+
+/** Assembly owners a selection frames. */
+function ownersOfSelection(app: App, refs: EntityRef[]): string[] {
+  const out: string[] = [];
+  for (const r of refs) {
+    if (r.type === 'wall') out.push(`wall:${r.id}`);
+    else if (r.type === 'roofPlane') out.push(`roof:${r.id}`);
+    else if (r.type === 'room') {
+      const room = app.store.room(r.id);
+      if (room) out.push(`floor:${room.levelId}`, `ceiling:${room.levelId}`);
+    }
+  }
+  return [...new Set(out)];
+}
+
+registerEditTool({
+  id: 'framing.buildSelected',
+  label: 'Build Framing for Selected Object(s)',
+  icon: 'framing.settings',
+  order: 330,
+  types: ['wall', 'room', 'roofPlane'],
+  description: 'Build or rebuild the framing of the selected walls, rooms (their floor and ceiling platforms) or roof planes.',
+  enabled: (app, refs) => ownersOfSelection(app, refs).some((o) => !isRetained(app.store.data, o)),
+  run: (app, refs) => {
+    const owners = new Set(ownersOfSelection(app, refs).filter((o) => !isRetained(app.store.data, o)));
+    const s = framingSettings(app.store.data.settings);
+    const frozen = new Set([...owners].filter((o) => !isLive(app.store, s, o)));
+    if (!frozen.size) {
+      app.ui.toast('This framing rebuilds automatically, so it is already up to date.');
+      return;
+    }
+    const derived = derivedFraming(app).members;
+    let n = 0;
+    app.store.commit((d) => (n = storeOwners(d, derived, frozen)));
+    app.ui.toast(`Framing built: ${n} members.`, 'success');
   },
 });
 
@@ -597,7 +576,7 @@ registerFeature({
   init(app) {
     // Framing is only generated while its 3D layer is visible: build it when the layer is turned on.
     app.store.onChange(() => {
-      if (!builtWithFraming && app.isLayerVisible3d('framing')) app.view3d.requestRebuild();
+      if (!framing3d.built && app.isLayerVisible3d('framing')) app.view3d.requestRebuild();
     });
   },
 });
