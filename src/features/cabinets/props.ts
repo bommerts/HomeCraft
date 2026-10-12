@@ -25,6 +25,7 @@ import { sideContacts } from './snap';
 import {
   BACKSPLASH,
   CONSTRUCTIONS,
+  COUNTER_CORNERS,
   COUNTER_EDGES,
   defaultsFamilyOf,
   DOOR_STYLES,
@@ -51,6 +52,7 @@ import {
   type Backsplash,
   type CabinetProps,
   type Construction,
+  type CounterCorner,
   type CounterEdge,
   type DoorStyle,
   type Hardware,
@@ -86,7 +88,7 @@ export function setMat(d: PlanData, o: PlacedObject, slot: Slot, value: string |
   delete d.materials[`${o.id}:${slot}`];
 }
 
-type Inheritable = 'toeKick' | 'crown' | 'lightRail' | 'baseMolding' | 'toeHeight' | 'toeDepth' | 'counterThickness' | 'overhang' | 'backsplashHeight' | 'stile' | 'reveal' | 'overlap';
+type Inheritable = 'counterCornerWidth' | 'toeKick' | 'crown' | 'lightRail' | 'baseMolding' | 'toeHeight' | 'toeDepth' | 'counterThickness' | 'overhang' | 'backsplashHeight' | 'stile' | 'reveal' | 'overlap';
 
 /** The value an option would have without the cabinet's own setting (kind, plan or built-in default). */
 function inherited<K extends Inheritable>(plan: PlanData, o: PlacedObject, key: K): NonNullable<CabinetProps[K]> {
@@ -352,6 +354,16 @@ function cabinetSections(app: App, o: PlacedObject): PropSection[] {
         options: [{ value: '', label: defaultLabel(COUNTER_EDGES, familyValue(plan, 'base', 'counterEdge')) }, ...COUNTER_EDGES],
         set: (v) => forRun((m) => setProp(m, 'counterEdge', (v || undefined) as CounterEdge | undefined)),
       });
+      cf.push({
+        kind: 'select',
+        label: 'Corner treatment',
+        value: p.counterCorner ?? '',
+        options: [{ value: '', label: defaultLabel(COUNTER_CORNERS, familyValue(plan, 'base', 'counterCorner')) }, ...COUNTER_CORNERS],
+        set: (v) => edit((x) => setProp(x, 'counterCorner', (v || undefined) as CounterCorner | undefined)),
+      });
+      if (opt(plan, o, 'counterCorner') !== 'none') {
+        cf.push({ kind: 'length', label: 'Corner width', value: opt(plan, o, 'counterCornerWidth'), min: 0.25, max: 24, set: (v) => edit((x, d) => setDynamic(x, d, 'counterCornerWidth', v)) });
+      }
       const uniform = !p.overhangSides;
       cf.push({
         kind: 'checkbox',

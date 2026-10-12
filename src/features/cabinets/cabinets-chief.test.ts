@@ -676,6 +676,33 @@ describe('per-side countertop overhangs', () => {
   });
 });
 
+describe('countertop corner treatment', () => {
+  it('clips or rounds only the exposed outside corners, by the cabinet at each corner', () => {
+    const area = (corner?: 'clipped' | 'rounded', width = 2): number => {
+      const d = kitchenPlan();
+      d.objects.push(cab('cab-base', 12, 15), cab('cab-base', 36, 15, {}, corner ? { counterCorner: corner, counterCornerWidth: width } : {}));
+      const [run] = computeRuns(runEnv(d, 'L1'));
+      return Math.abs(polygonArea(run.shapes[0].outer));
+    };
+    const square = area();
+    // Only the right cabinet's exposed front corner (its back corner is against the wall).
+    expect(square - area('clipped')).toBeCloseTo(2, 3);
+    const lost = square - area('rounded');
+    expect(lost).toBeGreaterThan(4 - Math.PI - 0.05);
+    expect(lost).toBeLessThan(4 - Math.PI + 0.05);
+  });
+
+  it('rounds all four corners of a free-standing island from the Base Cabinet Defaults', () => {
+    const d = withDefaults(emptyPlan(), { base: { counterCorner: 'rounded', counterCornerWidth: 3 } });
+    d.objects.push(cab('cab-island', 100, 100));
+    const [run] = computeRuns(runEnv(d, 'L1'));
+    const o = d.objects[0];
+    const full = (o.width + 2) * (o.depth + 2);
+    expect(full - Math.abs(polygonArea(run.shapes[0].outer))).toBeCloseTo(4 * 9 * (1 - Math.PI / 4), 0);
+    expect(run.shapes[0].outer.length).toBeGreaterThan(20);
+  });
+});
+
 describe('countertop edge profiles', () => {
   it('rounds or chamfers the edges without growing the outline or the thickness', () => {
     const sq = [

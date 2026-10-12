@@ -52,6 +52,8 @@ export type Construction = 'framed' | 'frameless';
 export type Overlay = 'full' | 'traditional' | 'inset';
 /** Countertop edge profile. */
 export type CounterEdge = 'square' | 'eased' | 'bevel' | 'bullnose';
+/** Countertop Corner Treatment of exposed outside corners [M p.670]. */
+export type CounterCorner = 'none' | 'clipped' | 'rounded';
 
 /** Cabinet face item types (Front/Sides/Back panel, [M p.675]). */
 export type FaceItemType = 'drawer' | 'false-drawer' | 'door' | 'door-left' | 'door-right' | 'double-door' | 'opening' | 'blank' | 'appliance';
@@ -98,6 +100,9 @@ export interface CabinetProps {
   overhangSides?: { front?: number; back?: number; left?: number; right?: number };
   /** Countertop edge profile (the whole run). */
   counterEdge?: CounterEdge;
+  /** Corner Treatment of the countertop's exposed outside corners at this cabinet, and the Corner Width. */
+  counterCorner?: CounterCorner;
+  counterCornerWidth?: number;
   backsplash?: Backsplash;
   /** Height of a standard backsplash. */
   backsplashHeight?: number;
@@ -168,6 +173,8 @@ export interface FamilyDefaults {
   overhang?: number;
   backsplash?: Backsplash;
   counterEdge?: CounterEdge;
+  counterCorner?: CounterCorner;
+  counterCornerWidth?: number;
   backsplashHeight?: number;
   crown?: boolean;
   lightRail?: boolean;
@@ -237,6 +244,8 @@ const COMMON: Omit<ResolvedFamily, 'width' | 'depth' | 'height' | 'bottom' | 'to
   overhang: 1,
   backsplash: '4in',
   counterEdge: 'square',
+  counterCorner: 'none',
+  counterCornerWidth: 2,
   backsplashHeight: 4,
   crown: false,
   lightRail: false,
@@ -773,7 +782,9 @@ type Resolvable =
   | 'stile'
   | 'reveal'
   | 'overlap'
-  | 'counterEdge';
+  | 'counterEdge'
+  | 'counterCorner'
+  | 'counterCornerWidth';
 
 /** An option with fallbacks: the cabinet's own value, its kind's default, the family default, the built-in default. */
 export function opt<K extends Exclude<Resolvable, 'drawerStyle'>>(plan: PlanLike | undefined, o: PlacedObject, key: K): NonNullable<CabinetProps[K]> {
@@ -937,6 +948,12 @@ export const COUNTER_EDGES: { value: CounterEdge; label: string }[] = [
   { value: 'eased', label: 'Eased' },
   { value: 'bevel', label: 'Bevel' },
   { value: 'bullnose', label: 'Full Bullnose' },
+];
+
+export const COUNTER_CORNERS: { value: CounterCorner; label: string }[] = [
+  { value: 'none', label: 'None' },
+  { value: 'clipped', label: 'Clipped' },
+  { value: 'rounded', label: 'Rounded' },
 ];
 
 export const OVERLAYS: { value: Overlay; label: string }[] = [

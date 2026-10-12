@@ -284,6 +284,10 @@ interface Piece {
   splash: boolean;
   /** Wall the edge is against (for window clipping of backsplashes). */
   wallId?: string;
+  /** Not against a wall, a taller cabinet or an appliance (its corners can be clipped or rounded). */
+  exposed?: boolean;
+  /** Owner of the end of a piece merged from several collinear ones. */
+  endOwner?: number;
 }
 
 /** Boundary pieces of the union of polygons that only touch along edges. */
@@ -360,6 +364,7 @@ function simplify(loop: Piece[]): Piece[] {
     const last = out[out.length - 1];
     if (last && same(last, p)) {
       last.b = p.b;
+      last.endOwner = p.endOwner ?? p.owner;
       continue;
     }
     out.push({ ...p });
@@ -379,18 +384,45 @@ function simplify(loop: Piece[]): Piece[] {
       Math.abs(p.off - q.off) < 1e-6 &&
       p.splash === q.splash &&
       p.role === q.role &&
-      p.wallId === q.wallId
+      p.wallId === q.wallId &&
+      p.exposed === q.exposed
     );
   }
 }
 
-/** Outward offset of a loop (interior on the left of every piece) by each piece's own distance. */
-export function offsetLoop(loop: { a: Vec2; b: Vec2; off: number }[]): { pts: Vec2[]; segs: { s: Vec2; e: Vec2 }[] } {
+/** A Corner Treatment for the corner at the end of a loop piece. */
+export type CornerTreatment = { kind: 'clipped' | 'rounded'; width: number } | null;
+
+/** The points replacing a convex corner x between directions u (in) and w (out): a clip or an arc, `t` back along each edge. */
+function treatCorner(x: Vec2, u: Vec2, w: Vec2, t: number, kind: 'clipped' | 'rounded'): Vec2[] {
+  const a = sub(x, scale(u, t));
+  const b = add(x, scale(w, t));
+  if (kind === 'clipped') return [a, b];
+  const turn = Math.atan2(cross(u, w), dot(u, w));
+  const r = t / Math.tan(turn / 2);
+  const c = add(a, scale({ x: -u.y, y: u.x }, r));
+  const a0 = Math.atan2(a.y - c.y, a.x - c.x);
+  const n = Math.max(3, Math.ceil((turn / (Math.PI / 2)) * 8));
+  const out: Vec2[] = [];
+  for (let k = 0; k <= n; k++) {
+    const ang = a0 + (turn * k) / n;
+    out.push({ x: c.x + r * Math.cos(ang), y: c.y + r * Math.sin(ang) });
+  }
+  return out;
+}
+
+/**
+ * Outward offset of a loop (interior on the left of every piece) by each
+ * piece's own distance. `corner(i)` can clip or round the convex corner at the
+ * end of piece i (the segments stay as offset, without the treatment).
+ */
+export function offsetLoop(loop: { a: Vec2; b: Vec2; off: number }[], corner?: (i: number) => CornerTreatment): { pts: Vec2[]; segs: { s: Vec2; e: Vec2 }[] } {
   const n = loop.length;
   const u = loop.map((p) => norm(sub(p.b, p.a)));
   const out = u.map((d) => ({ x: d.y, y: -d.x }));
   const starts: Vec2[] = new Array(n);
   const ends: Vec2[] = new Array(n);
+  const joined: boolean[] = new Array(n).fill(false);
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n;
     const pi = add(loop[i].a, scale(out[i], loop[i].off));
@@ -403,6 +435,7 @@ export function offsetLoop(loop: { a: Vec2; b: Vec2; off: number }[]): { pts: Ve
     if (x && dist(x, loop[i].b) <= limit) {
       ends[i] = x;
       starts[j] = x;
+      joined[i] = true;
     } else {
       ends[i] = endI;
       starts[j] = startJ;
@@ -413,9 +446,19 @@ export function offsetLoop(loop: { a: Vec2; b: Vec2; off: number }[]): { pts: Ve
     const last = pts[pts.length - 1];
     if (!last || dist(last, p) > 1e-4) pts.push(p);
   };
+  // Corner treatments (convex, joined corners only), kept short of half of either edge.
+  const treated: (Vec2[] | null)[] = loop.map((_, i) => {
+    const j = (i + 1) % n;
+    const c = corner && joined[i] && cross(u[i], u[j]) > 1e-4 ? corner(i) : null;
+    if (!c || c.width <= 0.01) return null;
+    const t = Math.min(c.width, dist(starts[i], ends[i]) * 0.45, dist(starts[j], ends[j]) * 0.45);
+    return t > 0.01 ? treatCorner(ends[i], u[i], u[j], t, c.kind) : null;
+  });
   for (let i = 0; i < n; i++) {
-    push(starts[i]);
-    push(ends[i]);
+    if (!treated[(i + n - 1) % n]) push(starts[i]);
+    const t = treated[i];
+    if (t) t.forEach(push);
+    else push(ends[i]);
   }
   if (pts.length > 1 && dist(pts[0], pts[pts.length - 1]) <= 1e-4) pts.pop();
   return { pts, segs: starts.map((s, i) => ({ s, e: ends[i] })) };
@@ -644,7 +687,7 @@ export function computeRuns(env: RunEnv): CounterRun[] {
         }
       }
       if (splash && opt(plan, m.o, 'backsplash') === 'none') splash = false;
-      return { ...p, off, splash, wallId };
+      return { ...p, off, splash, wallId, exposed: !hit && p.role !== 'cut' };
     };
     const counterTop = bottom + thickness;
     let outlines: { loop: Piece[]; area: number }[] = [];
@@ -668,7 +711,15 @@ export function computeRuns(env: RunEnv): CounterRun[] {
     const outers = outlines.filter((x) => x.area > 0);
     const inners = outlines.filter((x) => x.area < 0);
     for (const outer of outers) {
-      const off = offsetLoop(outer.loop);
+      // Clipped or rounded outside corners where both edges are exposed, by the cabinet at the corner [M p.670].
+      const off = offsetLoop(outer.loop, (i) => {
+        const p = outer.loop[i];
+        const q = outer.loop[(i + 1) % outer.loop.length];
+        if (!p.exposed || !q.exposed) return null;
+        const m = ownerMember(p.endOwner ?? p.owner).o;
+        const kind = opt(plan, m, 'counterCorner');
+        return kind === 'none' ? null : { kind, width: Math.max(0, opt(plan, m, 'counterCornerWidth')) };
+      });
       if (off.pts.length < 3) continue;
       const shapeHoles: Vec2[][] = [];
       for (const inner of inners) {
