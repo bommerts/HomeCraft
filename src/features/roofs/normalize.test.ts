@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { addWall, emptyPlan, moveJoint, PlanStore, samplePlan } from '../../core/model';
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { analyzeRoof, planeArea } from './analysis';
-import { dormerGeometry, skylightRect } from './geom';
+import { BARREL_SEGMENTS, dormerGeometry, dormerProfile, skylightRect } from './geom';
 import './normalize';
 import { rebuildNow } from './normalize';
 import { roofSettings } from './types';
@@ -163,6 +163,24 @@ describe('roof data lifecycle', () => {
     expect(man.planes).toHaveLength(6);
     // Hipped: the front wall is level at the plate, like a hip dormer.
     expect(Math.max(...man.front.map((p) => p.y))).toBeCloseTo(man.frame.plate, 6);
+  });
+
+  it('builds a Barrel dormer as an arch of planar strips', () => {
+    const s = loaded();
+    const front = s.data.roofPlanes!.find((p) => p.up.y < -0.9)!;
+    const g = dormerGeometry({ id: 'b', levelId: 'L1', planeId: front.id, at: { x: 240, y: 380 }, type: 'barrel', width: 60, wallHeight: 30, pitch: 12, overhang: 6, windowWidth: 30, windowHeight: 20 }, front, roofSettings({}))!;
+    expect(g.type).toBe('barrel');
+    // The overhang strip plus the arch's strips, on both sides.
+    expect(g.planes).toHaveLength(2 * (1 + BARREL_SEGMENTS));
+    const left = g.planes.filter((p) => p.up.x * g.frame.a.x + p.up.y * g.frame.a.y > 0.99);
+    const pitches = left.map((p) => p.pitch).sort((x, y) => y - x);
+    // Steep at the wall, nearly level at the top.
+    expect(pitches[0]).toBeCloseTo(g.pitch, 6);
+    expect(pitches[pitches.length - 1]).toBeLessThan(2);
+    // The arch rises w/2 * tan(pitch angle / 2) above the walls' roof line.
+    const prof = dormerProfile('barrel', 30, 6, 12, 12, 30);
+    expect(prof.at(-1)!.r).toBeCloseTo(30 * Math.tan(Math.PI / 8), 6);
+    expect(g.front.length).toBeGreaterThan(2 * BARREL_SEGMENTS);
   });
 
   it('survives a save/load round trip unchanged', () => {

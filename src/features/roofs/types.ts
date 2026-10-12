@@ -97,10 +97,10 @@ export interface GableLine {
   openingId?: string;
 }
 
-/** Chief's dormer roof types (curved Barrel, Curved Eave and Eyebrow are not available). */
-export type DormerType = 'gable' | 'shed' | 'hip' | 'gambrel' | 'mansard';
+/** Chief's dormer roof types (a Barrel is built of planar strips; Curved Eave and Eyebrow are not available). */
+export type DormerType = 'gable' | 'shed' | 'hip' | 'gambrel' | 'mansard' | 'barrel';
 
-export const DORMER_TYPES: DormerType[] = ['hip', 'gable', 'shed', 'gambrel', 'mansard'];
+export const DORMER_TYPES: DormerType[] = ['hip', 'gable', 'shed', 'gambrel', 'mansard', 'barrel'];
 
 /** True for the types with a Second Pitch (Gambrel, Mansard). */
 export const twoPitchDormer = (t: DormerType): boolean => t === 'gambrel' || t === 'mansard';

@@ -1,4 +1,5 @@
-// Dormers: click on a roof plane to add one (gable, shed or hip). A dormer
+// Dormers: click on a roof plane to add one (hip, gable, shed, gambrel,
+// mansard or barrel, Chief's Auto Dormer types but the curved-eave and eyebrow ones). A dormer
 // has a front wall with a window, two cheek walls, its own little roof
 // (real roof planes in plan.roofPlanes, tagged with dormerId and rebuilt from
 // the dormer) and cuts an opening in the plane it sits on.
@@ -18,9 +19,9 @@ import { DORMER_TYPES, pitchField, pitchText, roofSettings, twoPitchDormer, type
 const findDormer = (d: PlanData, id: string): Dormer | undefined => (d.dormers ?? []).find((x) => x.id === id);
 const hostOf = (d: PlanData, m: Dormer): RoofPlane | null => hostPlaneAt(d.roofPlanes ?? [], m.levelId, m.at, m.planeId);
 
-const TYPE_LABEL: Record<DormerType, string> = { gable: 'Gable', shed: 'Shed', hip: 'Hip', gambrel: 'Gambrel', mansard: 'Mansard' };
+const TYPE_LABEL: Record<DormerType, string> = { gable: 'Gable', shed: 'Shed', hip: 'Hip', gambrel: 'Gambrel', mansard: 'Mansard', barrel: 'Barrel' };
 /** Chief: 8/12 for every type but Shed (3/12); for Gambrel and Mansard it is the lower (eave) pitch, steeper here. */
-const DEFAULT_PITCH: Record<DormerType, number> = { gable: 8, shed: 3, hip: 8, gambrel: 16, mansard: 20 };
+const DEFAULT_PITCH: Record<DormerType, number> = { gable: 8, shed: 3, hip: 8, gambrel: 16, mansard: 20, barrel: 12 };
 const TYPE_OPTIONS = DORMER_TYPES.map((t) => ({ value: t, label: TYPE_LABEL[t] }));
 const isType = (v: unknown): v is DormerType => typeof v === 'string' && (DORMER_TYPES as string[]).includes(v);
 

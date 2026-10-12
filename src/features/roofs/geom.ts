@@ -87,6 +87,40 @@ export interface DormerGeom {
 /** Second Pitch and In from Eave for new two-pitch dormers (a flatter upper roof, starting about 1' in from the eave). */
 export const SECOND_PITCH: Record<'gambrel' | 'mansard', { pitch: number; inFromEave: number }> = { gambrel: { pitch: 5, inFromEave: 18 }, mansard: { pitch: 4, inFromEave: 14 } };
 
+/** A point of a dormer roof's cross-section: x across (left half), r = top height above the roof top at the wall line. */
+export interface ProfilePt {
+  x: number;
+  r: number;
+}
+
+/** Planar strips per side of a Barrel dormer's arch. */
+export const BARREL_SEGMENTS = 6;
+
+/**
+ * The cross-section of a gable-ended dormer roof over its left half, from the
+ * eave edge (x = -w2 - o) to the ridge (x = 0): one pitch for a Gable or Hip,
+ * a steeper lower and flatter upper pitch for a Gambrel or Mansard, and a
+ * segmental arch for a Barrel (tangent to the Pitch at the walls, level on top).
+ */
+export function dormerProfile(type: DormerType, w2: number, o: number, pd: number, p2: number, inFrom: number): ProfilePt[] {
+  const kd = pd / 12;
+  const eave: ProfilePt = { x: -w2 - o, r: -kd * o };
+  if (type === 'gambrel' || type === 'mansard') {
+    return [eave, { x: -w2 + inFrom, r: kd * inFrom }, { x: 0, r: kd * inFrom + (p2 / 12) * (w2 - inFrom) }];
+  }
+  if (type === 'barrel' && kd > 1e-6) {
+    const th = Math.atan(kd);
+    const R = w2 / Math.sin(th);
+    const pts: ProfilePt[] = [eave, { x: -w2, r: 0 }];
+    for (let i = 1; i <= BARREL_SEGMENTS; i++) {
+      const phi = th * (1 - i / BARREL_SEGMENTS);
+      pts.push({ x: i === BARREL_SEGMENTS ? 0 : -R * Math.sin(phi), r: R * (Math.cos(phi) - Math.cos(th)) });
+    }
+    return pts;
+  }
+  return [eave, { x: 0, r: kd * w2 }];
+}
+
 /** Inches the top of a dormer stays below the ridge of the roof it stands on. */
 export const DORMER_RIDGE_CLEARANCE = 4;
 
@@ -116,8 +150,9 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
   // Gambrel/Mansard: where the upper pitch starts, measured in from the cheek wall's outer face
   // (In from Eave less the overhang; the break stays between the wall and the middle).
   const inFrom = two ? Math.max(1, Math.min(w2 - 2, (dm.inFromEave ?? SECOND_PITCH[type as 'gambrel' | 'mansard'].inFromEave) - o)) : w2;
-  /** Rise of the roof's top from the cheek wall line to the ridge. */
-  const riseOf = (pa: number, pb: number): number => (pa / 12) * inFrom + (pb / 12) * (w2 - inFrom);
+  /** The roof's cross-section over the left half, eave edge to ridge (rise above the wall line's roof top). */
+  const profileFor = (pa: number, pb: number): ProfilePt[] => dormerProfile(type, w2, o, pa, pb, inFrom);
+  const riseOf = (pa: number, pb: number): number => profileFor(pa, pb).at(-1)!.r;
   if (type === 'shed') {
     // The shed roof must meet the main roof before the top of the plane (the ridge).
     const room = Math.max(...host.outline.map((q) => runOf(host, q))) - runOf(host, O);
@@ -136,32 +171,35 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
       const over = H0 + wallH + Tv + riseOf(pd, p2) - limit;
       if (over > 0) wallH = Math.max(Math.min(24, wallH), wallH - over);
       const left = limit - (H0 + wallH + Tv);
-      const rise = riseOf(pd, p2);
-      if (left < rise && rise > 0) {
-        const f = Math.max(0, left) / rise;
-        pd = Math.max(2, Math.min(pd, pd * f - 0.25));
-        p2 = two ? Math.max(0.5, Math.min(p2, p2 * f - 0.25)) : pd;
+      for (let i = 0; i < 60 && riseOf(pd, p2) > left && pd > 2; i++) {
+        pd = Math.max(2, pd * 0.95 - 0.05);
+        p2 = two ? Math.max(0.5, p2 * 0.95 - 0.05) : pd;
       }
     }
   }
   const plate = H0 + wallH;
   const frame: DormerFrame = { O, a, u, H0, k, plate, toPlan };
   const Td = verticalThickness(rs.roofThickness, pd);
-  const T2 = verticalThickness(rs.roofThickness, p2);
   const baseD = plate + Td;
   const kd = pd / 12;
-  const k2 = p2 / 12;
-  // The break between the pitches on the left side (x < 0); 0 (the ridge) for one pitch.
-  const xb = -w2 + inFrom;
-  const hb = baseD + kd * inFrom;
+  const prof = profileFor(pd, p2);
   /** Height of the dormer roof's top at x across (symmetric about the ridge). */
   const hAt = (x: number): number => {
-    const ax = -Math.abs(x);
-    return ax <= xb ? baseD + kd * (ax + w2) : hb + k2 * (ax - xb);
+    const ax = Math.min(0, -Math.abs(x));
+    for (let i = 1; i < prof.length; i++) {
+      const p = prof[i - 1];
+      const q = prof[i];
+      if (ax <= q.x + 1e-9 || i === prof.length - 1) return baseD + p.r + ((q.r - p.r) * (ax - p.x)) / Math.max(1e-9, q.x - p.x);
+    }
+    return baseD;
   };
   const yv = (x: number): number => yMain(hAt(x));
   if (type === 'hip' && yv(0) <= w2 + 1) type = 'gable';
   if (type === 'mansard' && yv(0) <= w2 + 1) type = 'gambrel';
+  // The break of a two-pitch roof (left side), for the Mansard's hips.
+  const xb = -w2 + inFrom;
+  const hb = baseD + kd * inFrom;
+  const T2 = verticalThickness(rs.roofThickness, p2);
   let hole: Vec2[];
   let front: Vec2[];
   let cheek: Vec2[];
@@ -205,16 +243,14 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
   } else {
     const ridgeEnd = yv(0);
     const eaveEnd = yv(-w2 - o);
-    const brk = yv(xb);
-    const hipped = type === 'hip' || type === 'mansard';
     /** A plane on both sides: `pts` on the left (x < 0), mirrored for the right. */
-    const sides = (pts: [number, number][], baseX: number, baseY: number, baseHeight: number, pitch: number, thickness: number): void => {
+    const sides = (pts: [number, number][], baseX: number, baseHeight: number, pitch: number, thickness: number): void => {
       for (const sign of [1, -1] as const) {
         planes.push({
           ...common,
           outline: poly(pts.map(([x, y]) => [x * sign, y])),
-          baseA: toPlan(baseX * sign, baseY),
-          baseB: toPlan(baseX * sign, baseY + 12),
+          baseA: toPlan(baseX * sign, 0),
+          baseB: toPlan(baseX * sign, 12),
           up: scale(a, sign),
           baseHeight,
           pitch,
@@ -226,57 +262,58 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
     const facing = (pts: [number, number][], baseY: number, baseHeight: number, pitch: number, thickness: number): void => {
       planes.push({ ...common, outline: poly(pts), baseA: toPlan(-w2, baseY), baseB: toPlan(w2, baseY), up: { ...u }, baseHeight, pitch, thickness });
     };
-    if (type === 'gable') {
-      sides([[-w2 - o, -o], [0, -o], [0, ridgeEnd], [-w2 - o, eaveEnd]], -w2, 0, baseD, pd, Td);
-    } else if (type === 'hip') {
-      sides([[-w2 - o, -o], [0, w2], [0, ridgeEnd], [-w2 - o, eaveEnd]], -w2, 0, baseD, pd, Td);
+    // The strips of a gable-ended roof between the profile's breaks (one for a gable, two for a gambrel, more for a barrel).
+    const strips = prof.slice(1).map((q, i) => {
+      const p = prof[i];
+      const pitch = (12 * (q.r - p.r)) / Math.max(1e-9, q.x - p.x);
+      // The eave strip's baseline is over the cheek wall's outer face, like any roof plane's.
+      const bx = i === 0 ? Math.min(-w2, q.x) : p.x;
+      return { x0: p.x, x1: q.x, bx, h0: baseD + p.r + (pitch / 12) * (bx - p.x), pitch, T: verticalThickness(rs.roofThickness, pitch) };
+    });
+    if (type === 'hip') {
+      sides([[-w2 - o, -o], [0, w2], [0, ridgeEnd], [-w2 - o, eaveEnd]], -w2, baseD, pd, Td);
       facing([[-w2 - o, -o], [w2 + o, -o], [0, w2]], 0, baseD, pd, Td);
-    } else if (type === 'gambrel') {
-      sides([[-w2 - o, -o], [xb, -o], [xb, brk], [-w2 - o, eaveEnd]], -w2, 0, baseD, pd, Td);
-      sides([[xb, -o], [0, -o], [0, ridgeEnd], [xb, brk]], xb, 0, hb, p2, T2);
-    } else {
-      // Mansard: a lower ring of steep planes and a hipped upper roof, hips at 45 degrees.
+    } else if (type === 'mansard') {
+      // A lower ring of steep planes and a hipped upper roof, hips at 45 degrees.
       const yb = inFrom;
-      sides([[-w2 - o, -o], [xb, yb], [xb, brk], [-w2 - o, eaveEnd]], -w2, 0, baseD, pd, Td);
-      sides([[xb, yb], [0, w2], [0, ridgeEnd], [xb, brk]], xb, 0, hb, p2, T2);
+      sides([[-w2 - o, -o], [xb, yb], [xb, yv(xb)], [-w2 - o, eaveEnd]], -w2, baseD, pd, Td);
+      sides([[xb, yb], [0, w2], [0, ridgeEnd], [xb, yv(xb)]], xb, hb, p2, T2);
       facing([[-w2 - o, -o], [w2 + o, -o], [-xb, yb], [xb, yb]], 0, baseD, pd, Td);
-      facing([[xb, yb], [-xb, yb], [0, w2]], yb, hb, p2, T2);
+      planes.push({ ...common, outline: poly([[xb, yb], [-xb, yb], [0, w2]]), baseA: toPlan(-w2, yb), baseB: toPlan(w2, yb), up: { ...u }, baseHeight: hb, pitch: p2, thickness: T2 });
+    } else {
+      for (const s of strips) sides([[s.x0, -o], [s.x1, -o], [s.x1, yv(s.x1)], [s.x0, yv(s.x0)]], s.bx, s.h0, s.pitch, s.T);
     }
-    hole = two
-      ? poly([
-          [-w2, 0],
-          [w2, 0],
-          [w2, yv(-w2)],
-          [-xb, brk],
-          [0, ridgeEnd],
-          [xb, brk],
-          [-w2, yv(-w2)],
-        ])
-      : poly([
-          [-w2, 0],
-          [w2, 0],
-          [w2, yv(-w2)],
-          [0, ridgeEnd],
-          [-w2, yv(-w2)],
-        ]);
+    // The opening follows the valleys: breaks of the roof over the dormer (between the walls).
+    const inner = type === 'hip' ? [] : type === 'mansard' ? [xb] : prof.map((p) => p.x).filter((x) => x > -w2 + 1e-6 && x < -1e-6);
+    hole = poly([
+      [-w2, 0],
+      [w2, 0],
+      [w2, yv(-w2)],
+      ...[...inner].map((x): [number, number] => [-x, yv(x)]),
+      [0, ridgeEnd],
+      ...[...inner].reverse().map((x): [number, number] => [x, yv(x)]),
+      [-w2, yv(-w2)],
+    ]);
     const base: Vec2[] = [
       { x: -w2, y: H0 - 1.5 },
       { x: w2, y: H0 - 1.5 },
       { x: w2, y: plate },
     ];
-    if (hipped) front = [...base, { x: -w2, y: plate }];
-    else if (type === 'gambrel') {
-      // The front wall follows the underside of both pitches up to the ridge.
-      front = [
-        ...base,
-        { x: -xb, y: hb - Td },
-        { x: -xb, y: hb - T2 },
-        { x: 0, y: hAt(0) - T2 },
-        { x: xb, y: hb - T2 },
-        { x: xb, y: hb - Td },
-        { x: -w2, y: plate },
-      ];
-    } else front = [...base, { x: 0, y: plate + kd * w2 }, { x: -w2, y: plate }];
+    if (type === 'hip' || type === 'mansard') front = [...base, { x: -w2, y: plate }];
+    else {
+      // The front wall follows the underside of each strip up to the ridge.
+      const right: Vec2[] = [];
+      for (const s of strips) {
+        if (s.x1 <= -w2 + 1e-6) continue;
+        const x0 = Math.max(s.x0, -w2);
+        const u0 = s.h0 + (s.pitch / 12) * (x0 - s.bx) - s.T;
+        const u1 = s.h0 + (s.pitch / 12) * (s.x1 - s.bx) - s.T;
+        if (x0 > -w2 + 1e-6) right.push({ x: -x0, y: u0 });
+        right.push({ x: -s.x1, y: u1 });
+      }
+      const ridge = right.pop()!;
+      front = [...base, ...right, { x: 0, y: ridge.y }, ...[...right].reverse().map((p) => ({ x: -p.x, y: p.y })), { x: -w2, y: plate }];
+    }
     const yEnd = wallH / k;
     cheek = [
       { x: 0, y: H0 - 1.5 },
