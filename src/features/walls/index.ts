@@ -14,9 +14,11 @@ import type { App } from '../../core/app';
 import type { Prim } from '../../core/drawing';
 import type { Build3DContext, DragSession, Handle, SnapOptions, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
-import { add, closestOnSegment, cross, dist, dot, len, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
+import { formatLength } from '../../core/units';
+import { editPrefs, handlePixels } from '../../core/view-colors';
 import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, TurnedCorners, wallsWithEndAt, type WallEnd } from './anchors';
 import { chainTool, newWallFields } from './chain';
 import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, minWallLength, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
@@ -137,9 +139,9 @@ function setEnds(d: PlanData, ends: WallEnd[], to: Vec2): void {
 type WallSnapOptions = SnapOptions & { preferAngle?: boolean; joinDistance?: number };
 
 /**
- * The walls a click can select on the current floor. Chief edits only
- * objects that are unlocked and displayed, so walls on locked or hidden
- * layers are never dragged along. Null when the editor has no display list.
+ * The walls a click can select on the current floor: walls on locked or
+ * hidden layers cannot be picked (Chief), so a press never drags their
+ * corners. Null when the editor has no display list.
  */
 function selectableWalls(app: App): Set<string> | null {
   let prims: Prim[] | undefined;
@@ -154,28 +156,83 @@ function selectableWalls(app: App): Set<string> | null {
   return out;
 }
 
+/** Two wall pieces closer than this to in line (the sine of 0.5°) are one wall split in two. */
+const IN_LINE = Math.sin(Math.PI / 360);
+
+/** The wall that runs straight through a T: from far end `a` along `u`; the joint stays between `lo` and `hi` along it. */
+interface ThroughWall {
+  a: Vec2;
+  u: Vec2;
+  lo: number;
+  hi: number;
+}
+
+/**
+ * The walls that run straight through the joint at `at`, where a third wall
+ * ends too (a T). Chief keeps such a wall whole; here it is split at the T,
+ * so two of the wall ends there continue each other in a straight line.
+ * Each piece keeps at least the shortest wall's length.
+ */
+function throughWalls(app: App, at: Vec2, ends: WallEnd[], farOf: (e: WallEnd) => Vec2): ThroughWall[] {
+  const out: ThroughWall[] = [];
+  if (ends.length < 3) return out;
+  for (let i = 0; i < ends.length; i++) {
+    for (let j = i + 1; j < ends.length; j++) {
+      const p = farOf(ends[i]);
+      const q = farOf(ends[j]);
+      const up = norm(sub(p, at));
+      const uq = norm(sub(q, at));
+      if (Math.abs(cross(up, uq)) >= IN_LINE || dot(up, uq) >= 0) continue;
+      const min = (e: WallEnd): number => minWallLength(app, app.store.wall(e.id)!.thickness);
+      out.push({ a: p, u: norm(sub(q, p)), lo: min(ends[i]), hi: dist(p, q) - min(ends[j]) });
+    }
+  }
+  return out;
+}
+
+const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000 + 0, y: Math.round(p.y * 1000) / 1000 + 0 });
+
 /**
  * Drag the joint at `from`: the wall ends there when the drag starts move
  * together (passing over or stopping on another corner never picks up that
  * corner's walls); T-joins on drop. Doors and windows in the stretched
  * walls stay where they are. The wall `ownerId` (whose end handle is
  * dragged), or a lone wall end, turns about its far end at Allowed Angles
- * (Chief's Extend/Change Angle; Shift 45°/90°, Ctrl unrestricted). Walls on
- * locked or hidden layers stay put, a connected end dragged less than the
- * wall's thickness snaps back to its corner (Chief: Editing Walls > Wall
- * Length), and no wall is ever dragged onto its own far end.
+ * (Chief's Extend/Change Angle; Shift 45°/90°, Ctrl unrestricted). At a T
+ * the wall the others meet stays straight: the joint slides along it (where
+ * the owner's Allowed Angle ray crosses it), its pieces never turn around,
+ * and where two such walls cross the joint stays. Walls on locked or hidden
+ * layers move with the corner too ("Locking a layer does not prevent
+ * objects on that layer from being modified", Chief: Layer Attributes), a
+ * connected end dragged less than the wall's thickness snaps back to its
+ * corner (Chief: Editing Walls > Wall Length), and no wall is ever dragged
+ * onto its own far end.
  */
 export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const levelId = app.levelId;
   let current = { ...from };
-  const editable = selectableWalls(app);
-  const ends = endsAt(app, levelId, from).filter((e) => e.id === ownerId || !editable || editable.has(e.id));
+  const ends = endsAt(app, levelId, from);
   const owner = ends.find((e) => e.id === ownerId) ?? (ends.length === 1 ? ends[0] : undefined);
   const farOf = (e: WallEnd): Vec2 => {
     const w = app.store.wall(e.id)!;
     return e.end === 'a' ? { ...w.b } : { ...w.a };
   };
-  const anchor = owner ? farOf(owner) : null;
+  const through = throughWalls(app, from, ends, farOf);
+  const line = through[0] as ThroughWall | undefined;
+  const held = !!line && (line.lo > line.hi || through.some((x) => Math.abs(cross(x.u, line.u)) >= IN_LINE));
+  // The owner turns about its far end, unless it is a piece of the wall the joint slides along.
+  const anchor = owner && !(line && Math.abs(cross(line.u, sub(farOf(owner), line.a))) < POINT_EPS) ? farOf(owner) : null;
+  /** The joint aimed at q, on the through wall: where the line from `anchor` through q crosses it, else straight across from q. */
+  const onLine = (l: ThroughWall, q: Vec2, free: boolean): Vec2 => {
+    const x = anchor && !free ? lineIntersect(anchor, sub(q, anchor), l.a, l.u) : null;
+    const s = dot(sub(x ?? q, l.a), l.u);
+    const along = (t: number): Vec2 => round3(add(l.a, scale(l.u, t)));
+    const p = along(Math.min(l.hi, Math.max(l.lo, s)));
+    // Rounding to thousandths can take a point on a slanted wall just past a
+    // limit, where tooShort would refuse it: then it stays a hair inside.
+    const t = dot(sub(p, l.a), l.u);
+    return t < l.lo ? along(l.lo + 1e-3) : t > l.hi ? along(l.hi - 1e-3) : p;
+  };
   // Wall ends join other walls within the wall's thickness (Chief: Connecting Walls > Wall Snapping).
   const thick = ends.map((e) => app.store.wall(e.id)!.thickness);
   const join = Math.max(1, owner ? app.store.wall(owner.id)!.thickness : Math.max(0, ...thick));
@@ -185,15 +242,17 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const anchors = anchorOpenings(app.store.data, ends.map((e) => e.id));
   return {
     move(p: Vec2, e: ToolPointer) {
-      if (!ends.length) return;
+      if (!ends.length || held) return;
       let target: Vec2;
       if (ends.length > 1 && !e.ctrl && dist(p, from) < join) target = { ...from };
       else {
         const opts: WallSnapOptions = { from: anchor, ...drawSnap(e), preferAngle: true, joinDistance: join, ignore: [current] };
-        target = e.snap(opts).point;
+        // With Ctrl the joint goes straight across from the pointer onto the through wall.
+        const place = (q: Vec2): Vec2 => (line ? onLine(line, e.ctrl ? p : q, e.ctrl) : q);
+        target = place(e.snap(opts).point);
         if (tooShort(target)) {
           const free: WallSnapOptions = { ...opts, joints: false };
-          target = e.snap(free).point;
+          target = place(e.snap(free).point);
         }
         if (tooShort(target)) return;
       }
@@ -208,6 +267,17 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   };
 }
 
+/**
+ * Is p where two facets of one curved wall meet? That is no corner: Chief
+ * edits a curved wall as one arc, with corners only at its two ends.
+ */
+function facetJoint(app: App, levelId: string, p: Vec2): boolean {
+  const ends = endsAt(app, levelId, p);
+  if (ends.length < 2) return false;
+  const curves = new Set(ends.map((e) => app.store.wall(e.id)?.curve?.id));
+  return curves.size === 1 && !curves.has(undefined);
+}
+
 function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
   let best: Vec2 | null = null;
   let bestD = tolPx;
@@ -217,7 +287,7 @@ function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
     for (const q of [w.a, w.b]) {
       const s = app.editor.planToScreen(q);
       const d = Math.hypot(s.x - screen.x, s.y - screen.y);
-      if (d < bestD) {
+      if (d < bestD && !(w.curve && facetJoint(app, app.levelId, q))) {
         best = q;
         bestD = d;
       }
@@ -229,10 +299,92 @@ function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
 // ---------------------------------------------------------------------------
 // Moving and turning walls
 
-/** Chief's Snap Distance (screen px): a moved wall sticks at its original position within it. */
-const STICKY_PX = 12;
 /** The Rotate handle sits this many screen pixels beside a selected wall (as the editor's group rotate handle). */
 const ROTATE_PX = 18;
+
+/** A number written on the plan: its middle and half its width and height, in screen px. */
+interface NumberBox {
+  at: Vec2;
+  half: Vec2;
+}
+
+/**
+ * The temporary dimensions of a selected wall (wallTempDims in
+ * features/annotations/tempdims.ts; its overlay draws them and takes a press
+ * on one to type a new distance): from each face to the nearest parallel
+ * wall beside it, 30% along the stretch they share, with the distance written
+ * halfway across in 11 px figures (a press within 5 px of the number or 4 px
+ * of the line is the dimension's). Walls at any distance count, so none is
+ * missed. `out` and `reach` are how far the number and the far end of the
+ * line are from the wall's centreline (plan, signed along its left normal).
+ */
+function tempDimSpots(app: App, w: Wall): { a: Vec2; b: Vec2; label: NumberBox; out: number; reach: number }[] {
+  const u = norm(sub(w.b, w.a));
+  const n = perp(u);
+  const L = dist(w.a, w.b);
+  const h = w.thickness / 2;
+  const best = new Map<number, { gap: number; s0: number; s1: number }>();
+  for (const o of app.store.wallsOn(w.levelId)) {
+    if (o.id === w.id || Math.abs(cross(norm(sub(o.b, o.a)), u)) > 0.0175) continue;
+    const dc = dot(sub(o.a, w.a), n);
+    const gap = Math.abs(dc) - h - o.thickness / 2;
+    const ta = dot(sub(o.a, w.a), u);
+    const tb = dot(sub(o.b, w.a), u);
+    const s0 = Math.max(0, Math.min(ta, tb));
+    const s1 = Math.min(L, Math.max(ta, tb));
+    if (gap < 0.5 || s1 - s0 < 1) continue;
+    const side = dc > 0 ? 1 : -1;
+    const cur = best.get(side);
+    if (!cur || gap < cur.gap) best.set(side, { gap, s0, s1 });
+  }
+  return [...best].map(([side, b]) => {
+    const a = add(add(w.a, scale(u, b.s0 + (b.s1 - b.s0) * 0.3)), scale(n, side * h));
+    const pb = add(a, scale(n, side * b.gap));
+    const label = { at: app.editor.planToScreen(scale(add(a, pb), 0.5)), half: v((formatLength(b.gap).length * 11 * 0.6) / 2 + 5, 11 * 0.75 + 3) };
+    return { a: app.editor.planToScreen(a), b: app.editor.planToScreen(pb), label, out: side * (h + b.gap / 2), reach: side * (h + b.gap) };
+  });
+}
+
+/**
+ * Where a selected straight wall's Rotate handle goes: beside its middle,
+ * opposite its length dimension. A press on a temporary dimension types a
+ * new distance for it instead, so the handle never sits on one: where one
+ * is in the way it goes to the nearest clear place beside the middle of
+ * either side, past a dimension's number (or the length dimension's) or the
+ * end of its line, or a little along the wall.
+ */
+function rotateHandleAt(app: App, w: Wall): Vec2 {
+  const zoom = Math.max(app.editor.zoom, 0.01);
+  const u = norm(sub(w.b, w.a));
+  const n = perp(u);
+  const L = dist(w.a, w.b);
+  const h = w.thickness / 2;
+  const at = (along: number, out: number): Vec2 => add(add(w.a, scale(u, along)), scale(n, out));
+  const home = at(L / 2, -(h + ROTATE_PX / zoom));
+  // A press this far from a handle's middle (either way, screen px) takes it (the editor's handleAt), and 2 px to spare.
+  const grab = handlePixels(editPrefs(app.prefs).handleSize) / 2 + 3 + 2;
+  const dims = tempDimSpots(app, w);
+  // The wall's own length dimension (lengthDimension): its 12 px number on the middle of its line, ROTATE_PX out on the left.
+  const own: NumberBox = { at: app.editor.planToScreen(at(L / 2, h + ROTATE_PX / zoom)), half: v((formatLength(L).length * 12 * 0.6) / 2 + 4, 8) };
+  const boxes = [own, ...dims.map((d) => d.label)];
+  const clear = (p: Vec2): boolean => {
+    const s = app.editor.planToScreen(p);
+    const offBoxes = boxes.every((b) => Math.abs(s.x - b.at.x) > b.half.x + grab || Math.abs(s.y - b.at.y) > b.half.y + grab);
+    return offBoxes && dims.every((d) => closestOnSegment(s, d.a, d.b).d > 4 + grab);
+  };
+  // Past a number or a line's end across the wall: how far it reaches along the normal, then a handle's grab.
+  const past = (out: number, px: number): number => Math.sign(out) * (Math.abs(out) + (px + grab) / zoom);
+  const across = (b: NumberBox): number => Math.abs(n.x) * b.half.x + Math.abs(n.y) * b.half.y;
+  const outs = [-(h + ROTATE_PX / zoom), past(h + ROTATE_PX / zoom, across(own))];
+  for (const d of dims) outs.push(past(d.out, across(d.label)), past(d.reach, 4));
+  const places: Vec2[] = [];
+  for (let k = -3; k <= 3; k++) {
+    const along = L / 2 + (k * ROTATE_PX) / zoom;
+    if (along > 0 && along < L) for (const out of outs) places.push(at(along, out));
+  }
+  places.sort((p, q) => dist(p, home) - dist(q, home));
+  return places.find(clear) ?? home;
+}
 
 /**
  * Remember wall `id`, the walls joined at its ends and their doors and
@@ -337,7 +489,8 @@ function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec
   else if (app.prefs.get('snapAngles') === false) delta = Math.abs(dot(raw, n)) >= Math.abs(cross(n, raw)) ? snapped(n) : snapped(perp(n));
   else delta = sub(e.snap({ from: start, angleStep: e.shift ? Math.PI / 4 : undefined, joints: false, walls: false, points: false }).point, start);
   const moved = e.alt ? len(raw) : Math.abs(dot(raw, n));
-  if (!free && app.prefs.get('snapObjects') !== false && moved < STICKY_PX / Math.max(app.editor.zoom, 0.01)) return v(0, 0);
+  // The original position is a snap point: the wall sticks there within the Snap Distance (Preferences > Snap Properties).
+  if (!free && app.prefs.get('snapObjects') !== false && moved < editPrefs(app.prefs).snapDistance / Math.max(app.editor.zoom, 0.01)) return v(0, 0);
   return delta;
 }
 
@@ -408,12 +561,17 @@ registerEntityType({
     translateCurve(w, step);
   },
   rotate(d, id, angle, about) {
-    const w = findWall(d, id);
-    if (!w) return;
     const e = editOf(d);
+    if (e.pasted.has(id)) {
+      const w = findWall(d, id);
+      if (!w) return;
+      turnWall(w, angle, about);
+      e.turns.moved(w);
+      return;
+    }
     // The walls that stayed keep their corners with the turned walls after every turn (see `edit`).
-    if (e.pasted.has(id)) turnWall(w, angle, about);
-    else e.turns.turn(d, w, () => turnWall(w, angle, about));
+    const w = e.turns.wall(d, id);
+    if (w) e.turns.turn(d, w, () => turnWall(w, angle, about));
   },
   copy(app, id) {
     const w = app.store.wall(id);
@@ -467,11 +625,10 @@ registerEntityType({
       cursor: 'crosshair',
       drag: (a: App) => jointDrag(a, { ...p }, id),
     }));
-    if (w.curve) return ends;
-    // Chief's Rotate handle, beside the wall's middle (opposite its length dimension).
+    if (w.curve) return ends.filter((h) => !facetJoint(app, w.levelId, h.p));
+    // Chief's Rotate handle, beside the wall's middle (opposite its length dimension, clear of temporary dimensions).
     const mid = scale(add(w.a, w.b), 0.5);
-    const off = w.thickness / 2 + ROTATE_PX / Math.max(app.editor.zoom, 0.01);
-    return [...ends, { p: sub(mid, scale(perp(norm(sub(w.b, w.a))), off)), kind: 'rotate', drag: (a, start) => turnSession(a, id, mid, start) }];
+    return [...ends, { p: rotateHandleAt(app, w), kind: 'rotate', drag: (a, start) => turnSession(a, id, mid, start) }];
   },
   drag(app, id, start) {
     const w = app.store.wall(id);

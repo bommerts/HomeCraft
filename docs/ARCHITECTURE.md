@@ -250,9 +250,12 @@ Notes on some of these:
   `editor.pressHooks` lets a feature claim a mouse press in the select tool
   before hit-testing (walls use it to drag a corner when the press is on a
   wall near its end, and that wall turns about its far end at Allowed
-  Angles; a press on empty space or a room near a corner is a marquee, and
-  walls on locked or hidden layers are never dragged); the drag starts only
-  once the mouse moves, a plain click still selects.
+  Angles; a press on empty space or a room near a corner is a marquee, a
+  press never takes the corner of a wall on a locked or hidden layer, though
+  such walls move with a corner they share (Chief: locking does not prevent
+  modification), and the joints between a curved wall's facets are no
+  corners); the drag starts only once the mouse moves, a plain click still
+  selects.
 - **Select tool behaviour** (Chief [M p.258-261]): a click selects within
   the Snap Distance (Preferences > Snap Properties, default 12 screen px):
   objects with `pick > 0` within 4 px (the Snap Distance when smaller) by
@@ -420,6 +423,10 @@ Notes on some of these:
   `joinDistance` = the wall's thickness); `toolWallType` gives the Wall
   Type of a tool's walls, so walls drawn by the Exterior and Interior tools
   at their default thickness keep `typeAuto: 'exterior'` or `'interior'`.
+  A typed length or Enter Coordinates draws a wall down to 1" at any zoom
+  (a click needs half the thickness and 4 screen px), and a wall drawn
+  where walls already run changes nothing (`coveredAlong`; continuous
+  drawing still goes on from its end).
   Editing (Chief's open-polyline editing; anchors.ts `segmentMoves`,
   `followTurnedWalls`, `TurnedCorners`): walls joined end to end to a moved,
   nudged or turned wall extend or contract along their own lines. A joined
@@ -432,15 +439,20 @@ Notes on some of these:
   and neither can its openings); those of the walls that stretch stay put.
   Turning walls (`rotate`: the group rotate handle, Make
   Parallel/Perpendicular, Transform) keeps their corners after every turn,
-  so a drag's preview matches its drop. Handles: the Move handle (or a drag
-  on the wall) moves a wall across itself in snap-grid steps, sticking at
-  its original position while Object Snaps are on; Ctrl moves it freely,
-  Alt in any direction at Allowed Angles. A selected straight wall has a
-  Rotate handle that snaps the wall's direction to Allowed Angles while
-  Angle Snaps are on (Shift 45°/90°; Ctrl or Angle Snaps off turn it
-  freely). End handles turn the wall about its far end at Allowed Angles,
-  snap back to a connected corner when dragged less than the wall's
-  thickness, and never collapse a wall.
+  so a drag's preview matches its drop (the plan is indexed once per edit,
+  so turning a whole floor stays linear in its walls). Handles: the Move
+  handle (or a drag on the wall) moves a wall across itself in snap-grid
+  steps, sticking at its original position within the Snap Distance while
+  Object Snaps are on; Ctrl moves it freely, Alt in any direction at
+  Allowed Angles. A selected straight wall has a Rotate handle (beside its
+  middle, moved clear of its temporary dimensions, which take a press
+  first) that snaps the wall's direction to Allowed Angles while Angle
+  Snaps are on (Shift 45°/90°; Ctrl or Angle Snaps off turn it freely). End
+  handles turn the wall about its far end at Allowed Angles, snap back to a
+  connected corner when dragged less than the wall's thickness, and never
+  collapse a wall; at a T the wall the others meet stays straight (the
+  joint slides along it), and a curved wall has end handles only at its
+  two ends.
 - **Openings (features/openings)**: `freeOffset(wall, openings, width,
   want)` (nearest spot that doesn't overlap other openings; placement,
   dragging, pasting and resizing all use it), `registerPlacementTool(spec)`

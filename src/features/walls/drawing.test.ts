@@ -11,14 +11,22 @@ vi.mock('../../core/ui/spec-dialog', async (importOriginal) => ({
   openSpecDialog: vi.fn(),
 }));
 
+// Enter Coordinates as it is, unless a test says what OK returns.
+vi.mock('./coords', async (importOriginal) => {
+  const real = await importOriginal<typeof import('./coords')>();
+  return { ...real, enterCoordinates: vi.fn(real.enterCoordinates) };
+});
+
 import type { App } from '../../core/app';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { closestOnSegment, lerp, type Vec2 } from '../../core/geometry';
 import { addWallPieces, emptyPlan, type Wall } from '../../core/model';
-import { tools, type EntityRef, type SnapOptions, type Tool, type ToolPointer } from '../../core/registry';
+import { commands, tools, type EntityRef, type SnapOptions, type Tool, type ToolPointer } from '../../core/registry';
 import { openSpecDialog } from '../../core/ui/spec-dialog';
 import { formatLength } from '../../core/units';
 import { defaultType } from '../wall-types/logic';
+import { coveredAlong } from './chain';
+import { enterCoordinates } from './coords';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
@@ -163,6 +171,33 @@ describe('drawing walls by click and drag (Chief: Clicking and Dragging)', () =>
   });
 });
 
+describe('a press whose release never came (let go outside the window)', () => {
+  it('is dropped by the next press: no wall is drawn from the old press point', async () => {
+    const t = await wallEditor();
+    t.move(P(0, 0));
+    t.down(P(0, 0));
+    t.move(P(60, 0));
+    t.move(P(120, 0));
+    // The release is lost; the next press comes with one button down.
+    t.move(P(200, 100), { buttons: 0 });
+    t.down(P(200, 100), { buttons: 1 });
+    t.up(P(200, 100));
+    expect(t.walls()).toEqual([]);
+    t.drag(P(0, 200), P(240, 200));
+    expect(t.walls()).toEqual(['(0,200)-(240,200)']);
+  });
+
+  it('a right drag whose release was lost does not block the next left drag', async () => {
+    const t = await wallEditor();
+    t.move(P(0, 0), { buttons: 0 });
+    t.down(P(0, 0), { button: 2 });
+    t.move(P(60, 0), { buttons: 2 });
+    t.move(P(120, 0), { buttons: 2 });
+    t.drag(P(0, 200), P(240, 200), { buttons: 1 });
+    expect(t.walls()).toEqual(['(0,200)-(240,200)']);
+  });
+});
+
 describe('typed lengths and Enter Coordinates end a drag', () => {
   it('draws the typed length on Enter with the button still down; the release adds nothing', async () => {
     const t = await wallEditor();
@@ -191,6 +226,54 @@ describe('typed lengths and Enter Coordinates end a drag', () => {
     expect(t.walls()).toEqual(['(0,0)-(120,0)']);
     t.drag(P(300, 200), P(400, 200));
     expect(t.walls()).toEqual(['(0,0)-(120,0)', '(300,200)-(400,200)']);
+  });
+
+  it('draws an exact length however far the plan is zoomed out (typed, or Enter Coordinates; Exterior Wall, Deck Railing)', async () => {
+    for (const id of ['wall', 'deck-railing']) {
+      // 1/4 px per inch: a click-drawn wall must be 16" (4 px) long, an exact one only 1".
+      const typedDrag = await wallEditor({ zoom: 0.25 });
+      typedDrag.setTool(id);
+      typedDrag.move(P(0, 0));
+      typedDrag.down(P(0, 0));
+      typedDrag.move(P(100, 0));
+      typedDrag.move(P(200, 0));
+      for (const k of '12') typedDrag.key(k);
+      typedDrag.key('Enter');
+      typedDrag.up(P(200, 0));
+      expect(typedDrag.walls()).toEqual(['(0,0)-(12,0)']);
+
+      const typed = await wallEditor({ zoom: 0.25 });
+      typed.setTool(id);
+      typed.click(P(0, 0), { alt: true });
+      typed.move(P(200, 0));
+      for (const k of '12') typed.key(k);
+      typed.key('Enter');
+      expect(typed.walls()).toEqual(['(0,0)-(12,0)']);
+
+      const coords = await wallEditor({ zoom: 0.25 });
+      coords.setTool(id);
+      vi.mocked(enterCoordinates).mockResolvedValueOnce(P(12, 0));
+      coords.click(P(0, 0), { alt: true });
+      coords.move(P(200, 0));
+      coords.key('Tab');
+      await flush();
+      expect(coords.walls()).toEqual(['(0,0)-(12,0)']);
+    }
+  });
+
+  it('says so when an exact length is too short for any wall', async () => {
+    const t = await wallEditor();
+    const toast = vi.fn();
+    (t.app.ui as { toast: unknown }).toast = toast;
+    t.click(P(0, 0), { alt: true });
+    t.move(P(200, 0));
+    for (const k of '0.5') t.key(k);
+    t.key('Enter');
+    expect(t.walls()).toEqual([]);
+    expect(toast).toHaveBeenCalledTimes(1);
+    // A click on the corner is no exact length: it just ends drawing.
+    t.click(P(0, 0));
+    expect(toast).toHaveBeenCalledTimes(1);
   });
 
   it('Cancel in Enter Coordinates draws nothing and ends the drag', async () => {
@@ -310,6 +393,42 @@ describe('curved wall tools (Chief: Start/End/On Arc)', () => {
     const facets = t.app.store.wallsOn(t.app.levelId).filter((w) => w.curve);
     expect(facets.length).toBeGreaterThan(1);
     expect(Math.min(...facets.flatMap((w) => [w.a.y, w.b.y]))).toBeGreaterThanOrEqual(200);
+  });
+
+  it('ends the wall being bent on a floor change (Up One Floor) and on cancel, so none is built from the old floor’s ends', async () => {
+    const router = await import('../../core/ui/chief-hotkeys');
+    for (const id of ['curved-wall', 'curved-interior-wall', 'curved-foundation-wall', 'curved-half-wall']) {
+      const t = await wallEditor();
+      t.app.store.commit((d) => {
+        d.levels.push({ ...d.levels[0], id: 'L-up', name: 'Floor 2' });
+      });
+      const floor1 = t.app.levelId;
+      // App's onLevelChange (main.ts): its listeners run once setLevel has changed the floor.
+      const fns: (() => void)[] = [];
+      const set = t.app.setLevel;
+      const app = t.app as App & { onLevelChange(fn: () => void): void };
+      app.onLevelChange = (fn) => fns.push(fn);
+      app.setLevel = (level: string) => {
+        const was = t.app.levelId;
+        set(level);
+        if (t.app.levelId !== was) for (const fn of fns) fn();
+      };
+      app.runCommand = (cmd: string) => void commands.get(cmd)?.run(t.app);
+      router.installChiefHotkeys(t.app);
+      t.setTool(id);
+      t.drag(P(0, 0), P(240, 0));
+      // The bend stage holds no button, so Shift+N goes through.
+      router.routeKey(t.app, { key: 'N', code: 'KeyN', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false, repeat: false, isComposing: false, target: null, preventDefault() {}, stopPropagation() {}, getModifierState: () => false } as unknown as KeyboardEvent);
+      expect(t.app.levelId).toBe('L-up');
+      t.click(P(120, 60));
+      expect(t.app.store.wallsOn('L-up')).toEqual([]);
+      expect(t.app.store.wallsOn(floor1)).toEqual([]);
+      // Cancel (two mouse buttons) ends it too.
+      t.drag(P(0, 0), P(240, 0));
+      tool(t).cancel!(t.app);
+      t.click(P(120, 60));
+      expect(t.app.store.wallsOn('L-up')).toEqual([]);
+    }
   });
 
   it('a drag on empty space while a wall is selected only deselects', async () => {
@@ -448,6 +567,28 @@ describe('continuous drawing (Chief: right-drag, Alt+click, Alt+drag)', () => {
     await flush();
     t.click(P(0, 100));
     expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(120,100)', '(120,100)-(0,100)']);
+  });
+
+  it('starts the next typed length afresh after one too short for a wall (Exterior Wall, Deck Railing)', async () => {
+    for (const id of ['wall', 'deck-railing']) {
+      const t = await wallEditor();
+      t.setTool(id);
+      const entries: (string | null)[] = [];
+      const setLengthEntry = t.editor.setLengthEntry.bind(t.editor);
+      t.editor.setLengthEntry = (text) => {
+        entries.push(text);
+        setLengthEntry(text);
+      };
+      t.click(P(0, 0), { alt: true });
+      t.move(P(60, 0));
+      for (const k of '0.5') t.key(k);
+      t.key('Enter');
+      expect(t.walls()).toEqual([]);
+      expect(entries.at(-1)).toBeNull();
+      for (const k of '120') t.key(k);
+      t.key('Enter');
+      expect(t.walls()).toEqual(['(0,0)-(120,0)']);
+    }
   });
 
   it('takes a space typed inside a length; a lone space is left to Select Objects', async () => {
@@ -597,6 +738,20 @@ describe('drawing along a wall that is already there', () => {
     expect(addWallPieces(d, L, P(0, 0), P(240, 0), 2, 96, { kind: 'divider' })).toEqual([]);
   });
 
+  it('knows when the walls there already cover a stretch (coveredAlong)', () => {
+    const d = emptyPlan();
+    const L = d.levels[0].id;
+    addWallPieces(d, L, P(0, 0), P(100, 0), 6, 96);
+    addWallPieces(d, L, P(100, 0), P(240, 0), 6, 96);
+    addWallPieces(d, L, P(300, 0), P(400, 0), 2, 96, { kind: 'divider' });
+    expect(coveredAlong(d.walls, P(240, 0), P(20, 0), 'wall')).toBe(true);
+    expect(coveredAlong(d.walls, P(20, 0), P(260, 0), 'wall')).toBe(false);
+    expect(coveredAlong(d.walls, P(20, 1), P(200, 1), 'wall')).toBe(false);
+    // A Room Divider gives way to another kind of wall, not to another divider.
+    expect(coveredAlong(d.walls, P(320, 0), P(380, 0), 'wall')).toBe(false);
+    expect(coveredAlong(d.walls, P(320, 0), P(380, 0), 'divider')).toBe(true);
+  });
+
   it('draws an Exterior Wall over a Room Divider with the tool', async () => {
     const t = await wallEditor();
     t.setTool('divider');
@@ -616,5 +771,90 @@ describe('drawing along a wall that is already there', () => {
     t.drag(P(0, 0), P(240, 0));
     expect(t.walls()).toEqual(['(0,0)-(240,0)']);
     expect(toast).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the wall already there whole when nothing is drawn along part of it (no hidden breaks, no undo step)', async () => {
+    for (const [id, o] of [
+      ['divider', {}],
+      ['wall', {}],
+      ['wall', { alt: true }],
+    ] as const) {
+      const t = await wallEditor();
+      const toast = vi.fn();
+      (t.app.ui as { toast: unknown }).toast = toast;
+      t.drag(P(0, 0), P(240, 0));
+      t.key('Escape');
+      const rev = t.app.store.revision;
+      const steps = t.app.store.history().undo.length;
+      t.setTool(id);
+      t.drag(P(60, 0), P(180, 0), o);
+      expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+      expect(t.app.store.revision).toBe(rev);
+      expect(t.app.store.history().undo.length).toBe(steps);
+      expect(toast).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('goes on from the end of a stretch traced along a wall while drawing continuously (click, typed length, Alt-drag, right-drag)', async () => {
+    const traces: [string, (t: TestEditor) => void][] = [
+      ['clicks', (t) => {
+        t.click(P(0, 0), { alt: true });
+        t.click(P(240, 0));
+      }],
+      ['typed length', (t) => {
+        t.click(P(0, 0), { alt: true });
+        t.move(P(200, 0));
+        for (const k of '240') t.key(k);
+        t.key('Enter');
+      }],
+      ['Alt-drag', (t) => t.drag(P(0, 0), P(240, 0), { alt: true })],
+      ['right-drag', (t) => rightDrag(t, P(0, 0), P(240, 0))],
+    ];
+    for (const [, trace] of traces) {
+      const t = await wallEditor();
+      (t.app.ui as { toast: unknown }).toast = vi.fn();
+      t.drag(P(0, 0), P(240, 0));
+      t.key('Escape');
+      t.setTool('wall');
+      const steps = t.app.store.history().undo.length;
+      trace(t);
+      expect(t.app.store.history().undo.length).toBe(steps);
+      t.click(P(240, 240));
+      expect(t.walls().sort()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,240)']);
+    }
+    // Part of the way along: the next wall tees into the wall there.
+    const t = await wallEditor();
+    (t.app.ui as { toast: unknown }).toast = vi.fn();
+    t.drag(P(0, 0), P(240, 0));
+    t.key('Escape');
+    t.setTool('wall');
+    t.click(P(0, 0), { alt: true });
+    t.click(P(120, 0));
+    t.click(P(120, 240));
+    expect(t.walls().sort()).toEqual(['(0,0)-(120,0)', '(120,0)-(120,240)', '(120,0)-(240,0)']);
+    // A corner on a wall's middle after walls were drawn: another edit meanwhile does not end drawing there.
+    t.key('Escape');
+    t.setTool('wall');
+    t.click(P(360, -120), { alt: true });
+    t.click(P(240, 0));
+    t.click(P(180, 0));
+    t.app.store.commit((d) => {
+      addWallPieces(d, t.app.levelId, P(0, 600), P(240, 600), 6, 96);
+    });
+    t.click(P(180, 240));
+    expect(t.walls()).toContain('(180,0)-(180,240)');
+  });
+
+  it('ends continuous drawing when the stretch traced along walls comes back to its first corner (Stop When Connected)', async () => {
+    const t = await wallEditor();
+    (t.app.ui as { toast: unknown }).toast = vi.fn();
+    t.setTool('room-rect');
+    t.drag(P(0, 0), P(240, 240));
+    t.setTool('wall');
+    const before = t.walls().sort();
+    t.click(P(0, 0), { alt: true });
+    for (const p of [P(240, 0), P(240, 240), P(0, 240), P(0, 0)]) t.click(p);
+    t.click(P(120, 120));
+    expect(t.walls().sort()).toEqual(before);
   });
 });

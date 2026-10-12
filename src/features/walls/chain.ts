@@ -21,7 +21,7 @@
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import type { PlanEditor } from '../../core/editor2d';
-import { add, closestOnSegment, cross, dist, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, cross, dist, dot, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, type Wall } from '../../core/model';
 import type { EntityRef, Field, PropSection, Tool, ToolPointer } from '../../core/registry';
 import { openSpecDialog } from '../../core/ui/spec-dialog';
@@ -191,6 +191,39 @@ export function trimOvershoot(walls: readonly Wall[], a: Vec2, end: Vec2, thickn
   return best ? v(round3(best.x), round3(best.y)) : end;
 }
 
+/** How near a wall's line (in) its ends must be to run along it (addWallPieces' tolerance). */
+const ON_LINE = 0.5;
+
+/**
+ * Does a wall that is there already run along the whole of a-b? A wall of
+ * kind `kind` drawn there would then add nothing: addWallPieces never
+ * duplicates a stretch, and only a Room Divider gives way to a wall of
+ * another kind drawn along it.
+ */
+export function coveredAlong(walls: readonly Wall[], a: Vec2, b: Vec2, kind: string): boolean {
+  const L = dist(a, b);
+  if (L < 1) return false;
+  const u = scale(sub(b, a), 1 / L);
+  const n = perp(u);
+  const spans: [number, number][] = [];
+  for (const w of walls) {
+    if (Math.abs(dot(sub(w.a, a), n)) >= ON_LINE || Math.abs(dot(sub(w.b, a), n)) >= ON_LINE) continue;
+    if (w.kind === 'divider' && kind !== 'divider') continue;
+    const ta = dot(sub(w.a, a), u);
+    const tb = dot(sub(w.b, a), u);
+    const lo = Math.max(0, Math.min(ta, tb));
+    const hi = Math.min(L, Math.max(ta, tb));
+    if (hi - lo > 1) spans.push([lo, hi]);
+  }
+  spans.sort((p, q) => p[0] - q[0]);
+  let reach = 0;
+  for (const [lo, hi] of spans) {
+    if (lo > reach + ON_LINE) return false;
+    reach = Math.max(reach, hi);
+  }
+  return reach >= L - ON_LINE;
+}
+
 type Picking = { pickAt?(p: Vec2, filter?: (ref: EntityRef) => boolean): EntityRef | null };
 
 /** The wall a click at p selects (the editor's pickAt: Snap Distance and Select Objects' priorities); undefined where the editor cannot pick. */
@@ -296,8 +329,9 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
   /**
    * Add a wall from `from` to `end`. In continuous drawing the next wall
    * starts at its end unless it closed a shape; otherwise the gesture is over.
+   * `exact`: the end was typed (a length, or Enter Coordinates), not clicked.
    */
-  const placeWall = (app: App, end: Vec2): void => {
+  const placeWall = (app: App, end: Vec2, exact = false): void => {
     const from0 = st.from;
     if (!from0) return;
     const { thickness: t, height: h } = spec.sizes(app);
@@ -305,17 +339,33 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     const first = !st.continuous || st.drawn === 0;
     const from = first ? trimOvershoot(walls, end, from0, t) : from0;
     const to = trimOvershoot(walls, from, end, t);
-    // A wall shorter than this is two clicks at the same spot, never a wall (Chief).
-    if (dist(to, from) < minWallLength(app, t)) {
+    // A clicked wall shorter than this is two clicks at the same spot, never
+    // a wall (Chief); a typed length is meant however short or far zoomed out.
+    if (dist(to, from) < (exact ? 1 : minWallLength(app, t))) {
+      st.typed = '';
+      showTyped(app);
+      if (exact) app.ui.toast('No wall was drawn: the length is too short.');
       if (!st.continuous) finish(app);
       return;
     }
+    const extra = spec.extra(app);
     if (st.chainStart && samePoint(st.chainStart, from0)) st.chainStart = from;
+    if (coveredAlong(walls, from, to, extra.kind ?? 'wall')) {
+      // Nothing to add, so nothing changes: no break is left in the wall that
+      // is there. Continuous drawing goes on from the end as if the wall had
+      // been drawn (the next wall makes the corner or T there).
+      app.ui.toast('No wall was drawn: another wall already runs along there.');
+      st.typed = '';
+      showTyped(app);
+      if (!st.continuous || (!!st.chainStart && samePoint(to, st.chainStart) && stopWhenConnected(app))) finish(app);
+      else st.from = to;
+      return;
+    }
     const rooms = st.continuous ? app.store.rooms(app.levelId).length : 0;
     const rev = app.store.revision;
     let ids: string[] = [];
     app.store.commit((d) => {
-      ids = addWallPieces(d, app.levelId, from, to, t, h, spec.extra(app)).map((w) => w.id);
+      ids = addWallPieces(d, app.levelId, from, to, t, h, extra).map((w) => w.id);
     });
     if (app.store.revision !== rev) st.placed = app.store.revision;
     spec.added?.(app, ids);
@@ -347,7 +397,7 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       if (app.tool !== spec.id || !st.from || !samePoint(st.from, from)) return;
       if (end) {
         if (continuous && !st.continuous) beginContinuous(from);
-        placeWall(app, end);
+        placeWall(app, end, true);
         if (st.from) st.snap = { ...end };
       } else if (!st.continuous) finish(app);
       app.editor.requestDraw();
@@ -361,7 +411,7 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     if (dir.x === 0 && dir.y === 0) dir = v(1, 0);
     if (st.press?.continuous && !st.continuous) beginContinuous(from);
     st.press = null;
-    placeWall(app, add(from, scale(dir, length)));
+    placeWall(app, add(from, scale(dir, length)), true);
   };
   return {
     rightDrag: true,
@@ -378,11 +428,13 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       if (watchedStore !== app.store) {
         watchedStore = app.store;
         // Undo/redo (or any other edit) can remove the wall drawing goes on
-        // from: end it instead of continuing from a corner that no longer exists.
+        // from: end it instead of continuing from a corner that no longer
+        // exists. (The corner can be on a wall's middle, after a stretch
+        // traced along that wall.)
         app.store.onChange(() => {
           const from = st.from;
           if (app.tool !== spec.id || !st.continuous || !from || st.drawn === 0) return;
-          if (!app.store.wallsOn(app.levelId).some((w) => samePoint(w.a, from) || samePoint(w.b, from))) finish(app);
+          if (!app.store.wallsOn(app.levelId).some((w) => closestOnSegment(from, w.a, w.b).d < ON_LINE)) finish(app);
         });
       }
       if (watchedApp !== app) {
@@ -395,7 +447,14 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     deactivate: (app) => finish(app),
     cancel: (app) => finish(app),
     pointerDown(app, e) {
-      if ((e.button !== 0 && e.button !== 2) || st.press) return;
+      if (e.button !== 0 && e.button !== 2) return;
+      if (st.press) {
+        // The press before this one was let go where its release never came
+        // (outside the window): drop it, so nothing is drawn from its point
+        // and its button no longer holds up this gesture.
+        st.press = null;
+        if (!st.continuous) st.from = null;
+      }
       checkLevel(app);
       const now = Date.now();
       const prev = st.prev;
@@ -532,13 +591,11 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
           askCoordinates(app);
           return true;
         }
+        // The length is used up whether or not it makes a wall: the next one starts afresh.
         const L = parseLength(st.typed);
-        if (L === null || L <= 0) {
-          st.typed = '';
-          showTyped(app);
-          return true;
-        }
-        placeTyped(app, L);
+        st.typed = '';
+        showTyped(app);
+        if (L !== null && L > 0) placeTyped(app, L);
         return true;
       }
       if (e.key === 'Escape') {
