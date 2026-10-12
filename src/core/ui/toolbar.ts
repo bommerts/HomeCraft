@@ -244,7 +244,7 @@ export function openFamilyDefaults(app: App, spec: ParentSpec, childId?: string)
   const sections = Array.isArray(own) ? own.filter((id) => defaultsSections.get(id)) : [];
   if (sections.length > 1) return openDefaultSettings(sections[0], app);
   if (sections.length === 1) return openDefaultsSection(sections[0], app);
-  if (typeof own === 'string' && commands.get(own)) return app.runCommand(own);
+  if (typeof own === 'string' && commands.get(own)) return void app.runCommand(own);
   if (typeof own === 'string' && defaultsSections.get(own)) return openDefaultsSection(own, app);
   const d = spec.defaults;
   if (d && commands.get(d)) app.runCommand(d);

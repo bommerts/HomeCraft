@@ -194,7 +194,7 @@ export class PlanEditor {
     // Moving to a monitor with other scaling changes the pixel ratio without a resize.
     watchPixelRatio(() => this.resize());
     // Preferences > General > Undo / Maximum Undos, and Action History step names.
-    installPlanHistory(app);
+    installPlanHistory(app, this);
     // The plan's user-defined layers are registered as layers.
     syncUserLayers(app.store.data);
     app.store.onChange(() => syncUserLayers(app.store.data));

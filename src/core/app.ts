@@ -213,7 +213,8 @@ export interface App {
   isLayerVisible(layerId: string, layerSetId?: string): boolean;
   isLayerVisible3d(layerId: string): boolean;
 
-  runCommand(id: string): void;
+  /** Run a command; a command that finishes later (after a dialog) returns its promise. */
+  runCommand(id: string): void | Promise<void>;
   /** Current plan file path (desktop) or null. */
   readonly filePath: string | null;
   /** True when the plan has changes that are not saved to a file. */

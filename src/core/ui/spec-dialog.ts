@@ -190,6 +190,19 @@ class SpecDialog {
     }, 0);
   }
 
+  /** The Action History name of the dialog's step: "Edit Wall", "Edit 3 Objects". */
+  private stepLabel(): string | undefined {
+    if (this.refs.length > 1) return `Edit ${this.refs.length} Objects`;
+    const r = this.refs[0];
+    if (!r) return undefined;
+    try {
+      const title = entityTypes.get(r.type)?.title(this.app, r.id);
+      return title ? `Edit ${title}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   finish(ok: boolean): void {
     if (this.done) return;
     // Closing blurs the focused field, which commits what was typed (Cancel rolls it back below).
@@ -200,7 +213,7 @@ class SpecDialog {
     this.preview.dispose();
     const store = this.app.store;
     if (store.previewing) this.app.editor.cancelPending();
-    if (ok) store.commitTransaction();
+    if (ok) store.commitTransaction(this.stepLabel());
     else store.rollbackTransaction();
     if (current === this) current = null;
     this.app.editor.requestDraw();

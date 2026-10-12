@@ -221,7 +221,7 @@ class AppImpl implements App {
 
   // ---------------------------------------------------------------- commands
 
-  runCommand(id: string): void {
+  runCommand(id: string): void | Promise<void> {
     const c = commands.get(id);
     if (!c) {
       console.warn(`Unknown command ${id}`);
@@ -233,7 +233,7 @@ class AppImpl implements App {
     try {
       const r = c.run(this);
       if (r && typeof (r as Promise<void>).catch === 'function') {
-        (r as Promise<void>).catch((err) => {
+        return (r as Promise<void>).catch((err) => {
           console.error(err);
           this.ui.toast(`${c.label}: ${err instanceof Error ? err.message : String(err)}`, 'error');
         });

@@ -56,7 +56,7 @@ export function openDefaultsSections(app: App, ids: string[], labels: Record<str
       done = true;
       unsubscribe();
       unsubscribePrefs = true;
-      if (ok) store.commitTransaction();
+      if (ok) store.commitTransaction(title);
       else store.rollbackTransaction();
       app.editor.requestDraw();
       app.ui.refreshPanels();

@@ -53,13 +53,13 @@ export function getLayout(app: App): LayoutData {
   return app.store.data.layout ?? emptyLayout();
 }
 
-/** One undoable layout edit. */
-export function editLayout(app: App, fn: (layout: LayoutData, d: PlanData) => void): void {
+/** One undoable layout edit (`label` names it in the Action History). */
+export function editLayout(app: App, fn: (layout: LayoutData, d: PlanData) => void, label?: string): void {
   asLayoutOnly(app, () =>
     app.store.commit((d) => {
       d.layout ??= emptyLayout();
       fn(d.layout, d);
-    }),
+    }, label),
   );
 }
 
@@ -82,10 +82,10 @@ export function previewLayout(app: App, fn: (layout: LayoutData) => void): void 
   }
 }
 
-export function endLayoutPreview(app: App): void {
+export function endLayoutPreview(app: App, label?: string): void {
   layoutOnly += 1;
   try {
-    app.store.endPreview();
+    app.store.endPreview(label);
   } finally {
     layoutOnly -= 1;
   }

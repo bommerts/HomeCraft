@@ -139,7 +139,9 @@ export function runEditTool(app: App, t: EditTool, refs: EntityRef[]): void {
   if (!t.run || !editToolEnabled(app, t, refs)) return;
   if (app.store.previewing) app.editor.cancelPending();
   try {
-    const r = t.run(app, refs);
+    // The steps the tool records name it in the Action History (not the selection it ran on).
+    const run = (): void | Promise<void> => t.run!(app, refs);
+    const r = typeof app.store.withLabel === 'function' ? app.store.withLabel(t.label.replace(/[.…]+$/, ''), run) : run();
     if (r && typeof (r as Promise<void>).catch === 'function')
       (r as Promise<void>).catch((err) => {
         console.error(err);

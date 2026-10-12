@@ -1016,7 +1016,7 @@ export class LayoutView {
     this.guides = [];
     if (!d) return;
     if (d.started && (d.kind === 'move' || d.kind === 'resize' || d.kind === 'pan-plan')) {
-      endLayoutPreview(this.app);
+      endLayoutPreview(this.app, d.kind === 'move' ? 'Move Layout Item' : d.kind === 'resize' ? 'Resize Layout Item' : 'Pan Layout View');
     } else if (d.kind === 'draw') {
       if (!d.started) {
         // A click without a drag: the next click sets the second point.
@@ -1140,13 +1140,17 @@ export class LayoutView {
       const s = e.shiftKey ? 0.5 : GRID;
       const dx = e.key === 'ArrowLeft' ? -s : e.key === 'ArrowRight' ? s : 0;
       const dy = e.key === 'ArrowUp' ? -s : e.key === 'ArrowDown' ? s : 0;
-      editLayout(app, (l) => {
-        const f = findItem(l, sel.id);
-        if (f) {
-          f.item.x += dx;
-          f.item.y += dy;
-        }
-      });
+      editLayout(
+        app,
+        (l) => {
+          const f = findItem(l, sel.id);
+          if (f) {
+            f.item.x += dx;
+            f.item.y += dy;
+          }
+        },
+        'Move Layout Item',
+      );
       return true;
     }
     if (ctrl && !e.shiftKey && !e.altKey) {
@@ -1209,10 +1213,14 @@ export class LayoutView {
   }
 
   private deleteItem(id: string): void {
-    editLayout(this.app, (l) => {
-      const f = findItem(l, id);
-      if (f) f.sheet.items.splice(f.index, 1);
-    });
+    editLayout(
+      this.app,
+      (l) => {
+        const f = findItem(l, id);
+        if (f) f.sheet.items.splice(f.index, 1);
+      },
+      'Delete Layout Item',
+    );
     selectItem(null);
   }
 
@@ -1708,13 +1716,17 @@ export class LayoutView {
 }
 
 function reorder(app: App, id: string, where: 'front' | 'back'): void {
-  editLayout(app, (l) => {
-    const f = findItem(l, id);
-    if (!f) return;
-    f.sheet.items.splice(f.index, 1);
-    if (where === 'front') f.sheet.items.push(f.item);
-    else f.sheet.items.unshift(f.item);
-  });
+  editLayout(
+    app,
+    (l) => {
+      const f = findItem(l, id);
+      if (!f) return;
+      f.sheet.items.splice(f.index, 1);
+      if (where === 'front') f.sheet.items.push(f.item);
+      else f.sheet.items.unshift(f.item);
+    },
+    where === 'front' ? 'Bring to Front' : 'Send to Back',
+  );
 }
 
 function constrain45(from: P, to: P): P {

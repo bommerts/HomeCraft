@@ -4,7 +4,7 @@
 
 import type { App } from './app';
 import { DEFAULT_MAX_UNDOS } from './model';
-import { commands, entityTypes, registerCommand, registerPrefsSection, registerSidePanel, tools } from './registry';
+import { commands, entityTypes, registerCommand, registerPrefsSection, registerSidePanel, tools, workspaceViews } from './registry';
 import './plan-history.css';
 
 const PREF_UNDO = 'undoEnabled';
@@ -21,11 +21,21 @@ export function undoPrefs(app: App): { enabled: boolean; max: number } {
 }
 
 let installed = false;
-/** The command being run (its label names the steps it records), and when it started. */
-let running: { label: string; at: number } | null = null;
+/**
+ * The command being run: its label names the steps recorded while it runs
+ * and, for a command that returns a promise (one that waits for a dialog),
+ * until that promise settles or the tool changes. A command run from inside
+ * another hands the name back when it ends.
+ */
+interface Running {
+  label: string;
+  prev: Running | null;
+  done: boolean;
+}
+let running: Running | null = null;
 
 /** Apply the undo preferences to the store and name recorded steps after the tool or command. Idempotent. */
-export function installPlanHistory(app: App): void {
+export function installPlanHistory(app: App, editor: { onToolChange(fn: () => void): void } | null = app.editor ?? null): void {
   if (installed) return;
   installed = true;
   const apply = (): void => {
@@ -38,22 +48,33 @@ export function installPlanHistory(app: App): void {
   app.prefs.onChange(apply);
   const run = app.runCommand?.bind(app);
   if (run) {
-    app.runCommand = (id: string): void => {
+    app.runCommand = (id: string): void | Promise<void> => {
       const c = commands.get(id);
-      running = c ? { label: c.label.replace(/[.…]+$/, ''), at: performance.now() } : null;
+      const mine: Running | null = c ? { label: c.label.replace(/[.…]+$/, ''), prev: running, done: false } : null;
+      if (mine) running = mine;
+      let result: void | Promise<void> = undefined;
       try {
-        run(id);
+        result = run(id);
+        return result;
       } finally {
-        // Commands that open a dialog record their step a little later.
-        const mine = running;
-        setTimeout(() => {
-          if (running === mine) running = null;
-        }, 1500);
+        const done = (): void => {
+          if (!mine) return;
+          mine.done = true;
+          while (running?.done) running = running.prev;
+        };
+        // A command that waits for a dialog records its step when the dialog closes.
+        if (result && typeof (result as Promise<void>).finally === 'function') void (result as Promise<void>).finally(done);
+        else done();
       }
     };
+    // Picking a tool ends any command still waiting (steps are the tool's now).
+    editor?.onToolChange(() => (running = null));
   }
   app.store.labelProvider = () => {
-    if (running && performance.now() - running.at < 1500) return running.label;
+    if (running) return running.label;
+    // A workspace view in front (Layout, Materials List): its own edits, not the hidden plan's tool or selection.
+    const ws = workspaceViews.get(app.layout);
+    if (ws) return `Edit ${ws.label}`;
     const t = tools.get(app.tool);
     if (t && t.id !== 'select') return t.label;
     // Select Objects: name what was edited (a Specification dialog, an edit handle...).
