@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { addWall, emptyPlan, moveJoint, PlanStore, samplePlan } from '../../core/model';
-import { roofHeightAt } from '../../core/shared';
+import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { analyzeRoof, planeArea } from './analysis';
-import { dormerGeometry, skylightRect } from './geom';
+import { BARREL_SEGMENTS, dormerGeometry, dormerProfile, skylightRect } from './geom';
 import './normalize';
 import { rebuildNow } from './normalize';
 import { roofSettings } from './types';
@@ -119,12 +119,68 @@ describe('roof data lifecycle', () => {
     const front = s.data.roofPlanes!.find((p) => p.up.y < -0.9)!;
     const g = dormerGeometry({ id: 'd', levelId: 'L1', planeId: front.id, at: { x: 150, y: 330 }, type: 'hip', width: 66, wallHeight: 48, pitch: 8, overhang: 6, windowWidth: 36, windowHeight: 30 }, front, roofSettings({}))!;
     expect(g.planes).toHaveLength(3);
-    expect(g.frame.plate - g.frame.H0).toBe(48);
-    // The dormer's roof meets the main roof along its valleys.
+    // Mid-slope, a 48" front wall would put the dormer's ridge above the main ridge: the walls come down instead.
+    const hostRidge = Math.max(...front.outline.map((q) => roofHeightAt(front, q)));
+    expect(g.wallHeight).toBeLessThan(48);
+    expect(g.frame.plate - g.frame.H0).toBeCloseTo(g.wallHeight, 6);
+    // The dormer's roof meets the main roof along its valleys, below the main ridge.
     for (const p of g.planes) {
       const top = Math.max(...p.outline.map((q) => roofHeightAt({ ...p, id: '', levelId: 'L1' }, q)));
       expect(top).toBeGreaterThan(g.frame.plate);
+      expect(top).toBeLessThanOrEqual(hostRidge - 3.9);
     }
+    // Near the eave there is room: the dormer keeps its height and pitch.
+    const low = dormerGeometry({ id: 'd2', levelId: 'L1', planeId: front.id, at: { x: 240, y: 370 }, type: 'gable', width: 48, wallHeight: 40, pitch: 8, overhang: 6, windowWidth: 30, windowHeight: 24 }, front, roofSettings({}))!;
+    expect(low.wallHeight).toBe(40);
+    expect(low.pitch).toBe(8);
+  });
+
+  it('builds Gambrel and Mansard dormers with a second pitch that meets the first', () => {
+    const s = loaded();
+    const front = s.data.roofPlanes!.find((p) => p.up.y < -0.9)!;
+    const base = { levelId: 'L1', planeId: front.id, at: { x: 240, y: 380 }, width: 60, wallHeight: 30, overhang: 6, windowWidth: 30, windowHeight: 20 };
+    const top = (p: Omit<RoofPlane, 'id' | 'levelId'>, q: { x: number; y: number }): number => roofHeightAt({ ...p, id: '', levelId: 'L1' }, q);
+    const gam = dormerGeometry({ ...base, id: 'g', type: 'gambrel', pitch: 16, upperPitch: 5, inFromEave: 18 }, front, roofSettings({}))!;
+    expect(gam.type).toBe('gambrel');
+    expect(gam.planes).toHaveLength(4);
+    const steep = gam.planes.filter((p) => Math.abs(p.pitch - gam.pitch) < 1e-9);
+    const flat = gam.planes.filter((p) => Math.abs(p.pitch - gam.upperPitch) < 1e-9);
+    expect(steep).toHaveLength(2);
+    expect(flat).toHaveLength(2);
+    expect(gam.upperPitch).toBeLessThan(gam.pitch);
+    // Each upper plane starts where its lower plane ends (same height along the break).
+    for (const up of flat) {
+      const low = steep.find((p) => p.up.x * up.up.x + p.up.y * up.up.y > 0.99)!;
+      const onBreak = up.outline.filter((q) => Math.abs((q.x - low.baseA.x) * low.up.x + (q.y - low.baseA.y) * low.up.y - 12) < 0.01);
+      expect(onBreak).toHaveLength(2);
+      for (const q of onBreak) expect(top(up, q)).toBeCloseTo(top(low, q), 6);
+    }
+    // The front wall follows both pitches up to the ridge.
+    expect(gam.front.length).toBeGreaterThan(5);
+    expect(gam.hole.length).toBe(7);
+    const man = dormerGeometry({ ...base, id: 'm', type: 'mansard', pitch: 20, upperPitch: 4, inFromEave: 14 }, front, roofSettings({}))!;
+    expect(man.type).toBe('mansard');
+    expect(man.planes).toHaveLength(6);
+    // Hipped: the front wall is level at the plate, like a hip dormer.
+    expect(Math.max(...man.front.map((p) => p.y))).toBeCloseTo(man.frame.plate, 6);
+  });
+
+  it('builds a Barrel dormer as an arch of planar strips', () => {
+    const s = loaded();
+    const front = s.data.roofPlanes!.find((p) => p.up.y < -0.9)!;
+    const g = dormerGeometry({ id: 'b', levelId: 'L1', planeId: front.id, at: { x: 240, y: 380 }, type: 'barrel', width: 60, wallHeight: 30, pitch: 12, overhang: 6, windowWidth: 30, windowHeight: 20 }, front, roofSettings({}))!;
+    expect(g.type).toBe('barrel');
+    // The overhang strip plus the arch's strips, on both sides.
+    expect(g.planes).toHaveLength(2 * (1 + BARREL_SEGMENTS));
+    const left = g.planes.filter((p) => p.up.x * g.frame.a.x + p.up.y * g.frame.a.y > 0.99);
+    const pitches = left.map((p) => p.pitch).sort((x, y) => y - x);
+    // Steep at the wall, nearly level at the top.
+    expect(pitches[0]).toBeCloseTo(g.pitch, 6);
+    expect(pitches[pitches.length - 1]).toBeLessThan(2);
+    // The arch rises w/2 * tan(pitch angle / 2) above the walls' roof line.
+    const prof = dormerProfile('barrel', 30, 6, 12, 12, 30);
+    expect(prof.at(-1)!.r).toBeCloseTo(30 * Math.tan(Math.PI / 8), 6);
+    expect(g.front.length).toBeGreaterThan(2 * BARREL_SEGMENTS);
   });
 
   it('survives a save/load round trip unchanged', () => {

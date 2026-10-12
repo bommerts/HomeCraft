@@ -15,9 +15,9 @@ import { add, cross, dist, dot, lineIntersect, norm, perp, pointInPolygon, polyg
 import { PlanStore, nonExteriorWallKinds, type Level, type PlanData, type Wall } from '../../core/model';
 import { roomKind } from '../../core/registry';
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
-import { ccw, cleanPolygon, distToSegment, offsetEdges, regionsOf, unionByEdges, type Region } from './poly';
+import { ccw, cleanPolygon, distToSegment, insideOrOn, offsetEdges, regionsOf, unionByEdges, unionPolygons, type Region } from './poly';
 import { straightSkeleton, type SkEdge, type SkFace } from './skeleton';
-import { roofSettings, verticalThickness, type RoofSettings, type WallRoofDirectives } from './types';
+import { roofRaise, roofSettings, verticalThickness, type BayRoof, type GableLine, type RoofPlaneOptions, type RoofSettings, type WallRoofDirectives } from './types';
 
 export type EdgeKind = 'eave' | 'gable' | 'shed' | 'upper';
 
@@ -91,15 +91,121 @@ export function defaultUpperStart(wallHeight: number): number {
   return wallHeight + 36;
 }
 
-/** Build the edge description for one region edge from the wall under it. */
-function edgeFor(a: Vec2, b: Vec2, level: Level, walls: Wall[], upper: Vec2[][], rs: RoofSettings): RoofEdge {
-  const baseFor = (h: number): number => level.elevation + h + verticalThickness(rs.roofThickness, rs.roofPitch);
+// ---------------------------------------------------------------------------
+// Gable/Roof Lines: a cross gable over the wall the line is drawn outside of.
+
+/** The area a Gable/Roof Line adds to a footprint, and the rules of its edges. */
+export interface GableBump {
+  line: GableLine;
+  /** Rectangle from the wall face out to the line (counter-clockwise). */
+  rect: Vec2[];
+  /** The line itself (the gable end) and its outward normal. */
+  a: Vec2;
+  b: Vec2;
+  out: Vec2;
+  depth: number;
+  /** The line closes an alcove in line with the walls: a plain eave, no gable. */
+  alcove: boolean;
+  pitch: number | undefined;
+  /** Overhang at the gable end. */
+  frontOverhang: number;
+  /** Height of the wall the gable stands on (above its floor). */
+  wallHeight: number;
+}
+
+/**
+ * Bumps for the Gable/Roof Lines of a level: each line, parallel to and within
+ * 10 feet outside a footprint edge facing it, sweeps back to that edge [M p.862].
+ */
+export function gableBumps(lines: GableLine[], footprints: Vec2[][], walls: Wall[], levelHeight: number, rs: RoofSettings): GableBump[] {
+  const out: GableBump[] = [];
+  for (const line of lines) {
+    const L = dist(line.a, line.b);
+    if (L < 12) continue;
+    const u = scale(sub(line.b, line.a), 1 / L);
+    const mid = scale(add(line.a, line.b), 0.5);
+    let best: { off: number; n: Vec2; e: [Vec2, Vec2] } | null = null;
+    let alcove = false;
+    for (const poly0 of footprints) {
+      const poly = polygonArea(poly0) < 0 ? [...poly0].reverse() : poly0;
+      for (let i = 0; i < poly.length; i++) {
+        const p = poly[i];
+        const q = poly[(i + 1) % poly.length];
+        const el = dist(p, q);
+        if (el < 1) continue;
+        const d = scale(sub(q, p), 1 / el);
+        if (Math.abs(cross(d, u)) > 0.02) continue;
+        const n = { x: d.y, y: -d.x }; // outward of a counter-clockwise footprint
+        const off = dot(sub(mid, p), n);
+        // Overlap along the edge.
+        const t0 = Math.min(dot(sub(line.a, p), d), dot(sub(line.b, p), d));
+        const t1 = Math.max(dot(sub(line.a, p), d), dot(sub(line.b, p), d));
+        const overlap = Math.min(el, t1) - Math.max(0, t0);
+        if (Math.abs(off) <= 0.5 && overlap > -1) {
+          alcove = true;
+          continue;
+        }
+        if (off <= 0.5 || off > 120 || overlap < 6) continue;
+        if (!best || off < best.off) best = { off, n, e: [p, q] };
+      }
+    }
+    if (!best) continue;
+    const back = scale(best.n, -best.off);
+    const rect = ccw([line.a, line.b, add(line.b, back), add(line.a, back)]);
+    const w = wallAlong(walls, best.e[0], best.e[1]);
+    out.push({
+      line,
+      rect,
+      a: line.a,
+      b: line.b,
+      out: best.n,
+      depth: best.off,
+      alcove,
+      pitch: typeof line.pitch === 'number' && line.pitch >= 0 ? line.pitch : undefined,
+      // The gable end reaches at least the eave of the roof it stands out from.
+      frontOverhang: line.overhang ?? Math.max(rs.gableOverhang, rs.eaveOverhang - best.off),
+      wallHeight: w?.height ?? levelHeight,
+    });
+  }
+  return out;
+}
+
+/** Roof directives for a region edge made by a gable bump (its gable end or one of its sides), or null. */
+function bumpEdge(bumps: GableBump[], a: Vec2, b: Vec2): { dir: WallRoofDirectives; height: number } | null {
+  const m = scale(add(a, b), 0.5);
+  const d = norm(sub(b, a));
+  for (const g of bumps) {
+    const gu = norm(sub(g.b, g.a));
+    const along = (p: Vec2): number => dot(sub(p, g.a), gu);
+    const L = dist(g.a, g.b);
+    if (Math.abs(cross(d, gu)) < 0.03) {
+      // On the line: the gable end (or the eave across an alcove).
+      if (Math.abs(dot(sub(m, g.a), g.out)) > 0.5) continue;
+      if (along(m) < -1 || along(m) > L + 1) continue;
+      return { dir: g.alcove ? (g.pitch !== undefined ? { pitch: g.pitch } : {}) : { gable: true, overhang: g.frontOverhang }, height: g.wallHeight };
+    }
+    if (Math.abs(dot(d, gu)) < 0.03) {
+      // A side of the bump: an eave of the gable's planes.
+      const s = along(m);
+      if (Math.abs(s) > 0.5 && Math.abs(s - L) > 0.5) continue;
+      const o = dot(sub(m, g.a), g.out);
+      if (o > 0.5 || o < -g.depth - 0.5) continue;
+      return { dir: g.pitch !== undefined ? { pitch: g.pitch } : {}, height: g.wallHeight };
+    }
+  }
+  return null;
+}
+
+/** Build the edge description for one region edge from the wall (or Gable/Roof Line) under it. */
+function edgeFor(a: Vec2, b: Vec2, level: Level, walls: Wall[], upper: Vec2[][], rs: RoofSettings, bumps: GableBump[] = []): RoofEdge {
+  const baseFor = (h: number): number => level.elevation + h + verticalThickness(rs.roofThickness, rs.roofPitch) + roofRaise(rs);
   if (onPolygonEdges(upper, a, b)) {
     return { a, b, kind: 'upper', pitch: rs.roofPitch, overhang: 0, base: baseFor(level.height), changes: [], wallIds: [] };
   }
-  const w = wallAlong(walls, a, b);
-  const dir: WallRoofDirectives = w?.roof ?? {};
-  const height = w?.height ?? level.height;
+  const bump = bumps.length ? bumpEdge(bumps, a, b) : null;
+  const w = bump ? null : wallAlong(walls, a, b);
+  const dir: WallRoofDirectives = bump?.dir ?? w?.roof ?? {};
+  const height = bump?.height ?? w?.height ?? level.height;
   const base = baseFor(height);
   const startAt = level.elevation + (typeof dir.upperStart === 'number' ? dir.upperStart : defaultUpperStart(height));
   const wallIds = w ? [w.id] : [];
@@ -118,20 +224,32 @@ function edgeFor(a: Vec2, b: Vec2, level: Level, walls: Wall[], upper: Vec2[][],
   }
   if (dir.shedHigh) return { a, b, kind: 'shed', pitch: rs.roofPitch, overhang: dir.overhang ?? rs.eaveOverhang, base, changes: [], wallIds };
   const pitch = typeof dir.pitch === 'number' && dir.pitch >= 0 ? dir.pitch : rs.roofPitch;
-  // Chief's "Same Roof Height at Exterior Walls": a steeper or shallower
-  // plane gets a shorter or longer overhang so all eaves line up.
-  const sameEave = pitch > 0.01 && rs.roofPitch > 0.01 ? Math.min(2, Math.max(0.25, rs.roofPitch / pitch)) : 1;
-  const overhang = dir.overhang ?? rs.eaveOverhang * sameEave;
   const changes = dir.dutch ? [{ t: startAt, pitch: 0 }] : upperPitch ? [{ t: startAt, pitch: upperPitch }] : [];
-  return { a, b, kind: 'eave', pitch, overhang, base, changes, wallIds };
+  if (rs.sameHeight) {
+    // Chief's "Same Roof Height at Exterior Walls": a steeper or shallower
+    // plane gets a shorter or longer overhang so all eaves line up.
+    const sameEave = pitch > 0.01 && rs.roofPitch > 0.01 ? Math.min(2, Math.max(0.25, rs.roofPitch / pitch)) : 1;
+    const overhang = dir.overhang ?? rs.eaveOverhang * sameEave;
+    return { a, b, kind: 'eave', pitch, overhang, base, changes, wallIds };
+  }
+  // "Same Height Eaves": the overhang stays, the plane moves up or down so its
+  // eave is at the height of a default plane's eave.
+  const overhang = dir.overhang ?? rs.eaveOverhang;
+  const eave = base - (rs.roofPitch / 12) * rs.eaveOverhang;
+  const moved = eave + (pitch / 12) * overhang;
+  return { a, b, kind: 'eave', pitch, overhang, base: Math.round(moved * 1e4) / 1e4, changes, wallIds };
 }
 
 const moving = (e: RoofEdge): boolean => e.kind === 'eave';
 const len = (e: RoofEdge): number => dist(e.a, e.b);
 const dirOf = (e: RoofEdge): Vec2 => norm(sub(e.b, e.a));
 
-/** Merge collinear neighbours (the longer piece's rules win), drop tiny edges, bridge small alcoves. */
-export function tidyEdges(input: RoofEdge[]): RoofEdge[] {
+/**
+ * Merge collinear neighbours (the longer piece's rules win), drop tiny edges,
+ * bridge small alcoves: notches narrower than their overhangs, and (Chief's
+ * Minimum Alcove Size) notches both narrower and shallower than `minAlcove`.
+ */
+export function tidyEdges(input: RoofEdge[], minAlcove = 0): RoofEdge[] {
   let edges = input.filter((e) => len(e) > 1e-6).map((e) => ({ ...e, wallIds: [...e.wallIds] }));
   let changed = true;
   let guard = 0;
@@ -177,7 +295,8 @@ export function tidyEdges(input: RoofEdge[]): RoofEdge[] {
       const dn = dirOf(next);
       if (!(cross(dp, dc) < -0.5 && cross(dc, dn) < -0.5 && dot(dp, dn) < -0.99)) continue;
       if (Math.abs(len(prev) - len(next)) > 1) continue;
-      if (len(cur) >= prev.overhang + next.overhang + 1) continue;
+      const small = len(cur) < minAlcove && Math.max(len(prev), len(next)) < minAlcove;
+      if (!small && len(cur) >= prev.overhang + next.overhang + 1) continue;
       const dpp = dirOf(pp);
       if (Math.abs(cross(dpp, dirOf(nn))) > 2e-3 || dot(dpp, dirOf(nn)) < 0) continue;
       if (Math.abs(cross(dpp, sub(nn.a, pp.a))) > 0.5) continue;
@@ -279,14 +398,326 @@ function planeFor(face: SkFace, edge: RoofEdge, outline: Vec2[], level: Level, r
 
 const round = (x: number): number => Math.round(x * 1e4) / 1e4;
 
-function regionArea(r: Region): number {
-  return Math.abs(polygonArea(r.outer)) - r.holes.reduce((s, h) => s + Math.abs(polygonArea(h)), 0);
+// ---------------------------------------------------------------------------
+// Extend Slope Downward [M p.408]: a bump-out whose front wall has the
+// directive is roofed by the main plane behind it, continued down.
+
+interface Extension {
+  /** The main wall line across the bump-out (on the main wall's face) and its direction. */
+  a: Vec2;
+  b: Vec2;
+  d: Vec2;
+  /** Inward normal of the main wall (the main plane's uphill direction). */
+  inward: Vec2;
+  depth: number;
+  frontOverhang: number;
+  sideOverhang: number;
+  wallIds: string[];
+  /** A Bay/Box/Bow bump-out: its outline from the main wall line out and back, and each edge's overhang. */
+  chain?: { pts: Vec2[]; overhangs: number[] };
+  /** Use Existing Roof: the main plane is not stretched, it only cuts the bump-out's walls. */
+  keepEave?: boolean;
+}
+
+/** Edges i0..i1 (inclusive, wrapping) of a loop. */
+function edgeRun(edges: RoofEdge[], i0: number, count: number): RoofEdge[] {
+  return Array.from({ length: count }, (_, k) => edges[(i0 + k) % edges.length]);
+}
+
+/**
+ * Bay, box and bow bump-outs whose walls have a Bay/Box/Bow roof option
+ * [M p.429]: a run of edges standing out from a straight main wall (the
+ * edges before and after it are collinear). Use Existing Roof and Extend
+ * Existing Roof Over roof the main wall line straight across (recording an
+ * Extension); Rectangular Roof Over replaces the run by its bounding
+ * rectangle so the skeleton hips it.
+ */
+function collapseBays(loop: RoofEdge[], walls: Wall[], out: Extension[]): RoofEdge[] {
+  const modeOf = (e: RoofEdge): BayRoof | undefined => e.wallIds.map((id) => walls.find((w) => w.id === id)?.roof?.bayRoof).find((m) => !!m);
+  let edges = loop;
+  for (let guard = 0; guard < 24; guard++) {
+    const n = edges.length;
+    if (n < 5) break;
+    let hit: { i0: number; count: number; mode: BayRoof } | null = null;
+    for (let i = 0; i < n && !hit; i++) {
+      const mode = modeOf(edges[i]);
+      if (!mode || modeOf(edges[(i - 1 + n) % n])) continue;
+      // The run: consecutive edges with a bay option, starting at i.
+      let count = 1;
+      while (count < n - 2 && modeOf(edges[(i + count) % n])) count++;
+      const pp = edges[(i - 1 + n) % n];
+      const nn = edges[(i + count) % n];
+      if (pp.kind === 'upper' || nn.kind === 'upper' || pp === nn) continue;
+      const d = dirOf(pp);
+      if (dot(d, dirOf(nn)) < 0.999 || Math.abs(cross(d, sub(nn.a, pp.a))) > 0.5 || dot(sub(nn.a, pp.b), d) < 1) continue;
+      const run = edgeRun(edges, i, count);
+      // It must stand outside the main wall line (inward is perp(d)).
+      const outside = run.slice(0, -1).every((e) => dot(sub(e.b, pp.b), perp(d)) < -0.5);
+      if (!outside) continue;
+      hit = { i0: i, count, mode };
+    }
+    if (!hit) break;
+    const { i0, count, mode } = hit;
+    const pp = edges[(i0 - 1 + n) % n];
+    const nn = edges[(i0 + count) % n];
+    const run = edgeRun(edges, i0, count);
+    const d = dirOf(pp);
+    const outward = scale(perp(d), -1);
+    const wallIds = [...new Set(run.flatMap((e) => e.wallIds))];
+    let replacement: RoofEdge[];
+    if (mode === 'rect') {
+      const depth = Math.max(...run.map((e) => dot(sub(e.b, pp.b), outward)), ...run.map((e) => dot(sub(e.a, pp.b), outward)));
+      const front = run.reduce((best, e) => (len(e) > len(best) ? e : best), run[0]);
+      const p0 = pp.b;
+      const p3 = nn.a;
+      const p1 = add(p0, scale(outward, depth));
+      const p2 = add(p3, scale(outward, depth));
+      replacement = [
+        { ...front, a: p0, b: p1, wallIds: [...wallIds], changes: [...front.changes] },
+        { ...front, a: p1, b: p2, wallIds: [...wallIds], changes: [...front.changes] },
+        { ...front, a: p2, b: p3, wallIds: [...wallIds], changes: [...front.changes] },
+      ];
+    } else {
+      out.push({
+        a: pp.b,
+        b: nn.a,
+        d,
+        inward: perp(d),
+        depth: Math.max(...run.map((e) => dot(sub(e.b, pp.b), outward))),
+        frontOverhang: 0,
+        sideOverhang: 0,
+        wallIds,
+        chain: { pts: [run[0].a, ...run.map((e) => e.b)], overhangs: run.map((e) => e.overhang) },
+        keepEave: mode === 'existing',
+      });
+      replacement = [{ ...pp, a: pp.b, b: nn.a, wallIds: [], changes: [...pp.changes] }];
+    }
+    const drop = new Set(run);
+    const rest: RoofEdge[] = [];
+    for (const e of edges) {
+      if (e === run[0]) rest.push(...replacement);
+      if (!drop.has(e)) rest.push(e);
+    }
+    edges = rest;
+  }
+  return edges;
+}
+
+/** The main plane's outline with a bay/box/bow footprint (plus its overhangs) added to its eave, or null. */
+function bulgeChain(p: RoofPlane, x: Extension): Vec2[] | null {
+  const chain = x.chain;
+  if (!chain || chain.pts.length < 3) return null;
+  const out = ccw(p.outline);
+  const run = (q: Vec2): number => dot(sub(q, p.baseA), p.up);
+  const r0 = Math.min(...out.map(run));
+  const along = (q: Vec2): number => dot(sub(q, x.a), x.d);
+  // Offset lines of the bump-out's edges, and the main eave line.
+  const lines = chain.pts.slice(1).map((q, j) => {
+    const a = chain.pts[j];
+    const dj = norm(sub(q, a));
+    const o = scale(perp(dj), -1);
+    return { p: add(a, scale(o, chain.overhangs[j] ?? 0)), d: dj };
+  });
+  const eaveAt = add(x.a, scale(p.up, r0 - run(x.a)));
+  const pts: Vec2[] = [];
+  const first = lineIntersect(eaveAt, x.d, lines[0].p, lines[0].d);
+  if (!first) return null;
+  pts.push(first);
+  for (let j = 1; j < lines.length; j++) {
+    const q = lineIntersect(lines[j - 1].p, lines[j - 1].d, lines[j].p, lines[j].d);
+    if (!q) return null;
+    pts.push(q);
+  }
+  const last = lineIntersect(lines[lines.length - 1].p, lines[lines.length - 1].d, eaveAt, x.d);
+  if (!last) return null;
+  pts.push(last);
+  const ins = pts.map((q) => ({ x: round(q.x), y: round(q.y) }));
+  const s0 = Math.min(along(first), along(last));
+  const s1 = Math.max(along(first), along(last));
+  for (let i = 0; i < out.length; i++) {
+    const q0 = out[i];
+    const q1 = out[(i + 1) % out.length];
+    if (Math.abs(run(q0) - r0) > 0.05 || Math.abs(run(q1) - r0) > 0.05) continue;
+    const a0 = along(q0);
+    const a1 = along(q1);
+    if (Math.min(a0, a1) > s0 + 0.01 || Math.max(a0, a1) < s1 - 0.01) continue;
+    return cleanPolygon([...out.slice(0, i + 1), ...(a1 > a0 ? ins : [...ins].reverse()), ...out.slice(i + 1)], 1e-3);
+  }
+  return null;
+}
+
+/** Replace bump-outs whose front wall extends the slope down by the straight main wall line (outer loop, counter-clockwise). */
+function collapseBumpOuts(loop: RoofEdge[], walls: Wall[], out: Extension[]): RoofEdge[] {
+  const byId = new Map(walls.map((w) => [w.id, w]));
+  let edges = loop;
+  for (let guard = 0; guard < 24; guard++) {
+    const n = edges.length;
+    if (n < 6) break;
+    let found = -1;
+    for (let i = 0; i < n; i++) {
+      const e = edges[i];
+      if (e.kind !== 'eave' || !e.wallIds.some((id) => byId.get(id)?.roof?.extendDown)) continue;
+      const prev = edges[(i - 1 + n) % n];
+      const next = edges[(i + 1) % n];
+      const pp = edges[(i - 2 + n) % n];
+      const nn = edges[(i + 2) % n];
+      const [dpp, dp, de, dn, dnn] = [pp, prev, e, next, nn].map(dirOf);
+      if (!(cross(dpp, dp) < -0.99 && cross(dp, de) > 0.99 && cross(de, dn) > 0.99 && cross(dn, dnn) < -0.99)) continue;
+      if (dot(dpp, de) < 0.99 || dot(dnn, de) < 0.99 || Math.abs(len(prev) - len(next)) > 1) continue;
+      if (Math.abs(cross(dpp, sub(nn.a, pp.a))) > 0.5 || pp.kind === 'upper' || nn.kind === 'upper') continue;
+      found = i;
+      break;
+    }
+    if (found < 0) break;
+    const i = found;
+    const e = edges[i];
+    const prev = edges[(i - 1 + n) % n];
+    const next = edges[(i + 1) % n];
+    const pp = edges[(i - 2 + n) % n];
+    const d = dirOf(e);
+    out.push({
+      a: prev.a,
+      b: next.b,
+      d,
+      inward: perp(d),
+      depth: len(prev),
+      frontOverhang: e.overhang,
+      sideOverhang: Math.max(prev.overhang, next.overhang),
+      wallIds: [...e.wallIds, ...prev.wallIds, ...next.wallIds],
+    });
+    const virtual: RoofEdge = { ...pp, a: prev.a, b: next.b, wallIds: [], changes: [...pp.changes] };
+    const drop = new Set([prev, e, next]);
+    const at = edges.indexOf(prev);
+    const rest = edges.filter((x) => !drop.has(x));
+    rest.splice(Math.min(at, rest.length), 0, virtual);
+    edges = rest;
+  }
+  return edges;
+}
+
+/** The main plane's outline with the bump-out (plus its overhangs) added to its eave, or null when its eave doesn't span it. */
+function bulgeOutline(p: RoofPlane, x: Extension): Vec2[] | null {
+  const out = ccw(p.outline);
+  const run = (q: Vec2): number => dot(sub(q, p.baseA), p.up);
+  const r0 = Math.min(...out.map(run));
+  const along = (q: Vec2): number => dot(sub(q, x.a), x.d);
+  const L = dist(x.a, x.b);
+  const s0 = -x.sideOverhang;
+  const s1 = L + x.sideOverhang;
+  const rOut = run(x.a) - x.depth - x.frontOverhang;
+  const at = (sv: number, rv: number): Vec2 => {
+    const q = add(add(x.a, scale(x.d, sv)), scale(p.up, rv - run(x.a)));
+    return { x: round(q.x), y: round(q.y) };
+  };
+  for (let i = 0; i < out.length; i++) {
+    const q0 = out[i];
+    const q1 = out[(i + 1) % out.length];
+    if (Math.abs(run(q0) - r0) > 0.05 || Math.abs(run(q1) - r0) > 0.05) continue;
+    const a0 = along(q0);
+    const a1 = along(q1);
+    if (Math.min(a0, a1) > s0 + 0.01 || Math.max(a0, a1) < s1 - 0.01) return null;
+    const ins = a1 > a0 ? [at(s0, r0), at(s0, rOut), at(s1, rOut), at(s1, r0)] : [at(s1, r0), at(s1, rOut), at(s0, rOut), at(s0, r0)];
+    return cleanPolygon([...out.slice(0, i + 1), ...ins, ...out.slice(i + 1)], 1e-3);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Auto Roof Returns [M p.429, p.875] at the eave corners of gable walls.
+
+function returnDrafts(loop: RoofEdge[], walls: Wall[], level: Level, rs: RoofSettings): PlaneDraft[] {
+  const byId = new Map(walls.map((w) => [w.id, w]));
+  const out: PlaneDraft[] = [];
+  const n = loop.length;
+  loop.forEach((g, i) => {
+    if (g.kind !== 'gable') return;
+    const wall = g.wallIds.map((id) => byId.get(id)).find((w) => w?.roof?.roofReturn);
+    const ret = wall?.roof?.roofReturn;
+    if (!wall || !ret) return;
+    const prev = loop[(i - 1 + n) % n];
+    const next = loop[(i + 1) % n];
+    const dg = dirOf(g);
+    const o = { x: dg.y, y: -dg.x }; // outward
+    const Lg = len(g);
+    const D = Math.max(1, g.overhang + Math.max(0, ret.extend));
+    const make = (key: string, corner: Vec2, dir: Vec2, nb: RoofEdge, s1: number, hipEnd: boolean): void => {
+      if (nb.kind !== 'eave' || nb.pitch < 0.5) return;
+      const k = nb.pitch / 12;
+      const eaveTop = nb.base - k * nb.overhang;
+      const s0 = -nb.overhang;
+      const P = (sv: number, ov: number): Vec2 => {
+        const q = add(add(corner, scale(dir, sv)), scale(o, ov));
+        return { x: round(q.x), y: round(q.y) };
+      };
+      const pitch = ret.sloping ? nb.pitch : 0;
+      const T = pitch ? verticalThickness(rs.roofThickness, pitch) : rs.fasciaHeight + 1.5;
+      // The return's Include options (gutters only when asked for).
+      const options: RoofPlaneOptions = { gutters: !!ret.gutters };
+      if (ret.shadowBoards !== undefined) options.shadowBoards = ret.shadowBoards;
+      if (ret.ridgeCaps !== undefined) options.ridgeCaps = ret.ridgeCaps;
+      const common = { levelId: level.id, rafterDepth: rs.rafterDepth, framing: rs.roofFraming, auto: true, material: rs.roofMaterial, returnOf: wall.id } as const;
+      const hip = hipEnd && ret.sloping && s1 - D > s0;
+      out.push({
+        key: `${wall.id}_ret${key}`,
+        plane: {
+          id: '',
+          ...common,
+          options: { ...options },
+          outline: ccw(hip ? [P(s0, 0), P(s0, D), P(s1, D), P(s1 - D, 0)] : [P(s0, 0), P(s0, D), P(s1, D), P(s1, 0)]),
+          baseA: P(s0, D),
+          baseB: P(s1, D),
+          up: scale(o, -1),
+          baseHeight: round(eaveTop),
+          pitch,
+          thickness: round(T),
+        },
+      });
+      if (hip) {
+        out.push({
+          key: `${wall.id}_ret${key}_h`,
+          plane: {
+            id: '',
+            ...common,
+            options: { ...options },
+            outline: ccw([P(s1, D), P(s1, 0), P(s1 - D, 0)]),
+            baseA: P(s1, D),
+            baseB: P(s1, 0),
+            up: scale(dir, -1),
+            baseHeight: round(eaveTop),
+            pitch,
+            thickness: round(T),
+          },
+        });
+      }
+    };
+    if (ret.style === 'full') {
+      if (prev.kind === 'eave' && next.kind === 'eave') make('', g.a, dg, prev, Lg + next.overhang, false);
+      return;
+    }
+    const L = Math.min(Math.max(6, ret.length), Lg / 2);
+    make('a', g.a, dg, prev, L, ret.style === 'hip');
+    make('b', g.b, scale(dg, -1), next, L, ret.style === 'hip');
+  });
+  return out;
 }
 
 /** Roof planes for one region of a level. */
-export function roofRegion(region: Region, level: Level, walls: Wall[], upper: Vec2[][], rs: RoofSettings): { drafts: PlaneDraft[]; ok: boolean } {
+export function roofRegion(region: Region, level: Level, walls: Wall[], upper: Vec2[][], rs: RoofSettings, bumps: GableBump[] = []): { drafts: PlaneDraft[]; ok: boolean } {
   const loops = [region.outer, ...region.holes];
-  const edgeLoops = loops.map((loop) => tidyEdges(loop.map((a, i) => edgeFor(a, loop[(i + 1) % loop.length], level, walls, upper, rs))));
+  const extensions: Extension[] = [];
+  const edgeLoops = loops.map((loop, li) => {
+    let edges = tidyEdges(loop.map((a, i) => edgeFor(a, loop[(i + 1) % loop.length], level, walls, upper, rs, bumps)), rs.minAlcove);
+    if (li > 0) return edges;
+    if (walls.some((w) => w.roof?.bayRoof)) {
+      const before = edges.length;
+      const collapsed = collapseBays(edges, walls, extensions);
+      if (collapsed.length !== before || collapsed.some((e, i) => e !== edges[i])) edges = tidyEdges(collapsed, rs.minAlcove);
+    }
+    if (!walls.some((w) => w.roof?.extendDown)) return edges;
+    const before = extensions.length;
+    const collapsed = collapseBumpOuts(edges, walls, extensions);
+    return extensions.length > before ? tidyEdges(collapsed, rs.minAlcove) : edges;
+  });
   const all = edgeLoops.flat();
   const movingEdges = all.filter(moving);
   if (!movingEdges.length) return { drafts: [], ok: true };
@@ -318,8 +749,9 @@ export function roofRegion(region: Region, level: Level, walls: Wall[], upper: V
   }
 
   const edges: SkEdge[] = [];
-  const skLoops = edgeLoops.map((loop) =>
-    loop.map((e) => {
+  const t0 = Math.min(...movingEdges.map((e) => e.base));
+  const skLoops = edgeLoops.map((loop) => {
+    const recs = loop.map((e) => {
       const n = perp(dirOf(e));
       const s = moving(e) ? 12 / clampPitch(e.pitch) : 0;
       edges.push({
@@ -328,14 +760,25 @@ export function roofRegion(region: Region, level: Level, walls: Wall[], upper: V
         s,
         changes: e.kind === 'eave' || e.kind === 'gable' ? e.changes.map((ch) => ({ t: ch.t, s: ch.pitch > 0 ? 12 / clampPitch(ch.pitch) : 0 })) : [],
       });
-      return { edge: edges.length - 1, p: e.a };
-    }),
-  );
-  const t0 = Math.min(...movingEdges.map((e) => e.base));
+      return edges.length - 1;
+    });
+    // Where each edge's line is at the lowest base height: a plane that starts
+    // higher (Same Height Eaves, taller walls) reaches lower outside its wall.
+    return loop.map((e, i) => {
+      const prev = edges[recs[(i - 1 + loop.length) % loop.length]];
+      const cur = edges[recs[i]];
+      const offset = (E: SkEdge): Vec2 => scale(E.n, E.c + E.s * t0);
+      const along = (E: SkEdge): Vec2 => ({ x: E.n.y, y: -E.n.x });
+      const x = Math.abs(cross(along(prev), along(cur))) > 1e-6 ? lineIntersect(offset(prev), along(prev), offset(cur), along(cur)) : null;
+      return { edge: recs[i], p: x && dist(x, e.a) < 1e4 ? x : e.a };
+    });
+  });
   const result = straightSkeleton(edges, skLoops, t0);
   const covered = result.faces.reduce((s, f) => s + f.loops.reduce((a, l) => a + Math.abs(polygonArea(l)), 0), 0);
-  const want = regionArea(region);
-  const ok = result.ok && Math.abs(covered - want) <= Math.max(1, want * 0.005);
+  const startArea = skLoops.reduce((sum, loop, i) => sum + (i === 0 ? 1 : -1) * Math.abs(polygonArea(loop.map((v) => v.p))), 0);
+  // (Bump-outs under an extended slope are already left out of the loops.)
+  const want = startArea;
+  let ok = result.ok && Math.abs(covered - want) <= Math.max(1, want * 0.005);
   const statics = all.filter((e) => e.kind === 'gable' || e.kind === 'shed');
   const drafts: PlaneDraft[] = [];
   for (const face of result.faces) {
@@ -348,7 +791,26 @@ export function roofRegion(region: Region, level: Level, walls: Wall[], upper: V
       drafts.push({ plane: planeFor(face, edge, outline, level, rs), key });
     });
   }
-  return { drafts: mergeCoplanar(drafts), ok };
+  const merged = mergeCoplanar(drafts);
+  // Extend Slope Downward: stretch the main plane over each bump-out.
+  for (const x of extensions) {
+    const probe = add(scale(add(x.a, x.b), 0.5), scale(x.inward, 1));
+    const target = merged.find((dr) => dot(dr.plane.up, x.inward) > 0.999 && insideOrOn(probe, dr.plane.outline, 0.01));
+    if (target && x.keepEave) {
+      // Use Existing Roof: the eave runs straight past; walls under the overhang stop at the roof.
+      target.plane.clipWalls = [...new Set([...(target.plane.clipWalls ?? []), ...x.wallIds])];
+      continue;
+    }
+    const outline = target ? (x.chain ? bulgeChain(target.plane, x) : bulgeOutline(target.plane, x)) : null;
+    if (!target || !outline) {
+      ok = false;
+      continue;
+    }
+    target.plane.outline = outline;
+    target.plane.clipWalls = [...new Set([...(target.plane.clipWalls ?? []), ...x.wallIds])];
+  }
+  merged.push(...returnDrafts(edgeLoops[0], walls, level, rs));
+  return { drafts: merged, ok };
 }
 
 /** Two planes are the same surface (same pitch, direction and height). */
@@ -406,7 +868,13 @@ export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] 
   const rs = roofSettings(d.settings);
   const out: RoofPlane[] = [];
   const used = new Set<string>();
-  const levels = d.levels;
+  // Ignore Top Floor: the roof bears on the walls of the floor below the top living floor.
+  let levels = d.levels;
+  if (rs.ignoreTopFloor) {
+    const living = levels.filter((l) => l.kind !== 'basement' && st.footprints(l.id).length);
+    const top = living.length > 1 ? living[living.length - 1] : null;
+    if (top) levels = levels.slice(0, levels.indexOf(top));
+  }
   for (let li = 0; li < levels.length; li++) {
     const level = levels[li];
     if (level.kind === 'basement') continue;
@@ -424,8 +892,11 @@ export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] 
       ext = [];
     }
     const walls = st.wallsOn(level.id).filter((w) => !nonExteriorWallKinds.has(w.kind ?? 'wall'));
-    for (const region of regionsOf(F, [...Fa, ...ext])) {
-      let res = roofRegion(region, level, walls, Fa, rs);
+    // Gable/Roof Lines add their cross gables to the footprint.
+    const bumps = gableBumps((d.gableLines ?? []).filter((g) => g.levelId === level.id), F, walls, level.height, rs);
+    const Fb = bumps.length ? unionPolygons([...F, ...bumps.map((b) => b.rect)]) : F;
+    for (const region of regionsOf(Fb.length ? Fb : F, [...Fa, ...ext])) {
+      let res = roofRegion(region, level, walls, Fa, rs, bumps);
       if (!res.ok) {
         // Fall back to a plain hip roof at the default pitch if the directives produce something invalid.
         const plain = walls.map((w) => ({ ...w, roof: undefined }));
@@ -459,9 +930,17 @@ function centroid(poly: Vec2[]): Vec2 {
   return { x: x / poly.length, y: y / poly.length };
 }
 
-/** Replace the automatic planes of a plan (manual and dormer planes are kept). */
+/** Is a non-automatic plane kept when the roof is rebuilt (Retain Manually Drawn / Retain Edited Roof Planes)? */
+export function retained(p: RoofPlane, rs: RoofSettings): boolean {
+  if (p.auto) return false;
+  if (p.dormerId) return true;
+  return p.edited ? rs.retainEdited : rs.retainManual;
+}
+
+/** Replace the automatic planes of a plan (dormer planes, and the manual and edited planes the settings retain, are kept). */
 export function rebuildAutoRoof(d: PlanData, store?: PlanStore): void {
-  const keep = (d.roofPlanes ?? []).filter((p) => !p.auto);
+  const rs = roofSettings(d.settings);
+  const keep = (d.roofPlanes ?? []).filter((p) => retained(p, rs));
   const keepIds = new Set(keep.map((p) => p.id));
   const generated = generateRoofPlanes(d, store).filter((p) => !keepIds.has(p.id) && !retainedOver(p, keep));
   d.roofPlanes = [...generated, ...keep];
@@ -470,4 +949,9 @@ export function rebuildAutoRoof(d: PlanData, store?: PlanStore): void {
 /** Remove the automatic planes. */
 export function deleteAutoRoof(d: PlanData): void {
   d.roofPlanes = (d.roofPlanes ?? []).filter((p) => !p.auto);
+}
+
+/** Chief's Delete Roof Planes: every roof plane (automatic, edited and manual); dormers rebuild their own. */
+export function deleteAllRoofPlanes(d: PlanData): void {
+  d.roofPlanes = (d.roofPlanes ?? []).filter((p) => !!p.dormerId);
 }

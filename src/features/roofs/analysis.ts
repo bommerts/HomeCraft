@@ -117,7 +117,8 @@ export function analyzeRoof(planes: RoofPlane[], walls: WallSpan[] = []): { line
       const lo = Math.min(ha, hb);
       const hi = Math.max(ha, hb);
       let kind: LineKind;
-      if (walls.some((w) => w.bottom < hi - 1 && w.top > lo + 1 && alongWall(w, p, q))) kind = 'wall';
+      // A roof return dies into its gable wall, which rises past the plate to the roof above.
+      if (walls.some((w) => (A.returnOf || (w.bottom < hi - 1 && w.top > lo + 1)) && alongWall(w, p, q))) kind = 'wall';
       else if (restsOn(planes, i, p, q)) kind = 'valley';
       else if (Math.abs(ha - hb) < 0.25) {
         const mid = scale(add(p, q), 0.5);

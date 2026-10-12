@@ -261,12 +261,14 @@ function splitSegments(segs: [Vec2, Vec2][], tol = 0.02): [Vec2, Vec2][] {
  * as regions with holes. Slivers narrower than `minWidth` (e.g. the strip
  * between a thin upper wall and a thicker wall below) are dropped.
  */
-export function regionsOf(include: Vec2[][], exclude: Vec2[][], minWidth = 4): Region[] {
-  const inc = include.filter((p) => p.length >= 3 && Math.abs(polygonArea(p)) > 1).map(ccw);
+export function regionsOf(include: Vec2[][], exclude: Vec2[][], minWidth = 4, minArea = 144): Region[] {
+  const inc = include.filter((p) => p.length >= 3 && Math.abs(polygonArea(p)) > Math.min(1, minArea)).map(ccw);
   const exc = exclude.filter((p) => p.length >= 3 && Math.abs(polygonArea(p)) > 1).map(ccw);
   if (!inc.length) return [];
   const relevant = exc.filter((x) => inc.some((p) => boxesOverlap(p, x)));
-  if (!relevant.length) return inc.map((outer) => ({ outer, holes: [] }));
+  // With nothing to cut away, separate polygons are their own regions (a union needs the arrangement).
+  const touching = minArea < 144 && inc.some((p, i) => inc.some((q, j) => j > i && boxesOverlap(p, q)));
+  if (!relevant.length && !touching) return inc.map((outer) => ({ outer, holes: [] }));
   const segs: [Vec2, Vec2][] = [];
   for (const poly of [...inc, ...relevant]) for (let i = 0; i < poly.length; i++) segs.push([poly[i], poly[(i + 1) % poly.length]]);
   const pieces = splitSegments(segs);
@@ -301,7 +303,7 @@ export function regionsOf(include: Vec2[][], exclude: Vec2[][], minWidth = 4): R
     const a = f.area - f.children.reduce((s, c) => s + Math.abs(polygonArea(c)), 0);
     let perim = 0;
     for (let i = 0; i < f.poly.length; i++) perim += dist(f.poly[i], f.poly[(i + 1) % f.poly.length]);
-    if (a < 144 || (2 * a) / Math.max(perim, 1e-9) < minWidth) continue;
+    if (a < minArea || (2 * a) / Math.max(perim, 1e-9) < minWidth) continue;
     const p = samplePoint(f);
     if (!p) continue;
     if (!inc.some((q) => pointInPolygon(p, q))) continue;
@@ -320,4 +322,9 @@ export function regionsOf(include: Vec2[][], exclude: Vec2[][], minWidth = 4): R
     host?.holes.push(h);
   }
   return regions;
+}
+
+/** The union of overlapping or touching polygons (counter-clockwise outer loops), keeping thin parts. */
+export function unionPolygons(polys: Vec2[][]): Vec2[][] {
+  return regionsOf(polys, [], 0, 0.25).map((r) => r.outer);
 }
