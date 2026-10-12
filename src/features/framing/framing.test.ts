@@ -267,6 +267,15 @@ describe('floor framing', () => {
     const js = floorJoists(jd);
     expect(js.every((m) => Math.abs(m.b.z - m.a.z) < 0.01)).toBe(true);
     expect(Math.max(...js.map(runOf))).toBeGreaterThan(40 * 12);
+    // A Joist Direction line can set its platform's joists: 2x10s hang from the 3/4" subfloor.
+    const sized = twoStorey((d) => {
+      d.framingLines = [{ id: 'jd', kind: 'joist-direction', levelId: 'L1', a: { x: 100, y: 150 }, b: { x: 300, y: 150 }, size: '2x10', spacing: 12 }];
+    });
+    const sj = floorJoists(sized);
+    const upperFloor = sized.data.levels[sized.data.levels.length - 1].elevation;
+    expect(sj.every((m) => m.size === '2x10')).toBe(true);
+    expect(sj[0].a.y + sj[0].depth / 2).toBeCloseTo(upperFloor - 0.75, 6);
+    expect(sj.length).toBeGreaterThan(js.length);
     // A Bearing Line across the house at 16': joists still run front to back but lap over it.
     const bl = twoStorey((d) => {
       d.framingLines = [{ id: 'bl', kind: 'bearing-line', levelId: 'L1', a: { x: -24, y: 192 }, b: { x: 44 * 12 + 24, y: 192 } }];

@@ -171,10 +171,17 @@ export function referenceMarker(store: PlanStore, levelId: string): Vec2 | null 
 
 interface Region extends TaggedPoly {
   roomId: string;
-  /** Bottom and top of the joists. */
+  /**
+   * Where joists go. Floors: the underside of the floor structure (y0) and
+   * of the subfloor (y1) — joists hang from the subfloor, deep ones sit on the
+   * underside. Ceilings: the ceiling height the joists sit on (y0 = y1).
+   */
   y0: number;
   y1: number;
 }
+
+/** Bottom of a joist of `depth` in a region. */
+const joistBottom = (kind: 'floor' | 'ceiling', r: Pick<Region, 'y0' | 'y1'>, depth: number): number => (kind === 'floor' ? Math.max(r.y1 - depth, r.y0) : r.y0);
 
 interface Piece extends TaggedPoly {
   region: Region;
@@ -344,7 +351,7 @@ export function platformBays(inp: PlatformInput): Bay[] {
       if (find(i) === find(j)) continue;
       const A = pieces[i];
       const B = pieces[j];
-      if (Math.abs(A.region.y1 - B.region.y1) > 0.5) continue;
+      if (Math.abs(A.region.y0 - B.region.y0) > 0.5 || Math.abs(A.region.y1 - B.region.y1) > 0.5) continue;
       let joined = false;
       for (let e = 0; e < A.poly.length && !joined; e++) {
         if (A.tags[e] !== 'int') continue;
@@ -444,7 +451,8 @@ export function framePlatform(inp: PlatformInput): { members: Member[]; notes: D
     }));
     const heightOf = (p: Vec2): { y0: number; y1: number } => {
       const pc = bay.pieces.find((x) => pointInPolygon(p, x.poly)) ?? bay.pieces[0];
-      return { y0: pc.region.y0, y1: pc.region.y0 + depth };
+      const yb = joistBottom(kind, pc.region, depth);
+      return { y0: yb, y1: yb + depth };
     };
     const roomOf = (p: Vec2): string => (bay.pieces.find((x) => pointInPolygon(p, x.poly)) ?? bay.pieces[0]).region.roomId;
     const push = (r: MemberRole, a: Vec2, b: Vec2, w = lum.width, sz = bay.size): void => {
@@ -645,10 +653,9 @@ export function frameFloorsAndCeilings(
       try {
         const ps = platformSettings(s, level, 'floor');
         const size = floorJoistSize(s, level);
-        const lum = lumber(size);
-        const top = level.elevation - SUBFLOOR;
         // Joists hang from the subfloor; deep I-joists sit on the floor structure's underside.
-        const y0 = Math.max(top - lum.depth, level.elevation - level.floorThickness);
+        const y0 = level.elevation - level.floorThickness;
+        const y1 = level.elevation - SUBFLOOR;
         const planLevelId = below?.id ?? level.id;
         const floored = store.rooms(level.id).filter((room) => {
           const kind = roomKind(room);
@@ -656,7 +663,7 @@ export function frameFloorsAndCeilings(
           // Garages and porches on the lowest level sit on slabs.
           return !!below || (kind !== 'garage' && kind !== 'porch');
         });
-        const regions: Region[] = floored.map((room) => ({ ...roomRegion(store, room, exterior, s), roomId: room.id, y0, y1: y0 + lum.depth }));
+        const regions: Region[] = floored.map((room) => ({ ...roomRegion(store, room, exterior, s), roomId: room.id, y0, y1 }));
         for (const r of regions) out.platforms.push({ levelId: level.id, planLevelId, y: level.elevation, outline: r.poly, area: areaAbs(r.poly) });
         if (regions.length) {
           const supports = below ? supportsOn(store, below.id) : supportsOn(store, level.id).filter((x) => x.width === 0);
@@ -686,7 +693,6 @@ export function frameFloorsAndCeilings(
       const above = store.levelAbove(level.id);
       const roomsAbove = above ? store.rooms(above.id).filter((r) => roomKind(r) !== 'open-below') : [];
       const ps = platformSettings(s, level, 'ceiling');
-      const cl = lumber(ps.size);
       const regions: Region[] = [];
       for (const room of store.rooms(level.id)) {
         const kind = roomKind(room);
@@ -696,7 +702,7 @@ export function frameFloorsAndCeilings(
         if (opts.trussCovered?.(level, p)) continue;
         const heights = room.wallIds.map((id) => store.wall(id)?.height).filter((h): h is number => typeof h === 'number');
         const ceiling = level.elevation + (heights.length ? Math.min(...heights) : level.height);
-        regions.push({ ...roomRegion(store, room, exterior, s), roomId: room.id, y0: ceiling, y1: ceiling + cl.depth });
+        regions.push({ ...roomRegion(store, room, exterior, s), roomId: room.id, y0: ceiling, y1: ceiling });
       }
       if (regions.length) {
         const r = framePlatform({

@@ -476,10 +476,13 @@ registerProps({
       return bays.find((b) => b.pieces.some((pc) => pc.region.roomId === room.id)) ?? bays.find((b) => b.pieces.some((pc) => pointInPolygon(p, pc.poly)));
     };
     const direction = (dir: { x: number; y: number }): string => (Math.abs(dir.x) > 0.92 ? 'left to right' : Math.abs(dir.y) > 0.92 ? 'top to bottom' : 'on an angle');
-    const describe = (kind: 'floor' | 'ceiling', members: Member[], owner: string, size: string, spacing: number): void => {
+    const describe = (kind: 'floor' | 'ceiling', members: Member[], owner: string, platformSize: string, platformSpacing: number): void => {
       const label = kind === 'floor' ? 'Floor joists' : 'Ceiling joists';
       if (!members.length) return;
       const bay = bayAt(owner);
+      // A Joist Direction line in the bay may set its own size and spacing.
+      const size = bay?.size ?? platformSize;
+      const spacing = bay?.spacing ?? platformSpacing;
       const span = Math.max(...members.map(memberRun));
       fields.push({ kind: 'info', label, value: `${members.length} × ${lumber(size).label} @ ${spacing}" O.C., ${formatLength(span)} longest` });
       if (bay) fields.push({ kind: 'info', label: 'Direction', value: `${direction(bay.dir)}${bay.jd ? ' (Joist Direction line)' : ' (shortest span)'}` });
