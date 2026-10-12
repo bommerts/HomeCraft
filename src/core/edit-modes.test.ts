@@ -51,6 +51,27 @@ describe('edit sub-modes and Esc', () => {
     });
   }
 
+  it('a tool chosen from a click mode goes back to Select Objects on Esc (the mode belongs to the selection)', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    wall(t, P(0, 0), P(240, 0));
+    t.setTool('wall');
+    t.setTool('select');
+    t.click(P(120, 0));
+    run(t, 'edit.p2pMove');
+    expect(t.app.tool).toBe('edit-p2p-move');
+    t.setTool('door');
+    // Esc: the previously used tool was Select Objects, not the wall tool before it.
+    t.key('Escape');
+    expect(t.app.tool).toBe('select');
+    // Shift+Esc goes forward to the door tool again; Esc, Esc back through Select to the wall tool.
+    t.key('Escape', { shift: true });
+    expect(t.app.tool).toBe('door');
+    t.key('Escape');
+    expect(t.app.tool).toBe('select');
+    t.key('Escape');
+    expect(t.app.tool).toBe('wall');
+  });
+
   it('Esc in Copy/Paste mode returns to Main Edit Mode first; a second Esc deselects', async () => {
     const t = await createTestEditor({ zoom: 1 });
     const id = wall(t, P(0, 0), P(240, 0));
