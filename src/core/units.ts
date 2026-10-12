@@ -54,7 +54,8 @@ function formatImperialInches(abs: number, withFeet: boolean): string {
   let inchText = String(wholeIn);
   if (frac > 0) {
     const g = gcd(frac, steps);
-    inchText = wholeIn > 0 ? `${wholeIn} ${frac / g}/${steps / g}` : `${frac / g}/${steps / g}`;
+    // Chief keeps the zero inch after feet: 46'-0 5/8", never 46' 5/8".
+    inchText = wholeIn > 0 || feet > 0 ? `${wholeIn} ${frac / g}/${steps / g}` : `${frac / g}/${steps / g}`;
   }
   if (feet === 0) return `${inchText}"`;
   return `${feet}' ${inchText}"`;

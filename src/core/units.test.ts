@@ -12,6 +12,17 @@ describe('formatLength', () => {
     expect(formatLength(0.5)).toBe('1/2"');
     expect(formatLength(-18)).toBe(`-1' 6"`);
   });
+  it('keeps the zero inch between feet and a fraction (Chief: 46'-0 5/8")', () => {
+    setUnitSystem('ft-in', 8);
+    expect(formatLength(552.625)).toBe(`46' 0 5/8"`);
+    expect(formatLength(1788.75)).toBe(`149' 0 3/4"`);
+    expect(formatLength(144.5)).toBe(`12' 0 1/2"`);
+    expect(formatLength(-144.5)).toBe(`-12' 0 1/2"`);
+    // Inches-only and under a foot keep the bare fraction.
+    expect(formatLength(0.625)).toBe('5/8"');
+    setUnitSystem('in', 8);
+    expect(formatLength(144.5)).toBe('144 1/2"');
+  });
   it('respects fraction precision', () => {
     setUnitSystem('ft-in', 16);
     expect(formatLength(10 + 1 / 16)).toBe('10 1/16"');
