@@ -255,7 +255,7 @@ const WALL: MenuSpec[] = [
   S,
   I('P&olygon Shaped Room…', ['walls.polygonRoom', T('polygon-room')]),
   I('&Rectangular Room', T('room-rect')),
-  X('Wall Hatching'),
+  I('Wall Hatching', T('wall-hatching')),
   X('Wall Material Region'),
   I('Fix Wall &Connections', 'walls.fixConnections'),
   I('CAD &to Walls', 'cad.toWalls'),

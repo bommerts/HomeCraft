@@ -29,8 +29,18 @@ declare module '../../core/model' {
     heightB?: number;
     /** Which point stays put when the Length or Angle is typed (Chief: Lock Start / Center / End). Default start. */
     lock?: WallLock;
+    /** Wall Hatching: a fill pattern over the wall in plan views. */
+    hatch?: WallHatch;
   }
 }
+
+export type WallHatch = 'diagonal' | 'cross' | 'dense';
+
+export const HATCH_LABELS: Record<WallHatch, string> = {
+  diagonal: 'Diagonal lines',
+  cross: 'Crosshatch',
+  dense: 'Dense diagonal',
+};
 
 const r3 = (x: number): number => Math.round(x * 1000) / 1000;
 const rp = (p: Vec2): Vec2 => ({ x: r3(p.x), y: r3(p.y) });

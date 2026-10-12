@@ -220,6 +220,7 @@ export const BUILD_ICONS: Record<string, string> = {
   'curved-half-wall': curvedWall(C.greyL) + p('M2 16A10 10 0 0 1 18 16', 'none', C.wood, 1.4),
   'polygon-room': polyRoom(),
   'walls.polygonRoom': polyRoom(),
+  'wall-hatching': wallPlan(7, 6, C.paper, C.soft),
   'walls.fixConnections': p('M2 14h8V4', 'none', C.line, 3) + c(10, 14, 2.6, C.green, C.paper, 0.8),
   'build.rebuild': wallPlan(4, 6) + gear(15.5, 15.5, 0.7),
   'wallTypes.edit': wallTypes(),

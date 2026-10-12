@@ -614,4 +614,4 @@ function createRoom(app: App, a: Vec2, b: Vec2): void {
 // The rest of the Wall family and the Wall Specification panels.
 import './general';
 import './tools';
-import './curved';
+import './hatching';

@@ -96,7 +96,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
       'curved-half-wall',
       'polygon-room',
       'room-rect',
-      miss('wall.hatching', 'Wall Hatching'),
+      'wall-hatching',
       'walls.fixConnections',
       'cad.toWalls',
       'wallTypes.edit',

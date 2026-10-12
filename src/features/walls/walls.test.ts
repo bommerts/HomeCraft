@@ -5,7 +5,8 @@
 import { describe, expect, it } from 'vitest';
 import { dist, type Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, newId, PlanStore, type PlanData, type Wall } from '../../core/model';
-import { entityTypes } from '../../core/registry';
+import { DrawingBuilder } from '../../core/drawing';
+import { drawers, entityTypes } from '../../core/registry';
 import './index';
 import { anchorOpenings, moveWallEnd, restoreOpenings } from './anchors';
 import { coordInputFor, coordTarget, polarPoint, screenAngle } from './coords';
@@ -219,6 +220,21 @@ describe('Polygon Shaped Room', () => {
     expect(Math.max(...sq.map((p) => p.x))).toBeCloseTo(60, 3);
     const oct = polygonCorners(P(0, 0), { sides: 8, by: 'corner', size: 100 });
     for (const p of oct) expect(dist(p, P(0, 0))).toBeCloseTo(100, 2);
+  });
+});
+
+describe('Wall Hatching', () => {
+  it('draws a hatch over a hatched wall, around its openings, on its own layer', () => {
+    const { store, win } = teePlan();
+    const o = store.data.openings.find((x) => x.id === win)!;
+    store.commit((d) => (d.walls.find((w) => w.id === o.wallId)!.hatch = 'cross'));
+    const db = new DrawingBuilder();
+    const app = { store, editor: { zoom: 1 } } as never;
+    drawers.get('wall-hatching')!.draw(app, db, store.data.levels.find((l) => l.kind === 'floor')!, { ghost: false, print: false, zoom: 1 });
+    const prims = db.prims.filter((p) => p.layer === 'wall-hatching');
+    // The window splits the wall into two hatched pieces.
+    expect(prims.length).toBe(2);
+    expect(prims.every((p) => p.k === 'poly' && p.hatch?.cross)).toBe(true);
   });
 });
 
