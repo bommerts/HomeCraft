@@ -95,7 +95,7 @@ export const DEFAULT_LIBRARY: ElectricalLibrary = {
   outletFloor: ID.outletFloor,
   outletExterior: ID.outletWp,
   switch: ID.switch1,
-  switchExterior: ID.switch1,
+  switchExterior: ID.switchWp,
   lightCeiling: ID.flush,
   lightWall: ID.sconce,
   lightExterior: ID.lantern,
