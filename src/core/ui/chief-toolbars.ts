@@ -216,7 +216,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
     icon: 'family.plumbing',
   },
   structure: { family: 'family.structure', label: 'Structure', children: ['beam', 'column', 'soffit'], icon: 'family.structure' },
-  trim: { family: 'family.trim', label: 'Trim', children: ['moldings.line', 'moldings.polyline'], defaults: 'moldings' },
+  trim: { family: 'family.trim', label: 'Trim', children: ['moldings.line', 'moldings.polyline', 'moldings.cornerBoards', 'moldings.quoins', 'moldings.replace'], defaults: 'moldings' },
   technique: {
     family: 'family.technique',
     label: 'Rendering Technique',
