@@ -437,6 +437,7 @@ function cabinetSections(app: App, o: PlacedObject): PropSection[] {
     if (on) {
       tf.push({ kind: 'length', label: 'Toe kick height', value: opt(plan, o, 'toeHeight'), min: 0, max: 12, set: (v) => edit((x, d) => setDynamic(x, d, 'toeHeight', v)) });
       tf.push({ kind: 'length', label: 'Toe kick depth', value: opt(plan, o, 'toeDepth'), min: 0, max: 12, set: (v) => edit((x, d) => setDynamic(x, d, 'toeDepth', v)) });
+      if (k.type !== 'filler') tf.push({ kind: 'checkbox', label: 'Flat sides', value: !!p.flatSides, set: (v) => edit((x) => setProp(x, 'flatSides', v || undefined)) });
     }
     sections.push({ title: 'Toe Kick', order: 4, panel: 'General', fields: tf });
   }

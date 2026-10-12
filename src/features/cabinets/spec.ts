@@ -109,6 +109,8 @@ export interface CabinetProps {
   toeKick?: boolean;
   toeHeight?: number;
   toeDepth?: number;
+  /** Flat Sides [M p.671]: no toe kick recess on the exposed ends (only at the front). */
+  flatSides?: boolean;
   crown?: boolean;
   lightRail?: boolean;
   /** Base molding along the bottom of the front and exposed ends (on the toe kick when there is one). */

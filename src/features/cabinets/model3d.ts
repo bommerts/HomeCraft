@@ -555,16 +555,17 @@ export const BASE_MOLDING = { height: 3.25, out: 0.5 };
  * full height cabinet: on the toe kick face when there is one (no taller than
  * the toe kick), else on the front of the box, standing proud of the doors.
  */
-function baseMolding(p: Parts, x0: number, x1: number, zBack: number, zFace: number, toe: number, toeDepth: number, ex: Exposure): void {
+function baseMolding(p: Parts, x0: number, x1: number, zBack: number, zFace: number, toe: number, toeDepth: number, ex: Exposure, plinthX?: [number, number]): void {
   const h = toe > 0 ? Math.min(BASE_MOLDING.height, toe) : BASE_MOLDING.height;
   const o = BASE_MOLDING.out;
-  // The toe kick plate's face (set back), else the face of the doors.
+  // The toe kick plate's faces (set back at the front and, without Flat Sides, at exposed ends), else the box.
   const zf = toe > 0 ? zFace - T - toeDepth : zFace;
-  const lx = ex.left ? x0 - o : x0;
-  const rx = ex.right ? x1 + o : x1;
+  const [sx0, sx1] = toe > 0 && plinthX ? plinthX : [x0, x1];
+  const lx = ex.left ? sx0 - o : x0;
+  const rx = ex.right ? sx1 + o : x1;
   p.box('door', lx, rx, 0, h, zf, zf + o);
-  if (ex.left) p.box('door', x0 - o, x0, 0, h, zBack, zf);
-  if (ex.right) p.box('door', x1, x1 + o, 0, h, zBack, zf);
+  if (ex.left) p.box('door', sx0 - o, sx0, 0, h, zBack, zf);
+  if (ex.right) p.box('door', sx1, sx1 + o, 0, h, zBack, zf);
 }
 
 /** Shelves for a cabinet's height. */
@@ -625,6 +626,10 @@ export function buildParts(input: ModelInput): Parts {
   const extra = (it: FrontItem, r: [number, number, number, number]): void => {
     if (it.kind === 'oven' || it.kind === 'appliance') ovenUnit(p, r[0], r[1], r[2], r[3]);
   };
+  // The toe kick is recessed at exposed ends too, unless the cabinet has Flat Sides [M p.671].
+  const endRecess = (exposed: boolean): number => (exposed && toe > 0 && !props.flatSides ? Math.min(toeDepth, w / 4) : 0);
+  const px0 = x0 + endRecess(ex.left);
+  const px1 = x1 - endRecess(ex.right);
 
   // ---- Carcass
   switch (k.type) {
@@ -635,7 +640,7 @@ export function buildParts(input: ModelInput): Parts {
       if (k.type === 'corner' && fp.pts.length === 4) {
         // Blind corner: a plain rectangular box.
         shell(p, x0, x1, toe, h, zBack, zFront - T, 1, true);
-        plinth(p, x0, x1, toe, zBack, zFront - T, toeDepth);
+        plinth(p, px0, px1, toe, zBack, zFront - T, toeDepth);
         break;
       }
       const inset = (off: number): Vec2[] =>
@@ -670,7 +675,7 @@ export function buildParts(input: ModelInput): Parts {
     case 'island': {
       const boxBack = zFront - islandBoxDepth(o);
       shell(p, x0, x1, toe, h, boxBack, zFront - T, 1, true);
-      plinth(p, x0 + 0.01, x1 - 0.01, toe, boxBack + toeDepth, zFront - T, toeDepth);
+      plinth(p, Math.max(px0, x0 + 0.01), Math.min(px1, x1 - 0.01), toe, boxBack + toeDepth, zFront - T, toeDepth);
       // Finished back with a toe recess (unless the back has its own fronts or panels), and corbels under the seating overhang.
       const backType = sideTypeOf(o, 'back');
       if (backType === 'default' || backType === 'finished') p.box('door', x0, x1, toe, h, boxBack - 0.25, boxBack);
@@ -721,7 +726,7 @@ export function buildParts(input: ModelInput): Parts {
       const base = k.family === 'base' || k.family === 'vanity';
       const shelves = k.type === 'drawer' || k.type === 'oven' ? 0 : shelfCount(h - y0, base);
       shell(p, x0, x1, y0, h, zBack, zFront - T, shelves, true);
-      if (!isWall) plinth(p, x0, x1, toe, zBack, zFront - T, toeDepth);
+      if (!isWall) plinth(p, px0, px1, toe, zBack, zFront - T, toeDepth);
       if (k.type === 'oven') {
         // Ovens sit in the opening; give the cut-out a back so it reads as an appliance bay.
         const s = ovenSlots(toe, h);
@@ -760,8 +765,8 @@ export function buildParts(input: ModelInput): Parts {
   if (lightRailOn && k.type !== 'wall-corner') lightRail(p, x0, x1, zBack, zFront, k.type === 'filler' ? { left: false, right: false } : ex);
   // Base molding on rectangular boxes (special shapes keep their own outline).
   const rectBox = k.type !== 'corner' && k.type !== 'end' && k.type !== 'shelf-end' && k.type !== 'island';
-  if (baseOn && rectBox) baseMolding(p, x0, x1, zBack, zFront, toe, toeDepth, k.type === 'filler' ? { left: false, right: false } : ex);
-  if (baseOn && k.type === 'island') baseMolding(p, x0, x1, zFront - islandBoxDepth(o), zFront, toe, toeDepth, ex);
+  if (baseOn && rectBox) baseMolding(p, x0, x1, zBack, zFront, toe, toeDepth, k.type === 'filler' ? { left: false, right: false } : ex, k.type === 'filler' ? undefined : [px0, px1]);
+  if (baseOn && k.type === 'island') baseMolding(p, x0, x1, zFront - islandBoxDepth(o), zFront, toe, toeDepth, ex, [px0, px1]);
   return p;
 }
 

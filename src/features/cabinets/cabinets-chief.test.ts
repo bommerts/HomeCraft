@@ -5,6 +5,7 @@
 // tools. No DOM.
 
 import { describe, expect, it } from 'vitest';
+import * as THREE from 'three';
 import { addLevel, addWall, emptyPlan, PlanStore, type PlacedObject, type PlanData } from '../../core/model';
 import '../walls/index';
 import './index';
@@ -156,6 +157,24 @@ describe('Base, Wall, Full Height and General Cabinet Defaults', () => {
     const b = cab('cab-base', 12, 15);
     expect(opt(store.data, b, 'doorStyle')).toBe('slab');
     expect(opt(store.data, b, 'counterThickness')).toBe(2);
+  });
+
+  it('recesses the toe kick at exposed ends unless the cabinet has Flat Sides', () => {
+    /** Leftmost point of the cabinet below the toe kick height. */
+    const toeLeft = (props: CabinetProps, exposure = { left: true, right: true }): number => {
+      const g = buildParts({ plan: undefined, o: cab('cab-base', 0, 0, {}, props), exposure }).build(() => new THREE.MeshBasicMaterial(), () => null);
+      let min = Infinity;
+      g.traverse((m) => {
+        const pos = (m as THREE.Mesh).geometry?.getAttribute('position');
+        if (!pos) return;
+        for (let i = 0; i < pos.count; i++) if (pos.getY(i) < 3.9) min = Math.min(min, pos.getX(i));
+      });
+      return min;
+    };
+    expect(toeLeft({})).toBeCloseTo(-12 + 3);
+    expect(toeLeft({ flatSides: true })).toBeCloseTo(-12);
+    // Against a neighbour or a wall the toe kick runs to the side.
+    expect(toeLeft({}, { left: false, right: true })).toBeCloseTo(-12);
   });
 
   it('applies toe kick height and depth dynamically', () => {
@@ -730,9 +749,11 @@ describe('base molding', () => {
     const plain = buildParts({ plan: undefined, o: cab('cab-base', 0, 0) });
     const onToe = buildParts({ plan: undefined, o: cab('cab-base', 0, 0, {}, { baseMolding: true }) });
     expect(onToe.triangles).toBeGreaterThan(plain.triangles);
-    // On the toe kick it stays behind the doors and returns along the exposed ends.
+    // On the toe kick it stays behind the doors and returns along the exposed ends (in the end recess, or proud of Flat Sides).
     expect(onToe.bounds().max.z).toBeCloseTo(plain.bounds().max.z);
-    expect(onToe.bounds().min.x).toBeCloseTo(-12.5);
+    expect(onToe.bounds().min.x).toBeCloseTo(-12);
+    const flat = buildParts({ plan: undefined, o: cab('cab-base', 0, 0, {}, { baseMolding: true, flatSides: true }) });
+    expect(flat.bounds().min.x).toBeCloseTo(-12.5);
     const noToe = buildParts({ plan: undefined, o: cab('cab-base', 0, 0, {}, { baseMolding: true, toeKick: false, hardware: 'none' }) });
     expect(noToe.bounds().max.z).toBeCloseTo(12.5);
     // Walls never take one; the Base Cabinet Defaults turn it on for new cabinets.
