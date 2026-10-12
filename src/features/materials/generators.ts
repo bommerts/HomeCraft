@@ -1310,9 +1310,10 @@ gen({
     const blades2 = makeFbm(60, 190, 1, seed + 5);
     return (x, y, o) => {
       const w = white(x, y, seed + 7);
-      const base = mixRGB(c1, c2, smoothstep(0.5, 0.85, patch(x, y)) * 0.22);
+      // Patches and clumps kept faint: a stronger tile-sized blotch repeats visibly across a large lawn.
+      const base = mixRGB(c1, c2, smoothstep(0.5, 0.85, patch(x, y)) * 0.08);
       const b = Math.max(blades(x, y), blades2(x, y));
-      setCol(o, base, 0.84 + 0.2 * b + (clumps(x, y) - 0.5) * 0.07 + (w - 0.5) * 0.1);
+      setCol(o, base, 0.86 + 0.16 * b + (clumps(x, y) - 0.5) * 0.035 + (w - 0.5) * 0.08);
       o.h = b * 0.7 + clumps(x, y) * 0.3;
     };
   },

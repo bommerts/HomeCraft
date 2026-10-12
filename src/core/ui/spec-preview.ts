@@ -275,7 +275,10 @@ export class SpecPreview {
       const mesh = o as THREE.Mesh;
       if (!mesh.isMesh) return;
       const ref = (mesh.userData as MeshMeta).ref;
-      if (ref && keys.has(keyOf(ref))) found.push(mesh);
+      if (!ref || !keys.has(keyOf(ref))) return;
+      // A roof plane's gutter run (with its downspouts) follows the whole eave around the roof; it would frame one plane wrongly.
+      if (ref.type === 'roofPlane' && surfaceKeys(mesh).some((k) => k.endsWith(':gutter'))) return;
+      found.push(mesh);
     });
     // A room's ceiling would hide its floor from above; leave ceilings out unless that's all there is.
     const notCeilings = found.filter((m) => (m.userData as MeshMeta).layer !== 'ceilings');
@@ -570,4 +573,13 @@ export class SpecPreview {
       this.renderer = null;
     }
   }
+}
+
+/** Material-painter surface keys of a mesh (its own and per material group). */
+function surfaceKeys(mesh: THREE.Mesh): string[] {
+  const u = mesh.userData as { surface?: unknown; surfaces?: unknown };
+  const out: string[] = [];
+  if (typeof u.surface === 'string') out.push(u.surface);
+  if (u.surfaces && typeof u.surfaces === 'object') for (const v of Object.values(u.surfaces as Record<string, unknown>)) if (typeof v === 'string') out.push(v);
+  return out;
 }
