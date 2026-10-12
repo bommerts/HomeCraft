@@ -67,6 +67,28 @@ function imageFor(src: string, onLoad?: () => void): HTMLImageElement | null {
   return null;
 }
 
+/**
+ * Call `fn` whenever window.devicePixelRatio changes without the window
+ * resizing (dragging it to a monitor with other scaling, changing Windows
+ * display scaling, browser zoom), so canvases can re-render crisply.
+ * Returns a function that stops watching.
+ */
+export function watchPixelRatio(fn: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
+  let mq: MediaQueryList | null = null;
+  const onChange = (): void => {
+    arm();
+    fn();
+  };
+  const arm = (): void => {
+    mq?.removeEventListener('change', onChange);
+    mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    mq.addEventListener('change', onChange);
+  };
+  arm();
+  return () => mq?.removeEventListener('change', onChange);
+}
+
 /** Device-pixel-ratio aware canvas setup: subsequent drawing is in CSS pixels. */
 export function beginFrame(ctx: CanvasRenderingContext2D, dpr = window.devicePixelRatio || 1): void {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

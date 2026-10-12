@@ -5,7 +5,7 @@
 // their openings in the planes they sit on.
 
 import type { Vec2 } from '../../core/geometry';
-import type { PlanData } from '../../core/model';
+import { migrationSourceVersion, type PlanData } from '../../core/model';
 import { registerMigration, registerNormalizer, roomTypes } from '../../core/registry';
 import type { RoofPlane } from '../../core/shared';
 import { rebuildAutoRoof } from './generate';
@@ -40,9 +40,10 @@ registerMigration((d) => {
     if (s[k] === undefined) s[k] = v;
   }
   if (!hadPlanes) {
-    // A plan that never had a roof (new, sample, older file) gets one automatically.
+    // A plan that never had a roof (new, sample) gets one automatically; a file
+    // from the oldest format opens unchanged, as in Chief (Build Roof adds one).
     d.roofPlanes = [];
-    if (s.autoRoof === undefined) s.autoRoof = true;
+    if (s.autoRoof === undefined && migrationSourceVersion() !== 1) s.autoRoof = true;
   } else {
     d.roofPlanes = (raw.roofPlanes as unknown[]).filter(validPlane).map((p) => ({
       ...p,

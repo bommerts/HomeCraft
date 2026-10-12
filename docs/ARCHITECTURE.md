@@ -98,7 +98,11 @@ module load or in `init()`.
    up by id. `beginTransaction / commitTransaction / rollbackTransaction`
    group any number of commits into one undo step (or none, on rollback);
    the Specification and defaults dialogs run their fields inside one, so
-   setters keep calling `store.commit` as usual.
+   setters keep calling `store.commit` as usual. `commit(edit, label?)`,
+   `endPreview(label?)` and `commitTransaction(label?)` name the step in the
+   Action History (else the active tool or command); `history()` and
+   `goToHistory(n)` list and jump; `maxUndos` / `undoEnabled` follow
+   Preferences > General.
 4. **Draw the plan only through drawers** (`registerDrawer`), emitting
    primitives with a `layer` and, for selectable things, a `ref` and `pick`
    priority. Never paint plan content straight to a canvas: the display list
@@ -253,10 +257,36 @@ Notes on some of these:
   while walking; the ground is hidden in the orbit view while the current
   level is below grade. The ground uses `plan.materials['ground']` (default
   `ground-grass`).
+  **Drawing on demand**: a frame renders only when the camera, sun, lights,
+  ground, background, exposure or scene changed, after `requestRender()`,
+  briefly after user input, while walking, in VR or while ray tracing
+  (plus a slow safety refresh). Frame hooks still run every frame; a hook
+  that animates something else calls `requestRender()` or holds
+  `keepRendering(reason, true)`. The sun's shadow map updates only when the
+  model, sun or visibility change (`requestRender({ shadows: true })`).
+  **Rebuilds**: edits to keys in `PLAN_KEYS_2D` (dimensions, annotations,
+  CAD, layout, layer sets, saved cameras...; `store.changedKeysSince`) keep
+  the build; dragging library objects moves their models; other drags
+  rebuild at most every 150 ms. Library object models are shared per
+  (item, size, options, painted slots) and their parts merged per material
+  (an item whose `model` reads the object's x/y/rotation/level is built per
+  object; `CatalogItem.cacheModel: false` opts out). The model is not built
+  while no 3D view shows.
+  **Navigation** (`view3d.nav`, core/view3d-nav.ts): per-tab mouse and
+  keyboard modes, Move/Orbit/Tilt Camera commands, Full Camera wall bumping
+  and stair climbing, `raycast(x, y)`, `cameraFloorAt(p, levelId)`. Tools
+  with `place3d` (default: place-object and the doors, windows and cabinets
+  groups) work in camera views: a click goes to the tool at the plan point
+  where the pointer ray hits a wall face or floor.
+- **Layers of objects (core/plan-layers.ts)**: `plan.userLayers` become
+  registered layers (group "User Defined"); `plan.objectLayers["type:id"]`
+  puts an entity's prims and meshes on another layer (Specification >
+  Layer, Layer Painter).
 - **Walk-through**: stands on the highest `WalkSurface` at most 14" above the
   feet (step up), otherwise falls to the next lower one (or the ground at
   `gradeOf(settings)` from core/shared.ts, default 0); `Blocker`s block when
-  their [y0, y1] overlaps [feet + 14, feet + 64]; player radius 10". The
+  their [y0, y1] overlaps [feet + 14, feet + eye height]; the eye height is
+  the plan's Camera Defaults (`eyeHeightOf`, Chief 60"); player radius 10". The
   plan follows the walker's level and shows a camera marker. If the browser
   refuses pointer lock, walking still works: keys move, left-drag looks.
 - **Build helpers (core/build3d.ts)**: `prismSides(poly, y0, y1,
@@ -279,7 +309,11 @@ Notes on some of these:
   existing walls where a new wall starts, ends or crosses them, break the
   new wall where other walls meet it, and never duplicate a stretch that an
   existing collinear wall covers; exact duplicates are removed by
-  normalization. `wallHooks.topProfile` (raise or clip a wall's top along a
+  normalization. Core geometry also treats a wall end on another wall's
+  middle as a T-junction node (rooms, joins), and walls T-joined to a moved
+  wall follow it; `mergeCollinearWalls` (Chief's Auto Merge Collinear
+  Walls, with `registerWallMergeHook`) exists but is not run automatically
+  yet (`setAutoMergeCollinearWalls`). `wallHooks.topProfile` (raise or clip a wall's top along a
   profile, e.g. gable walls under roof planes) and `wallHooks.faceMaterial`
   (default face materials, e.g. siding outside) extend the default builder;
   `jointDrag`, `lengthDimension`, `wallPieces` are exported.

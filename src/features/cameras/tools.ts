@@ -136,7 +136,9 @@ const cam: { start: Vec2 | null; cur: Vec2 | null } = { start: null, cur: null }
 function previewCamera(app: App, start: Vec2, end: Vec2): SavedCamera {
   const defs = cameraDefaults(app.store.data);
   const level = app.level();
-  const position = { x: start.x, y: level.elevation + defs.eyeHeight, z: start.y };
+  // Above the room's floor inside a room, above the ground outside (core View3D.cameraFloorAt).
+  const floor = app.view3d?.cameraFloorAt?.(start, level.id) ?? level.elevation;
+  const position = { x: start.x, y: floor + defs.eyeHeight, z: start.y };
   const heading = Math.atan2(end.y - start.y, end.x - start.x);
   return {
     id: 'preview',

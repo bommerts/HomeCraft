@@ -99,6 +99,28 @@ export interface SavedCamera {
   clip?: { normal: Vec3Like; constant: number } | null;
   /** Rendering technique id when the view was saved, if any. */
   technique?: string;
+  /**
+   * Chief's Camera Specification > Navigation: how far one keyboard, toolbar
+   * or menu move goes (Pan, Dolly forward/back), in inches, and how far one
+   * rotation turns (Orbit, Tilt, Dolly side to side), in degrees. Absent =
+   * the defaults (CAMERA_MOVE_STEP, CAMERA_ROTATE_STEP).
+   */
+  moveStep?: number;
+  rotateStep?: number;
+}
+
+/** Default Incremental Move Distance (inches) and Incremental Rotate Angle (degrees) of a camera. */
+export const CAMERA_MOVE_STEP = 12;
+export const CAMERA_ROTATE_STEP = 5;
+
+/** Chief's camera Height Above Floor default (3D View Defaults; the cameras feature's Camera Defaults may change it). */
+export const DEFAULT_EYE_HEIGHT = 60;
+
+/** Full Camera / walkthrough eye height above the floor for a plan (Camera Defaults, else 60"). */
+export function eyeHeightOf(settings: object): number {
+  const cd = (settings as { cameraDefaults?: { eyeHeight?: unknown } }).cameraDefaults;
+  const h = Number(cd?.eyeHeight);
+  return Number.isFinite(h) && h > 6 ? h : DEFAULT_EYE_HEIGHT;
 }
 
 declare module './model' {

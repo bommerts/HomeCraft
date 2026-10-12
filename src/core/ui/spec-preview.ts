@@ -17,7 +17,7 @@ import type { EntityRef, Prim } from '../drawing';
 import { primBounds } from '../drawing';
 import type { PlanData } from '../model';
 import { builders3d, entityTypes, type MeshMeta } from '../registry';
-import { beginFrame, renderPrims } from '../render2d';
+import { beginFrame, renderPrims, watchPixelRatio } from '../render2d';
 
 export type PreviewTechnique = 'standard' | 'vector' | 'glass' | 'plan';
 
@@ -190,6 +190,8 @@ export class SpecPreview {
     this.wirePlanMouse(this.planCanvas);
     this.resizeObs = new ResizeObserver(() => this.resize());
     this.resizeObs.observe(this.viewport);
+    // Moving the window to a monitor with other scaling changes the pixel ratio without a resize.
+    this.stopPixelRatio = watchPixelRatio(() => this.resize());
     this.controls?.addEventListener('start', () => (this.userMoved = true));
     this.resize();
     this.rebuild();
@@ -566,10 +568,14 @@ export class SpecPreview {
     this.render();
   }
 
+  private stopPixelRatio: (() => void) | null = null;
+
   private resize(): void {
     const w = Math.max(1, this.viewport.clientWidth);
     const hgt = Math.max(1, this.viewport.clientHeight);
     if (this.renderer) {
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio);
       this.renderer.setSize(w, hgt, false);
       this.renderer.domElement.style.width = `${w}px`;
       this.renderer.domElement.style.height = `${hgt}px`;
@@ -685,6 +691,7 @@ export class SpecPreview {
     if (this.disposed) return;
     this.disposed = true;
     this.resizeObs?.disconnect();
+    this.stopPixelRatio?.();
     this.controls?.dispose();
     this.clearContent();
     if (this.renderer) {

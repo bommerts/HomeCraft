@@ -364,6 +364,8 @@ const EXTENDED_ROW2: RowSpec = [
   ANNOT,
   MATS,
   { id: 'rendering', label: 'Rendering', items: [F.technique] },
+  // Tools > Layer Settings (core/plan-layers.ts).
+  { id: 'layerTools', label: 'Layers', items: ['layer-painter', 'layer-eyedropper'] },
   SIDE,
 ];
 
@@ -371,7 +373,7 @@ const VIEW3D_ROW2: RowSpec = [
   {
     id: '3dNavigation',
     label: '3D Navigation',
-    items: ['select', 'view3d.orbit', 'view3d.pan', 'view3d.dolly', miss('view3d.tilt', 'Mouse-Tilt Camera'), miss('view3d.centerOnPoint', '3D Center Camera on Point'), miss('view3d.focus', '3D Focus on Object')],
+    items: ['select', 'view3d.orbit', 'view3d.pan', 'view3d.dolly', 'view3d.tilt', 'view3d.centerOnPoint', 'view3d.focus'],
   },
   { id: 'rendering', label: 'Rendering', items: [F.technique] },
   MATS,

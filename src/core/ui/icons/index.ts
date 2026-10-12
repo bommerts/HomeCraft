@@ -34,6 +34,17 @@ const furniture = (): string => p('M3 18v-7h3v-4h8v4h3v7', C.wood, C.line, 0.9) 
 
 /** Prefix rules for families of ids (presets, library shortcuts...). Longest prefix first. */
 const PREFIX_RULES: [string, () => string][] = [
+  // Camera navigation commands (core/view3d-nav.ts) share the 3D Navigation buttons' icons.
+  ['view3d.move', () => ICONS['view3d.dolly']],
+  ['view3d.mouseTilt', () => ICONS['view3d.tilt']],
+  ['view3d.keyTilt', () => ICONS['view3d.tilt']],
+  ['view3d.keyPan', () => ICONS['view3d.pan']],
+  ['view3d.keyDolly', () => ICONS['view3d.dolly']],
+  ['view3d.', () => ICONS['view3d.orbit']],
+  ['view.actionHistory', () => ICONS['edit.undo']],
+  // Layer Painter / Layer Eyedropper (core/plan-layers.ts).
+  ['layer-painter', () => ICONS['edit.objectLayer']],
+  ['layer-eyedropper', () => ICONS['paint-eyedropper']],
   ['dwl.place.door-', MOTIFS.hinged],
   ['dwl.place.window-', MOTIFS.winFront],
   ['dwl.place.opening-', MOTIFS.doorway],

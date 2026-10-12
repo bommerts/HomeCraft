@@ -376,7 +376,8 @@ class AppImpl implements App {
 
   /** File > Save / Save As. Resolves true when the plan was written. */
   async savePlan(saveAs: boolean): Promise<boolean> {
-    const text = JSON.stringify(this.store.data, null, 1);
+    // Compact JSON: indentation made files several times larger for nothing.
+    const text = JSON.stringify(this.store.data);
     const revision = this.store.revision;
     const desktop = this.docs;
     try {
@@ -466,6 +467,11 @@ class AppImpl implements App {
 
   afterLoad(): void {
     this.savedRevision = this.store.revision;
+    // A plan converted from an older format is not the file on disk any more: offer to save it.
+    if (this.store.loadedVersion < 2) {
+      this.savedRevision = -1;
+      this.ui.toast('Converted from an older file format. Save to keep it in the current format.');
+    }
     this.editor.setSelection(null);
     this.setLevel(this.firstFloorId());
     this.editor.fitToPlan();
