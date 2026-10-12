@@ -328,13 +328,26 @@ export function openContextMenu(app: App, refs: EntityRef[] | null, screen: { x:
 /** A right-click in the plan (from PlanEditor.onContextClick): select what is under the pointer, then open the menu. */
 export function planContextClick(app: App, screenClient: { x: number; y: number }, hit: EntityRef | null): void {
   let refs: EntityRef[] = [];
+  let already = false;
   if (hit) {
-    const already = app.selection.some((r) => r.type === hit.type && r.id === hit.id);
+    already = app.selection.some((r) => r.type === hit.type && r.id === hit.id);
     // Chief: a right-click selects the object whatever tool is active, and the tool stays active.
     if (!already) app.select(hit);
     refs = app.selection;
   }
+  if (!menuAllowed(app, !hit || already)) return;
   openContextMenu(app, refs.length ? refs : null, screenClient, 'plan');
+}
+
+/**
+ * Preferences > Appearance > Contextual Menus: shown (default), Click Twice
+ * to Display (the first right-click on an object only selects it), or off.
+ */
+function menuAllowed(app: App, secondClick: boolean): boolean {
+  const mode = app.prefs?.get('contextMenus');
+  if (mode === 'off') return false;
+  if (mode === 'twice') return secondClick;
+  return true;
 }
 
 function isShown(o: THREE.Object3D | null): boolean {
@@ -372,7 +385,9 @@ export function install3dContextMenu(app: App): void {
     if (!d || e.button !== 2 || document.pointerLockElement) return;
     if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) return;
     const ref = pick3dRef(app, e.clientX, e.clientY);
-    if (ref && !app.selection.some((r) => r.type === ref.type && r.id === ref.id)) app.select(ref);
+    const already = !!ref && app.selection.some((r) => r.type === ref.type && r.id === ref.id);
+    if (ref && !already) app.select(ref);
+    if (!menuAllowed(app, !ref || already)) return;
     openContextMenu(app, ref ? app.selection : null, { x: e.clientX, y: e.clientY }, '3d');
   });
   el.addEventListener('contextmenu', (e) => e.preventDefault());

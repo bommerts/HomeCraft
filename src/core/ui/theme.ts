@@ -1,5 +1,5 @@
-// Interface theme (Chief Architect X18 dark mode): Preferences > Appearance >
-// Interface Colors = Use System / Force Light / Force Dark. Sets
+// Interface theme (Chief Architect X18 dark mode): Preferences > Colors >
+// Interface Colors = System / Force Light / Force Dark. Sets
 // `<html data-theme="light|dark">` (and `data-theme-mode` = the choice) so the
 // tokens in theme.css restyle every menu, toolbar, dialog, side window and
 // the status bar; in the desktop app it also sets Electron's
@@ -141,6 +141,18 @@ function setEdit(a: App, patch: Partial<EditPrefs>): void {
   a.editor.requestDraw();
 }
 
+/** Preferences > Appearance keys (read by contextmenu.ts, menu-model.ts and toolbar.ts). */
+export const APPEARANCE_PREFS = {
+  /** 'show' | 'twice' (Click Twice to Display) | 'off'. */
+  contextMenus: 'contextMenus',
+  /** Menus > Show Icons (default on). */
+  menuShowIcons: 'menuShowIcons',
+  /** Toolbars: 'palette' (Child Tool Palette, default) | 'dropdown'. */
+  toolbarMode: 'toolbarMode',
+  /** Toolbars > Button Size in px: 20 (default), 24 or 32. */
+  toolbarButtonSize: 'toolbarButtonSize',
+} as const;
+
 registerPrefsSection({
   id: 'appearance-interface',
   title: 'Appearance',
@@ -148,14 +160,41 @@ registerPrefsSection({
   fields: (a) => [
     {
       kind: 'select',
-      label: 'Interface colors',
-      value: interfaceTheme(),
+      label: 'Contextual menus',
+      value: String(a.prefs.get(APPEARANCE_PREFS.contextMenus) ?? 'show'),
       options: [
-        { value: 'system', label: 'Use System' },
-        { value: 'light', label: 'Force Light' },
-        { value: 'dark', label: 'Force Dark' },
+        { value: 'show', label: 'Show Contextual Menus' },
+        { value: 'twice', label: 'Click Twice to Display' },
+        { value: 'off', label: 'Do Not Show' },
       ],
-      set: (v) => setInterfaceTheme(v as InterfaceTheme),
+      set: (v) => a.prefs.set(APPEARANCE_PREFS.contextMenus, v),
+    },
+    {
+      kind: 'checkbox',
+      label: 'Show icons in menus',
+      value: a.prefs.get(APPEARANCE_PREFS.menuShowIcons) !== false,
+      set: (v) => a.prefs.set(APPEARANCE_PREFS.menuShowIcons, v),
+    },
+    {
+      kind: 'select',
+      label: 'Toolbars',
+      value: a.prefs.get(APPEARANCE_PREFS.toolbarMode) === 'dropdown' ? 'dropdown' : 'palette',
+      options: [
+        { value: 'palette', label: 'Child Tool Palette' },
+        { value: 'dropdown', label: 'Drop Down' },
+      ],
+      set: (v) => a.prefs.set(APPEARANCE_PREFS.toolbarMode, v),
+    },
+    {
+      kind: 'select',
+      label: 'Toolbar button size',
+      value: String(a.prefs.get(APPEARANCE_PREFS.toolbarButtonSize) ?? 20),
+      options: [
+        { value: '20', label: '20 px (default)' },
+        { value: '24', label: '24 px' },
+        { value: '32', label: '32 px' },
+      ],
+      set: (v) => a.prefs.set(APPEARANCE_PREFS.toolbarButtonSize, Number(v)),
     },
     {
       kind: 'select',
@@ -213,6 +252,18 @@ registerPrefsSection({
       color('Crosshairs', 'crosshair'),
       { kind: 'button', label: 'Dark plan background', run: () => setView(a, DARK_PLAN_COLORS) },
       { kind: 'button', label: 'Reset view colors', run: () => setView(a, null) },
+      // Chief: Interface Colors sits on the Colors panel, below View Colors.
+      {
+        kind: 'select',
+        label: 'Interface colors',
+        value: interfaceTheme(),
+        options: [
+          { value: 'system', label: 'System' },
+          { value: 'light', label: 'Force Light' },
+          { value: 'dark', label: 'Force Dark' },
+        ],
+        set: (v) => setInterfaceTheme(v as InterfaceTheme),
+      },
     ];
   },
 });
@@ -228,6 +279,17 @@ registerPrefsSection({
       { kind: 'number', label: 'Crosshair size', value: e.crosshairSize, min: 1, max: 100, step: 5, unit: '%', set: (v) => setEdit(a, { crosshairSize: v }) },
       { kind: 'number', label: 'Edit handle size', value: e.handleSize, min: 1, max: 12, step: 1, set: (v) => setEdit(a, { handleSize: v }) },
       { kind: 'checkbox', label: 'Show start and end indicators', value: e.startEndIndicators, set: (v) => setEdit(a, { startEndIndicators: v }) },
+      {
+        kind: 'select',
+        label: 'Marquee select',
+        value: e.marquee,
+        options: [
+          { value: 'contained', label: 'Select Contained' },
+          { value: 'intersected', label: 'Select Intersected' },
+          { value: 'center', label: 'Select Center' },
+        ],
+        set: (v) => setEdit(a, { marquee: v === 'intersected' || v === 'center' ? v : 'contained' }),
+      },
     ];
   },
 });
@@ -254,6 +316,23 @@ if (!commands.get('view.color')) {
   });
 }
 
+// View > Coordinate System Indicator > Floating / Fixed / Origin (plan views).
+for (const [id, label, key] of [
+  ['view.axesFloating', 'Floating', 'axesFloating'],
+  ['view.axesFixed', 'Fixed', 'axesFixed'],
+  ['view.axesOrigin', 'Origin', 'axesOrigin'],
+] as const) {
+  if (commands.get(id)) continue;
+  registerCommand({
+    id,
+    label,
+    menu: 'View/Coordinate System Indicator',
+    order: 14,
+    checked: (a) => editPrefs(a.prefs)[key],
+    run: (a) => setEdit(a, { [key]: !editPrefs(a.prefs)[key] }),
+  });
+}
+
 registerFeature({
   id: 'interface-theme',
   init(a) {
@@ -262,9 +341,11 @@ registerFeature({
     if (isInterfaceTheme(saved)) current = saved;
     apply();
     a.prefs.onChange(() => {
+      // No stored choice (e.g. Preferences cancelled before one was saved) means System.
       const v = a.prefs.get(THEME_PREF);
-      if (isInterfaceTheme(v) && v !== current) {
-        current = v;
+      const want = isInterfaceTheme(v) ? v : 'system';
+      if (want !== current) {
+        current = want;
         apply();
       }
     });

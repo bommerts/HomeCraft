@@ -28,7 +28,11 @@ export function openPreferences(panel?: string, app: App = getApp()): void {
     // Cancel: restore every preference that changed (units, grid, feature settings...).
     for (const [k, v] of Object.entries(data)) {
       const old = before.get(k);
-      if (old === undefined) continue;
+      // A preference that had no stored value (still at its default) goes back to having none.
+      if (old === undefined) {
+        if (v !== undefined) app.prefs.set(k, undefined);
+        continue;
+      }
       if (JSON.stringify(v) !== old) app.prefs.set(k, JSON.parse(old));
     }
   };
