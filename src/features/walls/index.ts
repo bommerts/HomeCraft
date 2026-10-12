@@ -282,10 +282,11 @@ function turnWall(w: Wall, angle: number, about: Vec2): void {
 }
 
 /**
- * Dragging a wall's Rotate handle turns it about its middle at Allowed
- * Angles (Shift 45°/90°, Ctrl unrestricted; Chief: Rotating Objects); the
- * walls joined at its corners extend or contract along their own lines to
- * stay joined.
+ * Dragging a wall's Rotate handle turns it about its middle; with Angle
+ * Snaps on the wall snaps to Allowed Angles (its direction, not the amount
+ * it turns; Shift 45°/90°), Ctrl turns it freely (Chief: Rotating Objects).
+ * The walls joined at its corners extend or contract along their own lines
+ * to stay joined.
  */
 function turnSession(app: App, id: string, about: Vec2, start: Vec2): DragSession {
   const w = app.store.wall(id);
@@ -293,13 +294,14 @@ function turnSession(app: App, id: string, about: Vec2, start: Vec2): DragSessio
   const was = { a: { ...w.a }, b: { ...w.b } };
   const reset = keepWall(app, id);
   const from = Math.atan2(start.y - about.y, start.x - about.x);
+  const dir = Math.atan2(w.b.y - w.a.y, w.b.x - w.a.x);
   let last = 0;
   return {
     move(p, e) {
       let angle = Math.atan2(p.y - about.y, p.x - about.x) - from;
-      if (!e.ctrl) {
+      if (!e.ctrl && app.prefs.get('snapAngles') !== false) {
         const step = e.shift ? Math.PI / 4 : Math.PI / 12;
-        angle = Math.round(angle / step) * step;
+        angle = Math.round((dir + angle) / step) * step - dir;
       }
       if (Math.abs(angle - last) < 1e-9) return;
       last = angle;

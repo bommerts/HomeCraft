@@ -395,6 +395,39 @@ describe('rotating a wall', () => {
     expect(shape(t)).toEqual([seg(P(0, 0), P(0, 240)), seg(P(0, 0), P(360, 0)), seg(P(0, 240), P(360, 240)), seg(P(360, 0), P(360, 240))].sort());
   });
 
+  it('by its Rotate handle snaps the wall itself to Allowed Angles, not the amount it turns', async () => {
+    const t = await editor();
+    // A lone wall at 10°: turning it back 10° straightens it.
+    const ten = (10 * Math.PI) / 180;
+    const b = P(Math.round(240 * Math.cos(ten) * 1000) / 1000, Math.round(240 * Math.sin(ten) * 1000) / 1000);
+    run(t, [P(0, 0), b], { open: true });
+    const w = wallBetween(t, P(0, 0), b)!;
+    select(t, w);
+    const h = (t.editor as unknown as { handles(): Handle[] }).handles().find((x) => x.kind === 'rotate')!;
+    const mid = P(b.x / 2, b.y / 2);
+    // The pointer turned `deg` about the wall's middle from the handle, and moved out well past the drag threshold.
+    const turnBy = (deg: number): Vec2 => {
+      const a = (deg * Math.PI) / 180;
+      const r = P(4 * (h.p.x - mid.x), 4 * (h.p.y - mid.y));
+      return P(mid.x + r.x * Math.cos(a) - r.y * Math.sin(a), mid.y + r.x * Math.sin(a) + r.y * Math.cos(a));
+    };
+    const angle = (): number => {
+      const x = t.app.store.wall(w.id)!;
+      return (Math.atan2(x.b.y - x.a.y, x.b.x - x.a.x) * 180) / Math.PI;
+    };
+    t.drag(h.p, turnBy(-10));
+    expect(angle()).toBeCloseTo(0, 2);
+    // 12° more with Shift snaps it to 45°/90° only: back to 0°.
+    t.app.store.undo();
+    t.drag(h.p, turnBy(12), { shift: true });
+    expect(angle()).toBeCloseTo(0, 2);
+    // With Angle Snaps off it turns freely: 7° more.
+    t.app.store.undo();
+    t.app.prefs.set('snapAngles', false);
+    t.drag(h.p, turnBy(7));
+    expect(angle()).toBeCloseTo(17, 1);
+  });
+
   it('turns the same way whichever order the walls of a selection turn in', async () => {
     const shapes: string[][] = [];
     for (const order of [0, 1]) {
