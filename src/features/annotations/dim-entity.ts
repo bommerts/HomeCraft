@@ -443,7 +443,8 @@ registerEntityType({
   },
   remove(d, id) {
     const dim = findDim(d, id);
-    if (dim?.auto && dim.autoKind !== 'room' && dimStyleOf(d.settings).autoRefresh) scheduleAutoRefreshPrompt();
+    if (dim?.auto && dim.autoKind === 'exterior' && dimStyleOf(d.settings).autoRefresh) scheduleAutoRefreshPrompt('exterior');
+    if (dim?.auto && dim.autoKind === 'room' && dimStyleOf(d.settings).roomAutoRefresh) scheduleAutoRefreshPrompt('room');
     if (d.dimensions) d.dimensions = d.dimensions.filter((x) => x.id !== id);
   },
   translate(d, id, delta) {
@@ -589,26 +590,28 @@ registerEntityType({
 });
 
 // ---------------------------------------------------------------------------
-// Auto Refresh: deleting an auto exterior dimension asks to turn it off (Chief).
+// Auto Refresh: deleting an auto exterior or room dimension asks to turn it off (Chief).
 
-let promptPending = false;
+const promptPending = { exterior: false, room: false };
 
-function scheduleAutoRefreshPrompt(): void {
-  if (promptPending || typeof window === 'undefined') return;
-  promptPending = true;
+function scheduleAutoRefreshPrompt(kind: 'exterior' | 'room'): void {
+  if (promptPending[kind] || typeof window === 'undefined') return;
+  promptPending[kind] = true;
   window.setTimeout(async () => {
-    promptPending = false;
+    promptPending[kind] = false;
     let app: App;
     try {
       app = getApp();
     } catch {
       return;
     }
-    if (!dimStyleOf(app.store.data.settings).autoRefresh) return;
-    const ok = await app.ui.confirm('Auto Refresh is on, so deleted Auto Exterior Dimensions come back when the model changes. Turn Auto Refresh off?', 'Turn Off');
+    const key = kind === 'room' ? 'roomAutoRefresh' : 'autoRefresh';
+    if (!dimStyleOf(app.store.data.settings)[key]) return;
+    const what = kind === 'room' ? 'Auto Room Dimensions' : 'Auto Exterior Dimensions';
+    const ok = await app.ui.confirm(`Auto Refresh is on, so deleted ${what} come back when the model changes. Turn Auto Refresh off for ${what}?`, 'Turn Off');
     if (ok)
       app.store.commit((d) => {
-        d.settings.dimStyle = { ...dimStyleOf(d.settings), autoRefresh: false };
+        d.settings.dimStyle = { ...dimStyleOf(d.settings), [key]: false };
       });
   }, 0);
 }
