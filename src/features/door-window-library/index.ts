@@ -71,7 +71,8 @@ for (const m of FALLBACK_MATERIALS) registerMaterial(m);
 registerLayer({ id: 'door-labels', name: 'Doors, Labels', group: 'Annotation', order: 86 });
 registerLayer({ id: 'window-labels', name: 'Windows, Labels', group: 'Annotation', order: 87 });
 registerLayer({ id: 'niche-labels', name: 'Wall Niches, Labels', group: 'Annotation', order: 88 });
-registerLayer({ id: 'window-treatments', name: 'Windows, Curtains & Blinds', group: 'Architectural', order: 42, has3d: true });
+// Shared with features/furniture (window treatment objects): the same definition, so either may load last.
+registerLayer({ id: 'window-treatments', name: 'Windows, Curtains & Blinds', group: 'Interior', order: 26, has3d: true });
 registerMaterial({ id: 'shutter-paint', name: 'Painted Shutter', category: 'Paint', color: '#2e3a34', roughness: 0.6 });
 registerMaterial({ id: 'fabric-curtain', name: 'Curtain Fabric', category: 'Fabric', color: '#e9e2d4', roughness: 0.95 });
 // Chief's Opaque Glass: a solid, slightly reflective dark glass colour.
