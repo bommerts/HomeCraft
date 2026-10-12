@@ -44,6 +44,9 @@ const h24 = (app: App): boolean => ['mm', 'cm', 'm'].includes(String(app.prefs.g
 
 // ---------------------------------------------------------------------------
 
+/** Preference: show the rendering strip (sun time, technique, ray trace) inside 3D views. */
+export const RENDER_BAR_PREF = 'renderingBar';
+
 export class RenderingUi {
   private host: HTMLElement;
   private toolbar = el('div', 'rnd-toolbar');
@@ -134,6 +137,10 @@ export class RenderingUi {
     // Narrow 3D panes (split view) get a compact toolbar.
     new ResizeObserver(() => tb.classList.toggle('compact', this.host.clientWidth < 700)).observe(this.host);
 
+    // Chief has no in-view toolbar in camera views: the strip is off by default (3D > Camera View Options).
+    const showBar = (): void => void tb.classList.toggle('rnd-hidden', app.prefs.get(RENDER_BAR_PREF) !== true);
+    showBar();
+    app.prefs.onChange(showBar);
     rc.sun.onChange(() => this.refreshSun());
     rc.onChange(() => this.refresh());
     rc.pt.onInfo(() => this.refreshTrace());

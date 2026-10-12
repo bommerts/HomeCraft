@@ -23,7 +23,7 @@ import { RenderingController, controller, setController } from './controller';
 import { openRenderOptions, openSaveImage, openShadowImages, openSunSettings } from './dialogs';
 import { TECHNIQUES, commitSun, renderOf, setRender, sunOf, today } from './settings';
 import { formatUtcOffset } from './solar';
-import { RenderingUi } from './ui';
+import { RENDER_BAR_PREF, RenderingUi } from './ui';
 
 export { controller } from './controller';
 export type { RenderSettings, TechniqueId } from './settings';
@@ -182,4 +182,14 @@ registerFeature({
     // Debug handle for inspecting the renderer from the dev tools (like window.__app).
     if (import.meta.env.DEV) Object.assign(window, { __rendering: c });
   },
+});
+
+registerCommand({
+  id: 'rendering.showBar',
+  label: 'Rendering Toolbar in 3D Views',
+  menu: '3D/Rendering',
+  order: 90,
+  description: 'Show a strip with the sun time, rendering technique and Ray Trace inside 3D views (off by default; the same commands are on the 3D toolbar and in the 3D menu).',
+  checked: (app) => app.prefs.get(RENDER_BAR_PREF) === true,
+  run: (app) => app.prefs.set(RENDER_BAR_PREF, app.prefs.get(RENDER_BAR_PREF) !== true),
 });

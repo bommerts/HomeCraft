@@ -729,6 +729,7 @@ const THREE_D: MenuSpec[] = [
     I('&Ambient Occlusion', 'rendering.ao'),
     I('&Bloom', 'rendering.bloom'),
     I('&Generated Sky', 'rendering.sun.sky'),
+    I('Rendering &Toolbar in 3D Views', 'rendering.showBar'),
     S,
     I('Show &Floors Above', 'view.levelsAbove'),
     I('Show F&raming', 'framing.show3d'),
