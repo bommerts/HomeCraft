@@ -25,6 +25,7 @@ import { tools, type EntityRef, type SnapOptions, type Tool, type ToolPointer } 
 import { openSpecDialog } from '../../core/ui/spec-dialog';
 import { formatLength } from '../../core/units';
 import { defaultType } from '../wall-types/logic';
+import { coveredAlong } from './chain';
 import { enterCoordinates } from './coords';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -701,6 +702,20 @@ describe('drawing along a wall that is already there', () => {
     expect(addWallPieces(d, L, P(0, 0), P(240, 0), 2, 96, { kind: 'divider' })).toEqual([]);
   });
 
+  it('knows when the walls there already cover a stretch (coveredAlong)', () => {
+    const d = emptyPlan();
+    const L = d.levels[0].id;
+    addWallPieces(d, L, P(0, 0), P(100, 0), 6, 96);
+    addWallPieces(d, L, P(100, 0), P(240, 0), 6, 96);
+    addWallPieces(d, L, P(300, 0), P(400, 0), 2, 96, { kind: 'divider' });
+    expect(coveredAlong(d.walls, P(240, 0), P(20, 0), 'wall')).toBe(true);
+    expect(coveredAlong(d.walls, P(20, 0), P(260, 0), 'wall')).toBe(false);
+    expect(coveredAlong(d.walls, P(20, 1), P(200, 1), 'wall')).toBe(false);
+    // A Room Divider gives way to another kind of wall, not to another divider.
+    expect(coveredAlong(d.walls, P(320, 0), P(380, 0), 'wall')).toBe(false);
+    expect(coveredAlong(d.walls, P(320, 0), P(380, 0), 'divider')).toBe(true);
+  });
+
   it('draws an Exterior Wall over a Room Divider with the tool', async () => {
     const t = await wallEditor();
     t.setTool('divider');
@@ -720,5 +735,27 @@ describe('drawing along a wall that is already there', () => {
     t.drag(P(0, 0), P(240, 0));
     expect(t.walls()).toEqual(['(0,0)-(240,0)']);
     expect(toast).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the wall already there whole when nothing is drawn along part of it (no hidden breaks, no undo step)', async () => {
+    for (const [id, o] of [
+      ['divider', {}],
+      ['wall', {}],
+      ['wall', { alt: true }],
+    ] as const) {
+      const t = await wallEditor();
+      const toast = vi.fn();
+      (t.app.ui as { toast: unknown }).toast = toast;
+      t.drag(P(0, 0), P(240, 0));
+      t.key('Escape');
+      const rev = t.app.store.revision;
+      const steps = t.app.store.history().undo.length;
+      t.setTool(id);
+      t.drag(P(60, 0), P(180, 0), o);
+      expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+      expect(t.app.store.revision).toBe(rev);
+      expect(t.app.store.history().undo.length).toBe(steps);
+      expect(toast).toHaveBeenCalledTimes(1);
+    }
   });
 });

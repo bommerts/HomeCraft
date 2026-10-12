@@ -21,7 +21,7 @@
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import type { PlanEditor } from '../../core/editor2d';
-import { add, closestOnSegment, cross, dist, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, cross, dist, dot, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, type Wall } from '../../core/model';
 import type { EntityRef, Field, PropSection, Tool, ToolPointer } from '../../core/registry';
 import { openSpecDialog } from '../../core/ui/spec-dialog';
@@ -191,6 +191,39 @@ export function trimOvershoot(walls: readonly Wall[], a: Vec2, end: Vec2, thickn
   return best ? v(round3(best.x), round3(best.y)) : end;
 }
 
+/** How near a wall's line (in) its ends must be to run along it (addWallPieces' tolerance). */
+const ON_LINE = 0.5;
+
+/**
+ * Does a wall that is there already run along the whole of a-b? A wall of
+ * kind `kind` drawn there would then add nothing: addWallPieces never
+ * duplicates a stretch, and only a Room Divider gives way to a wall of
+ * another kind drawn along it.
+ */
+export function coveredAlong(walls: readonly Wall[], a: Vec2, b: Vec2, kind: string): boolean {
+  const L = dist(a, b);
+  if (L < 1) return false;
+  const u = scale(sub(b, a), 1 / L);
+  const n = perp(u);
+  const spans: [number, number][] = [];
+  for (const w of walls) {
+    if (Math.abs(dot(sub(w.a, a), n)) >= ON_LINE || Math.abs(dot(sub(w.b, a), n)) >= ON_LINE) continue;
+    if (w.kind === 'divider' && kind !== 'divider') continue;
+    const ta = dot(sub(w.a, a), u);
+    const tb = dot(sub(w.b, a), u);
+    const lo = Math.max(0, Math.min(ta, tb));
+    const hi = Math.min(L, Math.max(ta, tb));
+    if (hi - lo > 1) spans.push([lo, hi]);
+  }
+  spans.sort((p, q) => p[0] - q[0]);
+  let reach = 0;
+  for (const [lo, hi] of spans) {
+    if (lo > reach + ON_LINE) return false;
+    reach = Math.max(reach, hi);
+  }
+  return reach >= L - ON_LINE;
+}
+
 type Picking = { pickAt?(p: Vec2, filter?: (ref: EntityRef) => boolean): EntityRef | null };
 
 /** The wall a click at p selects (the editor's pickAt: Snap Distance and Select Objects' priorities); undefined where the editor cannot pick. */
@@ -315,12 +348,21 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       if (!st.continuous) finish(app);
       return;
     }
+    const extra = spec.extra(app);
+    if (coveredAlong(walls, from, to, extra.kind ?? 'wall')) {
+      // Nothing to add, so nothing changes: no break is left in the wall that is there.
+      app.ui.toast('No wall was drawn: another wall already runs along there.');
+      st.typed = '';
+      showTyped(app);
+      if (!st.continuous) finish(app);
+      return;
+    }
     if (st.chainStart && samePoint(st.chainStart, from0)) st.chainStart = from;
     const rooms = st.continuous ? app.store.rooms(app.levelId).length : 0;
     const rev = app.store.revision;
     let ids: string[] = [];
     app.store.commit((d) => {
-      ids = addWallPieces(d, app.levelId, from, to, t, h, spec.extra(app)).map((w) => w.id);
+      ids = addWallPieces(d, app.levelId, from, to, t, h, extra).map((w) => w.id);
     });
     if (app.store.revision !== rev) st.placed = app.store.revision;
     spec.added?.(app, ids);
