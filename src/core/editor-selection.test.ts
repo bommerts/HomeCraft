@@ -81,6 +81,19 @@ describe('click tolerance and picking', () => {
     t.app.prefs.set(EDIT_PREFS_KEY, {});
   });
 
+  it('a Snap Distance below 4 px narrows the click too (Chief: a lower value helps with small objects)', async () => {
+    const t = await editor();
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.app.prefs.set(EDIT_PREFS_KEY, { snapDistance: 2 });
+    t.setTool('select');
+    // The wall face is at y = 3: 5 px beside it is beyond 2 px (and its outline).
+    t.click(P(120, 8));
+    expect(t.sel()).toEqual([]);
+    expect(t.editor.pickAt(P(120, 8))).toBeNull();
+    t.click(P(120, 4));
+    expect(t.sel()).toEqual([`wall:${id}`]);
+  });
+
   it('pickAt returns what a click selects, optionally filtered by type', async () => {
     const t = await editor();
     const top = wall(t, P(0, 0), P(240, 0));

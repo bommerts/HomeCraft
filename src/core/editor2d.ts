@@ -41,7 +41,7 @@ import {
 import { formatLength, isMetric } from './units';
 import { openSpecDialog } from './ui/spec-dialog';
 
-/** A click this near an object picks it by priority; farther, up to the Snap Distance, the nearest object wins. */
+/** A click this near an object (the Snap Distance when smaller) picks it by priority; farther, up to the Snap Distance, the nearest object wins. */
 const PICK_PX = 4;
 const DRAG_THRESHOLD_PX = 3;
 /**
@@ -1444,10 +1444,11 @@ export class PlanEditor {
 
   // ---------------------------------------------------------------- the select tool
 
-  /** Every entity a click at p could select, best first (rankHits with Chief's Snap Distance). */
+  /** Every entity a click at p could select, best first (rankHits with Chief's Snap Distance, which a click never reaches past). */
   private hitsAt(p: Vec2, filter?: (ref: EntityRef) => boolean): Prim[] {
     const prims = filter ? this.prims.filter((pr) => pr.ref && filter(pr.ref)) : this.prims;
-    return rankHits(prims, p, PICK_PX / this.zoom, this.zoom, this.snapPixels() / this.zoom);
+    const px = this.snapPixels();
+    return rankHits(prims, p, Math.min(PICK_PX, px) / this.zoom, this.zoom, px / this.zoom);
   }
 
   private hitAt(p: Vec2): Prim | null {

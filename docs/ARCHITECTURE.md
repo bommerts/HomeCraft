@@ -254,7 +254,8 @@ Notes on some of these:
   once the mouse moves, a plain click still selects.
 - **Select tool behaviour** (Chief [M p.258-261]): a click selects within
   the Snap Distance (Preferences > Snap Properties, default 12 screen px):
-  objects with `pick > 0` within 4 px by highest `pick`, then the nearest,
+  objects with `pick > 0` within 4 px (the Snap Distance when smaller) by
+  highest `pick`, then the nearest,
   then the last drawn; else the nearest selectable object within the Snap
   Distance; rooms (`pick <= 0`) only as background. Shift+click or
   Ctrl+click adds, Ctrl+click on a selected object removes it; drag on a
