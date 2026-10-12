@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import { PlanStore, samplePlan } from '../../core/model';
+import { ALTERNATE_TOOLS, newCameraIds } from './alternate';
 import { featureEdges, hashFloats, sketchSegments } from './edges';
 import { clampFor } from './pathtracer';
 import { exposureFor, logAverage } from './exposure';
@@ -276,6 +277,31 @@ describe('cross section slider', () => {
     const p = slicePlane({ axis: 'y', position: 100, from: nearSide('y', box, { x: 200, z: 900 }) }, box);
     expect(p.distanceToPoint(new THREE.Vector3(200, 50, 280))).toBeLessThan(0);
     expect(p.distanceToPoint(new THREE.Vector3(200, 50, 20))).toBeGreaterThan(0);
+  });
+});
+
+describe('alternate rendering technique', () => {
+  it('finds the cameras a right-drag created and keeps the Alternate per kind of view', () => {
+    expect(newCameraIds(new Set(['a', 'b']), [{ id: 'a' }, { id: 'b' }, { id: 'c' }])).toEqual(['c']);
+    expect(newCameraIds(new Set(['a']), [{ id: 'a' }])).toEqual([]);
+    expect(ALTERNATE_TOOLS.camera).toBe('cameraAlt');
+    expect(ALTERNATE_TOOLS.section).toBe('elevationAlt');
+    // Overviews have no Alternate gesture (Chief: "With the exception of overviews").
+    expect(Object.keys(ALTERNATE_TOOLS)).not.toContain('overview');
+  });
+
+  it('stores the Alternate on the new camera only', () => {
+    const t = fakeApp();
+    const vs = new ViewStates(t.app);
+    t.app.store.commit((d) => {
+      d.cameras = [
+        { id: 'c1', name: 'Camera 1', kind: 'perspective', position: { x: 0, y: 60, z: 0 }, target: { x: 100, y: 60, z: 0 }, fov: 55 },
+        { id: 'c2', name: 'Camera 2', kind: 'perspective', position: { x: 0, y: 60, z: 0 }, target: { x: 100, y: 60, z: 0 }, fov: 55 },
+      ];
+    });
+    vs.patchCamera('c2', { technique: techniqueDefaultsOf(t.app.store.data).cameraAlt });
+    expect(vs.cameraSettings('c2').technique).toBe('pbr');
+    expect(vs.cameraSettings('c1').technique).toBe('standard');
   });
 });
 

@@ -24,6 +24,7 @@ import { camerasOf, viewOf } from '../cameras/data';
 import { cameraLevel } from '../cameras/entities';
 import { runtime } from '../cameras/runtime';
 import { ACTIVE, INK, symbolScale } from '../cameras/symbols';
+import { installAlternateCameras } from './alternate';
 import { importBackdrop } from './backdrop';
 import { RenderingController, controller, setController } from './controller';
 import { openAdjustSunlight, openBackdrop, openDepthCue, openExportPicture, openRenderOptions, openShadowImages, openSunDateTime, planNow } from './dialogs';
@@ -397,6 +398,7 @@ registerDefaultsSection({
       field('Overviews (Alternate)', 'overviewAlt'),
       field('Cross Sections / Elevations', 'elevation'),
       field('Cross Sections / Elevations (Alternate)', 'elevationAlt'),
+      { kind: 'info', label: 'Alternate', value: 'Right-click and drag with a camera tool to create the view with its Alternate technique.' },
     ];
   },
 });
@@ -445,6 +447,8 @@ registerFeature({
     ui = new RenderingUi(app, c);
     drags = new DragModes(app, c);
     startShadowUpdates(app);
+    // Right-drag with a camera tool: a view with the Alternate Rendering Technique.
+    installAlternateCameras(app, c);
     // Technique letters in the plan's camera symbols follow the views.
     c.onChange(() => app.editor?.invalidate?.());
     // One Export Picture dialog for 3D views: the 3D toolbar's button and File > Export > Export Picture.

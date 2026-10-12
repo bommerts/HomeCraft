@@ -205,6 +205,11 @@ export class ViewStates {
     }
   }
 
+  /** Change what a saved camera stores, live or not (e.g. a new camera made with the Alternate technique). */
+  patchCamera(camId: string, patch: Partial<RenderSettings>): void {
+    this.writeCamera(camId, { ...(this.app.store.data.renderViews?.[camId] ?? {}), ...patch }, true);
+  }
+
   private writeCamera(camId: string, values: Partial<RenderSettings>, emit: boolean, replace = false): void {
     const app = this.app;
     const next = sanitizePartial(values);
