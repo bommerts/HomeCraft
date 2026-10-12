@@ -124,6 +124,13 @@ export function enterCoordinates(app: App, start: Vec2, current: Vec2, opts: { t
         endEl.className = 'walls-coords-end';
         el.append(head, fieldsEl, endEl);
         render();
+        // Type the distance (or X) straight away: the first value field takes the focus, selected.
+        setTimeout(() => {
+          const first = fieldsEl?.querySelector<HTMLInputElement>('input');
+          if (!first || !first.isConnected) return;
+          first.focus();
+          first.select();
+        }, 0);
       },
       buttons: [
         { id: 'ok', label: 'OK', primary: true },

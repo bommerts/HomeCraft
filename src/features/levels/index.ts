@@ -496,7 +496,8 @@ function floorList(app: App): Field {
         name.textContent = `${l.name}${l.kind === 'floor' ? '' : ' (Floor 0)'}`;
         const info = document.createElement('span');
         info.className = 'levels-info';
-        info.textContent = `Floor ${formatLength(l.elevation)} · Ceiling ${formatLength(l.height)}`;
+        // The floor is absolute; the ceiling is the rough ceiling height above that floor.
+        info.textContent = `Floor at ${formatLength(l.elevation)} · Rough ceiling ${formatLength(l.height)}`;
         info.title = `Floor ${formatLength(l.elevation)}, rough ceiling ${formatLength(l.height)}, floor structure ${formatLength(l.floorThickness)}`;
         const btn = document.createElement('button');
         btn.type = 'button';
