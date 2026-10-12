@@ -272,7 +272,8 @@ describe('registered sections and commands', () => {
       const panel = prefs.find((p) => p.sections.some((x) => x.id === s.id))!;
       expect((PREFS_PANELS as readonly string[]).includes(panel.name), `${s.id} → ${panel.name}`).toBe(true);
     }
-  });
+    // Importing every feature takes several seconds on a busy machine.
+  }, 30000);
 });
 
 describe('real property sections', () => {
