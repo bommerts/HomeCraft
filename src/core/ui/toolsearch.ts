@@ -9,7 +9,9 @@ import { commands, tools } from '../registry';
 import { familyOf, placedIds } from './chief-toolbars';
 import { hotkeyText } from './chief-hotkeys';
 import { activate, CHIEF_LABELS } from './toolbar';
-import { iconFor } from './icons';
+import { designedIcon, iconFor } from './icons';
+import { fallbackPath, isDynamicRef, type MenuSpec } from './chief-menus';
+import { layoutWithFallbacks, parseAccessLabel } from './menu-model';
 
 export interface SearchItem {
   id: string;
@@ -103,36 +105,70 @@ export const TOOL_DESCRIPTIONS: Record<string, string> = {
   'window-pan': 'Drag to move the view.',
 };
 
-function pathOf(id: string, kind: 'tool' | 'command', placed: Map<string, string>): string {
+/** Chief label and menu path ("Build › Door") of every id the menu bar places, from the resolved Chief menus. */
+function menuIndex(): Map<string, { label: string; path: string }> {
+  const out = new Map<string, { label: string; path: string }>();
+  const clean = (l: string): string => parseAccessLabel(l).label.replace(/…$/, '');
+  const walk = (items: readonly MenuSpec[], path: string[]): void => {
+    for (const it of items) {
+      if (it.kind === 'sub') walk(it.items, [...path, clean(it.label)]);
+      else if (it.kind === 'item') {
+        for (const ref of it.refs) {
+          const id = ref.startsWith('tool:') ? ref.slice(5) : ref;
+          if (ref.startsWith('panel:') || ref.startsWith('view:') || out.has(id)) continue;
+          out.set(id, { label: clean(it.label), path: path.join(' › ') });
+        }
+      }
+    }
+  };
+  try {
+    for (const top of layoutWithFallbacks()) walk(top.items, [clean(top.label)]);
+  } catch (err) {
+    console.error(err);
+  }
+  return out;
+}
+
+function pathOf(id: string, kind: 'tool' | 'command', placed: Map<string, string>, menus: Map<string, { label: string; path: string }>): string {
+  const m = menus.get(id);
+  if (m?.path) return m.path;
   const fam = familyOf(id);
   if (fam) return `${placed.get(id)?.split(' › ')[0] ?? 'Toolbar'} › ${fam.label}`;
-  if (kind === 'command') return commands.get(id)?.menu.replace(/\//g, ' › ') ?? '';
+  // Never the old menu names (Openings, Interior, Annotate, Site): map them onto Chief's menus.
+  if (kind === 'command') {
+    const c = commands.get(id);
+    return c ? fallbackPath(c.menu, c.label).join(' › ') : '';
+  }
   const t = tools.get(id);
-  return t?.menu?.replace(/\//g, ' › ') ?? placed.get(id) ?? '';
+  return t?.menu ? fallbackPath(t.menu, t.label).join(' › ') : placed.get(id) ?? '';
 }
 
 /** Everything Tool Search can find: tools (not internal modes) and commands. */
 export function searchIndex(): SearchItem[] {
   const placed = placedIds();
+  const menus = menuIndex();
   const out: SearchItem[] = [];
   for (const t of tools.all()) {
-    if (t.id === 'place-object' || t.id.startsWith('edit-')) continue;
+    if (t.id === 'place-object' || t.id === 'paste-mode' || t.id.startsWith('edit-')) continue;
     out.push({
       id: t.id,
       kind: 'tool',
-      label: CHIEF_LABELS[t.id] ?? t.label,
+      label: menus.get(t.id)?.label ?? CHIEF_LABELS[t.id] ?? t.label,
       description: t.description ?? TOOL_DESCRIPTIONS[t.id] ?? '',
-      path: pathOf(t.id, 'tool', placed),
+      path: pathOf(t.id, 'tool', placed, menus),
       hotkey: hotkeyText(t.id) ?? '',
     });
   }
   for (const c of commands.all()) {
+    // The open-view list and side-window toggles the menus show dynamically; retired panels.
+    if (isDynamicRef(c.id) && !menus.has(c.id)) continue;
+    if (!menus.has(c.id) && !familyOf(c.id) && !placed.has(c.id) && /^(View|Window)\/Side Windows/.test(c.menu)) continue;
     out.push({
       id: c.id,
       kind: 'command',
-      label: (CHIEF_LABELS[c.id] ?? c.label).replace(/…$/, ''),
+      label: menus.get(c.id)?.label ?? (CHIEF_LABELS[c.id] ?? c.label).replace(/…$/, ''),
       description: c.description ?? '',
-      path: pathOf(c.id, 'command', placed),
+      path: pathOf(c.id, 'command', placed, menus),
       hotkey: hotkeyText(c.id) ?? '',
     });
   }
@@ -257,7 +293,7 @@ export class ToolSearch {
       row.id = `ts-opt-${i}`;
       const enabled = this.enabled(it);
       if (!enabled) row.classList.add('disabled');
-      row.innerHTML = `<span class="ico">${iconFor(it.id, it.label)}</span><span class="ts-text"><span class="ts-label"></span><span class="ts-path"></span></span><span class="ts-key"></span>`;
+      row.innerHTML = `<span class="ico">${designedIcon(it.id) ?? ''}</span><span class="ts-text"><span class="ts-label"></span><span class="ts-path"></span></span><span class="ts-key"></span>`;
       row.querySelector('.ts-label')!.textContent = it.label;
       row.querySelector('.ts-path')!.textContent = it.path;
       row.querySelector('.ts-key')!.textContent = it.hotkey;
