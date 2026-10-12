@@ -135,6 +135,8 @@ describe('trunk lines', () => {
     expect(hugLeg({ x: 40, y: 380 }, { x: 40, y: 10 }, walls, 6)).toBe(10 + 3 + 6);
     // Short legs stay put.
     expect(hugLeg({ x: 40, y: 80 }, { x: 40, y: 10 }, walls, 6)).toBeNull();
+    // A line another leg already uses steps further out.
+    expect(hugLeg({ x: 40, y: 380 }, { x: 40, y: 10 }, walls, 6, [19.5])).toBe(22);
   });
 });
 
@@ -172,6 +174,24 @@ describe('connect fixtures in a house', () => {
     const gasEnds = ends('gas');
     expect(has(gasEnds, gasUnit(store.data.objects.find((o) => o.id === 'range')!)!.port)).toBe(true);
     expect(gasEnds).toHaveLength(2);
+  });
+
+  it('never lays a cold pipe on top of a hot one (a tub turned along its wall)', () => {
+    const store = house((d) => d.objects.push(put('tub', 'fx-tub-alcove-60x30', 462, 70, Math.PI / 2)));
+    const { runs } = planFixtureRuns(store.data, 'L1', ALL);
+    type Seg = [{ x: number; y: number }, { x: number; y: number }];
+    const segs = (kind: MepRun['kind']): Seg[] => runs.filter((r) => r.kind === kind).flatMap((r) => r.pts.slice(1).map((p, i) => [r.pts[i], p] as Seg));
+    const overlap = (a: Seg, b: Seg): number => {
+      const vert = (s: Seg) => Math.abs(s[0].x - s[1].x) < 1e-6;
+      if (vert(a) !== vert(b)) return 0;
+      const fixed = (s: Seg) => (vert(s) ? s[0].x : s[0].y);
+      if (Math.abs(fixed(a) - fixed(b)) > 0.5) return 0;
+      const span = (s: Seg) => (vert(s) ? [Math.min(s[0].y, s[1].y), Math.max(s[0].y, s[1].y)] : [Math.min(s[0].x, s[1].x), Math.max(s[0].x, s[1].x)]);
+      const [a0, a1] = span(a);
+      const [b0, b1] = span(b);
+      return Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+    };
+    for (const h of segs('hot')) for (const c of segs('cold')) expect(overlap(h, c)).toBeLessThan(1);
   });
 
   it('adds a vent header that ties every fixture into the stack and runs up through the roof', () => {

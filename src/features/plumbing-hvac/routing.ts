@@ -296,8 +296,9 @@ function wallLines(walls: RouteWall[], axis: 'h' | 'v'): WallLineGroup[] {
  * A long square leg from `a` to `b` (they share x or y) across open floor
  * is better run beside a parallel wall, with a jog at each end. Returns the
  * leg's new fixed coordinate (x for a leg along y), or null to keep it.
+ * Lines within 2.5" of `avoid` (other legs of the system) step further out.
  */
-export function hugLeg(a: Vec2, b: Vec2, walls: RouteWall[], gap: number): number | null {
+export function hugLeg(a: Vec2, b: Vec2, walls: RouteWall[], gap: number, avoid: number[] = []): number | null {
   const alongY = Math.abs(a.x - b.x) < 1e-6;
   if (!alongY && Math.abs(a.y - b.y) > 1e-6) return null;
   const along = (p: Vec2): number => (alongY ? p.y : p.x);
@@ -318,7 +319,9 @@ export function hugLeg(a: Vec2, b: Vec2, walls: RouteWall[], gap: number): numbe
     if (covered < span * 0.5) continue;
     for (const side of [-1, 1]) {
       if (g.exterior && side === g.outside) continue;
-      const c = Math.round((g.base + side * (g.half + Math.abs(gap))) * 4) / 4;
+      let c = Math.round((g.base + side * (g.half + Math.abs(gap))) * 4) / 4;
+      for (let k = 0; k < 3 && avoid.some((v) => Math.abs(v - c) < 2.5); k++) c += side * 3;
+      if (avoid.some((v) => Math.abs(v - c) < 2.5)) continue;
       const jog = Math.abs(c - c0);
       if (jog < 0.5 || jog > Math.max(48, span * 0.25)) continue;
       const pts = [a, at(along(a), c), at(along(b), c), b];
@@ -411,12 +414,14 @@ export function combRoute(
 /**
  * Route along a chosen trunk line (see chooseTrunk / trunkAt). With `walls`,
  * a long lead from the source and long branches across open floor run
- * beside a parallel wall instead (`gap` clear of its face).
+ * beside a parallel wall instead (`gap` clear of its face). `avoid` lists
+ * where another system's branches leave the same line (legCoords): a branch
+ * that would lie on top of one steps 3" aside and jogs into its target.
  */
-export function lineRoute(source: Vec2, targets: Vec2[], line: TrunkLine, gap: number, shift: number, walls: RouteWall[] = []): CombRoute {
+export function lineRoute(source: Vec2, targets: Vec2[], line: TrunkLine, gap: number, shift: number, walls: RouteWall[] = [], avoid: number[] = []): CombRoute {
   const opts = { axis: line.axis, at: trunkAt(line, gap, shift), away: line.side || Math.sign(shift) || 1 };
   let comb = combRoute(source, targets, opts);
-  if (!walls.length || !targets.length) return comb;
+  if (!targets.length || (!walls.length && !avoid.length)) return comb;
   const h = comb.axis === 'h';
   const along = (p: Vec2): number => (h ? p.x : p.y);
   const across = (p: Vec2): number => (h ? p.y : p.x);
@@ -429,13 +434,30 @@ export function lineRoute(source: Vec2, targets: Vec2[], line: TrunkLine, gap: n
   const trunk = comb.mains.flat().filter((p) => Math.abs(across(p) - at) < 0.01).map(along);
   const tlo = Math.min(...trunk);
   const thi = Math.max(...trunk);
-  comb.branches = comb.branches.map((b) => {
+  // Where each branch leg runs (along the trunk), so moved legs don't land on another one.
+  const legAt = comb.branches.map((b) => along(targets[b.target]));
+  const branchTo = (i: number, t: Vec2, c: number): Vec2[] => {
+    legAt[i] = c;
+    const start = Math.max(tlo, Math.min(thi, c));
+    return cleanPoints([pt(start, at), pt(c, at), pt(c, across(t)), t]);
+  };
+  comb.branches = comb.branches.map((b, i) => {
     if (b.pts.length !== 2) return b;
     const t = targets[b.target];
-    const c = hugLeg(b.pts[0], t, walls, gap);
-    if (c === null) return b;
-    const start = Math.max(tlo, Math.min(thi, c));
-    return { target: b.target, pts: cleanPoints([pt(start, at), pt(c, at), pt(c, across(t)), t]) };
+    const others = [...legAt.filter((_, j) => j !== i), ...avoid];
+    const c = walls.length ? hugLeg(b.pts[0], t, walls, gap, others) : null;
+    if (c !== null) return { target: b.target, pts: branchTo(i, t, c) };
+    const s = along(t);
+    if (!avoid.some((v) => Math.abs(v - s) < 1)) return b;
+    // Another system's branch runs here: step aside and jog in at the end.
+    for (const d of [3, -3, 6, -6]) if (!others.some((v) => Math.abs(v - (s + d)) < 1.5)) return { target: b.target, pts: branchTo(i, t, s + d) };
+    return b;
   });
   return comb;
+}
+
+/** Where a route's branch legs leave its trunk (coordinates along the trunk), for lineRoute's `avoid`. */
+export function legCoords(comb: CombRoute): number[] {
+  const along = (p: Vec2): number => (comb.axis === 'h' ? p.x : p.y);
+  return comb.branches.filter((b) => b.pts.length >= 2).map((b) => along(b.pts[b.pts.length >= 3 ? 1 : 0]));
 }

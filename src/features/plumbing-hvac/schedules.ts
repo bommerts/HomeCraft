@@ -79,10 +79,15 @@ export function connectionsText(o: PlacedObject): string {
 
 const PLUMBING_ROLES = new Set(['water-heater', 'plumbing-equipment', 'plumbing-fixture']);
 
-/** Objects the Plumbing Fixture Schedule lists: plumbing equipment, and anything with water or gas connections. */
+/**
+ * Objects the Plumbing Fixture Schedule lists: plumbing equipment, and
+ * anything with water or gas connections (HVAC equipment such as a gas
+ * furnace stays in the HVAC Schedule).
+ */
 export function plumbingScheduleObjects(objects: PlacedObject[]): PlacedObject[] {
   return objects.filter((o) => {
-    if (!catalog.get(o.catalogId)) return false;
+    const item = catalog.get(o.catalogId);
+    if (!item || isHvacCategory(item.category)) return false;
     const role = MEP_ITEMS.get(o.catalogId)?.role;
     return (role !== undefined && PLUMBING_ROLES.has(role)) || hasPlumbing(o);
   });
@@ -157,7 +162,14 @@ registerSchedule({
       return role === 'supply-register' ? 'Supply' : role === 'return-grille' ? 'Return' : role === 'terminal' ? 'Heating terminal' : 'Equipment';
     };
     const counters = new Map<string, number>();
-    const rows: ScheduleRow[] = groupObjects(app, objs).map((g) => {
+    // Equipment (M marks) first, then registers and grilles (G marks), as on a mechanical schedule.
+    const rank = (g: Group): number => {
+      const role = MEP_ITEMS.get(g.objs[0].catalogId)?.role;
+      return role === 'supply-register' ? 2 : role === 'return-grille' ? 3 : role === 'terminal' ? 1 : 0;
+    };
+    const groups = groupObjects(app, objs);
+    const ordered = groups.map((g, i) => ({ g, i })).sort((p, q) => rank(p.g) - rank(q.g) || p.i - q.i).map((x) => x.g);
+    const rows: ScheduleRow[] = ordered.map((g) => {
       const o = g.objs[0];
       const item = catalog.get(o.catalogId)!;
       const role = MEP_ITEMS.get(item.id)?.role;
@@ -294,6 +306,9 @@ registerEstimator({
 // ---------------------------------------------------------------------------
 // Schedule dialog
 
+/** Short columns that read badly when wrapped. */
+const NOWRAP = new Set(['mark', 'qty', 'floor', 'size', 'type', 'mounting']);
+
 function csvCell(v: string | number): string {
   const s = String(v);
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -306,7 +321,7 @@ export async function showSchedule(app: App, id: string): Promise<void> {
   const rows = s.rows(app);
   const r = await app.ui.dialog({
     title: s.title,
-    width: '880px',
+    width: '960px',
     body: (el) => {
       if (!rows.length) {
         const p = document.createElement('p');
@@ -336,6 +351,7 @@ export async function showSchedule(app: App, id: string): Promise<void> {
           const td = tr.insertCell();
           td.textContent = String(row[c.key] ?? '');
           td.style.textAlign = c.align ?? 'left';
+          if (NOWRAP.has(c.key)) td.style.whiteSpace = 'nowrap';
         }
       }
       wrap.append(table);

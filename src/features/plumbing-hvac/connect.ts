@@ -23,7 +23,7 @@ import { formatLength } from '../../core/units';
 import { MEP_ITEMS } from './catalog';
 import { fixtureUnits, gasUnit, type FixtureUnit, type GasUnit } from './fixtures';
 import { isDuct, makeRun, planLength, type MepRun, type RunElevation, type RunKind } from './model';
-import { chooseTrunk, lineRoute, type CombRoute, type RouteWall } from './routing';
+import { chooseTrunk, legCoords, lineRoute, type CombRoute, type RouteWall } from './routing';
 import { allRuns, ensureRuns } from './store';
 
 export interface ConnectOptions {
@@ -207,6 +207,7 @@ export function planFixtureRuns(d: PlanData, levelId: string, opts: ConnectOptio
       const all = [...hot.map((u) => u.ports.hot!), ...coldPorts.map((c) => c.p)];
       if (all.length) {
         const line = chooseTrunk({ x: heater.x, y: heater.y }, all, walls, { gap: GAP.cold });
+        let hotLegs: number[] = [];
         if (hot.length) {
           const targets = hot.map((u) => u.ports.hot!);
           let comb = lineRoute(hotOut, targets, line, GAP.hot, SHIFT.hot, walls);
@@ -223,11 +224,13 @@ export function planFixtureRuns(d: PlanData, levelId: string, opts: ConnectOptio
             }
           }
           lay('hot', comb, hotOut, { size: 0.75, elevation: route }, top, (i) => ({ size: hot[i].prof.supplySize, elevation: route, riseEnd: hot[i].prof.supplyHeight }));
+          hotLegs = legCoords(comb);
         }
         if (coldPorts.length) {
           const source = shutoff ? { x: shutoff.x, y: shutoff.y } : coldIn;
           const sourceRise = shutoff ? relHeight(d, level, shutoff.levelId, shutoff.elevation + shutoff.height / 2) : top;
-          const comb = lineRoute(source, coldPorts.map((c) => c.p), line, GAP.cold, SHIFT.cold, walls);
+          // Cold branches never lie on top of hot ones (a tub's hot and cold line up along its wall).
+          const comb = lineRoute(source, coldPorts.map((c) => c.p), line, GAP.cold, SHIFT.cold, walls, hotLegs);
           lay('cold', comb, source, { size: 0.75, elevation: route }, sourceRise, (i) => ({ size: coldPorts[i].size, elevation: route, riseEnd: coldPorts[i].rise }));
         }
       }
@@ -521,14 +524,14 @@ export async function connectFixtures(app: App): Promise<void> {
       { kind: 'checkbox', label: meter ? 'Gas from the meter' : 'Gas (enters at the nearest exterior wall)', value: opts.gas !== false, set: (v) => (opts.gas = v) },
     );
   }
-  fields.push({ kind: 'checkbox', label: 'Replace earlier auto-routed pipes on this floor', value: opts.replace, set: (v) => (opts.replace = v) });
+  fields.push(
+    { kind: 'checkbox', label: 'Replace earlier auto-routed pipes on this floor', value: opts.replace, set: (v) => (opts.replace = v) },
+    { kind: 'info', label: 'Note', value: 'Pipes run beside walls where they can, and are routed again when a connected fixture or a wall moves.' },
+  );
   const r = await app.ui.dialog({
     title: `Connect Fixtures — ${level.name}`,
     width: '500px',
-    sections: [
-      { title: 'Routing', fields },
-      { title: 'Notes', fields: [{ kind: 'info', label: 'Following', value: 'Pipes run beside walls where they can and are routed again when a connected fixture or wall moves.' }] },
-    ],
+    sections: [{ title: 'Routing', fields }],
     buttons: [
       { id: 'cancel', label: 'Cancel' },
       { id: 'ok', label: 'Connect', primary: true },
@@ -588,6 +591,7 @@ export async function connectRegisters(app: App): Promise<void> {
       set: (v) => (opts.route = v as RegisterOptions['route']),
     },
     { kind: 'checkbox', label: 'Replace earlier auto-routed ducts on this floor', value: opts.replace, set: (v) => (opts.replace = v) },
+    { kind: 'info', label: 'Note', value: 'Trunks run beside walls where they can; ducts are routed again when a register, the equipment or a wall moves.' },
   ];
   const r = await app.ui.dialog({
     title: `Connect Registers — ${level.name}`,
