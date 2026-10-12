@@ -84,19 +84,6 @@ export const wallHooks = {
   cuts: [] as ((plan: PlanData, wall: Wall) => Pick<Opening, 'id' | 'offset' | 'width' | 'sill' | 'height'>[])[],
 };
 
-/** The extra cuts of a wall (wallHooks.cuts) as cut-only openings. */
-function wallCuts(plan: PlanData, w: Wall): Opening[] {
-  const out: Opening[] = [];
-  for (const h of wallHooks.cuts) {
-    try {
-      for (const c of h(plan, w)) out.push({ ...c, wallId: w.id, kind: 'opening' });
-    } catch (err) {
-      console.error('Wall cut hook failed', err);
-    }
-  }
-  return out;
-}
-
 function firstHook<T>(fns: (() => T | null | undefined)[]): T | undefined {
   for (const fn of fns) {
     try {
@@ -456,6 +443,19 @@ function profileAt(profile: WallProfilePoint[], s: number): number {
   return profile[profile.length - 1].y;
 }
 
+/** The extra cuts of a wall (wallHooks.cuts) as cut-only openings. */
+function wallCuts(plan: PlanData, w: Wall): Opening[] {
+  const out: Opening[] = [];
+  for (const h of wallHooks.cuts) {
+    try {
+      for (const c of h(plan, w)) out.push({ ...c, wallId: w.id, kind: 'opening' });
+    } catch (err) {
+      console.error('Wall cut hook failed', err);
+    }
+  }
+  return out;
+}
+
 registerBuilder3D({
   id: 'walls',
   order: 10,
@@ -525,8 +525,12 @@ registerBuilder3D({
           for (const p of profile) if (p.s > s0 && p.s < s1) m = Math.max(m, p.y);
           return m;
         };
-        const { pieces, gaps } = wallPieces(w, outline, [...store.data.openings.filter((o) => o.wallId === w.id), ...wallCuts(store.data, w)]);
-        const seg =(s0: number, s1: number, ya: number, yb: number): void => {
+        const { pieces, gaps } = wallPieces(
+          w,
+          outline,
+          [...store.data.openings.filter((o) => o.wallId === w.id), ...wallCuts(store.data, w)],
+        );
+        const seg = (s0: number, s1: number, ya: number, yb: number): void => {
           if (yb - ya < 0.01 || s1 - s0 < 0.01) return;
           ctx.addBlocker({ a: add(w.a, scale(u, s0)), b: add(w.a, scale(u, s1)), thickness: w.thickness, y0: ya, y1: yb });
         };
