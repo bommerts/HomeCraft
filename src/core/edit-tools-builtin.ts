@@ -265,6 +265,8 @@ function endMode(app: App, refs = mode.refs): void {
   mode.a = null;
   app.setTool('select');
   reselect(app, refs);
+  // The mode is over: nothing may act on these objects again (the editor keeps click modes out of the Esc history).
+  mode.refs = [];
 }
 
 /** The wall nearest a plan point on the current level (within 10 screen px). */
@@ -760,6 +762,12 @@ export function installEditTools(app: App): void {
     const r = app.editor.canvas.getBoundingClientRect();
     noteClick(app.editor.screenToPlan(e.clientX - r.left, e.clientY - r.top));
   }, true);
+  // Chief: Esc in Copy/Paste or Multiple Copy mode returns to Main Edit Mode; the next Esc deselects.
+  app.editor.escHooks.push(() => {
+    if (copyMode === 'off') return false;
+    setCopyMode('off');
+    return true;
+  });
   // Drawing tools end any copy mode (Chief: the mode belongs to the selection).
   app.editor.onToolChange(() => {
     if (app.tool !== 'select' && copyMode !== 'off') setCopyMode('off');

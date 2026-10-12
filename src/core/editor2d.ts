@@ -123,6 +123,13 @@ export function holdAngles(free: boolean | undefined, step?: number): { free: bo
 
 /** Modes that are not "tools" in the Esc history (Zoom / Pan Window return by themselves; Paste mode). */
 const TRANSIENT_TOOLS = new Set(['window-zoom', 'window-pan', 'paste-mode']);
+/**
+ * The Edit Toolbar's click modes (core/edit-tools-builtin.ts): modes of the
+ * selection, not tools. Entering or leaving one never touches the Esc
+ * history, so Esc never brings back a stale one (Chief: Esc returns to the
+ * selection's Main Edit Mode).
+ */
+const CLICK_MODES = new Set(['edit-p2p-move', 'edit-center', 'edit-break', 'edit-parallel', 'edit-reflect']);
 const sameRef = (a: EntityRef | null | undefined, b: EntityRef | null | undefined): boolean => !!a && !!b && a.type === b.type && a.id === b.id;
 
 export class PlanEditor {
@@ -145,6 +152,12 @@ export class PlanEditor {
    * is true when the active drawing tool used the click (e.g. it ended a wall chain).
    */
   onContextClick: ((e: ToolPointer, client: Vec2, hit: EntityRef | null, toolBusy: boolean) => void) | null = null;
+  /**
+   * Consulted by Esc after a drag is cancelled and before the selection is
+   * cleared: return true to take the Esc (Chief: Esc in Copy/Paste or
+   * Multiple Copy mode returns to Main Edit Mode; the next Esc deselects).
+   */
+  escHooks: (() => boolean)[] = [];
 
   private toolId = 'select';
   /** Chief's tool history: Esc with nothing to cancel goes back, Shift+Esc forward (last 100 tools). */
@@ -307,7 +320,8 @@ export class PlanEditor {
 
   setTool(id: string, opts: { history?: boolean } = {}): void {
     if (!tools.get(id)) return;
-    if (!this.historyLock && opts.history !== false && id !== this.toolId && !TRANSIENT_TOOLS.has(this.toolId)) {
+    const historic = !TRANSIENT_TOOLS.has(this.toolId) && !CLICK_MODES.has(this.toolId) && !CLICK_MODES.has(id);
+    if (!this.historyLock && opts.history !== false && id !== this.toolId && historic) {
       this.toolBack.push(this.toolId);
       if (this.toolBack.length > 100) this.toolBack.shift();
       this.toolFwd = [];
@@ -349,8 +363,8 @@ export class PlanEditor {
     const to = dir < 0 ? this.toolFwd : this.toolBack;
     while (from.length) {
       const id = from.pop()!;
-      if (!tools.get(id) || id === this.toolId) continue;
-      if (!TRANSIENT_TOOLS.has(this.toolId)) to.push(this.toolId);
+      if (!tools.get(id) || id === this.toolId || CLICK_MODES.has(id)) continue;
+      if (!TRANSIENT_TOOLS.has(this.toolId) && !CLICK_MODES.has(this.toolId)) to.push(this.toolId);
       this.historyLock = true;
       try {
         this.app.setTool(id);
@@ -778,7 +792,15 @@ export class PlanEditor {
       case 'Escape':
         // Chief: Cancel Selection / Previous Command. With nothing to cancel,
         // Esc activates the previously used tool (Shift+Esc the next one).
+        // An edit sub-mode (Copy/Paste...) takes it first: back to Main Edit Mode.
         if (this.cancelPending()) return true;
+        for (const hook of this.escHooks) {
+          try {
+            if (hook()) return true;
+          } catch (err) {
+            console.error(err);
+          }
+        }
         if (this.sel.length) {
           this.setSelection(null);
           return true;
