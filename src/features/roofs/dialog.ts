@@ -289,6 +289,11 @@ registerProps({
           ],
           set: (v) => setRet((x) => (x.sloping = v !== 'flat')),
         });
+        fields.push(
+          { kind: 'checkbox', label: 'Include Shadow Boards', value: ret.shadowBoards ?? rs.shadowBoards, set: (v) => setRet((x) => (x.shadowBoards = v)) },
+          { kind: 'checkbox', label: 'Include Ridge Caps', value: ret.ridgeCaps ?? rs.ridgeCaps, set: (v) => setRet((x) => (x.ridgeCaps = v)) },
+          { kind: 'checkbox', label: 'Include Gutters', value: !!ret.gutters, set: (v) => setRet((x) => (x.gutters = v)) },
+        );
       }
     }
     const first = sections[0].fields;

@@ -586,7 +586,8 @@ export interface GutterRun {
  * lowest eave do. `wants(plane)` drops planes without gutters.
  */
 export function gutterRuns(lines: RoofLine[], plateTop?: (levelId: string) => number, wants: (p: RoofPlane) => boolean = () => true): GutterRun[] {
-  const eaves = lines.filter((l) => l.kind === 'eave' && l.planes[0].pitch >= 1 && !l.planes[0].dormerId && !l.planes[0].returnOf && wants(l.planes[0]) && dist(l.a, l.b) > 0.5);
+  // A roof return's eave takes the gutter round the corner only when its Include Gutters is on.
+  const eaves = lines.filter((l) => l.kind === 'eave' && l.planes[0].pitch >= 1 && !l.planes[0].dormerId && (!l.planes[0].returnOf || l.planes[0].options?.gutters === true) && wants(l.planes[0]) && dist(l.a, l.b) > 0.5);
   // Gutters hang on the main eaves of each level, not on high little eaves (a half hip's clipped end).
   const lowest = new Map<string, number>();
   for (const l of eaves) lowest.set(l.planes[0].levelId, Math.min(lowest.get(l.planes[0].levelId) ?? Infinity, l.ha, l.hb));

@@ -17,7 +17,7 @@ import { roomKind } from '../../core/registry';
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { ccw, cleanPolygon, distToSegment, insideOrOn, offsetEdges, regionsOf, unionByEdges, unionPolygons, type Region } from './poly';
 import { straightSkeleton, type SkEdge, type SkFace } from './skeleton';
-import { roofRaise, roofSettings, verticalThickness, type GableLine, type RoofSettings, type WallRoofDirectives } from './types';
+import { roofRaise, roofSettings, verticalThickness, type GableLine, type RoofPlaneOptions, type RoofSettings, type WallRoofDirectives } from './types';
 
 export type EdgeKind = 'eave' | 'gable' | 'shed' | 'upper';
 
@@ -520,6 +520,10 @@ function returnDrafts(loop: RoofEdge[], walls: Wall[], level: Level, rs: RoofSet
       };
       const pitch = ret.sloping ? nb.pitch : 0;
       const T = pitch ? verticalThickness(rs.roofThickness, pitch) : rs.fasciaHeight + 1.5;
+      // The return's Include options (gutters only when asked for).
+      const options: RoofPlaneOptions = { gutters: !!ret.gutters };
+      if (ret.shadowBoards !== undefined) options.shadowBoards = ret.shadowBoards;
+      if (ret.ridgeCaps !== undefined) options.ridgeCaps = ret.ridgeCaps;
       const common = { levelId: level.id, rafterDepth: rs.rafterDepth, framing: rs.roofFraming, auto: true, material: rs.roofMaterial, returnOf: wall.id } as const;
       const hip = hipEnd && ret.sloping && s1 - D > s0;
       out.push({
@@ -527,6 +531,7 @@ function returnDrafts(loop: RoofEdge[], walls: Wall[], level: Level, rs: RoofSet
         plane: {
           id: '',
           ...common,
+          options: { ...options },
           outline: ccw(hip ? [P(s0, 0), P(s0, D), P(s1, D), P(s1 - D, 0)] : [P(s0, 0), P(s0, D), P(s1, D), P(s1, 0)]),
           baseA: P(s0, D),
           baseB: P(s1, D),
@@ -542,6 +547,7 @@ function returnDrafts(loop: RoofEdge[], walls: Wall[], level: Level, rs: RoofSet
           plane: {
             id: '',
             ...common,
+            options: { ...options },
             outline: ccw([P(s1, D), P(s1, 0), P(s1 - D, 0)]),
             baseA: P(s1, D),
             baseB: P(s1, 0),

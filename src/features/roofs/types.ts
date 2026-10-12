@@ -45,6 +45,11 @@ export interface RoofReturn {
   style: 'gable' | 'hip' | 'full';
   /** Sloping top (at the roof pitch) or Flat. */
   sloping: boolean;
+  /** Include Shadow Boards / Ridge Caps on the return (default: as Build Roof). */
+  shadowBoards?: boolean;
+  ridgeCaps?: boolean;
+  /** Include Gutters: the eave gutter wraps around onto the return (default off). */
+  gutters?: boolean;
 }
 
 export const ROOF_RETURN_DEFAULTS: RoofReturn = { length: 24, extend: 0, style: 'hip', sloping: true };
