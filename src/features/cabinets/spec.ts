@@ -127,6 +127,12 @@ export interface CabinetProps {
   swingAngle?: number;
   /** Suppress automatic fillers beside this cabinet. */
   noAutoFillers?: boolean;
+  /**
+   * Suppress Adjacent Room Moldings [M p.669]: room base, chair rail and crown
+   * moldings stop behind the cabinet. Unset: on for base, full height, bath and
+   * island cabinets, off for wall cabinets (read by the moldings feature).
+   */
+  suppressRoomMoldings?: boolean;
   /** Kitchen sink base / island sink. */
   sink?: SinkType;
   /** Vanity sink style. */
@@ -817,6 +823,14 @@ export function hasCountertop(_plan: PlanLike | undefined, o: PlacedObject): boo
   const k = kindOf(o);
   if (!k || !hasCounterFamily(k)) return false;
   return propsOf(o).countertop !== false;
+}
+
+/** Does this cabinet stop room moldings behind it (Suppress Adjacent Room Moldings)? */
+export function suppressesRoomMoldings(o: PlacedObject): boolean {
+  const own = propsOf(o).suppressRoomMoldings;
+  if (own !== undefined) return own;
+  const k = kindOf(o);
+  return !!k && k.family !== 'wall' && k.family !== 'shelf' && k.family !== 'partition';
 }
 
 /** Does this cabinet have a toe kick? */

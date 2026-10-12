@@ -25,7 +25,8 @@ import { computeRuns, runEnv } from './runs';
 import { DOORS_LAYER, drawCabinetSymbol } from './symbols';
 import { counterGeometry } from './edges';
 import { splitByCells, surfaceArea } from './split3d';
-import { generalValue, kindById, opt, placedSize, type CabinetDefaults, type CabinetProps } from './spec';
+import { generalValue, kindById, opt, placedSize, suppressesRoomMoldings, type CabinetDefaults, type CabinetProps } from './spec';
+import { roomRuns, runsLength } from '../moldings/runs';
 
 let seq = 0;
 function cab(catalogId: string, x: number, y: number, extra: Partial<PlacedObject> = {}, props: CabinetProps = {}): PlacedObject {
@@ -718,6 +719,34 @@ describe('base molding', () => {
     const [f] = fillersFor(d, 'L1');
     const owner = d.objects.find((o) => o.id === f.owner)!;
     expect(fillerSolids(d, f, owner)).toHaveLength(3);
+  });
+});
+
+describe('Suppress Adjacent Room Moldings', () => {
+  it('stops room moldings behind base cabinets by default, and follows the cabinet’s own setting', () => {
+    const d = emptyPlan();
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 240, y: 0 },
+      { x: 240, y: 168 },
+      { x: 0, y: 168 },
+    ];
+    for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    d.objects.push(cab('cab-base', 100, 15), cab('cab-wall', 160, 9, { height: 42 }));
+    const len = (y0: number, y1: number): number => {
+      const s = new PlanStore();
+      s.load(d);
+      return runsLength(roomRuns(s, s.rooms('L1')[0], y0, y1));
+    };
+    expect(suppressesRoomMoldings(d.objects[0])).toBe(true);
+    expect(suppressesRoomMoldings(d.objects[1])).toBe(false);
+    const base = len(0, 3.5);
+    const crown = len(92, 96);
+    (d.objects[0].props as CabinetProps).suppressRoomMoldings = false;
+    expect(len(0, 3.5) - base).toBeCloseTo(24);
+    // A wall cabinet up to the ceiling stops the crown when asked to.
+    (d.objects[1].props as CabinetProps).suppressRoomMoldings = true;
+    expect(crown - len(92, 96)).toBeCloseTo(30);
   });
 });
 

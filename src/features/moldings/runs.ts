@@ -207,7 +207,9 @@ export function roomRuns(store: PlanStore, room: Room, y0: number, y1: number): 
   const n = poly.length;
   const cabinets: PlacedObject[] = store.objectsOn(room.levelId).filter((o) => {
     const item = catalog.get(o.catalogId);
-    return !!item && suppressesMoldings(item.category) && overlaps(o.elevation, o.elevation + o.height, y0, y1);
+    // An object's own Suppress Adjacent Room Moldings setting (e.g. a cabinet's) wins over its category.
+    const own = (o.props as { suppressRoomMoldings?: boolean } | undefined)?.suppressRoomMoldings;
+    return (own ?? (!!item && suppressesMoldings(item.category))) && overlaps(o.elevation, o.elevation + o.height, y0, y1);
   });
   const edges: EdgeGaps[] = [];
   for (let i = 0; i < n; i++) {

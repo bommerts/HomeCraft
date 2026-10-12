@@ -47,6 +47,7 @@ import {
   propsOf,
   seatingOf,
   slotDefault,
+  suppressesRoomMoldings,
   type Backsplash,
   type CabinetProps,
   type Construction,
@@ -433,7 +434,19 @@ function cabinetSections(app: App, o: PlacedObject): PropSection[] {
     title: 'Options',
     order: 5,
     panel: 'General',
-    fields: [{ kind: 'checkbox', label: 'Suppress Automatic Fillers', value: !!p.noAutoFillers, set: (v) => edit((x) => setProp(x, 'noAutoFillers', v || undefined)) }],
+    fields: [
+      { kind: 'checkbox', label: 'Suppress Automatic Fillers', value: !!p.noAutoFillers, set: (v) => edit((x) => setProp(x, 'noAutoFillers', v || undefined)) },
+      {
+        kind: 'checkbox',
+        label: 'Suppress Adjacent Room Moldings',
+        value: suppressesRoomMoldings(o),
+        set: (v) =>
+          edit((x) => {
+            setProp(x, 'suppressRoomMoldings', undefined);
+            if (suppressesRoomMoldings(x) !== v) setProp(x, 'suppressRoomMoldings', v);
+          }),
+      },
+    ],
   });
 
   // ======== Box Construction
