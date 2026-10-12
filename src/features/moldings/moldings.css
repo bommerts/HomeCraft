@@ -124,6 +124,20 @@
   margin: 0;
 }
 
+/* Selected profile options: labels and controls share the narrow column. */
+.mold-editor .mold-fields .fld {
+  grid-template-columns: minmax(0, 1fr) minmax(118px, 1.1fr);
+}
+
+.mold-editor .mold-fields .fld-label {
+  white-space: normal;
+}
+
+.mold-editor .mold-fields select.fld-input {
+  min-width: 118px;
+  width: 100%;
+}
+
 /* Profile cross-sections */
 .mold-svg {
   display: block;
