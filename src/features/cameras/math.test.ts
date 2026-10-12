@@ -7,6 +7,7 @@ import {
   directionOfAngle,
   chooseLookSide,
   directionToEquirect,
+  facingWalls,
   equirectToDirection,
   fitOrthoHeight,
   headingPitch,
@@ -252,5 +253,26 @@ describe('Camera Angle and Camera Bumps Off Walls', () => {
     expect(bumpsWall({ x: 100, y: -5 }, { x: 100, y: -8 }, a, b, 6, 6)).toBe(false);
     // Past the end of the wall it is free.
     expect(bumpsWall({ x: 260, y: -40 }, { x: 260, y: 40 }, a, b, 6, 6)).toBe(false);
+  });
+});
+
+describe('Hide Camera-Facing Exterior Walls', () => {
+  // A 10' square room; walls drawn clockwise and counterclockwise alike.
+  const walls = [
+    { id: 'top', a: { x: 0, y: 0 }, b: { x: 120, y: 0 }, thickness: 6 },
+    { id: 'right', a: { x: 120, y: 0 }, b: { x: 120, y: 120 }, thickness: 6 },
+    { id: 'bottom', a: { x: 0, y: 120 }, b: { x: 120, y: 120 }, thickness: 6 },
+    { id: 'left', a: { x: 0, y: 120 }, b: { x: 0, y: 0 }, thickness: 6 },
+  ];
+  const inside = (p: { x: number; y: number }): boolean => p.x > 0 && p.x < 120 && p.y > 0 && p.y < 120;
+
+  it('hides the walls whose outside faces the camera', () => {
+    expect(facingWalls(walls, inside, { x: 60, y: -300 })).toEqual(['top']);
+    expect(facingWalls(walls, inside, { x: -300, y: -300 }).sort()).toEqual(['left', 'top']);
+    expect(facingWalls(walls, inside, { x: 500, y: 400 }).sort()).toEqual(['bottom', 'right']);
+  });
+
+  it('hides nothing seen from inside', () => {
+    expect(facingWalls(walls, inside, { x: 60, y: 60 })).toEqual([]);
   });
 });

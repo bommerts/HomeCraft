@@ -338,6 +338,25 @@ export function segmentsCross(p0: Vec2, p1: Vec2, a: Vec2, b: Vec2): boolean {
  * pass through the wall a-b, or come closer than `radius` to its face?
  * Moving away from a wall it is already too close to is allowed.
  */
+/**
+ * Hide Camera-Facing Exterior Walls [M p.1205]: the exterior walls whose
+ * outside faces the eye (plan point). `inside` tells whether a plan point is
+ * inside the building (in a room); a wall's outside is the side that is not.
+ */
+export function facingWalls(walls: { id: string; a: Vec2; b: Vec2; thickness: number }[], inside: (p: Vec2) => boolean, eye: Vec2): string[] {
+  const out: string[] = [];
+  for (const w of walls) {
+    const { n, length } = lineFrame(w.a, w.b);
+    if (length < 1e-6) continue;
+    const mid = { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 };
+    const off = w.thickness / 2 + 3;
+    // The outward normal: away from the rooms.
+    const outward = inside({ x: mid.x + n.x * off, y: mid.y + n.y * off }) ? { x: -n.x, y: -n.y } : n;
+    if ((eye.x - mid.x) * outward.x + (eye.y - mid.y) * outward.y > w.thickness / 2) out.push(w.id);
+  }
+  return out;
+}
+
 export function bumpsWall(p0: Vec2, p1: Vec2, a: Vec2, b: Vec2, thickness: number, radius: number): boolean {
   const clear = thickness / 2 + radius;
   const d1 = segmentDistance(p1, a, b);

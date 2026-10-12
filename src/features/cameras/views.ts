@@ -33,6 +33,7 @@ import {
 import {
   bumpsWall,
   chooseLookSide,
+  facingWalls,
   fitOrthoHeight,
   keptByPlanes,
   lineFrame,
@@ -82,6 +83,8 @@ export interface SceneSpec {
   sunlight?: boolean;
   /** Drafting views (sections, elevations): light them like daytime whatever the sun's time. */
   daylight?: boolean;
+  /** Hide Camera-Facing Exterior Walls (and the doors and windows in them). */
+  hideFacing?: boolean;
 }
 
 const NO_SPEC: SceneSpec = {
@@ -96,8 +99,8 @@ const NO_SPEC: SceneSpec = {
 };
 
 /** A view's lighting and backdrop settings (a saved camera's fields, or a tool's defaults). */
-export type ViewLook = Pick<SavedCamera, 'shadows' | 'sunlight' | 'poche' | 'backdrop' | 'backdropColor'>;
-export const LOOK_KEYS = ['shadows', 'sunlight', 'poche', 'backdrop', 'backdropColor'] as const;
+export type ViewLook = Pick<SavedCamera, 'shadows' | 'sunlight' | 'poche' | 'backdrop' | 'backdropColor' | 'hideFacing'>;
+export const LOOK_KEYS = ['shadows', 'sunlight', 'poche', 'backdrop', 'backdropColor', 'hideFacing'] as const;
 
 /** Where a view's camera is (a view tab's remembered pose; core/ui/views-3d.ts Pose). */
 export interface PoseLike {
@@ -315,7 +318,7 @@ export class CameraViews {
   // ---------------------------------------------------------------- scene state
 
   /** Apply a scene spec (clipping, poché, earth, lighting, visibility). */
-  applySpec(spec: SceneSpec): void {
+  applySpec(spec: SceneSpec, from?: THREE.Vector3): void {
     const v = this.v;
     const r = v.renderer;
     const prev = this.spec;
@@ -349,6 +352,10 @@ export class CameraViews {
     // Poché render pass.
     if (spec.poche && spec.clips.length) this.installOverride();
     else this.uninstallOverride();
+    // Hide Camera-Facing Exterior Walls: from this camera (an offscreen render's own camera, else the view's).
+    this.facingActive = from ? !!spec.hideFacing : this.hideFacingOn();
+    this.facing = this.facingActive ? this.facingFrom(from ?? v.camera.position) : new Set();
+    this.facingKey = '';
     v.applyVisibility();
   }
 
@@ -584,8 +591,17 @@ export class CameraViews {
   /** Visibility tweaks of the current view, after core's applyVisibility. */
   private adjustVisibility(): void {
     const s = this.spec;
-    if (!s.showCeilings && !s.allLevels && s.hideAboveY === null && !s.hideLayersFrom) return;
+    const facing = this.facingActive ? this.facing : null;
+    if (!s.showCeilings && !s.allLevels && s.hideAboveY === null && !s.hideLayersFrom && !facing?.size) return;
     const app = this.app;
+    // Doors and windows go with their wall.
+    const openingWall = facing?.size ? new Map(app.store.data.openings.map((o) => [o.id, o.wallId])) : null;
+    const hiddenByFacing = (ref: MeshMeta['ref']): boolean => {
+      if (!facing || !ref) return false;
+      if (ref.type === 'wall') return facing.has(ref.id);
+      if (ref.type === 'opening') return facing.has(openingWall?.get(ref.id) ?? '');
+      return false;
+    };
     const v = this.v;
     const levels = app.store.data.levels;
     const index = new Map(levels.map((l, i) => [l.id, i]));
@@ -602,6 +618,11 @@ export class CameraViews {
     v.root.traverse((o) => {
       const meta = o.userData as MeshMeta & { isLight?: boolean };
       if (meta.isLight || !meta.layer) return;
+      if (o.visible && facing && hiddenByFacing(meta.ref)) {
+        o.visible = false;
+        changed = true;
+        return;
+      }
       if (o.visible && hideLayers.has(meta.layer) && (meta.levelId === undefined || (index.get(meta.levelId) ?? 0) >= hideFrom)) {
         o.visible = false;
         changed = true;
@@ -899,7 +920,68 @@ export class CameraViews {
       sunShadows: look.shadows ?? shadows,
       sunlight: look.sunlight !== false,
       background: this.backdropColor(look, backdrop),
+      hideFacing: !!look.hideFacing && !spec.clips.length,
     };
+  }
+
+  // ---------------------------------------------------------------- Hide Camera-Facing Exterior Walls
+
+  /** Walls hidden for facing the camera, and where the camera was when they were found. */
+  private facing = new Set<string>();
+  private facingKey = '';
+  /** The facing walls are hidden in what is being rendered. */
+  private facingActive = false;
+
+  /**
+   * Is the view's own Hide Camera-Facing Exterior Walls on (CAMERA panel ›
+   * Options)? The 3D › Camera View Options toggle for every view belongs to
+   * the rendering settings.
+   */
+  hideFacingOn(): boolean {
+    return !!this.active && !!this.spec.hideFacing;
+  }
+
+  /** The exterior walls facing a camera at this position (none from inside the building). */
+  private facingFrom(pos: THREE.Vector3): Set<string> {
+    const store = this.app.store;
+    const eye = { x: pos.x, y: pos.z };
+    const out = new Set<string>();
+    for (const level of store.data.levels) {
+      const walls = store.wallsOn(level.id);
+      const top = level.elevation + Math.max(96, ...walls.map((w) => w.height));
+      // From inside the building nothing is hidden [M p.1205: only when the camera is outside].
+      if (pos.y >= level.elevation - 1 && pos.y <= top && store.rooms(level.id).some((r) => pointInPolygon(eye, r.center))) return new Set();
+    }
+    for (const level of store.data.levels) {
+      const rooms = store.rooms(level.id);
+      const inside = (p: Vec2): boolean => rooms.some((r) => pointInPolygon(p, r.center));
+      for (const id of facingWalls(store.exteriorWalls(level.id), inside, eye)) out.add(id);
+    }
+    return out;
+  }
+
+  /** Re-find the facing walls when the camera moved (or `force`); re-apply visibility if they changed. */
+  private updateFacing(force = false): void {
+    const on = this.hideFacingOn();
+    if (!on) {
+      if (this.facingActive || this.facing.size) {
+        this.facingActive = false;
+        this.facing = new Set();
+        this.facingKey = '';
+        this.v.applyVisibility();
+      }
+      return;
+    }
+    this.facingActive = true;
+    const p = this.v.camera.position;
+    const key = `${Math.round(p.x / 3)},${Math.round(p.y / 3)},${Math.round(p.z / 3)}|${this.app.store.revision}`;
+    if (!force && key === this.facingKey) return;
+    this.facingKey = key;
+    const next = this.facingFrom(p);
+    const same = next.size === this.facing.size && [...next].every((id) => this.facing.has(id));
+    if (same && !force) return;
+    this.facing = next;
+    this.v.applyVisibility();
   }
 
   /** Scene spec for a section/elevation/wall elevation. */
@@ -1520,6 +1602,7 @@ export class CameraViews {
   private tick(): void {
     const a = this.active;
     const v = this.v;
+    this.updateFacing();
     if (!a) return;
     if (a.kind !== 'vr') {
       // Someone else took over the 3D camera (walk-through, another tool): let go.
@@ -1981,7 +2064,7 @@ export class CameraViews {
     const savedOverride = this.overrideFn;
     if (this.notes) this.notes.renderingCam = cam.id;
     try {
-      this.applySpec(spec);
+      this.applySpec(spec, camera.position);
       if (spec.indoorFill) v.indoorFill.intensity = spec.indoorFill;
       r.setPixelRatio(1);
       r.setSize(width, height, false);

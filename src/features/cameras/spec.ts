@@ -150,6 +150,17 @@ function optionsFields(t: CameraTarget, c: SavedCamera): Field[] {
   if (c.kind === 'perspective') {
     fields.push({ kind: 'number', label: 'Field of View', value: Math.round(c.fov * 10) / 10, min: 10, max: 120, step: 1, unit: '°', set: (v) => t.edit((cc) => (cc.fov = v)) });
   }
+  // [M p.1189, p.1205]: exterior walls facing an outside camera (with their doors and windows) are left out.
+  fields.push({
+    kind: 'checkbox',
+    label: 'Hide Camera-Facing Exterior Walls',
+    value: !!c.hideFacing,
+    set: (v) =>
+      t.edit((cc) => {
+        if (v) cc.hideFacing = true;
+        else delete cc.hideFacing;
+      }),
+  });
   if (view === 'floor-overview') {
     fields.push({
       kind: 'checkbox',

@@ -62,6 +62,8 @@ declare module '../../core/shared' {
     allFloors?: boolean;
     /** Label panel: Suppress Label. */
     noLabel?: boolean;
+    /** CAMERA panel › Hide Camera-Facing Exterior Walls (3D › Camera View Options). */
+    hideFacing?: boolean;
   }
 }
 
