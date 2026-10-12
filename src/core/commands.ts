@@ -43,7 +43,8 @@ const planShowing = (app: App): boolean => app.layout === 'plan' || app.layout =
 registerCommand({ id: 'file.new', label: 'New Plan', menu: 'File', order: 10, key: 'Ctrl+N', run: () => act().newPlan() });
 registerCommand({ id: 'file.open', label: 'Open…', menu: 'File', order: 20, key: 'Ctrl+O', run: () => act().openPlan() });
 registerCommand({ id: 'file.save', label: 'Save', menu: 'File', order: 30, key: 'Ctrl+S', run: () => act().savePlan(false) });
-registerCommand({ id: 'file.saveAs', label: 'Save As…', menu: 'File', order: 40, key: 'Ctrl+Shift+S', run: () => act().savePlan(true) });
+// Save As has no key: Ctrl+Shift+S is Chief's Build Framing.
+registerCommand({ id: 'file.saveAs', label: 'Save As…', menu: 'File', order: 40, run: () => act().savePlan(true) });
 registerCommand({ id: 'file.sample', label: 'Load Sample House', menu: 'File', order: 50, separator: true, run: () => act().loadSample() });
 
 // Edit
@@ -77,7 +78,8 @@ registerCommand({
   // Chief: Paste turns on Paste mode; a click in the plan places the copy (Paste Hold Position pastes in place).
   run: (app) => app.editor.beginPasteMode(),
 });
-registerCommand({ id: 'edit.duplicate', label: 'Duplicate', menu: 'Edit', order: 13, key: 'Ctrl+D', enabled: canCopySelection, run: (app) => app.editor.duplicate() });
+// Duplicate has no key: Ctrl+D is Chief's Make Parallel/Perpendicular.
+registerCommand({ id: 'edit.duplicate', label: 'Duplicate', menu: 'Edit', order: 13, enabled: canCopySelection, run: (app) => app.editor.duplicate() });
 registerCommand({ id: 'edit.delete', label: 'Delete', menu: 'Edit', order: 14, key: 'Delete', enabled: hasSel, run: (app) => app.editor.deleteSelection() });
 registerCommand({ id: 'edit.selectAll', label: 'Select All', menu: 'Edit', order: 15, key: 'Ctrl+A', enabled: planShowing, run: (app) => app.editor.selectAll() });
 registerCommand({ id: 'edit.prefs', label: 'Preferences…', menu: 'Edit', order: 90, separator: true, run: (app) => openPreferences(app) });

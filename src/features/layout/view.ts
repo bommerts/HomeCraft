@@ -153,7 +153,6 @@ export class LayoutView {
   private drag: Drag | null = null;
   private guides: { x?: number; y?: number }[] = [];
   private hoverId: string | null = null;
-  private space = false;
   private renderPending = false;
   private propsDirty = true;
   private listSig = '';
@@ -163,9 +162,6 @@ export class LayoutView {
   /** A view sent to layout, following the pointer until a click places it. */
   private placing: { item: SheetItem; sheetId: string; at: P | null } | null = null;
   private focusTextField = false;
-  private onKeyUp = (e: KeyboardEvent): void => {
-    if (e.key === ' ') this.space = false;
-  };
 
   constructor(private app: App) {
     this.root = h('div', 'lay');
@@ -241,7 +237,6 @@ export class LayoutView {
     sc.addEventListener('dblclick', (e) => this.onDblClick(e));
     sc.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     sc.addEventListener('contextmenu', (e) => e.preventDefault());
-    window.addEventListener('keyup', this.onKeyUp);
     this.ro = new ResizeObserver(() => {
       if (this.fit) this.fitView();
     });
@@ -254,7 +249,6 @@ export class LayoutView {
     this.drag = null;
     if (this.placing) this.finishPlacing(null);
     this.ro.disconnect();
-    window.removeEventListener('keyup', this.onKeyUp);
     this.app.ui.setHint('');
   }
 
@@ -741,7 +735,7 @@ export class LayoutView {
       // synthetic event
     }
     const client = { x: e.clientX, y: e.clientY };
-    if (e.button === 1 || e.button === 2 || (e.button === 0 && this.space)) {
+    if (e.button === 1 || e.button === 2) {
       this.drag = { kind: 'scroll', start: { x: 0, y: 0 }, client, scroll: { x: this.scrollEl.scrollLeft, y: this.scrollEl.scrollTop }, started: false };
       return;
     }
@@ -1073,7 +1067,7 @@ export class LayoutView {
         if (g) cursor = e.altKey && g.item?.kind === 'plan' ? 'grab' : 'move';
       }
     }
-    this.scrollEl.style.cursor = this.space ? 'grab' : cursor;
+    this.scrollEl.style.cursor = cursor;
     if (hover !== this.hoverId) {
       this.hoverId = hover;
       this.renderOverlay();
@@ -1104,9 +1098,9 @@ export class LayoutView {
     const app = this.app;
     const ctrl = e.ctrlKey || e.metaKey;
     const sel = selectedItem(app);
-    if (e.key === ' ') {
-      this.space = true;
-      this.scrollEl.style.cursor = 'grab';
+    // Chief: Space is Select Objects (the middle button pans).
+    if (e.key === ' ' && !ctrl && !e.altKey) {
+      if (this.tool !== 'select' && !this.drag) this.setTool('select');
       return true;
     }
     if (e.key === 'Escape') {
@@ -1155,10 +1149,7 @@ export class LayoutView {
     }
     if (ctrl && !e.shiftKey && !e.altKey) {
       const k = e.key.toLowerCase();
-      if (k === 'd' && sel) {
-        A.addItem(app, A.cloneItem(app, sel, 0.25, 0.25), currentSheet(app)?.id);
-        return true;
-      }
+      // Ctrl+D is Chief's Make Parallel/Perpendicular (plan only), not Duplicate.
       if (k === 'c' && sel) {
         clipboard = JSON.parse(JSON.stringify(sel)) as SheetItem;
         app.ui.toast(`${ITEM_LABELS[sel.kind]} copied`);
@@ -1683,7 +1674,7 @@ export class LayoutView {
       fields: [
         { kind: 'button', label: 'Bring to front', run: () => reorder(app, it.id, 'front') },
         { kind: 'button', label: 'Send to back', run: () => reorder(app, it.id, 'back') },
-        { kind: 'button', label: 'Duplicate (Ctrl+D)', run: () => A.addItem(app, A.cloneItem(app, it, 0.25, 0.25), currentSheet(app)?.id) },
+        { kind: 'button', label: 'Duplicate', run: () => A.addItem(app, A.cloneItem(app, it, 0.25, 0.25), currentSheet(app)?.id) },
         { kind: 'button', label: 'Delete (Del)', danger: true, run: () => this.deleteItem(it.id) },
       ],
     });

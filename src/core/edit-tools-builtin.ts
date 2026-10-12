@@ -660,7 +660,7 @@ registerEditTool({
   types: ['wall'],
   multi: false,
   views: ['plan'],
-  hotkey: 'Ctrl+B',
+  hotkey: '3',
   description: 'Click a wall to break it into two walls.',
   run: (app, refs) => startMode(app, 'edit-break', refs),
 });
