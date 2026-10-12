@@ -8,9 +8,10 @@ import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import { add, dist, scale, type Vec2 } from '../../core/geometry';
-import { clone, newId, type PlanData, type Room } from '../../core/model';
+import { clone, ensureRoomTag, newId, type PlanData, type Room } from '../../core/model';
 import { registerDrawer, registerEntityType, registerProps, registerTool, roomKind, type DragSession, type Field, type Handle, type PropSection } from '../../core/registry';
 import { registerEditTool } from '../../core/edit-tools';
+import { trimIcon } from './icons';
 import { formatLength } from '../../core/units';
 import { moldingListField } from './editor';
 import { itemOutline, roomMoldingList, roomMoldings, type MoldingTotal, addToTotals } from './plan';
@@ -18,7 +19,6 @@ import { polylineLength, polylineNormals, polylineRuns, polylineItemY, rectangle
 import { profileById } from './profiles';
 import { moldingDefaults, TYPE_LABEL, validList, type MoldingItem } from './settings';
 import { sweepRuns } from './sweep';
-import { editRoomTag } from '../room-types/ui';
 import { roomFloorOffset } from '../rooms/structure';
 import { roomRuns } from './runs';
 
@@ -95,7 +95,9 @@ export function buildMoldingPolylines(
       const geo = sweepRuns(runs, itemOutline(item), elevation + polylineItemY(pl, item));
       if (!geo) return;
       const surface = `${pl.id}:molding${i ? `-${i}` : ''}`;
-      ctx.add(new THREE.Mesh(geo, ctx.mat(surface, pl.material ?? defaultMaterial)), { layer: 'moldings', ref: { type: 'molding-polyline', id: pl.id }, levelId, surface });
+      const mesh = new THREE.Mesh(geo, ctx.mat(surface, pl.material ?? defaultMaterial));
+      mesh.userData.moldingIndex = i;
+      ctx.add(mesh, { layer: 'moldings', ref: { type: 'molding-polyline', id: pl.id }, levelId, surface });
     });
   }
 }
@@ -260,7 +262,7 @@ interface DrawState {
   dragged: boolean;
 }
 
-function drawTool(o: { id: string; label: string; rect: boolean; description: string }): void {
+function drawTool(o: { id: string; label: string; rect: boolean; description: string; icon: string }): void {
   const st: DrawState = { start: null, cur: null, dragged: false };
   const reset = (): void => {
     st.start = null;
@@ -282,6 +284,7 @@ function drawTool(o: { id: string; label: string; rect: boolean; description: st
     label: o.label,
     menu: 'Build/Trim',
     order: o.rect ? 2 : 1,
+    icon: o.icon,
     description: o.description,
     hint: () =>
       st.start
@@ -331,8 +334,20 @@ function drawTool(o: { id: string; label: string; rect: boolean; description: st
   });
 }
 
-drawTool({ id: 'moldings.line', label: 'Molding Line', rect: false, description: 'Draw a straight molding (a profile swept along a line).' });
-drawTool({ id: 'moldings.polyline', label: 'Molding Polyline', rect: true, description: 'Draw a closed rectangular molding polyline; edit its corners, height and profiles afterwards.' });
+drawTool({
+  id: 'moldings.line',
+  label: 'Molding Line',
+  rect: false,
+  description: 'Draw a straight molding (a profile swept along a line).',
+  icon: trimIcon('moldings.line'),
+});
+drawTool({
+  id: 'moldings.polyline',
+  label: 'Molding Polyline',
+  rect: true,
+  description: 'Draw a closed rectangular molding polyline; edit its corners, height and profiles afterwards.',
+  icon: trimIcon('moldings.polyline'),
+});
 
 // ---------------------------------------------------------------------------
 // Make Room Molding Polyline
@@ -390,12 +405,13 @@ async function makeRoomPolyline(app: App, room: Room): Promise<void> {
       (d.moldingPolylines ??= []).push(pl);
       created.push(pl.id);
     }
+    // Chief: the converted molding is removed from the room itself (the same undo step).
+    if (m) {
+      const tag = ensureRoomTag(d, room);
+      tag.moldingList = listNow.filter((_, i) => i !== m.index);
+      delete tag.moldings;
+    }
   });
-  // Chief: the converted molding is removed from the room itself.
-  if (m) {
-    const rest = listNow.filter((_, i) => i !== m.index);
-    editRoomTag(app, room.id, (t) => (t.moldingList = rest));
-  }
   app.select(created.map((id) => ({ type: 'molding-polyline', id })));
   app.ui.toast(`${created.length} molding polyline${created.length === 1 ? '' : 's'} made from the room.`, 'success');
 }

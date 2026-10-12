@@ -49,6 +49,8 @@ import {
 } from './settings';
 import { sweepRuns } from './sweep';
 import { COVERING_PRESETS, coveringBand, coveringOutline, roomCoverings, type WallCovering } from './wallcover';
+import './corner-trim';
+import './replace';
 
 export { roomMoldings, moldingTotals, roomCeiling, roomMoldingList } from './plan';
 export { effectiveMoldings, moldingDefaults } from './settings';
@@ -116,7 +118,10 @@ registerBuilder3D({
           const geo = sweepRuns(m.runs, outline, level.elevation + m.y);
           if (!geo) continue;
           const surface = `${room.id}:${TYPE_SURFACE[m.type]}`;
-          ctx.add(new THREE.Mesh(geo, ctx.mat(surface, material)), { layer: 'moldings', ref: { type: 'room', id: room.id }, levelId: level.id, surface });
+          const mesh = new THREE.Mesh(geo, ctx.mat(surface, material));
+          // Which profile of the room's list this is (Replace Moldings).
+          mesh.userData.moldingIndex = m.index;
+          ctx.add(mesh, { layer: 'moldings', ref: { type: 'room', id: room.id }, levelId: level.id, surface });
         }
       }
       buildMoldingPolylines(ctx, level.id, level.elevation, material);
