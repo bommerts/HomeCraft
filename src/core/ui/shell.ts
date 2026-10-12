@@ -194,6 +194,12 @@ export class Shell implements Ui {
     }
     const planActive = app.layout === 'plan' || app.layout === 'split';
     const planShowing = planActive || app.layout === '3d';
+    // Chief: Esc in a Materials List (or schedule) window has nothing to cancel; views close
+    // with File > Close View (Ctrl+W), never by Esc. Inline edits handle their own Esc.
+    if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && app.views.active.kind === 'materials-list') {
+      e.preventDefault();
+      return;
+    }
     const view = planShowing ? undefined : workspaceViews.get(app.layout);
     if (view?.keyDown) {
       let handled = false;
