@@ -10,14 +10,15 @@
 // put, the center moves, Chief's "Ends" option) and the Facet Angle.
 //
 // Drawing (Chief's Start/End/On Arc mode): press at the start, drag to the
-// end, then move to bend the wall and click. A plain click selects a wall.
+// end, then move to bend the wall and click. A plain click selects a wall;
+// while one is selected, the first press in empty space only deselects.
 
 import type { App } from '../../core/app';
 import { add, dist, norm, perp, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, newId, type PlanData, type Wall } from '../../core/model';
 import { registerFeature, registerMigration, registerNormalizer, type Tool, type ToolPointer } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import { newWallFields, selectWallClick, toolSizes } from './chain';
+import { deselectOnly, newWallFields, selectWallClick, toolSizes } from './chain';
 import { DRAG_PX, drawSnap, lengthDimension, minWallLength, PREVIEW, toolWallType, type NewWallSettings } from './common';
 import type { WallCurve } from './data';
 
@@ -374,6 +375,7 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
         return;
       }
       if (e.button !== 0) return;
+      if (!st.start && deselectOnly(app, e)) return;
       const p = snapOf(e);
       if (!st.start) {
         st.start = p;

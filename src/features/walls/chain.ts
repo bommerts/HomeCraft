@@ -6,7 +6,8 @@
 //    tool stays active for the next one;
 //  - a plain click draws nothing: it selects the wall under the pointer
 //    (Shift adds, Ctrl toggles) or clears the selection, and a double-click
-//    on a wall opens its Specification dialog [M Selecting Objects];
+//    on a wall opens its Specification dialog [M Selecting Objects]; while
+//    something is selected, the first press in empty space only deselects;
 //  - right-drag, Alt+drag or Alt+click starts continuous drawing: each click
 //    (or drag, even one from the last corner) then adds a wall from the last
 //    corner, until Esc, a double-click or a click on the last corner, two
@@ -215,6 +216,19 @@ export function selectWallClick(app: App, e: ToolPointer): void {
   else app.select(hit);
 }
 
+/**
+ * Chief: while something is selected (by a right-click, or a click on a
+ * wall), the first left press with a drawing tool in empty space only clears
+ * the selection; the tool is not used until the next press [M Selecting
+ * Objects > Right-Clicking]. True when the press at e did that. A press on a
+ * wall still draws (a T).
+ */
+export function deselectOnly(app: App, e: ToolPointer): boolean {
+  if (e.button !== 0 || !app.selection.length || wallAt(app, e.p) !== null) return false;
+  app.select(null);
+  return true;
+}
+
 /** Preferences > Behaviors > Continuous Drawing Behavior > Stop When Connected (default on). */
 const stopWhenConnected = (app: App): boolean => app.prefs.get('stopWhenConnected') !== false;
 
@@ -387,6 +401,10 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
         finish(app);
         st.swallowUp = true;
         st.swallowDbl = true;
+        return;
+      }
+      if (!st.continuous && deselectOnly(app, e)) {
+        st.swallowUp = true;
         return;
       }
       if (!st.continuous) {

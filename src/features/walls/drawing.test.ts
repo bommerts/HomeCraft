@@ -266,6 +266,22 @@ describe('selecting with a wall tool (Chief: Selecting Similar Objects)', () => 
     t.drag(P(300, 200), P(400, 200));
     expect(t.walls()).toEqual(['(0,0)-(240,0)', '(300,200)-(400,200)']);
   });
+
+  it('after a right-click selection, the first drag on empty space only deselects too; the next drag draws', async () => {
+    const t = await wallEditor();
+    t.drag(P(0, 0), P(240, 0));
+    const [id] = ids(t);
+    t.editor.onContextClick = (_e, _client, hit, busy) => {
+      if (!busy && hit) t.app.select(hit);
+    };
+    t.click(P(120, 0), { button: 2 });
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.sel()).toEqual([]);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(300,200)-(400,200)']);
+  });
 });
 
 describe('curved wall tools (Chief: Start/End/On Arc)', () => {
@@ -283,6 +299,21 @@ describe('curved wall tools (Chief: Start/End/On Arc)', () => {
     const facets = t.app.store.wallsOn(t.app.levelId).filter((w) => w.curve);
     expect(facets.length).toBeGreaterThan(1);
     expect(Math.min(...facets.flatMap((w) => [w.a.y, w.b.y]))).toBeGreaterThanOrEqual(200);
+  });
+
+  it('a drag on empty space while a wall is selected only deselects', async () => {
+    const t = await wallEditor();
+    t.drag(P(0, 0), P(240, 0));
+    t.setTool('curved-wall');
+    t.click(P(120, 0));
+    expect(t.sel()).toHaveLength(1);
+    t.drag(P(0, 200), P(240, 200));
+    t.click(P(120, 260));
+    expect(t.sel()).toEqual([]);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    t.drag(P(0, 200), P(240, 200));
+    t.click(P(120, 260));
+    expect(t.app.store.wallsOn(t.app.levelId).filter((w) => w.curve).length).toBeGreaterThan(1);
   });
 });
 
