@@ -291,8 +291,8 @@ registerProps({
     if (o.kind !== 'door') fields.push({ kind: 'length', label: 'Sill height', value: o.sill, min: 0, set: (v) => edit((x) => (x.sill = v)) });
     if (o.kind === 'door') {
       fields.push(
-        { kind: 'button', label: 'Flip hinge side (F)', run: () => flipDoor(app, false) },
-        { kind: 'button', label: 'Flip swing (Shift+F)', run: () => flipDoor(app, true) },
+        { kind: 'button', label: 'Change Opening/Hinge Side', run: () => flipDoor(app, false) },
+        { kind: 'button', label: 'Change Swing Side', run: () => flipDoor(app, true) },
       );
     }
     fields.push({ kind: 'button', label: `Delete ${(style?.label ?? 'opening').toLowerCase()}`, danger: true, run: () => app.editor.deleteSelection() });

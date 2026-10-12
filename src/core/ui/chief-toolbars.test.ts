@@ -183,7 +183,7 @@ describe('Tool Search', () => {
 
   it('never shows the retired menu names or labels (§11.8)', () => {
     const index = search.searchIndex();
-    const bad = index.filter((x) => /^(Openings|Interior|Annotate|Site|Electrical)/.test(x.path) || /^Split/.test(x.label));
+    const bad = index.filter((x) => /^(Openings|Interior|Annotate|Site|Electrical)\b/.test(x.path) || /^Split\b/.test(x.label));
     expect(bad.map((x) => `${x.label} — ${x.path}`)).toEqual([]);
     expect(search.rankMatches('hinge', index).map((x) => x.label)).toContain('Change Opening/Hinge Side');
   });

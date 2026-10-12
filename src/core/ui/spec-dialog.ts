@@ -16,7 +16,8 @@
 
 import { getApp, type App } from '../app';
 import type { EntityRef } from '../drawing';
-import { entityTypes, registerCommand, registerFeature } from '../registry';
+import { entityTypes, layers, registerCommand, registerFeature, type Field } from '../registry';
+import { layersOf } from '../edit-tools-builtin';
 import { isDialogOpen } from './dialog';
 import { PaneledDialog, type PanelDef } from './paneled';
 import { collectSections, mergeSections } from './spec-merge';
@@ -58,6 +59,17 @@ let current: SpecDialog | null = null;
 function defaultTechnique(app: App): PreviewTechnique {
   const v = app.prefs.get('dialogPreview');
   return v === 'vector' ? 'vector' : previewTechnique;
+}
+
+/**
+ * Fields as a Specification dialog shows them: no Delete buttons (Chief puts
+ * Delete on the Edit Toolbar and the contextual menu, never in a dialog
+ * whose Cancel promises a rollback), and no stale "(F)"-style key hints.
+ */
+function specFields(fields: Field[]): Field[] {
+  return fields
+    .filter((f) => !(f.kind === 'button' && (/^delete\b/i.test(f.label) || (f.danger && /delete|remove/i.test(f.label)))))
+    .map((f) => (f.kind === 'button' && /\s\((?:Shift\+)?[A-Z]\)$/.test(f.label) ? { ...f, label: f.label.replace(/\s\((?:Shift\+)?[A-Z]\)$/, '') } : f));
 }
 
 class SpecDialog {
@@ -110,14 +122,29 @@ class SpecDialog {
   private panels(type: string): PanelDef[] {
     const lists = this.refs.map((r) => collectSections(this.app, r));
     const sections = mergeSections(lists);
+    // Chief: every specification dialog has a LAYER panel.
+    if (!sections.some((s) => /^layer$/i.test(s.title))) sections.push({ title: 'Layer', panel: 'Layer', order: 900, fields: this.layerFields() } as (typeof sections)[number]);
     const panels = groupPanels(type === '*' ? '' : type, sections);
     if (!panels.length) return [{ name: 'General', note: this.refs.length > 1 ? 'The selected objects have no settings in common.' : 'This object has no editable settings.' }];
-    return panels.map((p) => ({
-      name: p.name,
-      groups: [...p.sections]
-        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-        .map((s) => ({ title: s.title, fields: s.fields })),
-    }));
+    return panels
+      .map((p) => ({
+        name: p.name,
+        groups: [...p.sections]
+          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+          .map((s) => ({ title: s.title, fields: specFields(s.fields) }))
+          .filter((g) => g.fields.length),
+      }))
+      .filter((p) => p.groups.length);
+  }
+
+  /** The Layer panel: the layers the selection is drawn on, and the way to the layer settings. */
+  private layerFields(): Field[] {
+    const names = new Set<string>();
+    for (const r of this.refs) for (const id of layersOf(this.app, r)) names.add(layers.get(id)?.name ?? id);
+    return [
+      { kind: 'info', label: 'Layer', value: names.size ? [...names].join(', ') : 'None' },
+      { kind: 'button', label: 'Active Layer Display Options…', run: () => this.app.ui.sideWindows.show('layers') },
+    ];
   }
 
   private refreshTimer = 0;

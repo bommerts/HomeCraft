@@ -172,11 +172,11 @@ export function mainSection(app: App, o: Opening): PropSection {
   const flipHinge = (): void => edit((x) => (x.hingeAtB = !x.hingeAtB || undefined));
   const flipSwing = (): void => edit((x) => (x.swingRight = !x.swingRight || undefined));
   if (traits.swings(fam) || fam === 'pocket' || fam === 'barn' || fam === 'sliding') {
-    const hingeLabel = fam === 'pocket' ? 'Flip pocket side' : fam === 'barn' ? 'Flip opening direction' : fam === 'sliding' ? 'Flip panels' : 'Flip hinge side (F)';
+    const hingeLabel = fam === 'pocket' ? 'Flip pocket side' : fam === 'barn' ? 'Flip opening direction' : fam === 'sliding' ? 'Flip panels' : 'Change Opening/Hinge Side';
     const rr = resolve(o, spec);
     const symmetric = fam === 'double' || ((fam === 'hinged' || fam === 'pocket') && rr.pair) || (fam === 'bifold' && rr.bifoldPanels === 4) || (fam === 'sliding' && (spec.panels ?? 2) === 3);
     if (!symmetric) fields.push({ kind: 'button', label: hingeLabel, run: flipHinge });
-    if (traits.swings(fam) || fam === 'barn') fields.push({ kind: 'button', label: fam === 'barn' ? 'Mount on other face' : 'Flip swing (Shift+F)', run: flipSwing });
+    if (traits.swings(fam) || fam === 'barn') fields.push({ kind: 'button', label: fam === 'barn' ? 'Mount on other face' : 'Change Swing Side', run: flipSwing });
   } else if (fam === 'casement' && (spec.panels ?? 1) === 1) fields.push({ kind: 'button', label: 'Flip hinge side', run: flipHinge });
   fields.push({
     kind: 'button',
