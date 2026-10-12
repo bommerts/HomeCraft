@@ -4,11 +4,13 @@ import type { Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, newId, PlanStore, type PlanData } from '../../core/model';
 import { registerCatalogItem, registerRoomType, registerWallKind } from '../../core/registry';
 import { ROOM_TYPE_DEFS } from '../room-types/defs';
-import { orderQuantity, roomMoldings } from './plan';
+import { itemOutline, itemReference, orderQuantity, roomMoldings } from './plan';
+import { polylineLength, polylineNormals, polylineRuns, rectanglePath } from './polyline-geom';
 import { PROFILES, sizedExtent, sizedOutline } from './profiles';
 import { freeIntervals, moldingRuns, runsLength, CASING } from './runs';
-import { effectiveMoldings, MOLDING_DEFAULTS } from './settings';
+import { builtinTypeInfo, effectiveMoldings, legacyToList, MOLDING_DEFAULTS, type MoldingItem } from './settings';
 import { mitreVectors, sweepRuns } from './sweep';
+import { coveringBand } from './wallcover';
 
 for (const t of ROOM_TYPE_DEFS) registerRoomType({ id: t.id, label: t.label, kind: t.kind });
 registerWallKind({ id: 'divider', label: 'Room Divider', hostsOpenings: false, snapsObjects: false, exterior: false });
@@ -181,9 +183,9 @@ describe('room moldings in a plan', () => {
     const store = load(d);
     const room = store.rooms('L1')[0];
     const ms = roomMoldings(store, room);
-    const base = ms.find((m) => m.slot === 'base')!;
-    const chair = ms.find((m) => m.slot === 'chairRail')!;
-    const crown = ms.find((m) => m.slot === 'crown')!;
+    const base = ms.find((m) => m.type === 'base')!;
+    const chair = ms.find((m) => m.type === 'chair')!;
+    const crown = ms.find((m) => m.type === 'crown')!;
     const perimeter = 2 * (234 + 162);
     // Base: broken only at the door (32" + two casings).
     expect(base.runs).toHaveLength(1);
@@ -203,7 +205,7 @@ describe('room moldings in a plan', () => {
     d.objects.push({ id: 'cab', levelId: 'L1', catalogId: 'test-base-cabinet', x: 100, y: 3 + 12, rotation: Math.PI, width: 36, depth: 24, height: 34.5, elevation: 0 });
     d.roomTags.push({ id: 'k', levelId: 'L1', at: { x: 120, y: 84 }, type: 'kitchen' });
     let store = load(d);
-    let base = roomMoldings(store, store.rooms('L1')[0]).find((m) => m.slot === 'base')!;
+    let base = roomMoldings(store, store.rooms('L1')[0]).find((m) => m.type === 'base')!;
     expect(base.length).toBeCloseTo(2 * (234 + 162) - 36, 6);
     // Make the room a deck: no moldings at all.
     d.roomTags[0].type = 'deck';
@@ -215,7 +217,7 @@ describe('room moldings in a plan', () => {
     store = load(d2);
     const halves = store.rooms('L1');
     expect(halves).toHaveLength(2);
-    base = roomMoldings(store, halves[0]).find((m) => m.slot === 'base')!;
+    base = roomMoldings(store, halves[0]).find((m) => m.type === 'base')!;
     expect(base.runs).toHaveLength(1);
     expect(base.runs[0].closed).toBe(false);
   });
@@ -228,7 +230,7 @@ describe('room moldings in a plan', () => {
     const store = load(d);
     const rooms = store.rooms('L1');
     expect(rooms).toHaveLength(1);
-    const base = roomMoldings(store, rooms[0]).find((m) => m.slot === 'base')!;
+    const base = roomMoldings(store, rooms[0]).find((m) => m.type === 'base')!;
     // The room's own loop, plus the stub: two faces of 93" (from the wall face at x = 3 to x = 96) and its 4" end, less the door on both faces.
     const stubLength = 2 * 93 + 4 - 2 * (32 + 2 * CASING);
     expect(base.length).toBeCloseTo(2 * (234 + 162) + stubLength, 6);
@@ -238,25 +240,97 @@ describe('room moldings in a plan', () => {
     expect(open.some((r) => Math.abs(r.pts[0].x - 3) < 1e-6)).toBe(true);
   });
 
-  it('resolves moldings from the room type and the room', () => {
-    const tag = { id: 't', levelId: 'L1', at: { x: 0, y: 0 }, type: 'living' };
-    const living = effectiveMoldings(tag, 'interior', MOLDING_DEFAULTS);
-    expect(living.base?.profile).toBe('base-colonial');
-    expect(living.crown?.profile).toBe('crown-classic');
-    expect(living.chairRail).toBeNull();
-    const closet = effectiveMoldings({ ...tag, type: 'closet' }, 'interior', MOLDING_DEFAULTS);
-    expect(closet.crown).toBeNull();
-    expect(closet.base).not.toBeNull();
-    const own = effectiveMoldings({ ...tag, type: 'closet', moldings: { base: null, crown: { profile: 'crown-cove', height: 3.5 } } }, 'interior', MOLDING_DEFAULTS);
-    expect(own.base).toBeNull();
-    expect(own.crown?.profile).toBe('crown-cove');
-    const below = effectiveMoldings({ ...tag, type: 'open-below', moldings: { base: { profile: 'base-flat', height: 3.5 } } }, 'open-below', MOLDING_DEFAULTS);
-    expect(below.base).toBeNull();
-    expect(below.crown).not.toBeNull();
-    expect(effectiveMoldings({ ...tag, type: 'deck', moldings: { base: { profile: 'base-flat', height: 3.5 } } }, 'exterior', MOLDING_DEFAULTS).base).toBeNull();
+  it('resolves moldings from the floor defaults, the room type and the room', () => {
+    const types = (list: MoldingItem[]): string[] => list.map((m) => `${m.type}:${m.profile}`);
+    const living = effectiveMoldings(undefined, builtinTypeInfo('living', 'interior'), MOLDING_DEFAULTS);
+    expect(types(living)).toEqual(['base:base-colonial', 'crown:crown-classic']);
+    const dining = effectiveMoldings(undefined, builtinTypeInfo('dining', 'interior'), MOLDING_DEFAULTS);
+    expect(dining.find((m) => m.type === 'chair')?.vOffset).toBe(34);
+    const closet = effectiveMoldings(undefined, builtinTypeInfo('closet', 'interior'), MOLDING_DEFAULTS);
+    expect(types(closet)).toEqual(['base:base-colonial']);
+    // The room's own list (Use Floor Default unchecked): base plus shoe, a built-up crown.
+    const own: MoldingItem[] = [
+      { profile: 'base-square', type: 'base', height: 5.5 },
+      { profile: 'base-shoe', type: 'base', height: 0.75, hOffset: 0.75 },
+      { profile: 'crown-cove', type: 'crown', height: 3.5, vOffset: 0 },
+      { profile: 'board-1x4', type: 'crown', height: 3.5, vOffset: 3.5 },
+    ];
+    const mine = effectiveMoldings({ moldingList: own }, builtinTypeInfo('closet', 'interior'), MOLDING_DEFAULTS);
+    expect(types(mine)).toEqual(['base:base-square', 'base:base-shoe', 'crown:crown-cove', 'crown:board-1x4']);
+    // Open below: crown only by default; exterior rooms: none.
+    expect(types(effectiveMoldings(undefined, builtinTypeInfo('open-below', 'open-below'), MOLDING_DEFAULTS))).toEqual(['crown:crown-classic']);
+    expect(effectiveMoldings(undefined, builtinTypeInfo('deck', 'exterior'), MOLDING_DEFAULTS)).toEqual([]);
+    // A room type with its own list.
+    const typed = effectiveMoldings(undefined, { trim: 'utility', chairRail: false, moldings: [{ profile: 'base-ranch', type: 'base', height: 3.25 }] }, MOLDING_DEFAULTS);
+    expect(types(typed)).toEqual(['base:base-ranch']);
+  });
+
+  it('migrates per-slot settings of earlier versions to a list', () => {
+    const byType = effectiveMoldings(undefined, builtinTypeInfo('dining', 'interior'), MOLDING_DEFAULTS);
+    const list = legacyToList({ base: null, chairRail: { profile: 'chair-rail', height: 36 } }, byType, MOLDING_DEFAULTS);
+    expect(list.map((m) => m.type)).toEqual(['chair', 'crown']);
+    expect(list[0].vOffset).toBe(36);
+    expect(list[0].height).toBe(2.5);
+  });
+
+  it('stacks moldings: a shoe in front of the base, crown offsets down from the ceiling', () => {
+    const shoe = itemOutline({ profile: 'base-shoe', type: 'base', height: 0.75, hOffset: 0.75 });
+    expect(Math.min(...shoe.map((q) => q.x))).toBeCloseTo(0.75, 6);
+    expect(Math.min(...shoe.map((q) => q.y))).toBeCloseTo(0, 6);
+    // A board used as crown hangs from its reference.
+    const board = itemOutline({ profile: 'board-1x4', type: 'crown', height: 3.5 });
+    expect(Math.max(...board.map((q) => q.y))).toBeCloseTo(0, 6);
+    expect(Math.min(...board.map((q) => q.y))).toBeCloseTo(-3.5, 6);
+    expect(itemReference({ profile: 'board-1x4', type: 'crown', height: 3.5, vOffset: 3.5 }, 0, 96)).toBe(92.5);
+    expect(itemReference({ profile: 'chair-rail', type: 'chair', height: 2.5, vOffset: 34 }, -6, 96)).toBe(28);
+  });
+
+  it('follows a sunken floor', () => {
+    const d = plan();
+    d.roomTags.push({ id: 'k', levelId: 'L1', at: { x: 120, y: 84 }, type: 'living', floorOffset: -12 });
+    const store = load(d);
+    const ms = roomMoldings(store, store.rooms('L1')[0]);
+    expect(ms.find((m) => m.type === 'base')!.y).toBe(-12);
+    expect(ms.find((m) => m.type === 'crown')!.y).toBe(96);
   });
 
   it('orders with 10% waste in 16-foot sticks', () => {
     expect(orderQuantity(100 * 12)).toEqual({ lf: 110, sticks: 7 });
+  });
+});
+
+describe('molding polylines', () => {
+  it('a rectangle drawn either way keeps its profiles inside', () => {
+    const pts = rectanglePath({ x: 100, y: 50 }, { x: 0, y: 0 });
+    const n = polylineNormals({ pts, closed: true });
+    // Bottom edge (y = 0 on screen top) of the rectangle: profile toward +y (inside).
+    expect(n[0].y).toBeCloseTo(1, 9);
+    const reversed = polylineNormals({ pts: pts.slice().reverse(), closed: true });
+    expect(reversed.every((v, i) => Math.abs(v.x) + Math.abs(v.y) > 0.99 && i >= 0)).toBe(true);
+    // Every normal of the reversed path still points inside.
+    const rev = pts.slice().reverse();
+    rev.forEach((a, i) => {
+      const b = rev[(i + 1) % rev.length];
+      const mid = { x: (a.x + b.x) / 2 + reversed[i].x, y: (a.y + b.y) / 2 + reversed[i].y };
+      expect(mid.x > 0 && mid.x < 100 && mid.y > 0 && mid.y < 50).toBe(true);
+    });
+    expect(polylineLength({ pts, closed: true })).toBeCloseTo(300, 9);
+  });
+
+  it('skipped edges split a closed polyline into one open run', () => {
+    const pts = rectanglePath({ x: 0, y: 0 }, { x: 100, y: 50 });
+    const runs = polylineRuns({ pts, closed: true, skip: [2] });
+    expect(runs).toHaveLength(1);
+    expect(runs[0].closed).toBe(false);
+    expect(runsLength(runs)).toBeCloseTo(200, 9);
+    expect(polylineRuns({ pts, closed: true, flip: true })[0].normals[0].y).toBeCloseTo(-1, 9);
+  });
+});
+
+describe('wall coverings', () => {
+  it('bands run from the floor or to the ceiling', () => {
+    expect(coveringBand({ material: 'x', bottom: 0, height: 36 }, 96)).toEqual({ y0: 0, y1: 36 });
+    expect(coveringBand({ material: 'x', bottom: 6, toCeiling: 12 }, 96)).toEqual({ y0: 6, y1: 84 });
+    expect(coveringBand({ material: 'x', bottom: 100, height: 4 }, 96)).toBeNull();
   });
 });

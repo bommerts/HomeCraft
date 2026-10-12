@@ -1,0 +1,241 @@
+/* Moldings panel (profiles table, selected profile options) and the Moldings library. */
+
+.mold-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mold-default {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.mold-top {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.mold-table-wrap {
+  flex: 1;
+  min-width: 0;
+  max-height: 168px;
+  overflow: auto;
+  border: 1px solid var(--chrome-border);
+  background: var(--field-bg);
+}
+
+.mold-table-wrap.disabled {
+  opacity: 0.62;
+}
+
+.mold-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.mold-table th {
+  position: sticky;
+  top: 0;
+  background: var(--table-head);
+  color: var(--text-muted);
+  font-weight: 600;
+  text-align: left;
+  padding: 3px 5px;
+  border-bottom: 1px solid var(--chrome-border);
+  white-space: nowrap;
+}
+
+.mold-table td {
+  padding: 3px 5px;
+  border-bottom: 1px solid var(--chrome-border-soft);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.mold-table .num {
+  text-align: right;
+}
+
+.mold-table td.mold-name {
+  max-width: 118px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mold-table tr.active td {
+  background: var(--pressed);
+}
+
+.mold-table tr:not(.active):not(.mold-empty):hover td {
+  background: var(--hover);
+}
+
+.mold-table tr.mold-empty td {
+  color: var(--text-muted);
+  white-space: normal;
+  padding: 10px 8px;
+}
+
+.mold-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mold-buttons .cdlg-btn {
+  min-width: 80px;
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+.mold-selected-inner {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.mold-preview {
+  flex-shrink: 0;
+  border: 1px solid var(--chrome-border);
+  background: var(--field-bg);
+  line-height: 0;
+}
+
+.mold-fields {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mold-note {
+  margin: 0;
+}
+
+/* Profile cross-sections */
+.mold-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.mold-lib-tile .mold-svg {
+  width: 76px;
+  height: 76px;
+  border-radius: 2px;
+  background: var(--chrome);
+}
+
+.mold-preview .mold-svg {
+  width: 124px;
+  height: 124px;
+}
+
+.mold-svg-wall {
+  fill: var(--chrome-border-soft);
+  stroke: var(--chrome-border);
+  stroke-width: 1;
+}
+
+.mold-svg-profile {
+  fill: color-mix(in srgb, var(--text-muted) 22%, transparent);
+  stroke: var(--text-muted);
+  stroke-width: 1;
+  stroke-linejoin: round;
+}
+
+.mold-svg-profile.active {
+  fill: color-mix(in srgb, #c19a6b 55%, transparent);
+  stroke: var(--text);
+  stroke-width: 1.6;
+}
+
+/* Moldings library (Select Library Object) */
+.mold-lib-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.mold-lib-cols {
+  display: flex;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+}
+
+.mold-lib-tree {
+  flex: 0 0 170px;
+  width: 170px;
+  overflow: auto;
+  border: 1px solid var(--chrome-border);
+  background: var(--field-bg);
+}
+
+.mold-lib-root {
+  font-weight: 600;
+}
+
+.mold-lib-grid {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 6px;
+  align-content: start;
+  padding: 6px;
+  border: 1px solid var(--chrome-border);
+  background: var(--field-bg);
+}
+
+.mold-lib-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 4px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mold-lib-tile:hover {
+  background: var(--hover);
+}
+
+.mold-lib-tile.active {
+  background: var(--pressed);
+  border-color: var(--pressed-border);
+}
+
+.mold-lib-tile:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mold-lib-label {
+  text-align: center;
+  line-height: 1.25;
+}
+
+.mold-lib-info {
+  font-size: 12px;
+  color: var(--text-muted);
+}

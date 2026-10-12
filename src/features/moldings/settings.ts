@@ -1,24 +1,49 @@
-// Room molding data: per-room overrides on the room tag, the plan's molding
-// defaults, and how they resolve for a room from its type (Chief
-// Architect's floor defaults -> room type -> room). Pure, unit-tested.
+// Room molding data (Chief Architect's MOLDINGS panel [M p.970–973]): a
+// list of molding profiles per room, each with its Type (Base Molding,
+// Chair Rail, Crown Molding), size and offsets, resolved room → room type →
+// floor defaults ("Use Floor Default"). Pure, unit-tested.
 
 import type { PlanSettings, RoomTag } from '../../core/model';
 import type { RoomKind } from '../../core/registry';
-import { trimClassOf, typeDef } from '../room-types/defs';
+import { trimClassOf, typeDef, type TrimClass } from '../room-types/defs';
 import { DEFAULT_PROFILE, profileById, type MoldingKind } from './profiles';
 
-/** One molding: a profile id and its height (base/crown: the molding's size; chair rail: bottom above the floor). */
-export interface MoldingSpec {
+/** Chief's room molding Types. */
+export type MoldingType = 'base' | 'chair' | 'crown';
+
+export const MOLDING_TYPES: { value: MoldingType; label: string }[] = [
+  { value: 'base', label: 'Base Molding' },
+  { value: 'chair', label: 'Chair Rail' },
+  { value: 'crown', label: 'Crown Molding' },
+];
+
+/** One profile in a molding list (rooms, room types, molding polylines). */
+export interface MoldingItem {
+  /** Profile id (Moldings library). */
+  profile: string;
+  type: MoldingType;
+  /** Height of the profile in inches. */
+  height: number;
+  /** Projection from the wall; absent = the profile's own at this height. */
+  width?: number;
+  /**
+   * Vertical Offset: base molding and chair rail — the bottom's height above
+   * the floor; crown — the top's distance below the ceiling.
+   */
+  vOffset?: number;
+  /** Horizontal Offset: gap between the wall and the back of the profile. */
+  hOffset?: number;
+}
+
+/** The per-slot room settings of earlier versions (migrated to a list on load). */
+export interface LegacyMoldingSpec {
   profile: string;
   height: number;
 }
-
-/** A room's moldings. Absent = the room type's default; null = none. */
-export interface RoomMoldings {
-  base?: MoldingSpec | null;
-  crown?: MoldingSpec | null;
-  /** height = bottom of the rail above the floor (default 34"). */
-  chairRail?: MoldingSpec | null;
+export interface LegacyRoomMoldings {
+  base?: LegacyMoldingSpec | null;
+  crown?: LegacyMoldingSpec | null;
+  chairRail?: LegacyMoldingSpec | null;
 }
 
 export interface MoldingDefaults {
@@ -39,11 +64,13 @@ export interface MoldingDefaults {
 
 declare module '../../core/model' {
   interface RoomTag {
-    /** Room moldings; absent fields follow the room type and plan defaults, null removes one. */
-    moldings?: RoomMoldings;
+    /** Earlier versions' per-slot moldings (migrated to moldingList on load). */
+    moldings?: LegacyRoomMoldings;
+    /** The room's own moldings ("Use Floor Default" unchecked); absent = its type's or the floor's. */
+    moldingList?: MoldingItem[];
   }
   interface PlanSettings {
-    /** Room molding defaults (Default Settings > Moldings). */
+    /** Room molding defaults (Default Settings > Floors and Rooms > Moldings). */
     moldings?: MoldingDefaults;
   }
 }
@@ -64,60 +91,140 @@ export function moldingDefaults(settings: Pick<PlanSettings, 'moldings'>): Moldi
   return { ...MOLDING_DEFAULTS, ...(settings.moldings ?? {}) };
 }
 
-export type MoldingSlot = 'base' | 'crown' | 'chairRail';
+/** Surface key slot of each type's material (`<roomId>:<slot>`). */
+export const TYPE_SURFACE: Record<MoldingType, string> = { base: 'base-molding', crown: 'crown-molding', chair: 'chair-rail' };
+export const TYPE_LABEL: Record<MoldingType, string> = { base: 'Base Molding', crown: 'Crown Molding', chair: 'Chair Rail' };
+/** The profile family a type starts with. */
+export const TYPE_KIND: Record<MoldingType, MoldingKind> = { base: 'base', crown: 'crown', chair: 'chair' };
 
-export const SLOT_KIND: Record<MoldingSlot, MoldingKind> = { base: 'base', crown: 'crown', chairRail: 'chair' };
-export const SLOT_SURFACE: Record<MoldingSlot, string> = { base: 'base-molding', crown: 'crown-molding', chairRail: 'chair-rail' };
-export const SLOT_LABEL: Record<MoldingSlot, string> = { base: 'Baseboard', crown: 'Crown', chairRail: 'Chair rail' };
-
-/** A spec whose profile exists and matches the slot's kind, with a sane height. */
-function valid(spec: MoldingSpec | null | undefined, slot: MoldingSlot): MoldingSpec | null {
-  if (!spec) return null;
-  const p = profileById(spec.profile);
-  const profile = p && p.kind === SLOT_KIND[slot] ? p : profileById(DEFAULT_PROFILE[SLOT_KIND[slot]])!;
-  const h = Number(spec.height);
-  const fallback = slot === 'chairRail' ? 34 : profile.size;
-  return { profile: profile.id, height: Number.isFinite(h) && h > 0 ? h : fallback };
+export function isMoldingType(v: unknown): v is MoldingType {
+  return v === 'base' || v === 'chair' || v === 'crown';
 }
 
-/** The default moldings of a room type under the plan defaults. */
-export function typeMoldings(typeId: string | undefined, kind: RoomKind, defaults: MoldingDefaults): Required<RoomMoldings> {
-  const cls = trimClassOf(typeId, kind);
-  const base: MoldingSpec | null = defaults.baseProfile !== 'none' ? { profile: defaults.baseProfile, height: defaults.baseHeight } : null;
-  const crownSpec: MoldingSpec | null = defaults.crownProfile !== 'none' ? { profile: defaults.crownProfile, height: defaults.crownHeight } : null;
-  const chairSpec: MoldingSpec | null = defaults.chairRailProfile !== 'none' ? { profile: defaults.chairRailProfile, height: defaults.chairRailHeight } : null;
-  const isDining = !!typeDef(typeId)?.chairRail;
-  switch (cls) {
+/** Default vertical offset of a type (chair rail: the plan's chair rail height). */
+export function defaultVOffset(type: MoldingType, defaults: Pick<MoldingDefaults, 'chairRailHeight'> = MOLDING_DEFAULTS): number {
+  return type === 'chair' ? defaults.chairRailHeight : 0;
+}
+
+/** An item with a profile that exists and sane sizes (null when it can't be used). */
+export function validItem(item: Partial<MoldingItem> | null | undefined, defaults: Pick<MoldingDefaults, 'chairRailHeight'> = MOLDING_DEFAULTS): MoldingItem | null {
+  if (!item || typeof item !== 'object') return null;
+  const type: MoldingType = isMoldingType(item.type) ? item.type : 'base';
+  const profile = profileById(item.profile) ?? profileById(DEFAULT_PROFILE[TYPE_KIND[type]])!;
+  const h = Number(item.height);
+  const out: MoldingItem = { profile: profile.id, type, height: Number.isFinite(h) && h > 0 ? h : profile.size };
+  const w = Number(item.width);
+  if (item.width !== undefined && Number.isFinite(w) && w > 0) out.width = w;
+  const v = Number(item.vOffset);
+  out.vOffset = item.vOffset !== undefined && Number.isFinite(v) ? v : defaultVOffset(type, defaults);
+  const ho = Number(item.hOffset);
+  if (item.hOffset !== undefined && Number.isFinite(ho) && ho !== 0) out.hOffset = ho;
+  return out;
+}
+
+export function validList(list: unknown, defaults: Pick<MoldingDefaults, 'chairRailHeight'> = MOLDING_DEFAULTS): MoldingItem[] {
+  if (!Array.isArray(list)) return [];
+  return list.map((x) => validItem(x as Partial<MoldingItem>, defaults)).filter((x): x is MoldingItem => !!x);
+}
+
+/** A new item of a type with the plan's default profile and size for it. */
+export function newItem(type: MoldingType, defaults: MoldingDefaults, profileId?: string): MoldingItem {
+  const fallback = type === 'base' ? defaults.baseProfile : type === 'crown' ? defaults.crownProfile : defaults.chairRailProfile;
+  const p = profileById(profileId) ?? profileById(fallback) ?? profileById(DEFAULT_PROFILE[TYPE_KIND[type]])!;
+  const size = !profileId && type === 'base' && p.id === defaults.baseProfile ? defaults.baseHeight : !profileId && type === 'crown' && p.id === defaults.crownProfile ? defaults.crownHeight : p.size;
+  return { profile: p.id, type, height: size, vOffset: defaultVOffset(type, defaults) };
+}
+
+/** What a room type contributes to molding resolution. */
+export interface TypeMoldingInfo {
+  trim: TrimClass;
+  chairRail: boolean;
+  /** The type's own list (Room Type Defaults with Use Floor Default unchecked). */
+  moldings?: MoldingItem[];
+}
+
+/** The floor defaults' moldings for a trim class. */
+export function floorMoldings(trim: TrimClass, chairRail: boolean, defaults: MoldingDefaults): MoldingItem[] {
+  const out: MoldingItem[] = [];
+  const base = (): void => {
+    if (defaults.baseProfile !== 'none' && profileById(defaults.baseProfile)) out.push({ profile: defaults.baseProfile, type: 'base', height: defaults.baseHeight, vOffset: 0 });
+  };
+  const chair = (): void => {
+    if (defaults.chairRailProfile !== 'none' && profileById(defaults.chairRailProfile)) {
+      out.push({ profile: defaults.chairRailProfile, type: 'chair', height: profileById(defaults.chairRailProfile)!.size, vOffset: defaults.chairRailHeight });
+    }
+  };
+  const crown = (): void => {
+    if (defaults.crownProfile !== 'none' && profileById(defaults.crownProfile)) out.push({ profile: defaults.crownProfile, type: 'crown', height: defaults.crownHeight, vOffset: 0 });
+  };
+  switch (trim) {
     case 'formal':
-      return {
-        base: valid(base, 'base'),
-        crown: defaults.crownIn !== 'none' ? valid(crownSpec, 'crown') : null,
-        chairRail: defaults.chairRailIn === 'formal' || (defaults.chairRailIn === 'dining' && isDining) ? valid(chairSpec, 'chairRail') : null,
-      };
+      base();
+      if (defaults.chairRailIn === 'formal' || (defaults.chairRailIn === 'dining' && chairRail)) chair();
+      if (defaults.crownIn !== 'none') crown();
+      break;
     case 'standard':
-      return { base: valid(base, 'base'), crown: defaults.crownIn === 'all' ? valid(crownSpec, 'crown') : null, chairRail: null };
+      base();
+      if (defaults.crownIn === 'all') crown();
+      break;
     case 'utility':
-      return { base: valid(base, 'base'), crown: null, chairRail: null };
+      base();
+      break;
     case 'crown-only':
-      return { base: null, crown: defaults.crownIn !== 'none' ? valid(crownSpec, 'crown') : null, chairRail: null };
+      if (defaults.crownIn !== 'none') crown();
+      break;
     default:
-      return { base: null, crown: null, chairRail: null };
+      break;
   }
+  return out;
+}
+
+/** A built-in type's molding info by id and kind (for callers without the plan's room types). */
+export function builtinTypeInfo(typeId: string | undefined, kind: RoomKind): TypeMoldingInfo {
+  return { trim: trimClassOf(typeId, kind), chairRail: !!typeDef(typeId)?.chairRail };
+}
+
+/** A room type's default moldings: its own list, else the floor defaults for its trim class. */
+export function typeMoldings(info: TypeMoldingInfo, defaults: MoldingDefaults): MoldingItem[] {
+  if (info.moldings) return validList(info.moldings, defaults);
+  return floorMoldings(info.trim, info.chairRail, defaults);
+}
+
+/** A room's moldings: its own list, else its type's (which falls back to the floor defaults). */
+export function effectiveMoldings(tag: Pick<RoomTag, 'moldingList'> | undefined, info: TypeMoldingInfo, defaults: MoldingDefaults): MoldingItem[] {
+  if (tag?.moldingList) return validList(tag.moldingList, defaults);
+  return typeMoldings(info, defaults);
 }
 
 /**
- * A room's moldings: its own settings over its type's defaults. Exterior
- * rooms never get moldings; open-below rooms only crown.
+ * The list an earlier version's per-slot settings meant: each slot its own
+ * setting (null = none), or the type's default for that slot.
  */
-export function effectiveMoldings(tag: RoomTag | undefined, kind: RoomKind, defaults: MoldingDefaults): Required<RoomMoldings> {
-  if (kind === 'exterior') return { base: null, crown: null, chairRail: null };
-  const byType = typeMoldings(tag?.type, kind, defaults);
-  const own = tag?.moldings ?? {};
-  const pick = (slot: MoldingSlot): MoldingSpec | null => (own[slot] === undefined ? byType[slot] : valid(own[slot], slot));
-  const out = { base: pick('base'), crown: pick('crown'), chairRail: pick('chairRail') };
-  if (kind === 'open-below') {
-    out.base = null;
-    out.chairRail = null;
+export function legacyToList(old: LegacyRoomMoldings, byType: MoldingItem[], defaults: MoldingDefaults): MoldingItem[] {
+  const out: MoldingItem[] = [];
+  const slots: [keyof LegacyRoomMoldings, MoldingType][] = [
+    ['base', 'base'],
+    ['chairRail', 'chair'],
+    ['crown', 'crown'],
+  ];
+  for (const [slot, type] of slots) {
+    const own = old[slot];
+    if (own === undefined) {
+      out.push(...byType.filter((m) => m.type === type));
+      continue;
+    }
+    if (own === null) continue;
+    const p = profileById(own.profile);
+    if (!p) continue;
+    // Chair rails stored the rail's height above the floor; base and crown their size.
+    if (type === 'chair') out.push({ profile: p.id, type, height: p.size, vOffset: Number(own.height) || defaults.chairRailHeight });
+    else out.push({ profile: p.id, type, height: Number(own.height) > 0 ? Number(own.height) : p.size, vOffset: 0 });
   }
   return out;
+}
+
+/** Short description of a list: "Colonial 5 1/4", Crown 5 1/4"" or "None". */
+export function describeList(list: MoldingItem[]): string {
+  if (!list.length) return 'None';
+  return list.map((m) => profileById(m.profile)?.label ?? m.profile).join(', ');
 }
