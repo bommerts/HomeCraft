@@ -75,7 +75,27 @@ export const wallHooks = {
   topProfile: [] as ((ctx: Build3DContext, wall: Wall) => WallProfilePoint[] | null)[],
   /** Default material id for a face (before any painted override), e.g. siding outside, drywall inside. */
   faceMaterial: [] as ((wall: Wall, side: 'left' | 'right' | 'end') => string | undefined)[],
+  /**
+   * Holes through a wall that are not doors or windows, e.g. a masonry
+   * fireplace built into it: spans along the wall (`offset` of the centre
+   * from end a, `width`) from `sill` to `sill + height` above the floor. The
+   * 3D wall is cut there; the hook's owner builds what fills the hole.
+   */
+  cuts: [] as ((plan: PlanData, wall: Wall) => Pick<Opening, 'id' | 'offset' | 'width' | 'sill' | 'height'>[])[],
 };
+
+/** The extra cuts of a wall (wallHooks.cuts) as cut-only openings. */
+function wallCuts(plan: PlanData, w: Wall): Opening[] {
+  const out: Opening[] = [];
+  for (const h of wallHooks.cuts) {
+    try {
+      for (const c of h(plan, w)) out.push({ ...c, wallId: w.id, kind: 'opening' });
+    } catch (err) {
+      console.error('Wall cut hook failed', err);
+    }
+  }
+  return out;
+}
 
 function firstHook<T>(fns: (() => T | null | undefined)[]): T | undefined {
   for (const fn of fns) {
@@ -505,12 +525,8 @@ registerBuilder3D({
           for (const p of profile) if (p.s > s0 && p.s < s1) m = Math.max(m, p.y);
           return m;
         };
-        const { pieces, gaps } = wallPieces(
-          w,
-          outline,
-          store.data.openings.filter((o) => o.wallId === w.id),
-        );
-        const seg = (s0: number, s1: number, ya: number, yb: number): void => {
+        const { pieces, gaps } = wallPieces(w, outline, [...store.data.openings.filter((o) => o.wallId === w.id), ...wallCuts(store.data, w)]);
+        const seg =(s0: number, s1: number, ya: number, yb: number): void => {
           if (yb - ya < 0.01 || s1 - s0 < 0.01) return;
           ctx.addBlocker({ a: add(w.a, scale(u, s0)), b: add(w.a, scale(u, s1)), thickness: w.thickness, y0: ya, y1: yb });
         };

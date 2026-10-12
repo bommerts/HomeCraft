@@ -228,9 +228,10 @@ const FALLBACKS: MaterialDef[] = [
 ];
 
 const OWN: MaterialDef[] = [
-  { id: 'fx-flame', name: 'Fire (Flame)', category: 'Fireplaces', color: '#ff8a2a', roughness: 1, emissive: '#ff5a0a', emissiveIntensity: 1.6, opacity: 0.78, doubleSided: true },
+  // Flames are glowing cards (Parts.card): the texture is the tongues' shape and colour, drawn additively.
+  { id: 'fx-flame', name: 'Fire (Flame)', category: 'Fireplaces', color: '#ffb46a', roughness: 1, emissive: '#ff9a48', emissiveIntensity: 1.5, opacity: 0.99, doubleSided: true, texture: 'fx-flame', tile: [1, 1] },
   { id: 'fx-fireplace-glass', name: 'Fireplace Glass', category: 'Fireplaces', color: '#1d2226', roughness: 0.05, metalness: 0.2, opacity: 0.22, doubleSided: true },
-  { id: 'fx-flame-core', name: 'Fire (Core)', category: 'Fireplaces', color: '#ffe08a', roughness: 1, emissive: '#ffbf3a', emissiveIntensity: 1.7, opacity: 0.95, doubleSided: true },
+  { id: 'fx-flame-core', name: 'Fire (Core)', category: 'Fireplaces', color: '#ffe6a8', roughness: 1, emissive: '#ffd27a', emissiveIntensity: 1.6, opacity: 0.99, doubleSided: true, texture: 'fx-flame', textureParams: { core: true }, tile: [1, 1] },
   { id: 'fx-embers', name: 'Glowing Embers', category: 'Fireplaces', color: '#3b1b0e', roughness: 1, emissive: '#d9480f', emissiveIntensity: 1.3 },
   { id: 'fx-logs', name: 'Charred Logs', category: 'Fireplaces', color: '#4d3a2c', roughness: 0.95 },
   { id: 'fx-firebrick', name: 'Firebrick', category: 'Fireplaces', color: '#7d4f37', roughness: 0.95 },

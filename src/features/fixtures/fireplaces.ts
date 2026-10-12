@@ -4,7 +4,7 @@
 // wood stove with its stovepipe. Fireboxes glow (emissive flames and
 // embers) and carry a warm point light that comes on with interior lights.
 
-import type { Field, LightSpec } from '../../core/registry';
+import { registerTextureGenerator, type Field, type LightSpec } from '../../core/registry';
 import type { PlacedObject } from '../../core/model';
 import { bool, defineFixture, num, str, FIREPLACES_LAYER, type FixtureDef } from './defs';
 import { roundedRect, type P2, type Parts, type V3 } from './geom';
@@ -16,7 +16,7 @@ const STONE_HATCH = { spacing: 3, angle: -45, color: '#c9c1b4' };
 
 /** Where a fixture's flue goes: a masonry stack footprint, or a round pipe. */
 export type Flue =
-  | { kind: 'masonry'; footprint: P2[]; baseY: number }
+  | { kind: 'masonry'; footprint: P2[]; baseY: number; /** An exterior chimney: rises from the ground beside the house. */ fromGround?: boolean }
   | { kind: 'pipe'; x: number; z: number; r: number; baseY: number; mode: 'ceiling' | 'roof' };
 
 /** Flue of a placed fixture in local coordinates (x across, z front), or null. */
@@ -32,22 +32,73 @@ const hash = (i: number): number => {
 };
 
 /**
- * One tongue of flame: a translucent orange teardrop (flattened front to back
- * and leaning a little) around a brighter yellow core.
+ * A clump of flame: two crossed glowing cards textured with soft tongues of
+ * fire (drawn additively, see Parts.card) and a brighter core card in front,
+ * so it reads from the front and at an angle.
  */
-function flame(m: Parts, x: number, y: number, z: number, h: number, w: number, lean: number): void {
-  const drop = (hh: number, ww: number): [number, number][] => [
-    [0, 0],
-    [ww * 0.5, hh * 0.07],
-    [ww * 0.5, hh * 0.24],
-    [ww * 0.38, hh * 0.5],
-    [ww * 0.2, hh * 0.76],
-    [ww * 0.06, hh * 0.94],
-    [0, hh],
-  ];
-  m.lathe(drop(h, w), 'flame', { seg: 10, at: [x, y, z], sz: 0.55, r: [0, 0, lean] });
-  m.lathe(drop(h * 0.55, w * 0.55), 'flameCore', { seg: 8, at: [x, y + 0.1, z], sz: 0.5, r: [0, 0, lean] });
+function flame(m: Parts, x: number, y: number, z: number, h: number, w: number, turn = 0): void {
+  m.card(x, y, z, w, h, Math.PI / 5 + turn, 'flame');
+  m.card(x, y, z, w, h, -Math.PI / 5 + turn, 'flame');
+  m.card(x, y + 0.2, z + 0.4, w * 0.6, h * 0.6, turn * 0.5, 'flameCore');
 }
+
+/** Soft tongues of fire (alpha) for the flame cards; params.core draws the bright yellow centre. */
+registerTextureGenerator({
+  id: 'fx-flame',
+  generate(params) {
+    const core = !!params.core;
+    const W = 128;
+    const H = 256;
+    const c = document.createElement('canvas');
+    c.width = W;
+    c.height = H;
+    const g = c.getContext('2d')!;
+    g.globalCompositeOperation = 'lighter';
+    g.filter = 'blur(3px)';
+    // [centre x, height, half width] as fractions of the tile.
+    const tongues: [number, number, number][] = core
+      ? [
+          [0.5, 0.62, 0.3],
+          [0.38, 0.4, 0.18],
+          [0.62, 0.45, 0.18],
+        ]
+      : [
+          [0.5, 0.9, 0.26],
+          [0.3, 0.66, 0.2],
+          [0.7, 0.72, 0.2],
+          [0.4, 0.5, 0.16],
+          [0.6, 0.44, 0.16],
+          [0.16, 0.36, 0.12],
+          [0.84, 0.4, 0.12],
+        ];
+    for (const [cx, hgt, wid] of tongues) {
+      const x = cx * W;
+      const base = H * 0.96;
+      const top = H * (0.97 - hgt);
+      const hw = wid * W;
+      const tall = base - top;
+      g.beginPath();
+      g.moveTo(x - hw * 0.15, base);
+      g.bezierCurveTo(x - hw * 1.15, base - tall * 0.12, x - hw * 0.55, base - tall * 0.62, x + hw * 0.12, top);
+      g.bezierCurveTo(x + hw * 0.5, base - tall * 0.5, x + hw * 1.15, base - tall * 0.16, x + hw * 0.15, base);
+      g.closePath();
+      const gr = g.createLinearGradient(0, base, 0, top);
+      if (core) {
+        gr.addColorStop(0, 'rgba(255, 252, 230, 0.9)');
+        gr.addColorStop(0.45, 'rgba(255, 226, 130, 0.65)');
+        gr.addColorStop(1, 'rgba(255, 150, 40, 0)');
+      } else {
+        gr.addColorStop(0, 'rgba(255, 196, 90, 0.75)');
+        gr.addColorStop(0.3, 'rgba(255, 138, 36, 0.6)');
+        gr.addColorStop(0.7, 'rgba(226, 74, 18, 0.32)');
+        gr.addColorStop(1, 'rgba(150, 30, 8, 0)');
+      }
+      g.fillStyle = gr;
+      g.fill();
+    }
+    return c;
+  },
+});
 
 /** Logs on a grate with embers and (when lit) flames, centered at `at` (on the firebox floor). */
 export function fire(m: Parts, at: V3, w: number, d: number, lit: boolean, h = 24): void {
@@ -71,22 +122,18 @@ export function fire(m: Parts, at: V3, w: number, d: number, lit: boolean, h = 2
   if (!lit) return;
   // Glowing undersides.
   m.span(x - lw * 0.4, x + lw * 0.4, y + 1.35, y + 1.6, z - r * 1.6, z + r * 1.6, 'embers');
-  // Tall flames rising between the logs, smaller licks along them.
-  const fy = y + 1.3 + r * 1.6;
-  const n = Math.max(4, Math.round(lw / 3.2));
-  const tall = Math.min(15, h * 0.42, d * 1.1);
+  // Clumps of flame rising between the logs (tallest in the middle), and low licks along the front log.
+  const fy = y + 1.3 + r * 1.2;
+  const tall = Math.min(16, h * 0.48, d * 1.2);
+  const n = Math.max(2, Math.round(lw / 9));
+  const cw = ((lw * 0.84) / n) * 1.7;
   for (let i = 0; i < n; i++) {
     const t = (i + 0.5) / n;
     const fx = x - lw * 0.42 + lw * 0.84 * t + (hash(i) - 0.5) * 1.2;
-    const middle = 1 - Math.abs(t - 0.5) * 1.4;
-    const h = tall * (0.45 + 0.55 * middle) * (0.7 + 0.5 * hash(i + 7));
-    const w = 2.2 + 1.4 * hash(i + 3);
-    flame(m, fx, fy, z + (hash(i + 11) - 0.5) * r * 1.4, h, w, (hash(i + 5) - 0.5) * 0.35);
+    const middle = 1 - Math.abs(t - 0.5) * 1.2;
+    flame(m, fx, fy, z + (hash(i + 11) - 0.5) * r, tall * (0.62 + 0.38 * middle) * (0.85 + 0.3 * hash(i + 7)), cw, (hash(i + 5) - 0.5) * 0.3);
   }
-  for (let i = 0; i < n - 1; i++) {
-    const fx = x - lw * 0.36 + (lw * 0.72 * (i + 1)) / n;
-    flame(m, fx, y + 1.3 + r * 2.4, z + r * 0.9, tall * 0.35 * (0.7 + 0.6 * hash(i + 21)), 1.6, (hash(i + 31) - 0.5) * 0.5);
-  }
+  m.card(x, y + 1.3 + r * 2.2, z + r * 1.3, lw * 0.82, tall * 0.32, 0, 'flame');
 }
 
 /** A row of flames over a bed of glass media (linear gas fireplaces). */
@@ -101,10 +148,12 @@ function gasBurner(m: Parts, at: V3, len: number, depth: number, lit: boolean): 
       m.sphere(0.65, px, y + 0.85, z + (r - 0.5) * depth * 0.45, 'media', 8);
     }
   if (!lit) return;
-  const n = Math.max(6, Math.round(len / 2.6));
+  // A row of low, even flames along the burner.
+  const n = Math.max(3, Math.round(len / 9));
+  const cw = ((len - 3) / n) * 1.6;
   for (let i = 0; i < n; i++) {
-    const fx = x - len / 2 + 2 + ((len - 4) * i) / (n - 1) + (hash(i) - 0.5);
-    flame(m, fx, y + 0.9, z + (hash(i + 9) - 0.5) * depth * 0.4, 4.5 + 4 * hash(i + 4), 1.8 + 0.8 * hash(i + 2), (hash(i + 6) - 0.5) * 0.3);
+    const fx = x - len / 2 + 1.5 + ((len - 3) * (i + 0.5)) / n + (hash(i) - 0.5);
+    flame(m, fx, y + 0.8, z + (hash(i + 9) - 0.5) * depth * 0.3, 6 + 3 * hash(i + 4), cw, (hash(i + 6) - 0.5) * 0.2);
   }
 }
 
@@ -264,14 +313,15 @@ const FIRE_SLOTS = {
   flue: 'tile-terracotta',
 };
 
-function chimneyFields(o: PlacedObject, edit: (fn: (x: PlacedObject) => void) => void, defW = 30, defD = 20): Field[] {
+function chimneyFields(o: PlacedObject, edit: (fn: (x: PlacedObject) => void) => void, defW = 30, defD = 20, exterior = false): Field[] {
   return [
     {
       kind: 'select',
       label: 'Chimney',
-      value: str(o, 'chimney', 'auto', ['auto', 'none'] as const),
+      value: str(o, 'chimney', 'auto', exterior ? CHIMNEY_POS : (['auto', 'none'] as const)),
       options: [
         { value: 'auto', label: 'Through floors and roof' },
+        ...(exterior ? [{ value: 'exterior', label: 'On the exterior face' }] : []),
         { value: 'none', label: 'None' },
       ],
       set: (v) => edit((x) => (x.props = { ...x.props, chimney: v })),
@@ -292,6 +342,8 @@ const ceilingField = (o: PlacedObject, edit: (fn: (x: PlacedObject) => void) => 
   set: (v) => edit((x) => (x.props = { ...x.props, toCeiling: v })),
 });
 
+const CHIMNEY_POS = ['auto', 'exterior', 'none'] as const;
+
 const masonry: FixtureDef = defineFixture({
   id: 'fx-fireplace-masonry',
   name: 'Fireplace, Masonry',
@@ -301,7 +353,8 @@ const masonry: FixtureDef = defineFixture({
   height: 96,
   layer: FIREPLACES_LAYER,
   slots: FIRE_SLOTS,
-  defaultProps: { hearthDepth: 18, hearthHeight: 1, fireboxWidth: 36, fireboxHeight: 29, mantel: true, mantelHeight: 54, surround: false, chimney: 'auto', chimneyWidth: 30, chimneyDepth: 20, fire: true, toCeiling: true },
+  // _wall: a new fireplace dropped against a wall is built into it (index.ts; never saved).
+  defaultProps: { hearthDepth: 18, hearthHeight: 1, fireboxWidth: 36, fireboxHeight: 29, mantel: true, mantelHeight: 54, surround: false, chimney: 'auto', chimneyWidth: 30, chimneyDepth: 20, fire: true, toCeiling: true, _wall: true },
   keywords: ['fireplace', 'masonry', 'brick', 'chimney', 'hearth', 'mantel', 'wood burning'],
   fx: { family: 'fireplace', variant: 'Masonry', kind: 'Fireplace', frontSlot: 'hearth', cost: 9000, chimney: 'masonry', toCeiling: true, spec: 'Masonry fireplace with brick chimney' },
   draw: (p, o) => {
@@ -354,15 +407,31 @@ const masonry: FixtureDef = defineFixture({
       { kind: 'length', label: 'Mantel height', value: k.mantelY, min: 24, set: (v) => edit((x) => (x.props = { ...x.props, mantelHeight: v })) },
       { kind: 'checkbox', label: 'Stone surround', value: k.surround, set: (v) => edit((x) => (x.props = { ...x.props, surround: v })) },
       fireField(o, edit),
-      ...chimneyFields(o, edit),
+      ...chimneyFields(o, edit, 30, 20, true),
     ];
   },
 });
 
 flues.set(masonry.id, (o) => {
-  if (str(o, 'chimney', 'auto', ['auto', 'none'] as const) === 'none') return null;
+  const pos = str(o, 'chimney', 'auto', CHIMNEY_POS);
+  if (pos === 'none') return null;
   const k = masonryDims(o);
   const cw = clamp(num(o, 'chimneyWidth', 30), 12, k.W);
+  if (pos === 'exterior') {
+    // Behind the fireplace's back (outside the wall it is built into), from the ground up.
+    const cd = clamp(num(o, 'chimneyDepth', 20), 12, 48);
+    return {
+      kind: 'masonry',
+      baseY: 0,
+      fromGround: true,
+      footprint: [
+        [-cw / 2, -k.D / 2 - cd],
+        [cw / 2, -k.D / 2 - cd],
+        [cw / 2, -k.D / 2],
+        [-cw / 2, -k.D / 2],
+      ],
+    };
+  }
   const cd = clamp(num(o, 'chimneyDepth', 20), 12, k.bodyD);
   return {
     kind: 'masonry',

@@ -38,6 +38,7 @@ import { formatLength } from '../../core/units';
 import { runsFor } from '../cabinets/index';
 import { insertedCutouts as cabinetCutouts } from '../cabinets/runs';
 import { roomName as roomLabel } from '../rooms/index';
+import { wallHooks } from '../walls/index';
 import './kitchen';
 import './laundry';
 import './sinks';
@@ -45,6 +46,7 @@ import './bath';
 import './fireplaces';
 import { bool, defOf, familyOf, fixtureDefs, registerFixtureMaterials, setCutCheck, setFieldsHook, FIREPLACES_LAYER, FIXTURES_LAYER, type FixtureDef } from './defs';
 import { attach, counterIsCut, counterTop, insertedCutouts, migrateHosted, setPlacingPointer, specialOf, supportAt, surfaceTop, syncHosted, wrapObjectEntity } from './hosting';
+import { buildIntoWall, masonryCuts, MASONRY_ID, pullOutOfWall, wallBehind, wallThrough } from './inwall';
 import { allStacks, buildStacks, passesFloor, showsOn, stackOf } from './stacks';
 import { INK2 } from './symbols';
 import { COUNTER } from './sinks';
@@ -77,10 +79,10 @@ export function replaceFixture(d: PlanData, id: string, next: FixtureDef): void 
   o.depth = next.depth;
   o.height = next.height;
   if (!keepElevation) o.elevation = next.elevation ?? 0;
-  const defaults = next.defaultProps ?? {};
+  const defaults = optionDefaults(next);
   const kept: Record<string, unknown> = {};
   for (const k of Object.keys(defaults)) if (o.props && k in o.props) kept[k] = o.props[k];
-  o.props = Object.keys(defaults).length ? { ...JSON.parse(JSON.stringify(defaults)), ...kept } : undefined;
+  o.props = Object.keys(defaults).length ? { ...defaults, ...kept } : undefined;
   if (!o.props) delete o.props;
   o.x = Math.round((back.x + (uy.x * next.depth) / 2) * 1000) / 1000;
   o.y = Math.round((back.y + (uy.y * next.depth) / 2) * 1000) / 1000;
@@ -113,6 +115,21 @@ setFieldsHook((def, app, o) => {
     const inset = def.fx.counter === 'in' ? COUNTER : 0;
     fields.push({ kind: 'info', label: def.fx.counter === 'in' ? 'Rim on counter at' : 'Stands on counter at', value: formatLength(o.elevation + inset) });
   }
+  if (def.id === MASONRY_ID) {
+    // Chief's Fireplace tool: in a wall (a wall opening filled with masonry) or freestanding against it.
+    const inWall = !!wallThrough(app.store.data, o);
+    if (inWall || wallBehind(app.store.data, o))
+      fields.push({
+        kind: 'checkbox',
+        label: 'Built into the wall',
+        value: inWall,
+        set: (v) =>
+          app.store.commit((d) => {
+            const x = findObj(d, o.id);
+            if (x) (v ? buildIntoWall : pullOutOfWall)(d, x);
+          }),
+      });
+  }
   if (def.fx.toCeiling && !def.fields) {
     fields.push({
       kind: 'checkbox',
@@ -141,11 +158,28 @@ setFieldsHook((def, app, o) => {
 // ---------------------------------------------------------------------------
 // Data: defaults on load, and tops that follow the ceiling
 
+/** An item's default options, without placement markers (keys starting with "_"). */
+function optionDefaults(def: FixtureDef): Record<string, unknown> {
+  const out: Record<string, unknown> = JSON.parse(JSON.stringify(def.defaultProps ?? {}));
+  for (const k of Object.keys(out)) if (k.startsWith('_')) delete out[k];
+  return out;
+}
+
 registerMigration((d) => {
   for (const o of d.objects) {
     const def = defOf(o);
     if (!def?.defaultProps) continue;
-    o.props = { ...JSON.parse(JSON.stringify(def.defaultProps)), ...(o.props ?? {}) };
+    o.props = { ...optionDefaults(def), ...(o.props ?? {}) };
+    if ('_wall' in o.props) delete o.props._wall;
+  }
+});
+
+// A masonry fireplace dropped against a wall is built into it: its back flush with the wall's far face.
+registerNormalizer((d) => {
+  for (const o of d.objects) {
+    if (!o.props || !('_wall' in o.props)) continue;
+    delete o.props._wall;
+    if (o.catalogId === MASONRY_ID) buildIntoWall(d, o);
   }
 });
 
@@ -227,6 +261,10 @@ registerFeature({
     wrapObjectEntity();
     // A library object dropped on a table near a wall lands on the table, not against the wall.
     setPlacingPointer(() => (app.tool === 'place-object' ? { ...app.editor.mouse } : null));
+    // Walls are cut where a masonry fireplace is built into them or a chimney passes through.
+    wallHooks.cuts.push((plan, wall) =>
+      plan === app.store.data ? masonryCuts(plan, wall, allStacks(app.store), app.store.level(wall.levelId)?.elevation ?? 0) : masonryCuts(plan, wall, [], 0),
+    );
     // Sinks drop their depth mask once the countertop is really cut for them.
     setCutCheck((o) => app.store.object(o.id) === o && counterIsCut(runsFor(app, o.levelId), o));
   },
