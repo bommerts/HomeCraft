@@ -283,6 +283,8 @@ export const BUILD_ICONS: Record<string, string> = {
   'framing.show3d': studFrame() + c(15.5, 15.5, 3.5, C.blue, C.paper, 0.8) + t(15.5, 17.3, '3D', 3.6, '#fff', 800),
   // Electrical
   outlet: outlet(),
+  'outlet-gfci': outlet() + c(15.5, 15.5, 3.6, C.green, C.paper, 0.8) + t(15.5, 17.3, 'G', 4.8, '#fff', 800),
+  'outlet-220': r(3, 2, 14, 16, C.paper, C.line, 1, 2) + c(10, 10, 5, C.greyL, C.line, 0.8) + p('M10 6.6l3.1 5.4H6.9z', C.line, C.line, 0.6),
   switch: switchPlate(),
   light: light(),
   wire: wire(),

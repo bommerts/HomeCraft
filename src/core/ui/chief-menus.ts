@@ -394,9 +394,12 @@ const ELECTRICAL: MenuSpec[] = [
   X('Rope Light'),
   I('Electrical &Connection', T('wire')),
   S,
-  I('Auto Place Outl&ets', 'electrical.autoOutlets'),
+  I('Auto Place Outl&ets', ['electrical.autoOutlets', T('electrical.autoOutlets')]),
+  I('Auto Place Outlets on This &Floor', 'electrical.autoOutletsFloor'),
   I('Auto Place Lig&hts', 'electrical.autoLights'),
   I('&Delete Electrical Connections on This Floor', 'electrical.deleteWiring'),
+  S,
+  I('Electrical Defa&ults…', 'electrical.defaults'),
 ];
 
 const PLUMBING: MenuSpec[] = [
