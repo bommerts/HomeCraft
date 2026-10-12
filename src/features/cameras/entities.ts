@@ -9,33 +9,23 @@ import { newId, type PlanData } from '../../core/model';
 import { registerDrawer, registerEntityType, registerLayer, registerProps, type Field, type Handle, type PropSection } from '../../core/registry';
 import type { SavedCamera } from '../../core/shared';
 import { formatLength, isMetric } from '../../core/units';
-import {
-  camerasOf,
-  findCamera,
-  findPath,
-  isSectionView,
-  newCameraId,
-  newPathId,
-  pathsOf,
-  sectionClip,
-  viewLabel,
-  viewOf,
-  type WalkPath,
-} from './data';
-import { bearingToHeading, formatDuration, headingPitch, headingToBearing, lineFrame, nextLetterLabel, nextNumberedName, samplePath, targetFrom, uniqueName } from './math';
+import { camerasOf, cameraDefaults, findCamera, findPath, isSectionView, newCameraId, newPathId, onAllFloors, pathsOf, sectionClip, viewOf, type WalkPath } from './data';
+import { isKeyFrame, pathDuration, pathTracks, type KeyFrame, type KeyName } from './keys';
+import { formatDuration, headingPitch, nextLetterLabel, nextNumberedName, samplePath, targetFrom, uniqueName } from './math';
 import { runtime } from './runtime';
+import { cameraSections, openCameraSpec, storedTarget } from './spec';
 import { drawCamera, drawSectionMarker, drawWalkPath, symbolScale } from './symbols';
+
+/** Layer the open view's symbol is drawn on when Always Display Active Cameras keeps it showing (not a listed layer, so always visible). */
+const ACTIVE_LAYER = 'cameras-active';
 
 registerLayer({ id: 'cameras', name: 'Cameras', group: 'Annotation', order: 92 });
 registerLayer({ id: 'section-markers', name: 'Section & Elevation Markers', group: 'Annotation', order: 93 });
 registerLayer({ id: 'walk-paths', name: 'Walkthrough Paths', group: 'Annotation', order: 94 });
 
-const PERSPECTIVE_ON_LEVEL = new Set(['camera', 'floor-overview']);
-
-/** The floor a camera's plan symbol shows on (undefined = every floor). */
+/** The floor a camera's plan symbol shows on (undefined = every floor; PLAN DISPLAY › Display on All Floors). */
 export function cameraLevel(c: SavedCamera): string | undefined {
-  const v = viewOf(c);
-  return PERSPECTIVE_ON_LEVEL.has(v) || v === 'wall-elevation' ? c.levelId : undefined;
+  return onAllFloors(c) ? undefined : c.levelId;
 }
 
 function rot(p: Vec2, about: Vec2, angle: number): Vec2 {
@@ -44,13 +34,6 @@ function rot(p: Vec2, about: Vec2, angle: number): Vec2 {
   const x = p.x - about.x;
   const y = p.y - about.y;
   return { x: Math.round((about.x + x * c - y * s) * 1000) / 1000, y: Math.round((about.y + x * s + y * c) * 1000) / 1000 };
-}
-
-function editCamera(app: App, id: string, fn: (c: SavedCamera, d: PlanData) => void): void {
-  app.store.commit((d) => {
-    const c = findCamera(d, id);
-    if (c) fn(c, d);
-  });
 }
 
 /** Re-fit a section camera's stored view after its line moved (fit views follow the model). */
@@ -239,8 +222,9 @@ registerEntityType({
     });
     return hs;
   },
-  open(_app, id) {
-    runtime()?.views.open(id);
+  // Open Object / double-click: the camera's Specification dialog (Chief); Open Camera View opens the view.
+  open(app, id) {
+    openCameraSpec(app, id);
   },
   overlay(app, id, d) {
     const c = findCamera(app.store.data, id);
@@ -281,11 +265,11 @@ registerEntityType({
   },
   translate(d, id, delta) {
     const p = findPath(d, id);
-    if (p) p.points = p.points.map((q) => ({ x: q.x + delta.x, y: q.y + delta.y }));
+    if (p) p.points = p.points.map((q) => ({ ...q, x: q.x + delta.x, y: q.y + delta.y }));
   },
   rotate(d, id, angle, about) {
     const p = findPath(d, id);
-    if (p) p.points = p.points.map((q) => rot(q, about, angle));
+    if (p) p.points = p.points.map((q) => ({ ...q, ...rot(q, about, angle) }));
   },
   copy: (app, id) => findPath(app.store.data, id),
   paste(d, data, levelId, delta) {
@@ -295,7 +279,7 @@ registerEntityType({
     p.id = newPathId();
     p.levelId = levelId;
     p.name = uniqueName(src.name, pathsOf(d).map((x) => x.name));
-    p.points = p.points.map((q) => ({ x: q.x + delta.x, y: q.y + delta.y }));
+    p.points = p.points.map((q) => ({ ...q, x: q.x + delta.x, y: q.y + delta.y }));
     d.walkPaths ??= [];
     d.walkPaths.push(p);
     return p.id;
@@ -314,7 +298,9 @@ registerEntityType({
             const pp = findPath(app.store.data, id);
             if (!pp || !pp.points[i]) return;
             const prev = pp.points[i - 1] ?? pp.points[i + 1];
-            pp.points[i] = { ...e.snap({ from: prev ?? null, free: e.shift }).point };
+            const q = e.snap({ from: prev ?? null, free: e.shift }).point;
+            // A key frame stays on its point.
+            pp.points[i] = { ...pp.points[i], x: q.x, y: q.y };
           },
         }),
       });
@@ -335,7 +321,8 @@ registerEntityType({
             move(_p, e) {
               const pp = findPath(app.store.data, id);
               if (!pp) return;
-              const q = { ...e.snap({ free: e.shift }).point };
+              const sp = e.snap({ free: e.shift }).point;
+              const q = { x: sp.x, y: sp.y };
               if (!inserted) {
                 pp.points.splice(i + 1, 0, q);
                 inserted = true;
@@ -353,12 +340,21 @@ registerEntityType({
     const sampled = samplePath(path.points, { closed: !!path.closed });
     const px = 1 / Math.max(app.editor.zoom, 0.02);
     const p0 = path.points[0];
-    d.text({ x: p0.x, y: p0.y + 14 * px }, `${formatLength(sampled.length)} · ${formatDuration(sampled.length / Math.max(path.speed, 1))}`, {
+    d.text({ x: p0.x, y: p0.y + 14 * px }, `${formatLength(sampled.length)} · ${formatDuration(pathDuration(path))}`, {
       px: 11,
       color: '#2f7de1',
       bg: 'rgba(255,255,255,0.92)',
       bold: true,
     });
+    // Frame numbers, as the Walkthrough Path Specification's Key Frames list names them.
+    path.points.forEach((q, i) => {
+      if (i === 0 || isKeyFrame(q.key)) return;
+      d.text({ x: q.x + 6 * px, y: q.y - 6 * px }, String(i + 1), { px: 10, color: '#6d28d9', bg: 'rgba(255,255,255,0.85)', align: 'left', baseline: 'bottom' });
+    });
+    // The Selected Key Frame (Chief: the Selected Edge Handle Fill colour).
+    const picked = pickedFrame.get(path.id);
+    const at = picked !== undefined ? path.points[picked] : undefined;
+    if (at) d.circle(at, 7 * px, { stroke: { color: '#ff8c00', width: 2 } });
   },
 });
 
@@ -371,21 +367,24 @@ registerDrawer({
   draw(app, d, level, opts) {
     if (opts.ghost) return;
     const views = runtime()?.views;
+    const alwaysActive = cameraDefaults(app.store.data).alwaysShowActive;
     for (const c of camerasOf(app.store.data)) {
       const lv = cameraLevel(c);
       if (lv !== undefined && lv !== level.id) continue;
       const ref = { type: 'camera', id: c.id };
       const active = !!views?.isActive(c.id);
+      // 3D View Defaults › Always Display Active Cameras: the open view's symbol shows whatever its layer.
+      const layerOf = (own: string): string => (active && alwaysActive && !opts.print && !app.isLayerVisible(own) ? ACTIVE_LAYER : own);
       if (isSectionView(c)) {
-        d.with({ layer: 'section-markers' }, () =>
-          drawSectionMarker(d, c.section!, { zoom: opts.zoom, kind: viewOf(c), label: c.label ?? '', ref, active, name: c.name }),
+        d.with({ layer: layerOf('section-markers') }, () =>
+          drawSectionMarker(d, c.section!, { zoom: opts.zoom, kind: viewOf(c), label: c.label ?? '', ref, active, name: c.noLabel ? undefined : c.name }),
         );
       } else if (c.kind === 'perspective' && viewOf(c) === 'camera') {
         // Camera symbols are an on-screen reference (Chief doesn't print them).
         // Overviews look at the whole model from far away; they live in the
-        // Cameras panel rather than stretching the plan out to their position.
+        // Project Browser rather than stretching the plan out to their position.
         if (opts.print) continue;
-        d.with({ layer: 'cameras' }, () => drawCamera(d, c, { zoom: opts.zoom, ref, active, label: true }));
+        d.with({ layer: layerOf('cameras') }, () => drawCamera(d, c, { zoom: opts.zoom, ref, active, label: !c.noLabel }));
       }
     }
   },
@@ -407,224 +406,13 @@ registerDrawer({
 // ---------------------------------------------------------------------------
 // Properties
 
-function viewButtons(app: App, c: SavedCamera): Field[] {
-  const rt = runtime();
-  return [
-    { kind: 'button', label: rt?.views.isActive(c.id) ? 'Viewing in 3D' : 'Open View in 3D', primary: true, run: () => rt?.views.open(c.id) },
-    {
-      kind: 'button',
-      label: 'Update from Current 3D View',
-      run: () => {
-        rt?.views.updateFromView(c.id);
-        app.ui.toast(`"${c.name}" updated from the 3D view.`, 'success');
-      },
-    },
-    { kind: 'button', label: 'Delete', danger: true, run: () => app.editor.deleteSelection() },
-  ];
-}
-
-function nameField(app: App, c: SavedCamera): Field {
-  return {
-    kind: 'text',
-    label: 'Name',
-    value: c.name,
-    set: (v) => {
-      const name = v.trim();
-      if (!name) return;
-      editCamera(app, c.id, (cc, d) => {
-        cc.name = uniqueName(
-          name,
-          camerasOf(d)
-            .filter((x) => x.id !== cc.id)
-            .map((x) => x.name),
-        );
-      });
-    },
-  };
-}
-
 registerProps({
   id: 'camera',
   type: 'camera',
   order: 0,
   sections(app, ref): PropSection[] | null {
-    const c = findCamera(app.store.data, ref.id);
-    if (!c) return null;
-    const view = viewOf(c);
-    const level = c.levelId ? app.store.level(c.levelId) : undefined;
-    const fields: Field[] = [nameField(app, c), { kind: 'info', label: 'Type', value: viewLabel(view) }];
-    if (level) fields.push({ kind: 'info', label: 'Floor', value: level.name });
-    const sections: PropSection[] = [{ title: 'Camera', order: 0, fields }];
-
-    if (c.kind === 'perspective') {
-      const hp = headingPitch(c.position, c.target);
-      if (view === 'camera') {
-        const eye = c.eyeHeight ?? c.position.y - (level?.elevation ?? 0);
-        fields.push({
-          kind: 'length',
-          label: 'Eye height',
-          value: eye,
-          min: 6,
-          max: 1200,
-          set: (v) =>
-            editCamera(app, c.id, (cc, d) => {
-              const elev = d.levels.find((l) => l.id === cc.levelId)?.elevation ?? 0;
-              const rise = cc.target.y - cc.position.y;
-              cc.eyeHeight = v;
-              cc.position = { ...cc.position, y: elev + v };
-              cc.target = { ...cc.target, y: elev + v + rise };
-            }),
-        });
-      }
-      fields.push(
-        { kind: 'number', label: 'Field of view', value: Math.round(c.fov * 10) / 10, min: 10, max: 120, step: 1, unit: '°', set: (v) => editCamera(app, c.id, (cc) => (cc.fov = v)) },
-        {
-          kind: 'angle',
-          label: 'Tilt',
-          value: Math.round(((hp.pitch * 180) / Math.PI) * 10) / 10,
-          set: (v) =>
-            editCamera(app, c.id, (cc) => {
-              const h0 = headingPitch(cc.position, cc.target);
-              cc.target = targetFrom(cc.position, h0.heading, (Math.max(-80, Math.min(80, v)) * Math.PI) / 180, h0.distance);
-            }),
-        },
-      );
-      if (view === 'camera') {
-        fields.push(
-          {
-            kind: 'angle',
-            label: 'Direction',
-            value: headingToBearing(hp.heading),
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                const h0 = headingPitch(cc.position, cc.target);
-                cc.target = targetFrom(cc.position, bearingToHeading(v), h0.pitch, h0.distance);
-              }),
-          },
-          {
-            kind: 'length',
-            label: 'Line of sight',
-            value: hp.distance,
-            min: 12,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                const h0 = headingPitch(cc.position, cc.target);
-                cc.target = targetFrom(cc.position, h0.heading, h0.pitch, v);
-              }),
-          },
-          {
-            kind: 'length',
-            label: 'X',
-            value: c.position.x,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                const dx = v - cc.position.x;
-                cc.position = { ...cc.position, x: v };
-                cc.target = { ...cc.target, x: cc.target.x + dx };
-              }),
-          },
-          {
-            kind: 'length',
-            label: 'Y',
-            value: c.position.z,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                const dz = v - cc.position.z;
-                cc.position = { ...cc.position, z: v };
-                cc.target = { ...cc.target, z: cc.target.z + dz };
-              }),
-          },
-        );
-      }
-      if (view === 'floor-overview') {
-        fields.push({
-          kind: 'checkbox',
-          label: 'Show lower floors',
-          value: c.showLowerFloors !== false,
-          set: (v) =>
-            editCamera(app, c.id, (cc) => {
-              if (v) delete cc.showLowerFloors;
-              else cc.showLowerFloors = false;
-            }),
-        });
-      }
-    } else if (isSectionView(c)) {
-      const sec = c.section!;
-      const { length } = lineFrame(sec.a, sec.b);
-      fields.push({
-        kind: 'text',
-        label: 'Label',
-        value: c.label ?? '',
-        set: (v) => editCamera(app, c.id, (cc) => (cc.label = v.trim().slice(0, 4) || undefined)),
-      });
-      if (view === 'section') {
-        fields.push(
-          { kind: 'info', label: 'Cut line length', value: formatLength(length) },
-          {
-            kind: 'checkbox',
-            label: 'Back clip',
-            value: !!sec.backClip && sec.backClip > 0,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                if (cc.section) cc.section.backClip = v ? 120 : 0;
-              }),
-          },
-        );
-        if (sec.backClip && sec.backClip > 0) {
-          fields.push({
-            kind: 'length',
-            label: 'Back clip depth',
-            value: sec.backClip,
-            min: 1,
-            set: (v) =>
-              editCamera(app, c.id, (cc) => {
-                if (cc.section) cc.section.backClip = v;
-              }),
-          });
-        }
-        fields.push({
-          kind: 'checkbox',
-          label: 'Clip sides at line ends',
-          value: !!sec.clipSides,
-          set: (v) =>
-            editCamera(app, c.id, (cc) => {
-              if (!cc.section) return;
-              cc.section.clipSides = v || undefined;
-              if (cc.fit !== false) refitStored(cc);
-            }),
-        });
-        fields.push({
-          kind: 'button',
-          label: 'Flip View Direction',
-          run: () =>
-            editCamera(app, c.id, (cc) => {
-              if (!cc.section) return;
-              cc.section.look = cc.section.look === 1 ? -1 : 1;
-              refitStored(cc);
-            }),
-        });
-      } else fields.push({ kind: 'info', label: 'Width', value: formatLength(length) });
-      if (c.fit === false) {
-        fields.push({
-          kind: 'button',
-          label: 'Fit View to Model',
-          run: () => {
-            editCamera(app, c.id, (cc) => refitStored(cc));
-            if (runtime()?.views.isActive(c.id)) runtime()?.views.open(c.id);
-          },
-        });
-      }
-    } else {
-      fields.push({
-        kind: 'length',
-        label: 'View height',
-        value: c.fov,
-        min: 12,
-        set: (v) => editCamera(app, c.id, (cc) => (cc.fov = v)),
-      });
-    }
-    sections.push({ title: 'View', order: 1, fields: viewButtons(app, c) });
-    return sections;
+    if (!findCamera(app.store.data, ref.id)) return null;
+    return cameraSections(app, storedTarget(app, ref.id));
   },
 });
 
@@ -641,6 +429,149 @@ function speedField(app: App, p: WalkPath): Field {
     step: 0.1,
     unit: metric ? 'm/s' : 'ft/s',
     set: (v) => editPath(app, p.id, (pp) => (pp.speed = v * per)),
+  };
+}
+
+/** The frame picked in each path's Key Frames list (by path id), kept while its dialog refreshes. */
+const pickedFrame = new Map<string, number>();
+
+/** Pick a path's frame in the Key Frames list (e.g. the one nearest a click). */
+export function pickKeyFrame(pathId: string, index: number): void {
+  pickedFrame.set(pathId, index);
+}
+
+/** The frame picked on a path (its Selected Key Frame), if any. */
+export function pickedKeyFrame(pathId: string): number | undefined {
+  return pickedFrame.get(pathId);
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+
+/** Degrees in (-180, 180]. */
+const wrapDeg = (a: number): number => {
+  const w = ((((a + 180) % 360) + 360) % 360) - 180;
+  return w === -180 ? 180 : w;
+};
+
+/**
+ * GENERAL panel › Key Frames [M p.1270]: the path's frames on the left (its
+ * points; key frames marked), the selected frame's Camera Angle (relative
+ * to the path), Tilt Angle, Height, Speed After and Pause on the right.
+ * Values show what the camera does there; changing one makes the point a
+ * key frame.
+ */
+export function keyFramesField(app: App, p: WalkPath): Field {
+  return {
+    kind: 'custom',
+    render(box) {
+      const sampled = samplePath(p.points, { closed: !!p.closed, step: 3 });
+      const tracks = pathTracks(p, sampled);
+      const n = p.points.length;
+      const metric = isMetric();
+      const per = metric ? 39.37007874 : 12;
+      const last = (i: number): boolean => !p.closed && i === n - 1;
+      const clear = (sel: number): void =>
+        editPath(app, p.id, (pp) => {
+          if (pp.points[sel]) delete pp.points[sel].key;
+        });
+      const draw = (focusList = false): void => {
+        const sel = Math.max(0, Math.min(pickedFrame.get(p.id) ?? 0, n - 1));
+        box.replaceChildren();
+        const wrap = el('div', 'cam-keys');
+        const list = el('div', 'cam-keys-list');
+        list.setAttribute('role', 'listbox');
+        list.setAttribute('aria-label', 'Key Frames');
+        list.tabIndex = 0;
+        const pick = (i: number, focus: boolean): void => {
+          pickedFrame.set(p.id, Math.max(0, Math.min(n - 1, i)));
+          draw(focus);
+          // The plan rings the selected frame.
+          app.editor.requestDraw();
+        };
+        for (let i = 0; i < n; i++) {
+          const key = p.points[i].key;
+          const row = el('div', `cam-keys-row${i === sel ? ' selected' : ''}${isKeyFrame(key) ? ' key' : ''}`);
+          row.setAttribute('role', 'option');
+          row.setAttribute('aria-selected', String(i === sel));
+          const what = i === 0 ? 'Start' : last(i) ? 'End' : isKeyFrame(key) ? 'Key Frame' : 'Point';
+          row.append(
+            el('span', 'cam-keys-num', String(i + 1)),
+            el('span', 'cam-keys-what', key?.pause ? `${what} (pause)` : what),
+            el('span', 'cam-keys-time', `${(tracks.frameTimes[i] ?? 0).toFixed(1)} s`),
+          );
+          row.addEventListener('click', () => pick(i, true));
+          list.append(row);
+        }
+        list.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+            e.preventDefault();
+            e.stopPropagation();
+            pick(e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : sel + (e.key === 'ArrowDown' ? 1 : -1), true);
+          }
+        });
+        const form = el('div', 'cam-keys-form');
+        const key: KeyFrame = p.points[sel]?.key ?? {};
+        const at = tracks.frameDists[sel] ?? 0;
+        const setKey = (name: KeyName, v: number | undefined): void =>
+          editPath(app, p.id, (pp) => {
+            const pt = pp.points[sel];
+            if (!pt) return;
+            const next: KeyFrame = { ...(pt.key ?? {}) };
+            if (v === undefined) delete next[name];
+            else next[name] = v;
+            if (isKeyFrame(next)) pt.key = next;
+            else delete pt.key;
+          });
+        const fields: Field[] = [
+          { kind: 'info', label: 'Frame', value: `${sel + 1} of ${n}${isKeyFrame(key) ? ' (key frame)' : ''}` },
+          { kind: 'info', label: 'Time', value: `${(tracks.frameTimes[sel] ?? 0).toFixed(1)} s` },
+        ];
+        if (!p.focus) {
+          fields.push(
+            { kind: 'angle', label: 'Camera Angle', value: Math.round(wrapDeg(tracks.angle(at)) * 10) / 10, set: (v) => setKey('angle', Math.round(wrapDeg(v) * 10) / 10) },
+            { kind: 'angle', label: 'Tilt Angle', value: Math.round(tracks.pitch(at) * 10) / 10, set: (v) => setKey('pitch', Math.max(-80, Math.min(80, v))) },
+          );
+        }
+        fields.push({ kind: 'length', label: 'Height', value: Math.round(tracks.eyeHeight(at) * 100) / 100, min: 6, max: 1200, set: (v) => setKey('eyeHeight', v) });
+        if (!last(sel)) {
+          fields.push({
+            kind: 'number',
+            label: 'Speed After',
+            value: Math.round((tracks.speed(at) / per) * 100) / 100,
+            min: 0.1,
+            max: 60,
+            step: 0.1,
+            unit: metric ? 'm/s' : 'ft/s',
+            set: (v) => setKey('speed', Math.max(1, v * per)),
+          });
+        }
+        fields.push({ kind: 'checkbox', label: 'Pause Key Frame', value: !!key.pause, set: (v) => setKey('pause', v ? key.pause || 2 : undefined) });
+        if (key.pause) fields.push({ kind: 'number', label: 'Pause Duration', value: key.pause, min: 0.1, max: 600, step: 0.5, unit: 's', set: (v) => setKey('pause', Math.max(0.1, v)) });
+        if (isKeyFrame(key)) {
+          // Start and end frames go back to the path's own settings; others stop being key frames.
+          fields.push({ kind: 'button', label: sel === 0 || last(sel) ? 'Use Path Settings' : 'Clear Key Frame', run: () => clear(sel) });
+        }
+        app.ui.renderFields(form, fields);
+        form.append(
+          el(
+            'div',
+            'cam-keys-note',
+            p.focus
+              ? 'Every frame faces the orbit’s focal point.'
+              : 'Camera Angle is measured counterclockwise from the direction of the path. Height, angles and speed change from one key frame to the next.',
+          ),
+        );
+        wrap.append(list, form);
+        box.append(wrap);
+        if (focusList) list.focus();
+      };
+      draw();
+    },
   };
 }
 
@@ -670,12 +601,23 @@ registerProps({
           { kind: 'length', label: 'Eye height', value: p.eyeHeight, min: 6, max: 600, set: (v) => editPath(app, p.id, (pp) => (pp.eyeHeight = v)) },
           speedField(app, p),
           { kind: 'angle', label: 'Tilt', value: p.pitch ?? 0, set: (v) => editPath(app, p.id, (pp) => (pp.pitch = Math.max(-60, Math.min(60, v)) || undefined)) },
+          {
+            kind: 'number',
+            label: 'Field of View',
+            value: Math.round((p.fov ?? cameraDefaults(app.store.data).fov) * 10) / 10,
+            min: 10,
+            max: 120,
+            step: 1,
+            unit: '°',
+            set: (v) => editPath(app, p.id, (pp) => (pp.fov = Math.max(10, Math.min(120, v)))),
+          },
           { kind: 'checkbox', label: 'Closed loop', value: !!p.closed, set: (v) => editPath(app, p.id, (pp) => (pp.closed = v || undefined)) },
           { kind: 'info', label: 'Length', value: formatLength(sampled.length) },
-          { kind: 'info', label: 'Duration', value: formatDuration(sampled.length / Math.max(p.speed, 1)) },
+          { kind: 'info', label: 'Duration', value: formatDuration(pathDuration(p)) },
           { kind: 'info', label: 'Points', value: String(p.points.length) },
         ],
       },
+      { title: 'Key Frames', panel: 'General', order: 0.5, fields: [keyFramesField(app, p)] },
       {
         title: 'Walkthrough',
         order: 1,

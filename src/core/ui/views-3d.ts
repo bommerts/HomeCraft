@@ -12,7 +12,7 @@ import * as THREE from 'three';
 import type { App } from '../app';
 import { commands, type ViewKind } from '../registry';
 import type { SectionData } from '../../features/cameras/data';
-import { findCamera, viewLabel, viewOf } from '../../features/cameras/data';
+import { findCamera, findPath, toolLabel, viewLabel, viewOf } from '../../features/cameras/data';
 import { runtime } from '../../features/cameras/runtime';
 import type { ActiveView } from '../../features/cameras/views';
 
@@ -20,9 +20,11 @@ import type { ActiveView } from '../../features/cameras/views';
 export type ViewDesc =
   | { type: 'overview' }
   | { type: 'saved'; camId: string }
-  | { type: 'kind'; kind: 'ortho-overview' | 'isometric' | 'floor-overview'; iso?: number; lower?: boolean }
+  | { type: 'kind'; kind: 'ortho-overview' | 'isometric' | 'floor-overview'; iso?: number; lower?: boolean; ortho?: boolean }
   | { type: 'section'; kind: 'section' | 'elevation' | 'wall-elevation'; section: SectionData; title: string }
-  | { type: 'walk' };
+  | { type: 'walk' }
+  /** Walkthrough path playback, in its own tab. */
+  | { type: 'playback'; pathId: string; title: string };
 
 /** Where the user left a 3D tab's camera. */
 export interface Pose {
@@ -43,11 +45,13 @@ export function descKey(d: ViewDesc, raytrace = false): string {
       case 'saved':
         return `3d:cam:${d.camId}`;
       case 'kind':
-        return d.kind === 'isometric' ? `3d:isometric:${d.iso ?? 0}` : `3d:${d.kind}`;
+        return d.kind === 'isometric' ? `3d:isometric:${d.iso ?? 0}` : `3d:${d.kind}${d.ortho && d.kind === 'floor-overview' ? ':ortho' : ''}`;
       case 'section':
         return `3d:sec:${d.kind}:${d.title}`;
       case 'walk':
         return '3d:walk';
+      case 'playback':
+        return `3d:play:${d.pathId}`;
     }
   })();
   return raytrace ? `rt:${base}` : base;
@@ -73,12 +77,14 @@ export function currentDesc(app: App): ViewDesc | null {
   // A camera or elevation opened while walking is that view, not the walk-through.
   if (app.view3d.mode === 'walk' && (!a || a.kind === 'playback' || a.kind === 'vr')) return { type: 'walk' };
   if (!a) return { type: 'overview' };
+  if (a.kind === 'playback' && a.pathId) return { type: 'playback', pathId: a.pathId, title: a.title };
   if (a.kind === 'playback' || a.kind === 'vr') return null;
   if (a.camId) return { type: 'saved', camId: a.camId };
   if ((a.kind === 'section' || a.kind === 'elevation' || a.kind === 'wall-elevation') && a.section) {
     return { type: 'section', kind: a.kind, section: a.section, title: a.title };
   }
-  if (a.kind === 'ortho-overview' || a.kind === 'floor-overview') return { type: 'kind', kind: a.kind, lower: a.showLowerFloors !== false };
+  if (a.kind === 'floor-overview') return { type: 'kind', kind: a.kind, lower: a.showLowerFloors !== false, ortho: a.ortho || undefined };
+  if (a.kind === 'ortho-overview') return { type: 'kind', kind: a.kind, lower: a.showLowerFloors !== false };
   if (a.kind === 'isometric') return { type: 'kind', kind: 'isometric', iso: a.iso ?? 0 };
   return { type: 'overview' };
 }
@@ -96,15 +102,18 @@ export function describe(app: App, d: ViewDesc, raytrace: boolean): { kind: View
         if (!c) return { kind: 'camera', typeLabel: 'Full Camera', name: null };
         const v = viewOf(c);
         const kind: ViewKind = v === 'section' || v === 'elevation' || v === 'wall-elevation' ? 'elevation' : v === 'camera' ? 'camera' : 'overview';
-        return { kind, typeLabel: chiefLabel(v), name: c.name };
+        // The tool that made it: "Back Clipped Cross Section", "Orthographic Floor Overview"...
+        return { kind, typeLabel: v === 'elevation' ? chiefLabel(v) : toolLabel(c), name: c.name };
       }
       case 'kind': {
         const a = runtime()?.views.active;
         const name = d.kind === 'isometric' && a?.kind === 'isometric' ? a.title.replace(/^Isometric\s*—\s*/, '') : d.kind === 'floor-overview' ? app.level().name : null;
-        return { kind: 'overview', typeLabel: chiefLabel(d.kind), name };
+        return { kind: 'overview', typeLabel: d.kind === 'floor-overview' && d.ortho ? 'Orthographic Floor Overview' : chiefLabel(d.kind), name };
       }
       case 'section':
         return { kind: 'elevation', typeLabel: chiefLabel(d.kind), name: d.title };
+      case 'playback':
+        return { kind: 'walk', typeLabel: 'Walkthrough', name: d.title };
     }
   })();
   if (raytrace) return { kind: 'raytrace', typeLabel: 'Ray Trace', name: out.name ?? out.typeLabel };
@@ -197,7 +206,7 @@ export function applyDesc(app: App, d: ViewDesc): boolean {
       if (!rt) return false;
       if (d.kind === 'ortho-overview') rt.views.orthoOverview();
       else if (d.kind === 'isometric') rt.views.isometric(d.iso ?? 0);
-      else rt.views.floorOverview(d.lower !== false);
+      else rt.views.floorOverview(d.lower !== false, !!d.ortho);
       return true;
     }
     case 'section': {
@@ -205,6 +214,24 @@ export function applyDesc(app: App, d: ViewDesc): boolean {
       rt.views.openSection(d.section, d.kind, d.title);
       return true;
     }
+    case 'playback': {
+      // Back to a walkthrough's tab: it plays again from the start.
+      if (!rt || !findPath(app.store.data, d.pathId)) return false;
+      rt.player.playPath(d.pathId);
+      return true;
+    }
+  }
+}
+
+/**
+ * A saved camera's tab closed (core/ui/views.ts): the cameras feature asks
+ * whether to keep a moved camera's new position [M p.1170].
+ */
+export function savedViewClosed(camId: string, pose: Pose, userMoved: boolean): void {
+  try {
+    runtime()?.views.savedViewClosed(camId, pose, userMoved);
+  } catch (err) {
+    console.error(err);
   }
 }
 

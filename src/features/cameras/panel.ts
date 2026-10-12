@@ -7,8 +7,10 @@ import { registerSidePanel } from '../../core/registry';
 import type { SavedCamera } from '../../core/shared';
 import { formatLength } from '../../core/units';
 import { camerasOf, findCamera, isSectionView, pathsOf, viewLabel, viewOf } from './data';
+import { pathDuration } from './keys';
 import { formatDuration, samplePath, uniqueName } from './math';
 import { runtime } from './runtime';
+import { openCameraSpec } from './spec';
 
 const THUMB_W = 192;
 const THUMB_H = 120;
@@ -166,6 +168,7 @@ function cameraCard(app: App, c: SavedCamera): HTMLElement {
         app.ui.toast(`"${c.name}" updated.`, 'success');
       },
     ),
+    button('Edit…', 'Open its specification dialog', () => openCameraSpec(app, c.id)),
     button('Rename', 'Rename this view', () => void rename(app, c.id)),
   );
   // Overviews have no plan symbol to find.
@@ -239,7 +242,7 @@ registerSidePanel({
       const row = el('div', 'cam-path' + (rt?.player.playingPathId === p.id ? ' active' : ''));
       const info = el('div', 'cam-info');
       const level = app.store.level(p.levelId)?.name ?? '';
-      info.append(el('div', 'cam-name', p.name), el('div', 'cam-meta', `${level} · ${formatLength(s.length)} · ${formatDuration(s.length / Math.max(p.speed, 1))}`));
+      info.append(el('div', 'cam-name', p.name), el('div', 'cam-meta', `${level} · ${formatLength(s.length)} · ${formatDuration(pathDuration(p))}`));
       const actions = el('div', 'cam-actions');
       actions.append(
         rt?.player.playingPathId === p.id
@@ -265,8 +268,8 @@ registerSidePanel({
     recRow.append(
       rt?.recorder.active
         ? button('■ Stop Recording', 'Stop and save the video', () => app.runCommand('cameras.recordStop'), 'danger')
-        : button('● Start Recording', 'Record the 3D view to a WebM video while you orbit or walk', () => app.runCommand('cameras.recordStart')),
-      button('Turntable…', 'Record an orbit around the model', () => app.runCommand('cameras.turntable')),
+        : button('● Record…', 'Record the 3D view to a video while you orbit or walk', () => app.runCommand('cameras.recordStart')),
+      button('Orbital Path', 'Create Orbital Walkthrough Path: a circle around the 3D view’s focal point', () => app.runCommand('cameras.turntable')),
     );
     const expRow = el('div', 'cam-chips');
     expRow.append(

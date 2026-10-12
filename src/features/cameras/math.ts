@@ -314,6 +314,56 @@ export function targetFrom(position: Vec3, heading: number, pitch: number, dista
   };
 }
 
+/** Distance from p to the segment a-b. */
+export function segmentDistance(p: Vec2, a: Vec2, b: Vec2): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const L2 = dx * dx + dy * dy;
+  const t = L2 > 1e-12 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / L2)) : 0;
+  return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+}
+
+/** Do the segments p0-p1 and a-b cross (touching counts)? */
+export function segmentsCross(p0: Vec2, p1: Vec2, a: Vec2, b: Vec2): boolean {
+  const o = (p: Vec2, q: Vec2, r: Vec2): number => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  const d1 = o(a, b, p0);
+  const d2 = o(a, b, p1);
+  const d3 = o(p0, p1, a);
+  const d4 = o(p0, p1, b);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+/**
+ * Camera Bumps Off Walls: does a camera moving from p0 to p1 (plan points)
+ * pass through the wall a-b, or come closer than `radius` to its face?
+ * Moving away from a wall it is already too close to is allowed.
+ */
+/**
+ * Hide Camera-Facing Exterior Walls [M p.1205]: the exterior walls whose
+ * outside faces the eye (plan point). `inside` tells whether a plan point is
+ * inside the building (in a room); a wall's outside is the side that is not.
+ */
+export function facingWalls(walls: { id: string; a: Vec2; b: Vec2; thickness: number }[], inside: (p: Vec2) => boolean, eye: Vec2): string[] {
+  const out: string[] = [];
+  for (const w of walls) {
+    const { n, length } = lineFrame(w.a, w.b);
+    if (length < 1e-6) continue;
+    const mid = { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 };
+    const off = w.thickness / 2 + 3;
+    // The outward normal: away from the rooms.
+    const outward = inside({ x: mid.x + n.x * off, y: mid.y + n.y * off }) ? { x: -n.x, y: -n.y } : n;
+    if ((eye.x - mid.x) * outward.x + (eye.y - mid.y) * outward.y > w.thickness / 2) out.push(w.id);
+  }
+  return out;
+}
+
+export function bumpsWall(p0: Vec2, p1: Vec2, a: Vec2, b: Vec2, thickness: number, radius: number): boolean {
+  const clear = thickness / 2 + radius;
+  const d1 = segmentDistance(p1, a, b);
+  if (d1 < clear && d1 < segmentDistance(p0, a, b) - 1e-6) return true;
+  return segmentsCross(p0, p1, a, b);
+}
+
 /** Horizontal field of view (degrees) for a vertical one at an aspect ratio. */
 export function horizontalFov(verticalDeg: number, aspect: number): number {
   const v = (verticalDeg * Math.PI) / 180;
@@ -328,6 +378,22 @@ export function headingToBearing(heading: number): number {
 
 export function bearingToHeading(bearing: number): number {
   return ((bearing - 90) * Math.PI) / 180;
+}
+
+/**
+ * Chief's Camera Angle of a plan direction: degrees counterclockwise from
+ * the plan's +X axis, as every angle in Chief's dialogs (plan y runs down
+ * the screen here, so up the screen is 90°).
+ */
+export function cameraAngleOf(dir: { x: number; y: number }): number {
+  const a = (Math.atan2(-dir.y, dir.x) * 180) / Math.PI;
+  return Math.round((((a % 360) + 360) % 360) * 1000) / 1000;
+}
+
+/** The plan direction (unit) of a Camera Angle. */
+export function directionOfAngle(angle: number): { x: number; y: number } {
+  const r = (angle * Math.PI) / 180;
+  return { x: Math.cos(r), y: -Math.sin(r) };
 }
 
 /**

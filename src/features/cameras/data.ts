@@ -5,6 +5,7 @@
 import type { Vec2 } from '../../core/geometry';
 import { newId, registerMigration, registerNormalizer, type PlanData } from '../../core/model';
 import type { SavedCamera, Vec3Like } from '../../core/shared';
+import { cleanKey, type KeyFrame } from './keys';
 import { sectionPlane, type SectionSpec } from './math';
 
 /** How a saved camera was made (Chief Architect's camera tools). */
@@ -46,48 +47,127 @@ declare module '../../core/shared' {
     auto?: ElevationSide;
     /** Isometric overviews: which corner (0 front-left, 1 front-right, 2 back-right, 3 back-left). */
     iso?: number;
+    /** Back Clipped Cross Section tool (the spec dialog's title); the clip itself is section.backClip. */
+    backClipped?: boolean;
+    /** Show Shadows (absent = the tool's default: on, except in cut sections). */
+    shadows?: boolean;
+    /** Use Sunlight (absent = on). */
+    sunlight?: boolean;
+    /** Poché on cut surfaces (absent = on for floor overviews and sections). */
+    poche?: boolean;
+    /** Backdrop: generated sky, the plan/detail background colour, or a custom colour. */
+    backdrop?: Backdrop;
+    backdropColor?: string;
+    /** Plan Display: show the symbol on every floor (absent = the view type's default). */
+    allFloors?: boolean;
+    /** Label panel: Suppress Label. */
+    noLabel?: boolean;
+    /** CAMERA panel › Hide Camera-Facing Exterior Walls (3D › Camera View Options). */
+    hideFacing?: boolean;
+    /** CAMERA panel › Clip Surfaces Within: nothing nearer the camera than this is drawn (inches; perspective views). */
+    clipWithin?: number;
   }
 }
+
+/** Camera BACKDROP panel: sky (perspective views only), the plan background, or a custom colour. */
+export type Backdrop = 'sky' | 'plan' | 'custom';
+
+/** A walkthrough path point; a key frame sets the camera from there on (keys.ts). */
+export type WalkPoint = Vec2 & { key?: KeyFrame };
 
 /** A walkthrough path: the camera follows a smooth curve through the points at eye height. */
 export interface WalkPath {
   id: string;
   levelId: string;
   name: string;
-  points: Vec2[];
+  points: WalkPoint[];
   /** Eye height above the floor, inches. */
   eyeHeight: number;
   /** Inches per second. */
   speed: number;
   /** Tilt in degrees (negative looks down). */
   pitch?: number;
+  /** CAMERA panel › Field of View, degrees (absent = the Full Camera default). */
+  fov?: number;
   /** Loop back to the start. */
   closed?: boolean;
+  /**
+   * Orbital walkthrough paths (3D › Walkthroughs › Create Orbital Walkthrough
+   * Path): the camera looks at this plan point, at `focusHeight` above the
+   * path's floor, instead of along the path.
+   */
+  focus?: Vec2;
+  focusHeight?: number;
 }
 
+/**
+ * Plan-wide Camera Tools defaults (Default Settings › Camera Tools): the 3D
+ * View Defaults that affect every 3D view, then the initial attributes of
+ * the views each camera tool makes [M p.1147–1150].
+ */
 export interface CameraDefaults {
+  // 3D View Defaults (all 3D views)
+  /** Camera Bumps Off Walls: Full Cameras and the walk-through stop at walls. */
+  bumpWalls: boolean;
+  /** Always Display Active Cameras: the open camera's plan symbol shows even with its layer off. */
+  alwaysShowActive: boolean;
+  // Full Camera Defaults
   /** Full Camera eye height (Chief: 60"). */
   eyeHeight: number;
   /** Vertical field of view, degrees (Chief: 55°). */
   fov: number;
   /** Tilt, degrees. */
   pitch: number;
-  pathEyeHeight: number;
-  /** Walkthrough speed, inches per second (3 ft/s). */
-  pathSpeed: number;
+  cameraShadows: boolean;
+  // Perspective Floor Overview Defaults
+  floorFov: number;
+  floorLower: boolean;
+  floorPoche: boolean;
+  // Orthographic Full / Floor Overview Defaults
+  orthoShadows: boolean;
+  orthoFloorLower: boolean;
+  orthoFloorPoche: boolean;
+  // Cross Section/Elevation, Back Clipped Cross Section and Wall Elevation Defaults
+  sectionPoche: boolean;
   /** New sections: back clip depth (0 = none) and side clipping. */
   sectionBackClip: number;
   sectionClipSides: boolean;
+  sectionBackdrop: 'plan' | 'custom';
+  sectionBackdropColor: string;
+  backClippedPoche: boolean;
+  wallPoche: boolean;
+  wallBackdrop: 'plan' | 'custom';
+  wallBackdropColor: string;
+  // Walkthrough Path Defaults
+  pathEyeHeight: number;
+  /** Walkthrough speed, inches per second (3 ft/s). */
+  pathSpeed: number;
 }
 
 export const CAMERA_DEFAULTS: CameraDefaults = {
+  bumpWalls: true,
+  alwaysShowActive: true,
   eyeHeight: 60,
   fov: 55,
   pitch: 0,
-  pathEyeHeight: 60,
-  pathSpeed: 36,
+  cameraShadows: true,
+  floorFov: 50,
+  floorLower: true,
+  floorPoche: true,
+  orthoShadows: true,
+  orthoFloorLower: true,
+  orthoFloorPoche: true,
+  sectionPoche: true,
   sectionBackClip: 0,
   sectionClipSides: false,
+  sectionBackdrop: 'plan',
+  sectionBackdropColor: '#ffffff',
+  backClippedPoche: true,
+  wallPoche: true,
+  wallBackdrop: 'plan',
+  wallBackdropColor: '#ffffff',
+  pathEyeHeight: 60,
+  pathSpeed: 36,
 };
 
 declare module '../../core/model' {
@@ -135,6 +215,41 @@ export function viewLabel(v: CameraView): string {
   }
 }
 
+/**
+ * The Chief tool that made a camera, as its specification dialog and view tab
+ * name it ("Full Camera Specification", "Cross Section/Elevation"...).
+ */
+export function toolLabel(c: Pick<SavedCamera, 'kind' | 'view' | 'backClipped'>): string {
+  const v = viewOf(c as SavedCamera);
+  switch (v) {
+    case 'camera':
+      return 'Full Camera';
+    case 'overview':
+      return 'Perspective Full Overview';
+    case 'floor-overview':
+      return c.kind === 'orthographic' ? 'Orthographic Floor Overview' : 'Perspective Floor Overview';
+    case 'ortho-overview':
+      return 'Orthographic Full Overview';
+    case 'isometric':
+      return 'Isometric Overview';
+    case 'section':
+      return c.backClipped ? 'Back Clipped Cross Section' : 'Cross Section/Elevation';
+    case 'elevation':
+      return 'Cross Section/Elevation';
+    case 'wall-elevation':
+      return 'Wall Elevation';
+  }
+}
+
+/** Is the camera's plan symbol shown on every floor (Plan Display › Display on All Floors)? */
+export function onAllFloors(c: SavedCamera): boolean {
+  if (typeof c.allFloors === 'boolean') return c.allFloors;
+  const v = viewOf(c);
+  // Chief: Full Overviews and Cross Section/Elevation symbols show on all floors; Full Cameras,
+  // Floor Overviews and Wall Elevations only on the floor they were made on [M p.1157].
+  return !(v === 'camera' || v === 'floor-overview' || v === 'wall-elevation');
+}
+
 export function camerasOf(d: PlanData): SavedCamera[] {
   return Array.isArray(d.cameras) ? d.cameras : [];
 }
@@ -171,6 +286,14 @@ const v2 = (p: unknown): Vec2 => {
   const q = (p ?? {}) as Partial<Vec2>;
   return { x: num(q.x, 0), y: num(q.y, 0) };
 };
+
+/** A path point from a file: its position and, if it has one, a clean key frame. */
+function walkPoint(p: unknown): WalkPoint {
+  const out: WalkPoint = v2(p);
+  const key = cleanKey((p as { key?: unknown } | null)?.key);
+  if (key) out.key = key;
+  return out;
+}
 
 /** Clip plane of a section camera, derived from its line. */
 export function sectionClip(s: SectionData): SavedCamera['clip'] {
@@ -218,7 +341,7 @@ registerMigration((d) => {
           id: String(p.id ?? `wp${i + 1}`),
           levelId: String(p.levelId ?? d.levels[0]?.id ?? 'L1'),
           name: String(p.name ?? `Path ${i + 1}`),
-          points: Array.isArray(p.points) ? p.points.map(v2) : [],
+          points: Array.isArray(p.points) ? p.points.map(walkPoint) : [],
           eyeHeight: num(p.eyeHeight, CAMERA_DEFAULTS.pathEyeHeight),
           speed: Math.max(1, num(p.speed, CAMERA_DEFAULTS.pathSpeed)),
         };

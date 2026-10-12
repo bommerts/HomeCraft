@@ -203,6 +203,9 @@ export const COMMON_ICONS: Record<string, string> = {
   'cameras.isometric': p('M10 2l7 4v8l-7 4l-7-4V6z', C.paper, C.line, 0.9) + p('M3 6l7 4l7-4M10 10v8', 'none', C.line, 0.9) + p('M3 6l7-4l7 4l-7 4z', C.roof, C.line, 0.9),
   section: elevationHouse() + sectionArrow(),
   'section.backClipped': elevationHouse() + sectionArrow() + l(19, 3, 19, 18, C.red, 1, '1.5 1'),
+  'section-back-clipped': elevationHouse() + sectionArrow() + l(19, 3, 19, 18, C.red, 1, '1.5 1'),
+  'cameras.orthoFloorOverview':
+    p('M3 7v9h14V7z', C.paper, C.line, 0.9) + l(3, 7, 5.5, 4, C.line, 0.7, '1.2 1') + l(5.5, 4, 14.5, 4, C.line, 0.7, '1.2 1') + l(14.5, 4, 17, 7, C.line, 0.7, '1.2 1') + p('M10 7v9M3 11.5h7', 'none', C.line, 0.7),
   'wall-elevation': r(1.5, 5, 17, 12, C.paper, C.line, 1) + r(4, 8, 4, 5, C.glass, C.line, 0.7) + r(11, 8, 4, 9, C.wood, C.line, 0.7) + arrow(10, 2.6, 'down', C.red, 0.55),
   'cameras.elevationFront': elevLetter('F'),
   'cameras.elevationBack': elevLetter('B'),
@@ -210,6 +213,8 @@ export const COMMON_ICONS: Record<string, string> = {
   'cameras.elevationRight': elevLetter('R'),
   'cameras.elevationAll': elevationHouse() + r(0.5, 1, 7.5, 7.5, C.green, C.line, 0.6, 1.2) + t(4.25, 7, 'A', 6.5, '#fff', 800),
   'cameras.save': videoCam(2, 4) + r(11.5, 11.5, 7, 7, C.blue, C.line, 0.8, 1) + r(13, 11.5, 4, 2.5, C.paper, 'none', 0),
+  'view.saveActive': videoCam(2, 4) + r(11.5, 11.5, 7, 7, C.green, C.line, 0.8, 1) + r(13, 11.5, 4, 2.5, C.paper, 'none', 0),
+  'view.editActive': videoCam(2, 4) + r(11, 10.5, 7.5, 8, C.paper, C.line, 0.8, 1) + l(12.5, 13, 17, 13, C.soft, 0.7) + l(12.5, 15.5, 17, 15.5, C.soft, 0.7),
   'cameras.panel': tree(),
   'cameras.exitView': videoCam(2, 5) + cross(15.5, 15.5),
   'cameras.recordStart': recordDot(),

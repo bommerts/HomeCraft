@@ -6,6 +6,7 @@ import type { DrawingBuilder, EntityRef } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
 import type { Vec3Like } from '../../core/shared';
 import type { CameraView, SectionData, WalkPath } from './data';
+import { isKeyFrame, pathTracks } from './keys';
 import { catmullRom, horizontalFov, lineFrame, pointAtDistance, samplePath, sectionDirection } from './math';
 
 export const INK = '#26303c';
@@ -149,7 +150,11 @@ export function drawSectionMarker(
 }
 
 /** A walkthrough path: the smooth route with direction chevrons, a start dot and an end arrow. */
-export function drawWalkPath(d: DrawingBuilder, path: Pick<WalkPath, 'points' | 'closed' | 'name'>, opts: { zoom: number; ref?: EntityRef | null; active?: boolean; preview?: boolean }): void {
+export function drawWalkPath(
+  d: DrawingBuilder,
+  path: Pick<WalkPath, 'points' | 'closed' | 'name'> & Partial<Pick<WalkPath, 'eyeHeight' | 'speed' | 'pitch' | 'focus'>>,
+  opts: { zoom: number; ref?: EntityRef | null; active?: boolean; preview?: boolean },
+): void {
   const s = symbolScale(opts.zoom);
   const color = opts.active ? ACTIVE : PATH;
   const pts = path.points;
@@ -177,6 +182,30 @@ export function drawWalkPath(d: DrawingBuilder, path: Pick<WalkPath, 'points' | 
     }
     d.circle(pts[0], 3.5 * s, { fill: color, stroke: { color: '#ffffff', width: 1 } });
     for (let i = 1; i < pts.length; i++) d.circle(pts[i], 1.8 * s, { fill: '#ffffff', stroke: { color, width: 0.75 } });
+    if (pts.length >= 2 && !path.focus && pts.some((p) => isKeyFrame(p.key))) drawKeyFrames(d, path, s, color);
     if (path.name && !opts.preview) d.text({ x: pts[0].x, y: pts[0].y - 9 * s }, path.name, { size: 6 * s, color, bg: 'rgba(255,255,255,0.75)' });
+  });
+}
+
+/**
+ * Key frames [M p.1268]: a small camera on the path at each key frame,
+ * pointed along its Camera Angle (relative to the path), with its number.
+ */
+function drawKeyFrames(d: DrawingBuilder, path: Pick<WalkPath, 'points' | 'closed'> & Partial<Pick<WalkPath, 'eyeHeight' | 'speed' | 'pitch'>>, s: number, color: string): void {
+  const sampled = samplePath(path.points, { closed: !!path.closed, step: 6 });
+  if (sampled.length <= 0) return;
+  const tracks = pathTracks({ points: path.points, eyeHeight: path.eyeHeight ?? 60, speed: path.speed ?? 36, pitch: path.pitch, closed: path.closed }, sampled);
+  path.points.forEach((pt, i) => {
+    if (!isKeyFrame(pt.key)) return;
+    const at = tracks.frameDists[i] ?? 0;
+    const { tangent } = pointAtDistance(sampled, Math.min(at + 0.5, sampled.length));
+    // Counterclockwise in plan is clockwise in these y-down coordinates.
+    const a = Math.atan2(tangent.y, tangent.x) - ((tracks.angle(at) * Math.PI) / 180);
+    const f = { x: Math.cos(a), y: Math.sin(a) };
+    const r = { x: -f.y, y: f.x };
+    const L = (lx: number, ly: number): Vec2 => add(add(pt, mul(f, lx * s)), mul(r, ly * s));
+    d.polygon([L(-11, -5), L(0, -5), L(0, 5), L(-11, 5)], { fill: '#ffffff', stroke: { color, width: 1.25 } });
+    d.polygon([L(0, -2), L(5, -4.5), L(5, 4.5), L(0, 2)], { fill: color, stroke: { color, width: 0.75 } });
+    d.text(L(-5.5, 0), String(i + 1), { size: 6 * s, color, bold: true });
   });
 }

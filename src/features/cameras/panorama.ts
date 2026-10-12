@@ -16,37 +16,15 @@ void main() {
 }
 `;
 
+// three's own tone-mapping functions (ACES, AgX, Neutral), so the panorama
+// matches the 3D view whichever one the rendering settings choose.
 const FRAGMENT = /* glsl */ `
+#include <common>
+#include <tonemapping_pars_fragment>
 uniform samplerCube tCube;
 uniform float uYaw;
-uniform float uExposure;
 uniform int uToneMap;
 varying vec2 vUv;
-const float PI = 3.141592653589793;
-
-vec3 RRTAndODTFit(vec3 v) {
-  vec3 a = v * (v + 0.0245786) - 0.000090537;
-  vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
-  return a / b;
-}
-
-vec3 acesFilmic(vec3 color) {
-  const mat3 ACESInputMat = mat3(
-    vec3(0.59719, 0.07600, 0.02840),
-    vec3(0.35458, 0.90834, 0.13383),
-    vec3(0.04823, 0.01566, 0.83777)
-  );
-  const mat3 ACESOutputMat = mat3(
-    vec3( 1.60475, -0.10208, -0.00327),
-    vec3(-0.53108,  1.10813, -0.07276),
-    vec3(-0.07367, -0.00605,  1.07602)
-  );
-  color *= uExposure / 0.6;
-  color = ACESInputMat * color;
-  color = RRTAndODTFit(color);
-  color = ACESOutputMat * color;
-  return clamp(color, 0.0, 1.0);
-}
 
 vec3 toSRGB(vec3 c) {
   c = clamp(c, 0.0, 1.0);
@@ -59,11 +37,28 @@ void main() {
   float lat = (vUv.y - 0.5) * PI;
   vec3 dir = vec3(cos(lat) * sin(lon), sin(lat), -cos(lat) * cos(lon));
   vec3 c = textureCube(tCube, dir).rgb;
-  if (uToneMap == 1) c = acesFilmic(c);
-  else c = clamp(c * uExposure, 0.0, 1.0);
+  if (uToneMap == 1) c = ACESFilmicToneMapping(c);
+  else if (uToneMap == 2) c = AgXToneMapping(c);
+  else if (uToneMap == 3) c = NeutralToneMapping(c);
+  else c = c * toneMappingExposure;
   gl_FragColor = vec4(toSRGB(c), 1.0);
 }
 `;
+
+const TONE_MAPS = new Map<THREE.ToneMapping, number>([
+  [THREE.ACESFilmicToneMapping, 1],
+  [THREE.AgXToneMapping, 2],
+  [THREE.NeutralToneMapping, 3],
+]);
+
+/**
+ * Cube face size for a panorama: half again the equator's resolution (so
+ * the faces are never magnified, and the poles and face seams stay
+ * smooth), within what the GPU and memory allow.
+ */
+export function cubeFaceSize(face: number, maxCubemapSize: number): number {
+  return Math.max(Math.min(face, maxCubemapSize), Math.min(Math.round(face * 1.5), 2048, maxCubemapSize));
+}
 
 export const PANORAMA_SIZES = [
   { value: '2048', label: '2048 × 1024 (preview)' },
@@ -86,7 +81,14 @@ export async function renderPanorama(app: App, position: THREE.Vector3, yaw: num
   const r = v.renderer;
   const size = panoramaSize(Math.min(width, maxPanoramaWidth(r)));
   v.ensureBuilt();
-  const cubeTarget = new THREE.WebGLCubeRenderTarget(size.face, { type: THREE.HalfFloatType, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+  // Mipmapped (trilinear) faces: no aliasing where many face pixels fall into one image pixel.
+  const face = cubeFaceSize(size.face, r.capabilities.maxCubemapSize);
+  const cubeTarget = new THREE.WebGLCubeRenderTarget(face, {
+    type: THREE.HalfFloatType,
+    generateMipmaps: true,
+    minFilter: THREE.LinearMipmapLinearFilter,
+    magFilter: THREE.LinearFilter,
+  });
   const cubeCam = new THREE.CubeCamera(2, 60000, cubeTarget);
   cubeCam.position.copy(position);
   const target = new THREE.WebGLRenderTarget(size.width, size.height, { type: THREE.UnsignedByteType, depthBuffer: false, generateMipmaps: false });
@@ -94,8 +96,8 @@ export async function renderPanorama(app: App, position: THREE.Vector3, yaw: num
     uniforms: {
       tCube: { value: cubeTarget.texture },
       uYaw: { value: yaw },
-      uExposure: { value: r.toneMappingExposure },
-      uToneMap: { value: r.toneMapping === THREE.ACESFilmicToneMapping ? 1 : 0 },
+      toneMappingExposure: { value: r.toneMappingExposure },
+      uToneMap: { value: TONE_MAPS.get(r.toneMapping) ?? 0 },
     },
     vertexShader: VERTEX,
     fragmentShader: FRAGMENT,
