@@ -1620,8 +1620,21 @@ registerTool({
   order: 16,
   icon: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 1.5 L3 13 L6 10 L8.5 15 L10.5 14 L8 9 L12.5 9 Z" fill="currentColor"/></svg>',
   cursor: 'default',
-  hint: () =>
-    'Click to select (Shift adds). Drag to move; drag empty space to marquee-select (left→right: inside, right→left: touching). Delete removes, R rotates, arrows nudge.',
+  // Chief's Active Status: the selected object's type or "N objects selected", else the tool's name and description.
+  hint: (app) => {
+    const sel = app.selection;
+    if (sel.length === 1) {
+      let t = sel[0].type;
+      try {
+        t = entityTypes.get(sel[0].type)?.title(app, sel[0].id) ?? t;
+      } catch {
+        // keep the type id
+      }
+      return `${t} selected`;
+    }
+    if (sel.length > 1) return `${sel.length} objects selected`;
+    return 'Select Objects: select, move and edit objects (Space)';
+  },
   pointerDown: (app, e) => app.editor.selectDown(e),
   pointerMove: (app, e) => app.editor.selectMove(e),
   pointerUp: (app, e) => app.editor.selectUp(e),

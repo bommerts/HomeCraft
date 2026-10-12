@@ -143,6 +143,8 @@ export class Shell implements Ui {
   }
 
   private updateSelectionStatus(): void {
+    // The selection shows in Active Status (the Select tool's hint).
+    if (this.app.tool === 'select') this.app.editor.updateStatus();
     const el = document.querySelector('#status-sel');
     if (!el) return;
     const sel = this.app.selection;

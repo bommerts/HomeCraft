@@ -4,8 +4,10 @@
 // View Window Size, Render Status. Which fields show is a preference
 // (right-click the status bar), as in Chief's Preferences > Appearance.
 //
-// The shell keeps writing #status-hint, #status-sel and #status-coords;
-// this module lays out those and the other fields.
+// The shell keeps writing #status-hint and #status-coords; this module lays
+// out those and the other fields. Outside the plan, Active Status describes
+// the active view (3D navigation, layout, Materials List) and the plan's
+// coordinates are hidden.
 
 import type { App } from '../app';
 import { layers as layerRegistry } from '../registry';
@@ -13,6 +15,8 @@ import { layersOf } from '../edit-tools-builtin';
 import { activeViewType } from './chief-toolbars';
 import { focusedView } from './chief-commands';
 import { openContextMenu, setContextStatusSink } from './contextmenu';
+import { onDialogStackChange } from './dialog';
+import { currentSheet, onLayoutState, sheetIndex } from '../../features/layout/state';
 
 export interface StatusField {
   id: string;
@@ -22,7 +26,6 @@ export interface StatusField {
 
 /** Fields in Chief's order. */
 export const STATUS_FIELDS: StatusField[] = [
-  { id: 'sel', label: 'Selected Objects', default: true },
   { id: 'floor', label: 'Floor Level / Layout Page', default: true },
   { id: 'layer', label: 'Object Layer', default: true },
   { id: 'group', label: 'Object Drawing Group', default: false },
@@ -78,9 +81,14 @@ export class StatusBar {
       ]);
     });
     setContextStatusSink((t) => this.setHelp(t));
+    // A button that opened a dialog never sees the pointer leave: drop its hover help.
+    onDialogStackChange(() => this.setHelp(null));
     app.editor.onSelectionChange(() => this.schedule());
     app.store.onChange(() => this.schedule());
     app.prefs.onChange(() => this.schedule());
+    app.editor.onToolChange(() => this.schedule());
+    app.views?.onChange(() => this.schedule());
+    onLayoutState(() => this.schedule());
     const ro = new ResizeObserver(() => this.schedule());
     ro.observe(app.editor.canvas);
     ro.observe(app.view3d.renderer.domElement);
@@ -129,7 +137,19 @@ export class StatusBar {
     const levels = app.store.data.levels;
     const first = Math.max(0, levels.findIndex((l) => l.kind === 'floor'));
     const n = levels.findIndex((l) => l.id === lv.id) - first + 1;
-    this.setField('floor', view === 'layout' ? 'Layout' : `Floor ${n}`);
+    let floorText = `Floor ${n}`;
+    if (view === 'layout') {
+      const sheet = currentSheet(app);
+      floorText = sheet ? `Page ${sheetIndex(app, sheet.id) + 1}` : 'Page';
+    }
+    this.setField('floor', floorText);
+    // Active Status for views without the plan editor's hint.
+    const viewHint = this.viewHint(view);
+    if (viewHint !== null) app.ui.setHint(viewHint);
+    else if (this.lastView !== view) app.editor.updateStatus();
+    this.lastView = view;
+    const coords = this.fields.get('coords')!;
+    if (view !== 'plan') coords.textContent = '';
     this.fields.get('floor')!.title = `Floor Level: ${lv.name}`;
     // Object Layer
     const sel = app.selection;
@@ -150,8 +170,25 @@ export class StatusBar {
     this.setField('size', pane.clientWidth ? `${pane.clientWidth} × ${pane.clientHeight}` : '');
     // Render status
     this.setField('render', view === '3d' ? (app.layout === 'walk' ? 'Walkthrough' : 'Finished Rendering') : '');
-    for (const [id, f] of this.fields) f.hidden = !shown.has(id) || (!f.textContent && id !== 'coords');
+    for (const [id, f] of this.fields) f.hidden = !shown.has(id) || (!f.textContent && (id !== 'coords' || view !== 'plan'));
     void this.host;
+  }
+
+  private lastView = '';
+
+  /** Active Status text for a non-plan view, or null in the plan (the editor's tool hint). */
+  private viewHint(view: string): string | null {
+    const app = this.app;
+    if (view === 'plan') return null;
+    if (view === '3d') {
+      if (app.tool !== 'select') return null; // the Material Painter and other 3D tools keep their own hint
+      if (app.selection.length) return null; // "<Object> selected" (the Select tool's hint)
+      if (app.views?.active.kind === 'walk') return 'Full Camera: W A S D or the arrow keys move, the mouse looks around, Shift runs, Esc releases the mouse.';
+      return '3D view: drag to move the camera (Mouse-Orbit, Mouse-Pan, Mouse-Dolly on the 3D toolbar), wheel to zoom; click an object to select it, double-click to open it.';
+    }
+    if (view === 'layout') return 'Layout: send views to the page from the plan or 3D (Send to Layout); Page Up / Page Down change pages.';
+    if (view === 'materials-list') return 'Materials List: edit unit costs, markup and notes in the table; Export saves it as a spreadsheet.';
+    return null;
   }
 }
 
