@@ -75,3 +75,10 @@ export const LIB_ICONS = {
   page: svg('<path d="M3 1.5h7l3 3v10H3z" fill="#fff" stroke="#55606d"/><path d="M10 1.5v3h3" fill="none" stroke="#55606d"/><rect x="4.5" y="6" width="7" height="4.5" fill="#cfe2f7" stroke="#3b6fb6" stroke-width=".7"/>'),
   planView: svg('<rect x="1.5" y="1.5" width="13" height="13" fill="#fff" stroke="#3b6fb6"/><path d="M4 4h8v8H4z" fill="none" stroke="#6b7f99"/><path d="M4 8h8M8 8v4" stroke="#6b7f99"/><path d="M10.5 11.5l3-3" stroke="#3b6fb6" stroke-width="1.4"/>'),
 };
+
+/** Tree expand arrows (9 x 9 triangles in the muted text colour): closed points right, open points down. */
+export function twisty(open: boolean): string {
+  return open
+    ? '<svg viewBox="0 0 9 9" width="9" height="9" aria-hidden="true"><path d="M1 2.5h7L4.5 7z" fill="currentColor"/></svg>'
+    : '<svg viewBox="0 0 9 9" width="9" height="9" aria-hidden="true"><path d="M2.5 1v7L7 4.5z" fill="currentColor"/></svg>';
+}

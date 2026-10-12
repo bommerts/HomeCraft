@@ -411,9 +411,11 @@
 
 .cdlg-twisty {
   flex: none;
-  width: 14px;
-  text-align: center;
-  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
   color: var(--cd-muted);
 }
 

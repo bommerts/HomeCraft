@@ -233,12 +233,13 @@
 }
 
 .lb-arrow {
-  display: inline-block;
-  width: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
   flex: none;
-  color: #8a8a8a;
-  font-size: 10px;
-  text-align: center;
+  color: var(--text-muted, #6b6b6b);
 }
 
 .lb-node-icon {

@@ -13,6 +13,7 @@ import { getApp, type App } from '../app';
 import { defaultsSections } from '../registry';
 import { dialogButton, openFrame } from './dialog';
 import { PaneledDialog } from './paneled';
+import { twisty } from './view-icons';
 import { buildDefaultsTree, filterDefaultsTree, findDefaultsNode, sectionIdsUnder, type DefaultsNode } from './settings-trees';
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -123,7 +124,7 @@ export function openDefaults(filter?: string, app: App = getApp()): void {
     frame.close();
     defaultsOpen = false;
   };
-  const frame = openFrame({ title: 'Default Settings', key: 'default-settings', className: 'cdlg-defaults', width: 440, height: 540, resizable: true, onCancel: close, onHelp: () => help() });
+  const frame = openFrame({ title: 'Default Settings', key: 'default-settings', className: 'cdlg-defaults', width: 440, height: 640, resizable: true, onCancel: close, onHelp: () => help() });
   const search = h('input', 'fld-input cdlg-search');
   search.type = 'search';
   search.placeholder = 'Search';
@@ -164,7 +165,8 @@ export function openDefaults(filter?: string, app: App = getApp()): void {
       const row = h('div', 'cdlg-tree-item');
       row.setAttribute('role', 'treeitem');
       row.style.paddingLeft = `${4 + r.depth * 16}px`;
-      const tw = h('span', 'cdlg-twisty', r.node.children.length ? (searching || expanded.has(r.key) ? '▾' : '▸') : '');
+      const tw = h('span', 'cdlg-twisty');
+      if (r.node.children.length) tw.innerHTML = twisty(searching || expanded.has(r.key));
       if (r.node.children.length) row.setAttribute('aria-expanded', String(searching || expanded.has(r.key)));
       tw.addEventListener('click', (e) => {
         e.stopPropagation();

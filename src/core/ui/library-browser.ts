@@ -19,7 +19,7 @@
 import './css/browsers.css';
 import type { App } from '../app';
 import { registerSidePanel } from '../registry';
-import { LIB_ICONS } from './view-icons';
+import { LIB_ICONS, twisty } from './view-icons';
 import { popMenu } from './popmenu';
 import { sideWindowHooks } from './sidewindows';
 import { ancestors, buildTree, countItems, filterItems, findFolder, ROOT_NAMES, type LibFolder, type LibItem } from './library-data';
@@ -397,7 +397,8 @@ class LibraryBrowser {
       row.style.paddingLeft = `${4 + depth * 14}px`;
       if (f.children.length) row.setAttribute('aria-expanded', String(open));
       row.title = `${f.name} (${countItems(f)} items)`;
-      const arrow = el('span', 'lb-arrow', f.children.length ? (open ? '▾' : '▸') : '');
+      const arrow = el('span', 'lb-arrow');
+      if (f.children.length) arrow.innerHTML = twisty(open);
       arrow.addEventListener('click', (e) => {
         e.stopPropagation();
         this.toggleNode(f.key);

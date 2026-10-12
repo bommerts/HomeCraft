@@ -22,7 +22,15 @@ const curvedWall = (fill: string = C.greyL): string => p('M2 16A10 10 0 0 1 18 1
 
 // ---- railings, decks, fences
 
-const railing = (): string => p('M1.5 5h17', 'none', C.woodD, 2) + p('M3 5v12M6.5 5v12M10 5v12M13.5 5v12M17 5v12', 'none', C.wood, 1.4) + p('M1.5 15h17', 'none', C.woodD, 1.4);
+// Railing: tall newel posts at the ends, a rounded handrail and thin balusters (distinct from the stud frame).
+const railing = (): string =>
+  p('M3 6.5Q10 3.5 17 6.5', 'none', C.woodD, 2.2) +
+  p('M6.5 7v9M9 6.5v9.5M11.5 6.5v9.5M14 7v9', 'none', C.soft, 1) +
+  p('M3 16h14', 'none', C.woodD, 1.2) +
+  r(1.5, 4, 3, 14, C.wood, C.line, 0.8) +
+  r(15.5, 4, 3, 14, C.wood, C.line, 0.8) +
+  c(3, 3.3, 1.6, C.woodD, C.line, 0.6) +
+  c(17, 3.3, 1.6, C.woodD, C.line, 0.6);
 const deck = (): string =>
   p('M1.5 9l7-4l10 4l-7 5z', C.wood, C.line, 0.9) + p('M4 7.6l10 4M6.3 6.3l10 4', 'none', C.woodD, 0.6) + p('M11.5 14v3.5M18.5 9v3.5M1.5 9v3.5', 'none', C.woodD, 1.2) + p('M11.5 14L1.5 9', 'none', C.line, 0.8) + p('M11.5 11l7-4.5', 'none', C.woodD, 1.6);
 const porch = (): string => p('M2 9h16v8H2z', C.wood, C.line, 0.9) + p('M1 9l9-6l9 6z', C.roof, C.line, 0.9) + p('M4 9v8M16 9v8', 'none', C.paper, 1.6) + p('M4 9v8M16 9v8', 'none', C.line, 0.4);
@@ -91,7 +99,13 @@ const ramp = (): string => p('M2 17h16V7z', C.concrete, C.line, 1) + arrow(9, 9.
 
 // ---- framing
 
-const studFrame = (): string => p('M2 3h16M2 17h16', 'none', C.woodD, 1.8) + p('M3.5 3v14M8 3v14M12.5 3v14M17 3v14', 'none', C.wood, 1.8) + p('M3.5 3v14M8 3v14M12.5 3v14M17 3v14', 'none', C.line, 0.3);
+// Stud wall frame: double top plate, a header over an opening, studs and a diagonal brace.
+const studFrame = (): string =>
+  p('M1.5 2.5h17M1.5 4.5h17M1.5 17.5h17', 'none', C.woodD, 1.6) +
+  p('M2.5 4.5v13M17.5 4.5v13M7 4.5v13', 'none', C.wood, 1.8) +
+  r(9.5, 5.5, 6.5, 2.5, C.woodD, C.line, 0.6) +
+  p('M10 8v9.5M15.5 8v9.5', 'none', C.wood, 1.6) +
+  p('M2.5 16.5L7 6', 'none', C.red, 1.1);
 const beam = (): string => p('M1.5 8l4-3h13l-4 3z', C.wood, C.line, 0.9) + p('M1.5 8h13v5h-13z', C.wood, C.line, 0.9) + p('M14.5 8l4-3v5l-4 3z', C.woodD, C.line, 0.9) + p('M3 10.5h10', 'none', C.woodD, 0.6);
 const post = (): string => p('M7 4l2-1.5h4L11 4z', C.wood, C.line, 0.9) + r(7, 4, 4, 14, C.wood, C.line, 0.9) + p('M11 4l2-1.5v14L11 18z', C.woodD, C.line, 0.9) + p('M8 7v8', 'none', C.woodD, 0.6);
 const framingPlan = (): string => r(1.5, 1.5, 17, 17, C.paper, C.line, 1) + p('M4.5 1.5v17M7.5 1.5v17M10.5 1.5v17M13.5 1.5v17M16.5 1.5v17', 'none', C.wood, 1.2);

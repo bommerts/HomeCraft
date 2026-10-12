@@ -31,7 +31,7 @@ import { getLayout, setCurrentSheet, currentSheet } from '../../features/layout/
 import { openSchedulesDialog } from '../../features/schedules/index';
 import { popMenu, type PopItem } from './popmenu';
 import { sideWindowHooks } from './sidewindows';
-import { LIB_ICONS, VIEW_ICONS } from './view-icons';
+import { LIB_ICONS, VIEW_ICONS, twisty } from './view-icons';
 
 interface PNode {
   key: string;
@@ -474,7 +474,8 @@ class ProjectBrowser {
       r.dataset.key = n.key;
       r.style.paddingLeft = `${4 + depth * 14}px`;
       if (hasKids) r.setAttribute('aria-expanded', String(open));
-      const arrow = el('span', 'lb-arrow', hasKids && n.children!.length ? (open ? '▾' : '▸') : '');
+      const arrow = el('span', 'lb-arrow');
+      if (hasKids && n.children!.length) arrow.innerHTML = twisty(open);
       arrow.addEventListener('click', (e) => {
         e.stopPropagation();
         this.toggle(n.key);
