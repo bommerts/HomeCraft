@@ -92,7 +92,10 @@ registerEntityType({
   },
   exists: (app, id) => !!findLine(app.store.data, id),
   levelOf: (app, id) => findLine(app.store.data, id)?.levelId,
-  layerOf: () => 'framing-lines',
+  layerOf: (app, id) => {
+    const k = findLine(app.store.data, id)?.kind;
+    return k === 'bearing-line' || k === 'joist-direction' || k === 'reference-marker' ? 'framing-lines' : 'framing';
+  },
   remove(d, id) {
     if (d.framingLines) d.framingLines = d.framingLines.filter((l) => l.id !== id);
   },

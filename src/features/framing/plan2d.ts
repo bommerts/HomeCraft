@@ -139,7 +139,7 @@ function noteBoxes(n: DirectionNote, at: Vec2, zoom: number): Vec2[][] {
   const ang = upright(dir);
   const offset = scale(perp({ x: Math.cos(ang), y: Math.sin(ang) }), -6);
   return [
-    segmentBox(sub(at, scale(dir, half)), add(at, scale(dir, half)), 3),
+    segmentBox(sub(at, scale(dir, half)), add(at, scale(dir, half)), 4),
     textCorners({ at: add(at, offset), text: n.label, size: NOTE_SIZE, angle: ang, align: 'center', baseline: 'bottom' }, zoom, 1.5),
   ];
 }
@@ -187,7 +187,7 @@ function textObstacles(app: App, prims: Prim[], zoom: number, print: boolean): V
   for (const p of prims) {
     if (p.k !== 'text' || !p.text.trim()) continue;
     if (!print && p.layer && !app.isLayerVisible(p.layer)) continue;
-    out.push(textCorners(p, zoom));
+    out.push(textCorners(p, zoom, 1));
   }
   return out;
 }
@@ -202,8 +202,9 @@ export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts:
   const model = framingModel(app);
   const members = model.members.filter((m) => m.planLevelId === level.id);
   if (!members.length && !model.notes.some((n) => n.planLevelId === level.id)) return;
+  // Stored members, and the members of drawn trusses and blocking runs, select on their own.
   const drawMember = (m: Member, fn: () => void): void => {
-    if (m.storedId) d.with({ ref: m.ref ?? null, pick: 1 }, fn);
+    if (m.storedId || m.owner?.startsWith('line:')) d.with({ ref: m.ref ?? null, pick: 1 }, fn);
     else fn();
   };
 
@@ -408,12 +409,15 @@ export function framingLineLabel(app: App, l: FramingLine): string | null {
   }
 }
 
+/** Framing lines that steer automatic framing (shown in every view); trusses and blocking runs are framing (Framing layer). */
+const DIRECTIVE = new Set<FramingLine['kind']>(['bearing-line', 'joist-direction', 'reference-marker']);
+
 /** The 'framing-lines' drawer: framing objects drawn with the Build > Framing tools. */
 export function drawFramingLines(app: App, d: DrawingBuilder, level: Level, opts: DrawOptions): void {
   if (opts.ghost) return;
   for (const l of linesOf(app.store.data)) {
     if (l.levelId !== level.id) continue;
-    d.with({ layer: 'framing-lines', ref: lineRef(l.id), pick: 3 }, () => {
+    d.with({ layer: DIRECTIVE.has(l.kind) ? 'framing-lines' : 'framing', ref: lineRef(l.id), pick: 3 }, () => {
       // An invisible wide hit line so thin lines are easy to click.
       if (!opts.print && l.kind !== 'reference-marker') d.line(l.a, l.b, { color: 'rgba(0,0,0,0)', width: 6 });
       drawFramingLine(d, l, framingLineLabel(app, l), opts.zoom);

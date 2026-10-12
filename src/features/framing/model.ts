@@ -132,7 +132,14 @@ function trussTally(members: Member[]): { label: string; span: number; count: nu
 /** The plan's framing: live automatic framing, stored framing and drawn framing. */
 export function buildFraming(store: PlanStore, app?: App, derived: DerivedFraming = deriveFraming(store, app)): FramingModel & { bays: Map<string, Bay[]> } {
   const s = framingSettings(store.data.settings);
-  const live = (owner: string | undefined): boolean => isLive(store, s, owner);
+  const stored = new Set(storedOf(store.data).map((m) => m.owner));
+  const live = (owner: string | undefined): boolean => {
+    const a = assemblyOf(owner);
+    if (!a) return true;
+    if (!s.framingAuto[a]) return false;
+    // A retained owner with nothing stored (a wall split off a retained one) keeps rebuilding.
+    return !isRetained(store.data, owner!) || !stored.has(owner);
+  };
   const members: Member[] = derived.members.filter((m) => live(m.owner));
   const storedOwners = new Set<string>();
   for (const sm of storedOf(store.data)) {

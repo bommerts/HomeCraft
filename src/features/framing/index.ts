@@ -22,6 +22,7 @@ import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { EntityRef } from '../../core/drawing';
 import { pointInPolygon } from '../../core/geometry';
+import { clipLine } from './poly';
 import type { PlanData } from '../../core/model';
 import {
   layers,
@@ -373,6 +374,7 @@ registerProps({
       panel: 'Structure',
       order: 60,
       fields: [
+        { kind: 'checkbox', label: 'Retain Wall Framing', value: !!w.retainFraming, set: (on: boolean) => setRetained(app, owner, on) },
         {
           kind: 'checkbox',
           label: 'Bearing Wall',
@@ -388,8 +390,6 @@ registerProps({
               }
             }),
         },
-        { kind: 'info', label: '', value: 'Joists of the platforms over this wall lap or butt on it instead of spanning across.' },
-        { kind: 'checkbox', label: 'Retain Wall Framing', value: !!w.retainFraming, set: (on: boolean) => setRetained(app, owner, on) },
       ] as Field[],
     };
     if (!isFramedWall(d, w)) return [structure, { title: 'Framing', order: 60, collapsed: true, fields: [{ kind: 'info', label: 'Framing', value: 'Not stud-framed' }] }];
@@ -459,7 +459,15 @@ registerProps({
     const store = app.store;
     const s = framingSettings(store.data.settings);
     const model = framingModel(app);
-    const ms = model.members.filter((m) => m.ref?.type === 'room' && m.ref.id === room.id);
+    // Joists that pass over the room (they may run on across other rooms).
+    const overRoom = (m: Member): boolean => {
+      const a = { x: m.a.x, y: m.a.z };
+      const L = memberRun(m);
+      if (L < 1) return false;
+      const dir = { x: (m.b.x - m.a.x) / L, y: (m.b.z - m.a.z) / L };
+      return clipLine(a, dir, room.center).some((iv) => Math.min(L, iv.t1) - Math.max(0, iv.t0) > 6);
+    };
+    const ms = model.members.filter((m) => (m.role === 'floor-joist' || m.role === 'ceiling-joist') && (m.owner === `floor:${level.id}` || m.owner === `ceiling:${level.id}`) && overRoom(m));
     const fields: Field[] = [];
     // The bay of a platform the room is in: its direction and longest span.
     const bayAt = (owner: string) => {
@@ -480,7 +488,7 @@ registerProps({
         fields.push({
           kind: 'info',
           label: 'Long span',
-          value: `Over the typical ${formatLength(Math.round(max))} for ${lumber(size).label} @ ${spacing}". Specify a Bearing Wall below, or draw a beam or Bearing Line.`,
+          value: `Over the typical ${formatLength(Math.round(max))} for ${lumber(size).label} @ ${spacing}". Specify a Bearing Wall ${kind === 'floor' ? 'on the floor below' : 'on this floor'}, or draw a beam or a Bearing Line.`,
         });
       }
     };

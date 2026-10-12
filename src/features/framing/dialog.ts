@@ -147,7 +147,8 @@ function levelPanel(app: App, level: Level, s: FramingSettings): PanelDef {
     groups.push({ title: `Subfloor of ${level.name}${below ? ` (framed on ${below.name})` : ''}`, fields });
   }
   const pc = platformSettings(s, level, 'ceiling');
-  groups.push({
+  // A floor whose rooms all have a floor above has no ceiling platform (the top floor always shows one).
+  if (derivedFraming(app).bays.has(`ceiling:${level.id}`) || !store.levelAbove(level.id)) groups.push({
     title: `Ceiling Above ${level.name}`,
     fields: [
       { kind: 'select', label: 'Ceiling joists', value: pc.size, options: lumberOptions, set: (v) => setLevel(app, level.id, 'ceilingSize', v, s.ceilingJoistSize) },
@@ -157,6 +158,10 @@ function levelPanel(app: App, level: Level, s: FramingSettings): PanelDef {
       { kind: 'info', label: 'Where', value: 'Rooms with nothing above them and no roof trusses.' },
     ],
   });
+  if (!groups.length) {
+    const above = store.levelAbove(level.id);
+    return { name: level.name, note: above ? `This floor has no floor or ceiling platform of its own. ${above.name}'s subfloor bears on its walls: see the ${above.name} panel.` : 'This floor has no floor or ceiling platform.' };
+  }
   return { name: level.name, groups };
 }
 
@@ -256,8 +261,8 @@ function panels(app: App, once: Record<Assembly, boolean> & { floorLevel: string
           title: 'Studs',
           fields: [
             spacingField('Spacing (on center)', s.studSpacing, set('studSpacing')),
-            { kind: 'select', label: 'Exterior wall studs', value: s.exteriorStudSize, options: studOptions('Automatic (wall type, else 2x6 in walls 6" or thicker)'), set: set('exteriorStudSize') },
-            { kind: 'select', label: 'Interior wall studs', value: s.interiorStudSize, options: studOptions('Automatic (wall type, else 2x4)'), set: set('interiorStudSize') },
+            { kind: 'select', label: 'Exterior wall studs', value: s.exteriorStudSize, options: studOptions('Automatic (wall type or thickness)'), set: set('exteriorStudSize') },
+            { kind: 'select', label: 'Interior wall studs', value: s.interiorStudSize, options: studOptions('Automatic (wall type or thickness)'), set: set('interiorStudSize') },
             { kind: 'info', label: 'Wall types', value: "A wall type's framing layer sets its stud size and spacing." },
           ],
         },
