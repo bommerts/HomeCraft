@@ -10,7 +10,9 @@
 //   to the site's floor. Other lines are split by running each floor alone;
 //   what no single floor accounts for comes from floors working together
 //   (floor joists need the walls below) and goes to the upper floor of the
-//   pair that produces it. "Current floor" is the all-floors list restricted
+//   pair that produces it. An estimator that knows the floor of each line
+//   (estimateByLevel: framing members know theirs) has those lines listed on
+//   that floor as they are. "Current floor" is the all-floors list restricted
 //   to that floor, like Chief's Restrict to Floor.
 // - Selection: the selected items alone (and the walls hosting selected doors
 //   and windows as context that is not counted). Site items (paving, fences)
@@ -259,6 +261,7 @@ export interface AttributeOptions {
  *   alone goes to the upper floor (its floor system rests on the walls
  *   below). Anything still unaccounted for goes to the floor with the
  *   largest share, else the site floor, so every line has one floor.
+ * - Counted pieces ('ea') stay whole on every floor.
  */
 export function attributeToLevels(full: Map<string, Agg>, base: Map<string, Agg>, perLevel: [string, Map<string, Agg>][], opts: AttributeOptions = {}): TakeoffLine[] {
   const out: TakeoffLine[] = [];
@@ -300,6 +303,22 @@ export function attributeToLevels(full: Map<string, Agg>, base: Map<string, Agg>
       const to = largest ?? siteLevel;
       if (to) add(to, rest);
       else out.push(toLine(f, rest, (f.extra * rest) / f.qty, { source }));
+    }
+    // Pieces are counted whole on each floor (largest remainders get the leftover pieces).
+    if (f.unit === 'ea' && Math.abs(f.qty - Math.round(f.qty)) < 1e-6 && shares.size > 1) {
+      const list = [...shares.entries()];
+      const whole = list.map(([, s]) => Math.floor(s.qty + 1e-6));
+      let left = Math.round(f.qty) - whole.reduce((a, b) => a + b, 0);
+      const order = list.map((_, i) => i).sort((i, j) => list[j][1].qty - whole[j] - (list[i][1].qty - whole[i]));
+      for (const i of order) {
+        if (left <= 0) break;
+        whole[i] += 1;
+        left -= 1;
+      }
+      list.forEach(([levelId, s], i) => {
+        if (whole[i] > 0) s.qty = whole[i];
+        else shares.delete(levelId);
+      });
     }
     for (const [levelId, s] of shares) {
       const share = { ...f, notes: s.notes?.length ? s.notes : f.notes };
@@ -365,9 +384,9 @@ export interface Collected {
 
 const reported = new Set<string>();
 
-function run(e: Estimator, app: App, errors: CollectError[]): EstimateLine[] | null {
+function run(e: Estimator, app: App, errors: CollectError[], byLevel = false): (EstimateLine & { levelId?: string })[] | null {
   try {
-    const r = e.estimate(app);
+    const r = byLevel && e.estimateByLevel ? e.estimateByLevel(app) : e.estimate(app);
     return Array.isArray(r) ? r : [];
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -488,18 +507,43 @@ export function collectLines(app: App, scope: Scope, opts: { byFloor?: boolean }
     const full = (): Map<string, Agg> | null => (fullAgg === undefined ? (fullAgg = agg(app)) : fullAgg);
 
     if (scope.kind === 'all') {
-      const f = full();
+      let f: Map<string, Agg> | null;
+      // What is left to split floor by floor (all of it, unless the estimator names floors).
+      let unplaced = agg;
+      if (opts.byFloor !== false && e.estimateByLevel) {
+        // The estimator knows the floor of each line: list it there.
+        const levelIds = new Set(data.levels.map((l) => l.id));
+        const placed = (l: { levelId?: string }): boolean => !!l.levelId && levelIds.has(l.levelId);
+        const r = run(e, app, errors, true);
+        if (!r) continue;
+        const byLevel = new Map<string, EstimateLine[]>();
+        for (const l of r) {
+          if (!placed(l)) continue;
+          const list = byLevel.get(l.levelId!);
+          if (list) list.push(l);
+          else byLevel.set(l.levelId!, [l]);
+        }
+        for (const [levelId, ls] of byLevel) for (const a of aggregate(ls).values()) if (a.qty > EPS) lines.push(toLine(a, a.qty, a.extra, { levelId, source: e.id }));
+        unplaced = (a: App): Map<string, Agg> | null => {
+          const rr = run(e, a, errors, true);
+          return rr ? aggregate(rr.filter((l) => !placed(l))) : null;
+        };
+        f = aggregate(r.filter((l) => !placed(l)));
+        if (!f.size) continue;
+      } else {
+        f = full();
+      }
       if (!f) continue;
       if (opts.byFloor === false || !f.size) {
         for (const a of f.values()) if (a.qty > EPS) lines.push(toLine(a, a.qty, a.extra, { source: e.id }));
         continue;
       }
-      const base = agg(baseline());
+      const base = unplaced(baseline());
       if (!base) continue;
       const per: [string, Map<string, Agg>][] = [];
       let ok = true;
       for (const level of data.levels) {
-        const m = agg(scoped(`level:${level.id}`, () => filterPlan(data, levelFilter(level.id))));
+        const m = unplaced(scoped(`level:${level.id}`, () => filterPlan(data, levelFilter(level.id))));
         if (!m) {
           ok = false;
           break;
@@ -508,7 +552,7 @@ export function collectLines(app: App, scope: Scope, opts: { byFloor?: boolean }
       }
       if (!ok) continue;
       const pairs = (): (Map<string, Agg> | null)[] =>
-        data.levels.slice(1).map((upper, i) => agg(scoped(`pair:${data.levels[i].id}:${upper.id}`, () => filterPlan(data, levelFilter(data.levels[i].id, upper.id)))));
+        data.levels.slice(1).map((upper, i) => unplaced(scoped(`pair:${data.levels[i].id}:${upper.id}`, () => filterPlan(data, levelFilter(data.levels[i].id, upper.id)))));
       lines.push(...attributeToLevels(f, base, per, { source: e.id, siteLevel, pairs }));
       continue;
     }

@@ -266,7 +266,12 @@ function initAutoSelection(app: App): void {
 // ---------------------------------------------------------------------------
 // Estimating and schedule
 
-registerEstimator({ id: 'framing', estimate: (app) => framingEstimate(framingModel(app)) });
+registerEstimator({
+  id: 'framing',
+  estimate: (app) => framingEstimate(framingModel(app)),
+  // Every member knows its floor: the Materials List lists each on its own floor.
+  estimateByLevel: (app) => framingEstimate(framingModel(app), { byLevel: true }),
+});
 
 registerSchedule({
   id: 'framing',

@@ -174,6 +174,29 @@ registerEstimator({
   },
 });
 
+/**
+ * Like the framing feature: members know their floor. Each floor alone would
+ * be a top floor with ceiling joists; over the whole plan only the top one is.
+ */
+function leveled(app: App): (EstimateLine & { levelId?: string })[] {
+  const d = app.store.data;
+  const walled = d.levels.filter((l) => d.walls.some((w) => w.levelId === l.id));
+  const top = walled[walled.length - 1];
+  if (!top) return [];
+  return [
+    ...walled.map((l) => ({ category: 'Framing', item: 'Stud (by floor)', code: 'lv-stud', qty: 7, unit: 'ea' as const, levelId: l.id })),
+    { category: 'Framing', item: 'Ceiling joist (by floor)', code: 'lv-cj', qty: 9, unit: 'ea', levelId: top.id },
+    // No floor known: split the usual way.
+    { category: 'Framing', item: 'Truss (by floor)', code: 'lv-truss', qty: 3, unit: 'ea' },
+  ];
+}
+
+registerEstimator({
+  id: 'test-leveled',
+  estimate: (app) => leveled(app).map(({ levelId: _, ...l }) => l),
+  estimateByLevel: leveled,
+});
+
 registerEstimator({
   id: 'test-broken',
   estimate() {
@@ -340,6 +363,19 @@ describe('aggregation', () => {
     expect(levels(attributeToLevels(L(7), none, [['L1', none]], { siteLevel: 'L1' }))).toEqual([['L1', 7]]);
   });
 
+  it('never splits counted pieces into fractions', () => {
+    const E = (qty: number) => aggregate([{ category: 'C', item: 'i', code: 'c', qty, unit: 'ea' }]);
+    // 41 pieces, each floor alone 40: 20.5 each before rounding.
+    const out = attributeToLevels(E(41), none, [['L1', E(40)], ['L2', E(40)]]);
+    expect(out.every((l) => Number.isInteger(l.qty))).toBe(true);
+    expect(out.reduce((s, l) => s + l.qty, 0)).toBe(41);
+    expect(levels(attributeToLevels(E(40), none, [['L1', E(31)], ['L2', E(31)], ['L3', E(18)]]))).toEqual([
+      ['L1', 16],
+      ['L2', 15],
+      ['L3', 9],
+    ]);
+  });
+
   it('keeps whole-plan quantities undivided on the site floor', () => {
     // The baseline (no floor items) produces the line: site work, never split, even when floors change it.
     const out = attributeToLevels(L(35), L(50), [['L1', L(15)], ['L2', L(50)]], { siteLevel: 'L1' });
@@ -374,6 +410,25 @@ describe('collecting from other features’ estimators', () => {
     expect(sum(lines, 'joist', L2)).toBe(20);
     // Item prices travel with the lines.
     expect(lines.find((l) => l.code === 'door')?.unitCost).toBe(300);
+  });
+
+  it('lists lines on the floor the estimator names, and keeps pieces whole', () => {
+    const app = fakeApp(house());
+    const [L1, L2] = app.store.data.levels.map((l) => l.id);
+    const { lines } = collectLines(app, { kind: 'all' });
+    expect(sum(lines, 'lv-stud', L1)).toBe(7);
+    expect(sum(lines, 'lv-stud', L2)).toBe(7);
+    // Each floor alone has ceiling joists; the plan has them only under its top floor.
+    expect(sum(lines, 'lv-cj', L2)).toBe(9);
+    expect(sum(lines, 'lv-cj', L1)).toBe(0);
+    // Unplaced counts are split in whole pieces.
+    const trusses = lines.filter((l) => l.code === 'lv-truss');
+    expect(sum(trusses, 'lv-truss', null)).toBe(3);
+    expect(trusses.every((l) => Number.isInteger(l.qty))).toBe(true);
+    // Plan-wide, the estimator's plain lines.
+    const flat = collectLines(app, { kind: 'all' }, { byFloor: false }).lines;
+    expect(sum(flat, 'lv-cj', null)).toBe(9);
+    expect(sum(flat, 'lv-stud', null)).toBe(14);
   });
 
   it('maps categories onto Chief’s and keeps the estimator’s own as the subcategory', () => {

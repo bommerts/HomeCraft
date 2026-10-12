@@ -21,14 +21,38 @@ function piecePrice(size: string, inches: number): number {
 
 const sizeLabel = (size: string): string => lumber(size).label;
 
+/** A line, tagged with its floor when the estimate is split by floor. */
+type FloorLine = EstimateLine & { levelId?: string };
+
 class Tally {
-  private lines = new Map<string, EstimateLine>();
-  add(line: EstimateLine): void {
-    const hit = this.lines.get(line.code);
+  private lines = new Map<string, FloorLine>();
+  /** Tag lines with the members' floors (else one line per code for the whole plan). */
+  constructor(readonly byLevel = false) {}
+  add({ levelId, ...line }: FloorLine): void {
+    const lv = this.byLevel ? levelId : undefined;
+    const key = `${line.code}|${lv ?? ''}`;
+    const hit = this.lines.get(key);
     if (hit) hit.qty += line.qty;
-    else this.lines.set(line.code, { ...line });
+    else this.lines.set(key, lv ? { ...line, levelId: lv } : line);
   }
-  all(): EstimateLine[] {
+  /** The floor a member belongs to: a floor or ceiling platform's own floor, else the member's. */
+  floorOf(m: Member): string | undefined {
+    if (!this.byLevel) return undefined;
+    const a = m.owner?.match(/^(floor|ceiling):(.+)$/);
+    return a ? a[2] : m.levelId;
+  }
+  /** Members grouped by floor (one group when not splitting by floor). */
+  groups(ms: Member[]): [string | undefined, Member[]][] {
+    const out = new Map<string | undefined, Member[]>();
+    for (const m of ms) {
+      const k = this.floorOf(m);
+      const list = out.get(k);
+      if (list) list.push(m);
+      else out.set(k, [m]);
+    }
+    return [...out];
+  }
+  all(): FloorLine[] {
     return [...this.lines.values()];
   }
 }
@@ -46,31 +70,35 @@ function byLength(t: Tally, ms: Member[], noun: string, codePrefix: string, minF
       qty: count * (m.role === 'roof-beam' ? m.plies ?? 1 : 1),
       unit: 'ea',
       unitCost: piecePrice(m.size, feet * 12),
+      levelId: t.floorOf(m),
     });
   }
 }
 
 /** Members bought as linear footage cut from 16' boards (plates, rims, subfascia, blocking). */
-function byBoards(t: Tally, ms: Member[], noun: string, codePrefix: string, boardFeetLong = 16): void {
-  const lf = new Map<string, number>();
-  for (const m of ms) lf.set(m.size, (lf.get(m.size) ?? 0) + memberLength(m));
-  for (const [size, inches] of lf) {
-    const qty = Math.ceil(inches / (boardFeetLong * 12) - 1e-6);
-    if (qty <= 0) continue;
-    t.add({
-      category: 'Framing',
-      item: `${sizeLabel(size)} ${noun}, ${boardFeetLong}'`,
-      code: `${codePrefix}-${size}-${boardFeetLong}`,
-      qty,
-      unit: 'ea',
-      unitCost: piecePrice(size, boardFeetLong * 12),
-      notes: `${Math.round(inches / 12)} lf`,
-    });
+function byBoards(t: Tally, all: Member[], noun: string, codePrefix: string, boardFeetLong = 16): void {
+  for (const [levelId, ms] of t.groups(all)) {
+    const lf = new Map<string, number>();
+    for (const m of ms) lf.set(m.size, (lf.get(m.size) ?? 0) + memberLength(m));
+    for (const [size, inches] of lf) {
+      const qty = Math.ceil(inches / (boardFeetLong * 12) - 1e-6);
+      if (qty <= 0) continue;
+      t.add({
+        category: 'Framing',
+        item: `${sizeLabel(size)} ${noun}, ${boardFeetLong}'`,
+        code: `${codePrefix}-${size}-${boardFeetLong}`,
+        qty,
+        unit: 'ea',
+        unitCost: piecePrice(size, boardFeetLong * 12),
+        notes: `${Math.round(inches / 12)} lf`,
+        levelId,
+      });
+    }
   }
 }
 
-export function framingEstimate(model: FramingModel): EstimateLine[] {
-  const t = new Tally();
+export function framingEstimate(model: FramingModel, opts: { byLevel?: boolean } = {}): FloorLine[] {
+  const t = new Tally(!!opts.byLevel);
   const of = (...roles: Member['role'][]): Member[] => model.members.filter((m) => roles.includes(m.role));
 
   // Studs by size and precut / stock length.
@@ -83,21 +111,25 @@ export function framingEstimate(model: FramingModel): EstimateLine[] {
       qty: 1,
       unit: 'ea',
       unitCost: piecePrice(m.size, stock.length),
+      levelId: t.floorOf(m),
     });
   }
   // Cripples are cut from 8' precuts.
-  const cripples = new Map<string, number>();
-  for (const m of of('cripple')) cripples.set(m.size, (cripples.get(m.size) ?? 0) + memberLength(m));
-  for (const [size, inches] of cripples) {
-    t.add({
-      category: 'Framing',
-      item: `${size} stud, 92 5/8" precut (cripples)`,
-      code: `cripple-${size}`,
-      qty: Math.ceil(inches / 92.625 - 1e-6),
-      unit: 'ea',
-      unitCost: piecePrice(size, 92.625),
-      notes: `${Math.round(inches / 12)} lf of cripples`,
-    });
+  for (const [levelId, ms] of t.groups(of('cripple'))) {
+    const cripples = new Map<string, number>();
+    for (const m of ms) cripples.set(m.size, (cripples.get(m.size) ?? 0) + memberLength(m));
+    for (const [size, inches] of cripples) {
+      t.add({
+        category: 'Framing',
+        item: `${size} stud, 92 5/8" precut (cripples)`,
+        code: `cripple-${size}`,
+        qty: Math.ceil(inches / 92.625 - 1e-6),
+        unit: 'ea',
+        unitCost: piecePrice(size, 92.625),
+        notes: `${Math.round(inches / 12)} lf of cripples`,
+        levelId,
+      });
+    }
   }
   byBoards(t, of('bottom-plate', 'top-plate', 'rough-sill'), 'plate', 'plate');
 
@@ -121,6 +153,7 @@ export function framingEstimate(model: FramingModel): EstimateLine[] {
       qty: 1,
       unit: 'ea',
       unitCost: money(piecePrice(m.size, feet * 12) * n),
+      levelId: t.floorOf(m),
     });
   }
 
@@ -153,8 +186,14 @@ export function framingEstimate(model: FramingModel): EstimateLine[] {
   }
 
   // Subfloor sheets (4x8 3/4" OSB) and roof sheathing (4x8 7/16" OSB), with 8–10% waste.
-  const floorSf = model.platforms.reduce((s, p) => s + p.area, 0) / 144;
-  if (floorSf > 1) {
+  const floors = new Map<string | undefined, number>();
+  for (const p of model.platforms) {
+    const k = t.byLevel ? p.levelId : undefined;
+    floors.set(k, (floors.get(k) ?? 0) + p.area);
+  }
+  for (const [levelId, area] of floors) {
+    const floorSf = area / 144;
+    if (!(floorSf > 1)) continue;
     t.add({
       category: 'Subfloor',
       item: '3/4" T&G OSB subfloor, 4x8 sheet',
@@ -163,6 +202,7 @@ export function framingEstimate(model: FramingModel): EstimateLine[] {
       unit: 'ea',
       unitCost: SUBFLOOR_SHEET,
       notes: `${Math.round(floorSf)} sf`,
+      levelId,
     });
   }
   const roofSf = model.roofAreas.reduce((s, r) => s + r.area, 0) / 144;

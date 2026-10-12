@@ -767,6 +767,14 @@ export interface EstimateLine {
 export interface Estimator {
   id: string;
   estimate(app: App): EstimateLine[];
+  /**
+   * Optional: the same lines for the whole plan, each tagged with the floor
+   * it belongs to when the estimator knows it (framing members know their
+   * floor). The Materials List uses it for its Floor column instead of
+   * estimating each floor alone; lines left without a levelId are split the
+   * usual way.
+   */
+  estimateByLevel?(app: App): (EstimateLine & { levelId?: string })[];
 }
 export const estimators = new Registry<Estimator>();
 export function registerEstimator(e: Estimator): void {
