@@ -1134,9 +1134,22 @@ export class CameraViews {
     this.emit();
   }
 
+  /**
+   * Drop the orbit controls' leftover damping (the glide after a drag): it
+   * would otherwise turn or pan the next view set up before it dies away,
+   * e.g. a cross section opened just after orbiting a camera view.
+   */
+  private stopOrbitMomentum(): void {
+    const o = this.v.orbit as unknown as { _sphericalDelta?: THREE.Spherical; _panOffset?: THREE.Vector3; _scale?: number };
+    o._sphericalDelta?.set(0, 0, 0);
+    o._panOffset?.set(0, 0, 0);
+    if (typeof o._scale === 'number') o._scale = 1;
+  }
+
   /** Look through a perspective camera (position, target, vertical FOV). */
   private setPerspectiveCamera(position: THREE.Vector3, target: THREE.Vector3, fov: number): void {
     const v = this.v;
+    this.stopOrbitMomentum();
     if (v.orthoCamera) {
       this.internal += 1;
       try {
@@ -1160,6 +1173,7 @@ export class CameraViews {
 
   private setOrthoCamera(position: THREE.Vector3, target: THREE.Vector3, height: number, rotate: boolean): void {
     const v = this.v;
+    this.stopOrbitMomentum();
     v.setOrthographic({ position, target, height });
     v.orbit.enableRotate = rotate;
     v.orbit.minDistance = 1;
