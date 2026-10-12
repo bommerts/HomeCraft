@@ -54,6 +54,9 @@ registerToolGroup({ id: 'stairs', label: 'Stairs', order: 32 });
 // ---------------------------------------------------------------------------
 // Data
 
+/** The stair defaults plans stored as a full copy before only changed values were kept. */
+const LEGACY_DEFAULT_KEYS: (keyof StairDefaults)[] = ['width', 'tread', 'nosing', 'railHeight', 'railStyle', 'stringers', 'targetRiser', 'maxRiser', 'headroom'];
+
 registerMigration((d) => {
   const levelIds = new Set(d.levels.map((l) => l.id));
   const first = d.levels.find((l) => l.kind === 'floor')?.id ?? d.levels[0]?.id ?? 'L1';
@@ -61,9 +64,11 @@ registerMigration((d) => {
   d.stairs = Array.isArray(raw) ? raw.map((s) => sanitizeStair(s, levelIds, first)).filter((s): s is NonNullable<typeof s> => !!s) : [];
   for (const s of d.stairs) clampStair(s);
   // Older plans stored every stair default when any one was changed, freezing
-  // the old 7" best fit target; Chief's best fit is 6 3/4".
+  // the old 7" best fit target; Chief's best fit is 6 3/4". Only that full
+  // copy (every old key, none of the newer ones) is moved: a 7" target the
+  // user set on purpose is stored on its own and stays.
   const def = d.settings.stairs as Partial<StairDefaults> | undefined;
-  if (def && def.targetRiser === 7) delete def.targetRiser;
+  if (def && def.targetRiser === 7 && LEGACY_DEFAULT_KEYS.every((k) => k in def) && !('minTread' in def)) delete def.targetRiser;
 });
 
 registerNormalizer((d) => {

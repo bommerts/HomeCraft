@@ -617,11 +617,22 @@ describe('save and load', () => {
 
   it('moves plans that froze the old 7" best fit target to 6 3/4"', () => {
     const d = twoStorey();
-    d.settings.stairs = { width: 40, tread: 10.5, nosing: 1, railHeight: 36, railStyle: 'balusters', stringers: 'closed', targetRiser: 7, maxRiser: 7.75, minTread: 10, headroom: 80 };
+    // The old full copy of every default (written before minTread existed).
+    d.settings.stairs = { width: 40, tread: 10.5, nosing: 1, railHeight: 36, railStyle: 'balusters', stringers: 'closed', targetRiser: 7, maxRiser: 7.75, headroom: 80 } as typeof d.settings.stairs;
     const store = new PlanStore();
     store.load(JSON.parse(JSON.stringify(d)));
     expect(stairDefaults(store.data).targetRiser).toBe(6.75);
     expect(stairDefaults(store.data).width).toBe(40);
+  });
+
+  it('keeps a 7" best fit target the user set', () => {
+    const d = twoStorey();
+    d.settings.stairs = { targetRiser: 7 } as typeof d.settings.stairs;
+    const store = new PlanStore();
+    store.load(JSON.parse(JSON.stringify(d)));
+    expect(stairDefaults(store.data).targetRiser).toBe(7);
+    store.load(JSON.parse(JSON.stringify(store.data)));
+    expect(stairDefaults(store.data).targetRiser).toBe(7);
   });
 
   it('drops stairs of a deleted floor', () => {
