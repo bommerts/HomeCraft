@@ -75,6 +75,13 @@ const roofPlane = (): string => p('M2 15L8 4h10l-6 11z', C.roof, C.line, 1) + p(
 const gableLine = (): string => roofHouse() + l(10, 1, 10, 19, C.blue, 1.2, '2 1.2');
 const ceilingPlane = (): string => p('M2 12l7-6h9l-7 6z', C.blueL, C.line, 1) + p('M2 12v5h9v-5', 'none', C.soft, 0.8);
 const deleteRoof = (): string => roofHouse() + cross(15.5, 15.5);
+const roofHole = (): string =>
+  p('M1 15L8 4h11l-7 11z', C.roof, C.line, 1) +
+  p('M6.5 12.5L10 7h5l-3.5 5.5z', C.paper, 'none', 0) +
+  l(6.5, 12.5, 10, 7, C.line, 0.9, '1.4 0.9') +
+  l(10, 7, 15, 7, C.line, 0.9, '1.4 0.9') +
+  l(15, 7, 11.5, 12.5, C.line, 0.9, '1.4 0.9') +
+  l(11.5, 12.5, 6.5, 12.5, C.line, 0.9, '1.4 0.9');
 
 // ---- stairs
 
@@ -269,6 +276,7 @@ export const BUILD_ICONS: Record<string, string> = {
   'roofs.autoRebuild': roofHouse() + c(16, 4, 3.4, C.blue, C.paper, 0.8) + t(16, 5.8, 'A', 5, '#fff', 800),
   'roof-plane': roofPlane(),
   skylight: skylight(),
+  'roof.hole': roofHole(),
   dormer: dormer(),
   'roof.floatingDormer': dormer(),
   'roof.gableLine': gableLine(),

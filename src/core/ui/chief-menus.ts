@@ -328,12 +328,13 @@ const ROOF: MenuSpec[] = [
   I('&Auto Rebuild Roofs', 'roofs.autoRebuild'),
   S,
   I('Roof &Plane', T('roof-plane')),
-  X('Ceiling Plane'),
-  I('&Gable/Roof Line', T('gable-line')),
+  I('Ce&iling Plane', T('roof.ceilingPlane')),
+  I('&Gable/Roof Line', T('roof.gableLine')),
   I('&Tray Ceiling Polyline', 'ceilings.tray'),
   I('&Skylight', T('skylight')),
-  X('Roof Hole'),
+  I('Roof &Hole', T('roof.hole')),
   I('Auto &Dormer', T('dormer')),
+  I('Auto &Floating Dormer', T('roof.floatingDormer')),
   M('Room &Ceiling', [
     I('&Flat', 'ceilings.flat'),
     I('&Vaulted', 'ceilings.vaulted'),
@@ -344,7 +345,7 @@ const ROOF: MenuSpec[] = [
   S,
   I('&Edit All Roof Planes…', 'roofs.editAll'),
   I('De&lete Roof Planes', 'roofs.deleteAuto'),
-  X('Delete Ceiling Planes'),
+  I('Delete Ceili&ng Planes', 'roofs.deleteCeilingPlanes'),
 ];
 
 const FLOOR: MenuSpec[] = [

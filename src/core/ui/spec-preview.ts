@@ -320,8 +320,13 @@ export class SpecPreview {
       if (geo.boundingBox) this.bounds.union(geo.boundingBox);
     }
     this.has3d = meshes.length > 0;
+    // A builder may suggest where to look from (userData.previewDir, world, toward the camera), e.g. a roof plane's downslope side.
+    const hint = meshes.map((m) => (m.userData as { previewDir?: { x: number; y: number; z: number } }).previewDir).find((v) => !!v);
+    this.previewDir = hint ? new THREE.Vector3(hint.x, hint.y, hint.z).normalize() : null;
     this.makeSideLabels();
   }
+
+  private previewDir: THREE.Vector3 | null = null;
 
   /** "Interior" / "Exterior" labels for a wall or a door/window [M p.22]. */
   private makeSideLabels(): void {
@@ -403,9 +408,9 @@ export class SpecPreview {
   private initialCamera(): void {
     const c = this.bounds.getCenter(new THREE.Vector3());
     // Look at a wall or opening square-on from its exterior side, a little from above and to the side.
-    let dir = new THREE.Vector3(0.8, 0.55, 1).normalize();
+    let dir = this.previewDir?.clone() ?? new THREE.Vector3(0.8, 0.55, 1).normalize();
     const ext = this.labels.find((l) => l.text === 'Exterior');
-    if (ext) {
+    if (ext && !this.previewDir) {
       const v = new THREE.Vector3(ext.at.x - c.x, 0, ext.at.z - c.z);
       if (v.lengthSq() > 1e-6) {
         v.normalize();
