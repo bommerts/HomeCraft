@@ -13,7 +13,7 @@ import { gradeOf, roofHeightAt, type RoofPlane } from '../../core/shared';
 import { wallHooks, type WallProfilePoint } from '../walls/index';
 import { analyzeRoof, ccwOutline, type LineKind, type RoofLine, type WallSpan } from './analysis';
 import { GeoBuilder, at, v3, type V3 } from './mesh';
-import { clipHalfPlane, lineInside } from './poly';
+import { clipHalfPlane, insideOrOn, lineInside } from './poly';
 import { planeSettings, roofRaise, roofSettings, type RoofSettings } from './types';
 
 export const ROOF_LAYER = 'roof';
@@ -84,9 +84,59 @@ export interface Slab {
    * ends are cut square to the slope, so the underside starts further up).
    */
   foot: (p: Vec2) => Vec2;
+  /**
+   * Top of a lower roof the plane's edges rest on (a roof return under a
+   * gable's rake), or -Infinity: edge trim stops on that roof instead of
+   * running down through it.
+   */
+  floor?: (p: Vec2) => number;
 }
 
 const EXTERIOR: LineKind[] = ['eave', 'rake', 'top'];
+
+interface FloorPiece {
+  a: Vec2;
+  b: Vec2;
+  /** Floor heights at a and b (-Infinity: none). */
+  fa: number;
+  fb: number;
+  first: boolean;
+  last: boolean;
+}
+
+/**
+ * An edge piece cut into short runs where the slab has a floor under it (a
+ * roof return), so trim can be clamped to it; null when there is none.
+ */
+function floorSplit(s: Slab, a: Vec2, b: Vec2): FloorPiece[] | null {
+  const f = s.floor;
+  if (!f) return null;
+  const L = dist(a, b);
+  const n = Math.max(1, Math.ceil(L / 2));
+  const pts: Vec2[] = [];
+  const fs: number[] = [];
+  for (let i = 0; i <= n; i++) {
+    const p = add(a, scale(sub(b, a), i / n));
+    pts.push(p);
+    fs.push(f(p));
+  }
+  if (fs.every((x) => x === -Infinity)) return null;
+  const out: FloorPiece[] = [];
+  for (let i = 0; i < n; i++) out.push({ a: pts[i], b: pts[i + 1], fa: fs[i], fb: fs[i + 1], first: i === 0, last: i === n - 1 });
+  return out;
+}
+
+/** The roof returns under a plane's rakes, as a floor function for its trim. */
+export function returnFloor(plane: RoofPlane, planes: RoofPlane[]): ((p: Vec2) => number) | undefined {
+  if (plane.returnOf || plane.dormerId) return undefined;
+  const rets = planes.filter((r) => r.returnOf && r.levelId === plane.levelId && r.outline.length >= 3);
+  if (!rets.length) return undefined;
+  return (p: Vec2): number => {
+    let best = -Infinity;
+    for (const r of rets) if (insideOrOn(p, r.outline, 1.5)) best = Math.max(best, roofHeightAt(r, p));
+    return best;
+  };
+}
 
 export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): Slab {
   const outline = ccwOutline(plane);
@@ -210,6 +260,39 @@ export function buildSlab(gb: GeoBuilder, s: Slab, mats: SlabMats, holes: Vec2[]
       const fb = s.foot(piece.b);
       const ba = s.under(fa, piece.flat);
       const bb = s.under(fb, piece.flat);
+      const runs = exterior ? floorSplit(s, piece.a, piece.b) : null;
+      if (runs) {
+        // Resting on a roof return: the edge face stops on the return's roofing.
+        const band = 0.75;
+        for (const r of runs) {
+          const t0 = h(r.a);
+          const t1 = h(r.b);
+          if (t0 - r.fa < 0.05 && t1 - r.fb < 0.05) continue;
+          const f0 = s.foot(r.a);
+          const f1 = s.foot(r.b);
+          const m0 = Math.min(t0, Math.max(t0 - band, r.fa));
+          const m1 = Math.min(t1, Math.max(t1 - band, r.fb));
+          const b0 = Math.min(m0, Math.max(s.under(f0, piece.flat), r.fa));
+          const b1 = Math.min(m1, Math.max(s.under(f1, piece.flat), r.fb));
+          const u0 = dot(sub(r.a, p), d);
+          const u1 = dot(sub(r.b, p), d);
+          gb.quad(mats.top, mats.topKey, at(r.a, t0), at(r.b, t1), at(r.b, m1), at(r.a, m0), out, [
+            [u0, t0],
+            [u1, t1],
+            [u1, m1],
+            [u0, m0],
+          ]);
+          if (m0 - b0 > 0.01 || m1 - b1 > 0.01) {
+            gb.quad(mats.fascia, mats.fasciaKey, at(r.a, m0), at(r.b, m1), at(f1, b1), at(f0, b0), out, [
+              [u0, m0],
+              [u1, m1],
+              [u1, b1],
+              [u0, b0],
+            ]);
+          }
+        }
+        continue;
+      }
       if (exterior) {
         const band = 0.75;
         gb.quad(mats.top, mats.topKey, at(piece.a, ta), at(piece.b, tb), at(piece.b, tb - band), at(piece.a, ta - band), out, [
@@ -281,6 +364,29 @@ export function buildFascia(gb: GeoBuilder, s: Slab, mat: THREE.Material, key: s
     const o = { x: d.y, y: -d.x };
     const out3 = v3(o.x, 0, o.y);
     for (const piece of edgePieces(s, p, q)) {
+      const runs = floorSplit(s, piece.a, piece.b);
+      if (runs) {
+        // Over a roof return the board is cut to sit on the return's roofing.
+        for (const r of runs) {
+          const t0 = h(r.a) - 0.75;
+          const t1 = h(r.b) - 0.75;
+          if (t0 - r.fa < 0.1 && t1 - r.fb < 0.1) continue;
+          const b0 = Math.min(t0, Math.max(Math.min(s.under(s.foot(r.a), piece.flat), h(r.a) - fasciaHeight), r.fa));
+          const b1 = Math.min(t1, Math.max(Math.min(s.under(s.foot(r.b), piece.flat), h(r.b) - fasciaHeight), r.fb));
+          const a = r.first && piece.start ? sub(r.a, d) : r.a;
+          const b = r.last && piece.end ? add(r.b, d) : r.b;
+          const sa = sub(s.foot(r.a), r.a);
+          const sb = sub(s.foot(r.b), r.b);
+          const ao = add(a, o);
+          const bo = add(b, o);
+          gb.quad(mat, key, at(ao, t0), at(bo, t1), at(add(bo, sb), b1), at(add(ao, sa), b0), out3);
+          gb.quad(mat, key, at(a, t0), at(b, t1), at(bo, t1), at(ao, t0), v3(0, 1, 0));
+          gb.quad(mat, key, at(add(a, sa), b0), at(add(b, sb), b1), at(add(bo, sb), b1), at(add(ao, sa), b0), v3(0, -1, 0));
+          if (r.first && piece.start && t0 - b0 > 0.1) gb.quad(mat, key, at(a, t0), at(ao, t0), at(add(ao, sa), b0), at(add(a, sa), b0), v3(-d.x, 0, -d.y));
+          if (r.last && piece.end && t1 - b1 > 0.1) gb.quad(mat, key, at(b, t1), at(bo, t1), at(add(bo, sb), b1), at(add(b, sb), b1), v3(d.x, 0, d.y));
+        }
+        continue;
+      }
       const a = piece.start ? sub(piece.a, d) : piece.a;
       const b = piece.end ? add(piece.b, d) : piece.b;
       const ta = h(piece.a) - 0.75;
@@ -803,6 +909,7 @@ export function buildRoofs(ctx: Build3DContext): void {
   planes.forEach((plane, i) => {
     const ps = settingsOf.get(plane)!;
     const slab = slabFor(plane, kinds[i], ps);
+    slab.floor = returnFloor(plane, planes);
     slabs.set(plane, slab);
     const topKey = `${plane.id}:surface`;
     const soffitKey = `${plane.id}:soffit`;
