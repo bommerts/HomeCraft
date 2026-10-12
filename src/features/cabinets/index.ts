@@ -17,6 +17,7 @@ import './cabinets.css';
 import './defaults';
 import './props';
 import './countertops';
+import * as THREE from 'three';
 import type { App } from '../../core/app';
 import { drawObjectSymbol, placement, placementHooks } from '../../core/catalog';
 import { DrawingBuilder, frame } from '../../core/drawing';
@@ -68,6 +69,7 @@ import {
   type CustomCountertop,
 } from './context';
 import { countertopLevels, countertopMaterial, countertopHoles } from './countertops';
+import { counterGeometry } from './edges';
 import { autoLabel, displayLabel } from './labels';
 import { cabinetModel } from './model3d';
 import { frontContext, materialName, setMat, setWidth, changeKind } from './props';
@@ -338,7 +340,12 @@ registerBuilder3D({
         const mat = ctx.mat(surface, r.material);
         const y0 = elev + r.bottom;
         const y1 = y0 + r.thickness;
-        for (const s of r.shapes) ctx.prism(s.outer, y0, y1, mat, { layer: 'cabinets', ref, levelId: level.id, surface }, s.holes);
+        const repObj = findObj(plan, r.rep);
+        const edge = repObj ? opt(plan, repObj, 'counterEdge') : 'square';
+        for (const s of r.shapes) {
+          const geo = counterGeometry(s.outer, y0, y1, s.holes, edge);
+          if (geo) ctx.add(new THREE.Mesh(geo, mat), { layer: 'cabinets', ref, levelId: level.id, surface });
+        }
         const sSurface = `${r.rep}:backsplash-run`;
         const smat = ctx.mat(sSurface, r.splashMaterial);
         for (const sp of r.splashes) {

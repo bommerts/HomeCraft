@@ -23,6 +23,7 @@ import { buildParts } from './model3d';
 import { setFiller } from './props';
 import { computeRuns, runEnv } from './runs';
 import { DOORS_LAYER, drawCabinetSymbol } from './symbols';
+import { counterGeometry } from './edges';
 import { generalValue, kindById, opt, placedSize, type CabinetDefaults, type CabinetProps } from './spec';
 
 let seq = 0;
@@ -580,5 +581,38 @@ describe('per-side countertop overhangs', () => {
     expect(Math.min(...xs)).toBeCloseTo(-4);
     expect(Math.max(...xs)).toBeCloseTo(24);
     expect(Math.max(...ys)).toBeCloseTo(29);
+  });
+});
+
+describe('countertop edge profiles', () => {
+  it('rounds or chamfers the edges without growing the outline or the thickness', () => {
+    const sq = [
+      { x: 0, y: 0 },
+      { x: 48, y: 0 },
+      { x: 48, y: 25 },
+      { x: 0, y: 25 },
+    ];
+    for (const edge of ['square', 'eased', 'bevel', 'bullnose'] as const) {
+      const g = counterGeometry(sq, 34.5, 36, [], edge)!;
+      g.computeBoundingBox();
+      const b = g.boundingBox!;
+      expect(b.min.x, edge).toBeCloseTo(0);
+      expect(b.max.x, edge).toBeCloseTo(48);
+      expect(b.min.z, edge).toBeCloseTo(0);
+      expect(b.max.z, edge).toBeCloseTo(25);
+      expect(b.min.y, edge).toBeCloseTo(34.5);
+      expect(b.max.y, edge).toBeCloseTo(36);
+    }
+  });
+});
+
+describe('side panels and peninsula backs', () => {
+  it('applies Paneled ends and Match Front backs outside the box', () => {
+    const o = cab('cab-base', 0, 0, {}, { sides: { left: 'paneled', back: 'match-front' } });
+    const faces = cabinetFaces(undefined, o);
+    expect(faces.map((f) => f.side)).toEqual(['front', 'back', 'left']);
+    const b = buildParts({ plan: undefined, o }).bounds();
+    expect(b.min.x).toBeCloseTo(-12 - 0.75);
+    expect(b.min.z).toBeLessThan(-12 - 0.5);
   });
 });

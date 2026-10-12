@@ -37,7 +37,9 @@ import { formatArea, formatLength } from '../../core/units';
 import { lengthDimension } from '../walls/index';
 import { findObj, runsFor, wallPolys, type CustomBacksplash, type CustomCountertop } from './context';
 import { counterHoles, planFootprint } from './shapes';
-import { familyValue, hasCountertop, isCabinet, kindOf, materialOf, opt, slotDefault, STD } from './spec';
+import { COUNTER_EDGES, familyValue, hasCountertop, isCabinet, kindOf, materialOf, opt, slotDefault, STD, type CounterEdge } from './spec';
+import { counterGeometry } from './edges';
+import * as THREE from 'three';
 import { INK } from './symbols';
 
 const TOP_TYPE = 'countertop';
@@ -344,7 +346,8 @@ registerBuilder3D({
       const surface = `${t.id}:countertop`;
       const mat = ctx.mat(surface, countertopMaterial(plan, t));
       const meta = { layer: 'cabinets', ref: { type: TOP_TYPE, id: t.id }, levelId: t.levelId, surface };
-      ctx.prism(ccw(t.pts), elev + bottom, elev + bottom + thickness, mat, meta, countertopHoles(plan, t));
+      const geo = counterGeometry(ccw(t.pts), elev + bottom, elev + bottom + thickness, countertopHoles(plan, t), t.edge ?? familyValue(plan, 'base', 'counterEdge'));
+      if (geo) ctx.add(new THREE.Mesh(geo, mat), meta);
       for (const w of waterfalls(t, thickness)) {
         ctx.prism(w, elev, elev + bottom, mat, meta);
         ctx.addBlocker({ a: w[0], b: w[1], thickness, y0: elev, y1: elev + bottom });
@@ -395,6 +398,13 @@ registerProps({
       g.push({ kind: 'checkbox', label: 'Set Thickness From Cabinet', value: t.thickness === undefined, set: (v) => edit((x) => (v ? delete x.thickness : (x.thickness = lv.thickness))) });
       if (t.thickness !== undefined) g.push({ kind: 'length', label: 'Thickness', value: t.thickness, min: 0.25, max: 12, set: (v) => edit((x) => (x.thickness = Math.max(0.25, v))) });
       else g.push({ kind: 'info', label: 'Thickness', value: formatLength(cur.thickness) });
+      g.push({
+        kind: 'select',
+        label: 'Edge Profile',
+        value: t.edge ?? '',
+        options: [{ value: '', label: `Default (${COUNTER_EDGES.find((e) => e.value === familyValue(plan, 'base', 'counterEdge'))?.label ?? 'Square'})` }, ...COUNTER_EDGES],
+        set: (v) => edit((x) => (v ? (x.edge = v as CounterEdge) : delete x.edge)),
+      });
       g.push({ kind: 'checkbox', label: 'Set Height From Cabinet', value: t.bottom === undefined, set: (v) => edit((x) => (v ? delete x.bottom : (x.bottom = lv.bottom))) });
       if (t.bottom !== undefined) {
         g.push({ kind: 'length', label: 'Height to Bottom', value: t.bottom, min: 0, max: 120, set: (v) => edit((x) => (x.bottom = Math.max(0, v))) });

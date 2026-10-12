@@ -713,7 +713,10 @@ export function buildParts(input: ModelInput): Parts {
     // Face frames on rectangular fronts of framed cabinets (not on fillers, sinks' aprons...).
     const rect = front && hasEditableFront(k) && face.items.length > 0 && k.type !== 'oven';
     const frame = fo.framed && rect;
-    p.withFrame(faceMatrix(face.a, face.b), () => buildFace(p, face, { ...fo, span, frame, backing: rect && !frame }));
+    // Fronts on the back and sides (Match Front, Paneled) are applied to the outside of the box.
+    const m = faceMatrix(face.a, face.b);
+    if (!front) m.multiply(new THREE.Matrix4().makeTranslation(0, 0, T));
+    p.withFrame(m, () => buildFace(p, face, { ...fo, span, frame, backing: rect && !frame }));
   }
 
   // ---- Sinks, faucets, cooktops, microwave

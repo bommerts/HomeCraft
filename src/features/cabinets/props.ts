@@ -25,6 +25,7 @@ import { sideContacts } from './snap';
 import {
   BACKSPLASH,
   CONSTRUCTIONS,
+  COUNTER_EDGES,
   defaultsFamilyOf,
   DOOR_STYLES,
   doorCount,
@@ -49,6 +50,7 @@ import {
   type Backsplash,
   type CabinetProps,
   type Construction,
+  type CounterEdge,
   type DoorStyle,
   type Hardware,
   type KindSpec,
@@ -342,6 +344,13 @@ function cabinetSections(app: App, o: PlacedObject): PropSection[] {
         set: (v) => forRun((m, d) => setMat(d, m, 'countertop', v)),
       });
       cf.push({ kind: 'length', label: 'Thickness', value: opt(plan, o, 'counterThickness'), min: 0.25, max: 6, set: (v) => forRun((m, d) => setDynamic(m, d, 'counterThickness', v)) });
+      cf.push({
+        kind: 'select',
+        label: 'Edge profile',
+        value: p.counterEdge ?? '',
+        options: [{ value: '', label: defaultLabel(COUNTER_EDGES, familyValue(plan, 'base', 'counterEdge')) }, ...COUNTER_EDGES],
+        set: (v) => forRun((m) => setProp(m, 'counterEdge', (v || undefined) as CounterEdge | undefined)),
+      });
       const uniform = !p.overhangSides;
       cf.push({
         kind: 'checkbox',

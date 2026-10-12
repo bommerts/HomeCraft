@@ -50,6 +50,8 @@ export type CornerType = 'lazy-susan' | 'blind';
 export type Construction = 'framed' | 'frameless';
 /** Door/Drawer Overlay [M p.672]. */
 export type Overlay = 'full' | 'traditional' | 'inset';
+/** Countertop edge profile. */
+export type CounterEdge = 'square' | 'eased' | 'bevel' | 'bullnose';
 
 /** Cabinet face item types (Front/Sides/Back panel, [M p.675]). */
 export type FaceItemType = 'drawer' | 'false-drawer' | 'door' | 'door-left' | 'door-right' | 'double-door' | 'opening' | 'blank' | 'appliance';
@@ -92,6 +94,8 @@ export interface CabinetProps {
   overhang?: number;
   /** Non-uniform countertop overhangs (Uniform unchecked); missing sides use `overhang`. */
   overhangSides?: { front?: number; back?: number; left?: number; right?: number };
+  /** Countertop edge profile (the whole run). */
+  counterEdge?: CounterEdge;
   backsplash?: Backsplash;
   /** Height of a standard backsplash. */
   backsplashHeight?: number;
@@ -151,6 +155,7 @@ export interface FamilyDefaults {
   counterThickness?: number;
   overhang?: number;
   backsplash?: Backsplash;
+  counterEdge?: CounterEdge;
   backsplashHeight?: number;
   crown?: boolean;
   lightRail?: boolean;
@@ -216,6 +221,7 @@ const COMMON: Omit<ResolvedFamily, 'width' | 'depth' | 'height' | 'bottom' | 'to
   counterThickness: 1.5,
   overhang: 1,
   backsplash: '4in',
+  counterEdge: 'square',
   backsplashHeight: 4,
   crown: false,
   lightRail: false,
@@ -747,7 +753,8 @@ type Resolvable =
   | 'construction'
   | 'overlay'
   | 'stile'
-  | 'reveal';
+  | 'reveal'
+  | 'counterEdge';
 
 /** An option with fallbacks: the cabinet's own value, its kind's default, the family default, the built-in default. */
 export function opt<K extends Exclude<Resolvable, 'drawerStyle'>>(plan: PlanLike | undefined, o: PlacedObject, key: K): NonNullable<CabinetProps[K]> {
@@ -896,6 +903,13 @@ export const HARDWARE_FINISHES: { value: string; label: string }[] = [
 export const CONSTRUCTIONS: { value: Construction; label: string }[] = [
   { value: 'framed', label: 'Framed' },
   { value: 'frameless', label: 'Frameless' },
+];
+
+export const COUNTER_EDGES: { value: CounterEdge; label: string }[] = [
+  { value: 'square', label: 'Square' },
+  { value: 'eased', label: 'Eased' },
+  { value: 'bevel', label: 'Bevel' },
+  { value: 'bullnose', label: 'Full Bullnose' },
 ];
 
 export const OVERLAYS: { value: Overlay; label: string }[] = [

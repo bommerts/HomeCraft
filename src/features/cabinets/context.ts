@@ -9,7 +9,7 @@ import { catalog } from '../../core/registry';
 import { autoFillers, blindOf, type AutoFiller } from './fillers';
 import { computeRuns, runEnv, type CounterRun } from './runs';
 import { sideContacts, type SnapEnv } from './snap';
-import { isCabinet, kindOf } from './spec';
+import { isCabinet, kindOf, type CounterEdge } from './spec';
 
 /** The running app (set in init); undefined before start-up, e.g. for early library thumbnails. */
 let appRef: App | null = null;
@@ -42,6 +42,8 @@ export interface CustomCountertop {
   bottom?: number;
   /** Edge indices (pts[i] -> pts[i+1]) with a waterfall to the floor. */
   waterfall?: number[];
+  /** Edge profile (unset: the base cabinet default). */
+  edge?: CounterEdge;
   label?: string;
 }
 

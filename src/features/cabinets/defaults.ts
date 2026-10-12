@@ -14,6 +14,7 @@ import {
   BUILTIN_FAMILY,
   BUILTIN_GENERAL,
   CONSTRUCTIONS,
+  COUNTER_EDGES,
   DOOR_STYLES,
   familyValue,
   generalValue,
@@ -23,6 +24,7 @@ import {
   type Backsplash,
   type CabinetDefaults,
   type Construction,
+  type CounterEdge,
   type DefaultsFamily,
   type DoorStyle,
   type FamilyDefaults,
@@ -111,6 +113,7 @@ export function familyFields(app: App, fam: DefaultsFamily): Field[] {
     f.push(heading('Countertop'));
     f.push({ kind: 'length', label: 'Thickness', value: val('counterThickness'), min: 0.25, max: 6, set: (v) => set((x) => (x.counterThickness = v)) });
     f.push({ kind: 'length', label: 'Overhang', value: val('overhang'), min: 0, max: 24, set: (v) => set((x) => (x.overhang = v)) });
+    f.push({ kind: 'select', label: 'Edge Profile', value: val('counterEdge'), options: COUNTER_EDGES, set: (v) => set((x) => (x.counterEdge = v as CounterEdge)) });
     f.push({ kind: 'material', label: 'Material', value: famMat.countertop ?? legacyMat.countertop ?? null, set: (v) => set((x) => setFamMat(x, ['countertop'], v)) });
     f.push(heading('Backsplash'));
     f.push({ kind: 'select', label: 'Backsplash', value: val('backsplash'), options: BACKSPLASH, set: (v) => set((x) => (x.backsplash = v as Backsplash)) });
