@@ -187,7 +187,7 @@ class LayersWindow {
       return;
     }
     const wrap = h('div', 'ald-table-wrap');
-    const table = h('table', 'ald-table');
+    const table = h('table', 'ald-table ald-layout-table');
     const head = h('tr');
     head.append(h('th', '', 'Layout View'), h('th', '', 'Type'), h('th', '', 'Layer Set'));
     const thead = h('thead');
