@@ -166,6 +166,36 @@ export class Parts {
     this.quad(slot, [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [0, 0, -1]);
   }
 
+  /**
+   * A raised field facing +z: the rectangle (x0, y0)-(x1, y1) at z0 rises
+   * with bevelled sides to a face inset by `inset` at z1 (raised door and
+   * garage panels; the bevels catch the light in elevations).
+   */
+  raised(x0: number, y0: number, x1: number, y1: number, z0: number, z1: number, inset: number, slot: string): void {
+    const i = Math.min(inset, (x1 - x0) / 3, (y1 - y0) / 3);
+    if (i <= 0.01 || z1 - z0 < 1e-3) return;
+    const A: V3[] = [
+      [x0, y0, z0],
+      [x1, y0, z0],
+      [x1, y1, z0],
+      [x0, y1, z0],
+    ];
+    const B: V3[] = [
+      [x0 + i, y0 + i, z1],
+      [x1 - i, y0 + i, z1],
+      [x1 - i, y1 - i, z1],
+      [x0 + i, y1 - i, z1],
+    ];
+    const out: V3[] = [
+      [0, -1, 0.6],
+      [1, 0, 0.6],
+      [0, 1, 0.6],
+      [-1, 0, 0.6],
+    ];
+    for (let k = 0; k < 4; k++) this.quad(slot, A[k], A[(k + 1) % 4], B[(k + 1) % 4], B[k], out[k]);
+    this.quad(slot, B[0], B[1], B[2], B[3], [0, 0, 1]);
+  }
+
   /** A bar of `width` along the x-y segment p-q, between z0 and z1 (muntins, braces). */
   bar(p: Vec2, q: Vec2, width: number, z0: number, z1: number, slot: string): void {
     const dx = q.x - p.x;
@@ -302,17 +332,19 @@ export class Parts {
   /** Build the accumulated parts: one opaque mesh and one glass mesh (either may be null). */
   meshes(): { solid: THREE.Mesh | null; glass: THREE.Mesh | null } {
     const make = (glass: boolean): THREE.Mesh | null => {
-      const list = [...this.buckets.values()].filter((b) => !!b.info.glass === glass && b.pos.length);
-      if (!list.length) return null;
+      if (![...this.buckets.values()].some((b) => !!b.info.glass === glass && b.pos.length)) return null;
       const geo = new THREE.BufferGeometry();
       const pos: number[] = [];
       const nor: number[] = [];
       const mats: THREE.Material[] = [];
       const keys: (string | null)[] = [];
-      for (const b of list) {
+      const slots: string[] = [];
+      for (const [slot, b] of this.buckets) {
+        if (!!b.info.glass !== glass || !b.pos.length) continue;
         geo.addGroup(pos.length / 3, b.pos.length / 3, mats.length);
         mats.push(b.info.mat);
         keys.push(b.info.surface);
+        slots.push(slot);
         for (const v of b.pos) pos.push(v);
         for (const v of b.nor) nor.push(v);
       }
@@ -320,6 +352,7 @@ export class Parts {
       geo.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
       const mesh = new THREE.Mesh(geo, mats);
       mesh.userData.surfaces = keys;
+      mesh.userData.slots = slots;
       return mesh;
     };
     return { solid: make(false), glass: make(true) };

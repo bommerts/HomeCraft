@@ -7,17 +7,27 @@ import type { App } from '../../core/app';
 import { add, pointInPolygon, scale } from '../../core/geometry';
 import type { Opening, Wall } from '../../core/model';
 import { roomKind } from '../../core/registry';
+import { dynamicOption, keyForOpening, storedDefaults, type DefaultsKey, type DynamicOptions } from './defaults';
+import { defaultBayAngle, hasComponents } from './bays';
 import { defaultRise, effectiveRise } from './shapes';
-import { specOf, traits, type Slot, type StyleSpec } from './styles';
+import { MULLED_SPEC, specOf, traits, type Slot, type StyleSpec } from './styles';
 import {
   GLASS_MATERIAL,
   HARDWARE_MATERIAL,
   type ArchType,
+  type BayLabel,
+  type BayUnit,
   type CasingStyle,
+  type DoorPanels,
   type GlassKind,
   type HardwareFinish,
+  type LintelSpec,
   type LiteStyle,
+  type OpaqueGlass,
+  type PairSwing,
+  type ShutterSpec,
   type SillTrim,
+  type TreatmentSpec,
 } from './types';
 
 export interface ResolvedCasing {
@@ -32,6 +42,8 @@ export interface ResolvedCasing {
 
 export interface Resolved {
   spec: StyleSpec;
+  /** The defaults type this opening follows. */
+  key: DefaultsKey;
   W: number;
   H: number;
   arch: ArchType;
@@ -44,29 +56,79 @@ export interface Resolved {
   hardware: HardwareFinish;
   casing: ResolvedCasing;
   sillTrim: SillTrim | 'auto';
+  /** Swing angle (plan, and 3D when shown open). */
   openAngle: number;
   openPct: number;
-  /** Hinged/pocket door wide enough to be a pair (Chief: >= 4'). */
+  /** Shown open in plan / in 3D. */
+  showOpen2d: boolean;
+  showOpen3d: boolean;
+  /** Hinged/pocket door wide enough to be a pair (Chief: >= 4'), or forced by Door Panels. */
   pair: boolean;
   /** Bifold panel count. */
   bifoldPanels: number;
   bayDepth: number;
   bowSections: number;
+  /** Bays and boxes: side angle; bays, boxes and bows: component types and label display. */
+  bayAngle: number;
+  bayCenter: BayUnit;
+  baySides: BayUnit;
+  bayLabel: BayLabel;
   garageWindows: boolean;
   nicheDepth: number;
+  /** Door leaf thickness and the gap under it. */
+  thickness: number;
+  undercut: number;
+  swingBoth: boolean;
+  /** Double doors: which leaves swing; hinged at the centre. */
+  pairSwing: PairSwing;
+  swingFromCenter: boolean;
+  /** Glass drawn as an opaque solid colour. */
+  opaqueGlass: OpaqueGlass;
+  /** Dashed wall-surface lines above the opening in plan. */
+  topEdge: boolean;
+  lintel: LintelSpec;
+  shutters: ShutterSpec;
+  treatment: TreatmentSpec;
+  /** Window frame face and sash member widths. */
+  frameWidth: number;
+  sashWidth: number;
+  /** Lite grid (0 = the pattern's own count), muntin width, grid in the top sash only. */
+  liteCols: number;
+  liteRows: number;
+  muntinWidth: number;
+  topSashOnly: boolean;
+  /** Hung windows: bottom sash share of the sash height, percent. */
+  bottomSash: number;
+  tempered: boolean;
+  egress: boolean;
+  fireDoor: boolean;
+  uFactor: number | null;
+  shgc: number | null;
 }
 
 /** A spec for openings whose style is unknown to the library (another feature's style). */
 const FALLBACK: StyleSpec = { id: '?', kind: 'door', label: 'Opening', category: 'Openings', order: 0, family: 'cased', defaults: { width: 36, height: 80, sill: 0 }, cost: 0 };
 
 export function specFor(o: Opening): StyleSpec {
+  if (o.mulled && o.mulled.components.length >= 2) return o.kind === MULLED_SPEC.kind ? MULLED_SPEC : { ...MULLED_SPEC, kind: o.kind };
   const s = specOf(o.style);
   if (s && s.kind === o.kind) return s;
   const def = o.kind === 'door' ? 'hinged' : o.kind === 'window' ? 'double-hung' : 'cased-opening';
   return specOf(def) ?? FALLBACK;
 }
 
+/** Door families that are a pair at 4' (Chief) unless Door Panels says otherwise. */
+function isPair(spec: StyleSpec, W: number, panels: DoorPanels): boolean {
+  if (spec.family === 'double') return panels !== 'single';
+  if (spec.family !== 'hinged' && spec.family !== 'pocket') return false;
+  if (panels === 'single') return false;
+  if (panels === 'double') return true;
+  return W >= 48;
+}
+
 export function resolve(o: Opening, spec: StyleSpec = specFor(o)): Resolved {
+  const key = keyForOpening(o, spec);
+  const dyn = <K extends keyof DynamicOptions>(k: K): DynamicOptions[K] | undefined => dynamicOption(o, key, k);
   const W = o.width;
   const H = o.height;
   const canArch = traits.arches(spec.family);
@@ -75,7 +137,9 @@ export function resolve(o: Opening, spec: StyleSpec = specFor(o)): Resolved {
   const rise = effectiveRise(archType, W, H, wantRise);
   const door = traits.isDoor(spec.family);
   const garage = spec.family === 'garage';
-  const cs = { ...(spec.casing ?? {}), ...(o.casing ?? {}) };
+  // Own casing, else the type's stored defaults over the style's own casing.
+  const stored = storedDefaults(key).casing;
+  const cs = o.casing ? { ...(spec.casing ?? {}), ...o.casing } : { ...(spec.casing ?? {}), ...(stored ?? {}) };
   const style: CasingStyle = cs.style ?? (door || spec.kind === 'opening' ? 'colonial' : 'flat');
   const extStyle: CasingStyle = cs.extStyle ?? (door ? 'brickmould' : 'flat');
   const casing: ResolvedCasing = {
@@ -86,28 +150,66 @@ export function resolve(o: Opening, spec: StyleSpec = specFor(o)): Resolved {
     extStyle,
     extWidth: cs.extWidth ?? (extStyle === 'brickmould' ? 2 : 3.5),
   };
-  const swingDefault = spec.openAngle ?? (spec.family === 'hinged' || spec.family === 'double' || spec.family === 'entry' ? 90 : 0);
-  const bifold = spec.family === 'bifold';
+  const fam = spec.family;
+  // Bays: the swing of casement and awning components.
+  const swingDefault = spec.openAngle ?? (fam === 'hinged' || fam === 'double' || fam === 'entry' ? 90 : fam === 'casement' ? 90 : fam === 'awning' || fam === 'hopper' || hasComponents(fam) ? 30 : 0);
+  const panels = dyn('doorPanels') ?? 'auto';
+  const pair = isPair(spec, W, panels);
+  const bifoldPanels = fam === 'bifold' ? (panels === 'single' ? 2 : panels === 'double' || spec.panels === 4 || W > 36 ? 4 : 2) : 0;
+  const lintel = dyn('lintel');
+  const sh = dyn('shutters');
+  const tr = dyn('treatment');
+  const glazedDoorLeaf = door && traits.glazed(fam, spec.design);
+  const topEdge = dyn('topEdge') ?? 'auto';
   return {
     spec,
+    key,
     W,
     H,
     arch: rise > 0 ? archType : 'none',
     rise,
     spring: H - rise,
-    lites: o.lites ?? spec.lites ?? 'none',
-    glass: o.glass ?? 'clear',
-    hardware: o.hardware ?? spec.hardware ?? 'nickel',
+    lites: dyn('lites') ?? spec.lites ?? 'none',
+    glass: dyn('glass') ?? 'clear',
+    hardware: dyn('hardware') ?? spec.hardware ?? 'nickel',
     casing,
-    sillTrim: o.sillTrim ?? spec.sillTrim ?? 'auto',
-    openAngle: o.openAngle ?? swingDefault,
-    openPct: o.openPct ?? spec.openPct ?? 0,
-    pair: spec.family === 'double' || ((spec.family === 'hinged' || spec.family === 'pocket') && W >= 48),
-    bifoldPanels: bifold ? (spec.panels === 4 || W > 36 ? 4 : 2) : 0,
-    bayDepth: o.bayDepth ?? spec.bayDepth ?? 16,
-    bowSections: o.bowSections ?? spec.bowSections ?? 5,
-    garageWindows: o.garageWindows ?? false,
-    nicheDepth: o.nicheDepth ?? 4,
+    sillTrim: dyn('sillTrim') ?? spec.sillTrim ?? 'auto',
+    openAngle: dyn('openAngle') ?? swingDefault,
+    openPct: dyn('openPct') ?? spec.openPct ?? 0,
+    showOpen2d: dyn('showOpen2d') ?? (door || fam === 'casement'),
+    showOpen3d: dyn('showOpen3d') ?? door,
+    pair,
+    bifoldPanels,
+    bayDepth: dyn('bayDepth') ?? spec.bayDepth ?? 16,
+    bowSections: dyn('bowSections') ?? spec.bowSections ?? 5,
+    bayAngle: dyn('bayAngle') ?? defaultBayAngle(fam),
+    bayCenter: dyn('bayCenter') ?? 'fixed',
+    baySides: dyn('baySides') ?? 'double-hung',
+    bayLabel: dyn('bayLabel') ?? 'single',
+    garageWindows: dyn('garageWindows') ?? false,
+    nicheDepth: dyn('nicheDepth') ?? 4,
+    thickness: dyn('thickness') ?? (fam === 'shower' ? 0.375 : fam === 'bypass' || fam === 'pocket' ? 1.375 : fam === 'bifold' ? 1.125 : 1.75),
+    undercut: dyn('undercut') ?? 0.5,
+    swingBoth: dyn('swingBoth') ?? false,
+    pairSwing: dyn('pairSwing') ?? 'both',
+    swingFromCenter: dyn('swingFromCenter') ?? false,
+    opaqueGlass: dyn('opaqueGlass') ?? 'auto',
+    topEdge: topEdge === 'show' ? true : topEdge === 'hide' ? false : spec.kind === 'opening',
+    lintel: lintel ?? { interior: false, exterior: false, width: 5.5, extend: 0.75 },
+    shutters: sh ?? { style: 'none', width: 0 },
+    treatment: tr ?? { kind: 'none', color: '#e9e2d4' },
+    frameWidth: dyn('frameWidth') ?? 1.5,
+    sashWidth: dyn('sashWidth') ?? 1.75,
+    liteCols: dyn('liteCols') ?? 0,
+    liteRows: dyn('liteRows') ?? 0,
+    muntinWidth: dyn('muntinWidth') ?? 0.75,
+    topSashOnly: dyn('topSashOnly') ?? false,
+    bottomSash: dyn('bottomSash') ?? 50,
+    tempered: dyn('tempered') ?? (glazedDoorLeaf || fam === 'sliding' || fam === 'shower'),
+    egress: dyn('egress') ?? false,
+    fireDoor: dyn('fireDoor') ?? false,
+    uFactor: dyn('uFactor') ?? null,
+    shgc: dyn('shgc') ?? null,
   };
 }
 
@@ -118,11 +220,11 @@ export function slotDefault(spec: StyleSpec, r: Resolved, slot: Slot): string {
   const door = traits.isDoor(spec.family);
   switch (slot) {
     case 'glass':
-      return GLASS_MATERIAL[r.glass];
+      return r.opaqueGlass === 'opaque' ? 'glass-opaque' : GLASS_MATERIAL[r.glass];
     case 'hardware':
       return HARDWARE_MATERIAL[r.hardware];
     case 'frame':
-      return door || spec.kind === 'opening' || spec.family === 'niche' ? 'trim-white' : 'window-frame-white';
+      return door || spec.kind === 'opening' || spec.family === 'niche' || spec.family === 'pass-through' ? 'trim-white' : 'window-frame-white';
     case 'leaf':
       return door ? 'door-white' : 'window-frame-white';
     case 'casing':
@@ -131,7 +233,50 @@ export function slotDefault(spec: StyleSpec, r: Resolved, slot: Slot): string {
       return 'roof-shingle-charcoal';
     case 'skirt':
       return 'trim-white';
+    case 'shutter':
+      return 'shutter-paint';
+    case 'treatment':
+      return 'fabric-curtain';
   }
+}
+
+export interface HingedLeaf {
+  /** Hinge position along the wall (opening-local x), leaf width, and the direction of its free edge. */
+  hx: number;
+  len: number;
+  dir: 1 | -1;
+  /** Shown at its swing angle (Chief's Door Swing: a double door can have one fixed leaf). */
+  swings: boolean;
+}
+
+/**
+ * The leaves of a hinged door between its jambs (inner0..inner1, along the
+ * wall): one leaf at its hinge side, or a pair hinged at the jambs or, with
+ * Swings from Center, at the middle. Left / Right Swing Only keep the other
+ * leaf closed; left and right are as seen from the side the doors swing away
+ * from (as door handing is) [M p.588].
+ */
+export function hingedLeaves(o: Pick<Opening, 'hingeAtB' | 'swingRight'>, r: Pick<Resolved, 'pair' | 'pairSwing' | 'swingFromCenter'>, inner0: number, inner1: number, gap = 0): HingedLeaf[] {
+  const clear = inner1 - inner0;
+  if (!r.pair) {
+    const left = !o.hingeAtB;
+    return [{ hx: left ? inner0 : inner1, len: clear - gap, dir: left ? 1 : -1, swings: true }];
+  }
+  const half = clear / 2 - gap;
+  // Facing the doors from the side they swing away from, the left leaf is at +x when they swing toward +normal.
+  const S = o.swingRight ? -1 : 1;
+  const swings = (side: 1 | -1): boolean => r.pairSwing === 'both' || (r.pairSwing === 'left' ? side === S : side === -S);
+  if (r.swingFromCenter) {
+    const mid = (inner0 + inner1) / 2;
+    return [
+      { hx: mid, len: half, dir: -1, swings: swings(-1) },
+      { hx: mid, len: half, dir: 1, swings: swings(1) },
+    ];
+  }
+  return [
+    { hx: inner0, len: half, dir: 1, swings: swings(-1) },
+    { hx: inner1, len: half, dir: -1, swings: swings(1) },
+  ];
 }
 
 /**

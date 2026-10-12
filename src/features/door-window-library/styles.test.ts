@@ -14,7 +14,7 @@ import '../rooms/index';
 import { openingFrame } from '../openings/index';
 import './index';
 import { elevationSvg } from './elevation';
-import { buildOpening3d } from './model3d';
+import { buildCacheStats, buildOpening3d } from './model3d';
 import { drawOpening2d } from './plan2d';
 import { resolve, roomBeside, sideInfo, specFor } from './resolve';
 import { extraSections, mainSection } from './props';
@@ -108,6 +108,32 @@ describe('every style', () => {
     ['arched + lites', { arch: { type: 'elliptical', rise: 10 }, lites: 'colonial' }],
     ['craftsman casing, swing right, hinge at b', { casing: { style: 'craftsman', width: 3.5, interior: true, exterior: true, extStyle: 'brickmould', extWidth: 2 }, swingRight: true, hingeAtB: true, lites: 'diamond' }],
     ['gothic, prairie, opened', { arch: { type: 'gothic', rise: 14 }, lites: 'prairie', openAngle: 120, openPct: 60, reverseSides: true, sillTrim: 'both' }],
+    [
+      'Chief options: open in 3D, closed in 2D, shutters, curtains, lintel, lite grid',
+      {
+        showOpen3d: true,
+        showOpen2d: false,
+        openAngle: 40,
+        openPct: 40,
+        shutters: { style: 'louvered', width: 0 },
+        treatment: { kind: 'curtains-valance', color: '#aabbcc' },
+        lintel: { interior: true, exterior: true, width: 5, extend: 1 },
+        lites: 'colonial',
+        liteCols: 3,
+        liteRows: 2,
+        topSashOnly: true,
+        thickness: 1.375,
+        undercut: 1,
+        swingBoth: true,
+        topEdge: 'show',
+        doorPanels: 'double',
+        frameWidth: 2.5,
+        sashWidth: 2.5,
+        bottomSash: 40,
+      },
+    ],
+    ['blinds, panel shutters, single panel', { treatment: { kind: 'blinds', color: '#ffffff' }, shutters: { style: 'panel', width: 14 }, doorPanels: 'single', showOpen3d: true, openPct: 100 }],
+    ['shade, board shutters, valance', { treatment: { kind: 'shade', color: '#ffffff' }, shutters: { style: 'board', width: 0 }, swingBoth: true }],
   ];
   for (const spec of STYLE_SPECS) {
     for (const [name, extra] of variants) {
@@ -145,6 +171,34 @@ describe('every style', () => {
       });
     }
   }
+});
+
+describe('build cache', () => {
+  it('reuses an unchanged opening and rebuilds one whose data, wall or paint changed', () => {
+    const plan = roomPlan();
+    const a = place(plan.d, plan.ext, 'double-hung', { offset: 60 });
+    place(plan.d, plan.int, 'hinged');
+    const app = fakeApp(plan.d);
+    const build = (): Build3DContext & Built => {
+      const ctx = fakeCtx(app);
+      for (const o of app.store.data.openings) buildOpening3d(ctx, o, openingFrame(app, o)!);
+      return ctx;
+    };
+    const first = build();
+    const h0 = buildCacheStats.hits;
+    const second = build();
+    expect(buildCacheStats.hits - h0).toBe(2);
+    expect(second.meshes.map((m) => m.geometry)).toEqual(first.meshes.map((m) => m.geometry));
+    // Painting the window rebuilds it (materials are part of the key) but not the door.
+    app.store.commit((d) => (d.materials[`${a.id}:frame`] = 'metal-black'));
+    const m0 = buildCacheStats.misses;
+    build();
+    expect(buildCacheStats.misses - m0).toBe(1);
+    app.store.commit((d) => (d.openings.find((o) => o.id === a.id)!.width = 30));
+    const m1 = buildCacheStats.misses;
+    build();
+    expect(buildCacheStats.misses - m1).toBe(1);
+  });
 });
 
 describe('registration', () => {
@@ -251,13 +305,16 @@ describe('properties', () => {
 
   it('offers grouped sections and edits arch, lites and casing as single undo steps', () => {
     const { app, o } = editableApp();
-    const sections = [mainSection(app, app.store.opening(o.id)!), ...extraSections(app, app.store.opening(o.id)!)];
-    expect(sections.map((s) => s.title)).toEqual(['Double-Hung Window', 'Window', 'Glass & Lites', 'Arch', 'Casing & Sill', 'Label']);
+    const sections = [...mainSection(app, app.store.opening(o.id)!), ...extraSections(app, app.store.opening(o.id)!)];
+    // Chief's Window Specification panels, in order.
+    const panels = [...new Set(sections.map((s) => s.panel))];
+    expect(panels).toEqual(['General', 'Options', 'Casing', 'Lintel', 'Sill/Threshold', 'Sash', 'Frame', 'Lites', 'Arch', 'Treatments', 'Shutters', 'Rough Opening', 'Framing', 'Energy Values', 'Label']);
+    expect(sections[0].title).toBe('Double-Hung Window');
     field(sections, 'Arch').set!('elliptical');
     expect(app.store.opening(o.id)!.arch?.type).toBe('elliptical');
     field(sections, 'Lites (muntins)').set!('prairie');
     expect(app.store.opening(o.id)!.lites).toBe('prairie');
-    field(sections, 'Interior style').set!('craftsman');
+    field(sections, 'Profile').set!('craftsman');
     expect(app.store.opening(o.id)!.casing?.style).toBe('craftsman');
     app.store.undo();
     expect(app.store.opening(o.id)!.casing).toBeUndefined();

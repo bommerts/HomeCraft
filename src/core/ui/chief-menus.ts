@@ -1095,6 +1095,7 @@ export function fallbackPath(oldPath: string, label = ''): string[] {
  */
 export const PLACED_ELSEWHERE: Readonly<Record<string, string>> = {
   'tool:place-object': 'internal: Library Browser placement mode',
+  'tool:place-opening': 'internal: Library Browser / menu preset door and window placement mode',
   'tool:paste-mode': 'internal: Edit > Paste mode (click to place the clipboard)',
   'tool:edit-p2p-move': 'Edit Toolbar: Point to Point Move click mode',
   'tool:edit-center': 'Edit Toolbar: Center Objects click mode',

@@ -22,7 +22,7 @@ import {
   registerToolGroup,
 } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import type { DrawingBuilder } from '../../core/drawing';
+import { DrawingBuilder } from '../../core/drawing';
 
 registerLayer({ id: 'doors', name: 'Doors', group: 'Architectural', order: 40, has3d: true });
 registerLayer({ id: 'windows', name: 'Windows', group: 'Architectural', order: 41, has3d: true });
@@ -128,7 +128,8 @@ registerEntityType({
   id: 'opening',
   title: (app, id) => {
     const o = app.store.opening(id);
-    return o ? styleOf(o)?.label ?? (o.kind === 'door' ? 'Door' : o.kind === 'window' ? 'Window' : 'Opening') : 'Opening';
+    if (!o) return 'Opening';
+    return placementHooks.title?.(o) ?? styleOf(o)?.label ?? (o.kind === 'door' ? 'Door' : o.kind === 'window' ? 'Window' : 'Opening');
   },
   exists: (app, id) => !!app.store.opening(id),
   levelOf: (app, id) => app.store.levelIdOf(id),
@@ -513,152 +514,437 @@ registerOpeningStyle({
 });
 
 // ---------------------------------------------------------------------------
-// Door / Window tools
+// Door / Window placement tools
+//
+// Chief Architect [M p.572-574, p.604]: every Build > Door / Window tool
+// places its own type from that type's defaults (the Door tool never
+// "remembers" a style picked from the library); the door swings toward the
+// side of the wall you click nearest, and holding the button while moving
+// toward a jamb chooses the hinge (or opening) side. A library door clicked
+// on a doorway fills it; clicking an existing door or window with a door or
+// window tool selects it, and a double-click opens its specification.
+// Library and menu presets place through the hidden 'place-opening' tool, so
+// the Build tools keep their own type.
 
-interface PlaceSettings {
+/** What a click would place: the plan hook (door-window-library) applies the type defaults. */
+export interface PlacementRequest {
+  toolId: string;
+  /** A style chosen for this placement (library / menu preset), or null for the tool's own type. */
+  style: string | null;
+  /** The style names a door / window type (Build > Door > Pocket Door): place that type from its defaults. */
+  typeMode: boolean;
+  wall: Wall;
+  /** Distance of the cursor along the wall from end a. */
+  offset: number;
+  /** Side of the wall the cursor is on: +1 = the wall's left (+normal) side. */
+  side: 1 | -1;
+}
+
+export interface PlacementPlan {
+  style: string;
+  kind: OpeningKind;
+  width: number;
+  height: number;
+  sill: number;
+  /** Extra fields for the new opening (e.g. interior / exterior). */
+  extra?: Partial<Opening>;
+  /** What is being placed, for the status bar and preview ("Exterior Door", "Pocket Door"...). */
+  label: string;
+}
+
+/** Hooks the door & window library fills in (type defaults, defaults dialogs). */
+export const placementHooks: {
+  plan?: (app: App, req: PlacementRequest) => PlacementPlan | null;
+  /** Open the defaults dialog that a tool uses (from its idle properties). */
+  openDefaults?: (app: App, toolId: string, style: string | null) => void;
+  /** An opening's name when its style's label doesn't fit (e.g. "Mulled Unit"). */
+  title?: (o: Opening) => string | null;
+} = {};
+
+export interface PlacementToolSpec {
+  id: string;
+  label: string;
+  /** Toolbar group; omit for a tool that is reached only through commands. */
+  group?: 'doors' | 'windows';
+  menu?: string;
+  key?: string;
+  order: number;
+  icon?: string;
+  description?: string;
+  /** The style the tool places from its own button; null = chosen by startPlacingOpening (library). */
+  style: string | null;
+  /** 'door' or 'window' (for messages). */
+  noun: string;
+  /** Double-click on the tool's button: its defaults (Default Settings section ids or a command). */
+  defaults?: string | string[];
+}
+
+interface Candidate {
+  o: Opening;
+  wall: Wall;
+  plan: PlacementPlan;
+  /** Fits on the wall without overlapping another opening. */
+  ok: boolean;
+  /** Fill / replace this existing opening (a library door on a doorway). */
+  replace?: string;
+  /** The cursor is on this existing opening: a click selects it. */
+  select?: string;
+}
+
+interface PlaceState {
+  spec: PlacementToolSpec;
   style: string | null;
   width: number | null;
   height: number | null;
   sill: number | null;
+  /** Set by startPlacingOpening so the next activation keeps the chosen style. */
+  keepStyle: boolean;
+  /** The chosen style stands for its type (see PlacementRequest.typeMode). */
+  typeMode: boolean;
+  hover: Candidate | null;
+  press: { c: Candidate; p0: Vec2; dragged: boolean } | null;
 }
-const settings: Record<'door' | 'window', PlaceSettings> = {
-  door: { style: null, width: null, height: null, sill: null },
-  window: { style: null, width: null, height: null, sill: null },
-};
-const hover: { kind: 'door' | 'window' | null; wallId: string | null; offset: number; ok: boolean } = { kind: null, wallId: null, offset: 0, ok: false };
 
-/**
- * Size of new openings: values typed in the tool settings, else the picked
- * style's own size (a 60" double door, a 96" garage door...), else the plan's
- * default door/window size for the kind's default style.
- */
-function resolved(app: App, kind: 'door' | 'window'): { style: OpeningStyle | undefined; width: number; height: number; sill: number; okind: OpeningKind } {
-  const s = settings[kind];
-  const style = openingStyles.get(s.style ?? DEFAULT_STYLE[kind]);
+const placeStates = new Map<string, PlaceState>();
+
+/** The tool placing library / menu presets. */
+export const PLACE_OPENING_TOOL = 'place-opening';
+
+/** The core plan: the style's own size, or the plan's door/window defaults for the kind's default style. */
+function corePlan(app: App, req: PlacementRequest, st: PlaceState): PlacementPlan | null {
+  const style = openingStyles.get(req.style ?? st.spec.style ?? DEFAULT_STYLE[st.spec.noun === 'window' ? 'window' : 'door']);
+  if (!style) return null;
   const ps = app.store.data.settings;
-  const base = kind === 'door' ? { ...ps.door, sill: 0 } : ps.window;
-  const okind: OpeningKind = style?.kind ?? kind;
-  const own = style && style.id !== DEFAULT_STYLE[kind] ? style.defaults : null;
-  return {
-    style,
-    okind,
-    width: s.width ?? own?.width ?? base.width,
-    height: s.height ?? own?.height ?? base.height,
-    sill: okind === 'door' ? 0 : s.sill ?? own?.sill ?? (okind === 'opening' ? 0 : base.sill),
-  };
+  const own = style.id !== DEFAULT_STYLE[style.kind];
+  const base = own ? style.defaults : style.kind === 'door' ? { ...ps.door, sill: 0 } : style.kind === 'window' ? ps.window : style.defaults;
+  return { style: style.id, kind: style.kind, width: base.width, height: base.height, sill: style.kind === 'door' ? 0 : base.sill, label: style.label };
 }
 
-/** Start the Door or Window tool placing a given opening style (for door/window library browsers). */
-export function startPlacingOpening(app: App, styleId: string): void {
-  const style = openingStyles.get(styleId);
-  if (!style) return;
-  const kind = style.kind === 'window' ? 'window' : 'door';
-  settings[kind] = { style: styleId, width: null, height: null, sill: null };
-  app.select(null);
-  if (app.tool === kind) app.editor.setTool(kind);
-  else app.setTool(kind);
-  app.ui.refreshPanels();
+function planFor(app: App, st: PlaceState, req: PlacementRequest): PlacementPlan | null {
+  if (placementHooks.plan) {
+    try {
+      const p = placementHooks.plan(app, req);
+      if (p) return p;
+    } catch (err) {
+      console.error('Opening placement plan failed', err);
+    }
+  }
+  return corePlan(app, req, st);
 }
 
-function placementOn(app: App, p: Vec2, width: number): { wall: Wall; offset: number; free: number | null } | null {
+/** Is the cursor on an existing opening of this wall? */
+function openingUnder(app: App, w: Wall, along: number, d: number): Opening | undefined {
+  const tol = w.thickness / 2 + 6 / Math.max(app.editor.zoom, 0.05);
+  if (d > tol) return undefined;
+  return app.store.data.openings.find((x) => x.wallId === w.id && Math.abs(x.offset - along) <= x.width / 2);
+}
+
+/** What a click at p would do with this tool. */
+export function placementCandidate(app: App, toolId: string, p: Vec2): Candidate | null {
+  const st = placeStates.get(toolId);
+  if (!st) return null;
   const hit = nearestWall(app, app.levelId, p, 24 / Math.max(app.editor.zoom, 0.05) + 6);
   if (!hit) return null;
-  const offset = Math.round(dot(sub(hit.point, hit.wall.a), wallDir(hit.wall)));
-  return { wall: hit.wall, offset, free: freeOffset(hit.wall, app.store.data.openings, width, offset) };
+  const w = hit.wall;
+  const u = wallDir(w);
+  const n = perp(u);
+  const along = dot(sub(hit.point, w.a), u);
+  const side: 1 | -1 = dot(sub(p, hit.point), n) < 0 ? -1 : 1;
+  const plan = planFor(app, st, { toolId, style: st.style, typeMode: st.typeMode, wall: w, offset: along, side });
+  if (!plan) return null;
+  const width = st.width ?? plan.width;
+  const height = st.height ?? plan.height;
+  const sill = plan.kind === 'door' ? 0 : st.sill ?? plan.sill;
+  const under = openingUnder(app, w, along, hit.d);
+  if (under) {
+    // Chief: a library door clicked on a doorway (or another door) goes into it.
+    const fill = st.spec.style === null && plan.kind !== 'window' && under.kind !== 'window';
+    if (!fill) return { o: under, wall: w, plan, ok: false, select: under.id };
+    const o: Opening = { ...clone(under), ...(plan.extra ?? {}), kind: plan.kind, style: plan.style, sill: under.kind === 'window' ? 0 : under.sill };
+    if (o.kind === 'door' && under.kind !== 'door') {
+      if (side < 0) o.swingRight = true;
+      else delete o.swingRight;
+    }
+    return { o, wall: w, plan, ok: true, replace: under.id };
+  }
+  const free = fits(w, width) ? freeOffset(w, app.store.data.openings, width, Math.round(along)) : null;
+  const o: Opening = { ...(plan.extra ?? {}), id: 'preview', wallId: w.id, kind: plan.kind, style: plan.style, offset: free ?? along, width, height, sill };
+  if (o.kind === 'door' && side < 0) o.swingRight = true;
+  o.height = Math.max(6, Math.min(o.height, w.height - o.sill - 2));
+  return { o, wall: w, plan, ok: free !== null };
 }
 
-function openingTool(kind: 'door' | 'window', key: string, icon: string): void {
+/** Pressed and dragged: the hinge goes to the jamb the cursor moves toward, the swing to its side (Chief). */
+export function dragHinge(o: Opening, w: Wall, p: Vec2): void {
+  const u = wallDir(w);
+  const along = dot(sub(p, w.a), u);
+  if (Math.abs(along - o.offset) > Math.min(3, o.width / 6)) {
+    if (along > o.offset) o.hingeAtB = true;
+    else delete o.hingeAtB;
+  }
+  const across = dot(sub(p, pointOnWall(w, o.offset)), perp(u));
+  if (o.kind === 'door' && Math.abs(across) > w.thickness / 2) {
+    if (across < 0) o.swingRight = true;
+    else delete o.swingRight;
+  }
+}
+
+function frameOf(app: App, o: Opening, w: Wall): OpeningFrame {
+  const u = wallDir(w);
+  const s0 = o.offset - o.width / 2;
+  const s1 = o.offset + o.width / 2;
+  return { wall: w, u, n: perp(u), s0, s1, c0: pointOnWall(w, s0), c1: pointOnWall(w, s1), floorY: app.store.elevation(w.levelId) };
+}
+
+const PREVIEW = '#2f7de1';
+const PREVIEW_BAD = '#c2412d';
+
+/** The style's own plan symbol, recoloured as a preview. */
+function drawPreviewSymbol(app: App, d: DrawingBuilder, o: Opening, f: OpeningFrame): void {
+  const style = styleOf(o);
+  if (!style) return;
+  const sub2 = new DrawingBuilder('overlay');
+  try {
+    style.draw2d(app, sub2, o, f, { ghost: false, print: false, zoom: app.editor.zoom });
+  } catch {
+    return;
+  }
+  for (const p of sub2.prims) {
+    if (p.k === 'text' || p.k === 'image') continue;
+    p.layer = 'overlay';
+    delete p.ref;
+    if (p.stroke) p.stroke = { ...p.stroke, color: PREVIEW };
+    if (p.fill && p.fill !== 'transparent') p.fill = 'rgba(234,242,253,0.9)';
+    d.add(p);
+  }
+}
+
+function outline(d: DrawingBuilder, f: OpeningFrame, ok: boolean, fill = true): void {
+  const h = f.wall.thickness / 2 + 1;
+  d.polygon([add(f.c0, scale(f.n, h)), add(f.c1, scale(f.n, h)), sub(f.c1, scale(f.n, h)), sub(f.c0, scale(f.n, h))], {
+    fill: fill ? (ok ? 'rgba(47,125,225,0.16)' : 'rgba(194,65,45,0.25)') : undefined,
+    stroke: { color: ok ? PREVIEW : PREVIEW_BAD, width: 1 },
+  });
+}
+
+/** Register a door / window placement tool (the Build > Door and Window children). */
+export function registerPlacementTool(spec: PlacementToolSpec): void {
+  const st: PlaceState = { spec, style: null, width: null, height: null, sill: null, keepStyle: false, typeMode: false, hover: null, press: null };
+  placeStates.set(spec.id, st);
+  /** Door or window: the tool's own noun, or the kind of the style chosen from the library. */
+  const doorish = (): boolean => {
+    const k = openingStyles.get(st.style ?? spec.style ?? '')?.kind;
+    return k ? k !== 'window' : spec.noun !== 'window';
+  };
   registerTool({
-    id: kind,
-    label: kind === 'door' ? 'Door' : 'Window',
-    group: kind === 'door' ? 'doors' : 'windows',
-    menu: 'Openings',
-    key,
-    order: 0,
-    icon,
-    hint: () => `Click on a wall to add a ${kind}. Shift+click keeps the exact position.`,
+    id: spec.id,
+    label: spec.label,
+    group: spec.group,
+    menu: spec.menu,
+    key: spec.key,
+    order: spec.order,
+    icon: spec.icon,
+    description: spec.description,
+    defaults: spec.defaults,
+    hint: (app) => {
+      const what = st.hover?.plan.label ?? openingStyles.get(st.style ?? spec.style ?? '')?.label ?? spec.label;
+      if (st.press) {
+        return st.press.c.o.kind === 'door' || st.press.c.o.kind === 'window'
+          ? `${what}: move toward a jamb to put the hinges (opening side) there, across the wall to change the swing; release to place.`
+          : `${what}: release to place.`;
+      }
+      if (st.hover?.select) return `${what}: click to select this ${st.hover.o.kind === 'window' ? 'window' : 'door'}, double-click to open it.`;
+      if (st.hover?.replace) return `${what}: click to place it in this ${app.store.opening(st.hover.replace)?.kind === 'opening' ? 'doorway' : 'door'}'s opening.`;
+      const door = (st.hover?.plan.kind ?? (doorish() ? 'door' : 'window')) === 'door';
+      return door
+        ? `${what}: click on a wall to place it — it swings toward the side you click; press and drag toward a jamb to choose the hinge side.`
+        : `${what}: click on a wall to place it.`;
+    },
+    activate() {
+      // Chief: a tool started from its own button always places its own type from its defaults.
+      if (!st.keepStyle) Object.assign(st, { style: null, typeMode: false, width: null, height: null, sill: null });
+      st.keepStyle = false;
+      st.hover = null;
+      st.press = null;
+    },
     deactivate() {
-      hover.kind = null;
+      st.hover = null;
+      st.press = null;
     },
     pointerMove(app, e) {
-      const pl = placementOn(app, e.p, resolved(app, kind).width);
-      hover.kind = pl ? kind : null;
-      hover.wallId = pl?.wall.id ?? null;
-      hover.offset = pl ? pl.free ?? pl.offset : 0;
-      hover.ok = !!pl && pl.free !== null;
+      if (st.press) {
+        const pr = st.press;
+        if (Math.hypot(e.p.x - pr.p0.x, e.p.y - pr.p0.y) > 4 / Math.max(app.editor.zoom, 0.05)) pr.dragged = true;
+        if (pr.dragged && !pr.c.select) dragHinge(pr.c.o, pr.c.wall, e.p);
+        return;
+      }
+      st.hover = placementCandidate(app, spec.id, e.p);
     },
     pointerDown(app, e) {
       if (e.button !== 0) return;
-      const r = resolved(app, kind);
-      const pl = placementOn(app, e.p, r.width);
-      if (!pl) return;
-      const w = pl.wall;
-      if (!fits(w, r.width)) {
-        app.ui.toast(`That wall is too short for a ${formatLength(r.width)} ${kind}.`);
+      const c = placementCandidate(app, spec.id, e.p);
+      st.hover = c;
+      if (!c) return;
+      if (c.select) {
+        app.select({ type: 'opening', id: c.select });
         return;
       }
-      if (pl.free === null) {
-        app.ui.toast(`There isn't room for a ${formatLength(r.width)} ${kind} there without overlapping another door or window.`);
-        return;
+      if (!c.replace) {
+        if (!fits(c.wall, c.o.width)) {
+          app.ui.toast(`That wall is too short for a ${formatLength(c.o.width)} ${c.plan.label.toLowerCase()}.`);
+          return;
+        }
+        if (!c.ok) {
+          app.ui.toast(`There isn't room for a ${formatLength(c.o.width)} ${c.plan.label.toLowerCase()} there without overlapping another door or window.`);
+          return;
+        }
       }
-      const o: Opening = { id: newId('o'), wallId: w.id, kind: r.okind, offset: pl.free, width: r.width, height: r.height, sill: r.sill };
-      if (r.style && r.style.id !== DEFAULT_STYLE[r.okind]) o.style = r.style.id;
-      o.height = Math.min(o.height, w.height - o.sill - 2);
-      app.store.commit((d) => {
-        clampOpening(w, o);
-        d.openings.push(o);
-      });
+      st.press = { c, p0: e.p, dragged: false };
+    },
+    pointerUp(app, e) {
+      if (e.button !== 0) return;
+      const pr = st.press;
+      st.press = null;
+      if (!pr) return;
+      const c = pr.c;
+      const o = c.o;
+      if (c.replace) {
+        app.store.commit((d) => {
+          const x = findOpening(d, c.replace!);
+          if (!x) return;
+          const keep = { id: x.id, wallId: x.wallId, offset: x.offset, width: x.width, height: x.height };
+          for (const k of Object.keys(x) as (keyof Opening)[]) delete x[k];
+          Object.assign(x, o, keep);
+        });
+        app.select(null);
+      } else {
+        const add2: Opening = { ...o, id: newId('o') };
+        app.store.commit((d) => {
+          const w = d.walls.find((x) => x.id === c.wall.id);
+          if (!w) return;
+          clampOpening(w, add2);
+          d.openings.push(add2);
+        });
+      }
+      st.hover = placementCandidate(app, spec.id, e.p);
+    },
+    doubleClick(app, e) {
+      // Chief: double-click a door or window with any Door / Window tool to open it.
+      const c = placementCandidate(app, spec.id, e.p);
+      if (c?.select) app.editor.selectDoubleClick(e);
+    },
+    keyDown(_app, e) {
+      if (e.key === 'Escape' && st.press) {
+        st.press = null;
+        return true;
+      }
+      return false;
     },
     overlay(app, d) {
-      if (hover.kind !== kind || !hover.wallId) return;
-      const w = app.store.wall(hover.wallId);
+      const c = st.press?.c ?? st.hover;
+      if (!c) return;
+      const w = app.store.wall(c.wall.id);
       if (!w) return;
-      const r = resolved(app, kind);
-      const u = wallDir(w);
-      const n = perp(u);
-      const L = wallLength(w);
-      const off = Math.max(r.width / 2, Math.min(L - r.width / 2, hover.offset));
-      const c0 = pointOnWall(w, off - r.width / 2);
-      const c1 = pointOnWall(w, off + r.width / 2);
-      const h = w.thickness / 2 + 1;
-      const ok = fits(w, r.width) && hover.ok;
-      d.polygon([add(c0, scale(n, h)), add(c1, scale(n, h)), sub(c1, scale(n, h)), sub(c0, scale(n, h))], {
-        fill: ok ? 'rgba(47,125,225,0.3)' : 'rgba(194,65,45,0.3)',
-        stroke: { color: ok ? '#2f7de1' : '#c2412d', width: 1 },
-      });
+      const f = frameOf(app, c.o, w);
+      if (c.select) {
+        outline(d, f, true, false);
+        return;
+      }
+      outline(d, f, c.ok || !!c.replace);
+      if (c.ok || c.replace) drawPreviewSymbol(app, d, c.o, f);
     },
     idleProps(app) {
-      const r = resolved(app, kind);
-      const s = settings[kind];
-      const fields: PropSection['fields'] = [
-        {
+      const fields: PropSection['fields'] = [];
+      const isDoorTool = doorish();
+      const kind: OpeningKind = isDoorTool ? 'door' : 'window';
+      const styleId = st.style ?? spec.style;
+      if (spec.style === null) {
+        fields.push({
           kind: 'select',
           label: 'Style',
-          value: r.style?.id ?? DEFAULT_STYLE[kind],
-          options: styleOptions(kind),
+          value: styleId ?? DEFAULT_STYLE[kind],
+          options: styleOptions(openingStyles.get(styleId ?? '')?.kind ?? kind),
           set: (v) => {
-            // A different style starts from its own size.
-            settings[kind] = { style: v, width: null, height: null, sill: null };
+            Object.assign(st, { style: v, typeMode: false, width: null, height: null, sill: null });
             app.ui.refreshPanels();
           },
-        },
-        { kind: 'length', label: 'Width', value: r.width, min: 6, set: (v) => (s.width = v) },
-        { kind: 'length', label: 'Height', value: r.height, min: 6, set: (v) => (s.height = v) },
-      ];
-      if (r.okind !== 'door') fields.push({ kind: 'length', label: 'Sill height', value: r.sill, min: 0, set: (v) => (s.sill = v) });
+        });
+      } else {
+        fields.push({ kind: 'info', label: 'Places', value: st.hover?.plan.label ?? spec.label });
+      }
+      const hv = st.hover;
+      const size = hv ? { width: hv.o.width, height: hv.o.height, sill: hv.o.sill } : openingStyles.get(styleId ?? '')?.defaults;
+      if (size) {
+        fields.push(
+          { kind: 'length', label: 'Width', value: st.width ?? size.width, min: 6, set: (v) => (st.width = v) },
+          { kind: 'length', label: 'Height', value: st.height ?? size.height, min: 6, set: (v) => (st.height = v) },
+        );
+        if (!isDoorTool) fields.push({ kind: 'length', label: 'Sill height', value: st.sill ?? size.sill, min: 0, set: (v) => (st.sill = v) });
+      }
       fields.push({
         kind: 'button',
-        label: 'Use plan defaults',
+        label: 'Use the defaults',
         run: () => {
-          settings[kind] = { style: s.style, width: null, height: null, sill: null };
+          Object.assign(st, { width: null, height: null, sill: null });
           app.ui.refreshPanels();
         },
       });
-      return [{ title: kind === 'door' ? 'New doors' : 'New windows', fields }];
+      if (placementHooks.openDefaults) fields.push({ kind: 'button', label: `${isDoorTool ? 'Door' : 'Window'} Defaults…`, run: () => placementHooks.openDefaults?.(app, spec.id, styleId) });
+      return [{ title: spec.style === null ? 'Place from Library' : spec.label, fields }];
     },
   });
 }
 
-openingTool('door', 'd', '<svg viewBox="0 0 16 16"><path d="M3 14V3h1.5v11" fill="currentColor"/><path d="M4.5 3a10 10 0 0 1 9 10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 1.5"/><path d="M1.5 14h13" stroke="currentColor" stroke-width="1.5"/></svg>');
-openingTool('window', 'n', '<svg viewBox="0 0 16 16"><rect x="1.5" y="5.5" width="13" height="5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M1.5 8h13" stroke="currentColor"/></svg>');
+/**
+ * Start placing a given opening style (library browsers, Build menu presets).
+ * With `type`, the style stands for its door or window type, which is placed
+ * from that type's defaults (Build > Door > Pocket Door...).
+ */
+export function startPlacingOpening(app: App, styleId: string, opts: { type?: boolean } = {}): void {
+  const style = openingStyles.get(styleId);
+  const st = placeStates.get(PLACE_OPENING_TOOL);
+  if (!style || !st) return;
+  Object.assign(st, { style: styleId, typeMode: !!opts.type, width: null, height: null, sill: null, keepStyle: true });
+  app.select(null);
+  app.setTool(PLACE_OPENING_TOOL);
+  // In case the tool was not (re)activated.
+  Object.assign(st, { style: styleId, typeMode: !!opts.type, keepStyle: false });
+  app.ui.refreshPanels();
+}
 
+/** The style the library tool was started with (for menu check marks). */
+export function placingPreset(app: App): string | null {
+  return app.tool === PLACE_OPENING_TOOL ? placeStates.get(PLACE_OPENING_TOOL)?.style ?? null : null;
+}
+
+registerPlacementTool({
+  id: 'door',
+  label: 'Hinged Door',
+  group: 'doors',
+  menu: 'Openings',
+  key: 'd',
+  order: 0,
+  icon: '<svg viewBox="0 0 16 16"><path d="M3 14V3h1.5v11" fill="currentColor"/><path d="M4.5 3a10 10 0 0 1 9 10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 1.5"/><path d="M1.5 14h13" stroke="currentColor" stroke-width="1.5"/></svg>',
+  description: 'Place a hinged door from the Interior or Exterior Door Defaults; it swings toward the side you click.',
+  style: 'hinged',
+  noun: 'door',
+});
+registerPlacementTool({
+  id: 'window',
+  label: 'Window',
+  group: 'windows',
+  menu: 'Openings',
+  key: 'n',
+  order: 0,
+  icon: '<svg viewBox="0 0 16 16"><rect x="1.5" y="5.5" width="13" height="5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M1.5 8h13" stroke="currentColor"/></svg>',
+  description: 'Place a window from the Window Defaults.',
+  style: 'double-hung',
+  noun: 'window',
+});
+registerPlacementTool({
+  id: PLACE_OPENING_TOOL,
+  label: 'Place Door or Window',
+  order: 99,
+  style: null,
+  noun: 'door',
+});

@@ -277,8 +277,20 @@ Notes on some of these:
   `jointDrag`, `lengthDimension`, `wallPieces` are exported.
 - **Openings (features/openings)**: `freeOffset(wall, openings, width,
   want)` (nearest spot that doesn't overlap other openings; placement,
-  dragging, pasting and resizing all use it), `startPlacingOpening(app,
-  styleId)` (start the Door/Window tool with a style; a non-default style's
+  dragging, pasting and resizing all use it), `registerPlacementTool(spec)`
+  (a door/window tool: swing toward the clicked side, press-and-drag
+  hinge, doorway fill), `placementHooks` (the door-window-library supplies
+  the type defaults: `plan`, `openDefaults`, `title`; Door and Window
+  Defaults live in `settings.openingDefaults` by type, and options an
+  opening hasn't set follow them dynamically), `roughOpening(o)`
+  (openings/rough.ts: the Rough Opening and Framing panels' clearances,
+  header size, trimmers and kings, read by wall framing). Bay, box and bow
+  windows are one opening whose sections and component windows come from
+  `bayComponents` (door-window-library/bays.ts); with Show Component Labels
+  their components are labelled and scheduled as `<opening id>#<section>`.
+  `startPlacingOpening(app, styleId, {type?})` (place a library style with
+  the internal `place-opening` tool, so the Build > Door / Window tools
+  keep their own type; a non-default style's
   `defaults` size is used), `openingKit`, `styleOf`.
 - **Room structure and ceilings (features/ceilings)**: Room Specification >
   Structure data on the room tag — `ceiling` (type, height, `finish`...),

@@ -8,6 +8,7 @@ import { add, dot, lineIntersect, norm, perp, scale, sub, samePoint, type Vec2 }
 import { wallLength, type Opening, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import { wallKindOf } from '../../core/registry';
 import type { WallType } from '../../core/shared';
+import { roughOpening } from '../openings/rough';
 import { headerLabel, headerSize, LUMBER, lumber } from './lumber';
 import { at3, dir3, norm3, UP, type Member } from './members';
 import type { FramingSettings } from './settings';
@@ -334,16 +335,18 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
   const openings = store.data.openings.filter((o) => o.wallId === w.id).sort((p, q) => p.offset - q.offset);
   const ros: RoughOpening[] = openings.map((o) => {
     const isDoor = o.kind === 'door' || (o.kind === 'opening' && o.sill < 1);
-    const gap = isDoor ? 1 : 0.5;
+    // The opening's Rough Opening and Framing panels (clearance gaps, trimmers).
+    const rough = roughOpening(o);
+    const gap = rough.side;
     const ro0 = o.offset - o.width / 2 - gap;
     const ro1 = o.offset + o.width / 2 + gap;
-    const jacks = o.width > 72 ? 2 : 1;
+    const jacks = rough.trimmers;
     return {
       o,
       ro0,
       ro1,
-      head: elev + o.sill + o.height + gap,
-      sill: isDoor ? null : elev + o.sill - 0.5,
+      head: elev + o.sill + o.height + rough.top,
+      sill: isDoor ? null : elev + o.sill - rough.bottom,
       jacks,
       hs0: ro0 - jacks * 1.5,
       hs1: ro1 + jacks * 1.5,
@@ -370,8 +373,10 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
   }
   for (const ro of ros) {
     const oref = { type: 'opening', id: ro.o.id };
-    place('king', ro.hs0 - 0.75, plateTop, studTop, oref);
-    place('king', ro.hs1 + 0.75, plateTop, studTop, oref);
+    for (let k = 0; k < roughOpening(ro.o).kings; k++) {
+      place('king', ro.hs0 - 0.75 - 1.5 * k, plateTop, studTop, oref);
+      place('king', ro.hs1 + 0.75 + 1.5 * k, plateTop, studTop, oref);
+    }
   }
 
   // --- ends: corners, T backing, free ends ------------------------------
@@ -409,7 +414,7 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
     const oref = { type: 'opening', id: ro.o.id };
     const spanTop = Math.min(studTop(ro.hs0), studTop(ro.hs1));
     // Header: built up from plies at the faces of the stud layer.
-    const size = headerSize(ro.o.width, s.headerTable);
+    const size = roughOpening(ro.o).headerSize ?? headerSize(ro.o.width, s.headerTable);
     const nominal = lumber(size).depth;
     const room = spanTop - Math.min(ro.head, spanTop);
     const fill = room <= nominal + 1.5;

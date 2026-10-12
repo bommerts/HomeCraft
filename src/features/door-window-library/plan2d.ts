@@ -8,9 +8,10 @@ import type { App } from '../../core/app';
 import type { DrawingBuilder, Stroke } from '../../core/drawing';
 import { add, scale, type Vec2 } from '../../core/geometry';
 import type { Opening } from '../../core/model';
+import { componentFrame, mullComponents } from './mulled';
 import type { OpeningFrame } from '../../core/registry';
-import { bayPolyline } from './model3d';
-import { resolve, roomBeside, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
+import { BAY_END, bayComponents, bayPolyline } from './bays';
+import { hingedLeaves, resolve, roomBeside, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
 import { offsetPolyline } from './shapes';
 import type { StyleSpec } from './styles';
 
@@ -60,6 +61,18 @@ export function drawOpening2d(app: App, d: DrawingBuilder, o: Opening, f: Openin
   };
   const c: C = { app, d, o, f, spec, r, side, W: o.width, h: f.wall.thickness / 2, Q, ang, sw: (side.S * E) as 1 | -1, hingeLeft: !o.hingeAtB };
   PLAN[spec.family](c);
+  // Chief's Plan Display: dashed wall-surface lines above doors set to Show Top Edge (doorways draw their own).
+  if (r.topEdge && o.kind === 'door') topEdge(c);
+}
+
+function topEdge(c: C): void {
+  line(c, -c.W / 2, -c.h, c.W / 2, -c.h, S_HIDDEN);
+  line(c, -c.W / 2, c.h, c.W / 2, c.h, S_HIDDEN);
+}
+
+/** Percent open shown in plan (Show Open in 2D). */
+function pct2d(c: C): number {
+  return c.r.showOpen2d ? c.r.openPct : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -99,6 +112,8 @@ function casingTicks(c: C): void {
     const y0 = s * c.h;
     const y1 = s * (c.h + t);
     for (const k of [-1, 1]) {
+      // Mulled units: one shared mullion casing instead of two legs.
+      if ((k < 0 && c.o.mullL) || (k > 0 && c.o.mullR)) continue;
       const xa = k * (W / 2 - 0.5);
       const xb = k * (W / 2 - 0.5 + cw);
       rect(c, Math.min(xa, xb), Math.min(y0, y1), Math.max(xa, xb), Math.max(y0, y1), { fill: FILL, stroke: S_THIN });
@@ -147,8 +162,9 @@ function doorSill(c: C): void {
   rect(c, -c.W / 2 + 0.75, c.h - 0.01, c.W / 2 - 0.75, c.h + 1.1, { fill: FILL, stroke: S_THIN });
 }
 
+/** Chief's Swing Angle in plan (0 = closed), or closed when not shown open in 2D. */
 function planAngle(c: C): number {
-  return c.r.openAngle >= 90 ? c.r.openAngle : 90;
+  return c.r.showOpen2d ? c.r.openAngle : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -164,13 +180,12 @@ function hinged(c: C): void {
   const deg = planAngle(c);
   const glass = c.spec.design === 'full-lite' || c.spec.design === 'glass-slab';
   const fill = glass ? '#eef5fa' : FILL;
-  if (c.r.pair) {
-    const L = (W - 1.5) / 2;
-    swing(c, -W / 2 + 0.75, hy, L, 1, sy, deg, { leafFill: fill });
-    swing(c, W / 2 - 0.75, hy, L, -1, sy, deg, { leafFill: fill });
-  } else {
-    const L = W - 1.5;
-    swing(c, c.hingeLeft ? -W / 2 + 0.75 : W / 2 - 0.75, hy, L, c.hingeLeft ? 1 : -1, sy, deg, { leafFill: fill });
+  const t = c.r.thickness;
+  for (const { hx, len: L, dir, swings } of hingedLeaves(c.o, c.r, -W / 2 + 0.75, W / 2 - 0.75)) {
+    const a = swings ? deg : 0;
+    swing(c, hx, hy, L, dir, sy, a, { leafFill: fill, t });
+    // Swings both directions: the arc on the other side too.
+    if (c.r.swingBoth && a > 0) arcBack(c, hx, -hy, L, dir, (-sy) as 1 | -1, (Math.min(a, 180) * Math.PI) / 180, S_HIDDEN);
   }
 }
 
@@ -237,7 +252,7 @@ function sliding(c: C): void {
     const operable = i === op;
     const z = operable ? zc - 1 : zc + 1;
     let x0 = -W / 2 + 1.5 + i * (pw - ov);
-    if (operable) x0 += dir * (c.r.openPct / 100) * (pw - ov);
+    if (operable) x0 += dir * (pct2d(c) / 100) * (pw - ov);
     rect(c, x0, z - 0.9, x0 + pw, z + 0.9, { fill: FILL, stroke: S_MED });
     line(c, x0 + 2, z, x0 + pw - 2, z, S_GLASS);
     if (operable) arrow(c, x0 + pw / 2, z - 3.2, dir as 1 | -1);
@@ -263,7 +278,7 @@ function bypass(c: C): void {
   for (let i = 0; i < n; i++) {
     const front = i % 2 === 1;
     let x0 = -W / 2 + 0.75 + i * (lw - ov);
-    if (i === 0) x0 += (c.r.openPct / 100) * (lw - ov);
+    if (i === 0) x0 += (pct2d(c) / 100) * (lw - ov);
     const zc = front ? 0.71 : -0.79;
     rect(c, x0, zc - 0.69, x0 + lw, zc + 0.69, { fill: FILL, stroke: S_MED });
   }
@@ -303,7 +318,7 @@ function pocket(c: C): void {
     cavity(1, lw);
     splitJamb(-W / 2, -W / 2 + 0.75);
     splitJamb(W / 2 - 0.75, W / 2);
-    const want = (c.r.openPct / 100) * lw;
+    const want = (pct2d(c) / 100) * lw;
     const sa = Math.min(want, Math.max(0, roomBeside(c.o, c.f.wall, openings, -1) - 1));
     const sb = Math.min(want, Math.max(0, roomBeside(c.o, c.f.wall, openings, 1) - 1));
     leaf(-W / 2 + 0.75 - sa, -W / 2 + 0.75 - sa + lw);
@@ -319,7 +334,7 @@ function pocket(c: C): void {
       splitJamb(W / 2 - 0.75, W / 2);
       rect(c, -W / 2, -h, -W / 2 + 0.75, h, { fill: FILL, stroke: S_THIN });
     }
-    const shift = Math.min((c.r.openPct / 100) * clear, Math.max(0, roomBeside(c.o, c.f.wall, openings, left ? -1 : 1) - 1));
+    const shift = Math.min((pct2d(c) / 100) * clear, Math.max(0, roomBeside(c.o, c.f.wall, openings, left ? -1 : 1) - 1));
     const x0 = left ? -W / 2 + 0.75 - 0.75 - shift : -W / 2 + 0.75 + shift;
     leaf(x0, x0 + lw);
   }
@@ -332,7 +347,7 @@ function bifold(c: C): void {
   const clear = W - 1.5;
   const n = c.r.bifoldPanels || 2;
   const pw = clear / n - 0.1;
-  const a = ((c.r.openAngle >= 10 ? Math.min(85, c.r.openAngle) : 30) * Math.PI) / 180;
+  const a = c.r.showOpen2d ? ((c.r.openAngle >= 10 ? Math.min(85, c.r.openAngle) : 30) * Math.PI) / 180 : 0;
   const sw = c.sw;
   const zt = sw * (c.h - 1.25);
   const fold = (x0: number, dir: 1 | -1): void => {
@@ -364,7 +379,7 @@ function barn(c: C): void {
   const W = c.W;
   const dw = W + 4;
   const dir = c.hingeLeft ? -1 : 1;
-  const shift = (c.r.openPct / 100) * dw * dir;
+  const shift = (pct2d(c) / 100) * dw * dir;
   const s = c.sw;
   const h = c.h;
   const y0 = s * (h + 2.1);
@@ -406,15 +421,18 @@ function windowSills(c: C, zu0: number): void {
   const trim = t === 'auto' ? (c.side.exterior ? 'both' : 'stool-apron') : t;
   const cs = c.r.casing;
   const W = c.W;
+  // Mulled units: sills meet at the mullion centre.
+  const xl = (xs: number): number => (c.o.mullL ? -(W / 2 + 1) : -xs);
+  const xr = (xs: number): number => (c.o.mullR ? W / 2 + 1 : xs);
   if (trim === 'stool-apron' || trim === 'both') {
     const cw = cs.interior && cs.style !== 'none' ? cs.width : 0;
     const xs = W / 2 - 0.5 + cw + 0.75;
-    rect(c, -xs, -c.h - 1.25, xs, zu0, { fill: FILL, stroke: S_THIN });
+    rect(c, xl(xs), -c.h - 1.25, xr(xs), zu0, { fill: FILL, stroke: S_THIN });
   }
   if ((trim === 'exterior' || trim === 'both') && c.side.exterior) {
     const ecw = cs.exterior && cs.extStyle !== 'none' ? cs.extWidth : 0;
     const xs = W / 2 - 0.5 + ecw + 1;
-    rect(c, -xs, c.h - 1.5, xs, c.h + 1.75, { fill: FILL, stroke: S_THIN });
+    rect(c, xl(xs), c.h - 1.5, xr(xs), c.h + 1.75, { fill: FILL, stroke: S_THIN });
   }
 }
 
@@ -466,15 +484,16 @@ function windowPlan(c: C): void {
         const a = x0 + i * (cw + mull);
         rect(c, a, zc - 0.9, a + cw, zc + 0.9, { stroke: S_THIN });
         line(c, a + 1, zc, a + cw - 1, zc, S_GLASS);
-        if (fam !== 'casement' || (n === 3 && i === 1)) continue;
+        if (fam !== 'casement' || (n === 3 && i === 1) || !c.r.showOpen2d) continue;
         // Hinge marks: the sash swing on the exterior side.
         const hingeAtLeft = n === 1 ? c.hingeLeft : n === 2 ? i === 0 : i === 0;
         const hx = hingeAtLeft ? a : a + cw;
         const dir = hingeAtLeft ? 1 : -1;
         const hy = zu1;
         const L = cw;
-        c.d.line(c.Q(hx, hy), c.Q(hx, hy + L), S_HIDDEN);
-        arcBack(c, hx, hy, L, dir, 1, Math.PI / 2, S_HIDDEN);
+        const th = (Math.max(5, Math.min(90, c.r.openAngle)) * Math.PI) / 180;
+        c.d.line(c.Q(hx, hy), c.Q(hx + dir * L * Math.cos(th), hy + L * Math.sin(th)), S_HIDDEN);
+        arcBack(c, hx, hy, L, dir, 1, th, S_HIDDEN);
       }
       break;
     }
@@ -487,8 +506,9 @@ function projecting(c: C): void {
   const W = c.W;
   const h = c.h;
   const fam = c.spec.family;
-  const pts = bayPolyline(fam === 'garden' ? 'box' : fam, W, h, c.r.bayDepth, c.r.bowSections);
-  const ud = fam === 'garden' ? 2 : 3.5;
+  const garden = fam === 'garden';
+  const pts = garden ? bayPolyline('box', W, h, c.r.bayDepth, 0, 90) : bayPolyline(fam, W, h, c.r.bayDepth, c.r.bowSections, c.r.bayAngle);
+  const ud = garden ? 2 : 3.5;
   const outer = offsetPolyline(pts, ud / 2);
   const inner = offsetPolyline(pts, -ud / 2);
   // Seat / shelf board and wall jambs.
@@ -496,17 +516,39 @@ function projecting(c: C): void {
   rect(c, W / 2 - 0.75, -h, W / 2, h, { fill: FILL, stroke: S_THIN });
   rect(c, -W / 2 - 1.5, -h - 1.25, W / 2 + 1.5, -h, { fill: FILL, stroke: S_THIN });
   casingTicks(c);
-  // Unit outline: outer and inner faces with glass lines.
+  // Unit outline: outer and inner faces with glass lines (two for hung components).
   const ring = [...outer.map((p) => c.Q(p.x, p.y)), ...[...inner].reverse().map((p) => c.Q(p.x, p.y))];
   c.d.polygon(ring, { fill: FILL, stroke: S_MED });
-  for (let i = 0; i + 1 < pts.length; i++) {
+  const units = new Map(garden ? [] : bayComponents(fam, W, h, c.r).map((k) => [k.i, k]));
+  const nSeg = pts.length - 1;
+  for (let i = 0; i < nSeg; i++) {
     const a = pts[i];
     const b = pts[i + 1];
     const L = Math.hypot(b.x - a.x, b.y - a.y);
+    if (L < 1) continue;
     const ux = (b.x - a.x) / L;
     const uy = (b.y - a.y) / L;
+    // Outward normal of the section (the polyline runs with the exterior on its left).
+    const nx = -uy;
+    const ny = ux;
     const m0 = 2;
-    c.d.line(c.Q(a.x + ux * m0, a.y + uy * m0), c.Q(b.x - ux * m0, b.y - uy * m0), S_GLASS);
+    const unit = units.get(i)?.unit ?? 'fixed';
+    const offs = unit === 'double-hung' || unit === 'single-hung' ? [-0.7, 0.7] : [0];
+    for (const k of offs) c.d.line(c.Q(a.x + ux * m0 + nx * k, a.y + uy * m0 + ny * k), c.Q(b.x - ux * m0 + nx * k, b.y - uy * m0 + ny * k), S_GLASS);
+    // Show Open in 2D: a casement component's sash swings out from its wall-side jamb.
+    if (unit === 'casement' && c.r.showOpen2d) {
+      const right = i === nSeg - 1;
+      const hx = right ? b.x - ux * BAY_END : a.x + ux * BAY_END;
+      const hy = right ? b.y - uy * BAY_END : a.y + uy * BAY_END;
+      const len = units.get(i)!.width;
+      const th = (Math.max(5, Math.min(90, c.r.openAngle)) * Math.PI) / 180;
+      const d = right ? -1 : 1;
+      const at = (t: number): Vec2 => c.Q(hx + (d * ux * Math.cos(t) + nx * Math.sin(t)) * len, hy + (d * uy * Math.cos(t) + ny * Math.sin(t)) * len);
+      c.d.line(c.Q(hx, hy), at(th), S_HIDDEN);
+      const arc: Vec2[] = [];
+      for (let s = 0; s <= 12; s++) arc.push(at((th * s) / 12));
+      c.d.poly(arc, { stroke: S_HIDDEN });
+    }
   }
   for (let i = 1; i + 1 < pts.length; i++) {
     const p = pts[i];
@@ -541,9 +583,8 @@ function niche(c: C): void {
 function cased(c: C): void {
   if (c.spec.family !== 'wrapped') jambs(c);
   casingTicks(c);
-  // Dashed head lines: the header/arch is above the cut plane.
-  line(c, -c.W / 2, -c.h, c.W / 2, -c.h, S_HIDDEN);
-  line(c, -c.W / 2, c.h, c.W / 2, c.h, S_HIDDEN);
+  // Dashed head lines: the wall above the doorway (Chief's Plan Display: Automatic shows them on doorways).
+  if (c.r.topEdge) topEdge(c);
 }
 
 function passThrough(c: C): void {
@@ -557,7 +598,22 @@ function passThrough(c: C): void {
   line(c, -W / 2 + 0.75, 0, W / 2 - 0.75, 0, S_HIDDEN);
 }
 
+// ---------------------------------------------------------------------------
+// Mulled units
+
+function mulled(c: C): void {
+  const subs = mullComponents(c.o);
+  for (const sub of subs) drawOpening2d(c.app, c.d, sub, componentFrame(c.f, sub));
+  // The mullions between the components.
+  for (let k = 0; k + 1 < subs.length; k++) {
+    const xa = subs[k].offset + subs[k].width / 2 - c.o.offset;
+    const xb = subs[k + 1].offset - subs[k + 1].width / 2 - c.o.offset;
+    rect(c, xa, -c.h, xb, c.h, { fill: FILL, stroke: S_MED });
+  }
+}
+
 const PLAN: Record<StyleSpec['family'], (c: C) => void> = {
+  mulled,
   hinged,
   double: hinged,
   entry,

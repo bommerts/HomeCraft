@@ -6,6 +6,7 @@
 
 import type { Vec2 } from '../../core/geometry';
 import { isMetric } from '../../core/units';
+import { WINDOW_ABBR } from './styles';
 import type { ArchType, LiteStyle } from './types';
 
 // ---------------------------------------------------------------------------
@@ -25,6 +26,13 @@ function ftInDigits(inches: number): string {
 export function sizeCode(width: number, height: number, metric = isMetric()): string {
   if (metric) return `${Math.round(width * 25.4)}x${Math.round(height * 25.4)}`;
   return `${ftInDigits(width)}${ftInDigits(height)}`;
+}
+
+/** Chief's automatic window label: width and height, then the type ("3040 DH") [M p.614]. */
+export function windowLabel(width: number, height: number, family: string, metric = isMetric()): string {
+  const abbr = WINDOW_ABBR[family as keyof typeof WINDOW_ABBR];
+  const code = sizeCode(width, height, metric);
+  return abbr ? `${code} ${abbr}` : code;
 }
 
 // ---------------------------------------------------------------------------
@@ -350,7 +358,7 @@ export type PanePos = 'single' | 'upper' | 'lower';
  * Colonial: roughly 10"-14" lites; prairie: a border of narrow lites;
  * craftsman: vertical bars across the top; diamond: a 45° lattice.
  */
-export function liteLines(style: LiteStyle, pane: Vec2[], pos: PanePos = 'single'): [Vec2, Vec2][] {
+export function liteLines(style: LiteStyle, pane: Vec2[], pos: PanePos = 'single', grid: { cols: number; rows: number } = { cols: 0, rows: 0 }): [Vec2, Vec2][] {
   if (style === 'none' || pane.length < 3) return [];
   const b = bounds(pane);
   const pw = b.x1 - b.x0;
@@ -361,8 +369,9 @@ export function liteLines(style: LiteStyle, pane: Vec2[], pos: PanePos = 'single
   const H = (y: number, xa = b.x0 - 1, xb = b.x1 + 1): void => void raw.push([{ x: xa, y }, { x: xb, y }]);
   switch (style) {
     case 'colonial': {
-      const cols = Math.max(1, Math.round(pw / 12));
-      const rows = Math.max(1, Math.round(ph / 13));
+      // Chief's Lites Across / Down, else about 12" x 13" lites.
+      const cols = grid.cols > 0 ? grid.cols : Math.max(1, Math.round(pw / 12));
+      const rows = grid.rows > 0 ? grid.rows : Math.max(1, Math.round(ph / 13));
       for (let i = 1; i < cols; i++) V(b.x0 + (pw * i) / cols);
       for (let j = 1; j < rows; j++) H(b.y0 + (ph * j) / rows);
       break;

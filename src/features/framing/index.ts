@@ -26,6 +26,7 @@ import type { EntityRef } from '../../core/drawing';
 import { pointInPolygon } from '../../core/geometry';
 import { clipLine } from './poly';
 import type { PlanData } from '../../core/model';
+import { roughOpening } from '../openings/rough';
 import {
   layers,
   registerBuilder3D,
@@ -529,16 +530,15 @@ registerProps({
     const ms = framingModel(app).members.filter((m) => m.ref?.type === 'opening' && m.ref.id === o.id);
     const hdr = ms.find((m) => m.role === 'header' && m.label);
     if (!hdr) return null;
-    const isDoor = o.kind === 'door' || (o.kind === 'opening' && o.sill < 1);
-    const gap = isDoor ? 1 : 0.5;
+    const ro = roughOpening(o);
     return {
       title: 'Framing',
       order: 60,
       collapsed: true,
       fields: [
         { kind: 'info', label: 'Header', value: `${hdr.label!.replace(' HDR', '')}, ${formatLength(memberRun(hdr))} long` },
-        { kind: 'info', label: 'Rough opening', value: `${formatLength(o.width + 2 * gap)} × ${formatLength(o.height + (isDoor ? gap : 2 * gap))}` },
-        { kind: 'info', label: 'Each side', value: `${plural(ms.filter((m) => m.role === 'jack').length / 2, 'jack')} + 1 king` },
+        { kind: 'info', label: 'Rough opening', value: `${formatLength(ro.width)} × ${formatLength(ro.height)}` },
+        { kind: 'info', label: 'Each side', value: `${plural(ms.filter((m) => m.role === 'jack').length / 2, 'jack')} + ${plural(ms.filter((m) => m.role === 'king').length / 2, 'king')}` },
       ],
     };
   },

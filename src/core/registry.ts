@@ -245,6 +245,8 @@ export interface Tool {
   overlay?(app: App, d: DrawingBuilder): void;
   /** Properties panel content while this tool is active and nothing is selected. */
   idleProps?(app: App): PropSection[] | null;
+  /** Double-click on its toolbar button: this tool's own defaults (Default Settings section ids, or a command id). */
+  defaults?: string | string[];
 }
 export const tools = new Registry<Tool>();
 export function registerTool(t: Tool): void {
@@ -282,6 +284,8 @@ export interface Command {
   icon?: string;
   /** Longer description for the status bar and Tool Search. */
   description?: string;
+  /** Double-click on its toolbar button: its own defaults (Default Settings section ids, or a command id). */
+  defaults?: string | string[];
 }
 export const commands = new Registry<Command>();
 export function registerCommand(c: Command): void {
@@ -763,6 +767,10 @@ export interface DefaultsSection {
   path?: string[];
   /** Extra words the Default Settings search matches. */
   keywords?: string[];
+  /** A defaults dialog with several panels (Chief's paneled defaults dialogs); `fields` stays the single-panel form. */
+  panels?(app: App): { name: string; groups: { title?: string; fields: Field[] }[] }[];
+  /** Title of its defaults dialog (default: "<tree label> Defaults"). */
+  dialogTitle?: string;
 }
 export const defaultsSections = new Registry<DefaultsSection>();
 export function registerDefaultsSection(s: DefaultsSection): void {

@@ -11,7 +11,10 @@ import type { Build3DContext, MeshMeta, OpeningFrame } from '../../core/registry
 import { wallHooks } from '../walls/index';
 import { leafLayout, type Rect } from './designs';
 import { M, Parts, type SlotInfo, type V3 } from './parts';
-import { resolve, roomBeside, sideInfo, slotDefault, specFor, type Resolved, type SideInfo } from './resolve';
+import { storedDefaults } from './defaults';
+import { BAY_END, BAY_POST, bayComponents, bayPolyline, type BayUnit } from './bays';
+import { componentFrame, mullComponents } from './mulled';
+import { hingedLeaves, resolve, roomBeside, sideInfo, slotDefault, specFor, type Resolved, type SideInfo } from './resolve';
 import { archCurve, liteLines, offsetPolygon, offsetPolyline, openingOutline, shapeOutline, type PanePos } from './shapes';
 import type { LeafDesign, Slot, StyleSpec } from './styles';
 import type { CasingStyle, LiteStyle } from './types';
@@ -42,6 +45,24 @@ export interface B {
 
 const JAMB = 0.75;
 const REVEAL = 0.5;
+/** Half the mullion between a mulled unit's components (see mulled.ts). */
+const MULL_HALF = 1;
+
+/** Lite grid and muntin width of the opening being built (set per opening). */
+let liteOpts: { cols: number; rows: number; muntin: number } = { cols: 0, rows: 0, muntin: 0.75 };
+
+/** Swing angle shown in 3D (Chief: Show Open in 3D, else closed). */
+const swingDeg = (b: B): number => (b.r.showOpen3d ? b.r.openAngle : 0);
+/** Percent open shown in 3D. */
+const openPct3d = (b: B): number => (b.r.showOpen3d ? b.r.openPct : 0);
+
+const treatmentMats = new Map<string, THREE.Material>();
+/** A fabric material in a treatment's colour (cached). */
+function fabric(color: string): THREE.Material {
+  let m = treatmentMats.get(color);
+  if (!m) treatmentMats.set(color, (m = new THREE.MeshStandardMaterial({ color, roughness: 0.95, metalness: 0, side: THREE.DoubleSide, name: `fabric ${color}` })));
+  return m;
+}
 
 /** World matrix of an opening's local frame. */
 export function openingMatrix(f: OpeningFrame, o: Opening): THREE.Matrix4 {
@@ -61,23 +82,115 @@ function wallFaceMaterial(wall: OpeningFrame['wall'], side: 'left' | 'right' | '
   return 'paint-white';
 }
 
-/** Build one opening into the 3D context. */
-export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame): void {
+// ---------------------------------------------------------------------------
+// Build cache: a door or window whose data, wall, sides, defaults, materials
+// and neighbours are unchanged reuses its geometry from the last build, so
+// edits elsewhere don't regenerate every opening's frame, trim and glass.
+
+type Resolver = (slot: string) => SlotInfo;
+interface CachedMesh {
+  geo: THREE.BufferGeometry;
+  /** Material slots of the geometry groups, resolved again on reuse (materials may change). */
+  slots: string[];
+  /** Which resolver the slots belong to: the opening's parts or the wall fill. */
+  wall: boolean;
+  meta: MeshMeta;
+}
+interface CacheEntry {
+  key: string;
+  meshes: CachedMesh[];
+  pass: number;
+}
+
+const buildCache = new Map<string, CacheEntry>();
+let pass = 0;
+let passCtx: Build3DContext | null = null;
+/** Material overrides per entity id for the current pass. */
+let passMats = new Map<string, [string, string][]>();
+/** Cache statistics (tests, profiling). */
+export const buildCacheStats = { hits: 0, misses: 0 };
+
+function startPass(ctx: Build3DContext): void {
+  for (const [id, e] of buildCache) if (e.pass < pass) buildCache.delete(id);
+  pass++;
+  passCtx = ctx;
+  passMats = new Map();
+  for (const [k, v] of Object.entries(ctx.plan.materials)) {
+    const c = k.indexOf(':');
+    if (c < 0) continue;
+    const id = k.slice(0, c);
+    const list = passMats.get(id) ?? [];
+    list.push([k, v]);
+    passMats.set(id, list);
+  }
+}
+
+function cacheKey(ctx: Build3DContext, o: Opening, f: OpeningFrame, side: SideInfo, r: Resolved): string {
+  const w = f.wall;
+  const neighbours = ctx.plan.openings.filter((x) => x.wallId === w.id && x.id !== o.id).map((x) => [x.offset, x.width]);
+  return JSON.stringify([
+    o,
+    w,
+    f.floorY,
+    side,
+    storedDefaults(r.key),
+    passMats.get(o.id) ?? null,
+    passMats.get(w.id) ?? null,
+    neighbours,
+    wallFaceMaterial(w, 'left'),
+    wallFaceMaterial(w, 'right'),
+    wallFaceMaterial(w, 'end'),
+  ]);
+}
+
+/** Build one opening into the 3D context (`owner`: the mulled unit a component belongs to). */
+export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame, owner = o.id): void {
+  if (ctx !== passCtx) startPass(ctx);
   const spec = specFor(o);
   const r = resolve(o, spec);
   const side = sideInfo(ctx.app, o, f.wall, f.u, f.n);
-  const base = openingMatrix(f, o);
-  const resolveSlot = (slot: string): SlotInfo => {
+  const w = f.wall;
+  const resolveSlot: Resolver = (slot) => {
     const key = `${o.id}:${slot}`;
+    // Treatments use their own colour unless painted.
+    if (slot === 'treatment' && !ctx.plan.materials[key]) return { mat: fabric(r.treatment.color), surface: key };
     return { mat: ctx.mat(key, slotDefault(spec, r, slot as Slot)), surface: key, glass: slot === 'glass' };
   };
-  const P = new Parts(resolveSlot, base.clone().multiply(M.S(1, 1, side.E)));
-  const w = f.wall;
-  const wallP = new Parts((slot) => {
+  const resolveWall: Resolver = (slot) => {
     if (slot === 'L') return { mat: ctx.mat(`${w.id}:left`, wallFaceMaterial(w, 'left')), surface: `${w.id}:left` };
     if (slot === 'R') return { mat: ctx.mat(`${w.id}:right`, wallFaceMaterial(w, 'right')), surface: `${w.id}:right` };
     return { mat: ctx.mat(null, wallFaceMaterial(w, 'end')), surface: null };
-  }, base);
+  };
+  let key = '';
+  try {
+    // A mulled unit is cheap itself; its components cache on their own.
+    if (spec.family !== 'mulled') key = cacheKey(ctx, o, f, side, r) + owner;
+  } catch {
+    key = '';
+  }
+  const hit = key ? buildCache.get(o.id) : undefined;
+  if (hit && hit.key === key) {
+    buildCacheStats.hits++;
+    hit.pass = pass;
+    for (const c of hit.meshes) {
+      const infos = c.slots.map((sl) => (c.wall ? resolveWall : resolveSlot)(sl));
+      const mesh = new THREE.Mesh(c.geo, infos.map((x) => x.mat));
+      mesh.userData.surfaces = infos.map((x) => x.surface);
+      mesh.userData.slots = c.slots;
+      ctx.add(mesh, { ...c.meta, keepUVs: true });
+    }
+    return;
+  }
+  buildCacheStats.misses++;
+  const built: CachedMesh[] = [];
+  const add = (mesh: THREE.Mesh, meta: MeshMeta, wall = false): void => {
+    ctx.add(mesh, meta);
+    built.push({ geo: mesh.geometry as THREE.BufferGeometry, slots: (mesh.userData.slots as string[]) ?? [], wall, meta });
+  };
+  const base = openingMatrix(f, o);
+  liteOpts = { cols: r.liteCols, rows: r.liteRows, muntin: r.muntinWidth };
+  const P = new Parts(resolveSlot, base.clone().multiply(M.S(1, 1, side.E)));
+  const wallP = new Parts(resolveWall, base);
   const b: B = {
     ctx,
     o,
@@ -96,12 +209,21 @@ export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame)
   };
   FAMILY_BUILDERS[spec.family](b);
   if (r.rise > 0) archFill(b);
-  const meta = (extra: Partial<MeshMeta> = {}): MeshMeta => ({ layer: o.kind === 'window' ? 'windows' : 'doors', ref: { type: 'opening', id: o.id }, levelId: w.levelId, ...extra });
+  if (r.shutters.style !== 'none' && side.exterior) shutters(b);
+  const meta = (extra: Partial<MeshMeta> = {}): MeshMeta => ({ layer: o.kind === 'window' ? 'windows' : 'doors', ref: { type: 'opening', id: owner }, levelId: w.levelId, ...extra });
   const { solid, glass } = P.meshes();
-  if (solid) ctx.add(solid, meta());
-  if (glass) ctx.add(glass, meta({ shadows: false }));
+  if (solid) add(solid, meta());
+  if (glass) add(glass, meta({ shadows: false }));
+  if (o.kind === 'window' && r.treatment.kind !== 'none' && TREATED.has(spec.family)) {
+    // Curtains, blinds and shades on their own layer (Chief: "Windows, Curtains & Blinds").
+    const TP = new Parts(resolveSlot, base.clone().multiply(M.S(1, 1, side.E)));
+    treatments(b, TP);
+    const tm = TP.meshes().solid;
+    if (tm) add(tm, meta({ layer: 'window-treatments' }));
+  }
   const fill = wallP.meshes().solid;
-  if (fill) ctx.add(fill, { layer: 'walls', ref: { type: 'wall', id: w.id }, levelId: w.levelId });
+  if (fill) add(fill, { layer: 'walls', ref: { type: 'wall', id: w.id }, levelId: w.levelId }, true);
+  if (key) buildCache.set(o.id, { key, meshes: built, pass });
 }
 
 // ---------------------------------------------------------------------------
@@ -216,21 +338,32 @@ function casingFace(b: B, face: 1 | -1, style: CasingStyle, cw: number, opts: { 
   const { P, W, H, h, r } = b;
   const xi = W / 2 - REVEAL;
   const yi = H - REVEAL;
+  // Chief's lintel: a head board butting the side casing (exterior lintel on the outside of exterior walls).
+  const lintelOn = r.rise <= 0 && (face === 1 && b.side.exterior ? r.lintel.exterior : r.lintel.interior);
   onFace(P, face, () => {
     const z = h;
     const strips = casingProfile(style, cw);
     const arch = r.rise > 0;
+    if (lintelOn) {
+      const depth = Math.max(...strips.map((st) => st[3]), 0.75) + 0.25;
+      const ext = r.lintel.extend;
+      P.box(-xi - cw - ext, yi, z, xi + cw + ext, yi + r.lintel.width, z + depth, 'casing');
+      P.box(-xi - cw - ext - 0.5, yi + r.lintel.width, z, xi + cw + ext + 0.5, yi + r.lintel.width + 0.75, z + depth + 0.5, 'casing');
+    }
     const curve = arch ? archInset(b, REVEAL) : [];
     for (const [d0, d1, t0, t1] of strips) {
       const yb = opts.bottomPiece ? opts.legBottom - d0 : opts.legBottom;
-      const legTop = arch ? b.sp : yi + d0;
-      P.box(-xi - d1, yb, z + t0, -xi - d0, legTop, z + t1, 'casing');
-      P.box(xi + d0, yb, z + t0, xi + d1, legTop, z + t1, 'casing');
+      const legTop = arch ? b.sp : lintelOn ? yi : yi + d0;
+      // Mulled units: no leg at a mullion (the unit draws one shared mullion casing); the head runs to its centre.
+      if (!b.o.mullL) P.box(-xi - d1, yb, z + t0, -xi - d0, legTop, z + t1, 'casing');
+      if (!b.o.mullR) P.box(xi + d0, yb, z + t0, xi + d1, legTop, z + t1, 'casing');
+      const hx0 = b.o.mullL ? -W / 2 - MULL_HALF : -xi - d1;
+      const hx1 = b.o.mullR ? W / 2 + MULL_HALF : xi + d1;
       if (arch) P.prism(band(curve, d0, d1), z + t0, z + t1, 'casing');
-      else if (style !== 'craftsman') P.box(-xi - d1, yi + d0, z + t0, xi + d1, yi + d1, z + t1, 'casing');
-      if (opts.bottomPiece) P.box(-xi - d1, opts.legBottom - d1, z + t0, xi + d1, opts.legBottom - d0, z + t1, 'casing');
+      else if (style !== 'craftsman' && !lintelOn) P.box(hx0, yi + d0, z + t0, hx1, yi + d1, z + t1, 'casing');
+      if (opts.bottomPiece) P.box(b.o.mullL ? -W / 2 - MULL_HALF : -xi - d1, opts.legBottom - d1, z + t0, b.o.mullR ? W / 2 + MULL_HALF : xi + d1, opts.legBottom - d0, z + t1, 'casing');
     }
-    if (style === 'craftsman' && !arch) {
+    if (style === 'craftsman' && !arch && !lintelOn) {
       const hb = cw * 1.3;
       P.box(-xi - cw - 0.75, yi, z, xi + cw + 0.75, yi + hb, z + 1.0, 'casing');
       P.box(-xi - cw - 1.5, yi + hb, z, xi + cw + 1.5, yi + hb + 0.875, z + 1.6, 'casing');
@@ -264,17 +397,20 @@ function windowSills(b: B, zu0: number): { stool: boolean } {
   const { P, W, h } = b;
   const c = b.r.casing;
   const stool = trim === 'stool-apron' || trim === 'both';
+  // Mulled units: stools, aprons and sills meet at the mullion centre.
+  const xl = (x: number): number => (b.o.mullL ? -W / 2 - MULL_HALF : -x);
+  const xr = (x: number): number => (b.o.mullR ? W / 2 + MULL_HALF : x);
   if (stool) {
     const cw = c.interior && c.style !== 'none' ? c.width : 0;
     const xs = W / 2 - REVEAL + cw + 0.75;
-    P.box(-xs, -0.75, -h - 1.25, xs, 0, zu0, 'casing');
+    P.box(xl(xs), -0.75, -h - 1.25, xr(xs), 0, zu0, 'casing');
     const xa = W / 2 - REVEAL + cw;
-    P.box(-xa, -0.75 - Math.max(2.5, cw * 0.9), -h - 0.6, xa, -0.75, -h, 'casing');
+    P.box(xl(xa), -0.75 - Math.max(2.5, cw * 0.9), -h - 0.6, xr(xa), -0.75, -h, 'casing');
   }
   if ((trim === 'exterior' || trim === 'both') && b.side.exterior) {
     const ecw = c.exterior && c.extStyle !== 'none' ? c.extWidth : 0;
     const xs = W / 2 - REVEAL + ecw + 1;
-    P.box(-xs, -1.25, h - 1.5, xs, 0, h + 1.75, 'casing');
+    P.box(xl(xs), -1.25, h - 1.5, xr(xs), 0, h + 1.75, 'casing');
   }
   return { stool };
 }
@@ -285,10 +421,11 @@ function windowSills(b: B, zu0: number): { stool: boolean } {
 /** A glass pane (outline in x-y) centred at z = zc, with muntins on both faces. */
 function pane(P: Parts, outline: Vec2[], zc: number, lites: LiteStyle, pos: PanePos, fixed: [Vec2, Vec2][] = [], t = 0.25): void {
   P.prism(outline, zc - t / 2, zc + t / 2, 'glass');
-  const lines = [...liteLines(lites, outline, pos), ...fixed];
+  const lines = [...liteLines(lites, outline, pos, liteOpts), ...fixed];
+  const mw = liteOpts.muntin;
   for (const [a, c] of lines) {
-    P.bar(a, c, 0.75, zc + t / 2, zc + t / 2 + 0.45, 'frame');
-    P.bar(a, c, 0.75, zc - t / 2 - 0.45, zc - t / 2, 'frame');
+    P.bar(a, c, mw, zc + t / 2, zc + t / 2 + 0.45, 'frame');
+    P.bar(a, c, mw, zc - t / 2 - 0.45, zc - t / 2, 'frame');
   }
 }
 
@@ -323,8 +460,12 @@ function leaf(b: B, design: LeafDesign, w: number, h: number, t: number, lites: 
   for (const p of L.panels) {
     box(p.r, t - 0.75);
     if (p.raised) {
+      // A bevelled raised field on both faces (it reads in elevations and renders).
       const inset = Math.min(1.75, (p.r.x1 - p.r.x0) / 4, (p.r.y1 - p.r.y0) / 4);
-      box({ x0: p.r.x0 + inset, y0: p.r.y0 + inset, x1: p.r.x1 - inset, y1: p.r.y1 - inset }, t - 0.25);
+      const face = (t - 0.75) / 2;
+      for (const sgn of [1, -1]) {
+        P.with(M.mul(M.T(0, 0, zc), M.S(1, 1, sgn)), () => P.raised(p.r.x0, p.r.y0, p.r.x1, p.r.y1, face, face + 0.3, inset, 'leaf'));
+      }
     }
   }
   for (const g of L.glass) {
@@ -393,14 +534,14 @@ function hinges(P: Parts, h: number): void {
  * opened by `angle` degrees toward the swing side. Leaf top at y = lh.
  */
 function swingLeaf(b: B, hx: number, dir: 1 | -1, lw: number, lh: number, design: LeafDesign, opts: { t?: number; angle?: number; hardware?: 'lever' | 'handleset' | 'pull' | 'none'; lites?: LiteStyle; zFace?: number } = {}): void {
-  const t = opts.t ?? 1.75;
-  const angle = ((opts.angle ?? b.r.openAngle) * Math.PI) / 180;
+  const t = opts.t ?? b.r.thickness;
+  const angle = ((opts.angle ?? swingDeg(b)) * Math.PI) / 180;
   const sw = b.sw;
   const zf = opts.zFace ?? b.h - 0.5;
   const X: V3 = [dir * Math.cos(angle), 0, sw * Math.sin(angle)];
   const Z: V3 = [-dir * Math.sin(angle), 0, sw * Math.cos(angle)];
   // When dir is -1 the leaf's x runs toward -x: mirror its local x so the design reads the same.
-  b.P.with(M.basis(X, [0, 1, 0], Z, [hx, 0.5, sw * zf]), () => {
+  b.P.with(M.basis(X, [0, 1, 0], Z, [hx, b.r.undercut, sw * zf]), () => {
     leaf(b, design, lw, lh, t, opts.lites ?? b.r.lites);
     const hw = opts.hardware ?? 'lever';
     if (design !== 'glass-slab') hinges(b.P, lh);
@@ -467,17 +608,12 @@ function leafTop(b: B): number {
 function buildHinged(b: B): void {
   doorTrim(b);
   const design = b.spec.design ?? 'six-panel';
-  const clear = b.W - 2 * JAMB;
-  const lh = leafTop(b) - 0.5;
+  const lh = leafTop(b) - b.r.undercut;
   const ext = b.side.exterior;
   const hw = ext ? 'handleset' : 'lever';
-  if (b.r.pair) {
-    const lw = clear / 2 - 0.12;
-    swingLeaf(b, -b.W / 2 + JAMB, 1, lw, lh, design, { hardware: hw });
-    swingLeaf(b, b.W / 2 - JAMB, -1, lw, lh, design, { hardware: hw });
-  } else {
-    const hx = b.hingeLeft ? -b.W / 2 + JAMB : b.W / 2 - JAMB;
-    swingLeaf(b, hx, b.hingeLeft ? 1 : -1, clear - 0.25, lh, design, { hardware: hw });
+  // One leaf, or a pair (hinged at the jambs or the centre; one may stay closed).
+  for (const leaf of hingedLeaves(b.o, b.r, -b.W / 2 + JAMB, b.W / 2 - JAMB, b.r.pair ? 0.12 : 0.25)) {
+    swingLeaf(b, leaf.hx, leaf.dir, leaf.len, lh, design, { hardware: hw, angle: leaf.swings ? swingDeg(b) : 0 });
   }
   if (b.r.rise > 0) archTransom(b, b.sp, 0, b.r.lites);
 }
@@ -569,7 +705,7 @@ function buildSliding(b: B): void {
     const operable = i === op;
     const z = operable ? zc - 1.0 : zc + 1.0;
     let x0 = -W / 2 + fw + i * (pw - ov);
-    if (operable) x0 += dir * (b.r.openPct / 100) * (pw - ov);
+    if (operable) x0 += dir * (openPct3d(b) / 100) * (pw - ov);
     sash(P, x0, 1.25, x0 + pw, H - fw, z - 0.9, z + 0.9, { side: 2.75, top: 2.75, bottom: 4 }, b.r.lites, 'single', 'leaf');
     if (operable) {
       // Pull on the lock stile (the edge that closes against the jamb).
@@ -595,10 +731,10 @@ function buildBypass(b: B): void {
   for (let i = 0; i < n; i++) {
     const front = i % 2 === 1;
     let x0 = -W / 2 + JAMB + i * (lw - ov);
-    if (i === 0) x0 += (b.r.openPct / 100) * (lw - ov);
+    if (i === 0) x0 += (openPct3d(b) / 100) * (lw - ov);
     const z = front ? 1.4 : -0.1;
     P.with(M.T(x0, 0.5, z), () => {
-      leaf(b, b.spec.design ?? 'shaker', lw, lh, 1.375, b.r.lites);
+      leaf(b, b.spec.design ?? 'shaker', lw, lh, b.r.thickness, b.r.lites);
       for (const s of [1, -1] as const) {
         const zz = s > 0 ? 0.02 : -1.395;
         P.cylinderZ(front ? 2.2 : lw - 2.2, 38, zz, zz + s * 0.12, 0.9, 'hardware', 14);
@@ -609,7 +745,7 @@ function buildBypass(b: B): void {
 
 function buildPocket(b: B): void {
   const { P, W, h } = b;
-  const t = 1.375;
+  const t = b.r.thickness;
   lining(b, -h, h, { split: b.r.pair ? 'both' : b.hingeLeft ? 'left' : 'right', gap: t / 2 + 0.2 });
   casings(b, { legBottom: 0, bottomPiece: false });
   const clear = W - 2 * JAMB;
@@ -626,7 +762,7 @@ function buildPocket(b: B): void {
   const room = (side: -1 | 1): number => Math.max(0, roomBeside(b.o, b.f.wall, b.ctx.plan.openings, side) - 1);
   if (b.r.pair) {
     const lw = clear / 2 + 0.5;
-    const want = (b.r.openPct / 100) * lw;
+    const want = (openPct3d(b) / 100) * lw;
     const sa = Math.min(want, room(-1));
     const sb = Math.min(want, room(1));
     P.with(M.T(-W / 2 + JAMB - sa, 0.5, t / 2), () => {
@@ -639,7 +775,7 @@ function buildPocket(b: B): void {
     });
   } else {
     const lw = clear + 0.75;
-    const shift = Math.min((b.r.openPct / 100) * clear, room(b.hingeLeft ? -1 : 1));
+    const shift = Math.min((openPct3d(b) / 100) * clear, room(b.hingeLeft ? -1 : 1));
     // The pocket is on the hinge side.
     const x0 = b.hingeLeft ? -W / 2 + JAMB - 0.75 - shift : -W / 2 + JAMB + shift;
     P.with(M.T(x0, 0.5, t / 2), () => {
@@ -659,7 +795,7 @@ function buildBifold(b: B): void {
   const lh = b.H - JAMB - 1.25;
   const t = 1.125;
   const sw = b.sw;
-  const a = (Math.min(85, Math.max(0, b.r.openAngle)) * Math.PI) / 180;
+  const a = (Math.min(85, Math.max(0, swingDeg(b))) * Math.PI) / 180;
   const zt = sw * (h - 1.25);
   P.box(-W / 2 + JAMB, lh + 0.75, zt - 0.6, W / 2 - JAMB, b.H - JAMB, zt + 0.6, 'hardware');
   const fold = (x0: number, dir: 1 | -1): void => {
@@ -695,7 +831,7 @@ function buildBarn(b: B): void {
   const wallTop = b.f.wall.height - b.o.sill;
   const dh = Math.max(24, Math.min(H + 2, wallTop - 9));
   const dir = b.hingeLeft ? -1 : 1;
-  const shift = (b.r.openPct / 100) * dw * dir;
+  const shift = (openPct3d(b) / 100) * dw * dir;
   const trackY = dh + 2.5;
   const trackLen = dw * 2 + 4;
   const tx0 = dir < 0 ? W / 2 + 2 - trackLen : -W / 2 - 2;
@@ -733,9 +869,11 @@ function buildGarage(b: B): void {
   const sh = (H - JAMB) / sections;
   const across = Math.max(2, Math.round(W / 24));
   const margin = 2.5;
+  // A backing behind the sections so the joints read as grooves.
+  P.box(-W / 2 + JAMB, 0, zd0 - 0.3, W / 2 - JAMB, H - JAMB, zd0 - 0.05, 'leaf');
   for (let i = 0; i < sections; i++) {
-    const y0 = i * sh + 0.1;
-    const y1 = (i + 1) * sh - 0.1;
+    const y0 = i * sh + 0.3;
+    const y1 = (i + 1) * sh - 0.3;
     const pw = (W - 2 * JAMB - margin * (across + 1)) / across;
     const glazed = i === sections - 1 && b.r.garageWindows;
     const xL = -W / 2 + JAMB;
@@ -753,8 +891,9 @@ function buildGarage(b: B): void {
       if (glazed) {
         pane(P, rectPoly(x0, y0 + margin, x0 + pw, y1 - margin), (zd0 + zd1) / 2, b.r.lites, 'single', [], 0.2);
       } else {
-        P.box(x0, y0 + margin, zd1, x0 + pw, y1 - margin, zd1 + 0.25, 'leaf');
-        P.box(x0 + 1.2, y0 + margin + 1.2, zd1 + 0.25, x0 + pw - 1.2, y1 - margin - 1.2, zd1 + 0.45, 'leaf');
+        // Raised panels with bevels (Chief's default garage door has raised panels).
+        P.box(x0, y0 + margin, zd1, x0 + pw, y1 - margin, zd1 + 0.15, 'leaf');
+        P.raised(x0 + 0.6, y0 + margin + 0.6, x0 + pw - 0.6, y1 - margin - 0.6, zd1 + 0.15, zd1 + 0.75, 1.6, 'leaf');
       }
     }
   }
@@ -770,6 +909,124 @@ function buildGarage(b: B): void {
   const oy = Math.min(ty + 1.5, ceiling - 6);
   P.box(-5, oy, zi - H - 22, 5, oy + 6, zi - H - 6, 'hardware');
   P.box(-0.75, Math.min(ty + 2, ceiling - 1), zi - H - 6, 0.75, Math.min(ty + 3, ceiling), zi - 4, 'hardware');
+}
+
+// ---------------------------------------------------------------------------
+// Shutters (exterior face of exterior walls) and window treatments
+
+/** One shutter between x0 and x1 (exterior-positive frame), y0..y1, front at z. */
+function shutterLeaf(P: Parts, x0: number, x1: number, y0: number, y1: number, z: number, style: string): void {
+  const t = 1.1;
+  const st = Math.min(1.75, (x1 - x0) / 4);
+  const top = 2.5;
+  const bot = 3.5;
+  if (style === 'board') {
+    const boards = Math.max(2, Math.round((x1 - x0) / 5));
+    const bw = (x1 - x0) / boards;
+    for (let i = 0; i < boards; i++) P.box(x0 + i * bw + (i ? 0.1 : 0), y0, z, x0 + (i + 1) * bw - (i < boards - 1 ? 0.1 : 0), y1, z + t, 'shutter');
+    P.box(x0 + 0.75, y0 + 6, z + t, x1 - 0.75, y0 + 10, z + t + 0.75, 'shutter');
+    P.box(x0 + 0.75, y1 - 10, z + t, x1 - 0.75, y1 - 6, z + t + 0.75, 'shutter');
+    P.bar({ x: x0 + 1.5, y: y0 + 10 }, { x: x1 - 1.5, y: y1 - 10 }, 3, z + t, z + t + 0.75, 'shutter');
+    return;
+  }
+  // Stiles and rails, a middle rail on tall shutters.
+  P.box(x0, y0, z, x0 + st, y1, z + t, 'shutter');
+  P.box(x1 - st, y0, z, x1, y1, z + t, 'shutter');
+  P.box(x0 + st, y1 - top, z, x1 - st, y1, z + t, 'shutter');
+  P.box(x0 + st, y0, z, x1 - st, y0 + bot, z + t, 'shutter');
+  const bands: [number, number][] = [];
+  if (y1 - y0 > 50) {
+    const ym = y0 + (y1 - y0) * 0.45;
+    P.box(x0 + st, ym - 1.5, z, x1 - st, ym + 1.5, z + t, 'shutter');
+    bands.push([y0 + bot, ym - 1.5], [ym + 1.5, y1 - top]);
+  } else bands.push([y0 + bot, y1 - top]);
+  for (const [b0, b1] of bands) {
+    if (style === 'panel') {
+      P.box(x0 + st, b0, z + 0.25, x1 - st, b1, z + 0.45, 'shutter');
+      P.raised(x0 + st + 0.4, b0 + 0.4, x1 - st - 0.4, b1 - 0.4, z + 0.45, z + 0.9, 1.25, 'shutter');
+      continue;
+    }
+    P.box(x0 + st, b0, z + 0.2, x1 - st, b1, z + 0.35, 'shutter');
+    const pitch = 1.5;
+    for (let y = b0 + 0.9; y < b1 - 0.4; y += pitch) {
+      P.with(M.mul(M.T(0, y, z + t / 2), M.RX(-Math.PI / 5)), () => P.box(x0 + st, -0.08, -0.85, x1 - st, 0.08, 0.85, 'shutter'));
+    }
+  }
+}
+
+function shutters(b: B): void {
+  const { P, W, H, h, r } = b;
+  const c = r.casing;
+  const edge = c.exterior && c.extStyle !== 'none' ? W / 2 - REVEAL + c.extWidth + 0.25 : W / 2 + 0.25;
+  const sw = r.shutters.width > 0 ? r.shutters.width : Math.max(8, Math.min(30, W / 2));
+  const y1 = r.rise > 0 ? b.sp : H;
+  const y0 = b.o.kind === 'door' ? 0 : -0.5;
+  const z = h + 1.3;
+  shutterLeaf(P, -edge - sw, -edge, y0, y1, z, r.shutters.style);
+  shutterLeaf(P, edge, edge + sw, y0, y1, z, r.shutters.style);
+}
+
+/** Families with a window unit that can take curtains, blinds and shades. */
+const TREATED = new Set(['win-fixed', 'single-hung', 'double-hung', 'casement', 'awning', 'hopper', 'win-sliding', 'shaped']);
+
+/** A gathered fabric panel from x0 to x1, y0..y1, centred on z: soft folds in plan (smooth-shaded). */
+function drape(P: Parts, x0: number, x1: number, y0: number, y1: number, z: number, amp: number): void {
+  const period = 5;
+  const n = Math.max(8, Math.round(((x1 - x0) / period) * 8));
+  const front: Vec2[] = [];
+  for (let i = 0; i <= n; i++) {
+    const x = x0 + ((x1 - x0) * i) / n;
+    front.push({ x, y: z + amp * Math.sin(((x - x0) / period) * Math.PI * 2) });
+  }
+  const back = front.map((p) => ({ x: p.x, y: p.y - 0.3 })).reverse();
+  prismY(P, [...front, ...back], y0, y1, 'treatment');
+}
+
+function treatments(b: B, TP: Parts): void {
+  const { W, H, h, r } = b;
+  const kind = r.treatment.kind;
+  const c = r.casing;
+  const cw = c.interior && c.style !== 'none' ? c.width : 0;
+  const zFace = -h - 1.5;
+  const headTop = H + cw;
+  const floor = -b.o.sill + 0.75;
+  const ceiling = b.f.wall.height - b.o.sill - 1;
+  if (kind === 'curtains' || kind === 'curtains-valance') {
+    const rodY = Math.min(ceiling - 1, headTop + 4);
+    const reach = W / 2 + cw + 8;
+    TP.cylinderX(rodY, zFace - 2, -reach - 1, reach + 1, 0.45, 'hardware', 10);
+    for (const s of [-1, 1]) TP.sphere(s * (reach + 1.4), rodY, zFace - 2, 0.9, 'hardware');
+    const panel = Math.max(10, W * 0.28 + cw);
+    const bottom = b.o.sill > 30 ? floor : -Math.min(4, b.o.sill);
+    drape(TP, -reach, -reach + panel, bottom, rodY - 0.5, zFace - 2, 1.4);
+    drape(TP, reach - panel, reach, bottom, rodY - 0.5, zFace - 2, 1.4);
+  }
+  if (kind === 'valance' || kind === 'curtains-valance') {
+    const top = Math.min(ceiling, headTop + 7);
+    const reach = W / 2 + cw + (kind === 'valance' ? 3 : 10);
+    drape(TP, -reach, reach, top - 12, top, zFace - (kind === 'valance' ? 1.5 : 4.5), 0.9);
+  }
+  if (kind === 'blinds') {
+    // Inside-mount blinds: a head rail and slats across the glass, lowered and tilted.
+    const x = W / 2 - REVEAL - 0.25;
+    const zb = -h + 1;
+    TP.box(-x, H - REVEAL - 2, zb - 0.9, x, H - REVEAL - 0.25, zb + 0.9, 'treatment');
+    for (let y = H - REVEAL - 3; y > 1; y -= 1.2) {
+      TP.with(M.mul(M.T(0, y, zb), M.RX(-0.45)), () => TP.box(-x, -0.04, -0.75, x, 0.04, 0.75, 'treatment'));
+    }
+  }
+  if (kind === 'shade') {
+    // A Roman shade lowered to about 40% of the opening with soft folds.
+    const x = W / 2 - REVEAL - 0.25;
+    const zb = -h + 1;
+    const top = H - REVEAL - 0.25;
+    const bottom = top - (H - REVEAL) * 0.4;
+    TP.box(-x, bottom, zb - 0.15, x, top, zb + 0.15, 'treatment');
+    for (let k = 0; k < 3; k++) {
+      const y = bottom + 1 + k * 3.2;
+      TP.cylinderX(y, zb - 0.6, -x, x, 1.1, 'treatment', 10);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -799,7 +1056,8 @@ function windowShell(b: B, outline: Vec2[] | null): UnitGeom {
   const zu0 = zu1 - ud;
   const shaped = !!outline;
   const unitOutline = outline ?? outlineInset(b, 0.25);
-  const inner = offsetPolygon(unitOutline, -FRAME_W);
+  const FW = b.r.frameWidth;
+  const inner = offsetPolygon(unitOutline, -FW);
   // Jamb extensions from the unit to the interior face.
   if (zu0 > -h + 0.05) {
     if (shaped) P.prism(unitOutline, -h, zu0, { front: null, back: 'frame', side: (_i, hole) => (hole === 1 ? 'frame' : null) }, [offsetPolygon(unitOutline, -JAMB)]);
@@ -807,16 +1065,16 @@ function windowShell(b: B, outline: Vec2[] | null): UnitGeom {
   }
   P.prism(unitOutline, zu0, zu1, { front: 'frame', back: 'frame', side: 'frame' }, [inner]);
   // Sill nose of the frame.
-  if (!shaped) P.box(-W / 2 + 0.25, 0.25, zu1 - 0.5, W / 2 - 0.25, 0.25 + FRAME_W, zu1 + 0.75, 'frame');
+  if (!shaped) P.box(-W / 2 + 0.25, 0.25, zu1 - 0.5, W / 2 - 0.25, 0.25 + FW, zu1 + 0.75, 'frame');
   const { stool } = shaped ? { stool: false } : windowSills(b, zu0);
   const c = b.r.casing;
   if (shaped) {
     if (c.style !== 'none' && (c.interior || c.exterior)) shapedCasing(b, outline!);
   } else casings(b, { legBottom: stool ? 0 : REVEAL, bottomPiece: !stool, interiorBottomPiece: !stool });
-  const cx0 = -W / 2 + 0.25 + FRAME_W;
-  const cx1 = W / 2 - 0.25 - FRAME_W;
-  const cy0 = 0.25 + FRAME_W;
-  const cy1 = (b.r.rise > 0 ? b.sp : H - 0.25) - FRAME_W;
+  const cx0 = -W / 2 + 0.25 + FW;
+  const cx1 = W / 2 - 0.25 - FW;
+  const cy0 = 0.25 + FW;
+  const cy1 = (b.r.rise > 0 ? b.sp : H - 0.25) - FW;
   return { zu0, zu1, zc: (zu0 + zu1) / 2, inner, cx0, cx1, cy0, cy1 };
 }
 
@@ -845,8 +1103,8 @@ function cells(x0: number, x1: number, n: number, m: number): [number, number][]
 /** The arched part of a window above its operable sashes: a bar and a fixed pane. */
 function windowArchTop(b: B, g: UnitGeom): void {
   if (b.r.rise <= 0) return;
-  b.P.box(g.cx0, g.cy1 - 0.25, g.zc - 1.2, g.cx1, g.cy1 + FRAME_W, g.zc + 1.2, 'frame');
-  const region = clipAbove(g.inner, g.cy1 + FRAME_W);
+  b.P.box(g.cx0, g.cy1 - 0.25, g.zc - 1.2, g.cx1, g.cy1 + b.r.frameWidth, g.zc + 1.2, 'frame');
+  const region = clipAbove(g.inner, g.cy1 + b.r.frameWidth);
   if (region.length >= 3) pane(b.P, region, g.zc, b.r.lites, 'single');
 }
 
@@ -877,13 +1135,18 @@ function buildWindow(b: B): void {
     case 'double-hung': {
       const n = b.W > 96 ? 3 : b.W > 54 ? 2 : 1;
       const mull = 2;
+      const sw = b.r.sashWidth;
+      const mid = g.cy0 + ((g.cy1 - g.cy0) * b.r.bottomSash) / 100;
+      // Shown open: the lower sash slides up (single-hung: only the lower one moves).
+      const lift = (openPct3d(b) / 100) * Math.max(0, mid - g.cy0 - 2 * sw);
       for (const [x0, x1] of cells(g.cx0, g.cx1, n, mull)) {
-        const mid = (g.cy0 + g.cy1) / 2;
-        sash(P, x0, mid - 0.6, x1, g.cy1, zc + 0.1, zc + 1.6, { side: 1.75, top: 1.75, bottom: 1.25 }, lites, 'upper');
-        sash(P, x0, g.cy0, x1, mid + 0.6, zc - 1.6, zc - 0.1, { side: 1.75, top: 1.25, bottom: 2.5 }, lites, 'lower');
-        const cxm = (x0 + x1) / 2;
-        P.box(cxm - 1.2, mid + 0.6, zc - 1.6, cxm + 1.2, mid + 1.0, zc - 0.6, 'hardware');
-        for (const lx of [x0 + 5, x1 - 5]) P.box(lx - 1, g.cy0 + 0.6, zc - 2.0, lx + 1, g.cy0 + 1.4, zc - 1.6, 'hardware');
+        sash(P, x0, mid - 0.6, x1, g.cy1, zc + 0.1, zc + 1.6, { side: sw, top: sw, bottom: Math.max(1, sw - 0.5) }, lites, 'upper');
+        P.with(M.T(0, lift, 0), () => {
+          sash(P, x0, g.cy0, x1, mid + 0.6, zc - 1.6, zc - 0.1, { side: sw, top: Math.max(1, sw - 0.5), bottom: sw + 0.75 }, b.r.topSashOnly ? 'none' : lites, 'lower');
+          const cxm = (x0 + x1) / 2;
+          P.box(cxm - 1.2, mid + 0.6, zc - 1.6, cxm + 1.2, mid + 1.0, zc - 0.6, 'hardware');
+          for (const lx of [x0 + 5, x1 - 5]) P.box(lx - 1, g.cy0 + 0.6, zc - 2.0, lx + 1, g.cy0 + 1.4, zc - 1.6, 'hardware');
+        });
       }
       for (const [, x1] of cells(g.cx0, g.cx1, n, mull).slice(0, -1)) P.box(x1, g.cy0, g.zu0, x1 + mull, g.cy1, g.zu1, 'frame');
       windowArchTop(b, g);
@@ -895,9 +1158,29 @@ function buildWindow(b: B): void {
       const n = fam === 'casement' ? b.spec.panels ?? 1 : 1;
       const mull = 1.75;
       const cs = cells(g.cx0, g.cx1, n, mull);
+      const sw = b.r.sashWidth + 0.5;
+      const ang = (swingDeg(b) * Math.PI) / 180;
       cs.forEach(([x0, x1], i) => {
-        sash(P, x0, g.cy0, x1, g.cy1, zc - 0.9, zc + 0.9, { side: 2.25, top: 2.25, bottom: 2.5 }, lites, 'single');
         const fixed = fam === 'casement' && n === 3 && i === 1;
+        // Shown open: casements swing out on their hinge side, awnings out from the top, hoppers in from the bottom.
+        let m: THREE.Matrix4 | null = null;
+        if (!fixed && ang > 0) {
+          if (fam === 'casement') {
+            const hingeAtX0 = n === 1 ? b.hingeLeft : i === 0;
+            const hx = hingeAtX0 ? x0 : x1;
+            const zh = zc + 0.9;
+            m = M.mul(M.T(hx, 0, zh), M.RY(hingeAtX0 ? -ang : ang), M.T(-hx, 0, -zh));
+          } else if (fam === 'awning') {
+            const zh = zc + 0.9;
+            m = M.mul(M.T(0, g.cy1, zh), M.RX(-ang), M.T(0, -g.cy1, -zh));
+          } else {
+            const zh = zc - 0.9;
+            m = M.mul(M.T(0, g.cy0, zh), M.RX(-ang), M.T(0, -g.cy0, -zh));
+          }
+        }
+        const build = (): void => sash(P, x0, g.cy0, x1, g.cy1, zc - 0.9, zc + 0.9, { side: sw, top: sw, bottom: sw + 0.25 }, lites, 'single');
+        if (m) P.with(m, build);
+        else build();
         if (fixed) return;
         const hx = fam === 'casement' ? (n === 1 ? (b.hingeLeft ? x1 - 4 : x0 + 4) : (x0 + x1) / 2) : (x0 + x1) / 2;
         const hy = fam === 'hopper' ? g.cy1 - 1.2 : g.cy0 + 1.2;
@@ -914,10 +1197,13 @@ function buildWindow(b: B): void {
       const clear = g.cx1 - g.cx0;
       const widths = n === 3 ? [clear / 4 + ov / 2, clear / 2 + ov, clear / 4 + ov / 2] : [(clear + ov) / 2, (clear + ov) / 2];
       let x = g.cx0;
+      const sw = b.r.sashWidth + 0.25;
       widths.forEach((w, i) => {
         const outer = n === 3 ? i === 1 : i === 1;
         const z = outer ? zc + 0.85 : zc - 0.85;
-        sash(P, x, g.cy0, x + w, g.cy1, z - 0.75, z + 0.75, { side: 2, top: 2, bottom: 2.25 }, lites, 'single');
+        // Shown open: the operable (inner) panels slide over the fixed one.
+        const slide = outer ? 0 : (openPct3d(b) / 100) * (w - ov) * (n === 3 && i === 2 ? -1 : 1);
+        P.with(M.T(slide, 0, 0), () => sash(P, x, g.cy0, x + w, g.cy1, z - 0.75, z + 0.75, { side: sw, top: sw, bottom: sw + 0.25 }, lites, 'single'));
         if (!outer) {
           const lx = n === 3 ? (i === 0 ? x + w - 1 : x + 1) : x + w - 1;
           P.box(lx - 0.4, (g.cy0 + g.cy1) / 2 - 2, z - 1.4, lx + 0.4, (g.cy0 + g.cy1) / 2 + 2, z - 0.75, 'hardware');
@@ -932,34 +1218,8 @@ function buildWindow(b: B): void {
 // ---------------------------------------------------------------------------
 // Bay, box, bow and garden windows
 
-/** Plan polyline of a projecting unit in the exterior-positive frame: (x, z) as Vec2(x, y=z). */
-export function bayPolyline(family: string, W: number, h: number, depth: number, sections: number): Vec2[] {
-  const d = Math.max(4, depth);
-  if (family === 'bow') {
-    const P = Math.min(d, W / 2 - 1);
-    const R = (W * W) / 4 / (2 * P) + P / 2;
-    const cz = h + P - R;
-    const a0 = Math.atan2(h - cz, -W / 2);
-    const a1 = Math.atan2(h - cz, W / 2);
-    const n = Math.max(2, Math.min(12, sections));
-    const pts: Vec2[] = [];
-    for (let i = 0; i <= n; i++) {
-      const a = a0 + ((a1 - a0) * i) / n;
-      pts.push({ x: R * Math.cos(a), y: cz + R * Math.sin(a) });
-    }
-    pts[0] = { x: -W / 2, y: h };
-    pts[n] = { x: W / 2, y: h };
-    return pts;
-  }
-  const side = family === 'bay' ? Math.min(d, (W - 12) / 2) : 0;
-  const dd = family === 'bay' ? side : d;
-  return [
-    { x: -W / 2, y: h },
-    { x: -W / 2 + side, y: h + dd },
-    { x: W / 2 - side, y: h + dd },
-    { x: W / 2, y: h },
-  ];
-}
+// The plan shape lives in bays.ts (shared with the plan symbol and labels).
+export { bayPolyline };
 
 /** Extrude a plan polygon (x, z) between heights y0..y1 in the current frame. */
 function prismY(P: Parts, polyXZ: Vec2[], y0: number, y1: number, slots: Parameters<Parts['prism']>[3]): void {
@@ -970,8 +1230,7 @@ function buildProjecting(b: B): void {
   const { P, W, H, h } = b;
   const fam = b.spec.family;
   const garden = fam === 'garden';
-  const depth = b.r.bayDepth;
-  const pts = bayPolyline(fam === 'garden' ? 'box' : fam, W, h, depth, b.r.bowSections);
+  const pts = garden ? bayPolyline('box', W, h, b.r.bayDepth, 0, 90) : bayPolyline(fam, W, h, b.r.bayDepth, b.r.bowSections, b.r.bayAngle);
   const ud = garden ? 2 : 3.5;
   const outer = offsetPolyline(pts, ud / 2);
   const innerL = offsetPolyline(pts, -ud / 2);
@@ -997,31 +1256,25 @@ function buildProjecting(b: B): void {
   if (c.interior && c.style !== 'none') P.box(-W / 2 + REVEAL - c.width, -1.5 - 3.5, -h - 0.6, W / 2 - REVEAL + c.width, -1.5, -h, 'casing');
   const head: Vec2[] = [{ x: W / 2, y: -h }, ...[...innerL].reverse(), { x: -W / 2, y: -h }];
   if (!garden) prismY(P, head, H - 0.75, H, 'casing');
-  // Units along each segment, with corner posts.
-  const unitFamily = (i: number, n: number): 'fixed' | 'hung' => (fam === 'bay' || fam === 'box' ? (i === 1 ? 'fixed' : 'hung') : fam === 'bow' && n > 3 && (i === 0 || i === n - 1) ? 'hung' : 'fixed');
+  // Component windows along each section (Chief: Center and Side types), with corner posts.
+  const units = new Map<number, BayUnit>(garden ? [] : bayComponents(fam, W, h, b.r).map((k) => [k.i, k.unit]));
   const nSeg = pts.length - 1;
   for (let i = 0; i < nSeg; i++) {
     const a = pts[i];
     const q = pts[i + 1];
     const L = Math.hypot(q.x - a.x, q.y - a.y);
+    if (L < 1) continue;
     P.with(M.alongXZ(a.x, a.y, q.x, q.y), () => {
-      const post = i === 0 || i === nSeg - 1 ? 1.0 : 1.75;
-      const x0 = i === 0 ? 0.5 : post;
-      const x1 = L - (i === nSeg - 1 ? 0.5 : post);
-      const z0 = -ud / 2;
-      const z1 = ud / 2;
+      const x0 = i === 0 ? BAY_END : BAY_POST;
+      const x1 = L - (i === nSeg - 1 ? BAY_END : BAY_POST);
+      if (x1 - x0 < 2) return;
       const top = garden ? headY : H;
       const ring = rectPoly(x0, 0, x1, top);
       const inner = offsetPolygon(ring, -(garden ? 0.75 : FRAME_W));
-      P.prism(ring, z0, z1, { front: 'frame', back: 'frame', side: 'frame' }, [inner]);
-      const ib = inner[0];
-      const it = inner[2];
-      if (garden || unitFamily(i, nSeg) === 'fixed') pane(P, inner, 0, b.r.lites, 'single');
-      else {
-        const mid = (ib.y + it.y) / 2;
-        sash(P, ib.x, mid - 0.6, it.x, it.y, 0.1, 1.5, { side: 1.75, top: 1.75, bottom: 1.25 }, b.r.lites, 'upper');
-        sash(P, ib.x, ib.y, it.x, mid + 0.6, -1.5, -0.1, { side: 1.75, top: 1.25, bottom: 2.5 }, b.r.lites, 'lower');
-      }
+      P.prism(ring, -ud / 2, ud / 2, { front: 'frame', back: 'frame', side: 'frame' }, [inner]);
+      const unit = garden ? 'fixed' : units.get(i) ?? 'fixed';
+      // Side units hinge on the wall's side, so they swing open beside the house.
+      bayUnit(b, inner[0].x, inner[0].y, inner[2].x, inner[2].y, unit, i === nSeg - 1 ? 'right' : 'left');
     });
   }
   // Corner posts.
@@ -1046,6 +1299,55 @@ function buildProjecting(b: B): void {
     const skirt = Math.min(12, b.o.sill + 0.01);
     if (skirt > 1) prismY(P, basePoly, -skirt, 0, { front: null, back: 'skirt', side: (i) => (i === basePoly.length - 1 ? null : 'skirt') });
     bayRoof(b, outer, H);
+  }
+}
+
+/**
+ * One component window of a bay, box or bow in its section's frame opening
+ * (x0..x1 by y0..y1; +z outside): fixed glass, hung sashes (the lower one
+ * lifts when shown open), or a casement / awning sash that swings out.
+ */
+function bayUnit(b: B, x0: number, y0: number, x1: number, y1: number, unit: BayUnit, hinge: 'left' | 'right'): void {
+  const { P } = b;
+  const lites = b.r.lites;
+  switch (unit) {
+    case 'fixed':
+      pane(P, rectPoly(x0, y0, x1, y1), 0, lites, 'single');
+      return;
+    case 'double-hung':
+    case 'single-hung': {
+      const sw = b.r.sashWidth;
+      const mid = y0 + ((y1 - y0) * b.r.bottomSash) / 100;
+      const lift = (openPct3d(b) / 100) * Math.max(0, mid - y0 - 2 * sw);
+      sash(P, x0, mid - 0.6, x1, y1, 0.1, 1.5, { side: sw, top: sw, bottom: Math.max(1, sw - 0.5) }, lites, 'upper');
+      P.with(M.T(0, lift, 0), () => {
+        sash(P, x0, y0, x1, mid + 0.6, -1.5, -0.1, { side: sw, top: Math.max(1, sw - 0.5), bottom: sw + 0.75 }, b.r.topSashOnly ? 'none' : lites, 'lower');
+        const cx = (x0 + x1) / 2;
+        P.box(cx - 1.2, mid + 0.6, -1.6, cx + 1.2, mid + 1.0, -0.6, 'hardware');
+      });
+      return;
+    }
+    case 'casement':
+    case 'awning': {
+      const ang = (swingDeg(b) * Math.PI) / 180;
+      const sw = b.r.sashWidth + 0.5;
+      const zh = 0.9;
+      let m: THREE.Matrix4 | null = null;
+      if (ang > 0) {
+        if (unit === 'casement') {
+          const hx = hinge === 'left' ? x0 : x1;
+          m = M.mul(M.T(hx, 0, zh), M.RY(hinge === 'left' ? -ang : ang), M.T(-hx, 0, -zh));
+        } else m = M.mul(M.T(0, y1, zh), M.RX(-ang), M.T(0, -y1, -zh));
+      }
+      const build = (): void => sash(P, x0, y0, x1, y1, -0.9, 0.9, { side: sw, top: sw, bottom: sw + 0.25 }, lites, 'single');
+      if (m) P.with(m, build);
+      else build();
+      // Crank operator on the inside of the frame.
+      const hx = unit === 'casement' ? (hinge === 'left' ? x1 - 4 : x0 + 4) : (x0 + x1) / 2;
+      P.box(hx - 1.5, y0 + 0.6, -1.6, hx + 1.5, y0 + 1.8, -0.9, 'hardware');
+      P.box(hx - 0.3, y0 + 0.9, -2.4, hx + 2.6, y0 + 1.5, -1.6, 'hardware');
+      return;
+    }
   }
 }
 
@@ -1158,7 +1460,48 @@ function buildNiche(b: B): void {
   if (c.interior && c.style !== 'none') casingFace(b, -1, c.style, c.width, { legBottom: REVEAL, bottomPiece: !(trim === 'stool-apron' || trim === 'both') });
 }
 
+// ---------------------------------------------------------------------------
+// Mulled units
+
+/** The components, with mullion posts and shared mullion casing between them and wall fill around shorter ones. */
+function buildMulled(b: B): void {
+  const { P, h, o } = b;
+  const subs = mullComponents(o);
+  for (const sub of subs) buildOpening3d(b.ctx, sub, componentFrame(b.f, sub), o.id);
+  const local = (sub: Opening): { x0: number; x1: number; y0: number; y1: number } => ({
+    x0: sub.offset - sub.width / 2 - o.offset,
+    x1: sub.offset + sub.width / 2 - o.offset,
+    y0: sub.sill - o.sill,
+    y1: sub.sill + sub.height - o.sill,
+  });
+  const fillSlots = { front: 'L', back: 'R', side: 'E' };
+  for (const sub of subs) {
+    const L = local(sub);
+    if (L.y1 < b.H - 0.01) b.wallP.prism(rectPoly(L.x0, L.y1, L.x1, b.H), -h, h, fillSlots);
+    if (L.y0 > 0.01) b.wallP.prism(rectPoly(L.x0, 0, L.x1, L.y0), -h, h, fillSlots);
+  }
+  for (let k = 0; k + 1 < subs.length; k++) {
+    const A = local(subs[k]);
+    const N = local(subs[k + 1]);
+    P.box(A.x1, 0, -h, N.x0, b.H, h, 'frame');
+    if (!subs[k].mullR) continue;
+    // One mullion casing over the joint on each face.
+    const yb = Math.min(A.y0, N.y0);
+    const yt = Math.min(A.y1, N.y1) - REVEAL;
+    const rk = resolve(subs[k]);
+    for (const face of [-1, 1] as const) {
+      const ext = face === 1 && b.side.exterior;
+      const on = ext ? rk.casing.exterior && rk.casing.extStyle !== 'none' : rk.casing.interior && rk.casing.style !== 'none';
+      if (!on) continue;
+      const cw = Math.max(2, Math.min(ext ? rk.casing.extWidth : rk.casing.width, 3.5));
+      const xm = (A.x1 + N.x0) / 2;
+      onFace(P, face, () => P.box(xm - cw / 2 - REVEAL, yb, h, xm + cw / 2 + REVEAL, yt, h + 0.75, 'casing'));
+    }
+  }
+}
+
 const FAMILY_BUILDERS: Record<StyleSpec['family'], (b: B) => void> = {
+  mulled: buildMulled,
   hinged: buildHinged,
   double: buildHinged,
   entry: buildEntry,

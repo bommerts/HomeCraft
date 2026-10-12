@@ -35,11 +35,13 @@ export type Family =
   // openings
   | 'cased'
   | 'wrapped'
-  | 'pass-through';
+  | 'pass-through'
+  // mulled units
+  | 'mulled';
 
 export type LeafDesign = 'slab' | 'six-panel' | 'shaker' | 'full-lite' | 'half-lite' | 'louvered' | 'glass-slab' | 'craftsman' | 'barn' | 'flush-glass';
 
-export type Slot = 'frame' | 'leaf' | 'casing' | 'glass' | 'hardware' | 'roof' | 'skirt';
+export type Slot = 'frame' | 'leaf' | 'casing' | 'glass' | 'hardware' | 'roof' | 'skirt' | 'shutter' | 'treatment';
 
 export interface StyleSpec {
   id: string;
@@ -129,16 +131,38 @@ export const STYLE_SPECS: StyleSpec[] = [
   W({ id: 'window-half-round', label: 'Half-Round Window', category: 'Windows/Specialty', order: 42, family: 'win-fixed', arch: 'round', defaults: { width: 48, height: 24, sill: 82 }, lites: 'none', sillTrim: 'none', cost: 520, keywords: ['transom', 'arch', 'fan', 'half moon'] }),
   W({ id: 'window-octagon', label: 'Octagon Window', category: 'Windows/Specialty', order: 43, family: 'shaped', shape: 'octagon', defaults: { width: 24, height: 24, sill: 54 }, sillTrim: 'none', cost: 420, keywords: ['eight', 'accent'] }),
   W({ id: 'window-round', label: 'Round Window', category: 'Windows/Specialty', order: 44, family: 'shaped', shape: 'round', defaults: { width: 24, height: 24, sill: 54 }, sillTrim: 'none', cost: 460, keywords: ['circle', 'oculus', 'porthole'] }),
-  W({ id: 'window-niche', label: 'Wall Niche', category: 'Openings', order: 60, family: 'niche', defaults: { width: 24, height: 36, sill: 40 }, casing: { style: 'none', interior: false, exterior: false }, sillTrim: 'none', cost: 140, keywords: ['recess', 'shelf', 'art'], note: 'A recess that does not go through the wall' }),
+  W({ id: 'window-niche', label: 'Wall Niche', category: 'Windows/Pass-Throughs & Niches', order: 61, family: 'niche', defaults: { width: 24, height: 36, sill: 40 }, casing: { style: 'none', interior: false, exterior: false }, sillTrim: 'none', cost: 140, keywords: ['recess', 'shelf', 'art'], note: 'A recess that does not go through the wall' }),
 
   // ------------------------------------------------------------ openings
   O({ id: 'cased-opening', label: 'Cased Opening', category: 'Openings', order: 50, family: 'cased', defaults: { width: 36, height: 80, sill: 0 }, core: true, cost: 140, keywords: ['doorway', 'passage'] }),
   O({ id: 'opening-arched', label: 'Arched Opening', category: 'Openings', order: 51, family: 'cased', arch: 'elliptical', archRise: 12, defaults: { width: 48, height: 90, sill: 0 }, cost: 320, keywords: ['archway', 'doorway', 'arch'] }),
   O({ id: 'opening-wrapped', label: 'Drywall-Wrapped Opening', category: 'Openings', order: 52, family: 'wrapped', defaults: { width: 48, height: 84, sill: 0 }, casing: { style: 'none', interior: false, exterior: false }, cost: 90, keywords: ['doorway', 'passage', 'modern', 'no trim'] }),
-  O({ id: 'opening-pass-through', label: 'Pass-Through', category: 'Openings', order: 53, family: 'pass-through', defaults: { width: 48, height: 40, sill: 36 }, cost: 260, keywords: ['counter', 'kitchen', 'serving', 'shelf'], note: 'Counter-height wall opening with a shelf' }),
+  // Chief: a Pass-Through is a window type (Build > Window, window schedule) [M p.605].
+  W({ id: 'opening-pass-through', label: 'Pass-Through', category: 'Windows/Pass-Throughs & Niches', order: 60, family: 'pass-through', defaults: { width: 48, height: 40, sill: 36 }, cost: 260, keywords: ['counter', 'kitchen', 'serving', 'shelf'], note: 'Counter-height wall opening with a shelf' }),
 ];
 
 export const specs = new Map(STYLE_SPECS.map((s) => [s.id, s]));
+
+/** The spec of a mulled unit (not a library style: units are made from placed doors and windows). */
+export const MULLED_SPEC: StyleSpec = { id: 'mulled-unit', kind: 'window', label: 'Mulled Unit', category: 'Windows', order: 99, family: 'mulled', defaults: { width: 72, height: 48, sill: 32 }, casing: { style: 'none', interior: false, exterior: false }, sillTrim: 'none', cost: 0 };
+
+/** Window type abbreviations for automatic labels ("3040 DH") [M p.614]. */
+export const WINDOW_ABBR: Partial<Record<Family, string>> = {
+  'win-fixed': 'FX',
+  shaped: 'FX',
+  'single-hung': 'SH',
+  'double-hung': 'DH',
+  casement: 'CS',
+  awning: 'AW',
+  hopper: 'HP',
+  'win-sliding': 'SL',
+  bay: 'BAY',
+  box: 'BOX',
+  bow: 'BOW',
+  garden: 'GDN',
+  'pass-through': 'PT',
+  niche: 'NICHE',
+};
 
 export function specOf(styleId: string | undefined): StyleSpec | undefined {
   return styleId ? specs.get(styleId) : undefined;
@@ -153,6 +177,8 @@ const PROJECTING = new Set<Family>(['bay', 'box', 'bow', 'garden']);
 export const traits = {
   isDoor: (f: Family): boolean => DOOR_FAMILIES.has(f),
   projects: (f: Family): boolean => PROJECTING.has(f),
+  /** Framed in a stud wall with a rough opening and header (not niches, shower doors or mulled units). */
+  framed: (f: Family): boolean => f !== 'niche' && f !== 'shower' && f !== 'mulled',
   /** Has a swinging leaf (open angle, flip swing/hinge). */
   swings: (f: Family): boolean => f === 'hinged' || f === 'double' || f === 'entry' || f === 'shower' || f === 'bifold',
   /** Leaves that slide (open percent). */
@@ -164,10 +190,10 @@ export const traits = {
   glazed: (f: Family, design?: LeafDesign): boolean => {
     if (['cased', 'wrapped', 'pass-through', 'niche', 'bypass', 'pocket', 'bifold', 'barn'].includes(f)) return design === 'full-lite' || design === 'half-lite' || design === 'flush-glass';
     if (f === 'hinged' || f === 'double') return design === 'full-lite' || design === 'half-lite' || design === 'flush-glass' || design === 'glass-slab';
-    return true;
+    return f !== 'mulled';
   },
   /** Gets a door/opening style jamb (vs a window unit). */
-  hasHardware: (f: Family): boolean => !['cased', 'wrapped', 'pass-through', 'niche', 'win-fixed', 'shaped'].includes(f),
+  hasHardware: (f: Family): boolean => !['cased', 'wrapped', 'pass-through', 'niche', 'win-fixed', 'shaped', 'mulled'].includes(f),
 };
 
 /** Common sizes offered as presets: [width, height]. */

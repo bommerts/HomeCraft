@@ -7,7 +7,9 @@
 import type { Vec2 } from '../../core/geometry';
 import type { Opening } from '../../core/model';
 import { leafLayout, type Rect } from './designs';
-import { resolve, type Resolved } from './resolve';
+import { bayComponents, bayPolyline } from './bays';
+import { mullComponents } from './mulled';
+import { resolve, specFor, type Resolved } from './resolve';
 import { liteLines, offsetPolygon, openingOutline, shapeOutline, type PanePos } from './shapes';
 import type { LeafDesign, StyleSpec } from './styles';
 import type { LiteStyle } from './types';
@@ -133,10 +135,24 @@ function sash(g: Svg, r: Rect, m: number, lites: LiteStyle, pos: PanePos): void 
 }
 
 /** Draw an opening's elevation into g (x centred, y up from its sill). */
-function drawElevation(g: Svg, spec: StyleSpec, r: Resolved, o: Pick<Opening, 'hingeAtB'>): void {
+function drawElevation(g: Svg, spec: StyleSpec, r: Resolved, o: Pick<Opening, 'hingeAtB'> & Partial<Opening>): void {
   const W = r.W;
   const H = r.H;
   const fam = spec.family;
+  if (fam === 'mulled' && o.mulled) {
+    // A mulled unit: each component in place, with the mullions between them.
+    const unit = o as Opening;
+    g.rect({ x0: -W / 2, y0: 0, x1: W / 2, y1: H }, LEAF, INK, 0.8);
+    for (const sub of mullComponents(unit)) {
+      const cs = specFor(sub);
+      const dx = sub.offset - unit.offset;
+      const dy = sub.sill - unit.sill;
+      g.parts.push(`<g transform="translate(${dx.toFixed(2)} ${(-dy).toFixed(2)})">`);
+      drawElevation(g, cs, resolve(sub, cs), sub);
+      g.parts.push('</g>');
+    }
+    return;
+  }
   const outline = openingOutline(W, H, r.arch, r.rise, 32);
   const hingeLeft = !o.hingeAtB;
   // Casing.
@@ -321,20 +337,40 @@ function drawElevation(g: Svg, spec: StyleSpec, r: Resolved, o: Pick<Opening, 'h
     case 'bow':
     case 'garden': {
       const depth = r.bayDepth;
-      const n = fam === 'bow' ? r.bowSections : 3;
-      const side = fam === 'bay' ? Math.min(depth, (W - 12) / 2) * 0.7 : fam === 'bow' ? W / n / 1.6 : fam === 'garden' ? 4 : depth * 0.35;
-      const widths = fam === 'bow' ? Array.from({ length: n }, (_, i) => (i === 0 || i === n - 1 ? side : (W - 2 * side) / (n - 2))) : [side, W - 2 * side, side];
+      // Each section's run along the wall (sides seen at an angle; a box's square sides get a sliver so they read).
+      const pts = fam === 'garden' ? bayPolyline('box', W, 0, depth, 0, 90) : bayPolyline(fam, W, 0, depth, r.bowSections, r.bayAngle);
+      const minSide = fam === 'garden' ? 4 : depth * 0.35;
+      const runs = pts.slice(1).map((p, i) => Math.abs(p.x - pts[i].x));
+      const last = runs.length - 1;
+      if (runs.length === 3 || fam === 'bow') {
+        for (const i of [0, last]) {
+          const add = Math.max(0, minSide - runs[i]);
+          runs[i] += add;
+          runs[Math.min(Math.max(1, i === 0 ? 1 : last - 1), last)] -= add;
+        }
+      }
+      const units = new Map(bayComponents(fam, W, 0, r).map((k) => [k.i, k.unit]));
       let x = -W / 2;
       g.rect(R(-W / 2 - 2, -10, W / 2 + 2, 0), TRIM, INK, 0.8);
-      widths.forEach((w, i) => {
-        const shade = i === 0 || i === widths.length - 1 ? '#e9eef2' : LEAF;
+      runs.forEach((w, i) => {
+        if (w < 1) return;
+        const shade = i === 0 || i === last ? '#e9eef2' : LEAF;
         g.rect(R(x, 0, x + w, H), shade, INK, 0.9);
         glassPane(g, rp(R(x + 1.75, 1.75, x + w - 1.75, H - 1.75)), r.lites, 'single');
+        const unit = units.get(i);
+        if (unit === 'double-hung' || unit === 'single-hung') g.line({ x: x + 1.75, y: H / 2 }, { x: x + w - 1.75, y: H / 2 }, INK, 0.9);
+        // Casements: the dashed opening indicator points to the hinge (the wall side).
+        if (unit === 'casement') {
+          const hx = i === last ? x + w - 1.75 : x + 1.75;
+          const fx = i === last ? x + 1.75 : x + w - 1.75;
+          g.polyline([{ x: fx, y: 1.75 }, { x: hx, y: H / 2 }, { x: fx, y: H - 1.75 }], SOFT, 0.7, true);
+        }
+        if (unit === 'awning') g.polyline([{ x: x + 1.75, y: 1.75 }, { x: x + w / 2, y: H - 1.75 }, { x: x + w - 1.75, y: 1.75 }], SOFT, 0.7, true);
         x += w;
       });
       const roofH = Math.min(16, depth * 0.6);
       if (fam === 'garden') g.poly([{ x: -W / 2 - 1, y: H }, { x: W / 2 + 1, y: H }, { x: W / 2 + 1, y: H + 4 }, { x: -W / 2 - 1, y: H + 4 }], GLASS, INK, 0.8);
-      else g.poly([{ x: -W / 2 - 3, y: H + 2 }, { x: W / 2 + 3, y: H + 2 }, { x: W / 2 - side * 0.5, y: H + 2 + roofH }, { x: -W / 2 + side * 0.5, y: H + 2 + roofH }], '#5e5f60', INK, 0.8);
+      else g.poly([{ x: -W / 2 - 3, y: H + 2 }, { x: W / 2 + 3, y: H + 2 }, { x: W / 2 - runs[0] * 0.5, y: H + 2 + roofH }, { x: -W / 2 + runs[0] * 0.5, y: H + 2 + roofH }], '#5e5f60', INK, 0.8);
       break;
     }
     case 'niche':
