@@ -39,6 +39,32 @@ describe('copy and paste', () => {
     expect(app.store.data.openings.length).toBe(before + onWall);
   });
 
+  it('copies a room with the walls that define it, its name, type and floor material', () => {
+    const d = emptyPlan();
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 240, y: 0 },
+      { x: 240, y: 180 },
+      { x: 0, y: 180 },
+    ];
+    for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    d.roomTags.push({ id: 'kit', levelId: 'L1', at: { x: 120, y: 90 }, name: 'Kitchen', type: 'kitchen' });
+    d.materials['kit:floor'] = 'tile-white';
+    const app = fakeApp(d);
+    copyPaste(app, [{ type: 'room', id: 'kit' }], { x: 0, y: 600 });
+    expect(app.store.data.walls).toHaveLength(8);
+    const rooms = app.store.rooms('L1');
+    expect(rooms).toHaveLength(2);
+    const copy = rooms.find((r) => r.id !== 'kit')!;
+    expect(copy.tag).toMatchObject({ name: 'Kitchen', type: 'kitchen' });
+    expect(copy.area).toBeCloseTo(rooms.find((r) => r.id === 'kit')!.area, 6);
+    expect(app.store.data.materials[`${copy.id}:floor`]).toBe('tile-white');
+    // Pasted onto itself, nothing is doubled.
+    copyPaste(app, [{ type: 'room', id: 'kit' }], { x: 0, y: 0 });
+    expect(app.store.data.walls).toHaveLength(8);
+    expect(app.store.data.roomTags).toHaveLength(2);
+  });
+
   it('carries painted faces with a pasted wall', () => {
     const app = fakeApp();
     const w = app.store.data.walls[0];

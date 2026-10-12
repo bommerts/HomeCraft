@@ -9,7 +9,7 @@
 import type { App, UnitSystem } from './app';
 import type { PlanSettings } from './model';
 import { DEFAULT_PREFS } from './prefs';
-import { commands, registerCommand, registerDefaultsSection, registerPrefsSection, tools } from './registry';
+import { commands, entityTypes, registerCommand, registerDefaultsSection, registerPrefsSection, tools } from './registry';
 import { openDefaults } from './ui/defaults-dialog';
 import { resetDialogPlacements } from './ui/dialog';
 import { openPreferences as openPreferencesDialog } from './ui/prefs-dialog';
@@ -57,8 +57,15 @@ registerCommand({
   run: (app) => app.store.redo(),
 });
 const hasSel = (app: App): boolean => planShowing(app) && app.selection.length > 0;
-registerCommand({ id: 'edit.cut', label: 'Cut', menu: 'Edit', order: 10, key: 'Ctrl+X', separator: true, enabled: hasSel, run: (app) => app.editor.cut() });
-registerCommand({ id: 'edit.copy', label: 'Copy', menu: 'Edit', order: 11, key: 'Ctrl+C', enabled: hasSel, run: (app) => void app.editor.copySelection() });
+/** Something selected can be copied (its type copies and pastes). */
+const canCopySelection = (app: App): boolean =>
+  hasSel(app) &&
+  app.selection.some((r) => {
+    const t = entityTypes.get(r.type);
+    return !!t?.copy && !!t.paste;
+  });
+registerCommand({ id: 'edit.cut', label: 'Cut', menu: 'Edit', order: 10, key: 'Ctrl+X', separator: true, enabled: canCopySelection, run: (app) => app.editor.cut() });
+registerCommand({ id: 'edit.copy', label: 'Copy', menu: 'Edit', order: 11, key: 'Ctrl+C', enabled: canCopySelection, run: (app) => void app.editor.copySelection() });
 registerCommand({
   id: 'edit.paste',
   label: 'Paste',
@@ -69,7 +76,7 @@ registerCommand({
   // Chief: Paste turns on Paste mode; a click in the plan places the copy (Paste Hold Position pastes in place).
   run: (app) => app.editor.beginPasteMode(),
 });
-registerCommand({ id: 'edit.duplicate', label: 'Duplicate', menu: 'Edit', order: 13, key: 'Ctrl+D', enabled: hasSel, run: (app) => app.editor.duplicate() });
+registerCommand({ id: 'edit.duplicate', label: 'Duplicate', menu: 'Edit', order: 13, key: 'Ctrl+D', enabled: canCopySelection, run: (app) => app.editor.duplicate() });
 registerCommand({ id: 'edit.delete', label: 'Delete', menu: 'Edit', order: 14, key: 'Delete', enabled: hasSel, run: (app) => app.editor.deleteSelection() });
 registerCommand({ id: 'edit.selectAll', label: 'Select All', menu: 'Edit', order: 15, key: 'Ctrl+A', enabled: planShowing, run: (app) => app.editor.selectAll() });
 registerCommand({ id: 'edit.prefs', label: 'Preferences…', menu: 'Edit', order: 90, separator: true, run: (app) => openPreferences(app) });

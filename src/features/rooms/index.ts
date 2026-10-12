@@ -5,9 +5,10 @@
 // (registered from room-types, kept in step with the Room Types dialog).
 
 import type { App } from '../../core/app';
-import { add, dist, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { ensureRoomTag, type PlanData, type Room, type RoomTag } from '../../core/model';
+import { add, dist, labelPoint, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
+import { clone, ensureRoomTag, newId, type PlanData, type Room, type RoomTag } from '../../core/model';
 import {
+  entityTypes,
   registerBuilder3D,
   registerDrawer,
   registerEntityType,
@@ -118,6 +119,41 @@ registerEntityType({
       t.labelSpec = { ...t.labelSpec, x: p.x, y: p.y };
     }
   },
+  // Copy and paste [M p.443]: a room is copied with the walls that define it
+  // (whole walls, with their doors, windows and materials) and its name,
+  // type and specification; walls also selected are copied as walls.
+  copy(app, id, selection) {
+    const room = app.store.room(id);
+    if (!room) return null;
+    const wallType = entityTypes.get('wall');
+    const picked = new Set((selection ?? []).filter((r) => r.type === 'wall').map((r) => r.id));
+    const walls = [...new Set(room.wallIds)]
+      .filter((w) => !picked.has(w))
+      .map((w) => wallType?.copy?.(app, w, selection))
+      .filter((x) => x !== null && x !== undefined);
+    const tag = room.tag ? clone(room.tag) : null;
+    const materials: Record<string, string> = {};
+    if (tag) for (const [k, m] of Object.entries(app.store.data.materials)) if (k.startsWith(`${tag.id}:`)) materials[k.slice(tag.id.length + 1)] = m;
+    const clip: RoomClip = { walls, tag, materials, at: labelPoint(room.inner) };
+    return clip;
+  },
+  paste(d, data, levelId, delta) {
+    const c = data as RoomClip;
+    if (!c?.at) return null;
+    const wallType = entityTypes.get('wall');
+    for (const w of c.walls ?? []) wallType?.paste?.(d, clone(w), levelId, delta);
+    const at = { x: Math.round((c.at.x + delta.x) * 100) / 100, y: Math.round((c.at.y + delta.y) * 100) / 100 };
+    // Pasted onto itself (Paste Hold Position, Copy and Paste in Place): the room is already there.
+    const here = d.roomTags.find((t) => t.levelId === levelId && dist(t.at, at) < 0.5);
+    if (here) return here.id;
+    const id = newId('r');
+    const tag: RoomTag = { ...(c.tag ? clone(c.tag) : {}), id, levelId, at };
+    const spec = tag.labelSpec;
+    if (spec?.absolute && Number.isFinite(spec.x) && Number.isFinite(spec.y)) tag.labelSpec = { ...spec, x: spec.x! + delta.x, y: spec.y! + delta.y };
+    d.roomTags.push(tag);
+    for (const [slot, m] of Object.entries(c.materials ?? {})) d.materials[`${id}:${slot}`] = m;
+    return id;
+  },
   // A named room whose walls are all moving moves with them.
   followers(app, moving) {
     const walls = new Set(moving.filter((r) => r.type === 'wall').map((r) => r.id));
@@ -143,6 +179,15 @@ registerEntityType({
     app.runCommand('edit.openObject');
   },
 });
+
+/** What Copy keeps of a room: its walls (as the wall type copies them), tag and tag materials. */
+interface RoomClip {
+  walls: unknown[];
+  tag: RoomTag | null;
+  materials: Record<string, string>;
+  /** The room's label point, where the pasted room's tag goes (moved by the paste). */
+  at: Vec2;
+}
 
 /** Edit a room's tag (creating it if needed) and keep it selected. */
 function editRoom(app: App, roomId: string, fn: (tag: RoomTag, d: PlanData) => void): void {

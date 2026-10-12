@@ -14,7 +14,7 @@ import * as THREE from 'three';
 import type { App } from '../app';
 import { primBounds, type EntityRef, type Prim } from '../drawing';
 import { scale, sub, type Vec2 } from '../geometry';
-import { commands, registerCommand, registerTool, type SnapOptions, type SnapResult } from '../registry';
+import { commands, entityTypes, registerCommand, registerTool, type SnapOptions, type SnapResult } from '../registry';
 import { activeViewType } from './chief-toolbars';
 
 // ---------------------------------------------------------------- focus tracking
@@ -287,7 +287,10 @@ registerCommand({
   order: 11.5,
   description: 'Make a copy of the selection at the same location and leave the copy selected (not for walls, railings or fencing).',
   enabled: (app) =>
-    planShowing(app) && app.selection.length > 0 && !app.selection.some((r) => r.type === 'wall' || /fenc|railing/i.test(r.type)),
+    planShowing(app) &&
+    app.selection.length > 0 &&
+    !app.selection.some((r) => r.type === 'wall' || /fenc|railing/i.test(r.type)) &&
+    app.selection.some((r) => !!entityTypes.get(r.type)?.copy && !!entityTypes.get(r.type)?.paste),
   run: (app) => {
     if (!app.editor.copySelection()) return;
     (app.editor as unknown as { pasteCount: number }).pasteCount = -1;
