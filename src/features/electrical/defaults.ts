@@ -12,6 +12,7 @@
 import type { App } from '../../core/app';
 import { itemThumbnail } from '../../core/catalog';
 import { catalog, registerCommand, registerDefaultsSection, type CatalogItem, type Field } from '../../core/registry';
+import { openDefaultsSection } from '../../core/ui/defaults-dialog';
 import { KELVIN_PRESETS, LUMEN_PRESETS } from './photometry';
 import { elecMeta } from './items';
 import { slotAccepts } from './tools';
@@ -342,10 +343,5 @@ registerCommand({
   order: 90,
   icon: '<svg viewBox="0 0 16 16"><rect x="1.8" y="1.5" width="9" height="13" rx="1.5" fill="none" stroke="currentColor"/><path d="M4.6 4.4v2.2M8 4.4v2.2M4.6 9.4v2.2M8 9.4v2.2" stroke="currentColor"/><circle cx="12.2" cy="11.6" r="2.3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="1.2 .9"/><circle cx="12.2" cy="11.6" r=".9" fill="currentColor"/></svg>',
   description: 'Electrical Defaults (or, with the Electrical Connection tool active, Electrical Connection Defaults).',
-  run: async (app) => {
-    const id = app.tool === 'wire' ? 'electrical-connection' : 'electrical';
-    // Loaded on demand: the Default Settings dialog is UI the feature doesn't need at start-up.
-    const { openDefaultsSection } = await import('../../core/ui/defaults-dialog');
-    openDefaultsSection(id, app);
-  },
+  run: (app) => openDefaultsSection(app.tool === 'wire' ? 'electrical-connection' : 'electrical', app),
 });
