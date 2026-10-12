@@ -52,6 +52,8 @@ registerFeature({
     onPainterChange(() => {
       app.ui.refreshPanels();
       app.editor.requestDraw();
+      // The status bar names the material and scoping mode.
+      if (app.tool === 'paint' || app.tool === 'paint-adjust') app.editor.updateStatus();
     });
     initPainter3D(app);
     // A texture tile finished in the background: re-upload the textures drawn from it.

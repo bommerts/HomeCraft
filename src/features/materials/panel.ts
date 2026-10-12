@@ -7,15 +7,12 @@ import type { App } from '../../core/app';
 import { materialDefs, type MaterialDef } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { blankDraft, CUSTOM_CATEGORY, draftFrom, type CustomMaterial } from './custom';
-import { editAndSave, importTexture } from './define';
 import { libraryCategories } from './library';
-import { DROPPER_ICON, materialName, PAINT_ICON } from './painter';
+import { DROPPER_ICON, materialName, materialsInPlan, PAINT_ICON } from './painter';
 import { SCOPES } from './painter-core';
-import { materialsInPlan } from './plan-materials';
 import { painter, painterChanged, setActiveMaterial, setScope } from './state';
 import { swatchURL } from './thumbs';
 
-export { materialsInPlan };
 
 const TILE = 54;
 
@@ -336,13 +333,13 @@ class MaterialsPanel {
   // ---------------------------------------------------------------- actions
 
   private async create(draft: CustomMaterial): Promise<void> {
-    const id = await editAndSave(this.app, draft);
+    const id = await (await import('./define')).editAndSave(this.app, draft);
     if (id && materialDefs.get(id)) setActiveMaterial(this.app, id);
     this.renderList(true);
   }
 
   private async importImage(): Promise<void> {
-    const id = await importTexture(this.app);
+    const id = await (await import('./define')).importTexture(this.app);
     if (id) {
       setActiveMaterial(this.app, id);
       this.open.add(CUSTOM_CATEGORY);

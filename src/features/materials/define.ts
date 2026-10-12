@@ -11,6 +11,7 @@
 
 import type { App } from '../../core/app';
 import type { Field } from '../../core/registry';
+import { dialogButton } from '../../core/ui/dialog';
 import type { PanelDef } from '../../core/ui/paneled';
 import { PaneledDialog } from '../../core/ui/paneled';
 import { formatLength } from '../../core/units';
@@ -35,6 +36,7 @@ import { generatorInfo, generatorList } from './generators';
 import { textureCanvas } from './texgen';
 import { MaterialPreview } from './preview3d';
 import { renderSwatch } from './thumbs';
+import { addToLibrary } from './user-library';
 
 export interface DefineOptions {
   /** Dialog title; Chief's is always "Define Material". */
@@ -385,6 +387,17 @@ export function defineMaterialDialog(app: App, draft: CustomMaterial, opts: Defi
       },
       onCancel: () => finish(null),
     });
+    // Chief: Add to Library at the bottom of Define Material [M p.1117].
+    dlg.frame.footerLeft.append(
+      dialogButton(
+        'Add to Library',
+        () => {
+          const img = d.texture === PENDING && pending ? { name: pendingName || d.name, dataUrl: pending.dataUrl, width: d.tile?.[0] ?? 48, height: d.tile?.[1] ?? 48 } : undefined;
+          addToLibrary(app, d, img);
+        },
+        { title: 'Add this material to the User Catalog for use in other plans' },
+      ),
+    );
     refreshPreview();
     // The preview canvas has its size once the dialog is on screen.
     requestAnimationFrame(() => preview.render());

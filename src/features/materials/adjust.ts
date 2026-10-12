@@ -11,7 +11,6 @@ import type { App } from '../../core/app';
 import type { PlanData } from '../../core/model';
 import { materialDefs, registerPick3D, registerTool } from '../../core/registry';
 import { draftFrom, putCustom, uniqueName, type CustomMaterial } from './custom';
-import { defineMaterialDialog } from './define';
 import { ADJUST_CURSOR, ADJUST_ICON, hitInfo, materialName, planTarget, refreshHover3D, scopeLabel, surfaceIndex, targetSurfaces } from './painter';
 import { applyPaint, currentMaterial, type PaintTarget, type Scope, type SurfaceIndex } from './painter-core';
 import { painter } from './state';
@@ -105,7 +104,7 @@ export async function adjustAt(app: App, target: PaintTarget): Promise<void> {
   const note = copyName
     ? `A copy of ${def.name}: it replaces the original on ${n} surface${n === 1 ? '' : 's'} (${scopeLabel(scope)}).`
     : `Changes apply to ${def.name} everywhere in this plan (${all.length} surface${all.length === 1 ? '' : 's'}).`;
-  const out = await defineMaterialDialog(app, draft, { note });
+  const out = await (await import('./define')).defineMaterialDialog(app, draft, { note });
   if (!out) return;
   const store = app.store;
   store.beginTransaction();

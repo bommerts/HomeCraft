@@ -8,14 +8,18 @@ import type { App } from '../../core/app';
 import { registerEditTool } from '../../core/edit-tools';
 import { commands, materialDefs, registerCommand } from '../../core/registry';
 import { blankDraft, draftFrom, unusedTextures } from './custom';
-import { editAndSave, importTexture } from './define';
-
 import { SCOPES } from './painter-core';
-import { planMaterialsDialog, replaceDialog, replaceMaterial } from './plan-materials';
 import { activeScope, painter, painterChanged, setActiveMaterial, setScope } from './state';
 import { startPainting } from './panel';
 
-export { replaceMaterial };
+// The dialogs (and their three.js preview) load when first used.
+const defineModule = (): Promise<typeof import('./define')> => import('./define');
+const planMaterialsModule = (): Promise<typeof import('./plan-materials')> => import('./plan-materials');
+
+/** Define Material for a plan material and save it; resolves the id or null. */
+export async function editAndSave(app: App, draft: ReturnType<typeof blankDraft>): Promise<string | null> {
+  return (await defineModule()).editAndSave(app, draft);
+}
 
 const COPY_ICON =
   '<svg viewBox="0 0 20 20"><rect x="2" y="5" width="10" height="10" rx="1" fill="#c8693f" stroke="#2a2925" stroke-width=".8"/><path d="M2 8.4h10M2 11.7h10M5.5 5v3.4M8.5 8.4v3.3" stroke="#f5ede6" stroke-width=".7"/><rect x="8" y="2" width="10" height="10" rx="1" fill="#fff" stroke="#2a2925" stroke-width=".8" opacity=".92"/><path d="M13 4.5v5M10.5 7h5" stroke="#2a7de1" stroke-width="1.5"/></svg>';
@@ -54,7 +58,13 @@ export function registerMaterialCommands(): void {
     separator: true,
     run: (app) => app.ui.showPanel('materials'),
   });
-  registerCommand({ id: 'materials.planMaterials', label: 'Plan Materials…', menu: '3D/Materials', order: 21, run: (app) => planMaterialsDialog(app) });
+  registerCommand({
+    id: 'materials.planMaterials',
+    label: 'Plan Materials…',
+    menu: '3D/Materials',
+    order: 21,
+    run: async (app) => (await planMaterialsModule()).planMaterialsDialog(app),
+  });
   registerCommand({
     id: 'materials.new',
     label: 'Define New Material…',
@@ -78,7 +88,7 @@ export function registerMaterialCommands(): void {
     menu: '3D/Materials',
     order: 24,
     run: async (app) => {
-      const id = await importTexture(app);
+      const id = await (await defineModule()).importTexture(app);
       if (id) setActiveMaterial(app, id);
     },
   });
@@ -119,7 +129,7 @@ export function registerMaterialCommands(): void {
       app.ui.toast(painter.blend ? 'Blend Colors With Materials is on: solid colours tint textured surfaces.' : 'Blend Colors With Materials is off.');
     },
   });
-  registerCommand({ id: 'materials.replace', label: 'Replace Material in Plan…', menu: 'Tools', order: 70, separator: true, run: (app) => replaceDialog(app, painter.material) });
+  registerCommand({ id: 'materials.replace', label: 'Replace Material in Plan…', menu: 'Tools', order: 70, separator: true, run: async (app) => (await planMaterialsModule()).replaceDialog(app, painter.material) });
   registerCommand({
     id: 'materials.purgeTextures',
     label: 'Remove Unused Textures…',

@@ -9,34 +9,12 @@ import type { App } from '../../core/app';
 import { materialDefs } from '../../core/registry';
 import { blankDraft, draftFrom, isPlanOnly, originalDef, unusedTextures } from './custom';
 import { assetDataUrl, editAndSave } from './define';
-import { materialName, surfaceIndex } from './painter';
+import { keysShowing, materialName, materialsInPlan, replaceMaterial } from './painter';
 import { applyPaint } from './painter-core';
 import { MaterialPreview } from './preview3d';
 import { painter, setActiveMaterial } from './state';
 import { swatchURL } from './thumbs';
 import { addToLibrary, materialForLibrary, userImage } from './user-library';
-
-/** Materials in use: the model's surfaces, painted overrides and the ground. */
-export function materialsInPlan(app: App): Map<string, number> {
-  const counts = new Map<string, number>();
-  const idx = surfaceIndex(app);
-  for (const [, info] of idx) counts.set(info.material, (counts.get(info.material) ?? 0) + 1);
-  for (const [k, m] of Object.entries(app.store.data.materials)) if (!idx.has(k)) counts.set(m, (counts.get(m) ?? 0) + 1);
-  return counts;
-}
-
-/** Surfaces (model and painted) showing a material. */
-function keysShowing(app: App, id: string): string[] {
-  const idx = surfaceIndex(app);
-  const keys = [...idx].filter(([, info]) => info.material === id).map(([k]) => k);
-  for (const [k, m] of Object.entries(app.store.data.materials)) if (m === id && !idx.has(k)) keys.push(k);
-  return keys;
-}
-
-/** Replace a material everywhere in the plan (one undo step). Returns how many surfaces changed. */
-export function replaceMaterial(app: App, from: string, to: string | null): number {
-  return applyPaint(app.store, keysShowing(app, from), to);
-}
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);

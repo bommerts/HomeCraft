@@ -82,17 +82,26 @@ export function materialForLibrary(id: string): CustomMaterial | null {
   return def ? draftFrom(def, true) : null;
 }
 
-/** Add a material to the User Catalog. Returns its User Catalog id. */
-export function addToLibrary(app: App, source: CustomMaterial): string | null {
+/**
+ * Add a material to the User Catalog. `image` is its texture when that is
+ * not stored anywhere yet (an image just chosen in Define Material).
+ * Returns the User Catalog id.
+ */
+export function addToLibrary(app: App, source: CustomMaterial, image?: Omit<UserImage, 'id'>): string | null {
   const name = source.name;
   const copy: CustomMaterial = { ...JSON.parse(JSON.stringify(source)), id: `user:${newId('m')}`, basedOn: source.basedOn ?? source.id };
+  const entry: UserEntry = { material: copy };
+  if (image) {
+    const id = newId('txu');
+    copy.texture = `asset:${id}`;
+    entry.image = { ...image, id };
+  }
   const same = findSame(copy);
   if (same) {
     app.ui.toast(`${name} is already in the User Catalog.`);
     return same.material.id;
   }
-  const entry: UserEntry = { material: copy };
-  if (copy.texture?.startsWith('asset:')) {
+  if (!entry.image && copy.texture?.startsWith('asset:')) {
     const tex = app.store.data.textures.find((t) => t.id === copy.texture!.slice(6)) ?? userEntries().find((e) => e.image?.id === copy.texture!.slice(6))?.image;
     if (tex) entry.image = { id: tex.id, name: tex.name, dataUrl: tex.dataUrl, width: tex.width, height: tex.height };
   }

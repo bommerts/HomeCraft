@@ -91,6 +91,28 @@ export function surfaceIndex(app: App, build = true): SurfaceIndex {
   return index;
 }
 
+/** Materials in use: the model's surfaces, painted overrides and the ground, with how many surfaces show each. */
+export function materialsInPlan(app: App): Map<string, number> {
+  const counts = new Map<string, number>();
+  const idx = surfaceIndex(app);
+  for (const [, info] of idx) counts.set(info.material, (counts.get(info.material) ?? 0) + 1);
+  for (const [k, m] of Object.entries(app.store.data.materials)) if (!idx.has(k)) counts.set(m, (counts.get(m) ?? 0) + 1);
+  return counts;
+}
+
+/** Surfaces (model and painted) showing a material. */
+export function keysShowing(app: App, id: string): string[] {
+  const idx = surfaceIndex(app);
+  const keys = [...idx].filter(([, info]) => info.material === id).map(([k]) => k);
+  for (const [k, m] of Object.entries(app.store.data.materials)) if (m === id && !idx.has(k)) keys.push(k);
+  return keys;
+}
+
+/** Replace a material everywhere in the plan (one undo step). Returns how many surfaces changed. */
+export function replaceMaterial(app: App, from: string, to: string | null): number {
+  return applyPaint(app.store, keysShowing(app, from), to);
+}
+
 /** The surfaces a click on `target` paints with the current scope. */
 export function targetSurfaces(app: App, target: PaintTarget, scope: Scope = activeScope(app)): string[] {
   if (target.surface === 'ground') return ['ground'];
@@ -270,7 +292,7 @@ export function painterSections(app: App): PropSection[] {
     },
     {
       kind: 'checkbox',
-      label: 'Object and Room scopes: only surfaces showing the clicked material',
+      label: 'Only Replace the Clicked Material (Object and Room modes)',
       value: painter.match,
       set: (v) => {
         painter.match = v;

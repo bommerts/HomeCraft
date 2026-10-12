@@ -288,7 +288,13 @@ Notes on some of these:
   Starter ids: `default`, `paint-white`, `paint-ceiling`, `trim-white`,
   `window-frame-white`, `door-wood`, `metal-brushed`, `glass-clear`,
   `floor-oak`, `concrete`, `ground-grass`, `floor-structure`; texture
-  generators `wood-planks` and `noise`.
+  generators `wood-planks` and `noise`. `MaterialDef.offset` / `angle`
+  place a texture (Chief's Offset and Angle). Plan materials
+  (`plan.customMaterials`: custom, imported, blended, and the plan's own
+  definitions of library ids) are registered only while their plan is
+  open (`materialDefs.remove` drops them, restoring a library definition);
+  User Catalog materials (`user:` ids) live in the user's profile and are
+  copied into a plan that paints with them.
 - **Library (core/catalog.ts)**: `startPlacing(app, itemId)`,
   `placement(app, item, p, rotation)` (wall snapping/mounting rules),
   `boxSymbol`, `drawObjectSymbol`, `itemThumbnail`, `lumensToIntensity`.
