@@ -650,7 +650,7 @@ registerTool(
 
 registerTool(
   polygonTool({
-    id: 'slab-footing',
+    id: 'slab-with-footing',
     label: 'Slab With Footing',
     group: 'foundation',
     menu: 'Build/Slab',

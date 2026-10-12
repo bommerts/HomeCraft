@@ -224,7 +224,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
     icon: 'family.plumbing',
   },
   structure: { family: 'family.structure', label: 'Structure', children: ['beam', 'column', 'soffit'], icon: 'family.structure' },
-  slab: { family: 'family.slab', label: 'Slab', children: ['slab', 'slab-hole', 'slab-footing', 'pier-round', 'pad-square'], icon: 'slab' },
+  slab: { family: 'family.slab', label: 'Slab', children: ['slab', 'slab-hole', 'slab-with-footing', 'pier-round', 'pad-square'], icon: 'slab' },
   technique: {
     family: 'family.technique',
     label: 'Rendering Technique',

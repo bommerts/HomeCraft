@@ -429,7 +429,7 @@ drawing tools, so it goes right after Electrical.
 | ——— Connect Fixtures… | → `plumbing.connect` |
 | Remove Auto-Routed Pipes | → `plumbing.removeAuto` |
 | **Trim ▸** Molding Line · Molding Polyline · Corner Boards · Quoins · Auto Place Corner Boards · Auto Place Quoins · Replace Moldings | MISSING (skip) |
-| **Slab ▸** Slab · Slab Hole · Slab With Footing · Round Pier · Square Pad | → `slab` · `slab-hole` · `slab-footing` · `pier-round` · `pad-square` |
+| **Slab ▸** Slab · Slab Hole · Slab With Footing · Round Pier · Square Pad | → `slab` · `slab-hole` · `slab-with-footing` · `pier-round` · `pad-square` |
 | **Slab ▸** Patio Slab | → `patio` (OURS) |
 | **Fireplace** (legacy masonry tool [M p.756]) | → `fixtures.place.fx-fireplace-masonry` |
 | **3D Solid ▸** · **Distributed Object** · **Image ▸** | MISSING (skip) |

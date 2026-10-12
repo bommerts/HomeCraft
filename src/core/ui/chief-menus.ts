@@ -458,7 +458,7 @@ const BUILD: MenuSpec[] = [
   M('Sla&b', [
     I('&Slab', T('slab')),
     I('Slab &Hole', T('slab-hole')),
-    I('Slab With &Footing', T('slab-footing')),
+    I('Slab With &Footing', T('slab-with-footing')),
     I('&Round Pier', T('pier-round')),
     I('S&quare Pad', T('pad-square')),
     S,
