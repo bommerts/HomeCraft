@@ -608,7 +608,7 @@ export function specGroups(t: Target): SpecGroup[] {
         },
         count('Trimmer Count (each side)', ro.trimmers, 'trimmers'),
         count('King Stud Count (each side)', ro.kings, 'kings'),
-        { kind: 'info', label: 'Built', value: 'When wall framing is built (3D > Build Framing)' },
+        { kind: 'info', label: 'Built', value: 'When wall framing is built (Build > Framing > Build Framing)' },
       ],
     });
   }
