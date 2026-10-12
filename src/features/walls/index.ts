@@ -13,10 +13,10 @@ import type * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { Build3DContext, DragSession, Handle, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
-import { add, closestOnSegment, dist, dot, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, dist, dot, len, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
-import { anchorOpenings, restoreOpenings, wallsWithEndAt } from './anchors';
+import { acrossWall, anchorOpenings, applyEndMoves, joinedAcross, plainMoves, restoreOpenings, segmentMoves, wallsWithEndAt, type WallEnd } from './anchors';
 import { chainTool, newWallFields } from './chain';
 import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
 import { curveChain, drawCurveReadout } from './curved';
@@ -111,11 +111,6 @@ registerWallKind({
 // ---------------------------------------------------------------------------
 // Joint dragging (corner handles and unselected corners)
 
-interface WallEnd {
-  id: string;
-  end: 'a' | 'b';
-}
-
 /** Every wall end on a level that sits at p. */
 function endsAt(app: App, levelId: string, p: Vec2): WallEnd[] {
   const out: WallEnd[] = [];
@@ -179,6 +174,42 @@ function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
 }
 
 // ---------------------------------------------------------------------------
+// Moving walls
+
+/**
+ * Remember wall `id`, the walls joined at its ends and their doors and
+ * windows as they are; the returned function puts them back. A drag starts
+ * every move from them, so the walls it moves are fixed when it starts and
+ * moving over other corners never drags their walls along.
+ */
+function keepWall(app: App, id: string): (d: PlanData) => void {
+  const d0 = app.store.data;
+  const w = findWall(d0, id)!;
+  const others = new Set([id]);
+  const ids = new Set([id, ...[...wallsWithEndAt(d0, w.levelId, w.a, others), ...wallsWithEndAt(d0, w.levelId, w.b, others)].map((x) => x.id)]);
+  const base = d0.walls.filter((x) => ids.has(x.id)).map((x) => ({ id: x.id, a: { ...x.a }, b: { ...x.b } }));
+  const offsets = d0.openings.filter((o) => ids.has(o.wallId)).map((o) => ({ id: o.id, offset: o.offset }));
+  const c0 = w.curve ? { ...w.curve } : null;
+  return (d) => {
+    for (const b of base) {
+      const x = findWall(d, b.id);
+      if (!x) continue;
+      x.a = { ...b.a };
+      x.b = { ...b.b };
+    }
+    for (const o of offsets) {
+      const x = d.openings.find((q) => q.id === o.id);
+      if (x) x.offset = o.offset;
+    }
+    const x = findWall(d, id);
+    if (x?.curve && c0) {
+      x.curve.cx = c0.cx;
+      x.curve.cy = c0.cy;
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Entity type
 
 /** Painted overrides of an entity, keyed by slot ("left", "trim"...). */
@@ -211,19 +242,17 @@ registerEntityType({
     if (!w) return;
     const movingWalls = new Set(moving.filter((r) => r.type === 'wall').map((r) => r.id));
     movingWalls.add(w.id);
-    for (const end of ['a', 'b'] as const) {
-      const j = { ...w[end] };
-      // Walls attached here stretch; their doors and windows stay put (Chief).
-      const attached = wallsWithEndAt(d, w.levelId, j, movingWalls);
-      const anchors = anchorOpenings(d, attached.map((o) => o.id));
-      for (const o of attached) {
-        if (samePoint(o.a, j)) o.a = add(o.a, delta);
-        if (samePoint(o.b, j)) o.b = add(o.b, delta);
-      }
-      restoreOpenings(d, anchors);
-      w[end] = add(j, delta);
-    }
-    translateCurve(w, delta);
+    // A wall moved on its own (a nudge, Transform, Point to Point Move) while
+    // joined across to walls that stay moves only perpendicular to itself,
+    // so those joins stay square (Chief's Move handle; the 3D nudge does the same).
+    const alone = moving.every((r) => r.type === 'wall' && r.id === id);
+    const step = alone && !w.curve && joinedAcross(d, w, movingWalls) ? acrossWall(w, delta) : delta;
+    if (len(step) < 1e-9) return;
+    // The walls joined at its ends extend or contract along their own lines
+    // (Chief: connected walls edit as an open polyline); their doors and
+    // windows stay put.
+    applyEndMoves(d, w, step, segmentMoves(d, w, step, movingWalls) ?? plainMoves(d, w, step, movingWalls));
+    translateCurve(w, step);
   },
   rotate(d, id, angle, about) {
     const w = findWall(d, id);
@@ -292,31 +321,29 @@ registerEntityType({
   drag(app, id, start) {
     const w = app.store.wall(id);
     if (!w) return null;
-    const a0 = { ...w.a };
-    const b0 = { ...w.b };
-    // The ends that move are fixed when the drag starts, so moving over other
-    // corners never drags their walls along.
-    const endsA = endsAt(app, w.levelId, a0);
-    const endsB = endsAt(app, w.levelId, b0);
-    // The walls attached at either end stretch; their doors and windows stay put.
-    const anchors = anchorOpenings(app.store.data, [...endsA, ...endsB].map((e) => e.id).filter((x) => x !== w.id));
-    const c0 = w.curve ? { ...w.curve } : null;
-    const n = perp(norm(sub(b0, a0)));
-    let last = 0;
+    const reset = keepWall(app, id);
+    const only = new Set([id]);
+    // The walls joined at its ends extend or contract along their own lines; false when one would vanish.
+    const apply = (delta: Vec2): boolean => {
+      const d = app.store.data;
+      reset(d);
+      const x = findWall(d, id);
+      if (!x || len(delta) < 1e-9) return true;
+      const moves = segmentMoves(d, x, delta, only);
+      if (!moves) return false;
+      applyEndMoves(d, x, delta, moves);
+      translateCurve(x, delta);
+      return true;
+    };
+    const n = perp(norm(sub(w.b, w.a)));
+    let last: Vec2 = v(0, 0);
     return {
       move(p) {
-        const along = Math.round(dot(sub(p, start), n));
-        if (along === last) return;
-        last = along;
-        const d = app.store.data;
-        setEnds(d, endsA, add(a0, scale(n, along)));
-        setEnds(d, endsB, add(b0, scale(n, along)));
-        restoreOpenings(d, anchors);
-        const x = findWall(d, w.id);
-        if (x?.curve && c0) {
-          x.curve.cx = c0.cx + n.x * along;
-          x.curve.cy = c0.cy + n.y * along;
-        }
+        const delta = scale(n, Math.round(dot(sub(p, start), n)));
+        if (delta.x === last.x && delta.y === last.y) return;
+        // A move that would make a wall vanish stops the wall where it was.
+        if (apply(delta)) last = delta;
+        else apply(last);
       },
     };
   },

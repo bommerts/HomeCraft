@@ -3,9 +3,15 @@
 // tees into (or corners with) its wall is moved: only the wall end moves.
 // Opening offsets are measured from wall end `a`, so whenever an end of a
 // wall moves because ANOTHER wall moved, its openings' offsets are
-// re-measured from their absolute positions. Pure: no DOM.
+// re-measured from their absolute positions.
+//
+// Also keeping corners when a wall moves or turns: Chief edits walls joined
+// end to end as an open polyline, and "adjacent segments may extend or
+// contract in their original directions to maintain their connections"
+// (Editing_Open_Polyline_Based_Objects; Make Parallel/Perpendicular: "adjacent
+// edges extend or contract to maintain contact"). Pure: no DOM.
 
-import { add, dot, norm, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, cross, dist, dot, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
 import type { PlanData, Wall } from '../../core/model';
 
 /** Absolute plan position of each opening's center, by opening id. */
@@ -64,4 +70,185 @@ export function moveWallEnd(d: PlanData, levelId: string, from: Vec2, to: Vec2):
 /** Walls on a level (other than `except`) with an end at p. */
 export function wallsWithEndAt(d: PlanData, levelId: string, p: Vec2, except: Set<string>): Wall[] {
   return d.walls.filter((w) => w.levelId === levelId && !except.has(w.id) && (samePoint(w.a, p) || samePoint(w.b, p)));
+}
+
+// ---------------------------------------------------------------------------
+// Corners that follow a moved or turned wall
+
+/** One end of a wall. */
+export interface WallEnd {
+  id: string;
+  end: 'a' | 'b';
+}
+
+/** A wall end and where it goes. */
+export interface EndMove extends WallEnd {
+  to: Vec2;
+}
+
+/** Lines closer than this to parallel (the sine of 0.5°) are not crossed. */
+const PARALLEL = Math.sin(Math.PI / 360);
+/** A wall that extends or contracts to keep a corner keeps at least this length and never turns around. */
+const MIN_PIECE = 1;
+
+const otherEnd = (end: 'a' | 'b'): 'a' | 'b' => (end === 'a' ? 'b' : 'a');
+/** A point rounded to 0.001" (and never -0). */
+const roundPoint = (p: Vec2): Vec2 => ({ x: round3(p.x) + 0, y: round3(p.y) + 0 });
+
+/** The walls that meet a corner of a moving wall, and where their own lines put the corner. */
+interface Corner {
+  /** The point, when the walls met there agree on one (else the corner cannot follow along their lines). */
+  point: Vec2 | null;
+  /** Ends of the walls met there (other than the moving ones). */
+  ends: WallEnd[];
+  /** A curved wall is met there: its facets keep their arc, so the corner cannot follow along lines. */
+  curved: boolean;
+}
+
+/**
+ * The corner at `c` of a wall that moves or turns onto `line` (a point and a
+ * unit direction; `was` is the wall's direction before). The walls ending
+ * at `c` (other than `except`) keep their own lines, so the corner goes
+ * where those lines cross the new line; when `c` lies on the middle of a
+ * wall (a tee), the corner slides along that wall. Walls collinear with the
+ * moving wall or parallel to its new line say nothing about the point (they
+ * just follow it). Returns null when a wall would vanish or turn around, or
+ * a tee would slide off the wall it meets.
+ */
+function cornerOnLine(d: PlanData, levelId: string, c: Vec2, line: { p: Vec2; u: Vec2 }, was: Vec2, except: Set<string>): Corner | null {
+  const out: Corner = { point: null, ends: [], curved: false };
+  const pts: Vec2[] = [];
+  const crossing = (q: Vec2, u: Vec2): Vec2 | null =>
+    Math.abs(cross(u, was)) < PARALLEL || Math.abs(cross(u, line.u)) < PARALLEL ? null : lineIntersect(q, u, line.p, line.u);
+  for (const o of d.walls) {
+    if (o.levelId !== levelId || except.has(o.id)) continue;
+    let joined = false;
+    for (const end of ['a', 'b'] as const) {
+      if (!samePoint(o[end], c)) continue;
+      joined = true;
+      out.ends.push({ id: o.id, end });
+      if (o.curve) out.curved = true;
+      const far = o[otherEnd(end)];
+      const u = norm(sub(c, far));
+      const q = crossing(far, u);
+      if (!q) continue;
+      if (dot(sub(q, far), u) < MIN_PIECE) return null;
+      pts.push(q);
+    }
+    if (joined) continue;
+    // A tee: the corner lies on the middle of `o`, which stays where it is.
+    const L = dist(o.a, o.b);
+    const on = closestOnSegment(c, o.a, o.b);
+    if (L < 3 * POINT_EPS || on.d >= POINT_EPS || on.t * L <= POINT_EPS || on.t * L >= L - POINT_EPS) continue;
+    const u = norm(sub(o.b, o.a));
+    const q = crossing(o.a, u);
+    if (!q) continue;
+    const s = dot(sub(q, o.a), u);
+    if (s < 0 || s > L) return null;
+    pts.push(q);
+  }
+  if (!out.curved && pts.length && pts.every((q) => dist(q, pts[0]) < 0.01)) out.point = roundPoint(pts[0]);
+  return out;
+}
+
+/** Ends of walls on a level (other than `except`) at p. */
+function endsAtPoint(d: PlanData, levelId: string, p: Vec2, except: Set<string>): WallEnd[] {
+  const out: WallEnd[] = [];
+  for (const w of wallsWithEndAt(d, levelId, p, except)) {
+    if (samePoint(w.a, p)) out.push({ id: w.id, end: 'a' });
+    if (samePoint(w.b, p)) out.push({ id: w.id, end: 'b' });
+  }
+  return out;
+}
+
+/**
+ * The wall ends that move when wall `w` moves by `delta` together with the
+ * walls in `moving` (which includes `w`), as Chief moves a segment of
+ * connected walls: at each end, the walls joined there that stay extend or
+ * contract along their own lines to meet the moved wall, and its end goes
+ * to the same point. A corner shared with another moving wall, or one whose
+ * joined walls give no single point (none, only collinear ones, curved ones
+ * or ones pointing different ways), moves by `delta` with every wall end
+ * there, as before. Returns null when a wall would vanish or turn around.
+ */
+export function segmentMoves(d: PlanData, w: Wall, delta: Vec2, moving: Set<string>): EndMove[] | null {
+  const was = norm(sub(w.b, w.a));
+  const line = { p: add(w.a, delta), u: was };
+  const to = { a: add(w.a, delta), b: add(w.b, delta) };
+  const out: EndMove[] = [];
+  for (const end of ['a', 'b'] as const) {
+    const c = w[end];
+    const shared = d.walls.some((o) => o.id !== w.id && o.levelId === w.levelId && moving.has(o.id) && (samePoint(o.a, c) || samePoint(o.b, c)));
+    let ends: WallEnd[];
+    if (w.curve || shared) ends = endsAtPoint(d, w.levelId, c, moving);
+    else {
+      const corner = cornerOnLine(d, w.levelId, c, line, was, moving);
+      if (!corner) return null;
+      if (corner.point) to[end] = corner.point;
+      ends = corner.ends;
+    }
+    for (const e of ends) out.push({ ...e, to: to[end] });
+  }
+  if (dot(sub(to.b, to.a), was) < MIN_PIECE) return null;
+  return [{ id: w.id, end: 'a', to: to.a }, { id: w.id, end: 'b', to: to.b }, ...out];
+}
+
+/** The wall ends a plain move of `w` by `delta` moves: its own, and those of every wall joined at its ends that is not in `moving`. */
+export function plainMoves(d: PlanData, w: Wall, delta: Vec2, moving: Set<string>): EndMove[] {
+  const out: EndMove[] = [];
+  for (const end of ['a', 'b'] as const) {
+    const to = add(w[end], delta);
+    out.push({ id: w.id, end, to });
+    for (const e of endsAtPoint(d, w.levelId, w[end], moving)) out.push({ ...e, to });
+  }
+  return out;
+}
+
+/**
+ * Move wall ends inside a commit or preview. The doors and windows of `w`
+ * move with it by `shift`; those of the other walls stay where they are.
+ */
+export function applyEndMoves(d: PlanData, w: Wall, shift: Vec2, moves: EndMove[]): void {
+  const own = anchorOpenings(d, [w.id]);
+  for (const [id, p] of own) own.set(id, add(p, shift));
+  const kept = anchorOpenings(
+    d,
+    moves.map((m) => m.id).filter((id) => id !== w.id),
+  );
+  const walls = new Map(d.walls.map((x) => [x.id, x]));
+  for (const m of moves) {
+    const x = walls.get(m.id);
+    if (x) x[m.end] = { ...m.to };
+  }
+  restoreOpenings(d, own);
+  restoreOpenings(d, kept);
+}
+
+/**
+ * Does a wall that is not in `except` meet an end of `w` at an angle (a
+ * corner or a tee)? Moving `w` along its own length would then only stretch
+ * or skew the walls there.
+ */
+export function joinedAcross(d: PlanData, w: Wall, except: Set<string>): boolean {
+  const was = norm(sub(w.b, w.a));
+  for (const o of d.walls) {
+    if (o.levelId !== w.levelId || o.id === w.id || except.has(o.id)) continue;
+    for (const c of [w.a, w.b]) {
+      let u: Vec2 | null = null;
+      if (samePoint(o.a, c)) u = sub(o.b, o.a);
+      else if (samePoint(o.b, c)) u = sub(o.a, o.b);
+      else {
+        const on = closestOnSegment(c, o.a, o.b);
+        if (on.d < POINT_EPS && on.t > 0 && on.t < 1) u = sub(o.b, o.a);
+      }
+      if (u && Math.abs(cross(norm(u), was)) >= PARALLEL) return true;
+    }
+  }
+  return false;
+}
+
+/** The part of `delta` across wall `w` (perpendicular to it), to 0.001". */
+export function acrossWall(w: Pick<Wall, 'a' | 'b'>, delta: Vec2): Vec2 {
+  const n = perp(norm(sub(w.b, w.a)));
+  return roundPoint(scale(n, dot(delta, n)));
 }
