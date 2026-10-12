@@ -124,7 +124,10 @@ describe('paint', () => {
     expect(primer).toBeCloseTo(intArea / 300);
     const extGal = lines.filter((l) => l.code === 'paint/exterior/paint-white').reduce((s, l) => s + l.qty, 0);
     expect(extGal).toBeCloseTo((extArea * 2) / 350);
-    expect(lines.every((l) => l.unit === 'gal' && l.category === 'Paint')).toBe(true);
+    // Chief: wall coverings are Interior Trim, an exterior finish goes with the Siding; "Paint" is the subcategory.
+    expect(lines.every((l) => l.unit === 'gal' && l.subcategory === 'Paint')).toBe(true);
+    expect(lines.filter((l) => l.code.startsWith('paint/exterior')).every((l) => l.category === 'Siding')).toBe(true);
+    expect(lines.filter((l) => !l.code.startsWith('paint/exterior')).every((l) => l.category === 'Interior Trim')).toBe(true);
   });
 
   it('follows painted faces, siding and the paint settings', () => {
@@ -171,14 +174,15 @@ describe('ceilings', () => {
     expect(sum('drywall/ceiling')).toBeCloseTo(area);
     expect(sum('primer/interior')).toBeCloseTo(area / 300);
     expect(sum('paint/ceiling/paint-ceiling')).toBeCloseTo((area * 2) / 350);
-    expect(lines.find((l) => l.code === 'drywall/ceiling')?.category).toBe('Drywall');
+    // Chief lists ceiling materials under Wallboard [M p.838].
+    expect(lines.find((l) => l.code === 'drywall/ceiling')?.category).toBe('Wallboard');
 
     const bath = rooms.find((r) => r.tag?.name === 'Bath')!;
     app.store.commit((d) => (d.materials[`${bath.id}:ceiling`] = 'wood-pine'));
     lines = ceilingLines(app);
     const pine = lines.find((l) => l.roomId === bath.id)!;
     expect(lines.filter((l) => l.roomId === bath.id)).toHaveLength(1);
-    expect(pine).toMatchObject({ category: 'Ceilings', code: 'ceiling-finish/wood-pine', unit: 'sf' });
+    expect(pine).toMatchObject({ category: 'Wallboard', subcategory: 'Ceiling', code: 'ceiling-finish/wood-pine', unit: 'sf' });
     expect(pine.qty).toBeCloseTo(bath.area / SF);
   });
 });
@@ -194,7 +198,9 @@ describe('library objects', () => {
       }
     });
     const lines = objectLines(app);
-    expect(lines.map((l) => l.category).sort()).toEqual(['Appliances', 'Furniture', 'Furniture', 'Plumbing Fixtures']);
+    // Chief's categories: furnishings are Furniture, appliances Appliance, plumbing fixtures Fixtures.
+    expect(lines.map((l) => l.category).sort()).toEqual(['Appliance', 'Fixtures', 'Furniture', 'Furniture']);
+    expect(lines.find((l) => l.item === 'Toilet')?.subcategory).toBe('Plumbing');
     const sofa = lines.find((l) => l.item === 'Sofa')!;
     expect(sofa).toMatchObject({ code: 'object/test-sofa', qty: 1, unit: 'ea', unitCost: 1450, labor: 60, roomId: great.id, label: 'Great Room' });
     expect(sofa.refs?.[0].type).toBe('object');
