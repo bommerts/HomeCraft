@@ -1188,6 +1188,8 @@ export class PlanEditor {
           this.setSelection(null);
           return true;
         }
+        // A held Esc changes the tool once (a held key runs once): its auto-repeats are used up here.
+        if (e.repeat) return true;
         if (this.stepToolHistory(e.shiftKey ? 1 : -1)) return true;
         if (this.toolId !== 'select') {
           this.app.setTool('select');

@@ -281,7 +281,8 @@ Notes on some of these:
   only pan (Space+drag is gone: Space is Select Objects). Keys: Delete; Esc
   cancels, then `escHooks` (Copy/Paste and Multiple Copy return to Main Edit
   Mode), clears the selection, else returns to the previous tool
-  (`stepToolHistory`, Shift+Esc forward; an Edit Toolbar click mode
+  (`stepToolHistory`, Shift+Esc forward, once for a held Esc; an Edit
+  Toolbar click mode
   (`Tool.subMode`) counts as Select Objects in that history, so Esc never
   brings one back); arrows
   nudge the selection by the Snap Grid Unit, Shift+arrow by the Reference

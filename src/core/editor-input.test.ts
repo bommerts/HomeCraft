@@ -398,6 +398,36 @@ describe('keys', () => {
     expect(t.app.tool).toBe('wall');
   });
 
+  it('a held Esc goes back one tool, not one per auto-repeat (a held key runs once)', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    for (const id of ['wall', 'door', 'window', 'cad-line', 'text', 'select']) t.setTool(id);
+    const esc = (repeat: boolean, shift = false): boolean => {
+      const e = { ...keyEvent('Escape', { shift }), repeat } as KeyboardEvent;
+      return t.editor.handleKey(e) || t.editor.handleEditKey(e);
+    };
+    expect(esc(false)).toBe(true);
+    expect(t.app.tool).toBe('text');
+    // The repeats are still used (nothing else may act on them), but change no tool.
+    for (let i = 0; i < 4; i++) expect(esc(true)).toBe(true);
+    expect(t.app.tool).toBe('text');
+    expect(esc(false)).toBe(true);
+    expect(t.app.tool).toBe('cad-line');
+    // Shift+Esc held goes forward once.
+    expect(esc(false, true)).toBe(true);
+    for (let i = 0; i < 3; i++) esc(true, true);
+    expect(t.app.tool).toBe('text');
+    // A held Esc still ends what is in progress: here the selection.
+    wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(120, 0));
+    t.key('Escape');
+    expect(t.sel()).toEqual([]);
+    t.click(P(120, 0));
+    expect(esc(true)).toBe(true);
+    expect(t.sel()).toEqual([]);
+    expect(t.app.tool).toBe('select');
+  });
+
   it('Space no longer turns a left press into a pan: the click selects', async () => {
     const t = await createTestEditor({ zoom: 1 });
     const id = wall(t, P(0, 0), P(240, 0));
