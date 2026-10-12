@@ -115,7 +115,7 @@ function applyTexture(m: THREE.MeshStandardMaterial, def: MaterialDef): void {
       assetImages.set(asset.id, img);
     }
     const t = new THREE.Texture(img);
-    configure(t, tile, true);
+    configure(t, tile, true, def);
     m.map = t;
     if (img.complete && img.naturalWidth > 0) t.needsUpdate = true;
     else
@@ -145,7 +145,7 @@ function applyTexture(m: THREE.MeshStandardMaterial, def: MaterialDef): void {
   }
   const tile = def.tile ?? [48, 48];
   const t = new THREE.CanvasTexture(canvas);
-  configure(t, tile, true);
+  configure(t, tile, true, def);
   m.map = t;
   if (def.bump) {
     let height = canvas;
@@ -163,18 +163,21 @@ function applyTexture(m: THREE.MeshStandardMaterial, def: MaterialDef): void {
       if (hc) height = hc;
     }
     const b = new THREE.CanvasTexture(height);
-    configure(b, tile, false);
+    configure(b, tile, false, def);
     m.bumpMap = b;
     m.bumpScale = def.bump;
   }
 }
 
-function configure(t: THREE.Texture, tile: [number, number], color: boolean): void {
+function configure(t: THREE.Texture, tile: [number, number], color: boolean, def?: MaterialDef): void {
   t.wrapS = THREE.RepeatWrapping;
   t.wrapT = THREE.RepeatWrapping;
   t.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   t.anisotropy = 8;
   t.repeat.set(1 / Math.max(tile[0], 0.01), 1 / Math.max(tile[1], 0.01));
+  // Offset and Angle (UVs are world inches: rotate there, then scale to tiles).
+  if (def?.offset) t.offset.set(def.offset[0] / Math.max(tile[0], 0.01), def.offset[1] / Math.max(tile[1], 0.01));
+  if (def?.angle) t.rotation = (def.angle * Math.PI) / 180;
 }
 
 // ---------------------------------------------------------------------------

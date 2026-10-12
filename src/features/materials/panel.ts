@@ -6,12 +6,16 @@
 import type { App } from '../../core/app';
 import { materialDefs, type MaterialDef } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import { blankDraft, CUSTOM_CATEGORY, draftFrom, editMaterialDialog, importTexture } from './custom';
+import { blankDraft, CUSTOM_CATEGORY, draftFrom, type CustomMaterial } from './custom';
+import { editAndSave, importTexture } from './define';
 import { libraryCategories } from './library';
-import { DROPPER_ICON, materialName, PAINT_ICON, surfaceIndex } from './painter';
+import { DROPPER_ICON, materialName, PAINT_ICON } from './painter';
 import { SCOPES } from './painter-core';
+import { materialsInPlan } from './plan-materials';
 import { painter, painterChanged, setActiveMaterial, setScope } from './state';
 import { swatchURL } from './thumbs';
+
+export { materialsInPlan };
 
 const TILE = 54;
 
@@ -20,15 +24,6 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: s
   if (cls) e.className = cls;
   if (text !== undefined) e.textContent = text;
   return e;
-}
-
-/** Materials in use: the model's surfaces, painted overrides and the ground. */
-export function materialsInPlan(app: App): Map<string, number> {
-  const counts = new Map<string, number>();
-  const idx = surfaceIndex(app);
-  for (const [, info] of idx) counts.set(info.material, (counts.get(info.material) ?? 0) + 1);
-  for (const [k, m] of Object.entries(app.store.data.materials)) if (!idx.has(k)) counts.set(m, (counts.get(m) ?? 0) + 1);
-  return counts;
 }
 
 /** Start painting: the painter tool without leaving a 3D-only layout. */
@@ -158,7 +153,7 @@ class MaterialsPanel {
       editBtn.blur();
       if (!def) return;
       const cm = app.store.data.customMaterials?.find((m) => m.id === def.id);
-      void this.create(cm ? JSON.parse(JSON.stringify(cm)) : draftFrom(def), !!cm);
+      void this.create(cm ? JSON.parse(JSON.stringify(cm)) : draftFrom(def));
     });
     actions.append(paintBtn, dropBtn, editBtn);
 
@@ -224,8 +219,7 @@ class MaterialsPanel {
 
   private visibleDefs(): MaterialDef[] {
     const app = this.app;
-    const customIds = new Set((app.store.data.customMaterials ?? []).map((m) => m.id));
-    let defs = materialDefs.all().filter((d) => !d.category.startsWith(CUSTOM_CATEGORY) || customIds.has(d.id));
+    let defs = materialDefs.all();
     if (this.inPlan) {
       const used = materialsInPlan(app);
       defs = defs.filter((d) => used.has(d.id));
@@ -341,8 +335,8 @@ class MaterialsPanel {
 
   // ---------------------------------------------------------------- actions
 
-  private async create(draft: ReturnType<typeof blankDraft>, existing = false): Promise<void> {
-    const id = await editMaterialDialog(this.app, draft, existing);
+  private async create(draft: CustomMaterial): Promise<void> {
+    const id = await editAndSave(this.app, draft);
     if (id && materialDefs.get(id)) setActiveMaterial(this.app, id);
     this.renderList(true);
   }

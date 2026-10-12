@@ -195,7 +195,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
     defaults: 'text',
   },
   cad: { family: 'family.cad', label: 'CAD', children: ['cad-line', 'cad-polyline', 'cad-arc', 'cad-rect', 'cad-circle', miss('cad.box', 'Box')] },
-  painter: { family: 'family.painter', label: 'Material Painter', children: ['paint', 'paint-eyedropper'] },
+  painter: { family: 'family.painter', label: 'Material Painter', children: ['paint', 'paint-eyedropper', 'paint-adjust'] },
   // Extended configuration (OURS families)
   plumbing: {
     family: 'family.plumbing',

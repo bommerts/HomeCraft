@@ -1,24 +1,47 @@
-// Custom materials saved in the plan (plan.customMaterials): made from
-// scratch, copied from a library material (Chief's "Copy Selected
-// Material"), or from an imported image (plan.textures + a material
-// "asset:<textureId>"). They are registered with the core material registry
-// whenever the plan loads or changes (so undo/redo and save/load work).
+// Plan materials saved in the plan (plan.customMaterials): made from scratch,
+// copied from a library material (Chief's "Copy Selected Material"), made
+// from an imported image (plan.textures + a material "asset:<textureId>"),
+// blended by the painter, or a plan's own edited definition of a library
+// material (same id as the library one: Chief's material definitions are
+// plan-specific [M p.1108]).
+//
+// They are registered with the core material registry while their plan is
+// open and dropped again when another plan is loaded: an edited library
+// material gets its library definition back, a plan-only material leaves
+// the registry (so it never leaks into other plans or the User Catalog).
 
 import type { App } from '../../core/app';
 import { newId, registerMigration, type PlanData } from '../../core/model';
-import { materialDefs, registerMaterial, type Field, type MaterialDef } from '../../core/registry';
-import { formatLength } from '../../core/units';
-import { generatorInfo, generatorList } from './generators';
+import { materialDefs, registerMaterial, type MaterialDef } from '../../core/registry';
+import { generatorInfo } from './generators';
 import { hex, toHex, type RGB } from './tex';
-import { renderSwatch } from './thumbs';
+
+/** Chief's Material Classes [M p.1124]: each limits which properties apply. */
+export type MaterialClass = 'general' | 'matte' | 'plastic' | 'polished' | 'mirror' | 'metal' | 'translucent' | 'transparent' | 'water';
+
+export const MATERIAL_CLASSES: { id: MaterialClass; label: string }[] = [
+  { id: 'general', label: 'General Material' },
+  { id: 'matte', label: 'Matte' },
+  { id: 'plastic', label: 'Plastic' },
+  { id: 'polished', label: 'Polished' },
+  { id: 'mirror', label: 'Mirror' },
+  { id: 'metal', label: 'Shiny Metal' },
+  { id: 'translucent', label: 'Translucent' },
+  { id: 'transparent', label: 'Transparent' },
+  { id: 'water', label: 'Water' },
+];
 
 export interface CustomMaterial {
-  /** "custom:<id>", or "asset:<textureId>" for a material made from an imported image. */
+  /**
+   * "custom:<id>", "asset:<textureId>" for a material made from an imported
+   * image, "user:<id>" for a copy of a User Catalog material, or a library
+   * id for the plan's own definition of that library material.
+   */
   id: string;
   name: string;
-  /** Optional sub-group under "My Materials". */
+  /** Optional sub-group under "My Materials" (ignored for edited library materials). */
   category?: string;
-  /** Main colour (the pattern's main colour, or the solid colour). */
+  /** Material Color: the pattern's main colour, or the solid colour. */
   color: string;
   /** The pattern's accent colour (grout, mortar, grain...). */
   accent?: string;
@@ -30,13 +53,24 @@ export interface CustomMaterial {
   textureParams?: Record<string, unknown>;
   /** Real-world size of one texture tile (inches). */
   tile?: [number, number];
+  /** Texture origin offset (inches) and angle (degrees, counterclockwise). */
+  offset?: [number, number];
+  angle?: number;
   bump?: number;
-  /** Imported images: colour blended (multiplied) with the image, and the image's average colour. */
+  /**
+   * Blend with Texture: a colour multiplied over the texture (imported
+   * images always have one, white = none). Absent = no blending.
+   */
   tint?: string;
+  /** Imported images: the image's average colour. */
   imageColor?: string;
-  /** Glow strength (0 = none); glows in its own colour. */
+  /** Emissive strength (0 = none) and its colour (default: the material colour). */
   glow?: number;
-  /** Library material this was copied from. */
+  emissive?: string;
+  transmission?: number;
+  doubleSided?: boolean;
+  materialClass?: MaterialClass;
+  /** Material this was copied from. */
   basedOn?: string;
 }
 
@@ -54,6 +88,7 @@ const clamp = (x: unknown, lo: number, hi: number, d: number): number => {
   return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d;
 };
 const colorOr = (x: unknown, d: string): string => (typeof x === 'string' && /^#[0-9a-f]{6}$/i.test(x) ? x.toLowerCase() : d);
+const CLASS_IDS = new Set(MATERIAL_CLASSES.map((c) => c.id));
 
 /** Validate stored custom materials (unknown keys are kept). */
 export function sanitizeCustom(list: unknown): CustomMaterial[] {
@@ -76,8 +111,14 @@ export function sanitizeCustom(list: unknown): CustomMaterial[] {
       opacity: clamp(r.opacity, 0.02, 1, 1),
     };
     if (Array.isArray(r.tile) && r.tile.length === 2) cm.tile = [clamp(r.tile[0], 0.1, 100000, 48), clamp(r.tile[1], 0.1, 100000, 48)];
+    else delete cm.tile;
+    if (Array.isArray(r.offset) && r.offset.length === 2) cm.offset = [clamp(r.offset[0], -1e5, 1e5, 0), clamp(r.offset[1], -1e5, 1e5, 0)];
+    else delete cm.offset;
+    if (r.angle !== undefined) cm.angle = clamp(r.angle, -360, 360, 0);
     if (r.accent !== undefined) cm.accent = colorOr(r.accent, cm.color);
     if (r.tint !== undefined) cm.tint = colorOr(r.tint, '#ffffff');
+    if (r.emissive !== undefined) cm.emissive = colorOr(r.emissive, cm.color);
+    if (r.materialClass !== undefined && !CLASS_IDS.has(r.materialClass)) delete cm.materialClass;
     out.push(cm);
   }
   return out;
@@ -89,62 +130,165 @@ function multiply(a: string, b: string): string {
   return toHex([x[0] * y[0], x[1] * y[1], x[2] * y[2]] as RGB);
 }
 
-/** The registry definition for a custom material. */
-export function customDef(cm: CustomMaterial): MaterialDef {
+/** Which Properties a Material Class uses [M p.1124]. */
+export function classUses(c: MaterialClass | undefined): { roughness: boolean; metalness: boolean; opacity: boolean; glow: boolean } {
+  switch (c ?? 'general') {
+    case 'matte':
+    case 'plastic':
+      return { roughness: true, metalness: false, opacity: false, glow: false };
+    case 'polished':
+      return { roughness: false, metalness: false, opacity: false, glow: false };
+    case 'mirror':
+      return { roughness: false, metalness: false, opacity: false, glow: false };
+    case 'metal':
+      return { roughness: true, metalness: false, opacity: false, glow: false };
+    case 'translucent':
+      return { roughness: true, metalness: false, opacity: true, glow: true };
+    case 'transparent':
+    case 'water':
+      return { roughness: false, metalness: false, opacity: true, glow: c === 'transparent' };
+    default:
+      return { roughness: true, metalness: true, opacity: true, glow: true };
+  }
+}
+
+/** The 3D properties a class gives a material (fixed ones override the stored values). */
+function classProps(cm: CustomMaterial): { roughness: number; metalness: number; opacity: number; glow: number; transmission?: number } {
+  const glow = cm.glow ?? 0;
+  switch (cm.materialClass ?? 'general') {
+    case 'matte':
+      return { roughness: Math.max(cm.roughness, 0.6), metalness: 0, opacity: 1, glow: 0 };
+    case 'plastic':
+      return { roughness: cm.roughness, metalness: 0, opacity: 1, glow: 0 };
+    case 'polished':
+      return { roughness: 0.12, metalness: 0, opacity: 1, glow: 0 };
+    case 'mirror':
+      return { roughness: 0.02, metalness: 1, opacity: 1, glow: 0 };
+    case 'metal':
+      return { roughness: cm.roughness, metalness: 1, opacity: 1, glow: 0 };
+    case 'translucent':
+      return { roughness: cm.roughness, metalness: 0, opacity: cm.opacity, glow };
+    case 'transparent':
+      return { roughness: 0.04, metalness: 0, opacity: Math.min(cm.opacity, 0.95), glow, transmission: cm.transmission ?? 0.9 };
+    case 'water':
+      return { roughness: 0.06, metalness: 0, opacity: Math.min(cm.opacity, 0.9), glow: 0, transmission: cm.transmission ?? 0.6 };
+    default:
+      return { roughness: cm.roughness, metalness: cm.metalness, opacity: cm.opacity, glow, transmission: cm.transmission };
+  }
+}
+
+/** Library Browser folder of the open plan's own materials: User Catalog > Materials > Plan Materials. */
+export const PLAN_CATEGORY = `${CUSTOM_CATEGORY}/Plan Materials`;
+
+/**
+ * The registry definition for a material. `base` is the definition it
+ * replaces while the plan is open (an edited library material keeps its
+ * library category); `library` is for User Catalog materials themselves.
+ */
+export function customDef(cm: CustomMaterial, base?: MaterialDef, library = false): MaterialDef {
+  const p = classProps(cm);
+  const root = library ? CUSTOM_CATEGORY : PLAN_CATEGORY;
   const def: MaterialDef = {
     id: cm.id,
     name: cm.name,
-    category: cm.category ? `${CUSTOM_CATEGORY}/${cm.category}` : CUSTOM_CATEGORY,
+    category: base?.category ?? (cm.category ? `${root}/${cm.category}` : root),
     color: cm.color,
-    roughness: cm.roughness,
-    metalness: cm.metalness,
+    roughness: p.roughness,
+    metalness: p.metalness,
   };
-  if (cm.opacity < 1) {
-    def.opacity = cm.opacity;
+  if (p.opacity < 1) {
+    def.opacity = p.opacity;
     def.doubleSided = true;
   }
-  if (cm.glow && cm.glow > 0) {
-    def.emissive = cm.color;
-    def.emissiveIntensity = cm.glow;
+  if (cm.doubleSided) def.doubleSided = true;
+  if (p.transmission) def.transmission = p.transmission;
+  if (p.glow > 0) {
+    def.emissive = cm.emissive ?? cm.color;
+    def.emissiveIntensity = p.glow;
   }
   if (cm.texture) {
     def.texture = cm.texture;
     def.tile = cm.tile ?? generatorInfo(cm.texture)?.tile ?? [48, 48];
+    if (cm.offset && (cm.offset[0] || cm.offset[1])) def.offset = [cm.offset[0], cm.offset[1]];
+    if (cm.angle) def.angle = cm.angle;
     if (cm.bump) def.bump = cm.bump;
     if (cm.texture.startsWith('asset:')) {
       def.tint = cm.tint ?? '#ffffff';
-      def.color = multiply(cm.imageColor ?? cm.color, def.tint);
+      def.color = multiply(cm.color, def.tint);
     } else {
       const g = generatorInfo(cm.texture);
-      const params: Record<string, unknown> = { ...(g?.defaults ?? {}), ...(cm.textureParams ?? {}) };
+      // Stored params are complete (a new pattern starts from its defaults); only a bare id gets the defaults.
+      const params: Record<string, unknown> = { ...(cm.textureParams ?? g?.defaults ?? {}) };
       if (g) {
         params[g.primary] = cm.color;
         if (g.accent && cm.accent) params[g.accent] = cm.accent;
       }
       def.textureParams = params;
-      def.tint = '#ffffff';
+      // Our generators draw the colours themselves; other textures are multiplied by the colour.
+      def.tint = cm.tint ?? (g ? '#ffffff' : cm.color);
+      if (g && cm.tint) def.color = multiply(cm.color, cm.tint);
     }
   }
   return def;
 }
 
-const registered = new Map<string, string>();
+// ---------------------------------------------------------------------------
+// Registration while the plan is open
 
-/** Register (or re-register) the plan's custom materials that changed. */
+/** Signature of what we registered for each plan material id. */
+const registered = new Map<string, string>();
+/** The definition each plan material replaced (null = none), restored when the plan lets go of it. */
+const replaced = new Map<string, MaterialDef | null>();
+
+const sigOf = (def: MaterialDef | undefined): string => JSON.stringify(def ?? null);
+
+/**
+ * Register the plan's materials that changed, and drop the ones it no
+ * longer defines (another plan was loaded, a material was deleted, undo):
+ * an edited library or User Catalog material gets its own definition back,
+ * a plan-only material leaves the registry.
+ */
 export function syncCustomMaterials(plan: PlanData): void {
-  for (const cm of plan.customMaterials ?? []) {
-    const def = customDef(cm);
-    const sig = JSON.stringify(def);
-    if (registered.get(cm.id) === sig) continue;
+  const list = plan.customMaterials ?? [];
+  const want = new Set(list.map((m) => m.id));
+  for (const id of [...registered.keys()]) {
+    if (want.has(id)) continue;
+    const orig = replaced.get(id) ?? null;
+    registered.delete(id);
+    replaced.delete(id);
+    if (orig) registerMaterial(orig);
+    else materialDefs.remove(id);
+  }
+  for (const cm of list) {
+    const now = materialDefs.get(cm.id);
+    if (!registered.has(cm.id)) replaced.set(cm.id, now ?? null);
+    else if (sigOf(now) !== registered.get(cm.id)) {
+      // Someone registered this id after us (the library loading at start-up): that is the original now.
+      replaced.set(cm.id, now ?? null);
+    }
+    const def = customDef(cm, replaced.get(cm.id) ?? undefined);
+    const sig = sigOf(def);
+    if (registered.get(cm.id) === sig && sigOf(now) === sig) continue;
     registered.set(cm.id, sig);
     registerMaterial(def);
   }
 }
 
+/** The definition a plan material replaced (its library or User Catalog original), if any. */
+export function originalDef(id: string): MaterialDef | undefined {
+  return registered.has(id) ? (replaced.get(id) ?? undefined) : materialDefs.get(id);
+}
+
+/** Is this id a material defined by the open plan only (not in the library or User Catalog)? */
+export function isPlanOnly(id: string): boolean {
+  return registered.has(id) && !replaced.get(id);
+}
+
+// Only validate here: migrations also run on plans that are read but not
+// opened (Import Defaults, factory settings), which must not touch the
+// registry. The feature syncs on every change of the open plan.
 registerMigration((d) => {
-  if (d.customMaterials === undefined) return;
-  d.customMaterials = sanitizeCustom(d.customMaterials);
-  syncCustomMaterials(d);
+  if (d.customMaterials !== undefined) d.customMaterials = sanitizeCustom(d.customMaterials);
 });
 
 /** How many painted surfaces use a material. */
@@ -153,17 +297,28 @@ export function usageCount(plan: PlanData, id: string): number {
 }
 
 // ---------------------------------------------------------------------------
-// Editing
+// Drafts
 
-/** A new custom material copied from a library (or custom) material. */
-export function draftFrom(def: MaterialDef): CustomMaterial {
+/** An editable plan material copied from a definition (the copy gets a new id unless `keepId`). */
+export function draftFrom(def: MaterialDef, keepId = false): CustomMaterial {
+  const existing = planCopyOf(def.id);
+  if (existing) {
+    const c: CustomMaterial = JSON.parse(JSON.stringify(existing));
+    if (!keepId) {
+      c.id = `custom:${newId('m')}`;
+      c.name = `${def.name} (copy)`;
+      c.basedOn = def.id;
+      delete c.category;
+    }
+    return c;
+  }
   const g = def.texture && !def.texture.startsWith('asset:') ? generatorInfo(def.texture) : undefined;
   const params = { ...(def.textureParams ?? {}) };
   const main = g ? params[g.primary] : undefined;
   const acc = g?.accent ? params[g.accent] : undefined;
   const cm: CustomMaterial = {
-    id: `custom:${newId('m')}`,
-    name: `${def.name} (copy)`,
+    id: keepId ? def.id : `custom:${newId('m')}`,
+    name: keepId ? def.name : `${def.name} (copy)`,
     color: colorOr(main, def.color),
     roughness: def.roughness ?? 0.85,
     metalness: def.metalness ?? 0,
@@ -174,147 +329,68 @@ export function draftFrom(def: MaterialDef): CustomMaterial {
   if (def.texture) {
     cm.texture = def.texture;
     cm.textureParams = params;
-    cm.tile = def.tile ? [...def.tile] : undefined;
-    cm.bump = def.bump;
+    if (def.tile) cm.tile = [...def.tile];
+    if (def.offset) cm.offset = [...def.offset];
+    if (def.angle) cm.angle = def.angle;
+    if (def.bump) cm.bump = def.bump;
     if (def.texture.startsWith('asset:')) {
       cm.tint = def.tint ?? '#ffffff';
       cm.imageColor = def.color;
+    } else if (g) {
+      if (def.tint && !/^#f{6}$/i.test(def.tint)) cm.tint = def.tint;
+    } else {
+      // Another feature's generator: its texture is multiplied by the colour.
+      cm.color = def.tint ?? def.color;
     }
   }
-  if (def.emissive) cm.glow = def.emissiveIntensity ?? 1;
+  if (def.emissive) {
+    cm.glow = def.emissiveIntensity ?? 1;
+    cm.emissive = def.emissive;
+  }
+  if (def.transmission) cm.transmission = def.transmission;
+  if (def.doubleSided && (def.opacity ?? 1) >= 1) cm.doubleSided = true;
   return cm;
+}
+
+/** The open plan's own definition of an id, if it has one. */
+let currentPlan: () => PlanData | null = () => null;
+export function setPlanSource(fn: () => PlanData | null): void {
+  currentPlan = fn;
+}
+function planCopyOf(id: string): CustomMaterial | undefined {
+  return currentPlan()?.customMaterials?.find((m) => m.id === id);
 }
 
 export function blankDraft(): CustomMaterial {
   return { id: `custom:${newId('m')}`, name: 'New Material', color: '#c8c4bc', roughness: 0.8, metalness: 0, opacity: 1 };
 }
 
-/**
- * The Define Material dialog: edit a draft (new, copied or existing) and
- * save it into the plan as one undo step. Resolves the material id, or null
- * if cancelled. `existing` true shows a Delete button.
- */
-export async function editMaterialDialog(app: App, draft: CustomMaterial, existing: boolean): Promise<string | null> {
-  const d: CustomMaterial = JSON.parse(JSON.stringify(draft));
-  // A copied or existing material keeps its colours when the pattern changes.
-  let colorTouched = existing || !!draft.basedOn;
-  let accentTouched = colorTouched;
-  const preview = document.createElement('canvas');
-  preview.className = 'mat-edit-preview';
-  const fieldsBox = document.createElement('div');
-  fieldsBox.className = 'mat-edit-fields';
-  const caption = document.createElement('div');
-  caption.className = 'mat-edit-caption muted';
-
-  const refreshPreview = (): void => {
-    const c = renderSwatch(customDef(d), 128);
-    preview.width = c.width;
-    preview.height = c.height;
-    preview.getContext('2d')!.drawImage(c, 0, 0);
-    const def = customDef(d);
-    caption.textContent = def.tile ? `One tile: ${formatLength(def.tile[0])} × ${formatLength(def.tile[1])}` : 'Solid colour';
-  };
-
-  const isAsset = (): boolean => !!d.texture?.startsWith('asset:');
-
-  const fields = (): Field[] => {
-    const g = d.texture && !isAsset() ? generatorInfo(d.texture) : undefined;
-    const out: Field[] = [
-      { kind: 'text', label: 'Name', value: d.name, set: (v) => (d.name = v.trim() || d.name) },
-      { kind: 'text', label: 'Group', value: d.category ?? '', set: (v) => (d.category = v.trim() || undefined) },
-    ];
-    const patterns = [{ value: '', label: 'Solid colour' }, ...generatorList().map((x) => ({ value: x.id, label: x.label }))];
-    if (isAsset()) patterns.unshift({ value: d.texture!, label: 'Imported image' });
-    out.push({
-      kind: 'select',
-      label: 'Pattern',
-      value: d.texture ?? '',
-      options: patterns,
-      set: (v) => {
-        if (!v) {
-          delete d.texture;
-          delete d.textureParams;
-          delete d.tile;
-          delete d.bump;
-        } else if (v !== d.texture) {
-          const info = generatorInfo(v);
-          d.texture = v;
-          if (info) {
-            d.textureParams = { ...info.defaults };
-            d.tile = [...info.tile];
-            d.bump = info.bump;
-            // Start from the pattern's own colours unless the user already chose some.
-            if (!colorTouched && typeof info.defaults[info.primary] === 'string') d.color = String(info.defaults[info.primary]);
-            if (!accentTouched && info.accent && typeof info.defaults[info.accent] === 'string') d.accent = String(info.defaults[info.accent]);
-          }
-        }
-        renderBody();
-      },
-    });
-    if (isAsset()) out.push({ kind: 'color', label: 'Blend colour', value: d.tint ?? '#ffffff', set: (v) => ((d.tint = v), refreshPreview()) });
-    else out.push({ kind: 'color', label: 'Colour', value: d.color, set: (v) => ((d.color = v), (colorTouched = true), refreshPreview()) });
-    if (g?.accent) out.push({ kind: 'color', label: g.accentLabel ?? 'Accent', value: d.accent ?? d.color, set: (v) => ((d.accent = v), (accentTouched = true), refreshPreview()) });
-    if (d.texture) {
-      const tile = d.tile ?? [48, 48];
-      out.push(
-        { kind: 'length', label: 'Tile width', value: tile[0], min: 0.25, set: (v) => ((d.tile = [v, (d.tile ?? tile)[1]]), refreshPreview()) },
-        { kind: 'length', label: 'Tile height', value: tile[1], min: 0.25, set: (v) => ((d.tile = [(d.tile ?? tile)[0], v]), refreshPreview()) },
-        { kind: 'number', label: 'Bump', value: d.bump ?? 0, min: 0, max: 3, step: 0.05, set: (v) => ((d.bump = v), refreshPreview()) },
-      );
-    }
-    out.push(
-      { kind: 'number', label: 'Roughness', value: d.roughness, min: 0, max: 1, step: 0.05, set: (v) => ((d.roughness = v), refreshPreview()) },
-      { kind: 'number', label: 'Metalness', value: d.metalness, min: 0, max: 1, step: 0.05, set: (v) => ((d.metalness = v), refreshPreview()) },
-      { kind: 'number', label: 'Opacity', value: d.opacity, min: 0.02, max: 1, step: 0.05, set: (v) => ((d.opacity = v), refreshPreview()) },
-      { kind: 'number', label: 'Glow', value: d.glow ?? 0, min: 0, max: 5, step: 0.1, set: (v) => ((d.glow = v || undefined), refreshPreview()) },
-    );
-    return out;
-  };
-
-  const renderBody = (): void => {
-    fieldsBox.replaceChildren();
-    app.ui.renderFields(fieldsBox, fields());
-    refreshPreview();
-  };
-
-  const buttons = [
-    ...(existing ? [{ id: 'delete', label: 'Delete', danger: true }] : []),
-    { id: 'cancel', label: 'Cancel' },
-    { id: 'ok', label: existing ? 'Save' : 'Create', primary: true },
-  ];
-  const result = await app.ui.dialog({
-    title: existing ? 'Define Material' : 'New Material',
-    width: '600px',
-    body: (el) => {
-      const wrap = document.createElement('div');
-      wrap.className = 'mat-edit';
-      const left = document.createElement('div');
-      left.className = 'mat-edit-left';
-      left.append(preview, caption);
-      wrap.append(left, fieldsBox);
-      el.append(wrap);
-      renderBody();
-    },
-    buttons,
-  });
-  if (result === 'delete') return (await deleteCustomMaterial(app, d.id)) ? null : d.id;
-  if (result !== 'ok') return null;
-  saveCustomMaterial(app, d);
-  return d.id;
+/** A name not used by another material in the plan or library: "Name", "Name 2"... */
+export function uniqueName(base: string, except?: string): string {
+  const taken = new Set(materialDefs.all().filter((d) => d.id !== except).map((d) => d.name.toLowerCase()));
+  if (!taken.has(base.toLowerCase())) return base;
+  const stem = base.replace(/\s+\d+$/, '');
+  for (let i = 2; ; i++) if (!taken.has(`${stem} ${i}`.toLowerCase())) return `${stem} ${i}`;
 }
 
-/** Add or replace a custom material in the plan (one undo step). */
+// ---------------------------------------------------------------------------
+// Saving
+
+/** Add or replace a plan material (one undo step, or part of an open transaction). */
 export function saveCustomMaterial(app: App, cm: CustomMaterial): void {
-  app.store.commit((plan) => {
-    const list = (plan.customMaterials ??= []);
-    const i = list.findIndex((x) => x.id === cm.id);
-    const copy = JSON.parse(JSON.stringify(cm)) as CustomMaterial;
-    if (i >= 0) list[i] = copy;
-    else list.push(copy);
-  });
+  app.store.commit((plan) => putCustom(plan, cm));
 }
 
-/** Delete a custom material; surfaces painted with it go back to their defaults. */
+/** Add or replace a plan material inside a commit. */
+export function putCustom(plan: PlanData, cm: CustomMaterial): void {
+  const list = (plan.customMaterials ??= []);
+  const i = list.findIndex((x) => x.id === cm.id);
+  const copy = JSON.parse(JSON.stringify(cm)) as CustomMaterial;
+  if (i >= 0) list[i] = copy;
+  else list.push(copy);
+}
+
+/** Delete a plan material; surfaces painted with it go back to their defaults. */
 export async function deleteCustomMaterial(app: App, id: string): Promise<boolean> {
   const cm = app.store.data.customMaterials?.find((x) => x.id === id);
   if (!cm) return false;
@@ -329,30 +405,31 @@ export async function deleteCustomMaterial(app: App, id: string): Promise<boolea
 }
 
 // ---------------------------------------------------------------------------
-// Importing textures
+// Imported images
 
-const IMAGE_FILTERS = [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'] }];
 const MAX_SIDE = 1024;
 
-/** File > pick an image > size it > a new material using it. Resolves the material id or null. */
-export async function importTexture(app: App): Promise<string | null> {
-  const f = await app.files.open(IMAGE_FILTERS, true);
-  if (!f?.data) return null;
-  return importTextureData(app, f.name, f.data);
-}
+export const IMAGE_FILTERS = [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'] }];
 
 function mimeOf(name: string): string {
   const ext = name.split('.').pop()?.toLowerCase() ?? '';
   return ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : ext === 'gif' ? 'image/gif' : ext === 'bmp' ? 'image/bmp' : 'image/jpeg';
 }
 
-function prettyName(file: string): string {
+export function prettyName(file: string): string {
   const base = file.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
   return base ? base.charAt(0).toUpperCase() + base.slice(1) : 'Imported Texture';
 }
 
+export interface PreparedImage {
+  dataUrl: string;
+  width: number;
+  height: number;
+  average: string;
+}
+
 /** Decode, downscale (longest side ≤ 1024 px) and JPEG-encode an image file; also its average colour. */
-export async function prepareImage(data: ArrayBuffer, name: string): Promise<{ dataUrl: string; width: number; height: number; average: string }> {
+export async function prepareImage(data: ArrayBuffer, name: string): Promise<PreparedImage> {
   const blob = new Blob([data], { type: mimeOf(name) });
   const bmp = await createImageBitmap(blob);
   const k = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
@@ -367,12 +444,16 @@ export async function prepareImage(data: ArrayBuffer, name: string): Promise<{ d
   g.imageSmoothingQuality = 'high';
   g.drawImage(bmp, 0, 0, w, h);
   bmp.close();
-  const dataUrl = c.toDataURL('image/jpeg', 0.88);
+  return { dataUrl: c.toDataURL('image/jpeg', 0.88), width: w, height: h, average: averageColor(c) };
+}
+
+/** The average colour of an image (Chief's "Set Material Color Using Texture"). */
+export function averageColor(src: CanvasImageSource): string {
   const s = document.createElement('canvas');
   s.width = 8;
   s.height = 8;
   const sg = s.getContext('2d')!;
-  sg.drawImage(c, 0, 0, 8, 8);
+  sg.drawImage(src, 0, 0, 8, 8);
   const px = sg.getImageData(0, 0, 8, 8).data;
   let r = 0;
   let gg = 0;
@@ -383,105 +464,19 @@ export async function prepareImage(data: ArrayBuffer, name: string): Promise<{ d
     b += px[i + 2];
   }
   const n = px.length / 4;
-  return { dataUrl, width: w, height: h, average: toHex([r / n / 255, gg / n / 255, b / n / 255]) };
+  return toHex([r / n / 255, gg / n / 255, b / n / 255]);
 }
 
-/** Import image bytes as a texture asset plus a material, after asking for its real-world size. */
-export async function importTextureData(app: App, fileName: string, data: ArrayBuffer, ask = true): Promise<string | null> {
-  let img: Awaited<ReturnType<typeof prepareImage>>;
-  try {
-    img = await prepareImage(data, fileName);
-  } catch {
-    app.ui.toast("That file couldn't be read as an image.", 'error');
-    return null;
-  }
-  const aspect = img.height / img.width;
-  const s = { name: prettyName(fileName), width: 48, height: Math.round(48 * aspect * 100) / 100, lock: true, tint: '#ffffff', roughness: 0.8, bump: 0.3 };
-  if (ask) {
-    const box = document.createElement('div');
-    box.className = 'mat-edit-fields';
-    const render = (): void => {
-      box.replaceChildren();
-      app.ui.renderFields(box, [
-        { kind: 'text', label: 'Name', value: s.name, set: (v) => (s.name = v.trim() || s.name) },
-        {
-          kind: 'length',
-          label: 'Real width',
-          value: s.width,
-          min: 0.25,
-          set: (v) => {
-            s.width = v;
-            if (s.lock) s.height = Math.round(v * aspect * 100) / 100;
-            render();
-          },
-        },
-        {
-          kind: 'length',
-          label: 'Real height',
-          value: s.height,
-          min: 0.25,
-          set: (v) => {
-            s.height = v;
-            if (s.lock) s.width = Math.round((v / aspect) * 100) / 100;
-            render();
-          },
-        },
-        { kind: 'checkbox', label: 'Keep the image proportions', value: s.lock, set: (v) => (s.lock = v) },
-        { kind: 'color', label: 'Blend colour', value: s.tint, set: (v) => (s.tint = v) },
-        { kind: 'number', label: 'Roughness', value: s.roughness, min: 0, max: 1, step: 0.05, set: (v) => (s.roughness = v) },
-        { kind: 'number', label: 'Bump', value: s.bump, min: 0, max: 3, step: 0.05, set: (v) => (s.bump = v) },
-      ]);
-    };
-    const r = await app.ui.dialog({
-      title: 'Import Texture',
-      width: '560px',
-      body: (el) => {
-        const wrap = document.createElement('div');
-        wrap.className = 'mat-edit';
-        const left = document.createElement('div');
-        left.className = 'mat-edit-left';
-        const im = document.createElement('img');
-        im.src = img.dataUrl;
-        im.className = 'mat-edit-preview';
-        const cap = document.createElement('div');
-        cap.className = 'mat-edit-caption muted';
-        cap.textContent = `${img.width} × ${img.height} px. Enter the real-world size one copy of the image covers.`;
-        left.append(im, cap);
-        wrap.append(left, box);
-        el.append(wrap);
-        render();
-      },
-      buttons: [
-        { id: 'cancel', label: 'Cancel' },
-        { id: 'ok', label: 'Import', primary: true },
-      ],
-    });
-    if (r !== 'ok') return null;
-  }
+/** Store an image in the plan (outside undo, like Chief's texture files) and return its asset texture id. */
+export function addTextureAsset(app: App, name: string, img: PreparedImage, tile: [number, number]): string {
   const texId = newId('tx');
-  // Images are kept out of undo history (core: plan.textures); the material is undoable.
-  app.store.mutateWithoutHistory((d) => d.textures.push({ id: texId, name: s.name, dataUrl: img.dataUrl, width: s.width, height: s.height }));
-  const cm: CustomMaterial = {
-    id: `asset:${texId}`,
-    name: s.name,
-    category: 'Imported',
-    color: img.average,
-    imageColor: img.average,
-    tint: s.tint,
-    roughness: s.roughness,
-    metalness: 0,
-    opacity: 1,
-    texture: `asset:${texId}`,
-    tile: [s.width, s.height],
-    bump: s.bump || undefined,
-  };
-  saveCustomMaterial(app, cm);
-  return cm.id;
+  app.store.mutateWithoutHistory((d) => d.textures.push({ id: texId, name, dataUrl: img.dataUrl, width: tile[0], height: tile[1] }));
+  return `asset:${texId}`;
 }
 
-/** Imported images no custom material uses any more. */
+/** Imported images no plan material uses any more. */
 export function unusedTextures(plan: PlanData): string[] {
   const used = new Set((plan.customMaterials ?? []).map((m) => m.texture).filter((t): t is string => !!t?.startsWith('asset:')));
-  for (const def of materialDefs.all()) if (def.texture?.startsWith('asset:') && !def.id.startsWith('asset:') && !def.id.startsWith('custom:')) used.add(def.texture);
+  for (const def of materialDefs.all()) if (def.texture?.startsWith('asset:') && !registered.has(def.id) && !def.id.startsWith('asset:') && !def.id.startsWith('custom:')) used.add(def.texture);
   return plan.textures.filter((t) => !used.has(`asset:${t.id}`)).map((t) => t.id);
 }

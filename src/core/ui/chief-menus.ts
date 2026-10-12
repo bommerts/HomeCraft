@@ -767,7 +767,7 @@ const THREE_D: MenuSpec[] = [
   M('Material Pai&nter', [
     I('&Material Painter', T('paint')),
     I('Material &Eyedropper', T('paint-eyedropper')),
-    X('Blend Colors With Materials'),
+    I('&Blend Colors With Materials', 'materials.blend'),
     S,
     I('&Component Mode', 'materials.scope.component'),
     I('&Object Mode', 'materials.scope.object'),
@@ -780,7 +780,7 @@ const THREE_D: MenuSpec[] = [
   M('Mat&erials', [
     I('&Plan Materials…', 'materials.planMaterials'),
     I('&Define New Material…', 'materials.new'),
-    I('&Adjust Material Definition…', 'materials.edit'),
+    I('&Adjust Material Definition…', [T('paint-adjust'), 'materials.edit']),
     I('&Replace Material in Plan…', 'materials.replace'),
     I('Remove &Unused Textures…', 'materials.purgeTextures'),
     X('Convert Textures'),

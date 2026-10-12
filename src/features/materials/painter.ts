@@ -20,9 +20,23 @@ import {
   type MeshMeta,
   type PropSection,
 } from '../../core/registry';
+import { markNoChange } from '../../core/ui/fields';
 import { roomName } from '../rooms/index';
-import { applyPaint, currentMaterial, scopeSurfaces, SCOPES, splitKey, surfacesOf, wallFaceAt, type PaintTarget, type Scope, type SurfaceIndex } from './painter-core';
-import { painter, painterChanged, setActiveMaterial, setScope } from './state';
+import { isSolidColor, paintBlended } from './blend';
+import {
+  applyPaint,
+  currentMaterial,
+  scopeSurfaces,
+  SCOPES,
+  splitKey,
+  surfacesOf,
+  wallFaceAt,
+  wallSidesFacing,
+  type PaintTarget,
+  type Scope,
+  type SurfaceIndex,
+} from './painter-core';
+import { activeScope, painter, painterChanged, setActiveMaterial, setScope } from './state';
 
 const HL = '#e8590c';
 const HL_FILL = 'rgba(232, 89, 12, 0.13)';
@@ -37,7 +51,7 @@ export function materialName(id: string | null | undefined): string {
 }
 
 export function scopeLabel(s: Scope = painter.scope): string {
-  return SCOPES.find((x) => x.id === s)?.label ?? s;
+  return `${SCOPES.find((x) => x.id === s)?.label ?? s} Mode`;
 }
 
 const cap = (s: string): string => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
@@ -78,18 +92,27 @@ export function surfaceIndex(app: App, build = true): SurfaceIndex {
 }
 
 /** The surfaces a click on `target` paints with the current scope. */
-export function targetSurfaces(app: App, target: PaintTarget): string[] {
+export function targetSurfaces(app: App, target: PaintTarget, scope: Scope = activeScope(app)): string[] {
   if (target.surface === 'ground') return ['ground'];
-  return scopeSurfaces(app.store, surfaceIndex(app), target, painter.scope, painter.match);
+  return scopeSurfaces(app.store, surfaceIndex(app), target, scope, app.tool === 'paint-adjust' ? true : painter.match);
 }
 
-/** Paint a target with the active material (one undo step). */
+/** Paint a target with the active material (one undo step), blending a colour into textures when Blend Colors is on. */
 export function paintTarget(app: App, target: PaintTarget): number {
   const keys = targetSurfaces(app, target);
-  const n = applyPaint(app.store, keys, painter.material);
+  const blending = painter.blend && isSolidColor(painter.material);
+  const n = blending ? paintBlended(app.store, surfaceIndex(app), keys, painter.material!) : applyPaint(app.store, keys, painter.material);
   if (painter.material) setActiveMaterial(app, painter.material);
   if (keys.length > 1) app.ui.toast(n ? `Painted ${n} surface${n === 1 ? '' : 's'} with ${materialName(painter.material)}.` : 'Those surfaces already use this material.');
+  refreshHover3D();
   return n;
+}
+
+let hover3d: (() => void) | null = null;
+
+/** Update the 3D status-bar readout of the surface under the mouse (after painting it). */
+export function refreshHover3D(): void {
+  hover3d?.();
 }
 
 /** Load a surface's material into the painter. */
@@ -211,12 +234,28 @@ const DROPPER_CURSOR = svgCursor(
   'crosshair',
 );
 
+export const ADJUST_ICON =
+  '<svg viewBox="0 0 16 16"><rect x="1.5" y="1.5" width="9.5" height="9.5" rx="1" fill="currentColor" opacity=".55"/><path d="M1.5 5.2h9.5M1.5 8.4h9.5M5 1.5v3.7M8 5.2v3.2" stroke="currentColor" stroke-width=".9" fill="none"/><circle cx="11.6" cy="11.6" r="2.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M11.6 7.9v1.4M11.6 13.9v1.4M7.9 11.6h1.4M13.9 11.6h1.4" stroke="currentColor" stroke-width="1.4"/></svg>';
+
+export const ADJUST_CURSOR = svgCursor(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M2 2l6.5 15 2.2-6.3L17 8.5z" fill="#fff" stroke="#2a2925" stroke-width="1.2" stroke-linejoin="round"/><circle cx="17" cy="17" r="3.4" fill="#e8590c" stroke="#2a2925" stroke-width="1.2"/><path d="M17 11.6v2M17 20.4v2M11.6 17h2M20.4 17h2" stroke="#2a2925" stroke-width="1.6"/></svg>',
+  2,
+  2,
+  'default',
+);
+
 registerToolGroup({ id: 'materials', label: 'Materials', order: 70 });
 
 let hover: { target: PlanTarget; keys: string[]; eyedrop: boolean } | null = null;
 
+/** The painter's material for the status bar ("Default" when it removes painted materials). */
+export function paintingName(): string {
+  const name = painter.material === null ? 'Use Default Material' : materialName(painter.material);
+  return painter.blend && isSolidColor(painter.material) ? `${name} (blended)` : name;
+}
+
 function painterHint(): string {
-  return `Material Painter: ${materialName(painter.material)} · ${scopeLabel()} scope. Click a room, wall face or object here or in the 3D view; Alt+click picks up a material. Esc stops.`;
+  return `Material Painter: ${paintingName()} · ${scopeLabel()}. Click a room, wall face or object here or in the 3D view; Alt+click picks up a material. Esc stops.`;
 }
 
 export function painterSections(app: App): PropSection[] {
@@ -347,16 +386,17 @@ registerTool({
 // ---------------------------------------------------------------------------
 // 3D
 
-const isPainting = (app: App): boolean => app.tool === 'paint' || app.tool === 'paint-eyedropper';
+/** Tools that read surfaces in the 3D view (painter, eyedropper, Adjust Material Definition). */
+const isPainting = (app: App): boolean => app.tool === 'paint' || app.tool === 'paint-eyedropper' || app.tool === 'paint-adjust';
 
-interface HitInfo {
+export interface HitInfo {
   surface: string | null;
   shown: string | undefined;
   levelId: string;
   at: Vec2;
 }
 
-function hitInfo(app: App, hit: THREE.Intersection): HitInfo {
+export function hitInfo(app: App, hit: THREE.Intersection): HitInfo {
   const mesh = hit.object as THREE.Mesh;
   const meta = mesh.userData as MeshMeta;
   const mi = hit.face?.materialIndex ?? 0;
@@ -377,7 +417,7 @@ function hitInfo(app: App, hit: THREE.Intersection): HitInfo {
 registerPick3D({
   id: 'materials.painter',
   pick(app, hit, e) {
-    if (!isPainting(app)) return false;
+    if (app.tool !== 'paint' && app.tool !== 'paint-eyedropper') return false;
     const info = hitInfo(app, hit);
     if (e.altKey || app.tool === 'paint-eyedropper') {
       eyedrop(app, info.surface ? currentMaterial(surfaceIndex(app), app.store.data, info.surface) ?? info.shown : info.shown);
@@ -400,9 +440,12 @@ registerPick3D({
 export function initPainter3D(app: App): void {
   const el = app.view3d.renderer.domElement;
   const updateCursor = (): void => {
-    el.style.cursor = app.tool === 'paint' ? PAINT_CURSOR : app.tool === 'paint-eyedropper' ? DROPPER_CURSOR : '';
+    el.style.cursor = app.tool === 'paint' ? PAINT_CURSOR : app.tool === 'paint-eyedropper' ? DROPPER_CURSOR : app.tool === 'paint-adjust' ? ADJUST_CURSOR : '';
   };
-  app.editor.onToolChange(updateCursor);
+  app.editor.onToolChange(() => {
+    updateCursor();
+    lastMove = null;
+  });
   updateCursor();
 
   const ray = new THREE.Raycaster();
@@ -411,32 +454,66 @@ export function initPainter3D(app: App): void {
     for (let p: THREE.Object3D | null = o; p; p = p.parent) if (!p.visible) return false;
     return true;
   };
-  const cast = (e: PointerEvent): THREE.Intersection | null => {
+  const cast = (e: { clientX: number; clientY: number }): THREE.Intersection | null => {
     const r = el.getBoundingClientRect();
     ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
     ray.setFromCamera(ndc, app.view3d.camera);
     return ray.intersectObject(app.view3d.root, true).find((h) => (h.object as THREE.Mesh).isMesh && visible(h.object)) ?? null;
   };
 
+  // Status bar: the material being painted and the target's current material [M p.1103].
   let last = 0;
-  el.addEventListener('pointermove', (e) => {
-    if (!isPainting(app) || e.buttons !== 0 || app.view3d.mode !== 'orbit') return;
-    const now = performance.now();
-    if (now - last < 90) return;
-    last = now;
+  let lastMove: { clientX: number; clientY: number } | null = null;
+  const readout = (e: { clientX: number; clientY: number }, fresh: boolean): void => {
     const hit = cast(e);
+    const idle =
+      app.tool === 'paint'
+        ? painterHint()
+        : app.tool === 'paint-adjust'
+          ? `Adjust Material Definition (${scopeLabel(painter.adjustScope)}): click a surface to edit its material.`
+          : 'Material Eyedropper: click a surface to pick up its material.';
     if (!hit) {
-      app.ui.setHint(app.tool === 'paint' ? painterHint() : 'Material Eyedropper: click a surface to pick up its material.');
+      app.ui.setHint(idle);
       return;
     }
     const info = hitInfo(app, hit);
-    const cur = info.surface ? currentMaterial(surfaceIndex(app, false), app.store.data, info.surface) ?? info.shown : info.shown;
+    // After painting, the model is rebuilt first so the readout shows the new material.
+    const cur = info.surface ? currentMaterial(surfaceIndex(app, fresh), app.store.data, info.surface) ?? info.shown : info.shown;
     app.ui.setHint(
       app.tool === 'paint'
-        ? `Surface: ${materialName(cur)}${info.surface ? '' : ' (not paintable)'}   ·   Painting: ${materialName(painter.material)} (${scopeLabel()})   ·   Alt+click picks up`
-        : `Surface: ${materialName(cur)}   ·   click to pick it up`,
+        ? `Surface: ${materialName(cur)}${info.surface ? '' : ' (not paintable)'}   ·   Painting: ${paintingName()} (${scopeLabel()})   ·   Alt+click picks up`
+        : app.tool === 'paint-adjust'
+          ? `Surface: ${materialName(cur)}   ·   Adjust Material Definition (${scopeLabel(painter.adjustScope)}): click to edit this material`
+          : `Surface: ${materialName(cur)}   ·   click to pick it up`,
     );
+  };
+  el.addEventListener('pointermove', (e) => {
+    if (!isPainting(app) || e.buttons !== 0 || app.view3d.mode !== 'orbit') return;
+    lastMove = { clientX: e.clientX, clientY: e.clientY };
+    const now = performance.now();
+    if (now - last < 90) return;
+    last = now;
+    readout(e, false);
   });
+  el.addEventListener('pointerleave', () => (lastMove = null));
+  // Undo, redo and dialogs change surfaces under a still mouse too.
+  let pending = false;
+  app.store.onChange(() => {
+    if (pending || !lastMove || !isPainting(app)) return;
+    pending = true;
+    requestAnimationFrame(() => {
+      pending = false;
+      hover3d?.();
+    });
+  });
+  hover3d = () => {
+    if (!lastMove || !isPainting(app) || app.view3d.mode !== 'orbit') return;
+    try {
+      readout(lastMove, true);
+    } catch (err) {
+      console.error(err);
+    }
+  };
 
   let down: { x: number; y: number } | null = null;
   el.addEventListener('pointerdown', (e) => (down = e.button === 0 ? { x: e.clientX, y: e.clientY } : null));
@@ -460,7 +537,11 @@ export function initPainter3D(app: App): void {
 interface Slot {
   key: string;
   label: string;
+  /** Several surfaces edited together (a room's walls): "No Change" while they differ. */
+  keys?: string[];
 }
+
+const ROOM_SLOT_LABELS: Record<string, string> = { 'base-molding': 'Baseboard', 'chair-rail': 'Chair Rail', 'crown-molding': 'Crown Molding' };
 
 /** The paintable surfaces of an entity, with friendly labels. */
 export function entitySlots(app: App, ref: EntityRef): Slot[] {
@@ -468,10 +549,21 @@ export function entitySlots(app: App, ref: EntityRef): Slot[] {
   if (ref.type === 'room') {
     const room = store.room(ref.id);
     if (!room) return [];
-    return [
+    const idx = surfaceIndex(app, false);
+    const out: Slot[] = [
       { key: `${ref.id}:floor`, label: 'Floor' },
       { key: `${ref.id}:ceiling`, label: 'Ceiling' },
     ];
+    // Chief: a room's wall material can be changed in the Room Specification dialog [M p.393].
+    const sides = wallSidesFacing(store.wallsOn(room.levelId), room).filter((k) => !idx.size || idx.has(k) || k in store.data.materials);
+    if (sides.length) out.push({ key: sides[0], keys: sides, label: 'Walls' });
+    const own = surfacesOf(idx, ref.id)
+      .map((k) => splitKey(k).slot)
+      .filter((s) => s !== 'floor' && s !== 'ceiling');
+    const order = ['base-molding', 'chair-rail', 'crown-molding'];
+    own.sort((a, b) => (order.indexOf(a) < 0 ? 99 : order.indexOf(a)) - (order.indexOf(b) < 0 ? 99 : order.indexOf(b)) || a.localeCompare(b));
+    for (const s of own) out.push({ key: `${ref.id}:${s}`, label: ROOM_SLOT_LABELS[s] ?? cap(s.replace(/-/g, ' ')) });
+    return out;
   }
   if (ref.type === 'wall') {
     const w = store.wall(ref.id);
@@ -512,19 +604,24 @@ registerProps({
     const plan = app.store.data;
     const room = ref.type === 'room' ? app.store.room(ref.id) : undefined;
     const inside = room ? labelPoint(room.inner) : null;
-    const fields: Field[] = slots.map((s) => ({
-      kind: 'material',
-      label: s.label,
-      value: plan.materials[s.key] ?? null,
-      set: (v: string | null) => {
-        applyPaint(app.store, [s.key], v);
-        // Painting an untagged room tags it: keep the (renamed) room selected.
-        if (room && inside && ref.id.startsWith('auto:')) {
-          const now = app.store.roomAt(room.levelId, inside);
-          if (now) app.select({ type: 'room', id: now.id });
-        }
-      },
-    }));
+    const fields: Field[] = slots.map((s) => {
+      const keys = s.keys ?? [s.key];
+      const values = new Set(keys.map((k) => plan.materials[k] ?? null));
+      const f: Field = {
+        kind: 'material',
+        label: s.label,
+        value: values.size === 1 ? [...values][0] : null,
+        set: (v: string | null) => {
+          applyPaint(app.store, keys, v);
+          // Painting an untagged room tags it: keep the (renamed) room selected.
+          if (room && inside && ref.id.startsWith('auto:')) {
+            const now = app.store.roomAt(room.levelId, inside);
+            if (now) app.select({ type: 'room', id: now.id });
+          }
+        },
+      };
+      return values.size > 1 ? markNoChange(f) : f;
+    });
     return { title: 'Surface Materials', order: 90, fields };
   },
 });
