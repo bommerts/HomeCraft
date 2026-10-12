@@ -53,10 +53,13 @@ export type MemberRole =
   | 'subfascia'
   | 'collar-tie'
   | 'truss-chord'
-  | 'truss-web';
+  | 'truss-web'
+  | 'roof-beam'
+  | 'general-framing'
+  | 'lookout';
 
 /** Which assembly a member belongs to (material slot `framing:<group>`). */
-export type MemberGroup = 'wall' | 'floor' | 'ceiling' | 'roof';
+export type MemberGroup = 'wall' | 'floor' | 'ceiling' | 'roof' | 'general';
 
 export interface Member {
   role: MemberRole;
@@ -88,6 +91,24 @@ export interface Member {
   studFor?: number;
   /** Truss chords: top (drawn in plan) or bottom. */
   chord?: 'top' | 'bottom';
+  /**
+   * The structural assembly that generated the member: "wall:<wallId>",
+   * "floor:<levelId>" (the platform under that floor), "ceiling:<levelId>",
+   * "roof:<planeId>", or "line:<id>" for a drawn truss or blocking run.
+   * Absent on manually drawn members.
+   */
+  owner?: string;
+  /** Stored (built once, retained or manually drawn) member id: selectable on its own. */
+  storedId?: string;
+  /** On the bottom chord that counts a truss in the materials list: its description and span. */
+  truss?: { label: string; span: number };
+}
+
+/** The Build Framing assembly an owner key belongs to (null for drawn objects). */
+export function assemblyOf(owner: string | undefined): 'wall' | 'floor' | 'ceiling' | 'roof' | null {
+  if (!owner) return null;
+  const k = owner.slice(0, owner.indexOf(':'));
+  return k === 'wall' || k === 'floor' || k === 'ceiling' || k === 'roof' ? k : null;
 }
 
 export function memberLength(m: Member): number {
@@ -170,6 +191,10 @@ export interface DirectionNote {
   length: number;
   label: string;
   kind: 'floor' | 'ceiling' | 'roof';
+  /** Assembly owner (see Member.owner). */
+  owner?: string;
+  /** Area the note should stay inside when it moves clear of other labels (its bay or roof plane). */
+  region?: Vec2[];
 }
 
 /** A framed floor platform: its subfloor outline (for the plan, 3D outline and sheet count). */

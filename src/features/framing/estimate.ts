@@ -36,12 +36,14 @@ class Tally {
 /** Members bought by stock length (joists, rafters...): one line per size and length. */
 function byLength(t: Tally, ms: Member[], noun: string, codePrefix: string, minFeet = 8, maxFeet = 20): void {
   for (const m of ms) {
-    const { feet, count } = stockPieces(memberLength(m), minFeet, maxFeet);
+    // I-joists come in lengths up to 48'.
+    const { feet, count } = stockPieces(memberLength(m), minFeet, lumber(m.size).iJoist ? 48 : maxFeet);
     t.add({
       category: 'Framing',
       item: `${sizeLabel(m.size)} ${noun}, ${feet}'`,
       code: `${codePrefix}-${m.size}-${feet}`,
-      qty: count,
+      // A built-up roof beam is one member of several plies.
+      qty: count * (m.role === 'roof-beam' ? m.plies ?? 1 : 1),
       unit: 'ea',
       unitCost: piecePrice(m.size, feet * 12),
     });
@@ -131,6 +133,9 @@ export function framingEstimate(model: FramingModel): EstimateLine[] {
 
   // Roofs.
   byLength(t, of('rafter'), 'rafter', 'rafter');
+  byLength(t, of('roof-beam'), 'roof beam ply', 'rbeam');
+  byBoards(t, of('lookout'), 'lookout', 'lookout', 8);
+  byLength(t, of('general-framing'), 'framing', 'gen');
   byLength(t, of('ridge'), 'ridge board', 'ridge');
   byLength(t, of('hip'), 'hip rafter', 'hip');
   byLength(t, of('valley'), 'valley rafter', 'valley');

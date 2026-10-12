@@ -74,16 +74,46 @@ export function sizeForDepth(depth: number): string {
   return best;
 }
 
+/** How far an automatic I-joist may reach into the subfloor zone (a nominal 12" floor takes Chief's 11 7/8" I-joists). */
+export const IJOIST_TOLERANCE = 0.75;
+
 /**
- * Joists for a floor structure of `floorThickness` under a 3/4" subfloor:
- * an 11 7/8" (or deeper) I-joist when it fits, else the deepest dimensional
- * lumber that fits (a 12" floor gets 2x12s).
+ * Joists for a floor structure of `floorThickness` under a 3/4" subfloor,
+ * like Chief Architect's default floor (3/4" OSB over 11 7/8" I-joists): the
+ * deepest I-joist of 11 7/8" or more that fits (within 3/4", so the default
+ * 12" floor gets 11 7/8" I-joists), else the deepest dimensional lumber that
+ * fits (a 10" floor gets 2x10s).
  */
 export function autoJoistSize(floorThickness: number, subfloor = 0.75): string {
   const room = floorThickness - subfloor;
   let best: string | null = null;
-  for (const id of IJOIST_ORDER) if (LUMBER[id].depth >= 11.875 && LUMBER[id].depth <= room + 1e-6) best = id;
+  for (const id of IJOIST_ORDER) if (LUMBER[id].depth >= 11.875 && LUMBER[id].depth <= room + IJOIST_TOLERANCE + 1e-6) best = id;
   return best ?? deepestFitting(room);
+}
+
+/**
+ * Typical maximum clear spans (inches) at 16" on centre, for the "long span"
+ * hint in the Room Specification: floor joists at 40 psf live load (L/360,
+ * #2 SPF), ceiling joists with no attic storage. A rule of thumb only.
+ */
+const SPAN_16: Record<string, { floor: number; ceiling: number }> = {
+  '2x4': { floor: 0, ceiling: 138 },
+  '2x6': { floor: 129, ceiling: 217 },
+  '2x8': { floor: 170, ceiling: 286 },
+  '2x10': { floor: 216, ceiling: 360 },
+  '2x12': { floor: 263, ceiling: 420 },
+  'I-9.5': { floor: 192, ceiling: 300 },
+  'I-11.875': { floor: 234, ceiling: 360 },
+  'I-14': { floor: 264, ceiling: 400 },
+  'I-16': { floor: 288, ceiling: 440 },
+};
+
+/** Typical maximum span for a joist size and spacing (0 when unknown). */
+export function typicalSpan(size: string, spacing: number, kind: 'floor' | 'ceiling'): number {
+  const row = SPAN_16[size];
+  if (!row) return 0;
+  // Spans scale roughly with the inverse cube root of the load per joist.
+  return row[kind] * Math.cbrt(16 / Math.max(8, spacing));
 }
 
 // ---------------------------------------------------------------------------

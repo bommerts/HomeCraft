@@ -58,6 +58,42 @@ export function isFramedWall(d: PlanData, w: Wall): boolean {
   return w.thickness >= 2.5;
 }
 
+/**
+ * The straight run a wall belongs to: walls that continue it in line through
+ * the joints where other walls meet it (Chief's walls don't break there, ours
+ * do), so a Bearing Wall setting applies to the whole wall a user sees.
+ */
+export function collinearRun(d: PlanData, w: Wall): Wall[] {
+  const u = norm(sub(w.b, w.a));
+  const run = [w];
+  const seen = new Set([w.id]);
+  for (let i = 0; i < run.length; i++) {
+    const cur = run[i];
+    for (const o of d.walls) {
+      if (seen.has(o.id) || o.levelId !== w.levelId || (o.kind ?? 'wall') !== (w.kind ?? 'wall')) continue;
+      const v = norm(sub(o.b, o.a));
+      if (Math.abs(u.x * v.y - u.y * v.x) > 0.01) continue;
+      if (!(samePoint(o.a, cur.a) || samePoint(o.a, cur.b) || samePoint(o.b, cur.a) || samePoint(o.b, cur.b))) continue;
+      seen.add(o.id);
+      run.push(o);
+    }
+  }
+  return run;
+}
+
+/** A foundation, retaining or masonry wall: not stud-framed, but it carries joists (always a support). */
+export function isStructuralUnframed(d: PlanData, w: Wall): boolean {
+  if (isFramedWall(d, w)) return false;
+  const kind = wallKindOf(w);
+  const id = w.kind ?? 'wall';
+  if (/foundation|retaining/i.test(id) || /foundation|retaining/i.test(kind.label)) return true;
+  const type = wallTypeOf(d, w);
+  if (type?.use === 'foundation') return true;
+  if (kind.boundsRooms === false || kind.hostsOpenings === false) return false;
+  if (/railing|fence|glass|curb/i.test(id)) return false;
+  return w.thickness >= 4;
+}
+
 /** The stud layer (size, spacing and position across the wall) for a framed wall. */
 export function wallStrip(d: PlanData, w: Wall, exterior: boolean, s: FramingSettings): WallStrip {
   const length = wallLength(w);
@@ -231,6 +267,7 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
   if (sB - sA < 3) return [];
   const members: Member[] = [];
   const ref = { type: 'wall', id: w.id };
+  const owner = `wall:${w.id}`;
   const levelId = w.levelId;
   const D = st.depth;
   const nb = s.bottomPlates;
@@ -269,6 +306,7 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
       levelId,
       planLevelId: levelId,
       ref: r,
+      owner,
       studFor: w.height,
     });
   };
@@ -287,6 +325,7 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
       levelId,
       planLevelId: levelId,
       ref: r,
+      owner,
       label,
     });
   };
@@ -344,11 +383,12 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
         place('end-stud', e + dirIn * 0.75, plateTop, studTop);
         break;
       case 'through':
+        // Standard corners: three studs (two here, the butting wall's end stud); Reduced Stud: two.
         place('corner-stud', e + dirIn * 0.75, plateTop, studTop);
-        place('corner-stud', e + dirIn * 2.25, plateTop, studTop);
+        if (s.wallCorners !== 'reduced') place('corner-stud', e + dirIn * 2.25, plateTop, studTop);
         break;
       case 'tee':
-        place('corner-stud', e + dirIn * ((info.stemHalf ?? 1.75) + 0.75), plateTop, studTop);
+        if (s.wallIntersections !== 'reduced') place('corner-stud', e + dirIn * ((info.stemHalf ?? 1.75) + 0.75), plateTop, studTop);
         break;
       case 'inline':
         break;
@@ -401,6 +441,21 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
     }
   }
 
+  // --- automatic blocking half-way up the wall (Chief: Wall panel, Include Automatic Blocking) ---
+  if (st.exterior ? s.wallBlockingExt : s.wallBlockingInt) {
+    const mid = elev + w.height / 2;
+    const xs = [...occupied].sort((p, q) => p - q);
+    for (let i = 0; i + 1 < xs.length; i++) {
+      const x0 = xs[i] + 0.75;
+      const x1 = xs[i + 1] - 0.75;
+      if (x1 - x0 < 1) continue;
+      const c = (x0 + x1) / 2;
+      if (ros.some((ro) => c > ro.hs0 - 1.5 && c < ro.hs1 + 1.5)) continue;
+      // Staggered so each block can be end-nailed.
+      horizontal('blocking', x0, x1, mid + 0.75 + (i % 2 ? 0.75 : -0.75), 1.5, D, 0, st.size);
+    }
+  }
+
   // --- plates --------------------------------------------------------------
   const doors = ros.filter((ro) => ro.sill === null).map((ro) => [Math.max(sA, ro.ro0), Math.min(sB, ro.ro1)] as [number, number]);
   let pieces: [number, number][] = [[sA, sB]];
@@ -442,6 +497,7 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
         levelId,
         planLevelId: levelId,
         ref,
+        owner,
       });
     }
   }

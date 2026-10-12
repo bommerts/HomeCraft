@@ -204,6 +204,11 @@ export const SPEC_PANELS: Record<string, SpecPanelTable> = {
     ],
     titles: { 'Roof Plane': 'General', Structure: 'Structure', Gutter: 'Gutter', Trim: 'Frieze' },
   },
+  // [M p.927] framing members (features/framing): one Framing Specification dialog for every role
+  'framing-member': {
+    dialog: 'Framing',
+    panels: ['General', 'Layer', 'Fill Style', 'Materials', 'Label', 'Components', 'Object Information', 'Schedule'],
+  },
   // [M p.802]
   stair: {
     panels: ['General', 'Style', 'Stringers', 'Plan Display', 'Railing', 'Newels/Balusters', 'Rails', 'Line Style', 'Fill Style', 'Materials', 'Arrow', 'Components'],

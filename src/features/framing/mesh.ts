@@ -77,24 +77,37 @@ function iJoistParts(m: Member): Member[] {
   ];
 }
 
+/** The member an I-joist web part was cut from. */
+const webOf = new WeakMap<Member, Member>();
+
+/** The member each triangle of a merged framing geometry belongs to (for picking one member in 3D). */
+export const triangleMembers = new WeakMap<THREE.BufferGeometry, Member[]>();
+
 /** Geometry for a list of members; I-joist webs go to `webs` when given. */
 export function membersGeometry(members: Member[], webs?: Member[]): THREE.BufferGeometry | null {
   const pos: number[] = [];
   const nor: number[] = [];
+  const tris: Member[] = [];
+  const box = (part: Member, of: Member): void => {
+    pushBox(memberCorners(part), pos, nor);
+    for (let i = 0; i < 12; i++) tris.push(webOf.get(of) ?? of);
+  };
   for (const m of members) {
     if (LUMBER[m.size]?.iJoist && m.role !== 'blocking' && m.role !== 'rim-joist' && webs) {
       const [top, bottom, web] = iJoistParts(m);
-      pushBox(memberCorners(top), pos, nor);
-      pushBox(memberCorners(bottom), pos, nor);
+      box(top, m);
+      box(bottom, m);
+      webOf.set(web, m);
       webs.push(web);
       continue;
     }
-    pushBox(memberCorners(m), pos, nor);
+    box(m, m);
   }
   if (!pos.length) return null;
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  triangleMembers.set(geo, tris);
   return geo;
 }
 
