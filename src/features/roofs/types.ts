@@ -97,7 +97,13 @@ export interface GableLine {
   openingId?: string;
 }
 
-export type DormerType = 'gable' | 'shed' | 'hip';
+/** Chief's dormer roof types (curved Barrel, Curved Eave and Eyebrow are not available). */
+export type DormerType = 'gable' | 'shed' | 'hip' | 'gambrel' | 'mansard';
+
+export const DORMER_TYPES: DormerType[] = ['hip', 'gable', 'shed', 'gambrel', 'mansard'];
+
+/** True for the types with a Second Pitch (Gambrel, Mansard). */
+export const twoPitchDormer = (t: DormerType): boolean => t === 'gambrel' || t === 'mansard';
 
 /** A dormer standing on a roof plane. */
 export interface Dormer {
@@ -111,8 +117,12 @@ export interface Dormer {
   width: number;
   /** Height of the front wall from the main roof surface to the dormer's top plate. */
   wallHeight: number;
-  /** Pitch of the dormer roof (rise in 12). */
+  /** Pitch of the dormer roof (rise in 12); for Gambrel and Mansard, the lower (eave) planes. */
   pitch: number;
+  /** Second Pitch: the upper planes of a Gambrel or Mansard dormer. */
+  upperPitch?: number;
+  /** In from Eave: horizontal distance from the lower planes' eave to where the upper pitch starts. */
+  inFromEave?: number;
   overhang: number;
   /** Window in the front wall (width 0 = none). */
   windowWidth: number;

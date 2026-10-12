@@ -232,7 +232,11 @@ registerBuilder3D({
         ring(gb, frame, `${s.id}:frame`, to3, inset, 3.25, curb, curb + 1.5);
         gb.polygon(glass, `${s.id}:glass`, inset, [], (q) => to3(q.x, q.y, curb + 0.9), sub3v(to3(0, 0, 1), to3(0, 0, 0)));
         const mesh = gb.mesh();
-        if (mesh) ctx.add(mesh, { layer: ROOF_LAYER, ref: { type: 'skylight', id: s.id }, levelId: s.levelId });
+        if (mesh) {
+          // The preview looks down at the skylight from its downslope side.
+          mesh.userData.previewDir = { x: -host.up.x * 0.7, y: 1, z: -host.up.y * 0.7 };
+          ctx.add(mesh, { layer: ROOF_LAYER, ref: { type: 'skylight', id: s.id }, levelId: s.levelId });
+        }
       }
       if (s.shaft) {
         // Drywall shaft from the roof's underside down to the ceiling of the room below.

@@ -11,15 +11,28 @@ import { registerBuilder3D, registerDefaultsSection, registerDrawer, registerEnt
 import { formatLength } from '../../core/units';
 import type { RoofPlane } from '../../core/shared';
 import { ROOF_LAYER, exteriorMaterialId } from './build3d';
-import { dormerGeometry, hostPlaneAt, WALL_T, type DormerGeom } from './geom';
+import { dormerGeometry, hostPlaneAt, SECOND_PITCH, WALL_T, type DormerGeom } from './geom';
 import { GeoBuilder, at } from './mesh';
-import { pitchField, pitchText, roofSettings, type Dormer, type DormerType } from './types';
+import { DORMER_TYPES, pitchField, pitchText, roofSettings, twoPitchDormer, type Dormer, type DormerType } from './types';
 
 const findDormer = (d: PlanData, id: string): Dormer | undefined => (d.dormers ?? []).find((x) => x.id === id);
 const hostOf = (d: PlanData, m: Dormer): RoofPlane | null => hostPlaneAt(d.roofPlanes ?? [], m.levelId, m.at, m.planeId);
 
-const TYPE_LABEL: Record<DormerType, string> = { gable: 'Gable', shed: 'Shed', hip: 'Hip' };
-const DEFAULT_PITCH: Record<DormerType, number> = { gable: 8, shed: 3, hip: 8 };
+const TYPE_LABEL: Record<DormerType, string> = { gable: 'Gable', shed: 'Shed', hip: 'Hip', gambrel: 'Gambrel', mansard: 'Mansard' };
+/** Chief: 8/12 for every type but Shed (3/12); for Gambrel and Mansard it is the lower (eave) pitch, steeper here. */
+const DEFAULT_PITCH: Record<DormerType, number> = { gable: 8, shed: 3, hip: 8, gambrel: 16, mansard: 20 };
+const TYPE_OPTIONS = DORMER_TYPES.map((t) => ({ value: t, label: TYPE_LABEL[t] }));
+const isType = (v: unknown): v is DormerType => typeof v === 'string' && (DORMER_TYPES as string[]).includes(v);
+
+/** Second Pitch and In from Eave fields for a Gambrel or Mansard dormer (or its defaults). */
+function secondPitchFields(type: DormerType, upper: number | undefined, inFrom: number | undefined, deg: boolean, set: (fn: (x: { upperPitch?: number; inFromEave?: number }) => void) => void): Field[] {
+  if (!twoPitchDormer(type)) return [];
+  const def = SECOND_PITCH[type as 'gambrel' | 'mansard'];
+  return [
+    pitchField('Second Pitch', upper ?? def.pitch, deg, (v) => set((x) => (x.upperPitch = Math.max(0.5, Math.min(24, v)))), { min: 0.5, max: 24 }),
+    { kind: 'length', label: 'In from Eave', value: inFrom ?? def.inFromEave, min: 2, max: 120, set: (v) => set((x) => (x.inFromEave = v)) },
+  ];
+}
 
 export const DORMER_DEFAULTS = { type: 'gable' as DormerType, width: 66, wallHeight: 48, overhang: 6, windowWidth: 36, windowHeight: 30 };
 
@@ -77,17 +90,18 @@ registerProps({
         kind: 'select',
         label: 'Type',
         value: m.type,
-        options: (['gable', 'shed', 'hip'] as DormerType[]).map((t) => ({ value: t, label: TYPE_LABEL[t] })),
+        options: TYPE_OPTIONS,
         set: (v) =>
           edit((x) => {
-            const t = v as DormerType;
-            if (x.pitch === DEFAULT_PITCH[x.type]) x.pitch = DEFAULT_PITCH[t];
-            x.type = t;
+            if (!isType(v)) return;
+            if (x.pitch === DEFAULT_PITCH[x.type]) x.pitch = DEFAULT_PITCH[v];
+            x.type = v;
           }),
       },
       { kind: 'length', label: 'Width', value: m.width, min: 24, max: 360, set: (v) => edit((x) => (x.width = v)) },
       { kind: 'length', label: 'Height', value: m.wallHeight, min: 18, max: 144, set: (v) => edit((x) => (x.wallHeight = v)) },
-      pitchField('Pitch', m.pitch, rs.pitchDegrees, (v) => edit((x) => (x.pitch = Math.max(0.5, Math.min(24, v)))), { min: 0.5, max: 24 }),
+      pitchField(twoPitchDormer(m.type) ? 'Pitch (lower)' : 'Pitch', m.pitch, rs.pitchDegrees, (v) => edit((x) => (x.pitch = Math.max(0.5, Math.min(24, v)))), { min: 0.5, max: 24 }),
+      ...secondPitchFields(m.type, m.upperPitch, m.inFromEave, rs.pitchDegrees, (fn) => edit((x) => fn(x))),
       { kind: 'length', label: 'Overhang', value: m.overhang, min: 0, max: 36, set: (v) => edit((x) => (x.overhang = v)) },
       { kind: 'length', label: 'Window width', value: m.windowWidth, min: 0, max: 240, set: (v) => edit((x) => (x.windowWidth = v)) },
       { kind: 'length', label: 'Window height', value: m.windowHeight, min: 0, max: 120, set: (v) => edit((x) => (x.windowHeight = v)) },
@@ -101,7 +115,9 @@ registerProps({
     if (!host) fields.push({ kind: 'info', label: 'Roof', value: 'Not on a roof plane — move it onto one' });
     else if (host.pitch < 2) fields.push({ kind: 'info', label: 'Roof', value: 'The roof is too flat for a dormer' });
     else if (m.type === 'shed' && m.pitch >= host.pitch - 1) fields.push({ kind: 'info', label: 'Note', value: 'A shed dormer needs a lower pitch than its roof' });
-    else if (g && (g.wallHeight < m.wallHeight - 0.05 || (m.type !== 'shed' && g.pitch < m.pitch - 0.05))) {
+    else if (g && g.type !== m.type) {
+      fields.push({ kind: 'info', label: 'Note', value: `Built as a ${TYPE_LABEL[g.type]} dormer: it is too short for its hips` });
+    } else if (g && (g.wallHeight < m.wallHeight - 0.05 || (m.type !== 'shed' && g.pitch < m.pitch - 0.05))) {
       fields.push({
         kind: 'info',
         label: 'Note',
@@ -194,7 +210,11 @@ registerBuilder3D({
         gb.box(trim, `${m.id}:trim`, to3, x0 - cw - 1, x1 + cw + 1, y0 - 1.5, y0, -1.75, 1);
       }
       const mesh = gb.mesh();
-      if (mesh) ctx.add(mesh, { layer: ROOF_LAYER, ref: { type: 'dormer', id: m.id }, levelId: m.levelId });
+      if (mesh) {
+        // The Specification dialog's preview looks at the dormer's front, from a little above and to the side.
+        mesh.userData.previewDir = { x: -u.x * 0.9 + a.x * 0.35, y: 0.55, z: -u.y * 0.9 + a.y * 0.35 };
+        ctx.add(mesh, { layer: ROOF_LAYER, ref: { type: 'dormer', id: m.id }, levelId: m.levelId });
+      }
     }
   },
 });
@@ -208,8 +228,8 @@ export type DormerDefaults = Omit<Dormer, 'id' | 'levelId' | 'planeId' | 'at' | 
 export function dormerDefaults(d: PlanData): DormerDefaults {
   const src = (d.settings.roofDormerDefaults ?? {}) as Partial<DormerDefaults>;
   const num = (v: unknown, def: number, lo: number, hi: number): number => (typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def);
-  const type: DormerType = src.type === 'shed' || src.type === 'hip' ? src.type : 'gable';
-  return {
+  const type: DormerType = isType(src.type) ? src.type : 'gable';
+  const out: DormerDefaults = {
     type,
     width: num(src.width, DORMER_DEFAULTS.width, 24, 360),
     wallHeight: num(src.wallHeight, DORMER_DEFAULTS.wallHeight, 18, 144),
@@ -218,6 +238,9 @@ export function dormerDefaults(d: PlanData): DormerDefaults {
     windowWidth: num(src.windowWidth, DORMER_DEFAULTS.windowWidth, 0, 240),
     windowHeight: num(src.windowHeight, DORMER_DEFAULTS.windowHeight, 0, 120),
   };
+  if (typeof src.upperPitch === 'number') out.upperPitch = num(src.upperPitch, 5, 0.5, 24);
+  if (typeof src.inFromEave === 'number') out.inFromEave = num(src.inFromEave, 18, 2, 120);
+  return out;
 }
 
 function setDefault(app: App, fn: (x: DormerDefaults) => void): void {
@@ -238,12 +261,13 @@ function defaultFields(app: App): Field[] {
       kind: 'select',
       label: 'Type',
       value: def.type,
-      options: (['gable', 'shed', 'hip'] as DormerType[]).map((t) => ({ value: t, label: TYPE_LABEL[t] })),
-      set: (v) => setDefault(app, (x) => (x.type = v as DormerType)),
+      options: TYPE_OPTIONS,
+      set: (v) => setDefault(app, (x) => (x.type = isType(v) ? v : x.type)),
     },
     { kind: 'length', label: 'Width', value: def.width, min: 24, max: 360, set: (v) => setDefault(app, (x) => (x.width = v)) },
     { kind: 'length', label: 'Height', value: def.wallHeight, min: 18, max: 144, set: (v) => setDefault(app, (x) => (x.wallHeight = v)) },
-    pitchField('Pitch', def.pitch, deg, (v) => setDefault(app, (x) => (x.pitch = v)), { min: 0.5, max: 24 }),
+    pitchField(twoPitchDormer(def.type) ? 'Pitch (lower)' : 'Pitch', def.pitch, deg, (v) => setDefault(app, (x) => (x.pitch = v)), { min: 0.5, max: 24 }),
+    ...secondPitchFields(def.type, def.upperPitch, def.inFromEave, deg, (fn) => setDefault(app, (x) => fn(x))),
     { kind: 'length', label: 'Overhang', value: def.overhang, min: 0, max: 36, set: (v) => setDefault(app, (x) => (x.overhang = v)) },
     { kind: 'length', label: 'Window width', value: def.windowWidth, min: 0, max: 240, set: (v) => setDefault(app, (x) => (x.windowWidth = v)) },
     { kind: 'length', label: 'Window height', value: def.windowHeight, min: 0, max: 120, set: (v) => setDefault(app, (x) => (x.windowHeight = v)) },

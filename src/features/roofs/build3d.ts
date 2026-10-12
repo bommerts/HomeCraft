@@ -146,7 +146,7 @@ export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): 
   const dOf = (p: Vec2): number => dot(sub(p, plane.baseA), plane.up);
   let cut: Cut | null = null;
   let foot = (p: Vec2): Vec2 => p;
-  if (plane.pitch >= 0.5 && !plane.dormerId) {
+  if (plane.pitch >= 0.5) {
     let dEave = Infinity;
     let dHigh = -Infinity;
     for (let i = 0; i < outline.length; i++) {
@@ -159,7 +159,8 @@ export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): 
       const eaveTop = plane.baseHeight + k * dEave;
       const F = rs.fasciaHeight;
       // A level box needs one eave height: a plane stepped down over a bump-out gets sloped soffits.
-      const boxed = rs.soffit === 'boxed' && dEave < -2 && dHigh - dEave < 1;
+      // Dormer roofs keep open eaves, their rafter tails cut plumb at the fascia height.
+      const boxed = !plane.dormerId && rs.soffit === 'boxed' && dEave < -2 && dHigh - dEave < 1;
       if (boxed) cut = { d: 0, y: eaveTop - Math.max(F, 1), boxed: true };
       else if (rs.cut === 'square') {
         // Rafter tails cut square to the slope: the end face leans back by k*T/(1+k^2).

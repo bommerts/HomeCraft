@@ -5,7 +5,7 @@
 import { add, dot, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { ccw, insideOrOn, lineInside } from './poly';
-import { verticalThickness, type Dormer, type RoofSettings, type Skylight } from './types';
+import { twoPitchDormer, verticalThickness, type Dormer, type DormerType, type RoofSettings, type Skylight } from './types';
 
 /** Unit vector along a plane's eave (perpendicular to `up`). */
 export const alongOf = (p: RoofPlane): Vec2 => ({ x: p.up.y, y: -p.up.x });
@@ -79,7 +79,13 @@ export interface DormerGeom {
   /** The wall height and pitch actually used (lowered to keep the dormer's ridge under the main ridge). */
   wallHeight: number;
   pitch: number;
+  /** The Second Pitch used (Gambrel, Mansard), and the type built (a Hip or Mansard too small for its hips falls back to Gable or Gambrel). */
+  upperPitch: number;
+  type: DormerType;
 }
+
+/** Second Pitch and In from Eave for new two-pitch dormers (a flatter upper roof, starting about 1' in from the eave). */
+export const SECOND_PITCH: Record<'gambrel' | 'mansard', { pitch: number; inFromEave: number }> = { gambrel: { pitch: 5, inFromEave: 18 }, mansard: { pitch: 4, inFromEave: 14 } };
 
 /** Inches the top of a dormer stays below the ridge of the roof it stands on. */
 export const DORMER_RIDGE_CLEARANCE = 4;
@@ -105,6 +111,13 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
   const poly = (pts: [number, number][]): Vec2[] => ccw(pts.map(([x, y]) => toPlan(x, y)));
   let type = dm.type;
   let pd = dm.pitch;
+  const two = twoPitchDormer(type);
+  let p2 = two ? Math.max(0.5, dm.upperPitch ?? SECOND_PITCH[type as 'gambrel' | 'mansard'].pitch) : pd;
+  // Gambrel/Mansard: where the upper pitch starts, measured in from the cheek wall's outer face
+  // (In from Eave less the overhang; the break stays between the wall and the middle).
+  const inFrom = two ? Math.max(1, Math.min(w2 - 2, (dm.inFromEave ?? SECOND_PITCH[type as 'gambrel' | 'mansard'].inFromEave) - o)) : w2;
+  /** Rise of the roof's top from the cheek wall line to the ridge. */
+  const riseOf = (pa: number, pb: number): number => (pa / 12) * inFrom + (pb / 12) * (w2 - inFrom);
   if (type === 'shed') {
     // The shed roof must meet the main roof before the top of the plane (the ridge).
     const room = Math.max(...host.outline.map((q) => runOf(host, q))) - runOf(host, O);
@@ -113,25 +126,42 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
     pd = Math.max(0.5, Math.min(pd, P - 1, fit));
   } else {
     pd = Math.max(2, pd);
+    if (!two) p2 = pd;
     // Chief's auto dormers tie into the main roof below its ridge: lower the
     // walls (to 24" at least), then the pitch, so the dormer's ridge stays under it.
     const span = lineInside(host.outline, O, u).find(([t0, t1]) => t0 <= 0.5 && t1 >= -0.5);
     if (span) {
       const limit = H0 + k * span[1] - DORMER_RIDGE_CLEARANCE;
-      const ridgeTop = (h: number, p: number): number => H0 + h + verticalThickness(rs.roofThickness, p) + (p / 12) * w2;
-      const over = ridgeTop(wallH, pd) - limit;
+      const Tv = verticalThickness(rs.roofThickness, pd);
+      const over = H0 + wallH + Tv + riseOf(pd, p2) - limit;
       if (over > 0) wallH = Math.max(Math.min(24, wallH), wallH - over);
-      const left = limit - (H0 + wallH + verticalThickness(rs.roofThickness, pd));
-      if (left < (pd / 12) * w2) pd = Math.max(2, Math.min(pd, (12 * left) / w2 - 0.25));
+      const left = limit - (H0 + wallH + Tv);
+      const rise = riseOf(pd, p2);
+      if (left < rise && rise > 0) {
+        const f = Math.max(0, left) / rise;
+        pd = Math.max(2, Math.min(pd, pd * f - 0.25));
+        p2 = two ? Math.max(0.5, Math.min(p2, p2 * f - 0.25)) : pd;
+      }
     }
   }
   const plate = H0 + wallH;
   const frame: DormerFrame = { O, a, u, H0, k, plate, toPlan };
   const Td = verticalThickness(rs.roofThickness, pd);
+  const T2 = verticalThickness(rs.roofThickness, p2);
   const baseD = plate + Td;
   const kd = pd / 12;
-  const yv = (x: number): number => yMain(baseD + kd * (x + w2));
+  const k2 = p2 / 12;
+  // The break between the pitches on the left side (x < 0); 0 (the ridge) for one pitch.
+  const xb = -w2 + inFrom;
+  const hb = baseD + kd * inFrom;
+  /** Height of the dormer roof's top at x across (symmetric about the ridge). */
+  const hAt = (x: number): number => {
+    const ax = -Math.abs(x);
+    return ax <= xb ? baseD + kd * (ax + w2) : hb + k2 * (ax - xb);
+  };
+  const yv = (x: number): number => yMain(hAt(x));
   if (type === 'hip' && yv(0) <= w2 + 1) type = 'gable';
+  if (type === 'mansard' && yv(0) <= w2 + 1) type = 'gambrel';
   let hole: Vec2[];
   let front: Vec2[];
   let cheek: Vec2[];
@@ -175,72 +205,78 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
   } else {
     const ridgeEnd = yv(0);
     const eaveEnd = yv(-w2 - o);
-    const side = (sign: 1 | -1): void => {
-      const pts: [number, number][] =
-        type === 'hip'
-          ? [
-              [-w2 - o, -o],
-              [0, w2],
-              [0, ridgeEnd],
-              [-w2 - o, eaveEnd],
-            ]
-          : [
-              [-w2 - o, -o],
-              [0, -o],
-              [0, ridgeEnd],
-              [-w2 - o, eaveEnd],
-            ];
-      planes.push({
-        ...common,
-        outline: poly(pts.map(([x, y]) => [x * sign, y])),
-        baseA: toPlan(-w2 * sign, 0),
-        baseB: toPlan(-w2 * sign, 12),
-        up: scale(a, sign),
-        baseHeight: baseD,
-        pitch: pd,
-        thickness: Td,
-      });
+    const brk = yv(xb);
+    const hipped = type === 'hip' || type === 'mansard';
+    /** A plane on both sides: `pts` on the left (x < 0), mirrored for the right. */
+    const sides = (pts: [number, number][], baseX: number, baseY: number, baseHeight: number, pitch: number, thickness: number): void => {
+      for (const sign of [1, -1] as const) {
+        planes.push({
+          ...common,
+          outline: poly(pts.map(([x, y]) => [x * sign, y])),
+          baseA: toPlan(baseX * sign, baseY),
+          baseB: toPlan(baseX * sign, baseY + 12),
+          up: scale(a, sign),
+          baseHeight,
+          pitch,
+          thickness,
+        });
+      }
     };
-    side(1);
-    side(-1);
-    if (type === 'hip') {
-      planes.push({
-        ...common,
-        outline: poly([
-          [-w2 - o, -o],
-          [w2 + o, -o],
-          [0, w2],
-        ]),
-        baseA: toPlan(-w2, 0),
-        baseB: toPlan(w2, 0),
-        up: { ...u },
-        baseHeight: baseD,
-        pitch: pd,
-        thickness: Td,
-      });
+    /** A plane facing the front, rising up the main roof. */
+    const facing = (pts: [number, number][], baseY: number, baseHeight: number, pitch: number, thickness: number): void => {
+      planes.push({ ...common, outline: poly(pts), baseA: toPlan(-w2, baseY), baseB: toPlan(w2, baseY), up: { ...u }, baseHeight, pitch, thickness });
+    };
+    if (type === 'gable') {
+      sides([[-w2 - o, -o], [0, -o], [0, ridgeEnd], [-w2 - o, eaveEnd]], -w2, 0, baseD, pd, Td);
+    } else if (type === 'hip') {
+      sides([[-w2 - o, -o], [0, w2], [0, ridgeEnd], [-w2 - o, eaveEnd]], -w2, 0, baseD, pd, Td);
+      facing([[-w2 - o, -o], [w2 + o, -o], [0, w2]], 0, baseD, pd, Td);
+    } else if (type === 'gambrel') {
+      sides([[-w2 - o, -o], [xb, -o], [xb, brk], [-w2 - o, eaveEnd]], -w2, 0, baseD, pd, Td);
+      sides([[xb, -o], [0, -o], [0, ridgeEnd], [xb, brk]], xb, 0, hb, p2, T2);
+    } else {
+      // Mansard: a lower ring of steep planes and a hipped upper roof, hips at 45 degrees.
+      const yb = inFrom;
+      sides([[-w2 - o, -o], [xb, yb], [xb, brk], [-w2 - o, eaveEnd]], -w2, 0, baseD, pd, Td);
+      sides([[xb, yb], [0, w2], [0, ridgeEnd], [xb, brk]], xb, 0, hb, p2, T2);
+      facing([[-w2 - o, -o], [w2 + o, -o], [-xb, yb], [xb, yb]], 0, baseD, pd, Td);
+      facing([[xb, yb], [-xb, yb], [0, w2]], yb, hb, p2, T2);
     }
-    hole = poly([
-      [-w2, 0],
-      [w2, 0],
-      [w2, yv(-w2)],
-      [0, ridgeEnd],
-      [-w2, yv(-w2)],
-    ]);
-    front =
-      type === 'hip'
-        ? [
-            { x: -w2, y: H0 - 1.5 },
-            { x: w2, y: H0 - 1.5 },
-            { x: w2, y: plate },
-            { x: -w2, y: plate },
-          ]
-        : [
-            { x: -w2, y: H0 - 1.5 },
-            { x: w2, y: H0 - 1.5 },
-            { x: w2, y: plate },
-            { x: 0, y: plate + kd * w2 },
-            { x: -w2, y: plate },
-          ];
+    hole = two
+      ? poly([
+          [-w2, 0],
+          [w2, 0],
+          [w2, yv(-w2)],
+          [-xb, brk],
+          [0, ridgeEnd],
+          [xb, brk],
+          [-w2, yv(-w2)],
+        ])
+      : poly([
+          [-w2, 0],
+          [w2, 0],
+          [w2, yv(-w2)],
+          [0, ridgeEnd],
+          [-w2, yv(-w2)],
+        ]);
+    const base: Vec2[] = [
+      { x: -w2, y: H0 - 1.5 },
+      { x: w2, y: H0 - 1.5 },
+      { x: w2, y: plate },
+    ];
+    if (hipped) front = [...base, { x: -w2, y: plate }];
+    else if (type === 'gambrel') {
+      // The front wall follows the underside of both pitches up to the ridge.
+      front = [
+        ...base,
+        { x: -xb, y: hb - Td },
+        { x: -xb, y: hb - T2 },
+        { x: 0, y: hAt(0) - T2 },
+        { x: xb, y: hb - T2 },
+        { x: xb, y: hb - Td },
+        { x: -w2, y: plate },
+      ];
+    } else front = [...base, { x: 0, y: plate + kd * w2 }, { x: -w2, y: plate }];
     const yEnd = wallH / k;
     cheek = [
       { x: 0, y: H0 - 1.5 },
@@ -261,7 +297,7 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
       { x: -ww / 2, y: sill + wh },
     ];
   }
-  return { frame, planes, hole, front, window, cheek, wallHeight: wallH, pitch: pd };
+  return { frame, planes, hole, front, window, cheek, wallHeight: wallH, pitch: pd, upperPitch: p2, type };
 }
 
 /** Distance of a plan point from a plane's baseline, uphill. */
