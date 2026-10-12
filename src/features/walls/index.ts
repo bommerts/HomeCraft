@@ -13,7 +13,7 @@ import type * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { Build3DContext, DragSession, Handle, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
-import { add, closestOnSegment, dist, dot, len, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, cross, dist, dot, len, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { acrossWall, anchorOpenings, applyEndMoves, joinedAcross, plainMoves, restoreOpenings, segmentMoves, wallsWithEndAt, type WallEnd } from './anchors';
@@ -176,6 +176,9 @@ function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
 // ---------------------------------------------------------------------------
 // Moving walls
 
+/** Chief's Snap Distance (screen px): a moved wall sticks at its original position within it. */
+const STICKY_PX = 12;
+
 /**
  * Remember wall `id`, the walls joined at its ends and their doors and
  * windows as they are; the returned function puts them back. A drag starts
@@ -207,6 +210,32 @@ function keepWall(app: App, id: string): (d: PlanData) => void {
       x.curve.cy = c0.cy;
     }
   };
+}
+
+/**
+ * How far the Move handle moves a wall whose normal is `n` (Chief: Moving
+ * Objects; Edit Handles for Walls): perpendicular to itself in steps of the
+ * snap grid (1/16" with Grid Snaps off), sticking at its original position
+ * with Object Snaps on. With Alt (the Alternate behaviour) it moves in any
+ * direction at Allowed Angles (Shift 45°/90°), or along or across itself
+ * with Angle Snaps off. Ctrl removes the restrictions.
+ */
+function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec2 {
+  const raw = sub(p, start);
+  const free = e.ctrl;
+  const grid = app.prefs.get('snapGrid') === false ? 1 / 16 : Number(app.prefs.get('grid')) || 1;
+  const snapped = (dir: Vec2): Vec2 => {
+    const along = dot(raw, dir);
+    return scale(dir, free ? along : Math.round(along / grid) * grid);
+  };
+  let delta: Vec2;
+  if (!e.alt) delta = snapped(n);
+  else if (free) delta = raw;
+  else if (app.prefs.get('snapAngles') === false) delta = Math.abs(dot(raw, n)) >= Math.abs(cross(n, raw)) ? snapped(n) : snapped(perp(n));
+  else delta = sub(e.snap({ from: start, angleStep: e.shift ? Math.PI / 4 : undefined, joints: false, walls: false, points: false }).point, start);
+  const moved = e.alt ? len(raw) : Math.abs(dot(raw, n));
+  if (!free && app.prefs.get('snapObjects') !== false && moved < STICKY_PX / Math.max(app.editor.zoom, 0.01)) return v(0, 0);
+  return delta;
 }
 
 // ---------------------------------------------------------------------------
@@ -338,8 +367,8 @@ registerEntityType({
     const n = perp(norm(sub(w.b, w.a)));
     let last: Vec2 = v(0, 0);
     return {
-      move(p) {
-        const delta = scale(n, Math.round(dot(sub(p, start), n)));
+      move(p, e) {
+        const delta = moveDelta(app, n, start, p, e);
         if (delta.x === last.x && delta.y === last.y) return;
         // A move that would make a wall vanish stops the wall where it was.
         if (apply(delta)) last = delta;

@@ -127,3 +127,45 @@ describe('walls joined to a moved wall', () => {
     expect(shape(t)).toEqual([seg(P(0, 12), P(0, 240)), seg(P(0, 12), P(372, 12)), seg(P(0, 240), P(372, 240)), seg(P(372, 12), P(372, 240))].sort());
   });
 });
+
+describe('the Move handle of a wall', () => {
+  it('moves the wall in steps of the snap grid', async () => {
+    const t = await editor();
+    t.app.prefs.set('grid', 12);
+    run(t, [P(0, 0), P(240, 0)], { open: true });
+    select(t, wallBetween(t, P(0, 0), P(240, 0))!);
+    t.drag(P(120, 0), P(120, 20));
+    expect(shape(t)).toEqual([seg(P(0, 24), P(240, 24))]);
+  });
+
+  it('moves it freely with Grid Snaps off or Ctrl held', async () => {
+    const t = await editor();
+    run(t, [P(0, 0), P(240, 0)], { open: true });
+    select(t, wallBetween(t, P(0, 0), P(240, 0))!);
+    t.drag(P(120, 0), P(120, 20.5), { ctrl: true });
+    expect(shape(t)).toEqual([seg(P(0, 20.5), P(240, 20.5))]);
+    t.app.prefs.set('snapGrid', false);
+    t.drag(P(120, 20.5), P(120, 41.25));
+    expect(shape(t)).toEqual([seg(P(0, 41.25), P(240, 41.25))]);
+  });
+
+  it('sticks at the original position within the snap distance', async () => {
+    const t = await editor();
+    run(t, [P(0, 0), P(240, 0)], { open: true });
+    select(t, wallBetween(t, P(0, 0), P(240, 0))!);
+    t.drag(P(120, 0), P(120, 8));
+    expect(shape(t)).toEqual([seg(P(0, 0), P(240, 0))]);
+  });
+
+  it('moves along the wall at Allowed Angles with Alt (the Alternate behaviour)', async () => {
+    const t = await editor();
+    run(t, [P(0, 0), P(240, 0)], { open: true });
+    select(t, wallBetween(t, P(0, 0), P(240, 0))!);
+    t.drag(P(120, 0), P(150, 3), { alt: true });
+    expect(shape(t)).toEqual([seg(P(30, 0), P(270, 0))]);
+    // With Angle Snaps off, Alt moves it along or across itself, whichever the pointer is nearer.
+    t.app.prefs.set('snapAngles', false);
+    t.drag(P(150, 0), P(160, 40), { alt: true });
+    expect(shape(t)).toEqual([seg(P(30, 40), P(270, 40))]);
+  });
+});
