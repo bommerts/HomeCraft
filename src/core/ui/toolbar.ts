@@ -335,13 +335,109 @@ export class Toolbar {
       { separator: true },
       ...CONFIGS.map((c) => ({ label: c.label, icon: 'view.toolbarConfig', radio: true, checked: this.config === c.id, run: () => this.setConfig(c.id) })),
       { separator: true },
+      { label: 'Reset Toolbar Positions', disabled: !this.arrangement(), run: () => this.saveArrangement(null) },
       { label: 'Customize Toolbars…', disabled: true },
     ];
   }
 
+  // ---------------------------------------------------------------- moving toolbars by their grab bar
+
+  private arrangementKey(view = this.viewType): string {
+    return `${this.config}|${view}`;
+  }
+
+  /** The user's arrangement of the current view's toolbars (rows of toolbar ids), if any. */
+  private arrangement(view = this.viewType): string[][] | null {
+    const all = this.app.prefs.get('toolbarArrangement') as Record<string, string[][]> | undefined;
+    const a = all?.[this.arrangementKey(view)];
+    return Array.isArray(a) && a.every((r) => Array.isArray(r)) ? a : null;
+  }
+
+  private saveArrangement(rows: string[][] | null): void {
+    const all = { ...((this.app.prefs.get('toolbarArrangement') as Record<string, string[][]> | undefined) ?? {}) };
+    if (rows) all[this.arrangementKey()] = rows;
+    else delete all[this.arrangementKey()];
+    this.app.prefs.set('toolbarArrangement', all);
+    this.build();
+  }
+
+  /** The default rows with the user's arrangement applied (toolbars it does not name stay in their row). */
+  private arrangedRows(view: ViewType): ToolbarSpec[][] {
+    const base = rowsFor(this.config, view);
+    const saved = this.arrangement(view);
+    if (!saved) return base;
+    const byId = new Map<string, ToolbarSpec>();
+    base.forEach((row) => row.forEach((tb) => byId.set(tb.id, tb)));
+    const used = new Set<string>();
+    const rows: ToolbarSpec[][] = saved.map((ids) => ids.map((id) => byId.get(id)).filter((tb): tb is ToolbarSpec => !!tb && !used.has(tb.id) && !!used.add(tb.id)));
+    base.forEach((row, i) => {
+      for (const tb of row) if (!used.has(tb.id)) (rows[i] ??= []).push(tb);
+    });
+    // Right-aligned toolbars (Tool Search) stay at the end of their row.
+    return rows.filter((r) => r.length).map((r) => [...r.filter((t) => !t.right), ...r.filter((t) => t.right)]);
+  }
+
+  /** Drag a toolbar by its dotted grab bar to another place in either row (Chief [M p.161]). */
+  private gripDrag(grip: HTMLElement, id: string): void {
+    grip.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const start = { x: e.clientX, y: e.clientY };
+      let moved = false;
+      const mark = (el: Element | null): void => {
+        this.host.querySelectorAll('.tb-drop-before, .tb-drop-after, .tb-drop-row').forEach((x) => x.classList.remove('tb-drop-before', 'tb-drop-after', 'tb-drop-row'));
+        if (el) el.classList.add(el.classList.contains('tb-row') ? 'tb-drop-row' : (el as HTMLElement).dataset.side === 'after' ? 'tb-drop-after' : 'tb-drop-before');
+      };
+      const target = (x: number, y: number): { bar: HTMLElement | null; row: HTMLElement | null; after: boolean } => {
+        const hit = document.elementFromPoint(x, y) as HTMLElement | null;
+        const bar = hit?.closest<HTMLElement>('.tb-bar') ?? null;
+        const row = hit?.closest<HTMLElement>('.tb-row') ?? null;
+        if (bar && bar.dataset.toolbar !== id) {
+          const r = bar.getBoundingClientRect();
+          return { bar, row, after: x > r.left + r.width / 2 };
+        }
+        return { bar: null, row, after: true };
+      };
+      const onMove = (ev: PointerEvent): void => {
+        if (!moved && Math.hypot(ev.clientX - start.x, ev.clientY - start.y) < 5) return;
+        moved = true;
+        document.body.style.cursor = 'move';
+        const t = target(ev.clientX, ev.clientY);
+        if (t.bar) t.bar.dataset.side = t.after ? 'after' : 'before';
+        mark(t.bar ?? t.row);
+      };
+      const onUp = (ev: PointerEvent): void => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        document.body.style.cursor = '';
+        mark(null);
+        if (!moved) return;
+        const t = target(ev.clientX, ev.clientY);
+        const rows = [...this.host.querySelectorAll<HTMLElement>(':scope > .tb-row')].map((r) => [...r.querySelectorAll<HTMLElement>(':scope > .tb-bar')].map((b) => b.dataset.toolbar!));
+        const current = this.arrangedRows(this.viewType).map((r) => r.map((tb) => tb.id));
+        // Include hidden toolbars so they keep their place.
+        const layout = current.map((r, i) => [...(rows[i] ?? []), ...r.filter((x) => !(rows[i] ?? []).includes(x))]);
+        for (const r of layout) {
+          const i = r.indexOf(id);
+          if (i >= 0) r.splice(i, 1);
+        }
+        const rowIndex = t.row ? [...this.host.querySelectorAll(':scope > .tb-row')].indexOf(t.row) : -1;
+        if (rowIndex < 0) return;
+        const dest = layout[rowIndex] ?? (layout[rowIndex] = []);
+        if (t.bar?.dataset.toolbar) {
+          const j = dest.indexOf(t.bar.dataset.toolbar);
+          dest.splice(j < 0 ? dest.length : t.after ? j + 1 : j, 0, id);
+        } else dest.push(id);
+        this.saveArrangement(layout);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+  }
+
   private key(): string {
     const app = this.app;
-    return `${this.config}|${this.viewType}|${this.hidden.join(',')}|${workspaceViews.all().length}|${toolbarMode(app)}|${app.prefs.get('toolbarButtonSize') ?? 20}`;
+    return `${this.config}|${this.viewType}|${this.hidden.join(',')}|${workspaceViews.all().length}|${toolbarMode(app)}|${app.prefs.get('toolbarButtonSize') ?? 20}|${JSON.stringify(this.arrangement() ?? '')}`;
   }
 
   build(): void {
@@ -358,7 +454,7 @@ export class Toolbar {
     this.host.classList.toggle('tb-size-24', size === 24);
     this.host.classList.toggle('tb-size-32', size === 32);
     this.host.classList.toggle('tb-palette-mode', toolbarMode(app) === 'palette');
-    for (const row of rowsFor(this.config, view)) {
+    for (const row of this.arrangedRows(view)) {
       const rowEl = div('tb-row');
       let spacer = false;
       for (const tb of row) {
@@ -370,7 +466,10 @@ export class Toolbar {
         const bar = div('tb-bar');
         bar.dataset.toolbar = tb.id;
         bar.title = '';
-        bar.append(div('tb-grip'));
+        const grip = div('tb-grip');
+        grip.title = `${tb.label} toolbar: drag to move it`;
+        this.gripDrag(grip, tb.id);
+        bar.append(grip);
         for (const it of tb.items) {
           const el = this.item(it);
           if (el) bar.append(el);

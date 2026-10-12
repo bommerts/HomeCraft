@@ -736,3 +736,22 @@
 .ctp-item:disabled .ico {
   filter: grayscale(1);
 }
+
+/* ---------------------------------------------------------------- moving toolbars by their grab bar */
+
+.tb-grip {
+  cursor: move;
+}
+
+.tb-bar.tb-drop-before {
+  box-shadow: inset 2px 0 0 var(--accent, #0a64ff);
+}
+
+.tb-bar.tb-drop-after {
+  box-shadow: inset -2px 0 0 var(--accent, #0a64ff);
+}
+
+.tb-row.tb-drop-row {
+  outline: 1px dashed var(--accent, #0a64ff);
+  outline-offset: -1px;
+}
