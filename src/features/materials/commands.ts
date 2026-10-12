@@ -22,11 +22,11 @@ export async function editAndSave(app: App, draft: ReturnType<typeof blankDraft>
 }
 
 const COPY_ICON =
-  '<svg viewBox="0 0 20 20"><rect x="2" y="5" width="10" height="10" rx="1" fill="#c8693f" stroke="#2a2925" stroke-width=".8"/><path d="M2 8.4h10M2 11.7h10M5.5 5v3.4M8.5 8.4v3.3" stroke="#f5ede6" stroke-width=".7"/><rect x="8" y="2" width="10" height="10" rx="1" fill="#fff" stroke="#2a2925" stroke-width=".8" opacity=".92"/><path d="M13 4.5v5M10.5 7h5" stroke="#2a7de1" stroke-width="1.5"/></svg>';
+  '<svg viewBox="0 0 20 20"><rect x="2" y="5" width="10" height="10" rx="1" fill="#c8693f" stroke="currentColor" stroke-width=".8"/><path d="M2 8.4h10M2 11.7h10M5.5 5v3.4M8.5 8.4v3.3" stroke="#f5ede6" stroke-width=".7"/><rect x="8" y="2" width="10" height="10" rx="1" fill="#fff" stroke="currentColor" stroke-width=".8" opacity=".92"/><path d="M13 4.5v5M10.5 7h5" stroke="#2a7de1" stroke-width="1.5"/></svg>';
 const DEFAULT_ICON =
-  '<svg viewBox="0 0 20 20"><path d="M3 3h10v4.5H3z" fill="#9a9a9a" stroke="#2a2925" stroke-width=".8"/><path d="M13 5h3v5H9v3" fill="none" stroke="#2a2925" stroke-width="1.1"/><rect x="7.8" y="13" width="2.4" height="5" rx=".6" fill="#2a2925"/><path d="M12.5 13.5l4.5 4.5M17 13.5l-4.5 4.5" stroke="#c42b1c" stroke-width="1.4"/></svg>';
+  '<svg viewBox="0 0 20 20"><path d="M3 3h10v4.5H3z" fill="#9a9a9a" stroke="currentColor" stroke-width=".8"/><path d="M13 5h3v5H9v3" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="7.8" y="13" width="2.4" height="5" rx=".6" fill="currentColor"/><path d="M12.5 13.5l4.5 4.5M17 13.5l-4.5 4.5" stroke="#c42b1c" stroke-width="1.4"/></svg>';
 const BLEND_ICON =
-  '<svg viewBox="0 0 20 20"><rect x="2" y="2" width="11" height="11" fill="#b98a5a" stroke="#2a2925" stroke-width=".8"/><path d="M2 5.7h11M2 9.3h11M6 2v3.7M9.5 5.7v3.6M6 9.3V13" stroke="#e8d9c4" stroke-width=".7"/><rect x="7" y="7" width="11" height="11" fill="#2a7de1" fill-opacity=".55" stroke="#2a2925" stroke-width=".8"/></svg>';
+  '<svg viewBox="0 0 20 20"><rect x="2" y="2" width="11" height="11" fill="#b98a5a" stroke="currentColor" stroke-width=".8"/><path d="M2 5.7h11M2 9.3h11M6 2v3.7M9.5 5.7v3.6M6 9.3V13" stroke="#e8d9c4" stroke-width=".7"/><rect x="7" y="7" width="11" height="11" fill="#2a7de1" fill-opacity=".55" stroke="currentColor" stroke-width=".8"/></svg>';
 
 const materialTool = (app: App): boolean => app.tool === 'paint' || app.tool === 'paint-adjust';
 
