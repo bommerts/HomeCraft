@@ -184,11 +184,15 @@ Notes on some of these:
 ## Core services features can use
 
 - **Editor (`app.editor`, core/editor2d.ts)**: `buildDisplayList(levelId,
-  {print?, layerSetId?, zoom?})` (drawers run in order; on screen the level
-  below is drawn first as an unselectable faded ghost with `opts.ghost =
+  {print?, layerSetId?, zoom?})` (drawers run in order; on screen, while
+  Reference Display is on, the reference floor (the level below by
+  default) is drawn first as an unselectable faded ghost with `opts.ghost =
   true`; pass the sheet scale in px per inch as `zoom` for layouts, print and
   export so zoom-dependent sizes don't follow the screen),
-  `prims` (current screen list), `snap(p, opts)`, `screenToPlan` /
+  `reference` (Reference Display: `{show, levelId}`, set by
+  core/ui/plan-commands.ts; F9), `prims` (current screen list; for what a
+  plan holds whether displayed or not use `planInventory` in
+  core/ui/plan-inventory.ts), `snap(p, opts)`, `screenToPlan` /
   `planToScreen`, `zoom`, `mouse`, `selection` / `setSelection` /
   `onSelectionChange`, `setTool` / `onToolChange`, `requestDraw()`,
   `invalidate()` (drop the cached display list), `fitToPlan()`,
@@ -360,10 +364,16 @@ Notes on some of these:
   `file:open` IPC, binary-safe) and download links / file inputs in the
   browser.
 - **Documents (`app`)**: `loadPlan(data, {path?, name?, confirm?})` replaces
-  the plan as a new document (asks before discarding unsaved work, resets
-  the file path, selection and history, fits the views); templates and
-  importers use it instead of `store.load`. `dirty`, `filePath`. Autosave
-  recovers unsaved work at start-up and keeps it marked unsaved.
+  the plan as a new document (asks Chief's "Save changes to <plan>?" with
+  Save / Don't Save / Cancel, resets the file path, selection and history,
+  fits the views); templates and importers use it instead of `store.load`.
+  `dirty`, `filePath`. Start-up opens a new plan from the default template
+  (or a plan named on the command line), then offers Auto Save files left
+  by a crash (core/ui/autosave.ts: one entry per document, written every N
+  minutes and on blur; desktop files under userData/Archives/AutoSave,
+  browser localStorage). Desktop saves are atomic and copy the replaced
+  file into the plan's Archive folder (Auto Archive Files); a second launch
+  hands its .house file to the running window (electron/main.cjs).
 - **Prefs (`app.prefs`, core/prefs.ts)**: localStorage
   `house-designer:prefs`; setting `units`/`fraction` switches
   core/units.ts. Feature preferences may use their own keys.
