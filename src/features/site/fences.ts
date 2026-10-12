@@ -15,6 +15,7 @@ import { heightSampler } from './field';
 import { pointAt, polylineLength, projectOnPolyline } from './geom';
 import { FENCE_STYLES, siteDefaults, siteLevelId, type Fence, type FenceStyle } from './model';
 import { TriBuilder } from './tri-builder';
+import { warnIfOutside } from './terrain';
 
 const list = (d: { fences?: Fence[] }): Fence[] | undefined => d.fences;
 
@@ -330,6 +331,13 @@ function toolStyle(app: App): FenceStyle {
   return newFence.style ?? siteDefaults(app.store.data).fenceStyle;
 }
 
+/** Height for new fences: the tool's, else Default Settings > Terrain > Fencing (for its style), else the style's. */
+function toolHeight(app: App, style: FenceStyle): number {
+  if (newFence.height !== null) return newFence.height;
+  const s = siteDefaults(app.store.data);
+  return s.fenceHeight !== null && s.fenceStyle === style ? s.fenceHeight : FENCE_STYLES[style].height;
+}
+
 function fenceFields(app: App): PropSection[] {
   const style = toolStyle(app);
   return [
@@ -350,7 +358,7 @@ function fenceFields(app: App): PropSection[] {
         {
           kind: 'length',
           label: 'Height',
-          value: newFence.height ?? FENCE_STYLES[style].height,
+          value: toolHeight(app, style),
           min: 12,
           max: 144,
           set: (v) => {
@@ -383,12 +391,13 @@ registerTool(
         pts: pts.map((p) => ({ ...p })),
         closed: closed || undefined,
         style,
-        height: newFence.height ?? FENCE_STYLES[style].height,
+        height: toolHeight(app, style),
         postSpacing: siteDefaults(app.store.data).postSpacing,
       };
       app.store.commit((d) => {
         (d.fences ??= []).push(fence);
       });
+      warnIfOutside(app, fence.pts, 'fence');
     },
     idleProps: (app) => fenceFields(app),
   }),

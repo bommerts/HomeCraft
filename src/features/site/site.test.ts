@@ -10,10 +10,16 @@ import {
   pointsToLegs,
   vectorToAzimuth,
 } from './bearings';
-import { autoPerimeter, clipPolyline, computeField, contourLines, makeInterpolator, smoothPolyline, type GridSpec } from './terrain-math';
+import { autoPerimeter, breakRegions, clipPolyline, computeField, contourLines, makeInterpolator, nearestOnLine, profileAt, projectSigned, smoothPolyline, type GridSpec } from './terrain-math';
 import { meshRegion, ringSamples } from './region-mesh';
 import { offsetPolyline, ribbonPolygon } from './geom';
 import { fenceLayout } from './fence-layout';
+import { delaunay, makeTinInterpolator } from './tin';
+import { guessColumns, parseTable, tableToPoints } from './import';
+import { joinSection } from './paths';
+import { contourLabel } from './terrain';
+import { contourDefaults, migrateTerrain } from './model';
+import { shapePoints } from './common';
 
 describe('surveyor bearings', () => {
   it('parses quadrant bearings in the usual notations', () => {
@@ -360,5 +366,228 @@ describe('site geometry', () => {
     expect(w).toBe(1200);
     expect(h).toBe(984);
     expect(autoPerimeter(null)[1].x - autoPerimeter(null)[0].x).toBe(1200);
+  });
+
+  it('grows the automatic perimeter to take in property lines, fences and paving', () => {
+    const house = { minX: 0, minY: 0, maxX: 528, maxY: 384 };
+    const lot = { minX: -124, minY: -400, maxX: 656, maxY: 680 };
+    const p = autoPerimeter(house, lot);
+    const b = { minX: p[0].x, minY: p[0].y, maxX: p[2].x, maxY: p[2].y };
+    // The house keeps its 25' yard; the lot gets 5' to spare.
+    expect(b.minX).toBeLessThanOrEqual(-300);
+    expect(b.maxX).toBeGreaterThanOrEqual(828);
+    expect(b.minY).toBeLessThanOrEqual(-460);
+    expect(b.maxY).toBeGreaterThanOrEqual(740);
+    for (const q of p) {
+      expect(Math.abs(q.x % 12)).toBe(0);
+      expect(Math.abs(q.y % 12)).toBe(0);
+    }
+  });
+});
+
+describe('terrain surfaces (Chief smoothing, breaks, regions, bands)', () => {
+  const per = [
+    { x: 0, y: 0 },
+    { x: 1200, y: 0 },
+    { x: 1200, y: 1200 },
+    { x: 0, y: 1200 },
+  ];
+  const base = {
+    perimeter: per,
+    lines: [] as { pts: { x: number; y: number }[]; z: number; closed?: boolean }[],
+    modifiers: [],
+    footprints: [],
+    grade: 0,
+    pad: false,
+    padMargin: 60,
+    padBlend: 96,
+    datum: 0,
+    targetCells: 8000,
+  };
+
+  it('interpolates linearly over a TIN and stays exact at the samples', () => {
+    const pts = [
+      { x: 0, y: 0, z: 0 },
+      { x: 1000, y: 0, z: 100 },
+      { x: 0, y: 1000, z: 50 },
+      { x: 1000, y: 1000, z: 150 },
+      { x: 500, y: 500, z: 200 },
+    ];
+    expect(delaunay(pts)).toHaveLength(4);
+    const f = makeTinInterpolator(pts)!;
+    for (const p of pts) expect(f(p.x, p.y)).toBeCloseTo(p.z, 6);
+    // Halfway from a corner to the peak: linear.
+    expect(f(250, 250)).toBeCloseTo(100, 6);
+    // Outside the hull: the nearest edge.
+    expect(f(-200, 0)).toBeCloseTo(0, 6);
+  });
+
+  it('keeps data on one side of a terrain break from shaping the other side', () => {
+    const points = [
+      { p: { x: 100, y: 100 }, z: 100 },
+      { p: { x: 100, y: 1100 }, z: 100 },
+      { p: { x: 500, y: 600 }, z: 100 },
+      { p: { x: 700, y: 100 }, z: 20 },
+      { p: { x: 700, y: 1100 }, z: 20 },
+      { p: { x: 1100, y: 600 }, z: 20 },
+    ];
+    const broken = computeField({ ...base, points, breaks: [[{ x: 600, y: -10 }, { x: 600, y: 1210 }]] });
+    // Each side is flat at its own elevation, with a sharp step at the break.
+    expect(broken.elevAt(300, 600)).toBeCloseTo(100, 3);
+    expect(broken.elevAt(900, 600)).toBeCloseTo(20, 3);
+    const spec = broken.spec;
+    const regions = breakRegions(spec, [[{ x: 600, y: -10 }, { x: 600, y: 1210 }]]);
+    expect(regions.count).toBe(2);
+    const smooth = computeField({ ...base, points });
+    expect(smooth.elevAt(560, 600)).toBeLessThan(95);
+  });
+
+  it('makes a sharp step along a break that does not cross the whole terrain, blended at its ends', () => {
+    const points = [
+      { p: { x: 450, y: 450 }, z: 100 },
+      { p: { x: 450, y: 750 }, z: 100 },
+      { p: { x: 750, y: 450 }, z: 20 },
+      { p: { x: 750, y: 750 }, z: 20 },
+      { p: { x: 450, y: 50 }, z: 100 },
+      { p: { x: 750, y: 50 }, z: 20 },
+      { p: { x: 450, y: 1150 }, z: 100 },
+      { p: { x: 750, y: 1150 }, z: 20 },
+    ];
+    const brk = [[{ x: 600, y: 300 }, { x: 600, y: 900 }]];
+    const f = computeField({ ...base, points, breaks: brk });
+    expect(breakRegions(f.spec, brk).count).toBe(1);
+    const left = f.elevAt(570, 600);
+    const right = f.elevAt(630, 600);
+    expect(left - right).toBeGreaterThan(60);
+    const smooth = computeField({ ...base, points });
+    expect(Math.abs(smooth.elevAt(570, 600) - smooth.elevAt(630, 600))).toBeLessThan(45);
+    // Past the ends the surface is the whole one again.
+    expect(f.elevAt(600, 100)).toBeCloseTo(smooth.elevAt(600, 100), 6);
+    expect(projectSigned(brk[0], { x: 650, y: 600 }).sign).toBe(-projectSigned(brk[0], { x: 550, y: 600 }).sign);
+  });
+
+  it('holds an elevation region flat inside', () => {
+    const f = computeField({
+      ...base,
+      points: [
+        { p: { x: 0, y: 0 }, z: 0 },
+        { p: { x: 1200, y: 1200 }, z: 120 },
+        { p: { x: 1200, y: 0 }, z: 60 },
+      ],
+      lines: [{ pts: [{ x: 300, y: 300 }, { x: 600, y: 300 }, { x: 600, y: 600 }, { x: 300, y: 600 }], z: 80, closed: true }],
+    });
+    for (const [x, y] of [
+      [350, 350],
+      [450, 500],
+      [580, 580],
+    ])
+      expect(f.elevAt(x, y)).toBeCloseTo(80, 6);
+  });
+
+  it('keeps a straight driveway level across its width and grades the terrain to it', () => {
+    const f = computeField({
+      ...base,
+      points: [
+        { p: { x: 0, y: 0 }, z: 0 },
+        { p: { x: 1200, y: 0 }, z: 120 },
+        { p: { x: 0, y: 1200 }, z: 0 },
+        { p: { x: 1200, y: 1200 }, z: 120 },
+      ],
+      // Runs along y (across the slope): level cross-sections mean cut on one side, fill on the other.
+      bands: [{ id: 'd', line: [{ x: 600, y: 100 }, { x: 600, y: 1100 }], width: 144, margin: 36 }],
+    });
+    const prof = f.bands.get('d')!;
+    expect(prof).toBeTruthy();
+    const z = profileAt(prof, 500);
+    expect(z).toBeCloseTo(60, 0);
+    // Under the slab the terrain is level across the width.
+    expect(f.elevAt(540, 600)).toBeCloseTo(z, 0);
+    expect(f.elevAt(660, 600)).toBeCloseTo(z, 0);
+    // Away from it, the natural slope is back.
+    expect(f.elevAt(900, 600)).toBeCloseTo(90, 0);
+    expect(nearestOnLine([{ x: 600, y: 100 }, { x: 600, y: 1100 }], { x: 650, y: 600 })).toEqual({ s: 500, d: 50 });
+  });
+
+  it('anchors the surface at a reference point or contour 0', () => {
+    const points = [
+      { p: { x: 0, y: 600 }, z: 1000 },
+      { p: { x: 1200, y: 600 }, z: 1120 },
+    ];
+    const atRef = computeField({ ...base, points, grade: -10, anchor: { kind: 'point', p: { x: 600, y: 600 } } });
+    expect(atRef.heightAt(600, 600)).toBeCloseTo(-10, 3);
+    expect(atRef.refPoint).toEqual({ x: 600, y: 600 });
+    const at0 = computeField({ ...base, points, grade: -10, anchor: { kind: 'elevation', z: 0 } });
+    expect(at0.heightAt(600, 600)).toBeCloseTo(-10 + 1060, 3);
+  });
+
+  it('cuts terrain holes', () => {
+    const f = computeField({ ...base, points: [], modifiers: [{ kind: 'hole', height: 0, pts: [{ x: 100, y: 100 }, { x: 300, y: 100 }, { x: 300, y: 300 }, { x: 100, y: 300 }] }] });
+    expect(f.inside(200, 200)).toBe(false);
+    expect(f.inside(500, 500)).toBe(true);
+    expect(f.holes).toHaveLength(1);
+  });
+});
+
+describe('terrain data import', () => {
+  it('reads x,y,z CSV with a header and P,N,E,Z,D point files', () => {
+    const csv = 'Easting,Northing,Elevation\n1000,2000,101.5\n1010,2000,102\n1010,2010,103\n# comment\nbad,row,here\n';
+    const t = parseTable(csv);
+    expect(t.rows).toHaveLength(3);
+    expect(t.header).toEqual(['Easting', 'Northing', 'Elevation']);
+    expect(t.skipped).toBe(1);
+    expect(guessColumns(t)).toEqual({ x: 0, y: 1, z: 2 });
+    const pnezd = parseTable('1 5000.0 3000.0 98.2 TOP\n2 5010.0 3000.0 98.9 TOP\n3 5010.0 3020.0 99.4 EP\n');
+    expect(guessColumns(pnezd)).toEqual({ x: 2, y: 1, z: 3 });
+    const pts = tableToPoints(t, { x: 0, y: 1, z: 2, unit: 'ft', northUp: true, centerOn: { x: 0, y: 0 } });
+    expect(pts).toHaveLength(3);
+    // Feet to inches; northings point up (negative plan y); centred on the origin.
+    expect(pts[0].z).toBeCloseTo(1218, 6);
+    expect(pts[1].p.x - pts[0].p.x).toBeCloseTo(120, 6);
+    expect(pts[2].p.y - pts[1].p.y).toBeCloseTo(-120, 6);
+    expect((pts[0].p.x + pts[1].p.x) / 2).toBeCloseTo(0, 6);
+  });
+});
+
+describe('site paving', () => {
+  it('joins straight sections drawn end to end', () => {
+    const a = { id: 'a', kind: 'driveway' as const, shape: 'line' as const, pts: [{ x: 0, y: 0 }, { x: 100, y: 0 }], width: 144, material: 'concrete', thickness: 4 };
+    const b = { ...a, id: 'b', pts: [{ x: 100, y: 0 }, { x: 100, y: 200 }] };
+    const c = { ...a, id: 'c', pts: [{ x: 500, y: 500 }, { x: 600, y: 500 }] };
+    const list = [a];
+    expect(joinSection(list, b)).toBe('a');
+    expect(a.pts).toEqual([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 200 }]);
+    expect(joinSection(list, c)).toBeNull();
+    expect(joinSection(list, { ...a, id: 'd', material: 'asphalt', pts: [{ x: 100, y: 200 }, { x: 0, y: 200 }] })).toBeNull();
+  });
+
+  it('labels contours in the chosen units, rounded to the interval', () => {
+    expect(contourLabel(1212, 'in', 12)).toBe(`101'`);
+    expect(contourLabel(1218, 'ft', 6)).toBe(`101.5'`);
+    expect(contourLabel(250 / 25.4 * 7, 'm', 250 / 25.4)).toBe('1.75 m');
+    expect(contourLabel(1000 / 25.4, 'mm', 250 / 25.4)).toBe('1000 mm');
+  });
+
+  it('migrates old terrains: default contours follow the units, a pad elevation stays', () => {
+    const t = migrateTerrain({ perimeter: [], points: [], lines: [], modifiers: [], contourInterval: 12, primaryEvery: 5, datum: 1200 });
+    expect(t.contourInterval).toBeNull();
+    expect(t.primaryEvery).toBeNull();
+    expect(t.elevationMode).toBe('pad');
+    expect(contourDefaults(true).interval).toBeCloseTo(250 / 25.4, 9);
+    const kept = migrateTerrain({ contourInterval: 24, primaryEvery: 4 });
+    expect(kept.contourInterval).toBe(24);
+    expect(kept.elevationMode).toBe('auto');
+  });
+
+  it('places round and kidney shapes inside their box', () => {
+    const r = shapePoints('round', { x: 0, y: 0 }, { x: 100, y: 100 });
+    expect(r).toHaveLength(8);
+    const k = shapePoints('kidney', { x: 0, y: 0 }, { x: 100, y: 60 });
+    expect(k.length).toBeGreaterThan(6);
+    expect(shapePoints('rect', { x: 10, y: 50 }, { x: 0, y: 0 })).toEqual([
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 50 },
+      { x: 0, y: 50 },
+    ]);
   });
 });

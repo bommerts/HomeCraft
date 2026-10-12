@@ -243,16 +243,30 @@ export const FAMILIES: Record<string, ParentSpec> = {
     defaults: 'site',
     icon: 'family.elevation',
   },
-  elevationData: { family: 'family.elevationData', label: 'Elevation Data', children: ['site-elev-point', 'site-elev-line'], defaults: 'site' },
+  elevationData: {
+    family: 'family.elevationData',
+    label: 'Elevation Data',
+    children: ['site-elev-point', 'site-elev-line', 'site-elev-spline', 'site-elev-region', 'site-terrain-break'],
+    defaults: 'site',
+  },
   terrainModifier: {
     family: 'family.terrainModifier',
     label: 'Terrain Modifier',
     children: ['site-hill', 'site-valley', 'site-raised', 'site-lowered', 'site-flat'],
     defaults: 'site',
   },
-  terrainFeature: { family: 'family.terrainFeature', label: 'Terrain Feature', children: ['site-patio', 'site-path'], defaults: 'site' },
-  driveway: { family: 'family.driveway', label: 'Driveway', children: ['site-driveway'], defaults: 'site' },
-  sidewalk: { family: 'family.sidewalk', label: 'Sidewalk', children: ['site-sidewalk'], defaults: 'site' },
+  terrainFeature: { family: 'family.terrainFeature', label: 'Terrain Feature', children: ['site-patio', 'site-feature-round', 'site-feature-kidney', 'site-hole'], defaults: 'site' },
+  gardenBed: { family: 'family.gardenBed', label: 'Garden Bed', children: ['site-garden-bed', 'site-garden-bed-round', 'site-garden-bed-kidney'], defaults: 'site' },
+  grassRegion: { family: 'family.grassRegion', label: 'Grass Region', children: ['site-grass', 'site-grass-round'], defaults: 'site' },
+  waterFeature: { family: 'family.waterFeature', label: 'Water Feature', children: ['site-pond', 'site-pond-round', 'site-pond-kidney'], defaults: 'site' },
+  terrainWall: {
+    family: 'family.terrainWall',
+    label: 'Terrain Wall and Curb',
+    children: ['site-terrain-wall', 'site-terrain-wall-spline', 'site-retaining-wall', 'site-retaining-wall-curved', 'site-terrain-curb', 'site-terrain-curb-spline'],
+    defaults: 'site',
+  },
+  driveway: { family: 'family.driveway', label: 'Driveway', children: ['site-driveway', 'site-driveway-spline', 'site-driveway-polyline'], defaults: 'site-driveways' },
+  sidewalk: { family: 'family.sidewalk', label: 'Sidewalk', children: ['site-sidewalk', 'site-sidewalk-spline', 'site-sidewalk-polyline', 'site-path', 'site-stepping', 'site-stepping-round'], defaults: 'site-sidewalks' },
   plant: { family: 'family.plant', label: 'Plant', children: ['plants.chooser', 'plants.growth', 'plants.library'], icon: 'family.plant' },
 };
 
@@ -289,7 +303,7 @@ const TERRAIN_ROW2: RowSpec = [
   {
     id: 'terrain',
     label: 'Terrain',
-    items: ['select', F.elevation, F.elevationData, F.terrainModifier, F.terrainFeature, F.driveway, F.sidewalk, F.plant, 'site-property-line', 'site-fence'],
+    items: ['select', F.elevation, F.elevationData, F.terrainModifier, F.terrainFeature, F.gardenBed, F.grassRegion, F.waterFeature, F.terrainWall, F.driveway, F.sidewalk, F.plant, 'site-property-line', 'site-fence'],
   },
   ANNOT,
   MATS,
