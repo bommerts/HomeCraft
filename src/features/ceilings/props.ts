@@ -5,7 +5,7 @@ import type { App } from '../../core/app';
 import { ensureRoomTag, type PlanData, type RoomTag } from '../../core/model';
 import { registerCommand, registerProps, type Field, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import { resolveCeiling, hasRoofOver } from './resolve';
+import { resolveCeiling } from './resolve';
 import { adjustWallsToCeiling } from './walls';
 import { CEILING_TYPES, type CeilingSpec, type CeilingType } from './spec';
 
@@ -93,8 +93,10 @@ function ceilingSection(app: App, roomId: string): PropSection | null {
     });
   }
   if (s.type === 'vaulted' || s.type === 'cathedral') {
-    const roof = s.type === 'cathedral' && hasRoofOver(app, room);
-    if (roof) fields.push({ kind: 'checkbox', label: 'Follow the roof above', value: s.followRoof, set: (v) => edit((spec) => (spec.followRoof = v)) });
+    if (s.type === 'cathedral') {
+      fields.push({ kind: 'checkbox', label: 'Follow the roof above', value: s.followRoof, set: (v) => edit((spec) => (spec.followRoof = v)) });
+      if (s.followRoof && !r.hasRoof) fields.push({ kind: 'info', label: 'Note', value: 'No roof over this room yet: the ceiling uses its own pitch until a roof is built.' });
+    }
     if (!r.followsRoof) {
       fields.push({ kind: 'number', label: 'Pitch', value: s.pitch, min: 0, max: 24, step: 0.5, unit: 'in 12', set: (v) => edit((spec) => (spec.pitch = v)) });
       fields.push({
@@ -107,6 +109,8 @@ function ceilingSection(app: App, roomId: string): PropSection | null {
       if (s.type === 'vaulted') fields.push({ kind: 'checkbox', label: 'Reverse slope', value: s.flip, set: (v) => edit((spec) => (spec.flip = v)) });
     }
     fields.push({ kind: 'info', label: 'Peak height', value: formatLength(r.peak) });
+    if (r.capped === 'roof') fields.push({ kind: 'info', label: 'Note', value: 'Held under the roof: where its own slope would pass through the roof, the ceiling follows the roof.' });
+    else if (r.capped === 'floor') fields.push({ kind: 'info', label: 'Note', value: 'Held under the floor structure of the rooms above.' });
   }
   if (s.type === 'tray') {
     fields.push({ kind: 'length', label: 'Tray inset', value: s.trayInset, min: 1, max: 240, set: (v) => edit((spec) => (spec.trayInset = v)) });
@@ -135,10 +139,6 @@ function ceilingSection(app: App, roomId: string): PropSection | null {
     fields.push({ kind: 'info', label: 'Coffers', value: c?.band ? `${c.nu} × ${c.nv}` : 'Room too small' });
   }
   if (s.type !== 'none') {
-    const level = app.store.level(room.levelId);
-    if (r.floorAbove && level && r.peak > level.height + 0.01 && s.type !== 'tray') {
-      fields.push({ kind: 'info', label: 'Warning', value: `Rises above this floor's ${formatLength(level.height)} ceiling into the floor above.` });
-    }
     const tagId = room.tag?.id;
     fields.push({
       kind: 'material',

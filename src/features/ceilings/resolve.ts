@@ -10,17 +10,17 @@ import { roomKind } from '../../core/registry';
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { roomCeilingHeight } from '../rooms/index';
 import {
-  cathedralField,
+  cathedralPieces,
   cofferLayout,
+  envelopeField,
   flatField,
   liftTriangles,
   maxHeight,
-  roofField,
   roomFrame,
   slopedPeak,
   trayField,
   trayLayout,
-  vaultedField,
+  vaultedPiece,
   type CeilingField,
   type CofferLayout,
   type PlanePiece,
@@ -52,6 +52,12 @@ export interface ResolvedCeiling {
   lowAtMax?: boolean;
   /** Cathedral following roof planes. */
   followsRoof?: boolean;
+  /** Roof planes cover the room. */
+  hasRoof: boolean;
+  /** Peak of a vault's or cathedral's own slope, before the roof and the floor above limit it. */
+  ownPeak: number;
+  /** A sloped ceiling was held under the roof or the floor structure above (its own slope would pass through it). */
+  capped?: 'roof' | 'floor';
   /** Another floor's rooms sit directly above this room. */
   floorAbove: boolean;
 }
@@ -77,8 +83,10 @@ export function resolveCeiling(app: App, room: Room, fresh = false): ResolvedCei
   return r;
 }
 
-/** Roof planes of the room's level, as height pieces relative to its floor. */
-function roofPieces(app: App, room: Room): PlanePiece[] {
+const overlaps = (a: Vec2[], b: Vec2[]): boolean => a.some((p) => pointInPolygon(p, b)) || b.some((p) => pointInPolygon(p, a));
+
+/** The undersides of the roof planes over a room (its level's roof), as height pieces relative to its floor. */
+export function roofPieces(app: App, room: Room): PlanePiece[] {
   const planes = (app.store.data.roofPlanes ?? []) as RoofPlane[];
   if (!Array.isArray(planes) || !planes.length) return [];
   const elev = app.store.elevation(room.levelId);
@@ -87,7 +95,7 @@ function roofPieces(app: App, room: Room): PlanePiece[] {
     if (!pl || pl.levelId !== room.levelId || !Array.isArray(pl.outline) || pl.outline.length < 3) continue;
     if (!pl.up || !pl.baseA || !Number.isFinite(pl.baseHeight) || !Number.isFinite(pl.pitch)) continue;
     // Only planes that cover part of the room.
-    if (!room.inner.some((p) => pointInPolygon(p, pl.outline)) && !pl.outline.some((p) => pointInPolygon(p, room.inner))) continue;
+    if (!overlaps(room.inner, pl.outline)) continue;
     const thick = Number.isFinite(pl.thickness) ? pl.thickness : 0;
     const k = pl.pitch / 12;
     const g = { x: k * pl.up.x, y: k * pl.up.y };
@@ -95,6 +103,22 @@ function roofPieces(app: App, room: Room): PlanePiece[] {
     out.push({ outline: pl.outline, c: c0 - elev - thick, g });
   }
   return out;
+}
+
+/**
+ * The underside of the floor structure above a room, over the rooms of the
+ * floor above (open-below rooms have no floor), as flat height pieces.
+ */
+export function floorAbovePieces(app: App, room: Room): PlanePiece[] {
+  const above = app.store.levelAbove(room.levelId);
+  const level = app.store.level(room.levelId);
+  if (!above || !level) return [];
+  const under = above.elevation - above.floorThickness - level.elevation;
+  if (!Number.isFinite(under)) return [];
+  return app.store
+    .rooms(above.id)
+    .filter((r) => roomKind(r) !== 'open-below' && overlaps(room.inner, r.center))
+    .map((r) => ({ outline: r.center, c: under, g: { x: 0, y: 0 } }));
 }
 
 /** True when the plan has roof planes over this room's level. */
@@ -141,7 +165,20 @@ function compute(app: App, room: Room): ResolvedCeiling {
     noCeilingReason = kind === 'exterior' ? 'Exterior rooms (decks, balconies) have no ceiling.' : 'Attics have no ceiling.';
   }
   const frame = roomFrame(room.inner, spec.direction);
-  const r: ResolvedCeiling = { room, spec, type, noCeilingReason, base, explicit, field: null, frame, peak: base, floorAbove };
+  const sloped = type === 'vaulted' || type === 'cathedral';
+  // A sloped ceiling stays inside the building: under the roof planes over the
+  // room and under the floor structure of any rooms above it (Chief builds
+  // vaults and cathedrals from the roof's underside and ceiling planes, so
+  // walls never rise through the roof).
+  const roof = sloped ? roofPieces(app, room) : [];
+  const floorCaps = sloped ? floorAbovePieces(app, room) : [];
+  const r: ResolvedCeiling = { room, spec, type, noCeilingReason, base, explicit, field: null, frame, peak: base, ownPeak: base, hasRoof: roof.length > 0, floorAbove };
+  const lift = (field: CeilingField): number => maxHeight(liftTriangles(room.inner, [], field), base);
+  const markCapped = (): void => {
+    if (r.peak >= r.ownPeak - 0.5) return;
+    const under = floorCaps[0]?.c;
+    r.capped = under !== undefined && Math.abs(r.peak - Math.max(base, under)) < 0.5 ? 'floor' : 'roof';
+  };
   switch (type) {
     case 'none':
       break;
@@ -151,19 +188,24 @@ function compute(app: App, room: Room): ResolvedCeiling {
     case 'vaulted': {
       const lowAtMax = lowSideAtMax(app, room, frame) !== spec.flip;
       r.lowAtMax = lowAtMax;
-      r.field = vaultedField(frame, base, spec.pitch, lowAtMax);
-      r.peak = slopedPeak(frame, base, spec.pitch, 'vaulted');
+      r.ownPeak = slopedPeak(frame, base, spec.pitch, 'vaulted');
+      r.field = envelopeField([vaultedPiece(frame, base, spec.pitch, lowAtMax), ...roof, ...floorCaps], base);
+      r.peak = lift(r.field);
+      markCapped();
       break;
     }
     case 'cathedral': {
-      const pieces = spec.followRoof ? roofPieces(app, room) : [];
-      if (pieces.length) {
+      if (spec.followRoof && roof.length) {
+        // Flat Ceiling Over This Room unchecked: the ceiling is the underside of the roof.
         r.followsRoof = true;
-        r.field = roofField(pieces, base);
-        r.peak = maxHeight(liftTriangles(room.inner, [], r.field), base);
+        r.field = envelopeField([...roof, ...floorCaps], base);
+        r.peak = lift(r.field);
+        r.ownPeak = r.peak;
       } else {
-        r.field = cathedralField(frame, base, spec.pitch);
-        r.peak = slopedPeak(frame, base, spec.pitch, 'cathedral');
+        r.ownPeak = slopedPeak(frame, base, spec.pitch, 'cathedral');
+        r.field = envelopeField([...cathedralPieces(frame, base, spec.pitch), ...roof, ...floorCaps], base);
+        r.peak = lift(r.field);
+        markCapped();
       }
       break;
     }

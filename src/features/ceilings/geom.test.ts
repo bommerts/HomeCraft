@@ -2,14 +2,17 @@ import { describe, expect, it } from 'vitest';
 import { polygonArea, type Vec2 } from '../../core/geometry';
 import {
   cathedralField,
+  cathedralPieces,
   cofferGrid,
   cofferLayout,
   dominantAxis,
+  envelopeField,
   fieldProfile,
   flatField,
   liftTriangles,
   liftedArea,
   lineIntervals,
+  maxHeight,
   mergeProfiles,
   offsetPolygon,
   profileAt,
@@ -20,6 +23,7 @@ import {
   trayField,
   trayLayout,
   vaultedField,
+  vaultedPiece,
 } from './geom';
 import { fullSpec, sanitizeSpec, type CeilingSpec } from './spec';
 
@@ -230,6 +234,41 @@ describe('roof-following cathedral', () => {
     expect(low.at({ x: 50, y: 10 })).toBeCloseTo(96);
     expect(low.at({ x: 50, y: 60 })).toBeCloseTo(110);
   });
+
+  it('keeps a vault under the roof: its own slope until it meets the roof, then the roof', () => {
+    const f = roomFrame(ROOM, 'auto');
+    // A 3/12 roof underside rising from 100" at y = 0 across the room (heights above the floor).
+    const roof = { outline: rect(240, 192, -24, -24), c: 100, g: { x: 0, y: 0.25 } };
+    const own = vaultedPiece(f, 96, 6, false);
+    const v = envelopeField([own, roof], 96);
+    // The vault (6/12 from 96" at y = 0) meets the 3/12 roof where 96 + y/2 = 100 + y/4: y = 16.
+    expect(v.at({ x: 50, y: 8 })).toBeCloseTo(100);
+    expect(v.at({ x: 50, y: 0 })).toBeCloseTo(96);
+    expect(v.at({ x: 50, y: 100 })).toBeCloseTo(125);
+    const tris = liftTriangles(ROOM, [], v);
+    expect(maxHeight(tris, 96)).toBeCloseTo(136);
+    // Every triangle is planar on the capped field.
+    for (const t of tris) {
+      const c = { x: (t.p[0].x + t.p[1].x + t.p[2].x) / 3, y: (t.p[0].y + t.p[1].y + t.p[2].y) / 3 };
+      const mean = (t.h[0] + t.h[1] + t.h[2]) / 3;
+      expect(v.at(c)).toBeCloseTo(mean, 6);
+    }
+    // The high wall rises only to the roof's underside, never through it.
+    const high = fieldProfile({ x: -3, y: 147 }, { x: 195, y: 147 }, 6, -6, 204, v);
+    expect(Math.max(...high.map((p) => p.y))).toBeCloseTo(100 + 0.25 * 150);
+  });
+
+  it('builds a plain cathedral from two planes, with the ridge and wall creases', () => {
+    const f = roomFrame(ROOM, 'auto');
+    const c = envelopeField(cathedralPieces(f, 96, 6), 96);
+    expect(c.at({ x: 10, y: 72 })).toBeCloseTo(132);
+    expect(c.at({ x: 10, y: 36 })).toBeCloseTo(114);
+    expect(c.at({ x: 10, y: -10 })).toBeCloseTo(96);
+    // A flat floor structure above at 120" caps it.
+    const capped = envelopeField([...cathedralPieces(f, 96, 6), { outline: rect(300, 300, -50, -50), c: 120, g: { x: 0, y: 0 } }], 96);
+    expect(maxHeight(liftTriangles(ROOM, [], capped), 96)).toBeCloseTo(120);
+    expect(capped.at({ x: 10, y: 36 })).toBeCloseTo(114);
+  });
 });
 
 describe('wall top profiles', () => {
@@ -286,5 +325,15 @@ describe('ceiling settings', () => {
     sanitizeSpec(bad);
     expect(bad.type).toBe('flat');
     expect(fullSpec(undefined).adjustWalls).toBe(true);
+  });
+
+  it('follows the roof by default (Flat Ceiling Over This Room unchecked)', () => {
+    expect(fullSpec({ type: 'cathedral' }).followRoof).toBe(true);
+    const own: CeilingSpec = { type: 'cathedral', followRoof: false };
+    sanitizeSpec(own);
+    expect(own.followRoof).toBe(false);
+    const roof: CeilingSpec = { type: 'cathedral', followRoof: true };
+    sanitizeSpec(roof);
+    expect('followRoof' in roof).toBe(false);
   });
 });

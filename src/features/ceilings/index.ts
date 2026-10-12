@@ -5,8 +5,12 @@
 //   to the selected rooms.
 // - The core 'ceilings' 3D builder is replaced (in init, so it wins whatever
 //   the folder load order) by one that builds each type, cut by stairwells.
-// - Walls under vaulted/cathedral ceilings rise to meet them (a wall
-//   top-profile hook); changing a room's ceiling height moves its walls.
+// - A cathedral ceiling is the underside of the roof over the room (Chief:
+//   Flat Ceiling Over This Room unchecked); vaults and own-pitch cathedrals
+//   are held under the roof planes and the floor structure above.
+// - Walls under vaulted/cathedral ceilings rise to meet them, never above
+//   the roof's underside (a wall top-profile hook); changing a room's
+//   ceiling height moves its walls.
 // - The plan shows tray/coffer outlines, vault arrows, ridge lines and a
 //   ceiling note under the room label (layer 'ceiling-lines').
 // - The estimator lists ceiling drywall by type, tray crown and coffer beams.

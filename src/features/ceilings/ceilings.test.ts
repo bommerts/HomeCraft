@@ -1,11 +1,9 @@
 // Ceilings against a real plan store (no DOM): wall heights follow ceiling
 // heights, sloped ceilings raise their walls, and the 3D builder runs.
 
-import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
-import { addWall, emptyPlan, PlanStore, samplePlan, type PlanData } from '../../core/model';
-import type { Build3DContext, MeshMeta } from '../../core/registry';
+import { addWall, emptyPlan, type PlanData } from '../../core/model';
 import '../walls/index';
 import '../rooms/index';
 import './index';
@@ -14,48 +12,7 @@ import { ceilingHeightAt, resolveCeiling } from './resolve';
 import { adjustWallsToCeiling, topProfileHook } from './walls';
 import { applyCeilingType, editCeiling } from './props';
 import { ceilingQuantities } from './estimate';
-
-function fakeApp(data: PlanData = samplePlan()): App {
-  const store = new PlanStore();
-  store.load(data);
-  const app = {
-    store,
-    levelId: store.data.levels[0].id,
-    editor: { zoom: 1 },
-    selection: [] as { type: string; id: string }[],
-    select(sel: { type: string; id: string } | { type: string; id: string }[] | null) {
-      app.selection = sel === null ? [] : Array.isArray(sel) ? sel : [sel];
-    },
-    ui: { toast() {} },
-  };
-  return app as unknown as App;
-}
-
-function fakeCtx(app: App): Build3DContext & { meshes: THREE.Mesh[] } {
-  const meshes: THREE.Mesh[] = [];
-  return {
-    app,
-    plan: app.store.data,
-    store: app.store,
-    shared: new Map(),
-    meshes,
-    add(obj: THREE.Object3D, meta: MeshMeta) {
-      obj.traverse((o) => {
-        if ((o as THREE.Mesh).isMesh) {
-          Object.assign(o.userData, meta);
-          meshes.push(o as THREE.Mesh);
-        }
-      });
-    },
-    mat: () => new THREE.MeshBasicMaterial(),
-    prism: () => null,
-    addBlocker() {},
-    addWalkSurface() {},
-    addLight() {},
-    elevation: (id: string) => app.store.elevation(id),
-    floorHoles: () => [],
-  } as unknown as Build3DContext & { meshes: THREE.Mesh[] };
-}
+import { fakeApp, fakeCtx } from './test-kit';
 
 /** Two rooms side by side: A (0..240) and B (240..360), 120" deep, 6" walls. */
 function twoRooms(): PlanData {

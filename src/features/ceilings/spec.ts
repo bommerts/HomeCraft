@@ -27,7 +27,11 @@ export interface CeilingSpec {
   direction?: CeilingDirection;
   /** Vaulted: put the low side on the opposite wall. */
   flip?: boolean;
-  /** Cathedral: follow the underside of the roof planes over the room when there are any. */
+  /**
+   * Cathedral: follow the underside of the roof planes over the room when
+   * there are any (Chief: Flat Ceiling Over This Room unchecked). Default
+   * true; false uses the cathedral's own pitch (still kept under the roof).
+   */
   followRoof?: boolean;
   /** Tray: width of the flat perimeter band, from the walls to the tray. */
   trayInset?: number;
@@ -71,7 +75,7 @@ export const CEILING_DEFAULTS = {
   pitch: 6,
   direction: 'auto' as CeilingDirection,
   flip: false,
-  followRoof: false,
+  followRoof: true,
   trayInset: 18,
   trayRise: 12,
   traySides: 'vertical' as TraySides,
@@ -103,7 +107,7 @@ export function fullSpec(spec: CeilingSpec | undefined): FullCeilingSpec {
     pitch: finite(s.pitch) ? s.pitch : CEILING_DEFAULTS.pitch,
     direction: s.direction === 'x' || s.direction === 'y' ? s.direction : 'auto',
     flip: !!s.flip,
-    followRoof: !!s.followRoof,
+    followRoof: s.followRoof !== false,
     trayInset: finite(s.trayInset) ? s.trayInset : CEILING_DEFAULTS.trayInset,
     trayRise: finite(s.trayRise) ? s.trayRise : CEILING_DEFAULTS.trayRise,
     traySides: s.traySides === 'sloped' ? 'sloped' : 'vertical',
@@ -135,7 +139,7 @@ export function sanitizeSpec(s: CeilingSpec): void {
   s.beamDepth = clamp(f.beamDepth, 1, 36);
   // Booleans are kept only when they differ from the default.
   if (!s.flip) delete s.flip;
-  if (!s.followRoof) delete s.followRoof;
+  if (s.followRoof !== false) delete s.followRoof;
   if (s.trayRecess !== false) delete s.trayRecess;
   if (!s.trayCrown) delete s.trayCrown;
   if (s.adjustWalls !== false) delete s.adjustWalls;
