@@ -403,7 +403,8 @@ Notes on some of these:
   at their default thickness keep `typeAuto: 'exterior'` or `'interior'`.
   A typed length or Enter Coordinates draws a wall down to 1" at any zoom
   (a click needs half the thickness and 4 screen px), and a wall drawn
-  where walls already run changes nothing (`coveredAlong`).
+  where walls already run changes nothing (`coveredAlong`; continuous
+  drawing still goes on from its end).
   Editing (Chief's open-polyline editing; anchors.ts `segmentMoves`,
   `followTurnedWalls`, `TurnedCorners`): walls joined end to end to a moved,
   nudged or turned wall extend or contract along their own lines. A joined
