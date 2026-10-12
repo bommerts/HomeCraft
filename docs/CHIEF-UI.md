@@ -15,7 +15,8 @@ of them and was checked by a script against the live registries.
 | Tag | Meaning |
 |---|---|
 | **[M p.N]** | Read in the *Chief Architect Premier X18 Reference Manual*, page N (`pdf/chief-architect-x18-reference-manual.txt`). |
-| **[T]** | Read in the X18 *Tutorial Guide* (`pdf/x18-tutorial.txt`). Its "Hotkeys used in this chapter" boxes are our only written list of default hotkeys. |
+| **[T]** | Read in the X18 *Tutorial Guide* (`pdf/x18-tutorial.txt`). Its "Hotkeys used in this chapter" boxes list some default hotkeys. |
+| **[H]** | Read in X18's installed default hotkey file (`Hotkeys/UserHotkeys.xml`), joined by key with Chief's public default-hotkey list for the command names. The complete list of default keys (§5.1). |
 | **[N]** | Read in the X18 new-features list, changelog or update notes. |
 | **[I]** | **Inferred.** Not stated in the texts we have. It comes from familiarity with the Chief X-series UI (screenshots, earlier versions) or is a design decision made here. Check it against the running product when you can. Where an [I] item is a *decision* rather than a recollection, it says so. |
 
@@ -203,7 +204,7 @@ object or edit handle opens Help on that topic [M p.33].
 - Show `MISSING (skip)` items **disabled** (greyed) so the menus look like Chief's. Hide only items marked *hidden*. `MISSING (cheap)` items are disabled until someone builds them.
 - Each item shows its toolbar icon on the left, if it has one [M p.18, p.125] (Preferences > Appearance > Menus > Show Icons). The hotkey is right-aligned. A submenu shows ▸.
 - Separators are shown as `———`.
-- Hotkeys in **bold** are Chief defaults confirmed in [M]/[T]. Others are [I] or ours.
+- Hotkeys in **bold** are Chief defaults confirmed in [M]/[T]/[H]. Others are [I] or ours. §5.1 is the complete default list.
 
 ### 2.1 File
 
@@ -228,7 +229,7 @@ object or edit handle opens Help on that topic [M p.33].
 | Close All Views | | MISSING (cheap) |
 | ——— | | |
 | Save | **Ctrl+S** [M p.70][T] | → `file.save` |
-| Save As… | Ctrl+Shift+S (ours) | → `file.saveAs` |
+| Save As… | (none: Ctrl+Shift+S is Build Framing [H]) | → `file.saveAs` |
 | Save Thumbnail Image | | MISSING (skip) |
 | Backup Entire Plan… | | MISSING (cheap: save a copy with embedded textures) |
 | Manage Auto Archives… | | MISSING (cheap: list the autosave snapshot(s) and restore) |
@@ -292,9 +293,9 @@ object or edit handle opens Help on that topic [M p.33].
 | Cut | **Ctrl+X** [M p.198] | → `edit.cut` |
 | Copy | **Ctrl+C** [M p.198] | → `edit.copy` |
 | Paste ▸ Paste | **Ctrl+V** [M p.198] | → `edit.paste`. Chief enters *Paste mode*: you then click where to paste [M p.198]. Match this. |
-| Paste ▸ Paste Hold Position | **Alt+Shift+V** [T] | MISSING (cheap: paste with delta 0 on the current floor) |
-| Paste ▸ Paste Special… | | MISSING (skip) |
-| Paste ▸ Duplicate | Ctrl+D (ours) | → `edit.duplicate` (OURS) |
+| Paste ▸ Paste Hold Position | **Ctrl+Alt+V** [H] (the tutorial shows Alt+Shift+V, which X18's file gives to Paste Special) | → `edit.pasteHold` |
+| Paste ▸ Paste Special… | **Alt+Shift+V** [H] | MISSING (skip; greyed as `edit.pasteSpecial`) |
+| Paste ▸ Duplicate | (none: Ctrl+D is Make Parallel/Perpendicular [H]) | → `edit.duplicate` (OURS) |
 | Delete | **Delete** [M p.170] | → `edit.delete` |
 | Delete Objects… | | MISSING (cheap: dialog of object categories and a scope (room / floor / all) → `entityTypes.remove`) |
 | ——— | | |
@@ -305,7 +306,7 @@ object or edit handle opens Help on that topic [M p.33].
 | ——— | | |
 | Edit Behaviors ▸ Default · Alternate · Move · Resize · Concentric · Fillet · ——— · Connect CAD Segments · Rotate/Resize About Current Point | | MISSING (cheap for Default / Alternate / Move; skip the rest). See §6. |
 | Arc Creation Modes ▸ Free Form Arc · Center/Radius/End · Start/End/On Arc · Start/Tangent/End · Arc About Center | | → `cad.arcMode.free\|center\|startEndOn\|tangent\|about` (preference `arcCreationMode`, Free Form by default; CAD > Arcs > Draw Arc follows it) |
-| Snap Settings ▸ Object Snaps · Angle Snaps · Grid Snaps · Bumping/Pushing (each lists its hotkey on the right [M p.190]) | Angle **F10** [T], Grid **Ctrl+F9** [M p.194] | MISSING (cheap: global toggles fed into `SnapOptions`; also add toolbar toggles) |
+| Snap Settings ▸ Object Snaps · Angle Snaps · Grid Snaps · Bumping/Pushing (each lists its hotkey on the right [M p.190]) | Grid **Ctrl+F9** [M p.194][H] (the tutorial names F10 for Angle Snaps; X18's file has no F10 key) | MISSING (cheap: global toggles fed into `SnapOptions`; also add toolbar toggles) |
 | ——— | | |
 | Find/Replace Text… | | → `edit.findReplace` (text, callouts, markers, notes, schedules, revision clouds and dimension text) |
 | Replace Fonts… · Start Dictation (Mac) | | MISSING (skip) |
@@ -518,7 +519,7 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Active View ▸ Save Active View As… | | → `cameras.save` |
 | New Plan View | | MISSING (cheap: another Floor Plan tab) |
 | Active Defaults… · Default Sets… | | MISSING (skip) |
-| ——— **Floor/Reference Display ▸** Up One Floor | (PageUp, ours) | → `levels.up` |
+| ——— **Floor/Reference Display ▸** Up One Floor | **Shift+N** [H] (PageUp kept) | → `levels.up` |
 | Down One Floor | (PageDown, ours) | → `levels.down` |
 | Change Floor/Reference… | | MISSING (cheap: dialog picking the current floor and the reference floor) |
 | Reference Display | **F9** [T] | MISSING (cheap: the editor already draws a `ghost` level; make it a toggle) |
@@ -706,7 +707,7 @@ These are the Window and Zoom tools [M p.181–186].
 
 | Item | Hotkey | Mapping |
 |---|---|---|
-| Launch Help | **F1** [M p.33][T] | MISSING (cheap: open bundled docs; with a selection, open its topic). Today F1 runs `help.keys`, which moves to Tools > Toolbars and Hotkeys > Create Hotkey List. |
+| Launch Help | **F1** [M p.33][T] | → `help.launch` (F1); the hotkey list (`help.keys`) is Tools > Toolbars and Hotkeys > Create Hotkey List. |
 | View Reference Manual · View Tutorial Guide · View Online Help Videos | | MISSING (cheap: links to our docs; skip the videos) |
 | ——— Technical Support · ChiefTalk · Export Logs | | MISSING (skip; Export Logs is cheap in Electron) |
 | Download Program Updates | | MISSING (skip) |
@@ -788,7 +789,7 @@ and a dark set (X18 ships dark-mode toolbar images [N]).
 | 24 | **Cross Section/Elevation ▸** Cross Section/Elevation · Back Clipped Cross Section · Wall Elevation · Front · Back · Left · Right · All Elevations | `section`, MISSING, `wall-elevation`, `cameras.elevationFront`…`All` | house front elevation with a red section arrow / camera-line symbol |
 | 25 | Send to Layout | `layout.addPlan` / `layout.add3d` | sheet with a title block and an arrow going in |
 | 26 | Object Snaps | MISSING (cheap) | magnet over a square endpoint marker |
-| 27 | Angle Snaps (F10) | MISSING (cheap) | protractor arc with a 15° ray |
+| 27 | Angle Snaps | MISSING (cheap) | protractor arc with a 15° ray |
 | 28 | Grid Snaps (Ctrl+F9) | MISSING (cheap) | dotted grid with a point snapped on it |
 | 29 | Saved Plan View ▾ (drop-down [M p.159]) | MISSING (cheap: lists saved plan views; the tab title follows) | text drop-down |
 | 30 | **Tool Search** (right-aligned text field, about 180 px) | Agent B | magnifier glass inside the field, placeholder "Search" |
@@ -857,7 +858,7 @@ The behaviour is [M p.19].
 - A text field in the default configuration, **right-aligned on row 1** [I].
 - Typing opens a **drop-down list under the field** that updates as you type. It matches **tool names and tool descriptions**.
 - Clicking a result activates that tool or runs that command.
-- A custom hotkey can focus the field. **Decision [I]:** default **Ctrl+F**. Chief ships no default for this, and Ctrl+F is free.
+- A custom hotkey can focus the field. Chief ships no default for this, and neither do we: Ctrl+F is X18's Build Foundation [H].
 - In Child Tool Palette mode, results include parent tools. Clicking a parent shows its family in the palette. In Drop Down mode, parents are excluded [M p.20].
 - **Our data:** search `commands` and `tools`, using their label plus a new optional `description` field. Each result row shows the icon, the label, the menu path in grey ("Build › Door") and the hotkey on the right. Keyboard: ↑ ↓ to move, Enter to run, Esc to close.
 
@@ -940,7 +941,7 @@ These appear between rows 11 and 12 above.
 
 | Object (our entity type) | Chief buttons [M] | Mapping / support |
 |---|---|---|
-| **Wall** (`wall`) | **Add Break** (hotkey **3** [T]; legacy Break Wall **Ctrl+B** [M p.375]) | cheap: `splitWall` exists in `core/model.ts` |
+| **Wall** (`wall`) | **Add Break** (hotkey **3** [T][H]; the legacy Wall Break tool, which needs no selection, is **Ctrl+B** [M p.375][H]) | → `edit.addBreak`; Ctrl+B → tool `edit-break-wall` |
 | | **Reverse Layers** | → `wallTypes.reverseLayers` |
 | | **Edit Wall Intersections** · Reset Wall Layer Intersections | MISSING (skip) |
 | | **Make Parallel/Perpendicular** | see §4.2 |
@@ -1014,118 +1015,247 @@ These appear between rows 11 and 12 above.
 
 ### 5.1 Chief X18 defaults
 
-**Confirmed defaults.** Each key below was read in the manual or the tutorial.
-Anything not listed has **no default hotkey** in our Chief keymap. Chief lets
-users add custom hotkeys to almost any command, including the Defaults dialogs
-[M p.168–170].
+**The default keys are X18's own.** They come from the hotkey file X18
+installs, `Hotkeys/UserHotkeys.xml` (129 command numbers on 125 keys),
+joined by key with Chief's public default-hotkey list for the command names
+**[H]**. The number in brackets is the X18 command number. The manual and
+the tutorial confirm many of them ([M], [T]). Chief has **many single-letter
+defaults** (W Draw Line, Q Roof Plane, T Soffit, the 3D camera letters...);
+an earlier version of this section said it had none, which was wrong.
+
+Our keymap is `CHIEF_KEYMAP` in `core/ui/hotkeys.ts`. An id nobody has
+registered yet keeps its key reserved and shows greyed in the menus with
+its hotkey. *Where* is Chief's "Tool Available In": keys of tools and Edit
+Toolbar actions work where the tool or action does; the others work in
+every view unless a view is named.
+
+**File**
+
+| Key | Command (Chief) [n] | Where | Our id |
+|---|---|---|---|
+| **Ctrl+N** | New Plan [101, 23958] | | `file.new` |
+| **Ctrl+Shift+N** | New Layout [23959] (name inferred from the number) | | `file.newLayout` |
+| **Ctrl+O** | Open Plan [102] | | `file.open` |
+| **Ctrl+S** | Save [105] [M p.70] | | `file.save` |
+| **Ctrl+W** | Close View [115] [M p.187] | | `window.closeView` (`cameras.exitView`) |
+| **Shift+F3** | Import Drawing (DWG, DXF) [263] | | `cad.import` |
+| **Shift+F4** | Export Current View (DWG, DXF) [106] | | `cad.exportDxf` |
+| **Ctrl+U** | Send to Layout [112] | | `layout.sendToLayout` |
+| **Ctrl+P** | Print [109] | | `layout.print` |
+| **Alt+F2** | Print Preview [20105] | | `file.printPreview` |
+
+**Edit**
+
+| Key | Command (Chief) [n] | Where | Our id |
+|---|---|---|---|
+| **Ctrl+Z / Ctrl+Y** | Undo [655] / Redo [667] [M p.316] | | `edit.undo` / `edit.redo` |
+| **Ctrl+X / Ctrl+C / Ctrl+V** | Cut / Copy / Paste [20194–20196] [M p.198] | | `edit.cut` / `edit.copy` / `edit.paste` |
+| **Ctrl+Alt+V** | Paste Hold Position [20199] (the tutorial shows Alt+Shift+V; the X18 file wins) | | `edit.pasteHold` |
+| **Alt+Shift+V** | Paste Special [20200] | | MISSING (`edit.pasteSpecial`, greyed) |
+| **Ctrl+Alt+C** | Copy/Paste edit tool [652] | selection | edit tool `edit.copyPaste` |
+| **Del** | Delete [654] (cannot be reassigned [M p.170]) | | `edit.delete` |
+| **Ctrl+Space** | Delete Objects [644] | plan, 3D | `edit.deleteObjects` |
+| **Ctrl+A** | Select All [23428] [M p.261] | | `edit.selectAll` |
+| **Space** | Select Objects [359] [M p.258][T] | every view | tool `select` |
+| **Tab** | Select Next Object [650] [M p.258]; while drawing: Enter Coordinates [T][M p.196] | plan | edit tool `edit.selectNext`; the wall tools |
+| **Ctrl+J** | Select Same Type [675] | | MISSING (`edit.selectSameType`) |
+| **Ctrl+E** | Open Object [651] [T] | | `edit.openObject` |
+| **Ctrl+H** | Edit Area [646] | | MISSING (`edit.area`) |
+| **Ctrl+D** | Make Parallel/Perpendicular [237] | plan, a wall selected | edit tool `edit.parallel` |
+| **Ctrl+G** | Center Object [663] | plan, selection | edit tool `edit.center` |
+| **Shift+F8** | Edit Object Parts [499] | | MISSING (`edit.objectParts`) |
+| **Ctrl+F9** | Grid Snaps [880] [M p.194] | | `tools.gridSnaps` |
+| **1** | Clear Snaps [20223] (also the hold key that clears extension anchors) | | MISSING (`snaps.clear`) |
+| **[ / ] / \\** | Tangent / Perpendicular / Orthogonal Extensions [20099–20101] | | MISSING (`snaps.*Extensions`) |
+| **~** | Preferences [439] | | `edit.prefs` |
+
+**Default Settings**
+
+| Key | Command (Chief) [n] | Our id |
+|---|---|---|
+| **Ctrl+Shift+R** | General Plan/Layout Defaults [511] | MISSING (`defaults.generalPlan`) |
+| **Alt+Q** | General Wall Defaults [20168] (no menu item; "press Alt+Q", manual *Wall, Railing and Fencing Defaults*) | `defaults.generalWall` (hotkey only) |
+| **Ctrl+Shift+Y** | Floor Defaults [518] | `levels.settings` |
+| **Ctrl+Shift+U** | Foundation Defaults [519] | `defaults.foundation` (hotkey only) |
+| **Ctrl+Shift+I** | Electrical Defaults [520] | `electrical.defaults` |
+| **Ctrl+Shift+T** | All Cabinet Defaults [516] | `cabinets.defaults` |
+| **Ctrl+Shift+P** | Material Defaults [573] | MISSING (`defaults.material`) |
+| **Ctrl+1** | 3D View Defaults [426] | `cameras.viewDefaults` |
+
+**Build**
+
+| Key | Command (Chief) [n] | Where | Our id |
+|---|---|---|---|
+| **Shift+Q** | Straight Exterior Wall [23754] | plan | tool `wall` |
+| **Ctrl+B** | Wall Break, the legacy tool: breaks walls without a selection and stays active [367] [M p.375] | plan | tool `edit-break-wall` (hotkey only) |
+| **3** | Break Line = the Add Break edit tool [275] [T] | plan, a wall or CAD object selected | edit tools `edit.addBreak` / `cad.addBreak` |
+| **Ctrl+F3** | CAD to Walls [668] | | `cad.toWalls` |
+| **Shift+E** | Hinged Door [335] | plan, 3D | tool `door` |
+| **Shift+W** | Window [341] | plan, 3D | tool `window` |
+| **Shift+T / Ctrl+T** | Base Cabinet [330] / Wall Cabinet [332] | plan, 3D | tools `cabinet-base` / `cabinet-wall` |
+| **T** | Soffit [20093] | plan | tool `soffit` |
+| **Shift+Y** | Straight Stairs [546] | plan | tool `stair-straight` |
+| **Q** | Roof Plane [230] | plan | tool `roof-plane` |
+| **2** | Join Roof Planes [231] [T] | plan, a roof plane selected | edit tool `roofs.join` |
+| **Ctrl+R** | Build Roof [380] [T] | | `roofs.build` |
+| **Ctrl+Shift+S** | Build Framing [382] | | `framing.settings` |
+| **Ctrl+F** | Build Foundation [21000] | | `foundation.build` |
+| **Shift+X** | Build New Floor [680] | | `levels.addAbove` |
+| **F12** | Rebuild Walls/Floors/Ceilings [479] | | `build.rebuild` |
+
+**CAD**
+
+| Key | Command (Chief) [n] | Where | Our id |
+|---|---|---|---|
+| **W** | Draw Line [360] | plan; layout | tool `cad-line`; `layout.draw.line` |
+| **E** | Draw Arc [203] | plan | tool `cad-arc` |
+| **K** | Circle [207] | plan; layout | tool `cad-circle`; `layout.draw.circle` |
+| **Shift+P** | Rectangular Polyline [218] | plan; layout | tool `cad-rect`; `layout.draw.rect` |
+| **Y** | Text [460] | plan; layout | tool `text`; `layout.draw.text` |
+| **Alt+A** | Text Line with Arrow [20092] | plan | tool `arrow` |
+| **Alt+L** | Leader Line [20229] | plan | tool `leader-line` |
+| **Shift+A** | Auto Exterior Dimensions [648] | plan | `annotate.autoExterior` |
+| **V** | CAD Block Management [471] | | `cad.blockManagement` |
+| **Shift+V** | CAD Detail Management [409] | | MISSING (`cad.detailManagement`) |
+
+**Tools**
+
+| Key | Command (Chief) [n] | Where | Our id |
+|---|---|---|---|
+| **Ctrl+L** | Library Browser [438] [M p.990][T] | | `window.side.library-browser` (`interior.library`) |
+| **Shift+N / Shift+M** | Up One Floor [241] / Down One Floor [240] | plan, 3D | `levels.up` / `levels.down` |
+| **Shift+N / Shift+M** | Page Up [20057] / Page Down [20056] [M p.1417] | layout | `layout.prevSheet` / `layout.nextSheet` |
+| **F9** | Reference Floor Display [410] [T] | | `levels.reference` |
+| **Ctrl+Shift+G** | Change Floor/Reference [685] | | `levels.change` |
+| **\`** | Display Options [406] | | `window.side.layers` |
+| **Ctrl+M** | Master List [569] | | `estimating.prices` |
+
+**3D**
+
+| Key | Command (Chief) [n] | Where | Our id |
+|---|---|---|---|
+| **Shift+J** | Full Camera [431] | plan | tool `camera` |
+| **Shift+K** | Perspective Full Overview [395] | plan, 3D | `cameras.perspectiveOverview` |
+| **H** | Orthographic Full Overview [713] | plan, 3D | `cameras.orthoOverview` |
+| **Shift+G** | Orthographic Floor Overview [714] | plan, 3D | `cameras.orthoFloorOverview` |
+| **Shift+H** | Cross Section/Elevation [716] | plan | tool `section` |
+| **Shift+F12** | Backclipped Cross Section [717] | plan | tool `section-back-clipped` |
+| **Shift+C** | Plan Materials [570] | | `materials.planMaterials` |
+| **Alt+O / Alt+P / Alt+D / Alt+T** | Mouse-Orbit / Mouse-Pan / Mouse-Dolly / Mouse-Tilt Camera [820–822, 20185] | 3D | `view3d.orbit` / `.pan` / `.dolly` / `.mouseTilt` |
+| **Alt+Shift+O / T / D / P** | Keyboard-Orbit / Tilt / Dolly / Pan Camera [20187–20190] | 3D | `view3d.keyOrbit` / `.keyTilt` / `.keyDolly` / `.keyPan` |
+| **Ctrl+Alt+S** | Start Camera Spin [20150]; Esc stops it [M Repositioning Cameras] | camera views and overviews | `view3d.spin` (hotkey only) |
+| **F, B, L, R, U, D** | Move Camera Forward, Backward, Left, Right, Up, Down [490–497] | 3D | `view3d.moveForward` ... `view3d.moveDown` |
+| **I / O** | Move Camera In / Out [472, 473] | 3D | `view3d.orbitIn` / `view3d.orbitOut` |
+| **Shift+B, L, R, U, D, I, O** | The same moves; Chief redraws only when Shift is released [23466–23472] [M Repositioning Cameras] | 3D | the same ids (we redraw each time) |
+
+**View, Window, Help**
+
+| Key | Command (Chief) [n] | Our id |
+|---|---|---|
+| **F5** | Refresh Display [400] [M p.219] | `view.refresh` |
+| **F8** | Color [427] | `view.color` |
+| **Shift+F9** | Reference Grid [20108] | `view.grid` |
+| **Alt+F3** | Drawing Sheet [20064] | `view.drawingSheet` |
+| **Shift+Z** | Zoom [401] | tool `window-zoom` |
+| **Num + / Num -** | Zoom In [590] / Zoom Out [403] (names inferred from the numbers) | `window.zoomIn` / `window.zoomOut` |
+| **F6** | Fill Window [404] [M p.185][T] | `window.fillWindow` |
+| **Shift+F6** | Tile Vertically [4005] [M p.182][T] | `window.tileV` |
+| **F7** | Swap Views [434] [M p.182] | `window.swap` |
+| **Ctrl+Tab / Ctrl+Shift+Tab** | Select Next / Previous Tab [M p.182][T] | `window.nextTab` / `window.prevTab` |
+| **F1** | Launch Help (context-sensitive) [M p.33][T] | `help.launch` |
+
+**Editor keys** (not in the keymap; the plan editor handles them):
 
 | Key | Command (Chief) | Source | Our id |
 |---|---|---|---|
-| **Space** | Select Objects | [M p.258][T] | tool `select` |
-| **Esc** | Cancel Selection / Previous Command: cancels the selection or the action in progress; with nothing to cancel, reactivates the previous tool | [M p.169] | editor (Agent E) |
-| **Shift+Esc** | Next Command (walks forward through up to 100 recent tools) | [M p.169] | MISSING (cheap) |
-| **Tab** | Select Next Object (with a selection) | [M p.258][T] | MISSING (cheap) |
-| **Tab** while drawing or moving | Enter Coordinates dialog | [T][M p.196] | MISSING (cheap: we have a length-entry box; becomes a dialog) |
-| **Ctrl+Z** / **Ctrl+Y** | Undo / Redo | [M p.316] | `edit.undo` / `edit.redo` |
-| **Ctrl+X / Ctrl+C / Ctrl+V** | Cut / Copy / Paste | [M p.198] | `edit.cut` / `edit.copy` / `edit.paste` |
-| **Alt+Shift+V** | Paste Hold Position | [T] | MISSING (cheap) |
-| **Delete** | Delete (cannot be reassigned) | [M p.170] | `edit.delete` |
-| **Ctrl+A** | Select All | [M p.261] | `edit.selectAll` |
-| **Ctrl+E** | Open Object | [T] | Open Object (Agent B/D) |
-| **Ctrl+S** | Save | [M p.70][T] | `file.save` |
-| **Ctrl+W**, **Ctrl+F4** | Close View | [M p.187] | `cameras.exitView` (generalised) |
-| **Ctrl+Tab / Ctrl+Shift+Tab** | Select Next / Previous Tab | [M p.182][T] | Agent C |
-| **Ctrl+L** | Library Browser | [M p.990][T] | `interior.library` |
-| **Ctrl+R** | Build Roof | [T] | `roofs.build` |
-| **Ctrl+U** | Send to Layout | [T] | `layout.addPlan` / `layout.add3d` |
-| **Ctrl+B** | Break Wall (legacy tool) | [M p.375] | Add Break (cheap) |
-| **Ctrl+F9** | Grid Snaps toggle | [M p.194] | MISSING (cheap) |
-| **F10** | Angle Snaps toggle | [T] | MISSING (cheap) |
-| **F1** | Launch Help (context-sensitive) | [M p.33][T] | MISSING (cheap) |
-| **F5** | Refresh Display | [M p.219] | MISSING (cheap) |
-| **F6** | Fill Window | [M p.185][T] | `view.fit` / `view.frame3d` |
-| **Shift+F6** | Tile Vertically | [M p.182][T] | `view.split` |
-| **F7** | Swap Views | [M p.182] | Agent C |
-| **F9** | Reference Display | [T] | MISSING (cheap) |
-| **Shift+N / Shift+M** | Layout Page Up / Page Down | [M p.1417] | `layout.prevSheet` / `layout.nextSheet` |
-| **Ctrl+Alt+S** | Spin the 3D view (Esc stops it) | [M p.1160] | MISSING (cheap) |
-| **2** | Join Roof Planes (edit tool) | [T] | MISSING |
-| **3** | Add Break (edit tool) | [T] | Add Break (cheap) |
+| **Esc** | Cancel Selection / Previous Command [20151]: cancels the selection or the action in progress; with nothing to cancel, reactivates the previous tool | [M p.169] | editor |
+| **Shift+Esc** | Next Command [20142] (walks forward through up to 100 recent tools) | [M p.169] | editor |
 | **Arrow keys** | Nudge the selection by the Snap Unit. With nothing selected: pan in plan, move the camera in 3D | [M p.237, p.1163] | editor |
 | **Shift+Arrow** | Nudge Further (Reference Grid size). X18: nudges by the grid. With nothing selected in plan: scroll the view | [M p.185, p.237][N] | editor |
 | Enter | Closes most dialogs and applies (OK) | [M p.24] | dialogs |
 | Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+F6 / Ctrl+Shift+F6) **inside dialogs** | next / previous panel | [M p.20] | Agent D |
 
-**Hold-keys while dragging an edit handle or drawing.** These are temporary edit behaviours [M p.253–256, p.190–192]:
+**Reserved keys whose command we cannot name** (in the X18 file, not in the
+public list): L in plan [202], Shift+S [505], Ctrl+K [676], Ctrl+0 [683],
+J [873], P [20043]. Nothing else may bind them.
+
+**Not X18 defaults** (they appear only in public lists, not in the X18 file;
+never bound): 4–9 snap toggles, F10 Angle Snaps (the tutorial names it; F10
+is also Windows' menu-bar key), F11 Bumping/Pushing, Shift+F11 Object Snaps,
+N/W field of view, - and / zoom, Alt+F, Alt+I, Ctrl+Shift+Q. Save As,
+Duplicate, Tool Search, Default Settings and Auto Interior Dimensions have
+no default key.
+
+**Extra keys we keep** (bound, never shown in menus, none of them an X18
+key): Ctrl+Shift+Z redo, Backspace delete, PageUp / PageDown floor up /
+down, Ctrl+F4 close view, the layout's - = + and Home zoom, the Materials
+List's Ctrl+F find, the walk-through's W A S D.
+
+**Hold-keys while dragging an edit handle or drawing.** These are temporary edit behaviours [M p.253–256, p.190–192]. While a mouse button is held in a drag, draw or marquee, the key router never runs a hotkey for a letter, digit, Space, Del, Tab, Enter or Ctrl+Z / Ctrl+Y (so holding Shift and pressing Z mid-drag is not Zoom); the active tool still gets typed lengths and Tab first, and Esc still cancels.
 
 | Hold | Effect | Our support |
 |---|---|---|
-| Ctrl | unrestricted movement (no snaps, no bumping) | partly: our Shift does "free" today; switch it to Ctrl (Agent E) |
-| Shift | restrict angles to 90°/45° (Restrictive Angle Snaps) | ours already snaps at 15°; Shift → 45/90 |
-| Alt (or right mouse button) | Alternate edit behaviour; continuous drawing | MISSING (cheap) |
+| Ctrl | unrestricted movement (no snaps, no bumping) | editor |
+| Shift | restrict angles to 90°/45° (Restrictive Angle Snaps) | editor |
+| Alt (or right mouse button) | Alternate edit behaviour; continuous drawing. Alt tapped during a drag never focuses the menu bar | MISSING (cheap) |
 | Z or / | Move edit behaviour | MISSING (cheap) |
 | Alt+Z or Alt+/ | Default edit behaviour | MISSING (cheap) |
 | X or . | Resize | MISSING (skip) |
 | C | Concentric | MISSING (skip) |
 | F | Fillet | MISSING (skip) |
-| S | suspend Object Snaps (extension snaps still work) | MISSING (cheap) |
+| S | suspend Object Snaps (extension snaps still work) | editor |
 | 1 | clear extension anchors | MISSING (cheap) |
-| any two mouse buttons | cancel the operation (same as Esc) | MISSING (cheap) |
+| any two mouse buttons | cancel the operation (same as Esc) | editor |
 
-**Likely defaults that are not confirmed in our texts** [I]. Add them unless someone finds a contradicting screenshot:
+### 5.2 Conflicts with our earlier keys, and the decision
 
-| Key | Command |
-|---|---|
-| Ctrl+N | New Plan |
-| Ctrl+O | Open Plan |
-| Ctrl+P | Print |
-| Alt+F4 | Exit (system) |
-| Ctrl+F | Focus Tool Search (our decision; Chief has no default) |
+**Chief wins.** Every key X18 uses means what it means in X18, in the views
+where X18 uses it. Our earlier keys that X18 does not use stay available as
+the opt-in hotkey preset *"Classic Open 3D House Designer keys"* (pref
+`hotkeyPreset: 'classic'`), only in the Floor Plan and only when they are not
+X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 
-### 5.2 Conflicts with our current keys, and the decision
-
-**Chief wins.** Every single-letter tool key we have today is removed from the
-**default** keymap. Chief has no single-letter defaults for drawing tools, and
-it uses letters and digits as *hold* modifiers. The old keys remain available
-as an opt-in hotkey preset, *"Classic Open 3D House Designer keys"*, in
-Tools > Toolbars and Hotkeys > Customize Hotkeys. The preset never assigns
-S, F, Z, X or C. Those stay hold-keys.
-
-| Our key today | Ours | Chief meaning | Decision |
+| Our key before | Ours | X18 meaning | Decision |
 |---|---|---|---|
-| V | Select Objects | none | **Space** is Select Objects; V is unassigned |
-| W | Wall | none | unassigned (classic preset only) |
-| I | Interior Wall | none | unassigned (classic preset only) |
-| D | Door | none | unassigned (classic preset only) |
-| N | Window | Shift+N = Layout Page Up | unassigned; Shift+N is Page Up |
-| O | Empty Opening | none | unassigned (classic preset only) |
-| S | Straight Stair | hold S = suspend Object Snaps | **Chief**: S is a hold-key; not in the classic preset |
-| B | Base Cabinet | Ctrl+B = Break Wall | unassigned (classic preset only) |
-| E | Outlet | Ctrl+E = Open Object | unassigned (classic preset only) |
-| P | Material Painter | none | unassigned (classic preset only) |
-| M | Manual Dimension | Shift+M = Layout Page Down | unassigned; Shift+M is Page Down |
-| T | Text | none | unassigned (classic preset only) |
-| R | Rotate 90° (editor) | none | removed; rotation uses the Rotate handle or Transform/Replicate (preset button "Rotate 90°") |
-| F / Shift+F | Flip hinge / flip swing | hold F = Fillet | **Chief**: removed; Change Opening/Hinge Side and Change Swing Side are on the door Edit Toolbar |
-| 1–5 | Plan / Split / 3D / Walk / Layout layouts | 1 = clear anchors, 2 = Join Roof Planes, 3 = Add Break | **Chief**: removed; layouts become tabs and tiling (§1.3) |
-| Home | Fit plan | none | removed; **F6** Fill Window |
-| F1 | Keyboard Shortcuts | Launch Help | **Chief**: F1 = Help; the shortcut list moves to Tools > Toolbars and Hotkeys > Create Hotkey List |
-| Space (hold + drag) | Pan | Space = Select Objects | **Chief**: middle-drag pans; Space selects the tool |
+| V | Select Objects | CAD Block Management | **X18**; Space is Select Objects |
+| W | Wall | Draw Line | **X18**; Shift+Q is Straight Exterior Wall |
+| I | Interior Wall | Move Camera In (3D only) | classic preset, plan only |
+| D | Door | Move Camera Down (3D only) | classic preset, plan only; Shift+E is Hinged Door |
+| N | Window | none (Shift+N is Up One Floor) | classic preset; Shift+W is Window |
+| O | Empty Opening | Move Camera Out (3D only) | classic preset, plan only |
+| S | Straight Stair | hold S = suspend Object Snaps | never bound; Shift+Y is Straight Stairs |
+| B | Base Cabinet | Move Camera Backward (3D only) | classic preset, plan only; Shift+T is Base Cabinet |
+| E | Outlet | Draw Arc | **X18** |
+| P | Material Painter | reserved [20043] | never bound |
+| R / Shift+R | Rotate 90° (editor) | Move Camera Right (3D only) | classic preset, plan only; otherwise the Rotate handle or Transform/Replicate |
+| F / Shift+F | Flip hinge / flip swing | hold F = Fillet; F = Move Camera Forward (3D) | removed; Change Opening/Hinge Side and Change Swing Side are on the door Edit Toolbar |
+| 1–3 | Plan / Split / 3D layouts | 1 Clear Snaps, 2 Join Roof Planes, 3 Add Break | **X18**; layouts are tabs and tiling (§1.3) |
+| 4 / 5 | Walk / Layout | none | classic preset |
+| Home | Fit plan | none | classic preset; **F6** Fill Window |
+| F1 | Keyboard Shortcuts | Launch Help | **X18**; the list is Tools > Toolbars and Hotkeys > Create Hotkey List |
+| Space (hold + drag) | Pan | Space = Select Objects | **X18**: middle-drag pans (plan and layout) |
 | Right-drag | Pan | right-click = select + contextual menu; right-drag = Alternate behaviour | **Chief** (§6) |
 | Shift (while drawing) | Free angle | Shift = restrict to 90°/45°; Ctrl = unrestricted | **Chief** |
-| PageUp / PageDown | Floor up / down | no default | **kept** as extra keys for Up One Floor / Down One Floor (no conflict) |
-| Ctrl+D | Duplicate | no default | kept (OURS) |
-| Ctrl+Shift+S | Save As | no default | kept |
-| Ctrl+Shift+Z | Redo alias | no default | kept as a silent alias |
-| Backspace | Delete | no default | kept as an alias of Delete |
+| PageUp / PageDown | Floor up / down | none (Shift+N / Shift+M) | kept silently |
+| Ctrl+D | Duplicate | Make Parallel/Perpendicular | **X18**; Duplicate has no key (plan and layout) |
+| Ctrl+Shift+S | Save As | Build Framing | **X18**; Save As has no key |
+| Alt+Shift+V | Paste Hold Position | Paste Special | **X18**: Paste Hold Position is Ctrl+Alt+V |
+| Ctrl+F | Tool Search | Build Foundation | **X18**; Tool Search has no key (as in Chief) |
+| F10 | Angle Snaps | none in the X18 file | removed |
+| Ctrl+B / 3 | Add Break (one selected wall) | Ctrl+B Wall Break tool; 3 Add Break | **X18** |
+| Ctrl+F4 | Close View (shown) | none | kept silently |
+| Ctrl+Shift+Z | Redo alias | none | kept silently |
+| Backspace | Delete | none | kept as an alias of Delete |
 
-### 5.3 Keymap implementation (Agent A)
+### 5.3 Keymap implementation
 
-- **`src/core/ui/hotkeys.ts`** holds the Chief keymap as `{ [commandOrToolId]: string[] }`. It **overrides** `Command.key` and `Tool.key`, which are then ignored for binding but still shown as a fallback.
-- User overrides are saved in prefs.
-- The menus, the Tool Search results and the tooltips all read their hotkey text from here.
-- Hold-keys (§5.1) are not commands. The editor handles them through a small `holdKeys` map that Agent E consumes.
-- Customize Hotkeys dialog [M p.169]: a search field ("Show Commands/Hotkeys Containing"), a list of commands with their hotkeys, *Tool Available In* (view types), a description, an *Edit hotkey for this command* capture field (up to 4-stroke sequences allowed in Chief; we allow 1) and **Reset Hotkeys**.
+- **`src/core/ui/hotkeys.ts`** holds the data: `CHIEF_KEYMAP` (`{ [commandToolOrEditToolId]: string[] }`, the first key is the one shown), `SILENT_KEYS`, `KEY_SCOPES` (`plan`, `3d`, `layout`, or `model` = plan and 3D), `X18_RESERVED_KEYS` (every X18 key plus the six unnamed ones), key parsing (`parseShortcut`, `eventKey`: physical keys, so \` [ ] \\ and Num + / Num - work on any layout; ~ is Shift+\`), display text (Del, Num +, ~) and Electron accelerators. The menus, the Tool Search results, the Edit Toolbar and the tooltips read their hotkey text from here. A command's or tool's own `key` is shown and bound only when it is not an X18 key.
+- **`src/core/ui/chief-hotkeys.ts`** is the one key router, `routeKey`, which the shell calls for every keydown that is not typed into a field: the walk-through's keys; the workspace view's `keyDown`; the active plan tool's `keyDown` (only while the Floor Plan is the active view: typed lengths, Tab / Enter = Enter Coordinates); the hold-key gate (`editor.gestureActive`); `resolveKey`; Tab never leaves the plan or 3D view; then the editor's editing keys (Esc, Del, arrows).
+- **`resolveKey`** walks the keymap, the silent keys, commands' own keys, then the classic preset's tool keys (plan) and workspace view keys. A command runs if it is enabled; a tool if it is available in the view (every tool in the plan, tools whose `views` include '3d' in 3D views, only Select Objects elsewhere); an Edit Toolbar id if it applies to the selection and is enabled. A registered id that does not apply falls through to the next id on the same key (Shift+M, W, 3); an id bound in the view that cannot run now still takes the key. A held key runs once, except camera moves, zoom and undo. AltGr never runs a Ctrl+Alt key. Every floor change calls the active tool's `cancel` (`installChiefHotkeys` listens to `App.onLevelChange`), whatever changed the floor: Shift+N / Shift+M, Build New Floor, Change Floor/Reference, the toolbar's floor list or the Project Browser. A wall chain never continues on another floor.
+- The HTML menu bar opens a menu for Alt+letter only when that key is not a hotkey that can run in the active view (Alt+T tilts a 3D camera, Alt+L draws a leader line in plan), and never from a held key's auto-repeat (the router uses the repeats of a held hotkey). Alt pressed or released while a mouse button is held never focuses the bar; every pointer move re-reads the buttons, so a release that another listener stopped, or one let go outside the window, does not leave the bar thinking a drag goes on.
+- The native menu's accelerators are display only on Windows and Linux; macOS registers them itself, so there an item shows an accelerator only when it has Cmd or Alt.
+- Hold-keys (§5.1) are not commands. The editor handles them (`holdKeys` lists them).
+- Customize Hotkeys dialog [M p.169]: a search field ("Show Commands/Hotkeys Containing"), a list of commands with their hotkeys, *Tool Available In* (view types), a description, an *Edit hotkey for this command* capture field (up to 4-stroke sequences allowed in Chief; we allow 1) and **Reset Hotkeys**. MISSING; user overrides would be saved in prefs.
 
 ---
 
@@ -1706,7 +1836,7 @@ against them.
 - **Delivers:**
   - two toolbar rows plus per-view-type rows (3D, layout) and the Terrain and Extended configurations;
   - parent buttons in Drop Down and Child-Tool-Palette modes, with double-click → `openDefaults`;
-  - Tool Search (Ctrl+F);
+  - Tool Search;
   - the Edit Toolbar above the status bar and identical right-click menus;
   - the status bar fields of §1.6;
   - the Transform/Replicate and Multiple Copy dialogs.
@@ -1814,14 +1944,14 @@ positions see §4.
 | command | `file.new` | New Plan | File [Ctrl+N] | File > New Plan |  |
 | command | `file.open` | Open… | File [Ctrl+O] | File > Open Plan… |  |
 | command | `file.save` | Save | File [Ctrl+S] | File > Save |  |
-| command | `file.saveAs` | Save As… | File [Ctrl+Shift+S] | File > Save As… |  |
+| command | `file.saveAs` | Save As… | File [Ctrl+Shift+S] | File > Save As… | key dropped (X18: Build Framing) |
 | command | `file.sample` | Load Sample House | File | File > Download Sample Plans (relabel "Open Sample Plan") |  |
 | command | `edit.undo` | Undo | Edit [Ctrl+Z] | Edit > Undo |  |
 | command | `edit.redo` | Redo | Edit [Ctrl+Y / Ctrl+Shift+Z] | Edit > Redo | menu shows Ctrl+Y only; Ctrl+Shift+Z stays a silent alias |
 | command | `edit.cut` | Cut | Edit [Ctrl+X] | Edit > Cut |  |
 | command | `edit.copy` | Copy | Edit [Ctrl+C] | Edit > Copy |  |
 | command | `edit.paste` | Paste | Edit [Ctrl+V] | Edit > Paste > Paste |  |
-| command | `edit.duplicate` | Duplicate | Edit [Ctrl+D] | Edit > Paste > Duplicate | OURS |
+| command | `edit.duplicate` | Duplicate | Edit [Ctrl+D] | Edit > Paste > Duplicate | OURS; key dropped (X18: Make Parallel/Perpendicular) |
 | command | `edit.delete` | Delete | Edit [Delete] | Edit > Delete |  |
 | command | `edit.selectAll` | Select All | Edit [Ctrl+A] | Edit > Select All |  |
 | command | `edit.prefs` | Preferences… | Edit | Edit > Preferences… |  |
@@ -1842,8 +1972,8 @@ positions see §4.
 | command | `levels.addBelow` | Add Floor Below (Basement)… | Build/Floors | Build > Floor > Insert New Floor… (below current) |  |
 | command | `levels.delete` | Delete Current Floor… | Build/Floors | Build > Floor > Delete Current Floor |  |
 | command | `levels.settings` | Floor Settings… | Build/Floors | Edit > Default Settings > Floors and Rooms > Floor N Defaults; Project Browser > Floor Levels contextual |  |
-| command | `levels.up` | Floor Up | Build/Floors [PageUp] | Tools > Floor/Reference Display > Up One Floor | PageUp kept as an extra hotkey |
-| command | `levels.down` | Floor Down | Build/Floors [PageDown] | Tools > Floor/Reference Display > Down One Floor | PageDown kept as an extra hotkey |
+| command | `levels.up` | Floor Up | Build/Floors [PageUp] | Tools > Floor/Reference Display > Up One Floor | Shift+N (X18); PageUp kept as a silent extra |
+| command | `levels.down` | Floor Down | Build/Floors [PageDown] | Tools > Floor/Reference Display > Down One Floor | Shift+M (X18); PageDown kept as a silent extra |
 | command | `annotate.autoExterior` | Auto Exterior Dimensions | Annotate/Dimensions | CAD > Automatic Dimensions > Auto Exterior Dimensions |  |
 | command | `annotate.autoInterior` | Auto Interior Dimensions | Annotate/Dimensions | CAD > Automatic Dimensions > Auto Interior Dimensions |  |
 | command | `annotate.deleteAutoDims` | Delete Auto Dimensions | Annotate/Dimensions | CAD > Automatic Dimensions > Delete Auto Dimensions | OURS variant |

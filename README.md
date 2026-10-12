@@ -36,7 +36,7 @@ The interface follows **Chief Architect Premier X18** (see
   a family of child tools, shown in the **Child Tool Palette** on the left;
   Preferences > Appearance > Toolbars switches to **Drop Down** lists. The
   floor control, Saved Plan View and **Select Current Tab** lists and
-  **Tool Search** (Ctrl+F) are on the first row. Double-click a tool button
+  **Tool Search** are on the first row. Double-click a tool button
   for its defaults; drag a toolbar by its dotted grab bar to move it.
 - **View tabs**: the Floor Plan, every 3D view (overviews, Full Camera,
   elevations, the walkthrough, ray traces), the Layout and the Materials
@@ -59,30 +59,41 @@ The interface follows **Chief Architect Premier X18** (see
 - **Dark mode**: Preferences > Colors > Interface Colors = System / Force
   Light / Force Dark. The plan keeps its own View Colors.
 
+The keys are Chief Architect X18's defaults (the full table is in
+[docs/CHIEF-UI.md §5](docs/CHIEF-UI.md#5-default-hotkeys)); the most used:
+
 | Key | Action |
 |---|---|
 | Space | Select Objects |
 | Esc | Cancel / clear the selection, else back to the previous tool (Shift+Esc forward) |
 | Ctrl+E, double-click, Enter | Open Object (Specification dialog) |
-| Tab | Select the next object under the last click |
+| Tab | Select the next object under the last click (while drawing: Enter Coordinates) |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
-| Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S | New / open / save / save as |
-| Ctrl+C / Ctrl+X / Ctrl+D / Ctrl+A | Copy / cut / duplicate / select all |
-| Ctrl+V | Paste mode: click where the copy goes (Alt+Shift+V pastes in place) |
-| Delete | Delete the selection |
+| Ctrl+N / Ctrl+O / Ctrl+S | New / open / save |
+| Ctrl+C / Ctrl+X / Ctrl+A | Copy / cut / select all |
+| Ctrl+V | Paste mode: click where the copy goes (Ctrl+Alt+V pastes in place) |
+| Del | Delete the selection |
 | Arrows (Shift) | Nudge the selection 1" (12"); pan the plan when nothing is selected |
-| PageUp / PageDown | Floor up / down |
+| Shift+Q / Shift+E / Shift+W | Straight Exterior Wall / Hinged Door / Window |
+| W / E / K / Y | Draw Line / Draw Arc / Circle / Text |
+| Ctrl+D / Ctrl+G / 3 | Make Parallel/Perpendicular / Center Object / Add Break (selected object) |
+| Ctrl+B | Break Wall (click walls to break them) |
+| Shift+N / Shift+M | Up / down one floor (in a layout: previous / next page) |
+| F, B, L, R, U, D, I, O | Move a 3D camera forward, back, left, right, up, down, in, out |
 | F6 | Fill Window |
 | Shift+F6 / F7 | Tile Vertically / Swap Views |
 | Ctrl+Tab / Ctrl+W | Next tab / close the view |
 | Ctrl+L | Library Browser |
-| Ctrl+R | Build Roof |
-| Ctrl+F | Tool Search |
+| Ctrl+R / Ctrl+F | Build Roof / Build Foundation |
 | F1 | Help (Help > Create Hotkey List lists every key) |
 | Wheel, middle-drag | Zoom and pan the plan |
 
-The old single-letter tool keys (V, W, D, N, R rotate...) are available as
-the classic hotkey preset (preference `hotkeyPreset: 'classic'`).
+Keys only work where Chief's do (W draws a line in the plan and on a layout
+page; R moves a 3D camera), and while a mouse button is held letters and
+digits are hold keys, never hotkeys. The old single-letter tool keys that
+X18 does not use (I, D, N, O, B in the plan; 4, 5, Home; R rotate) are
+available as the classic hotkey preset (preference `hotkeyPreset:
+'classic'`).
 
 **Selecting:** click to select; Shift+click or Ctrl+click adds, Ctrl+click
 on a selected object removes it. Drag from empty space to marquee-select

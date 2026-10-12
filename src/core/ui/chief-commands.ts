@@ -3,8 +3,10 @@
 // variants, Pan Window, Refresh Display, Rebuild 3D, View toggles for the
 // status bar and toolbars, Send to Layout, View File Information, Capture
 // View, Object/Angle/Grid Snaps, the 3D Mouse-Orbit/Pan/Dolly modes, Tool
-// Search, Open Object and Paste Hold Position. They register like any
-// feature's commands, so the menu and toolbar tables place them by id.
+// Search, Open Object and Paste Hold Position, and the hotkey-only General
+// Wall Defaults, Foundation Defaults, Start Camera Spin and Break Wall. They
+// register like any feature's commands, so the menu and toolbar tables place
+// them by id.
 //
 // Merged from the menus branch (Agent A) and the toolbars branch (Agent B),
 // keeping one id per item: tools `window-zoom` / `window-pan`,
@@ -13,9 +15,12 @@
 import * as THREE from 'three';
 import type { App } from '../app';
 import { primBounds, type EntityRef, type Prim } from '../drawing';
-import { scale, sub, type Vec2 } from '../geometry';
-import { commands, entityTypes, registerCommand, registerTool, type SnapOptions, type SnapResult } from '../registry';
+import { closestOnSegment, scale, sub, type Vec2 } from '../geometry';
+import { splitWall, type Wall } from '../model';
+import { commands, defaultsSections, entityTypes, registerCommand, registerTool, type SnapOptions, type SnapResult } from '../registry';
 import { activeViewType } from './chief-toolbars';
+import { openDefaultsSection } from './defaults-dialog';
+import { ICONS } from './icons';
 
 // ---------------------------------------------------------------- focus tracking
 
@@ -554,6 +559,86 @@ registerCommand({
   },
 });
 
+// ---------------------------------------------------------------------------
+// Hotkey-only commands (docs/CHIEF-UI.md §5.1): X18 runs these from its default
+// hotkeys or a toolbar button the user adds; they have no menu item.
+
+// They share the icons of the closest buttons (as icons/index.ts does for the Edit Toolbar click modes).
+ICONS['defaults.generalWall'] = ICONS['edit.defaults'];
+ICONS['defaults.foundation'] = ICONS['foundation.build'];
+ICONS['edit-break-wall'] = ICONS['edit.addBreak'];
+
+registerCommand({
+  id: 'defaults.generalWall',
+  label: 'General Wall Defaults…',
+  menu: 'Edit/Default Settings',
+  description: 'Defaults for the behaviour and display of every wall, railing and fence (Alt+Q).',
+  enabled: () => !!defaultsSections.get('walls'),
+  run: (app) => openDefaultsSection('walls', app),
+});
+registerCommand({
+  id: 'defaults.foundation',
+  label: 'Foundation Defaults…',
+  menu: 'Edit/Default Settings',
+  description: 'Defaults for automatically built foundations and new foundation walls.',
+  enabled: () => !!defaultsSections.get('foundation'),
+  run: (app) => openDefaultsSection('foundation', app),
+});
+
+/** The 3D navigation's orbit "throw" (radians per second): Start Camera Spin sets it, a click in the view or Esc stops it. */
+interface Spinner {
+  spin: number;
+  readonly active: boolean;
+}
+const spinner = (app: App): Spinner | null => (app.view3d as unknown as { nav?: Spinner } | undefined)?.nav ?? null;
+
+registerCommand({
+  id: 'view3d.spin',
+  label: 'Start Camera Spin',
+  menu: '3D',
+  description: 'Spin the camera around its focal point until Esc is pressed (camera views and overviews).',
+  enabled: (app) => !!spinner(app)?.active && ['camera', 'overview'].includes(app.views?.active.kind ?? ''),
+  run: (app) => {
+    const s = spinner(app);
+    if (s) s.spin = 0.5;
+    app.view3d.requestRender();
+  },
+});
+
+// Chief's legacy Wall Break tool [M Wall_Tools]: the Add Break edit tool without
+// a selection, staying active so several walls can be broken in a row (Ctrl+B).
+registerTool({
+  id: 'edit-break-wall',
+  label: 'Break Wall',
+  cursor: 'crosshair',
+  description: 'Click walls to break them into separate segments; the tool stays active.',
+  hint: () => 'Click a wall where it should break. Esc returns to the previous tool.',
+  pointerDown: (app, e) => {
+    if (e.button !== 0) return;
+    const hit = wallNear(app, e.p);
+    if (!hit) return;
+    const s = e.snap({ joints: false, points: false });
+    const at = s.kind === 'wall' && s.wallId === hit.wall.id ? s.point : hit.point;
+    let ok = false;
+    app.store.commit((d) => {
+      const w = d.walls.find((x) => x.id === hit.wall.id);
+      if (w) ok = !!splitWall(d, w, at);
+    }, 'Break Wall');
+    if (!ok) app.ui.toast('Too close to the end of the wall to break it.');
+  },
+});
+
+/** The wall nearest a plan point on the current floor, within 10 screen px. */
+function wallNear(app: App, p: Vec2): { wall: Wall; point: Vec2 } | null {
+  const tol = 10 / app.editor.zoom;
+  let best: { wall: Wall; point: Vec2; d: number } | null = null;
+  for (const w of app.store.wallsOn(app.levelId)) {
+    const c = closestOnSegment(p, w.a, w.b);
+    if (c.d <= tol && (!best || c.d < best.d)) best = { wall: w, point: c.point, d: c.d };
+  }
+  return best;
+}
+
 let installed = false;
 
 /** Wire focus tracking, the Undo Zoom history for wheel zooms, the 3D mouse map and the saved View toggles. */
@@ -576,6 +661,18 @@ export function installChiefCommands(app: App): void {
     { capture: true, passive: true },
   );
   app.view3d.renderer.domElement.addEventListener('pointerdown', () => setFocused('3d'), true);
+  // Esc stops a spinning 3D view (Start Camera Spin, or an orbit throw) before it does anything else.
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      const s = spinner(app);
+      if (e.key !== 'Escape' || !s?.spin) return;
+      s.spin = 0;
+      e.preventDefault();
+      e.stopPropagation();
+    },
+    true,
+  );
   // Fit (F6 / Fill Window) is undoable too.
   const fit = app.editor.fitToPlan.bind(app.editor);
   app.editor.fitToPlan = () => {

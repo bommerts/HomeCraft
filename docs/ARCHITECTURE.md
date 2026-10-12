@@ -41,12 +41,13 @@ src/
     commands.ts        core File/Edit/View/Help commands, Preferences and Default Settings
     edit-tools*.ts     the Edit Toolbar / contextual-menu registry and Chief's built-in edit tools
     ui/                the Chief Architect X18 interface (docs/CHIEF-UI.md):
-      shell.ts           Ui object + key router; builds menus, toolbars, side windows
+      shell.ts           Ui object + key listener; builds menus, toolbars, side windows
       chief-menus.ts     the 12 Chief menus as data; menu-model.ts resolves them
                          (labels, access keys, hotkeys, icons, states) for menus.ts
                          (HTML menu bar) and native-menu.ts (Electron menu bar)
-      hotkeys.ts         Chief keymap by id; chief-hotkeys.ts applies it (Space,
-                         Tab, hold keys; pref hotkeyPreset 'classic' keeps old keys)
+      hotkeys.ts         X18 keymap by id and view scope, key parsing and display;
+                         chief-hotkeys.ts is the key router (routeKey) and the
+                         classic preset (pref hotkeyPreset 'classic')
       chief-toolbars.ts  toolbar rows per view type and configuration (data);
                          toolbar.ts renders them, toolpalette.ts is the Child Tool
                          Palette, toolsearch.ts Tool Search, icons/ the icon set
@@ -228,11 +229,12 @@ Notes on some of these:
   contextual menu (Preferences > Appearance > Contextual Menus). Keys:
   Delete; Esc cancels, clears the selection, else returns to the previous
   tool (`stepToolHistory`, Shift+Esc forward); arrows nudge the selection
-  (1", Shift 12") or pan when nothing is selected; Ctrl+C/X/D/A and
+  (1", Shift 12") or pan when nothing is selected; Ctrl+C/X/A and
   Ctrl+V = Paste mode (`beginPasteMode`: the copy follows the pointer, a
-  click places it); Edit > Paste Hold Position and Copy and Paste in Place
-  paste at the original spot. R / Shift+R rotate only with the classic
-  hotkey preset.
+  click places it); Edit > Paste Hold Position (Ctrl+Alt+V) and Copy and
+  Paste in Place paste at the original spot (Edit > Paste > Duplicate has
+  no key: Ctrl+D is Make Parallel/Perpendicular). R / Shift+R rotate only
+  with the classic hotkey preset (R moves a 3D camera).
 - **Hold keys while drawing** (`holdAngles` in editor2d.ts): Ctrl =
   unrestricted angles, Shift = 45°/90° only. Snapping maps a caller's
   `free: e.shift` onto this, so every tool follows Chief; new tools may pass
@@ -395,10 +397,12 @@ Notes on some of these:
   hotkeys.ts, and greyed placeholders for Chief items we lack. The same
   resolved tree drives the HTML menu bar and, on the desktop, the native
   Electron menu (greyed while a modal dialog is open; File > Open Recent
-  Documents lists recent plans). Command `key` strings like
-  `"Ctrl+Shift+E"`, `"F5"`, `"PageUp"`, and alternatives separated by `/`
-  are bound globally (after the active tool's `keyDown`, which sees keys
-  first); the Chief keymap adds and clears keys by id.
+  Documents lists recent plans). On macOS the native menu shows only
+  accelerators with Cmd or Alt (macOS would take plain keys from the
+  page). Command `key` strings like `"Ctrl+Shift+E"`, `"F5"`, `"PageUp"`,
+  and alternatives separated by `/` are bound globally after the Chief
+  keymap, unless the key is an X18 default of another command (see
+  Hotkeys below).
 - **Toolbars** (core/ui/chief-toolbars.ts): two rows per view type (plan;
   3D for every camera, overview, elevation, walk-through and ray-trace tab;
   layout; Materials List) and Toolbar Configuration (Default, Terrain,
@@ -409,8 +413,8 @@ Notes on some of these:
   Toolbars). Double-click a parent or child for the family's defaults.
   Toolbars move by their grab bar; Button Size is a preference. Tools whose
   group is in no family appear in the Extended configuration. Tool Search
-  (Ctrl+F) shows Chief labels and menu paths. Select Current Tab lists the
-  open views.
+  shows Chief labels and menu paths. Select Current Tab lists the open
+  views.
 - **Edit Toolbar and contextual menus** (core/edit-tools.ts):
   `registerEditTool` / `registerEditAction` add buttons for a selection;
   the right-click menu on an object lists the same entries under Cut /
@@ -507,11 +511,25 @@ Notes on some of these:
   stairs 30, roof 35, foundation 40, structure 45, cabinets 50,
   electrical 60, plumbing 65, materials 70, dimensions 80, text 85, cad 87,
   site 90, cameras 95.
-- **Hotkeys**: Chief's keymap (core/ui/hotkeys.ts) owns the keys: Space
-  Select Objects, Ctrl+E Open Object, F6 Fill Window, Ctrl+L Library
-  Browser, Ctrl+R Build Roof, F1 Launch Help... Tools' own single-letter
-  `key`s (V, W, D...) apply only with the classic preset (pref
-  `hotkeyPreset`).
+- **Hotkeys**: X18's default keymap (`CHIEF_KEYMAP` in core/ui/hotkeys.ts,
+  docs/CHIEF-UI.md §5) owns the keys, by command, tool or Edit Toolbar id:
+  Space Select Objects, Shift+Q Straight Exterior Wall, W Draw Line, Ctrl+D
+  Make Parallel/Perpendicular, 3 Add Break, F6 Fill Window, the camera
+  letters in 3D views... `KEY_SCOPES` limits ids to the plan, 3D views,
+  layouts or 'model' (plan and 3D); tools work in the views their `views`
+  allow, Edit Toolbar ids for a selection they apply to. Several ids on one
+  key are alternatives: the first that applies in the active view runs
+  (Shift+M: Down One Floor in plan, Page Down in a layout). The one key
+  router is `routeKey` (core/ui/chief-hotkeys.ts): workspace view
+  `keyDown`, the plan tool's `keyDown` (Floor Plan active only), the hold-key
+  gate (no letter, digit, Delete, Tab, Enter or Ctrl+Z/Y hotkey runs while
+  `editor.gestureActive`), the keymap, then the plan editing keys. A
+  command's own `key` and a feature's key never take an X18 key
+  (`X18_RESERVED_KEYS`); tools' own single-letter `key`s apply only with
+  the classic preset (pref `hotkeyPreset`), in the plan, and only when
+  they are not X18 keys there. Every floor change, from a key or not, calls
+  the active tool's `cancel` (`installChiefHotkeys` listens to
+  `App.onLevelChange`), so no drawing goes on across floors.
 - **Library categories** (top level of `CatalogItem.category`): Furniture,
   Decor, Appliances, Plumbing, Cabinets, Lighting, Electrical, Mechanical,
   Fireplaces, Structure, Plants, Outdoor, Shapes.

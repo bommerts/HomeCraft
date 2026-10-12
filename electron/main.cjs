@@ -675,7 +675,7 @@ function menuIcon(url) {
 }
 
 const ACCELERATOR_RE =
-  /^(?:(?:CmdOrCtrl|Ctrl|Alt|Shift|Cmd|Super)\+)*(?:[A-Z0-9]|F(?:[1-9]|1\d|2[0-4])|Plus|Space|Tab|Backspace|Delete|Insert|Enter|Escape|Up|Down|Left|Right|Home|End|PageUp|PageDown|[-=[\];',./`\\])$/;
+  /^(?:(?:CmdOrCtrl|Ctrl|Alt|Shift|Cmd|Super)\+)*(?:[A-Z0-9]|F(?:[1-9]|1\d|2[0-4])|Plus|Space|Tab|Backspace|Delete|Insert|Enter|Escape|Up|Down|Left|Right|Home|End|PageUp|PageDown|numadd|numsub|[-=[\];',./`~\\])$/;
 
 /** A validated Electron template from the page's description (ids, labels, states, icons). */
 function cleanMenuItems(items, send, budget, depth = 0) {

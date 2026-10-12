@@ -1,12 +1,14 @@
 // The UI shell: menu bar, toolbar, side windows, status bar and the global
-// keyboard router. Implements the `Ui` part of the App. The view tabs live in
-// views.ts (app.views), the docked side windows in sidewindows.ts.
+// key listener (the router itself is routeKey in chief-hotkeys.ts).
+// Implements the `Ui` part of the App. The view tabs live in views.ts
+// (app.views), the docked side windows in sidewindows.ts.
 
 import type { App, DialogOptions, Ui } from '../app';
 import { commands, entityTypes, toolGroups, tools, workspaceViews, type Field } from '../registry';
+import { routeKey } from './chief-hotkeys';
 import { confirmDialog, isDialogOpen, promptDialog, showDialog, toast } from './dialog';
 import { renderFields } from './fields';
-import { findCommandForEvent, matchesShortcut, MenuBar, shortcutsOf } from './menus';
+import { MenuBar } from './menus';
 import { Toolbar } from './toolbar';
 import './panels';
 // --- Agent C: side windows (the Library and Project Browsers are imported by main.ts, after the features)
@@ -171,82 +173,12 @@ export class Shell implements Ui {
 
   private onKey(e: KeyboardEvent): void {
     if (e.defaultPrevented || isDialogOpen() || isTyping(e)) return;
-    const app = this.app;
     if (this.menuBar?.isOpen && e.key === 'Escape') {
       this.menuBar.close();
       e.preventDefault();
       return;
     }
-    if (app.layout === 'walk') {
-      // Movement keys belong to the walker; Esc (once the mouse is released) closes the walk-through.
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        app.views.close(app.views.active.id);
-        return;
-      }
-      // Window commands (Close View, Swap Views, next tab...) still work.
-      const wc = findCommandForEvent(e);
-      if (wc && wc.id.startsWith('window.') && (e.ctrlKey || e.metaKey || e.key.startsWith('F'))) {
-        e.preventDefault();
-        app.runCommand(wc.id);
-      }
-      return;
-    }
-    const planActive = app.layout === 'plan' || app.layout === 'split';
-    const planShowing = planActive || app.layout === '3d';
-    // Chief: Esc in a Materials List (or schedule) window has nothing to cancel; views close
-    // with File > Close View (Ctrl+W), never by Esc. Inline edits handle their own Esc.
-    if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && app.views.active.kind === 'materials-list') {
-      e.preventDefault();
-      return;
-    }
-    const view = planShowing ? undefined : workspaceViews.get(app.layout);
-    if (view?.keyDown) {
-      let handled = false;
-      try {
-        handled = view.keyDown(app, e);
-      } catch (err) {
-        console.error(err);
-      }
-      if (handled) {
-        e.preventDefault();
-        return;
-      }
-    }
-    if (planActive && app.editor.handleKey(e)) {
-      e.preventDefault();
-      return;
-    }
-    const cmd = findCommandForEvent(e);
-    if (cmd) {
-      e.preventDefault();
-      let enabled = true;
-      try {
-        enabled = cmd.enabled ? cmd.enabled(app) : true;
-      } catch {
-        enabled = false;
-      }
-      if (enabled) app.runCommand(cmd.id);
-      return;
-    }
-    const wv = workspaceViews.all().find((w) => shortcutsOf(w).some((s) => matchesShortcut(e, s)));
-    if (wv) {
-      e.preventDefault();
-      app.setLayout(wv.id);
-      return;
-    }
-    // Plan editing keys never reach the hidden plan behind a workspace view.
-    if (planShowing && app.editor.handleEditKey(e)) {
-      e.preventDefault();
-      return;
-    }
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.length === 1) {
-      const k = e.key.toLowerCase();
-      const tool = tools.all().find((t) => t.key && t.key.toLowerCase() === k);
-      if (tool) {
-        e.preventDefault();
-        app.setTool(tool.id);
-      }
-    }
+    // The walk-through, the view in front, the plan tool, hotkeys and plan editing keys (chief-hotkeys.ts).
+    routeKey(this.app, e);
   }
 }

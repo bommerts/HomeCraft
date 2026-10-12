@@ -356,6 +356,19 @@ function showOn(only: ItemSpec['only'], env: MenuEnv): boolean {
   }
 }
 
+/**
+ * The accelerator a menu item shows. Windows and Linux only display it (the
+ * page's key router runs every key), but macOS registers menu accelerators
+ * itself and takes their keys from the page: there a key without Cmd or Alt
+ * (W, Shift+Q, Space, Del, F6...) would fire while typing in a field, so it
+ * gets no accelerator.
+ */
+export function nativeAccelerator(hotkey: string, env: MenuEnv): string | undefined {
+  const acc = toElectronAccelerator(hotkey);
+  if (!acc || !(env.mac && env.native)) return acc;
+  return /^(CmdOrCtrl|Alt)\+/.test(acc) ? acc : undefined;
+}
+
 /** Keys that some registered command or tool answers to (normalized). */
 function boundKeys(): Set<string> {
   const out = new Set<string>();
@@ -441,7 +454,7 @@ export function resolveMenus(app: App, env: MenuEnv): ResolvedMenus {
     labelled.forEach((n, i) => {
       n.label = acc[i].label;
       n.access = acc[i].access;
-      if (n.hotkey) n.accelerator = toElectronAccelerator(n.hotkey);
+      if (n.hotkey) n.accelerator = nativeAccelerator(n.hotkey, env);
     });
     return tidySeparators(nodes.map(({ raw: _raw, ...n }) => n));
   };
