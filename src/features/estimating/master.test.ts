@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
-import { masterKeyOf } from './estimate';
+import { emptyPlan, PlanStore } from '../../core/model';
+import type { Row } from './costing';
+import { masterKeyOf, resetRows } from './estimate';
 import { lineTotalFormula } from './export';
 import { defaultSpec, masterList, MASTER_PREF, replaceMaster, sanitizeCosts, sanitizeManualRow, sanitizeSavedList, sanitizeSpec, supplierMatches, updateMaster } from './master';
 import { NO_SUPPLIER } from './types';
@@ -44,6 +46,23 @@ describe('the Master List', () => {
     expect(masterKeyOf({ code: 'paving-concrete', item: 'Concrete paving' })).toBe('paving-concrete');
     expect(masterKeyOf({ code: '', item: '  Dumpster Rental ' })).toBe('desc:dumpster rental');
     expect(masterKeyOf({ code: '', item: ' ' })).toBe('');
+  });
+});
+
+describe('resetting rows to the defaults', () => {
+  it('clears the plan’s values for the rows’ codes and the code-prefix prices that price them', () => {
+    const store = new PlanStore();
+    store.load(emptyPlan());
+    store.commit((d) => {
+      d.costs = { 'flooring/tile-': { unitCost: 9 }, 'flooring/tile-white': { labor: 3 }, other: { unitCost: 1 } };
+    });
+    const app = { store } as unknown as App;
+    const row = (code: string, overrideKey?: string) => ({ kind: 'live', code, overrideKey }) as unknown as Row;
+    expect(resetRows(app, [row('flooring/tile-gray', 'flooring/tile-'), row('flooring/tile-white', 'flooring/tile-white')])).toBe(2);
+    expect(store.data.costs).toEqual({ other: { unitCost: 1 } });
+    expect(resetRows(app, [row('nothing')])).toBe(0);
+    store.undo();
+    expect(Object.keys(store.data.costs ?? {}).sort()).toEqual(['flooring/tile-', 'flooring/tile-white', 'other']);
   });
 });
 

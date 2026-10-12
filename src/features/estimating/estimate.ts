@@ -472,14 +472,21 @@ export function updateRowsFromMaster(app: App, rows: Row[]): number {
 
 /** Remove what this plan typed for rows' codes (back to the Master List and defaults). */
 export function resetRows(app: App, rows: Row[]): number {
-  const codes = [...new Set(rows.filter((r) => r.kind === 'live' && app.store.data.costs?.[r.code]).map((r) => r.code))];
-  if (!codes.length) return 0;
+  const costs = app.store.data.costs ?? {};
+  const codes = new Set<string>();
+  for (const r of rows) {
+    if (r.kind !== 'live') continue;
+    if (costs[r.code]) codes.add(r.code);
+    // A code-prefix price (e.g. "flooring/tile-") that prices this row goes too.
+    if (r.overrideKey && costs[r.overrideKey]) codes.add(r.overrideKey);
+  }
+  if (!codes.size) return 0;
   app.store.commit((d) => {
-    const costs = { ...(d.costs ?? {}) };
-    for (const c of codes) delete costs[c];
-    d.costs = costs;
+    const next = { ...(d.costs ?? {}) };
+    for (const c of codes) delete next[c];
+    d.costs = next;
   });
-  return codes.length;
+  return codes.size;
 }
 
 // ---------------------------------------------------------------------------
