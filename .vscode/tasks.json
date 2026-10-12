@@ -1,0 +1,32 @@
+{
+  // Used by the configurations in launch.json (press F5).
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Install packages if needed",
+      "type": "shell",
+      "command": "node scripts/ensure-deps.mjs",
+      "presentation": { "reveal": "silent", "panel": "shared" },
+      "problemMatcher": []
+    },
+    {
+      // Vite dev server with live reload. Port 5179 so it doesn't collide
+      // with other Vite projects on the default 5173.
+      "label": "Dev server",
+      "type": "shell",
+      "command": "npx vite --port 5179 --strictPort",
+      "isBackground": true,
+      "dependsOn": ["Install packages if needed"],
+      "presentation": { "reveal": "silent", "panel": "dedicated" },
+      "problemMatcher": {
+        "owner": "vite",
+        "pattern": { "regexp": "^\\s*\\[vite\\] Internal server error: (.*)$", "message": 1 },
+        "background": {
+          "activeBegin": true,
+          "beginsPattern": "VITE v",
+          "endsPattern": "Local:\\s+http"
+        }
+      }
+    }
+  ]
+}
