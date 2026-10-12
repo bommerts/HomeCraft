@@ -215,8 +215,16 @@ function commandEnabled(app: App, c: Command): boolean {
   }
 }
 
-/** Edit Toolbar click modes (editor2d.ts CLICK_MODES): their Esc reselects the objects, and so their floor. */
-const CLICK_MODES = new Set(['edit-p2p-move', 'edit-center', 'edit-break', 'edit-parallel', 'edit-reflect']);
+/**
+ * Edit Toolbar click modes, modes of the selection: the built-in wall and
+ * object modes, the CAD edit clicks (Add Break, Join, Fillet, Chamfer, Trim,
+ * Extend) and Join Roof Planes. A tool marked Tool.subMode counts too. Their
+ * Esc reselects the objects on the floor left (the wall modes make it current
+ * again), so a floor change only returns to Select Objects.
+ */
+const CLICK_MODES = new Set(['edit-p2p-move', 'edit-center', 'edit-break', 'edit-parallel', 'edit-reflect', 'edit-cad-pick', 'edit-roof-join']);
+
+const isClickMode = (id: string, t: Tool | undefined): boolean => !!(t as (Tool & { subMode?: boolean }) | undefined)?.subMode || CLICK_MODES.has(id);
 
 /** The Esc a tool without cancel() gets, as from the editor's two-button cancel. */
 const escapeKey = (): KeyboardEvent =>
@@ -236,7 +244,7 @@ function cancelActiveTool(app: App): void {
     if (t?.cancel) return t.cancel(app);
     const pressed = gestureActive(app);
     app.editor.cancelPending();
-    if (CLICK_MODES.has(id)) app.setTool('select');
+    if (isClickMode(id, t)) app.setTool('select');
     else if (pressed && id !== 'select') t?.keyDown?.(app, escapeKey());
   } catch (err) {
     console.error(err);

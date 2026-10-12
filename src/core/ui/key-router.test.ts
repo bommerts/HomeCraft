@@ -393,6 +393,48 @@ describe('Chief X18 hotkeys by view', () => {
     expect(t.app.levelId).toBe('L-above');
   });
 
+  it('ends the CAD edit and Join Roof Planes click modes on a floor change too', async () => {
+    const t = await createTestEditor();
+    addFloorAbove(t);
+    levelListeners(t);
+    router.installChiefHotkeys(t.app);
+    (t.app as any).runCommand = (id: string) => reg.commands.get(id)?.run(t.app);
+    const floor1 = t.app.levelId;
+    const cadLines = (): string[] =>
+      (t.app.store.data.cadShapes ?? []).map((s) => `${s.levelId === floor1 ? 'L1' : s.levelId}:(${s.pts.map((p) => `${p.x},${p.y}`).join(')-(')})`);
+    t.app.store.commit((d) => {
+      (d.cadShapes ??= []).push({ id: 'cad-line', levelId: floor1, kind: 'line', pts: [P(0, 300), P(240, 300)] } as never);
+    });
+    t.click(P(60, 300));
+    expect(t.sel()).toEqual(['cad:cad-line']);
+    // 3 is CAD Add Break with a CAD line selected.
+    press(t, '3');
+    expect(t.app.tool).toBe('edit-cad-pick');
+    press(t, 'N', { shift: true });
+    expect(t.app.levelId).toBe('L-above');
+    expect(t.app.tool).toBe('select');
+    // A click on Floor 2 where the line is on Floor 1 breaks nothing.
+    t.click(P(120, 300));
+    expect(cadLines()).toEqual(['L1:(0,300)-(240,300)']);
+    expect(t.app.levelId).toBe('L-above');
+    // Join Roof Planes, from a roof plane selected on Floor 1.
+    t.app.setLevel(floor1);
+    const plane = { id: 'rp-a', levelId: floor1, outline: [P(0, 0), P(100, 0), P(100, 100), P(0, 100)], baseA: P(0, 0), baseB: P(100, 0), up: P(0, 1), baseHeight: 100, pitch: 6, thickness: 6 };
+    t.app.store.commit((d) => {
+      (d.roofPlanes ??= []).push(plane);
+    });
+    t.app.select({ type: 'roofPlane', id: 'rp-a' } as never);
+    editTools.runEditTool(t.app, editTools.editTools.get('roofs.join')!, [{ type: 'roofPlane', id: 'rp-a' }]);
+    expect(t.app.tool).toBe('edit-roof-join');
+    t.app.setLevel('L-above');
+    expect(t.app.tool).toBe('select');
+    // Any tool marked as a click mode of the selection (Tool.subMode).
+    reg.registerTool({ id: 'test.clickMode', label: 'Click mode', subMode: true } as never);
+    t.setTool('test.clickMode');
+    t.app.setLevel(floor1);
+    expect(t.app.tool).toBe('select');
+  });
+
   it('ends a press of a tool without cancel() and a Select drag on a floor change', async () => {
     const t = await createTestEditor();
     addFloorAbove(t);

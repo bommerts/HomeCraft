@@ -193,8 +193,9 @@ Notes on some of these:
   received, and `installChiefHotkeys` on every floor change (after the
   floor has changed), so it must be harmless with nothing in progress. A
   tool without `cancel` gets an Esc `keyDown` from the editor instead (on a
-  floor change only while a button is down; an Edit Toolbar click mode
-  then returns to Select Objects, and a Select drag is dropped).
+  floor change only while a button is down; an Edit Toolbar click mode,
+  the CAD edit clicks and Join Roof Planes included, then returns to Select
+  Objects, and a Select drag is dropped).
 - **Workspace views**: each opens as a view tab; `key` is a global shortcut
   that opens the view (classic hotkey preset only);
   `keyDown(app, e)` sees keys first while the view is showing. Plan editing
