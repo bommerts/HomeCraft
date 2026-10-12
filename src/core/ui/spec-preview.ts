@@ -12,9 +12,11 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { App } from '../app';
+import { BuildContext, disposeTree } from '../build3d';
 import type { EntityRef, Prim } from '../drawing';
 import { primBounds } from '../drawing';
-import { entityTypes, type MeshMeta } from '../registry';
+import type { PlanData } from '../model';
+import { builders3d, entityTypes, type MeshMeta } from '../registry';
 import { beginFrame, renderPrims } from '../render2d';
 
 export type PreviewTechnique = 'standard' | 'vector' | 'glass' | 'plan';
@@ -105,7 +107,7 @@ export class SpecPreview {
     private refs: EntityRef[],
     private opts: PreviewOptions,
   ) {
-    this.technique = opts.technique;
+    this.technique = validTechnique(opts.technique);
     this.el = h('div', 'spec-preview');
     const bar = h('div', 'spec-preview-bar');
     this.techSelect = h('select', 'cdlg-select spec-tech');
@@ -116,9 +118,10 @@ export class SpecPreview {
       o.value = t.id;
       this.techSelect.append(o);
     }
-    this.techSelect.value = this.technique;
+    this.syncTechnique();
     this.techSelect.addEventListener('change', () => {
-      this.technique = this.techSelect.value as PreviewTechnique;
+      this.technique = validTechnique(this.techSelect.value);
+      this.syncTechnique();
       this.forcedPlan = false;
       this.opts.onTechnique?.(this.technique);
       this.rebuild();
@@ -195,8 +198,14 @@ export class SpecPreview {
   /** Has the user orbited or zoomed? (If not, resizing the pane re-fills it.) */
   private userMoved = false;
 
+  /** Preview other objects (the selection changed inside the dialog, e.g. a room's new tag). */
   setRefs(refs: EntityRef[]): void {
+    const same = refs.length === this.refs.length && refs.every((r, i) => keyOf(r) === keyOf(this.refs[i]));
+    if (same) return;
     this.refs = refs;
+    this.builderIds = null;
+    this.framed = false;
+    this.planView = null;
   }
 
   /** Show plan view for panels about plan display (Fill Style...), else the chosen technique. */
@@ -214,7 +223,14 @@ export class SpecPreview {
     return this.has3d;
   }
 
+  /** The technique drop-down always shows a valid choice (never a blank select). */
+  private syncTechnique(): void {
+    const i = TECHNIQUES.findIndex((t) => t.id === this.technique);
+    if (this.techSelect.selectedIndex !== i) this.techSelect.selectedIndex = Math.max(0, i);
+  }
+
   private syncTools(): void {
+    this.syncTechnique();
     this.btnOrbit.classList.toggle('on', this.orbitOn);
     this.btnOrbit.setAttribute('aria-pressed', String(this.orbitOn));
     this.btnColor.classList.toggle('on', this.color);
@@ -230,14 +246,25 @@ export class SpecPreview {
 
   // ---------------------------------------------------------------- content
 
+  private rebuildTimer = 0;
+  private lastRebuild = 0;
+
+  /**
+   * Rebuild soon: edits that arrive in quick succession (typing, spinning a
+   * value) are drawn once they pause, but a single edit shows at once.
+   */
+  scheduleRebuild(): void {
+    if (this.disposed) return;
+    window.clearTimeout(this.rebuildTimer);
+    const idle = performance.now() - this.lastRebuild > 150;
+    this.rebuildTimer = window.setTimeout(() => this.rebuild(), idle ? 0 : 60);
+  }
+
   /** Re-collect the objects (after the plan changed) and redraw. */
   rebuild(): void {
     if (this.disposed) return;
-    try {
-      this.app.view3d.ensureBuilt();
-    } catch (err) {
-      console.error(err);
-    }
+    window.clearTimeout(this.rebuildTimer);
+    this.lastRebuild = performance.now();
     this.collect3d();
     this.collectPlan();
     const plan = this.planMode;
@@ -261,14 +288,18 @@ export class SpecPreview {
     this.content.clear();
   }
 
-  private collect3d(): void {
-    this.clearContent();
-    this.bounds.makeEmpty();
+  /** The 3D builders that draw the previewed objects (learned once from the house model). */
+  private builderIds: Set<string> | null = null;
+
+  /** Keys ("type:id") of what the preview shows: the objects, and a wall's doors and windows. */
+  private previewKeys(): Set<string> {
     const keys = new Set(this.refs.map(keyOf));
-    // A wall is shown with its doors and windows in it.
     const walls = new Set(this.refs.filter((r) => r.type === 'wall').map((r) => r.id));
     if (walls.size) for (const o of this.app.store.data.openings) if (walls.has(o.wallId)) keys.add(`opening:${o.id}`);
-    const root = this.app.view3d.root;
+    return keys;
+  }
+
+  private findMeshes(root: THREE.Object3D, keys: Set<string>): THREE.Mesh[] {
     root.updateMatrixWorld(true);
     const found: THREE.Mesh[] = [];
     root.traverse((o) => {
@@ -280,6 +311,69 @@ export class SpecPreview {
       if (ref.type === 'roofPlane' && surfaceKeys(mesh).some((k) => k.endsWith(':gutter'))) return;
       found.push(mesh);
     });
+    return found;
+  }
+
+  /**
+   * The meshes of the previewed objects, built fresh for this edit. Only the
+   * builders that draw them run (learned once from the house model), on a
+   * view of the plan whose collections hold just the edited objects where
+   * they hold any (a sofa's preview builds one sofa, not every object in the
+   * house), so a field edit costs milliseconds instead of a whole-house
+   * rebuild. Falls back to the unfiltered plan, then to the house model.
+   */
+  private previewMeshes(keys: Set<string>): { meshes: THREE.Mesh[]; dispose(): void } {
+    const app = this.app;
+    const none = { meshes: [] as THREE.Mesh[], dispose: () => undefined };
+    if (!this.builderIds) {
+      let found = this.findMeshes(app.view3d.root, keys);
+      if (!found.length) {
+        try {
+          app.view3d.ensureBuilt();
+        } catch (err) {
+          console.error(err);
+        }
+        found = this.findMeshes(app.view3d.root, keys);
+      }
+      this.builderIds = new Set(found.map((m) => String((m.userData as { builder?: string }).builder ?? '')).filter(Boolean));
+    }
+    if (!this.builderIds.size) return none;
+    const ids = new Set([...keys].map((k) => k.slice(k.indexOf(':') + 1)));
+    for (const filtered of [true, false]) {
+      const group = new THREE.Group();
+      const ctx = new BuildContext(app, group);
+      if (filtered) (ctx as { plan: PlanData }).plan = narrowPlan(app.store.data, ids);
+      let failed = false;
+      for (const id of this.builderIds) {
+        const b = builders3d.get(id);
+        if (!b) continue;
+        ctx.builderId = id;
+        try {
+          b.build(ctx);
+        } catch (err) {
+          failed = true;
+          if (!filtered) console.error(`3D builder "${id}" failed in the preview`, err);
+        }
+      }
+      const meshes = this.findMeshes(group, keys);
+      if (!failed && meshes.length) return { meshes, dispose: () => disposeTree(group) };
+      disposeTree(group);
+    }
+    // Last resort: the house model itself.
+    try {
+      app.view3d.ensureBuilt();
+    } catch (err) {
+      console.error(err);
+    }
+    return { meshes: this.findMeshes(app.view3d.root, keys), dispose: () => undefined };
+  }
+
+  private collect3d(): void {
+    this.clearContent();
+    this.bounds.makeEmpty();
+    const keys = this.previewKeys();
+    const built = this.previewMeshes(keys);
+    const found = built.meshes;
     // A room's ceiling would hide its floor from above; leave ceilings out unless that's all there is.
     const notCeilings = found.filter((m) => (m.userData as MeshMeta).layer !== 'ceilings');
     const meshes = notCeilings.length ? notCeilings : found;
@@ -319,6 +413,7 @@ export class SpecPreview {
       geo.computeBoundingBox();
       if (geo.boundingBox) this.bounds.union(geo.boundingBox);
     }
+    built.dispose();
     this.has3d = meshes.length > 0;
     this.makeSideLabels();
   }
@@ -402,8 +497,10 @@ export class SpecPreview {
 
   private initialCamera(): void {
     const c = this.bounds.getCenter(new THREE.Vector3());
+    // A library object (furniture, cabinet, fixture...) is seen from its front (local +y in plan),
+    // from the right and a little above, whichever way it is turned in the plan.
+    let dir = frontView(this.objectRotation());
     // Look at a wall or opening square-on from its exterior side, a little from above and to the side.
-    let dir = new THREE.Vector3(0.8, 0.55, 1).normalize();
     const ext = this.labels.find((l) => l.text === 'Exterior');
     if (ext) {
       const v = new THREE.Vector3(ext.at.x - c.x, 0, ext.at.z - c.z);
@@ -416,6 +513,14 @@ export class SpecPreview {
     this.camera.position.copy(c).addScaledVector(dir, 100);
     this.controls?.target.copy(c);
     this.fill();
+  }
+
+  /** Plan rotation of the previewed library object(s) (0 when they differ or are not objects). */
+  private objectRotation(): number {
+    const objs = this.refs.filter((r) => r.type === 'object').map((r) => this.app.store.data.objects.find((o) => o.id === r.id));
+    if (!objs.length || objs.length !== this.refs.length || objs.some((o) => !o)) return 0;
+    const rot = objs[0]!.rotation;
+    return objs.every((o) => Math.abs(o!.rotation - rot) < 1e-6) ? rot : 0;
   }
 
   /** Fill Window: zoom so the object fills the pane, keeping the rotation [M p.22]. */
@@ -573,6 +678,39 @@ export class SpecPreview {
       this.renderer = null;
     }
   }
+}
+
+/** A known rendering technique ('standard' for anything else). */
+export function validTechnique(v: unknown): PreviewTechnique {
+  return TECHNIQUES.some((t) => t.id === v) ? (v as PreviewTechnique) : 'standard';
+}
+
+/**
+ * The preview camera's direction for an object turned `rotation` (plan
+ * radians, clockwise on screen): its front (local +y in plan, world
+ * (-sin, 0, cos)), from the front-right and a little above.
+ */
+export function frontView(rotation: number): THREE.Vector3 {
+  const s = Math.sin(rotation);
+  const c = Math.cos(rotation);
+  const front = new THREE.Vector3(-s, 0, c);
+  const right = new THREE.Vector3(c, 0, s);
+  return front.addScaledVector(right, 0.8).add(new THREE.Vector3(0, 0.55, 0)).normalize();
+}
+
+/**
+ * The plan as the preview's builders see it: every collection that holds
+ * one of the previewed objects holds only those (other keys are shared).
+ */
+export function narrowPlan(d: PlanData, ids: Set<string>): PlanData {
+  const out: Record<string, unknown> = { ...(d as unknown as Record<string, unknown>) };
+  for (const [k, v] of Object.entries(out)) {
+    if (k === 'levels' || !Array.isArray(v) || !v.length) continue;
+    const isEntity = (x: unknown): x is { id: string } => !!x && typeof x === 'object' && typeof (x as { id?: unknown }).id === 'string';
+    if (!v.some((x) => isEntity(x) && ids.has(x.id))) continue;
+    out[k] = v.filter((x) => isEntity(x) && ids.has(x.id));
+  }
+  return out as unknown as PlanData;
 }
 
 /** Material-painter surface keys of a mesh (its own and per material group). */
