@@ -7,9 +7,9 @@
 
 import type { App } from './app';
 import { DrawingBuilder, primBounds, type EntityRef, type Prim } from './drawing';
-import { add, closestOnSegment, dist, samePoint, sub, v, type Vec2 } from './geometry';
-import { beginFrame, hitTest, HOVER_COLOR, primsInRect, refsCenter, renderPrims, SELECT_COLOR, watchPixelRatio, type Rect, type RenderOptions } from './render2d';
-import type { PlanData } from './model';
+import { add, closestOnSegment, cross, dist, dot, lineIntersect, samePoint, sub, v, type Vec2 } from './geometry';
+import { beginFrame, HOVER_COLOR, primsInRect, rankHits, refsCenter, renderPrims, SELECT_COLOR, watchPixelRatio, type Rect, type RenderOptions } from './render2d';
+import type { PlanData, Wall } from './model';
 import { installPlanHistory } from './plan-history';
 import { applyLayerOverrides, layerOverride, syncUserLayers } from './plan-layers';
 // --- Agent E: Chief Architect plan look, edit handles and view colours
@@ -41,12 +41,75 @@ import {
 import { formatLength, isMetric } from './units';
 import { openSpecDialog } from './ui/spec-dialog';
 
-const SNAP_PX = 12;
+/** A click this near an object picks it by priority; farther, up to the Snap Distance, the nearest object wins. */
+const PICK_PX = 4;
 const DRAG_THRESHOLD_PX = 3;
 /** Rotation handles sit this many screen pixels outside the selection (Chief). */
 const ROTATE_OFFSET_PX = 18;
 /** Reference grid spacing (Chief's Residential template: 48"). */
 const REF_GRID = 48;
+/** A wall end or snap point this near the angle ray (plan inches) lies on it (walls: Allowed Angles before Object Snaps). */
+const RAY_TOL = 1 / 16;
+
+/** The Reference Grid size: 48", or 1 m in metric plans. */
+const refGridSize = (): number => (isMetric() ? 1000 / 25.4 : REF_GRID);
+
+/** Keys that would edit the selection: while a mouse button is down only Esc applies (Chief). */
+const GESTURE_KEYS = new Set(['Tab', 'Enter', 'Delete', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']);
+const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Meta', 'Alt']);
+
+/** The Esc a tool without cancel() gets when two mouse buttons cancel its gesture. */
+const escapeKey = (): KeyboardEvent =>
+  ({ key: 'Escape', code: 'Escape', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} }) as unknown as KeyboardEvent;
+
+/** Round a computed snap point: whole inches stay whole, others keep three decimals. */
+const tidy = (p: Vec2): Vec2 => {
+  const r = (n: number): number => (Math.abs(n - Math.round(n)) < 1e-6 ? Math.round(n) : Math.round(n * 1000) / 1000);
+  return v(r(p.x), r(p.y));
+};
+
+/** Where the ray from `from` in direction `dir` crosses segment ab (strictly between its ends), or null. */
+function rayCrossing(from: Vec2, dir: Vec2, a: Vec2, b: Vec2): Vec2 | null {
+  const ab = sub(b, a);
+  const x = lineIntersect(from, dir, a, ab);
+  if (!x || dot(sub(x, from), dir) <= 0) return null;
+  const t = dot(sub(x, a), ab) / Math.max(dot(ab, ab), 1e-9);
+  return t > 0 && t < 1 ? x : null;
+}
+
+/**
+ * Chief's wall joining [M Connecting_Walls]: with the pointer p within the
+ * larger of `reach` (the new wall's thickness) and another wall's thickness,
+ * the end q joins that wall, even with Object Snaps off: onto its end, else
+ * onto its centreline along the new wall's own line (from `from` through q;
+ * straight across it when there is no `from`). Null when nothing is near.
+ */
+function joinWall(p: Vec2, q: Vec2, from: Vec2 | null, walls: Wall[], reach: number, ignored: (q: Vec2) => boolean): SnapResult | null {
+  if (!(reach > 0)) return null;
+  let best: SnapResult | null = null;
+  let bestD = Infinity;
+  for (const w of walls) {
+    for (const e of [w.a, w.b]) {
+      const d = dist(p, e);
+      if (d <= Math.max(reach, w.thickness) && d < bestD && !ignored(e)) {
+        best = { point: { ...e }, kind: 'joint', wallId: w.id };
+        bestD = d;
+      }
+    }
+  }
+  if (best) return best;
+  const dir = from && dist(from, q) > 1e-6 ? sub(q, from) : null;
+  for (const w of walls) {
+    if (ignored(w.a) || ignored(w.b)) continue;
+    const c = closestOnSegment(p, w.a, w.b);
+    if (c.t <= 0 || c.t >= 1 || c.d > Math.max(reach, w.thickness) || c.d >= bestD) continue;
+    const at = from && dir ? rayCrossing(from, dir, w.a, w.b) : c.point;
+    if (!at) continue;
+    best = { point: tidy(at), kind: 'wall', wallId: w.id };
+    bestD = c.d;
+  }
+  return best;
+}
 
 const COLORS = {
   camera: '#e0552f',
@@ -107,11 +170,23 @@ export function levelSignature(d: PlanData, levelId: string): string {
 
 /**
  * Chief's hold keys while drawing or dragging [M p.195] (§5.1): Ctrl =
- * unrestricted (no angle snap), Shift = restrict to 45°/90°. Tools written
- * for the old rule pass `free: e.shift`; snapping maps that here, so every
- * tool follows Chief without changes. Updated from each plan pointer event.
+ * unrestricted (no angle snap; snap() then applies no snaps at all), Shift =
+ * restrict to 45°/90°, S (held, hovering or dragging) = Object Snaps suspended.
+ * Tools written for the old rule pass `free: e.shift`; snapping maps that
+ * here, so every tool follows Chief without changes. Updated from each plan
+ * pointer event and from the hold keys themselves (PlanEditor.handleKey).
  */
-const hold = { shift: false, ctrl: false };
+const hold = { shift: false, ctrl: false, alt: false, s: false };
+
+/** Take a key event's modifier keys as the held ones; true when they changed. */
+function holdModifiers(e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean }): boolean {
+  const ctrl = e.ctrlKey || e.metaKey;
+  const changed = hold.shift !== e.shiftKey || hold.ctrl !== ctrl || hold.alt !== e.altKey;
+  hold.shift = e.shiftKey;
+  hold.ctrl = ctrl;
+  hold.alt = e.altKey;
+  return changed;
+}
 
 /** The angle-snap options in force for a caller's `free` flag under Chief's hold keys. */
 export function holdAngles(free: boolean | undefined, step?: number): { free: boolean; step: number | undefined } {
@@ -123,6 +198,15 @@ export function holdAngles(free: boolean | undefined, step?: number): { free: bo
 
 /** Modes that are not "tools" in the Esc history (Zoom / Pan Window return by themselves; Paste mode). */
 const TRANSIENT_TOOLS = new Set(['window-zoom', 'window-pan', 'paste-mode']);
+/**
+ * The Edit Toolbar's click modes (core/edit-tools-builtin.ts): modes of the
+ * selection, not tools. A click mode is never put in the Esc history, so Esc
+ * never brings back a stale one (Chief: Esc returns to the selection's Main
+ * Edit Mode); leaving one for another tool records Select Objects.
+ */
+const CLICK_MODES = new Set(['edit-p2p-move', 'edit-center', 'edit-break', 'edit-parallel', 'edit-reflect']);
+/** The tool a tool id stands for in the Esc history (a click mode is Select Objects). */
+const historyTool = (id: string): string => (CLICK_MODES.has(id) ? 'select' : id);
 const sameRef = (a: EntityRef | null | undefined, b: EntityRef | null | undefined): boolean => !!a && !!b && a.type === b.type && a.id === b.id;
 
 export class PlanEditor {
@@ -145,6 +229,12 @@ export class PlanEditor {
    * is true when the active drawing tool used the click (e.g. it ended a wall chain).
    */
   onContextClick: ((e: ToolPointer, client: Vec2, hit: EntityRef | null, toolBusy: boolean) => void) | null = null;
+  /**
+   * Consulted by Esc after a drag is cancelled and before the selection is
+   * cleared: return true to take the Esc (Chief: Esc in Copy/Paste or
+   * Multiple Copy mode returns to Main Edit Mode; the next Esc deselects).
+   */
+  escHooks: (() => boolean)[] = [];
 
   private toolId = 'select';
   /** Chief's tool history: Esc with nothing to cancel goes back, Shift+Esc forward (last 100 tools). */
@@ -157,9 +247,15 @@ export class PlanEditor {
   private toolListeners: (() => void)[] = [];
   private needsDraw = true;
   private hasFitted = false;
-  private spaceDown = false;
   private pan: { startScreen: Vec2; startOrigin: Vec2; button: number; moved: boolean } | null = null;
-  private rightDown: { screen: Vec2; moved: boolean } | null = null;
+  /** The left button is down: the tool got pointerDown and waits for pointerUp. */
+  private leftDown: { screen: Vec2; moved: boolean } | null = null;
+  /** The right button is down; `drawing` once a rightDrag tool took the drag as its gesture. */
+  private rightDown: { screen: Vec2; moved: boolean; press: PointerEvent; drawing: boolean } | null = null;
+  /** Two buttons were pressed together: the rest of that gesture is ignored until every button is up. */
+  private chorded = false;
+  /** The last plan pointer event (hold keys repeat the move there). */
+  private lastPointer: PointerEvent | null = null;
   private pending: Pending | null = null;
   private lastSnap: SnapResult | null = null;
   private clipboard: Clipboard | null = null;
@@ -201,7 +297,7 @@ export class PlanEditor {
     canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
     canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
     canvas.addEventListener('pointerup', (e) => this.onPointerUp(e));
-    canvas.addEventListener('pointercancel', (e) => this.onPointerUp(e));
+    canvas.addEventListener('pointercancel', (e) => this.onPointerCancel(e));
     canvas.addEventListener('dblclick', (e) => this.onDoubleClick(e));
     canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -213,10 +309,15 @@ export class PlanEditor {
       if (this.hover) this.hover = null;
       this.requestDraw();
     });
+    // Releasing a hold key applies at once too (see handleKey).
     window.addEventListener('keyup', (e) => {
-      if (e.key === ' ') this.spaceDown = false;
+      const s = e.key === 's' || e.key === 'S';
+      if (s) hold.s = false;
+      else if (MODIFIER_KEYS.has(e.key)) holdModifiers(e);
+      else return;
+      this.repeatMove(e);
     });
-    window.addEventListener('blur', () => (this.spaceDown = false));
+    window.addEventListener('blur', () => (hold.s = false));
     const loop = (): void => {
       // A hidden plan (a 3D, layout or other tab in front) draws when it shows again.
       if (this.needsDraw && this.canvas.clientWidth > 0) {
@@ -307,8 +408,11 @@ export class PlanEditor {
 
   setTool(id: string, opts: { history?: boolean } = {}): void {
     if (!tools.get(id)) return;
-    if (!this.historyLock && opts.history !== false && id !== this.toolId && !TRANSIENT_TOOLS.has(this.toolId)) {
-      this.toolBack.push(this.toolId);
+    // A click mode is a mode of the selection: in the history it is Select Objects.
+    const cur = historyTool(this.toolId);
+    const historic = !TRANSIENT_TOOLS.has(cur) && !CLICK_MODES.has(id) && cur !== id;
+    if (!this.historyLock && opts.history !== false && id !== this.toolId && historic) {
+      this.toolBack.push(cur);
       if (this.toolBack.length > 100) this.toolBack.shift();
       this.toolFwd = [];
     }
@@ -347,10 +451,11 @@ export class PlanEditor {
   stepToolHistory(dir: -1 | 1): boolean {
     const from = dir < 0 ? this.toolBack : this.toolFwd;
     const to = dir < 0 ? this.toolFwd : this.toolBack;
+    const cur = historyTool(this.toolId);
     while (from.length) {
       const id = from.pop()!;
-      if (!tools.get(id) || id === this.toolId) continue;
-      if (!TRANSIENT_TOOLS.has(this.toolId)) to.push(this.toolId);
+      if (!tools.get(id) || id === this.toolId || id === cur || CLICK_MODES.has(id)) continue;
+      if (!TRANSIENT_TOOLS.has(cur)) to.push(cur);
       this.historyLock = true;
       try {
         this.app.setTool(id);
@@ -485,18 +590,103 @@ export class PlanEditor {
 
   // ---------------------------------------------------------------- snapping
 
+  /** Chief's Snap Distance in screen pixels (Preferences > Snap Properties, default 12). */
+  private snapPixels(): number {
+    return editPrefs(this.app.prefs).snapDistance;
+  }
+
   /**
    * Snap priority: wall joints, registered snap points, then (relative to
    * `from`) 15° angles with whole-inch lengths (also onto walls), then
-   * points on walls, else the grid.
+   * points on walls, else the grid. With `preferAngle` (walls, Chief) the
+   * angle comes first and Object Snaps count only on its ray; `joinDistance`
+   * joins wall ends within the wall thickness whatever the Object Snaps.
+   * Hold keys: Ctrl = unrestricted (no snaps at all; walls still join), S
+   * suspends Object Snaps (ends, points, on-wall) and keeps angle and grid.
    */
   snap(p: Vec2, opts: SnapOptions = {}): SnapResult {
-    const tol = SNAP_PX / this.zoom;
+    const tol = this.snapPixels() / this.zoom;
     const levelId = this.app.levelId;
     const ignore = opts.ignore ?? [];
     const ignored = (q: Vec2): boolean => ignore.some((i) => samePoint(i, q));
     const walls = this.app.store.wallsOn(levelId);
-    if (opts.joints !== false) {
+    const reach = opts.joinDistance ?? 0;
+    const join = (q: Vec2, from: Vec2 | null): SnapResult | null => joinWall(p, q, from, walls, reach, ignored);
+    if (hold.ctrl) return join(p, opts.from ?? null) ?? { point: { ...p }, kind: 'none' };
+    const joints = !hold.s && opts.joints !== false;
+    const points = !hold.s && opts.points !== false;
+    const onWalls = !hold.s && opts.walls !== false;
+    const snapPoints = (): Vec2[] => {
+      const out: Vec2[] = [];
+      for (const s of snapSources.all()) {
+        try {
+          for (const q of s.points(this.app, levelId)) out.push(q);
+        } catch (err) {
+          console.error(err);
+        }
+      }
+      return out;
+    };
+    const g = opts.grid ?? (Number(this.app.prefs.get('grid')) || 1);
+    const ha = holdAngles(opts.free, opts.angleStep);
+    let angled: { q: Vec2; dir: Vec2 } | null = null;
+    if (opts.from && !ha.free) {
+      const from = opts.from;
+      const delta = sub(p, from);
+      const L = Math.round(dist(p, from) / g) * g;
+      const step = ha.step && ha.step > 0 ? ha.step : Math.PI / 12;
+      const ang = Math.round(Math.atan2(delta.y, delta.x) / step) * step;
+      const dir = v(Math.cos(ang), Math.sin(ang));
+      const q = v(from.x + dir.x * L, from.y + dir.y * L);
+      q.x = Math.abs(q.x - Math.round(q.x)) < 1e-6 ? Math.round(q.x) : q.x;
+      q.y = Math.abs(q.y - Math.round(q.y)) < 1e-6 ? Math.round(q.y) : q.y;
+      angled = { q, dir };
+    }
+    if (opts.preferAngle && opts.from && angled) {
+      // Walls: Allowed Angles first [M Creating_Walls]. An end or snap point counts
+      // only on the angle ray; an end within the join distance of the pointer still wins.
+      const from = opts.from;
+      const { q, dir } = angled;
+      const onRay = (x: Vec2): boolean => dot(sub(x, from), dir) > 0 && Math.abs(cross(dir, sub(x, from))) <= RAY_TOL;
+      let best: SnapResult | null = null;
+      let bestD = Infinity;
+      for (const w of walls) {
+        for (const e of [w.a, w.b]) {
+          const d = dist(p, e);
+          if (d >= bestD || ignored(e)) continue;
+          if ((joints && d < tol && onRay(e)) || (reach > 0 && d <= Math.max(reach, w.thickness))) {
+            best = { point: { ...e }, kind: 'joint', wallId: w.id };
+            bestD = d;
+          }
+        }
+      }
+      if (best) return best;
+      if (points) {
+        for (const x of snapPoints()) {
+          const d = dist(p, x);
+          if (d < tol && d < bestD && !ignored(x) && onRay(x)) {
+            best = { point: { ...x }, kind: 'point' };
+            bestD = d;
+          }
+        }
+        if (best) return best;
+      }
+      // On a wall: where the ray crosses its centreline, near the pointer
+      // (Object Snaps) or with the pointer within the join distance of the wall.
+      for (const w of walls) {
+        if (ignored(w.a) || ignored(w.b)) continue;
+        const x = rayCrossing(from, dir, w.a, w.b);
+        if (!x) continue;
+        const d = dist(p, x);
+        if (d >= bestD) continue;
+        if ((onWalls && d < tol) || (reach > 0 && closestOnSegment(p, w.a, w.b).d <= Math.max(reach, w.thickness))) {
+          best = { point: tidy(x), kind: 'wall', wallId: w.id };
+          bestD = d;
+        }
+      }
+      return best ?? { point: q, kind: 'angle' };
+    }
+    if (joints) {
       let best: SnapResult | null = null;
       let bestD = tol;
       for (const w of walls) {
@@ -510,29 +700,20 @@ export class PlanEditor {
       }
       if (best) return best;
     }
-    if (opts.points !== false) {
+    if (points) {
       let best: Vec2 | null = null;
       let bestD = tol;
-      for (const s of snapSources.all()) {
-        let pts: Vec2[] = [];
-        try {
-          pts = s.points(this.app, levelId);
-        } catch (err) {
-          console.error(err);
-        }
-        for (const q of pts) {
-          const d = dist(p, q);
-          if (d < bestD && !ignored(q)) {
-            best = q;
-            bestD = d;
-          }
+      for (const q of snapPoints()) {
+        const d = dist(p, q);
+        if (d < bestD && !ignored(q)) {
+          best = q;
+          bestD = d;
         }
       }
       if (best) return { point: { ...best }, kind: 'point' };
     }
-    const g = opts.grid ?? (Number(this.app.prefs.get('grid')) || 1);
     const wallSnap = (q: Vec2): SnapResult | null => {
-      if (opts.walls === false) return null;
+      if (!onWalls) return null;
       let best: SnapResult | null = null;
       let bestD = tol;
       for (const w of walls) {
@@ -543,30 +724,18 @@ export class PlanEditor {
           const L = dist(w.a, w.b);
           const s = Math.max(0, Math.min(L, Math.round((c.t * L) / g) * g));
           const t = L > 0 ? s / L : 0;
-          const pt = { x: w.a.x + (w.b.x - w.a.x) * t, y: w.a.y + (w.b.y - w.a.y) * t };
-          const r = (n: number): number => (Math.abs(n - Math.round(n)) < 1e-6 ? Math.round(n) : Math.round(n * 1000) / 1000);
-          best = { point: { x: r(pt.x), y: r(pt.y) }, kind: 'wall', wallId: w.id };
+          best = { point: tidy({ x: w.a.x + (w.b.x - w.a.x) * t, y: w.a.y + (w.b.y - w.a.y) * t }), kind: 'wall', wallId: w.id };
           bestD = c.d;
         }
       }
       return best;
     };
-    const ha = holdAngles(opts.free, opts.angleStep);
-    if (opts.from && !ha.free) {
-      const from = opts.from;
-      const delta = sub(p, from);
-      const L = Math.round(dist(p, from) / g) * g;
-      const step = ha.step && ha.step > 0 ? ha.step : Math.PI / 12;
-      const ang = Math.round(Math.atan2(delta.y, delta.x) / step) * step;
-      const q = v(from.x + Math.cos(ang) * L, from.y + Math.sin(ang) * L);
-      q.x = Math.abs(q.x - Math.round(q.x)) < 1e-6 ? Math.round(q.x) : q.x;
-      q.y = Math.abs(q.y - Math.round(q.y)) < 1e-6 ? Math.round(q.y) : q.y;
-      return wallSnap(q) ?? { point: q, kind: 'angle' };
-    }
+    if (angled) return wallSnap(angled.q) ?? join(angled.q, opts.from ?? null) ?? { point: angled.q, kind: 'angle' };
     const onWall = wallSnap(p);
     if (onWall) return onWall;
     const r = (n: number): number => Math.round((Math.round(n / g) * g) * 1e6) / 1e6;
-    return { point: v(r(p.x), r(p.y)), kind: 'grid' };
+    const gp = v(r(p.x), r(p.y));
+    return join(gp, opts.from ?? null) ?? { point: gp, kind: 'grid' };
   }
 
   /** Mouse position in canvas CSS pixels. */
@@ -578,6 +747,7 @@ export class PlanEditor {
   private pointer(e: PointerEvent | MouseEvent, button = e.button): ToolPointer {
     hold.shift = e.shiftKey;
     hold.ctrl = e.ctrlKey || e.metaKey;
+    hold.alt = e.altKey;
     const screen = this.local(e);
     const p = this.screenToPlan(screen.x, screen.y);
     return {
@@ -611,16 +781,37 @@ export class PlanEditor {
     this.canvas.focus({ preventScroll: true });
     const sp = this.local(e);
     this.mouse = this.screenToPlan(sp.x, sp.y);
-    // Chief: middle-drag (or Space+drag) pans; a right click selects and opens the contextual menu.
-    if (e.button === 1 || (e.button === 0 && this.spaceDown)) {
+    this.lastPointer = e;
+    const buttons = e.buttons ?? 0;
+    const twoButtons = (buttons & (buttons - 1)) !== 0;
+    // After two buttons, wait until every button is up (a lone press means we missed the last release).
+    if (this.chorded && twoButtons) return;
+    this.chorded = false;
+    // Chief: any two mouse buttons pressed at the same time cancel, like Esc. A
+    // mouse reports a second button as a pointermove; a press that carries two counts too.
+    if (twoButtons) {
+      this.chord();
+      return;
+    }
+    // A press while the last one never got its release (it happened outside, or
+    // rendering/alternate.ts relays a right drag as a left one): start over.
+    if (this.pan || this.leftDown || this.rightDown) {
+      this.pan = null;
+      this.leftDown = null;
+      this.rightDown = null;
+      this.cancelPending();
+    }
+    // Chief: middle-drag pans; a right click selects and opens the contextual menu.
+    if (e.button === 1) {
       this.pan = { startScreen: sp, startOrigin: { ...this.origin }, button: e.button, moved: false };
       return;
     }
     if (e.button === 2) {
-      this.rightDown = { screen: sp, moved: false };
+      this.rightDown = { screen: sp, moved: false, press: e, drawing: false };
       return;
     }
     if (e.button !== 0) return;
+    this.leftDown = { screen: sp, moved: false };
     this.lastSnap = null;
     const t = this.currentTool();
     try {
@@ -635,6 +826,17 @@ export class PlanEditor {
   private onPointerMove(e: PointerEvent): void {
     const sp = this.local(e);
     this.mouse = this.screenToPlan(sp.x, sp.y);
+    this.lastPointer = e;
+    const buttons = e.buttons ?? 0;
+    if (this.chorded) {
+      if (!buttons) this.chorded = false;
+      return;
+    }
+    // A second button pressed during a drag arrives as a pointermove holding two buttons.
+    if ((this.pan || this.leftDown || this.rightDown) && (buttons & (buttons - 1)) !== 0) {
+      this.chord();
+      return;
+    }
     const pan = this.pan;
     if (pan) {
       const dx = sp.x - pan.startScreen.x;
@@ -647,11 +849,25 @@ export class PlanEditor {
       }
       return;
     }
-    const rd = this.rightDown;
-    if (rd && Math.hypot(sp.x - rd.screen.x, sp.y - rd.screen.y) > DRAG_THRESHOLD_PX) rd.moved = true;
+    const ld = this.leftDown;
+    if (ld && Math.hypot(sp.x - ld.screen.x, sp.y - ld.screen.y) > DRAG_THRESHOLD_PX) ld.moved = true;
     this.lastSnap = null;
+    const t = this.currentTool();
+    const rd = this.rightDown;
+    if (rd && !rd.moved && Math.hypot(sp.x - rd.screen.x, sp.y - rd.screen.y) > DRAG_THRESHOLD_PX) {
+      rd.moved = true;
+      // Chief: a right drag draws with a tool that takes it (walls); the press is its pointerDown.
+      if (t?.rightDrag && this.toolId !== 'select') {
+        rd.drawing = true;
+        try {
+          t.pointerDown?.(this.app, this.pointer(rd.press, 2));
+        } catch (err) {
+          console.error(err);
+        }
+      }
+    }
     try {
-      this.currentTool()?.pointerMove?.(this.app, this.pointer(e));
+      t?.pointerMove?.(this.app, this.pointer(e));
     } catch (err) {
       console.error(err);
     }
@@ -665,22 +881,138 @@ export class PlanEditor {
     } catch {
       // ignore
     }
+    this.lastPointer = e;
+    if (this.chorded) {
+      if (!e.buttons) this.chorded = false;
+      return;
+    }
     const pan = this.pan;
     if (pan) {
       this.pan = null;
       this.canvas.style.cursor = this.toolPointer();
       return;
     }
-    // A right click without dragging: the drawing tool first, then the contextual menu (rightClick).
+    // A right drag a tool drew with ends as its pointerUp; a right click without
+    // dragging goes to the drawing tool first, then the contextual menu (rightClick).
     const rd = this.rightDown;
     if (rd && e.button === 2) {
       this.rightDown = null;
-      if (!rd.moved) this.rightClick(e);
+      if (rd.drawing) {
+        try {
+          this.currentTool()?.pointerUp?.(this.app, this.pointer(e, 2));
+        } catch (err) {
+          console.error(err);
+        }
+        this.updateStatus();
+        this.requestDraw();
+      } else if (!rd.moved) this.rightClick(e);
+      return;
+    }
+    // A left gesture ended by another button: both were held.
+    if (this.leftDown && e.button !== 0) {
+      this.chord();
+      if (!e.buttons) this.chorded = false;
       return;
     }
     if (e.button !== 0) return;
+    this.leftDown = null;
     try {
       this.currentTool()?.pointerUp?.(this.app, this.pointer(e));
+    } catch (err) {
+      console.error(err);
+    }
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  /**
+   * Two mouse buttons pressed at the same time (Chief): like Esc, cancel the
+   * Select drag or marquee and the tool's gesture or chain (its cancel(),
+   * else its Esc); with nothing being dragged the selection ends. The rest of
+   * the gesture is ignored until every button is up: no pointerUp, no
+   * contextual menu.
+   */
+  private chord(): void {
+    const p = this.pending;
+    const dragging = this.dragging || (p?.kind === 'marquee' && !!p.rect) || !!this.leftDown?.moved || !!this.rightDown?.drawing;
+    this.chorded = true;
+    this.leftDown = null;
+    this.rightDown = null;
+    this.pan = null;
+    this.cancelPending();
+    this.cancelTool();
+    if (!dragging) this.setSelection(null);
+    this.canvas.style.cursor = this.toolPointer();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  /** Abort the active tool's gesture or chain: its cancel(), else its Esc (Select Objects has pending only). */
+  private cancelTool(): void {
+    const t = this.currentTool();
+    try {
+      if (t?.cancel) t.cancel(this.app);
+      else if (t && this.toolId !== 'select') t.keyDown?.(this.app, escapeKey());
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  /**
+   * The system took the pointer (pointercancel): the press is over without a
+   * release. The Select drag or marquee is dropped and a tool that got the
+   * press is cancelled (no pointerUp); unlike two buttons, the selection stays.
+   */
+  private onPointerCancel(e: PointerEvent): void {
+    try {
+      if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    this.lastPointer = e;
+    const pressed = !!this.leftDown || !!this.rightDown?.drawing;
+    this.leftDown = null;
+    this.rightDown = null;
+    this.pan = null;
+    this.chorded = false;
+    this.cancelPending();
+    if (pressed) this.cancelTool();
+    this.canvas.style.cursor = this.toolPointer();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  /**
+   * True while a mouse button is down in the plan for a drag, a drawing or a
+   * marquee (not a middle-button pan). Keys that would edit the selection
+   * wait for it (Chief).
+   */
+  get gestureActive(): boolean {
+    return !!this.leftDown || !!this.rightDown || this.chorded;
+  }
+
+  /**
+   * Run the tool's pointerMove (the Select drag too) again at the last
+   * pointer position with the modifier keys of `mods`, so a hold key pressed
+   * or released without moving the mouse applies at once (Chief: Shift
+   * "at any time while editing").
+   */
+  private repeatMove(mods: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean }): void {
+    const last = this.lastPointer;
+    if (!last || this.chorded || this.pan || (!this.gestureActive && this.toolId === 'select')) return;
+    const e = {
+      clientX: last.clientX,
+      clientY: last.clientY,
+      button: -1,
+      buttons: last.buttons,
+      shiftKey: mods.shiftKey,
+      ctrlKey: mods.ctrlKey,
+      metaKey: mods.metaKey,
+      altKey: mods.altKey,
+    } as PointerEvent;
+    this.lastSnap = null;
+    try {
+      this.currentTool()?.pointerMove?.(this.app, this.pointer(e));
     } catch (err) {
       console.error(err);
     }
@@ -746,12 +1078,34 @@ export class PlanEditor {
 
   /**
    * Keyboard handling for the plan (the UI shell calls this for keys that
-   * are not typed into inputs). Returns true if handled.
+   * are not typed into inputs, before command shortcuts). Returns true if
+   * handled. Hold keys come first; then the active tool sees the key, Space
+   * included (a typed length "12 6"): only a Space the tool passes on is
+   * Select Objects (the shell's). While a mouse button is down, keys that
+   * would edit the selection (and Undo / Redo) are swallowed; Esc still
+   * cancels.
    */
   handleKey(e: KeyboardEvent): boolean {
-    if (e.key === ' ') {
-      this.spaceDown = true;
-      return false;
+    // Chief's hold keys apply at once mid-drag: Shift (45°/90°), Ctrl (unrestricted), Alt.
+    if (MODIFIER_KEYS.has(e.key)) {
+      if (holdModifiers(e)) this.repeatMove(e);
+      // Taken while a button is down, so the shell routes nothing for it. The HTML
+      // menu bar (core/ui/menus.ts) sees Alt first, in the capture phase, so it must
+      // check gestureActive itself before a lone Alt focuses the bar.
+      return this.gestureActive;
+    }
+    // S held suspends Object Snaps (Chief): while hovering before a click, between
+    // the clicks of a chain and during a drag. S binds nothing else (chief-hotkeys
+    // RESERVED_HOLD); it is taken with a drawing tool, mid-gesture and while held
+    // (autorepeat), so it never reaches the router. Idle in Select Objects it is
+    // still held for a drag that starts while it is down.
+    if ((e.key === 's' || e.key === 'S') && !(e.ctrlKey || e.metaKey || e.altKey)) {
+      const taken = hold.s || this.gestureActive || this.toolId !== 'select';
+      if (!hold.s) {
+        hold.s = true;
+        this.repeatMove(e);
+      }
+      if (taken) return true;
     }
     const t = this.currentTool();
     if (t?.keyDown) {
@@ -764,7 +1118,8 @@ export class PlanEditor {
         console.error(err);
       }
     }
-    return false;
+    // Undo / Redo would drop the drag and undo the step before it.
+    return this.gestureActive && (GESTURE_KEYS.has(e.key) || ((e.ctrlKey || e.metaKey) && /^[zy]$/i.test(e.key)));
   }
 
   /** Editing keys that apply after tools and command shortcuts had their chance. */
@@ -773,12 +1128,20 @@ export class PlanEditor {
     if (ctrl || e.altKey) return false;
     // While a drag is in progress only Esc (cancel) applies; other edits would
     // interleave with the drag's preview and scramble the undo history.
-    if (this.dragging && e.key !== 'Escape') return ['Delete', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key);
+    if ((this.dragging || this.gestureActive) && e.key !== 'Escape') return GESTURE_KEYS.has(e.key);
     switch (e.key) {
       case 'Escape':
         // Chief: Cancel Selection / Previous Command. With nothing to cancel,
         // Esc activates the previously used tool (Shift+Esc the next one).
+        // An edit sub-mode (Copy/Paste...) takes it first: back to Main Edit Mode.
         if (this.cancelPending()) return true;
+        for (const hook of this.escHooks) {
+          try {
+            if (hook()) return true;
+          } catch (err) {
+            console.error(err);
+          }
+        }
         if (this.sel.length) {
           this.setSelection(null);
           return true;
@@ -799,15 +1162,15 @@ export class PlanEditor {
       case 'ArrowUp':
       case 'ArrowDown': {
         if (!this.sel.length) {
-          // Chief: with nothing selected an arrow key pans the view (a quarter of the window).
-          const w = this.canvas.clientWidth / this.zoom / 4;
-          const h = this.canvas.clientHeight / this.zoom / 4;
-          const pan = { ArrowLeft: v(-w, 0), ArrowRight: v(w, 0), ArrowUp: v(0, -h), ArrowDown: v(0, h) }[e.key];
+          // Chief: with nothing selected an arrow key scrolls the view by the Arrow Key Scroll Distance (12", 300 mm).
+          const s = isMetric() ? 300 / 25.4 : 12;
+          const pan = { ArrowLeft: v(-s, 0), ArrowRight: v(s, 0), ArrowUp: v(0, -s), ArrowDown: v(0, s) }[e.key];
           this.origin = v(this.origin.x + pan.x, this.origin.y + pan.y);
           this.requestDraw();
           return true;
         }
-        const s = e.shiftKey ? 12 : 1;
+        // Chief's Nudge: one Snap Grid Unit; Shift (Nudge Further) one Reference Grid step.
+        const s = e.shiftKey ? refGridSize() : Number(this.app.prefs.get('grid')) || 1;
         const d = { ArrowLeft: v(-s, 0), ArrowRight: v(s, 0), ArrowUp: v(0, -s), ArrowDown: v(0, s) }[e.key];
         this.translateSelection(d);
         return true;
@@ -1039,8 +1402,29 @@ export class PlanEditor {
 
   // ---------------------------------------------------------------- the select tool
 
+  /** Every entity a click at p could select, best first (rankHits with Chief's Snap Distance). */
+  private hitsAt(p: Vec2, filter?: (ref: EntityRef) => boolean): Prim[] {
+    const prims = filter ? this.prims.filter((pr) => pr.ref && filter(pr.ref)) : this.prims;
+    return rankHits(prims, p, PICK_PX / this.zoom, this.zoom, this.snapPixels() / this.zoom);
+  }
+
   private hitAt(p: Vec2): Prim | null {
-    return hitTest(this.prims, p, 4 / this.zoom, this.zoom);
+    return this.hitsAt(p)[0] ?? null;
+  }
+
+  /**
+   * The object a click at plan point p selects, as Select Objects picks it:
+   * within the Snap Distance (12 screen px by default), selectable objects
+   * by priority, then the nearest, rooms only as background. `filter`
+   * restricts the candidates (e.g. walls only for a wall tool's click).
+   */
+  pickAt(p: Vec2, filter?: (ref: EntityRef) => boolean): EntityRef | null {
+    return this.hitsAt(p, filter)[0]?.ref ?? null;
+  }
+
+  /** Every object a click at p could select, best first (Select Next Object cycles them). */
+  pickAllAt(p: Vec2): EntityRef[] {
+    return this.hitsAt(p).map((pr) => pr.ref!);
   }
 
   // --- Agent E: Chief edit handles -------------------------------------------
@@ -1106,9 +1490,11 @@ export class PlanEditor {
           const a0 = Math.atan2(start.y - c.y, start.x - c.x);
           let applied = 0;
           return {
-            move: (p, e) => {
+            move: (p) => {
               let ang = Math.atan2(p.y - c.y, p.x - c.x) - a0;
-              if (!e.shift) ang = Math.round(ang / (Math.PI / 12)) * (Math.PI / 12);
+              // Allowed Angles (15°); Shift 45°/90°, Ctrl (or Angle Snaps off) unrestricted.
+              const ha = holdAngles(this.app.prefs.get('snapAngles') === false, Math.PI / 12);
+              if (!ha.free && ha.step) ang = Math.round(ang / ha.step) * ha.step;
               const step = ang - applied;
               if (Math.abs(step) < 1e-9) return;
               const d = this.app.store.data;
@@ -1154,6 +1540,8 @@ export class PlanEditor {
 
   /** @internal select tool */
   selectDown(e: ToolPointer): void {
+    // A drag whose release never arrived must not leave its preview open.
+    if (this.pending) this.cancelPending();
     for (const o of overlays.sorted()) {
       try {
         if (o.click?.(this.app, e)) {
@@ -1187,16 +1575,14 @@ export class PlanEditor {
         }
       }
     }
-    if (hit && hitRef && (hit.pick ?? 0) > 0) {
-      if (mod !== 'replace') {
-        this.setSelection(this.modSelect([hitRef], mod));
-        return;
-      }
+    if (hit && hitRef && (hit.pick ?? 0) > 0 && mod === 'replace') {
       const wasSelected = this.isSelected(hitRef);
       if (!wasSelected) this.setSelection(hitRef);
       this.pending = { kind: 'move', ref: hitRef, start: e.p, startScreen: e.screen, wasSelected };
       return;
     }
+    // Empty space or a room, or Shift / Ctrl on anything: a drag is a marquee
+    // (Chief: Shift adds, Ctrl toggles); a click selects, adds or toggles the hit.
     this.pending = { kind: 'marquee', hit: hitRef, mod, start: e.p, startScreen: e.screen };
   }
 
@@ -1333,9 +1719,10 @@ export class PlanEditor {
     let applied = v(0, 0);
     const grid = Number(this.app.prefs.get('grid')) || 1;
     return {
-      move: (p) => {
+      move: (p, e) => {
         const raw = sub(p, start);
-        const delta = v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
+        // Ctrl: unrestricted movement, off the grid (Chief).
+        const delta = e?.ctrl ? raw : v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
         const step = sub(delta, applied);
         if (step.x === 0 && step.y === 0) return;
         const d = this.app.store.data;
@@ -1615,7 +2002,7 @@ export class PlanEditor {
   /** Chief's reference grid: lines every 48" (1 m in metric plans), a darker line every fifth. */
   private drawGrid(W: number, H: number, vc: ViewColors): void {
     const ctx = this.ctx;
-    const base = isMetric() ? 1000 / 25.4 : REF_GRID;
+    const base = refGridSize();
     let step = base;
     while (step * this.zoom < 9) step *= 5;
     const major = step * 5;
