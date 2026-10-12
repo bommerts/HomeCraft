@@ -17,6 +17,7 @@ import { catalog, registerDrawer, registerEntityType, registerOverlay, registerP
 import { hitTest, SELECT_COLOR } from '../../core/render2d';
 import { formatLength } from '../../core/units';
 import { controlledLoads, switchWays, type CircuitDevice } from './circuits';
+import { ID } from './ids';
 import { elecMeta, setWayResolver, switchText } from './items';
 import { anchorLocal, REC_R } from './symbols';
 import { electricalSettings, wireDash, type Wire } from './types';
@@ -30,6 +31,7 @@ export function wiresOf(d: PlanData): Wire[] {
 
 /** Can a wire attach to this object? Electrical devices and anything that gives light. */
 export function connectable(o: PlacedObject): boolean {
+  if (o.catalogId === ID.addedLight) return false;
   return !!elecMeta(o.catalogId) || !!catalog.get(o.catalogId)?.lights;
 }
 

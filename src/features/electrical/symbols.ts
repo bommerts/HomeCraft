@@ -328,6 +328,14 @@ export const sym = {
     tag(d, L, P(0, y - 4), 'UC', 4);
   }) as Sym,
 
+  /** Added Light: a light-source star with a cross (no fixture). */
+  addedLight: ((d, _o, L) => {
+    circle(d, L(P(0, 0)), 2.4, med);
+    line(d, L, P(-1.6, 0), P(1.6, 0), thin);
+    line(d, L, P(0, -1.6), P(0, 1.6), thin);
+    rays(d, L, P(0, 0), 3.2, 5.6, 8, 0);
+  }) as Sym,
+
   // -------------------------------------------------------------------------
   // Exterior
 

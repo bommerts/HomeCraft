@@ -59,7 +59,7 @@ describe('electrical plan data', () => {
     for (const id of Object.values(ID)) {
       const item = catalog.get(id);
       expect(item, id).toBeDefined();
-      expect(item!.layer).toBe('electrical');
+      expect(item!.layer).toBe(id === ID.addedLight ? 'light-sources' : 'electrical');
       expect(/^(Electrical|Lighting)\//.test(item!.category)).toBe(true);
       expect(elecMeta(id)).toBeDefined();
     }

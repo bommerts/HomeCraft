@@ -41,6 +41,7 @@ import { loadsOf } from './wiring';
 
 registerLayer({ id: 'electrical', name: 'Electrical', group: 'Electrical', order: 60, has3d: true });
 registerLayer({ id: 'electrical-wiring', name: 'Electrical Connections', group: 'Electrical', order: 61 });
+registerLayer({ id: 'light-sources', name: 'Light Sources', group: 'Electrical', order: 62, has3d: true });
 
 /** The layer set for electrical plans: devices and wiring over the architecture, without furniture. */
 export const ELECTRICAL_LAYER_SET = { id: 'electrical-plan', name: 'Electrical Plan' };

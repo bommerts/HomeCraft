@@ -116,6 +116,10 @@ interface Def extends Omit<ElecMeta, 'id' | 'mount'> {
   model: (p: Parts, o: PlacedObject) => void;
   /** Light sources in the item's nominal size. */
   lights?: (o: PlacedObject) => LightSpec[];
+  /** Layer (default 'electrical'). */
+  layer?: string;
+  /** Extra default properties of new objects. */
+  props?: Record<string, unknown>;
 }
 
 function define(def: Def): void {
@@ -140,6 +144,7 @@ function define(def: Def): void {
   const defaultProps: Record<string, unknown> = {};
   if (def.lights) Object.assign(defaultProps, { on: true, lumens: def.lumens ?? 800, kelvin: def.kelvin ?? 2700 });
   if (def.kind === 'switch') defaultProps.autoType = true;
+  if (def.props) Object.assign(defaultProps, def.props);
   const item: CatalogItem = {
     id: def.id,
     name: def.name,
@@ -149,7 +154,7 @@ function define(def: Def): void {
     height: def.height,
     elevation: def.mount === 'wall' ? Math.max(0, (def.center ?? 14) - def.height / 2) : 0,
     mount: def.mount,
-    layer: 'electrical',
+    layer: def.layer ?? 'electrical',
     slots: def.slots,
     keywords: def.keywords,
     defaultProps: Object.keys(defaultProps).length ? defaultProps : undefined,
@@ -1473,3 +1478,37 @@ define({
 export function isElectricalItem(catalogId: string): boolean {
   return META.has(catalogId);
 }
+
+// ---------------------------------------------------------------------------
+// Added Light (3D > Lighting > Add Lights): a light source with no fixture,
+// on the Light Sources layer, its position shown in camera views [M p.1206].
+
+define({
+  id: ID.addedLight,
+  name: 'Added Light',
+  category: 'Lighting/Light Sources',
+  kind: 'light',
+  code: 'AL',
+  description: 'Added light source (no fixture)',
+  mount: 'floor',
+  width: 6,
+  depth: 6,
+  height: 6,
+  box: 'none',
+  plate: false,
+  load: false,
+  cost: 0,
+  lumens: 1100,
+  kelvin: 3000,
+  layer: 'light-sources',
+  slots: {},
+  keywords: ['added light', 'light source', 'point light', 'lighting'],
+  props: {
+    lightSources: [{ name: 'Light 1', type: 'point', lumens: 1100, kelvin: 3000, tilt: -90, direction: 0, cutoff: 90, dropoff: 0.65, fromBase: 3, x: 0, y: 0, on: true, shadows: false, showPosition: true }],
+  },
+  symbol: sym.addedLight,
+  model: () => {
+    // No fixture: only the light (and its position crosshair) shows in 3D.
+  },
+  lights: () => [{ type: 'point', position: [0, 3, 0], lumens: 1100 }],
+});

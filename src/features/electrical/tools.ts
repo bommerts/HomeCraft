@@ -644,6 +644,54 @@ deviceTool({
 });
 
 // ---------------------------------------------------------------------------
+// 3D > Lighting > Add Lights: a light source with no fixture, a foot below
+// the ceiling in plan, a foot off the clicked surface in camera views.
+
+/** An Added Light whose centre is `center` above the floor at plan point p. */
+export function addedLightAt(app: App, levelId: string, p: Vec2, center?: number): PlacedObject | null {
+  const room = app.store.roomAt(levelId, p);
+  const o = freeObject(app, ID.addedLight, levelId, { x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 }, 0, room);
+  if (!o) return null;
+  const ceiling = room ? ceilingOf(app.store, room) : app.store.level(levelId)?.height ?? 96;
+  const c = center ?? Math.max(12, ceiling - 12);
+  o.elevation = Math.max(0, Math.round((c - o.height / 2) * 10) / 10);
+  return o;
+}
+
+const addLightState = { preview: null as PlacedObject | null };
+
+registerTool({
+  id: 'add-light',
+  label: 'Add Lights',
+  description: 'Add Lights: click to add a light source with no fixture (a foot below the ceiling in plan, a foot off the surface you click in camera views).',
+  cursor: 'crosshair',
+  views: ['plan', '3d'],
+  icon: '<svg viewBox="0 0 16 16"><circle cx="7" cy="8" r="2.4" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M7 2v2.2M7 11.8V14M1 8h2.2M10.8 8H13M2.8 3.8l1.5 1.5M9.7 10.7l1.5 1.5M11.2 3.8l-1.5 1.5M4.3 10.7l-1.5 1.5" stroke="currentColor"/><path d="M13 10.5v5M10.5 13h5" stroke="currentColor" stroke-width="1.4"/></svg>',
+  hint: () => 'Click to add a light source (no fixture). Edit it like a fixture: LIGHT DATA panel, Adjust Lights.',
+  deactivate() {
+    addLightState.preview = null;
+  },
+  pointerMove(app, e) {
+    addLightState.preview = addedLightAt(app, app.levelId, snapFree(e));
+  },
+  pointerDown(app, e) {
+    if (e.button !== 0) {
+      app.setTool('select');
+      return;
+    }
+    const o = addedLightAt(app, app.levelId, snapFree(e));
+    if (o) place(app, { o });
+  },
+  overlay(_app, d) {
+    const o = addLightState.preview;
+    if (!o) return;
+    const sub2 = new DrawingBuilder('overlay');
+    drawObjectSymbol(sub2, o, catalog.get(o.catalogId));
+    for (const p of sub2.prims) d.add({ ...p, layer: 'overlay' });
+  },
+});
+
+// ---------------------------------------------------------------------------
 // Camera views: a click on a wall, ceiling or floor places the device there.
 
 /** Turn a 3D hit into a placement point. */
@@ -680,6 +728,22 @@ export function placeAt3D(app: App, hit: THREE.Intersection): PlaceAt | null {
 }
 
 registerPick3D({
+  id: 'electrical.addLight',
+  pick(app, hit) {
+    if (app.tool !== 'add-light') return false;
+    const mesh = hit.object as THREE.Mesh;
+    const at = placeAt3D(app, hit);
+    if (!at) return true;
+    const n = hit.face ? hit.face.normal.clone().transformDirection(mesh.matrixWorld) : new THREE.Vector3(0, 1, 0);
+    const pt = hit.point.clone().add(n.multiplyScalar(12));
+    const elev = app.store.elevation(at.levelId);
+    const o = addedLightAt(app, at.levelId, { x: pt.x, y: pt.z }, Math.max(3, pt.y - elev));
+    if (o && place(app, { o })) app.ui.toast('Light added.', 'success');
+    return true;
+  },
+});
+
+registerPick3D({
   id: 'electrical.place',
   pick(app, hit) {
     const kind = deviceToolKind(app.tool);
@@ -698,7 +762,7 @@ registerFeature({
     // The crosshair over camera views while an electrical tool is active.
     const el = app.view3d.renderer.domElement;
     const update = (): void => {
-      const mine = !!deviceToolKind(app.tool);
+      const mine = !!deviceToolKind(app.tool) || app.tool === 'add-light';
       if (mine) el.style.cursor = 'crosshair';
       else if (el.style.cursor === 'crosshair') el.style.cursor = '';
     };

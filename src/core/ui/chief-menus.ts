@@ -761,7 +761,7 @@ const THREE_D: MenuSpec[] = [
     X('Move Moon'),
     S,
     I('Adjust &Lights…', 'electrical.adjustLights'),
-    X('Add Lights'),
+    I('Add Li&ghts', T('add-light')),
     I('&Interior Lights', 'electrical.interiorLights'),
     I('Interior Lights On &After Sunset', 'rendering.sun.nightLights'),
     I('Turn &On All Lights on This Floor', 'electrical.lightsOn'),

@@ -45,4 +45,5 @@ export const ID = {
   meter: 'el-meter',
   bathFan: 'el-bath-fan',
   speaker: 'el-speaker',
+  addedLight: 'el-added-light',
 } as const;

@@ -10,6 +10,7 @@ import type { App } from '../../core/app';
 import type { PlacedObject } from '../../core/model';
 import { catalog, registerProps, type CatalogItem, type Field, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
+import { ID } from './ids';
 import { activeLightSet, fixtureSources, lightState, setBrightness, setLightsOn, storeSources, type SourceData } from './lightsources';
 import { KELVIN_PRESETS, LUMEN_PRESETS, kelvinToHex } from './photometry';
 
@@ -227,7 +228,14 @@ registerProps({
           {
             kind: 'info',
             label: 'Mounted',
-            value: item.mount === 'wall' ? `On the wall, ${formatLength(o.elevation + o.height / 2)} to centre` : item.mount === 'ceiling' ? 'On the ceiling' : 'Free-standing',
+            value:
+              o.catalogId === ID.addedLight
+                ? `Added light, ${formatLength(o.elevation + o.height / 2)} above the floor`
+                : item.mount === 'wall'
+                  ? `On the wall, ${formatLength(o.elevation + o.height / 2)} to centre`
+                  : item.mount === 'ceiling'
+                    ? 'On the ceiling'
+                    : 'Free-standing',
           },
           { kind: 'info', label: 'Note', value: app.view3d.interiorLights ? 'Interior lights are on in 3D (3D > Lighting).' : 'Turn on 3D > Lighting > Interior Lights to see it lit.' },
         ],

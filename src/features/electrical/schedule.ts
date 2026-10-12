@@ -30,6 +30,8 @@ function scheduleKey(o: PlacedObject, m: ElecMeta | undefined): { key: string; s
 
 /** Electrical devices and every light-giving library object. */
 function scheduled(o: PlacedObject): boolean {
+  // Added Lights are light sources, not fixtures: Chief leaves them out of schedules.
+  if (o.catalogId === ID.addedLight) return false;
   return !!elecMeta(o.catalogId) || !!catalog.get(o.catalogId)?.lights;
 }
 
@@ -89,7 +91,7 @@ function devices(app: App): Placed[] {
   const out: Placed[] = [];
   for (const o of app.store.data.objects) {
     const m = elecMeta(o.catalogId);
-    if (!m) continue;
+    if (!m || o.catalogId === ID.addedLight) continue;
     const a = anchorOf(o);
     out.push({ o, m, at: { x: a.x, y: a.y, z: app.store.elevation(o.levelId) + o.elevation + o.height / 2 } });
   }
