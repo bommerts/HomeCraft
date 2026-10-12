@@ -143,6 +143,14 @@ export const sym = {
     for (const x of [-1.2, 1.2]) line(d, L, P(x, -4.4), P(x, 4.4), thin);
   }) as Sym,
 
+  /** Ceiling outlet: a duplex receptacle circle in a round ceiling box. */
+  ceilingOutlet: ((d, _o, L) => {
+    circle(d, L(P(0, 0)), 4.4, thin);
+    circle(d, L(P(0, 0)), 3.2, med);
+    for (const x of [-1.1, 1.1]) line(d, L, P(x, -2.6), P(x, 2.6), thin);
+    tag(d, L, P(0, 8), 'C', 4.4);
+  }) as Sym,
+
   // -------------------------------------------------------------------------
   // Jacks: a triangle on a short lead.
   jack: (label: string, filled: boolean): Sym => (d, o, L) => {

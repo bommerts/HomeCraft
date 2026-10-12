@@ -1,4 +1,7 @@
-/* Electrical feature: schedule dialog and the light-colour swatch. */
+/* Electrical feature: schedule, Electrical Defaults (Default Library
+   Objects), the Select Library Object chooser, the LIGHT DATA panel's Light
+   Sources table, Adjust Lights and Adjust Brightness. Colours come from the
+   chrome tokens (core/ui/theme.css) so light and dark themes both work. */
 
 .elec-schedule {
   max-height: 60vh;
@@ -14,16 +17,17 @@
 .elec-schedule th {
   position: sticky;
   top: 0;
-  background: var(--panel-2, #fbfaf7);
+  background: var(--table-head);
+  color: var(--text);
   font-weight: 600;
   padding: 6px 8px;
-  border-bottom: 1.5px solid var(--line, #dedbd2);
+  border-bottom: 1.5px solid var(--chrome-border);
   white-space: nowrap;
 }
 
 .elec-schedule td {
   padding: 4px 8px;
-  border-bottom: 1px solid var(--line-2, #ebe8e0);
+  border-bottom: 1px solid var(--chrome-border-soft);
 }
 
 .elec-schedule td.sym {
@@ -34,17 +38,351 @@
 
 .elec-swatch {
   display: inline-block;
-  width: 34px;
-  height: 16px;
+  width: 26px;
+  height: 14px;
   border-radius: 3px;
-  border: 1px solid rgba(0, 0, 0, 0.25);
+  border: 1px solid var(--input-border);
   vertical-align: middle;
-  box-shadow: 0 0 10px 1px rgba(255, 200, 120, 0.25);
+  margin-right: 6px;
+  box-shadow: 0 0 8px 1px rgba(255, 200, 120, 0.25);
 }
 
 .elec-swatch-label {
   margin-left: 8px;
   font-size: 12px;
-  color: var(--muted, #6f6c63);
+  color: var(--text-muted);
   vertical-align: middle;
+}
+
+.elec-btn {
+  min-width: 0;
+}
+
+.elec-num {
+  width: 72px;
+  text-align: right;
+}
+
+/* ---- Electrical Defaults: Default Library Objects */
+
+.elec-libdefs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 132px;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  margin-bottom: 6px;
+}
+
+.elec-libdefs-list {
+  border: 1px solid var(--input-border);
+  background: var(--field-bg);
+  color: var(--text);
+  height: 196px;
+  overflow: auto;
+  outline: none;
+  min-width: 0;
+}
+
+.elec-libdefs-list:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent-line);
+}
+
+.elec-libdefs-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 8px;
+  cursor: default;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.elec-libdefs-row:nth-child(even) {
+  background: var(--zebra);
+}
+
+.elec-libdefs-row:hover {
+  background: var(--hover);
+}
+
+.elec-libdefs-row.sel {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.elec-libdefs-tool {
+  font-weight: 600;
+}
+
+.elec-libdefs-obj {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: inherit;
+  opacity: 0.8;
+}
+
+.elec-libdefs-side {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.elec-libdefs-preview {
+  height: 118px;
+  border: 1px solid var(--input-border);
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.elec-libdefs-preview img {
+  max-width: 110px;
+  max-height: 110px;
+}
+
+.elec-libdefs-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  min-height: 2.4em;
+}
+
+.elec-libdefs-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.elec-libdefs-actions .cdlg-btn {
+  width: 100%;
+  margin: 0;
+}
+
+/* ---- Select Library Object */
+
+.elec-lib-search {
+  width: 100%;
+  margin-bottom: 8px;
+  box-sizing: border-box;
+}
+
+.elec-lib-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 6px;
+  max-height: 52vh;
+  overflow: auto;
+  padding: 2px;
+}
+
+.elec-lib-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 4px;
+  border: 1px solid var(--chrome-border-soft);
+  border-radius: 4px;
+  background: var(--chrome-raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.elec-lib-cell img {
+  width: 64px;
+  height: 64px;
+  border-radius: 3px;
+  background: #ffffff;
+}
+
+.elec-lib-cell:hover {
+  background: var(--hover);
+}
+
+.elec-lib-cell.sel {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: var(--pressed);
+}
+
+.elec-lib-name {
+  font-size: 11.5px;
+  text-align: center;
+  line-height: 1.2;
+}
+
+.elec-lib-cat {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* ---- LIGHT DATA: Light Sources */
+
+.elec-sources {
+  width: 100%;
+}
+
+.elec-sources-table,
+.elec-adjust-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  background: var(--field-bg);
+  color: var(--text);
+  border: 1px solid var(--input-border);
+}
+
+.elec-sources-table th,
+.elec-adjust-table th {
+  background: var(--table-head);
+  font-weight: 600;
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--chrome-border);
+  white-space: nowrap;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.elec-sources-table td,
+.elec-adjust-table td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--chrome-border-soft);
+  white-space: nowrap;
+}
+
+.elec-sources-table td.num,
+.elec-adjust-table td.num {
+  text-align: right;
+}
+
+.elec-adjust-table td.c {
+  text-align: center;
+}
+
+.elec-sources-table tr:hover td,
+.elec-adjust-table tr:hover td {
+  background: var(--hover);
+}
+
+.elec-sources-table tr.sel td,
+.elec-adjust-table tr.sel td {
+  background: var(--pressed);
+}
+
+.elec-sources-table tr {
+  cursor: default;
+}
+
+.elec-sources-buttons {
+  display: flex;
+  gap: 6px;
+  margin: 6px 0 10px;
+}
+
+.elec-source-title {
+  font-weight: 600;
+  font-size: 12px;
+  margin: 4px 0 6px;
+  color: var(--text);
+}
+
+/* ---- Adjust Lights */
+
+.elec-adjust-dialog .cdlg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.elec-adjust-settings {
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  padding: 6px 10px 8px;
+  margin: 0;
+  color: var(--text);
+}
+
+.elec-adjust-settings legend {
+  padding: 0 4px;
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.elec-adjust-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0;
+  font-size: 12px;
+}
+
+.elec-adjust-label {
+  width: 110px;
+  color: var(--text-muted);
+}
+
+.elec-adjust-row select.fld-input {
+  min-width: 160px;
+}
+
+.elec-radio,
+.elec-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 10px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.elec-adjust-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.elec-adjust-table-wrap {
+  flex: 1;
+  min-height: 140px;
+  overflow: auto;
+  border: 1px solid var(--chrome-border);
+}
+
+.elec-adjust-table {
+  border: none;
+}
+
+.elec-adjust-table td.name {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.elec-adjust-table input.fld-input,
+.elec-adjust-table select.fld-input {
+  height: 22px;
+  padding: 1px 4px;
+  font-size: 12px;
+}
+
+/* ---- Adjust Brightness */
+
+.elec-brightness {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.elec-brightness input[type='range'] {
+  flex: 1;
+  accent-color: var(--accent);
 }

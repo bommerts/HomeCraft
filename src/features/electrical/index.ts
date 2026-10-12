@@ -1,17 +1,24 @@
 // Electrical: outlets, switches and light fixtures (library items with CAD
-// plan symbols and 3D models), the Outlet (E) / Switch / Light / Wire tools,
-// Auto Place Outlets and Auto Place Lights, wiring connections with
-// automatic 3-way / 4-way switch labels, interior lighting in 3D (Kelvin
-// colour, lumens, capped light pool), the Electrical Schedule and the
-// Electrical materials estimate.
+// plan symbols and 3D models), Chief's Electrical tools (110V / GFCI / 220V
+// Outlet, Switch, Light, Electrical Connection; in plan and camera views),
+// Auto Place Outlets (click in a room) and Auto Place Lights, wiring
+// connections with automatic 3-way / 4-way switch labels, Electrical
+// Defaults (Default Library Objects, heights) and Electrical Connection
+// Defaults, the LIGHT DATA panel, Adjust Lights with Light Sets, the
+// electrical Edit Toolbar buttons, interior lighting in 3D (Kelvin colour,
+// lumens, capped light pool), the Electrical Schedule and the Electrical
+// materials estimate.
 //
-// Data: devices are PlacedObjects (catalog ids in ids.ts); plan.wires holds
-// the connections and settings.electrical the tool defaults (types.ts).
+// Data: devices are PlacedObjects (catalog ids in ids.ts); wall-mounted ones
+// remember their wall (elecWall, wallattach.ts) so they move and are deleted
+// with it. plan.wires holds the connections, plan.lightSets the Light Sets
+// and settings.electrical the defaults (types.ts); a fixture's edited light
+// sources are in its props (lightsources.ts).
 
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { MeshMeta } from '../../core/registry';
-import { catalog, registerDefaultsSection, registerFeature, registerLayer, registerMigration, registerNormalizer } from '../../core/registry';
+import { catalog, registerFeature, registerLayer, registerMigration, registerNormalizer, wallKindOf } from '../../core/registry';
 import './electrical.css';
 import './items';
 import './lighting';
@@ -20,10 +27,16 @@ import './wiring';
 import './commands';
 import './schedule';
 import './props';
+import './defaults';
+import './labelmask';
+import './lightdata';
+import './adjustlights';
+import './edittools';
 import { elecMeta } from './items';
 import { lightingFrame } from './lighting';
 import { wrapObjectEntity } from './props';
-import { ELECTRICAL_DEFAULTS, electricalSettings, type ElectricalSettings, type Wire } from './types';
+import { electricalSettings, type LightSet, type Wire } from './types';
+import { followWalls } from './wallattach';
 import { loadsOf } from './wiring';
 
 registerLayer({ id: 'electrical', name: 'Electrical', group: 'Electrical', order: 60, has3d: true });
@@ -39,14 +52,32 @@ registerMigration((d) => {
   const raw = Array.isArray(d.wires) ? (d.wires as Partial<Wire>[]) : [];
   d.wires = raw
     .filter((w) => w && typeof w === 'object' && w.from && w.to)
-    .map((w) => ({ id: String(w.id ?? `wire${Math.random().toString(36).slice(2, 9)}`), levelId: String(w.levelId ?? ''), from: String(w.from), to: String(w.to) }));
+    .map((w) => {
+      const out: Wire = { id: String(w.id ?? `wire${Math.random().toString(36).slice(2, 9)}`), levelId: String(w.levelId ?? ''), from: String(w.from), to: String(w.to) };
+      if (Number.isFinite(Number(w.bow)) && w.bow !== undefined) out.bow = Math.max(-1, Math.min(1, Number(w.bow)));
+      if (typeof w.label === 'string' && w.label) out.label = w.label;
+      return out;
+    });
   d.settings.electrical = { ...electricalSettings(d.settings) };
+  const sets = Array.isArray(d.lightSets) ? (d.lightSets as Partial<LightSet>[]) : [];
+  d.lightSets = sets
+    .filter((x) => x && typeof x === 'object' && x.id)
+    .map((x) => ({ id: String(x.id), name: String(x.name ?? 'Light Set'), on: { ...(x.on ?? {}) }, brightness: { ...(x.brightness ?? {}) } }));
+  if (d.settings.electrical.lightSet && !d.lightSets.some((x) => x.id === d.settings.electrical?.lightSet)) d.settings.electrical.lightSet = null;
   if (!d.layerSets.some((s) => s.id === ELECTRICAL_LAYER_SET.id)) {
     d.layerSets.push({
       ...ELECTRICAL_LAYER_SET,
       overrides: { objects: false, electrical: true, 'electrical-wiring': true, rooms: true, 'room-labels': true },
     });
   }
+});
+
+// Wall-mounted devices hang on their walls (wallattach.ts); runs before the wiring clean-up below.
+registerNormalizer((d) => {
+  followWalls(d, {
+    isWallDevice: (o) => elecMeta(o.catalogId)?.mount === 'wall',
+    hosts: (w) => wallKindOf(w).snapsObjects !== false,
+  });
 });
 
 registerNormalizer((d) => {
@@ -63,36 +94,6 @@ registerNormalizer((d) => {
     if (w.levelId !== a.levelId) w.levelId = a.levelId;
     return true;
   });
-});
-
-// ---------------------------------------------------------------------------
-// Default Settings > Electrical
-
-function setDefault(app: App, patch: Partial<ElectricalSettings>): void {
-  app.store.commit((d) => {
-    d.settings.electrical = { ...electricalSettings(d.settings), ...patch };
-  });
-}
-
-registerDefaultsSection({
-  id: 'electrical',
-  title: 'Electrical',
-  order: 60,
-  fields: (app) => {
-    const s = electricalSettings(app.store.data.settings);
-    return [
-      { kind: 'length', label: 'Outlet height (to centre)', value: s.outletHeight, min: 2, set: (v) => setDefault(app, { outletHeight: v }) },
-      { kind: 'length', label: 'Outlets above counters', value: s.counterHeight, min: 2, set: (v) => setDefault(app, { counterHeight: v }) },
-      { kind: 'length', label: 'Garage outlets', value: s.garageHeight, min: 2, set: (v) => setDefault(app, { garageHeight: v }) },
-      { kind: 'length', label: 'Switch height (to centre)', value: s.switchHeight, min: 2, set: (v) => setDefault(app, { switchHeight: v }) },
-      { kind: 'checkbox', label: 'Auto Place Lights adds switches and wiring', value: s.autoSwitches, set: (v) => setDefault(app, { autoSwitches: v }) },
-      {
-        kind: 'button',
-        label: 'Reset electrical defaults',
-        run: () => setDefault(app, { ...ELECTRICAL_DEFAULTS }),
-      },
-    ];
-  },
 });
 
 // ---------------------------------------------------------------------------

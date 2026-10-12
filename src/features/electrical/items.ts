@@ -401,6 +401,37 @@ define({
   },
 });
 
+define({
+  id: ID.outletCeiling,
+  name: 'Ceiling Outlet',
+  category: 'Electrical/Outlets',
+  kind: 'outlet',
+  code: 'CLG',
+  description: 'Ceiling-mounted duplex receptacle in a round box (garage door opener, attic)',
+  mount: 'ceiling',
+  width: 4.5,
+  depth: 4.5,
+  height: 1.5,
+  box: 'ceiling',
+  plate: true,
+  load: true,
+  cost: 8,
+  slots: OUTLET_SLOTS,
+  keywords: [...outletKw, 'ceiling', 'garage', 'opener'],
+  symbol: sym.ceilingOutlet,
+  model(p) {
+    // Round cover against the ceiling (object top), receptacle face pointing down.
+    const H = 1.5;
+    p.cyl('plate', 2.25, 2.25, 0.2, 0, H - 0.6, 0, 32);
+    for (const x of [-0.27, 0.27]) {
+      p.box('slots', 0.07, 0.03, 0.34, x, H - 0.72, 0.62);
+      p.box('slots', 0.07, 0.03, 0.34, x, H - 0.72, -0.62);
+    }
+    p.box('plate', 1.38, 0.12, 1.15, 0, H - 0.66, 0.62);
+    p.box('plate', 1.38, 0.12, 1.15, 0, H - 0.66, -0.62);
+  },
+});
+
 function jack(p: Parts, D: number): number {
   const z = plate(p, D);
   decoraFrame(p, z, 2.25);
@@ -535,6 +566,34 @@ switchDef(ID.switch3, '3-Way Switch', 3, undefined, 6, ['3-way', 'three way', 'S
 switchDef(ID.switch4, '4-Way Switch', 4, undefined, 14, ['4-way', 'four way', 'S4'], '4-way switch, 15 A');
 switchDef(ID.switchDimmer, 'Dimmer Switch', 1, 'D', 25, ['dimmer', 'slide', 'SD'], 'LED dimmer switch, 600 W');
 switchDef(ID.switchTimer, 'Timer Switch', 1, 'T', 35, ['timer', 'countdown', 'exhaust fan'], 'Digital countdown timer switch');
+
+define({
+  id: ID.switchWp,
+  name: 'Weatherproof Switch',
+  category: 'Electrical/Switches',
+  kind: 'switch',
+  code: 'S WP',
+  description: 'Single-pole switch with weatherproof cover, 15 A',
+  mount: 'wall',
+  center: 48,
+  width: 3.6,
+  depth: 1.4,
+  height: 5.2,
+  ways: 1,
+  box: 'wall',
+  plate: true,
+  load: false,
+  cost: 14,
+  slots: { ...OUTLET_SLOTS, cover: 'paint-gray' },
+  keywords: [...switchKw, 'weatherproof', 'exterior', 'outdoor', 'WP'],
+  symbol: (d, o, L) => sym.switch(() => `${switchText(o)}wp`)(d, o, L),
+  model(p) {
+    const z0 = -1.4 / 2;
+    p.box('cover', 3.6, 5.2, 0.3, 0, 2.6, z0 + 0.15);
+    p.box('cover', 2.9, 4.4, 0.9, 0, 2.6, z0 + 0.3 + 0.45);
+    p.box('plate', 1.0, 2.2, 0.12, 0, 2.6, z0 + 1.26);
+  },
+});
 
 // ---------------------------------------------------------------------------
 // Ceiling fixtures. The ceiling's underside sits 1/2" below the object's top

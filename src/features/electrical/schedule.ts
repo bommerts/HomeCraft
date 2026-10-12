@@ -20,8 +20,9 @@ function scheduleKey(o: PlacedObject, m: ElecMeta | undefined): { key: string; s
   if (m?.kind === 'switch') {
     const label = switchText(o);
     const way = label.startsWith('S3') ? '3-way switch' : label.startsWith('S4') ? '4-way switch' : 'Single-pole switch';
-    const extra = m.mod === 'D' ? ', dimmer' : m.mod === 'T' ? ', timer' : '';
-    return { key: `switch:${label}`, symbol: label, description: `${way}${extra}`, order: KIND_ORDER.switch };
+    const wp = m.id === ID.switchWp;
+    const extra = m.mod === 'D' ? ', dimmer' : m.mod === 'T' ? ', timer' : wp ? ', weatherproof' : '';
+    return { key: `switch:${label}${wp ? ':wp' : ''}`, symbol: wp ? `${label} WP` : label, description: `${way}${extra}`, order: KIND_ORDER.switch };
   }
   if (m) return { key: m.id, symbol: m.code, description: m.description, order: KIND_ORDER[m.kind] };
   return { key: o.catalogId, symbol: 'L', description: item?.name ?? o.catalogId, order: KIND_ORDER.light };
@@ -42,7 +43,10 @@ registerSchedule({
       { key: 'description', label: 'Description' },
     ];
     try {
-      for (const l of getApp().store.data.levels) cols.push({ key: `level:${l.id}`, label: l.name, align: 'right' });
+      // One count column per floor that has electrical devices or lights (no empty Foundation column).
+      const data = getApp().store.data;
+      const used = new Set(data.objects.filter(scheduled).map((o) => o.levelId));
+      for (const l of data.levels) if (used.has(l.id)) cols.push({ key: `level:${l.id}`, label: l.name, align: 'right' });
     } catch {
       // No app (tests): totals only.
     }
@@ -129,7 +133,7 @@ export function estimateElectrical(app: App): EstimateLine[] {
     let code = `elec-${m.id}`;
     let item = m.description;
     let cost = m.cost;
-    if (m.kind === 'switch' && !m.mod) {
+    if (m.kind === 'switch' && !m.mod && m.id !== ID.switchWp) {
       const label = switchText(o);
       code = `elec-switch-${label.toLowerCase()}`;
       item = label === 'S3' ? '3-way switch, 15 A' : label === 'S4' ? '4-way switch, 15 A' : 'Single-pole switch, 15 A';

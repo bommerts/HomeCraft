@@ -6,9 +6,12 @@
 //   runs around corners and is broken by doorways, floor-length windows,
 //   cabinets and large appliances; outlets keep 12" from door edges and stay
 //   out of corners. Railings and invisible (divider) walls are not wall space.
-// - Over base cabinets and vanities: an outlet every 4' of counter at counter
-//   height (GFCI in kitchens, baths and laundries); behind refrigerators,
-//   ranges, dryers and washers: the outlet the appliance needs.
+// - Over base cabinets and vanities: an outlet every 4' of counter, Above
+//   Base Cabinet over the countertop (GFCI in kitchens, baths and
+//   laundries); behind refrigerators, ranges, dryers and washers: the outlet
+//   the appliance needs. Wall behind the side of a fridge, a tall cabinet or
+//   any cabinet standing against a wall is not wall space either.
+// - A light above each sink [M p.695].
 // - Garages get GFCI outlets; exterior, porch and open-below rooms none.
 // - Outside: one weatherproof GFCI on the front and one on the back wall.
 // - Lights: one ceiling fixture per room chosen by room type (a recessed grid
@@ -66,6 +69,8 @@ export interface AutoFixture {
   rotation: number;
   width: number;
   depth: number;
+  /** Height of the top above the floor (countertop for base cabinets). */
+  top?: number;
 }
 
 export interface AutoRoom {
@@ -83,10 +88,14 @@ export interface AutoRoom {
 
 export interface AutoSettings {
   outletHeight: number;
-  counterHeight: number;
+  /** Counter outlets: centre height above the countertop. */
+  aboveCabinet: number;
   garageHeight: number;
   switchHeight: number;
 }
+
+/** Countertop height when a cabinet's own is unknown. */
+const COUNTER_TOP = 36;
 
 /** A wall-mounted device position. */
 export interface AutoSpot {
@@ -107,6 +116,16 @@ export interface CeilingSpot {
   catalogId: string;
   at: Vec2;
   roomId: string;
+}
+
+interface Interval {
+  s0: number;
+  s1: number;
+}
+
+/** A counter run along a wall with its countertop height. */
+export interface CounterRun extends Interval {
+  top: number;
 }
 
 /** NEC/Chief: no point along a wall more than 6' from an outlet. */
@@ -156,11 +175,6 @@ const gfciCounters = (use: RoomUse): boolean => use === 'kitchen' || use === 'ba
 // ---------------------------------------------------------------------------
 // Room edges and wall space
 
-interface Interval {
-  s0: number;
-  s1: number;
-}
-
 export interface RoomEdge {
   index: number;
   a: Vec2;
@@ -178,23 +192,28 @@ export interface RoomEdge {
   doors: (Interval & { opening: AutoOpening })[];
   windows: (Interval & { sill: number })[];
   /** Base cabinet / vanity runs with their back on this edge. */
-  counters: Interval[];
-  /** Sink cabinet centres along the edge. */
-  sinks: number[];
+  counters: CounterRun[];
+  /** Sink cabinet centres along the edge, with the cabinet's depth. */
+  sinks: { s: number; depth: number }[];
   /** Appliances backed onto this edge. */
   appliances: { kind: 'fridge' | 'range' | 'dryer' | 'washer'; s: number }[];
 }
 
-function mergeIntervals(list: Interval[], join = 0.5): Interval[] {
+function mergeIntervals<T extends Interval>(list: T[], join = 0.5): T[] {
   const sorted = [...list].filter((i) => i.s1 - i.s0 > 1e-6).sort((x, y) => x.s0 - y.s0);
-  const out: Interval[] = [];
+  const out: T[] = [];
   for (const i of sorted) {
     const last = out[out.length - 1];
-    if (last && i.s0 <= last.s1 + join) last.s1 = Math.max(last.s1, i.s1);
-    else out.push({ ...i });
+    if (last && i.s0 <= last.s1 + join) {
+      last.s1 = Math.max(last.s1, i.s1);
+      if ('top' in last && 'top' in i) (last as unknown as CounterRun).top = Math.max((last as unknown as CounterRun).top, (i as unknown as CounterRun).top);
+    } else out.push({ ...i });
   }
   return out;
 }
+
+/** How far (inches) a cabinet or appliance face may stand off a wall and still hide it. */
+const AGAINST = 4;
 
 /** Unit vectors of a fixture's local axes (x across the width, y toward its front). */
 function fixtureAxes(f: AutoFixture): { ux: Vec2; uy: Vec2 } {
@@ -249,16 +268,27 @@ export function roomEdges(room: AutoRoom, walls: Map<string, AutoWall>, openings
     }
     for (const f of fixtures) {
       const { ux, uy } = fixtureAxes(f);
+      const c = { x: f.x, y: f.y };
+      // A side against the wall (the fridge beside a wall, the end of a cabinet run) hides the wall it covers.
+      for (const side of [ux, scale(ux, -1)]) {
+        if (dot(side, inward) > -0.95) continue;
+        const face = add(c, scale(side, f.width / 2));
+        const off = dot(sub(face, a), inward);
+        if (off < -1 || off > AGAINST) continue;
+        const s = dot(sub(face, a), u);
+        const iv = { s0: Math.max(0, s - f.depth / 2), s1: Math.min(len, s + f.depth / 2) };
+        if (iv.s1 - iv.s0 >= 1) e.blocks.push(iv);
+      }
       if (Math.abs(dot(ux, u)) < 0.95 || dot(uy, inward) < 0.9) continue;
-      const back = sub({ x: f.x, y: f.y }, scale(uy, f.depth / 2));
+      const back = sub(c, scale(uy, f.depth / 2));
       const off = dot(sub(back, a), inward);
-      if (Math.abs(off) > 4) continue;
+      if (Math.abs(off) > AGAINST) continue;
       const s = dot(sub(back, a), u);
       const iv = { s0: Math.max(0, s - f.width / 2), s1: Math.min(len, s + f.width / 2) };
       if (iv.s1 - iv.s0 < 1) continue;
       e.blocks.push(iv);
-      if (f.kind === 'base' || f.kind === 'sink') e.counters.push(iv);
-      if (f.kind === 'sink') e.sinks.push(s);
+      if (f.kind === 'base' || f.kind === 'sink') e.counters.push({ ...iv, top: f.top ?? COUNTER_TOP });
+      if (f.kind === 'sink') e.sinks.push({ s, depth: f.depth });
       if (f.kind === 'fridge' || f.kind === 'range' || f.kind === 'dryer' || f.kind === 'washer') e.appliances.push({ kind: f.kind, s: Math.max(3, Math.min(len - 3, s)) });
     }
     e.blocks = mergeIntervals(e.blocks);
@@ -428,7 +458,7 @@ export function planRoomOutlets(room: AutoRoom, edges: RoomEdge[], settings: Aut
       for (let i = 0; i < n; i++) {
         let s = run.s0 + (L * (2 * i + 1)) / (2 * n);
         // Not right behind a sink: move to whichever side of it fits, preferring the side it is on.
-        for (const sink of e.sinks) {
+        for (const { s: sink } of e.sinks) {
           if (Math.abs(s - sink) >= 12) continue;
           const right = sink + 15;
           const left = sink - 15;
@@ -437,7 +467,7 @@ export function planRoomOutlets(room: AutoRoom, edges: RoomEdge[], settings: Aut
           if (s >= sink) s = canR ? right : canL ? left : s;
           else s = canL ? left : canR ? right : s;
         }
-        const r = clearWindows(e, s, settings.counterHeight, run.s0 + 3, run.s1 - 3);
+        const r = clearWindows(e, s, run.top + settings.aboveCabinet, run.s0 + 3, run.s1 - 3);
         add1(e, r.s, counterId, r.center, 'counter');
       }
     }
@@ -457,7 +487,7 @@ export function planRoomOutlets(room: AutoRoom, edges: RoomEdge[], settings: Aut
       if (longest && longest.length >= 12) {
         const { piece, s } = locate(longest, longest.length / 2);
         const e = edges[piece.edge];
-        const r = clearWindows(e, clearCorner(e, piece, s), settings.counterHeight, piece.s0, piece.s1);
+        const r = clearWindows(e, clearCorner(e, piece, s), COUNTER_TOP + settings.aboveCabinet, piece.s0, piece.s1);
         add1(e, r.s, ID.outletGfci, r.center, 'wall');
       }
     }
@@ -623,6 +653,56 @@ export function planCeilingLights(room: AutoRoom): CeilingSpot[] {
     default:
       return one(ID.flush);
   }
+}
+
+/** An axis-aligned box in plan inches. */
+export interface PlanBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+/**
+ * Move a small fixture of `radius` centred at `at` off the room's label block
+ * (name, size and area at the room's centre) so neither hides the other: just
+ * past the label along the room's long axis, else across it, staying 12"
+ * clear of the walls. Returns `at` unchanged when it doesn't collide or
+ * nothing fits.
+ */
+export function clearOfLabel(at: Vec2, radius: number, label: PlanBox | null, poly: Vec2[], gap = 3): Vec2 {
+  if (!label) return at;
+  const hit = at.x - radius < label.maxX && at.x + radius > label.minX && at.y - radius < label.maxY && at.y + radius > label.minY;
+  if (!hit) return at;
+  const b = bbox(poly);
+  const wide = b.maxX - b.minX > b.maxY - b.minY;
+  const alongX = [
+    { x: label.maxX + radius + gap, y: at.y },
+    { x: label.minX - radius - gap, y: at.y },
+  ];
+  const alongY = [
+    { x: at.x, y: label.maxY + radius + gap },
+    { x: at.x, y: label.minY - radius - gap },
+  ];
+  for (const c of wide ? [...alongX, ...alongY] : [...alongY, ...alongX]) {
+    if (pointInPolygon(c, poly) && distToEdges(c, poly) >= radius + 12) return { x: Math.round(c.x), y: Math.round(c.y) };
+  }
+  return at;
+}
+
+/** Chief's Auto Place Outlets: a light above each sink (centred over the sink's cabinet). */
+export function planSinkLights(room: AutoRoom, edges: RoomEdge[], catalogId: string): CeilingSpot[] {
+  if (room.use === 'skip') return [];
+  const out: CeilingSpot[] = [];
+  for (const e of edges) {
+    for (const sink of e.sinks) {
+      const at = add(spotAt(e, sink.s), scale(e.inward, sink.depth / 2));
+      if (!pointInPolygon(at, room.inner)) continue;
+      if (out.some((o) => dist(o.at, at) < 12)) continue;
+      out.push({ catalogId, at: { x: Math.round(at.x * 10) / 10, y: Math.round(at.y * 10) / 10 }, roomId: room.id });
+    }
+  }
+  return out;
 }
 
 /** A vanity light over each bath vanity (centred on the counter, above the mirror). */
