@@ -17,6 +17,7 @@ import { prismSides } from '../../core/build3d';
 import { add, closestOnSegment, cross, dist, dot, len, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
+import { editPrefs } from '../../core/view-colors';
 import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, TurnedCorners, wallsWithEndAt, type WallEnd } from './anchors';
 import { chainTool, newWallFields } from './chain';
 import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, minWallLength, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
@@ -229,8 +230,6 @@ function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
 // ---------------------------------------------------------------------------
 // Moving and turning walls
 
-/** Chief's Snap Distance (screen px): a moved wall sticks at its original position within it. */
-const STICKY_PX = 12;
 /** The Rotate handle sits this many screen pixels beside a selected wall (as the editor's group rotate handle). */
 const ROTATE_PX = 18;
 
@@ -337,7 +336,8 @@ function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec
   else if (app.prefs.get('snapAngles') === false) delta = Math.abs(dot(raw, n)) >= Math.abs(cross(n, raw)) ? snapped(n) : snapped(perp(n));
   else delta = sub(e.snap({ from: start, angleStep: e.shift ? Math.PI / 4 : undefined, joints: false, walls: false, points: false }).point, start);
   const moved = e.alt ? len(raw) : Math.abs(dot(raw, n));
-  if (!free && app.prefs.get('snapObjects') !== false && moved < STICKY_PX / Math.max(app.editor.zoom, 0.01)) return v(0, 0);
+  // The original position is a snap point: the wall sticks there within the Snap Distance (Preferences > Snap Properties).
+  if (!free && app.prefs.get('snapObjects') !== false && moved < editPrefs(app.prefs).snapDistance / Math.max(app.editor.zoom, 0.01)) return v(0, 0);
   return delta;
 }
 

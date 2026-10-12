@@ -11,6 +11,7 @@ import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { dist, samePoint, type Vec2 } from '../../core/geometry';
 import { addWallPieces, type Wall } from '../../core/model';
 import { entityTypes, features, layers, type Handle, type SnapOptions, type SnapResult } from '../../core/registry';
+import { EDIT_PREFS_KEY, editPrefs } from '../../core/view-colors';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 
@@ -280,6 +281,20 @@ describe('the Move handle of a wall', () => {
     select(t, wallBetween(t, P(0, 0), P(240, 0))!);
     t.drag(P(120, 0), P(120, 8));
     expect(shape(t)).toEqual([seg(P(0, 0), P(240, 0))]);
+  });
+
+  it('sticks within the Snap Distance set in Preferences > Snap Properties', async () => {
+    for (const [snapDistance, by, y] of [
+      [4, 8, 8],
+      [30, 20, 0],
+    ]) {
+      const t = await editor();
+      t.app.prefs.set(EDIT_PREFS_KEY, { ...editPrefs(t.app.prefs), snapDistance });
+      run(t, [P(0, 0), P(240, 0)], { open: true });
+      select(t, wallBetween(t, P(0, 0), P(240, 0))!);
+      t.drag(P(120, 0), P(120, by));
+      expect(shape(t)).toEqual([seg(P(0, y), P(240, y))]);
+    }
   });
 
   it('moves along the wall at Allowed Angles with Alt (the Alternate behaviour)', async () => {
