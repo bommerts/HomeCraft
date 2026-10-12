@@ -66,6 +66,12 @@ declare module '../../core/model' {
     /** Foundation walls: footing size (default: the plan's foundation settings). */
     footingWidth?: number;
     footingDepth?: number;
+    /** Foundation walls: footing centre moved toward the outside of the building (inches). */
+    footingOffset?: number;
+    /** Foundation walls: treated sill plate on top (default: the plan's foundation settings). */
+    sillPlate?: boolean;
+    /** Floor 1 interior walls: a bearing wall with a footing (foundation wall) under it. */
+    bearingFooting?: boolean;
   }
   interface RoomTag {
     /** Created by Build Foundation for a foundation room (crawlspace, basement). */
@@ -104,8 +110,8 @@ export const DEFAULT_FOUNDATION: FoundationSettings = {
 };
 
 export const TYPE_LABELS: Record<FoundationType, string> = {
-  crawlspace: 'Crawlspace',
-  basement: 'Basement',
+  crawlspace: 'Walls with footings: crawlspace',
+  basement: 'Walls with footings: basement',
   slab: 'Monolithic slab',
   piers: 'Piers and beams',
 };

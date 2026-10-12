@@ -7,7 +7,7 @@ import { add, dist, norm, perp, samePoint, scale, sub, type Vec2, type WallOutli
 import type { Level, PlanStore, Wall } from '../../core/model';
 import type { DrawOptions } from '../../core/registry';
 import { wallFrame, wallPieces } from '../walls/pieces';
-import { FOUNDATION_REF, footingOutlines, padSize } from './build3d';
+import { FOUNDATION_REF, footingOutlines, footingPolygon, padSize } from './build3d';
 import { classifyRooms, footprintLoops, foundationSegments, pierLayout } from './generate';
 import { BEAM_WIDTH, firstFloor, foundationLevel, foundationOf } from './model';
 
@@ -64,8 +64,9 @@ export function drawFoundationWall(app: App, d: DrawingBuilder, w: Wall, outline
   d.with({ layer: 'footings' }, () => {
     d.line(fo.aLeft, fo.bLeft, FOOTING);
     d.line(fo.aRight, fo.bRight, FOOTING);
-    if (capA) d.poly([fo.aLeft, w.a, fo.aRight], { stroke: FOOTING });
-    if (capB) d.poly([fo.bLeft, w.b, fo.bRight], { stroke: FOOTING });
+    const poly = footingPolygon(store, w, fo);
+    if (capA) d.poly([fo.aLeft, poly[5], fo.aRight], { stroke: FOOTING });
+    if (capB) d.poly([fo.bLeft, poly[2], fo.bRight], { stroke: FOOTING });
   });
 }
 
@@ -80,8 +81,16 @@ export function drawFoundation(app: App, d: DrawingBuilder, level: Level, opts: 
   if (!floor1) return;
   if (f.type === 'slab' && level.id === floor1.id) {
     const inner = cached(store, 'slab-inner', () => footprintLoops(data, floor1.id, f.footingWidth));
+    const bearing = cached(store, 'slab-bearing', () => foundationSegments(data, floor1.id, f.footingWidth).filter((s) => !s.exterior && !s.garage));
     d.with({ layer: 'footings', ref: FOUNDATION_REF, pick: 0.5 }, () => {
       for (const loop of inner) d.polygon(loop, { stroke: FOOTING });
+      // Thickened footings under interior bearing walls.
+      for (const s of bearing) {
+        if (dist(s.a, s.b) < 1) continue;
+        const n = scale(perp(norm(sub(s.b, s.a))), f.footingWidth / 2);
+        d.line(add(s.a, n), add(s.b, n), FOOTING);
+        d.line(sub(s.a, n), sub(s.b, n), FOOTING);
+      }
     });
     return;
   }
