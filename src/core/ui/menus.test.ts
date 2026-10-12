@@ -292,6 +292,15 @@ describe('hotkeys', () => {
     expect(find(tops, ['Build', 'Wall', 'Straight Exterior Wall'])?.accelerator).toBeUndefined();
     expect(find(tops, ['File', 'Save'])?.accelerator).toBe('CmdOrCtrl+S');
   });
+
+  it('gives Zoom In / Zoom Out their keypad accelerators in the native menu bar', () => {
+    const { tops } = model.resolveMenus(fakeApp(), { desktop: true, mac: false, native: true });
+    const zoomIn = find(tops, ['Window', 'Zoom In']);
+    const zoomOut = find(tops, ['Window', 'Zoom Out']);
+    expect([zoomIn?.hotkey, zoomIn?.accelerator]).toEqual(['Num +', 'numadd']);
+    expect([zoomOut?.hotkey, zoomOut?.accelerator]).toEqual(['Num -', 'numsub']);
+    expect(JSON.stringify(model.toNativeTemplate(tops))).toContain('"accelerator":"numadd"');
+  });
 });
 
 describe('key router', () => {

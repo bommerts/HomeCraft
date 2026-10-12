@@ -19,7 +19,7 @@ import {
   type MenuSpec,
   type TopSpec,
 } from './chief-menus';
-import { CHIEF_KEYMAP, formatKey, hotkeyText, keysFor, normalizeKey, toElectronAccelerator } from './hotkeys';
+import { CHIEF_KEYMAP, formatKey, keysFor, normalizeKey, toElectronAccelerator } from './hotkeys';
 import { designedIcon } from './icons';
 
 /** Side-window toggles share their toolbar button's icon. */
@@ -386,7 +386,8 @@ export function resolveMenus(app: App, env: MenuEnv): ResolvedMenus {
   const tops = layoutWithFallbacks();
 
   const resolveList = (items: MenuSpec[], parentKey: string): MenuNode[] => {
-    const nodes: (MenuNode & { raw: string })[] = [];
+    // `keyText`: the key the hotkey shows ("NumAdd" for "Num +"), the accelerator's source.
+    const nodes: (MenuNode & { raw: string; keyText?: string })[] = [];
     const seen = new Map<string, number>();
     const keyFor = (label: string): string => {
       const n = (seen.get(label) ?? 0) + 1;
@@ -426,13 +427,13 @@ export function resolveMenus(app: App, env: MenuEnv): ResolvedMenus {
       const ref = chooseRef(app, s);
       const st = ref ? refState(app, ref) : null;
       const keyId = refId(ref ?? s.refs[0] ?? '');
-      let hotkey = keyId ? hotkeyText(keyId) : undefined;
-      if (!st && hotkey) {
+      let keyText = keyId ? keysFor(keyId)[0] : undefined;
+      if (!st && keyText) {
         // A greyed placeholder does not advertise a key that another command answers to.
         bound ??= boundKeys();
-        if (bound.has(normalizeKey(CHIEF_KEYMAP[keyId]?.[0] ?? ''))) hotkey = undefined;
+        if (bound.has(normalizeKey(CHIEF_KEYMAP[keyId]?.[0] ?? ''))) keyText = undefined;
       }
-      const node: MenuNode & { raw: string } = {
+      const node: MenuNode & { raw: string; keyText?: string } = {
         key,
         type: 'item',
         label: '',
@@ -441,7 +442,8 @@ export function resolveMenus(app: App, env: MenuEnv): ResolvedMenus {
         checked: st?.checked,
         icon: showIcons ? st?.icon : undefined,
         description: st?.description,
-        hotkey,
+        hotkey: keyText ? formatKey(keyText) : undefined,
+        keyText,
         raw: s.label,
       };
       if (ref?.startsWith('tool:')) node.tool = true;
@@ -454,9 +456,9 @@ export function resolveMenus(app: App, env: MenuEnv): ResolvedMenus {
     labelled.forEach((n, i) => {
       n.label = acc[i].label;
       n.access = acc[i].access;
-      if (n.hotkey) n.accelerator = nativeAccelerator(n.hotkey, env);
+      if (n.hotkey) n.accelerator = nativeAccelerator(n.keyText ?? n.hotkey, env);
     });
-    return tidySeparators(nodes.map(({ raw: _raw, ...n }) => n));
+    return tidySeparators(nodes.map(({ raw: _raw, keyText: _keyText, ...n }) => n));
   };
 
   const acc = assignAccessKeys(tops.map((t) => t.label));
