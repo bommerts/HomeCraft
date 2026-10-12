@@ -33,7 +33,11 @@ function drawCeilingPlane(d: DrawingBuilder, p: RoofPlane, degrees: boolean, pri
     d.poly([...p.outline, p.outline[0]], { stroke });
   });
   if (planArea(p.outline) < 144 * 9) return;
-  const c = labelPoint(p.outline);
+  // Beside the middle, so it doesn't sit on the label of the roof plane above it.
+  const mid = labelPoint(p.outline);
+  const along = { x: p.up.y, y: -p.up.x };
+  const across = lineInside(p.outline, mid, along).find(([a, b]) => a <= 0 && b >= 0);
+  const c = across ? add(mid, scale(along, Math.min(60, across[1] / 2))) : mid;
   d.text(c, p.pitch < 0.01 ? 'CLG FLAT' : `CLG ${pitchText(p.pitch, degrees)}`, { size: 6.5, color: COLOR, bold: true });
   const span = lineInside(p.outline, c, p.up).find(([a, b]) => a <= 0 && b >= 0);
   const len = Math.min(22, (span ? span[1] : 0) - 12);

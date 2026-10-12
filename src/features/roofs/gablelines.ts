@@ -133,16 +133,9 @@ registerProps({
 // ---------------------------------------------------------------------------
 // Plan
 
-function drawLine(d: DrawingBuilder, g: GableLine, zoom: number): void {
-  const L = dist(g.a, g.b);
-  if (L < 1) return;
+function drawLine(d: DrawingBuilder, g: GableLine): void {
+  if (dist(g.a, g.b) < 1) return;
   d.line(g.a, g.b, { color: COLOR, width: 1.5, dash: [10, 3, 3, 3] });
-  // A small gable peak at the middle.
-  const u = scale(sub(g.b, g.a), 1 / L);
-  const n = perp(u);
-  const m = scale(add(g.a, g.b), 0.5);
-  const s = Math.min(L / 4, 10 / Math.max(zoom, 0.05));
-  d.poly([add(m, scale(u, -s)), add(m, scale(n, s * 0.6)), add(m, scale(u, s))], { stroke: { color: COLOR, width: 1 } });
 }
 
 registerDrawer({
@@ -156,7 +149,7 @@ registerDrawer({
       for (const g of lines) {
         d.with({ ref: { type: 'gableLine', id: g.id }, pick: 1.5 }, () => {
           if (!opts.print) d.line(g.a, g.b, { color: 'rgba(0,0,0,0)', width: 6 });
-          drawLine(d, g, opts.zoom);
+          drawLine(d, g);
         });
       }
     });
