@@ -53,6 +53,12 @@
   font-weight: 600;
   white-space: nowrap;
 }
+.levels-row button.levels-edit,
+.cdlg .levels-row button.levels-edit {
+  grid-column: 3;
+  min-width: 60px;
+  padding: 0 10px;
+}
 .levels-info {
   color: var(--text-muted);
   font-size: 12px;

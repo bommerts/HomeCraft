@@ -496,10 +496,11 @@ function floorList(app: App): Field {
         name.textContent = `${l.name}${l.kind === 'floor' ? '' : ' (Floor 0)'}`;
         const info = document.createElement('span');
         info.className = 'levels-info';
-        info.textContent = `Floor ${formatLength(l.elevation)} · Ceiling ${formatLength(l.height)} · Structure ${formatLength(l.floorThickness)}`;
+        info.textContent = `Floor ${formatLength(l.elevation)} · Ceiling ${formatLength(l.height)}`;
+        info.title = `Floor ${formatLength(l.elevation)}, rough ceiling ${formatLength(l.height)}, floor structure ${formatLength(l.floorThickness)}`;
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'btn levels-edit';
+        btn.className = 'fld-button levels-edit';
         btn.textContent = 'Edit…';
         btn.title = `Open ${defaultsTitle(d, l)}`;
         btn.addEventListener('click', () => void openFloorDefaults(app, l.id));
