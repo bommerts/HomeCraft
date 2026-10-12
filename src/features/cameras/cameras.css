@@ -52,13 +52,14 @@
 }
 
 .cam-bar .cam-bar-exit {
-  background: var(--text, #2a2925);
-  border-color: var(--text, #2a2925);
-  color: #fff;
+  background: var(--hud-bg, #2a2925);
+  border-color: var(--hud-bg, #2a2925);
+  color: var(--hud-text, #fff);
 }
 
 .cam-bar .cam-bar-exit:hover {
-  background: #000;
+  background: var(--accent, #0a64ff);
+  border-color: var(--accent, #0a64ff);
 }
 
 .cam-bar-check {

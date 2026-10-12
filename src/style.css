@@ -225,8 +225,8 @@ button svg {
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
-  background: var(--text);
-  color: #fff;
+  background: var(--hud-bg, #2a2925);
+  color: var(--hud-text, #fff);
   padding: 6px 12px;
   border-radius: 6px;
   font-weight: 600;
@@ -349,7 +349,7 @@ textarea.fld-input {
   background: #fff;
 }
 
-.fld-material {
+button.fld-material {
   display: flex;
   align-items: center;
   gap: 6px;

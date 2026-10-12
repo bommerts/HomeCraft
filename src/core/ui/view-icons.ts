@@ -73,5 +73,5 @@ export const LIB_ICONS = {
   floor: svg('<rect x="1.5" y="9" width="13" height="4.5" fill="#d9c8a7" stroke="#6b5a3e"/><path d="M1.5 9 5 5.5h9.5V9" fill="#efe3c9" stroke="#6b5a3e"/>'),
   schedule: svg('<rect x="1.5" y="2" width="13" height="12" fill="#fff" stroke="#55606d"/><path d="M1.5 5.5h13M1.5 9h13M5.5 2v12" stroke="#8b939c"/><rect x="1.5" y="2" width="13" height="3.5" fill="#b9d3f6"/>'),
   page: svg('<path d="M3 1.5h7l3 3v10H3z" fill="#fff" stroke="#55606d"/><path d="M10 1.5v3h3" fill="none" stroke="#55606d"/><rect x="4.5" y="6" width="7" height="4.5" fill="#cfe2f7" stroke="#3b6fb6" stroke-width=".7"/>'),
-  planView: svg('<rect x="1.5" y="1.5" width="13" height="13" fill="#fff" stroke="#3b6fb6"/><path d="M4 4h8v8H4z" fill="none" stroke="#6b7f99"/><path d="M4 8h8" stroke="#6b7f99"/><circle cx="12" cy="12" r="2.4" fill="#5aa555" stroke="#2c5a28"/>'),
+  planView: svg('<rect x="1.5" y="1.5" width="13" height="13" fill="#fff" stroke="#3b6fb6"/><path d="M4 4h8v8H4z" fill="none" stroke="#6b7f99"/><path d="M4 8h8M8 8v4" stroke="#6b7f99"/><path d="M10.5 11.5l3-3" stroke="#3b6fb6" stroke-width="1.4"/>'),
 };

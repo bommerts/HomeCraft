@@ -581,7 +581,7 @@ class ProjectBrowser {
       const big = el('div', 'pb-preview-icon');
       big.innerHTML = n.icon;
       this.previewBox.append(big);
-    }
+    } else this.previewBox.append(el('p', 'lb-empty', 'Select an item to preview it.'));
   }
 }
 
