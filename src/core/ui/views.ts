@@ -627,8 +627,9 @@ export class ViewManager implements Views {
   private info(t: Tab): ViewTabInfo {
     const { typeLabel: baseType, name: base } = this.labels(t);
     let typeLabel = baseType;
-    // Several unsaved views of one type are numbered, as in Chief ("Perspective Full Overview 2").
-    let name = base;
+    // Several unsaved views of one type are numbered, as in Chief ("Perspective Full Overview 2"); the
+    // number follows the view type, before its name ("Perspective Floor Overview 2: Floor 2").
+    const name = base;
     if (t.desc && t.desc.type !== 'saved') {
       const same = this.order.filter((id) => {
         const o = this.tabs.get(id);
@@ -637,8 +638,7 @@ export class ViewManager implements Views {
         return l.typeLabel === baseType && l.name === base;
       });
       const n = same.indexOf(t.id) + 1;
-      if (n > 1 && base) name = `${base} ${n}`;
-      else if (n > 1) typeLabel = `${baseType} ${n}`;
+      if (n > 1) typeLabel = `${baseType} ${n}`;
     }
     return {
       id: t.id,
