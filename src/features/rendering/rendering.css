@@ -277,7 +277,7 @@
 .rnd-row input[type='range'] {
   width: 100%;
   margin: 0;
-  accent-color: #d99a1e;
+  accent-color: var(--accent, #0a64ff);
 }
 
 .rnd-seg {
@@ -337,15 +337,16 @@
 }
 
 .rnd-dialog fieldset {
+  /* Chief's etched group box (the same as the Specification dialogs). */
   margin: 0;
-  padding: 8px 10px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: 8px;
+  padding: 6px 10px 8px;
+  border: 1px solid var(--chrome-border, #c8c8c8);
+  border-radius: 0;
 }
 
 .rnd-dialog legend {
   padding: 0 4px;
-  font-weight: 600;
+  font-weight: 400;
 }
 
 .rnd-dialog .rnd-grid {
@@ -370,7 +371,7 @@
 .rnd-dialog .rnd-inline input[type='range'] {
   flex: 1;
   min-width: 0;
-  accent-color: #d99a1e;
+  accent-color: var(--accent, #0a64ff);
 }
 
 .rnd-dialog .rnd-inline .fld-input {
@@ -402,10 +403,8 @@
 }
 
 .rnd-info > div {
-  padding: 6px 8px;
-  background: var(--panel-2);
-  border: 1px solid var(--line-2);
-  border-radius: 6px;
+  /* Plain label / value pairs, not tiles. */
+  padding: 1px 0;
 }
 
 .rnd-info .k {
@@ -424,14 +423,16 @@
 
 .rnd-dialog .rnd-quick {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
+  flex-wrap: nowrap;
+  gap: 3px;
 }
 
 .rnd-dialog .rnd-quick button {
-  padding: 2px 8px;
+  padding: 1px 5px;
   border-color: var(--line);
-  font-size: 12px;
+  border-radius: 0;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .rnd-dialog .is-disabled {
