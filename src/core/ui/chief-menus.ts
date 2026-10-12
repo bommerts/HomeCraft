@@ -766,7 +766,7 @@ const THREE_D: MenuSpec[] = [
     I('Camera &Info Bar in 3D Views', 'cameras.showBar'),
     S,
     I('Reset Saved &Camera (All)', 'cameras.resetSavedAll'),
-    I('Reset Saved Camera (P&osition)', 'cameras.resetSavedPosition'),
+    I('Reset Saved Ca&mera (Position)', 'cameras.resetSavedPosition'),
     S,
     I('Show &Floors Above', 'view.levelsAbove'),
     I('Show F&raming', 'framing.show3d'),
