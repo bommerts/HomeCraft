@@ -9,7 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { dist, samePoint, type Vec2 } from '../../core/geometry';
-import { addWallPieces, type Wall } from '../../core/model';
+import { addWallPieces, samplePlan, type Wall } from '../../core/model';
 import { entityTypes, features, layers, type Handle, type SnapOptions, type SnapResult } from '../../core/registry';
 import { EDIT_PREFS_KEY, editPrefs } from '../../core/view-colors';
 
@@ -544,6 +544,97 @@ describe('wall end handles', () => {
     t.drag(P(360, 0), P(400, 30));
     expect(seen.length).toBeGreaterThan(0);
     expect(seen.every((o) => (o as { preferAngle?: boolean }).preferAngle === true && (o as { joinDistance?: number }).joinDistance === 6)).toBe(true);
+  });
+});
+
+describe('the end of a wall that tees into another', () => {
+  /** A through wall (0,0)-(0,240), split where a stem (0,120)-(120,120) meets it. */
+  function tee(t: TestEditor): Wall {
+    run(t, [P(0, 0), P(0, 240)], { open: true });
+    run(t, [P(0, 120), P(120, 120)], { open: true });
+    expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(3);
+    return wallBetween(t, P(0, 120), P(120, 120))!;
+  }
+
+  /** The through wall is still two pieces on x = 0, end to end from y = 0 to 240 (none bent or turned around), and the stem meets them. */
+  function throughWallKept(t: TestEditor, stemId: string): void {
+    const walls = t.app.store.wallsOn(t.app.levelId);
+    const stem = t.app.store.wall(stemId)!;
+    const joint = samePoint(stem.a, P(120, 120)) ? stem.b : stem.a;
+    const host = walls.filter((w) => w.id !== stemId);
+    expect(host).toHaveLength(2);
+    for (const w of host) expect([w.a.x + 0, w.b.x + 0]).toEqual([0, 0]);
+    const ys = host.map((w) => [w.a.y, w.b.y].sort((a, b) => a - b)).sort((a, b) => a[0] - b[0]);
+    expect(ys[0][0]).toBe(0);
+    expect(ys[1][1]).toBe(240);
+    expect(ys[0][1]).toBe(ys[1][0]);
+    expect(ys[0][1]).toBeGreaterThan(0);
+    expect(ys[0][1]).toBeLessThan(240);
+    expect(joint).toEqual(P(0, ys[0][1]));
+  }
+
+  it('slides along the wall it meets when its end handle is dragged; that wall is never bent or turned around', async () => {
+    for (const zoom of [0.5, 1, 2]) {
+      for (const by of [24, 45, 60, 130, -50, -130]) {
+        const t = await editor(zoom);
+        const stem = tee(t);
+        select(t, stem);
+        t.drag(P(0, 120), P(0, 120 + by), { steps: 12 });
+        throughWallKept(t, stem.id);
+        // The stem turned about its far end, which stayed.
+        const s = t.app.store.wall(stem.id)!;
+        expect(s.b).toEqual(P(120, 120));
+        expect(s.a.y).not.toBe(120);
+      }
+    }
+  });
+
+  it('keeps the sample plan’s x = 24′ wall straight when the hall wall teeing into it is dragged along it', async () => {
+    for (const zoom of [0.5, 1, 2]) {
+      for (const by of [24, 45, 60]) {
+        const t = await editor(zoom);
+        t.app.store.load(samplePlan());
+        t.editor.invalidate();
+        const hall = wallBetween(t, P(288, 168), P(408, 168))!;
+        const host = t.app.store.wallsOn(t.app.levelId).filter((w) => w.a.x === 288 && w.b.x === 288);
+        expect(host.length).toBeGreaterThanOrEqual(2);
+        // (A door sits in the middle of the hall wall.)
+        t.app.select({ type: 'wall', id: hall.id });
+        t.drag(P(288, 168), P(288, 168 + by), { steps: 12 });
+        const h = t.app.store.wall(hall.id)!;
+        const joint = samePoint(h.a, P(408, 168)) ? h.b : h.a;
+        expect(joint.x).toBe(288);
+        for (const w of host) {
+          const x = t.app.store.wall(w.id)!;
+          expect([x.a.x, x.b.x]).toEqual([288, 288]);
+          // Each piece still runs the way it did (none turned around).
+          expect(Math.sign(x.b.y - x.a.y)).toBe(Math.sign(w.b.y - w.a.y));
+        }
+      }
+    }
+  });
+
+  it('keeps that wall straight when the press is near the T on either wall', async () => {
+    for (const [press, to] of [
+      [P(3, 120), P(3, 170)],
+      [P(0, 117), P(0, 167)],
+      [P(0, 123), P(30, 200)],
+    ]) {
+      const t = await editor();
+      const stem = tee(t);
+      t.drag(press, to, { steps: 12 });
+      throughWallKept(t, stem.id);
+    }
+  });
+
+  it('leaves two walls that cross where they are (neither is bent)', async () => {
+    const t = await editor();
+    run(t, [P(0, 120), P(240, 120)], { open: true });
+    run(t, [P(120, 0), P(120, 240)], { open: true });
+    expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(4);
+    const before = shape(t);
+    t.drag(P(123, 120), P(160, 170), { steps: 12 });
+    expect(shape(t)).toEqual(before);
   });
 });
 

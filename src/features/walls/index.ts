@@ -14,7 +14,7 @@ import type { App } from '../../core/app';
 import type { Prim } from '../../core/drawing';
 import type { Build3DContext, DragSession, Handle, SnapOptions, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
-import { add, closestOnSegment, cross, dist, dot, len, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { editPrefs } from '../../core/view-colors';
@@ -155,18 +155,57 @@ function selectableWalls(app: App): Set<string> | null {
   return out;
 }
 
+/** Two wall pieces closer than this to in line (the sine of 0.5°) are one wall split in two. */
+const IN_LINE = Math.sin(Math.PI / 360);
+
+/** The wall that runs straight through a T: from far end `a` along `u`; the joint stays between `lo` and `hi` along it. */
+interface ThroughWall {
+  a: Vec2;
+  u: Vec2;
+  lo: number;
+  hi: number;
+}
+
+/**
+ * The walls that run straight through the joint at `at`, where a third wall
+ * ends too (a T). Chief keeps such a wall whole; here it is split at the T,
+ * so two of the wall ends there continue each other in a straight line.
+ * Each piece keeps at least the shortest wall's length.
+ */
+function throughWalls(app: App, at: Vec2, ends: WallEnd[], farOf: (e: WallEnd) => Vec2): ThroughWall[] {
+  const out: ThroughWall[] = [];
+  if (ends.length < 3) return out;
+  for (let i = 0; i < ends.length; i++) {
+    for (let j = i + 1; j < ends.length; j++) {
+      const p = farOf(ends[i]);
+      const q = farOf(ends[j]);
+      const up = norm(sub(p, at));
+      const uq = norm(sub(q, at));
+      if (Math.abs(cross(up, uq)) >= IN_LINE || dot(up, uq) >= 0) continue;
+      const min = (e: WallEnd): number => minWallLength(app, app.store.wall(e.id)!.thickness);
+      out.push({ a: p, u: norm(sub(q, p)), lo: min(ends[i]), hi: dist(p, q) - min(ends[j]) });
+    }
+  }
+  return out;
+}
+
+const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000 + 0, y: Math.round(p.y * 1000) / 1000 + 0 });
+
 /**
  * Drag the joint at `from`: the wall ends there when the drag starts move
  * together (passing over or stopping on another corner never picks up that
  * corner's walls); T-joins on drop. Doors and windows in the stretched
  * walls stay where they are. The wall `ownerId` (whose end handle is
  * dragged), or a lone wall end, turns about its far end at Allowed Angles
- * (Chief's Extend/Change Angle; Shift 45°/90°, Ctrl unrestricted). Walls on
- * locked or hidden layers move with the corner too ("Locking a layer does
- * not prevent objects on that layer from being modified", Chief: Layer
- * Attributes), a connected end dragged less than the wall's thickness snaps
- * back to its corner (Chief: Editing Walls > Wall Length), and no wall is
- * ever dragged onto its own far end.
+ * (Chief's Extend/Change Angle; Shift 45°/90°, Ctrl unrestricted). At a T
+ * the wall the others meet stays straight: the joint slides along it (where
+ * the owner's Allowed Angle ray crosses it), its pieces never turn around,
+ * and where two such walls cross the joint stays. Walls on locked or hidden
+ * layers move with the corner too ("Locking a layer does not prevent
+ * objects on that layer from being modified", Chief: Layer Attributes), a
+ * connected end dragged less than the wall's thickness snaps back to its
+ * corner (Chief: Editing Walls > Wall Length), and no wall is ever dragged
+ * onto its own far end.
  */
 export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const levelId = app.levelId;
@@ -177,7 +216,17 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
     const w = app.store.wall(e.id)!;
     return e.end === 'a' ? { ...w.b } : { ...w.a };
   };
-  const anchor = owner ? farOf(owner) : null;
+  const through = throughWalls(app, from, ends, farOf);
+  const line = through[0] as ThroughWall | undefined;
+  const held = !!line && (line.lo > line.hi || through.some((x) => Math.abs(cross(x.u, line.u)) >= IN_LINE));
+  // The owner turns about its far end, unless it is a piece of the wall the joint slides along.
+  const anchor = owner && !(line && Math.abs(cross(line.u, sub(farOf(owner), line.a))) < POINT_EPS) ? farOf(owner) : null;
+  /** The joint aimed at q, on the through wall: where the line from `anchor` through q crosses it, else straight across from q. */
+  const onLine = (l: ThroughWall, q: Vec2, free: boolean): Vec2 => {
+    const x = anchor && !free ? lineIntersect(anchor, sub(q, anchor), l.a, l.u) : null;
+    const s = dot(sub(x ?? q, l.a), l.u);
+    return round3(add(l.a, scale(l.u, Math.min(l.hi, Math.max(l.lo, s)))));
+  };
   // Wall ends join other walls within the wall's thickness (Chief: Connecting Walls > Wall Snapping).
   const thick = ends.map((e) => app.store.wall(e.id)!.thickness);
   const join = Math.max(1, owner ? app.store.wall(owner.id)!.thickness : Math.max(0, ...thick));
@@ -187,15 +236,17 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const anchors = anchorOpenings(app.store.data, ends.map((e) => e.id));
   return {
     move(p: Vec2, e: ToolPointer) {
-      if (!ends.length) return;
+      if (!ends.length || held) return;
       let target: Vec2;
       if (ends.length > 1 && !e.ctrl && dist(p, from) < join) target = { ...from };
       else {
         const opts: WallSnapOptions = { from: anchor, ...drawSnap(e), preferAngle: true, joinDistance: join, ignore: [current] };
-        target = e.snap(opts).point;
+        // With Ctrl the joint goes straight across from the pointer onto the through wall.
+        const place = (q: Vec2): Vec2 => (line ? onLine(line, e.ctrl ? p : q, e.ctrl) : q);
+        target = place(e.snap(opts).point);
         if (tooShort(target)) {
           const free: WallSnapOptions = { ...opts, joints: false };
-          target = e.snap(free).point;
+          target = place(e.snap(free).point);
         }
         if (tooShort(target)) return;
       }
