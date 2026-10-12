@@ -349,6 +349,38 @@ describe('the menu bar and Alt (kb-08)', () => {
     expect(bar.isOpen).toBe(true);
   });
 
+  it('keeps Alt during a drag from the native menu bar (the key is used)', async () => {
+    const t = await createTestEditor();
+    const g = globalThis as any;
+    const added: { type: string; fn: (e: unknown) => void }[] = [];
+    const add = g.addEventListener;
+    g.addEventListener = (type: string, fn: (e: unknown) => void, opt?: unknown): void => {
+      added.push({ type, fn });
+      add(type, fn, opt);
+    };
+    try {
+      router.installChiefHotkeys(t.app);
+    } finally {
+      g.addEventListener = add;
+    }
+    const altUp = (): KeyboardEvent => {
+      const e = { ...keyEvent('Alt', { code: 'AltLeft' }), key: 'Alt' } as KeyboardEvent;
+      for (const l of added) if (l.type === 'keyup') l.fn(e);
+      return e;
+    };
+    expect(altUp().defaultPrevented).toBe(false);
+    wallSelected(t);
+    t.move(P(120, 0), { buttons: 0 });
+    t.down(P(120, 0));
+    t.move(P(120, 40));
+    expect(altUp().defaultPrevented).toBe(true);
+    t.up(P(120, 40));
+    for (const l of added) if (l.type === 'pointerdown') l.fn({ buttons: 1 });
+    expect(altUp().defaultPrevented).toBe(true);
+    for (const l of added) if (l.type === 'pointerup') l.fn({ buttons: 0 });
+    expect(altUp().defaultPrevented).toBe(false);
+  });
+
   it('lets an Alt+letter hotkey run instead of opening the menu with that access key', async () => {
     const t = await createTestEditor();
     const { bar } = await menuBar(t);

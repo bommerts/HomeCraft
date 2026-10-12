@@ -399,7 +399,7 @@ export function routeKey(app: App, e: KeyboardEvent): void {
   if ((view === 'plan' || view === '3d') && app.editor.handleEditKey(e)) e.preventDefault();
 }
 
-/** Apply the keymap now and to later registrations. */
+/** Apply the keymap now and to later registrations; keep Space and Alt where they belong. */
 export function installChiefHotkeys(app: App): void {
   current = app;
   applyChiefKeymap(app);
@@ -409,4 +409,13 @@ export function installChiefHotkeys(app: App): void {
   window.addEventListener('keyup', (e) => {
     if (e.key === ' ' && !isTyping(e) && (e.target as HTMLElement | null)?.tagName === 'BUTTON') e.preventDefault();
   });
+  // Alt held or tapped during a drag belongs to the drag (Chief's Alternate behaviour): it never
+  // hands the keyboard to the native menu bar (the HTML menu bar checks the same in menus.ts).
+  let buttons = 0;
+  for (const type of ['pointerdown', 'pointerup', 'pointercancel'] as const) window.addEventListener(type, (e) => (buttons = e.buttons), true);
+  window.addEventListener('blur', () => (buttons = 0));
+  for (const type of ['keydown', 'keyup'] as const)
+    window.addEventListener(type, (e) => {
+      if (e.key === 'Alt' && (buttons !== 0 || gestureActive(app))) e.preventDefault();
+    });
 }
