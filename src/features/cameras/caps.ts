@@ -31,6 +31,8 @@ export interface CapSlab {
   poly: Vec2[];
   y0: number;
   y1: number;
+  /** Openings cut through the slab (stairwells, rooms open below). */
+  holes?: Vec2[][];
 }
 
 /** Ceiling finish (drywall) thickness under a ceiling platform, inches. */
@@ -252,7 +254,14 @@ export function sectionCaps(a: Vec2, b: Vec2, walls: CapWall[], slabs: CapSlab[]
     out.push(...rects);
   }
   for (const s of slabs) {
-    for (const [t0, t1] of lineIntervals(a, b, s.poly)) if (s.y1 - s.y0 > 1e-3) out.push({ t0, t1, y0: s.y0, y1: s.y1 });
+    if (s.y1 - s.y0 <= 1e-3) continue;
+    let rects: CapRect[] = lineIntervals(a, b, s.poly).map(([t0, t1]) => ({ t0, t1, y0: s.y0, y1: s.y1 }));
+    for (const h of s.holes ?? []) {
+      if (!rects.length) break;
+      if (h.length < 3) continue;
+      for (const [t0, t1] of lineIntervals(a, b, h)) rects = subtractRect(rects, { t0, t1, y0: s.y0 - 1, y1: s.y1 + 1 });
+    }
+    out.push(...rects);
   }
   return out;
 }

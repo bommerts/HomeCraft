@@ -10,7 +10,7 @@ import * as THREE from 'three';
 import type { App } from '../../core/app';
 import { pointInPolygon, type Vec2 } from '../../core/geometry';
 import type { Level } from '../../core/model';
-import { pick3dHandlers, roomKind, wallKindOf, type MeshMeta } from '../../core/registry';
+import { floorHoleSources, pick3dHandlers, roomKind, wallKindOf, type MeshMeta } from '../../core/registry';
 import { gradeOf, type SavedCamera } from '../../core/shared';
 import { isDialogOpen } from '../../core/ui/dialog';
 import { isTyping } from '../../core/ui/shell';
@@ -695,9 +695,11 @@ export class CameraViews {
         }
       }
       if (floorsOn && below) {
+        // Stairwells and other floor holes are cut from the floor platform, as in the model.
+        const holes = this.floorHoles(level);
         for (const r of store.rooms(level.id)) {
           if (roomKind(r) === 'open-below') continue;
-          slabs.push({ poly: r.center, y0: level.elevation - level.floorThickness, y1: level.elevation });
+          slabs.push({ poly: r.center, y0: level.elevation - level.floorThickness, y1: level.elevation, holes });
         }
       }
       if (ceilingsOn) slabs.push(...this.ceilingPlatforms(level));
@@ -803,6 +805,9 @@ export class CameraViews {
     const app = this.app;
     const joist = joistDepth(app.store.data.settings.ceilingJoistSize);
     const out: CapSlab[] = [];
+    // Stairwells in the floor above and rooms above open to this floor cut the ceiling (as the ceilings builder does).
+    const above = app.store.levelAbove(level.id);
+    const holes = above ? [...this.floorHoles(above), ...app.store.rooms(above.id).filter((r) => roomKind(r) === 'open-below').map((r) => r.center)] : [];
     for (const r of app.store.rooms(level.id)) {
       let c: ReturnType<typeof resolveCeiling>;
       try {
@@ -812,7 +817,20 @@ export class CameraViews {
       }
       // Sloped (vaulted, cathedral) ceilings are not flat platforms; rooms without a ceiling have none.
       if (c.type !== 'flat' && c.type !== 'tray' && c.type !== 'coffered') continue;
-      out.push(ceilingPlatform(r.center, level.elevation + c.base, c.floorAbove, joist));
+      out.push({ ...ceilingPlatform(r.center, level.elevation + c.base, c.floorAbove, joist), holes });
+    }
+    return out;
+  }
+
+  /** The holes registered in a level's floor (stairwells, deck platforms...). */
+  private floorHoles(level: Level): Vec2[][] {
+    const out: Vec2[][] = [];
+    for (const s of floorHoleSources.all()) {
+      try {
+        out.push(...s.holes(this.app, level));
+      } catch (err) {
+        console.error(`Floor holes "${s.id}" failed`, err);
+      }
     }
     return out;
   }

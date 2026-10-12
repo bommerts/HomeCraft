@@ -50,6 +50,39 @@ describe('section caps', () => {
     expect(caps).toEqual([{ t0: 50, t1: 150, y0: 96, y1: 108 }]);
   });
 
+  it('leaves a slab open where a stairwell is cut through it', () => {
+    const slab = {
+      poly: [
+        { x: 0, y: 0 },
+        { x: 100, y: 0 },
+        { x: 100, y: 100 },
+        { x: 0, y: 100 },
+      ],
+      y0: 96,
+      y1: 108,
+      holes: [
+        [
+          { x: 40, y: 20 },
+          { x: 80, y: 20 },
+          { x: 80, y: 120 },
+          { x: 40, y: 120 },
+        ],
+        // A hole the cut misses changes nothing.
+        [
+          { x: 10, y: 70 },
+          { x: 20, y: 70 },
+          { x: 20, y: 90 },
+          { x: 10, y: 90 },
+        ],
+      ],
+    };
+    const caps = sectionCaps({ x: -50, y: 50 }, { x: 300, y: 50 }, [], [slab]);
+    expect(caps).toEqual([
+      { t0: 50, t1: 90, y0: 96, y1: 108 },
+      { t0: 130, t1: 150, y0: 96, y1: 108 },
+    ]);
+  });
+
   it('subtracts a hole from the middle of a rectangle in four pieces', () => {
     const pieces = subtractRect([{ t0: 0, t1: 10, y0: 0, y1: 10 }], { t0: 4, t1: 6, y0: 4, y1: 6 });
     expect(pieces).toHaveLength(4);
