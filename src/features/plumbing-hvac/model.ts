@@ -35,8 +35,22 @@ export interface MepRun {
   /** Pipe material id from PIPE_MATERIALS (default per kind). */
   material?: string;
   label?: string;
-  /** Created by Connect Fixtures; replaced when it runs again. */
+  /** Created by Connect Fixtures / Connect Registers: replaced when that runs again or its fixtures move. */
   auto?: boolean;
+  /** Fixture connection the first / last point was drawn to (`<fixture>|<port>`, see objectPorts): the end follows it when the fixture moves. */
+  startAt?: string;
+  endAt?: string;
+}
+
+/** The parts of a run its tool defaults set (Default Settings > Plumbing and HVAC). */
+export type RunDefaults = Partial<Pick<MepRun, 'size' | 'shape' | 'ductWidth' | 'ductHeight' | 'elevation' | 'z' | 'slope' | 'material'>>;
+
+/** How a floor's auto-routed runs were made, so they can be routed again when their fixtures move. */
+export interface AutoRouteState {
+  /** The options they were routed with. */
+  opts: Record<string, unknown>;
+  /** Signature of the fixtures, equipment and walls they were routed to. */
+  sig: string;
 }
 
 declare module '../../core/model' {
@@ -45,6 +59,14 @@ declare module '../../core/model' {
     mepRuns?: MepRun[];
     /** Set once the Plumbing/HVAC layer sets have been added to the plan. */
     mepLayerSets?: boolean;
+    /** Version of the plan-view layer set overrides this feature has applied (2: plan views hide each other's layers). */
+    mepLayerSetsVersion?: number;
+    /** Auto-routing per level id: plumbing (Connect Fixtures) and HVAC (Connect Registers). */
+    mepAuto?: Record<string, { plumbing?: AutoRouteState; hvac?: AutoRouteState }>;
+  }
+  interface PlanSettings {
+    /** Pipe and duct tool defaults per system (features/plumbing-hvac). */
+    mepDefaults?: Partial<Record<RunKind, RunDefaults>>;
   }
 }
 
@@ -506,6 +528,36 @@ export function orthoPoint(from: Vec2, p: Vec2, grid = 1): Vec2 {
 }
 
 /**
+ * Snap p from `from` to the nearest multiple of 45°: square directions as
+ * orthoPoint, diagonals with both offsets rounded to the grid.
+ */
+export function diagPoint(from: Vec2, p: Vec2, grid = 1): Vec2 {
+  const g = grid > 0 ? grid : 1;
+  const dx = p.x - from.x;
+  const dy = p.y - from.y;
+  const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+  const ux = Math.round(Math.cos(ang));
+  const uy = Math.round(Math.sin(ang));
+  if (ux === 0 || uy === 0) return orthoPoint(from, p, grid);
+  const r = (n: number): number => Math.round(n * 1e6) / 1e6;
+  const k = Math.round((dx * ux + dy * uy) / 2 / g) * g;
+  return { x: r(from.x + ux * k), y: r(from.y + uy * k) };
+}
+
+/**
+ * The points to add going from `from` to `to` with square and 45° legs:
+ * `to` itself when it lies square or diagonal from `from`, else a straight
+ * leg along the longer axis and a 45° leg into `to`.
+ */
+export function diagLegs(from: Vec2, to: Vec2, eps = 0.01): Vec2[] {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  if (Math.abs(dx) < eps || Math.abs(dy) < eps || Math.abs(Math.abs(dx) - Math.abs(dy)) < eps) return [to];
+  const corner = Math.abs(dx) > Math.abs(dy) ? { x: to.x - Math.sign(dx) * Math.abs(dy), y: from.y } : { x: from.x, y: to.y - Math.sign(dy) * Math.abs(dx) };
+  return [corner, to];
+}
+
+/**
  * The points to add going from `from` to `to` with only horizontal and
  * vertical legs: `to` itself when aligned, else an elbow first. The first leg
  * continues the previous direction `prevDir` when given, else follows the
@@ -609,7 +661,69 @@ export function sanitizeRun(r: MepRun, levelIds: Set<string>): boolean {
   if (r.kind !== 'drain') delete r.slope;
   if (r.material && !PIPE_MATERIALS.some((m) => m.id === r.material && m.kinds.includes(r.kind))) delete r.material;
   for (const k of ['riseStart', 'riseEnd', 'z'] as const) if (r[k] !== undefined && !Number.isFinite(r[k])) delete r[k];
+  for (const k of ['startAt', 'endAt'] as const) if (r[k] !== undefined && typeof r[k] !== 'string') delete r[k];
   return true;
+}
+
+/**
+ * Move one end of a run to `q`, keeping the leg next to it square: the
+ * neighbouring vertex slides along with it, and a two-point run gets an
+ * elbow.
+ */
+export function moveRunEnd(pts: Vec2[], atStart: boolean, q: Vec2): Vec2[] {
+  if (pts.length < 2) return pts;
+  const out = pts.map((p) => ({ x: p.x, y: p.y }));
+  const i = atStart ? 0 : out.length - 1;
+  const j = atStart ? 1 : out.length - 2;
+  const old = out[i];
+  const nb = out[j];
+  const horizontal = Math.abs(old.y - nb.y) < 1e-6;
+  const vertical = Math.abs(old.x - nb.x) < 1e-6;
+  out[i] = { x: q.x, y: q.y };
+  if (out.length > 2) {
+    if (horizontal) out[j] = { x: nb.x, y: q.y };
+    else if (vertical) out[j] = { x: q.x, y: nb.y };
+    return cleanPoints(out);
+  }
+  if ((horizontal || vertical) && Math.abs(q.x - nb.x) > 1e-6 && Math.abs(q.y - nb.y) > 1e-6) {
+    // Keep the far end's leg as it was and turn square into the moved end.
+    const corner = horizontal ? { x: q.x, y: nb.y } : { x: nb.x, y: q.y };
+    return cleanPoints(atStart ? [out[0], corner, nb] : [nb, corner, out[1]]);
+  }
+  return cleanPoints(out);
+}
+
+/** A kind's built-in tool defaults (before the plan's Default Settings). */
+export function builtinDefaults(kind: RunKind): RunDefaults & { size: number; elevation: RunElevation } {
+  const info = kindInfo(kind);
+  const out: RunDefaults & { size: number; elevation: RunElevation } = { size: info.defaultSize, elevation: info.defaultElevation };
+  if (kind === 'return-duct') Object.assign(out, { shape: 'rect', ductWidth: 14, ductHeight: 8 });
+  else if (info.family === 'duct') out.shape = 'round';
+  if (kind === 'drain') out.slope = 0.25;
+  return out;
+}
+
+/** Keep only valid tool defaults for a kind (bad values are dropped). */
+export function sanitizeDefaults(kind: RunKind, raw: unknown): RunDefaults {
+  if (!raw || typeof raw !== 'object') return {};
+  const r = raw as Record<string, unknown>;
+  const out: RunDefaults = {};
+  const pos = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined);
+  const size = pos(r.size);
+  if (size) out.size = size;
+  if (r.elevation === 'joists' || r.elevation === 'ceiling' || r.elevation === 'custom') out.elevation = r.elevation;
+  if (typeof r.z === 'number' && Number.isFinite(r.z)) out.z = r.z;
+  const info = kindInfo(kind);
+  if (info.family === 'duct') {
+    if (r.shape === 'rect' || r.shape === 'round') out.shape = r.shape;
+    const w = pos(r.ductWidth);
+    const h = pos(r.ductHeight);
+    if (w) out.ductWidth = w;
+    if (h) out.ductHeight = h;
+  }
+  if (kind === 'drain' && typeof r.slope === 'number' && Number.isFinite(r.slope) && r.slope >= 0) out.slope = r.slope;
+  if (typeof r.material === 'string' && PIPE_MATERIALS.some((m) => m.id === r.material && m.kinds.includes(kind))) out.material = r.material;
+  return out;
 }
 
 /** A new run with the kind's defaults. */

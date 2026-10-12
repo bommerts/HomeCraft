@@ -418,7 +418,10 @@ const PLUMBING: MenuSpec[] = [
   I('&Flex Duct', 'hvac.draw.flex-duct'),
   S,
   I('Co&nnect Fixtures…', 'plumbing.connect'),
+  I('Connect Reg&isters…', 'hvac.connect'),
   I('Re&move Auto-Routed Pipes', 'plumbing.removeAuto'),
+  S,
+  I('Plumbing and HVAC Defaul&ts…', 'plumbing.defaults'),
 ];
 
 const BUILD: MenuSpec[] = [

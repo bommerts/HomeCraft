@@ -427,7 +427,9 @@ drawing tools, so it goes right after Electrical.
 | Duct | → `duct` |
 | Supply Duct · Return Duct · Flex Duct | → `hvac.draw.supply-duct`, `.return-duct`, `.flex-duct` |
 | ——— Connect Fixtures… | → `plumbing.connect` |
+| Connect Registers… | → `hvac.connect` |
 | Remove Auto-Routed Pipes | → `plumbing.removeAuto` |
+| ——— Plumbing and HVAC Defaults… | → `plumbing.defaults` (Default Settings > Plumbing and HVAC; also the family's double-click) |
 | **Trim ▸** Molding Line · Molding Polyline · Corner Boards · Quoins · Auto Place Corner Boards · Auto Place Quoins · Replace Moldings | MISSING (skip) |
 | **Slab ▸** Slab · Slab Hole · Slab With Footing · Round Pier · Square Pad | → `slab` · `slab-hole` · `slab-with-footing` · `pier-round` · `pad-square` |
 | **Slab ▸** Patio Slab | → `patio` (OURS) |
@@ -815,7 +817,7 @@ and a dark set (X18 ships dark-mode toolbar images [N]).
 
 **Extended configuration adds** [I]:
 
-- **Plumbing and HVAC ▸** (OURS): Pipe, Cold, Hot, Drain, Vent, Gas, Duct, Supply, Return, Flex, Connect Fixtures. Icons: pipe elbow / duct with an airflow arrow.
+- **Plumbing and HVAC ▸** (OURS): Pipe, Cold, Hot, Drain, Vent, Gas, Duct, Supply, Return, Flex, Connect Fixtures, Connect Registers; double-click opens the per-system Pipe/Duct defaults. Icons: pipe elbow / duct with an airflow arrow.
 - **Structure ▸** (OURS): Beam, Column, Soffit, the same tools as above.
 - **Electrical extras.**
 - **Rendering Technique ▸**.
@@ -2015,7 +2017,9 @@ positions see §4.
 | command | `hvac.draw.return-duct` | Return Duct | Build/HVAC | Build > Plumbing and HVAC > Return Duct | OURS |
 | command | `hvac.draw.flex-duct` | Flex Duct | Build/HVAC | Build > Plumbing and HVAC > Flex Duct | OURS |
 | command | `plumbing.connect` | Connect Fixtures… | Build/Plumbing | Build > Plumbing and HVAC > Connect Fixtures… | OURS |
+| command | `hvac.connect` | Connect Registers… | Build/HVAC | Build > Plumbing and HVAC > Connect Registers… | OURS |
 | command | `plumbing.removeAuto` | Remove Auto-Routed Pipes | Build/Plumbing | Build > Plumbing and HVAC > Remove Auto-Routed Pipes | OURS |
+| command | `plumbing.defaults` | Plumbing and HVAC Defaults… | Build/Plumbing | Build > Plumbing and HVAC > Plumbing and HVAC Defaults…; double-click the Plumbing and HVAC toolbar family | OURS (Default Settings > Plumbing and HVAC) |
 | command | `plumbing.schedule` | Plumbing Fixture Schedule… | Build/Plumbing | Tools > Schedules > Plumbing Fixture Schedule | Chief: Fixture Schedule |
 | command | `hvac.schedule` | HVAC Schedule… | Build/HVAC | Tools > Schedules > HVAC Schedule | OURS |
 | command | `plumbing.show3d` | Show Plumbing | 3D | 3D > Camera View Options > Show Plumbing | OURS |

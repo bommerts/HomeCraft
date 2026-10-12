@@ -1,6 +1,6 @@
 // Library items under Mechanical/Plumbing and Mechanical/HVAC: water
 // heaters, softener, pressure tank, sump, drains, hose bib, cleanout, washer
-// box, main shut-off; furnace, air handler, condenser, heat pump, mini-split,
+// box, main shut-off, gas meter; furnace, air handler, condenser, heat pump, mini-split,
 // boiler, baseboard heater, radiator, supply registers, return grilles,
 // ERV/HRV and dehumidifier. Each has a CAD-style plan symbol and a 3D model.
 
@@ -519,6 +519,42 @@ item(
         kit.cylinder(0.55, 0.55, H, 0, 0, z, 'pipe', 12),
         kit.sphere(1.3, 0, H / 2, z, 'valve'),
         kit.box(1, 0.6, 3.6, 0, H / 2 + 1.4, z + 1.6, 'handle'),
+      );
+    },
+  },
+);
+
+item(
+  { role: 'plumbing-equipment', abbr: 'GM', cost: 0 },
+  {
+    id: 'mep-gas-meter',
+    name: 'Gas Meter',
+    category: PLUMBING_CATEGORY,
+    width: 14,
+    depth: 9,
+    height: 16,
+    elevation: 20,
+    mount: 'wall',
+    slots: { body: 'metal-galvanized', dial: 'plastic-white', pipe: 'metal-black', regulator: 'paint-gray' },
+    keywords: ['gas meter', 'gas service', 'natural gas', 'propane', 'meter', 'gm'],
+    symbol(d, o, local) {
+      outline(d, o, local);
+      const w = o.width / 2;
+      const h = o.depth / 2;
+      d.circle(local(P(0, h * 0.15)), Math.min(w, h) * 0.45, { stroke: { color: DET, width: 0.6 } });
+      line(d, local, P(-w * 0.6, -h), P(-w * 0.6, -h - 2), 1.2, '#c99a06');
+      d.text(local(P(w + 2.5, 0)), 'GM', { size: 3, color: OUT, bold: true, align: 'left' });
+    },
+    model(o, kit) {
+      const W = o.width;
+      const D = o.depth;
+      const H = o.height;
+      return kit.group(
+        kit.box(W * 0.8, H * 0.75, D * 0.7, 0, H * 0.1, D * 0.05, 'body'),
+        zCyl(kit, Math.min(W, H) * 0.18, 0.5, 0, H * 0.5, D * 0.4 + 0.25, 'dial', 20),
+        kit.cylinder(0.6, 0.6, H * 0.1 + 1, -W * 0.3, 0, -D / 2 + 1.2, 'pipe', 10),
+        kit.cylinder(0.6, 0.6, H * 0.15, W * 0.3, H * 0.85, -D / 2 + 1.2, 'pipe', 10),
+        zCyl(kit, 1.3, 2.4, -W * 0.3, H * 0.05, -D / 2 + 3, 'regulator', 14),
       );
     },
   },
