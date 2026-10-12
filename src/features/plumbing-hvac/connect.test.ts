@@ -350,6 +350,25 @@ describe('plan views and defaults', () => {
     expect(again.data.layerSets.find((s) => s.id === 'electrical-plan')!.overrides.plumbing).toBe(true);
   });
 
+  it('leaves roof planes off the Plumbing and HVAC Plans from the first load, and reloads unchanged', () => {
+    const store = new PlanStore();
+    store.load(emptyPlan());
+    for (const id of ['plumbing-plan', 'hvac-plan']) expect(store.data.layerSets.find((s) => s.id === id)!.overrides).toMatchObject({ roof: false, 'roof-trim': false });
+    const saved = JSON.stringify(store.data);
+    const again = new PlanStore();
+    again.load(JSON.parse(saved));
+    expect(JSON.stringify(again.data)).toBe(saved);
+    // Sets saved before the roof keys get them once; a choice the user made stays.
+    const old = JSON.parse(saved) as PlanData;
+    old.mepLayerSetsVersion = 2;
+    delete old.layerSets.find((s) => s.id === 'plumbing-plan')!.overrides.roof;
+    old.layerSets.find((s) => s.id === 'hvac-plan')!.overrides.roof = true;
+    const patched = new PlanStore();
+    patched.load(old);
+    expect(patched.data.layerSets.find((s) => s.id === 'plumbing-plan')!.overrides.roof).toBe(false);
+    expect(patched.data.layerSets.find((s) => s.id === 'hvac-plan')!.overrides.roof).toBe(true);
+  });
+
   it('saves pipe and duct defaults per system with the plan, undoably', () => {
     const store = house();
     const app = fakeApp(store);

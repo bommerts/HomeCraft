@@ -73,15 +73,17 @@ for (const [id, name, color, roughness, metalness] of FALLBACK_MATERIALS) {
 /**
  * Plan views keep to their own trade: the Electrical and Framing Plans hide
  * pipes and ducts, the Plumbing and HVAC Plans hide electrical connections
- * (and each other). Applied once per plan; keys the user already set stay.
+ * (and each other) and, like the other printed trade plans, roof planes.
+ * Applied once per plan; keys the user already set stay. (The layout
+ * feature's own roof patch for trade plans runs before these sets exist.)
  */
 const LAYER_SET_PATCHES: Record<string, Record<string, boolean>> = {
   'electrical-plan': { plumbing: false, hvac: false },
   'framing-plan': { plumbing: false, hvac: false },
-  'plumbing-plan': { hvac: false, electrical: false, 'electrical-wiring': false },
-  'hvac-plan': { plumbing: false, electrical: false, 'electrical-wiring': false },
+  'plumbing-plan': { hvac: false, electrical: false, 'electrical-wiring': false, roof: false, 'roof-trim': false },
+  'hvac-plan': { plumbing: false, electrical: false, 'electrical-wiring': false, roof: false, 'roof-trim': false },
 };
-export const MEP_LAYER_SETS_VERSION = 2;
+export const MEP_LAYER_SETS_VERSION = 3;
 
 registerMigration((d) => {
   if (!Array.isArray(d.mepRuns)) d.mepRuns = [];
