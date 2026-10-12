@@ -254,8 +254,14 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
      * corner continuous drawing goes on from (a click there ends drawing).
      */
     press: null as { screen: Vec2; button: number; continuous: boolean; onCorner: boolean } | null,
-    /** The previous press, to tell the second press of a double-click. */
-    prev: null as { screen: Vec2; time: number; drawing: boolean } | null,
+    /**
+     * The latest press, to tell the second press of a double-click: whether
+     * continuous drawing was on, whether it came where the press before it
+     * did while drawing (`near`), and the selection it found.
+     */
+    prev: null as { screen: Vec2; time: number; drawing: boolean; near: boolean; selection: EntityRef[] } | null,
+    /** The store revision right after the wall the latest press added, if it added one. */
+    placed: null as number | null,
     /** The rest of a double-click that ended drawing is ignored (its release and its dblclick). */
     swallowUp: false,
     swallowDbl: false,
@@ -306,10 +312,12 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     }
     if (st.chainStart && samePoint(st.chainStart, from0)) st.chainStart = from;
     const rooms = st.continuous ? app.store.rooms(app.levelId).length : 0;
+    const rev = app.store.revision;
     let ids: string[] = [];
     app.store.commit((d) => {
       ids = addWallPieces(d, app.levelId, from, to, t, h, spec.extra(app)).map((w) => w.id);
     });
+    if (app.store.revision !== rev) st.placed = app.store.revision;
     spec.added?.(app, ids);
     if (!ids.some((id) => app.store.wall(id))) app.ui.toast('No wall was drawn: another wall already runs along there.');
     // Chief moves the selection to the new wall: none stays behind it.
@@ -391,13 +399,15 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       checkLevel(app);
       const now = Date.now();
       const prev = st.prev;
-      st.prev = { screen: e.screen, time: now, drawing: st.continuous };
+      const near = !!prev?.drawing && Math.hypot(e.screen.x - prev.screen.x, e.screen.y - prev.screen.y) < DBL_PX;
+      st.prev = { screen: e.screen, time: now, drawing: st.continuous, near, selection: [...app.selection] };
+      st.placed = null;
       st.swallowUp = false;
       st.swallowDbl = false;
       // The second press of a double-click ends continuous drawing there
-      // instead of making a stub wall.
-      const second = !!prev?.drawing && now - prev.time < DBL_MS && Math.hypot(e.screen.x - prev.screen.x, e.screen.y - prev.screen.y) < DBL_PX;
-      if (second) {
+      // instead of making a stub wall (doubleClick takes back what the second
+      // press of a slower one did).
+      if (near && !!prev && now - prev.time < DBL_MS) {
         finish(app);
         st.swallowUp = true;
         st.swallowDbl = true;
@@ -464,14 +474,29 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
       if (press.button === 0) selectWallClick(app, e);
     },
     doubleClick(app, e) {
+      const placed = st.placed;
+      st.placed = null;
       if (st.swallowDbl) {
         st.swallowDbl = false;
+        return;
+      }
+      const press = st.prev;
+      if (press?.near) {
+        // A double-click slower than DBL_MS (the system's double-click time
+        // can be longer) still ends continuous drawing at its first click:
+        // what its second press did is taken back (the stub wall it added,
+        // while that is still the last change, and the wall it selected).
+        if (placed === app.store.revision) app.store.undo();
+        app.select(press.selection);
+        finish(app);
         return;
       }
       if (drawing()) {
         finish(app);
         return;
       }
+      // The release of a drag pressed within the double-click time of a click: it drew, it opens nothing.
+      if (placed !== null || (press && Math.hypot(e.screen.x - press.screen.x, e.screen.y - press.screen.y) > DRAG_PX)) return;
       // Chief: double-clicking an object with its tool opens its Specification dialog.
       const hit = wallAt(app, e.p);
       if (!hit) return;

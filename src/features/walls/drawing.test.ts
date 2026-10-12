@@ -282,6 +282,17 @@ describe('selecting with a wall tool (Chief: Selecting Similar Objects)', () => 
     t.drag(P(300, 200), P(400, 200));
     expect(t.walls()).toEqual(['(0,0)-(240,0)', '(300,200)-(400,200)']);
   });
+
+  it('the release of a drag pressed right after a click opens no Specification dialog (the browser may call the two a double-click)', async () => {
+    const t = await wallEditor();
+    vi.mocked(openSpecDialog).mockClear();
+    t.click(P(0, 0));
+    t.drag(P(0, 0), P(240, 0));
+    // The browser's dblclick comes at the release, on the end of the new wall.
+    t.dblclick(P(240, 0));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    expect(openSpecDialog).not.toHaveBeenCalled();
+  });
 });
 
 describe('curved wall tools (Chief: Start/End/On Arc)', () => {
@@ -378,6 +389,42 @@ describe('continuous drawing (Chief: right-drag, Alt+click, Alt+drag)', () => {
       t.click(P(0, 300));
     });
     expect(t.walls()).toHaveLength(3);
+  });
+
+  it('a double-click slower than 500 ms (a longer system double-click time) also ends it without a stub wall', async () => {
+    const t = await wallEditor();
+    vi.mocked(openSpecDialog).mockClear();
+    withClock((later) => {
+      t.click(P(0, 0), { alt: true });
+      later(1000);
+      t.click(P(300, 39));
+      later(600);
+      t.click(P(300, 39));
+      t.dblclick(P(300, 39));
+      expect(t.walls()).toEqual(['(0,0)-(303,0)']);
+      later(1000);
+      t.click(P(400, 200));
+    });
+    expect(t.walls()).toEqual(['(0,0)-(303,0)']);
+    expect(openSpecDialog).not.toHaveBeenCalled();
+  });
+
+  it('a slow double-click on the corner that closes the shape selects nothing and opens no dialog', async () => {
+    const t = await wallEditor();
+    vi.mocked(openSpecDialog).mockClear();
+    withClock((later) => {
+      rightDrag(t, P(0, 0), P(240, 0));
+      for (const p of [P(240, 240), P(0, 240), P(0, 0)]) {
+        later(1000);
+        t.click(p);
+      }
+      later(600);
+      t.click(P(0, 0));
+      t.dblclick(P(0, 0));
+    });
+    expect(t.walls()).toHaveLength(4);
+    expect(t.sel()).toEqual([]);
+    expect(openSpecDialog).not.toHaveBeenCalled();
   });
 
   it('two mouse buttons at once (tool.cancel) end it like Esc', async () => {
