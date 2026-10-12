@@ -443,7 +443,9 @@ export function eventKey(e: KeyboardEvent): string {
   if (code.startsWith('Key') && code.length === 4) return code.slice(3).toLowerCase();
   if (code.startsWith('Digit')) return code.slice(5);
   if (code.startsWith('Numpad') && /^\d$/.test(e.key)) return e.key;
-  if (CODE_KEYS[code]) return CODE_KEYS[code];
+  // Only when the key types a character: an IME key (半角/全角 on a Japanese keyboard is
+  // Backquote) or a dead key keeps its own name and runs no hotkey.
+  if (CODE_KEYS[code] && e.key.length === 1) return CODE_KEYS[code];
   const k = e.key.toLowerCase();
   if (k === ' ') return 'space';
   if (k === 'del') return 'delete';

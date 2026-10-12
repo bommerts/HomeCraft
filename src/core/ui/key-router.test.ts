@@ -659,4 +659,19 @@ describe('key names and display text', () => {
     expect(hk.toElectronAccelerator('~')).toBe('~');
     expect(hk.toElectronAccelerator('NumAdd')).toBe('numadd');
   });
+
+  it('never runs Display Options from an IME or dead key on the ` key', async () => {
+    const t = await createTestEditor();
+    const ran = recordCommands(t);
+    // 半角/全角 on a Japanese keyboard has the code Backquote.
+    for (const key of ['Zenkaku', 'Hankaku', 'ZenkakuHankaku', 'KanjiMode', 'Dead']) {
+      expect(hk.eventKey(keyEvent(key, { code: 'Backquote' }))).toBe(key.toLowerCase());
+      expect(press(t, key, { code: 'Backquote' }).defaultPrevented).toBe(false);
+    }
+    expect(ran).toEqual([]);
+    expect(hk.eventKey(keyEvent('`', { code: 'Backquote' }))).toBe('`');
+    expect(router.resolveKey(t.app, keyEvent('`', { code: 'Backquote' }))?.id).toBe('view.layerDisplay');
+    press(t, '~', { shift: true, code: 'Backquote' });
+    expect(ran).toEqual(['edit.prefs']);
+  });
 });
