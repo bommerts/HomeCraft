@@ -22,6 +22,31 @@
   font-size: 12px;
 }
 
+.about-version {
+  font-size: 12px;
+  color: var(--text);
+  margin-bottom: 2px;
+  user-select: text;
+}
+
+.lic-editions {
+  margin: 4px 0 10px;
+  padding-left: 20px;
+  line-height: 1.6;
+}
+
+.lic-link {
+  display: grid;
+  grid-template-columns: 48px 1fr;
+  align-items: baseline;
+  gap: 8px;
+  word-break: break-all;
+}
+
+.lic-link a {
+  color: var(--accent-text, var(--accent));
+}
+
 .license-card {
   border: 1px solid var(--line);
   border-left-width: 4px;

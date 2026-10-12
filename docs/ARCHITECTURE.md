@@ -367,6 +367,13 @@ Notes on some of these:
 - **Prefs (`app.prefs`, core/prefs.ts)**: localStorage
   `house-designer:prefs`; setting `units`/`fraction` switches
   core/units.ts. Feature preferences may use their own keys.
+- **Units of a plan (features/templates)**: every plan is U.S. Units or
+  Metric (`PlanData.units`, set by its template, fixed) and shows lengths
+  per `settings.unitDisplay` (Default Settings > Dimension > Primary
+  Format). The templates feature mirrors the open plan's display into the
+  `units`/`fraction` preferences (and `setMetricDecimals`), so read lengths
+  through core/units.ts as before; `newPlanUnits` and the default template
+  per system are the New Plans preferences.
 - **Specification dialogs (core/ui/spec-dialog.ts)**: `openSpecDialog(app,
   refs)` is Open Object (`edit.openObject`, Ctrl+E, double-click in plan or
   3D, Enter on a selection). A type's own `open()` still runs; one that only

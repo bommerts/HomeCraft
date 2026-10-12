@@ -944,7 +944,7 @@ const LIBRARY: MenuSpec[] = [
   M('&Quick Place', QUICK_PLACE),
 ];
 
-const ACCOUNT: MenuSpec[] = [X('Not Signed In'), S, X('Sign In…'), X('Sign Out'), X('My Account'), X('Purchase…'), S, I('&Activate Full Version…', 'license.activate')];
+const ACCOUNT: MenuSpec[] = [X('Not Signed In'), S, X('Sign In…'), X('Sign Out'), X('My Account'), I('&Purchase…', 'license.purchase'), S, I('&Activate Full Version…', 'license.activate')];
 
 const HELP: MenuSpec[] = [
   I('&Launch Help', 'help.launch'),

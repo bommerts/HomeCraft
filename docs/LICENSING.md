@@ -10,13 +10,19 @@ anywhere.
 
 ## For users
 
-- **Help › Activate License…** asks for your name, email address and license
-  key. The key is checked as you paste it, and the name and email fill in
-  from the key. Activation is stored in your preferences on this computer.
-- **Help › About Open 3D House Designer** shows *Licensed to …* with the
-  edition and expiry, or *Community edition — unlicensed*. From there you can
-  change the license or **Deactivate** it (for example before moving to a new
-  computer). An expired license keeps working as the community edition.
+- **Account › Activate Full Version…** asks for your name, email address and
+  license key. The key is checked as you paste it, and the name and email fill
+  in from the key. Activation is stored in your preferences on this computer.
+- **Account › Purchase…** lists the editions and links to the store page
+  (`PURCHASE_URL` in `src/features/licensing/product.ts`; set it to the real
+  store before a release). The desktop app copies the link when it cannot
+  open a browser.
+- **Help › About Open 3D House Designer** shows the version (from
+  `package.json`) and build, and *Licensed to …* with the edition and expiry,
+  or *Community edition — unlicensed* with a **Purchase…** button. From there
+  you can change the license or **Deactivate** it (for example before moving
+  to a new computer). An expired license keeps working as the community
+  edition.
 
 ## Key format
 

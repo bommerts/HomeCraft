@@ -695,7 +695,8 @@ These are the Window and Zoom tools [M p.181–186].
 
 | Item | Mapping |
 |---|---|
-| (signed-in status line) · Sign In to … Account · Sign Out · My Account · Purchase … | MISSING (skip) |
+| (signed-in status line) · Sign In to … Account · Sign Out · My Account | MISSING (skip) |
+| Purchase… | → `license.purchase` (OURS: editions and the store link) |
 | Activate Full Version… | → `license.activate` [M p.32: Chief's Account menu] |
 
 ### 2.12 Help
@@ -1976,7 +1977,8 @@ positions see §4.
 | command | `layout.refresh3d` | Refresh 3D Views | Tools/Layout | Tools > Layout > Update Layout Views > Update All Views |  |
 | command | `layout.prevSheet` | Previous Sheet | Tools/Layout | Tools > Layout > Page Up |  |
 | command | `layout.nextSheet` | Next Sheet | Tools/Layout | Tools > Layout > Page Down |  |
-| command | `license.activate` | Activate License… | Help | Account > Activate Full Version… | Chief has an Account menu |
+| command | `license.activate` | Activate Full Version… | Account | Account > Activate Full Version… | Chief has an Account menu |
+| command | `license.purchase` | Purchase… | Account | Account > Purchase… | |
 | command | `materials.library` | Materials Library | 3D/Materials | View > Library Browser (Materials catalog) |  |
 | command | `materials.planMaterials` | Plan Materials… | 3D/Materials | 3D > Materials > Plan Materials… |  |
 | command | `materials.new` | New Material… | 3D/Materials | 3D > Materials > Define New Material… | also Library Browser > User Catalog > New > Material |
@@ -2042,11 +2044,11 @@ positions see §4.
 | command | `site.showContours` | Show Contours | Site/Terrain | Terrain > Show Contours (toggle; also Terrain Specification > CONTOURS) | OURS alias |
 | command | `site.deleteTerrain` | Delete Terrain… | Site/Terrain | Terrain > Clear Terrain… |  |
 | command | `site.propertyBearings` | Property Line by Bearings… | Site/Property | CAD > Lines > Input Line… (bearings, Property Lines layer) | Chief draws property lines as CAD lines |
-| command | `templates.new` | New from Template… | File | File > Templates > New Plan From Template… |  |
+| command | `templates.new` | New Plan From Template… | File | File > Templates > New Plan From Template… |  |
 | command | `templates.save` | Save as Template… | File | File > Templates > Save as Template… |  |
-| command | `templates.saveDefaults` | Save Defaults as My Defaults | Edit | File > Templates > Save Defaults as My Defaults | OURS |
-| command | `templates.importDefaults` | Import Defaults from Plan… | Edit | File > Import > Import Settings… |  |
-| command | `templates.resetDefaults` | Reset Defaults… | Edit | Edit > Reset to Defaults… |  |
+| command | `templates.saveDefaults` | Save Defaults as My Defaults | File | File > Templates > Save Defaults as My Defaults | OURS (one set per unit system) |
+| command | `templates.importDefaults` | Import Settings… | File/Import | File > Import > Import Settings… |  |
+| command | `templates.resetDefaults` | Reset to Defaults… | Edit | Edit > Reset to Defaults… | Chief's object reset [M p.118]; factory settings reset is Default Settings > Plan > Reset Default Settings |
 | command | `wallTypes.edit` | Wall Types… | Build/Walls | Build > Wall > Define Wall Types… |  |
 | command | `wallTypes.reverseLayers` | Reverse Wall Layers | Build/Walls | Wall Edit Toolbar: Reverse Layers |  |
 | tool | `place-object` | Place Library Object | no group | Library Browser placement mode (internal tool behind Place Library Object) |  |
