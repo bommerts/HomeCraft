@@ -451,6 +451,28 @@ describe('appliances bump against cabinets', () => {
     expect(runsOn(store.data, 'L1')).toHaveLength(1);
   });
 
+  it('lets a refrigerator go into a refrigerator surround', () => {
+    registerCatalogItem({
+      id: 'test-fridge',
+      name: 'Test Refrigerator',
+      category: 'Appliances/Kitchen',
+      width: 36,
+      depth: 24,
+      height: 70,
+      symbol() {},
+      model: () => {
+        throw new Error('no model in tests');
+      },
+    });
+    const d = kitchenPlan();
+    d.objects.push(cab('cab-fridge', 100, 15));
+    const { app, store } = liveApp(d);
+    startPlacing(app, 'test-fridge');
+    tools.get('place-object')!.pointerDown!(app, ptr(100, 15));
+    const f = store.data.objects.find((o) => o.catalogId === 'test-fridge')!;
+    expect(f.x).toBeCloseTo(100);
+  });
+
   it('snaps a dragged appliance to the cabinet beside it', () => {
     const d = kitchenPlan();
     d.objects.push(cab('cab-base', 12, 15));

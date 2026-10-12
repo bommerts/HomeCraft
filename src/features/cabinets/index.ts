@@ -168,8 +168,13 @@ function finishPlacement(plan: PlanData, o: PlacedObject, tol: number): void {
 }
 
 /** Appliances bump against cabinets (and out of them) like cabinets do. */
+/** Refrigerator surrounds are where refrigerators go: appliances do not bump out of them. */
+function surroundIds(plan: PlanData, levelId: string): Set<string> {
+  return new Set(plan.objects.filter((x) => x.levelId === levelId && kindOf(x)?.type === 'fridge').map((x) => x.id));
+}
+
 function bumpAppliance(plan: PlanData, o: PlacedObject, tol: number): void {
-  const env = snapEnvFor(plan, o.levelId);
+  const env = snapEnvFor(plan, o.levelId, surroundIds(plan, o.levelId));
   const p = snapCabinet(o, env, { tol, push: true });
   o.x = p.x;
   o.y = p.y;
@@ -458,7 +463,8 @@ function cabinetDrag(app: App, id: string, start: Vec2): DragSession | null {
   const o0 = app.store.object(id);
   if (!o0) return null;
   const c0 = { x: o0.x, y: o0.y };
-  const env = snapEnvFor(app.store.data, o0.levelId, new Set([id]));
+  const ignore = isCabinet(o0) ? new Set([id]) : new Set([id, ...surroundIds(app.store.data, o0.levelId)]);
+  const env = snapEnvFor(app.store.data, o0.levelId, ignore);
   env.objects = env.objects.map((o) => clone(o));
   const grid = Number(app.prefs.get('grid')) || 1;
   return {
