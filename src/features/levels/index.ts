@@ -314,7 +314,8 @@ registerCommand({
   label: 'Delete Current Floor',
   menu: 'Build/Floors',
   order: 3,
-  enabled: (app) => app.store.data.levels.length > 1,
+  // Greyed, as in Chief, when it could only refuse: one floor, or the current floor is the last living floor.
+  enabled: (app) => app.store.data.levels.length > 1 && !(app.level().kind === 'floor' && livingFloors(app.store.data).length <= 1),
   async run(app) {
     const level = app.level();
     const d0 = app.store.data;

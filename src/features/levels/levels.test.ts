@@ -2,6 +2,7 @@
 // renumbering, Exchange With Floor Above/Below, Floor Defaults heights.
 
 import { describe, expect, it } from 'vitest';
+import type { App } from '../../core/app';
 import type { Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, PlanStore, restackLevels, type Level, type PlanData } from '../../core/model';
 import { buildNewFloor, deleteFloor, exchangeFloors, floorNumber, insertBlocked, insertNewFloor, renumberFloors, setCeilingHeight, setFloorElevation } from './logic';
@@ -111,6 +112,24 @@ describe('floor names and order', () => {
     expect(d.levels[1].name).toBe('Floor 1');
     expect(d.levels[1].elevation).toBe(0);
     expect(d.levels[2].elevation).toBeCloseTo(120 + d.levels[2].floorThickness, 6);
+  });
+
+  it('offers Delete Current Floor only when the floor can go', async () => {
+    await import('./index');
+    const { commands } = await import('../../core/registry');
+    const d = plan();
+    const store = new PlanStore();
+    store.load(d);
+    let current = 'L1';
+    const app = { store, level: () => store.data.levels.find((l) => l.id === current)! } as unknown as App;
+    const enabled = (): boolean => !!commands.get('levels.delete')!.enabled!(app);
+    // The foundation and Floor 1: the last living floor stays, the foundation can go.
+    expect(enabled()).toBe(false);
+    current = 'F0';
+    expect(enabled()).toBe(true);
+    store.commit((x) => void buildNewFloor(x, {}));
+    current = 'L1';
+    expect(enabled()).toBe(true);
   });
 
   it('shows the floor above next when a floor is deleted', () => {
