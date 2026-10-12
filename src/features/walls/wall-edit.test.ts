@@ -565,6 +565,26 @@ describe('pressing near a wall corner', () => {
     }
   });
 
+  it('ignores the end of a locked or hidden wall near a press on a wall that can be edited (the press moves that wall)', async () => {
+    await import('../../core/ui/layers-window');
+    for (const how of ['locked', 'hidden'] as const) {
+      const t = await editor();
+      // A railing (on the Railings layer), and 6" off its middle the end of a wall (on the Walls layer) not joined to it.
+      run(t, [P(0, 0), P(240, 0)], { open: true, kinds: ['railing'] });
+      run(t, [P(120, 6), P(120, 200)], { open: true });
+      const rail = wallBetween(t, P(0, 0), P(240, 0))!;
+      if (how === 'locked') t.app.store.mutateWithoutHistory((d) => (d.layerLocks = { walls: true }));
+      else hideLayer(t, 'walls');
+      t.editor.invalidate();
+      // The press is on the railing, 5 px from the wall's end and 120 px from the railing's own ends.
+      t.drag(P(120, 1), P(120, 49));
+      expect(wallBetween(t, P(120, 6), P(120, 200))).toBeDefined();
+      const r = t.app.store.wall(rail.id)!;
+      expect(r.a.y).toBe(48);
+      expect(r.b.y).toBe(48);
+    }
+  });
+
   it("doesn't carry a locked or hidden wall that shares the dragged corner", async () => {
     await import('../../core/ui/layers-window');
     for (const how of ['locked', 'hidden'] as const) {
