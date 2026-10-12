@@ -143,6 +143,14 @@ export const sym = {
     for (const x of [-1.2, 1.2]) line(d, L, P(x, -4.4), P(x, 4.4), thin);
   }) as Sym,
 
+  /** Ceiling outlet: a duplex receptacle circle in a round ceiling box. */
+  ceilingOutlet: ((d, _o, L) => {
+    circle(d, L(P(0, 0)), 4.4, thin);
+    circle(d, L(P(0, 0)), 3.2, med);
+    for (const x of [-1.1, 1.1]) line(d, L, P(x, -2.6), P(x, 2.6), thin);
+    tag(d, L, P(0, 8), 'C', 4.4);
+  }) as Sym,
+
   // -------------------------------------------------------------------------
   // Jacks: a triangle on a short lead.
   jack: (label: string, filled: boolean): Sym => (d, o, L) => {
@@ -318,6 +326,14 @@ export const sym = {
     const w = o.width / 2;
     poly(d, L, [P(-w, y - 0.8), P(w, y - 0.8), P(w, y + 0.8), P(-w, y + 0.8)], { ...med, dash: [4, 2] }, FILL);
     tag(d, L, P(0, y - 4), 'UC', 4);
+  }) as Sym,
+
+  /** Added Light: a light-source star with a cross (no fixture). */
+  addedLight: ((d, _o, L) => {
+    circle(d, L(P(0, 0)), 2.4, med);
+    line(d, L, P(-1.6, 0), P(1.6, 0), thin);
+    line(d, L, P(0, -1.6), P(0, 1.6), thin);
+    rays(d, L, P(0, 0), 3.2, 5.6, 8, 0);
   }) as Sym,
 
   // -------------------------------------------------------------------------

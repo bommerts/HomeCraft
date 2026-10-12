@@ -1,11 +1,15 @@
 // Interior lighting in 3D. The 'interior-lights' builder (order 55) turns
-// the LightSpecs of EVERY library object (these fixtures and any lamp from
-// another feature) into light sources with physically sensible intensity
+// the light sources of EVERY library object (these fixtures and any lamp from
+// another feature: their LightSpecs, or the sources edited on the LIGHT DATA
+// panel, see lightsources.ts) into lights with physically sensible intensity
 // (lumens -> candela, scaled for a scene modelled in inches, decay 2) and a
 // Kelvin colour. Only a capped pool of real three.js lights exists (default
-// 12, no shadows); every frame the pool is handed to the sources that matter
-// most to the camera on the visible levels. The pool size only changes on a
-// rebuild, so the shaders are not recompiled while you move around.
+// 12, no shadows; sources set to Casts Shadows get a small pool of their
+// own); every frame the pool is handed to the sources that matter most to
+// the camera on the visible levels (in a Light Set, only the set's lights).
+// The pool sizes only change on a rebuild, so the shaders are not
+// recompiled while you move around. Sources with Show Position get a small
+// crosshair at the light.
 //
 // 3D > Interior Lights toggles them; they come on by themselves in the
 // walk-through and when the sun is down.
@@ -13,8 +17,9 @@
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { BuildContext, BuiltLight } from '../../core/build3d';
-import { catalog, registerBuilder3D, registerCommand, registerPrefsSection, type LightSpec } from '../../core/registry';
+import { catalog, registerBuilder3D, registerCommand, registerPrefsSection } from '../../core/registry';
 import type { PlacedObject } from '../../core/model';
+import { activeLightSet, fixtureSources, lightState, sourceDir, sourceLocal, type SourceData } from './lightsources';
 import { lightColor, lightRange, lumensToCandela, poolSizes, sceneIntensity, topN } from './photometry';
 
 // ---------------------------------------------------------------------------
@@ -88,25 +93,29 @@ export interface LightSource {
   angle: number;
   /** Cut-off distance in inches. */
   range: number;
+  /** Spot cone softness (three.js penumbra). */
+  penumbra: number;
+  shadows: boolean;
+  showPosition: boolean;
 }
 
 interface Pool {
   kind: 'point' | 'spot';
+  shadows: boolean;
   sources: LightSource[];
 }
+
+/** Most shadow-casting interior lights at once (each renders a shadow map). */
+const MAX_SHADOW_SPOTS = 4;
+const MAX_SHADOW_POINTS = 1;
 
 /** Pool lights of the current builds -> their sources. */
 const pools = new WeakMap<THREE.Light, Pool>();
 
-/** Kelvin of a light spec / object: the object's property, the spec's colour, else 2700 K. */
-function colorFor(o: PlacedObject, spec: LightSpec): THREE.Color {
-  const k = Number(o.props?.kelvin);
-  if (Number.isFinite(k) && k >= 1000) {
-    const [r, g, b] = lightColor(k);
-    return new THREE.Color(r, g, b);
-  }
-  if (spec.color) return new THREE.Color(spec.color);
-  const [r, g, b] = lightColor(2700);
+/** A source's colour: its temperature, else its custom colour, else 2700 K. */
+function colorFor(src: SourceData): THREE.Color {
+  if (src.kelvin === null && src.color) return new THREE.Color(src.color);
+  const [r, g, b] = lightColor(src.kelvin ?? 2700);
   return new THREE.Color(r, g, b);
 }
 
@@ -129,45 +138,47 @@ function roomDiagonal(ctx: BuildContext, o: PlacedObject): number | null {
   return Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
 }
 
-/** Every light source in the plan: lit fixtures' LightSpecs in world space. */
+/** Every light source in the plan that is on (in the light set in use), in world space. */
 export function collectSources(ctx: BuildContext): LightSource[] {
   const out: LightSource[] = [];
+  const set = activeLightSet(ctx.plan);
   for (const o of ctx.plan.objects) {
     const item = catalog.get(o.catalogId);
-    if (!item?.lights || o.props?.on === false) continue;
-    let specs: LightSpec[];
+    if (!item?.lights) continue;
+    const state = lightState(ctx.plan, o, set);
+    if (!state.on || state.brightness <= 0) continue;
+    let sources: SourceData[];
     try {
-      specs = item.lights(o);
+      sources = fixtureSources(o, item);
     } catch (err) {
       console.error(`Lights of ${o.catalogId} failed`, err);
       continue;
     }
-    if (!specs.length) continue;
-    // A lumens property scales the item's own outputs to that total.
-    const total = specs.reduce((s, l) => s + Math.max(0, l.lumens), 0);
-    const want = Number(o.props?.lumens);
-    const scale = Number.isFinite(want) && want >= 0 && total > 0 ? want / total : 1;
+    if (!sources.length) continue;
     const m = objectMatrix(ctx, o);
     const reach = lightRange(roomDiagonal(ctx, o));
-    for (const spec of specs) {
-      const lumens = Math.max(0, spec.lumens) * scale;
-      if (lumens <= 0) continue;
-      const type = spec.type === 'point' ? 'point' : 'spot';
-      const half = spec.type === 'rect' ? 80 : spec.angle ?? 45;
-      const pos = new THREE.Vector3(...spec.position).applyMatrix4(m);
-      const target =
-        type === 'spot' ? new THREE.Vector3(...(spec.target ?? [spec.position[0], spec.position[1] - 100, spec.position[2]])).applyMatrix4(m) : null;
+    const mount = item.mount === 'wall' ? 'wall' : item.mount === 'ceiling' ? 'ceiling' : 'floor';
+    for (const src of sources) {
+      const lumens = src.lumens * state.brightness;
+      if (!src.on || lumens <= 0) continue;
+      const pos = new THREE.Vector3(...sourceLocal(o, mount, src)).applyMatrix4(m);
+      const spot = src.type === 'spot';
+      const half = Math.max(1, Math.min(89, src.cutoff / 2));
+      const target = spot ? pos.clone().add(new THREE.Vector3(...sourceDir(src)).multiplyScalar(100)) : null;
       out.push({
         objectId: o.id,
         levelId: o.levelId,
         layer: item.layer ?? 'objects',
-        type,
+        type: spot ? 'spot' : 'point',
         pos,
         target,
-        color: colorFor(o, spec),
-        candela: lumensToCandela(lumens, type, half),
-        angle: (Math.min(88, half) * Math.PI) / 180,
+        color: colorFor(src),
+        candela: lumensToCandela(lumens, spot ? 'spot' : 'point', half),
+        angle: (half * Math.PI) / 180,
         range: reach,
+        penumbra: Math.max(0, Math.min(1, src.dropoff)),
+        shadows: src.shadows,
+        showPosition: src.showPosition,
       });
     }
   }
@@ -190,6 +201,41 @@ function removeCoreFixtureLights(ctx: BuildContext): void {
   }
 }
 
+/** Show Position in Camera View: a small crosshair at each such light. */
+function addPositionMarks(ctx: BuildContext, sources: LightSource[]): void {
+  const marks = sources.filter((s) => s.showPosition);
+  if (!marks.length) return;
+  const pts: number[] = [];
+  const r = 3;
+  for (const s of marks) {
+    const { x, y, z } = s.pos;
+    pts.push(x - r, y, z, x + r, y, z, x, y - r, z, x, y + r, z, x, y, z - r, x, y, z + r);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  const lines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xff8c00, depthTest: false, transparent: true }));
+  lines.renderOrder = 999;
+  lines.name = 'light-positions';
+  ctx.add(lines, { layer: 'electrical', shadows: false, keepUVs: true });
+}
+
+function makePool(ctx: BuildContext, kind: 'point' | 'spot', shadows: boolean, n: number, sources: LightSource[], made: THREE.Light[]): void {
+  for (let i = 0; i < n; i++) {
+    const l = kind === 'point' ? new THREE.PointLight(0xffffff, 0, 300, 2) : new THREE.SpotLight(0xffffff, 0, 300, Math.PI / 4, 0.65, 2);
+    l.castShadow = shadows;
+    if (shadows) {
+      l.shadow.mapSize.set(kind === 'point' ? 512 : 1024, kind === 'point' ? 512 : 1024);
+      l.shadow.bias = -0.0005;
+      (l.shadow.camera as THREE.PerspectiveCamera).near = 2;
+      (l.shadow.camera as THREE.PerspectiveCamera).far = 600;
+    }
+    l.name = 'interior-light';
+    pools.set(l, { kind, shadows, sources });
+    ctx.addLight(l, { kind: 'interior' });
+    made.push(l);
+  }
+}
+
 registerBuilder3D({
   id: 'interior-lights',
   order: 55,
@@ -198,26 +244,20 @@ registerBuilder3D({
     removeCoreFixtureLights(ctx);
     const sources = collectSources(ctx);
     if (!sources.length) return;
+    addPositionMarks(ctx, sources);
     const prefs = lightingPrefs(ctx.app);
-    const nPoint = sources.filter((s) => s.type === 'point').length;
-    const sizes = poolSizes(nPoint, sources.length - nPoint, prefs.maxLights);
+    // A Light Set uses the lights that are on in it, regardless of distance (up to the GPU's practical limit).
+    const cap = activeLightSet(ctx.plan) ? Math.max(prefs.maxLights, Math.min(32, sources.length)) : prefs.maxLights;
+    const plain = sources.filter((s) => !s.shadows);
+    const nPoint = plain.filter((s) => s.type === 'point').length;
+    const sizes = poolSizes(nPoint, plain.length - nPoint, cap);
     const made: THREE.Light[] = [];
-    for (let i = 0; i < sizes.point; i++) {
-      const l = new THREE.PointLight(0xffffff, 0, 300, 2);
-      l.castShadow = false;
-      l.name = 'interior-light';
-      pools.set(l, { kind: 'point', sources });
-      ctx.addLight(l, { kind: 'interior' });
-      made.push(l);
-    }
-    for (let i = 0; i < sizes.spot; i++) {
-      const l = new THREE.SpotLight(0xffffff, 0, 300, Math.PI / 4, 0.65, 2);
-      l.castShadow = false;
-      l.name = 'interior-light';
-      pools.set(l, { kind: 'spot', sources });
-      ctx.addLight(l, { kind: 'interior' });
-      made.push(l);
-    }
+    makePool(ctx, 'point', false, sizes.point, sources, made);
+    makePool(ctx, 'spot', false, sizes.spot, sources, made);
+    const shadowSpots = sources.filter((s) => s.shadows && s.type === 'spot').length;
+    const shadowPoints = sources.filter((s) => s.shadows && s.type === 'point').length;
+    makePool(ctx, 'spot', true, Math.min(MAX_SHADOW_SPOTS, shadowSpots), sources, made);
+    makePool(ctx, 'point', true, Math.min(MAX_SHADOW_POINTS, shadowPoints), sources, made);
     try {
       assign(ctx.app, made);
     } catch {
@@ -257,10 +297,15 @@ function assign(app: App, lights: THREE.Light[]): void {
   if (!lights.length) return;
   const brightness = lightingPrefs(app).brightness;
   const score = scorer(app);
-  for (const kind of ['point', 'spot'] as const) {
-    const pool = lights.filter((l) => pools.get(l)?.kind === kind);
+  for (const [kind, shadows] of [
+    ['point', false],
+    ['spot', false],
+    ['point', true],
+    ['spot', true],
+  ] as const) {
+    const pool = lights.filter((l) => pools.get(l)?.kind === kind && pools.get(l)?.shadows === shadows);
     if (!pool.length) continue;
-    const sources = pools.get(pool[0])!.sources.filter((s) => s.type === kind);
+    const sources = pools.get(pool[0])!.sources.filter((s) => s.type === kind && s.shadows === shadows);
     const chosen = topN(sources, pool.length, score);
     pool.forEach((l, i) => {
       const s = chosen[i];
@@ -277,7 +322,7 @@ function assign(app: App, lights: THREE.Light[]): void {
       if (kind === 'spot' && s.target) {
         const sp = l as THREE.SpotLight;
         sp.angle = s.angle;
-        sp.penumbra = 0.65;
+        sp.penumbra = s.penumbra;
         sp.target.position.copy(s.target);
         sp.target.updateMatrixWorld();
       }

@@ -3,12 +3,14 @@ import { dist, dot, sub, type Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import '../rooms/index';
 import {
+  clearOfLabel,
   CORNER_CLEARANCE,
   DOOR_CLEARANCE,
   MAX_REACH,
   planCeilingLights,
   planExteriorOutlets,
   planRoomOutlets,
+  planSinkLights,
   planSwitches,
   roomEdges,
   roomUse,
@@ -20,7 +22,7 @@ import {
 import { autoOpenings, autoRoom, autoWalls, exteriorWallsOf } from './collect';
 import { ID } from './ids';
 
-const SETTINGS: AutoSettings = { outletHeight: 14, counterHeight: 42, garageHeight: 48, switchHeight: 48 };
+const SETTINGS: AutoSettings = { outletHeight: 14, aboveCabinet: 6, garageHeight: 48, switchHeight: 48 };
 const P = (x: number, y: number): Vec2 => ({ x, y });
 
 /** A 16' x 12' room (6" walls) with a 36" door in the bottom wall, centred 60" from its end. */
@@ -106,6 +108,47 @@ describe('auto place outlets', () => {
     expect(fridge[0].at.x).toBeCloseTo(141, 6);
     // General wall outlets stay off the cabinet and fridge wall run.
     for (const s of spots.filter((x) => x.reason === 'wall')) expect(s.at.y > 3.5 || s.at.x > 159).toBe(true);
+  });
+
+  it('keeps outlets off the wall hidden by the side of a fridge standing beside it', () => {
+    // A 36" French-door fridge backed onto the left wall, 1 3/4" off the top wall (the audit's kitchen).
+    const fixtures: AutoFixture[] = [{ kind: 'fridge', x: 3 + 16.5, y: 3 + 1.75 + 18, rotation: -Math.PI / 2, width: 36, depth: 33 }];
+    const { room, edges } = setup('kitchen', fixtures);
+    const top = edges.find((e) => Math.abs(e.a.y - 3) < 0.01 && Math.abs(e.b.y - 3) < 0.01)!;
+    expect(top.blocks.some((b) => b.s0 <= 0.5 && b.s1 >= 32)).toBe(true);
+    const spots = planRoomOutlets(room, edges, SETTINGS);
+    for (const s of spots.filter((x) => x.reason === 'wall' && Math.abs(x.at.y - 3) < 0.01)) expect(s.at.x).toBeGreaterThan(3 + 33);
+    // Its own outlet still goes behind it, on the left wall.
+    const behind = spots.filter((x) => x.reason === 'appliance');
+    expect(behind).toHaveLength(1);
+    expect(behind[0].at.x).toBeCloseTo(3, 6);
+  });
+
+  it('puts a light above each sink (Chief: Auto Place Outlets)', () => {
+    const fixtures: AutoFixture[] = [
+      { kind: 'base', x: 3 + 30, y: 3 + 12, rotation: 0, width: 60, depth: 24 },
+      { kind: 'sink', x: 3 + 78, y: 3 + 12, rotation: 0, width: 36, depth: 24 },
+    ];
+    const { room, edges } = setup('kitchen', fixtures);
+    const lights = planSinkLights(room, edges, ID.recessed4);
+    expect(lights).toHaveLength(1);
+    expect(lights[0].catalogId).toBe(ID.recessed4);
+    expect(lights[0].at.x).toBeCloseTo(81, 1);
+    expect(lights[0].at.y).toBeCloseTo(15, 1);
+    // Counter outlets stay clear of the sink.
+    for (const s of planRoomOutlets(room, edges, SETTINGS).filter((x) => x.reason === 'counter')) expect(Math.abs(s.at.x - 81)).toBeGreaterThanOrEqual(12);
+  });
+
+  it('moves a small single fixture just off the room label, keeping clear of the walls', () => {
+    const poly = [P(0, 0), P(116, 0), P(116, 162), P(0, 162)];
+    const label = { minX: 28, maxX: 88, minY: 70, maxY: 92 };
+    const at = clearOfLabel(P(58, 81), 10.5, label, poly);
+    // Tall room: along y, below the label.
+    expect(at.x).toBe(58);
+    expect(at.y).toBeGreaterThanOrEqual(92 + 10.5);
+    expect(162 - at.y).toBeGreaterThanOrEqual(10.5 + 12);
+    // Nothing to do when it doesn't collide.
+    expect(clearOfLabel(P(58, 20), 10.5, label, poly)).toEqual(P(58, 20));
   });
 
   it('classifies rooms like Chief Architect', () => {

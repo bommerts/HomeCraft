@@ -20,8 +20,9 @@ function scheduleKey(o: PlacedObject, m: ElecMeta | undefined): { key: string; s
   if (m?.kind === 'switch') {
     const label = switchText(o);
     const way = label.startsWith('S3') ? '3-way switch' : label.startsWith('S4') ? '4-way switch' : 'Single-pole switch';
-    const extra = m.mod === 'D' ? ', dimmer' : m.mod === 'T' ? ', timer' : '';
-    return { key: `switch:${label}`, symbol: label, description: `${way}${extra}`, order: KIND_ORDER.switch };
+    const wp = m.id === ID.switchWp;
+    const extra = m.mod === 'D' ? ', dimmer' : m.mod === 'T' ? ', timer' : wp ? ', weatherproof' : '';
+    return { key: `switch:${label}${wp ? ':wp' : ''}`, symbol: wp ? `${label} WP` : label, description: `${way}${extra}`, order: KIND_ORDER.switch };
   }
   if (m) return { key: m.id, symbol: m.code, description: m.description, order: KIND_ORDER[m.kind] };
   return { key: o.catalogId, symbol: 'L', description: item?.name ?? o.catalogId, order: KIND_ORDER.light };
@@ -29,6 +30,8 @@ function scheduleKey(o: PlacedObject, m: ElecMeta | undefined): { key: string; s
 
 /** Electrical devices and every light-giving library object. */
 function scheduled(o: PlacedObject): boolean {
+  // Added Lights are light sources, not fixtures: Chief leaves them out of schedules.
+  if (o.catalogId === ID.addedLight) return false;
   return !!elecMeta(o.catalogId) || !!catalog.get(o.catalogId)?.lights;
 }
 
@@ -42,7 +45,10 @@ registerSchedule({
       { key: 'description', label: 'Description' },
     ];
     try {
-      for (const l of getApp().store.data.levels) cols.push({ key: `level:${l.id}`, label: l.name, align: 'right' });
+      // One count column per floor that has electrical devices or lights (no empty Foundation column).
+      const data = getApp().store.data;
+      const used = new Set(data.objects.filter(scheduled).map((o) => o.levelId));
+      for (const l of data.levels) if (used.has(l.id)) cols.push({ key: `level:${l.id}`, label: l.name, align: 'right' });
     } catch {
       // No app (tests): totals only.
     }
@@ -85,7 +91,7 @@ function devices(app: App): Placed[] {
   const out: Placed[] = [];
   for (const o of app.store.data.objects) {
     const m = elecMeta(o.catalogId);
-    if (!m) continue;
+    if (!m || o.catalogId === ID.addedLight) continue;
     const a = anchorOf(o);
     out.push({ o, m, at: { x: a.x, y: a.y, z: app.store.elevation(o.levelId) + o.elevation + o.height / 2 } });
   }
@@ -129,7 +135,7 @@ export function estimateElectrical(app: App): EstimateLine[] {
     let code = `elec-${m.id}`;
     let item = m.description;
     let cost = m.cost;
-    if (m.kind === 'switch' && !m.mod) {
+    if (m.kind === 'switch' && !m.mod && m.id !== ID.switchWp) {
       const label = switchText(o);
       code = `elec-switch-${label.toLowerCase()}`;
       item = label === 'S3' ? '3-way switch, 15 A' : label === 'S4' ? '4-way switch, 15 A' : 'Single-pole switch, 15 A';

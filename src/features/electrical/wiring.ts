@@ -1,21 +1,26 @@
 // Wiring: electrical connections between devices (plan.wires), drawn as
-// dashed arcs on the 'electrical-wiring' layer like Chief Architect's
-// Electrical Connection splines. The Wire tool connects a switch to the
-// lights, fans and outlets it controls; switches that end up controlling the
-// same loads relabel themselves S3 / S4. Wires are selectable ('wire'
-// entity) and are removed with either of their devices.
+// arcs on the 'electrical-wiring' layer like Chief Architect's Electrical
+// Connection splines, in the Electrical Connection Defaults' line style. The
+// Electrical Connection tool [M p.696] connects a switch to the lights, fans
+// and outlets it controls: press on a device, drag to the next and release
+// (or click one, then the next: the alternate continuous mode). Switches that
+// end up controlling the same loads relabel themselves S3 / S4. Connections
+// are selectable ('wire' entity), have a middle handle that changes their
+// curvature (Reset Curvature restores the default ratio), an optional label,
+// and are removed with either of their devices.
 
 import { getApp, type App } from '../../core/app';
 import { frame, type DrawingBuilder } from '../../core/drawing';
-import { dist, type Vec2 } from '../../core/geometry';
+import { dist, dot, type Vec2 } from '../../core/geometry';
 import { newId, type PlacedObject, type PlanData } from '../../core/model';
 import { catalog, registerDrawer, registerEntityType, registerOverlay, registerProps, registerTool, type Field } from '../../core/registry';
 import { hitTest, SELECT_COLOR } from '../../core/render2d';
 import { formatLength } from '../../core/units';
 import { controlledLoads, switchWays, type CircuitDevice } from './circuits';
+import { ID } from './ids';
 import { elecMeta, setWayResolver, switchText } from './items';
 import { anchorLocal, REC_R } from './symbols';
-import type { Wire } from './types';
+import { electricalSettings, wireDash, type Wire } from './types';
 
 export const WIRE_COLOR = '#3a3732';
 const HILITE = '#2f7de1';
@@ -26,6 +31,7 @@ export function wiresOf(d: PlanData): Wire[] {
 
 /** Can a wire attach to this object? Electrical devices and anything that gives light. */
 export function connectable(o: PlacedObject): boolean {
+  if (o.catalogId === ID.addedLight) return false;
   return !!elecMeta(o.catalogId) || !!catalog.get(o.catalogId)?.lights;
 }
 
@@ -87,11 +93,34 @@ export function polylineLength(pts: Vec2[]): number {
   return s;
 }
 
+/** A connection's curvature: its own (edited with the middle handle) or the Connection Defaults ratio. */
+export function wireBow(d: PlanData, w: Wire): number {
+  return w.bow ?? electricalSettings(d.settings).curvature;
+}
+
+/** The point at the middle of a connection's arc. */
+export function wireMid(a: Vec2, b: Vec2, bow: number): Vec2 {
+  const [p, q] = a.x < b.x || (a.x === b.x && a.y <= b.y) ? [a, b] : [b, a];
+  const L = dist(p, q);
+  const n = L > 1e-9 ? { x: -(q.y - p.y) / L, y: (q.x - p.x) / L } : { x: 0, y: 0 };
+  return { x: (p.x + q.x) / 2 + n.x * L * bow, y: (p.y + q.y) / 2 + n.y * L * bow };
+}
+
+/** The curvature that puts the middle of the arc from a to b nearest to m. */
+export function bowThrough(a: Vec2, b: Vec2, m: Vec2): number {
+  const [p, q] = a.x < b.x || (a.x === b.x && a.y <= b.y) ? [a, b] : [b, a];
+  const L = dist(p, q);
+  if (L < 1e-9) return 0;
+  const n = { x: -(q.y - p.y) / L, y: (q.x - p.x) / L };
+  const bow = dot({ x: m.x - (p.x + q.x) / 2, y: m.y - (p.y + q.y) / 2 }, n) / L;
+  return Math.max(-1, Math.min(1, Math.round(bow * 1000) / 1000));
+}
+
 /** Length of a wire along its arc, in inches (0 if an end is missing). */
 export function wireLength(d: PlanData, w: Wire): number {
   const a = d.objects.find((o) => o.id === w.from);
   const b = d.objects.find((o) => o.id === w.to);
-  return a && b ? polylineLength(wireCurve(anchorOf(a), anchorOf(b))) : 0;
+  return a && b ? polylineLength(wireCurve(anchorOf(a), anchorOf(b), wireBow(d, w))) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -212,14 +241,18 @@ registerDrawer({
   draw(app, d, level, opts) {
     if (opts.ghost) return;
     const data = app.store.data;
+    const s = electricalSettings(data.settings);
+    const dash = wireDash(s.lineStyle);
     for (const w of wiresOf(data)) {
       if (w.levelId !== level.id) continue;
       const a = app.store.object(w.from);
       const b = app.store.object(w.to);
       if (!a || !b) continue;
-      const pts = trimEnds(wireCurve(anchorOf(a), anchorOf(b)), symbolRadius(a), symbolRadius(b));
+      const bow = wireBow(data, w);
+      const pts = trimEnds(wireCurve(anchorOf(a), anchorOf(b), bow), symbolRadius(a), symbolRadius(b));
       d.with({ layer: 'electrical-wiring', ref: { type: 'wire', id: w.id }, pick: 1 }, () => {
-        d.poly(pts, { stroke: { color: WIRE_COLOR, width: 0.9, dash: [5, 3] } });
+        d.poly(pts, { stroke: { color: s.lineColor, width: 0.9, ...(dash ? { dash } : {}) } });
+        if (s.showLabels && w.label) d.text(wireMid(anchorOf(a), anchorOf(b), bow), w.label, { size: 4.5, color: s.lineColor, bg: '#ffffff' });
       });
     }
   },
@@ -235,6 +268,30 @@ registerEntityType({
   levelOf: (app, id) => wiresOf(app.store.data).find((w) => w.id === id)?.levelId,
   remove(d, id) {
     if (d.wires) d.wires = d.wires.filter((w) => w.id !== id);
+  },
+  // Chief: a connection's vertex handle bends it (the ends stay on their devices).
+  handles(app, id) {
+    const w = wiresOf(app.store.data).find((x) => x.id === id);
+    const a = w && app.store.object(w.from);
+    const b = w && app.store.object(w.to);
+    if (!w || !a || !b) return [];
+    return [
+      {
+        p: wireMid(anchorOf(a), anchorOf(b), wireBow(app.store.data, w)),
+        kind: 'edge',
+        cursor: 'move',
+        drag: (app2) => ({
+          move(p) {
+            const d = app2.store.data;
+            const x = wiresOf(d).find((q) => q.id === id);
+            const xa = x && d.objects.find((o) => o.id === x.from);
+            const xb = x && d.objects.find((o) => o.id === x.to);
+            if (!x || !xa || !xb) return;
+            x.bow = bowThrough(anchorOf(xa), anchorOf(xb), p);
+          },
+        }),
+      },
+    ];
   },
   overlay(app, id, d) {
     const w = wiresOf(app.store.data).find((x) => x.id === id);
@@ -253,18 +310,39 @@ registerProps({
   sections(app, ref) {
     const w = wiresOf(app.store.data).find((x) => x.id === ref.id);
     if (!w) return null;
+    const edit = (fn: (x: Wire) => void): void =>
+      app.store.commit((d) => {
+        const x = wiresOf(d).find((q) => q.id === w.id);
+        if (x) fn(x);
+      });
     const fields: Field[] = [
       { kind: 'info', label: 'From', value: deviceName(app, w.from) },
       { kind: 'info', label: 'To', value: deviceName(app, w.to) },
       { kind: 'info', label: 'Length (plan)', value: formatLength(wireLength(app.store.data, w)) },
       { kind: 'button', label: 'Delete connection', danger: true, run: () => app.editor.deleteSelection() },
     ];
-    return { title: 'Electrical Connection', order: 0, fields };
+    const spline: Field[] = [
+      { kind: 'number', label: 'Curvature Ratio', value: Math.round(wireBow(app.store.data, w) * 100) / 100, min: -1, max: 1, step: 0.05, set: (v) => edit((x) => (x.bow = v)) },
+      { kind: 'button', label: 'Reset Curvature', run: () => edit((x) => delete x.bow) },
+    ];
+    const label: Field[] = [
+      { kind: 'text', label: 'Label', value: w.label ?? '', set: (v) => edit((x) => (v.trim() ? (x.label = v.trim()) : delete x.label)) },
+      {
+        kind: 'info',
+        label: 'Shown',
+        value: electricalSettings(app.store.data.settings).showLabels ? 'At the middle of the connection' : 'Hidden (Electrical Connection Defaults > Show Labels)',
+      },
+    ];
+    return [
+      { title: 'Electrical Connection', order: 0, fields },
+      { title: 'Spline', order: 1, panel: 'Spline', fields: spline },
+      { title: 'Label', order: 2, panel: 'Label', fields: label },
+    ];
   },
 });
 
 // ---------------------------------------------------------------------------
-// The Wire tool
+// The Electrical Connection tool
 
 const tool = {
   first: null as string | null,
@@ -272,15 +350,18 @@ const tool = {
   hover: null as string | null,
   mouse: null as Vec2 | null,
   star: false,
+  /** The device the mouse was pressed on, and whether the chain was already running then. */
+  press: null as { id: string; at: Vec2; chained: boolean } | null,
 };
 
 function resetTool(): void {
   tool.first = null;
   tool.from = null;
   tool.hover = null;
+  tool.press = null;
 }
 
-/** Start the Wire tool with a chain already begun at a device. */
+/** Start the Electrical Connection tool with a chain already begun at a device. */
 export function startWiringFrom(app: App, objectId: string): void {
   app.setTool('wire');
   tool.first = objectId;
@@ -295,9 +376,19 @@ function ring(d: DrawingBuilder, app: App, id: string, color: string): void {
   d.circle(anchorOf(o), symbolRadius(o) + 2 / Math.max(app.editor.zoom, 0.05), { stroke: { color, width: 2 } });
 }
 
+/** Connect `to` from the chain's current device (or its first one, home-run style). */
+function connectNext(app: App, to: string, star: boolean): void {
+  if (!tool.from || to === tool.from) return;
+  const src = star ? tool.first ?? tool.from : tool.from;
+  if (!addWire(app, src, to)) app.ui.toast('Those are already connected.');
+  if (!star) tool.from = to;
+  app.ui.refreshPanels();
+}
+
 registerTool({
   id: 'wire',
-  label: 'Wire',
+  label: 'Electrical Connection',
+  description: 'Electrical Connection: press on a switch, outlet or light, drag to the next object and release to connect them; or click one, then click the next.',
   group: 'electrical',
   menu: 'Electrical',
   order: 40,
@@ -305,8 +396,8 @@ registerTool({
   icon: '<svg viewBox="0 0 16 16"><circle cx="3" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="13" cy="5" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4.6 10.8Q6 3.5 11.2 4.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2 1.4"/></svg>',
   hint: () =>
     tool.from
-      ? 'Click each light, fan or outlet the device controls (Shift+click wires from the first device). Click empty space, right-click or Esc to finish.'
-      : 'Click a switch, then the lights, fans and outlets it controls. Two switches on the same lights become 3-way.',
+      ? 'Click (or drag to) each light, fan or outlet to connect it (Shift+click wires from the first device). Click empty space, right-click or Esc to finish.'
+      : 'Press on a switch, outlet or light, drag to the next object and release to connect them. Or click one, then click each object it controls (continuous). Two switches on the same lights become 3-way.',
   activate: () => {
     if (!tool.from) resetTool();
   },
@@ -321,20 +412,35 @@ registerTool({
       return;
     }
     const hit = deviceAt(app, e.p);
+    tool.press = null;
     if (!hit) {
       resetTool();
       return;
     }
+    const chained = !!tool.from;
     if (!tool.from) {
       tool.first = hit;
       tool.from = hit;
-      return;
+    } else if (hit !== tool.from) connectNext(app, hit, e.shift || tool.star);
+    tool.press = { id: hit, at: e.p, chained };
+  },
+  pointerUp(app, e) {
+    const press = tool.press;
+    tool.press = null;
+    if (!press || e.button !== 0) return;
+    // A click (no drag): the chain goes on from the device clicked (alternate continuous mode).
+    if (dist(press.at, e.p) * app.editor.zoom < 5) return;
+    const hit = deviceAt(app, e.p);
+    if (!hit || hit === press.id) return;
+    // Chief: press on a device, drag to the next object and release.
+    tool.first ??= press.id;
+    tool.from = press.id;
+    connectNext(app, hit, e.shift || tool.star);
+    if (!press.chained) {
+      // One drag, one connection: the next press starts a new one.
+      tool.first = null;
+      tool.from = null;
     }
-    if (hit === tool.from) return;
-    const star = e.shift || tool.star;
-    const src = star ? tool.first ?? tool.from : tool.from;
-    if (!addWire(app, src, hit)) app.ui.toast('Those are already connected.');
-    if (!star) tool.from = hit;
     app.ui.refreshPanels();
   },
   keyDown(app, e) {
@@ -353,7 +459,7 @@ registerTool({
     if (!from || !tool.mouse) return;
     const target = tool.hover ? app.store.object(tool.hover) : undefined;
     const end = target ? anchorOf(target) : tool.mouse;
-    d.poly(wireCurve(anchorOf(from), end), { stroke: { color: HILITE, width: 1.2, dash: [5, 3] } });
+    d.poly(wireCurve(anchorOf(from), end, electricalSettings(app.store.data.settings).curvature), { stroke: { color: HILITE, width: 1.2, dash: [5, 3] } });
   },
   idleProps(app) {
     const fields: Field[] = [
@@ -367,7 +473,8 @@ registerTool({
         ],
         set: (v) => (tool.star = v === 'star'),
       },
-      { kind: 'info', label: 'Started at', value: tool.from ? deviceName(app, tool.first ?? tool.from) : '— click a switch' },
+      { kind: 'info', label: 'Started at', value: tool.from ? deviceName(app, tool.first ?? tool.from) : '— press on a switch' },
+      { kind: 'button', label: 'Electrical Connection Defaults…', run: () => app.runCommand('electrical.defaults') },
     ];
     if (tool.from) fields.push({ kind: 'button', label: 'Finish (Esc)', run: () => (resetTool(), app.ui.refreshPanels()) });
     return [{ title: 'Electrical Connection', fields }];
@@ -393,7 +500,7 @@ registerOverlay({
     if (!from) return;
     const target = connectDrag.target ? app.store.object(connectDrag.target) : undefined;
     if (target) ring(d, app, target.id, HILITE);
-    d.poly(wireCurve(anchorOf(from), target ? anchorOf(target) : connectDrag.to), { stroke: { color: HILITE, width: 1.2, dash: [5, 3] } });
+    d.poly(wireCurve(anchorOf(from), target ? anchorOf(target) : connectDrag.to, electricalSettings(app.store.data.settings).curvature), { stroke: { color: HILITE, width: 1.2, dash: [5, 3] } });
   },
 });
 

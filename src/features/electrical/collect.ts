@@ -59,7 +59,7 @@ export function autoFixtures(store: PlanStore, levelId: string): AutoFixture[] {
   const out: AutoFixture[] = [];
   for (const o of store.objectsOn(levelId)) {
     const kind = classifyFixture(o);
-    if (kind) out.push({ kind, x: o.x, y: o.y, rotation: o.rotation, width: o.width, depth: o.depth });
+    if (kind) out.push({ kind, x: o.x, y: o.y, rotation: o.rotation, width: o.width, depth: o.depth, top: o.elevation + o.height });
   }
   return out;
 }

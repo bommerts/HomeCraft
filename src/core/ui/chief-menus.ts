@@ -396,9 +396,12 @@ const ELECTRICAL: MenuSpec[] = [
   X('Rope Light'),
   I('Electrical &Connection', T('wire')),
   S,
-  I('Auto Place Outl&ets', 'electrical.autoOutlets'),
+  I('Auto Place Outl&ets', ['electrical.autoOutlets', T('electrical.autoOutlets')]),
+  I('Auto Place Outlets on This &Floor', 'electrical.autoOutletsFloor'),
   I('Auto Place Lig&hts', 'electrical.autoLights'),
   I('&Delete Electrical Connections on This Floor', 'electrical.deleteWiring'),
+  S,
+  I('Electrical Defa&ults…', 'electrical.defaults'),
 ];
 
 const PLUMBING: MenuSpec[] = [
@@ -768,7 +771,7 @@ const THREE_D: MenuSpec[] = [
     X('Move Moon'),
     S,
     I('Adjust &Lights…', 'electrical.adjustLights'),
-    X('Add Lights'),
+    I('Add Li&ghts', T('add-light')),
     I('&Interior Lights', 'electrical.interiorLights'),
     I('Interior Lights On &After Sunset', 'rendering.sun.nightLights'),
     I('Turn &On All Lights on This Floor', 'electrical.lightsOn'),

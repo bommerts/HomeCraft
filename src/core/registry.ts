@@ -80,6 +80,8 @@ export interface Handle {
   p: Vec2;
   /** 'corner' squares, 'edge' diamonds, 'rotate' circles, 'move' crosses. */
   kind?: 'corner' | 'edge' | 'rotate' | 'move';
+  /** Draw as a diamond instead of Chief's square (e.g. the Electrical Connection handle). */
+  shape?: 'diamond';
   cursor?: string;
   /** Start dragging this handle; return the session. */
   drag(app: App, start: Vec2): DragSession;

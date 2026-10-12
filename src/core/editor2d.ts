@@ -1620,7 +1620,7 @@ export class PlanEditor {
       let best = Infinity;
       const click = this.planToScreen(this.selectClick);
       for (const { h, s } of items) {
-        if (h.kind !== 'edge' || h.secondary) continue;
+        if (h.kind !== 'edge' || h.secondary || h.shape) continue;
         const d = dist(s, click);
         if (d < best) {
           best = d;
@@ -1651,6 +1651,19 @@ export class PlanEditor {
         ctx.moveTo(x + dx * r, y + dy * r);
         ctx.lineTo(x - dx * r * 0.7 - dy * r, y - dy * r * 0.7 + dx * r);
         ctx.lineTo(x - dx * r * 0.7 + dy * r, y - dy * r * 0.7 - dx * r);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        continue;
+      }
+      if (h.shape === 'diamond') {
+        // A special handle (e.g. Chief's Electrical Connection handle): a diamond in the Secondary Handle Fill.
+        const r = half + 1.5;
+        ctx.fillStyle = vc.secondaryHandleFill;
+        ctx.moveTo(x + 0.5, y + 0.5 - r);
+        ctx.lineTo(x + 0.5 + r, y + 0.5);
+        ctx.lineTo(x + 0.5, y + 0.5 + r);
+        ctx.lineTo(x + 0.5 - r, y + 0.5);
         ctx.closePath();
         ctx.fill();
         ctx.stroke();

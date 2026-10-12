@@ -364,8 +364,11 @@ export const BUILD_ICONS: Record<string, string> = {
   'framing-ref-marker': c(10, 10, 4.5, C.blueL, C.blue, 1.1) + p('M10 2v16M2 10h16', 'none', C.blue, 0.9) + t(15.5, 5.5, 'R', 4.5, C.blue, 800),
   // Electrical
   outlet: outlet(),
+  'outlet-gfci': outlet() + c(15.5, 15.5, 3.6, C.green, C.paper, 0.8) + t(15.5, 17.3, 'G', 4.8, '#fff', 800),
+  'outlet-220': r(3, 2, 14, 16, C.paper, C.line, 1, 2) + c(10, 10, 5, C.greyL, C.line, 0.8) + p('M10 6.6l3.1 5.4H6.9z', C.line, C.line, 0.6),
   switch: switchPlate(),
   light: light(),
+  'add-light': c(9, 10, 3, C.yellow, C.orange, 0.9) + p('M9 3v2.4M9 14.6V17M2 10h2.4M13.6 10H16M4 5l1.7 1.7M12.3 13.3L14 15M14 5l-1.7 1.7M5.7 13.3L4 15', 'none', C.orange, 1) + plus(15.5, 15.5),
   wire: wire(),
   'electrical.autoOutlets': autoOutlets(),
   'electrical.autoLights': autoLights(),

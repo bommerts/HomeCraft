@@ -116,6 +116,10 @@ interface Def extends Omit<ElecMeta, 'id' | 'mount'> {
   model: (p: Parts, o: PlacedObject) => void;
   /** Light sources in the item's nominal size. */
   lights?: (o: PlacedObject) => LightSpec[];
+  /** Layer (default 'electrical'). */
+  layer?: string;
+  /** Extra default properties of new objects. */
+  props?: Record<string, unknown>;
 }
 
 function define(def: Def): void {
@@ -140,6 +144,7 @@ function define(def: Def): void {
   const defaultProps: Record<string, unknown> = {};
   if (def.lights) Object.assign(defaultProps, { on: true, lumens: def.lumens ?? 800, kelvin: def.kelvin ?? 2700 });
   if (def.kind === 'switch') defaultProps.autoType = true;
+  if (def.props) Object.assign(defaultProps, def.props);
   const item: CatalogItem = {
     id: def.id,
     name: def.name,
@@ -149,7 +154,7 @@ function define(def: Def): void {
     height: def.height,
     elevation: def.mount === 'wall' ? Math.max(0, (def.center ?? 14) - def.height / 2) : 0,
     mount: def.mount,
-    layer: 'electrical',
+    layer: def.layer ?? 'electrical',
     slots: def.slots,
     keywords: def.keywords,
     defaultProps: Object.keys(defaultProps).length ? defaultProps : undefined,
@@ -401,6 +406,37 @@ define({
   },
 });
 
+define({
+  id: ID.outletCeiling,
+  name: 'Ceiling Outlet',
+  category: 'Electrical/Outlets',
+  kind: 'outlet',
+  code: 'CLG',
+  description: 'Ceiling-mounted duplex receptacle in a round box (garage door opener, attic)',
+  mount: 'ceiling',
+  width: 4.5,
+  depth: 4.5,
+  height: 1.5,
+  box: 'ceiling',
+  plate: true,
+  load: true,
+  cost: 8,
+  slots: OUTLET_SLOTS,
+  keywords: [...outletKw, 'ceiling', 'garage', 'opener'],
+  symbol: sym.ceilingOutlet,
+  model(p) {
+    // Round cover against the ceiling (object top), receptacle face pointing down.
+    const H = 1.5;
+    p.cyl('plate', 2.25, 2.25, 0.2, 0, H - 0.6, 0, 32);
+    for (const x of [-0.27, 0.27]) {
+      p.box('slots', 0.07, 0.03, 0.34, x, H - 0.72, 0.62);
+      p.box('slots', 0.07, 0.03, 0.34, x, H - 0.72, -0.62);
+    }
+    p.box('plate', 1.38, 0.12, 1.15, 0, H - 0.66, 0.62);
+    p.box('plate', 1.38, 0.12, 1.15, 0, H - 0.66, -0.62);
+  },
+});
+
 function jack(p: Parts, D: number): number {
   const z = plate(p, D);
   decoraFrame(p, z, 2.25);
@@ -535,6 +571,34 @@ switchDef(ID.switch3, '3-Way Switch', 3, undefined, 6, ['3-way', 'three way', 'S
 switchDef(ID.switch4, '4-Way Switch', 4, undefined, 14, ['4-way', 'four way', 'S4'], '4-way switch, 15 A');
 switchDef(ID.switchDimmer, 'Dimmer Switch', 1, 'D', 25, ['dimmer', 'slide', 'SD'], 'LED dimmer switch, 600 W');
 switchDef(ID.switchTimer, 'Timer Switch', 1, 'T', 35, ['timer', 'countdown', 'exhaust fan'], 'Digital countdown timer switch');
+
+define({
+  id: ID.switchWp,
+  name: 'Weatherproof Switch',
+  category: 'Electrical/Switches',
+  kind: 'switch',
+  code: 'S WP',
+  description: 'Single-pole switch with weatherproof cover, 15 A',
+  mount: 'wall',
+  center: 48,
+  width: 3.6,
+  depth: 1.4,
+  height: 5.2,
+  ways: 1,
+  box: 'wall',
+  plate: true,
+  load: false,
+  cost: 14,
+  slots: { ...OUTLET_SLOTS, cover: 'paint-gray' },
+  keywords: [...switchKw, 'weatherproof', 'exterior', 'outdoor', 'WP'],
+  symbol: (d, o, L) => sym.switch(() => `${switchText(o)}wp`)(d, o, L),
+  model(p) {
+    const z0 = -1.4 / 2;
+    p.box('cover', 3.6, 5.2, 0.3, 0, 2.6, z0 + 0.15);
+    p.box('cover', 2.9, 4.4, 0.9, 0, 2.6, z0 + 0.3 + 0.45);
+    p.box('plate', 1.0, 2.2, 0.12, 0, 2.6, z0 + 1.26);
+  },
+});
 
 // ---------------------------------------------------------------------------
 // Ceiling fixtures. The ceiling's underside sits 1/2" below the object's top
@@ -1414,3 +1478,37 @@ define({
 export function isElectricalItem(catalogId: string): boolean {
   return META.has(catalogId);
 }
+
+// ---------------------------------------------------------------------------
+// Added Light (3D > Lighting > Add Lights): a light source with no fixture,
+// on the Light Sources layer, its position shown in camera views [M p.1206].
+
+define({
+  id: ID.addedLight,
+  name: 'Added Light',
+  category: 'Lighting/Light Sources',
+  kind: 'light',
+  code: 'AL',
+  description: 'Added light source (no fixture)',
+  mount: 'floor',
+  width: 6,
+  depth: 6,
+  height: 6,
+  box: 'none',
+  plate: false,
+  load: false,
+  cost: 0,
+  lumens: 1100,
+  kelvin: 3000,
+  layer: 'light-sources',
+  slots: {},
+  keywords: ['added light', 'light source', 'point light', 'lighting'],
+  props: {
+    lightSources: [{ name: 'Light 1', type: 'point', lumens: 1100, kelvin: 3000, tilt: -90, direction: 0, cutoff: 90, dropoff: 0.65, fromBase: 3, x: 0, y: 0, on: true, shadows: false, showPosition: true }],
+  },
+  symbol: sym.addedLight,
+  model: () => {
+    // No fixture: only the light (and its position crosshair) shows in 3D.
+  },
+  lights: () => [{ type: 'point', position: [0, 3, 0], lumens: 1100 }],
+});

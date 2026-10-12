@@ -1,18 +1,19 @@
 // Properties and editing behaviour of electrical devices: an "Electrical"
-// section (height to centre, switch type, what it controls, connections)
-// and a "Light" section for every light-giving library object (on/off,
-// lumens, colour temperature in Kelvin). Wall-mounted devices slide along
-// walls when dragged (they can't be resized or rotated off the wall, as in
-// Chief Architect), and every device shows a diamond handle to drag a wire.
+// section (height to centre, the wall it hangs on, switch type, what it
+// controls, connections). Light fixtures' light sources are on the LIGHT
+// DATA panel (lightdata.ts). Wall-mounted devices slide along walls when
+// dragged (they can't be resized or rotated off the wall, as in Chief
+// Architect), and switches, outlets and lights show Chief's diamond-shaped
+// Electrical Connection handle below their symbol [M p.699].
 
 import type { App } from '../../core/app';
 import { frame, type DrawingBuilder } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
 import type { PlacedObject } from '../../core/model';
+import { toolCursor } from '../../core/plan-handles';
 import { catalog, entityTypes, registerEntityType, registerProps, type DragSession, type Field, type Handle, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { elecMeta, switchText } from './items';
-import { KELVIN_PRESETS, LUMEN_PRESETS, kelvinToHex } from './photometry';
 import { anchorLocal } from './symbols';
 import { wallMount } from './tools';
 import {
@@ -79,6 +80,14 @@ registerProps({
           min: 0,
           set: (v) => editObject(app, o.id, (x) => (x.elevation = Math.max(0, v - x.height / 2))),
         });
+        if (meta) {
+          const w = o.elecWall && app.store.wall(o.elecWall.wall);
+          fields.push({
+            kind: 'info',
+            label: 'Mounted on',
+            value: w ? 'A wall: it moves with the wall and is deleted with it' : 'No wall (move it onto a wall face to attach it)',
+          });
+        }
       }
       const role = deviceRole(o);
       if (meta?.kind === 'switch') {
@@ -115,51 +124,9 @@ registerProps({
       }
       if (fields.length) out.push({ title: 'Electrical', order: 5, fields });
     }
-    if (item?.lights) out.push(lightSection(app, o));
     return out;
   },
 });
-
-function lightSection(app: App, o: PlacedObject): PropSection {
-  const item = catalog.get(o.catalogId)!;
-  let rated = 0;
-  try {
-    rated = item.lights!(o).reduce((s, l) => s + l.lumens, 0);
-  } catch {
-    rated = 800;
-  }
-  const lumens = Number.isFinite(Number(o.props?.lumens)) ? Number(o.props?.lumens) : rated;
-  const kelvin = Number.isFinite(Number(o.props?.kelvin)) ? Number(o.props?.kelvin) : 2700;
-  const kOptions = KELVIN_PRESETS.map((k) => ({ value: String(k.value), label: k.label }));
-  if (!KELVIN_PRESETS.some((k) => k.value === kelvin)) kOptions.unshift({ value: String(kelvin), label: `${kelvin} K` });
-  const lOptions = LUMEN_PRESETS.map((l) => ({ value: String(l.value), label: l.label }));
-  if (!LUMEN_PRESETS.some((l) => l.value === lumens)) lOptions.unshift({ value: String(lumens), label: `${lumens} lm` });
-  return {
-    title: 'Light',
-    order: 6,
-    fields: [
-      { kind: 'checkbox', label: 'Light on in 3D', value: o.props?.on !== false, set: (v) => setProp(app, o.id, 'on', v) },
-      { kind: 'select', label: 'Output', value: String(lumens), options: lOptions, set: (v) => setProp(app, o.id, 'lumens', Number(v)) },
-      { kind: 'number', label: 'Lumens', value: lumens, min: 0, max: 50000, step: 50, unit: 'lm', set: (v) => setProp(app, o.id, 'lumens', v) },
-      { kind: 'select', label: 'Colour temperature', value: String(kelvin), options: kOptions, set: (v) => setProp(app, o.id, 'kelvin', Number(v)) },
-      {
-        kind: 'custom',
-        label: 'Light colour',
-        render(el) {
-          const sw = document.createElement('span');
-          sw.className = 'elec-swatch';
-          sw.style.background = kelvinToHex(kelvin);
-          sw.title = `${kelvin} K`;
-          const t = document.createElement('span');
-          t.className = 'elec-swatch-label';
-          t.textContent = `${kelvin} K`;
-          el.append(sw, t);
-        },
-      },
-      { kind: 'info', label: 'Note', value: app.view3d.interiorLights ? 'Interior lights are on in 3D.' : 'Turn on 3D > Interior Lights to see it lit.' },
-    ],
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Editing behaviour (wraps the core 'object' entity type, in init)
@@ -181,19 +148,30 @@ function wallDrag(app: App, id: string): DragSession {
   };
 }
 
-/** The diamond handle that draws a wire from a selected device. */
+/** Pointer over the Electrical Connection handle: the tool's icon (Chief swaps the arrow for it). */
+const CONNECT_CURSOR = toolCursor(
+  '<svg viewBox="0 0 16 16"><circle cx="3" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="13" cy="5" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4.6 10.8Q6 3.5 11.2 4.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2 1.4"/></svg>',
+);
+
+/** Chief's diamond-shaped Electrical Connection handle, below the object's symbol (on screen). */
 function connectHandle(app: App, o: PlacedObject): Handle {
   const L = frame({ x: o.x, y: o.y }, o.rotation, !!o.mirrored);
-  const a = anchorLocal(o, wallMounted(o));
   const px = 1 / Math.max(app.editor.zoom, 0.05);
-  // Wall devices: straight out into the room. Others: off a corner, clear of the resize and rotate handles.
-  const p: Vec2 = wallMounted(o)
-    ? L({ x: a.x, y: a.y + 6 + 16 * px })
-    : L({ x: Math.min(o.width / 2, 12) + 12 * px, y: Math.min(o.depth / 2, 12) + 12 * px });
+  let p: Vec2;
+  if (wallMounted(o)) {
+    // Wall devices: just past the symbol, into the room.
+    const a = anchorLocal(o, true);
+    p = L({ x: a.x, y: a.y + 5 + 14 * px });
+  } else {
+    // Ceiling and floor objects: below the symbol on screen (plan +y), clear of its rays.
+    const r = Math.max(o.width, o.depth) / 2;
+    p = { x: o.x, y: o.y + r + 4 + 14 * px };
+  }
   return {
     p,
     kind: 'edge',
-    cursor: 'crosshair',
+    shape: 'diamond',
+    cursor: CONNECT_CURSOR,
     drag(app2, start) {
       connectDrag.active = true;
       connectDrag.from = o.id;
@@ -214,6 +192,7 @@ function connectHandle(app: App, o: PlacedObject): Handle {
           const other = d.objects.find((x) => x.id === t);
           if (!other || other.levelId !== o.levelId) return;
           if (wiresOf(d).some((w) => (w.from === o.id && w.to === t) || (w.from === t && w.to === o.id))) return;
+          // The new connection takes the Electrical Connection Defaults' curvature (no bow of its own).
           d.wires ??= [];
           d.wires.push({ id: newId('wire'), levelId: o.levelId, from: o.id, to: t });
         },

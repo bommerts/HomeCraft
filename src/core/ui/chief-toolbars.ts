@@ -214,8 +214,9 @@ export const FAMILIES: Record<string, ParentSpec> = {
   electrical: {
     family: 'family.electrical',
     label: 'Electrical',
-    children: ['outlet', 'switch', 'light', 'wire', 'electrical.autoOutlets', 'electrical.autoLights'],
-    defaults: 'electrical',
+    children: ['outlet', 'outlet-gfci', 'outlet-220', 'switch', 'light', 'add-light', 'wire', 'electrical.autoOutlets', 'electrical.autoLights'],
+    // Electrical Defaults; Electrical Connection Defaults when the Electrical Connection tool is the one double-clicked.
+    defaults: 'electrical.defaults',
   },
   dimension: {
     family: 'family.dimension',

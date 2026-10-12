@@ -10,6 +10,7 @@ export const ID = {
   outletUsb: 'el-outlet-usb',
   outletWp: 'el-outlet-wp',
   outletFloor: 'el-outlet-floor',
+  outletCeiling: 'el-outlet-ceiling',
   jackData: 'el-jack-data',
   jackPhone: 'el-jack-phone',
   jackTv: 'el-jack-tv',
@@ -18,6 +19,7 @@ export const ID = {
   switch4: 'el-switch-4way',
   switchDimmer: 'el-switch-dimmer',
   switchTimer: 'el-switch-timer',
+  switchWp: 'el-switch-wp',
   recessed4: 'el-light-recessed-4',
   recessed6: 'el-light-recessed-6',
   flush: 'el-light-flush',
@@ -43,4 +45,5 @@ export const ID = {
   meter: 'el-meter',
   bathFan: 'el-bath-fan',
   speaker: 'el-speaker',
+  addedLight: 'el-added-light',
 } as const;
