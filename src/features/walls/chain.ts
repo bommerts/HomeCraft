@@ -200,7 +200,7 @@ function wallAt(app: App, p: Vec2): EntityRef | null | undefined {
 const sameRef = (a: EntityRef, b: EntityRef): boolean => a.type === b.type && a.id === b.id;
 
 /** A plain click with a wall tool selects walls only (Chief: Selecting Similar Objects): Shift adds, Ctrl toggles; on empty space it clears the selection. */
-function selectClick(app: App, e: ToolPointer): void {
+export function selectWallClick(app: App, e: ToolPointer): void {
   const hit = wallAt(app, e.p);
   if (hit === undefined) return;
   const sel = app.selection;
@@ -421,14 +421,15 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
         return;
       }
       if (press.continuous && press.button === 0) {
-        // Alt+click: the start point; each click now adds a wall.
+        // Alt+click: the start point; each click now adds a wall (no selection stays behind the drawing).
         beginContinuous(st.from);
+        if (app.selection.length) app.select(null);
         app.editor.updateStatus();
         return;
       }
       // A plain click draws nothing (a right click is the contextual menu's).
       finish(app);
-      if (press.button === 0) selectClick(app, e);
+      if (press.button === 0) selectWallClick(app, e);
     },
     doubleClick(app, e) {
       if (st.swallowDbl) {

@@ -255,6 +255,24 @@ describe('selecting with a wall tool (Chief: Selecting Similar Objects)', () => 
   });
 });
 
+describe('curved wall tools (Chief: Start/End/On Arc)', () => {
+  it('draws from a drag and a bending click; a plain click selects a wall and starts nothing', async () => {
+    const t = await wallEditor();
+    t.drag(P(0, 0), P(240, 0));
+    const [id] = ids(t);
+    t.setTool('curved-wall');
+    t.click(P(120, 0));
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    t.click(P(0, 100));
+    expect(t.sel()).toEqual([]);
+    t.drag(P(0, 200), P(240, 200));
+    t.click(P(120, 260));
+    const facets = t.app.store.wallsOn(t.app.levelId).filter((w) => w.curve);
+    expect(facets.length).toBeGreaterThan(1);
+    expect(Math.min(...facets.flatMap((w) => [w.a.y, w.b.y]))).toBeGreaterThanOrEqual(200);
+  });
+});
+
 describe('continuous drawing (Chief: right-drag, Alt+click, Alt+drag)', () => {
   it('right-drag draws the first wall, then every click adds one from the last corner until Esc', async () => {
     const t = await wallEditor();
