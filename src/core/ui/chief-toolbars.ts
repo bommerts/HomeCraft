@@ -160,7 +160,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
       miss('roof.floatingDormer', 'Auto Floating Dormer'),
       miss('roof.gableLine', 'Gable/Roof Line'),
       'ceilings.tray',
-      miss('roof.ceilingPlane', 'Ceiling Plane'),
+      'roof.ceilingPlane',
       'roofs.deleteAuto',
       'roofs.rebuild',
       'roofs.autoRebuild',

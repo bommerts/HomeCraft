@@ -84,6 +84,7 @@ export function ceilingStructureOf(app: App, room: Room, r: ResolvedCeiling): { 
   }
   const size = String((app.store.data.settings as { ceilingJoistSize?: unknown }).ceilingJoistSize ?? '2x6');
   const depth = LUMBER_DEPTH[size] ?? 5.5;
+  if (r.followsRoof && r.ceilingPlanes) return { depth, text: 'Ceiling plane framing' };
   if (r.followsRoof || r.type === 'none') return { depth, text: 'Roof framing above' };
   return { depth, text: `${formatLength(depth)} (${size} ceiling joists)` };
 }
@@ -111,7 +112,12 @@ function ceilingFields(app: App, room: Room, roomId: string, r: ResolvedCeiling)
   fields.push({ kind: 'select', label: 'Ceiling Type', value: s.type, options: CEILING_TYPES, set: (v) => edit((spec) => (spec.type = v as CeilingType)) });
   if (s.type === 'cathedral') {
     fields.push({ kind: 'checkbox', label: 'Follow the roof above', value: s.followRoof, set: (v) => edit((spec) => (spec.followRoof = v)) });
-    if (s.followRoof && !r.hasRoof) fields.push({ kind: 'info', label: 'Note', value: 'No roof over this room yet: the ceiling uses its own pitch until a roof is built.' });
+    if (r.ceilingPlanes) {
+      const planes = r.ceilingPlanes === 1 ? 'the ceiling plane' : `${r.ceilingPlanes} ceiling planes`;
+      fields.push({ kind: 'info', label: 'Note', value: `Follows ${planes} over this room${r.hasRoof ? ' and the roof' : ''}.` });
+    } else if (s.followRoof && !r.hasRoof) {
+      fields.push({ kind: 'info', label: 'Note', value: 'No roof or ceiling plane over this room yet: the ceiling uses its own pitch until one is built.' });
+    }
   }
   if (sloped && !r.followsRoof) {
     fields.push({ kind: 'number', label: 'Pitch (in 12)', value: s.pitch, min: 0, max: 24, step: 0.5, set: (v) => edit((spec) => (spec.pitch = v)) });

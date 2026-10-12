@@ -26,6 +26,7 @@ import { sanitizePlanCeilings } from './spec';
 import { topProfileHook } from './walls';
 import './ceilings.css';
 import './draw';
+import './planes';
 import './props';
 import './estimate';
 

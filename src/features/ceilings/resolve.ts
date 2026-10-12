@@ -27,6 +27,7 @@ import {
   type RoomFrame,
   type TrayLayout,
 } from './geom';
+import { ceilingPlanePiece, ceilingPlanesOver } from './planes';
 import { CEILING_FINISH, fullSpec, type CeilingType, type FullCeilingSpec } from './spec';
 
 export interface ResolvedCeiling {
@@ -50,8 +51,10 @@ export interface ResolvedCeiling {
   coffers?: CofferLayout | null;
   /** Vaulted: the low side is at the frame's t1 instead of t0. */
   lowAtMax?: boolean;
-  /** Cathedral following roof planes. */
+  /** Cathedral following the roof planes and/or ceiling planes over the room. */
   followsRoof?: boolean;
+  /** Ceiling planes the cathedral follows. */
+  ceilingPlanes?: number;
   /** Roof planes cover the room. */
   hasRoof: boolean;
   /** Peak of a vault's or cathedral's own slope, before the roof and the floor above limit it. */
@@ -195,10 +198,12 @@ function compute(app: App, room: Room): ResolvedCeiling {
       break;
     }
     case 'cathedral': {
-      if (spec.followRoof && roof.length) {
-        // Flat Ceiling Over This Room unchecked: the ceiling is the underside of the roof.
+      const planes = spec.followRoof ? ceilingPlanesOver(app.store.data, room.levelId, room.inner).map((p) => ceilingPlanePiece(p)) : [];
+      r.ceilingPlanes = planes.length;
+      if (spec.followRoof && (roof.length || planes.length)) {
+        // Flat Ceiling Over This Room unchecked: the ceiling is the underside of the roof, or the ceiling planes under it.
         r.followsRoof = true;
-        r.field = envelopeField([...roof, ...floorCaps], base);
+        r.field = envelopeField([...roof, ...planes, ...floorCaps], base);
         r.peak = lift(r.field);
         r.ownPeak = r.peak;
       } else {
