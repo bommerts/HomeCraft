@@ -668,7 +668,8 @@ export class MaterialsListView {
     thead.append(hr);
     table.append(thead);
     const tbody = h('tbody');
-    const order = view.rows.map((r) => r.id);
+    // Rows in the order shown (by group when grouping), for Shift+click ranges.
+    const order = (prefs.group ? view.groups.flatMap((g) => g.rows) : view.rows).map((r) => r.id);
     let n = 0;
     const rowEl = (r: Row): HTMLTableRowElement => {
       n += 1;
@@ -879,10 +880,13 @@ export class MaterialsListView {
       value = r.levelIds[0] ?? '';
     }
     s.value = value;
+    // A committed choice must not hold back re-rendering (see render()).
+    s.dataset.initial = s.value;
     s.setAttribute('aria-label', `${r.item || 'Row'} ${COLUMNS[c].label}`);
     s.title = COLUMNS[c].hint;
     s.addEventListener('keydown', (e) => e.stopPropagation());
     s.addEventListener('change', () => {
+      s.dataset.initial = s.value;
       this.commitCell(r, { col: c, value: s.value }, { label: r.unit, factor: 1 });
     });
     return s;
@@ -1154,7 +1158,7 @@ export class MaterialsListView {
     const what = sel ? `${sel} selected row${sel === 1 ? '' : 's'}` : 'every row shown';
     popupMenu(anchor, [
       { label: 'Update From Master List', sub: live ? `Copy Master List prices into this plan for ${what}` : 'Not available in a Report', disabled: !live, run: () => this.fromMaster() },
-      { label: 'Update to Master List', sub: `Save the prices and information of ${what} for every plan`, run: () => this.toMaster() },
+      { label: 'Update to Master List', sub: `Save the prices and information of ${what} for every plan`, run: () => void this.toMaster() },
       { label: 'Reset to Default', sub: live ? `Clear what this plan typed for ${what}` : 'Not available in a Report', disabled: !live, separator: true, run: () => void this.resetSelected() },
       { label: 'Open Master List', sub: 'View and edit the prices shared by every plan', separator: true, run: () => this.open(undefined, 'master') },
     ]);
@@ -1166,8 +1170,11 @@ export class MaterialsListView {
     this.app.ui.toast(n ? `Updated ${n} item${n === 1 ? '' : 's'} from the Master List.` : `No Master List entries for ${all ? 'these items' : 'the selected rows'}. Use Update to Master List first.`, n ? 'success' : 'info');
   }
 
-  toMaster(): void {
-    const { rows } = this.targetRows();
+  async toMaster(): Promise<void> {
+    const { rows, all } = this.targetRows();
+    if (!rows.length) return;
+    // Chief updates the selected rows; with none selected, ask before saving the whole list.
+    if (all && rows.length > 1 && !(await this.app.ui.confirm(`No rows are selected. Save all ${rows.length} rows shown to the Master List for every plan?`, 'Save All'))) return;
     const n = addRowsToMaster(this.app, rows);
     this.app.ui.toast(n ? `Saved ${n} item${n === 1 ? '' : 's'} to the Master List.` : 'Nothing to save.', n ? 'success' : 'info');
   }

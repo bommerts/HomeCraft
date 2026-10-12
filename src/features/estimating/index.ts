@@ -193,7 +193,7 @@ registerCommand({
   menu: MENU,
   order: 31,
   enabled: listShowing,
-  run: (app) => materialsList(app).toMaster(),
+  run: (app) => void materialsList(app).toMaster(),
 });
 registerCommand({ id: 'estimating.export', label: 'Export Materials List…', menu: MENU, order: 40, run: (app) => exportDialog(app) });
 
