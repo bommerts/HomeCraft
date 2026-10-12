@@ -13,8 +13,9 @@ import { computeWallOutlines } from '../../core/geometry';
 import type { Opening, PlacedObject, PlanData, Wall } from '../../core/model';
 import { wallKindOf } from '../../core/registry';
 import { outlinePolygon } from '../walls/pieces';
+import type { AutoFiller } from './fillers';
 import { counterHoles, planCounterFootprint, planFootprint, type EdgeRole, type TaggedPoly } from './shapes';
-import { hasCountertop, kindOf, materialOf, opt, STD, type Backsplash } from './spec';
+import { hasCountertop, kindOf, materialOf, opt, propsOf, STD, type Backsplash } from './spec';
 
 /** Distance within which an edge counts as against a wall / obstacle (Chief: 3"). */
 export const AGAINST = 3;
@@ -59,6 +60,10 @@ export interface RunEnv {
   isUndercounter?(o: PlacedObject): boolean;
   /** Non-cabinet objects that clip counter overhangs (ranges, refrigerators...). */
   isAppliance?(o: PlacedObject): boolean;
+  /** Automatic fillers on the level: base fillers carry their owner's countertop. */
+  fillers?: AutoFiller[];
+  /** Custom countertops on the level: cabinets under them get no automatic countertop. */
+  customTops?: Vec2[][];
 }
 
 /** Build the environment for a level from plan data (wall outlines included). */
@@ -67,6 +72,7 @@ export function runEnv(
   levelId: string,
   isUndercounter?: (o: PlacedObject) => boolean,
   isAppliance?: (o: PlacedObject) => boolean,
+  extra: Pick<RunEnv, 'fillers' | 'customTops'> = {},
 ): RunEnv {
   const walls = plan.walls.filter((w) => w.levelId === levelId);
   const outlines = computeWallOutlines(walls);
@@ -76,7 +82,15 @@ export function runEnv(
     if (!o || wallKindOf(w).snapsObjects === false) continue;
     out.push({ wall: w, poly: outlinePolygon(w, o) });
   }
-  return { plan, levelId, walls: out, isUndercounter, isAppliance };
+  return { plan, levelId, walls: out, isUndercounter, isAppliance, ...extra };
+}
+
+/** Is a cabinet under a custom countertop (its centre inside one)? */
+export function underCustomTop(o: PlacedObject, tops: Vec2[][] | undefined): boolean {
+  if (!tops?.length) return false;
+  const pts = planFootprint(o).pts;
+  const c = pts.reduce((acc, p) => add(acc, scale(p, 1 / pts.length)), { x: 0, y: 0 });
+  return tops.some((t) => t.length >= 3 && pointInPolygon(c, t));
 }
 
 // ---------------------------------------------------------------------------
@@ -85,7 +99,10 @@ export function runEnv(
 interface Member {
   o: PlacedObject;
   poly: TaggedPoly;
+  /** Undercounter appliances and fillers: covered by the run's counter but not cabinets of it. */
   appliance: boolean;
+  /** Filler of this cabinet (shares its counter settings). */
+  fillerOf?: Member;
   bottom: number;
   thickness: number;
   material: string;
@@ -96,7 +113,7 @@ function membersOf(env: RunEnv): Member[] {
   const out: Member[] = [];
   for (const o of plan.objects) {
     if (o.levelId !== env.levelId) continue;
-    if (hasCountertop(plan, o)) {
+    if (hasCountertop(plan, o) && !underCustomTop(o, env.customTops)) {
       out.push({
         o,
         poly: planCounterFootprint(o),
@@ -119,6 +136,13 @@ function membersOf(env: RunEnv): Member[] {
       }
       out.push({ o, poly: { pts, roles }, appliance: true, bottom: o.elevation + o.height, thickness: 0, material: '' });
     }
+  }
+  // Base fillers continue their owner's counter.
+  for (const f of env.fillers ?? []) {
+    if (!f.counter) continue;
+    const owner = out.find((m) => m.o.id === f.owner && !m.appliance);
+    if (!owner) continue;
+    out.push({ o: owner.o, poly: f.poly, appliance: true, fillerOf: owner, bottom: owner.bottom, thickness: owner.thickness, material: owner.material });
   }
   return out;
 }
@@ -173,6 +197,12 @@ export function polysTouch(p: TaggedPoly, q: TaggedPoly, min = 1): boolean {
 }
 
 function compatible(a: Member, b: Member): boolean {
+  if (a.fillerOf || b.fillerOf) {
+    const f = a.fillerOf ? a : b;
+    const m = a.fillerOf ? b : a;
+    if (m.fillerOf || m.appliance) return false;
+    return Math.abs(m.bottom - f.bottom) < 0.1 && Math.abs(m.thickness - f.thickness) < 0.01 && m.material === f.material;
+  }
   if (a.appliance && b.appliance) return false;
   if (a.appliance || b.appliance) {
     const m = a.appliance ? b : a;
@@ -206,8 +236,13 @@ function group(members: Member[]): number[][] {
 }
 
 /** Ids of the cabinets in each countertop run on a level (no wall data needed). */
-export function runGroups(plan: PlanData, levelId: string, isUndercounter?: (o: PlacedObject) => boolean): string[][] {
-  const members = membersOf({ plan, levelId, walls: [], isUndercounter });
+export function runGroups(
+  plan: PlanData,
+  levelId: string,
+  isUndercounter?: (o: PlacedObject) => boolean,
+  extra: Pick<RunEnv, 'fillers' | 'customTops'> = {},
+): string[][] {
+  const members = membersOf({ plan, levelId, walls: [], isUndercounter, ...extra });
   return group(members).map((g) => g.filter((i) => !members[i].appliance).map((i) => members[i].o.id));
 }
 
@@ -452,11 +487,12 @@ function splashSegments(
   type: Backsplash,
   counterTop: number,
   wallId: string | undefined,
+  standardHeight: number = STD.fourInch,
 ): SplashSegment[] {
   const L = dist(s, e);
   if (L < 0.5 || type === 'none') return [];
   const u = scale(sub(e, s), 1 / L);
-  const base = type === 'full' ? STD.fullSplash : STD.fourInch;
+  const base = type === 'full' ? STD.fullSplash : Math.max(0.25, standardHeight);
   const limits: { s0: number; s1: number; h: number; replace: boolean }[] = [];
   // Wall cabinets above this edge set the height of a full backsplash.
   for (const o of env.plan.objects) {
@@ -553,14 +589,15 @@ export function computeRuns(env: RunEnv): CounterRun[] {
     };
     const ownerMember = (k: number): Member => {
       const m = members[g[k]];
+      if (m.fillerOf) return m.fillerOf;
       return m.appliance ? rep : m;
     };
     const decorate = (p: { a: Vec2; b: Vec2; role: EdgeRole; owner: number }): Piece => {
       const m = ownerMember(p.owner);
-      const nominal = Math.max(0, opt(plan, m.o, 'overhang'));
       const L = dist(p.a, p.b);
       const u = scale(sub(p.b, p.a), 1 / Math.max(L, 1e-9));
       const n = { x: u.y, y: -u.x };
+      const nominal = overhangToward(plan, m.o, n, p.role);
       const hit = probe(obs, add(p.a, scale(u, L / 2)), n);
       let off = p.role === 'cut' ? 0 : nominal;
       let splash = false;
@@ -619,7 +656,7 @@ export function computeRuns(env: RunEnv): CounterRun[] {
         const n = { x: u.y, y: -u.x };
         const owner = ownerMember(p.owner);
         const seg = off.segs[i];
-        for (const sp of splashSegments(env, seg.s, seg.e, n, opt(plan, owner.o, 'backsplash'), counterTop, p.wallId)) {
+        for (const sp of splashSegments(env, seg.s, seg.e, n, opt(plan, owner.o, 'backsplash'), counterTop, p.wallId, opt(plan, owner.o, 'backsplashHeight'))) {
           run.splashes.push(sp);
           run.splashArea += dist(sp.a, sp.b) * sp.height;
         }
@@ -628,6 +665,26 @@ export function computeRuns(env: RunEnv): CounterRun[] {
     if (run.shapes.length) runs.push(run);
   }
   return runs;
+}
+
+/**
+ * The countertop overhang of a cabinet toward the outward normal n of an
+ * edge: its uniform Overhang, or the per-side value (front, back, left,
+ * right in the cabinet's own, unmirrored, terms) when it has them.
+ */
+export function overhangToward(plan: PlanData, o: PlacedObject, n: Vec2, role: EdgeRole): number {
+  const uniform = Math.max(0, opt(plan, o, 'overhang'));
+  const sides = propsOf(o).overhangSides;
+  if (!sides || role === 'cut') return uniform;
+  const ux = { x: Math.cos(o.rotation), y: Math.sin(o.rotation) };
+  const uy = { x: -Math.sin(o.rotation), y: Math.cos(o.rotation) };
+  const along = dot(n, ux);
+  const across = dot(n, uy);
+  let key: 'front' | 'back' | 'left' | 'right';
+  if (Math.abs(across) >= Math.abs(along)) key = across > 0 ? 'front' : 'back';
+  else key = along > 0 !== !!o.mirrored ? 'right' : 'left';
+  const v = sides[key];
+  return v === undefined || v === null ? uniform : Math.max(0, v);
 }
 
 /** The run a cabinet belongs to, if any. */

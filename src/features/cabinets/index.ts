@@ -1,19 +1,27 @@
-// Cabinets: base, wall and full-height cabinets, islands, vanities, their
-// countertops and backsplashes (Chief Architect's cabinet tools).
+// Cabinets: base, wall and full-height cabinets, islands, vanities, fillers,
+// shelves and partitions, their countertops and backsplashes, custom
+// countertops (Chief Architect's Build > Cabinet tools).
 //
 // Every cabinet is a library object (catalog items under "Cabinets/...") with
 // options in `o.props` (see spec.ts). This module registers the catalog items,
-// the Cabinets tools (Base / Wall / Full Height / Island / Vanity) with
-// side-snapping placement, cabinet snapping while dragging, the properties
-// sections, the countertop runs (one continuous counter per group of touching
-// cabinets) in 2D and 3D, auto labels, the cabinet schedule, materials-list
-// lines and the cabinet defaults.
+// the Cabinet tools (Base / Wall / Full Height / Island / Vanity / fillers /
+// Shelf / Partition) with side-snapping placement, corner cabinets when
+// clicked into a corner and smaller cabinets in narrow spaces, cabinet (and
+// appliance) snapping while placing and dragging, the countertop runs (one
+// continuous counter per group of touching cabinets and fillers) and
+// automatic fillers in 2D and 3D, auto labels, the cabinet schedule and
+// materials-list lines. The Specification panels are in props.ts, the
+// defaults in defaults.ts, custom countertops in countertops.ts.
 
 import './cabinets.css';
+import './defaults';
+import './props';
+import './countertops';
 import type { App } from '../../core/app';
-import { drawObjectSymbol, placement } from '../../core/catalog';
+import { drawObjectSymbol, placement, placementHooks } from '../../core/catalog';
 import { DrawingBuilder, frame } from '../../core/drawing';
-import { add, labelPoint, scale, sub, type Vec2 } from '../../core/geometry';
+import { registerEditTool } from '../../core/edit-tools';
+import { add, dist, dot, labelPoint, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
 import { getMaterial } from '../../core/materials';
 import { clone, newId, type PlacedObject, type PlanData } from '../../core/model';
 import {
@@ -23,7 +31,6 @@ import {
   registerBuilder3D,
   registerCatalogItem,
   registerCommand,
-  registerDefaultsSection,
   registerDrawer,
   registerEntityType,
   registerEstimator,
@@ -32,62 +39,69 @@ import {
   registerMaterial,
   registerMigration,
   registerNormalizer,
-  registerProps,
   registerSchedule,
   registerSnapPoints,
   registerTool,
   registerToolGroup,
   type CatalogItem,
   type DragSession,
-  type Field,
+  type EstimateLine,
+  type Handle,
   type MaterialDef,
-  type PropSection,
   type Tool,
 } from '../../core/registry';
-import { formatArea, formatLength } from '../../core/units';
-import { autoLabel, displayLabel } from './labels';
-import { cabinetModel, type Exposure } from './model3d';
-import { estimateLines, scheduleRows } from './report';
-import { computeRuns, runEnv, runGroups, runOf, type CounterRun } from './runs';
-import { cornerLeg, localFootprint, planFootprint, sinkLayout } from './shapes';
-import { cabinetCorners, sideContacts, snapCabinet, type SnapEnv } from './snap';
+import { formatLength } from '../../core/units';
 import {
-  BACKSPLASH,
-  BUILTIN_DEFAULTS,
+  blindFor,
+  customTopsFor,
+  exposureOf,
+  fillersFor,
+  findObj,
+  isAppliance,
+  isBlindCorner,
+  isUndercounter,
+  planOrUndefined,
+  runsFor,
+  setApp,
+  snapEnvFor,
+  type CustomBacksplash,
+  type CustomCountertop,
+} from './context';
+import { countertopLevels, countertopMaterial, countertopHoles } from './countertops';
+import { autoLabel, displayLabel } from './labels';
+import { cabinetModel } from './model3d';
+import { frontContext, materialName, setMat, setWidth, changeKind } from './props';
+import { estimateLines, scheduleRows } from './report';
+import { runGroups } from './runs';
+import { cornerLeg, localFootprint, planFootprint, sinkLayout } from './shapes';
+import { cabinetCorners, freeSpan, overlapsAnything, sideContacts, snapCabinet } from './snap';
+import {
+  BUILTIN_FAMILY,
   cornerTypeOf,
-  DOOR_STYLES,
-  doorCount,
+  defaultsFamilyOf,
   doorStyleOf,
-  drawersOf,
-  hasCounterFamily,
-  hasCountertop,
-  HARDWARE,
-  HARDWARE_FINISHES,
+  generalValue,
   isCabinet,
   kindById,
   kindOf,
   KINDS,
-  labelOfOption,
   materialOf,
   opt,
+  placedSize,
   propsOf,
   seatingOf,
-  slotDefault,
-  type Backsplash,
-  type CabinetDefaults,
+  STD,
   type CabinetProps,
-  type DoorStyle,
-  type Family,
-  type Hardware,
   type KindSpec,
   type Slot,
 } from './spec';
-import { drawCabinetSymbol, INK } from './symbols';
+import { DOORS_LAYER, drawCabinetSymbol, INK } from './symbols';
 
 // ---------------------------------------------------------------------------
 // Layers, tool group
 
 registerLayer({ id: 'cabinets', name: 'Cabinets', group: 'Interior', order: 52, has3d: true });
+registerLayer({ id: DOORS_LAYER, name: 'Cabinets, Doors & Drawers', group: 'Interior', order: 52.5 });
 registerLayer({ id: 'cabinet-labels', name: 'Cabinet Labels', group: 'Interior', order: 53 });
 registerToolGroup({ id: 'cabinets', label: 'Cabinets', order: 50 });
 
@@ -128,99 +142,19 @@ const FALLBACKS: MaterialDef[] = [
 for (const m of FALLBACKS) if (!materialDefs.get(m.id)) registerMaterial(m);
 
 // ---------------------------------------------------------------------------
-// Helpers
-
-/** The running app (set in init); undefined before start-up, e.g. for early library thumbnails. */
-let appRef: App | null = null;
-
-function planOrUndefined(): PlanData | undefined {
-  return appRef?.store.data;
-}
-
-const findObj = (d: PlanData, id: string): PlacedObject | undefined => d.objects.find((o) => o.id === id);
-
-function catalogHay(o: PlacedObject): { hay: string; category: string } | null {
-  const it = catalog.get(o.catalogId);
-  if (!it) return null;
-  return { hay: `${it.id} ${it.name} ${(it.keywords ?? []).join(' ')}`.toLowerCase(), category: it.category.toLowerCase() };
-}
-
-/** Undercounter appliances (dishwashers, beverage fridges...) get a countertop beside a run. */
-function isUndercounter(o: PlacedObject): boolean {
-  if (isCabinet(o) || o.height > 36) return false;
-  const c = catalogHay(o);
-  return !!c && /dishwasher|under-?counter|under counter|wine (fridge|cooler)|beverage (center|fridge|cooler)|trash compactor|ice maker/.test(c.hay);
-}
-
-/** Appliances clip countertop overhangs (ranges, refrigerators). */
-function isAppliance(o: PlacedObject): boolean {
-  const c = catalogHay(o);
-  return !!c && c.category.startsWith('appliances');
-}
-
-/** Wall outline polygons on a level (via the run environment). */
-function snapEnvFor(plan: PlanData, levelId: string, ignore?: Set<string>): SnapEnv {
-  const env = runEnv(plan, levelId);
-  return { objects: plan.objects.filter((o) => o.levelId === levelId), walls: env.walls.map((w) => w.poly), settings: plan.settings, ignore };
-}
-
-// Countertop runs, cached per plan revision and level.
-let runCache: { rev: number; data: PlanData; levels: Map<string, CounterRun[]> } | null = null;
-
-export function runsFor(app: App, levelId: string): CounterRun[] {
-  const rev = app.store.revision;
-  const data = app.store.data;
-  if (!runCache || runCache.rev !== rev || runCache.data !== data) runCache = { rev, data, levels: new Map() };
-  let r = runCache.levels.get(levelId);
-  if (!r) {
-    try {
-      r = computeRuns(runEnv(data, levelId, isUndercounter, isAppliance));
-    } catch (err) {
-      console.error('Countertop runs failed', err);
-      r = [];
-    }
-    runCache.levels.set(levelId, r);
-  }
-  return r;
-}
-
-// Wall outlines per level for the running app, cached per plan revision (models ask for every cabinet).
-let wallCache: { rev: number; data: PlanData; levels: Map<string, Vec2[][]> } | null = null;
-
-function cachedSnapEnv(plan: PlanData, levelId: string): SnapEnv {
-  if (!appRef || appRef.store.data !== plan) return snapEnvFor(plan, levelId);
-  const rev = appRef.store.revision;
-  if (!wallCache || wallCache.rev !== rev || wallCache.data !== plan) wallCache = { rev, data: plan, levels: new Map() };
-  let walls = wallCache.levels.get(levelId);
-  if (!walls) {
-    walls = runEnv(plan, levelId).walls.map((w) => w.poly);
-    wallCache.levels.set(levelId, walls);
-  }
-  return { objects: plan.objects.filter((o) => o.levelId === levelId), walls, settings: plan.settings };
-}
-
-/** Which ends of a cabinet are exposed (no cabinet of its tier or wall against them), in model (unmirrored) terms. */
-function exposureOf(plan: PlanData, o: PlacedObject): Exposure {
-  const c = sideContacts(o, cachedSnapEnv(plan, o.levelId), 0.3);
-  const left = !c.left;
-  const right = !c.right;
-  return o.mirrored ? { left: right, right: left } : { left, right };
-}
-
-// ---------------------------------------------------------------------------
-// Placement (shared by the Cabinets tools and library placement)
+// Placement (shared by the Cabinet tools and library placement)
 
 /** Finish a newly placed cabinet: fit under the ceiling, orient corner/end cabinets, snap to neighbours. */
 function finishPlacement(plan: PlanData, o: PlacedObject, tol: number): void {
   const k = kindOf(o);
   if (!k) return;
   const level = plan.levels.find((l) => l.id === o.levelId);
-  if (level && o.elevation + o.height > level.height) o.height = Math.max(12, Math.round((level.height - o.elevation) * 100) / 100);
+  if (level && o.elevation + o.height > level.height) o.height = Math.max(1, Math.round((level.height - o.elevation) * 100) / 100);
   const env = snapEnvFor(plan, o.levelId);
-  if (k.type === 'corner' || k.type === 'end' || k.type === 'shelf-end') {
+  if (k.type === 'corner' || k.type === 'end' || k.type === 'shelf-end' || k.type === 'wall-corner') {
     const c = sideContacts(o, env, tol + 4);
     // Corner cabinets go into the corner (wall on the attached side); end cabinets end a run (cabinet on the attached side).
-    const want = k.type === 'corner' ? 'wall' : 'object';
+    const want = k.type === 'corner' || k.type === 'wall-corner' ? 'wall' : 'object';
     if (c.right === want && c.left !== want) o.mirrored = true;
     else if (c.left === want) delete o.mirrored;
   }
@@ -229,10 +163,18 @@ function finishPlacement(plan: PlanData, o: PlacedObject, tol: number): void {
   o.y = p.y;
 }
 
+/** Appliances bump against cabinets (and out of them) like cabinets do. */
+function bumpAppliance(plan: PlanData, o: PlacedObject, tol: number): void {
+  const env = snapEnvFor(plan, o.levelId);
+  const p = snapCabinet(o, env, { tol, push: true });
+  o.x = p.x;
+  o.y = p.y;
+}
+
 // ---------------------------------------------------------------------------
 // Catalog items
 
-const SLOTS: Record<Slot, string> = { ...BUILTIN_DEFAULTS.mat };
+const SLOTS: Record<Slot, string> = { ...BUILTIN_FAMILY.base.mat };
 
 function makeItem(k: KindSpec): CatalogItem {
   return {
@@ -245,16 +187,20 @@ function makeItem(k: KindSpec): CatalogItem {
     elevation: k.elevation,
     mount: 'floor',
     layer: 'cabinets',
-    slots: { ...SLOTS, sink: k.family === 'vanity' ? 'porcelain-white' : SLOTS.sink },
+    slots: { ...SLOTS, sink: k.family === 'vanity' ? 'porcelain-white' : SLOTS.sink, box: k.family === 'shelf' || k.family === 'partition' ? 'cabinet-white' : SLOTS.box },
     defaultProps: { _place: true, ...(k.defaultProps ?? {}) },
     keywords: [...k.keywords, 'cabinet', 'cabinets'],
     symbol(d, o, local) {
-      drawCabinetSymbol(d, planOrUndefined(), o, local);
+      const plan = planOrUndefined();
+      drawCabinetSymbol(d, plan, o, local, plan && o.levelId ? frontContext(plan, o) : {});
     },
     model(o) {
       const plan = planOrUndefined();
-      const exposure = plan && o.levelId ? exposureOf(plan, o) : undefined;
-      return cabinetModel({ plan, o, exposure }, (slot) => getMaterial(plan ? materialOf(plan, o, slot as Slot) : slotDefault(undefined, o, slot as Slot)));
+      const live = plan && o.levelId;
+      return cabinetModel(
+        { plan, o, exposure: live ? exposureOf(plan, o) : undefined, blind: live ? blindFor(plan, o) : undefined },
+        (slot) => getMaterial(plan ? materialOf(plan, o, slot as Slot) : materialOf({}, o, slot as Slot)),
+      );
     },
   };
 }
@@ -262,7 +208,7 @@ function makeItem(k: KindSpec): CatalogItem {
 for (const k of KINDS) registerCatalogItem(makeItem(k));
 
 // ---------------------------------------------------------------------------
-// 2D: countertops (under the symbols) and labels (over them)
+// 2D: countertops and fillers (under the symbols) and labels (over them)
 
 registerDrawer({
   id: 'cabinet-countertops',
@@ -283,6 +229,12 @@ registerDrawer({
         }
       }
     });
+    // Automatic fillers: drawn like their cabinets (selecting one selects the cabinet it belongs to).
+    for (const f of fillersFor(app.store.data, level.id)) {
+      d.with({ layer: 'cabinets', ref: { type: 'object', id: f.owner }, pick: 2 }, () => {
+        d.polygon(f.poly.pts, { stroke: f.family === 'wall' ? { color: INK, width: 0.9, dash: [6, 3] } : { color: INK, width: 1 }, fill: 'rgba(236,232,224,0.25)' });
+      });
+    }
   },
 });
 
@@ -320,6 +272,8 @@ function labelSpot(o: PlacedObject): { local: Vec2; size: number; bg?: boolean }
       return { local: { x: 0, y: 0 }, size: Math.min(size, 3.4) };
     case 'sink':
       return { local: { x: 0, y: d2 - 4.5 }, size: Math.min(size, 3.2), bg: true };
+    case 'filler':
+      return { local: { x: 0, y: 0 }, size: Math.min(1.8, Math.max(1, o.width * 0.45)) };
     case 'vanity': {
       const s = sinkLayout(o);
       const bw = s?.bowls[0]?.w ?? 0;
@@ -333,19 +287,25 @@ function labelSpot(o: PlacedObject): { local: Vec2; size: number; bg?: boolean }
   return front(size);
 }
 
+/** The automatic label of a cabinet in its plan (blind corners, door threshold). */
+function planLabel(plan: PlanData, o: PlacedObject): string {
+  return autoLabel(o, plan, { ...frontContext(plan, o), blindCorner: isBlindCorner(plan, o) });
+}
+
 registerDrawer({
   id: 'cabinet-labels',
   order: 52,
   draw(app, d, level, opts) {
     if (opts.ghost) return;
+    const plan = app.store.data;
     for (const o of app.store.objectsOn(level.id)) {
       const k = kindOf(o);
       if (!k || o.label) continue;
-      const text = autoLabel(o);
+      const text = planLabel(plan, o);
       if (!text) continue;
       const spot = labelSpot(o);
       const at = frame({ x: o.x, y: o.y }, o.rotation, !!o.mirrored)(spot.local);
-      let angle = o.rotation;
+      let angle = o.rotation + (k.type === 'filler' ? Math.PI / 2 : 0);
       while (angle > Math.PI / 2 + 1e-6) angle -= Math.PI;
       while (angle < -Math.PI / 2 + 1e-6) angle += Math.PI;
       d.with({ layer: 'cabinet-labels', ref: { type: 'object', id: o.id }, pick: 2 }, () => {
@@ -362,14 +322,15 @@ registerDrawer({
 });
 
 // ---------------------------------------------------------------------------
-// 3D: countertops, backsplashes, walk-through blockers
+// 3D: countertops, backsplashes, automatic fillers, walk-through blockers
 
 registerBuilder3D({
   id: 'countertops',
   order: 52,
   build(ctx) {
     const app = ctx.app;
-    for (const level of ctx.plan.levels) {
+    const plan = ctx.plan;
+    for (const level of plan.levels) {
       const elev = ctx.elevation(level.id);
       for (const r of runsFor(app, level.id)) {
         const ref = { type: 'object', id: r.rep };
@@ -385,10 +346,36 @@ registerBuilder3D({
           ctx.prism(poly, y1, y1 + sp.height, smat, { layer: 'cabinets', ref, levelId: level.id, surface: sSurface });
         }
       }
+      // Automatic fillers: a front surface (and toe kick), in their cabinet's finish.
+      for (const f of fillersFor(plan, level.id)) {
+        const owner = findObj(plan, f.owner);
+        if (!owner) continue;
+        const ref = { type: 'object', id: owner.id };
+        const door = ctx.mat(`${owner.id}:door`, materialOf(plan, owner, 'door'));
+        const box = ctx.mat(`${owner.id}:box`, materialOf(plan, owner, 'box'));
+        const a = f.front.a;
+        const b = f.front.b;
+        const L = dist(a, b);
+        if (L < 0.05) continue;
+        const u = scale(sub(b, a), 1 / L);
+        const back = { x: -u.y, y: u.x };
+        // Front at the face, T deep; toe kick set back by the toe depth.
+        const panel = (off0: number, off1: number): Vec2[] => {
+          const pts = [add(a, scale(back, off0)), add(b, scale(back, off0)), add(b, scale(back, off1)), add(a, scale(back, off1))];
+          return polygonArea(pts) < 0 ? pts.reverse() : pts;
+        };
+        const meta = { layer: 'cabinets', ref, levelId: level.id, surface: `${owner.id}:door` };
+        const y0 = elev + f.bottom + (f.family === 'wall' ? 0 : f.toe);
+        ctx.prism(panel(0, STD.doorT), y0, elev + f.top, door, meta);
+        if (f.family !== 'wall' && f.toe > 0) {
+          ctx.prism(panel(f.toeDepth, f.toeDepth + STD.side), elev + f.bottom, elev + f.bottom + f.toe, box, { ...meta, surface: `${owner.id}:box` });
+        }
+        if (f.family === 'wall') ctx.prism(panel(STD.doorT, owner.depth - STD.back), elev + f.bottom, elev + f.bottom + STD.side, box, { ...meta, surface: `${owner.id}:box` });
+      }
       // Cabinets block walking (islands, runs, tall cabinets).
       for (const o of ctx.store.objectsOn(level.id)) {
         const k = kindOf(o);
-        if (!k || k.family === 'wall') continue;
+        if (!k || k.family === 'wall' || k.family === 'shelf') continue;
         const pts = planFootprint(o).pts;
         for (let i = 0; i < pts.length; i++) {
           ctx.addBlocker({ a: pts[i], b: pts[(i + 1) % pts.length], thickness: 1, y0: elev + o.elevation, y1: elev + o.elevation + o.height + 2 });
@@ -418,7 +405,7 @@ registerNormalizer((d) => {
     const id = key.slice(0, key.length - (slot === 'countertop' ? ':countertop-run' : ':backsplash-run').length);
     const o = findObj(d, id);
     if (!o) continue;
-    const group = runGroups(d, o.levelId, isUndercounter).find((g) => g.includes(id)) ?? [id];
+    const group = runGroups(d, o.levelId, isUndercounter, { fillers: fillersFor(d, o.levelId), customTops: customTopsFor(d, o.levelId) }).find((g) => g.includes(id)) ?? [id];
     for (const mid of group) {
       const m = findObj(d, mid);
       if (!m) continue;
@@ -439,27 +426,14 @@ registerNormalizer((d) => {
 });
 
 registerMigration((d) => {
-  const s = d.settings.cabinets;
-  if (s !== undefined && (typeof s !== 'object' || s === null)) delete d.settings.cabinets;
   for (const o of d.objects) {
     const p = o.props as CabinetProps | undefined;
     if (p && '_place' in p) delete p._place;
   }
 });
 
-/** Set a slot's material on a cabinet (and drop a painted override that would hide it). */
-function setMat(d: PlanData, o: PlacedObject, slot: Slot, value: string | null): void {
-  const props = (o.props ??= {}) as CabinetProps;
-  const mat = { ...(props.mat ?? {}) };
-  if (value) mat[slot] = value;
-  else delete mat[slot];
-  if (Object.keys(mat).length) props.mat = mat;
-  else delete props.mat;
-  delete d.materials[`${o.id}:${slot}`];
-}
-
 // ---------------------------------------------------------------------------
-// Dragging cabinets: snap sides to neighbours and backs to walls
+// Dragging cabinets and appliances: snap sides to neighbours and backs to walls
 
 function cabinetDrag(app: App, id: string, start: Vec2): DragSession | null {
   const o0 = app.store.object(id);
@@ -486,409 +460,59 @@ function cabinetDrag(app: App, id: string, start: Vec2): DragSession | null {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Properties
-
-type Edit = (fn: (o: PlacedObject, d: PlanData) => void) => void;
-
-function editor(app: App, id: string): Edit {
-  return (fn) =>
-    app.store.commit((d) => {
-      const o = findObj(d, id);
-      if (o) fn(o, d);
-    });
-}
-
-function setProp<K extends keyof CabinetProps>(o: PlacedObject, key: K, value: CabinetProps[K] | undefined): void {
-  const props = (o.props ??= {}) as CabinetProps;
-  if (value === undefined) delete props[key];
-  else props[key] = value;
-}
-
-/** The value an option would have without the cabinet's own setting (kind, plan or built-in default). */
-function inherited<K extends 'toeKick' | 'crown'>(plan: PlanData, o: PlacedObject, key: K): NonNullable<CabinetProps[K]> {
-  return opt(plan, { ...o, props: { ...(o.props ?? {}), [key]: undefined } }, key);
-}
-
-/** Resize keeping the back corner on the attached (local -x) side in place. */
-function resizeAnchored(o: PlacedObject, w: number, d: number): void {
-  const f0 = frame({ x: o.x, y: o.y }, o.rotation, !!o.mirrored);
-  const corner = f0({ x: -o.width / 2, y: -o.depth / 2 });
-  const f1 = frame({ x: 0, y: 0 }, o.rotation, !!o.mirrored);
-  const off = f1({ x: -w / 2, y: -d / 2 });
-  o.x = Math.round((corner.x - off.x) * 1000) / 1000;
-  o.y = Math.round((corner.y - off.y) * 1000) / 1000;
-  o.width = w;
-  o.depth = d;
-}
-
-/** Change width keeping the side that touches a neighbour or wall in place. */
-function setWidth(d: PlanData, o: PlacedObject, w: number): void {
-  const env = snapEnvFor(d, o.levelId);
-  const c = sideContacts(o, env, 0.3);
+/** Width/depth edge handles of cabinets resize by the Resize Increment (General Cabinet Defaults) when it is chosen. */
+function incrementHandles(app: App, id: string, hs: Handle[]): Handle[] {
+  const o = app.store.object(id);
+  if (!o || !isCabinet(o) || !generalValue(app.store.data, 'useResizeIncrement')) return hs;
+  const inc = Math.max(0.0625, generalValue(app.store.data, 'resizeIncrement'));
+  const minW = generalValue(app.store.data, 'minWidth');
   const ux = { x: Math.cos(o.rotation), y: Math.sin(o.rotation) };
-  // In plan terms "left" is local -x; with mirroring the model flips but the footprint box does not.
-  const anchorRight = !!c.right && !c.left;
-  const shift = ((w - o.width) / 2) * (anchorRight ? -1 : 1);
-  const p = add({ x: o.x, y: o.y }, scale(ux, shift));
-  o.x = Math.round(p.x * 1000) / 1000;
-  o.y = Math.round(p.y * 1000) / 1000;
-  o.width = w;
-}
-
-const FAMILY_GROUPS: Record<string, string[]> = {
-  base: KINDS.filter((k) => k.family === 'base').map((k) => k.id),
-  wall: KINDS.filter((k) => k.family === 'wall').map((k) => k.id),
-  tall: KINDS.filter((k) => k.family === 'tall').map((k) => k.id),
-  vanity: KINDS.filter((k) => k.family === 'vanity' || k.type === 'linen').map((k) => k.id),
-  island: ['cab-island', ...KINDS.filter((k) => k.family === 'base').map((k) => k.id)],
-};
-
-function familyChoices(k: KindSpec): string[] {
-  return FAMILY_GROUPS[k.family] ?? [k.id];
-}
-
-/** Switch a cabinet to another kind (keeps its width where sensible, style and finish). */
-function changeKind(o: PlacedObject, next: KindSpec): void {
-  const prev = kindOf(o);
-  const props = (o.props ??= {}) as CabinetProps;
-  for (const [key, val] of Object.entries(prev?.defaultProps ?? {})) {
-    if ((props as Record<string, unknown>)[key] === val) delete (props as Record<string, unknown>)[key];
-  }
-  for (const [key, val] of Object.entries(next.defaultProps ?? {})) {
-    if ((props as Record<string, unknown>)[key] === undefined) (props as Record<string, unknown>)[key] = val;
-  }
-  o.catalogId = next.id;
-  const square = next.type === 'corner' || next.type === 'wall-corner' || prev?.type === 'corner' || prev?.type === 'wall-corner';
-  if (square || prev?.family !== next.family || o.width < Math.min(...next.widths) || o.width > Math.max(...next.widths)) o.width = next.width;
-  o.depth = next.depth;
-  o.height = next.height;
-  o.elevation = next.elevation ?? 0;
-}
-
-function lengthOptions(values: number[], current: number): { value: string; label: string }[] {
-  const out = values.map((v) => ({ value: String(v), label: formatLength(v) }));
-  if (!values.some((v) => Math.abs(v - current) < 0.01)) out.push({ value: String(current), label: `${formatLength(current)} (custom)` });
-  return out;
-}
-
-function defaultLabel<T extends string>(list: { value: T; label: string }[], v: T): string {
-  return `Default (${labelOfOption(list, v).replace(/ \(.*\)$/, '')})`;
-}
-
-function cabinetSections(app: App, o: PlacedObject): PropSection[] {
-  const k = kindOf(o)!;
-  const plan = app.store.data;
-  const edit = editor(app, o.id);
-  const p = propsOf(o);
-  const sections: PropSection[] = [];
-  const defaults = plan.settings.cabinets ?? {};
-
-  // ---- Cabinet
-  const f: Field[] = [];
-  f.push({ kind: 'info', label: 'Auto label', value: o.label ? `${autoLabel(o)} (the Label above overrides it)` : autoLabel(o) });
-  const choices = familyChoices(k);
-  if (choices.length > 1) {
-    f.push({
-      kind: 'select',
-      label: 'Cabinet type',
-      value: k.id,
-      options: choices.map((id) => ({ value: id, label: kindById(id)!.name })),
-      set: (v) => {
-        const next = kindById(v);
-        if (next && next.id !== k.id) edit((x) => changeKind(x, next));
+  const uy = { x: -Math.sin(o.rotation), y: Math.cos(o.rotation) };
+  const c = { x: o.x, y: o.y };
+  return hs.map((h) => {
+    if (h.kind !== 'edge') return h;
+    const rel = sub(h.p, c);
+    const axis: 'x' | 'y' = Math.abs(dot(rel, ux)) > Math.abs(dot(rel, uy)) ? 'x' : 'y';
+    const u = axis === 'x' ? ux : uy;
+    const sign = dot(rel, u) >= 0 ? 1 : -1;
+    const size = axis === 'x' ? o.width : o.depth;
+    const fixed = add(c, scale(u, (-sign * size) / 2));
+    return {
+      ...h,
+      drag: (a, start) => {
+        const s = h.drag(a, start);
+        return {
+          move(p, e) {
+            s.move(p, e);
+            const o2 = findObj(app.store.data, id);
+            if (!o2) return;
+            const along = axis === 'x' ? o2.width : o2.depth;
+            const r = Math.max(axis === 'x' ? Math.max(inc, minW) : inc, Math.round(along / inc) * inc);
+            const center = add(fixed, scale(u, (sign * r) / 2));
+            if (axis === 'x') o2.width = r;
+            else o2.depth = r;
+            o2.x = Math.round(center.x * 1000) / 1000;
+            o2.y = Math.round(center.y * 1000) / 1000;
+          },
+          end: s.end,
+        };
       },
-    });
-  }
-  f.push({
-    kind: 'select',
-    label: 'Standard width',
-    value: String(o.width),
-    options: lengthOptions(k.widths, o.width),
-    set: (v) => edit((x, d) => setWidth(d, x, Number(v))),
+    };
   });
-  if (k.heights) {
-    f.push({
-      kind: 'select',
-      label: 'Standard height',
-      value: String(o.height),
-      options: lengthOptions(k.heights, o.height),
-      set: (v) => edit((x) => (x.height = Number(v))),
-    });
-  }
-  if (k.type === 'corner') {
-    f.push({
-      kind: 'select',
-      label: 'Corner type',
-      value: p.cornerType ?? 'lazy-susan',
-      options: [
-        { value: 'lazy-susan', label: 'Lazy Susan (L-shaped)' },
-        { value: 'blind', label: 'Blind corner' },
-      ],
-      set: (v) =>
-        edit((x) => {
-          setProp(x, 'cornerType', v as CabinetProps['cornerType']);
-          // Keep the corner (back, attached side) where it is.
-          if (v === 'blind') resizeAnchored(x, Math.max(x.width, 42), 24);
-          else resizeAnchored(x, 36, 36);
-        }),
-    });
-  }
-  if (k.type === 'sink') {
-    f.push({
-      kind: 'select',
-      label: 'Sink',
-      value: p.sink ?? 'double',
-      options: [
-        { value: 'single', label: 'Single bowl (drop-in)' },
-        { value: 'double', label: 'Double bowl (drop-in)' },
-        { value: 'undermount', label: 'Undermount' },
-        { value: 'farmhouse', label: 'Farmhouse (apron front)' },
-        { value: 'none', label: 'None' },
-      ],
-      set: (v) => edit((x) => setProp(x, 'sink', v as CabinetProps['sink'])),
-    });
-  }
-  if (k.family === 'vanity') {
-    f.push({
-      kind: 'select',
-      label: k.type === 'vanity-double' ? 'Sinks' : 'Sink',
-      value: p.vanitySink ?? 'undermount',
-      options: [
-        { value: 'undermount', label: 'Undermount oval' },
-        { value: 'integrated', label: 'Integrated top' },
-        { value: 'vessel', label: 'Vessel bowl' },
-        { value: 'none', label: 'None' },
-      ],
-      set: (v) => edit((x) => setProp(x, 'vanitySink', v as CabinetProps['vanitySink'])),
-    });
-  }
-  if (k.type === 'island') {
-    f.push({
-      kind: 'select',
-      label: 'In the top',
-      value: p.fixture ?? 'none',
-      options: [
-        { value: 'none', label: 'Nothing (prep / seating)' },
-        { value: 'sink', label: 'Sink' },
-        { value: 'cooktop', label: 'Cooktop' },
-      ],
-      set: (v) => edit((x) => setProp(x, 'fixture', v as CabinetProps['fixture'])),
-    });
-    if (p.fixture === 'sink') {
-      f.push({
-        kind: 'select',
-        label: 'Sink',
-        value: p.sink && p.sink !== 'farmhouse' && p.sink !== 'none' ? p.sink : 'undermount',
-        options: [
-          { value: 'undermount', label: 'Undermount' },
-          { value: 'single', label: 'Single bowl (drop-in)' },
-          { value: 'double', label: 'Double bowl (drop-in)' },
-        ],
-        set: (v) => edit((x) => setProp(x, 'sink', v as CabinetProps['sink'])),
-      });
-    }
-    f.push({ kind: 'length', label: 'Seating overhang', value: seatingOf(o), min: 0, max: Math.max(0, o.depth - 12), set: (v) => edit((x) => setProp(x, 'seating', Math.max(0, v))) });
-  }
-  if (sinkLayout(o)) f.push({ kind: 'checkbox', label: 'Faucet', value: p.faucet !== false, set: (v) => edit((x) => setProp(x, 'faucet', v ? undefined : false)) });
-  if (k.type === 'wall-microwave') f.push({ kind: 'checkbox', label: 'Over-the-range microwave', value: p.microwave !== false, set: (v) => edit((x) => setProp(x, 'microwave', v)) });
-  if (k.type === 'fridge') f.push({ kind: 'length', label: 'Panel thickness', value: p.panel ?? 1.5, min: 0.5, max: 3, set: (v) => edit((x) => setProp(x, 'panel', v)) });
-  if (k.family !== 'wall' && k.type !== 'fridge') {
-    f.push({ kind: 'checkbox', label: 'Toe kick', value: opt(plan, o, 'toeKick'), set: (v) => edit((x) => setProp(x, 'toeKick', v === inherited(plan, x, 'toeKick') ? undefined : v)) });
-  }
-  if (k.family === 'wall' || k.family === 'tall') {
-    f.push({ kind: 'checkbox', label: 'Crown molding', value: opt(plan, o, 'crown'), set: (v) => edit((x) => setProp(x, 'crown', v === inherited(plan, x, 'crown') ? undefined : v)) });
-  }
-  if (k.family === 'wall') f.push({ kind: 'checkbox', label: 'Light rail', value: !!p.lightRail, set: (v) => edit((x) => setProp(x, 'lightRail', v || undefined)) });
-  sections.push({ title: 'Cabinet', order: 1, fields: f });
-
-  // ---- Doors & drawers
-  const fixedOpen = k.type === 'shelf-end' || k.type === 'wall-open';
-  const df: Field[] = [];
-  if (fixedOpen) df.push({ kind: 'info', label: 'Front', value: 'Open shelves' });
-  else {
-    df.push({
-      kind: 'select',
-      label: 'Door style',
-      value: p.doorStyle ?? '',
-      options: [{ value: '', label: defaultLabel(DOOR_STYLES, kindOf(o)?.defaultProps?.doorStyle ?? defaults.doorStyle ?? BUILTIN_DEFAULTS.doorStyle) }, ...DOOR_STYLES],
-      set: (v) => edit((x) => setProp(x, 'doorStyle', (v || undefined) as DoorStyle | undefined)),
-    });
-    if (k.type !== 'drawer' && k.type !== 'corner') {
-      df.push({
-        kind: 'select',
-        label: 'Doors',
-        value: String(p.doors ?? 'auto'),
-        options: [
-          { value: 'auto', label: 'Auto (2 from 24" wide)' },
-          { value: '1', label: 'One door' },
-          { value: '2', label: 'Two doors' },
-        ],
-        set: (v) => edit((x) => setProp(x, 'doors', v === 'auto' ? undefined : (Number(v) as 1 | 2))),
-      });
-    }
-    const openingW = k.type === 'fridge' ? o.width - 3 : o.width;
-    if (doorCount(o, openingW) === 1 && k.type !== 'corner' && k.type !== 'end' && k.type !== 'drawer') {
-      df.push({
-        kind: 'select',
-        label: 'Hinge side',
-        value: p.hinge ?? 'right',
-        options: [
-          { value: 'left', label: 'Left' },
-          { value: 'right', label: 'Right' },
-        ],
-        set: (v) => edit((x) => setProp(x, 'hinge', v as 'left' | 'right')),
-      });
-    }
-    if (k.type === 'base' || k.type === 'drawer' || k.type === 'island') {
-      df.push({
-        kind: 'number',
-        label: 'Drawers',
-        value: drawersOf(o),
-        min: k.type === 'drawer' ? 1 : 0,
-        max: 4,
-        step: 1,
-        set: (v) =>
-          edit((x) => {
-            const n = Math.max(k.type === 'drawer' ? 1 : 0, Math.min(4, Math.round(v)));
-            setProp(x, 'drawers', n === drawersOf({ ...x, props: { ...(x.props ?? {}), drawers: undefined } }) ? undefined : n);
-          }),
-      });
-    }
-    df.push({
-      kind: 'select',
-      label: 'Hardware',
-      value: p.hardware ?? '',
-      options: [{ value: '', label: defaultLabel(HARDWARE, defaults.hardware ?? BUILTIN_DEFAULTS.hardware) }, ...HARDWARE],
-      set: (v) => edit((x) => setProp(x, 'hardware', (v || undefined) as Hardware | undefined)),
-    });
-    if (opt(plan, o, 'hardware') !== 'none') {
-      const cur = p.mat?.hardware ?? '';
-      df.push({
-        kind: 'select',
-        label: 'Hardware finish',
-        value: cur,
-        options: [
-          { value: '', label: `Default (${materialName(defaults.mat?.hardware ?? BUILTIN_DEFAULTS.mat.hardware)})` },
-          ...HARDWARE_FINISHES,
-          ...(cur && !HARDWARE_FINISHES.some((h) => h.value === cur) ? [{ value: cur, label: materialName(cur) }] : []),
-        ],
-        set: (v) => edit((x, d) => setMat(d, x, 'hardware', v || null)),
-      });
-    }
-  }
-  sections.push({ title: 'Doors & Drawers', order: 2, fields: df });
-
-  // ---- Countertop & backsplash
-  if (hasCounterFamily(k)) {
-    const cf: Field[] = [];
-    const on = hasCountertop(plan, o);
-    cf.push({ kind: 'checkbox', label: 'Countertop', value: on, set: (v) => edit((x) => setProp(x, 'countertop', v ? undefined : false)) });
-    if (on) {
-      const run = runOf(runsFor(app, o.levelId), o.id);
-      const runIds = run?.members ?? [o.id];
-      const forRun = (fn: (m: PlacedObject, d: PlanData) => void): void =>
-        app.store.commit((d) => {
-          for (const id of runIds) {
-            const m = findObj(d, id);
-            if (m) fn(m, d);
-          }
-        });
-      if (run && run.members.length > 1) {
-        cf.push({ kind: 'info', label: 'Run', value: `${run.members.length} cabinets, ${formatArea(run.area)}` });
-      } else if (run) cf.push({ kind: 'info', label: 'Area', value: formatArea(run.area) });
-      cf.push({
-        kind: 'material',
-        label: runIds.length > 1 ? 'Material (whole run)' : 'Material',
-        value: p.mat?.countertop ?? plan.materials[`${o.id}:countertop`] ?? null,
-        set: (v) => forRun((m, d) => setMat(d, m, 'countertop', v)),
-      });
-      cf.push({
-        kind: 'length',
-        label: 'Thickness',
-        value: opt(plan, o, 'counterThickness'),
-        min: 0.5,
-        max: 6,
-        set: (v) => forRun((m) => setProp(m, 'counterThickness', v)),
-      });
-      cf.push({ kind: 'length', label: 'Overhang', value: opt(plan, o, 'overhang'), min: 0, max: 24, set: (v) => edit((x) => setProp(x, 'overhang', v)) });
-      cf.push({
-        kind: 'select',
-        label: 'Backsplash',
-        value: p.backsplash ?? '',
-        options: [{ value: '', label: defaultLabel(BACKSPLASH, defaults.backsplash ?? BUILTIN_DEFAULTS.backsplash) }, ...BACKSPLASH],
-        set: (v) => forRun((m) => setProp(m, 'backsplash', (v || undefined) as Backsplash | undefined)),
-      });
-      if (opt(plan, o, 'backsplash') !== 'none') {
-        cf.push({
-          kind: 'material',
-          label: runIds.length > 1 ? 'Backsplash material (run)' : 'Backsplash material',
-          value: p.mat?.backsplash ?? plan.materials[`${o.id}:backsplash`] ?? null,
-          set: (v) => forRun((m, d) => setMat(d, m, 'backsplash', v)),
-        });
-      }
-    }
-    sections.push({ title: 'Countertop & Backsplash', order: 3, fields: cf });
-  }
-
-  // ---- Finish
-  const ff: Field[] = [
-    {
-      kind: 'material',
-      label: 'Cabinet finish',
-      value: p.mat?.door ?? plan.materials[`${o.id}:door`] ?? null,
-      set: (v) =>
-        edit((x, d) => {
-          setMat(d, x, 'door', v);
-          setMat(d, x, 'box', v);
-        }),
-    },
-    {
-      kind: 'button',
-      label: 'Apply style & finish to all cabinets',
-      run: () => {
-        const src = clone(o);
-        app.store.commit((d) => {
-          for (const m of d.objects) {
-            if (m.id === src.id || !isCabinet(m)) continue;
-            const sp = propsOf(src);
-            const fixed = kindOf(m)?.type === 'shelf-end' || kindOf(m)?.type === 'wall-open';
-            if (!fixed) setProp(m, 'doorStyle', sp.doorStyle);
-            setProp(m, 'hardware', sp.hardware);
-            for (const slot of ['door', 'box', 'hardware'] as Slot[]) setMat(d, m, slot, sp.mat?.[slot] ?? d.materials[`${src.id}:${slot}`] ?? null);
-          }
-        });
-        app.ui.toast('Style and finish applied to every cabinet.', 'success');
-      },
-    },
-  ];
-  sections.push({ title: 'Finish', order: 4, fields: ff });
-  return sections;
 }
-
-function materialName(id: string): string {
-  return materialDefs.get(id)?.name ?? id;
-}
-
-registerProps({
-  id: 'cabinets',
-  type: 'object',
-  order: 1,
-  sections(app, ref) {
-    const o = app.store.object(ref.id);
-    if (!o || !isCabinet(o)) return null;
-    return cabinetSections(app, o);
-  },
-});
 
 // ---------------------------------------------------------------------------
-// Tools: Base, Wall, Full Height, Island, Vanity
+// Tools: Base, Wall, Full Height, Island, Vanity, fillers, Shelf, Partition
+
+/** The Cabinet tools snap their own placements (the library placement hook leaves them alone). */
+let toolPlacing = false;
 
 interface PlaceState {
   itemId: string;
   rotation: number;
   width: number | null;
   preview: PlacedObject | null;
+  ok: boolean;
 }
 
 const ICONS: Record<string, string> = {
@@ -897,25 +521,132 @@ const ICONS: Record<string, string> = {
   tall: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="3.5" y="1.5" width="9" height="13" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M3.5 1.5l9 13M12.5 1.5l-9 13" stroke="currentColor" stroke-width="0.8"/></svg>',
   island: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1" y="3.5" width="14" height="9" rx="0.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M2.5 9h11" stroke="currentColor" stroke-width="0.9" stroke-dasharray="1.6 1.2"/></svg>',
   vanity: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="4" width="13" height="8.5" fill="none" stroke="currentColor" stroke-width="1.2"/><ellipse cx="8" cy="8.6" rx="3.4" ry="2.3" fill="none" stroke="currentColor" stroke-width="1"/></svg>',
+  filler: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1" y="4.5" width="5" height="8" fill="none" stroke="currentColor" stroke-width="1"/><rect x="10" y="4.5" width="5" height="8" fill="none" stroke="currentColor" stroke-width="1"/><rect x="6.6" y="4.5" width="2.8" height="8" fill="currentColor" fill-opacity=".35" stroke="currentColor" stroke-width="1.1"/></svg>',
+  wallFiller: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1" y="4.5" width="5" height="7" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="1.8 1.2"/><rect x="10" y="4.5" width="5" height="7" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="1.8 1.2"/><rect x="6.6" y="4.5" width="2.8" height="7" fill="currentColor" fill-opacity=".35" stroke="currentColor" stroke-width="1.1"/></svg>',
+  tallFiller: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="1.5" width="4.5" height="13" fill="none" stroke="currentColor" stroke-width="1"/><rect x="10" y="1.5" width="4.5" height="13" fill="none" stroke="currentColor" stroke-width="1"/><rect x="6.6" y="1.5" width="2.8" height="13" fill="currentColor" fill-opacity=".35" stroke="currentColor" stroke-width="1.1"/></svg>',
+  shelf: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.5 3v10M14.5 3v10" stroke="currentColor" stroke-width="1"/><path d="M1.5 6.5h13M1.5 10.5h13" stroke="currentColor" stroke-width="1.8"/></svg>',
+  partition: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="6.5" y="1.5" width="3" height="13" fill="currentColor" fill-opacity=".3" stroke="currentColor" stroke-width="1.1"/><path d="M1.5 14.5h13" stroke="currentColor" stroke-width="1"/></svg>',
 };
 
-function cabinetTool(spec: { id: string; label: string; family: string; items: string[]; key?: string; order: number; icon: string }): Tool {
-  const st: PlaceState = { itemId: spec.items[0], rotation: 0, width: null, preview: null };
+interface ToolSpec {
+  id: string;
+  label: string;
+  items: string[];
+  key?: string;
+  order: number;
+  icon: string;
+  /** Status bar hint (after "Click to place a <item>"). */
+  how: string;
+  /** Stands free: no wall snapping (islands). */
+  freestanding?: boolean;
+  /** Clicking into an inside wall corner makes this corner cabinet. */
+  corner?: string;
+  description?: string;
+}
+
+/** An inside wall corner near the side of a cabinet backed onto a wall: true when p is close to it. */
+function nearCorner(plan: PlanData, o: PlacedObject, p: Vec2): boolean {
+  const env = snapEnvFor(plan, o.levelId);
+  const c = sideContacts(o, { ...env, objects: [] }, 4);
+  if (!c.left && !c.right) return false;
+  const ux = { x: Math.cos(o.rotation), y: Math.sin(o.rotation) };
+  const along = dot(sub(p, { x: o.x, y: o.y }), ux);
+  // Within half a standard cabinet of the wall on the side that touches one.
+  const fromLeft = along + o.width / 2;
+  const fromRight = o.width / 2 - along;
+  return (c.left === 'wall' && fromLeft <= 12) || (c.right === 'wall' && fromRight <= 12);
+}
+
+function cabinetTool(spec: ToolSpec): Tool {
+  const st: PlaceState = { itemId: spec.items[0], rotation: 0, width: null, preview: null, ok: true };
   const item = (): CatalogItem | undefined => catalog.get(st.itemId);
-  const compute = (app: App, p: Vec2): PlacedObject | null => {
-    const it = item();
-    if (!it) return null;
-    const r = placement(app, it, p, st.rotation);
-    const o: PlacedObject = { ...r.o };
+  const sized = (app: App, it: CatalogItem, p: Vec2): PlacedObject => {
+    const k = kindById(it.id)!;
+    let o: PlacedObject;
+    if (spec.freestanding) {
+      o = { id: 'preview', levelId: app.level().id, catalogId: it.id, x: Math.round(p.x), y: Math.round(p.y), rotation: st.rotation, width: it.width, depth: it.depth, height: it.height, elevation: it.elevation ?? 0, props: clone(it.defaultProps ?? {}) };
+    } else o = { ...placement(app, it, p, st.rotation).o };
+    const size = placedSize(app.store.data, k);
+    {
+      // New cabinets take the size of their family defaults (keeping the back against the wall).
+      const uy = { x: -Math.sin(o.rotation), y: Math.cos(o.rotation) };
+      const back = sub({ x: o.x, y: o.y }, scale(uy, o.depth / 2));
+      o.width = size.width;
+      o.height = size.height;
+      o.elevation = size.elevation;
+      if (!spec.freestanding && Math.abs(size.depth - o.depth) > 1e-6) {
+        const c = add(back, scale(uy, size.depth / 2));
+        o.x = Math.round(c.x * 100) / 100;
+        o.y = Math.round(c.y * 100) / 100;
+      }
+      o.depth = size.depth;
+    }
     if (st.width) o.width = st.width;
     delete (o.props as CabinetProps | undefined)?._place;
-    const tol = Math.max(3, Math.min(10, 12 / Math.max(app.editor.zoom, 0.05)));
-    finishPlacement(app.store.data, o, tol);
     return o;
+  };
+  const compute = (app: App, p: Vec2): { o: PlacedObject; ok: boolean } | null => {
+    toolPlacing = true;
+    try {
+      return computeIn(app, p);
+    } finally {
+      toolPlacing = false;
+    }
+  };
+  const computeIn = (app: App, p: Vec2): { o: PlacedObject; ok: boolean } | null => {
+    let it = item();
+    if (!it) return null;
+    const tol = Math.max(3, Math.min(10, 12 / Math.max(app.editor.zoom, 0.05)));
+    const plan = app.store.data;
+    let o = sized(app, it, p);
+    finishPlacement(plan, o, tol);
+    // Clicking into an inside wall corner with a standard cabinet makes a corner cabinet [M p.664].
+    if (spec.corner && kindOf(o)?.standard && !st.width && nearCorner(plan, o, p)) {
+      const cornerItem = catalog.get(spec.corner);
+      if (cornerItem) {
+        const c = sized(app, cornerItem, p);
+        finishPlacement(plan, c, tol);
+        const env = snapEnvFor(plan, c.levelId);
+        const sc = sideContacts(c, env, 0.5);
+        if ((sc.left === 'wall' || sc.right === 'wall') && !overlapsAnything(c, env)) {
+          o = c;
+          it = cornerItem;
+        }
+      }
+    }
+    // Too little room: a narrower cabinet, a multiple of the Resize Increment, down to the Minimum Cabinet Width [M p.651].
+    const env = snapEnvFor(plan, o.levelId);
+    let ok = true;
+    if (overlapsAnything(o, env)) {
+      const ux = { x: Math.cos(o.rotation), y: Math.sin(o.rotation) };
+      const span = freeSpan(o, env, dot(p, ux));
+      const inc = Math.max(0.0625, generalValue(plan, 'resizeIncrement'));
+      const minW = generalValue(plan, 'minWidth');
+      if (span && Number.isFinite(span[0]) && Number.isFinite(span[1])) {
+        const room = span[1] - span[0];
+        const k = kindOf(o)!;
+        const w = k.type === 'filler' ? room : Math.floor((room + 1e-6) / inc) * inc;
+        if (w >= Math.min(minW, k.type === 'filler' ? 0.25 : minW) && w < o.width) {
+          // Butt the smaller cabinet against the side nearer the click.
+          const at = dot(p, ux);
+          const lo = at - span[0] <= span[1] - at ? span[0] : span[1] - w;
+          const along = dot({ x: o.x, y: o.y }, ux);
+          const shift = lo + w / 2 - along;
+          o.x = Math.round((o.x + ux.x * shift) * 1000) / 1000;
+          o.y = Math.round((o.y + ux.y * shift) * 1000) / 1000;
+          o.width = w;
+        } else ok = false;
+      } else ok = false;
+    }
+    return { o, ok };
   };
   const rotate = (app: App, dir: 1 | -1): void => {
     st.rotation = Math.atan2(Math.sin(st.rotation + (dir * Math.PI) / 2), Math.cos(st.rotation + (dir * Math.PI) / 2));
-    if (st.preview) st.preview = compute(app, { x: st.preview.x, y: st.preview.y });
+    if (st.preview) {
+      const r = compute(app, { x: st.preview.x, y: st.preview.y });
+      st.preview = r?.o ?? null;
+      st.ok = r?.ok ?? true;
+    }
   };
   return {
     id: spec.id,
@@ -925,8 +656,9 @@ function cabinetTool(spec: { id: string; label: string; family: string; items: s
     key: spec.key,
     order: spec.order,
     icon: spec.icon,
+    description: spec.description,
     cursor: 'copy',
-    hint: () => `Click to place a ${item()?.name ?? 'cabinet'}: it backs onto the nearest wall and butts against neighbouring cabinets. R rotates; double-click the Cabinet button for Cabinet Defaults. Esc ends.`,
+    hint: () => `Click to place ${/^[aeiou]/i.test(item()?.name ?? 'c') ? 'an' : 'a'} ${item()?.name ?? 'cabinet'}: ${spec.how} R rotates 90°; double-click the Cabinet button for Cabinet Defaults. Esc ends.`,
     activate(app) {
       if (!catalog.get(st.itemId)) st.itemId = spec.items[0];
       st.preview = null;
@@ -936,18 +668,26 @@ function cabinetTool(spec: { id: string; label: string; family: string; items: s
       st.preview = null;
     },
     pointerMove(app, e) {
-      st.preview = compute(app, e.p);
+      const r = compute(app, e.p);
+      st.preview = r?.o ?? null;
+      st.ok = r?.ok ?? true;
     },
     pointerDown(app, e) {
       if (e.button !== 0) {
         app.setTool('select');
         return;
       }
-      const o = compute(app, e.p);
-      if (!o) return;
-      const placed: PlacedObject = { ...clone(o), id: newId('obj') };
+      const r = compute(app, e.p);
+      if (!r) return;
+      if (!r.ok) {
+        app.ui.toast(`There is no room for a cabinet here (Minimum Cabinet Width ${formatLength(generalValue(app.store.data, 'minWidth'))}).`, 'error');
+        return;
+      }
+      const placed: PlacedObject = { ...clone(r.o), id: newId('obj') };
       app.store.commit((d) => d.objects.push(placed));
-      st.preview = compute(app, e.p);
+      const n = compute(app, e.p);
+      st.preview = n?.o ?? null;
+      st.ok = n?.ok ?? true;
     },
     keyDown(app, e) {
       if (e.key === 'Escape') {
@@ -970,21 +710,29 @@ function cabinetTool(spec: { id: string; label: string; family: string; items: s
         d.add(p);
       }
       const pts = planFootprint(o).pts;
-      d.polygon(pts, { fill: 'rgba(47,125,225,0.10)', stroke: { color: '#2f7de1', dash: [5, 3] } });
-      d.text(labelPoint(pts), autoLabel(o), { px: 11, bold: true, color: '#2f7de1', bg: 'rgba(255,255,255,0.85)' });
+      const color = st.ok ? '#2f7de1' : '#c2412d';
+      d.polygon(pts, { fill: st.ok ? 'rgba(47,125,225,0.10)' : 'rgba(194,65,45,0.14)', stroke: { color, dash: [5, 3] } });
+      const text = autoLabel(o, planOrUndefined());
+      if (text) d.text(labelPoint(pts), text, { px: 11, bold: true, color, bg: 'rgba(255,255,255,0.85)' });
     },
     idleProps(app) {
       const it = item();
       const k = kindById(st.itemId);
       if (!it || !k) return null;
-      const width = st.width ?? k.width;
+      const size = placedSize(app.store.data, k);
+      const width = st.width ?? size.width;
+      const lengthOptions = (values: number[], current: number): { value: string; label: string }[] => {
+        const out = values.map((v) => ({ value: String(v), label: formatLength(v) }));
+        if (!values.some((v) => Math.abs(v - current) < 0.01)) out.push({ value: String(current), label: `${formatLength(current)} (default)` });
+        return out;
+      };
       return [
         {
-          title: `Place ${spec.label} Cabinet`,
+          title: `Place ${spec.label}`,
           fields: [
             {
               kind: 'select',
-              label: 'Cabinet type',
+              label: 'Type',
               value: st.itemId,
               options: spec.items.map((id) => ({ value: id, label: catalog.get(id)?.name ?? id })),
               set: (v) => {
@@ -999,11 +747,11 @@ function cabinetTool(spec: { id: string; label: string; family: string; items: s
               value: String(width),
               options: lengthOptions(k.widths, width),
               set: (v) => {
-                st.width = Number(v) === k.width ? null : Number(v);
+                st.width = Number(v) === size.width ? null : Number(v);
                 app.ui.refreshPanels();
               },
             },
-            { kind: 'info', label: 'Size', value: `${formatLength(width)} × ${formatLength(k.depth)} × ${formatLength(k.height)}` },
+            { kind: 'info', label: 'Size', value: `${formatLength(width)} × ${formatLength(size.depth)} × ${formatLength(size.height)}` },
             { kind: 'button', label: 'Rotate 90° (R)', run: () => rotate(app, 1) },
             { kind: 'button', label: 'Done (Esc)', run: () => app.setTool('select') },
           ],
@@ -1013,14 +761,103 @@ function cabinetTool(spec: { id: string; label: string; family: string; items: s
   };
 }
 
-const famItems = (f: Family | 'bath'): string[] =>
-  f === 'bath' ? ['cab-vanity', 'cab-vanity-double', 'cab-linen'] : KINDS.filter((k) => k.family === f).map((k) => k.id);
+const famItems = (f: 'base' | 'wall' | 'tall' | 'bath'): string[] =>
+  f === 'bath' ? ['cab-vanity', 'cab-vanity-double', 'cab-linen'] : KINDS.filter((k) => k.family === f && k.type !== 'filler').map((k) => k.id);
 
-registerTool(cabinetTool({ id: 'cabinet-base', label: 'Base', family: 'base', items: famItems('base'), key: 'b', order: 1, icon: ICONS.base }));
-registerTool(cabinetTool({ id: 'cabinet-wall', label: 'Wall', family: 'wall', items: famItems('wall'), order: 2, icon: ICONS.wall }));
-registerTool(cabinetTool({ id: 'cabinet-tall', label: 'Full Height', family: 'tall', items: ['cab-pantry', 'cab-oven', 'cab-fridge', 'cab-linen'], order: 3, icon: ICONS.tall }));
-registerTool(cabinetTool({ id: 'cabinet-island', label: 'Island', family: 'island', items: ['cab-island'], order: 4, icon: ICONS.island }));
-registerTool(cabinetTool({ id: 'cabinet-vanity', label: 'Vanity', family: 'bath', items: famItems('bath'), order: 5, icon: ICONS.vanity }));
+const AGAINST = 'it backs onto the nearest wall and butts against neighbouring cabinets; click into an inside wall corner for a corner cabinet.';
+
+registerTool(cabinetTool({ id: 'cabinet-base', label: 'Base Cabinet', items: famItems('base'), key: 'b', order: 1, icon: ICONS.base, how: AGAINST, corner: 'cab-corner-base' }));
+registerTool(cabinetTool({ id: 'cabinet-wall', label: 'Wall Cabinet', items: famItems('wall'), order: 2, icon: ICONS.wall, how: AGAINST, corner: 'cab-wall-corner' }));
+registerTool(cabinetTool({ id: 'cabinet-tall', label: 'Full Height Cabinet', items: ['cab-pantry', 'cab-oven', 'cab-fridge', 'cab-linen'], order: 3, icon: ICONS.tall, how: 'it backs onto the nearest wall and butts against neighbouring cabinets.' }));
+registerTool(
+  cabinetTool({
+    id: 'cabinet-island',
+    label: 'Island Cabinet',
+    items: ['cab-island'],
+    order: 4,
+    icon: ICONS.island,
+    freestanding: true,
+    how: 'it stands free in the room (seating on its back) and butts against any cabinet it touches.',
+  }),
+);
+registerTool(cabinetTool({ id: 'cabinet-vanity', label: 'Vanity Cabinet', items: famItems('bath'), order: 5, icon: ICONS.vanity, how: 'it backs onto the nearest wall and butts against neighbouring cabinets.' }));
+registerTool(
+  cabinetTool({
+    id: 'cabinet-filler',
+    label: 'Base Cabinet Filler',
+    items: ['cab-filler-base'],
+    order: 6,
+    icon: ICONS.filler,
+    how: 'a 3" front surface, toe kick and countertop that closes a gap in a run (it fits the gap when narrower).',
+    description: 'Place a base cabinet filler between cabinets or against a wall.',
+  }),
+);
+registerTool(
+  cabinetTool({ id: 'wall-filler', label: 'Wall Cabinet Filler', items: ['cab-filler-wall'], order: 7, icon: ICONS.wallFiller, how: 'a 3" front surface between wall cabinets or against a wall.', description: 'Place a wall cabinet filler.' }),
+);
+registerTool(
+  cabinetTool({ id: 'tall-filler', label: 'Full Height Filler', items: ['cab-filler-tall'], order: 8, icon: ICONS.tallFiller, how: 'a 3" front surface and toe kick beside a full height cabinet.', description: 'Place a full height cabinet filler.' }),
+);
+registerTool(
+  cabinetTool({ id: 'shelf', label: 'Shelf', items: ['cab-shelf'], order: 10, icon: ICONS.shelf, how: 'it backs onto the nearest wall, 60" above the floor; resize it and set its height in its specification.', description: 'Place a shelf.' }),
+);
+registerTool(
+  cabinetTool({ id: 'partition', label: 'Partition', items: ['cab-partition'], order: 11, icon: ICONS.partition, how: 'a vertical panel that backs onto the nearest wall and butts against cabinets (countertops stop at it).', description: 'Place a vertical partition.' }),
+);
+
+// ---------------------------------------------------------------------------
+// Edit tools: Open / Close Cabinet Doors and Drawers [M p.654]
+
+const cabinetRefs = (app: App, refs: { id: string }[]): PlacedObject[] =>
+  refs.map((r) => app.store.object(r.id)).filter((o): o is PlacedObject => !!o && isCabinet(o) && !!kindOf(o) && kindOf(o)!.family !== 'shelf' && kindOf(o)!.family !== 'partition' && kindOf(o)!.type !== 'filler');
+
+const toggleOpen = (key: 'openDoors' | 'openDrawers', on: boolean) => (app: App, refs: { id: string }[]) =>
+  app.store.commit((d) => {
+    for (const r of refs) {
+      const o = findObj(d, r.id);
+      if (!o || !isCabinet(o)) continue;
+      const p = (o.props ??= {}) as CabinetProps;
+      if (on) p[key] = true;
+      else delete p[key];
+    }
+  });
+
+registerEditTool({
+  id: 'cabinets.openDoors',
+  label: 'Open Cabinet Doors',
+  order: 250,
+  types: ['object'],
+  appliesTo: (app, refs) => cabinetRefs(app, refs).length === refs.length,
+  enabled: (app, refs) => cabinetRefs(app, refs).some((o) => !propsOf(o).openDoors),
+  run: toggleOpen('openDoors', true),
+});
+registerEditTool({
+  id: 'cabinets.closeDoors',
+  label: 'Close Cabinet Doors',
+  order: 251,
+  types: ['object'],
+  appliesTo: (app, refs) => cabinetRefs(app, refs).length === refs.length,
+  enabled: (app, refs) => cabinetRefs(app, refs).some((o) => !!propsOf(o).openDoors),
+  run: toggleOpen('openDoors', false),
+});
+registerEditTool({
+  id: 'cabinets.openDrawers',
+  label: 'Open Cabinet Drawers',
+  order: 252,
+  types: ['object'],
+  appliesTo: (app, refs) => cabinetRefs(app, refs).length === refs.length,
+  enabled: (app, refs) => cabinetRefs(app, refs).some((o) => !propsOf(o).openDrawers),
+  run: toggleOpen('openDrawers', true),
+});
+registerEditTool({
+  id: 'cabinets.closeDrawers',
+  label: 'Close Cabinet Drawers',
+  order: 253,
+  types: ['object'],
+  appliesTo: (app, refs) => cabinetRefs(app, refs).length === refs.length,
+  enabled: (app, refs) => cabinetRefs(app, refs).some((o) => !!propsOf(o).openDrawers),
+  run: toggleOpen('openDrawers', false),
+});
 
 // ---------------------------------------------------------------------------
 // Schedule, estimator
@@ -1037,102 +874,52 @@ registerSchedule({
     { key: 'finish', label: 'Finish' },
     { key: 'qty', label: 'Qty', align: 'right' },
   ],
-  rows: (app) => scheduleRows(app.store.data, formatLength, materialName).map((r) => ({ ...r })),
+  rows: (app) => scheduleRows(app.store.data, formatLength, materialName, (o) => o.label?.trim() || planLabel(app.store.data, o)).map((r) => ({ ...r })),
 });
 
 registerEstimator({
   id: 'cabinets',
   estimate(app) {
-    const runs = app.store.data.levels.flatMap((l) => runsFor(app, l.id));
-    return estimateLines(app.store.data, runs, materialName);
+    const plan = app.store.data;
+    const runs = plan.levels.flatMap((l) => runsFor(app, l.id));
+    const lines = estimateLines(plan, runs, materialName, (o) => o.label?.trim() || planLabel(plan, o));
+    lines.push(...extraLines(plan));
+    return lines;
   },
 });
 
-// ---------------------------------------------------------------------------
-// Defaults (Default Settings > Cabinets) and commands
-
-function defaultsFields(app: App): Field[] {
-  const s = app.store.data.settings.cabinets ?? {};
-  const set = (fn: (c: CabinetDefaults) => void): void =>
-    app.store.commit((d) => {
-      const c: CabinetDefaults = { ...(d.settings.cabinets ?? {}) };
-      fn(c);
-      d.settings.cabinets = c;
-    });
-  const setMatDefault = (slot: Slot, v: string | null): void =>
-    set((c) => {
-      const mat = { ...(c.mat ?? {}) };
-      if (v) mat[slot] = v;
-      else delete mat[slot];
-      c.mat = mat;
-    });
-  return [
-    { kind: 'select', label: 'Door style', value: s.doorStyle ?? BUILTIN_DEFAULTS.doorStyle, options: DOOR_STYLES.filter((x) => x.value !== 'open'), set: (v) => set((c) => (c.doorStyle = v as DoorStyle)) },
-    { kind: 'select', label: 'Hardware', value: s.hardware ?? BUILTIN_DEFAULTS.hardware, options: HARDWARE, set: (v) => set((c) => (c.hardware = v as Hardware)) },
-    {
-      kind: 'select',
-      label: 'Hardware finish',
-      value: s.mat?.hardware ?? BUILTIN_DEFAULTS.mat.hardware,
-      options: HARDWARE_FINISHES,
-      set: (v) => setMatDefault('hardware', v),
-    },
-    {
-      kind: 'material',
-      label: 'Cabinet finish',
-      value: s.mat?.door ?? null,
-      set: (v) =>
-        set((c) => {
-          const mat = { ...(c.mat ?? {}) };
-          if (v) {
-            mat.door = v;
-            mat.box = v;
-          } else {
-            delete mat.door;
-            delete mat.box;
-          }
-          c.mat = mat;
-        }),
-    },
-    { kind: 'material', label: 'Countertop', value: s.mat?.countertop ?? null, set: (v) => setMatDefault('countertop', v) },
-    { kind: 'length', label: 'Countertop thickness', value: s.counterThickness ?? BUILTIN_DEFAULTS.counterThickness, min: 0.5, max: 6, set: (v) => set((c) => (c.counterThickness = v)) },
-    { kind: 'length', label: 'Countertop overhang', value: s.overhang ?? BUILTIN_DEFAULTS.overhang, min: 0, max: 6, set: (v) => set((c) => (c.overhang = v)) },
-    { kind: 'select', label: 'Backsplash', value: s.backsplash ?? BUILTIN_DEFAULTS.backsplash, options: BACKSPLASH, set: (v) => set((c) => (c.backsplash = v as Backsplash)) },
-    { kind: 'material', label: 'Backsplash material', value: s.mat?.backsplash ?? null, set: (v) => setMatDefault('backsplash', v) },
-    { kind: 'checkbox', label: 'Toe kick', value: s.toeKick ?? BUILTIN_DEFAULTS.toeKick, set: (v) => set((c) => (c.toeKick = v)) },
-    { kind: 'checkbox', label: 'Crown molding on wall & tall cabinets', value: s.crown ?? BUILTIN_DEFAULTS.crown, set: (v) => set((c) => (c.crown = v)) },
-  ];
+/** Custom countertops and backsplashes by material, and automatic fillers. */
+function extraLines(plan: PlanData): EstimateLine[] {
+  const out = new Map<string, EstimateLine>();
+  const add2 = (key: string, make: () => EstimateLine, qty: number): void => {
+    const hit = out.get(key);
+    if (hit) hit.qty += qty;
+    else out.set(key, { ...make(), qty });
+  };
+  for (const t of (plan.countertops ?? []) as CustomCountertop[]) {
+    if (t.hole || t.pts.length < 3) continue;
+    const mat = countertopMaterial(plan, t);
+    const area = Math.abs(polygonArea(t.pts)) - countertopHoles(plan, t).reduce((s, h) => s + Math.abs(polygonArea(h)), 0);
+    const { bottom } = countertopLevels(plan, t);
+    let fall = 0;
+    const n = t.pts.length;
+    for (const i of t.waterfall ?? []) fall += dist(t.pts[i], t.pts[(i + 1) % n]) * bottom;
+    add2(`ct|${mat}`, () => ({ category: 'Countertops', item: `Custom countertop, ${materialName(mat)}`, code: `countertop-custom-${mat}`, qty: 0, unit: 'sf', unitCost: 75 }), (area + fall) / 144);
+  }
+  for (const s of (plan.backsplashes ?? []) as CustomBacksplash[]) {
+    const mat = s.material ?? plan.settings.cabinets?.base?.mat?.backsplash ?? 'tile-subway-white';
+    add2(`bs|${mat}`, () => ({ category: 'Countertops', item: `Custom backsplash, ${materialName(mat)}`, code: `backsplash-custom-${mat}`, qty: 0, unit: 'sf', unitCost: 22 }), (dist(s.a, s.b) * (s.top - s.bottom)) / 144);
+  }
+  for (const l of plan.levels) {
+    for (const f of fillersFor(plan, l.id)) {
+      add2(`filler|${f.family}`, () => ({ category: 'Cabinets', item: `Cabinet filler (${f.family === 'wall' ? 'wall' : f.family === 'tall' ? 'full height' : 'base'}, automatic)`, code: `cabinet-filler-${f.family}`, qty: 0, unit: 'ea', unitCost: 45 }), 1);
+    }
+  }
+  return [...out.values()].map((l) => ({ ...l, qty: l.unit === 'sf' ? Math.round(l.qty * 10) / 10 : l.qty }));
 }
 
-registerDefaultsSection({ id: 'cabinets', title: 'Cabinets', order: 60, fields: defaultsFields });
-
-registerCommand({
-  id: 'cabinets.defaults',
-  label: 'Cabinet Defaults…',
-  menu: 'Interior/Cabinets',
-  order: 20,
-  separator: true,
-  run: (app) => {
-    void app.ui.dialog({
-      title: 'Cabinet Defaults',
-      width: '460px',
-      body: (el) => {
-        const p = document.createElement('p');
-        p.className = 'muted';
-        p.textContent = 'Cabinets use these unless their own properties override them. Saved with the plan.';
-        el.append(p);
-        const host = document.createElement('div');
-        el.append(host);
-        const render = (): void => {
-          host.replaceChildren();
-          app.ui.renderFields(host, defaultsFields(app));
-        };
-        render();
-        host.addEventListener('change', () => setTimeout(() => host.isConnected && render(), 0));
-      },
-      buttons: [{ id: 'ok', label: 'Close', primary: true }],
-    });
-  },
-});
+// ---------------------------------------------------------------------------
+// Commands
 
 registerCommand({
   id: 'cabinets.schedule',
@@ -1140,7 +927,7 @@ registerCommand({
   menu: 'Interior/Cabinets',
   order: 21,
   run: (app) => {
-    const rows = scheduleRows(app.store.data, formatLength, materialName);
+    const rows = scheduleRows(app.store.data, formatLength, materialName, (o) => o.label?.trim() || planLabel(app.store.data, o));
     void app.ui.dialog({
       title: 'Cabinet Schedule',
       width: '720px',
@@ -1180,26 +967,38 @@ registerCommand({
 });
 
 // ---------------------------------------------------------------------------
-// Feature start-up: cabinet snapping while dragging (wraps the core 'object' entity type)
+// Feature start-up: cabinet (and appliance) snapping while placing and dragging
 
 registerFeature({
   id: 'cabinets',
   init(app) {
-    appRef = app;
+    setApp(app);
     const base = entityTypes.get('object');
     if (base) {
       registerEntityType({
         ...base,
         drag(a, id, start) {
           const o = a.store.object(id);
-          if (o && isCabinet(o)) return cabinetDrag(a, id, start);
+          if (o && (isCabinet(o) || isAppliance(o))) return cabinetDrag(a, id, start);
           return base.drag?.(a, id, start) ?? null;
+        },
+        handles(a, id) {
+          const hs = base.handles?.(a, id) ?? [];
+          return incrementHandles(a, id, hs);
         },
       });
     }
   },
 });
 
+// Library placement (the core place tool): cabinets snap like the Cabinet tools; appliances bump against cabinets.
+placementHooks.push((app, item, o) => {
+  if (toolPlacing || o.levelId === undefined) return;
+  const tol = Math.max(3, Math.min(10, 12 / Math.max(app.editor?.zoom ?? 1, 0.05)));
+  if (kindById(item.id)) finishPlacement(app.store.data, o, tol);
+  else if (item.category.toLowerCase().startsWith('appliances')) bumpAppliance(app.store.data, o, tol);
+});
+
 // Exposed for tests.
-export const __test = { finishPlacement, setWidth, changeKind, exposureOf, isUndercounter };
-export { displayLabel, doorStyleOf };
+export const __test = { finishPlacement, setWidth, changeKind, exposureOf, isUndercounter, blindFor, defaultsFamilyOf, BUILTIN_FAMILY };
+export { displayLabel, doorStyleOf, opt };

@@ -95,13 +95,14 @@ describe('cabinet models', () => {
     expect(none.min.x).toBeGreaterThanOrEqual(-o.width / 2 - 0.01);
   });
 
-  it('puts one door on narrow cabinets and two from 24"', () => {
+  it('puts one door on openings up to the 24" Auto Door Threshold and two above it', () => {
     const doors = (o: PlacedObject): number =>
       cabinetFaces(undefined, o)
         .flatMap((f) => f.items)
         .filter((i) => i.kind === 'door').length;
     expect(doors(cab('cab-base', 0, 0, { width: 15 }))).toBe(1);
-    expect(doors(cab('cab-base', 0, 0, { width: 24 }))).toBe(2);
+    expect(doors(cab('cab-base', 0, 0, { width: 24 }))).toBe(1);
+    expect(doors(cab('cab-base', 0, 0, { width: 27 }))).toBe(2);
     expect(doors(cab('cab-wall', 0, 0, { width: 36 }))).toBe(2);
     const drawers = cabinetFaces(undefined, cab('cab-drawer-base', 0, 0))[0].items.filter((i) => i.kind === 'drawer');
     expect(drawers).toHaveLength(3);
@@ -114,13 +115,15 @@ describe('cabinet models', () => {
 describe('auto labels', () => {
   const L = (id: string, extra: Partial<PlacedObject> = {}, props: CabinetProps = {}): string => autoLabel(cab(id, 0, 0, extra, props));
   it('labels base cabinets', () => {
-    expect(L('cab-base')).toBe('B24');
+    expect(L('cab-base')).toBe('B24R');
+    expect(L('cab-base', { width: 30 })).toBe('B30');
     expect(L('cab-base', { width: 15 })).toBe('B15R');
     expect(L('cab-base', { width: 15 }, { hinge: 'left' })).toBe('B15L');
-    expect(L('cab-base', { depth: 21 })).toBe('B2421');
-    expect(L('cab-base', { height: 30 })).toBe('B242430');
+    expect(L('cab-base', { depth: 21, width: 30 })).toBe('B3021');
+    expect(L('cab-base', { height: 30, width: 30 })).toBe('B302430');
     expect(L('cab-sink-base')).toBe('SB36');
-    expect(L('cab-drawer-base')).toBe('DB18');
+    expect(L('cab-sink-base', { width: 24 })).toBe('SB24R');
+    expect(L('cab-drawer-base')).toBe('3DB18');
     expect(L('cab-drawer-base', {}, { drawers: 4 })).toBe('4DB18');
     expect(L('cab-corner-base')).toBe('LSB36');
     expect(L('cab-corner-base', { width: 42, depth: 24 }, { cornerType: 'blind' })).toBe('BCB42');
@@ -394,7 +397,7 @@ describe('tools and editing', () => {
     const { app, store } = liveApp(d);
     startPlacing(app, 'cab-wall');
     tools.get('place-object')!.pointerDown!(app, ptr(12 + 15 + 15 + 2, 9));
-    tools.get('place-object')!.pointerDown!(app, ptr(80, 9));
+    tools.get('place-object')!.pointerDown!(app, ptr(100, 9));
     const walls = store.data.objects.filter((o) => o.catalogId === 'cab-wall');
     expect(walls).toHaveLength(2);
     expect(walls[0].elevation).toBe(54);
@@ -402,7 +405,7 @@ describe('tools and editing', () => {
     // Drag the second wall cabinet next to the first: it snaps to touch it.
     const id = walls[1].id;
     store.beginPreview();
-    const s = entityTypes.get('object')!.drag!(app, id, { x: 80, y: 9 })!;
+    const s = entityTypes.get('object')!.drag!(app, id, { x: 100, y: 9 })!;
     store.preview(() => s.move({ x: 77.5, y: 10.5 }, ptr(77.5, 10.5)));
     store.endPreview();
     const o = store.object(id)!;
@@ -410,7 +413,7 @@ describe('tools and editing', () => {
     expect(o.x - o.width / 2).toBeCloseTo(first.x + first.width / 2);
     expect(o.y).toBeCloseTo(9);
     store.undo();
-    expect(store.object(id)!.x).toBeCloseTo(80);
+    expect(store.object(id)!.x).toBeCloseTo(100);
   });
 
   it('builds countertops on an upper level at that level’s height', () => {
@@ -431,10 +434,10 @@ describe('schedule and estimate', () => {
     const d = kitchenPlan();
     d.objects.push(cab('cab-base', 12, 15), cab('cab-base', 36, 15), cab('cab-wall', 12, 9), cab('cab-sink-base', 66, 15));
     const rows = scheduleRows(d, (n) => `${n}"`, (id) => id);
-    const b24 = rows.find((r) => r.label === 'B24')!;
+    const b24 = rows.find((r) => r.label === 'B24R')!;
     expect(b24.qty).toBe(2);
     expect(b24.size).toBe('24" × 24" × 34.5"');
-    expect(rows.map((r) => r.label)).toEqual(['B24', 'SB36', 'W3030']);
+    expect(rows.map((r) => r.label)).toEqual(['B24R', 'SB36', 'W3030']);
     const lines = estimateLines(d, computeRuns(runEnv(d, 'L1')), (id) => id);
     const counter = lines.find((l) => l.category === 'Countertops' && l.code.startsWith('countertop-'))!;
     expect(counter.unit).toBe('sf');

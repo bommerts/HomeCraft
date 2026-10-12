@@ -302,9 +302,9 @@ const CABINET: MenuSpec[] = [
   I('S&helf', T('shelf')),
   I('&Partition', T('partition')),
   S,
-  X('Custom Countertop'),
-  X('Custom Counter Hole'),
-  X('Custom Backsplash'),
+  I('Custom &Countertop', T('custom-countertop')),
+  I('Custom Counter Ho&le', T('counter-hole')),
+  I('Custom Bac&ksplash', T('custom-backsplash')),
   S,
   I('Cabinet &Defaults…', 'cabinets.defaults'),
 ];

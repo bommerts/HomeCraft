@@ -1,19 +1,26 @@
 // Plan symbols for cabinets, drawn like a CAD cabinet plan: base and full
 // height boxes in solid line (full height with an X), wall cabinets dashed
-// with a diagonal, doors hinted with light 45° swings, sinks, faucets and
-// cooktops drawn in the top. Countertop outlines and labels come from the
-// cabinets drawers (they depend on neighbouring cabinets).
+// with a diagonal, sinks, faucets and cooktops drawn in the top. Countertop
+// outlines and labels come from the cabinets drawers (they depend on
+// neighbouring cabinets).
+//
+// Doors and drawers are on the "Cabinets, Doors & Drawers" layer and, as in
+// Chief Architect [M p.653-654], are only drawn when shown open, or when
+// General Cabinet Defaults > Show Closed Doors/Drawers in Plan Views is on.
 
 import type { DrawingBuilder, Stroke } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
 import type { PlacedObject } from '../../core/model';
-import { cabinetFaces, fridgePanel } from './fronts';
+import { cabinetFaces, fridgePanel, type FrontContext } from './fronts';
 import { bowlOutline, cooktopRect, cornerLeg, localFootprint, radiusArc, sinkLayout } from './shapes';
-import { cornerTypeOf, hasCountertop, kindOf, propsOf, seatingOf, type PlanLike } from './spec';
+import { cornerTypeOf, generalValue, hasCountertop, kindOf, propsOf, seatingOf, STD, type PlanLike } from './spec';
 
 export const INK = '#3d3a33';
 const DETAIL = '#6f6a60';
 const HINT = '#a8a397';
+
+/** Layer of cabinet doors, drawers and panels in plan. */
+export const DOORS_LAYER = 'cabinet-doors';
 
 const solid: Stroke = { color: INK, width: 1 };
 const dashed: Stroke = { color: INK, width: 0.9, dash: [6, 3] };
@@ -29,29 +36,64 @@ function circle(c: Vec2, r: number, n = 20): Vec2[] {
   return out;
 }
 
-/** Door swing hints for the doors on a cabinet's faces. */
-function swings(d: DrawingBuilder, plan: PlanLike | undefined, o: PlacedObject, local: (p: Vec2) => Vec2): void {
-  for (const face of cabinetFaces(plan, o)) {
-    const L = face.length;
-    if (L < 1) continue;
-    const u = { x: (face.b.x - face.a.x) / L, y: (face.b.y - face.a.y) / L };
-    const n = { x: -u.y, y: u.x };
-    const at = (s: number, out: number): Vec2 => local({ x: face.a.x + u.x * s + n.x * out, y: face.a.y + u.y * s + n.y * out });
-    for (const it of face.items) {
-      if (it.kind !== 'door') continue;
-      const hingeS = it.hinge === 'left' ? it.x0 : it.x1;
-      const dir = it.hinge === 'left' ? 1 : -1;
-      const r = (it.x1 - it.x0) * 0.6;
-      const pts: Vec2[] = [];
-      const steps = 6;
-      for (let i = 0; i <= steps; i++) {
-        const a = (i / steps) * (Math.PI / 4);
-        pts.push(at(hingeS + dir * r * Math.cos(a), r * Math.sin(a)));
+/**
+ * Doors and drawers in plan: open doors as a leaf with its swing arc, open
+ * drawers pulled out, closed fronts (when shown) as thin outlines inside the
+ * front line.
+ */
+function fronts(d: DrawingBuilder, plan: PlanLike | undefined, o: PlacedObject, local: (p: Vec2) => Vec2, ctx: FrontContext): void {
+  const props = propsOf(o);
+  const showClosed = generalValue(plan, 'showClosedFronts');
+  if (!props.openDoors && !props.openDrawers && !showClosed) return;
+  const swing = (Math.max(0, Math.min(180, props.swingAngle ?? 90)) * Math.PI) / 180;
+  const stroke: Stroke = { color: DETAIL, width: 0.7 };
+  d.with({ layer: DOORS_LAYER }, () => {
+    for (const face of cabinetFaces(plan, o, ctx)) {
+      const L = face.length;
+      if (L < 1) continue;
+      const u = { x: (face.b.x - face.a.x) / L, y: (face.b.y - face.a.y) / L };
+      const n = { x: -u.y, y: u.x };
+      // n points out of the face in local plan coordinates.
+      const at = (s: number, out: number): Vec2 => local({ x: face.a.x + u.x * s + n.x * out, y: face.a.y + u.y * s + n.y * out });
+      // Only the lowest items show in plan (a stack of drawers draws once).
+      const seen = new Set<string>();
+      for (const it of face.items) {
+        const key = `${it.x0.toFixed(2)}|${it.x1.toFixed(2)}|${it.kind}`;
+        if (it.kind === 'door' && props.openDoors && swing > 0.01) {
+          const hingeS = it.hinge === 'left' ? it.x0 : it.x1;
+          const dir = it.hinge === 'left' ? 1 : -1;
+          const r = it.x1 - it.x0;
+          const pts: Vec2[] = [];
+          const steps = Math.max(4, Math.round((swing / (Math.PI / 2)) * 10));
+          for (let i = 0; i <= steps; i++) {
+            const a = (i / steps) * swing;
+            pts.push(at(hingeS + dir * r * Math.cos(a), r * Math.sin(a)));
+          }
+          if (seen.has(`swing${key}`)) continue;
+          seen.add(`swing${key}`);
+          d.poly(pts, { stroke: { ...stroke, dash: [3, 2] } });
+          const tip = pts[pts.length - 1];
+          const back = at(hingeS + dir * STD.doorT * Math.sin(swing), -STD.doorT * Math.cos(swing));
+          d.polygon([at(hingeS, 0), tip, { x: tip.x + (back.x - at(hingeS, 0).x), y: tip.y + (back.y - at(hingeS, 0).y) }, back], { stroke });
+          continue;
+        }
+        if (it.kind === 'drawer' && props.openDrawers) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const out = Math.max(4, o.depth - 4) * 0.75;
+          d.polygon([at(it.x0 + 0.5, out), at(it.x1 - 0.5, out), at(it.x1 - 0.5, out - STD.doorT), at(it.x0 + 0.5, out - STD.doorT)], { stroke });
+          d.poly([at(it.x0 + 1, out - STD.doorT), at(it.x0 + 1, -STD.doorT)], { stroke: { ...stroke, dash: [2, 2] } });
+          d.poly([at(it.x1 - 1, out - STD.doorT), at(it.x1 - 1, -STD.doorT)], { stroke: { ...stroke, dash: [2, 2] } });
+          continue;
+        }
+        if (!showClosed) continue;
+        if (it.kind === 'opening' || it.kind === 'apron' || it.kind === 'oven' || it.kind === 'appliance') continue;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        d.polygon([at(it.x0 + 0.06, 0), at(it.x1 - 0.06, 0), at(it.x1 - 0.06, -STD.doorT), at(it.x0 + 0.06, -STD.doorT)], { stroke: { color: HINT, width: 0.6 } });
       }
-      d.poly(pts, { stroke: hint });
-      d.line(at(hingeS, 0), pts[pts.length - 1], { color: HINT, width: 0.6 });
     }
-  }
+  });
 }
 
 function sinks(d: DrawingBuilder, o: PlacedObject, local: (p: Vec2) => Vec2): void {
@@ -73,13 +115,27 @@ function sinks(d: DrawingBuilder, o: PlacedObject, local: (p: Vec2) => Vec2): vo
 }
 
 /** Draw a cabinet's plan symbol (`plan` supplies dynamic defaults; may be undefined for thumbnails). */
-export function drawCabinetSymbol(d: DrawingBuilder, plan: PlanLike | undefined, o: PlacedObject, local: (p: Vec2) => Vec2): void {
+export function drawCabinetSymbol(d: DrawingBuilder, plan: PlanLike | undefined, o: PlacedObject, local: (p: Vec2) => Vec2, ctx: FrontContext = {}): void {
   const k = kindOf(o);
   if (!k) return;
   const fp = localFootprint(o);
   const pts = fp.pts.map(local);
   const w = o.width / 2;
   const dd = o.depth / 2;
+
+  if (k.family === 'shelf') {
+    d.polygon(pts, { stroke: dashed, fill: 'rgba(214,200,176,0.35)' });
+    return;
+  }
+  if (k.family === 'partition') {
+    d.polygon(pts, { stroke: solid, fill: '#d9d5cc' });
+    return;
+  }
+  if (k.type === 'filler') {
+    d.polygon(pts, { stroke: k.family === 'wall' ? dashed : solid });
+    fronts(d, plan, o, local, ctx);
+    return;
+  }
 
   if (k.family === 'wall') {
     d.polygon(pts, { stroke: dashed });
@@ -100,6 +156,7 @@ export function drawCabinetSymbol(d: DrawingBuilder, plan: PlanLike | undefined,
         { stroke: { color: DETAIL, width: 0.7, dash: [2, 2] } },
       );
     }
+    fronts(d, plan, o, local, ctx);
     return;
   }
 
@@ -136,7 +193,7 @@ export function drawCabinetSymbol(d: DrawingBuilder, plan: PlanLike | undefined,
     d.polygon(pts, { stroke: solid });
     d.line(local({ x: -w, y: -dd }), local({ x: w, y: dd }), thin);
     d.line(local({ x: w, y: -dd }), local({ x: -w, y: dd }), thin);
-    swings(d, plan, o, local);
+    fronts(d, plan, o, local, ctx);
     return;
   }
 
@@ -158,7 +215,13 @@ export function drawCabinetSymbol(d: DrawingBuilder, plan: PlanLike | undefined,
   if (k.type === 'shelf-end') {
     for (const inset of [4, 8]) d.poly(radiusArc(o, inset, 10).map(local), { stroke: hint });
   }
-  swings(d, plan, o, local);
+  // Blind portions of a front are marked like a blind corner cabinet's.
+  const blind = ctx.blind;
+  if (blind && (blind.left > 0.5 || blind.right > 0.5)) {
+    if (blind.left > 0.5 && blind.left < o.width - 0.5) d.line(local({ x: -w + blind.left, y: dd }), local({ x: -w + blind.left, y: dd - 3 }), thin);
+    if (blind.right > 0.5 && blind.right < o.width - 0.5) d.line(local({ x: w - blind.right, y: dd }), local({ x: w - blind.right, y: dd - 3 }), thin);
+  }
+  fronts(d, plan, o, local, ctx);
   if (hasCountertop(plan, o)) {
     sinks(d, o, local);
     const c = cooktopRect(o);
