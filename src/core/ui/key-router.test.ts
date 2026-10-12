@@ -212,6 +212,27 @@ describe('Chief X18 hotkeys by view', () => {
     expect(router.hotkeyText('edit.addBreak')).toBe('3');
   });
 
+  it('Break Wall (Ctrl+B) leaves walls on a locked or hidden layer alone', async () => {
+    await import('./layers-window');
+    for (const how of ['locked', 'hidden', 'shown'] as const) {
+      const t = await createTestEditor();
+      t.setTool('wall');
+      t.drag(P(0, 0), P(240, 0));
+      t.key('Escape');
+      t.setTool('select');
+      if (how === 'locked') t.app.store.mutateWithoutHistory((d) => (d.layerLocks = { walls: true }));
+      if (how === 'hidden') {
+        const shown = t.app.isLayerVisible;
+        (t.app as any).isLayerVisible = (id: string, set?: string) => id !== 'walls' && shown(id, set);
+      }
+      t.editor.invalidate();
+      press(t, 'b', { ctrl: true });
+      expect(t.app.tool).toBe('edit-break-wall');
+      t.click(P(80, 0));
+      expect(t.walls().sort(), how).toEqual(how === 'shown' ? ['(0,0)-(80,0)', '(80,0)-(240,0)'] : ['(0,0)-(240,0)']);
+    }
+  });
+
   it('runs a held key once, except camera moves, zoom and undo', async () => {
     const t = await createTestEditor();
     const e = press(t, 'Q', { shift: true, repeat: true });
