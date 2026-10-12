@@ -16,7 +16,7 @@ import { autoStairwellProblem, makeStairwell } from './autostairwell';
 import { buildStair } from './build3d';
 import { fitRun, resolveHeights, stairInfo } from './heights';
 import { layoutStair, toLocal, toPlan, walkHeightAt } from './layout';
-import { bestFitRisers, makeStair, riserCount, sanitizeStair, type Stair, type StairType } from './model';
+import { bestFitRisers, makeStair, riserCount, sanitizeStair, stairDefaults, type Stair, type StairType } from './model';
 import { stairRails, wallCover } from './railsides';
 import { bestFit, reachComment, sectionRows, setFlightLength, setFlightTreads, stairWarnings } from './spec';
 import { openParts, stairwellFor, unionRects } from './stairwell';
@@ -613,6 +613,15 @@ describe('save and load', () => {
     expect(loaded[1].levelId).toBe(store.data.levels[0].id);
     store.load(JSON.parse(JSON.stringify(store.data)));
     expect(store.data.stairs).toEqual(loaded);
+  });
+
+  it('moves plans that froze the old 7" best fit target to 6 3/4"', () => {
+    const d = twoStorey();
+    d.settings.stairs = { width: 40, tread: 10.5, nosing: 1, railHeight: 36, railStyle: 'balusters', stringers: 'closed', targetRiser: 7, maxRiser: 7.75, minTread: 10, headroom: 80 };
+    const store = new PlanStore();
+    store.load(JSON.parse(JSON.stringify(d)));
+    expect(stairDefaults(store.data).targetRiser).toBe(6.75);
+    expect(stairDefaults(store.data).width).toBe(40);
   });
 
   it('drops stairs of a deleted floor', () => {

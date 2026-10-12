@@ -60,6 +60,10 @@ registerMigration((d) => {
   const raw = (d as unknown as Record<string, unknown>).stairs;
   d.stairs = Array.isArray(raw) ? raw.map((s) => sanitizeStair(s, levelIds, first)).filter((s): s is NonNullable<typeof s> => !!s) : [];
   for (const s of d.stairs) clampStair(s);
+  // Older plans stored every stair default when any one was changed, freezing
+  // the old 7" best fit target; Chief's best fit is 6 3/4".
+  const def = d.settings.stairs as Partial<StairDefaults> | undefined;
+  if (def && def.targetRiser === 7) delete def.targetRiser;
 });
 
 registerNormalizer((d) => {
