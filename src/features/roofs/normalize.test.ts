@@ -119,12 +119,20 @@ describe('roof data lifecycle', () => {
     const front = s.data.roofPlanes!.find((p) => p.up.y < -0.9)!;
     const g = dormerGeometry({ id: 'd', levelId: 'L1', planeId: front.id, at: { x: 150, y: 330 }, type: 'hip', width: 66, wallHeight: 48, pitch: 8, overhang: 6, windowWidth: 36, windowHeight: 30 }, front, roofSettings({}))!;
     expect(g.planes).toHaveLength(3);
-    expect(g.frame.plate - g.frame.H0).toBe(48);
-    // The dormer's roof meets the main roof along its valleys.
+    // Mid-slope, a 48" front wall would put the dormer's ridge above the main ridge: the walls come down instead.
+    const hostRidge = Math.max(...front.outline.map((q) => roofHeightAt(front, q)));
+    expect(g.wallHeight).toBeLessThan(48);
+    expect(g.frame.plate - g.frame.H0).toBeCloseTo(g.wallHeight, 6);
+    // The dormer's roof meets the main roof along its valleys, below the main ridge.
     for (const p of g.planes) {
       const top = Math.max(...p.outline.map((q) => roofHeightAt({ ...p, id: '', levelId: 'L1' }, q)));
       expect(top).toBeGreaterThan(g.frame.plate);
+      expect(top).toBeLessThanOrEqual(hostRidge - 3.9);
     }
+    // Near the eave there is room: the dormer keeps its height and pitch.
+    const low = dormerGeometry({ id: 'd2', levelId: 'L1', planeId: front.id, at: { x: 240, y: 370 }, type: 'gable', width: 48, wallHeight: 40, pitch: 8, overhang: 6, windowWidth: 30, windowHeight: 24 }, front, roofSettings({}))!;
+    expect(low.wallHeight).toBe(40);
+    expect(low.pitch).toBe(8);
   });
 
   it('survives a save/load round trip unchanged', () => {

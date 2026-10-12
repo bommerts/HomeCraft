@@ -14,7 +14,7 @@ import { wallHooks, type WallProfilePoint } from '../walls/index';
 import { analyzeRoof, ccwOutline, type LineKind, type RoofLine, type WallSpan } from './analysis';
 import { GeoBuilder, at, v3, type V3 } from './mesh';
 import { clipHalfPlane, lineInside } from './poly';
-import { roofSettings, type RoofSettings } from './types';
+import { planeSettings, roofRaise, roofSettings, type RoofSettings } from './types';
 
 export const ROOF_LAYER = 'roof';
 export const TRIM_LAYER = 'roof-trim';
@@ -92,14 +92,19 @@ export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): 
   let cut: Cut | null = null;
   if (plane.pitch >= 0.5 && !plane.dormerId) {
     let dEave = Infinity;
+    let dHigh = -Infinity;
     for (let i = 0; i < outline.length; i++) {
       if (kinds[i] !== 'eave') continue;
-      dEave = Math.min(dEave, dOf(scale(add(outline[i], outline[(i + 1) % outline.length]), 0.5)));
+      const de = dOf(scale(add(outline[i], outline[(i + 1) % outline.length]), 0.5));
+      dEave = Math.min(dEave, de);
+      dHigh = Math.max(dHigh, de);
     }
     if (Number.isFinite(dEave)) {
       const eaveTop = plane.baseHeight + k * dEave;
       const F = rs.fasciaHeight;
-      if (rs.soffit === 'boxed' && dEave < -2) cut = { d: 0, y: eaveTop - Math.max(F, 1), boxed: true };
+      // A level box needs one eave height: a plane stepped down over a bump-out gets sloped soffits.
+      const boxed = rs.soffit === 'boxed' && dEave < -2 && dHigh - dEave < 1;
+      if (boxed) cut = { d: 0, y: eaveTop - Math.max(F, 1), boxed: true };
       else if (T > F + 0.01) cut = { d: dEave + (T - F) / k, y: eaveTop - F, boxed: false };
     }
   }
@@ -235,12 +240,20 @@ function area2(poly: Vec2[]): number {
   return a;
 }
 
-/** Fascia boards (1" proud of the slab edge) along a plane's eaves, rakes and free tops. */
-export function buildFascia(gb: GeoBuilder, s: Slab, mat: THREE.Material, key: string, fasciaHeight: number): void {
+export interface FasciaOptions {
+  /** No fascia board on eaves (exposed rafter tails). */
+  noEaves?: boolean;
+  /** Shadow boards of this height on eaves and rakes. */
+  shadow?: number;
+}
+
+/** Fascia boards (1" proud of the slab edge) along a plane's eaves, rakes and free tops, with optional shadow boards. */
+export function buildFascia(gb: GeoBuilder, s: Slab, mat: THREE.Material, key: string, fasciaHeight: number, opts: FasciaOptions = {}): void {
   const { outline, h } = s;
   const n = outline.length;
   for (let i = 0; i < n; i++) {
     if (!EXTERIOR.includes(s.kinds[i])) continue;
+    if (opts.noEaves && s.kinds[i] === 'eave') continue;
     const p = outline[i];
     const q = outline[(i + 1) % n];
     const L = dist(p, q);
@@ -262,8 +275,72 @@ export function buildFascia(gb: GeoBuilder, s: Slab, mat: THREE.Material, key: s
       gb.quad(mat, key, at(a, ba), at(b, bb), at(bo, bb), at(ao, ba), v3(0, -1, 0));
       if (piece.start) gb.quad(mat, key, at(a, ta), at(ao, ta), at(ao, ba), at(a, ba), v3(-d.x, 0, -d.y));
       if (piece.end) gb.quad(mat, key, at(b, tb), at(bo, tb), at(bo, bb), at(b, bb), v3(d.x, 0, d.y));
+      if (opts.shadow && s.kinds[i] !== 'top') {
+        // A shadow board: a narrower board proud of the fascia, at its bottom.
+        const sh = opts.shadow;
+        const o2 = add(o, scale(o, 0.75));
+        const a2 = add(a, o);
+        const b2 = add(b, o);
+        const a3 = add(a, o2);
+        const b3 = add(b, o2);
+        const sa = ba - 0.75;
+        const sb = bb - 0.75;
+        gb.quad(mat, key, at(a3, sa + sh), at(b3, sb + sh), at(b3, sb), at(a3, sa), out3);
+        gb.quad(mat, key, at(a2, sa + sh), at(b2, sb + sh), at(b3, sb + sh), at(a3, sa + sh), v3(0, 1, 0));
+        gb.quad(mat, key, at(a2, sa), at(b2, sb), at(b3, sb), at(a3, sa), v3(0, -1, 0));
+        if (piece.start) gb.quad(mat, key, at(a2, sa + sh), at(a3, sa + sh), at(a3, sa), at(a2, sa), v3(-d.x, 0, -d.y));
+        if (piece.end) gb.quad(mat, key, at(b2, sb + sh), at(b3, sb + sh), at(b3, sb), at(b2, sb), v3(d.x, 0, d.y));
+      }
     }
   }
+}
+
+/** Exposed rafter tails under a plane's eaves: 2x tails at 24" on centre, reaching `extend` past the roof edge. */
+export function buildRafterTails(gb: GeoBuilder, s: Slab, mat: THREE.Material, key: string, depth: number, extend: number): void {
+  const { outline, h, plane } = s;
+  const n = outline.length;
+  const k = plane.pitch / 12;
+  if (k < 0.05) return;
+  const up = plane.up;
+  const side = v3(-up.y, 0, up.x);
+  for (let i = 0; i < n; i++) {
+    if (s.kinds[i] !== 'eave') continue;
+    const p = outline[i];
+    const q = outline[(i + 1) % n];
+    const L = dist(p, q);
+    if (L < 12) continue;
+    const d = scale(sub(q, p), 1 / L);
+    const count = Math.max(1, Math.floor((L - 6) / 24));
+    const start = (L - (count - 1) * 24) / 2;
+    for (let c = 0; c < count; c++) {
+      const e = add(p, scale(d, start + c * 24));
+      const dEdge = s.dOf(e);
+      // From the wall line (or 12" back from the edge) out past the edge, following the slope under the roofing.
+      const inner = add(e, scale(up, Math.min(-dEdge, 12) + 2));
+      const outer = sub(e, scale(up, extend));
+      const t = Math.min(depth, Math.max(2, plane.thickness - 1.5));
+      const yi = h(inner) - 1 - t / 2;
+      const yo = h(outer) - 1 - t / 2;
+      gb.boxAlong(mat, key, at(inner, yi), at(outer, yo), side, 1.5, t * 0.9);
+    }
+  }
+}
+
+/** Frieze boards on the outer face of the walls under a plane's eave, up against the soffit. */
+export function buildFrieze(gb: GeoBuilder, a: Vec2, b: Vec2, out: Vec2, top: number, height: number, mat: THREE.Material, key: string | null): void {
+  const L = dist(a, b);
+  if (L < 6 || height < 0.5) return;
+  const u = scale(sub(b, a), 1 / L);
+  const a0 = sub(a, scale(u, 0.75));
+  const b0 = add(b, scale(u, 0.75));
+  const a1 = add(a0, scale(out, 0.75));
+  const b1 = add(b0, scale(out, 0.75));
+  const y0 = top - height;
+  const o3 = v3(out.x, 0, out.y);
+  gb.quad(mat, key, at(a1, y0), at(b1, y0), at(b1, top), at(a1, top), o3);
+  gb.quad(mat, key, at(a0, y0), at(b0, y0), at(b1, y0), at(a1, y0), v3(0, -1, 0));
+  gb.quad(mat, key, at(a0, y0), at(a1, y0), at(a1, top), at(a0, top), v3(-u.x, 0, -u.y));
+  gb.quad(mat, key, at(b0, y0), at(b1, y0), at(b1, top), at(b0, top), v3(u.x, 0, u.y));
 }
 
 /** Ridge and hip caps: two narrow strips folded over the line. */
@@ -327,7 +404,7 @@ export function buildRidgeCap(gb: GeoBuilder, line: RoofLine, mat: THREE.Materia
 // Gutters and downspouts
 
 /** K-style gutter profile: (distance out from the fascia line, height below the roof edge). */
-const GUTTER: Vec2[] = [
+const K_STYLE: Vec2[] = [
   { x: 1.0, y: -0.9 },
   { x: 1.0, y: -5.9 },
   { x: 4.6, y: -5.9 },
@@ -344,6 +421,23 @@ const GUTTER: Vec2[] = [
   { x: 1.1, y: -0.9 },
 ];
 
+/** Half-round gutter profile (6"): an outer and an inner semicircle with a rolled bead at the front. */
+const HALF_ROUND: Vec2[] = (() => {
+  const pts: Vec2[] = [{ x: 1.0, y: -1.0 }];
+  const c = { x: 4, y: -1.5 };
+  for (let i = 0; i <= 12; i++) {
+    const t = Math.PI + (Math.PI * i) / 12;
+    pts.push({ x: c.x + 3 * Math.cos(t), y: c.y + 3 * Math.sin(t) });
+  }
+  pts.push({ x: 7.35, y: -1.15 }, { x: 7.35, y: -1.45 });
+  for (let i = 12; i >= 0; i--) {
+    const t = Math.PI + (Math.PI * i) / 12;
+    pts.push({ x: c.x + 2.9 * Math.cos(t), y: c.y + 2.9 * Math.sin(t) });
+  }
+  pts.push({ x: 1.1, y: -1.0 });
+  return pts;
+})();
+
 export interface GutterRun {
   pts: Vec2[];
   closed: boolean;
@@ -353,14 +447,24 @@ export interface GutterRun {
   planes: RoofPlane[];
 }
 
-/** Chain eave lines into gutter runs (level eaves that meet end to end). */
-export function gutterRuns(lines: RoofLine[]): GutterRun[] {
-  const eaves = lines.filter((l) => l.kind === 'eave' && l.planes[0].pitch >= 1 && !l.planes[0].dormerId && dist(l.a, l.b) > 0.5);
+/**
+ * Chain eave lines into gutter runs (level eaves that meet end to end).
+ * `plateTop(levelId)` (the level's wall tops plus any roof raise) lets eaves
+ * below or near the plates qualify; without it, eaves near each level's
+ * lowest eave do. `wants(plane)` drops planes without gutters.
+ */
+export function gutterRuns(lines: RoofLine[], plateTop?: (levelId: string) => number, wants: (p: RoofPlane) => boolean = () => true): GutterRun[] {
+  const eaves = lines.filter((l) => l.kind === 'eave' && l.planes[0].pitch >= 1 && !l.planes[0].dormerId && !l.planes[0].returnOf && wants(l.planes[0]) && dist(l.a, l.b) > 0.5);
   // Gutters hang on the main eaves of each level, not on high little eaves (a half hip's clipped end).
   const lowest = new Map<string, number>();
   for (const l of eaves) lowest.set(l.planes[0].levelId, Math.min(lowest.get(l.planes[0].levelId) ?? Infinity, l.ha, l.hb));
+  const low = (l: RoofLine): boolean => {
+    const h = Math.min(l.ha, l.hb);
+    const level = l.planes[0].levelId;
+    return h <= (lowest.get(level) ?? 0) + 12 || (plateTop ? h <= plateTop(level) + 24 : false);
+  };
   const segs = eaves
-    .filter((l) => Math.min(l.ha, l.hb) <= (lowest.get(l.planes[0].levelId) ?? 0) + 12)
+    .filter(low)
     .map((l) => ({ a: l.a, b: l.b, y: (l.ha + l.hb) / 2, plane: l.planes[0], used: false }));
   const same = (p: Vec2, q: Vec2): boolean => dist(p, q) < 0.5;
   const runs: GutterRun[] = [];
@@ -392,7 +496,8 @@ export function gutterRuns(lines: RoofLine[]): GutterRun[] {
 }
 
 /** Sweep the gutter profile along a run (mitred corners, capped ends). */
-export function buildGutter(gb: GeoBuilder, run: GutterRun, mat: THREE.Material, key: string | null): void {
+export function buildGutter(gb: GeoBuilder, run: GutterRun, mat: THREE.Material, key: string | null, style: 'k' | 'half-round' = 'k'): void {
+  const GUTTER = style === 'half-round' ? HALF_ROUND : K_STYLE;
   const pts = run.pts;
   const n = pts.length;
   const segCount = run.closed ? n : n - 1;
@@ -569,6 +674,8 @@ function envelope(pieces: Piece[], lo: number, hi: number, fallback: number | nu
 
 interface ProfileData {
   exterior: Set<string>;
+  /** Walls a plane cuts (bump-out walls under a slope extended downward). */
+  clip: Set<string>;
   byLevel: Map<string, RoofPlane[]>;
 }
 
@@ -576,31 +683,45 @@ function profileData(ctx: Build3DContext): ProfileData {
   const cached = ctx.shared.get('roofs:profiles') as ProfileData | undefined;
   if (cached) return cached;
   const exterior = new Set<string>();
+  const clip = new Set<string>();
   const byLevel = new Map<string, RoofPlane[]>();
   for (const p of ctx.plan.roofPlanes ?? []) {
-    if (p.dormerId || p.outline.length < 3) continue;
+    // Dormers and roof returns sit outside the walls: they never shape them.
+    if (p.dormerId || p.returnOf || p.outline.length < 3) continue;
     byLevel.set(p.levelId, [...(byLevel.get(p.levelId) ?? []), p]);
+    for (const id of p.clipWalls ?? []) clip.add(id);
   }
   for (const level of ctx.plan.levels) {
     if (!byLevel.has(level.id)) continue;
     for (const w of ctx.store.exteriorWalls(level.id)) exterior.add(w.id);
   }
-  const data = { exterior, byLevel };
+  const data = { exterior, clip, byLevel };
   ctx.shared.set('roofs:profiles', data);
   return data;
 }
 
-/** Top profile for an exterior wall under a roof edge: raised to the roof's underside (gable ends). */
+/**
+ * Top profile for a wall under the roof: an exterior wall under a roof edge
+ * rises to the roof's underside (gable ends); a wall a plane is extended down
+ * over, and a Knee Wall, follow the roof's underside up or down.
+ */
 export function roofWallProfile(ctx: Build3DContext, wall: Wall): WallProfilePoint[] | null {
   const data = profileData(ctx);
-  if (!data.exterior.has(wall.id)) return null;
-  const planes = data.byLevel.get(wall.levelId);
+  const exterior = data.exterior.has(wall.id);
+  const knee = !exterior && !!wall.roof?.knee;
+  if (!exterior && !knee) return null;
+  let planes = data.byLevel.get(wall.levelId);
+  if (knee && !planes?.length) {
+    const below = ctx.store.levelBelow(wall.levelId);
+    planes = below ? data.byLevel.get(below.id) : undefined;
+  }
   if (!planes?.length) return null;
   const L = dist(wall.a, wall.b);
   if (L < 1) return null;
   const u = scale(sub(wall.b, wall.a), 1 / L);
   const n = perp(u);
-  const flatTop = ctx.store.elevation(wall.levelId) + wall.height;
+  const floor = ctx.store.elevation(wall.levelId);
+  const flatTop = floor + wall.height;
   const lo = -wall.thickness;
   const hi = L + wall.thickness;
   const pieces = [
@@ -608,8 +729,9 @@ export function roofWallProfile(ctx: Build3DContext, wall: Wall): WallProfilePoi
     ...envelopePieces(planes, sub(wall.a, scale(n, wall.thickness / 2)), u, lo, hi, true),
   ];
   if (!pieces.length) return null;
-  const prof = envelope(pieces, lo, hi, flatTop).map((p) => ({ s: p.s, y: Math.max(flatTop, p.y) }));
-  if (!prof.some((p) => p.y - flatTop > 1)) return null;
+  const cut = knee || data.clip.has(wall.id);
+  const prof = envelope(pieces, lo, hi, flatTop).map((p) => ({ s: p.s, y: cut ? Math.max(floor + 12, p.y) : Math.max(flatTop, p.y) }));
+  if (!cut && !prof.some((p) => p.y - flatTop > 1)) return null;
   return prof;
 }
 
@@ -650,16 +772,20 @@ export function buildRoofs(ctx: Build3DContext): void {
   const { lines, kinds } = analyzeRoof(planes, wallSpans(ctx.store));
   const grade = gradeOf(d.settings);
   const refOf = (p: RoofPlane): MeshMeta['ref'] => (p.dormerId ? { type: 'dormer', id: p.dormerId } : { type: 'roofPlane', id: p.id });
+  const settingsOf = new Map<RoofPlane, RoofSettings>(planes.map((p) => [p, planeSettings(rs, p)]));
+  const slabs = new Map<RoofPlane, Slab>();
   planes.forEach((plane, i) => {
-    const slab = slabFor(plane, kinds[i], rs);
+    const ps = settingsOf.get(plane)!;
+    const slab = slabFor(plane, kinds[i], ps);
+    slabs.set(plane, slab);
     const topKey = `${plane.id}:surface`;
     const soffitKey = `${plane.id}:soffit`;
     const fasciaKey = `${plane.id}:fascia`;
     const owner = plane.dormerId ?? plane.id;
     const mats: SlabMats = {
       top: ctx.mat(topKey, plane.material ?? rs.roofMaterial),
-      soffit: ctx.mat(`${owner}:soffit`, 'trim-white'),
-      fascia: ctx.mat(`${owner}:fascia`, 'trim-white'),
+      soffit: ctx.mat(`${owner}:soffit`, rs.soffitMaterial),
+      fascia: ctx.mat(`${owner}:fascia`, rs.fasciaMaterial),
       topKey,
       soffitKey: plane.dormerId ? `${owner}:soffit` : soffitKey,
       fasciaKey: plane.dormerId ? `${owner}:fascia` : fasciaKey,
@@ -667,16 +793,24 @@ export function buildRoofs(ctx: Build3DContext): void {
     const gb = new GeoBuilder(true);
     buildSlab(gb, slab, mats, [...(plane.holes ?? [])]);
     const mesh = gb.mesh();
-    if (mesh) ctx.add(mesh, { layer: ROOF_LAYER, ref: refOf(plane), levelId: plane.levelId, keepUVs: true });
+    if (mesh) {
+      // The Specification dialog's preview looks at the plane from its downslope side, above it.
+      if (!plane.dormerId) mesh.userData.previewDir = { x: -plane.up.x * 0.9 + plane.up.y * 0.35, y: plane.pitch < 0.5 ? 1.4 : 0.75 + plane.pitch / 24, z: -plane.up.y * 0.9 - plane.up.x * 0.35 };
+      ctx.add(mesh, { layer: ROOF_LAYER, ref: refOf(plane), levelId: plane.levelId, keepUVs: true });
+    }
     const trim = new GeoBuilder();
-    buildFascia(trim, slab, mats.fascia, mats.fasciaKey, rs.fasciaHeight);
+    const tails = ps.rafterTails && ps.soffit === 'sloped' && !plane.dormerId;
+    buildFascia(trim, slab, mats.fascia, mats.fasciaKey, rs.fasciaHeight, { noEaves: tails, shadow: ps.shadowBoards ? rs.shadowBoardHeight : 0 });
+    if (tails) buildRafterTails(trim, slab, mats.fascia, mats.fasciaKey, plane.rafterDepth ?? rs.rafterDepth, rs.rafterTailLength);
     const tm = trim.mesh();
     if (tm) ctx.add(tm, { layer: TRIM_LAYER, ref: refOf(plane), levelId: plane.levelId });
   });
-  // Ridge and hip caps.
+  // Ridge and hip caps (on unless both planes turn them off).
   for (const line of lines) {
     if (line.kind !== 'ridge' && line.kind !== 'hip') continue;
     const A = line.planes[0];
+    const B = line.planes[1];
+    if (!settingsOf.get(A)?.ridgeCaps && (!B || !settingsOf.get(B)?.ridgeCaps)) continue;
     const gb = new GeoBuilder(true);
     buildRidgeCap(gb, line, ctx.mat(`${A.id}:surface`, A.material ?? rs.roofMaterial), `${A.id}:surface`);
     const mesh = gb.mesh();
@@ -686,13 +820,14 @@ export function buildRoofs(ctx: Build3DContext): void {
   for (const line of lines) {
     if (line.kind !== 'top') continue;
     const A = line.planes[0];
-    if (A.dormerId) continue;
-    const others = planes.filter((p) => p !== A && p.levelId === A.levelId && !p.dormerId);
+    if (A.dormerId || A.returnOf) continue;
+    const others = planes.filter((p) => p !== A && p.levelId === A.levelId && !p.dormerId && !p.returnOf);
     const gb = new GeoBuilder();
     buildInfill(gb, line, others, ctx.mat(null, exteriorMaterialId(ctx, A.levelId)));
     const mesh = gb.mesh();
     if (mesh) ctx.add(mesh, { layer: ROOF_LAYER, ref: refOf(A), levelId: A.levelId });
   }
+  buildFriezes(ctx, planes, slabs, settingsOf, rs, refOf);
   // Gutters and downspouts (draining onto a lower roof where there is one).
   const landing = (p: Vec2, below: number): number | null => {
     let best: number | null = null;
@@ -703,16 +838,64 @@ export function buildRoofs(ctx: Build3DContext): void {
     }
     return best;
   };
-  if (rs.gutters) {
-    for (const run of gutterRuns(lines)) {
-      const P = run.planes[0];
-      const key = `${P.id}:gutter`;
-      const mat = ctx.mat(key, 'trim-white');
-      const gb = new GeoBuilder();
-      buildGutter(gb, run, mat, key);
-      buildDownspouts(gb, run, mat, key, grade, landing);
-      const mesh = gb.mesh();
-      if (mesh) ctx.add(mesh, { layer: TRIM_LAYER, ref: refOf(P), levelId: P.levelId });
+  const plateTop = (levelId: string): number => {
+    const level = ctx.store.level(levelId);
+    return (level ? level.elevation + level.height : 0) + roofRaise(rs);
+  };
+  for (const run of gutterRuns(lines, plateTop, (p) => !!settingsOf.get(p)?.gutters)) {
+    const P = run.planes[0];
+    const key = `${P.id}:gutter`;
+    const mat = ctx.mat(key, rs.gutterMaterial);
+    const gb = new GeoBuilder();
+    buildGutter(gb, run, mat, key, rs.gutterStyle);
+    buildDownspouts(gb, run, mat, key, grade, landing);
+    const mesh = gb.mesh();
+    if (mesh) ctx.add(mesh, { layer: TRIM_LAYER, ref: refOf(P), levelId: P.levelId });
+  }
+}
+
+/** Frieze boards under the eaves (Build Roof > Frieze, per plane; a wall can leave it out with Include Frieze). */
+function buildFriezes(
+  ctx: Build3DContext,
+  planes: RoofPlane[],
+  slabs: Map<RoofPlane, Slab>,
+  settingsOf: Map<RoofPlane, RoofSettings>,
+  rs: RoofSettings,
+  refOf: (p: RoofPlane) => MeshMeta['ref'],
+): void {
+  if (!planes.some((p) => settingsOf.get(p)?.frieze)) return;
+  for (const level of ctx.plan.levels) {
+    const mine = planes.filter((p) => p.levelId === level.id && !p.dormerId && !p.returnOf && settingsOf.get(p)?.frieze);
+    if (!mine.length) continue;
+    const walls = ctx.store.exteriorWalls(level.id);
+    for (const poly0 of ctx.store.footprints(level.id)) {
+      const poly = area2(poly0) < 0 ? [...poly0].reverse() : poly0;
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % poly.length];
+        const L = dist(a, b);
+        if (L < 6) continue;
+        const u = scale(sub(b, a), 1 / L);
+        const inward = perp(u);
+        const out = scale(inward, -1);
+        const mid = scale(add(a, b), 0.5);
+        const P = mine.find((p) => dot(p.up, inward) > 0.999 && Math.abs(dot(sub(mid, p.baseA), p.up)) < 0.75 && pointInPolygon(add(mid, scale(out, 2)), p.outline));
+        if (!P) continue;
+        const wall = walls.find((w) => {
+          const wl = dist(w.a, w.b);
+          if (wl < 1) return false;
+          const wu = scale(sub(w.b, w.a), 1 / wl);
+          return Math.abs(cross(wu, u)) < 0.03 && Math.abs(Math.abs(dot(sub(mid, w.a), perp(wu))) - w.thickness / 2) < 1.5;
+        });
+        if (wall?.roof?.noFrieze) continue;
+        const slab = slabs.get(P)!;
+        const top = slab.under(add(mid, scale(out, 0.5)));
+        const gb = new GeoBuilder();
+        const key = `${P.id}:fascia`;
+        buildFrieze(gb, a, b, out, top, rs.friezeHeight, ctx.mat(key, rs.fasciaMaterial), key);
+        const mesh = gb.mesh();
+        if (mesh) ctx.add(mesh, { layer: TRIM_LAYER, ref: refOf(P), levelId: P.levelId });
+      }
     }
   }
 }

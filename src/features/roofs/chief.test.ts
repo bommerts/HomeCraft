@@ -1,0 +1,234 @@
+// Chief Architect X18 roof behaviour: Build Roof options, Gable/Roof Lines,
+// Extend Slope Downward, roof returns, interlocked roof plane heights,
+// retained planes, skylight sizing.
+
+import { describe, expect, it } from 'vitest';
+import { pointInPolygon } from '../../core/geometry';
+import { addLevel, addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
+import { roofHeightAt, type RoofPlane } from '../../core/shared';
+import { buildRoofPanels, storeRoofSettings, type BuildRoofForm } from './buildroof';
+import { generateRoofPlanes, rebuildAutoRoof } from './generate';
+import { planeHeights, setPlaneHeight, setPlaneOverhang, setPlanePitch } from './planeedit';
+import { degreesToPitch, pitchText, pitchToDegrees, roofSettings, verticalThickness, type WallRoofDirectives } from './types';
+import './normalize';
+
+const ft = (n: number): number => n * 12;
+const T6 = verticalThickness(8.75, 6);
+
+function plan(pts: [number, number][], dir: (i: number) => WallRoofDirectives | undefined = () => undefined, levelId = 'L1', d = emptyPlan()): PlanData {
+  for (let i = 0; i < pts.length; i++) {
+    const a = { x: ft(pts[i][0]), y: ft(pts[i][1]) };
+    const b = { x: ft(pts[(i + 1) % pts.length][0]), y: ft(pts[(i + 1) % pts.length][1]) };
+    const r = dir(i);
+    addWall(d, levelId, a, b, 6, 96, r ? ({ roof: r } as Partial<Wall>) : {});
+  }
+  return d;
+}
+
+const RECT: [number, number][] = [
+  [0, 0],
+  [40, 0],
+  [40, 30],
+  [0, 30],
+];
+const top = (p: RoofPlane): number => Math.max(...p.outline.map((q) => roofHeightAt(p, q)));
+const low = (p: RoofPlane): number => Math.min(...p.outline.map((q) => roofHeightAt(p, q)));
+
+describe('Build Roof options', () => {
+  it('raises every plane by Raise/Lower All and Raise Off Plate (Heel Height with trusses)', () => {
+    const d = plan(RECT);
+    const base = generateRoofPlanes(d)[0].baseHeight;
+    d.settings.roofRaiseLower = 6;
+    d.settings.roofRaiseOffPlate = 4;
+    expect(generateRoofPlanes(d)[0].baseHeight).toBeCloseTo(base + 10, 6);
+    d.settings.roofFraming = 'trusses';
+    d.settings.roofHeelHeight = 12;
+    expect(generateRoofPlanes(d)[0].baseHeight).toBeCloseTo(base + 18, 6);
+  });
+
+  it('Ignore Top Floor builds the roof on the floor below', () => {
+    const d = plan(RECT);
+    const up = addLevel(d, 'above');
+    plan(RECT, () => undefined, up.id, d);
+    expect(new Set(generateRoofPlanes(d).map((p) => p.levelId))).toEqual(new Set([up.id]));
+    d.settings.roofIgnoreTopFloor = true;
+    expect(new Set(generateRoofPlanes(d).map((p) => p.levelId))).toEqual(new Set(['L1']));
+  });
+
+  it('Same Height Eaves moves a steeper plane up so its eave lines up; Same Roof Height shortens its overhang', () => {
+    const steep = (i: number): WallRoofDirectives | undefined => (i === 2 ? { pitch: 12 } : undefined);
+    const eaves = (d: PlanData): number[] => generateRoofPlanes(d).map((p) => Math.round(low(p) * 100) / 100);
+    const d1 = plan(RECT, steep);
+    // Default: the steep plane's overhang shrinks, the eaves line up at the same plate height.
+    expect(new Set(eaves(d1)).size).toBe(1);
+    const d2 = plan(RECT, steep);
+    d2.settings.roofSameEaves = true;
+    const planes = generateRoofPlanes(d2);
+    expect(new Set(eaves(d2)).size).toBe(1);
+    const s = planes.find((p) => p.pitch > 11)!;
+    expect(s.baseHeight).toBeGreaterThan(96 + T6 + 1);
+    expect(roofSettings(d2.settings).sameHeight).toBe(false);
+  });
+
+  it('roofs over an alcove smaller than the Minimum Alcove Size', () => {
+    // A 20" wide, 20" deep notch in the front wall.
+    const notch: [number, number][] = [[0, 0], [40, 0], [40, 30], [21, 30], [21, 30 - 20 / 12], [19 + 4 / 12, 30 - 20 / 12], [19 + 4 / 12, 30], [0, 30]];
+    const d = plan(notch);
+    d.settings.roofMinAlcove = 0;
+    d.settings.eaveOverhang = 6;
+    const without = generateRoofPlanes(d).length;
+    d.settings.roofMinAlcove = 24;
+    expect(generateRoofPlanes(d).length).toBeLessThan(without);
+  });
+
+  it('keeps or drops manual and edited planes per Retain Manually Drawn / Retain Edited', () => {
+    const d = plan(RECT);
+    d.roofPlanes = generateRoofPlanes(d);
+    const manual: RoofPlane = { ...d.roofPlanes[0], id: 'manual', auto: false, outline: d.roofPlanes[0].outline.map((q) => ({ x: q.x + 1000, y: q.y })) };
+    const edited: RoofPlane = { ...d.roofPlanes[1], id: 'edited', auto: false, edited: true, pitch: 9 };
+    d.roofPlanes = [...d.roofPlanes.filter((p) => p.id !== d.roofPlanes![1].id), manual, edited];
+    rebuildAutoRoof(d);
+    expect(d.roofPlanes.map((p) => p.id)).toEqual(expect.arrayContaining(['manual', 'edited']));
+    d.settings.roofRetainManual = false;
+    d.settings.roofRetainEdited = false;
+    rebuildAutoRoof(d);
+    expect(d.roofPlanes.some((p) => p.id === 'manual' || p.id === 'edited')).toBe(false);
+    expect(d.roofPlanes).toHaveLength(4);
+  });
+
+  it('stores every dialog setting and reads it back', () => {
+    const d = emptyPlan();
+    const f = { ...roofSettings(d.settings), build: true, style: 'keep' } as BuildRoofForm;
+    f.pitchDegrees = true;
+    f.retainManual = false;
+    f.raiseLower = 3;
+    f.frieze = true;
+    f.gutterStyle = 'half-round';
+    f.supply = { ...f.supply, ridgeVent: true };
+    storeRoofSettings(d.settings as unknown as Record<string, unknown>, f);
+    const back = roofSettings(d.settings);
+    expect(back.pitchDegrees).toBe(true);
+    expect(back.retainManual).toBe(false);
+    expect(back.raiseLower).toBe(3);
+    expect(back.frieze).toBe(true);
+    expect(back.gutterStyle).toBe('half-round');
+    expect(back.supply.ridgeVent).toBe(true);
+  });
+
+  it('lays the dialog out in Chief’s panels', () => {
+    const f = { ...roofSettings({}), build: false, style: 'keep' } as BuildRoofForm;
+    const panels = buildRoofPanels(f, () => {});
+    expect(panels.map((p) => p.name)).toEqual(['Roof', 'Options', 'Structure', 'Rafter Tails', 'Ridge Caps', 'Gutter', 'Frieze', 'Shadow Boards', 'Materials', 'Roof Styles']);
+    const roof = panels[0].groups!.map((g) => g.title);
+    expect(roof).toEqual(['Build', 'Specifications', 'Roof Height', 'Roof Overhang', 'Options']);
+    const labels = panels[0].groups!.flatMap((g) => g.fields.map((x) => ('label' in x ? x.label : '')));
+    for (const want of ['Build Roof Planes', 'Retain Manually Drawn Roof Planes', 'Retain Edited Automatic Roof Planes', 'Pitch in Degrees', 'Raise/Lower All Roof Planes', 'Ignore Top Floor', 'Same Height Eaves', 'Minimum Alcove Size']) {
+      expect(labels).toContain(want);
+    }
+  });
+
+  it('shows pitches in degrees', () => {
+    expect(pitchToDegrees(12)).toBeCloseTo(45, 6);
+    expect(degreesToPitch(45)).toBeCloseTo(12, 6);
+    expect(pitchText(6, true)).toBe('26.57°');
+    expect(pitchText(6)).toBe('6/12');
+  });
+});
+
+describe('Gable/Roof Lines', () => {
+  it('builds a cross gable out to a line drawn in front of a wall', () => {
+    const d = plan(RECT);
+    // The front wall's outer face is at y = 363; a porch gable 4' deep, 10' wide.
+    d.gableLines = [{ id: 'g', levelId: 'L1', a: { x: 180, y: 411 }, b: { x: 300, y: 411 } }];
+    const planes = generateRoofPlanes(d);
+    expect(planes.length).toBe(6);
+    // The gable's two planes rise to half its width at the default pitch.
+    const gable = planes.filter((p) => Math.abs(p.up.x) > 0.99 && p.outline.some((q) => q.y > 400));
+    expect(gable).toHaveLength(2);
+    for (const p of gable) expect(top(p)).toBeCloseTo(96 + T6 + (0.5 * 120) / 2, 1);
+    // The roof covers the porch.
+    expect(planes.some((p) => pointInPolygon({ x: 240, y: 400 }, p.outline))).toBe(true);
+  });
+
+  it('a gable just outside the wall reaches the main eave', () => {
+    const d = plan(RECT);
+    d.gableLines = [{ id: 'g', levelId: 'L1', a: { x: 210, y: 364 }, b: { x: 270, y: 364 } }];
+    const planes = generateRoofPlanes(d);
+    expect(planes.length).toBe(6);
+    const front = Math.max(...planes.flatMap((p) => p.outline.map((q) => q.y)));
+    expect(front).toBeCloseTo(363 + 18, 3);
+  });
+});
+
+describe('Extend Slope Downward and roof returns', () => {
+  const BUMP: [number, number][] = [[0, 0], [40, 0], [40, 30], [26, 30], [26, 34], [14, 34], [14, 30], [0, 30]];
+
+  it('continues the main plane down over a bump-out and cuts its walls', () => {
+    const d = plan(BUMP, (i) => (i === 4 ? { extendDown: true } : i === 3 || i === 5 ? { gable: true } : undefined));
+    const planes = generateRoofPlanes(d);
+    const south = planes.find((p) => p.up.y < -0.99)!;
+    // One plane over the main wall and the bump-out, 4' further out: 24" lower at 6/12.
+    expect(planes.filter((p) => p.up.y < -0.99)).toHaveLength(1);
+    expect(south.outline.some((q) => q.y > 408 + 17)).toBe(true);
+    expect(low(south)).toBeCloseTo(96 + T6 - 0.5 * (48 + 18), 1);
+    expect(south.clipWalls).toHaveLength(3);
+  });
+
+  it('adds hip returns at both eave corners of a gable wall', () => {
+    const d = plan(RECT, (i) => (i === 1 ? { gable: true, roofReturn: { length: 24, extend: 0, style: 'hip', sloping: true } } : i === 3 ? { gable: true } : undefined));
+    const planes = generateRoofPlanes(d);
+    const ret = planes.filter((p) => p.returnOf);
+    expect(ret).toHaveLength(4);
+    // The return's fascia is at the main eave's height.
+    const eave = 96 + T6 - 0.5 * 18;
+    for (const p of ret) expect(low(p)).toBeCloseTo(eave, 3);
+    // Full returns span the gable in one plane.
+    const d2 = plan(RECT, (i) => (i === 1 ? { gable: true, roofReturn: { length: 24, extend: 0, style: 'full', sloping: true } } : i === 3 ? { gable: true } : undefined));
+    expect(generateRoofPlanes(d2).filter((p) => p.returnOf)).toHaveLength(1);
+  });
+});
+
+describe('Roof Plane Specification heights', () => {
+  const sample = (): RoofPlane => {
+    const s = new PlanStore();
+    s.load(plan(RECT));
+    return { ...s.data.roofPlanes!.find((p) => p.up.y < -0.99)! };
+  };
+
+  it('turns about the locked baseline when the pitch changes', () => {
+    const p = sample();
+    const h = planeHeights(p);
+    setPlanePitch(p, 8, 'baseline');
+    expect(p.baseHeight).toBeCloseTo(h.baseline, 6);
+    expect(planeHeights(p).ridge).toBeGreaterThan(h.ridge);
+  });
+
+  it('keeps the ridge when it is locked', () => {
+    const p = sample();
+    const h = planeHeights(p);
+    setPlanePitch(p, 8, 'ridge');
+    expect(planeHeights(p).ridge).toBeCloseTo(h.ridge, 6);
+    expect(p.baseHeight).toBeLessThan(h.baseline);
+  });
+
+  it('moves the plane up with the pitch locked, and turns it about the lock otherwise', () => {
+    const p = sample();
+    const h = planeHeights(p);
+    setPlaneHeight(p, 'ridge', h.ridge + 12, 'pitch');
+    expect(p.pitch).toBe(6);
+    expect(p.baseHeight).toBeCloseTo(h.baseline + 12, 6);
+    const q = sample();
+    setPlaneHeight(q, 'ridge', h.ridge + 12, 'baseline');
+    expect(q.baseHeight).toBeCloseTo(h.baseline, 6);
+    expect(planeHeights(q).ridge).toBeCloseTo(h.ridge + 12, 6);
+    expect(q.pitch).toBeGreaterThan(6);
+    // The roof keeps its square thickness.
+    expect(q.thickness / Math.sqrt(1 + (q.pitch / 12) ** 2)).toBeCloseTo(8.75, 3);
+  });
+
+  it('sets the overhang from the baseline', () => {
+    const p = sample();
+    setPlaneOverhang(p, 24);
+    expect(-planeHeights(p).runFascia).toBeCloseTo(24, 3);
+  });
+});

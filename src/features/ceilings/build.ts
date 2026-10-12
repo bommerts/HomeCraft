@@ -128,11 +128,22 @@ function addPerimeterBeam(sink: TriSink, poly: Vec2[], band: Vec2[], y0: number,
   }
 }
 
-/** Holes cut in a level's ceilings: stairwells in the floor above and rooms above that are open below. */
+/** Other features' holes in a level's ceilings (e.g. skylight shafts from the roofs feature). */
+export const ceilingHoleSources: ((ctx: Build3DContext, levelId: string) => Vec2[][])[] = [];
+
+/** Holes cut in a level's ceilings: stairwells in the floor above, rooms above that are open below, and ceilingHoleSources. */
 export function ceilingHolesFor(ctx: Build3DContext, levelId: string): Vec2[][] {
+  const extra: Vec2[][] = [];
+  for (const source of ceilingHoleSources) {
+    try {
+      extra.push(...source(ctx, levelId));
+    } catch (err) {
+      console.error('Ceiling holes failed', err);
+    }
+  }
   const above = ctx.store.levelAbove(levelId);
-  if (!above) return [];
-  return [...ctx.floorHoles(above.id), ...ctx.store.rooms(above.id).filter((r) => roomKind(r) === 'open-below').map((r) => r.center)];
+  if (!above) return extra;
+  return [...ctx.floorHoles(above.id), ...ctx.store.rooms(above.id).filter((r) => roomKind(r) === 'open-below').map((r) => r.center), ...extra];
 }
 
 /** Build one room's ceiling meshes. Returns false when the room has none. */

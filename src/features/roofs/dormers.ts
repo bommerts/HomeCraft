@@ -7,12 +7,13 @@ import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import { add, scale, type Vec2 } from '../../core/geometry';
 import { newId, type PlanData } from '../../core/model';
-import { registerBuilder3D, registerDrawer, registerEntityType, registerProps, registerTool, type Field, type PropSection } from '../../core/registry';
+import { registerBuilder3D, registerDefaultsSection, registerDrawer, registerEntityType, registerProps, registerTool, type Field, type PropSection } from '../../core/registry';
+import { formatLength } from '../../core/units';
 import type { RoofPlane } from '../../core/shared';
 import { ROOF_LAYER, exteriorMaterialId } from './build3d';
 import { dormerGeometry, hostPlaneAt, WALL_T, type DormerGeom } from './geom';
 import { GeoBuilder, at } from './mesh';
-import { roofSettings, type Dormer, type DormerType } from './types';
+import { pitchField, pitchText, roofSettings, type Dormer, type DormerType } from './types';
 
 const findDormer = (d: PlanData, id: string): Dormer | undefined => (d.dormers ?? []).find((x) => x.id === id);
 const hostOf = (d: PlanData, m: Dormer): RoofPlane | null => hostPlaneAt(d.roofPlanes ?? [], m.levelId, m.at, m.planeId);
@@ -29,7 +30,10 @@ function geometryOf(d: PlanData, m: Dormer): DormerGeom | null {
 
 registerEntityType({
   id: 'dormer',
-  title: (app, id) => `${TYPE_LABEL[findDormer(app.store.data, id)?.type ?? 'gable']} Dormer`,
+  title: (app, id) => {
+    const m = findDormer(app.store.data, id);
+    return `${TYPE_LABEL[m?.type ?? 'gable']} ${m?.floating ? 'Floating ' : ''}Dormer`;
+  },
   exists: (app, id) => !!findDormer(app.store.data, id),
   levelOf: (app, id) => findDormer(app.store.data, id)?.levelId,
   remove(d, id) {
@@ -66,6 +70,8 @@ registerProps({
         const x = findDormer(d, m.id);
         if (x) fn(x);
       });
+    const rs = roofSettings(app.store.data.settings);
+    const g = host ? dormerGeometry(m, host, rs) : null;
     const fields: Field[] = [
       {
         kind: 'select',
@@ -80,8 +86,8 @@ registerProps({
           }),
       },
       { kind: 'length', label: 'Width', value: m.width, min: 24, max: 360, set: (v) => edit((x) => (x.width = v)) },
-      { kind: 'length', label: 'Front wall height', value: m.wallHeight, min: 18, max: 144, set: (v) => edit((x) => (x.wallHeight = v)) },
-      { kind: 'number', label: 'Roof pitch', value: m.pitch, min: 0.5, max: 24, step: 0.5, unit: '/12', set: (v) => edit((x) => (x.pitch = v)) },
+      { kind: 'length', label: 'Height', value: m.wallHeight, min: 18, max: 144, set: (v) => edit((x) => (x.wallHeight = v)) },
+      pitchField('Pitch', m.pitch, rs.pitchDegrees, (v) => edit((x) => (x.pitch = Math.max(0.5, Math.min(24, v)))), { min: 0.5, max: 24 }),
       { kind: 'length', label: 'Overhang', value: m.overhang, min: 0, max: 36, set: (v) => edit((x) => (x.overhang = v)) },
       { kind: 'length', label: 'Window width', value: m.windowWidth, min: 0, max: 240, set: (v) => edit((x) => (x.windowWidth = v)) },
       { kind: 'length', label: 'Window height', value: m.windowHeight, min: 0, max: 120, set: (v) => edit((x) => (x.windowHeight = v)) },
@@ -95,8 +101,15 @@ registerProps({
     if (!host) fields.push({ kind: 'info', label: 'Roof', value: 'Not on a roof plane — move it onto one' });
     else if (host.pitch < 2) fields.push({ kind: 'info', label: 'Roof', value: 'The roof is too flat for a dormer' });
     else if (m.type === 'shed' && m.pitch >= host.pitch - 1) fields.push({ kind: 'info', label: 'Note', value: 'A shed dormer needs a lower pitch than its roof' });
+    else if (g && (g.wallHeight < m.wallHeight - 0.05 || (m.type !== 'shed' && g.pitch < m.pitch - 0.05))) {
+      fields.push({
+        kind: 'info',
+        label: 'Note',
+        value: `Built ${formatLength(g.wallHeight)} high at ${pitchText(g.pitch, rs.pitchDegrees)} so its ridge stays below the main ridge`,
+      });
+    }
     fields.push({ kind: 'button', label: 'Delete dormer', danger: true, run: () => app.editor.deleteSelection() });
-    return [{ title: 'Dormer', order: 0, fields }];
+    return [{ title: 'Dormer', order: 0, panel: 'General', fields }];
   },
 });
 
@@ -187,86 +200,125 @@ registerBuilder3D({
 });
 
 // ---------------------------------------------------------------------------
-// Tool
+// Dormer Defaults (Default Settings > Roofs and Custom Ceilings > Dormer) and the tools
 
-const newDormer = { type: DORMER_DEFAULTS.type as DormerType, width: null as number | null };
-const hover = { p: null as Vec2 | null };
+export type DormerDefaults = Omit<Dormer, 'id' | 'levelId' | 'planeId' | 'at' | 'floating'>;
 
-function dormerDraft(app: App, p: Vec2): Dormer | null {
-  const host = hostPlaneAt(app.store.data.roofPlanes ?? [], app.levelId, p);
-  if (!host) return null;
+/** The plan's dormer defaults: Chief's 8/12 pitch (shed 3/12) and our starting sizes. */
+export function dormerDefaults(d: PlanData): DormerDefaults {
+  const src = (d.settings.roofDormerDefaults ?? {}) as Partial<DormerDefaults>;
+  const num = (v: unknown, def: number, lo: number, hi: number): number => (typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def);
+  const type: DormerType = src.type === 'shed' || src.type === 'hip' ? src.type : 'gable';
   return {
-    id: '',
-    levelId: app.levelId,
-    planeId: host.id,
-    at: p,
-    type: newDormer.type,
-    width: newDormer.width ?? DORMER_DEFAULTS.width,
-    wallHeight: DORMER_DEFAULTS.wallHeight,
-    pitch: DEFAULT_PITCH[newDormer.type],
-    overhang: DORMER_DEFAULTS.overhang,
-    windowWidth: DORMER_DEFAULTS.windowWidth,
-    windowHeight: DORMER_DEFAULTS.windowHeight,
+    type,
+    width: num(src.width, DORMER_DEFAULTS.width, 24, 360),
+    wallHeight: num(src.wallHeight, DORMER_DEFAULTS.wallHeight, 18, 144),
+    pitch: num(src.pitch, DEFAULT_PITCH[type], 0.5, 24),
+    overhang: num(src.overhang, DORMER_DEFAULTS.overhang, 0, 36),
+    windowWidth: num(src.windowWidth, DORMER_DEFAULTS.windowWidth, 0, 240),
+    windowHeight: num(src.windowHeight, DORMER_DEFAULTS.windowHeight, 0, 120),
   };
 }
 
-registerTool({
-  id: 'dormer',
-  label: 'Dormer',
-  group: 'roof',
-  menu: 'Build/Roof',
-  order: 32,
-  icon: '<svg viewBox="0 0 16 16"><path d="M1 14h14L11.5 5h-7z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.5 11.5V8.5L8 6.5l2.5 2v3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
-  hint: () => 'Click on a roof plane where the dormer’s front wall should stand.',
-  deactivate() {
-    hover.p = null;
-  },
-  pointerMove(_app, e) {
-    hover.p = e.snap({ joints: false, walls: false }).point;
-  },
-  pointerDown(app, e) {
-    if (e.button !== 0) return;
-    const draft = dormerDraft(app, e.snap({ joints: false, walls: false }).point);
-    if (!draft) {
-      app.ui.toast('Click on a roof plane on this floor to place a dormer.', 'info');
-      return;
-    }
-    const host = hostPlaneAt(app.store.data.roofPlanes ?? [], app.levelId, draft.at);
-    if (host && host.pitch < 2) {
-      app.ui.toast('That roof is too flat for a dormer.', 'info');
-      return;
-    }
-    const id = newId('dm');
-    app.store.commit((d) => {
-      d.dormers = [...(d.dormers ?? []), { ...draft, id }];
-    });
-    app.setTool('select');
-    app.select({ type: 'dormer', id });
-  },
-  overlay(app, d) {
-    if (!hover.p) return;
-    const draft = dormerDraft(app, hover.p);
-    if (!draft) return;
-    const host = hostOf(app.store.data, draft);
-    const g = host ? dormerGeometry(draft, host, roofSettings(app.store.data.settings)) : null;
-    if (!g) return;
-    for (const p of g.planes) d.polygon(p.outline, { fill: 'rgba(47,125,225,0.14)', stroke: { color: '#2f7de1', width: 1 } });
-  },
-  idleProps(): PropSection[] {
-    return [
-      {
-        title: 'New dormers',
-        fields: [
-          {
-            kind: 'select',
-            label: 'Type',
-            value: newDormer.type,
-            options: (['gable', 'shed', 'hip'] as DormerType[]).map((t) => ({ value: t, label: TYPE_LABEL[t] })),
-            set: (v) => (newDormer.type = v as DormerType),
-          },
-          { kind: 'length', label: 'Width', value: newDormer.width ?? DORMER_DEFAULTS.width, min: 24, max: 360, set: (v) => (newDormer.width = v) },
-        ],
-      },
-    ];
-  },
+function setDefault(app: App, fn: (x: DormerDefaults) => void): void {
+  app.store.commit((d) => {
+    const cur = dormerDefaults(d);
+    const next = { ...cur };
+    fn(next);
+    if (next.type !== cur.type && cur.pitch === DEFAULT_PITCH[cur.type]) next.pitch = DEFAULT_PITCH[next.type];
+    d.settings.roofDormerDefaults = next;
+  });
+}
+
+function defaultFields(app: App): Field[] {
+  const def = dormerDefaults(app.store.data);
+  const deg = roofSettings(app.store.data.settings).pitchDegrees;
+  return [
+    {
+      kind: 'select',
+      label: 'Type',
+      value: def.type,
+      options: (['gable', 'shed', 'hip'] as DormerType[]).map((t) => ({ value: t, label: TYPE_LABEL[t] })),
+      set: (v) => setDefault(app, (x) => (x.type = v as DormerType)),
+    },
+    { kind: 'length', label: 'Width', value: def.width, min: 24, max: 360, set: (v) => setDefault(app, (x) => (x.width = v)) },
+    { kind: 'length', label: 'Height', value: def.wallHeight, min: 18, max: 144, set: (v) => setDefault(app, (x) => (x.wallHeight = v)) },
+    pitchField('Pitch', def.pitch, deg, (v) => setDefault(app, (x) => (x.pitch = v)), { min: 0.5, max: 24 }),
+    { kind: 'length', label: 'Overhang', value: def.overhang, min: 0, max: 36, set: (v) => setDefault(app, (x) => (x.overhang = v)) },
+    { kind: 'length', label: 'Window width', value: def.windowWidth, min: 0, max: 240, set: (v) => setDefault(app, (x) => (x.windowWidth = v)) },
+    { kind: 'length', label: 'Window height', value: def.windowHeight, min: 0, max: 120, set: (v) => setDefault(app, (x) => (x.windowHeight = v)) },
+  ];
+}
+
+registerDefaultsSection({
+  id: 'dormers',
+  title: 'Dormer',
+  order: 36,
+  path: ['Roofs and Custom Ceilings', 'Dormer'],
+  keywords: ['dormer', 'roof window'],
+  fields: (app) => defaultFields(app),
 });
+
+const hover = { p: null as Vec2 | null };
+
+function dormerDraft(app: App, p: Vec2, floating: boolean): Dormer | null {
+  const host = hostPlaneAt(app.store.data.roofPlanes ?? [], app.levelId, p);
+  if (!host) return null;
+  const def = dormerDefaults(app.store.data);
+  const out: Dormer = { id: '', levelId: app.levelId, planeId: host.id, at: p, ...def };
+  if (floating) out.floating = true;
+  return out;
+}
+
+function dormerTool(floating: boolean): Parameters<typeof registerTool>[0] {
+  return {
+    id: floating ? 'roof.floatingDormer' : 'dormer',
+    label: floating ? 'Auto Floating Dormer' : 'Auto Dormer',
+    group: 'roof',
+    menu: 'Build/Roof',
+    order: floating ? 32.5 : 32,
+    description: floating ? 'Click on a roof plane to place a floating dormer: its walls stand on the roof.' : 'Click on a roof plane where the dormer’s front wall should stand.',
+    icon: '<svg viewBox="0 0 16 16"><path d="M1 14h14L11.5 5h-7z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.5 11.5V8.5L8 6.5l2.5 2v3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
+    hint: () => 'Click on a roof plane where the center of the dormer’s front wall should be. Dormer Defaults set its type and size.',
+    deactivate() {
+      hover.p = null;
+    },
+    pointerMove(_app, e) {
+      hover.p = e.snap({ joints: false, walls: false }).point;
+    },
+    pointerDown(app, e) {
+      if (e.button !== 0) return;
+      const draft = dormerDraft(app, e.snap({ joints: false, walls: false }).point, floating);
+      if (!draft) {
+        app.ui.toast('Click on a roof plane on this floor to place a dormer.', 'info');
+        return;
+      }
+      const host = hostPlaneAt(app.store.data.roofPlanes ?? [], app.levelId, draft.at);
+      if (host && host.pitch < 2) {
+        app.ui.toast('That roof is too flat for a dormer.', 'info');
+        return;
+      }
+      const id = newId('dm');
+      app.store.commit((d) => {
+        d.dormers = [...(d.dormers ?? []), { ...draft, id }];
+      });
+      app.setTool('select');
+      app.select({ type: 'dormer', id });
+    },
+    overlay(app, d) {
+      if (!hover.p) return;
+      const draft = dormerDraft(app, hover.p, floating);
+      if (!draft) return;
+      const host = hostOf(app.store.data, draft);
+      const g = host ? dormerGeometry(draft, host, roofSettings(app.store.data.settings)) : null;
+      if (!g) return;
+      for (const p of g.planes) d.polygon(p.outline, { fill: 'rgba(47,125,225,0.14)', stroke: { color: '#2f7de1', width: 1 } });
+    },
+    idleProps(app): PropSection[] {
+      return [{ title: 'Dormer Defaults', fields: defaultFields(app) }];
+    },
+  };
+}
+
+registerTool(dormerTool(false));
+registerTool(dormerTool(true));

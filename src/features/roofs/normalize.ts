@@ -9,8 +9,8 @@ import type { PlanData } from '../../core/model';
 import { registerMigration, registerNormalizer, roomTypes } from '../../core/registry';
 import type { RoofPlane } from '../../core/shared';
 import { rebuildAutoRoof } from './generate';
-import { dormerGeometry, hostPlaneAt, skylightRect } from './geom';
-import { ROOF_DEFAULTS, roofSettings, type Dormer, type Skylight } from './types';
+import { dormerGeometry, hostPlaneAt, skylightOutline } from './geom';
+import { ROOF_DEFAULTS, roofSettings, type Dormer, type GableLine, type Skylight } from './types';
 
 const finite = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
 const isPt = (p: unknown): p is Vec2 => !!p && finite((p as Vec2).x) && finite((p as Vec2).y);
@@ -51,6 +51,12 @@ registerMigration((d) => {
     }));
   }
   if (s.autoRoof === undefined) s.autoRoof = false;
+  if (raw.ceilingPlanes !== undefined) {
+    d.ceilingPlanes = Array.isArray(raw.ceilingPlanes)
+      ? (raw.ceilingPlanes as unknown[]).filter(validPlane).map((p) => ({ ...p, baseB: isPt(p.baseB) ? p.baseB : { x: p.baseA.x + p.up.y, y: p.baseA.y - p.up.x }, thickness: finite(p.thickness) ? p.thickness : 7.25 }))
+      : [];
+  }
+  if (raw.gableLines !== undefined) d.gableLines = Array.isArray(raw.gableLines) ? (raw.gableLines as GableLine[]).filter((g) => g && typeof g.id === 'string' && typeof g.levelId === 'string' && isPt(g.a) && isPt(g.b)) : [];
   if (raw.skylights !== undefined) d.skylights = Array.isArray(raw.skylights) ? (raw.skylights as Skylight[]).filter((x) => x && typeof x.id === 'string' && isPt(x.center)) : [];
   if (raw.dormers !== undefined) d.dormers = Array.isArray(raw.dormers) ? (raw.dormers as Dormer[]).filter((x) => x && typeof x.id === 'string' && isPt(x.at)) : [];
 });
@@ -70,7 +76,8 @@ function autoSignature(d: PlanData): string {
     d.walls.map((w) => [w.id, w.levelId, r2(w.a.x), r2(w.a.y), r2(w.b.x), r2(w.b.y), w.thickness, w.height, w.kind ?? '', w.roof ?? 0]),
     d.roomTags.filter((t) => t.type && exteriorTypes.has(t.type)).map((t) => [t.levelId, r2(t.at.x), r2(t.at.y)]),
     roofSettings(d.settings),
-    (d.roofPlanes ?? []).filter((p) => !p.auto && !p.dormerId).map((p) => [p.id, p.levelId, p.pitch, r2(p.baseHeight), p.outline.length]),
+    (d.roofPlanes ?? []).filter((p) => !p.auto && !p.dormerId).map((p) => [p.id, p.levelId, p.pitch, r2(p.baseHeight), p.outline.length, p.edited ? 1 : 0]),
+    (d.gableLines ?? []).map((g) => [g.levelId, r2(g.a.x), r2(g.a.y), r2(g.b.x), r2(g.b.y), g.pitch ?? '', g.overhang ?? '']),
   ]);
 }
 
@@ -124,7 +131,7 @@ export function updateRoofChildren(d: PlanData): void {
     const host = hostPlaneAt(planes, sk.levelId, sk.center, sk.planeId);
     if (!host) continue;
     if (sk.planeId !== host.id) sk.planeId = host.id;
-    addHole(host.id, skylightRect(sk, host));
+    addHole(host.id, skylightOutline(sk, host));
   }
   planes = planes.map((p) => {
     const h = [...(p.cutouts ?? []), ...(holes.get(p.id) ?? [])];
@@ -143,6 +150,11 @@ registerNormalizer((d) => {
   const levelIds = new Set(d.levels.map((l) => l.id));
   if (!Array.isArray(d.roofPlanes)) d.roofPlanes = [];
   d.roofPlanes = d.roofPlanes.filter((p) => levelIds.has(p.levelId) && p.outline.length >= 3);
+  if (d.ceilingPlanes) d.ceilingPlanes = d.ceilingPlanes.filter((p) => levelIds.has(p.levelId) && p.outline.length >= 3);
+  if (d.gableLines) {
+    const openings = new Set(d.openings.map((o) => o.id));
+    d.gableLines = d.gableLines.filter((g) => levelIds.has(g.levelId) && (!g.openingId || openings.has(g.openingId)));
+  }
   if (d.skylights) d.skylights = d.skylights.filter((s) => levelIds.has(s.levelId));
   if (d.dormers) d.dormers = d.dormers.filter((s) => levelIds.has(s.levelId));
   if (roofSettings(d.settings).autoRoof) autoRebuild(d);

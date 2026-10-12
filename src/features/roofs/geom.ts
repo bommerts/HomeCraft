@@ -4,7 +4,7 @@
 
 import { add, dot, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
-import { ccw, insideOrOn } from './poly';
+import { ccw, insideOrOn, lineInside } from './poly';
 import { verticalThickness, type Dormer, type RoofSettings, type Skylight } from './types';
 
 /** Unit vector along a plane's eave (perpendicular to `up`). */
@@ -21,9 +21,31 @@ export function skylightRect(sk: Pick<Skylight, 'center' | 'width' | 'length'>, 
   return ccw([add(add(c, scale(a, -hw)), scale(u, -hr)), add(add(c, scale(a, hw)), scale(u, -hr)), add(add(c, scale(a, hw)), scale(u, hr)), add(add(c, scale(a, -hw)), scale(u, hr))]);
 }
 
+/** Points of a skylight's shape in its own frame (x along the eave, y up the slope on the surface). */
+export function skylightShape(sk: Pick<Skylight, 'width' | 'length' | 'shape'>, segments = 24): Vec2[] {
+  const hw = sk.width / 2;
+  const hl = sk.length / 2;
+  if (!sk.shape || sk.shape === 'rect') return [{ x: -hw, y: -hl }, { x: hw, y: -hl }, { x: hw, y: hl }, { x: -hw, y: hl }];
+  const ry = sk.shape === 'circle' ? hw : hl;
+  const out: Vec2[] = [];
+  for (let i = 0; i < segments; i++) {
+    const t = (2 * Math.PI * i) / segments;
+    out.push({ x: hw * Math.cos(t), y: ry * Math.sin(t) });
+  }
+  return out;
+}
+
+/** The plan outline of a skylight or roof hole on its plane (rectangle, circle or oval). */
+export function skylightOutline(sk: Pick<Skylight, 'center' | 'width' | 'length' | 'shape'>, plane: RoofPlane): Vec2[] {
+  if (!sk.shape || sk.shape === 'rect') return skylightRect(sk, plane);
+  const a = alongOf(plane);
+  const sec = secantOf(plane);
+  return ccw(skylightShape(sk).map((q) => add(add(sk.center, scale(a, q.x)), scale(plane.up, q.y / sec))));
+}
+
 /** The roof plane (not a dormer's) on a level under plan point p: the preferred id if it covers p, else the highest. */
 export function hostPlaneAt(planes: RoofPlane[], levelId: string, p: Vec2, preferId?: string): RoofPlane | null {
-  const cands = planes.filter((x) => x.levelId === levelId && !x.dormerId && x.outline.length >= 3 && insideOrOn(p, x.outline, 0.01));
+  const cands = planes.filter((x) => x.levelId === levelId && !x.dormerId && !x.returnOf && x.outline.length >= 3 && insideOrOn(p, x.outline, 0.01));
   if (!cands.length) return null;
   const pref = cands.find((x) => x.id === preferId);
   if (pref) return pref;
@@ -54,7 +76,13 @@ export interface DormerGeom {
   window: Vec2[] | null;
   /** Cheek wall outline in (y uphill run, absolute height). */
   cheek: Vec2[];
+  /** The wall height and pitch actually used (lowered to keep the dormer's ridge under the main ridge). */
+  wallHeight: number;
+  pitch: number;
 }
+
+/** Inches the top of a dormer stays below the ridge of the roof it stands on. */
+export const DORMER_RIDGE_CLEARANCE = 4;
 
 export const WALL_T = 3.5;
 
@@ -67,13 +95,11 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
   const a = perp(u);
   const O = dm.at;
   const H0 = roofHeightAt(host, O);
-  const wallH = Math.max(12, dm.wallHeight);
-  const plate = H0 + wallH;
+  let wallH = Math.max(12, dm.wallHeight);
   const w2 = Math.max(12, dm.width) / 2;
   const o = Math.max(0, dm.overhang);
   const toPlan = (x: number, y: number): Vec2 => add(add(O, scale(a, x)), scale(u, y));
   const yMain = (h: number): number => (h - H0) / k;
-  const frame: DormerFrame = { O, a, u, H0, k, plate, toPlan };
   const common = { thickness: 0, rafterDepth: rs.rafterDepth, framing: rs.roofFraming, auto: false, material: host.material };
   const planes: Omit<RoofPlane, 'id' | 'levelId'>[] = [];
   const poly = (pts: [number, number][]): Vec2[] => ccw(pts.map(([x, y]) => toPlan(x, y)));
@@ -85,7 +111,22 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
     const rise = wallH + verticalThickness(rs.roofThickness, pd);
     const fit = 12 * (k - rise / Math.max(1, room * 0.9));
     pd = Math.max(0.5, Math.min(pd, P - 1, fit));
-  } else pd = Math.max(2, pd);
+  } else {
+    pd = Math.max(2, pd);
+    // Chief's auto dormers tie into the main roof below its ridge: lower the
+    // walls (to 24" at least), then the pitch, so the dormer's ridge stays under it.
+    const span = lineInside(host.outline, O, u).find(([t0, t1]) => t0 <= 0.5 && t1 >= -0.5);
+    if (span) {
+      const limit = H0 + k * span[1] - DORMER_RIDGE_CLEARANCE;
+      const ridgeTop = (h: number, p: number): number => H0 + h + verticalThickness(rs.roofThickness, p) + (p / 12) * w2;
+      const over = ridgeTop(wallH, pd) - limit;
+      if (over > 0) wallH = Math.max(Math.min(24, wallH), wallH - over);
+      const left = limit - (H0 + wallH + verticalThickness(rs.roofThickness, pd));
+      if (left < (pd / 12) * w2) pd = Math.max(2, Math.min(pd, (12 * left) / w2 - 0.25));
+    }
+  }
+  const plate = H0 + wallH;
+  const frame: DormerFrame = { O, a, u, H0, k, plate, toPlan };
   const Td = verticalThickness(rs.roofThickness, pd);
   const baseD = plate + Td;
   const kd = pd / 12;
@@ -220,7 +261,7 @@ export function dormerGeometry(dm: Dormer, host: RoofPlane, rs: RoofSettings): D
       { x: -ww / 2, y: sill + wh },
     ];
   }
-  return { frame, planes, hole, front, window, cheek };
+  return { frame, planes, hole, front, window, cheek, wallHeight: wallH, pitch: pd };
 }
 
 /** Distance of a plan point from a plane's baseline, uphill. */
