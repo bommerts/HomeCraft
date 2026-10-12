@@ -371,6 +371,16 @@ registerBuilder3D({
           ctx.prism(panel(f.toeDepth, f.toeDepth + STD.side), elev + f.bottom, elev + f.bottom + f.toe, box, { ...meta, surface: `${owner.id}:box` });
         }
         if (f.family === 'wall') ctx.prism(panel(STD.doorT, owner.depth - STD.back), elev + f.bottom, elev + f.bottom + STD.side, box, { ...meta, surface: `${owner.id}:box` });
+        // Fillers get the same moldings as the cabinets beside them [M p.649]: crown along the top, light rail below.
+        if (f.family !== 'base' && opt(plan, owner, 'crown')) {
+          const steps: [number, number, number][] = [
+            [0, 1.25, 0.6],
+            [1.25, 2.5, 1.5],
+            [2.5, 3.25, 2.4],
+          ];
+          for (const [ya, yb, out] of steps) ctx.prism(panel(-out, 0.01), elev + f.top + ya, elev + f.top + yb, door, meta);
+        }
+        if (f.family === 'wall' && opt(plan, owner, 'lightRail')) ctx.prism(panel(-0.25, 0.75), elev + f.bottom - 1.25, elev + f.bottom, door, meta);
       }
       // Cabinets block walking (islands, runs, tall cabinets).
       for (const o of ctx.store.objectsOn(level.id)) {

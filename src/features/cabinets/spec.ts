@@ -401,7 +401,7 @@ export const KINDS: KindSpec[] = [
   {
     id: 'cab-filler-base',
     name: 'Base Cabinet Filler',
-    category: 'Cabinets/Fillers',
+    category: 'Cabinets/Base',
     family: 'base',
     type: 'filler',
     typeLabel: 'Base Filler',
@@ -494,7 +494,7 @@ export const KINDS: KindSpec[] = [
   {
     id: 'cab-filler-wall',
     name: 'Wall Cabinet Filler',
-    category: 'Cabinets/Fillers',
+    category: 'Cabinets/Wall',
     family: 'wall',
     type: 'filler',
     typeLabel: 'Wall Filler',
@@ -554,7 +554,7 @@ export const KINDS: KindSpec[] = [
   {
     id: 'cab-filler-tall',
     name: 'Full Height Filler',
-    category: 'Cabinets/Fillers',
+    category: 'Cabinets/Full Height',
     family: 'tall',
     type: 'filler',
     typeLabel: 'Full Height Filler',
