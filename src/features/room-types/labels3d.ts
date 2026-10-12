@@ -86,6 +86,10 @@ export interface Label3D {
   levelId: string;
   name: string;
   lines: string[];
+  /** Plan position of the label (default: the room's centre). */
+  at?: { x: number; y: number };
+  /** Height of the room's floor above its level's (sunken and raised rooms). */
+  floor?: number;
 }
 
 /** Register the 3D label builder; `labels` lists what to show (computed by the caller each build). */
@@ -104,8 +108,8 @@ export function registerLabels3D(labels: (app: App, levelId: string) => Label3D[
           if (!card) continue;
           // (The view disposes geometries on rebuild, so each mesh gets its own.)
           const mesh = new THREE.Mesh(new THREE.PlaneGeometry(card.width, card.height), card.material);
-          const p = labelPoint(room.inner);
-          mesh.position.set(p.x, level.elevation + 60, p.y);
+          const p = l.at ?? labelPoint(room.inner);
+          mesh.position.set(p.x, level.elevation + (l.floor ?? 0) + 60, p.y);
           mesh.renderOrder = 20;
           // Billboard: face the camera every frame. Seen from outside, the
           // current floor's labels draw over its walls so every name reads;

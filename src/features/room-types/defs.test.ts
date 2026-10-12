@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { emptyPlan, type PlanData } from '../../core/model';
-import { applyTypeDefaults, CORE_TYPE_IDS, ROOM_TYPE_DEFS, syncTypeDefaults, trimClassOf, typeDef } from './defs';
+import { CORE_TYPE_IDS, ROOM_TYPE_DEFS, trimClassOf, typeDef } from './defs';
+import { applyTypeDefaults, syncTypeDefaults } from './types';
 
 function withTag(type?: string): PlanData {
   const d = emptyPlan();
@@ -23,6 +24,11 @@ describe('room type table', () => {
     expect(typeDef('attic')?.kind).toBe('attic');
     expect(typeDef('open-below')?.kind).toBe('open-below');
     expect(typeDef('kitchen')?.kind).toBeUndefined();
+    // Chief's Court (exterior) and Slab (hybrid) functions, and Ensuite.
+    expect(typeDef('court')?.kind).toBe('exterior');
+    expect(typeDef('court')?.fn).toBe('court');
+    expect(typeDef('slab')?.kind).toBe('slab');
+    expect(typeDef('ensuite')?.label).toBe('Ensuite');
   });
 
   it('classes trim by type, and unknown types by kind', () => {
