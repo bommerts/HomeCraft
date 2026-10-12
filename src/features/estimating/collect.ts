@@ -3,18 +3,32 @@
 // This feature's own estimators tag each line with its floor, room and source
 // entities. Other features' estimators return plain EstimateLines for the
 // whole plan, so to scope them the collector runs them again on filtered
-// copies of the plan (a floor's items only, the selection only, a room's
-// contents only) and takes differences against a copy with no floor items
-// at all: plan-wide items (site, settings, terrain...) cancel out, and what
-// is left is the floor's / selection's / room's share. Over all floors, any
-// part that no single floor accounts for is listed without a floor.
+// copies of the plan and takes differences:
+//
+// - All floors: a line the plan without any floor items still produces
+//   (terrain, paving, fences, permits) is whole-plan work and goes, undivided,
+//   to the site's floor. Other lines are split by running each floor alone;
+//   what no single floor accounts for comes from floors working together
+//   (floor joists need the walls below) and goes to the upper floor of the
+//   pair that produces it. "Current floor" is the all-floors list restricted
+//   to that floor, like Chief's Restrict to Floor.
+// - Selection: the selected items alone (and the walls hosting selected doors
+//   and windows as context that is not counted). Site items (paving, fences)
+//   are isolated the same way; a selected terrain is the plan with it less
+//   the plan without it. A selected room adds its finishes (below).
+// - Room: the objects whose centre is in the room, the room's floor and
+//   ceiling finishes, moldings and subflooring (the plan less the plan
+//   without that room), and the wallboard of the wall faces facing it.
+//
+// Every line's category is mapped onto Chief's fixed categories.
 
 import type { App } from '../../core/app';
 import { pointInPolygon, type Vec2 } from '../../core/geometry';
-import { PlanStore, type PlanData, type Wall } from '../../core/model';
+import { PlanStore, type PlanData, type Room, type Wall } from '../../core/model';
 import { catalog, entityTypes, estimators, materialDefs, type EntityRef, type EstimateLine, type EstimateUnit, type Estimator } from '../../core/registry';
 import { unitSystem } from '../../core/units';
-import { OWN_ESTIMATOR_IDS } from './takeoff';
+import { chiefCategory, ROOM_FINISH_CATEGORIES, STRUCTURAL_SOURCE_CATEGORIES } from './categories';
+import { OWN_ESTIMATOR_IDS, wallFaces } from './takeoff';
 import type { TakeoffLine } from './types';
 
 export type Scope =
@@ -30,6 +44,15 @@ type El = Record<string, unknown>;
 const isObj = (x: unknown): x is El => !!x && typeof x === 'object' && !Array.isArray(x);
 const str = (x: unknown): x is string => typeof x === 'string';
 
+/** Selectable plan-wide entities that are a single object rather than a collection: ref type -> plan key. */
+export const SINGLETON_ENTITIES: Record<string, string> = { terrain: 'terrain' };
+const SINGLETON_KEYS = new Set(Object.values(SINGLETON_ENTITIES));
+
+/** The floor site work belongs to: the first floor (not a basement), like the site feature's objects. */
+export function siteLevelId(data: PlanData): string | undefined {
+  return (data.levels.find((l) => l.kind === 'floor') ?? data.levels[0])?.id;
+}
+
 /** A plan array whose items live on a floor (`levelId`) or in a wall (`wallId`). */
 export function isLevelBound(arr: unknown[]): boolean {
   return arr.some((el) => isObj(el) && (str(el.levelId) || str(el.wallId)));
@@ -39,11 +62,15 @@ export interface PlanFilter {
   wall(w: Wall): boolean;
   /** Floor- or wall-bound items other than walls; `walls` holds the ids of the walls kept. */
   item(el: El, key: string, walls: Set<string>): boolean;
+  /** Items of plan-wide collections (paving, fences, property lines...); all kept when absent. */
+  siteItem?(el: El, key: string): boolean;
+  /** Plan-wide singleton entities by plan key (the terrain); kept when absent. */
+  singleton?(key: string): boolean;
 }
 
 /**
  * A shallow copy of the plan keeping the walls and floor/wall-bound items the
- * filter accepts. Items without a floor or wall (plan-wide data), levels,
+ * filter accepts, and the plan-wide items and singletons it accepts. Levels,
  * settings and definitions (wall types...) are always kept.
  */
 export function filterPlan(data: PlanData, f: PlanFilter): PlanData {
@@ -51,42 +78,60 @@ export function filterPlan(data: PlanData, f: PlanFilter): PlanData {
   const ids = new Set(walls.map((w) => w.id));
   const out: Record<string, unknown> = { ...data, walls };
   for (const [key, val] of Object.entries(data)) {
-    if (key === 'walls' || key === 'levels' || !Array.isArray(val) || !isLevelBound(val)) continue;
-    out[key] = val.filter((el) => !isObj(el) || (!str(el.levelId) && !str(el.wallId)) || f.item(el, key, ids));
+    if (key === 'walls' || key === 'levels') continue;
+    if (Array.isArray(val)) {
+      if (isLevelBound(val)) out[key] = val.filter((el) => !isObj(el) || (!str(el.levelId) && !str(el.wallId)) || f.item(el, key, ids));
+      else if (f.siteItem && val.some(isObj)) out[key] = val.filter((el) => !isObj(el) || f.siteItem!(el, key));
+    } else if (f.singleton && SINGLETON_KEYS.has(key) && val !== undefined && !f.singleton(key)) delete out[key];
   }
   return out as unknown as PlanData;
 }
 
-/** Everything on one floor. */
-export function levelFilter(levelId: string): PlanFilter {
+/** Everything on one floor (or several). */
+export function levelFilter(...levelIds: string[]): PlanFilter {
+  const set = new Set(levelIds);
   return {
-    wall: (w) => w.levelId === levelId,
-    item: (el, _key, walls) => (str(el.wallId) ? walls.has(el.wallId) : el.levelId === levelId),
+    wall: (w) => set.has(w.levelId),
+    item: (el, _key, walls) => (str(el.wallId) ? walls.has(el.wallId) : set.has(el.levelId as string)),
   };
 }
 
 /** Nothing that lives on a floor (the plan-wide baseline). */
 export const NO_FLOOR_ITEMS: PlanFilter = { wall: () => false, item: () => false };
 
+/** Only the walls named (and the doors and windows in them). */
+export function wallsFilter(wallIds: Set<string>): PlanFilter {
+  return { wall: (w) => wallIds.has(w.id), item: (el) => str(el.wallId) && wallIds.has(el.wallId) };
+}
+
 /**
  * The selection (plus the doors/windows in selected walls), and the context
  * it needs that must not be counted: the walls hosting selected doors and
- * windows. Its share is E(withSelection) - E(context).
+ * windows. Its share is E(withSelection) - E(context). Plan-wide collections
+ * holding a selected item (paving, fences) keep only the selection; singletons
+ * (the terrain) are left out of both (a selected terrain is handled apart).
  */
 export function selectionFilters(data: PlanData, ids: Set<string>): { selection: PlanFilter; context: PlanFilter } {
   const hosts = new Set<string>();
+  const isolated = new Set<string>();
   for (const [key, val] of Object.entries(data)) {
-    if (key === 'walls' || !Array.isArray(val)) continue;
+    if (key === 'walls' || key === 'levels' || !Array.isArray(val)) continue;
+    const bound = isLevelBound(val);
     for (const el of val) {
-      if (isObj(el) && str(el.wallId) && ids.has(String(el.id)) && !ids.has(el.wallId)) hosts.add(el.wallId);
+      if (!isObj(el)) continue;
+      if (str(el.wallId) && ids.has(String(el.id)) && !ids.has(el.wallId)) hosts.add(el.wallId);
+      if (!bound && ids.has(String(el.id))) isolated.add(key);
     }
   }
+  const singleton = (): boolean => false;
   return {
     selection: {
       wall: (w) => ids.has(w.id) || hosts.has(w.id),
       item: (el) => ids.has(String(el.id)) || (str(el.wallId) && ids.has(el.wallId)),
+      siteItem: (el, key) => !isolated.has(key) || ids.has(String(el.id)),
+      singleton,
     },
-    context: { wall: (w) => hosts.has(w.id), item: () => false },
+    context: { wall: (w) => hosts.has(w.id), item: () => false, siteItem: (_el, key) => !isolated.has(key), singleton },
   };
 }
 
@@ -189,34 +234,77 @@ function toLine(a: Agg, qty: number, extra: number, extraFields: Partial<Takeoff
   return l;
 }
 
+export interface AttributeOptions {
+  /** Estimator id, stored on the lines. */
+  source?: string;
+  /** Floor whole-plan lines (and anything no floor accounts for) go to. */
+  siteLevel?: string;
+  /**
+   * Results for adjacent floors together, bottom to top (`perLevel[i]` with
+   * `perLevel[i + 1]`), asked for only when single floors leave something out.
+   */
+  pairs?: () => (Map<string, Agg> | null)[];
+}
+
 /**
  * Split an estimator's plan-wide quantities across floors. `full` is its
  * result for the whole plan, `base` for the plan without floor items, and
- * `perLevel` for each floor alone. A floor's share is its result minus the
- * baseline; shares are scaled down if they add up to more than the plan-wide
- * quantity, and any remainder is returned without a floor.
+ * `perLevel` for each floor alone (bottom to top).
+ *
+ * - A line the baseline produces is whole-plan work (site, permits): it goes
+ *   to the site floor undivided.
+ * - Otherwise each floor's own quantity is its share (scaled down if the
+ *   shares add up to more than the whole). What is left comes from floors
+ *   working together: the part a pair of adjacent floors adds over the two
+ *   alone goes to the upper floor (its floor system rests on the walls
+ *   below). Anything still unaccounted for goes to the floor with the
+ *   largest share, else the site floor, so every line has one floor.
  */
-export function attributeToLevels(full: Map<string, Agg>, base: Map<string, Agg>, perLevel: [string, Map<string, Agg>][], source?: string): TakeoffLine[] {
+export function attributeToLevels(full: Map<string, Agg>, base: Map<string, Agg>, perLevel: [string, Map<string, Agg>][], opts: AttributeOptions = {}): TakeoffLine[] {
   const out: TakeoffLine[] = [];
+  const { source, siteLevel } = opts;
+  let pairs: (Map<string, Agg> | null)[] | undefined;
   for (const [k, f] of full) {
     if (!(f.qty > EPS)) continue;
-    const parts: [string, number, Agg | undefined][] = perLevel.map(([levelId, m]) => {
-      const x = m.get(k);
-      return [levelId, Math.max(0, (x?.qty ?? 0) - (base.get(k)?.qty ?? 0)), x];
-    });
-    const sum = parts.reduce((s, [, q]) => s + q, 0);
     const tol = 1e-6 * Math.max(1, f.qty);
-    const scaleBy = sum > f.qty + tol ? f.qty / sum : 1;
-    let placed = 0;
-    for (const [levelId, q, x] of parts) {
-      const qty = q * scaleBy;
-      if (qty <= tol) continue;
-      placed += qty;
-      const share = { ...f, notes: x?.notes.length ? x.notes : f.notes };
-      out.push(toLine(share, qty, (f.extra * qty) / f.qty, { levelId, source }));
+    if ((base.get(k)?.qty ?? 0) > tol) {
+      out.push(toLine(f, f.qty, f.extra, { levelId: siteLevel, source, planWide: true }));
+      continue;
     }
-    const rest = f.qty - placed;
-    if (rest > tol) out.push(toLine(f, rest, (f.extra * rest) / f.qty, { source }));
+    const shares = new Map<string, { qty: number; notes?: string[] }>();
+    const add = (levelId: string, qty: number, notes?: string[]): void => {
+      if (!(qty > tol)) return;
+      const s = shares.get(levelId);
+      if (s) s.qty += qty;
+      else shares.set(levelId, { qty, notes });
+    };
+    const singles = perLevel.map(([, m]) => Math.max(0, m.get(k)?.qty ?? 0));
+    const sum = singles.reduce((s, q) => s + q, 0);
+    const scaleBy = sum > f.qty + tol ? f.qty / sum : 1;
+    perLevel.forEach(([levelId, m], i) => add(levelId, singles[i] * scaleBy, m.get(k)?.notes));
+    let placed = Math.min(f.qty, sum * scaleBy);
+    let rest = f.qty - placed;
+    if (rest > tol && perLevel.length > 1 && opts.pairs) {
+      pairs ??= opts.pairs();
+      const inter = perLevel.slice(1).map((_, i) => Math.max(0, (pairs![i]?.get(k)?.qty ?? 0) - singles[i] - singles[i + 1]));
+      const total = inter.reduce((s, q) => s + q, 0);
+      if (total > tol) {
+        const sc = Math.min(1, rest / total);
+        inter.forEach((q, i) => add(perLevel[i + 1][0], q * sc, pairs![i]?.get(k)?.notes));
+        placed += total * sc;
+        rest = f.qty - placed;
+      }
+    }
+    if (rest > tol) {
+      const largest = [...shares.entries()].sort((a, b) => b[1].qty - a[1].qty)[0]?.[0];
+      const to = largest ?? siteLevel;
+      if (to) add(to, rest);
+      else out.push(toLine(f, rest, (f.extra * rest) / f.qty, { source }));
+    }
+    for (const [levelId, s] of shares) {
+      const share = { ...f, notes: s.notes?.length ? s.notes : f.notes };
+      out.push(toLine(share, s.qty, (f.extra * s.qty) / f.qty, { levelId, source }));
+    }
   }
   return out;
 }
@@ -226,13 +314,42 @@ export function attributeToLevels(full: Map<string, Agg>, base: Map<string, Agg>
 
 let scopedRevision = 0;
 
+function nextRevision(): number {
+  scopedRevision += 1;
+  return -scopedRevision;
+}
+
 /** The app with `store` swapped for a read-only store over `data` (for running estimators). */
 export function appWithPlan(app: App, data: PlanData): App {
   const store = new PlanStore();
   store.data = data;
   // A unique revision, so estimators that cache by revision never mix plans up.
-  scopedRevision += 1;
-  store.revision = -scopedRevision;
+  store.revision = nextRevision();
+  return new Proxy(app, { get: (target, key) => (key === 'store' ? store : Reflect.get(target, key, target)) });
+}
+
+/**
+ * The app with a store whose rooms (rooms, allRooms, room, roomAt) are only
+ * those `keep` accepts. The store's own derived data (outlines, footprints,
+ * exterior walls) still sees every room.
+ */
+export function withRooms(app: App, keep: (r: Room) => boolean): App {
+  const real = app.store;
+  const rev = nextRevision();
+  const store = new Proxy(real, {
+    get(t, k) {
+      if (k === 'revision') return rev;
+      if (k === 'rooms') return (levelId: string) => t.rooms(levelId).filter(keep);
+      if (k === 'allRooms') return () => t.allRooms().filter(keep);
+      if (k === 'room') return (id: string) => {
+        const r = t.room(id);
+        return r && keep(r) ? r : undefined;
+      };
+      if (k === 'roomAt') return (levelId: string, p: Vec2) => t.rooms(levelId).filter(keep).find((r) => pointInPolygon(p, r.center));
+      const v = Reflect.get(t, k, t) as unknown;
+      return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+    },
+  });
   return new Proxy(app, { get: (target, key) => (key === 'store' ? store : Reflect.get(target, key, target)) });
 }
 
@@ -289,15 +406,55 @@ function levelOfRefs(app: App, refs: EntityRef[]): string | undefined {
   return undefined;
 }
 
+/** Map a line's category onto Chief's (the estimator's own becomes the subcategory). */
+export function normalizeLine(l: TakeoffLine): TakeoffLine {
+  if (l.sourceCategory !== undefined) return l;
+  const m = chiefCategory(l.category, { source: l.source, code: l.code, item: l.item });
+  const out: TakeoffLine = { ...l, category: m.category, sourceCategory: l.category };
+  if (out.subcategory === undefined && m.subcategory) out.subcategory = m.subcategory;
+  return out;
+}
+
+/** Estimators of doors and windows: a room's list leaves them (and their casings) out, as Chief does. */
+const OPENING_ESTIMATORS = new Set(['door-window-library', 'openings']);
+
+/** A room's finish line (Chief's room list): floor/ceiling finishes, wallboard, moldings, subflooring, but no structure, doors or windows. */
+export function isRoomFinish(l: TakeoffLine): boolean {
+  if (l.source && OPENING_ESTIMATORS.has(l.source)) return false;
+  const n = normalizeLine(l);
+  return ROOM_FINISH_CATEGORIES.has(n.category) && !STRUCTURAL_SOURCE_CATEGORIES.has((n.sourceCategory ?? '').trim().toLowerCase());
+}
+
+/** The walls with a face toward any of the rooms, and the share of their interior face area that faces them. */
+export function roomWalls(app: App, roomIds: Set<string>): { walls: Set<string>; ratio: number } {
+  const walls = new Set<string>();
+  const faces = wallFaces(app);
+  for (const f of faces) if (f.room && roomIds.has(f.room.id)) walls.add(f.wall.id);
+  let facing = 0;
+  let interior = 0;
+  for (const f of faces) {
+    if (!walls.has(f.wall.id) || f.exterior || !f.room) continue;
+    interior += f.area;
+    if (roomIds.has(f.room.id)) facing += f.area;
+  }
+  return { walls, ratio: interior > 0 ? facing / interior : 0 };
+}
+
 /**
  * All lines for a scope. With `byFloor` (the default) lines from other
  * features over all floors are split by floor; without it they are listed
  * plan-wide (cheaper, for live totals).
  */
 export function collectLines(app: App, scope: Scope, opts: { byFloor?: boolean } = {}): Collected {
+  if (scope.kind === 'level') {
+    // Chief's Restrict to Floor: the all-floors list, that floor's lines.
+    const all = collectCached(app, { kind: 'all' });
+    return { lines: all.lines.filter((l) => l.levelId === scope.levelId), errors: all.errors };
+  }
   const errors: CollectError[] = [];
   const lines: TakeoffLine[] = [];
   const data = app.store.data;
+  const siteLevel = siteLevelId(data);
   const selected = scope.kind === 'selection' ? new Set(scope.refs.map((r) => `${r.type}:${r.id}`)) : undefined;
   const apps = new Map<string, App>();
   const scoped = (key: string, make: () => PlanData): App => {
@@ -308,7 +465,14 @@ export function collectLines(app: App, scope: Scope, opts: { byFloor?: boolean }
   const baseline = (): App => scoped('base', () => filterPlan(data, NO_FLOOR_ITEMS));
   const room = scope.kind === 'room' ? app.store.room(scope.roomId) : undefined;
   const selIds = scope.kind === 'selection' ? new Set(scope.refs.map((r) => r.id)) : undefined;
-  const selLevel = scope.kind === 'selection' ? levelOfRefs(app, scope.refs) ?? app.levelId : undefined;
+  const selLevel = scope.kind === 'selection' ? (levelOfRefs(app, scope.refs) ?? siteLevel) : undefined;
+  const selRooms = scope.kind === 'selection' ? scope.refs.filter((r) => r.type === 'room').map((r) => app.store.room(r.id)).filter((r): r is Room => !!r) : [];
+  const selSingletons = scope.kind === 'selection' ? scope.refs.filter((r) => SINGLETON_ENTITIES[r.type] && (data as unknown as El)[SINGLETON_ENTITIES[r.type]] !== undefined) : [];
+  // Rooms whose finishes are listed: the room of a room list, or selected rooms.
+  const finishRooms = room ? [room] : selRooms;
+  const finishIds = new Set(finishRooms.map((r) => r.id));
+  const faces = finishRooms.length ? roomWalls(app, finishIds) : undefined;
+  const noRooms = (a: App): App => withRooms(a, () => false);
 
   for (const e of estimators.all()) {
     if (OWN_ESTIMATOR_IDS.has(e.id)) {
@@ -320,11 +484,14 @@ export function collectLines(app: App, scope: Scope, opts: { byFloor?: boolean }
       const r = run(e, a, errors);
       return r ? aggregate(r) : null;
     };
+    let fullAgg: Map<string, Agg> | null | undefined;
+    const full = (): Map<string, Agg> | null => (fullAgg === undefined ? (fullAgg = agg(app)) : fullAgg);
+
     if (scope.kind === 'all') {
-      const full = agg(app);
-      if (!full) continue;
-      if (opts.byFloor === false || !full.size) {
-        for (const a of full.values()) if (a.qty > EPS) lines.push(toLine(a, a.qty, a.extra, { source: e.id }));
+      const f = full();
+      if (!f) continue;
+      if (opts.byFloor === false || !f.size) {
+        for (const a of f.values()) if (a.qty > EPS) lines.push(toLine(a, a.qty, a.extra, { source: e.id }));
         continue;
       }
       const base = agg(baseline());
@@ -340,35 +507,75 @@ export function collectLines(app: App, scope: Scope, opts: { byFloor?: boolean }
         per.push([level.id, m]);
       }
       if (!ok) continue;
-      lines.push(...attributeToLevels(full, base, per, e.id));
-    } else if (scope.kind === 'level') {
-      const m = agg(scoped(`level:${scope.levelId}`, () => filterPlan(data, levelFilter(scope.levelId))));
-      const base = m && agg(baseline());
-      if (!m || !base) continue;
-      for (const a of difference(m, base)) lines.push(toLine(a, a.qty, a.extra, { levelId: scope.levelId, source: e.id }));
-    } else if (scope.kind === 'selection') {
+      const pairs = (): (Map<string, Agg> | null)[] =>
+        data.levels.slice(1).map((upper, i) => agg(scoped(`pair:${data.levels[i].id}:${upper.id}`, () => filterPlan(data, levelFilter(data.levels[i].id, upper.id)))));
+      lines.push(...attributeToLevels(f, base, per, { source: e.id, siteLevel, pairs }));
+      continue;
+    }
+
+    if (scope.kind === 'selection') {
       const f = selectionFilters(data, selIds!);
       const withSel = agg(scoped('sel', () => filterPlan(data, f.selection)));
       const ctx = withSel && agg(scoped('sel-context', () => filterPlan(data, f.context)));
-      if (!withSel || !ctx) continue;
-      for (const a of difference(withSel, ctx)) lines.push(toLine(a, a.qty, a.extra, { levelId: selLevel, source: e.id }));
+      if (withSel && ctx) for (const a of difference(withSel, ctx)) lines.push(toLine(a, a.qty, a.extra, { levelId: selLevel, refs: scope.refs, source: e.id }));
+      if (selSingletons.length) {
+        // A selected terrain: the plan with it less the plan without it.
+        const all = full();
+        const without = all && agg(scoped('sel-no-singletons', () => {
+          const c = { ...data } as unknown as El;
+          for (const r of selSingletons) delete c[SINGLETON_ENTITIES[r.type]];
+          return c as unknown as PlanData;
+        }));
+        if (all && without) for (const a of difference(all, without)) lines.push(toLine(a, a.qty, a.extra, { levelId: siteLevel, refs: selSingletons, source: e.id, planWide: true }));
+      }
     } else if (room) {
+      // The objects in the room.
       const m = agg(scoped('room', () => filterPlan(data, roomContentsFilter(room.levelId, room.inner))));
       const base = m && agg(baseline());
-      if (!m || !base) continue;
-      for (const a of difference(m, base)) lines.push(toLine(a, a.qty, a.extra, { levelId: room.levelId, roomId: room.id, source: e.id }));
+      if (m && base) for (const a of difference(m, base)) lines.push(toLine(a, a.qty, a.extra, { levelId: room.levelId, roomId: room.id, source: e.id }));
+    }
+
+    if (finishRooms.length && faces) {
+      const fields: Partial<TakeoffLine> = {
+        levelId: finishRooms[0].levelId,
+        roomId: room?.id,
+        refs: finishRooms.map((r) => ({ type: 'room', id: r.id })),
+        source: e.id,
+      };
+      // The rooms' own finishes, moldings and subflooring: the plan less the plan without those rooms.
+      const all = full();
+      const without = all && agg(withRooms(app, (r) => !finishIds.has(r.id)));
+      if (all && without) {
+        for (const a of difference(all, without)) {
+          const l = toLine(a, a.qty, a.extra, fields);
+          if (isRoomFinish(l)) lines.push(l);
+        }
+      }
+      // Wallboard on the wall faces facing the rooms: that share of the walls' wallboard.
+      if (faces.walls.size && faces.ratio > 0) {
+        const w = agg(noRooms(scoped(`walls:${[...faces.walls].sort().join(',')}`, () => filterPlan(data, wallsFilter(faces.walls)))));
+        const b = w && agg(noRooms(baseline()));
+        if (w && b) {
+          for (const a of difference(w, b)) {
+            const l = normalizeLine(toLine(a, a.qty * faces.ratio, a.extra * faces.ratio, fields));
+            if (l.category === 'Wallboard') lines.push(l);
+          }
+        }
+      }
     }
   }
-  return { lines, errors };
+  return { lines: lines.map(normalizeLine), errors };
 }
 
 // ---------------------------------------------------------------------------
 // A small cache: the side panel and the Materials List ask often.
 
-const cache = new Map<string, Collected>();
+const caches = new WeakMap<object, Map<string, Collected>>();
 
 /** collectLines, reused while the plan, scope, units and registries are unchanged. */
 export function collectCached(app: App, scope: Scope, opts: { byFloor?: boolean } = {}): Collected {
+  let cache = caches.get(app.store);
+  if (!cache) caches.set(app.store, (cache = new Map()));
   const key = [
     app.store.revision,
     JSON.stringify(scope),
@@ -383,6 +590,6 @@ export function collectCached(app: App, scope: Scope, opts: { byFloor?: boolean 
   if (hit) return hit;
   const r = collectLines(app, scope, opts);
   cache.set(key, r);
-  while (cache.size > 6) cache.delete(cache.keys().next().value as string);
+  while (cache.size > 8) cache.delete(cache.keys().next().value as string);
   return r;
 }

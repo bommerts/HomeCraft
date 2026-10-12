@@ -331,19 +331,22 @@ export function lookupOverride(costs: Record<string, CostEntry> | undefined, cod
   return best ? { key: best, entry: costs[best] } : undefined;
 }
 
-export type PriceSource = 'plan' | 'item' | 'list' | 'none';
+export type PriceSource = 'plan' | 'master' | 'item' | 'list' | 'none';
 
 export interface ResolvedPrice {
   unitCost: number;
   /** Percent. */
   markup: number;
   labor: number;
+  equipment: number;
   /** Waste percent to apply, if the price list or the user sets one. */
   waste?: number;
   /** Where the unit cost came from. */
   source: PriceSource;
-  /** The plan price entry key that applies (exact code or prefix). */
+  /** The plan entry key that applies (exact code or prefix). */
   overrideKey?: string;
+  /** The Master List entry key that applies (exact code or prefix). */
+  masterKey?: string;
   description?: string;
   notes?: string;
 }
@@ -351,23 +354,31 @@ export interface ResolvedPrice {
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
 /**
- * Price a line. Each value falls back separately: the plan's entry, then the
- * line's own default (unit cost / labor from its estimator), then the
- * built-in list; markup falls back to the plan's default markup.
+ * Price a line. Each value falls back separately: the plan's entry (what
+ * was typed in this plan's Materials List), then the Master List shared by
+ * every plan, then the line's own default (unit cost / labor from its
+ * estimator), then the built-in list; markup falls back to the plan's
+ * default markup and equipment to zero.
  */
 export function resolvePrice(
   line: { code: string; unit: EstimateUnit; item?: string; unitCost?: number; labor?: number },
   costs: Record<string, CostEntry> | undefined,
   defaultMarkup = 0,
+  master?: Record<string, CostEntry>,
 ): ResolvedPrice {
   const ov = lookupOverride(costs, line.code);
   const o = ov?.entry;
+  const mv = lookupOverride(master, line.code);
+  const m = mv?.entry;
   const list = lookupDefaultPrice(line.code, line.unit, line.item ?? '');
   let unitCost = 0;
   let source: PriceSource = 'none';
   if (finite(o?.unitCost)) {
     unitCost = o!.unitCost!;
     source = 'plan';
+  } else if (finite(m?.unitCost)) {
+    unitCost = m!.unitCost!;
+    source = 'master';
   } else if (finite(line.unitCost)) {
     unitCost = line.unitCost;
     source = 'item';
@@ -375,18 +386,21 @@ export function resolvePrice(
     unitCost = list.unitCost;
     source = 'list';
   }
-  const labor = finite(o?.labor) ? o!.labor! : finite(line.labor) ? line.labor : list ? list.labor : 0;
-  const markup = finite(o?.markup) ? o!.markup! : defaultMarkup;
-  const waste = finite(o?.waste) ? o!.waste : list?.waste;
+  const labor = finite(o?.labor) ? o!.labor! : finite(m?.labor) ? m!.labor! : finite(line.labor) ? line.labor : list ? list.labor : 0;
+  const markup = finite(o?.markup) ? o!.markup! : finite(m?.markup) ? m!.markup! : defaultMarkup;
+  const equipment = finite(o?.equipment) ? o!.equipment! : finite(m?.equipment) ? m!.equipment! : 0;
+  const waste = finite(o?.waste) ? o!.waste : finite(m?.waste) ? m!.waste : list?.waste;
   return {
     unitCost,
     markup,
     labor,
+    equipment,
     waste,
     source,
     overrideKey: ov?.key,
-    description: o?.description ?? list?.description,
-    notes: o?.notes,
+    masterKey: mv?.key,
+    description: o?.description ?? m?.description ?? list?.description,
+    notes: o?.notes ?? m?.notes,
   };
 }
 

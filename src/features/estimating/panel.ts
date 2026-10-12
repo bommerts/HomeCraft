@@ -203,14 +203,15 @@ export function renderEstimatePanel(app: App, el: HTMLElement, list: () => Mater
   const open = h('button', 'primary', 'Open Materials List');
   open.type = 'button';
   open.addEventListener('click', () => list().open(scope, 'list'));
-  const prices = h('button', '', 'Price List…');
+  const prices = h('button', '', 'Master List…');
   prices.type = 'button';
-  prices.addEventListener('click', () => list().open(undefined, 'prices'));
+  prices.title = 'Prices shared by every plan';
+  prices.addEventListener('click', () => list().open(undefined, 'master'));
   const settings = h('button', '', 'Settings…');
   settings.type = 'button';
   settings.addEventListener('click', () => void openSettingsDialog(app));
   actions.append(open, prices, settings);
   root.append(actions);
-  root.append(h('p', 'muted hint', 'Prices are typical 2026 US averages until you set your own in the Price List. Totals update as you edit.'));
+  root.append(h('p', 'muted hint', 'Prices are typical 2026 US averages until you set your own in a Materials List or the Master List. Totals update as you edit.'));
   el.append(root);
 }

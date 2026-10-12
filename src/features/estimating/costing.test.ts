@@ -8,7 +8,10 @@ import {
   formatQty,
   groupRows,
   lineTotal,
+  manualRowToRow,
   parseNumber,
+  reportRowToRow,
+  rowToReportRow,
   searchRows,
   sortRows,
   summarize,
@@ -47,6 +50,8 @@ describe('total formula', () => {
     expect(lineTotal(10, 2, 5, 20, 3)).toBeCloseTo(72 + 36);
     expect(lineTotal(0, 0, 5, 20, 3)).toBe(0);
     expect(lineTotal(4, 0, 100, -10, 0)).toBeCloseTo(360);
+    // Equipment is per unit, like labor.
+    expect(lineTotal(10, 2, 5, 20, 3, 1)).toBeCloseTo(72 + 36 + 12);
   });
 });
 
@@ -129,6 +134,42 @@ describe('rows', () => {
   it('take the item default price over the built-in list', () => {
     const rows = buildRows([{ category: 'Furniture', item: 'Sofa', code: 'object/sofa', qty: 2, unit: 'ea', unitCost: 1450, labor: 60 } as TakeoffLine], opts());
     expect(rows[0]).toMatchObject({ unitCost: 1450, labor: 60, source: 'item', total: 2 * 1510 });
+  });
+
+  it('use the Master List below the plan’s own values', () => {
+    const sofa = { category: 'Furniture', item: 'Sofa', code: 'object/sofa', qty: 1, unit: 'ea', unitCost: 1450, labor: 60 } as TakeoffLine;
+    const master = { 'object/sofa': { unitCost: 1800, supplier: 'Furniture Barn', equipment: 5 } };
+    const m = buildRows([sofa], opts({ master }))[0];
+    expect(m).toMatchObject({ unitCost: 1800, labor: 60, equipment: 5, supplier: 'Furniture Barn', source: 'master', masterKey: 'object/sofa' });
+    expect(m.total).toBe(1800 + 60 + 5);
+    const p = buildRows([sofa], opts({ master, costs: { 'object/sofa': { unitCost: 2000, supplier: 'Local' } } }))[0];
+    expect(p).toMatchObject({ unitCost: 2000, supplier: 'Local', source: 'plan' });
+    expect(p.own.unitCost).toBe(true);
+    expect(p.own.supplier).toBe(true);
+  });
+
+  it('show the user’s description, code, category and Extra for a code', () => {
+    const r = buildRows(lines, opts({ costs: { 'flooring/floor-oak': { descriptionEdit: 'Select red oak, 3 1/4"', sku: 'RO-325', category: 'General', extra: 30 } } }))[0];
+    expect(r).toMatchObject({ item: 'Select red oak, 3 1/4"', calcItem: 'Oak Plank Flooring', sku: 'RO-325', code: 'flooring/floor-oak', category: 'General', calcCategory: 'Flooring', extra: 30 });
+    expect(r.own).toMatchObject({ item: true, code: true, category: true, extra: true });
+    // Typed Extra is split between the code's rows when they are not summed.
+    const split = buildRows(lines, opts({ sumSimilar: false, costs: { 'flooring/floor-oak': { extra: 45 } } }));
+    expect(split.reduce((s, x) => s + x.extra, 0)).toBeCloseTo(45);
+    expect(split.find((x) => x.notes === 'Kitchen')?.extra).toBeCloseTo(20);
+  });
+
+  it('price line items typed by hand and Report rows with the same formula', () => {
+    const m = manualRowToRow(
+      { id: 'm1', category: 'General', description: 'Dumpster', qty: 2, extra: 1, unit: 'ea', unitCost: 100, labor: 10, equipment: 5, supplier: 'Haul Co' },
+      { levelName: () => 'Floor 1', settings: settingsOf({ markup: 10 }) },
+    );
+    expect(m).toMatchObject({ id: 'manual:m1', kind: 'manual', markup: 10, floor: '', supplier: 'Haul Co' });
+    expect(m.total).toBeCloseTo(3 * 100 * 1.1 + 3 * 10 + 3 * 5);
+    const rep = rowToReportRow(m, 'r1');
+    expect(rep).toMatchObject({ id: 'r1', item: 'Dumpster', qty: 2, extra: 1, unitCost: 100, markup: 10, labor: 10, equipment: 5, supplier: 'Haul Co' });
+    const back = reportRowToRow(rep);
+    expect(back.kind).toBe('report');
+    expect(back.total).toBeCloseTo(m.total);
   });
 });
 

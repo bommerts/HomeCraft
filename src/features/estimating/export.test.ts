@@ -185,8 +185,8 @@ describe('HTML', () => {
 describe('price list CSV', () => {
   it('writes the documented columns', () => {
     const text = priceListToCSV([{ code: 'flooring/tile-', description: 'Tile, installed', unit: 'sf', unitCost: 5, labor: 8 }]);
-    expect(text.split('\r\n')[0]).toBe('code,description,unit,unitCost,labor,markup,waste,notes');
-    expect(text.split('\r\n')[1]).toBe('flooring/tile-,"Tile, installed",sf,5,8,,,');
+    expect(text.split('\r\n')[0]).toBe('code,description,unit,unitCost,labor,equipment,markup,waste,supplier,manufacturer,notes');
+    expect(text.split('\r\n')[1]).toBe('flooring/tile-,"Tile, installed",sf,5,8,,,,,,');
   });
 
   it('reads it back, with header names in any order and money formatting', () => {
@@ -200,9 +200,9 @@ describe('price list CSV', () => {
   it('reads files without a header positionally and round-trips the export', () => {
     const r = parsePriceListCSV('door-interior,Interior door,ea,240,170\n');
     expect(r.entries['door-interior']).toEqual({ description: 'Interior door', unit: 'ea', unitCost: 240, labor: 170 });
-    const rows = [{ code: '=evil', description: 'x', unit: 'gal' as const, unitCost: 40, labor: 190, markup: 5, waste: 0, notes: 'n, "q"' }];
+    const rows = [{ code: '=evil', description: 'x', unit: 'gal' as const, unitCost: 40, labor: 190, equipment: 3, markup: 5, waste: 0, supplier: 'ABC Supply', notes: 'n, "q"' }];
     const back = parsePriceListCSV(priceListToCSV(rows));
-    expect(back.entries['=evil']).toEqual({ description: 'x', unit: 'gal', unitCost: 40, labor: 190, markup: 5, waste: 0, notes: 'n, "q"' });
+    expect(back.entries['=evil']).toEqual({ description: 'x', unit: 'gal', unitCost: 40, labor: 190, equipment: 3, markup: 5, waste: 0, supplier: 'ABC Supply', notes: 'n, "q"' });
   });
 
   it('understands unit names', () => {

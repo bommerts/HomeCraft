@@ -1,4 +1,6 @@
-/* Materials List view, Price List and Estimate side panel. */
+/* Materials List view, Master List, Specification and Management dialogs, and
+   the Estimate side panel. Colours come from the interface tokens (light and
+   dark themes). */
 
 /* ---------------------------------------------------------------- view */
 
@@ -122,7 +124,8 @@
 }
 
 .est-warn {
-  background: #fdf0ee;
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
   color: var(--danger);
 }
 
@@ -148,7 +151,18 @@
   table-layout: fixed;
 }
 
+.est-table col.c-num {
+  width: 38px;
+}
 .est-table col.c-cat {
+  width: 120px;
+}
+.est-table col.c-sub,
+.est-table col.c-label,
+.est-table col.c-size {
+  width: 100px;
+}
+.est-table col.c-supplier {
   width: 120px;
 }
 .est-table col.c-floor {
@@ -165,7 +179,7 @@
   width: 72px;
 }
 .est-table col.c-unit {
-  width: 46px;
+  width: 52px;
 }
 .est-table col.c-money {
   width: 92px;
@@ -179,17 +193,24 @@
 .est-table col.c-notes {
   width: 22%;
 }
-.est-table col.p-code {
-  width: 20%;
+/* Master List: fixed columns, scrolled sideways when the view is narrow. */
+.est-table.est-prices {
+  min-width: 1480px;
 }
-.est-table col.p-desc {
-  width: 24%;
+.est-prices col.p-code {
+  width: 170px;
+}
+.est-prices col.p-desc {
+  width: 230px;
+}
+.est-prices col.c-notes {
+  width: 190px;
 }
 .est-table col.p-src {
-  width: 92px;
+  width: 112px;
 }
 .est-table col.p-reset {
-  width: 64px;
+  width: 76px;
 }
 
 .est-table th {
@@ -266,7 +287,80 @@
 }
 
 .est-row:hover td {
-  background: #f7f6f2;
+  background: var(--zebra);
+}
+
+.est-row.sel td {
+  background: var(--sel-fill);
+}
+
+.est-row.sel td.c-num {
+  background: var(--pressed);
+}
+
+.est-table td.c-num,
+.est-table th.c-num {
+  padding: 0;
+  text-align: center;
+  background: var(--table-head);
+  border-right: 1px solid var(--line);
+}
+
+.est-num,
+.est-num-all {
+  display: block;
+  width: 100%;
+  padding: 3px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.est-num:hover:not(:disabled),
+.est-num-all:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.est-row.sel .est-num {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Grid lines (Specification > Appearance). */
+.est-list:not(.grid-h) td {
+  border-bottom-color: transparent;
+}
+
+.est-list.grid-v td + td,
+.est-list.grid-v th + th {
+  border-left: 1px solid var(--line-2);
+}
+
+.est-list.grid-dashed td {
+  border-bottom-style: dashed;
+}
+
+.est-list.grid-dashed.grid-v td + td {
+  border-left-style: dashed;
+}
+
+.est-list.font-small {
+  font-size: 11px;
+}
+
+.est-list.font-large {
+  font-size: 14px;
+}
+
+.est-list.font-large .est-cell,
+.est-list.font-small .est-cell {
+  font-size: inherit;
 }
 
 .est-row.unused td {
@@ -274,7 +368,7 @@
 }
 
 .est-cat td {
-  background: #f1efe9;
+  background: var(--table-head);
   border-bottom: 1px solid var(--line);
   font-weight: 600;
   padding-top: 5px;
@@ -318,24 +412,49 @@
   min-width: 0;
 }
 
+/* Beats the theme's generic field rule (input:not(...)) without !important; states set the variables. */
+.est-view input.est-cell:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='color']),
+.est-view select.est-cell {
+  background-color: var(--cell-bg, transparent);
+  border-color: var(--cell-border, transparent);
+}
+
 .n .est-cell {
   text-align: right;
 }
 
 .est-cell:hover {
-  border-color: var(--line);
-  background: var(--field-bg, #fff);
+  --cell-bg: var(--field-bg);
+  --cell-border: var(--line);
 }
 
 .est-cell:focus {
   outline: none;
-  border-color: var(--accent);
-  background: var(--field-bg, #fff);
+  --cell-bg: var(--field-bg);
+  --cell-border: var(--accent);
 }
 
-.est-cell.src-plan {
-  color: #1d5fb8;
+.est-cell.src-plan,
+.est-select.src-plan {
+  color: var(--accent-text);
   font-weight: 600;
+}
+
+.est-cell.src-master {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.est-select {
+  appearance: auto;
+  cursor: pointer;
+  padding: 1px 2px;
+}
+
+.est-select option {
+  color: var(--text);
+  background: var(--field-bg);
+  font-weight: 400;
 }
 
 .est-cell.src-none {
@@ -343,8 +462,13 @@
 }
 
 .est-cell.invalid {
-  border-color: var(--danger);
-  background: #fdf0ee;
+  --cell-bg: var(--error-bg);
+  --cell-border: var(--danger);
+}
+
+.est-cell.mono {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px;
 }
 
 .est-notes {
@@ -362,8 +486,18 @@
 }
 
 .p-src.src-plan {
-  color: #1d5fb8;
+  color: var(--accent-text);
   font-weight: 600;
+}
+
+.p-src.src-master {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.est-plan-mark {
+  color: var(--accent-text);
+  font-weight: 400;
 }
 
 .p-src.src-none {
@@ -462,6 +596,218 @@
 .est-menu-sub {
   font-size: 11.5px;
   color: var(--muted);
+}
+
+.est-menu-item:disabled .est-menu-label,
+.est-menu-item:disabled .est-menu-sub {
+  opacity: 0.5;
+}
+
+.est-menu-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--line-2);
+}
+
+/* ---------------------------------------------------------------- tabs, badges, toolbar */
+
+.est-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--pressed);
+  color: var(--accent-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: 1px;
+}
+
+.est-check.disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.est-scope:disabled {
+  opacity: 0.85;
+}
+
+/* ---------------------------------------------------------------- Specification dialog */
+
+.est-spec-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 300px;
+  overflow: auto;
+  border: 1px solid var(--input-border);
+  background: var(--field-bg);
+  padding: 2px 0;
+}
+
+.est-spec-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.est-spec-check:hover {
+  background: var(--hover);
+}
+
+.est-spec-buttons {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.est-spec-buttons.vertical {
+  flex-direction: column;
+  margin-top: 0;
+}
+
+.est-spec-columns {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.est-spec-collist {
+  flex: 1;
+  min-width: 0;
+}
+
+.est-spec-col {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  cursor: default;
+  white-space: nowrap;
+}
+
+.est-spec-col:hover {
+  background: var(--hover);
+}
+
+.est-spec-col.active {
+  background: var(--pressed);
+}
+
+.est-spec-col-name {
+  min-width: 96px;
+}
+
+.est-spec-col-hint {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.est-spec-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.est-spec-stack .est-spec-check {
+  padding-left: 0;
+}
+
+.est-spec-stack .est-spec-check:hover {
+  background: transparent;
+}
+
+.est-spec-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.est-spec-row select {
+  width: auto;
+  min-width: 120px;
+}
+
+/* ---------------------------------------------------------------- Management dialog */
+
+.modal.cdlg.est-mgmt-dialog .cdlg-body.est-mgmt {
+  flex-direction: row;
+  align-items: stretch;
+  gap: 10px;
+  padding: 10px 12px 6px;
+  overflow: hidden;
+}
+
+.est-mgmt-list {
+  flex: 1;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border: 1px solid var(--input-border);
+  background: var(--field-bg);
+  outline: none;
+}
+
+.est-mgmt-list:focus-visible {
+  border-color: var(--accent);
+}
+
+.est-mgmt-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1.4fr) minmax(0, 1.3fr) minmax(0, 1.5fr);
+  gap: 8px;
+  padding: 3px 8px;
+  cursor: default;
+  white-space: nowrap;
+}
+
+.est-mgmt-row > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.est-mgmt-row:not(.est-mgmt-head):hover {
+  background: var(--hover);
+}
+
+.est-mgmt-row.active {
+  background: var(--pressed);
+}
+
+.est-mgmt-head {
+  position: sticky;
+  top: 0;
+  background: var(--table-head);
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.est-mgmt-row .m-type,
+.est-mgmt-row .m-date {
+  color: var(--muted);
+}
+
+.est-mgmt-row.active .m-type,
+.est-mgmt-row.active .m-date {
+  color: var(--text);
+}
+
+.est-mgmt-empty {
+  padding: 24px 16px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.est-mgmt-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: none;
+  width: 96px;
 }
 
 /* ---------------------------------------------------------------- side panel */
@@ -587,7 +933,7 @@
 
 .est-bar-row:hover .est-bar-fill,
 .est-bar-row:focus-visible .est-bar-fill {
-  background: #2569c2;
+  background: var(--accent-strong);
 }
 
 .est-bar-top {

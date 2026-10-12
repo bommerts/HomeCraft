@@ -23,15 +23,20 @@ export const OWN_ESTIMATORS = {
 
 export const OWN_ESTIMATOR_IDS = new Set<string>(Object.values(OWN_ESTIMATORS));
 
-/** Library categories whose objects are counted here (others are estimated by their own features). */
-export const COUNTED_OBJECT_CATEGORIES: Record<string, string> = {
-  Furniture: 'Furniture',
-  Decor: 'Decor',
-  Appliances: 'Appliances',
-  Plumbing: 'Plumbing Fixtures',
-  Fireplaces: 'Fireplaces',
-  Outdoor: 'Outdoor',
-  Structure: 'Structure',
+/**
+ * Library categories whose objects are counted here (others are estimated by
+ * their own features), with Chief's Materials List category for them [M
+ * p.1054]: furnishings are Furniture, fixtures (plumbing, fireplaces) are
+ * Fixtures, appliances are Appliance, posts and beams are Framing.
+ */
+export const COUNTED_OBJECT_CATEGORIES: Record<string, { category: string; subcategory?: string }> = {
+  Furniture: { category: 'Furniture' },
+  Decor: { category: 'Furniture', subcategory: 'Decor' },
+  Appliances: { category: 'Appliance' },
+  Plumbing: { category: 'Fixtures', subcategory: 'Plumbing' },
+  Fireplaces: { category: 'Fixtures', subcategory: 'Fireplaces' },
+  Outdoor: { category: 'Furniture', subcategory: 'Outdoor' },
+  Structure: { category: 'Framing', subcategory: 'Structure' },
 };
 
 /**
@@ -262,7 +267,9 @@ export function paintLines(app: App): TakeoffLine[] {
     const base = { levelId: f.level.id, roomId: f.room?.id, refs, label, area: f.area, source: OWN_ESTIMATORS.paint };
     out.push({
       ...base,
-      category: 'Paint',
+      // Chief: wall coverings are Interior Trim; an exterior finish belongs with the Siding.
+      category: f.exterior ? 'Siding' : 'Interior Trim',
+      subcategory: 'Paint',
       item: `${materialName(f.material)} — ${where} walls`,
       code: `paint/${where}/${f.material}`,
       qty: (sf * st.paintCoats) / st.paintCoverage,
@@ -274,7 +281,8 @@ export function paintLines(app: App): TakeoffLine[] {
       const primer = coverageText(PRIMER_COVERAGE, 1);
       out.push({
         ...base,
-        category: 'Paint',
+        category: 'Interior Trim',
+        subcategory: 'Paint',
         item: 'Drywall primer (PVA)',
         code: 'primer/interior',
         qty: sf / PRIMER_COVERAGE,
@@ -314,7 +322,9 @@ export function ceilingLines(app: App): TakeoffLine[] {
       if (!isPaint(mat)) {
         out.push({
           ...base,
-          category: 'Ceilings',
+          // Chief lists ceiling finish materials under Wallboard [M p.838].
+          category: 'Wallboard',
+          subcategory: 'Ceiling',
           item: `${materialName(mat)} — ceiling`,
           code: `ceiling-finish/${mat}`,
           qty: sf,
@@ -325,7 +335,8 @@ export function ceilingLines(app: App): TakeoffLine[] {
       }
       if (!drywallElsewhere) out.push({
         ...base,
-        category: 'Drywall',
+        category: 'Wallboard',
+        subcategory: 'Ceiling',
         item: `${isMetric() ? '12.5 mm' : formatLength(0.5, 'in')} ceiling drywall — hang, tape & finish`,
         code: 'drywall/ceiling',
         qty: sf,
@@ -336,7 +347,8 @@ export function ceilingLines(app: App): TakeoffLine[] {
         const primer = coverageText(PRIMER_COVERAGE, 1);
         out.push({
           ...base,
-          category: 'Paint',
+          category: 'Interior Trim',
+          subcategory: 'Paint',
           item: 'Drywall primer (PVA)',
           code: 'primer/interior',
           qty: sf / PRIMER_COVERAGE,
@@ -348,7 +360,8 @@ export function ceilingLines(app: App): TakeoffLine[] {
       }
       out.push({
         ...base,
-        category: 'Paint',
+        category: 'Interior Trim',
+        subcategory: 'Paint',
         item: `${materialName(mat)} — ceilings`,
         code: `paint/ceiling/${mat}`,
         qty: (sf * st.paintCoats) / st.paintCoverage,
@@ -373,8 +386,8 @@ export function objectLines(app: App): TakeoffLine[] {
     const item = catalog.get(o.catalogId);
     if (!item) continue;
     const top = item.category.split('/')[0].trim();
-    const category = COUNTED_OBJECT_CATEGORIES[top];
-    if (!category) continue;
+    const counted = COUNTED_OBJECT_CATEGORIES[top];
+    if (!counted) continue;
     const owner = DEFERRED_OBJECT_CATEGORIES[top];
     if (owner && estimators.get(owner)) continue;
     let rooms = roomsByLevel.get(o.levelId);
@@ -383,7 +396,8 @@ export function objectLines(app: App): TakeoffLine[] {
     const price = objectPrice(top, item.name, [...(item.keywords ?? []), ...item.category.split('/').slice(1)]);
     const label = o.label || (room ? roomName(room) : undefined);
     out.push({
-      category,
+      category: counted.category,
+      ...(counted.subcategory ? { subcategory: counted.subcategory } : {}),
       item: item.name,
       code: `object/${item.id}`,
       qty: 1,
@@ -395,6 +409,7 @@ export function objectLines(app: App): TakeoffLine[] {
       roomId: room?.id,
       refs: [{ type: 'object', id: o.id }],
       label,
+      ...(o.label ? { planLabel: o.label } : {}),
       source: OWN_ESTIMATORS.objects,
     });
   }

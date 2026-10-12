@@ -2,13 +2,16 @@
 // List): collects lines from every registered estimator plus this feature's
 // own (flooring, paint and primer, ceiling drywall and finishes, and counts of
 // furniture, decor, appliances, plumbing fixtures, fireplaces, outdoor and
-// structural library objects), prices them from the plan's price list and a
-// built-in 2026 price list, and shows them in a live Materials List view,
-// an Estimate side panel and CSV / Excel XML / HTML exports.
+// structural library objects), maps them onto Chief's categories, prices
+// them from the plan, the user's Master List and a built-in 2026 price list,
+// and shows them in a live Materials List view (saved lists and Reports,
+// Materials List Management, the Specification dialog), an Estimate side
+// panel and CSV / Excel XML / HTML exports.
 
 import './estimating.css';
 import type { App } from '../../core/app';
 import {
+  commands,
   registerCommand,
   registerDefaultsSection,
   registerEstimator,
@@ -19,35 +22,24 @@ import {
   registerWorkspaceView,
 } from '../../core/registry';
 import type { Scope } from './collect';
-import { listPrefs, scopeLabel, selectedRoomId } from './estimate';
-import { renderEstimatePanel } from './panel';
-import { ceilingLines, flooringLines, objectLines, OWN_ESTIMATORS, paintLines } from './takeoff';
-import { ESTIMATE_UNITS, type CostEntry, type EstimateSettings } from './types';
-import { MaterialsListView, planName, settingsFields, openSettingsDialog, VIEW_ID } from './view';
-import { exportDoc, listView } from './estimate';
+import { exportDoc, listPrefs, listView, scopeLabel, selectedRoomId } from './estimate';
 import { toDelimited, toExcelXml, toHtml } from './export';
+import { openManagement } from './manage';
+import { sanitizeCosts, sanitizeManualRow, sanitizeSavedList } from './master';
+import { renderEstimatePanel } from './panel';
+import { openSpecDialog } from './spec-dialog';
+import { ceilingLines, flooringLines, objectLines, OWN_ESTIMATORS, paintLines } from './takeoff';
+import type { EstimateSettings, ManualRow, SavedList } from './types';
+import { MaterialsListView, planName, settingsFields, VIEW_ID } from './view';
 
 // ---------------------------------------------------------------------------
 // Data
 
 const finiteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
-/** Keep plan.costs / plan.estimateSettings well-formed when a plan is opened. */
+/** Keep the estimating data well-formed when a plan is opened. */
 registerMigration((d) => {
-  const raw = d.costs as unknown;
-  const costs: Record<string, CostEntry> = {};
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    for (const [code, e] of Object.entries(raw as Record<string, unknown>)) {
-      if (!code || !e || typeof e !== 'object') continue;
-      const src = e as Record<string, unknown>;
-      const out: CostEntry = {};
-      for (const k of ['unitCost', 'markup', 'labor', 'waste'] as const) if (finiteNum(src[k])) out[k] = src[k] as number;
-      if (typeof src.description === 'string') out.description = src.description;
-      if (typeof src.notes === 'string' && src.notes) out.notes = src.notes;
-      if (typeof src.unit === 'string' && (ESTIMATE_UNITS as string[]).includes(src.unit)) out.unit = src.unit as CostEntry['unit'];
-      if (out.unitCost !== undefined || out.markup !== undefined || out.labor !== undefined || out.waste !== undefined || out.notes) costs[code] = out;
-    }
-  }
+  const costs = sanitizeCosts(d.costs as unknown);
   if (Object.keys(costs).length) d.costs = costs;
   else delete d.costs;
   const s = d.estimateSettings as unknown;
@@ -59,6 +51,12 @@ registerMigration((d) => {
     if (typeof src.primer === 'boolean') out.primer = src.primer;
     d.estimateSettings = out;
   }
+  const rows = Array.isArray(d.materialsListRows) ? (d.materialsListRows as unknown[]).map(sanitizeManualRow).filter((r): r is ManualRow => !!r) : [];
+  if (rows.length) d.materialsListRows = rows;
+  else delete d.materialsListRows;
+  const lists = Array.isArray(d.materialsLists) ? (d.materialsLists as unknown[]).map(sanitizeSavedList).filter((l): l is SavedList => !!l) : [];
+  if (lists.length) d.materialsLists = lists;
+  else delete d.materialsLists;
 });
 
 // ---------------------------------------------------------------------------
@@ -123,6 +121,9 @@ function openList(app: App, scope: Scope): void {
   materialsList(app).open(scope, 'list');
 }
 
+/** The Materials List tab is showing a list. */
+const listShowing = (app: App): boolean => app.layout === VIEW_ID && materialsList(app).tab === 'list';
+
 registerCommand({ id: 'estimating.all', label: 'Calculate Materials for All Floors…', menu: MENU, order: 10, run: (app) => openList(app, { kind: 'all' }) });
 registerCommand({
   id: 'estimating.floor',
@@ -162,19 +163,46 @@ registerCommand({
 });
 registerCommand({
   id: 'estimating.prices',
-  label: 'Price List…',
+  label: 'Master List…',
   menu: MENU,
   order: 20,
   separator: true,
-  run: (app) => materialsList(app).open(undefined, 'prices'),
+  run: (app) => materialsList(app).open(undefined, 'master'),
 });
-registerCommand({ id: 'estimating.export', label: 'Export Materials List…', menu: MENU, order: 21, run: (app) => exportDialog(app) });
-registerCommand({ id: 'estimating.settings', label: 'Estimate Settings…', menu: MENU, order: 22, run: (app) => openSettingsDialog(app) });
+registerCommand({ id: 'estimating.settings', label: 'Materials List Management…', menu: MENU, order: 21, run: (app) => openManagement(app, materialsList(app)) });
+registerCommand({
+  id: 'estimating.report',
+  label: 'Generate a Report…',
+  menu: MENU,
+  order: 23,
+  enabled: (app) => listShowing(app) && !materialsList(app).source.report,
+  run: (app) => void materialsList(app).generateReport(),
+});
+registerCommand({
+  id: 'estimating.fromMaster',
+  label: 'Update From Master List',
+  menu: MENU,
+  order: 30,
+  separator: true,
+  enabled: (app) => listShowing(app) && !materialsList(app).source.report,
+  run: (app) => materialsList(app).fromMaster(),
+});
+registerCommand({
+  id: 'estimating.toMaster',
+  label: 'Update to Master List',
+  menu: MENU,
+  order: 31,
+  enabled: listShowing,
+  run: (app) => void materialsList(app).toMaster(),
+});
+registerCommand({ id: 'estimating.export', label: 'Export Materials List…', menu: MENU, order: 40, run: (app) => exportDialog(app) });
 
-/** Export without opening the list: pick a scope and a format. */
+/** Export: the list shown, or pick a scope and a format. */
 async function exportDialog(app: App): Promise<void> {
+  const v = materialsList(app);
+  const showing = listShowing(app);
   let format = 'xls';
-  let scopeValue = 'all';
+  let scopeValue = showing ? 'shown' : 'all';
   const r = await app.ui.dialog({
     title: 'Export Materials List',
     width: '420px',
@@ -187,10 +215,11 @@ async function exportDialog(app: App): Promise<void> {
             label: 'Calculate for',
             value: scopeValue,
             options: [
+              ...(showing ? [{ value: 'shown', label: `The list shown (${v.title})` }] : []),
               { value: 'all', label: 'All floors' },
               ...app.store.data.levels.map((l) => ({ value: `level:${l.id}`, label: l.name })),
             ],
-            set: (v) => (scopeValue = v),
+            set: (val) => (scopeValue = val),
           },
           {
             kind: 'select',
@@ -202,7 +231,7 @@ async function exportDialog(app: App): Promise<void> {
               { value: 'html', label: 'Web page (.html)' },
               { value: 'txt', label: 'Text (tab-delimited)' },
             ],
-            set: (v) => (format = v),
+            set: (val) => (format = val),
           },
         ],
       },
@@ -213,9 +242,11 @@ async function exportDialog(app: App): Promise<void> {
     ],
   });
   if (r !== 'ok') return;
-  const scope: Scope = scopeValue === 'all' ? { kind: 'all' } : { kind: 'level', levelId: scopeValue.slice(6) };
-  const doc = exportDoc(app, scope, listView(app, scope, listPrefs(app), ''), planName(app));
-  const base = `${planName(app)} - Materials List${scope.kind === 'level' ? ` - ${scopeLabel(app, scope)}` : ''}`.replace(/[\\/:*?"<>|]+/g, ' ');
+  const src = scopeValue === 'shown' ? v.source : { scope: (scopeValue === 'all' ? { kind: 'all' } : { kind: 'level', levelId: scopeValue.slice(6) }) as Scope, spec: v.source.spec };
+  const label = src.report ? `${src.report.name} (Report)` : scopeLabel(app, src.scope);
+  const doc = exportDoc(app, label, listView(app, src, listPrefs(app), scopeValue === 'shown' ? v.query : ''), planName(app), src.spec, src.report ? 'Materials List Report' : 'Materials List');
+  const name = scopeValue === 'shown' ? v.title : src.scope.kind === 'level' ? `Materials List - ${scopeLabel(app, src.scope)}` : 'Materials List';
+  const base = `${planName(app)} - ${name}`.replace(/[\\/:*?"<>|]+/g, ' ');
   const out: Record<string, [string, string, string]> = {
     xls: [toExcelXml(doc), 'application/vnd.ms-excel', 'Excel spreadsheet'],
     csv: ['﻿' + toDelimited(doc, ','), 'text/csv', 'CSV'],
@@ -228,10 +259,35 @@ async function exportDialog(app: App): Promise<void> {
   if (saved) app.ui.toast(`Saved ${saved.split(/[\\/]/).pop()}`, 'success');
 }
 
+/**
+ * Tools › Active View › Edit Active View / Save Active View act on the
+ * Materials List while it is the active view (Chief opens its Materials
+ * List Specification dialog and saves the list); in other views they keep
+ * doing whatever another feature registered for them.
+ */
+function activeViewCommand(id: string, label: string, run: (app: App) => void): void {
+  const prev = commands.get(id);
+  registerCommand({
+    ...(prev ?? { menu: 'Tools/Active View' }),
+    id,
+    label: prev?.label ?? label,
+    enabled: (app) => listShowing(app) || (prev ? (prev.enabled ? prev.enabled(app) : true) : false),
+    run: (app) => (listShowing(app) ? run(app) : prev?.run(app)),
+  });
+}
+
 registerFeature({
   id: 'estimating',
   init(app) {
     // Create the view now so it follows plan changes from the start.
     materialsList(app);
+    activeViewCommand('view.editActive', 'Edit Active View…', (a) => openSpecDialog(a, materialsList(a)));
+    activeViewCommand('view.saveActive', 'Save Active View', (a) => {
+      const v = materialsList(a);
+      const s = v.saved;
+      // A saved list keeps its specification and Report edits as they are made (each an undo step).
+      if (s) a.ui.toast(`“${s.name}” is saved with the plan.`, 'success');
+      else void v.saveAs();
+    });
   },
 });
