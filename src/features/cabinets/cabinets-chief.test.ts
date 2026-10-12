@@ -561,6 +561,22 @@ describe('edit tools and resizing', () => {
     expect((store.object(refs[0].id)!.props as CabinetProps).openDoors).toBe(true);
   });
 
+  it('sets a standard cabinet as its family default (not special shapes)', () => {
+    const d = kitchenPlan();
+    d.objects.push(cab('cab-wall', 20, 9, { width: 33, height: 36, elevation: 57 }, { doorStyle: 'slab', crown: true, mat: { door: 'cabinet-navy' } }), cab('cab-corner-base', 100, 21));
+    const { app, store } = liveApp(d);
+    const tool = editTools.get('cabinets.setAsDefault')!;
+    expect(tool.appliesTo!(app, [{ type: 'object', id: d.objects[1].id }])).toBe(false);
+    const refs = [{ type: 'object', id: d.objects[0].id }];
+    expect(tool.appliesTo!(app, refs)).toBe(true);
+    tool.run!(app, refs);
+    const w = store.data.settings.cabinets!.wall!;
+    expect([w.width, w.height, w.bottom, w.doorStyle, w.crown, w.mat?.door]).toEqual([33, 36, 57, 'slab', true, 'cabinet-navy']);
+    expect(placedSize(store.data, kindById('cab-wall')!)).toMatchObject({ width: 33, height: 36, elevation: 57 });
+    store.undo();
+    expect(store.data.settings.cabinets?.wall).toBeUndefined();
+  });
+
   it('resizes by the Resize Increment when chosen, keeping the opposite side', () => {
     const d = withDefaults(kitchenPlan(), { useResizeIncrement: true, resizeIncrement: 3 });
     d.objects.push(cab('cab-base', 112, 15));

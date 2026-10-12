@@ -93,7 +93,9 @@ import {
   propsOf,
   seatingOf,
   STD,
+  type CabinetDefaults,
   type CabinetProps,
+  type FamilyDefaults,
   type KindSpec,
   type Slot,
 } from './spec';
@@ -875,6 +877,56 @@ registerEditTool({
   appliesTo: (app, refs) => cabinetRefs(app, refs).length === refs.length,
   enabled: (app, refs) => cabinetRefs(app, refs).some((o) => !!propsOf(o).openDrawers),
   run: toggleOpen('openDrawers', false),
+});
+
+/**
+ * Set as Default [M p.644]: a standard cabinet's size and construction become
+ * its family's defaults (special shapes cannot be the default type).
+ */
+export function setCabinetAsDefault(d: PlanData, o: PlacedObject): boolean {
+  const k = kindOf(o);
+  const fam = defaultsFamilyOf(k);
+  if (!k?.standard || !fam) return false;
+  const c: CabinetDefaults = { ...(d.settings.cabinets ?? {}) };
+  const f: FamilyDefaults = { ...(c[fam] ?? {}), width: o.width, depth: o.depth, height: o.height };
+  if (fam === 'wall') f.bottom = o.elevation;
+  const keys = ['doorStyle', 'hardware', 'construction', 'overlay', 'stile', 'reveal', 'toeKick', 'toeHeight', 'toeDepth', 'crown', 'lightRail', 'counterThickness', 'overhang', 'backsplash', 'backsplashHeight', 'counterEdge'] as const;
+  for (const key of keys) (f as Record<string, unknown>)[key] = opt(d, o, key);
+  const ds = propsOf(o).drawerStyle;
+  if (ds) f.drawerStyle = ds;
+  const mat = { ...(f.mat ?? {}) };
+  for (const slot of ['door', 'box', 'hardware', 'countertop', 'backsplash'] as Slot[]) {
+    const own = propsOf(o).mat?.[slot] ?? d.materials[`${o.id}:${slot}`];
+    if (own) mat[slot] = own;
+  }
+  f.mat = mat;
+  c[fam] = f;
+  d.settings.cabinets = c;
+  return true;
+}
+
+registerEditTool({
+  id: 'cabinets.setAsDefault',
+  label: 'Set as Default',
+  order: 254,
+  types: ['object'],
+  multi: false,
+  description: 'Make this cabinet’s size, construction, styles and materials the defaults for its type.',
+  appliesTo: (app, refs) => {
+    const o = refs.length === 1 ? app.store.object(refs[0].id) : undefined;
+    return !!o && isCabinet(o) && !!kindOf(o)?.standard;
+  },
+  run(app, refs) {
+    const id = refs[0]?.id;
+    if (!id) return;
+    app.store.commit((d) => {
+      const o = findObj(d, id);
+      if (o) setCabinetAsDefault(d, o);
+    });
+    const o = app.store.object(id);
+    const fam = defaultsFamilyOf(o ? kindOf(o) : undefined);
+    app.ui.toast(`${fam === 'wall' ? 'Wall' : fam === 'tall' ? 'Full Height' : 'Base'} Cabinet Defaults now match this cabinet.`, 'success');
+  },
 });
 
 // ---------------------------------------------------------------------------
