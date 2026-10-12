@@ -147,7 +147,7 @@ module load or in `init()`.
 | `registerFeature({id, init})` | one-time setup with the running `App` |
 | `registerEntityType` | a selectable kind of thing (move/rotate/delete/copy/handles) |
 | `registerProps` | property-panel sections for an entity type (or `'*'`) |
-| `registerTool`, `registerToolGroup` | plan editing tools (optional `rightDrag`, `cancel`; see Tools below) and toolbar groups |
+| `registerTool`, `registerToolGroup` | plan editing tools (optional `rightDrag`, `cancel`, `subMode`; see Tools below) and toolbar groups |
 | `registerCommand` | menu items with optional shortcuts |
 | `registerLayer` | drawing layers (2D and 3D visibility, layer sets) |
 | `registerDrawer` | 2D display-list output for a level |
@@ -196,6 +196,10 @@ Notes on some of these:
   received, and `installChiefHotkeys` on every floor change (after the
   floor has changed), so it must be harmless with nothing in progress. A
   tool without `cancel` gets an Esc `keyDown` from the editor instead.
+  `subMode: true` marks an Edit Toolbar click mode (a mode of the
+  selection, kept out of the Esc tool history); an internal tool (no group
+  or menu) that an Edit Toolbar entry switches to as it runs gets it
+  automatically (`runEditTool`), unless it sets `subMode: false`.
 - **Workspace views**: each opens as a view tab; `key` is a global shortcut
   that opens the view (classic hotkey preset only);
   `keyDown(app, e)` sees keys first while the view is showing. Plan editing
@@ -276,8 +280,9 @@ Notes on some of these:
   only pan (Space+drag is gone: Space is Select Objects). Keys: Delete; Esc
   cancels, then `escHooks` (Copy/Paste and Multiple Copy return to Main Edit
   Mode), clears the selection, else returns to the previous tool
-  (`stepToolHistory`, Shift+Esc forward; an Edit Toolbar click mode counts
-  as Select Objects in that history, so Esc never brings one back); arrows
+  (`stepToolHistory`, Shift+Esc forward; an Edit Toolbar click mode
+  (`Tool.subMode`) counts as Select Objects in that history, so Esc never
+  brings one back); arrows
   nudge the selection by the Snap Grid Unit, Shift+arrow by the Reference
   Grid (48", 1 m metric), and with nothing selected scroll the plan 12"
   (300 mm); Ctrl+C/X/A and Ctrl+V = Paste mode (`beginPasteMode`: the copy

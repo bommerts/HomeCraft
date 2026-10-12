@@ -206,14 +206,14 @@ export function holdAngles(free: boolean | undefined, step?: number): { free: bo
 /** Modes that are not "tools" in the Esc history (Zoom / Pan Window return by themselves; Paste mode). */
 const TRANSIENT_TOOLS = new Set(['window-zoom', 'window-pan', 'paste-mode']);
 /**
- * The Edit Toolbar's click modes (core/edit-tools-builtin.ts): modes of the
- * selection, not tools. A click mode is never put in the Esc history, so Esc
- * never brings back a stale one (Chief: Esc returns to the selection's Main
- * Edit Mode); leaving one for another tool records Select Objects.
+ * The Edit Toolbar's click modes (Tool.subMode): modes of the selection, not
+ * tools. A click mode is never put in the Esc history, so Esc never brings
+ * back a stale one (Chief: Esc returns to the selection's Main Edit Mode);
+ * leaving one for another tool records Select Objects.
  */
-const CLICK_MODES = new Set(['edit-p2p-move', 'edit-center', 'edit-break', 'edit-parallel', 'edit-reflect']);
+const isClickMode = (id: string): boolean => !!tools.get(id)?.subMode;
 /** The tool a tool id stands for in the Esc history (a click mode is Select Objects). */
-const historyTool = (id: string): string => (CLICK_MODES.has(id) ? 'select' : id);
+const historyTool = (id: string): string => (isClickMode(id) ? 'select' : id);
 const sameRef = (a: EntityRef | null | undefined, b: EntityRef | null | undefined): boolean => !!a && !!b && a.type === b.type && a.id === b.id;
 
 export class PlanEditor {
@@ -425,7 +425,7 @@ export class PlanEditor {
     if (!tools.get(id)) return;
     // A click mode is a mode of the selection: in the history it is Select Objects.
     const cur = historyTool(this.toolId);
-    const historic = !TRANSIENT_TOOLS.has(cur) && !CLICK_MODES.has(id) && cur !== id;
+    const historic = !TRANSIENT_TOOLS.has(cur) && !isClickMode(id) && cur !== id;
     if (!this.historyLock && opts.history !== false && id !== this.toolId && historic) {
       this.toolBack.push(cur);
       if (this.toolBack.length > 100) this.toolBack.shift();
@@ -469,7 +469,7 @@ export class PlanEditor {
     const cur = historyTool(this.toolId);
     while (from.length) {
       const id = from.pop()!;
-      if (!tools.get(id) || id === this.toolId || id === cur || CLICK_MODES.has(id)) continue;
+      if (!tools.get(id) || id === this.toolId || id === cur || isClickMode(id)) continue;
       if (!TRANSIENT_TOOLS.has(cur)) to.push(cur);
       this.historyLock = true;
       try {

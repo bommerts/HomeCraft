@@ -278,6 +278,15 @@ export interface Tool {
   rightDrag?: boolean;
   /** Abort the gesture or chain in progress (two mouse buttons pressed at once, like Esc). */
   cancel?(app: App): void;
+  /**
+   * A mode of the selection rather than a tool (Chief's Edit Toolbar click
+   * modes: Point to Point Move, Add Break...): never in the Esc tool history,
+   * and leaving it for another tool records Select Objects there. An
+   * internal tool (no toolbar group or menu) an Edit Toolbar entry switches
+   * to as it runs counts as one unless it sets this to false
+   * (core/edit-tools.ts).
+   */
+  subMode?: boolean;
   /** Return true if the key was handled. */
   keyDown?(app: App, e: KeyboardEvent): boolean;
   /** Draw previews (plan coordinates) on top of the plan. */

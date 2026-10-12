@@ -300,6 +300,7 @@ function drawModeRefs(app: App, d: DrawingBuilder): void {
 
 registerTool({
   id: 'edit-p2p-move',
+  subMode: true,
   label: 'Point to Point Move',
   cursor: 'crosshair',
   description: 'Move the selection from one point to another, using object snaps.',
@@ -328,6 +329,7 @@ registerTool({
 
 registerTool({
   id: 'edit-center',
+  subMode: true,
   label: 'Center Object',
   cursor: 'crosshair',
   description: 'Click a wall to center the selection along it.',
@@ -365,6 +367,7 @@ registerTool({
 
 registerTool({
   id: 'edit-break',
+  subMode: true,
   label: 'Add Break',
   cursor: 'crosshair',
   description: 'Click a wall to break it into two walls at that point.',
@@ -392,6 +395,7 @@ registerTool({
 
 registerTool({
   id: 'edit-parallel',
+  subMode: true,
   label: 'Make Parallel/Perpendicular',
   cursor: 'crosshair',
   description: 'Click a reference wall; the selected wall turns parallel or perpendicular to it.',
@@ -422,6 +426,7 @@ registerTool({
 
 registerTool({
   id: 'edit-reflect',
+  subMode: true,
   label: 'Reflect About Object',
   cursor: 'crosshair',
   description: 'Click a wall to mirror the selection across it.',
