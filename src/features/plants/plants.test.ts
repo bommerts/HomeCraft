@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { clampAge, growthFraction, plantSize } from './growth';
 import { generatePlant, hashString } from './model3d';
-import { SPECIES, speciesById, speciesOfCatalog } from './species';
+import { bloomTimes, fallMaterial, flowerColors, leafColor, SPECIES, speciesById, speciesOfCatalog, traitsOf } from './species';
 
 describe('plant growth', () => {
   it('grows from planting size to mature size, fast at first', () => {
@@ -52,20 +52,68 @@ describe('plant library', () => {
       expect(g.foliage).not.toBeNull();
       expect(g.triangles).toBeLessThan(9000);
       let maxY = -Infinity;
-      let minX = Infinity;
-      let maxX = -Infinity;
+      let ex = 0;
       for (const part of [g.trunk, g.foliage, g.flowers]) {
         if (!part) continue;
         for (let i = 0; i < part.position.length; i += 3) {
           maxY = Math.max(maxY, part.position[i + 1]);
-          minX = Math.min(minX, part.position[i]);
-          maxX = Math.max(maxX, part.position[i]);
+          ex = Math.max(ex, Math.abs(part.position[i]));
           expect(Number.isFinite(part.normal[i])).toBe(true);
         }
       }
       expect(maxY).toBeCloseTo(size.height, 3);
-      expect(maxX - minX).toBeCloseTo(size.spread, 3);
+      // Centred on the trunk: the widest point reaches half the spread.
+      expect(ex).toBeCloseTo(size.spread / 2, 3);
     }
+  });
+
+  it('centres tree crowns over their trunks', () => {
+    for (const id of ['red-oak', 'sugar-maple', 'white-oak', 'kousa-dogwood']) {
+      const sp = speciesById(id)!;
+      for (let seed = 1; seed <= 6; seed++) {
+        const g = generatePlant(sp, 400, 400, 500, seed);
+        let x0 = Infinity;
+        let x1 = -Infinity;
+        let z0 = Infinity;
+        let z1 = -Infinity;
+        const f = g.foliage!.position;
+        for (let i = 0; i < f.length; i += 3) {
+          x0 = Math.min(x0, f[i]);
+          x1 = Math.max(x1, f[i]);
+          z0 = Math.min(z0, f[i + 2]);
+          z1 = Math.max(z1, f[i + 2]);
+        }
+        expect(Math.abs((x0 + x1) / 2)).toBeLessThan(400 * 0.02);
+        expect(Math.abs((z0 + z1) / 2)).toBeLessThan(400 * 0.02);
+        // The trunk still stands on the origin.
+        const t = g.trunk!.position;
+        let low = { y: Infinity, x: 0, z: 0 };
+        for (let i = 0; i < t.length; i += 3) if (t[i + 1] < low.y) low = { y: t[i + 1], x: t[i], z: t[i + 2] };
+        expect(Math.hypot(low.x, low.z)).toBeLessThan(20);
+      }
+    }
+  });
+
+  it('drops the leaves of deciduous plants in winter, not of evergreens', () => {
+    const oak = speciesById('red-oak')!;
+    const bare = generatePlant(oak, 400, 400, 500, 3, { bare: true });
+    expect(bare.foliage).toBeNull();
+    expect(bare.trunk!.position.length).toBeGreaterThan(0);
+    const spruce = generatePlant(speciesById('blue-spruce')!, 200, 200, 400, 3, { bare: true });
+    expect(spruce.foliage).not.toBeNull();
+    const dogwood = generatePlant(speciesById('dogwood')!, 300, 300, 300, 3, { noFlowers: true });
+    expect(dogwood.flowers).toBeNull();
+  });
+
+  it('derives Plant Chooser attributes', () => {
+    expect(bloomTimes(speciesById('knock-out-rose')!)).toEqual(['Spring', 'Summer', 'Fall']);
+    expect(bloomTimes(speciesById('azalea')!)).toEqual(['Spring', 'Fall']);
+    expect(flowerColors(speciesById('crape-myrtle')!)).toContain('Red');
+    expect(leafColor(speciesById('japanese-maple')!)).toBe('Red/purple');
+    expect(traitsOf(speciesById('lavender')!)).toContain('drought tolerant');
+    expect(fallMaterial(speciesById('sugar-maple')!)).toBe('foliage-orange');
+    expect(fallMaterial(speciesById('red-maple')!)).toBe('foliage-scarlet');
+    expect(SPECIES.length).toBeGreaterThanOrEqual(80);
   });
 
   it('varies trees by seed but is repeatable', () => {

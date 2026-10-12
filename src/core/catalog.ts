@@ -403,7 +403,7 @@ export function placement(app: App, item: CatalogItem, p: Vec2, rotation: number
   };
   if (item.defaultProps) o.props = clone(item.defaultProps);
   let ok = true;
-  if (mount !== 'ceiling') {
+  if (mount !== 'ceiling' && (mount === 'wall' || item.snapToWalls !== false)) {
     let best: { center: Vec2; rot: number; d: number } | null = null;
     for (const w of app.store.wallsOn(level.id)) {
       if (wallKindOf(w).snapsObjects === false) continue;

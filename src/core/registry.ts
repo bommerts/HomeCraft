@@ -630,6 +630,8 @@ export interface CatalogItem {
   elevation?: number;
   /** Floor items rest on the floor; wall items snap their back to a wall; ceiling items hang from the ceiling. */
   mount?: 'floor' | 'wall' | 'ceiling';
+  /** Floor items back onto a nearby wall when placed (default true); false for free-standing things such as trees. */
+  snapToWalls?: boolean;
   /** Plan layer; default 'objects'. */
   layer?: string;
   /** Material slots -> default material id. */

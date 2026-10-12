@@ -55,7 +55,7 @@
 
 .site-legs-table .fld-input.invalid {
   border-color: var(--danger);
-  background: #fff4f2;
+  background: color-mix(in srgb, var(--danger) 10%, var(--field-bg, transparent));
 }
 
 .site-legs-start .fld-input.invalid {
@@ -114,4 +114,42 @@
 
 .site-legs-list td.num {
   text-align: right;
+}
+
+/* File > Import > Terrain Data. */
+
+.site-import .muted {
+  margin: 0 0 10px;
+}
+
+.site-import-grid {
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr);
+  gap: 6px 10px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.site-import-label {
+  font-size: 12.5px;
+}
+
+.site-import-grid .fld-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.site-import .fld-check {
+  display: flex;
+  margin: 4px 0;
+}
+
+.site-import-preview {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--chrome-border, var(--line));
+  border-radius: 4px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
 }

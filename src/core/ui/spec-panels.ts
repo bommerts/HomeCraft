@@ -153,7 +153,10 @@ export const SPEC_PANELS: Record<string, SpecPanelTable> = {
       'Accessories',
       'Light Data',
       'Options',
+      // Plant images [M p.1363–1365]
+      'Image',
       'Plant Information',
+      'Plant Description',
       'Plant Growth',
       'Advanced Sizing',
       'Opening',
