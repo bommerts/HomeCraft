@@ -420,7 +420,13 @@ function fnv(h: number, arr: ArrayLike<number> & { buffer?: ArrayBufferLike; byt
   return h >>> 0;
 }
 
-/** Hash of a clean geometry's data (attributes, index, groups). */
+/**
+ * Hash of a clean geometry's shape (positions, normals, index, groups).
+ * Texture coordinates are left out: the 3D view gives every copy of an
+ * object world-space UVs, so rotated copies differ only there; shared, they
+ * keep the first copy's mapping (same scale, the pattern turns with the
+ * object).
+ */
 function geometryKey(g: THREE.BufferGeometry): string {
   let h1 = 2166136261;
   let h2 = 0x811c9dc5 ^ 0x5bd1e995;
@@ -429,6 +435,7 @@ function geometryKey(g: THREE.BufferGeometry): string {
     const a = g.getAttribute(nm) as THREE.BufferAttribute | undefined;
     if (!a) continue;
     parts.push(`${nm}${a.count}`);
+    if (nm === 'uv') continue;
     h1 = fnv(h1, a.array as Float32Array);
     h2 = fnv(h2 ^ a.count, a.array as Float32Array);
   }
@@ -441,6 +448,7 @@ function geometryKey(g: THREE.BufferGeometry): string {
   return `${h1.toString(36)}.${h2.toString(36)}.${parts.join('.')}`;
 }
 
+/** Same shape (see geometryKey: texture coordinates may differ). */
 function sameData(a: THREE.BufferGeometry, b: THREE.BufferGeometry): boolean {
   for (const nm of ATTRS) {
     const x = a.getAttribute(nm) as THREE.BufferAttribute | undefined;
@@ -448,6 +456,7 @@ function sameData(a: THREE.BufferGeometry, b: THREE.BufferGeometry): boolean {
     if (!x !== !y) return false;
     if (!x || !y) continue;
     if (x.array.length !== y.array.length) return false;
+    if (nm === 'uv') continue;
     for (let i = 0; i < x.array.length; i++) if (x.array[i] !== y.array[i]) return false;
   }
   const i1 = a.getIndex();
