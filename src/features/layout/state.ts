@@ -11,10 +11,16 @@ import { emptyLayout, type LayoutData, type Sheet, type SheetItem } from './mode
 let layoutOnly = 0;
 /** Bumps whenever something other than layout data changes (geometry, layers, prefs...). */
 let geometryRevision = 0;
+/** Bumps whenever the model itself changes (not layout data, not preferences): linked views go out of date. */
+let modelRevision = 0;
 let tracking = false;
 
 export function geometryRev(): number {
   return geometryRevision;
+}
+
+export function modelRev(): number {
+  return modelRevision;
 }
 
 /** Start tracking plan changes (called once from init). */
@@ -22,7 +28,10 @@ export function trackChanges(app: App): void {
   if (tracking) return;
   tracking = true;
   app.store.onChange(() => {
-    if (!layoutOnly) geometryRevision += 1;
+    if (!layoutOnly) {
+      geometryRevision += 1;
+      modelRevision += 1;
+    }
   });
   app.prefs.onChange(() => (geometryRevision += 1));
 }
@@ -93,7 +102,7 @@ export function cancelLayoutPreview(app: App): void {
   app.view3d.acceptRevision(previewStartRevision);
 }
 
-/** Store a rendered image (outside undo history). */
+/** Store a picture (outside undo history). */
 export function setLayoutImage(app: App, id: string, dataUrl: string): void {
   asLayoutOnly(app, () =>
     app.store.mutateWithoutHistory((d) => {

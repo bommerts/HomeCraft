@@ -1,16 +1,18 @@
 // Rendering 3D views for layout sheets: from a captured camera pose or a
 // saved camera (plan.cameras), at print resolution, into a JPEG data URL.
 // Uses the app's renderer and scene off-screen and restores them afterwards.
+// Renders show every floor whose layers are on, whatever floor the plan is on.
 
 import * as THREE from 'three';
 import type { App } from '../../core/app';
+import type { MeshMeta } from '../../core/registry';
 import type { SavedCamera } from '../../core/shared';
 import type { CameraPose } from './model';
 
-/** Pixels per paper inch for rendered 3D views, and the size caps. */
-const DPI = 200;
-const MAX_SIDE = 3600;
-const MAX_PIXELS = 9_000_000;
+/** Pixels per paper inch for rendered 3D views, and the size caps (renders live in memory only). */
+const DPI = 150;
+const MAX_SIDE = 3000;
+const MAX_PIXELS = 4_000_000;
 
 /** Pixel size to render a frame of w × h paper inches at. */
 export function renderSize(wIn: number, hIn: number): { w: number; h: number } {
@@ -132,6 +134,18 @@ export function renderPose(app: App, pose: CameraPose, width: number, height: nu
   const highlight = v.scene.getObjectByName('selection-highlight');
   const hlVisible = highlight?.visible ?? false;
   if (highlight) highlight.visible = false;
+  // Layer visibility only: every floor, ceilings when the camera is inside the building.
+  const inside = !v.bounds.isEmpty() && v.bounds.containsPoint(cam.position);
+  const changed: [THREE.Object3D, boolean][] = [];
+  v.root.traverse((o) => {
+    const meta = o.userData as Partial<MeshMeta> & { isLight?: boolean };
+    if (meta.isLight || !meta.layer) return;
+    const vis = app.isLayerVisible3d(meta.layer) && (meta.layer !== 'ceilings' || inside);
+    if (o.visible !== vis) {
+      changed.push([o, o.visible]);
+      o.visible = vis;
+    }
+  });
   try {
     if (clip) r.clippingPlanes = [new THREE.Plane(new THREE.Vector3(clip.normal.x, clip.normal.y, clip.normal.z), clip.constant)];
     r.setPixelRatio(1);
@@ -139,6 +153,7 @@ export function renderPose(app: App, pose: CameraPose, width: number, height: nu
     r.render(v.scene, cam);
     return r.domElement.toDataURL('image/jpeg', 0.9);
   } finally {
+    for (const [o, vis] of changed) o.visible = vis;
     r.clippingPlanes = prevClip;
     if (highlight) highlight.visible = hlVisible;
     r.setPixelRatio(prevRatio);
