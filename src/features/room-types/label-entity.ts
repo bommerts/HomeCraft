@@ -6,7 +6,7 @@
 // its fixed position); double-click opens the room's specification; Delete
 // suppresses the label.
 
-import type { App } from '../../core/app';
+import { getApp, type App } from '../../core/app';
 import { labelPoint, type Vec2 } from '../../core/geometry';
 import { ensureRoomTag, type PlanData, type Room } from '../../core/model';
 import { registerEntityType, type DragSession, type Handle } from '../../core/registry';
@@ -61,33 +61,58 @@ registerEntityType({
     const name = r ? labelName(r) : '';
     return name ? `Room Label (${name})` : 'Room Label';
   },
-  exists: (app, id) => !!app.store.room(id),
+  exists: (app, id) => {
+    const r = app.store.room(id);
+    return !!r && r.tag?.labelOptions?.show !== false;
+  },
   levelOf: (app, id) => app.store.room(id)?.levelId,
   // Chief: deleting a room label turns Show Room Label off (Suppress Label).
+  // Only when labels alone are deleted: a marquee of furniture that happens
+  // to take in a label must not hide it.
   remove(d, id) {
+    let onlyLabels = true;
+    try {
+      onlyLabels = getApp().selection.every((r) => r.type === 'room-label');
+    } catch {
+      onlyLabels = true;
+    }
     const tag = tagIn(d, id);
-    if (tag) tag.labelOptions = { ...(tag.labelOptions ?? {}), show: false };
+    if (tag && onlyLabels) tag.labelOptions = { ...(tag.labelOptions ?? {}), show: false };
   },
-  translate(d, id, delta) {
+  translate(d, id, delta, moving) {
     const tag = tagIn(d, id);
     if (!tag) return;
+    // Moving with its room (all its walls move): a relative label follows the room's centre already.
+    if (moving?.some((r) => r.type === 'room' && r.id === id)) return;
     // The label is relative to the room's centre; its tag sits there.
     tag.labelSpec = movedLabelSpec(tag.labelSpec, tag.at, delta);
   },
   rotate(d, id, angle, about) {
     const tag = tagIn(d, id);
     if (!tag) return;
-    const at = labelAnchor(tag.at, tag.labelSpec);
+    const spec = { ...(tag.labelSpec ?? {}) };
+    const at = labelAnchor(tag.at, spec);
     const c = Math.cos(angle);
     const s = Math.sin(angle);
-    const x = at.x - about.x;
-    const y = at.y - about.y;
-    const to = { x: about.x + x * c - y * s, y: about.y + x * s + y * c };
-    const moved = movedLabelSpec(tag.labelSpec, tag.at, { x: to.x - at.x, y: to.y - at.y }) ?? {};
-    let deg = (moved.angle ?? 0) + (angle * 180) / Math.PI;
+    // Turning the label about itself only turns its text; turning it with
+    // other objects also carries its offset (or fixed position) round.
+    if (Math.hypot(at.x - about.x, at.y - about.y) > 1) {
+      if (spec.absolute) {
+        const x = at.x - about.x;
+        const y = at.y - about.y;
+        spec.x = about.x + x * c - y * s;
+        spec.y = about.y + x * s + y * c;
+      } else {
+        const x = spec.x ?? 0;
+        const y = spec.y ?? 0;
+        spec.x = x * c - y * s;
+        spec.y = x * s + y * c;
+      }
+    }
+    let deg = (spec.angle ?? 0) + (angle * 180) / Math.PI;
     deg = ((((deg + 180) % 360) + 360) % 360) - 180;
-    moved.angle = Math.abs(deg) < 1e-6 ? undefined : Math.round(deg * 100) / 100;
-    tag.labelSpec = movedLabelSpec(moved, tag.at, { x: 0, y: 0 });
+    spec.angle = Math.abs(deg) < 1e-6 ? undefined : Math.round(deg * 100) / 100;
+    tag.labelSpec = movedLabelSpec(spec, tag.at, { x: 0, y: 0 });
   },
   drag: (app, id, start) => labelDrag(app, id, start),
   handles(app, id): Handle[] {
