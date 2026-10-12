@@ -125,7 +125,10 @@ export function paintTarget(app: App, target: PaintTarget): number {
   const blending = painter.blend && isSolidColor(painter.material);
   const n = blending ? paintBlended(app.store, surfaceIndex(app), keys, painter.material!) : applyPaint(app.store, keys, painter.material);
   if (painter.material) setActiveMaterial(app, painter.material);
-  if (keys.length > 1) app.ui.toast(n ? `Painted ${n} surface${n === 1 ? '' : 's'} with ${materialName(painter.material)}.` : 'Those surfaces already use this material.');
+  if (keys.length > 1) {
+    const what = painter.material === null ? `Reset ${n} surface${n === 1 ? '' : 's'} to the default material.` : `Painted ${n} surface${n === 1 ? '' : 's'} with ${paintingName()}.`;
+    app.ui.toast(n ? what : 'Those surfaces already use this material.');
+  }
   refreshHover3D();
   return n;
 }
