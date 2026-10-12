@@ -375,3 +375,77 @@ function turnedCorner(d: PlanData, levelId: string, c: Vec2, turned: Map<string,
   });
   return ok ? [...group, ...corner.ends].map((e) => ({ ...e, to: p })) : [];
 }
+
+/**
+ * Keeps the corners of walls turned one at a time in one edit (a selection
+ * turned by the group rotate handle, Make Parallel/Perpendicular, Transform)
+ * after every turn, as followTurnedWalls would once the whole edit is done,
+ * so a drag's preview already shows what its drop will hold. Each turn works
+ * the corners at the turned wall's ends out again from the walls as they
+ * were and as turned, so the order the walls turn in does not matter.
+ */
+export class TurnedCorners {
+  /** Turned walls: their ends before the edit. */
+  private was = new Map<string, { a: Vec2; b: Vec2 }>();
+  /** Turned walls: their ends as turned, before their corners moved them. */
+  private turned = new Map<string, { a: Vec2; b: Vec2 }>();
+  /** Walls that stayed and were stretched to a corner: their ends before the edit. */
+  private stayed = new Map<string, { a: Vec2; b: Vec2 }>();
+  /** Offsets before the edit of the openings in those walls. */
+  private offsets = new Map<string, number>();
+  /** The wall ends moved to keep each corner (where turned walls ended before). */
+  private corners: { levelId: string; c: Vec2; moves: EndMove[] }[] = [];
+
+  /** Turn wall `w` (`turn` turns it in place), keeping the corners at its ends. */
+  turn(d: PlanData, w: Wall, turn: () => void): void {
+    const walls = new Map(d.walls.map((x) => [x.id, x]));
+    const moved = new Set([w.id]);
+    // Its corners go back to how the turns alone left them (a wall that stayed so far, to how it was).
+    const at = this.was.get(w.id) ?? this.stayed.get(w.id) ?? { a: { ...w.a }, b: { ...w.b } };
+    this.corners = this.corners.filter((k) => {
+      if (k.levelId !== w.levelId || !(samePoint(k.c, at.a) || samePoint(k.c, at.b))) return true;
+      for (const m of k.moves) {
+        const x = walls.get(m.id);
+        const back = this.turned.get(m.id) ?? this.stayed.get(m.id);
+        if (x && back) x[m.end] = { ...back[m.end] };
+        moved.add(m.id);
+      }
+      return false;
+    });
+    if (!this.was.has(w.id)) {
+      this.was.set(w.id, { a: { ...at.a }, b: { ...at.b } });
+      this.keepOffsets(d, w.id);
+    }
+    turn();
+    this.turned.set(w.id, { a: { ...w.a }, b: { ...w.b } });
+    for (const c of [at.a, at.b]) {
+      if (this.corners.some((k) => k.levelId === w.levelId && samePoint(k.c, c))) continue;
+      const moves = turnedCorner(d, w.levelId, c, this.was, walls);
+      if (!moves.length) continue;
+      for (const m of moves) {
+        const x = walls.get(m.id)!;
+        if (!this.was.has(m.id) && !this.stayed.has(m.id)) {
+          this.stayed.set(m.id, { a: { ...x.a }, b: { ...x.b } });
+          this.keepOffsets(d, m.id);
+        }
+        moved.add(m.id);
+      }
+      for (const m of moves) walls.get(m.id)![m.end] = { ...m.to };
+      this.corners.push({ levelId: w.levelId, c: { ...c }, moves });
+    }
+    // Doors and windows stay where they were (those in turned walls where the turn put them).
+    for (const o of d.openings) {
+      const x = moved.has(o.wallId) ? walls.get(o.wallId) : undefined;
+      const back = this.turned.get(o.wallId) ?? this.stayed.get(o.wallId);
+      const off = this.offsets.get(o.id);
+      if (!x || !back || off === undefined) continue;
+      const u = norm(sub(x.b, x.a));
+      if (u.x === 0 && u.y === 0) continue;
+      o.offset = round3(dot(sub(add(back.a, scale(norm(sub(back.b, back.a)), off)), x.a), u));
+    }
+  }
+
+  private keepOffsets(d: PlanData, wallId: string): void {
+    for (const o of d.openings) if (o.wallId === wallId && !this.offsets.has(o.id)) this.offsets.set(o.id, o.offset);
+  }
+}

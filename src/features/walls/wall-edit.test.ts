@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { dist, samePoint, type Vec2 } from '../../core/geometry';
 import { addWallPieces, type Wall } from '../../core/model';
-import { entityTypes, features, layers, type SnapOptions, type SnapResult } from '../../core/registry';
+import { entityTypes, features, layers, type Handle, type SnapOptions, type SnapResult } from '../../core/registry';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 
@@ -351,6 +351,65 @@ describe('rotating a wall', () => {
     const bottom = t.app.store.wallsOn(t.app.levelId).find((x) => x.id !== right.id && x.a.y === 240 && x.b.y === 240);
     expect(top).toBeDefined();
     expect(bottom).toBeDefined();
+  });
+
+  it('keeps the corners while the group rotate handle is dragged, just as the drop does', async () => {
+    const t = await editor();
+    run(t, BOX);
+    const left = wallBetween(t, P(0, 0), P(0, 240))!;
+    const right = wallBetween(t, P(360, 0), P(360, 240))!;
+    t.app.store.commit((d) => d.openings.push({ id: 'door', wallId: wallBetween(t, P(0, 0), P(360, 0))!.id, kind: 'door', offset: 100, width: 36, height: 80, sill: 0 }));
+    select(t, left);
+    t.click(P(360, 120), { shift: true });
+    expect(t.sel()).toEqual([`wall:${left.id}`, `wall:${right.id}`]);
+    const h = (t.editor as unknown as { handles(): Handle[] }).handles().find((x) => x.kind === 'rotate')!;
+    // The group turns about the middle of the selection; drag its handle 15° clockwise.
+    const c = P(180, 120);
+    const turn = (15 * Math.PI) / 180;
+    const r = P(h.p.x - c.x, h.p.y - c.y);
+    const to = P(c.x + r.x * Math.cos(turn) - r.y * Math.sin(turn), c.y + r.x * Math.sin(turn) + r.y * Math.cos(turn));
+    const door = (): Vec2 => {
+      const o = t.app.store.data.openings.find((x) => x.id === 'door')!;
+      const w = t.app.store.wall(o.wallId)!;
+      const L = dist(w.a, w.b);
+      return P(w.a.x + ((w.b.x - w.a.x) / L) * o.offset, w.a.y + ((w.b.y - w.a.y) / L) * o.offset);
+    };
+    const at = door();
+    t.move(h.p, { buttons: 0 });
+    t.down(h.p);
+    for (let i = 1; i <= 8; i++) t.move(P(h.p.x + ((to.x - h.p.x) * i) / 8, h.p.y + ((to.y - h.p.y) * i) / 8));
+    // While dragging, the top and bottom walls already extend to the turned walls; the door in the top wall stays put.
+    expect(t.app.store.previewing).toBe(true);
+    expect(cornersClosed(t)).toBe(true);
+    expect(door().x).toBeCloseTo(at.x, 2);
+    expect(door().y).toBeCloseTo(at.y, 2);
+    const during = shape(t);
+    t.up(to);
+    expect(t.app.store.previewing).toBe(false);
+    expect(shape(t)).toEqual(during);
+    expect(door().x).toBeCloseTo(at.x, 2);
+    const l = t.app.store.wall(left.id)!;
+    expect(Math.abs(l.b.x - l.a.x) / dist(l.a, l.b)).toBeCloseTo(Math.sin(turn), 3);
+    // One undo step puts the box back.
+    t.app.store.undo();
+    expect(shape(t)).toEqual([seg(P(0, 0), P(0, 240)), seg(P(0, 0), P(360, 0)), seg(P(0, 240), P(360, 240)), seg(P(360, 0), P(360, 240))].sort());
+  });
+
+  it('turns the same way whichever order the walls of a selection turn in', async () => {
+    const shapes: string[][] = [];
+    for (const order of [0, 1]) {
+      const t = await editor();
+      run(t, BOX);
+      const ids = [wallBetween(t, P(0, 0), P(0, 240))!.id, wallBetween(t, P(0, 0), P(360, 0))!.id];
+      if (order) ids.reverse();
+      // The left and top walls turn 10° about the box's middle; the right and bottom walls stay.
+      t.app.store.commit((d) => {
+        for (const id of ids) entityTypes.get('wall')!.rotate!(d, id, Math.PI / 18, P(180, 120));
+      });
+      expect(cornersClosed(t)).toBe(true);
+      shapes.push(shape(t));
+    }
+    expect(shapes[1]).toEqual(shapes[0]);
   });
 
   it('keeps a wall that nearly lines up with it joined (its end follows the turned wall)', async () => {

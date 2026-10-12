@@ -17,7 +17,7 @@ import { prismSides } from '../../core/build3d';
 import { add, closestOnSegment, cross, dist, dot, len, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
-import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, wallsWithEndAt, type WallEnd } from './anchors';
+import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, TurnedCorners, wallsWithEndAt, type WallEnd } from './anchors';
 import { chainTool, newWallFields } from './chain';
 import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, minWallLength, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
 import { curveChain, drawCurveReadout } from './curved';
@@ -340,27 +340,24 @@ function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec
 }
 
 /**
- * What the edit in progress did to walls: the walls it turned, with their
- * ends before, and the walls it pasted. The rotations of a selection arrive
- * one wall at a time, so their corners are kept once the whole edit is done
- * (the normalizer below runs at the end of every commit and drag): the
- * walls that stayed extend or contract along their own lines to stay joined
- * (Make Parallel/Perpendicular, Transform, the rotate handle). Pasted
- * copies that turn (Transform/Replicate) leave the walls they meet alone.
+ * What the edit in progress did to walls: the walls it turned and the
+ * corners they keep, and the walls it pasted. The rotations of a selection
+ * arrive one wall at a time; after each one the walls that stayed extend or
+ * contract along their own lines to stay joined (Make Parallel/Perpendicular,
+ * Transform, the group rotate handle), worked out so that every frame of a
+ * drag shows what its drop will hold. Pasted copies that turn
+ * (Transform/Replicate) leave the walls they meet alone. The edit ends with
+ * the commit or drag (the normalizer below runs at the end of each).
  */
-let edit: { d: PlanData; turned: Map<string, { a: Vec2; b: Vec2 }>; pasted: Set<string> } | null = null;
+let edit: { d: PlanData; turns: TurnedCorners; pasted: Set<string> } | null = null;
 
 function editOf(d: PlanData): NonNullable<typeof edit> {
-  if (edit?.d !== d) edit = { d, turned: new Map(), pasted: new Set() };
+  if (edit?.d !== d) edit = { d, turns: new TurnedCorners(), pasted: new Set() };
   return edit;
 }
 
 registerNormalizer((d) => {
-  const e = edit;
-  edit = null;
-  if (!e || e.d !== d) return;
-  for (const id of e.pasted) e.turned.delete(id);
-  followTurnedWalls(d, e.turned);
+  if (edit?.d === d) edit = null;
 });
 
 // ---------------------------------------------------------------------------
@@ -411,10 +408,10 @@ registerEntityType({
   rotate(d, id, angle, about) {
     const w = findWall(d, id);
     if (!w) return;
-    // Once the whole edit has turned its walls, the walls that stayed keep their corners with them (see `edit`).
-    const turned = editOf(d).turned;
-    if (!turned.has(id)) turned.set(id, { a: { ...w.a }, b: { ...w.b } });
-    turnWall(w, angle, about);
+    const e = editOf(d);
+    // The walls that stayed keep their corners with the turned walls after every turn (see `edit`).
+    if (e.pasted.has(id)) turnWall(w, angle, about);
+    else e.turns.turn(d, w, () => turnWall(w, angle, about));
   },
   copy(app, id) {
     const w = app.store.wall(id);
