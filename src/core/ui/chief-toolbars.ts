@@ -191,7 +191,7 @@ export const FAMILIES: Record<string, ParentSpec> = {
   text: {
     family: 'family.text',
     label: 'Text',
-    children: ['text', miss('text.rich', 'Rich Text'), 'callout', 'label', 'arrow', 'north-arrow', 'revision-cloud'],
+    children: ['text', miss('text.rich', 'Rich Text'), 'callout', 'label', 'arrow', 'north-arrow', 'sun-angle', 'revision-cloud'],
     defaults: 'text',
   },
   cad: { family: 'family.cad', label: 'CAD', children: ['cad-line', 'cad-polyline', 'cad-arc', 'cad-rect', 'cad-circle', miss('cad.box', 'Box')] },
@@ -227,6 +227,8 @@ export const FAMILIES: Record<string, ParentSpec> = {
       'rendering.technique.glass',
       'rendering.technique.technical',
       'rendering.technique.watercolor',
+      'rendering.technique.handdrawn',
+      'rendering.technique.duotone',
       'rendering.options',
     ],
   },

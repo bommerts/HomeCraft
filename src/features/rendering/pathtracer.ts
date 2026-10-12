@@ -1,6 +1,8 @@
 // Physically Based rendering: progressive GPU path tracing with
 // three-gpu-pathtracer (WebGLPathTracer), driven through the 3D view's
-// renderOverride. The library is loaded on first use.
+// renderOverride. The library is loaded on first use. Physically Based is a
+// rendering technique of a view like any other: it accumulates samples while
+// the view is still and starts again when the camera, model or lights change.
 //
 // The tracer gets its own "trace scene" mirroring what the 3D view shows:
 //   - one proxy mesh per visible mesh, and per material group of
@@ -9,16 +11,21 @@
 //   - window glass as thin transmissive glass; emissive materials glow;
 //   - copies of the sun / moon and the visible interior lights;
 //   - sky light matched to the rasteriser's hemisphere light, and the
-//     generated sky (or plain backdrop) as the visible background.
-// Camera moves, rebuilds, layer changes and sun changes restart the
-// accumulation. Images can be saved at the view size or traced off-screen at
-// any resolution with a set number of samples.
+//     generated sky (or plain backdrop, or a spherical backdrop image that
+//     also lights the scene) as the visible background.
+// Per sample radiance is clamped (fewer fireflies), the image is measured for
+// Automatic Exposure, and the display is denoised (denoise.ts). Images can be
+// saved at the view size or traced off-screen at any resolution with a set
+// number of samples.
 
 import * as THREE from 'three';
 import type { WebGLPathTracer } from 'three-gpu-pathtracer';
-import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
+import type { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import type { App } from '../../core/app';
-import { renderOf } from './settings';
+import { TraceDenoiser } from './denoise';
+import { ExposureMeter, exposureFor } from './exposure';
+import { isHiddenByView, isShown } from './meshdata';
+import type { RenderSettings } from './settings';
 import type { SunController } from './sun';
 
 type PTModule = typeof import('three-gpu-pathtracer');
@@ -32,6 +39,8 @@ export interface TraceInfo {
   /** Seconds since the current accumulation started. */
   elapsed: number;
   message?: string;
+  /** Exposure in use (automatic or manual). */
+  exposure: number;
 }
 
 /** Instanced meshes with more instances than this are left out of the traced scene. */
@@ -43,11 +52,6 @@ function isCompiling(t: WebGLPathTracer): boolean {
 
 function isGlassy(m: THREE.Material): boolean {
   return m.transparent && m.opacity < 0.95 && !(m as THREE.MeshStandardMaterial).map;
-}
-
-function isShown(o: THREE.Object3D): boolean {
-  for (let p: THREE.Object3D | null = o; p; p = p.parent) if (!p.visible) return false;
-  return true;
 }
 
 /** The part of a geometry covered by one draw group, sharing data where possible. */
@@ -67,6 +71,12 @@ function groupGeometry(geo: THREE.BufferGeometry, start: number, count: number):
     out.setAttribute(name, new THREE.BufferAttribute(new Ctor(a.array.slice(start * a.itemSize, end * a.itemSize)), a.itemSize, a.normalized));
   }
   return out;
+}
+
+/** Radiance clamp per sample (luminance), a firefly guard: adapted to the scene's brightness. */
+export function clampFor(logAvg: number | null): number {
+  if (logAvg === null) return 8;
+  return Math.min(16, Math.max(0.6, 12 * Math.exp(logAvg)));
 }
 
 export class PathTracer {
@@ -97,16 +107,28 @@ export class PathTracer {
   private envTexture: THREE.Texture | null = null;
   private startedAt = performance.now();
   private exporting = false;
-  private denoiseQuad: FullScreenQuad | null = null;
   private listeners: ((i: TraceInfo) => void)[] = [];
   private lastNotify = 0;
   /** Samples (tiles) rendered per frame, adapted to keep the view responsive. */
   private perFrame = 1;
   private lastFrame = 0;
+  private readonly meter = new ExposureMeter();
+  private readonly denoiser = new TraceDenoiser();
+  /** Automatic exposure: last measured log-average luminance and the exposure in use. */
+  private logAvg: number | null = null;
+  private autoExposure = 1;
+  private lastMeter = -1;
+  private sceneKey = 0;
+  /** A camera with depth of field (copied from the view's camera each frame). */
+  private physCam: THREE.PerspectiveCamera | null = null;
+  private clampUniform = { value: 8 };
+  /** Backdrop image used as the environment (spherical backdrops), set by the controller. */
+  backdropEnv: THREE.Texture | null = null;
 
   constructor(
     private app: App,
     private sun: SunController,
+    private settings: () => RenderSettings,
   ) {
     this.traceScene.name = 'trace-scene';
     this.traceScene.add(this.meshLayer, this.lightLayer);
@@ -126,13 +148,14 @@ export class PathTracer {
   }
 
   info(): TraceInfo {
-    const r = renderOf(this.app.store.data);
+    const r = this.settings();
     return {
       status: this.status,
       samples: this.tracer ? Math.floor(this.tracer.samples) : 0,
       maxSamples: r.ptMaxSamples,
       elapsed: (performance.now() - this.startedAt) / 1000,
       message: this.message,
+      exposure: r.autoExposure ? this.autoExposure : r.exposure,
     };
   }
 
@@ -160,8 +183,14 @@ export class PathTracer {
     if (!this.active || !this.tracer) return;
     this.configure();
     this.envDirty = true;
-    this.tracer.reset();
+    this.lightsDirty = true;
+    this.restartAccumulation();
+  }
+
+  private restartAccumulation(): void {
+    this.tracer?.reset();
     this.startedAt = performance.now();
+    this.lastMeter = -1;
   }
 
   // ---------------------------------------------------------------- start / stop
@@ -178,9 +207,7 @@ export class PathTracer {
       v.ensureBuilt();
       if (!this.tracer) {
         this.tracer = new this.mod.WebGLPathTracer(v.renderer);
-        this.denoiseQuad = new FullScreenQuad(
-          new this.mod.DenoiseMaterial({ blending: THREE.NoBlending, premultipliedAlpha: v.renderer.getContextAttributes()?.premultipliedAlpha ?? true }),
-        );
+        this.patchClamp();
       }
       this.configure();
       this.sceneDirty = true;
@@ -189,6 +216,7 @@ export class PathTracer {
       this.lastChange = 0;
       this.camObj = null;
       this.visSig = '';
+      this.logAvg = null;
       this.startedAt = performance.now();
       this.setStatus('preparing', 'Preparing the scene…');
       return true;
@@ -196,7 +224,7 @@ export class PathTracer {
       console.error('Ray tracing failed to start', err);
       this.stop();
       this.setStatus('error', err instanceof Error ? err.message : String(err));
-      this.app.ui.toast('Ray tracing is not available on this system (WebGL 2 with float textures is required).', 'error');
+      this.app.ui.toast('Physically Based rendering is not available on this system (WebGL 2 with float textures is required).', 'error');
       return false;
     }
   }
@@ -211,15 +239,32 @@ export class PathTracer {
     this.disposeEnv();
     this.traceScene.environment = null;
     this.traceScene.background = null;
+    this.denoiser.dispose();
     this.setStatus('off');
+  }
+
+  /** Clamp each sample's radiance (luminance) in the path tracing shader: fireflies from small bright lights. */
+  private patchClamp(): void {
+    const mat = (this.tracer as unknown as { _pathTracer?: { material?: THREE.ShaderMaterial } })._pathTracer?.material;
+    if (!mat) return;
+    const tail = 'gl_FragColor.a *= opacity;';
+    if (!mat.fragmentShader.includes(tail) || !mat.fragmentShader.includes('void main() {')) {
+      console.warn('Path tracing shader changed upstream: no firefly clamp.');
+      return;
+    }
+    mat.uniforms.ptClamp = this.clampUniform;
+    mat.fragmentShader = mat.fragmentShader
+      .replace('void main() {', 'uniform float ptClamp;\nvoid main() {')
+      .replace(tail, `{ float ptL = dot( gl_FragColor.rgb, vec3( 0.2126, 0.7152, 0.0722 ) ); if ( ptL > ptClamp ) gl_FragColor.rgb *= ptClamp / ptL; }\n${tail}`);
+    mat.needsUpdate = true;
   }
 
   private configure(): void {
     const t = this.tracer;
     if (!t) return;
-    const r = renderOf(this.app.store.data);
+    const r = this.settings();
     t.bounces = r.ptBounces;
-    t.transmissiveBounces = Math.max(4, r.ptBounces);
+    t.transmissiveBounces = Math.max(2, r.ptTransBounces);
     t.filterGlossyFactor = 0.5;
     t.renderDelay = 0;
     t.fadeDuration = 0;
@@ -237,20 +282,37 @@ export class PathTracer {
     t.rasterizeSceneCallback = (_scene, camera) => this.app.view3d.renderer.render(this.app.view3d.scene, camera);
   }
 
-  private drawToCanvas(target: THREE.WebGLRenderTarget, renderer: THREE.WebGLRenderer, quad: FullScreenQuad): void {
-    const r = renderOf(this.app.store.data);
+  /** Measure the image for Automatic Exposure (every few samples early on, then less often). */
+  private meterExposure(target: THREE.WebGLRenderTarget, renderer: THREE.WebGLRenderer, samples: number, force = false): void {
+    const due = force || this.lastMeter < 0 || (samples < 16 ? samples - this.lastMeter >= 2 : samples - this.lastMeter >= Math.max(8, samples * 0.25));
+    if (!due) return;
+    this.lastMeter = samples;
+    const la = this.meter.measure(renderer, target.texture);
+    if (la === null || !Number.isFinite(la)) return;
+    const first = this.logAvg === null;
+    this.logAvg = first ? la : this.logAvg! * 0.4 + la * 0.6;
+    const want = exposureFor(this.logAvg);
+    this.autoExposure = first ? want : this.autoExposure * 0.5 + want * 0.5;
+    this.clampUniform.value = clampFor(this.logAvg);
+  }
+
+  private drawToCanvas(target: THREE.WebGLRenderTarget, renderer: THREE.WebGLRenderer, _quad: FullScreenQuad): void {
+    const r = this.settings();
     const samples = this.tracer?.samples ?? 0;
+    if (r.autoExposure) {
+      this.meterExposure(target, renderer, samples, this.exporting);
+      renderer.toneMappingExposure = this.autoExposure;
+    } else renderer.toneMappingExposure = r.exposure;
     const auto = renderer.autoClear;
     renderer.autoClear = false;
-    if (r.ptDenoise && samples >= 2 && this.denoiseQuad) {
-      const m = this.denoiseQuad.material as THREE.ShaderMaterial & { map: THREE.Texture | null; sigma: number; threshold: number; kSigma: number };
-      m.map = target.texture;
-      m.sigma = Math.max(0.8, 5 / Math.sqrt(samples / 4));
-      m.threshold = 0.03;
-      m.kSigma = 1;
-      this.denoiseQuad.render(renderer);
-    } else quad.render(renderer);
-    renderer.autoClear = auto;
+    try {
+      const w = target.width;
+      const h = target.height;
+      if (r.ptDenoise) this.denoiser.updateGuide(renderer, this.app.view3d.scene, this.camObj ?? this.app.view3d.camera, w, h, String(this.sceneKey));
+      this.denoiser.present(renderer, target.texture, w, h, { denoise: r.ptDenoise, samples, hue: r.hue, saturation: r.saturation, brightness: r.brightness });
+    } finally {
+      renderer.autoClear = auto;
+    }
   }
 
   // ---------------------------------------------------------------- trace scene
@@ -328,20 +390,23 @@ export class PathTracer {
     v.root.updateMatrixWorld(true);
     v.root.traverseVisible((o) => {
       const mesh = o as THREE.Mesh;
-      if (!mesh.isMesh || (mesh.userData as { techniqueOverlay?: boolean }).techniqueOverlay) return;
+      if (!mesh.isMesh || (mesh.userData as { techniqueOverlay?: boolean }).techniqueOverlay || isHiddenByView(mesh)) return;
       for (const p of this.proxiesFor(mesh)) this.meshLayer.add(p);
     });
     if (v.ground.visible) {
       v.ground.updateMatrixWorld(true);
       for (const p of this.proxiesFor(v.ground)) this.meshLayer.add(p);
     }
+    this.sceneKey += 1;
   }
 
   /** Copies of the sun (or moon) and the visible interior lights. */
   private rebuildLights(): void {
     const v = this.app.view3d;
+    const r = this.settings();
     this.lightLayer.clear();
-    const sources: THREE.Light[] = [v.sun, ...v.lights.map((l) => l.light)];
+    // Use Only Backdrop for Lighting: no direct sunlight (overcast days).
+    const sources: THREE.Light[] = [...(r.ptOnlyBackdrop ? [] : [v.sun]), ...v.lights.map((l) => l.light)];
     for (const l of sources) {
       if (!isShown(l) || l.intensity <= 0) continue;
       l.updateMatrixWorld(true);
@@ -372,15 +437,28 @@ export class PathTracer {
   /**
    * Sky light for the tracer: a smooth sky-to-ground gradient with the same
    * colour and energy as the rasteriser's hemisphere light (the sun is a
-   * separate traced light), so traced and standard views agree. The visible
-   * backdrop is the generated sky (or the plain backdrop colour).
+   * separate traced light), so traced and standard views agree. A spherical
+   * backdrop image lights the scene itself. The visible backdrop is the
+   * generated sky, the plain colour or the backdrop image.
    */
   private buildEnvironment(): void {
     const v = this.app.view3d;
-    const r = renderOf(this.app.store.data);
+    const r = this.settings();
     const s = this.traceScene;
     const st = this.sun.state;
     this.disposeEnv();
+    const night = !r.sunlight || (st ? st.light.daylight < 0.12 : false);
+    const intensity = night ? r.ptNightEnvironment : r.ptEnvironment;
+    const bgImage = v.scene.background instanceof THREE.Texture ? v.scene.background : null;
+    if (this.backdropEnv) {
+      s.environment = this.backdropEnv;
+      s.environmentIntensity = intensity;
+      s.background = this.backdropEnv;
+      s.backgroundIntensity = 1;
+      (s as THREE.Scene & { environmentRotation?: THREE.Euler }).environmentRotation?.copy((v.scene as THREE.Scene & { backgroundRotation: THREE.Euler }).backgroundRotation);
+      (s as THREE.Scene & { backgroundRotation?: THREE.Euler }).backgroundRotation?.copy((v.scene as THREE.Scene & { backgroundRotation: THREE.Euler }).backgroundRotation);
+      return;
+    }
     const env = new this.mod!.GradientEquirectTexture(64);
     // Hemisphere light: radiance L gives irradiance pi*L, so L = colour * intensity / pi.
     const k = v.hemi.intensity / Math.PI;
@@ -390,8 +468,9 @@ export class PathTracer {
     env.update();
     this.envTexture = env;
     s.environment = env;
-    s.environmentIntensity = r.ptEnvironment;
-    if (r.sky && this.sun.skyAllowed && st && !(this.app.view3d.camera as THREE.OrthographicCamera).isOrthographicCamera) {
+    s.environmentIntensity = intensity;
+    if (bgImage) s.background = bgImage;
+    else if (this.sun.sky.mesh.visible && st && !(this.app.view3d.camera as THREE.OrthographicCamera).isOrthographicCamera) {
       this.envTarget = this.sun.sky.renderCube(v.renderer, 256, true);
       s.background = this.envTarget.texture;
     } else {
@@ -405,7 +484,7 @@ export class PathTracer {
     let n = 0;
     let h = 0;
     this.app.view3d.root.traverseVisible((o) => {
-      if ((o as THREE.Mesh).isMesh) {
+      if ((o as THREE.Mesh).isMesh && !isHiddenByView(o)) {
         n += 1;
         h = (h * 31 + o.id) | 0;
       }
@@ -417,7 +496,7 @@ export class PathTracer {
     const v = this.app.view3d;
     const s = v.sun;
     let sig = `${isShown(s)}:${s.intensity.toFixed(4)}:${s.color.getHexString()}:${s.position.x.toFixed(1)},${s.position.y.toFixed(1)},${s.position.z.toFixed(1)}`;
-    for (const l of v.lights) sig += isShown(l.light) ? '1' : '0';
+    for (const l of v.lights) sig += isShown(l.light) ? `1${l.light.intensity.toFixed(2)}` : '0';
     return sig;
   }
 
@@ -434,17 +513,40 @@ export class PathTracer {
     return changed;
   }
 
+  /** The camera the tracer uses: the view's own, or a physical copy with depth of field. */
+  private traceCamera(camera: THREE.Camera): THREE.Camera {
+    const r = this.settings();
+    const persp = camera as THREE.PerspectiveCamera;
+    if (!r.dof || !persp.isPerspectiveCamera || !this.mod) return camera;
+    const pc = (this.physCam ??= new this.mod.PhysicalCamera()) as THREE.PerspectiveCamera & { fStop: number; focusDistance: number; apertureBlades: number };
+    pc.position.copy(persp.position);
+    pc.quaternion.copy(persp.quaternion);
+    pc.fov = persp.fov;
+    pc.aspect = persp.aspect;
+    pc.near = persp.near;
+    pc.far = persp.far;
+    pc.zoom = persp.zoom;
+    pc.updateProjectionMatrix();
+    pc.updateMatrixWorld(true);
+    // The library's aperture is in millimetres over metres; the model is in inches.
+    pc.fStop = r.fStop / 39.37;
+    pc.apertureBlades = 6;
+    pc.focusDistance = r.focusDistance > 0 ? r.focusDistance : Math.max(24, this.app.view3d.orbit.target.distanceTo(persp.position));
+    return pc;
+  }
+
   // ---------------------------------------------------------------- rendering
 
   /** renderOverride body while active. */
-  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera): boolean {
+  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, viewCamera: THREE.Camera): boolean {
     if (!this.active) return false;
     if (this.exporting) return true;
     const t = this.tracer;
     if (!t || !this.mod) {
-      renderer.render(scene, camera);
+      renderer.render(scene, viewCamera);
       return true;
     }
+    const camera = this.traceCamera(viewCamera);
     const vis = this.visibilitySignature();
     if (vis !== this.visSig) {
       this.visSig = vis;
@@ -453,7 +555,7 @@ export class PathTracer {
     if (this.sceneDirty) {
       // Wait for edits to settle before rebuilding the BVH.
       if (performance.now() - this.lastChange < 250 && this.lastChange !== 0) {
-        renderer.render(scene, camera);
+        renderer.render(scene, viewCamera);
         this.notify();
         return true;
       }
@@ -468,16 +570,20 @@ export class PathTracer {
       this.sceneDirty = false;
       this.lightsDirty = false;
       this.lightSig = this.lightSignature();
+      this.denoiser.invalidateGuide();
       this.startedAt = performance.now();
+      this.lastMeter = -1;
     }
     if (camera !== this.camObj) {
       this.camObj = camera;
       t.setCamera(camera);
       this.cameraChanged(camera);
       this.startedAt = performance.now();
+      this.lastMeter = -1;
     } else if (this.cameraChanged(camera)) {
       t.updateCamera();
       this.startedAt = performance.now();
+      this.lastMeter = -1;
     }
     const ls = this.lightSignature();
     if (ls !== this.lightSig) {
@@ -489,14 +595,16 @@ export class PathTracer {
       t.updateEnvironment();
       this.envDirty = false;
       this.startedAt = performance.now();
+      this.lastMeter = -1;
     }
     if (this.lightsDirty) {
       this.rebuildLights();
       t.updateLights();
       this.lightsDirty = false;
       this.startedAt = performance.now();
+      this.lastMeter = -1;
     }
-    const max = renderOf(this.app.store.data).ptMaxSamples;
+    const max = this.settings().ptMaxSamples;
     const compiling = isCompiling(t);
     // Adapt the work per frame to the frame rate (GPU work is asynchronous, so time the frames).
     const now = performance.now();
@@ -526,15 +634,14 @@ export class PathTracer {
 
   /** Restart the accumulation. */
   restart(): void {
-    this.tracer?.reset();
-    this.startedAt = performance.now();
+    this.restartAccumulation();
     this.notify(true);
   }
 
   // ---------------------------------------------------------------- images
 
   /** The current traced image at the view size. */
-  captureCurrent(): Promise<Blob> {
+  captureCurrent(type = 'image/png', quality?: number): Promise<Blob> {
     const v = this.app.view3d;
     const t = this.tracer;
     if (!t) return v.captureImage(v.renderer.domElement.width, v.renderer.domElement.height);
@@ -543,14 +650,14 @@ export class PathTracer {
     t.renderToCanvas = true;
     t.renderSample();
     t.pausePathTracing = prev;
-    return new Promise((resolve, reject) => v.renderer.domElement.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not capture the image'))), 'image/png'));
+    return new Promise((resolve, reject) => v.renderer.domElement.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not capture the image'))), type, quality));
   }
 
   /**
    * Trace an image off-screen at width x height with `samples` samples.
    * Resolves null when cancelled.
    */
-  async renderImage(width: number, height: number, samples: number, progress: (f: number) => void, cancelled: () => boolean): Promise<Blob | null> {
+  async renderImage(width: number, height: number, samples: number, progress: (f: number) => void, cancelled: () => boolean, type = 'image/png', quality?: number): Promise<Blob | null> {
     const t = this.tracer;
     const v = this.app.view3d;
     if (!t || !this.active) return null;
@@ -574,7 +681,13 @@ export class PathTracer {
       r.setPixelRatio(1);
       r.setSize(width, height, false);
       setAspect(width / height);
-      t.updateCamera();
+      const cam = this.traceCamera(v.camera);
+      if (cam !== this.camObj) {
+        this.camObj = cam;
+        t.setCamera(cam);
+      } else t.updateCamera();
+      this.denoiser.invalidateGuide();
+      this.lastMeter = -1;
       t.pausePathTracing = false;
       t.renderToCanvas = false;
       const gl = r.getContext();
@@ -589,15 +702,21 @@ export class PathTracer {
         progress(Math.min(1, t.samples / samples));
         await new Promise((res) => setTimeout(res, 0));
       }
+      // Pictures are always denoised (Chief: ray trace views are denoised when exported).
       t.renderToCanvas = true;
       t.pausePathTracing = true;
       t.renderSample();
-      blob = await new Promise<Blob | null>((res) => r.domElement.toBlob((b) => res(b), 'image/png'));
+      blob = await new Promise<Blob | null>((res) => r.domElement.toBlob((b) => res(b), type, quality));
     } finally {
       r.setPixelRatio(prevRatio);
       r.setSize(prevSize.x, prevSize.y);
       setAspect(prevSize.x / Math.max(prevSize.y, 1));
-      t.updateCamera();
+      const cam = this.traceCamera(v.camera);
+      if (cam !== this.camObj) {
+        this.camObj = cam;
+        t.setCamera(cam);
+      } else t.updateCamera();
+      this.denoiser.invalidateGuide();
       t.pausePathTracing = this.paused;
       this.exporting = false;
       this.startedAt = performance.now();
