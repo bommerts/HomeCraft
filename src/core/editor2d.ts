@@ -943,9 +943,10 @@ export class PlanEditor {
   /**
    * Two mouse buttons pressed at the same time (Chief): like Esc, cancel the
    * Select drag or marquee and the tool's gesture or chain (its cancel(),
-   * else its Esc); with nothing being dragged the selection ends. The rest of
-   * the gesture is ignored until every button is up: no pointerUp, no
-   * contextual menu.
+   * else its Esc); with nothing being dragged the selection ends, unless the
+   * tool took the Esc (an Edit Toolbar click mode returns to Main Edit Mode
+   * with its selection). The rest of the gesture is ignored until every
+   * button is up: no pointerUp, no contextual menu.
    */
   private chord(): void {
     const p = this.pending;
@@ -955,22 +956,27 @@ export class PlanEditor {
     this.rightDown = null;
     this.pan = null;
     this.cancelPending();
-    this.cancelTool();
-    if (!dragging) this.setSelection(null);
+    const tookEsc = this.cancelTool();
+    if (!dragging && !tookEsc) this.setSelection(null);
     this.canvas.style.cursor = this.toolPointer();
     this.updateStatus();
     this.requestDraw();
   }
 
-  /** Abort the active tool's gesture or chain: its cancel(), else its Esc (Select Objects has pending only). */
-  private cancelTool(): void {
+  /**
+   * Abort the active tool's gesture or chain: its cancel(), else its Esc
+   * (Select Objects has pending only). True when a tool without cancel()
+   * took that Esc, as a real Esc would have been taken.
+   */
+  private cancelTool(): boolean {
     const t = this.currentTool();
     try {
       if (t?.cancel) t.cancel(this.app);
-      else if (t && this.toolId !== 'select') t.keyDown?.(this.app, escapeKey());
+      else if (t && this.toolId !== 'select') return !!t.keyDown?.(this.app, escapeKey());
     } catch (err) {
       console.error(err);
     }
+    return false;
   }
 
   /** The system took the pointer (pointercancel): the press is over without a release (abortPress). */

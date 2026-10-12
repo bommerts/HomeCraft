@@ -1205,7 +1205,7 @@ List's Ctrl+F find, the walk-through's W A S D.
 | F | Fillet | MISSING (skip) |
 | S | suspend Object Snaps (extension snaps still work) | editor, whenever S is down: hovering before a click, between the clicks of continuous drawing, during a drag |
 | 1 | clear extension anchors | MISSING (cheap) |
-| any two mouse buttons | cancel the operation (same as Esc) | editor: a press or move that carries two buttons; the selection ends too when nothing was being dragged |
+| any two mouse buttons | cancel the operation (same as Esc) | editor: a press or move that carries two buttons; the selection ends too when nothing was being dragged (a click mode keeps it, as with Esc) |
 
 Shift, Ctrl, Alt and S take effect when pressed or released, without moving the mouse.
 

@@ -72,6 +72,22 @@ describe('edit sub-modes and Esc', () => {
     expect(t.app.tool).toBe('wall');
   });
 
+  it('two mouse buttons in a click mode return to Main Edit Mode with the selection kept, as Esc does', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    wall(t, P(0, 100), P(240, 100));
+    t.setTool('select');
+    t.click(P(120, 0));
+    run(t, 'edit.parallel');
+    expect(t.app.tool).toBe('edit-parallel');
+    // The right button goes down, then the left joins it (a move holding both).
+    t.down(P(300, 300), { button: 2 });
+    t.move(P(300, 300), { buttons: 3 });
+    t.move(P(300, 300), { buttons: 0 });
+    expect(t.app.tool).toBe('select');
+    expect(t.sel()).toEqual([`wall:${id}`]);
+  });
+
   it('Esc in Copy/Paste mode returns to Main Edit Mode first; a second Esc deselects', async () => {
     const t = await createTestEditor({ zoom: 1 });
     const id = wall(t, P(0, 0), P(240, 0));

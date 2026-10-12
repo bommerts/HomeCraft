@@ -266,7 +266,8 @@ Notes on some of these:
   contextual menu (Preferences > Appearance > Contextual Menus). Two mouse
   buttons pressed together (a press or move that carries both) cancel like
   Esc: the drag, marquee or tool gesture ends (the tool's `cancel`), and so
-  does the selection when nothing was being dragged; the rest of that
+  does the selection when nothing was being dragged (an Edit Toolbar click
+  mode, as with Esc, returns to Main Edit Mode with it); the rest of that
   gesture is ignored until every button is up. A pointercancel, or a
   release that never reached the plan (a move with no button down, a lost
   pointer capture, the window losing the focus), ends the
