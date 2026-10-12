@@ -383,7 +383,7 @@ drawing tools, so it goes right after Electrical.
 | Rebuild Roof | → `roofs.rebuild` (OURS) |
 | Auto Rebuild Roofs | → `roofs.autoRebuild` |
 | ——— Roof Plane | → `roof-plane` |
-| Ceiling Plane | MISSING (skip; vaulted ceilings come from the room's Ceiling setting) |
+| Ceiling Plane | → `roof.ceilingPlane` (ceilings feature: baseline + extent, followed by rooms without a flat ceiling) |
 | Gable/Roof Line | MISSING (cheap if the roofs feature exposes a per-wall gable flag) |
 | Tray Ceiling Polyline | → `ceilings.tray` (room-based) |
 | Skylight | → `skylight` |
@@ -391,7 +391,7 @@ drawing tools, so it goes right after Electrical.
 | Auto Dormer · Auto Floating Dormer | → `dormer` |
 | ——— Edit All Roof Planes… | MISSING (cheap: select all roof planes and Open Object) |
 | Delete Roof Planes | → `roofs.deleteAuto` |
-| Delete Ceiling Planes | MISSING (skip) |
+| Delete Ceiling Planes | → `roof.deleteCeilingPlanes` |
 | **Floor ▸** | |
 | Build New Floor… | → `levels.addAbove` |
 | Insert New Floor… | → `levels.addBelow` |
@@ -800,7 +800,7 @@ and a dark set (X18 ships dark-mode toolbar images [N]).
 | 5 | **Door ▸** Hinged Door · Doorway · Sliding Door · Pocket Door · Bifold Door · Garage Door · Fixed Door · Barn Door · Shower Door | `door`, `opening`, `sliding-door`, `dwl.place.door-pocket`, `dwl.place.door-bifold-2`, `garage-door`, `dwl.place.door-fixed`, `dwl.place.door-barn`, `dwl.place.door-shower` | plan door: wall gap with a leaf and a quarter-circle swing arc. Doorway = gap with casing ticks. Sliding = two offset panels with an arrow. Pocket = leaf half inside the wall. Bifold = zig-zag. Garage = sectional door in elevation. Barn = panel on a rail. |
 | 6 | **Window ▸** Window · Bay Window · Box Window · Bow Window · Pass-Through · Wall Niche | `window`, `bay-window`, `dwl.place.window-box`, `bow-window`, `dwl.place.opening-pass-through`, `dwl.place.window-niche` | plan window: wall gap with three thin parallel glass lines; bay = angled three-part projection; bow = arc; box = square projection; niche = recess |
 | 7 | **Stairs ▸** Draw Stairs · Straight Stairs · L-Shaped Stairs · U-Shaped Stairs · Curve to Left · Curve to Right · Winder (OURS) · Spiral (OURS) · Landing · Ramp | `stair`, MISSING, `stair-l`, `stair-u`, `stair-curved`, `stair-curved`, `stair-winder`, `stair-spiral`, `landing`, `ramp` | 3D wood staircase rising left to right; L/U show the turn in plan with an UP arrow; ramp = inclined plane |
-| 8 | **Roof ▸** Build Roof · Roof Plane · Skylight · Auto Dormer · Auto Floating Dormer · Gable/Roof Line · Tray Ceiling Polyline · Ceiling Plane · Delete Roof Planes | `roofs.build`, `roof-plane`, `skylight`, `dormer`, `dormer`, MISSING, `ceilings.tray`, MISSING, `roofs.deleteAuto` | house with a red/brown hip roof; Roof Plane = single sloped plane with a pitch triangle; skylight = glass rectangle on a plane; dormer = small gable on a roof |
+| 8 | **Roof ▸** Build Roof · Roof Plane · Skylight · Auto Dormer · Auto Floating Dormer · Gable/Roof Line · Tray Ceiling Polyline · Ceiling Plane · Delete Roof Planes | `roofs.build`, `roof-plane`, `skylight`, `dormer`, `dormer`, MISSING, `ceilings.tray`, `roof.ceilingPlane`, `roofs.deleteAuto` | house with a red/brown hip roof; Roof Plane = single sloped plane with a pitch triangle; skylight = glass rectangle on a plane; dormer = small gable on a roof |
 | 9 | **Floor ▸** Build New Floor · Insert New Floor · Delete Current Floor · Build Foundation · Delete Foundation (double-click opens the current Floor Defaults dialog [M p.762]) | `levels.addAbove`, `levels.addBelow`, `levels.delete`, `foundation.build`, `foundation.delete` | stacked floor slabs with a green +; foundation = grey concrete stem wall with a footing |
 | 10 | **Framing ▸** Build Framing · Floor/Ceiling Beam · Post · Framing Plan View (OURS) | `framing.settings`, `beam`, `column`, `framing.plan` | wood stud wall frame; beam = timber with end grain; post = vertical timber |
 | 11 | **Electrical ▸** Outlet · Switch · Light · Electrical Connection · Auto Place Outlets · Auto Place Lights (OURS) | `outlet`, `switch`, `light`, `wire`, `electrical.autoOutlets`, `electrical.autoLights` | outlet = duplex receptacle face (two slots); switch = toggle plate; light = ceiling fixture / bulb; connection = dashed spline with dots |
@@ -1876,6 +1876,8 @@ positions see §4.
 | command | `ceilings.tray` | Tray Ceiling | Build/Ceilings | Room Edit Toolbar: Make Tray Ceiling in Room |  |
 | command | `ceilings.coffered` | Coffered Ceiling | Build/Ceilings | Room Edit Toolbar: Make Nested Tray Ceiling |  |
 | command | `ceilings.none` | No Ceiling | Build/Ceilings | Room contextual menu > Ceiling > None | OURS |
+| tool | `roof.ceilingPlane` | Ceiling Plane | group roof; Build/Roof | Build > Roof > Ceiling Plane |  |
+| command | `roof.deleteCeilingPlanes` | Delete Ceiling Planes | Build/Roof | Build > Roof > Delete Ceiling Planes |  |
 | command | `dwl.place.hinged` | Hinged Door | Openings/Doors | Build > Door > Hinged Door | the Build menu item runs this preset |
 | command | `dwl.place.door-slab` | Slab Door | Openings/Doors | Library Browser: Core Catalogs > Architectural > Doors | style preset = library item |
 | command | `dwl.place.door-shaker` | Shaker 2-Panel Door | Openings/Doors | Library Browser: Core Catalogs > Architectural > Doors | style preset = library item |

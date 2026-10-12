@@ -280,6 +280,15 @@ Notes on some of these:
   dragging, pasting and resizing all use it), `startPlacingOpening(app,
   styleId)` (start the Door/Window tool with a style; a non-default style's
   `defaults` size is used), `openingKit`, `styleOf`.
+- **Room structure and ceilings (features/ceilings)**: Room Specification >
+  Structure data on the room tag — `ceiling` (type, height, `finish`...),
+  `structure` {`floorOffset`, `floorFinish`} for sunken / step-up rooms, and
+  `roofOver` (Roof Over This Room, read by the automatic roof). The core
+  'floors' and 'objects' builders are wrapped in init so a room's floor,
+  walk surface and the objects in it follow its floor offset
+  (`floorOffsetAt`). `ceilingHeightAt(app, levelId, p)` is the ceiling over a
+  point (sloped ceilings, ceiling planes and the roof's underside included).
+  `PlanData.ceilingPlanes` holds Chief's Ceiling Planes.
 - **Plan geometry (`app.store`)**: `rooms(levelId)`, `outlines(levelId)`,
   `footprints(levelId)` (outer outlines of the building's walls, for roofs,
   foundations, exterior dimensions), `exteriorWalls(levelId)`.
