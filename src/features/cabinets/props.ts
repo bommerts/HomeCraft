@@ -671,6 +671,24 @@ function shelfSections(app: App, o: PlacedObject): PropSection[] {
     panel: 'Materials',
     fields: [{ kind: 'material', label: 'Material', value: p.mat?.box ?? plan.materials[`${o.id}:box`] ?? null, set: (v) => edit((x, d) => setMat(d, x, 'box', v)) }],
   });
+  // Shelves and partitions have no automatic label, but can show a custom one on the Cabinet Labels layer [M p.655].
+  out.push({
+    title: 'Label',
+    order: 12,
+    panel: 'Label',
+    fields: [
+      { kind: 'info', label: 'Automatic label', value: '(none)' },
+      {
+        kind: 'text',
+        label: 'Custom label',
+        value: o.label ?? '',
+        set: (v) =>
+          edit((x) => {
+            x.label = v.trim() || undefined;
+          }),
+      },
+    ],
+  });
   return out;
 }
 

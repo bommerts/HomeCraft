@@ -204,9 +204,10 @@ export function drawCabinetSymbol(d: DrawingBuilder, plan: PlanLike | undefined,
     if (seat > 0.5) d.line(local({ x: -w, y: -dd + seat }), local({ x: w, y: -dd + seat }), { color: DETAIL, width: 0.7, dash: [4, 3] });
   }
   if (k.type === 'corner' && cornerTypeOf(o) === 'lazy-susan') {
+    // The turntable sits in the corner, inside the L (clear of the inside corner where the doors meet).
     const L = cornerLeg(o);
-    const r = Math.min(L, o.width) * 0.62;
-    d.polygon(circle({ x: -w + L * 0.62, y: -dd + L * 0.62 }, r, 32).map(local), { stroke: hint });
+    const r = Math.min(L, o.width) * 0.55;
+    d.polygon(circle({ x: -w + L * 0.55, y: -dd + L * 0.55 }, r, 32).map(local), { stroke: hint });
   }
   if (k.type === 'corner' && cornerTypeOf(o) === 'blind') {
     const blind = Math.min(cornerLeg(o), o.width - 9);
