@@ -267,6 +267,85 @@ describe('lost and cancelled presses', () => {
     expect(t.editor.gestureActive).toBe(false);
   });
 
+  it('a move with no button down ends a press whose release was lost: keys reach the selection again, which stays', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    const id = wall(t, P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(120, 0));
+    // A marquee from empty space; the button is let go outside the window (Alt+Tab mid-drag).
+    t.down(P(300, 300));
+    t.move(P(310, 310));
+    t.loseRelease();
+    t.move(P(400, 400));
+    t.move(P(500, 500));
+    expect(t.editor.gestureActive).toBe(false);
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    // Delete is no longer held back for a drag that is over.
+    expect(t.key('Delete')).toBe(true);
+    expect(t.walls()).toEqual([]);
+  });
+
+  it('a wall tool forgets a press whose release was lost: the next drag draws from its own press', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('wall');
+    t.down(P(0, 0));
+    t.move(P(60, 0));
+    t.loseRelease();
+    t.move(P(200, 100));
+    expect(t.editor.gestureActive).toBe(false);
+    t.drag(P(300, 300), P(300, 500));
+    expect(t.walls()).toEqual(['(300,300)-(300,500)']);
+  });
+
+  it('a press while the tool still has an older press cancels the tool first', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('wall');
+    t.down(P(0, 0));
+    t.move(P(60, 0));
+    t.loseRelease();
+    // No move in between: the next press is the first the plan hears of it.
+    t.down(P(300, 300));
+    t.move(P(300, 400));
+    t.move(P(300, 500));
+    t.up(P(300, 500));
+    expect(t.walls()).toEqual(['(300,300)-(300,500)']);
+  });
+
+  it('the window losing the focus or the canvas losing the capture mid-press cancels like a pointercancel', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-draw');
+    log.length = 0;
+    t.down(P(0, 0));
+    t.move(P(30, 0));
+    t.blur();
+    expect(t.editor.gestureActive).toBe(false);
+    expect(log).toEqual(['down 0 0,0', 'move 30,0', 'cancel']);
+    t.loseRelease();
+    log.length = 0;
+    // A right drag the tool draws with, its capture lost after a release outside the window.
+    t.down(P(0, 0), { button: 2 });
+    t.move(P(40, 0));
+    t.loseRelease();
+    t.lostCapture(P(40, 0));
+    expect(t.editor.gestureActive).toBe(false);
+    expect(log).toEqual(['down 2 0,0', 'move 40,0', 'cancel']);
+    // An ordinary release after the capture went with it changes nothing.
+    t.up(P(40, 0), { button: 2 });
+    expect(log).toEqual(['down 2 0,0', 'move 40,0', 'cancel']);
+  });
+
+  it('a press carrying one button after a lost right click starts a new gesture without cancelling the tool', async () => {
+    const t = await createTestEditor({ zoom: 1 });
+    t.setTool('test-draw');
+    log.length = 0;
+    // A right press the tool never got (no drag), then a left press: nothing to cancel.
+    t.down(P(0, 0), { button: 2 });
+    t.loseRelease();
+    t.down(P(10, 0));
+    t.up(P(10, 0));
+    expect(log).toEqual(['down 0 10,0', 'up 0 10,0']);
+  });
+
   it('a press that does carry two buttons is still a two-button cancel', async () => {
     const t = await createTestEditor({ zoom: 1 });
     t.setTool('test-draw');

@@ -298,6 +298,10 @@ export class PlanEditor {
     canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
     canvas.addEventListener('pointerup', (e) => this.onPointerUp(e));
     canvas.addEventListener('pointercancel', (e) => this.onPointerCancel(e));
+    // Chromium drops the capture of a press let go outside the window on the next move, with no pointerup.
+    canvas.addEventListener('lostpointercapture', (e) => {
+      if (!(e.buttons ?? 0) && this.pressing) this.abortPress();
+    });
     canvas.addEventListener('dblclick', (e) => this.onDoubleClick(e));
     canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -317,7 +321,11 @@ export class PlanEditor {
       else return;
       this.repeatMove(e);
     });
-    window.addEventListener('blur', () => (hold.s = false));
+    window.addEventListener('blur', () => {
+      hold.s = false;
+      // The focus left the window mid-press (Alt+Tab...): its release will not reach the plan.
+      if (this.pressing) this.abortPress();
+    });
     const loop = (): void => {
       // A hidden plan (a 3D, layout or other tab in front) draws when it shows again.
       if (this.needsDraw && this.canvas.clientWidth > 0) {
@@ -794,12 +802,16 @@ export class PlanEditor {
       return;
     }
     // A press while the last one never got its release (it happened outside, or
-    // rendering/alternate.ts relays a right drag as a left one): start over.
+    // rendering/alternate.ts relays a right drag as a left one): start over. A
+    // tool that got the old press is cancelled; a right press it never got (the
+    // relayed one) is only dropped.
     if (this.pan || this.leftDown || this.rightDown) {
+      const toolHad = !!this.leftDown || !!this.rightDown?.drawing;
       this.pan = null;
       this.leftDown = null;
       this.rightDown = null;
       this.cancelPending();
+      if (toolHad) this.cancelTool();
     }
     // Chief: middle-drag pans; a right click selects and opens the contextual menu.
     if (e.button === 1) {
@@ -828,6 +840,9 @@ export class PlanEditor {
     this.mouse = this.screenToPlan(sp.x, sp.y);
     this.lastPointer = e;
     const buttons = e.buttons ?? 0;
+    // No button down during a press: its release was lost (let go outside the
+    // window). The press ends as a pointercancel ends it; the move is a hover.
+    if (!buttons && e.pointerType !== 'touch' && (this.leftDown || this.rightDown || this.pan)) this.abortPress();
     if (this.chorded) {
       if (!buttons) this.chorded = false;
       return;
@@ -958,11 +973,7 @@ export class PlanEditor {
     }
   }
 
-  /**
-   * The system took the pointer (pointercancel): the press is over without a
-   * release. The Select drag or marquee is dropped and a tool that got the
-   * press is cancelled (no pointerUp); unlike two buttons, the selection stays.
-   */
+  /** The system took the pointer (pointercancel): the press is over without a release (abortPress). */
   private onPointerCancel(e: PointerEvent): void {
     try {
       if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
@@ -970,6 +981,22 @@ export class PlanEditor {
       // ignore
     }
     this.lastPointer = e;
+    this.abortPress();
+  }
+
+  /** A press (left, right or a middle-button pan) or a two-button cancel waits for its release. */
+  private get pressing(): boolean {
+    return this.gestureActive || !!this.pan;
+  }
+
+  /**
+   * End the press in progress without its release: a pointercancel, or a
+   * release that never reached the plan (a move or a lost capture with no
+   * button down, the window losing the focus). The Select drag or marquee is
+   * dropped and a tool that got the press is cancelled (no pointerUp);
+   * unlike two buttons, the selection stays.
+   */
+  private abortPress(): void {
     const pressed = !!this.leftDown || !!this.rightDown?.drawing;
     this.leftDown = null;
     this.rightDown = null;

@@ -189,7 +189,9 @@ Notes on some of these:
   the pointer moves more than 3 px, then pointerMove and pointerUp, all
   with button 2 and no contextual menu; a right click stays a right click).
   `cancel(app)` ends the gesture or chain in progress; the editor calls it
-  for two mouse buttons and for a pointercancel after a press the tool
+  for two mouse buttons, and for a pointercancel or a lost release (a move
+  with no button down, a lost pointer capture, the window losing the focus,
+  a new press) after a press the tool
   received, and `installChiefHotkeys` on every floor change (after the
   floor has changed), so it must be harmless with nothing in progress. A
   tool without `cancel` gets an Esc `keyDown` from the editor instead.
@@ -225,7 +227,9 @@ Notes on some of these:
   `filter` limits the candidates, e.g. walls only for a wall tool's click),
   `pickAllAt(p)` (every candidate, best first; Select Next Object cycles
   them), `gestureActive` (true from a left or right press in the plan
-  until its release, and while a two-button cancel waits for every button
+  until its release, or until a move with no button down, a lost pointer
+  capture or the window losing the focus shows the release was lost, and
+  while a two-button cancel waits for every button
   to come up; a middle-button pan does not count) and `escHooks` (asked by
   Esc after a drag is cancelled and before the selection is cleared; return
   true to take the Esc). Switching to any tool other than Select clears the
@@ -263,7 +267,9 @@ Notes on some of these:
   buttons pressed together (a press or move that carries both) cancel like
   Esc: the drag, marquee or tool gesture ends (the tool's `cancel`), and so
   does the selection when nothing was being dragged; the rest of that
-  gesture is ignored until every button is up. A pointercancel ends the
+  gesture is ignored until every button is up. A pointercancel, or a
+  release that never reached the plan (a move with no button down, a lost
+  pointer capture, the window losing the focus), ends the
   gesture the same way but never the selection. The middle button is the
   only pan (Space+drag is gone: Space is Select Objects). Keys: Delete; Esc
   cancels, then `escHooks` (Copy/Paste and Multiple Copy return to Main Edit
