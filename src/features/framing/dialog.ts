@@ -238,7 +238,7 @@ function panels(app: App, once: Record<Assembly, boolean> & { floorLevel: string
                 set: (v) => setAutoRebuild(app, a, v),
               }),
             ),
-            { kind: 'info', label: 'When unchecked', value: 'The framing stays as built until you build it again; its members can be selected and edited.' },
+            { kind: 'info', label: 'When unchecked', value: 'The framing stays as built until you build it again.' },
           ],
         },
         { title: 'Build Framing Once', fields: onceFields },
@@ -459,7 +459,8 @@ export function openBuildFraming(app: App, initialPanel?: string): Promise<void>
         void app.ui.dialog({
           title: 'Help: Build Framing',
           body:
-            'Automatically Rebuild Framing: framing of the checked assemblies follows the model as you edit it. Uncheck one to keep its framing as built: its members can then be selected, edited and deleted one by one, and Build Framing Once (or Build > Framing > Build All Framing) rebuilds it.\n\n' +
+            'Automatically Rebuild Framing: framing of the checked assemblies follows the model as you edit it. Uncheck one to keep its framing as built until Build Framing Once (or Build > Framing > Build All Framing) rebuilds it.\n\n' +
+            'Every member can be clicked, opened (Framing Specification), moved and deleted. Changing a member of framing that rebuilds automatically retains the framing of its wall, floor or ceiling platform or roof plane, so the change is kept.\n\n' +
             'Joists in each floor or ceiling platform run the shortest way between exterior walls, Bearing Walls (Wall Specification > Structure), Floor/Ceiling Beams and Bearing Lines, unless a Joist Direction line is drawn in the platform. Joists lap 8" or butt over those supports.\n\n' +
             'Walls, rooms and roof planes with Retain Framing checked keep their framing when it is rebuilt.',
         }),

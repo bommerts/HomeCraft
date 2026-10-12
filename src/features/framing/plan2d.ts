@@ -18,6 +18,7 @@ import { add, norm, perp, pointInPolygon, samePoint, scale, sub, type Vec2 } fro
 import type { Level } from '../../core/model';
 import type { DrawOptions } from '../../core/registry';
 import { wallPieces } from '../walls/pieces';
+import { autoRef, isAutoMember } from './auto';
 import { lumber } from './lumber';
 import { convexHull, memberCorners, memberFootprint, type DirectionNote, type Member } from './members';
 import { framingModel } from './model';
@@ -227,8 +228,10 @@ export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts:
   const members = model.members.filter((m) => m.planLevelId === level.id);
   if (!members.length && !model.notes.some((n) => n.planLevelId === level.id)) return;
   // Stored members, and the members of drawn trusses and blocking runs, select on their own.
+  // Automatic members do too, but the studs and headers inside a wall leave the wall on top.
   const drawMember = (m: Member, fn: () => void): void => {
     if (m.storedId || m.owner?.startsWith('line:')) d.with({ ref: m.ref ?? null, pick: 1 }, fn);
+    else if (isAutoMember(m)) d.with({ ref: autoRef(m), pick: m.group === 'wall' ? 0.5 : 1 }, fn);
     else fn();
   };
 

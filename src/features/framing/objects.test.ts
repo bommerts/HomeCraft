@@ -2,10 +2,13 @@
 // placement, against a store without a DOM.
 
 import { describe, expect, it } from 'vitest';
+import type { App } from '../../core/app';
 import { addLevel, addWall, emptyPlan, PlanStore, samplePlan, type PlanData } from '../../core/model';
+import { entityTypes } from '../../core/registry';
 import type { RoofPlane } from '../../core/shared';
 import '../walls/index';
 import '../rooms/index';
+import { autoId, bindAutoFraming, isAutoMember, resolveAuto } from './auto';
 import { buildOnce, dropOwners, storeOwners } from './build';
 import { blockingRun, drawnFloorTruss, drawnRoofTruss, resolveDrawn } from './drawn';
 import { mergeCollinear, platformAt } from './floors';
@@ -125,6 +128,40 @@ describe('Build Framing', () => {
       dropOwners(d, (o) => o === owner);
     });
     expect(store.data.framingMembers ?? []).toHaveLength(0);
+  });
+
+  it('edits an automatic member by retaining its assembly first', () => {
+    const store = storeOf(samplePlan());
+    const toasts: string[] = [];
+    const app = { store, ui: { toast: (t: string) => toasts.push(t) } } as unknown as App;
+    bindAutoFraming(app);
+    const et = entityTypes.get('framing-member')!;
+    const studs = deriveFraming(store, app).members.filter((m) => m.role === 'stud' && isAutoMember(m));
+    const stud = studs[0];
+    const id = autoId(stud);
+    const owner = stud.owner!;
+    // Selectable as a framing member while it still rebuilds automatically.
+    expect(et.exists(app, id)).toBe(true);
+    expect(et.title(app, id)).toMatch(/^Stud \(2x/);
+    expect(resolveAuto(app, id)?.live).toBeTruthy();
+    // Deleting it retains the wall's framing (stored member by member) and removes just that stud.
+    const count = deriveFraming(store, app).members.filter((m) => m.owner === owner).length;
+    store.commit((d) => et.remove!(d, id));
+    expect(isRetained(store.data, owner)).toBe(true);
+    expect(store.data.framingMembers!.filter((m) => m.owner === owner)).toHaveLength(count - 1);
+    expect(et.exists(app, id)).toBe(false);
+    // Another member of that wall now resolves to its stored copy; moving it moves the copy.
+    const other = autoId(studs.find((m) => m.owner === owner && m !== stud)!);
+    expect(resolveAuto(app, other)?.stored).toBeTruthy();
+    const y0 = resolveAuto(app, other)!.stored!.g[2];
+    store.commit((d) => et.translate!(d, other, { x: 0, y: 2 }, []));
+    expect(resolveAuto(app, other)!.stored!.g[2]).toBeCloseTo(y0 + 2);
+    // Undo twice: the wall rebuilds automatically again and the stud is live once more.
+    store.undo();
+    store.undo();
+    expect(isRetained(store.data, owner)).toBe(false);
+    expect(store.data.framingMembers ?? []).toHaveLength(0);
+    expect(resolveAuto(app, id)?.live).toBeTruthy();
   });
 
   it('drops stored framing whose wall was deleted', () => {

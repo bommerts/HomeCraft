@@ -13,7 +13,9 @@
 // - The manual framing tools (tools.ts) and framing objects (objects.ts,
 //   entities.ts): drawn members, blocking runs, trusses, bearing lines, joist
 //   direction lines and framing reference markers; built-once and retained
-//   framing is stored and edited member by member.
+//   framing is stored and edited member by member. Members of framing that
+//   rebuilds automatically can be clicked and edited too (auto.ts): an edit
+//   retains their assembly's framing first.
 // - Shown in 3D on the 'framing' layer (3D > Framing Overview hides every
 //   surface), as a framing plan in 2D (Framing Plan View), listed by the
 //   estimator and the Framing Schedule.
@@ -37,12 +39,15 @@ import {
   registerMaterial,
   registerMigration,
   registerNormalizer,
+  registerPick3D,
   registerProps,
   registerSchedule,
   type Field,
 } from '../../core/registry';
 import { registerEditTool } from '../../core/edit-tools';
 import { formatLength } from '../../core/units';
+import { viewColors } from '../../core/view-colors';
+import { autoRef, bindAutoFraming, isAutoId, isAutoMember, resolveAuto, storedFor } from './auto';
 import { dropOwners, storeOwners } from './build';
 import { buildAllFraming, openBuildFraming } from './dialog';
 import { ROLE_NAMES, storedCount } from './entities';
@@ -51,9 +56,9 @@ import { spacingField } from './fields';
 import { floorJoistSize, hasFloorFraming } from './floors';
 import { lumber, studStock, typicalSpan } from './lumber';
 import { memberLength, memberRun, type Member, type MemberGroup } from './members';
-import { membersEdges, membersGeometry, outlineGeometry } from './mesh';
+import { membersEdges, membersGeometry, outlineGeometry, triangleMembers } from './mesh';
 import { derivedFraming, framingModel, isLive } from './model';
-import { findStored, isRetained, migrateFramingObjects, normalizeFramingObjects } from './objects';
+import { findStored, isRetained, memberOf, migrateFramingObjects, normalizeFramingObjects } from './objects';
 import { drawFramingLines, drawFramingPlan } from './plan2d';
 import { framingSettings, migrateFramingSettings, normalizeFramingSettings, platformSettings } from './settings';
 import { setRetained } from './build';
@@ -162,8 +167,98 @@ registerBuilder3D({
       lines.userData = { layer: 'framing', levelId };
       ctx.add(lines, { layer: 'framing', levelId });
     }
+    // Selected automatic members: hidden stand-ins carrying their refs, for the Framing Specification preview.
+    for (const { ref, m } of selectedAuto(app)) {
+      const mesh = proxyMesh(m, ref, ctx.mat('framing:selection', 'lumber-spf'));
+      if (mesh) ctx.add(mesh, { layer: '', ref, levelId: m.levelId, shadows: false });
+    }
   },
 });
+
+// ---------------------------------------------------------------------------
+// Selecting automatic framing members in 3D (see auto.ts)
+
+const PROXY = 'framing-selection-proxy';
+
+/** The selected automatic members, as they are now (live, or the stored copy an edit made). */
+function selectedAuto(app: App): { ref: EntityRef; m: Member }[] {
+  const out: { ref: EntityRef; m: Member }[] = [];
+  for (const ref of app.selection ?? []) {
+    if (ref.type !== 'framing-member' || !isAutoId(ref.id)) continue;
+    const r = resolveAuto(app, ref.id);
+    const m = r?.live ?? (r?.stored ? memberOf(r.stored) : undefined);
+    if (m) out.push({ ref, m });
+  }
+  return out;
+}
+
+/**
+ * An invisible copy of a member that carries its "auto:" ref: the core finds
+ * meshes by ref (Specification preview), and automatic members share merged
+ * meshes. Invisible, so it neither renders nor gets clicked.
+ */
+function proxyMesh(m: Member, ref: EntityRef, mat: THREE.Material): THREE.Mesh | null {
+  const geo = membersGeometry([m]);
+  if (!geo) return null;
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = PROXY;
+  mesh.visible = false;
+  mesh.userData = { layer: '', ref, levelId: m.levelId };
+  return mesh;
+}
+
+// Clicking a member of automatically rebuilt framing in 3D selects that member
+// (its merged mesh knows which member each triangle came from), as in Chief.
+registerPick3D({
+  id: 'framing-members',
+  pick(app, hit) {
+    if (app.tool !== 'select' || !hit.face) return false;
+    const geo = (hit.object as THREE.Mesh).geometry as THREE.BufferGeometry | undefined;
+    const tris = geo ? triangleMembers.get(geo) : undefined;
+    // Vertex order is never changed (an index added later may be), so the vertex tells the triangle.
+    const m = tris?.[Math.floor(hit.face.a / 3)];
+    if (!m || !isAutoMember(m)) return false;
+    app.select(autoRef(m));
+    return true;
+  },
+});
+
+/** Outline the selected automatic members in 3D and keep their stand-ins in the 3D model current. */
+function initAutoSelection(app: App): void {
+  const view = app.view3d;
+  if (!view?.scene) return;
+  const group = new THREE.Group();
+  group.name = 'framing-selection';
+  group.renderOrder = 10;
+  view.scene.add(group);
+  const lineMat = new THREE.LineBasicMaterial({ depthTest: false, transparent: true });
+  const proxyMat = new THREE.MeshStandardMaterial({ color: '#dcbf8f', roughness: 0.82 });
+  const update = (): void => {
+    for (const c of group.children) (c as THREE.LineSegments).geometry.dispose();
+    group.clear();
+    for (const o of view.root.children.filter((c) => c.name === PROXY)) {
+      view.root.remove(o);
+      (o as THREE.Mesh).geometry.dispose();
+    }
+    if (!framing3d.built || !app.isLayerVisible3d('framing')) return;
+    const sel = selectedAuto(app);
+    if (!sel.length) return;
+    for (const { ref, m } of sel) {
+      const p = proxyMesh(m, ref, proxyMat);
+      if (p) view.root.add(p);
+    }
+    const geo = membersEdges(sel.map((x) => x.m));
+    if (!geo) return;
+    lineMat.color.set(viewColors(app.prefs).selectionLine);
+    const lines = new THREE.LineSegments(geo, lineMat);
+    lines.renderOrder = 10;
+    group.add(lines);
+  };
+  app.editor.onSelectionChange(update);
+  app.store.onChange(() => {
+    if (app.selection.length || group.children.length) update();
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Estimating and schedule
@@ -617,12 +712,38 @@ registerEditTool({
 // ---------------------------------------------------------------------------
 // Feature start-up
 
+/**
+ * Once an edit has stored a selected automatic member, select the stored
+ * member itself (so the plan outlines it), after the drag or dialog is over.
+ */
+function followStoredCopies(app: App): void {
+  const store = app.store;
+  if (store.previewing || store.inTransaction) return;
+  const sel = app.selection ?? [];
+  if (!sel.some((r) => r.type === 'framing-member' && isAutoId(r.id))) return;
+  let changed = false;
+  const next = sel.map((r) => {
+    const sm = r.type === 'framing-member' && isAutoId(r.id) ? storedFor(store.data, r.id) : undefined;
+    if (!sm) return r;
+    changed = true;
+    return { type: 'framing-member', id: sm.id };
+  });
+  if (changed) app.select(next);
+}
+
 registerFeature({
   id: 'framing',
   init(app) {
+    bindAutoFraming(app);
+    app.store.onChange(() => followStoredCopies(app));
     // Framing is only generated while its 3D layer is visible: build it when the layer is turned on.
     app.store.onChange(() => {
       if (!framing3d.built && app.isLayerVisible3d('framing')) app.view3d.requestRebuild();
     });
+    try {
+      initAutoSelection(app);
+    } catch (err) {
+      console.error('Framing selection outline failed', err);
+    }
   },
 });

@@ -1,8 +1,9 @@
 // Framing objects as selectable, editable entities: 'framing-line' (Bearing
 // Lines, Joist Direction lines, Framing Reference Markers, Blocking runs,
-// drawn trusses) and 'framing-member' (drawn members and framing that was
-// built once or retained). Move, rotate, stretch by their ends, copy/paste,
-// delete, and a Specification dialog for each.
+// drawn trusses) and 'framing-member' (drawn members, framing that was built
+// once or retained, and automatic members with "auto:" ids, see auto.ts).
+// Move, rotate, stretch by their ends, copy/paste, delete, and a
+// Specification dialog for each.
 
 import type { App } from '../../core/app';
 import { add, dist, norm, scale, sub, type Vec2 } from '../../core/geometry';
@@ -12,9 +13,11 @@ import { formatLength } from '../../core/units';
 import { lengthDimension } from '../walls/index';
 import { spacingField } from './fields';
 import { IJOIST_ORDER, LUMBER, LUMBER_ORDER, lumber } from './lumber';
-import { memberLength, type MemberRole } from './members';
+import { ensureStored, isAutoId, resolveAuto } from './auto';
+import { setRetained } from './build';
+import { memberLength, type Member, type MemberRole } from './members';
 import { framingModel } from './model';
-import { findLine, findStored, LINE_NAMES, linesOf, memberOf, planEnds, setPlanEnds, storedOf, type FramingLine, type StoredMember } from './objects';
+import { findLine, findStored, isRetained, LINE_NAMES, linesOf, memberOf, planEnds, setPlanEnds, storedOf, storeMember, type FramingLine, type StoredMember } from './objects';
 import { joistDirectionLabel } from './plan2d';
 import { framingSettings } from './settings';
 
@@ -255,29 +258,50 @@ const ownerText = (app: App, owner: string): string => {
   return 'Framing';
 };
 
+/**
+ * A framing-member ref as a stored member: stored members by id; automatic
+ * ("auto:") members by their stored copy, or, while they still rebuild
+ * automatically, a stand-in built from the live member (not in the plan).
+ */
+function memberView(app: App, id: string): { sm: StoredMember; live?: Member } | null {
+  if (!isAutoId(id)) {
+    const sm = findStored(app.store.data, id);
+    return sm ? { sm } : null;
+  }
+  const r = resolveAuto(app, id);
+  if (!r) return null;
+  return r.stored ? { sm: r.stored } : { sm: storeMember(r.live, id), live: r.live };
+}
+
+/** Inside a commit: the stored member to change (an automatic member is stored first, retaining its assembly). */
+function target(d: PlanData, id: string): StoredMember | undefined {
+  return isAutoId(id) ? ensureStored(d, id) : findStored(d, id);
+}
+
 registerEntityType({
   id: 'framing-member',
   title: (app, id) => {
-    const m = findStored(app.store.data, id);
+    const m = memberView(app, id)?.sm;
     return m ? `${ROLE_NAMES[m.role] ?? 'Framing'} (${lumber(m.size).label})` : 'Framing Member';
   },
-  exists: (app, id) => !!findStored(app.store.data, id),
+  exists: (app, id) => !!memberView(app, id),
   levelOf: (app, id) => {
-    const m = findStored(app.store.data, id);
+    const m = memberView(app, id)?.sm;
     return m ? m.planLevelId ?? m.levelId : undefined;
   },
   layerOf: () => 'framing',
   remove(d, id) {
-    if (d.framingMembers) d.framingMembers = d.framingMembers.filter((m) => m.id !== id);
+    const m = target(d, id);
+    if (m && d.framingMembers) d.framingMembers = d.framingMembers.filter((x) => x.id !== m.id);
   },
   translate(d, id, delta) {
-    const m = findStored(d, id);
+    const m = target(d, id);
     if (!m) return;
     const [a, b] = planEnds(m);
     setPlanEnds(m, add(a, delta), add(b, delta));
   },
   rotate(d, id, angle, about) {
-    const m = findStored(d, id);
+    const m = target(d, id);
     if (!m) return;
     const [a, b] = planEnds(m);
     setPlanEnds(m, rot(a, about, angle), rot(b, about, angle));
@@ -288,13 +312,13 @@ registerEntityType({
     m.g[10] = r.y;
   },
   reflect(d, id, a, b) {
-    const m = findStored(d, id);
+    const m = target(d, id);
     if (!m) return;
     const [p, q] = planEnds(m);
     setPlanEnds(m, reflectPt(p, a, b), reflectPt(q, a, b));
   },
   copy: (app, id) => {
-    const m = findStored(app.store.data, id);
+    const m = memberView(app, id)?.sm;
     return m ? { framingMember: clone(m) } : null;
   },
   paste(d, data, levelId, delta) {
@@ -310,20 +334,20 @@ registerEntityType({
     return m.id;
   },
   handles(app, id) {
-    const m = findStored(app.store.data, id);
+    const m = memberView(app, id)?.sm;
     if (!m) return [];
     const [a, b] = planEnds(m);
     if (dist(a, b) < 1) return [];
     return endHandles(
       app,
-      (d) => {
-        const x = findStored(d, id);
+      () => {
+        const x = memberView(app, id)?.sm;
         if (!x) return undefined;
         const [pa, pb] = planEnds(x);
         return { a: pa, b: pb };
       },
       (d, end, p) => {
-        const x = findStored(d, id);
+        const x = target(d, id);
         if (!x) return;
         const [pa, pb] = planEnds(x);
         setPlanEnds(x, end === 'a' ? p : pa, end === 'b' ? p : pb);
@@ -331,7 +355,7 @@ registerEntityType({
     );
   },
   overlay(app, id, d) {
-    const m = findStored(app.store.data, id);
+    const m = memberView(app, id)?.sm;
     if (!m) return;
     const [a, b] = planEnds(m);
     if (dist(a, b) >= 1) lengthDimension(app, d, a, b, m.g[6] ?? 1.5);
@@ -346,12 +370,13 @@ registerProps({
   type: 'framing-member',
   order: 0,
   sections(app, ref): PropSection | null {
-    const sm = findStored(app.store.data, ref.id);
-    if (!sm) return null;
-    const resolved = framingModel(app).members.find((x) => x.storedId === sm.id) ?? memberOf(sm);
+    const view = memberView(app, ref.id);
+    if (!view) return null;
+    const { sm, live } = view;
+    const resolved = live ?? framingModel(app).members.find((x) => x.storedId === sm.id) ?? memberOf(sm);
     const edit = (fn: (x: StoredMember) => void): void =>
       app.store.commit((d) => {
-        const x = findStored(d, ref.id);
+        const x = target(d, ref.id);
         if (x) fn(x);
       });
     const [a, b] = planEnds(sm);
@@ -414,8 +439,27 @@ registerProps({
       });
     }
     if (sm.owner) {
-      fields.push({ kind: 'info', label: 'Built from', value: ownerText(app, sm.owner) });
-      fields.push({ kind: 'info', label: 'Note', value: 'Building this framing again replaces it, unless Retain Framing is checked for its wall, room or roof plane.' });
+      const owner = sm.owner;
+      fields.push({ kind: 'info', label: 'Built from', value: ownerText(app, owner) });
+      fields.push({
+        kind: 'checkbox',
+        label: 'Retain Framing',
+        value: !live && isRetained(app.store.data, owner),
+        set: (on) => {
+          // Retaining from an automatic member stores it first so this dialog keeps showing it.
+          if (on && live) app.store.commit((d) => void ensureStored(d, ref.id));
+          else setRetained(app, owner, on);
+        },
+      });
+      fields.push({
+        kind: 'info',
+        label: 'Note',
+        value: live
+          ? 'Rebuilds automatically with its assembly. Changing, moving or deleting it retains that framing, so the change is kept.'
+          : isRetained(app.store.data, owner)
+            ? 'Kept when framing is rebuilt (Retain Framing).'
+            : 'Building this framing again replaces it, unless Retain Framing is checked.',
+      });
     } else fields.push({ kind: 'info', label: 'Drawn', value: 'Not affected when automatic framing is built or rebuilt.' });
     fields.push({ kind: 'button', label: 'Delete member', danger: true, run: () => app.editor.deleteSelection() });
     return { title: 'Framing', order: 0, fields };
