@@ -100,7 +100,10 @@ module load or in `init()`.
    the Specification and defaults dialogs run their fields inside one, so
    setters keep calling `store.commit` as usual. `commit(edit, label?)`,
    `endPreview(label?)` and `commitTransaction(label?)` name the step in the
-   Action History (else the active tool or command); `history()` and
+   Action History (else `store.withLabel`, then the command being run, while
+   it runs or until the promise it returns settles, then the active tool, the
+   workspace view in front or the selection; Edit Toolbar buttons name their
+   steps); `history()` and
    `goToHistory(n)` list and jump; `maxUndos` / `undoEnabled` follow
    Preferences > General.
 4. **Draw the plan only through drawers** (`registerDrawer`), emitting
@@ -157,7 +160,7 @@ module load or in `init()`.
 | `registerRoomType` | room types and their defaults |
 | `registerCatalogItem` | library objects (furniture, cabinets, fixtures, electrical, plants...) |
 | `registerMaterial`, `registerTextureGenerator` | materials and procedural textures |
-| `registerEstimator` | materials-list lines for estimating |
+| `registerEstimator` | materials-list lines for estimating (optional `estimateByLevel`: the same lines tagged with their floor, used for the Materials List's Floor column) |
 | `registerSchedule` | door/window/room/... schedules |
 | `registerDefaultsSection`, `registerPrefsSection` | settings dialogs (optional `path` places a section in the Default Settings tree or a Preferences panel, see core/ui/settings-trees.ts) |
 | `registerSidePanel`, `registerWorkspaceView` | panels and alternative workspaces |
