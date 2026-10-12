@@ -147,7 +147,6 @@ function sizeOptions(): { value: string; label: string }[] {
 /** Fields shared by a beam's properties and the Beam tool's settings. */
 function sizeFields(get: () => Pick<Beam, 'plies' | 'width' | 'depth' | 'material' | 'top'>, set: (fn: (b: Beam | NewBeam) => void) => void, ceilingNow: number): Field[] {
   const b = get();
-  const nominal = nominalFor(b.depth);
   const fields: Field[] = [
     {
       kind: 'number',
@@ -167,9 +166,23 @@ function sizeFields(get: () => Pick<Beam, 'plies' | 'width' | 'depth' | 'materia
     {
       kind: 'select',
       label: 'Lumber',
-      value: nominal ? String(b.depth) : 'custom',
+      value: isBuiltUp(b) ? String(b.depth) : 'custom',
       options: sizeOptions(),
-      set: (val) => set((x) => (val === 'custom' ? undefined : (x.depth = Number(val)))),
+      set: (val) =>
+        set((x) => {
+          if (val !== 'custom') {
+            // Dimensional lumber: whole plies of 1 1/2" boards.
+            if (!isBuiltUp(x)) {
+              x.plies = Math.max(1, Math.min(8, Math.round(x.width / PLY)));
+              x.width = x.plies * PLY;
+            }
+            x.depth = Number(val);
+            return;
+          }
+          // Custom: a solid beam (LVL, glulam) of the same overall size, its width and depth set freely.
+          x.plies = 1;
+          if (nominalFor(x.depth) && Math.abs(x.width - PLY) < 0.06) x.width = 3.5;
+        }),
     },
     { kind: 'length', label: 'Width', value: b.width, min: 0.5, max: 48, set: (w) => set((x) => (x.width = w)) },
     { kind: 'length', label: 'Depth', value: b.depth, min: 0.5, max: 48, set: (dd) => set((x) => (x.depth = dd)) },
@@ -297,11 +310,14 @@ const tool = {
   start: null as Vec2 | null,
   cursor: null as Vec2 | null,
   typed: '',
+  /** The mouse is still down on the start point (Chief: click and drag a beam). */
+  dragging: false,
 };
 
 function resetTool(app: App): void {
   tool.start = null;
   tool.typed = '';
+  tool.dragging = false;
   app.editor.setLengthEntry(null);
 }
 
@@ -322,7 +338,7 @@ registerTool({
   hint: () =>
     tool.start
       ? 'Click the beam’s other end, or type a length and press Enter. Shift: 45°/90° only; Ctrl: any angle. Esc cancels.'
-      : 'Click the start of a beam (it hangs from the ceiling; set its size in the Properties panel).',
+      : 'Floor/Ceiling Beam: drag from one end to the other, or click both ends. Beams hang from the ceiling; open one to set its size.',
   deactivate: (app) => resetTool(app),
   pointerDown(app, e) {
     if (e.button === 2) {
@@ -332,6 +348,7 @@ registerTool({
     const p = e.snap({ from: tool.start, free: e.shift }).point;
     if (!tool.start) {
       tool.start = p;
+      tool.dragging = true;
       return;
     }
     placeBeam(app, tool.start, p);
@@ -339,6 +356,15 @@ registerTool({
   },
   pointerMove(_app, e) {
     tool.cursor = e.snap({ from: tool.start, free: e.shift }).point;
+  },
+  pointerUp(app, e) {
+    // Click and drag draws the beam on release; a click without dragging waits for a second click.
+    if (!tool.dragging || !tool.start) return;
+    tool.dragging = false;
+    const p = e.snap({ from: tool.start, free: e.shift }).point;
+    if (dist(tool.start, p) < 12) return;
+    placeBeam(app, tool.start, p);
+    resetTool(app);
   },
   keyDown(app, e) {
     if (e.key === 'Escape') {

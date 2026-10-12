@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
 import { emptyPlan, PlanStore, type PlacedObject, type PlanData } from '../../core/model';
-import { catalog, entityTypes, tools, type ModelKit } from '../../core/registry';
+import { catalog, entityTypes, propsProviders, tools, type ModelKit, type PropSection } from '../../core/registry';
 import '../walls/index';
 import '../rooms/index';
 import '../ceilings/index';
@@ -128,6 +128,37 @@ describe('beam data', () => {
     expect(geo.boundingBox!.max.y).toBeCloseTo(109.25);
     expect(isBuiltUp(beam())).toBe(true);
     expect(isBuiltUp(beam({ width: 5.5, depth: 11.875 }))).toBe(false);
+  });
+
+  it('draws a beam by click and drag (or two clicks), and switches between lumber and a custom solid size', () => {
+    const d = emptyPlan();
+    const store = storeWith(d);
+    const app = { store, levelId: 'L1', editor: { setLengthEntry() {}, mouse: { x: 0, y: 0 } }, ui: { refreshPanels() {} }, prefs: { get: () => undefined } } as unknown as App;
+    const beamTool = tools.get('beam')!;
+    const ptr = (x: number, y: number) => ({ p: { x, y }, screen: { x: 0, y: 0 }, button: 0, shift: false, ctrl: false, alt: false, snap: () => ({ point: { x, y }, kind: 'none' as const }) });
+    beamTool.pointerDown!(app, ptr(40, 200));
+    beamTool.pointerUp!(app, ptr(260, 200));
+    expect(store.data.beams).toHaveLength(1);
+    expect(store.data.beams![0].b).toEqual({ x: 260, y: 200 });
+    // A click without dragging waits for the second click.
+    beamTool.pointerDown!(app, ptr(0, 0));
+    beamTool.pointerUp!(app, ptr(0, 0));
+    expect(store.data.beams).toHaveLength(1);
+    beamTool.pointerDown!(app, ptr(0, 100));
+    expect(store.data.beams).toHaveLength(2);
+    const id = store.data.beams![0].id;
+    const sections = (propsProviders.all().find((p) => p.id === 'beam')!.sections(app, { type: 'beam', id }) as PropSection).fields;
+    const lumber = sections.find((f) => f.kind === 'select' && f.label === 'Lumber') as { value: string; set(v: string): void };
+    expect(lumber.value).toBe('9.25');
+    lumber.set('custom');
+    const solid = store.data.beams!.find((b) => b.id === id)!;
+    expect(isBuiltUp(solid)).toBe(false);
+    expect(autoBeamLabel(solid)).toBe('4 1/2x9 1/4 BEAM');
+    const again = (propsProviders.all().find((p) => p.id === 'beam')!.sections(app, { type: 'beam', id }) as PropSection).fields;
+    const lumber2 = again.find((f) => f.kind === 'select' && f.label === 'Lumber') as { value: string; set(v: string): void };
+    expect(lumber2.value).toBe('custom');
+    lumber2.set('11.25');
+    expect(autoBeamLabel(store.data.beams!.find((b) => b.id === id)!)).toBe('3-2x12 BEAM');
   });
 
   it('estimates beams in linear feet by size', () => {
