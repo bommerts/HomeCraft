@@ -204,7 +204,7 @@ const EDIT: MenuSpec[] = [
   I('Cu&t', 'edit.cut'),
   I('&Copy', 'edit.copy'),
   I('Copy and Paste &in Place', 'edit.copyPasteInPlace'),
-  M('&Paste', [I('&Paste', 'edit.paste'), I('Paste &Hold Position', 'edit.pasteHold'), X('Paste &Special…'), I('&Duplicate', 'edit.duplicate')]),
+  M('&Paste', [I('&Paste', 'edit.paste'), I('Paste &Hold Position', 'edit.pasteHold'), I('Paste &Special…', 'edit.pasteSpecial'), I('&Duplicate', 'edit.duplicate')]),
   I('&Delete', 'edit.delete'),
   I('Delete &Objects…', 'edit.deleteObjects'),
   S,
@@ -578,7 +578,7 @@ const CAD: MenuSpec[] = [
   I('Plan &Footprint', 'cad.planFootprint'),
   X('CAD Detail'),
   X('CAD Detail From View'),
-  X('CAD Detail Management'),
+  I('CAD Detail Management', 'cad.detailManagement'),
   M('CAD Bloc&ks', [X('Add Insertion Point')]),
   I('CAD Block Mana&gement…', 'cad.blockManagement'),
   M('Patt&erns', []),
@@ -1145,8 +1145,8 @@ export function fallbackPath(oldPath: string, label = ''): string[] {
 }
 
 /**
- * Ids placed outside the menu bar on purpose (toolbar-only or internal), so
- * the completeness check does not expect them in a menu.
+ * Ids placed outside the menu bar on purpose (toolbar-only, hotkey-only or
+ * internal), so the completeness check does not expect them in a menu.
  */
 export const PLACED_ELSEWHERE: Readonly<Record<string, string>> = {
   'tool:place-object': 'internal: Library Browser placement mode',
@@ -1160,6 +1160,11 @@ export const PLACED_ELSEWHERE: Readonly<Record<string, string>> = {
   'tool:edit-roof-join': 'Edit Toolbar: Join Roof Planes click mode',
   'tool:edit-cad-pick': 'Edit Toolbar: CAD edit click modes (Add Break, Join, Fillet, Chamfer, Trim, Extend)',
   'tool:edit-insert-cad-block': 'CAD > CAD Block Management: Insert click mode',
+  // Hotkey-only in X18 (no menu item; a toolbar button can be added).
+  'tool:edit-break-wall': 'hotkey Ctrl+B: the legacy Wall Break tool',
+  'defaults.generalWall': 'hotkey Alt+Q: General Wall Defaults',
+  'defaults.foundation': 'hotkey Ctrl+Shift+U: Foundation Defaults (also in Edit > Default Settings)',
+  'view3d.spin': 'hotkey Ctrl+Alt+S: Start Camera Spin',
 };
 
 /** Refs the dynamic open-view list falls back to when there are no view tabs. */

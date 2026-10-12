@@ -89,7 +89,8 @@ describe('Chief menu layout', () => {
     const missing = model.unplacedItems().map((u) => `${u.entry.ref} → ${u.path.join(' > ')}`);
     expect(missing).toEqual([]);
     const placed = layout.layoutRefs();
-    for (const c of reg.commands.all()) expect(placed.has(c.id), c.id).toBe(true);
+    // Hotkey-only commands (Chief has no menu item for them) are listed in PLACED_ELSEWHERE.
+    for (const c of reg.commands.all()) expect(placed.has(c.id) || c.id in layout.PLACED_ELSEWHERE, c.id).toBe(true);
     for (const t of reg.tools.all()) expect(placed.has(`tool:${t.id}`) || `tool:${t.id}` in layout.PLACED_ELSEWHERE, t.id).toBe(true);
   });
 
