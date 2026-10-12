@@ -527,7 +527,9 @@ Notes on some of these:
   command's own `key` and a feature's key never take an X18 key
   (`X18_RESERVED_KEYS`); tools' own single-letter `key`s apply only with
   the classic preset (pref `hotkeyPreset`), in the plan, and only when
-  they are not X18 keys there.
+  they are not X18 keys there. Every floor change, from a key or not, calls
+  the active tool's `cancel` (`installChiefHotkeys` listens to
+  `App.onLevelChange`), so no drawing goes on across floors.
 - **Library categories** (top level of `CatalogItem.category`): Furniture,
   Decor, Appliances, Plumbing, Cabinets, Lighting, Electrical, Mechanical,
   Fireplaces, Structure, Plants, Outdoor, Shapes.

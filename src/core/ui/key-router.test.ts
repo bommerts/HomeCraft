@@ -93,6 +93,18 @@ function addFloorAbove(t: TestEditor): void {
   });
 }
 
+/** Give the harness app App's onLevelChange: its listeners run after setLevel changes the current floor. */
+function levelListeners(t: TestEditor): void {
+  const fns: (() => void)[] = [];
+  const set = t.app.setLevel;
+  (t.app as any).onLevelChange = (fn: () => void) => fns.push(fn);
+  (t.app as any).setLevel = (id: string) => {
+    const was = t.app.levelId;
+    set(id);
+    if (t.app.levelId !== was) for (const fn of fns) fn();
+  };
+}
+
 describe('Chief X18 hotkeys by view', () => {
   it('W is Draw Line in the plan and the layout page line tool in a layout', async () => {
     const t = await createTestEditor();
@@ -219,16 +231,30 @@ describe('Chief X18 hotkeys by view', () => {
     expect(router.resolveKey(t.app, keyEvent('v', { ctrl: true, alt: true }))?.id).toBe('edit.pasteHold');
   });
 
-  it('ends the drawing in progress before Up One Floor', async () => {
+  it('ends the drawing in progress on every floor change, from a key or not', async () => {
     const t = await createTestEditor();
     addFloorAbove(t);
+    levelListeners(t);
+    router.installChiefHotkeys(t.app);
+    const floor1 = t.app.store.data.levels[0].id;
     const cancel = vi.fn();
     reg.registerTool({ id: 'test.chain', label: 'Chain', cancel } as never);
     t.setTool('test.chain');
-    const ran = recordCommands(t);
+    (t.app as any).runCommand = (id: string) => reg.commands.get(id)?.run(t.app);
+    // Up One Floor (Shift+N), Down One Floor (Shift+M).
     press(t, 'N', { shift: true });
+    expect(t.app.levelId).toBe('L-above');
     expect(cancel).toHaveBeenCalledTimes(1);
-    expect(ran).toEqual(['levels.up']);
+    press(t, 'M', { shift: true });
+    expect(t.app.levelId).toBe(floor1);
+    expect(cancel).toHaveBeenCalledTimes(2);
+    // Build New Floor (Shift+X), Change Floor/Reference (Ctrl+Shift+G), the toolbar's
+    // floor list and the Project Browser all make the floor current with setLevel.
+    t.app.setLevel('L-above');
+    expect(cancel).toHaveBeenCalledTimes(3);
+    // Picking the floor that is already current changes nothing.
+    t.app.setLevel('L-above');
+    expect(cancel).toHaveBeenCalledTimes(3);
   });
 });
 

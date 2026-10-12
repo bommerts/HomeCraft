@@ -178,9 +178,6 @@ const REPEATS = new Set([
   'edit.redo',
 ]);
 
-/** Floor changes end the drawing in progress first (a wall chain must not continue on another floor). */
-const FLOOR_CHANGES = new Set(['levels.up', 'levels.down']);
-
 /** What a key does now. */
 export interface KeyMatch {
   /** The id the key is bound to. */
@@ -218,15 +215,13 @@ function commandEnabled(app: App, c: Command): boolean {
   }
 }
 
-function runFromKey(app: App, id: string): void {
-  if (FLOOR_CHANGES.has(id)) {
-    try {
-      (tools.get(app.tool) as (Tool & { cancel?(app: App): void }) | undefined)?.cancel?.(app);
-    } catch (err) {
-      console.error(err);
-    }
+/** End the active tool's drawing in progress (a wall chain), as a two-button chord does. */
+function cancelActiveTool(app: App): void {
+  try {
+    (tools.get(app.tool) as (Tool & { cancel?(app: App): void }) | undefined)?.cancel?.(app);
+  } catch (err) {
+    console.error(err);
   }
-  app.runCommand(id);
 }
 
 /** What the keymap id does in this view: null when it does not apply here (the next binding gets the key). */
@@ -235,7 +230,7 @@ function keymapMatch(app: App, id: string, view: KeyView, repeat: boolean): KeyM
   // A held key runs once, except the REPEATS.
   const mayRun = !repeat || REPEATS.has(id);
   const c = commands.get(id);
-  if (c) return { id, run: mayRun && commandEnabled(app, c) ? () => runFromKey(app, id) : null };
+  if (c) return { id, run: mayRun && commandEnabled(app, c) ? () => app.runCommand(id) : null };
   const t = tools.get(id);
   if (t) {
     if (!toolAvailable(t, view)) return null;
@@ -406,6 +401,10 @@ export function installChiefHotkeys(app: App): void {
   applyChiefKeymap(app);
   for (const reg of [commands, tools, workspaceViews]) reg.onChange(() => applyChiefKeymap(app));
   app.prefs.onChange(() => applyChiefKeymap(app));
+  // Every floor change ends the drawing in progress, whatever changed the floor (Shift+N/M,
+  // Build New Floor, Change Floor/Reference, the toolbar's floor list, the Project Browser):
+  // a wall chain never goes on from a corner on the floor left behind.
+  (app as App & { onLevelChange?(fn: () => void): void }).onLevelChange?.(() => cancelActiveTool(app));
   // Space is Select Objects: keep it from "clicking" a focused toolbar button on release.
   window.addEventListener('keyup', (e) => {
     if (e.key === ' ' && !isTyping(e) && (e.target as HTMLElement | null)?.tagName === 'BUTTON') e.preventDefault();
