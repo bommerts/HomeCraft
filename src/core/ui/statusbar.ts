@@ -10,7 +10,7 @@
 // coordinates are hidden.
 
 import type { App } from '../app';
-import { layers as layerRegistry } from '../registry';
+import { layers as layerRegistry, workspaceViews } from '../registry';
 import { layersOf } from '../edit-tools-builtin';
 import { activeViewType } from './chief-toolbars';
 import { focusedView } from './chief-commands';
@@ -188,7 +188,7 @@ export class StatusBar {
       if (app.views?.active.kind === 'walk') return 'Full Camera: W A S D or the arrow keys move, the mouse looks around, Shift runs, Esc releases the mouse.';
       return '3D view: drag to move the camera (Mouse-Orbit, Mouse-Pan, Mouse-Dolly on the 3D toolbar), wheel to zoom; click an object to select it, double-click to open it.';
     }
-    if (view === 'layout') return 'Layout: send views to the page from the plan or 3D (Send to Layout); Page Up / Page Down change pages.';
+    if (view === 'layout') return workspaceViews.get(app.views?.active.workspace ?? 'layout')?.hint?.(app) || 'Layout: send views to the page from the plan or 3D (Send to Layout); Page Up / Page Down change pages.';
     if (view === 'materials-list') return 'Materials List: edit unit costs, markup and notes in the table; Export saves it as a spreadsheet.';
     return null;
   }

@@ -269,7 +269,7 @@ describe('layout data', () => {
       },
       layoutImages: { img1: 'data:image/jpeg;base64,AA==', stale: 'data:x' },
     };
-    migrateLayout(d);
+    const legacy = migrateLayout(d);
     const l = d.layout as { sheets: Sheet[]; titleBlock: { project: string; client: string }; defaults: { paper: string } };
     expect(l.sheets[0].items).toHaveLength(2);
     const plan = l.sheets[0].items[0];
@@ -278,7 +278,33 @@ describe('layout data', () => {
     expect(l.sheets[0].number).toBe('A-1');
     expect(l.titleBlock).toMatchObject({ project: 'P', client: '' });
     expect(l.defaults.paper).toBe('arch-d');
-    expect(Object.keys(d.layoutImages as object)).toEqual(['img1']);
+    // 3D view renders leave the plan file (linked views render when shown); they are handed back for display.
+    expect(Object.keys(d.layoutImages as object)).toEqual([]);
+    const view = l.sheets[0].items[1];
+    expect(view.kind === 'view3d' && view.imageId).toBeFalsy();
+    expect(legacy.get(view.id)).toBe('data:image/jpeg;base64,AA==');
+  });
+
+  it('keeps pictures, gives legacy plan views the active layer set and numbers pages by position', () => {
+    const d: { layout?: unknown; layoutImages?: unknown; levels: { id: string }[]; activeLayerSet?: string } = {
+      levels: [{ id: 'L1' }],
+      activeLayerSet: 'electrical-plan',
+      layout: {
+        sheets: [
+          { id: 'a', number: 'A-1', name: 'One', items: [{ kind: 'plan', levelId: 'L1' }, { kind: 'image', imageId: 'logo' }] },
+          { id: 'b', number: 'A-3', name: 'Two', items: [] },
+          { id: 'c', number: 'A-2', name: 'Three', items: [] },
+          { id: 'd', number: 'E1', name: 'Typed', items: [] },
+        ],
+      },
+      layoutImages: { logo: 'data:image/jpeg;base64,AA==' },
+    };
+    migrateLayout(d);
+    const l = d.layout as { sheets: Sheet[] };
+    expect(l.sheets.map((s) => s.number)).toEqual(['A-1', 'A-2', 'A-3', 'E1']);
+    const plan = l.sheets[0].items[0];
+    expect(plan.kind === 'plan' && plan.layerSetId).toBe('electrical-plan');
+    expect(Object.keys(d.layoutImages as object)).toEqual(['logo']);
   });
 
   it('names plan views like a drawing set', () => {
