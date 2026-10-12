@@ -140,6 +140,58 @@ describe('walls joined to a moved wall', () => {
     });
     expect(shape(t)).toEqual([seg(P(0, 12), P(0, 240)), seg(P(0, 12), P(372, 12)), seg(P(0, 240), P(372, 240)), seg(P(372, 12), P(372, 240))].sort());
   });
+
+  it("leave the doors and windows of a wall held by the walls it meets where they are (the wall can't move along itself)", async () => {
+    const t = await editor();
+    run(t, BOX);
+    const top = wallBetween(t, P(0, 0), P(360, 0))!;
+    const bottom = wallBetween(t, P(0, 240), P(360, 240))!;
+    const offset = (): number => t.app.store.data.openings.find((o) => o.id === 'win')!.offset;
+    const at = (): number => {
+      const w = t.app.store.wall(top.id)!;
+      return Math.min(w.a.x, w.b.x) + (w.a.x < w.b.x ? offset() : dist(w.a, w.b) - offset());
+    };
+    t.app.store.commit((d) => d.openings.push({ id: 'win', wallId: top.id, kind: 'window', offset: 100, width: 36, height: 48, sill: 30 }));
+    const x0 = at();
+    const before = shape(t);
+    // Top and bottom walls nudged along themselves: the left and right walls hold their ends.
+    select(t, top);
+    t.click(P(180, 240), { shift: true });
+    expect(t.sel()).toEqual([`wall:${top.id}`, `wall:${bottom.id}`]);
+    const steps = t.app.store.history().undo.length;
+    for (let i = 0; i < 6; i++) t.key('ArrowLeft');
+    expect(shape(t)).toEqual(before);
+    expect(at()).toBe(x0);
+    expect(t.app.store.history().undo.length).toBe(steps);
+    // A wall moved with a library object (a mixed selection) along itself.
+    const moving = [
+      { type: 'wall', id: top.id },
+      { type: 'object', id: 'chair' },
+    ];
+    t.app.store.commit((d) => entityTypes.get('wall')!.translate!(d, top.id, P(48, 0), moving));
+    expect(shape(t)).toEqual(before);
+    expect(at()).toBe(x0);
+  });
+
+  it('carry the doors and windows of a wall with a free end along with it', async () => {
+    const t = await editor();
+    // An L: the long wall's left end is free, its right end meets the short wall.
+    run(t, [P(0, 0), P(240, 0), P(240, 120)], { open: true });
+    const long = wallBetween(t, P(0, 0), P(240, 0))!;
+    t.app.store.commit((d) => d.openings.push({ id: 'door', wallId: long.id, kind: 'door', offset: 100, width: 36, height: 80, sill: 0 }));
+    const x = (): number => {
+      const w = t.app.store.wall(long.id)!;
+      const o = t.app.store.data.openings.find((q) => q.id === 'door')!;
+      return w.a.x < w.b.x ? w.a.x + o.offset : w.a.x - o.offset;
+    };
+    const moving = [
+      { type: 'wall', id: long.id },
+      { type: 'object', id: 'chair' },
+    ];
+    t.app.store.commit((d) => entityTypes.get('wall')!.translate!(d, long.id, P(48, 0), moving));
+    expect(shape(t)).toEqual([seg(P(48, 0), P(240, 0)), seg(P(240, 0), P(240, 120))].sort());
+    expect(x()).toBe(148);
+  });
 });
 
 describe('the Move handle of a wall', () => {

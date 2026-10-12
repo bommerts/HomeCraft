@@ -205,10 +205,16 @@ export function plainMoves(d: PlanData, w: Wall, delta: Vec2, moving: Set<string
 }
 
 /**
- * Move wall ends inside a commit or preview. The doors and windows of `w`
- * move with it by `shift`; those of the other walls stay where they are.
+ * Move wall ends inside a commit or preview, for a move of `w` by `delta`.
+ * The doors and windows of `w` move with its line: across it by the part of
+ * `delta` across it, and along it only when an end of `w` moved by the whole
+ * `delta` (an end the walls it meets do not hold on their lines). A wall
+ * whose ends are both held cannot move along itself, so neither do its
+ * openings. Those of the other walls stay where they are.
  */
-export function applyEndMoves(d: PlanData, w: Wall, shift: Vec2, moves: EndMove[]): void {
+export function applyEndMoves(d: PlanData, w: Wall, delta: Vec2, moves: EndMove[]): void {
+  const free = moves.some((m) => m.id === w.id && dist(m.to, add(w[m.end], delta)) < 1e-9);
+  const shift = free ? delta : acrossWall(w, delta);
   const own = anchorOpenings(d, [w.id]);
   for (const [id, p] of own) own.set(id, add(p, shift));
   const kept = anchorOpenings(
