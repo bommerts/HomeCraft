@@ -4,7 +4,7 @@
 import type { App } from '../../core/app';
 import { catalog, registerEstimator, type EstimateLine } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import { beamLabel, beamLength, nominalFor, PLY, type Beam } from './beam-data';
+import { beamLabel, beamLength, isBuiltUp, nominalFor, type Beam } from './beam-data';
 import { fitKindOf } from './fit';
 
 /** Lumber cost per linear foot of one ply (2x6..2x12). */
@@ -19,7 +19,7 @@ export function beamLines(beams: Beam[]): EstimateLine[] {
   let wrap = 0;
   for (const b of beams) {
     const nominal = nominalFor(b.depth);
-    const builtUp = !!nominal && Math.abs(b.width - b.plies * PLY) < 0.06;
+    const builtUp = isBuiltUp(b);
     const name = beamLabel({ ...b, label: undefined }).replace(/ BEAM$/, '');
     const code = builtUp ? `beam-${b.plies}-${nominal}` : `beam-${b.width}x${b.depth}`;
     const unitCost = builtUp && nominal ? b.plies * (PLY_COST[nominal] ?? 1.75) : Math.round(((b.width * b.depth) / 12) * 0.9 * 100) / 100;

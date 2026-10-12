@@ -26,6 +26,9 @@ function normAngle(a: number): number {
   return Math.abs(r) < 1e-9 ? 0 : r;
 }
 
+/** R / Shift+R rotate while placing only with the classic hotkey preset (Chief's keymap has no R). */
+const classicKeys = (app: App): boolean => app.prefs?.get('hotkeyPreset') === 'classic';
+
 function placeTool(opts: { id: string; label: string; order: number; icon: string; ids: string[]; noun: string }): void {
   const st: PlaceState = { itemId: opts.ids[0], rotation: 0, preview: null, ok: true };
   const item = (): CatalogItem | undefined => catalog.get(st.itemId) ?? catalog.get(opts.ids[0]);
@@ -44,7 +47,7 @@ function placeTool(opts: { id: string; label: string; order: number; icon: strin
     order: opts.order,
     icon: opts.icon,
     cursor: 'copy',
-    hint: () => `Click to place a ${item()?.name ?? opts.noun}. Near a wall it backs onto the wall. R rotates 90°. Esc ends.`,
+    hint: (app) => `Click to place a ${item()?.name ?? opts.noun}. Near a wall it backs onto the wall.${classicKeys(app) ? ' R rotates 90°.' : ''} Esc ends.`,
     deactivate() {
       st.preview = null;
     },
@@ -71,7 +74,7 @@ function placeTool(opts: { id: string; label: string; order: number; icon: strin
         app.setTool('select');
         return true;
       }
-      if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey) {
+      if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey && !e.altKey && classicKeys(app)) {
         st.rotation = normAngle(st.rotation + (e.shiftKey ? -Math.PI / 2 : Math.PI / 2));
         if (st.preview) update(app, { x: st.preview.x, y: st.preview.y });
         return true;
@@ -123,7 +126,15 @@ function placeTool(opts: { id: string; label: string; order: number; icon: strin
               label: 'Height',
               value: opts.noun === 'column' ? 'Floor to ceiling' : `${formatLength(it?.height ?? 0)}, up against the ceiling`,
             },
-            { kind: 'button', label: 'Rotate 90° (R)', run: () => (st.rotation = normAngle(st.rotation + Math.PI / 2)) },
+            {
+              kind: 'button',
+              label: classicKeys(app) ? 'Rotate 90° (R)' : 'Rotate 90°',
+              run: () => {
+                st.rotation = normAngle(st.rotation + Math.PI / 2);
+                if (st.preview) update(app, { x: st.preview.x, y: st.preview.y });
+                app.editor.requestDraw();
+              },
+            },
             { kind: 'button', label: 'Done (Esc)', run: () => app.setTool('select') },
           ],
         },

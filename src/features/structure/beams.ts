@@ -3,6 +3,7 @@
 // double line with a "3-2x10 BEAM" label) and the 3D box hanging from the
 // ceiling.
 
+import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { DrawingBuilder, Stroke } from '../../core/drawing';
 import { add, dist, norm, perp, scale, sub, v, type Vec2 } from '../../core/geometry';
@@ -12,6 +13,7 @@ import {
   registerDrawer,
   registerEntityType,
   registerLayer,
+  registerMaterial,
   registerProps,
   registerSnapPoints,
   registerTool,
@@ -24,10 +26,15 @@ import {
 import { formatLength, parseLength } from '../../core/units';
 import { lengthDimension } from '../walls/index';
 import { ceilingHeightAt } from '../ceilings/resolve';
-import { BEAM_DEFAULTS, LUMBER, PLY, beamLabel, beamLength, nominalFor, type Beam, type BeamMaterial } from './beam-data';
+import { BEAM_DEFAULTS, LUMBER, PLY, beamLabel, beamLength, isBuiltUp, nominalFor, type Beam, type BeamMaterial } from './beam-data';
+import { beamGeometry } from './beam-mesh';
 
 registerLayer({ id: 'beams', name: 'Beams & Columns', group: 'Architectural', order: 33, has3d: true });
 registerToolGroup({ id: 'structure', label: 'Structure', order: 45 });
+
+/** Exposed beams are framing lumber (the Materials feature supplies the textured SPF in its init). */
+export const BEAM_WOOD = 'lumber-spf';
+registerMaterial({ id: BEAM_WOOD, name: 'Lumber (SPF)', category: 'Wood & Lumber', color: '#dcbf8f', roughness: 0.82 });
 
 const INK = '#34322d';
 const PREVIEW = '#2f7de1';
@@ -266,13 +273,15 @@ registerBuilder3D({
       const top = elev + beamTop(ctx.app, b);
       // A hair's difference keeps the undersides of crossing beams from flickering.
       const bottom = top - b.depth - (i % 4) * 0.02;
-      const mat = ctx.mat(`${b.id}:body`, b.material === 'drywall' ? 'paint-ceiling' : 'wood-pine');
-      ctx.prism(beamOutline(b), bottom, top, mat, {
-        layer: 'beams',
-        ref: { type: 'beam', id: b.id },
-        levelId: b.levelId,
-        surface: `${b.id}:body`,
-      });
+      const meta = { layer: 'beams', ref: { type: 'beam', id: b.id }, levelId: b.levelId, surface: `${b.id}:body` };
+      if (b.material === 'drywall') {
+        ctx.prism(beamOutline(b), bottom, top, ctx.mat(`${b.id}:body`, 'paint-ceiling'), meta);
+      } else {
+        // Exposed lumber: one board per ply, the grain running along the beam.
+        const builtUp = isBuiltUp(b);
+        const geo = beamGeometry({ a: b.a, b: b.b, width: b.width, plies: builtUp ? b.plies : 1 }, bottom, top);
+        ctx.add(new THREE.Mesh(geo, ctx.mat(`${b.id}:body`, BEAM_WOOD)), { ...meta, keepUVs: true });
+      }
       ctx.addBlocker({ a: b.a, b: b.b, thickness: b.width, y0: bottom, y1: top });
     });
   },

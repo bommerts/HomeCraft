@@ -2,12 +2,13 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
 import { emptyPlan, PlanStore, type PlacedObject, type PlanData } from '../../core/model';
-import { catalog, entityTypes, type ModelKit } from '../../core/registry';
+import { catalog, entityTypes, tools, type ModelKit } from '../../core/registry';
 import '../walls/index';
 import '../rooms/index';
 import '../ceilings/index';
 import './index';
-import { autoBeamLabel, beamLabel, inchText, migrateBeams, nominalFor, sanitizeBeam, type Beam } from './beam-data';
+import { autoBeamLabel, beamLabel, inchText, isBuiltUp, migrateBeams, nominalFor, sanitizeBeam, type Beam } from './beam-data';
+import { beamGeometry } from './beam-mesh';
 import { beamLines } from './estimate';
 import { beamOutline } from './beams';
 import { COLUMN_IDS, SOFFIT_IDS } from './columns';
@@ -97,6 +98,38 @@ describe('beam data', () => {
     expect(ys[3]).toBeCloseTo(2.25);
   });
 
+  it('runs the wood grain along the beam, one board per ply', () => {
+    // A beam running diagonally in plan; the grain (texture v) must follow its length on every long face.
+    const geo = beamGeometry({ a: { x: 40, y: 200 }, b: { x: 260, y: 420 }, width: 4.5, plies: 3 }, 100, 109.25);
+    const pos = geo.getAttribute('position');
+    const uv = geo.getAttribute('uv');
+    const nrm = geo.getAttribute('normal');
+    expect(pos.count % 3).toBe(0);
+    const L = Math.hypot(220, 220);
+    const dir = { x: 220 / L, z: 220 / L };
+    let longFaces = 0;
+    for (let i = 0; i < pos.count; i += 3) {
+      const n = { x: nrm.getX(i), y: nrm.getY(i), z: nrm.getZ(i) };
+      if (Math.abs(n.x * dir.x + n.z * dir.z) > 0.5) continue; // end grain
+      longFaces++;
+      // Along the triangle, dv / ds = 1 for the distance travelled along the beam axis.
+      for (const [j, k] of [
+        [i, i + 1],
+        [i + 1, i + 2],
+      ]) {
+        const ds = (pos.getX(k) - pos.getX(j)) * dir.x + (pos.getZ(k) - pos.getZ(j)) * dir.z;
+        expect(uv.getY(k) - uv.getY(j)).toBeCloseTo(ds, 4);
+      }
+    }
+    // 3 plies: top and bottom of each (6 quads) and the two outer sides.
+    expect(longFaces / 2).toBe(8);
+    geo.computeBoundingBox();
+    expect(geo.boundingBox!.min.y).toBeCloseTo(100);
+    expect(geo.boundingBox!.max.y).toBeCloseTo(109.25);
+    expect(isBuiltUp(beam())).toBe(true);
+    expect(isBuiltUp(beam({ width: 5.5, depth: 11.875 }))).toBe(false);
+  });
+
   it('estimates beams in linear feet by size', () => {
     const lines = beamLines([beam(), beam({ id: 'b2', b: { x: 100, y: 0 } }), beam({ id: 'b3', material: 'drywall', plies: 2, width: 3, depth: 11.25 })]);
     const b310 = lines.find((l) => l.code === 'beam-3-2x10')!;
@@ -168,6 +201,16 @@ describe('columns and soffits', () => {
       });
       expect(meshes).toBeGreaterThan(0);
     }
+  });
+
+  it('offers R to rotate while placing only with the classic hotkey preset', () => {
+    const appWith = (preset?: string) => ({ prefs: { get: (k: string) => (k === 'hotkeyPreset' ? preset : undefined) } }) as unknown as App;
+    const column = tools.get('column')!;
+    expect(column.hint!(appWith())).not.toMatch(/\bR rotates/);
+    expect(column.hint!(appWith('classic'))).toMatch(/R rotates 90°/);
+    const key = { key: 'r', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false } as KeyboardEvent;
+    expect(column.keyDown!(appWith(), key)).toBe(false);
+    expect(column.keyDown!(appWith('classic'), key)).toBe(true);
   });
 
   it('fits a new column floor to ceiling and a soffit up to the ceiling', () => {
