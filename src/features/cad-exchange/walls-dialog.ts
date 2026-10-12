@@ -9,7 +9,7 @@ import { formatLength } from '../../core/units';
 import { cadToWalls, DEFAULT_CAD_TO_WALLS, type WallLine } from './cad-to-walls';
 import { dataOf, findImport, importsOf } from './cad-entity';
 import { segmentsOf, type CadImport } from './cad-model';
-import { paperSafe } from './color';
+import { fillColor } from './color';
 import { el, formDialog, note, sections } from './form';
 
 /** Walls previewed on the plan while the dialog is open. */
@@ -183,7 +183,7 @@ export async function convertCadToWalls(app: App, importId?: string): Promise<vo
           }),
         );
         const sw = el('span', 'cadx-swatch');
-        sw.style.background = paperSafe(l.color);
+        sw.style.background = fillColor(l.color);
         const name = el('span', 'cadx-layer-name', l.name);
         name.title = l.name;
         row.append(cb, sw, name, el('span', 'cadx-layer-count', n.toLocaleString()));

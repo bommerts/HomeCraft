@@ -493,7 +493,7 @@ function layerList(app: App, imp: CadImport, data: CadData): (el: HTMLElement) =
       });
       const sw = document.createElement('span');
       sw.className = 'cadx-swatch';
-      sw.style.background = imp.mono ? MONO : paperSafe(l.color);
+      sw.style.background = imp.mono ? MONO : fillColor(l.color); // the layer's own colour, as in AutoCAD's layer list
       const name = document.createElement('span');
       name.className = 'cadx-layer-name';
       name.textContent = l.name;

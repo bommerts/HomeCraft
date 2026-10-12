@@ -224,9 +224,13 @@ const FORMAT_NOTES: Record<Format3D, string> = {
   usdz: 'Metres, for AR Quick Look on iPhone and iPad (open the file from Files or Messages).',
 };
 
+/** 3D DXF can be saved as DWG through the ODA File Converter (Chief: 3D DWG/DXF). */
+const dxf3dFile = { as: 'dxf' as 'dxf' | 'dwg', version: 'ACAD2018' };
+
 export async function export3DDialog(app: App): Promise<void> {
   const o = opts3d;
   app.view3d.ensureBuilt();
+  const desktopDwg = await dwgAvailable(app);
   const r = await formDialog(app, {
     title: 'Export 3D Model',
     width: '470px',
@@ -258,6 +262,29 @@ export async function export3DDialog(app: App): Promise<void> {
           options: OBJ_UNITS.map((u) => ({ value: u.id, label: u.label })),
           set: (v: string) => (o.objUnits = v as ObjUnit),
         });
+      }
+      if (o.format === 'dxf') {
+        fields.push({
+          kind: 'select' as const,
+          label: 'Save as',
+          value: dxf3dFile.as,
+          options: [
+            { value: 'dxf', label: 'DXF (ASCII)' },
+            { value: 'dwg', label: desktopDwg ? 'DWG (via ODA File Converter)' : 'DWG (needs the ODA File Converter)' },
+          ],
+          set: (v: string) => {
+            dxf3dFile.as = v as 'dxf' | 'dwg';
+            refresh();
+          },
+        });
+        if (dxf3dFile.as === 'dwg')
+          fields.push({
+            kind: 'select' as const,
+            label: 'AutoCAD version',
+            value: dxf3dFile.version,
+            options: DWG_VERSIONS.map((v) => ({ value: v.id, label: v.label })),
+            set: (v: string) => (dxf3dFile.version = v),
+          });
       }
       if (o.format === 'obj' || o.format === 'dae') {
         const model = o.format === 'obj' ? '.obj and .mtl' : '.dae';
@@ -301,6 +328,7 @@ export async function export3DDialog(app: App): Promise<void> {
         },
       ]);
       host.append(note(FORMAT_NOTES[o.format]));
+      if (o.format === 'dxf' && dxf3dFile.as === 'dwg' && !desktopDwg) host.append(note('DWG export needs the desktop app with the free ODA File Converter installed.', 'warn'));
       host.append(size ? note(`Model size: ${formatLength(size.x)} × ${formatLength(size.z)} × ${formatLength(size.y)} high.`) : note('Nothing to export with these options.', 'warn'));
     },
     buttons: [
@@ -309,9 +337,19 @@ export async function export3DDialog(app: App): Promise<void> {
     ],
   });
   if (r !== 'export') return;
+  const toDwg = o.format === 'dxf' && dxf3dFile.as === 'dwg';
+  if (toDwg && !desktopDwg) {
+    await showDwgHelp(app, 'export');
+    return;
+  }
   const base = planBaseName(app);
   try {
     const result = await busy(app, 'Preparing the 3D model…', () => export3D(app, { ...o }, base));
+    if (toDwg) {
+      const dxf = result.files[0];
+      const bytes = await busy(app, 'Converting to DWG with the ODA File Converter…', () => dxfToDwg(app, String(dxf.data), dxf3dFile.version));
+      result.files = [{ ext: 'dwg', data: bytes, filter: { name: 'AutoCAD drawing', extensions: ['dwg'] } }];
+    }
     let saved = 0;
     for (const f of result.files) {
       const data = f.data instanceof Uint8Array ? (f.data.buffer.slice(f.data.byteOffset, f.data.byteOffset + f.data.byteLength) as ArrayBuffer) : f.data;

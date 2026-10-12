@@ -13,7 +13,7 @@ import { formatLength } from '../../core/units';
 import { newTerrain, siteLevelId } from '../site/model';
 import { includedShapes, shapeExtents, toCadData, type CadData, type CadImport } from './cad-model';
 import { convertTerrain, extentsPerimeter, type ConvertTo, type TerrainImport } from './cad-terrain';
-import { paperSafe } from './color';
+import { fillColor } from './color';
 import { decodeDxf, DxfError, parseDxf, type DxfDocument, type DxfShape } from './dxf-parser';
 import { dwgAvailable, dwgToDxf, showDwgHelp } from './dwg';
 import { busy, el, formDialog, note, sections } from './form';
@@ -249,7 +249,7 @@ export async function importDialog(app: App, doc: DxfDocument, fileName: string)
           refresh();
         });
         const sw = el('span', 'cadx-swatch');
-        sw.style.background = paperSafe(l.color);
+        sw.style.background = fillColor(l.color); // the layer's own colour, as in AutoCAD's layer list
         const name = el('label', 'cadx-layer-name', l.name);
         name.title = l.name;
         name.addEventListener('click', () => cb.click());

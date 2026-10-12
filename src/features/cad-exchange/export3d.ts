@@ -30,7 +30,7 @@ export const FORMATS_3D: { id: Format3D; label: string; ext: string; filter: str
   { id: 'dae', label: 'COLLADA (SketchUp) (.dae)', ext: 'dae', filter: 'COLLADA' },
   { id: 'obj', label: 'Wavefront OBJ + MTL', ext: 'obj', filter: 'Wavefront OBJ' },
   { id: '3ds', label: '3D Studio (.3ds)', ext: '3ds', filter: '3D Studio' },
-  { id: 'dxf', label: 'AutoCAD 3D DXF (.dxf)', ext: 'dxf', filter: 'AutoCAD DXF' },
+  { id: 'dxf', label: 'AutoCAD 3D DWG/DXF', ext: 'dxf', filter: 'AutoCAD DXF' },
   { id: 'stl', label: 'STL for 3D printing (.stl)', ext: 'stl', filter: 'STL' },
   { id: 'usdz', label: 'USDZ for AR Quick Look (.usdz)', ext: 'usdz', filter: 'USDZ' },
 ];

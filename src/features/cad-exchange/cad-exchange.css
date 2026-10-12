@@ -99,7 +99,8 @@
   width: 12px;
   height: 12px;
   border-radius: 2px;
-  border: 1px solid var(--chrome-border, rgba(0, 0, 0, 0.25));
+  /* Visible on light and dark lists, also for black (ACI 7) and white layers. */
+  border: 1px solid var(--muted);
 }
 
 .cadx-layer-name {
