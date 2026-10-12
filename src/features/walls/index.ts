@@ -511,6 +511,8 @@ registerBuilder3D({
 // ---------------------------------------------------------------------------
 // Tools: Straight Exterior Wall, Straight Interior Wall, Room Divider, Rectangular Room
 
+import { toolWallType } from './common';
+
 registerTool(
   chainTool({
     id: 'wall',
@@ -628,8 +630,10 @@ function createRoom(app: App, a: Vec2, b: Vec2): void {
   const kind = exteriorSettings.kind;
   const t = wallThickness(app, kind, exteriorSettings);
   const h = wallHeight(app, kind, exteriorSettings);
+  // The Straight Exterior Wall tool's walls, with its Wall Type.
+  const extra = { ...(kind === 'wall' ? {} : { kind }), ...toolWallType(exteriorSettings, kind) };
   app.store.commit((d) => {
-    for (let i = 0; i < 4; i++) addWallPieces(d, app.levelId, pts[i], pts[(i + 1) % 4], t, h, kind === 'wall' ? {} : { kind });
+    for (let i = 0; i < 4; i++) addWallPieces(d, app.levelId, pts[i], pts[(i + 1) % 4], t, h, extra);
   });
 }
 

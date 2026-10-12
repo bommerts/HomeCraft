@@ -14,6 +14,7 @@ vi.mock('../../core/ui/spec-dialog', async (importOriginal) => ({
 import type { App } from '../../core/app';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { closestOnSegment, lerp, type Vec2 } from '../../core/geometry';
+import type { Wall } from '../../core/model';
 import { tools, type EntityRef, type SnapOptions, type Tool, type ToolPointer } from '../../core/registry';
 import { openSpecDialog } from '../../core/ui/spec-dialog';
 import { formatLength } from '../../core/units';
@@ -417,6 +418,37 @@ describe('the Wall Type of the Exterior and Interior Wall tools (Chief: Exterior
     t.drag(P(0, 120), P(120, 120));
     const inner = d.walls.find((w) => w.a.y === 120 && w.b.y === 120)!;
     expect(inner.typeId).toBe(defaultType(d, 'interior')!.id);
+  });
+
+  it('applies to the Rectangular Room, Curved and Pony Wall tools too', async () => {
+    const t = await wallEditor();
+    const walls = (): Wall[] => t.app.store.wallsOn(t.app.levelId);
+    t.setTool('room-rect');
+    t.drag(P(0, 0), P(240, 240));
+    expect(walls().map((w) => w.typeAuto)).toEqual(['exterior', 'exterior', 'exterior', 'exterior']);
+    t.setTool('curved-interior-wall');
+    t.drag(P(360, 0), P(360, 240));
+    t.click(P(420, 120));
+    const facets = walls().filter((w) => w.curve);
+    expect(facets.length).toBeGreaterThan(1);
+    expect(new Set(facets.map((w) => w.typeAuto))).toEqual(new Set(['interior']));
+    t.setTool('pony-wall');
+    t.drag(P(0, 400), P(240, 400));
+    expect(walls().find((w) => w.pony)?.typeAuto).toBe('exterior');
+  });
+
+  it('gives a wall drawn at a thickness typed for the tool a type of its own, at that thickness', async () => {
+    const t = await wallEditor();
+    const { exteriorSettings } = await import('./common');
+    exteriorSettings.thickness = 10;
+    try {
+      t.drag(P(0, 0), P(240, 0));
+    } finally {
+      exteriorSettings.thickness = null;
+    }
+    const [w] = t.app.store.wallsOn(t.app.levelId);
+    expect(w.thickness).toBe(10);
+    expect(w.typeAuto).toBeUndefined();
   });
 });
 

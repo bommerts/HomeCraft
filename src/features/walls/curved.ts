@@ -18,7 +18,7 @@ import { addWallPieces, clone, newId, type PlanData, type Wall } from '../../cor
 import { registerFeature, registerMigration, registerNormalizer, type Tool, type ToolPointer } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { newWallFields, toolSizes } from './chain';
-import { drawSnap, lengthDimension, minWallLength, PREVIEW, type NewWallSettings } from './common';
+import { drawSnap, lengthDimension, minWallLength, PREVIEW, toolWallType, type NewWallSettings } from './common';
 import type { WallCurve } from './data';
 
 /** Chief's Automatic Facet Angle. */
@@ -340,7 +340,7 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
     const kind = kindOf();
     const { thickness: t, height: h } = sizes(app);
     if (dist(a, b) < minWallLength(app, t)) return;
-    const base: Partial<Wall> = { ...(kind === 'wall' ? {} : { kind }), ...(opts.extra?.(app) ?? {}) };
+    const base: Partial<Wall> = { ...(kind === 'wall' ? {} : { kind }), ...toolWallType(opts.settings, kind), ...(opts.extra?.(app) ?? {}) };
     app.store.commit((d) => {
       if (!arc) {
         // Not bent: a straight wall.
