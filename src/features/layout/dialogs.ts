@@ -8,6 +8,7 @@
 import type { App } from '../../core/app';
 import { schedules, type Field, type PropSection } from '../../core/registry';
 import { isMetric, parseLength } from '../../core/units';
+import { planBaseName } from '../cad-exchange/form';
 import * as A from './actions';
 import { currentPose, renderPose, renderSize, toJpegDataUrl } from './capture';
 import { inchText, sheetElements, sheetFrame, type ColorMode } from './compose';
@@ -824,7 +825,8 @@ export async function layoutOutputDialog(app: App, mode: 'pdf' | 'print'): Promi
     return;
   }
   const out = list.map((i) => sheets[i]);
-  const name = out.length === 1 ? `${out[0].number} ${out[0].name}` : getLayout(app).titleBlock.project || 'Plans';
+  // Named after the plan like the other exports (a second plan's PDF doesn't overwrite this one's).
+  const name = out.length === 1 ? `${planBaseName(app)} - ${out[0].number} ${out[0].name}` : getLayout(app).titleBlock.project.trim() || planBaseName(app);
   if (mode === 'pdf') await A.exportPdf(app, out, name, prefs);
   else await A.printSheets(app, out, name, prefs);
 }
@@ -1058,7 +1060,7 @@ export async function quickPlanDialog(app: App, mode: 'pdf' | 'print'): Promise<
   outputPrefs = prefs;
   const levelIds = levelId === '*' ? A.drawingLevels(app) : [levelId];
   const { sheets, defaults } = quickSheets(app, levelIds, setup, scale, layerSet);
-  const name = getLayout(app).titleBlock.project || (levelIds.length === 1 ? sheets[0].name : 'Floor Plans');
+  const name = getLayout(app).titleBlock.project.trim() || `${planBaseName(app)} - ${levelIds.length === 1 ? sheets[0].name : 'Floor Plans'}`;
   const opts = { ...prefs, defaults };
   if (mode === 'pdf') await A.exportPdf(app, sheets, name, opts);
   else await A.printSheets(app, sheets, name, opts);
