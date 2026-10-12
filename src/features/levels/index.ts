@@ -255,7 +255,7 @@ registerCommand({
     const n = floors.length + 1;
     const method = await newFloorDialog(
       app,
-      'New Floor',
+      'Build New Floor',
       `Derive new Floor ${n} plan from the ${top.name} plan`,
       `Make new (blank) plan for Floor ${n}`,
       `Deriving copies ${top.name}’s exterior walls, with their wall types and roof settings; interior walls are not copied.`,
