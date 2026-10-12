@@ -628,6 +628,22 @@ export function stairSections(app: App, s: Stair): PropSection[] {
     }
   }
 
+  if (s.type !== 'landing') {
+    sections.push({
+      title: 'Options',
+      order: 14,
+      panel: 'Style',
+      fields: [
+        {
+          kind: 'checkbox',
+          label: 'Automatic Railing Openings',
+          value: s.railOpenings !== false,
+          set: (on) => commit((x) => (on ? delete x.railOpenings : (x.railOpenings = false))),
+        },
+      ],
+    });
+  }
+
   // ----- Stringers
   if (hasTreads(s) && s.type !== 'spiral') {
     const style = s.stringers ?? 'closed';

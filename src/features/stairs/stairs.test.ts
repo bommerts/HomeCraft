@@ -6,7 +6,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
-import { dist, pointInPolygon, polygonArea, type Vec2 } from '../../core/geometry';
+import { dist, pointInPolygon, polygonArea, type Vec2, type WallOutline } from '../../core/geometry';
 import { PlanStore, addLevel, addWall, emptyPlan, nonExteriorWallKinds, nonRoomWallKinds, type PlanData } from '../../core/model';
 import { wallKinds, type Blocker, type Build3DContext, type WalkSurface } from '../../core/registry';
 import '../walls/index';
@@ -17,6 +17,7 @@ import { buildStair } from './build3d';
 import { fitRun, resolveHeights, stairInfo } from './heights';
 import { layoutStair, toLocal, toPlan, walkHeightAt } from './layout';
 import { bestFitRisers, makeStair, riserCount, sanitizeStair, stairDefaults, type Stair, type StairType } from './model';
+import { railingGaps, stairDoors } from './railgaps';
 import { stairRails, wallCover } from './railsides';
 import { bestFit, reachComment, sectionRows, setFlightLength, setFlightTreads, stairWarnings } from './spec';
 import { openParts, stairwellFor, unionRects } from './stairwell';
@@ -446,6 +447,32 @@ describe('stairwell openings', () => {
     expect(plain.guards.every((g) => !g.follow && g.postA && g.postB)).toBe(true);
   });
 
+  it('stands guards only on floor (none over Open Below)', () => {
+    const d = twoStorey();
+    withStair(d, stair(d, 'straight', 0, 0, 0));
+    // Floor only beside the upper part of the opening (y < -100), on both sides of it.
+    const strip = (x0: number, x1: number): Vec2[] => [
+      { x: x0, y: -240 },
+      { x: x1, y: -240 },
+      { x: x1, y: -100 },
+      { x: x0, y: -100 },
+    ];
+    const well = stairwellFor(d, d.levels[1], [strip(-120, -18), strip(18, 120)]);
+    expect(well.guards).toHaveLength(2);
+    for (const g of well.guards) {
+      expect(Math.abs(g.a.x)).toBeCloseTo(18, 6);
+      expect(Math.min(g.a.y, g.b.y)).toBeCloseTo(-157.5, 6);
+      expect(Math.max(g.a.y, g.b.y)).toBeGreaterThan(-104);
+      expect(Math.max(g.a.y, g.b.y)).toBeLessThan(-98);
+      // A newel where the guard stops at the edge of the floor.
+      expect(g.a.y > g.b.y ? g.postA : g.postB).toBe(true);
+    }
+    // All open below: no guards, but the floor is still opened.
+    const open = stairwellFor(d, d.levels[1], []);
+    expect(open.guards).toHaveLength(0);
+    expect(open.holes).toHaveLength(1);
+  });
+
   it('gives each stair its own opening\'s guards', () => {
     const d = twoStorey();
     const a = stair(d, 'straight', 0, 0, 0, 'a');
@@ -594,6 +621,59 @@ describe('railing walls', () => {
     expect(nonRoomWallKinds.has('railing')).toBe(false);
     expect(nonExteriorWallKinds.has('railing')).toBe(true);
     expect(k?.hostsOpenings).toBe(false);
+  });
+
+  // A straight stair at the origin climbs toward -y: 36" wide, its top edge at y = -157.5.
+  const rail = (d: PlanData, levelId: string, a: Vec2, b: Vec2) => addWall(d, levelId, a, b, 3.5, 36, { kind: 'railing' });
+
+  it('opens a railing where a stair arrives at it or starts at it (Automatic Railing Openings)', () => {
+    const d = twoStorey();
+    const [f1, f2] = [d.levels[0].id, d.levels[1].id];
+    withStair(d, stair(d, 'straight'));
+    const top = rail(d, f2, { x: -60, y: -159.25 }, { x: 60, y: -159.25 });
+    const start = rail(d, f1, { x: -60, y: 1.75 }, { x: 60, y: 1.75 });
+    const side = rail(d, f2, { x: 19.75, y: -157.5 }, { x: 19.75, y: -60 });
+    const below = rail(d, f1, { x: -60, y: -159.25 }, { x: 60, y: -159.25 });
+    const doors = stairDoors(d);
+    const gaps = (w: { id: string }) => railingGaps(d, d.walls.find((x) => x.id === w.id)!, doors);
+    expect(gaps(top)).toEqual([[42, 78]].map(([a, b]) => [expect.closeTo(a, 6), expect.closeTo(b, 6)]));
+    expect(gaps(start)).toEqual([[42, 78]].map(([a, b]) => [expect.closeTo(a, 6), expect.closeTo(b, 6)]));
+    // Along the stair's side, or at the right place but the wrong height: no opening.
+    expect(gaps(side)).toEqual([]);
+    expect(gaps(below)).toEqual([]);
+    // Turned off in the Style panel.
+    d.stairs![0].railOpenings = false;
+    expect(railingGaps(d, d.walls.find((x) => x.id === top.id)!, stairDoors(d))).toEqual([]);
+  });
+
+  it('opens a loft railing at the top of stairs drawn down from it', () => {
+    const d = twoStorey();
+    const f2 = d.levels[1].id;
+    const s = makeStair(d, 'straight', 'dn', f2, 0, 0, Math.PI);
+    s.down = true;
+    withStair(d, s);
+    const info = stairInfo(d, s);
+    const [a, b] = info.L.top.map((p) => toPlan(info.f, p));
+    expect(a.y).toBeCloseTo(b.y, 6);
+    const w = rail(d, f2, { x: -60, y: a.y - 1.75 }, { x: 60, y: a.y - 1.75 });
+    expect(railingGaps(d, d.walls.find((x) => x.id === w.id)!, stairDoors(d))).toHaveLength(1);
+  });
+
+  it('builds the railing in pieces with newels beside the opening and lets people walk through', () => {
+    const d = twoStorey();
+    const f2 = d.levels[1].id;
+    withStair(d, stair(d, 'straight'));
+    const w = rail(d, f2, { x: -60, y: -159.25 }, { x: 60, y: -159.25 });
+    const store = new PlanStore();
+    store.load(d);
+    const { ctx, blockers, meshes } = headless(store.data);
+    Object.assign(ctx, { store, elevation: (id: string) => store.data.levels.find((l) => l.id === id)!.elevation });
+    wallKinds.get('railing')!.build3d!(ctx, store.data.walls.find((x) => x.id === w.id)!, {} as WallOutline);
+    expect(meshes()).toBeGreaterThan(0);
+    expect(blockers).toHaveLength(2);
+    const spans = blockers.map((bl) => [Math.min(bl.a.x, bl.b.x), Math.max(bl.a.x, bl.b.x)]).sort((p, q) => p[0] - q[0]);
+    expect(spans[0][1]).toBeCloseTo(-18, 6);
+    expect(spans[1][0]).toBeCloseTo(18, 6);
   });
 });
 

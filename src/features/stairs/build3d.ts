@@ -9,7 +9,7 @@ import { prismSides } from '../../core/build3d';
 import { add, dist, dot, norm, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
 import type { Level, PlanData } from '../../core/model';
 import type { App } from '../../core/app';
-import type { Build3DContext, MeshMeta } from '../../core/registry';
+import { roomKind, type Build3DContext, type MeshMeta } from '../../core/registry';
 import { dirToPlan, footprint, surfaceUnder, toLocal, toPlan, type FlightPiece, type SidePath, type SideSeg } from './layout';
 import { stairInfo, stairsOf, stairsOn, type StairInfo } from './heights';
 import { MeshAcc } from './mesh';
@@ -33,7 +33,8 @@ export function stairwellOf(app: App, level: Level): Stairwell {
   if (wellCache.rev !== rev || wellCache.data !== app.store.data) wellCache = { rev, data: app.store.data, map: new Map() };
   let w = wellCache.map.get(level.id);
   if (!w) {
-    const rooms = app.store.rooms(level.id).map((r) => r.center);
+    // Guards stand on floor: Open Below rooms have none.
+    const rooms = app.store.rooms(level.id).filter((r) => roomKind(r) !== 'open-below').map((r) => r.center);
     w = stairwellFor(app.store.data, level, rooms);
     wellCache.map.set(level.id, w);
   }

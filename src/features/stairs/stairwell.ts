@@ -488,8 +488,11 @@ export function stairwellFor(d: PlanData, upper: Level, rooms?: Vec2[][]): Stair
         }
       }
     }
-    joinGuardCorners(runs, GUARD_INSET);
-    guards.push(...runs);
+    // A guard stands on floor: none where the opening runs into a room
+    // without one (Open Below) or out of the house.
+    const floored = rooms ? runs.flatMap((r) => onFloor(r, rooms)) : runs;
+    joinGuardCorners(floored, GUARD_INSET);
+    guards.push(...floored);
   }
   return {
     holes: outlines.map((o) => offsetPolygon(polygonArea(o.poly) > 0 ? o.poly : [...o.poly].reverse(), -0.25)),
@@ -522,6 +525,32 @@ export function joinGuardCorners(runs: GuardRun[], inset: number): void {
       q.ra = p;
     }
   }
+}
+
+/** The parts of a guard run with floor (a room) just outside them. */
+function onFloor(r: GuardRun, rooms: Vec2[][]): GuardRun[] {
+  const len = dist(r.a, r.b);
+  const steps = Math.max(1, Math.ceil(len / 2));
+  const at = (t: number): Vec2 => add(r.a, scale(sub(r.b, r.a), t));
+  const floor = (t: number): boolean => rooms.some((room) => pointInPolygon(add(at(t), scale(r.out, 4)), room));
+  // Sample the middles of short steps; runs of floored steps become guards.
+  const spans: [number, number][] = [];
+  for (let k = 0; k < steps; k++) {
+    if (!floor((k + 0.5) / steps)) continue;
+    const last = spans[spans.length - 1];
+    if (last && Math.abs(last[1] - k / steps) < 1e-9) last[1] = (k + 1) / steps;
+    else spans.push([k / steps, (k + 1) / steps]);
+  }
+  if (spans.length === 1 && spans[0][0] === 0 && spans[0][1] === 1) return [r];
+  return spans
+    .filter(([t0, t1]) => (t1 - t0) * len >= 2)
+    .map(([t0, t1]): GuardRun => {
+      const a = at(t0);
+      const b = at(t1);
+      const out: GuardRun = { ...r, a, b, ra: a, rb: b, postA: t0 > 0 || r.postA, postB: t1 < 1 || r.postB };
+      if (r.follow) out.follow = { ya: r.follow.ya + (r.follow.yb - r.follow.ya) * t0, yb: r.follow.ya + (r.follow.yb - r.follow.ya) * t1 };
+      return out;
+    });
 }
 
 /** A point inside a polygon (centroid of a triangle at a convex vertex, falling back to the vertex average). */

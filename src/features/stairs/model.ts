@@ -109,6 +109,8 @@ export interface Stair {
   stringerBelow?: number;
   /** U stairs (New Shaped Staircase): two landings, the second one riser higher. */
   splitLanding?: boolean;
+  /** Automatic Railing Openings: an opening in a railing the stair starts or arrives at. Default true. */
+  railOpenings?: boolean;
 }
 
 /** Plan-wide defaults for new stairs (Default Settings > Stairs and Ramps). */
