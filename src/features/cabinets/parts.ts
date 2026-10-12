@@ -110,6 +110,26 @@ export class Parts {
     this.quad(slot, V(ax1, ay0, za), V(ax1, ay1, za), V(bx1, by1, zb), V(bx1, by0, zb), V(1, 0, out * 0.3));
   }
 
+  /**
+   * The four sloped faces of a recess: from the rectangle `r` in the plane
+   * z = zTop inward by `inset` down to z = zBottom (a bevelled inner edge of a
+   * door frame), each facing into the recess and out of the face.
+   */
+  recess(slot: string, r: [number, number, number, number], zTop: number, inset: number, zBottom: number): void {
+    const [x0, x1, y0, y1] = r;
+    if (x1 - x0 <= 2 * inset || y1 - y0 <= 2 * inset) return;
+    const V = (x: number, y: number, z: number): THREE.Vector3 => new THREE.Vector3(x, y, z);
+    const a0 = x0 + inset;
+    const a1 = x1 - inset;
+    const b0 = y0 + inset;
+    const b1 = y1 - inset;
+    // Top edge faces down and out, bottom edge up and out, sides inward and out.
+    this.quad(slot, V(x0, y1, zTop), V(x1, y1, zTop), V(a1, b1, zBottom), V(a0, b1, zBottom), V(0, -1, 1));
+    this.quad(slot, V(x0, y0, zTop), V(a0, b0, zBottom), V(a1, b0, zBottom), V(x1, y0, zTop), V(0, 1, 1));
+    this.quad(slot, V(x0, y0, zTop), V(x0, y1, zTop), V(a0, b1, zBottom), V(a0, b0, zBottom), V(1, 0, 1));
+    this.quad(slot, V(x1, y0, zTop), V(a1, b0, zBottom), V(a1, b1, zBottom), V(x1, y1, zTop), V(-1, 0, 1));
+  }
+
   /** Add a three.js geometry (any kind) in the current frame. */
   geometry(slot: string, geo: THREE.BufferGeometry): void {
     const g = geo.index ? geo.toNonIndexed() : geo;

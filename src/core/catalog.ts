@@ -385,6 +385,13 @@ export function startPlacing(app: App, itemId: string): void {
   else app.setTool('place-object');
 }
 
+/**
+ * Features adjust where a library object goes while it is placed (preview
+ * and click), after the wall snapping below: e.g. cabinets and appliances
+ * bump against neighbouring cabinets (features/cabinets).
+ */
+export const placementHooks: ((app: App, item: CatalogItem, o: PlacedObject) => void)[] = [];
+
 /** Where an item would go with the cursor at p (wall-snapping, mounting). */
 export function placement(app: App, item: CatalogItem, p: Vec2, rotation: number): { o: PlacedObject; ok: boolean } {
   const level = app.level();
@@ -424,6 +431,13 @@ export function placement(app: App, item: CatalogItem, p: Vec2, rotation: number
       o.y = Math.round(best.center.y * 100) / 100;
       o.rotation = normAngle(best.rot);
     } else if (mount === 'wall') ok = false;
+  }
+  for (const hook of placementHooks) {
+    try {
+      hook(app, item, o);
+    } catch (err) {
+      console.error('Placement hook failed', err);
+    }
   }
   return { o, ok };
 }

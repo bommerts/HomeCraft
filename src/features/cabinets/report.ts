@@ -35,19 +35,21 @@ export function scheduleRows(
   plan: PlanLike & { objects: PlacedObject[] },
   fmt: (inches: number) => string,
   materialName: (id: string) => string,
+  labelOf: (o: PlacedObject) => string = (o) => displayLabel(o, plan),
 ): ScheduleRow[] {
   const rows = new Map<string, ScheduleRow>();
   for (const o of plan.objects) {
     const k = kindOf(o);
     if (!k) continue;
-    const label = displayLabel(o);
+    const label = labelOf(o);
     const style = doorStyleOf(plan, o);
+    const plain = k.type === 'filler' || k.family === 'shelf' || k.family === 'partition';
     const row: ScheduleRow = {
       label,
       type: k.typeLabel,
       size: `${fmt(o.width)} × ${fmt(o.depth)} × ${fmt(o.height)}`,
-      door: k.type === 'fridge' ? 'Panels' : labelOfOption(DOOR_STYLES, style).replace(/ \(.*\)$/, ''),
-      finish: materialName(materialOf(plan, o, 'door')),
+      door: k.type === 'fridge' ? 'Panels' : plain ? '—' : labelOfOption(DOOR_STYLES, style).replace(/ \(.*\)$/, ''),
+      finish: materialName(materialOf(plan, o, plain && k.type !== 'filler' ? 'box' : 'door')),
       qty: 1,
     };
     const key = [row.label, row.type, row.size, row.door, row.finish].join('|');
@@ -64,6 +66,12 @@ export function cabinetUnitCost(o: PlacedObject): number {
   if (!k) return 0;
   const w = o.width;
   switch (k.type) {
+    case 'filler':
+      return Math.round(25 + 4 * w + (k.family === 'tall' ? 30 : 0));
+    case 'shelf':
+      return Math.round(20 + 1.5 * w);
+    case 'partition':
+      return Math.round(40 + 2 * o.depth);
     case 'corner':
       return 520;
     case 'oven':
@@ -122,6 +130,7 @@ export function estimateLines(
   plan: PlanLike & { objects: PlacedObject[] },
   runs: CounterRun[],
   materialName: (id: string) => string,
+  labelOf: (o: PlacedObject) => string = (o) => displayLabel(o, plan),
 ): EstimateLine[] {
   const out: EstimateLine[] = [];
   const add = (map: Map<string, EstimateLine>, key: string, make: () => EstimateLine, qty: number): void => {
@@ -135,7 +144,7 @@ export function estimateLines(
   for (const o of plan.objects) {
     const k = kindOf(o);
     if (!k) continue;
-    const label = displayLabel(o);
+    const label = labelOf(o);
     add(
       cabinets,
       `${label}|${k.typeLabel}`,

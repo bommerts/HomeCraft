@@ -54,6 +54,13 @@ const vanity = (): string => cabinet(2.5, 9, 15, 9, false) + p('M6 7.5h8l-1 1.6H
 const soffit = (): string => p('M1.5 2.5h17', 'none', C.line, 1.2) + r(3, 2.5, 14, 6, C.paper, C.line, 1) + l(3, 12, 17, 12, C.grey, 1, '1.5 1') + p('M3 14h14v4H3z', C.greyL, C.soft, 0.6).replace('/>', ' stroke-dasharray="1.4 1"/>');
 const filler = (): string => cabinet(1.5, 7, 8, 11, false) + r(9.5, 7, 3, 11, C.woodD, C.line, 0.9) + cabinet(12.5, 7, 6, 11, false);
 const shelf = (): string => p('M2 5h16M2 10h16M2 15h16', 'none', C.wood, 2) + p('M2 5v12M18 5v12', 'none', C.woodD, 1);
+const wallFiller = (): string => r(1.5, 3, 7, 8, C.wood, C.line, 0.9) + r(8.5, 3, 3, 8, C.woodD, C.line, 0.9) + r(11.5, 3, 7, 8, C.wood, C.line, 0.9) + p('M1 2h18', 'none', C.soft, 1) + l(2, 17, 18, 17, C.grey, 1, '1.5 1');
+const tallFiller = (): string => r(2, 1.5, 6.5, 17, C.wood, C.line, 0.9) + r(8.5, 1.5, 3, 17, C.woodD, C.line, 0.9) + r(11.5, 1.5, 6.5, 17, C.wood, C.line, 0.9);
+const partition = (): string => cabinet(1.5, 9, 7, 9, false) + r(8.5, 3, 2.5, 15, C.woodD, C.line, 1) + l(12, 18, 19, 18, C.grey, 1);
+const customCounter = (): string => p('M1.5 8.5L6 5h12.5L14 8.5z', C.concrete, C.line, 0.9) + p('M1.5 8.5v2H14v-2', C.grey, C.line, 0.9) + p('M14 10.5V18l4.5-3.5V5', C.concrete, C.line, 0.9);
+const counterHole = (): string => p('M1.5 6h17v8h-17z', C.concrete, C.line, 0.9) + r(6, 8, 8, 4, C.paper, C.line, 0.8, 1.2) + c(10, 10, 0.6, C.grey, C.line, 0.5);
+const customSplash = (): string =>
+  r(2, 2.5, 16, 10, C.paper, C.line, 0.9) + p('M2 5.8h16M2 9.2h16M6 2.5v3.3M10 5.8v3.4M14 2.5v3.3M6 9.2v3.3M14 9.2v3.3', 'none', C.soft, 0.6) + r(1, 12.5, 18, 2.2, C.concrete, C.line, 0.8) + r(2, 14.7, 16, 3.5, C.wood, C.line, 0.8);
 
 // ---- doors
 
@@ -264,6 +271,14 @@ export const BUILD_ICONS: Record<string, string> = {
   'cabinet.filler': filler(),
   soffit: soffit(),
   'cabinet.shelf': shelf(),
+  'cabinet-filler': filler(),
+  'wall-filler': wallFiller(),
+  'tall-filler': tallFiller(),
+  shelf: shelf(),
+  partition: partition(),
+  'custom-countertop': customCounter(),
+  'counter-hole': counterHole(),
+  'custom-backsplash': customSplash(),
   'cabinets.defaults': baseCab() + gear(16, 4.5, 0.75),
   'cabinets.schedule': r(2, 3, 16, 14, C.paper, C.line, 1) + l(2, 6.5, 18, 6.5, C.line, 0.9) + l(2, 10, 18, 10, C.soft, 0.6) + l(2, 13.5, 18, 13.5, C.soft, 0.6) + r(12, 9.5, 5, 6, C.wood, C.line, 0.7),
   'cabinets.library': baseCab() + plus(16, 4.5, C.blue),

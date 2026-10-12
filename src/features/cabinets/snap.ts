@@ -135,6 +135,61 @@ export function snapCabinet(o: PlacedObject, env: SnapEnv, opts: SnapOptions): V
   return { x: round(c.x), y: round(c.y) };
 }
 
+/** Does the cabinet overlap a neighbour or wall (at its height)? */
+export function overlapsAnything(o: PlacedObject, env: SnapEnv): boolean {
+  const s = freeSpan(o, env, null);
+  return s === null;
+}
+
+/**
+ * The free stretch along a cabinet's width axis (in plan projections on its
+ * own x axis) around `at` — the projection of the clicked point — between the
+ * neighbours and walls in its band and height. With `at` null: the span the
+ * cabinet itself sits in, or null when it overlaps something.
+ */
+export function freeSpan(o: PlacedObject, env: SnapEnv, at: number | null): [number, number] | null {
+  const ux = { x: Math.cos(o.rotation), y: Math.sin(o.rotation) };
+  const uy = { x: -Math.sin(o.rotation), y: Math.cos(o.rotation) };
+  const range = (pts: Vec2[], u: Vec2): [number, number] => {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const p of pts) {
+      const t = dot(p, u);
+      lo = Math.min(lo, t);
+      hi = Math.max(hi, t);
+    }
+    return [lo, hi];
+  };
+  const mine = footprintOf(o);
+  const [x0, x1] = range(mine, ux);
+  const [y0, y1] = range(mine, uy);
+  const [z0, z1] = verticalRange(o, env.settings);
+  const blocks: [number, number][] = [];
+  const consider = (pts: Vec2[]): void => {
+    const [a0, a1] = range(pts, ux);
+    const [b0, b1] = range(pts, uy);
+    if (Math.min(y1, b1) - Math.max(y0, b0) <= 1) return;
+    blocks.push([a0, a1]);
+  };
+  for (const n of env.objects) {
+    if (n.id === o.id || n.levelId !== o.levelId || env.ignore?.has(n.id)) continue;
+    const [lo, hi] = verticalRange(n, env.settings);
+    if (Math.min(hi, z1) - Math.max(lo, z0) <= 1) continue;
+    consider(footprintOf(n));
+  }
+  for (const w of env.walls) consider(w);
+  const c = at ?? (x0 + x1) / 2;
+  let lo = -Infinity;
+  let hi = Infinity;
+  for (const [a0, a1] of blocks) {
+    if (a1 <= c + 1e-6 && a1 > lo) lo = Math.max(lo, a1);
+    else if (a0 >= c - 1e-6 && a0 < hi) hi = Math.min(hi, a0);
+    else if (a0 < c && a1 > c) return null;
+  }
+  if (at === null && (x0 < lo - 0.25 || x1 > hi + 0.25)) return null;
+  return [lo, hi];
+}
+
 export type Contact = 'wall' | 'object' | null;
 
 /**

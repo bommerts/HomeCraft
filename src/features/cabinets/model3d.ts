@@ -1,34 +1,45 @@
 // 3D cabinet models, built in the object's local inches (origin at the
 // bottom centre, X across the width, Y up, front facing +Z — plan local y is
-// 3D z). Boxes are hollow shells (so glass doors and open shelves show an
-// interior); doors and drawers follow the door style; hardware, sinks,
-// faucets, ovens, microwaves, cooktops, crown and light rail are added per
-// cabinet. Countertops and backsplashes are built per run by the
-// 'countertops' builder, not here.
+// 3D z). Boxes are hollow shells (so glass doors, openings and open doors
+// show an interior); framed cabinets get a face frame; doors and drawers
+// follow the door and drawer styles and the overlay (full, traditional,
+// inset), and can be shown open; hardware, sinks, faucets, ovens,
+// microwaves, cooktops, crown and light rail are added per cabinet.
+// Countertops and backsplashes are built per run by the 'countertops'
+// builder, not here.
 
 import * as THREE from 'three';
 import type { Vec2 } from '../../core/geometry';
 import type { PlacedObject } from '../../core/model';
-import { cabinetFaces, fridgeBridge, fridgePanel, islandBoxDepth, ovenSlots, toeOf, type Face, type FrontItem } from './fronts';
+import { cabinetFaces, fridgeBridge, fridgePanel, islandBoxDepth, ovenSlots, sideTypeOf, toeOf, type Face, type FrontContext, type FrontItem } from './fronts';
 import { faceMatrix, Parts } from './parts';
 import { offsetLoop } from './runs';
 import { bowlOutline, cooktopRect, localFootprint, radiusArc, sinkLayout, type Bowl } from './shapes';
 import {
   doorStyleOf,
+  drawerStyleOf,
   hasCountertop,
+  hasEditableFront,
   kindOf,
   opt,
   propsOf,
   STD,
+  toeDepthOf,
   type DoorStyle,
   type Hardware,
+  type Overlay,
   type PlanLike,
 } from './spec';
 
 const T = STD.doorT;
+/**
+ * Slot suffix for the same material a shade darker: the bevels of door
+ * panels and what shows through the reveals between fronts, so doors and
+ * drawers read in any light (no ambient occlusion in the live view).
+ */
+export const SHADE = '-shade';
 const SIDE = STD.side;
 const BACK = STD.back;
-const REVEAL = STD.reveal;
 
 /** Which sides of a cabinet touch a neighbouring cabinet or wall (no crown, light rail or finished end there). */
 export interface Exposure {
@@ -41,41 +52,52 @@ export interface ModelInput {
   o: PlacedObject;
   /** Exposed ends (default both). */
   exposure?: Exposure;
+  /** Blind portions of the front (cabinets butting into it at a corner). */
+  blind?: { left: number; right: number };
 }
 
 // ---------------------------------------------------------------------------
 // Doors, drawers, panels (in a face frame: x along the face, y up, z out; the face plane is z = 0)
 
-function doorLeaf(p: Parts, style: DoorStyle, x0: number, x1: number, y0: number, y1: number, drawer: boolean): void {
+/**
+ * A door or drawer front. Five-piece styles have a frame (stiles and rails)
+ * standing proud of a recessed centre panel, with a bevelled inner edge so
+ * the frame reads in any light.
+ */
+function doorLeaf(p: Parts, style: DoorStyle, x0: number, x1: number, y0: number, y1: number, drawer: boolean, slot = 'door'): void {
   const w = x1 - x0;
   const h = y1 - y0;
   if (w < 0.5 || h < 0.5) return;
   const z0 = -T;
   const z1 = 0;
   const small = drawer && h < 7;
-  if (style === 'slab' || small || style === 'open') {
-    p.box('door', x0, x1, y0, y1, z0, z1);
+  if (style === 'slab' || small || style === 'open' || w < 5 || h < 5) {
+    p.box(slot, x0, x1, y0, y1, z0, z1);
     return;
   }
-  const s = Math.min(drawer ? 2 : 2.5, w / 4, h / 4);
+  const s = Math.min(drawer ? 2.25 : 2.75, w / 3.5, h / 3.5);
   // Frame: stiles full height, rails between them.
-  p.box('door', x0, x0 + s, y0, y1, z0, z1);
-  p.box('door', x1 - s, x1, y0, y1, z0, z1);
-  p.box('door', x0 + s, x1 - s, y1 - s, y1, z0, z1);
-  p.box('door', x0 + s, x1 - s, y0, y0 + s, z0, z1);
+  p.box(slot, x0, x0 + s, y0, y1, z0, z1);
+  p.box(slot, x1 - s, x1, y0, y1, z0, z1);
+  p.box(slot, x0 + s, x1 - s, y1 - s, y1, z0, z1);
+  p.box(slot, x0 + s, x1 - s, y0, y0 + s, z0, z1);
   const ix0 = x0 + s;
   const ix1 = x1 - s;
   const iy0 = y0 + s;
   const iy1 = y1 - s;
   if (style === 'glass') {
-    p.box('glass', ix0, ix1, iy0, iy1, z0 + 0.3, z0 + 0.45);
+    // A small bevel round the glass, then the pane set back in the frame.
+    p.recess(`${slot}${SHADE}`, [ix0, ix1, iy0, iy1], z1, 0.2, -0.25);
+    p.box('glass', ix0, ix1, iy0, iy1, z0 + 0.3, z0 + 0.42);
     return;
   }
-  // Recessed centre panel.
-  p.box('door', ix0, ix1, iy0, iy1, z0, z0 + 0.35);
+  // Recessed centre panel 1/2" behind the frame face, with a 45° bevel down to it.
+  const bev = Math.min(0.3, (ix1 - ix0) / 6, (iy1 - iy0) / 6);
+  p.recess(`${slot}${SHADE}`, [ix0, ix1, iy0, iy1], z1, bev, -0.5);
+  p.box(slot, ix0 + bev, ix1 - bev, iy0 + bev, iy1 - bev, z0, -0.5);
   if (style === 'raised') {
     const b = Math.min(1.75, (ix1 - ix0) / 4, (iy1 - iy0) / 4);
-    p.frustum('door', [ix0, ix1, iy0, iy1], z0 + 0.35, [ix0 + b, ix1 - b, iy0 + b, iy1 - b], -0.12);
+    p.frustum(slot, [ix0 + bev, ix1 - bev, iy0 + bev, iy1 - bev], -0.5, [ix0 + bev + b, ix1 - bev - b, iy0 + bev + b, iy1 - bev - b], -0.12);
   }
 }
 
@@ -140,31 +162,139 @@ function pull(p: Parts, hw: Hardware, item: FrontItem, x0: number, x1: number, y
   else bar(p, 'hardware', latchX, y, len, true);
 }
 
+/** A drawer box behind an open drawer front. */
+function drawerBox(p: Parts, x0: number, x1: number, y0: number, y1: number, depth: number): void {
+  const zb = -T - depth;
+  const top = y1 - Math.min(1.5, (y1 - y0) / 4);
+  const b0 = y0 + 0.75;
+  p.box('box', x0 + 0.75, x0 + 1.25, b0, top, zb, -T);
+  p.box('box', x1 - 1.25, x1 - 0.75, b0, top, zb, -T);
+  p.box('box', x0 + 1.25, x1 - 1.25, b0, top, zb, zb + 0.5);
+  p.box('box', x0 + 1.25, x1 - 1.25, b0, b0 + 0.5, zb + 0.5, -T);
+}
+
+interface FaceOptions {
+  style: DoorStyle;
+  drawerStyle: DoorStyle;
+  hw: Hardware;
+  overlay: Overlay;
+  framed: boolean;
+  stile: number;
+  reveal: number;
+  /** Traditional overlay: how far fronts overlap the frame. */
+  overlap: number;
+  openDoors: boolean;
+  openDrawers: boolean;
+  swing: number;
+  /** How far drawers pull out when open. */
+  drawerTravel: number;
+  /** The face's span (for outer stiles and rails). */
+  span: { x0: number; x1: number; y0: number; y1: number };
+  /** Build a face frame on this face. */
+  frame: boolean;
+  /** A shaded plate behind frameless fronts (rectangular fronts only). */
+  backing: boolean;
+  extra: (item: FrontItem, rect: [number, number, number, number]) => void;
+}
+
+const HAS_OPENING: Record<FrontItem['kind'], boolean> = {
+  door: true,
+  drawer: true,
+  false: true,
+  panel: false,
+  oven: true,
+  apron: false,
+  opening: true,
+  appliance: true,
+};
+
+/** The opening of an item in a face frame (cell less half a separation inside, a full stile at the face edges). */
+function openingOf(it: FrontItem, o: FaceOptions): [number, number, number, number] {
+  const S = o.stile;
+  const at = (v: number, edge: number): boolean => Math.abs(v - edge) < 0.02;
+  const x0 = it.x0 + (at(it.x0, o.span.x0) ? S : S / 2);
+  const x1 = it.x1 - (at(it.x1, o.span.x1) ? S : S / 2);
+  const y0 = it.y0 + (at(it.y0, o.span.y0) ? S : S / 2);
+  const y1 = it.y1 - (at(it.y1, o.span.y1) ? S : S / 2);
+  return [x0, Math.max(x0 + 0.5, x1), y0, Math.max(y0 + 0.5, y1)];
+}
+
+/** The face frame: a plate over the face span with the items' openings cut out. */
+function faceFrame(p: Parts, items: FrontItem[], o: FaceOptions): void {
+  const { x0, x1, y0, y1 } = o.span;
+  if (x1 - x0 < 1 || y1 - y0 < 1) return;
+  const shape = new THREE.Shape([new THREE.Vector2(x0, y0), new THREE.Vector2(x1, y0), new THREE.Vector2(x1, y1), new THREE.Vector2(x0, y1)]);
+  for (const it of items) {
+    if (!HAS_OPENING[it.kind]) continue;
+    const [a, b, c, d] = openingOf(it, o);
+    shape.holes.push(new THREE.Path([new THREE.Vector2(a, c), new THREE.Vector2(a, d), new THREE.Vector2(b, d), new THREE.Vector2(b, c)]));
+  }
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: SIDE, bevelEnabled: false, curveSegments: 1 });
+  // Inset fronts sit flush with the frame; overlay fronts sit in front of it. A
+  // full-overlay frame only shows in the reveals (shaded); an exposed frame is finished like the doors.
+  geo.translate(0, 0, o.overlay === 'inset' ? -SIDE : -T - SIDE);
+  p.geometry(o.overlay === 'full' ? `box${SHADE}` : 'door', geo);
+}
+
 /** Build the front items of one face (already in its face frame). */
-function buildFace(p: Parts, face: Face, style: DoorStyle, hw: Hardware, extra: (item: FrontItem) => void): void {
+function buildFace(p: Parts, face: Face, o: FaceOptions): void {
+  if (o.frame) faceFrame(p, face.items, o);
+  else if (o.backing && face.items.some((i) => i.kind !== 'opening') && o.reveal > 0.01) {
+    // Frameless: a shaded backing behind the fronts, seen through the reveals.
+    const ys = face.items.filter((i) => i.kind !== 'opening').flatMap((i) => [i.y0, i.y1]);
+    p.box(`box${SHADE}`, o.span.x0 + SIDE, o.span.x1 - SIDE, Math.min(...ys), Math.max(...ys), -T - 0.1, -T);
+  }
+  const r = o.reveal / 2;
   for (const it of face.items) {
-    const x0 = it.x0 + REVEAL / 2;
-    const x1 = it.x1 - REVEAL / 2;
-    const y0 = it.y0 + REVEAL / 2;
-    const y1 = it.y1 - REVEAL / 2;
+    // The visible rectangle of the front by overlay.
+    let rect: [number, number, number, number] = [it.x0 + r, it.x1 - r, it.y0 + r, it.y1 - r];
+    if (o.frame && HAS_OPENING[it.kind] && it.kind !== 'opening') {
+      const op = openingOf(it, o);
+      if (o.overlay === 'inset') rect = [op[0] + 0.0625, op[1] - 0.0625, op[2] + 0.0625, op[3] - 0.0625];
+      else if (o.overlay === 'traditional') {
+        const ov = Math.min(o.overlap, o.stile / 2 - 0.0625);
+        rect = [op[0] - ov, op[1] + ov, op[2] - ov, op[3] + ov];
+      }
+    }
+    const [x0, x1, y0, y1] = rect;
     switch (it.kind) {
-      case 'door':
-        doorLeaf(p, style, x0, x1, y0, y1, false);
-        pull(p, hw, it, x0, x1, y0, y1);
+      case 'door': {
+        const build = (): void => {
+          doorLeaf(p, it.style ?? o.style, x0, x1, y0, y1, false);
+          pull(p, o.hw, it, x0, x1, y0, y1);
+        };
+        if (o.openDoors && o.swing > 0.5) {
+          // Swing outward about the hinge edge.
+          const hx = it.hinge === 'left' ? x0 : x1;
+          const ang = ((it.hinge === 'left' ? -1 : 1) * o.swing * Math.PI) / 180;
+          const m = new THREE.Matrix4().makeTranslation(hx, 0, 0).multiply(new THREE.Matrix4().makeRotationY(ang)).multiply(new THREE.Matrix4().makeTranslation(-hx, 0, 0));
+          p.withFrame(m, build);
+        } else build();
         break;
-      case 'drawer':
-        doorLeaf(p, style === 'glass' ? 'shaker' : style, x0, x1, y0, y1, true);
-        pull(p, hw, it, x0, x1, y0, y1);
+      }
+      case 'drawer': {
+        const build = (): void => {
+          doorLeaf(p, it.style ?? o.drawerStyle, x0, x1, y0, y1, true);
+          pull(p, o.hw, it, x0, x1, y0, y1);
+          if (o.openDrawers) drawerBox(p, x0, x1, y0, y1, o.drawerTravel);
+        };
+        if (o.openDrawers) p.withFrame(new THREE.Matrix4().makeTranslation(0, 0, o.drawerTravel * 0.75), build);
+        else build();
         break;
+      }
       case 'false':
-        doorLeaf(p, style === 'glass' ? 'shaker' : style, x0, x1, y0, y1, true);
+        doorLeaf(p, it.style ?? o.drawerStyle, x0, x1, y0, y1, true);
         break;
       case 'panel':
-        p.box('door', x0, x1, y0, y1, -T, 0);
+        if (it.styled) doorLeaf(p, o.style === 'glass' || o.style === 'open' ? 'shaker' : o.style, it.x0, it.x1, it.y0, it.y1, false);
+        else p.box('door', x0, x1, y0, y1, -T, 0);
+        break;
+      case 'opening':
         break;
       case 'oven':
+      case 'appliance':
       case 'apron':
-        extra(it);
+        o.extra(it, rect);
         break;
     }
   }
@@ -177,7 +307,7 @@ function ovenUnit(p: Parts, x0: number, x1: number, y0: number, y1: number): voi
   const w = x1 - x0;
   p.box('appliance', x0 + 0.1, x1 - 0.1, y0 + 0.1, y1 - 0.1, -T, 0.15);
   p.box('cooktop', x0 + 0.6, x1 - 0.6, y1 - 3.2, y1 - 0.6, 0.15, 0.3);
-  p.box('cooktop', x0 + 3, x1 - 3, y0 + 3, y1 - 7.5, 0.15, 0.22);
+  if (y1 - y0 > 12) p.box('cooktop', x0 + 3, x1 - 3, y0 + 3, y1 - 7.5, 0.15, 0.22);
   const len = Math.max(6, w - 7);
   const g = new THREE.CylinderGeometry(0.42, 0.42, len, 10, 1);
   g.rotateZ(Math.PI / 2);
@@ -385,10 +515,13 @@ function shell(p: Parts, x0: number, x1: number, y0: number, y1: number, z0: num
   }
 }
 
+/** Toe kicks are a shade darker, so the recess reads under the cabinets in any light (as in Chief's renders). */
+const TOE = `box${SHADE}`;
+
 /** Toe-kick plinth under a rectangular box. */
-function plinth(p: Parts, x0: number, x1: number, toe: number, z0: number, zFront: number): void {
+function plinth(p: Parts, x0: number, x1: number, toe: number, z0: number, zFront: number, toeDepth: number): void {
   if (toe <= 0) return;
-  p.box('box', x0, x1, 0, toe, z0, zFront - STD.toeDepth);
+  p.box(TOE, x0, x1, 0, toe, z0, zFront - toeDepth);
 }
 
 /** Crown molding along the front and exposed ends at the top of a wall / tall cabinet (local box). */
@@ -414,6 +547,27 @@ function lightRail(p: Parts, x0: number, x1: number, z0: number, z1: number, ex:
   if (ex.right) p.box('door', x1 - 0.5, x1 + 0.25, -1.25, 0, z0 + 0.5, z1 - 0.75);
 }
 
+/** Height and projection of a cabinet base molding. */
+export const BASE_MOLDING = { height: 3.25, out: 0.5 };
+
+/**
+ * Base molding along the front and exposed ends at the bottom of a base or
+ * full height cabinet: on the toe kick face when there is one (no taller than
+ * the toe kick), else on the front of the box, standing proud of the doors.
+ */
+function baseMolding(p: Parts, x0: number, x1: number, zBack: number, zFace: number, toe: number, toeDepth: number, ex: Exposure, plinthX?: [number, number]): void {
+  const h = toe > 0 ? Math.min(BASE_MOLDING.height, toe) : BASE_MOLDING.height;
+  const o = BASE_MOLDING.out;
+  // The toe kick plate's faces (set back at the front and, without Flat Sides, at exposed ends), else the box.
+  const zf = toe > 0 ? zFace - T - toeDepth : zFace;
+  const [sx0, sx1] = toe > 0 && plinthX ? plinthX : [x0, x1];
+  const lx = ex.left ? sx0 - o : x0;
+  const rx = ex.right ? sx1 + o : x1;
+  p.box('door', lx, rx, 0, h, zf, zf + o);
+  if (ex.left) p.box('door', sx0 - o, sx0, 0, h, zBack, zf);
+  if (ex.right) p.box('door', sx1, sx1 + o, 0, h, zBack, zf);
+}
+
 /** Shelves for a cabinet's height. */
 function shelfCount(h: number, base: boolean): number {
   if (base) return 1;
@@ -421,6 +575,27 @@ function shelfCount(h: number, base: boolean): number {
   if (h <= 30) return 1;
   if (h <= 42) return 2;
   return Math.max(3, Math.round(h / 16));
+}
+
+/** Front construction options of a cabinet. */
+function faceOptions(plan: PlanLike | undefined, o: PlacedObject, extra: FaceOptions['extra']): Omit<FaceOptions, 'span' | 'frame' | 'backing'> {
+  const props = propsOf(o);
+  const framed = opt(plan, o, 'construction') === 'framed';
+  return {
+    style: doorStyleOf(plan, o),
+    drawerStyle: drawerStyleOf(plan, o),
+    hw: opt(plan, o, 'hardware'),
+    overlay: framed ? opt(plan, o, 'overlay') : 'full',
+    framed,
+    stile: Math.max(0.5, Math.min(4, opt(plan, o, 'stile'))),
+    reveal: Math.max(0, Math.min(1, opt(plan, o, 'reveal'))),
+    overlap: Math.max(0, opt(plan, o, 'overlap')),
+    openDoors: !!props.openDoors,
+    openDrawers: !!props.openDrawers,
+    swing: Math.max(0, Math.min(180, props.swingAngle ?? 90)),
+    drawerTravel: Math.max(4, o.depth - 4),
+    extra,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -441,15 +616,20 @@ export function buildParts(input: ModelInput): Parts {
   const zBack = -d / 2;
   const zFront = d / 2;
   const toe = toeOf(plan, o);
-  const style = doorStyleOf(plan, o);
-  const hw = opt(plan, o, 'hardware');
+  const toeDepth = toeDepthOf(plan, o);
   const counter = hasCountertop(plan, o);
   const ct = counter ? opt(plan, o, 'counterThickness') : 0;
   const props = propsOf(o);
   const crownOn = (k.family === 'wall' || k.family === 'tall') && opt(plan, o, 'crown');
-  const extra = (it: FrontItem): void => {
-    if (it.kind === 'oven') ovenUnit(p, it.x0 + REVEAL, it.x1 - REVEAL, it.y0 + REVEAL / 2, it.y1 - REVEAL / 2);
+  const lightRailOn = k.family === 'wall' && opt(plan, o, 'lightRail');
+  const baseOn = k.family !== 'wall' && k.family !== 'shelf' && k.family !== 'partition' && k.type !== 'fridge' && opt(plan, o, 'baseMolding');
+  const extra = (it: FrontItem, r: [number, number, number, number]): void => {
+    if (it.kind === 'oven' || it.kind === 'appliance') ovenUnit(p, r[0], r[1], r[2], r[3]);
   };
+  // The toe kick is recessed at exposed ends too, unless the cabinet has Flat Sides [M p.671].
+  const endRecess = (exposed: boolean): number => (exposed && toe > 0 && !props.flatSides ? Math.min(toeDepth, w / 4) : 0);
+  const px0 = x0 + endRecess(ex.left);
+  const px1 = x1 - endRecess(ex.right);
 
   // ---- Carcass
   switch (k.type) {
@@ -460,19 +640,19 @@ export function buildParts(input: ModelInput): Parts {
       if (k.type === 'corner' && fp.pts.length === 4) {
         // Blind corner: a plain rectangular box.
         shell(p, x0, x1, toe, h, zBack, zFront - T, 1, true);
-        plinth(p, x0, x1, toe, zBack, zFront - T);
+        plinth(p, px0, px1, toe, zBack, zFront - T, toeDepth);
         break;
       }
       const inset = (off: number): Vec2[] =>
         offsetLoop(fp.pts.map((a, i) => ({ a, b: fp.pts[(i + 1) % fp.pts.length], off: fp.roles[i] === 'front' ? -off : 0 }))).pts;
       const y0 = k.family === 'wall' ? 0 : toe;
       p.prism('box', inset(T), y0, h);
-      if (toe > 0 && k.family !== 'wall') p.prism('box', inset(T + STD.toeDepth), 0, toe);
+      if (toe > 0 && k.family !== 'wall') p.prism(TOE, inset(T + toeDepth), 0, toe);
       break;
     }
     case 'shelf-end': {
       const arc = (inset: number): Vec2[] => [{ x: x0, y: zBack }, ...radiusArc(o, inset, 12)];
-      if (toe > 0) p.prism('box', arc(STD.toeDepth), 0, toe);
+      if (toe > 0) p.prism(TOE, arc(toeDepth), 0, toe);
       p.prism('box', [
         { x: x0, y: zBack },
         { x: x1, y: zBack },
@@ -495,9 +675,10 @@ export function buildParts(input: ModelInput): Parts {
     case 'island': {
       const boxBack = zFront - islandBoxDepth(o);
       shell(p, x0, x1, toe, h, boxBack, zFront - T, 1, true);
-      plinth(p, x0 + 0.01, x1 - 0.01, toe, boxBack + STD.toeDepth, zFront - T);
-      // Finished back with a toe recess, and corbels under the seating overhang.
-      p.box('door', x0, x1, toe, h, boxBack - 0.25, boxBack);
+      plinth(p, Math.max(px0, x0 + 0.01), Math.min(px1, x1 - 0.01), toe, boxBack + toeDepth, zFront - T, toeDepth);
+      // Finished back with a toe recess (unless the back has its own fronts or panels), and corbels under the seating overhang.
+      const backType = sideTypeOf(o, 'back');
+      if (backType === 'default' || backType === 'finished') p.box('door', x0, x1, toe, h, boxBack - 0.25, boxBack);
       const seat = zFront - islandBoxDepth(o) - zBack;
       if (seat > 4 && counter) {
         const n = Math.max(2, Math.round(w / 36) + 1);
@@ -519,13 +700,33 @@ export function buildParts(input: ModelInput): Parts {
       }
       break;
     }
+    case 'filler': {
+      // A front surface (and toe kick); base fillers carry the run's countertop [M p.649].
+      const y0 = k.family === 'wall' ? 0 : toe;
+      p.box('door', x0, x1, y0, h, zFront - T, zFront);
+      p.box('box', x0, x1, y0, h, zBack, zBack + BACK);
+      if (k.family !== 'wall') plinth(p, x0, x1, toe, zBack, zFront - T, toeDepth);
+      else p.box('box', x0, x1, 0, SIDE, zBack + BACK, zFront - T);
+      break;
+    }
+    case 'shelf': {
+      p.box('box', x0, x1, 0, h, zBack, zFront);
+      break;
+    }
+    case 'partition': {
+      if (toe > 0) {
+        p.box('box', x0, x1, toe, h, zBack, zFront);
+        p.box(TOE, x0, x1, 0, toe, zBack, zFront - toeDepth);
+      } else p.box('box', x0, x1, 0, h, zBack, zFront);
+      break;
+    }
     default: {
       const isWall = k.family === 'wall';
       const y0 = isWall ? 0 : toe;
       const base = k.family === 'base' || k.family === 'vanity';
       const shelves = k.type === 'drawer' || k.type === 'oven' ? 0 : shelfCount(h - y0, base);
       shell(p, x0, x1, y0, h, zBack, zFront - T, shelves, true);
-      if (!isWall) plinth(p, x0, x1, toe, zBack, zFront - T);
+      if (!isWall) plinth(p, px0, px1, toe, zBack, zFront - T, toeDepth);
       if (k.type === 'oven') {
         // Ovens sit in the opening; give the cut-out a back so it reads as an appliance bay.
         const s = ovenSlots(toe, h);
@@ -535,8 +736,19 @@ export function buildParts(input: ModelInput): Parts {
   }
 
   // ---- Fronts
-  for (const face of cabinetFaces(plan, o)) {
-    p.withFrame(faceMatrix(face.a, face.b), () => buildFace(p, face, style, hw, extra));
+  const fo = faceOptions(plan, o, extra);
+  const ctx: FrontContext = { blind: input.blind, exposure: ex };
+  for (const face of cabinetFaces(plan, o, ctx)) {
+    const front = (face.side ?? 'front') === 'front';
+    const ys = face.items.map((i) => [i.y0, i.y1]).flat();
+    const span = { x0: 0, x1: face.length, y0: ys.length ? Math.min(...ys) : 0, y1: ys.length ? Math.max(...ys) : h };
+    // Face frames on rectangular fronts of framed cabinets (not on fillers, sinks' aprons...).
+    const rect = front && hasEditableFront(k) && face.items.length > 0 && k.type !== 'oven';
+    const frame = fo.framed && rect;
+    // Fronts on the back and sides (Match Front, Paneled) are applied to the outside of the box.
+    const m = faceMatrix(face.a, face.b);
+    if (!front) m.multiply(new THREE.Matrix4().makeTranslation(0, 0, T));
+    p.withFrame(m, () => buildFace(p, face, { ...fo, span, frame, backing: rect && !frame }));
   }
 
   // ---- Sinks, faucets, cooktops, microwave
@@ -548,14 +760,38 @@ export function buildParts(input: ModelInput): Parts {
   if (k.type === 'wall-microwave' && props.microwave !== false) microwaveUnit(p, w, d);
 
   // ---- Moldings
-  if (crownOn && k.type !== 'wall-corner') crown(p, x0, x1, h, zBack, zFront, ex);
-  if (k.family === 'wall' && props.lightRail && k.type !== 'wall-corner') lightRail(p, x0, x1, zBack, zFront, ex);
+  if (crownOn && k.type !== 'wall-corner' && k.type !== 'filler') crown(p, x0, x1, h, zBack, zFront, ex);
+  if (crownOn && k.type === 'filler') crown(p, x0, x1, h, zBack, zFront, { left: false, right: false });
+  if (lightRailOn && k.type !== 'wall-corner') lightRail(p, x0, x1, zBack, zFront, k.type === 'filler' ? { left: false, right: false } : ex);
+  // Base molding on rectangular boxes (special shapes keep their own outline).
+  const rectBox = k.type !== 'corner' && k.type !== 'end' && k.type !== 'shelf-end' && k.type !== 'island';
+  if (baseOn && rectBox) baseMolding(p, x0, x1, zBack, zFront, toe, toeDepth, k.type === 'filler' ? { left: false, right: false } : ex, k.type === 'filler' ? undefined : [px0, px1]);
+  if (baseOn && k.type === 'island') baseMolding(p, x0, x1, zFront - islandBoxDepth(o), zFront, toe, toeDepth, ex, [px0, px1]);
   return p;
 }
 
 /** The finished model: one mesh per material slot. */
+const shadeCache = new WeakMap<THREE.Material, THREE.Material>();
+
+/** A material a shade darker (cached per material). */
+export function shaded(m: THREE.Material, k = 0.74): THREE.Material {
+  let s = shadeCache.get(m);
+  if (!s) {
+    s = m.clone();
+    const c = (s as THREE.MeshStandardMaterial).color;
+    if (c?.isColor) c.multiplyScalar(k);
+    shadeCache.set(m, s);
+  }
+  return s;
+}
+
+/** The finished model: one mesh per material slot (shaded slots paint as their base slot). */
 export function cabinetModel(input: ModelInput, mat: (slot: string) => THREE.Material): THREE.Group {
   const p = buildParts(input);
   const id = input.o.id;
-  return p.build(mat, (slot) => `${id}:${slot}`);
+  const base = (slot: string): string => (slot.endsWith(SHADE) ? slot.slice(0, -SHADE.length) : slot);
+  return p.build(
+    (slot) => (slot.endsWith(SHADE) ? shaded(mat(base(slot))) : mat(slot)),
+    (slot) => `${id}:${base(slot)}`,
+  );
 }

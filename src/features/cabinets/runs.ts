@@ -13,8 +13,10 @@ import { computeWallOutlines } from '../../core/geometry';
 import type { Opening, PlacedObject, PlanData, Wall } from '../../core/model';
 import { wallKindOf } from '../../core/registry';
 import { outlinePolygon } from '../walls/pieces';
+import type { AutoFiller } from './fillers';
+import type { HalfPlane, RunCell } from './split3d';
 import { counterHoles, planCounterFootprint, planFootprint, type EdgeRole, type TaggedPoly } from './shapes';
-import { hasCountertop, kindOf, materialOf, opt, STD, type Backsplash } from './spec';
+import { hasCountertop, kindOf, materialOf, opt, propsOf, STD, type Backsplash } from './spec';
 
 /** Distance within which an edge counts as against a wall / obstacle (Chief: 3"). */
 export const AGAINST = 3;
@@ -49,6 +51,12 @@ export interface CounterRun {
   area: number;
   /** Backsplash face area in square inches. */
   splashArea: number;
+  /**
+   * Each cabinet's (or undercounter appliance's) share of the counter, in
+   * member order: the 3D counter and backsplash are split along these so each
+   * piece belongs to the cabinet below it. Fillers share their owner's id.
+   */
+  cells: RunCell[];
 }
 
 export interface RunEnv {
@@ -59,6 +67,10 @@ export interface RunEnv {
   isUndercounter?(o: PlacedObject): boolean;
   /** Non-cabinet objects that clip counter overhangs (ranges, refrigerators...). */
   isAppliance?(o: PlacedObject): boolean;
+  /** Automatic fillers on the level: base fillers carry their owner's countertop. */
+  fillers?: AutoFiller[];
+  /** Custom countertops on the level: cabinets under them get no automatic countertop. */
+  customTops?: Vec2[][];
 }
 
 /**
@@ -85,6 +97,7 @@ export function runEnv(
   levelId: string,
   isUndercounter?: (o: PlacedObject) => boolean,
   isAppliance?: (o: PlacedObject) => boolean,
+  extra: Pick<RunEnv, 'fillers' | 'customTops'> = {},
 ): RunEnv {
   const walls = plan.walls.filter((w) => w.levelId === levelId);
   const outlines = computeWallOutlines(walls);
@@ -94,7 +107,15 @@ export function runEnv(
     if (!o || wallKindOf(w).snapsObjects === false) continue;
     out.push({ wall: w, poly: outlinePolygon(w, o) });
   }
-  return { plan, levelId, walls: out, isUndercounter, isAppliance };
+  return { plan, levelId, walls: out, isUndercounter, isAppliance, ...extra };
+}
+
+/** Is a cabinet under a custom countertop (its centre inside one)? */
+export function underCustomTop(o: PlacedObject, tops: Vec2[][] | undefined): boolean {
+  if (!tops?.length) return false;
+  const pts = planFootprint(o).pts;
+  const c = pts.reduce((acc, p) => add(acc, scale(p, 1 / pts.length)), { x: 0, y: 0 });
+  return tops.some((t) => t.length >= 3 && pointInPolygon(c, t));
 }
 
 // ---------------------------------------------------------------------------
@@ -103,7 +124,10 @@ export function runEnv(
 interface Member {
   o: PlacedObject;
   poly: TaggedPoly;
+  /** Undercounter appliances and fillers: covered by the run's counter but not cabinets of it. */
   appliance: boolean;
+  /** Filler of this cabinet (shares its counter settings). */
+  fillerOf?: Member;
   bottom: number;
   thickness: number;
   material: string;
@@ -114,7 +138,7 @@ function membersOf(env: RunEnv): Member[] {
   const out: Member[] = [];
   for (const o of plan.objects) {
     if (o.levelId !== env.levelId) continue;
-    if (hasCountertop(plan, o)) {
+    if (hasCountertop(plan, o) && !underCustomTop(o, env.customTops)) {
       out.push({
         o,
         poly: planCounterFootprint(o),
@@ -137,6 +161,13 @@ function membersOf(env: RunEnv): Member[] {
       }
       out.push({ o, poly: { pts, roles }, appliance: true, bottom: o.elevation + o.height, thickness: 0, material: '' });
     }
+  }
+  // Base fillers continue their owner's counter.
+  for (const f of env.fillers ?? []) {
+    if (!f.counter) continue;
+    const owner = out.find((m) => m.o.id === f.owner && !m.appliance);
+    if (!owner) continue;
+    out.push({ o: owner.o, poly: f.poly, appliance: true, fillerOf: owner, bottom: owner.bottom, thickness: owner.thickness, material: owner.material });
   }
   return out;
 }
@@ -177,6 +208,25 @@ function sharedInterval(e: Edge, f: Edge): [number, number] | null {
   return hi - lo > 1e-6 ? [lo, hi] : null;
 }
 
+/**
+ * The inner half-planes of a counter-clockwise polygon along the edges it
+ * shares with any of `others` (at least 1/2" of edge): its share of a run.
+ */
+export function sharedEdgePlanes(p: TaggedPoly, others: TaggedPoly[]): HalfPlane[] {
+  const out: HalfPlane[] = [];
+  const theirs = edgesOf(others, others.map((_, i) => i + 1));
+  for (const e of edgesOf([p], [0])) {
+    if (!theirs.some((f) => {
+      const iv = sharedInterval(e, f);
+      return !!iv && iv[1] - iv[0] >= 0.5;
+    })) continue;
+    const n = { x: -e.u.y, y: e.u.x };
+    const c = dot(e.a, n);
+    if (!out.some((h) => dot(h.n, n) > 0.9999 && Math.abs(h.c - c) < 1e-6)) out.push({ n, c });
+  }
+  return out;
+}
+
 /** Do two counter-clockwise polygons share a stretch of edge at least `min` long? */
 export function polysTouch(p: TaggedPoly, q: TaggedPoly, min = 1): boolean {
   const ep = edgesOf([p], [0]);
@@ -191,6 +241,12 @@ export function polysTouch(p: TaggedPoly, q: TaggedPoly, min = 1): boolean {
 }
 
 function compatible(a: Member, b: Member): boolean {
+  if (a.fillerOf || b.fillerOf) {
+    const f = a.fillerOf ? a : b;
+    const m = a.fillerOf ? b : a;
+    if (m.fillerOf || m.appliance) return false;
+    return Math.abs(m.bottom - f.bottom) < 0.1 && Math.abs(m.thickness - f.thickness) < 0.01 && m.material === f.material;
+  }
   if (a.appliance && b.appliance) return false;
   if (a.appliance || b.appliance) {
     const m = a.appliance ? b : a;
@@ -224,8 +280,13 @@ function group(members: Member[]): number[][] {
 }
 
 /** Ids of the cabinets in each countertop run on a level (no wall data needed). */
-export function runGroups(plan: PlanData, levelId: string, isUndercounter?: (o: PlacedObject) => boolean): string[][] {
-  const members = membersOf({ plan, levelId, walls: [], isUndercounter });
+export function runGroups(
+  plan: PlanData,
+  levelId: string,
+  isUndercounter?: (o: PlacedObject) => boolean,
+  extra: Pick<RunEnv, 'fillers' | 'customTops'> = {},
+): string[][] {
+  const members = membersOf({ plan, levelId, walls: [], isUndercounter, ...extra });
   return group(members).map((g) => g.filter((i) => !members[i].appliance).map((i) => members[i].o.id));
 }
 
@@ -241,6 +302,10 @@ interface Piece {
   splash: boolean;
   /** Wall the edge is against (for window clipping of backsplashes). */
   wallId?: string;
+  /** Not against a wall, a taller cabinet or an appliance (its corners can be clipped or rounded). */
+  exposed?: boolean;
+  /** Owner of the end of a piece merged from several collinear ones. */
+  endOwner?: number;
 }
 
 /** Boundary pieces of the union of polygons that only touch along edges. */
@@ -317,6 +382,7 @@ function simplify(loop: Piece[]): Piece[] {
     const last = out[out.length - 1];
     if (last && same(last, p)) {
       last.b = p.b;
+      last.endOwner = p.endOwner ?? p.owner;
       continue;
     }
     out.push({ ...p });
@@ -336,18 +402,45 @@ function simplify(loop: Piece[]): Piece[] {
       Math.abs(p.off - q.off) < 1e-6 &&
       p.splash === q.splash &&
       p.role === q.role &&
-      p.wallId === q.wallId
+      p.wallId === q.wallId &&
+      p.exposed === q.exposed
     );
   }
 }
 
-/** Outward offset of a loop (interior on the left of every piece) by each piece's own distance. */
-export function offsetLoop(loop: { a: Vec2; b: Vec2; off: number }[]): { pts: Vec2[]; segs: { s: Vec2; e: Vec2 }[] } {
+/** A Corner Treatment for the corner at the end of a loop piece. */
+export type CornerTreatment = { kind: 'clipped' | 'rounded'; width: number } | null;
+
+/** The points replacing a convex corner x between directions u (in) and w (out): a clip or an arc, `t` back along each edge. */
+function treatCorner(x: Vec2, u: Vec2, w: Vec2, t: number, kind: 'clipped' | 'rounded'): Vec2[] {
+  const a = sub(x, scale(u, t));
+  const b = add(x, scale(w, t));
+  if (kind === 'clipped') return [a, b];
+  const turn = Math.atan2(cross(u, w), dot(u, w));
+  const r = t / Math.tan(turn / 2);
+  const c = add(a, scale({ x: -u.y, y: u.x }, r));
+  const a0 = Math.atan2(a.y - c.y, a.x - c.x);
+  const n = Math.max(3, Math.ceil((turn / (Math.PI / 2)) * 8));
+  const out: Vec2[] = [];
+  for (let k = 0; k <= n; k++) {
+    const ang = a0 + (turn * k) / n;
+    out.push({ x: c.x + r * Math.cos(ang), y: c.y + r * Math.sin(ang) });
+  }
+  return out;
+}
+
+/**
+ * Outward offset of a loop (interior on the left of every piece) by each
+ * piece's own distance. `corner(i)` can clip or round the convex corner at the
+ * end of piece i (the segments stay as offset, without the treatment).
+ */
+export function offsetLoop(loop: { a: Vec2; b: Vec2; off: number }[], corner?: (i: number) => CornerTreatment): { pts: Vec2[]; segs: { s: Vec2; e: Vec2 }[] } {
   const n = loop.length;
   const u = loop.map((p) => norm(sub(p.b, p.a)));
   const out = u.map((d) => ({ x: d.y, y: -d.x }));
   const starts: Vec2[] = new Array(n);
   const ends: Vec2[] = new Array(n);
+  const joined: boolean[] = new Array(n).fill(false);
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n;
     const pi = add(loop[i].a, scale(out[i], loop[i].off));
@@ -360,6 +453,7 @@ export function offsetLoop(loop: { a: Vec2; b: Vec2; off: number }[]): { pts: Ve
     if (x && dist(x, loop[i].b) <= limit) {
       ends[i] = x;
       starts[j] = x;
+      joined[i] = true;
     } else {
       ends[i] = endI;
       starts[j] = startJ;
@@ -370,9 +464,19 @@ export function offsetLoop(loop: { a: Vec2; b: Vec2; off: number }[]): { pts: Ve
     const last = pts[pts.length - 1];
     if (!last || dist(last, p) > 1e-4) pts.push(p);
   };
+  // Corner treatments (convex, joined corners only), kept short of half of either edge.
+  const treated: (Vec2[] | null)[] = loop.map((_, i) => {
+    const j = (i + 1) % n;
+    const c = corner && joined[i] && cross(u[i], u[j]) > 1e-4 ? corner(i) : null;
+    if (!c || c.width <= 0.01) return null;
+    const t = Math.min(c.width, dist(starts[i], ends[i]) * 0.45, dist(starts[j], ends[j]) * 0.45);
+    return t > 0.01 ? treatCorner(ends[i], u[i], u[j], t, c.kind) : null;
+  });
   for (let i = 0; i < n; i++) {
-    push(starts[i]);
-    push(ends[i]);
+    if (!treated[(i + n - 1) % n]) push(starts[i]);
+    const t = treated[i];
+    if (t) t.forEach(push);
+    else push(ends[i]);
   }
   if (pts.length > 1 && dist(pts[0], pts[pts.length - 1]) <= 1e-4) pts.pop();
   return { pts, segs: starts.map((s, i) => ({ s, e: ends[i] })) };
@@ -470,11 +574,12 @@ function splashSegments(
   type: Backsplash,
   counterTop: number,
   wallId: string | undefined,
+  standardHeight: number = STD.fourInch,
 ): SplashSegment[] {
   const L = dist(s, e);
   if (L < 0.5 || type === 'none') return [];
   const u = scale(sub(e, s), 1 / L);
-  const base = type === 'full' ? STD.fullSplash : STD.fourInch;
+  const base = type === 'full' ? STD.fullSplash : Math.max(0.25, standardHeight);
   const limits: { s0: number; s1: number; h: number; replace: boolean }[] = [];
   // Wall cabinets above this edge set the height of a full backsplash.
   for (const o of env.plan.objects) {
@@ -571,17 +676,23 @@ export function computeRuns(env: RunEnv): CounterRun[] {
       splashes: [],
       area: 0,
       splashArea: 0,
+      cells: g.map((i, k) => {
+        const m = members[i];
+        const others = g.filter((_, j) => j !== k).map((j) => members[j].poly);
+        return { id: m.fillerOf ? m.fillerOf.o.id : m.o.id, planes: sharedEdgePlanes(m.poly, others) };
+      }),
     };
     const ownerMember = (k: number): Member => {
       const m = members[g[k]];
+      if (m.fillerOf) return m.fillerOf;
       return m.appliance ? rep : m;
     };
     const decorate = (p: { a: Vec2; b: Vec2; role: EdgeRole; owner: number }): Piece => {
       const m = ownerMember(p.owner);
-      const nominal = Math.max(0, opt(plan, m.o, 'overhang'));
       const L = dist(p.a, p.b);
       const u = scale(sub(p.b, p.a), 1 / Math.max(L, 1e-9));
       const n = { x: u.y, y: -u.x };
+      const nominal = overhangToward(plan, m.o, n, p.role);
       const hit = probe(obs, add(p.a, scale(u, L / 2)), n);
       let off = p.role === 'cut' ? 0 : nominal;
       let splash = false;
@@ -597,7 +708,7 @@ export function computeRuns(env: RunEnv): CounterRun[] {
         }
       }
       if (splash && opt(plan, m.o, 'backsplash') === 'none') splash = false;
-      return { ...p, off, splash, wallId };
+      return { ...p, off, splash, wallId, exposed: !hit && p.role !== 'cut' };
     };
     const counterTop = bottom + thickness;
     let outlines: { loop: Piece[]; area: number }[] = [];
@@ -621,7 +732,15 @@ export function computeRuns(env: RunEnv): CounterRun[] {
     const outers = outlines.filter((x) => x.area > 0);
     const inners = outlines.filter((x) => x.area < 0);
     for (const outer of outers) {
-      const off = offsetLoop(outer.loop);
+      // Clipped or rounded outside corners where both edges are exposed, by the cabinet at the corner [M p.670].
+      const off = offsetLoop(outer.loop, (i) => {
+        const p = outer.loop[i];
+        const q = outer.loop[(i + 1) % outer.loop.length];
+        if (!p.exposed || !q.exposed) return null;
+        const m = ownerMember(p.endOwner ?? p.owner).o;
+        const kind = opt(plan, m, 'counterCorner');
+        return kind === 'none' ? null : { kind, width: Math.max(0, opt(plan, m, 'counterCornerWidth')) };
+      });
       if (off.pts.length < 3) continue;
       const shapeHoles: Vec2[][] = [];
       for (const inner of inners) {
@@ -641,7 +760,7 @@ export function computeRuns(env: RunEnv): CounterRun[] {
         const n = { x: u.y, y: -u.x };
         const owner = ownerMember(p.owner);
         const seg = off.segs[i];
-        for (const sp of splashSegments(env, seg.s, seg.e, n, opt(plan, owner.o, 'backsplash'), counterTop, p.wallId)) {
+        for (const sp of splashSegments(env, seg.s, seg.e, n, opt(plan, owner.o, 'backsplash'), counterTop, p.wallId, opt(plan, owner.o, 'backsplashHeight'))) {
           run.splashes.push(sp);
           run.splashArea += dist(sp.a, sp.b) * sp.height;
         }
@@ -650,6 +769,26 @@ export function computeRuns(env: RunEnv): CounterRun[] {
     if (run.shapes.length) runs.push(run);
   }
   return runs;
+}
+
+/**
+ * The countertop overhang of a cabinet toward the outward normal n of an
+ * edge: its uniform Overhang, or the per-side value (front, back, left,
+ * right in the cabinet's own, unmirrored, terms) when it has them.
+ */
+export function overhangToward(plan: PlanData, o: PlacedObject, n: Vec2, role: EdgeRole): number {
+  const uniform = Math.max(0, opt(plan, o, 'overhang'));
+  const sides = propsOf(o).overhangSides;
+  if (!sides || role === 'cut') return uniform;
+  const ux = { x: Math.cos(o.rotation), y: Math.sin(o.rotation) };
+  const uy = { x: -Math.sin(o.rotation), y: Math.cos(o.rotation) };
+  const along = dot(n, ux);
+  const across = dot(n, uy);
+  let key: 'front' | 'back' | 'left' | 'right';
+  if (Math.abs(across) >= Math.abs(along)) key = across > 0 ? 'front' : 'back';
+  else key = along > 0 !== !!o.mirrored ? 'right' : 'left';
+  const v = sides[key];
+  return v === undefined || v === null ? uniform : Math.max(0, v);
 }
 
 /** The run a cabinet belongs to, if any. */
