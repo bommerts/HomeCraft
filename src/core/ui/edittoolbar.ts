@@ -101,7 +101,7 @@ export class EditToolbar {
     b.innerHTML = `<span class="ico">${icon}</span><span class="tb-check" aria-hidden="true"></span>`;
     b.disabled = !editToolEnabled(app, t, refs);
     b.classList.toggle('active', editToolChecked(app, t, refs));
-    b.addEventListener('pointerenter', () => statusHelp(`${t.label}${t.description ? `: ${t.description}` : ''}${key ? `  (${key})` : ''}`));
+    b.addEventListener('pointerenter', () => statusHelp(`${t.label}${t.description ? `: ${t.description}` : ''}${key ? `  (${key})` : ''}`, b));
     b.addEventListener('pointerleave', () => statusHelp(null));
     if (t.children?.length) {
       b.classList.add('parent');

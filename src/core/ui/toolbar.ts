@@ -533,7 +533,7 @@ export class Toolbar {
       const label = labelOf(key);
       const desc = descriptionOf(key);
       const hk = hotkeyText(key);
-      statusHelp(`${label}${desc ? `: ${desc}` : ''}${hk ? `  (${hk})` : ''}`);
+      statusHelp(`${label}${desc ? `: ${desc}` : ''}${hk ? `  (${hk})` : ''}`, el);
     });
     el.addEventListener('pointerleave', () => statusHelp(null));
   }

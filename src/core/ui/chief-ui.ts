@@ -29,9 +29,13 @@ export function getStatusBar(): StatusBar | null {
   return statusBar;
 }
 
-/** Hover help in the status bar's Active Status field (null restores the tool hint). */
-export function statusHelp(text: string | null): void {
-  statusBar?.setHelp(text);
+/**
+ * Hover help in the status bar's Active Status field (null restores the tool
+ * hint). `source` is the hovered element: the help goes once the pointer
+ * moves off it, even when it was removed without a pointerleave.
+ */
+export function statusHelp(text: string | null, source?: Element): void {
+  statusBar?.setHelp(text, source);
 }
 
 /** Set a status bar field by name ('floor', 'layer', 'coords', 'size', 'render', 'group'...). */

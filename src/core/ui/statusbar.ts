@@ -37,6 +37,8 @@ export const STATUS_FIELDS: StatusField[] = [
 export class StatusBar {
   private host: HTMLElement;
   private help: HTMLElement;
+  /** The element whose hover help is showing. */
+  private helpSource: Element | null = null;
   private hint: HTMLElement;
   private fields = new Map<string, HTMLElement>();
   private scheduled = false;
@@ -81,6 +83,20 @@ export class StatusBar {
       ]);
     });
     setContextStatusSink((t) => this.setHelp(t));
+    // A toolbar button that switched the view is rebuilt with the toolbar and
+    // never sees the pointer leave: its help goes when the pointer moves off
+    // it or the view changes.
+    document.addEventListener(
+      'pointermove',
+      (e) => {
+        const s = this.helpSource;
+        if (s && (!s.isConnected || !(e.target instanceof Node && s.contains(e.target)))) this.setHelp(null);
+      },
+      { capture: true, passive: true },
+    );
+    app.views?.onChange(() => {
+      if (this.helpSource) this.setHelp(null);
+    });
     // A button that opened a dialog never sees the pointer leave: drop its hover help.
     onDialogStackChange(() => this.setHelp(null));
     app.editor.onSelectionChange(() => this.schedule());
@@ -107,11 +123,12 @@ export class StatusBar {
     return new Set(STATUS_FIELDS.filter((f) => p[f.id] ?? f.default).map((f) => f.id));
   }
 
-  /** Hover help replaces the Active Status text until cleared with null. */
-  setHelp(text: string | null): void {
+  /** Hover help replaces the Active Status text until cleared with null (or the pointer leaves `source`). */
+  setHelp(text: string | null, source?: Element): void {
     this.help.hidden = !text;
     this.hint.hidden = !!text;
     this.help.textContent = text ?? '';
+    this.helpSource = text ? source ?? null : null;
   }
 
   setField(name: string, text: string): void {
