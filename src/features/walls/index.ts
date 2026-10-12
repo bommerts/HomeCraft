@@ -14,9 +14,9 @@ import type { App } from '../../core/app';
 import type { Build3DContext, DragSession, Handle, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
 import { add, closestOnSegment, cross, dist, dot, len, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
-import { addWallPieces, clone, deleteWall, newId, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
+import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
-import { acrossWall, anchorOpenings, applyEndMoves, joinedAcross, plainMoves, restoreOpenings, segmentMoves, wallsWithEndAt, type WallEnd } from './anchors';
+import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, wallsWithEndAt, type WallEnd } from './anchors';
 import { chainTool, newWallFields } from './chain';
 import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
 import { curveChain, drawCurveReadout } from './curved';
@@ -174,10 +174,12 @@ function jointNear(app: App, screen: Vec2, tolPx = 8): Vec2 | null {
 }
 
 // ---------------------------------------------------------------------------
-// Moving walls
+// Moving and turning walls
 
 /** Chief's Snap Distance (screen px): a moved wall sticks at its original position within it. */
 const STICKY_PX = 12;
+/** The Rotate handle sits this many screen pixels beside a selected wall (as the editor's group rotate handle). */
+const ROTATE_PX = 18;
 
 /**
  * Remember wall `id`, the walls joined at its ends and their doors and
@@ -212,6 +214,52 @@ function keepWall(app: App, id: string): (d: PlanData) => void {
   };
 }
 
+/** Turn a wall by `angle` (radians, clockwise on screen) about a point. */
+function turnWall(w: Wall, angle: number, about: Vec2): void {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  const rot = (p: Vec2): Vec2 => {
+    const x = p.x - about.x;
+    const y = p.y - about.y;
+    return { x: Math.round((about.x + x * c - y * s) * 1000) / 1000, y: Math.round((about.y + x * s + y * c) * 1000) / 1000 };
+  };
+  w.a = rot(w.a);
+  w.b = rot(w.b);
+  rotateCurve(w, angle, about);
+}
+
+/**
+ * Dragging a wall's Rotate handle turns it about its middle at Allowed
+ * Angles (Shift 45°/90°, Ctrl unrestricted; Chief: Rotating Objects); the
+ * walls joined at its corners extend or contract along their own lines to
+ * stay joined.
+ */
+function turnSession(app: App, id: string, about: Vec2, start: Vec2): DragSession {
+  const w = app.store.wall(id);
+  if (!w) return { move() {} };
+  const was = { a: { ...w.a }, b: { ...w.b } };
+  const reset = keepWall(app, id);
+  const from = Math.atan2(start.y - about.y, start.x - about.x);
+  let last = 0;
+  return {
+    move(p, e) {
+      let angle = Math.atan2(p.y - about.y, p.x - about.x) - from;
+      if (!e.ctrl) {
+        const step = e.shift ? Math.PI / 4 : Math.PI / 12;
+        angle = Math.round(angle / step) * step;
+      }
+      if (Math.abs(angle - last) < 1e-9) return;
+      last = angle;
+      const d = app.store.data;
+      reset(d);
+      const x = findWall(d, id);
+      if (!x) return;
+      turnWall(x, angle, about);
+      followTurnedWalls(d, new Map([[id, was]]));
+    },
+  };
+}
+
 /**
  * How far the Move handle moves a wall whose normal is `n` (Chief: Moving
  * Objects; Edit Handles for Walls): perpendicular to itself in steps of the
@@ -237,6 +285,30 @@ function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec
   if (!free && app.prefs.get('snapObjects') !== false && moved < STICKY_PX / Math.max(app.editor.zoom, 0.01)) return v(0, 0);
   return delta;
 }
+
+/**
+ * What the edit in progress did to walls: the walls it turned, with their
+ * ends before, and the walls it pasted. The rotations of a selection arrive
+ * one wall at a time, so their corners are kept once the whole edit is done
+ * (the normalizer below runs at the end of every commit and drag): the
+ * walls that stayed extend or contract along their own lines to stay joined
+ * (Make Parallel/Perpendicular, Transform, the rotate handle). Pasted
+ * copies that turn (Transform/Replicate) leave the walls they meet alone.
+ */
+let edit: { d: PlanData; turned: Map<string, { a: Vec2; b: Vec2 }>; pasted: Set<string> } | null = null;
+
+function editOf(d: PlanData): NonNullable<typeof edit> {
+  if (edit?.d !== d) edit = { d, turned: new Map(), pasted: new Set() };
+  return edit;
+}
+
+registerNormalizer((d) => {
+  const e = edit;
+  edit = null;
+  if (!e || e.d !== d) return;
+  for (const id of e.pasted) e.turned.delete(id);
+  followTurnedWalls(d, e.turned);
+});
 
 // ---------------------------------------------------------------------------
 // Entity type
@@ -286,16 +358,10 @@ registerEntityType({
   rotate(d, id, angle, about) {
     const w = findWall(d, id);
     if (!w) return;
-    const c = Math.cos(angle);
-    const s = Math.sin(angle);
-    const rot = (p: Vec2): Vec2 => {
-      const x = p.x - about.x;
-      const y = p.y - about.y;
-      return { x: Math.round((about.x + x * c - y * s) * 1000) / 1000, y: Math.round((about.y + x * s + y * c) * 1000) / 1000 };
-    };
-    w.a = rot(w.a);
-    w.b = rot(w.b);
-    rotateCurve(w, angle, about);
+    // Once the whole edit has turned its walls, the walls that stayed keep their corners with them (see `edit`).
+    const turned = editOf(d).turned;
+    if (!turned.has(id)) turned.set(id, { a: { ...w.a }, b: { ...w.b } });
+    turnWall(w, angle, about);
   },
   copy(app, id) {
     const w = app.store.wall(id);
@@ -325,7 +391,10 @@ registerEntityType({
     // The pasted wall may be split where it meets or crosses other walls.
     const pieces = addWallPieces(d, levelId, pa, pb, thickness, height, extra);
     if (!pieces.length) return null;
-    for (const p of pieces) applyOverrides(d, p.id, src.materials);
+    for (const p of pieces) {
+      applyOverrides(d, p.id, src.materials);
+      editOf(d).pasted.add(p.id);
+    }
     const u = norm(sub(pb, pa));
     for (const o of src.openings ?? []) {
       const at = add(pa, scale(u, o.offset));
@@ -340,12 +409,17 @@ registerEntityType({
   handles(app, id): Handle[] {
     const w = app.store.wall(id);
     if (!w) return [];
-    return [w.a, w.b].map((p) => ({
+    const ends: Handle[] = [w.a, w.b].map((p) => ({
       p: { ...p },
       kind: 'corner' as const,
       cursor: 'crosshair',
       drag: (a: App) => jointDrag(a, { ...p }),
     }));
+    if (w.curve) return ends;
+    // Chief's Rotate handle, beside the wall's middle (opposite its length dimension).
+    const mid = scale(add(w.a, w.b), 0.5);
+    const off = w.thickness / 2 + ROTATE_PX / Math.max(app.editor.zoom, 0.01);
+    return [...ends, { p: sub(mid, scale(perp(norm(sub(w.b, w.a))), off)), kind: 'rotate', drag: (a, start) => turnSession(a, id, mid, start) }];
   },
   drag(app, id, start) {
     const w = app.store.wall(id);

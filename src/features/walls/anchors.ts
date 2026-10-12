@@ -252,3 +252,64 @@ export function acrossWall(w: Pick<Wall, 'a' | 'b'>, delta: Vec2): Vec2 {
   const n = perp(norm(sub(w.b, w.a)));
   return roundPoint(scale(n, dot(delta, n)));
 }
+
+/**
+ * Keep the corners of walls that were turned in one edit (`turned`: each
+ * wall's ends before it turned) with the walls that stayed (Chief's Make
+ * Parallel/Perpendicular: "adjacent edges extend or contract to maintain
+ * contact"). At each corner where the turned walls end along one line, the
+ * walls that stayed extend or contract along their own lines to meet it and
+ * the turned walls' ends go to the same point; a turned wall that tees into
+ * a wall that stayed slides along it. Corners that cannot follow along lines
+ * are left where the turn put them. Doors and windows stay where they are
+ * (those in the turned walls where the turn put them).
+ */
+export function followTurnedWalls(d: PlanData, turned: Map<string, { a: Vec2; b: Vec2 }>): void {
+  const walls = new Map(d.walls.map((w) => [w.id, w]));
+  const moves: EndMove[] = [];
+  const done: { levelId: string; c: Vec2 }[] = [];
+  for (const [id, was] of turned) {
+    const w = walls.get(id);
+    if (!w || w.curve) continue;
+    for (const end of ['a', 'b'] as const) {
+      const c = was[end];
+      if (done.some((x) => x.levelId === w.levelId && samePoint(x.c, c))) continue;
+      done.push({ levelId: w.levelId, c });
+      // The turned walls that ended here, which must all end at one point on one line now.
+      const group: WallEnd[] = [];
+      for (const [gid, gwas] of turned) {
+        const g = walls.get(gid);
+        if (!g || g.levelId !== w.levelId) continue;
+        for (const e of ['a', 'b'] as const) if (samePoint(gwas[e], c)) group.push({ id: gid, end: e });
+      }
+      const q = w[end];
+      const u = norm(sub(q, w[otherEnd(end)]));
+      const inLine = group.every((e) => {
+        const g = walls.get(e.id)!;
+        return !g.curve && samePoint(g[e.end], q) && Math.abs(cross(norm(sub(g[e.end], g[otherEnd(e.end)])), u)) < PARALLEL;
+      });
+      if (!inLine) continue;
+      const corner = cornerOnLine(d, w.levelId, c, { p: q, u }, norm(sub(was[end], was[otherEnd(end)])), new Set(turned.keys()));
+      const p = corner?.point;
+      if (!corner || !p) continue;
+      // The turned walls extend or contract along their new line; none may vanish or turn around.
+      const ok = group.every((e) => {
+        const g = walls.get(e.id)!;
+        const far = g[otherEnd(e.end)];
+        return dot(sub(p, far), norm(sub(q, far))) >= MIN_PIECE;
+      });
+      if (!ok) continue;
+      for (const e of [...group, ...corner.ends]) moves.push({ ...e, to: p });
+    }
+  }
+  if (!moves.length) return;
+  const anchors = anchorOpenings(
+    d,
+    moves.map((m) => m.id),
+  );
+  for (const m of moves) {
+    const x = walls.get(m.id);
+    if (x) x[m.end] = { ...m.to };
+  }
+  restoreOpenings(d, anchors);
+}
