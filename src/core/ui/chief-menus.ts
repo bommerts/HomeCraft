@@ -510,8 +510,7 @@ const TERRAIN: MenuSpec[] = [
   M('&Road', []),
   M('Dri&veway', [I('&Straight Driveway', T('site-driveway')), I('S&pline Driveway', T('site-driveway-spline')), I('P&olyline Driveway', T('site-driveway-polyline'))]),
   M('Side&walk', [I('&Straight Sidewalk', T('site-sidewalk')), I('S&pline Sidewalk', T('site-sidewalk-spline')), I('P&olyline Sidewalk', T('site-sidewalk-polyline')), I('&Garden Path', T('site-path'))]),
-  I('Property &Line', T('site-property-line')),
-  I('Property Line by Beari&ngs…', 'site.propertyBearings'),
+  M('Property &Line', [I('Property &Line', T('site-property-line')), I('Property Line by &Bearings…', 'site.propertyBearings')]),
   S,
   M('Pl&ant', [I('Plant &Chooser…', 'plants.chooser'), I('Create Plant &Image…', 'plants.createImage'), I('&Grow All Plants…', 'plants.growth'), I('Plant &Library', 'plants.library'), I('Show &Hardiness Zones', 'plants.hardinessZones')]),
   M('Sprin&kler', []),
@@ -520,7 +519,8 @@ const TERRAIN: MenuSpec[] = [
 const CAD: MenuSpec[] = [
   M('&Points', [I('&Place Point', T('cad-point')), I('&Input Point…', 'cad.inputPoint'), I('Point &Marker', T('cad-point-marker')), I('&Delete Temporary Points', 'cad.deleteTempPoints')]),
   M('&Lines', [
-    I('&Draw Line', T('cad-line')),
+    // In a layout window the CAD tools draw on the layout page (Chief's layout has its own CAD).
+    I('&Draw Line', [T('cad-line'), 'layout.draw.line'], { pick: (app) => (isLayoutActive(app) ? 'layout.draw.line' : T('cad-line')) }),
     I('&Polyline', T('cad-polyline')),
     I('Line With &Arrow', T('cad-line-arrow')),
     I('&Input Line…', 'cad.inputLine'),
@@ -530,7 +530,10 @@ const CAD: MenuSpec[] = [
     X('Line Style Management'),
   ]),
   M('&Arcs', [I('&Draw Arc', T('cad-arc'))]),
-  M('&Boxes', [I('&Rectangular Polyline', T('cad-rect')), I('&Box', T('cad-box'))]),
+  M('&Boxes', [
+    I('&Rectangular Polyline', [T('cad-rect'), 'layout.draw.rect'], { pick: (app) => (isLayoutActive(app) ? 'layout.draw.rect' : T('cad-rect')) }),
+    I('&Box', T('cad-box')),
+  ]),
   M('&Circles', [I('&Circle', T('cad-circle')), I('Circle &About Center', T('cad-circle-center')), I('&Ellipse', T('cad-ellipse')), I('&Oval', T('cad-oval'))]),
   I('Spl&ine', T('cad-spline')),
   I('&Revision Cloud', T('revision-cloud')),
@@ -558,7 +561,7 @@ const CAD: MenuSpec[] = [
     X('Auto Story Pole Dimensions'),
   ]),
   M('&Text', [
-    I('&Text', T('text')),
+    I('&Text', [T('text'), 'layout.draw.text'], { pick: (app) => (isLayoutActive(app) ? 'layout.draw.text' : T('text')) }),
     I('&Rich Text', T('rich-text')),
     I('&Callout', T('callout')),
     I('&Marker', T('marker')),

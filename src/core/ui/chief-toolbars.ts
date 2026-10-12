@@ -326,7 +326,7 @@ const ROW1: RowSpec = [
   { id: 'standard', label: 'Standard', items: ['file.new', 'file.open', 'file.save', 'layout.print'] },
   { id: 'edit', label: 'Edit', items: ['edit.undo', 'edit.redo', 'edit.cut', 'edit.copy', 'edit.paste', 'edit.delete'] },
   { id: 'view', label: 'View', items: ['window-zoom', 'window.zoomIn', 'window.zoomOut', 'window.undoZoom', 'view.fit', 'window.fillBuilding', 'window-pan'] },
-  { id: 'floor', label: 'Floor', items: ['levels.down', { control: 'floor' }, 'levels.up', miss('tools.referenceDisplay', 'Reference Display')] },
+  { id: 'floor', label: 'Floor', items: ['levels.down', { control: 'floor' }, 'levels.up', 'levels.reference'] },
   { id: '3d', label: '3D', items: [F.camera, F.overview, F.section] },
   { id: 'layout', label: 'Layout', items: ['layout.sendToLayout'] },
   { id: 'snaps', label: 'Snaps', items: ['tools.objectSnaps', 'tools.angleSnaps', 'tools.gridSnaps'] },
@@ -442,6 +442,45 @@ export function placedIds(): Map<string, string> {
 /** The family a tool or command id belongs to (first match), for Tool Search paths and the palette. */
 export function familyOf(id: string): ParentSpec | undefined {
   return Object.values(FAMILIES).find((f) => f.children.some((c) => c === id));
+}
+
+/** The Child Tool Palette's family in a layout window: the layout page's own drawing and view tools. */
+export const LAYOUT_PALETTE: ParentSpec = {
+  family: 'family.layoutPage',
+  label: 'Layout Page Tools',
+  children: ['layout.draw.text', 'layout.draw.line', 'layout.draw.rect', 'layout.addImage', 'layout.addPlan', 'layout.add3d', 'layout.addSchedule', 'layout.refresh3d'],
+};
+
+const childId = (c: ChildSpec): string => (typeof c === 'string' ? c : c.id);
+
+/** Keys (in FAMILIES) of the families shown as parent buttons in a configuration's plan toolbars. */
+export function familiesInConfig(config: ToolbarConfigId): string[] {
+  const out: string[] = [];
+  for (const row of rowsFor(config, 'plan'))
+    for (const tb of row)
+      for (const it of tb.items)
+        if (isParent(it)) {
+          const k = Object.keys(FAMILIES).find((key) => FAMILIES[key].family === it.family);
+          if (k && !out.includes(k)) out.push(k);
+        }
+  return out;
+}
+
+/**
+ * The family the Child Tool Palette shows for the active tool [M p.159]:
+ * `current` while it already holds the tool, else the tool's family —
+ * preferring one on the current configuration's toolbars when a tool sits
+ * in several (Beam: Framing and Structure). Undefined for a tool in no
+ * family (Select Objects): the previous family stays.
+ */
+export function paletteFamilyFor(toolId: string, current: string, config: ToolbarConfigId): string | undefined {
+  if (!toolId || toolId === 'select') return undefined;
+  const has = (k: string): boolean => !!FAMILIES[k]?.children.some((c) => childId(c) === toolId);
+  if (has(current)) return current;
+  const keys = Object.keys(FAMILIES).filter(has);
+  if (!keys.length) return undefined;
+  const shown = familiesInConfig(config);
+  return keys.find((k) => shown.includes(k)) ?? keys[0];
 }
 
 /**

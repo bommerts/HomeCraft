@@ -9,7 +9,7 @@
 
 import type { App } from '../app';
 import { registerCommand, registerFeature, registerSidePanel, tools } from '../registry';
-import { familyOf, FAMILIES, isMissing, isRegistered, type ParentSpec } from './chief-toolbars';
+import { activeViewType, familyOf, FAMILIES, isMissing, isRegistered, LAYOUT_PALETTE, paletteFamilyFor, type ParentSpec, type ToolbarConfigId } from './chief-toolbars';
 import { hotkeyText } from './chief-hotkeys';
 import { iconFor } from './icons';
 import { popMenu } from './popmenu';
@@ -20,21 +20,46 @@ const PREF_KEY = 'toolPalette';
 
 interface PalettePrefs {
   view: 'grid' | 'list';
-  maintainWidth: boolean;
+  /**
+   * Maintain Width [M p.159]: the docked palette keeps its width when it
+   * shows another family (default), so the drawing area never shifts under
+   * the pointer. Off, it fits each family. (Stored as `keepWidth`; the old
+   * `maintainWidth` flag, saved as false for everyone, is ignored.)
+   */
+  keepWidth: boolean;
   family: string;
 }
 
 function prefs(app: App): PalettePrefs {
-  const p = app.prefs.get(PREF_KEY) as Partial<PalettePrefs> | undefined;
+  const p = app.prefs.get(PREF_KEY) as (Partial<PalettePrefs> & { maintainWidth?: unknown }) | undefined;
   return {
     view: p?.view === 'list' ? 'list' : 'grid',
-    maintainWidth: p?.maintainWidth === true,
+    keepWidth: p?.keepWidth !== false,
     family: typeof p?.family === 'string' ? p.family : 'wall',
   };
 }
 
 function setPrefs(app: App, patch: Partial<PalettePrefs>): void {
-  app.prefs.set(PREF_KEY, { ...prefs(app), ...patch });
+  const { view, keepWidth, family } = { ...prefs(app), ...patch };
+  app.prefs.set(PREF_KEY, { view, keepWidth, family });
+}
+
+function toolbarConfig(app: App): ToolbarConfigId {
+  const c = app.prefs.get('toolbarConfig');
+  return c === 'terrain' || c === 'extended' ? c : 'default';
+}
+
+/**
+ * The active tool changed (a toolbar button, a menu, a hotkey, Esc back to
+ * the previous tool): the palette shows that tool's family [M p.159]. Select
+ * Objects and tools in no family leave the previous family showing.
+ */
+export function followTool(app: App): void {
+  const cur = prefs(app);
+  const next = paletteFamilyFor(app.tool, cur.family, toolbarConfig(app));
+  if (!next || next === cur.family) return;
+  setPrefs(app, { family: next });
+  if (!cur.keepWidth) fitPalette(app);
 }
 
 /** The family key in FAMILIES for a ParentSpec. */
@@ -55,7 +80,7 @@ export function showPaletteFamily(app: App, spec: ParentSpec): void {
   setPrefs(app, { family: keyOf(spec) });
   const sw = app.ui.sideWindows;
   if (sw && !sw.isVisible?.(PALETTE_ID)) sw.show(PALETTE_ID);
-  if (!before.maintainWidth && before.family !== keyOf(spec)) fitPalette(app);
+  if (!before.keepWidth && before.family !== keyOf(spec)) fitPalette(app);
   app.ui.refreshPanels();
 }
 
@@ -69,7 +94,9 @@ function fitPalette(app: App): void {
 
 function render(app: App, host: HTMLElement): void {
   const p = prefs(app);
-  const spec = currentFamily(app);
+  // A layout window has its own tools; the Materials List has none [M p.1383].
+  const view = activeViewType(app);
+  const spec = view === 'layout' ? LAYOUT_PALETTE : currentFamily(app);
   const root = document.createElement('div');
   root.className = `ctp ctp-${p.view}`;
   const head = document.createElement('div');
@@ -89,7 +116,7 @@ function render(app: App, host: HTMLElement): void {
       { label: 'Fit Palette', run: () => fitPalette(app) },
       { label: 'Grid View', separator: true, checked: p.view === 'grid', run: () => setPrefs(app, { view: 'grid' }) },
       { label: 'List View', checked: p.view === 'list', run: () => setPrefs(app, { view: 'list' }) },
-      { label: 'Maintain Width', separator: true, checked: p.maintainWidth, run: () => setPrefs(app, { maintainWidth: !p.maintainWidth }) },
+      { label: 'Maintain Width', separator: true, checked: p.keepWidth, run: () => setPrefs(app, { keepWidth: !p.keepWidth }) },
     ]);
   });
   head.append(title, settings);
@@ -97,6 +124,15 @@ function render(app: App, host: HTMLElement): void {
   list.className = 'ctp-items';
   list.setAttribute('role', 'toolbar');
   list.setAttribute('aria-label', `${spec.label} tools`);
+  if (view === 'materials-list') {
+    title.textContent = 'Materials List';
+    const note = document.createElement('p');
+    note.className = 'ctp-note';
+    note.textContent = 'The Materials List has no child tools. Its commands are on the Materials List toolbar.';
+    root.append(head, note);
+    host.replaceChildren(root);
+    return;
+  }
   const face = lastUsedChild(spec.family);
   for (const ch of spec.children) {
     const id = typeof ch === 'string' ? ch : ch.id;
@@ -145,9 +181,11 @@ registerCommand({
 });
 
 // Drop Down mode closes the palette; switching back to Child Tool Palette opens it.
+// The palette follows the active tool's family however the tool was started.
 registerFeature({
   id: 'child-tool-palette',
   init(app) {
+    app.editor.onToolChange(() => followTool(app));
     let mode = toolbarMode(app);
     // In Drop Down mode the palette starts closed (the side windows are built after the features start).
     setTimeout(() => {

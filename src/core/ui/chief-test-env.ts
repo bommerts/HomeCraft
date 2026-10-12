@@ -27,4 +27,6 @@ export async function loadAllRegistries(): Promise<void> {
   await import('../../features');
   await import('./chief-commands');
   await import('../edit-tools-builtin');
+  // Commands main.ts adds after the features (Reference Display, Delete Objects, Input Line...).
+  await import('./plan-commands');
 }

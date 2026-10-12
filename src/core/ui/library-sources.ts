@@ -7,6 +7,7 @@
 
 import type { App } from '../app';
 import { itemThumbnail, startPlacing } from '../catalog';
+import { closestOnSegment } from '../geometry';
 import { catalog, commands, materialDefs, openingStyles, type OpeningStyle } from '../registry';
 import { formatLength } from '../units';
 import { startPlacingOpening } from '../../features/openings/index';
@@ -18,6 +19,7 @@ import { setActiveMaterial } from '../../features/materials/state';
 import { swatchURL } from '../../features/materials/thumbs';
 import { libraryItemActions } from '../../features/materials/user-library';
 import { materialPath, objectPath, openingPath, type LibItem } from './library-data';
+import { objectThumbnail3d } from './library-thumbs3d';
 
 /** Every library item, from the live registries. */
 export function collectItems(): LibItem[] {
@@ -100,7 +102,16 @@ export function fillThumb(host: HTMLElement, it: LibItem, size: number): void {
       const img = document.createElement('img');
       img.alt = '';
       img.width = img.height = size;
-      img.src = itemThumbnail(item, size);
+      // Small list rows keep the plan symbol; tiles and the preview show the rendered 3D model.
+      if (size < 32) img.src = itemThumbnail(item, size);
+      else {
+        const url = objectThumbnail3d(item, size, (u) => {
+          img.classList.remove('lb-thumb-pending');
+          img.src = u ?? itemThumbnail(item, size);
+        });
+        if (url === undefined) img.classList.add('lb-thumb-pending');
+        else img.src = url ?? itemThumbnail(item, size);
+      }
       host.append(img);
     } else if (it.kind === 'material') {
       const def = materialDefs.get(it.id);
@@ -156,17 +167,80 @@ function selectedOpenings(app: App): string[] {
   return app.selection.filter((r) => r.type === 'opening' && app.store.opening(r.id)).map((r) => r.id);
 }
 
+/** Selected library objects (furniture, fixtures, appliances, cabinets...): choosing an object replaces them. */
+export function selectedObjects(app: App): string[] {
+  const ids = new Set(app.store.data.objects.map((o) => o.id));
+  return app.selection.filter((r) => r.type === 'object' && ids.has(r.id)).map((r) => r.id);
+}
+
 export function replacesSelection(app: App, it: LibItem): boolean {
+  if (it.kind === 'object') return selectedObjects(app).length > 0;
   return (it.kind === 'door' || it.kind === 'window' || it.kind === 'doorway') && selectedOpenings(app).length > 0;
+}
+
+/** How many selected objects a library item of this kind would replace (Library Browser hint). */
+export function replaceCount(app: App, kind: LibItem['kind'] | 'any'): number {
+  if (kind === 'object') return selectedObjects(app).length;
+  if (kind === 'material') return 0;
+  if (kind === 'any') return selectedObjects(app).length + selectedOpenings(app).length;
+  return selectedOpenings(app).length;
+}
+
+/**
+ * Replace From Library for library objects [M p.996]: each selected object
+ * becomes the chosen item, keeping its position, rotation, mirroring, floor
+ * and layer; it takes the item's default size, height above the floor and
+ * options. An object whose back is against a wall keeps its back there.
+ */
+export function replaceObjects(app: App, ids: string[], itemId: string): number {
+  const item = catalog.get(itemId);
+  if (!item) return 0;
+  let n = 0;
+  app.store.commit((d) => {
+    for (const id of ids) {
+      const o = d.objects.find((x) => x.id === id);
+      if (!o) continue;
+      const level = d.levels.find((l) => l.id === o.levelId);
+      const front = { x: -Math.sin(o.rotation), y: Math.cos(o.rotation) };
+      const back = { x: o.x - front.x * (o.depth / 2), y: o.y - front.y * (o.depth / 2) };
+      const againstWall = d.walls.some((w) => {
+        if (w.levelId !== o.levelId) return false;
+        const c = closestOnSegment(back, w.a, w.b);
+        return c.t > 0 && c.t < 1 && Math.abs(c.d - w.thickness / 2) <= 1.5;
+      });
+      if (againstWall) {
+        o.x = Math.round((back.x + front.x * (item.depth / 2)) * 100) / 100;
+        o.y = Math.round((back.y + front.y * (item.depth / 2)) * 100) / 100;
+      }
+      o.catalogId = item.id;
+      o.width = item.width;
+      o.depth = item.depth;
+      o.height = item.height;
+      const mount = item.mount ?? 'floor';
+      o.elevation = mount === 'ceiling' && level ? Math.max(0, level.height - item.height) : item.elevation ?? 0;
+      if (item.defaultProps) o.props = JSON.parse(JSON.stringify(item.defaultProps)) as Record<string, unknown>;
+      else delete o.props;
+      delete o.label;
+      n++;
+    }
+  });
+  return n;
 }
 
 /**
  * Choose an item: the pointer becomes the item and clicks in the plan place
  * it (objects; doors and windows into walls), or the Material Painter picks
- * up the material. Esc or Select Objects stops.
+ * up the material. Esc or Select Objects stops. With objects (or doors and
+ * windows) selected, an item of that kind replaces them instead.
  */
 export function activateItem(app: App, it: LibItem): void {
   if (it.kind === 'object') {
+    const ids = selectedObjects(app);
+    if (ids.length) {
+      const n = replaceObjects(app, ids, it.id);
+      if (n) app.ui.toast(`Replaced ${n === 1 ? 'the selected object' : `${n} objects`} with ${it.name}.`, 'success');
+      return;
+    }
     startPlacing(app, it.id);
     return;
   }

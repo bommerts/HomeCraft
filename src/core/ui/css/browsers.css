@@ -357,6 +357,16 @@
   max-height: 100%;
 }
 
+/* A 3D thumbnail still being drawn: a quiet placeholder instead of a broken image. */
+img.lb-thumb-pending {
+  visibility: hidden;
+}
+
+.lb-thumb:has(> img.lb-thumb-pending),
+.lb-prev-pic:has(> img.lb-thumb-pending) {
+  background: linear-gradient(135deg, #fff 0%, #f1f1f1 50%, #fff 100%);
+}
+
 .lb-tile .lb-name {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -663,6 +673,62 @@
   height: 11px;
   border: 1px solid rgba(0, 0, 0, 0.35);
   vertical-align: middle;
+}
+
+/* Wider style columns (Line Style, Line Weight, Text Style). */
+.ald-table .c.w {
+  width: 56px;
+}
+
+.ald-table .ald-num {
+  font-variant-numeric: tabular-nums;
+  color: var(--text, #1a1a1a);
+}
+
+.ald-swatch.ald-fill.hatch {
+  background-image: repeating-linear-gradient(45deg, transparent 0 3px, rgba(0, 0, 0, 0.55) 3px 4px);
+}
+
+/* A short sample of the layer's line style. */
+.ald-line {
+  display: inline-block;
+  width: 34px;
+  height: 0;
+  border-top: 2px solid var(--text, #1a1a1a);
+  vertical-align: middle;
+}
+
+.ald-line.dashed {
+  border-top-style: dashed;
+}
+
+.ald-line.dotted {
+  border-top-style: dotted;
+}
+
+.ald-line.dash-dot {
+  border-top: none;
+  height: 2px;
+  background: repeating-linear-gradient(90deg, var(--text, #1a1a1a) 0 7px, transparent 7px 9px, var(--text, #1a1a1a) 9px 10px, transparent 10px 12px);
+}
+
+/* Layout Page Display Options: the page's layout views. */
+.ald-layout-note {
+  margin: 6px 8px;
+  color: var(--text-muted, #6b6b6b);
+  line-height: 1.4;
+}
+
+.ald-table.ald-layout-table td {
+  height: 26px;
+}
+
+.ald-table td select.fld-input {
+  width: 100%;
+  height: 22px;
+  padding: 0 2px;
+  line-height: 20px;
+  font-size: 12px;
 }
 
 .ald-buttons {

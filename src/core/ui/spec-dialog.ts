@@ -22,7 +22,7 @@ import { isDialogOpen } from './dialog';
 import { PaneledDialog, type PanelDef } from './paneled';
 import { collectSections, mergeSections } from './spec-merge';
 import { groupPanels, PLAN_PREVIEW_PANELS, specTitle } from './spec-panels';
-import { SpecPreview, type PreviewTechnique } from './spec-preview';
+import { SpecPreview, validTechnique, type PreviewTechnique } from './spec-preview';
 
 export { collectSections, mergeSections } from './spec-merge';
 
@@ -58,8 +58,14 @@ let current: SpecDialog | null = null;
 
 function defaultTechnique(app: App): PreviewTechnique {
   const v = app.prefs.get('dialogPreview');
-  return v === 'vector' ? 'vector' : previewTechnique;
+  if (v === 'vector') return 'vector';
+  const t = validTechnique(previewTechnique);
+  // The dialog preference names the starting technique; Plan View is only ever a panel's choice.
+  return t === 'plan' ? 'standard' : t;
 }
+
+const refKey = (r: EntityRef): string => `${r.type}:${r.id}`;
+const sameRefs = (a: EntityRef[], b: EntityRef[]): boolean => a.length === b.length && a.every((r, i) => refKey(r) === refKey(b[i]));
 
 /**
  * Fields as a Specification dialog shows them: no Delete buttons (Chief puts
@@ -78,12 +84,15 @@ class SpecDialog {
   private readonly unsubscribe: () => void;
   private done = false;
   private refs: EntityRef[];
+  /** The editor's selection when the dialog last looked (see onStoreChange). */
+  private lastSelection: EntityRef[];
 
   constructor(
     private readonly app: App,
     refs: EntityRef[],
   ) {
     this.refs = refs;
+    this.lastSelection = [...app.selection];
     const store = app.store;
     if (store.previewing) app.editor.cancelPending();
     store.beginTransaction();
@@ -154,7 +163,18 @@ class SpecDialog {
     window.clearTimeout(this.refreshTimer);
     this.refreshTimer = window.setTimeout(() => {
       if (this.done) return;
-      // An untagged room gets a new id when an edit gives it a tag: follow it.
+      // An edit inside the dialog can replace the edited objects and select the
+      // new ones (a room's Type creates its room tag, so "auto:..." becomes the
+      // tag): follow the selection, so the panels and the preview keep working.
+      const sel = this.app.selection;
+      if (!sameRefs(sel, this.lastSelection)) {
+        this.lastSelection = [...sel];
+        if (sel.length && !sameRefs(sel, this.refs) && sel.every((r) => exists(this.app, r))) {
+          this.refs = [...sel];
+          this.preview.setRefs(this.refs);
+        }
+      }
+      // An untagged room also gets a new id when an edit gives it a tag without selecting it: follow it.
       const live = this.refs.map((r) => (r.type === 'room' ? { type: 'room', id: this.app.store.room(r.id)?.id ?? r.id } : r)).filter((r) => exists(this.app, r));
       if (!live.length) {
         // The objects were deleted from inside the dialog (e.g. an action button): keep that.
@@ -166,7 +186,7 @@ class SpecDialog {
         this.preview.setRefs(live);
       }
       this.dlg.refresh();
-      this.preview.rebuild();
+      this.preview.scheduleRebuild();
     }, 0);
   }
 

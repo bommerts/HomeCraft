@@ -12,9 +12,15 @@
 
 import './css/browsers.css';
 import type { App } from '../app';
-import type { Prim } from '../drawing';
+import { layersOf } from '../edit-tools-builtin';
 import { newId, registerHeavyKey } from '../model';
 import { layers, registerDrawer, registerSidePanel, type Layer } from '../registry';
+import { formatLength } from '../units';
+import { popMenu } from './popmenu';
+import { activeViewType } from './chief-toolbars';
+import { planInventory, type Inventory, type LayerUse } from './plan-inventory';
+import { ITEM_LABELS } from '../../features/layout/model';
+import { currentSheet, editLayout, onLayoutState, selectedItem, selectItem } from '../../features/layout/state';
 
 declare module '../model' {
   interface PlanData {
@@ -83,43 +89,65 @@ registerDrawer({
   },
 });
 
-/** Entities with primitives on a layer in the current plan display list. */
+/** Entities with primitives on a layer (any floor, displayed or not). */
 function refsOnLayer(app: App, layerId: string): Set<string> {
   const out = new Set<string>();
-  for (const p of app.editor.prims) if (p.layer === layerId && p.ref) out.add(`${p.ref.type}:${p.ref.id}`);
+  for (const [k, e] of planInventory(app).entities) if (e.layers.includes(layerId)) out.add(k);
   return out;
 }
 
 interface LayerStats {
-  count: Map<string, number>;
-  color: Map<string, string>;
+  /** Layer -> its use (objects on all floors, primitives, style). Layers the plan does not use are absent. */
+  use: Map<string, LayerUse>;
   selected: Set<string>;
 }
 
-/** Use counts and representative colours from the plan's (cached) screen display list; layers of the selection. */
+/**
+ * In-use layers, their styles and the layers of the selection, from the
+ * plan's inventory (every floor, whether or not the layer is displayed):
+ * Chief's Used column means the layer holds objects [M p.206].
+ */
 function stats(app: App): LayerStats {
-  const count = new Map<string, number>();
-  const color = new Map<string, string>();
-  const selected = new Set<string>();
-  const sel = new Set(app.selection.map((r) => `${r.type}:${r.id}`));
-  let prims: Prim[] = [];
+  let inv: Inventory;
   try {
-    prims = app.editor.prims;
-  } catch {
-    prims = [];
+    inv = planInventory(app);
+  } catch (err) {
+    console.warn('Layer statistics failed', err);
+    return { use: new Map(), selected: new Set() };
   }
-  for (const p of prims) {
-    count.set(p.layer, (count.get(p.layer) ?? 0) + 1);
-    if (!color.has(p.layer)) {
-      const c = 'stroke' in p && p.stroke ? p.stroke.color : 'color' in p && typeof p.color === 'string' ? p.color : 'fill' in p && typeof p.fill === 'string' ? p.fill : undefined;
-      if (c && c !== 'none' && c !== 'transparent') color.set(p.layer, c);
-    }
-    if (p.ref && sel.has(`${p.ref.type}:${p.ref.id}`)) selected.add(p.layer);
-  }
-  return { count, color, selected };
+  const selected = new Set<string>();
+  for (const r of app.selection) for (const l of inv.entities.get(`${r.type}:${r.id}`)?.layers ?? []) selected.add(l);
+  // Selected objects that draw nothing (or only on hidden helper layers) still name their layer.
+  for (const r of app.selection) for (const l of layersOf(app, r)) selected.add(l);
+  return { use: inv.layers, selected };
 }
 
-type SortKey = 'name' | 'used' | 'disp' | 'lock' | 'd3';
+/** Optional columns of the layer table (Chief's Columns submenu). */
+const COLUMNS = [
+  { id: 'color', label: 'Color' },
+  { id: 'fill', label: 'Fill' },
+  { id: 'lineStyle', label: 'Line Style' },
+  { id: 'weight', label: 'Line Weight' },
+  { id: 'textStyle', label: 'Text Style' },
+  { id: 'd3', label: '3D' },
+] as const;
+type ColumnId = (typeof COLUMNS)[number]['id'];
+
+function shownColumns(app: App): Set<ColumnId> {
+  const p = app.prefs.get('layerColumns');
+  const hidden = new Set(Array.isArray(p) ? (p as string[]) : []);
+  return new Set(COLUMNS.map((c) => c.id).filter((id) => !hidden.has(id)));
+}
+
+function toggleColumn(app: App, id: ColumnId): void {
+  const p = app.prefs.get('layerColumns');
+  const hidden = new Set(Array.isArray(p) ? (p as string[]) : []);
+  if (hidden.has(id)) hidden.delete(id);
+  else hidden.add(id);
+  app.prefs.set('layerColumns', [...hidden]);
+}
+
+type SortKey = 'name' | 'used' | 'disp' | 'lock' | 'color' | 'fill' | 'lineStyle' | 'weight' | 'textStyle' | 'd3';
 
 class LayersWindow {
   readonly root = h('div', 'ald');
@@ -136,7 +164,85 @@ class LayersWindow {
     if (this.root.parentElement !== host) host.replaceChildren(this.root);
     // Keep focus in the name filter while typing.
     if (this.root.contains(document.activeElement) && document.activeElement?.tagName === 'INPUT' && (document.activeElement as HTMLInputElement).type === 'search') return;
-    this.build();
+    // A layout window shows its page's views and their layer sets, not the plan's layers.
+    if (activeViewType(this.app) === 'layout') this.buildLayout();
+    else this.build();
+  }
+
+  /**
+   * Layout Page Display Options: the current page's layout views; a plan
+   * view draws with its own layer set (Chief: each view sent to layout
+   * keeps the layer set of its saved plan view).
+   */
+  private buildLayout(): void {
+    const app = this.app;
+    const root = this.root;
+    root.replaceChildren();
+    const sheet = currentSheet(app);
+    const top = h('div', 'ald-top');
+    top.append(h('div', 'ald-props-head', `Layout Page Display Options${sheet ? ` — ${sheet.number} ${sheet.name}`.trimEnd() : ''}`));
+    root.append(top);
+    if (!sheet) {
+      root.append(h('p', 'ald-layout-note', 'This layout has no pages yet. Send a view to layout or create the default pages.'));
+      return;
+    }
+    const wrap = h('div', 'ald-table-wrap');
+    const table = h('table', 'ald-table ald-layout-table');
+    const head = h('tr');
+    head.append(h('th', '', 'Layout View'), h('th', '', 'Type'), h('th', '', 'Layer Set'));
+    const thead = h('thead');
+    thead.append(head);
+    const tbody = h('tbody');
+    const sel = selectedItem(app);
+    const sets = [{ value: '', label: 'Active layer set' }, ...app.store.data.layerSets.map((s) => ({ value: s.id, label: s.name }))];
+    for (const it of sheet.items) {
+      const tr = h('tr', sel?.id === it.id ? 'selected' : '');
+      const title = 'title' in it && typeof it.title === 'string' && it.title ? it.title : ITEM_LABELS[it.kind];
+      const name = h('td', 'ald-name', title);
+      name.title = title;
+      name.addEventListener('click', () => {
+        selectItem(it.id);
+        this.buildLayout();
+      });
+      const ls = h('td');
+      if (it.kind === 'plan') {
+        const s = h('select', 'fld-input');
+        for (const o of sets) {
+          const opt = h('option', '', o.label);
+          opt.value = o.value;
+          s.append(opt);
+        }
+        s.value = it.layerSetId ?? '';
+        s.setAttribute('aria-label', `${title} — layer set`);
+        s.addEventListener('keydown', (e) => e.stopPropagation());
+        s.addEventListener('change', () => {
+          const v = s.value;
+          editLayout(app, (l) => {
+            for (const sh of l.sheets)
+              for (const x of sh.items)
+                if (x.id === it.id && x.kind === 'plan') {
+                  if (v) x.layerSetId = v;
+                  else delete x.layerSetId;
+                }
+          });
+          s.blur();
+        });
+        ls.append(s);
+      } else ls.append(h('span', 'muted', '—'));
+      tr.append(name, h('td', '', ITEM_LABELS[it.kind]), ls);
+      tbody.append(tr);
+    }
+    if (!sheet.items.length) {
+      const tr = h('tr');
+      const td = h('td', 'lb-empty', 'This page is empty.');
+      td.colSpan = 3;
+      tr.append(td);
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    wrap.append(table);
+    root.append(wrap);
+    root.append(h('p', 'ald-layout-note', 'Plan views on a layout page draw with their own layer set. Return to the Floor Plan tab to change which layers each set displays.'));
   }
 
   private build(): void {
@@ -211,7 +317,26 @@ class LayersWindow {
       });
       return th;
     };
-    head.append(col('name', 'Name', 'Layer name', ''), col('used', 'Used', 'Objects on this floor use the layer'), col('disp', 'Disp', 'Display in plan view'), col('lock', 'Lock', 'Locked: objects cannot be selected'), h('th', 'c', 'Color'), col('d3', '3D', 'Display in 3D views (ours)'));
+    const cols = shownColumns(app);
+    // The name column keeps room to read; the table scrolls sideways in a narrow window.
+    const wide = ['lineStyle', 'weight', 'textStyle'].filter((c) => cols.has(c as ColumnId)).length;
+    table.style.minWidth = `${150 + (3 + cols.size - wide) * 34 + wide * 56}px`;
+    head.append(col('name', 'Name', 'Layer name', ''), col('used', 'Used', 'In use: objects in the plan are on this layer (any floor)'), col('disp', 'Disp', 'Display in plan view'), col('lock', 'Lock', 'Locked: objects cannot be selected'));
+    if (cols.has('color')) head.append(col('color', 'Color', 'Line color'));
+    if (cols.has('fill')) head.append(col('fill', 'Fill', 'Fill style'));
+    if (cols.has('lineStyle')) head.append(col('lineStyle', 'Line Style', 'Line style', 'c w'));
+    if (cols.has('weight')) head.append(col('weight', 'Line Wt', 'Line weight', 'c w'));
+    if (cols.has('textStyle')) head.append(col('textStyle', 'Text Style', 'Text style (character height)', 'c w'));
+    if (cols.has('d3')) head.append(col('d3', '3D', 'Display in 3D views'));
+    // Right-click the header for the Columns submenu [M p.211].
+    head.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      popMenu(
+        e.clientX,
+        e.clientY,
+        COLUMNS.map((c) => ({ label: c.label, checked: cols.has(c.id), run: () => toggleColumn(app, c.id) })),
+      );
+    });
     const thead = h('thead');
     thead.append(head);
     const tbody = h('tbody');
@@ -252,12 +377,19 @@ class LayersWindow {
     props.append(h('div', 'ald-props-head', 'Properties for Selected Layer'));
     if (one) {
       const t = h('table', 'lb-details');
+      const use = st.use.get(one.id);
+      const style = use?.style ?? {};
       const rows: [string, string][] = [
         ['Name', one.name],
         ['Group', one.group ?? 'Other'],
         ['Display', app.isLayerVisible(one.id) ? 'On' : 'Off'],
         ['Lock', isLayerLocked(app, one.id) ? 'Locked' : 'Unlocked'],
-        ['Objects', String(st.count.get(one.id) ?? 0)],
+        ['Objects', use ? `${use.objects} in the plan${use.objects !== use.objectsHere ? `, ${use.objectsHere} on this floor` : ''}` : 'None'],
+        ['Line Color', style.color ?? '—'],
+        ['Fill Style', fillText(style)],
+        ['Line Style', style.lineStyle ?? '—'],
+        ['Line Weight', style.weight !== undefined ? weightText(style.weight) : '—'],
+        ['Text Style', style.textSize !== undefined ? textStyleText(style.textSize) : '—'],
       ];
       for (const [k, v] of rows) {
         const tr = h('tr');
@@ -274,15 +406,26 @@ class LayersWindow {
     const list = layers.all().filter((l) => (!q || l.name.toLowerCase().includes(q)) && (!followSel || st.selected.has(l.id)));
     const app = this.app;
     const val = (l: Layer): number | string => {
+      const style = st.use.get(l.id)?.style ?? {};
       switch (this.sort.key) {
         case 'name':
           return l.name.toLowerCase();
         case 'used':
-          return st.count.get(l.id) ? 0 : 1;
+          return st.use.get(l.id)?.objects ? 0 : 1;
         case 'disp':
           return app.isLayerVisible(l.id) ? 0 : 1;
         case 'lock':
           return isLayerLocked(app, l.id) ? 0 : 1;
+        case 'color':
+          return style.color ?? '~';
+        case 'fill':
+          return fillText(style);
+        case 'lineStyle':
+          return style.lineStyle ?? '~';
+        case 'weight':
+          return style.weight ?? 999;
+        case 'textStyle':
+          return style.textSize ?? 999;
         case 'd3':
           return l.has3d ? (app.isLayerVisible3d(l.id) ? 0 : 1) : 2;
       }
@@ -299,10 +442,11 @@ class LayersWindow {
     const app = this.app;
     tbody.replaceChildren();
     const list = this.visibleLayers(st, followSel);
+    const cols = shownColumns(app);
     if (!list.length) {
       const tr = h('tr');
       const td = h('td', 'lb-empty', 'No layers match.');
-      td.colSpan = 6;
+      td.colSpan = 4 + cols.size;
       tr.append(td);
       tbody.append(tr);
       return;
@@ -323,12 +467,14 @@ class LayersWindow {
         this.find();
       });
       const used = h('td', 'c');
-      const n = st.count.get(l.id) ?? 0;
+      const use = st.use.get(l.id);
+      const n = use?.objects ?? 0;
       if (n) {
         const dot = h('span', 'ald-used');
-        dot.title = `${n} drawing item${n === 1 ? '' : 's'} on this floor`;
+        dot.title = `In use: ${n} object${n === 1 ? '' : 's'} in the plan${use && use.objectsHere !== n ? ` (${use.objectsHere} on this floor)` : ''}`;
         used.append(dot);
       }
+      const style = use?.style ?? {};
       const cb = (checked: boolean, label: string, fn: (v: boolean) => void, cls = ''): HTMLElement => {
         const cell = h('td', `c ${cls}`.trim());
         const i = h('input');
@@ -345,37 +491,67 @@ class LayersWindow {
         cell.append(i);
         return cell;
       };
-      const color = h('td', 'c');
-      const c = st.color.get(l.id);
-      if (c) {
-        const sw = h('span', 'ald-swatch');
-        sw.style.background = c;
-        sw.title = c;
-        color.append(sw);
-      }
       tr.append(
         name,
         used,
         cb(app.isLayerVisible(l.id), `${l.name} — display in plan`, (v) => setLayerVisible(app, l.id, v)),
         cb(isLayerLocked(app, l.id), `${l.name} — lock`, (v) => setLayerLocked(app, l.id, v), 'ald-lock'),
-        color,
-        l.has3d ? cb(app.isLayerVisible3d(l.id), `${l.name} — display in 3D`, (v) => setLayerVisible(app, l.id, v, true)) : h('td', 'c muted', '—'),
       );
+      if (cols.has('color')) {
+        const color = h('td', 'c');
+        if (style.color) {
+          const sw = h('span', 'ald-swatch');
+          sw.style.background = style.color;
+          sw.title = style.color;
+          color.append(sw);
+        }
+        tr.append(color);
+      }
+      if (cols.has('fill')) {
+        const fill = h('td', 'c');
+        if (style.fill || style.hatch) {
+          const sw = h('span', `ald-swatch ald-fill${style.hatch ? ' hatch' : ''}`);
+          if (style.fill) sw.style.background = style.fill;
+          sw.title = fillText(style);
+          fill.append(sw);
+        }
+        tr.append(fill);
+      }
+      if (cols.has('lineStyle')) {
+        const ls = h('td', 'c w');
+        if (style.lineStyle) {
+          const sample = h('span', `ald-line ${style.lineStyle.toLowerCase()}`);
+          sample.title = style.lineStyle;
+          ls.append(sample);
+        }
+        tr.append(ls);
+      }
+      if (cols.has('weight')) tr.append(h('td', 'c w ald-num', style.weight !== undefined ? weightText(style.weight) : ''));
+      if (cols.has('textStyle')) tr.append(h('td', 'c w ald-num', style.textSize !== undefined ? textStyleText(style.textSize) : ''));
+      if (cols.has('d3')) tr.append(l.has3d ? cb(app.isLayerVisible3d(l.id), `${l.name} — display in 3D`, (v) => setLayerVisible(app, l.id, v, true)) : h('td', 'c muted', '—'));
       tbody.append(tr);
     }
   }
 
+  /** Find Objects on Layer(s): select them on this floor, else on the first floor that has some. */
   private find(): void {
     const app = this.app;
     const want = this.selectedRows;
-    const refs = new Map<string, { type: string; id: string }>();
-    for (const p of app.editor.prims) if (want.has(p.layer) && p.ref) refs.set(`${p.ref.type}:${p.ref.id}`, p.ref);
-    if (!refs.size) {
-      app.ui.toast('Nothing on the selected layer(s) on this floor.');
+    const byLevel = new Map<string, { type: string; id: string }[]>();
+    for (const e of planInventory(app).entities.values()) {
+      if (!e.layers.some((l) => want.has(l))) continue;
+      if (want.size && [...want].every((l) => isLayerLocked(app, l))) continue;
+      for (const lv of e.levels) byLevel.set(lv, [...(byLevel.get(lv) ?? []), e.ref]);
+    }
+    const level = byLevel.has(app.levelId) ? app.levelId : app.store.data.levels.map((l) => l.id).find((id) => byLevel.has(id));
+    if (!level) {
+      app.ui.toast('No objects are on the selected layer(s).');
       return;
     }
+    if (!app.isLayerVisible([...want][0]) && want.size === 1) app.ui.toast('That layer is turned off: its objects are selected but not displayed.');
     app.views.activate('plan');
-    app.select([...refs.values()]);
+    if (level !== app.levelId) app.setLevel(level);
+    app.select(byLevel.get(level)!);
   }
 
   private async newSet(copy: boolean): Promise<void> {
@@ -423,6 +599,20 @@ class LayersWindow {
   }
 }
 
+function fillText(s: { fill?: string; hatch?: boolean }): string {
+  if (s.hatch) return s.fill ? 'Pattern + Solid' : 'Pattern';
+  return s.fill ? 'Solid' : 'None';
+}
+
+/** Line weight as Chief shows it: px on screen, 1/100" printed (weight × 0.25 mm). */
+function weightText(px: number): string {
+  return String(Math.round(px * 10));
+}
+
+function textStyleText(size: number): string {
+  return formatLength(size);
+}
+
 let win: LayersWindow | null = null;
 
 registerSidePanel({
@@ -432,7 +622,13 @@ registerSidePanel({
   order: 10,
   dock: 'right',
   render(app, host) {
-    win ??= new LayersWindow(app);
+    if (!win) {
+      win = new LayersWindow(app);
+      // Layout pages and their selection change outside the plan store.
+      onLayoutState(() => {
+        if (activeViewType(app) === 'layout') app.ui.refreshPanels();
+      });
+    }
     win.render(host);
   },
 });
