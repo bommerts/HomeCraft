@@ -1321,11 +1321,14 @@ Everything in this subsection is [M p.20–24] unless tagged.
   - "Moldings" → Moldings (also the target of `moldings.editSelected`)
   - "Materials" → Materials
   - "Label" → Label
-- Cabinet
-  - "Cabinet" → General
-  - "Doors/Drawers" → Door/Drawer
-  - "Countertop" → Front/Sides/Back
-  - "Materials" → Materials
+- Cabinet (the cabinets feature names its panels itself)
+  - "Cabinet", "Countertop", "Backsplash", "Toe Kick", "Options" → General
+  - "Box Construction" → Box Construction
+  - "Face Items" (face item editor), "Show Open" → Front/Sides/Back
+  - "Doors & Drawers" → Door/Drawer
+  - "Moldings" (crown, light rail, base molding) → Moldings
+  - "Finish" → Materials
+  - "Label" → Label
 - Object
   - "Object" → General
   - "Light" → Light Data
