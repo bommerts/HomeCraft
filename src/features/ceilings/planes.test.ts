@@ -42,7 +42,7 @@ describe('ceiling planes', () => {
     const app = fakeApp(plan());
     const p = drawPlane(app, 4);
     expect(p).toBeDefined();
-    expect(p.up).toEqual({ x: -0, y: 1 });
+    expect(p.up).toEqual({ x: 0, y: 1 });
     expect(p.depth).toBeCloseTo(138);
     expect(p.height).toBe(96);
     expect(p.pitch).toBe(4);
@@ -100,6 +100,27 @@ describe('ceiling planes', () => {
     expect(Math.max(...piece.outline!.map((q) => q.y))).toBeCloseTo(72);
     expect(draftCeilingPlane({ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 40, y: -50 })).toEqual({ up: { x: 0, y: -1 }, depth: 50 });
     expect(draftCeilingPlane({ x: 0, y: 0 }, { x: 3, y: 0 }, { x: 40, y: -50 })).toBeNull();
+  });
+
+  it('survives a save/load round trip with the room structure settings', () => {
+    const app = fakeApp(plan());
+    drawPlane(app, 5);
+    const room = app.store.rooms('L1')[0];
+    app.store.commit((d) => {
+      const tag = d.roomTags.find((t) => t.id === room.tag!.id)!;
+      tag.structure = { floorOffset: -6, floorFinish: 1.5 };
+      tag.roofOver = false;
+      tag.ceiling!.finish = 4;
+    });
+    const app2 = fakeApp(JSON.parse(JSON.stringify(app.store.data)));
+    const t2 = app2.store.rooms('L1')[0].tag!;
+    expect(t2.structure).toEqual({ floorOffset: -6, floorFinish: 1.5 });
+    expect(t2.roofOver).toBe(false);
+    expect(t2.ceiling?.finish).toBe(4);
+    expect(app2.store.data.ceilingPlanes).toEqual(app.store.data.ceilingPlanes);
+    const r = resolveCeiling(app2, app2.store.rooms('L1')[0]);
+    expect(r.ceilingPlanes).toBe(1);
+    expect(r.spec.finish).toBe(4);
   });
 
   it('validates loaded planes', () => {

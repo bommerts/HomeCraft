@@ -394,7 +394,9 @@ export function draftCeilingPlane(a: Vec2, b: Vec2, c: Vec2): { up: Vec2; depth:
     up = scale(up, -1);
     depth = -depth;
   }
-  return depth >= 6 ? { up, depth: Math.round(depth * 1000) / 1000 } : null;
+  // No negative zeros in saved data.
+  const z = (x: number): number => (Math.abs(x) < 1e-12 ? 0 : x);
+  return depth >= 6 ? { up: { x: z(up.x), y: z(up.y) }, depth: Math.round(depth * 1000) / 1000 } : null;
 }
 
 /** Ceiling height at the baseline: the ceiling of the room just inside it, else the level's height. */
