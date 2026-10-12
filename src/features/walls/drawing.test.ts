@@ -21,7 +21,7 @@ import type { App } from '../../core/app';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { closestOnSegment, lerp, type Vec2 } from '../../core/geometry';
 import { addWallPieces, emptyPlan, type Wall } from '../../core/model';
-import { tools, type EntityRef, type SnapOptions, type Tool, type ToolPointer } from '../../core/registry';
+import { commands, tools, type EntityRef, type SnapOptions, type Tool, type ToolPointer } from '../../core/registry';
 import { openSpecDialog } from '../../core/ui/spec-dialog';
 import { formatLength } from '../../core/units';
 import { defaultType } from '../wall-types/logic';
@@ -393,6 +393,42 @@ describe('curved wall tools (Chief: Start/End/On Arc)', () => {
     const facets = t.app.store.wallsOn(t.app.levelId).filter((w) => w.curve);
     expect(facets.length).toBeGreaterThan(1);
     expect(Math.min(...facets.flatMap((w) => [w.a.y, w.b.y]))).toBeGreaterThanOrEqual(200);
+  });
+
+  it('ends the wall being bent on a floor change (Up One Floor) and on cancel, so none is built from the old floor’s ends', async () => {
+    const router = await import('../../core/ui/chief-hotkeys');
+    for (const id of ['curved-wall', 'curved-interior-wall', 'curved-foundation-wall', 'curved-half-wall']) {
+      const t = await wallEditor();
+      t.app.store.commit((d) => {
+        d.levels.push({ ...d.levels[0], id: 'L-up', name: 'Floor 2' });
+      });
+      const floor1 = t.app.levelId;
+      // App's onLevelChange (main.ts): its listeners run once setLevel has changed the floor.
+      const fns: (() => void)[] = [];
+      const set = t.app.setLevel;
+      const app = t.app as App & { onLevelChange(fn: () => void): void };
+      app.onLevelChange = (fn) => fns.push(fn);
+      app.setLevel = (level: string) => {
+        const was = t.app.levelId;
+        set(level);
+        if (t.app.levelId !== was) for (const fn of fns) fn();
+      };
+      app.runCommand = (cmd: string) => void commands.get(cmd)?.run(t.app);
+      router.installChiefHotkeys(t.app);
+      t.setTool(id);
+      t.drag(P(0, 0), P(240, 0));
+      // The bend stage holds no button, so Shift+N goes through.
+      router.routeKey(t.app, { key: 'N', code: 'KeyN', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false, repeat: false, isComposing: false, target: null, preventDefault() {}, stopPropagation() {}, getModifierState: () => false } as unknown as KeyboardEvent);
+      expect(t.app.levelId).toBe('L-up');
+      t.click(P(120, 60));
+      expect(t.app.store.wallsOn('L-up')).toEqual([]);
+      expect(t.app.store.wallsOn(floor1)).toEqual([]);
+      // Cancel (two mouse buttons) ends it too.
+      t.drag(P(0, 0), P(240, 0));
+      tool(t).cancel!(t.app);
+      t.click(P(120, 60));
+      expect(t.app.store.wallsOn('L-up')).toEqual([]);
+    }
   });
 
   it('a drag on empty space while a wall is selected only deselects', async () => {

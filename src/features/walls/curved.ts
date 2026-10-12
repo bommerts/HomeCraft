@@ -322,6 +322,8 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
     end: null as Vec2 | null,
     mouse: null as Vec2 | null,
     press: null as Vec2 | null,
+    /** The floor the wall is drawn on. */
+    levelId: '',
   };
   const kindOf = (): string => opts.kind ?? opts.settings.kind;
   const reset = (): void => {
@@ -329,6 +331,10 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
     st.end = null;
     st.mouse = null;
     st.press = null;
+  };
+  /** Drawing ends on another floor: no wall is built from ends picked on the floor left behind. */
+  const checkLevel = (app: App): void => {
+    if (st.start && st.levelId !== app.levelId) reset();
   };
   const sizes = (app: App): { thickness: number; height: number } => toolSizes(app, kindOf(), opts.settings, opts.defaults);
   const arcNow = (): Arc | null => (st.start && st.end && st.mouse ? arcThrough(st.start, st.end, st.mouse) : null);
@@ -369,7 +375,10 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
           ? 'Release at the end of the curved wall. Esc cancels.'
           : 'Move to bend the wall and click to place it (a point the arc passes through). Esc cancels.',
     deactivate: () => reset(),
+    // Two mouse buttons, or a floor change (after the floor has changed): the wall being drawn is dropped.
+    cancel: () => reset(),
     pointerDown(app, e) {
+      checkLevel(app);
       if (e.button === 2) {
         reset();
         return;
@@ -381,17 +390,20 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
         st.start = p;
         st.mouse = p;
         st.press = e.screen;
+        st.levelId = app.levelId;
         return;
       }
       if (!st.end) return;
       st.mouse = e.p;
       commit(app);
     },
-    pointerMove(_app, e) {
+    pointerMove(app, e) {
+      checkLevel(app);
       st.mouse = st.end ? e.p : snapOf(e);
     },
     // Chief's Start/End/On Arc: drag from the start to the end, release, then click to bend.
     pointerUp(app, e) {
+      checkLevel(app);
       const press = st.press;
       st.press = null;
       if (!press || !st.start || st.end || e.button !== 0) return;
