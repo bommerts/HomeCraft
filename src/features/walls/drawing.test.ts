@@ -1,0 +1,435 @@
+// Drawing walls the way Chief does, through a real PlanEditor
+// (core/editor-test-env): click and drag draws one wall, a plain click
+// selects walls, right-drag / Alt start continuous drawing, typed lengths and
+// Enter Coordinates end a drag, the Status Bar shows length and angle, and
+// the Exterior / Interior tools keep their Wall Type.
+
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('../../core/ui/spec-dialog', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../core/ui/spec-dialog')>()),
+  openSpecDialog: vi.fn(),
+}));
+
+import type { App } from '../../core/app';
+import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
+import { closestOnSegment, lerp, type Vec2 } from '../../core/geometry';
+import { tools, type EntityRef, type SnapOptions, type Tool, type ToolPointer } from '../../core/registry';
+import { openSpecDialog } from '../../core/ui/spec-dialog';
+import { formatLength } from '../../core/units';
+import { defaultType } from '../wall-types/logic';
+
+const P = (x: number, y: number): Vec2 => ({ x, y });
+const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+
+type Picker = { pickAt?: (p: Vec2, filter?: (r: EntityRef) => boolean) => EntityRef | null };
+type DrawingTool = Tool & { rightDrag?: boolean; cancel?(app: App): void };
+
+/**
+ * pickAt belongs to the editor (the object a click selects). Where the
+ * editor lacks it, a stand-in: the wall whose centreline is nearest p within
+ * 12 screen pixels.
+ */
+function withPickAt(t: TestEditor): void {
+  const ed = t.editor as unknown as Picker;
+  ed.pickAt ??= (p, filter) => {
+    let best: EntityRef | null = null;
+    let bestD = 12 / t.editor.zoom;
+    for (const w of t.app.store.wallsOn(t.app.levelId)) {
+      const ref = { type: 'wall', id: w.id };
+      if (filter && !filter(ref)) continue;
+      const d = closestOnSegment(p, w.a, w.b).d;
+      if (d < bestD) {
+        best = ref;
+        bestD = d;
+      }
+    }
+    return best;
+  };
+}
+
+/** A test editor with the Straight Exterior Wall tool active. */
+async function wallEditor(opts: { zoom?: number } = {}): Promise<TestEditor> {
+  const t = await createTestEditor(opts);
+  withPickAt(t);
+  t.setTool('wall');
+  return t;
+}
+
+const tool = (t: TestEditor): DrawingTool => tools.get(t.app.tool)! as DrawingTool;
+const ids = (t: TestEditor): string[] => t.app.store.wallsOn(t.app.levelId).map((w) => w.id);
+
+/** A ToolPointer at plan point p, for calling a tool the way the editor does. */
+function ptr(t: TestEditor, p: Vec2, o: { button?: number; alt?: boolean; shift?: boolean; ctrl?: boolean } = {}): ToolPointer {
+  return { p, screen: t.editor.planToScreen(p), button: o.button ?? 0, shift: !!o.shift, ctrl: !!o.ctrl, alt: !!o.alt, snap: (opts) => t.editor.snap(p, opts) };
+}
+
+/** A right-button drag from a to b as the editor hands it to a tool with `rightDrag`: press point, moves, release (button 2). */
+function rightDrag(t: TestEditor, a: Vec2, b: Vec2): void {
+  const tl = tool(t);
+  tl.pointerDown?.(t.app, ptr(t, a, { button: 2 }));
+  for (let i = 1; i <= 4; i++) tl.pointerMove?.(t.app, ptr(t, lerp(a, b, i / 4)));
+  tl.pointerUp?.(t.app, ptr(t, b, { button: 2 }));
+}
+
+/** A key straight to the active tool's keyDown (the editor offers it first). */
+function toolKey(t: TestEditor, key: string): boolean {
+  const e = { key, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, preventDefault() {} } as unknown as KeyboardEvent;
+  return tool(t).keyDown?.(t.app, e) ?? false;
+}
+
+describe('drawing walls by click and drag (Chief: Clicking and Dragging)', () => {
+  it('draws one wall per drag; a plain click arms nothing, so the next drag adds no connector wall', async () => {
+    const t = await wallEditor();
+    t.click(P(0, 0));
+    t.drag(P(200, 100), P(400, 100));
+    expect(t.walls()).toEqual(['(200,100)-(400,100)']);
+    expect(t.app.tool).toBe('wall');
+  });
+
+  it('never draws on plain clicks', async () => {
+    const t = await wallEditor();
+    t.click(P(0, 0));
+    t.click(P(240, 0));
+    t.click(P(240, 240));
+    expect(t.walls()).toEqual([]);
+  });
+
+  it('leaves nothing armed after a drag too short to be a wall', async () => {
+    const t = await wallEditor({ zoom: 5 });
+    t.drag(P(0, 0), P(2, 0));
+    t.drag(P(40, 0), P(80, 0));
+    expect(t.walls()).toEqual(['(40,0)-(80,0)']);
+  });
+
+  it('cancels the drag in progress on Esc', async () => {
+    const t = await wallEditor();
+    t.move(P(0, 0));
+    t.down(P(0, 0));
+    t.move(P(120, 0));
+    t.key('Escape');
+    t.up(P(120, 0));
+    expect(t.walls()).toEqual([]);
+    expect(t.app.tool).toBe('wall');
+  });
+
+  it('shows the length and angle of the wall being drawn in the Status Bar (counter-clockwise from east)', async () => {
+    const t = await wallEditor();
+    const idle = tool(t).hint!(t.app);
+    t.move(P(0, 0));
+    t.down(P(0, 0));
+    t.move(P(-162, 0));
+    expect(tool(t).hint!(t.app)).toBe(`Length ${formatLength(162)}, Angle 180°`);
+    t.move(P(0, -120));
+    expect(tool(t).hint!(t.app)).toBe(`Length ${formatLength(120)}, Angle 90°`);
+    t.up(P(0, -120));
+    expect(tool(t).hint!(t.app)).toBe(idle);
+  });
+
+  it('snaps with Allowed Angles before Object Snaps and joins ends within the wall thickness (snap options)', async () => {
+    const t = await wallEditor();
+    const seen: SnapOptions[] = [];
+    const snap = t.editor.snap.bind(t.editor);
+    t.editor.snap = (p, o) => {
+      if (o) seen.push(o);
+      return snap(p, o);
+    };
+    t.drag(P(0, 0), P(240, 10), { shift: true });
+    const thickness = t.app.store.data.settings.exteriorWallThickness;
+    expect(seen.at(-1)).toMatchObject({ from: P(0, 0), preferAngle: true, joinDistance: thickness, free: false, angleStep: Math.PI / 4 });
+    expect(seen[0]).toMatchObject({ preferAngle: true, joinDistance: thickness });
+  });
+
+  it('pulls an end that overshoots another wall by less than the wall thickness back onto it (no stub)', async () => {
+    const t = await wallEditor({ zoom: 5 });
+    t.drag(P(0, 0), P(100, 0));
+    t.drag(P(50, -40), P(50, 5));
+    expect(t.walls()).toContain('(50,-40)-(50,0)');
+    expect(t.walls().filter((w) => w.includes('(50,5)'))).toEqual([]);
+  });
+});
+
+describe('typed lengths and Enter Coordinates end a drag', () => {
+  it('draws the typed length on Enter with the button still down; the release adds nothing', async () => {
+    const t = await wallEditor();
+    t.move(P(0, 0));
+    t.down(P(0, 0));
+    t.move(P(50, 0));
+    t.move(P(100, 0));
+    for (const k of '120') t.key(k);
+    t.key('Enter');
+    t.move(P(100, 30));
+    t.up(P(100, 30));
+    expect(t.walls()).toEqual(['(0,0)-(120,0)']);
+    t.drag(P(0, 200), P(240, 200));
+    expect(t.walls()).toEqual(['(0,0)-(120,0)', '(0,200)-(240,200)']);
+  });
+
+  it('after Enter Coordinates OK during a drag, the next drag draws only its own wall', async () => {
+    const t = await wallEditor();
+    (t.app.ui as { dialog: unknown }).dialog = async () => 'ok';
+    t.move(P(0, 0));
+    t.down(P(0, 0));
+    t.move(P(120, 0));
+    t.key('Tab');
+    t.up(P(120, 0));
+    await flush();
+    expect(t.walls()).toEqual(['(0,0)-(120,0)']);
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.walls()).toEqual(['(0,0)-(120,0)', '(300,200)-(400,200)']);
+  });
+
+  it('Cancel in Enter Coordinates draws nothing and ends the drag', async () => {
+    const t = await wallEditor();
+    (t.app.ui as { dialog: unknown }).dialog = async () => 'cancel';
+    t.move(P(0, 0));
+    t.down(P(0, 0));
+    t.move(P(120, 0));
+    t.key('Enter');
+    t.up(P(120, 0));
+    await flush();
+    expect(t.walls()).toEqual([]);
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.walls()).toEqual(['(300,200)-(400,200)']);
+  });
+});
+
+describe('selecting with a wall tool (Chief: Selecting Similar Objects)', () => {
+  it('a click on a wall selects it, Shift adds, Ctrl toggles, a click on empty space clears; nothing is drawn', async () => {
+    const t = await wallEditor();
+    t.drag(P(0, 0), P(240, 0));
+    t.drag(P(0, 120), P(240, 120));
+    const [w1, w2] = ids(t).map((id) => `wall:${id}`);
+    t.click(P(120, 0));
+    expect(t.sel()).toEqual([w1]);
+    t.click(P(120, 120), { shift: true });
+    expect(t.sel()).toEqual([w1, w2]);
+    t.click(P(120, 0), { ctrl: true });
+    expect(t.sel()).toEqual([w2]);
+    t.click(P(120, 60));
+    expect(t.sel()).toEqual([]);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(0,120)-(240,120)']);
+    expect(t.app.tool).toBe('wall');
+  });
+
+  it('a drag that starts on a wall draws (a T), whatever is selected', async () => {
+    const t = await wallEditor();
+    t.drag(P(0, 0), P(240, 0));
+    t.click(P(120, 0));
+    expect(t.sel()).toHaveLength(1);
+    t.drag(P(120, 0), P(120, 120));
+    expect(t.walls()).toContain('(120,0)-(120,120)');
+  });
+
+  it('a double-click on a wall opens its Specification dialog and draws nothing', async () => {
+    const t = await wallEditor();
+    t.drag(P(0, 0), P(240, 0));
+    const [id] = ids(t);
+    vi.mocked(openSpecDialog).mockClear();
+    t.click(P(120, 0));
+    t.click(P(120, 0));
+    t.dblclick(P(120, 0));
+    expect(openSpecDialog).toHaveBeenCalledWith(t.app, [{ type: 'wall', id }]);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+  });
+
+  it('after a right-click selection, the first left click on empty space only deselects; a right click alone keeps the contextual menu', async () => {
+    const t = await wallEditor();
+    t.drag(P(0, 0), P(240, 0));
+    const [id] = ids(t);
+    const menus: boolean[] = [];
+    // The contextual menu selects what was right-clicked unless the tool used the click.
+    t.editor.onContextClick = (_e, _client, hit, busy) => {
+      menus.push(busy);
+      if (!busy && hit) t.app.select(hit);
+    };
+    t.click(P(120, 0), { button: 2 });
+    expect(menus).toEqual([false]);
+    expect(t.sel()).toEqual([`wall:${id}`]);
+    t.click(P(300, 200));
+    expect(t.sel()).toEqual([]);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    t.drag(P(300, 200), P(400, 200));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(300,200)-(400,200)']);
+  });
+});
+
+describe('continuous drawing (Chief: right-drag, Alt+click, Alt+drag)', () => {
+  it('right-drag draws the first wall, then every click adds one from the last corner until Esc', async () => {
+    const t = await wallEditor();
+    expect(tool(t).rightDrag).toBe(true);
+    rightDrag(t, P(0, 0), P(240, 0));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    t.click(P(240, 120));
+    // A right click adds one too.
+    tool(t).pointerDown?.(t.app, ptr(t, P(120, 240), { button: 2 }));
+    tool(t).pointerUp?.(t.app, ptr(t, P(120, 240), { button: 2 }));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,120)', '(240,120)-(120,240)']);
+    t.key('Escape');
+    t.click(P(500, 500));
+    expect(t.walls()).toHaveLength(3);
+  });
+
+  it('Alt+drag draws the first wall and goes on from its end', async () => {
+    const t = await wallEditor();
+    t.drag(P(0, 0), P(240, 0), { alt: true });
+    t.click(P(240, 120));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,120)']);
+  });
+
+  it('Alt+click sets the start point; each click then adds a wall, and a drag ends at its release point', async () => {
+    const t = await wallEditor();
+    t.click(P(0, 0), { alt: true });
+    expect(t.walls()).toEqual([]);
+    t.click(P(240, 0));
+    t.drag(P(300, 60), P(240, 120));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,120)']);
+  });
+
+  it('a double-click ends it without a stub wall, even where the angle snap moved the corner', async () => {
+    const t = await wallEditor();
+    vi.mocked(openSpecDialog).mockClear();
+    t.click(P(0, 0), { alt: true });
+    t.click(P(300, 39));
+    t.click(P(300, 39));
+    t.dblclick(P(300, 39));
+    expect(t.walls()).toEqual(['(0,0)-(303,0)']);
+    expect(openSpecDialog).not.toHaveBeenCalledWith(t.app, expect.anything());
+    t.click(P(400, 200));
+    expect(t.walls()).toEqual(['(0,0)-(303,0)']);
+  });
+
+  it('two mouse buttons at once (tool.cancel) end it like Esc', async () => {
+    const t = await wallEditor();
+    t.click(P(0, 0), { alt: true });
+    t.click(P(240, 0));
+    tool(t).cancel!(t.app);
+    t.click(P(240, 240));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+  });
+
+  it('typed lengths and Enter Coordinates add walls from the last corner and keep going', async () => {
+    const t = await wallEditor();
+    (t.app.ui as { dialog: unknown }).dialog = async () => 'ok';
+    t.click(P(0, 0), { alt: true });
+    t.move(P(200, 0));
+    for (const k of '120') t.key(k);
+    t.key('Enter');
+    t.move(P(120, 100));
+    t.key('Tab');
+    await flush();
+    t.click(P(0, 100));
+    expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(120,100)', '(120,100)-(0,100)']);
+  });
+
+  it('takes a space typed inside a length; a lone space is left to Select Objects', async () => {
+    const t = await wallEditor();
+    t.click(P(0, 0), { alt: true });
+    t.move(P(200, 0));
+    expect(toolKey(t, ' ')).toBe(false);
+    for (const k of "12'") expect(toolKey(t, k)).toBe(true);
+    expect(toolKey(t, ' ')).toBe(true);
+    toolKey(t, '6');
+    toolKey(t, 'Enter');
+    expect(t.walls()).toEqual(['(0,0)-(150,0)']);
+  });
+
+  it('stops when a wall lands on the chain start or closes a room (Stop When Connected)', async () => {
+    const t = await wallEditor();
+    rightDrag(t, P(0, 0), P(240, 0));
+    t.click(P(240, 240));
+    t.click(P(0, 240));
+    t.click(P(0, 0));
+    expect(t.app.store.rooms(t.app.levelId)).toHaveLength(1);
+    t.click(P(120, 120));
+    expect(t.walls()).toHaveLength(4);
+    // An L-shaped partition from the top wall to the right wall closes a second room.
+    t.setTool('interior-wall');
+    t.click(P(120, 0), { alt: true });
+    t.click(P(120, 120));
+    t.click(P(240, 120));
+    expect(t.app.store.rooms(t.app.levelId)).toHaveLength(2);
+    const n = t.walls().length;
+    t.click(P(200, 200));
+    expect(t.walls()).toHaveLength(n);
+  });
+
+  it('keeps drawing after a room closes when Stop When Connected is off', async () => {
+    const t = await wallEditor();
+    t.app.prefs.set('stopWhenConnected', false);
+    rightDrag(t, P(0, 0), P(240, 0));
+    t.click(P(240, 240));
+    t.click(P(0, 240));
+    t.click(P(0, 0));
+    t.click(P(-120, 0));
+    expect(t.walls()).toHaveLength(5);
+  });
+
+  it('ends when the floor changes, so no wall starts from the old floor’s corner', async () => {
+    const t = await wallEditor();
+    t.app.store.commit((d) => {
+      d.levels.push({ id: 'L-up', name: 'Floor 2', height: 96, floorThickness: 12, kind: 'floor', elevation: 0 });
+    });
+    t.click(P(0, 0), { alt: true });
+    t.click(P(240, 0));
+    t.app.setLevel('L-up');
+    t.click(P(240, 240));
+    expect(t.app.store.wallsOn('L-up')).toEqual([]);
+  });
+
+  it('ends when undo removes the corner it would go on from', async () => {
+    const t = await wallEditor();
+    t.click(P(0, 0), { alt: true });
+    t.click(P(240, 0));
+    t.app.store.undo();
+    t.click(P(240, 240));
+    expect(t.walls()).toEqual([]);
+  });
+
+  it('works the same for Deck Railing (features/foundations chain tool)', async () => {
+    const t = await wallEditor();
+    t.setTool('deck-railing');
+    t.click(P(0, 0));
+    t.drag(P(0, 100), P(200, 100));
+    expect(t.walls()).toEqual(['(0,100)-(200,100)']);
+    rightDrag(t, P(0, 200), P(200, 200));
+    t.click(P(200, 300));
+    expect(t.walls()).toEqual(['(0,100)-(200,100)', '(0,200)-(200,200)', '(200,200)-(200,300)']);
+    expect(tool(t).rightDrag).toBe(true);
+  });
+});
+
+describe('the Wall Type of the Exterior and Interior Wall tools (Chief: Exterior and Interior Walls)', () => {
+  it('keeps the exterior type on an Exterior Wall tool wall wherever it is drawn, and the interior type on an Interior one', async () => {
+    const t = await wallEditor();
+    t.drag(P(0, 0), P(240, 0));
+    t.drag(P(240, 0), P(240, 240));
+    t.drag(P(240, 240), P(0, 240));
+    t.drag(P(0, 240), P(0, 0));
+    expect(t.app.store.rooms(t.app.levelId)).toHaveLength(1);
+    // A wall across the room, between two interior rooms, drawn with the Exterior tool.
+    t.drag(P(120, 0), P(120, 240));
+    const d = t.app.store.data;
+    const across = d.walls.find((w) => w.a.x === 120 && w.b.x === 120)!;
+    expect(across.typeId).toBe(defaultType(d, 'exterior')!.id);
+    expect(across.thickness).toBe(d.settings.exteriorWallThickness);
+    t.setTool('interior-wall');
+    t.drag(P(0, 120), P(120, 120));
+    const inner = d.walls.find((w) => w.a.y === 120 && w.b.y === 120)!;
+    expect(inner.typeId).toBe(defaultType(d, 'interior')!.id);
+  });
+});
+
+describe('drawing along a wall that is already there', () => {
+  it('says so when nothing was drawn because a wall already runs there', async () => {
+    const t = await wallEditor();
+    const toast = vi.fn();
+    (t.app.ui as { toast: unknown }).toast = toast;
+    t.drag(P(0, 0), P(240, 0));
+    expect(toast).not.toHaveBeenCalled();
+    t.setTool('divider');
+    t.drag(P(0, 0), P(240, 0));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    expect(toast).toHaveBeenCalledTimes(1);
+  });
+});
