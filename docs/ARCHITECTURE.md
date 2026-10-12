@@ -286,7 +286,11 @@ Notes on some of these:
   `plan`, `openDefaults`, `title`), `openingKit`, `styleOf`. Door and
   Window Defaults live in `settings.openingDefaults` by type
   (door-window-library/defaults.ts); options an opening hasn't set follow
-  them dynamically.
+  them dynamically. Bay, box and bow windows are one opening whose
+  sections and component windows come from `bayComponents` (door-window-
+  library/bays.ts: Bay Angle, Center / Side unit types); with Show
+  Component Labels their components are labelled and scheduled as
+  `<opening id>#<section>`.
 - **Plan geometry (`app.store`)**: `rooms(levelId)`, `outlines(levelId)`,
   `footprints(levelId)` (outer outlines of the building's walls, for roofs,
   foundations, exterior dimensions), `exteriorWalls(levelId)`.
