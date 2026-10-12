@@ -43,7 +43,7 @@ import {
   type FoundationSettings,
 } from './model';
 
-/** What is under a room of Floor 1: house (stem walls / basement / piers), garage (slab), nothing (decks, courts). */
+/** What is under a room of Floor 1: house (stem walls / basement / piers), garage (slab), nothing (decks, porches, courts). */
 export type RoomSide = 'house' | 'garage' | 'none';
 
 export interface SidedRoom {
@@ -67,7 +67,8 @@ export function classifyRooms(d: PlanData, levelId: string): SidedRoom[] {
     const tag = tags.find((t) => !used.has(t.id) && pointInPolygon(t.at, r.center));
     if (tag) used.add(tag.id);
     const kind = roomTypes.get(tag?.type ?? '')?.kind ?? 'interior';
-    const side: RoomSide = kind === 'exterior' ? 'none' : kind === 'garage' ? 'garage' : 'house';
+    // Decks (exterior rooms) and porches carry their own platforms and supports (the decks feature).
+    const side: RoomSide = kind === 'exterior' || kind === 'porch' ? 'none' : kind === 'garage' ? 'garage' : 'house';
     return { center: r.center, inner: r.inner, wallIds: r.wallIds, side, tagId: tag?.id };
   });
 }
@@ -132,7 +133,15 @@ export function foundationSegments(d: PlanData, levelId: string, thickness: numb
   }
   const segs: RawSeg[] = [];
   for (const [id, s] of sides) {
-    if (s.left === s.right) continue;
+    if (s.left === s.right) {
+      // An interior bearing wall marked for a footing: a line centred under it.
+      const w = walls.get(id)!;
+      if (s.left === 'house' && w.bearingFooting && !opts.exteriorOnly) {
+        const u = wallDir(w);
+        segs.push({ pa: w.a, pb: w.b, u, n: perp(u), o: 0, exterior: false, garage: false });
+      }
+      continue;
+    }
     const exterior = s.left === 'none' || s.right === 'none';
     if (opts.exteriorOnly && !exterior) continue;
     const w = walls.get(id)!;

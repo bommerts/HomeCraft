@@ -4,7 +4,7 @@
 // drawer and the 3D builder use it, and the estimator counts it.
 
 import { add, dist, dot, lineIntersect, norm, perp, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
-import { BOARD_THICKNESS, MAX_RISE, OVERHANG, RUN, type ResolvedDeck } from './model';
+import { BOARD_THICKNESS, MAX_RISE, RUN, type ResolvedDeck } from './model';
 
 export interface Seg {
   a: Vec2;
@@ -180,6 +180,68 @@ export function layBoards(outline: Vec2[], u: Vec2, width: number, gap: number):
   return { boards, length };
 }
 
+/**
+ * Steps from a deck edge a-b (the opening; `out` points away from the deck)
+ * down to grade: equal risers no taller than 7 3/4", 11" runs, two boards per
+ * tread, stringers and a concrete landing. Null when the deck is less than 3"
+ * above grade or the opening is narrower than 18".
+ */
+export function stepsLayout(a: Vec2, b: Vec2, out: Vec2, top: number, grade: number, boardGap: number): StepsLayout | null {
+  const W = dist(a, b);
+  const H = top - grade;
+  if (W < 18 || H <= 3) return null;
+  const along = norm(sub(b, a));
+  const risers = Math.max(1, Math.ceil(H / MAX_RISE - 1e-9));
+  const rise = H / risers;
+  const treads: StepsLayout['treads'] = [];
+  const boardW = (RUN - boardGap) / 2;
+  for (let k = 1; k < risers; k++) {
+    const y = top - k * rise;
+    for (let j = 0; j < 2; j++) {
+      const d0 = (k - 1) * RUN + j * (boardW + boardGap);
+      const d1 = d0 + boardW + (j === 1 ? 1 : 0);
+      treads.push({ poly: [add(a, scale(out, d0)), add(b, scale(out, d0)), add(b, scale(out, d1)), add(a, scale(out, d1))], top: y });
+    }
+  }
+  const runLen = (risers - 1) * RUN;
+  const stringers = [add(a, scale(along, 1.5)), add(b, scale(along, -1.5))];
+  if (W > 40) stringers.push(add(a, scale(along, W / 2)));
+  const pad = 6;
+  const l0 = runLen;
+  const l1 = runLen + 36;
+  const landing = [add(add(a, scale(along, -pad)), scale(out, l0)), add(add(b, scale(along, pad)), scale(out, l0)), add(add(b, scale(along, pad)), scale(out, l1)), add(add(a, scale(along, -pad)), scale(out, l1))];
+  return { risers, rise, treads, stringers, out, run: runLen, landing, a, b, width: W };
+}
+
+/** Parts of runs outside the given openings (each opening a segment lying on a run). */
+export function cutRuns(runs: Seg[], openings: Seg[]): Seg[] {
+  const out: Seg[] = [];
+  for (const s of runs) {
+    const L = dist(s.a, s.b);
+    if (L < 1e-6) continue;
+    const u = scale(sub(s.b, s.a), 1 / L);
+    const nrm = perp(u);
+    const cuts: [number, number][] = [];
+    for (const o of openings) {
+      // Only openings along this run (parallel, within a few inches of its line).
+      if (Math.abs(dot(sub(o.a, s.a), nrm)) > 4 || Math.abs(dot(sub(o.b, s.a), nrm)) > 4) continue;
+      const t0 = dot(sub(o.a, s.a), u);
+      const t1 = dot(sub(o.b, s.a), u);
+      const lo = Math.max(0, Math.min(t0, t1));
+      const hi = Math.min(L, Math.max(t0, t1));
+      if (hi - lo > 0.5) cuts.push([lo, hi]);
+    }
+    cuts.sort((x, y) => x[0] - y[0]);
+    let cur = 0;
+    for (const [lo, hi] of cuts) {
+      if (lo - cur > 1) out.push({ a: add(s.a, scale(u, cur)), b: add(s.a, scale(u, lo)) });
+      cur = Math.max(cur, hi);
+    }
+    if (L - cur > 1) out.push({ a: add(s.a, scale(u, cur)), b: s.b });
+  }
+  return out;
+}
+
 export interface LayoutInput {
   outline: Vec2[];
   attached: boolean[];
@@ -242,29 +304,7 @@ export function deckLayout(input: LayoutInput): DeckLayout {
     const W = Math.min(r.steps.width, L - 2);
     if (W >= 18) {
       const c = Math.min(L - W / 2, Math.max(W / 2, r.steps.at * L));
-      const a = add(e.a, scale(along, c - W / 2));
-      const b = add(e.a, scale(along, c + W / 2));
-      const H = top - grade;
-      const risers = Math.max(1, Math.ceil(H / MAX_RISE - 1e-9));
-      const rise = H / risers;
-      const treads: StepsLayout['treads'] = [];
-      const boardW = (RUN - r.boardGap) / 2;
-      for (let k = 1; k < risers; k++) {
-        const y = top - k * rise;
-        for (let j = 0; j < 2; j++) {
-          const d0 = (k - 1) * RUN + j * (boardW + r.boardGap);
-          const d1 = d0 + boardW + (j === 1 ? 1 : 0);
-          treads.push({ poly: [add(a, scale(out, d0)), add(b, scale(out, d0)), add(b, scale(out, d1)), add(a, scale(out, d1))], top: y });
-        }
-      }
-      const runLen = (risers - 1) * RUN;
-      const stringers = [add(a, scale(along, 1.5)), add(b, scale(along, -1.5))];
-      if (W > 40) stringers.push(add(a, scale(along, W / 2)));
-      const l0 = runLen;
-      const l1 = runLen + 36;
-      const pad = 6;
-      const landing = [add(add(a, scale(along, -pad)), scale(out, l0)), add(add(b, scale(along, pad)), scale(out, l0)), add(add(b, scale(along, pad)), scale(out, l1)), add(add(a, scale(along, -pad)), scale(out, l1))];
-      steps = { risers, rise, treads, stringers, out, run: runLen, landing, a, b, width: W };
+      steps = stepsLayout(add(e.a, scale(along, c - W / 2)), add(e.a, scale(along, c + W / 2)), out, top, grade, r.boardGap);
     }
   }
   /** Split a run along edge i around the step opening (projected onto the run). */
@@ -294,7 +334,7 @@ export function deckLayout(input: LayoutInput): DeckLayout {
   // Framing: the decking overhangs the rims on the open edges.
   const framing = insetPolygon(
     outline,
-    attached.map((x) => (x ? 0 : OVERHANG)),
+    attached.map((x) => (x ? 0 : r.overhang)),
   );
   const joistTop = top - BOARD_THICKNESS;
   const joistBottom = joistTop - r.joistDepth;
@@ -359,8 +399,8 @@ export function deckLayout(input: LayoutInput): DeckLayout {
     }
     for (const b of beams) {
       for (const p of spaced(b.a, b.b, r.postSpacing, POST_SIZE / 2 + 3)) {
-        if (footings.some((q) => dist(p, q) < 6)) continue;
-        footings.push(p);
+        if (footings.some((q) => dist(p, q) < 6) || posts.some((q) => dist(p, q) < 6)) continue;
+        if (r.footings) footings.push(p);
         if (r.posts && beamBottom - postBottom > 1) posts.push(p);
       }
     }

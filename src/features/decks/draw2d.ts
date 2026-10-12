@@ -11,6 +11,7 @@ import { formatArea } from '../../core/units';
 import { deckContext } from './context';
 import { FOOTING_DIAMETER, POST_SIZE, RAIL_POST } from './layout';
 import { KIND_LABEL, deckArea, decksOf, type Deck } from './model';
+import { platformsOn, type Platform } from './rooms';
 
 const OUTLINE: Stroke = { color: '#3f382f', width: 1.25 };
 const BOARD: Stroke = { color: '#9c8668', width: 0.5 };
@@ -61,6 +62,37 @@ export function drawDecks(app: App, d: DrawingBuilder, level: Level, opts: DrawO
       console.error(`Deck ${deck.id} failed to draw`, err);
     }
   }
+  for (const p of platformsOn(app.store, level.id)) {
+    try {
+      drawPlatform(d, p);
+    } catch (err) {
+      console.error(`Deck room ${p.tagId} failed to draw`, err);
+    }
+  }
+}
+
+/**
+ * A Deck or Porch room's platform: plank joints and the posts and footings
+ * below (dashed), or a light hatch for a concrete porch. Not selectable on
+ * its own: clicking it selects the room.
+ */
+function drawPlatform(d: DrawingBuilder, p: Platform): void {
+  const lay = p.layout;
+  const outline = lay.outline;
+  d.with({ layer: 'decks', ref: null }, () => {
+    if (p.slab) {
+      d.polygon(outline, { fill: FILL.patio, hatch: { spacing: 6, angle: 45, color: '#c9c4b8' } });
+      d.polygon(outline, { stroke: OUTLINE });
+      return;
+    }
+    d.polygon(outline, { fill: FILL[p.kind] });
+    const tmin = Math.min(...outline.map((q) => dot(q, lay.v)));
+    for (const q of lay.boards) if (dot(q[0], lay.v) > tmin + 0.05) d.line(q[0], q[1], BOARD);
+    for (const q of lay.posts) d.polygon(square(q, POST_SIZE, lay.u), { stroke: POST });
+    for (const q of lay.footings) if (!lay.posts.some((o) => o.x === q.x && o.y === q.y)) d.circle(q, FOOTING_DIAMETER / 2, { stroke: POST });
+    // The deck's edge where it runs past the railings and along the house.
+    for (const e of p.edges) if (!e.wall || e.attached) d.line(e.a, e.b, OUTLINE);
+  });
 }
 
 function drawDeck(app: App, d: DrawingBuilder, deck: Deck): void {

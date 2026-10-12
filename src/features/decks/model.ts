@@ -40,6 +40,10 @@ export interface Deck {
   posts?: boolean;
   /** Maximum spacing between posts along a beam. */
   postSpacing?: number;
+  /** Concrete footings under the posts. */
+  footings?: boolean;
+  /** Decking overhang past the rim joists. */
+  overhang?: number;
   /** Boards around the base, from grade to the decking. */
   skirt?: boolean;
   /** Railings on the open edges (not along the house). */
@@ -53,11 +57,66 @@ export interface Deck {
   thickness?: number;
 }
 
+/**
+ * What one Deck Railing wall segment is (Chief draws decks with Deck Railing
+ * walls; a segment can be a railing, an open deck edge, a gate or a flight of
+ * steps down to grade, and the room stays enclosed either way).
+ */
+export type DeckEdge = 'railing' | 'open' | 'gate' | 'steps';
+
+export interface DeckRail {
+  /** Absent = 'railing'. */
+  edge?: DeckEdge;
+  style?: RailingStyle;
+  /** Maximum spacing of the railing posts (or of the porch posts with postToBeam). */
+  postSpacing?: number;
+  /** Chief's "Post to Beam": posts run up to a beam under the roof. Absent = on around porches. */
+  postToBeam?: boolean;
+}
+
+/** Deck / Deck Support settings of a Deck or Porch room (Room Specification > Deck, Deck Support). */
+export interface DeckRoomSettings {
+  /** Top of the planking (or porch slab) relative to the floor; absent = automatic. */
+  height?: number;
+  boardWidth?: number;
+  boardGap?: number;
+  /** Plank direction in degrees; absent = automatic (along the house). */
+  boardAngle?: number;
+  /** Plank overhang past the rim joists. */
+  overhang?: number;
+  joistSize?: JoistSize;
+  joistSpacing?: number;
+  beams?: boolean;
+  beamSpacing?: number;
+  posts?: boolean;
+  postSpacing?: number;
+  footings?: boolean;
+  skirt?: boolean;
+}
+
 declare module '../../core/model' {
   interface PlanData {
     decks?: Deck[];
   }
+  interface Wall {
+    /** Deck Railing walls: the segment's settings. */
+    deckRail?: DeckRail;
+  }
+  interface RoomTag {
+    /** Deck and Porch rooms: planking, framing and supports. */
+    deck?: DeckRoomSettings;
+  }
 }
+
+/** The wall kind drawn by the Deck Railing tool. */
+export const DECK_RAILING = 'deck-railing';
+
+export const EDGE_LABEL: Record<DeckEdge, string> = {
+  railing: 'Railing',
+  open: 'Open deck edge (no railing)',
+  gate: 'Gate',
+  steps: 'Steps down to grade',
+};
 
 export const KIND_LABEL: Record<DeckKind, string> = { deck: 'Deck', porch: 'Porch', patio: 'Patio' };
 
@@ -95,6 +154,9 @@ export interface ResolvedDeck {
   beamSpacing: number;
   posts: boolean;
   postSpacing: number;
+  footings: boolean;
+  /** Decking overhang past the rim joists. */
+  overhang: number;
   skirt: boolean;
   railing: boolean;
   railingStyle: RailingStyle;
@@ -129,6 +191,8 @@ export function resolve(deck: Deck, levelElevation: number, grade: number): Reso
     beamSpacing: Math.max(24, deck.beamSpacing ?? 96),
     posts: deck.posts ?? true,
     postSpacing: Math.max(24, deck.postSpacing ?? 72),
+    footings: deck.footings ?? true,
+    overhang: Math.max(0, Math.min(12, deck.overhang ?? OVERHANG)),
     skirt: deck.skirt ?? kind === 'porch',
     railing: deck.railing ?? kind !== 'patio',
     railingStyle,

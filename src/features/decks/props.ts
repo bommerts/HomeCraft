@@ -20,7 +20,7 @@ import {
   type JoistSize,
   type RailingStyle,
 } from './model';
-import { defaultSteps } from './tool';
+import { convertDeckToRoom, defaultSteps } from './tool';
 
 const findDeck = (d: PlanData, id: string): Deck | undefined => d.decks?.find((x) => x.id === id);
 
@@ -207,10 +207,22 @@ export function deckSections(app: App, id: string): PropSection[] | null {
     }
     sections.push({ title: 'Steps', order: 4, fields: stepFields });
   }
-  sections.push({
-    title: 'Actions',
-    order: 9,
-    fields: [{ kind: 'button', label: `Delete ${label.toLowerCase()}`, danger: true, run: () => app.editor.deleteSelection() }],
-  });
+  const actions: Field[] = [];
+  if (deck.kind !== 'patio') {
+    actions.push({
+      kind: 'button',
+      label: `Convert to a ${label} room (Deck Railing)`,
+      primary: true,
+      run: () => {
+        const tagId = convertDeckToRoom(app, id);
+        if (tagId) {
+          app.select({ type: 'room', id: tagId });
+          app.ui.toast(`Converted to a ${label} room: edit its railings segment by segment, and its planking and supports in the Room Specification.`, 'success');
+        }
+      },
+    });
+  }
+  actions.push({ kind: 'button', label: `Delete ${label.toLowerCase()}`, danger: true, run: () => app.editor.deleteSelection() });
+  sections.push({ title: 'Actions', order: 9, fields: actions });
   return sections;
 }

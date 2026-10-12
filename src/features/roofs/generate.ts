@@ -398,6 +398,42 @@ function mergeCoplanar(drafts: PlaneDraft[]): PlaneDraft[] {
 }
 
 /**
+ * An exterior room (a deck) as a hole in the roofed footprint: its inside
+ * faces, but out to the outer face of railings and other walls that are
+ * never exterior (they are part of the footprint), so no sliver of roof is
+ * left over the deck's railings.
+ */
+function exteriorHole(st: PlanStore, r: { center: Vec2[]; inner: Vec2[]; wallIds: string[] }): Vec2[] {
+  const poly = r.center;
+  const n = poly.length;
+  if (n < 3 || r.wallIds.length !== n) return r.inner;
+  const offs = r.wallIds.map((id) => {
+    const w = st.wall(id);
+    if (!w) return 0;
+    return nonExteriorWallKinds.has(w.kind ?? 'wall') ? -w.thickness / 2 : w.thickness / 2;
+  });
+  const lines = poly.map((p, i) => {
+    const d = norm(sub(poly[(i + 1) % n], p));
+    return { p: add(p, scale(perp(d), offs[i])), d };
+  });
+  const out: Vec2[] = [];
+  for (let i = 0; i < n; i++) {
+    const j = (i - 1 + n) % n;
+    const hit = Math.abs(cross(lines[j].d, lines[i].d)) > 1e-6 ? lineIntersect(lines[j].p, lines[j].d, lines[i].p, lines[i].d) : null;
+    if (hit && dist(hit, poly[i]) < 4 * Math.max(Math.abs(offs[i]), Math.abs(offs[j]), 1) + 12) {
+      out.push(hit);
+      continue;
+    }
+    // Collinear neighbours with different offsets (a house wall continuing as a railing): a small jog.
+    const a = add(poly[i], scale(perp(lines[j].d), offs[j]));
+    const b = add(poly[i], scale(perp(lines[i].d), offs[i]));
+    if (dist(a, b) > 0.01) out.push(a);
+    out.push(b);
+  }
+  return out;
+}
+
+/**
  * The automatic roof for a whole plan (every level), with stable ids
  * derived from the walls that carry each plane.
  */
@@ -419,7 +455,7 @@ export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] 
       ext = st
         .rooms(level.id)
         .filter((r) => roomKind(r) === 'exterior')
-        .map((r) => r.inner);
+        .map((r) => exteriorHole(st, r));
     } catch {
       ext = [];
     }

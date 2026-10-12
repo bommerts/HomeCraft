@@ -3,24 +3,14 @@
 // the plan drawer, the 3D builder and the estimator share one layout per
 // deck per plan revision.
 
-import { computeWallOutlines, type Vec2 } from '../../core/geometry';
+import type { Vec2 } from '../../core/geometry';
 import type { PlanData, PlanStore } from '../../core/model';
 import { gradeOf } from '../../core/shared';
+import { wallFaces } from '../foundations/polytool';
 import { alongFaces, deckLayout, type DeckLayout, type Seg } from './layout';
 import { resolve, type Deck, type ResolvedDeck } from './model';
 
-/** Faces (both sides) of every wall on a level. */
-export function wallFaces(d: PlanData, levelId: string): Seg[] {
-  const walls = d.walls.filter((w) => w.levelId === levelId);
-  const outlines = computeWallOutlines(walls);
-  const faces: Seg[] = [];
-  for (const w of walls) {
-    const o = outlines.get(w.id);
-    if (!o) continue;
-    faces.push({ a: o.aLeft, b: o.bLeft }, { a: o.aRight, b: o.bRight });
-  }
-  return faces;
-}
+export { wallFaces };
 
 /** Per edge of an outline: does it run along a wall face? */
 export function attachedEdges(pts: Vec2[], faces: Seg[]): boolean[] {
