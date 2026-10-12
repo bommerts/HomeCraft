@@ -283,7 +283,8 @@ describe('keys', () => {
   it('Space goes to the tool first (a typed length "12 6"), then means Select Objects', async () => {
     const t = await createTestEditor({ zoom: 1 });
     t.setTool('wall');
-    t.click(P(0, 0));
+    // Alt+click starts continuous drawing (a plain click only selects, as in Chief).
+    t.click(P(0, 0), { alt: true });
     t.key('1');
     t.key('2');
     expect(t.key(' ')).toBe(true);

@@ -534,11 +534,12 @@ describe('wall end handles', () => {
 
 describe('pressing near a wall corner', () => {
   it('starts a marquee from empty space instead of dragging the corner', async () => {
-    // Zoomed out (0.5 px per inch), 7 px from the corner and 5.5 px outside the left wall: no wall under the pointer.
+    // Zoomed out (0.5 px per inch), 20 px from the corner and about 18 px outside the left wall:
+    // beyond the 12 px Snap Distance, so no wall is under the pointer.
     const t = await editor(0.5);
     run(t, BOX);
     const before = shape(t);
-    t.drag(P(-14, 0), P(400, 300));
+    t.drag(P(-40, 0), P(400, 300));
     expect(shape(t)).toEqual(before);
     // The marquee took the bottom wall (the only wall it contains).
     expect(t.sel()).toContain(`wall:${wallBetween(t, P(0, 240), P(360, 240))!.id}`);
