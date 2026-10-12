@@ -260,8 +260,10 @@ registerDrawer({
       if (!data) continue;
       let complete = true;
       d.with({ layer: CAD_LAYER, ref: { type: 'cad-import', id: imp.id }, pick: PICK }, () => {
-        // Hidden plan layers are filtered from the display list anyway; skipping them here saves the budget.
-        complete = drawImport(d, imp, data, { zoom: opts.print ? undefined : opts.zoom, budget, layerHidden: imp.layerMap ? (l) => !app.isLayerVisible(l) : undefined });
+        // On screen, plan layers the active layer set hides are filtered from the display list
+        // anyway: skipping them here saves the budget. (Print and export may use another layer set.)
+        const layerHidden = imp.layerMap && !opts.print ? (l: string) => !app.isLayerVisible(l) : undefined;
+        complete = drawImport(d, imp, data, { zoom: opts.print ? undefined : opts.zoom, budget, layerHidden });
       });
       if (!complete && !opts.print && !warnedLarge.has(imp.id)) {
         warnedLarge.add(imp.id);
