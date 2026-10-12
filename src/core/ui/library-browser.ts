@@ -143,6 +143,7 @@ class LibraryBrowser {
       window.clearTimeout(this.searchTimer);
       this.searchTimer = window.setTimeout(() => {
         this.text = this.input.value;
+        this.renderFilters();
         this.renderResults();
       }, 120);
     });
@@ -375,6 +376,10 @@ class LibraryBrowser {
       c.addEventListener('click', remove);
       this.chips.append(c);
     };
+    // A search limited to a folder says so (Chief: a "Path:" search parameter), so a search that finds nothing is explained.
+    const searching = this.state.favOnly || this.state.terms.length > 0 || !!this.text.trim();
+    const scoped = this.state.folder && this.state.folder.includes('/');
+    if (searching && scoped) chip(`Path: ${this.folderPath(this.state.folder!)}`, () => this.setState({ ...this.state, folder: null }), 'path');
     if (this.state.favOnly) chip('Tag: Favorites', () => this.setState({ ...this.state, favOnly: false }), 'tag');
     this.state.terms.forEach((t, i) => chip(t, () => this.setState({ ...this.state, terms: this.state.terms.filter((_, j) => j !== i) })));
     this.chips.hidden = !this.chips.childElementCount;
