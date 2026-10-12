@@ -301,13 +301,13 @@ object or edit handle opens Help on that topic [M p.33].
 | Select All | **Ctrl+A** [M p.261] | → `edit.selectAll` |
 | Select Objects | **Space** [M p.258][T] | → tool `select` |
 | Edit Area ▸ Edit Area · Edit Area Visible · Edit Area (All Floors) · Edit Area (All Floors) Visible | | MISSING (cheap without wall cutting: a marquee that selects all types; skip cutting) |
-| Stretch CAD | | MISSING (skip) |
+| Stretch CAD | | → tool `edit-stretch-cad`: drag a rectangle through the CAD, then drag its Move handle; points inside move |
 | ——— | | |
 | Edit Behaviors ▸ Default · Alternate · Move · Resize · Concentric · Fillet · ——— · Connect CAD Segments · Rotate/Resize About Current Point | | MISSING (cheap for Default / Alternate / Move; skip the rest). See §6. |
-| Arc Creation Modes ▸ Free Form Arc · Center/Radius/End · Start/End/On Arc · Start/Tangent/End · Arc About Center | | MISSING (skip). Our `cad-arc` is Start/End/On. |
+| Arc Creation Modes ▸ Free Form Arc · Center/Radius/End · Start/End/On Arc · Start/Tangent/End · Arc About Center | | → `cad.arcMode.free\|center\|startEndOn\|tangent\|about` (preference `arcCreationMode`, Free Form by default; CAD > Arcs > Draw Arc follows it) |
 | Snap Settings ▸ Object Snaps · Angle Snaps · Grid Snaps · Bumping/Pushing (each lists its hotkey on the right [M p.190]) | Angle **F10** [T], Grid **Ctrl+F9** [M p.194] | MISSING (cheap: global toggles fed into `SnapOptions`; also add toolbar toggles) |
 | ——— | | |
-| Find/Replace Text… | | MISSING (cheap: search text, callout and label entities) |
+| Find/Replace Text… | | → `edit.findReplace` (text, callouts, markers, notes, schedules, revision clouds and dimension text) |
 | Replace Fonts… · Start Dictation (Mac) | | MISSING (skip) |
 | ——— | | |
 | Default Settings… | | → `edit.defaults` (§8.3) |
@@ -469,37 +469,39 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 
 | Item | Mapping |
 |---|---|
-| **Points ▸** Place Point · Input Point · Point Marker · Delete Temporary Points | MISSING (skip) |
+| **Points ▸** Place Point · Input Point · Point Marker · Delete Temporary Points | → `cad-point`, `cad.inputPoint`, `cad-point-marker`, `cad.deleteTempPoints` |
 | **Lines ▸** Draw Line | → `cad-line` |
 | Polyline | → `cad-polyline` (OURS) |
-| Line With Arrow | → `arrow` |
-| Input Line… | → `site.propertyBearings` (bearing entry) |
-| Input Arc… · Construction Line · Disconnect Edges · Line Style Management | MISSING (skip) |
-| **Arcs ▸** Draw Arc | → `cad-arc` |
+| Line With Arrow | → `cad-line-arrow` |
+| Input Line… | → `cad.inputLine` (start point, then length and angle or the end point); bearings are Terrain > Property Line by Bearings |
+| Input Arc… · Construction Line | → `cad.inputArc`, `cad-construction` |
+| Disconnect Edges · Line Style Management | MISSING (skip) |
+| **Arcs ▸** Draw Arc | → `cad-arc` (in the current Arc Creation Mode) |
 | **Boxes ▸** Rectangular Polyline | → `cad-rect` |
-| **Boxes ▸** Box | MISSING (cheap) |
+| **Boxes ▸** Box | → `cad-box` |
 | **Circles ▸** Circle | → `cad-circle` |
-| **Circles ▸** Circle About Center · Ellipse · Oval | MISSING (skip) |
-| Spline | MISSING (skip) |
+| **Circles ▸** Circle About Center · Ellipse · Oval | → `cad-circle-center`, `cad-ellipse`, `cad-oval` |
+| Spline | → `cad-spline` |
 | Revision Cloud | → `revision-cloud` |
-| ——— **Dimensions ▸** Manual Dimension | → `dim-manual` |
+| ——— **Dimensions ▸** Manual Dimension | → `dim-manual` (drag along the line; on release it locates every wall, opening and object within Reach) |
 | End-to-End Dimension | → `dim-end-to-end` |
-| Point to Point Dimension | MISSING (cheap: end-to-end with snap-only endpoints) |
+| Point to Point Dimension | → `dim-point-to-point` |
 | Interior Dimension | → `dim-interior` |
-| Baseline · Running · Centerline · Elevation Marker | MISSING (skip) |
+| Baseline · Running · Centerline | → `dim-baseline`, `dim-running`, `dim-centerline` |
+| Elevation Marker | MISSING (skip) |
 | Angular Dimension | → `dim-angular` |
 | Tape Measure | → `dim-tape` |
 | ——— Delete Dimensions… | → `annotate.deleteAllDims` |
 | **Automatic Dimensions ▸** Auto Exterior Dimensions | → `annotate.autoExterior` |
-| Auto Interior Dimensions | → `annotate.autoInterior` |
+| Auto Interior Dimensions | → `annotate.autoInterior` (Auto Room Dimensions for every room; the Edit Toolbar's `annotate.autoRoomDims` does the selected rooms) |
 | Delete Auto Dimensions | → `annotate.deleteAutoDims` (OURS) |
 | Auto Elevation Dimensions · Auto Story Pole Dimensions | MISSING (skip) |
 | **Text ▸** Text | → `text` |
-| Rich Text | MISSING (cheap: multiline text with bold and italic) |
+| Rich Text | → `rich-text` |
 | Callout | → `callout` |
-| Marker | → `label` |
+| Marker | → `marker` (Point Marker, Test Boring, Level Line; Label (OURS) → `label`) |
 | Text Line with Arrow | → `arrow` (the same tool also appears under Lines) |
-| Note · Leader Line · Note Type Management · Text Macro Management | MISSING (skip) |
+| Note · Leader Line · Note Type Management · Text Macro Management | → `note`, `leader-line`, `annotate.noteTypes`, `annotate.textMacros` (Tools > Schedules > Note Schedule → `note-schedule`) |
 | ——— North Pointer | → `north-arrow` |
 | Sun Angle | MISSING (cheap: a placeable sun symbol whose Open Object runs `rendering.sun.settings`) |
 | Plan Footprint | MISSING (cheap: polyline around the exterior walls) |
@@ -1359,7 +1361,7 @@ The behaviour is [M p.101–102].
 
 ```
 Cabinets ▸ Base Cabinet · Wall Cabinet · Full Height Cabinet · Soffit · Shelf    [cabinets] ← cabinets.defaults
-CAD ▸ General CAD · Arrows · Line Styles                                          (MISSING skip)
+CAD ▸ General CAD · Arrows · Line Styles                                          (cad-general, cad-arrows, cad-line-styles)
 Camera Tools ▸ 3D View Defaults · Full Camera · Overviews · Cross Section/Elevation · Wall Elevation · Walkthroughs   [cameras]
 Default Sets                                                                       (MISSING skip)
 Dimension ▸ Dimensions · Auto Story Pole Dimensions                                [dimensions] ← annotate.dimDefaults
