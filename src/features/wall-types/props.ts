@@ -1,5 +1,6 @@
-// Wall property sections: "Wall Type" (type, layers, reverse layers) and
-// "Pony Wall" (split wall with a lower type).
+// Wall property sections: "Wall Type" (type, layers, reverse layers; the
+// type is also on the General panel), "Pony Wall" (split wall with a lower
+// type, Chief's alignments) and the Wall Cap panel's lower wall cap.
 
 import type { App } from '../../core/app';
 import type { PlanData, Wall } from '../../core/model';
@@ -7,7 +8,7 @@ import type { Field, PropSection } from '../../core/registry';
 import type { WallType } from '../../core/shared';
 import { formatLength } from '../../core/units';
 import { fmtThk, layerSwatch, openWallTypesDialog } from './dialog';
-import { canHaveType, DEFAULT_PONY_HEIGHT, defaultType, faceOnSide, findType, isLayeredWall, typeThickness, type PonyAlign, type TypeAuto } from './logic';
+import { ALIGN_LABELS, CAP_HEIGHT, CAP_OVERHANG, canHaveType, defaultType, faceOnSide, findType, isLayeredWall, newPony, PONY_ALIGNS, typeThickness, type PonyAlign, type TypeAuto } from './logic';
 
 function editWall(app: App, id: string, fn: (w: Wall, d: PlanData) => void): void {
   app.store.commit((d) => {
@@ -23,8 +24,12 @@ export function setWallType(w: Wall, t: WallType): void {
   w.thickness = typeThickness(t);
 }
 
-/** "Siding-6 (7 3/16")"; copies made by a thickness edit already carry their thickness in the name. */
-export const typeLabel = (t: WallType): string => (/\)\s*$/.test(t.name) ? t.name : `${t.name} (${fmtThk(typeThickness(t))})`);
+/**
+ * "Siding-6 (7 1/4")": the thickness in the active number style, as the
+ * Wall Specification's Thickness shows it. Copies made by a thickness edit
+ * already carry their thickness in the name.
+ */
+export const typeLabel = (t: WallType): string => (/\)\s*$/.test(t.name) ? t.name : `${t.name} (${formatLength(typeThickness(t))})`);
 
 function typeOptions(d: PlanData): { value: string; label: string }[] {
   return (d.wallTypes ?? []).map((t) => ({ value: t.id, label: typeLabel(t) }));
@@ -124,8 +129,13 @@ export function wallTypeSections(app: App, id: string): PropSection[] | null {
     });
   }
   fields.push({ kind: 'button', label: 'Edit Wall Types…', run: () => void openWallTypesDialog(app, w.typeId).then(() => app.ui.refreshPanels()) });
-  const sections: PropSection[] = [{ title: 'Wall Type', order: 1, fields }];
+  const sections: PropSection[] = [
+    // The type is also on the General panel: it is the setting people change most.
+    { title: 'Wall Type', order: 0.5, panel: 'General', fields: [{ ...fields[0] }] },
+    { title: 'Wall Type', order: 1, fields },
+  ];
   if (layered && t) sections.push(ponySection(app, w, t));
+  if (layered && t && w.pony) sections.push(capSection(app, w));
   return sections;
 }
 
@@ -143,10 +153,9 @@ function ponySection(app: App, w: Wall, t: WallType): PropSection {
             delete x.pony;
             return;
           }
-          // Exterior walls default to a stone base; interior ones to their own type.
-          const stone = findType(dd, 'stone-8');
-          const lower = x.extSide && stone ? stone : findType(dd, x.typeId) ?? t;
-          x.pony = { height: Math.min(DEFAULT_PONY_HEIGHT, Math.max(1, x.height - 12)), lowerTypeId: lower.id };
+          // Pony Wall Defaults: exterior walls get the default lower type (a stone base), interior ones their own type.
+          x.pony = newPony(dd, x);
+          if (!findType(dd, x.pony.lowerTypeId)) x.pony.lowerTypeId = t.id;
         }),
     },
   ];
@@ -176,13 +185,9 @@ function ponySection(app: App, w: Wall, t: WallType): PropSection {
       },
       {
         kind: 'select',
-        label: 'Align parts at',
+        label: 'Align pony walls at',
         value: p.align ?? 'interior',
-        options: [
-          { value: 'interior', label: 'Interior surfaces' },
-          { value: 'center', label: 'Centers' },
-          { value: 'exterior', label: 'Exterior surfaces' },
-        ],
+        options: PONY_ALIGNS.map((a) => ({ value: a, label: ALIGN_LABELS[a] })),
         set: (v) =>
           editWall(app, id, (x) => {
             if (!x.pony) return;
@@ -193,4 +198,38 @@ function ponySection(app: App, w: Wall, t: WallType): PropSection {
     );
   }
   return { title: 'Pony Wall', order: 2, collapsed: !w.pony, fields };
+}
+
+/** Wall Cap panel: a cap (water table) over the top of the lower part of a pony wall. */
+function capSection(app: App, w: Wall): PropSection {
+  const id = w.id;
+  return {
+    title: 'Lower Wall Cap',
+    order: 3,
+    panel: 'Wall Cap',
+    fields: [
+      {
+        kind: 'checkbox',
+        label: 'Cap over the lower wall',
+        value: !!w.pony?.cap,
+        set: (on) =>
+          editWall(app, id, (x) => {
+            if (!x.pony) return;
+            if (on) x.pony.cap = true;
+            else delete x.pony.cap;
+          }),
+      },
+      { kind: 'info', label: 'Cap', value: `${fmtThk(CAP_HEIGHT)} high, ${fmtThk(CAP_OVERHANG)} past the lower wall's exterior face` },
+      {
+        kind: 'material',
+        label: 'Cap material',
+        value: app.store.data.materials[`${id}:cap`] ?? null,
+        set: (m) =>
+          app.store.commit((d) => {
+            if (m) d.materials[`${id}:cap`] = m;
+            else delete d.materials[`${id}:cap`];
+          }),
+      },
+    ],
+  };
 }

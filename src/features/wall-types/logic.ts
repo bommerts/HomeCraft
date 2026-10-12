@@ -3,16 +3,27 @@
 // every wall's type, thickness and layer orientation consistent.
 
 import { add, detectFaces, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, newId, nonRoomWallKinds, type PlanData, type Wall } from '../../core/model';
+import { clone, definesRooms, newId, type PlanData, type Wall } from '../../core/model';
 import { roomTypes, wallKindOf } from '../../core/registry';
 import type { WallLayer, WallType } from '../../core/shared';
 import { formatLength } from '../../core/units';
-import { DEFAULT_EXTERIOR, DEFAULT_INTERIOR, defaultWallTypes } from './library';
+import { DEFAULT_EXTERIOR, DEFAULT_INTERIOR, defaultWallTypes, GLASS_WALL, glassWallType } from './library';
 
 /** How a wall picks its type automatically: by where it is, or always the plan's exterior/interior default. */
 export type TypeAuto = 'position' | 'exterior' | 'interior';
 
-export type PonyAlign = 'exterior' | 'center' | 'interior';
+/** Chief's Align Pony Walls at: Outer Surface, Main Layer Outside, Wall Center, Main Layer Inside, Inner Surface. */
+export type PonyAlign = 'exterior' | 'main-outside' | 'center' | 'main-inside' | 'interior';
+
+export const PONY_ALIGNS: PonyAlign[] = ['exterior', 'main-outside', 'center', 'main-inside', 'interior'];
+
+export const ALIGN_LABELS: Record<PonyAlign, string> = {
+  exterior: 'Outer Surface',
+  'main-outside': 'Main Layer Outside',
+  center: 'Wall Center',
+  'main-inside': 'Main Layer Inside',
+  interior: 'Inner Surface',
+};
 
 export interface PonyWall {
   /** Height of the split above the floor. */
@@ -21,6 +32,17 @@ export interface PonyWall {
   lowerTypeId: string;
   /** Which surfaces of the upper and lower parts line up. Default 'interior'. */
   align?: PonyAlign;
+  /** A cap (water table) over the top of the lower wall, projecting past its exterior face (Chief: Wall Cap panel). */
+  cap?: boolean;
+}
+
+/** Pony Wall Defaults: what the Pony Wall tool and the Pony Wall check box start from. */
+export interface PonyDefaults {
+  /** Lower wall type of exterior pony walls (interior pony walls use their own type). */
+  lowerTypeId?: string;
+  height?: number;
+  align?: PonyAlign;
+  cap?: boolean;
 }
 
 declare module '../../core/model' {
@@ -36,6 +58,8 @@ declare module '../../core/model' {
     /** Default wall type ids for exterior and interior walls. */
     exteriorWallType?: string;
     interiorWallType?: string;
+    /** Pony Wall Defaults. */
+    ponyDefaults?: PonyDefaults;
   }
 }
 
@@ -43,6 +67,9 @@ export const EPS = 1e-3;
 /** Smallest main layer a thickness edit may leave (Chief: 1/16"). */
 export const MIN_MAIN = 1 / 16;
 export const DEFAULT_PONY_HEIGHT = 36;
+/** The cap over a lower pony wall: thickness and how far it projects past the lower wall's exterior face. */
+export const CAP_HEIGHT = 1.5;
+export const CAP_OVERHANG = 1;
 
 const near = (a: number, b: number, eps = EPS): boolean => Math.abs(a - b) <= eps;
 
@@ -184,7 +211,7 @@ export interface RoomRegion {
 
 /** Rooms on a level as plain polygons (centerline outlines), from the walls alone. */
 export function levelRegions(d: PlanData, levelId: string): RoomRegion[] {
-  const walls = d.walls.filter((w) => w.levelId === levelId && !nonRoomWallKinds.has(w.kind ?? 'wall'));
+  const walls = d.walls.filter((w) => w.levelId === levelId && definesRooms(w));
   if (walls.length < 3) return [];
   const tags = d.roomTags.filter((t) => t.levelId === levelId);
   return detectFaces(walls).rooms.map((r) => {
@@ -279,6 +306,8 @@ export function syncDefaultThickness(d: PlanData): void {
 /** Run on load: create the library for plans that have none and let their walls pick types by position. */
 export function migrateWallTypes(d: PlanData): void {
   const fresh = ensureLibrary(d);
+  // Plans from before the Glass Wall tool get its type.
+  if (!findType(d, GLASS_WALL)) d.wallTypes!.push(glassWallType());
   if (fresh) {
     for (const w of d.walls) {
       if (!isLayeredWall(w)) continue;
@@ -391,7 +420,8 @@ export function normalizeWallTypes(d: PlanData): void {
         if (!findType(d, p.lowerTypeId)) p.lowerTypeId = t.id;
         const h = Number(p.height);
         p.height = Math.min(Math.max(Number.isFinite(h) ? h : DEFAULT_PONY_HEIGHT, 1), Math.max(1, w.height - 1));
-        if (p.align !== 'exterior' && p.align !== 'center' && p.align !== 'interior') delete p.align;
+        if (!PONY_ALIGNS.includes(p.align as PonyAlign)) delete p.align;
+        if (p.cap !== true) delete p.cap;
       }
     }
   }
@@ -413,17 +443,59 @@ export function applyTypeThickness(d: PlanData): void {
 // ---------------------------------------------------------------------------
 // Pony walls
 
+/** Distances from a type's exterior face to the outside and inside of its main layer. */
+export function mainOffsets(t: WallType): { out: number; in: number } {
+  const main = Math.min(Math.max(0, t.main), t.layers.length - 1);
+  let e = 0;
+  for (let i = 0; i < main; i++) e += Math.max(0, t.layers[i].thickness);
+  return { out: e, in: e + Math.max(0, t.layers[main]?.thickness ?? 0) };
+}
+
+/** Pony Wall Defaults with every field filled. */
+export function ponyDefaults(d: PlanData): Required<PonyDefaults> {
+  const p = d.settings.ponyDefaults ?? {};
+  const h = Number(p.height);
+  return {
+    lowerTypeId: findType(d, p.lowerTypeId)?.id ?? findType(d, 'stone-8')?.id ?? defaultType(d, 'exterior')?.id ?? '',
+    height: Number.isFinite(h) && h >= 1 ? h : DEFAULT_PONY_HEIGHT,
+    align: PONY_ALIGNS.includes(p.align as PonyAlign) ? (p.align as PonyAlign) : 'main-inside',
+    cap: p.cap !== false,
+  };
+}
+
+/** A new pony setting for a wall from the Pony Wall Defaults (exterior walls get the default lower type, interior ones their own type). */
+export function newPony(d: PlanData, w: Pick<Wall, 'height' | 'extSide' | 'typeId'>, exterior = !!w.extSide): PonyWall {
+  const def = ponyDefaults(d);
+  const lower = exterior ? findType(d, def.lowerTypeId) : findType(d, w.typeId);
+  const lowerId = lower?.id ?? def.lowerTypeId;
+  return {
+    height: Math.min(def.height, Math.max(1, w.height - 12)),
+    lowerTypeId: lowerId,
+    ...(def.align !== 'interior' ? { align: def.align } : {}),
+    ...(def.cap && exterior ? { cap: true } : {}),
+  };
+}
+
 /**
  * Across-wall extent of the lower part of a pony wall, as perpendicular
  * offsets from the centerline: `faceAt` is where the lower type's exterior
  * face sits (signed like layerBands), `lo..hi` the band it covers.
  */
-export function ponyBand(w: Wall, lower: WallType): { faceAt: number; lo: number; hi: number } {
+export function ponyBand(w: Wall, lower: WallType, upper?: WallType): { faceAt: number; lo: number; hi: number } {
   const T = w.thickness;
   const TL = typeThickness(lower);
   const align = w.pony?.align ?? 'interior';
   // e0: how far in from the upper wall's exterior face the lower part's exterior face is.
-  const e0 = align === 'exterior' ? 0 : align === 'interior' ? T - TL : (T - TL) / 2;
+  let e0: number;
+  if ((align === 'main-outside' || align === 'main-inside') && upper) {
+    // The main layers line up (Chief positions walls about their main layers).
+    const k = typeThickness(upper) > 0 ? T / typeThickness(upper) : 1;
+    const up = mainOffsets(upper);
+    const lo = mainOffsets(lower);
+    e0 = align === 'main-outside' ? up.out * k - lo.out : up.in * k - lo.in;
+  } else if (align === 'exterior' || align === 'main-outside') e0 = 0;
+  else if (align === 'center') e0 = (T - TL) / 2;
+  else e0 = T - TL;
   const sign = exteriorSign(w);
   const faceAt = T / 2 - e0;
   const a = sign * faceAt;

@@ -66,6 +66,7 @@ export const SPEC_PANELS: Record<string, SpecPanelTable> = {
       'Rails',
       'Framing',
       'Layer',
+      'Fill Style',
       'Materials',
       'Label',
       'Components',

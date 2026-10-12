@@ -285,6 +285,12 @@ const normalizers: PlanHook[] = [];
 export const nonRoomWallKinds = new Set<string>();
 /** Wall kinds that never count as exterior walls (registry.registerWallKind fills this). */
 export const nonExteriorWallKinds = new Set<string>(['divider']);
+/** Single walls that do not bound rooms (e.g. a wall's No Room Definition option); features push tests. */
+export const nonRoomWallTests: ((w: Wall) => boolean)[] = [];
+/** Does this wall take part in room definition? */
+export function definesRooms(w: Wall): boolean {
+  return !nonRoomWallKinds.has(w.kind ?? 'wall') && !nonRoomWallTests.some((t) => t(w));
+}
 
 /** Run on every loaded plan after core migration: fill your collections' defaults. */
 export function registerMigration(fn: PlanHook): void {
@@ -670,7 +676,7 @@ export class PlanStore {
     let d = this.derivedCache.get(levelId);
     if (!d) {
       const walls = this.wallsOn(levelId);
-      const roomWalls = walls.filter((w) => !nonRoomWallKinds.has(w.kind ?? 'wall'));
+      const roomWalls = walls.filter(definesRooms);
       const faces = detectFaces(roomWalls);
       d = {
         rooms: matchRooms(levelId, faces.rooms, this.data.roomTags),

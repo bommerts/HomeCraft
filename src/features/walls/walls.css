@@ -1,0 +1,17 @@
+/* Enter Coordinates dialog (features/walls/coords.ts). Theme tokens only. */
+.walls-coords-start,
+.walls-coords-end {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 4px 2px;
+  font-variant-numeric: tabular-nums;
+}
+.walls-coords-start {
+  border-bottom: 1px solid var(--chrome-border);
+  margin-bottom: 6px;
+}
+.walls-coords-end {
+  border-top: 1px solid var(--chrome-border);
+  margin-top: 6px;
+  color: var(--text);
+}

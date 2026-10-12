@@ -16,6 +16,7 @@
 import './wall-types.css';
 import './hooks';
 import './textures';
+import './tools';
 import type { App } from '../../core/app';
 import {
   materialDefs,
