@@ -7,7 +7,7 @@ import type { App } from '../../core/app';
 import { dot, sub } from '../../core/geometry';
 import { ensureRoomTag, type PlanData, type Room } from '../../core/model';
 import type { Build3DContext } from '../../core/registry';
-import { roomKind } from '../../core/registry';
+import { roomKind, wallKindOf } from '../../core/registry';
 import { wallHooks, type WallProfilePoint } from '../walls/index';
 import { fieldProfile, mergeProfiles, simplifyProfile, type ProfilePoint } from './geom';
 import { raisesWalls, resolveCeiling, type ResolvedCeiling } from './resolve';
@@ -112,6 +112,9 @@ export function adjustWallsToCeiling(app: App, d: PlanData, room: Room, height: 
   for (const id of room.wallIds) {
     const w = d.walls.find((x) => x.id === id);
     if (!w) continue;
+    // Railings and room dividers keep their own height (a porch's railings stay 36").
+    const k = wallKindOf(w);
+    if (k.hostsOpenings === false && k.exterior === false) continue;
     let target = height;
     for (const r of others) {
       const h = before.get(r.id);

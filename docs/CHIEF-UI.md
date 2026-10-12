@@ -324,7 +324,7 @@ drawing tools, so it goes right after Electrical.
 | **Wall ▸** | |
 | Straight Exterior Wall | → `wall` |
 | Straight Interior Wall | → `interior-wall` |
-| Straight Foundation Wall | MISSING (cheap: register a `foundation` wall kind with the foundation feature's defaults) |
+| Straight Foundation Wall | → `foundation-wall` (concrete wall with a footing; Wall Specification > Foundation) |
 | Straight Slab Footing · Straight Pony Wall · Straight Glass Pony Wall | MISSING (skip) |
 | Straight Glass Wall | MISSING (cheap: wall kind using a single glass layer) |
 | Straight Half-Wall | MISSING (cheap: `railing` with style Solid at 36") |
@@ -338,9 +338,9 @@ drawing tools, so it goes right after Electrical.
 | ——— Define Wall Types… | → `wallTypes.edit` |
 | **Railing and Deck ▸** | |
 | Straight Railing | → `railing` |
-| Straight Deck Railing | MISSING (cheap: railing whose enclosed room gets type Deck) |
-| Polygon Shaped Deck… | → `deck` |
-| Porch | → `porch` (OURS) |
+| Straight Deck Railing | → `deck-railing` (the room it encloses becomes a Deck room; each segment a railing, open edge, gate or steps) |
+| Polygon Shaped Deck… | → `deck` (drag or click an outline: a Deck room bounded by Deck Railing) |
+| Porch | → `porch` (OURS: a Porch room bounded by Deck Railing, posts to a beam, covered by the automatic roof) |
 | Curved Railing · Curved Deck Railing | MISSING (skip) |
 | **Fencing ▸** Fencing · Curved Fencing | → `site-fence` · MISSING (skip) |
 | **Door ▸** | |
@@ -429,7 +429,7 @@ drawing tools, so it goes right after Electrical.
 | ——— Connect Fixtures… | → `plumbing.connect` |
 | Remove Auto-Routed Pipes | → `plumbing.removeAuto` |
 | **Trim ▸** Molding Line · Molding Polyline · Corner Boards · Quoins · Auto Place Corner Boards · Auto Place Quoins · Replace Moldings | MISSING (skip) |
-| **Slab ▸** Slab · Slab Hole · Slab With Footing · Round Pier · Square Pad | MISSING (skip) |
+| **Slab ▸** Slab · Slab Hole · Slab With Footing · Round Pier · Square Pad | → `slab` · `slab-hole` · `slab-footing` · `pier-round` · `pad-square` |
 | **Slab ▸** Patio Slab | → `patio` (OURS) |
 | **Fireplace** (legacy masonry tool [M p.756]) | → `fixtures.place.fx-fireplace-masonry` |
 | **3D Solid ▸** · **Distributed Object** · **Image ▸** | MISSING (skip) |
@@ -794,8 +794,8 @@ and a dark set (X18 ships dark-mode toolbar images [N]).
 | # | Button (parent ▸ children, in order) | Mapping | Icon motif |
 |---|---|---|---|
 | 1 | Select Objects | `select` | white arrow pointer with a black outline |
-| 2 | **Wall ▸** Straight Exterior Wall · Straight Interior Wall · Straight Foundation Wall · Straight Pony Wall · Straight Glass Wall · Straight Half-Wall · Room Divider · Curved Exterior Wall · Curved Interior Wall · Polygon Shaped Room · Rectangular Room (OURS) · Wall Hatching · Fix Wall Connections · CAD to Walls · Define Wall Types | `wall`, `interior-wall`, MISSING, MISSING, MISSING, MISSING, `divider`, MISSING, MISSING, MISSING, `room-rect`, MISSING, MISSING, `cad.toWalls`, `wallTypes.edit` | Exterior: short thick wall slab in plan, siding hatch on one face and a grey framing core. Interior: thinner plain grey slab. Foundation: concrete-stipple slab with a footing. Divider: dashed thin line. Glass: pale-blue slab. Polygon room: hexagon of walls. Define Wall Types: wall cross-section showing its layers. |
-| 3 | **Railing and Deck ▸** Straight Railing · Straight Deck Railing · Polygon Shaped Deck · Porch (OURS) · Fencing | `railing`, MISSING, `deck`, `porch`, `site-fence` | railing: balusters under a top rail; deck: planks with a railing corner; fencing: picket fence |
+| 2 | **Wall ▸** Straight Exterior Wall · Straight Interior Wall · Straight Foundation Wall · Straight Pony Wall · Straight Glass Wall · Straight Half-Wall · Room Divider · Curved Exterior Wall · Curved Interior Wall · Polygon Shaped Room · Rectangular Room (OURS) · Wall Hatching · Fix Wall Connections · CAD to Walls · Define Wall Types | `wall`, `interior-wall`, `foundation-wall`, MISSING, MISSING, MISSING, `divider`, MISSING, MISSING, MISSING, `room-rect`, MISSING, MISSING, `cad.toWalls`, `wallTypes.edit` | Exterior: short thick wall slab in plan, siding hatch on one face and a grey framing core. Interior: thinner plain grey slab. Foundation: concrete-stipple slab with a footing. Divider: dashed thin line. Glass: pale-blue slab. Polygon room: hexagon of walls. Define Wall Types: wall cross-section showing its layers. |
+| 3 | **Railing and Deck ▸** Straight Railing · Straight Deck Railing · Polygon Shaped Deck · Porch (OURS) · Fencing | `railing`, `deck-railing`, `deck`, `porch`, `site-fence` | railing: balusters under a top rail; deck: planks with a railing corner; fencing: picket fence |
 | 4 | **Cabinet ▸** Base Cabinet · Wall Cabinet · Full Height Cabinet · Island (OURS) · Vanity (OURS) · Cabinet Filler · Soffit · Shelf · Partition | `cabinet-base`, `cabinet-wall`, `cabinet-tall`, `cabinet-island`, `cabinet-vanity`, MISSING, `soffit`, MISSING, MISSING | 3D wood-tone cabinet: base = drawer over two doors with a countertop; wall = upper box with two doors; full height = tall pantry; soffit = plain box against a ceiling line |
 | 5 | **Door ▸** Hinged Door · Doorway · Sliding Door · Pocket Door · Bifold Door · Garage Door · Fixed Door · Barn Door · Shower Door | `door`, `opening`, `sliding-door`, `dwl.place.door-pocket`, `dwl.place.door-bifold-2`, `garage-door`, `dwl.place.door-fixed`, `dwl.place.door-barn`, `dwl.place.door-shower` | plan door: wall gap with a leaf and a quarter-circle swing arc. Doorway = gap with casing ticks. Sliding = two offset panels with an arrow. Pocket = leaf half inside the wall. Bifold = zig-zag. Garage = sectional door in elevation. Barn = panel on a rail. |
 | 6 | **Window ▸** Window · Bay Window · Box Window · Bow Window · Pass-Through · Wall Niche | `window`, `bay-window`, `dwl.place.window-box`, `bow-window`, `dwl.place.opening-pass-through`, `dwl.place.window-niche` | plan window: wall gap with three thin parallel glass lines; bay = angled three-part projection; bow = arc; box = square projection; niche = recess |
