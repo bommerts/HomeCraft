@@ -6,7 +6,7 @@
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
-import { add, scale, type Vec2 } from '../../core/geometry';
+import { add, dot, scale, sub, type Vec2 } from '../../core/geometry';
 import { newId, type PlanData } from '../../core/model';
 import { registerBuilder3D, registerDefaultsSection, registerDrawer, registerEntityType, registerProps, registerTool, type Field, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
@@ -68,6 +68,34 @@ registerEntityType({
     const id = newId('dm');
     d.dormers = [...(d.dormers ?? []), { ...src, id, levelId, at: add(src.at, delta) }];
     return id;
+  },
+  // Chief: resize handles on the side walls change the width; the other side stays put.
+  handles(app, id) {
+    const m = findDormer(app.store.data, id);
+    const g = m ? geometryOf(app.store.data, m) : null;
+    if (!m || !g) return [];
+    const { a, u } = g.frame;
+    const w2 = Math.max(12, m.width) / 2;
+    const depth = Math.max(...g.cheek.map((p) => p.x));
+    return ([1, -1] as const).map((sign) => ({
+      p: add(add(m.at, scale(a, sign * w2)), scale(u, Math.min(18, depth / 2))),
+      kind: 'edge' as const,
+      cursor: 'ew-resize',
+      drag: (ap: App) => {
+        const cur = findDormer(ap.store.data, id) ?? m;
+        const side = scale(a, sign);
+        const opposite = add(cur.at, scale(side, -Math.max(12, cur.width) / 2));
+        return {
+          move(pt: Vec2) {
+            const x = findDormer(ap.store.data, id);
+            if (!x) return;
+            const width = Math.round(Math.max(24, Math.min(360, dot(sub(pt, opposite), side))) * 8) / 8;
+            x.width = width;
+            x.at = add(opposite, scale(side, width / 2));
+          },
+        };
+      },
+    }));
   },
 });
 
