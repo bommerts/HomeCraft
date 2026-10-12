@@ -612,7 +612,8 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Materials ▸ Adjust Material Definition… | | → tool `paint-adjust` (`materials.edit` starts it; own scoping mode, Plan by default) |
 | Materials ▸ Replace Material in Plan… | | → `materials.replace` (OURS alias) |
 | Materials ▸ Remove Unused Textures… | | → `materials.purgeTextures` (OURS) |
-| Materials ▸ Convert Textures · Create Plan Materials Library | | MISSING (skip) |
+| Materials ▸ Convert Textures | | MISSING (skip) |
+| Materials ▸ Create Plan Materials Library | | → `materials.createPlanLibrary` (User Catalog > Materials > *plan name*) |
 | Material Builder… · Adjust 3D Cladding ▸ | | MISSING (skip) |
 | ——— **Walkthroughs ▸** Create Walkthrough Path | | → tool `walk-path` |
 | Create Orbital Walkthrough Path | | → `cameras.turntable` |
@@ -1493,6 +1494,7 @@ Other placement rules:
 - Library items **snap and auto-mount**: on the floor, on a counter, on a wall within 8", or under a wall cabinet.
 
 **Contextual menu** (items vary by type): Update · Cut/Copy/Paste · Copy to User Catalog · Copy Item List · Search in Folder(s) · New ▸ · Regenerate Thumbnail · Delete · Duplicate · Rename (F2) · Add Link · Move to Folder · Tags ▸ · Export Library · Adjust Lights · Open Object/Open Symbol · Manage Folders · Search Attributes · Download Catalog · Expand All/Collapse All · Show in Folder · Restore from Trash. Keyboard: F2 renames, Delete deletes.
+Ours: Paint With / Place · Add to Favorites · Show in Folder · Copy Item Name; User Catalog materials also have Open Object… (Define Material on the library entry) and Delete.
 
 **Mapping our data**
 
@@ -1989,6 +1991,7 @@ positions see §4.
 | command | `materials.scope.plan` | Plan | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Plan scoping mode |  |
 | command | `materials.match` | Only Replace the Clicked Material | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Only Replace the Clicked Material | OURS |
 | command | `materials.blend` | Blend Colors With Materials | 3D/Material Painter | 3D > Material Painter > Blend Colors With Materials |  |
+| command | `materials.createPlanLibrary` | Create Plan Materials Library | 3D/Materials | 3D > Materials > Create Plan Materials Library |  |
 | command | `materials.replace` | Replace Material in Plan… | Tools | 3D > Materials > Replace Material in Plan… (and the Plan Materials dialog) | OURS menu alias |
 | command | `materials.purgeTextures` | Remove Unused Textures… | Tools | 3D > Materials > Remove Unused Textures… | OURS |
 | command | `moldings.defaults` | Molding Defaults… | Interior/Moldings | Edit > Default Settings > Floors and Rooms > Floor N Defaults > MOLDINGS panel |  |
