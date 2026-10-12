@@ -70,8 +70,9 @@ import {
 } from './context';
 import { countertopLevels, countertopMaterial, countertopHoles } from './countertops';
 import { counterGeometry } from './edges';
+import { fillerSolids } from './fillers';
 import { autoLabel, displayLabel } from './labels';
-import { cabinetModel } from './model3d';
+import { cabinetModel, shaded } from './model3d';
 import { frontContext, materialName, setMat, setWidth, changeKind } from './props';
 import { estimateLines, scheduleRows } from './report';
 import { runGroups } from './runs';
@@ -92,7 +93,6 @@ import {
   placedSize,
   propsOf,
   seatingOf,
-  STD,
   type CabinetDefaults,
   type CabinetProps,
   type FamilyDefaults,
@@ -365,36 +365,11 @@ registerBuilder3D({
         const owner = findObj(plan, f.owner);
         if (!owner) continue;
         const ref = { type: 'object', id: owner.id };
-        const door = ctx.mat(`${owner.id}:door`, materialOf(plan, owner, 'door'));
         const box = ctx.mat(`${owner.id}:box`, materialOf(plan, owner, 'box'));
-        const a = f.front.a;
-        const b = f.front.b;
-        const L = dist(a, b);
-        if (L < 0.05) continue;
-        const u = scale(sub(b, a), 1 / L);
-        const back = { x: -u.y, y: u.x };
-        // Front at the face, T deep; toe kick set back by the toe depth.
-        const panel = (off0: number, off1: number): Vec2[] => {
-          const pts = [add(a, scale(back, off0)), add(b, scale(back, off0)), add(b, scale(back, off1)), add(a, scale(back, off1))];
-          return polygonArea(pts) < 0 ? pts.reverse() : pts;
-        };
-        const meta = { layer: 'cabinets', ref, levelId: level.id, surface: `${owner.id}:door` };
-        const y0 = elev + f.bottom + (f.family === 'wall' ? 0 : f.toe);
-        ctx.prism(panel(0, STD.doorT), y0, elev + f.top, door, meta);
-        if (f.family !== 'wall' && f.toe > 0) {
-          ctx.prism(panel(f.toeDepth, f.toeDepth + STD.side), elev + f.bottom, elev + f.bottom + f.toe, box, { ...meta, surface: `${owner.id}:box` });
+        const mats = { door: ctx.mat(`${owner.id}:door`, materialOf(plan, owner, 'door')), box, toe: shaded(box) };
+        for (const s of fillerSolids(plan, f, owner)) {
+          ctx.prism(s.pts, elev + s.y0, elev + s.y1, mats[s.slot], { layer: 'cabinets', ref, levelId: level.id, surface: `${owner.id}:${s.slot === 'toe' ? 'box' : s.slot}` });
         }
-        if (f.family === 'wall') ctx.prism(panel(STD.doorT, owner.depth - STD.back), elev + f.bottom, elev + f.bottom + STD.side, box, { ...meta, surface: `${owner.id}:box` });
-        // Fillers get the same moldings as the cabinets beside them [M p.649]: crown along the top, light rail below.
-        if (f.family !== 'base' && opt(plan, owner, 'crown')) {
-          const steps: [number, number, number][] = [
-            [0, 1.25, 0.6],
-            [1.25, 2.5, 1.5],
-            [2.5, 3.25, 2.4],
-          ];
-          for (const [ya, yb, out] of steps) ctx.prism(panel(-out, 0.01), elev + f.top + ya, elev + f.top + yb, door, meta);
-        }
-        if (f.family === 'wall' && opt(plan, owner, 'lightRail')) ctx.prism(panel(-0.25, 0.75), elev + f.bottom - 1.25, elev + f.bottom, door, meta);
       }
       // Cabinets block walking (islands, runs, tall cabinets).
       for (const o of ctx.store.objectsOn(level.id)) {

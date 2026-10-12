@@ -515,10 +515,13 @@ function shell(p: Parts, x0: number, x1: number, y0: number, y1: number, z0: num
   }
 }
 
+/** Toe kicks are a shade darker, so the recess reads under the cabinets in any light (as in Chief's renders). */
+const TOE = `box${SHADE}`;
+
 /** Toe-kick plinth under a rectangular box. */
 function plinth(p: Parts, x0: number, x1: number, toe: number, z0: number, zFront: number, toeDepth: number): void {
   if (toe <= 0) return;
-  p.box('box', x0, x1, 0, toe, z0, zFront - toeDepth);
+  p.box(TOE, x0, x1, 0, toe, z0, zFront - toeDepth);
 }
 
 /** Crown molding along the front and exposed ends at the top of a wall / tall cabinet (local box). */
@@ -618,12 +621,12 @@ export function buildParts(input: ModelInput): Parts {
         offsetLoop(fp.pts.map((a, i) => ({ a, b: fp.pts[(i + 1) % fp.pts.length], off: fp.roles[i] === 'front' ? -off : 0 }))).pts;
       const y0 = k.family === 'wall' ? 0 : toe;
       p.prism('box', inset(T), y0, h);
-      if (toe > 0 && k.family !== 'wall') p.prism('box', inset(T + toeDepth), 0, toe);
+      if (toe > 0 && k.family !== 'wall') p.prism(TOE, inset(T + toeDepth), 0, toe);
       break;
     }
     case 'shelf-end': {
       const arc = (inset: number): Vec2[] => [{ x: x0, y: zBack }, ...radiusArc(o, inset, 12)];
-      if (toe > 0) p.prism('box', arc(toeDepth), 0, toe);
+      if (toe > 0) p.prism(TOE, arc(toeDepth), 0, toe);
       p.prism('box', [
         { x: x0, y: zBack },
         { x: x1, y: zBack },
@@ -687,7 +690,7 @@ export function buildParts(input: ModelInput): Parts {
     case 'partition': {
       if (toe > 0) {
         p.box('box', x0, x1, toe, h, zBack, zFront);
-        p.box('box', x0, x1, 0, toe, zBack, zFront - toeDepth);
+        p.box(TOE, x0, x1, 0, toe, zBack, zFront - toeDepth);
       } else p.box('box', x0, x1, 0, h, zBack, zFront);
       break;
     }

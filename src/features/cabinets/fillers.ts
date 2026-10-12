@@ -21,7 +21,9 @@ import {
   generalValue,
   hasCountertop,
   kindOf,
+  opt,
   propsOf,
+  STD,
   toeDepthOf,
   toeHeightOf,
   type DefaultsFamily,
@@ -254,6 +256,52 @@ function cornerGap(a: Box, b: Box): { gap: number; s0: number; s1: number } | nu
     return { gap, s0: b.x1, s1: ax0 };
   }
   return null;
+}
+
+/** A solid of an automatic filler in 3D: a plan polygon (counter-clockwise) extruded between heights above the level floor. */
+export interface FillerSolid {
+  pts: Vec2[];
+  y0: number;
+  y1: number;
+  /** Material slot; the toe kick is the box finish a shade darker. */
+  slot: 'door' | 'box' | 'toe';
+}
+
+/**
+ * The 3D pieces of an automatic filler: its front surface (flush with the
+ * doors, above the toe kick), the toe kick plate set back by the toe depth,
+ * a wall filler's bottom, and the crown and light rail of the cabinets
+ * beside it [M p.649].
+ */
+export function fillerSolids(plan: PlanLike | undefined, f: AutoFiller, owner: PlacedObject): FillerSolid[] {
+  const { a, b } = f.front;
+  const L = Math.hypot(b.x - a.x, b.y - a.y);
+  if (L < 0.05) return [];
+  const u = { x: (b.x - a.x) / L, y: (b.y - a.y) / L };
+  // a→b runs left to right as seen from the front, so "back" (into the cabinet) is u turned clockwise in plan (y down).
+  const back = { x: u.y, y: -u.x };
+  const at = (p: Vec2, off: number): Vec2 => ({ x: p.x + back.x * off, y: p.y + back.y * off });
+  const panel = (off0: number, off1: number): Vec2[] => {
+    const pts = [at(a, off0), at(b, off0), at(b, off1), at(a, off1)];
+    let area = 0;
+    for (let i = 0; i < 4; i++) area += pts[i].x * pts[(i + 1) % 4].y - pts[(i + 1) % 4].x * pts[i].y;
+    return area < 0 ? pts.reverse() : pts;
+  };
+  const out: FillerSolid[] = [];
+  const wall = f.family === 'wall';
+  out.push({ pts: panel(0, STD.doorT), y0: f.bottom + (wall ? 0 : f.toe), y1: f.top, slot: 'door' });
+  if (!wall && f.toe > 0) out.push({ pts: panel(f.toeDepth, f.toeDepth + STD.side), y0: f.bottom, y1: f.bottom + f.toe, slot: 'toe' });
+  if (wall) out.push({ pts: panel(STD.doorT, Math.max(STD.doorT + 0.5, owner.depth - STD.back)), y0: f.bottom, y1: f.bottom + STD.side, slot: 'box' });
+  if (f.family !== 'base' && opt(plan, owner, 'crown')) {
+    const steps: [number, number, number][] = [
+      [0, 1.25, 0.6],
+      [1.25, 2.5, 1.5],
+      [2.5, 3.25, 2.4],
+    ];
+    for (const [ya, yb, o] of steps) out.push({ pts: panel(-o, 0.01), y0: f.top + ya, y1: f.top + yb, slot: 'door' });
+  }
+  if (wall && opt(plan, owner, 'lightRail')) out.push({ pts: panel(-0.25, 0.75), y0: f.bottom - 1.25, y1: f.bottom, slot: 'door' });
+  return out;
 }
 
 /**

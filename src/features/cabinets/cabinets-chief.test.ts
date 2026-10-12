@@ -16,7 +16,7 @@ import { commands, defaultsSections, entityTypes, features, registerCatalogItem,
 import { startPlacing } from '../../core/catalog';
 import { blindFor, fillersFor, runsOn, type CustomCountertop } from './context';
 import { countertopHoles, countertopLevels, waterfalls } from './countertops';
-import { autoFillers, blindOf } from './fillers';
+import { autoFillers, blindOf, fillerSolids } from './fillers';
 import { autoRows, cabinetFaces, rowHeights, rowsToItems } from './fronts';
 import { autoLabel } from './labels';
 import { buildParts } from './model3d';
@@ -219,6 +219,40 @@ describe('automatic fillers', () => {
     const f = fillersFor(d, 'L1');
     expect(f.some((x) => x.other === null && x.family === 'base')).toBe(true);
     expect(f.some((x) => x.family === 'wall' && x.counter === false)).toBe(true);
+  });
+
+  it('builds the filler front, toe kick and wall filler bottom inside the gap, not in front of the run', () => {
+    for (const rotation of [0, Math.PI / 2, Math.PI, -Math.PI / 2]) {
+      const d = kitchenPlan();
+      d.objects.push(cab('cab-base', 12, 15, { rotation }), cab('cab-base', 38, 15, { rotation }), cab('cab-wall', 12, 9, { rotation }), cab('cab-wall', 43.5, 9, { rotation }));
+      // Rotate the cabinets about their own centres: place them by hand so their fronts still face each axis.
+      const c = Math.cos(rotation);
+      const s = Math.sin(rotation);
+      for (const o of d.objects) {
+        const x = o.x;
+        const y = o.y;
+        o.x = 200 + x * c - y * s;
+        o.y = 200 + x * s + y * c;
+      }
+      const fills = autoFillers(d, d.objects, []);
+      expect(fills).toHaveLength(2);
+      for (const f of fills) {
+        const owner = d.objects.find((o) => o.id === f.owner)!;
+        const uy = { x: -Math.sin(owner.rotation), y: Math.cos(owner.rotation) };
+        // Distance of a point behind the cabinet's front plane (positive = inside the cabinet).
+        const frontAt = owner.x * uy.x + owner.y * uy.y + owner.depth / 2;
+        const behind = (p: { x: number; y: number }): number => frontAt - (p.x * uy.x + p.y * uy.y);
+        const solids = fillerSolids(d, f, owner);
+        const front = solids[0];
+        expect(front.slot).toBe('door');
+        for (const p of front.pts) expect(behind(p)).toBeGreaterThanOrEqual(-1e-6);
+        const deep = f.family === 'wall' ? solids[1] : solids.find((x) => x.slot === 'toe')!;
+        expect(deep).toBeTruthy();
+        // The toe kick plate (base) sits 3" back; a wall filler's bottom runs back to the cabinet back.
+        for (const p of deep.pts) expect(behind(p)).toBeGreaterThan(0.5);
+        for (const p of deep.pts) expect(behind(p)).toBeLessThanOrEqual(owner.depth + 1e-6);
+      }
+    }
   });
 
   it('closes the exposed end next to a filler (no crown or light rail there)', () => {
@@ -661,3 +695,4 @@ describe('side panels and peninsula backs', () => {
     expect(b.min.z).toBeLessThan(-12 - 0.5);
   });
 });
+
