@@ -27,6 +27,7 @@ import {
   seatingOf,
   STD,
   toeHeightOf,
+  type DoorStyle,
   type FaceItemType,
   type FaceRow,
   type PlanLike,
@@ -49,6 +50,8 @@ export interface FrontItem {
   styled?: boolean;
   /** Custom fronts: the face row this item came from (for the face item editor). */
   row?: number;
+  /** The item's own door or drawer style (custom fronts); else the cabinet's. */
+  style?: DoorStyle;
 }
 
 export interface Face {
@@ -230,6 +233,7 @@ function rowItems(o: PlacedObject, plan: PlanLike | undefined, row: FaceRow, x0:
       out.push({ kind: 'door', x0: a, x1: m, y0, y1, hinge: 'left', pull, row: index }, { kind: 'door', x0: m, x1: b, y0, y1, hinge: 'right', pull, row: index });
     } else out.push({ kind, x0: a, x1: b, y0, y1, row: index });
   }
+  if (row.style && row.style !== 'open') for (const it of out) if (it.kind === 'door' || it.kind === 'drawer' || it.kind === 'false') it.style = row.style;
   return out;
 }
 

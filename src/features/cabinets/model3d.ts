@@ -260,7 +260,7 @@ function buildFace(p: Parts, face: Face, o: FaceOptions): void {
     switch (it.kind) {
       case 'door': {
         const build = (): void => {
-          doorLeaf(p, o.style, x0, x1, y0, y1, false);
+          doorLeaf(p, it.style ?? o.style, x0, x1, y0, y1, false);
           pull(p, o.hw, it, x0, x1, y0, y1);
         };
         if (o.openDoors && o.swing > 0.5) {
@@ -274,7 +274,7 @@ function buildFace(p: Parts, face: Face, o: FaceOptions): void {
       }
       case 'drawer': {
         const build = (): void => {
-          doorLeaf(p, o.drawerStyle, x0, x1, y0, y1, true);
+          doorLeaf(p, it.style ?? o.drawerStyle, x0, x1, y0, y1, true);
           pull(p, o.hw, it, x0, x1, y0, y1);
           if (o.openDrawers) drawerBox(p, x0, x1, y0, y1, o.drawerTravel);
         };
@@ -283,7 +283,7 @@ function buildFace(p: Parts, face: Face, o: FaceOptions): void {
         break;
       }
       case 'false':
-        doorLeaf(p, o.drawerStyle, x0, x1, y0, y1, true);
+        doorLeaf(p, it.style ?? o.drawerStyle, x0, x1, y0, y1, true);
         break;
       case 'panel':
         if (it.styled) doorLeaf(p, o.style === 'glass' || o.style === 'open' ? 'shaker' : o.style, it.x0, it.x1, it.y0, it.y1, false);

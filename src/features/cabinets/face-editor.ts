@@ -14,7 +14,23 @@ import type { PlacedObject, PlanData } from '../../core/model';
 import type { Field } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { cabinetFaces, faceRowsOf, rowHeights, type FrontContext, type FrontItem } from './fronts';
-import { FACE_ITEM_TYPES, hasEditableFront, kindOf, labelOfOption, propsOf, SIDE_TYPES, toeHeightOf, type CabinetProps, type FaceItemType, type FaceRow, type SideType } from './spec';
+import {
+  DOOR_STYLES,
+  doorStyleOf,
+  drawerStyleOf,
+  FACE_ITEM_TYPES,
+  hasEditableFront,
+  kindOf,
+  labelOfOption,
+  propsOf,
+  SIDE_TYPES,
+  toeHeightOf,
+  type CabinetProps,
+  type DoorStyle,
+  type FaceItemType,
+  type FaceRow,
+  type SideType,
+} from './spec';
 
 type Side = 'front' | 'back' | 'left' | 'right';
 
@@ -358,6 +374,25 @@ function renderEditor(host: HTMLElement, deps: FaceEditorDeps): void {
         { value: 'right', label: 'Auto Right' },
       ],
       set: (v) => editRows((rs) => (rs[st.row].hinge = v as 'left' | 'right')),
+    });
+  }
+  // Each door or drawer item can have its own style [M p.676]; Default follows the Door/Drawer panel.
+  const isDoor = sel.type === 'door' || sel.type === 'door-left' || sel.type === 'door-right' || sel.type === 'double-door';
+  const isDrawer = sel.type === 'drawer' || sel.type === 'false-drawer';
+  if (isDoor || isDrawer) {
+    const own = doorStyleOf(plan, o);
+    const cabStyle = isDoor ? own : drawerStyleOf(plan, o);
+    const choices = DOOR_STYLES.filter((x) => x.value !== 'open' && (isDoor || x.value !== 'glass'));
+    fields.push({
+      kind: 'select',
+      label: isDoor ? 'Door Style' : 'Drawer Style',
+      value: sel.style ?? '',
+      options: [{ value: '', label: `Default (${labelOfOption(DOOR_STYLES, cabStyle)})` }, ...choices],
+      set: (v) =>
+        editRows((rs) => {
+          if (v) rs[st.row].style = v as DoorStyle;
+          else delete rs[st.row].style;
+        }),
     });
   }
   const box = el('div', 'cab-face-props');

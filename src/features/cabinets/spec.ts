@@ -67,6 +67,8 @@ export interface FaceRow {
   n?: number;
   /** Auto doors: the hinge side of a single door. */
   hinge?: 'left' | 'right';
+  /** The item's own door or drawer style (Chief: per face item); else the cabinet's. */
+  style?: DoorStyle;
 }
 
 /** Side Type of a cabinet's back, left or right side [M p.674]. */

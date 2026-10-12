@@ -338,6 +338,17 @@ describe('custom fronts (face items)', () => {
     expect(p.triangles).toBeGreaterThan(50);
     expect(p.slots()).not.toContain('hardware');
   });
+
+  it('gives a face item its own door or drawer style', () => {
+    const rows = (style?: 'slab' | 'raised'): CabinetProps => ({ doorStyle: 'shaker', face: [{ type: 'drawer', h: 8, style }, { type: 'door', style }] });
+    const items = cabinetFaces(undefined, cab('cab-base', 0, 0, {}, rows('slab')))[0].items;
+    expect(items.every((i) => i.style === 'slab')).toBe(true);
+    const shaker = buildParts({ plan: undefined, o: cab('cab-base', 0, 0, {}, rows()) }).triangles;
+    const slab = buildParts({ plan: undefined, o: cab('cab-base', 0, 0, {}, rows('slab')) }).triangles;
+    const raised = buildParts({ plan: undefined, o: cab('cab-base', 0, 0, {}, rows('raised')) }).triangles;
+    expect(slab).toBeLessThan(shaker);
+    expect(raised).toBeGreaterThan(shaker);
+  });
 });
 
 describe('door display in plan', () => {
