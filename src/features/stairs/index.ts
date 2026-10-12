@@ -3,18 +3,22 @@
 //   Data      plan.stairs (straight, L, U, winder, spiral and curved stairs,
 //             ramps, landings); plan.settings.stairs (defaults); railing
 //             fields on walls of kind 'railing'.
-//   Tools     Build > Stairs (toolbar group "Stairs"): Straight Stair (S),
-//             L-Shaped, Winder, U-Shaped, Spiral, Curved, Ramp, Landing;
+//   Tools     Build > Stairs (toolbar group "Stairs"): Draw Stairs, Straight
+//             Stairs, L-Shaped (New Shaped Staircase dialog), Winder,
+//             U-Shaped, Spiral, Curved, Ramp, Landing (tools.ts);
 //             Build > Railings: Railing (walls toolbar group).
 //   Plan      Chief-style symbols with walkline, UP/DN, break line; the upper
 //             part with DN on the floor above; stairwell guards.
-//   3D        treads, risers, stringers, landings, railings; floor openings
-//             (registerFloorHoles) with guard railings; walk surfaces.
+//   3D        treads, risers, runner, stringers, landings, railings per
+//             section; floor openings (registerFloorHoles) with guard
+//             railings in line with the stairs' own; walk surfaces.
+//   Dialog    Staircase Specification panels (spec.ts).
 //
 // See model.ts (data and riser arithmetic), layout.ts (geometry),
-// heights.ts (automatic heights, landings), stairwell.ts (openings).
+// heights.ts (automatic heights, landings), railsides.ts (railings per
+// section), stairwell.ts (openings and guards).
 
-import { add, norm, perp, pointInPolygon, scale, sub } from '../../core/geometry';
+import { add, dist, norm, perp, pointInPolygon, scale, sub } from '../../core/geometry';
 import {
   registerBuilder3D,
   registerDefaultsSection,
@@ -29,10 +33,13 @@ import { buildAllStairs, stairwellOf } from './build3d';
 import { drawRailingSymbol, drawStairSymbol, railingPosts } from './draw2d';
 import { stairInfo, stairsOn } from './heights';
 import { footprint, toPlan } from './layout';
-import { RAIL_STYLE_LABELS, STAIR_DEFAULTS, clampStair, sanitizeStair, stairDefaults, type RailStyle, type StairDefaults, type StringerStyle } from './model';
+import { RAIL_STYLE_LABELS, clampStair, sanitizeStair, stairDefaults, type RailStyle, type StairDefaults, type StringerStyle } from './model';
+import { newShapedDialog } from './tools';
 import './materials';
 import './entity';
-import './tools';
+import './spec';
+import './autostairwell';
+import './stairs.css';
 import './railing';
 import './estimate';
 
@@ -87,7 +94,7 @@ registerDrawer({
     if (below) {
       const rooms = app.store.rooms(level.id);
       for (const s of stairsOn(data, below.id)) {
-        if (s.displayAbove === false || s.type === 'landing' || s.type === 'ramp') continue;
+        if (s.displayAbove === false || s.down || s.type === 'landing' || s.type === 'ramp') continue;
         const info = stairInfo(data, s);
         if (!info.h.reachesAbove) continue;
         // Only where the floor above is (not for a stair up to nowhere outside the house).
@@ -102,9 +109,9 @@ registerDrawer({
     if (well.guards.length) {
       d.with({ layer: 'railings', ref: null }, () => {
         for (const g of well.guards) {
-          const off = scale(g.out, 1.75);
-          const a = add(g.a, off);
-          const b = add(g.b, off);
+          const a = g.ra;
+          const b = g.rb;
+          if (dist(a, b) < 0.5) continue;
           const n = perp(norm(sub(b, a)));
           const h = 1.75;
           const s = data.stairs?.find((x) => x.id === g.stairId);
@@ -113,8 +120,8 @@ registerDrawer({
             right: [sub(a, scale(n, h)), sub(b, scale(n, h))],
             a,
             b,
-            posts: railingPosts(a, b, 72),
-            postSize: 3.5,
+            posts: railingPosts(a, b, 72, [g.postA, g.postB]),
+            postSize: s?.newelWidth ?? 3.5,
             solid: s?.railStyle === 'solid',
           });
         }
@@ -148,15 +155,17 @@ registerDefaultsSection({
   order: 40,
   fields(app) {
     const def = stairDefaults(app.store.data);
+    // Only the changed value is stored, so the built-in defaults can improve later.
     const set = <K extends keyof StairDefaults>(k: K, val: StairDefaults[K]): void =>
       app.store.commit((d) => {
-        d.settings.stairs = { ...stairDefaults(d), [k]: val };
+        d.settings.stairs = { ...(d.settings.stairs ?? {}), [k]: val } as StairDefaults;
       });
     return [
       { kind: 'length', label: 'Stair width', value: def.width, min: 24, set: (v) => set('width', v) },
       { kind: 'length', label: 'Tread depth', value: def.tread, min: 8, max: 14, set: (v) => set('tread', v) },
-      { kind: 'length', label: 'Tread nosing', value: def.nosing, min: 0, max: 2, set: (v) => set('nosing', v) },
-      { kind: 'length', label: 'Best-fit riser height', value: def.targetRiser, min: 4, max: 9, set: (v) => set('targetRiser', v) },
+      { kind: 'length', label: 'Minimum tread (Draw Stairs)', value: def.minTread, min: 6, max: 14, set: (v) => set('minTread', v) },
+      { kind: 'length', label: 'Tread overhang', value: def.nosing, min: 0, max: 2, set: (v) => set('nosing', v) },
+      { kind: 'length', label: 'Best fit riser height', value: def.targetRiser, min: 4, max: 9, set: (v) => set('targetRiser', v) },
       { kind: 'length', label: 'Maximum riser height', value: def.maxRiser, min: 4, max: 9.5, set: (v) => set('maxRiser', v) },
       { kind: 'length', label: 'Handrail height', value: def.railHeight, min: 30, max: 42, set: (v) => set('railHeight', v) },
       {
@@ -178,12 +187,13 @@ registerDefaultsSection({
         set: (v) => set('stringers', v as StringerStyle),
       },
       { kind: 'length', label: 'Stairwell headroom', value: def.headroom, min: 72, max: 120, set: (v) => set('headroom', v) },
+      { kind: 'button', label: 'New Shaped Staircase…', run: () => void newShapedDialog(app, 'u') },
       {
         kind: 'button',
         label: 'Reset stair defaults',
         run: () =>
           app.store.commit((d) => {
-            d.settings.stairs = { ...STAIR_DEFAULTS };
+            delete d.settings.stairs;
           }),
       },
     ];

@@ -13,7 +13,8 @@ import { lengthDimension } from '../walls/index';
 import { drawRailingSymbol, railingPosts } from './draw2d';
 import { railingMaterial, railingSlots, SLOT_LABELS, type StairSlot } from './materials';
 import { RAIL_STYLE_LABELS, stairDefaults, type RailStyle } from './model';
-import { buildRailRun, newRailAccs, type RailPost } from './rails3d';
+import { buildRailRun, newRailAccs, type RailPost, type RailSeg3 } from './rails3d';
+import { followStretches, railedEdges, subtractIntervals, type RailedEdge } from './stairwell';
 
 export const RAILING = 'railing';
 const DEFAULT_NEWEL_SPACING = 72;
@@ -22,6 +23,23 @@ const DEFAULT_BALUSTER_SPACING = 4;
 const styleOf = (w: Wall): RailStyle => w.railStyle ?? 'balusters';
 const newelSpacingOf = (w: Wall): number => w.newelSpacing ?? DEFAULT_NEWEL_SPACING;
 const postSizeOf = (w: Wall): number => Math.max(2.5, Math.min(5.5, w.thickness));
+
+let edgesCache: { data: PlanData | null; rev: number; byLevel: Map<string, RailedEdge[]> } = { data: null, rev: -1, byLevel: new Map() };
+
+/** Railed stair edges on the level below a railing wall that run along its face, on either side. */
+function stairsBeside(d: PlanData, rev: number, wall: Wall, elev: number): { s0: number; s1: number; at: (s: number) => number }[] {
+  const i = d.levels.findIndex((l) => l.id === wall.levelId);
+  const below = i > 0 ? d.levels[i - 1] : null;
+  if (!below || !(elev > below.elevation) || !d.stairs?.length) return [];
+  if (edgesCache.data !== d || edgesCache.rev !== rev) edgesCache = { data: d, rev, byLevel: new Map() };
+  let edges = edgesCache.byLevel.get(below.id);
+  if (!edges) edgesCache.byLevel.set(below.id, (edges = railedEdges(d, below.id)));
+  if (!edges.length) return [];
+  const len = dist(wall.a, wall.b);
+  const u = scale(sub(wall.b, wall.a), 1 / len);
+  const n = perp(u);
+  return [...followStretches(wall.a, u, len, n, edges, wall.thickness / 2), ...followStretches(wall.a, u, len, scale(n, -1), edges, wall.thickness / 2)];
+}
 
 /** The railing wall with the lowest id among those ending at p builds the shared post. */
 function ownsPost(walls: Wall[], w: Wall, p: Vec2): boolean {
@@ -54,14 +72,49 @@ registerWallKind({
     const walls = ctx.store.wallsOn(wall.levelId);
     const style = styleOf(wall);
     const accs = newRailAccs();
-    const posts: RailPost[] = [];
-    for (const p of [wall.a, wall.b]) if (ownsPost(walls, wall, p)) posts.push({ p, y0: elev, ref: elev });
-    buildRailRun(
-      accs,
-      [{ a: wall.a, b: wall.b, ya: elev, yb: elev, floorAt: () => elev, spacing: wall.balusterSpacing ?? DEFAULT_BALUSTER_SPACING }],
-      posts,
-      { style, height: wall.height, postSize: postSizeOf(wall), bottomRail: true, maxPostSpacing: newelSpacingOf(wall), wallHalf: wall.thickness / 2 },
-    );
+    const spec = { style, height: wall.height, postSize: postSizeOf(wall), bottomRail: true, maxPostSpacing: newelSpacingOf(wall), wallHalf: wall.thickness / 2 };
+    const spacing = wall.balusterSpacing ?? DEFAULT_BALUSTER_SPACING;
+    const owns = [wall.a, wall.b].map((p) => ownsPost(walls, wall, p));
+    const len = dist(wall.a, wall.b);
+    // A railing around a stairwell, beside the railing of the stair below: where
+    // the stair's handrail rises above this floor, the infill sits on it.
+    const follows = len > 1 ? stairsBeside(ctx.plan, ctx.store.revision, wall, elev) : [];
+    if (!follows.length) {
+      const posts: RailPost[] = [];
+      [wall.a, wall.b].forEach((p, i) => owns[i] && posts.push({ p, y0: elev, ref: elev }));
+      buildRailRun(accs, [{ a: wall.a, b: wall.b, ya: elev, yb: elev, floorAt: () => elev, spacing }], posts, spec);
+    } else {
+      const u = scale(sub(wall.b, wall.a), 1 / len);
+      const at = (s: number): Vec2 => add(wall.a, scale(u, s));
+      // Where the stair's handrail top is above the floor: [s0, s1] with the top at s.
+      const over: { s0: number; s1: number; top: (s: number) => number }[] = [];
+      for (const f of follows) {
+        const ya = f.at(f.s0);
+        const yb = f.at(f.s1);
+        let c0 = f.s0;
+        let c1 = f.s1;
+        if (Math.abs(yb - ya) > 1e-6) {
+          const sc = f.s0 + ((elev - ya) / (yb - ya)) * (f.s1 - f.s0);
+          if (yb > ya) c0 = Math.max(f.s0, sc);
+          else c1 = Math.min(f.s1, sc);
+        } else if (ya <= elev) continue;
+        if (c1 - c0 > 0.5) over.push({ s0: c0, s1: c1, top: f.at });
+      }
+      const cuts = over.map((o): [number, number] => [o.s0, o.s1]);
+      const level: RailSeg3[] = [];
+      const posts: RailPost[] = [];
+      for (const [s0, s1] of subtractIntervals(len, cuts)) {
+        if (s1 - s0 < 0.5) continue;
+        level.push({ a: at(s0), b: at(s1), ya: elev, yb: elev, floorAt: () => elev, spacing });
+        // No posts where the stair's handrail passes up through the railing.
+        if (s0 < 0.01 && owns[0]) posts.push({ p: at(s0), y0: elev, ref: elev });
+        if (s1 > len - 0.01 && owns[1]) posts.push({ p: at(s1), y0: elev, ref: elev });
+      }
+      if (level.length) buildRailRun(accs, level, posts, spec);
+      for (const o of over) {
+        buildRailRun(accs, [{ a: at(o.s0), b: at(o.s1), ya: elev, yb: elev, floorAt: (t) => o.top(o.s0 + (o.s1 - o.s0) * t), spacing }], [], { ...spec, bottomRail: false, maxPostSpacing: 0 });
+      }
+    }
     const meta = { layer: 'railings', ref: { type: 'wall', id: wall.id }, levelId: wall.levelId };
     for (const [slot, acc] of Object.entries(accs) as [StairSlot, (typeof accs)[keyof typeof accs]][]) {
       if (acc.empty) continue;

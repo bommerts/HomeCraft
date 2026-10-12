@@ -7,6 +7,7 @@
 
 import { dot, type Vec2 } from '../../core/geometry';
 import type { Level, PlanData } from '../../core/model';
+import { gradeOf } from '../../core/shared';
 import { layoutStair, lockedTread, stairFrame, toLocal, toPlan, walklineRadius, type Frame, type StairLayout } from './layout';
 import {
   RAMP_MAX_RISE,
@@ -37,6 +38,8 @@ export interface StairHeights {
   runLock?: number;
   baseLanding?: string;
   topLanding?: string;
+  /** Drawn down from the floor: the top is at the floor, the base below it. */
+  down?: boolean;
 }
 
 export function stairsOf(d: PlanData): Stair[] {
@@ -107,12 +110,37 @@ export function startPoint(s: Stair): Vec2 {
   return { x: s.x, y: s.y };
 }
 
+/** How far a stair drawn down from a level drops: to the terrain when it is lower, else to the floor below (30" without one). */
+export function downDrop(d: PlanData, levelId: string): number {
+  const i = d.levels.findIndex((l) => l.id === levelId);
+  const floor = d.levels[i]?.elevation ?? 0;
+  const toGrade = floor - gradeOf(d.settings);
+  if (toGrade >= 6) return toGrade;
+  const below = i > 0 ? d.levels[i - 1] : null;
+  if (below && floor - below.elevation >= 6) return floor - below.elevation;
+  return 30;
+}
+
 export function resolveHeights(d: PlanData, s: Stair): StairHeights {
   const { level, above, floorToFloor } = levelInfo(d, s.levelId);
   const floor = level?.elevation ?? 0;
-  const out: StairHeights = { base: floor, floor, rise: 0, auto: s.rise === undefined, floorToFloor, above, reachesAbove: false };
+  const out: StairHeights = { base: floor, floor, rise: 0, auto: s.rise === undefined && s.bottom === undefined, floorToFloor, above, reachesAbove: false };
   if (s.type === 'landing') {
     out.rise = landingHeight(d, s);
+    return out;
+  }
+  // Automatic Heights off: both ends where the user put them.
+  if (s.bottom !== undefined) {
+    out.base = s.bottom;
+    out.rise = Math.max(1, s.rise ?? floorToFloor);
+    out.reachesAbove = !!above && Math.abs(out.base + out.rise - above.elevation) < 1;
+    return out;
+  }
+  // Drawn down (DN): the top meets this floor.
+  if (s.down) {
+    out.down = true;
+    out.rise = Math.max(1, s.rise ?? (s.type === 'ramp' ? Math.min(RAMP_MAX_RISE, (s.length ?? RAMP_MAX_RISE / RAMP_SLOPE) * RAMP_SLOPE) : downDrop(d, s.levelId)));
+    out.base = floor - out.rise;
     return out;
   }
   const landings = stairsOn(d, s.levelId).filter((l) => l.type === 'landing' && l.id !== s.id);
@@ -174,9 +202,36 @@ export function stairInfo(d: PlanData, s: Stair): StairInfo {
   return { s, h, L, f: stairFrame(s) };
 }
 
+/** Rise and run problems: risers over the maximum, treads under the minimum (spirals, ramps and landings have none). */
+export function riseRunIssues(d: PlanData, info: StairInfo): { riser: boolean; tread: boolean } {
+  const { s, L } = info;
+  if (s.type === 'landing' || s.type === 'ramp' || s.type === 'spiral') return { riser: false, tread: false };
+  const def = stairDefaults(d);
+  return { riser: L.rH > def.maxRiser + 1e-6, tread: L.t < def.minTread - 1e-6 };
+}
+
 /** Tread depth a drawn run gives a straight stair of a known rise (best-fit risers). */
 export function treadForRun(d: PlanData, s: Stair, rise: number, run: number): number {
   const n = Math.max(2, riserCount(s, rise, stairDefaults(d)));
-  const treads = treadCount(s.type, n);
+  const treads = treadCount(s.type, n, s.splitLanding);
   return Math.round(lockedTread(run, treads, s.tread) * 16) / 16;
+}
+
+/**
+ * Make a straight stair's run `run` long (in place), the way its tread
+ * setting says: Automatic Treads and Lock Number of Treads change the tread
+ * depth; Lock Tread Depth changes the number of treads (and so the risers).
+ * With `minTread`, automatic treads never get shallower than that: the run
+ * grows past `run` instead (Draw Stairs keeps a code-sized tread).
+ */
+export function fitRun(d: PlanData, s: Stair, run: number, opts: { minTread?: number } = {}): void {
+  const rise = resolveHeights(d, s).rise;
+  if (s.treadLock === 'depth') {
+    const treads = Math.max(1, Math.round(run / Math.max(1, s.tread)));
+    s.risers = treads + 1;
+    return;
+  }
+  let t = treadForRun(d, s, rise, run);
+  if (opts.minTread && !s.treadLock) t = Math.max(t, opts.minTread);
+  s.tread = t;
 }

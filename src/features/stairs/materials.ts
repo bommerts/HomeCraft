@@ -9,12 +9,13 @@ registerMaterial({ id: 'wood-oak', name: 'Oak', category: 'Wood', color: '#b8885
 registerMaterial({ id: 'metal-black', name: 'Black Metal', category: 'Metal', color: '#262626', roughness: 0.45, metalness: 0.6 });
 registerMaterial({ id: 'metal-stainless', name: 'Stainless Steel', category: 'Metal', color: '#c9ccce', roughness: 0.25, metalness: 0.9 });
 
-export type StairSlot = 'tread' | 'riser' | 'stringer' | 'rail' | 'baluster' | 'newel' | 'panel';
+export type StairSlot = 'tread' | 'riser' | 'stringer' | 'runner' | 'rail' | 'baluster' | 'newel' | 'panel';
 
 export const SLOT_LABELS: Record<StairSlot, string> = {
   tread: 'Treads',
   riser: 'Risers',
   stringer: 'Stringers / skirts',
+  runner: 'Runner',
   rail: 'Handrail',
   baluster: 'Balusters',
   newel: 'Newel posts',
@@ -30,6 +31,8 @@ export function stairMaterial(s: Pick<Stair, 'type' | 'railStyle'>, slot: StairS
       return ramp ? 'concrete' : 'wood-oak';
     case 'riser':
       return 'trim-white';
+    case 'runner':
+      return 'carpet-gray';
     case 'stringer':
       return ramp ? 'concrete' : 'trim-white';
     case 'rail':
@@ -49,15 +52,16 @@ export function railingMaterial(style: RailStyle | undefined, slot: StairSlot): 
 }
 
 /** Slots shown in a stair's property panel. */
-export function stairSlots(s: Pick<Stair, 'type' | 'railStyle' | 'openRisers'>): StairSlot[] {
+export function stairSlots(s: Pick<Stair, 'type' | 'railStyle' | 'openRisers' | 'runnerWidth'>): StairSlot[] {
   if (s.type === 'ramp') return ['tread', 'stringer', 'rail', 'baluster', 'newel'];
   if (s.type === 'landing') return ['tread', 'riser', 'rail', 'baluster', 'newel'];
   const out: StairSlot[] = ['tread'];
   if (!s.openRisers) out.push('riser');
   if (s.type !== 'spiral') out.push('stringer');
+  if (!s.openRisers && (s.runnerWidth ?? 0) > 0) out.push('runner');
   out.push('rail', 'newel');
   if (s.railStyle === 'solid' || s.railStyle === 'glass') out.push('panel');
-  else out.push('baluster');
+  else if (s.railStyle !== 'open' && s.railStyle !== 'middle') out.push('baluster');
   return out;
 }
 
@@ -65,5 +69,6 @@ export function stairSlots(s: Pick<Stair, 'type' | 'railStyle' | 'openRisers'>):
 export function railingSlots(style: RailStyle | undefined): StairSlot[] {
   if (style === 'solid') return ['panel', 'rail', 'newel'];
   if (style === 'glass') return ['panel', 'rail', 'newel'];
+  if (style === 'open' || style === 'middle') return ['rail', 'newel'];
   return ['rail', 'baluster', 'newel'];
 }

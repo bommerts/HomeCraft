@@ -5,9 +5,14 @@
 import type { PlanData } from '../../core/model';
 
 export type StairType = 'straight' | 'l' | 'u' | 'winder' | 'spiral' | 'curved' | 'ramp' | 'landing';
-export type RailStyle = 'balusters' | 'solid' | 'glass' | 'cable';
+/** Chief's railing styles: Balusters, Open (newels only), Open with Middle Rail, and Panels (solid, glass, cable). */
+export type RailStyle = 'balusters' | 'open' | 'middle' | 'solid' | 'glass' | 'cable';
 export type StringerStyle = 'closed' | 'open' | 'center';
 export type Turn = 'left' | 'right';
+/** A railing section's setting: 'on' always has a railing, 'off' never; absent = automatic. */
+export type RailEdgeMode = 'on' | 'off';
+/** How tread depth follows length changes (Chief's Advanced Options); absent = Automatic Treads. */
+export type TreadLock = 'depth' | 'count';
 
 export interface Stair {
   id: string;
@@ -50,15 +55,60 @@ export interface Stair {
   /** Railing on the climber's left / right side (landings: railings on open sides). */
   railLeft?: boolean;
   railRight?: boolean;
+  /**
+   * Per railing section: keys are "<left|right>:<section>" for stairs (see
+   * SideSeg.key, e.g. "left:f1", "left:land-back") and "edge:<i>" for a
+   * landing's edges. Absent sections are automatic: railed when their side
+   * is on, except where the edge runs along a wall (or, on landings, meets a
+   * stair).
+   */
+  railEdges?: Record<string, RailEdgeMode>;
   railStyle?: RailStyle;
   /** Handrail height above the nosing line (guards on landings use the same height). */
   railHeight?: number;
+  /** Rail height on landings and level parts of the stair, above the landing surface. Default 36". */
+  landingRailHeight?: number;
+  /** Horizontal Offset of the railings from their default place at the stair edge (positive = inward). */
+  railOffset?: number;
+  /** Newels/Balusters panel. */
+  newels?: boolean;
+  newelWidth?: number;
+  balusterWidth?: number;
+  /** Balusters per tread on flights (Chief: two to three). Default 2. */
+  balustersPerTread?: number;
+  /** Rails panel: handrail width and height (depth). */
+  handrailWidth?: number;
+  handrailHeight?: number;
   /** Show the upper part of the stair, with DN, on the floor above. Default true. */
   displayAbove?: boolean;
   /** Cut a stairwell in the floor above (with guard railings). Default true. */
   autoStairwell?: boolean;
   /** Draw a break line about 4' above the floor. Default true. */
   breakline?: boolean;
+  /** Drawn going down (DN) from this floor: the top meets the floor, the bottom the terrain or the floor below. */
+  down?: boolean;
+  /** Manual heights (Automatic Heights off): absolute height of the bottom; the top is bottom + rise. */
+  bottom?: number;
+  /** Lock Tread Depth / Lock Number of Treads; absent = Automatic Treads. */
+  treadLock?: TreadLock;
+  /** Style panel: Open Underneath (default true); unchecked adds a skirt under the stair's sides. */
+  openUnderneath?: boolean;
+  /** Side inset of that skirt. */
+  skirtInset?: number;
+  /** Carpet runner width (0 or absent = none) and whether it is tucked under each nosing (default true). */
+  runnerWidth?: number;
+  runnerTucked?: boolean;
+  /** Walkline distance from the edge (curved stairs: the inner edge). Default 12". */
+  walkline?: number;
+  showWalkline?: boolean;
+  /** Top Landing: nosing on the platform edge and a riser surface up to it. Default true. */
+  nosingAtTop?: boolean;
+  riserAtTop?: boolean;
+  /** Stringers panel: closed stringers' height above the nosing and depth below the tread. */
+  stringerAbove?: number;
+  stringerBelow?: number;
+  /** U stairs (New Shaped Staircase): two landings, the second one riser higher. */
+  splitLanding?: boolean;
 }
 
 /** Plan-wide defaults for new stairs (Default Settings > Stairs and Ramps). */
@@ -69,10 +119,12 @@ export interface StairDefaults {
   railHeight: number;
   railStyle: RailStyle;
   stringers: StringerStyle;
-  /** Best fit: the riser height closest to this... */
+  /** Best fit: the riser height closest to this (Chief: 6 3/4")... */
   targetRiser: number;
   /** ...without exceeding this. */
   maxRiser: number;
+  /** Shallowest tread a drawn stair gets (code minimum); shorter drags extend the run. */
+  minTread: number;
   /** Headroom kept clear under the floor above when cutting stairwells. */
   headroom: number;
 }
@@ -101,10 +153,21 @@ export const STAIR_DEFAULTS: StairDefaults = {
   railHeight: 36,
   railStyle: 'balusters',
   stringers: 'closed',
-  targetRiser: 7,
+  targetRiser: 6.75,
   maxRiser: 7.75,
+  minTread: 10,
   headroom: 80,
 };
+
+/** Chief's Walkline: 12" from the stair's edge (curved stairs: the inner edge). */
+export const WALKLINE = 12;
+/** Default sizes of the Newels/Balusters and Rails panels. */
+export const NEWEL_WIDTH = 3.5;
+export const BALUSTER_WIDTH = 1.25;
+export const HANDRAIL_WIDTH = 2.5;
+export const HANDRAIL_HEIGHT = 1.75;
+export const STRINGER_ABOVE = 2;
+export const STRINGER_BELOW = 11;
 
 /** Spiral stairs use steeper risers (codes allow up to 9 1/2"). */
 export const SPIRAL_TARGET_RISER = 8.25;
@@ -128,9 +191,11 @@ export const TYPE_LABELS: Record<StairType, string> = {
 
 export const RAIL_STYLE_LABELS: Record<RailStyle, string> = {
   balusters: 'Balusters',
-  solid: 'Solid half-wall',
-  glass: 'Glass panels',
-  cable: 'Cable rail',
+  open: 'Open',
+  middle: 'Open with Middle Rail',
+  solid: 'Panels: solid',
+  glass: 'Panels: glass',
+  cable: 'Panels: cable',
 };
 
 /** The plan's stair defaults (filled with the built-in values). */
@@ -176,24 +241,27 @@ export function riserCount(s: Pick<Stair, 'type' | 'risers'>, rise: number, defa
 }
 
 /** Treads (excluding landings) for n risers: one fewer than the risers, less one per landing. */
-export function treadCount(type: StairType, n: number): number {
+export function treadCount(type: StairType, n: number, splitLanding = false): number {
+  if (type === 'u' && splitLanding) return Math.max(0, n - 3);
   if (type === 'l' || type === 'u') return Math.max(0, n - 2);
   if (type === 'ramp' || type === 'landing') return 0;
   return Math.max(0, n - 1);
 }
 
 /** Minimum risers a stair type needs (two flights, or a flight around three winders). */
-export function minRisers(type: StairType): number {
+export function minRisers(type: StairType, splitLanding = false): number {
+  if (type === 'u' && splitLanding) return 4;
   if (type === 'l' || type === 'u') return 3;
   if (type === 'winder') return 5;
   return 1;
 }
 
 /** Risers before the landing / first winder (balanced unless set). */
-export function splitOf(s: Pick<Stair, 'type' | 'split'>, n: number): number {
+export function splitOf(s: Pick<Stair, 'type' | 'split' | 'splitLanding'>, n: number): number {
   const lo = 1;
-  const hi = s.type === 'winder' ? n - 3 : n - 1;
-  const want = s.split ?? (s.type === 'winder' ? Math.ceil((n - 2) / 2) : Math.round(n / 2));
+  const twoLandings = s.type === 'u' && !!s.splitLanding;
+  const hi = s.type === 'winder' ? n - 3 : twoLandings ? n - 2 : n - 1;
+  const want = s.split ?? (s.type === 'winder' ? Math.ceil((n - 2) / 2) : twoLandings ? Math.round((n - 1) / 2) : Math.round(n / 2));
   return Math.max(lo, Math.min(hi, Math.round(want)));
 }
 
@@ -281,13 +349,47 @@ export function sanitizeStair(raw: unknown, levelIds: Set<string>, fallbackLevel
   out.tread = Math.max(0, num(s.tread, hasTreads({ type }) ? STAIR_DEFAULTS.tread : 0));
   out.nosing = Math.max(0, num(s.nosing, hasTreads({ type }) ? STAIR_DEFAULTS.nosing : 0));
   if (s.turn !== 'left' && s.turn !== 'right') delete out.turn;
-  for (const k of ['risers', 'rise', 'split', 'gap', 'innerRadius', 'treadAngle', 'length', 'railHeight', 'treadThickness'] as const) {
+  for (const k of NUMERIC_KEYS) {
     if (out[k] !== undefined && !(typeof out[k] === 'number' && Number.isFinite(out[k] as number))) delete out[k];
   }
   if (out.railStyle && !(out.railStyle in RAIL_STYLE_LABELS)) delete out.railStyle;
   if (out.stringers && out.stringers !== 'closed' && out.stringers !== 'open' && out.stringers !== 'center') delete out.stringers;
+  if (out.treadLock !== undefined && out.treadLock !== 'depth' && out.treadLock !== 'count') delete out.treadLock;
+  if (out.railEdges !== undefined) {
+    const edges: Record<string, RailEdgeMode> = {};
+    if (out.railEdges && typeof out.railEdges === 'object') {
+      for (const [k, m] of Object.entries(out.railEdges)) if (m === 'on' || m === 'off') edges[k] = m;
+    }
+    if (Object.keys(edges).length) out.railEdges = edges;
+    else delete out.railEdges;
+  }
   return out;
 }
+
+const NUMERIC_KEYS = [
+  'risers',
+  'rise',
+  'split',
+  'gap',
+  'innerRadius',
+  'treadAngle',
+  'length',
+  'railHeight',
+  'treadThickness',
+  'landingRailHeight',
+  'railOffset',
+  'newelWidth',
+  'balusterWidth',
+  'balustersPerTread',
+  'handrailWidth',
+  'handrailHeight',
+  'bottom',
+  'skirtInset',
+  'runnerWidth',
+  'walkline',
+  'stringerAbove',
+  'stringerBelow',
+] as const;
 
 /** Clamp a stair's values to buildable ranges (in place). */
 export function clampStair(s: Stair): void {
@@ -296,7 +398,7 @@ export function clampStair(s: Stair): void {
     s.tread = Math.min(30, Math.max(4, s.tread || STAIR_DEFAULTS.tread));
     s.nosing = Math.min(3, Math.max(0, s.nosing));
   }
-  if (s.risers !== undefined) s.risers = Math.min(80, Math.max(minRisers(s.type), Math.round(s.risers)));
+  if (s.risers !== undefined) s.risers = Math.min(80, Math.max(minRisers(s.type, s.splitLanding), Math.round(s.risers)));
   if (s.rise !== undefined) s.rise = Math.min(600, Math.max(1, s.rise));
   if (s.split !== undefined) s.split = Math.max(1, Math.round(s.split));
   if (s.gap !== undefined) s.gap = Math.min(120, Math.max(0, s.gap));
@@ -304,5 +406,17 @@ export function clampStair(s: Stair): void {
   if (s.treadAngle !== undefined) s.treadAngle = Math.min(60, Math.max(10, s.treadAngle));
   if (s.length !== undefined) s.length = Math.min(1200, Math.max(12, s.length));
   if (s.railHeight !== undefined) s.railHeight = Math.min(60, Math.max(24, s.railHeight));
+  if (s.landingRailHeight !== undefined) s.landingRailHeight = Math.min(60, Math.max(24, s.landingRailHeight));
   if (s.treadThickness !== undefined) s.treadThickness = Math.min(4, Math.max(0.5, s.treadThickness));
+  if (s.railOffset !== undefined) s.railOffset = Math.min(12, Math.max(-6, s.railOffset));
+  if (s.newelWidth !== undefined) s.newelWidth = Math.min(12, Math.max(1, s.newelWidth));
+  if (s.balusterWidth !== undefined) s.balusterWidth = Math.min(6, Math.max(0.5, s.balusterWidth));
+  if (s.balustersPerTread !== undefined) s.balustersPerTread = Math.min(4, Math.max(1, Math.round(s.balustersPerTread)));
+  if (s.handrailWidth !== undefined) s.handrailWidth = Math.min(8, Math.max(1, s.handrailWidth));
+  if (s.handrailHeight !== undefined) s.handrailHeight = Math.min(8, Math.max(0.75, s.handrailHeight));
+  if (s.skirtInset !== undefined) s.skirtInset = Math.min(s.width / 2 - 1, Math.max(-6, s.skirtInset));
+  if (s.runnerWidth !== undefined) s.runnerWidth = Math.min(s.width, Math.max(0, s.runnerWidth));
+  if (s.walkline !== undefined) s.walkline = Math.min(s.width, Math.max(1, s.walkline));
+  if (s.stringerAbove !== undefined) s.stringerAbove = Math.min(12, Math.max(0, s.stringerAbove));
+  if (s.stringerBelow !== undefined) s.stringerBelow = Math.min(24, Math.max(1, s.stringerBelow));
 }

@@ -1,20 +1,24 @@
 // Stairs: riser/tread arithmetic, layouts, walk-through heights, automatic
-// heights with landings, stairwell openings and guards, railing walls, and
-// the 3D builder running headless.
+// heights with landings, per-section railings, stairwell openings and
+// guards, the specification's sections, railing walls, and the 3D builder
+// running headless.
 
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
-import { pointInPolygon, polygonArea, type Vec2 } from '../../core/geometry';
+import { dist, pointInPolygon, polygonArea, type Vec2 } from '../../core/geometry';
 import { PlanStore, addLevel, addWall, emptyPlan, nonExteriorWallKinds, nonRoomWallKinds, type PlanData } from '../../core/model';
 import { wallKinds, type Blocker, type Build3DContext, type WalkSurface } from '../../core/registry';
 import '../walls/index';
 import '../rooms/index';
 import './index';
+import { autoStairwellProblem, makeStairwell } from './autostairwell';
 import { buildStair } from './build3d';
-import { resolveHeights, stairInfo } from './heights';
+import { fitRun, resolveHeights, stairInfo } from './heights';
 import { layoutStair, toLocal, toPlan, walkHeightAt } from './layout';
-import { bestFitRisers, makeStair, riserCount, type Stair, type StairType } from './model';
+import { bestFitRisers, makeStair, riserCount, sanitizeStair, type Stair, type StairType } from './model';
+import { stairRails, wallCover } from './railsides';
+import { bestFit, reachComment, sectionRows, setFlightLength, setFlightTreads, stairWarnings } from './spec';
 import { openParts, stairwellFor, unionRects } from './stairwell';
 
 /** A plan with two 96" floors (12" floor structure): floor 2 is 108" above floor 1. */
@@ -31,31 +35,60 @@ function withStair(d: PlanData, s: Stair): PlanData {
 
 const stair = (d: PlanData, type: StairType, x = 0, y = 0, rotation = 0, id = 's1'): Stair => makeStair(d, type, id, d.levels[0].id, x, y, rotation);
 
+/** A 6" wall box on a level. */
+function box(d: PlanData, levelId: string, x0: number, y0: number, x1: number, y1: number): void {
+  const pts = [
+    { x: x0, y: y0 },
+    { x: x1, y: y0 },
+    { x: x1, y: y1 },
+    { x: x0, y: y1 },
+  ];
+  for (let i = 0; i < 4; i++) addWall(d, levelId, pts[i], pts[(i + 1) % 4], 6, 96);
+}
+
+/** A Build3DContext that only counts what the builder makes. */
+function headless(d: PlanData): { ctx: Build3DContext; surfaces: WalkSurface[]; blockers: Blocker[]; meshes: () => number } {
+  const surfaces: WalkSurface[] = [];
+  const blockers: Blocker[] = [];
+  let meshes = 0;
+  const mat = new THREE.MeshBasicMaterial();
+  const ctx = {
+    plan: d,
+    mat: () => mat,
+    add: (o: THREE.Object3D) => o.traverse((m) => ((m as THREE.Mesh).isMesh ? (meshes += 1) : 0)),
+    addWalkSurface: (w: WalkSurface) => surfaces.push(w),
+    addBlocker: (b: Blocker) => blockers.push(b),
+  } as unknown as Build3DContext;
+  return { ctx, surfaces, blockers, meshes: () => meshes };
+}
+
 describe('riser and tread arithmetic', () => {
-  it('picks the riser closest to 7" without exceeding 7 3/4"', () => {
-    expect(bestFitRisers(108)).toBe(15); // 7.2"
-    expect(bestFitRisers(105)).toBe(15); // 7.0"
-    expect(bestFitRisers(96)).toBe(14); // 6.86" beats 7.38"
-    expect(bestFitRisers(31)).toBe(4); // 7.75" is allowed
-    expect(bestFitRisers(32)).toBe(5); // 8" is not
+  it('picks the riser closest to 6 3/4" (Chief\'s Best Fit) without exceeding 7 3/4"', () => {
+    expect(bestFitRisers(108)).toBe(16); // 6.75" exactly
+    expect(bestFitRisers(105)).toBe(16); // 6.56" beats 7.0"
+    expect(bestFitRisers(96)).toBe(14); // 6.86" beats 6.4"
+    expect(bestFitRisers(31)).toBe(5); // 6.2" beats 7.75"
+    expect(bestFitRisers(32)).toBe(5); // 6.4"
     for (const rise of [20, 54, 87.5, 108, 121.25, 140]) {
       const n = bestFitRisers(rise);
       expect(rise / n).toBeLessThanOrEqual(7.75 + 1e-9);
     }
+    // The old 7" target is still available as a plan default.
+    expect(bestFitRisers(108, 7)).toBe(15);
   });
 
   it('honours a fixed riser count and lays out treads at 10 1/2"', () => {
     const d = twoStorey();
     const s = stair(d, 'straight');
-    expect(riserCount(s, 108)).toBe(15);
+    expect(riserCount(s, 108)).toBe(16);
     const L = layoutStair(s, 108);
-    expect(L.n).toBe(15);
-    expect(L.rH).toBeCloseTo(7.2, 6);
-    expect(L.treads.length).toBe(14);
-    expect(L.top[0].y).toBeCloseTo(147, 6);
-    expect(L.treads[13].top).toBeCloseTo(100.8, 6);
-    s.risers = 16;
-    expect(layoutStair(s, 108).rH).toBeCloseTo(6.75, 6);
+    expect(L.n).toBe(16);
+    expect(L.rH).toBeCloseTo(6.75, 6);
+    expect(L.treads.length).toBe(15);
+    expect(L.top[0].y).toBeCloseTo(157.5, 6);
+    expect(L.treads[14].top).toBeCloseTo(101.25, 6);
+    s.risers = 15;
+    expect(layoutStair(s, 108).rH).toBeCloseTo(7.2, 6);
   });
 
   it('rises to the next floor by default, or a custom rise', () => {
@@ -75,14 +108,80 @@ describe('riser and tread arithmetic', () => {
   it('balances L and U stairs around the landing and fits three winders', () => {
     const d = twoStorey();
     const l = layoutStair(stair(d, 'l'), 108);
-    expect(l.n).toBe(15);
+    expect(l.n).toBe(16);
     expect(l.treads.filter((t) => t.landing)).toHaveLength(1);
-    expect(l.treads.filter((t) => !t.landing)).toHaveLength(13);
+    expect(l.treads.filter((t) => !t.landing)).toHaveLength(14);
     const u = layoutStair(stair(d, 'u'), 108);
-    expect(u.treads.filter((t) => !t.landing)).toHaveLength(13);
+    expect(u.treads.filter((t) => !t.landing)).toHaveLength(14);
     const w = layoutStair(stair(d, 'winder'), 108);
-    expect(w.treads).toHaveLength(14);
+    expect(w.treads).toHaveLength(15);
     expect(w.treads.filter((t) => t.poly.length === 3)).toHaveLength(2);
+  });
+
+  it('splits a U landing in two, the second one riser higher', () => {
+    const d = twoStorey();
+    const s = stair(d, 'u');
+    s.splitLanding = true;
+    const L = layoutStair(s, 108);
+    const landings = L.treads.filter((t) => t.landing);
+    expect(landings).toHaveLength(2);
+    expect(landings[1].top - landings[0].top).toBeCloseTo(L.rH, 6);
+    expect(L.treads.filter((t) => !t.landing)).toHaveLength(L.n - 3);
+    // The walk climbs one riser from the first landing to the second.
+    const inside = (p: Vec2, poly: Vec2[]): boolean => pointInPolygon(p, poly);
+    const c0 = landings[0].poly.reduce((m, p) => ({ x: m.x + p.x / 4, y: m.y + p.y / 4 }), { x: 0, y: 0 });
+    const c1 = landings[1].poly.reduce((m, p) => ({ x: m.x + p.x / 4, y: m.y + p.y / 4 }), { x: 0, y: 0 });
+    expect(walkHeightAt(L, c1, inside)! - walkHeightAt(L, c0, inside)!).toBeCloseTo(L.rH, 6);
+  });
+});
+
+describe('drawing stairs', () => {
+  it('keeps a code-sized tread when the drag is short (the run grows instead)', () => {
+    const d = twoStorey();
+    const s = stair(d, 'straight');
+    withStair(d, s);
+    // 10'5" for 16 risers would be 8 5/16" treads at 39°.
+    fitRun(d, s, 125, { minTread: 10 });
+    expect(s.tread).toBe(10);
+    const info = stairInfo(d, s);
+    expect(info.L.top[0].y).toBeCloseTo(150, 6);
+    expect(stairWarnings(d, info)).toHaveLength(0);
+    // A longer drag stretches the treads.
+    fitRun(d, s, 180, { minTread: 10 });
+    expect(s.tread).toBe(12);
+  });
+
+  it('warns about treads under 10" and risers over 7 3/4"', () => {
+    const d = twoStorey();
+    const s = stair(d, 'straight');
+    withStair(d, s);
+    s.tread = 9;
+    s.risers = 13;
+    const w = stairWarnings(d, stairInfo(d, s));
+    expect(w.some((x) => /Treads/.test(x))).toBe(true);
+    expect(w.some((x) => /Risers/.test(x))).toBe(true);
+  });
+
+  it('Lock Tread Depth changes the number of treads instead of their depth', () => {
+    const d = twoStorey();
+    const s = stair(d, 'straight');
+    withStair(d, s);
+    s.treadLock = 'depth';
+    fitRun(d, s, 12 * 10.5);
+    expect(s.tread).toBe(10.5);
+    expect(s.risers).toBe(13);
+    expect(stairInfo(d, s).L.top[0].y).toBeCloseTo(126, 6);
+  });
+
+  it('draws stairs down from a floor to the floor below', () => {
+    const d = twoStorey();
+    const s = makeStair(d, 'straight', 'dn', d.levels[1].id, 0, 0, 0);
+    s.down = true;
+    withStair(d, s);
+    const h = resolveHeights(d, s);
+    expect(h.down).toBe(true);
+    expect(h.base + h.rise).toBeCloseTo(d.levels[1].elevation, 6);
+    expect(h.base).toBeCloseTo(d.levels[0].elevation, 6);
   });
 });
 
@@ -95,16 +194,16 @@ describe('walk-through surfaces', () => {
     withStair(d, s);
     const info = stairInfo(d, s);
     const at = (u: number): number => walkHeightAt(info.L, toLocal(info.f, toPlan(info.f, { x: 0, y: u })), inside)!;
-    expect(at(0.01)).toBeCloseTo(3.6, 1);
-    expect(at(146.99)).toBeCloseTo(104.4, 1);
+    expect(at(0.01)).toBeCloseTo(3.375, 1);
+    expect(at(157.49)).toBeCloseTo(104.625, 1);
     let prev = -1;
-    for (let u = 0.5; u < 147; u += 3) {
+    for (let u = 0.5; u < 157.5; u += 3) {
       const h = at(u);
       expect(h).toBeGreaterThan(prev);
       prev = h;
     }
     // Mid-tread heights equal the tread tops.
-    for (let k = 0; k < 14; k++) expect(at((k + 0.5) * 10.5)).toBeCloseTo((k + 1) * 7.2, 6);
+    for (let k = 0; k < 15; k++) expect(at((k + 0.5) * 10.5)).toBeCloseTo((k + 1) * 6.75, 6);
     expect(walkHeightAt(info.L, { x: 30, y: 50 }, inside)).toBeNull();
   });
 
@@ -114,14 +213,14 @@ describe('walk-through surfaces', () => {
     withStair(d, s);
     const { L } = stairInfo(d, s);
     const h = (x: number, y: number): number => walkHeightAt(L, { x, y }, inside)!;
-    // 15 risers: 8 to the landing (7 treads), landing at 57.6", then 6 treads.
+    // 16 risers: 8 to the landing (7 treads), landing at 54", then 7 treads.
     const Y1 = 7 * 10.5;
-    expect(h(0, 5)).toBeCloseTo(7.2 * (0.5 + 5 / 10.5), 6);
-    expect(h(0, Y1 + 18)).toBeCloseTo(57.6, 6);
-    expect(h(17, Y1 + 30)).toBeCloseTo(57.6, 6);
+    expect(h(0, 5)).toBeCloseTo(6.75 * (0.5 + 5 / 10.5), 6);
+    expect(h(0, Y1 + 18)).toBeCloseTo(54, 6);
+    expect(h(17, Y1 + 30)).toBeCloseTo(54, 6);
     const along = [5, 20, 40, 60].map((u) => h(18 + u, Y1 + 18));
     for (let i = 1; i < along.length; i++) expect(along[i]).toBeGreaterThan(along[i - 1]);
-    expect(h(18 + 6 * 10.5 - 0.01, Y1 + 18)).toBeCloseTo(108 - 3.6, 1);
+    expect(h(18 + 7 * 10.5 - 0.01, Y1 + 18)).toBeCloseTo(108 - 3.375, 1);
     // Walking the walkline 1" at a time, no step exceeds the walker's 14" step-up.
     let prev = 0;
     let steps = 0;
@@ -147,24 +246,29 @@ describe('walk-through surfaces', () => {
     const d = twoStorey();
     const s = stair(d, 'l', 0, 0, 0);
     withStair(d, s);
-    const surfaces: WalkSurface[] = [];
-    const blockers: Blocker[] = [];
-    let meshes = 0;
-    const mat = new THREE.MeshBasicMaterial();
-    const ctx = {
-      plan: d,
-      mat: () => mat,
-      add: (o: THREE.Object3D) => o.traverse((m) => ((m as THREE.Mesh).isMesh ? (meshes += 1) : 0)),
-      addWalkSurface: (w: WalkSurface) => surfaces.push(w),
-      addBlocker: (b: Blocker) => blockers.push(b),
-    } as unknown as Build3DContext;
+    const { ctx, surfaces, blockers, meshes } = headless(d);
     buildStair(ctx, stairInfo(d, s));
-    expect(meshes).toBeGreaterThanOrEqual(5);
+    expect(meshes()).toBeGreaterThanOrEqual(5);
     expect(surfaces.length).toBe(3);
     expect(blockers.length).toBeGreaterThan(10);
     const plan = toPlan(stairInfo(d, s).f, { x: 0, y: 30 });
     const hit = surfaces.filter((w) => w.contains(plan)).map((w) => w.heightAt(plan));
-    expect(hit[0]).toBeCloseTo(7.2 * (0.5 + 30 / 10.5), 6);
+    expect(hit[0]).toBeCloseTo(6.75 * (0.5 + 30 / 10.5), 6);
+  });
+
+  it('builds every style option without failing', () => {
+    const d = twoStorey();
+    const styles = ['balusters', 'open', 'middle', 'solid', 'glass', 'cable'] as const;
+    styles.forEach((railStyle, i) => {
+      for (const type of ['straight', 'l', 'u', 'winder', 'curved', 'spiral', 'ramp', 'landing'] as const) {
+        const s = stair(d, type, i * 400, 0, 0, `${type}${i}`);
+        Object.assign(s, { railStyle, runnerWidth: 27, openUnderneath: false, newels: i % 2 === 0, splitLanding: true, showWalkline: true, stringers: (['closed', 'open', 'center'] as const)[i % 3] });
+        withStair(d, s);
+        const { ctx, meshes } = headless(d);
+        buildStair(ctx, stairInfo(d, s));
+        expect(meshes()).toBeGreaterThan(0);
+      }
+    });
   });
 });
 
@@ -198,6 +302,71 @@ describe('landings and automatic heights', () => {
     r.length = 120;
     expect(resolveHeights(d, r).rise).toBeCloseTo(10, 6);
   });
+
+  it('takes both heights as given when Automatic Heights is off', () => {
+    const d = twoStorey();
+    const s = stair(d, 'straight');
+    s.bottom = 12;
+    s.rise = 84;
+    withStair(d, s);
+    const h = resolveHeights(d, s);
+    expect(h.base).toBe(12);
+    expect(h.rise).toBe(84);
+    expect(reachComment(d, stairInfo(d, s))).toMatch(/set manually/);
+  });
+});
+
+describe('railings per section', () => {
+  it('a U stair backed onto a wall keeps the railings on its open flights', () => {
+    const d = twoStorey();
+    const f1 = d.levels[0].id;
+    box(d, f1, 0, 0, 480, 360);
+    // Climbing north from y=200, moved so the landing's back is against the north wall's inner face (y=3).
+    const s = stair(d, 'u', 330, 200, 0, 'u1');
+    withStair(d, s);
+    const info0 = stairInfo(d, s);
+    // Move it so the landing's back sits on the wall face.
+    const backY = Math.min(...info0.L.left.segs.filter((g) => g.key === 'land-back').flatMap((g) => [toPlan(info0.f, g.a).y, toPlan(info0.f, g.b).y]));
+    s.y += 3 - backY;
+    const rails = stairRails(d, stairInfo(d, s));
+    const keys = (side: 'left' | 'right'): string[] => rails[side].segs.map((g) => g.key);
+    // Turning right: the outer (left) side is flight 1, the landing's side, back and far side, then flight 2.
+    expect(keys('left')).toContain('f1');
+    expect(keys('left')).toContain('f2');
+    expect(keys('left')).toContain('land-side');
+    expect(keys('left')).not.toContain('land-back');
+    expect(rails.sections.find((x) => x.id === 'left:land-back')?.atWall).toBe(true);
+    expect(rails.sections.find((x) => x.id === 'left:f1')?.atWall).toBe(false);
+    // A section forced on keeps its railing at the wall; one forced off loses it.
+    s.railEdges = { 'left:land-back': 'on', 'left:f1': 'off' };
+    const forced = stairRails(d, stairInfo(d, s));
+    expect(forced.left.segs.map((g) => g.key)).toContain('land-back');
+    expect(forced.left.segs.map((g) => g.key)).not.toContain('f1');
+  });
+
+  it('cuts a side railing only where a wall runs beside it', () => {
+    const d = twoStorey();
+    const f1 = d.levels[0].id;
+    // A wall along the stair's left side for its first 60".
+    addWall(d, f1, { x: -21, y: 0 }, { x: -21, y: -60 }, 6, 96);
+    const s = stair(d, 'straight');
+    withStair(d, s);
+    const rails = stairRails(d, stairInfo(d, s));
+    expect(rails.left.segs).toHaveLength(1);
+    expect(rails.left.segs[0].a.y).toBeCloseTo(60, 6);
+    expect(rails.left.segs[0].cutA).toBe(true);
+    expect(rails.right.segs[0].a.y).toBeCloseTo(0, 6);
+    // The new start post stands on the tread there, not on the floor.
+    expect(rails.left.posts[0].bottom).toBeGreaterThan(30);
+    expect(wallCover({ x: -18, y: 0 }, { x: -18, y: -157.5 }, { x: -1, y: 0 }, d.walls)[0]).toEqual([0, 60]);
+  });
+
+  it('keeps old per-side settings and repairs bad section values on load', () => {
+    const raw = { id: 'a', type: 'u', levelId: 'L1', x: 0, y: 0, rotation: 0, width: 36, tread: 10.5, nosing: 1, railLeft: false, railEdges: { 'left:f1': 'on', 'right:f2': 'maybe', 7: 'off' } };
+    const s = sanitizeStair(raw, new Set(['L1']), 'L1')!;
+    expect(s.railLeft).toBe(false);
+    expect(s.railEdges).toEqual({ 'left:f1': 'on', 7: 'off' });
+  });
 });
 
 describe('stairwell openings', () => {
@@ -207,13 +376,7 @@ describe('stairwell openings', () => {
     withStair(d, s);
     const upper = d.levels[1];
     // A room on the floor above around the stair.
-    for (const [a, b] of [
-      [{ x: -120, y: -240 }, { x: 120, y: -240 }],
-      [{ x: 120, y: -240 }, { x: 120, y: 60 }],
-      [{ x: 120, y: 60 }, { x: -120, y: 60 }],
-      [{ x: -120, y: 60 }, { x: -120, y: -240 }],
-    ])
-      addWall(d, upper.id, a, b, 6, 96);
+    box(d, upper.id, -120, -240, 120, 60);
     const store = new PlanStore();
     store.load(d);
     const rooms = store.rooms(upper.id).map((r) => r.center);
@@ -222,17 +385,91 @@ describe('stairwell openings', () => {
     const o = well.outlines[0];
     const xs = o.map((p) => p.x);
     const ys = o.map((p) => p.y);
-    // Climbing toward -y: 147" run; underside at 96", so the opening starts
-    // where the nosing line passes 16" (12.83" in) and runs to the top.
+    // Climbing toward -y: 157.5" run; underside at 96", so the opening starts
+    // where the nosing line passes 16" and runs to the top.
     expect(Math.min(...xs)).toBeCloseTo(-18, 6);
     expect(Math.max(...xs)).toBeCloseTo(18, 6);
-    expect(Math.min(...ys)).toBeCloseTo(-147, 6);
-    expect(Math.max(...ys)).toBeCloseTo(-10.5 * (16 / 7.2 - 1), 6);
+    expect(Math.min(...ys)).toBeCloseTo(-157.5, 6);
+    expect(Math.max(...ys)).toBeCloseTo(-10.5 * (16 / 6.75 - 1), 6);
     // The cut hole is inset a hair from the outline.
     expect(Math.abs(polygonArea(well.holes[0]))).toBeLessThan(Math.abs(polygonArea(o)));
     // Guards on three sides; none along the arrival edge at the top.
     expect(well.guards).toHaveLength(3);
-    expect(well.guards.every((g) => !(Math.abs(g.a.y + 147) < 0.5 && Math.abs(g.b.y + 147) < 0.5))).toBe(true);
+    expect(well.guards.every((g) => !(Math.abs(g.a.y + 157.5) < 0.5 && Math.abs(g.b.y + 157.5) < 0.5))).toBe(true);
+  });
+
+  it('lines the guards up with the stair\'s own railings instead of doubling them', () => {
+    const d = twoStorey();
+    const s = stair(d, 'straight', 0, 0, 0);
+    withStair(d, s);
+    const upper = d.levels[1];
+    box(d, upper.id, -120, -240, 120, 60);
+    const store = new PlanStore();
+    store.load(d);
+    const well = stairwellFor(store.data, store.data.levels[1], store.rooms(upper.id).map((r) => r.center));
+    const sides = well.guards.filter((g) => Math.abs(g.a.x - g.b.x) < 0.01);
+    expect(sides).toHaveLength(2);
+    for (const g of sides) {
+      // Over the stair's railed edge, on its rail line (1 3/4" in from the edge)...
+      expect(g.follow).toBeDefined();
+      expect(Math.abs(g.ra.x)).toBeCloseTo(18 - 1.75, 6);
+      // ...with no newel of its own where the stair's top newel stands.
+      const top = g.ra.y < g.rb.y ? 'postA' : 'postB';
+      expect(g[top]).toBe(false);
+      // The stair's handrail reaches the guard's rail top at the arrival edge.
+      expect(Math.max(g.follow!.ya, g.follow!.yb)).toBeCloseTo(108 + 36, 6);
+    }
+    // Runs meet at the corners of the opening.
+    const end = well.guards.find((g) => Math.abs(g.a.y - g.b.y) < 0.01)!;
+    for (const p of [end.ra, end.rb]) expect(sides.some((g) => dist(g.ra, p) < 1e-6 || dist(g.rb, p) < 1e-6)).toBe(true);
+    // Without the stair's railings the guards stand on the floor as before.
+    s.railLeft = false;
+    s.railRight = false;
+    store.load(d);
+    const plain = stairwellFor(store.data, store.data.levels[1], store.rooms(upper.id).map((r) => r.center));
+    expect(plain.guards.every((g) => !g.follow && g.postA && g.postB)).toBe(true);
+  });
+
+  it('gives each stair its own opening\'s guards', () => {
+    const d = twoStorey();
+    const a = stair(d, 'straight', 0, 0, 0, 'a');
+    const b = stair(d, 'straight', 200, 0, 0, 'b');
+    withStair(d, a);
+    withStair(d, b);
+    const well = stairwellFor(d, d.levels[1]);
+    expect(well.outlines).toHaveLength(2);
+    for (const g of well.guards) expect(g.stairId).toBe(g.a.x > 100 ? 'b' : 'a');
+  });
+
+  it('Auto Stairwell makes an Open Below room enclosed by railings', () => {
+    const d = twoStorey();
+    const f1 = d.levels[0].id;
+    const f2 = d.levels[1].id;
+    box(d, f1, 0, 0, 480, 360);
+    box(d, f2, 0, 0, 480, 360);
+    // Against the west wall's inner face (x = 3), climbing north to the north wall.
+    const s = stair(d, 'straight', 21, 340, 0, 'st');
+    withStair(d, s);
+    expect(autoStairwellProblem(d, s)).toBeNull();
+    const store = new PlanStore();
+    store.load(d);
+    let tagId: string | null = null;
+    store.commit((x) => {
+      tagId = makeStairwell(x, 'st');
+    });
+    expect(tagId).not.toBeNull();
+    const rails = store.data.walls.filter((w) => w.levelId === f2 && w.kind === 'railing');
+    // Railings on the open east and south sides; the west wall bounds the room; the arrival edge is an invisible divider.
+    expect(rails.length).toBeGreaterThanOrEqual(2);
+    expect(rails.every((w) => Math.min(w.a.x, w.b.x) >= 39 || Math.abs(w.a.y - w.b.y) < 1e-6)).toBe(true);
+    expect(store.data.walls.some((w) => w.levelId === f2 && w.kind === 'divider')).toBe(true);
+    const room = store.rooms(f2).find((r) => r.tag?.id === tagId);
+    expect(room?.tag?.name).toBe('Stairwell');
+    expect(room?.tag?.type).toBe('open-below');
+    // The room is about the size of the opening, and the derived hole is gone.
+    expect(Math.abs(polygonArea(room!.inner))).toBeGreaterThan(30 * 100);
+    expect(store.data.stairs![0].autoStairwell).toBe(false);
+    expect(stairwellFor(store.data, store.data.levels[1]).holes).toHaveLength(0);
   });
 
   it('merges an L stair into one opening and skips guards against walls', () => {
@@ -244,8 +481,8 @@ describe('stairwell openings', () => {
     const loops = unionRects(parts.rects);
     expect(loops).toHaveLength(1);
     // Flight 1 from the 16" point, the landing, and all of flight 2.
-    const u0 = 10.5 * (16 / 7.2 - 1);
-    const expected = 36 * (7 * 10.5 - u0) + 36 * 36 + 36 * 6 * 10.5;
+    const u0 = 10.5 * (16 / 6.75 - 1);
+    const expected = 36 * (7 * 10.5 - u0) + 36 * 36 + 36 * 7 * 10.5;
     expect(Math.abs(polygonArea(loops[0]))).toBeCloseTo(expected, 3);
     // A wall on the floor above along the stair's left side (local x = -18 -> plan x = -18).
     const upper = d.levels[1];
@@ -269,13 +506,7 @@ describe('stairwell openings', () => {
     const c = landing.poly.reduce((m, p) => ({ x: m.x + p.x / landing.poly.length, y: m.y + p.y / landing.poly.length }), { x: 0, y: 0 });
     expect(walkHeightAt(L, c, inside)).toBeCloseTo(108, 6);
     const upper = d.levels[1];
-    for (const [a, b] of [
-      [{ x: 0, y: 0 }, { x: 240, y: 0 }],
-      [{ x: 240, y: 0 }, { x: 240, y: 240 }],
-      [{ x: 240, y: 240 }, { x: 0, y: 240 }],
-      [{ x: 0, y: 240 }, { x: 0, y: 0 }],
-    ])
-      addWall(d, upper.id, a, b, 6, 96);
+    box(d, upper.id, 0, 0, 240, 240);
     const store = new PlanStore();
     store.load(d);
     const well = stairwellFor(store.data, store.data.levels[1], store.rooms(upper.id).map((r) => r.center));
@@ -304,6 +535,38 @@ describe('stairwell openings', () => {
     expect(loops).toHaveLength(1);
     expect(loops[0]).toHaveLength(6);
     expect(polygonArea(loops[0])).toBeCloseTo(150, 6);
+  });
+});
+
+describe('staircase specification', () => {
+  it('lists an L stair as two sections and a landing, and edits them', () => {
+    const d = twoStorey();
+    const s = stair(d, 'l');
+    withStair(d, s);
+    const rows = sectionRows(stairInfo(d, s));
+    expect(rows.map((r) => r.label)).toEqual(['1', 'Landing', '2']);
+    expect(rows[0].treads).toBe(7);
+    expect(rows[1].bottom).toBeCloseTo(54, 6);
+    expect(rows[2].top).toBeCloseTo(108, 6);
+    // Two more treads in the upper flight: two more risers, the lower flight unchanged.
+    setFlightTreads(d, s, 2, 9);
+    const L = stairInfo(d, s).L;
+    expect(L.n).toBe(18);
+    expect(sectionRows(stairInfo(d, s))[0].treads).toBe(7);
+    expect(s.treadLock).toBe('count');
+    // Lengthening the lower flight with Lock Number of Treads deepens its treads.
+    setFlightLength(d, s, 1, 7 * 11);
+    expect(s.tread).toBe(11);
+  });
+
+  it('reports the best fit', () => {
+    const d = twoStorey();
+    const s = stair(d, 'straight');
+    s.risers = 15;
+    withStair(d, s);
+    const info = stairInfo(d, s);
+    expect(bestFit(d, info)).toEqual({ n: 16, riser: 6.75 });
+    expect(reachComment(d, info)).toMatch(/reach the next level.*steeper than the Best Fit/);
   });
 });
 

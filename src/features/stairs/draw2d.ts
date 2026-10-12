@@ -10,7 +10,11 @@ import { add, dist, dot, norm, perp, scale, sub, type Vec2 } from '../../core/ge
 import type { App } from '../../core/app';
 import { footprint, toPlan, type Piece } from './layout';
 import type { StairInfo } from './heights';
-import { openLandingEdges } from './build3d';
+import { openLandingEdges, railInsetOf } from './build3d';
+import { WALKLINE } from './model';
+import { stairRails } from './railsides';
+
+const RAIL_INSET = 1.75;
 
 export type SymbolMode = 'below' | 'above' | 'preview';
 
@@ -81,7 +85,9 @@ function clipHalf(poly: Vec2[], o: Vec2, n: Vec2, keep: 1 | -1): Vec2[] {
 export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairInfo, mode: SymbolMode): void {
   const { s, L, f } = info;
   const P = (p: Vec2): Vec2 => toPlan(f, p);
-  const brk = s.breakline === false || s.type === 'spiral' || mode === 'preview' ? null : L.brk;
+  // Stairs drawn down (DN) show whole on their floor, like the part seen from above.
+  const down = !!s.down && mode !== 'above';
+  const brk = s.breakline === false || s.type === 'spiral' || mode === 'preview' || down ? null : L.brk;
   const polys = footprint(L);
 
   // Where an element (in piece `pi`) sits relative to the break: split segments at it.
@@ -153,51 +159,74 @@ export function drawStairSymbol(d: DrawingBuilder, app: App | null, info: StairI
     d.circle(P({ x: 0, y: 0 }), L.arc.r0, { stroke: pen.outline, fill: pen.fill ?? undefined });
   }
 
-  // Railings (handrail line and newel squares).
-  const railOn = (left: boolean): boolean => (s.type === 'spiral' ? s.railLeft !== false || s.railRight !== false : left ? s.railLeft !== false : s.railRight !== false);
-  for (const [side, on] of [
-    [L.left, railOn(true)],
-    [L.right, railOn(false)],
-  ] as const) {
-    if (!on || s.type === 'landing') continue;
+  // Railings (handrail line and newel squares), per section.
+  const rails = s.type === 'landing' ? null : stairRails(app?.store.data ?? null, info);
+  const inset = railInsetOf(s);
+  const newels = s.newels !== false;
+  const hw = (s.newelWidth ?? (s.type === 'spiral' ? 2 : 3.5)) / 2;
+  for (const side of rails ? [rails.left, rails.right] : []) {
     for (const seg of side.segs) {
-      const off = scale(seg.inward, 1.75);
+      const off = scale(seg.inward, inset);
       line(add(seg.a, off), add(seg.b, off), seg.piece, 'rail');
     }
-    for (const post of side.posts) {
+    for (const post of newels ? side.posts : []) {
       const touching = side.segs.filter((sg) => dist(sg.a, post.p) < 0.5 || dist(sg.b, post.p) < 0.5);
       let c = post.p;
       const ins: Vec2[] = [];
       for (const sg of touching) if (!ins.some((v) => Math.abs(v.x * sg.inward.y - v.y * sg.inward.x) < 0.5)) ins.push(sg.inward);
-      for (const v of ins) c = add(c, scale(v, 1.75));
+      for (const v of ins) c = add(c, scale(v, inset));
       const pi = touching[0]?.piece ?? 0;
       const after = split(c, c, pi)[0].after;
       if (!show(after)) continue;
       const pen = pens(mode, after);
       const u = touching[0] ? norm(sub(touching[0].b, touching[0].a)) : { x: 1, y: 0 };
       const n = perp(u);
-      const h = s.type === 'spiral' ? 1 : 1.75;
+      const h = hw;
       const sq = [add(add(c, scale(u, -h)), scale(n, -h)), add(add(c, scale(u, h)), scale(n, -h)), add(add(c, scale(u, h)), scale(n, h)), add(add(c, scale(u, -h)), scale(n, h))];
       d.polygon(sq.map(P), { stroke: { ...pen.outline, width: 0.75, dash: pen.outline.dash }, fill: mode === 'preview' ? undefined : '#ffffff' });
     }
   }
 
-  // Landing railings on open edges.
-  if (s.type === 'landing' && s.railLeft && app && mode !== 'preview') {
+  // Landing railings on open edges (and edges set to Has Railing).
+  if (s.type === 'landing' && app && mode !== 'preview') {
     for (const e of openLandingEdges(app.store.data, info)) {
-      const off = scale(e.inward, 1.75);
+      if (!s.railLeft && s.railEdges?.[`edge:${e.edge}`] !== 'on') continue;
+      const off = scale(e.inward, RAIL_INSET + (s.railOffset ?? 0));
       d.line(add(e.a, off), add(e.b, off), pens(mode, false).rail);
     }
   }
 
   if (s.type === 'landing') return;
 
+  // Chief's Walkline (Show Walkline): dashed, 12" from the right edge (curved: the inner edge).
+  if (s.showWalkline && mode !== 'above') {
+    const wl = { color: mode === 'preview' ? PREVIEW : '#2f7de1', width: 0.6, dash: [6, 3] };
+    if (L.arc && s.type !== 'spiral') {
+      const { a0, da, sign, m, r0 } = L.arc;
+      const rw = r0 + Math.min(L.width, s.walkline ?? WALKLINE);
+      const pts: Vec2[] = [];
+      const steps = Math.max(8, m * 3);
+      for (let k = 0; k <= steps; k++) {
+        const phi = (m * da * k) / steps;
+        pts.push(P({ x: rw * Math.cos(a0 + sign * phi), y: rw * Math.sin(a0 + sign * phi) }));
+      }
+      d.poly(pts, { stroke: wl });
+    } else {
+      for (const p of L.pieces) {
+        if (p.kind !== 'flight' || p.len < 0.01) continue;
+        const x = Math.max(0, p.width - Math.min(p.width, s.walkline ?? WALKLINE));
+        const o = add(p.a, scale(p.across, x));
+        d.line(P(o), P(add(o, scale(p.dir, p.len))), wl);
+      }
+    }
+  }
+
   // Walkline with arrow, and the UP / DN label.
   const pen = pens(mode, false);
   const flat = L.path.flatMap((part) => part.pts.slice(0, -1).map((p, i) => ({ a: p, b: part.pts[i + 1], piece: part.piece })));
   if (!flat.length) return;
   const arrowSize = Math.min(8, Math.max(4, L.width * 0.16));
-  if (mode === 'above') {
+  if (mode === 'above' || down) {
     // From the top down to the break (or the whole way when there is none);
     // the arrow points down the stair where the visible part begins.
     let tip: { p: Vec2; dir: Vec2 } | null = null;

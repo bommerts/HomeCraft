@@ -1,0 +1,85 @@
+/* Staircase Specification: staircase information comments and the sections table (features/stairs). */
+
+.stair-note {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--cd-text, var(--text));
+  padding: 1px 0;
+}
+
+.stair-note.muted {
+  color: var(--cd-muted, var(--text-muted));
+}
+
+.stair-note.warn {
+  color: var(--danger, #c2412d);
+  background: var(--warn-bg, transparent);
+  border: 1px solid var(--warn-border, transparent);
+  padding: 3px 6px;
+}
+
+.stair-sections-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+table.stair-sections {
+  border-collapse: collapse;
+  font-size: 12px;
+  color: var(--cd-text, var(--text));
+}
+
+table.stair-sections th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 11px;
+  color: var(--cd-muted, var(--text-muted));
+  background: var(--table-head, transparent);
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--cd-border, var(--chrome-border));
+  white-space: nowrap;
+}
+
+table.stair-sections td {
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--cd-border, var(--chrome-border));
+  white-space: nowrap;
+}
+
+table.stair-sections tr:nth-child(even) td {
+  background: var(--zebra, transparent);
+}
+
+table.stair-sections input {
+  width: 6.2em;
+  box-sizing: border-box;
+  height: 20px;
+  padding: 0 3px;
+  font: 12px 'Segoe UI', system-ui, sans-serif;
+  color: var(--cd-text, var(--text));
+  background: var(--cd-raised, var(--field-bg));
+  border: 1px solid var(--cd-field-border, var(--input-border));
+  border-radius: 0;
+}
+
+table.stair-sections input.count {
+  width: 3.4em;
+}
+
+table.stair-sections input:focus {
+  outline: none;
+  border-color: var(--accent, #0078d7);
+}
+
+table.stair-sections input.bad {
+  border-color: var(--danger, #c2412d);
+}
+
+table.stair-sections td.ro {
+  color: var(--cd-muted, var(--text-muted));
+}
+
+table.stair-sections td.over {
+  color: var(--danger, #c2412d);
+  font-weight: 600;
+}
