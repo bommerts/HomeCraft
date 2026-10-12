@@ -332,17 +332,19 @@ export class Parts {
   /** Build the accumulated parts: one opaque mesh and one glass mesh (either may be null). */
   meshes(): { solid: THREE.Mesh | null; glass: THREE.Mesh | null } {
     const make = (glass: boolean): THREE.Mesh | null => {
-      const list = [...this.buckets.values()].filter((b) => !!b.info.glass === glass && b.pos.length);
-      if (!list.length) return null;
+      if (![...this.buckets.values()].some((b) => !!b.info.glass === glass && b.pos.length)) return null;
       const geo = new THREE.BufferGeometry();
       const pos: number[] = [];
       const nor: number[] = [];
       const mats: THREE.Material[] = [];
       const keys: (string | null)[] = [];
-      for (const b of list) {
+      const slots: string[] = [];
+      for (const [slot, b] of this.buckets) {
+        if (!!b.info.glass !== glass || !b.pos.length) continue;
         geo.addGroup(pos.length / 3, b.pos.length / 3, mats.length);
         mats.push(b.info.mat);
         keys.push(b.info.surface);
+        slots.push(slot);
         for (const v of b.pos) pos.push(v);
         for (const v of b.nor) nor.push(v);
       }
@@ -350,6 +352,7 @@ export class Parts {
       geo.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
       const mesh = new THREE.Mesh(geo, mats);
       mesh.userData.surfaces = keys;
+      mesh.userData.slots = slots;
       return mesh;
     };
     return { solid: make(false), glass: make(true) };

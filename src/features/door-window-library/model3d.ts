@@ -11,6 +11,7 @@ import type { Build3DContext, MeshMeta, OpeningFrame } from '../../core/registry
 import { wallHooks } from '../walls/index';
 import { leafLayout, type Rect } from './designs';
 import { M, Parts, type SlotInfo, type V3 } from './parts';
+import { storedDefaults } from './defaults';
 import { resolve, roomBeside, sideInfo, slotDefault, specFor, type Resolved, type SideInfo } from './resolve';
 import { archCurve, liteLines, offsetPolygon, offsetPolyline, openingOutline, shapeOutline, type PanePos } from './shapes';
 import type { LeafDesign, Slot, StyleSpec } from './styles';
@@ -77,26 +78,114 @@ function wallFaceMaterial(wall: OpeningFrame['wall'], side: 'left' | 'right' | '
   return 'paint-white';
 }
 
+// ---------------------------------------------------------------------------
+// Build cache: a door or window whose data, wall, sides, defaults, materials
+// and neighbours are unchanged reuses its geometry from the last build, so
+// edits elsewhere don't regenerate every opening's frame, trim and glass.
+
+type Resolver = (slot: string) => SlotInfo;
+interface CachedMesh {
+  geo: THREE.BufferGeometry;
+  /** Material slots of the geometry groups, resolved again on reuse (materials may change). */
+  slots: string[];
+  /** Which resolver the slots belong to: the opening's parts or the wall fill. */
+  wall: boolean;
+  meta: MeshMeta;
+}
+interface CacheEntry {
+  key: string;
+  meshes: CachedMesh[];
+  pass: number;
+}
+
+const buildCache = new Map<string, CacheEntry>();
+let pass = 0;
+let passCtx: Build3DContext | null = null;
+/** Material overrides per entity id for the current pass. */
+let passMats = new Map<string, [string, string][]>();
+/** Cache statistics (tests, profiling). */
+export const buildCacheStats = { hits: 0, misses: 0 };
+
+function startPass(ctx: Build3DContext): void {
+  for (const [id, e] of buildCache) if (e.pass < pass) buildCache.delete(id);
+  pass++;
+  passCtx = ctx;
+  passMats = new Map();
+  for (const [k, v] of Object.entries(ctx.plan.materials)) {
+    const c = k.indexOf(':');
+    if (c < 0) continue;
+    const id = k.slice(0, c);
+    const list = passMats.get(id) ?? [];
+    list.push([k, v]);
+    passMats.set(id, list);
+  }
+}
+
+function cacheKey(ctx: Build3DContext, o: Opening, f: OpeningFrame, side: SideInfo, r: Resolved): string {
+  const w = f.wall;
+  const neighbours = ctx.plan.openings.filter((x) => x.wallId === w.id && x.id !== o.id).map((x) => [x.offset, x.width]);
+  return JSON.stringify([
+    o,
+    w,
+    f.floorY,
+    side,
+    storedDefaults(r.key),
+    passMats.get(o.id) ?? null,
+    passMats.get(w.id) ?? null,
+    neighbours,
+    wallFaceMaterial(w, 'left'),
+    wallFaceMaterial(w, 'right'),
+    wallFaceMaterial(w, 'end'),
+  ]);
+}
+
 /** Build one opening into the 3D context. */
 export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame): void {
+  if (ctx !== passCtx) startPass(ctx);
   const spec = specFor(o);
   const r = resolve(o, spec);
   const side = sideInfo(ctx.app, o, f.wall, f.u, f.n);
-  const base = openingMatrix(f, o);
-  liteOpts = { cols: r.liteCols, rows: r.liteRows, muntin: r.muntinWidth };
-  const resolveSlot = (slot: string): SlotInfo => {
+  const w = f.wall;
+  const resolveSlot: Resolver = (slot) => {
     const key = `${o.id}:${slot}`;
     // Treatments use their own colour unless painted.
     if (slot === 'treatment' && !ctx.plan.materials[key]) return { mat: fabric(r.treatment.color), surface: key };
     return { mat: ctx.mat(key, slotDefault(spec, r, slot as Slot)), surface: key, glass: slot === 'glass' };
   };
-  const P = new Parts(resolveSlot, base.clone().multiply(M.S(1, 1, side.E)));
-  const w = f.wall;
-  const wallP = new Parts((slot) => {
+  const resolveWall: Resolver = (slot) => {
     if (slot === 'L') return { mat: ctx.mat(`${w.id}:left`, wallFaceMaterial(w, 'left')), surface: `${w.id}:left` };
     if (slot === 'R') return { mat: ctx.mat(`${w.id}:right`, wallFaceMaterial(w, 'right')), surface: `${w.id}:right` };
     return { mat: ctx.mat(null, wallFaceMaterial(w, 'end')), surface: null };
-  }, base);
+  };
+  let key = '';
+  try {
+    key = cacheKey(ctx, o, f, side, r);
+  } catch {
+    key = '';
+  }
+  const hit = key ? buildCache.get(o.id) : undefined;
+  if (hit && hit.key === key) {
+    buildCacheStats.hits++;
+    hit.pass = pass;
+    for (const c of hit.meshes) {
+      const infos = c.slots.map((sl) => (c.wall ? resolveWall : resolveSlot)(sl));
+      const mesh = new THREE.Mesh(c.geo, infos.map((x) => x.mat));
+      mesh.userData.surfaces = infos.map((x) => x.surface);
+      mesh.userData.slots = c.slots;
+      ctx.add(mesh, { ...c.meta, keepUVs: true });
+    }
+    return;
+  }
+  buildCacheStats.misses++;
+  const built: CachedMesh[] = [];
+  const add = (mesh: THREE.Mesh, meta: MeshMeta, wall = false): void => {
+    ctx.add(mesh, meta);
+    built.push({ geo: mesh.geometry as THREE.BufferGeometry, slots: (mesh.userData.slots as string[]) ?? [], wall, meta });
+  };
+  const base = openingMatrix(f, o);
+  liteOpts = { cols: r.liteCols, rows: r.liteRows, muntin: r.muntinWidth };
+  const P = new Parts(resolveSlot, base.clone().multiply(M.S(1, 1, side.E)));
+  const wallP = new Parts(resolveWall, base);
   const b: B = {
     ctx,
     o,
@@ -118,17 +207,18 @@ export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame)
   if (r.shutters.style !== 'none' && side.exterior) shutters(b);
   const meta = (extra: Partial<MeshMeta> = {}): MeshMeta => ({ layer: o.kind === 'window' ? 'windows' : 'doors', ref: { type: 'opening', id: o.id }, levelId: w.levelId, ...extra });
   const { solid, glass } = P.meshes();
-  if (solid) ctx.add(solid, meta());
-  if (glass) ctx.add(glass, meta({ shadows: false }));
+  if (solid) add(solid, meta());
+  if (glass) add(glass, meta({ shadows: false }));
   if (o.kind === 'window' && r.treatment.kind !== 'none' && TREATED.has(spec.family)) {
     // Curtains, blinds and shades on their own layer (Chief: "Windows, Curtains & Blinds").
     const TP = new Parts(resolveSlot, base.clone().multiply(M.S(1, 1, side.E)));
     treatments(b, TP);
     const tm = TP.meshes().solid;
-    if (tm) ctx.add(tm, meta({ layer: 'window-treatments' }));
+    if (tm) add(tm, meta({ layer: 'window-treatments' }));
   }
   const fill = wallP.meshes().solid;
-  if (fill) ctx.add(fill, { layer: 'walls', ref: { type: 'wall', id: w.id }, levelId: w.levelId });
+  if (fill) add(fill, { layer: 'walls', ref: { type: 'wall', id: w.id }, levelId: w.levelId }, true);
+  if (key) buildCache.set(o.id, { key, meshes: built, pass });
 }
 
 // ---------------------------------------------------------------------------

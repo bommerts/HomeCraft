@@ -14,7 +14,7 @@ import '../rooms/index';
 import { openingFrame } from '../openings/index';
 import './index';
 import { elevationSvg } from './elevation';
-import { buildOpening3d } from './model3d';
+import { buildCacheStats, buildOpening3d } from './model3d';
 import { drawOpening2d } from './plan2d';
 import { resolve, roomBeside, sideInfo, specFor } from './resolve';
 import { extraSections, mainSection } from './props';
@@ -171,6 +171,34 @@ describe('every style', () => {
       });
     }
   }
+});
+
+describe('build cache', () => {
+  it('reuses an unchanged opening and rebuilds one whose data, wall or paint changed', () => {
+    const plan = roomPlan();
+    const a = place(plan.d, plan.ext, 'double-hung', { offset: 60 });
+    place(plan.d, plan.int, 'hinged');
+    const app = fakeApp(plan.d);
+    const build = (): Build3DContext & Built => {
+      const ctx = fakeCtx(app);
+      for (const o of app.store.data.openings) buildOpening3d(ctx, o, openingFrame(app, o)!);
+      return ctx;
+    };
+    const first = build();
+    const h0 = buildCacheStats.hits;
+    const second = build();
+    expect(buildCacheStats.hits - h0).toBe(2);
+    expect(second.meshes.map((m) => m.geometry)).toEqual(first.meshes.map((m) => m.geometry));
+    // Painting the window rebuilds it (materials are part of the key) but not the door.
+    app.store.commit((d) => (d.materials[`${a.id}:frame`] = 'metal-black'));
+    const m0 = buildCacheStats.misses;
+    build();
+    expect(buildCacheStats.misses - m0).toBe(1);
+    app.store.commit((d) => (d.openings.find((o) => o.id === a.id)!.width = 30));
+    const m1 = buildCacheStats.misses;
+    build();
+    expect(buildCacheStats.misses - m1).toBe(1);
+  });
 });
 
 describe('registration', () => {
