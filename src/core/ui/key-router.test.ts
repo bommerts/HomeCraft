@@ -265,6 +265,22 @@ describe('Chief X18 hotkeys by view', () => {
     expect(fitPlan).not.toHaveBeenCalled();
   });
 
+  it('Esc clears the rows selected in a Materials List, and never closes the view', async () => {
+    const t = await createTestEditor();
+    const { materialsList } = await import('../../features/estimating/index');
+    showView(t, 'materials-list', 'materials-list');
+    const setLayout = vi.fn();
+    (t.app as any).setLayout = setLayout;
+    const selected = (materialsList(t.app) as unknown as { selected: Set<string> }).selected;
+    selected.add('row-1').add('row-2');
+    // Cancel Selection: the rows picked for Delete are no longer selected.
+    expect(press(t, 'Escape').defaultPrevented).toBe(true);
+    expect(selected.size).toBe(0);
+    // Nothing to cancel: views close with Ctrl+W, not Esc.
+    expect(press(t, 'Escape').defaultPrevented).toBe(true);
+    expect(setLayout).not.toHaveBeenCalled();
+  });
+
   it('Break Wall (Ctrl+B) leaves walls on a locked or hidden layer alone', async () => {
     await import('./layers-window');
     for (const how of ['locked', 'hidden', 'shown'] as const) {

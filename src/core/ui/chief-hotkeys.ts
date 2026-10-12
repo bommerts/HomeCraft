@@ -382,12 +382,6 @@ function routeKeyDown(app: App, e: KeyboardEvent): void {
     return;
   }
   const view = keyView(app);
-  // Chief: Esc in a Materials List (or schedule) window has nothing to cancel; views close
-  // with File > Close View (Ctrl+W), never by Esc. Inline edits handle their own Esc.
-  if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && view === 'materials-list') {
-    e.preventDefault();
-    return;
-  }
   const planShowing = app.layout === 'plan' || app.layout === 'split' || app.layout === '3d';
   const ws = planShowing ? undefined : workspaceViews.get(app.layout);
   if (ws?.keyDown) {
@@ -401,6 +395,13 @@ function routeKeyDown(app: App, e: KeyboardEvent): void {
       e.preventDefault();
       return;
     }
+  }
+  // Chief: Esc in a Materials List (or schedule) window cancels the row selection (the view's
+  // own keyDown) and nothing else; views close with File > Close View (Ctrl+W), never by Esc.
+  // Inline edits handle their own Esc.
+  if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && view === 'materials-list') {
+    e.preventDefault();
+    return;
   }
   // The active plan tool: typed lengths, Tab / Enter = Enter Coordinates, its own Esc.
   if (view === 'plan' && app.editor.handleKey(e)) {
