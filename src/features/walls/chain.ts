@@ -307,6 +307,8 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     const to = trimOvershoot(walls, from, end, t);
     // A wall shorter than this is two clicks at the same spot, never a wall (Chief).
     if (dist(to, from) < minWallLength(app, t)) {
+      st.typed = '';
+      showTyped(app);
       if (!st.continuous) finish(app);
       return;
     }
@@ -539,13 +541,11 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
           askCoordinates(app);
           return true;
         }
+        // The length is used up whether or not it makes a wall: the next one starts afresh.
         const L = parseLength(st.typed);
-        if (L === null || L <= 0) {
-          st.typed = '';
-          showTyped(app);
-          return true;
-        }
-        placeTyped(app, L);
+        st.typed = '';
+        showTyped(app);
+        if (L !== null && L > 0) placeTyped(app, L);
         return true;
       }
       if (e.key === 'Escape') {

@@ -477,6 +477,28 @@ describe('continuous drawing (Chief: right-drag, Alt+click, Alt+drag)', () => {
     expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(120,100)', '(120,100)-(0,100)']);
   });
 
+  it('starts the next typed length afresh after one too short for a wall (Exterior Wall, Deck Railing)', async () => {
+    for (const id of ['wall', 'deck-railing']) {
+      const t = await wallEditor();
+      t.setTool(id);
+      const entries: (string | null)[] = [];
+      const setLengthEntry = t.editor.setLengthEntry.bind(t.editor);
+      t.editor.setLengthEntry = (text) => {
+        entries.push(text);
+        setLengthEntry(text);
+      };
+      t.click(P(0, 0), { alt: true });
+      t.move(P(60, 0));
+      for (const k of '0.5') t.key(k);
+      t.key('Enter');
+      expect(t.walls()).toEqual([]);
+      expect(entries.at(-1)).toBeNull();
+      for (const k of '120') t.key(k);
+      t.key('Enter');
+      expect(t.walls()).toEqual(['(0,0)-(120,0)']);
+    }
+  });
+
   it('takes a space typed inside a length; a lone space is left to Select Objects', async () => {
     const t = await wallEditor();
     t.click(P(0, 0), { alt: true });
