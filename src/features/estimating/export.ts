@@ -36,8 +36,12 @@ export interface ExportDoc {
   sheet?: string;
   /** Column that carries subtotal and total labels (default: the one before the first numeric column). */
   labelColumn?: string;
-  /** Column keys used to write the line-total formula in spreadsheets. */
-  formula?: { qty: string; extra: string; unitCost: string; markup: string; labor: string; total: string };
+  /**
+   * Column keys used to write the line-total formula in spreadsheets. Count,
+   * Price and Total must be columns; Extra, Markup, Labor and Equipment count
+   * as 0 when they are not (as in Chief).
+   */
+  formula?: { qty: string; extra?: string; unitCost: string; markup?: string; labor?: string; equipment?: string; total: string };
 }
 
 /** 0-based index of the column that carries subtotal/total labels. */
@@ -188,16 +192,27 @@ function xlCell(v: CellValue, col: ExportColumn | null, style?: string, formula?
   return `<Cell${a}><Data ss:Type="String">${xmlEscape(String(v))}</Data></Cell>`;
 }
 
+/** The R1C1 line-total formula: (Count + Extra) × Price × (1 + Markup/100) + (Count + Extra) × (Labor + Equipment). */
+export function lineTotalFormula(f: NonNullable<ExportDoc['formula']>, idx: (key: string) => number): string | undefined {
+  const col = (k: string | undefined): number => (k ? idx(k) : 0);
+  const qty = col(f.qty);
+  const price = col(f.unitCost);
+  if (!qty || !price || !col(f.total)) return undefined;
+  const n = col(f.extra) ? `(RC${qty}+RC${col(f.extra)})` : `RC${qty}`;
+  let out = `=${n}*RC${price}`;
+  if (col(f.markup)) out += `*(1+RC${col(f.markup)}/100)`;
+  const per = [f.labor, f.equipment].map(col).filter((c) => c > 0).map((c) => `RC${c}`);
+  if (per.length) out += `+${n}*${per.length > 1 ? `(${per.join('+')})` : per[0]}`;
+  return out;
+}
+
 /** The list as an Excel 2003 XML Spreadsheet, with formulas for line totals and category subtotals. */
 export function toExcelXml(doc: ExportDoc, created = new Date()): string {
   const cols = doc.columns;
   const idx = (key: string): number => cols.findIndex((c) => c.key === key) + 1;
   const f = doc.formula;
   const totalCol = f ? idx(f.total) : 0;
-  const lineFormula =
-    f && [f.qty, f.extra, f.unitCost, f.markup, f.labor].every((k) => idx(k) > 0) && totalCol > 0
-      ? `=(RC${idx(f.qty)}+RC${idx(f.extra)})*RC${idx(f.unitCost)}*(1+RC${idx(f.markup)}/100)+(RC${idx(f.qty)}+RC${idx(f.extra)})*RC${idx(f.labor)}`
-      : undefined;
+  const lineFormula = f ? lineTotalFormula(f, idx) : undefined;
   const labelCol = labelIndex(doc);
   const out: string[] = [];
   out.push('<?xml version="1.0" encoding="UTF-8"?>');
@@ -364,16 +379,19 @@ export interface PriceRow {
   unit?: EstimateUnit;
   unitCost?: number;
   labor?: number;
+  equipment?: number;
   markup?: number;
   waste?: number;
+  supplier?: string;
+  manufacturer?: string;
   notes?: string;
 }
 
-export const PRICE_HEADER = ['code', 'description', 'unit', 'unitCost', 'labor', 'markup', 'waste', 'notes'];
+export const PRICE_HEADER = ['code', 'description', 'unit', 'unitCost', 'labor', 'equipment', 'markup', 'waste', 'supplier', 'manufacturer', 'notes'];
 
 export function priceListToCSV(rows: PriceRow[]): string {
   const lines = [delimitedRow(PRICE_HEADER)];
-  for (const r of rows) lines.push(delimitedRow([r.code, r.description, r.unit, r.unitCost, r.labor, r.markup, r.waste, r.notes]));
+  for (const r of rows) lines.push(delimitedRow([r.code, r.description, r.unit, r.unitCost, r.labor, r.equipment, r.markup, r.waste, r.supplier, r.manufacturer, r.notes]));
   return lines.join('\r\n') + '\r\n';
 }
 
@@ -424,6 +442,12 @@ const HEADER_KEYS: Record<string, keyof PriceRow> = {
   labour: 'labor',
   'labor/unit': 'labor',
   'labor cost': 'labor',
+  equipment: 'equipment',
+  'equipment cost': 'equipment',
+  supplier: 'supplier',
+  vendor: 'supplier',
+  manufacturer: 'manufacturer',
+  brand: 'manufacturer',
   markup: 'markup',
   'markup %': 'markup',
   '% markup': 'markup',
@@ -446,6 +470,7 @@ export function parsePriceListCSV(text: string): { entries: Record<string, CostE
   let count = 0;
   let skipped = 0;
   if (!rows.length) return { entries, count, skipped };
+  // Without a header: the columns of the original price list (code, description, unit, unitCost, labor, markup, waste, notes).
   let map: (keyof PriceRow | undefined)[] = ['code', 'description', 'unit', 'unitCost', 'labor', 'markup', 'waste', 'notes'];
   const head = rows[0].map((c) => c.trim().toLowerCase().replace(/\s+/g, ' '));
   if (head.some((c) => HEADER_KEYS[c] === 'code')) {
@@ -461,7 +486,7 @@ export function parsePriceListCSV(text: string): { entries: Record<string, CostE
       if (!k || v === '') return;
       if (k === 'code') code = v.replace(/^'/, '');
       else if (k === 'description') e.description = v.replace(/^'/, '');
-      else if (k === 'notes') e.notes = v.replace(/^'/, '');
+      else if (k === 'notes' || k === 'supplier' || k === 'manufacturer') e[k] = v.replace(/^'/, '');
       else if (k === 'unit') {
         const u = parseUnit(v);
         if (u) e.unit = u;
@@ -470,7 +495,7 @@ export function parsePriceListCSV(text: string): { entries: Record<string, CostE
         if (n !== null) e[k] = n;
       }
     });
-    if (!code || (e.unitCost === undefined && e.labor === undefined && e.markup === undefined && e.waste === undefined && !e.notes)) {
+    if (!code || (e.unitCost === undefined && e.labor === undefined && e.equipment === undefined && e.markup === undefined && e.waste === undefined && !e.notes && !e.supplier && !e.manufacturer)) {
       skipped += 1;
       continue;
     }

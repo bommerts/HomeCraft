@@ -1,29 +1,48 @@
 // Turns takeoff lines into priced Materials List rows: merging similar lines,
-// waste (Extra), prices from the price list, Chief Architect's total formula,
-// category grouping and order, sorting, search, and the display units
-// (imperial, or metric when the user's units are metric). Pure, no DOM.
+// waste (Extra), the user's line information (plan.costs, Chief's object
+// components) over the Master List over item defaults over the built-in
+// price list, Chief Architect's total formula, category grouping and order,
+// sorting, search, line items typed by hand and Report rows, and the
+// display units (imperial, or metric when the user's units are metric).
+// Pure, no DOM.
 
 import type { EntityRef, EstimateUnit } from '../../core/registry';
+import { categoryRank as chiefRank } from './categories';
 import { lookupOverride, resolvePrice, type PriceSource } from './prices';
-import type { CostEntry, EstimateSettings, TakeoffLine } from './types';
+import type { ColumnId, CostEntry, EstimateSettings, ManualRow, ReportRow, TakeoffLine } from './types';
 
 /**
- * Chief Architect's line total:
- * (Count + Extra) × Price × (1 + Markup%) + (Count + Extra) × Labor.
+ * Chief Architect's line total [M p.1380]:
+ * (Count + Extra) × Price × (1 + Markup%) + (Count + Extra) × Labor + (Count + Extra) × Equipment.
  */
-export function lineTotal(qty: number, extra: number, unitCost: number, markupPct: number, labor: number): number {
+export function lineTotal(qty: number, extra: number, unitCost: number, markupPct: number, labor: number, equipment = 0): number {
   const n = qty + extra;
-  return n * unitCost * (1 + markupPct / 100) + n * labor;
+  return n * unitCost * (1 + markupPct / 100) + n * labor + n * equipment;
 }
 
+export type RowKind = 'live' | 'manual' | 'report';
+
 export interface Row {
-  /** Stable key (category, code, item, unit and — unless summed — floor/room/label). */
+  /** Stable key (category, code, item, unit and — unless summed — floor/room/label); manual:<id>, report:<id>. */
   id: string;
+  kind: RowKind;
   category: string;
+  /** The calculated category and description (before the user's edits). */
+  calcCategory: string;
+  calcItem: string;
+  subcategory: string;
   levelIds: (string | undefined)[];
   floor: string;
-  item: string;
+  label: string;
+  supplier: string;
+  manufacturer: string;
+  /** The line's code: the key its prices and information are saved under. */
   code: string;
+  /** The Code column (the user's SKU, else the code). */
+  sku: string;
+  size: string;
+  /** Description. */
+  item: string;
   unit: EstimateUnit;
   qty: number;
   extra: number;
@@ -31,26 +50,34 @@ export interface Row {
   /** Percent. */
   markup: number;
   labor: number;
+  equipment: number;
   /** (qty + extra) × unitCost */
   material: number;
   markupAmount: number;
   laborAmount: number;
+  equipmentAmount: number;
   total: number;
   notes: string;
-  /** Notes typed by the user for this code (Price List / Notes cell). */
+  /** Comment typed by the user for this code. */
   userNotes?: string;
   refs: EntityRef[];
   source: PriceSource;
-  /** The plan price entry that applies (exact code or prefix). */
+  /** The plan entry that prices the row (exact code or prefix). */
   overrideKey?: string;
+  /** The Master List entry that prices the row (exact code or prefix). */
+  masterKey?: string;
   /** Number of takeoff lines merged into the row. */
   count: number;
+  /** Cells holding a value the user typed (drawn in the "own value" colour). */
+  own: Partial<Record<ColumnId, boolean>>;
 }
 
 export interface RowOptions {
   /** Merge identical items across rooms and floors. */
   sumSimilar: boolean;
   costs?: Record<string, CostEntry>;
+  /** The Master List shared by every plan. */
+  master?: Record<string, CostEntry>;
   settings: Required<EstimateSettings>;
   levelName(id: string | undefined): string;
   /** Sort position of a floor (bottom first). */
@@ -76,6 +103,24 @@ function groupKey(l: TakeoffLine, sum: boolean): string {
   return base.join('\u0001');
 }
 
+function floorLabel(levelIds: (string | undefined)[], opts: Pick<RowOptions, 'levelName'>): string {
+  return levelIds.length <= 2 ? levelIds.map((x) => opts.levelName(x)).join(', ') : `${levelIds.length} floors`;
+}
+
+/** Fill in the money columns from the quantities and prices. */
+export function priced<T extends Omit<Row, 'material' | 'markupAmount' | 'laborAmount' | 'equipmentAmount' | 'total'>>(r: T): T & Pick<Row, 'material' | 'markupAmount' | 'laborAmount' | 'equipmentAmount' | 'total'> {
+  const n = r.qty + r.extra;
+  const material = n * r.unitCost;
+  return {
+    ...r,
+    material,
+    markupAmount: (material * r.markup) / 100,
+    laborAmount: n * r.labor,
+    equipmentAmount: n * r.equipment,
+    total: lineTotal(r.qty, r.extra, r.unitCost, r.markup, r.labor, r.equipment),
+  };
+}
+
 /** Merge takeoff lines into priced rows (unsorted). */
 export function buildRows(lines: TakeoffLine[], opts: RowOptions): Row[] {
   const groups = new Map<string, TakeoffLine[]>();
@@ -93,9 +138,13 @@ export function buildRows(lines: TakeoffLine[], opts: RowOptions): Row[] {
       { code: first.code, unit: first.unit, item: first.item, unitCost: g.find((l) => finite(l.unitCost))?.unitCost, labor: g.find((l) => finite(l.labor))?.labor },
       opts.costs,
       opts.settings.markup,
+      opts.master,
     );
+    const exact = opts.costs?.[first.code];
+    const masterExact = opts.master?.[first.code];
     const override = lookupOverride(opts.costs, first.code)?.entry;
-    const userWaste = finite(override?.waste) ? override!.waste! : undefined;
+    const masterOverride = lookupOverride(opts.master, first.code)?.entry;
+    const userWaste = finite(override?.waste) ? override!.waste! : finite(masterOverride?.waste) ? masterOverride!.waste! : undefined;
     let qty = 0;
     let extra = 0;
     for (const l of g) {
@@ -110,10 +159,6 @@ export function buildRows(lines: TakeoffLine[], opts: RowOptions): Row[] {
     }
     if (!(qty > 1e-9) && !(extra > 1e-9)) continue;
     const levelIds = [...new Set(g.map((l) => l.levelId))].sort((a, b) => opts.levelOrder(a) - opts.levelOrder(b));
-    const floor = levelIds.length <= 2 ? levelIds.map((x) => opts.levelName(x)).join(', ') : `${levelIds.length} floors`;
-    const material = (qty + extra) * price.unitCost;
-    const markupAmount = (material * price.markup) / 100;
-    const laborAmount = (qty + extra) * price.labor;
     const refs: EntityRef[] = [];
     const seen = new Set<string>();
     for (const l of g)
@@ -124,32 +169,174 @@ export function buildRows(lines: TakeoffLine[], opts: RowOptions): Row[] {
           refs.push(r);
         }
       }
-    rows.push({
-      id,
-      category: first.category,
-      levelIds,
-      floor,
-      item: first.item,
-      code: first.code,
-      unit: first.unit,
-      qty,
-      extra,
-      unitCost: price.unitCost,
-      markup: price.markup,
-      labor: price.labor,
-      material,
-      markupAmount,
-      laborAmount,
-      total: lineTotal(qty, extra, price.unitCost, price.markup, price.labor),
-      notes: autoNotes(g, opts),
-      userNotes: override?.notes || undefined,
-      refs,
-      source: price.source,
-      overrideKey: price.overrideKey,
-      count: g.length,
+    const planLabels = [...new Set(g.map((l) => l.planLabel).filter((x): x is string => !!x))];
+    const textOf = (k: 'supplier' | 'manufacturer' | 'sku' | 'size'): string => exact?.[k] ?? masterExact?.[k] ?? '';
+    const own: Row['own'] = {};
+    if (price.source === 'plan') own.unitCost = true;
+    if (finite(override?.markup)) own.markup = true;
+    if (finite(override?.labor)) own.labor = true;
+    if (finite(override?.equipment)) own.equipment = true;
+    for (const [col, key] of [
+      ['category', 'category'],
+      ['subcategory', 'subcategory'],
+      ['label', 'label'],
+      ['supplier', 'supplier'],
+      ['manufacturer', 'manufacturer'],
+      ['code', 'sku'],
+      ['size', 'size'],
+      ['item', 'descriptionEdit'],
+      ['notes', 'notes'],
+    ] as [ColumnId, keyof CostEntry][]) {
+      if (exact?.[key] !== undefined) own[col] = true;
+    }
+    rows.push(
+      priced({
+        id,
+        kind: 'live',
+        category: exact?.category ?? first.category,
+        calcCategory: first.category,
+        calcItem: first.item,
+        subcategory: exact?.subcategory ?? first.subcategory ?? '',
+        levelIds,
+        floor: floorLabel(levelIds, opts),
+        label: exact?.label ?? list(planLabels, 2),
+        supplier: textOf('supplier'),
+        manufacturer: textOf('manufacturer'),
+        code: first.code,
+        sku: textOf('sku') || first.code,
+        size: textOf('size'),
+        item: exact?.descriptionEdit ?? first.item,
+        unit: first.unit,
+        qty,
+        extra,
+        unitCost: price.unitCost,
+        markup: price.markup,
+        labor: price.labor,
+        equipment: price.equipment,
+        notes: autoNotes(g, opts),
+        userNotes: exact?.notes ?? masterExact?.notes ?? undefined,
+        refs,
+        source: price.source,
+        overrideKey: price.overrideKey,
+        masterKey: price.masterKey,
+        count: g.length,
+        own,
+      }),
+    );
+  }
+  // Extra typed for a code replaces the waste; split between the code's rows by quantity.
+  const byCode = new Map<string, Row[]>();
+  for (const r of rows) {
+    const e = opts.costs?.[r.code];
+    if (!finite(e?.extra)) continue;
+    const list = byCode.get(r.code);
+    if (list) list.push(r);
+    else byCode.set(r.code, [r]);
+  }
+  for (const [code, list] of byCode) {
+    const typed = opts.costs![code].extra!;
+    const total = list.reduce((s, r) => s + r.qty, 0);
+    list.forEach((r, i) => {
+      const share = total > 0 ? (typed * r.qty) / total : i === 0 ? typed : 0;
+      Object.assign(r, priced({ ...r, extra: r.unit === 'ea' ? Math.max(0, Math.round(share)) : Math.max(0, share), own: { ...r.own, extra: true } }));
     });
   }
   return rows;
+}
+
+/** A line item typed by hand as a row. */
+export function manualRowToRow(m: ManualRow, opts: Pick<RowOptions, 'levelName' | 'settings'>): Row {
+  const levelIds = [m.levelId];
+  return priced({
+    id: `manual:${m.id}`,
+    kind: 'manual',
+    category: m.category,
+    calcCategory: m.category,
+    calcItem: m.description,
+    subcategory: m.subcategory ?? '',
+    levelIds,
+    floor: m.levelId ? opts.levelName(m.levelId) : '',
+    label: m.label ?? '',
+    supplier: m.supplier ?? '',
+    manufacturer: m.manufacturer ?? '',
+    code: m.code ?? '',
+    sku: m.code ?? '',
+    size: m.size ?? '',
+    item: m.description,
+    unit: m.unit,
+    qty: finite(m.qty) ? m.qty : 0,
+    extra: finite(m.extra) ? m.extra : 0,
+    unitCost: m.unitCost ?? 0,
+    markup: m.markup ?? opts.settings.markup,
+    labor: m.labor ?? 0,
+    equipment: m.equipment ?? 0,
+    notes: '',
+    userNotes: m.notes,
+    refs: [],
+    source: finite(m.unitCost) ? 'plan' : 'none',
+    count: 1,
+    own: { category: true, subcategory: true, label: true, supplier: true, manufacturer: true, code: true, size: true, item: true, qty: true, extra: true, unitCost: true, markup: finite(m.markup), labor: true, equipment: true, notes: true },
+  });
+}
+
+/** A static Report row as a row. */
+export function reportRowToRow(r: ReportRow): Row {
+  return priced({
+    id: `report:${r.id}`,
+    kind: 'report',
+    category: r.category,
+    calcCategory: r.category,
+    calcItem: r.item,
+    subcategory: r.subcategory ?? '',
+    levelIds: [],
+    floor: r.floor,
+    label: r.label ?? '',
+    supplier: r.supplier ?? '',
+    manufacturer: r.manufacturer ?? '',
+    code: r.code,
+    sku: r.code,
+    size: r.size ?? '',
+    item: r.item,
+    unit: r.unit,
+    qty: r.qty,
+    extra: r.extra,
+    unitCost: r.unitCost,
+    markup: r.markup,
+    labor: r.labor,
+    equipment: r.equipment,
+    notes: '',
+    userNotes: r.notes,
+    refs: [],
+    source: 'plan',
+    count: 1,
+    own: {},
+  });
+}
+
+/** The values of a row frozen for a Report. */
+export function rowToReportRow(r: Row, id: string): ReportRow {
+  const out: ReportRow = {
+    id,
+    category: r.category,
+    floor: r.floor,
+    code: r.sku || r.code,
+    item: r.item,
+    qty: r.qty,
+    extra: r.extra,
+    unit: r.unit,
+    unitCost: r.unitCost,
+    markup: r.markup,
+    labor: r.labor,
+    equipment: r.equipment,
+  };
+  if (r.subcategory) out.subcategory = r.subcategory;
+  if (r.label) out.label = r.label;
+  if (r.supplier) out.supplier = r.supplier;
+  if (r.manufacturer) out.manufacturer = r.manufacturer;
+  if (r.size) out.size = r.size;
+  const notes = r.userNotes ?? r.notes;
+  if (notes) out.notes = notes;
+  return out;
 }
 
 /** Notes for merged lines: the rooms/objects involved and the area behind area-based quantities. */
@@ -171,60 +358,9 @@ export function autoNotes(g: TakeoffLine[], opts: Pick<RowOptions, 'formatArea'>
 // ---------------------------------------------------------------------------
 // Categories
 
-/** Construction order of the usual categories; others sort alphabetically before General/Other. */
-const CATEGORY_ORDER = [
-  'site work',
-  'excavation',
-  'foundation',
-  'concrete',
-  'masonry',
-  'framing',
-  'subfloor',
-  'sheathing',
-  'structure',
-  'roofing',
-  'siding',
-  'exterior trim',
-  'windows',
-  'doors',
-  'insulation',
-  'drywall',
-  'wallboard',
-  'ceilings',
-  'interior trim',
-  'moldings',
-  'trim',
-  'stairs',
-  'cabinets',
-  'countertops',
-  'flooring',
-  'paint',
-  'electrical',
-  'lighting',
-  'plumbing',
-  'plumbing fixtures',
-  'fixtures',
-  'mechanical',
-  'hvac',
-  'appliances',
-  'fireplaces',
-  'hardware',
-  'decks',
-  'railings',
-  'landscaping',
-  'outdoor',
-  'furniture',
-  'decor',
-];
-const LAST = ['general', 'other', 'miscellaneous'];
-
+/** Chief's category order; anything else after them, General last. */
 export function categoryRank(category: string): number {
-  const c = category.trim().toLowerCase();
-  const i = CATEGORY_ORDER.indexOf(c);
-  if (i >= 0) return i;
-  const j = LAST.indexOf(c);
-  if (j >= 0) return 1000 + j;
-  return 500;
+  return chiefRank(category);
 }
 
 export function compareCategories(a: string, b: string): number {
@@ -234,22 +370,35 @@ export function compareCategories(a: string, b: string): number {
 // ---------------------------------------------------------------------------
 // Sorting, search, grouping, totals
 
-export type SortKey = 'category' | 'floor' | 'item' | 'code' | 'qty' | 'extra' | 'unit' | 'unitCost' | 'markup' | 'labor' | 'total' | 'notes';
+export type SortKey = ColumnId;
 
 export interface SortSpec {
   key: SortKey;
   dir: 1 | -1;
 }
 
-/** Default order: category, then item, then floor. */
+/** Default order: category, then description, then floor. */
 export function defaultOrder(a: Row, b: Row, levelOrder: (id: string | undefined) => number): number {
   return (
     compareCategories(a.category, b.category) ||
+    Number(a.kind === 'manual') - Number(b.kind === 'manual') ||
     a.item.localeCompare(b.item) ||
     levelOrder(a.levelIds[0]) - levelOrder(b.levelIds[0]) ||
     a.notes.localeCompare(b.notes)
   );
 }
+
+const TEXT_SORT: Partial<Record<SortKey, (r: Row) => string>> = {
+  subcategory: (r) => r.subcategory,
+  label: (r) => r.label,
+  supplier: (r) => r.supplier,
+  manufacturer: (r) => r.manufacturer,
+  code: (r) => r.sku,
+  size: (r) => r.size,
+  item: (r) => r.item,
+  unit: (r) => r.unit,
+  notes: (r) => r.userNotes ?? r.notes,
+};
 
 export function sortRows(rows: Row[], sort: SortSpec | null, levelOrder: (id: string | undefined) => number): Row[] {
   const out = [...rows];
@@ -257,11 +406,11 @@ export function sortRows(rows: Row[], sort: SortSpec | null, levelOrder: (id: st
     if (sort) {
       let c = 0;
       const k = sort.key;
+      const text = TEXT_SORT[k];
       if (k === 'category') c = compareCategories(a.category, b.category);
       else if (k === 'floor') c = levelOrder(a.levelIds[0]) - levelOrder(b.levelIds[0]) || a.floor.localeCompare(b.floor);
-      else if (k === 'notes') c = (a.userNotes ?? a.notes).localeCompare(b.userNotes ?? b.notes);
-      else if (k === 'item' || k === 'code' || k === 'unit') c = a[k].localeCompare(b[k]);
-      else c = a[k] - b[k];
+      else if (text) c = text(a).localeCompare(text(b));
+      else c = (a[k as 'qty'] as number) - (b[k as 'qty'] as number);
       if (c) return c * sort.dir;
     }
     return defaultOrder(a, b, levelOrder);
@@ -269,12 +418,12 @@ export function sortRows(rows: Row[], sort: SortSpec | null, levelOrder: (id: st
   return out;
 }
 
-/** Rows containing every word of the query (in category, floor, item, code, unit or notes). */
+/** Rows containing every word of the query (in any text column). */
 export function searchRows(rows: Row[], query: string): Row[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return rows;
   return rows.filter((r) => {
-    const hay = `${r.category} ${r.floor} ${r.item} ${r.code} ${r.unit} ${r.notes} ${r.userNotes ?? ''}`.toLowerCase();
+    const hay = `${r.category} ${r.subcategory} ${r.floor} ${r.label} ${r.supplier} ${r.manufacturer} ${r.item} ${r.code} ${r.sku} ${r.size} ${r.unit} ${r.notes} ${r.userNotes ?? ''}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   });
 }
@@ -285,6 +434,7 @@ export interface Group {
   material: number;
   markup: number;
   labor: number;
+  equipment: number;
   total: number;
 }
 
@@ -293,11 +443,12 @@ export function groupRows(rows: Row[], sort: SortSpec | null): Group[] {
   const map = new Map<string, Group>();
   for (const r of rows) {
     let g = map.get(r.category);
-    if (!g) map.set(r.category, (g = { category: r.category, rows: [], material: 0, markup: 0, labor: 0, total: 0 }));
+    if (!g) map.set(r.category, (g = { category: r.category, rows: [], material: 0, markup: 0, labor: 0, equipment: 0, total: 0 }));
     g.rows.push(r);
     g.material += r.material;
     g.markup += r.markupAmount;
     g.labor += r.laborAmount;
+    g.equipment += r.equipmentAmount;
     g.total += r.total;
   }
   const groups = [...map.values()];
@@ -309,7 +460,8 @@ export interface Summary {
   material: number;
   markup: number;
   labor: number;
-  /** Material + markup + labor. */
+  equipment: number;
+  /** Material + markup + labor + equipment. */
   subtotal: number;
   /** Sales tax on materials. */
   tax: number;
@@ -321,15 +473,17 @@ export function summarize(rows: Row[], taxRate: number): Summary {
   let material = 0;
   let markup = 0;
   let labor = 0;
+  let equipment = 0;
   let subtotal = 0;
   for (const r of rows) {
     material += r.material;
     markup += r.markupAmount;
     labor += r.laborAmount;
+    equipment += r.equipmentAmount;
     subtotal += r.total;
   }
   const tax = (material * taxRate) / 100;
-  return { material, markup, labor, subtotal, tax, total: subtotal + tax, rows: rows.length };
+  return { material, markup, labor, equipment, subtotal, tax, total: subtotal + tax, rows: rows.length };
 }
 
 // ---------------------------------------------------------------------------
