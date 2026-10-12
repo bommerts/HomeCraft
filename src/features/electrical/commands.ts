@@ -26,6 +26,7 @@ import { autoFixtures, autoOpenings, autoRoom, autoWalls, existingFaces, exterio
 import { ID } from './ids';
 import { allElecMeta, elecMeta } from './items';
 import { textBox } from './labelmask';
+import { lightState, setLightsOn } from './lightsources';
 import { applyLibraryProps, freeObject, libraryItem, wallObject } from './tools';
 import { electricalSettings } from './types';
 import { anchorOf, wiresOf } from './wiring';
@@ -261,14 +262,13 @@ export function autoPlaceLights(app: App): void {
 }
 
 function setAllLights(app: App, on: boolean): void {
+  // In the Light Set in use (or each fixture's own On in the Default Set).
   const ids = app.store
     .objectsOn(app.levelId)
-    .filter((o) => !!catalog.get(o.catalogId)?.lights && (o.props?.on !== false) !== on)
+    .filter((o) => !!catalog.get(o.catalogId)?.lights && lightState(app.store.data, o).on !== on)
     .map((o) => o.id);
   if (!ids.length) return;
-  app.store.commit((d) => {
-    for (const o of d.objects) if (ids.includes(o.id)) o.props = { ...(o.props ?? {}), on };
-  });
+  app.store.commit((d) => setLightsOn(d, ids, on));
   if (on && !app.view3d.interiorLights) app.runCommand('electrical.interiorLights');
 }
 

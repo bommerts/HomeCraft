@@ -36,6 +36,7 @@ import { elecMeta } from './items';
 import { lightingFrame } from './lighting';
 import { wrapObjectEntity } from './props';
 import { electricalSettings, type LightSet, type Wire } from './types';
+import { lightState, setLightsOn } from './lightsources';
 import { followWalls } from './wallattach';
 import { loadsOf } from './wiring';
 
@@ -128,13 +129,14 @@ function toggleSwitch(app: App, switchId: string): void {
     return !!o && !!catalog.get(o.catalogId)?.lights;
   });
   if (!loads.length) {
-    app.ui.toast('This switch is not wired to any lights yet: connect it with Electrical > Wire.');
+    app.ui.toast('This switch is not wired to any lights yet: connect it with Build > Electrical > Electrical Connection.');
     return;
   }
-  const anyOn = loads.some((id) => app.store.object(id)?.props?.on !== false);
-  app.store.commit((d) => {
-    for (const o of d.objects) if (loads.includes(o.id)) o.props = { ...(o.props ?? {}), on: !anyOn };
+  const anyOn = loads.some((id) => {
+    const o = app.store.object(id);
+    return !!o && lightState(app.store.data, o).on;
   });
+  app.store.commit((d) => setLightsOn(d, loads, !anyOn));
   app.ui.toast(anyOn ? 'Lights off' : 'Lights on');
 }
 
