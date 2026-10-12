@@ -230,6 +230,11 @@ export const BUILD_ICONS: Record<string, string> = {
   // Doors
   door: hinged(),
   'place-opening': hinged(),
+  // Show Open / Show Closed in 2D and 3D (door and window edit tools)
+  'dwl.showOpen2d': hinged() + t(15.5, 6, '2D', 6, C.blue, 800),
+  'dwl.showClosed2d': r(0.5, 11, 4, 4, C.greyL, C.line, 0.9) + r(15.5, 11, 4, 4, C.greyL, C.line, 0.9) + r(4.5, 12.2, 11, 1.6, C.wood, C.line, 0.7) + t(10, 7, '2D', 6, C.blue, 800),
+  'dwl.showOpen3d': r(2.5, 3, 9, 15, C.greyL, C.line, 0.9) + p('M2.5 3l6 2.5v13.5l-6-1z', C.wood, C.line, 0.9) + t(15.5, 7, '3D', 6, C.blue, 800),
+  'dwl.showClosed3d': r(2.5, 3, 9, 15, C.wood, C.line, 0.9) + c(9.5, 11, 0.8, C.yellow, C.line, 0.5) + t(15.5, 7, '3D', 6, C.blue, 800),
   'dwl.place.hinged': hinged(),
   opening: doorway(),
   'dwl.place.cased-opening': doorway(),

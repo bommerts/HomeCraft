@@ -522,7 +522,7 @@ export function specGroups(t: Target): SpecGroup[] {
   }
 
   // ---- Treatments (windows) and Shutters
-  if (isWindow && (WINDOW_UNIT(fam) || traits.projects(fam))) {
+  if (isWindow && WINDOW_UNIT(fam)) {
     const tr = r.treatment;
     const f: Field[] = [{ kind: 'select', label: 'Treatment', value: tr.kind, options: opt(TREATMENT_OPTIONS), set: (v) => t.edit((x) => (x.treatment = { kind: v as TreatmentKind, color: resolve(x, spec).treatment.color })) }];
     if (tr.kind !== 'none') f.push({ kind: 'color', label: 'Color', value: tr.color, set: (v) => t.edit((x) => (x.treatment = { kind: resolve(x, spec).treatment.kind, color: v })) });

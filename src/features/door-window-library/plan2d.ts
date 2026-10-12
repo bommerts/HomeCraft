@@ -60,6 +60,18 @@ export function drawOpening2d(app: App, d: DrawingBuilder, o: Opening, f: Openin
   };
   const c: C = { app, d, o, f, spec, r, side, W: o.width, h: f.wall.thickness / 2, Q, ang, sw: (side.S * E) as 1 | -1, hingeLeft: !o.hingeAtB };
   PLAN[spec.family](c);
+  // Chief's Plan Display: dashed wall-surface lines above doors set to Show Top Edge (doorways draw their own).
+  if (r.topEdge && o.kind === 'door') topEdge(c);
+}
+
+function topEdge(c: C): void {
+  line(c, -c.W / 2, -c.h, c.W / 2, -c.h, S_HIDDEN);
+  line(c, -c.W / 2, c.h, c.W / 2, c.h, S_HIDDEN);
+}
+
+/** Percent open shown in plan (Show Open in 2D). */
+function pct2d(c: C): number {
+  return c.r.showOpen2d ? c.r.openPct : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -147,8 +159,9 @@ function doorSill(c: C): void {
   rect(c, -c.W / 2 + 0.75, c.h - 0.01, c.W / 2 - 0.75, c.h + 1.1, { fill: FILL, stroke: S_THIN });
 }
 
+/** Chief's Swing Angle in plan (0 = closed), or closed when not shown open in 2D. */
 function planAngle(c: C): number {
-  return c.r.openAngle >= 90 ? c.r.openAngle : 90;
+  return c.r.showOpen2d ? c.r.openAngle : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -164,13 +177,17 @@ function hinged(c: C): void {
   const deg = planAngle(c);
   const glass = c.spec.design === 'full-lite' || c.spec.design === 'glass-slab';
   const fill = glass ? '#eef5fa' : FILL;
-  if (c.r.pair) {
-    const L = (W - 1.5) / 2;
-    swing(c, -W / 2 + 0.75, hy, L, 1, sy, deg, { leafFill: fill });
-    swing(c, W / 2 - 0.75, hy, L, -1, sy, deg, { leafFill: fill });
-  } else {
-    const L = W - 1.5;
-    swing(c, c.hingeLeft ? -W / 2 + 0.75 : W / 2 - 0.75, hy, L, c.hingeLeft ? 1 : -1, sy, deg, { leafFill: fill });
+  const t = c.r.thickness;
+  const leaves: [number, number, 1 | -1][] = c.r.pair
+    ? [
+        [-W / 2 + 0.75, (W - 1.5) / 2, 1],
+        [W / 2 - 0.75, (W - 1.5) / 2, -1],
+      ]
+    : [[c.hingeLeft ? -W / 2 + 0.75 : W / 2 - 0.75, W - 1.5, c.hingeLeft ? 1 : -1]];
+  for (const [hx, L, dir] of leaves) {
+    swing(c, hx, hy, L, dir, sy, deg, { leafFill: fill, t });
+    // Swings both directions: the arc on the other side too.
+    if (c.r.swingBoth && deg > 0) arcBack(c, hx, -hy, L, dir, (-sy) as 1 | -1, (Math.min(deg, 180) * Math.PI) / 180, S_HIDDEN);
   }
 }
 
@@ -237,7 +254,7 @@ function sliding(c: C): void {
     const operable = i === op;
     const z = operable ? zc - 1 : zc + 1;
     let x0 = -W / 2 + 1.5 + i * (pw - ov);
-    if (operable) x0 += dir * (c.r.openPct / 100) * (pw - ov);
+    if (operable) x0 += dir * (pct2d(c) / 100) * (pw - ov);
     rect(c, x0, z - 0.9, x0 + pw, z + 0.9, { fill: FILL, stroke: S_MED });
     line(c, x0 + 2, z, x0 + pw - 2, z, S_GLASS);
     if (operable) arrow(c, x0 + pw / 2, z - 3.2, dir as 1 | -1);
@@ -263,7 +280,7 @@ function bypass(c: C): void {
   for (let i = 0; i < n; i++) {
     const front = i % 2 === 1;
     let x0 = -W / 2 + 0.75 + i * (lw - ov);
-    if (i === 0) x0 += (c.r.openPct / 100) * (lw - ov);
+    if (i === 0) x0 += (pct2d(c) / 100) * (lw - ov);
     const zc = front ? 0.71 : -0.79;
     rect(c, x0, zc - 0.69, x0 + lw, zc + 0.69, { fill: FILL, stroke: S_MED });
   }
@@ -303,7 +320,7 @@ function pocket(c: C): void {
     cavity(1, lw);
     splitJamb(-W / 2, -W / 2 + 0.75);
     splitJamb(W / 2 - 0.75, W / 2);
-    const want = (c.r.openPct / 100) * lw;
+    const want = (pct2d(c) / 100) * lw;
     const sa = Math.min(want, Math.max(0, roomBeside(c.o, c.f.wall, openings, -1) - 1));
     const sb = Math.min(want, Math.max(0, roomBeside(c.o, c.f.wall, openings, 1) - 1));
     leaf(-W / 2 + 0.75 - sa, -W / 2 + 0.75 - sa + lw);
@@ -319,7 +336,7 @@ function pocket(c: C): void {
       splitJamb(W / 2 - 0.75, W / 2);
       rect(c, -W / 2, -h, -W / 2 + 0.75, h, { fill: FILL, stroke: S_THIN });
     }
-    const shift = Math.min((c.r.openPct / 100) * clear, Math.max(0, roomBeside(c.o, c.f.wall, openings, left ? -1 : 1) - 1));
+    const shift = Math.min((pct2d(c) / 100) * clear, Math.max(0, roomBeside(c.o, c.f.wall, openings, left ? -1 : 1) - 1));
     const x0 = left ? -W / 2 + 0.75 - 0.75 - shift : -W / 2 + 0.75 + shift;
     leaf(x0, x0 + lw);
   }
@@ -332,7 +349,7 @@ function bifold(c: C): void {
   const clear = W - 1.5;
   const n = c.r.bifoldPanels || 2;
   const pw = clear / n - 0.1;
-  const a = ((c.r.openAngle >= 10 ? Math.min(85, c.r.openAngle) : 30) * Math.PI) / 180;
+  const a = c.r.showOpen2d ? ((c.r.openAngle >= 10 ? Math.min(85, c.r.openAngle) : 30) * Math.PI) / 180 : 0;
   const sw = c.sw;
   const zt = sw * (c.h - 1.25);
   const fold = (x0: number, dir: 1 | -1): void => {
@@ -364,7 +381,7 @@ function barn(c: C): void {
   const W = c.W;
   const dw = W + 4;
   const dir = c.hingeLeft ? -1 : 1;
-  const shift = (c.r.openPct / 100) * dw * dir;
+  const shift = (pct2d(c) / 100) * dw * dir;
   const s = c.sw;
   const h = c.h;
   const y0 = s * (h + 2.1);
@@ -466,15 +483,16 @@ function windowPlan(c: C): void {
         const a = x0 + i * (cw + mull);
         rect(c, a, zc - 0.9, a + cw, zc + 0.9, { stroke: S_THIN });
         line(c, a + 1, zc, a + cw - 1, zc, S_GLASS);
-        if (fam !== 'casement' || (n === 3 && i === 1)) continue;
+        if (fam !== 'casement' || (n === 3 && i === 1) || !c.r.showOpen2d) continue;
         // Hinge marks: the sash swing on the exterior side.
         const hingeAtLeft = n === 1 ? c.hingeLeft : n === 2 ? i === 0 : i === 0;
         const hx = hingeAtLeft ? a : a + cw;
         const dir = hingeAtLeft ? 1 : -1;
         const hy = zu1;
         const L = cw;
-        c.d.line(c.Q(hx, hy), c.Q(hx, hy + L), S_HIDDEN);
-        arcBack(c, hx, hy, L, dir, 1, Math.PI / 2, S_HIDDEN);
+        const th = (Math.max(5, Math.min(90, c.r.openAngle)) * Math.PI) / 180;
+        c.d.line(c.Q(hx, hy), c.Q(hx + dir * L * Math.cos(th), hy + L * Math.sin(th)), S_HIDDEN);
+        arcBack(c, hx, hy, L, dir, 1, th, S_HIDDEN);
       }
       break;
     }
@@ -541,9 +559,8 @@ function niche(c: C): void {
 function cased(c: C): void {
   if (c.spec.family !== 'wrapped') jambs(c);
   casingTicks(c);
-  // Dashed head lines: the header/arch is above the cut plane.
-  line(c, -c.W / 2, -c.h, c.W / 2, -c.h, S_HIDDEN);
-  line(c, -c.W / 2, c.h, c.W / 2, c.h, S_HIDDEN);
+  // Dashed head lines: the wall above the doorway (Chief's Plan Display: Automatic shows them on doorways).
+  if (c.r.topEdge) topEdge(c);
 }
 
 function passThrough(c: C): void {

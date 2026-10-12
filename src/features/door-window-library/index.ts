@@ -36,6 +36,7 @@ import { autoLabel } from './props';
 import './tools';
 import './panel';
 import './defaults-ui';
+import { installSwingHandle } from './edit';
 
 export { sizeCode, windowLabel, archCurve, openingOutline } from './shapes';
 export { STYLE_SPECS } from './styles';
@@ -66,6 +67,7 @@ for (const m of FALLBACK_MATERIALS) registerMaterial(m);
 registerLayer({ id: 'door-labels', name: 'Doors, Labels', group: 'Annotation', order: 86 });
 registerLayer({ id: 'window-labels', name: 'Windows, Labels', group: 'Annotation', order: 87 });
 registerLayer({ id: 'niche-labels', name: 'Wall Niches, Labels', group: 'Annotation', order: 88 });
+registerLayer({ id: 'window-treatments', name: 'Windows, Curtains & Blinds', group: 'Architectural', order: 42, has3d: true });
 registerMaterial({ id: 'shutter-paint', name: 'Painted Shutter', category: 'Paint', color: '#2e3a34', roughness: 0.6 });
 registerMaterial({ id: 'fabric-curtain', name: 'Curtain Fabric', category: 'Fabric', color: '#e9e2d4', roughness: 0.95 });
 
@@ -219,6 +221,8 @@ registerFeature({
   init(app: App) {
     // Dynamic defaults follow the live plan.
     defaultsSource.get = () => app.store?.data?.settings?.openingDefaults;
+    // The hinged-door swing handle also sets the Swing Angle (after the core's handle provider).
+    installSwingHandle();
     // Replace the core styles and the core opening properties section (registered in init so they win).
     for (const spec of STYLE_SPECS) if (spec.core) registerOpeningStyle(toStyle(spec));
     registerProps({

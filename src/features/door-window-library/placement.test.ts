@@ -1,0 +1,264 @@
+// Chief Architect placement rules for the Build > Door / Window tools: each
+// tool places its own type from its defaults (never the last library style),
+// doors swing toward the clicked side, press-and-drag picks the hinge, a
+// library door fills a doorway; Door/Window Defaults (interior / exterior,
+// per type, dynamic options); the swing handle; labels and schedule callouts.
+
+import { describe, expect, it } from 'vitest';
+import type { App } from '../../core/app';
+import { DrawingBuilder } from '../../core/drawing';
+import { addWall, emptyPlan, migrate, PlanStore, type Opening, type PlanData } from '../../core/model';
+import { commands, drawers, tools, type ToolPointer } from '../../core/registry';
+import '../walls/index';
+import '../openings/index';
+import '../rooms/index';
+import './index';
+import { defaultsSource } from './defaults';
+import { editDefaults } from './props';
+import { resolve } from './resolve';
+import { scheduleMarks } from './schedules';
+import { windowLabel } from './shapes';
+import { swingDrag } from './edit';
+import { readableAngle } from './index';
+
+/** A closed 30' x 20' room: outside walls 6", a 4.5" partition at x = 180. */
+function roomPlan(): PlanData {
+  const d = emptyPlan();
+  const P = (x: number, y: number) => ({ x, y });
+  const pts = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
+  for (let i = 0; i < 4; i++) addWall(d, d.levels[0].id, pts[i], pts[(i + 1) % 4], 6, 108);
+  addWall(d, d.levels[0].id, P(180, 0), P(180, 240), 4.5, 108);
+  return d;
+}
+
+interface TestApp extends App {
+  toasts: string[];
+}
+
+function testApp(d = roomPlan()): TestApp {
+  const store = new PlanStore();
+  store.load(d);
+  const prefs = new Map<string, unknown>();
+  const app = {
+    store,
+    levelId: store.data.levels[0].id,
+    editor: { zoom: 1, selectDoubleClick() {}, requestDraw() {} },
+    prefs: { get: (k: string) => prefs.get(k), set: (k: string, v: unknown) => prefs.set(k, v) },
+    ui: { toast: (m: string) => app.toasts.push(m), refreshPanels() {} },
+    toasts: [] as string[],
+    selection: [] as { type: string; id: string }[],
+    select(s: { type: string; id: string } | null) {
+      app.selection = s ? [s] : [];
+    },
+    tool: 'select',
+    setTool(id: string) {
+      tools.get(app.tool)?.deactivate?.(app as unknown as App);
+      app.tool = id;
+      tools.get(id)?.activate?.(app as unknown as App);
+    },
+    runCommand(id: string) {
+      void commands.get(id)!.run(app as unknown as App);
+    },
+  };
+  defaultsSource.get = () => store.data.settings.openingDefaults;
+  return app as unknown as TestApp;
+}
+
+const ptr = (x: number, y: number): ToolPointer => ({ p: { x, y }, screen: { x: 0, y: 0 }, button: 0, shift: false, ctrl: false, alt: false, snap: () => ({ p: { x, y } }) as never });
+
+function click(app: App, x: number, y: number, drag?: { x: number; y: number }): void {
+  const t = tools.get(app.tool)!;
+  t.pointerMove?.(app, ptr(x, y));
+  t.pointerDown?.(app, ptr(x, y));
+  if (drag) t.pointerMove?.(app, ptr(drag.x, drag.y));
+  t.pointerUp?.(app, ptr(drag?.x ?? x, drag?.y ?? y));
+}
+
+const last = (app: App): Opening => app.store.data.openings[app.store.data.openings.length - 1];
+
+describe('Build tools place their own type', () => {
+  it('Hinged Door places a hinged door after a Fixed Door or a library slab door (no remembered style)', () => {
+    const app = testApp();
+    app.runCommand('dwl.place.door-fixed');
+    click(app, 60, 4);
+    expect(last(app).style).toBe('door-fixed');
+    app.setTool('door');
+    click(app, 184, 60);
+    expect(last(app).style).toBe('hinged');
+    app.runCommand('dwl.place.door-slab');
+    click(app, 184, 180);
+    expect(last(app).style).toBe('door-slab');
+    app.setTool('door');
+    click(app, 300, 236);
+    expect(last(app).style).not.toBe('door-slab');
+  });
+
+  it('Doorway, Bay Window and Window keep their own type after niches, box windows and library windows', () => {
+    const app = testApp();
+    app.runCommand('dwl.place.window-niche');
+    click(app, 270, 238);
+    app.setTool('opening');
+    click(app, 176, 180);
+    expect(last(app).style).toBe('cased-opening');
+    app.runCommand('dwl.place.window-box');
+    click(app, 300, 2);
+    app.setTool('bay-window');
+    click(app, 362, 120);
+    expect(last(app).style).toBe('window-bay');
+    app.runCommand('dwl.place.window-casement');
+    click(app, 90, 2);
+    app.setTool('window');
+    click(app, -2, 120);
+    expect(last(app).style).toBe('double-hung');
+  });
+
+  it('uses the Interior Door Defaults inside and the Exterior Door Defaults in an outside wall', () => {
+    const app = testApp();
+    app.setTool('door');
+    click(app, 184, 60);
+    expect([last(app).style, last(app).width, last(app).location]).toEqual(['hinged', 32, 'interior']);
+    click(app, 60, 4);
+    expect([last(app).style, last(app).width, last(app).location]).toEqual(['door-half-lite', 36, 'exterior']);
+    // Sliding Door: bypass doors inside, a glass patio door outside.
+    app.setTool('sliding-door');
+    click(app, 184, 160);
+    expect(last(app).style).toBe('door-bypass');
+    click(app, 250, 236);
+    expect(last(app).style).toBe('door-sliding-2');
+  });
+
+  it('places a type from its edited defaults (Build > Door > Pocket Door)', () => {
+    const app = testApp();
+    editDefaults(app, 'pocket', (x) => {
+      x.width = 30;
+      x.height = 84;
+    });
+    app.runCommand('dwl.place.door-pocket');
+    click(app, 184, 120);
+    expect([last(app).style, last(app).width, last(app).height]).toEqual(['door-pocket', 30, 84]);
+    expect(commands.get('dwl.place.door-pocket')!.checked!(app)).toBe(true);
+  });
+});
+
+describe('door swing and hinge', () => {
+  it('swings toward the side of the wall clicked nearest', () => {
+    const app = testApp();
+    app.setTool('door');
+    // Partition a (180, 0) -> b (180, 240): its left normal points to -x.
+    click(app, 184, 60);
+    expect(last(app).swingRight).toBe(true);
+    click(app, 176, 180);
+    expect(last(app).swingRight).toBeFalsy();
+  });
+
+  it('press and drag toward a jamb puts the hinges there', () => {
+    const app = testApp();
+    app.setTool('door');
+    click(app, 184, 100, { x: 184, y: 125 });
+    expect(last(app).hingeAtB).toBe(true);
+    click(app, 184, 200, { x: 184, y: 175 });
+    expect(last(app).hingeAtB).toBeFalsy();
+  });
+
+  it('a library door clicked on a doorway goes into it; a door tool click on a door selects it', () => {
+    const app = testApp();
+    app.setTool('opening');
+    click(app, 176, 180);
+    const doorway = last(app);
+    const n = app.store.data.openings.length;
+    app.runCommand('dwl.place.door-slab');
+    click(app, 181, 180);
+    expect(app.store.data.openings).toHaveLength(n);
+    const filled = app.store.opening(doorway.id)!;
+    expect([filled.kind, filled.style, filled.width, filled.offset]).toEqual(['door', 'door-slab', doorway.width, doorway.offset]);
+    app.setTool('door');
+    click(app, 181, 180);
+    expect(app.store.data.openings).toHaveLength(n);
+    expect(app.selection).toEqual([{ type: 'opening', id: doorway.id }]);
+  });
+
+  it('the swing handle sets hinge, swing side and angle, snapping closed and to 90°', () => {
+    const o = { offset: 100, width: 36 };
+    const a = { x: 0, y: 0 };
+    const u = { x: 1, y: 0 };
+    // Left normal of +x is -y on screen... perp(u) = (-u.y, u.x) = (0, 1).
+    const at90 = swingDrag(o, a, u, { x: 82.75, y: 34.5 }, false);
+    expect([at90.hingeAtB, at90.swingRight, at90.angle]).toEqual([false, false, 90]);
+    expect(swingDrag(o, a, u, { x: 117, y: 1 }, false).angle).toBe(0);
+    const right = swingDrag(o, a, u, { x: 117.25, y: -34 }, false);
+    expect([right.hingeAtB, right.swingRight, right.angle]).toEqual([true, true, 90]);
+    expect(swingDrag(o, a, u, { x: 82.75 + 24.4, y: 24.4 }, false).angle).toBe(45);
+  });
+});
+
+describe('dynamic defaults', () => {
+  it('options a door has not set follow its type defaults; its own values win', () => {
+    const app = testApp();
+    app.setTool('door');
+    click(app, 184, 60);
+    const id = last(app).id;
+    expect(resolve(app.store.opening(id)!).casing.style).toBe('colonial');
+    editDefaults(app, 'door-interior', (x) => {
+      x.casing = { style: 'craftsman', width: 4.5, interior: true, exterior: true };
+      x.showOpen3d = false;
+    });
+    const r = resolve(app.store.opening(id)!);
+    expect([r.casing.style, r.casing.width, r.showOpen3d]).toEqual(['craftsman', 4.5, false]);
+    app.store.commit((d) => (d.openings.find((o) => o.id === id)!.showOpen3d = true));
+    expect(resolve(app.store.opening(id)!).showOpen3d).toBe(true);
+    // Exterior doors follow their own defaults.
+    click(app, 60, 4);
+    expect(resolve(last(app)).casing.style).not.toBe('craftsman');
+  });
+
+  it('Door Panels overrides the 4-foot pair rule', () => {
+    const base = { id: 'x', wallId: 'w', kind: 'door' as const, offset: 0, height: 80, sill: 0 };
+    expect(resolve({ ...base, width: 36, doorPanels: 'double' }).pair).toBe(true);
+    expect(resolve({ ...base, width: 60, doorPanels: 'single' }).pair).toBe(false);
+  });
+
+  it('migrates old plans: pass-throughs become windows, the old door size seeds the hinged defaults', () => {
+    const d = roomPlan();
+    d.settings.door = { width: 30, height: 84 };
+    d.openings.push({ id: 'pt', wallId: d.walls[4].id, kind: 'opening', style: 'opening-pass-through', offset: 100, width: 48, height: 40, sill: 36 });
+    const m = migrate(JSON.parse(JSON.stringify(d)));
+    expect(m.openings.find((o) => o.id === 'pt')!.kind).toBe('window');
+    expect(m.settings.openingDefaults?.['door-interior']).toEqual({ width: 30, height: 84 });
+  });
+});
+
+describe('labels and schedule callouts', () => {
+  it('writes window labels with the type and keeps text readable from the bottom or right', () => {
+    expect(windowLabel(36, 48, 'double-hung', false)).toBe('3040 DH');
+    expect(windowLabel(36, 60, 'single-hung', false)).toBe('3050 SH');
+    expect(windowLabel(48, 40, 'pass-through', false)).toBe('4034 PT');
+    const deg = (a: number): number => Math.round((readableAngle(a) * 180) / Math.PI);
+    expect(deg(Math.PI / 2)).toBe(-90);
+    expect(deg(-Math.PI / 2)).toBe(-90);
+    expect(deg(Math.PI)).toBe(0);
+    expect(deg((3 * Math.PI) / 4)).toBe(-45);
+  });
+
+  it('numbers doors and windows (D1, W1) and draws the callouts on the label layers', () => {
+    const app = testApp();
+    app.setTool('door');
+    click(app, 184, 60);
+    click(app, 184, 180);
+    app.setTool('window');
+    click(app, 300, 4);
+    const marks = scheduleMarks(app);
+    const [d1, d2, w1] = app.store.data.openings.map((o) => marks.get(o.id));
+    expect([d1, d2, w1]).toEqual(['D1', 'D1', 'W1']);
+    const d = new DrawingBuilder('t');
+    drawers.get('door-window-labels')!.draw(app, d, app.store.data.levels[0], { ghost: false, print: false, zoom: 1 });
+    const texts = d.prims.filter((p) => p.k === 'text').map((p) => (p.k === 'text' ? `${p.layer}:${p.text}` : ''));
+    expect(texts).toContain('door-labels:D1');
+    expect(texts).toContain('window-labels:W1');
+    expect(texts).toContain('window-labels:3040 DH');
+    // Label Format "Use Label" turns the callouts off.
+    app.store.commit((x) => (x.settings.scheduleLabels = { door: { format: 'label' }, window: { format: 'label' } }));
+    const d2b = new DrawingBuilder('t');
+    drawers.get('door-window-labels')!.draw(app, d2b, app.store.data.levels[0], { ghost: false, print: false, zoom: 1 });
+    expect(d2b.prims.some((p) => p.k === 'text' && /^[DW]\d+$/.test(p.text))).toBe(false);
+  });
+});

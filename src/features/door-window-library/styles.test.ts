@@ -108,6 +108,32 @@ describe('every style', () => {
     ['arched + lites', { arch: { type: 'elliptical', rise: 10 }, lites: 'colonial' }],
     ['craftsman casing, swing right, hinge at b', { casing: { style: 'craftsman', width: 3.5, interior: true, exterior: true, extStyle: 'brickmould', extWidth: 2 }, swingRight: true, hingeAtB: true, lites: 'diamond' }],
     ['gothic, prairie, opened', { arch: { type: 'gothic', rise: 14 }, lites: 'prairie', openAngle: 120, openPct: 60, reverseSides: true, sillTrim: 'both' }],
+    [
+      'Chief options: open in 3D, closed in 2D, shutters, curtains, lintel, lite grid',
+      {
+        showOpen3d: true,
+        showOpen2d: false,
+        openAngle: 40,
+        openPct: 40,
+        shutters: { style: 'louvered', width: 0 },
+        treatment: { kind: 'curtains-valance', color: '#aabbcc' },
+        lintel: { interior: true, exterior: true, width: 5, extend: 1 },
+        lites: 'colonial',
+        liteCols: 3,
+        liteRows: 2,
+        topSashOnly: true,
+        thickness: 1.375,
+        undercut: 1,
+        swingBoth: true,
+        topEdge: 'show',
+        doorPanels: 'double',
+        frameWidth: 2.5,
+        sashWidth: 2.5,
+        bottomSash: 40,
+      },
+    ],
+    ['blinds, panel shutters, single panel', { treatment: { kind: 'blinds', color: '#ffffff' }, shutters: { style: 'panel', width: 14 }, doorPanels: 'single', showOpen3d: true, openPct: 100 }],
+    ['shade, board shutters, valance', { treatment: { kind: 'shade', color: '#ffffff' }, shutters: { style: 'board', width: 0 }, swingBoth: true }],
   ];
   for (const spec of STYLE_SPECS) {
     for (const [name, extra] of variants) {

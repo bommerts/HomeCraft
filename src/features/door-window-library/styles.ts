@@ -39,7 +39,7 @@ export type Family =
 
 export type LeafDesign = 'slab' | 'six-panel' | 'shaker' | 'full-lite' | 'half-lite' | 'louvered' | 'glass-slab' | 'craftsman' | 'barn' | 'flush-glass';
 
-export type Slot = 'frame' | 'leaf' | 'casing' | 'glass' | 'hardware' | 'roof' | 'skirt';
+export type Slot = 'frame' | 'leaf' | 'casing' | 'glass' | 'hardware' | 'roof' | 'skirt' | 'shutter' | 'treatment';
 
 export interface StyleSpec {
   id: string;

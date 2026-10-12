@@ -135,7 +135,7 @@ export function resolve(o: Opening, spec: StyleSpec = specFor(o)): Resolved {
     extWidth: cs.extWidth ?? (extStyle === 'brickmould' ? 2 : 3.5),
   };
   const fam = spec.family;
-  const swingDefault = spec.openAngle ?? (fam === 'hinged' || fam === 'double' || fam === 'entry' ? 90 : fam === 'casement' ? 45 : fam === 'awning' || fam === 'hopper' ? 30 : 0);
+  const swingDefault = spec.openAngle ?? (fam === 'hinged' || fam === 'double' || fam === 'entry' ? 90 : fam === 'casement' ? 90 : fam === 'awning' || fam === 'hopper' ? 30 : 0);
   const panels = dyn('doorPanels') ?? 'auto';
   const pair = isPair(spec, W, panels);
   const bifoldPanels = fam === 'bifold' ? (panels === 'single' ? 2 : panels === 'double' || spec.panels === 4 || W > 36 ? 4 : 2) : 0;
@@ -209,6 +209,10 @@ export function slotDefault(spec: StyleSpec, r: Resolved, slot: Slot): string {
       return 'roof-shingle-charcoal';
     case 'skirt':
       return 'trim-white';
+    case 'shutter':
+      return 'shutter-paint';
+    case 'treatment':
+      return 'fabric-curtain';
   }
 }
 
