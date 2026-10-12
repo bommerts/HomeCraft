@@ -14,7 +14,7 @@ vi.mock('../../core/ui/spec-dialog', async (importOriginal) => ({
 import type { App } from '../../core/app';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { closestOnSegment, lerp, type Vec2 } from '../../core/geometry';
-import type { Wall } from '../../core/model';
+import { addWallPieces, emptyPlan, type Wall } from '../../core/model';
 import { tools, type EntityRef, type SnapOptions, type Tool, type ToolPointer } from '../../core/registry';
 import { openSpecDialog } from '../../core/ui/spec-dialog';
 import { formatLength } from '../../core/units';
@@ -453,6 +453,32 @@ describe('the Wall Type of the Exterior and Interior Wall tools (Chief: Exterior
 });
 
 describe('drawing along a wall that is already there', () => {
+  it('a wall drawn over a Room Divider replaces the divider there', () => {
+    const d = emptyPlan();
+    const L = d.levels[0].id;
+    addWallPieces(d, L, P(-120, 0), P(360, 0), 2, 96, { kind: 'divider' });
+    const added = addWallPieces(d, L, P(0, 0), P(240, 0), 6, 96);
+    expect(added).toHaveLength(1);
+    const lines = d.walls.map((w) => `${w.kind ?? 'wall'} (${w.a.x},${w.a.y})-(${w.b.x},${w.b.y})`).sort();
+    expect(lines).toEqual(['divider (-120,0)-(0,0)', 'divider (240,0)-(360,0)', 'wall (0,0)-(240,0)']);
+  });
+
+  it('a divider drawn over a wall adds nothing (the wall already divides the rooms)', () => {
+    const d = emptyPlan();
+    const L = d.levels[0].id;
+    addWallPieces(d, L, P(0, 0), P(240, 0), 6, 96);
+    expect(addWallPieces(d, L, P(0, 0), P(240, 0), 2, 96, { kind: 'divider' })).toEqual([]);
+  });
+
+  it('draws an Exterior Wall over a Room Divider with the tool', async () => {
+    const t = await wallEditor();
+    t.setTool('divider');
+    t.drag(P(0, 0), P(240, 0));
+    t.setTool('wall');
+    t.drag(P(0, 0), P(240, 0));
+    expect(t.app.store.wallsOn(t.app.levelId).map((w) => w.kind ?? 'wall')).toEqual(['wall']);
+  });
+
   it('says so when nothing was drawn because a wall already runs there', async () => {
     const t = await wallEditor();
     const toast = vi.fn();
