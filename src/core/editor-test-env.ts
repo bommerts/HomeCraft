@@ -121,7 +121,7 @@ export async function createTestEditor(opts: { width?: number; height?: number; 
   const { PlanStore, emptyPlan } = await import('./model');
   const { LocalPrefs } = await import('./prefs');
   const { PlanEditor } = await import('./editor2d');
-  const { refKey, entityTypes } = await import('./registry');
+  const { entityTypes } = await import('./registry');
 
   const width = opts.width ?? 1000;
   const height = opts.height ?? 800;
@@ -276,6 +276,5 @@ export async function createTestEditor(opts: { width?: number; height?: number; 
         .wallsOn(levelId)
         .map((w) => `(${Math.round(w.a.x)},${Math.round(w.a.y)})-(${Math.round(w.b.x)},${Math.round(w.b.y)})`),
   };
-  void refKey;
   return te;
 }
