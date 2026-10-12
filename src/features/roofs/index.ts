@@ -13,7 +13,7 @@
 //   planes.ts     roof and ceiling plane entities, Roof Plane and Ceiling Plane tools
 //   planespec.ts  Roof Plane Specification panels (planeedit.ts: interlocked heights)
 //   ceilingplanes.ts  Ceiling Planes in plan, 3D and their specification
-//   gablelines.ts Gable/Roof Lines and Gable Over Door/Window
+//   gablelines.ts Gable/Roof Lines and Gable Over Door/Window; join.ts Join Roof Planes
 //   buildroof.ts  the Build Roof dialog; styles.ts its roof style presets
 //   dialog.ts     Build > Roof commands, Wall Specification > Roof panel, defaults
 //   skylights.ts, dormers.ts, estimate.ts
@@ -24,6 +24,7 @@ import './planes';
 import './planespec';
 import './ceilingplanes';
 import './gablelines';
+import './join';
 import './skylights';
 import './dormers';
 import './dialog';

@@ -8,6 +8,7 @@ import { addLevel, addWall, emptyPlan, PlanStore, type PlanData, type Wall } fro
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { buildRoofPanels, storeRoofSettings, type BuildRoofForm } from './buildroof';
 import { generateRoofPlanes, rebuildAutoRoof } from './generate';
+import { joinOutline } from './join';
 import { planeHeights, setPlaneHeight, setPlaneOverhang, setPlanePitch } from './planeedit';
 import { degreesToPitch, pitchText, pitchToDegrees, roofSettings, verticalThickness, type WallRoofDirectives } from './types';
 import './normalize';
@@ -230,5 +231,40 @@ describe('Roof Plane Specification heights', () => {
     const p = sample();
     setPlaneOverhang(p, 24);
     expect(-planeHeights(p).runFascia).toBeCloseTo(24, 3);
+  });
+});
+
+describe('Join Roof Planes', () => {
+  it('extends a porch plane up to the main roof', () => {
+    const s = new PlanStore();
+    s.load(plan(RECT));
+    const main = s.data.roofPlanes!.find((p) => p.up.y < -0.99)!;
+    // A 3/12 porch roof in front of the south wall whose top edge stops short of the main roof.
+    const porch: RoofPlane = {
+      id: 'porch',
+      levelId: 'L1',
+      outline: [
+        { x: 120, y: 500 },
+        { x: 360, y: 500 },
+        { x: 360, y: 400 },
+        { x: 120, y: 400 },
+      ],
+      baseA: { x: 120, y: 500 },
+      baseB: { x: 360, y: 500 },
+      up: { x: 0, y: -1 },
+      baseHeight: 80,
+      pitch: 3,
+      thickness: 9,
+    };
+    const out = joinOutline(porch, main, { x: 240, y: 402 })!;
+    expect(out).not.toBeNull();
+    const ys = out.map((q) => q.y);
+    const top = Math.min(...ys);
+    // Where the planes meet, they are at the same height.
+    const meet = { x: 240, y: top };
+    expect(roofHeightAt({ ...porch, outline: out }, meet)).toBeCloseTo(roofHeightAt(main, meet), 3);
+    expect(top).toBeLessThan(400);
+    // The eave edge stays put.
+    expect(Math.max(...ys)).toBe(500);
   });
 });

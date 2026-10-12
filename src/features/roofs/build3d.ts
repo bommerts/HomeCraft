@@ -79,6 +79,11 @@ export interface Slab {
   under: (p: Vec2, flat?: boolean) => number;
   dOf: (p: Vec2) => number;
   cut: Cut | null;
+  /**
+   * Where the underside lies under a point of the top (Square Cut: the eave
+   * ends are cut square to the slope, so the underside starts further up).
+   */
+  foot: (p: Vec2) => Vec2;
 }
 
 const EXTERIOR: LineKind[] = ['eave', 'rake', 'top'];
@@ -90,6 +95,7 @@ export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): 
   const h = (p: Vec2): number => roofHeightAt(plane, p);
   const dOf = (p: Vec2): number => dot(sub(p, plane.baseA), plane.up);
   let cut: Cut | null = null;
+  let foot = (p: Vec2): Vec2 => p;
   if (plane.pitch >= 0.5 && !plane.dormerId) {
     let dEave = Infinity;
     let dHigh = -Infinity;
@@ -105,7 +111,15 @@ export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): 
       // A level box needs one eave height: a plane stepped down over a bump-out gets sloped soffits.
       const boxed = rs.soffit === 'boxed' && dEave < -2 && dHigh - dEave < 1;
       if (boxed) cut = { d: 0, y: eaveTop - Math.max(F, 1), boxed: true };
-      else if (T > F + 0.01) cut = { d: dEave + (T - F) / k, y: eaveTop - F, boxed: false };
+      else if (rs.cut === 'square') {
+        // Rafter tails cut square to the slope: the end face leans back by k*T/(1+k^2).
+        const shift = (k * T) / (1 + k * k);
+        const line = dEave + shift;
+        foot = (p: Vec2): Vec2 => {
+          const d = dOf(p);
+          return d < line - 1e-6 ? add(p, scale(plane.up, line - d)) : p;
+        };
+      } else if (T > F + 0.01) cut = { d: dEave + (T - F) / k, y: eaveTop - F, boxed: false };
     }
   }
   const under = (p: Vec2, flat?: boolean): number => {
@@ -113,7 +127,7 @@ export function slabFor(plane: RoofPlane, kinds: LineKind[], rs: RoofSettings): 
     if (cut && inFlat) return cut.boxed ? cut.y : Math.max(h(p) - T, cut.y);
     return h(p) - T;
   };
-  return { plane, outline, kinds, h, under, dOf, cut };
+  return { plane, outline, kinds, h, under, dOf, cut, foot };
 }
 
 /** Pieces of edge p-q split where it crosses the soffit cut, with the side each piece is on. */
@@ -172,7 +186,10 @@ export function buildSlab(gb: GeoBuilder, s: Slab, mats: SlabMats, holes: Vec2[]
       }
     }
   } else {
-    gb.polygon(mats.soffit, mats.soffitKey, outline, holesCcw, (p) => at(p, s.under(p)), v3(0, -1, 0), uvTop);
+    gb.polygon(mats.soffit, mats.soffitKey, outline, holesCcw, (p) => {
+      const f = s.foot(p);
+      return at(f, s.under(f));
+    }, v3(0, -1, 0), uvTop);
   }
   // Edge faces: a thin band of roofing on top (the shingle edge), fascia below on outside edges.
   const n = outline.length;
@@ -189,8 +206,10 @@ export function buildSlab(gb: GeoBuilder, s: Slab, mats: SlabMats, holes: Vec2[]
       const ub = dot(sub(piece.b, p), d);
       const ta = h(piece.a);
       const tb = h(piece.b);
-      const ba = s.under(piece.a, piece.flat);
-      const bb = s.under(piece.b, piece.flat);
+      const fa = s.foot(piece.a);
+      const fb = s.foot(piece.b);
+      const ba = s.under(fa, piece.flat);
+      const bb = s.under(fb, piece.flat);
       if (exterior) {
         const band = 0.75;
         gb.quad(mats.top, mats.topKey, at(piece.a, ta), at(piece.b, tb), at(piece.b, tb - band), at(piece.a, ta - band), out, [
@@ -199,14 +218,14 @@ export function buildSlab(gb: GeoBuilder, s: Slab, mats: SlabMats, holes: Vec2[]
           [ub, tb - band],
           [ua, ta - band],
         ]);
-        gb.quad(mats.fascia, mats.fasciaKey, at(piece.a, ta - band), at(piece.b, tb - band), at(piece.b, bb), at(piece.a, ba), out, [
+        gb.quad(mats.fascia, mats.fasciaKey, at(piece.a, ta - band), at(piece.b, tb - band), at(fb, bb), at(fa, ba), out, [
           [ua, ta - band],
           [ub, tb - band],
           [ub, bb],
           [ua, ba],
         ]);
       } else {
-        gb.quad(mats.soffit, mats.soffitKey, at(piece.a, ta), at(piece.b, tb), at(piece.b, bb), at(piece.a, ba), out, [
+        gb.quad(mats.soffit, mats.soffitKey, at(piece.a, ta), at(piece.b, tb), at(fb, bb), at(fa, ba), out, [
           [ua, ta],
           [ub, tb],
           [ub, bb],
@@ -266,15 +285,22 @@ export function buildFascia(gb: GeoBuilder, s: Slab, mat: THREE.Material, key: s
       const b = piece.end ? add(piece.b, d) : piece.b;
       const ta = h(piece.a) - 0.75;
       const tb = h(piece.b) - 0.75;
-      const ba = Math.min(s.under(piece.a, piece.flat), h(piece.a) - fasciaHeight);
-      const bb = Math.min(s.under(piece.b, piece.flat), h(piece.b) - fasciaHeight);
+      // Square Cut: the board leans back with the rafter ends.
+      const sa = sub(s.foot(piece.a), piece.a);
+      const sb = sub(s.foot(piece.b), piece.b);
+      const ba = Math.min(s.under(s.foot(piece.a), piece.flat), h(piece.a) - fasciaHeight);
+      const bb = Math.min(s.under(s.foot(piece.b), piece.flat), h(piece.b) - fasciaHeight);
       const ao = add(a, o);
       const bo = add(b, o);
-      gb.quad(mat, key, at(ao, ta), at(bo, tb), at(bo, bb), at(ao, ba), out3);
+      const a1 = add(a, sa);
+      const b1 = add(b, sb);
+      const ao1 = add(ao, sa);
+      const bo1 = add(bo, sb);
+      gb.quad(mat, key, at(ao, ta), at(bo, tb), at(bo1, bb), at(ao1, ba), out3);
       gb.quad(mat, key, at(a, ta), at(b, tb), at(bo, tb), at(ao, ta), v3(0, 1, 0));
-      gb.quad(mat, key, at(a, ba), at(b, bb), at(bo, bb), at(ao, ba), v3(0, -1, 0));
-      if (piece.start) gb.quad(mat, key, at(a, ta), at(ao, ta), at(ao, ba), at(a, ba), v3(-d.x, 0, -d.y));
-      if (piece.end) gb.quad(mat, key, at(b, tb), at(bo, tb), at(bo, bb), at(b, bb), v3(d.x, 0, d.y));
+      gb.quad(mat, key, at(a1, ba), at(b1, bb), at(bo1, bb), at(ao1, ba), v3(0, -1, 0));
+      if (piece.start) gb.quad(mat, key, at(a, ta), at(ao, ta), at(ao1, ba), at(a1, ba), v3(-d.x, 0, -d.y));
+      if (piece.end) gb.quad(mat, key, at(b, tb), at(bo, tb), at(bo1, bb), at(b1, bb), v3(d.x, 0, d.y));
       if (opts.shadow && s.kinds[i] !== 'top') {
         // A shadow board: a narrower board proud of the fascia, at its bottom.
         const sh = opts.shadow;
