@@ -26,7 +26,8 @@ import { framingSettings, platformSettings } from './settings';
 import { floorJoistSize } from './floors';
 import { isFramedWall } from './walls';
 
-const WALL_BG = '#f3ece0';
+// A near-grey "paper" so a dark plan background (planInk) turns it dark and the studs still read.
+const WALL_BG = '#f4f2f0';
 
 export const FRAMING_COLOR = '#9a6534';
 export const FRAMING_DARK = '#6e4320';
@@ -144,13 +145,17 @@ function noteBoxes(n: DirectionNote, at: Vec2, zoom: number): Vec2[][] {
   ];
 }
 
-/** Place a note where it overlaps nothing already placed, staying inside its region when it has one. */
-export function placeNote(n: DirectionNote & { region?: Vec2[] }, obstacles: Vec2[][], zoom: number): NoteLayout {
+/**
+ * Place a note where it overlaps nothing already placed, staying inside its region when it has one.
+ * `labelObstacles` (walls) only keep the label off them: the arrow may cross a wall.
+ */
+export function placeNote(n: DirectionNote & { region?: Vec2[] }, obstacles: Vec2[][], zoom: number, labelObstacles: Vec2[][] = []): NoteLayout {
   const dir = norm(n.dir);
   const side = perp(dir);
   const steps = [0, 1, -1, 2, -2, 3, -3, 4, -4];
   const along = [0, 0.3, -0.3, 0.6, -0.6];
-  const free = (boxes: Vec2[][]): boolean => boxes.every((b) => obstacles.every((o) => !boxesOverlap(b, o)));
+  const free = (boxes: Vec2[][]): boolean =>
+    boxes.every((b) => obstacles.every((o) => !boxesOverlap(b, o))) && labelObstacles.every((o) => !boxesOverlap(boxes[1], o));
   const inside = (boxes: Vec2[][]): boolean => !n.region || boxes.every((b) => b.every((p) => pointInPolygon(p, n.region!)));
   let fallback: NoteLayout | null = null;
   for (const a of along) {
@@ -358,10 +363,13 @@ export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts:
       placed.push(box(at, baseline));
     }
     // Direction notes: rafters first (their planes are crowded with pitch labels), then joists.
+    // Their labels also keep off the walls (the arrows may cross them).
     const obstacles = [...texts, ...swings, ...placed];
+    const wallBoxes: Vec2[][] = [];
+    for (const o of app.store.outlines(level.id).values()) wallBoxes.push(convexHull([o.aLeft, o.aRight, o.bRight, o.bLeft]));
     const notes = model.notes.filter((n) => n.planLevelId === level.id).sort((a, b) => (a.kind === 'roof' ? 0 : 1) - (b.kind === 'roof' ? 0 : 1));
     for (const n of notes) {
-      const lay = placeNote(n, obstacles, opts.zoom);
+      const lay = placeNote(n, obstacles, opts.zoom, wallBoxes);
       drawNote(d, n, lay.at, opts.zoom);
       obstacles.push(...lay.boxes);
     }

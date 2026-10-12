@@ -302,4 +302,31 @@ describe('framing plan labels', () => {
     // With nothing in the way it stays put.
     expect(placeNote(note, [], 1).at).toEqual({ x: 0, y: 0 });
   });
+
+  it('keeps a direction label off a wall but lets the arrow cross it', () => {
+    const note: DirectionNote = { planLevelId: 'L1', at: { x: 0, y: 0 }, dir: { x: 0, y: -1 }, length: 60, label: '2x8 rafters @ 24" O.C.', kind: 'roof' };
+    // A 4 1/2" wall running along the arrow, right where the label would sit.
+    const at0 = placeNote(note, [], 1);
+    const label = at0.boxes[1];
+    const cx = label.reduce((s, p) => s + p.x, 0) / label.length;
+    const wall = [
+      { x: cx - 2.25, y: -200 },
+      { x: cx + 2.25, y: -200 },
+      { x: cx + 2.25, y: 200 },
+      { x: cx - 2.25, y: 200 },
+    ];
+    const lay = placeNote(note, [], 1, [wall]);
+    expect(boxesOverlap(lay.boxes[1], wall)).toBe(false);
+    // A wall that meets the arrow on the side away from the label is no reason to move.
+    const away = cx < 0 ? 1 : -1;
+    const stub = [
+      { x: away * 2, y: 20 },
+      { x: away * 40, y: 20 },
+      { x: away * 40, y: 24 },
+      { x: away * 2, y: 24 },
+    ];
+    expect(boxesOverlap(at0.boxes[0], stub)).toBe(true);
+    expect(boxesOverlap(label, stub)).toBe(false);
+    expect(placeNote(note, [], 1, [stub]).at).toEqual({ x: 0, y: 0 });
+  });
 });
