@@ -84,7 +84,8 @@ function centroid(poly: Vec2[]): Vec2 {
 /**
  * Mesh the region inside `outer` and outside every hole over grid `spec`.
  * `height(x, y)` gives each vertex height; `nodeHeight(i, j)` (optional)
- * gives exact grid-node heights.
+ * gives exact grid-node heights. With `clip`, only the part inside that
+ * polygon is kept (paving cut at the terrain perimeter).
  */
 export function meshRegion(
   outer: Vec2[],
@@ -92,12 +93,13 @@ export function meshRegion(
   spec: GridSpec,
   height: (x: number, y: number) => number,
   nodeHeight?: (i: number, j: number) => number,
+  clip?: Vec2[],
 ): RegionMesh {
   const positions: number[] = [];
   const indices: number[] = [];
   const W = spec.nx + 1;
-  const inside = (p: Vec2): boolean => pointInPolygon(p, outer) && !holes.some((h) => pointInPolygon(p, h));
-  const rings = [outer, ...holes].filter((r) => r.length >= 3);
+  const inside = (p: Vec2): boolean => pointInPolygon(p, outer) && !holes.some((h) => pointInPolygon(p, h)) && (!clip || pointInPolygon(p, clip));
+  const rings = [outer, ...holes, ...(clip ? [clip] : [])].filter((r) => r.length >= 3);
 
   // Boundary edges per cell.
   const cellEdges = new Map<number, [Vec2, Vec2][]>();

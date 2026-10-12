@@ -9,8 +9,14 @@
 //                lines and contour labels show, e.g. 100'-0").
 //   height     — absolute 3D height (Floor 1 = 0). The building pad sits at
 //                finished grade: height = grade + (elevation - datum).
+//
+// Also: Chief's surface smoothing (spline, TIN or a blend), terrain breaks
+// (regions interpolated separately), elevation regions (flat inside),
+// terrain holes, the Absolute Elevation anchor (reference point / contour
+// 0) and grade bands that keep straight driveways level across their width.
 
 import { closestOnSegment, labelPoint, pointInPolygon, type Vec2 } from '../../core/geometry';
+import { makeTinInterpolator } from './tin';
 
 export interface Sample {
   x: number;
@@ -18,7 +24,8 @@ export interface Sample {
   z: number;
 }
 
-export type ModifierKind = 'hill' | 'valley' | 'flat' | 'raised' | 'lowered';
+/** Terrain modifiers; a 'hole' is a Terrain Hole (cuts the surface, no height change). */
+export type ModifierKind = 'hill' | 'valley' | 'flat' | 'raised' | 'lowered' | 'hole';
 
 export interface ModifierShape {
   kind: ModifierKind;
@@ -342,6 +349,32 @@ export function distToBoundary(p: Vec2, poly: Vec2[]): number {
 // ---------------------------------------------------------------------------
 // Field
 
+let rawCache: { key: string; raw: Float64Array } | null = null;
+
+/** Where the terrain is anchored in height (Chief: Absolute Elevation). */
+export type FieldAnchor =
+  /** Automatic: the average elevation along the buildings' footprints sits at grade. */
+  | { kind: 'auto' }
+  /** The terrain surface at plan point p sits at grade (Retain Surface Elevation At: Reference Point). */
+  | { kind: 'point'; p: Vec2 }
+  /** Elevation z sits at grade (Contour 0 → z = 0; an explicit pad elevation). */
+  | { kind: 'elevation'; z: number };
+
+/** A centreline whose cross-sections are held level (straight driveways, sidewalks): the terrain is graded to it. */
+export interface GradeBand {
+  id: string;
+  line: Vec2[];
+  width: number;
+  /** Blend distance beyond the edges. */
+  margin: number;
+}
+
+/** Elevation along a band's centreline (s = arc length). */
+export interface BandProfile {
+  s: Float64Array;
+  z: Float64Array;
+}
+
 export interface FieldInput {
   perimeter: Vec2[];
   points: { p: Vec2; z: number }[];
@@ -349,16 +382,25 @@ export interface FieldInput {
   modifiers: ModifierShape[];
   /** Building footprints (outer wall faces) on the site level. */
   footprints: Vec2[][];
-  /** Absolute height of finished grade (the building pad). */
+  /** Absolute height at which the anchor sits (finished grade or Chief's Surface At). */
   grade: number;
   /** Flatten the pad around the buildings. */
   pad: boolean;
   /** Flat margin around the footprints, and the blend width beyond it. */
   padMargin: number;
   padBlend: number;
-  /** Elevation (datum) that sits at grade; null = automatic (average along the footprints). */
+  /** Legacy: elevation (datum) that sits at grade; null = automatic. Ignored when `anchor` is given. */
   datum: number | null;
+  anchor?: FieldAnchor;
   targetCells: number;
+  /** Chief's Terrain Surface Smoothing (default 'high': a thin-plate spline). */
+  smoothing?: 'low' | 'medium' | 'high' | 'linear';
+  /** Cut the terrain where the buildings stand (default true). */
+  clipBuilding?: boolean;
+  /** Terrain breaks: data on one side doesn't shape the other side. */
+  breaks?: Vec2[][];
+  /** Level cross-sections for line paving. */
+  bands?: GradeBand[];
 }
 
 export interface TerrainField {
@@ -370,6 +412,8 @@ export interface TerrainField {
   /** Elevation that sits at grade (the building pad). */
   datum: number;
   grade: number;
+  /** The Terrain Elevation Reference Point used (automatic: the footprint corner nearest the average). */
+  refPoint: Vec2 | null;
   perimeter: Vec2[];
   holes: Vec2[][];
   /** Ranges over nodes inside the perimeter. */
@@ -377,13 +421,93 @@ export interface TerrainField {
   maxElev: number;
   minH: number;
   maxH: number;
+  /** Level-section profiles of the grade bands by id. */
+  bands: Map<string, BandProfile>;
   heightAt(x: number, y: number): number;
   elevAt(x: number, y: number): number;
   /** Inside the perimeter and outside the building holes. */
   inside(x: number, y: number): boolean;
 }
 
-let rawCache: { key: string; raw: Float64Array; interp: (x: number, y: number) => number } | null = null;
+/** Elevation of a band profile at arc length s. */
+export function profileAt(p: BandProfile, s: number): number {
+  const n = p.s.length;
+  if (!n) return 0;
+  if (s <= p.s[0]) return p.z[0];
+  if (s >= p.s[n - 1]) return p.z[n - 1];
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (p.s[mid] <= s) lo = mid;
+    else hi = mid;
+  }
+  const t = (s - p.s[lo]) / Math.max(1e-9, p.s[hi] - p.s[lo]);
+  return p.z[lo] + (p.z[hi] - p.z[lo]) * t;
+}
+
+/** Closest point of a polyline: arc length s and distance d. */
+export function nearestOnLine(line: Vec2[], p: Vec2): { s: number; d: number } {
+  let acc = 0;
+  let best = { s: 0, d: Infinity };
+  for (let i = 0; i + 1 < line.length; i++) {
+    const a = line[i];
+    const b = line[i + 1];
+    const L = Math.hypot(b.x - a.x, b.y - a.y);
+    const c = closestOnSegment(p, a, b);
+    if (c.d < best.d) best = { s: acc + c.t * L, d: c.d };
+    acc += L;
+  }
+  return best;
+}
+
+function polylineLen(line: Vec2[]): number {
+  let L = 0;
+  for (let i = 0; i + 1 < line.length; i++) L += Math.hypot(line[i + 1].x - line[i].x, line[i + 1].y - line[i].y);
+  return L;
+}
+
+/** Point at arc length s of a polyline, with the unit normal (left of the direction of travel). */
+function arcPoint(line: Vec2[], s: number): { p: Vec2; n: Vec2 } {
+  let acc = 0;
+  for (let i = 0; i + 1 < line.length; i++) {
+    const a = line[i];
+    const b = line[i + 1];
+    const L = Math.hypot(b.x - a.x, b.y - a.y);
+    if (acc + L >= s || i + 2 === line.length) {
+      const t = L > 0 ? Math.max(0, Math.min(1, (s - acc) / L)) : 0;
+      const ux = L > 0 ? (b.x - a.x) / L : 1;
+      const uy = L > 0 ? (b.y - a.y) / L : 0;
+      return { p: { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }, n: { x: -uy, y: ux } };
+    }
+    acc += L;
+  }
+  return { p: { ...line[0] }, n: { x: 0, y: 1 } };
+}
+
+/**
+ * Closest point of a polyline to p: arc length s, distance d, the side
+ * (+1 left of the direction of travel, -1 right, 0 on it) and whether p
+ * lies beyond one of its ends.
+ */
+export function projectSigned(line: Vec2[], p: Vec2): { s: number; d: number; sign: number; beyond: boolean } {
+  let acc = 0;
+  let best = { s: 0, d: Infinity, sign: 0, beyond: false };
+  const last = line.length - 2;
+  for (let i = 0; i + 1 < line.length; i++) {
+    const a = line[i];
+    const b = line[i + 1];
+    const L = Math.hypot(b.x - a.x, b.y - a.y);
+    const c = closestOnSegment(p, a, b);
+    if (c.d < best.d) {
+      const cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+      const raw = L > 0 ? ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / (L * L) : 0;
+      best = { s: acc + c.t * L, d: c.d, sign: Math.abs(cross) < 1e-9 ? 0 : cross > 0 ? 1 : -1, beyond: (i === 0 && raw < 0) || (i === last && raw > 1) };
+    }
+    acc += L;
+  }
+  return best;
+}
 
 /** Inner distance (to the boundary, positive inside) and its maximum, for a modifier. */
 function modifierFrame(m: ModifierShape): { inner: (p: Vec2) => number; max: number; box: BBox } | null {
@@ -413,6 +537,19 @@ function modifierFrame(m: ModifierShape): { inner: (p: Vec2) => number; max: num
   return { inner, max, box };
 }
 
+/** The outline of a modifier (a circle as a polygon). */
+export function modifierPolygon(m: ModifierShape, segments = 48): Vec2[] {
+  if (m.c && m.r) {
+    const out: Vec2[] = [];
+    for (let i = 0; i < segments; i++) {
+      const a = (i / segments) * Math.PI * 2;
+      out.push({ x: m.c.x + Math.cos(a) * m.r, y: m.c.y + Math.sin(a) * m.r });
+    }
+    return out;
+  }
+  return m.pts ?? [];
+}
+
 /** Weight of a modifier at inner distance d (0 outside). */
 function modifierWeight(kind: ModifierKind, d: number, max: number): number {
   if (d <= 0) return 0;
@@ -425,6 +562,83 @@ function modifierWeight(kind: ModifierKind, d: number, max: number): number {
   return smoothstep(0, band, d);
 }
 
+/**
+ * An interpolator for the chosen smoothing: the spline (high), a TIN
+ * (linear), or a blend of both (low leans to the TIN, medium half and half).
+ * The spline uses a thinned sample set; the TIN can take every sample.
+ */
+export function makeSurface(samples: Sample[], smoothing: FieldInput['smoothing'] = 'high', dense: Sample[] = samples): (x: number, y: number) => number {
+  if (smoothing === 'linear' && dense.length >= 3) {
+    const tin = makeTinInterpolator(mergeClose(dense, 1));
+    if (tin) return tin;
+  }
+  const tps = makeInterpolator(samples);
+  if (smoothing === 'high' || smoothing === 'linear' || dense.length < 3) return tps;
+  const tin = makeTinInterpolator(mergeClose(dense, 1));
+  if (!tin) return tps;
+  const k = smoothing === 'low' ? 0.8 : 0.5;
+  return (x, y) => tin(x, y) * k + tps(x, y) * (1 - k);
+}
+
+/**
+ * Does segment a-b cross segment c-d? Points exactly on a line count as
+ * being on its negative side, so a grid node lying on a break still has
+ * its links on one side cut.
+ */
+function segmentsCross(a: Vec2, b: Vec2, c: Vec2, d: Vec2): boolean {
+  const o = (p: Vec2, q: Vec2, r: Vec2): number => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  return o(c, d, a) > 0 !== o(c, d, b) > 0 && o(a, b, c) > 0 !== o(a, b, d) > 0;
+}
+
+/**
+ * Label grid nodes by the region of the terrain they are in when terrain
+ * breaks cut the links between neighbouring nodes. Returns one label per
+ * node (0..count-1).
+ */
+export function breakRegions(spec: GridSpec, breaks: Vec2[][]): { label: Int32Array; count: number } {
+  const W = spec.nx + 1;
+  const H = spec.ny + 1;
+  const n = W * H;
+  const parent = new Int32Array(n);
+  for (let k = 0; k < n; k++) parent[k] = k;
+  const find = (k: number): number => {
+    while (parent[k] !== k) {
+      parent[k] = parent[parent[k]];
+      k = parent[k];
+    }
+    return k;
+  };
+  const segs: [Vec2, Vec2][] = [];
+  for (const b of breaks) for (let i = 0; i + 1 < b.length; i++) segs.push([b[i], b[i + 1]]);
+  const node = (i: number, j: number): Vec2 => ({ x: spec.x0 + i * spec.cell, y: spec.y0 + j * spec.cell });
+  const cut = (p: Vec2, q: Vec2): boolean => {
+    for (const [a, b] of segs) {
+      if (Math.max(a.x, b.x) < Math.min(p.x, q.x) || Math.min(a.x, b.x) > Math.max(p.x, q.x) || Math.max(a.y, b.y) < Math.min(p.y, q.y) || Math.min(a.y, b.y) > Math.max(p.y, q.y)) continue;
+      if (segmentsCross(p, q, a, b)) return true;
+    }
+    return false;
+  };
+  for (let j = 0; j < H; j++) {
+    for (let i = 0; i < W; i++) {
+      const k = j * W + i;
+      if (i + 1 < W && !cut(node(i, j), node(i + 1, j))) parent[find(k)] = find(k + 1);
+      if (j + 1 < H && !cut(node(i, j), node(i, j + 1))) parent[find(k)] = find(k + W);
+    }
+  }
+  const label = new Int32Array(n);
+  const ids = new Map<number, number>();
+  for (let k = 0; k < n; k++) {
+    const r = find(k);
+    let id = ids.get(r);
+    if (id === undefined) {
+      id = ids.size;
+      ids.set(r, id);
+    }
+    label[k] = id;
+  }
+  return { label, count: ids.size };
+}
+
 /** Build the terrain field on a grid over the perimeter. */
 export function computeField(input: FieldInput): TerrainField {
   const per = input.perimeter;
@@ -435,45 +649,83 @@ export function computeField(input: FieldInput): TerrainField {
   const count = W * H;
   const nodeX = (i: number): number => spec.x0 + i * spec.cell;
   const nodeY = (j: number): number => spec.y0 + j * spec.cell;
+  const nodeOf = (p: Vec2): number => {
+    const i = Math.max(0, Math.min(spec.nx, Math.round((p.x - spec.x0) / spec.cell)));
+    const j = Math.max(0, Math.min(spec.ny, Math.round((p.y - spec.y0) / spec.cell)));
+    return j * W + i;
+  };
 
-  // Natural surface from the elevation data (cached: it only depends on the data and the grid).
+  // Natural surface from the elevation data (cached: it only depends on the data, the grid, smoothing and breaks).
   const samples = elevationSamples(input.points, input.lines);
-  const key = JSON.stringify([spec, samples]);
+  const smoothing = input.smoothing ?? 'high';
+  const dense = smoothing === 'high' ? samples : elevationSamples(input.points, input.lines, 6000);
+  const breaks = (input.breaks ?? []).filter((b) => b.length >= 2);
+  const key = JSON.stringify([spec, dense, smoothing, breaks]);
   if (!rawCache || rawCache.key !== key) {
-    const interp = makeInterpolator(samples);
     const raw = new Float64Array(count);
-    for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) raw[j * W + i] = interp(nodeX(i), nodeY(j));
-    rawCache = { key, raw, interp };
-  }
-  const { raw, interp } = rawCache;
-  const elev = new Float64Array(raw);
-
-  // Datum: the elevation that sits at grade.
-  let datum = input.datum;
-  if (datum === null || !Number.isFinite(datum)) {
-    let sum = 0;
-    let n = 0;
-    for (const fp of input.footprints) {
-      for (let i = 0; i < fp.length; i++) {
-        const a = fp[i];
-        const b = fp[(i + 1) % fp.length];
-        const L = Math.hypot(b.x - a.x, b.y - a.y);
-        const k = Math.max(1, Math.ceil(L / 24));
-        for (let s = 0; s < k; s++) {
-          sum += interp(a.x + ((b.x - a.x) * s) / k, a.y + ((b.y - a.y) * s) / k);
-          n += 1;
+    const whole = makeSurface(samples, smoothing, dense);
+    if (breaks.length) {
+      // Each region the breaks cut off is interpolated from its own data.
+      const { label, count: regions } = breakRegions(spec, breaks);
+      const bySide: Sample[][] = Array.from({ length: regions }, () => []);
+      const denseBySide: Sample[][] = Array.from({ length: regions }, () => []);
+      for (const s of samples) bySide[label[nodeOf(s)]].push(s);
+      for (const s of dense) denseBySide[label[nodeOf(s)]].push(s);
+      const fns = bySide.map((list, r) => (list.length ? makeSurface(list, smoothing, denseBySide[r]) : whole));
+      for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) raw[j * W + i] = fns[label[j * W + i]](nodeX(i), nodeY(j));
+      // A break that doesn't divide the terrain: near it each side follows its own data,
+      // blended back into the whole surface toward its ends and away from it (Chief).
+      for (const b of breaks) {
+        const L = polylineLen(b);
+        if (L < 1) continue;
+        const probe = arcPoint(b, L / 2);
+        const off = spec.cell * 1.5;
+        if (label[nodeOf({ x: probe.p.x + probe.n.x * off, y: probe.p.y + probe.n.y * off })] !== label[nodeOf({ x: probe.p.x - probe.n.x * off, y: probe.p.y - probe.n.y * off })]) continue;
+        const sideOf = (s: Sample): number => projectSigned(b, s).sign;
+        const keep = (list: Sample[], drop: number): Sample[] => list.filter((s) => sideOf(s) !== drop);
+        const left = keep(samples, -1);
+        const right = keep(samples, 1);
+        const fL = left.length ? makeSurface(left, smoothing, keep(dense, -1)) : whole;
+        const fR = right.length ? makeSurface(right, smoothing, keep(dense, 1)) : whole;
+        const reach = Math.max(120, L / 2);
+        const endBlend = Math.max(12, Math.min(120, L / 4));
+        const bb = bboxOf(b);
+        const i0 = Math.max(0, Math.floor((bb.minX - reach - spec.x0) / spec.cell));
+        const i1 = Math.min(spec.nx, Math.ceil((bb.maxX + reach - spec.x0) / spec.cell));
+        const j0 = Math.max(0, Math.floor((bb.minY - reach - spec.y0) / spec.cell));
+        const j1 = Math.min(spec.ny, Math.ceil((bb.maxY + reach - spec.y0) / spec.cell));
+        for (let j = j0; j <= j1; j++) {
+          for (let i = i0; i <= i1; i++) {
+            const p = { x: nodeX(i), y: nodeY(j) };
+            const q = projectSigned(b, p);
+            if (q.d >= reach || q.beyond) continue;
+            const e = Math.min(q.s, L - q.s);
+            const w = smoothstep(0, endBlend, e) * (1 - smoothstep(reach * 0.5, reach, q.d));
+            if (w <= 0) continue;
+            const f = q.sign >= 0 ? fL : fR;
+            const k = j * W + i;
+            raw[k] += (f(p.x, p.y) - raw[k]) * w;
+          }
         }
       }
+    } else for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) raw[j * W + i] = whole(nodeX(i), nodeY(j));
+    // Elevation regions are flat inside.
+    for (const l of input.lines) {
+      if (!l.closed || l.pts.length < 3) continue;
+      const b = bboxOf(l.pts);
+      const i0 = Math.max(0, Math.floor((b.minX - spec.x0) / spec.cell));
+      const i1 = Math.min(spec.nx, Math.ceil((b.maxX - spec.x0) / spec.cell));
+      const j0 = Math.max(0, Math.floor((b.minY - spec.y0) / spec.cell));
+      const j1 = Math.min(spec.ny, Math.ceil((b.maxY - spec.y0) / spec.cell));
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) if (pointInPolygon({ x: nodeX(i), y: nodeY(j) }, l.pts)) raw[j * W + i] = l.z;
     }
-    if (n) datum = sum / n;
-    else {
-      const c = labelPoint(per);
-      datum = interp(c.x, c.y);
-    }
+    rawCache = { key, raw };
   }
+  const elev = new Float64Array(rawCache.raw);
+  const rawAt = (p: Vec2): number => sampleGrid(spec, rawCache!.raw, p.x, p.y);
 
-  // Modifiers: additive ones first, then flat regions.
-  const ordered = [...input.modifiers].sort((a, b) => (a.kind === 'flat' ? 1 : 0) - (b.kind === 'flat' ? 1 : 0));
+  // Modifiers: additive ones first, then flat regions. Holes don't change the surface.
+  const ordered = input.modifiers.filter((m) => m.kind !== 'hole').sort((a, b) => (a.kind === 'flat' ? 1 : 0) - (b.kind === 'flat' ? 1 : 0));
   for (const m of ordered) {
     const f = modifierFrame(m);
     if (!f) continue;
@@ -495,7 +747,7 @@ export function computeField(input: FieldInput): TerrainField {
           }
         }
         const c = m.c ?? labelPoint(m.pts!);
-        level = n ? s / n : interp(c.x, c.y);
+        level = n ? s / n : rawAt(c);
       }
       for (let j = j0; j <= j1; j++) {
         for (let i = i0; i <= i1; i++) {
@@ -514,9 +766,53 @@ export function computeField(input: FieldInput): TerrainField {
       }
     }
   }
+  const surfaceAt = (p: Vec2): number => sampleGrid(spec, elev, p.x, p.y);
+
+  // Datum: the elevation that sits at grade, and the reference point.
+  const fps = input.footprints.filter((fp) => fp.length >= 3);
+  const anchor: FieldAnchor = input.anchor ?? (input.datum === null || !Number.isFinite(input.datum) ? { kind: 'auto' } : { kind: 'elevation', z: input.datum });
+  let datum: number;
+  let refPoint: Vec2 | null = null;
+  if (anchor.kind === 'elevation') datum = anchor.z;
+  else if (anchor.kind === 'point') {
+    datum = surfaceAt(anchor.p);
+    refPoint = { ...anchor.p };
+  } else {
+    let sum = 0;
+    let n = 0;
+    for (const fp of fps) {
+      for (let i = 0; i < fp.length; i++) {
+        const a = fp[i];
+        const b = fp[(i + 1) % fp.length];
+        const L = Math.hypot(b.x - a.x, b.y - a.y);
+        const k = Math.max(1, Math.ceil(L / 24));
+        for (let s = 0; s < k; s++) {
+          sum += surfaceAt({ x: a.x + ((b.x - a.x) * s) / k, y: a.y + ((b.y - a.y) * s) / k });
+          n += 1;
+        }
+      }
+    }
+    if (n) {
+      datum = sum / n;
+      // Chief's reference point: the footprint corner whose elevation is closest to that average.
+      let best = Infinity;
+      for (const fp of fps) {
+        for (const c of fp) {
+          const d = Math.abs(surfaceAt(c) - datum);
+          if (d < best) {
+            best = d;
+            refPoint = { ...c };
+          }
+        }
+      }
+    } else {
+      const c = labelPoint(per);
+      datum = surfaceAt(c);
+      refPoint = c;
+    }
+  }
 
   // The building pad: flat at the datum under and around the buildings.
-  const fps = input.footprints.filter((fp) => fp.length >= 3);
   if (input.pad && fps.length) {
     const reach = input.padMargin + input.padBlend;
     const fb = bboxOf(fps.flat());
@@ -542,10 +838,69 @@ export function computeField(input: FieldInput): TerrainField {
     }
   }
 
+  // Grade bands: each cross-section level at the (smoothed) centreline elevation; the terrain is cut and filled to meet it.
+  const bands = new Map<string, BandProfile>();
+  for (const band of input.bands ?? []) {
+    const line = band.line;
+    if (line.length < 2 || band.width <= 0) continue;
+    let L = 0;
+    for (let i = 0; i + 1 < line.length; i++) L += Math.hypot(line[i + 1].x - line[i].x, line[i + 1].y - line[i].y);
+    if (L < 1) continue;
+    const step = Math.max(6, Math.min(24, spec.cell / 2));
+    const n = Math.max(2, Math.ceil(L / step) + 1);
+    const s = new Float64Array(n);
+    const z0 = new Float64Array(n);
+    let seg = 0;
+    let acc = 0;
+    for (let k = 0; k < n; k++) {
+      const target = (L * k) / (n - 1);
+      while (seg < line.length - 2 && acc + Math.hypot(line[seg + 1].x - line[seg].x, line[seg + 1].y - line[seg].y) < target) {
+        acc += Math.hypot(line[seg + 1].x - line[seg].x, line[seg + 1].y - line[seg].y);
+        seg += 1;
+      }
+      const a = line[seg];
+      const b = line[seg + 1];
+      const sl = Math.hypot(b.x - a.x, b.y - a.y);
+      const t = sl > 0 ? Math.max(0, Math.min(1, (target - acc) / sl)) : 0;
+      s[k] = target;
+      z0[k] = surfaceAt({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    }
+    // Smooth the profile over about the band's width so it doesn't follow every bump.
+    const win = Math.max(1, Math.round(band.width / 2 / (L / (n - 1))));
+    const z = new Float64Array(n);
+    for (let k = 0; k < n; k++) {
+      let sum = 0;
+      let c = 0;
+      for (let q = Math.max(0, k - win); q <= Math.min(n - 1, k + win); q++) {
+        sum += z0[q];
+        c += 1;
+      }
+      z[k] = sum / c;
+    }
+    const profile = { s, z };
+    bands.set(band.id, profile);
+    const half = band.width / 2;
+    const reach = half + Math.max(0, band.margin);
+    const lb = bboxOf(line);
+    const i0 = Math.max(0, Math.floor((lb.minX - reach - spec.x0) / spec.cell));
+    const i1 = Math.min(spec.nx, Math.ceil((lb.maxX + reach - spec.x0) / spec.cell));
+    const j0 = Math.max(0, Math.floor((lb.minY - reach - spec.y0) / spec.cell));
+    const j1 = Math.min(spec.ny, Math.ceil((lb.maxY + reach - spec.y0) / spec.cell));
+    for (let j = j0; j <= j1; j++) {
+      for (let i = i0; i <= i1; i++) {
+        const near = nearestOnLine(line, { x: nodeX(i), y: nodeY(j) });
+        if (near.d >= reach) continue;
+        const w = near.d <= half ? 1 : 1 - smoothstep(half, reach, near.d);
+        const k = j * W + i;
+        elev[k] += (profileAt(profile, near.s) - elev[k]) * w;
+      }
+    }
+  }
+
   const h = new Float64Array(count);
   for (let k = 0; k < count; k++) h[k] = input.grade + (elev[k] - datum);
 
-  const holes = fps;
+  const holes = [...(input.clipBuilding === false ? [] : fps), ...input.modifiers.filter((m) => m.kind === 'hole').map((m) => modifierPolygon(m)).filter((p) => p.length >= 3)];
   const inside = (x: number, y: number): boolean => {
     const p = { x, y };
     if (!pointInPolygon(p, per)) return false;
@@ -576,12 +931,14 @@ export function computeField(input: FieldInput): TerrainField {
     h,
     datum: d0,
     grade: g,
+    refPoint,
     perimeter: per,
     holes,
     minElev,
     maxElev,
     minH: g + minElev - d0,
     maxH: g + maxElev - d0,
+    bands,
     heightAt: (x, y) => sampleGrid(spec, h, x, y),
     elevAt: (x, y) => sampleGrid(spec, elev, x, y),
     inside,
@@ -812,22 +1169,33 @@ export function clipPolyline(pts: Vec2[], rings: Vec2[][], inside: (p: Vec2) => 
 // ---------------------------------------------------------------------------
 // Perimeter
 
+const grow = (b: BBox | null, m: number): BBox | null =>
+  b && Number.isFinite(b.minX) ? { minX: b.minX - m, minY: b.minY - m, maxX: b.maxX + m, maxY: b.maxY + m } : null;
+
 /**
  * The automatic terrain perimeter: the buildings' bounds plus a 25' yard on
- * every side, at least 100' x 50' (Chief Architect's default), whole feet.
+ * every side, grown to take in the site objects (property lines, fences,
+ * paving) with 5' to spare, at least 100' x 50' (Chief Architect's
+ * default), whole feet.
  */
-export function autoPerimeter(bounds: BBox | null): Vec2[] {
+export function autoPerimeter(bounds: BBox | null, site: BBox | null = null): Vec2[] {
   const FT = 12;
-  const margin = 25 * FT;
+  const parts = [grow(bounds, 25 * FT), grow(site, 5 * FT)].filter((b): b is BBox => !!b);
   let cx = 0;
   let cy = 0;
   let w = 100 * FT;
   let h = 50 * FT;
-  if (bounds && Number.isFinite(bounds.minX)) {
-    cx = (bounds.minX + bounds.maxX) / 2;
-    cy = (bounds.minY + bounds.maxY) / 2;
-    const bw = bounds.maxX - bounds.minX + 2 * margin;
-    const bh = bounds.maxY - bounds.minY + 2 * margin;
+  if (parts.length) {
+    const box = {
+      minX: Math.min(...parts.map((b) => b.minX)),
+      minY: Math.min(...parts.map((b) => b.minY)),
+      maxX: Math.max(...parts.map((b) => b.maxX)),
+      maxY: Math.max(...parts.map((b) => b.maxY)),
+    };
+    cx = (box.minX + box.maxX) / 2;
+    cy = (box.minY + box.maxY) / 2;
+    const bw = box.maxX - box.minX;
+    const bh = box.maxY - box.minY;
     if (bw >= bh) {
       w = Math.max(bw, 100 * FT);
       h = Math.max(bh, 50 * FT);
@@ -838,12 +1206,19 @@ export function autoPerimeter(bounds: BBox | null): Vec2[] {
   }
   w = Math.ceil(w / FT) * FT;
   h = Math.ceil(h / FT) * FT;
-  const x0 = Math.round((cx - w / 2) / FT) * FT;
-  const y0 = Math.round((cy - h / 2) / FT) * FT;
+  let x0 = Math.round((cx - w / 2) / FT) * FT;
+  let y0 = Math.round((cy - h / 2) / FT) * FT;
+  // Rounding to whole feet must not cut off what the perimeter is meant to hold.
+  for (const b of parts) {
+    if (x0 > b.minX) x0 = Math.floor(b.minX / FT) * FT;
+    if (y0 > b.minY) y0 = Math.floor(b.minY / FT) * FT;
+  }
+  const x1 = Math.max(x0 + w, ...parts.map((b) => Math.ceil(b.maxX / FT) * FT));
+  const y1 = Math.max(y0 + h, ...parts.map((b) => Math.ceil(b.maxY / FT) * FT));
   return [
     { x: x0, y: y0 },
-    { x: x0 + w, y: y0 },
-    { x: x0 + w, y: y0 + h },
-    { x: x0, y: y0 + h },
+    { x: x1, y: y0 },
+    { x: x1, y: y1 },
+    { x: x0, y: y1 },
   ];
 }

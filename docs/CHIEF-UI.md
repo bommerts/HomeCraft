@@ -261,7 +261,7 @@ object or edit handle opens Help on that topic [M p.33].
 | Import Texture as Material… | → `materials.import` (OURS) |
 | Import Backdrop… | MISSING (skip) |
 | Import Metafile… · Import Line Styles… · Import Patterns… | MISSING (skip) |
-| Terrain Data… | MISSING (cheap: CSV x,y,z → elevation points) |
+| Terrain Data… | → `site.importTerrainData` (CSV, TXT, XYZ and P,N,E,Z,D points) |
 | GPS Data… · Import Room Planner File… · Import Chief As-Built File… | MISSING (skip) |
 | Import Settings… | → `templates.importDefaults` |
 | Legacy Settings Import ▸ | MISSING (skip) |
@@ -442,29 +442,27 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 
 | Item | Mapping |
 |---|---|
-| Create Terrain Perimeter | → `site-terrain-perimeter` |
-| Terrain Specification… | → `site.terrainSpec` |
+| Create Terrain Perimeter | → `site-terrain-perimeter` (one step: fitted to the house and site objects; with a terrain, draws a replacement polygon) |
+| Terrain Specification… | → `site.terrainSpec` (greyed without a terrain) |
 | Build Terrain | → `site.buildTerrain` (tool `site-build-terrain` is the same action) |
-| Clear Terrain | → `site.deleteTerrain` |
+| Clear Terrain | → `site.clearTerrain` (`site.deleteTerrain` is kept as an alias; both only hide the generated contours and 3D surface) |
 | Show Contours | → `site.showContours` (OURS toggle) |
 | ——— **Elevation Data ▸** Elevation Point | → `site-elev-point` |
-| Elevation Line | → `site-elev-line` |
-| Elevation Spline · Elevation Region · Terrain Break | MISSING (skip) |
+| Elevation Line · Elevation Spline · Elevation Region · Terrain Break | → `site-elev-line`, `site-elev-spline`, `site-elev-region`, `site-terrain-break` |
 | **Modifier ▸** Hill · Valley · Raised Region · Lowered Region · Flat Region | → `site-hill`, `site-valley`, `site-raised`, `site-lowered`, `site-flat` |
-| **Terrain Feature ▸** Polyline Feature | → `site-patio` |
-| Round Feature · Kidney Shaped Feature · Terrain Hole | MISSING (skip) |
-| **Garden Bed ▸** | MISSING (cheap: a terrain-feature variant with a mulch material) |
-| **Grass Region ▸** · **Water Feature ▸** · **Stepping Stones ▸** · **Terrain Wall/Curb ▸** | MISSING (skip) |
+| **Terrain Feature ▸** Polyline Feature · Round Feature · Kidney Shaped Feature · Terrain Hole | → `site-patio`, `site-feature-round`, `site-feature-kidney`, `site-hole` |
+| **Garden Bed ▸** Polyline · Round · Kidney Shaped | → `site-garden-bed`, `site-garden-bed-round`, `site-garden-bed-kidney` |
+| **Grass Region ▸** · **Water Feature ▸** (ponds) · **Stepping Stones ▸** | → `site-grass*`, `site-pond*`, `site-stepping*`; Stream MISSING |
+| **Terrain Wall/Curb ▸** | → `site-terrain-wall*`, `site-retaining-wall*`, `site-terrain-curb*` |
 | ——— **Road ▸** | MISSING (skip) |
-| **Driveway ▸** Straight Driveway | → `site-driveway` |
-| **Driveway ▸** Spline / Polyline | MISSING (skip) |
-| **Sidewalk ▸** Straight Sidewalk | → `site-sidewalk` |
+| **Driveway ▸** Straight · Spline · Polyline Driveway | → `site-driveway`, `site-driveway-spline`, `site-driveway-polyline` |
+| **Sidewalk ▸** Straight · Spline · Polyline Sidewalk | → `site-sidewalk`, `site-sidewalk-spline`, `site-sidewalk-polyline` |
 | **Sidewalk ▸** Garden Path | → `site-path` (OURS) |
 | Property Line | → `site-property-line` (OURS; Chief draws a CAD line on the *Property Lines* layer) |
-| ——— **Plant ▸** Plant Chooser… | → `plants.chooser` |
+| ——— **Plant ▸** Plant Chooser… · Create Plant Image… | → `plants.chooser`, `plants.createImage` |
 | Grow All Plants… | → `plants.growth` |
 | Plant Library | → `plants.library` (OURS alias) |
-| Show Hardiness Zones | MISSING (skip) |
+| Show Hardiness Zones | → `plants.hardinessZones` |
 | **Sprinkler ▸** | MISSING (skip) |
 
 ### 2.5 CAD

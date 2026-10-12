@@ -1,6 +1,26 @@
 // Polyline and polygon helpers for site objects (pure).
 
 import { closestOnSegment, type Vec2 } from '../../core/geometry';
+import type { Paved } from './model';
+import { smoothPolyline } from './terrain-math';
+
+/** A spline's drawn curve (elevation splines, spline driveways, round features). */
+export function splineOf(pts: Vec2[], closed: boolean): Vec2[] {
+  if (pts.length < 3) return pts;
+  if (!closed) return smoothPolyline(pts, 3);
+  const ring = smoothPolyline([...pts, pts[0]], 3);
+  return ring.slice(0, -1);
+}
+
+/** The centreline a line paving follows (smoothed for spline driveways). */
+export function pavedCentreline(p: Pick<Paved, 'pts' | 'spline'>): Vec2[] {
+  return p.spline ? splineOf(p.pts, false) : p.pts;
+}
+
+/** The outline of an area paving or terrain feature (smoothed for round and kidney features). */
+export function pavedRing(p: Pick<Paved, 'pts' | 'spline'>): Vec2[] {
+  return p.spline ? splineOf(p.pts, true) : p.pts;
+}
 
 export function polylineLength(pts: Vec2[], closed = false): number {
   let s = 0;

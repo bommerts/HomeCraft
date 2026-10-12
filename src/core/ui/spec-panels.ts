@@ -154,7 +154,10 @@ export const SPEC_PANELS: Record<string, SpecPanelTable> = {
       'Accessories',
       'Light Data',
       'Options',
+      // Plant images [M p.1363–1365]
+      'Image',
       'Plant Information',
+      'Plant Description',
       'Plant Growth',
       'Advanced Sizing',
       'Opening',
@@ -263,7 +266,8 @@ export const SPEC_PANELS: Record<string, SpecPanelTable> = {
   },
   terrain: {
     dialog: 'Terrain',
-    panels: ['General', 'Contours', 'Elevation Data', 'Materials'],
+    // [M p.1322–1327]
+    panels: ['General', 'Contours', 'Polyline', 'Line Style', 'Fill Style', 'Elevation Data', 'Layer', 'Materials', 'Label', 'Object Information'],
     titles: { Terrain: 'General', Contours: 'Contours', 'Elevation data': 'Elevation Data', Materials: 'Materials' },
   },
   fence: { panels: ['General', 'Gates', 'Materials'], titles: { Gates: 'Gates' } },

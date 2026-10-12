@@ -132,6 +132,8 @@ export interface Agg {
   code: string;
   unit: EstimateUnit;
   unitCost?: number;
+  /** Labor per unit the estimator supplied (0 = an installed price). */
+  labor?: number;
   qty: number;
   extra: number;
   notes: string[];
@@ -152,6 +154,8 @@ export function aggregate(lines: EstimateLine[]): Map<string, Agg> {
     let a = out.get(k);
     if (!a) {
       a = { category: l.category, item: String(l.item ?? l.code), code: l.code, unit: l.unit, unitCost: finite(l.unitCost) ? l.unitCost : undefined, qty: 0, extra: 0, notes: [] };
+      const labor = (l as TakeoffLine).labor;
+      if (finite(labor)) a.labor = labor;
       out.set(k, a);
     }
     a.qty += l.qty;
@@ -179,6 +183,7 @@ export function difference(a: Map<string, Agg>, b: Map<string, Agg>): Agg[] {
 function toLine(a: Agg, qty: number, extra: number, extraFields: Partial<TakeoffLine>): TakeoffLine {
   const l: TakeoffLine = { category: a.category, item: a.item, code: a.code, qty, unit: a.unit, ...extraFields };
   if (a.unitCost !== undefined) l.unitCost = a.unitCost;
+  if (a.labor !== undefined) l.labor = a.labor;
   if (extra > EPS) l.extra = extra;
   if (a.notes.length) l.notes = a.notes.join('; ');
   return l;

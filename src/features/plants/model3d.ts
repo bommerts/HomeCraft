@@ -160,6 +160,44 @@ interface Ctx {
   S: number;
   H: number;
   sp: Species;
+  /** Winter: a deciduous tree or shrub without leaves. */
+  bare: boolean;
+}
+
+/** Bare branches: limbs from the trunk top out to the crown's ellipsoid, each with a few side twigs. */
+function twigs(c: Ctx, center: THREE.Vector3, rx: number, ry: number, trunkR: number): void {
+  const { rnd } = c;
+  const n = 24;
+  const from = new THREE.Vector3(center.x, center.y - ry * 0.55, center.z);
+  for (let i = 0; i < n; i++) {
+    const a = i * 2.39996 + range(rnd, -0.3, 0.3);
+    const y = range(rnd, -0.45, 0.95);
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const tip = new THREE.Vector3(center.x + Math.cos(a) * r * rx * 0.95, center.y + y * ry * 0.95, center.z + Math.sin(a) * r * rx * 0.95);
+    const mid = new THREE.Vector3(center.x + Math.cos(a) * r * rx * 0.45, center.y + y * ry * 0.35 - ry * 0.12, center.z + Math.sin(a) * r * rx * 0.45);
+    limb(c.trunk, from, mid, trunkR * 0.3, trunkR * 0.15, 4);
+    limb(c.trunk, mid, tip, trunkR * 0.15, Math.max(0.15, trunkR * 0.04), 3);
+    for (let k = 0; k < 2; k++) {
+      const t = mid.clone().lerp(tip, range(rnd, 0.3, 0.75));
+      const off = new THREE.Vector3(range(rnd, -1, 1) * rx * 0.2, range(rnd, 0.1, 1) * ry * 0.22, range(rnd, -1, 1) * rx * 0.2);
+      limb(c.trunk, t, t.clone().add(off), Math.max(0.12, trunkR * 0.06), 0.1, 3);
+    }
+  }
+}
+
+/** A leafless shrub: stems from the base out to the dome of the canopy. */
+function shrubTwigs(c: Ctx): void {
+  const { rnd, S, H } = c;
+  const n = 16;
+  for (let i = 0; i < n; i++) {
+    const a = i * 2.39996 + range(rnd, -0.3, 0.3);
+    const out = range(rnd, 0.45, 0.95) * (S / 2);
+    const tip = new THREE.Vector3(Math.cos(a) * out, H * range(rnd, 0.55, 1), Math.sin(a) * out);
+    const base = new THREE.Vector3(Math.cos(a) * S * 0.04, 0, Math.sin(a) * S * 0.04);
+    limb(c.trunk, base, tip, Math.max(0.3, S * 0.012), Math.max(0.12, S * 0.004), 4);
+    const t = base.clone().lerp(tip, range(rnd, 0.5, 0.8));
+    limb(c.trunk, t, t.clone().add(new THREE.Vector3(range(rnd, -1, 1) * S * 0.12, H * range(rnd, 0.05, 0.2), range(rnd, -1, 1) * S * 0.12)), Math.max(0.15, S * 0.006), 0.1, 3);
+  }
 }
 
 function flowerDots(c: Ctx, center: THREE.Vector3, rx: number, ry: number, rz: number, n: number, size: number, ymin = -0.2): void {
@@ -194,10 +232,23 @@ function broadleafTree(c: Ctx, form: PlantForm): void {
     const to = new THREE.Vector3(Math.cos(a) * rx * 0.62, cy + ry * range(rnd, -0.1, 0.45), Math.sin(a) * rx * 0.62);
     limb(c.trunk, from, to, trunkR * 0.5, trunkR * 0.18, 5);
   }
-  // Foliage clusters over the crown.
+  if (c.bare) {
+    // Winter: bare branches with twigs out to the crown's outline.
+    twigs(c, center, rx, ry, trunkR);
+    return;
+  }
+  // Foliage clusters over the crown, spread evenly round it (golden-angle azimuths) so it stays balanced over the trunk.
   const n = Math.round(Math.min(30, Math.max(14, 14 + S / 60)));
+  const ymin = form === 'spreading' ? -0.35 : -0.6;
   for (let i = 0; i < n; i++) {
-    const u = i < 3 ? new THREE.Vector3(range(rnd, -0.3, 0.3), 1, range(rnd, -0.3, 0.3)).normalize() : dirAbove(rnd, form === 'spreading' ? -0.35 : -0.6);
+    let u: THREE.Vector3;
+    if (i < 3) u = new THREE.Vector3(range(rnd, -0.3, 0.3), 1, range(rnd, -0.3, 0.3)).normalize();
+    else {
+      const y = range(rnd, ymin, 1);
+      const a = i * 2.39996 + range(rnd, -0.35, 0.35);
+      const r = Math.sqrt(Math.max(0, 1 - y * y));
+      u = new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r);
+    }
     const q = range(rnd, 0.5, 0.78);
     const p = new THREE.Vector3(center.x + u.x * rx * q, center.y + u.y * ry * q, center.z + u.z * rx * q);
     const k = range(rnd, 0.3, 0.42);
@@ -240,6 +291,19 @@ function conifer(c: Ctx): void {
   limb(c.trunk, new THREE.Vector3(0, -2, 0), new THREE.Vector3(0, H * 0.92, 0), trunkR, trunkR * 0.25, 7);
   const tiers = Math.max(7, Math.min(16, Math.round(H / 24)));
   const usable = H - clear;
+  if (c.bare) {
+    // A deciduous conifer in winter: tiers of bare branches.
+    for (let i = 0; i < tiers; i++) {
+      const t = i / tiers;
+      const y = clear + usable * t;
+      const r = (S / 2) * Math.pow(1 - t, 0.95);
+      for (let k = 0; k < 5; k++) {
+        const a = k * 1.2566 + i * 0.7;
+        limb(c.trunk, new THREE.Vector3(0, y, 0), new THREE.Vector3(Math.cos(a) * r, y - r * 0.15, Math.sin(a) * r), trunkR * 0.25, 0.12, 3);
+      }
+    }
+    return;
+  }
   for (let i = 0; i < tiers; i++) {
     const t = i / tiers;
     const y0 = clear + usable * t;
@@ -407,6 +471,7 @@ function palm(c: Ctx, fan: boolean): void {
 }
 
 function shrubMound(c: Ctx): void {
+  if (c.bare) return shrubTwigs(c);
   const { rnd, S, H } = c;
   const id = c.sp.id;
   const dense = id === 'boxwood';
@@ -435,6 +500,7 @@ function uprightShrub(c: Ctx): void {
     const top = new THREE.Vector3(Math.cos(a) * rx * 0.4, H * 0.55, Math.sin(a) * rx * 0.4);
     limb(c.trunk, new THREE.Vector3(Math.cos(a) * 2, 0, Math.sin(a) * 2), top, Math.max(0.6, S * 0.012), Math.max(0.3, S * 0.006), 5);
   }
+  if (c.bare) return shrubTwigs(c);
   // A vase of foliage clusters from knee height to the top.
   const n = 22;
   for (let i = 0; i < n; i++) {
@@ -488,18 +554,21 @@ function blades(acc: Acc, rnd: Rand, n: number, S: number, H: number, opts: { wi
 
 function grass(c: Ctx): void {
   const { rnd, S, H } = c;
-  const fountain = c.sp.id === 'fountain-grass';
+  // Mounding grasses arch like a fountain; tall narrow ones stand upright.
+  const fountain = c.sp.id === 'fountain-grass' || (c.sp.id !== 'feather-reed-grass' && S >= H * 0.6);
   const n = Math.round(Math.max(50, Math.min(110, 60 * (S / 30))));
   const width = Math.max(0.3, S * 0.014);
   if (fountain) {
-    // A mound of arching blades with bottlebrush plumes on arching stems.
-    blades(c.foliage, rnd, n, S, H * 0.8, { width, tilt: [0.35, 1.15], arch: 1.1 });
+    // A mound of arching blades, with bottlebrush plumes on arching stems when it flowers.
+    blades(c.foliage, rnd, n, S, H * (c.sp.flower ? 0.8 : 1), { width, tilt: [0.35, 1.15], arch: 1.1 });
+    if (!c.sp.flower) return;
     const stems = blades(c.flowers, rnd, 20, S, H, { width: width * 0.35, tilt: [0.25, 0.9], arch: 0.9 });
     for (const s of stems) spindle(c.flowers, s.tip.clone().addScaledVector(s.dir, -S * 0.05), s.dir, S * 0.14, S * 0.028);
     return;
   }
-  // Feather reed: an upright clump of leaves with tall, narrow wheat-coloured plumes.
-  blades(c.foliage, rnd, n, S, H * 0.5, { width, tilt: [0.08, 0.5], arch: 0.4 });
+  // Upright: a clump of leaves, with tall, narrow plumes when it flowers.
+  blades(c.foliage, rnd, n, S, H * (c.sp.flower ? 0.5 : 1), { width, tilt: [0.08, 0.5], arch: 0.4 });
+  if (!c.sp.flower) return;
   for (let i = 0; i < 26; i++) {
     const a = range(rnd, 0, Math.PI * 2);
     const lean = range(rnd, 0.02, 0.12);
@@ -647,11 +716,19 @@ function toArrays(acc: Acc, fit: (x: number, y: number, z: number) => [number, n
   return { position, normal };
 }
 
-/** Generate a plant of a species fitted to width (x) × depth (z) × height (y). */
-export function generatePlant(sp: Species, width: number, depth: number, height: number, seed: number): PlantGeometry {
+export interface PlantOptions {
+  /** Winter: deciduous trees and shrubs without leaves. */
+  bare?: boolean;
+  /** Leave the flowers off (out of season). */
+  noFlowers?: boolean;
+}
+
+/** Generate a plant of a species fitted to width (x) × depth (z) × height (y), its crown centred over the trunk. */
+export function generatePlant(sp: Species, width: number, depth: number, height: number, seed: number, opts: PlantOptions = {}): PlantGeometry {
   const S = Math.max(2, Math.max(width, depth));
   const H = Math.max(2, height);
-  const c: Ctx = { trunk: new Acc(), foliage: new Acc(), flowers: new Acc(), rnd: mulberry32(seed), S, H, sp };
+  const bare = !!opts.bare && !sp.evergreen && (sp.type === 'deciduous-tree' || sp.type === 'shrub');
+  const c: Ctx = { trunk: new Acc(), foliage: new Acc(), flowers: new Acc(), rnd: mulberry32(seed), S, H, sp, bare };
   switch (sp.form) {
     case 'round':
     case 'oval':
@@ -702,27 +779,47 @@ export function generatePlant(sp: Species, width: number, depth: number, height:
       mat(c);
       break;
   }
-  // Fit the plant to its box: centred on the origin in x/z, base at 0, top at height.
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
+  if (opts.noFlowers || bare) c.flowers = new Acc();
+  // Centre the crown over the trunk: shear it (not the trunk base) so the
+  // canopy's middle sits straight above the origin.
+  const crown = c.foliage.pos.length ? [c.foliage] : [c.trunk, c.flowers];
+  let fx0 = Infinity;
+  let fx1 = -Infinity;
+  let fz0 = Infinity;
+  let fz1 = -Infinity;
+  let fy0 = Infinity;
+  for (const acc of crown) {
+    for (let i = 0; i < acc.pos.length; i += 3) {
+      fx0 = Math.min(fx0, acc.pos[i]);
+      fx1 = Math.max(fx1, acc.pos[i]);
+      fy0 = Math.min(fy0, acc.pos[i + 1]);
+      fz0 = Math.min(fz0, acc.pos[i + 2]);
+      fz1 = Math.max(fz1, acc.pos[i + 2]);
+    }
+  }
+  const shiftX = Number.isFinite(fx0) ? (fx0 + fx1) / 2 : 0;
+  const shiftZ = Number.isFinite(fz0) ? (fz0 + fz1) / 2 : 0;
+  const tree = sp.type === 'deciduous-tree' || sp.type === 'evergreen-tree' || sp.type === 'palm';
+  const crownBase = tree && Number.isFinite(fy0) ? Math.max(1, fy0) : 0;
+  const shear = (y: number): number => (crownBase > 0 ? Math.max(0, Math.min(1, y / crownBase)) : 1);
+  // Fit the plant to its box: centred on the trunk in x/z, base at 0, top at height.
+  let ex = 1e-3;
+  let ez = 1e-3;
   let maxY = -Infinity;
   for (const acc of [c.trunk, c.foliage, c.flowers]) {
     for (let i = 0; i < acc.pos.length; i += 3) {
-      minX = Math.min(minX, acc.pos[i]);
-      maxX = Math.max(maxX, acc.pos[i]);
+      const k = shear(acc.pos[i + 1]);
+      acc.pos[i] -= shiftX * k;
+      acc.pos[i + 2] -= shiftZ * k;
+      ex = Math.max(ex, Math.abs(acc.pos[i]));
+      ez = Math.max(ez, Math.abs(acc.pos[i + 2]));
       maxY = Math.max(maxY, acc.pos[i + 1]);
-      minZ = Math.min(minZ, acc.pos[i + 2]);
-      maxZ = Math.max(maxZ, acc.pos[i + 2]);
     }
   }
-  const cx = (minX + maxX) / 2;
-  const cz = (minZ + maxZ) / 2;
-  const sx = width / Math.max(maxX - minX, 1e-3);
-  const sz = depth / Math.max(maxZ - minZ, 1e-3);
+  const sx = width / 2 / ex;
+  const sz = depth / 2 / ez;
   const sy = height / Math.max(maxY, 1e-3);
-  const fit = (x: number, y: number, z: number): [number, number, number] => [(x - cx) * sx, y * sy, (z - cz) * sz];
+  const fit = (x: number, y: number, z: number): [number, number, number] => [x * sx, y * sy, z * sz];
   const nfit = (x: number, y: number, z: number): [number, number, number] => {
     const nx = x / sx;
     const ny = y / sy;
