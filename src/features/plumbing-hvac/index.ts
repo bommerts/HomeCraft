@@ -224,12 +224,15 @@ registerCommand({
   order: 64,
   enabled: (app) => autoRunsOn(app, app.levelId).length > 0,
   run(app) {
-    const n = autoRunsOn(app, app.levelId).length;
+    const runs = autoRunsOn(app, app.levelId);
+    const ducts = runs.filter((r) => kindInfo(r.kind).family === 'duct').length;
+    const pipes = runs.length - ducts;
     app.store.commit((d) => {
       d.mepRuns = (d.mepRuns ?? []).filter((r) => !(r.auto && r.levelId === app.levelId));
       if (d.mepAuto) delete d.mepAuto[app.levelId];
     });
-    app.ui.toast(`Removed ${n} auto-routed pipe${n === 1 ? '' : 's'} and duct${n === 1 ? '' : 's'}.`, 'success');
+    const parts = [pipes ? `${pipes} pipe${pipes === 1 ? '' : 's'}` : '', ducts ? `${ducts} duct${ducts === 1 ? '' : 's'}` : ''].filter(Boolean);
+    app.ui.toast(`Removed ${parts.join(' and ')} routed by Connect Fixtures and Connect Registers.`, 'success');
   },
 });
 registerCommand({
