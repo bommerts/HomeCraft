@@ -1,13 +1,12 @@
-// The 'roofPlane' and 'ceilingPlane' entities (select by their lines, move,
-// rotate, copy/paste, vertex handles) and the Roof Plane and Ceiling Plane
-// tools [M p.835, p.857]: click and drag the baseline (or click its start and
-// end), then click a point up the slope to set the plane's extent. Editing an
-// automatic plane marks it as edited (Chief's Mark as Edited), so a rebuild
-// can retain it.
+// The 'roofPlane' entity (select by its lines, move, rotate, copy/paste,
+// vertex handles) and the Roof Plane tool [M p.835]: click and drag the
+// baseline (or click its start and end), then click a point up the slope to
+// set the plane's extent. Editing an automatic plane marks it as edited
+// (Chief's Mark as Edited), so a rebuild can retain it.
 //
-// Ceiling Planes (plan.ceilingPlanes) are drawn the same way, along the
-// inside of the bearing wall; their height formula gives the ceiling surface
-// (the plane's underside), and they never take part in the roof.
+// Ceiling Planes (plan.ceilingPlanes, Build > Roof > Ceiling Plane) belong to
+// the ceilings feature (features/ceilings/planes.ts): rooms without a flat
+// ceiling follow them, and they never take part in the roof.
 
 import { getApp, type App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
@@ -19,23 +18,24 @@ import { ROOF_COLOR } from './draw2d';
 import { ccw, distToSegment, insideOrOn } from './poly';
 import { pitchField, roofRaise, roofSettings, verticalThickness } from './types';
 
-export type PlaneKind = 'roof' | 'ceiling';
+/** Planes this module draws and edits (ceiling planes are the ceilings feature's). */
+export type PlaneKind = 'roof';
+/** Snapping targets: outer faces of the building ('roof') or the inside faces of the rooms ('ceiling'). */
+export type SnapKind = PlaneKind | 'ceiling';
 
 interface KindInfo {
-  type: 'roofPlane' | 'ceilingPlane';
-  key: 'roofPlanes' | 'ceilingPlanes';
+  type: 'roofPlane';
+  key: 'roofPlanes';
   prefix: string;
   title: string;
 }
 
 export const PLANE_KINDS: Record<PlaneKind, KindInfo> = {
   roof: { type: 'roofPlane', key: 'roofPlanes', prefix: 'rp', title: 'Roof Plane' },
-  ceiling: { type: 'ceilingPlane', key: 'ceilingPlanes', prefix: 'cp', title: 'Ceiling Plane' },
 };
 
 export const planesOfKind = (d: PlanData, kind: PlaneKind): RoofPlane[] => d[PLANE_KINDS[kind].key] ?? [];
 export const findPlane = (d: PlanData, id: string): RoofPlane | undefined => (d.roofPlanes ?? []).find((p) => p.id === id);
-export const findCeilingPlane = (d: PlanData, id: string): RoofPlane | undefined => (d.ceilingPlanes ?? []).find((p) => p.id === id);
 const findOf = (kind: PlaneKind) => (d: PlanData, id: string): RoofPlane | undefined => planesOfKind(d, kind).find((p) => p.id === id);
 
 const PREVIEW = '#2f7de1';
@@ -70,10 +70,10 @@ export function markEdited(d: PlanData, p: RoofPlane): void {
   }
 }
 
-/** Commit an edit to one roof (or ceiling) plane; an automatic roof plane is marked as edited. */
+/** Commit an edit to one roof plane; an automatic roof plane is marked as edited. */
 export function editPlane(app: App, id: string, fn: (p: RoofPlane, d: PlanData) => void, keepAuto = false): void {
   app.store.commit((d) => {
-    const p = findPlane(d, id) ?? findCeilingPlane(d, id);
+    const p = findPlane(d, id);
     if (!p) return;
     fn(p, d);
     if (!keepAuto) markEdited(d, p);
@@ -122,7 +122,6 @@ function registerPlaneEntity(kind: PlaneKind): void {
       if (p.cutouts) p.cutouts = p.cutouts.map((h) => h.map((q) => add(q, delta)));
       // Moving it with its walls keeps an automatic plane automatic.
       if (!moving.some((r) => r.type === 'wall')) markEdited(d, p);
-      if (kind !== 'roof') return;
       for (const s of d.skylights ?? []) if (s.planeId === id && moving.every((r) => r.id !== s.id)) s.center = add(s.center, delta);
       for (const m of d.dormers ?? []) if (m.planeId === id && moving.every((r) => r.id !== m.id)) m.at = add(m.at, delta);
     },
@@ -198,13 +197,12 @@ function registerPlaneEntity(kind: PlaneKind): void {
 }
 
 registerPlaneEntity('roof');
-registerPlaneEntity('ceiling');
 
 // ---------------------------------------------------------------------------
 // Snapping: roof planes snap to the outer faces of the building, ceiling
 // planes to the inside faces of the rooms.
 
-export function snapPlanePoint(app: App, e: ToolPointer, from: Vec2 | null, kind: PlaneKind = 'roof'): Vec2 {
+export function snapPlanePoint(app: App, e: ToolPointer, from: Vec2 | null, kind: SnapKind = 'roof'): Vec2 {
   const tol = 10 / Math.max(app.editor.zoom, 0.01);
   const polys = kind === 'roof' ? app.store.footprints(app.levelId) : app.store.rooms(app.levelId).map((r) => r.inner);
   let best: Vec2 | null = null;
@@ -250,7 +248,7 @@ export function draftOutline(a: Vec2, b: Vec2, c: Vec2, overhang: number): { pts
 }
 
 // ---------------------------------------------------------------------------
-// Roof Plane and Ceiling Plane tools
+// Roof Plane tool
 
 interface DrawState {
   a: Vec2 | null;
@@ -288,7 +286,6 @@ function planeTool(kind: PlaneKind, def: Pick<Tool, 'id' | 'label' | 'order' | '
       thickness = verticalThickness(rs.roofThickness, pitch);
       baseHeight = under ? roofHeightAt(under, a) : level.elevation + level.height + verticalThickness(rs.roofThickness, rs.roofPitch) + roofRaise(rs);
     } else {
-      // A ceiling plane starts at the ceiling (top of plate) along the inside of the wall.
       thickness = verticalThickness(rs.rafterDepth, pitch);
       baseHeight = level.elevation + level.height;
     }
@@ -309,8 +306,7 @@ function planeTool(kind: PlaneKind, def: Pick<Tool, 'id' | 'label' | 'order' | '
     };
     if (isRoof) plane.material = rs.roofMaterial;
     app.store.commit((d) => {
-      if (isRoof) d.roofPlanes = [...(d.roofPlanes ?? []), plane];
-      else d.ceilingPlanes = [...(d.ceilingPlanes ?? []), plane];
+      d.roofPlanes = [...(d.roofPlanes ?? []), plane];
     });
     reset(app);
   };
@@ -427,11 +423,3 @@ registerTool(
   }),
 );
 
-registerTool(
-  planeTool('ceiling', {
-    id: 'roof.ceilingPlane',
-    label: 'Ceiling Plane',
-    order: 33,
-    icon: '<svg viewBox="0 0 16 16"><path d="M1.5 4.5h13L11 12.5H5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>',
-  }),
-);

@@ -83,8 +83,6 @@ registerEstimator({
     if (sky) out.push({ category: 'Roofing', item: 'Skylight with flashing kit', code: 'skylight-ea', qty: sky, unit: 'ea', unitCost: 680 });
     const shafts = (d.skylights ?? []).filter((x) => x.shaft && !x.hole).length;
     if (shafts) out.push({ category: 'Roofing', item: 'Skylight light shaft (framing and drywall)', code: 'skylight-shaft-ea', qty: shafts, unit: 'ea', unitCost: 450 });
-    const ceilings = (d.ceilingPlanes ?? []).reduce((sum, p) => sum + planeArea(p), 0);
-    if (ceilings > 0) out.push({ category: 'Wallboard', item: 'Ceiling plane drywall, 1/2"', code: 'ceiling-plane-drywall-sf', qty: round(ceilings / 144), unit: 'sf', unitCost: 1.9 });
     const dormers = (d.dormers ?? []).length;
     if (dormers) out.push({ category: 'Roofing', item: 'Dormer (framing, sheathing, flashing)', code: 'dormer-ea', qty: dormers, unit: 'ea', unitCost: 2400 });
     return out;

@@ -85,22 +85,6 @@ registerCommand({
   },
 });
 
-registerCommand({
-  id: 'roofs.deleteCeilingPlanes',
-  label: 'Delete Ceiling Planes',
-  menu: 'Build/Roof',
-  order: 46,
-  description: 'Delete every manually drawn ceiling plane in the plan.',
-  enabled: (app) => (app.store.data.ceilingPlanes ?? []).length > 0,
-  run(app) {
-    const n = (app.store.data.ceilingPlanes ?? []).length;
-    app.store.commit((d) => {
-      d.ceilingPlanes = [];
-    });
-    app.ui.toast(`Deleted ${n} ceiling plane${n === 1 ? '' : 's'}.`);
-  },
-});
-
 // ---------------------------------------------------------------------------
 // Wall Specification > Roof panel
 

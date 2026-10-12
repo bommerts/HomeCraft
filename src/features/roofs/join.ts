@@ -1,4 +1,4 @@
-// Join Roof Planes [M p.843]: select a roof (or ceiling) plane, click the
+// Join Roof Planes [M p.843]: select a roof plane, click the
 // Join Roof Planes edit button, then click the plane to join it to. The
 // selected plane's edge nearest that click is extended or trimmed to
 // the line where the two planes meet, as for a porch roof running into the
@@ -9,7 +9,7 @@ import { registerEditTool } from '../../core/edit-tools';
 import { add, cross, dist, dot, scale, sub, type Vec2 } from '../../core/geometry';
 import { registerTool } from '../../core/registry';
 import type { RoofPlane } from '../../core/shared';
-import { editPlane, findCeilingPlane, findPlane } from './planes';
+import { editPlane, findPlane } from './planes';
 import { distToSegment, insideOrOn } from './poly';
 
 /** The plan line where two planes are at the same height: a point and a unit direction, or null if they are parallel. */
@@ -72,7 +72,7 @@ export function joinOutline(A: RoofPlane, B: RoofPlane, near: Vec2): Vec2[] | nu
 
 const st = { planeId: null as string | null };
 
-const planeOf = (app: App, id: string): RoofPlane | undefined => findPlane(app.store.data, id) ?? findCeilingPlane(app.store.data, id);
+const planeOf = (app: App, id: string): RoofPlane | undefined => findPlane(app.store.data, id);
 
 registerTool({
   id: 'edit-roof-join',
@@ -88,8 +88,7 @@ registerTool({
       app.setTool('select');
       return;
     }
-    const kind = findPlane(app.store.data, A.id) ? 'roof' : 'ceiling';
-    const pool = (kind === 'roof' ? app.store.data.roofPlanes : app.store.data.ceilingPlanes) ?? [];
+    const pool = app.store.data.roofPlanes ?? [];
     const B = pool.filter((p) => p.id !== A.id && !p.dormerId && p.levelId === A.levelId && insideOrOn(e.p, p.outline, 2)).sort((x, y) => y.baseHeight - x.baseHeight)[0];
     if (!B) {
       app.ui.toast('Click inside the roof plane to join to.', 'info');
@@ -103,7 +102,7 @@ registerTool({
     editPlane(app, A.id, (p) => (p.outline = outline));
     const id = A.id;
     app.setTool('select');
-    app.select({ type: kind === 'roof' ? 'roofPlane' : 'ceilingPlane', id });
+    app.select({ type: 'roofPlane', id });
   },
   keyDown(app, e) {
     if (e.key === 'Escape') {
@@ -119,7 +118,7 @@ registerEditTool({
   label: 'Join Roof Planes',
   icon: 'roofs.join',
   order: 310,
-  types: ['roofPlane', 'ceilingPlane'],
+  types: ['roofPlane'],
   multi: false,
   views: ['plan'],
   description: 'Extend or trim the selected roof plane to meet another one: click Join Roof Planes, then the other plane.',

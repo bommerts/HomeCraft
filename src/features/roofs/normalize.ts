@@ -51,11 +51,6 @@ registerMigration((d) => {
     }));
   }
   if (s.autoRoof === undefined) s.autoRoof = false;
-  if (raw.ceilingPlanes !== undefined) {
-    d.ceilingPlanes = Array.isArray(raw.ceilingPlanes)
-      ? (raw.ceilingPlanes as unknown[]).filter(validPlane).map((p) => ({ ...p, baseB: isPt(p.baseB) ? p.baseB : { x: p.baseA.x + p.up.y, y: p.baseA.y - p.up.x }, thickness: finite(p.thickness) ? p.thickness : 7.25 }))
-      : [];
-  }
   if (raw.gableLines !== undefined) d.gableLines = Array.isArray(raw.gableLines) ? (raw.gableLines as GableLine[]).filter((g) => g && typeof g.id === 'string' && typeof g.levelId === 'string' && isPt(g.a) && isPt(g.b)) : [];
   if (raw.skylights !== undefined) d.skylights = Array.isArray(raw.skylights) ? (raw.skylights as Skylight[]).filter((x) => x && typeof x.id === 'string' && isPt(x.center)) : [];
   if (raw.dormers !== undefined) d.dormers = Array.isArray(raw.dormers) ? (raw.dormers as Dormer[]).filter((x) => x && typeof x.id === 'string' && isPt(x.at)) : [];
@@ -150,7 +145,6 @@ registerNormalizer((d) => {
   const levelIds = new Set(d.levels.map((l) => l.id));
   if (!Array.isArray(d.roofPlanes)) d.roofPlanes = [];
   d.roofPlanes = d.roofPlanes.filter((p) => levelIds.has(p.levelId) && p.outline.length >= 3);
-  if (d.ceilingPlanes) d.ceilingPlanes = d.ceilingPlanes.filter((p) => levelIds.has(p.levelId) && p.outline.length >= 3);
   if (d.gableLines) {
     const openings = new Set(d.openings.map((o) => o.id));
     d.gableLines = d.gableLines.filter((g) => levelIds.has(g.levelId) && (!g.openingId || openings.has(g.openingId)));

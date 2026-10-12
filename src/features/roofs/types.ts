@@ -221,8 +221,6 @@ declare module '../../core/model' {
     skylights?: Skylight[];
     dormers?: Dormer[];
     gableLines?: GableLine[];
-    /** Manually drawn Ceiling Planes (vaulted ceilings), the same shape as roof planes. */
-    ceilingPlanes?: RoofPlane[];
   }
 }
 
@@ -450,4 +448,3 @@ export const roofPlanesOf = (d: PlanData): RoofPlane[] => d.roofPlanes ?? [];
 export const skylightsOf = (d: PlanData): Skylight[] => d.skylights ?? [];
 export const dormersOf = (d: PlanData): Dormer[] => d.dormers ?? [];
 export const gableLinesOf = (d: PlanData): GableLine[] => d.gableLines ?? [];
-export const ceilingPlanesOf = (d: PlanData): RoofPlane[] => d.ceilingPlanes ?? [];

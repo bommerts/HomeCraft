@@ -10,9 +10,8 @@
 //   analysis.ts   eaves / rakes / ridges / hips / valleys of the planes
 //   build3d.ts    slabs, soffits, fascia, caps, gutters, gable wall profiles
 //   draw2d.ts     plan linework and pitch labels
-//   planes.ts     roof and ceiling plane entities, Roof Plane and Ceiling Plane tools
+//   planes.ts     roof plane entities and the Roof Plane tool (Ceiling Planes: features/ceilings/planes.ts)
 //   planespec.ts  Roof Plane Specification panels (planeedit.ts: interlocked heights)
-//   ceilingplanes.ts  Ceiling Planes in plan, 3D and their specification
 //   gablelines.ts Gable/Roof Lines and Gable Over Door/Window; join.ts Join Roof Planes
 //   buildroof.ts  the Build Roof dialog; styles.ts its roof style presets
 //   dialog.ts     Build > Roof commands, Wall Specification > Roof panel, defaults
@@ -22,7 +21,6 @@ import './materials';
 import './normalize';
 import './planes';
 import './planespec';
-import './ceilingplanes';
 import './gablelines';
 import './join';
 import './skylights';
