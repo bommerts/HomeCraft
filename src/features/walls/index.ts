@@ -226,7 +226,12 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const onLine = (l: ThroughWall, q: Vec2, free: boolean): Vec2 => {
     const x = anchor && !free ? lineIntersect(anchor, sub(q, anchor), l.a, l.u) : null;
     const s = dot(sub(x ?? q, l.a), l.u);
-    return round3(add(l.a, scale(l.u, Math.min(l.hi, Math.max(l.lo, s)))));
+    const along = (t: number): Vec2 => round3(add(l.a, scale(l.u, t)));
+    const p = along(Math.min(l.hi, Math.max(l.lo, s)));
+    // Rounding to thousandths can take a point on a slanted wall just past a
+    // limit, where tooShort would refuse it: then it stays a hair inside.
+    const t = dot(sub(p, l.a), l.u);
+    return t < l.lo ? along(l.lo + 1e-3) : t > l.hi ? along(l.hi - 1e-3) : p;
   };
   // Wall ends join other walls within the wall's thickness (Chief: Connecting Walls > Wall Snapping).
   const thick = ends.map((e) => app.store.wall(e.id)!.thickness);

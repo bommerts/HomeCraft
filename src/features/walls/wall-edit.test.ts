@@ -740,6 +740,30 @@ describe('the end of a wall that tees into another', () => {
     }
   });
 
+  it('slides all the way to the end of a diagonal wall it meets, stopping a shortest wall short of it (with or without Ctrl)', async () => {
+    for (const ctrl of [false, true]) {
+      for (const [to, end] of [
+        [P(-150, -150), P(0, 0)],
+        [P(450, 450), P(300, 300)],
+      ]) {
+        const t = await editor();
+        run(t, [P(0, 0), P(300, 300)], { open: true });
+        run(t, [P(150, 150), P(250, 50)], { open: true });
+        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(3);
+        const stem = wallBetween(t, P(150, 150), P(250, 50))!;
+        select(t, stem);
+        t.drag(P(150, 150), to, { steps: 12, ctrl });
+        const s = t.app.store.wall(stem.id)!;
+        const joint = samePoint(s.a, P(250, 50)) ? s.b : s.a;
+        // On the diagonal, 4" (the shortest wall at this zoom) from its end: not left where an earlier move put it.
+        expect(Math.abs(joint.x - joint.y)).toBeLessThan(0.01);
+        expect(dist(joint, end)).toBeGreaterThanOrEqual(4);
+        expect(dist(joint, end)).toBeLessThan(4.01);
+        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(3);
+      }
+    }
+  });
+
   it('leaves two walls that cross where they are (neither is bent)', async () => {
     const t = await editor();
     run(t, [P(0, 120), P(240, 120)], { open: true });
