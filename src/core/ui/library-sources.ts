@@ -171,8 +171,7 @@ export function activateItem(app: App, it: LibItem): void {
   }
   if (it.kind === 'material') {
     setActiveMaterial(app, it.id);
-    if (app.layout === '3d') app.editor.setTool('paint');
-    else app.setTool('paint');
+    app.setTool('paint');
     return;
   }
   const ids = selectedOpenings(app);

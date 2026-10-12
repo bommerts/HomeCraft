@@ -9,6 +9,7 @@
 
 import type { App } from '../app';
 import { commands, toolGroups, tools } from '../registry';
+import { THREE_D_KINDS } from './views-model';
 
 export type ViewType = 'plan' | '3d' | 'layout' | 'materials-list';
 export type ToolbarConfigId = 'default' | 'terrain' | 'extended';
@@ -170,7 +171,8 @@ export const FAMILIES: Record<string, ParentSpec> = {
     family: 'family.floor',
     label: 'Floor',
     children: ['levels.addAbove', 'levels.addBelow', 'levels.delete', 'foundation.build', 'foundation.delete'],
-    defaults: 'floors',
+    // Chief: double-clicking the Floor parent opens the current floor's Floor Defaults.
+    defaults: 'levels.settings',
     icon: 'family.floor',
   },
   framing: { family: 'family.framing', label: 'Framing', children: ['framing.settings', 'beam', 'column', 'framing.plan'], defaults: 'framing' },
@@ -413,7 +415,7 @@ export function activeViewType(app: App, focused?: 'plan' | '3d'): ViewType {
   const views = (app as unknown as { views?: { active?: { kind?: string } | null } }).views;
   const kind = views?.active?.kind;
   if (kind) {
-    if (kind === 'camera' || kind === 'overview') return '3d';
+    if ((THREE_D_KINDS as readonly string[]).includes(kind)) return '3d';
     if (kind === 'layout') return 'layout';
     if (kind === 'materials-list') return 'materials-list';
     return 'plan';

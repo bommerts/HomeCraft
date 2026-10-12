@@ -226,6 +226,8 @@ export interface Tool {
   /** Agent B: longer description for the status bar and Tool Search. */
   description?: string;
   cursor?: string;
+  /** View types the tool works in (default: the plan only). With '3d', choosing it in a 3D tab does not bring the Floor Plan forward. */
+  views?: ('plan' | '3d')[];
   /** Status-bar hint. */
   hint?(app: App): string;
   activate?(app: App): void;

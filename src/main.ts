@@ -13,9 +13,12 @@ import { PlanEditor } from './core/editor2d';
 import { AppFiles } from './core/files';
 import { emptyPlan, PlanStore, samplePlan, setHookErrorReporter, type Level } from './core/model';
 import { LocalPrefs } from './core/prefs';
-import { commands, entityTypes, features, layers, type EntityRef } from './core/registry';
+import { commands, entityTypes, features, layers, tools, type EntityRef } from './core/registry';
 import { Shell } from './core/ui/shell';
-import { windowTitle } from './core/ui/views-model';
+import { is3dKind, windowTitle } from './core/ui/views-model';
+
+/** Tools that work in 3D views as well as the plan (a tool may also say so with `views: ['3d']`). */
+const THREE_D_TOOLS = new Set(['select', 'paint', 'paint-eyedropper']);
 import { View3D } from './core/view3d';
 import './core/materials';
 import './core/catalog';
@@ -104,8 +107,14 @@ class AppImpl implements App {
   }
 
   setTool(id: string): void {
-    // Plan tools work in the Floor Plan: bring its tab forward unless it is on screen.
-    if (!this.views.planVisible()) this.views.activate('plan');
+    // Plan tools work in the Floor Plan: bring its tab forward unless it is on
+    // screen. Select Objects works in every view, and tools that also work in
+    // 3D (the Material Painter) stay in a 3D tab.
+    if (!this.views.planVisible() && id !== 'select') {
+      const kind = this.views.active.kind;
+      const works3d = THREE_D_TOOLS.has(id) || !!tools.get(id)?.views?.includes('3d');
+      if (!(works3d && is3dKind(kind))) this.views.activate('plan');
+    }
     this.editor.setTool(id);
   }
 
@@ -382,16 +391,45 @@ for (const f of features.all()) {
 app.loadInitial();
 
 // Walk-through wiring: the plan becomes a mini-map that follows the walker.
+// While the walk-through tab shows the plan as a mini-map, the plan is
+// centred on the walker at a fixed scale (and follows when the marker nears
+// an edge); the user's own plan viewport comes back when the mini-map goes.
+let minimapSaved: { zoom: number; origin: { x: number; y: number } } | null = null;
+const minimapShowing = (): boolean => !!document.querySelector('.vt-tile.vt-minimap');
+const restorePlanViewport = (): void => {
+  if (!minimapSaved || minimapShowing()) return;
+  app.editor.zoom = minimapSaved.zoom;
+  app.editor.origin = minimapSaved.origin;
+  minimapSaved = null;
+  app.editor.requestDraw();
+};
 app.view3d.onWalkerMove = (p, heading, levelId) => {
   app.editor.cameraMarker = p ? { p, heading } : null;
   if (levelId && levelId !== app.levelId) app.setLevel(levelId);
-  app.editor.requestDraw();
+  const ed = app.editor;
+  const canvas = $<HTMLCanvasElement>('#plan-canvas');
+  if (p && minimapShowing() && canvas.clientWidth > 0) {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    let recentre = false;
+    if (!minimapSaved) {
+      minimapSaved = { zoom: ed.zoom, origin: { ...ed.origin } };
+      ed.zoom = 0.5; // about 37' across the 220 px mini-map
+      recentre = true;
+    }
+    const sp = ed.planToScreen(p);
+    if (recentre || sp.x < w * 0.2 || sp.x > w * 0.8 || sp.y < h * 0.2 || sp.y > h * 0.8) ed.origin = { x: p.x - w / 2 / ed.zoom, y: p.y - h / 2 / ed.zoom };
+  } else restorePlanViewport();
+  ed.requestDraw();
 };
+/** The walk-through tab is the active view and the 3D view is walking (not a camera view opened from it). */
+const walkTabActive = (): boolean => app.views.active.kind === 'walk' && app.view3d.mode === 'walk';
 app.view3d.onLockChange = (locked) => {
-  $('#walk-hint').hidden = locked || app.layout !== 'walk' || app.view3d.lockUnavailable;
+  $('#walk-hint').hidden = locked || !walkTabActive() || app.view3d.lockUnavailable;
 };
 app.views.onChange(() => {
-  $('#walk-hint').hidden = app.layout !== 'walk' || app.view3d.look.isLocked || app.view3d.lockUnavailable;
+  restorePlanViewport();
+  $('#walk-hint').hidden = !walkTabActive() || app.view3d.look.isLocked || app.view3d.lockUnavailable;
   app.updateTitle();
 });
 app.view3d.onLockError = () => {

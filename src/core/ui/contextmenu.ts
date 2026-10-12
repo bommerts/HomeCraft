@@ -330,10 +330,8 @@ export function planContextClick(app: App, screenClient: { x: number; y: number 
   let refs: EntityRef[] = [];
   if (hit) {
     const already = app.selection.some((r) => r.type === hit.type && r.id === hit.id);
-    if (!already) {
-      if (app.tool !== 'select') app.setTool('select');
-      app.select(hit);
-    }
+    // Chief: a right-click selects the object whatever tool is active, and the tool stays active.
+    if (!already) app.select(hit);
     refs = app.selection;
   }
   openContextMenu(app, refs.length ? refs : null, screenClient, 'plan');
@@ -370,7 +368,8 @@ export function install3dContextMenu(app: App): void {
   el.addEventListener('pointerup', (e) => {
     const d = down;
     down = null;
-    if (!d || e.button !== 2 || app.view3d.mode !== 'orbit') return;
+    // Every 3D view (overview, camera, walk, elevation): not while the walker holds the pointer.
+    if (!d || e.button !== 2 || document.pointerLockElement) return;
     if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) return;
     const ref = pick3dRef(app, e.clientX, e.clientY);
     if (ref && !app.selection.some((r) => r.type === ref.type && r.id === ref.id)) app.select(ref);

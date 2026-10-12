@@ -84,7 +84,10 @@ describe('toolbar layout', () => {
     expect(layout.activeViewType(app('split'), 'plan')).toBe('plan');
     expect(layout.activeViewType(app('layout'))).toBe('layout');
     expect(layout.activeViewType(app('plan', 'overview'))).toBe('3d');
-    expect(layout.activeViewType(app('plan', 'elevation'))).toBe('plan');
+    // Every 3D view kind shows the 3D toolbar row (Chief: toolbars belong to view types).
+    for (const k of ['camera', 'overview', 'elevation', 'walk', 'raytrace']) expect(layout.activeViewType(app('plan', k)), k).toBe('3d');
+    expect(layout.activeViewType(app('plan', 'plan'))).toBe('plan');
+    expect(layout.activeViewType(app('plan', 'materials-list'))).toBe('materials-list');
   });
 });
 

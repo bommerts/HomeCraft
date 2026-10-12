@@ -9,7 +9,7 @@
 // on a toolbar opens the Toolbars / Toolbar Configurations menu.
 
 import type { App } from '../app';
-import { commands, tools, workspaceViews } from '../registry';
+import { commands, defaultsSections, tools, workspaceViews } from '../registry';
 import {
   activeViewType,
   CONFIGS,
@@ -29,7 +29,7 @@ import {
 } from './chief-toolbars';
 import { focusedView, onFocusedViewChange } from './chief-commands';
 import { withHotkey, hotkeyText } from './chief-hotkeys';
-import { openDefaults as openDefaultSettings } from './defaults-dialog';
+import { openDefaults as openDefaultSettings, openDefaultsSection } from './defaults-dialog';
 import { installChiefUi, setToolbar, statusHelp } from './chief-ui';
 import { openContextMenu, type MenuEntry } from './contextmenu';
 import { iconFor } from './icons';
@@ -181,6 +181,10 @@ export const SIDE_WINDOW_BUTTONS: Readonly<Record<string, string>> = {
   'panel.layers': 'layers',
 };
 
+function viewsOf(app: App): App['views'] | undefined {
+  return (app as Partial<App>).views;
+}
+
 function sideWindowsOf(app: App): App['ui']['sideWindows'] | undefined {
   return (app.ui as Partial<App['ui']>).sideWindows;
 }
@@ -249,6 +253,8 @@ export class Toolbar {
     window.addEventListener('blur', () => this.closeFlyout());
     window.addEventListener('resize', () => this.closeFlyout());
     onFocusedViewChange(() => this.refresh());
+    // Tabs opening, closing or switching: the view type (row 2) and the Select Current Tab list follow.
+    viewsOf(app)?.onChange(() => this.refresh());
   }
 
   /** Toolbar Configuration (Default, Terrain, Extended). */
@@ -463,12 +469,18 @@ export class Toolbar {
     return wrap;
   }
 
-  /** Double-click a parent: its defaults dialog (a command), else Default Settings filtered to the family. */
+  /**
+   * Double-click a parent button or one of its tools: the family's defaults
+   * dialog directly (a command such as Cabinet Defaults or Floor Defaults,
+   * else the Default Settings section, e.g. Door Defaults), else Default
+   * Settings with the family selected.
+   */
   private openDefaults(spec: ParentSpec): void {
     this.closeFlyout();
     const d = spec.defaults;
     if (d && commands.get(d)) this.app.runCommand(d);
-    else openDefaultSettings(spec.label, this.app);
+    else if (d && defaultsSections.get(d)) openDefaultsSection(d, this.app);
+    else openDefaultSettings(d ?? spec.label, this.app);
   }
 
   private openFlyout(anchor: HTMLElement, spec: ParentSpec): void {
@@ -564,7 +576,7 @@ export class Toolbar {
           ...levels.map((l) => ({ label: l.name, radio: true, checked: l.id === app.levelId, run: () => app.setLevel(l.id) })),
           { separator: true },
           { label: 'Build New Floor…', icon: 'levels.addAbove', command: 'levels.addAbove' },
-          { label: 'Floor Settings…', icon: 'levels.settings', command: 'levels.settings' },
+          { label: 'Floor Defaults…', icon: 'levels.settings', command: 'levels.settings' },
         ]);
       });
       this.hoverHelp(b, 'levels.change');
@@ -585,10 +597,13 @@ export class Toolbar {
         app.ui.refreshPanels();
       });
     } else {
+      // X18's Select Current Tab: every open view window; choosing one activates it.
       sel.title = 'Select Current Tab';
       sel.addEventListener('change', () => {
         sel.blur();
-        app.setLayout(sel.value);
+        const views = viewsOf(app);
+        if (views) views.activate(sel.value);
+        else app.setLayout(sel.value);
       });
     }
     this.controls.push({ kind: c.control, el: sel });
@@ -613,24 +628,20 @@ export class Toolbar {
         const sig = d.layerSets.map((s) => `${s.id}:${s.name}`).join('|');
         if (sel.dataset.sig !== sig) {
           sel.dataset.sig = sig;
-          sel.replaceChildren(...d.layerSets.map((s) => option(s.id, s.name)));
+          // The same "… Plan View" names as the tab title and the Project Browser.
+          sel.replaceChildren(...d.layerSets.map((s) => option(s.id, /view$/i.test(s.name) ? s.name : `${s.name} View`)));
         }
         sel.value = d.activeLayerSet;
       } else if (c.kind === 'viewTab') {
         const sel = c.el as HTMLSelectElement;
-        const views = [
-          option('plan', 'Floor Plan'),
-          option('split', 'Floor Plan | 3D (Tiled)'),
-          option('3d', 'Perspective Full Overview'),
-          option('walk', 'Full Camera (Walkthrough)'),
-          ...workspaceViews.sorted().map((v) => option(v.id, v.label)),
-        ];
-        const sig = views.map((o) => o.value).join('|');
+        const views = viewsOf(app);
+        const list = views ? views.list() : [];
+        const sig = list.map((v) => `${v.id}:${v.title}`).join('|');
         if (sel.dataset.sig !== sig) {
           sel.dataset.sig = sig;
-          sel.replaceChildren(...views);
+          sel.replaceChildren(...list.map((v) => option(v.id, v.title)));
         }
-        sel.value = app.layout;
+        if (views) sel.value = views.active.id;
       }
     }
   }

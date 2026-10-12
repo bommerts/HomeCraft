@@ -290,8 +290,20 @@
   height: 220px;
   z-index: 3;
   border: 1px solid var(--chrome-border, #c8c8c8);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
   pointer-events: none;
+}
+
+.vt-tile.vt-minimap::after {
+  content: 'Floor Plan';
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 1px 6px;
+  font-size: 11px;
+  color: var(--text-muted, #555);
+  background: var(--chrome, #f0f0f0);
+  border-right: 1px solid var(--chrome-border, #c8c8c8);
+  border-bottom: 1px solid var(--chrome-border, #c8c8c8);
 }
 
 .vt-select-window {

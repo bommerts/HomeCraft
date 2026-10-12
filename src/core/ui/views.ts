@@ -486,7 +486,10 @@ export class ViewManager implements Views {
       return;
     }
     this.lastTransient = false;
-    if (cur?.fresh) {
+    // A camera or elevation asked for while walking gets its own tab (never replayed into the walk tab):
+    // replay it there, which ends the walk first.
+    const fromWalk = this.app.view3d.mode === 'walk' && d.type !== 'walk';
+    if (cur?.fresh && !fromWalk) {
       cur.desc = d;
       cur.rt = false;
       cur.fresh = false;
@@ -496,13 +499,15 @@ export class ViewManager implements Views {
       this.activate(cur.id);
       return;
     }
+    // Chief: every 3D tool opens a new view window. Only a saved view (opened
+    // from the Project Browser or the Window menu) brings its existing tab back.
     const key = descKey(d);
-    let t = this.order.map((id) => this.tab(id)).find((x) => x.desc && !x.rt && descKey(x.desc) === key);
+    let t = d.type === 'saved' ? this.order.map((id) => this.tab(id)).find((x) => x.desc && !x.rt && descKey(x.desc) === key) : undefined;
     if (!t) {
       t = this.make3dTab(d, false);
       this.addTab(t);
     }
-    this.switch3d(t, false);
+    this.switch3d(t, fromWalk);
     this.activate(t.id);
   }
 
@@ -616,7 +621,21 @@ export class ViewManager implements Views {
   }
 
   private info(t: Tab): ViewTabInfo {
-    const { typeLabel, name } = this.labels(t);
+    const { typeLabel: baseType, name: base } = this.labels(t);
+    let typeLabel = baseType;
+    // Several unsaved views of one type are numbered, as in Chief ("Perspective Full Overview 2").
+    let name = base;
+    if (t.desc && t.desc.type !== 'saved') {
+      const same = this.order.filter((id) => {
+        const o = this.tabs.get(id);
+        if (!o?.desc || o.desc.type === 'saved') return false;
+        const l = this.labels(o);
+        return l.typeLabel === baseType && l.name === base;
+      });
+      const n = same.indexOf(t.id) + 1;
+      if (n > 1 && base) name = `${base} ${n}`;
+      else if (n > 1) typeLabel = `${baseType} ${n}`;
+    }
     return {
       id: t.id,
       kind: t.kind,
@@ -924,7 +943,15 @@ export class ViewManager implements Views {
   private tabMenu(id: string, x: number, y: number): void {
     const t = this.tab(id);
     const items: PopItem[] = [
-      { label: 'Close View', hint: 'Ctrl+W', disabled: id === PLAN, run: () => this.close(id) },
+      { label: 'Close View', hint: 'Ctrl+W', icon: 'window.closeView', disabled: id === PLAN, run: () => this.close(id) },
+      {
+        label: 'Close All But This',
+        disabled: !this.order.some((v) => v !== id && v !== PLAN),
+        run: () => {
+          for (const v of [...this.order]) if (v !== id && v !== PLAN) this.close(v);
+          this.activate(id);
+        },
+      },
       { label: 'Close All 3D Views', disabled: !this.order.some((v) => !!this.tab(v).desc), run: () => this.closeAll(true) },
       { label: 'Close All Views', disabled: this.order.length < 2, run: () => this.closeAll() },
       { label: 'Tab Windows', separator: true, checked: this._tiling === 'tabs', run: () => this.untile() },
@@ -997,7 +1024,14 @@ export class ViewManager implements Views {
     };
     override('view.plan', { checked: () => this.activeId === PLAN, run: () => this.activate(PLAN) });
     override('view.split', { checked: () => this._tiling === 'v', run: () => void this.setLayout('split') });
-    override('view.3d', { checked: () => this.tab(this.activeId).desc?.type === 'overview', run: () => void this.open('overview') });
+    // The overview tools generate a new overview window each time (Chief [M p.1153]).
+    const newOverview = (): void => {
+      const t = this.make3dTab({ type: 'overview' }, false);
+      this.addTab(t);
+      this.activate(t.id);
+    };
+    override('view.3d', { checked: () => this.tab(this.activeId).desc?.type === 'overview', run: newOverview });
+    override('cameras.perspectiveOverview', { run: newOverview });
     override('view.walk', {
       checked: () => this.tab(this.activeId).desc?.type === 'walk',
       run: () => {

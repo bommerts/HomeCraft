@@ -16,6 +16,7 @@
 // "Annotate"...) onto this tree, so features never vanish.
 
 import type { App } from '../app';
+import { THREE_D_KINDS } from './views-model';
 
 export interface ItemSpec {
   kind: 'item';
@@ -92,10 +93,10 @@ function activeKind(app: App): string {
   return 'plan';
 }
 
-/** A camera, overview or elevation tab (or our 3D / walk layouts) is active. */
+/** A camera, overview, elevation, walk-through or ray-trace tab (or our 3D / walk layouts) is active. */
 export function is3dActive(app: App): boolean {
   const k = activeKind(app);
-  return k === 'camera' || k === 'overview' || k === 'elevation' || k === '3d';
+  return k === '3d' || (THREE_D_KINDS as readonly string[]).includes(k);
 }
 
 export function isLayoutActive(app: App): boolean {

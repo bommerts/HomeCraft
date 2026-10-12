@@ -69,8 +69,9 @@ export function isRayTracing(app: App): boolean {
 
 /** The camera-view state the 3D view is in now; null while a transient view (playback, VR) runs. */
 export function currentDesc(app: App): ViewDesc | null {
-  if (app.view3d.mode === 'walk') return { type: 'walk' };
   const a: ActiveView | null | undefined = runtime()?.views.active;
+  // A camera or elevation opened while walking is that view, not the walk-through.
+  if (app.view3d.mode === 'walk' && (!a || a.kind === 'playback' || a.kind === 'vr')) return { type: 'walk' };
   if (!a) return { type: 'overview' };
   if (a.kind === 'playback' || a.kind === 'vr') return null;
   if (a.camId) return { type: 'saved', camId: a.camId };
