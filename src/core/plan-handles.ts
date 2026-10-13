@@ -16,7 +16,7 @@
 
 import type { App } from './app';
 import type { EntityRef } from './drawing';
-import { add, dist, dot, norm, perp, scale, sub, v, type Vec2 } from './geometry';
+import { add, dist, dot, norm, perp, scale, sub, teePoints, v, type Vec2 } from './geometry';
 import { clampOpening, wallDir, wallLength, type PlanData } from './model';
 import { entityTypes, type DragSession, type Handle } from './registry';
 
@@ -155,10 +155,18 @@ function openingLimits(d: PlanData, id: string): { lo: number; hi: number } | nu
   const o = d.openings.find((x) => x.id === id);
   const w = o && d.walls.find((x) => x.id === o.wallId);
   if (!o || !w) return null;
-  const L = wallLength(w);
-  const margin = Math.min(w.thickness / 2 + 1, L / 4);
-  let lo = margin;
-  let hi = L - margin;
+  // Not past a T-junction (another wall ending on this one's middle): stop as at the end of a piece split there.
+  let s0 = 0;
+  let s1 = wallLength(w);
+  const u = wallDir(w);
+  for (const p of teePoints(d.walls.filter((x) => x.levelId === w.levelId)).get(w.id) ?? []) {
+    const s = dot(sub(p, w.a), u);
+    if (s < o.offset) s0 = Math.max(s0, s);
+    else s1 = Math.min(s1, s);
+  }
+  const margin = Math.min(w.thickness / 2 + 1, (s1 - s0) / 4);
+  let lo = s0 + margin;
+  let hi = s1 - margin;
   for (const q of d.openings) {
     if (q.wallId !== w.id || q.id === id) continue;
     const q0 = q.offset - q.width / 2 - OPENING_GAP;

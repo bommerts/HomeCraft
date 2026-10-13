@@ -1538,13 +1538,24 @@ export function ensureRoomTag(d: PlanData, room: Room): RoomTag {
   return tag;
 }
 
-export function clampOpening(w: Wall, o: Opening): void {
-  const L = wallLength(w);
+/**
+ * Keep an opening inside its wall, clear of the wall's ends and under its
+ * top. `span` (distances from end a; default the whole wall) is the stretch
+ * it keeps to on a wall other walls end on (T-junctions, features/openings
+ * tees.ts): there it stops short of the T's and under a raked top where the
+ * stretch starts, as on the piece of a wall split there.
+ */
+export function clampOpening(w: Wall, o: Opening, span?: { s0: number; s1: number }): void {
+  const s0 = span?.s0 ?? 0;
+  const s1 = span?.s1 ?? wallLength(w);
+  const L = s1 - s0;
   const margin = Math.min(w.thickness / 2 + 1, L / 4);
   o.width = Math.min(o.width, L - 2 * margin);
-  o.offset = Math.max(margin + o.width / 2, Math.min(L - margin - o.width / 2, o.offset));
-  o.height = Math.max(1, Math.min(o.height, w.height - o.sill));
-  o.sill = Math.max(0, Math.min(o.sill, w.height - 1));
+  o.offset = Math.max(s0 + margin + o.width / 2, Math.min(s1 - margin - o.width / 2, o.offset));
+  const hb = (w as RakedWall).heightB;
+  const top = s0 > 0 && typeof hb === 'number' && Number.isFinite(hb) ? Math.round((w.height + ((hb - w.height) * s0) / wallLength(w)) * 1000) / 1000 : w.height;
+  o.height = Math.max(1, Math.min(o.height, top - o.sill));
+  o.sill = Math.max(0, Math.min(o.sill, top - 1));
 }
 
 // ---------------------------------------------------------------------------

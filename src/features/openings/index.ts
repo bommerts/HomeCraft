@@ -6,8 +6,8 @@
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { Build3DContext, MeshMeta, OpeningFrame, OpeningStyle, PropSection } from '../../core/registry';
-import { add, closestOnSegment, dot, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { clampOpening, clone, deleteOpening, newId, pointOnWall, wallDir, wallLength, type Opening, type OpeningKind, type PlanData, type Wall } from '../../core/model';
+import { add, closestOnSegment, cross, dot, perp, scale, sub, teePoints, type Vec2 } from '../../core/geometry';
+import { clampOpening, clone, deleteOpening, newId, pointOnWall, registerNormalizer, wallDir, type Opening, type OpeningKind, type PlanData, type Wall } from '../../core/model';
 import {
   openingStyles,
   wallKindOf,
@@ -23,6 +23,9 @@ import {
 } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { DrawingBuilder } from '../../core/drawing';
+import { openingSpan, roundAlong, spanTop, teeSpan, wallSpans, wallTees, type WallSpan } from './tees';
+
+export { openingSpan, spanTop, teeSpan, wallSpans, wallTees, type WallSpan } from './tees';
 
 registerLayer({ id: 'doors', name: 'Doors', group: 'Architectural', order: 40, has3d: true });
 registerLayer({ id: 'windows', name: 'Windows', group: 'Architectural', order: 41, has3d: true });
@@ -69,16 +72,18 @@ const OPENING_GAP = 2;
  * The center offset nearest `want` where an opening of `width` fits on wall
  * `w` inside the wall's end margins without overlapping the wall's other
  * openings (keeping OPENING_GAP between them). Null when there is no room.
+ * With `span` (tees.ts: the stretch between the T-junctions around the
+ * opening), only within that stretch, its ends kept clear like a wall's.
  */
-export function freeOffset(w: Wall, openings: Opening[], width: number, want: number, exceptId?: string): number | null {
-  const L = wallLength(w);
-  const margin = Math.min(w.thickness / 2 + 1, L / 4);
-  const lo = margin + width / 2;
-  const hi = L - margin - width / 2;
+export function freeOffset(w: Wall, openings: Opening[], width: number, want: number, exceptId?: string, span?: WallSpan): number | null {
+  const { s0, s1 } = span ?? teeSpan(w, [], want);
+  const margin = Math.min(w.thickness / 2 + 1, (s1 - s0) / 4);
+  const lo = s0 + margin + width / 2;
+  const hi = s1 - margin - width / 2;
   if (hi < lo - 1e-6) return null;
   let free: [number, number][] = [[lo, Math.max(lo, hi)]];
   for (const o of openings) {
-    if (o.wallId !== w.id || o.id === exceptId) continue;
+    if (o.wallId !== w.id || o.id === exceptId || (span && (o.offset < s0 || o.offset > s1))) continue;
     const a = o.offset - (o.width + width) / 2 - OPENING_GAP;
     const b = o.offset + (o.width + width) / 2 + OPENING_GAP;
     free = free.flatMap(([s, e]): [number, number][] => {
@@ -105,21 +110,61 @@ function overridesOf(d: PlanData, id: string): Record<string, string> {
   return out;
 }
 
-/** Nearest opening-capable wall on a level within maxD of p. */
-function nearestWall(app: App, levelId: string, p: Vec2, maxD: number): { wall: Wall; point: Vec2; d: number } | null {
-  let best: { wall: Wall; point: Vec2; d: number } | null = null;
-  for (const w of app.store.wallsOn(levelId)) {
-    if (!hostsOpenings(w)) continue;
-    const c = closestOnSegment(p, w.a, w.b);
+/** A wall and the stretch of it a door or window keeps to (the whole wall, or the part between T-junctions). */
+interface Piece {
+  wall: Wall;
+  span: WallSpan;
+}
+
+/**
+ * Nearest opening-capable wall stretch on a level within maxD (plus half its
+ * thickness) of p. Beyond a corner, where both walls are as near, the one
+ * whose line p is nearer to (not the one stored first).
+ */
+function nearestPiece(walls: readonly Wall[], levelId: string, p: Vec2, maxD: number): (Piece & { point: Vec2; d: number }) | null {
+  let best: (Piece & { point: Vec2; d: number; line: number }) | null = null;
+  for (const w of walls) {
+    if (w.levelId !== levelId || !hostsOpenings(w)) continue;
     const limit = maxD + w.thickness / 2;
-    if (c.d < limit && (!best || c.d < best.d)) best = { wall: w, point: c.point, d: c.d };
+    if (closestOnSegment(p, w.a, w.b).d >= limit) continue;
+    const line = Math.abs(cross(wallDir(w), sub(p, w.a)));
+    for (const span of wallSpans(w, wallTees(walls, w))) {
+      const c = closestOnSegment(p, pointOnWall(w, span.s0), pointOnWall(w, span.s1));
+      if (c.d >= limit || (best && (c.d > best.d + 1e-6 || (c.d > best.d - 1e-6 && line > best.line - 1e-6)))) continue;
+      best = { wall: w, span, point: c.point, d: c.d, line };
+    }
   }
   return best;
 }
 
-function fits(w: Wall, width: number): boolean {
-  return wallLength(w) >= width + w.thickness + 2;
+/** Is the wall (or its stretch `span`) long enough for an opening this wide? */
+function fits(w: Wall, width: number, span: WallSpan = teeSpan(w, [], 0)): boolean {
+  return span.s1 - span.s0 >= width + w.thickness + 2;
 }
+
+/** Where along wall w the cursor at p is, in whole inches from the stretch's start. */
+const alongAt = (w: Wall, span: WallSpan, p: Vec2): number => roundAlong(span, dot(sub(p, w.a), wallDir(w)));
+
+// A wall ending on a door's or window's wall (drawn or moved there) pushes the
+// opening off the T into the stretch its centre is in, narrowing it to fit,
+// as splitting the wall there does; one left 1" wide or less goes, as in core.
+registerNormalizer((d) => {
+  const walls = new Map(d.walls.map((w) => [w.id, w]));
+  const levels = new Map<string, Map<string, Vec2[]>>();
+  let narrowed = false;
+  for (const o of d.openings) {
+    const w = walls.get(o.wallId);
+    if (!w) continue;
+    let tees = levels.get(w.levelId);
+    if (!tees) levels.set(w.levelId, (tees = teePoints(d.walls.filter((x) => x.levelId === w.levelId))));
+    const pts = tees.get(w.id);
+    if (!pts) continue;
+    const u = wallDir(w);
+    clampOpening(w, o, teeSpan(w, pts.map((p) => dot(sub(p, w.a), u)), o.offset));
+    if (o.width <= 1) narrowed = true;
+  }
+  if (narrowed) d.openings = d.openings.filter((o) => o.width > 1);
+});
 
 // ---------------------------------------------------------------------------
 // Entity type
@@ -140,8 +185,9 @@ registerEntityType({
     if (moving.some((r) => r.type === 'wall' && r.id === o.wallId)) return;
     const w = d.walls.find((x) => x.id === o.wallId);
     if (!w) return;
+    const span = openingSpan(d.walls, w, o.offset);
     o.offset += dot(delta, wallDir(w));
-    clampOpening(w, o);
+    clampOpening(w, o, span);
   },
   copy(app, id, selection) {
     const o = app.store.opening(id);
@@ -154,18 +200,12 @@ registerEntityType({
   paste(d, data, levelId, delta) {
     const src = data as { opening: Opening; at: Vec2; materials?: Record<string, string> };
     if (!src?.opening) return null;
-    const p = add(src.at, delta);
-    let best: { w: Wall; c: Vec2; dd: number } | null = null;
-    for (const w of d.walls) {
-      if (w.levelId !== levelId || !hostsOpenings(w)) continue;
-      const c = closestOnSegment(p, w.a, w.b);
-      if (c.d < 24 + w.thickness / 2 && (!best || c.d < best.dd)) best = { w, c: c.point, dd: c.d };
-    }
-    if (!best || !fits(best.w, src.opening.width)) return null;
-    const offset = freeOffset(best.w, d.openings, src.opening.width, dot(sub(best.c, best.w.a), wallDir(best.w)));
+    const best = nearestPiece(d.walls, levelId, add(src.at, delta), 24);
+    if (!best || !fits(best.wall, src.opening.width, best.span)) return null;
+    const offset = freeOffset(best.wall, d.openings, src.opening.width, dot(sub(best.point, best.wall.a), wallDir(best.wall)), undefined, best.span);
     if (offset === null) return null;
-    const o: Opening = { ...clone(src.opening), id: newId('o'), wallId: best.w.id, offset };
-    clampOpening(best.w, o);
+    const o: Opening = { ...clone(src.opening), id: newId('o'), wallId: best.wall.id, offset };
+    clampOpening(best.wall, o, best.span);
     d.openings.push(o);
     for (const [slot, m] of Object.entries(src.materials ?? {})) d.materials[`${o.id}:${slot}`] = m;
     return o.id;
@@ -181,21 +221,22 @@ registerEntityType({
         const o = findOpening(d, id);
         if (!o) return;
         let w = d.walls.find((x) => x.id === o.wallId)!;
-        // Hop to another wall when the cursor is clearly nearer to it (and there is room).
-        const near = nearestWall(app, levelId, p, 12);
-        if (near && near.wall.id !== w.id && fits(near.wall, o.width)) {
-          const cur = closestOnSegment(p, w.a, w.b).d;
-          const there = freeOffset(near.wall, d.openings, o.width, Math.round(dot(sub(p, near.wall.a), wallDir(near.wall))), o.id);
+        let span = openingSpan(d.walls, w, o.offset);
+        // Hop to another wall, or past a T-junction along this one, when the cursor is clearly nearer to it (and there is room).
+        const near = nearestPiece(d.walls, levelId, p, 12);
+        if (near && (near.wall.id !== w.id || near.span.s0 !== span.s0) && fits(near.wall, o.width, near.span)) {
+          const cur = closestOnSegment(p, pointOnWall(w, span.s0), pointOnWall(w, span.s1)).d;
+          const there = freeOffset(near.wall, d.openings, o.width, alongAt(near.wall, near.span, p), o.id, near.span);
           if (near.d + 2 < cur && there !== null) {
             o.wallId = near.wall.id;
-            w = d.walls.find((x) => x.id === near.wall.id)!;
+            w = near.wall;
+            span = near.span;
           }
         }
-        // Slide along the wall, stopping short of other doors and windows.
-        const want = Math.round(dot(sub(p, w.a), wallDir(w)));
-        const at = freeOffset(w, d.openings, o.width, want, o.id);
+        // Slide along the wall, stopping short of other doors and windows and of T-junctions.
+        const at = freeOffset(w, d.openings, o.width, alongAt(w, span, p), o.id, span);
         if (at !== null) o.offset = at;
-        clampOpening(w, o);
+        clampOpening(w, o, span);
       },
     };
   },
@@ -258,10 +299,11 @@ registerProps({
           const x = findOpening(d, o.id);
           const w = x && d.walls.find((ww) => ww.id === x.wallId);
           if (!x || !w) return;
+          const span = openingSpan(d.walls, w, x.offset);
           fn(x);
-          clampOpening(w, x);
-          // A wider opening may shift along the wall, but never over another one.
-          const at = freeOffset(w, d.openings, x.width, x.offset, x.id);
+          clampOpening(w, x, span);
+          // A wider opening may shift along the wall, but never over another one or past a T-junction.
+          const at = freeOffset(w, d.openings, x.width, x.offset, x.id, span);
           if (at === null) throw overlap;
           x.offset = at;
         });
@@ -582,6 +624,8 @@ export interface PlacementToolSpec {
 interface Candidate {
   o: Opening;
   wall: Wall;
+  /** The stretch of the wall the opening goes in (between the T-junctions around it). */
+  span: WallSpan;
   plan: PlacementPlan;
   /** Fits on the wall without overlapping another opening. */
   ok: boolean;
@@ -643,9 +687,9 @@ function openingUnder(app: App, w: Wall, along: number, d: number): Opening | un
 export function placementCandidate(app: App, toolId: string, p: Vec2): Candidate | null {
   const st = placeStates.get(toolId);
   if (!st) return null;
-  const hit = nearestWall(app, app.levelId, p, 24 / Math.max(app.editor.zoom, 0.05) + 6);
+  const hit = nearestPiece(app.store.data.walls, app.levelId, p, 24 / Math.max(app.editor.zoom, 0.05) + 6);
   if (!hit) return null;
-  const w = hit.wall;
+  const { wall: w, span } = hit;
   const u = wallDir(w);
   const n = perp(u);
   const along = dot(sub(hit.point, w.a), u);
@@ -659,19 +703,19 @@ export function placementCandidate(app: App, toolId: string, p: Vec2): Candidate
   if (under) {
     // Chief: a library door clicked on a doorway (or another door) goes into it.
     const fill = st.spec.style === null && plan.kind !== 'window' && under.kind !== 'window';
-    if (!fill) return { o: under, wall: w, plan, ok: false, select: under.id };
+    if (!fill) return { o: under, wall: w, span, plan, ok: false, select: under.id };
     const o: Opening = { ...clone(under), ...(plan.extra ?? {}), kind: plan.kind, style: plan.style, sill: under.kind === 'window' ? 0 : under.sill };
     if (o.kind === 'door' && under.kind !== 'door') {
       if (side < 0) o.swingRight = true;
       else delete o.swingRight;
     }
-    return { o, wall: w, plan, ok: true, replace: under.id };
+    return { o, wall: w, span, plan, ok: true, replace: under.id };
   }
-  const free = fits(w, width) ? freeOffset(w, app.store.data.openings, width, Math.round(along)) : null;
+  const free = fits(w, width, span) ? freeOffset(w, app.store.data.openings, width, roundAlong(span, along), undefined, span) : null;
   const o: Opening = { ...(plan.extra ?? {}), id: 'preview', wallId: w.id, kind: plan.kind, style: plan.style, offset: free ?? along, width, height, sill };
   if (o.kind === 'door' && side < 0) o.swingRight = true;
-  o.height = Math.max(6, Math.min(o.height, w.height - o.sill - 2));
-  return { o, wall: w, plan, ok: free !== null };
+  o.height = Math.max(6, Math.min(o.height, spanTop(w, span) - o.sill - 2));
+  return { o, wall: w, span, plan, ok: free !== null };
 }
 
 /** Pressed and dragged: the hinge goes to the jamb the cursor moves toward, the swing to its side (Chief). */
@@ -790,7 +834,7 @@ export function registerPlacementTool(spec: PlacementToolSpec): void {
         return;
       }
       if (!c.replace) {
-        if (!fits(c.wall, c.o.width)) {
+        if (!fits(c.wall, c.o.width, c.span)) {
           app.ui.toast(`That wall is too short for a ${formatLength(c.o.width)} ${c.plan.label.toLowerCase()}.`);
           return;
         }
@@ -822,7 +866,7 @@ export function registerPlacementTool(spec: PlacementToolSpec): void {
         app.store.commit((d) => {
           const w = d.walls.find((x) => x.id === c.wall.id);
           if (!w) return;
-          clampOpening(w, add2);
+          clampOpening(w, add2, c.span);
           d.openings.push(add2);
         });
       }
