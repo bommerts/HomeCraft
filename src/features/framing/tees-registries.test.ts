@@ -68,7 +68,7 @@ async function typedLikeWhole(builder: PlanBuilder): Promise<{ split: PlanStore;
 }
 
 describe('framing of whole walls at T-junctions, every feature loaded', () => {
-  for (const name of ['sample', 'twoFloor', 'raked']) {
+  for (const name of ['sample', 'twoFloor', 'raked', 'crossEnds']) {
     it(`frames the ${name} fixture the same in both forms`, async () => {
       const { split, whole } = await bothForms(FIXTURES[name]);
       expectSameMembers(derived(whole), derived(split));

@@ -11,7 +11,7 @@ const lines = (s: PlanStore): Record<string, number> => Object.fromEntries(estim
 
 describe('wall layer estimate: whole walls at T-junctions', () => {
   // ell and garage: a partly exterior wall has one type over its whole length (by design), so below with one type everywhere.
-  for (const name of ['sample', 'deck', 'twoFloor', 'raked']) {
+  for (const name of ['sample', 'deck', 'twoFloor', 'raked', 'crossEnds']) {
     it(`gives the split form's quantities: ${name}`, async () => {
       const { split, whole } = await bothForms(FIXTURES[name]);
       expect(lines(whole)).toEqual(lines(split));

@@ -778,8 +778,11 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
   `core/tee-fixtures.ts`: plans split at their T-junctions as older plans
   have them (`addSplitWall` adds walls the way `addWall` did before walls
   stayed whole at T's) and the same plans with those walls whole (Chief's
-  form, `wholeForm`, `bothForms`, `fixtureApp`; `bothForms` checks the
-  split form has no T left and the whole form has some); a feature must
+  form: merged, `wholeForm`, or drawn fresh with today's `addWall`,
+  `drawnForm`; `bothForms(builder, { drawn })`, `fixtureApp`; `bothForms`
+  checks the split form has no T left and the whole form has some, and
+  draws the whole form of `crossEnds`, whose walls end on a whole wall
+  from both sides, a shape only drawing makes); a feature must
   give the same results for both, compared by geometry (`ptKey`, `segKey`,
   `polyKey`, `joinSegments`), never by wall id. With Auto Merge on, each
   split fixture loads as its whole form (`core/tees-registries.test.ts`).

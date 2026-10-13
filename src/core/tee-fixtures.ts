@@ -14,6 +14,11 @@
 //          into one wall, as Chief keeps it (never across a crossing, never
 //          pieces whose specifications or tops differ); Auto Merge
 //          (setAutoMergeCollinearWalls) turns split into the same walls
+//   drawn  drawnForm(builder): the same plan drawn fresh with today's addWall
+//          (addSplitWall adds walls as addWall does meanwhile). Also whole at
+//          every T, and it makes shapes wholeForm never does: a wall with
+//          others ending on it from both sides at one point, and a stem on a
+//          joint where two collinear walls meet end to end
 //
 // Fixtures (FIXTURES, by name), all built with addSplitWall:
 //   sample    samplePlan(addSplitWall)
@@ -29,15 +34,20 @@
 //             Floor 1 that stays split in both forms
 //   raked     a raked wall with walls teeing into it from both sides, a
 //             stepped wall (two heights) meeting a stem, openings near the T's
+//   crossEnds a wall across a box with walls ending on its middle from both
+//             sides in line (whole form drawn: wholeIsDrawn)
 // Ids are stable (L1, w1, o1, r1...); the whole form keeps the id of the
-// first piece of each wall and drops the others.
+// first piece of each wall and drops the others (drawn, walls are numbered
+// as drawn; openings, room tags and levels keep their ids).
 //
-// bothForms(builder) loads both forms into PlanStores the way the app opens
-// a plan (every registry loaded; migrations and normalizers run, so wall
-// types, foundations, roofs... are derived for each form separately);
-// fixtureApp(store) gives estimators, drawers and the like an App to run in.
-// bothForms checks that the split form has no T-junction left and the whole
-// form has some, so every parity test compares a genuinely split plan.
+// bothForms(builder) loads the split and whole forms into PlanStores the way
+// the app opens a plan (every registry loaded; migrations and normalizers
+// run, so wall types, foundations, roofs... are derived for each form
+// separately); its whole form is the drawn one with `drawn: true`, and by
+// default for crossEnds. fixtureApp(store) gives estimators, drawers and
+// the like an App to run in. bothForms checks that the split form has no
+// T-junction left and the whole form has some, so every parity test
+// compares a genuinely split plan.
 //
 // How a feature test compares the two forms: by geometry, never by wall id
 // (a whole wall carries one piece's id and the other pieces are gone).
@@ -97,6 +107,9 @@ function splitAtPoint(d: PlanData, p: Vec2, levelId: string): void {
   }
 }
 
+/** While set (drawnForm), addSplitWall adds walls as addWall does. */
+let drawing = false;
+
 /**
  * Add a wall as addWall did before walls stayed whole at T-junctions, to
  * build plans in the split form older plans have: the walls the new one
@@ -104,10 +117,11 @@ function splitAtPoint(d: PlanData, p: Vec2, levelId: string): void {
  * broken where other walls end on its middle (a raked top, `heightB`, is
  * cut at its height there). addWall does the rest (collinear walls, room
  * dividers, crossings). Returns the first new piece, as addWall does.
+ * Inside drawnForm it is addWall.
  */
 export function addSplitWall(d: PlanData, levelId: string, a: Vec2, b: Vec2, thickness: number, height: number, extra: Partial<Wall> = {}): Wall {
   const L = dist(a, b);
-  if (L < 1) return addWall(d, levelId, a, b, thickness, height, extra);
+  if (drawing || L < 1) return addWall(d, levelId, a, b, thickness, height, extra);
   splitAtPoint(d, a, levelId);
   splitAtPoint(d, b, levelId);
   const u = scale(sub(b, a), 1 / L);
@@ -263,14 +277,15 @@ export function garagePlan(): PlanData {
   // The house's right wall (x = 480, running +y: its left side faces the house, its right side +x).
   const right = piecesAlong(d, L, P(480, 0), P(480, 360));
   for (const w of right) d.materials[`${w.id}:left`] = 'paint-white';
-  const low = right[right.length - 1];
+  // The piece (or the whole wall, drawn fresh) at y along it, and how far along it that is.
+  const at = (y: number): { w: Wall; s: number } => {
+    const w = right.find((p) => p.a.y < y && y < p.b.y)!;
+    return { w, s: y - w.a.y };
+  };
   const x = d as PlanData & { wallRegions?: unknown[]; dimensions?: unknown[] };
-  x.wallRegions = [{ id: 'reg1', wallId: low.id, side: 'right', s0: 6, s1: 30, y0: 0, y1: 36 }];
-  const top = right[0];
-  const anchors: DimAnchor[] = [
-    { k: 'wpt', w: top.id, s: 36, side: -1 },
-    { k: 'wpt', w: low.id, s: 24, side: -1 },
-  ];
+  const low = at(318);
+  x.wallRegions = [{ id: 'reg1', wallId: low.w.id, side: 'right', s0: low.s, s1: low.s + 24, y0: 0, y1: 36 }];
+  const anchors: DimAnchor[] = [36, 336].map((y) => ({ k: 'wpt', w: at(y).w.id, s: at(y).s, side: -1 }));
   x.dimensions = [{ id: 'dim1', levelId: L, a: P(483, 36), b: P(483, 336), offset: 24, kind: 'aligned', anchors }];
   return stableIds(d);
 }
@@ -371,6 +386,36 @@ export function rakedPlan(): PlanData {
   return stableIds(d);
 }
 
+/**
+ * A 40' x 30' house divided by a wall across at y = 180, with walls from
+ * the middle of the top and bottom walls ending on its middle at x = 240,
+ * from both sides in line. Its whole form is drawn (drawnForm): the wall
+ * across stays whole there, which mergeAtTees never makes (it never merges
+ * where walls meet from both sides); split, that is a four-way joint.
+ */
+export function crossEndsPlan(): PlanData {
+  const d = emptyPlan();
+  const L = 'L1';
+  loop(d, L, [P(0, 0), P(480, 0), P(480, 360), P(0, 360)]);
+  addSplitWall(d, L, P(0, 180), P(480, 180), INT, H);
+  addSplitWall(d, L, P(240, 0), P(240, 180), INT, H);
+  addSplitWall(d, L, P(240, 360), P(240, 180), INT, H);
+  place(d, L, P(120, 360), 'door', { width: 36 });
+  place(d, L, P(120, 0), 'window');
+  place(d, L, P(360, 0), 'window');
+  place(d, L, P(0, 90), 'window');
+  place(d, L, P(480, 270), 'window');
+  place(d, L, P(200, 180), 'door', { width: 30 });
+  place(d, L, P(300, 180), 'door', { width: 30 });
+  place(d, L, P(240, 90), 'door', { width: 30 });
+  place(d, L, P(240, 270), 'door', { width: 30 });
+  tag(d, L, P(120, 90), 'Living', 'living');
+  tag(d, L, P(360, 90), 'Kitchen', 'kitchen');
+  tag(d, L, P(120, 270), 'Dining', 'dining');
+  tag(d, L, P(360, 270), 'Family', 'family');
+  return stableIds(d);
+}
+
 export const FIXTURES: Record<string, PlanBuilder> = {
   sample: samplePlanFixture,
   ell: ellPlan,
@@ -378,7 +423,16 @@ export const FIXTURES: Record<string, PlanBuilder> = {
   deck: deckPlan,
   twoFloor: twoFloorPlan,
   raked: rakedPlan,
+  crossEnds: crossEndsPlan,
 };
+
+/** The fixtures whose whole form bothForms draws (drawnForm) rather than merges (wholeForm). */
+const DRAWN_WHOLE = new Set<PlanBuilder>([crossEndsPlan]);
+
+/** Does bothForms draw this fixture's whole form (drawnForm) unless told otherwise, rather than merge it (wholeForm)? */
+export function wholeIsDrawn(builder: PlanBuilder): boolean {
+  return DRAWN_WHOLE.has(builder);
+}
 
 // ---------------------------------------------------------------------------
 // The whole form
@@ -503,18 +557,36 @@ export function wholeForm(plan: PlanData): PlanData {
 }
 
 /**
- * Both forms of a fixture, each loaded into a store as the app opens a plan
- * (`registries: false`: core only). Throws unless the builder's plan is
- * genuinely split (no T-junction left: build it with addSplitWall) and its
- * whole form has T's.
+ * The plan `builder` makes, drawn fresh: addSplitWall adds its walls as
+ * addWall does, so they stay whole at T's as drawing keeps them. That makes
+ * shapes wholeForm never does: a wall with others ending on it from both
+ * sides at one point, and a stem on a joint where two collinear walls meet
+ * end to end (wholeForm merges those two into one wall).
  */
-export async function bothForms(builder: PlanBuilder, opts: { registries?: boolean } = {}): Promise<{ split: PlanStore; whole: PlanStore }> {
+export function drawnForm(builder: PlanBuilder): PlanData {
+  drawing = true;
+  try {
+    return builder();
+  } finally {
+    drawing = false;
+  }
+}
+
+/**
+ * Both forms of a fixture, each loaded into a store as the app opens a plan
+ * (`registries: false`: core only). The whole form is wholeForm of the
+ * split one, or with `drawn` (by default for the fixtures wholeIsDrawn
+ * names) the plan drawn fresh (drawnForm). Throws unless the builder's plan
+ * is genuinely split (no T-junction left: build it with addSplitWall) and
+ * its whole form has T's.
+ */
+export async function bothForms(builder: PlanBuilder, opts: { registries?: boolean; drawn?: boolean } = {}): Promise<{ split: PlanStore; whole: PlanStore }> {
   if (opts.registries !== false) {
     const { loadAllRegistries } = await import('./ui/chief-test-env');
     await loadAllRegistries();
   }
   const plan = builder();
-  const merged = wholeForm(plan);
+  const merged = (opts.drawn ?? wholeIsDrawn(builder)) ? drawnForm(builder) : wholeForm(plan);
   const [inSplit, inWhole] = [teeCount(plan), teeCount(merged)];
   if (inSplit || !inWhole) throw new Error(`bothForms: want a split form without T-junctions and a whole form with some, got ${inSplit} and ${inWhole}`);
   const split = new PlanStore();

@@ -3,7 +3,7 @@
 // each side, exterior stretches, T stems), T stems that follow their host,
 // splitting and merging walls, and the parity fixtures (tee-fixtures.ts):
 // core geometry is the same for a plan split at its T's and for the same
-// plan with those walls whole.
+// plan with those walls whole, merged back or drawn fresh.
 
 import { describe, expect, it } from 'vitest';
 import { buildAnchorWorld, resolveAnchor } from '../features/annotations/anchors';
@@ -30,6 +30,8 @@ import {
 import {
   addSplitWall,
   bothForms,
+  crossEndsPlan,
+  drawnForm,
   ellPlan,
   FIXTURES,
   fixtureApp,
@@ -39,10 +41,12 @@ import {
   polyKey,
   ptKey,
   rakedPlan,
+  samplePlanFixture,
   segKey,
   sortedKeys,
   twoFloorPlan,
   wholeForm,
+  wholeIsDrawn,
 } from './tee-fixtures';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -495,7 +499,7 @@ describe('mergeCollinearWalls', () => {
 // Parity: the fixtures split at their T's (as older plans have them: addSplitWall) and whole (Chief)
 
 describe('parity fixtures: split and whole forms', () => {
-  const forms = (name: string): Promise<{ split: PlanStore; whole: PlanStore }> => bothForms(FIXTURES[name], { registries: false });
+  const forms = (name: string, drawn?: boolean): Promise<{ split: PlanStore; whole: PlanStore }> => bothForms(FIXTURES[name], { registries: false, drawn });
   /** Each stretch as "from>to L:<room> R:<room>", the same whichever way its wall runs. */
   const stretchKeys = (s: PlanStore, levelId: string): string[] =>
     [...s.wallStretches(levelId).values()]
@@ -516,42 +520,65 @@ describe('parity fixtures: split and whole forms', () => {
       })
       .sort();
 
-  for (const name of Object.keys(FIXTURES)) {
-    describe(name, () => {
-      it('has the same rooms and outer outlines', async () => {
-        const { split, whole } = await forms(name);
-        expect(whole.data.walls.length).toBeLessThan(split.data.walls.length);
-        for (const l of split.data.levels) {
-          const rooms = (s: PlanStore): string[] => s.rooms(l.id).map((r) => `${r.id} ${r.area.toFixed(3)} ${polyKey(r.center)} | ${polyKey(r.inner)}`).sort();
-          expect(rooms(whole)).toEqual(rooms(split));
-          expect(rooms(split).length).toBeGreaterThan(0);
-          const outer = (s: PlanStore): string[] => s.footprints(l.id).map((p) => polyKey(p)).sort();
-          expect(outer(whole)).toEqual(outer(split));
-        }
-      });
+  /** The rooms, outlines, stretches and doors and windows of each fixture's whole form, merged (wholeForm) or drawn fresh (drawnForm). */
+  const sameCore = (name: string, drawn?: boolean): void => {
+    it('has the same rooms and outer outlines', async () => {
+      const { split, whole } = await forms(name, drawn);
+      expect(whole.data.walls.length).toBeLessThan(split.data.walls.length);
+      for (const l of split.data.levels) {
+        const rooms = (s: PlanStore): string[] => s.rooms(l.id).map((r) => `${r.id} ${r.area.toFixed(3)} ${polyKey(r.center)} | ${polyKey(r.inner)}`).sort();
+        expect(rooms(whole)).toEqual(rooms(split));
+        expect(rooms(split).length).toBeGreaterThan(0);
+        const outer = (s: PlanStore): string[] => s.footprints(l.id).map((p) => polyKey(p)).sort();
+        expect(outer(whole)).toEqual(outer(split));
+      }
+    });
 
-      it('has the same wall stretches with the same rooms beside them, and the same exterior stretches', async () => {
-        const { split, whole } = await forms(name);
-        for (const l of split.data.levels) {
-          expect(stretchKeys(whole, l.id)).toEqual(stretchKeys(split, l.id));
-          expect(exteriorKeys(whole, l.id)).toEqual(exteriorKeys(split, l.id));
-          // Split at every T, the store lists the exterior walls the midpoint test did.
-          expect(split.exteriorWalls(l.id).map((w) => w.id)).toEqual(midpointExterior(split, l.id));
-          // Every room edge is a stretch of its wall in both forms.
-          for (const s of [split, whole]) {
-            for (const r of s.rooms(l.id)) {
-              for (const e of r.edges) expect(s.wallStretches(l.id).get(e.wallId)!.some((st) => st.s0 === e.s0 && st.s1 === e.s1 && st[e.side] === r)).toBe(true);
-            }
+    it('has the same wall stretches with the same rooms beside them, and the same exterior stretches', async () => {
+      const { split, whole } = await forms(name, drawn);
+      for (const l of split.data.levels) {
+        expect(stretchKeys(whole, l.id)).toEqual(stretchKeys(split, l.id));
+        expect(exteriorKeys(whole, l.id)).toEqual(exteriorKeys(split, l.id));
+        // Split at every T, the store lists the exterior walls the midpoint test did.
+        expect(split.exteriorWalls(l.id).map((w) => w.id)).toEqual(midpointExterior(split, l.id));
+        // Every room edge is a stretch of its wall in both forms.
+        for (const s of [split, whole]) {
+          for (const r of s.rooms(l.id)) {
+            for (const e of r.edges) expect(s.wallStretches(l.id).get(e.wallId)!.some((st) => st.s0 === e.s0 && st.s1 === e.s1 && st[e.side] === r)).toBe(true);
           }
         }
-      });
+      }
+    });
 
-      it('has T stems in the whole form exactly where hosts were merged, none split', async () => {
+    it('keeps every door and window where it was', async () => {
+      const { split, whole } = await forms(name, drawn);
+      const where = (s: PlanStore): string[] =>
+        s.data.openings
+          .map((o) => {
+            const w = s.wall(o.wallId)!;
+            const u = norm(sub(w.b, w.a));
+            const c = add(w.a, scale(u, o.offset));
+            return `${o.id} ${ptKey(c)} ${o.width} ${o.hingeAtB ? 'B' : 'A'}${o.swingRight ? 'R' : 'L'} ${ptKey(u)}`;
+          })
+          .sort();
+      expect(where(whole)).toEqual(where(split));
+    });
+  };
+
+  /** Where drawing keeps a wall whole with walls ending on it from both sides (wholeForm leaves it split there). */
+  const BOTH_SIDES: Record<string, string[]> = { crossEnds: ['L1 240.00,180.00'] };
+
+  for (const name of Object.keys(FIXTURES)) {
+    describe(name, () => {
+      sameCore(name);
+
+      it('has T stems in the whole form exactly where hosts were merged (or drawn whole), none split', async () => {
         const plan = FIXTURES[name]();
         const joints = mergeAtTees(clone(plan)).map((m) => {
           const w = plan.walls.find((x) => x.id === m.droppedId)!;
           return `${w.levelId} ${ptKey(w.a)}`;
         });
+        if (wholeIsDrawn(FIXTURES[name])) joints.push(...(BOTH_SIDES[name] ?? []));
         const { split, whole } = await forms(name);
         const tees: string[] = [];
         for (const l of whole.data.levels) {
@@ -574,21 +601,10 @@ describe('parity fixtures: split and whole forms', () => {
         }
         expect([...new Set(tees)].sort()).toEqual([...new Set(joints)].sort());
       });
-
-      it('keeps every door and window where it was', async () => {
-        const { split, whole } = await forms(name);
-        const where = (s: PlanStore): string[] =>
-          s.data.openings
-            .map((o) => {
-              const w = s.wall(o.wallId)!;
-              const u = norm(sub(w.b, w.a));
-              const c = add(w.a, scale(u, o.offset));
-              return `${o.id} ${ptKey(c)} ${o.width} ${o.hingeAtB ? 'B' : 'A'}${o.swingRight ? 'R' : 'L'} ${ptKey(u)}`;
-            })
-            .sort();
-        expect(where(whole)).toEqual(where(split));
-      });
     });
+
+    // Every fixture drawn fresh too, as the walls tools draw it today.
+    if (!wholeIsDrawn(FIXTURES[name])) describe(`${name} drawn`, () => sameCore(name, true));
   }
 
   it('merges every piece of a host split only at T points, and nothing else', () => {
@@ -598,7 +614,23 @@ describe('parity fixtures: split and whole forms', () => {
         return [k, `${plan.walls.length} -> ${wholeForm(plan).walls.length}`];
       }),
     );
-    expect(counts).toEqual({ sample: '21 -> 10', ell: '14 -> 8', garage: '12 -> 8', deck: '13 -> 9', twoFloor: '22 -> 14', raked: '9 -> 7' });
+    expect(counts).toEqual({ sample: '21 -> 10', ell: '14 -> 8', garage: '12 -> 8', deck: '13 -> 9', twoFloor: '22 -> 14', raked: '9 -> 7', crossEnds: '12 -> 8' });
+  });
+
+  it('draws walls whole where wholeForm cannot merge them, and apart where it merges walls drawn apart', () => {
+    const walls = (d: PlanData, y: number): string[] =>
+      d.walls
+        .filter((w) => w.a.y === y && w.b.y === y)
+        .map((w) => segKey(w.a, w.b))
+        .sort();
+    // The wall across crossEnds: whole drawn, though walls end on it from both sides at x = 240; merged, still in two.
+    expect(walls(drawnForm(crossEndsPlan), 180)).toEqual([segKey(P(0, 180), P(480, 180))]);
+    expect(walls(wholeForm(crossEndsPlan()), 180)).toEqual([segKey(P(0, 180), P(240, 180)), segKey(P(240, 180), P(480, 180))].sort());
+    // The ell's bottom wall and the wing's, drawn end to end where the box's right wall ends too: two walls drawn, one merged.
+    expect(walls(drawnForm(ellPlan), 180)).toEqual([segKey(P(0, 180), P(240, 180)), segKey(P(240, 180), P(360, 180))].sort());
+    expect(walls(wholeForm(ellPlan()), 180)).toEqual([segKey(P(0, 180), P(360, 180))]);
+    // Drawing leaves no T split: the drawn sample is the merged one.
+    expect(drawnForm(samplePlanFixture).walls).toHaveLength(10);
   });
 
   it('keeps a crossing split, and pieces whose tops differ apart', () => {
