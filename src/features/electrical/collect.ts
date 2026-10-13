@@ -82,14 +82,36 @@ export function ceilingOf(store: PlanStore, room: Room): number {
   return hs.length ? Math.min(...hs) : store.level(room.levelId)?.height ?? 96;
 }
 
+/**
+ * Index of a polygon's leftmost vertex: least x, then least y (to 0.01"). It
+ * depends only on where the room is, not on the order of its walls (which
+ * differs when a wall others tee into is whole rather than split there).
+ */
+function leftmostVertex(poly: Vec2[]): number {
+  const r = (v: number): number => Math.round(v * 100);
+  let k = 0;
+  for (let i = 1; i < poly.length; i++) {
+    const p = poly[i];
+    const q = poly[k];
+    if (r(p.x) < r(q.x) || (r(p.x) === r(q.x) && r(p.y) < r(q.y))) k = i;
+  }
+  return k;
+}
+
+/**
+ * A room for the planner, starting at its leftmost corner: wall space that runs
+ * all the way around a room (no doorway breaks it) is spaced from there.
+ */
 export function autoRoom(store: PlanStore, room: Room): AutoRoom {
   const typeId = room.tag?.type;
   const label = [room.tag?.name, typeId ? roomTypes.get(typeId)?.label : undefined].filter(Boolean).join(' ');
+  const k = leftmostVertex(room.inner);
+  const rot = <T>(list: T[]): T[] => [...list.slice(k), ...list.slice(0, k)];
   return {
     id: room.id,
-    inner: room.inner,
-    wallIds: room.wallIds,
-    spans: room.edges?.map((e): [number, number] => [e.s0, e.s1]),
+    inner: rot(room.inner),
+    wallIds: rot(room.wallIds),
+    spans: room.edges && rot(room.edges.map((e): [number, number] => [e.s0, e.s1])),
     use: roomUse(roomKind(room), typeId, label),
     area: room.area,
     ceiling: ceilingOf(store, room),

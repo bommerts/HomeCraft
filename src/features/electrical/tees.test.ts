@@ -58,7 +58,43 @@ function rakedRooms(): PlanData {
   return d;
 }
 
+/**
+ * A 360" x 240" box cut into five rooms by partitions teeing into it and into
+ * each other, with no doors or windows: every room's wall space runs all the
+ * way around it.
+ */
+function doorlessRooms(): PlanData {
+  const d = emptyPlan();
+  for (const [a, b] of [
+    [P(0, 0), P(360, 0)],
+    [P(360, 0), P(360, 240)],
+    [P(360, 240), P(0, 240)],
+    [P(0, 240), P(0, 0)],
+  ])
+    addWall(d, 'L1', a, b, 6, 96);
+  addWall(d, 'L1', P(72, 0), P(72, 240), 4.5, 96);
+  addWall(d, 'L1', P(180, 0), P(180, 240), 4.5, 96);
+  addWall(d, 'L1', P(0, 84), P(72, 84), 4.5, 96);
+  addWall(d, 'L1', P(180, 96), P(360, 96), 4.5, 96);
+  for (const [x, y, name] of [
+    [36, 42, 'A0'],
+    [36, 160, 'B0'],
+    [126, 120, 'M'],
+    [270, 48, 'A2'],
+    [270, 170, 'B2'],
+  ] as const)
+    d.roomTags.push({ id: name, levelId: 'L1', at: P(x, y), name, type: 'bedroom' });
+  return d;
+}
+
 describe('auto placed outlets, switches and lights with whole walls at T-junctions', () => {
+  it('spaces outlets around a room without doors from the same corner in both forms', async () => {
+    const { split, whole } = await bothForms(doorlessRooms);
+    const want = devices(split);
+    expect(want.filter((d) => d.includes(' wall ')).length).toBeGreaterThan(5);
+    expect(devices(whole)).toEqual(want);
+  });
+
   it('takes a room ceiling under a raked wall from where the room runs along it', async () => {
     const { split, whole } = await bothForms(rakedRooms);
     const ceilings = (s: PlanStore): Record<string, number> => Object.fromEntries(s.rooms('L1').map((r) => [r.tag!.id, ceilingOf(s, r)]));
