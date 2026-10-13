@@ -15,7 +15,7 @@
 
 import type { App } from '../../core/app';
 import { add, dist, norm, perp, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
-import { addWallPieces, clone, newId, type PlanData, type Wall } from '../../core/model';
+import { addWallPieces, clone, newId, registerWallMergeSpec, type PlanData, type Wall } from '../../core/model';
 import { registerFeature, registerMigration, registerNormalizer, type Tool, type ToolPointer } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { deselectOnly, newWallFields, selectWallClick, toolSizes } from './chain';
@@ -238,6 +238,9 @@ export function normalizeCurves(d: PlanData): void {
 
 registerMigration(normalizeCurves);
 registerNormalizer(normalizeCurves);
+
+// The facets of a curved wall are its pieces, never merged (Auto Merge Collinear Walls) into each other or a straight wall.
+registerWallMergeSpec((w) => (w.curve ? false : undefined));
 
 /** Every facet of the curved walls in `ids` (for selecting a curved wall as one). */
 export function wholeCurves(d: PlanData, ids: string[]): string[] {

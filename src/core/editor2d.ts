@@ -1408,7 +1408,7 @@ export class PlanEditor {
     if (!pm || !store.previewing) return [];
     store.endPreview('Paste');
     this.pasteMode = { delta: null, created: [] };
-    return pm.created.filter((r) => entityTypes.get(r.type)?.exists(this.app, r.id));
+    return this.living(pm.created);
   }
 
   /** @internal paste-mode tool: drop the preview. */
@@ -1437,7 +1437,7 @@ export class PlanEditor {
         if (id && it.layer) (d.objectLayers ??= {})[`${it.type}:${id}`] = it.layer;
       }
     }, 'Paste');
-    this.setSelection(created.filter((r) => entityTypes.get(r.type)?.exists(this.app, r.id)));
+    this.setSelection(this.living(created));
   }
 
   duplicate(): void {
@@ -1471,16 +1471,44 @@ export class PlanEditor {
     this.setSelection(out);
   }
 
-  private validateSelection(): void {
-    const ok = this.sel.filter((r) => {
-      const t = entityTypes.get(r.type);
-      try {
-        return !!t && t.exists(this.app, r.id);
-      } catch {
-        return false;
+  private exists(r: EntityRef): boolean {
+    const t = entityTypes.get(r.type);
+    try {
+      return !!t && t.exists(this.app, r.id);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The refs that still exist, once each; one that walls merged into another
+   * (Auto Merge Collinear Walls) became part of is the ref of what it became
+   * part of (the entity type's mergedId).
+   */
+  private living(refs: readonly EntityRef[]): EntityRef[] {
+    const out: EntityRef[] = [];
+    const seen = new Set<string>();
+    for (const r of refs) {
+      let ref: EntityRef | null = r;
+      if (!this.exists(r)) {
+        let id: string | undefined;
+        try {
+          id = entityTypes.get(r.type)?.mergedId?.(this.app, r.id);
+        } catch {
+          id = undefined;
+        }
+        ref = id !== undefined && this.exists({ type: r.type, id }) ? { type: r.type, id } : null;
       }
-    });
-    if (ok.length !== this.sel.length) this.setSelection(ok);
+      if (ref && !seen.has(refKey(ref))) {
+        seen.add(refKey(ref));
+        out.push(ref);
+      }
+    }
+    return out;
+  }
+
+  private validateSelection(): void {
+    if (!this.sel.every((r) => this.exists(r))) this.setSelection(this.living(this.sel));
     if (this.hover && !entityTypes.get(this.hover.type)?.exists(this.app, this.hover.id)) this.hover = null;
   }
 

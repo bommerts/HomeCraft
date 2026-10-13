@@ -1,0 +1,355 @@
+// Auto Merge Collinear Walls (Chief, General Wall Defaults) in the plan
+// editor, every feature loaded: a wall drawn on in line with a wall of the
+// same specification (also while drawing continuously) becomes part of it,
+// as one undo step; walls of another specification, or with the setting off,
+// stay apart; a break made with Add Break stays through other edits, saving
+// and loading, until the end at it is dragged away and back; and what
+// features keep by wall id (wall material regions, dimension points and
+// labels, stored framing, roof planes, corner trims, painted sections, the
+// selection) goes with the wall the dropped one became part of.
+
+import { describe, expect, it } from 'vitest';
+import { autoMergeField } from '../../core/commands';
+import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
+import { editTools, runEditTool } from '../../core/edit-tools';
+import { installEditTools } from '../../core/edit-tools-builtin';
+import type { Vec2 } from '../../core/geometry';
+import { emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, splitWall, type PlanData, type Wall } from '../../core/model';
+import { commands, entityTypes, features } from '../../core/registry';
+import type { DimAnchor } from '../annotations/types';
+import type { CornerTrim } from '../moldings/corner-trim';
+import type { StoredMember } from '../framing/objects';
+import { dimPoints } from '../annotations/data';
+import { moveWallEnd } from './anchors';
+
+const P = (x: number, y: number): Vec2 => ({ x, y });
+const wall = (id: string, a: Vec2, b: Vec2, extra: Partial<Wall> = {}): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96, ...extra });
+
+/** A test editor on Floor 1 with the walls feature started and `tool` active. */
+async function editor(tool = 'wall', plan?: PlanData): Promise<TestEditor> {
+  const t = await createTestEditor();
+  if (plan) t.app.store.load(plan);
+  features.get('walls')?.init?.(t.app);
+  installEditTools(t.app);
+  t.editor.invalidate();
+  t.setTool(tool);
+  return t;
+}
+
+const wallsAt = (t: TestEditor, y: number): Wall[] => t.app.store.wallsOn(t.app.levelId).filter((w) => w.a.y === y && w.b.y === y);
+
+describe('drawing a wall on in line with another', () => {
+  it('makes one wall of a collinear continuation of the same specification, as one undo step', async () => {
+    const t = await editor();
+    t.drag(P(0, 0), P(240, 0));
+    const first = JSON.stringify(t.app.store.data.walls);
+    t.drag(P(240, 0), P(480, 0));
+    expect(t.walls()).toEqual(['(0,0)-(480,0)']);
+    t.app.store.undo();
+    expect(JSON.stringify(t.app.store.data.walls)).toBe(first);
+    t.app.store.redo();
+    expect(t.walls()).toEqual(['(0,0)-(480,0)']);
+  });
+
+  it('draws one wall along a straight line while drawing continuously, and goes on from its end', async () => {
+    for (const tool of ['wall', 'foundation-wall']) {
+      const t = await editor(tool);
+      t.click(P(0, 0), { alt: true });
+      t.click(P(120, 0));
+      t.click(P(240, 0));
+      t.click(P(360, 0));
+      expect(t.walls(), tool).toEqual(['(0,0)-(360,0)']);
+      t.click(P(360, 120));
+      expect(t.walls(), tool).toEqual(['(0,0)-(360,0)', '(360,0)-(360,120)']);
+    }
+  });
+
+  it('keeps walls of another thickness, type or height apart', async () => {
+    const t = await editor();
+    t.drag(P(0, 0), P(240, 0));
+    t.setTool('interior-wall');
+    t.drag(P(240, 0), P(480, 0));
+    expect(wallsAt(t, 0)).toHaveLength(2);
+    const h = await editor();
+    h.drag(P(0, 0), P(240, 0));
+    h.app.store.commit((d) => void (d.walls[0].height = 120));
+    h.drag(P(240, 0), P(480, 0));
+    expect(wallsAt(h, 0)).toHaveLength(2);
+  });
+
+  it('keeps them apart with Auto Merge Collinear Walls off in General Wall Defaults', async () => {
+    const t = await editor();
+    const field = autoMergeField(t.app);
+    expect(field).toMatchObject({ kind: 'checkbox', label: 'Auto Merge Collinear Walls', value: true });
+    if (field.kind === 'checkbox') field.set(false);
+    expect(t.app.store.data.settings.autoMergeCollinearWalls).toBe(false);
+    t.drag(P(0, 0), P(240, 0));
+    t.drag(P(240, 0), P(480, 0));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(480,0)']);
+    const again = autoMergeField(t.app);
+    if (again.kind === 'checkbox') again.set(true);
+    expect('autoMergeCollinearWalls' in t.app.store.data.settings).toBe(false);
+  });
+});
+
+describe('Add Break', () => {
+  /** A 20' wall broken at 120 with Add Break; the second piece selected. */
+  async function brokenWall(): Promise<{ t: TestEditor; first: string; second: string }> {
+    const t = await editor();
+    t.drag(P(0, 0), P(240, 0));
+    t.setTool('select');
+    t.click(P(60, 0));
+    runEditTool(t.app, editTools.get('edit.addBreak')!, t.app.selection);
+    t.click(P(120, 0));
+    t.setTool('select');
+    const [first, second] = wallsAt(t, 0)
+      .sort((a, b) => a.a.x - b.a.x)
+      .map((w) => w.id);
+    return { t, first, second };
+  }
+
+  it('leaves a break that stays through other edits, saving and loading', async () => {
+    const { t } = await brokenWall();
+    expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(240,0)']);
+    t.setTool('wall');
+    t.drag(P(0, 120), P(240, 120));
+    t.app.store.commit((d) => void (d.walls.find((w) => w.a.y === 120)!.height = 108));
+    expect(wallsAt(t, 0)).toHaveLength(2);
+    const s = new PlanStore();
+    s.load(JSON.parse(JSON.stringify(t.app.store.data)));
+    s.commit(() => {});
+    expect(s.wallsOn(s.data.levels[0].id).filter((w) => w.a.y === 0)).toHaveLength(2);
+  });
+
+  it('is removed by dragging the end at it away and back (Chief: Removing Wall Breaks); the selection follows', async () => {
+    const { t, first, second } = await brokenWall();
+    t.app.select({ type: 'wall', id: second });
+    const before = JSON.stringify(t.app.store.data.walls);
+    t.down(P(120, 0));
+    t.move(P(130, 0));
+    t.move(P(150, 0));
+    t.move(P(122, 0));
+    t.up(P(122, 0));
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    expect(t.sel()).toEqual([`wall:${first}`]);
+    t.app.store.undo();
+    expect(JSON.stringify(t.app.store.data.walls)).toBe(before);
+  });
+
+  it('is removed where its end is dragged along the wall, or moved there by a typed length', async () => {
+    const { t, second } = await brokenWall();
+    t.app.select({ type: 'wall', id: second });
+    t.drag(P(120, 0), P(160, 0), { steps: 6 });
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    const m = await brokenWall();
+    m.t.app.store.commit((d) => moveWallEnd(d, m.t.app.levelId, P(120, 0), P(100, 0)));
+    expect(m.t.walls()).toEqual(['(0,0)-(240,0)']);
+  });
+
+  it('stays where walls meet the break from both sides', async () => {
+    const { t, second } = await brokenWall();
+    for (const [a, b] of [
+      [P(120, 0), P(120, 120)],
+      [P(120, -120), P(120, 0)],
+    ]) {
+      t.setTool('interior-wall');
+      t.drag(a, b);
+    }
+    t.setTool('select');
+    expect(t.walls()).toHaveLength(4);
+    t.app.select({ type: 'wall', id: second });
+    t.down(P(120, 0));
+    t.move(P(124, 0));
+    t.move(P(121, 0));
+    t.up(P(121, 0));
+    expect(wallsAt(t, 0)).toHaveLength(2);
+  });
+});
+
+describe('moving and joining walls', () => {
+  /** Walls along y = 0: a (0..120) and b (120..240) broken at 120, and c (300..480) on its own. */
+  function row(): PlanData {
+    const d = emptyPlan();
+    d.walls = [wall('a', P(0, 0), P(120, 0)), wall('b', P(120, 0), P(240, 0)), wall('c', P(300, 0), P(480, 0))];
+    return d;
+  }
+  const move = (t: TestEditor, ids: string[], delta: Vec2): void => {
+    const refs = ids.map((id) => ({ type: 'wall', id }));
+    t.app.store.commit((d) => {
+      for (const r of refs) entityTypes.get('wall')!.translate!(d, r.id, delta, refs);
+    });
+  };
+
+  it('merges a wall moved end to end onto a collinear wall that stays, not walls moved together', async () => {
+    const t = await editor('select', row());
+    move(t, ['c'], P(-60, 0));
+    expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(420,0)']);
+    expect(t.app.store.wall('c')).toBeUndefined();
+    t.app.store.undo();
+    // Moved together, a and b keep the break between them.
+    move(t, ['a', 'b'], P(0, 24));
+    expect(t.walls()).toEqual(['(0,24)-(120,24)', '(120,24)-(240,24)', '(300,0)-(480,0)']);
+  });
+
+  it('merges a copy pasted end to end onto a collinear wall, which is then selected as the wall it became part of', async () => {
+    const t = await editor('select', row());
+    t.app.select({ type: 'wall', id: 'c' });
+    t.editor.copySelection();
+    t.editor.beginPasteMode();
+    // The copy's centre lands at the pointer: from 300..480 to 120..300, along b (not added again) and on to
+    // c, so it joins both of them. The break at 120 stays.
+    t.move(P(210, 0));
+    t.click(P(210, 0));
+    expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(480,0)']);
+    expect(t.sel()).toEqual(['wall:b']);
+  });
+
+  it('merges the walls Fix Wall Connections joins end to end, not those a wall is drawn to', async () => {
+    const d = row();
+    d.walls[2] = wall('c', P(244, 0), P(480, 0));
+    const t = await editor('select', d);
+    commands.get('walls.fixConnections')!.run(t.app);
+    expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(480,0)']);
+    // A wall drawn to the break tees in there; the break stays.
+    t.setTool('interior-wall');
+    t.drag(P(120, 120), P(120, 0));
+    t.key('Escape');
+    expect(wallsAt(t, 0)).toHaveLength(2);
+  });
+});
+
+describe('what features keep by wall id goes with the merged wall', () => {
+  /**
+   * A 20' x 10' box whose top wall is broken at x = 120, where a wall tees in
+   * from inside: w2 (0..120, kept when they merge) and w1 (120..240, dropped;
+   * its id sorts first, so the roof plane over the top would be renamed).
+   */
+  function plan(): PlanData {
+    const d = emptyPlan();
+    const retain = { retainFraming: true } as Partial<Wall>;
+    d.walls = [
+      wall('w2', P(0, 0), P(120, 0), retain),
+      wall('w1', P(120, 0), P(240, 0), retain),
+      wall('w3', P(240, 0), P(240, 120)),
+      wall('w4', P(240, 120), P(0, 120)),
+      wall('w5', P(0, 120), P(0, 0)),
+      wall('w6', P(120, 0), P(120, 120), { thickness: 4.5 }),
+    ];
+    d.roomTags = [
+      { id: 'r1', levelId: 'L1', at: P(180, 60) },
+      { id: 'r2', levelId: 'L1', at: P(60, 60) },
+    ];
+    // Left of the top walls (+y) is inside.
+    d.wallRegions = [
+      { id: 'm1', wallId: 'w1', side: 'left', s0: 30, s1: 60, y0: 0, y1: 48 },
+      { id: 'm2', wallId: 'w1', side: 'left', s0: 0, s1: 120, y0: 0, y1: 0, full: true },
+    ];
+    d.dimensions = [
+      {
+        id: 'dim',
+        levelId: 'L1',
+        a: P(180, 0),
+        b: P(240, 0),
+        offset: -24,
+        kind: 'aligned',
+        anchors: [{ k: 'wpt', w: 'w1', s: 60, side: 0 }, { k: 'wend', w: 'w1', end: 'b', side: 0 }] as DimAnchor[],
+      },
+    ];
+    d.annotations = [{ id: 'lab', levelId: 'L1', kind: 'label', target: { type: 'wall', id: 'w1' }, at: P(180, -30), tip: P(180, 0), size: 8 }];
+    const stud: StoredMember = { id: 'sm1', levelId: 'L1', role: 'stud', group: 'wall', size: '2x4', g: [180, 0, 0, 180, 92, 0, 1.5, 3.5, 1, 0, 0], owner: 'wall:w1' };
+    d.framingMembers = [stud];
+    d.materials['w1:left@r1'] = 'paint-blue';
+    return d;
+  }
+
+  it('re-homes regions, dimension points and labels, stored framing, painted sections and roof planes', async () => {
+    const t = await editor('select', plan());
+    const s = t.app.store;
+    const roofIds = (s.data.roofPlanes ?? []).filter((p) => p.auto).map((p) => p.id).sort();
+    expect(roofIds).toContain('rf_w1');
+    s.data.materials['rf_w1:surface'] = 'roof-red';
+    const points = dimPoints(s.data.dimensions![0]);
+    s.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
+    expect(s.wall('w1')).toBeUndefined();
+    expect(s.wall('w2')).toMatchObject({ a: P(0, 0), b: P(240, 0) });
+    // A rectangle stays where it was; the full region on the dropped part still starts at the T, which it follows.
+    expect(s.data.wallRegions!.find((r) => r.id === 'm1')).toMatchObject({ wallId: 'w2', s0: 150, s1: 180 });
+    expect(s.data.wallRegions!.find((r) => r.id === 'm2')).toMatchObject({ wallId: 'w2', s0: 120, s1: 240, from: { stem: 'w6', end: 'a' } });
+    const dim = s.data.dimensions![0];
+    expect(dim.anchors).toEqual([
+      { k: 'wpt', w: 'w2', s: 180, side: 0 },
+      { k: 'wend', w: 'w2', end: 'b', side: 0 },
+    ]);
+    expect(dimPoints(dim)).toEqual(points);
+    expect(s.data.annotations!.find((a) => a.id === 'lab')).toMatchObject({ target: { type: 'wall', id: 'w2' } });
+    expect(s.data.framingMembers!.find((m) => m.id === 'sm1')).toMatchObject({ owner: 'wall:w2' });
+    expect(s.data.materials['w2:left@r1']).toBe('paint-blue');
+    expect(Object.keys(s.data.materials).some((k) => k.startsWith('w1:'))).toBe(false);
+    // The roof over the merged wall is the same, so its planes keep their ids, and their paint.
+    expect((s.data.roofPlanes ?? []).filter((p) => p.auto).map((p) => p.id).sort()).toEqual(roofIds);
+    expect(s.data.materials['rf_w1:surface']).toBe('roof-red');
+    // A selected automatic framing member of the dropped wall becomes the merged wall's member there.
+    expect(entityTypes.get('framing-member')!.mergedId!(t.app, 'auto:wall:w1|stud|1,2,3|4,5,6')).toBe('auto:wall:w2|stud|1,2,3|4,5,6');
+    expect(entityTypes.get('framing-member')!.mergedId!(t.app, 'auto:wall:w3|stud|1,2,3|4,5,6')).toBeUndefined();
+  });
+
+  it('puts a dimension point at the joint on the end of the wall teeing in there, so it follows that T', async () => {
+    const d = plan();
+    d.dimensions = [{ id: 'dim', levelId: 'L1', a: P(0, 0), b: P(120, 0), offset: -24, kind: 'aligned', anchors: [{ k: 'wend', w: 'w2', end: 'a', side: 0 }, { k: 'wend', w: 'w2', end: 'b', side: 0 }] }];
+    const t = await editor('select', d);
+    const s = t.app.store;
+    const points = dimPoints(s.data.dimensions![0]);
+    s.commit((x) => requestWallMerge(x, 'L1', P(120, 0)));
+    const dim = s.data.dimensions![0];
+    expect(dim.anchors![0]).toEqual({ k: 'wend', w: 'w2', end: 'a', side: 0 });
+    expect(dim.anchors![1]).toMatchObject({ k: 'wend', w: 'w6', end: 'a' });
+    expect(dimPoints(dim)).toEqual(points);
+    // The T moves: the point goes with it.
+    s.commit((x) => {
+      const stem = x.walls.find((w) => w.id === 'w6')!;
+      stem.a = P(100, 0);
+      stem.b = P(100, 120);
+    });
+    expect(s.data.dimensions![0].b.x).toBeCloseTo(100, 6);
+  });
+
+  it('moves corner trims at the joint to the wall teeing in, and those at the dropped wall’s far end to the merged wall', () => {
+    const d = plan();
+    d.cornerTrims = [
+      { id: 'far', levelId: 'L1', kind: 'board', at: P(243, -3), exterior: true, wallId: 'w1', end: 'b', side: 'right' },
+      { id: 'tee', levelId: 'L1', kind: 'board', at: P(117.75, 3), exterior: false, wallId: 'w2', end: 'b', side: 'left' },
+      { id: 'out', levelId: 'L1', kind: 'board', at: P(120, -3), exterior: true, wallId: 'w1', end: 'a', side: 'right' },
+    ] as CornerTrim[];
+    mergeCollinearWalls(d, { joint: (p) => p.x === 120 && p.y === 0 });
+    const by = new Map(d.cornerTrims.map((x) => [x.id, x]));
+    expect(by.get('far')).toMatchObject({ wallId: 'w2', end: 'b', side: 'right' });
+    expect(by.get('tee')).toMatchObject({ wallId: 'w6', end: 'a', side: 'left' });
+    // No wall tees in on the outside: no corner is left there.
+    expect(by.get('out')).toMatchObject({ wallId: 'w2' });
+    expect(by.get('out')!.end).toBeUndefined();
+    // Divided again (Add Break), the trim at the far end goes with the last piece.
+    const second = splitWall(d, d.walls.find((w) => w.id === 'w2')!, P(60, 0))!;
+    expect(by.get('far')).toMatchObject({ wallId: second.id, end: 'b' });
+    expect(by.get('tee')).toMatchObject({ wallId: 'w6' });
+  });
+
+  it('gives each piece of a divided wall its stored framing, dimension points and label', async () => {
+    const d = plan();
+    d.walls = d.walls.filter((w) => w.id !== 'w2' && w.id !== 'w1').concat(wall('w1', P(0, 0), P(240, 0), { retainFraming: true } as Partial<Wall>));
+    d.wallRegions = [];
+    d.materials = {};
+    d.dimensions = [{ id: 'dim', levelId: 'L1', a: P(180, 0), b: P(240, 0), offset: -24, kind: 'aligned', anchors: [{ k: 'wpt', w: 'w1', s: 180, side: 0 }, { k: 'wend', w: 'w1', end: 'b', side: 0 }] }];
+    const t = await editor('select', d);
+    const s = t.app.store;
+    t.app.select({ type: 'wall', id: 'w1' });
+    runEditTool(t.app, editTools.get('edit.addBreak')!, t.app.selection);
+    t.click(P(60, 0));
+    const second = s.wallsOn('L1').find((w) => w.a.x === 60 && w.a.y === 0)!.id;
+    expect(s.data.framingMembers!.find((m) => m.id === 'sm1')).toMatchObject({ owner: `wall:${second}` });
+    expect(s.data.dimensions![0].anchors).toEqual([
+      { k: 'wpt', w: second, s: 120, side: 0 },
+      { k: 'wend', w: second, end: 'b', side: 0 },
+    ]);
+    expect(s.data.annotations!.find((a) => a.id === 'lab')).toMatchObject({ target: { type: 'wall', id: second } });
+  });
+});

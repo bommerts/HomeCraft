@@ -285,6 +285,12 @@ registerEntityType({
     return m ? `${ROLE_NAMES[m.role] ?? 'Framing'} (${lumber(m.size).label})` : 'Framing Member';
   },
   exists: (app, id) => !!memberView(app, id),
+  // An automatic member of a wall merged into another (Auto Merge Collinear Walls): the merged wall's member in its place.
+  mergedId(app, id) {
+    const m = /^auto:wall:([^|]+)\|/.exec(id);
+    const into = m ? app.store.wallMergedInto(m[1]) : undefined;
+    return into ? `auto:wall:${into}|${id.slice(m![0].length)}` : undefined;
+  },
   levelOf: (app, id) => {
     const m = memberView(app, id)?.sm;
     return m ? m.planLevelId ?? m.levelId : undefined;

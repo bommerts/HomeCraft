@@ -20,7 +20,7 @@
 // no DOM.
 
 import { add, closestOnSegment, cross, dist, dot, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
-import type { Opening, PlanData, Wall } from '../../core/model';
+import { requestWallMerge, type Opening, type PlanData, type Wall } from '../../core/model';
 import type { WallRegion } from './regions';
 
 /**
@@ -148,7 +148,8 @@ export function takeReplacedRegions(d: PlanData): Set<string> {
 /**
  * Move every wall end on a level that sits at `from` to `to`, inside a
  * commit (attached walls stretch), keeping the doors and windows of those
- * walls where they are (Chief).
+ * walls where they are (Chief). Collinear walls of one specification that
+ * meet end to end at `to` merge (Auto Merge Collinear Walls).
  */
 export function moveWallEnd(d: PlanData, levelId: string, from: Vec2, to: Vec2): void {
   const attached = wallsWithEndAt(d, levelId, from, new Set());
@@ -158,6 +159,7 @@ export function moveWallEnd(d: PlanData, levelId: string, from: Vec2, to: Vec2):
     if (samePoint(w.b, from)) w.b = { ...to };
   }
   restoreOpenings(d, anchors);
+  if (attached.length) requestWallMerge(d, levelId, to, attached.map((w) => w.id));
 }
 
 /** Wall ids to leave out (a Set, or the keys of a Map). */

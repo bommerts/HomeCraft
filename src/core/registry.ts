@@ -93,6 +93,12 @@ export interface EntityType {
   /** Title for the properties panel, e.g. "Wall", "Base Cabinet". */
   title(app: App, id: string): string;
   exists(app: App, id: string): boolean;
+  /**
+   * The id an entity that no longer exists has now that walls merged (Auto
+   * Merge Collinear Walls, PlanStore.wallMergedInto), so the selection
+   * follows it (a wall: the wall it became part of); undefined when it is gone.
+   */
+  mergedId?(app: App, id: string): string | undefined;
   /** Level the entity is on (undefined = shown on every level, e.g. site items). */
   levelOf?(app: App, id: string): string | undefined;
   /** Delete inside a commit. */

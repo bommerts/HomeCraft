@@ -367,6 +367,8 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
     app.store.commit((d) => {
       ids = addWallPieces(d, app.levelId, from, to, t, h, extra).map((w) => w.id);
     });
+    // A new wall that continues a collinear wall of one specification became part of it (Auto Merge Collinear Walls).
+    ids = [...new Set(ids.map((id) => app.store.wallMergedInto(id) ?? id))];
     if (app.store.revision !== rev) st.placed = app.store.revision;
     spec.added?.(app, ids);
     if (!ids.some((id) => app.store.wall(id))) app.ui.toast('No wall was drawn: another wall already runs along there.');
@@ -429,8 +431,9 @@ export function wallChain(spec: WallChainSpec): WallChainHandlers {
         watchedStore = app.store;
         // Undo/redo (or any other edit) can remove the wall drawing goes on
         // from: end it instead of continuing from a corner that no longer
-        // exists. (The corner can be on a wall's middle, after a stretch
-        // traced along that wall.)
+        // exists. (The corner can be on a wall's middle: after a stretch
+        // traced along that wall, or where the last wall drawn went on in
+        // line and merged with the one before it, Auto Merge Collinear Walls.)
         app.store.onChange(() => {
           const from = st.from;
           if (app.tool !== spec.id || !st.continuous || !from || st.drawn === 0) return;

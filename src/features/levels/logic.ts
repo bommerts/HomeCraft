@@ -14,7 +14,7 @@
 //   - Floors are numbered from Floor 1 up; the floor heights follow from the
 //     floor below (Floor 2's floor = Floor 1's ceiling + floor structure).
 
-import { copyMaterialOverrides, newId, restackLevels, type Level, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import { copyMaterialOverrides, newId, requestWallMerge, restackLevels, type Level, type PlanData, type PlanStore, type Wall } from '../../core/model';
 
 /** "Floor 3" style names (renumbered automatically); anything else was named by hand. */
 const AUTO_NAME = /^Floor \d+$/;
@@ -73,7 +73,11 @@ export function exteriorParts(store: PlanStore, levelId: string): Wall[] {
   return out;
 }
 
-/** Copy `walls` (exteriorParts of the floor derived from) onto `levelId`. */
+/**
+ * Copy `walls` (exteriorParts of the floor derived from) onto `levelId`.
+ * Copies meeting end to end in line merge where they are alike (Auto Merge
+ * Collinear Walls), as the pieces of a wall split at its T's (older plans) are.
+ */
 function copyWalls(d: PlanData, walls: Wall[], levelId: string, height: number): number {
   const curveIds = new Map<string, string>();
   for (const w of walls) {
@@ -100,6 +104,8 @@ function copyWalls(d: PlanData, walls: Wall[], levelId: string, height: number):
     d.walls.push(copy);
     // Painted faces (siding outside, paint inside) carry over to the new floor.
     copyMaterialOverrides(d, w.id, id);
+    requestWallMerge(d, levelId, copy.a, [id]);
+    requestWallMerge(d, levelId, copy.b, [id]);
   }
   return walls.length;
 }

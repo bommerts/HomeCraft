@@ -8,7 +8,7 @@
 
 import type { App } from '../../core/app';
 import { closestOnSegment, cross, dist, dot, lineIntersect, norm, samePoint, sub, type Vec2 } from '../../core/geometry';
-import { addWallPieces, type PlanData, type Wall } from '../../core/model';
+import { addWallPieces, requestWallMerge, type PlanData, type Wall } from '../../core/model';
 import { registerCommand, registerTool } from '../../core/registry';
 import { anchorOpenings, restoreOpenings } from './anchors';
 import { chainTool } from './chain';
@@ -323,8 +323,10 @@ function carriedOn(walls: Wall[], o: Wall, p: Vec2): boolean {
  * end short of (or past) a wall's side extends along its own wall to that
  * side (a T; also to the joint of a wall split at a T on its other side, as
  * older plans keep it). The wall it meets stays whole (Chief: only Add Break
- * divides walls). Doors, windows and wall material regions stay where they
- * are. Call inside a commit. Returns the number of wall ends connected.
+ * divides walls), and collinear walls of one specification joined end to end
+ * merge (Auto Merge Collinear Walls). Doors, windows and wall material
+ * regions stay where they are. Call inside a commit. Returns the number of
+ * wall ends connected.
  */
 export function fixWallConnections(d: PlanData, levelId: string, tol = 6): number {
   let fixed = 0;
@@ -364,6 +366,7 @@ export function fixWallConnections(d: PlanData, levelId: string, tol = 6): numbe
       w[end] = b.at;
       if (b.corner) b.corner.o[b.corner.end] = { ...b.at };
       restoreOpenings(d, anchors);
+      requestWallMerge(d, levelId, b.at, b.corner ? [w.id, b.corner.o.id] : [w.id]);
       fixed += 1;
     }
   }

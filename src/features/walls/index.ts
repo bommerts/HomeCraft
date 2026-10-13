@@ -15,7 +15,7 @@ import type { Prim } from '../../core/drawing';
 import type { Build3DContext, DragSession, EntityRef, Handle, SnapOptions, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
 import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
-import { addWallPieces, clone, deleteWall, newId, registerNormalizer, type Opening, type PlanData, type Wall } from '../../core/model';
+import { addWallPieces, clone, deleteWall, newId, registerNormalizer, requestWallMerge, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { editPrefs, handlePixels } from '../../core/view-colors';
@@ -248,7 +248,10 @@ const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000 + 0, y: Ma
  * objects on that layer from being modified", Chief: Layer Attributes), a
  * connected end dragged less than the wall's thickness snaps back to its
  * corner (Chief: Editing Walls > Wall Length), and no wall is ever dragged
- * onto its own far end.
+ * onto its own far end. Where the joint is dropped, collinear walls of one
+ * specification meeting end to end merge (Auto Merge Collinear Walls), also
+ * back where it started: Chief removes a wall break by dragging the end at
+ * it away and back.
  */
 export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const levelId = app.levelId;
@@ -305,6 +308,9 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
       setEnds(app.store.data, ends, target);
       restoreOpenings(app.store.data, anchors);
       current = { ...target };
+    },
+    end() {
+      if (ends.length) requestWallMerge(app.store.data, levelId, current, ends.map((x) => x.id));
     },
   };
 }
@@ -509,6 +515,7 @@ function turnSession(app: App, id: string, about: Vec2, start: Vec2): DragSessio
       const x = findWall(d, id);
       if (!x) return;
       turnWall(x, angle, about);
+      editOf(d).moved.add(id);
       followTurnedWalls(d, new Map([[id, was]]));
     },
   };
@@ -543,18 +550,19 @@ function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec
 
 /**
  * What the edit in progress did to walls: the walls it turned and the
- * corners they keep, the walls it pasted, and the pieces of split walls
- * moved as one with the first of them in the move under way (one pass over
- * the selection: a pass with another selection, or one that comes back to a
- * wall, is the next move, as each step of a drag). The rotations of a selection
- * arrive one wall at a time; after each one the walls that stayed extend or
- * contract along their own lines to stay joined (Make Parallel/Perpendicular,
- * Transform, the group rotate handle), worked out so that every frame of a
- * drag shows what its drop will hold. Pasted copies that turn
- * (Transform/Replicate) leave the walls they meet alone. The edit ends with
- * the commit or drag (the normalizer below runs at the end of each).
+ * corners they keep, the walls it pasted, the walls it moved or turned, and
+ * the pieces of split walls moved as one with the first of them in the move
+ * under way (one pass over the selection: a pass with another selection, or
+ * one that comes back to a wall, is the next move, as each step of a drag).
+ * The rotations of a selection arrive one wall at a time; after each one the
+ * walls that stayed extend or contract along their own lines to stay joined
+ * (Make Parallel/Perpendicular, Transform, the group rotate handle), worked
+ * out so that every frame of a drag shows what its drop will hold. Pasted
+ * copies that turn (Transform/Replicate) leave the walls they meet alone.
+ * The edit ends with the commit or drag (the normalizer below runs at the
+ * end of each).
  */
-let edit: { d: PlanData; turns: TurnedCorners; pasted: Set<string>; runs: RunPass } | null = null;
+let edit: { d: PlanData; turns: TurnedCorners; pasted: Set<string>; moved: Set<string>; runs: RunPass } | null = null;
 
 /** One move of a selection: the walls it went over and those it moved with another (the pieces of a run). */
 interface RunPass {
@@ -567,7 +575,7 @@ interface RunPass {
 const newPass = (walls: Wall[], moving: readonly EntityRef[] | null): RunPass => ({ walls, moving, seen: new Set(), moved: new Set() });
 
 function editOf(d: PlanData): NonNullable<typeof edit> {
-  if (edit?.d !== d) edit = { d, turns: new TurnedCorners(), pasted: new Set(), runs: newPass(d.walls, null) };
+  if (edit?.d !== d) edit = { d, turns: new TurnedCorners(), pasted: new Set(), moved: new Set(), runs: newPass(d.walls, null) };
   return edit;
 }
 
@@ -579,8 +587,23 @@ function passOf(d: PlanData, id: string, moving: readonly EntityRef[]): RunPass 
   return e.runs;
 }
 
+// The edit is over. Auto Merge Collinear Walls: a wall it moved, turned or
+// pasted merges with a collinear wall of one specification that stayed where
+// it is and that it now meets end to end (walls moved together keep the
+// breaks between them, as Add Break left them; a wall teeing in there
+// stays a T).
 registerNormalizer((d) => {
-  if (edit?.d === d) edit = null;
+  if (edit?.d !== d) return;
+  const { moved, pasted } = edit;
+  edit = null;
+  const went = new Set([...moved, ...pasted]);
+  for (const id of went) {
+    const w = findWall(d, id);
+    if (!w || dist(w.a, w.b) < 1e-6) continue;
+    const u = norm(sub(w.b, w.a));
+    const inLine = (x: Wall): boolean => dist(x.a, x.b) > 1e-6 && Math.abs(cross(u, norm(sub(x.b, x.a)))) < IN_LINE;
+    for (const p of [w.a, w.b]) if (wallsWithEndAt(d, w.levelId, p, went).some(inLine)) requestWallMerge(d, w.levelId, p, [w.id]);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -610,6 +633,8 @@ registerEntityType({
   title: (app, id) => wallTitle(app.store.wall(id)),
   exists: (app, id) => !!app.store.wall(id),
   levelOf: (app, id) => app.store.wall(id)?.levelId,
+  // A selected wall merged into another (Auto Merge Collinear Walls) is selected as the wall it became part of.
+  mergedId: (app, id) => app.store.wallMergedInto(id),
   remove: (d, id) => deleteWall(d, id),
   translate(d, id, delta, moving) {
     const w = findWall(d, id);
@@ -629,6 +654,7 @@ registerEntityType({
     const alone = moving.every((r) => r.type === 'wall' && own.has(r.id));
     const step = alone && !run.curved && joinedAcross(d, run, movingWalls) ? acrossWall(run, delta) : delta;
     if (len(step) < 1e-9) return;
+    for (const x of own) editOf(d).moved.add(x);
     // The walls joined at its ends extend or contract along their own lines
     // (Chief: connected walls edit as an open polyline); their doors and
     // windows stay put.
@@ -637,6 +663,7 @@ registerEntityType({
   },
   rotate(d, id, angle, about) {
     const e = editOf(d);
+    e.moved.add(id);
     if (e.pasted.has(id)) {
       const w = findWall(d, id);
       if (!w) return;
@@ -673,8 +700,9 @@ registerEntityType({
     }
     const pa = add(a, delta);
     const pb = add(b, delta);
-    // The pasted wall may be split where it crosses other walls (walls it meets at a T stay whole).
-    const pieces = addWallPieces(d, levelId, pa, pb, thickness, height, extra);
+    // The pasted wall may be split where it crosses other walls (walls it meets at a T stay whole); where
+    // it lands end to end on a collinear wall of one specification, they merge once it is placed (the normalizer above).
+    const pieces = addWallPieces(d, levelId, pa, pb, thickness, height, extra, { merge: false });
     if (!pieces.length) return null;
     for (const p of pieces) {
       applyOverrides(d, p.id, src.materials);
@@ -718,6 +746,7 @@ registerEntityType({
       if (!x || len(delta) < 1e-9) return true;
       const moves = segmentMoves(d, x, delta, only);
       if (!moves) return false;
+      editOf(d).moved.add(id);
       applyEndMoves(d, x, delta, moves);
       translateCurve(x, delta);
       return true;
