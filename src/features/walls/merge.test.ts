@@ -238,6 +238,34 @@ describe('Add Break', () => {
     return { t, first, second };
   }
 
+  it('shows a break as a line across the wall (Chief), unlike a wall end at a corner or a T', async () => {
+    /** Lines drawn on the walls layer that are not walls: [x0, y0, x1, y1], rounded. */
+    const marks = (t: TestEditor): number[][] =>
+      t.editor
+        .buildDisplayList(t.app.levelId)
+        .flatMap((p) => (p.layer === 'walls' && p.k === 'poly' && !p.closed && !p.ref ? [p.pts.flatMap((q) => [Math.round(q.x * 100) / 100 + 0, Math.round(q.y * 100) / 100 + 0])] : []));
+    const { t } = await brokenWall();
+    const across = wallsAt(t, 0)[0].thickness;
+    expect(marks(t).map((m) => [m[0], m[2], Math.abs(Math.abs(m[1] - m[3]) - across) < 0.02])).toEqual([[120, 120, true]]);
+    // In black, over the walls' white fills.
+    const prims = t.editor.buildDisplayList(t.app.levelId);
+    const mark = prims.findIndex((p) => p.layer === 'walls' && p.k === 'poly' && !p.closed && !p.ref);
+    expect(prims[mark]).toMatchObject({ stroke: { color: '#000000' } });
+    expect(Math.max(...prims.map((p, i) => (p.layer === 'walls' && p.k === 'poly' && p.closed && p.fill ? i : -1)))).toBeLessThan(mark);
+    // A box (corners) with a wall teeing into its top wall: no more marks; none once the break is gone.
+    t.setTool('wall');
+    t.drag(P(240, 0), P(240, 120));
+    t.drag(P(240, 120), P(0, 120));
+    t.drag(P(0, 120), P(0, 0));
+    t.setTool('interior-wall');
+    t.drag(P(60, 0), P(60, 120));
+    t.setTool('select');
+    expect(marks(t)).toHaveLength(1);
+    t.app.store.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
+    expect(wallsAt(t, 0)).toHaveLength(1);
+    expect(marks(t)).toEqual([]);
+  });
+
   it('leaves a break that stays through other edits, saving and loading', async () => {
     const { t } = await brokenWall();
     expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(240,0)']);

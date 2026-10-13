@@ -18,6 +18,7 @@ import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp
 import { addWallPieces, clone, deleteWall, newId, registerNormalizer, registerWallMergeSpec, registerWallReverseHook, requestWallMerge, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { formatLength } from '../../core/units';
+import { STOCK } from '../../core/plan-style';
 import { editPrefs, handlePixels } from '../../core/view-colors';
 import { faceSpans, paintedFace, type FaceSpan } from '../rooms/faces';
 import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, TurnedCorners, wallRun, wallsWithEndAt, type WallEnd } from './anchors';
@@ -904,8 +905,45 @@ registerDrawer({
         for (const p of pieces) d.polygon(p.poly, { fill: WALL_FILL });
       });
     }
+    if (opts.ghost) return;
+    // A break between two walls in line (Add Break, Break Wall) shows as a line across the wall (Chief); the walls'
+    // fills would hide where one ends and the next begins.
+    d.with({ layer: 'walls', ref: null }, () => {
+      for (const [a, b] of wallBreaks(app, level.id)) d.line(a, b, { color: STOCK.layerLine, width: 1 });
+    });
   },
 });
+
+/**
+ * Where two straight walls drawn as walls meet end to end in line with no
+ * other wall there (a break: Add Break, Break Wall, older plans' pieces),
+ * the line across the wall at the joint, face to face.
+ */
+function wallBreaks(app: App, levelId: string): [Vec2, Vec2][] {
+  const walls = app.store.wallsOn(levelId);
+  const outlines = app.store.outlines(levelId);
+  const plain = (w: Wall): boolean => !w.curve && !wallKinds.get(w.kind ?? 'wall')?.draw2d && dist(w.a, w.b) > 1e-6;
+  const ends = new Map<string, { w: Wall; end: 'a' | 'b' }[]>();
+  for (const w of walls) {
+    for (const end of ['a', 'b'] as const) {
+      const k = `${Math.round(w[end].x * 10)},${Math.round(w[end].y * 10)}`;
+      ends.set(k, [...(ends.get(k) ?? []), { w, end }]);
+    }
+  }
+  const out: [Vec2, Vec2][] = [];
+  for (const list of ends.values()) {
+    if (list.length !== 2 || !samePoint(list[0].w[list[0].end], list[1].w[list[1].end])) continue;
+    const [m, k] = list;
+    if (m.w === k.w || !plain(m.w) || !plain(k.w)) continue;
+    const p = m.w[m.end];
+    const away = (e: { w: Wall; end: 'a' | 'b' }): Vec2 => norm(sub(e.w[e.end === 'a' ? 'b' : 'a'], p));
+    if (Math.abs(cross(away(m), away(k))) >= IN_LINE || dot(away(m), away(k)) >= 0) continue;
+    if (walls.some((x) => x !== m.w && x !== k.w && closestOnSegment(p, x.a, x.b).d < POINT_EPS)) continue;
+    const o = outlines.get(m.w.id);
+    if (o) out.push(m.end === 'a' ? [o.aLeft, o.aRight] : [o.bLeft, o.bRight]);
+  }
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // 3D builder
