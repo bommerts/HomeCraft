@@ -382,6 +382,43 @@ describe('moving and joining walls', () => {
     expect(t.sel()).toEqual(['wall:b']);
   });
 
+  it('keeps the wall a moved or replicated wall became part of selected (Point to Point Move, Transform/Replicate)', async () => {
+    const t = await editor('select', row());
+    t.app.select({ type: 'wall', id: 'c' });
+    runEditTool(t.app, editTools.get('edit.p2pMove')!, t.app.selection);
+    t.click(P(300, 0));
+    t.click(P(240, 0));
+    expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(420,0)']);
+    expect(t.sel()).toEqual(['wall:b']);
+    // Transform/Replicate: one copy of a, 120" on, starts at a's end and becomes part of it.
+    const d = emptyPlan();
+    d.walls = [wall('a', P(0, 0), P(120, 0))];
+    const r = await editor('select', d);
+    r.app.select({ type: 'wall', id: 'a' });
+    const doc = (globalThis as { document?: unknown }).document;
+    const inputs: { value: string }[] = [];
+    const el = (tag: string): Record<string, unknown> => {
+      const x: Record<string, unknown> = { classList: { add() {} }, append() {}, addEventListener() {}, value: '' };
+      if (tag === 'input') inputs.push(x as { value: string });
+      return x;
+    };
+    (globalThis as { document?: unknown }).document = { createElement: el };
+    try {
+      (r.app.ui as unknown as { dialog: (o: { body: (el: unknown) => void }) => Promise<string> }).dialog = async (o) => {
+        o.body(el('div'));
+        // X, Y, Angle, Copies.
+        [inputs[0].value, inputs[1].value, inputs[2].value, inputs[3].value] = ['120', '0', '0', '1'];
+        return 'ok';
+      };
+      runEditTool(r.app, editTools.get('edit.transform')!, r.app.selection);
+      await new Promise((done) => setTimeout(done, 20));
+    } finally {
+      (globalThis as { document?: unknown }).document = doc;
+    }
+    expect(r.walls()).toEqual(['(0,0)-(240,0)']);
+    expect(r.sel()).toEqual(['wall:a']);
+  });
+
   it('merges walls a typed length joins end to end, in the Wall Specification or a dimension, keeping windows in place', async () => {
     // a (0..100) with a window at 50, b (120..240).
     const gap = (): PlanData => {

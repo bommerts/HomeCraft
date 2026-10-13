@@ -76,9 +76,9 @@ function translateRefs(app: App, refs: EntityRef[], delta: Vec2): void {
   });
 }
 
-/** Re-select refs that still exist (after a click mode ends). */
+/** Re-select refs that still exist (after a click mode ends): a wall merged into another as the wall it became part of. */
 function reselect(app: App, refs: EntityRef[]): void {
-  app.select(refs.filter((r) => entityTypes.get(r.type)?.exists(app, r.id)));
+  app.select(app.editor.living(refs));
 }
 
 const planVisible = (app: App): boolean => app.layout === 'plan' || app.layout === 'split';
@@ -236,7 +236,8 @@ async function transformDialog(app: App, refs: EntityRef[]): Promise<void> {
       }
     }
   });
-  app.select(created.filter((r) => entityTypes.get(r.type)?.exists(app, r.id)));
+  // A copy merged into a wall it landed on (Auto Merge Collinear Walls) is selected as that wall.
+  app.select(app.editor.living(created));
 }
 
 // ---------------------------------------------------------------- click modes

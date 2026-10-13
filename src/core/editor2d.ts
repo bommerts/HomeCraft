@@ -1483,9 +1483,10 @@ export class PlanEditor {
   /**
    * The refs that still exist, once each; one that walls merged into another
    * (Auto Merge Collinear Walls) became part of is the ref of what it became
-   * part of (the entity type's mergedId).
+   * part of (the entity type's mergedId). Call right after the change that
+   * merged them (the store remembers the merges of the last change only).
    */
-  private living(refs: readonly EntityRef[]): EntityRef[] {
+  living(refs: readonly EntityRef[]): EntityRef[] {
     const out: EntityRef[] = [];
     const seen = new Set<string>();
     for (const r of refs) {
