@@ -79,6 +79,12 @@ export interface AutoRoom {
   inner: Vec2[];
   /** wallIds[i] is the wall along edge inner[i] -> inner[i+1]. */
   wallIds: string[];
+  /**
+   * The part [s0, s1] of wall wallIds[i] (from its end a) that edge i runs
+   * along: a wall others tee into faces several rooms, and only the
+   * openings in this part are this room's.
+   */
+  spans?: [number, number][];
   use: RoomUse;
   /** Floor area in square inches. */
   area: number;
@@ -251,8 +257,10 @@ export function roomEdges(room: AutoRoom, walls: Map<string, AutoWall>, openings
     };
     if (wall) {
       const wu = norm(sub(wall.b, wall.a));
+      const span = room.spans?.[i];
       for (const o of openings) {
         if (o.wallId !== wall.id) continue;
+        if (span && (o.offset < span[0] - 0.5 || o.offset > span[1] + 0.5)) continue;
         const c = add(wall.a, scale(wu, o.offset));
         const s = dot(sub(c, a), u);
         const iv = { s0: s - o.width / 2, s1: s + o.width / 2 };
@@ -517,7 +525,11 @@ export function planRoomOutlets(room: AutoRoom, edges: RoomEdge[], settings: Aut
   return out;
 }
 
-/** An exterior wall with its outward normal and the openings in it. */
+/**
+ * An exterior wall (a stretch of it between the walls teeing into it, with
+ * its id: Chief keeps a wall whole at a T) with its outward normal and the
+ * openings in it (offsets from the stretch's start).
+ */
 export interface ExteriorWall {
   wall: AutoWall;
   /** Unit normal pointing out of the building. */
