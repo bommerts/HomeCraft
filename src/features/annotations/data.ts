@@ -196,11 +196,11 @@ export function roundingStep(app: App): number {
 // ---------------------------------------------------------------------------
 // Anchor worlds, cached per store revision for drawing and tools.
 
-let worldCache: { rev: number; map: Map<string, AnchorWorld> } | null = null;
+let worldCache: { store: object; rev: number; map: Map<string, AnchorWorld> } | null = null;
 
 export function anchorWorld(app: App, levelId: string): AnchorWorld {
   const rev = app.store.revision;
-  if (!worldCache || worldCache.rev !== rev) worldCache = { rev, map: new Map() };
+  if (!worldCache || worldCache.store !== app.store || worldCache.rev !== rev) worldCache = { store: app.store, rev, map: new Map() };
   let w = worldCache.map.get(levelId);
   if (!w) {
     w = buildAnchorWorld(app.store.data, levelId, app.store.outlines(levelId));
