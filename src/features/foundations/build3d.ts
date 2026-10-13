@@ -4,16 +4,33 @@
 
 import type * as THREE from 'three';
 import { computeWallOutlines, dot, norm, pointInPolygon, polygonArea, sub, type Vec2, type WallOutline } from '../../core/geometry';
-import type { Level, PlanStore, Wall } from '../../core/model';
+import type { Level, PlanData, PlanStore, Wall } from '../../core/model';
 import type { Build3DContext, EntityRef, MeshMeta } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
 import { gradeOf } from '../../core/shared';
 import { outlinePolygon, wallFrame, wallPieces } from '../walls/pieces';
-import { classifyRooms, footprintLoops, foundationSegments, pierLayout, type SidedRoom } from './generate';
+import { classifyRooms, footprintLoops, foundationSegments, pierLayout, stretchSpans, teeOffsets, type SidedRoom } from './generate';
 import { MeshBatch } from './mesh';
 import { BEAM_DEPTH, BEAM_WIDTH, chamferOf, firstFloor, footingOffsetOf, foundationLevel, foundationOf, hasFooting, wallSill, type WallSill } from './model';
 
 export const FOUNDATION_REF: EntityRef = { type: 'foundation', id: 'foundation' };
+
+/** Per store, derived plan data until the plan changes (T offsets, footing outlines, pier layouts). */
+const caches = new WeakMap<PlanStore, Map<string, { rev: number; data: PlanData; value: unknown }>>();
+export function cachedFor<T>(store: PlanStore, key: string, make: () => T): T {
+  let cache = caches.get(store);
+  if (!cache) caches.set(store, (cache = new Map()));
+  const hit = cache.get(key);
+  if (hit && hit.rev === store.revision && hit.data === store.data) return hit.value as T;
+  const value = make();
+  cache.set(key, { rev: store.revision, data: store.data, value });
+  return value;
+}
+
+/** Per wall id on a level, where other walls end on its middle (teeOffsets). */
+function levelTees(store: PlanStore, levelId: string): Map<string, number[]> {
+  return cachedFor(store, `tees:${levelId}`, () => teeOffsets(store.wallsOn(levelId)));
+}
 
 /**
  * Footing outlines of the foundation walls on a level that have footings
@@ -53,6 +70,23 @@ export function footingPolygon(store: PlanStore, w: Wall, fo: WallOutline): Vec2
   return outlinePolygon({ ...w, a: { x: w.a.x + s.x, y: w.a.y + s.y }, b: { x: w.b.x + s.x, y: w.b.y + s.y } }, fo);
 }
 
+/** The part of a polygon where `f` (a linear function of the point) is at least 0. */
+function clipBy(pts: Vec2[], f: (p: Vec2) => number): Vec2[] {
+  const out: Vec2[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const q = pts[(i + 1) % pts.length];
+    const fp = f(p);
+    const fq = f(q);
+    if (fp >= 0) out.push(p);
+    if ((fp >= 0) !== (fq >= 0)) {
+      const k = fp / (fp - fq);
+      out.push({ x: p.x + (q.x - p.x) * k, y: p.y + (q.y - p.y) * k });
+    }
+  }
+  return out;
+}
+
 /**
  * The band of a wall's plan polygon that carries its sill plates: `width`
  * wide, flush with the outside face (centred when neither face is outside).
@@ -64,34 +98,41 @@ export function sillBand(poly: Vec2[], w: Wall, side: number, width: number): Ve
   const hi = lo + width;
   const { n } = wallFrame(w);
   const t = (p: Vec2): number => (p.x - w.a.x) * n.x + (p.y - w.a.y) * n.y;
-  const clip = (pts: Vec2[], keep: (p: Vec2) => number): Vec2[] => {
-    const out: Vec2[] = [];
-    for (let i = 0; i < pts.length; i++) {
-      const p = pts[i];
-      const q = pts[(i + 1) % pts.length];
-      const fp = keep(p);
-      const fq = keep(q);
-      if (fp >= 0) out.push(p);
-      if ((fp >= 0) !== (fq >= 0)) {
-        const k = fp / (fp - fq);
-        out.push({ x: p.x + (q.x - p.x) * k, y: p.y + (q.y - p.y) * k });
-      }
-    }
-    return out;
-  };
-  return clip(clip(poly, (p) => t(p) - lo), (p) => hi - t(p));
+  return clipBy(clipBy(poly, (p) => t(p) - lo), (p) => hi - t(p));
 }
 
-/** Which face of a wall is outside the level's rooms: 1 = left, -1 = right, 0 = both/neither. */
-export function outsideSide(store: PlanStore, w: Wall): number {
+/** A stretch of a wall [s0, s1] (from its end a) and which face is outside there: 1 = left, -1 = right, 0 = both/neither. */
+export interface OutsideSpan {
+  s0: number;
+  s1: number;
+  side: number;
+}
+
+/**
+ * Which face of a wall is outside the level's rooms, per stretch between the
+ * T's along it (where other walls end on its middle), probed 3" beyond each
+ * face at the stretch's middle: a wall kept whole at a T reads as the
+ * pieces of a wall split there.
+ */
+export function outsideSides(store: PlanStore, w: Wall): OutsideSpan[] {
   const rooms = store.rooms(w.levelId);
-  const { n } = wallFrame(w);
-  const mid = { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 };
+  const { u, n } = wallFrame(w);
+  const spans = stretchSpans(w, levelTees(store, w.levelId).get(w.id));
   const off = w.thickness / 2 + 3;
-  const inside = (s: number): boolean => rooms.some((r) => pointInPolygon({ x: mid.x + n.x * off * s, y: mid.y + n.y * off * s }, r.center));
-  const l = inside(1);
-  const r = inside(-1);
-  return l === r ? 0 : l ? -1 : 1;
+  return spans.map(([s0, s1]) => {
+    const mid = spans.length === 1 ? { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 } : { x: w.a.x + (u.x * (s0 + s1)) / 2, y: w.a.y + (u.y * (s0 + s1)) / 2 };
+    const inside = (s: number): boolean => rooms.some((r) => pointInPolygon({ x: mid.x + n.x * off * s, y: mid.y + n.y * off * s }, r.center));
+    const l = inside(1);
+    const r = inside(-1);
+    return { s0, s1, side: l === r ? 0 : l ? -1 : 1 };
+  });
+}
+
+/** Which face of a wall is outside the level's rooms (that of its longest stretch with one): 1 = left, -1 = right, 0 = both/neither. */
+export function outsideSide(store: PlanStore, w: Wall): number {
+  let best: OutsideSpan | null = null;
+  for (const sp of outsideSides(store, w)) if (sp.side && (!best || sp.s1 - sp.s0 > best.s1 - best.s0)) best = sp;
+  return best?.side ?? 0;
 }
 
 /** Top of the sill plates / concrete of a foundation wall. */
@@ -145,13 +186,23 @@ export function buildFoundationWall(ctx: Build3DContext, w: Wall, outline: WallO
   const block = (s0: number, s1: number, ya: number, yb: number): void => {
     if (yb - ya > 0.01 && s1 - s0 > 0.01) ctx.addBlocker({ a: at(s0), b: at(s1), thickness: w.thickness, y0: ya, y1: yb });
   };
-  const outSide = sill.on ? outsideSide(store, w) : 0;
+  // Flush with the outside face of each stretch between T's (runs of stretches with the same outside as one).
+  const runs: OutsideSpan[] = [];
+  for (const sp of sill.on ? outsideSides(store, w) : []) {
+    const last = runs[runs.length - 1];
+    if (last && last.side === sp.side) last.s1 = sp.s1;
+    else runs.push({ ...sp });
+  }
   const sillOn = (poly: Vec2[]): void => {
-    if (!sill.on) return;
-    const band = sillBand(poly, w, outSide, sill.width);
-    if (band.length < 3) return;
-    // Stacked plates, a hairline apart so each board reads.
-    for (let k = 0; k < sill.count; k++) sillBatch.prism(band, concrete + k * sill.height, concrete + (k + 1) * sill.height - (k + 1 < sill.count ? 0.02 : 0));
+    runs.forEach((run, i) => {
+      // The first and last runs reach the wall's mitred ends.
+      let part = i > 0 ? clipBy(poly, (p) => dot(sub(p, w.a), u) - run.s0) : poly;
+      if (i + 1 < runs.length) part = clipBy(part, (p) => run.s1 - dot(sub(p, w.a), u));
+      const band = part.length < 3 ? [] : sillBand(part, w, run.side, sill.width);
+      if (band.length < 3) return;
+      // Stacked plates, a hairline apart so each board reads.
+      for (let k = 0; k < sill.count; k++) sillBatch.prism(band, concrete + k * sill.height, concrete + (k + 1) * sill.height - (k + 1 < sill.count ? 0.02 : 0));
+    });
   };
   for (const p of pieces) {
     add(p.poly, y0, concrete);
@@ -193,37 +244,38 @@ export function buildFoundationWall(ctx: Build3DContext, w: Wall, outline: WallO
   if (f.built && f.type === 'crawlspace' && f.vents && w.foundationAuto) buildVents(ctx, w, concrete, meta);
 }
 
+/** Vents spaced along each stretch between T's that faces outside, as along the pieces of a wall split at its T's. */
 function buildVents(ctx: Build3DContext, w: Wall, concreteTop: number, meta: MeshMeta): void {
-  const outward = outsideSide(ctx.store, w);
-  if (!outward) return;
   const grade = gradeOf(ctx.plan.settings);
   const exposed = concreteTop - grade;
   if (exposed < 3.5) return;
-  const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
-  if (L < 60) return;
   const { u, n } = wallFrame(w);
   const width = 16;
   const height = Math.min(6, exposed - 1.5);
   const ventTop = concreteTop - 0.75;
-  const count = Math.max(1, Math.floor(L / 120));
   const gaps = ctx.plan.openings.filter((o) => o.wallId === w.id).map((o) => [o.offset - o.width / 2 - 12, o.offset + o.width / 2 + 12]);
   const frame = new MeshBatch();
   const louver = new MeshBatch();
-  const face = (w.thickness / 2) * outward;
-  for (let k = 0; k < count; k++) {
-    const s = (L * (k + 0.5)) / count;
-    if (gaps.some(([g0, g1]) => s + width / 2 > g0 && s - width / 2 < g1)) continue;
-    const c = { x: w.a.x + u.x * s + n.x * face, y: w.a.y + u.y * s + n.y * face };
-    // A dark recess with a galvanized frame and louvers, a hair proud of the wall.
-    const out = { x: n.x * outward, y: n.y * outward };
-    const at = (d: number): Vec2 => ({ x: c.x + out.x * d, y: c.y + out.y * d });
-    frame.post(at(0.1), width, ventTop - height, ventTop, out, 0.4);
-    for (let i = 1; i <= 3; i++) {
-      const y = ventTop - (height * i) / 4;
-      louver.post(at(0.35), width - 2, y - 0.35, y + 0.35, out, 0.3);
+  for (const { s0, s1, side: outward } of outsideSides(ctx.store, w)) {
+    const L = s1 - s0;
+    if (!outward || L < 60) continue;
+    const count = Math.max(1, Math.floor(L / 120));
+    const face = (w.thickness / 2) * outward;
+    for (let k = 0; k < count; k++) {
+      const s = s0 + (L * (k + 0.5)) / count;
+      if (gaps.some(([g0, g1]) => s + width / 2 > g0 && s - width / 2 < g1)) continue;
+      const c = { x: w.a.x + u.x * s + n.x * face, y: w.a.y + u.y * s + n.y * face };
+      // A dark recess with a galvanized frame and louvers, a hair proud of the wall.
+      const out = { x: n.x * outward, y: n.y * outward };
+      const at = (d: number): Vec2 => ({ x: c.x + out.x * d, y: c.y + out.y * d });
+      frame.post(at(0.1), width, ventTop - height, ventTop, out, 0.4);
+      for (let i = 1; i <= 3; i++) {
+        const y = ventTop - (height * i) / 4;
+        louver.post(at(0.35), width - 2, y - 0.35, y + 0.35, out, 0.3);
+      }
+      louver.post(at(0.3), width, ventTop - 0.6, ventTop, out, 0.4);
+      louver.post(at(0.3), width, ventTop - height, ventTop - height + 0.6, out, 0.4);
     }
-    louver.post(at(0.3), width, ventTop - 0.6, ventTop, out, 0.4);
-    louver.post(at(0.3), width, ventTop - height, ventTop - height + 0.6, out, 0.4);
   }
   const fm = frame.mesh(ctx.mat(null, 'metal-black'));
   if (fm) ctx.add(fm, { ...meta, shadows: false });

@@ -3,11 +3,11 @@
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder, Stroke } from '../../core/drawing';
-import { add, dist, norm, perp, samePoint, scale, sub, type Vec2, type WallOutline } from '../../core/geometry';
+import { add, dist, dot, norm, perp, samePoint, scale, sub, type Vec2, type WallOutline } from '../../core/geometry';
 import type { Level, PlanStore, Wall } from '../../core/model';
 import type { DrawOptions } from '../../core/registry';
 import { wallFrame, wallPieces } from '../walls/pieces';
-import { FOUNDATION_REF, footingOutlines, footingPolygon, padSize } from './build3d';
+import { FOUNDATION_REF, cachedFor as cached, footingOutlines, footingPolygon, padSize } from './build3d';
 import { classifyRooms, footprintLoops, foundationSegments, pierLayout } from './generate';
 import { BEAM_WIDTH, firstFloor, foundationLevel } from './model';
 
@@ -17,19 +17,57 @@ const LINE = '#3b3a36';
 const FOOTING: Stroke = { color: '#55524b', width: 0.75, dash: [7, 4] };
 const BEAM: Stroke = { color: '#6b5a44', width: 1 };
 
-/** Per-revision cache of derived plan data (footing outlines, pier layouts). */
-const cache = new Map<string, { rev: number; value: unknown }>();
-function cached<T>(store: PlanStore, key: string, make: () => T): T {
-  const hit = cache.get(key);
-  if (hit && hit.rev === store.revision) return hit.value as T;
-  const value = make();
-  cache.set(key, { rev: store.revision, value });
-  return value;
+/** Is a wall end joined to another wall on its level (another wall's end, or its middle: a T)? */
+function joined(store: PlanStore, w: Wall, p: Vec2, end: 'a' | 'b', only?: (o: Wall) => boolean): boolean {
+  if (store.wallsOn(w.levelId).some((o) => o.id !== w.id && (!only || only(o)) && (samePoint(o.a, p) || samePoint(o.b, p)))) return true;
+  for (const [hostId, stems] of store.teeStems(w.levelId)) {
+    if (!stems.some((t) => t.stemId === w.id && t.stemEnd === end)) continue;
+    const host = store.wall(hostId);
+    if (host && (!only || only(host))) return true;
+  }
+  return false;
 }
 
-/** Is a wall end joined to another wall on its level? */
-function joined(store: PlanStore, w: Wall, p: Vec2): boolean {
-  return store.wallsOn(w.levelId).some((o) => o.id !== w.id && (samePoint(o.a, p) || samePoint(o.b, p)));
+/**
+ * Where the ends of walls on a wall's middle (T's) meet its faces: per
+ * side, the spans along it (from end a) between the corners of their
+ * `outlines` there. A wall split at the T has none: its pieces' faces stop
+ * at those corners.
+ */
+function mouths(store: PlanStore, w: Wall, outlines: Map<string, WallOutline>): Record<'left' | 'right', [number, number][]> {
+  const out: Record<'left' | 'right', [number, number][]> = { left: [], right: [] };
+  const u = norm(sub(w.b, w.a));
+  for (const t of store.teeStems(w.levelId).get(w.id) ?? []) {
+    const o = outlines.get(t.stemId);
+    if (!o) continue;
+    const [c1, c2] = t.stemEnd === 'a' ? [o.aLeft, o.aRight] : [o.bLeft, o.bRight];
+    const s1 = dot(sub(c1, w.a), u);
+    const s2 = dot(sub(c2, w.a), u);
+    out[t.side].push([Math.min(s1, s2), Math.max(s1, s2)]);
+  }
+  for (const k of ['left', 'right'] as const) out[k].sort((m, n) => m[0] - n[0]);
+  return out;
+}
+
+/** Line p -> q along wall w, broken where `gaps` (spans along w from end a) cover it. */
+function lineAround(d: DrawingBuilder, w: Wall, p: Vec2, q: Vec2, gaps: [number, number][], stroke: Stroke): void {
+  const u = norm(sub(w.b, w.a));
+  const tp = dot(sub(p, w.a), u);
+  const tq = dot(sub(q, w.a), u);
+  const lo = Math.min(tp, tq);
+  const hi = Math.max(tp, tq);
+  const cut = gaps.filter(([g0, g1]) => g1 > lo + 1e-6 && g0 < hi - 1e-6);
+  if (!cut.length || Math.abs(tq - tp) < 1e-9) {
+    d.line(p, q, stroke);
+    return;
+  }
+  const at = (t: number): Vec2 => (t === tp ? p : t === tq ? q : add(p, scale(sub(q, p), (t - tp) / (tq - tp))));
+  let cur = lo;
+  for (const [g0, g1] of cut) {
+    if (g0 > cur + 1e-6) d.line(at(cur), at(g0), stroke);
+    cur = Math.max(cur, g1);
+  }
+  if (hi > cur + 1e-6) d.line(at(cur), at(hi), stroke);
 }
 
 /** The 'foundation' wall kind's plan symbol. */
@@ -40,8 +78,10 @@ export function drawFoundationWall(app: App, d: DrawingBuilder, w: Wall, outline
   const openings = store.openingsOn(w.levelId).filter((o) => o.wallId === w.id);
   const { pieces } = wallPieces(w, outline, openings);
   const { at } = wallFrame(w);
-  const capA = !joined(store, w, w.a);
-  const capB = !joined(store, w, w.b);
+  const capA = !joined(store, w, w.a, 'a');
+  const capB = !joined(store, w, w.b, 'b');
+  // The faces stay open where walls end on this one's middle, as the pieces of a wall split there do.
+  const gaps = mouths(store, w, store.outlines(w.levelId));
   d.with({ layer: 'foundation' }, () => {
     for (const p of pieces) d.polygon(p.poly, { fill: CONCRETE_FILL, hatch: CONCRETE_HATCH });
     // Face lines (no lines across mitred joints, so joined walls read as one).
@@ -53,8 +93,8 @@ export function drawFoundationWall(app: App, d: DrawingBuilder, w: Wall, outline
       const l1 = toEnd ? outline.bLeft : at(p.s1, 1);
       const r1 = toEnd ? outline.bRight : at(p.s1, -1);
       const s: Stroke = { color: LINE, width: 1.25 };
-      d.line(l0, l1, s);
-      d.line(r0, r1, s);
+      lineAround(d, w, l0, l1, gaps.left, s);
+      lineAround(d, w, r0, r1, gaps.right, s);
       if (!fromEnd || capA) d.poly(fromEnd ? [outline.aLeft, w.a, outline.aRight] : [l0, r0], { stroke: s });
       if (!toEnd || capB) d.poly(toEnd ? [outline.bLeft, w.b, outline.bRight] : [l1, r1], { stroke: s });
     }
@@ -62,14 +102,15 @@ export function drawFoundationWall(app: App, d: DrawingBuilder, w: Wall, outline
   const footings = cached(store, `footings:${w.levelId}`, () => footingOutlines(store, w.levelId));
   const fo = footings.get(w.id);
   if (!fo) return;
-  // A footing end stays open where another wall's footing continues it.
-  const footingAt = (p: Vec2): boolean => store.wallsOn(w.levelId).some((o) => o.id !== w.id && footings.has(o.id) && (samePoint(o.a, p) || samePoint(o.b, p)));
+  // A footing end stays open where another wall's footing continues it (or runs on through it).
+  const hasFooting = (o: Wall): boolean => footings.has(o.id);
+  const footingGaps = mouths(store, w, footings);
   d.with({ layer: 'footings' }, () => {
-    d.line(fo.aLeft, fo.bLeft, FOOTING);
-    d.line(fo.aRight, fo.bRight, FOOTING);
+    lineAround(d, w, fo.aLeft, fo.bLeft, footingGaps.left, FOOTING);
+    lineAround(d, w, fo.aRight, fo.bRight, footingGaps.right, FOOTING);
     const poly = footingPolygon(store, w, fo);
-    if (!footingAt(w.a)) d.poly([fo.aLeft, poly[5], fo.aRight], { stroke: FOOTING });
-    if (!footingAt(w.b)) d.poly([fo.bLeft, poly[2], fo.bRight], { stroke: FOOTING });
+    if (!joined(store, w, w.a, 'a', hasFooting)) d.poly([fo.aLeft, poly[5], fo.aRight], { stroke: FOOTING });
+    if (!joined(store, w, w.b, 'b', hasFooting)) d.poly([fo.bLeft, poly[2], fo.bRight], { stroke: FOOTING });
   });
 }
 

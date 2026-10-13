@@ -424,7 +424,9 @@ Notes on some of these:
   pass). "Identical specifications" is every wall field but id, ends and
   tops, as `registerWallMergeSpec((w, spec))` leaves it: wall types drop
   the type, thickness and layer side of a wall typed by position, and
-  generated foundation walls never merge (return false). `splitWall` (Add
+  generated foundation walls never merge (return false: the foundation
+  rebuild, which works per stretch, makes each straight run through a T
+  one wall itself). `splitWall` (Add
   Break, walls drawn onto a wall) cuts a raked top at the split and tells
   `registerWallSplitHook` listeners the pieces (`{id, s0, s1}` along the
   old wall). Features that keep wall ids and distances along walls re-home
