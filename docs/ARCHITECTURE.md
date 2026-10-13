@@ -499,6 +499,10 @@ Notes on some of these:
   (`ceilingLimit`): edits stop there with a toast, and an older higher
   ceiling is held under it (stepped where the floor above ends). Chief
   raises the room above instead; floors above here don't step up for it.
+  A vaulted or cathedral room raises its walls only along its own span of
+  each (`room.edges`); a new ceiling height moves the room's walls, a wall
+  running past several rooms to the highest ceiling along it, and a raked
+  wall keeps its tops.
   `PlanData.ceilingPlanes` holds Chief's Ceiling Planes. Structure/Columns
   and Structure/Soffits objects with `props.fitCeiling` (Floor to Ceiling /
   Place Under Ceiling) are kept fitted to that ceiling by a structure
