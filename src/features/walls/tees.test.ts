@@ -12,13 +12,13 @@
 import { describe, expect, it } from 'vitest';
 import { DrawingBuilder } from '../../core/drawing';
 import { add, closestOnSegment, cross, dist, dot, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { addWall, clone, emptyPlan, PlanStore, splitWall, type PlanData, type Wall } from '../../core/model';
+import { addWall, clone, emptyPlan, moveJoint, PlanStore, splitWall, type PlanData, type Wall } from '../../core/model';
 import { translateDrag } from '../../core/plan-handles';
-import { drawers, entityTypes, propsProviders, type EntityRef, type ToolPointer } from '../../core/registry';
+import { drawers, entityTypes, propsProviders, tools, type EntityRef, type ToolPointer } from '../../core/registry';
 import { FIXTURES, fixtureApp, ptKey, segKey, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import './index';
 import { jointDrag, moveWallEnd } from './index';
-import { REGION_MATERIAL, regionQuadsIn, regionSurface, rectSpan, type WallRegion } from './regions';
+import { faceTees, REGION_MATERIAL, regionQuadsIn, regionSpans, regionSurface, rectSpan, type WallRegion } from './regions';
 import { fixWallConnections } from './tools';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -36,10 +36,14 @@ function region(d: PlanData, id: string, at: Vec2, r: Omit<WallRegion, 'id' | 'w
   d.materials[regionSurface(id)] = material;
 }
 
-/** A full region over the whole piece through `at`. */
+/**
+ * A full region over the whole piece through `at`, stopping at its ends (as
+ * Auto Merge will leave it once the pieces are one wall: stopping at the T's
+ * they met at; on a piece's own ends the stops go, and it fills on to them).
+ */
 function fullRegion(d: PlanData, id: string, at: Vec2, side: 'left' | 'right', material: string): void {
   const w = d.walls.find((x) => closestOnSegment(at, x.a, x.b).d < 0.5 && dist(at, x.a) > 1 && dist(at, x.b) > 1)!;
-  region(d, id, at, { side, s0: 0, s1: dist(w.a, w.b), y0: 0, y1: w.height, full: true, spanned: true }, material);
+  region(d, id, at, { side, s0: 0, s1: dist(w.a, w.b), y0: 0, y1: w.height, full: true, from: {}, to: {} }, material);
 }
 
 /**
@@ -78,6 +82,49 @@ function teePlan(): PlanData {
   region(d, 'r1', P(60, 0), { side: 'left', s0: 90, s1: 120, y0: 0, y1: 40 }, 'm7');
   region(d, 'r2', P(180, 0), { side: 'left', s0: 0, s1: 30, y0: 0, y1: 40 }, 'm7');
   region(d, 'r3', P(300, 0), { side: 'right', s0: 0, s1: 40, y0: 10, y1: 50 }, 'm8');
+  return d;
+}
+
+/**
+ * A 30' x 20' box with a wall at x = 120 teeing into its top and bottom walls
+ * from inside: the top wall carries a full region inside on each piece, the
+ * bottom wall one outside on its piece left of the T.
+ */
+function partitionPlan(): PlanData {
+  const d = emptyPlan();
+  const L = d.levels[0].id;
+  const box = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
+  for (let i = 0; i < 4; i++) addWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
+  addWall(d, L, P(120, 0), P(120, 240), INT, 96);
+  fullRegion(d, 'f1', P(60, 0), 'left', 'm1');
+  fullRegion(d, 'f2', P(240, 0), 'left', 'm2');
+  fullRegion(d, 'f3', P(60, 240), 'right', 'm3');
+  return d;
+}
+
+/** The box with a 45° wall from (100, 20) teeing into its top wall at x = 120, full regions on both sides of the top wall's pieces. */
+function slantPlan(): PlanData {
+  const d = emptyPlan();
+  const L = d.levels[0].id;
+  const box = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
+  for (let i = 0; i < 4; i++) addWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
+  addWall(d, L, P(100, 20), P(120, 0), INT, 96);
+  fullRegion(d, 'f1', P(60, 0), 'left', 'm1');
+  fullRegion(d, 'f2', P(240, 0), 'left', 'm2');
+  fullRegion(d, 'f4', P(60, 0), 'right', 'm4');
+  fullRegion(d, 'f5', P(240, 0), 'right', 'm5');
+  return d;
+}
+
+/** The box with a wall from (120, 60) teeing into its top wall at its end b, a full region on each side of it. */
+function stemPlan(): PlanData {
+  const d = emptyPlan();
+  const L = d.levels[0].id;
+  const box = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
+  for (let i = 0; i < 4; i++) addWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
+  addWall(d, L, P(120, 60), P(120, 0), INT, 96);
+  fullRegion(d, 's1', P(120, 30), 'left', 'm1');
+  fullRegion(d, 's2', P(120, 30), 'right', 'm2');
   return d;
 }
 
@@ -576,6 +623,109 @@ describe('editing walls kept whole at T-junctions gives the same walls, doors, w
     expectSame(split, whole);
     // The bottom wall runs from x = 360: its region is measured from the end that moved, and stays where it was.
     expectGroups(new Map([['m6', perRegion(whole).get('m6')!]]), new Map([['m6', before.get('m6')!]]), 'm6');
+  });
+
+  it('full regions on a wall others tee into end where the T is, however far it slides', () => {
+    // The wall at x = 120 moved 130" right or 100" left: the T slides past the middle of the face beside it.
+    for (const by of [130, -100]) {
+      const { split, whole } = forms(partitionPlan);
+      const stem = whole.wallsOn(whole.data.levels[0].id).find((w) => w.a.x === 120 && w.b.x === 120)!;
+      const pieces = along(split, stem).map((x) => x.id);
+      translate(whole, [stem.id], P(by, 0));
+      translate(split, pieces, P(by, 0));
+      expectSame(split, whole, `${by}`);
+      const m1 = perRegion(whole).get('m1')!;
+      expect(Math.max(...m1.map((x) => Math.max(x.a.x, x.b.x))), `${by}`).toBeCloseTo(120 + by - INT / 2, 3);
+    }
+    // Its end dragged along the top wall.
+    for (const to of [P(250, 0), P(15, 0)]) {
+      const { split, whole } = forms(partitionPlan);
+      const level = whole.data.levels[0].id;
+      const stem = whole.wallsOn(level).find((w) => w.a.x === 120 && w.b.x === 120)!;
+      const piece = split.wallsOn(level).find((w) => w.a.x === 120 && w.b.x === 120 && Math.min(w.a.y, w.b.y) === 0)!;
+      dragJoint(whole, level, P(120, 0), stem.id, [P((120 + to.x) / 2, 0), to]);
+      dragJoint(split, level, P(120, 0), piece.id, [P((120 + to.x) / 2, 0), to]);
+      expectSame(split, whole, ptKey(to));
+    }
+    // A slanted wall teeing in slides along its own line as the wall it meets moves out: its T 130" along.
+    const { split, whole } = forms(slantPlan);
+    const top = whole.wallsOn(whole.data.levels[0].id).find((w) => w.a.y === 0 && w.b.y === 0)!;
+    const pieces = along(split, top).map((x) => x.id);
+    translate(whole, [top.id], P(0, -130));
+    translate(split, pieces, P(0, -130));
+    expectSame(split, whole);
+    expect(whole.wallsOn(whole.data.levels[0].id).some((w) => dist(w.a, P(100, 20)) < 0.01 && dist(w.b, P(250, -130)) < 0.01)).toBe(true);
+  });
+
+  it('full regions stay where they were when the wall teeing in between them is deleted, or turns', () => {
+    const { split, whole } = forms(partitionPlan);
+    for (const s of [split, whole]) s.commit((d) => void (d.walls = d.walls.filter((w) => !(w.a.x === 120 && w.b.x === 120))));
+    expectSame(split, whole);
+    // They meet where the T was (the face is no longer cut there).
+    const m = perRegion(whole);
+    expect(Math.max(...m.get('m1')!.flatMap((x) => [x.a.x, x.b.x]))).toBeCloseTo(120, 6);
+    expect(Math.min(...m.get('m2')!.flatMap((x) => [x.a.x, x.b.x]))).toBeCloseTo(120, 6);
+    // The top wall turned 25° about its middle: the T slides 6" along it.
+    const turned = forms(partitionPlan);
+    const top = turned.whole.wallsOn(turned.whole.data.levels[0].id).find((w) => w.a.y === 0 && w.b.y === 0)!;
+    const pieces = along(turned.split, top).map((x) => x.id);
+    rotate(turned.whole, [top.id], (25 * Math.PI) / 180, P(180, 0));
+    rotate(turned.split, pieces, (25 * Math.PI) / 180, P(180, 0));
+    expectSame(turned.split, turned.whole);
+  });
+
+  it('a click with the tool fills the surface between the T\'s on that side, which stays between them as they move', () => {
+    const { whole } = forms(partitionPlan);
+    const level = whole.data.levels[0].id;
+    const app = fixtureApp(whole, level);
+    whole.commit((d) => void (d.wallRegions = []));
+    const click = (p: Vec2): void => tools.get('wall-material-region')!.pointerDown!(app, { ...pointer(p), screen: p });
+    click(P(60, 1));
+    click(P(200, 1));
+    // Again on the first surface: it has one already.
+    click(P(30, 1));
+    const covers = (): string[] => (whole.data.wallRegions ?? []).map((r) => regionSpans(whole.wall(r.wallId)!, r, whole.outline(r.wallId), faceTees(whole, whole.wall(r.wallId)!)).map(([a, b]) => `${a.toFixed(2)}-${b.toFixed(2)}`).join(' '));
+    expect(covers()).toEqual(['3.00-117.75', '122.25-357.00']);
+    const stem = whole.wallsOn(level).find((w) => w.a.x === 120 && w.b.x === 120)!;
+    translate(whole, [stem.id], P(130, 0));
+    expect(covers()).toEqual(['3.00-247.75', '252.25-357.00']);
+    // Unticking Fill makes a rectangle over what it covered; ticking it again fills the surface around it.
+    const fill = (id: string, on: boolean): void => {
+      const sections = propsProviders.all().filter((p) => p.type === 'wall-region').flatMap((p) => [p.sections(app, { type: 'wall-region', id }) ?? []].flat());
+      const field = sections.flatMap((x) => x.fields).find((f) => f.label?.startsWith('Fill the wall surface')) as { set: (v: boolean) => void };
+      field.set(on);
+    };
+    const first = whole.data.wallRegions![0].id;
+    fill(first, false);
+    expect(whole.data.wallRegions![0]).toMatchObject({ s0: 3, s1: 247.75 });
+    expect(whole.data.wallRegions![0].full).toBeUndefined();
+    fill(first, true);
+    expect(covers()).toEqual(['3.00-247.75', '252.25-357.00']);
+    expect(whole.data.wallRegions![0].to?.stem).toBe(stem.id);
+  });
+
+  it('a full region on a wall teeing in still covers it when the wall it tees into moves away (its end b slides)', () => {
+    const { split, whole } = forms(stemPlan);
+    const top = whole.wallsOn(whole.data.levels[0].id).find((w) => w.a.y === 0 && w.b.y === 0)!;
+    const pieces = along(split, top).map((x) => x.id);
+    translate(whole, [top.id], P(0, -70));
+    translate(split, pieces, P(0, -70));
+    expectSame(split, whole);
+    const s1 = perRegion(whole).get('m1')!;
+    expect(s1.reduce((t, x) => t + dist(x.a, x.b), 0)).toBeGreaterThan(120);
+  });
+
+  it('a full region covers its wall face after the wall is resized without moving its regions (a typed dimension: moveJoint)', () => {
+    const d = emptyPlan();
+    const L = d.levels[0].id;
+    addWall(d, L, P(120, 60), P(120, 120), INT, 96);
+    const w = d.walls[0];
+    d.wallRegions = [{ id: 'r', wallId: w.id, side: 'left', s0: 0, s1: 60, y0: 0, y1: 96, full: true }];
+    const s = new PlanStore();
+    s.load(d);
+    s.commit((dd) => moveJoint(dd, L, P(120, 120), P(120, 200)));
+    const covered = regionQuadsIn(s, s.data.wallRegions![0]).reduce((t, q) => Math.max(t, q.sb), 0);
+    expect(covered).toBeGreaterThan(139);
   });
 
   it('dragging the pieces of a split wall moves them even when the drag starts along the wall', () => {

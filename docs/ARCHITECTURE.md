@@ -431,8 +431,9 @@ Notes on some of these:
   them in the split, merge and end slide hooks (wall material regions:
   split and end slide). Wall material regions (walls/regions.ts) are cut
   where walls tee in on their side (`faceTees`, `regionQuadsIn`); a full
-  one (`spanned`) fills the face stretches between the T's whose middles lie
-  within its `s0..s1` (a click fills the stretch between the T's on that
+  one fills its face from end to end, whatever length the wall takes, or
+  stops at T's (`from`/`to`: the wall end teeing in there, so the stop goes
+  where the T goes; a click fills the surface between the T's on that
   side), so it never grows over a wall it becomes part of. `wallHooks.topProfile` (raise or clip a wall's top along a
   profile, e.g. gable walls under roof planes) and `wallHooks.faceMaterial`
   (default face materials, e.g. siding outside) extend the default builder;
@@ -462,7 +463,7 @@ Notes on some of these:
   whole wall. The doors, windows and wall material regions of a moved wall
   move with its line (a wall held at both ends by the walls it meets cannot
   move along itself, and neither can its openings); those of the walls that
-  stretch stay put (a full region reaching a wall's end goes on reaching it).
+  stretch stay put (a full region goes on filling to its wall's ends and T's).
   Turning walls (`rotate`: the group rotate handle, Make
   Parallel/Perpendicular, Transform) keeps their corners after every turn,
   so a drag's preview matches its drop (the plan is indexed once per edit,

@@ -5,7 +5,8 @@
 // wall moves because ANOTHER wall moved, its openings' offsets are
 // re-measured from their absolute positions. Wall material regions
 // (regions.ts) are measured from end `a` too and stay put the same way; a
-// full region that fills its wall to an end goes on filling to that end.
+// full region fills its face to the wall's ends wherever they go (or to the
+// T's it stops at, wherever those go: only a stop left without its T stays).
 //
 // Also keeping corners when a wall moves or turns: Chief edits walls joined
 // end to end as an open polyline, and "adjacent segments may extend or
@@ -26,8 +27,12 @@ export interface OpeningAnchors {
   regions: RegionAnchor[];
 }
 
-/** One end of a region: a point in plan, or (a full region filling its wall to an end) how far past that end it reaches. */
-type RegionEnd = { p: Vec2 } | { past: number };
+/**
+ * Where one end of a region (s0 or s1) is in plan: a rectangle's ends, and
+ * the stops of a full region (null: a full region filling on to its wall's
+ * end, wherever that goes).
+ */
+type RegionEnd = { p: Vec2 } | null;
 
 interface RegionAnchor {
   id: string;
@@ -37,22 +42,14 @@ interface RegionAnchor {
   e1: RegionEnd;
 }
 
-/** A full region's span end within this of its wall's end fills the face to that end, wherever the end goes. */
-export const REGION_END = 0.01;
-
 const round3 = (x: number): number => Math.round(x * 1000) / 1000;
 
 /** The ends of region r on wall w (ends a and b as they are now) as RegionEnds. */
 function regionEnds(r: WallRegion, w: { a: Vec2; b: Vec2 }): { e0: RegionEnd; e1: RegionEnd } {
   const L = dist(w.a, w.b);
   const u = L > 1e-9 ? scale(sub(w.b, w.a), 1 / L) : { x: 0, y: 0 };
-  const open = !!(r.full && r.spanned);
-  const end = (s: number, k: 'a' | 'b'): RegionEnd => {
-    if (open && k === 'a' && s <= REGION_END) return { past: -s };
-    if (open && k === 'b' && s >= L - REGION_END) return { past: s - L };
-    return { p: add(w.a, scale(u, s)) };
-  };
-  return r.s0 <= r.s1 ? { e0: end(r.s0, 'a'), e1: end(r.s1, 'b') } : { e0: end(r.s0, 'b'), e1: end(r.s1, 'a') };
+  const at = (s: number, held: boolean): RegionEnd => (held ? { p: add(w.a, scale(u, s)) } : null);
+  return { e0: at(r.s0, !r.full || !!r.from), e1: at(r.s1, !r.full || !!r.to) };
 }
 
 /** Put region r's ends back on wall w (as it is now) where `ends` says they are. */
@@ -60,10 +57,8 @@ function placeRegion(r: WallRegion, w: { a: Vec2; b: Vec2 }, ends: { e0: RegionE
   const L = dist(w.a, w.b);
   if (L < 1e-9) return;
   const u = scale(sub(w.b, w.a), 1 / L);
-  const at = (e: RegionEnd, end: 'a' | 'b'): number => ('p' in e ? round3(dot(sub(e.p, w.a), u)) : end === 'a' ? round3(-e.past) : round3(L + e.past));
-  const up = r.s0 <= r.s1;
-  r.s0 = at(ends.e0, up ? 'a' : 'b');
-  r.s1 = at(ends.e1, up ? 'b' : 'a');
+  if (ends.e0) r.s0 = round3(dot(sub(ends.e0.p, w.a), u));
+  if (ends.e1) r.s1 = round3(dot(sub(ends.e1.p, w.a), u));
 }
 
 /** Remember where the openings and wall material regions of `wallIds` are (call before moving their ends). */
@@ -79,15 +74,15 @@ export function anchorOpenings(d: PlanData, wallIds: Iterable<string>): OpeningA
   }
   for (const r of d.wallRegions ?? []) {
     const w = walls.get(r.wallId);
-    if (w && (!r.full || r.spanned)) out.regions.push({ id: r.id, wallId: r.wallId, ...regionEnds(r, w) });
+    if (w && (!r.full || r.from || r.to)) out.regions.push({ id: r.id, wallId: r.wallId, ...regionEnds(r, w) });
   }
   return out;
 }
 
-/** The anchors moved by `delta` (what a moved wall carries along with its line; ends at its wall's ends stay there). */
+/** The anchors moved by `delta` (what a moved wall carries along with its line). */
 export function shiftAnchors(anchors: OpeningAnchors, delta: Vec2): void {
   for (const [id, p] of anchors.openings) anchors.openings.set(id, add(p, delta));
-  for (const r of anchors.regions) for (const e of [r.e0, r.e1]) if ('p' in e) e.p = add(e.p, delta);
+  for (const r of anchors.regions) for (const e of [r.e0, r.e1]) if (e) e.p = add(e.p, delta);
 }
 
 /**
@@ -120,7 +115,7 @@ export function restoreOpenings(d: PlanData, anchors: OpeningAnchors): void {
 
 /** Region r back on wall `now` as it was on the wall at `was` (its ends before), inside a commit or preview of plan d. */
 export function replaceRegion(d: PlanData, r: WallRegion, was: { a: Vec2; b: Vec2 }, now: { a: Vec2; b: Vec2 }): void {
-  if (r.full && !r.spanned) return;
+  if (r.full && !r.from && !r.to) return;
   placeRegion(r, now, regionEnds(r, was));
   replacedIn(d).add(r.id);
 }
