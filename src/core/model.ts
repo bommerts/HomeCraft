@@ -1191,7 +1191,15 @@ export class PlanStore {
     removeDuplicateWalls(d);
     const wallIds = new Set(d.walls.map((w) => w.id));
     d.openings = d.openings.filter((o) => wallIds.has(o.wallId));
-    for (const o of d.openings) clampOpening(this.wall(o.wallId)!, o);
+    // A door or window keeps to the stretch of its wall between the T-junctions around its centre, as on a wall split
+    // there: a wall ending on one pushes it off the T, narrowing it (dropped at 1" or less), under a raked top where the stretch starts.
+    const tees = new Map<string, Map<string, Vec2[]>>();
+    for (const o of d.openings) {
+      const w = this.wall(o.wallId)!;
+      let level = tees.get(w.levelId);
+      if (!level) tees.set(w.levelId, (level = teePoints(this.wallsOn(w.levelId))));
+      clampOpening(w, o, teeStretch(w, level.get(w.id), o.offset));
+    }
     d.openings = d.openings.filter((o) => o.width > 1);
     d.objects = d.objects.filter((o) => levelIds.has(o.levelId));
     d.roomTags = d.roomTags.filter((t) => levelIds.has(t.levelId));
@@ -1538,13 +1546,44 @@ export function ensureRoomTag(d: PlanData, room: Room): RoomTag {
   return tag;
 }
 
-export function clampOpening(w: Wall, o: Opening): void {
-  const L = wallLength(w);
+/**
+ * Keep an opening inside its wall, clear of the wall's ends and under its
+ * top. `span` (distances from end a; default the whole wall) is the stretch
+ * it keeps to on a wall other walls end on (T-junctions, features/openings
+ * tees.ts): there it stops short of the T's and under a raked top where the
+ * stretch starts, as on the piece of a wall split there.
+ */
+export function clampOpening(w: Wall, o: Opening, span?: { s0: number; s1: number }): void {
+  const s0 = span?.s0 ?? 0;
+  const s1 = span?.s1 ?? wallLength(w);
+  const L = s1 - s0;
   const margin = Math.min(w.thickness / 2 + 1, L / 4);
   o.width = Math.min(o.width, L - 2 * margin);
-  o.offset = Math.max(margin + o.width / 2, Math.min(L - margin - o.width / 2, o.offset));
-  o.height = Math.max(1, Math.min(o.height, w.height - o.sill));
-  o.sill = Math.max(0, Math.min(o.sill, w.height - 1));
+  o.offset = Math.max(s0 + margin + o.width / 2, Math.min(s1 - margin - o.width / 2, o.offset));
+  const hb = (w as RakedWall).heightB;
+  const top = s0 > 0 && typeof hb === 'number' && Number.isFinite(hb) ? Math.round((w.height + ((hb - w.height) * s0) / wallLength(w)) * 1000) / 1000 : w.height;
+  o.height = Math.max(1, Math.min(o.height, top - o.sill));
+  o.sill = Math.max(0, Math.min(o.sill, top - 1));
+}
+
+/**
+ * The stretch of wall w (distances from end a) between its ends and its T
+ * points `tees` (core/geometry teePoints, in order) that holds s; at a T, the
+ * one before it (as splitWall keeps an opening centred there).
+ */
+function teeStretch(w: Wall, tees: readonly Vec2[] | undefined, s: number): { s0: number; s1: number } {
+  let s0 = 0;
+  let s1 = wallLength(w);
+  const u = wallDir(w);
+  for (const p of tees ?? []) {
+    const t = dot(sub(p, w.a), u);
+    if (t < s) s0 = t;
+    else {
+      s1 = t;
+      break;
+    }
+  }
+  return { s0, s1 };
 }
 
 // ---------------------------------------------------------------------------

@@ -479,8 +479,14 @@ Notes on some of these:
   joint slides along it), and a curved wall has end handles only at its
   two ends.
 - **Openings (features/openings)**: `freeOffset(wall, openings, width,
-  want)` (nearest spot that doesn't overlap other openings; placement,
-  dragging, pasting and resizing all use it), `registerPlacementTool(spec)`
+  want, exceptId?, span?)` (nearest spot that doesn't overlap other
+  openings; placement, dragging, pasting and resizing all use it). A door or
+  window keeps to the stretch of its wall between the T-junctions around it
+  (openings/tees.ts: `wallTees`, `openingSpan`; pass the span to
+  `freeOffset` and to core `clampOpening(w, o, span)`), with the end margins
+  of a piece of a wall split there, so whole and split walls give the same
+  result; a wall ending on an opening pushes it off the T (core normalize).
+  `registerPlacementTool(spec)`
   (a door/window tool: swing toward the clicked side, press-and-drag
   hinge, doorway fill), `placementHooks` (the door-window-library supplies
   the type defaults: `plan`, `openDefaults`, `title`; Door and Window

@@ -128,9 +128,9 @@ rotate handle. Rooms are found automatically. Room names travel with their
 walls when you move or rotate them.
 
 **Doors and windows:** click on a wall to place. Drag to slide along the wall
-(or onto a nearby wall); doors and windows never overlap each other. Styles,
-sizes and sills are in the Specification dialog; double-click the Door or
-Window button for their defaults.
+(or onto a nearby wall); doors and windows never overlap each other or a
+wall that meets theirs. Styles, sizes and sills are in the Specification
+dialog; double-click the Door or Window button for their defaults.
 
 **Floors:** Build › Floor › Build New Floor copies the exterior walls of
 the floor below. The floor below shows faded under the plan. 3D shows every
