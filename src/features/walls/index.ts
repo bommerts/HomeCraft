@@ -310,7 +310,14 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
       current = { ...target };
     },
     end() {
-      if (ends.length) requestWallMerge(app.store.data, levelId, current, ends.map((x) => x.id));
+      if (!ends.length) return;
+      // Walls meet anew where the joint moved; where it stayed, only the wall
+      // whose end was dragged asks to merge (dragged away and back, Chief's
+      // way to remove a break), never the walls at a T a wall teeing in was
+      // dragged along.
+      const moved = dist(current, from) > 1e-6;
+      const ids = moved ? ends.map((x) => x.id) : owner ? [owner.id] : ownerId ? [] : ends.map((x) => x.id);
+      if (ids.length) requestWallMerge(app.store.data, levelId, current, ids);
     },
   };
 }

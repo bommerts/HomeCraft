@@ -227,6 +227,23 @@ describe('Add Break', () => {
     expect(m.t.walls()).toEqual(['(0,0)-(240,0)']);
   });
 
+  it('stays where the end of a wall teeing in at it is dragged without moving the joint', async () => {
+    for (const to of [P(120, -30), P(120, 20), P(126, 0)]) {
+      const { t } = await brokenWall();
+      t.setTool('interior-wall');
+      t.drag(P(120, 120), P(120, 0));
+      t.setTool('select');
+      const stem = t.app.store.wallsOn(t.app.levelId).find((w) => w.a.x === 120 && w.b.x === 120)!;
+      t.app.select({ type: 'wall', id: stem.id });
+      const before = JSON.stringify(t.app.store.data.walls);
+      const steps = t.app.store.history().undo.length;
+      t.drag(P(120, 0), to, { steps: 6 });
+      expect(wallsAt(t, 0), JSON.stringify(to)).toHaveLength(2);
+      expect(JSON.stringify(t.app.store.data.walls), JSON.stringify(to)).toBe(before);
+      expect(t.app.store.history().undo.length, JSON.stringify(to)).toBe(steps);
+    }
+  });
+
   it('stays where walls meet the break from both sides', async () => {
     const { t, second } = await brokenWall();
     for (const [a, b] of [
