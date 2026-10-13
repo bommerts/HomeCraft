@@ -149,7 +149,10 @@ export function takeReplacedRegions(d: PlanData): Set<string> {
  * Move every wall end on a level that sits at `from` to `to`, inside a
  * commit (attached walls stretch), keeping the doors and windows of those
  * walls where they are (Chief). Collinear walls of one specification that
- * meet end to end at `to` merge (Auto Merge Collinear Walls).
+ * meet end to end at `to` for the first time merge (Auto Merge Collinear
+ * Walls); walls already joined at `from` stay apart, so a typed length
+ * moves a break between two segments instead of removing it (Chief removes
+ * a break only when the end at it is dragged away and back).
  */
 export function moveWallEnd(d: PlanData, levelId: string, from: Vec2, to: Vec2): void {
   const attached = wallsWithEndAt(d, levelId, from, new Set());
@@ -159,7 +162,8 @@ export function moveWallEnd(d: PlanData, levelId: string, from: Vec2, to: Vec2):
     if (samePoint(w.b, from)) w.b = { ...to };
   }
   restoreOpenings(d, anchors);
-  if (attached.length) requestWallMerge(d, levelId, to, attached.map((w) => w.id));
+  const ids = attached.map((w) => w.id);
+  if (attached.length && wallsWithEndAt(d, levelId, to, new Set(ids)).length) requestWallMerge(d, levelId, to, ids);
 }
 
 /** Wall ids to leave out (a Set, or the keys of a Map). */

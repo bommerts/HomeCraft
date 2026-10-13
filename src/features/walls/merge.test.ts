@@ -15,7 +15,8 @@ import { editTools, runEditTool } from '../../core/edit-tools';
 import { installEditTools } from '../../core/edit-tools-builtin';
 import type { Vec2 } from '../../core/geometry';
 import { autoMergeOn, emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, reverseWall, splitWall, type Opening, type PlanData, type Wall } from '../../core/model';
-import { commands, entityTypes, features } from '../../core/registry';
+import { commands, entityTypes, features, type Field } from '../../core/registry';
+import { sectionsFor } from '../../core/ui/panels';
 import type { DimAnchor } from '../annotations/types';
 import type { CornerTrim } from '../moldings/corner-trim';
 import type { StoredMember } from '../framing/objects';
@@ -258,14 +259,27 @@ describe('Add Break', () => {
     expect(JSON.stringify(t.app.store.data.walls)).toBe(before);
   });
 
-  it('is removed where its end is dragged along the wall, or moved there by a typed length', async () => {
+  it('is removed where its end is dragged along the wall', async () => {
     const { t, second } = await brokenWall();
     t.app.select({ type: 'wall', id: second });
     t.drag(P(120, 0), P(160, 0), { steps: 6 });
     expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+  });
+
+  it('moves, and stays, where a segment’s length or end is typed in the Wall Specification', async () => {
+    const field = (t: TestEditor, id: string, label: string): Field => sectionsFor(t.app, { type: 'wall', id }).flatMap((x) => x.fields).find((f) => f.label === label)!;
+    const typed = async (piece: 'first' | 'second', label: string, value: number): Promise<string[]> => {
+      const b = await brokenWall();
+      const f = field(b.t, b[piece], label);
+      if (f.kind === 'length') f.set(value);
+      return b.t.walls();
+    };
+    expect(await typed('first', 'Wall length', 100)).toEqual(['(0,0)-(100,0)', '(100,0)-(240,0)']);
+    expect(await typed('first', 'Wall length', 150)).toEqual(['(0,0)-(150,0)', '(150,0)-(240,0)']);
+    expect(await typed('second', 'Start X', 100)).toEqual(['(0,0)-(100,0)', '(100,0)-(240,0)']);
     const m = await brokenWall();
     m.t.app.store.commit((d) => moveWallEnd(d, m.t.app.levelId, P(120, 0), P(100, 0)));
-    expect(m.t.walls()).toEqual(['(0,0)-(240,0)']);
+    expect(m.t.walls()).toEqual(['(0,0)-(100,0)', '(100,0)-(240,0)']);
   });
 
   it('stays where the end of a wall teeing in at it is dragged without moving the joint', async () => {
