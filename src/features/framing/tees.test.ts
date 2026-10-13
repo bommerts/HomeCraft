@@ -10,11 +10,12 @@ import { bothForms, ellPlan, FIXTURES, fixtureApp, joinSegments, rakedPlan, sort
 import '../walls/index';
 import '../rooms/index';
 import { framingEstimate } from './estimate';
+import { platformAt } from './floors';
 import type { Member } from './members';
 import { buildFraming, deriveFraming } from './model';
 import { drawFramingPlan } from './plan2d';
 import { FRAMING_DEFAULTS, framingSettings, type FramingSettings } from './settings';
-import { frameWalls } from './walls';
+import { exteriorWallTop, frameWalls } from './walls';
 import './index';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -137,6 +138,50 @@ describe('framing of whole walls at T-junctions, as of the same plans split ther
     expect(heights(split)).toEqual([96, 120]);
     expect(heights(whole)).toEqual([96, 120]);
     expectSameMembers(derived(whole), derived(split));
+  });
+
+  it('reads a raked wall\'s top where each piece starts, at T\'s of walls that bound no room too', async () => {
+    // A 240" x 180" box of 144" walls whose top wall falls from 144" to 96", a No Room Definition
+    // wall teeing into it at x = 120: one room, but the piece from the T starts at 120".
+    const falling: PlanBuilder = () => {
+      const d = emptyPlan();
+      addWall(d, 'L1', P(0, 0), P(240, 0), 6, 144, { heightB: 96 });
+      addWall(d, 'L1', P(240, 0), P(240, 180), 6, 144);
+      addWall(d, 'L1', P(240, 180), P(0, 180), 6, 144);
+      addWall(d, 'L1', P(0, 180), P(0, 0), 6, 144);
+      addWall(d, 'L1', P(120, 0), P(120, 90), 4.5, 144, { noRoomDef: true } as Partial<Wall>);
+      return d;
+    };
+    const { split, whole } = await bothForms(falling, { registries: false });
+    expect(whole.wallsOn('L1').length).toBe(split.wallsOn('L1').length - 1);
+    const joists = (s: PlanStore): Member[] => derived(s).filter((m) => m.role === 'ceiling-joist');
+    const heights = (s: PlanStore): number[] => [...new Set(joists(s).map((m) => Math.round(m.a.y - m.depth / 2)))];
+    expect(heights(split)).toEqual([120]);
+    expect(heights(whole)).toEqual([120]);
+    expectSameMembers(derived(whole), derived(split));
+    // Joists drawn over the room take the same height.
+    const plat = (s: PlanStore) => platformAt(s, framingSettings(s.data.settings), 'L1', P(60, 90));
+    expect(plat(whole)).toEqual(plat(split));
+    expect(plat(split)?.top).toBeGreaterThan(120);
+    expect(plat(split)?.top).toBeLessThan(144);
+  });
+
+  it('takes the exterior wall top where each piece of a raked wall starts, at T\'s of walls that bound no room too', async () => {
+    // A 240" x 180" box whose top wall rises from 96" to 144", a No Room Definition wall teeing
+    // into it at x = 180: the piece from the T starts at 132".
+    const rising: PlanBuilder = () => {
+      const d = emptyPlan();
+      addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
+      addWall(d, 'L1', P(240, 0), P(240, 180), 6, 96);
+      addWall(d, 'L1', P(240, 180), P(0, 180), 6, 96);
+      addWall(d, 'L1', P(0, 180), P(0, 0), 6, 96);
+      addWall(d, 'L1', P(180, 0), P(180, 90), 4.5, 96, { noRoomDef: true } as Partial<Wall>);
+      return d;
+    };
+    const { split, whole } = await bothForms(rising, { registries: false });
+    expect(whole.wallsOn('L1').length).toBe(split.wallsOn('L1').length - 1);
+    expect(exteriorWallTop(split, 'L1')).toBeCloseTo(132, 6);
+    expect(exteriorWallTop(whole, 'L1')).toBeCloseTo(132, 6);
   });
 });
 

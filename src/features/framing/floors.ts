@@ -33,7 +33,7 @@ import {
   type TaggedPoly,
 } from './poly';
 import { platformSettings, type FramingSettings, type PlatformSettings } from './settings';
-import { isFramedWall, isStructuralUnframed, wallStrip, wallTopAt } from './walls';
+import { isFramedWall, isStructuralUnframed, pieceStarts, wallStrip, wallTopAt } from './walls';
 
 export const SUBFLOOR = 0.75;
 /** Joists lap 8" centred over a support (Chief). */
@@ -102,15 +102,16 @@ function roomEdges(store: PlanStore, room: Room, exterior: Set<string>, s: Frami
 }
 
 /**
- * The tops of the walls around a room, each where the room's edge along it
- * starts (a raked wall slopes): the height a piece of the wall split at its
- * T's would have.
+ * The tops of the walls around a room, each where a piece of the room's edge
+ * along it starts (a raked wall slopes): the heights the pieces of the wall
+ * split at its T's would have.
  */
 function roomWallTops(store: PlanStore, room: Room): number[] {
   const out: number[] = [];
   room.wallIds.forEach((id, i) => {
     const w = store.wall(id);
-    if (w) out.push(wallTopAt(w, room.edges[i]?.s0 ?? 0));
+    const e = room.edges[i];
+    if (w) for (const s of e ? pieceStarts(store, w, e.s0, e.s1) : [0]) out.push(wallTopAt(w, s));
   });
   return out;
 }

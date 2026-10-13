@@ -90,8 +90,18 @@ export function wallTopAt(w: Wall, s: number): number {
 }
 
 /**
+ * Where the pieces of a wall split at its T's would start between s0 and s1
+ * along it: s0 and every T point past it. Stretches and room edges are cut
+ * only where room-bounding walls end, a split (and frameWall) at any stem.
+ */
+export function pieceStarts(store: PlanStore, w: Wall, s0: number, s1: number): number[] {
+  const tees = (store.teeStems(w.levelId).get(w.id) ?? []).map((t) => t.s);
+  return [s0, ...tees.filter((s) => s > s0 + POINT_EPS && s < s1 - POINT_EPS)];
+}
+
+/**
  * The plate height trusses bear on: the highest top of a level's exterior
- * walls where they face outside (each stretch's top where it starts, as a
+ * walls where they face outside (each piece's top where it starts, as a
  * wall split at its T's has it), or null with no exterior walls.
  */
 export function exteriorWallTop(store: PlanStore, levelId: string): number | null {
@@ -99,7 +109,7 @@ export function exteriorWallTop(store: PlanStore, levelId: string): number | nul
   for (const [id, list] of store.exteriorStretches(levelId)) {
     const w = store.wall(id);
     if (!w) continue;
-    for (const x of list) top = Math.max(top ?? -Infinity, wallTopAt(w, x.s0));
+    for (const x of list) for (const s of pieceStarts(store, w, x.s0, x.s1)) top = Math.max(top ?? -Infinity, wallTopAt(w, s));
   }
   return top;
 }
