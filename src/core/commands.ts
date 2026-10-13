@@ -8,10 +8,10 @@
 
 import { PRODUCT_NAME, versionLine } from './product';
 import type { App, UnitSystem } from './app';
-import type { PlanSettings } from './model';
+import { autoMergeOn, type PlanSettings } from './model';
 import { DEFAULT_PREFS } from './prefs';
 import { editTools } from './edit-tools';
-import { commands, entityTypes, registerCommand, registerDefaultsSection, registerPrefsSection, tools } from './registry';
+import { commands, entityTypes, registerCommand, registerDefaultsSection, registerPrefsSection, tools, type Field } from './registry';
 import { CHIEF_MENUS, type MenuSpec } from './ui/chief-menus';
 import { openDefaults } from './ui/defaults-dialog';
 import { CHIEF_KEYMAP, formatKey, KEY_SCOPES, keysFor, type KeyScope } from './ui/hotkeys';
@@ -404,6 +404,23 @@ function setting(app: App, fn: (s: PlanSettings) => void): void {
   app.store.commit((d) => fn(d.settings));
 }
 
+/**
+ * General Wall Defaults > Auto Merge Collinear Walls (Chief; on by default):
+ * collinear walls of one specification joined end to end become one wall.
+ */
+export function autoMergeField(app: App): Field {
+  return {
+    kind: 'checkbox',
+    label: 'Auto Merge Collinear Walls',
+    value: autoMergeOn(app.store.data.settings),
+    set: (v) =>
+      setting(app, (x) => {
+        if (v) delete x.autoMergeCollinearWalls;
+        else x.autoMergeCollinearWalls = false;
+      }),
+  };
+}
+
 registerDefaultsSection({
   id: 'walls',
   title: 'Walls',
@@ -413,6 +430,7 @@ registerDefaultsSection({
     return [
       { kind: 'length', label: 'Exterior wall thickness', value: s.exteriorWallThickness, min: 1, set: (v) => setting(app, (x) => (x.exteriorWallThickness = v)) },
       { kind: 'length', label: 'Interior wall thickness', value: s.interiorWallThickness, min: 1, set: (v) => setting(app, (x) => (x.interiorWallThickness = v)) },
+      autoMergeField(app),
     ];
   },
 });

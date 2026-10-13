@@ -29,7 +29,7 @@ export const DEFAULTS_PATHS: Record<string, string[]> = {
 
 /** Search words for the built-in sections (X18's search matches what people call things). */
 export const DEFAULTS_KEYWORDS: Record<string, string[]> = {
-  walls: ['wall', 'thickness', 'wall type', 'exterior', 'interior'],
+  walls: ['wall', 'thickness', 'wall type', 'exterior', 'interior', 'merge', 'collinear'],
   floors: ['floor', 'ceiling', 'height', 'level', 'story'],
   doors: ['door', 'opening'],
   windows: ['window', 'sill', 'opening'],
