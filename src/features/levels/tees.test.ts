@@ -2,15 +2,23 @@
 // the same walls as from the plan split at its T's (core/tee-fixtures.ts).
 
 import { describe, expect, it } from 'vitest';
+import type { Vec2 } from '../../core/geometry';
 import type { PlanStore } from '../../core/model';
-import { bothForms, FIXTURES, joinSegments, sortedKeys } from '../../core/tee-fixtures';
+import { bothForms, deckPlan, FIXTURES, joinSegments, segKey, sortedKeys } from '../../core/tee-fixtures';
 import { buildNewFloor, exteriorParts } from './logic';
+
+const P = (x: number, y: number): Vec2 => ({ x, y });
+
+/** Build Floor N+1 derived from Floor 1: its id. */
+function derive(s: PlanStore): string {
+  let id = '';
+  s.commit((d) => void (id = buildNewFloor(d, { deriveFrom: 'L1' }, exteriorParts(s, 'L1')).id));
+  return id;
+}
 
 /** Build Floor N+1 derived from Floor 1; its walls joined into runs, with their thickness. */
 function derived(s: PlanStore): string[] {
-  let id = '';
-  s.commit((d) => void (id = buildNewFloor(d, { deriveFrom: 'L1' }, exteriorParts(s, 'L1')).id));
-  const walls = s.wallsOn(id);
+  const walls = s.wallsOn(derive(s));
   const byThickness = new Map<number, typeof walls>();
   for (const w of walls) byThickness.set(w.thickness, [...(byThickness.get(w.thickness) ?? []), w]);
   return [...byThickness].flatMap(([t, ws]) => sortedKeys(joinSegments(ws)).map((k) => `${t} ${k}`)).sort();
@@ -30,5 +38,16 @@ describe('Build New Floor (derive) from whole walls at T-junctions', () => {
     const { whole } = await bothForms(FIXTURES.ell);
     const parts = exteriorParts(whole, 'L1').filter((w) => w.a.x === 240 && w.b.x === 240);
     expect(parts.map((w) => [w.a.y, w.b.y])).toEqual([[0, 60]]);
+  });
+
+  it('copies the wall behind a deck, which is an exterior wall (Chief), so the new floor is closed', async () => {
+    const { split, whole } = await bothForms(deckPlan);
+    for (const s of [split, whole]) {
+      const L2 = derive(s);
+      const walls = s.wallsOn(L2);
+      expect(walls.some((w) => w.kind === 'deck-railing')).toBe(false);
+      expect(sortedKeys(joinSegments(walls.filter((w) => w.a.y === 240 && w.b.y === 240)))).toEqual([segKey(P(0, 240), P(360, 240))]);
+      expect(s.rooms(L2)).toHaveLength(1);
+    }
   });
 });

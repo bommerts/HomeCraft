@@ -14,7 +14,8 @@
 //   - Floors are numbered from Floor 1 up; the floor heights follow from the
 //     floor below (Floor 2's floor = Floor 1's ceiling + floor structure).
 
-import { copyMaterialOverrides, newId, requestWallMerge, restackLevels, type Level, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import { copyMaterialOverrides, newId, nonExteriorWallKinds, requestWallMerge, restackLevels, type Level, type PlanData, type PlanStore, type Room, type Wall } from '../../core/model';
+import { roomKind } from '../../core/registry';
 
 /** "Floor 3" style names (renumbered automatically); anything else was named by hand. */
 const AUTO_NAME = /^Floor \d+$/;
@@ -49,24 +50,31 @@ export interface NewFloorOptions {
   floorThickness?: number;
 }
 
+/** Room kinds that count as outside (Chief: a wall that defines an exterior room is an exterior wall), as for Wall Types. */
+const OUTDOOR_KINDS = new Set(['exterior', 'porch']);
+
 /**
  * The walls a floor derived from `levelId` copies: its exterior walls, never
- * interior walls. A wall a garage or a wing tees into is exterior along part
- * of its length only (PlanStore.exteriorStretches): only that part is
- * copied (consecutive exterior stretches facing out the same way stay one
- * wall). Parts keep the wall's id, for its painted faces.
+ * interior walls. A wall is exterior where it has an indoor room on one side
+ * only: the outside, a deck or a porch is on the other (Chief). A wall a
+ * garage or a wing tees into is exterior along part of its length only:
+ * only that part is copied (consecutive exterior stretches facing out the
+ * same way stay one wall). Parts keep the wall's id, for its painted faces.
  */
 export function exteriorParts(store: PlanStore, levelId: string): Wall[] {
+  const indoor = (r: Room | null): boolean => !!r && !OUTDOOR_KINDS.has(roomKind(r));
   const out: Wall[] = [];
-  for (const [id, list] of store.exteriorStretches(levelId)) {
-    const w = store.wall(id);
-    if (!w) continue;
+  for (const w of store.wallsOn(levelId)) {
+    if (nonExteriorWallKinds.has(w.kind ?? 'wall')) continue;
+    const list = (store.wallStretches(levelId).get(w.id) ?? []).filter((st) => indoor(st.left) !== indoor(st.right));
+    if (!list.length) continue;
     const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
     const runs: { s0: number; s1: number; a: Wall['a']; b: Wall['b']; outside: string }[] = [];
     for (const st of [...list].sort((m, n) => m.s0 - n.s0)) {
+      const outside = indoor(st.left) ? 'right' : 'left';
       const last = runs[runs.length - 1];
-      if (last && last.outside === st.outside && Math.abs(st.s0 - last.s1) < 0.01) Object.assign(last, { s1: st.s1, b: st.b });
-      else runs.push({ s0: st.s0, s1: st.s1, a: st.a, b: st.b, outside: st.outside });
+      if (last && last.outside === outside && Math.abs(st.s0 - last.s1) < 0.01) Object.assign(last, { s1: st.s1, b: st.b });
+      else runs.push({ s0: st.s0, s1: st.s1, a: st.a, b: st.b, outside });
     }
     for (const r of runs) out.push(r.s0 < 0.01 && r.s1 > L - 0.01 ? w : { ...w, a: { ...r.a }, b: { ...r.b } });
   }
