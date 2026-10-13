@@ -11,12 +11,13 @@
 import { getApp, type App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import { add, cross, dist, dot, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, moveJoint, newId, type PlanData, type Wall } from '../../core/model';
+import { clone, newId, type PlanData, type Wall } from '../../core/model';
 import { entityTypes, registerEntityType, registerOverlay, registerProps, type DragSession, type Field, type Handle, type PropSection } from '../../core/registry';
 import { registerEditTool } from '../../core/edit-tools';
 import { SELECT_COLOR } from '../../core/render2d';
 import { formatAngle, parseLength } from '../../core/units';
 import { reflectPoint, rotateAbout } from '../cad-tools/geom';
+import { moveWallEnd } from '../walls/anchors';
 import { straightLine, walkRun, wallU, type AnchorWorld } from './anchors';
 import { anchorWorld, dimFormat2Of, dimFormatOf, dimLayer, dimPoints, dimStyleOf, findDim, hintField, resolvedPoints } from './data';
 import { extAt, fixAxis, insertDimPoint, linearCount, removeDimPoint, tidyExts } from './dimedit';
@@ -183,7 +184,8 @@ export function applyWallResize(app: App, r: WallResize, target: number): boolea
     return true;
   }
   const to = add(r.joint, move);
-  app.store.commit((d) => moveJoint(d, r.levelId, r.joint, { x: Math.round(to.x * 1000) / 1000, y: Math.round(to.y * 1000) / 1000 }));
+  // As a typed Wall length does: doors and windows stay where they are, and walls joined end to end there merge.
+  app.store.commit((d) => moveWallEnd(d, r.levelId, r.joint, { x: Math.round(to.x * 1000) / 1000, y: Math.round(to.y * 1000) / 1000 }));
   return true;
 }
 

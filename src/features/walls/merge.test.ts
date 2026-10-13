@@ -21,6 +21,7 @@ import type { DimAnchor } from '../annotations/types';
 import type { CornerTrim } from '../moldings/corner-trim';
 import type { StoredMember } from '../framing/objects';
 import { dimPoints } from '../annotations/data';
+import { applyWallResize, dimWallResize } from '../annotations/dim-entity';
 import { roomFaceKey } from '../rooms/faces';
 import { importDefaults, resetSettings } from '../templates/defaults-ui';
 import { moveWallEnd } from './anchors';
@@ -355,6 +356,41 @@ describe('moving and joining walls', () => {
     t.click(P(210, 0));
     expect(t.walls()).toEqual(['(0,0)-(120,0)', '(120,0)-(480,0)']);
     expect(t.sel()).toEqual(['wall:b']);
+  });
+
+  it('merges walls a typed length joins end to end, in the Wall Specification or a dimension, keeping windows in place', async () => {
+    // a (0..100) with a window at 50, b (120..240).
+    const gap = (): PlanData => {
+      const d = emptyPlan();
+      d.walls = [wall('a', P(0, 0), P(100, 0)), wall('b', P(120, 0), P(240, 0))];
+      d.openings = [{ id: 'win', wallId: 'a', kind: 'window', offset: 50, width: 24, height: 36, sill: 30 }];
+      return d;
+    };
+    const t = await editor('select', gap());
+    const f = sectionsFor(t.app, { type: 'wall', id: 'a' }).flatMap((x) => x.fields).find((x) => x.label === 'Wall length')!;
+    if (f.kind === 'length') f.set(120);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)']);
+    const center = (e: TestEditor): number => {
+      const o = e.app.store.opening('win')!;
+      const w = e.app.store.wall(o.wallId)!;
+      return w.a.x + o.offset;
+    };
+    // Typed into a dimension from a's start to its end (the end moves), and from its end to its start (the start moves).
+    for (const [ends, walls] of [
+      [['a', 'b'], ['(0,0)-(240,0)']],
+      [['b', 'a'], ['(-20,0)-(100,0)', '(120,0)-(240,0)']],
+    ] as const) {
+      const e = await editor('select', gap());
+      e.app.store.commit((d) => {
+        const at = (end: 'a' | 'b'): Vec2 => (end === 'a' ? P(0, 0) : P(100, 0));
+        d.dimensions = [{ id: 'd1', levelId: 'L1', kind: 'aligned', a: at(ends[0]), b: at(ends[1]), offset: 30, anchors: ends.map((end) => ({ k: 'wend', w: 'a', end, side: 0 })) as DimAnchor[] }];
+      });
+      const r = dimWallResize(e.app, 'd1');
+      expect(r, ends.join()).not.toBeNull();
+      expect(applyWallResize(e.app, r!, 120), ends.join()).toBe(true);
+      expect(e.walls(), ends.join()).toEqual(walls);
+      expect(center(e), ends.join()).toBeCloseTo(50, 6);
+    }
   });
 
   it('merges the walls Fix Wall Connections joins end to end, not those a wall is drawn to', async () => {
