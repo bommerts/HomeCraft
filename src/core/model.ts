@@ -1191,7 +1191,15 @@ export class PlanStore {
     removeDuplicateWalls(d);
     const wallIds = new Set(d.walls.map((w) => w.id));
     d.openings = d.openings.filter((o) => wallIds.has(o.wallId));
-    for (const o of d.openings) clampOpening(this.wall(o.wallId)!, o);
+    // A door or window keeps to the stretch of its wall between the T-junctions around its centre, as on a wall split
+    // there: a wall ending on one pushes it off the T, narrowing it (dropped at 1" or less), under a raked top where the stretch starts.
+    const tees = new Map<string, Map<string, Vec2[]>>();
+    for (const o of d.openings) {
+      const w = this.wall(o.wallId)!;
+      let level = tees.get(w.levelId);
+      if (!level) tees.set(w.levelId, (level = teePoints(this.wallsOn(w.levelId))));
+      clampOpening(w, o, teeStretch(w, level.get(w.id), o.offset));
+    }
     d.openings = d.openings.filter((o) => o.width > 1);
     d.objects = d.objects.filter((o) => levelIds.has(o.levelId));
     d.roomTags = d.roomTags.filter((t) => levelIds.has(t.levelId));
@@ -1556,6 +1564,26 @@ export function clampOpening(w: Wall, o: Opening, span?: { s0: number; s1: numbe
   const top = s0 > 0 && typeof hb === 'number' && Number.isFinite(hb) ? Math.round((w.height + ((hb - w.height) * s0) / wallLength(w)) * 1000) / 1000 : w.height;
   o.height = Math.max(1, Math.min(o.height, top - o.sill));
   o.sill = Math.max(0, Math.min(o.sill, top - 1));
+}
+
+/**
+ * The stretch of wall w (distances from end a) between its ends and its T
+ * points `tees` (core/geometry teePoints, in order) that holds s; at a T, the
+ * one before it (as splitWall keeps an opening centred there).
+ */
+function teeStretch(w: Wall, tees: readonly Vec2[] | undefined, s: number): { s0: number; s1: number } {
+  let s0 = 0;
+  let s1 = wallLength(w);
+  const u = wallDir(w);
+  for (const p of tees ?? []) {
+    const t = dot(sub(p, w.a), u);
+    if (t < s) s0 = t;
+    else {
+      s1 = t;
+      break;
+    }
+  }
+  return { s0, s1 };
 }
 
 // ---------------------------------------------------------------------------

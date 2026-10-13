@@ -199,6 +199,28 @@ describe.each(Object.keys(FIXTURES))('doors and windows near T-junctions: %s', (
       expect(diffs(widths.map(String), keys(split), keys(whole)), o.id).toEqual([]);
     }
   });
+
+  it('raising a door or window in its specification stops at the wall top alike, then resizing keeps it', async () => {
+    // On a raked wall the top is where the stretch between the T's starts, as on the piece of a wall split there.
+    const { split, whole } = await bothForms(FIXTURES[name], { registries: false });
+    for (const o of whole.data.openings) {
+      const levelId = whole.wall(o.wallId)!.levelId;
+      const heights = [o.height + 12, o.height + 30, o.height + 60];
+      const keys = (store: PlanStore): string[] => {
+        const app = fixtureApp(store, levelId);
+        return heights.flatMap((v) => {
+          const sections = [propsProviders.get('opening')!.sections(app, { type: 'opening', id: o.id })].flat() as PropSection[];
+          const field = sections.flatMap((s) => s.fields).find((f) => 'label' in f && f.label === 'Height') as { set: (v: number) => void };
+          field.set(v);
+          const out = [keyIn(store, o.id), ...resizeKeys(store, o.id, levelId).filter((_, i) => i % 9 === 0)];
+          store.undo();
+          return out;
+        });
+      };
+      const a = keys(split);
+      expect(diffs(a.map((_, i) => `${heights[Math.floor(i / 11)]} #${i % 11}`), a, keys(whole)), o.id).toEqual([]);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -6,8 +6,8 @@
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { Build3DContext, MeshMeta, OpeningFrame, OpeningStyle, PropSection } from '../../core/registry';
-import { add, closestOnSegment, cross, dot, perp, scale, sub, teePoints, type Vec2 } from '../../core/geometry';
-import { clampOpening, clone, deleteOpening, newId, pointOnWall, registerNormalizer, wallDir, type Opening, type OpeningKind, type PlanData, type Wall } from '../../core/model';
+import { add, closestOnSegment, cross, dot, perp, scale, sub, type Vec2 } from '../../core/geometry';
+import { clampOpening, clone, deleteOpening, newId, pointOnWall, wallDir, type Opening, type OpeningKind, type PlanData, type Wall } from '../../core/model';
 import {
   openingStyles,
   wallKindOf,
@@ -144,27 +144,6 @@ function fits(w: Wall, width: number, span: WallSpan = teeSpan(w, [], 0)): boole
 
 /** Where along wall w the cursor at p is, in whole inches from the stretch's start. */
 const alongAt = (w: Wall, span: WallSpan, p: Vec2): number => roundAlong(span, dot(sub(p, w.a), wallDir(w)));
-
-// A wall ending on a door's or window's wall (drawn or moved there) pushes the
-// opening off the T into the stretch its centre is in, narrowing it to fit,
-// as splitting the wall there does; one left 1" wide or less goes, as in core.
-registerNormalizer((d) => {
-  const walls = new Map(d.walls.map((w) => [w.id, w]));
-  const levels = new Map<string, Map<string, Vec2[]>>();
-  let narrowed = false;
-  for (const o of d.openings) {
-    const w = walls.get(o.wallId);
-    if (!w) continue;
-    let tees = levels.get(w.levelId);
-    if (!tees) levels.set(w.levelId, (tees = teePoints(d.walls.filter((x) => x.levelId === w.levelId))));
-    const pts = tees.get(w.id);
-    if (!pts) continue;
-    const u = wallDir(w);
-    clampOpening(w, o, teeSpan(w, pts.map((p) => dot(sub(p, w.a), u)), o.offset));
-    if (o.width <= 1) narrowed = true;
-  }
-  if (narrowed) d.openings = d.openings.filter((o) => o.width > 1);
-});
 
 // ---------------------------------------------------------------------------
 // Entity type

@@ -477,7 +477,7 @@ Notes on some of these:
   (openings/tees.ts: `wallTees`, `openingSpan`; pass the span to
   `freeOffset` and to core `clampOpening(w, o, span)`), with the end margins
   of a piece of a wall split there, so whole and split walls give the same
-  result; a wall ending on an opening pushes it off the T (normalizer).
+  result; a wall ending on an opening pushes it off the T (core normalize).
   `registerPlacementTool(spec)`
   (a door/window tool: swing toward the clicked side, press-and-drag
   hinge, doorway fill), `placementHooks` (the door-window-library supplies
