@@ -7,10 +7,11 @@
 // stay whole there (Chief keeps a wall whole where another wall's end meets
 // its middle, a T), so "the end of this wall" means walking along straight
 // continuations until the face actually turns (or, for the centerline, until
-// a real joint); a wall the run ends on the middle of stops it like walls
-// ending there. That keeps a dimension on the outside of a wall correct when
-// an interior wall is later T'd into it. The corner a T makes on a whole
-// wall's face is the end of the wall teeing in (teeCorner). Pure (no DOM).
+// a real joint); a wall the run ends on the middle of, or a T on a wall it
+// walks onto, stops it as walls ending there would. That keeps a dimension
+// on the outside of a wall correct when an interior wall is later T'd into
+// it. The corner a T makes on a whole wall's face is the end of the wall
+// teeing in (teeCorner). Pure (no DOM).
 
 import { add, computeWallOutlines, cross, dist, dot, norm, perp, scale, sub, teePoints, type Vec2, type WallOutline } from '../../core/geometry';
 import type { Opening, PlacedObject, PlanData, Wall } from '../../core/model';
@@ -85,7 +86,7 @@ export function outlineCorner(o: WallOutline, end: 'a' | 'b', side: 1 | -1): Vec
 }
 
 export interface RunEnd {
-  /** The last wall of the run and its end reached. */
+  /** The last wall of the run and the end it was walked toward (a T on that wall may stop it short: then `joint` is that T). */
   wall: Wall;
   end: 'a' | 'b';
   /** The face side relative to that last wall's own a->b direction. */
@@ -105,6 +106,9 @@ export interface RunEnd {
  * stopping where a wall meets on this face's side or the thickness changes.
  * A wall running through the joint (the walked wall tees into its middle)
  * meets it from both sides, as the two pieces of a wall split there would.
+ * On each wall walked onto, the first T past the joint (any, for the
+ * centerline; a wall teeing into this face, for a face) ends the run, as the
+ * end of the piece split there would.
  */
 export function walkRun(ix: WallIndex, w: Wall, end: 'a' | 'b', side: -1 | 0 | 1): RunEnd {
   let cur = w;
@@ -147,8 +151,46 @@ export function walkRun(ix: WallIndex, w: Wall, end: 'a' | 'b', side: -1 | 0 | 1
     curEnd = nextEnd;
     seen.add(next.id);
     walls.push(next);
+    const tee = teeStop(ix, next, nextEnd, curSide);
+    if (tee) return { wall: next, end: nextEnd, side: curSide, ...tee, walls };
   }
   return { wall: cur, end: curEnd, side: curSide, joint: { ...cur[curEnd] }, point: { ...cur[curEnd] }, walls };
+}
+
+/**
+ * The first T on wall w walking toward its end `end` from the other one:
+ * for the centerline (side 0) any T, located at the T; for a face, the
+ * nearest wall teeing into that face, located at its corner on the face.
+ */
+function teeStop(ix: WallIndex, w: Wall, end: 'a' | 'b', side: -1 | 0 | 1): { joint: Vec2; point: Vec2 } | null {
+  if (side === 0) {
+    const ts = ix.tees.get(w.id) ?? [];
+    const J = end === 'b' ? ts[0] : ts[ts.length - 1];
+    return J ? { joint: { ...J }, point: { ...J } } : null;
+  }
+  const gaps = teeGapList(ix, w, side);
+  if (!gaps.length) return null;
+  const g = end === 'b' ? gaps[0] : gaps.reduce((m, x) => (x.s1 > m.s1 ? x : m));
+  const u = wallU(w);
+  const s = end === 'b' ? g.s0 : g.s1;
+  return { joint: { ...g.J }, point: add(add(w.a, scale(u, s)), scale(perp(u), (side * w.thickness) / 2)) };
+}
+
+/** teeGaps with the T each gap is at. */
+function teeGapList(ix: WallIndex, w: Wall, side: 1 | -1): { s0: number; s1: number; J: Vec2 }[] {
+  const u = wallU(w);
+  const out: { s0: number; s1: number; J: Vec2 }[] = [];
+  for (const J of ix.tees.get(w.id) ?? []) {
+    for (const e of ix.at(J)) {
+      if (e.wall.id === w.id) continue;
+      const c = cross(u, sub(e.wall[e.end === 'a' ? 'b' : 'a'], J));
+      if (Math.abs(c) < 1e-6 || Math.sign(c) !== side) continue;
+      const o = ix.outlines.get(e.wall.id);
+      const ss = (o ? [outlineCorner(o, e.end, 1), outlineCorner(o, e.end, -1)] : [J]).map((p) => dot(sub(p, w.a), u));
+      out.push({ s0: Math.min(...ss), s1: Math.max(...ss), J });
+    }
+  }
+  return out.sort((m, n) => m.s0 - n.s0);
 }
 
 /**
@@ -158,19 +200,7 @@ export function walkRun(ix: WallIndex, w: Wall, end: 'a' | 'b', side: -1 | 0 | 1
  * the pieces of w split at the T would end there.
  */
 export function teeGaps(ix: WallIndex, w: Wall, side: 1 | -1): [number, number][] {
-  const u = wallU(w);
-  const out: [number, number][] = [];
-  for (const J of ix.tees.get(w.id) ?? []) {
-    for (const e of ix.at(J)) {
-      if (e.wall.id === w.id) continue;
-      const c = cross(u, sub(e.wall[e.end === 'a' ? 'b' : 'a'], J));
-      if (Math.abs(c) < 1e-6 || Math.sign(c) !== side) continue;
-      const o = ix.outlines.get(e.wall.id);
-      const ss = (o ? [outlineCorner(o, e.end, 1), outlineCorner(o, e.end, -1)] : [J]).map((p) => dot(sub(p, w.a), u));
-      out.push([Math.min(...ss), Math.max(...ss)]);
-    }
-  }
-  return out.sort((m, n) => m[0] - n[0]);
+  return teeGapList(ix, w, side).map((g) => [g.s0, g.s1]);
 }
 
 /**

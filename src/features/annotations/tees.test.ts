@@ -9,9 +9,9 @@
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
 import { add, closestOnSegment, dist, dot, labelPoint, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
+import { addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
 import { entityTypes } from '../../core/registry';
-import { bothForms, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { bothForms, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import '../walls/index';
 import { outlinePolygon } from '../walls/pieces';
 import { buildAnchorWorld, faceLines, resolveAnchor, snapCandidates, walkRun, wallU, type AnchorWorld } from './anchors';
@@ -71,14 +71,46 @@ function ellLike(): PlanData {
     { id: 'win3', wallId: on(P(240, 140)), kind: 'window', offset: off(P(240, 140)), width: 30, height: 48, sill: 32 },
     { id: 'door1', wallId: on(P(180, 180)), kind: 'door', offset: off(P(180, 180)), width: 32, height: 80, sill: 0 },
   );
+  return stableWallIds(d);
+}
+
+/** Wall ids w1, w2, ... in drawing order. */
+function stableWallIds(d: PlanData): PlanData {
   const ids = new Map(d.walls.map((w, i) => [w.id, `w${i + 1}`]));
   for (const w of d.walls) w.id = ids.get(w.id)!;
   for (const o of d.openings) o.wallId = ids.get(o.wallId)!;
   return d;
 }
 
+/**
+ * A 240" x 180" box whose top wall steps (120" high to x = 60, 96" on), with
+ * a wall teeing into the 96" part from below at x = 120 and a garden wall
+ * from above at x = 180. The plain joint at x = 60 stays in the whole form,
+ * so runs cross it onto a whole wall with T's further along.
+ */
+function steppedPlan(): PlanData {
+  const d = emptyPlan();
+  addWall(d, 'L1', P(0, 0), P(60, 0), 6, 120);
+  const pts = [P(60, 0), P(240, 0), P(240, 180), P(0, 180), P(0, 0)];
+  for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[i + 1], 6, 96);
+  addWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 96);
+  addWall(d, 'L1', P(180, 0), P(180, -60), 4.5, 48);
+  const on = (at: Vec2): Wall => d.walls.find((w) => Math.abs(dist(w.a, at) + dist(at, w.b) - dist(w.a, w.b)) < 0.01)!;
+  const place = (id: string, at: Vec2, width: number): void => {
+    const w = on(at);
+    d.openings.push({ id, wallId: w.id, kind: 'window', offset: dist(w.a, at), width, height: 48, sill: 32 });
+  };
+  place('win1', P(30, 0), 24);
+  place('win2', P(210, 0), 24);
+  place('win3', P(150, 0), 20);
+  return stableWallIds(d);
+}
+
+/** The fixtures and the plans of this file every parity test runs on. */
+const PLANS: Record<string, PlanBuilder> = { ...FIXTURES, stepped: steppedPlan };
+
 describe('auto dimensions on whole walls', () => {
-  for (const [name, builder] of Object.entries(FIXTURES)) {
+  for (const [name, builder] of Object.entries(PLANS)) {
     it(`${name}: Auto Exterior Dimensions are the same rows and points`, async () => {
       const { split, whole } = await bothForms(builder, { registries: false });
       for (const levelId of levelsOf(split)) {
@@ -124,8 +156,45 @@ describe('auto dimensions on whole walls', () => {
   });
 });
 
+describe('wall runs onto whole walls', () => {
+  for (const [name, builder] of Object.entries(PLANS)) {
+    it(`${name}: a wall in both forms locates the same run ends`, async () => {
+      // A dimension point stored on a wall the merge leaves alone (as an old plan has it) stays where it was.
+      const { split, whole } = await bothForms(builder, { registries: false });
+      for (const levelId of levelsOf(split)) {
+        const ws = worldOf(split, levelId);
+        const ww = worldOf(whole, levelId);
+        for (const w of split.wallsOn(levelId)) {
+          const kept = whole.wallsOn(levelId).find((x) => dist(x.a, w.a) < 0.01 && dist(x.b, w.b) < 0.01);
+          if (!kept) continue;
+          for (const end of ['a', 'b'] as const) {
+            for (const side of [1, 0, -1] as const) {
+              const at = (world: AnchorWorld, id: string): string => ptKey(resolveAnchor(world, { k: 'wend', w: id, end, side })!);
+              expect(at(ww, kept.id), `${w.id} ${end} ${side}`).toBe(at(ws, w.id));
+            }
+          }
+        }
+      }
+    });
+  }
+
+  it('a run crossing a plain joint stops at the first T on the whole wall past it', async () => {
+    const { split, whole } = await bothForms(steppedPlan, { registries: false });
+    // The 120" part of the top wall is kept; the 96" part is one wall in the whole form.
+    expect(whole.wallsOn('L1').length).toBeLessThan(split.wallsOn('L1').length);
+    for (const store of [split, whole]) {
+      const world = worldOf(store, 'L1');
+      const A = store.wallsOn('L1').find((w) => w.a.x === 0 && w.a.y === 0 && w.b.x === 60)!;
+      // Inside: the face of the wall teeing in from below; outside: the garden wall's; centerline: the first T.
+      expect(ptKey(walkRun(world.ix, A, 'b', 1).point)).toBe(ptKey(P(117.75, 3)));
+      expect(ptKey(walkRun(world.ix, A, 'b', -1).point)).toBe(ptKey(P(177.75, -3)));
+      expect(ptKey(walkRun(world.ix, A, 'b', 0).point)).toBe(ptKey(P(120, 0)));
+    }
+  });
+});
+
 describe('temporary dimensions on whole walls', () => {
-  for (const [name, builder] of Object.entries(FIXTURES)) {
+  for (const [name, builder] of Object.entries(PLANS)) {
     it(`${name}: a door or window measures to the same corners and openings`, async () => {
       const { split, whole } = await bothForms(builder, { registries: false });
       const temps = (store: PlanStore, id: string, side: 1 | -1): string[] => {
@@ -159,7 +228,7 @@ describe('temporary dimensions on whole walls', () => {
 });
 
 describe('dimension tool snaps on whole walls', () => {
-  for (const [name, builder] of Object.entries(FIXTURES)) {
+  for (const [name, builder] of Object.entries(PLANS)) {
     it(`${name}: the same corners and wall surfaces`, async () => {
       const { split, whole } = await bothForms(builder, { registries: false });
       for (const levelId of levelsOf(split)) {
@@ -189,7 +258,7 @@ function locateInputOf(store: PlanStore, levelId: string): LocateInput {
 }
 
 describe('locating along a dimension line on whole walls', () => {
-  for (const [name, builder] of Object.entries(FIXTURES)) {
+  for (const [name, builder] of Object.entries(PLANS)) {
     it(`${name}: lines across the rooms and along the walls locate the same points`, async () => {
       const { split, whole } = await bothForms(builder, { registries: false });
       for (const levelId of levelsOf(split)) {
@@ -266,10 +335,10 @@ describe('typing a wall length into a dimension on whole walls', () => {
     return best.an;
   }
 
-  /** Resize what a dimension from p to q measures to `target`; the walls after, joined into runs. */
-  function resize(store: PlanStore, p: Vec2, q: Vec2, target: number): { value: number; walls: string[] } | null {
+  /** Resize what a dimension from p to q (anchored at the corners there, or by `anchors`) measures to `target`; the walls after, joined into runs. */
+  function resize(store: PlanStore, p: Vec2, q: Vec2, target: number, anchors?: (world: AnchorWorld) => DimAnchor[]): { value: number; walls: string[] } | null {
     const world = worldOf(store, 'L1');
-    const dim: Dimension = { id: 'dim', levelId: 'L1', kind: 'aligned', a: p, b: q, offset: 24, anchors: [cornerAt(world, p, q), cornerAt(world, q, p)] };
+    const dim: Dimension = { id: 'dim', levelId: 'L1', kind: 'aligned', a: p, b: q, offset: 24, anchors: anchors?.(world) ?? [cornerAt(world, p, q), cornerAt(world, q, p)] };
     store.commit((d) => (d.dimensions = [dim]));
     const r = wallResizeFor(world, dim, resolvedPoints(dim, world));
     if (!r) return null;
@@ -311,6 +380,22 @@ describe('typing a wall length into a dimension on whole walls', () => {
     const s = resize(split, P(82, 3), P(158, 3), 88);
     expect(s).not.toBeNull();
     expect(resize(whole, P(82, 3), P(158, 3), 88)).toEqual(s);
+  });
+
+  it('resizes a run stored on a wall that crosses a plain joint onto a whole wall', async () => {
+    // Both points on the 120" part of the stepped top wall, its end b walking past the step to the T at x = 120.
+    const { split, whole } = await bothForms(steppedPlan, { registries: false });
+    const anchors = (world: AnchorWorld): DimAnchor[] => {
+      const A = [...world.ix.walls.values()].find((w) => w.a.x === 0 && w.a.y === 0 && w.b.x === 60)!;
+      return [
+        { k: 'wend', w: A.id, end: 'a', side: 1 },
+        { k: 'wend', w: A.id, end: 'b', side: 1 },
+      ];
+    };
+    const s = resize(split, P(3, 3), P(117.75, 3), 102, anchors);
+    expect(s).not.toBeNull();
+    expect(s!.value).toBeCloseTo(102);
+    expect(resize(whole, P(3, 3), P(117.75, 3), 102, anchors)).toEqual(s);
   });
 
   it('is not offered across a T on the measured face', async () => {
