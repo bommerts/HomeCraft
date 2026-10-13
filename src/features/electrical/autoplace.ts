@@ -544,9 +544,11 @@ export interface ExteriorWall {
  */
 export function planExteriorOutlets(walls: ExteriorWall[], settings: AutoSettings): AutoSpot[] {
   const out: AutoSpot[] = [];
+  // The best wall by score (to 0.01); a tie goes to the one whose middle is
+  // leftmost, then topmost, so the choice does not depend on the walls' order.
   const pick = (want: number): ExteriorWall | null => {
     let best: ExteriorWall | null = null;
-    let bestScore = -Infinity;
+    let bestKey: number[] = [];
     for (const w of walls) {
       if (w.wall.ignore) continue;
       const facing = w.outward.y * want;
@@ -554,8 +556,11 @@ export function planExteriorOutlets(walls: ExteriorWall[], settings: AutoSetting
       const L = dist(w.wall.a, w.wall.b);
       if (L < 36) continue;
       const score = L + (w.openings.some((o) => o.kind === 'door') ? 2000 : 0) + facing * 100;
-      if (score > bestScore) {
-        bestScore = score;
+      const mid = scale(add(w.wall.a, w.wall.b), 0.5);
+      const key = [-score, mid.x, mid.y].map((v) => Math.round(v * 100));
+      const k = key.findIndex((v, i) => v !== bestKey[i]);
+      if (!best || (k >= 0 && key[k] < bestKey[k])) {
+        bestKey = key;
         best = w;
       }
     }

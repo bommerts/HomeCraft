@@ -87,12 +87,37 @@ function doorlessRooms(): PlanData {
   return d;
 }
 
+/**
+ * An L whose back steps from y = 0 to y = 60 at x = 300, with a partition
+ * teeing into the first back wall at x = 120: its stretch 120..300 and the
+ * stepped back wall 300..480 are both 180" with no door, and in the split
+ * form the piece 120..300 comes after the stepped wall in the plan.
+ */
+function steppedBack(): PlanData {
+  const d = emptyPlan();
+  const pts = [P(0, 0), P(300, 0), P(300, 60), P(480, 60), P(480, 240), P(0, 240)];
+  pts.forEach((p, i) => addWall(d, 'L1', p, pts[(i + 1) % pts.length], 6, 96));
+  addWall(d, 'L1', P(120, 0), P(120, 240), 4.5, 96);
+  return d;
+}
+
 describe('auto placed outlets, switches and lights with whole walls at T-junctions', () => {
   it('spaces outlets around a room without doors from the same corner in both forms', async () => {
     const { split, whole } = await bothForms(doorlessRooms);
     const want = devices(split);
     expect(want.filter((d) => d.includes(' wall ')).length).toBeGreaterThan(5);
     expect(devices(whole)).toEqual(want);
+  });
+
+  it('breaks a tie between equal exterior stretches by where they are, not by wall order', async () => {
+    const { split, whole } = await bothForms(steppedBack);
+    const want = devices(split).filter((d) => d.includes(' exterior '));
+    expect(want).toHaveLength(2);
+    expect(devices(whole).filter((d) => d.includes(' exterior '))).toEqual(want);
+    // Whatever order the stretches come in.
+    const settings = electricalSettings(whole.data.settings);
+    const ext = exteriorWallsOf(whole, 'L1', autoWalls(whole, 'L1'), autoOpenings(whole, 'L1'));
+    expect(planExteriorOutlets([...ext].reverse(), settings).map(spot)).toEqual(planExteriorOutlets(ext, settings).map(spot));
   });
 
   it('takes a room ceiling under a raked wall from where the room runs along it', async () => {
