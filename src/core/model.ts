@@ -783,6 +783,10 @@ export class PlanStore {
         const along = dot(sub(q, host.a), hu);
         if (along < -ON_LINE || along > L + ON_LINE) continue;
         next = round3(q);
+        // A stem that would vanish (with its doors and windows) or turn around
+        // stays where it is: drags stop short of that (the walls feature), and
+        // a typed move leaves it rather than deleting it.
+        if (dist(next, other) < 1 || dot(sub(next, other), sub(t.base, other)) <= 0) continue;
       } else next = { ...t.base };
       if (t.end === 'a' && dist(next, cur) > 1e-9) {
         // Openings are measured from end a: re-measure them from where it is now.

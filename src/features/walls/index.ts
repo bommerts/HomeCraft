@@ -224,6 +224,41 @@ function wholeThrough(app: App, levelId: string, at: Vec2): { wall: Wall; line: 
   return out;
 }
 
+/** A wall teeing into another (an end on its middle): the end at the T, its far end and its shortest length. */
+interface StemEnd {
+  at: Vec2;
+  far: Vec2;
+  min: number;
+}
+
+/** The walls teeing into wall `id`, as they are now. */
+function stemsOf(app: App, levelId: string, id: string): StemEnd[] {
+  return (app.store.teeStems(levelId).get(id) ?? []).flatMap((t) => {
+    const s = app.store.wall(t.stemId);
+    return s ? [{ at: { ...s[t.stemEnd] }, far: { ...s[t.stemEnd === 'a' ? 'b' : 'a'] }, min: minWallLength(app, s.thickness) }] : [];
+  });
+}
+
+/**
+ * Would one of `stems` vanish or turn around with the wall they tee into
+ * running from a to b? Each stem's end slides along its own line onto that
+ * wall's line (PlanStore.followTees), so a move or turn that takes the wall
+ * up to or past a stem's far end stops short of it, as one taking it past
+ * the far end of a wall joined at its end does.
+ */
+function stemsCollapse(stems: StemEnd[], a: Vec2, b: Vec2): boolean {
+  const L = dist(a, b);
+  if (L < 1) return false;
+  const u = scale(sub(b, a), 1 / L);
+  return stems.some((s) => {
+    const q = lineIntersect(s.far, sub(s.at, s.far), a, u);
+    if (!q) return false;
+    const along = dot(sub(q, a), u);
+    if (along < -POINT_EPS || along > L + POINT_EPS) return false;
+    return dot(sub(q, s.far), sub(s.at, s.far)) <= 0 || dist(q, s.far) < s.min;
+  });
+}
+
 const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000 + 0, y: Math.round(p.y * 1000) / 1000 + 0 });
 
 /**
@@ -286,7 +321,9 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const join = Math.max(1, host ? host.thickness : owner ? app.store.wall(owner.id)!.thickness : Math.max(0, ...thick));
   // The joint never lands on the far end of a wall it stretches: the wall would vanish with its doors and windows.
   const fars = ends.map((e, i) => ({ p: farOf(e), min: minWallLength(app, thick[i]) }));
-  const tooShort = (q: Vec2): boolean => fars.some((f) => dist(q, f.p) < f.min);
+  // Nor does it turn a wall so that a wall teeing into it would vanish or turn around.
+  const stems = ends.map((e) => stemsOf(app, levelId, e.id));
+  const tooShort = (q: Vec2): boolean => fars.some((f, i) => dist(q, f.p) < f.min || stemsCollapse(stems[i], f.p, q));
   const anchors = anchorOpenings(app.store.data, ends.map((e) => e.id));
   return {
     move(p: Vec2, e: ToolPointer) {
@@ -507,7 +544,20 @@ function turnSession(app: App, id: string, about: Vec2, start: Vec2): DragSessio
   const reset = keepWall(app, id);
   const from = Math.atan2(start.y - about.y, start.x - about.x);
   const dir = Math.atan2(w.b.y - w.a.y, w.b.x - w.a.x);
+  const stems = stemsOf(app, w.levelId, id);
+  /** Turn the wall by `angle`: false when a wall teeing into it would vanish or turn around. */
+  const apply = (angle: number): boolean => {
+    const d = app.store.data;
+    reset(d);
+    const x = findWall(d, id);
+    if (!x) return true;
+    turnWall(x, angle, about);
+    editOf(d).moved.add(id);
+    followTurnedWalls(d, new Map([[id, was]]));
+    return !stemsCollapse(stems, x.a, x.b);
+  };
   let last = 0;
+  let good = 0;
   return {
     move(p, e) {
       let angle = Math.atan2(p.y - about.y, p.x - about.x) - from;
@@ -517,13 +567,9 @@ function turnSession(app: App, id: string, about: Vec2, start: Vec2): DragSessio
       }
       if (Math.abs(angle - last) < 1e-9) return;
       last = angle;
-      const d = app.store.data;
-      reset(d);
-      const x = findWall(d, id);
-      if (!x) return;
-      turnWall(x, angle, about);
-      editOf(d).moved.add(id);
-      followTurnedWalls(d, new Map([[id, was]]));
+      // A turn that would make a wall teeing in vanish stops the wall at the last angle it could take.
+      if (apply(angle)) good = angle;
+      else apply(good);
     },
   };
 }
@@ -749,7 +795,9 @@ registerEntityType({
     if (!w) return null;
     const reset = keepWall(app, id);
     const only = new Set([id]);
-    // The walls joined at its ends extend or contract along their own lines; false when one would vanish.
+    const stems = stemsOf(app, w.levelId, id);
+    // The walls joined at its ends extend or contract along their own lines, and those teeing into it follow it;
+    // false when one would vanish (or turn around).
     const apply = (delta: Vec2): boolean => {
       const d = app.store.data;
       reset(d);
@@ -760,7 +808,7 @@ registerEntityType({
       editOf(d).moved.add(id);
       applyEndMoves(d, x, delta, moves);
       translateCurve(x, delta);
-      return true;
+      return !stemsCollapse(stems, x.a, x.b);
     };
     const n = perp(norm(sub(w.b, w.a)));
     let last: Vec2 = v(0, 0);

@@ -606,6 +606,77 @@ describe('turning many walls at once', () => {
   });
 });
 
+describe('a wall teeing into a moved or turned wall', () => {
+  /** The box with a closet wall from the middle of the top wall at x = `x` down to y = 60, a door in it at 30. */
+  function closet(t: TestEditor, x: number): Wall {
+    run(t, BOX);
+    run(t, [P(x, 0), P(x, 60)], { open: true, thickness: 4.5 });
+    const stem = wallBetween(t, P(x, 0), P(x, 60))!;
+    t.app.store.commit((d) => void d.openings.push({ id: 'door1', wallId: stem.id, kind: 'door', offset: 30, width: 32, height: 80, sill: 0 }));
+    expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(5);
+    return stem;
+  }
+
+  /** The closet wall is still there, at least its shortest length, running down from the top wall to (x, 60) with its door. */
+  function kept(t: TestEditor, stemId: string, x: number, why: string): void {
+    const s = t.app.store.wall(stemId);
+    expect(s, why).toBeDefined();
+    const [top, far] = samePoint(s!.b, P(x, 60)) ? [s!.a, s!.b] : [s!.b, s!.a];
+    expect(samePoint(far, P(x, 60)), why).toBe(true);
+    expect(far.y - top.y, why).toBeGreaterThanOrEqual(Math.max(1, s!.thickness / 2) - 1e-6);
+    expect(t.app.store.data.openings.map((o) => o.id), why).toEqual(['door1']);
+  }
+
+  it('stops the Move handle before the wall it tees into would make it vanish or turn around', async () => {
+    for (const by of [60, 66, 80]) {
+      const t = await editor();
+      t.app.prefs.set('snapGrid', false);
+      t.app.prefs.set('snapObjects', false);
+      const stem = closet(t, 80);
+      select(t, wallBetween(t, P(0, 0), P(360, 0))!);
+      t.drag(P(180, 0), P(180, by), { steps: 12, ctrl: true });
+      kept(t, stem.id, 80, `by ${by}`);
+    }
+  });
+
+  it('stops an end handle turning the wall it tees into before it would vanish or turn around', async () => {
+    for (const y of [100, 120]) {
+      const t = await editor();
+      t.app.prefs.set('snapObjects', false);
+      const stem = closet(t, 240);
+      select(t, wallBetween(t, P(0, 0), P(360, 0))!);
+      t.drag(P(360, 0), P(360, y), { steps: 12, ctrl: true });
+      kept(t, stem.id, 240, `to ${y}`);
+    }
+  });
+
+  it('stops the Rotate handle turning the wall it tees into before it would vanish or turn around', async () => {
+    const t = await editor();
+    const stem = closet(t, 80);
+    const top = wallBetween(t, P(0, 0), P(360, 0))!;
+    select(t, top);
+    const rot = entityTypes.get('wall')!.handles!(t.app, top.id).find((h) => h.kind === 'rotate')!;
+    // Turned 45° about its middle, the top wall would cross the closet wall's line below its far end.
+    const about = P(180, 0);
+    const turn = (p: Vec2, a: number): Vec2 => P(about.x + (p.x - about.x) * Math.cos(a) - (p.y - about.y) * Math.sin(a), about.y + (p.x - about.x) * Math.sin(a) + (p.y - about.y) * Math.cos(a));
+    t.drag(rot.p, turn(rot.p, -Math.PI / 4), { steps: 12 });
+    kept(t, stem.id, 80, 'rotated');
+  });
+
+  it('keeps it where it is when a typed move would make it vanish or turn around', async () => {
+    for (const by of [60, 80]) {
+      const t = await editor();
+      const stem = closet(t, 80);
+      const top = wallBetween(t, P(0, 0), P(360, 0))!;
+      const refs = [{ type: 'wall', id: top.id }];
+      t.app.store.commit((d) => entityTypes.get('wall')!.translate!(d, top.id, P(0, by), refs));
+      expect(t.app.store.wall(top.id)!.a.y, `by ${by}`).toBe(by);
+      expect(shape(t).includes(seg(P(80, 0), P(80, 60))), `by ${by}`).toBe(true);
+      kept(t, stem.id, 80, `by ${by}`);
+    }
+  });
+});
+
 describe('wall end handles', () => {
   it('never collapse a wall onto its own other end (its doors and windows would go with it)', async () => {
     const t = await editor();
