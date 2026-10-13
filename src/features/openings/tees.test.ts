@@ -70,6 +70,26 @@ function linePath(whole: PlanStore, id: string, step: number): Vec2[] {
   return ss.map((s) => add(pointOnWall(w, s + 0.17), scale(n, 1.3)));
 }
 
+/** An opening as each of its jamb handles is dragged outward, 3.7" a step, until well past what stops it. */
+function resizeKeys(store: PlanStore, id: string, levelId: string): string[] {
+  const app = fixtureApp(store, levelId);
+  const out: string[] = [];
+  for (const h of handleProviders.get('opening')!(app, id).filter((x) => x.kind === 'edge')) {
+    const x = store.opening(id)!;
+    const w = store.wall(x.wallId)!;
+    const u = wallDir(w);
+    const sign = dot(sub(h.p, pointOnWall(w, x.offset)), u) > 0 ? 1 : -1;
+    const s = h.drag(app, h.p);
+    store.beginPreview();
+    for (let k = 1; k <= 45; k++) {
+      store.preview(() => s.move(add(h.p, scale(u, sign * k * 3.7)), PTR));
+      out.push(keyIn(store, id));
+    }
+    store.cancelPreview();
+  }
+  return out;
+}
+
 describe.each(Object.keys(FIXTURES))('doors and windows near T-junctions: %s', (name) => {
   it('placing a door or window gives the same opening in both forms', async () => {
     const { split, whole } = await bothForms(FIXTURES[name], { registries: false });
@@ -115,26 +135,8 @@ describe.each(Object.keys(FIXTURES))('doors and windows near T-junctions: %s', (
     const { split, whole } = await bothForms(FIXTURES[name], { registries: false });
     for (const o of whole.data.openings) {
       const levelId = whole.wall(o.wallId)!.levelId;
-      const keys = (store: PlanStore): string[] => {
-        const app = fixtureApp(store, levelId);
-        const out: string[] = [];
-        for (const h of handleProviders.get('opening')!(app, o.id).filter((x) => x.kind === 'edge')) {
-          const x = store.opening(o.id)!;
-          const w = store.wall(x.wallId)!;
-          const u = wallDir(w);
-          const sign = dot(sub(h.p, pointOnWall(w, x.offset)), u) > 0 ? 1 : -1;
-          const s = h.drag(app, h.p);
-          store.beginPreview();
-          for (let k = 1; k <= 45; k++) {
-            store.preview(() => s.move(add(h.p, scale(u, sign * k * 3.7)), PTR));
-            out.push(keyIn(store, o.id));
-          }
-          store.cancelPreview();
-        }
-        return out;
-      };
-      const a = keys(split);
-      expect(diffs(a.map((_, i) => `step ${i}`), a, keys(whole)), o.id).toEqual([]);
+      const a = resizeKeys(split, o.id, levelId);
+      expect(diffs(a.map((_, i) => `step ${i}`), a, resizeKeys(whole, o.id, levelId)), o.id).toEqual([]);
     }
   });
 
@@ -205,15 +207,15 @@ describe.each(Object.keys(FIXTURES))('doors and windows near T-junctions: %s', (
 const P = (x: number, y: number): Vec2 => ({ x, y });
 
 /**
- * A 240" x 120" box whose top wall a partition tees into at x = 100, with a
+ * A 240" x 120" box whose top wall a partition tees into at x = `tee`, with a
  * 36" window on the top wall either side of the T (at x = 70 and 200).
  */
-function teeBox(): PlanData {
+function teeBox(tee = 100): PlanData {
   const d = emptyPlan();
   const L = d.levels[0].id;
   const pts = [P(0, 0), P(240, 0), P(240, 120), P(0, 120)];
   for (let i = 0; i < 4; i++) addWall(d, L, pts[i], pts[(i + 1) % 4], 6, 96);
-  addWall(d, L, P(100, 120), P(100, 0), 4.5, 96);
+  addWall(d, L, P(tee, 120), P(tee, 0), 4.5, 96);
   for (const x of [70, 200]) {
     const w = d.walls.find((q) => q.a.y === 0 && q.b.y === 0 && Math.min(q.a.x, q.b.x) < x && Math.max(q.a.x, q.b.x) > x)!;
     d.openings.push({ id: newId('o'), wallId: w.id, kind: 'window', offset: Math.abs(x - w.a.x), width: 36, height: 48, sill: 32 });
@@ -260,6 +262,19 @@ describe('doors and windows near a T-junction (focused)', () => {
     expect(a.slice(0, 3)).toEqual(['78.00,0.00 36.00x48.00@32.00', '78.00,0.00 36.00x48.00@32.00', '78.00,0.00 36.00x48.00@32.00']);
     expect(a.slice(3)).toEqual(['122.00,0.00 36.00x48.00@32.00', '122.00,0.00 36.00x48.00@32.00']);
     expect(run(whole)).toEqual(a);
+  });
+
+  it('resizing by a jamb handle measures whole inches from a T, as from the end of the piece split there', () => {
+    // T's a fraction of an inch off the grid: a split piece starts there, so its jambs land on that fraction.
+    for (const tee of [100.25, 100.5, 100.75]) {
+      const { split, whole } = forms(teeBox(tee));
+      for (const at of [70, 200]) {
+        const id = (s: PlanStore): string => s.data.openings.find((o) => Math.abs(pointOnWall(s.wall(o.wallId)!, o.offset).x - at) < 1)!.id;
+        const a = resizeKeys(split, id(split), split.data.levels[0].id);
+        const b = resizeKeys(whole, id(whole), whole.data.levels[0].id);
+        expect(diffs(a.map((_, i) => `T ${tee} window ${at} step ${i}`), a, b)).toEqual([]);
+      }
+    }
   });
 
   it('a wall ending on a window pushes it off the T in both forms', () => {

@@ -151,7 +151,12 @@ export function handleCursor(h: PlanHandle, screen: Vec2, center: Vec2 | null): 
 
 const OPENING_GAP = 2;
 
-function openingLimits(d: PlanData, id: string): { lo: number; hi: number } | null {
+/**
+ * How far an opening's jambs may go along its wall (`lo`..`hi`, from end a),
+ * and the stretch of the wall it keeps to (`s0`..`s1`: between the wall's
+ * ends and the T-junctions around it).
+ */
+function openingLimits(d: PlanData, id: string): { lo: number; hi: number; s0: number; s1: number } | null {
   const o = d.openings.find((x) => x.id === id);
   const w = o && d.walls.find((x) => x.id === o.wallId);
   if (!o || !w) return null;
@@ -174,7 +179,7 @@ function openingLimits(d: PlanData, id: string): { lo: number; hi: number } | nu
     if (q1 <= o.offset) lo = Math.max(lo, q1);
     else if (q0 >= o.offset) hi = Math.min(hi, q0);
   }
-  return { lo, hi };
+  return { lo, hi, s0, s1 };
 }
 
 handleProviders.set('opening', (app, id) => {
@@ -200,10 +205,11 @@ handleProviders.set('opening', (app, id) => {
             const lim = openingLimits(d, id);
             if (!x || !xw || !lim) return;
             const s = dot(sub(p, xw.a), norm(sub(xw.b, xw.a)));
-            const r = resizeSpan(fixed, s, lim.lo, lim.hi);
-            x.offset = r.offset;
+            // Whole inches from the stretch's start (a T-junction), as from the end of a piece split there.
+            const r = resizeSpan(fixed - lim.s0, s - lim.s0, lim.lo - lim.s0, lim.hi - lim.s0);
+            x.offset = r.offset + lim.s0;
             x.width = r.width;
-            clampOpening(xw, x);
+            clampOpening(xw, x, { s0: lim.s0, s1: lim.s1 });
           },
         };
       },
