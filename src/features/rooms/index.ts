@@ -27,6 +27,7 @@ import { formatArea, formatLength } from '../../core/units';
 import { isDeletedType, planType, planTypes, registerBuiltinTypes, syncRoomTypeRegistry } from '../room-types/types';
 import { openRoomTypes } from '../room-types/types-dialog';
 import { tagRoomForEditing } from '../room-types/ui';
+import { wallTopAt } from './faces';
 import { cleanFloorOffset, FLOOR_FINISH, FLOOR_OFFSET_MAX, FLOOR_OFFSET_MIN, roomFloorOffset } from './structure';
 
 export { roomFloorOffset } from './structure';
@@ -65,16 +66,18 @@ function perimeter(poly: Vec2[]): number {
 
 /**
  * Ceiling height of a room above its level's floor: the lowest wall around
- * it. Railings and room dividers (kinds that host no openings and are never
- * exterior) don't count: a porch or loft bounded by railings keeps the
- * floor's height.
+ * it, each where the room's edge along it starts (a raked wall split at a T
+ * starts each piece there). Railings and room dividers (kinds that host no
+ * openings and are never exterior) don't count: a porch or loft bounded by
+ * railings keeps the floor's height.
  */
 export function roomCeilingHeight(app: App, room: Room): number {
-  const hs = room.wallIds
-    .map((id) => app.store.wall(id))
-    .filter((w) => !!w && !(wallKindOf(w).hostsOpenings === false && wallKindOf(w).exterior === false))
-    .map((w) => w!.height)
-    .filter((h): h is number => typeof h === 'number');
+  const hs: number[] = [];
+  for (const e of room.edges) {
+    const w = app.store.wall(e.wallId);
+    if (!w || (wallKindOf(w).hostsOpenings === false && wallKindOf(w).exterior === false) || typeof w.height !== 'number') continue;
+    hs.push(wallTopAt(w, e.s0));
+  }
   return hs.length ? Math.min(...hs) : app.store.level(room.levelId)?.height ?? 96;
 }
 
