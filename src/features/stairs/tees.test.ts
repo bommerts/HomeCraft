@@ -6,10 +6,11 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
 import { BuildContext } from '../../core/build3d';
+import { createTestEditor } from '../../core/editor-test-env';
 import { DrawingBuilder } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
 import { emptyPlan, type PlanData, type PlanStore } from '../../core/model';
-import { wallKinds, type DrawOptions } from '../../core/registry';
+import { tools, wallKinds, type DrawOptions } from '../../core/registry';
 import { addSplitWall, bothForms, fixtureApp, ptKey } from '../../core/tee-fixtures';
 import { RAILING } from './railing';
 
@@ -92,5 +93,22 @@ describe('railings whole at T-junctions', () => {
     const model = model3d(split);
     expect(Object.keys(model)).toEqual(expect.arrayContaining(['newel', 'baluster', 'rail']));
     expect(model3d(whole)).toEqual(model);
+  });
+});
+
+describe('the Railing tool', () => {
+  it('ends a chain at its start after railings drawn in line merged on the way (Auto Merge Collinear Walls)', async () => {
+    const t = await createTestEditor();
+    t.setTool('railing');
+    const hint = (): string => tools.get('railing')!.hint!(t.app);
+    // The second click goes on in line with the first railing: they merge, (0,0) still the chain's start.
+    for (const p of [P(0, 0), P(120, 0), P(240, 0), P(240, 120), P(0, 120)]) t.click(p);
+    expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,120)', '(240,120)-(0,120)']);
+    expect(hint()).toMatch(/^Click the next point/);
+    t.click(P(0, 0));
+    expect(hint()).toMatch(/^Click to start/);
+    // The next click starts a new railing; nothing is drawn from the start.
+    t.click(P(0, -120));
+    expect(t.walls()).toHaveLength(4);
   });
 });

@@ -356,7 +356,9 @@ registerTool({
     app.store.onChange(() => {
       const last = chain.last;
       if (app.tool !== 'railing' || !last || chain.drawn === 0) return;
-      if (!app.store.wallsOn(app.levelId).some((w) => samePoint(w.a, last) || samePoint(w.b, last))) finish(app);
+      // The chain goes on while a railing still reaches its last point: at an end, or on the middle of a railing
+      // the last one merged into (Auto Merge Collinear Walls), as walls/chain.ts does.
+      if (!app.store.wallsOn(app.levelId).some((w) => closestOnSegment(last, w.a, w.b).d < POINT_EPS)) finish(app);
     });
   },
   deactivate: (app) => finish(app),
