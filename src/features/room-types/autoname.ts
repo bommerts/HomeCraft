@@ -130,8 +130,12 @@ export function isUnspecified(room: Room): boolean {
   return !t || t === 'unspecified';
 }
 
-/** Gather what is in and around a room. */
-export function roomEvidence(store: PlanStore, room: Room, exteriorIds?: Set<string>): RoomEvidence {
+/**
+ * Gather what is in and around a room. Its doors are those along its own
+ * edges (a wall others tee into runs past other rooms with their doors); a
+ * door to the outside is one on an exterior stretch.
+ */
+export function roomEvidence(store: PlanStore, room: Room): RoomEvidence {
   const items: RoomItem[] = [];
   for (const o of store.objectsOn(room.levelId)) {
     if (!pointInPolygon({ x: o.x, y: o.y }, room.inner)) continue;
@@ -139,14 +143,14 @@ export function roomEvidence(store: PlanStore, room: Room, exteriorIds?: Set<str
     const name = item?.name ?? o.catalogId;
     items.push({ name: o.label ? `${o.label} ${name}` : name, display: o.label || name, category: item?.category ?? '', keywords: item?.keywords });
   }
-  const walls = new Set(room.wallIds);
-  const ext = exteriorIds ?? new Set(store.exteriorWalls(room.levelId).map((w) => w.id));
+  const ext = store.exteriorStretches(room.levelId);
+  const within = (o: { offset: number }, sp: { s0: number; s1: number }): boolean => o.offset >= sp.s0 - 1e-6 && o.offset <= sp.s1 + 1e-6;
   let doors = 0;
   let exteriorDoors = 0;
   for (const o of store.data.openings) {
-    if (!walls.has(o.wallId) || o.kind === 'window') continue;
+    if (o.kind === 'window' || !room.edges.some((e) => e.wallId === o.wallId && within(o, e))) continue;
     doors += 1;
-    if (o.kind === 'door' && ext.has(o.wallId)) exteriorDoors += 1;
+    if (o.kind === 'door' && (ext.get(o.wallId) ?? []).some((st) => within(o, st))) exteriorDoors += 1;
   }
   const f = roomFrame(room.inner);
   return { area: room.area, width: f.width, depth: f.depth, doors, exteriorDoors, items };
@@ -163,10 +167,9 @@ export function autoNameSuggestions(store: PlanStore, levelIds?: string[]): Auto
   const out: AutoNameSuggestion[] = [];
   for (const level of store.data.levels) {
     if (levelIds && !levelIds.includes(level.id)) continue;
-    const ext = new Set(store.exteriorWalls(level.id).map((w) => w.id));
     for (const room of store.rooms(level.id)) {
       if (!isUnspecified(room)) continue;
-      const inf = inferRoomType(roomEvidence(store, room, ext));
+      const inf = inferRoomType(roomEvidence(store, room));
       if (inf) out.push({ room, ...inf });
     }
   }

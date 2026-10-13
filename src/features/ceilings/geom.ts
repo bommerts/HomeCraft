@@ -736,7 +736,10 @@ export function simplifyProfile(profile: ProfilePoint[]): ProfilePoint[] {
  * between distances s0..s1 along it: at each point the higher of the
  * ceiling's heights over the wall's two faces (so the wall always reaches the
  * ceiling; any extra is hidden above it), sampled at the ends and wherever
- * the field bends. Fields never drop below their wall height beyond the room.
+ * the field bends, and just either side of a bend: where the field steps
+ * (the edge of a roof plane capping a vault) the bend itself may fall on
+ * either side, so the step comes out the same whatever stretch of the wall
+ * is profiled. Fields never drop below their wall height beyond the room.
  */
 export function fieldProfile(a: Vec2, b: Vec2, thickness: number, s0: number, s1: number, field: CeilingField): ProfilePoint[] {
   const u = norm(sub(b, a));
@@ -749,7 +752,7 @@ export function fieldProfile(a: Vec2, b: Vec2, thickness: number, s0: number, s1
       const den = cross(u, l.d);
       if (Math.abs(den) < 1e-9) continue;
       const s = cross(sub(l.p, base), l.d) / den;
-      if (s > s0 + 1e-6 && s < s1 - 1e-6) ss.add(s);
+      for (const x of [s - 0.01, s, s + 0.01]) if (x > s0 + 1e-6 && x < s1 - 1e-6) ss.add(x);
     }
   }
   const pts = [...ss]

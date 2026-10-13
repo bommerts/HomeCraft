@@ -339,9 +339,10 @@ export function segmentsCross(p0: Vec2, p1: Vec2, a: Vec2, b: Vec2): boolean {
  * Moving away from a wall it is already too close to is allowed.
  */
 /**
- * Hide Camera-Facing Exterior Walls [M p.1205]: the exterior walls whose
- * outside faces the eye (plan point). `inside` tells whether a plan point is
- * inside the building (in a room); a wall's outside is the side that is not.
+ * Hide Camera-Facing Exterior Walls [M p.1205]: the exterior walls (or
+ * exterior stretches of walls, by their wall's id) whose outside faces the
+ * eye (plan point). `inside` tells whether a plan point is inside the
+ * building (in a room); a wall's outside is the side that is not.
  */
 export function facingWalls(walls: { id: string; a: Vec2; b: Vec2; thickness: number }[], inside: (p: Vec2) => boolean, eye: Vec2): string[] {
   const out: string[] = [];

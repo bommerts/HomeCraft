@@ -11,7 +11,7 @@
 
 import type { App } from '../../core/app';
 import type { Vec2 } from '../../core/geometry';
-import { migrationSourceVersion, type PlanData, type Wall } from '../../core/model';
+import { migrationSourceVersion, registerWallMergeCheck, registerWallMergeSpec, type PlanData, type Wall } from '../../core/model';
 import {
   registerBuilder3D,
   registerCommand,
@@ -35,11 +35,11 @@ import {
 } from '../../core/registry';
 import { gradeOf } from '../../core/shared';
 import { formatLength } from '../../core/units';
-import { buildFoundation, buildFoundationWall } from './build3d';
+import { buildFoundation, buildFoundationWall, footingSideIn } from './build3d';
 import { drawFoundation, drawFoundationWall } from './draw2d';
 import { foundationEstimate, sillSize } from './estimate';
 import { chainWallTool } from './chain';
-import { applyFoundation, classifyRooms, removeFoundation, syncFoundation } from './generate';
+import { applyFoundation, classifyRooms, removeFoundation, syncFoundation, wallSides } from './generate';
 import './slabs';
 import {
   DEFAULT_FOUNDATION,
@@ -51,6 +51,7 @@ import {
   foundationLevel,
   foundationOf,
   gradeFor,
+  hasFooting,
   levelHeightFor,
   usesLevel,
   wallSill,
@@ -118,6 +119,23 @@ registerNormalizer((d) => {
     delete f.levelId;
     if (f.gradeAuto) delete d.settings.grade;
   }
+});
+
+// The rebuild keeps its generated walls in step with Floor 1 itself (one wall
+// per straight run through a T, wholeRuns): merged further, they would only
+// be rebuilt (with new ids) after every edit.
+registerWallMergeSpec((w) => (w.foundationAuto ? false : undefined));
+
+// A footing moved off its wall's centre goes toward the wall's inside, its right side where neither face (or both)
+// is outside the rooms (footingShift): walls whose footings go opposite ways (one turned around to merge, with no
+// outside face to fix its side) stay apart, so no footing crosses to the other face.
+registerWallMergeCheck((d, kept, other) => {
+  if (kept.kind !== 'foundation') return true;
+  const f = foundationOf(d);
+  if (!hasFooting(kept, f) || Math.abs(footingOffsetOf(kept, f, d.wallTypes)) < 1e-9) return true;
+  const a = footingSideIn(d, kept);
+  const b = footingSideIn(d, other);
+  return a.x * b.x + a.y * b.y > 0;
 });
 
 // ---------------------------------------------------------------------------
@@ -376,15 +394,16 @@ registerProps({
     if (!w || !f.built || w.kind === 'foundation' || firstFloor(d)?.id !== w.levelId) return null;
     const k = wallKindOf(w);
     if (k.hostsOpenings === false || k.build3d) return null;
-    // Only walls with house rooms on both sides: the foundation already runs under walls next to the outside, a garage, deck or porch.
-    const sides = classifyRooms(d, w.levelId)
-      .filter((r) => r.wallIds.includes(w.id))
-      .map((r) => r.side);
+    // Only stretches with house rooms on both sides: the foundation already runs under those next to the
+    // outside, a garage, deck or porch. A wall kept whole at a T can have both (Chief), per stretch between T's.
+    const stretches = wallSides(d, w.levelId, classifyRooms(d, w.levelId)).get(w.id) ?? [];
+    const bearing = stretches.filter((s) => s.left === 'house' && s.right === 'house');
     const fields: Field[] = [];
-    if (sides.length < 2 || sides.some((s) => s !== 'house')) {
-      if (!sides.length) return null;
+    if (!bearing.length) {
+      if (!stretches.length) return null;
       fields.push({ kind: 'info', label: 'Footing', value: 'The foundation runs under this wall.' });
     } else {
+      if (bearing.length < stretches.length) fields.push({ kind: 'info', label: 'Footing', value: 'The foundation runs under part of this wall.' });
       fields.push({
         kind: 'checkbox',
         label: 'Create wall/footing below',

@@ -4,9 +4,10 @@
 // rooms on either side).
 
 import type { App } from '../../core/app';
-import { add, pointInPolygon, scale } from '../../core/geometry';
-import type { Opening, Wall } from '../../core/model';
-import { roomKind } from '../../core/registry';
+import { add, detectFaces, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
+import { definesRooms, type Opening, type PlanData, type Wall } from '../../core/model';
+import { roomKind, roomTypes, type RoomKind } from '../../core/registry';
+import type { WallSpan } from '../openings/tees';
 import { dynamicOption, keyForOpening, storedDefaults, type DefaultsKey, type DynamicOptions } from './defaults';
 import { defaultBayAngle, hasComponents } from './bays';
 import { defaultRise, effectiveRise } from './shapes';
@@ -292,13 +293,16 @@ export function hingedLeaves(o: Pick<Opening, 'hingeAtB' | 'swingRight'>, r: Pic
 
 /**
  * Free wall length beside an opening on one side (-1 toward the wall's end a,
- * +1 toward b): up to the wall's end or the nearest other opening. Pocket
- * doors can only slide this far into the wall.
+ * +1 toward b): up to the wall's end or the nearest other opening, and with
+ * `span` (openings/tees.ts openingSpan) up to the T-junction where another
+ * wall meets this one, as to the end of a piece split there. Pocket doors can
+ * only slide this far into the wall.
  */
-export function roomBeside(o: Opening, wall: Wall, openings: Opening[], side: -1 | 1): number {
-  const L = Math.hypot(wall.b.x - wall.a.x, wall.b.y - wall.a.y);
+export function roomBeside(o: Opening, wall: Wall, openings: Opening[], side: -1 | 1, span?: WallSpan): number {
+  const s0 = span?.s0 ?? 0;
+  const s1 = span?.s1 ?? Math.hypot(wall.b.x - wall.a.x, wall.b.y - wall.a.y);
   const edge = o.offset + (side * o.width) / 2;
-  let room = side < 0 ? edge - wall.thickness / 2 : L - edge - wall.thickness / 2;
+  let room = side < 0 ? edge - s0 - wall.thickness / 2 : s1 - edge - wall.thickness / 2;
   for (const x of openings) {
     if (x.id === o.id || x.wallId !== o.wallId) continue;
     const near = x.offset - (side * x.width) / 2;
@@ -322,11 +326,37 @@ export interface SideInfo {
 
 type SideKind = 'none' | 'interior' | 'semi';
 
+const kindOfRoom = (k: RoomKind): SideKind => (k === 'interior' || k === 'open-below' || k === 'attic' ? 'interior' : 'semi');
+
 function sideKind(app: App, levelId: string, p: { x: number; y: number }): SideKind {
   const room = app.store.rooms(levelId).find((r) => pointInPolygon(p, r.center));
-  if (!room) return 'none';
-  const k = roomKind(room);
-  return k === 'interior' || k === 'open-below' || k === 'attic' ? 'interior' : 'semi';
+  return room ? kindOfRoom(roomKind(room)) : 'none';
+}
+
+/**
+ * Do the rooms either side of the point `offset` along `wall` rank alike in
+ * plan `d` (both outside every room, or both in rooms of one kind), so that
+ * an opening there takes its exterior side from its swing (doors) or from
+ * the wall's direction (windows: its left side), as sideInfo does? Rooms
+ * are found from `d` itself, so this works inside a commit.
+ */
+export function sidesTie(d: PlanData, wall: Wall): (offset: number) => boolean {
+  const walls = d.walls.filter((w) => w.levelId === wall.levelId && definesRooms(w));
+  const rooms = walls.length < 3 ? [] : detectFaces(walls).rooms;
+  const tags = d.roomTags.filter((t) => t.levelId === wall.levelId);
+  const kindAt = (p: Vec2): SideKind => {
+    const room = rooms.find((r) => pointInPolygon(p, r.center));
+    if (!room) return 'none';
+    const tag = tags.find((t) => pointInPolygon(t.at, room.center));
+    return kindOfRoom(roomTypes.get(tag?.type ?? '')?.kind ?? 'interior');
+  };
+  const u = norm(sub(wall.b, wall.a));
+  const n = perp(u);
+  const off = wall.thickness / 2 + 4;
+  return (offset) => {
+    const c = add(wall.a, scale(u, offset));
+    return kindAt(add(c, scale(n, off))) === kindAt(add(c, scale(n, -off)));
+  };
 }
 
 /**

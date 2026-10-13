@@ -7,7 +7,8 @@
 //   show a line), and the wall-type layer lines in thin black on top. Doors
 //   and windows leave the wall open between their jambs. "Wall fill: solid"
 //   keeps the old dark fill.
-// - Wall layer lines 0.5 px black, layer hatches dark grey.
+// - Wall layer lines 0.5 px black, layer hatches dark grey; the line across
+//   a wall at a break between two walls in line 1 px black.
 // - Rooms: no fill (a room type may still set one).
 // - Room labels and room dimensions black; door swings 0.5 px solid.
 //
@@ -71,6 +72,10 @@ export function applyPlanStyle(prims: Prim[], opts: PlanStyleOptions = {}): Prim
 
 function restyle(p: Prim): Prim {
   switch (p.layer) {
+    case 'walls':
+      // A wall break's line across the wall: black, as the walls' outlines.
+      if (p.k === 'poly' && !p.closed && p.stroke && sameColor(p.stroke.color, STOCK.layerLine)) return { ...p, stroke: { ...p.stroke, color: INK } };
+      return p;
     case 'rooms':
       if (p.k === 'poly' && sameColor(p.fill, STOCK.roomFill)) return { ...p, fill: undefined };
       return p;

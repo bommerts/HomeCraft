@@ -6,7 +6,8 @@
 // modules.
 
 import type { App } from '../../core/app';
-import type { PlanData, PlanSettings } from '../../core/model';
+import { closestOnSegment, dist, dot, norm, sub, type Vec2 } from '../../core/geometry';
+import { registerWallEndSlideHook, registerWallMergeHook, registerWallReverseHook, registerWallSplitHook, type PlanData, type PlanSettings, type WallMerge } from '../../core/model';
 import { layers, registerMigration, registerNormalizer, type Field } from '../../core/registry';
 import { unitSystem } from '../../core/units';
 import { buildAnchorWorld, resolveAnchor, type AnchorWorld } from './anchors';
@@ -21,6 +22,7 @@ import {
   type Annotation,
   type AnnotationKind,
   type DimFormat,
+  type DimAnchor,
   type Dimension,
   type DimStyle,
   type LocateSettings,
@@ -196,11 +198,11 @@ export function roundingStep(app: App): number {
 // ---------------------------------------------------------------------------
 // Anchor worlds, cached per store revision for drawing and tools.
 
-let worldCache: { rev: number; map: Map<string, AnchorWorld> } | null = null;
+let worldCache: { store: object; rev: number; map: Map<string, AnchorWorld> } | null = null;
 
 export function anchorWorld(app: App, levelId: string): AnchorWorld {
   const rev = app.store.revision;
-  if (!worldCache || worldCache.rev !== rev) worldCache = { rev, map: new Map() };
+  if (!worldCache || worldCache.store !== app.store || worldCache.rev !== rev) worldCache = { store: app.store, rev, map: new Map() };
   let w = worldCache.map.get(levelId);
   if (!w) {
     w = buildAnchorWorld(app.store.data, levelId, app.store.outlines(levelId));
@@ -304,5 +306,120 @@ registerNormalizer((d) => {
       }
       return true;
     });
+  }
+});
+
+// A T stem's end a slid with the wall it tees into: points along it keep their place (they resolve from
+// where they were), and their distance from end a keeps in step.
+registerWallEndSlideHook((d, wallId, shift) => {
+  for (const dim of d.dimensions ?? []) {
+    for (const an of dim.anchors ?? []) if (an?.k === 'wpt' && an.w === wallId) an.s = Math.round((an.s + shift) * 1000) / 1000;
+  }
+});
+
+const r3 = (x: number): number => Math.round(x * 1000) / 1000;
+
+/**
+ * The anchor for a wall end anchor `an` (at plan point `old`) now that
+ * walls merged: on the merged wall where it is the same point, else on the
+ * end of a wall at the old joint (a wall teeing in there, so the point goes
+ * where that T goes), else a point along the merged wall.
+ */
+function mergedEnd(world: AnchorWorld, an: Extract<DimAnchor, { k: 'wend' }>, old: Vec2, m: WallMerge): DimAnchor {
+  const kept = m.kept;
+  const off = an.off ? { off: an.off } : {};
+  const sides = [an.side, ...([1, -1, 0] as const).filter((x) => x !== an.side)];
+  const tries: DimAnchor[] = [
+    { ...an, w: kept.id },
+    { k: 'wend', w: kept.id, end: an.end === 'a' ? 'b' : 'a', side: an.side, ...off },
+    ...world.ix.at(m.dropped.a).flatMap((e) => sides.map((side): DimAnchor => ({ k: 'wend', w: e.wall.id, end: e.end, side, ...off }))),
+  ];
+  for (const t of tries) {
+    const p = resolveAnchor(world, t);
+    if (p && dist(p, old) < 0.01) return t;
+  }
+  const at = an.off ? sub(old, an.off) : old;
+  return { k: 'wpt', w: kept.id, s: r3(dot(sub(at, kept.a), norm(sub(kept.b, kept.a)))), side: an.side };
+}
+
+// Collinear walls merged (Auto Merge Collinear Walls): the dimension points located on them stay where they are, on the
+// wall they are part of now (points along the dropped wall are as far along again as it started); a wall end that is
+// now on the merged wall's middle (the old joint) becomes the end of a wall teeing in there, if one does. Wall labels
+// go with the merged wall.
+registerWallMergeHook((d, m) => {
+  const ids = new Set([m.kept.id, m.droppedId]);
+  let world: AnchorWorld | null = null;
+  for (const dim of d.dimensions ?? []) {
+    const anchors = dim.anchors;
+    if (!anchors || dim.levelId !== m.kept.levelId) continue;
+    const pts = dimPoints(dim);
+    for (let i = 0; i < anchors.length; i++) {
+      const an = anchors[i];
+      if (!an || (an.k !== 'wend' && an.k !== 'wpt') || !ids.has(an.w)) continue;
+      if (an.k === 'wpt') {
+        if (an.w === m.droppedId) anchors[i] = { ...an, w: m.kept.id, s: r3(an.s + m.shift) };
+        continue;
+      }
+      if (an.w === m.kept.id && an.end === 'a') continue;
+      world ??= buildAnchorWorld(d, m.kept.levelId);
+      const old = pts[i];
+      anchors[i] = old ? mergedEnd(world, an, old, m) : { ...an, w: m.kept.id, end: 'b' };
+    }
+  }
+  for (const a of d.annotations ?? []) {
+    if (a.kind === 'label' && a.target.type === 'wall' && a.target.id === m.droppedId) a.target = { ...a.target, id: m.kept.id };
+  }
+});
+
+// A wall turned around (Auto Merge Collinear Walls, for walls drawn toward each other): points located on it, or on
+// its doors and windows, stay where they are: measured from its other end, on the side named the other way.
+registerWallReverseHook((d, w, L) => {
+  const openings = new Set(d.openings.filter((o) => o.wallId === w.id).map((o) => o.id));
+  const flip = (side: -1 | 0 | 1): -1 | 0 | 1 => (side === 0 ? 0 : side === 1 ? -1 : 1);
+  for (const dim of d.dimensions ?? []) {
+    for (const an of dim.anchors ?? []) {
+      if (an?.k === 'wpt' && an.w === w.id) {
+        an.s = r3(L - an.s);
+        an.side = flip(an.side);
+      } else if (an?.k === 'wend' && an.w === w.id) {
+        an.end = an.end === 'a' ? 'b' : 'a';
+        an.side = flip(an.side);
+      } else if (an?.k === 'open' && openings.has(an.o)) {
+        if (an.at !== 'c') an.at = an.at === 's0' ? 's1' : 's0';
+        an.side = flip(an.side);
+      }
+    }
+  }
+});
+
+// A wall divided (Add Break, Break Wall, a wall drawn across it): a point along it goes on the piece it is on, its far
+// end on the last piece; a wall label on the piece its leader points at.
+registerWallSplitHook((d, oldId, pieces) => {
+  const last = pieces[pieces.length - 1];
+  for (const dim of d.dimensions ?? []) {
+    for (const an of dim.anchors ?? []) {
+      if (!an || (an.k !== 'wend' && an.k !== 'wpt') || an.w !== oldId) continue;
+      if (an.k === 'wend') {
+        if (an.end === 'b') an.w = last.id;
+        continue;
+      }
+      const p = pieces.find((x) => an.s <= x.s1) ?? last;
+      if (p.id === oldId) continue;
+      an.w = p.id;
+      an.s = r3(an.s - p.s0);
+    }
+  }
+  const walls = new Map(d.walls.map((w) => [w.id, w]));
+  for (const a of d.annotations ?? []) {
+    if (a.kind !== 'label' || a.target.type !== 'wall' || a.target.id !== oldId) continue;
+    let best = oldId;
+    let bd = Infinity;
+    for (const p of pieces) {
+      const w = walls.get(p.id);
+      if (!w) continue;
+      const q = closestOnSegment(a.tip, w.a, w.b).d;
+      if (q < bd) [best, bd] = [p.id, q];
+    }
+    if (best !== oldId) a.target = { ...a.target, id: best };
   }
 });

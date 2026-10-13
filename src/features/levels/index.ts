@@ -26,6 +26,7 @@ import {
   floorNumber,
   insertBlocked,
   insertNewFloor,
+  exteriorParts,
   livingFloors,
   setCeilingHeight,
   setFloorElevation,
@@ -34,9 +35,9 @@ import './levels.css';
 
 export { floorNumber, livingFloors, renumberFloors } from './logic';
 
-/** Walls on a level that separate a room from the outside (see PlanStore.exteriorWalls). */
+/** The parts of a level's walls that separate a room from the outside, for deriving a floor (see exteriorParts). */
 export function exteriorWalls(app: App, levelId: string): Wall[] {
-  return app.store.exteriorWalls(levelId);
+  return exteriorParts(app.store, levelId);
 }
 
 // ---------------------------------------------------------------------------

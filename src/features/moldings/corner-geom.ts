@@ -3,7 +3,7 @@
 // L-shaped plan section of a board or quoin wrapped around a corner, and the
 // courses of a quoin stack. Pure, unit-tested, no DOM.
 
-import { add, dist, lineIntersect, norm, scale, sub, type Vec2 } from '../../core/geometry';
+import { add, dist, lineIntersect, norm, scale, sub, teePoints, type Vec2 } from '../../core/geometry';
 
 /** A corner of wall surfaces: two faces meeting at `p`, with the air on one side. */
 export interface TrimCorner {
@@ -46,8 +46,10 @@ const JOINT_EPS = 0.5;
  * Every corner of wall surfaces: at each joint of two or more walls, the
  * faces either side of each gap between neighbouring walls meet at a corner
  * (an outside corner where the gap is more than 180°, an inside corner where
- * it is less). Straight joints and free wall ends have none. This needs no
- * rooms, so trim keeps its corner while walls are being edited.
+ * it is less). Straight joints and free wall ends have none. A wall that
+ * others end on the middle of (a T: Chief keeps it whole) counts as two
+ * ends there, as if it were split. This needs no rooms, so trim keeps its
+ * corner while walls are being edited.
  */
 export function wallCorners(walls: CornerWall[], minTurnDeg = MIN_TURN_DEG): WallCorner[] {
   interface End {
@@ -61,12 +63,23 @@ export function wallCorners(walls: CornerWall[], minTurnDeg = MIN_TURN_DEG): Wal
     if (!n) nodes.push((n = { p, ends: [] }));
     return n;
   };
-  for (const w of walls) {
-    if (dist(w.a, w.b) < 1) continue;
+  const real = walls.filter((w) => dist(w.a, w.b) >= 1);
+  for (const w of real) {
     const d = norm(sub(w.b, w.a));
     nodeAt(w.a).ends.push({ w, d, ang: Math.atan2(d.y, d.x) });
     const back = scale(d, -1);
     nodeAt(w.b).ends.push({ w, d: back, ang: Math.atan2(back.y, back.x) });
+  }
+  // A wall running on through a T: both ways out of the joint.
+  for (const [id, pts] of teePoints(real)) {
+    const w = real.find((x) => x.id === id)!;
+    const d = norm(sub(w.b, w.a));
+    const back = scale(d, -1);
+    for (const p of pts) {
+      const node = nodeAt(p);
+      if (node.ends.some((e) => e.w === w)) continue;
+      node.ends.push({ w, d, ang: Math.atan2(d.y, d.x) }, { w, d: back, ang: Math.atan2(back.y, back.x) });
+    }
   }
   const tol = (minTurnDeg * Math.PI) / 180;
   const out: WallCorner[] = [];

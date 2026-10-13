@@ -7,11 +7,29 @@
 // side. A region shows in plan as a line along the wall face (layer "Wall
 // Material Regions") and in 3D as a thin panel on the face; its material is
 // set in its specification or with the Material Painter.
+//
+// Chief keeps a wall whole where another wall's end meets its middle (a T):
+// the end of the wall teeing in covers that stretch of the face, so no
+// region shows there, and a click fills the surface between the T's on that
+// side, not the whole wall: the region stops at those T's and goes where
+// they go. A wall split at its T's (older plans) gives the same regions.
 
 import * as THREE from 'three';
 import type { App } from '../../core/app';
-import { add, closestOnSegment, dist, dot, scale, sub, type Vec2, type WallOutline } from '../../core/geometry';
-import { newId, registerNormalizer, wallLength, type Opening, type PlanData, type Wall } from '../../core/model';
+import { add, closestOnSegment, cross, dist, dot, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, type Vec2, type WallOutline } from '../../core/geometry';
+import {
+  newId,
+  registerNormalizer,
+  registerWallEndSlideHook,
+  registerWallMergeHook,
+  registerWallReverseHook,
+  registerWallSplitHook,
+  wallLength,
+  type Opening,
+  type PlanData,
+  type PlanStore,
+  type Wall,
+} from '../../core/model';
 import {
   registerBuilder3D,
   registerDrawer,
@@ -27,6 +45,7 @@ import {
   type PropSection,
 } from '../../core/registry';
 import { formatLength } from '../../core/units';
+import { takeReplacedRegions } from './anchors';
 import { findWall } from './common';
 import { wallHooks, type WallProfilePoint } from './index';
 import { wallFrame } from './pieces';
@@ -38,7 +57,7 @@ export interface WallRegion {
   wallId: string;
   /** The wall face it is on: left or right of the wall's start-to-end direction. */
   side: RegionSide;
-  /** Along the wall from its start (inches); ignored when `full`. */
+  /** Along the wall from its start (inches): the rectangle's ends, or where a full region's stops are (0 and the wall's length without them). */
   s0: number;
   s1: number;
   /** Heights above the wall's floor; ignored when `full`. */
@@ -46,6 +65,24 @@ export interface WallRegion {
   y1: number;
   /** Covers the whole face, cut around doors and windows (Chief's single click). */
   full?: boolean;
+  /**
+   * Where a full region stops short of its wall's ends: from s0 and to s1.
+   * A wall kept whole where others tee into it faces several rooms, and a
+   * region over one room's part of it stops at the T's; without stops it
+   * fills the face from end to end, whatever length the wall takes.
+   */
+  from?: RegionStop;
+  to?: RegionStop;
+}
+
+/**
+ * A full region's stop: at the T where end `end` of wall `stem` meets its
+ * wall's middle, so it goes wherever that T goes (s0 or s1 says where it was
+ * last); without them (or once that wall end has left the wall), at s0 or s1.
+ */
+export interface RegionStop {
+  stem?: string;
+  end?: 'a' | 'b';
 }
 
 declare module '../../core/model' {
@@ -89,6 +126,81 @@ export function faceRange(w: Wall, outline: WallOutline | undefined, side: Regio
   return s0 <= s1 ? [s0, s1] : [s1, s0];
 }
 
+/** Where another wall (end `stemEnd` of wall `stemId`) ends on a wall's middle (a T): at `s` along it, covering [lo, hi] of its face on `side`. */
+export interface FaceTee {
+  s: number;
+  side: RegionSide;
+  lo: number;
+  hi: number;
+  stemId: string;
+  stemEnd: 'a' | 'b';
+}
+
+/**
+ * The T's along a wall (PlanStore.teeStems), each with the stretch of the
+ * face the wall teeing in covers: between its two faces, where they meet
+ * this wall's face (as the corners of a wall split there are mitred).
+ */
+export function faceTees(store: Pick<PlanStore, 'teeStems' | 'wall'>, w: Wall): FaceTee[] {
+  const list = store.teeStems(w.levelId).get(w.id);
+  if (!list?.length) return [];
+  const { u, n, h } = wallFrame(w);
+  const out: FaceTee[] = [];
+  for (const t of list) {
+    const stem = store.wall(t.stemId);
+    if (!stem) continue;
+    const su = norm(sub(stem[t.stemEnd === 'a' ? 'b' : 'a'], t.p));
+    const face = add(w.a, scale(n, (t.side === 'left' ? 1 : -1) * h));
+    const at = (k: number): number | null => {
+      const x = lineIntersect(add(t.p, scale(perp(su), k * t.half)), su, face, u);
+      return x ? dot(sub(x, w.a), u) : null;
+    };
+    const p = at(1);
+    const q = at(-1);
+    if (p !== null && q !== null) out.push({ s: t.s, side: t.side, lo: Math.min(p, q), hi: Math.max(p, q), stemId: t.stemId, stemEnd: t.stemEnd });
+  }
+  return out;
+}
+
+/**
+ * How far along its wall a full region reaches, from end a: from its `from`
+ * stop (else from beyond end a) to its `to` stop (else beyond end b). A stop
+ * at a T on the region's side takes in the end of the wall teeing in there
+ * (cut away with the rest of it), as the face of a wall split there stops
+ * where that wall's faces meet it; on the other side it is at the T.
+ */
+function fullReach(r: WallRegion, tees: FaceTee[]): [number, number] {
+  const at = (k: 'from' | 'to'): number => {
+    const stop = r[k];
+    const t = stop?.stem ? tees.find((x) => x.stemId === stop.stem && x.stemEnd === stop.end) : undefined;
+    if (!t) return k === 'from' ? r.s0 : r.s1;
+    return t.side !== r.side ? t.s : k === 'from' ? t.lo : t.hi;
+  };
+  return [r.from ? at('from') : -Infinity, r.to ? at('to') : Infinity];
+}
+
+/**
+ * The stretches of its wall's face a region covers, from end a: a
+ * rectangle's run along the face, a full region's run between its stops
+ * (the whole face without them), less where walls tee in on its side.
+ */
+export function regionSpans(w: Wall, r: WallRegion, outline: WallOutline | undefined, tees: FaceTee[] = []): [number, number][] {
+  const [f0, f1] = faceRange(w, outline, r.side);
+  const [lo, hi] = r.full ? fullReach(r, tees) : [Math.min(r.s0, r.s1), Math.max(r.s0, r.s1)];
+  let spans: [number, number][] = [[Math.max(lo, f0), Math.min(hi, f1)]];
+  for (const t of tees) {
+    if (t.side !== r.side) continue;
+    spans = spans.flatMap(([a, b]): [number, number][] => {
+      if (t.hi <= a || t.lo >= b) return [[a, b]];
+      return [
+        [a, Math.min(b, t.lo)],
+        [Math.max(a, t.hi), b],
+      ];
+    });
+  }
+  return spans.filter(([a, b]) => b - a >= 0.01);
+}
+
 /** Height of a piecewise-linear top profile (heights above the floor) at s. */
 function profileAt(profile: WallProfilePoint[], s: number): number {
   if (s <= profile[0].s) return profile[0].y;
@@ -102,13 +214,22 @@ function profileAt(profile: WallProfilePoint[], s: number): number {
 
 /**
  * The region split into quads: the face (or the region's rectangle) under
- * the wall's top, minus the doors and windows. `profile` is the wall's top
+ * the wall's top, minus the doors and windows and the ends of the walls
+ * teeing in on its side (`tees`, see faceTees). `profile` is the wall's top
  * as heights above its floor (null: flat at the wall's height).
  */
-export function regionQuads(w: Wall, r: WallRegion, outline: WallOutline | undefined, openings: Opening[], profile: WallProfilePoint[] | null): RegionQuad[] {
-  const [f0, f1] = faceRange(w, outline, r.side);
-  const lo = r.full ? f0 : Math.max(Math.min(r.s0, r.s1), f0);
-  const hi = r.full ? f1 : Math.min(Math.max(r.s0, r.s1), f1);
+export function regionQuads(w: Wall, r: WallRegion, outline: WallOutline | undefined, openings: Opening[], profile: WallProfilePoint[] | null, tees: FaceTee[] = []): RegionQuad[] {
+  return regionSpans(w, r, outline, tees).flatMap(([lo, hi]) => spanQuads(w, r, lo, hi, openings, profile));
+}
+
+/** A region's quads in a plan (its wall's outline, doors and windows and T's); `profile` as for regionQuads. */
+export function regionQuadsIn(store: PlanStore, r: WallRegion, profile: WallProfilePoint[] | null = null): RegionQuad[] {
+  const w = store.wall(r.wallId);
+  return w ? regionQuads(w, r, store.outlines(w.levelId).get(w.id), store.openingsOn(w.levelId), profile, faceTees(store, w)) : [];
+}
+
+/** The quads of a region over one stretch [lo, hi] of its face. */
+function spanQuads(w: Wall, r: WallRegion, lo: number, hi: number, openings: Opening[], profile: WallProfilePoint[] | null): RegionQuad[] {
   if (hi - lo < 0.01) return [];
   const yLo = r.full ? 0 : Math.max(0, Math.min(r.y0, r.y1));
   const cap = r.full ? Infinity : Math.max(r.y0, r.y1);
@@ -222,43 +343,283 @@ function removeRegion(d: PlanData, id: string): void {
   delete d.materials[regionSurface(id)];
 }
 
-// Regions follow their walls: gone with the wall, kept within its length.
-registerNormalizer((d) => {
-  if (!d.wallRegions?.length) return;
-  const keep: WallRegion[] = [];
-  for (const r of d.wallRegions) {
+/** The wall carrying wall w's line on from its end `end`: joined there, in line and as thick (a piece of the same wall split where others tee in). */
+function carriesOn(d: PlanData, w: Wall, end: 'a' | 'b'): Wall | undefined {
+  const p = w[end];
+  const u = scale(wallFrame(w).u, end === 'b' ? 1 : -1);
+  const on = d.walls.filter((o) => {
+    if (o === w || o.levelId !== w.levelId || o.curve || Math.abs(o.thickness - w.thickness) > 0.01) return false;
+    const far = dist(o.a, p) < 0.5 ? o.b : dist(o.b, p) < 0.5 ? o.a : null;
+    if (!far || dist(far, p) < 1e-6) return false;
+    const v = norm(sub(far, p));
+    return dot(u, v) > 0.99999;
+  });
+  return on.length === 1 ? on[0] : undefined;
+}
+
+/**
+ * Rectangles an edit left reaching past an end of their wall where the next
+ * piece of the same wall carries on (a wall split where others tee into it,
+ * whose joint slid along it): the part beyond goes onto that piece, joining
+ * a rectangle there that it touches (same face, material and heights), so
+ * they stay where they were, as on the one wall Chief keeps.
+ */
+function passOn(d: PlanData, ids: Set<string>): void {
+  const queue = (d.wallRegions ?? []).filter((r) => ids.has(r.id) && !r.full);
+  for (let k = 0; k < queue.length && k < 1000; k++) {
+    const r = queue[k];
     const w = d.walls.find((x) => x.id === r.wallId);
-    if (!w) {
-      delete d.materials[regionSurface(r.id)];
+    if (!w) continue;
+    const L = wallLength(w);
+    for (const end of ['a', 'b'] as const) {
+      const lo = Math.min(r.s0, r.s1);
+      const hi = Math.max(r.s0, r.s1);
+      const over = end === 'a' ? -lo : hi - L;
+      if (over <= 0.01 || hi - lo < 0.01) continue;
+      const o = carriesOn(d, w, end);
+      if (!o) continue;
+      // How far past the end, measured along o (which runs on from it either way round).
+      const forward = dist(o.a, w[end]) < 0.5;
+      const Lo = wallLength(o);
+      const onO = (t: number): number => Math.round((forward ? t : Lo - t) * 1000) / 1000;
+      const [t0, t1] = end === 'b' ? [Math.max(0, lo - L), hi - L] : [Math.max(0, -hi), -lo];
+      const a = Math.min(onO(t0), onO(t1));
+      const b = Math.max(onO(t0), onO(t1));
+      const side: RegionSide = forward === (end === 'b') ? r.side : r.side === 'left' ? 'right' : 'left';
+      if (end === 'b') Object.assign(r, { s0: lo, s1: Math.min(hi, L) });
+      else Object.assign(r, { s0: Math.max(lo, 0), s1: hi });
+      const material = d.materials[regionSurface(r.id)];
+      const y = [Math.min(r.y0, r.y1), Math.max(r.y0, r.y1)];
+      const touching = (d.wallRegions ?? []).find(
+        (x) =>
+          x !== r &&
+          x.wallId === o.id &&
+          !x.full &&
+          x.side === side &&
+          d.materials[regionSurface(x.id)] === material &&
+          Math.abs(Math.min(x.y0, x.y1) - y[0]) < 0.01 &&
+          Math.abs(Math.max(x.y0, x.y1) - y[1]) < 0.01 &&
+          Math.min(x.s0, x.s1) <= b + 0.01 &&
+          Math.max(x.s0, x.s1) >= a - 0.01,
+      );
+      if (touching) Object.assign(touching, { s0: Math.min(a, touching.s0, touching.s1), s1: Math.max(b, touching.s0, touching.s1) });
+      const next = touching ?? { ...r, id: newId('mr'), wallId: o.id, side, s0: a, s1: b };
+      if (!touching) {
+        d.wallRegions!.push(next);
+        if (material) d.materials[regionSurface(next.id)] = material;
+      }
+      queue.push(next);
+    }
+  }
+}
+
+const round3 = (x: number): number => Math.round(x * 1000) / 1000;
+
+/** A T on a wall's middle (PlanStore.teeStems, found in the plan's walls): end `stemEnd` of wall `stemId` meets it at `s`. */
+interface PlanTee {
+  s: number;
+  side: RegionSide;
+  stemId: string;
+  stemEnd: 'a' | 'b';
+}
+
+/** The T's on wall w's middle, from the walls of plan d (inside a commit, where the store's are not up to date). */
+function teesOn(d: PlanData, w: Wall): PlanTee[] {
+  const L = wallLength(w);
+  if (L < 3 * POINT_EPS) return [];
+  const { u } = wallFrame(w);
+  const out: PlanTee[] = [];
+  for (const o of d.walls) {
+    if (o === w || o.levelId !== w.levelId) continue;
+    for (const end of ['a', 'b'] as const) {
+      const p = o[end];
+      const s = dot(sub(p, w.a), u);
+      if (s <= POINT_EPS || s >= L - POINT_EPS || Math.abs(cross(u, sub(p, w.a))) >= POINT_EPS) continue;
+      // A wall lying along this one overlaps it rather than meeting it.
+      const c = cross(u, norm(sub(o[end === 'a' ? 'b' : 'a'], p)));
+      if (Math.abs(c) >= 1e-6) out.push({ s, side: c > 0 ? 'left' : 'right', stemId: o.id, stemEnd: end });
+    }
+  }
+  return out;
+}
+
+/** Where a stop's T is along wall w's line (from its end a), from the wall end that meets it; `s` when it has none, or that end is off the line. */
+function stopAlong(d: PlanData, w: Wall, stop: RegionStop, s: number): number {
+  const stem = stop.stem ? d.walls.find((x) => x.id === stop.stem) : undefined;
+  if (!stem) return s;
+  const p = stem[stop.end === 'b' ? 'b' : 'a'];
+  const { u } = wallFrame(w);
+  return Math.abs(cross(u, sub(p, w.a))) < POINT_EPS ? dot(sub(p, w.a), u) : s;
+}
+
+/**
+ * A full region's stops as the plan's walls are now: each at its T (or, when
+ * it has none or that wall end has left the wall, at a T at its distance, a
+ * wall teeing in on the region's side first: where a wall was merged back
+ * whole), and none where the region reaches its wall's end (it fills on to
+ * it). s0 and s1 are 0 and the wall's length without stops. False when the
+ * region is left nothing to fill.
+ */
+function settleStops(d: PlanData, walls: Map<string, Wall>, w: Wall, r: WallRegion): boolean {
+  const L = wallLength(w);
+  let tees: PlanTee[] | null = null;
+  for (const k of ['from', 'to'] as const) {
+    const stop = r[k];
+    if (!stop) continue;
+    const sk = k === 'from' ? 's0' : 's1';
+    const stem = stop.stem ? walls.get(stop.stem) : undefined;
+    // That wall end at this wall's end now (the wall split at the T): the region fills on to it.
+    if (stem && samePoint(stem[stop.end === 'b' ? 'b' : 'a'], k === 'from' ? w.a : w.b)) {
+      delete r[k];
       continue;
     }
-    if (!r.full) {
-      const L = wallLength(w);
-      const reach = w.thickness;
-      const a = Math.max(-reach, Math.min(r.s0, r.s1));
-      const b = Math.min(L + reach, Math.max(r.s0, r.s1));
-      if (b - a < 0.5 || Math.abs(r.y1 - r.y0) < 0.5) {
-        delete d.materials[regionSurface(r.id)];
-        continue;
-      }
-      if (a !== r.s0 || b !== r.s1) {
-        r.s0 = a;
-        r.s1 = b;
-      }
-    }
-    keep.push(r);
+    tees ??= teesOn(d, w);
+    const t =
+      tees.find((x) => x.stemId === stop.stem && x.stemEnd === stop.end) ??
+      tees.filter((x) => Math.abs(x.s - r[sk]) < 0.01).sort((m, n) => Number(n.side === r.side) - Number(m.side === r.side))[0];
+    if (t) {
+      r[sk] = round3(t.s);
+      r[k] = { stem: t.stemId, end: t.stemEnd };
+    } else if (stop.stem) r[k] = {};
+    if (k === 'from' ? r.s0 <= 0.01 : r.s1 >= L - 0.01) delete r[k];
+  }
+  if (!r.from) r.s0 = 0;
+  if (!r.to) r.s1 = round3(L);
+  return r.s1 - r.s0 >= 0.5;
+}
+
+/** A rectangle kept within its wall's length (and as far past an end as its corner reaches); false when nothing is left. */
+function clampRect(w: Wall, r: WallRegion): boolean {
+  const L = wallLength(w);
+  const reach = w.thickness;
+  const a = Math.max(-reach, Math.min(r.s0, r.s1));
+  const b = Math.min(L + reach, Math.max(r.s0, r.s1));
+  if (b - a < 0.5 || Math.abs(r.y1 - r.y0) < 0.5) return false;
+  if (a !== r.s0 || b !== r.s1) {
+    r.s0 = a;
+    r.s1 = b;
+  }
+  return true;
+}
+
+// Regions follow their walls: gone with the wall, rectangles kept within its length, full regions at their T's.
+registerNormalizer((d) => {
+  const moved = takeReplacedRegions(d);
+  if (!d.wallRegions?.length) return;
+  if (moved.size) passOn(d, moved);
+  const walls = new Map(d.walls.map((w) => [w.id, w]));
+  const keep: WallRegion[] = [];
+  for (const r of d.wallRegions) {
+    const w = walls.get(r.wallId);
+    if (w && (r.full ? settleStops(d, walls, w, r) : clampRect(w, r))) keep.push(r);
+    else delete d.materials[regionSurface(r.id)];
   }
   if (keep.length !== d.wallRegions.length) d.wallRegions = keep;
 });
 
-/** What a wall face looks onto: the room on that side, or the outside. */
-function faceLabel(app: App, w: Wall, side: RegionSide): string {
-  const { n } = wallFrame(w);
-  const sg = side === 'left' ? 1 : -1;
-  const mid = scale(add(w.a, w.b), 0.5);
-  const p = add(mid, scale(n, sg * (w.thickness / 2 + 3)));
-  const room = app.store.roomAt(w.levelId, p);
+// A T stem's end a slid with the wall it tees into: its regions stay where they are, as its doors and windows do (a
+// full region fills on to its wall's ends or its T's: only where its stops were last moves).
+registerWallEndSlideHook((d, wallId, shift) => {
+  for (const r of d.wallRegions ?? []) {
+    if (r.wallId !== wallId) continue;
+    if (!r.full || r.from) r.s0 = round3(r.s0 + shift);
+    if (!r.full || r.to) r.s1 = round3(r.s1 + shift);
+  }
+});
+
+// Add Break (or a wall drawn onto this one) divides a wall: each piece gets the part of a region on it (a copy, with the
+// same material, on every piece after the first), so the regions stay where they were. A full region's part stops
+// where the region did and fills on to the piece's ends elsewhere.
+registerWallSplitHook((d, oldId, pieces) => {
+  const regions = (d.wallRegions ?? []).filter((r) => r.wallId === oldId);
+  // The first piece keeps the old wall's end a and line.
+  const line = d.walls.find((x) => x.id === oldId);
+  if (!regions.length || !line) return;
+  for (const r of regions) {
+    const lo = !r.full ? Math.min(r.s0, r.s1) : r.from ? stopAlong(d, line, r.from, r.s0) : -Infinity;
+    const hi = !r.full ? Math.max(r.s0, r.s1) : r.to ? stopAlong(d, line, r.to, r.s1) : Infinity;
+    const { from, to } = r;
+    let first = true;
+    pieces.forEach((p, i) => {
+      // Past the old wall's ends (its mitred corners) belongs to its first and last pieces.
+      const a = Math.max(lo, i === 0 ? -Infinity : p.s0);
+      const b = Math.min(hi, i === pieces.length - 1 ? Infinity : p.s1);
+      if (b - a < 0.5) return;
+      const part = r.full ? { s0: lo > p.s0 + 0.01 ? round3(lo - p.s0) : 0, s1: round3((hi < p.s1 - 0.01 ? hi : p.s1) - p.s0) } : { s0: round3(a - p.s0), s1: round3(b - p.s0) };
+      const x = first ? r : { ...r, id: newId('mr') };
+      Object.assign(x, { wallId: p.id }, part);
+      delete x.from;
+      delete x.to;
+      if (r.full && from && lo > p.s0 + 0.01) x.from = from;
+      if (r.full && to && hi < p.s1 - 0.01) x.to = to;
+      if (first) {
+        first = false;
+        return;
+      }
+      d.wallRegions!.push(x);
+      const m = d.materials[regionSurface(r.id)];
+      if (m) d.materials[regionSurface(x.id)] = m;
+    });
+  }
+});
+
+// Collinear walls merged (Auto Merge Collinear Walls): the regions of the dropped wall go on the kept one, as far along
+// as it started, so every region stays where it was. A full region stops where its own wall ended: one on the kept wall
+// up to the old joint, one on the dropped wall from it (a T there ties the stop to the wall teeing in; at a plain joint
+// the two meet there), so neither grows over the other's part.
+registerWallMergeHook((d, m) => {
+  for (const r of d.wallRegions ?? []) {
+    if (r.wallId === m.kept.id) {
+      if (r.full && !r.to) {
+        r.to = {};
+        r.s1 = round3(m.shift);
+      }
+      continue;
+    }
+    if (r.wallId !== m.droppedId) continue;
+    r.wallId = m.kept.id;
+    if (!r.full) {
+      r.s0 = round3(r.s0 + m.shift);
+      r.s1 = round3(r.s1 + m.shift);
+      continue;
+    }
+    r.s0 = round3((r.from ? r.s0 : 0) + m.shift);
+    r.s1 = round3(r.s1 + m.shift);
+    if (!r.from) r.from = {};
+  }
+});
+
+// A wall turned around (Auto Merge Collinear Walls, for walls drawn toward each other): its regions stay where they
+// are, on the face named the other way, measured from its other end, a full region's stops swapped.
+registerWallReverseHook((d, w, L) => {
+  for (const r of d.wallRegions ?? []) {
+    if (r.wallId !== w.id) continue;
+    r.side = r.side === 'left' ? 'right' : 'left';
+    [r.s0, r.s1] = [round3(L - r.s1), round3(L - r.s0)];
+    const { from, to } = r;
+    delete r.from;
+    delete r.to;
+    if (to) r.from = to;
+    if (from) r.to = from;
+  }
+});
+
+/**
+ * What a wall face looks onto at `s` along the wall: the room on that side
+ * of the wall's stretch there (a wall kept whole where others tee in faces
+ * several rooms), or the outside.
+ */
+function faceLabel(app: App, w: Wall, side: RegionSide, s: number): string {
+  const list = app.store.wallStretches(w.levelId).get(w.id) ?? [];
+  const st = list.find((x) => s <= x.s1 + 1e-6) ?? list[list.length - 1];
+  const room = st ? (side === 'left' ? st.left : st.right) : null;
   return room ? `Facing ${room.tag?.name?.trim() || 'the room'}` : 'Facing outside';
+}
+
+/** Where along its wall a region is: the middle of what it covers (of its span when it covers nothing). */
+function regionMiddle(store: PlanStore, w: Wall, r: WallRegion): number {
+  const spans = regionSpans(w, r, store.outlines(w.levelId).get(w.id), faceTees(store, w));
+  return spans.length ? (spans[0][0] + spans[spans.length - 1][1]) / 2 : (r.s0 + r.s1) / 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -276,16 +637,13 @@ registerDrawer({
     for (const r of regions) {
       const w = app.store.wall(r.wallId);
       if (!w || w.levelId !== level.id) continue;
-      const outline = outlines.get(w.id);
-      const [f0, f1] = faceRange(w, outline, r.side);
-      const sa = r.full ? f0 : Math.max(f0, Math.min(r.s0, r.s1));
-      const sb = r.full ? f1 : Math.min(f1, Math.max(r.s0, r.s1));
-      if (sb - sa < 0.01) continue;
       const { u, n } = wallFrame(w);
       const off = scale(n, (r.side === 'left' ? 1 : -1) * (w.thickness / 2 + px));
-      const a = add(add(w.a, scale(u, sa)), off);
-      const b = add(add(w.a, scale(u, sb)), off);
-      d.with({ layer: 'wall-regions', ref: { type: 'wall-region', id: r.id }, pick: 2 }, () => d.line(a, b, { color: PLAN_COLOR, width: 3 }));
+      for (const [sa, sb] of regionSpans(w, r, outlines.get(w.id), faceTees(app.store, w))) {
+        const a = add(add(w.a, scale(u, sa)), off);
+        const b = add(add(w.a, scale(u, sb)), off);
+        d.with({ layer: 'wall-regions', ref: { type: 'wall-region', id: r.id }, pick: 2 }, () => d.line(a, b, { color: PLAN_COLOR, width: 3 }));
+      }
     }
   },
 });
@@ -317,7 +675,7 @@ registerBuilder3D({
       const level = w && ctx.store.level(w.levelId);
       if (!w || !level || !canCarry(w)) continue;
       const E = level.elevation;
-      const quads = regionQuads(w, r, ctx.store.outlines(level.id).get(w.id), ctx.plan.openings, topProfile(ctx, w, E));
+      const quads = regionQuadsIn(ctx.store, r, topProfile(ctx, w, E));
       if (!quads.length) continue;
       const mesh = new THREE.Mesh(panelGeometry(w, r.side, quads, E), ctx.mat(regionSurface(r.id), REGION_MATERIAL));
       ctx.add(mesh, { layer: 'wall-regions', ref: { type: 'wall-region', id: r.id }, levelId: level.id, surface: regionSurface(r.id) });
@@ -368,8 +726,12 @@ registerProps({
     if (!r || !w) return null;
     const id = r.id;
     const outline = app.store.outlines(w.levelId).get(w.id);
-    const [f0, f1] = faceRange(w, outline, r.side);
-    const area = quadsArea(regionQuads(w, r, outline, app.store.openingsOn(w.levelId), null));
+    const spans = regionSpans(w, r, outline, faceTees(app.store, w));
+    // What it covers now, from end to end (the whole face when it covers nothing).
+    const [f0, f1] = spans.length ? [spans[0][0], spans[spans.length - 1][1]] : faceRange(w, outline, r.side);
+    const mid = regionMiddle(app.store, w, r);
+    const fill = fullSpan(app.store, w, r.side, mid);
+    const area = quadsArea(regionQuadsIn(app.store, r));
     const general: Field[] = [
       {
         kind: 'material',
@@ -385,7 +747,7 @@ registerProps({
         kind: 'select',
         label: 'Wall surface',
         value: r.side,
-        options: (['left', 'right'] as const).map((s) => ({ value: s, label: faceLabel(app, w, s) })),
+        options: (['left', 'right'] as const).map((s) => ({ value: s, label: faceLabel(app, w, s, mid) })),
         set: (v) => editRegion(app, id, (x) => (x.side = v === 'right' ? 'right' : 'left')),
       },
       {
@@ -394,10 +756,12 @@ registerProps({
         value: !!r.full,
         set: (on) =>
           editRegion(app, id, (x, xw) => {
-            if (on) x.full = true;
+            if (on) Object.assign(x, { full: true }, fill);
             else {
               delete x.full;
-              // Start from the whole face as a rectangle.
+              delete x.from;
+              delete x.to;
+              // Start from the surface it filled as a rectangle.
               x.s0 = f0;
               x.s1 = f1;
               x.y0 = 0;
@@ -438,30 +802,55 @@ registerProps({
 // The tool
 
 /** The wall face under a plan point on the current floor (within the wall's thickness and a few pixels). */
-function faceAt(app: App, p: Vec2): { wall: Wall; side: RegionSide } | null {
+function faceAt(app: App, p: Vec2): { wall: Wall; side: RegionSide; s: number } | null {
   const px = 4 / Math.max(app.editor.zoom, 0.01);
-  let best: { wall: Wall; side: RegionSide } | null = null;
+  let best: { wall: Wall; side: RegionSide; s: number } | null = null;
   let bestD = Infinity;
   for (const w of app.store.wallsOn(app.levelId)) {
     if (!canCarry(w) || dist(w.a, w.b) < 1e-6) continue;
     const c = closestOnSegment(p, w.a, w.b);
     if (c.d > w.thickness / 2 + px || c.d >= bestD) continue;
     bestD = c.d;
-    best = { wall: w, side: dot(sub(p, c.point), wallFrame(w).n) >= 0 ? 'left' : 'right' };
+    best = { wall: w, side: dot(sub(p, c.point), wallFrame(w).n) >= 0 ? 'left' : 'right', s: c.t * dist(w.a, w.b) };
   }
   return best;
 }
 
-/** Chief's single click: a region over the whole wall surface, cut around doors and windows. */
-function addFull(app: App, w: Wall, side: RegionSide): void {
-  const had = regionsOf(app.store.data).find((r) => r.full && r.wallId === w.id && r.side === side);
+/**
+ * The surface of a wall face around `s` along the wall, as a full region's
+ * reach: between the walls teeing in on that side nearest it (stops at
+ * their T's), or the wall's ends.
+ */
+export function fullSpan(store: Pick<PlanStore, 'teeStems' | 'wall'>, w: Wall, side: RegionSide, s: number): Pick<WallRegion, 's0' | 's1' | 'from' | 'to'> {
+  let lo: FaceTee | null = null;
+  let hi: FaceTee | null = null;
+  for (const t of faceTees(store, w)) {
+    if (t.side !== side) continue;
+    if (t.s <= s) lo = lo && lo.s >= t.s ? lo : t;
+    else hi = hi && hi.s <= t.s ? hi : t;
+  }
+  const out: Pick<WallRegion, 's0' | 's1' | 'from' | 'to'> = { s0: lo ? round3(lo.s) : 0, s1: round3(hi ? hi.s : wallLength(w)) };
+  if (lo) out.from = { stem: lo.stemId, end: lo.stemEnd };
+  if (hi) out.to = { stem: hi.stemId, end: hi.stemEnd };
+  return out;
+}
+
+/** Chief's single click at `s` along a wall: a region over that wall surface (see fullSpan), cut around doors and windows. */
+function addFull(app: App, w: Wall, side: RegionSide, s: number): void {
+  const tees = faceTees(app.store, w);
+  const had = regionsOf(app.store.data).find((r) => {
+    if (!r.full || r.wallId !== w.id || r.side !== side) return false;
+    const [lo, hi] = fullReach(r, tees);
+    return lo <= s && s <= hi;
+  });
   if (had) {
     app.select([{ type: 'wall-region', id: had.id }]);
     app.ui.toast('That wall surface already has a Wall Material Region.');
     return;
   }
-  app.store.commit((d) => void addRegion(d, { wallId: w.id, side, s0: 0, s1: wallLength(w), y0: 0, y1: w.height, full: true }));
-  app.ui.toast(`Wall Material Region added (${faceLabel(app, w, side).toLowerCase()}).`, 'success');
+  const span = fullSpan(app.store, w, side, s);
+  app.store.commit((d) => void addRegion(d, { wallId: w.id, side, ...span, y0: 0, y1: w.height, full: true }));
+  app.ui.toast(`Wall Material Region added (${faceLabel(app, w, side, s).toLowerCase()}).`, 'success');
 }
 
 /** Walls that can carry a region: standard (layered) walls and foundation walls. */
@@ -488,7 +877,7 @@ registerTool({
       app.ui.toast('Click the side of a wall (or draw on a wall surface in a 3D view).');
       return;
     }
-    addFull(app, hit.wall, hit.side);
+    addFull(app, hit.wall, hit.side, hit.s);
   },
   keyDown(app, e) {
     if (e.key !== 'Escape') return false;
@@ -605,7 +994,7 @@ function init3D(app: App): void {
   const showPreview = (): void => {
     if (!drag) return;
     const r: WallRegion = { id: '', wallId: drag.wall.id, side: drag.side, s0: drag.start.s, s1: drag.cur.s, y0: drag.start.y, y1: drag.cur.y };
-    const quads = regionQuads(drag.wall, r, app.store.outlines(drag.wall.levelId).get(drag.wall.id), [], null);
+    const quads = regionQuads(drag.wall, r, app.store.outlines(drag.wall.levelId).get(drag.wall.id), [], null, faceTees(app.store, drag.wall));
     preview.geometry.dispose();
     preview.geometry = panelGeometry(drag.wall, drag.side, quads, drag.E);
     if (!preview.parent) view.scene.add(preview);
@@ -670,7 +1059,7 @@ function init3D(app: App): void {
     if (!d || !e) return;
     const moved = Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4;
     if (!moved) {
-      addFull(app, d.wall, d.side);
+      addFull(app, d.wall, d.side, d.start.s);
       return;
     }
     const end = at(e) ?? d.cur;
@@ -685,7 +1074,8 @@ function init3D(app: App): void {
     const p1 = add(d.wall.a, scale(u, s1));
     let n = 0;
     app.store.commit((dd) => {
-      // The rectangle covers every wall it crosses along this wall line (walls are split where others tee in).
+      // The rectangle covers every wall it crosses along this wall line (one wall line can be several walls: Add
+      // Break, crossings, or older plans split at their T's).
       for (const piece of rectSpan(dd, d.wall, d.side, p0, p1)) {
         addRegion(dd, { wallId: piece.wall.id, side: piece.side, s0: r8(piece.s0), s1: r8(piece.s1), y0: r8(y0), y1: r8(y1) });
         n += 1;

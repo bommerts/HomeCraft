@@ -19,12 +19,15 @@ import {
   samePoint,
   scale,
   sub,
+  teePoints,
+  type RoomEdge,
   type Vec2,
 } from '../../core/geometry';
 import {
   addWallPieces,
   newId,
   nonRoomWallKinds,
+  notifyWallEndSlide,
   restackLevels,
   wallDir,
   wallLength,
@@ -52,6 +55,8 @@ export interface SidedRoom {
   /** Polygon of the inside wall faces. */
   inner: Vec2[];
   wallIds: string[];
+  /** The part of the wall each edge center[i] -> center[i + 1] runs along, and the face toward the room. */
+  edges: RoomEdge[];
   side: RoomSide;
   tagId?: string;
 }
@@ -69,8 +74,73 @@ export function classifyRooms(d: PlanData, levelId: string): SidedRoom[] {
     const kind = roomTypes.get(tag?.type ?? '')?.kind ?? 'interior';
     // Decks (exterior rooms) and porches carry their own platforms and supports (the decks feature).
     const side: RoomSide = kind === 'exterior' || kind === 'porch' ? 'none' : kind === 'garage' ? 'garage' : 'house';
-    return { center: r.center, inner: r.inner, wallIds: r.wallIds, side, tagId: tag?.id };
+    return { center: r.center, inner: r.inner, wallIds: r.wallIds, edges: r.edges, side, tagId: tag?.id };
   });
+}
+
+/** A stretch of a wall between its ends and the T-junctions along it, with what is under the room on each side. */
+export interface SidedStretch {
+  /** Along the wall from its end a (s0 < s1), and the centerline points there. */
+  s0: number;
+  s1: number;
+  a: Vec2;
+  b: Vec2;
+  /** Under the room on the wall's left (perp of a -> b) and right; 'none' where no room is. */
+  left: RoomSide;
+  right: RoomSide;
+}
+
+/**
+ * Per wall id, the stretches of a level's walls that bound `rooms` (cut
+ * where other walls end on their middle, as the room edges run), in order
+ * from end a. Chief keeps a wall whole at a T, so one wall can be exterior
+ * along part of its length and a garage separator along the rest; a wall
+ * split at the T is a stretch of its own, so both forms give the same.
+ */
+export function wallSides(d: PlanData, levelId: string, rooms: SidedRoom[]): Map<string, SidedStretch[]> {
+  const walls = new Map(d.walls.filter((w) => w.levelId === levelId).map((w) => [w.id, w]));
+  const out = new Map<string, SidedStretch[]>();
+  for (const r of rooms) {
+    for (const e of r.edges) {
+      const w = walls.get(e.wallId);
+      if (!w) continue;
+      let list = out.get(w.id);
+      if (!list) out.set(w.id, (list = []));
+      let st = list.find((x) => Math.abs(x.s0 - e.s0) < 1e-6);
+      if (!st) {
+        const L = wallLength(w);
+        const at = (s: number): Vec2 => (s < 1e-6 ? w.a : s > L - 1e-6 ? w.b : add(w.a, scale(wallDir(w), s)));
+        st = { s0: e.s0, s1: e.s1, a: at(e.s0), b: at(e.s1), left: 'none', right: 'none' };
+        list.push(st);
+      }
+      st[e.side] = r.side;
+    }
+  }
+  for (const list of out.values()) list.sort((p, q) => p.s0 - q.s0);
+  return out;
+}
+
+/**
+ * Per wall id, where (along the wall from its end a, ascending) other walls
+ * of `walls` end on its middle: the T-junctions Chief keeps a wall whole
+ * through. A wall split at each T has none, so counting per stretch between
+ * them (stretchSpans) gives the same for both.
+ */
+export function teeOffsets(walls: Wall[]): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  const byId = new Map(walls.map((w) => [w.id, w]));
+  for (const [id, pts] of teePoints(walls)) {
+    const w = byId.get(id)!;
+    const u = wallDir(w);
+    out.set(id, pts.map((p) => dot(sub(p, w.a), u)));
+  }
+  return out;
+}
+
+/** A wall's stretches [s0, s1] between its ends and the T offsets along it (teeOffsets). */
+export function stretchSpans(w: Wall, tees: number[] | undefined): [number, number][] {
+  const cuts = [0, ...(tees ?? []), wallLength(w)];
+  return cuts.slice(1).map((s, i) => [cuts[i], s]);
 }
 
 /** A foundation line: the centerline of a foundation wall / beam. */
@@ -110,49 +180,35 @@ const offLine = (s: RawSeg, p: Vec2): number => Math.abs(dot(sub(p, lineBase(s))
  * line when the rooms on its two sides differ (house / garage / outside):
  * against the outside the foundation's outer face lines up with the wall's
  * outer face (so a `thickness` foundation sits `thickness/2` inside it);
- * between a garage and the house it is centred under the wall. Lines are
- * joined at corners and T's, and straight runs are merged.
+ * between a garage and the house it is centred under the wall. Each stretch
+ * of a wall between the T's along it gets its own line (a wall whole at a
+ * T gives the lines a wall split there gives). Lines are joined at corners
+ * and T's, and straight runs are merged.
  */
 export function foundationSegments(d: PlanData, levelId: string, thickness: number, opts: { exteriorOnly?: boolean; rooms?: SidedRoom[] } = {}): FoundationSeg[] {
   const rooms = opts.rooms ?? classifyRooms(d, levelId);
   if (!rooms.length) return [];
   const walls = new Map(d.walls.filter((w) => w.levelId === levelId).map((w) => [w.id, w]));
-  const sides = new Map<string, { left: RoomSide; right: RoomSide }>();
-  for (const r of rooms) {
-    const n = r.center.length;
-    for (let i = 0; i < n; i++) {
-      const w = walls.get(r.wallIds[i]);
-      if (!w) continue;
-      const s = sides.get(w.id) ?? { left: 'none' as RoomSide, right: 'none' as RoomSide };
-      // Room polygons run counter-clockwise (x/y algebra), so the room is on
-      // the left of each edge; the wall's own left is perp(a -> b).
-      if (samePoint(r.center[i], w.a)) s.left = r.side;
-      else s.right = r.side;
-      sides.set(w.id, s);
-    }
-  }
   const segs: RawSeg[] = [];
-  for (const [id, s] of sides) {
-    if (s.left === s.right) {
-      // An interior bearing wall marked for a footing: a line centred under it.
-      const w = walls.get(id)!;
-      if (s.left === 'house' && w.bearingFooting && !opts.exteriorOnly) {
-        const u = wallDir(w);
-        segs.push({ pa: w.a, pb: w.b, u, n: perp(u), o: 0, exterior: false, garage: false });
-      }
-      continue;
-    }
-    const exterior = s.left === 'none' || s.right === 'none';
-    if (opts.exteriorOnly && !exterior) continue;
+  for (const [id, stretches] of wallSides(d, levelId, rooms)) {
     const w = walls.get(id)!;
     const u = wallDir(w);
     const n = perp(u);
-    let o = 0;
-    if (exterior) {
-      const inward = s.left !== 'none' ? 1 : -1;
-      o = inward * (thickness / 2 - w.thickness / 2);
+    for (const s of stretches) {
+      if (s.left === s.right) {
+        // An interior bearing wall marked for a footing: a line centred under it.
+        if (s.left === 'house' && w.bearingFooting && !opts.exteriorOnly) segs.push({ pa: s.a, pb: s.b, u, n, o: 0, exterior: false, garage: false });
+        continue;
+      }
+      const exterior = s.left === 'none' || s.right === 'none';
+      if (opts.exteriorOnly && !exterior) continue;
+      let o = 0;
+      if (exterior) {
+        const inward = s.left !== 'none' ? 1 : -1;
+        o = inward * (thickness / 2 - w.thickness / 2);
+      }
+      segs.push({ pa: s.a, pb: s.b, u, n, o, exterior, garage: s.left === 'garage' || s.right === 'garage' });
     }
-    segs.push({ pa: w.a, pb: w.b, u, n, o, exterior, garage: s.left === 'garage' || s.right === 'garage' });
   }
   if (!segs.length) return [];
 
@@ -376,8 +432,11 @@ export function pierLayout(lines: FoundationSeg[], footprint: Vec2[][], spacing:
 // ---------------------------------------------------------------------------
 // Keeping the plan in step with the foundation settings
 
-/** Walls on `levelId` that together exactly cover segment a-b (collinear, end to end), or null. */
-function coveringWalls(walls: Wall[], a: Vec2, b: Vec2): Wall[] | null {
+/**
+ * Walls on `levelId` that together exactly cover segment a-b (collinear, end
+ * to end), or null; with `joint`, only walls meeting where it allows.
+ */
+function coveringWalls(walls: Wall[], a: Vec2, b: Vec2, joint?: (p: Vec2) => boolean): Wall[] | null {
   const L = dist(a, b);
   if (L < 1e-6) return null;
   const u = scale(sub(b, a), 1 / L);
@@ -396,9 +455,65 @@ function coveringWalls(walls: Wall[], a: Vec2, b: Vec2): Wall[] | null {
   let cur = 0;
   for (const p of parts) {
     if (Math.abs(p.lo - cur) > tol) return null;
+    if (joint && p !== parts[0] && !joint(add(a, scale(u, p.lo)))) return null;
     cur = p.hi;
   }
   return Math.abs(cur - L) <= tol ? parts.map((p) => p.w) : null;
+}
+
+/**
+ * Foundation lines joined through the T's along them, as Chief keeps a wall
+ * whole where another wall's end meets its middle: two collinear lines
+ * meeting end to end where other lines end, all from one side, become one
+ * line (never where lines meet from both sides). Each keeps the direction
+ * of the first line.
+ */
+export function wholeRuns(segs: FoundationSeg[]): FoundationSeg[] {
+  return straightRuns(segs).map((r) => r.line);
+}
+
+/** A straight run of foundation lines (wholeRuns) and the lines of `segs` it joins, in order from its end a. */
+interface StraightRun {
+  line: FoundationSeg;
+  parts: FoundationSeg[];
+}
+
+function straightRuns(segs: FoundationSeg[]): StraightRun[] {
+  const out: StraightRun[] = segs.map((s) => ({ line: { ...s }, parts: [s] }));
+  const ends = (s: FoundationSeg, P: Vec2): boolean => samePoint(s.a, P) || samePoint(s.b, P);
+  let merged = true;
+  while (merged) {
+    merged = false;
+    outer: for (const r of out) {
+      const s = r.line;
+      const u = norm(sub(s.b, s.a));
+      const n = perp(u);
+      for (const P of [s.a, s.b]) {
+        const there = out.filter((o) => o !== r && ends(o.line, P));
+        const run = there.filter((o) => parallel(u, norm(sub(o.line.b, o.line.a))) && Math.abs(dot(sub(o.line.a, s.a), n)) < 0.01 && Math.abs(dot(sub(o.line.b, s.a), n)) < 0.01);
+        if (run.length !== 1 || run.length === there.length) continue;
+        const o = run[0];
+        const oFar = samePoint(o.line.a, P) ? o.line.b : o.line.a;
+        if (dot(sub(oFar, P), sub(P === s.b ? s.a : s.b, P)) >= 0) continue;
+        // The far ends of the stems: all on one side of the line.
+        const sides = there.filter((x) => x !== o).map((x) => Math.sign(dot(sub(samePoint(x.line.a, P) ? x.line.b : x.line.a, P), n)));
+        if (sides.some((k) => k === 0 || k !== sides[0])) continue;
+        const next: FoundationSeg = P === s.b ? { ...s, b: oFar } : { ...s, a: oFar };
+        next.exterior = s.exterior || o.line.exterior;
+        next.garage = s.garage || o.line.garage;
+        out.splice(out.indexOf(o), 1);
+        out.splice(out.indexOf(r), 1, { line: next, parts: [...r.parts, ...o.parts] });
+        merged = true;
+        break outer;
+      }
+    }
+  }
+  for (const { line, parts } of out) {
+    const u = norm(sub(line.b, line.a));
+    const at = (s: FoundationSeg): number => dot(sub(add(s.a, s.b), scale(line.a, 2)), u);
+    parts.sort((p, q) => at(p) - at(q));
+  }
+  return out;
 }
 
 /** A foundation wall's own Foundation panel settings (footing and sill plate). */
@@ -434,21 +549,72 @@ export function carryFoundationSettings(w: Wall, old: Wall[]): void {
   for (const k of WALL_FOUNDATION_KEYS) if (from[k] !== undefined && to[k] === undefined) to[k] = from[k];
 }
 
-/** Make the foundation level's generated walls match `segs`; returns true if walls changed. */
+/** How far walls w and o run along the same line together (0 when they are not on one line). */
+function sharedLength(w: Wall, o: Wall): number {
+  const L = wallLength(w);
+  if (L < 1e-6 || wallLength(o) < 1e-6) return 0;
+  const u = wallDir(w);
+  const n = perp(u);
+  if (!parallel(u, wallDir(o)) || Math.abs(dot(sub(o.a, w.a), n)) > 0.05 || Math.abs(dot(sub(o.b, w.a), n)) > 0.05) return 0;
+  const [t0, t1] = [dot(sub(o.a, w.a), u), dot(sub(o.b, w.a), u)];
+  return Math.max(0, Math.min(L, Math.max(t0, t1)) - Math.max(0, Math.min(t0, t1)));
+}
+
+/**
+ * Make the foundation level's generated walls match `segs`; returns true if
+ * walls changed. A line keeps the walls that cover it (however they are cut
+ * along it). Walls kept whole through the T's of a straight run (wholeRuns)
+ * cover several of its lines, and are kept when they meet only where lines
+ * or other walls end, never at a cut left where a T was. Lines no walls
+ * cover get new walls, one per stretch of a run (whole through its T's),
+ * each taking the id of a replaced wall along it (what features measure
+ * from that wall's end a stays where it was). Doors and windows of
+ * replaced walls move to the new wall at the same spot, or go with the wall.
+ */
 function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: FoundationSettings): boolean {
   const T = f.wallThickness;
   const H = level.height;
   const auto = d.walls.filter((w) => w.levelId === level.id && w.foundationAuto);
   const used = new Set<string>();
-  const missing: FoundationSeg[] = [];
-  for (const s of segs) {
-    const cover = coveringWalls(
+  const cover = (a: Vec2, b: Vec2, joint?: (p: Vec2) => boolean): boolean => {
+    const walls = coveringWalls(
       auto.filter((w) => !used.has(w.id)),
-      s.a,
-      s.b,
+      a,
+      b,
+      joint,
     );
-    if (cover) for (const w of cover) used.add(w.id);
-    else missing.push(s);
+    for (const w of walls ?? []) used.add(w.id);
+    return !!walls;
+  };
+  const covered = new Set(segs.filter((s) => cover(s.a, s.b)));
+  const ends = [...segs, ...d.walls.filter((w) => w.levelId === level.id && !w.foundationAuto)].flatMap((s) => [s.a, s.b]);
+  const live = (p: Vec2): boolean => ends.some((q) => dist(p, q) < 0.05);
+  const missing: FoundationSeg[] = [];
+  for (const { line, parts } of straightRuns(segs)) {
+    const u = norm(sub(line.b, line.a));
+    const first = (s: FoundationSeg): Vec2 => (dot(sub(s.b, s.a), u) > 0 ? s.a : s.b);
+    const last = (s: FoundationSeg): Vec2 => (dot(sub(s.b, s.a), u) > 0 ? s.b : s.a);
+    let gap: FoundationSeg[] = [];
+    const build = (): void => {
+      if (gap.length > 1) missing.push({ ...line, a: first(gap[0]), b: last(gap[gap.length - 1]) });
+      else missing.push(...gap);
+      gap = [];
+    };
+    for (let i = 0; i < parts.length; ) {
+      let j = i;
+      if (!covered.has(parts[i])) {
+        // The most lines from here that walls cover whole.
+        while (j + 1 < parts.length && !covered.has(parts[j + 1])) j++;
+        while (j > i && !cover(first(parts[i]), last(parts[j]), live)) j--;
+        if (j === i) {
+          gap.push(parts[i++]);
+          continue;
+        }
+      }
+      build();
+      i = j + 1;
+    }
+    build();
   }
   for (const w of auto) {
     if (!used.has(w.id)) continue;
@@ -458,7 +624,7 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
   }
   const removed = new Set(auto.filter((w) => !used.has(w.id)).map((w) => w.id));
   if (!removed.size && !missing.length) return false;
-  // Doors and windows in replaced walls move to the new wall at the same spot.
+  // Doors and windows in replaced walls move to the new wall at the same spot (below).
   const orphans: { o: Opening; at: Vec2 }[] = [];
   for (const o of d.openings) {
     const w = removed.has(o.wallId) ? d.walls.find((x) => x.id === o.wallId) : undefined;
@@ -467,9 +633,32 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
   const gone = d.walls.filter((w) => removed.has(w.id));
   d.walls = d.walls.filter((w) => !removed.has(w.id));
   const before = new Set(d.walls.map((w) => w.id));
-  for (const s of missing) addWallPieces(d, level.id, s.a, s.b, T, H, { kind: 'foundation', foundationAuto: true });
+  const taken = new Set<Wall>();
+  for (const s of missing) {
+    for (const w of addWallPieces(d, level.id, s.a, s.b, T, H, { kind: 'foundation', foundationAuto: true }, { merge: false })) {
+      // The replaced wall running along it furthest goes on as the new one (its id, so its paint, and its
+      // direction): a wall whole through the T's of a run is kept when part of the run changes, as its pieces were.
+      let old: Wall | null = null;
+      let most = 1;
+      for (const g of gone) {
+        const t = taken.has(g) ? 0 : sharedLength(g, w);
+        if (t > most) [old, most] = [g, t];
+      }
+      if (!old) continue;
+      taken.add(old);
+      w.id = old.id;
+      if (dot(sub(old.b, old.a), sub(w.b, w.a)) < 0) [w.a, w.b] = [w.b, w.a];
+      // Its end a may be somewhere else: what features measure from it (wall material regions, dimension
+      // points) stays where it was in plan, as for a T stem sliding with its host.
+      const shift = Math.round(dot(sub(old.a, w.a), wallDir(w)) * 1000) / 1000;
+      if (shift) notifyWallEndSlide(d, w.id, shift);
+      carryFoundationSettings(w, [old]);
+    }
+  }
   // A replaced wall's Foundation panel settings carry over to the new walls along it.
   for (const w of d.walls) if (w.levelId === level.id && !before.has(w.id)) carryFoundationSettings(w, gone);
+  // One no new wall runs past is dropped, also when its wall's id goes on (a run that got shorter).
+  const lost = new Set<Opening>();
   for (const { o, at } of orphans) {
     let best: { w: Wall; dd: number } | null = null;
     for (const w of d.walls) {
@@ -483,10 +672,10 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
     if (best) {
       o.wallId = best.w.id;
       o.offset = dot(sub(at, best.w.a), wallDir(best.w));
-    }
+    } else lost.add(o);
   }
   const ids = new Set(d.walls.map((w) => w.id));
-  d.openings = d.openings.filter((o) => ids.has(o.wallId));
+  d.openings = d.openings.filter((o) => ids.has(o.wallId) && !lost.has(o));
   return true;
 }
 

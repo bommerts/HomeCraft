@@ -3,13 +3,17 @@
 // window, a library object, a CAD vertex) and is re-resolved from the model,
 // so dimensions follow walls and objects as they move.
 //
-// Wall runs: walls are split wherever other walls meet them, so "the end of
-// this wall" means walking along straight continuations until the face
-// actually turns (or, for the centerline, until a real joint). That keeps a
-// dimension on the outside of a wall correct when an interior wall is later
-// T'd into it. Pure (no DOM).
+// Wall runs: a wall may be split where other walls meet it (older plans) or
+// stay whole there (Chief keeps a wall whole where another wall's end meets
+// its middle, a T), so "the end of this wall" means walking along straight
+// continuations until the face actually turns (or, for the centerline, until
+// a real joint); a wall the run ends on the middle of, or a T on a wall it
+// walks onto, stops it as walls ending there would. That keeps a dimension
+// on the outside of a wall correct when an interior wall is later T'd into
+// it. The corner a T makes on a whole wall's face is the end of the wall
+// teeing in (teeCorner). Pure (no DOM).
 
-import { add, computeWallOutlines, cross, dist, dot, norm, perp, scale, sub, type Vec2, type WallOutline } from '../../core/geometry';
+import { add, computeWallOutlines, cross, dist, dot, norm, perp, scale, sub, teePoints, type Vec2, type WallOutline } from '../../core/geometry';
 import type { Opening, PlacedObject, PlanData, Wall } from '../../core/model';
 import type { CadShape } from '../cad-tools/types';
 import { arcThrough } from '../cad-tools/geom';
@@ -22,6 +26,10 @@ export interface WallIndex {
   outlines: Map<string, WallOutline>;
   /** Wall ends at plan point p. */
   at(p: Vec2): { wall: Wall; end: 'a' | 'b' }[];
+  /** Per wall id, the T-junctions along it from end a (teePoints: where other walls end on its middle). */
+  tees: Map<string, Vec2[]>;
+  /** Walls that point p lies on the middle of: p is a T-junction on them. */
+  hostsAt(p: Vec2): Wall[];
 }
 
 export function buildWallIndex(walls: Wall[], outlines?: Map<string, WallOutline>): WallIndex {
@@ -38,20 +46,34 @@ export function buildWallIndex(walls: Wall[], outlines?: Map<string, WallOutline
       list.push({ wall: w, end });
     }
   }
+  const tees = teePoints(walls);
+  const hostGrid = new Map<string, { wall: Wall; p: Vec2 }[]>();
+  for (const [id, pts] of tees) {
+    for (const p of pts) {
+      const k = key(Math.round(p.x), Math.round(p.y));
+      let list = hostGrid.get(k);
+      if (!list) hostGrid.set(k, (list = []));
+      list.push({ wall: map.get(id)!, p });
+    }
+  }
+  /** Entries of a grid within JOINT_EPS of p. */
+  const near = <T>(g: Map<string, T[]>, p: Vec2, at: (e: T) => Vec2): T[] => {
+    const out: T[] = [];
+    const cx = Math.round(p.x);
+    const cy = Math.round(p.y);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (const e of g.get(key(cx + dx, cy + dy)) ?? []) if (dist(at(e), p) < JOINT_EPS) out.push(e);
+      }
+    }
+    return out;
+  };
   return {
     walls: map,
     outlines: outs,
-    at(p) {
-      const out: { wall: Wall; end: 'a' | 'b' }[] = [];
-      const cx = Math.round(p.x);
-      const cy = Math.round(p.y);
-      for (let dx = -1; dx <= 1; dx++) {
-        for (let dy = -1; dy <= 1; dy++) {
-          for (const e of grid.get(key(cx + dx, cy + dy)) ?? []) if (dist(e.wall[e.end], p) < JOINT_EPS) out.push(e);
-        }
-      }
-      return out;
-    },
+    at: (p) => near(grid, p, (e) => e.wall[e.end]),
+    tees,
+    hostsAt: (p) => [...new Set(near(hostGrid, p, (e) => e.p).map((e) => e.wall))],
   };
 }
 
@@ -64,7 +86,7 @@ export function outlineCorner(o: WallOutline, end: 'a' | 'b', side: 1 | -1): Vec
 }
 
 export interface RunEnd {
-  /** The last wall of the run and its end reached. */
+  /** The last wall of the run and the end it was walked toward (a T on that wall may stop it short: then `joint` is that T). */
   wall: Wall;
   end: 'a' | 'b';
   /** The face side relative to that last wall's own a->b direction. */
@@ -82,6 +104,11 @@ export interface RunEnd {
  * for the centerline (side 0) only through plain splits (exactly one other
  * wall, collinear); for a face, also past walls meeting on the other side,
  * stopping where a wall meets on this face's side or the thickness changes.
+ * A wall running through the joint (the walked wall tees into its middle)
+ * meets it from both sides, as the two pieces of a wall split there would.
+ * On each wall walked onto, the first T past the joint (any, for the
+ * centerline; a wall teeing into this face, for a face) ends the run, as the
+ * end of the piece split there would.
  */
 export function walkRun(ix: WallIndex, w: Wall, end: 'a' | 'b', side: -1 | 0 | 1): RunEnd {
   let cur = w;
@@ -97,15 +124,15 @@ export function walkRun(ix: WallIndex, w: Wall, end: 'a' | 'b', side: -1 | 0 | 1
     const sT = curSide * (curEnd === 'b' ? 1 : -1);
     const others = ix.at(J).filter((e) => e.wall.id !== cur.id);
     const dirAway = (e: { wall: Wall; end: 'a' | 'b' }): Vec2 => (e.end === 'a' ? wallU(e.wall) : scale(wallU(e.wall), -1));
+    const through = ix.hostsAt(J).flatMap((h) => (h.id === cur.id ? [] : [wallU(h), scale(wallU(h), -1)]));
     const cont = others.find((e) => dot(dirAway(e), t) > 0.9999 && !seen.has(e.wall.id));
     let go = !!cont;
     if (cont) {
-      if (curSide === 0) go = others.length === 1;
+      if (curSide === 0) go = others.length === 1 && !through.length;
       else {
         if (Math.abs(cont.wall.thickness - cur.thickness) > 0.01) go = false;
-        for (const e of others) {
-          if (e === cont) continue;
-          const c = cross(t, dirAway(e));
+        for (const d of [...others.filter((e) => e !== cont).map(dirAway), ...through]) {
+          const c = cross(t, d);
           if (Math.abs(c) < 1e-6) continue;
           if (Math.sign(c) === sT) go = false;
         }
@@ -124,8 +151,75 @@ export function walkRun(ix: WallIndex, w: Wall, end: 'a' | 'b', side: -1 | 0 | 1
     curEnd = nextEnd;
     seen.add(next.id);
     walls.push(next);
+    const tee = teeStop(ix, next, nextEnd, curSide);
+    if (tee) return { wall: next, end: nextEnd, side: curSide, ...tee, walls };
   }
   return { wall: cur, end: curEnd, side: curSide, joint: { ...cur[curEnd] }, point: { ...cur[curEnd] }, walls };
+}
+
+/**
+ * The first T on wall w walking toward its end `end` from the other one:
+ * for the centerline (side 0) any T, located at the T; for a face, the
+ * nearest wall teeing into that face, located at its corner on the face.
+ */
+function teeStop(ix: WallIndex, w: Wall, end: 'a' | 'b', side: -1 | 0 | 1): { joint: Vec2; point: Vec2 } | null {
+  if (side === 0) {
+    const ts = ix.tees.get(w.id) ?? [];
+    const J = end === 'b' ? ts[0] : ts[ts.length - 1];
+    return J ? { joint: { ...J }, point: { ...J } } : null;
+  }
+  const gaps = teeGapList(ix, w, side);
+  if (!gaps.length) return null;
+  const g = end === 'b' ? gaps[0] : gaps.reduce((m, x) => (x.s1 > m.s1 ? x : m));
+  const u = wallU(w);
+  const s = end === 'b' ? g.s0 : g.s1;
+  return { joint: { ...g.J }, point: add(add(w.a, scale(u, s)), scale(perp(u), (side * w.thickness) / 2)) };
+}
+
+/** teeGaps with the T each gap is at. */
+function teeGapList(ix: WallIndex, w: Wall, side: 1 | -1): { s0: number; s1: number; J: Vec2 }[] {
+  const u = wallU(w);
+  const out: { s0: number; s1: number; J: Vec2 }[] = [];
+  for (const J of ix.tees.get(w.id) ?? []) {
+    for (const e of ix.at(J)) {
+      if (e.wall.id === w.id) continue;
+      const c = cross(u, sub(e.wall[e.end === 'a' ? 'b' : 'a'], J));
+      if (Math.abs(c) < 1e-6 || Math.sign(c) !== side) continue;
+      const o = ix.outlines.get(e.wall.id);
+      const ss = (o ? [outlineCorner(o, e.end, 1), outlineCorner(o, e.end, -1)] : [J]).map((p) => dot(sub(p, w.a), u));
+      out.push({ s0: Math.min(...ss), s1: Math.max(...ss), J });
+    }
+  }
+  return out.sort((m, n) => m.s0 - n.s0);
+}
+
+/**
+ * Along wall w from its end a, where the walls teeing into its face on
+ * `side` (+1 left of a->b, -1 right) meet that face: from one corner of the
+ * wall teeing in to the other, sorted. Such a wall interrupts the face as
+ * the pieces of w split at the T would end there.
+ */
+export function teeGaps(ix: WallIndex, w: Wall, side: 1 | -1): [number, number][] {
+  return teeGapList(ix, w, side).map((g) => [g.s0, g.s1]);
+}
+
+/**
+ * The corner at p that a wall teeing into the middle of `host` makes with
+ * its face (Chief keeps the host whole there), as an anchor on the end of
+ * the wall teeing in; null when no T of the host has a corner at p.
+ */
+export function teeCorner(ix: WallIndex, host: Wall, p: Vec2): DimAnchor | null {
+  for (const J of ix.tees.get(host.id) ?? []) {
+    for (const e of ix.at(J)) {
+      const o = ix.outlines.get(e.wall.id);
+      if (!o || e.wall.id === host.id) continue;
+      for (const side of [1, -1] as const) {
+        if (dist(outlineCorner(o, e.end, side), p) >= 0.75) continue;
+        if (walkRun(ix, e.wall, e.end, side).wall.id === e.wall.id) return { k: 'wend', w: e.wall.id, end: e.end, side };
+      }
+    }
+  }
+  return null;
 }
 
 /** Every wall on the same straight line as w, connected end to end (passing through T junctions). */
@@ -306,13 +400,25 @@ export function snapCandidates(world: AnchorWorld): SnapCandidate[] {
   return out;
 }
 
-/** Wall face lines for surface snapping: [start, end] with the wall and side. */
+/** Wall face lines for surface snapping: [start, end] with the wall and side; a wall teeing into a face interrupts it. */
 export function faceLines(world: AnchorWorld): { a: Vec2; b: Vec2; wall: Wall; side: 1 | -1 }[] {
   const out: { a: Vec2; b: Vec2; wall: Wall; side: 1 | -1 }[] = [];
   for (const w of world.ix.walls.values()) {
     const o = world.ix.outlines.get(w.id);
     if (!o) continue;
-    out.push({ a: o.aLeft, b: o.bLeft, wall: w, side: 1 }, { a: o.aRight, b: o.bRight, wall: w, side: -1 });
+    const u = wallU(w);
+    for (const side of [1, -1] as const) {
+      const a = side > 0 ? o.aLeft : o.aRight;
+      const b = side > 0 ? o.bLeft : o.bRight;
+      const sa = dot(sub(a, w.a), u);
+      const at = (s: number): Vec2 => add(a, scale(u, s - sa));
+      let from = a;
+      for (const [s0, s1] of teeGaps(world.ix, w, side)) {
+        out.push({ a: from, b: at(s0), wall: w, side });
+        from = at(s1);
+      }
+      out.push({ a: from, b, wall: w, side });
+    }
   }
   return out;
 }

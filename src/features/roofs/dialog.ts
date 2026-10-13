@@ -123,18 +123,21 @@ function editRoof(app: App, w: Wall, runIds: Set<string>, fn: (x: WallRoofDirect
   });
 }
 
-function interiorRoofPanel(app: App, w: Wall): PropSection {
-  const r = w.roof ?? {};
-  const fields: Field[] = [
+/** The Knee Wall option (Chief: only for an interior wall; here for the stretches of a wall that are not exterior). */
+function kneeFields(app: App, w: Wall, note: string): Field[] {
+  return [
     {
       kind: 'checkbox',
       label: 'Knee Wall',
-      value: !!r.knee,
+      value: !!w.roof?.knee,
       set: (v) => editRoof(app, w, new Set([w.id]), (x) => (x.knee = v || undefined)),
     },
-    { kind: 'info', label: 'Note', value: 'A knee wall rises to the roof above instead of the ceiling.' },
+    { kind: 'info', label: 'Note', value: note },
   ];
-  return { title: 'Roof Options', order: 40, panel: 'Roof', fields };
+}
+
+function interiorRoofPanel(app: App, w: Wall): PropSection {
+  return { title: 'Roof Options', order: 40, panel: 'Roof', fields: kneeFields(app, w, 'A knee wall rises to the roof above instead of the ceiling.') };
 }
 
 registerProps({
@@ -144,11 +147,14 @@ registerProps({
   sections(app, ref): PropSection[] | null {
     const w = app.store.wall(ref.id);
     if (!w) return null;
-    if (!app.store.exteriorWalls(w.levelId).some((x) => x.id === w.id)) return [interiorRoofPanel(app, w)];
+    // By stretch: a wall a wing or a garage tees into is exterior along part of its length only (Chief keeps it whole).
+    const exterior = app.store.exteriorStretches(w.levelId).get(w.id)?.length ?? 0;
+    if (!exterior) return [interiorRoofPanel(app, w)];
+    const interior = (app.store.wallStretches(w.levelId).get(w.id)?.length ?? 0) > exterior;
     const rs = roofSettings(app.store.data.settings);
     const r = w.roof ?? {};
     const kind = kindOfRoof(r);
-    // The whole straight run of exterior wall (pieces split by interior walls) shares the roof settings.
+    // Exterior walls continuing this one in a straight line share the roof settings (older plans split a wall at every T).
     const run = new Set(collinearRun(app.store.exteriorWalls(w.levelId), w).map((x) => x.id));
     const edit = (fn: (x: WallRoofDirectives, wall: Wall) => void): void => editRoof(app, w, run, fn);
     const deg = rs.pitchDegrees;
@@ -186,6 +192,7 @@ registerProps({
       { kind: 'checkbox', label: 'Include Frieze', value: !r.noFrieze, set: (v) => edit((x) => (x.noFrieze = !v || undefined)) },
     );
     if (kind === 'extend') fields.push({ kind: 'info', label: 'Note', value: 'The walls at both sides of the bump-out should be Full Gable Walls.' });
+    if (interior) fields.push(...kneeFields(app, w, 'Where this wall is interior (between rooms), a knee wall rises to the roof above instead of the ceiling.'));
     head('Pitch Options');
     if (kind === 'hip' || kind === 'dutch' || kind === 'extend') {
       fields.push(pitchField('Pitch', pitch, deg, (v) => edit((x) => (x.pitch = v))));

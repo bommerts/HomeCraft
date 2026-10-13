@@ -120,6 +120,23 @@ interface GraphEdge {
   other: string;
   /** This end of the stretch is the wall's own end (not a point where another wall meets its middle). */
   real: boolean;
+  /** Where the stretch starts and ends along the wall, from its end a (s0 < s1). */
+  s0: number;
+  s1: number;
+}
+
+/** A stretch of a wall between its ends and the T-junctions along it (one per `${wallId}#i` stretch id). */
+interface GraphStretch {
+  wall: WallLike;
+  index: number;
+  sid: string;
+  a: Vec2;
+  b: Vec2;
+  s0: number;
+  s1: number;
+  /** Nodes at a and b; the same node when the stretch is too short to join anything (it has no edges). */
+  ka: string;
+  kb: string;
 }
 
 interface Node {
@@ -214,8 +231,9 @@ export function teePoints(walls: WallLike[]): Map<string, Vec2[]> {
   return out;
 }
 
-function buildGraph(walls: WallLike[]): Map<string, Node> {
+function buildGraph(walls: WallLike[]): { nodes: Map<string, Node>; stretches: GraphStretch[] } {
   const nodes = new Map<string, Node>();
+  const stretches: GraphStretch[] = [];
   const index = new PointGrid<Node>();
   const keyFor = (p: Vec2): string => {
     // Snap to an existing node within tolerance so near-coincident ends join.
@@ -230,24 +248,30 @@ function buildGraph(walls: WallLike[]): Map<string, Node> {
   };
   const tees = teePoints(walls);
   for (const w of walls) {
-    if (dist(w.a, w.b) < POINT_EPS) continue;
+    const L = dist(w.a, w.b);
+    if (L < POINT_EPS) continue;
+    const u = scale(sub(w.b, w.a), 1 / L);
     // Stretches between the wall's ends and the T-junctions along it.
     const pts = [w.a, ...(tees.get(w.id) ?? []), w.b];
+    const ss = pts.map((p, i) => (i === 0 ? 0 : i === pts.length - 1 ? L : dot(sub(p, w.a), u)));
     for (let i = 0; i + 1 < pts.length; i++) {
       const pa = pts[i];
       const pb = pts[i + 1];
       const ka = keyFor(pa);
       const kb = keyFor(pb);
+      const sid = `${w.id}#${i}`;
+      const s0 = ss[i];
+      const s1 = ss[i + 1];
+      stretches.push({ wall: w, index: i, sid, a: pa, b: pb, s0, s1, ka, kb });
       if (ka === kb) continue;
       const dA = norm(sub(pb, pa));
       const dB = scale(dA, -1);
-      const sid = `${w.id}#${i}`;
-      nodes.get(ka)!.edges.push({ wall: w, sid, atA: true, dir: dA, angle: Math.atan2(dA.y, dA.x), other: kb, real: i === 0 });
-      nodes.get(kb)!.edges.push({ wall: w, sid, atA: false, dir: dB, angle: Math.atan2(dB.y, dB.x), other: ka, real: i + 2 === pts.length });
+      nodes.get(ka)!.edges.push({ wall: w, sid, atA: true, dir: dA, angle: Math.atan2(dA.y, dA.x), other: kb, real: i === 0, s0, s1 });
+      nodes.get(kb)!.edges.push({ wall: w, sid, atA: false, dir: dB, angle: Math.atan2(dB.y, dB.x), other: ka, real: i + 2 === pts.length, s0, s1 });
     }
   }
   for (const n of nodes.values()) n.edges.sort((e1, e2) => e1.angle - e2.angle);
-  return nodes;
+  return { nodes, stretches };
 }
 
 /**
@@ -262,7 +286,7 @@ export interface WallOutline {
 }
 
 export function computeWallOutlines(walls: WallLike[]): Map<string, WallOutline> {
-  const nodes = buildGraph(walls);
+  const { nodes } = buildGraph(walls);
   const out = new Map<string, WallOutline>();
   for (const w of walls) {
     const d = norm(sub(w.b, w.a));
@@ -279,17 +303,29 @@ export function computeWallOutlines(walls: WallLike[]): Map<string, WallOutline>
   for (const node of nodes.values()) {
     const k = node.edges.length;
     if (k < 2) continue;
+    /**
+     * An edge's line at the node: a wall running through a T on its middle
+     * keeps its own line there, also where the wall teeing in ends a
+     * fraction of an inch off it (the node is that wall's end).
+     */
+    const lineOf = (e: GraphEdge): { p: Vec2; dir: Vec2 } => {
+      if (e.real) return { p: node.p, dir: e.dir };
+      const u = norm(sub(e.wall.b, e.wall.a));
+      return { p: add(e.wall.a, scale(u, dot(sub(node.p, e.wall.a), u))), dir: e.atA ? u : scale(u, -1) };
+    };
     for (let i = 0; i < k; i++) {
       const e1 = node.edges[i];
       const e2 = node.edges[(i + 1) % k];
+      const l1 = lineOf(e1);
+      const l2 = lineOf(e2);
       // Between consecutive walls (by angle), join e1's left side to e2's right side.
-      const n1 = perp(e1.dir);
-      const n2 = perp(e2.dir);
+      const n1 = perp(l1.dir);
+      const n2 = perp(l2.dir);
       const h1 = e1.wall.thickness / 2;
       const h2 = e2.wall.thickness / 2;
-      const p1 = add(node.p, scale(n1, h1));
-      const p2 = sub(node.p, scale(n2, h2));
-      let corner = lineIntersect(p1, e1.dir, p2, e2.dir);
+      const p1 = add(l1.p, scale(n1, h1));
+      const p2 = sub(l2.p, scale(n2, h2));
+      let corner = lineIntersect(p1, l1.dir, p2, l2.dir);
       const limit = Math.max(h1, h2) * 6;
       if (!corner || dist(corner, node.p) > limit) corner = null;
       const c1 = corner ?? p1;
@@ -315,18 +351,73 @@ function setCorner(o: WallOutline, atA: boolean, which: 'leftOfOutward' | 'right
   }
 }
 
+/** The part of a wall that one edge of a room runs along. */
+export interface RoomEdge {
+  wallId: string;
+  /** Where the edge starts and ends along the wall, from its end a (s0 < s1). */
+  s0: number;
+  s1: number;
+  /** The wall's face toward the room: left or right of its a->b direction (left = perp, as in WallOutline). */
+  side: 'left' | 'right';
+}
+
 export interface Room {
   /** Polygon through wall centerlines, counter-clockwise in x/y algebra (positive area). */
   center: Vec2[];
   /** Polygon of the room's inside faces (centerline inset by half wall thickness). */
   inner: Vec2[];
   area: number;
+  /** Wall of each edge center[i] -> center[i + 1]. */
   wallIds: string[];
+  /**
+   * The part of the wall each edge center[i] -> center[i + 1] runs along. A
+   * wall that other walls tee into is in several rooms, each with its own
+   * span of it; a wall split at the T is a span of its own.
+   */
+  edges: RoomEdge[];
+}
+
+/**
+ * A stretch of a wall between its ends and the points where other walls end
+ * on its middle (teePoints), with the room on each side: the room-graph
+ * stretch `${wallId}#${index}` (detectFaces), so it agrees with the rooms.
+ */
+export interface Stretch {
+  wallId: string;
+  index: number;
+  /** Along the wall from its end a (s0 < s1), and the points there. */
+  s0: number;
+  s1: number;
+  a: Vec2;
+  b: Vec2;
+  /** Index of the room on the wall's left (perp of a->b) and right; -1 = no room (outside). */
+  left: number;
+  right: number;
 }
 
 /** Find enclosed rooms as the bounded faces of the planar wall graph. */
 export function detectRooms(walls: WallLike[]): Room[] {
   return detectFaces(walls).rooms;
+}
+
+/** Index of the smallest room whose centerline polygon contains p, or -1 (rooms may lie inside others). */
+export function roomIndexAt(rooms: Pick<Room, 'center' | 'area'>[], p: Vec2): number {
+  let best = -1;
+  for (let i = 0; i < rooms.length; i++) {
+    if (!pointInPolygon(p, rooms[i].center)) continue;
+    if (best < 0 || rooms[i].area < rooms[best].area) best = i;
+  }
+  return best;
+}
+
+/**
+ * The point 3" beyond a wall's face at the middle of a stretch, on its left
+ * (side 1) or right (side -1): where a room on that side is looked for when
+ * the wall graph cannot tell (PlanStore.exteriorWalls probes the same way).
+ */
+export function faceProbe(a: Vec2, b: Vec2, thickness: number, side: 1 | -1): Vec2 {
+  const mid = scale(add(a, b), 0.5);
+  return add(mid, scale(perp(norm(sub(b, a))), side * (thickness / 2 + 3)));
 }
 
 /**
@@ -338,11 +429,18 @@ export function detectOuterBoundaries(walls: WallLike[]): Vec2[][] {
   return detectFaces(walls).outer;
 }
 
-/** Rooms (bounded faces) and outer outlines (see detectOuterBoundaries) in one pass. */
-export function detectFaces(walls: WallLike[]): { rooms: Room[]; outer: Vec2[][] } {
-  const nodes = buildGraph(walls);
+/**
+ * Rooms (bounded faces) and outer outlines (see detectOuterBoundaries) in one
+ * pass, plus every stretch of the walls with the room on each side. A side
+ * the faces leave open (the outside of walls standing inside a room, or a
+ * dangling wall) gets the room around it, found by faceProbe.
+ */
+export function detectFaces(walls: WallLike[]): { rooms: Room[]; outer: Vec2[][]; stretches: Stretch[] } {
+  const { nodes, stretches } = buildGraph(walls);
   const thickness = new Map(walls.map((w) => [w.id, w.thickness]));
   const outer: Vec2[][] = [];
+  /** Half-edge "from|stretch id" -> index of the room it bounds. */
+  const faceOf = new Map<string, number>();
 
   // Prune dangling walls (degree-1 nodes), repeatedly, so spikes don't enter rooms.
   const removed = new Set<string>();
@@ -367,6 +465,8 @@ export function detectFaces(walls: WallLike[]): { rooms: Room[]; outer: Vec2[][]
       if (visited.has(startId)) continue;
       const poly: Vec2[] = [];
       const wallIds: string[] = [];
+      const edges: RoomEdge[] = [];
+      const halves: string[] = [];
       let node = start;
       let edge = startEdge;
       let guard = 0;
@@ -374,8 +474,11 @@ export function detectFaces(walls: WallLike[]): { rooms: Room[]; outer: Vec2[][]
         const id = `${node.key}|${edge.sid}`;
         if (visited.has(id)) break;
         visited.add(id);
+        halves.push(id);
         poly.push(node.p);
         wallIds.push(edge.wall.id);
+        // The face lies left of the way it is traced: the wall's left side when traced from a to b.
+        edges.push({ wallId: edge.wall.id, s0: edge.s0, s1: edge.s1, side: edge.atA ? 'left' : 'right' });
         const next = nodes.get(edge.other)!;
         // Arriving at `next` along edge; take the next edge clockwise from the way back.
         const backIdx = next.edges.findIndex((e) => e.sid === edge.sid && e.other === node.key);
@@ -395,10 +498,28 @@ export function detectFaces(walls: WallLike[]): { rooms: Room[]; outer: Vec2[][]
       }
       if (area <= 1) continue;
       const inner = insetPolygon(poly, insets);
-      rooms.push({ center: poly, inner, area: Math.abs(polygonArea(inner)), wallIds });
+      for (const h of halves) faceOf.set(h, rooms.length);
+      rooms.push({ center: poly, inner, area: Math.abs(polygonArea(inner)), wallIds, edges });
     }
   }
-  return { rooms, outer };
+  const sides: Stretch[] = stretches.map((st) => {
+    // The faces bounded by the stretch traced from a (its left) and from b (its right).
+    const fl = st.ka !== st.kb ? faceOf.get(`${st.ka}|${st.sid}`) : undefined;
+    const fr = st.ka !== st.kb ? faceOf.get(`${st.kb}|${st.sid}`) : undefined;
+    let left = fl ?? -1;
+    let right = fr ?? -1;
+    // An open side takes the room around it, never the room the other side bounds.
+    if (fl === undefined && rooms.length) {
+      const r = roomIndexAt(rooms, faceProbe(st.a, st.b, st.wall.thickness, 1));
+      if (r !== fr) left = r;
+    }
+    if (fr === undefined && rooms.length) {
+      const r = roomIndexAt(rooms, faceProbe(st.a, st.b, st.wall.thickness, -1));
+      if (r !== fl) right = r;
+    }
+    return { wallId: st.wall.id, index: st.index, s0: st.s0, s1: st.s1, a: st.a, b: st.b, left, right };
+  });
+  return { rooms, outer, stretches: sides };
 }
 
 /** Offset each edge i (poly[i] -> poly[i+1]) to its left by insets[i]; positive-area input. */

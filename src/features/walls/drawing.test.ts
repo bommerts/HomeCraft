@@ -631,7 +631,10 @@ describe('continuous drawing (Chief: right-drag, Alt+click, Alt+drag)', () => {
     t.click(P(0, 240));
     t.click(P(0, 0));
     t.click(P(-120, 0));
-    expect(t.walls()).toHaveLength(5);
+    // The wall drawn on from the corner runs on in line with the first one, which becomes part of it (Auto Merge
+    // Collinear Walls turns the new wall around to run the same way).
+    expect(t.walls()).toHaveLength(4);
+    expect(t.walls()).toContain('(-120,0)-(240,0)');
   });
 
   it('ends when the floor changes, so no wall starts from the old floor’s corner', async () => {
@@ -822,7 +825,7 @@ describe('drawing along a wall that is already there', () => {
       t.click(P(240, 240));
       expect(t.walls().sort()).toEqual(['(0,0)-(240,0)', '(240,0)-(240,240)']);
     }
-    // Part of the way along: the next wall tees into the wall there.
+    // Part of the way along: the next wall tees into the wall there, which stays whole.
     const t = await wallEditor();
     (t.app.ui as { toast: unknown }).toast = vi.fn();
     t.drag(P(0, 0), P(240, 0));
@@ -831,7 +834,7 @@ describe('drawing along a wall that is already there', () => {
     t.click(P(0, 0), { alt: true });
     t.click(P(120, 0));
     t.click(P(120, 240));
-    expect(t.walls().sort()).toEqual(['(0,0)-(120,0)', '(120,0)-(120,240)', '(120,0)-(240,0)']);
+    expect(t.walls().sort()).toEqual(['(0,0)-(240,0)', '(120,0)-(120,240)']);
     // A corner on a wall's middle after walls were drawn: another edit meanwhile does not end drawing there.
     t.key('Escape');
     t.setTool('wall');

@@ -3,8 +3,8 @@
 // click and drag one wall at a time, click a wall to select it, right-drag,
 // Alt+drag or Alt+click to draw continuously, type a length and press Enter
 // or press Tab for Enter Coordinates; Shift restricts to 45°/90°, Ctrl frees
-// the angle. Every wall is one undoable step and joins / splits the walls it
-// meets (addWallPieces).
+// the angle. Every wall is one undoable step and joins the walls it meets
+// (addWallPieces: a wall it tees into stays whole, one it crosses is split).
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';

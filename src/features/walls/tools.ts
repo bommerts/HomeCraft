@@ -7,9 +7,10 @@
 // (Pony and Glass walls are wall types: features/wall-types adds those tools.)
 
 import type { App } from '../../core/app';
-import { closestOnSegment, dist, lineIntersect, samePoint, sub, type Vec2 } from '../../core/geometry';
-import { addWallPieces, splitAtPoint, type PlanData, type Wall } from '../../core/model';
+import { closestOnSegment, cross, dist, dot, lineIntersect, norm, samePoint, sub, type Vec2 } from '../../core/geometry';
+import { addWallPieces, requestWallMerge, type PlanData, type Wall } from '../../core/model';
 import { registerCommand, registerTool } from '../../core/registry';
+import { anchorOpenings, restoreOpenings } from './anchors';
 import { chainTool } from './chain';
 import { exteriorSettings, interiorSettings, lengthDimension, PREVIEW, wallHeight, wallThickness, type NewWallSettings } from './common';
 import { curvedTool } from './curved';
@@ -282,14 +283,12 @@ registerCommand({
 
 const r3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000 });
 
-/** Where a loose wall end could connect: a point, how far it is, and what else moves or splits. */
+/** Where a loose wall end could connect: a point, how far it is, and what else moves. */
 interface Candidate {
   at: Vec2;
   d: number;
   /** Another wall's loose end that moves to the same point. */
   corner?: { o: Wall; end: 'a' | 'b' };
-  /** A wall whose side is split at the point (a T). */
-  side?: Wall;
 }
 
 /** Does a wall end at p touch another wall (an end or a point along it)? */
@@ -305,13 +304,29 @@ function linesMeet(w: Wall, o: Wall): Vec2 | null {
   return sin > 0.05 ? p : null;
 }
 
+/** Does another wall carry wall o's line on from its end at p (o is one piece of a wall split where others tee in)? */
+function carriedOn(walls: Wall[], o: Wall, p: Vec2): boolean {
+  const u = norm(sub(p, samePoint(o.a, p) ? o.b : o.a));
+  return walls.some((x) => {
+    if (x.id === o.id) return false;
+    const far = samePoint(x.a, p) ? x.b : samePoint(x.b, p) ? x.a : null;
+    if (!far || dist(far, p) < 1e-6) return false;
+    const v = norm(sub(far, p));
+    return Math.abs(cross(u, v)) < 1e-4 && dot(u, v) > 0;
+  });
+}
+
 /**
  * Join wall ends on a level that stop within `tol` (or the wall's
  * thickness) of another wall [M p.390]. Two loose ends meet where their
  * walls' lines cross (so both keep their angles), or at the other end; an
  * end short of (or past) a wall's side extends along its own wall to that
- * side, which is split there (a T). Call inside a commit. Returns the
- * number of wall ends connected.
+ * side (a T; also to the joint of a wall split at a T on its other side, as
+ * older plans keep it). The wall it meets stays whole (Chief: only Add Break
+ * divides walls), and collinear walls of one specification joined end to end
+ * merge (Auto Merge Collinear Walls). Doors, windows and wall material
+ * regions stay where they are. Call inside a commit. Returns the number of
+ * wall ends connected.
  */
 export function fixWallConnections(d: PlanData, levelId: string, tol = 6): number {
   let fixed = 0;
@@ -336,19 +351,22 @@ export function fixWallConnections(d: PlanData, levelId: string, tol = 6): numbe
           if (x && dist(x, p) <= reach && dist(x, q) <= reach) consider({ at: r3(x), d: dist(p, q), corner: { o, end: oe } });
           else consider({ at: { ...q }, d: dist(p, q) });
         }
-        // The side of another wall: extend (or trim) along this wall to it.
+        // The side of another wall: extend (or trim) along this wall to it, also to the joint of a wall split there.
         const c = closestOnSegment(p, o.a, o.b);
         if (c.d > reach) continue;
+        const along = (q: { t: number; point: Vec2 }): boolean => (q.t > 0 && q.t < 1) || ((q.t <= 0 || q.t >= 1) && carriedOn(walls, o, q.t <= 0 ? o.a : o.b));
         const x = linesMeet(w, o);
         const onSide = x ? closestOnSegment(x, o.a, o.b) : null;
-        if (x && onSide && onSide.d < 0.01 && onSide.t > 0 && onSide.t < 1) consider({ at: r3(x), d: dist(p, x), side: o });
-        else if (c.t > 0 && c.t < 1) consider({ at: r3(c.point), d: c.d, side: o });
+        if (x && onSide && onSide.d < 0.01 && along(onSide)) consider({ at: r3(x), d: dist(p, x) });
+        else if (along(c)) consider({ at: r3(c.point), d: c.d });
       }
       if (!options.length) continue;
       const b = options.reduce((m, c) => (c.d < m.d ? c : m));
+      const anchors = anchorOpenings(d, b.corner ? [w.id, b.corner.o.id] : [w.id]);
       w[end] = b.at;
       if (b.corner) b.corner.o[b.corner.end] = { ...b.at };
-      if (b.side) splitAtPoint(d, b.at, levelId, [w.id]);
+      restoreOpenings(d, anchors);
+      requestWallMerge(d, levelId, b.at, b.corner ? [w.id, b.corner.o.id] : [w.id]);
       fixed += 1;
     }
   }

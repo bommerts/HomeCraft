@@ -5,10 +5,11 @@
 // a room or the selection.
 
 import type { App } from '../../core/app';
-import { add, dist, norm, perp, pointInPolygon, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
-import type { Level, Room, Wall } from '../../core/model';
+import { pointInPolygon, polygonArea, type Vec2 } from '../../core/geometry';
+import type { Level, Opening, Room, Wall } from '../../core/model';
 import { catalog, estimators, floorHoleSources, materialDefs, roomKind, wallKinds, type EntityRef } from '../../core/registry';
 import { formatArea, formatLength, isMetric } from '../../core/units';
+import { faceSpans, paintedFace, stretchAt, wallTopAt, type FaceSpan } from '../rooms/faces';
 import { roomCeilingHeight, roomName } from '../rooms/index';
 import { wallHooks } from '../walls/index';
 import { objectPrice } from './prices';
@@ -181,8 +182,9 @@ export function flooringLines(app: App): TakeoffLine[] {
 // ---------------------------------------------------------------------------
 // Wall paint
 
-function faceMaterial(app: App, w: Wall, side: 'left' | 'right'): string {
-  const painted = app.store.data.materials[`${w.id}:${side}`];
+/** The material of the part of a wall side that looks into a room (null: outside): painted (its section, else the side), else the wall's own. */
+function faceMaterial(app: App, w: Wall, side: 'left' | 'right', roomId: string | null): string {
+  const painted = paintedFace(app.store.data, w.id, side, roomId);
   if (painted) return painted;
   for (const h of wallHooks.faceMaterial) {
     try {
@@ -216,37 +218,63 @@ export interface WallFace {
   /** Square inches. */
   area: number;
   material: string;
+  /** Where the face runs along the wall from its end a (a wall others tee into has a face per room on each side). */
+  s0: number;
+  s1: number;
+  /** The wall's stretches it belongs to, along its centerline from end a. */
+  stretch: { s0: number; s1: number };
 }
 
-/** Every visible face of the standard walls on every level, with the room it faces. */
-export function wallFaces(app: App): WallFace[] {
+/**
+ * Every visible face of the standard walls on every level, with the room it
+ * faces: one per run of a wall side looking into one room (`perStretch`:
+ * one per stretch), so a wall that others tee into gives the same faces kept
+ * whole as split at its T's.
+ */
+export function wallFaces(app: App, opts: { perStretch?: boolean } = {}): WallFace[] {
   const store = app.store;
   const out: WallFace[] = [];
   for (const level of store.data.levels) {
-    const rooms = store.rooms(level.id);
     const outlines = store.outlines(level.id);
     const below = !!store.levelBelow(level.id);
     for (const w of store.wallsOn(level.id)) {
       // Kinds with their own 3D (railings, invisible dividers, foundations...) have no paintable faces.
       if (wallKinds.get(w.kind ?? 'wall')?.build3d) continue;
-      const outline = outlines.get(w.id);
-      if (!outline) continue;
-      const u = norm(sub(w.b, w.a));
-      const n = perp(u);
-      const mid = scale(add(w.a, w.b), 0.5);
+      if (!outlines.get(w.id)) continue;
       const openings = store.data.openings.filter((o) => o.wallId === w.id);
       for (const side of ['left', 'right'] as const) {
-        const sign = side === 'left' ? 1 : -1;
-        const probe = add(mid, scale(n, sign * (w.thickness / 2 + 2)));
-        const room = roomAtPoint(rooms, probe);
-        const kind = room ? roomKind(room) : undefined;
-        if (kind === 'attic') continue;
-        const exterior = !room || kind === 'exterior';
-        const length = side === 'left' ? dist(outline.aLeft, outline.bLeft) : dist(outline.aRight, outline.bRight);
-        const height = exterior ? w.height + (below ? level.floorThickness : 0) : Math.min(w.height, roomCeilingHeight(app, room!));
-        const area = faceArea(length, height, openings);
-        if (area < 1) continue;
-        out.push({ wall: w, side, level, room: exterior ? undefined : room, exterior, area, material: faceMaterial(app, w, side) });
+        const spans = faceSpans(store, w, side);
+        // Each door or window cuts the face of the stretch it is in.
+        const holes = new Map<FaceSpan, Opening[]>();
+        for (const o of openings) {
+          const st = stretchAt(store, w, o.offset);
+          const mine = spans.filter((s) => s.stretch === st);
+          const span = mine.find((s) => o.offset >= s.f0 && o.offset <= s.f1) ?? mine[0];
+          if (span) holes.set(span, [...(holes.get(span) ?? []), o]);
+        }
+        let face: WallFace | null = null;
+        for (const span of spans) {
+          const room = span.room ?? undefined;
+          const kind = room ? roomKind(room) : undefined;
+          if (kind === 'attic') continue;
+          const exterior = !room || kind === 'exterior';
+          // A raked top where the stretch starts (each piece of a raked wall split at its T's has its own height there).
+          const top = wallTopAt(w, span.stretch.s0);
+          const height = exterior ? top + (below ? level.floorThickness : 0) : Math.min(top, roomCeilingHeight(app, room!));
+          const area = faceArea(span.f1 - span.f0, height, holes.get(span) ?? []);
+          const material = faceMaterial(app, w, side, room?.id ?? null);
+          const onRoom = exterior ? undefined : room;
+          // The side runs on past a T on the far side: one face while it looks into the same room.
+          if (!opts.perStretch && face && face.room === onRoom && face.exterior === exterior && face.material === material && Math.abs(face.s1 - span.f0) < 0.01) {
+            face.area += area;
+            face.s1 = span.f1;
+            face.stretch.s1 = span.stretch.s1;
+            continue;
+          }
+          if (face && face.area >= 1) out.push(face);
+          face = { wall: w, side, level, room: onRoom, exterior, area, material, s0: span.f0, s1: span.f1, stretch: { s0: span.stretch.s0, s1: span.stretch.s1 } };
+        }
+        if (face && face.area >= 1) out.push(face);
       }
     }
   }

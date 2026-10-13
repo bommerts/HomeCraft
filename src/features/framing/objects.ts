@@ -13,8 +13,8 @@
 // and converted to the generator's Member boxes on use.
 
 import type { EntityRef } from '../../core/drawing';
-import type { Vec2 } from '../../core/geometry';
-import type { PlanData } from '../../core/model';
+import { dot, norm, sub, type Vec2 } from '../../core/geometry';
+import { registerWallMergeHook, registerWallSplitHook, type PlanData } from '../../core/model';
 import { LUMBER } from './lumber';
 import { UP, type Member, type MemberGroup, type MemberRole, type V3 } from './members';
 
@@ -193,6 +193,31 @@ export function normalizeFramingObjects(d: PlanData): void {
     if (keep.length !== d.framingRetained.length) d.framingRetained = keep;
   }
 }
+
+// Collinear walls merged (Auto Merge Collinear Walls): the dropped wall's stored and retained framing belongs to the
+// merged wall (members are stored in plan coordinates, so nothing moves). retainFraming is part of the walls'
+// specification, so only walls that agree on it merge.
+registerWallMergeHook((d, m) => {
+  const from = `wall:${m.droppedId}`;
+  for (const sm of d.framingMembers ?? []) if (sm.owner === from) sm.owner = `wall:${m.kept.id}`;
+});
+
+// A wall divided (Add Break, Break Wall, a wall drawn across it): each stored member goes with the piece its middle is
+// on, so a retained wall's framing is neither lost nor built twice over a new piece.
+registerWallSplitHook((d, oldId, pieces) => {
+  const owner = `wall:${oldId}`;
+  const members = (d.framingMembers ?? []).filter((sm) => sm.owner === owner);
+  // The first piece keeps the old wall's end a and direction.
+  const w = d.walls.find((x) => x.id === oldId);
+  if (!members.length || !w) return;
+  const u = norm(sub(w.b, w.a));
+  for (const sm of members) {
+    const [a, b] = planEnds(sm);
+    const s = dot(sub({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, w.a), u);
+    const p = pieces.find((x) => s <= x.s1) ?? pieces[pieces.length - 1];
+    sm.owner = `wall:${p.id}`;
+  }
+});
 
 /** Migration: drop malformed framing objects from older or hand-edited files. */
 export function migrateFramingObjects(d: PlanData): void {

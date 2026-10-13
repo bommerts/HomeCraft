@@ -11,11 +11,23 @@ import { profileById, sizedOutline, type MoldingProfile } from './profiles';
 import { roomRuns, runsLength, type MoldingRun } from './runs';
 import { builtinTypeInfo, effectiveMoldings, moldingDefaults, type MoldingItem, type MoldingType, type TypeMoldingInfo } from './settings';
 
-/** Finished ceiling height of a room above its level's floor: the ceilings feature's per-room height if set, else its lowest wall. */
+/**
+ * Finished ceiling height of a room above its level's floor: the ceilings
+ * feature's per-room height if set, else its lowest wall (where it runs
+ * along the room: a raked top slopes from `height` at a to `heightB` at b).
+ */
 export function roomCeiling(store: PlanStore, room: Room): number {
   const c = (room.tag as { ceiling?: { height?: unknown } } | undefined)?.ceiling?.height;
   if (typeof c === 'number' && Number.isFinite(c) && c > 12) return c;
-  const hs = room.wallIds.map((id) => store.wall(id)?.height).filter((h): h is number => typeof h === 'number');
+  const hs: number[] = [];
+  room.wallIds.forEach((id, i) => {
+    const w = store.wall(id);
+    if (!w) return;
+    const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
+    const rise = typeof w.heightB === 'number' && Number.isFinite(w.heightB) && L > 0 ? (w.heightB - w.height) / L : 0;
+    const e = room.edges?.[i];
+    hs.push(Math.min(w.height + rise * (e?.s0 ?? 0), w.height + rise * (e?.s1 ?? L)));
+  });
   return hs.length ? Math.min(...hs) : store.level(room.levelId)?.height ?? 96;
 }
 

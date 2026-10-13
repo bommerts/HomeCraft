@@ -4,7 +4,7 @@
 // concrete / pavers. Polygon decks and Deck / Porch rooms (with their Deck
 // Railing walls) are counted the same way.
 
-import { dist, polygonArea } from '../../core/geometry';
+import { dist, polygonArea, teePoints, type Vec2 } from '../../core/geometry';
 import type { PlanData } from '../../core/model';
 import type { EstimateLine } from '../../core/registry';
 import { materialName } from './materials';
@@ -97,17 +97,28 @@ export function deckEstimate(d: PlanData, platforms: Platform[] = []): EstimateL
       for (const st of steps) add('Foundation', 'Concrete steps', 'concrete-steps', st.risers - 1, 'ea', 95, 'Per tread');
     } else framedLines(add, p.r, p.layout, steps);
   }
-  // Deck Railing walls: railing by length, gates, porch posts and beams.
-  const porchWalls = new Set(platforms.filter((p) => p.kind === 'porch').flatMap((p) => p.room.wallIds));
+  // Deck Railing walls, bay by bay between the railings and walls meeting them
+  // (Chief keeps a railing whole where another meets its middle): railing by
+  // length, gates, porch posts and beams.
+  const porches = platforms.filter((p) => p.kind === 'porch');
+  const tees = new Map<string, Map<string, Vec2[]>>();
   for (const w of d.walls) {
     if (!isDeckRailing(w)) continue;
-    const rr = resolveRail(w, porchWalls.has(w.id));
+    let levelTees = tees.get(w.levelId);
+    if (!levelTees) tees.set(w.levelId, (levelTees = teePoints(d.walls.filter((x) => x.levelId === w.levelId))));
     const L = dist(w.a, w.b);
-    if (rr.edge === 'railing') add('Framing', `Deck railing, ${RAILING_LABEL[rr.style].toLowerCase()}, ${w.height}" high`, `railing-${rr.style}`, lf(L), 'lf', railCost(rr.style));
-    if (rr.edge === 'gate') add('Framing', 'Deck gate with hardware', 'deck-gate', 1, 'ea', 180);
-    if (rr.postToBeam) {
-      add('Framing', 'Porch beam, 3-ply 2x10, wrapped', 'porch-beam', lf(L), 'lf', 14);
-      add('Framing', 'Porch post, 6x6 wrapped', 'porch-post', Math.max(1, Math.ceil(L / rr.postSpacing)), 'ea', 85, 'Approximate: one per bay');
+    const cuts = [0, ...(levelTees.get(w.id) ?? []).map((p) => dist(w.a, p)), L];
+    for (let i = 0; i + 1 < cuts.length; i++) {
+      const [s0, s1] = [cuts[i], cuts[i + 1]];
+      const porch = porches.some((p) => (p.room.edges ? p.room.edges.some((e) => e.wallId === w.id && e.s0 < s1 - 0.01 && e.s1 > s0 + 0.01) : p.room.wallIds.includes(w.id)));
+      const rr = resolveRail(w, porch);
+      const len = s1 - s0;
+      if (rr.edge === 'railing') add('Framing', `Deck railing, ${RAILING_LABEL[rr.style].toLowerCase()}, ${w.height}" high`, `railing-${rr.style}`, lf(len), 'lf', railCost(rr.style));
+      if (rr.edge === 'gate') add('Framing', 'Deck gate with hardware', 'deck-gate', 1, 'ea', 180);
+      if (rr.postToBeam) {
+        add('Framing', 'Porch beam, 3-ply 2x10, wrapped', 'porch-beam', lf(len), 'lf', 14);
+        add('Framing', 'Porch post, 6x6 wrapped', 'porch-post', Math.max(1, Math.ceil(len / rr.postSpacing)), 'ea', 85, 'Approximate: one per bay');
+      }
     }
   }
   return [...lines.values()];

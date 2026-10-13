@@ -10,7 +10,7 @@
 
 import './door-window-library.css';
 import type { App } from '../../core/app';
-import { registerMigration, registerNormalizer } from '../../core/model';
+import { registerMigration, registerNormalizer, registerWallReverseHook } from '../../core/model';
 import {
   registerDrawer,
   registerFeature,
@@ -30,7 +30,7 @@ import { buildOpening3d } from './model3d';
 import { drawOpening2d } from './plan2d';
 import { extraSections, mainSection } from './props';
 import { bayComponents, componentLabel, hasComponents } from './bays';
-import { resolve, sideInfo, specFor, type Resolved } from './resolve';
+import { resolve, sideInfo, sidesTie, specFor, type Resolved } from './resolve';
 import { scheduleLabelSettings, scheduleMarks, SUM_SIMILAR_PREF, type LabelFormat } from './schedules';
 import { STYLE_SPECS, traits, type StyleSpec } from './styles';
 import { sanitizeOpening } from './types';
@@ -40,7 +40,8 @@ import './tools';
 import './panel';
 import './defaults-ui';
 import { installSwingHandle } from './edit';
-import { relayout } from './mulled';
+import { mullComponents, relayout, turnMulled } from './mulled';
+import type { MullComponent } from './types';
 
 export { sizeCode, windowLabel, archCurve, openingOutline } from './shapes';
 export { STYLE_SPECS } from './styles';
@@ -244,6 +245,27 @@ registerNormalizer((d) => {
     sanitizeOpening(o);
     // Mulled units keep the size of their components (Chief: they can't be resized).
     if (o.mulled) relayout(o);
+  }
+});
+registerWallReverseHook(turnMulled);
+// A wall turned around (to merge): a window whose exterior side follows the wall's direction (the rooms either side
+// rank alike: sideInfo) keeps it on the same face, Reverse Interior/Exterior toggled; a door's follows its swing,
+// which core (and turnMulled, for a unit's components) turned with it.
+registerWallReverseHook((d, w) => {
+  const list = d.openings.filter((o) => o.wallId === w.id);
+  if (!list.length) return;
+  const ties = sidesTie(d, w);
+  const keep = (x: Opening | MullComponent, offset: number, door: boolean): void => {
+    if (door || !ties(offset)) return;
+    if (x.reverseSides) delete x.reverseSides;
+    else x.reverseSides = true;
+  };
+  for (const o of list) {
+    keep(o, o.offset, traits.isDoor(specFor(o).family));
+    if (!o.mulled) continue;
+    // The unit's components left to right, as mullComponents lays them out.
+    const comps = [...o.mulled.components].sort((a, b) => a.x - b.x);
+    mullComponents(o).forEach((c, k) => keep(comps[k], c.offset, traits.isDoor(specFor(c).family)));
   }
 });
 

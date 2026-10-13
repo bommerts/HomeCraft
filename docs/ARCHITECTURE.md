@@ -175,7 +175,11 @@ Notes on some of these:
   an entity carried by another (a door in a copied wall) returns null rather
   than being pasted twice. `followers(app, moving)` names unselected entities
   that move/rotate with a selection (rooms use it so a room's name tag
-  follows its walls).
+  follows its walls). `mergedId(app, id)` gives the id of what an entity
+  that is gone became part of when walls merged (Auto Merge Collinear
+  Walls, `PlanStore.wallMergedInto`): a wall's kept wall, a wall's automatic
+  framing member the merged wall's; the editor keeps such a selection, and
+  pasted walls that merged, on that.
 - **Wall kinds** (`registerWallKind`): flags `boundsRooms`, `hostsOpenings`,
   `snapsObjects`, `exterior` (all default true) and `defaults: {thickness,
   height}` for new walls of the kind. Read them with `wallKindOf(wall)`;
@@ -404,16 +408,108 @@ Notes on some of these:
   tag first with `ensureRoomTag()` inside the commit and use the tag id, or
   the override is lost when the walls move. Overrides follow walls when
   they are split (`copyMaterialOverrides`), pasted or copied to a new floor.
-- **Walls (features/walls)**: `addWall` / `addWallPieces` (model.ts) split
-  existing walls where a new wall starts, ends or crosses them, break the
-  new wall where other walls meet it, and never duplicate a stretch that an
-  existing collinear wall covers, except a Room Divider, which gives way to
-  a new wall of another kind drawn along it; exact duplicates are removed by
-  normalization. Core geometry also treats a wall end on another wall's
-  middle as a T-junction node (rooms, joins), and walls T-joined to a moved
-  wall follow it; `mergeCollinearWalls` (Chief's Auto Merge Collinear
-  Walls, with `registerWallMergeHook`) exists but is not run automatically
-  yet (`setAutoMergeCollinearWalls`). `wallHooks.topProfile` (raise or clip a wall's top along a
+  A wall side that looks into several rooms is painted per room with a
+  section key `w12:left@<roomId>` (`@outside` for no room; rooms/faces.ts
+  `roomFaceKey`, `paintedFace`), kept by the room's tag and drawn over the
+  face by the materials feature; the Material Painter's Component, Object
+  and Room modes and a room's Walls material paint only the clicked room's
+  part of such a side, as Chief does.
+- **Walls (features/walls)**: as in Chief, a wall stays whole where another
+  wall's end meets its middle (a T-junction): `addWall` / `addWallPieces`
+  (model.ts) leave a wall whole where a new wall starts or ends on its
+  middle, and the new wall whole where other walls end on its middle, and
+  so do a dragged wall end (`jointDrag`) and Fix Wall Connections; only
+  where a new wall crosses another (an X) are both split. They never
+  duplicate a stretch that an existing collinear wall covers, except a Room
+  Divider, which gives way to a new wall of another kind drawn along it;
+  exact duplicates are removed by normalization; a raked top (`heightB`)
+  slopes on from piece to piece. Older plans keep their walls split at the
+  T's, which every feature handles too. Core geometry treats a wall end on
+  another wall's middle as a T-junction node (rooms, joins), and walls
+  T-joined to a moved wall follow it (also back to where a drag started):
+  their doors and windows stay put, and
+  `registerWallEndSlideHook((d, wallId, shift))` tells features how far
+  a stem's end a slid along its line (wall material regions and `wpt`
+  dimension points add `shift`). Auto Merge Collinear Walls (Chief, General
+  Wall Defaults; `settings.autoMergeCollinearWalls`, on unless false,
+  `autoMergeOn`): collinear walls of identical specifications that an edit
+  joins end to end become one wall. An edit asks for it at the joints it
+  makes, `requestWallMerge(d, levelId, p, walls?)` (per plan object, inside
+  a commit or drag preview; `walls`: those it drew or moved there, one of
+  the pair must be one of them, so a wall drawn to a break leaves it): new
+  walls (`addWallPieces` at the new pieces' ends, never where the new wall
+  crosses another; `{ merge: false }` for imported, generated and pasted
+  walls), the joint a wall end is dragged to (`jointDrag`, also back where
+  it started: Chief removes a break by dragging the end at it away and
+  back), `moveWallEnd`, Fix Wall Connections, the walls feature's moved,
+  turned and pasted walls (at their ends where a collinear wall that stayed
+  ends: walls moved together keep the breaks between them) and a floor
+  derived from the one below (levels). At the end of each normalization
+  pass, after the feature normalizers (they fill specification fields the
+  comparison reads, a new wall's Wall Type), the store merges at the
+  requested joints (`mergeCollinearWalls` with a `joint` filter), runs the
+  normalizers again over the merged walls, and forgets the requests; so a
+  draw that merged is one undo step. Nothing else merges: a break made by
+  Add Break, Break Wall or a crossing, an imported plan and a plan loaded
+  from a file (older plans keep their walls split at T's) stay as they are.
+  `mergeCollinearWalls` keeps the first wall (the one whose end b is the
+  joint) and adds its length to the second's opening offsets, merges raked
+  pieces only where the top slopes on, and never merges where walls meet
+  from both sides or another wall runs through. Walls meeting head to head
+  or tail to tail (drawn toward or away from each other) merge too: the
+  other wall of the pair is compared as it will run and turned around first
+  (`reverseWall`: its ends, tops, layers, painted sides and doors and
+  windows, hinge and swing kept; `registerWallReverseHook((d, w, L))` for
+  what features keep by a wall's direction: wall types' `extSide`, wall
+  material regions, dimension points `wpt`, `wend` and `open`, corner trims,
+  mulled units' components), so nothing moves. `PlanStore.wallMergedInto`
+  names the wall a dropped one became part of in the change just reported
+  (the drawing tools and the selection follow it). "Identical
+  specifications" is every wall field but id, ends and tops, plus its
+  painted faces (`materials`) and layer (`layer`), as
+  `registerWallMergeSpec((w, spec))` leaves it: wall types drop the layer
+  orientation worked out for where a wall is (`extSide`; only a Reverse
+  Layers chosen against it counts, and the merged wall is oriented again)
+  and the type, thickness and how the type was chosen (`typeAuto`), rooms
+  drop the painted sections of one room's part of a side (`left@<room>`),
+  IFC the GlobalId a wall was imported with (`ifcGuid`) and walls its Lock
+  Start / Center / End (`lock`), neither of which specifies the wall,
+  and generated foundation walls never merge (return false: the foundation
+  rebuild, which works per stretch, makes each straight run through a T
+  one wall itself, and a run it rebuilds keeps the id, and so the paint, of
+  the generated wall along it; `notifyWallEndSlide` tells the end slide
+  hooks when its end a moved), and `registerWallMergeCheck((d, kept,
+  other, turned))` keeps apart a pair whose specifications match, for what
+  only the pair can tell (`turned`: the one to be turned around, whose left
+  is then the merged wall's right): wall types want one Wall Type (both typed by position,
+  or the same type and thickness however chosen; the merged wall keeps the
+  more definite choice: by hand, a tool's default, by position), and rooms
+  want each room's part of the merged side to show what it showed on each
+  wall (its section's paint, else the side's; a section of a room only one
+  of them faces is that wall's own). `splitWall` (Add Break, Break Wall, a wall
+  drawn across another) cuts a raked top at the split and tells
+  `registerWallSplitHook` listeners the pieces (`{id, s0, s1}` along the
+  old wall). Features that keep wall ids and distances along walls re-home
+  them in the split, merge and end slide hooks; `registerWallMergeHook((d,
+  {kept, dropped, droppedId, shift}))` runs with the dropped wall gone
+  (`dropped` as it was; its painted faces no hook moved are dropped after
+  the hooks): wall material regions (merge: on the kept wall, `shift`
+  further along; a full region stops where its own wall ended; split, end
+  slide), dimension points and wall labels (annotations/data.ts: a point
+  on the old joint goes on the end of a wall teeing in there; split),
+  stored framing (`wall:<id>` owners; split: by the member's middle),
+  roof planes (`clipWalls`, `returnOf`; an automatic plane the rebuild only
+  renamed keeps its id, roofs/generate.ts, so its paint and retained
+  framing stay), corner trims (moldings/corner-trim.ts: one at the old joint
+  follows the wall teeing in on its side; split: the far end's to the last
+  piece) and painted sections (rooms/index.ts). Openings and painted faces
+  are core's; electrical devices find their wall again by position (their
+  normalizer). Wall material regions (walls/regions.ts) are cut
+  where walls tee in on their side (`faceTees`, `regionQuadsIn`); a full
+  one fills its face from end to end, whatever length the wall takes, or
+  stops at T's (`from`/`to`: the wall end teeing in there, so the stop goes
+  where the T goes; a click fills the surface between the T's on that
+  side), so it never grows over a wall it becomes part of. `wallHooks.topProfile` (raise or clip a wall's top along a
   profile, e.g. gable walls under roof planes) and `wallHooks.faceMaterial`
   (default face materials, e.g. siding outside) extend the default builder;
   `jointDrag(app, from, ownerId?)` (the optional owner is the wall whose end
@@ -436,13 +532,19 @@ Notes on some of these:
   and when a corner cannot slide along a wall within about 15° of in line,
   that wall follows the moved wall instead of stopping the move. A wall
   moved on its own while joined at an angle to walls that stay moves only
-  across itself. The doors and windows of a moved wall move with its line
-  (a wall held at both ends by the walls it meets cannot move along itself,
-  and neither can its openings); those of the walls that stretch stay put.
+  across itself. The selected pieces of a wall split where others tee into
+  it (older plans) move as the one wall Chief keeps (`wallRun`): the walls
+  teeing in where they meet slide along their own lines, as they follow a
+  whole wall. The doors, windows and wall material regions of a moved wall
+  move with its line (a wall held at both ends by the walls it meets cannot
+  move along itself, and neither can its openings); those of the walls that
+  stretch stay put (a full region goes on filling to its wall's ends and T's).
   Turning walls (`rotate`: the group rotate handle, Make
-  Parallel/Perpendicular, Transform) keeps their corners after every turn,
-  so a drag's preview matches its drop (the plan is indexed once per edit,
-  so turning a whole floor stays linear in its walls). Handles: the Move
+  Parallel/Perpendicular, Transform) keeps their corners after every turn
+  (a wall teeing into one turned with it slides along its new line, so a
+  whole floor turns as one), so a drag's preview matches its drop (the
+  plan is indexed once per edit, so turning a whole floor stays linear in
+  its walls). Handles: the Move
   handle (or a drag on the wall) moves a wall across itself in snap-grid
   steps, sticking at its original position within the Snap Distance while
   Object Snaps are on; Ctrl moves it freely, Alt in any direction at
@@ -452,12 +554,21 @@ Notes on some of these:
   Snaps are on (Shift 45°/90°; Ctrl or Angle Snaps off turn it freely). End
   handles turn the wall about its far end at Allowed Angles, snap back to a
   connected corner when dragged less than the wall's thickness, and never
-  collapse a wall; at a T the wall the others meet stays straight (the
-  joint slides along it), and a curved wall has end handles only at its
+  collapse a wall; at a T only the end of the wall teeing in moves: the
+  wall it meets stays straight, whole or split there (the joint slides
+  along it, between the T's next to it; two walls teeing into it from both
+  sides in a straight line hold the joint, as at the four-way joint of
+  those walls split there), and a curved wall has end handles only at its
   two ends.
 - **Openings (features/openings)**: `freeOffset(wall, openings, width,
-  want)` (nearest spot that doesn't overlap other openings; placement,
-  dragging, pasting and resizing all use it), `registerPlacementTool(spec)`
+  want, exceptId?, span?)` (nearest spot that doesn't overlap other
+  openings; placement, dragging, pasting and resizing all use it). A door or
+  window keeps to the stretch of its wall between the T-junctions around it
+  (openings/tees.ts: `wallTees`, `openingSpan`; pass the span to
+  `freeOffset` and to core `clampOpening(w, o, span)`), with the end margins
+  of a piece of a wall split there, so whole and split walls give the same
+  result; a wall ending on an opening pushes it off the T (core normalize).
+  `registerPlacementTool(spec)`
   (a door/window tool: swing toward the clicked side, press-and-drag
   hinge, doorway fill), `placementHooks` (the door-window-library supplies
   the type defaults: `plan`, `openDefaults`, `title`; Door and Window
@@ -484,6 +595,11 @@ Notes on some of these:
   (`ceilingLimit`): edits stop there with a toast, and an older higher
   ceiling is held under it (stepped where the floor above ends). Chief
   raises the room above instead; floors above here don't step up for it.
+  A vaulted or cathedral room raises its walls only along its own span of
+  each (`room.edges`); a new ceiling height moves the room's walls, a wall
+  running past several rooms to the highest ceiling along it. A raked wall
+  is never lowered: its low end comes up until it reaches the ceiling along
+  the room.
   `PlanData.ceilingPlanes` holds Chief's Ceiling Planes. Structure/Columns
   and Structure/Soffits objects with `props.fitCeiling` (Floor to Ceiling /
   Place Under Ceiling) are kept fitted to that ceiling by a structure
@@ -491,7 +607,29 @@ Notes on some of these:
   or elevation by hand turns the fit off.
 - **Plan geometry (`app.store`)**: `rooms(levelId)`, `outlines(levelId)`,
   `footprints(levelId)` (outer outlines of the building's walls, for roofs,
-  foundations, exterior dimensions), `exteriorWalls(levelId)`.
+  foundations, exterior dimensions), `exteriorWalls(levelId)` (walls with
+  an exterior stretch). Chief keeps a wall whole where another wall's end
+  meets its middle (a T), so one wall can face several rooms and be
+  exterior along part of its length only; work per stretch, not per wall
+  midpoint (wall types do: wall-types/logic.ts `wallPosition` with the
+  `levelRooms` stretches; dimensions do: annotations/anchors.ts
+  `WallIndex.hostsAt` and `tees`, `teeGaps`, `teeCorner`, where a T on a
+  whole wall's face ends a run and its corner is the end of the wall
+  teeing in): `wallStretches(levelId)` (per wall id, its stretches between
+  its ends and its T points, `{index, s0, s1, a, b, left, right}` with the
+  Room on each side, null = outside; the same faces as `rooms`),
+  `exteriorStretches(levelId)` (those with the outside on one side, and
+  `outside: 'left' | 'right'`), `teeStems(levelId)` (per host wall id, the
+  walls ending on its middle: `{s, p, side, stemId, stemEnd, half}`), and
+  each room's `edges[i]` (`{wallId, s0, s1, side}`: the part of the wall
+  that edge `center[i] -> center[i + 1]` runs along and the face toward
+  the room). `s` is measured along the wall from its end a; left is the
+  perp of a->b, as in `WallOutline`. All are cached until the next change.
+  features/rooms/faces.ts gives each side's faces per stretch (`faceSpans`:
+  the room it looks into and where its face runs, cut back where a stem's
+  faces meet it, as a host split there ends, slanted stems too) and a
+  raked wall's top along it (`wallTopAt`); estimating, schedules, room
+  areas and the painter read rooms through them.
 - **Materials (core/materials.ts)**: `getMaterial(id)` (cached; unknown ids
   fall back to `default`), `invalidateMaterials()`, `onMaterialsChanged`.
   Starter ids: `default`, `paint-white`, `paint-ceiling`, `trim-white`,
@@ -694,7 +832,23 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
 
 - `npm run typecheck` — TypeScript, strict.
 - `npm test` — Vitest unit tests (`*.test.ts` next to the code). Test pure
-  logic (geometry, generators, writers, parsers) without a DOM.
+  logic (geometry, generators, writers, parsers) without a DOM. Test
+  helpers: `core/ui/chief-test-env.ts` (`loadAllRegistries`),
+  `core/editor-test-env.ts` (`createTestEditor`), and
+  `core/tee-fixtures.ts`: plans split at their T-junctions as older plans
+  have them (`addSplitWall` adds walls the way `addWall` did before walls
+  stayed whole at T's) and the same plans with those walls whole (Chief's
+  form: merged, `wholeForm`, or drawn fresh with today's `addWall`,
+  `drawnForm`; `bothForms(builder, { drawn })`, `fixtureApp`; `bothForms`
+  checks the split form has no T left and the whole form has some, and
+  draws the whole form of `crossEnds`, whose walls end on a whole wall
+  from both sides, a shape only drawing makes); a feature must
+  give the same results for both, compared by geometry (`ptKey`, `segKey`,
+  `polyKey`, `joinSegments`), never by wall id. Asked to merge at every
+  joint (`requestEveryJoint`, in a commit), each split fixture becomes its
+  whole form (`core/tees-registries.test.ts`); with every feature loaded
+  `wholeForm` re-homes wall-keyed data through the features' merge hooks,
+  so the parity tests check those too.
 - `npm run dev` — the browser build at http://localhost:5173 (any port: `npx vite --port 5181`;
   set `VITE_CACHE_DIR` to give parallel dev servers separate dependency caches) with
   `window.__app` (the App) for inspection in dev builds.

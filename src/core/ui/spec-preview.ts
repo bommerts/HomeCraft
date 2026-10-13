@@ -15,7 +15,8 @@ import type { App } from '../app';
 import { BuildContext, disposeTree } from '../build3d';
 import type { EntityRef, Prim } from '../drawing';
 import { primBounds } from '../drawing';
-import type { PlanData } from '../model';
+import type { RoomEdge } from '../geometry';
+import type { PlanData, PlanStore } from '../model';
 import { builders3d, entityTypes, type MeshMeta } from '../registry';
 import { beginFrame, renderPrims, watchPixelRatio } from '../render2d';
 
@@ -293,20 +294,9 @@ export class SpecPreview {
   /** The 3D builders that draw the previewed objects (learned once from the house model). */
   private builderIds: Set<string> | null = null;
 
-  /** Keys ("type:id") of what the preview shows: the objects, and a wall's doors and windows. */
+  /** Keys ("type:id") of what the preview shows (previewKeysOf). */
   private previewKeys(): Set<string> {
-    const keys = new Set(this.refs.map(keyOf));
-    const walls = new Set(this.refs.filter((r) => r.type === 'wall').map((r) => r.id));
-    // A room is shown with the walls around it (and their doors and windows).
-    for (const r of this.refs) {
-      if (r.type !== 'room') continue;
-      for (const id of this.app.store.room(r.id)?.wallIds ?? []) {
-        keys.add(`wall:${id}`);
-        walls.add(id);
-      }
-    }
-    if (walls.size) for (const o of this.app.store.data.openings) if (walls.has(o.wallId)) keys.add(`opening:${o.id}`);
-    return keys;
+    return previewKeysOf(this.app.store, this.refs);
   }
 
   private findMeshes(root: THREE.Object3D, keys: Set<string>): THREE.Mesh[] {
@@ -719,6 +709,28 @@ export function frontView(rotation: number): THREE.Vector3 {
   const front = new THREE.Vector3(-s, 0, c);
   const right = new THREE.Vector3(c, 0, s);
   return front.addScaledVector(right, 0.8).add(new THREE.Vector3(0, 0.55, 0)).normalize();
+}
+
+/**
+ * Keys ("type:id") of what a preview of `refs` shows: the objects, and a
+ * wall's doors and windows. A room is shown with the walls around it and
+ * the doors and windows in the parts of them it runs along (a wall others
+ * tee into stays whole and faces several rooms, as in Chief).
+ */
+export function previewKeysOf(store: PlanStore, refs: EntityRef[]): Set<string> {
+  const keys = new Set(refs.map(keyOf));
+  const walls = new Set(refs.filter((r) => r.type === 'wall').map((r) => r.id));
+  const spans: RoomEdge[] = [];
+  for (const r of refs) {
+    if (r.type !== 'room') continue;
+    const room = store.room(r.id);
+    for (const id of room?.wallIds ?? []) keys.add(`wall:${id}`);
+    spans.push(...(room?.edges ?? []));
+  }
+  for (const o of store.data.openings) {
+    if (walls.has(o.wallId) || spans.some((e) => e.wallId === o.wallId && o.offset >= e.s0 - 0.5 && o.offset <= e.s1 + 0.5)) keys.add(`opening:${o.id}`);
+  }
+  return keys;
 }
 
 /**

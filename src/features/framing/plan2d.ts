@@ -14,8 +14,8 @@
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder, Prim, Stroke, TextPrim } from '../../core/drawing';
-import { add, norm, perp, pointInPolygon, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
-import type { Level } from '../../core/model';
+import { add, cross, dot, lineIntersect, norm, perp, pointInPolygon, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
+import type { Level, TeeStem, Wall } from '../../core/model';
 import type { DrawOptions } from '../../core/registry';
 import { wallPieces } from '../walls/pieces';
 import { autoRef, isAutoMember } from './auto';
@@ -25,6 +25,7 @@ import { framingModel } from './model';
 import { LINE_NAMES, lineRef, linesOf, type FramingLine } from './objects';
 import { framingSettings, platformSettings } from './settings';
 import { floorJoistSize } from './floors';
+import { subtractIntervals } from './poly';
 import { isFramedWall } from './walls';
 
 // A near-grey "paper" so a dark plan background (planInk) turns it dark and the studs still read.
@@ -220,6 +221,40 @@ function swingObstacles(app: App, prims: Prim[], print: boolean): Vec2[][] {
 // ---------------------------------------------------------------------------
 // The framing plan
 
+/**
+ * Spans of a wall's faces (along it from end a) where walls tee into them:
+ * between the points where the stem's faces meet the face, where the
+ * outlines of a wall split at the T end.
+ */
+function teeGaps(w: Wall, stems: TeeStem[], byId: Map<string, Wall>): Record<'left' | 'right', { t0: number; t1: number }[]> {
+  const out: Record<'left' | 'right', { t0: number; t1: number }[]> = { left: [], right: [] };
+  const u = norm(sub(w.b, w.a));
+  for (const t of stems) {
+    const stem = byId.get(t.stemId);
+    if (!stem) continue;
+    const v = norm(sub(stem[t.stemEnd === 'a' ? 'b' : 'a'], t.p));
+    const face = add(w.a, scale(perp(u), ((t.side === 'left' ? 1 : -1) * w.thickness) / 2));
+    const hits: number[] = [];
+    for (const k of [-1, 1]) {
+      const x = lineIntersect(face, u, add(t.p, scale(perp(v), (k * stem.thickness) / 2)), v);
+      if (x) hits.push(dot(sub(x, w.a), u));
+    }
+    if (hits.length === 2) out[t.side].push({ t0: Math.min(...hits), t1: Math.max(...hits) });
+  }
+  return out;
+}
+
+/** The parts of a face edge ab of wall w outside the gaps (spans along w). */
+function openSpans(w: Wall, a: Vec2, b: Vec2, gaps: { t0: number; t1: number }[]): [Vec2, Vec2][] {
+  if (!gaps.length) return [[a, b]];
+  const u = norm(sub(w.b, w.a));
+  const sa = dot(sub(a, w.a), u);
+  const sb = dot(sub(b, w.a), u);
+  const at = (s: number): Vec2 => add(a, scale(sub(b, a), (s - sa) / (sb - sa)));
+  const spans = subtractIntervals([{ t0: Math.min(sa, sb), t1: Math.max(sa, sb), e0: -1, e1: -1 }], gaps);
+  return spans.filter((iv) => iv.t1 - iv.t0 > 0.05).map((iv) => [at(iv.t0), at(iv.t1)]);
+}
+
 /** Emit the framing plan for one level (layers 'framing' and 'framing-labels'). */
 export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts: DrawOptions): void {
   if (opts.ghost) return;
@@ -286,7 +321,12 @@ export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts:
     const outlines = app.store.outlines(level.id);
     const openings = app.store.openingsOn(level.id);
     const walls = app.store.wallsOn(level.id);
-    const joined = (p: Vec2, self: string): boolean => walls.some((o) => o.id !== self && (samePoint(o.a, p) || samePoint(o.b, p)));
+    const tees = app.store.teeStems(level.id);
+    // Wall ends on another wall's middle (a T) are joined to it.
+    const stemEnds = new Set([...tees.values()].flatMap((list) => list.map((t) => `${t.stemId}:${t.stemEnd}`)));
+    const joined = (p: Vec2, self: string, end: 'a' | 'b'): boolean =>
+      stemEnds.has(`${self}:${end}`) || walls.some((o) => o.id !== self && (samePoint(o.a, p) || samePoint(o.b, p)));
+    const byId = new Map(walls.map((w) => [w.id, w]));
     const edgeStroke: Stroke = { color: '#3b3a36', width: 0.75 };
     for (const w of walls) {
       const outline = outlines.get(w.id);
@@ -297,8 +337,10 @@ export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts:
         outline,
         openings.filter((o) => o.wallId === w.id),
       );
-      const endA = joined(w.a, w.id);
-      const endB = joined(w.b, w.id);
+      const endA = joined(w.a, w.id, 'a');
+      const endB = joined(w.b, w.id, 'b');
+      // Where walls tee into a face it stays open, as where the pieces of a wall split there meet them.
+      const gaps = teeGaps(w, tees.get(w.id) ?? [], byId);
       for (const p of pieces) {
         d.polygon(p.poly, { fill: WALL_BG });
         // Outline the faces and the jambs/free ends, but not the seams where walls join.
@@ -309,7 +351,8 @@ export function drawFramingPlan(app: App, d: DrawingBuilder, level: Level, opts:
           if (len < 0.05) continue;
           const along = Math.abs(((b.x - a.x) * u.x + (b.y - a.y) * u.y) / len);
           if (along > 0.999) {
-            d.line(a, b, edgeStroke);
+            const side = cross(u, sub(add(a, b), add(w.a, w.a))) > 0 ? 'left' : 'right';
+            for (const [s, t] of openSpans(w, a, b, gaps[side])) d.line(s, t, edgeStroke);
             continue;
           }
           if (along > 0.02) continue;

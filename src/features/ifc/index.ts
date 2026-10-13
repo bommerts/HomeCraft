@@ -8,6 +8,7 @@
 import './ifc.css';
 import './data';
 import type { App } from '../../core/app';
+import { registerWallMergeHook, registerWallMergeSpec } from '../../core/model';
 import { catalog, materialDefs, registerCommand, registerMaterial, registerMigration, type MaterialDef } from '../../core/registry';
 import { APP_VERSION } from '../../core/product';
 import { exportIfc, type IfcExportCounts } from './export';
@@ -19,6 +20,14 @@ const IFC_FILTERS = [{ name: 'IFC (BIM) model', extensions: ['ifc'] }];
 /** Every plan gets a stable seed for its exported IFC GlobalIds. */
 registerMigration((d) => {
   if (typeof d.ifcProjectId !== 'string' || !d.ifcProjectId) d.ifcProjectId = randomUuid();
+});
+
+// Where a wall came from is not part of its specification: an imported wall merges with a collinear wall of the same
+// specification drawn on from it (Auto Merge Collinear Walls). The merged wall keeps the kept wall's GlobalId, else
+// the dropped wall's, so an imported wall keeps its identity whichever end a wall is drawn on from.
+registerWallMergeSpec((_w, spec) => void delete spec.ifcGuid);
+registerWallMergeHook((_d, m) => {
+  if (!m.kept.ifcGuid && m.dropped.ifcGuid) m.kept.ifcGuid = m.dropped.ifcGuid;
 });
 
 // Simple stand-ins for materials imported wall layers use (the Materials feature supplies textured ones).

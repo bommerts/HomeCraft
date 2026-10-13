@@ -13,6 +13,7 @@ import { entityTypes, registerOverlay, type ToolPointer } from '../../core/regis
 import { SELECT_COLOR } from '../../core/render2d';
 import { parseLength } from '../../core/units';
 import { freeOffset } from '../openings/index';
+import { openingSpan } from '../openings/tees';
 import { outlinePolygon } from '../walls/pieces';
 import { anchorRefersTo } from './anchors';
 import { anchorWorld, dimFormatOf, dimStyleOf, resolvedPoints } from './data';
@@ -131,7 +132,8 @@ export function moveSelectionBy(app: App, ref: EntityRef, delta: Vec2): boolean 
     const w = o && app.store.wall(o.wallId);
     if (!o || !w) return false;
     const want = o.offset + dot(dd, wallDir(w));
-    const at = freeOffset(w, app.store.data.openings, o.width, want, o.id);
+    // It stays between the T's around it (Chief keeps a wall whole at a T), as on the piece of a wall split there.
+    const at = freeOffset(w, app.store.data.openings, o.width, want, o.id, openingSpan(app.store.data.walls, w, o.offset));
     if (at === null || Math.abs(at - want) > 0.01) {
       app.ui.toast("There isn't room there without leaving the wall or overlapping another door or window.", 'error');
       return false;
@@ -140,8 +142,9 @@ export function moveSelectionBy(app: App, ref: EntityRef, delta: Vec2): boolean 
       const x = d.openings.find((q) => q.id === o.id);
       const xw = d.walls.find((q) => q.id === o.wallId);
       if (!x || !xw) return;
+      const span = openingSpan(d.walls, xw, x.offset);
       x.offset = at;
-      clampOpening(xw, x);
+      clampOpening(xw, x, span);
     });
     return true;
   }

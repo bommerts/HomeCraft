@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { dist, type Vec2 } from '../../core/geometry';
-import { addWall, addWallPieces, deleteWall, emptyPlan, newId, PlanStore, type PlanData, type Wall } from '../../core/model';
+import { addWall, addWallPieces, deleteWall, emptyPlan, newId, PlanStore, splitWall, type PlanData, type Wall } from '../../core/model';
 import { DrawingBuilder } from '../../core/drawing';
 import { drawers, entityTypes, tools, wallKinds } from '../../core/registry';
 import './index';
@@ -26,13 +26,13 @@ function openingAt(d: PlanData, id: string): Vec2 {
   return { x: w.a.x + ((w.b.x - w.a.x) / L) * o.offset, y: w.a.y + ((w.b.y - w.a.y) / L) * o.offset };
 }
 
-/** A 44' x 20' box split by an interior wall at x = 408 that tees into the top wall; a window in the top wall's right piece. */
+/** A 44' x 20' box divided by an interior wall at x = 408 teeing into its top and bottom walls (whole there); a window in the top wall right of the T. */
 function teePlan(): { store: PlanStore; tee: Wall; win: string } {
   const d = emptyPlan();
   const pts = [P(0, 0), P(528, 0), P(528, 240), P(0, 240)];
   for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
   addWall(d, 'L1', P(408, 0), P(408, 240), 4.5, 96);
-  const top = d.walls.find((w) => w.a.y === 0 && w.b.y === 0 && Math.min(w.a.x, w.b.x) >= 408)!;
+  const top = d.walls.find((w) => w.a.y === 0 && w.b.y === 0)!;
   const win = newId('o');
   const offset = Math.abs(468 - top.a.x);
   d.openings.push({ id: win, wallId: top.id, kind: 'window', offset, width: 36, height: 48, sill: 36 });
@@ -257,10 +257,10 @@ describe('Fix Wall Connections', () => {
     const left = d.walls.find((w) => w.a.x === 0 && w.b.x === 0)!;
     expect(left.b).toEqual(P(0, 0));
     expect(d.walls.find((w) => w.a.y === 0 && w.b.y === 0 && Math.min(w.a.x, w.b.x) === 0)!.a).toEqual(P(0, 0));
-    // The T: the end extended straight to the top wall, which was split there.
+    // The T: the end extended straight to the top wall, which stays whole (Chief: only Add Break divides walls).
     const tee = d.walls.find((w) => w.a.x === 100 && w.b.x === 100)!;
     expect(tee.a).toEqual(P(100, 0));
-    expect(d.walls.filter((w) => w.a.y === 0 && w.b.y === 0).length).toBe(2);
+    expect(d.walls.filter((w) => w.a.y === 0 && w.b.y === 0).map((w) => [w.a, w.b])).toEqual([[P(0, 0), P(200, 0)]]);
     // The far wall is untouched.
     expect(d.walls.some((w) => w.a.x === 400 && w.a.y === 0 && w.b.y === 100)).toBe(true);
   });
@@ -361,8 +361,9 @@ describe('Wall Material Regions', () => {
 
   it('spreads a rectangle over the collinear walls it crosses', () => {
     const d = boxPlan();
-    // An interior wall tees into the top wall at x = 120, splitting it.
+    // An interior wall tees into the top wall at x = 120, and the top wall is broken there (Add Break; older plans split it so).
     addWallPieces(d, 'L1', P(120, 0), P(120, 240), 4.5, 96, {});
+    splitWall(d, d.walls.find((w) => w.a.y === 0 && w.b.y === 0)!, P(120, 0));
     const store = storeOf(d);
     const top = store.data.walls.filter((w) => w.a.y === 0 && w.b.y === 0);
     expect(top.length).toBe(2);

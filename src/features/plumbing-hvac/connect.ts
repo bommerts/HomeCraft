@@ -16,8 +16,8 @@
 
 import type { App } from '../../core/app';
 import { frame } from '../../core/drawing';
-import { detectRooms, pointInPolygon, type Vec2 } from '../../core/geometry';
-import { newId, type Level, type PlacedObject, type PlanData } from '../../core/model';
+import { detectFaces, pointInPolygon, type Stretch, type Vec2 } from '../../core/geometry';
+import { newId, type Level, type PlacedObject, type PlanData, type Wall } from '../../core/model';
 import { catalog, wallKindOf, type Field } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { MEP_ITEMS } from './catalog';
@@ -92,7 +92,11 @@ export function gasUnitsOn(d: PlanData, levelId: string): GasUnit[] {
     .filter((g): g is GasUnit => !!g);
 }
 
-/** A level's walls as routing lines; exterior walls know which way is outside. */
+/**
+ * A level's walls as routing lines, one per stretch between the walls
+ * teeing into them (Chief keeps a wall whole at a T, so it can be exterior
+ * along part of its length only); exterior lines know which way is outside.
+ */
 export function routeWalls(d: PlanData, levelId: string): RouteWall[] {
   const walls = d.walls.filter((w) => {
     if (w.levelId !== levelId) return false;
@@ -100,18 +104,21 @@ export function routeWalls(d: PlanData, levelId: string): RouteWall[] {
     return k.boundsRooms !== false && k.snapsObjects !== false;
   });
   if (!walls.length) return [];
-  const rooms = detectRooms(walls);
+  const { rooms, stretches } = detectFaces(walls);
   const inside = (p: Vec2): boolean => rooms.some((r) => pointInPolygon(p, r.center));
-  return walls.map((w) => {
-    const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y) || 1;
-    const n = { x: -(w.b.y - w.a.y) / L, y: (w.b.x - w.a.x) / L };
-    const mid = { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 };
+  const line = (w: Wall, a: Vec2, b: Vec2): RouteWall => {
+    const L = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    const n = { x: -(b.y - a.y) / L, y: (b.x - a.x) / L };
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
     const off = w.thickness / 2 + 3;
     const plus = inside({ x: mid.x + n.x * off, y: mid.y + n.y * off });
     const minus = inside({ x: mid.x - n.x * off, y: mid.y - n.y * off });
     const exterior = plus !== minus && wallKindOf(w).exterior !== false;
-    return { a: w.a, b: w.b, half: w.thickness / 2, exterior, outside: exterior ? (plus ? { x: -n.x, y: -n.y } : n) : undefined };
-  });
+    return { a, b, half: w.thickness / 2, exterior, outside: exterior ? (plus ? { x: -n.x, y: -n.y } : n) : undefined };
+  };
+  const byWall = new Map<string, Stretch[]>();
+  for (const st of stretches) byWall.set(st.wallId, [...(byWall.get(st.wallId) ?? []), st]);
+  return walls.flatMap((w) => byWall.get(w.id)?.map((st) => line(w, st.a, st.b)) ?? [line(w, w.a, w.b)]);
 }
 
 /** Where a service comes in: just inside the exterior wall nearest p, or null. */

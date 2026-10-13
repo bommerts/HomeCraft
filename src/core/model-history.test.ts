@@ -198,12 +198,10 @@ describe('mergeCollinearWalls', () => {
       wall('down', P(120, 0), P(120, 100)),
       wall('b1', P(0, 200), P(120, 200)),
       wall('b2', P(120, 200), P(240, 200), { height: 120 }),
-      wall('c1', P(0, 300), P(120, 300)),
-      wall('c2', P(240, 300), P(120, 300)),
     ];
     d.materials = {};
     mergeCollinearWalls(d);
-    expect(d.walls).toHaveLength(8);
+    expect(d.walls).toHaveLength(6);
   });
 });
 

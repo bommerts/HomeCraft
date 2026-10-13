@@ -15,7 +15,8 @@
 import * as THREE from 'three';
 import type { App } from '../app';
 import { primBounds, type EntityRef, type Prim } from '../drawing';
-import { closestOnSegment, scale, sub, type Vec2 } from '../geometry';
+import { scale, sub, type Vec2 } from '../geometry';
+import { breakPoint, wallClicked } from '../edit-tools-builtin';
 import { splitWall, type Wall } from '../model';
 import { commands, defaultsSections, entityTypes, registerCommand, registerTool, type SnapOptions, type SnapResult } from '../registry';
 import { activeViewType } from './chief-toolbars';
@@ -619,8 +620,7 @@ registerTool({
     if (e.button !== 0) return;
     const hit = wallNear(app, e.p);
     if (!hit) return;
-    const s = e.snap({ joints: false, points: false });
-    const at = s.kind === 'wall' && s.wallId === hit.wall.id ? s.point : hit.point;
+    const at = breakPoint(app, e, hit.wall, hit.point);
     let ok = false;
     app.store.commit((d) => {
       const w = d.walls.find((x) => x.id === hit.wall.id);
@@ -631,15 +631,18 @@ registerTool({
 });
 
 /**
- * The wall a click at a plan point picks, as Select Objects picks it (within
- * the Snap Distance, never one on a locked or hidden layer), and the nearest
- * point on it.
+ * The wall a click at a plan point breaks, of those Select Objects could pick
+ * there (within the Snap Distance, never one on a locked or hidden layer):
+ * the one whose body holds the point before a wall merely ending there (see
+ * wallClicked), and the nearest point on it.
  */
 function wallNear(app: App, p: Vec2): { wall: Wall; point: Vec2 } | null {
-  const ref = app.editor.pickAt(p, (r) => r.type === 'wall');
-  const wall = ref ? app.store.wall(ref.id) : undefined;
-  if (!wall || wall.levelId !== app.levelId) return null;
-  return { wall, point: closestOnSegment(p, wall.a, wall.b).point };
+  const walls = app.editor
+    .pickAllAt(p)
+    .filter((r) => r.type === 'wall')
+    .map((r) => app.store.wall(r.id))
+    .filter((w): w is Wall => !!w && w.levelId === app.levelId);
+  return wallClicked(app, p, walls);
 }
 
 let installed = false;

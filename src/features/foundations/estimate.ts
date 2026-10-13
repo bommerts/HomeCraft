@@ -3,9 +3,9 @@
 // barrier, vents, and piers / posts / beams. Pure (works on PlanData).
 
 import { dist, polygonArea, type Vec2 } from '../../core/geometry';
-import { wallLength, type PlanData } from '../../core/model';
+import { wallLength, type PlanData, type Wall } from '../../core/model';
 import type { EstimateLine } from '../../core/registry';
-import { classifyRooms, footprintLoops, foundationSegments, pierLayout } from './generate';
+import { classifyRooms, footprintLoops, foundationSegments, pierLayout, stretchSpans, teeOffsets } from './generate';
 import { BEAM_WIDTH, PIER_EMBED, chamferOf, firstFloor, foundationLevel, foundationOf, hasFooting, wallSill } from './model';
 
 const CU_IN_PER_CY = 46656;
@@ -30,10 +30,20 @@ export function foundationEstimate(d: PlanData): EstimateLine[] {
   let bolts = 0;
   let wallLen = 0;
   let footingLen = 0;
+  // Counted per stretch between the T's along a wall (where other walls end
+  // on its middle), so a wall kept whole there counts as the pieces of a
+  // wall split there do.
+  const tees = new Map<string, Map<string, number[]>>();
+  const spansOf = (w: Wall): [number, number][] => {
+    let t = tees.get(w.levelId);
+    if (!t) tees.set(w.levelId, (t = teeOffsets(d.walls.filter((x) => x.levelId === w.levelId))));
+    return stretchSpans(w, t.get(w.id));
+  };
   for (const w of d.walls) {
     if (w.kind !== 'foundation') continue;
     const level = d.levels.find((l) => l.id === w.levelId);
     const L = wallLength(w);
+    const spans = spansOf(w);
     const fw = w.footingWidth ?? f.footingWidth;
     const fd = w.footingDepth ?? f.footingDepth;
     const carriesFloor = !!level && w.height >= level.height - 0.01 && d.levels.indexOf(level) < d.levels.length - 1;
@@ -48,14 +58,14 @@ export function foundationEstimate(d: PlanData): EstimateLine[] {
       rebar += 2 * L;
     }
     wallConcrete += L * w.thickness * h;
-    // Horizontal bars every 24", verticals every 48".
-    rebar += Math.max(1, Math.ceil(h / 24)) * L + (L / 48 + 1) * h;
+    // Horizontal bars every 24", verticals every 48" (and at each end).
+    rebar += Math.max(1, Math.ceil(h / 24)) * L + (L / 48 + spans.length) * h;
     if (sill) {
       const size = sillSize(s.width);
       sills.set(size, (sills.get(size) ?? 0) + L * s.count);
       sillRun += L;
       // 1/2" anchor bolts at 6' on centre and within 12" of each end.
-      bolts += Math.ceil((L - 24) / 72) + 1;
+      for (const [s0, s1] of spans) bolts += Math.ceil((s1 - s0 - 24) / 72) + 1;
     }
   }
   if (footing) line(`Concrete, wall footings (${f.footingWidth}" x ${f.footingDepth}")`, 'concrete-footing', cy(footing), 'cy', 165, `${lf(footingLen)} lf of footing`);
@@ -99,7 +109,10 @@ export function foundationEstimate(d: PlanData): EstimateLine[] {
     if (barrier) line('Vapor barrier, 6 mil poly', 'vapor-barrier-6mil', sf(barrier * 1.1), 'sf', 0.18, crawlArea ? `${sf(crawlArea)} sf of crawlspace floor` : undefined);
     if (f.type === 'crawlspace' && f.vents && level) {
       let vents = 0;
-      for (const w of d.walls) if (w.levelId === level.id && w.foundationAuto && wallLength(w) >= 60) vents += Math.max(1, Math.floor(wallLength(w) / 120));
+      for (const w of d.walls) {
+        if (w.levelId !== level.id || !w.foundationAuto) continue;
+        for (const [s0, s1] of spansOf(w)) if (s1 - s0 >= 60) vents += Math.max(1, Math.floor((s1 - s0) / 120));
+      }
       // Only the exterior walls get vents; separators between garage and house are few.
       line('Foundation vent, 8" x 16"', 'foundation-vent', vents, 'ea', 18);
     }

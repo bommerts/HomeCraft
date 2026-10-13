@@ -18,6 +18,7 @@ import './hooks';
 import './textures';
 import './tools';
 import type { App } from '../../core/app';
+import { autoMergeField } from '../../core/commands';
 import {
   materialDefs,
   registerBuilder3D,
@@ -144,6 +145,7 @@ registerFeature({
             },
           },
           { kind: 'button', label: 'Edit Wall Types…', run: () => void openWallTypesDialog(a) },
+          autoMergeField(a),
         ];
       },
     });

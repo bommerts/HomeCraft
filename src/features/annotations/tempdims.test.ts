@@ -8,7 +8,7 @@ import { objectTempDims, openingTempDims, tempMove, wallTempDims } from './tempd
 const T = 6;
 const ft = (n: number): number => n * 12;
 
-/** A 20' x 15' room (centerlines) split by an interior wall at x = 12'. */
+/** A 20' x 15' room (centerlines) divided by an interior wall at x = 12' (the top and bottom walls stay whole at its T's). */
 function plan(): PlanData {
   const d = emptyPlan();
   const pts: Vec2[] = [
@@ -68,7 +68,7 @@ describe('temporary dimensions', () => {
 
   it('measures a window to the corners and other openings along its wall', () => {
     const d = plan();
-    // Bottom-left wall piece (0..12' along y = 15'), drawn right-to-left from 12' to 0 after the split.
+    // The bottom wall (y = 15'), drawn right to left from 20' to 0.
     const store0 = load(d);
     const bottom = store0.data.walls.find((w) => w.a.y === ft(15) && w.b.y === ft(15) && Math.max(w.a.x, w.b.x) === ft(20))!;
     const at = (x: number): number => Math.abs(x - bottom.a.x);

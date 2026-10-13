@@ -6,9 +6,10 @@
 
 import * as THREE from 'three';
 import { add, scale, type Vec2 } from '../../core/geometry';
-import type { Opening } from '../../core/model';
+import type { Opening, Wall } from '../../core/model';
 import type { Build3DContext, MeshMeta, OpeningFrame } from '../../core/registry';
 import { wallHooks } from '../walls/index';
+import { levelTees, spanTop, teeSpan, type WallSpan } from '../openings/tees';
 import { leafLayout, type Rect } from './designs';
 import { M, Parts, type SlotInfo, type V3 } from './parts';
 import { storedDefaults } from './defaults';
@@ -55,6 +56,10 @@ let liteOpts: { cols: number; rows: number; muntin: number } = { cols: 0, rows: 
 const swingDeg = (b: B): number => (b.r.showOpen3d ? b.r.openAngle : 0);
 /** Percent open shown in 3D. */
 const openPct3d = (b: B): number => (b.r.showOpen3d ? b.r.openPct : 0);
+/** The stretch of the opening's wall between the T-junctions around it. */
+const spanOf = (b: B): WallSpan => teeSpan(b.f.wall, teesOf(b.ctx, b.f.wall), b.o.offset);
+/** The wall's top over the opening: a raked wall's where the stretch between its T-junctions starts (a piece split there). */
+const topOver = (b: B): number => spanTop(b.f.wall, spanOf(b));
 
 const treatmentMats = new Map<string, THREE.Material>();
 /** A fabric material in a treatment's colour (cached). */
@@ -107,6 +112,8 @@ let pass = 0;
 let passCtx: Build3DContext | null = null;
 /** Material overrides per entity id for the current pass. */
 let passMats = new Map<string, [string, string][]>();
+/** Per level, each wall's T-junctions in the current pass: found for all its walls at once, the first time an opening there needs them. */
+let passTees = new Map<string, Map<string, number[]>>();
 /** Cache statistics (tests, profiling). */
 export const buildCacheStats = { hits: 0, misses: 0 };
 
@@ -115,6 +122,7 @@ function startPass(ctx: Build3DContext): void {
   pass++;
   passCtx = ctx;
   passMats = new Map();
+  passTees = new Map();
   for (const [k, v] of Object.entries(ctx.plan.materials)) {
     const c = k.indexOf(':');
     if (c < 0) continue;
@@ -123,6 +131,13 @@ function startPass(ctx: Build3DContext): void {
     list.push([k, v]);
     passMats.set(id, list);
   }
+}
+
+/** The T-junctions along wall w in the current pass (distances from end a, in order; tees.ts levelTees). */
+function teesOf(ctx: Build3DContext, w: Wall): number[] {
+  let level = passTees.get(w.levelId);
+  if (!level) passTees.set(w.levelId, (level = levelTees(ctx.plan.walls.filter((x) => x.levelId === w.levelId))));
+  return level.get(w.id) ?? [];
 }
 
 function cacheKey(ctx: Build3DContext, o: Opening, f: OpeningFrame, side: SideInfo, r: Resolved): string {
@@ -137,6 +152,8 @@ function cacheKey(ctx: Build3DContext, o: Opening, f: OpeningFrame, side: SideIn
     passMats.get(o.id) ?? null,
     passMats.get(w.id) ?? null,
     neighbours,
+    // Pocket doors stop at the wall's T-junctions.
+    teesOf(ctx, w),
     wallFaceMaterial(w, 'left'),
     wallFaceMaterial(w, 'right'),
     wallFaceMaterial(w, 'end'),
@@ -758,8 +775,9 @@ function buildPocket(b: B): void {
       P.box(x - 0.6, 34, z0 + (s > 0 ? 0 : -0.06), x + 0.6, 38, z0 + (s > 0 ? 0.06 : 0), 'hardware');
     }
   };
-  // A leaf slides no further than the free wall beside the opening.
-  const room = (side: -1 | 1): number => Math.max(0, roomBeside(b.o, b.f.wall, b.ctx.plan.openings, side) - 1);
+  // A leaf slides no further than the free wall beside the opening (to a T-junction at most).
+  const span = spanOf(b);
+  const room = (side: -1 | 1): number => Math.max(0, roomBeside(b.o, b.f.wall, b.ctx.plan.openings, side, span) - 1);
   if (b.r.pair) {
     const lw = clear / 2 + 0.5;
     const want = (openPct3d(b) / 100) * lw;
@@ -828,7 +846,7 @@ function buildBarn(b: B): void {
   const s = b.sw;
   const t = 1.5;
   const dw = W + 4;
-  const wallTop = b.f.wall.height - b.o.sill;
+  const wallTop = topOver(b) - b.o.sill;
   const dh = Math.max(24, Math.min(H + 2, wallTop - 9));
   const dir = b.hingeLeft ? -1 : 1;
   const shift = (openPct3d(b) / 100) * dw * dir;
@@ -900,7 +918,7 @@ function buildGarage(b: B): void {
   P.box(-4, 4, zd1, 4, 5, zd1 + 1.2, 'hardware');
   // Tracks and the opener inside the garage, kept under the ceiling.
   const zi = -h;
-  const ceiling = b.f.wall.height - b.o.sill - 0.5;
+  const ceiling = topOver(b) - b.o.sill - 0.5;
   const ty = Math.min(H + 6.5, ceiling - 1.5);
   for (const x of [-W / 2 - 1.25, W / 2 + 1.25]) {
     P.box(x - 0.75, 0, zi - 3, x + 0.75, ty + 1.5, zi - 1.5, 'hardware');
@@ -990,7 +1008,7 @@ function treatments(b: B, TP: Parts): void {
   const zFace = -h - 1.5;
   const headTop = H + cw;
   const floor = -b.o.sill + 0.75;
-  const ceiling = b.f.wall.height - b.o.sill - 1;
+  const ceiling = topOver(b) - b.o.sill - 1;
   if (kind === 'curtains' || kind === 'curtains-valance') {
     const rodY = Math.min(ceiling - 1, headTop + 4);
     const reach = W / 2 + cw + 8;
@@ -1363,7 +1381,7 @@ function bayRoof(b: B, outer: Vec2[], H: number): void {
   eave[0] = { x: -W / 2 - ov - 1.5, y: h };
   eave[eave.length - 1] = { x: W / 2 + ov + 1.5, y: h };
   const yE = H + 2.5;
-  const room = b.f.wall.height - b.o.sill - yE - 1;
+  const room = topOver(b) - b.o.sill - yE - 1;
   const depth = Math.max(...eave.map((p) => p.y)) - h;
   const rise = Math.max(2, Math.min(depth * 0.5, room));
   const yT = yE + rise;

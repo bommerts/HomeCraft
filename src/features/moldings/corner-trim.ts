@@ -9,8 +9,8 @@
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
-import { add, dist, dot, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, newId, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import { add, cross, dist, dot, norm, perp, pointInPolygon, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
+import { clone, newId, registerWallMergeHook, registerWallReverseHook, registerWallSplitHook, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import {
   registerBuilder3D,
   registerCommand,
@@ -234,13 +234,27 @@ export function resolveCorner(store: PlanStore, t: CornerTrim, corners: LevelCor
   return nearestCorner(corners, t.at, t.wallId && w ? 6 : LOOSE_TOLERANCE);
 }
 
-/** Point a trim at a corner (position, side and the wall it follows). */
+/**
+ * Point a trim at a corner (position, side and the wall it follows: one
+ * with an end there, the stem at a T, since the wall running through has
+ * none).
+ */
 function attach(t: CornerTrim, c: LevelCorner): void {
   t.at = { x: Math.round(c.p.x * 1000) / 1000, y: Math.round(c.p.y * 1000) / 1000 };
   t.exterior = c.exterior;
-  t.wallId = c.wall1.id;
-  t.end = dist(c.wall1.a, c.node) <= dist(c.wall1.b, c.node) ? 'a' : 'b';
-  t.side = c.side1;
+  const endsAt = (w: Wall): boolean => Math.min(dist(w.a, c.node), dist(w.b, c.node)) <= 1;
+  const [w, side] = endsAt(c.wall1) || !endsAt(c.wall2) ? [c.wall1, c.side1] : [c.wall2, c.side2];
+  t.wallId = w.id;
+  t.end = dist(w.a, c.node) <= dist(w.b, c.node) ? 'a' : 'b';
+  t.side = side;
+}
+
+/** The top of a wall at plan point p along it (a raked top slopes from `height` at a to `heightB` at b). */
+function topAt(w: Wall, p: Vec2): number {
+  if (typeof w.heightB !== 'number' || !Number.isFinite(w.heightB)) return w.height;
+  const L2 = (w.b.x - w.a.x) ** 2 + (w.b.y - w.a.y) ** 2;
+  const k = L2 > 0 ? Math.min(1, Math.max(0, dot(sub(p, w.a), sub(w.b, w.a)) / L2)) : 0;
+  return w.height + (w.heightB - w.height) * k;
 }
 
 /** Whether a trim of this kind already sits at a corner. */
@@ -255,7 +269,7 @@ export function trimExtent(store: PlanStore, t: CornerTrim, c: LevelCorner): { y
   const elev = level.elevation;
   const platform = store.levelBelow(level.id) ? elev - level.floorThickness : elev;
   const y0 = Number.isFinite(t.bottom) ? elev + t.bottom! : c.exterior ? platform : elev;
-  const y1 = Number.isFinite(t.top) ? elev + t.top! : elev + Math.min(c.wall1.height, c.wall2.height);
+  const y1 = Number.isFinite(t.top) ? elev + t.top! : elev + Math.min(topAt(c.wall1, c.node), topAt(c.wall2, c.node));
   return y1 - y0 > 0.25 ? { y0, y1 } : null;
 }
 
@@ -297,6 +311,52 @@ registerNormalizer((d) => {
     }
     return false;
   });
+});
+
+// Collinear walls merged (Auto Merge Collinear Walls): a trim at the dropped wall's far end follows the merged wall's
+// end; one at the old joint, now on the merged wall's middle, follows a wall teeing in there on its side (whose
+// corner it is), and with none (a straight face, no corner) it is left to the normalizer, which removes it.
+registerWallMergeHook((d, m) => {
+  const J = m.dropped.a;
+  const u = norm(sub(m.kept.b, m.kept.a));
+  for (const t of d.cornerTrims ?? []) {
+    if (t.wallId !== m.droppedId && t.wallId !== m.kept.id) continue;
+    const atJoint = t.wallId === m.droppedId ? t.end === 'a' : t.end === 'b';
+    if (!atJoint) {
+      t.wallId = m.kept.id;
+      continue;
+    }
+    const side = Math.sign(cross(u, sub(t.at, J)));
+    const stem = d.walls.find((x) => {
+      if (x.levelId !== m.kept.levelId || x.id === m.kept.id) return false;
+      const far = samePoint(x.a, J) ? x.b : samePoint(x.b, J) ? x.a : null;
+      return !!far && Math.sign(cross(u, sub(far, J))) === side;
+    });
+    if (!stem) {
+      t.wallId = m.kept.id;
+      delete t.end;
+      continue;
+    }
+    t.wallId = stem.id;
+    t.end = samePoint(stem.a, J) ? 'a' : 'b';
+    t.side = cross(norm(sub(stem.b, stem.a)), sub(t.at, J)) > 0 ? 'left' : 'right';
+  }
+});
+
+// A wall turned around (Auto Merge Collinear Walls, for walls drawn toward each other): a trim on it stays at its
+// corner, at the same end and face of the wall named the other way.
+registerWallReverseHook((d, w) => {
+  for (const t of d.cornerTrims ?? []) {
+    if (t.wallId !== w.id) continue;
+    if (t.end) t.end = t.end === 'a' ? 'b' : 'a';
+    if (t.side) t.side = t.side === 'left' ? 'right' : 'left';
+  }
+});
+
+// A wall divided (Add Break, Break Wall, a wall drawn across it): a trim at its far end follows the last piece.
+registerWallSplitHook((d, oldId, pieces) => {
+  const last = pieces[pieces.length - 1].id;
+  for (const t of d.cornerTrims ?? []) if (t.wallId === oldId && t.end === 'b') t.wallId = last;
 });
 
 // ---------------------------------------------------------------------------

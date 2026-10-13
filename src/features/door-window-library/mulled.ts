@@ -1,5 +1,6 @@
 // Mulled units, Chief Architect style [M p.609-611]: doors and windows in
-// one wall within 24" of each other are joined by Make Mulled Unit into a
+// one wall within 24" of each other, with no T-junction (another wall ending
+// on it) between them, are joined by Make Mulled Unit into a
 // single unit with shared mullions: one rough opening, one label, one
 // schedule row (a unit holding a door is treated as a door), moved and
 // copied as one. Explode Mulled Unit splits it again. The unit is an opening
@@ -8,8 +9,9 @@
 
 import type { App } from '../../core/app';
 import { registerEditTool } from '../../core/edit-tools';
-import { clampOpening, newId, pointOnWall, type Opening, type PlanData } from '../../core/model';
+import { clampOpening, newId, pointOnWall, type Opening, type PlanData, type Wall } from '../../core/model';
 import type { EntityRef, OpeningFrame } from '../../core/registry';
+import { openingSpan, wallTees } from '../openings/tees';
 import type { MullComponent } from './types';
 
 /** Mullion width between the components of a unit. */
@@ -60,6 +62,36 @@ export function relayout(o: Opening): void {
   o.kind = comps.some((c) => c.kind === 'door') ? 'door' : 'window';
 }
 
+/**
+ * The units on a wall turned around (registerWallReverseHook; core turned
+ * the units themselves): each component keeps its place, so they are laid
+ * out from the unit's other edge, in the other order (their painted parts go
+ * with them), hinged and swinging as before.
+ */
+export function turnMulled(d: PlanData, w: Wall): void {
+  for (const o of d.openings) {
+    const comps = o.wallId === w.id ? o.mulled?.components : undefined;
+    if (!comps?.length) continue;
+    for (const c of comps) {
+      c.x = o.width - c.x - c.width;
+      if (c.hingeAtB) delete c.hingeAtB;
+      else c.hingeAtB = true;
+      if (c.swingRight) delete c.swingRight;
+      else c.swingRight = true;
+    }
+    // Painted parts are keyed by a component's place from the unit's left: the k-th of n is now the (n-1-k)-th.
+    const moved: [string, string][] = [];
+    for (const [key, m] of Object.entries(d.materials)) {
+      if (!isComponentKey(o.id, key)) continue;
+      const rest = key.slice(o.id.length + 2);
+      const i = rest.indexOf(':');
+      moved.push([`${o.id}:c${comps.length - 1 - Number(rest.slice(0, i))}${rest.slice(i)}`, m]);
+      delete d.materials[key];
+    }
+    for (const [key, m] of moved) d.materials[key] = m;
+  }
+}
+
 const COPY_SKIP = new Set(['id', 'wallId', 'offset', 'mulled', 'mullL', 'mullR']);
 
 /** A material key of one of a unit's components ("<unit>:c<k>:<slot>"). */
@@ -67,8 +99,12 @@ function isComponentKey(unitId: string, key: string): boolean {
   return key.startsWith(`${unitId}:c`) && /^c\d+:/.test(key.slice(unitId.length + 1));
 }
 
-/** Openings that can be mulled together: two or more in one wall, side by side within 24", none already a unit. */
-export function canMull(list: Opening[]): boolean {
+/**
+ * Openings that can be mulled together: two or more in one wall, side by side
+ * within 24", none already a unit; with the plan's `walls`, also no T-junction
+ * between them (as no joint between the pieces of a wall split there).
+ */
+export function canMull(list: Opening[], walls?: readonly Wall[]): boolean {
   if (list.length < 2) return false;
   if (list.some((o) => o.mulled || o.kind === 'opening' || o.wallId !== list[0].wallId)) return false;
   const s = [...list].sort((a, b) => a.offset - b.offset);
@@ -76,13 +112,15 @@ export function canMull(list: Opening[]): boolean {
     const gap = s[i].offset - s[i].width / 2 - (s[i - 1].offset + s[i - 1].width / 2);
     if (gap > MULL_REACH + 1e-6) return false;
   }
+  const w = walls?.find((x) => x.id === list[0].wallId);
+  if (w && wallTees(walls!, w).some((t) => t > s[0].offset && t < s[s.length - 1].offset)) return false;
   return true;
 }
 
 /** Make Mulled Unit (inside a commit). Returns the unit's id. */
 export function makeMulled(d: PlanData, ids: string[]): string | null {
   const list = ids.map((id) => d.openings.find((o) => o.id === id)).filter((o): o is Opening => !!o);
-  if (!canMull(list)) return null;
+  if (!canMull(list, d.walls)) return null;
   const s = [...list].sort((a, b) => a.offset - b.offset);
   const center = (s[0].offset - s[0].width / 2 + s[s.length - 1].offset + s[s.length - 1].width / 2) / 2;
   const unit: Opening = { id: s[0].id, wallId: s[0].wallId, kind: 'window', style: s[0].style, offset: center, width: 0, height: 0, sill: 0, mulled: { components: [] } };
@@ -102,7 +140,7 @@ export function makeMulled(d: PlanData, ids: string[]): string | null {
   relayout(unit);
   d.openings = d.openings.filter((o) => !ids.includes(o.id));
   const w = d.walls.find((x) => x.id === unit.wallId);
-  if (w) clampOpening(w, unit);
+  if (w) clampOpening(w, unit, openingSpan(d.walls, w, unit.offset));
   d.openings.push(unit);
   return unit.id;
 }
@@ -147,7 +185,7 @@ registerEditTool({
   types: ['opening'],
   description: 'Make Mulled Unit: join the selected doors and windows (in one wall, within 24" of each other) into one unit with shared mullions.',
   appliesTo: (app, refs) => refs.length >= 2 && openingsOf(app, refs).length === refs.length,
-  enabled: (app, refs) => canMull(openingsOf(app, refs)),
+  enabled: (app, refs) => canMull(openingsOf(app, refs), app.store.data.walls),
   run: (app, refs) => {
     let id: string | null = null;
     app.store.commit((d) => (id = makeMulled(d, refs.map((r) => r.id))));

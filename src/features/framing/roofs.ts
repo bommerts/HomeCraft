@@ -14,6 +14,7 @@ import { at3, cross3, dir3, norm3, sub3, UP, dot3, scale3, type DirectionNote, t
 import { referenceMarker } from './floors';
 import { clipLine, layoutPositions, subtractIntervals } from './poly';
 import type { FramingSettings } from './settings';
+import { exteriorWallTop } from './walls';
 
 export type EdgeClass = 'eave' | 'ridge' | 'rake' | 'hip' | 'valley';
 
@@ -277,8 +278,7 @@ function frameRoofPlane(
 
   // Truss bearing: the plate height of the level's exterior walls.
   const level = store.level(levelId)!;
-  const ext = store.exteriorWalls(levelId);
-  const plate = level.elevation + (ext.length ? Math.max(...ext.map((w) => w.height)) : level.height);
+  const plate = level.elevation + (exteriorWallTop(store, levelId) ?? level.height);
 
   const holes = p.holes ?? [];
   // Lay out over the building (the baseline spans the supporting wall) from its ends; rake

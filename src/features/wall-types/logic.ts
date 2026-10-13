@@ -2,8 +2,8 @@
 // which side of a wall faces outside, and the plan normalization that keeps
 // every wall's type, thickness and layer orientation consistent.
 
-import { add, detectFaces, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, definesRooms, migrationSourceVersion, newId, type PlanData, type Wall } from '../../core/model';
+import { add, detectFaces, norm, perp, pointInPolygon, scale, sub, type Stretch, type Vec2 } from '../../core/geometry';
+import { clone, definesRooms, migrationSourceVersion, newId, type PlanData, type Wall, type WallMerge } from '../../core/model';
 import { roomTypes, wallKindOf } from '../../core/registry';
 import type { WallLayer, WallType } from '../../core/shared';
 import { formatLength } from '../../core/units';
@@ -209,26 +209,71 @@ export interface RoomRegion {
   outdoor: boolean;
 }
 
-/** Rooms on a level as plain polygons (centerline outlines), from the walls alone. */
-export function levelRegions(d: PlanData, levelId: string): RoomRegion[] {
+/** The rooms of a level, and the stretches of its room-bounding walls (between T points) with the rooms beside them. */
+export interface LevelRooms {
+  regions: RoomRegion[];
+  /** By wall id; `left` and `right` index `regions` (-1: outside). */
+  stretches: Map<string, Stretch[]>;
+}
+
+/** Rooms on a level as plain polygons (centerline outlines), from the walls alone, with the walls' stretches. */
+export function levelRooms(d: PlanData, levelId: string): LevelRooms {
+  const stretches = new Map<string, Stretch[]>();
   const walls = d.walls.filter((w) => w.levelId === levelId && definesRooms(w));
-  if (walls.length < 3) return [];
+  if (walls.length < 3) return { regions: [], stretches };
   const tags = d.roomTags.filter((t) => t.levelId === levelId);
-  return detectFaces(walls).rooms.map((r) => {
+  const faces = detectFaces(walls);
+  const regions = faces.rooms.map((r) => {
     const tag = tags.find((t) => pointInPolygon(t.at, r.center));
     const kind = roomTypes.get(tag?.type ?? '')?.kind ?? 'interior';
     return { poly: r.center, outdoor: kind === 'exterior' || kind === 'porch' };
   });
+  for (const st of faces.stretches) {
+    let list = stretches.get(st.wallId);
+    if (!list) stretches.set(st.wallId, (list = []));
+    list.push(st);
+  }
+  return { regions, stretches };
+}
+
+/** Rooms on a level as plain polygons (centerline outlines), from the walls alone. */
+export function levelRegions(d: PlanData, levelId: string): RoomRegion[] {
+  return levelRooms(d, levelId).regions;
 }
 
 export interface WallPosition {
-  /** 'exterior' when at least one side faces no (indoor) room. */
+  /** 'exterior' when at least one side (of some stretch) faces no indoor room. */
   position: 'exterior' | 'interior';
   /** The side facing outside when exactly one side does. */
   outside: 'left' | 'right' | null;
 }
 
-export function wallPosition(w: Wall, regions: RoomRegion[]): WallPosition {
+/**
+ * Which side of wall `w` faces outside. Given the wall's stretches between T
+ * points (levelRooms), the wall is exterior when any stretch is (a house
+ * wall a garage tees into is exterior on either side of the garage), and its
+ * outside is that of its longest stretch with an indoor room on one side
+ * only. Otherwise (a wall that bounds no rooms) the points 3" off its faces
+ * at its midpoint decide.
+ */
+export function wallPosition(w: Wall, regions: RoomRegion[], stretches?: Stretch[]): WallPosition {
+  if (stretches?.length) {
+    const indoor = (i: number): boolean => i >= 0 && !!regions[i] && !regions[i].outdoor;
+    let exterior = false;
+    let outside: 'left' | 'right' | null = null;
+    let longest = 0;
+    for (const st of stretches) {
+      const left = indoor(st.left);
+      const right = indoor(st.right);
+      if (left && right) continue;
+      exterior = true;
+      if (left !== right && st.s1 - st.s0 > longest + 1e-9) {
+        longest = st.s1 - st.s0;
+        outside = left ? 'right' : 'left';
+      }
+    }
+    return exterior ? { position: 'exterior', outside } : { position: 'interior', outside: null };
+  }
   const u = norm(sub(w.b, w.a));
   const n = perp(u);
   const mid = scale(add(w.a, w.b), 0.5);
@@ -341,10 +386,10 @@ export function migrateWallTypes(d: PlanData): void {
 export function normalizeWallTypes(d: PlanData): void {
   ensureLibrary(d);
   const s = d.settings;
-  const regions = new Map<string, RoomRegion[]>();
-  const regionsOf = (levelId: string): RoomRegion[] => {
-    let r = regions.get(levelId);
-    if (!r) regions.set(levelId, (r = levelRegions(d, levelId)));
+  const rooms = new Map<string, LevelRooms>();
+  const roomsOf = (levelId: string): LevelRooms => {
+    let r = rooms.get(levelId);
+    if (!r) rooms.set(levelId, (r = levelRooms(d, levelId)));
     return r;
   };
   const extDefault = defaultType(d, 'exterior')!;
@@ -371,7 +416,11 @@ export function normalizeWallTypes(d: PlanData): void {
       }
     }
     let pos: WallPosition | null = null;
-    const position = (): WallPosition => (pos ??= wallPosition(w, regionsOf(w.levelId)));
+    const position = (): WallPosition => {
+      if (pos) return pos;
+      const r = roomsOf(w.levelId);
+      return (pos = wallPosition(w, r.regions, r.stretches.get(w.id)));
+    };
     const autoType = (mode: TypeAuto): WallType =>
       mode === 'exterior' ? extDefault : mode === 'interior' ? intDefault : position().position === 'interior' ? intDefault : extDefault;
     let fresh = false;
@@ -434,6 +483,59 @@ export function normalizeWallTypes(d: PlanData): void {
     }
   }
   syncDefaultThickness(d);
+}
+
+/**
+ * What counts when collinear walls merge (registerWallMergeSpec): not the
+ * layer orientation worked out for where a wall is (an exterior wall turns
+ * its exterior layer outside, and a wall drawn on beyond a room has no
+ * outside yet), only a Reverse Layers the user chose against it; the merged
+ * wall is oriented again from its whole length. A wall with no side
+ * outside has nothing to keep it oriented to: the merged wall takes the
+ * kept wall's layers. The Wall Type is compared per pair (wallTypeMergeCheck),
+ * however it was chosen.
+ */
+export function wallTypeMergeSpec(w: Wall, spec: Record<string, unknown>): void {
+  delete spec.extSide;
+  if (w.extSide && !!w.reverseLayers !== (w.extSide === 'right')) spec.reverseLayers = true;
+  else delete spec.reverseLayers;
+  if (!isLayeredWall(w)) return;
+  delete spec.typeId;
+  delete spec.thickness;
+  delete spec.typeAuto;
+}
+
+/**
+ * Do two collinear walls have one Wall Type (registerWallMergeCheck; Chief:
+ * "the same Wall Type and identical specifications")? Walls whose type
+ * follows their position do, whatever type each has where it is now (a
+ * house wall is exterior beside the outside and interior beside a garage
+ * teeing into it; the merged wall gets one from its whole length). Any other
+ * pair needs the same type and thickness, whether chosen by hand, by the
+ * tool that drew it or by position.
+ */
+export function wallTypeMergeCheck(_d: PlanData, kept: Wall, other: Wall): boolean {
+  if (!isLayeredWall(kept)) return true;
+  if (kept.typeAuto === 'position' && other.typeAuto === 'position') return true;
+  return kept.typeId === other.typeId && near(kept.thickness, other.thickness);
+}
+
+/**
+ * Walls merged (registerWallMergeHook): the merged wall keeps the more
+ * definite of the two ways its type was chosen: by hand, else a tool's
+ * default, else by position (so a type the user picked does not start
+ * following where the wall is).
+ */
+export function wallTypeMerged(_d: PlanData, m: WallMerge): void {
+  const rank = (w: Wall): number => (!w.typeAuto ? 2 : w.typeAuto === 'position' ? 0 : 1);
+  if (!isLayeredWall(m.kept) || rank(m.dropped) <= rank(m.kept)) return;
+  if (m.dropped.typeAuto) m.kept.typeAuto = m.dropped.typeAuto;
+  else delete m.kept.typeAuto;
+}
+
+/** A wall turned around (registerWallReverseHook; core turned its layers): the side that faced outside is named the other way. */
+export function wallTypeReversed(_d: PlanData, w: Wall): void {
+  if (w.extSide) w.extSide = w.extSide === 'left' ? 'right' : 'left';
 }
 
 /** Set every wall of a type to its current total thickness (after the type was edited). */

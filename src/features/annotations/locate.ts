@@ -18,10 +18,21 @@ export interface Located {
   center?: boolean;
 }
 
+/** A stretch of an exterior wall (along it from end a) and its outside side (+1 = left of a->b, -1 = right). */
+export interface ExteriorSide {
+  s0: number;
+  s1: number;
+  side: 1 | -1;
+}
+
 export interface LocateInput {
   world: AnchorWorld;
-  /** Exterior walls and their outside side (+1 = left of a->b, -1 = right). */
-  exterior: Map<string, 1 | -1>;
+  /**
+   * Exterior walls: the stretches of each that are exterior and their
+   * outside side (a wall others tee into can be exterior along part of its
+   * length only).
+   */
+  exterior: Map<string, ExteriorSide[]>;
 }
 
 /** Walls within this angle of perpendicular to the dimension line are located (Chief: parallel objects only). */
@@ -35,11 +46,11 @@ function primaryInterior(nf: Vec2): boolean {
   return nf.x < -0.5 || (Math.abs(nf.x) <= 0.5 && nf.y > 0);
 }
 
-/** Wall faces and centers allowed by the settings. */
-function wallMarks(w: Wall, exterior: Map<string, 1 | -1>, o: LocateSettings): (-1 | 0 | 1)[] {
+/** Wall faces and centers allowed by the settings, where the wall is `s` along from its end a. */
+function wallMarks(w: Wall, s: number, exterior: Map<string, ExteriorSide[]>, o: LocateSettings): (-1 | 0 | 1)[] {
   if (o.walls === 'none') return [];
   const out: (-1 | 0 | 1)[] = [];
-  const outside = exterior.get(w.id);
+  const outside = exterior.get(w.id)?.find((x) => s >= x.s0 - 0.01 && s <= x.s1 + 0.01)?.side;
   const u = wallU(w);
   for (const side of [1, -1] as const) {
     if (outside) {
@@ -75,29 +86,32 @@ export function locateAlong(input: LocateInput, S: Vec2, E: Vec2, o: LocateSetti
     const c = dot(wu, u);
     const ol = world.ix.outlines.get(w.id);
     if (Math.abs(c) < PERP_TOL) {
-      const ta = across(w.a);
-      const tb = across(w.b);
-      if (gapTo(Math.min(ta, tb), Math.max(ta, tb)) > reach) continue;
       const len = dist(w.a, w.b);
       const dn = dot(wu, n);
-      for (const side of wallMarks(w, input.exterior, o)) {
-        const off = scale(perp(wu), (side * w.thickness) / 2);
-        const base = add(w.a, off);
-        // The point of the face nearest the dimension line.
+      // Each stretch between the wall's ends and its T's on its own (exterior or not), as the pieces of a wall split at its T's.
+      const cuts = [0, ...(world.ix.tees.get(w.id) ?? []).map((p) => dot(sub(p, w.a), wu)), len];
+      for (let k = 0; k + 1 < cuts.length; k++) {
+        const [s0, s1] = [cuts[k], cuts[k + 1]];
+        const ta = across(k === 0 ? w.a : add(w.a, scale(wu, s0)));
+        const tb = across(k + 2 === cuts.length ? w.b : add(w.a, scale(wu, s1)));
+        if (gapTo(Math.min(ta, tb), Math.max(ta, tb)) > reach) continue;
+        // The point of a face (or the centerline, from base) nearest the dimension line, along the wall.
         const target = Math.max(Math.min(ta, tb), Math.min(Math.max(ta, tb), 0));
-        let sigma = Math.abs(dn) > 1e-9 ? (target - across(base)) / dn : 0;
-        sigma = Math.max(0, Math.min(len, sigma));
-        const q = add(base, scale(wu, sigma));
-        if (!inRange(q)) continue;
-        const p = { x: Math.round(q.x * 1000) / 1000, y: Math.round(q.y * 1000) / 1000 };
-        out.push({ p, anchor: faceAnchor(w, side, p), center: side === 0 || undefined });
+        const sigmaOf = (base: Vec2): number => Math.max(s0, Math.min(s1, Math.abs(dn) > 1e-9 ? (target - across(base)) / dn : 0));
+        for (const side of wallMarks(w, (s0 + s1) / 2, input.exterior, o)) {
+          const base = add(w.a, scale(perp(wu), (side * w.thickness) / 2));
+          const q = add(base, scale(wu, sigmaOf(base)));
+          if (!inRange(q)) continue;
+          const p = { x: Math.round(q.x * 1000) / 1000, y: Math.round(q.y * 1000) / 1000 };
+          out.push({ p, anchor: faceAnchor(w, side, p), center: side === 0 || undefined });
+        }
       }
     } else if (Math.abs(c) > 1 - PERP_TOL * PERP_TOL && o.walls !== 'none') {
-      // A wall along the line: its free ends (nothing else meets them) are located.
+      // A wall along the line: its free ends (nothing else meets them, it tees into no wall) are located.
       const t = Math.abs(across(w.a));
       if (t - w.thickness / 2 > reach) continue;
       for (const end of ['a', 'b'] as const) {
-        if (world.ix.at(w[end]).length > 1) continue;
+        if (world.ix.at(w[end]).length > 1 || world.ix.hostsAt(w[end]).length) continue;
         if (walkRun(world.ix, w, end, 0).wall.id !== w.id) continue;
         const side: 1 | -1 = dot(sub(S, w.a), perp(wu)) >= 0 ? 1 : -1;
         const corner = ol ? (end === 'a' ? (side > 0 ? ol.aLeft : ol.aRight) : side > 0 ? ol.bLeft : ol.bRight) : w[end];
@@ -182,17 +196,22 @@ export function locateAlong(input: LocateInput, S: Vec2, E: Vec2, o: LocateSetti
       }
     }
   }
-  return dedupeAlong(out, u);
+  // Of one wall line, the part the line crosses (not a part ending short of it, as a wall split at a T has).
+  return dedupeAlong(out, u, (p) => Math.abs(across(p)));
 }
 
-/** Sort along u and merge points at the same position (keeping the first met, preferring anchored ones). */
-export function dedupeAlong(list: Located[], u: Vec2): Located[] {
+/**
+ * Sort along u and merge points at the same position (keeping the first
+ * met, preferring anchored ones; with `away`, of two of one kind, the one
+ * nearest the line).
+ */
+export function dedupeAlong(list: Located[], u: Vec2, away?: (p: Vec2) => number): Located[] {
   const sorted = list.map((l, i) => ({ l, i })).sort((a, b) => dot(a.l.p, u) - dot(b.l.p, u) || a.i - b.i);
   const out: Located[] = [];
   for (const { l } of sorted) {
     const prev = out[out.length - 1];
     if (prev && Math.abs(dot(prev.p, u) - dot(l.p, u)) < 0.25) {
-      if (!prev.anchor && l.anchor) out[out.length - 1] = l;
+      if ((!prev.anchor && l.anchor) || (away && prev.anchor?.k === l.anchor?.k && away(l.p) < away(prev.p) - 0.01)) out[out.length - 1] = l;
       continue;
     }
     out.push(l);

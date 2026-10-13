@@ -527,15 +527,14 @@ describe('collecting from other features’ estimators', () => {
     // Doors and windows (and their casings) are not part of a room's list.
     expect(lines.some((l) => l.code === 'casing')).toBe(false);
     expect(collectLines(app, { kind: 'all' }).lines.some((l) => l.code === 'casing')).toBe(true);
-    // The wallboard of the walls around the room, less the far face of the shared wall.
-    const { walls, ratio } = roomWalls(app, new Set([a.id]));
+    // The wallboard of the walls around the room (along the room only: the top and bottom walls stay whole at
+    // the interior wall's T's and run on past the other room), less the far face of the shared wall.
+    const { walls, spans, ratio } = roomWalls(app, new Set([a.id]));
+    expect(walls.size).toBe(4);
     expect(ratio).toBeGreaterThan(0.5);
     expect(ratio).toBeLessThan(1);
     let len = 0;
-    for (const id of walls) {
-      const w = app.store.wall(id)!;
-      len += Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y) / 12;
-    }
+    for (const parts of spans.values()) for (const [s0, s1] of parts) len += (s1 - s0) / 12;
     expect(sum(lines, 'drywall-sheet', L1)).toBeCloseTo(((len * 16) / 32) * ratio);
     expect(lines.find((l) => l.code === 'drywall-sheet')?.category).toBe('Wallboard');
   });

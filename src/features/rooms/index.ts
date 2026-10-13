@@ -5,8 +5,8 @@
 // (registered from room-types, kept in step with the Room Types dialog).
 
 import type { App } from '../../core/app';
-import { add, dist, labelPoint, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, ensureRoomTag, newId, type PlanData, type Room, type RoomTag } from '../../core/model';
+import { add, detectFaces, dist, faceProbe, labelPoint, norm, perp, pointInPolygon, roomIndexAt, scale, sub, type Vec2 } from '../../core/geometry';
+import { clone, definesRooms, ensureRoomTag, newId, registerWallMergeCheck, registerWallMergeHook, registerWallMergeSpec, type Opening, type PlanData, type PlanStore, type Room, type RoomTag, type Wall } from '../../core/model';
 import {
   entityTypes,
   registerBuilder3D,
@@ -27,6 +27,7 @@ import { formatArea, formatLength } from '../../core/units';
 import { isDeletedType, planType, planTypes, registerBuiltinTypes, syncRoomTypeRegistry } from '../room-types/types';
 import { openRoomTypes } from '../room-types/types-dialog';
 import { tagRoomForEditing } from '../room-types/ui';
+import { OUTSIDE, paintedFace, parseSection, roomFaceKeys, sectionForTag, shownFaceKey, wallTopAt, type WallSide } from './faces';
 import { cleanFloorOffset, FLOOR_FINISH, FLOOR_OFFSET_MAX, FLOOR_OFFSET_MIN, roomFloorOffset } from './structure';
 
 export { roomFloorOffset } from './structure';
@@ -47,6 +48,122 @@ registerBuiltinTypes();
 registerMigration((d) => syncRoomTypeRegistry(d));
 registerNormalizer((d) => syncRoomTypeRegistry(d));
 
+// Paint on the part of a wall side facing one room (a section, see faces.ts) goes with its wall and its room's tag on that floor.
+registerNormalizer((d) => {
+  let walls: Map<string, string> | null = null;
+  let tags: Map<string, string> | null = null;
+  for (const k of Object.keys(d.materials)) {
+    const s = parseSection(k);
+    if (!s) continue;
+    walls ??= new Map(d.walls.map((w) => [w.id, w.levelId]));
+    tags ??= new Map(d.roomTags.map((t) => [t.id, t.levelId]));
+    const level = walls.get(s.wallId);
+    if (!level || (s.roomId !== null && tags.get(s.roomId) !== level)) delete d.materials[k];
+  }
+});
+
+// Collinear walls merging (Auto Merge Collinear Walls) compare their sides' paint only per pair, by what each room's
+// part of a side shows (its section's paint, else the side's): one wall's side may be painted as a whole and the
+// other's by sections (as the Material Painter paints a side looking into one room, or into several), and the merged
+// wall's side faces the rooms of both. They merge when each room both walls face shows the same on each; a room only
+// one wall faces keeps what it showed there, and a section of a room a wall does not face (left on a piece of a wall
+// divided at a T) is ignored.
+registerWallMergeSpec((_w, spec) => {
+  const slots = spec.materials as Record<string, string> | undefined;
+  if (!slots) return;
+  const rest = Object.fromEntries(Object.entries(slots).filter(([slot]) => !/^(left|right)(@|$)/.test(slot)));
+  if (Object.keys(rest).length) spec.materials = rest;
+  else delete spec.materials;
+});
+registerWallMergeCheck((d, kept, other, turned) => {
+  // Sides as the merged wall runs: a wall to be turned around has its left on the merged wall's right.
+  const own = (w: Wall, side: WallSide): WallSide => (w !== turned ? side : side === 'left' ? 'right' : 'left');
+  const plain = (w: Wall, side: WallSide): string | undefined => d.materials[`${w.id}:${own(w, side)}`];
+  const ids = new Set([kept.id, other.id]);
+  const sections = Object.keys(d.materials).some((k) => ids.has(parseSection(k)?.wallId ?? ''));
+  if (!sections && plain(kept, 'left') === plain(other, 'left') && plain(kept, 'right') === plain(other, 'right')) return true;
+  const facing = sideRooms(d, kept.levelId);
+  const [fk, fo] = [facing(kept), facing(other)];
+  for (const side of ['left', 'right'] as const) {
+    const rk = fk[own(kept, side)];
+    const ro = fo[own(other, side)];
+    const shown = (w: Wall, room: string): string | undefined => d.materials[`${w.id}:${own(w, side)}@${room}`] ?? plain(w, side);
+    for (const room of rk) if (ro.has(room) && shown(kept, room) !== shown(other, room)) return false;
+    const [pk, po] = [plain(kept, side), plain(other, side)];
+    if (pk === po) continue;
+    // The merged side keeps the rooms' paint as sections (see the merge hook): a room with no tag can have none.
+    if (po !== undefined && [...ro].some((room) => room === '' && !rk.has(room))) return false;
+    if (po === undefined && rk.has('')) return false;
+  }
+  return true;
+});
+registerWallMergeHook((d, m) => {
+  const L = dist(m.kept.a, m.kept.b);
+  const facing = sideRooms(d, m.kept.levelId);
+  // The rooms each part of the merged wall faces: the kept wall's (before the joint) and the dropped wall's.
+  const [fk, fd] = [facing(m.kept, 0, m.shift), facing(m.kept, m.shift, L)];
+  const key = (id: string, side: WallSide, room?: string): string => `${id}:${side}${room === undefined ? '' : `@${room}`}`;
+  for (const side of ['left', 'right'] as const) {
+    const pk = d.materials[key(m.kept.id, side)];
+    const pd = d.materials[key(m.droppedId, side)];
+    const set = (room: string, mat: string | undefined): void => {
+      if (mat === undefined) delete d.materials[key(m.kept.id, side, room)];
+      else d.materials[key(m.kept.id, side, room)] = mat;
+    };
+    // A room only the dropped wall faced shows what it showed there: its section, else its side's paint (a section
+    // of the kept wall's for that room was left from a division).
+    for (const room of fd[side]) {
+      if (room === '' || fk[side].has(room)) continue;
+      set(room, d.materials[key(m.droppedId, side, room)] ?? (pd !== pk ? pd : undefined));
+    }
+    // The dropped wall's side was not painted as a whole: the kept wall's side paint stays on its own rooms only.
+    if (pd === undefined && pk !== undefined) {
+      for (const room of fk[side]) if (room !== '' && d.materials[key(m.kept.id, side, room)] === undefined) set(room, pk);
+      delete d.materials[key(m.kept.id, side)];
+    }
+  }
+});
+
+type SideRooms = Record<WallSide, Set<string>>;
+
+/**
+ * The rooms each side of a level's walls looks into along its stretches
+ * (between s0 and s1 along it from end a, when given), from the plan alone
+ * (as PlanStore.wallStretches), by what sections are keyed by: a room's tag
+ * id, OUTSIDE for no room ('' for a room with no tag, which no section names).
+ */
+function sideRooms(d: PlanData, levelId: string): (w: Wall, s0?: number, s1?: number) => SideRooms {
+  const faces = detectFaces(d.walls.filter((w) => w.levelId === levelId && definesRooms(w)));
+  const tags = d.roomTags.filter((t) => t.levelId === levelId);
+  // Tags go to rooms as the store matches them.
+  const used = new Set<string>();
+  const ids = faces.rooms.map((r) => {
+    const t = tags.find((x) => !used.has(x.id) && pointInPolygon(x.at, r.center));
+    if (t) used.add(t.id);
+    return t?.id ?? '';
+  });
+  const key = (i: number): string => (i >= 0 ? (ids[i] ?? '') : OUTSIDE);
+  return (w, s0 = -Infinity, s1 = Infinity) => {
+    const out: SideRooms = { left: new Set(), right: new Set() };
+    const mine = faces.stretches.filter((st) => st.wallId === w.id && Math.min(st.s1, s1) - Math.max(st.s0, s0) > 0.01);
+    for (const st of mine) {
+      out.left.add(key(st.left));
+      out.right.add(key(st.right));
+    }
+    // A wall that bounds no room: the rooms around it, probed beside its middle (of the part asked about).
+    const L = dist(w.a, w.b);
+    if (!mine.length && L > 1e-9) {
+      const u = { x: (w.b.x - w.a.x) / L, y: (w.b.y - w.a.y) / L };
+      const lo = Math.max(0, s0);
+      const hi = Math.min(L, s1);
+      const [a, b] = hi > lo ? [{ x: w.a.x + u.x * lo, y: w.a.y + u.y * lo }, { x: w.a.x + u.x * hi, y: w.a.y + u.y * hi }] : [w.a, w.b];
+      out.left.add(key(roomIndexAt(faces.rooms, faceProbe(a, b, w.thickness, 1))));
+      out.right.add(key(roomIndexAt(faces.rooms, faceProbe(a, b, w.thickness, -1))));
+    }
+    return out;
+  };
+}
+
 function typeLabel(tag: RoomTag | undefined): string | undefined {
   if (!tag?.type || tag.type === 'unspecified') return undefined;
   return roomTypes.get(tag.type)?.label;
@@ -65,16 +182,18 @@ function perimeter(poly: Vec2[]): number {
 
 /**
  * Ceiling height of a room above its level's floor: the lowest wall around
- * it. Railings and room dividers (kinds that host no openings and are never
- * exterior) don't count: a porch or loft bounded by railings keeps the
- * floor's height.
+ * it, each where the room's edge along it starts (a raked wall split at a T
+ * starts each piece there). Railings and room dividers (kinds that host no
+ * openings and are never exterior) don't count: a porch or loft bounded by
+ * railings keeps the floor's height.
  */
 export function roomCeilingHeight(app: App, room: Room): number {
-  const hs = room.wallIds
-    .map((id) => app.store.wall(id))
-    .filter((w) => !!w && !(wallKindOf(w).hostsOpenings === false && wallKindOf(w).exterior === false))
-    .map((w) => w!.height)
-    .filter((h): h is number => typeof h === 'number');
+  const hs: number[] = [];
+  for (const e of room.edges) {
+    const w = app.store.wall(e.wallId);
+    if (!w || (wallKindOf(w).hostsOpenings === false && wallKindOf(w).exterior === false) || typeof w.height !== 'number') continue;
+    hs.push(wallTopAt(w, e.s0));
+  }
   return hs.length ? Math.min(...hs) : app.store.level(room.levelId)?.height ?? 96;
 }
 
@@ -120,16 +239,20 @@ registerEntityType({
     }
   },
   // Copy and paste [M p.443]: a room is copied with the walls that define it
-  // (whole walls, with their doors, windows and materials) and its name,
-  // type and specification; walls also selected are copied as walls.
+  // (the parts of them around the room, with their doors, windows and
+  // materials) and its name, type and specification; walls also selected are
+  // copied as walls.
   copy(app, id, selection) {
     const room = app.store.room(id);
     if (!room) return null;
     const wallType = entityTypes.get('wall');
     const picked = new Set((selection ?? []).filter((r) => r.type === 'wall').map((r) => r.id));
-    const walls = [...new Set(room.wallIds)]
-      .filter((w) => !picked.has(w))
-      .map((w) => wallType?.copy?.(app, w, selection))
+    const walls = roomWallRuns(app.store, room)
+      .filter((run) => !picked.has(run.wallId))
+      .map((run) => {
+        const clip = wallType?.copy?.(app, run.wallId, selection);
+        return clip ? cutWallClip(app.store, clip, run, room) : clip;
+      })
       .filter((x) => x !== null && x !== undefined);
     const tag = room.tag ? clone(room.tag) : null;
     const materials: Record<string, string> = {};
@@ -187,6 +310,96 @@ interface RoomClip {
   materials: Record<string, string>;
   /** The room's label point, where the pasted room's tag goes (moved by the paste). */
   at: Vec2;
+}
+
+/**
+ * The part of a wall around a room: its edges along that wall joined where
+ * they meet, the side facing the room, and the room across (null: outside).
+ */
+export interface RoomWallRun {
+  wallId: string;
+  s0: number;
+  s1: number;
+  side: WallSide;
+  across: string | null;
+}
+
+/**
+ * The parts of the walls around a room, wall by wall as its edges reach them:
+ * a wall others tee into is cut at the room's corners, and where the paint
+ * its far side shows changes with the room across (as the wall split at its
+ * T's is), so each part keeps that paint; where the rooms across show the
+ * same paint, the part runs on whole.
+ */
+export function roomWallRuns(store: PlanStore, room: Room): RoomWallRun[] {
+  const stretches = store.wallStretches(room.levelId);
+  const out: RoomWallRun[] = [];
+  const byWall = new Map<string, RoomWallRun[]>();
+  for (const e of room.edges) {
+    let list = byWall.get(e.wallId);
+    if (!list) byWall.set(e.wallId, (list = []));
+    // Each room edge is a stretch of its wall.
+    const st = stretches.get(e.wallId)?.find((x) => x.s0 < e.s1 - 1e-6 && x.s1 > e.s0 + 1e-6);
+    const across = (e.side === 'left' ? st?.right : st?.left)?.id ?? null;
+    list.push({ wallId: e.wallId, s0: e.s0, s1: e.s1, side: e.side, across });
+  }
+  /** Does the far side of wall `id` (from the room on `side`) show the same paint toward rooms `p` and `q`? */
+  const looksAlike = (id: string, side: WallSide, p: string | null, q: string | null): boolean => {
+    const far = side === 'left' ? 'right' : 'left';
+    return p === q || paintedFace(store.data, id, far, p) === paintedFace(store.data, id, far, q);
+  };
+  for (const list of byWall.values()) {
+    list.sort((m, n) => m.s0 - n.s0);
+    let cur: RoomWallRun | null = null;
+    for (const r of list) {
+      if (cur && cur.side === r.side && looksAlike(r.wallId, r.side, cur.across, r.across) && r.s0 <= cur.s1 + 1e-6) cur.s1 = Math.max(cur.s1, r.s1);
+      else out.push((cur = { ...r }));
+    }
+  }
+  return out;
+}
+
+/** The walls feature's copy of a wall (see walls/index.ts WallClip). */
+interface WallClipLike {
+  wall?: Wall & { heightB?: number };
+  openings?: Opening[];
+  materials?: Record<string, string>;
+  openingMaterials?: Record<string, Record<string, string>>;
+}
+
+/**
+ * A copied wall cut to the part of it around a copied room, with its doors
+ * and windows there. Each side keeps the paint it shows there: the section
+ * of the room it looks into (toward the room, the room; across, the room
+ * beyond, one per run) if the side has one, else the side's.
+ */
+function cutWallClip(store: PlanStore, clip: unknown, run: RoomWallRun, room: Room): unknown {
+  const c = clip as WallClipLike;
+  const w = store.wall(run.wallId);
+  if (!c?.wall || !w) return clip;
+  const L = dist(w.a, w.b);
+  const s0 = Math.max(0, run.s0);
+  const s1 = Math.min(L, run.s1);
+  const out: WallClipLike = { ...c };
+  if (s0 > 1e-6 || s1 < L - 1e-6) {
+    const u = norm(sub(w.b, w.a));
+    const wall: Wall & { heightB?: number } = { ...c.wall, a: add(w.a, scale(u, s0)), b: add(w.a, scale(u, s1)), height: wallTopAt(w, s0) };
+    const topB = wallTopAt(w, s1);
+    if (Math.abs(topB - wall.height) > 0.01) wall.heightB = topB;
+    else delete wall.heightB;
+    out.wall = wall;
+    out.openings = (c.openings ?? []).filter((o) => o.offset >= s0 - 1e-6 && o.offset <= s1 + 1e-6).map((o) => ({ ...o, offset: o.offset - s0 }));
+    const kept = new Set(out.openings.map((o) => o.id));
+    out.openingMaterials = Object.fromEntries(Object.entries(c.openingMaterials ?? {}).filter(([id]) => kept.has(id)));
+  }
+  const materials = Object.fromEntries(Object.entries(c.materials ?? {}).filter(([slot]) => !parseSection(`${w.id}:${slot}`)));
+  for (const side of ['left', 'right'] as const) {
+    const m = paintedFace(store.data, w.id, side, side === run.side ? room.id : run.across);
+    if (m) materials[side] = m;
+    else delete materials[side];
+  }
+  out.materials = materials;
+  return out;
 }
 
 /** Edit a room's tag (creating it if needed) and keep it selected. */
@@ -334,31 +547,17 @@ registerProps({
 // ---------------------------------------------------------------------------
 // Room Specification: MATERIALS panel — the walls facing the room
 
-/** Surface keys of the wall faces that look into a room (bounding walls and walls standing in it). */
+/**
+ * Surface keys of the wall faces that look into a room (bounding walls and
+ * walls standing in it): a side's own, or the room's section of a side that
+ * also looks into other rooms (rooms/faces.ts).
+ */
 export function roomWallFaces(app: App, room: Room): string[] {
-  const keys: string[] = [];
-  const seen = new Set<string>();
-  const side = (w: { id: string; a: Vec2; b: Vec2; thickness: number }, s: 1 | -1): boolean => {
-    const mid = scale(add(w.a, w.b), 0.5);
-    const n = perp(norm(sub(w.b, w.a)));
-    return pointInPolygon(add(mid, scale(n, s * (w.thickness / 2 + 2))), room.inner);
-  };
-  for (const w of app.store.wallsOn(room.levelId)) {
-    const kind = wallKindOf(w);
-    if (kind.hostsOpenings === false) continue;
-    const bounding = room.wallIds.includes(w.id);
-    const inside = !bounding && pointInPolygon(scale(add(w.a, w.b), 0.5), room.inner);
-    if (!bounding && !inside) continue;
-    for (const s of [1, -1] as const) {
-      if (!side(w, s)) continue;
-      const key = `${w.id}:${s === 1 ? 'left' : 'right'}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-      }
-    }
-  }
-  return keys;
+  return roomFaceKeys(
+    app.store,
+    room,
+    app.store.wallsOn(room.levelId).filter((w) => wallKindOf(w).hostsOpenings !== false),
+  );
 }
 
 registerProps({
@@ -382,13 +581,21 @@ registerProps({
           kind: 'material',
           label: values.size > 1 ? 'Walls (mixed)' : 'Walls',
           value: common || null,
-          set: (v) =>
+          set: (v) => {
+            const now = app.store.room(ref.id) ?? room;
+            let tagId: string | null = null;
             app.store.commit((d) => {
-              for (const k of roomWallFaces(app, app.store.room(ref.id) ?? room)) {
-                if (v) d.materials[k] = v;
-                else delete d.materials[k];
+              // A section is kept by the room's tag (an untagged room is tagged first).
+              const tags = new Map<string, string>();
+              for (const k of roomWallFaces(app, now)) {
+                const key = sectionForTag(app.store, d, k, tags);
+                if (v) d.materials[key] = v;
+                else delete d.materials[key];
               }
-            }),
+              tagId = tags.get(now.id) ?? null;
+            });
+            if (tagId && app.selection.some((r) => r.type === 'room' && r.id === ref.id)) app.select({ type: 'room', id: tagId });
+          },
         },
         { kind: 'info', label: 'Applies to', value: `${keys.length} wall face${keys.length === 1 ? '' : 's'} toward this room` },
       ],
@@ -449,7 +656,8 @@ function buildSunkenSides(ctx: Build3DContext, room: Room, y0: number, y1: numbe
     let key: string | null = null;
     if (w && wallKindOf(w).hostsOpenings !== false) {
       const wn = perp(norm(sub(w.b, w.a)));
-      key = `${w.id}:${wn.x * out.x + wn.y * out.y < 0 ? 'left' : 'right'}`;
+      // The face the room shows: its section of the side when painted, else the side.
+      key = shownFaceKey(ctx.plan, w.id, wn.x * out.x + wn.y * out.y < 0 ? 'left' : 'right', room.id);
     }
     // A thin slab behind the face, so its side toward the room faces the room.
     // Under a divider (no wall above) the riser runs up to the floor level.
@@ -547,42 +755,73 @@ export function flatCeilingHeight(app: App, room: Room): number | null {
   return typeof c?.height === 'number' && Number.isFinite(c.height) && c.height > 12 ? c.height : roomCeilingHeight(app, room);
 }
 
+/** The ceiling over one stretch of a room divider or railing. */
+export interface DividerCeiling {
+  /** The strip over the divider (its outline, cut square where other walls tee into it). */
+  strip: Vec2[];
+  /** The stretch's centerline. */
+  a: Vec2;
+  b: Vec2;
+  room: Room;
+  /** The ceiling height above the level's floor. */
+  h: number;
+}
+
 /**
  * Room dividers and railings are invisible 0" walls for rooms [ca-x18 §2]:
  * the ceilings either side meet at the divider's centreline. Each room's
  * ceiling stops at the divider's face, so the strip over the divider gets
  * the ceiling of the room with the lower ceiling (Chief: the break is at
- * the face toward the higher ceiling).
+ * the face toward the higher ceiling). A divider others tee into divides
+ * other rooms along each stretch, so it gets a strip per stretch.
  */
+export function dividerCeilings(app: App, levelId: string): DividerCeiling[] {
+  const store = app.store;
+  const rooms = store.rooms(levelId);
+  const outlines = store.outlines(levelId);
+  const out: DividerCeiling[] = [];
+  for (const w of store.wallsOn(levelId)) {
+    const kind = wallKindOf(w);
+    if (kind.boundsRooms === false || kind.hostsOpenings !== false) continue;
+    const o = outlines.get(w.id);
+    if (!o) continue;
+    const n = perp(norm(sub(w.b, w.a)));
+    const half = w.thickness / 2;
+    const stretches = store.wallStretches(levelId).get(w.id) ?? [];
+    stretches.forEach((st, i) => {
+      let best: { room: Room; h: number } | null = null;
+      for (const r of rooms) {
+        if (!r.edges.some((e) => e.wallId === w.id && e.s0 < st.s1 - 1e-6 && e.s1 > st.s0 + 1e-6)) continue;
+        const h = flatCeilingHeight(app, r);
+        if (h === null) continue;
+        if (!best || h < best.h - 1e-6) best = { room: r, h };
+      }
+      if (!best) return;
+      // The divider's own ends keep their joined corners; a T cuts the strip square.
+      const aL = i === 0 ? o.aLeft : add(st.a, scale(n, half));
+      const aR = i === 0 ? o.aRight : sub(st.a, scale(n, half));
+      const bL = i === stretches.length - 1 ? o.bLeft : add(st.b, scale(n, half));
+      const bR = i === stretches.length - 1 ? o.bRight : sub(st.b, scale(n, half));
+      out.push({ strip: [aL, bL, bR, aR], a: st.a, b: st.b, room: best.room, h: best.h });
+    });
+  }
+  return out;
+}
+
 registerBuilder3D({
   id: 'room-divider-ceilings',
   order: 31,
   build(ctx) {
     const store = ctx.store;
     for (const level of ctx.plan.levels) {
-      const rooms = store.rooms(level.id);
-      const outlines = store.outlines(level.id);
       const above = store.levelAbove(level.id);
       const holesAbove = above ? [...ctx.floorHoles(above.id), ...store.rooms(above.id).filter((r) => roomKind(r) === 'open-below').map((r) => r.center)] : [];
-      for (const w of store.wallsOn(level.id)) {
-        const kind = wallKindOf(w);
-        if (kind.boundsRooms === false || kind.hostsOpenings !== false) continue;
-        const o = outlines.get(w.id);
-        if (!o) continue;
-        let best: { room: Room; h: number } | null = null;
-        for (const r of rooms) {
-          if (!r.wallIds.includes(w.id)) continue;
-          const h = flatCeilingHeight(ctx.app, r);
-          if (h === null) continue;
-          if (!best || h < best.h - 1e-6) best = { room: r, h };
-        }
-        if (!best) continue;
-        const strip = [o.aLeft, o.bLeft, o.bRight, o.aRight];
-        const mid = scale(add(w.a, w.b), 0.5);
+      for (const c of dividerCeilings(ctx.app, level.id)) {
+        const mid = scale(add(c.a, c.b), 0.5);
         if (holesAbove.some((h) => pointInPolygon(mid, h))) continue;
-        const y = level.elevation + best.h;
-        const id = best.room.id;
-        ctx.prism(strip, y - 0.5, y, ctx.mat(`${id}:ceiling`, 'paint-ceiling'), { layer: 'ceilings', ref: { type: 'room', id }, levelId: level.id, surface: `${id}:ceiling`, shadows: false });
+        const y = level.elevation + c.h;
+        const id = c.room.id;
+        ctx.prism(c.strip, y - 0.5, y, ctx.mat(`${id}:ceiling`, 'paint-ceiling'), { layer: 'ceilings', ref: { type: 'room', id }, levelId: level.id, surface: `${id}:ceiling`, shadows: false });
       }
     }
   },

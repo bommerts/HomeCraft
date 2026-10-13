@@ -3,7 +3,7 @@
 // and windows, cabinets and appliances, rooms with their use, and the
 // exterior walls with their outward side.
 
-import { add, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
+import { norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import type { PlacedObject, PlanStore, Room } from '../../core/model';
 import { catalog, roomKind, roomTypes, wallKindOf, type CatalogItem } from '../../core/registry';
 import { roomUse, type AutoFixture, type AutoOpening, type AutoRoom, type AutoWall, type ExteriorWall, type FixtureKind } from './autoplace';
@@ -64,37 +64,82 @@ export function autoFixtures(store: PlanStore, levelId: string): AutoFixture[] {
   return out;
 }
 
-/** Ceiling height of a room: its lowest bounding wall (as the rooms feature does). */
+/**
+ * Ceiling height of a room: its lowest bounding wall (as the rooms feature
+ * does), where it runs along the room (a raked top slopes from `height` at
+ * a to `heightB` at b).
+ */
 export function ceilingOf(store: PlanStore, room: Room): number {
-  const hs = room.wallIds.map((id) => store.wall(id)?.height).filter((h): h is number => typeof h === 'number');
+  const hs: number[] = [];
+  room.wallIds.forEach((id, i) => {
+    const w = store.wall(id);
+    if (!w) return;
+    const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
+    const rise = typeof w.heightB === 'number' && Number.isFinite(w.heightB) && L > 0 ? (w.heightB - w.height) / L : 0;
+    const e = room.edges?.[i];
+    hs.push(Math.min(w.height + rise * (e?.s0 ?? 0), w.height + rise * (e?.s1 ?? L)));
+  });
   return hs.length ? Math.min(...hs) : store.level(room.levelId)?.height ?? 96;
 }
 
+/**
+ * Index of a polygon's leftmost vertex: least x, then least y (to 0.01"). It
+ * depends only on where the room is, not on the order of its walls (which
+ * differs when a wall others tee into is whole rather than split there).
+ */
+function leftmostVertex(poly: Vec2[]): number {
+  const r = (v: number): number => Math.round(v * 100);
+  let k = 0;
+  for (let i = 1; i < poly.length; i++) {
+    const p = poly[i];
+    const q = poly[k];
+    if (r(p.x) < r(q.x) || (r(p.x) === r(q.x) && r(p.y) < r(q.y))) k = i;
+  }
+  return k;
+}
+
+/**
+ * A room for the planner, starting at its leftmost corner: wall space that runs
+ * all the way around a room (no doorway breaks it) is spaced from there.
+ */
 export function autoRoom(store: PlanStore, room: Room): AutoRoom {
   const typeId = room.tag?.type;
   const label = [room.tag?.name, typeId ? roomTypes.get(typeId)?.label : undefined].filter(Boolean).join(' ');
+  const k = leftmostVertex(room.inner);
+  const rot = <T>(list: T[]): T[] => [...list.slice(k), ...list.slice(0, k)];
   return {
     id: room.id,
-    inner: room.inner,
-    wallIds: room.wallIds,
+    inner: rot(room.inner),
+    wallIds: rot(room.wallIds),
+    spans: room.edges && rot(room.edges.map((e): [number, number] => [e.s0, e.s1])),
     use: roomUse(roomKind(room), typeId, label),
     area: room.area,
     ceiling: ceilingOf(store, room),
   };
 }
 
-/** Exterior walls of a level with their outward normal and their openings. */
+/**
+ * Exterior walls of a level with their outward normal and their openings:
+ * one per exterior stretch (a wall a garage tees into is exterior along part
+ * of its length only; PlanStore.exteriorStretches).
+ */
 export function exteriorWallsOf(store: PlanStore, levelId: string, walls: Map<string, AutoWall>, openings: AutoOpening[]): ExteriorWall[] {
   const out: ExteriorWall[] = [];
-  for (const w of store.exteriorWalls(levelId)) {
-    const aw = walls.get(w.id);
-    if (!aw || aw.ignore) continue;
-    const u = norm(sub(w.b, w.a));
-    const n = perp(u);
-    const mid = scale(add(w.a, w.b), 0.5);
-    const probe = add(mid, scale(n, w.thickness / 2 + 3));
-    const outward = store.roomAt(levelId, probe) ? scale(n, -1) : n;
-    out.push({ wall: aw, outward, openings: openings.filter((o) => o.wallId === w.id) });
+  for (const [id, list] of store.exteriorStretches(levelId)) {
+    const aw = walls.get(id);
+    const w = store.wall(id);
+    if (!aw || aw.ignore || !w) continue;
+    const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
+    const n = perp(norm(sub(w.b, w.a)));
+    for (const st of list) {
+      const whole = st.s0 < 0.01 && st.s1 > L - 0.01;
+      const mine = openings.filter((o) => o.wallId === id && (whole || (o.offset >= st.s0 - 0.5 && o.offset <= st.s1 + 0.5)));
+      out.push({
+        wall: whole ? aw : { ...aw, a: st.a, b: st.b },
+        outward: st.outside === 'left' ? n : scale(n, -1),
+        openings: whole ? mine : mine.map((o) => ({ ...o, offset: o.offset - st.s0 })),
+      });
+    }
   }
   return out;
 }

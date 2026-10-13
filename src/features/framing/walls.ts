@@ -4,11 +4,12 @@
 // cripples below. Walls whose top follows a profile (gable ends under roof
 // planes) get sloped top plates and studs that run up to them.
 
-import { add, dot, lineIntersect, norm, perp, scale, sub, samePoint, type Vec2 } from '../../core/geometry';
+import { add, dot, lineIntersect, norm, perp, POINT_EPS, scale, sub, samePoint, type Vec2 } from '../../core/geometry';
 import { wallLength, type Opening, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import { wallKindOf } from '../../core/registry';
 import type { WallType } from '../../core/shared';
 import { roughOpening } from '../openings/rough';
+import { isRaked } from '../walls/data';
 import { headerLabel, headerSize, LUMBER, lumber } from './lumber';
 import { at3, dir3, norm3, UP, type Member } from './members';
 import type { FramingSettings } from './settings';
@@ -61,8 +62,9 @@ export function isFramedWall(d: PlanData, w: Wall): boolean {
 
 /**
  * The straight run a wall belongs to: walls that continue it in line through
- * the joints where other walls meet it (Chief's walls don't break there, ours
- * do), so a Bearing Wall setting applies to the whole wall a user sees.
+ * the joints where other walls meet it (walls stay whole there, as in Chief,
+ * but older plans have them split there), so a Bearing Wall setting applies
+ * to the whole wall a user sees.
  */
 export function collinearRun(d: PlanData, w: Wall): Wall[] {
   const u = norm(sub(w.b, w.a));
@@ -80,6 +82,37 @@ export function collinearRun(d: PlanData, w: Wall): Wall[] {
     }
   }
   return run;
+}
+
+/** A wall's height (its top above its floor) at s along it from end a: a raked wall slopes from end to end. */
+export function wallTopAt(w: Wall, s: number): number {
+  const L = wallLength(w);
+  return isRaked(w) && L > 1e-9 ? w.height + ((w.heightB! - w.height) * s) / L : w.height;
+}
+
+/**
+ * Where the pieces of a wall split at its T's would start between s0 and s1
+ * along it: s0 and every T point past it. Stretches and room edges are cut
+ * only where room-bounding walls end, a split (and frameWall) at any stem.
+ */
+export function pieceStarts(store: PlanStore, w: Wall, s0: number, s1: number): number[] {
+  const tees = (store.teeStems(w.levelId).get(w.id) ?? []).map((t) => t.s);
+  return [s0, ...tees.filter((s) => s > s0 + POINT_EPS && s < s1 - POINT_EPS)];
+}
+
+/**
+ * The plate height trusses bear on: the highest top of a level's exterior
+ * walls where they face outside (each piece's top where it starts, as a
+ * wall split at its T's has it), or null with no exterior walls.
+ */
+export function exteriorWallTop(store: PlanStore, levelId: string): number | null {
+  let top: number | null = null;
+  for (const [id, list] of store.exteriorStretches(levelId)) {
+    const w = store.wall(id);
+    if (!w) continue;
+    for (const x of list) for (const s of pieceStarts(store, w, x.s0, x.s1)) top = Math.max(top ?? -Infinity, wallTopAt(w, s));
+  }
+  return top;
 }
 
 /** A foundation, retaining or masonry wall: not stud-framed, but it carries joists (always a support). */
@@ -156,25 +189,89 @@ function bodyDir(st: WallStrip, j: Vec2): Vec2 | null {
   return null;
 }
 
-function analyseEnd(st: WallStrip, end: 'a' | 'b', strips: WallStrip[]): EndInfo {
+/** A framed wall leaving a joint: its stud layer and the way its body runs from there. */
+interface Arm {
+  st: WallStrip;
+  dir: Vec2;
+}
+
+/** A T-junction along a framed wall: where other walls end on its middle. */
+interface TeePoint {
+  /** Along the wall from end a, and the point. */
+  s: number;
+  p: Vec2;
+  /** The framed walls ending there (stems of other kinds only break the wall). */
+  stems: WallStrip[];
+}
+
+/**
+ * The T-junctions of a level's framed walls (store.teeStems): per wall id its
+ * T points in order, and per wall end ("w3:a") the framed walls it ends on
+ * the middle of.
+ */
+export interface WallTees {
+  points: Map<string, TeePoint[]>;
+  hosts: Map<string, WallStrip[]>;
+}
+
+/** The T-junctions among `strips` (a level's framed walls). */
+export function wallTees(store: PlanStore, levelId: string, strips: WallStrip[]): WallTees {
+  const byId = new Map(strips.map((st) => [st.wall.id, st]));
+  const out: WallTees = { points: new Map(), hosts: new Map() };
+  for (const [hostId, list] of store.teeStems(levelId)) {
+    const host = byId.get(hostId);
+    if (!host) continue;
+    const pts: TeePoint[] = [];
+    for (const t of list) {
+      // Stems ending at one point (from both sides) make one joint.
+      let tp = pts.find((q) => Math.abs(q.s - t.s) < POINT_EPS);
+      if (!tp) pts.push((tp = { s: t.s, p: t.p, stems: [] }));
+      const stem = byId.get(t.stemId);
+      if (!stem) continue;
+      if (!tp.stems.includes(stem)) tp.stems.push(stem);
+      const key = `${t.stemId}:${t.stemEnd}`;
+      const hosts = out.hosts.get(key) ?? [];
+      if (!hosts.includes(host)) hosts.push(host);
+      out.hosts.set(key, hosts);
+    }
+    out.points.set(hostId, pts.sort((m, n) => m.s - n.s));
+  }
+  return out;
+}
+
+/** The framed walls leaving end `end` of `st`: those ending there and, both ways, any it ends on the middle of. */
+function armsAtEnd(st: WallStrip, end: 'a' | 'b', strips: WallStrip[], tees: WallTees): Arm[] {
   const j = st.wall[end];
-  const atJ = end === 'a' ? 0 : st.length;
-  const outward = end === 'a' ? -1 : 1;
-  const mine = bodyDir(st, j)!;
-  const others = strips.filter((o) => o.wall.id !== st.wall.id && bodyDir(o, j));
+  const arms: Arm[] = [];
+  for (const o of strips) {
+    const dir = bodyDir(o, j);
+    if (dir) arms.push({ st: o, dir });
+  }
+  for (const h of tees.hosts.get(`${st.wall.id}:${end}`) ?? []) arms.push({ st: h, dir: h.u }, { st: h, dir: scale(h.u, -1) });
+  return arms;
+}
+
+/**
+ * How a framed piece of `st` ends at the joint `atJ` along it, given the
+ * arms leaving the joint, `mine` (the piece's own) among them.
+ */
+function analyseEnd(st: WallStrip, atJ: number, mine: Arm, arms: Arm[]): EndInfo {
+  // The piece runs on from here toward b (its start) or back toward a (its end).
+  const outward = dot(mine.dir, st.u) > 0 ? -1 : 1;
+  const others = arms.filter((o) => o !== mine);
   if (!others.length) return { kind: 'free', s: atJ };
-  const isPartner = (o: WallStrip): boolean => dot(bodyDir(o, j)!, mine) < -0.998;
+  const isPartner = (o: Arm): boolean => dot(o.dir, mine.dir) < -0.998;
   const partner = others.find(isPartner);
   if (partner) {
     const stems = others.filter((o) => o !== partner);
     if (!stems.length) return { kind: 'inline', s: atJ };
-    return { kind: 'tee', s: atJ, stemHalf: Math.max(...stems.map((o) => o.depth / 2)) };
+    return { kind: 'tee', s: atJ, stemHalf: Math.max(...stems.map((o) => o.st.depth / 2)) };
   }
-  // A collinear pair among the others: this wall is the stem of a T.
+  // A collinear pair among the others (a wall running through, or two pieces of one): this wall is the stem of a T.
   for (const o of others) {
-    const twin = others.find((q) => q !== o && dot(bodyDir(q, j)!, bodyDir(o, j)!) < -0.998);
+    const twin = others.find((q) => q !== o && dot(q.dir, o.dir) < -0.998);
     if (twin) {
-      const hits = faceHits(st, o);
+      const hits = faceHits(st, o.st);
       if (!hits.length) return { kind: 'butt', s: atJ };
       // Near face: the hit closest to the wall's body.
       const near = outward > 0 ? Math.min(...hits) : Math.max(...hits);
@@ -182,7 +279,7 @@ function analyseEnd(st: WallStrip, end: 'a' | 'b', strips: WallStrip[]): EndInfo
     }
   }
   // A corner: the most horizontal wall frames through, the others butt into it.
-  const all = [st, ...others];
+  const all = [st, ...others.map((o) => o.st)];
   const through = all.reduce((best, o) => {
     const bx = Math.abs(best.u.x);
     const ox = Math.abs(o.u.x);
@@ -192,7 +289,7 @@ function analyseEnd(st: WallStrip, end: 'a' | 'b', strips: WallStrip[]): EndInfo
   });
   if (through === st) {
     let s = atJ;
-    for (const o of others) {
+    for (const { st: o } of others) {
       const hits = faceHits(st, o);
       if (!hits.length) continue;
       const far = outward > 0 ? Math.max(...hits) : Math.min(...hits);
@@ -246,10 +343,11 @@ export function frameWalls(store: PlanStore, levelId: string, opts: WallFramingO
   const exterior = new Set(store.exteriorWalls(levelId).map((w) => w.id));
   const walls = store.wallsOn(levelId).filter((w) => isFramedWall(d, w));
   const strips = walls.map((w) => wallStrip(d, w, exterior.has(w.id), opts.settings));
+  const tees = wallTees(store, levelId, strips);
   const out: Member[] = [];
   for (const st of strips) {
     try {
-      out.push(...frameWall(store, st, strips, level.elevation, opts));
+      out.push(...frameWall(store, st, strips, level.elevation, opts, tees));
     } catch (err) {
       console.error('Framing a wall failed', err);
     }
@@ -257,12 +355,92 @@ export function frameWalls(store: PlanStore, levelId: string, opts: WallFramingO
   return out;
 }
 
-/** Framing for one wall (its stud layer `st`) given every framed wall on its level. */
-export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], elev: number, opts: WallFramingOptions): Member[] {
+/**
+ * Framing for one wall (its stud layer `st`) given every framed wall on its
+ * level. Chief keeps a wall whole where other walls end on its middle (a T);
+ * such a wall is framed in pieces between its T points, each as the piece
+ * of a wall split there is framed: T backing studs either side of a framed
+ * stem (unless Wall Intersections are Reduced Stud), plates and the stud
+ * layout starting again, and blocking where that stretch is exterior or
+ * interior. So a plan frames the same whether its walls are whole or split
+ * at their T's, and the stems butt into the near face of the wall they
+ * meet.
+ */
+export function frameWall(
+  store: PlanStore,
+  st: WallStrip,
+  strips: WallStrip[],
+  elev: number,
+  opts: WallFramingOptions,
+  tees: WallTees = wallTees(store, st.wall.levelId, strips),
+): Member[] {
+  const w = st.wall;
+  const flatTop = elev + w.height;
+  let profile = opts.profile?.(w) ?? null;
+  if (profile && (profile.length === 0 || profile.every((p) => Math.abs(p.y - flatTop) < 0.5))) profile = null;
+  if (profile) profile = [...profile].sort((p, q) => p.s - q.s);
+  const openings = store.data.openings.filter((o) => o.wallId === w.id).sort((p, q) => p.offset - q.offset);
+  const exterior = store.exteriorStretches(w.levelId).get(w.id) ?? [];
+  const own = (arms: Arm[]): Arm => arms.find((o) => o.st === st)!;
+  const atA = armsAtEnd(st, 'a', strips, tees);
+  const atB = armsAtEnd(st, 'b', strips, tees);
+  // At a T point the wall leaves both ways (back toward a and on toward b).
+  const points = (tees.points.get(w.id) ?? []).map((tp) => {
+    const back: Arm = { st, dir: scale(st.u, -1) };
+    const on: Arm = { st, dir: st.u };
+    const arms: Arm[] = [back, on];
+    for (const o of tp.stems) {
+      const dir = bodyDir(o, tp.p);
+      if (dir) arms.push({ st: o, dir });
+    }
+    return { s: tp.s, arms, back, on };
+  });
+  const members: Member[] = [];
+  let start = analyseEnd(st, 0, own(atA), atA);
+  let p0 = 0;
+  for (let i = 0; i <= points.length; i++) {
+    const tp = points[i];
+    const p1 = tp ? tp.s : st.length;
+    const end = tp ? analyseEnd(st, tp.s, tp.back, tp.arms) : analyseEnd(st, st.length, own(atB), atB);
+    const mid = (p0 + p1) / 2;
+    members.push(
+      ...framePiece(st, {
+        endA: start,
+        endB: end,
+        // Each opening is framed in the piece its centre is in.
+        openings: openings.filter((o) => (i === 0 || o.offset >= p0) && (!tp || o.offset < p1)),
+        exterior: exterior.some((x) => x.s0 - 0.01 <= mid && mid <= x.s1 + 0.01),
+        height: wallTopAt(w, p0),
+      }, elev, profile, opts),
+    );
+    if (tp) {
+      start = analyseEnd(st, tp.s, tp.on, tp.arms);
+      p0 = tp.s;
+    }
+  }
+  return members;
+}
+
+/** A piece of a wall between its ends and T points, framed as the piece of a wall split there. */
+interface Piece {
+  endA: EndInfo;
+  endB: EndInfo;
+  /** The openings whose centres are in it. */
+  openings: Opening[];
+  /** Its stretch faces outside (automatic blocking for exterior walls). */
+  exterior: boolean;
+  /** The wall's height where the piece starts (a raked wall's split piece is that tall). */
+  height: number;
+}
+
+/**
+ * Framing for a piece of a wall (distances along the whole wall): its
+ * openings, end studs, studs on centre from its start, blocking and plates.
+ */
+function framePiece(st: WallStrip, piece: Piece, elev: number, profile: { s: number; y: number }[] | null, opts: WallFramingOptions): Member[] {
   const s = opts.settings;
   const w = st.wall;
-  const endA = analyseEnd(st, 'a', strips);
-  const endB = analyseEnd(st, 'b', strips);
+  const { endA, endB, openings, exterior, height } = piece;
   const sA = endA.s;
   const sB = endB.s;
   if (sB - sA < 3) return [];
@@ -274,10 +452,7 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
   const nb = s.bottomPlates;
   const nt = s.topPlates;
   const plateT = 1.5;
-  const flatTop = elev + w.height;
-  let profile = opts.profile?.(w) ?? null;
-  if (profile && (profile.length === 0 || profile.every((p) => Math.abs(p.y - flatTop) < 0.5))) profile = null;
-  if (profile) profile = [...profile].sort((p, q) => p.s - q.s);
+  const flatTop = elev + height;
   const topAt = (x: number): number => (profile ? profileAt(profile, x) : flatTop);
   const slopeAt = (x: number): number => {
     if (!profile) return 0;
@@ -308,7 +483,7 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
       planLevelId: levelId,
       ref: r,
       owner,
-      studFor: w.height,
+      studFor: height,
     });
   };
   /** A horizontal member along the wall from x0 to x1 with its top at `top` (or following the profile). */
@@ -332,7 +507,6 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
   };
 
   // --- openings ---------------------------------------------------------
-  const openings = store.data.openings.filter((o) => o.wallId === w.id).sort((p, q) => p.offset - q.offset);
   const ros: RoughOpening[] = openings.map((o) => {
     const isDoor = o.kind === 'door' || (o.kind === 'opening' && o.sill < 1);
     // The opening's Rough Opening and Framing panels (clearance gaps, trimmers).
@@ -447,8 +621,8 @@ export function frameWall(store: PlanStore, st: WallStrip, strips: WallStrip[], 
   }
 
   // --- automatic blocking half-way up the wall (Chief: Wall panel, Include Automatic Blocking) ---
-  if (st.exterior ? s.wallBlockingExt : s.wallBlockingInt) {
-    const mid = elev + w.height / 2;
+  if (exterior ? s.wallBlockingExt : s.wallBlockingInt) {
+    const mid = elev + height / 2;
     const xs = [...occupied].sort((p, q) => p - q);
     for (let i = 0; i + 1 < xs.length; i++) {
       const x0 = xs[i] + 0.75;

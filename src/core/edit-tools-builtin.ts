@@ -9,11 +9,12 @@
 import type { App } from './app';
 import { primBounds, type DrawingBuilder, type EntityRef } from './drawing';
 import { editTools, registerEditTool, type EditTool } from './edit-tools';
-import { add, closestOnSegment, dist, dot, norm, scale, sub, v, type Vec2 } from './geometry';
+import { add, closestOnSegment, dist, dot, norm, pointInPolygon, scale, sub, v, type Vec2 } from './geometry';
 import { splitWall, type Wall } from './model';
 import { commands, entityTypes, registerTool, type DragSession, type ToolPointer } from './registry';
 import { translateDrag } from './plan-handles';
 import { parseAngle, parseLength, formatLength } from './units';
+import { editPrefs } from './view-colors';
 import { sectionsFor } from './ui/panels';
 import { openSpecDialog } from './ui/spec-dialog';
 
@@ -75,9 +76,9 @@ function translateRefs(app: App, refs: EntityRef[], delta: Vec2): void {
   });
 }
 
-/** Re-select refs that still exist (after a click mode ends). */
+/** Re-select refs that still exist (after a click mode ends): a wall merged into another as the wall it became part of. */
 function reselect(app: App, refs: EntityRef[]): void {
-  app.select(refs.filter((r) => entityTypes.get(r.type)?.exists(app, r.id)));
+  app.select(app.editor.living(refs));
 }
 
 const planVisible = (app: App): boolean => app.layout === 'plan' || app.layout === 'split';
@@ -235,7 +236,8 @@ async function transformDialog(app: App, refs: EntityRef[]): Promise<void> {
       }
     }
   });
-  app.select(created.filter((r) => entityTypes.get(r.type)?.exists(app, r.id)));
+  // A copy merged into a wall it landed on (Auto Merge Collinear Walls) is selected as that wall.
+  app.select(app.editor.living(created));
 }
 
 // ---------------------------------------------------------------- click modes
@@ -260,15 +262,50 @@ function endMode(app: App, refs = mode.refs): void {
   mode.refs = [];
 }
 
-/** The wall nearest a plan point on the current level (within 10 screen px). */
-function wallAt(app: App, p: Vec2): { wall: Wall; point: Vec2 } | null {
-  const tol = 10 / app.editor.zoom;
-  let best: { wall: Wall; point: Vec2; d: number } | null = null;
-  for (const w of app.store.wallsOn(app.levelId)) {
+/**
+ * Of `walls`, the one a click at plan point p means, and the nearest point
+ * on its centerline: a wall whose body holds p first, then one p lies beside
+ * the middle of rather than within 1" of an end (the end of a wall teeing
+ * in lies on the wall it meets, inside that wall's body), then the nearest.
+ * Only walls within `tol` of p count.
+ */
+export function wallClicked(app: App, p: Vec2, walls: Iterable<Wall>, tol = Infinity): { wall: Wall; point: Vec2 } | null {
+  let best: { wall: Wall; point: Vec2; rank: number; d: number } | null = null;
+  for (const w of walls) {
     const c = closestOnSegment(p, w.a, w.b);
-    if (c.d <= tol && (!best || c.d < best.d)) best = { wall: w, point: c.point, d: c.d };
+    if (c.d > tol) continue;
+    const o = app.store.outlines(w.levelId).get(w.id);
+    const inside = !!o && pointInPolygon(p, [o.aLeft, o.bLeft, o.bRight, o.aRight]);
+    const atEnd = Math.min(dist(c.point, w.a), dist(c.point, w.b)) < 1;
+    const rank = (inside ? 0 : 2) + (atEnd ? 1 : 0);
+    if (!best || rank < best.rank || (rank === best.rank && c.d < best.d)) best = { wall: w, point: c.point, rank, d: c.d };
   }
-  return best;
+  return best && { wall: best.wall, point: best.point };
+}
+
+/** The wall a click at a plan point on the current level means (within 10 screen px; see wallClicked), of those `keep` accepts. */
+function wallAt(app: App, p: Vec2, keep?: (w: Wall) => boolean): { wall: Wall; point: Vec2 } | null {
+  const walls = app.store.wallsOn(app.levelId);
+  return wallClicked(app, p, keep ? walls.filter(keep) : walls, 10 / app.editor.zoom);
+}
+
+/**
+ * Where a click breaks a wall (Add Break, Break Wall): the clicked point on
+ * it, on the snap grid, or the point where a wall tees into it when that is
+ * within the Snap Distance, so no sliver is left between the break and the
+ * wall teeing in.
+ */
+export function breakPoint(app: App, e: ToolPointer, wall: Wall, point: Vec2): Vec2 {
+  const L = dist(wall.a, wall.b);
+  const u = norm(sub(wall.b, wall.a));
+  const at = dot(sub(point, wall.a), u);
+  let tee: number | null = null;
+  for (const t of app.store.teeStems(wall.levelId).get(wall.id) ?? []) {
+    if (t.s > 0 && t.s < L && Math.abs(t.s - at) <= editPrefs(app.prefs).snapDistance / app.editor.zoom && (tee === null || Math.abs(t.s - at) < Math.abs(tee - at))) tee = t.s;
+  }
+  if (tee !== null) return add(wall.a, scale(u, tee));
+  const s = e.snap({ joints: false, points: false });
+  return s.kind === 'wall' && s.wallId === wall.id ? s.point : point;
 }
 
 const modeKeys = (app: App, e: KeyboardEvent): boolean => {
@@ -335,17 +372,23 @@ registerTool({
     const w = hit.wall;
     const L = dist(w.a, w.b);
     const dir = norm(sub(w.b, w.a));
+    // Centre on the part of the wall clicked, between the walls teeing into it around the click (Chief keeps a wall whole at a T).
+    const at = dot(sub(hit.point, w.a), dir);
+    const tees = (app.store.teeStems(w.levelId).get(w.id) ?? []).map((t) => t.s);
+    const s0 = Math.max(0, ...tees.filter((s) => s <= at));
+    const s1 = Math.min(L, ...tees.filter((s) => s > at));
+    const mid = (s0 + s1) / 2;
     const openings = mode.refs.filter((r) => r.type === 'opening');
     const others = mode.refs.filter((r) => r.type !== 'opening' && has(r, 'translate'));
     const b = unionBounds(others.map((r) => boundsOf(app, r)));
     app.store.commit((d) => {
       for (const r of openings) {
         const o = d.openings.find((x) => x.id === r.id);
-        if (o && o.wallId === w.id) o.offset = L / 2;
+        if (o && o.wallId === w.id && o.offset >= s0 && o.offset <= s1) o.offset = mid;
       }
       if (b) {
         const t = dot(sub(centerOf(b), w.a), dir);
-        const delta = scale(dir, L / 2 - t);
+        const delta = scale(dir, mid - t);
         const sel = app.editor.withFollowers(others);
         for (const r of sel) entityTypes.get(r.type)?.translate?.(d, r.id, delta, sel);
       }
@@ -365,13 +408,14 @@ registerTool({
   hint: () => 'Click a wall where it should break. Esc cancels.',
   pointerDown: (app, e) => {
     if (e.button !== 0) return endMode(app);
-    const hit = wallAt(app, e.p);
+    // The selected wall (Chief: Add Break adds a corner to the selected object), else the wall clicked.
+    const sel = new Set(mode.refs.filter((r) => r.type === 'wall').map((r) => r.id));
+    const hit = (sel.size ? wallAt(app, e.p, (w) => sel.has(w.id)) : null) ?? wallAt(app, e.p);
     if (!hit) {
       app.ui.toast('Click on a wall to break it.');
       return;
     }
-    const s = e.snap({ joints: false, points: false });
-    const at = s.kind === 'wall' && s.wallId === hit.wall.id ? s.point : hit.point;
+    const at = breakPoint(app, e, hit.wall, hit.point);
     let ok = false;
     app.store.commit((d) => {
       const w = d.walls.find((x) => x.id === hit.wall.id);

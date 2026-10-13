@@ -432,10 +432,8 @@ describe('rotating a wall', () => {
 
   it('by its Rotate handle even beside a parallel wall: the handle is never under a temporary dimension', async () => {
     const cases: { zoom: number; plan: 'sample' | 'hall'; a: Vec2; b: Vec2 }[] = [];
-    for (const zoom of [0.5, 1]) {
-      cases.push({ zoom, plan: 'sample', a: P(288, 228), b: P(408, 228) });
-      cases.push({ zoom, plan: 'sample', a: P(408, 228), b: P(528, 228) });
-    }
+    // The sample's y = 19' wall, whole where the x = 34' wall tees into its middle.
+    for (const zoom of [0.5, 1]) cases.push({ zoom, plan: 'sample', a: P(288, 228), b: P(528, 228) });
     for (const zoom of [0.75, 1, 1.5]) for (const y of [0, 40.5]) cases.push({ zoom, plan: 'hall', a: P(0, y), b: P(96, y) });
     for (const c of cases) {
       const t = await editor(c.zoom);
@@ -587,15 +585,95 @@ describe('turning many walls at once', () => {
     }
   });
 
-  it('turns a whole floor as one: every corner stays joined', async () => {
+  it('turns a whole floor as one: every corner and T stays joined, whichever wall turns first', async () => {
+    // The grid's outside walls stay whole where its inside walls tee into them.
+    for (const reversed of [false, true]) {
+      const t = await editor();
+      rooms(t, 3);
+      const L = t.app.levelId;
+      const lengths = (): number[] => t.app.store.wallsOn(L).map((w) => Math.round(dist(w.a, w.b) * 100) / 100).sort((a, b) => a - b);
+      const tees = (): number => [...t.app.store.teeStems(L).values()].flat().length;
+      const before = lengths();
+      expect(tees()).toBe(8);
+      t.app.store.commit((d) => {
+        const walls = reversed ? [...d.walls].reverse() : [...d.walls];
+        for (const w of walls) entityTypes.get('wall')!.rotate!(d, w.id, Math.PI / 12, P(180, 180));
+      });
+      expect(lengths(), `${reversed}`).toEqual(before);
+      expect(tees(), `${reversed}`).toBe(8);
+      expect(t.app.store.rooms(L), `${reversed}`).toHaveLength(9);
+    }
+  });
+});
+
+describe('a wall teeing into a moved or turned wall', () => {
+  /** The box with a closet wall from the middle of the top wall at x = `x` down to y = 60, a door in it at 30. */
+  function closet(t: TestEditor, x: number): Wall {
+    run(t, BOX);
+    run(t, [P(x, 0), P(x, 60)], { open: true, thickness: 4.5 });
+    const stem = wallBetween(t, P(x, 0), P(x, 60))!;
+    t.app.store.commit((d) => void d.openings.push({ id: 'door1', wallId: stem.id, kind: 'door', offset: 30, width: 32, height: 80, sill: 0 }));
+    expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(5);
+    return stem;
+  }
+
+  /** The closet wall is still there, at least its shortest length, running down from the top wall to (x, 60) with its door. */
+  function kept(t: TestEditor, stemId: string, x: number, why: string): void {
+    const s = t.app.store.wall(stemId);
+    expect(s, why).toBeDefined();
+    const [top, far] = samePoint(s!.b, P(x, 60)) ? [s!.a, s!.b] : [s!.b, s!.a];
+    expect(samePoint(far, P(x, 60)), why).toBe(true);
+    expect(far.y - top.y, why).toBeGreaterThanOrEqual(Math.max(1, s!.thickness / 2) - 1e-6);
+    expect(t.app.store.data.openings.map((o) => o.id), why).toEqual(['door1']);
+  }
+
+  it('stops the Move handle before the wall it tees into would make it vanish or turn around', async () => {
+    for (const by of [60, 66, 80]) {
+      const t = await editor();
+      t.app.prefs.set('snapGrid', false);
+      t.app.prefs.set('snapObjects', false);
+      const stem = closet(t, 80);
+      select(t, wallBetween(t, P(0, 0), P(360, 0))!);
+      t.drag(P(180, 0), P(180, by), { steps: 12, ctrl: true });
+      kept(t, stem.id, 80, `by ${by}`);
+    }
+  });
+
+  it('stops an end handle turning the wall it tees into before it would vanish or turn around', async () => {
+    for (const y of [100, 120]) {
+      const t = await editor();
+      t.app.prefs.set('snapObjects', false);
+      const stem = closet(t, 240);
+      select(t, wallBetween(t, P(0, 0), P(360, 0))!);
+      t.drag(P(360, 0), P(360, y), { steps: 12, ctrl: true });
+      kept(t, stem.id, 240, `to ${y}`);
+    }
+  });
+
+  it('stops the Rotate handle turning the wall it tees into before it would vanish or turn around', async () => {
     const t = await editor();
-    rooms(t, 3);
-    const before = t.app.store.wallsOn(t.app.levelId).map((w) => dist(w.a, w.b)).sort((a, b) => a - b);
-    t.app.store.commit((d) => {
-      for (const w of [...d.walls]) entityTypes.get('wall')!.rotate!(d, w.id, Math.PI / 12, P(180, 180));
-    });
-    const after = t.app.store.wallsOn(t.app.levelId).map((w) => dist(w.a, w.b)).sort((a, b) => a - b);
-    expect(after.map((x) => Math.round(x * 100) / 100)).toEqual(before.map((x) => Math.round(x * 100) / 100));
+    const stem = closet(t, 80);
+    const top = wallBetween(t, P(0, 0), P(360, 0))!;
+    select(t, top);
+    const rot = entityTypes.get('wall')!.handles!(t.app, top.id).find((h) => h.kind === 'rotate')!;
+    // Turned 45° about its middle, the top wall would cross the closet wall's line below its far end.
+    const about = P(180, 0);
+    const turn = (p: Vec2, a: number): Vec2 => P(about.x + (p.x - about.x) * Math.cos(a) - (p.y - about.y) * Math.sin(a), about.y + (p.x - about.x) * Math.sin(a) + (p.y - about.y) * Math.cos(a));
+    t.drag(rot.p, turn(rot.p, -Math.PI / 4), { steps: 12 });
+    kept(t, stem.id, 80, 'rotated');
+  });
+
+  it('keeps it where it is when a typed move would make it vanish or turn around', async () => {
+    for (const by of [60, 80]) {
+      const t = await editor();
+      const stem = closet(t, 80);
+      const top = wallBetween(t, P(0, 0), P(360, 0))!;
+      const refs = [{ type: 'wall', id: top.id }];
+      t.app.store.commit((d) => entityTypes.get('wall')!.translate!(d, top.id, P(0, by), refs));
+      expect(t.app.store.wall(top.id)!.a.y, `by ${by}`).toBe(by);
+      expect(shape(t).includes(seg(P(80, 0), P(80, 60))), `by ${by}`).toBe(true);
+      kept(t, stem.id, 80, `by ${by}`);
+    }
   });
 });
 
@@ -661,29 +739,25 @@ describe('wall end handles', () => {
 });
 
 describe('the end of a wall that tees into another', () => {
-  /** A through wall (0,0)-(0,240), split where a stem (0,120)-(120,120) meets it. */
+  /** A through wall (0,0)-(0,240), whole where a stem (0,120)-(120,120) meets it (as Chief keeps it). */
   function tee(t: TestEditor): Wall {
     run(t, [P(0, 0), P(0, 240)], { open: true });
     run(t, [P(0, 120), P(120, 120)], { open: true });
-    expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(3);
+    expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(2);
     return wallBetween(t, P(0, 120), P(120, 120))!;
   }
 
-  /** The through wall is still two pieces on x = 0, end to end from y = 0 to 240 (none bent or turned around), and the stem meets them. */
+  /** The through wall is still whole on x = 0 from y = 0 to 240 (not bent or turned around), and the stem meets its middle. */
   function throughWallKept(t: TestEditor, stemId: string): void {
     const walls = t.app.store.wallsOn(t.app.levelId);
     const stem = t.app.store.wall(stemId)!;
     const joint = samePoint(stem.a, P(120, 120)) ? stem.b : stem.a;
     const host = walls.filter((w) => w.id !== stemId);
-    expect(host).toHaveLength(2);
-    for (const w of host) expect([w.a.x + 0, w.b.x + 0]).toEqual([0, 0]);
-    const ys = host.map((w) => [w.a.y, w.b.y].sort((a, b) => a - b)).sort((a, b) => a[0] - b[0]);
-    expect(ys[0][0]).toBe(0);
-    expect(ys[1][1]).toBe(240);
-    expect(ys[0][1]).toBe(ys[1][0]);
-    expect(ys[0][1]).toBeGreaterThan(0);
-    expect(ys[0][1]).toBeLessThan(240);
-    expect(joint).toEqual(P(0, ys[0][1]));
+    expect(host).toHaveLength(1);
+    expect([host[0].a.x + 0, host[0].a.y + 0, host[0].b.x + 0, host[0].b.y + 0]).toEqual([0, 0, 0, 240]);
+    expect(joint.x + 0).toBe(0);
+    expect(joint.y).toBeGreaterThan(0);
+    expect(joint.y).toBeLessThan(240);
   }
 
   it('slides along the wall it meets when its end handle is dragged; that wall is never bent or turned around', async () => {
@@ -708,19 +782,20 @@ describe('the end of a wall that tees into another', () => {
         const t = await editor(zoom);
         t.app.store.load(samplePlan());
         t.editor.invalidate();
-        const hall = wallBetween(t, P(288, 168), P(408, 168))!;
+        // The hall wall at y = 14' and the x = 24' wall are whole where walls tee into them.
+        const hall = wallBetween(t, P(288, 168), P(528, 168))!;
         const host = t.app.store.wallsOn(t.app.levelId).filter((w) => w.a.x === 288 && w.b.x === 288);
-        expect(host.length).toBeGreaterThanOrEqual(2);
+        expect(host).toHaveLength(1);
         // (A door sits in the middle of the hall wall.)
         t.app.select({ type: 'wall', id: hall.id });
         t.drag(P(288, 168), P(288, 168 + by), { steps: 12 });
         const h = t.app.store.wall(hall.id)!;
-        const joint = samePoint(h.a, P(408, 168)) ? h.b : h.a;
+        const joint = samePoint(h.a, P(528, 168)) ? h.b : h.a;
         expect(joint.x).toBe(288);
         for (const w of host) {
           const x = t.app.store.wall(w.id)!;
           expect([x.a.x, x.b.x]).toEqual([288, 288]);
-          // Each piece still runs the way it did (none turned around).
+          // It still runs the way it did (not turned around).
           expect(Math.sign(x.b.y - x.a.y)).toBe(Math.sign(w.b.y - w.a.y));
         }
       }
@@ -749,7 +824,7 @@ describe('the end of a wall that tees into another', () => {
         const t = await editor();
         run(t, [P(0, 0), P(300, 300)], { open: true });
         run(t, [P(150, 150), P(250, 50)], { open: true });
-        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(3);
+        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(2);
         const stem = wallBetween(t, P(150, 150), P(250, 50))!;
         select(t, stem);
         t.drag(P(150, 150), to, { steps: 12, ctrl });
@@ -759,7 +834,7 @@ describe('the end of a wall that tees into another', () => {
         expect(Math.abs(joint.x - joint.y)).toBeLessThan(0.01);
         expect(dist(joint, end)).toBeGreaterThanOrEqual(4);
         expect(dist(joint, end)).toBeLessThan(4.01);
-        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(3);
+        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(2);
       }
     }
   });

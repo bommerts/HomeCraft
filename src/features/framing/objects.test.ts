@@ -89,12 +89,13 @@ describe('Build Framing', () => {
     expect(model.members.filter((m) => m.group === 'wall').every((m) => !!m.storedId)).toBe(true);
     expect(model.members.filter((m) => m.group === 'wall')).toHaveLength(walls0);
     // Moving a wall now leaves its framing where it was built (Chief: framing only updates when rebuilt).
-    const w = store.data.walls.find((x) => x.a.x === 0 && x.b.x === 288 && x.a.y === 0)!;
+    const w = store.data.walls.find((x) => x.a.y === 0 && x.b.y === 0)!;
     const before = model.members.filter((m) => m.owner === `wall:${w.id}`).map((m) => m.a.z);
+    expect(before.length).toBeGreaterThan(0);
     store.commit((d) => {
       const x = d.walls.find((q) => q.id === w.id)!;
-      x.a = { x: 0, y: -12 };
-      x.b = { x: 288, y: -12 };
+      x.a = { ...x.a, y: -12 };
+      x.b = { ...x.b, y: -12 };
     });
     model = buildFraming(store);
     expect(model.members.filter((m) => m.owner === `wall:${w.id}`).map((m) => m.a.z)).toEqual(before);

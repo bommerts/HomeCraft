@@ -4,7 +4,7 @@
 // notes (the plan's callout notes).
 
 import type { App } from '../../core/app';
-import { add, dist, labelPoint, pointInPolygon, scale, type Vec2 } from '../../core/geometry';
+import { dist, labelPoint, type Vec2 } from '../../core/geometry';
 import type { Room, Wall } from '../../core/model';
 import { catalog, materialDefs, roomKind, roomTypes, wallKinds, type ScheduleColumn } from '../../core/registry';
 import { formatLength } from '../../core/units';
@@ -14,9 +14,9 @@ import type { Annotation } from '../annotations/types';
 import { roomMoldingList } from '../moldings/plan';
 import { profileById } from '../moldings/profiles';
 import type { MoldingType } from '../moldings/settings';
+import { paintedFace, wallTopAt } from '../rooms/faces';
 import { roomCeilingHeight, roomName } from '../rooms/index';
 import { wallHooks } from '../walls/index';
-import { wallFrame } from '../walls/pieces';
 import type { Cell } from './table';
 
 export function perimeter(poly: Vec2[]): number {
@@ -33,30 +33,19 @@ export function orderedLevels(app: App): { id: string; name: string; num: number
 
 const matName = (id: string): string => materialDefs.get(id)?.name ?? id;
 
-/** The material of the wall face that looks into a room, or null when neither face does. */
-function wallFaceInto(app: App, w: Wall, room: Room): string | null {
-  const f = wallFrame(w);
-  const mid = scale(add(w.a, w.b), 0.5);
-  for (const [side, sgn] of [
-    ['left', 1],
-    ['right', -1],
-  ] as const) {
-    const probe = add(mid, scale(f.n, sgn * (f.h + 2)));
-    if (pointInPolygon(probe, room.inner)) {
-      const own = app.store.data.materials[`${w.id}:${side}`];
-      if (own) return own;
-      for (const h of wallHooks.faceMaterial) {
-        try {
-          const m = h(w, side);
-          if (m) return m;
-        } catch {
-          // a hook that fails is skipped
-        }
-      }
-      return 'paint-white';
+/** The material of a wall face that looks into a room (`side` faces it): painted for that room or the side, else the wall's own. */
+function wallFaceInto(app: App, w: Wall, side: 'left' | 'right', room: Room): string {
+  const own = paintedFace(app.store.data, w.id, side, room.id);
+  if (own) return own;
+  for (const h of wallHooks.faceMaterial) {
+    try {
+      const m = h(w, side);
+      if (m) return m;
+    } catch {
+      // a hook that fails is skipped
     }
   }
-  return null;
+  return 'paint-white';
 }
 
 /** Finish names of a room: floor, walls, baseboard, crown and ceiling ('—' where there is none). */
@@ -66,11 +55,10 @@ export function roomFinishes(app: App, r: Room): { floor: string; walls: string;
   const floor = kind === 'open-below' ? none : matName(app.store.data.materials[`${r.id}:floor`] ?? 'floor-oak');
   const wallMats = new Set<string>();
   if (kind !== 'exterior') {
-    for (const id of r.wallIds) {
-      const w = app.store.wall(id);
-      if (!w) continue;
-      const m = wallFaceInto(app, w, r);
-      if (m) wallMats.add(matName(m));
+    // Each edge is the part of a wall around the room, and the side facing it (a wall others tee into faces several rooms).
+    for (const e of r.edges) {
+      const w = app.store.wall(e.wallId);
+      if (w) wallMats.add(matName(wallFaceInto(app, w, e.side, r)));
     }
   }
   const noCeiling = kind === 'exterior' || kind === 'attic' || kind === 'open-below';
@@ -210,7 +198,11 @@ export const WALL_COLUMNS: ScheduleColumn[] = [
   { key: 'floor', label: 'Floor' },
 ];
 
-/** One row per wall: its type, size, length and one-side area. */
+/**
+ * One row per wall: its type, size, length and one-side area (under a raked
+ * top, its mean height). A wall kept whole where others tee into it is one
+ * row, as in Chief; it is exterior when any stretch of it is.
+ */
 export function wallRows(app: App): Record<string, Cell>[] {
   const rows: Record<string, Cell>[] = [];
   const types = new Map((app.store.data.wallTypes ?? []).map((t) => [t.id, t.name]));
@@ -229,7 +221,7 @@ export function wallRows(app: App): Record<string, Cell>[] {
         thickness: formatLength(w.thickness),
         height: formatLength(w.height),
         length: len,
-        area: len * w.height,
+        area: (len * (wallTopAt(w, 0) + wallTopAt(w, len))) / 2,
         location: ext.has(w.id) ? 'Exterior' : 'Interior',
         floor: level.name,
       });
