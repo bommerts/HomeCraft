@@ -261,6 +261,25 @@ describe('T stems following their host', () => {
     expect(at(s, 'door')).toEqual(P(120, 30));
   });
 
+  it('puts a stem back where it was when a drag returns its host to where it started', () => {
+    const s = withDoor();
+    const rooms = (): string[] => s.rooms('L1').map((r) => `${r.id} ${r.area}`);
+    const was = rooms();
+    s.beginPreview();
+    s.preview((d) => raiseTop(d, 6));
+    expect(s.wall('mid')!.a).toEqual(P(120, -6));
+    // The Move handle snaps back to its start: the drag puts the walls it moves back there.
+    s.preview((d) => raiseTop(d, -6));
+    expect(s.wall('mid')!.a).toEqual(P(120, 0));
+    expect(s.opening('door')!.offset).toBe(30);
+    s.endPreview();
+    expect(s.wall('mid')!.a).toEqual(P(120, 0));
+    expect(rooms()).toEqual(was);
+    expect(at(s, 'door')).toEqual(P(120, 30));
+    // Nothing changed, so there is nothing to undo.
+    expect(s.canUndo).toBe(false);
+  });
+
   it('leaves the openings of a stem the edit moved itself to the edit', () => {
     const s = withDoor();
     s.commit((d) => {

@@ -732,26 +732,31 @@ export class PlanStore {
       const host = this.wall(t.host);
       const stem = this.wall(t.stem);
       if (!host || !stem || host.levelId !== stem.levelId) continue;
-      // Only follow a host that moved.
-      if (dist(host.a, t.hostA) + dist(host.b, t.hostB) < 1e-9) continue;
       const cur = stem[t.end];
       if (!samePoint(cur, t.last) && !samePoint(cur, t.base)) continue;
+      // A host where it was when the T was found: a stem end a drag step
+      // moved goes back there (the Move handle snaps back to its start).
+      const hostMoved = dist(host.a, t.hostA) + dist(host.b, t.hostB) >= 1e-9;
+      if (!hostMoved && dist(cur, t.base) < 1e-9) continue;
       const other = stem[t.end === 'a' ? 'b' : 'a'];
-      const L = dist(host.a, host.b);
-      if (L < 1) continue;
-      const hu = scale(sub(host.b, host.a), 1 / L);
-      const sd = sub(cur, other);
-      let q: Vec2 | null = null;
-      if (dist(cur, other) > 1e-6 && Math.abs(sd.x * hu.y - sd.y * hu.x) > 1e-9) {
-        // Where the stem's line crosses the host's centerline.
-        const den = sd.x * hu.y - sd.y * hu.x;
-        const s = ((host.a.x - other.x) * hu.y - (host.a.y - other.y) * hu.x) / den;
-        q = add(other, scale(sd, s));
-      }
-      if (!q) continue;
-      const along = dot(sub(q, host.a), hu);
-      if (along < -ON_LINE || along > L + ON_LINE) continue;
-      const next = round3(q);
+      let next: Vec2;
+      if (hostMoved) {
+        const L = dist(host.a, host.b);
+        if (L < 1) continue;
+        const hu = scale(sub(host.b, host.a), 1 / L);
+        const sd = sub(cur, other);
+        let q: Vec2 | null = null;
+        if (dist(cur, other) > 1e-6 && Math.abs(sd.x * hu.y - sd.y * hu.x) > 1e-9) {
+          // Where the stem's line crosses the host's centerline.
+          const den = sd.x * hu.y - sd.y * hu.x;
+          const s = ((host.a.x - other.x) * hu.y - (host.a.y - other.y) * hu.x) / den;
+          q = add(other, scale(sd, s));
+        }
+        if (!q) continue;
+        const along = dot(sub(q, host.a), hu);
+        if (along < -ON_LINE || along > L + ON_LINE) continue;
+        next = round3(q);
+      } else next = { ...t.base };
       if (t.end === 'a' && dist(next, cur) > 1e-9) {
         // Openings are measured from end a: re-measure them from where it is now.
         const was = norm(sub(other, cur));
