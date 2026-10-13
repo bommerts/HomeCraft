@@ -635,7 +635,7 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
   const before = new Set(d.walls.map((w) => w.id));
   const taken = new Set<Wall>();
   for (const s of missing) {
-    for (const w of addWallPieces(d, level.id, s.a, s.b, T, H, { kind: 'foundation', foundationAuto: true })) {
+    for (const w of addWallPieces(d, level.id, s.a, s.b, T, H, { kind: 'foundation', foundationAuto: true }, { merge: false })) {
       // The replaced wall running along it furthest goes on as the new one (its id, so its paint, and its
       // direction): a wall whole through the T's of a run is kept when part of the run changes, as its pieces were.
       let old: Wall | null = null;

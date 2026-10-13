@@ -12,8 +12,9 @@
 //          with addSplitWall, which adds walls as addWall used to)
 //   whole  wholeForm(split): each host split only because of a T merged back
 //          into one wall, as Chief keeps it (never across a crossing, never
-//          pieces whose specifications or tops differ); Auto Merge
-//          (setAutoMergeCollinearWalls) turns split into the same walls
+//          pieces whose specifications or tops differ); Auto Merge Collinear
+//          Walls asked to merge at every joint (requestEveryJoint, in a
+//          commit) turns split into the same walls
 //   drawn  drawnForm(builder): the same plan drawn fresh with today's addWall
 //          (addSplitWall adds walls as addWall does meanwhile). Also whole at
 //          every T, and it makes shapes wholeForm never does: a wall with
@@ -75,6 +76,7 @@ import {
   mergeCollinearWalls,
   newId,
   PlanStore,
+  requestWallMerge,
   samplePlan,
   splitWall,
   type OpeningKind,
@@ -116,7 +118,8 @@ let drawing = false;
  * starts or ends on the middle of are split there, and the new wall is
  * broken where other walls end on its middle (a raked top, `heightB`, is
  * cut at its height there). addWall does the rest (collinear walls, room
- * dividers, crossings). Returns the first new piece, as addWall does.
+ * dividers, crossings), asking Auto Merge Collinear Walls for nothing (as no
+ * merging was done then). Returns the first new piece, as addWall does.
  * Inside drawnForm it is addWall.
  */
 export function addSplitWall(d: PlanData, levelId: string, a: Vec2, b: Vec2, thickness: number, height: number, extra: Partial<Wall> = {}): Wall {
@@ -145,7 +148,7 @@ export function addSplitWall(d: PlanData, levelId: string, a: Vec2, b: Vec2, thi
       delete own.heightB;
       if (Math.abs(top(ts[i + 1]) - top(ts[i])) > 0.01) own.heightB = top(ts[i + 1]);
     }
-    const w = addWall(d, levelId, at(ts[i]), at(ts[i + 1]), thickness, raked ? top(ts[i]) : height, own);
+    const w = addWall(d, levelId, at(ts[i]), at(ts[i + 1]), thickness, raked ? top(ts[i]) : height, own, { merge: false });
     first ??= w;
   }
   return first!;
@@ -454,13 +457,13 @@ function wallAnchorPoints(d: PlanData): Map<DimAnchor, Vec2> {
 }
 
 /**
- * Re-home what features keep by wall id after `merges` (as merge hooks will,
- * once features register them): wall material regions, dimension points
- * (re-anchored where they were), labels, corner trims, stored framing,
- * roof plane wall references and object layers. `ends` holds each wall's
- * ends before merging.
+ * Re-home what features keep by wall id after `merges`, as their merge hooks
+ * do when the features are loaded (bothForms loads them; then this finds
+ * nothing left to do): wall material regions, dimension points (re-anchored
+ * where they were), labels, corner trims, stored framing, roof plane wall
+ * references and object layers.
  */
-function rehome(d: PlanData, merges: WallMerge[], before: Map<DimAnchor, Vec2>, ends: Map<string, { a: Vec2; b: Vec2 }>): void {
+function rehome(d: PlanData, merges: WallMerge[], before: Map<DimAnchor, Vec2>): void {
   if (!merges.length) return;
   const into = new Map(merges.map((m) => [m.droppedId, m.kept.id]));
   const final = (id: string): string => {
@@ -503,23 +506,26 @@ function rehome(d: PlanData, merges: WallMerge[], before: Map<DimAnchor, Vec2>, 
   for (const a of d.annotations ?? []) {
     if (a.kind === 'label' && a.target.type === 'wall') a.target = { ...a.target, id: final(a.target.id) };
   }
-  // Corner trims: one at a merged joint moves to a wall still ending there.
+  // Corner trims: one whose wall end has left its corner (a merged joint) moves to a wall still ending there.
   for (const t of d.cornerTrims ?? []) {
-    if (!t.wallId || !involved.has(t.wallId) || !t.end) continue;
-    const was = ends.get(t.wallId);
+    if (!t.wallId || !t.end) continue;
     const id = final(t.wallId);
     const w = d.walls.find((x) => x.id === id);
-    if (!was || !w) continue;
-    const J = was[t.end];
-    if (dist(w.a, J) < 0.5 || dist(w.b, J) < 0.5) {
-      t.wallId = id;
-      t.end = dist(w.a, J) < 0.5 ? 'a' : 'b';
-      continue;
-    }
-    const stem = d.walls.find((x) => x.levelId === w.levelId && (dist(x.a, J) < 0.5 || dist(x.b, J) < 0.5));
+    if (!w) continue;
+    t.wallId = id;
+    if (dist(w[t.end], t.at) <= w.thickness) continue;
+    // A wall teeing in on the trim's side of the merged wall makes its corner now.
+    const u = norm(sub(w.b, w.a));
+    const side = Math.sign(cross(u, sub(t.at, w.a)));
+    const stem = d.walls.find((x) => {
+      if (x.levelId !== w.levelId || x.id === w.id) return false;
+      const [near, far] = dist(x.a, t.at) <= dist(x.b, t.at) ? [x.a, x.b] : [x.b, x.a];
+      return dist(near, t.at) <= x.thickness && Math.sign(cross(u, sub(far, w.a))) === side;
+    });
     if (!stem) continue;
+    t.end = dist(stem.a, t.at) <= dist(stem.b, t.at) ? 'a' : 'b';
+    const J = stem[t.end];
     t.wallId = stem.id;
-    t.end = dist(stem.a, J) < 0.5 ? 'a' : 'b';
     t.side = cross(norm(sub(stem.b, stem.a)), sub(t.at, J)) > 0 ? 'left' : 'right';
   }
   for (const m of d.framingMembers ?? []) {
@@ -543,10 +549,21 @@ function rehome(d: PlanData, merges: WallMerge[], before: Map<DimAnchor, Vec2>, 
  */
 export function mergeAtTees(d: PlanData): WallMerge[] {
   const before = wallAnchorPoints(d);
-  const ends = new Map(d.walls.map((w) => [w.id, { a: { ...w.a }, b: { ...w.b } }]));
   const merges = mergeCollinearWalls(d, { joint: (_p, _levelId, others) => others.length > 0 });
-  rehome(d, merges, before, ends);
+  rehome(d, merges, before);
   return merges;
+}
+
+/**
+ * Ask Auto Merge Collinear Walls to merge at every wall end of the plan, as
+ * if each joint had just been drawn (requestWallMerge); call inside a
+ * commit. A fixture split at its T's then becomes its whole form.
+ */
+export function requestEveryJoint(d: PlanData): void {
+  for (const w of d.walls) {
+    requestWallMerge(d, w.levelId, w.a);
+    requestWallMerge(d, w.levelId, w.b);
+  }
 }
 
 /** The Chief-style form of a plan built with addSplitWall: a copy with every wall split only at a T whole again. */

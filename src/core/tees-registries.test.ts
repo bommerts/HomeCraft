@@ -2,14 +2,15 @@
 // core alone): what features keep along a T stem stays where it is when the
 // stem follows its host (wall material regions, dimension points), dragging
 // the host with the walls feature's Move handle, and merging walls
-// automatically settles.
+// automatically (Auto Merge Collinear Walls at the joints an edit asks for)
+// settles.
 
 import { describe, expect, it } from 'vitest';
 import type { DimAnchor } from '../features/annotations/types';
 import { add, norm, scale, sub, type Vec2 } from './geometry';
-import { emptyPlan, PlanStore, setAutoMergeCollinearWalls, type PlanData, type Wall } from './model';
+import { emptyPlan, PlanStore, type PlanData, type Wall } from './model';
 import { entityTypes, type ToolPointer } from './registry';
-import { FIXTURES, fixtureApp, garagePlan, segKey, wholeForm } from './tee-fixtures';
+import { FIXTURES, fixtureApp, garagePlan, requestEveryJoint, segKey, wholeForm } from './tee-fixtures';
 import { loadAllRegistries } from './ui/chief-test-env';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -111,41 +112,37 @@ describe('Auto Merge Collinear Walls, every feature loaded', () => {
 
   it('merges a house wall a garage tees into back into one exterior wall, and then settles', async () => {
     await loadAllRegistries();
-    setAutoMergeCollinearWalls(true);
-    try {
-      const s = new PlanStore();
-      s.load(garagePlan());
-      const right = s.wallsOn('L1').filter((w) => w.a.x === 480 && w.b.x === 480);
-      expect(right.map((w) => [w.a, w.b])).toEqual([[P(480, 0), P(480, 360)]]);
-      // Exterior beside the outside above and below the garage, so the exterior type, siding outside (+x).
-      expect(right[0]).toMatchObject({ typeAuto: 'position', typeId: 'siding-6', thickness: 7.1875, extSide: 'right', reverseLayers: true });
-      // A no-op edit changes nothing (generated foundation walls are not merged, so not rebuilt).
-      const before = JSON.stringify(s.data);
-      s.commit(() => {});
-      expect(JSON.stringify(s.data)).toBe(before);
-      expect(s.canUndo).toBe(false);
-    } finally {
-      setAutoMergeCollinearWalls(false);
-    }
+    const s = new PlanStore();
+    s.load(garagePlan());
+    // Loading merges nothing: older plans keep the walls they were saved with.
+    expect(s.wallsOn('L1').filter((w) => w.a.x === 480 && w.b.x === 480)).toHaveLength(3);
+    s.commit((d) => requestEveryJoint(d));
+    const right = s.wallsOn('L1').filter((w) => w.a.x === 480 && w.b.x === 480);
+    expect(right.map((w) => [w.a, w.b])).toEqual([[P(480, 0), P(480, 360)]]);
+    // Exterior beside the outside above and below the garage, so the exterior type, siding outside (+x).
+    expect(right[0]).toMatchObject({ typeAuto: 'position', typeId: 'siding-6', thickness: 7.1875, extSide: 'right', reverseLayers: true });
+    // A no-op edit changes nothing (generated foundation walls are not merged, so not rebuilt).
+    const before = JSON.stringify(s.data);
+    s.commit(() => {});
+    expect(JSON.stringify(s.data)).toBe(before);
+    // Undo takes the merge back in one step.
+    s.undo();
+    expect(s.wallsOn('L1').filter((w) => w.a.x === 480 && w.b.x === 480)).toHaveLength(3);
   });
 
-  it('turns each fixture split at its T-junctions into its whole form, which then stays as it is', async () => {
+  it('turns each fixture split at its T-junctions into its whole form when merging is asked at every joint, which then stays as it is', async () => {
     await loadAllRegistries();
     for (const name of Object.keys(FIXTURES)) {
       const whole = new PlanStore();
       whole.load(wholeForm(FIXTURES[name]()));
-      setAutoMergeCollinearWalls(true);
-      try {
-        const merged = new PlanStore();
-        merged.load(FIXTURES[name]());
-        // The walls drawn; the foundation rebuilt along the way is not always cut where the whole form's is.
-        expect({ name, walls: walls(merged) }).toEqual({ name, walls: walls(whole) });
-        const before = JSON.stringify(merged.data);
-        merged.commit(() => {});
-        expect({ name, same: JSON.stringify(merged.data) === before }).toEqual({ name, same: true });
-      } finally {
-        setAutoMergeCollinearWalls(false);
-      }
+      const merged = new PlanStore();
+      merged.load(FIXTURES[name]());
+      merged.commit((d) => requestEveryJoint(d));
+      // The walls drawn; the foundation rebuilt along the way is not always cut where the whole form's is.
+      expect({ name, walls: walls(merged) }).toEqual({ name, walls: walls(whole) });
+      const before = JSON.stringify(merged.data);
+      merged.commit(() => {});
+      expect({ name, same: JSON.stringify(merged.data) === before }).toEqual({ name, same: true });
     }
   });
 });

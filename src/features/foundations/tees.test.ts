@@ -9,9 +9,9 @@ import { describe, expect, it } from 'vitest';
 import { buildScene } from '../../core/build3d';
 import { DrawingBuilder, type Prim } from '../../core/drawing';
 import { closestOnSegment, type Vec2 } from '../../core/geometry';
-import { addLevel, addWall, emptyPlan, moveJoint, PlanStore, setAutoMergeCollinearWalls, type Opening, type PlanData, type Wall } from '../../core/model';
+import { addLevel, addWall, emptyPlan, moveJoint, PlanStore, type Opening, type PlanData, type Wall } from '../../core/model';
 import { drawers, propsProviders, type Field, type PropSection } from '../../core/registry';
-import { addSplitWall, bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, requestEveryJoint, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import { buildAnchorWorld, resolveAnchor } from '../annotations/anchors';
 import { footingOutlines, footingPolygon, outsideSides } from './build3d';
 import { foundationEstimate } from './estimate';
@@ -224,17 +224,13 @@ describe('foundations in the split and whole forms of the T fixtures', () => {
     expect(rest(whole)).toEqual(rest(split));
   });
 
-  it('a split fixture loaded with Auto Merge Collinear Walls gets the whole form’s foundation', async () => {
+  it('a split fixture merged by Auto Merge Collinear Walls (asked at every joint) gets the whole form’s foundation', async () => {
     for (const name of Object.keys(FIXTURES)) {
       const { whole } = await bothForms(FIXTURES[name]);
-      setAutoMergeCollinearWalls(true);
-      try {
-        const merged = new PlanStore();
-        merged.load(FIXTURES[name]());
-        expect({ name, ...outputs(merged) }).toEqual({ name, ...outputs(whole) });
-      } finally {
-        setAutoMergeCollinearWalls(false);
-      }
+      const merged = new PlanStore();
+      merged.load(FIXTURES[name]());
+      merged.commit((d) => requestEveryJoint(d));
+      expect({ name, ...outputs(merged) }).toEqual({ name, ...outputs(whole) });
     }
   });
 });

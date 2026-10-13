@@ -1480,7 +1480,8 @@ export function importIfc(text: string): IfcImportResult {
     if (w.guid) extra.ifcGuid = w.guid;
     if (w.typeId) extra.typeId = w.typeId;
     if (w.reverseLayers) extra.reverseLayers = true;
-    const pieces = addWallPieces(plan, levelId(w.storey), w.a, w.b, Math.round(w.thickness * 1000) / 1000, Math.round(w.height * 1000) / 1000, extra);
+    // Imported walls stay as the file has them: nothing merges (Auto Merge Collinear Walls merges where an edit joins walls).
+    const pieces = addWallPieces(plan, levelId(w.storey), w.a, w.b, Math.round(w.thickness * 1000) / 1000, Math.round(w.height * 1000) / 1000, extra, { merge: false });
     if (pieces.length) wallCount++;
   }
   if (wallTypeMap.size) plan.wallTypes = [...wallTypeMap.values()];

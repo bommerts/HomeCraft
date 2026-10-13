@@ -163,6 +163,12 @@ export interface PlanSettings {
   northAngle: number;
   latitude: number;
   longitude: number;
+  /**
+   * General Wall Defaults > Auto Merge Collinear Walls (Chief, on when
+   * absent): collinear walls of identical specifications that an edit joins
+   * end to end become one wall (requestWallMerge). False keeps them apart.
+   */
+  autoMergeCollinearWalls?: boolean;
 }
 
 export interface PlanData {
@@ -495,7 +501,14 @@ export class PlanStore {
     this.loadListeners.push(fn);
   }
 
+  /** Walls merged by the normalization under way (dropped id -> kept id), reported with the next change. */
+  private merging = new Map<string, string>();
+  /** Walls merged by the change just reported (see wallMergedInto). */
+  private merged = new Map<string, string>();
+
   private emit(keys: Iterable<string> | null = null): void {
+    this.merged = this.merging;
+    this.merging = new Map();
     this.derivedCache.clear();
     this.revision += 1;
     if (keys) for (const k of keys) this.keyRevisions.set(k, this.revision);
@@ -513,6 +526,18 @@ export class PlanStore {
     if (this.unknownRevision > revision || revision < 0) return 'all';
     const out = new Set<string>();
     for (const [k, r] of this.keyRevisions) if (r > revision) out.add(k);
+    return out;
+  }
+
+  /**
+   * The wall that wall `id` became part of when Auto Merge Collinear Walls
+   * merged it in the change just reported to the listeners (through a chain
+   * of merges, the wall kept in the end), or undefined. A selection, or a
+   * tool holding a new wall's id, follows the wall this way.
+   */
+  wallMergedInto(id: string): string | undefined {
+    let out: string | undefined;
+    for (let next = this.merged.get(id); next !== undefined && next !== out; next = this.merged.get(next)) out = next;
     return out;
   }
 
@@ -561,6 +586,7 @@ export class PlanStore {
     for (const [k, json] of snap) next[k] = JSON.parse(json);
     this.data = { ...(next as unknown as PlanData), ...keep };
     this.current = snap;
+    this.merging = new Map();
     this.derivedCache.clear();
   }
 
@@ -894,6 +920,8 @@ export class PlanStore {
     this.data = data;
     this.loadedVersion = Number.isFinite(version) ? version : 2;
     this.current = null;
+    // Nothing merges on load: older plans keep the walls they were saved with.
+    mergeRequests.delete(data);
     this.normalize();
     this.undoStack = [];
     this.redoStack = [];
@@ -1162,20 +1190,27 @@ export class PlanStore {
    * can run after ones that follow the walls (foundation, roof, room tags).
    * When the normalizers changed any wall, the pass runs again (at most
    * three passes) so the plan is settled within this edit, not the next one.
-   * Walls merged in the last pass get one more pass of the normalizers
-   * (without merging), so nothing is left for the next edit to settle.
+   * Each pass ends merging walls at the joints the edit asked for (Auto
+   * Merge Collinear Walls, requestWallMerge); walls merged in the last pass
+   * get one more pass of the normalizers (without merging), so nothing is
+   * left for the next edit to settle. The requests are dropped at the end.
    */
   private normalize(): void {
-    let merged = false;
-    for (let pass = 0; pass < 3; pass++) {
-      const before = wallSignature(this.data);
-      merged = this.normalizePass(true);
-      if (wallSignature(this.data) === before) return;
+    const d = this.data;
+    try {
+      let merged = false;
+      for (let pass = 0; pass < 3; pass++) {
+        const before = wallSignature(this.data);
+        merged = this.normalizePass(true);
+        if (wallSignature(this.data) === before) return;
+      }
+      if (merged) this.normalizePass(false);
+    } finally {
+      mergeRequests.delete(d);
     }
-    if (merged) this.normalizePass(false);
   }
 
-  /** One pass of normalization; true when it merged walls (Auto Merge, when `merge`). */
+  /** One pass of normalization; true when it merged walls (at the requested joints, when `merge`). */
   private normalizePass(merge: boolean): boolean {
     const d = this.data;
     restackLevels(d.levels);
@@ -1211,7 +1246,19 @@ export class PlanStore {
     // Merging comes last: the comparison reads specification fields the
     // feature normalizers fill (a new wall's Wall Type...). A merge changes
     // the walls, so normalize() runs another pass over the merged walls.
-    if (!merge || !autoMergeWalls || !mergeCollinearWalls(d).length) return false;
+    const asked = merge ? mergeRequests.get(d) : undefined;
+    if (!asked?.length || !autoMergeOn(d.settings)) return false;
+    const mine = (r: MergeRequest, w: Wall): boolean => !r.walls || r.walls.has(w.id);
+    const merges = mergeCollinearWalls(d, {
+      at: (p, levelId) => asked.some((r) => r.levelId === levelId && samePoint(r.p, p)),
+      joint: (p, levelId, _others, [p1, p2]) => asked.some((r) => r.levelId === levelId && samePoint(r.p, p) && (mine(r, p1) || mine(r, p2))),
+      // A wall an edit drew or moved goes on as the wall it became part of, for the next joint along it.
+      merged: (m) => {
+        for (const r of asked) if (r.walls?.has(m.droppedId)) r.walls.add(m.kept.id);
+      },
+    });
+    if (!merges.length) return false;
+    for (const m of merges) this.merging.set(m.droppedId, m.kept.id);
     this.derivedCache.clear();
     return true;
   }
@@ -1293,25 +1340,54 @@ function removeDuplicateWalls(d: PlanData): void {
   }
 }
 
-/**
- * Run mergeCollinearWalls after every edit, after the feature normalizers
- * (Chief's "Auto Merge Collinear Walls", General Wall Defaults). Off for now:
- * merging must only happen at the joints an edit just made (an Add Break
- * break stays until its end is dragged away and back), and the features
- * that keep wall ids need merge hooks first. Walls already stay whole at
- * T-junctions (addWallPieces), which core geometry and the features handle
- * (PlanStore.wallStretches, teeStems).
- */
-let autoMergeWalls = false;
-export function setAutoMergeCollinearWalls(on: boolean): void {
-  autoMergeWalls = on;
+/** A joint an edit asked Auto Merge Collinear Walls to merge at (requestWallMerge). */
+interface MergeRequest {
+  levelId: string;
+  p: Vec2;
+  /** The walls the edit drew or moved there: one of the two merging must be one of them (null: any two). */
+  walls: Set<string> | null;
+}
+const mergeRequests = new WeakMap<PlanData, MergeRequest[]>();
+
+/** Is Auto Merge Collinear Walls on (General Wall Defaults; on unless turned off)? */
+export function autoMergeOn(settings: Pick<PlanSettings, 'autoMergeCollinearWalls'>): boolean {
+  return settings.autoMergeCollinearWalls !== false;
 }
 
-/** Told when normalization merges wall `droppedId` into `kept` (see registerWallMergeHook). */
+/**
+ * Ask Auto Merge Collinear Walls (Chief, General Wall Defaults) to merge the
+ * walls that meet end to end at p on a level, from inside a commit or a drag
+ * preview: the edit joined them there (Chief: walls whose ends snap together
+ * with "identical specifications and are collinear ... merge to become a
+ * single wall"). `walls` are the walls the edit drew or moved there: one of
+ * the two must be one of them (so a wall drawn to a break between two others
+ * leaves it; default: any two walls meeting there). New walls
+ * (addWallPieces), a dragged or moved wall end, a moved wall and Fix Wall
+ * Connections ask at the ends they make. The store merges at the end of
+ * normalization, after the feature normalizers, with mergeCollinearWalls'
+ * checks, and then forgets the requests. Nothing else merges walls: a break
+ * made by Add Break, Break Wall or a wall drawn across another, an imported
+ * plan and a plan loaded from a file keep their walls apart until an edit
+ * joins them again (Chief, Removing Wall Breaks: drag the end at the break
+ * away and back).
+ */
+export function requestWallMerge(d: PlanData, levelId: string, p: Vec2, walls?: Iterable<string>): void {
+  let list = mergeRequests.get(d);
+  if (!list) mergeRequests.set(d, (list = []));
+  const ids = walls ? new Set(walls) : null;
+  const r = list.find((x) => x.levelId === levelId && samePoint(x.p, p));
+  if (!r) list.push({ levelId, p: { x: p.x, y: p.y }, walls: ids });
+  else if (!ids) r.walls = null;
+  else if (r.walls) for (const id of ids) r.walls.add(id);
+}
+
+/** Told when walls merge: wall `dropped` became part of `kept` (see registerWallMergeHook). */
 export interface WallMerge {
   kept: Wall;
+  /** The wall merged into `kept` (no longer in the plan), as it was: its end a is where `kept` ended. */
+  dropped: Wall;
   droppedId: string;
-  /** Distance along `kept` (from its end a) where the dropped wall started. */
+  /** Distance along `kept` (from its end a) where the dropped wall started: its length before the merge. */
   shift: number;
 }
 const wallMergeHooks: ((d: PlanData, m: WallMerge) => void)[] = [];
@@ -1321,7 +1397,11 @@ const wallMergeHooks: ((d: PlanData, m: WallMerge) => void)[] = [];
  * wall (Chief: Connecting Walls [M p.388], Aligning Collinear Walls [M p.405]),
  * also where other walls meet them from one side (a T-junction). Openings and
  * painted faces move over automatically; a feature that keeps its own
- * references to wall ids (and distances along walls) re-homes them here.
+ * references to wall ids (and distances along walls) re-homes them here. The
+ * hook runs with the merged wall in the plan and the dropped one gone; the
+ * dropped wall's painted faces (equal to the kept wall's, or ones a
+ * specification hook left out of the comparison) are still there, and those
+ * no hook moved are dropped after the hooks.
  */
 export function registerWallMergeHook(fn: (d: PlanData, m: WallMerge) => void): void {
   wallMergeHooks.push(fn);
@@ -1332,11 +1412,14 @@ const wallMergeSpecs: ((w: Wall, spec: Record<string, unknown>) => boolean | voi
 /**
  * Say what "identical specifications" means when collinear walls merge.
  * `fn` gets a wall and its specification (a copy of its fields but id, a,
- * b and the top heights) and may delete or replace fields a normalizer
- * works out from where the wall is (a Wall Type chosen by position): those
- * are worked out again for the merged wall, so only what the user chose is
- * compared. Returning false keeps the wall from merging at all (walls a
- * feature generates and keeps in step itself).
+ * b and the top heights; `materials`: its painted faces by slot, when it
+ * has any; `layer`: the layer it was put on, when it was) and may delete or
+ * replace what a normalizer works out from where the wall is (a Wall Type
+ * chosen by position): those are worked out again for the merged wall, so
+ * only what the user chose is compared. A slot left out of `materials` is
+ * moved by the feature's merge hook, or dropped. Returning false keeps the
+ * wall from merging at all (walls a feature generates and keeps in step
+ * itself).
  */
 export function registerWallMergeSpec(fn: (w: Wall, spec: Record<string, unknown>) => boolean | void): void {
   wallMergeSpecs.push(fn);
@@ -1344,16 +1427,18 @@ export function registerWallMergeSpec(fn: (w: Wall, spec: Record<string, unknown
 
 /**
  * The specification of a wall (everything but its id, position and top
- * heights, as registerWallMergeSpec leaves it), for "identical
- * specifications"; null when it never merges. Tops are compared by
- * sameSlope: a raked wall split in two still slopes as one.
+ * heights, with its painted faces and layer, as registerWallMergeSpec leaves
+ * it), for "identical specifications"; null when it never merges. Tops are
+ * compared by sameSlope: a raked wall split in two still slopes as one.
  */
-function wallSpecKey(w: Wall): string | null {
+function wallSpecKey(w: Wall, slots: [string, string][], layer: string | undefined): string | null {
   const rec = w as unknown as Record<string, unknown>;
   const spec: Record<string, unknown> = {};
   for (const k of Object.keys(rec)) {
     if (k !== 'id' && k !== 'a' && k !== 'b' && k !== 'height' && k !== 'heightB' && rec[k] !== undefined) spec[k] = rec[k];
   }
+  if (slots.length) spec.materials = Object.fromEntries(slots);
+  if (layer !== undefined) spec.layer = layer;
   for (const fn of wallMergeSpecs) {
     try {
       if (fn(w, spec) === false) return null;
@@ -1382,11 +1467,17 @@ function sameSlope(p1: Wall, L1: number, p2: Wall, L2: number): boolean {
 /** Which joints mergeCollinearWalls may merge at. */
 export interface MergeOptions {
   /**
-   * Accept the joint `p` on a level, where `others` are the walls other than
-   * the two pieces ending there (T stems). Default: every joint. Auto Merge
-   * passes the joints an edit asked for; the parity fixtures only T joints.
+   * Accept the joint `p` on a level, where `pair` would merge (the wall
+   * ending there, which is kept, and the one starting there) and `others`
+   * are the other walls ending there (T stems). Default: every joint. Auto
+   * Merge passes the joints an edit asked for; the parity fixtures only T
+   * joints.
    */
-  joint?: (p: Vec2, levelId: string, others: Wall[]) => boolean;
+  joint?: (p: Vec2, levelId: string, others: Wall[], pair: [Wall, Wall]) => boolean;
+  /** A quick test of a joint before the walls meeting there are compared (Auto Merge: is it a joint asked for?). */
+  at?: (p: Vec2, levelId: string) => boolean;
+  /** Told of each merge as it is made (before the merge hooks). */
+  merged?: (m: WallMerge) => void;
 }
 
 /**
@@ -1398,17 +1489,27 @@ export interface MergeOptions {
  *
  * The first wall (whose end b is the joint) is kept and stretched to the
  * second's end b; the second's openings move to it with `shift` (the first
- * wall's length) added to their offsets, its painted faces are dropped (they
- * equal the first's) and the merge hooks are told. Run it after the feature
- * normalizers: they fill specification fields that the comparison reads (a
- * new wall's Wall Type); registerWallMergeSpec leaves out the fields they
- * work out from position, and walls that never merge. Returns the merges in
- * the order they were made.
+ * wall's length) added to their offsets, the merge hooks are told (with the
+ * second wall already out of the plan) and its painted faces and layer are
+ * dropped (they equal the first's, or a hook moved them). Run it after the
+ * feature normalizers: they fill specification fields that the comparison
+ * reads (a new wall's Wall Type); registerWallMergeSpec leaves out the fields
+ * they work out from position, and walls that never merge. Returns the
+ * merges in the order they were made.
  */
 export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallMerge[] {
   const merges: WallMerge[] = [];
   if (d.walls.length < 2) return merges;
+  const layers = (d as PlanData & { objectLayers?: Record<string, string> }).objectLayers;
+  /** Painted slots of every entity, by id (refreshed for a kept wall after its merge hooks). */
   const slots = new Map<string, [string, string][]>();
+  const slotsOf = (id: string): [string, string][] => {
+    const prefix = `${id}:`;
+    return Object.entries(d.materials)
+      .filter(([k]) => k.startsWith(prefix))
+      .map(([k, m]): [string, string] => [k.slice(prefix.length), m])
+      .sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
+  };
   for (const [k, m] of Object.entries(d.materials)) {
     const i = k.indexOf(':');
     if (i <= 0) continue;
@@ -1417,28 +1518,24 @@ export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallM
     if (!list) slots.set(id, (list = []));
     list.push([k.slice(i + 1), m]);
   }
-  const slotKey = (id: string): string => JSON.stringify((slots.get(id) ?? []).sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)));
+  for (const list of slots.values()) list.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
   const specs = new Map<Wall, string | null>();
   const spec = (w: Wall): string | null => {
     let s = specs.get(w);
-    if (s === undefined) {
-      const key = wallSpecKey(w);
-      specs.set(w, (s = key === null ? null : `${key}|${slotKey(w.id)}`));
-    }
+    if (s === undefined) specs.set(w, (s = wallSpecKey(w, slots.get(w.id) ?? [], layers?.[`wall:${w.id}`])));
     return s;
   };
   const index = new WallEndIndex();
   for (const w of d.walls) index.add(w);
   const dropped = new Set<string>();
-  let any = false;
   let changed = true;
   for (let guard = 0; changed && guard < 50; guard++) {
     changed = false;
-    for (const p1 of d.walls) {
+    for (const p1 of [...d.walls]) {
       if (dropped.has(p1.id)) continue;
       const J = p1.b;
       const L1 = dist(p1.a, J);
-      if (L1 < 1) continue;
+      if (L1 < 1 || (opts.at && !opts.at(J, p1.levelId))) continue;
       const u = scale(sub(J, p1.a), 1 / L1);
       const at = index.near(J).filter((w) => w !== p1 && !dropped.has(w.id) && w.levelId === p1.levelId);
       if (!at.length) continue;
@@ -1454,7 +1551,7 @@ export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallM
         return spec(w) === key && sameSlope(p1, L1, w, L2);
       });
       if (!p2) continue;
-      if (opts.joint && !opts.joint(J, p1.levelId, at.filter((o) => o !== p2))) continue;
+      if (opts.joint && !opts.joint(J, p1.levelId, at.filter((o) => o !== p2), [p1, p2])) continue;
       // Other walls ending here must all come from one side (a T), not both (a crossing).
       let side = 0;
       let ok = true;
@@ -1481,6 +1578,7 @@ export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallM
         return closestOnSegment(J, w.a, w.b).d < ON_LINE;
       });
       if (through) continue;
+      const was = clone(p2);
       index.remove(p1, [J]);
       index.remove(p2);
       p1.b = { ...p2.b };
@@ -1490,15 +1588,15 @@ export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallM
       else delete (p1 as RakedWall).heightB;
       index.add(p1, [p1.b]);
       dropped.add(p2.id);
+      d.walls.splice(d.walls.indexOf(p2), 1);
       for (const o of d.openings) {
         if (o.wallId !== p2.id) continue;
         o.wallId = p1.id;
         o.offset += L1;
       }
-      const prefix = `${p2.id}:`;
-      for (const k of Object.keys(d.materials)) if (k.startsWith(prefix)) delete d.materials[k];
-      const m: WallMerge = { kept: p1, droppedId: p2.id, shift: L1 };
+      const m: WallMerge = { kept: p1, dropped: was, droppedId: p2.id, shift: L1 };
       merges.push(m);
+      opts.merged?.(m);
       for (const fn of wallMergeHooks) {
         try {
           fn(d, m);
@@ -1506,11 +1604,15 @@ export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallM
           console.error('A wall merge hook failed', err);
         }
       }
-      any = true;
+      const prefix = `${p2.id}:`;
+      for (const k of Object.keys(d.materials)) if (k.startsWith(prefix)) delete d.materials[k];
+      if (layers) delete layers[`wall:${p2.id}`];
+      // A hook may have moved painted faces over (parts of a side facing one room): compare them anew.
+      slots.set(p1.id, slotsOf(p1.id));
+      specs.delete(p1);
       changed = true;
     }
   }
-  if (any) d.walls = d.walls.filter((w) => !dropped.has(w.id));
   return merges;
 }
 
@@ -1812,6 +1914,10 @@ const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000, y: Math.r
  * again, except a Room Divider's: an invisible wall gives way to a new wall
  * of another kind drawn along it (the stretch they share becomes the new
  * wall). A raked top (`extra.heightB`) slopes on from piece to piece.
+ * The new pieces' ends ask Auto Merge Collinear Walls to merge them with a
+ * collinear wall of the same specification they continue (requestWallMerge;
+ * never where the new wall crosses another), unless `opts.merge` is false
+ * (walls imported, generated or pasted, which ask for themselves).
  * Returns the new pieces in order from a to b (none if all was covered).
  */
 export function addWallPieces(
@@ -1822,6 +1928,7 @@ export function addWallPieces(
   thickness: number,
   height: number,
   extra: Partial<Wall> = {},
+  opts: { merge?: boolean } = {},
 ): Wall[] {
   const make = (p: Vec2, q: Vec2): Wall => ({ ...clone(extra), id: newId('w'), levelId, a: { ...p }, b: { ...q }, thickness, height });
   const L = dist(a, b);
@@ -1834,6 +1941,8 @@ export function addWallPieces(
   const u = scale(sub(b, a), 1 / L);
   const n = perp(u);
   const cuts: number[] = [0, L];
+  /** Where the new wall crosses another (an X): the pieces there never merge. */
+  const crossings: number[] = [];
   const covered: [number, number][] = [];
   const interior = (t: number): boolean => t > ON_LINE && t < L - ON_LINE;
   const newKind = extra.kind ?? 'wall';
@@ -1875,6 +1984,7 @@ export function addWallPieces(
       if (!interior(t)) continue;
       splitWall(d, w, p);
       cuts.push(t);
+      crossings.push(t);
     }
   }
   cuts.sort((x, y) => x - y);
@@ -1899,6 +2009,8 @@ export function addWallPieces(
     }
     d.walls.push(w);
     out.push(w);
+    if (opts.merge === false) continue;
+    for (const t of [ts[i], ts[i + 1]]) if (!crossings.some((x) => Math.abs(x - t) <= ON_LINE)) requestWallMerge(d, levelId, at(t), [w.id]);
   }
   return out;
 }
@@ -1915,8 +2027,9 @@ export function addWall(
   thickness: number,
   height: number,
   extra: Partial<Wall> = {},
+  opts: { merge?: boolean } = {},
 ): Wall {
-  const pieces = addWallPieces(d, levelId, a, b, thickness, height, extra);
+  const pieces = addWallPieces(d, levelId, a, b, thickness, height, extra, opts);
   if (pieces.length) return pieces[0];
   const mid = scale(add(a, b), 0.5);
   return d.walls.find((w) => w.levelId === levelId && closestOnSegment(mid, w.a, w.b).d < ON_LINE)!;

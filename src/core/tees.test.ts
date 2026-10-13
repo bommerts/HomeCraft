@@ -21,8 +21,8 @@ import {
   registerWallEndSlideHook,
   registerWallMergeSpec,
   registerWallSplitHook,
+  requestWallMerge,
   samplePlan,
-  setAutoMergeCollinearWalls,
   splitWall,
   type PlanData,
   type Wall,
@@ -447,7 +447,7 @@ describe('mergeCollinearWalls', () => {
   });
 
   it('runs the normalizers once more over walls merged in the last pass', () => {
-    let active = true;
+    let active = false;
     const seen: number[] = [];
     registerNormalizer((d) => {
       if (!active) return;
@@ -464,13 +464,14 @@ describe('mergeCollinearWalls', () => {
       wall('stem', P(120, 0), P(120, 100)),
       wall('other', P(0, 200), P(0, 300)),
     ];
-    setAutoMergeCollinearWalls(true);
+    const s = load(d);
+    active = true;
     try {
-      const s = load(d);
+      // An edit joined the pieces there (Auto Merge Collinear Walls).
+      s.commit((x) => requestWallMerge(x, 'L1', P(120, 0)));
       expect(seen).toEqual([4, 4, 4, 3]);
       expect(s.data.walls.map((w) => w.id)).toEqual(['a1', 'stem', 'other']);
     } finally {
-      setAutoMergeCollinearWalls(false);
       active = false;
     }
   });
@@ -482,14 +483,14 @@ describe('mergeCollinearWalls', () => {
     });
     const d = emptyPlan();
     d.walls = [wall('a1', P(0, 0), P(120, 0), { testType: 'ext' } as Partial<Wall>), wall('a2', P(120, 0), P(240, 0)), wall('stem', P(120, 0), P(120, 100))];
+    const s = load(d);
+    expect(s.data.walls).toHaveLength(3);
     fill = true;
-    setAutoMergeCollinearWalls(true);
     try {
-      const s = load(d);
+      s.commit((x) => requestWallMerge(x, 'L1', P(120, 0)));
       expect(s.data.walls.map((w) => w.id)).toEqual(['a1', 'stem']);
       expect(s.wall('a1')!.b).toEqual(P(240, 0));
     } finally {
-      setAutoMergeCollinearWalls(false);
       fill = false;
     }
   });
