@@ -1726,6 +1726,7 @@ const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000, y: Math.r
  * and stretches already covered by a collinear wall are not added again,
  * except a Room Divider's: an invisible wall gives way to a new wall of
  * another kind drawn along it (the stretch they share becomes the new wall).
+ * A raked top (`extra.heightB`) slopes on from piece to piece.
  * Returns the new pieces in order from a to b (none if all was covered).
  */
 export function addWallPieces(
@@ -1790,11 +1791,21 @@ export function addWallPieces(
   for (const t of cuts) if (!ts.length || t - ts[ts.length - 1] > ON_LINE) ts.push(t);
   ts[ts.length - 1] = L;
   const at = (t: number): Vec2 => (t <= 0 ? { ...a } : t >= L ? { ...b } : round3(add(a, scale(u, t))));
+  // A raked top (`heightB`, the top at b) is cut at its height where the wall is broken, as splitWall does.
+  const hb = (extra as Partial<RakedWall>).heightB;
+  const raked = typeof hb === 'number' && Number.isFinite(hb) && Math.abs(hb - height) > 0.01;
+  const top = (t: number): number => (t <= 0 ? height : t >= L ? hb! : Math.round((height + ((hb! - height) * t) / L) * 1000) / 1000);
   const out: Wall[] = [];
   for (let i = 0; i + 1 < ts.length; i++) {
     const mid = (ts[i] + ts[i + 1]) / 2;
     if (covered.some(([lo, hi]) => mid > lo && mid < hi)) continue;
     const w = make(at(ts[i]), at(ts[i + 1]));
+    if (raked) {
+      w.height = top(ts[i]);
+      const end = top(ts[i + 1]);
+      if (Math.abs(end - w.height) > 0.01) (w as RakedWall).heightB = end;
+      else delete (w as RakedWall).heightB;
+    }
     d.walls.push(w);
     out.push(w);
   }

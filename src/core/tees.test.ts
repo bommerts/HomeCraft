@@ -11,6 +11,7 @@ import { getApp } from './app';
 import { add, dist, pointInPolygon, scale, sub, norm, perp, type Vec2 } from './geometry';
 import {
   addWall,
+  addWallPieces,
   clone,
   emptyPlan,
   mergeCollinearWalls,
@@ -327,6 +328,27 @@ describe('splitWall', () => {
     flat.walls = [wall('f', P(0, 0), P(240, 0))];
     const piece = splitWall(flat, flat.walls[0], P(60, 0)) as Raked;
     expect('heightB' in piece || 'heightB' in flat.walls[0]).toBe(false);
+  });
+
+  it('cuts the raked top of a new wall broken where walls tee into or cross it, so its pieces merge back', () => {
+    const d = emptyPlan();
+    addWall(d, 'L1', P(60, 0), P(60, 120), 4.5, 96);
+    addWall(d, 'L1', P(180, -60), P(180, 60), 4.5, 96);
+    // As a pasted or imported raked wall is added: its top runs from `height` at a to heightB at b.
+    const pieces = addWallPieces(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 } as Partial<Wall>) as Raked[];
+    expect(pieces.map((w) => [w.a.x, w.b.x, w.height, w.heightB])).toEqual([
+      [0, 60, 96, 108],
+      [60, 180, 108, 132],
+      [180, 240, 132, 144],
+    ]);
+    // The crossed wall is split; the tee'd one is not. The new wall's pieces merge at the T, not at the crossing.
+    expect(mergeCollinearWalls(d).map((m) => [m.kept.id, m.shift])).toEqual([[pieces[0].id, 60]]);
+    const merged = d.walls.find((w) => w.id === pieces[0].id) as Raked;
+    expect([merged.a, merged.b, merged.height, merged.heightB]).toEqual([P(0, 0), P(180, 0), 96, 132]);
+    // A level wall's pieces stay level.
+    const flat = emptyPlan();
+    addWall(flat, 'L1', P(60, 0), P(60, 120), 4.5, 96);
+    for (const w of addWallPieces(flat, 'L1', P(0, 0), P(240, 0), 6, 96)) expect('heightB' in w).toBe(false);
   });
 
   it('tells the split hooks which pieces cover which part of the old wall', () => {
