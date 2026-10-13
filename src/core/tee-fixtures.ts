@@ -55,7 +55,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { App } from './app';
 import { setApp } from './app';
-import { add, closestOnSegment, cross, dist, dot, norm, scale, sub, teePoints, type Vec2 } from './geometry';
+import { add, closestOnSegment, cross, dist, dot, norm, samePoint, scale, sub, teePoints, type Vec2 } from './geometry';
 import { LocalPrefs } from './prefs';
 import {
   addLevel,
@@ -66,7 +66,7 @@ import {
   newId,
   PlanStore,
   samplePlan,
-  splitAtPoint,
+  splitWall,
   type OpeningKind,
   type Opening,
   type PlanData,
@@ -87,6 +87,15 @@ const H = 96;
 // Building fixtures
 
 const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000 });
+
+/** Split each wall on the level whose middle p lands on, there (as addWall did at a T; only for addSplitWall). */
+function splitAtPoint(d: PlanData, p: Vec2, levelId: string): void {
+  for (const w of [...d.walls]) {
+    if (w.levelId !== levelId || samePoint(w.a, p) || samePoint(w.b, p)) continue;
+    const c = closestOnSegment(p, w.a, w.b);
+    if (c.d < 0.5) splitWall(d, w, c.point);
+  }
+}
 
 /**
  * Add a wall as addWall did before walls stayed whole at T-junctions, to

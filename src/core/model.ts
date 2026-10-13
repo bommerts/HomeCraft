@@ -1792,19 +1792,6 @@ export function splitWall(d: PlanData, wall: Wall, p: Vec2): Wall | null {
   return second;
 }
 
-/**
- * Split each wall on the level whose middle p lands on, there. Walls that
- * meet at a T need no split (they stay whole, as in Chief: see addWallPieces).
- */
-export function splitAtPoint(d: PlanData, p: Vec2, levelId: string, exceptIds: string[] = []): void {
-  for (const w of [...d.walls]) {
-    if (w.levelId !== levelId || exceptIds.includes(w.id)) continue;
-    if (samePoint(w.a, p) || samePoint(w.b, p)) continue;
-    const c = closestOnSegment(p, w.a, w.b);
-    if (c.d < 0.5) splitWall(d, w, c.point);
-  }
-}
-
 /** Copy the painted surface overrides of one entity ("<fromId>:<slot>") to another id. */
 export function copyMaterialOverrides(d: PlanData, fromId: string, toId: string): void {
   const prefix = `${fromId}:`;
