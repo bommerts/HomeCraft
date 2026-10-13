@@ -10,10 +10,11 @@ import '../walls/index';
 import './index';
 import '../openings/index';
 import { add, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { addLevel, emptyPlan, PlanStore, type PlanData } from '../../core/model';
+import { addLevel, addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import { entityTypes, propsProviders, type Field } from '../../core/registry';
 import { addSplitWall, bothForms, deckPlan, ellPlan, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
-import { faceSpans, paintedFace, parseSection, sectionKey } from './faces';
+import { buildNewFloor, exteriorParts } from '../levels/logic';
+import { faceSpans, paintedFace, parseSection, roomFaceKey, sectionKey } from './faces';
 import { dividerCeilings, roomCeilingHeight, roomWallFaces } from './index';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -226,6 +227,38 @@ describe('rooms of whole walls at T-junctions', () => {
     expect(shown(split).length).toBeGreaterThan(0);
     expect(shown(whole)).toEqual(shown(split));
     expect(whole.data.roomTags.length).toBe(split.data.roomTags.length + 1);
+  });
+
+  it('pastes a wall, or derives a floor from it, with the paint its side shows toward a room as the side’s paint', () => {
+    // A 40' x 20' box with a wall from top to bottom at x = 160; the top wall's inside looks into rooms r1 and r2, and
+    // r2's part (the longer) is painted.
+    const d = emptyPlan();
+    const pts = [P(0, 0), P(480, 0), P(480, 240), P(0, 240)];
+    for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    addWall(d, 'L1', P(160, 0), P(160, 240), 4.5, 96);
+    d.roomTags = [
+      { id: 'r1', levelId: 'L1', at: P(80, 120) },
+      { id: 'r2', levelId: 'L1', at: P(320, 120) },
+    ];
+    const s = new PlanStore();
+    s.load(d);
+    const top = s.wallsOn('L1').find((w) => w.a.y === 0 && w.b.y === 0)!;
+    const inside = faceSpans(s, top, 'left').some((sp) => sp.room?.id === 'r2') ? 'left' : 'right';
+    s.commit((x) => void (x.materials[roomFaceKey(s, top, inside, 'r2')] = 'paint-sage'));
+    expect(s.data.materials[sectionKey(top.id, inside, 'r2')]).toBe('paint-sage');
+    const sides = (id: string): Record<string, string> => Object.fromEntries(Object.entries(s.data.materials).filter(([k]) => k.startsWith(`${id}:`)));
+    // Pasted 600" above, where it looks into no room.
+    const wallType = entityTypes.get('wall')!;
+    const clip = wallType.copy!(fixtureApp(s), top.id, [{ type: 'wall', id: top.id }]);
+    let pasted = '';
+    s.commit((x) => void (pasted = wallType.paste!(x, clip, 'L1', P(0, -600))!));
+    expect(sides(pasted)).toEqual({ [`${pasted}:${inside}`]: 'paint-sage' });
+    s.undo();
+    // Floor 2 derived from Floor 1: its top wall.
+    let L2 = '';
+    s.commit((x) => void (L2 = buildNewFloor(x, { deriveFrom: 'L1' }, exteriorParts(s, 'L1')).id));
+    const upper = s.wallsOn(L2).find((w) => w.a.y === 0 && w.b.y === 0)!;
+    expect(sides(upper.id)).toEqual({ [`${upper.id}:${inside}`]: 'paint-sage' });
   });
 
   it('drops a section with its wall or its room', () => {

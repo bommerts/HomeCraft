@@ -17,6 +17,7 @@
 import { samePoint, type Vec2 } from '../../core/geometry';
 import { copyMaterialOverrides, newId, nonExteriorWallKinds, requestWallMerge, restackLevels, type Level, type PlanData, type PlanStore, type Room, type Wall } from '../../core/model';
 import { roomKind } from '../../core/registry';
+import { faceSpans, paintedFace, parseSection, type FaceSpan, type WallSide } from '../rooms/faces';
 
 /** "Floor 3" style names (renumbered automatically); anything else was named by hand. */
 const AUTO_NAME = /^Floor \d+$/;
@@ -51,6 +52,16 @@ export interface NewFloorOptions {
   floorThickness?: number;
 }
 
+/** A wall a derived floor copies (exteriorParts): a wall, or the part of one that is exterior. */
+export interface ExteriorPart extends Wall {
+  /**
+   * The paint each side shows along the part (its longest face there): paint
+   * on the part of a side that looks into one room (a section) becomes the
+   * copy's side paint, since the copy looks into none of those rooms.
+   */
+  faces?: Partial<Record<WallSide, string>>;
+}
+
 /** Room kinds that count as outside (Chief: a wall that defines an exterior room is an exterior wall), as for Wall Types. */
 const OUTDOOR_KINDS = new Set(['exterior', 'porch']);
 
@@ -62,9 +73,9 @@ const OUTDOOR_KINDS = new Set(['exterior', 'porch']);
  * only that part is copied (consecutive exterior stretches facing out the
  * same way stay one wall). Parts keep the wall's id, for its painted faces.
  */
-export function exteriorParts(store: PlanStore, levelId: string): Wall[] {
+export function exteriorParts(store: PlanStore, levelId: string): ExteriorPart[] {
   const indoor = (r: Room | null): boolean => !!r && !OUTDOOR_KINDS.has(roomKind(r));
-  const out: Wall[] = [];
+  const out: ExteriorPart[] = [];
   for (const w of store.wallsOn(levelId)) {
     if (nonExteriorWallKinds.has(w.kind ?? 'wall')) continue;
     const list = (store.wallStretches(levelId).get(w.id) ?? []).filter((st) => indoor(st.left) !== indoor(st.right));
@@ -77,7 +88,26 @@ export function exteriorParts(store: PlanStore, levelId: string): Wall[] {
       if (last && last.outside === outside && Math.abs(st.s0 - last.s1) < 0.01) Object.assign(last, { s1: st.s1, b: st.b });
       else runs.push({ s0: st.s0, s1: st.s1, a: st.a, b: st.b, outside });
     }
-    for (const r of runs) out.push(r.s0 < 0.01 && r.s1 > L - 0.01 ? w : { ...w, a: { ...r.a }, b: { ...r.b } });
+    for (const r of runs) {
+      const whole = r.s0 < 0.01 && r.s1 > L - 0.01;
+      out.push({ ...w, a: { ...(whole ? w.a : r.a) }, b: { ...(whole ? w.b : r.b) }, faces: shownFaces(store, w, r.s0, r.s1) });
+    }
+  }
+  return out;
+}
+
+/** The paint each side of wall w shows along s0..s1 (from end a): that of its longest face there. */
+function shownFaces(store: PlanStore, w: Wall, s0: number, s1: number): Partial<Record<WallSide, string>> {
+  const out: Partial<Record<WallSide, string>> = {};
+  for (const side of ['left', 'right'] as const) {
+    let best: FaceSpan | null = null;
+    let most = 0;
+    for (const sp of faceSpans(store, w, side)) {
+      const len = Math.min(sp.f1, s1) - Math.max(sp.f0, s0);
+      if (len > most) [best, most] = [sp, len];
+    }
+    const m = best ? paintedFace(store.data, w.id, side, best.room?.id ?? null) : store.data.materials[`${w.id}:${side}`];
+    if (m) out[side] = m;
   }
   return out;
 }
@@ -89,7 +119,7 @@ export function exteriorParts(store: PlanStore, levelId: string): Wall[] {
  * pieces of a wall split where another tees in (older plans: a wall not
  * copied ends there). A break between two walls (Add Break) stays.
  */
-function copyWalls(d: PlanData, walls: Wall[], levelId: string, height: number): number {
+function copyWalls(d: PlanData, walls: ExteriorPart[], levelId: string, height: number): number {
   const curveIds = new Map<string, string>();
   const copied = new Set(walls.map((w) => w.id));
   /** Do the copy of `w` and the copy ending beside it at p stand for one wall? */
@@ -98,7 +128,8 @@ function copyWalls(d: PlanData, walls: Wall[], levelId: string, height: number):
     d.walls.some((o) => o.levelId === w.levelId && !copied.has(o.id) && (samePoint(o.a, p) || samePoint(o.b, p)));
   for (const w of walls) {
     const id = newId('w');
-    const copy: Wall = { ...JSON.parse(JSON.stringify(w)), id, levelId, height };
+    const { faces, ...wall } = w;
+    const copy: Wall = { ...JSON.parse(JSON.stringify(wall)), id, levelId, height };
     // A derived wall is an ordinary wall of the upper type: no pony split,
     // no generated foundation, no raked top; concrete foundation walls
     // become framed walls.
@@ -118,8 +149,16 @@ function copyWalls(d: PlanData, walls: Wall[], levelId: string, height: number):
       copy.curve = { ...copy.curve, id: cid };
     }
     d.walls.push(copy);
-    // Painted faces (siding outside, paint inside) carry over to the new floor.
+    // Painted faces (siding outside, paint inside) carry over to the new floor, as the sides of the copy.
     copyMaterialOverrides(d, w.id, id);
+    if (faces) {
+      for (const side of ['left', 'right'] as const) {
+        for (const k of Object.keys(d.materials)) if (parseSection(k)?.wallId === id) delete d.materials[k];
+        const m = faces[side];
+        if (m) d.materials[`${id}:${side}`] = m;
+        else delete d.materials[`${id}:${side}`];
+      }
+    }
     for (const p of [w.a, w.b]) if (oneWall(w, p)) requestWallMerge(d, levelId, p, [id]);
   }
   return walls.length;

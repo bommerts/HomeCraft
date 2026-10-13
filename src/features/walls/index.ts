@@ -19,6 +19,7 @@ import { addWallPieces, clone, deleteWall, newId, registerNormalizer, registerWa
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { editPrefs, handlePixels } from '../../core/view-colors';
+import { faceSpans, paintedFace, type FaceSpan } from '../rooms/faces';
 import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, TurnedCorners, wallRun, wallsWithEndAt, type WallEnd } from './anchors';
 import { chainTool, newWallFields } from './chain';
 import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, minWallLength, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
@@ -741,10 +742,23 @@ registerEntityType({
     if (!w) return null;
     const d = app.store.data;
     const openings = clone(d.openings.filter((o) => o.wallId === id));
+    const materials = overridesOf(d, id);
+    // Paint on the part of a side that looks into one room (a section) is the copy's side paint, as the side shows
+    // it along its longest face: the copy looks into none of those rooms.
+    for (const side of ['left', 'right'] as const) {
+      const sections = Object.keys(materials).filter((slot) => slot.startsWith(`${side}@`));
+      if (!sections.length) continue;
+      let best: FaceSpan | null = null;
+      for (const sp of faceSpans(app.store, w, side)) if (!best || sp.f1 - sp.f0 > best.f1 - best.f0) best = sp;
+      const m = best ? paintedFace(d, id, side, best.room?.id ?? null) : materials[side];
+      for (const slot of sections) delete materials[slot];
+      if (m) materials[side] = m;
+      else delete materials[side];
+    }
     const clip: WallClip = {
       wall: clone(w),
       openings,
-      materials: overridesOf(d, id),
+      materials,
       openingMaterials: Object.fromEntries(openings.map((o) => [o.id, overridesOf(d, o.id)])),
     };
     return clip;
