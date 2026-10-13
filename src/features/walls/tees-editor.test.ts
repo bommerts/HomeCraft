@@ -299,6 +299,59 @@ describe('walls kept whole at T-junctions, as Chief draws them', () => {
     }
   });
 
+  it('Add Break breaks the selected wall where another tees in, never the wall teeing in', async () => {
+    // Clicks inside the top wall's body beside the partition, on either side of it: the top wall breaks at the T.
+    for (const at of [P(179, 2), P(181, 1.5), P(182, 3)]) {
+      const t = await drawn();
+      installEditTools(t.app);
+      const top = t.app.store.wallsOn(t.app.levelId).find((w) => w.a.y === 0 && w.b.y === 0)!;
+      t.app.select({ type: 'wall', id: top.id });
+      runEditTool(t.app, editTools.get('edit.addBreak')!, t.app.selection);
+      t.click(at);
+      expect(keys(t), ptKey(at)).toEqual([...BOX.slice(1), segKey(P(0, 0), P(180, 0)), segKey(P(180, 0), P(360, 0)), segKey(P(180, 0), P(180, 240))].sort());
+    }
+  });
+
+  it('Add Break divides a house wall at both corners of a garage teeing into it', async () => {
+    const t = await editor(emptyPlan());
+    installEditTools(t.app);
+    const toasts: string[] = [];
+    (t.app.ui as unknown as { toast: (m: string) => void }).toast = (m) => toasts.push(m);
+    const draw = (pts: Vec2[]): void => {
+      for (let i = 0; i + 1 < pts.length; i++) {
+        t.setTool('wall');
+        t.drag(pts[i], pts[i + 1], { steps: 4 });
+      }
+      t.setTool('select');
+    };
+    draw([P(0, 0), P(480, 0), P(480, 360), P(0, 360), P(0, 0)]);
+    draw([P(480, 60), P(720, 60), P(720, 300), P(480, 300)]);
+    const garage = [segKey(P(480, 60), P(720, 60)), segKey(P(720, 60), P(720, 300)), segKey(P(720, 300), P(480, 300))];
+    const L = t.app.levelId;
+    const right = (): string[] => keys(t).filter((k) => !garage.includes(k) && t.app.store.wallsOn(L).some((w) => segKey(w.a, w.b) === k && w.a.x === 480 && w.b.x === 480));
+    expect(right()).toEqual([segKey(P(480, 0), P(480, 360))]);
+    // The second break is on the newer piece, listed after the garage walls; the clicks are on the garage side of the house wall's centerline.
+    for (const [y, at] of [[60, P(481, 60.5)], [300, P(482, 300.4)]] as const) {
+      const w = t.app.store.wallsOn(L).find((x) => x.a.x === 480 && x.b.x === 480 && Math.min(x.a.y, x.b.y) < y && Math.max(x.a.y, x.b.y) > y)!;
+      t.app.select({ type: 'wall', id: w.id });
+      runEditTool(t.app, editTools.get('edit.addBreak')!, t.app.selection);
+      t.click(at);
+    }
+    expect(toasts).toEqual([]);
+    expect(right().sort()).toEqual([segKey(P(480, 0), P(480, 60)), segKey(P(480, 60), P(480, 300)), segKey(P(480, 300), P(480, 360))].sort());
+    expect(garage.every((k) => keys(t).includes(k))).toBe(true);
+    expect(t.app.store.wallsOn(L)).toHaveLength(9);
+  });
+
+  it('Break Wall (no selection) breaks the wall whose body is clicked, not the end of one teeing into it', async () => {
+    for (const at of [P(179, 2), P(180, 3), P(182, 3)]) {
+      const t = await drawn();
+      t.setTool('edit-break-wall');
+      t.click(at);
+      expect(keys(t), ptKey(at)).toEqual([...BOX.slice(1), segKey(P(0, 0), P(180, 0)), segKey(P(180, 0), P(360, 0)), segKey(P(180, 0), P(180, 240))].sort());
+    }
+  });
+
   it('still splits both walls where a new wall crosses another (undo and redo)', async () => {
     const t = await drawn();
     t.setTool('interior-wall');
