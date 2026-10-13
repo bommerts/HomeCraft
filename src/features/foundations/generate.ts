@@ -431,8 +431,11 @@ export function pierLayout(lines: FoundationSeg[], footprint: Vec2[][], spacing:
 // ---------------------------------------------------------------------------
 // Keeping the plan in step with the foundation settings
 
-/** Walls on `levelId` that together exactly cover segment a-b (collinear, end to end), or null. */
-function coveringWalls(walls: Wall[], a: Vec2, b: Vec2): Wall[] | null {
+/**
+ * Walls on `levelId` that together exactly cover segment a-b (collinear, end
+ * to end), or null; with `joint`, only walls meeting where it allows.
+ */
+function coveringWalls(walls: Wall[], a: Vec2, b: Vec2, joint?: (p: Vec2) => boolean): Wall[] | null {
   const L = dist(a, b);
   if (L < 1e-6) return null;
   const u = scale(sub(b, a), 1 / L);
@@ -451,6 +454,7 @@ function coveringWalls(walls: Wall[], a: Vec2, b: Vec2): Wall[] | null {
   let cur = 0;
   for (const p of parts) {
     if (Math.abs(p.lo - cur) > tol) return null;
+    if (joint && p !== parts[0] && !joint(add(a, scale(u, p.lo)))) return null;
     cur = p.hi;
   }
   return Math.abs(cur - L) <= tol ? parts.map((p) => p.w) : null;
@@ -464,33 +468,49 @@ function coveringWalls(walls: Wall[], a: Vec2, b: Vec2): Wall[] | null {
  * of the first line.
  */
 export function wholeRuns(segs: FoundationSeg[]): FoundationSeg[] {
-  const out = segs.map((s) => ({ ...s }));
+  return straightRuns(segs).map((r) => r.line);
+}
+
+/** A straight run of foundation lines (wholeRuns) and the lines of `segs` it joins, in order from its end a. */
+interface StraightRun {
+  line: FoundationSeg;
+  parts: FoundationSeg[];
+}
+
+function straightRuns(segs: FoundationSeg[]): StraightRun[] {
+  const out: StraightRun[] = segs.map((s) => ({ line: { ...s }, parts: [s] }));
   const ends = (s: FoundationSeg, P: Vec2): boolean => samePoint(s.a, P) || samePoint(s.b, P);
   let merged = true;
   while (merged) {
     merged = false;
-    outer: for (const s of out) {
+    outer: for (const r of out) {
+      const s = r.line;
       const u = norm(sub(s.b, s.a));
       const n = perp(u);
       for (const P of [s.a, s.b]) {
-        const there = out.filter((o) => o !== s && ends(o, P));
-        const run = there.filter((o) => parallel(u, norm(sub(o.b, o.a))) && Math.abs(dot(sub(o.a, s.a), n)) < 0.01 && Math.abs(dot(sub(o.b, s.a), n)) < 0.01);
+        const there = out.filter((o) => o !== r && ends(o.line, P));
+        const run = there.filter((o) => parallel(u, norm(sub(o.line.b, o.line.a))) && Math.abs(dot(sub(o.line.a, s.a), n)) < 0.01 && Math.abs(dot(sub(o.line.b, s.a), n)) < 0.01);
         if (run.length !== 1 || run.length === there.length) continue;
         const o = run[0];
-        const oFar = samePoint(o.a, P) ? o.b : o.a;
+        const oFar = samePoint(o.line.a, P) ? o.line.b : o.line.a;
         if (dot(sub(oFar, P), sub(P === s.b ? s.a : s.b, P)) >= 0) continue;
         // The far ends of the stems: all on one side of the line.
-        const sides = there.filter((x) => x !== o).map((x) => Math.sign(dot(sub(samePoint(x.a, P) ? x.b : x.a, P), n)));
+        const sides = there.filter((x) => x !== o).map((x) => Math.sign(dot(sub(samePoint(x.line.a, P) ? x.line.b : x.line.a, P), n)));
         if (sides.some((k) => k === 0 || k !== sides[0])) continue;
         const next: FoundationSeg = P === s.b ? { ...s, b: oFar } : { ...s, a: oFar };
-        next.exterior = s.exterior || o.exterior;
-        next.garage = s.garage || o.garage;
+        next.exterior = s.exterior || o.line.exterior;
+        next.garage = s.garage || o.line.garage;
         out.splice(out.indexOf(o), 1);
-        out.splice(out.indexOf(s), 1, next);
+        out.splice(out.indexOf(r), 1, { line: next, parts: [...r.parts, ...o.parts] });
         merged = true;
         break outer;
       }
     }
+  }
+  for (const { line, parts } of out) {
+    const u = norm(sub(line.b, line.a));
+    const at = (s: FoundationSeg): number => dot(sub(add(s.a, s.b), scale(line.a, 2)), u);
+    parts.sort((p, q) => at(p) - at(q));
   }
   return out;
 }
@@ -529,24 +549,57 @@ export function carryFoundationSettings(w: Wall, old: Wall[]): void {
 }
 
 /**
- * Make the foundation level's generated walls match `segs`, one wall per
- * straight run through the T's (wholeRuns; walls already split there still
- * cover it); returns true if walls changed.
+ * Make the foundation level's generated walls match `segs`; returns true if
+ * walls changed. A line keeps the walls that cover it (however they are cut
+ * along it). Walls kept whole through the T's of a straight run (wholeRuns)
+ * cover several of its lines, and are kept when they meet only where lines
+ * or other walls end, never at a cut left where a T was. Lines no walls
+ * cover get new walls, one per stretch of a run (whole through its T's).
  */
 function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: FoundationSettings): boolean {
   const T = f.wallThickness;
   const H = level.height;
   const auto = d.walls.filter((w) => w.levelId === level.id && w.foundationAuto);
   const used = new Set<string>();
-  const missing: FoundationSeg[] = [];
-  for (const s of wholeRuns(segs)) {
-    const cover = coveringWalls(
+  const cover = (a: Vec2, b: Vec2, joint?: (p: Vec2) => boolean): boolean => {
+    const walls = coveringWalls(
       auto.filter((w) => !used.has(w.id)),
-      s.a,
-      s.b,
+      a,
+      b,
+      joint,
     );
-    if (cover) for (const w of cover) used.add(w.id);
-    else missing.push(s);
+    for (const w of walls ?? []) used.add(w.id);
+    return !!walls;
+  };
+  const covered = new Set(segs.filter((s) => cover(s.a, s.b)));
+  const ends = [...segs, ...d.walls.filter((w) => w.levelId === level.id && !w.foundationAuto)].flatMap((s) => [s.a, s.b]);
+  const live = (p: Vec2): boolean => ends.some((q) => dist(p, q) < 0.05);
+  const missing: FoundationSeg[] = [];
+  for (const { line, parts } of straightRuns(segs)) {
+    const u = norm(sub(line.b, line.a));
+    const first = (s: FoundationSeg): Vec2 => (dot(sub(s.b, s.a), u) > 0 ? s.a : s.b);
+    const last = (s: FoundationSeg): Vec2 => (dot(sub(s.b, s.a), u) > 0 ? s.b : s.a);
+    let gap: FoundationSeg[] = [];
+    const build = (): void => {
+      if (gap.length > 1) missing.push({ ...line, a: first(gap[0]), b: last(gap[gap.length - 1]) });
+      else missing.push(...gap);
+      gap = [];
+    };
+    for (let i = 0; i < parts.length; ) {
+      let j = i;
+      if (!covered.has(parts[i])) {
+        // The most lines from here that walls cover whole.
+        while (j + 1 < parts.length && !covered.has(parts[j + 1])) j++;
+        while (j > i && !cover(first(parts[i]), last(parts[j]), live)) j--;
+        if (j === i) {
+          gap.push(parts[i++]);
+          continue;
+        }
+      }
+      build();
+      i = j + 1;
+    }
+    build();
   }
   for (const w of auto) {
     if (!used.has(w.id)) continue;

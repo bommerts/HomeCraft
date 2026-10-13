@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { buildScene } from '../../core/build3d';
 import { DrawingBuilder, type Prim } from '../../core/drawing';
 import { closestOnSegment, type Vec2 } from '../../core/geometry';
-import { addLevel, addWall, emptyPlan, PlanStore, setAutoMergeCollinearWalls, type PlanData, type Wall } from '../../core/model';
+import { addLevel, addWall, emptyPlan, moveJoint, PlanStore, setAutoMergeCollinearWalls, type PlanData, type Wall } from '../../core/model';
 import { drawers, propsProviders, type Field, type PropSection } from '../../core/registry';
 import { bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import { footingOutlines, footingPolygon, outsideSides } from './build3d';
@@ -394,6 +394,89 @@ describe('generated foundation walls whole at a T', () => {
     expect(sillAt(whole)).toEqual([...row(478.5, 484, 36), ...row(477.5, 482.5, 192), ...row(478.5, 484, 336)]);
     expect(sillAt(whole)).toEqual(sillAt(split));
     expect(strokes(whole)).toEqual(strokes(split));
+  });
+});
+
+describe('generated foundation walls through edits of Floor 1', () => {
+  /** A 600" x 300" house with a garage beyond a separator at x = `sep`, the garage's end wall at x = `end`. */
+  const garageBox = (sep: number, end = 600): PlanData => {
+    const d = emptyPlan();
+    const box = [P(0, 0), P(end, 0), P(end, 300), P(0, 300)];
+    for (let i = 0; i < 4; i++) addWall(d, 'L1', box[i], box[(i + 1) % 4], 6, 96);
+    addWall(d, 'L1', P(sep, 0), P(sep, 300), 4.5, 96);
+    d.roomTags.push({ id: 'g1', levelId: 'L1', at: P(480, 150), type: 'garage' });
+    return d;
+  };
+  const load = (d: PlanData): PlanStore => {
+    const s = new PlanStore();
+    s.load(d);
+    return s;
+  };
+  const FORMS = { split: (d: PlanData) => d, whole: wholeForm };
+  /** Drag the wall at x = `from` (its ends, and the ends of split walls there) to x = `to`. */
+  const slide = (s: PlanStore, from: number, to: number): void =>
+    s.commit((d) => {
+      moveJoint(d, 'L1', P(from, 0), P(to, 0));
+      moveJoint(d, 'L1', P(from, 300), P(to, 300));
+    });
+  /** The generated walls along the top of the foundation, left to right, as "x0-x1" by id. */
+  const top = (s: PlanStore): Map<string, string> => {
+    const auto = s.data.walls.filter((w) => w.foundationAuto && Math.abs(w.a.y - w.b.y) < 1e-6);
+    const y = Math.min(...auto.map((w) => w.a.y));
+    const along = auto.filter((w) => w.a.y === y).sort((p, q) => Math.min(p.a.x, p.b.x) - Math.min(q.a.x, q.b.x));
+    return new Map(along.map((w) => [w.id, `${r2(Math.min(w.a.x, w.b.x))}-${r2(Math.max(w.a.x, w.b.x))}`]));
+  };
+
+  it('builds the walls along a run whose T moved as a fresh build does: no cuts left where the T was', async () => {
+    await bothForms(ellPlan);
+    for (const [form, make] of Object.entries(FORMS)) {
+      const s = load(make(garageBox(360)));
+      slide(s, 360, 300);
+      expect({ form, ...outputs(s) }).toEqual({ form, ...outputs(load(make(garageBox(300)))) });
+      slide(s, 300, 400);
+      expect({ form, ...outputs(s) }).toEqual({ form, ...outputs(load(make(garageBox(400)))) });
+      expect({ form, top: [...top(s).values()] }).toEqual({ form, top: ['0.41-400', '400-599.59'] });
+    }
+  });
+
+  it('keeps a wall along a run, with its id and paint, when only another part of the run changes', async () => {
+    await bothForms(ellPlan);
+    for (const [form, make] of Object.entries(FORMS)) {
+      const s = load(make(garageBox(360)));
+      const [id, at] = [...top(s)][0];
+      expect(at).toBe('0.41-360');
+      s.commit((d) => {
+        d.materials[`${id}:left`] = 'brick';
+        d.materials[`${id}:right`] = 'paint-white';
+      });
+      // The garage's end wall moves out: the run along the top grows beyond the T.
+      slide(s, 600, 650);
+      expect({ form, at: top(s).get(id) }).toEqual({ form, at });
+      expect([s.data.materials[`${id}:left`], s.data.materials[`${id}:right`]]).toEqual(['brick', 'paint-white']);
+      expect({ form, ...outputs(s) }).toEqual({ form, ...outputs(load(make(garageBox(360, 650)))) });
+    }
+  });
+
+  it('keeps a wall whole through a T, and its pieces where another wall cuts it', async () => {
+    await bothForms(ellPlan);
+    const s = load(garageBox(360));
+    const F = foundationLevel(s.data)!.id;
+    // The generated walls along the top made one through the separator's T (as they will be once walls stay whole at T's).
+    s.commit((d) => {
+      const [left, right] = [...top(s).keys()].map((id) => d.walls.find((w) => w.id === id)!);
+      Object.assign(left, { a: left.a.x < left.b.x ? left.a : left.b, b: right.a.x > right.b.x ? right.a : right.b });
+      d.walls = d.walls.filter((w) => w !== right);
+    });
+    const [whole] = top(s);
+    expect(whole[1]).toBe('0.41-599.59');
+    s.commit(() => {});
+    expect([...top(s)]).toEqual([whole]);
+    // A foundation wall drawn into the crawl space from it cuts it there, and only there.
+    s.commit((d) => void addWall(d, F, P(200, 0.41), P(200, 120), 8, 30, { kind: 'foundation' }));
+    const ids = generatedIds(s);
+    s.commit(() => {});
+    expect(generatedIds(s)).toEqual(ids);
+    expect([...top(s).values()]).toEqual(['0.41-200', '200-599.59']);
   });
 });
 
