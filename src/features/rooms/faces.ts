@@ -13,7 +13,7 @@
 // the wall's face in 3D.
 
 import { dot, norm, perp, sub, type WallOutline } from '../../core/geometry';
-import { wallLength, type PlanData, type PlanStore, type Room, type Wall, type WallStretch } from '../../core/model';
+import { ensureRoomTag, wallLength, type PlanData, type PlanStore, type Room, type Wall, type WallStretch } from '../../core/model';
 
 export type WallSide = 'left' | 'right';
 
@@ -120,6 +120,25 @@ export function parseSection(key: string): WallSection | null {
   const m = /^([^:@]+):(left|right)@(.+)$/.exec(key);
   if (!m) return null;
   return { wallId: m[1], side: m[2] as WallSide, roomId: m[3] === OUTSIDE ? null : m[3] };
+}
+
+/**
+ * The key to write, inside a commit, for a surface key: a section of an
+ * untagged ("auto:") room is kept by the room's tag, made first (`tags`
+ * remembers the tags made, by the room's old id). Other keys are returned as
+ * they are.
+ */
+export function sectionForTag(store: PlanStore, d: PlanData, key: string, tags: Map<string, string>): string {
+  const s = parseSection(key);
+  if (!s?.roomId?.startsWith('auto:')) return key;
+  let id = tags.get(s.roomId);
+  if (!id) {
+    const room = store.room(s.roomId);
+    if (!room) return key;
+    id = ensureRoomTag(d, room).id;
+    tags.set(s.roomId, id);
+  }
+  return sectionKey(s.wallId, s.side, id);
 }
 
 /** The painted material of the part of a wall side that looks into a room: its section's, else the side's (undefined: not painted). */
