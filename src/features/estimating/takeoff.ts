@@ -221,14 +221,17 @@ export interface WallFace {
   /** Where the face runs along the wall from its end a (a wall others tee into has a face per room on each side). */
   s0: number;
   s1: number;
+  /** The wall's stretches it belongs to, along its centerline from end a. */
+  stretch: { s0: number; s1: number };
 }
 
 /**
  * Every visible face of the standard walls on every level, with the room it
- * faces: one per run of a wall side looking into one room, so a wall that
- * others tee into gives the same faces kept whole as split at its T's.
+ * faces: one per run of a wall side looking into one room (`perStretch`:
+ * one per stretch), so a wall that others tee into gives the same faces kept
+ * whole as split at its T's.
  */
-export function wallFaces(app: App): WallFace[] {
+export function wallFaces(app: App, opts: { perStretch?: boolean } = {}): WallFace[] {
   const store = app.store;
   const out: WallFace[] = [];
   for (const level of store.data.levels) {
@@ -262,13 +265,14 @@ export function wallFaces(app: App): WallFace[] {
           const material = faceMaterial(app, w, side, room?.id ?? null);
           const onRoom = exterior ? undefined : room;
           // The side runs on past a T on the far side: one face while it looks into the same room.
-          if (face && face.room === onRoom && face.exterior === exterior && face.material === material && Math.abs(face.s1 - span.f0) < 0.01) {
+          if (!opts.perStretch && face && face.room === onRoom && face.exterior === exterior && face.material === material && Math.abs(face.s1 - span.f0) < 0.01) {
             face.area += area;
             face.s1 = span.f1;
+            face.stretch.s1 = span.stretch.s1;
             continue;
           }
           if (face && face.area >= 1) out.push(face);
-          face = { wall: w, side, level, room: onRoom, exterior, area, material, s0: span.f0, s1: span.f1 };
+          face = { wall: w, side, level, room: onRoom, exterior, area, material, s0: span.f0, s1: span.f1, stretch: { s0: span.stretch.s0, s1: span.stretch.s1 } };
         }
         if (face && face.area >= 1) out.push(face);
       }

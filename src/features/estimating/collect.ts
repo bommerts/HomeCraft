@@ -20,15 +20,17 @@
 //   the plan without it. A selected room adds its finishes (below).
 // - Room: the objects whose centre is in the room, the room's floor and
 //   ceiling finishes, moldings and subflooring (the plan less the plan
-//   without that room), and the wallboard of the wall faces facing it.
+//   without that room), and the wallboard of the wall faces facing it (the
+//   parts of its walls along it: a wall others tee into is cut at its T's).
 //
 // Every line's category is mapped onto Chief's fixed categories.
 
 import type { App } from '../../core/app';
 import { pointInPolygon, type Vec2 } from '../../core/geometry';
-import { PlanStore, type PlanData, type Room, type Wall } from '../../core/model';
+import { PlanStore, type Opening, type PlanData, type Room, type Wall } from '../../core/model';
 import { catalog, entityTypes, estimators, materialDefs, type EntityRef, type EstimateLine, type EstimateUnit, type Estimator } from '../../core/registry';
 import { unitSystem } from '../../core/units';
+import { wallTopAt } from '../rooms/faces';
 import { chiefCategory, ROOM_FINISH_CATEGORIES, STRUCTURAL_SOURCE_CATEGORIES } from './categories';
 import { OWN_ESTIMATOR_IDS, wallFaces } from './takeoff';
 import type { TakeoffLine } from './types';
@@ -444,19 +446,72 @@ export function isRoomFinish(l: TakeoffLine): boolean {
   return ROOM_FINISH_CATEGORIES.has(n.category) && !STRUCTURAL_SOURCE_CATEGORIES.has((n.sourceCategory ?? '').trim().toLowerCase());
 }
 
-/** The walls with a face toward any of the rooms, and the share of their interior face area that faces them. */
-export function roomWalls(app: App, roomIds: Set<string>): { walls: Set<string>; ratio: number } {
-  const walls = new Set<string>();
-  const faces = wallFaces(app);
-  for (const f of faces) if (f.room && roomIds.has(f.room.id)) walls.add(f.wall.id);
+/**
+ * The walls with a face toward any of the rooms, the parts of them along
+ * those faces (their stretches, along each wall from end a: a wall others tee
+ * into also runs past other rooms), and the share of those parts' interior
+ * face area that faces the rooms.
+ */
+export function roomWalls(app: App, roomIds: Set<string>): { walls: Set<string>; spans: Map<string, [number, number][]>; ratio: number } {
+  const faces = wallFaces(app, { perStretch: true });
+  const spans = new Map<string, [number, number][]>();
+  for (const f of faces) {
+    if (!f.room || !roomIds.has(f.room.id)) continue;
+    const list = spans.get(f.wall.id) ?? [];
+    if (!list.some(([a, b]) => a === f.stretch.s0 && b === f.stretch.s1)) list.push([f.stretch.s0, f.stretch.s1]);
+    spans.set(f.wall.id, list.sort((a, b) => a[0] - b[0]));
+  }
   let facing = 0;
   let interior = 0;
   for (const f of faces) {
-    if (!walls.has(f.wall.id) || f.exterior || !f.room) continue;
+    if (f.exterior || !f.room || !spans.get(f.wall.id)?.some(([a, b]) => f.stretch.s0 >= a - 1e-6 && f.stretch.s1 <= b + 1e-6)) continue;
     interior += f.area;
     if (roomIds.has(f.room.id)) facing += f.area;
   }
-  return { walls, ratio: interior > 0 ? facing / interior : 0 };
+  return { walls: new Set(spans.keys()), spans, ratio: interior > 0 ? facing / interior : 0 };
+}
+
+/**
+ * The plan with the walls named in `spans` cut to those parts of them (a
+ * wall with several parts becomes several walls, as if split at its T's),
+ * their doors and windows moved along, and the ids of the parts; for the
+ * wallboard of the walls around a room.
+ */
+export function cutWalls(data: PlanData, spans: Map<string, [number, number][]>): { plan: PlanData; walls: Set<string> } {
+  const walls: Wall[] = [];
+  const ids = new Set<string>();
+  /** Doors and windows of cut walls: moved onto their part, or null outside every part. */
+  const moved = new Map<Opening, Opening | null>();
+  for (const w of data.walls) {
+    const parts = spans.get(w.id);
+    const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
+    if (parts) ids.add(w.id);
+    if (!parts || L < 1e-9 || (parts.length === 1 && parts[0][0] <= 1e-6 && parts[0][1] >= L - 1e-6)) {
+      walls.push(w);
+      continue;
+    }
+    const u = { x: (w.b.x - w.a.x) / L, y: (w.b.y - w.a.y) / L };
+    const at = (s: number): Vec2 => ({ x: w.a.x + u.x * s, y: w.a.y + u.y * s });
+    const idOf = (i: number): string => (i === 0 ? w.id : `${w.id}~${i}`);
+    parts.forEach(([s0, s1], i) => {
+      const piece: Wall & { heightB?: number } = { ...w, id: idOf(i), a: at(s0), b: at(s1), height: wallTopAt(w, s0) };
+      const topB = wallTopAt(w, s1);
+      if (Math.abs(topB - piece.height) > 0.01) piece.heightB = topB;
+      else delete piece.heightB;
+      walls.push(piece);
+      ids.add(piece.id);
+    });
+    for (const o of data.openings) {
+      if (o.wallId !== w.id) continue;
+      const i = parts.findIndex(([s0, s1]) => o.offset >= s0 - 1e-6 && o.offset <= s1 + 1e-6);
+      moved.set(o, i < 0 ? null : { ...o, wallId: idOf(i), offset: o.offset - parts[i][0] });
+    }
+  }
+  const openings = data.openings.flatMap((o) => {
+    const m = moved.get(o);
+    return m === undefined ? [o] : m ? [m] : [];
+  });
+  return { plan: { ...data, walls, openings }, walls: ids };
 }
 
 /**
@@ -595,9 +650,13 @@ export function collectLines(app: App, scope: Scope, opts: { byFloor?: boolean }
           if (isRoomFinish(l)) lines.push(l);
         }
       }
-      // Wallboard on the wall faces facing the rooms: that share of the walls' wallboard.
+      // Wallboard on the wall faces facing the rooms: that share of the wallboard of the parts of the walls around them.
       if (faces.walls.size && faces.ratio > 0) {
-        const w = agg(noRooms(scoped(`walls:${[...faces.walls].sort().join(',')}`, () => filterPlan(data, wallsFilter(faces.walls)))));
+        const key = [...faces.spans].map(([id, parts]) => `${id}@${parts.map((p) => p.join('-')).join('+')}`).sort().join(',');
+        const w = agg(noRooms(scoped(`walls:${key}`, () => {
+          const cut = cutWalls(data, faces.spans);
+          return filterPlan(cut.plan, wallsFilter(cut.walls));
+        })));
         const b = w && agg(noRooms(baseline()));
         if (w && b) {
           for (const a of difference(w, b)) {

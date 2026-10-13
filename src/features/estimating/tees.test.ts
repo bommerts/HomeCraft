@@ -8,7 +8,7 @@ import '../../core/materials';
 import '../walls/index';
 import '../rooms/index';
 import '../openings/index';
-import { add, norm, perp, scale, sub } from '../../core/geometry';
+import { add, dist, norm, perp, scale, sub } from '../../core/geometry';
 import type { PlanStore } from '../../core/model';
 import { registerEstimator } from '../../core/registry';
 import { bothForms, ellPlan, FIXTURES, fixtureApp, joinSegments, sortedKeys } from '../../core/tee-fixtures';
@@ -24,6 +24,22 @@ for (const [id, fn] of [
 ] as const) {
   registerEstimator({ id, estimate: fn });
 }
+
+// Drywall sheets on both faces of every wall, measured along its joined outline as wall types measure their layers.
+registerEstimator({
+  id: 'test-drywall',
+  estimate: (app) => {
+    let sf = 0;
+    for (const level of app.store.data.levels) {
+      const outlines = app.store.outlines(level.id);
+      for (const w of app.store.wallsOn(level.id)) {
+        const o = outlines.get(w.id);
+        if (o) sf += ((dist(o.aLeft, o.bLeft) + dist(o.aRight, o.bRight)) * w.height) / 144;
+      }
+    }
+    return sf > 0 ? [{ category: 'Wallboard', item: 'Drywall sheets', code: 'test-drywall', qty: Math.ceil((sf * 1.1) / 32), unit: 'ea' }] : [];
+  },
+});
 
 /** Quantities summed per key. */
 function totals<T>(items: T[], key: (x: T) => string, qty: (x: T) => number): Record<string, number> {
@@ -67,12 +83,14 @@ describe('estimates of whole walls at T-junctions', () => {
       expect(b.lines).toEqual(a.lines);
     });
 
-    it(`lists the same paint, flooring and ceilings, plan-wide and per room (${name})`, async () => {
+    it(`lists the same paint, flooring and ceilings, plan-wide and per room with the wallboard facing it (${name})`, async () => {
       const { split, whole } = await bothForms(builder, { registries: false });
       for (const fn of [paintLines, flooringLines, ceilingLines]) expectSame(byCode(fn(fixtureApp(split))), byCode(fn(fixtureApp(whole))));
       for (const room of split.allRooms()) {
-        const own = (s: PlanStore): Record<string, number> => byCode(collectLines(fixtureApp(s), { kind: 'room', roomId: room.id }).lines);
-        expectSame(own(split), own(whole));
+        const list = (s: PlanStore): Record<string, number> => byCode(collectLines(fixtureApp(s), { kind: 'room', roomId: room.id }).lines);
+        const a = list(split);
+        expect(Object.keys(a).some((k) => k.startsWith('test-drywall'))).toBe(true);
+        expectSame(a, list(whole));
       }
     });
   }
