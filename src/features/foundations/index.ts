@@ -120,8 +120,9 @@ registerNormalizer((d) => {
   }
 });
 
-// The rebuild keeps its generated walls in step with Floor 1 piece by piece:
-// merged, they would only be rebuilt (with new ids) after every edit.
+// The rebuild keeps its generated walls in step with Floor 1 itself (one wall
+// per straight run through a T, wholeRuns): merged further, they would only
+// be rebuilt (with new ids) after every edit.
 registerWallMergeSpec((w) => (w.foundationAuto ? false : undefined));
 
 // ---------------------------------------------------------------------------

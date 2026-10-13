@@ -14,7 +14,7 @@ import { drawers, propsProviders, type Field, type PropSection } from '../../cor
 import { bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import { footingOutlines, footingPolygon, outsideSides } from './build3d';
 import { foundationEstimate } from './estimate';
-import { applyFoundation, foundationSegments } from './generate';
+import { applyFoundation, foundationSegments, wholeRuns, type FoundationSeg } from './generate';
 import { firstFloor, foundationLevel, foundationOf, withDefaults, type FoundationType } from './model';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -394,5 +394,21 @@ describe('generated foundation walls whole at a T', () => {
     expect(sillAt(whole)).toEqual([...row(478.5, 484, 36), ...row(477.5, 482.5, 192), ...row(478.5, 484, 336)]);
     expect(sillAt(whole)).toEqual(sillAt(split));
     expect(strokes(whole)).toEqual(strokes(split));
+  });
+});
+
+describe('wholeRuns', () => {
+  const seg = (a: Vec2, b: Vec2): FoundationSeg => ({ a, b, exterior: true, garage: false });
+
+  it('joins a straight run through a T and keeps its direction', () => {
+    const runs = wholeRuns([seg(P(0, 0), P(100, 0)), seg(P(100, 0), P(240, 0)), seg(P(100, 0), P(100, 120))]);
+    expect(runs.map((s) => segKey(s.a, s.b)).sort()).toEqual([segKey(P(0, 0), P(240, 0)), segKey(P(100, 0), P(100, 120))].sort());
+    expect(runs.find((s) => s.a.y === 0 && s.b.y === 0)).toMatchObject({ a: P(0, 0), b: P(240, 0) });
+  });
+
+  it('never joins where lines meet from both sides, or at a plain joint', () => {
+    const cross = [seg(P(0, 0), P(100, 0)), seg(P(100, 0), P(240, 0)), seg(P(100, 0), P(100, 120)), seg(P(100, -60), P(100, 0))];
+    expect(wholeRuns(cross)).toHaveLength(4);
+    expect(wholeRuns([seg(P(0, 0), P(100, 0)), seg(P(100, 0), P(240, 0))])).toHaveLength(2);
   });
 });

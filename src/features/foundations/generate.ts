@@ -456,6 +456,45 @@ function coveringWalls(walls: Wall[], a: Vec2, b: Vec2): Wall[] | null {
   return Math.abs(cur - L) <= tol ? parts.map((p) => p.w) : null;
 }
 
+/**
+ * Foundation lines joined through the T's along them, as Chief keeps a wall
+ * whole where another wall's end meets its middle: two collinear lines
+ * meeting end to end where other lines end, all from one side, become one
+ * line (never where lines meet from both sides). Each keeps the direction
+ * of the first line.
+ */
+export function wholeRuns(segs: FoundationSeg[]): FoundationSeg[] {
+  const out = segs.map((s) => ({ ...s }));
+  const ends = (s: FoundationSeg, P: Vec2): boolean => samePoint(s.a, P) || samePoint(s.b, P);
+  let merged = true;
+  while (merged) {
+    merged = false;
+    outer: for (const s of out) {
+      const u = norm(sub(s.b, s.a));
+      const n = perp(u);
+      for (const P of [s.a, s.b]) {
+        const there = out.filter((o) => o !== s && ends(o, P));
+        const run = there.filter((o) => parallel(u, norm(sub(o.b, o.a))) && Math.abs(dot(sub(o.a, s.a), n)) < 0.01 && Math.abs(dot(sub(o.b, s.a), n)) < 0.01);
+        if (run.length !== 1 || run.length === there.length) continue;
+        const o = run[0];
+        const oFar = samePoint(o.a, P) ? o.b : o.a;
+        if (dot(sub(oFar, P), sub(P === s.b ? s.a : s.b, P)) >= 0) continue;
+        // The far ends of the stems: all on one side of the line.
+        const sides = there.filter((x) => x !== o).map((x) => Math.sign(dot(sub(samePoint(x.a, P) ? x.b : x.a, P), n)));
+        if (sides.some((k) => k === 0 || k !== sides[0])) continue;
+        const next: FoundationSeg = P === s.b ? { ...s, b: oFar } : { ...s, a: oFar };
+        next.exterior = s.exterior || o.exterior;
+        next.garage = s.garage || o.garage;
+        out.splice(out.indexOf(o), 1);
+        out.splice(out.indexOf(s), 1, next);
+        merged = true;
+        break outer;
+      }
+    }
+  }
+  return out;
+}
+
 /** A foundation wall's own Foundation panel settings (footing and sill plate). */
 export const WALL_FOUNDATION_KEYS = ['footing', 'footingWidth', 'footingDepth', 'footingOffset', 'footingAlign', 'sillPlate', 'sillWidth', 'sillHeight', 'sillCount'] as const;
 
@@ -489,14 +528,18 @@ export function carryFoundationSettings(w: Wall, old: Wall[]): void {
   for (const k of WALL_FOUNDATION_KEYS) if (from[k] !== undefined && to[k] === undefined) to[k] = from[k];
 }
 
-/** Make the foundation level's generated walls match `segs`; returns true if walls changed. */
+/**
+ * Make the foundation level's generated walls match `segs`, one wall per
+ * straight run through the T's (wholeRuns; walls already split there still
+ * cover it); returns true if walls changed.
+ */
 function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: FoundationSettings): boolean {
   const T = f.wallThickness;
   const H = level.height;
   const auto = d.walls.filter((w) => w.levelId === level.id && w.foundationAuto);
   const used = new Set<string>();
   const missing: FoundationSeg[] = [];
-  for (const s of segs) {
+  for (const s of wholeRuns(segs)) {
     const cover = coveringWalls(
       auto.filter((w) => !used.has(w.id)),
       s.a,
