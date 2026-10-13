@@ -89,7 +89,8 @@ describe('Chief menu layout', () => {
     const missing = model.unplacedItems().map((u) => `${u.entry.ref} → ${u.path.join(' > ')}`);
     expect(missing).toEqual([]);
     const placed = layout.layoutRefs();
-    for (const c of reg.commands.all()) expect(placed.has(c.id), c.id).toBe(true);
+    // Hotkey-only commands (Chief has no menu item for them) are listed in PLACED_ELSEWHERE.
+    for (const c of reg.commands.all()) expect(placed.has(c.id) || c.id in layout.PLACED_ELSEWHERE, c.id).toBe(true);
     for (const t of reg.tools.all()) expect(placed.has(`tool:${t.id}`) || `tool:${t.id}` in layout.PLACED_ELSEWHERE, t.id).toBe(true);
   });
 
@@ -109,9 +110,25 @@ describe('Chief menu layout', () => {
     expect(find(tops, ['Build', 'Electrical', 'Outlet (110V)'])).toBeTruthy();
     expect(find(tops, ['Terrain', 'Modifier', 'Hill'])).toBeTruthy();
     expect(find(tops, ['CAD', 'Dimensions', 'Manual Dimension'])).toBeTruthy();
-    expect(find(tops, ['Tools', 'Floor/Reference Display', 'Up One Floor'])?.hotkey).toBe('PgUp');
+    expect(find(tops, ['Tools', 'Floor/Reference Display', 'Up One Floor'])?.hotkey).toBe('Shift+N');
     expect(find(tops, ['Window', 'Fill Window'])?.hotkey).toBe('F6');
     expect(find(tops, ['Window', 'Zoom In'])?.enabled).toBe(true);
+    expect(find(tops, ['Window', 'Zoom In'])?.hotkey).toBe('Num +');
+  });
+
+  it('shows the X18 default hotkeys, and none of ours that X18 gives to other commands', () => {
+    const { tops } = model.resolveMenus(fakeApp(), env);
+    expect(find(tops, ['Edit', 'Paste', 'Paste Hold Position'])?.hotkey).toBe('Ctrl+Alt+V');
+    const special = find(tops, ['Edit', 'Paste', 'Paste Special…'])!;
+    expect(special.enabled).toBe(false);
+    expect(special.hotkey).toBe('Alt+Shift+V');
+    expect(find(tops, ['Edit', 'Paste', 'Duplicate'])?.hotkey).toBeUndefined();
+    expect(find(tops, ['File', 'Save As…'])?.hotkey).toBeUndefined();
+    expect(find(tops, ['Edit', 'Delete'])?.hotkey).toBe('Del');
+    expect(find(tops, ['Edit', 'Select Objects'])?.hotkey).toBe('Space');
+    expect(find(tops, ['Build', 'Wall', 'Straight Exterior Wall'])?.hotkey).toBe('Shift+Q');
+    expect(find(tops, ['Build', 'Floor', 'Build Foundation…'])?.hotkey).toBe('Ctrl+F');
+    expect(find(tops, ['Edit', 'Preferences…'])?.hotkey).toBe('~');
   });
 
   it('never shows the old top-level menus or the Split layout', () => {
@@ -231,17 +248,21 @@ describe('hotkeys', () => {
     expect(hk.formatKey('ctrl+shift+s')).toBe('Ctrl+Shift+S');
     expect(hk.formatKey('PageUp')).toBe('PgUp');
     expect(hk.formatKey('f6')).toBe('F6');
+    expect(hk.formatKey('Delete')).toBe('Del');
     expect(hk.normalizeKey('Shift+Ctrl+Z')).toBe(hk.normalizeKey('Ctrl+Shift+Z'));
+    expect(hk.normalizeKey('~')).toBe('shift+`');
   });
 
-  it('shows the Chief key first, then the command key', () => {
+  it('shows the Chief key first, then the command key unless X18 gives it to another command', () => {
     expect(hk.hotkeyText('edit.redo')).toBe('Ctrl+Y');
+    expect(hk.keysFor('edit.redo')).toContain('Ctrl+Shift+Z');
     expect(hk.hotkeyText('file.save')).toBe('Ctrl+S');
     expect(hk.hotkeyText('roofs.build')).toBe('Ctrl+R');
     expect(hk.hotkeyText('interior.library')).toBe('Ctrl+L');
-    expect(hk.hotkeyText('levels.up')).toBe('PgUp');
+    expect(hk.hotkeyText('levels.up')).toBe('Shift+N');
     expect(hk.hotkeyText('select')).toBe('Space');
-    expect(hk.keysFor('select')).toContain('V');
+    // The select tool's old key V is X18's CAD Block Management.
+    expect(hk.keysFor('select')).not.toContain('V');
   });
 
   it('converts to Electron accelerators', () => {
@@ -252,14 +273,54 @@ describe('hotkeys', () => {
     expect(hk.toElectronAccelerator('Space')).toBe('Space');
     expect(hk.toElectronAccelerator('Alt+Shift+V')).toBe('Alt+Shift+V');
     expect(hk.toElectronAccelerator('Ctrl+Tab')).toBe('CmdOrCtrl+Tab');
+    expect(hk.toElectronAccelerator('~')).toBe('~');
+    expect(hk.toElectronAccelerator('NumSub')).toBe('numsub');
     expect(hk.toElectronAccelerator('')).toBeUndefined();
     expect(hk.toElectronAccelerator('Ctrl+Wheel')).toBeUndefined();
+  });
+
+  it('shows no accelerator without Cmd or Alt in the macOS menu bar, which would take the key from the page', () => {
+    const mac = { desktop: true, mac: true, native: true };
+    const win = { desktop: true, mac: false, native: true };
+    expect(model.nativeAccelerator('Shift+Q', mac)).toBeUndefined();
+    expect(model.nativeAccelerator('W', mac)).toBeUndefined();
+    expect(model.nativeAccelerator('Delete', mac)).toBeUndefined();
+    expect(model.nativeAccelerator('Ctrl+S', mac)).toBe('CmdOrCtrl+S');
+    expect(model.nativeAccelerator('Alt+Q', mac)).toBe('Alt+Q');
+    expect(model.nativeAccelerator('Shift+Q', win)).toBe('Shift+Q');
+    const { tops } = model.resolveMenus(fakeApp(), mac);
+    expect(find(tops, ['Build', 'Wall', 'Straight Exterior Wall'])?.accelerator).toBeUndefined();
+    expect(find(tops, ['File', 'Save'])?.accelerator).toBe('CmdOrCtrl+S');
+  });
+
+  it('gives Zoom In / Zoom Out their keypad accelerators in the native menu bar', () => {
+    const { tops } = model.resolveMenus(fakeApp(), { desktop: true, mac: false, native: true });
+    const zoomIn = find(tops, ['Window', 'Zoom In']);
+    const zoomOut = find(tops, ['Window', 'Zoom Out']);
+    expect([zoomIn?.hotkey, zoomIn?.accelerator]).toEqual(['Num +', 'numadd']);
+    expect([zoomOut?.hotkey, zoomOut?.accelerator]).toEqual(['Num -', 'numsub']);
+    expect(JSON.stringify(model.toNativeTemplate(tops))).toContain('"accelerator":"numadd"');
+  });
+
+  it('shows ` on both Display Options items (View, and Tools > Layer Settings as in Chief)', () => {
+    // The running shell registers the side windows' toggles (SideWindowManager).
+    if (!reg.commands.get('window.side.layers')) reg.registerCommand({ id: 'window.side.layers', label: 'Active Layer Display Options', menu: 'View', run: noop });
+    for (const e of [env, { desktop: true, mac: false, native: true }]) {
+      const { tops } = model.resolveMenus(fakeApp(), e);
+      expect(find(tops, ['View', 'Active Layer Display Options'])?.hotkey).toBe('`');
+      const tools = find(tops, ['Tools', 'Layer Settings', 'Display Options…']);
+      expect([tools?.hotkey, tools?.accelerator]).toEqual(['`', '`']);
+    }
   });
 });
 
 describe('key router', () => {
   const key = (k: string, code: string, mods: Partial<KeyboardEvent> = {}): KeyboardEvent =>
     ({ key: k, code, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods }) as KeyboardEvent;
+  let router: typeof import('./chief-hotkeys');
+  beforeAll(async () => {
+    router = await import('./chief-hotkeys');
+  });
 
   it('parses shortcuts', () => {
     expect(menus.parseShortcut('Ctrl+Shift+S')).toEqual({ ctrl: true, shift: true, alt: false, key: 's' });
@@ -267,22 +328,20 @@ describe('key router', () => {
     expect(menus.parseShortcut('')).toBeNull();
   });
 
-  it('runs a command by its own key and by the Chief keymap', async () => {
-    const { setApp } = await import('../app');
-    setApp(fakeApp());
-    expect(menus.findCommandForEvent(key('s', 'KeyS', { ctrlKey: true }))?.id).toBe('file.save');
-    expect(menus.findCommandForEvent(key('F6', 'F6'))?.id).toBe('window.fillWindow');
-    expect(menus.findCommandForEvent(key('l', 'KeyL', { ctrlKey: true }))?.id).toBe('interior.library');
-    expect(menus.findCommandForEvent(key('F5', 'F5'))?.id).toBe('view.refresh');
-    expect(menus.findCommandForEvent(key('y', 'KeyY', { ctrlKey: true }))?.id).toBe('edit.redo');
+  it('runs a command by the Chief keymap', () => {
+    const app = fakeApp();
+    expect(router.resolveKey(app, key('s', 'KeyS', { ctrlKey: true }))?.id).toBe('file.save');
+    expect(router.resolveKey(app, key('F6', 'F6'))?.id).toBe('window.fillWindow');
+    expect(router.resolveKey(app, key('l', 'KeyL', { ctrlKey: true }))?.id).toBe('interior.library');
+    expect(router.resolveKey(app, key('F5', 'F5'))?.id).toBe('view.refresh');
+    expect(router.resolveKey(app, key('y', 'KeyY', { ctrlKey: true }))?.id).toBe('edit.redo');
+    expect(router.resolveKey(app, key('Z', 'KeyZ', { ctrlKey: true, shiftKey: true }))?.id).toBe('edit.redo');
   });
 
-  it('pages a layout with Shift+N / Shift+M only in the layout view', async () => {
-    const { setApp } = await import('../app');
-    setApp(fakeApp({ layout: 'plan' }));
-    expect(menus.findCommandForEvent(key('N', 'KeyN', { shiftKey: true }))).toBeNull();
-    setApp(fakeApp({ layout: 'layout' }));
-    expect(menus.findCommandForEvent(key('N', 'KeyN', { shiftKey: true }))?.id).toBe('layout.prevSheet');
+  it('pages a layout with Shift+N / Shift+M, and changes floors with them in the plan', () => {
+    expect(router.resolveKey(fakeApp({ layout: 'plan' }), key('N', 'KeyN', { shiftKey: true }))?.id).toBe('levels.up');
+    expect(router.resolveKey(fakeApp({ layout: 'layout' }), key('N', 'KeyN', { shiftKey: true }))?.id).toBe('layout.prevSheet');
+    expect(router.resolveKey(fakeApp({ layout: 'layout' }), key('M', 'KeyM', { shiftKey: true }))?.id).toBe('layout.nextSheet');
   });
 });
 

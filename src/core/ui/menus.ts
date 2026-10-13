@@ -3,108 +3,28 @@
 // bar in the Electron desktop app (native-menu.ts). Exactly one is shown.
 //
 // HTML menu bar behaviour follows Windows: Alt shows the access-key
-// underlines and focuses the bar, Alt+letter opens a menu, arrows / Enter /
-// Esc / letters navigate, and moving the mouse over another top-level menu
-// while one is open switches to it.
+// underlines and focuses the bar, Alt+letter opens a menu (unless it is a
+// hotkey in the active view: Alt+T tilts a 3D camera), arrows / Enter / Esc /
+// letters navigate, and moving the mouse over another top-level menu while
+// one is open switches to it. Alt held or tapped during a mouse drag belongs
+// to the drag (Chief's Alternate behaviour), never to the menu bar.
 //
-// Also: keyboard shortcut parsing and the command lookup used by the shell's
-// key router (each command's own key plus the Chief keymap in hotkeys.ts).
+// Keyboard shortcut parsing lives in hotkeys.ts and is re-exported here; the
+// key router is chief-hotkeys.ts.
 
 import type { App } from '../app';
-import { getApp } from '../app';
-import { commands, type Command } from '../registry';
 import { installChiefCommands } from './chief-commands';
-import { isLayoutActive, is3dActive, MENU_ORDER as CHIEF_MENU_ORDER } from './chief-menus';
+import { gestureActive, isTyping, resolveKey } from './chief-hotkeys';
+import { MENU_ORDER as CHIEF_MENU_ORDER } from './chief-menus';
 import { isDialogOpen } from './dialog';
-import { CHIEF_KEYMAP, KEY_SCOPES } from './hotkeys';
 import { resolveMenus, type MenuEnv, type MenuNode } from './menu-model';
 import { NativeMenuBridge, nativeMenuApi } from './native-menu';
 import './css/menus.css';
 
+export { eventKey, matchesShortcut, parseShortcut, shortcutsOf, type Shortcut } from './hotkeys';
+
 /** Top-level menus in Chief order (the single place to change the order). */
 export const MENU_ORDER: readonly string[] = CHIEF_MENU_ORDER;
-
-// ---------------------------------------------------------------------------
-// Shortcuts
-
-export interface Shortcut {
-  ctrl: boolean;
-  shift: boolean;
-  alt: boolean;
-  /** Lower-case key name: 'a', '1', 'f5', 'home', 'pageup', 'delete', 'escape'... */
-  key: string;
-}
-
-export function parseShortcut(text: string): Shortcut | null {
-  const parts = text.split('+').map((p) => p.trim()).filter(Boolean);
-  if (!parts.length) return null;
-  const s: Shortcut = { ctrl: false, shift: false, alt: false, key: '' };
-  for (const p of parts) {
-    const l = p.toLowerCase();
-    if (l === 'ctrl' || l === 'cmd' || l === 'control' || l === 'meta' || l === 'cmdorctrl') s.ctrl = true;
-    else if (l === 'shift') s.shift = true;
-    else if (l === 'alt' || l === 'option') s.alt = true;
-    else s.key = l === 'del' ? 'delete' : l === 'esc' ? 'escape' : l === 'pgup' ? 'pageup' : l === 'pgdn' ? 'pagedown' : l;
-  }
-  return s.key ? s : null;
-}
-
-/** The key name of a keyboard event, normalized like parseShortcut. */
-export function eventKey(e: KeyboardEvent): string {
-  if (e.code.startsWith('Key') && e.code.length === 4) return e.code.slice(3).toLowerCase();
-  if (e.code.startsWith('Digit')) return e.code.slice(5);
-  if (e.code.startsWith('Numpad') && /^\d$/.test(e.key)) return e.key;
-  const k = e.key.toLowerCase();
-  if (k === ' ') return 'space';
-  if (k === 'del') return 'delete';
-  if (k === 'esc') return 'escape';
-  return k;
-}
-
-export function matchesShortcut(e: KeyboardEvent, s: Shortcut): boolean {
-  return (e.ctrlKey || e.metaKey) === s.ctrl && e.shiftKey === s.shift && e.altKey === s.alt && eventKey(e) === s.key;
-}
-
-/** Commands bound to a key ("Ctrl+Y / Ctrl+Shift+Z" style alternatives are split on '/'). */
-export function shortcutsOf(c: { key?: string }): Shortcut[] {
-  if (!c.key) return [];
-  return c.key
-    .split('/')
-    .map((k) => parseShortcut(k))
-    .filter((s): s is Shortcut => !!s);
-}
-
-function scopeAllows(id: string): boolean {
-  const scope = KEY_SCOPES[id];
-  if (!scope) return true;
-  let app: App;
-  try {
-    app = getApp();
-  } catch {
-    return false;
-  }
-  return scope === 'layout' ? isLayoutActive(app) : is3dActive(app);
-}
-
-/**
- * The command a key runs: a command's own key first (as always), then the
- * Chief keymap (F6 Fill Window, Ctrl+L Library Browser, Ctrl+R Build Roof...).
- */
-export function findCommandForEvent(e: KeyboardEvent): Command | null {
-  for (const c of commands.all()) {
-    if (shortcutsOf(c).some((s) => matchesShortcut(e, s))) return c;
-  }
-  for (const [id, keys] of Object.entries(CHIEF_KEYMAP)) {
-    const c = commands.get(id);
-    if (!c || !scopeAllows(id)) continue;
-    if (keys.some((k) => {
-      const s = parseShortcut(k);
-      return !!s && matchesShortcut(e, s);
-    }))
-      return c;
-  }
-  return null;
-}
 
 // ---------------------------------------------------------------------------
 // The menu bar
@@ -148,6 +68,8 @@ export class MenuBar {
   /** Keyboard focus on the bar itself (Alt pressed, no dropdown), or -1. */
   private barFocus = -1;
   private altArmed = false;
+  /** A mouse button is down (a drag owns Alt: Chief's Alternate edit behaviour). */
+  private pointerHeld = false;
   private keyboardCues = false;
   private hoverTimer = 0;
   private listening = false;
@@ -404,6 +326,7 @@ export class MenuBar {
       'pointerdown',
       (e) => {
         this.altArmed = false;
+        this.pointerHeld = true;
         const t = e.target as Node;
         if (!this.isOpen) return;
         if (this.host.contains(t) || this.stack.some((m) => m.el.contains(t))) return;
@@ -411,8 +334,30 @@ export class MenuBar {
       },
       true,
     );
+    // Alt pressed or released during a drag is part of the drag, not a lone Alt tap. Every move
+    // also re-reads the buttons: a release stopped by another window listener (a section view's
+    // annotation tool) or let go outside the window never leaves the bar thinking a drag goes on.
+    document.addEventListener(
+      'pointermove',
+      (e) => {
+        this.pointerHeld = e.buttons !== 0;
+        if (e.buttons !== 0) this.altArmed = false;
+      },
+      true,
+    );
+    for (const type of ['pointerup', 'pointercancel'] as const) {
+      document.addEventListener(
+        type,
+        (e) => {
+          this.altArmed = false;
+          this.pointerHeld = e.buttons !== 0;
+        },
+        true,
+      );
+    }
     window.addEventListener('blur', () => {
       this.altArmed = false;
+      this.pointerHeld = false;
       this.close();
     });
     window.addEventListener('resize', () => this.close());
@@ -434,10 +379,15 @@ export class MenuBar {
     return this.tops.findIndex((t) => t.access >= 0 && t.label[t.access].toLowerCase() === c);
   }
 
+  /** A mouse drag or drawing gesture is in progress: Alt belongs to it. */
+  private dragging(): boolean {
+    return this.pointerHeld || gestureActive(this.app);
+  }
+
   private onKeyDown(e: KeyboardEvent): void {
     if (isDialogOpen()) return;
     if (e.key === 'Alt' || e.key === 'AltGraph') {
-      if (!e.ctrlKey && !e.metaKey && !e.repeat) {
+      if (!e.ctrlKey && !e.metaKey && !e.repeat && !this.dragging()) {
         this.altArmed = true;
         if (!this.isOpen) this.setCues(true);
       }
@@ -446,8 +396,10 @@ export class MenuBar {
     this.altArmed = false;
     const ch = e.key.length === 1 ? e.key : '';
     if (!this.isOpen) {
-      // Alt+letter opens that menu.
+      // Alt+letter opens that menu, unless it is a hotkey here (Chief: hotkeys win over access keys).
+      // A held key's repeats never open one: a held hotkey runs once and the router uses its repeats.
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^[a-z0-9]$/i.test(ch)) {
+        if (e.repeat || this.dragging() || (!isTyping(e) && resolveKey(this.app, e)?.run)) return;
         const i = this.topForChar(ch);
         if (i >= 0) {
           e.preventDefault();
@@ -557,7 +509,7 @@ export class MenuBar {
   private onKeyUp(e: KeyboardEvent): void {
     if (e.key !== 'Alt' && e.key !== 'AltGraph') return;
     if (isDialogOpen()) return;
-    const armed = this.altArmed;
+    const armed = this.altArmed && !this.dragging();
     this.altArmed = false;
     if (!armed) {
       if (!this.isOpen) this.setCues(false);

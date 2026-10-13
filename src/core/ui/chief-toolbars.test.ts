@@ -12,6 +12,7 @@ let keys: typeof import('./chief-hotkeys');
 let search: typeof import('./toolsearch');
 let edit: typeof import('../edit-tools');
 let menus: typeof import('./menus');
+let hotkeys: typeof import('./hotkeys');
 
 beforeAll(async () => {
   await loadAllRegistries();
@@ -19,6 +20,7 @@ beforeAll(async () => {
   layout = await import('./chief-toolbars');
   icons = await import('./icons');
   keys = await import('./chief-hotkeys');
+  hotkeys = await import('./hotkeys');
   search = await import('./toolsearch');
   edit = await import('../edit-tools');
   menus = await import('./menus');
@@ -118,7 +120,7 @@ describe('icons', () => {
 });
 
 describe('Chief hotkeys', () => {
-  it('binds the §5.1 defaults', () => {
+  it('binds the X18 defaults (UserHotkeys.xml)', () => {
     const k = keys.commandForKey;
     expect(k('F6')).toBe('window.fillWindow');
     expect(k('Shift+F6')).toBe('view.split');
@@ -126,32 +128,63 @@ describe('Chief hotkeys', () => {
     expect(k('Ctrl+L')).toBe('interior.library');
     expect(k('Ctrl+R')).toBe('roofs.build');
     expect(k('Ctrl+U')).toBe('layout.sendToLayout');
-    expect(k('Shift+N')).toBe('layout.prevSheet');
-    expect(k('Shift+M')).toBe('layout.nextSheet');
+    expect(k('Shift+N')).toBe('levels.up');
+    expect(k('Shift+M')).toBe('levels.down');
+    expect(k('Shift+N', 'layout')).toBe('layout.prevSheet');
+    expect(k('Shift+M', 'layout')).toBe('layout.nextSheet');
     expect(k('Ctrl+F9')).toBe('tools.gridSnaps');
-    expect(k('F10')).toBe('tools.angleSnaps');
-    expect(k('Ctrl+F')).toBe('tools.toolSearch');
-    expect(k('Alt+Shift+V')).toBe('edit.pasteHold');
+    expect(k('Ctrl+F')).toBe('foundation.build');
+    expect(k('Ctrl+Shift+S')).toBe('framing.settings');
+    expect(k('Ctrl+Alt+V')).toBe('edit.pasteHold');
+    expect(k('Ctrl+D')).toBe('edit.parallel');
+    expect(k('Ctrl+B')).toBe('edit-break-wall');
+    expect(k('Shift+Q')).toBe('wall');
+    expect(k('Tab')).toBe('edit.selectNext');
+    expect(k('Space')).toBe('select');
     expect(k('Ctrl+Z')).toBe('edit.undo');
     expect(k('Ctrl+Y')).toBe('edit.redo');
     expect(k('PageUp')).toBe('levels.up');
     expect(keys.hotkeyText('select')).toBe('Space');
+    expect(keys.hotkeyText('levels.up')).toBe('Shift+N');
+    expect(keys.hotkeyText('window.zoomIn')).toBe('Num +');
+  });
+
+  it('binds no key X18 does not have (F10 Angle Snaps, Ctrl+F Tool Search, Alt+Shift+V Paste Hold Position)', () => {
+    for (const d of ['F10', 'F11', 'Shift+F11', 'Alt+Shift+V', 'N', '4', '5', '-', '/']) expect(keys.commandForKey(d), d).toBeUndefined();
+    expect(keys.hotkeyText('tools.toolSearch')).toBeUndefined();
+    expect(keys.hotkeyText('tools.angleSnaps')).toBeUndefined();
+    expect(keys.hotkeyText('file.saveAs')).toBeUndefined();
+    expect(keys.hotkeyText('edit.duplicate')).toBeUndefined();
   });
 
   it('removes the single-letter tool keys and the layout digits (Chief wins)', () => {
     expect(reg.tools.all().filter((t) => t.key).map((t) => t.id)).toEqual([]);
-    for (const d of ['1', '2', '3', '4', '5', 'Home', 'F', 'Shift+F']) expect(keys.commandForKey(d), d).toBeUndefined();
+    for (const d of ['1', '4', '5', 'Home', 'F', 'Shift+F']) expect(keys.commandForKey(d), d).toBeUndefined();
+    // X18's 2 and 3 are Join Roof Planes and Add Break (Edit Toolbar actions), not views.
+    expect(keys.commandForKey('2')).toBe('roofs.join');
+    expect(keys.commandForKey('3')).toBe('edit.addBreak');
     expect(reg.workspaceViews.all().filter((v) => v.key)).toEqual([]);
   });
 
-  it('never binds one key to two commands', () => {
-    const seen = new Map<string, string>();
+  it('never binds one key to two actions in a view (only declared alternatives share a key)', () => {
+    // Several ids for one action (whichever is registered), or one action per object type.
+    const ALTERNATIVES = [
+      ['window.closeView', 'view.close', 'cameras.exitView'],
+      ['layout.fitSheet', 'window.fillWindow', 'view.fit'],
+      ['window.tileV', 'view.split'],
+      ['window.side.library-browser', 'view.libraryBrowser', 'interior.library'],
+      ['view3d.mouseTilt', 'view3d.tilt'],
+      ['view.layerDisplay', 'window.side.layers'],
+      ['edit.addBreak', 'cad.addBreak'],
+    ];
+    const texts = new Set<string>();
+    for (const map of [hotkeys.CHIEF_KEYMAP, hotkeys.SILENT_KEYS]) for (const ks of Object.values(map)) for (const k of ks) texts.add(k);
+    for (const c of reg.commands.all()) for (const k of (c.key ?? '').split('/')) if (k.trim()) texts.add(k.trim());
     const clashes: string[] = [];
-    for (const c of reg.commands.all())
-      for (const s of menus.shortcutsOf(c)) {
-        const k = `${s.ctrl}|${s.shift}|${s.alt}|${s.key}`;
-        if (seen.has(k)) clashes.push(`${seen.get(k)} / ${c.id}`);
-        else seen.set(k, c.id);
+    for (const view of ['plan', '3d', 'layout', 'materials-list'] as const)
+      for (const k of texts) {
+        const ids = keys.bindingsForKey(k, view);
+        if (ids.length > 1 && !ALTERNATIVES.some((g) => ids.every((id) => g.includes(id)))) clashes.push(`${view} ${k}: ${ids.join(' / ')}`);
       }
     expect(clashes).toEqual([]);
   });
@@ -160,6 +193,7 @@ describe('Chief hotkeys', () => {
     expect(menus.parseShortcut('Ctrl+F9')).toEqual({ ctrl: true, shift: false, alt: false, key: 'f9' });
     expect(menus.parseShortcut('Alt+Shift+V')).toEqual({ ctrl: false, shift: true, alt: true, key: 'v' });
     expect(menus.parseShortcut('Space')).toEqual({ ctrl: false, shift: false, alt: false, key: 'space' });
+    expect(menus.parseShortcut('NumSub')).toEqual({ ctrl: false, shift: false, alt: false, key: 'numsub' });
   });
 });
 

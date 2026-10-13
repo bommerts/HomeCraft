@@ -86,6 +86,8 @@ export interface EditPrefs {
   axesFloating: boolean;
   axesFixed: boolean;
   axesOrigin: boolean;
+  /** Snap Distance (Preferences > Snap Properties): screen pixels within which a click selects and snaps take hold. Chief default 12. */
+  snapDistance: number;
 }
 
 export const DEFAULT_EDIT_PREFS: EditPrefs = {
@@ -99,6 +101,7 @@ export const DEFAULT_EDIT_PREFS: EditPrefs = {
   axesFloating: true,
   axesFixed: false,
   axesOrigin: false,
+  snapDistance: 12,
 };
 
 export const VIEW_COLORS_KEY = 'viewColors';
@@ -124,6 +127,7 @@ export function resolveEditPrefs(stored: unknown): EditPrefs {
   const s = (stored && typeof stored === 'object' ? stored : {}) as Partial<EditPrefs>;
   const size = Number(s.handleSize);
   const ch = Number(s.crosshairSize);
+  const snap = Number(s.snapDistance);
   return {
     handleSize: Number.isFinite(size) ? Math.max(1, Math.min(12, Math.round(size))) : DEFAULT_EDIT_PREFS.handleSize,
     startEndIndicators: typeof s.startEndIndicators === 'boolean' ? s.startEndIndicators : DEFAULT_EDIT_PREFS.startEndIndicators,
@@ -135,6 +139,7 @@ export function resolveEditPrefs(stored: unknown): EditPrefs {
     axesFloating: typeof s.axesFloating === 'boolean' ? s.axesFloating : true,
     axesFixed: s.axesFixed === true,
     axesOrigin: s.axesOrigin === true,
+    snapDistance: Number.isFinite(snap) && snap > 0 ? Math.max(1, Math.min(50, Math.round(snap))) : DEFAULT_EDIT_PREFS.snapDistance,
   };
 }
 

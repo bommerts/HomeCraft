@@ -12,7 +12,7 @@ import { editTools, registerEditTool, type EditTool } from './edit-tools';
 import { add, closestOnSegment, dist, dot, norm, scale, sub, v, type Vec2 } from './geometry';
 import { splitWall, type Wall } from './model';
 import { commands, entityTypes, registerTool, type DragSession, type ToolPointer } from './registry';
-import { primHit } from './render2d';
+import { translateDrag } from './plan-handles';
 import { parseAngle, parseLength, formatLength } from './units';
 import { sectionsFor } from './ui/panels';
 import { openSpecDialog } from './ui/spec-dialog';
@@ -123,22 +123,13 @@ function copyDrag(app: App, start: Vec2): DragSession | null {
     })
     .filter((x): x is { type: string; data: unknown } => !!x);
   if (!items.length) return null;
-  const moving = app.editor.withFollowers(sel).filter((r) => has(r, 'translate'));
-  const grid = Number(app.prefs.get('grid')) || 1;
-  let applied = v(0, 0);
+  // The selection moves as a Move handle drag does (from where it was, whatever the way); the copies stay behind.
+  const drag = translateDrag(app, app.editor.withFollowers(sel).filter((r) => has(r, 'translate')), start);
   const levelId = app.levelId;
   return {
-    move: (p) => {
-      const raw = sub(p, start);
-      const delta = v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
-      const step = sub(delta, applied);
-      if (!step.x && !step.y) return;
-      const d = app.store.data;
-      for (const r of moving) entityTypes.get(r.type)!.translate!(d, r.id, step, moving);
-      applied = delta;
-    },
+    move: drag.move,
     end: () => {
-      if (!applied.x && !applied.y) return;
+      if (!drag.delta.x && !drag.delta.y) return;
       const d = app.store.data;
       for (const it of items) entityTypes.get(it.type)?.paste?.(d, JSON.parse(JSON.stringify(it.data)), levelId, v(0, 0));
       if (copyMode === 'once') setTimeout(() => setCopyMode('off'), 0);
@@ -265,6 +256,8 @@ function endMode(app: App, refs = mode.refs): void {
   mode.a = null;
   app.setTool('select');
   reselect(app, refs);
+  // The mode is over: nothing may act on these objects again (the editor keeps click modes out of the Esc history).
+  mode.refs = [];
 }
 
 /** The wall nearest a plan point on the current level (within 10 screen px). */
@@ -298,6 +291,7 @@ function drawModeRefs(app: App, d: DrawingBuilder): void {
 
 registerTool({
   id: 'edit-p2p-move',
+  subMode: true,
   label: 'Point to Point Move',
   cursor: 'crosshair',
   description: 'Move the selection from one point to another, using object snaps.',
@@ -326,6 +320,7 @@ registerTool({
 
 registerTool({
   id: 'edit-center',
+  subMode: true,
   label: 'Center Object',
   cursor: 'crosshair',
   description: 'Click a wall to center the selection along it.',
@@ -363,6 +358,7 @@ registerTool({
 
 registerTool({
   id: 'edit-break',
+  subMode: true,
   label: 'Add Break',
   cursor: 'crosshair',
   description: 'Click a wall to break it into two walls at that point.',
@@ -390,6 +386,7 @@ registerTool({
 
 registerTool({
   id: 'edit-parallel',
+  subMode: true,
   label: 'Make Parallel/Perpendicular',
   cursor: 'crosshair',
   description: 'Click a reference wall; the selected wall turns parallel or perpendicular to it.',
@@ -420,6 +417,7 @@ registerTool({
 
 registerTool({
   id: 'edit-reflect',
+  subMode: true,
   label: 'Reflect About Object',
   cursor: 'crosshair',
   description: 'Click a wall to mirror the selection across it.',
@@ -444,30 +442,24 @@ registerTool({
 // ---------------------------------------------------------------- Select Next Object
 
 let lastClick: Vec2 | null = null;
-/** Remember the plan point of the last click (Select Next Object cycles the objects under it). */
+/** Remember the plan point of the last left or right click (Select Next Object cycles the objects under it). */
 export function noteClick(p: Vec2): void {
   lastClick = p;
 }
 
+/**
+ * Select Next Object (Tab): the next of the objects a click at the last left
+ * or right click could select, in pick order (the same tolerance as a click). Chief:
+ * not for a group selection, which is left as it is (returns false).
+ */
 export function selectNext(app: App): boolean {
+  if (app.selection.length > 1) return false;
   const p = lastClick ?? app.editor.mouse;
-  const zoom = app.editor.zoom;
-  const tol = 4 / zoom;
-  const hits: { ref: EntityRef; pick: number }[] = [];
-  const seen = new Set<string>();
-  const prims = app.editor.prims;
-  for (let i = prims.length - 1; i >= 0; i--) {
-    const pr = prims[i];
-    if (!pr.ref || seen.has(refKey(pr.ref))) continue;
-    if (!primHit(pr, p, tol, zoom)) continue;
-    seen.add(refKey(pr.ref));
-    hits.push({ ref: pr.ref, pick: pr.pick ?? 0 });
-  }
+  const hits = app.editor.pickAllAt(p);
   if (!hits.length) return false;
-  hits.sort((a, b) => b.pick - a.pick);
   const cur = app.selection[0];
-  const idx = cur ? hits.findIndex((h) => sameRef(h.ref, cur)) : -1;
-  app.select(hits[(idx + 1) % hits.length].ref);
+  const idx = cur ? hits.findIndex((h) => sameRef(h, cur)) : -1;
+  app.select(hits[(idx + 1) % hits.length]);
   return true;
 }
 
@@ -660,7 +652,7 @@ registerEditTool({
   types: ['wall'],
   multi: false,
   views: ['plan'],
-  hotkey: 'Ctrl+B',
+  hotkey: '3',
   description: 'Click a wall to break it into two walls.',
   run: (app, refs) => startMode(app, 'edit-break', refs),
 });
@@ -756,10 +748,19 @@ export function installEditTools(app: App): void {
     if (copyMode === 'off' || !hit || !a.editor.isSelected(hit) || e.shift) return null;
     return () => copyDrag(a, e.p);
   });
+  // Select Next Object cycles at the last left or right click (Chief: a right-click
+  // selects whatever tool is active), not at a middle-button pan.
   app.editor.canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 && e.button !== 2) return;
     const r = app.editor.canvas.getBoundingClientRect();
     noteClick(app.editor.screenToPlan(e.clientX - r.left, e.clientY - r.top));
   }, true);
+  // Chief: Esc in Copy/Paste or Multiple Copy mode returns to Main Edit Mode; the next Esc deselects.
+  app.editor.escHooks.push(() => {
+    if (copyMode === 'off') return false;
+    setCopyMode('off');
+    return true;
+  });
   // Drawing tools end any copy mode (Chief: the mode belongs to the selection).
   app.editor.onToolChange(() => {
     if (app.tool !== 'select' && copyMode !== 'off') setCopyMode('off');

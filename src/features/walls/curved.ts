@@ -9,16 +9,17 @@
 // the whole curved wall; its Wall Specification shows the Radius (ends stay
 // put, the center moves, Chief's "Ends" option) and the Facet Angle.
 //
-// Drawing (Chief's Start/End/On Arc mode): press at the start, drag or click
-// to the end, then move to bend the wall and click.
+// Drawing (Chief's Start/End/On Arc mode): press at the start, drag to the
+// end, then move to bend the wall and click. A plain click selects a wall;
+// while one is selected, the first press in empty space only deselects.
 
 import type { App } from '../../core/app';
 import { add, dist, norm, perp, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, newId, type PlanData, type Wall } from '../../core/model';
 import { registerFeature, registerMigration, registerNormalizer, type Tool, type ToolPointer } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import { newWallFields, toolSizes } from './chain';
-import { drawSnap, lengthDimension, minWallLength, PREVIEW, type NewWallSettings } from './common';
+import { deselectOnly, newWallFields, selectWallClick, toolSizes } from './chain';
+import { DRAG_PX, drawSnap, lengthDimension, minWallLength, PREVIEW, toolWallType, type NewWallSettings } from './common';
 import type { WallCurve } from './data';
 
 /** Chief's Automatic Facet Angle. */
@@ -321,6 +322,8 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
     end: null as Vec2 | null,
     mouse: null as Vec2 | null,
     press: null as Vec2 | null,
+    /** The floor the wall is drawn on. */
+    levelId: '',
   };
   const kindOf = (): string => opts.kind ?? opts.settings.kind;
   const reset = (): void => {
@@ -328,6 +331,10 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
     st.end = null;
     st.mouse = null;
     st.press = null;
+  };
+  /** Drawing ends on another floor: no wall is built from ends picked on the floor left behind. */
+  const checkLevel = (app: App): void => {
+    if (st.start && st.levelId !== app.levelId) reset();
   };
   const sizes = (app: App): { thickness: number; height: number } => toolSizes(app, kindOf(), opts.settings, opts.defaults);
   const arcNow = (): Arc | null => (st.start && st.end && st.mouse ? arcThrough(st.start, st.end, st.mouse) : null);
@@ -340,7 +347,7 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
     const kind = kindOf();
     const { thickness: t, height: h } = sizes(app);
     if (dist(a, b) < minWallLength(app, t)) return;
-    const base: Partial<Wall> = { ...(kind === 'wall' ? {} : { kind }), ...(opts.extra?.(app) ?? {}) };
+    const base: Partial<Wall> = { ...(kind === 'wall' ? {} : { kind }), ...toolWallType(opts.settings, kind), ...(opts.extra?.(app) ?? {}) };
     app.store.commit((d) => {
       if (!arc) {
         // Not bent: a straight wall.
@@ -363,43 +370,54 @@ export function curvedTool(opts: CurvedToolOptions): Tool {
     description: opts.description,
     hint: () =>
       !st.start
-        ? `Press at the start of ${opts.noun} and drag (or click) to its end.`
+        ? `Press at the start of ${opts.noun} and drag to its end. Click a wall to select it.`
         : !st.end
-          ? 'Release (or click) at the end of the curved wall. Esc cancels.'
+          ? 'Release at the end of the curved wall. Esc cancels.'
           : 'Move to bend the wall and click to place it (a point the arc passes through). Esc cancels.',
     deactivate: () => reset(),
+    // Two mouse buttons, or a floor change (after the floor has changed): the wall being drawn is dropped.
+    cancel: () => reset(),
     pointerDown(app, e) {
+      checkLevel(app);
       if (e.button === 2) {
         reset();
         return;
       }
       if (e.button !== 0) return;
+      if (!st.start && deselectOnly(app, e)) return;
       const p = snapOf(e);
       if (!st.start) {
         st.start = p;
         st.mouse = p;
         st.press = e.screen;
+        st.levelId = app.levelId;
         return;
       }
-      if (!st.end) {
-        if (dist(p, st.start) < minWallLength(app, sizes(app).thickness)) return;
-        st.end = p;
-        st.mouse = p;
-        return;
-      }
+      if (!st.end) return;
       st.mouse = e.p;
       commit(app);
     },
-    pointerMove(_app, e) {
+    pointerMove(app, e) {
+      checkLevel(app);
       st.mouse = st.end ? e.p : snapOf(e);
     },
+    // Chief's Start/End/On Arc: drag from the start to the end, release, then click to bend.
     pointerUp(app, e) {
+      checkLevel(app);
       const press = st.press;
       st.press = null;
       if (!press || !st.start || st.end || e.button !== 0) return;
-      if (Math.hypot(e.screen.x - press.x, e.screen.y - press.y) <= 6) return;
+      if (Math.hypot(e.screen.x - press.x, e.screen.y - press.y) <= DRAG_PX) {
+        // A plain click draws nothing: it selects a wall (like the straight wall tools).
+        reset();
+        selectWallClick(app, e);
+        return;
+      }
       const p = snapOf(e);
-      if (dist(p, st.start) < minWallLength(app, sizes(app).thickness)) return;
+      if (dist(p, st.start) < minWallLength(app, sizes(app).thickness)) {
+        reset();
+        return;
+      }
       st.end = p;
       st.mouse = p;
     },

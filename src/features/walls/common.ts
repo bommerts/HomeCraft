@@ -1,12 +1,13 @@
 // Small pieces shared by the wall entity, the drawing tools and the wall
 // specification panels: preview colours, the length dimension drawn while
-// drawing, Chief's hold keys, and the defaults of newly drawn walls.
+// drawing, Chief's hold keys and wall snapping, and the defaults (size, Wall
+// Type) of newly drawn walls.
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import { add, dist, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import type { PlanData, Wall } from '../../core/model';
-import { wallKinds, type ToolPointer } from '../../core/registry';
+import { wallKinds, type SnapOptions, type ToolPointer } from '../../core/registry';
 import { formatLength } from '../../core/units';
 
 export const WALL_FILL = '#3b3a36';
@@ -53,6 +54,20 @@ export function drawSnap(e: ToolPointer): { free: boolean; angleStep?: number } 
   return { free: e.ctrl, angleStep: e.shift ? Math.PI / 4 : undefined };
 }
 
+/**
+ * Snap options for drawing (or dragging) walls: Chief's hold keys
+ * (drawSnap), Allowed Angles before Object Snaps ("Always Snap Walls On
+ * Allowed Angles"), and wall ends that join another wall's end or centerline
+ * within the join distance, even with Object Snaps off (Connecting Walls >
+ * Wall Snapping: the larger wall's thickness). The editor reads preferAngle
+ * and joinDistance (core/editor2d snap).
+ */
+export type WallSnapOptions = SnapOptions & { preferAngle?: boolean; joinDistance?: number };
+
+export function wallSnapOptions(e: ToolPointer, from: Vec2 | null, thickness: number): WallSnapOptions {
+  return { from, ...drawSnap(e), preferAngle: true, joinDistance: Math.max(thickness, 1) };
+}
+
 /** Settings a wall tool remembers for the walls it draws (null = the plan / kind default). */
 export interface NewWallSettings {
   thickness: number | null;
@@ -60,12 +75,26 @@ export interface NewWallSettings {
   kind: string;
   /** Use the plan's interior wall thickness by default. */
   interior: boolean;
+  /** The plan's default Wall Type the tool draws with (features/wall-types resolves it). */
+  wallType?: 'exterior' | 'interior';
 }
 
 /** Settings of the Straight Exterior Wall tool (shared with Rectangular Room and Curved Exterior Wall). */
-export const exteriorSettings: NewWallSettings = { thickness: null, height: null, kind: 'wall', interior: false };
+export const exteriorSettings: NewWallSettings = { thickness: null, height: null, kind: 'wall', interior: false, wallType: 'exterior' };
 /** Settings of the Straight Interior Wall tool (shared with Curved Interior Wall). */
-export const interiorSettings: NewWallSettings = { thickness: null, height: null, kind: 'wall', interior: true };
+export const interiorSettings: NewWallSettings = { thickness: null, height: null, kind: 'wall', interior: true, wallType: 'interior' };
+
+/**
+ * The Wall Type of the walls a tool draws. Chief: "The only difference
+ * between the Exterior and Interior Wall Tools is the Wall Type used"; where
+ * a wall stands makes it exterior or interior, but never changes its type.
+ * So a wall keeps the tool's default type wherever it is drawn (`typeAuto`,
+ * which features/wall-types resolves). A thickness typed for the tool gives
+ * the wall a type of its own sized to it instead (no `typeAuto`).
+ */
+export function toolWallType(set: NewWallSettings, kind: string): Partial<Wall> {
+  return set.wallType && kind === 'wall' && set.thickness == null ? { typeAuto: set.wallType } : {};
+}
 
 /** Thickness of a new wall: typed value, else the kind's default, else the plan's exterior/interior default. */
 export function wallThickness(app: App, kind: string, set: NewWallSettings): number {

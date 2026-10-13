@@ -15,9 +15,10 @@
 // helpers are unit-tested.
 
 import type { App } from './app';
-import { add, dist, dot, norm, perp, scale, sub, type Vec2 } from './geometry';
+import type { EntityRef } from './drawing';
+import { add, dist, dot, norm, perp, scale, sub, v, type Vec2 } from './geometry';
 import { clampOpening, wallDir, wallLength, type PlanData } from './model';
-import type { Handle } from './registry';
+import { entityTypes, type DragSession, type Handle } from './registry';
 
 /** A handle as the editor draws it: Chief's role decides its shape and pointer. */
 export interface PlanHandle extends Handle {
@@ -292,4 +293,48 @@ export function entityCenter(app: App, type: string, id: string): Vec2 | null {
     return o ? { x: o.x, y: o.y } : null;
   }
   return null;
+}
+
+/**
+ * The Move handle's drag of a selection (or a drag on it) that has no drag
+ * of its own: `refs` (followers included) move by the pointer's travel
+ * from `start` in Snap Grid steps (Ctrl: freely), inside the open store
+ * preview. Every move starts again from the plan as the drag found it (the
+ * plan keys the last move changed are put back first), so where the
+ * objects land depends only on where the pointer is, never on the way it
+ * went: walls the selection passes over are not picked up, and a drag back
+ * to its start changes nothing. `delta` is the move shown now.
+ */
+export function translateDrag(app: App, refs: EntityRef[], start: Vec2): DragSession & { readonly delta: Vec2 } {
+  const store = app.store;
+  const since = store.revision;
+  const base = new Map<string, string>();
+  for (const [k, val] of Object.entries(store.data)) {
+    const json = JSON.stringify(val);
+    if (json !== undefined) base.set(k, json);
+  }
+  const grid = Number(app.prefs.get('grid')) || 1;
+  let delta = v(0, 0);
+  return {
+    get delta(): Vec2 {
+      return delta;
+    },
+    move: (p, e) => {
+      const raw = sub(p, start);
+      // Ctrl: unrestricted movement, off the grid (Chief).
+      const next = e?.ctrl ? raw : v(Math.round(raw.x / grid) * grid, Math.round(raw.y / grid) * grid);
+      if (next.x === delta.x && next.y === delta.y) return;
+      const d = store.data as unknown as Record<string, unknown>;
+      const changed = store.changedKeysSince(since);
+      const keys = changed === 'all' ? new Set([...base.keys(), ...Object.keys(d)]) : changed;
+      for (const k of keys) {
+        const json = base.get(k);
+        if (json === undefined) delete d[k];
+        else if (changed !== 'all' || JSON.stringify(d[k]) !== json) d[k] = JSON.parse(json);
+      }
+      delta = next;
+      if (!delta.x && !delta.y) return;
+      for (const r of refs) entityTypes.get(r.type)?.translate?.(store.data, r.id, delta, refs);
+    },
+  };
 }

@@ -312,53 +312,96 @@ function strokeTol(prim: Prim, zoom: number): number {
   return s.planWidth !== undefined ? s.planWidth / 2 : (s.width ?? 1) / 2 / Math.max(zoom, 1e-6);
 }
 
-/** Does a primitive cover plan point p (within tol inches)? */
-export function primHit(prim: Prim, p: Vec2, tol: number, zoom = 1): boolean {
-  const t = tol + strokeTol(prim, zoom);
+/**
+ * Distance in plan inches from p to what a primitive draws (0 inside a closed
+ * shape, an arc's filled disc, a text or image box); strokes count from
+ * their edge. Boxes measure the larger of the two axis distances.
+ */
+export function primDistance(prim: Prim, p: Vec2, zoom = 1): number {
+  const s = strokeTol(prim, zoom);
+  let d = Infinity;
   if (prim.k === 'poly') {
     const pts = prim.pts;
-    if (prim.closed && pts.length >= 3 && pointInPolygon(p, pts)) return true;
+    if (prim.closed && pts.length >= 3 && pointInPolygon(p, pts)) return 0;
     const n = prim.closed ? pts.length : pts.length - 1;
-    for (let i = 0; i < n; i++) {
-      if (closestOnSegment(p, pts[i], pts[(i + 1) % pts.length]).d <= t) return true;
-    }
-    return false;
-  }
-  if (prim.k === 'arc') {
-    const d = Math.hypot(p.x - prim.c.x, p.y - prim.c.y);
+    for (let i = 0; i < n; i++) d = Math.min(d, closestOnSegment(p, pts[i], pts[(i + 1) % pts.length]).d);
+  } else if (prim.k === 'arc') {
+    const r = Math.hypot(p.x - prim.c.x, p.y - prim.c.y);
     const full = Math.abs(prim.a1 - prim.a0) >= Math.PI * 2 - 1e-9;
-    if (prim.fill && full && d <= prim.r + t) return true;
-    if (Math.abs(d - prim.r) > t) return false;
-    return arcContainsAngle(prim.a0, prim.a1, prim.ccw, Math.atan2(p.y - prim.c.y, p.x - prim.c.x));
-  }
-  if (prim.k === 'text') {
+    if (prim.fill && full && r <= prim.r) return 0;
+    if (arcContainsAngle(prim.a0, prim.a1, prim.ccw, Math.atan2(p.y - prim.c.y, p.x - prim.c.x))) d = Math.abs(r - prim.r);
+    else
+      for (const a of [prim.a0, prim.a1]) d = Math.min(d, Math.hypot(p.x - prim.c.x - Math.cos(a) * prim.r, p.y - prim.c.y - Math.sin(a) * prim.r));
+  } else {
     const local = rotate({ x: p.x - prim.at.x, y: p.y - prim.at.y }, -(prim.angle ?? 0));
-    const b = textBox(prim, zoom);
-    return local.x >= b.x0 - t && local.x <= b.x1 + t && local.y >= b.y0 - t && local.y <= b.y1 + t;
+    const b = prim.k === 'text' ? textBox(prim, zoom) : { x0: 0, y0: 0, x1: prim.w, y1: prim.h };
+    d = Math.max(b.x0 - local.x, local.x - b.x1, b.y0 - local.y, local.y - b.y1, 0);
   }
-  const local = rotate({ x: p.x - prim.at.x, y: p.y - prim.at.y }, -(prim.angle ?? 0));
-  return local.x >= -t && local.x <= prim.w + t && local.y >= -t && local.y <= prim.h + t;
+  return Math.max(0, d - s);
+}
+
+/** Does a primitive cover plan point p (within tol inches)? */
+export function primHit(prim: Prim, p: Vec2, tol: number, zoom = 1): boolean {
+  return primDistance(prim, p, zoom) <= tol;
+}
+
+interface HitCandidate {
+  prim: Prim;
+  /** 0: selectable (pick > 0) within tol; 1: selectable within `near`; 2: background (pick <= 0) within tol. */
+  tier: number;
+  pick: number;
+  d: number;
+  /** Draw order: later wins a tie. */
+  i: number;
+}
+
+/** Negative when hit a ranks before hit b (see rankHits). */
+function compareHits(a: HitCandidate, b: HitCandidate): number {
+  if (a.tier !== b.tier) return a.tier - b.tier;
+  if (a.tier === 1) {
+    if (a.d !== b.d) return a.d - b.d;
+    if (a.pick !== b.pick) return b.pick - a.pick;
+  } else {
+    if (a.pick !== b.pick) return b.pick - a.pick;
+    if (a.d !== b.d) return a.d - b.d;
+  }
+  return b.i - a.i;
 }
 
 /**
- * The top primitive with a `ref` under plan point p: highest `pick` wins,
- * then the one drawn last. `tol` is in plan inches; `zoom` (px/inch) sizes
- * pixel-based strokes and text.
+ * Every entity at plan point p, best first, one primitive each (the one that
+ * ranks it): selectable objects (pick > 0) within `tol` by highest `pick`,
+ * then nearest, then drawn last; then (Chief's Snap Distance) selectable
+ * objects within `near` by distance; then backgrounds (pick <= 0, rooms)
+ * within `tol`, so a click inside a room near a wall still takes the wall.
+ * `tol` and `near` are plan inches; `zoom` (px/inch) sizes pixel-based
+ * strokes and text.
  */
-export function hitTest(prims: Prim[], p: Vec2, tol: number, zoom = 1): Prim | null {
-  let best: Prim | null = null;
-  let bestPick = -Infinity;
+export function rankHits(prims: Prim[], p: Vec2, tol: number, zoom = 1, near = tol): Prim[] {
+  const best = new Map<string, HitCandidate>();
+  const reach = Math.max(tol, near);
   for (let i = 0; i < prims.length; i++) {
     const prim = prims[i];
     if (!prim.ref) continue;
     const pick = prim.pick ?? 0;
-    if (pick < bestPick) continue;
-    if (primHit(prim, p, tol, zoom)) {
-      best = prim;
-      bestPick = pick;
-    }
+    const d = primDistance(prim, p, zoom);
+    if (d > (pick > 0 ? reach : tol)) continue;
+    const c: HitCandidate = { prim, tier: pick <= 0 ? 2 : d <= tol ? 0 : 1, pick, d, i };
+    const k = refKey(prim.ref);
+    const old = best.get(k);
+    if (!old || compareHits(c, old) < 0) best.set(k, c);
   }
-  return best;
+  return [...best.values()].sort(compareHits).map((c) => c.prim);
+}
+
+/**
+ * The top primitive with a `ref` under plan point p (the first of rankHits):
+ * highest `pick` wins, then the nearest, then the one drawn last. With `near`
+ * wider than `tol`, the nearest selectable primitive within it wins when no
+ * selectable one is within `tol`.
+ */
+export function hitTest(prims: Prim[], p: Vec2, tol: number, zoom = 1, near = tol): Prim | null {
+  return rankHits(prims, p, tol, zoom, near)[0] ?? null;
 }
 
 export interface Rect {

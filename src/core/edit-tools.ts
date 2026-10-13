@@ -17,6 +17,7 @@
 
 import type { App } from './app';
 import type { EntityRef } from './drawing';
+import { tools } from './registry';
 
 export type EditView = 'plan' | '3d';
 
@@ -134,10 +135,16 @@ export function editToolsFor(app: App, refs: EntityRef[], view: EditView = 'plan
   return out.sort((a, b) => (a.order ?? 300) - (b.order ?? 300) || a.label.localeCompare(b.label));
 }
 
-/** Run a tool, reporting failures as a toast. */
+/**
+ * Run a tool, reporting failures as a toast. An internal plan tool (no
+ * toolbar group or menu) it switches to as it runs (the CAD edit clicks,
+ * Join Roof Planes...) is a click mode of the selection, Tool.subMode,
+ * unless that tool says otherwise.
+ */
 export function runEditTool(app: App, t: EditTool, refs: EntityRef[]): void {
   if (!t.run || !editToolEnabled(app, t, refs)) return;
   if (app.store.previewing) app.editor.cancelPending();
+  const before = app.tool;
   try {
     // The steps the tool records name it in the Action History (not the selection it ran on).
     const run = (): void | Promise<void> => t.run!(app, refs);
@@ -151,4 +158,6 @@ export function runEditTool(app: App, t: EditTool, refs: EntityRef[]): void {
     console.error(err);
     app.ui.toast(`${t.label}: ${err instanceof Error ? err.message : String(err)}`, 'error');
   }
+  const mode = app.tool !== before ? tools.get(app.tool) : undefined;
+  if (mode && mode.subMode === undefined && !mode.group && !mode.menu) mode.subMode = true;
 }

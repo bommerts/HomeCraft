@@ -1453,7 +1453,9 @@ const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000, y: Math.r
  * Add a wall from a to b the way Chief Architect does: existing walls are
  * split where the new wall starts, ends or crosses them; the new wall is
  * broken wherever another wall meets or crosses it (so rooms are divided);
- * and stretches already covered by a collinear wall are not added again.
+ * and stretches already covered by a collinear wall are not added again,
+ * except a Room Divider's: an invisible wall gives way to a new wall of
+ * another kind drawn along it (the stretch they share becomes the new wall).
  * Returns the new pieces in order from a to b (none if all was covered).
  */
 export function addWallPieces(
@@ -1480,12 +1482,19 @@ export function addWallPieces(
   const cuts: number[] = [0, L];
   const covered: [number, number][] = [];
   const interior = (t: number): boolean => t > ON_LINE && t < L - ON_LINE;
+  const newKind = extra.kind ?? 'wall';
   for (const w of [...d.walls]) {
     if (w.levelId !== levelId) continue;
     const da = dot(sub(w.a, a), n);
     const db = dot(sub(w.b, a), n);
     const ta = dot(sub(w.a, a), u);
     const tb = dot(sub(w.b, a), u);
+    // A divider piece along the new wall (split at its ends above) is replaced by it.
+    const lies = Math.abs(da) < ON_LINE && Math.abs(db) < ON_LINE && Math.min(ta, tb) > -ON_LINE && Math.max(ta, tb) < L + ON_LINE;
+    if (lies && w.kind === 'divider' && newKind !== 'divider' && Math.abs(tb - ta) > 1) {
+      d.walls.splice(d.walls.indexOf(w), 1);
+      continue;
+    }
     if (Math.abs(da) < ON_LINE && Math.abs(db) < ON_LINE) {
       // Collinear: the part of the new wall it already covers is not added again.
       const lo = Math.max(0, Math.min(ta, tb));
