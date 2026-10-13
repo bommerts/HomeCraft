@@ -7,20 +7,23 @@
 // compared by geometry (core/tee-fixtures.ts), never by wall id.
 
 import { describe, expect, it } from 'vitest';
+import type { App } from '../../core/app';
 import { add, closestOnSegment, dist, dot, labelPoint, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import { entityTypes } from '../../core/registry';
-import { bothForms, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys } from '../../core/tee-fixtures';
+import { bothForms, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import '../walls/index';
 import { outlinePolygon } from '../walls/pieces';
-import { buildAnchorWorld, faceLines, resolveAnchor, snapCandidates, wallU, type AnchorWorld } from './anchors';
+import { buildAnchorWorld, faceLines, resolveAnchor, snapCandidates, walkRun, wallU, type AnchorWorld } from './anchors';
 import type { NewDimension } from './autodims';
+import { resolvedPoints } from './data';
+import { applyWallResize, wallResizeFor } from './dim-entity';
 import { exteriorSides } from './dimlocate';
 import { measureAxis } from './dimgeom';
 import { endToEndDim, exteriorDimsFor, roomDimsFor } from './dim-tools';
 import { locateAlong, type LocateInput } from './locate';
 import { objectTempDims, openingTempDims } from './tempdims';
-import { DEFAULT_LOCATE, type Dimension } from './types';
+import { DEFAULT_LOCATE, type DimAnchor, type Dimension } from './types';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const r2 = (x: number): string => (Math.round(x * 100) / 100 + 0).toFixed(2);
@@ -236,4 +239,84 @@ describe('locating along a dimension line on whole walls', () => {
       }
     });
   }
+});
+
+describe('typing a wall length into a dimension on whole walls', () => {
+  function load(d: PlanData): PlanStore {
+    const s = new PlanStore();
+    s.load(d);
+    return s;
+  }
+
+  /** The 'wend' anchor of the wall corner at p, the wall along p -> q when one has a corner there. */
+  function cornerAt(world: AnchorWorld, p: Vec2, q: Vec2): DimAnchor {
+    const along = norm(sub(q, p));
+    let best: { an: DimAnchor; par: boolean } | null = null;
+    for (const w of world.ix.walls.values()) {
+      for (const end of ['a', 'b'] as const) {
+        for (const side of [1, -1] as const) {
+          const r = walkRun(world.ix, w, end, side);
+          if (r.wall.id !== w.id || dist(r.point, p) > 0.01) continue;
+          const par = Math.abs(dot(wallU(w), along)) > 0.99;
+          if (!best || (par && !best.par)) best = { an: { k: 'wend', w: w.id, end, side }, par };
+        }
+      }
+    }
+    if (!best) throw new Error(`No corner at ${ptKey(p)}`);
+    return best.an;
+  }
+
+  /** Resize what a dimension from p to q measures to `target`; the walls after, joined into runs. */
+  function resize(store: PlanStore, p: Vec2, q: Vec2, target: number): { value: number; walls: string[] } | null {
+    const world = worldOf(store, 'L1');
+    const dim: Dimension = { id: 'dim', levelId: 'L1', kind: 'aligned', a: p, b: q, offset: 24, anchors: [cornerAt(world, p, q), cornerAt(world, q, p)] };
+    store.commit((d) => (d.dimensions = [dim]));
+    const r = wallResizeFor(world, dim, resolvedPoints(dim, world));
+    if (!r) return null;
+    applyWallResize({ store, levelId: 'L1' } as unknown as App, r, target);
+    const after = store.data.dimensions![0];
+    return { value: Math.round(dist(after.a, after.b) * 100) / 100, walls: sortedKeys(joinSegments(store.wallsOn('L1'))) };
+  }
+
+  const cases: { what: string; p: Vec2; q: Vec2; target: number }[] = [
+    // The wall at x = 120 from its foot to where it tees into the top wall (inside faces): the top wall moves up.
+    { what: 'a wall teeing into another (the other wall moves, the T stays)', p: P(117.75, 177), q: P(117.75, 3), target: 198 },
+    // The top wall's inside face from the left corner to the T: the wall at x = 120 moves along it.
+    { what: 'a wall from its corner to a T (the wall at the T moves)', p: P(3, 3), q: P(117.75, 3), target: 102 },
+    // The other way round: the corner wall moves.
+    { what: 'a wall from a T to its corner (the corner wall moves)', p: P(122.25, 3), q: P(237, 3), target: 120 },
+    // The right wall's inside face from the y = 90 wall's T down to the corner: the bottom wall moves.
+    { what: 'a wall between a T and the corner below', p: P(237, 92.25), q: P(237, 177), target: 96 },
+  ];
+  for (const c of cases) {
+    it(c.what, async () => {
+      const { split, whole } = await bothForms(ellLike, { registries: false });
+      const s = resize(split, c.p, c.q, c.target);
+      expect(s).not.toBeNull();
+      expect(s!.value).toBeCloseTo(c.target);
+      expect(resize(whole, c.p, c.q, c.target)).toEqual(s);
+    });
+  }
+
+  it('measures the same wall between two T stems on one side', () => {
+    // The top wall with two walls teeing into it from below at x = 80 and x = 160.
+    const d = emptyPlan();
+    const pts = [P(0, 0), P(240, 0), P(240, 180), P(0, 180)];
+    for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    addWall(d, 'L1', P(80, 0), P(80, 180), 4, 96);
+    addWall(d, 'L1', P(160, 0), P(160, 180), 4, 96);
+    const split = load(d);
+    const whole = load(wholeForm(d));
+    expect(whole.wallsOn('L1').length).toBeLessThan(split.wallsOn('L1').length);
+    const s = resize(split, P(82, 3), P(158, 3), 88);
+    expect(s).not.toBeNull();
+    expect(resize(whole, P(82, 3), P(158, 3), 88)).toEqual(s);
+  });
+
+  it('is not offered across a T on the measured face', async () => {
+    // The top wall's inside face from corner to corner passes the T at x = 120 (split: two pieces).
+    const { split, whole } = await bothForms(ellLike, { registries: false });
+    expect(resize(split, P(3, 3), P(237, 3), 240)).toBeNull();
+    expect(resize(whole, P(3, 3), P(237, 3), 240)).toBeNull();
+  });
 });
