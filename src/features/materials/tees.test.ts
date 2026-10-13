@@ -15,9 +15,9 @@ import '../rooms/index';
 import '../openings/index';
 import './wall-sections';
 import { add, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import { emptyPlan, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import { registerMaterial, wallKinds } from '../../core/registry';
-import { bothForms, ellPlan, FIXTURES, garagePlan, joinSegments, segKey, sortedKeys } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, ellPlan, FIXTURES, garagePlan, joinSegments, segKey, sortedKeys } from '../../core/tee-fixtures';
 import { faceSpans, paintedFace, parseSection, shownFaceKey } from '../rooms/faces';
 import { applyPaint, roomAlongSide, scopeSurfaces, wallFaceAt, wallFaceOf, type Scope, type SurfaceIndex } from './painter-core';
 
@@ -84,9 +84,9 @@ function slantedPlan(): PlanData {
   const d = emptyPlan();
   const P = (x: number, y: number): Vec2 => ({ x, y });
   const pts = [P(0, 0), P(240, 0), P(240, 180), P(0, 180)];
-  for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
-  addWall(d, 'L1', P(100, 0), P(240, 140), 4.5, 96);
-  addWall(d, 'L1', P(0, 120), P(120, 180), 4.5, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+  addSplitWall(d, 'L1', P(100, 0), P(240, 140), 4.5, 96);
+  addSplitWall(d, 'L1', P(0, 120), P(120, 180), 4.5, 96);
   return d;
 }
 

@@ -8,8 +8,8 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, type PlanData, type PlanStore } from '../../core/model';
-import { bothForms, FIXTURES, fixtureApp, joinSegments, sortedKeys } from '../../core/tee-fixtures';
+import { emptyPlan, type PlanData, type PlanStore } from '../../core/model';
+import { addSplitWall, bothForms, FIXTURES, fixtureApp, joinSegments, sortedKeys } from '../../core/tee-fixtures';
 import { exteriorFaces } from '../../core/view3d';
 import { facingExteriorWalls } from '../cameras/views';
 import { hiddenForCamera } from './facing';
@@ -57,10 +57,10 @@ function hidden(s: PlanStore): { cameras: string[][]; rendering: string[][]; vie
 function garageLeft(): PlanData {
   const d = emptyPlan();
   const pts = [P(0, 0), P(0, 360), P(480, 360), P(480, 0)];
-  for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
-  addWall(d, 'L1', P(480, 72), P(720, 72), 6, 96);
-  addWall(d, 'L1', P(720, 72), P(720, 312), 6, 96);
-  addWall(d, 'L1', P(720, 312), P(480, 312), 6, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+  addSplitWall(d, 'L1', P(480, 72), P(720, 72), 6, 96);
+  addSplitWall(d, 'L1', P(720, 72), P(720, 312), 6, 96);
+  addSplitWall(d, 'L1', P(720, 312), P(480, 312), 6, 96);
   d.roomTags.push({ id: 'r1', levelId: 'L1', at: P(240, 180), name: 'House', type: 'living' }, { id: 'r2', levelId: 'L1', at: P(600, 192), name: 'Garage', type: 'garage' });
   return d;
 }

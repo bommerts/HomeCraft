@@ -4,8 +4,8 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, type PlanData, type PlanStore } from '../../core/model';
-import { bothForms, FIXTURES, ptKey } from '../../core/tee-fixtures';
+import { emptyPlan, type PlanData, type PlanStore } from '../../core/model';
+import { addSplitWall, bothForms, FIXTURES, ptKey } from '../../core/tee-fixtures';
 import { planCeilingLights, planExteriorOutlets, planRoomOutlets, planSwitches, planVanityLights, roomEdges, type AutoSpot } from './autoplace';
 import { autoFixtures, autoOpenings, autoRoom, autoWalls, ceilingOf, exteriorWallsOf } from './collect';
 import { electricalSettings } from './types';
@@ -49,11 +49,11 @@ const P = (x: number, y: number): Vec2 => ({ x, y });
 /** A box of 150" walls whose top wall is raked from 96" (x = 0) to 144" (x = 240), a wall teeing into it at x = 120. */
 function rakedRooms(): PlanData {
   const d = emptyPlan();
-  addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
-  addWall(d, 'L1', P(240, 0), P(240, 180), 6, 150);
-  addWall(d, 'L1', P(240, 180), P(0, 180), 6, 150);
-  addWall(d, 'L1', P(0, 180), P(0, 0), 6, 150);
-  addWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 150);
+  addSplitWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
+  addSplitWall(d, 'L1', P(240, 0), P(240, 180), 6, 150);
+  addSplitWall(d, 'L1', P(240, 180), P(0, 180), 6, 150);
+  addSplitWall(d, 'L1', P(0, 180), P(0, 0), 6, 150);
+  addSplitWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 150);
   d.roomTags.push({ id: 'r1', levelId: 'L1', at: P(60, 90), name: 'West', type: 'living' }, { id: 'r2', levelId: 'L1', at: P(180, 90), name: 'East', type: 'bedroom' });
   return d;
 }
@@ -71,11 +71,11 @@ function doorlessRooms(): PlanData {
     [P(360, 240), P(0, 240)],
     [P(0, 240), P(0, 0)],
   ])
-    addWall(d, 'L1', a, b, 6, 96);
-  addWall(d, 'L1', P(72, 0), P(72, 240), 4.5, 96);
-  addWall(d, 'L1', P(180, 0), P(180, 240), 4.5, 96);
-  addWall(d, 'L1', P(0, 84), P(72, 84), 4.5, 96);
-  addWall(d, 'L1', P(180, 96), P(360, 96), 4.5, 96);
+    addSplitWall(d, 'L1', a, b, 6, 96);
+  addSplitWall(d, 'L1', P(72, 0), P(72, 240), 4.5, 96);
+  addSplitWall(d, 'L1', P(180, 0), P(180, 240), 4.5, 96);
+  addSplitWall(d, 'L1', P(0, 84), P(72, 84), 4.5, 96);
+  addSplitWall(d, 'L1', P(180, 96), P(360, 96), 4.5, 96);
   for (const [x, y, name] of [
     [36, 42, 'A0'],
     [36, 160, 'B0'],
@@ -96,8 +96,8 @@ function doorlessRooms(): PlanData {
 function steppedBack(): PlanData {
   const d = emptyPlan();
   const pts = [P(0, 0), P(300, 0), P(300, 60), P(480, 60), P(480, 240), P(0, 240)];
-  pts.forEach((p, i) => addWall(d, 'L1', p, pts[(i + 1) % pts.length], 6, 96));
-  addWall(d, 'L1', P(120, 0), P(120, 240), 4.5, 96);
+  pts.forEach((p, i) => addSplitWall(d, 'L1', p, pts[(i + 1) % pts.length], 6, 96));
+  addSplitWall(d, 'L1', P(120, 0), P(120, 240), 4.5, 96);
   return d;
 }
 

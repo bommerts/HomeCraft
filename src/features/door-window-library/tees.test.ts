@@ -11,9 +11,9 @@ import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
 import { DrawingBuilder } from '../../core/drawing';
 import { editTools } from '../../core/edit-tools';
-import { addWall, emptyPlan, newId, pointOnWall, PlanStore, type Opening, type PlanData } from '../../core/model';
+import { emptyPlan, newId, pointOnWall, PlanStore, type Opening, type PlanData } from '../../core/model';
 import type { Build3DContext } from '../../core/registry';
-import { bothForms, FIXTURES, fixtureApp, ptKey, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, FIXTURES, fixtureApp, ptKey, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import '../walls/index';
 import '../openings/index';
 import '../rooms/index';
@@ -146,8 +146,8 @@ describe('a pocket door beside a T-junction', () => {
   const plan = (tee: number): PlanData => {
     const d = emptyPlan();
     const L = d.levels[0].id;
-    addWall(d, L, P(0, 0), P(240, 0), 6, 96);
-    addWall(d, L, P(tee, 0), P(tee, 120), 4.5, 96);
+    addSplitWall(d, L, P(0, 0), P(240, 0), 6, 96);
+    addSplitWall(d, L, P(tee, 0), P(tee, 120), 4.5, 96);
     // The same ids whatever `tee` is, so only the T tells the plans apart.
     d.walls.forEach((q, i) => (q.id = `w${i + 1}`));
     const w = d.walls.find((q) => q.a.x === 0 && q.a.y === 0)!;
@@ -190,8 +190,8 @@ describe('a barn door on a raked wall beyond a T-junction', () => {
 function teeWindows(): PlanData {
   const d = emptyPlan();
   const L = d.levels[0].id;
-  addWall(d, L, P(0, 0), P(240, 0), 6, 96);
-  addWall(d, L, P(120, 0), P(120, 120), 4.5, 96);
+  addSplitWall(d, L, P(0, 0), P(240, 0), 6, 96);
+  addSplitWall(d, L, P(120, 0), P(120, 120), 4.5, 96);
   for (const x of [100, 140]) {
     const w = d.walls.find((q) => q.a.y === 0 && q.b.y === 0 && Math.min(q.a.x, q.b.x) < x && Math.max(q.a.x, q.b.x) > x)!;
     d.openings.push({ id: newId('o'), wallId: w.id, kind: 'window', offset: Math.abs(x - w.a.x), width: 24, height: 48, sill: 32 });

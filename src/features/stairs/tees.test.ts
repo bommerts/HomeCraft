@@ -8,9 +8,9 @@ import type { App } from '../../core/app';
 import { BuildContext } from '../../core/build3d';
 import { DrawingBuilder } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, type PlanData, type PlanStore } from '../../core/model';
+import { emptyPlan, type PlanData, type PlanStore } from '../../core/model';
 import { wallKinds, type DrawOptions } from '../../core/registry';
-import { bothForms, fixtureApp, ptKey } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, fixtureApp, ptKey } from '../../core/tee-fixtures';
 import { RAILING } from './railing';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -23,10 +23,10 @@ const P = (x: number, y: number): Vec2 => ({ x, y });
 function loftPlan(): PlanData {
   const d = emptyPlan();
   const rail = { kind: RAILING, newelSpacing: 48 };
-  addWall(d, 'L1', P(0, 0), P(300, 0), 3.5, 36, rail);
-  addWall(d, 'L1', P(300, 0), P(300, 120), 3.5, 36, rail);
-  addWall(d, 'L1', P(140, 0), P(140, 120), 3.5, 36, rail);
-  addWall(d, 'L1', P(220, 0), P(220, -100), 4.5, 96);
+  addSplitWall(d, 'L1', P(0, 0), P(300, 0), 3.5, 36, rail);
+  addSplitWall(d, 'L1', P(300, 0), P(300, 120), 3.5, 36, rail);
+  addSplitWall(d, 'L1', P(140, 0), P(140, 120), 3.5, 36, rail);
+  addSplitWall(d, 'L1', P(220, 0), P(220, -100), 4.5, 96);
   return d;
 }
 

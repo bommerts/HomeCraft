@@ -9,7 +9,7 @@ import { add, dot, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, newId, pointOnWall, PlanStore, wallDir, wallLength, type Opening, type PlanData, type Wall } from '../../core/model';
 import { handleProviders } from '../../core/plan-handles';
 import { entityTypes, propsProviders, type PropSection, type ToolPointer } from '../../core/registry';
-import { bothForms, FIXTURES, fixtureApp, ptKey, wholeForm } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, FIXTURES, fixtureApp, ptKey, wholeForm } from '../../core/tee-fixtures';
 import '../walls/index';
 import './index';
 import '../rooms/index';
@@ -236,8 +236,8 @@ function teeBox(tee = 100): PlanData {
   const d = emptyPlan();
   const L = d.levels[0].id;
   const pts = [P(0, 0), P(240, 0), P(240, 120), P(0, 120)];
-  for (let i = 0; i < 4; i++) addWall(d, L, pts[i], pts[(i + 1) % 4], 6, 96);
-  addWall(d, L, P(tee, 120), P(tee, 0), 4.5, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, L, pts[i], pts[(i + 1) % 4], 6, 96);
+  addSplitWall(d, L, P(tee, 120), P(tee, 0), 4.5, 96);
   for (const x of [70, 200]) {
     const w = d.walls.find((q) => q.a.y === 0 && q.b.y === 0 && Math.min(q.a.x, q.b.x) < x && Math.max(q.a.x, q.b.x) > x)!;
     d.openings.push({ id: newId('o'), wallId: w.id, kind: 'window', offset: Math.abs(x - w.a.x), width: 36, height: 48, sill: 32 });

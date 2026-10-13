@@ -15,9 +15,9 @@ import '../ceilings/index';
 import './index';
 import { editTools } from '../../core/edit-tools';
 import { dist } from '../../core/geometry';
-import { addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
+import { emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
 import { estimators, propsProviders, type Build3DContext, type PropSection } from '../../core/registry';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { topsDiffer, wallTopSamples, wallTopsAt } from '../ceilings/tees-kit';
 import { fakeCtx } from '../ceilings/test-kit';
 import { wallHooks } from '../walls/index';
@@ -89,11 +89,11 @@ describe('roofs on whole walls at T-junctions', () => {
     const raked = (): PlanData => {
       const d = emptyPlan();
       const P = (x: number, y: number) => ({ x, y });
-      addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 } as Partial<Wall>);
-      addWall(d, 'L1', P(240, 0), P(240, 180), 6, 96);
-      addWall(d, 'L1', P(240, 180), P(0, 180), 6, 96);
-      addWall(d, 'L1', P(0, 180), P(0, 0), 6, 96);
-      addWall(d, 'L1', P(60, 0), P(60, 180), 4.5, 96);
+      addSplitWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 } as Partial<Wall>);
+      addSplitWall(d, 'L1', P(240, 0), P(240, 180), 6, 96);
+      addSplitWall(d, 'L1', P(240, 180), P(0, 180), 6, 96);
+      addSplitWall(d, 'L1', P(0, 180), P(0, 0), 6, 96);
+      addSplitWall(d, 'L1', P(60, 0), P(60, 180), 4.5, 96);
       return d;
     };
     for (const gableLine of [false, true]) {
@@ -121,11 +121,11 @@ describe('roofs on whole walls at T-junctions', () => {
     const box = (width: number, depth: number, tees: number[], high: number) => (): PlanData => {
       const d = emptyPlan();
       const P = (x: number, y: number) => ({ x, y });
-      addWall(d, 'L1', P(0, 0), P(width, 0), 6, 96, { heightB: high } as Partial<Wall>);
-      addWall(d, 'L1', P(width, 0), P(width, depth), 6, 96);
-      addWall(d, 'L1', P(width, depth), P(0, depth), 6, 96);
-      addWall(d, 'L1', P(0, depth), P(0, 0), 6, 96);
-      for (const x of tees) addWall(d, 'L1', P(x, 0), P(x, depth), 4.5, 96);
+      addSplitWall(d, 'L1', P(0, 0), P(width, 0), 6, 96, { heightB: high } as Partial<Wall>);
+      addSplitWall(d, 'L1', P(width, 0), P(width, depth), 6, 96);
+      addSplitWall(d, 'L1', P(width, depth), P(0, depth), 6, 96);
+      addSplitWall(d, 'L1', P(0, depth), P(0, 0), 6, 96);
+      for (const x of tees) addSplitWall(d, 'L1', P(x, 0), P(x, depth), 4.5, 96);
       return d;
     };
     const cases: { plan: () => PlanData; style: RoofStyle; planes: string[] }[] = [

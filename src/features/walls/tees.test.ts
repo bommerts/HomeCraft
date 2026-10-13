@@ -1,13 +1,14 @@
 // Whole walls at T-junctions (Chief keeps a wall whole where another wall's
 // end meets its middle; only Add Break divides it): the walls feature gives
-// the same result for a plan split at its T's (as addWall builds it) as for
-// the same plan with those walls whole (core/tee-fixtures.ts), compared by
-// geometry, never by wall id. Wall material regions (cut where walls tee in
-// on their side; a full one fills its own stretch of the face, not a wall it
-// was merged into), moving, nudging, dragging and turning a wall and the
-// walls teeing into it, dragging the end of a wall that tees into another,
-// Fix Wall Connections and Add Break. Walls feature only (no wall types):
-// tees-editor.test.ts drives the editor with every feature.
+// the same result for a plan split at its T's (as older plans have it:
+// addSplitWall) as for the same plan with those walls whole
+// (core/tee-fixtures.ts), compared by geometry, never by wall id. Wall
+// material regions (cut where walls tee in on their side; a full one fills
+// its own stretch of the face, not a wall it was merged into), moving,
+// nudging, dragging and turning a wall and the walls teeing into it,
+// dragging the end of a wall that tees into another, Fix Wall Connections
+// and Add Break. Walls feature only (no wall types): tees-editor.test.ts
+// drives the editor with every feature.
 
 import { describe, expect, it } from 'vitest';
 import { DrawingBuilder } from '../../core/drawing';
@@ -15,7 +16,7 @@ import { add, closestOnSegment, cross, dist, dot, norm, perp, scale, sub, type V
 import { addWall, clone, emptyPlan, moveJoint, PlanStore, splitWall, type PlanData, type Wall } from '../../core/model';
 import { translateDrag } from '../../core/plan-handles';
 import { drawers, entityTypes, propsProviders, tools, type EntityRef, type ToolPointer } from '../../core/registry';
-import { FIXTURES, fixtureApp, ptKey, segKey, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
+import { addSplitWall, FIXTURES, fixtureApp, ptKey, segKey, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import './index';
 import { jointDrag, moveWallEnd } from './index';
 import { faceTees, REGION_MATERIAL, regionQuadsIn, regionSpans, regionSurface, rectSpan, type WallRegion } from './regions';
@@ -58,10 +59,10 @@ function teePlan(): PlanData {
   const d = emptyPlan();
   const L = d.levels[0].id;
   const box = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
-  for (let i = 0; i < 4; i++) addWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
-  addWall(d, L, P(120, 0), P(120, 240), INT, 96);
-  addWall(d, L, P(240, 0), P(240, -96), INT, 48);
-  addWall(d, L, P(300, 240), P(360, 180), INT, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
+  addSplitWall(d, L, P(120, 0), P(120, 240), INT, 96);
+  addSplitWall(d, L, P(240, 0), P(240, -96), INT, 48);
+  addSplitWall(d, L, P(300, 240), P(360, 180), INT, 96);
   const on = (at: Vec2): Wall => d.walls.find((x) => closestOnSegment(at, x.a, x.b).d < 0.5 && dist(at, x.a) > 1 && dist(at, x.b) > 1)!;
   const opening = (id: string, at: Vec2, kind: 'door' | 'window', width: number): void => {
     const w = on(at);
@@ -94,8 +95,8 @@ function partitionPlan(): PlanData {
   const d = emptyPlan();
   const L = d.levels[0].id;
   const box = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
-  for (let i = 0; i < 4; i++) addWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
-  addWall(d, L, P(120, 0), P(120, 240), INT, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
+  addSplitWall(d, L, P(120, 0), P(120, 240), INT, 96);
   fullRegion(d, 'f1', P(60, 0), 'left', 'm1');
   fullRegion(d, 'f2', P(240, 0), 'left', 'm2');
   fullRegion(d, 'f3', P(60, 240), 'right', 'm3');
@@ -107,8 +108,8 @@ function slantPlan(): PlanData {
   const d = emptyPlan();
   const L = d.levels[0].id;
   const box = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
-  for (let i = 0; i < 4; i++) addWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
-  addWall(d, L, P(100, 20), P(120, 0), INT, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
+  addSplitWall(d, L, P(100, 20), P(120, 0), INT, 96);
   fullRegion(d, 'f1', P(60, 0), 'left', 'm1');
   fullRegion(d, 'f2', P(240, 0), 'left', 'm2');
   fullRegion(d, 'f4', P(60, 0), 'right', 'm4');
@@ -121,8 +122,8 @@ function stemPlan(): PlanData {
   const d = emptyPlan();
   const L = d.levels[0].id;
   const box = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
-  for (let i = 0; i < 4; i++) addWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
-  addWall(d, L, P(120, 60), P(120, 0), INT, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, L, box[i], box[(i + 1) % 4], EXT, 96);
+  addSplitWall(d, L, P(120, 60), P(120, 0), INT, 96);
   fullRegion(d, 's1', P(120, 30), 'left', 'm1');
   fullRegion(d, 's2', P(120, 30), 'right', 'm2');
   return d;
@@ -583,7 +584,7 @@ describe('editing walls kept whole at T-junctions gives the same walls, doors, w
     ]) {
       const build = (): PlanData => {
         const d = teePlan();
-        addWall(d, d.levels[0].id, P(x, 100), P(x, gap), INT, 96);
+        addSplitWall(d, d.levels[0].id, P(x, 100), P(x, gap), INT, 96);
         return d;
       };
       const { split, whole } = forms(build);
@@ -597,8 +598,8 @@ describe('editing walls kept whole at T-junctions gives the same walls, doors, w
     const build = (): PlanData => {
       const d = teePlan();
       const L = d.levels[0].id;
-      addWall(d, L, P(364, 100), P(600, 100), INT, 96);
-      addWall(d, L, P(480, 100), P(480, 200), INT, 96);
+      addSplitWall(d, L, P(364, 100), P(600, 100), INT, 96);
+      addSplitWall(d, L, P(480, 100), P(480, 200), INT, 96);
       const w = d.walls.find((x) => x.a.y === 100 && x.b.y === 100 && Math.min(x.a.x, x.b.x) >= 480)!;
       d.openings.push({ id: 'o9', wallId: w.id, kind: 'door', offset: dist(w.a, P(540, 100)), width: 30, height: 80, sill: 0 });
       region(d, 'r9', P(540, 100), { side: 'left', s0: dist(w.a, P(500, 100)), s1: dist(w.a, P(580, 100)), y0: 0, y1: 40 }, 'm9');

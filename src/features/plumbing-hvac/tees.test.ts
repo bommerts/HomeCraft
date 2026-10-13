@@ -4,9 +4,9 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, type PlacedObject, type PlanData, type PlanStore } from '../../core/model';
+import { emptyPlan, type PlacedObject, type PlanData, type PlanStore } from '../../core/model';
 import { catalog } from '../../core/registry';
-import { bothForms, FIXTURES, joinSegments, ptKey, sortedKeys } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, FIXTURES, joinSegments, ptKey, sortedKeys } from '../../core/tee-fixtures';
 import { planFixtureRuns, routeWalls, type ConnectOptions } from './connect';
 
 const ALL: ConnectOptions = { supply: true, drains: true, vents: true, gas: true, stack: 'auto', route: 'joists', replace: true };
@@ -29,7 +29,7 @@ function put(catalogId: string, x: number, y: number): PlacedObject {
 /** A 40' x 30' house with a partition at x = 300 teeing into the north and south walls, a kitchen and a bath along the north wall. */
 function house(): PlanData {
   const d = emptyPlan();
-  const w = (a: Vec2, b: Vec2, t = 6): void => void addWall(d, 'L1', a, b, t, 96);
+  const w = (a: Vec2, b: Vec2, t = 6): void => void addSplitWall(d, 'L1', a, b, t, 96);
   w({ x: 0, y: 0 }, { x: 480, y: 0 });
   w({ x: 480, y: 0 }, { x: 480, y: 360 });
   w({ x: 480, y: 360 }, { x: 0, y: 360 });

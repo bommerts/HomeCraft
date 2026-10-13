@@ -7,19 +7,19 @@
 import { describe, expect, it } from 'vitest';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { closestOnSegment, dist, type Vec2 } from '../../core/geometry';
-import { addWall, clone, emptyPlan, type PlanData } from '../../core/model';
+import { clone, emptyPlan, type PlanData } from '../../core/model';
 import { features, layers } from '../../core/registry';
-import { joinSegments, mergeAtTees, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { addSplitWall, joinSegments, mergeAtTees, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 
-/** A 30' x 20' box; a wall at x = 120 tees into the middle of its top and bottom walls. */
+/** A 30' x 20' box; a wall at x = 120 tees into the middle of its top and bottom walls, split there (as older plans have them). */
 function teePlan(): PlanData {
   const d = emptyPlan();
   const L = d.levels[0].id;
   const box = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
-  for (let i = 0; i < 4; i++) addWall(d, L, box[i], box[(i + 1) % 4], 6, 96);
-  addWall(d, L, P(120, 0), P(120, 240), 4.5, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, L, box[i], box[(i + 1) % 4], 6, 96);
+  addSplitWall(d, L, P(120, 0), P(120, 240), 4.5, 96);
   return d;
 }
 

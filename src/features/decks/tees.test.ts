@@ -5,8 +5,8 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, type PlanData, type PlanStore } from '../../core/model';
-import { bothForms, FIXTURES, joinSegments, polyKey, ptKey, segKey, sortedKeys } from '../../core/tee-fixtures';
+import { emptyPlan, type PlanData, type PlanStore } from '../../core/model';
+import { addSplitWall, bothForms, FIXTURES, joinSegments, polyKey, ptKey, segKey, sortedKeys } from '../../core/tee-fixtures';
 import { deckEstimate } from './estimate';
 import { DECK_RAILING } from './model';
 import { isDeckRailing, platformsOn, railContext, railPosts } from './rooms';
@@ -88,12 +88,12 @@ describe('decks with whole walls at T-junctions', () => {
   function porchPlan(): PlanData {
     const d = emptyPlan();
     const pts = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
-    for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
     const rail = { kind: DECK_RAILING };
-    addWall(d, 'L1', P(360, 240), P(360, 384), 3.5, 36, rail);
-    addWall(d, 'L1', P(360, 384), P(0, 384), 3.5, 36, rail);
-    addWall(d, 'L1', P(0, 384), P(0, 240), 3.5, 36, rail);
-    addWall(d, 'L1', P(150, 384), P(150, 240), 3.5, 36, rail);
+    addSplitWall(d, 'L1', P(360, 240), P(360, 384), 3.5, 36, rail);
+    addSplitWall(d, 'L1', P(360, 384), P(0, 384), 3.5, 36, rail);
+    addSplitWall(d, 'L1', P(0, 384), P(0, 240), 3.5, 36, rail);
+    addSplitWall(d, 'L1', P(150, 384), P(150, 240), 3.5, 36, rail);
     d.roomTags.push({ id: 'house', levelId: 'L1', at: P(180, 120), name: 'Living', type: 'living' });
     d.roomTags.push({ id: 'porch', levelId: 'L1', at: P(60, 300), name: 'Porch', type: 'porch' });
     d.roomTags.push({ id: 'deck', levelId: 'L1', at: P(250, 300), name: 'Deck', type: 'deck' });

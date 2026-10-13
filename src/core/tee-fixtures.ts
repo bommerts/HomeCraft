@@ -7,14 +7,15 @@
 // splits the host there (addWallPieces), so until it stops, every feature
 // must give the same results for both forms of a plan:
 //
-//   split  the plan as addWallPieces builds it (hosts split at every T)
+//   split  the plan split at every T, as older plans have it (build it with
+//          addSplitWall, which splits there whatever addWall does)
 //   whole  wholeForm(split): each host split only because of a T merged back
 //          into one wall, as Chief keeps it (never across a crossing, never
 //          pieces whose specifications or tops differ); Auto Merge
 //          (setAutoMergeCollinearWalls) turns split into the same walls
 //
-// Fixtures (FIXTURES, by name), all built with today's addWall:
-//   sample    samplePlan()
+// Fixtures (FIXTURES, by name), all built with addSplitWall:
+//   sample    samplePlan(addSplitWall)
 //   ell       an L: the box's right wall is exterior above the wing that
 //             tees into it and interior beside it; walls tee into it from
 //             both sides, and a T lands on a T
@@ -34,6 +35,8 @@
 // a plan (every registry loaded; migrations and normalizers run, so wall
 // types, foundations, roofs... are derived for each form separately);
 // fixtureApp(store) gives estimators, drawers and the like an App to run in.
+// bothForms checks that the split form has no T-junction left and the whole
+// form has some, so every parity test compares a genuinely split plan.
 //
 // How a feature test compares the two forms: by geometry, never by wall id
 // (a whole wall carries one piece's id and the other pieces are gone).
@@ -51,7 +54,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { App } from './app';
 import { setApp } from './app';
-import { closestOnSegment, cross, dist, dot, norm, sub, type Vec2 } from './geometry';
+import { add, closestOnSegment, cross, dist, dot, norm, scale, sub, teePoints, type Vec2 } from './geometry';
 import { LocalPrefs } from './prefs';
 import {
   addLevel,
@@ -62,6 +65,7 @@ import {
   newId,
   PlanStore,
   samplePlan,
+  splitAtPoint,
   type OpeningKind,
   type Opening,
   type PlanData,
@@ -81,6 +85,55 @@ const H = 96;
 // ---------------------------------------------------------------------------
 // Building fixtures
 
+const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000 });
+
+/**
+ * Add a wall as addWall did before walls stayed whole at T-junctions, to
+ * build plans in the split form older plans have: the walls the new one
+ * starts or ends on the middle of are split there, and the new wall is
+ * broken where other walls end on its middle (a raked top, `heightB`, is
+ * cut at its height there). addWall does the rest (collinear walls, room
+ * dividers, crossings). Returns the first new piece, as addWall does.
+ */
+export function addSplitWall(d: PlanData, levelId: string, a: Vec2, b: Vec2, thickness: number, height: number, extra: Partial<Wall> = {}): Wall {
+  const L = dist(a, b);
+  if (L < 1) return addWall(d, levelId, a, b, thickness, height, extra);
+  splitAtPoint(d, a, levelId);
+  splitAtPoint(d, b, levelId);
+  const u = scale(sub(b, a), 1 / L);
+  const on = (q: Vec2): boolean => Math.abs(cross(u, sub(q, a))) < 0.5;
+  const cuts = d.walls
+    .filter((w) => w.levelId === levelId && !(on(w.a) && on(w.b)))
+    .flatMap((w) => [w.a, w.b].filter(on).map((q) => dot(sub(q, a), u)))
+    .filter((t) => t > 0.5 && t < L - 0.5)
+    .sort((m, n) => m - n);
+  const ts = [0];
+  for (const t of cuts) if (t - ts[ts.length - 1] > 0.5) ts.push(t);
+  ts.push(L);
+  const at = (t: number): Vec2 => (t <= 0 ? { ...a } : t >= L ? { ...b } : round3(add(a, scale(u, t))));
+  const hb = (extra as { heightB?: number }).heightB;
+  const raked = typeof hb === 'number' && Math.abs(hb - height) > 0.01;
+  const top = (t: number): number => (t <= 0 ? height : t >= L ? hb! : Math.round((height + ((hb! - height) * t) / L) * 1000) / 1000);
+  let first: Wall | null = null;
+  for (let i = 0; i + 1 < ts.length; i++) {
+    const own: Partial<Wall> & { heightB?: number } = { ...extra };
+    if (raked) {
+      delete own.heightB;
+      if (Math.abs(top(ts[i + 1]) - top(ts[i])) > 0.01) own.heightB = top(ts[i + 1]);
+    }
+    const w = addWall(d, levelId, at(ts[i]), at(ts[i + 1]), thickness, raked ? top(ts[i]) : height, own);
+    first ??= w;
+  }
+  return first!;
+}
+
+/** How many T-junctions (a wall end on another wall's middle) the walls of each level make. */
+function teeCount(d: PlanData): number {
+  let n = 0;
+  for (const l of d.levels) for (const pts of teePoints(d.walls.filter((w) => w.levelId === l.id)).values()) n += pts.length;
+  return n;
+}
+
 /** Put an opening centred at plan point `at` into the wall (piece) there. */
 function place(d: PlanData, levelId: string, at: Vec2, kind: OpeningKind, extra: Partial<Opening> = {}): void {
   const w = d.walls.find((x) => x.levelId === levelId && closestOnSegment(at, x.a, x.b).d < 0.5 && dist(at, x.a) > 1 && dist(at, x.b) > 1);
@@ -91,7 +144,7 @@ function place(d: PlanData, levelId: string, at: Vec2, kind: OpeningKind, extra:
 
 /** Walls of a closed polygon through `pts`, in order. */
 function loop(d: PlanData, levelId: string, pts: Vec2[], thickness = EXT, height = H): void {
-  for (let i = 0; i < pts.length; i++) addWall(d, levelId, pts[i], pts[(i + 1) % pts.length], thickness, height);
+  for (let i = 0; i < pts.length; i++) addSplitWall(d, levelId, pts[i], pts[(i + 1) % pts.length], thickness, height);
 }
 
 function tag(d: PlanData, levelId: string, at: Vec2, name: string, type: string): void {
@@ -136,7 +189,7 @@ function stableIds(d: PlanData): PlanData {
 
 /** The sample house (model.ts samplePlan): 21 walls, 10 once whole. */
 export function samplePlanFixture(): PlanData {
-  return stableIds(samplePlan());
+  return stableIds(samplePlan(addSplitWall));
 }
 
 /**
@@ -150,11 +203,11 @@ export function ellPlan(): PlanData {
   const d = emptyPlan();
   const L = 'L1';
   loop(d, L, [P(0, 0), P(240, 0), P(240, 180), P(0, 180)]);
-  addWall(d, L, P(240, 60), P(360, 60), EXT, H);
-  addWall(d, L, P(360, 60), P(360, 180), EXT, H);
-  addWall(d, L, P(360, 180), P(240, 180), EXT, H);
-  addWall(d, L, P(120, 0), P(120, 180), INT, H);
-  addWall(d, L, P(120, 90), P(240, 90), INT, H);
+  addSplitWall(d, L, P(240, 60), P(360, 60), EXT, H);
+  addSplitWall(d, L, P(360, 60), P(360, 180), EXT, H);
+  addSplitWall(d, L, P(360, 180), P(240, 180), EXT, H);
+  addSplitWall(d, L, P(120, 0), P(120, 180), INT, H);
+  addSplitWall(d, L, P(120, 90), P(240, 90), INT, H);
   place(d, L, P(240, 30), 'window', { width: 30 });
   place(d, L, P(240, 135), 'door');
   place(d, L, P(96, 0), 'window', { width: 24 });
@@ -181,10 +234,10 @@ export function garagePlan(): PlanData {
   const d = emptyPlan();
   const L = 'L1';
   loop(d, L, [P(0, 0), P(480, 0), P(480, 360), P(0, 360)]);
-  addWall(d, L, P(240, 0), P(240, 360), INT, H);
-  addWall(d, L, P(480, 72), P(720, 72), EXT, H);
-  addWall(d, L, P(720, 72), P(720, 312), EXT, H);
-  addWall(d, L, P(720, 312), P(480, 312), EXT, H);
+  addSplitWall(d, L, P(240, 0), P(240, 360), INT, H);
+  addSplitWall(d, L, P(480, 72), P(720, 72), EXT, H);
+  addSplitWall(d, L, P(720, 72), P(720, 312), EXT, H);
+  addSplitWall(d, L, P(720, 312), P(480, 312), EXT, H);
   place(d, L, P(120, 360), 'door', { width: 36 });
   place(d, L, P(360, 360), 'window', { width: 48 });
   place(d, L, P(120, 0), 'window', { width: 48 });
@@ -221,12 +274,12 @@ export function deckPlan(): PlanData {
   const d = emptyPlan();
   const L = 'L1';
   loop(d, L, [P(0, 0), P(360, 0), P(360, 240), P(0, 240)]);
-  addWall(d, L, P(120, 0), P(120, 240), INT, H);
+  addSplitWall(d, L, P(120, 0), P(120, 240), INT, H);
   const rail = { kind: 'deck-railing' };
-  addWall(d, L, P(360, 240), P(360, 384), 3.5, 36, rail);
-  addWall(d, L, P(360, 384), P(0, 384), 3.5, 36, rail);
-  addWall(d, L, P(0, 384), P(0, 240), 3.5, 36, rail);
-  addWall(d, L, P(180, 384), P(180, 240), 3.5, 36, rail);
+  addSplitWall(d, L, P(360, 240), P(360, 384), 3.5, 36, rail);
+  addSplitWall(d, L, P(360, 384), P(0, 384), 3.5, 36, rail);
+  addSplitWall(d, L, P(0, 384), P(0, 240), 3.5, 36, rail);
+  addSplitWall(d, L, P(180, 384), P(180, 240), 3.5, 36, rail);
   place(d, L, P(60, 240), 'door');
   place(d, L, P(270, 240), 'door', { width: 60 });
   place(d, L, P(60, 0), 'window');
@@ -247,8 +300,8 @@ export function twoFloorPlan(): PlanData {
   const L1 = 'L1';
   const box = [P(0, 0), P(480, 0), P(480, 360), P(0, 360)];
   loop(d, L1, box);
-  addWall(d, L1, P(240, 0), P(240, 360), INT, H);
-  addWall(d, L1, P(0, 180), P(480, 180), INT, H);
+  addSplitWall(d, L1, P(240, 0), P(240, 360), INT, H);
+  addSplitWall(d, L1, P(0, 180), P(480, 180), INT, H);
   place(d, L1, P(120, 360), 'door', { width: 36 });
   place(d, L1, P(120, 0), 'window');
   place(d, L1, P(360, 0), 'window');
@@ -264,8 +317,8 @@ export function twoFloorPlan(): PlanData {
   tag(d, L1, P(360, 270), 'Family', 'family');
   const L2 = addLevel(d, 'above').id;
   loop(d, L2, box);
-  addWall(d, L2, P(0, 144), P(480, 144), INT, H);
-  addWall(d, L2, P(300, 144), P(300, 360), INT, H);
+  addSplitWall(d, L2, P(0, 144), P(480, 144), INT, H);
+  addSplitWall(d, L2, P(300, 144), P(300, 360), INT, H);
   place(d, L2, P(120, 0), 'window');
   place(d, L2, P(360, 0), 'window');
   place(d, L2, P(0, 252), 'window');
@@ -290,13 +343,13 @@ export function twoFloorPlan(): PlanData {
 export function rakedPlan(): PlanData {
   const d = emptyPlan();
   const L = 'L1';
-  addWall(d, L, P(0, 0), P(240, 0), EXT, H, { heightB: 144 } as Partial<Wall>);
-  addWall(d, L, P(240, 0), P(240, 180), EXT, H);
-  addWall(d, L, P(240, 180), P(120, 180), EXT, H);
-  addWall(d, L, P(120, 180), P(0, 180), EXT, 120);
-  addWall(d, L, P(0, 180), P(0, 0), EXT, H);
-  addWall(d, L, P(120, 0), P(120, 180), INT, H);
-  addWall(d, L, P(180, 0), P(180, -60), INT, 48);
+  addSplitWall(d, L, P(0, 0), P(240, 0), EXT, H, { heightB: 144 } as Partial<Wall>);
+  addSplitWall(d, L, P(240, 0), P(240, 180), EXT, H);
+  addSplitWall(d, L, P(240, 180), P(120, 180), EXT, H);
+  addSplitWall(d, L, P(120, 180), P(0, 180), EXT, 120);
+  addSplitWall(d, L, P(0, 180), P(0, 0), EXT, H);
+  addSplitWall(d, L, P(120, 0), P(120, 180), INT, H);
+  addSplitWall(d, L, P(180, 0), P(180, -60), INT, 48);
   place(d, L, P(96, 0), 'window', { width: 24 });
   place(d, L, P(150, 0), 'door', { width: 30 });
   place(d, L, P(204, 0), 'window', { width: 24 });
@@ -432,24 +485,32 @@ export function mergeAtTees(d: PlanData): WallMerge[] {
   return merges;
 }
 
-/** The Chief-style form of a plan built with addWall: a copy with every wall split only at a T whole again. */
+/** The Chief-style form of a plan built with addSplitWall: a copy with every wall split only at a T whole again. */
 export function wholeForm(plan: PlanData): PlanData {
   const d = clone(plan);
   mergeAtTees(d);
   return d;
 }
 
-/** Both forms of a fixture, each loaded into a store as the app opens a plan (`registries: false`: core only). */
+/**
+ * Both forms of a fixture, each loaded into a store as the app opens a plan
+ * (`registries: false`: core only). Throws unless the builder's plan is
+ * genuinely split (no T-junction left: build it with addSplitWall) and its
+ * whole form has T's.
+ */
 export async function bothForms(builder: PlanBuilder, opts: { registries?: boolean } = {}): Promise<{ split: PlanStore; whole: PlanStore }> {
   if (opts.registries !== false) {
     const { loadAllRegistries } = await import('./ui/chief-test-env');
     await loadAllRegistries();
   }
   const plan = builder();
+  const merged = wholeForm(plan);
+  const [inSplit, inWhole] = [teeCount(plan), teeCount(merged)];
+  if (inSplit || !inWhole) throw new Error(`bothForms: want a split form without T-junctions and a whole form with some, got ${inSplit} and ${inWhole}`);
   const split = new PlanStore();
   split.load(plan);
   const whole = new PlanStore();
-  whole.load(wholeForm(plan));
+  whole.load(merged);
   return { split, whole };
 }
 

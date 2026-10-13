@@ -5,8 +5,8 @@
 import { describe, expect, it } from 'vitest';
 import { DrawingBuilder } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, joinSegments, rakedPlan, sortedKeys, type PlanBuilder } from '../../core/tee-fixtures';
+import { emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
+import { addSplitWall, bothForms, ellPlan, FIXTURES, fixtureApp, joinSegments, rakedPlan, sortedKeys, type PlanBuilder } from '../../core/tee-fixtures';
 import '../walls/index';
 import '../rooms/index';
 import { framingEstimate } from './estimate';
@@ -125,11 +125,11 @@ describe('framing of whole walls at T-junctions, as of the same plans split ther
     // it at x = 120: the east room's lowest wall top is the raked wall's 120" there.
     const raked: PlanBuilder = () => {
       const d = emptyPlan();
-      addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
-      addWall(d, 'L1', P(240, 0), P(240, 180), 6, 144);
-      addWall(d, 'L1', P(240, 180), P(0, 180), 6, 144);
-      addWall(d, 'L1', P(0, 180), P(0, 0), 6, 144);
-      addWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 144);
+      addSplitWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
+      addSplitWall(d, 'L1', P(240, 0), P(240, 180), 6, 144);
+      addSplitWall(d, 'L1', P(240, 180), P(0, 180), 6, 144);
+      addSplitWall(d, 'L1', P(0, 180), P(0, 0), 6, 144);
+      addSplitWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 144);
       return d;
     };
     const { split, whole } = await bothForms(raked, { registries: false });
@@ -145,11 +145,11 @@ describe('framing of whole walls at T-junctions, as of the same plans split ther
     // wall teeing into it at x = 120: one room, but the piece from the T starts at 120".
     const falling: PlanBuilder = () => {
       const d = emptyPlan();
-      addWall(d, 'L1', P(0, 0), P(240, 0), 6, 144, { heightB: 96 });
-      addWall(d, 'L1', P(240, 0), P(240, 180), 6, 144);
-      addWall(d, 'L1', P(240, 180), P(0, 180), 6, 144);
-      addWall(d, 'L1', P(0, 180), P(0, 0), 6, 144);
-      addWall(d, 'L1', P(120, 0), P(120, 90), 4.5, 144, { noRoomDef: true } as Partial<Wall>);
+      addSplitWall(d, 'L1', P(0, 0), P(240, 0), 6, 144, { heightB: 96 });
+      addSplitWall(d, 'L1', P(240, 0), P(240, 180), 6, 144);
+      addSplitWall(d, 'L1', P(240, 180), P(0, 180), 6, 144);
+      addSplitWall(d, 'L1', P(0, 180), P(0, 0), 6, 144);
+      addSplitWall(d, 'L1', P(120, 0), P(120, 90), 4.5, 144, { noRoomDef: true } as Partial<Wall>);
       return d;
     };
     const { split, whole } = await bothForms(falling, { registries: false });
@@ -171,11 +171,11 @@ describe('framing of whole walls at T-junctions, as of the same plans split ther
     // into it at x = 180: the piece from the T starts at 132".
     const rising: PlanBuilder = () => {
       const d = emptyPlan();
-      addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
-      addWall(d, 'L1', P(240, 0), P(240, 180), 6, 96);
-      addWall(d, 'L1', P(240, 180), P(0, 180), 6, 96);
-      addWall(d, 'L1', P(0, 180), P(0, 0), 6, 96);
-      addWall(d, 'L1', P(180, 0), P(180, 90), 4.5, 96, { noRoomDef: true } as Partial<Wall>);
+      addSplitWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
+      addSplitWall(d, 'L1', P(240, 0), P(240, 180), 6, 96);
+      addSplitWall(d, 'L1', P(240, 180), P(0, 180), 6, 96);
+      addSplitWall(d, 'L1', P(0, 180), P(0, 0), 6, 96);
+      addSplitWall(d, 'L1', P(180, 0), P(180, 90), 4.5, 96, { noRoomDef: true } as Partial<Wall>);
       return d;
     };
     const { split, whole } = await bothForms(rising, { registries: false });

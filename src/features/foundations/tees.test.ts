@@ -11,7 +11,7 @@ import { DrawingBuilder, type Prim } from '../../core/drawing';
 import { closestOnSegment, type Vec2 } from '../../core/geometry';
 import { addLevel, addWall, emptyPlan, moveJoint, PlanStore, setAutoMergeCollinearWalls, type PlanData, type Wall } from '../../core/model';
 import { drawers, propsProviders, type Field, type PropSection } from '../../core/registry';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import { footingOutlines, footingPolygon, outsideSides } from './build3d';
 import { foundationEstimate } from './estimate';
 import { applyFoundation, foundationSegments, wholeRuns, type FoundationSeg } from './generate';
@@ -293,8 +293,8 @@ describe('foundation walls drawn whole at a T', () => {
     d.levels[0].height = 30;
     addLevel(d, 'above');
     const box = [P(0, 0), P(240, 0), P(240, 120), P(0, 120)];
-    for (let i = 0; i < 4; i++) addWall(d, 'L1', box[i], box[(i + 1) % 4], 8, 30, { kind: 'foundation' });
-    const mid = addWall(d, 'L1', P(120, 0), P(120, 120), 8, 30, { kind: 'foundation' });
+    for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', box[i], box[(i + 1) % 4], 8, 30, { kind: 'foundation' });
+    const mid = addSplitWall(d, 'L1', P(120, 0), P(120, 120), 8, 30, { kind: 'foundation' });
     d.openings.push({ id: 'o1', wallId: mid.id, kind: 'door', offset: 60, width: 30, height: 24, sill: 0 });
     return d;
   };
@@ -402,8 +402,8 @@ describe('generated foundation walls through edits of Floor 1', () => {
   const garageBox = (sep: number, end = 600): PlanData => {
     const d = emptyPlan();
     const box = [P(0, 0), P(end, 0), P(end, 300), P(0, 300)];
-    for (let i = 0; i < 4; i++) addWall(d, 'L1', box[i], box[(i + 1) % 4], 6, 96);
-    addWall(d, 'L1', P(sep, 0), P(sep, 300), 4.5, 96);
+    for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', box[i], box[(i + 1) % 4], 6, 96);
+    addSplitWall(d, 'L1', P(sep, 0), P(sep, 300), 4.5, 96);
     d.roomTags.push({ id: 'g1', levelId: 'L1', at: P(480, 150), type: 'garage' });
     return d;
   };

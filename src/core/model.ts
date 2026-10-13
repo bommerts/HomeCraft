@@ -1950,7 +1950,11 @@ export function addLevel(d: PlanData, where: 'above' | 'below'): Level {
 // ---------------------------------------------------------------------------
 // Sample house: a 44' x 32' single-storey plan with a few rooms.
 
-export function samplePlan(): PlanData {
+/**
+ * The sample house. `add` adds each wall (the parity fixtures pass one that
+ * splits walls at their T's, as older plans have them).
+ */
+export function samplePlan(add: typeof addWall = addWall): PlanData {
   const d = emptyPlan();
   const L = d.levels[0].id;
   const T = d.settings.exteriorWallThickness;
@@ -1961,14 +1965,14 @@ export function samplePlan(): PlanData {
 
   // Exterior
   const ext = [P(0, 0), P(44, 0), P(44, 32), P(0, 32)];
-  for (let i = 0; i < 4; i++) addWall(d, L, ext[i], ext[(i + 1) % 4], T, H);
+  for (let i = 0; i < 4; i++) add(d, L, ext[i], ext[(i + 1) % 4], T, H);
   // Interior: living/kitchen on the left, bedrooms on the right with a hall.
-  addWall(d, L, P(24, 0), P(24, 32), I, H);
-  addWall(d, L, P(24, 14), P(44, 14), I, H);
-  addWall(d, L, P(24, 19), P(44, 19), I, H);
-  addWall(d, L, P(34, 19), P(34, 32), I, H);
-  addWall(d, L, P(34, 0), P(34, 14), I, H);
-  addWall(d, L, P(0, 18), P(12, 18), I, H);
+  add(d, L, P(24, 0), P(24, 32), I, H);
+  add(d, L, P(24, 14), P(44, 14), I, H);
+  add(d, L, P(24, 19), P(44, 19), I, H);
+  add(d, L, P(34, 19), P(34, 32), I, H);
+  add(d, L, P(34, 0), P(34, 14), I, H);
+  add(d, L, P(0, 18), P(12, 18), I, H);
 
   const find = (a: Vec2, b: Vec2): Wall => {
     const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };

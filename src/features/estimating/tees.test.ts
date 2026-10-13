@@ -9,9 +9,9 @@ import '../walls/index';
 import '../rooms/index';
 import '../openings/index';
 import { add, dist, norm, perp, scale, sub } from '../../core/geometry';
-import { addWall, emptyPlan, PlanStore } from '../../core/model';
+import { emptyPlan, PlanStore } from '../../core/model';
 import { registerEstimator } from '../../core/registry';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, joinSegments, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, ellPlan, FIXTURES, fixtureApp, joinSegments, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { roomFaceKeys } from '../rooms/faces';
 import { collectLines } from './collect';
 import { ceilingLines, flooringLines, objectLines, OWN_ESTIMATORS, paintLines, wallFaces, type WallFace } from './takeoff';
@@ -101,9 +101,9 @@ describe('estimates of whole walls at T-junctions', () => {
     // A box with a wall across its lower right corner at 45 degrees and one across its upper left corner at about 27 degrees to the top wall.
     const plan = emptyPlan();
     const pts = [P(0, 0), P(240, 0), P(240, 180), P(0, 180)];
-    for (let i = 0; i < 4; i++) addWall(plan, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
-    addWall(plan, 'L1', P(100, 0), P(240, 140), 4.5, 96);
-    addWall(plan, 'L1', P(0, 120), P(120, 180), 4.5, 96);
+    for (let i = 0; i < 4; i++) addSplitWall(plan, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    addSplitWall(plan, 'L1', P(100, 0), P(240, 140), 4.5, 96);
+    addSplitWall(plan, 'L1', P(0, 120), P(120, 180), 4.5, 96);
     const [split, whole] = [plan, wholeForm(plan)].map((d) => {
       const s = new PlanStore();
       s.load(d);

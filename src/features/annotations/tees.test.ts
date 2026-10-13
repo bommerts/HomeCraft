@@ -3,15 +3,15 @@
 // Dimensions, temporary dimensions, the snap points of the dimension tools,
 // what a drawn dimension line locates, End-to-End on a wall and typing a
 // wall length into a dimension give the same results for a plan split at its
-// T's (as addWall builds it) and for the same plan with those walls whole,
-// compared by geometry (core/tee-fixtures.ts), never by wall id.
+// T's (as older plans have it: addSplitWall) and for the same plan with those
+// walls whole, compared by geometry (core/tee-fixtures.ts), never by wall id.
 
 import { describe, expect, it } from 'vitest';
 import type { App } from '../../core/app';
 import { add, closestOnSegment, dist, dot, labelPoint, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
+import { emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
 import { entityTypes } from '../../core/registry';
-import { bothForms, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import '../walls/index';
 import { outlinePolygon } from '../walls/pieces';
 import { buildAnchorWorld, faceLines, resolveAnchor, snapCandidates, walkRun, wallU, type AnchorWorld } from './anchors';
@@ -60,9 +60,9 @@ const levelsOf = (store: PlanStore): string[] => store.data.levels.filter((l) =>
 function ellLike(): PlanData {
   const d = emptyPlan();
   const pts = [P(0, 0), P(240, 0), P(240, 180), P(0, 180)];
-  for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
-  addWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 96);
-  addWall(d, 'L1', P(120, 90), P(240, 90), 4.5, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+  addSplitWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 96);
+  addSplitWall(d, 'L1', P(120, 90), P(240, 90), 4.5, 96);
   const on = (at: Vec2): string => d.walls.find((w) => Math.abs(dist(w.a, at) + dist(at, w.b) - dist(w.a, w.b)) < 0.01)!.id;
   const off = (at: Vec2): number => dist(d.walls.find((w) => w.id === on(at))!.a, at);
   d.openings.push(
@@ -90,11 +90,11 @@ function stableWallIds(d: PlanData): PlanData {
  */
 function steppedPlan(): PlanData {
   const d = emptyPlan();
-  addWall(d, 'L1', P(0, 0), P(60, 0), 6, 120);
+  addSplitWall(d, 'L1', P(0, 0), P(60, 0), 6, 120);
   const pts = [P(60, 0), P(240, 0), P(240, 180), P(0, 180), P(0, 0)];
-  for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[i + 1], 6, 96);
-  addWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 96);
-  addWall(d, 'L1', P(180, 0), P(180, -60), 4.5, 48);
+  for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', pts[i], pts[i + 1], 6, 96);
+  addSplitWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 96);
+  addSplitWall(d, 'L1', P(180, 0), P(180, -60), 4.5, 48);
   const on = (at: Vec2): Wall => d.walls.find((w) => Math.abs(dist(w.a, at) + dist(at, w.b) - dist(w.a, w.b)) < 0.01)!;
   const place = (id: string, at: Vec2, width: number): void => {
     const w = on(at);
@@ -371,9 +371,9 @@ describe('typing a wall length into a dimension on whole walls', () => {
     // The top wall with two walls teeing into it from below at x = 80 and x = 160.
     const d = emptyPlan();
     const pts = [P(0, 0), P(240, 0), P(240, 180), P(0, 180)];
-    for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
-    addWall(d, 'L1', P(80, 0), P(80, 180), 4, 96);
-    addWall(d, 'L1', P(160, 0), P(160, 180), 4, 96);
+    for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    addSplitWall(d, 'L1', P(80, 0), P(80, 180), 4, 96);
+    addSplitWall(d, 'L1', P(160, 0), P(160, 180), 4, 96);
     const split = load(d);
     const whole = load(wholeForm(d));
     expect(whole.wallsOn('L1').length).toBeLessThan(split.wallsOn('L1').length);

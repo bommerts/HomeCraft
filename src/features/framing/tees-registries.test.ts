@@ -5,8 +5,8 @@
 
 import { describe, expect, it } from 'vitest';
 import { closestOnSegment } from '../../core/geometry';
-import { addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
-import { bothForms, deckPlan, ellPlan, FIXTURES, fixtureApp, garagePlan, rakedPlan, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
+import { emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
+import { addSplitWall, bothForms, deckPlan, ellPlan, FIXTURES, fixtureApp, garagePlan, rakedPlan, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import { framingEstimate } from './estimate';
 import type { Member } from './members';
 import { buildFraming, deriveFraming } from './model';
@@ -116,11 +116,11 @@ describe('framing of whole walls at T-junctions, every feature loaded', () => {
     // x = 180: no room stretch starts there, but the piece of the split wall starts at 132".
     const trussed: PlanBuilder = () => {
       const d = emptyPlan();
-      addWall(d, 'L1', { x: 0, y: 0 }, { x: 240, y: 0 }, 6, 96, { heightB: 144 });
-      addWall(d, 'L1', { x: 240, y: 0 }, { x: 240, y: 180 }, 6, 96);
-      addWall(d, 'L1', { x: 240, y: 180 }, { x: 0, y: 180 }, 6, 96);
-      addWall(d, 'L1', { x: 0, y: 180 }, { x: 0, y: 0 }, 6, 96);
-      addWall(d, 'L1', { x: 180, y: 0 }, { x: 180, y: 90 }, 4.5, 96, { noRoomDef: true } as Partial<Wall>);
+      addSplitWall(d, 'L1', { x: 0, y: 0 }, { x: 240, y: 0 }, 6, 96, { heightB: 144 });
+      addSplitWall(d, 'L1', { x: 240, y: 0 }, { x: 240, y: 180 }, 6, 96);
+      addSplitWall(d, 'L1', { x: 240, y: 180 }, { x: 0, y: 180 }, 6, 96);
+      addSplitWall(d, 'L1', { x: 0, y: 180 }, { x: 0, y: 0 }, 6, 96);
+      addSplitWall(d, 'L1', { x: 180, y: 0 }, { x: 180, y: 90 }, 4.5, 96, { noRoomDef: true } as Partial<Wall>);
       d.framingLines = [{ id: 'tr', kind: 'roof-truss', levelId: 'L1', a: { x: 60, y: -30 }, b: { x: 60, y: 210 } }];
       return d;
     };

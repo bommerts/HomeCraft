@@ -5,8 +5,8 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, pointOnWall, type PlanData, type PlanStore, type Wall } from '../../core/model';
-import { bothForms, FIXTURES, joinSegments, ptKey, sortedKeys } from '../../core/tee-fixtures';
+import { emptyPlan, pointOnWall, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import { addSplitWall, bothForms, FIXTURES, joinSegments, ptKey, sortedKeys } from '../../core/tee-fixtures';
 import { exportIfc } from './export';
 import { GuidSource } from './guid';
 import { parseStep, type StepRef, type StepValue } from './step';
@@ -63,11 +63,11 @@ function spaceHeights(s: PlanStore): number[] {
 /** A box of 150" walls whose top wall is raked from 96" (x = 0) to 144" (x = 240), a wall teeing into it at x = 120. */
 function rakedRooms(): PlanData {
   const d = emptyPlan();
-  addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 } as Partial<Wall>);
-  addWall(d, 'L1', P(240, 0), P(240, 180), 6, 150);
-  addWall(d, 'L1', P(240, 180), P(0, 180), 6, 150);
-  addWall(d, 'L1', P(0, 180), P(0, 0), 6, 150);
-  addWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 150);
+  addSplitWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 } as Partial<Wall>);
+  addSplitWall(d, 'L1', P(240, 0), P(240, 180), 6, 150);
+  addSplitWall(d, 'L1', P(240, 180), P(0, 180), 6, 150);
+  addSplitWall(d, 'L1', P(0, 180), P(0, 0), 6, 150);
+  addSplitWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 150);
   d.roomTags.push({ id: 'r1', levelId: 'L1', at: P(60, 90), name: 'West', type: 'living' }, { id: 'r2', levelId: 'L1', at: P(180, 90), name: 'East', type: 'bedroom' });
   return d;
 }

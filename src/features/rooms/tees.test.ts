@@ -10,9 +10,9 @@ import '../walls/index';
 import './index';
 import '../openings/index';
 import { add, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { addLevel, addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
+import { addLevel, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import { entityTypes, propsProviders, type Field } from '../../core/registry';
-import { bothForms, deckPlan, ellPlan, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, deckPlan, ellPlan, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { faceSpans, paintedFace, parseSection, sectionKey } from './faces';
 import { dividerCeilings, roomCeilingHeight, roomWallFaces } from './index';
 
@@ -83,9 +83,9 @@ function dividedPlan(): PlanData {
   const d = emptyPlan();
   const L = 'L1';
   const pts = [P(0, 0), P(240, 0), P(240, 180), P(0, 180)];
-  for (let i = 0; i < 4; i++) addWall(d, L, pts[i], pts[(i + 1) % 4], 6, 120);
-  addWall(d, L, P(0, 90), P(240, 90), 2, 120, { kind: 'divider' });
-  addWall(d, L, P(120, 90), P(120, 180), 2, 120, { kind: 'divider' });
+  for (let i = 0; i < 4; i++) addSplitWall(d, L, pts[i], pts[(i + 1) % 4], 6, 120);
+  addSplitWall(d, L, P(0, 90), P(240, 90), 2, 120, { kind: 'divider' });
+  addSplitWall(d, L, P(120, 90), P(120, 180), 2, 120, { kind: 'divider' });
   const tag = (id: string, at: Vec2, height: number): void => void d.roomTags.push({ id, levelId: L, at, ceiling: { height } } as PlanData['roomTags'][number]);
   tag('top', P(120, 45), 100);
   tag('sw', P(60, 135), 90);
@@ -101,9 +101,9 @@ function dividedPlan(): PlanData {
 function slantedPlan(): PlanData {
   const d = emptyPlan();
   const pts = [P(0, 0), P(240, 0), P(240, 180), P(0, 180)];
-  for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
-  addWall(d, 'L1', P(100, 0), P(240, 140), 4.5, 96);
-  addWall(d, 'L1', P(0, 120), P(120, 180), 4.5, 96);
+  for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+  addSplitWall(d, 'L1', P(100, 0), P(240, 140), 4.5, 96);
+  addSplitWall(d, 'L1', P(0, 120), P(120, 180), 4.5, 96);
   return d;
 }
 

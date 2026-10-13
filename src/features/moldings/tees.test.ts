@@ -4,9 +4,9 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from '../../core/geometry';
-import { addWall, clone, emptyPlan, PlanStore, type PlanData } from '../../core/model';
+import { clone, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import { commands, estimators } from '../../core/registry';
-import { bothForms, FIXTURES, fixtureApp, joinSegments, polyKey, ptKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, FIXTURES, fixtureApp, joinSegments, polyKey, ptKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { wallCorners } from './corner-geom';
 import { levelCorners, resolveCorner, trimExtent } from './corner-trim';
 import { moldingTotals, roomCeiling, roomMoldings } from './plan';
@@ -143,9 +143,9 @@ describe('room moldings along whole walls', () => {
   function islandPlan(): PlanData {
     const d = emptyPlan();
     const pts = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
-    for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
-    addWall(d, 'L1', P(60, 120), P(300, 120), 4.5, 96);
-    addWall(d, 'L1', P(180, 120), P(180, 200), 4.5, 96);
+    for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    addSplitWall(d, 'L1', P(60, 120), P(300, 120), 4.5, 96);
+    addSplitWall(d, 'L1', P(180, 120), P(180, 200), 4.5, 96);
     const host = d.walls.find((w) => w.a.x === 180 && w.a.y === 120 && w.b.y === 120)!;
     d.openings.push({ id: 'o1', wallId: host.id, kind: 'door', offset: 24, width: 30, height: 80, sill: 0 });
     d.roomTags.push({ id: 'r1', levelId: 'L1', at: P(30, 30), name: 'Great Room', type: 'living' });
@@ -155,11 +155,11 @@ describe('room moldings along whole walls', () => {
   /** A box of 150" walls whose top wall is raked from 96" (x = 0) to 144" (x = 240), a wall teeing into it at x = 120. */
   function rakedRooms(): PlanData {
     const d = emptyPlan();
-    addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
-    addWall(d, 'L1', P(240, 0), P(240, 180), 6, 150);
-    addWall(d, 'L1', P(240, 180), P(0, 180), 6, 150);
-    addWall(d, 'L1', P(0, 180), P(0, 0), 6, 150);
-    addWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 150);
+    addSplitWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
+    addSplitWall(d, 'L1', P(240, 0), P(240, 180), 6, 150);
+    addSplitWall(d, 'L1', P(240, 180), P(0, 180), 6, 150);
+    addSplitWall(d, 'L1', P(0, 180), P(0, 0), 6, 150);
+    addSplitWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 150);
     d.roomTags.push({ id: 'r1', levelId: 'L1', at: P(60, 90), name: 'West', type: 'living' }, { id: 'r2', levelId: 'L1', at: P(180, 90), name: 'East', type: 'bedroom' });
     return d;
   }
