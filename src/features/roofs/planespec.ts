@@ -11,6 +11,7 @@ import type { PlanData } from '../../core/model';
 import { registerProps, type Field, type PropSection } from '../../core/registry';
 import type { RoofPlane } from '../../core/shared';
 import { formatArea, formatLength } from '../../core/units';
+import { isRaked } from '../walls/data';
 import { planArea, planeArea } from './analysis';
 import { planeHeights, runOf, setPlaneHeight, setPlaneOverhang, setPlanePitch, type HeightKind, type HeightLock } from './planeedit';
 import { editPlane, findPlane } from './planes';
@@ -38,7 +39,10 @@ export function topOfPlate(d: PlanData, p: RoofPlane, elevation: number): number
     const s0 = dot(sub(w.a, p.baseA), u);
     const s1 = dot(sub(w.b, p.baseA), u);
     if (Math.max(s0, s1) < -1 || Math.min(s0, s1) > L + 1) continue;
-    best = Math.max(best ?? -Infinity, elevation + w.height);
+    // A raked wall: its highest top under the baseline (the same whole or split where walls tee into it).
+    const top = (x: number): number => w.height + ((w.heightB ?? w.height) - w.height) * Math.max(0, Math.min(1, (x - s0) / (s1 - s0)));
+    const h = isRaked(w) ? Math.max(top(Math.max(Math.min(s0, s1), 0)), top(Math.min(Math.max(s0, s1), L))) : w.height;
+    best = Math.max(best ?? -Infinity, elevation + h);
   }
   return best;
 }

@@ -10,6 +10,7 @@ import { add, cross, dist, dot, norm, perp, pointInPolygon, scale, sub, type Vec
 import type { PlanStore, Wall } from '../../core/model';
 import { wallKindOf, type Build3DContext, type MeshMeta } from '../../core/registry';
 import { gradeOf, roofHeightAt, type RoofPlane } from '../../core/shared';
+import { profileAt } from '../ceilings/geom';
 import { wallHooks, type WallProfilePoint } from '../walls/index';
 import { analyzeRoof, ccwOutline, type LineKind, type RoofLine, type WallSpan } from './analysis';
 import { GeoBuilder, at, v3, type V3 } from './mesh';
@@ -36,14 +37,13 @@ export function wallSpans(store: PlanStore): WallSpan[] {
 /** The material a level's exterior walls show outside (painted override, wall hook default, else paint). */
 export function exteriorMaterialId(ctx: Build3DContext, levelId: string): string {
   const store = ctx.store;
-  const rooms = store.rooms(levelId);
+  const stretches = store.exteriorStretches(levelId);
   for (const w of store.exteriorWalls(levelId)) {
-    const L = dist(w.a, w.b);
-    if (L < 1) continue;
-    const n = perp(scale(sub(w.b, w.a), 1 / L));
-    const mid = scale(add(w.a, w.b), 0.5);
-    const leftInside = rooms.some((r) => pointInPolygon(add(mid, scale(n, w.thickness / 2 + 3)), r.center));
-    const side: 'left' | 'right' = leftInside ? 'right' : 'left';
+    if (dist(w.a, w.b) < 1) continue;
+    // The face outside along an exterior stretch (a wall a wing tees into faces rooms on both sides elsewhere).
+    const st = stretches.get(w.id);
+    if (!st?.length) continue;
+    const side = st[0].outside;
     const painted = ctx.plan.materials[`${w.id}:${side}`];
     if (painted) return painted;
     for (const h of wallHooks.faceMaterial) {
@@ -939,7 +939,6 @@ function envelope(pieces: Piece[], lo: number, hi: number, fallback: number | nu
 }
 
 interface ProfileData {
-  exterior: Set<string>;
   /** Walls a plane cuts (bump-out walls under a slope extended downward). */
   clip: Set<string>;
   byLevel: Map<string, RoofPlane[]>;
@@ -948,7 +947,6 @@ interface ProfileData {
 function profileData(ctx: Build3DContext): ProfileData {
   const cached = ctx.shared.get('roofs:profiles') as ProfileData | undefined;
   if (cached) return cached;
-  const exterior = new Set<string>();
   const clip = new Set<string>();
   const byLevel = new Map<string, RoofPlane[]>();
   for (const p of ctx.plan.roofPlanes ?? []) {
@@ -957,48 +955,99 @@ function profileData(ctx: Build3DContext): ProfileData {
     byLevel.set(p.levelId, [...(byLevel.get(p.levelId) ?? []), p]);
     for (const id of p.clipWalls ?? []) clip.add(id);
   }
-  for (const level of ctx.plan.levels) {
-    if (!byLevel.has(level.id)) continue;
-    for (const w of ctx.store.exteriorWalls(level.id)) exterior.add(w.id);
-  }
-  const data = { exterior, clip, byLevel };
+  const data = { clip, byLevel };
   ctx.shared.set('roofs:profiles', data);
   return data;
 }
 
+/** A profile raised to at least `min`, with the points where it crosses `min` (so it is exact between its points). */
+function atLeast(profile: WallProfilePoint[], min: number): WallProfilePoint[] {
+  const out: WallProfilePoint[] = [];
+  profile.forEach((p, i) => {
+    const q = profile[i - 1];
+    if (q && (q.y - min) * (p.y - min) < 0) out.push({ s: q.s + ((p.s - q.s) * (min - q.y)) / (p.y - q.y), y: min });
+    out.push({ s: p.s, y: Math.max(min, p.y) });
+  });
+  return out;
+}
+
+/** The part of a profile from s = a to s = b. */
+const profileBetween = (profile: WallProfilePoint[], a: number, b: number): WallProfilePoint[] => [
+  { s: a, y: profileAt(profile, a) },
+  ...profile.filter((p) => p.s > a + 1e-4 && p.s < b - 1e-4),
+  { s: b, y: profileAt(profile, b) },
+];
+
+type WallRule = 'exterior' | 'knee' | null;
+
 /**
  * Top profile for a wall under the roof: an exterior wall under a roof edge
  * rises to the roof's underside (gable ends); a wall a plane is extended down
- * over, and a Knee Wall, follow the roof's underside up or down.
+ * over, and a Knee Wall, follow the roof's underside up or down. Chief keeps
+ * a wall whole where a wing tees into it, so this goes by stretch: only the
+ * exterior stretches rise to the roof, a Knee Wall follows it along the
+ * others, and the rest keeps the flat top, as walls split there would.
  */
 export function roofWallProfile(ctx: Build3DContext, wall: Wall): WallProfilePoint[] | null {
   const data = profileData(ctx);
-  const exterior = data.exterior.has(wall.id);
-  const knee = !exterior && !!wall.roof?.knee;
-  if (!exterior && !knee) return null;
-  let planes = data.byLevel.get(wall.levelId);
-  if (knee && !planes?.length) {
-    const below = ctx.store.levelBelow(wall.levelId);
-    planes = below ? data.byLevel.get(below.id) : undefined;
-  }
-  if (!planes?.length) return null;
   const L = dist(wall.a, wall.b);
   if (L < 1) return null;
+  const own = data.byLevel.get(wall.levelId);
+  const exterior = own?.length ? (ctx.store.exteriorStretches(wall.levelId).get(wall.id) ?? []) : [];
+  const lo = -wall.thickness;
+  const hi = L + wall.thickness;
+  // Runs of stretches under one rule, from end a to end b (past the mitred corners).
+  const spans: { a: number; b: number; rule: WallRule }[] = [];
+  for (const st of ctx.store.wallStretches(wall.levelId).get(wall.id) ?? [{ s0: 0, s1: L }]) {
+    const rule: WallRule = exterior.some((x) => x.s0 < st.s1 - 1e-6 && x.s1 > st.s0 + 1e-6) ? 'exterior' : wall.roof?.knee ? 'knee' : null;
+    const last = spans[spans.length - 1];
+    if (last?.rule === rule) last.b = st.s1;
+    else spans.push({ a: st.s0, b: st.s1, rule });
+  }
+  if (spans.every((sp) => !sp.rule)) return null;
+  spans[0].a = lo;
+  spans[spans.length - 1].b = hi;
   const u = scale(sub(wall.b, wall.a), 1 / L);
   const n = perp(u);
   const floor = ctx.store.elevation(wall.levelId);
   const flatTop = floor + wall.height;
-  const lo = -wall.thickness;
-  const hi = L + wall.thickness;
-  const pieces = [
-    ...envelopePieces(planes, add(wall.a, scale(n, wall.thickness / 2)), u, lo, hi, true),
-    ...envelopePieces(planes, sub(wall.a, scale(n, wall.thickness / 2)), u, lo, hi, true),
-  ];
-  if (!pieces.length) return null;
-  const cut = knee || data.clip.has(wall.id);
-  const prof = envelope(pieces, lo, hi, flatTop).map((p) => ({ s: p.s, y: cut ? Math.max(floor + 12, p.y) : Math.max(flatTop, p.y) }));
-  if (!cut && !prof.some((p) => p.y - flatTop > 1)) return null;
-  return prof;
+  const below = ctx.store.levelBelow(wall.levelId);
+  const cut = (rule: WallRule): boolean => rule === 'knee' || (rule === 'exterior' && data.clip.has(wall.id));
+  const profiles = new Map<WallRule, WallProfilePoint[] | null>();
+  const profileOf = (rule: WallRule): WallProfilePoint[] | null => {
+    if (!rule) return null;
+    if (profiles.has(rule)) return profiles.get(rule)!;
+    // A Knee Wall with no roof on its own floor follows the roof over the floor below.
+    const planes = rule === 'exterior' || own?.length ? own : below ? data.byLevel.get(below.id) : undefined;
+    const pieces = planes?.length
+      ? [
+          ...envelopePieces(planes, add(wall.a, scale(n, wall.thickness / 2)), u, lo, hi, true),
+          ...envelopePieces(planes, sub(wall.a, scale(n, wall.thickness / 2)), u, lo, hi, true),
+        ]
+      : [];
+    const prof = pieces.length ? atLeast(envelope(pieces, lo, hi, flatTop), cut(rule) ? floor + 12 : flatTop) : null;
+    profiles.set(rule, prof);
+    return prof;
+  };
+  // A stretch whose top would rise less than 1" keeps the flat top, as a wall of its own would (judged past its ends too).
+  const raised = (sp: { a: number; b: number; rule: WallRule }): WallProfilePoint[] | null => {
+    const prof = profileOf(sp.rule);
+    if (!prof || cut(sp.rule)) return prof;
+    const a = sp.a > lo ? sp.a - wall.thickness : lo;
+    const b = sp.b < hi ? sp.b + wall.thickness : hi;
+    return profileBetween(prof, a, b).some((p) => p.y - flatTop > 1) ? prof : null;
+  };
+  if (spans.length === 1) return raised(spans[0]);
+  // The stretches' tops joined, each stepping just past the T point it starts at.
+  const out: WallProfilePoint[] = [];
+  let any = false;
+  spans.forEach((sp, i) => {
+    const prof = raised(sp);
+    const a = i ? sp.a + 0.01 : sp.a;
+    any ||= !!prof;
+    out.push(...(prof ? profileBetween(prof, a, sp.b) : [{ s: a, y: flatTop }, { s: sp.b, y: flatTop }]));
+  });
+  return any ? out : null;
 }
 
 /** Vertical gable infill on a plane's free top edge below other planes (Dutch gables). */
