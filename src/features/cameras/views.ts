@@ -9,7 +9,7 @@
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import { pointInPolygon, type Vec2 } from '../../core/geometry';
-import type { Level } from '../../core/model';
+import type { Level, PlanStore } from '../../core/model';
 import { floorHoleSources, pick3dHandlers, roomKind, wallKindOf, type MeshMeta } from '../../core/registry';
 import { gradeOf, type SavedCamera } from '../../core/shared';
 import { isDialogOpen } from '../../core/ui/dialog';
@@ -171,6 +171,23 @@ const ISO_DIRS: [number, number][] = [
 
 export function sideName(side: ElevationSide): string {
   return { front: 'Front', back: 'Back', left: 'Left', right: 'Right' }[side];
+}
+
+/**
+ * Hide Camera-Facing Exterior Walls: the exterior walls of a level with an
+ * exterior stretch whose outside faces the eye (plan point). Chief keeps a
+ * wall whole where others tee into it, so it can be exterior along part of
+ * its length only: each exterior stretch is judged on its own, and the
+ * wall is hidden when any of them faces the eye.
+ */
+export function facingExteriorWalls(store: PlanStore, levelId: string, eye: Vec2): string[] {
+  const rooms = store.rooms(levelId);
+  const inside = (p: Vec2): boolean => rooms.some((r) => pointInPolygon(p, r.center));
+  const parts = [...store.exteriorStretches(levelId)].flatMap(([id, list]) => {
+    const thickness = store.wall(id)?.thickness ?? 0;
+    return list.map((st) => ({ id, a: st.a, b: st.b, thickness }));
+  });
+  return [...new Set(facingWalls(parts, inside, eye))];
 }
 
 let hatchTexture: THREE.CanvasTexture | null = null;
@@ -978,11 +995,7 @@ export class CameraViews {
       // From inside the building nothing is hidden [M p.1205: only when the camera is outside].
       if (pos.y >= level.elevation - 1 && pos.y <= top && store.rooms(level.id).some((r) => pointInPolygon(eye, r.center))) return new Set();
     }
-    for (const level of store.data.levels) {
-      const rooms = store.rooms(level.id);
-      const inside = (p: Vec2): boolean => rooms.some((r) => pointInPolygon(p, r.center));
-      for (const id of facingWalls(store.exteriorWalls(level.id), inside, eye)) out.add(id);
-    }
+    for (const level of store.data.levels) for (const id of facingExteriorWalls(store, level.id, eye)) out.add(id);
     return out;
   }
 

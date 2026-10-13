@@ -11,7 +11,9 @@ import type { App } from '../../core/app';
 import { pointInPolygon, type Vec2 } from '../../core/geometry';
 import type { MeshMeta } from '../../core/registry';
 
+/** An exterior wall, or an exterior stretch of one (a wall others tee into is exterior along part of its length only). */
 export interface FacingWall {
+  /** The wall's id. */
   id: string;
   a: Vec2;
   b: Vec2;
@@ -20,7 +22,7 @@ export interface FacingWall {
   thickness: number;
 }
 
-/** Walls whose outside faces the camera at plan point `cam` (the camera must be outside). */
+/** Walls with an exterior stretch whose outside faces the camera at plan point `cam` (the camera must be outside). */
 export function facingWallIds(walls: FacingWall[], cam: Vec2): Set<string> {
   const out = new Set<string>();
   for (const w of walls) {
@@ -31,7 +33,7 @@ export function facingWallIds(walls: FacingWall[], cam: Vec2): Set<string> {
   return out;
 }
 
-/** Exterior walls of every level with their outward normals. */
+/** The exterior stretches of the walls of every level (Chief keeps a wall whole at a T) with their outward normals. */
 export function exteriorWallFaces(app: App): { levelId: string; walls: FacingWall[]; footprints: Vec2[][]; y0: number; y1: number }[] {
   const store = app.store;
   const out: { levelId: string; walls: FacingWall[]; footprints: Vec2[][]; y0: number; y1: number }[] = [];
@@ -39,15 +41,19 @@ export function exteriorWallFaces(app: App): { levelId: string; walls: FacingWal
     const rooms = store.rooms(level.id);
     const inside = (p: Vec2): boolean => rooms.some((r) => pointInPolygon(p, r.center));
     const walls: FacingWall[] = [];
-    for (const w of store.exteriorWalls(level.id)) {
-      const dx = w.b.x - w.a.x;
-      const dy = w.b.y - w.a.y;
-      const len = Math.hypot(dx, dy) || 1;
-      const n = { x: -dy / len, y: dx / len };
-      const mid = { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 };
-      const off = w.thickness / 2 + 3;
-      const plusInside = inside({ x: mid.x + n.x * off, y: mid.y + n.y * off });
-      walls.push({ id: w.id, a: w.a, b: w.b, out: plusInside ? { x: -n.x, y: -n.y } : n, thickness: w.thickness });
+    for (const [id, list] of store.exteriorStretches(level.id)) {
+      const w = store.wall(id);
+      if (!w) continue;
+      for (const { a, b } of list) {
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const n = { x: -dy / len, y: dx / len };
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        const off = w.thickness / 2 + 3;
+        const plusInside = inside({ x: mid.x + n.x * off, y: mid.y + n.y * off });
+        walls.push({ id, a, b, out: plusInside ? { x: -n.x, y: -n.y } : n, thickness: w.thickness });
+      }
     }
     const elev = store.elevation(level.id);
     out.push({ levelId: level.id, walls, footprints: store.footprints(level.id), y0: elev, y1: elev + level.height });
@@ -64,11 +70,13 @@ export function hiddenForCamera(app: App, camPos: THREE.Vector3): Set<string> {
     if (camPos.y >= l.y0 - 1 && camPos.y <= l.y1 + 1 && l.footprints.some((f) => pointInPolygon(plan, f))) return new Set();
   }
   const keys = new Set<string>();
-  const hiddenWalls: FacingWall[] = [];
+  // A hidden wall goes as a whole (with what hangs anywhere along it), even where it is not exterior.
+  const hiddenWalls: { id: string; a: Vec2; b: Vec2; thickness: number }[] = [];
   for (const l of levels) {
     for (const id of facingWallIds(l.walls, plan)) {
       keys.add(`wall:${id}`);
-      hiddenWalls.push(l.walls.find((w) => w.id === id)!);
+      const w = app.store.wall(id);
+      if (w) hiddenWalls.push(w);
     }
   }
   if (!hiddenWalls.length) return keys;
