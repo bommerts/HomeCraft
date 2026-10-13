@@ -19,6 +19,7 @@ import {
   PlanStore,
   registerNormalizer,
   registerWallEndSlideHook,
+  registerWallMergeSpec,
   registerWallSplitHook,
   samplePlan,
   setAutoMergeCollinearWalls,
@@ -396,6 +397,60 @@ describe('mergeCollinearWalls', () => {
     expect(merges.map((m) => `${m.droppedId}->${m.kept.id}`)).toEqual(['a2->a1']);
     expect(d.walls.map((w) => w.id)).toEqual(['a1', 'stem', 'b1', 'b2']);
     expect('heightB' in d.walls[0]).toBe(false);
+  });
+
+  it('compares what the merge specifications leave, and never merges walls they keep apart', () => {
+    let on = true;
+    registerWallMergeSpec((w, spec) => {
+      if (!on) return;
+      // As a normalizer works it out from where the wall is.
+      delete spec.testSide;
+      if ((w as Wall & { testGenerated?: boolean }).testGenerated) return false;
+    });
+    try {
+      const d = emptyPlan();
+      d.walls = [
+        wall('a1', P(0, 0), P(120, 0), { testSide: 'left' } as Partial<Wall>),
+        wall('a2', P(120, 0), P(240, 0), { testSide: 'right' } as Partial<Wall>),
+        wall('g1', P(0, 100), P(120, 100), { testGenerated: true } as Partial<Wall>),
+        wall('g2', P(120, 100), P(240, 100), { testGenerated: true } as Partial<Wall>),
+      ];
+      expect(mergeCollinearWalls(d).map((m) => `${m.droppedId}->${m.kept.id}`)).toEqual(['a2->a1']);
+      // The kept wall keeps its own fields; normalizers work them out again.
+      expect(d.walls.map((w) => w.id)).toEqual(['a1', 'g1', 'g2']);
+      expect((d.walls[0] as Wall & { testSide?: string }).testSide).toBe('left');
+    } finally {
+      on = false;
+    }
+  });
+
+  it('runs the normalizers once more over walls merged in the last pass', () => {
+    let active = true;
+    const seen: number[] = [];
+    registerNormalizer((d) => {
+      if (!active) return;
+      seen.push(d.walls.length);
+      // The first two passes change a wall; the third lets the pieces merge.
+      const other = d.walls.find((w) => w.id === 'other');
+      if (seen.length < 3 && other) other.thickness += 1;
+      if (seen.length === 3) for (const w of d.walls) delete (w as Wall & { testBlock?: number }).testBlock;
+    });
+    const d = emptyPlan();
+    d.walls = [
+      wall('a1', P(0, 0), P(120, 0), { testBlock: 1 } as Partial<Wall>),
+      wall('a2', P(120, 0), P(240, 0), { testBlock: 2 } as Partial<Wall>),
+      wall('stem', P(120, 0), P(120, 100)),
+      wall('other', P(0, 200), P(0, 300)),
+    ];
+    setAutoMergeCollinearWalls(true);
+    try {
+      const s = load(d);
+      expect(seen).toEqual([4, 4, 4, 3]);
+      expect(s.data.walls.map((w) => w.id)).toEqual(['a1', 'stem', 'other']);
+    } finally {
+      setAutoMergeCollinearWalls(false);
+      active = false;
+    }
   });
 
   it('runs after the feature normalizers when merging automatically, so fields they fill count', () => {
