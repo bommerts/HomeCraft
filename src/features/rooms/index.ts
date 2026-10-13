@@ -218,7 +218,7 @@ export interface RoomWallRun {
   side: WallSide;
 }
 
-/** The parts of the walls around a room, in the order of its edges (a wall others tee into is cut at the room's corners). */
+/** The parts of the walls around a room, wall by wall as its edges reach them (a wall others tee into is cut at the room's corners). */
 export function roomWallRuns(room: Room): RoomWallRun[] {
   const out: RoomWallRun[] = [];
   const byWall = new Map<string, RoomWallRun[]>();
