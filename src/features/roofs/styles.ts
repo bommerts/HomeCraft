@@ -96,6 +96,16 @@ export function setRoof(w: Wall, r: WallRoofDirectives | null): void {
   else w.roof = r;
 }
 
+/**
+ * Set the directives a roof style gives an exterior wall. Its Knee Wall
+ * setting stays: that acts only where the wall is not exterior (beside a
+ * wing teeing into it, as Chief keeps the wall whole), which no style shapes.
+ */
+function restyle(w: Wall, r: WallRoofDirectives | null): void {
+  const knee = w.roof?.knee;
+  setRoof(w, knee ? { ...(r ?? {}), knee } : r);
+}
+
 /** Apply a roof style to the exterior walls of every floor (inside a commit). */
 export function applyRoofStyle(d: PlanData, style: RoofStyle, pitch: number, rs: RoofSettings): void {
   if (style === 'keep') return;
@@ -131,40 +141,40 @@ export function applyRoofStyle(d: PlanData, style: RoofStyle, pitch: number, rs:
           if (w.levelId !== level.id) continue;
           switch (style) {
             case 'hip':
-              setRoof(w, pitch !== rs.roofPitch ? { pitch } : null);
+              restyle(w, pitch !== rs.roofPitch ? { pitch } : null);
               break;
             case 'gable':
-              setRoof(w, end ? { gable: true } : pitch !== rs.roofPitch ? { pitch } : null);
+              restyle(w, end ? { gable: true } : pitch !== rs.roofPitch ? { pitch } : null);
               break;
             case 'dutch':
-              setRoof(w, end ? { dutch: true, upperStart: startAt(w, Math.min(halfDepth * 0.4, 72), pitch) } : pitch !== rs.roofPitch ? { pitch } : null);
+              restyle(w, end ? { dutch: true, upperStart: startAt(w, Math.min(halfDepth * 0.4, 72), pitch) } : pitch !== rs.roofPitch ? { pitch } : null);
               break;
             case 'shed': {
               const hd = edir(high!);
               const parallel = Math.abs(cross(edir(e), hd)) < 0.1;
               const sameSide = parallel && dot(eout(e), eout(high!)) > 0.9;
-              if (sameSide) setRoof(w, { shedHigh: true });
-              else if (parallel) setRoof(w, { pitch });
-              else setRoof(w, { gable: true });
+              if (sameSide) restyle(w, { shedHigh: true });
+              else if (parallel) restyle(w, { pitch });
+              else restyle(w, { gable: true });
               break;
             }
             case 'gambrel': {
               const lower = Math.min(24, Math.max(16, pitch * 3));
-              setRoof(w, end ? { gable: true } : { pitch: lower, upperPitch: pitch, upperStart: startAt(w, Math.max(24, halfDepth * 0.3), lower) });
+              restyle(w, end ? { gable: true } : { pitch: lower, upperPitch: pitch, upperStart: startAt(w, Math.max(24, halfDepth * 0.3), lower) });
               break;
             }
             case 'mansard': {
               const lower = 24;
-              setRoof(w, { pitch: lower, upperPitch: Math.min(pitch, 4), upperStart: startAt(w, Math.min(48, Math.max(18, halfDepth * 0.2)), lower) });
+              restyle(w, { pitch: lower, upperPitch: Math.min(pitch, 4), upperStart: startAt(w, Math.min(48, Math.max(18, halfDepth * 0.2)), lower) });
               break;
             }
             case 'saltbox': {
               const front = eout(e).y > 0.5;
-              setRoof(w, end ? { gable: true } : front ? { pitch: Math.min(24, pitch * 2) } : { pitch });
+              restyle(w, end ? { gable: true } : front ? { pitch: Math.min(24, pitch * 2) } : { pitch });
               break;
             }
             case 'flat':
-              setRoof(w, { pitch: 0 });
+              restyle(w, { pitch: 0 });
               break;
           }
         }

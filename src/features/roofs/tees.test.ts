@@ -201,26 +201,34 @@ describe('roofs on whole walls at T-junctions', () => {
     expect(top[`L1|${ptKey({ x: 240, y: 70 })}`]).toBe(96);
   });
 
-  it('follows the roof down along the interior stretches of a knee wall', () => {
+  it('follows the roof down along the interior stretches of a knee wall, under every roof style', () => {
     // The box's right wall is 150" high: above the roof beside the wing, where a knee wall follows the roof down.
     const tall = (d: PlanData): PlanData => {
       for (const w of along240(d)) w.height = 150;
       return d;
     };
-    const splitPlan = tall(ellPlan());
-    for (const w of along240(splitPlan)) if (Math.max(w.a.y, w.b.y) > 60) w.roof = { knee: true };
-    const wholePlan = wholeForm(tall(ellPlan()));
-    expect(along240(wholePlan)).toHaveLength(1);
-    along240(wholePlan)[0].roof = { knee: true };
-    const split = load(splitPlan);
-    const whole = load(wholePlan);
-    expect(planes(whole)).toEqual(planes(split));
-    const pts = wallTopSamples(whole);
-    const top = tops(whole, pts);
-    expect(topsDiffer(top, tops(split, pts))).toEqual([]);
-    // Exterior above the wing: the wall keeps its 150" top; beside it the knee wall comes down to the roof.
-    expect(top[`L1|${ptKey({ x: 240, y: 30 })}`]).toBe(150);
-    expect(top[`L1|${ptKey({ x: 240, y: 70 })}`]).toBeLessThan(150);
+    const forms = (): { split: PlanStore; whole: PlanStore } => {
+      const splitPlan = tall(ellPlan());
+      for (const w of along240(splitPlan)) if (Math.max(w.a.y, w.b.y) > 60) w.roof = { knee: true };
+      const wholePlan = wholeForm(tall(ellPlan()));
+      expect(along240(wholePlan)).toHaveLength(1);
+      along240(wholePlan)[0].roof = { knee: true };
+      return { split: load(splitPlan), whole: load(wholePlan) };
+    };
+    // A roof style rewrites the exterior walls' directives; the whole wall is one of them and keeps its Knee Wall.
+    for (const style of STYLE_OPTIONS) {
+      const { split, whole } = forms();
+      for (const s of [split, whole]) s.commit((d) => applyRoofStyle(d, style.value, 8, roofSettings(d.settings)));
+      expect(along240(whole.data)[0].roof?.knee, style.value).toBe(true);
+      expect(planes(whole), style.value).toEqual(planes(split));
+      const pts = wallTopSamples(whole);
+      const top = tops(whole, pts);
+      expect(topsDiffer(top, tops(split, pts)), style.value).toEqual([]);
+      if (style.value !== 'keep') continue;
+      // Exterior above the wing: the wall keeps its 150" top; beside it the knee wall comes down to the roof.
+      expect(top[`L1|${ptKey({ x: 240, y: 30 })}`]).toBe(150);
+      expect(top[`L1|${ptKey({ x: 240, y: 70 })}`]).toBeLessThan(150);
+    }
   });
 
   it('offers the exterior Roof Options and Knee Wall by stretch', async () => {
