@@ -234,13 +234,27 @@ export function resolveCorner(store: PlanStore, t: CornerTrim, corners: LevelCor
   return nearestCorner(corners, t.at, t.wallId && w ? 6 : LOOSE_TOLERANCE);
 }
 
-/** Point a trim at a corner (position, side and the wall it follows). */
+/**
+ * Point a trim at a corner (position, side and the wall it follows: one
+ * with an end there, the stem at a T, since the wall running through has
+ * none).
+ */
 function attach(t: CornerTrim, c: LevelCorner): void {
   t.at = { x: Math.round(c.p.x * 1000) / 1000, y: Math.round(c.p.y * 1000) / 1000 };
   t.exterior = c.exterior;
-  t.wallId = c.wall1.id;
-  t.end = dist(c.wall1.a, c.node) <= dist(c.wall1.b, c.node) ? 'a' : 'b';
-  t.side = c.side1;
+  const endsAt = (w: Wall): boolean => Math.min(dist(w.a, c.node), dist(w.b, c.node)) <= 1;
+  const [w, side] = endsAt(c.wall1) || !endsAt(c.wall2) ? [c.wall1, c.side1] : [c.wall2, c.side2];
+  t.wallId = w.id;
+  t.end = dist(w.a, c.node) <= dist(w.b, c.node) ? 'a' : 'b';
+  t.side = side;
+}
+
+/** The top of a wall at plan point p along it (a raked top slopes from `height` at a to `heightB` at b). */
+function topAt(w: Wall, p: Vec2): number {
+  if (typeof w.heightB !== 'number' || !Number.isFinite(w.heightB)) return w.height;
+  const L2 = (w.b.x - w.a.x) ** 2 + (w.b.y - w.a.y) ** 2;
+  const k = L2 > 0 ? Math.min(1, Math.max(0, dot(sub(p, w.a), sub(w.b, w.a)) / L2)) : 0;
+  return w.height + (w.heightB - w.height) * k;
 }
 
 /** Whether a trim of this kind already sits at a corner. */
@@ -255,7 +269,7 @@ export function trimExtent(store: PlanStore, t: CornerTrim, c: LevelCorner): { y
   const elev = level.elevation;
   const platform = store.levelBelow(level.id) ? elev - level.floorThickness : elev;
   const y0 = Number.isFinite(t.bottom) ? elev + t.bottom! : c.exterior ? platform : elev;
-  const y1 = Number.isFinite(t.top) ? elev + t.top! : elev + Math.min(c.wall1.height, c.wall2.height);
+  const y1 = Number.isFinite(t.top) ? elev + t.top! : elev + Math.min(topAt(c.wall1, c.node), topAt(c.wall2, c.node));
   return y1 - y0 > 0.25 ? { y0, y1 } : null;
 }
 

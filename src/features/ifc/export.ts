@@ -562,7 +562,9 @@ export function exportIfc(store: PlanStore, options: IfcExportOptions = {}): Ifc
   // ------------------------------------------------------------ walls, doors, windows
   function exportWalls(level: Level, stPlacement: StepRef, contained: StepRef[]): void {
     const outlines = store.outlines(level.id);
-    const exterior = new Set(store.exteriorWalls(level.id).map((x) => x.id));
+    // A wall is external when any stretch of it is (Chief keeps a wall whole where others tee into it); a door or window when its own stretch is.
+    const exterior = store.exteriorStretches(level.id);
+    const openingExt = (o: Opening): boolean => (exterior.get(o.wallId) ?? []).some((st) => o.offset >= st.s0 - 0.5 && o.offset <= st.s1 + 0.5);
     const openings = store.openingsOn(level.id);
     for (const wall of store.wallsOn(level.id)) {
       const cls = wallClass(wall);
@@ -613,7 +615,7 @@ export function exportIfc(store: PlanStore, options: IfcExportOptions = {}): Ifc
       }
       contained.push(ref);
       if (cls !== 'wall') continue;
-      for (const o of openings) if (o.wallId === wall.id) exportOpening(o, wall, ref, placement, isExt, contained);
+      for (const o of openings) if (o.wallId === wall.id) exportOpening(o, wall, ref, placement, openingExt(o), contained);
     }
   }
 
@@ -671,7 +673,16 @@ export function exportIfc(store: PlanStore, options: IfcExportOptions = {}): Ifc
       if (!opts.spaces) return;
       const inner = cleanPolygon(room.inner.map(toIfc));
       if (!inner) return;
-      const hs = room.wallIds.map((id) => store.wall(id)?.height).filter((h): h is number => typeof h === 'number');
+      // The lowest wall top where the room runs along it (a raked top slopes from `height` at a to `heightB` at b).
+      const hs: number[] = [];
+      room.wallIds.forEach((id, k) => {
+        const wall = store.wall(id);
+        if (!wall) return;
+        const L = Math.hypot(wall.b.x - wall.a.x, wall.b.y - wall.a.y);
+        const rise = typeof wall.heightB === 'number' && Number.isFinite(wall.heightB) && L > 0 ? (wall.heightB - wall.height) / L : 0;
+        const e = room.edges?.[k];
+        hs.push(Math.min(wall.height + rise * (e?.s0 ?? 0), wall.height + rise * (e?.s1 ?? L)));
+      });
       const ceiling = hs.length ? Math.min(...hs) : level.height;
       const pl = localPlacement(stPlacement, identity3);
       const solid = extrudePolygon(inner, m(ceiling), 'space');

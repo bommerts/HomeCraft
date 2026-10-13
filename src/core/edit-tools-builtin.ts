@@ -335,17 +335,23 @@ registerTool({
     const w = hit.wall;
     const L = dist(w.a, w.b);
     const dir = norm(sub(w.b, w.a));
+    // Centre on the part of the wall clicked, between the walls teeing into it around the click (Chief keeps a wall whole at a T).
+    const at = dot(sub(hit.point, w.a), dir);
+    const tees = (app.store.teeStems(w.levelId).get(w.id) ?? []).map((t) => t.s);
+    const s0 = Math.max(0, ...tees.filter((s) => s <= at));
+    const s1 = Math.min(L, ...tees.filter((s) => s > at));
+    const mid = (s0 + s1) / 2;
     const openings = mode.refs.filter((r) => r.type === 'opening');
     const others = mode.refs.filter((r) => r.type !== 'opening' && has(r, 'translate'));
     const b = unionBounds(others.map((r) => boundsOf(app, r)));
     app.store.commit((d) => {
       for (const r of openings) {
         const o = d.openings.find((x) => x.id === r.id);
-        if (o && o.wallId === w.id) o.offset = L / 2;
+        if (o && o.wallId === w.id && o.offset >= s0 && o.offset <= s1) o.offset = mid;
       }
       if (b) {
         const t = dot(sub(centerOf(b), w.a), dir);
-        const delta = scale(dir, L / 2 - t);
+        const delta = scale(dir, mid - t);
         const sel = app.editor.withFollowers(others);
         for (const r of sel) entityTypes.get(r.type)?.translate?.(d, r.id, delta, sel);
       }

@@ -6,8 +6,8 @@
 // section in a railing wall's properties.
 
 import type { App } from '../../core/app';
-import { add, dist, dot, norm, perp, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
-import { addWallPieces, type PlanData, type Wall } from '../../core/model';
+import { add, closestOnSegment, dist, dot, norm, perp, POINT_EPS, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { addWallPieces, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import { registerProps, registerTool, registerWallKind, type Build3DContext, type Field } from '../../core/registry';
 import { formatLength, parseLength } from '../../core/units';
 import { lengthDimension } from '../walls/index';
@@ -43,9 +43,30 @@ function stairsBeside(d: PlanData, rev: number, wall: Wall, elev: number): { s0:
   return [...followStretches(wall.a, u, len, n, edges, wall.thickness / 2), ...followStretches(wall.a, u, len, scale(n, -1), edges, wall.thickness / 2)];
 }
 
-/** The railing wall with the lowest id among those ending at p builds the shared post. */
+/**
+ * The railing wall with the lowest id among those meeting at p (ending
+ * there, or running on through it at a T) builds the shared post.
+ */
 function ownsPost(walls: Wall[], w: Wall, p: Vec2): boolean {
-  return !walls.some((o) => o.id !== w.id && o.kind === RAILING && (samePoint(o.a, p) || samePoint(o.b, p)) && o.id < w.id);
+  const meets = (o: Wall): boolean => samePoint(o.a, p) || samePoint(o.b, p) || closestOnSegment(p, o.a, o.b).d < POINT_EPS;
+  return !walls.some((o) => o.id !== w.id && o.kind === RAILING && o.id < w.id && meets(o));
+}
+
+/**
+ * Where walls end on a railing's middle (T-junctions; Chief keeps the
+ * railing whole), along it from its end a: it has a newel there and its
+ * newels are spaced bay by bay between them, as if it were split there.
+ */
+function teeCuts(store: PlanStore, wall: Wall): number[] {
+  const out: number[] = [];
+  for (const t of store.teeStems(wall.levelId).get(wall.id) ?? []) if (!out.some((s) => Math.abs(s - t.s) < 0.01)) out.push(t.s);
+  return out;
+}
+
+/** [s0, s1] cut at the T points inside it. */
+function cutAt(s0: number, s1: number, tees: number[]): [number, number][] {
+  const stops = [s0, ...tees.filter((s) => s > s0 + 0.01 && s < s1 - 0.01), s1];
+  return stops.slice(1).map((s, i): [number, number] => [stops[i], s]);
 }
 
 registerWallKind({
@@ -57,12 +78,21 @@ registerWallKind({
   exterior: false,
   defaults: { thickness: 3.5, height: 36 },
   draw2d(app, d, wall, outline, opts) {
+    const len = dist(wall.a, wall.b);
+    const u = len > 1e-9 ? scale(sub(wall.b, wall.a), 1 / len) : { x: 1, y: 0 };
+    const tees = len > 1 ? teeCuts(app.store, wall) : [];
+    /** Newels from p to q (s0 to s1 along the wall), bay by bay between the T points. */
+    const postsAlong = (p: Vec2, q: Vec2, s0: number, s1: number): Vec2[] => {
+      if (!tees.length) return railingPosts(p, q, newelSpacingOf(wall));
+      const pt = (s: number): Vec2 => (s === s0 ? p : s === s1 ? q : add(wall.a, scale(u, s)));
+      return cutAt(s0, s1, tees).flatMap(([m, n], i) => railingPosts(pt(m), pt(n), newelSpacingOf(wall), [i === 0, true]));
+    };
     const sym = {
       left: [outline.aLeft, outline.bLeft] as [Vec2, Vec2],
       right: [outline.aRight, outline.bRight] as [Vec2, Vec2],
       a: wall.a,
       b: wall.b,
-      posts: railingPosts(wall.a, wall.b, newelSpacingOf(wall)),
+      posts: postsAlong(wall.a, wall.b, 0, len),
       postSize: postSizeOf(wall),
       solid: styleOf(wall) === 'solid',
     };
@@ -73,7 +103,6 @@ registerWallKind({
     // Automatic Railing Openings: the railing is drawn in pieces around the stairs' openings.
     const data = app.store.data;
     const gaps = railingGaps(data, wall, stairDoorsCached(data, app.store.revision));
-    const len = dist(wall.a, wall.b);
     const pieces = gaps.length ? subtractIntervals(len, gaps).filter(([s0, s1]) => s1 - s0 > 0.5) : [];
     d.with({ layer: 'railings' }, () => {
       if (!gaps.length) {
@@ -85,7 +114,6 @@ registerWallKind({
         drawRailingSymbol(d, sym, { ghost: true });
         return;
       }
-      const u = scale(sub(wall.b, wall.a), 1 / len);
       // The point of an outline line (p0-p1, along the wall) across from distance s on the centre line.
       const across = (p0: Vec2, p1: Vec2, s: number, end: Vec2 | null): Vec2 => {
         if (end) return end;
@@ -104,7 +132,7 @@ registerWallKind({
           right: [across(outline.aRight, outline.bRight, s0, atA ? outline.aRight : null), across(outline.aRight, outline.bRight, s1, atB ? outline.bRight : null)],
           a,
           b,
-          posts: railingPosts(a, b, newelSpacingOf(wall)),
+          posts: postsAlong(a, b, s0, s1),
         });
       }
     });
@@ -126,10 +154,17 @@ registerWallKind({
     const u = len > 1e-9 ? scale(sub(wall.b, wall.a), 1 / len) : { x: 1, y: 0 };
     const at = (s: number): Vec2 => add(wall.a, scale(u, s));
     const atGap = (s: number): boolean => gaps.some(([g0, g1]) => Math.abs(s - g0) < 0.01 || Math.abs(s - g1) < 0.01);
+    // Newels where other walls tee into this railing (one per joint, among the railings meeting there).
+    const tees = len > 1 ? teeCuts(ctx.store, wall) : [];
+    const teePosts = new Set(tees.filter((s) => ownsPost(walls, wall, at(s))));
+    const atTee = (s: number): boolean => [...teePosts].some((t) => Math.abs(s - t) < 0.01);
     if (!follows.length && !gaps.length) {
       const posts: RailPost[] = [];
       [wall.a, wall.b].forEach((p, i) => owns[i] && posts.push({ p, y0: elev, ref: elev }));
-      buildRailRun(accs, [{ a: wall.a, b: wall.b, ya: elev, yb: elev, floorAt: () => elev, spacing }], posts, spec);
+      for (const s of teePosts) posts.push({ p: at(s), y0: elev, ref: elev });
+      const pt = (s: number): Vec2 => (s <= 0 ? wall.a : s >= len ? wall.b : at(s));
+      const segs = cutAt(0, len, tees).map(([s0, s1]): RailSeg3 => ({ a: pt(s0), b: pt(s1), ya: elev, yb: elev, floorAt: () => elev, spacing }));
+      buildRailRun(accs, segs, posts, spec);
     } else {
       // Where the stair's handrail top is above the floor: [s0, s1] with the top at s.
       const over: { s0: number; s1: number; top: (s: number) => number }[] = [];
@@ -148,13 +183,15 @@ registerWallKind({
       const cuts = [...over.map((o): [number, number] => [o.s0, o.s1]), ...gaps];
       const level: RailSeg3[] = [];
       const posts: RailPost[] = [];
-      for (const [s0, s1] of subtractIntervals(len, cuts)) {
-        if (s1 - s0 < 0.5) continue;
-        level.push({ a: at(s0), b: at(s1), ya: elev, yb: elev, floorAt: () => elev, spacing });
-        // Newels at the railing's ends and beside openings; none where the
-        // stair's handrail passes up through the railing.
-        if ((s0 < 0.01 && owns[0]) || atGap(s0)) posts.push({ p: at(s0), y0: elev, ref: elev });
-        if ((s1 > len - 0.01 && owns[1]) || atGap(s1)) posts.push({ p: at(s1), y0: elev, ref: elev });
+      for (const [g0, g1] of subtractIntervals(len, cuts)) {
+        for (const [s0, s1] of cutAt(g0, g1, tees)) {
+          if (s1 - s0 < 0.5) continue;
+          level.push({ a: at(s0), b: at(s1), ya: elev, yb: elev, floorAt: () => elev, spacing });
+          // Newels at the railing's ends, beside openings and at T's (once); none
+          // where the stair's handrail passes up through the railing.
+          if ((s0 < 0.01 && owns[0]) || atGap(s0) || (s0 === g0 && atTee(s0))) posts.push({ p: at(s0), y0: elev, ref: elev });
+          if ((s1 > len - 0.01 && owns[1]) || atGap(s1) || atTee(s1)) posts.push({ p: at(s1), y0: elev, ref: elev });
+        }
       }
       if (level.length) buildRailRun(accs, level, posts, spec);
       for (const o of over) {

@@ -32,7 +32,7 @@ import {
   type WalkSurface,
 } from './registry';
 import { SELECT_COLOR, watchPixelRatio } from './render2d';
-import type { PlacedObject } from './model';
+import type { PlacedObject, PlanStore } from './model';
 import { DEFAULT_EYE_HEIGHT, eyeHeightOf, gradeOf } from './shared';
 // --- Agent E: Chief 3D defaults (axes gizmo, selection bounding box in the Selection Line colour)
 import { viewColors } from './view-colors';
@@ -1109,8 +1109,8 @@ export class View3D {
   // ---------------------------------------------------------------- Hide Camera-Facing Exterior Walls
 
   private _hideFacing = false;
-  /** Exterior walls (with their doors and windows) and the direction their outside faces; null = not computed for this build. */
-  private facingWalls: { mid: Vec2; out: Vec2; meshes: THREE.Object3D[] }[] | null = null;
+  /** Exterior walls (with their doors and windows) and where and which way their exterior stretches face; null = not computed for this build. */
+  private facingWalls: { faces: ExteriorFace[]; meshes: THREE.Object3D[] }[] | null = null;
   private facingKey = '';
 
   /** Chief's Hide Camera-Facing Exterior Walls (3D > Camera View Options): see into the house from outside. */
@@ -1124,21 +1124,13 @@ export class View3D {
     this.requestRender({ shadows: true });
   }
 
-  private computeFacingWalls(): { mid: Vec2; out: Vec2; meshes: THREE.Object3D[] }[] {
+  private computeFacingWalls(): { faces: ExteriorFace[]; meshes: THREE.Object3D[] }[] {
     const store = this.app.store;
-    const out: { mid: Vec2; out: Vec2; meshes: THREE.Object3D[] }[] = [];
+    const out: { faces: ExteriorFace[]; meshes: THREE.Object3D[] }[] = [];
     const byWall = new Map<string, number>();
-    for (const level of store.data.levels) {
-      for (const w of store.exteriorWalls(level.id)) {
-        const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
-        if (L < 1) continue;
-        const n = { x: -(w.b.y - w.a.y) / L, y: (w.b.x - w.a.x) / L };
-        const mid = { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 };
-        const off = w.thickness / 2 + 3;
-        const leftInside = !!store.roomAt(level.id, { x: mid.x + n.x * off, y: mid.y + n.y * off });
-        byWall.set(w.id, out.length);
-        out.push({ mid, out: leftInside ? { x: -n.x, y: -n.y } : n, meshes: [] });
-      }
+    for (const [id, faces] of exteriorFaces(store)) {
+      byWall.set(id, out.length);
+      out.push({ faces, meshes: [] });
     }
     if (!out.length) return out;
     const openingWall = new Map(store.data.openings.map((o) => [o.id, o.wallId]));
@@ -1167,7 +1159,7 @@ export class View3D {
     let key = '+';
     const hidden: boolean[] = [];
     for (const f of this.facingWalls) {
-      const h = (c.x - f.mid.x) * f.out.x + (c.z - f.mid.y) * f.out.y > 0;
+      const h = f.faces.some((x) => (c.x - x.mid.x) * x.out.x + (c.z - x.mid.y) * x.out.y > 0);
       hidden.push(h);
       key += h ? '1' : '0';
     }
@@ -1207,6 +1199,40 @@ export class View3D {
     });
     if (!box.isEmpty()) this.highlight.add(boxOutline(box.expandByScalar(0.5), this.boxMat));
   }
+}
+
+/** Where an exterior stretch of a wall is (its middle) and which way its outside faces. */
+export interface ExteriorFace {
+  mid: Vec2;
+  out: Vec2;
+}
+
+/**
+ * Hide Camera-Facing Exterior Walls: per wall (by id), each of its exterior
+ * stretches. Chief keeps a wall whole where others tee into it, so it can
+ * be exterior along part of its length only; the wall is hidden when the
+ * camera is outside any of its exterior stretches.
+ */
+export function exteriorFaces(store: PlanStore): Map<string, ExteriorFace[]> {
+  const out = new Map<string, ExteriorFace[]>();
+  for (const level of store.data.levels) {
+    for (const [id, list] of store.exteriorStretches(level.id)) {
+      const w = store.wall(id);
+      if (!w) continue;
+      const faces: ExteriorFace[] = [];
+      for (const { a, b } of list) {
+        const L = Math.hypot(b.x - a.x, b.y - a.y);
+        if (L < 1) continue;
+        const n = { x: -(b.y - a.y) / L, y: (b.x - a.x) / L };
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        const off = w.thickness / 2 + 3;
+        const leftInside = !!store.roomAt(level.id, { x: mid.x + n.x * off, y: mid.y + n.y * off });
+        faces.push({ mid, out: leftInside ? { x: -n.x, y: -n.y } : n });
+      }
+      if (faces.length) out.set(id, faces);
+    }
+  }
+  return out;
 }
 
 function isShown(o: THREE.Object3D): boolean {

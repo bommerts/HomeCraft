@@ -10,6 +10,7 @@
 
 import {
   add,
+  closestOnSegment,
   cross,
   detectFaces,
   dist,
@@ -18,11 +19,13 @@ import {
   lineIntersect,
   norm,
   perp,
+  POINT_EPS,
   pointInPolygon,
   polygonArea,
   samePoint,
   scale,
   sub,
+  type RoomEdge,
   type Vec2,
 } from '../../core/geometry';
 import { definesRooms, newId, type Level, type PlanData, type PlanStore, type Room, type RoomTag, type Wall } from '../../core/model';
@@ -38,6 +41,8 @@ export interface RoomShape {
   center: Vec2[];
   inner: Vec2[];
   wallIds: string[];
+  /** The part of its wall each edge runs along and the wall's side toward the room (a core Room's). */
+  edges?: RoomEdge[];
 }
 
 /** Railing post size, and the porch post ("post to beam") size. */
@@ -347,7 +352,9 @@ export function railContext(store: PlanStore, w: Wall): RailContext {
   const rail = resolveRail(w, porchRoom);
   let out: Vec2 | null = null;
   if (platform) {
-    const side = roomSide(w, platform.room.center);
+    // The side of the platform room's own edge along this railing (its middle may be a T where another railing meets it).
+    const edge = platform.room.edges?.find((e) => e.wallId === w.id);
+    const side = edge ? (edge.side === 'left' ? 1 : -1) : roomSide(w, platform.room.center);
     if (side) out = scale(perp(norm(sub(w.b, w.a))), -side);
   }
   const outline = store.outlines(w.levelId).get(w.id);
@@ -383,8 +390,11 @@ export interface RailPost {
  * The posts of one segment: its intermediate posts, plus each end post when
  * this segment owns it (the lowest-id Deck Railing at a joint that needs a
  * post there builds it, so corners get one post). End posts against a house
- * wall stand clear of its face. `all` lists every post position along the
- * run (owned or not), for the railing infill between them.
+ * wall stand clear of its face. Where railings meet at a T the post stands
+ * on the joint, and a railing that runs on through a T (Chief keeps it
+ * whole) has a post there too, with its posts spaced bay by bay between
+ * them, as if it were split there. `all` lists every post position along
+ * the run (owned or not), for the railing infill between them.
  */
 export function railPosts(store: PlanStore, w: Wall, c: RailContext): { own: RailPost[]; all: Vec2[] } {
   if (!needsPosts(c)) return { own: [], all: [] };
@@ -394,31 +404,57 @@ export function railPosts(store: PlanStore, w: Wall, c: RailContext): { own: Rai
   if (L < 1) return { own: [], all: [] };
   const u = scale(sub(b, a), 1 / L);
   const size = (toBeam: boolean): number => (toBeam ? PORCH_POST_SIZE : RAIL_POST_SIZE);
-  const endPost = (joint: Vec2, at: Vec2, dir: number): { p: Vec2; own: boolean; toBeam: boolean } => {
-    const others = walls.filter((o) => o.id !== w.id && (samePoint(o.a, joint) || samePoint(o.b, joint)));
+  /** The Deck Railings at a joint that need a post there: who builds it, and whether it runs up to a beam. */
+  const shared = (others: Wall[]): { own: boolean; toBeam: boolean } => {
     const rails = others.filter((o) => isDeckRailing(o)).map((o) => ({ o, c: railContext(store, o) })).filter((x) => needsPosts(x.c));
-    const toBeam = c.rail.postToBeam || rails.some((x) => x.c.rail.postToBeam);
-    const own = !rails.some((x) => x.o.id < w.id);
+    return { own: !rails.some((x) => x.o.id < w.id), toBeam: c.rail.postToBeam || rails.some((x) => x.c.rail.postToBeam) };
+  };
+  const endPost = (joint: Vec2, at: Vec2, dir: number): { p: Vec2; own: boolean; toBeam: boolean } => {
+    const ends = walls.filter((o) => o.id !== w.id && (samePoint(o.a, joint) || samePoint(o.b, joint)));
+    // Walls the joint lies on the middle of: they run on through it (a T).
+    const through = walls.filter((o) => o.id !== w.id && !ends.includes(o) && dist(o.a, o.b) > 1 && closestOnSegment(joint, o.a, o.b).d < POINT_EPS);
+    const others = [...ends, ...through];
+    const { own, toBeam } = shared(others);
     // Against a wall of the house (or a free-standing end), keep the post inside the run.
     const house = others.some((o) => !isRailingWall(o) && !isDivider(o));
     const free = !others.length;
-    const p = house || free ? add(at, scale(u, (dir * size(toBeam)) / 2)) : at;
+    const tee = 1 + ends.length + 2 * through.length >= 3;
+    const p = house || free ? add(at, scale(u, (dir * size(toBeam)) / 2)) : tee ? { ...joint } : at;
     return { p, own, toBeam };
   };
   const s = endPost(w.a, a, 1);
   const e = endPost(w.b, b, -1);
-  const toBeam = c.rail.postToBeam;
-  const inner: Vec2[] = [];
-  const span = dist(s.p, e.p);
-  if (span > c.rail.postSpacing + 1e-6 && (c.rail.edge === 'railing' || toBeam)) {
-    const count = Math.ceil(span / c.rail.postSpacing - 1e-9);
-    for (let k = 1; k < count; k++) inner.push(add(s.p, scale(norm(sub(e.p, s.p)), (span * k) / count)));
+  // Posts where other railings (or dividers) end on this one's middle.
+  const tees: { p: Vec2; own: boolean; toBeam: boolean }[] = [];
+  for (const t of store.teeStems(w.levelId).get(w.id) ?? []) {
+    const along = dot(sub(t.p, s.p), u);
+    if (along < 1 || along > dot(sub(e.p, s.p), u) - 1 || tees.some((x) => samePoint(x.p, t.p))) continue;
+    const stems = walls.filter((o) => o.id !== w.id && (samePoint(o.a, t.p) || samePoint(o.b, t.p)));
+    if (stems.some((o) => !isRailingWall(o) && !isDivider(o))) continue;
+    tees.push({ p: { ...t.p }, ...shared(stems) });
   }
+  tees.sort((m, n) => dot(sub(m.p, s.p), u) - dot(sub(n.p, s.p), u));
+  const toBeam = c.rail.postToBeam;
+  const stops = [s, ...tees, e];
   const own: RailPost[] = [];
-  if (s.own) own.push({ p: s.p, size: size(s.toBeam), toBeam: s.toBeam });
-  for (const p of inner) own.push({ p, size: size(toBeam), toBeam });
-  if (e.own) own.push({ p: e.p, size: size(e.toBeam), toBeam: e.toBeam });
-  return { own, all: [s.p, ...inner, e.p] };
+  const all: Vec2[] = [];
+  stops.forEach((x, i) => {
+    if (x.own) own.push({ p: x.p, size: size(x.toBeam), toBeam: x.toBeam });
+    all.push(x.p);
+    const next = stops[i + 1];
+    if (!next) return;
+    // Intermediate posts, evenly spaced in the bay to the next stop.
+    const span = dist(x.p, next.p);
+    if (span > c.rail.postSpacing + 1e-6 && (c.rail.edge === 'railing' || toBeam)) {
+      const count = Math.ceil(span / c.rail.postSpacing - 1e-9);
+      for (let k = 1; k < count; k++) {
+        const p = add(x.p, scale(norm(sub(next.p, x.p)), (span * k) / count));
+        own.push({ p, size: size(toBeam), toBeam });
+        all.push(p);
+      }
+    }
+  });
+  return { own, all };
 }
 
 // ---------------------------------------------------------------------------

@@ -133,7 +133,8 @@ wall that meets theirs. Styles, sizes and sills are in the Specification
 dialog; double-click the Door or Window button for their defaults.
 
 **Floors:** Build › Floor › Build New Floor copies the exterior walls of
-the floor below. The floor below shows faded under the plan. 3D shows every
+the floor below (only the exterior part of a wall a wing or garage tees
+into). The floor below shows faded under the plan. 3D shows every
 floor with its floor structure.
 
 **Library Browser** (Ctrl+L): catalogs as a folder tree with search; click
