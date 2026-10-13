@@ -14,7 +14,7 @@ import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { editTools, runEditTool } from '../../core/edit-tools';
 import { installEditTools } from '../../core/edit-tools-builtin';
 import type { Vec2 } from '../../core/geometry';
-import { emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, splitWall, type PlanData, type Wall } from '../../core/model';
+import { emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, splitWall, type Opening, type PlanData, type Wall } from '../../core/model';
 import { commands, entityTypes, features } from '../../core/registry';
 import type { DimAnchor } from '../annotations/types';
 import type { CornerTrim } from '../moldings/corner-trim';
@@ -50,6 +50,20 @@ describe('drawing a wall on in line with another', () => {
     expect(JSON.stringify(t.app.store.data.walls)).toBe(first);
     t.app.store.redo();
     expect(t.walls()).toEqual(['(0,0)-(480,0)']);
+  });
+
+  it('makes one wall of walls drawn toward or away from each other, as one undo step', async () => {
+    const t = await editor();
+    t.drag(P(0, 0), P(240, 0));
+    const first = JSON.stringify(t.app.store.data.walls);
+    // Toward its end from the far side: the new wall is turned around and becomes part of the first.
+    t.drag(P(480, 0), P(240, 0));
+    expect(t.walls()).toEqual(['(0,0)-(480,0)']);
+    t.app.store.undo();
+    expect(JSON.stringify(t.app.store.data.walls)).toBe(first);
+    // Away from its start: the new wall is turned around and the first becomes part of it.
+    t.drag(P(0, 0), P(-240, 0));
+    expect(t.walls()).toEqual(['(-240,0)-(240,0)']);
   });
 
   it('draws one wall along a straight line while drawing continuously, and goes on from its end', async () => {
@@ -288,14 +302,15 @@ describe('moving and joining walls', () => {
 describe('paint on one room’s part of a side (sections)', () => {
   /**
    * A 30' x 10' box whose bottom wall is broken at x = 180 (Add Break) into
-   * A (0..180) and B (180..360); walls tee in from inside at x = 90 and 270,
-   * so A's inside faces rooms r1 and r2, and B's r2 and r3.
+   * A (0..180) and B (180..360, or drawn back from 360: `turned`); walls tee
+   * in from inside at x = 90 and 270, so A's inside faces rooms r1 and r2,
+   * and B's r2 and r3.
    */
-  function plan(): PlanData {
+  function plan(turned: boolean): PlanData {
     const d = emptyPlan();
     d.walls = [
       wall('A', P(0, 0), P(180, 0)),
-      wall('B', P(180, 0), P(360, 0)),
+      turned ? wall('B', P(360, 0), P(180, 0)) : wall('B', P(180, 0), P(360, 0)),
       wall('C', P(360, 0), P(360, 120)),
       wall('D', P(360, 120), P(0, 120)),
       wall('E', P(0, 120), P(0, 0)),
@@ -310,12 +325,13 @@ describe('paint on one room’s part of a side (sections)', () => {
     return d;
   }
   /** The plan with each room part of A's and B's inside painted, by the keys the Material Painter writes. */
-  async function painted(paint: { A?: Record<string, string>; B?: Record<string, string> }): Promise<TestEditor> {
-    const t = await editor('select', plan());
+  async function painted(paint: { A?: Record<string, string>; B?: Record<string, string> }, turned = false): Promise<TestEditor> {
+    const t = await editor('select', plan(turned));
     const s = t.app.store;
     s.commit((d) => {
       for (const id of ['A', 'B'] as const) {
-        for (const [room, m] of Object.entries(paint[id] ?? {})) d.materials[roomFaceKey(s, s.wall(id)!, 'left', room)] = m;
+        const inside = id === 'B' && turned ? 'right' : 'left';
+        for (const [room, m] of Object.entries(paint[id] ?? {})) d.materials[roomFaceKey(s, s.wall(id)!, inside, room)] = m;
       }
     });
     return t;
@@ -324,21 +340,26 @@ describe('paint on one room’s part of a side (sections)', () => {
   const sections = (t: TestEditor): Record<string, string> => Object.fromEntries(Object.entries(t.app.store.data.materials).filter(([k]) => k.includes('@')));
 
   it('keeps apart walls whose parts of one room are painted differently, or on one of them only', async () => {
-    for (const paint of [{ A: { r2: 'paint-blue' }, B: { r2: 'paint-red' } }, { B: { r2: 'paint-red' } }, { A: { r2: 'paint-blue' } }]) {
-      const t = await painted(paint);
-      const before = sections(t);
-      expect(Object.keys(before).length, JSON.stringify(paint)).toBeGreaterThan(0);
-      merge(t);
-      expect(wallsAt(t, 0), JSON.stringify(paint)).toHaveLength(2);
-      expect(sections(t), JSON.stringify(paint)).toEqual(before);
+    for (const turned of [false, true]) {
+      for (const paint of [{ A: { r2: 'paint-blue' }, B: { r2: 'paint-red' } }, { B: { r2: 'paint-red' } }, { A: { r2: 'paint-blue' } }]) {
+        const t = await painted(paint, turned);
+        const before = sections(t);
+        const why = JSON.stringify({ paint, turned });
+        expect(Object.keys(before).length, why).toBeGreaterThan(0);
+        merge(t);
+        expect(wallsAt(t, 0), why).toHaveLength(2);
+        expect(sections(t), why).toEqual(before);
+      }
     }
   });
 
   it('merges walls painted alike in the rooms both face, with the paint of rooms only one faces', async () => {
-    const t = await painted({ A: { r1: 'paint-green', r2: 'paint-blue' }, B: { r2: 'paint-blue', r3: 'paint-red' } });
-    merge(t);
-    expect(wallsAt(t, 0).map((w) => [w.id, w.a, w.b])).toEqual([['A', P(0, 0), P(360, 0)]]);
-    expect(sections(t)).toEqual({ 'A:left@r1': 'paint-green', 'A:left@r2': 'paint-blue', 'A:left@r3': 'paint-red' });
+    for (const turned of [false, true]) {
+      const t = await painted({ A: { r1: 'paint-green', r2: 'paint-blue' }, B: { r2: 'paint-blue', r3: 'paint-red' } }, turned);
+      merge(t);
+      expect(wallsAt(t, 0).map((w) => [w.id, w.a, w.b]), String(turned)).toEqual([['A', P(0, 0), P(360, 0)]]);
+      expect(sections(t), String(turned)).toEqual({ 'A:left@r1': 'paint-green', 'A:left@r2': 'paint-blue', 'A:left@r3': 'paint-red' });
+    }
   });
 });
 
@@ -415,6 +436,81 @@ describe('what features keep by wall id goes with the merged wall', () => {
     // A selected automatic framing member of the dropped wall becomes the merged wall's member there.
     expect(entityTypes.get('framing-member')!.mergedId!(t.app, 'auto:wall:w1|stud|1,2,3|4,5,6')).toBe('auto:wall:w2|stud|1,2,3|4,5,6');
     expect(entityTypes.get('framing-member')!.mergedId!(t.app, 'auto:wall:w3|stud|1,2,3|4,5,6')).toBeUndefined();
+  });
+
+  it('keeps everything in place on a wall running the other way, turned around to merge', async () => {
+    // The plan with w1 drawn from 240 back to the T: its right side (+y) is inside.
+    const d = plan();
+    const w1 = d.walls.find((w) => w.id === 'w1')!;
+    [w1.a, w1.b] = [w1.b, w1.a];
+    d.wallRegions = [
+      { id: 'm1', wallId: 'w1', side: 'right', s0: 30, s1: 60, y0: 0, y1: 48 },
+      { id: 'm2', wallId: 'w1', side: 'right', s0: 0, s1: 120, y0: 0, y1: 0, full: true },
+    ];
+    d.openings = [
+      { id: 'door', wallId: 'w1', kind: 'door', offset: 30, width: 36, height: 80, sill: 0 },
+      {
+        id: 'unit',
+        wallId: 'w1',
+        kind: 'window',
+        offset: 80,
+        width: 62,
+        height: 48,
+        sill: 36,
+        mulled: {
+          components: [
+            { x: 0, kind: 'window', style: 'casement', width: 24, height: 48, sill: 36 },
+            { x: 26, kind: 'window', style: 'casement', width: 36, height: 48, sill: 36, hingeAtB: true },
+          ],
+        },
+      } as Opening,
+    ];
+    d.dimensions = [
+      {
+        id: 'dim',
+        levelId: 'L1',
+        a: P(180, 0),
+        mid: [P(240, 0)],
+        b: P(228, 0),
+        offset: -24,
+        kind: 'aligned',
+        anchors: [{ k: 'wpt', w: 'w1', s: 60, side: 1 }, { k: 'wend', w: 'w1', end: 'a', side: 1 }, { k: 'open', o: 'door', at: 's0', side: 1 }] as DimAnchor[],
+      },
+    ];
+    d.cornerTrims = [{ id: 'far', levelId: 'L1', kind: 'board', at: P(243, -3), exterior: true, wallId: 'w1', end: 'a', side: 'left' }] as CornerTrim[];
+    d.materials = { 'w2:right': 'brick', 'w1:left': 'brick', 'w1:right@r1': 'paint-blue', 'unit:c0:glass': 'tint' };
+    const t = await editor('select', d);
+    const s = t.app.store;
+    const points = dimPoints(s.data.dimensions![0]);
+    // On the outside face (-y): at x = 180, the corner past x = 240, and the door's edge at x = 228.
+    expect(points.map((p) => [Math.round(p.x), Math.sign(p.y)])).toEqual([
+      [180, -1],
+      [244, -1],
+      [228, -1],
+    ]);
+    s.commit((x) => requestWallMerge(x, 'L1', P(120, 0)));
+    expect(s.wall('w1')).toBeUndefined();
+    expect(s.wall('w2')).toMatchObject({ a: P(0, 0), b: P(240, 0) });
+    expect(s.data.wallRegions!.find((r) => r.id === 'm1')).toMatchObject({ wallId: 'w2', side: 'left', s0: 180, s1: 210 });
+    expect(s.data.wallRegions!.find((r) => r.id === 'm2')).toMatchObject({ wallId: 'w2', side: 'left', s0: 120, s1: 240, from: { stem: 'w6', end: 'a' } });
+    // The door stays at x = 210, hinged toward 240 and swinging outside (-y): the merged wall's right.
+    expect(s.opening('door')).toMatchObject({ wallId: 'w2', offset: 210, hingeAtB: true, swingRight: true });
+    // The unit stays centred at x = 160, its components each where they were (the 36" one now first from end a).
+    const unit = s.opening('unit')!;
+    expect([unit.wallId, unit.offset]).toEqual(['w2', 160]);
+    expect(unit.mulled!.components.map((c) => [c.width, c.x, !!c.hingeAtB])).toEqual([
+      [36, 0, false],
+      [24, 38, true],
+    ]);
+    expect(s.data.dimensions![0].anchors).toEqual([
+      { k: 'wpt', w: 'w2', s: 180, side: -1 },
+      { k: 'wend', w: 'w2', end: 'b', side: -1 },
+      { k: 'open', o: 'door', at: 's1', side: -1 },
+    ]);
+    expect(dimPoints(s.data.dimensions![0])).toEqual(points);
+    expect(s.data.cornerTrims!.find((x) => x.id === 'far')).toMatchObject({ wallId: 'w2', end: 'b', side: 'right' });
+    expect(s.data.materials).toMatchObject({ 'w2:right': 'brick', 'w2:left@r1': 'paint-blue', 'unit:c1:glass': 'tint' });
+    expect(Object.keys(s.data.materials).filter((k) => k.startsWith('w1:') || k === 'unit:c0:glass')).toEqual([]);
   });
 
   it('puts a dimension point at the joint on the end of the wall teeing in there, so it follows that T', async () => {

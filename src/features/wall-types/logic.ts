@@ -533,6 +533,11 @@ export function wallTypeMerged(_d: PlanData, m: WallMerge): void {
   else delete m.kept.typeAuto;
 }
 
+/** A wall turned around (registerWallReverseHook; core turned its layers): the side that faced outside is named the other way. */
+export function wallTypeReversed(_d: PlanData, w: Wall): void {
+  if (w.extSide) w.extSide = w.extSide === 'left' ? 'right' : 'left';
+}
+
 /** Set every wall of a type to its current total thickness (after the type was edited). */
 export function applyTypeThickness(d: PlanData): void {
   for (const w of d.walls) {

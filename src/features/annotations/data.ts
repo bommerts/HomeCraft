@@ -7,7 +7,7 @@
 
 import type { App } from '../../core/app';
 import { closestOnSegment, dist, dot, norm, sub, type Vec2 } from '../../core/geometry';
-import { registerWallEndSlideHook, registerWallMergeHook, registerWallSplitHook, type PlanData, type PlanSettings, type WallMerge } from '../../core/model';
+import { registerWallEndSlideHook, registerWallMergeHook, registerWallReverseHook, registerWallSplitHook, type PlanData, type PlanSettings, type WallMerge } from '../../core/model';
 import { layers, registerMigration, registerNormalizer, type Field } from '../../core/registry';
 import { unitSystem } from '../../core/units';
 import { buildAnchorWorld, resolveAnchor, type AnchorWorld } from './anchors';
@@ -368,6 +368,27 @@ registerWallMergeHook((d, m) => {
   }
   for (const a of d.annotations ?? []) {
     if (a.kind === 'label' && a.target.type === 'wall' && a.target.id === m.droppedId) a.target = { ...a.target, id: m.kept.id };
+  }
+});
+
+// A wall turned around (Auto Merge Collinear Walls, for walls drawn toward each other): points located on it, or on
+// its doors and windows, stay where they are: measured from its other end, on the side named the other way.
+registerWallReverseHook((d, w, L) => {
+  const openings = new Set(d.openings.filter((o) => o.wallId === w.id).map((o) => o.id));
+  const flip = (side: -1 | 0 | 1): -1 | 0 | 1 => (side === 0 ? 0 : side === 1 ? -1 : 1);
+  for (const dim of d.dimensions ?? []) {
+    for (const an of dim.anchors ?? []) {
+      if (an?.k === 'wpt' && an.w === w.id) {
+        an.s = r3(L - an.s);
+        an.side = flip(an.side);
+      } else if (an?.k === 'wend' && an.w === w.id) {
+        an.end = an.end === 'a' ? 'b' : 'a';
+        an.side = flip(an.side);
+      } else if (an?.k === 'open' && openings.has(an.o)) {
+        if (an.at !== 'c') an.at = an.at === 's0' ? 's1' : 's0';
+        an.side = flip(an.side);
+      }
+    }
   }
 });
 

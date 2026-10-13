@@ -73,25 +73,30 @@ registerWallMergeSpec((_w, spec) => {
   if (Object.keys(rest).length) spec.materials = rest;
   else delete spec.materials;
 });
-registerWallMergeCheck((d, kept, other) => {
-  const slots = new Set<string>();
+registerWallMergeCheck((d, kept, other, turned) => {
+  // Sides as the merged wall runs: a wall to be turned around has its left on the merged wall's right.
+  const own = (w: Wall, side: WallSide): WallSide => (w !== turned ? side : side === 'left' ? 'right' : 'left');
+  const parts = new Map<string, { side: WallSide; room: string }>();
   for (const k of Object.keys(d.materials)) {
     const s = parseSection(k);
-    if (s && (s.wallId === kept.id || s.wallId === other.id)) slots.add(k.slice(s.wallId.length + 1));
+    const w = s?.wallId === kept.id ? kept : s?.wallId === other.id ? other : null;
+    if (!s || !w) continue;
+    const side = own(w, s.side);
+    const room = k.slice(k.indexOf('@') + 1);
+    parts.set(`${side}@${room}`, { side, room });
   }
-  if (!slots.size) return true;
-  const shown = (w: Wall, slot: string, side: WallSide): string | undefined => d.materials[`${w.id}:${slot}`] ?? d.materials[`${w.id}:${side}`];
+  if (!parts.size) return true;
+  const section = (w: Wall, side: WallSide, room: string): string | undefined => d.materials[`${w.id}:${own(w, side)}@${room}`];
+  const shown = (w: Wall, side: WallSide, room: string): string | undefined => section(w, side, room) ?? d.materials[`${w.id}:${own(w, side)}`];
   let facing: ((w: Wall) => SideRooms) | null = null;
-  for (const slot of slots) {
-    const at = slot.indexOf('@');
-    const side = slot.slice(0, at) as WallSide;
-    if (shown(kept, slot, side) === shown(other, slot, side)) continue;
-    const mine = d.materials[`${kept.id}:${slot}`];
-    const theirs = d.materials[`${other.id}:${slot}`];
-    if (mine !== undefined && theirs !== undefined) return false;
+  for (const { side, room } of parts.values()) {
+    if (shown(kept, side, room) === shown(other, side, room)) continue;
+    const mine = section(kept, side, room);
+    if (mine !== undefined && section(other, side, room) !== undefined) return false;
     // Only one wall painted that room's part: the other's part would take its paint if it faces that room too.
+    const bare = mine === undefined ? kept : other;
     facing ??= sideRooms(d, kept.levelId);
-    if (facing(mine === undefined ? kept : other)[side].has(slot.slice(at + 1))) return false;
+    if (facing(bare)[own(bare, side)].has(room)) return false;
   }
   return true;
 });

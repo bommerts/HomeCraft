@@ -17,7 +17,19 @@
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import { add, closestOnSegment, cross, dist, dot, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, type Vec2, type WallOutline } from '../../core/geometry';
-import { newId, registerNormalizer, registerWallEndSlideHook, registerWallMergeHook, registerWallSplitHook, wallLength, type Opening, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import {
+  newId,
+  registerNormalizer,
+  registerWallEndSlideHook,
+  registerWallMergeHook,
+  registerWallReverseHook,
+  registerWallSplitHook,
+  wallLength,
+  type Opening,
+  type PlanData,
+  type PlanStore,
+  type Wall,
+} from '../../core/model';
 import {
   registerBuilder3D,
   registerDrawer,
@@ -574,6 +586,21 @@ registerWallMergeHook((d, m) => {
     r.s0 = round3((r.from ? r.s0 : 0) + m.shift);
     r.s1 = round3(r.s1 + m.shift);
     if (!r.from) r.from = {};
+  }
+});
+
+// A wall turned around (Auto Merge Collinear Walls, for walls drawn toward each other): its regions stay where they
+// are, on the face named the other way, measured from its other end, a full region's stops swapped.
+registerWallReverseHook((d, w, L) => {
+  for (const r of d.wallRegions ?? []) {
+    if (r.wallId !== w.id) continue;
+    r.side = r.side === 'left' ? 'right' : 'left';
+    [r.s0, r.s1] = [round3(L - r.s1), round3(L - r.s0)];
+    const { from, to } = r;
+    delete r.from;
+    delete r.to;
+    if (to) r.from = to;
+    if (from) r.to = from;
   }
 });
 

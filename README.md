@@ -125,7 +125,8 @@ Chief, a wall stays whole where another wall starts or ends on its middle
 one there): Add Break (3) and Break Wall (Ctrl+B) divide walls, and walls
 drawn across each other are split where they cross. A wall drawn, dragged
 or moved on in line with a wall of the same specification becomes part of
-it (Auto Merge Collinear Walls in General Wall Defaults, Alt+Q); a break
+it, whichever way each was drawn (Auto Merge Collinear Walls in General
+Wall Defaults, Alt+Q); a break
 made with Add Break stays until the end at it is dragged away and back,
 and a plan opened from a file keeps its walls as saved. Drawing over an
 existing wall doesn't duplicate it, and drawing along a Room Divider

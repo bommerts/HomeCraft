@@ -10,7 +10,7 @@
 
 import './door-window-library.css';
 import type { App } from '../../core/app';
-import { registerMigration, registerNormalizer } from '../../core/model';
+import { registerMigration, registerNormalizer, registerWallReverseHook } from '../../core/model';
 import {
   registerDrawer,
   registerFeature,
@@ -40,7 +40,7 @@ import './tools';
 import './panel';
 import './defaults-ui';
 import { installSwingHandle } from './edit';
-import { relayout } from './mulled';
+import { relayout, turnMulled } from './mulled';
 
 export { sizeCode, windowLabel, archCurve, openingOutline } from './shapes';
 export { STYLE_SPECS } from './styles';
@@ -246,6 +246,7 @@ registerNormalizer((d) => {
     if (o.mulled) relayout(o);
   }
 });
+registerWallReverseHook(turnMulled);
 
 // ---------------------------------------------------------------------------
 // Preferences

@@ -1419,31 +1419,37 @@ const wallMergeSpecs: ((w: Wall, spec: Record<string, unknown>) => boolean | voi
  * only what the user chose is compared. A slot left out of `materials` is
  * moved by the feature's merge hook, or dropped. Returning false keeps the
  * wall from merging at all (walls a feature generates and keeps in step
- * itself).
+ * itself). A wall that runs the other way and is to be turned around to
+ * merge is compared as it will run: its layers and painted sides in `spec`
+ * are turned already, while `w` is the wall as it is (a hook that keeps a
+ * field naming a side compares what does not change when it is turned).
  */
 export function registerWallMergeSpec(fn: (w: Wall, spec: Record<string, unknown>) => boolean | void): void {
   wallMergeSpecs.push(fn);
 }
 
-const wallMergeChecks: ((d: PlanData, kept: Wall, other: Wall) => boolean)[] = [];
+const wallMergeChecks: ((d: PlanData, kept: Wall, other: Wall, turned: Wall | null) => boolean)[] = [];
 
 /**
  * Say whether two walls whose specifications match (registerWallMergeSpec)
- * may merge, for what only the pair can tell: `kept` (ending at the joint)
- * and `other` (starting there) as they are in `d`, before the merge.
+ * may merge, for what only the pair can tell: `kept` (to end at the joint)
+ * and `other` (to start there) as they are in `d`, before the merge, and
+ * `turned`, the one of them that runs the other way, if one does (walls
+ * meeting head to head or tail to tail): it is turned around (reverseWall)
+ * before they merge, so its left side is the merged wall's right.
  * Returning false keeps them apart (e.g. a field the specification left out,
  * a wall's own choice that the other wall's differs from, or paint on part
  * of a side that the other wall's part would take over).
  */
-export function registerWallMergeCheck(fn: (d: PlanData, kept: Wall, other: Wall) => boolean): void {
+export function registerWallMergeCheck(fn: (d: PlanData, kept: Wall, other: Wall, turned: Wall | null) => boolean): void {
   wallMergeChecks.push(fn);
 }
 
 /** Do the features let walls `kept` and `other` merge (registerWallMergeCheck)? */
-function mergeAllowed(d: PlanData, kept: Wall, other: Wall): boolean {
+function mergeAllowed(d: PlanData, kept: Wall, other: Wall, turned: Wall | null): boolean {
   for (const fn of wallMergeChecks) {
     try {
-      if (!fn(d, kept, other)) return false;
+      if (!fn(d, kept, other, turned)) return false;
     } catch (err) {
       console.error('A wall merge check failed', err);
       return false;
@@ -1452,18 +1458,89 @@ function mergeAllowed(d: PlanData, kept: Wall, other: Wall): boolean {
   return true;
 }
 
+const wallReverseHooks: ((d: PlanData, w: Wall, L: number) => void)[] = [];
+
+/**
+ * Told when a wall is turned around (reverseWall): `w`, `L` long, now runs
+ * from its old end b to its old end a. Core has swapped its ends and tops,
+ * turned its layers (`reverseLayers`, when it has a Wall Type) and painted
+ * sides (`left` and `right` in its slots), and measured its doors and
+ * windows from the new end a, hinge and swing kept where they were. A
+ * feature flips what it keeps by the wall's direction (a side of its own in
+ * the wall, distances along it, its ends and sides in the feature's data),
+ * so nothing moves.
+ */
+export function registerWallReverseHook(fn: (d: PlanData, w: Wall, L: number) => void): void {
+  wallReverseHooks.push(fn);
+}
+
+/** A painted slot of a wall turned around: the same face, by the side it is on now ('left' <-> 'right', 'lower-left', 'left@r3'). */
+export function turnedSlot(slot: string): string {
+  return slot.replace(/^((?:[a-z]+-)?)(left|right)(?=@|$)/, (_m, pre: string, side: string) => `${pre}${side === 'left' ? 'right' : 'left'}`);
+}
+
+/**
+ * Turn a wall around in place: the same wall where it was, run from its end
+ * b to its end a (Auto Merge Collinear Walls turns a wall drawn toward, or
+ * away from, a collinear wall's end, so the two run one way). Its doors,
+ * windows, layers, paint and what features keep along it stay where they
+ * are (registerWallReverseHook). Call inside a commit.
+ */
+export function reverseWall(d: PlanData, w: Wall): void {
+  const L = dist(w.a, w.b);
+  const [ta, tb] = wallTops(w);
+  [w.a, w.b] = [w.b, w.a];
+  if ((w as RakedWall).heightB !== undefined) {
+    w.height = tb;
+    (w as RakedWall).heightB = ta;
+  }
+  if (w.typeId) {
+    if (w.reverseLayers) delete w.reverseLayers;
+    else w.reverseLayers = true;
+  }
+  for (const o of d.openings) {
+    if (o.wallId !== w.id) continue;
+    o.offset = L - o.offset;
+    if (o.hingeAtB) delete o.hingeAtB;
+    else o.hingeAtB = true;
+    if (o.swingRight) delete o.swingRight;
+    else o.swingRight = true;
+  }
+  const prefix = `${w.id}:`;
+  const sides: [string, string][] = [];
+  for (const [k, m] of Object.entries(d.materials)) {
+    if (!k.startsWith(prefix)) continue;
+    const key = prefix + turnedSlot(k.slice(prefix.length));
+    if (key === k) continue;
+    sides.push([key, m]);
+    delete d.materials[k];
+  }
+  for (const [k, m] of sides) d.materials[k] = m;
+  for (const fn of wallReverseHooks) {
+    try {
+      fn(d, w, L);
+    } catch (err) {
+      console.error('A wall reverse hook failed', err);
+    }
+  }
+}
+
 /**
  * The specification of a wall (everything but its id, position and top
  * heights, with its painted faces and layer, as registerWallMergeSpec leaves
  * it), for "identical specifications"; null when it never merges. Tops are
- * compared by sameSlope: a raked wall split in two still slopes as one.
+ * compared by sameSlope: a raked wall split in two still slopes as one. A
+ * wall to be `turned` around (reverseWall) is compared as it will be: its
+ * layers and painted sides turned (the hooks see the wall as it is).
  */
-function wallSpecKey(w: Wall, slots: [string, string][], layer: string | undefined): string | null {
+function wallSpecKey(w: Wall, slots: [string, string][], layer: string | undefined, turned = false): string | null {
   const rec = w as unknown as Record<string, unknown>;
   const spec: Record<string, unknown> = {};
   for (const k of Object.keys(rec)) {
     if (k !== 'id' && k !== 'a' && k !== 'b' && k !== 'height' && k !== 'heightB' && rec[k] !== undefined) spec[k] = rec[k];
   }
+  if (turned && w.typeId) spec.reverseLayers = w.reverseLayers ? undefined : true;
+  if (turned) slots = slots.map(([s, m]): [string, string] => [turnedSlot(s), m]).sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
   if (slots.length) spec.materials = Object.fromEntries(slots);
   if (layer !== undefined) spec.layer = layer;
   for (const fn of wallMergeSpecs) {
@@ -1481,14 +1558,23 @@ function wallSpecKey(w: Wall, slots: [string, string][], layer: string | undefin
 }
 
 /**
- * Does wall p2 (from p1's end b on) carry on p1's top: the same height at
- * the joint, which lies on the merged wall's top (from p1's start to p2's end)?
+ * Does the second wall (from the first's end b on, tops `t2` from its end a)
+ * carry on the first's top (`t1`): the same height at the joint, which lies
+ * on the merged wall's top (from the first's start to the second's end)?
  */
-function sameSlope(p1: Wall, L1: number, p2: Wall, L2: number): boolean {
-  const [a1, b1] = wallTops(p1);
-  const [a2, b2] = wallTops(p2);
+function sameSlope([a1, b1]: [number, number], L1: number, [a2, b2]: [number, number], L2: number): boolean {
   if (Math.abs(b1 - a2) > 0.01) return false;
   return Math.abs(a1 + ((b2 - a1) * L1) / (L1 + L2) - b1) <= 0.01;
+}
+
+/** Two walls mergeCollinearWalls may join at a point: `first` ends there and is kept, `second` runs on from it. */
+interface MergePair {
+  first: Wall;
+  second: Wall;
+  /** The one of them that runs the other way, turned around before they merge (null: neither). */
+  turned: Wall | null;
+  /** Along their line. */
+  u: Vec2;
 }
 
 /** Which joints mergeCollinearWalls may merge at. */
@@ -1508,22 +1594,23 @@ export interface MergeOptions {
 }
 
 /**
- * Merge collinear, same-direction walls of identical specification (and
- * painted faces, and a top that carries on) that meet end to end, unless
- * walls meet that point from both sides (a crossing), another wall runs
- * through it, or a feature keeps the pair apart (registerWallMergeCheck).
- * Rooms and wall joins treat the T-junctions this leaves along a wall as
- * nodes (core/geometry.ts).
+ * Merge collinear walls of identical specification (and painted faces, and
+ * a top that carries on) that meet end to end, unless walls meet that point
+ * from both sides (a crossing), another wall runs through it, or a feature
+ * keeps the pair apart (registerWallMergeCheck). Rooms and wall joins treat
+ * the T-junctions this leaves along a wall as nodes (core/geometry.ts).
  *
- * The first wall (whose end b is the joint) is kept and stretched to the
- * second's end b; the second's openings move to it with `shift` (the first
- * wall's length) added to their offsets, the merge hooks are told (with the
- * second wall already out of the plan) and its painted faces and layer are
- * dropped (they equal the first's, or a hook moved them). Run it after the
- * feature normalizers: they fill specification fields that the comparison
- * reads (a new wall's Wall Type); registerWallMergeSpec leaves out the fields
- * they work out from position, and walls that never merge. Returns the
- * merges in the order they were made.
+ * Walls meeting head to head or tail to tail (drawn toward, or away from,
+ * each other) merge too, compared as they will run: the other wall of the
+ * pair is turned around first (reverseWall). The first wall (whose end b is
+ * the joint) is kept and stretched to the second's end b; the second's
+ * openings move to it with `shift` (the first wall's length) added to their
+ * offsets, the merge hooks are told (with the second wall already out of the
+ * plan) and its painted faces and layer are dropped (they equal the first's,
+ * or a hook moved them). Run it after the feature normalizers: they fill
+ * specification fields that the comparison reads (a new wall's Wall Type);
+ * registerWallMergeSpec leaves out the fields they work out from position,
+ * and walls that never merge. Returns the merges in the order they were made.
  */
 export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallMerge[] {
   const merges: WallMerge[] = [];
@@ -1547,11 +1634,40 @@ export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallM
     list.push([k.slice(i + 1), m]);
   }
   for (const list of slots.values()) list.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
-  const specs = new Map<Wall, string | null>();
-  const spec = (w: Wall): string | null => {
+  /** Specifications by wall, as it runs ([0]) and turned around ([1]). */
+  const specs = new Map<Wall, [string | null | undefined, string | null | undefined]>();
+  const spec = (w: Wall, turned = false): string | null => {
     let s = specs.get(w);
-    if (s === undefined) specs.set(w, (s = wallSpecKey(w, slots.get(w.id) ?? [], layers?.[`wall:${w.id}`])));
-    return s;
+    if (!s) specs.set(w, (s = [undefined, undefined]));
+    const i = turned ? 1 : 0;
+    if (s[i] === undefined) s[i] = wallSpecKey(w, slots.get(w.id) ?? [], layers?.[`wall:${w.id}`], turned);
+    return s[i] as string | null;
+  };
+  /** The wall carrying p1's line on past its end `end` at J, of p1's specification and slope, if one does. */
+  const pairAt = (p1: Wall, end: 'a' | 'b', J: Vec2, at: Wall[]): MergePair | null => {
+    const key = spec(p1);
+    if (key === null) return null;
+    const L1 = dist(p1.a, p1.b);
+    const u = scale(sub(J, end === 'b' ? p1.a : p1.b), 1 / L1);
+    for (const w of at) {
+      const starts = samePoint(w.a, J);
+      // At p1's end a only a wall also starting there (tail to tail): one ending there pairs from its own end b.
+      if (starts === samePoint(w.b, J) || (end === 'a' && !starts)) continue;
+      const far = starts ? w.b : w.a;
+      const L2 = dist(w.a, w.b);
+      if (L2 < 1 || dot(u, scale(sub(far, J), 1 / L2)) < 1 - 1e-6 || Math.abs(cross(u, sub(far, J))) > 0.25) continue;
+      // Head to head or tail to tail: w runs the other way, and is turned around to merge.
+      const turned = end === 'a' || !starts;
+      if (spec(w, turned) !== key) continue;
+      const tops = (x: Wall): [number, number] => {
+        const [ta, tb] = wallTops(x);
+        return x === w && turned ? [tb, ta] : [ta, tb];
+      };
+      const [first, second] = end === 'b' ? [p1, w] : [w, p1];
+      if (!sameSlope(tops(first), dist(first.a, first.b), tops(second), dist(second.a, second.b))) continue;
+      return { first, second, turned: turned ? w : null, u };
+    }
+    return null;
   };
   const index = new WallEndIndex();
   for (const w of d.walls) index.add(w);
@@ -1560,88 +1676,94 @@ export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallM
   for (let guard = 0; changed && guard < 50; guard++) {
     changed = false;
     for (const p1 of [...d.walls]) {
-      if (dropped.has(p1.id)) continue;
-      const J = p1.b;
-      const L1 = dist(p1.a, J);
-      if (L1 < 1 || (opts.at && !opts.at(J, p1.levelId))) continue;
-      const u = scale(sub(J, p1.a), 1 / L1);
-      const at = index.near(J).filter((w) => w !== p1 && !dropped.has(w.id) && w.levelId === p1.levelId);
-      if (!at.length) continue;
-      const key = spec(p1);
-      if (key === null) continue;
-      const p2 = at.find((w) => {
-        if (!samePoint(w.a, J) || samePoint(w.b, J)) return false;
-        const L2 = dist(w.a, w.b);
-        if (L2 < 1) return false;
-        const u2 = scale(sub(w.b, w.a), 1 / L2);
-        if (dot(u, u2) < 1 - 1e-6) return false;
-        if (Math.abs(u.x * (w.b.y - p1.a.y) - u.y * (w.b.x - p1.a.x)) > 0.25) return false;
-        return spec(w) === key && sameSlope(p1, L1, w, L2);
-      });
-      if (!p2) continue;
-      if (opts.joint && !opts.joint(J, p1.levelId, at.filter((o) => o !== p2), [p1, p2])) continue;
-      // Other walls ending here must all come from one side (a T), not both (a crossing).
-      let side = 0;
-      let ok = true;
-      for (const o of at) {
-        if (o === p2) continue;
-        const far = samePoint(o.a, J) ? o.b : o.a;
-        const c = u.x * (far.y - J.y) - u.y * (far.x - J.x);
-        if (Math.abs(c) < ON_LINE) {
-          ok = false;
-          break;
+      if (dropped.has(p1.id) || dist(p1.a, p1.b) < 1) continue;
+      for (const end of ['b', 'a'] as const) {
+        const J = p1[end];
+        if (opts.at && !opts.at(J, p1.levelId)) continue;
+        const at = index.near(J).filter((w) => w !== p1 && !dropped.has(w.id) && w.levelId === p1.levelId);
+        const pair = at.length ? pairAt(p1, end, J, at) : null;
+        if (!pair) continue;
+        const { first, second, turned, u } = pair;
+        const partner = first === p1 ? second : first;
+        const others = at.filter((o) => o !== partner);
+        if (opts.joint && !opts.joint(J, p1.levelId, others, [first, second])) continue;
+        // Other walls ending here must all come from one side (a T), not both (a crossing).
+        let side = 0;
+        let ok = true;
+        for (const o of others) {
+          const far = samePoint(o.a, J) ? o.b : o.a;
+          const c = u.x * (far.y - J.y) - u.y * (far.x - J.x);
+          if (Math.abs(c) < ON_LINE) {
+            ok = false;
+            break;
+          }
+          const s = Math.sign(c);
+          if (side && s !== side) {
+            ok = false;
+            break;
+          }
+          side = s;
         }
-        const s = Math.sign(c);
-        if (side && s !== side) {
-          ok = false;
-          break;
+        if (!ok) continue;
+        // A wall running through the joint (crossing it unsplit) keeps the pieces apart too.
+        const through = d.walls.some((w) => {
+          if (w === first || w === second || dropped.has(w.id) || w.levelId !== p1.levelId) return false;
+          if (samePoint(w.a, J) || samePoint(w.b, J)) return false;
+          return closestOnSegment(J, w.a, w.b).d < ON_LINE;
+        });
+        if (through || !mergeAllowed(d, first, second, turned)) continue;
+        if (turned) {
+          reverseWall(d, turned);
+          slots.set(turned.id, slotsOf(turned.id));
+          specs.delete(turned);
         }
-        side = s;
+        merges.push(mergePair(d, first, second, index, opts, layers));
+        dropped.add(second.id);
+        // A hook may have moved painted faces over (parts of a side facing one room): compare them anew.
+        slots.set(first.id, slotsOf(first.id));
+        specs.delete(first);
+        changed = true;
+        break;
       }
-      if (!ok) continue;
-      // A wall running through the joint (crossing it unsplit) keeps the pieces apart too.
-      const through = d.walls.some((w) => {
-        if (w === p1 || w === p2 || dropped.has(w.id) || w.levelId !== p1.levelId) return false;
-        if (samePoint(w.a, J) || samePoint(w.b, J)) return false;
-        return closestOnSegment(J, w.a, w.b).d < ON_LINE;
-      });
-      if (through || !mergeAllowed(d, p1, p2)) continue;
-      const was = clone(p2);
-      index.remove(p1, [J]);
-      index.remove(p2);
-      p1.b = { ...p2.b };
-      // The kept wall's top runs on to the second's far end.
-      const top = wallTops(p2)[1];
-      if (Math.abs(top - p1.height) > 0.01) (p1 as RakedWall).heightB = top;
-      else delete (p1 as RakedWall).heightB;
-      index.add(p1, [p1.b]);
-      dropped.add(p2.id);
-      d.walls.splice(d.walls.indexOf(p2), 1);
-      for (const o of d.openings) {
-        if (o.wallId !== p2.id) continue;
-        o.wallId = p1.id;
-        o.offset += L1;
-      }
-      const m: WallMerge = { kept: p1, dropped: was, droppedId: p2.id, shift: L1 };
-      merges.push(m);
-      opts.merged?.(m);
-      for (const fn of wallMergeHooks) {
-        try {
-          fn(d, m);
-        } catch (err) {
-          console.error('A wall merge hook failed', err);
-        }
-      }
-      const prefix = `${p2.id}:`;
-      for (const k of Object.keys(d.materials)) if (k.startsWith(prefix)) delete d.materials[k];
-      if (layers) delete layers[`wall:${p2.id}`];
-      // A hook may have moved painted faces over (parts of a side facing one room): compare them anew.
-      slots.set(p1.id, slotsOf(p1.id));
-      specs.delete(p1);
-      changed = true;
     }
   }
   return merges;
+}
+
+/**
+ * Merge `second` (starting where `first` ends) into `first` (mergeCollinearWalls):
+ * `first` runs on to its end, takes its openings and top, and the hooks are told.
+ */
+function mergePair(d: PlanData, first: Wall, second: Wall, index: WallEndIndex, opts: MergeOptions, layers: Record<string, string> | undefined): WallMerge {
+  const L1 = dist(first.a, first.b);
+  const was = clone(second);
+  index.remove(first, [first.b]);
+  index.remove(second);
+  first.b = { ...second.b };
+  // The kept wall's top runs on to the second's far end.
+  const top = wallTops(second)[1];
+  if (Math.abs(top - first.height) > 0.01) (first as RakedWall).heightB = top;
+  else delete (first as RakedWall).heightB;
+  index.add(first, [first.b]);
+  d.walls.splice(d.walls.indexOf(second), 1);
+  for (const o of d.openings) {
+    if (o.wallId !== second.id) continue;
+    o.wallId = first.id;
+    o.offset += L1;
+  }
+  const m: WallMerge = { kept: first, dropped: was, droppedId: second.id, shift: L1 };
+  opts.merged?.(m);
+  for (const fn of wallMergeHooks) {
+    try {
+      fn(d, m);
+    } catch (err) {
+      console.error('A wall merge hook failed', err);
+    }
+  }
+  const prefix = `${second.id}:`;
+  for (const k of Object.keys(d.materials)) if (k.startsWith(prefix)) delete d.materials[k];
+  if (layers) delete layers[`wall:${second.id}`];
+  return m;
 }
 
 function matchRooms(levelId: string, rooms: GeoRoom[], tags: RoomTag[]): Room[] {

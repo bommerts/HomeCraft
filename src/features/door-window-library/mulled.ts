@@ -62,6 +62,36 @@ export function relayout(o: Opening): void {
   o.kind = comps.some((c) => c.kind === 'door') ? 'door' : 'window';
 }
 
+/**
+ * The units on a wall turned around (registerWallReverseHook; core turned
+ * the units themselves): each component keeps its place, so they are laid
+ * out from the unit's other edge, in the other order (their painted parts go
+ * with them), hinged and swinging as before.
+ */
+export function turnMulled(d: PlanData, w: Wall): void {
+  for (const o of d.openings) {
+    const comps = o.wallId === w.id ? o.mulled?.components : undefined;
+    if (!comps?.length) continue;
+    for (const c of comps) {
+      c.x = o.width - c.x - c.width;
+      if (c.hingeAtB) delete c.hingeAtB;
+      else c.hingeAtB = true;
+      if (c.swingRight) delete c.swingRight;
+      else c.swingRight = true;
+    }
+    // Painted parts are keyed by a component's place from the unit's left: the k-th of n is now the (n-1-k)-th.
+    const moved: [string, string][] = [];
+    for (const [key, m] of Object.entries(d.materials)) {
+      if (!isComponentKey(o.id, key)) continue;
+      const rest = key.slice(o.id.length + 2);
+      const i = rest.indexOf(':');
+      moved.push([`${o.id}:c${comps.length - 1 - Number(rest.slice(0, i))}${rest.slice(i)}`, m]);
+      delete d.materials[key];
+    }
+    for (const [key, m] of moved) d.materials[key] = m;
+  }
+}
+
 const COPY_SKIP = new Set(['id', 'wallId', 'offset', 'mulled', 'mullL', 'mullR']);
 
 /** A material key of one of a unit's components ("<unit>:c<k>:<slot>"). */

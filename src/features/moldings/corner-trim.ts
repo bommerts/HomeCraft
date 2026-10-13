@@ -10,7 +10,7 @@
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import { add, cross, dist, dot, norm, perp, pointInPolygon, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, newId, registerWallMergeHook, registerWallSplitHook, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import { clone, newId, registerWallMergeHook, registerWallReverseHook, registerWallSplitHook, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import {
   registerBuilder3D,
   registerCommand,
@@ -340,6 +340,16 @@ registerWallMergeHook((d, m) => {
     t.wallId = stem.id;
     t.end = samePoint(stem.a, J) ? 'a' : 'b';
     t.side = cross(norm(sub(stem.b, stem.a)), sub(t.at, J)) > 0 ? 'left' : 'right';
+  }
+});
+
+// A wall turned around (Auto Merge Collinear Walls, for walls drawn toward each other): a trim on it stays at its
+// corner, at the same end and face of the wall named the other way.
+registerWallReverseHook((d, w) => {
+  for (const t of d.cornerTrims ?? []) {
+    if (t.wallId !== w.id) continue;
+    if (t.end) t.end = t.end === 'a' ? 'b' : 'a';
+    if (t.side) t.side = t.side === 'left' ? 'right' : 'left';
   }
 });
 

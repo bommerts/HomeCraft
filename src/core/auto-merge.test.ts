@@ -7,7 +7,24 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from './geometry';
-import { addLevel, addWall, addWallPieces, autoMergeOn, emptyPlan, PlanStore, registerWallMergeCheck, registerWallMergeHook, requestWallMerge, splitWall, type PlanData, type Wall, type WallMerge } from './model';
+import {
+  addLevel,
+  addWall,
+  addWallPieces,
+  autoMergeOn,
+  emptyPlan,
+  PlanStore,
+  registerWallMergeCheck,
+  registerWallMergeHook,
+  registerWallReverseHook,
+  requestWallMerge,
+  reverseWall,
+  splitWall,
+  turnedSlot,
+  type PlanData,
+  type Wall,
+  type WallMerge,
+} from './model';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const wall = (id: string, a: Vec2, b: Vec2, extra: Partial<Wall> = {}): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96, ...extra });
@@ -93,7 +110,7 @@ describe('Auto Merge Collinear Walls: requested joints', () => {
     expect(s.data.walls).toHaveLength(2);
   });
 
-  it('keeps walls of another specification, or running the other way, apart', () => {
+  it('keeps walls of another specification apart', () => {
     for (const extra of [{ thickness: 4.5 }, { height: 108 }, { kind: 'railing' }] as Partial<Wall>[]) {
       const s = load(broken(extra));
       s.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
@@ -110,11 +127,55 @@ describe('Auto Merge Collinear Walls: requested joints', () => {
     const l = load(layered);
     l.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
     expect(l.data.walls).toHaveLength(2);
+  });
+
+  it('merges walls running toward each other, the other one turned around where it was', () => {
+    const turned: string[] = [];
+    registerWallReverseHook((_d, w, L) => turned.push(`${w.id} ${L}`));
+    // b runs from 240 back to the joint, its top on down the slope a rises by, painted on its left (-y) side.
     const head = emptyPlan();
-    head.walls = [wall('a', P(0, 0), P(120, 0)), wall('b', P(240, 0), P(120, 0))];
-    const h = load(head);
-    h.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
-    expect(h.data.walls).toHaveLength(2);
+    head.walls = [wall('a', P(0, 0), P(120, 0), { heightB: 120 } as Partial<Wall>), wall('b', P(240, 0), P(120, 0), { height: 144, heightB: 120 } as Partial<Wall>)];
+    head.openings = [{ id: 'door', wallId: 'b', kind: 'door', offset: 30, width: 36, height: 80, sill: 0 }];
+    head.materials = { 'a:right': 'brick', 'b:left': 'brick' };
+    const s = load(head);
+    s.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
+    expect(segs(s)).toEqual(['a 0,0-240,0']);
+    expect(turned).toEqual(['b 120']);
+    expect([(s.wall('a') as Raked).height, (s.wall('a') as Raked).heightB]).toEqual([96, 144]);
+    // The door stays at x = 210, hinged at its end toward 240 and swinging to -y (the merged wall's right).
+    expect(s.opening('door')).toMatchObject({ wallId: 'a', offset: 210, hingeAtB: true, swingRight: true });
+    expect(s.data.materials).toEqual({ 'a:right': 'brick' });
+    // Painted on opposite sides, they are not painted alike.
+    const apart = emptyPlan();
+    apart.walls = [wall('a', P(0, 0), P(120, 0)), wall('b', P(240, 0), P(120, 0))];
+    apart.materials = { 'a:left': 'brick', 'b:left': 'brick' };
+    const p = load(apart);
+    p.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
+    expect(p.data.walls).toHaveLength(2);
+    expect(p.data.materials).toEqual(apart.materials);
+  });
+
+  it('merges walls running away from each other, the wall kept turned around', () => {
+    const tail = emptyPlan();
+    tail.walls = [wall('c', P(120, 0), P(0, 0)), wall('e', P(120, 0), P(240, 0))];
+    tail.openings = [{ id: 'win', wallId: 'e', kind: 'window', offset: 90, width: 36, height: 48, sill: 32 }];
+    const s = load(tail);
+    s.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
+    expect(segs(s)).toEqual(['e 240,0-0,0']);
+    expect(s.opening('win')).toMatchObject({ wallId: 'e', offset: 30 });
+  });
+
+  it('turns a wall around in place (reverseWall): paint, layers, doors and windows stay where they are', () => {
+    const d = emptyPlan();
+    d.walls = [wall('w', P(0, 0), P(100, 0), { typeId: 't', heightB: 120 } as Partial<Wall>)];
+    d.openings = [{ id: 'o', wallId: 'w', kind: 'door', offset: 30, width: 36, height: 80, sill: 0, hingeAtB: true }];
+    d.materials = { 'w:left': 'a', 'w:right@r1': 'b', 'w:lower-left': 'c', 'w:cap': 'd' };
+    reverseWall(d, d.walls[0]);
+    expect(d.walls[0]).toMatchObject({ a: P(100, 0), b: P(0, 0), height: 120, heightB: 96, reverseLayers: true });
+    expect(d.openings[0]).toMatchObject({ offset: 70, swingRight: true });
+    expect(d.openings[0].hingeAtB).toBeUndefined();
+    expect(d.materials).toEqual({ 'w:right': 'a', 'w:left@r1': 'b', 'w:lower-right': 'c', 'w:cap': 'd' });
+    expect(turnedSlot('left@outside')).toBe('right@outside');
   });
 
   it('keeps apart a pair the features say no to (registerWallMergeCheck), told the walls as they are', () => {

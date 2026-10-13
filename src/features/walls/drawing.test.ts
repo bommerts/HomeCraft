@@ -631,7 +631,10 @@ describe('continuous drawing (Chief: right-drag, Alt+click, Alt+drag)', () => {
     t.click(P(0, 240));
     t.click(P(0, 0));
     t.click(P(-120, 0));
-    expect(t.walls()).toHaveLength(5);
+    // The wall drawn on from the corner runs on in line with the first one, which becomes part of it (Auto Merge
+    // Collinear Walls turns the new wall around to run the same way).
+    expect(t.walls()).toHaveLength(4);
+    expect(t.walls()).toContain('(-120,0)-(240,0)');
   });
 
   it('ends when the floor changes, so no wall starts from the old floor’s corner', async () => {

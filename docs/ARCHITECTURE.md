@@ -455,7 +455,14 @@ Notes on some of these:
   `mergeCollinearWalls` keeps the first wall (the one whose end b is the
   joint) and adds its length to the second's opening offsets, merges raked
   pieces only where the top slopes on, and never merges where walls meet
-  from both sides or another wall runs through. `PlanStore.wallMergedInto`
+  from both sides or another wall runs through. Walls meeting head to head
+  or tail to tail (drawn toward or away from each other) merge too: the
+  other wall of the pair is compared as it will run and turned around first
+  (`reverseWall`: its ends, tops, layers, painted sides and doors and
+  windows, hinge and swing kept; `registerWallReverseHook((d, w, L))` for
+  what features keep by a wall's direction: wall types' `extSide`, wall
+  material regions, dimension points `wpt`, `wend` and `open`, corner trims,
+  mulled units' components), so nothing moves. `PlanStore.wallMergedInto`
   names the wall a dropped one became part of in the change just reported
   (the drawing tools and the selection follow it). "Identical
   specifications" is every wall field but id, ends and tops, plus its
@@ -472,8 +479,9 @@ Notes on some of these:
   one wall itself, and a run it rebuilds keeps the id, and so the paint, of
   the generated wall along it; `notifyWallEndSlide` tells the end slide
   hooks when its end a moved), and `registerWallMergeCheck((d, kept,
-  other))` keeps apart a pair whose specifications match, for what only
-  the pair can tell: wall types want one Wall Type (both typed by position,
+  other, turned))` keeps apart a pair whose specifications match, for what
+  only the pair can tell (`turned`: the one to be turned around, whose left
+  is then the merged wall's right): wall types want one Wall Type (both typed by position,
   or the same type and thickness however chosen; the merged wall keeps the
   more definite choice: by hand, a tool's default, by position), and rooms
   want each room's part of the merged side to show what it showed on each
