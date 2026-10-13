@@ -278,7 +278,9 @@ export function scopeSurfaces(store: PlanStore, index: SurfaceIndex, target: Pai
         const st = stretchAt(store, face.wall, target.at ? alongWall(face.wall, target.at) : dist(face.wall.a, face.wall.b) / 2);
         const far: WallSide = face.side === 'left' ? 'right' : 'left';
         const across = new Set(faceSpans(store, face.wall, far).filter((sp) => sp.stretch === st).map((sp) => sp.room?.id ?? null));
-        const keys = [...across].map((r) => roomFaceKey(store, face.wall, far, r)).filter(known);
+        const sides = [...across].map((r) => roomFaceKey(store, face.wall, far, r)).filter(known);
+        // And the wall's surfaces that are not its sides: a pony wall's lower faces and cap, a foundation wall's sill...
+        const keys = [...sides, ...surfacesOf(index, face.wall.id).filter((k) => !wallFaceOf(store, k))];
         return uniq([...(match ? keys.filter(same) : keys), ...continuedWallSides(store, index, clicked)]);
       }
       const keys = surfacesOf(index, splitKey(clicked).entity);

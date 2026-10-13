@@ -19,7 +19,7 @@ import type { PlanStore, Wall } from '../../core/model';
 import { registerMaterial, wallKinds } from '../../core/registry';
 import { bothForms, ellPlan, FIXTURES, garagePlan, joinSegments, segKey, sortedKeys } from '../../core/tee-fixtures';
 import { faceSpans, paintedFace, parseSection, shownFaceKey } from '../rooms/faces';
-import { applyPaint, roomAlongSide, scopeSurfaces, wallFaceAt, wallFaceOf, type Scope } from './painter-core';
+import { applyPaint, roomAlongSide, scopeSurfaces, wallFaceAt, wallFaceOf, type Scope, type SurfaceIndex } from './painter-core';
 
 registerMaterial({ id: 'paint-sage', name: 'Sage Green', category: 'Paint', color: '#9caf88' });
 
@@ -139,6 +139,24 @@ describe('the Material Painter on whole walls at T-junctions', () => {
     expect(shown(whole)).toEqual([segKey({ x: 237, y: 92.25 }, { x: 237, y: 177 }), bed1].sort());
     // A wall split at its T's paints the far side of the clicked piece only (by design: one whole wall is one object).
     expect(shown(split)).toEqual([segKey({ x: 237, y: 92.25 }, { x: 237, y: 177 }), segKey({ x: 243, y: 90 }, { x: 243, y: 177 })].sort());
+  });
+
+  it('paints in object mode the wall’s other surfaces too (a pony wall’s lower faces and cap)', async () => {
+    const { split, whole } = await bothForms(ellPlan, { registries: false });
+    for (const s of [split, whole]) {
+      // The box's right wall where it runs down Bedroom 2's side (x = 240, y = 90 to 180), with the surfaces a pony wall shows in 3D.
+      const w = s.wallsOn('L1').find((x) => x.a.x === 240 && x.b.x === 240 && Math.max(x.a.y, x.b.y) === 180)!;
+      const index: SurfaceIndex = new Map();
+      for (const slot of ['left', 'right', 'lower-left', 'cap']) index.set(`${w.id}:${slot}`, { material: 'paint-white', levelId: 'L1' });
+      index.set(`${w.id}:lower-right`, { material: 'paint-sage', levelId: 'L1' });
+      const keys = (match: boolean): string[] => {
+        const target = { surface: `${w.id}:left`, levelId: 'L1', at: { x: 234, y: 135 } };
+        return scopeSurfaces(s, index, target, 'object', match).map((k) => k.slice(w.id.length + 1).replace(/@.*/, '')).sort();
+      };
+      expect(keys(false)).toEqual(['cap', 'left', 'lower-left', 'lower-right', 'right']);
+      // Matching: those showing the clicked side's material.
+      expect(keys(true)).toEqual(['cap', 'left', 'lower-left', 'right']);
+    }
   });
 
   it('shows a painted section in 3D over that part of the face, cut around its doors', async () => {
