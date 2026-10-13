@@ -119,13 +119,17 @@ next one draws. While drawing, type a length such as `12'6`, `150`, or
 shows the length and angle. Walls snap to 15° angles first (corners and
 walls count where that line meets them) and join a wall within their
 thickness; hold **Shift** to restrict to 45°/90°, **Ctrl** for no snaps
-and **S** to suspend object snaps (the same for every drawing tool). Walls
-drawn across other walls split them, drawing over an existing wall doesn't
-duplicate it, and drawing along a Room Divider replaces it. Drag a wall to
-move it (the walls joined to it extend or shorten along their own lines),
-drag an end or a corner to reshape, and turn a selected wall with its
-rotate handle. Rooms are found automatically. Room names travel with their
-walls when you move or rotate them.
+and **S** to suspend object snaps (the same for every drawing tool). As in
+Chief, a wall stays whole where another wall starts or ends on its middle
+(a T, also when a wall end is dragged there or Fix Wall Connections joins
+one there): Add Break (3) and Break Wall (Ctrl+B) divide walls, and walls
+drawn across each other are split where they cross. Drawing over an
+existing wall doesn't duplicate it, and drawing along a Room Divider
+replaces it. Drag a wall to move it (the walls joined to it extend or
+shorten along their own lines, and walls teeing into it slide along
+theirs), drag an end or a corner to reshape, and turn a selected wall with
+its rotate handle. Rooms are found automatically. Room names travel with
+their walls when you move or rotate them.
 
 **Doors and windows:** click on a wall to place. Drag to slide along the wall
 (or onto a nearby wall); doors and windows never overlap each other or a

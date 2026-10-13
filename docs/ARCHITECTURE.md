@@ -410,16 +410,21 @@ Notes on some of these:
   face by the materials feature; the Material Painter's Component, Object
   and Room modes and a room's Walls material paint only the clicked room's
   part of such a side, as Chief does.
-- **Walls (features/walls)**: `addWall` / `addWallPieces` (model.ts) split
-  existing walls where a new wall starts, ends or crosses them, break the
-  new wall where other walls meet it, and never duplicate a stretch that an
-  existing collinear wall covers, except a Room Divider, which gives way to
-  a new wall of another kind drawn along it; exact duplicates are removed by
-  normalization; a raked top (`heightB`) slopes on from piece to piece.
-  Core geometry also treats a wall end on another wall's middle as a
-  T-junction node (rooms, joins), and walls T-joined to a moved wall follow
-  it (also back to where a drag started): their doors and windows stay put,
-  and `registerWallEndSlideHook((d, wallId, shift))` tells features how far
+- **Walls (features/walls)**: as in Chief, a wall stays whole where another
+  wall's end meets its middle (a T-junction): `addWall` / `addWallPieces`
+  (model.ts) leave a wall whole where a new wall starts or ends on its
+  middle, and the new wall whole where other walls end on its middle, and
+  so do a dragged wall end (`jointDrag`) and Fix Wall Connections; only
+  where a new wall crosses another (an X) are both split. They never
+  duplicate a stretch that an existing collinear wall covers, except a Room
+  Divider, which gives way to a new wall of another kind drawn along it;
+  exact duplicates are removed by normalization; a raked top (`heightB`)
+  slopes on from piece to piece. Older plans keep their walls split at the
+  T's, which every feature handles too. Core geometry treats a wall end on
+  another wall's middle as a T-junction node (rooms, joins), and walls
+  T-joined to a moved wall follow it (also back to where a drag started):
+  their doors and windows stay put, and
+  `registerWallEndSlideHook((d, wallId, shift))` tells features how far
   a stem's end a slid along its line (wall material regions and `wpt`
   dimension points add `shift`). `mergeCollinearWalls` (Chief's Auto Merge
   Collinear Walls, with `registerWallMergeHook`; it keeps the first wall
@@ -432,8 +437,9 @@ Notes on some of these:
   the type, thickness and layer side of a wall typed by position, and
   generated foundation walls never merge (return false: the foundation
   rebuild, which works per stretch, makes each straight run through a T
-  one wall itself). `splitWall` (Add
-  Break, walls drawn onto a wall) cuts a raked top at the split and tells
+  one wall itself, and a run it rebuilds keeps the id, and so the paint, of
+  the generated wall along it). `splitWall` (Add Break, Break Wall, a wall
+  drawn across another) cuts a raked top at the split and tells
   `registerWallSplitHook` listeners the pieces (`{id, s0, s1}` along the
   old wall). Features that keep wall ids and distances along walls re-home
   them in the split, merge and end slide hooks (wall material regions:
@@ -473,9 +479,11 @@ Notes on some of these:
   move along itself, and neither can its openings); those of the walls that
   stretch stay put (a full region goes on filling to its wall's ends and T's).
   Turning walls (`rotate`: the group rotate handle, Make
-  Parallel/Perpendicular, Transform) keeps their corners after every turn,
-  so a drag's preview matches its drop (the plan is indexed once per edit,
-  so turning a whole floor stays linear in its walls). Handles: the Move
+  Parallel/Perpendicular, Transform) keeps their corners after every turn
+  (a wall teeing into one turned with it slides along its new line, so a
+  whole floor turns as one), so a drag's preview matches its drop (the
+  plan is indexed once per edit, so turning a whole floor stays linear in
+  its walls). Handles: the Move
   handle (or a drag on the wall) moves a wall across itself in snap-grid
   steps, sticking at its original position within the Snap Distance while
   Object Snaps are on; Ctrl moves it freely, Alt in any direction at
@@ -764,12 +772,14 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
   logic (geometry, generators, writers, parsers) without a DOM. Test
   helpers: `core/ui/chief-test-env.ts` (`loadAllRegistries`),
   `core/editor-test-env.ts` (`createTestEditor`), and
-  `core/tee-fixtures.ts`: plans split at their T-junctions as `addWall`
-  builds them and the same plans with those walls whole (Chief's form,
-  `wholeForm`, `bothForms`, `fixtureApp`); a feature must give the same
-  results for both, compared by geometry (`ptKey`, `segKey`, `polyKey`,
-  `joinSegments`), never by wall id. With Auto Merge on, each split
-  fixture loads as its whole form (`core/tees-registries.test.ts`).
+  `core/tee-fixtures.ts`: plans split at their T-junctions as older plans
+  have them (`addSplitWall` adds walls the way `addWall` did before walls
+  stayed whole at T's) and the same plans with those walls whole (Chief's
+  form, `wholeForm`, `bothForms`, `fixtureApp`; `bothForms` checks the
+  split form has no T left and the whole form has some); a feature must
+  give the same results for both, compared by geometry (`ptKey`, `segKey`,
+  `polyKey`, `joinSegments`), never by wall id. With Auto Merge on, each
+  split fixture loads as its whole form (`core/tees-registries.test.ts`).
 - `npm run dev` — the browser build at http://localhost:5173 (any port: `npx vite --port 5181`;
   set `VITE_CACHE_DIR` to give parallel dev servers separate dependency caches) with
   `window.__app` (the App) for inspection in dev builds.
