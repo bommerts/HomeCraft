@@ -2,7 +2,7 @@
 // which side of a wall faces outside, and the plan normalization that keeps
 // every wall's type, thickness and layer orientation consistent.
 
-import { add, detectFaces, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
+import { add, detectFaces, norm, perp, pointInPolygon, scale, sub, type Stretch, type Vec2 } from '../../core/geometry';
 import { clone, definesRooms, migrationSourceVersion, newId, type PlanData, type Wall } from '../../core/model';
 import { roomTypes, wallKindOf } from '../../core/registry';
 import type { WallLayer, WallType } from '../../core/shared';
@@ -209,26 +209,71 @@ export interface RoomRegion {
   outdoor: boolean;
 }
 
-/** Rooms on a level as plain polygons (centerline outlines), from the walls alone. */
-export function levelRegions(d: PlanData, levelId: string): RoomRegion[] {
+/** The rooms of a level, and the stretches of its room-bounding walls (between T points) with the rooms beside them. */
+export interface LevelRooms {
+  regions: RoomRegion[];
+  /** By wall id; `left` and `right` index `regions` (-1: outside). */
+  stretches: Map<string, Stretch[]>;
+}
+
+/** Rooms on a level as plain polygons (centerline outlines), from the walls alone, with the walls' stretches. */
+export function levelRooms(d: PlanData, levelId: string): LevelRooms {
+  const stretches = new Map<string, Stretch[]>();
   const walls = d.walls.filter((w) => w.levelId === levelId && definesRooms(w));
-  if (walls.length < 3) return [];
+  if (walls.length < 3) return { regions: [], stretches };
   const tags = d.roomTags.filter((t) => t.levelId === levelId);
-  return detectFaces(walls).rooms.map((r) => {
+  const faces = detectFaces(walls);
+  const regions = faces.rooms.map((r) => {
     const tag = tags.find((t) => pointInPolygon(t.at, r.center));
     const kind = roomTypes.get(tag?.type ?? '')?.kind ?? 'interior';
     return { poly: r.center, outdoor: kind === 'exterior' || kind === 'porch' };
   });
+  for (const st of faces.stretches) {
+    let list = stretches.get(st.wallId);
+    if (!list) stretches.set(st.wallId, (list = []));
+    list.push(st);
+  }
+  return { regions, stretches };
+}
+
+/** Rooms on a level as plain polygons (centerline outlines), from the walls alone. */
+export function levelRegions(d: PlanData, levelId: string): RoomRegion[] {
+  return levelRooms(d, levelId).regions;
 }
 
 export interface WallPosition {
-  /** 'exterior' when at least one side faces no (indoor) room. */
+  /** 'exterior' when at least one side (of some stretch) faces no indoor room. */
   position: 'exterior' | 'interior';
   /** The side facing outside when exactly one side does. */
   outside: 'left' | 'right' | null;
 }
 
-export function wallPosition(w: Wall, regions: RoomRegion[]): WallPosition {
+/**
+ * Which side of wall `w` faces outside. Given the wall's stretches between T
+ * points (levelRooms), the wall is exterior when any stretch is (a house
+ * wall a garage tees into is exterior on either side of the garage), and its
+ * outside is that of its longest stretch with an indoor room on one side
+ * only. Otherwise (a wall that bounds no rooms) the points 3" off its faces
+ * at its midpoint decide.
+ */
+export function wallPosition(w: Wall, regions: RoomRegion[], stretches?: Stretch[]): WallPosition {
+  if (stretches?.length) {
+    const indoor = (i: number): boolean => i >= 0 && !!regions[i] && !regions[i].outdoor;
+    let exterior = false;
+    let outside: 'left' | 'right' | null = null;
+    let longest = 0;
+    for (const st of stretches) {
+      const left = indoor(st.left);
+      const right = indoor(st.right);
+      if (left && right) continue;
+      exterior = true;
+      if (left !== right && st.s1 - st.s0 > longest + 1e-9) {
+        longest = st.s1 - st.s0;
+        outside = left ? 'right' : 'left';
+      }
+    }
+    return exterior ? { position: 'exterior', outside } : { position: 'interior', outside: null };
+  }
   const u = norm(sub(w.b, w.a));
   const n = perp(u);
   const mid = scale(add(w.a, w.b), 0.5);
@@ -341,10 +386,10 @@ export function migrateWallTypes(d: PlanData): void {
 export function normalizeWallTypes(d: PlanData): void {
   ensureLibrary(d);
   const s = d.settings;
-  const regions = new Map<string, RoomRegion[]>();
-  const regionsOf = (levelId: string): RoomRegion[] => {
-    let r = regions.get(levelId);
-    if (!r) regions.set(levelId, (r = levelRegions(d, levelId)));
+  const rooms = new Map<string, LevelRooms>();
+  const roomsOf = (levelId: string): LevelRooms => {
+    let r = rooms.get(levelId);
+    if (!r) rooms.set(levelId, (r = levelRooms(d, levelId)));
     return r;
   };
   const extDefault = defaultType(d, 'exterior')!;
@@ -371,7 +416,11 @@ export function normalizeWallTypes(d: PlanData): void {
       }
     }
     let pos: WallPosition | null = null;
-    const position = (): WallPosition => (pos ??= wallPosition(w, regionsOf(w.levelId)));
+    const position = (): WallPosition => {
+      if (pos) return pos;
+      const r = roomsOf(w.levelId);
+      return (pos = wallPosition(w, r.regions, r.stretches.get(w.id)));
+    };
     const autoType = (mode: TypeAuto): WallType =>
       mode === 'exterior' ? extDefault : mode === 'interior' ? intDefault : position().position === 'interior' ? intDefault : extDefault;
     let fresh = false;

@@ -10,7 +10,7 @@ import './hooks';
 import { clipBand, gapsOf, lineInPolygon, solidPieces } from './clip';
 import { estimateWallLayers } from './estimate';
 import { defaultWallTypes } from './library';
-import { exteriorSign, findType, layerBands, newPony, ponyBand, typeThickness, wallPosition, levelRegions } from './logic';
+import { exteriorSign, findType, layerBands, levelRegions, levelRooms, newPony, ponyBand, typeThickness, wallPosition } from './logic';
 import { subtractIntervals } from './pony3d';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -104,6 +104,35 @@ describe('typing walls by location', () => {
         expect(dot(outward, sub(scale(add(w.a, w.b), 0.5), P(120, 90)))).toBeGreaterThan(0);
       }
     }
+  });
+
+  it('types a whole wall exterior when any stretch of it is, with siding on its longest outside stretch', () => {
+    // A 40' x 30' house whose right wall stays whole where a garage tees into it (Chief): outside, garage, outside.
+    const d = emptyPlan();
+    const wall = (id: string, a: Vec2, b: Vec2): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96 });
+    d.walls = [
+      wall('top', P(0, 0), P(480, 0)),
+      wall('right', P(480, 0), P(480, 360)),
+      wall('bottom', P(480, 360), P(0, 360)),
+      wall('left', P(0, 360), P(0, 0)),
+      wall('gTop', P(480, 72), P(720, 72)),
+      wall('gEnd', P(720, 72), P(720, 312)),
+      wall('gBottom', P(720, 312), P(480, 312)),
+    ];
+    const store = load(d);
+    const right = store.wall('right')!;
+    // It runs +y: its left side (-x) faces the house, its right side the outside and the garage.
+    const rooms = levelRooms(store.data, 'L1');
+    expect(rooms.stretches.get('right')!.map((st) => [st.s0, st.s1])).toEqual([
+      [0, 72],
+      [72, 312],
+      [312, 360],
+    ]);
+    expect(wallPosition(right, rooms.regions, rooms.stretches.get('right'))).toEqual({ position: 'exterior', outside: 'right' });
+    // Its midpoint lies between the house and the garage, where it would have been interior.
+    expect(wallPosition(right, rooms.regions).position).toBe('interior');
+    expect(right).toMatchObject({ typeId: 'siding-6', extSide: 'right', reverseLayers: true });
+    expect(right.thickness).toBeCloseTo(7.1875, 6);
   });
 
   it('turns the exterior layer outside whichever way the walls were drawn', () => {
