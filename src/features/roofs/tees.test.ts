@@ -20,7 +20,6 @@ import { estimators, propsProviders, type Build3DContext, type PropSection } fro
 import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { topsDiffer, wallTopSamples, wallTopsAt } from '../ceilings/tees-kit';
 import { fakeCtx } from '../ceilings/test-kit';
-import { isRaked } from '../walls/data';
 import { wallHooks } from '../walls/index';
 import { exteriorMaterialId, roofWallProfile } from './build3d';
 import { applyRoofStyle, STYLE_OPTIONS } from './styles';
@@ -37,21 +36,11 @@ const planes = (s: PlanStore): string[] =>
 
 const tops = (s: PlanStore, pts = wallTopSamples(s)): Record<string, number> => wallTopsAt(fixtureApp(s), pts);
 
-/**
- * The roof directives over each exterior stretch, keyed by where the stretch
- * is. (Not the upper pitch's start over a raked wall: the roof styles start
- * it from each wall's own start height, which differs between the pieces of
- * a split raked wall; the roof takes the longest piece's.)
- */
+/** The roof directives over each exterior stretch, keyed by where the stretch is. */
 const directives = (s: PlanStore): Record<string, string> => {
   const out: Record<string, string> = {};
   for (const level of s.data.levels) {
-    for (const [id, list] of s.exteriorStretches(level.id)) {
-      const w = s.wall(id)!;
-      const roof = { ...(w.roof ?? {}) };
-      if (isRaked(w)) delete roof.upperStart;
-      for (const st of list) out[`${level.id} ${segKey(st.a, st.b)}`] = JSON.stringify(roof);
-    }
+    for (const [id, list] of s.exteriorStretches(level.id)) for (const st of list) out[`${level.id} ${segKey(st.a, st.b)}`] = JSON.stringify(s.wall(id)?.roof ?? {});
   }
   return out;
 };
@@ -116,6 +105,12 @@ describe('roofs on whole walls at T-junctions', () => {
       const { split, whole } = await bothForms(build, { registries: false });
       expect(whole.data.walls.length).toBe(split.data.walls.length - 2);
       expect(planes(whole)).toEqual(planes(split));
+    }
+    // The roof styles start upper pitches (gambrel, mansard, Dutch gable) over it at the same height.
+    for (const style of STYLE_OPTIONS) {
+      const { split, whole } = await bothForms(raked, { registries: false });
+      for (const s of [split, whole]) s.commit((d) => applyRoofStyle(d, style.value, 8, roofSettings(d.settings)));
+      expect(planes(whole), style.value).toEqual(planes(split));
     }
   });
 
