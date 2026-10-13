@@ -66,3 +66,14 @@ export function wallTopsAt(app: App, points: TopSample[]): Record<string, number
   }
   return out;
 }
+
+/** Where two sets of tops differ by more than `tol` (0.02": rounding), as `point: a vs b`; empty when they agree. */
+export function topsDiffer(a: Record<string, number>, b: Record<string, number>, tol = 0.02): string[] {
+  const out: string[] = [];
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const x = a[k];
+    const y = b[k];
+    if (!(Math.abs(x - y) <= tol) && !(Number.isNaN(x) && Number.isNaN(y))) out.push(`${k}: ${x} vs ${y}`);
+  }
+  return out;
+}

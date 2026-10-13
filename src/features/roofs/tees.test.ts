@@ -18,7 +18,7 @@ import { dist } from '../../core/geometry';
 import { PlanStore, type PlanData, type Wall } from '../../core/model';
 import { propsProviders, type Build3DContext, type PropSection } from '../../core/registry';
 import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
-import { wallTopSamples, wallTopsAt } from '../ceilings/tees-kit';
+import { topsDiffer, wallTopSamples, wallTopsAt } from '../ceilings/tees-kit';
 import { fakeCtx } from '../ceilings/test-kit';
 import { wallHooks } from '../walls/index';
 import { exteriorMaterialId, roofWallProfile } from './build3d';
@@ -63,7 +63,7 @@ describe('roofs on whole walls at T-junctions', () => {
         for (const s of [split, whole]) s.commit((d) => applyRoofStyle(d, style.value, 8, roofSettings(d.settings)));
         expect(planes(whole), style.value).toEqual(planes(split));
         const pts = wallTopSamples(whole);
-        expect(tops(whole, pts), style.value).toEqual(tops(split, pts));
+        expect(topsDiffer(tops(whole, pts), tops(split, pts)), style.value).toEqual([]);
       }
     });
   }
@@ -72,7 +72,7 @@ describe('roofs on whole walls at T-junctions', () => {
     const { split, whole } = await bothForms(ellPlan, { registries: false });
     const pts = wallTopSamples(whole);
     const top = tops(whole, pts);
-    expect(top).toEqual(tops(split, pts));
+    expect(topsDiffer(top, tops(split, pts))).toEqual([]);
     // Beside the wing the wall is interior: it keeps its flat top under the roof.
     expect(top[`L1|${ptKey({ x: 240, y: 70 })}`]).toBe(96);
   });
@@ -93,7 +93,7 @@ describe('roofs on whole walls at T-junctions', () => {
     expect(planes(whole)).toEqual(planes(split));
     const pts = wallTopSamples(whole);
     const top = tops(whole, pts);
-    expect(top).toEqual(tops(split, pts));
+    expect(topsDiffer(top, tops(split, pts))).toEqual([]);
     // Exterior above the wing: the wall keeps its 150" top; beside it the knee wall comes down to the roof.
     expect(top[`L1|${ptKey({ x: 240, y: 30 })}`]).toBe(150);
     expect(top[`L1|${ptKey({ x: 240, y: 70 })}`]).toBeLessThan(150);

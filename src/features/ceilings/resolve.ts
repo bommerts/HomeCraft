@@ -147,19 +147,27 @@ function floorAboveRoom(app: App, room: Room): boolean {
   return app.store.rooms(above.id).some((r) => roomKind(r) !== 'open-below' && (pointInPolygon(p, r.center) || r.center.some((q) => pointInPolygon(q, room.inner))));
 }
 
-/** Which side of a shed vault is low: the side with more exterior wall (ties: t0). */
+/**
+ * Which side of a shed vault is low: the side with more exterior wall (ties:
+ * t0), counting the room's own edges that run along exterior stretches (a
+ * wall a wing tees into is exterior along part of its length only).
+ */
 function lowSideAtMax(app: App, room: Room, f: RoomFrame): boolean {
-  const ext = new Set(app.store.exteriorWalls(room.levelId).map((w) => w.id));
+  const ext = app.store.exteriorStretches(room.levelId);
   let atMin = 0;
   let atMax = 0;
-  for (const id of room.wallIds) {
-    if (!ext.has(id)) continue;
-    const w = app.store.wall(id);
+  for (const e of room.edges) {
+    if (!ext.get(e.wallId)?.some((st) => st.s0 < e.s1 - 1e-6 && st.s1 > e.s0 + 1e-6)) continue;
+    const w = app.store.wall(e.wallId);
     if (!w) continue;
-    const ta = w.a.x * f.v.x + w.a.y * f.v.y;
-    const tb = w.b.x * f.v.x + w.b.y * f.v.y;
+    const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
+    if (L < 1e-9) continue;
+    // The edge's ends on the wall's centerline.
+    const t = (s: number): number => ((w.a.x + ((w.b.x - w.a.x) * s) / L) * f.v.x + (w.a.y + ((w.b.y - w.a.y) * s) / L) * f.v.y);
+    const ta = t(e.s0);
+    const tb = t(e.s1);
     const tol = w.thickness / 2 + 2;
-    const len = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
+    const len = e.s1 - e.s0;
     if (Math.abs(ta - f.t0) <= tol && Math.abs(tb - f.t0) <= tol) atMin += len;
     if (Math.abs(ta - f.t1) <= tol && Math.abs(tb - f.t1) <= tol) atMax += len;
   }

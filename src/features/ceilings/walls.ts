@@ -12,9 +12,15 @@ import { wallHooks, type WallProfilePoint } from '../walls/index';
 import { fieldProfile, mergeProfiles, simplifyProfile, type ProfilePoint } from './geom';
 import { raisesWalls, resolveCeiling, type ResolvedCeiling } from './resolve';
 
-type WallIndex = Map<string, ResolvedCeiling[]>;
+/** A room with a sloped ceiling along a wall: the spans of the wall it runs along (from end a, joined where they touch). */
+interface WallRoom {
+  r: ResolvedCeiling;
+  spans: [number, number][];
+}
 
-/** Rooms with sloped ceilings, by the ids of the walls around them (built once per 3D build). */
+type WallIndex = Map<string, WallRoom[]>;
+
+/** Rooms with sloped ceilings, once per room, by the ids of the walls around them (built once per 3D build). */
 function wallIndex(ctx: Build3DContext): WallIndex {
   const key = 'ceilings:wall-index';
   let idx = ctx.shared.get(key) as WallIndex | undefined;
@@ -24,10 +30,23 @@ function wallIndex(ctx: Build3DContext): WallIndex {
     for (const room of ctx.store.rooms(level.id)) {
       const r = resolveCeiling(ctx.app, room);
       if (!raisesWalls(r)) continue;
-      for (const id of room.wallIds) {
-        const list = idx.get(id) ?? [];
-        list.push(r);
-        idx.set(id, list);
+      const mine = new Map<string, WallRoom>();
+      for (const e of room.edges) {
+        let entry = mine.get(e.wallId);
+        if (!entry) {
+          mine.set(e.wallId, (entry = { r, spans: [] }));
+          idx.set(e.wallId, [...(idx.get(e.wallId) ?? []), entry]);
+        }
+        entry.spans.push([e.s0, e.s1]);
+      }
+      for (const entry of mine.values()) {
+        const joined: [number, number][] = [];
+        for (const sp of entry.spans.sort((p, q) => p[0] - q[0])) {
+          const last = joined[joined.length - 1];
+          if (last && sp[0] <= last[1] + 1e-3) last[1] = Math.max(last[1], sp[1]);
+          else joined.push([sp[0], sp[1]]);
+        }
+        entry.spans = joined;
       }
     }
   }
@@ -39,8 +58,11 @@ let evaluatingOthers = false;
 
 /**
  * The wall's top raised to the sloped ceilings of the rooms it bounds
- * (absolute heights), or null when it bounds none. Other features' profiles
- * (e.g. gable walls under a roof) are merged in, keeping the higher top.
+ * (absolute heights), or null when it bounds none. Chief keeps a wall whole
+ * where another wall tees into it, so each room raises it only along its own
+ * span (out to the wall's mitred end where the span reaches it), stepping
+ * just past the T where the room ends. Other features' profiles (e.g. gable
+ * walls under a roof) are merged in, keeping the higher top.
  */
 export function ceilingWallProfile(ctx: Build3DContext, wallId: string): WallProfilePoint[] | null {
   if (evaluatingOthers) return null;
@@ -62,7 +84,17 @@ export function ceilingWallProfile(ctx: Build3DContext, wallId: string): WallPro
     { s: s0, y: w.height },
     { s: s1, y: w.height },
   ];
-  for (const r of rooms) if (r.field) profile = mergeProfiles(profile, fieldProfile(w.a, w.b, w.thickness, s0, s1, r.field));
+  for (const { r, spans } of rooms) {
+    if (!r.field) continue;
+    for (const [a, b] of spans) {
+      const lo = a <= 1e-3 ? s0 : a;
+      const hi = b >= L - 1e-3 ? s1 : b;
+      // Flat beyond the room's span.
+      const before = lo > s0 ? [{ s: s0, y: w.height }, { s: lo - 0.01, y: w.height }] : [];
+      const after = hi < s1 ? [{ s: hi + 0.01, y: w.height }, { s: s1, y: w.height }] : [];
+      profile = mergeProfiles(profile, [...before, ...fieldProfile(w.a, w.b, w.thickness, lo, hi, r.field), ...after]);
+    }
+  }
   if (profile.every((p) => p.y <= w.height + 1e-3)) return null;
   let abs = profile.map((p) => ({ s: p.s, y: p.y + elev }));
   evaluatingOthers = true;
