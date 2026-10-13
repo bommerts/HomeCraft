@@ -411,9 +411,16 @@ Notes on some of these:
   a new wall of another kind drawn along it; exact duplicates are removed by
   normalization. Core geometry also treats a wall end on another wall's
   middle as a T-junction node (rooms, joins), and walls T-joined to a moved
-  wall follow it; `mergeCollinearWalls` (Chief's Auto Merge Collinear
-  Walls, with `registerWallMergeHook`) exists but is not run automatically
-  yet (`setAutoMergeCollinearWalls`). `wallHooks.topProfile` (raise or clip a wall's top along a
+  wall follow it (their doors and windows stay put); `mergeCollinearWalls`
+  (Chief's Auto Merge Collinear Walls, with `registerWallMergeHook`; it
+  keeps the first wall and adds its length to the second's opening
+  offsets, merges raked pieces whose top slopes on, and takes a `joint`
+  filter) exists but is not run automatically yet
+  (`setAutoMergeCollinearWalls`; it would run after the feature
+  normalizers). `splitWall` (Add Break, walls drawn onto a wall) cuts a
+  raked top at the split and tells `registerWallSplitHook` listeners the
+  pieces (`{id, s0, s1}` along the old wall). Features that keep wall ids
+  and distances along walls re-home them in both hooks. `wallHooks.topProfile` (raise or clip a wall's top along a
   profile, e.g. gable walls under roof planes) and `wallHooks.faceMaterial`
   (default face materials, e.g. siding outside) extend the default builder;
   `jointDrag(app, from, ownerId?)` (the optional owner is the wall whose end
@@ -491,7 +498,20 @@ Notes on some of these:
   or elevation by hand turns the fit off.
 - **Plan geometry (`app.store`)**: `rooms(levelId)`, `outlines(levelId)`,
   `footprints(levelId)` (outer outlines of the building's walls, for roofs,
-  foundations, exterior dimensions), `exteriorWalls(levelId)`.
+  foundations, exterior dimensions), `exteriorWalls(levelId)` (walls with
+  an exterior stretch). Chief keeps a wall whole where another wall's end
+  meets its middle (a T), so one wall can face several rooms and be
+  exterior along part of its length only; work per stretch, not per wall
+  midpoint: `wallStretches(levelId)` (per wall id, its stretches between
+  its ends and its T points, `{index, s0, s1, a, b, left, right}` with the
+  Room on each side, null = outside; the same faces as `rooms`),
+  `exteriorStretches(levelId)` (those with the outside on one side, and
+  `outside: 'left' | 'right'`), `teeStems(levelId)` (per host wall id, the
+  walls ending on its middle: `{s, p, side, stemId, stemEnd, half}`), and
+  each room's `edges[i]` (`{wallId, s0, s1, side}`: the part of the wall
+  that edge `center[i] -> center[i + 1]` runs along and the face toward
+  the room). `s` is measured along the wall from its end a; left is the
+  perp of a->b, as in `WallOutline`. All are cached until the next change.
 - **Materials (core/materials.ts)**: `getMaterial(id)` (cached; unknown ids
   fall back to `default`), `invalidateMaterials()`, `onMaterialsChanged`.
   Starter ids: `default`, `paint-white`, `paint-ceiling`, `trim-white`,
@@ -694,7 +714,14 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
 
 - `npm run typecheck` — TypeScript, strict.
 - `npm test` — Vitest unit tests (`*.test.ts` next to the code). Test pure
-  logic (geometry, generators, writers, parsers) without a DOM.
+  logic (geometry, generators, writers, parsers) without a DOM. Test
+  helpers: `core/ui/chief-test-env.ts` (`loadAllRegistries`),
+  `core/editor-test-env.ts` (`createTestEditor`), and
+  `core/tee-fixtures.ts`: plans split at their T-junctions as `addWall`
+  builds them and the same plans with those walls whole (Chief's form,
+  `wholeForm`, `bothForms`, `fixtureApp`); a feature must give the same
+  results for both, compared by geometry (`ptKey`, `segKey`, `polyKey`,
+  `joinSegments`), never by wall id.
 - `npm run dev` — the browser build at http://localhost:5173 (any port: `npx vite --port 5181`;
   set `VITE_CACHE_DIR` to give parallel dev servers separate dependency caches) with
   `window.__app` (the App) for inspection in dev builds.
