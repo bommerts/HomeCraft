@@ -175,7 +175,11 @@ Notes on some of these:
   an entity carried by another (a door in a copied wall) returns null rather
   than being pasted twice. `followers(app, moving)` names unselected entities
   that move/rotate with a selection (rooms use it so a room's name tag
-  follows its walls).
+  follows its walls). `mergedId(app, id)` gives the id of what an entity
+  that is gone became part of when walls merged (Auto Merge Collinear
+  Walls, `PlanStore.wallMergedInto`): a wall's kept wall, a wall's automatic
+  framing member the merged wall's; the editor keeps such a selection, and
+  pasted walls that merged, on that.
 - **Wall kinds** (`registerWallKind`): flags `boundsRooms`, `hostsOpenings`,
   `snapsObjects`, `exterior` (all default true) and `defaults: {thickness,
   height}` for new walls of the kind. Read them with `wallKindOf(wall)`;
@@ -426,15 +430,39 @@ Notes on some of these:
   their doors and windows stay put, and
   `registerWallEndSlideHook((d, wallId, shift))` tells features how far
   a stem's end a slid along its line (wall material regions and `wpt`
-  dimension points add `shift`). `mergeCollinearWalls` (Chief's Auto Merge
-  Collinear Walls, with `registerWallMergeHook`; it keeps the first wall
-  and adds its length to the second's opening offsets, merges raked pieces
-  whose top slopes on, and takes a `joint` filter) exists but is not run
-  automatically yet (`setAutoMergeCollinearWalls`; it runs after the
-  feature normalizers, and they run once more over walls merged in the last
-  pass). "Identical specifications" is every wall field but id, ends and
-  tops, as `registerWallMergeSpec((w, spec))` leaves it: wall types drop
-  the type, thickness and layer side of a wall typed by position, and
+  dimension points add `shift`). Auto Merge Collinear Walls (Chief, General
+  Wall Defaults; `settings.autoMergeCollinearWalls`, on unless false,
+  `autoMergeOn`): collinear walls of identical specifications that an edit
+  joins end to end become one wall. An edit asks for it at the joints it
+  makes, `requestWallMerge(d, levelId, p, walls?)` (per plan object, inside
+  a commit or drag preview; `walls`: those it drew or moved there, one of
+  the pair must be one of them, so a wall drawn to a break leaves it): new
+  walls (`addWallPieces` at the new pieces' ends, never where the new wall
+  crosses another; `{ merge: false }` for imported, generated and pasted
+  walls), the joint a wall end is dragged to (`jointDrag`, also back where
+  it started: Chief removes a break by dragging the end at it away and
+  back), `moveWallEnd`, Fix Wall Connections, the walls feature's moved,
+  turned and pasted walls (at their ends where a collinear wall that stayed
+  ends: walls moved together keep the breaks between them) and a floor
+  derived from the one below (levels). At the end of each normalization
+  pass, after the feature normalizers (they fill specification fields the
+  comparison reads, a new wall's Wall Type), the store merges at the
+  requested joints (`mergeCollinearWalls` with a `joint` filter), runs the
+  normalizers again over the merged walls, and forgets the requests; so a
+  draw that merged is one undo step. Nothing else merges: a break made by
+  Add Break, Break Wall or a crossing, an imported plan and a plan loaded
+  from a file (older plans keep their walls split at T's) stay as they are.
+  `mergeCollinearWalls` keeps the first wall (the one whose end b is the
+  joint) and adds its length to the second's opening offsets, merges raked
+  pieces only where the top slopes on, and never merges where walls meet
+  from both sides or another wall runs through. `PlanStore.wallMergedInto`
+  names the wall a dropped one became part of in the change just reported
+  (the drawing tools and the selection follow it). "Identical
+  specifications" is every wall field but id, ends and tops, plus its
+  painted faces (`materials`) and layer (`layer`), as
+  `registerWallMergeSpec((w, spec))` leaves it: wall types drop the type,
+  thickness and layer side of a wall typed by position, rooms drop the
+  painted sections of one room's part of a side (`left@<room>`), and
   generated foundation walls never merge (return false: the foundation
   rebuild, which works per stretch, makes each straight run through a T
   one wall itself, and a run it rebuilds keeps the id, and so the paint, of
@@ -443,8 +471,21 @@ Notes on some of these:
   drawn across another) cuts a raked top at the split and tells
   `registerWallSplitHook` listeners the pieces (`{id, s0, s1}` along the
   old wall). Features that keep wall ids and distances along walls re-home
-  them in the split, merge and end slide hooks (wall material regions:
-  split and end slide). Wall material regions (walls/regions.ts) are cut
+  them in the split, merge and end slide hooks; `registerWallMergeHook((d,
+  {kept, dropped, droppedId, shift}))` runs with the dropped wall gone
+  (`dropped` as it was; its painted faces no hook moved are dropped after
+  the hooks): wall material regions (merge: on the kept wall, `shift`
+  further along; a full region stops where its own wall ended; split, end
+  slide), dimension points and wall labels (annotations/data.ts: a point
+  on the old joint goes on the end of a wall teeing in there; split),
+  stored framing (`wall:<id>` owners; split: by the member's middle),
+  roof planes (`clipWalls`, `returnOf`; an automatic plane the rebuild only
+  renamed keeps its id, roofs/generate.ts, so its paint and retained
+  framing stay), corner trims (moldings/corner-trim.ts: one at the old joint
+  follows the wall teeing in on its side; split: the far end's to the last
+  piece) and painted sections (rooms/index.ts). Openings and painted faces
+  are core's; electrical devices find their wall again by position (their
+  normalizer). Wall material regions (walls/regions.ts) are cut
   where walls tee in on their side (`faceTees`, `regionQuadsIn`); a full
   one fills its face from end to end, whatever length the wall takes, or
   stops at T's (`from`/`to`: the wall end teeing in there, so the stop goes
@@ -784,8 +825,11 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
   draws the whole form of `crossEnds`, whose walls end on a whole wall
   from both sides, a shape only drawing makes); a feature must
   give the same results for both, compared by geometry (`ptKey`, `segKey`,
-  `polyKey`, `joinSegments`), never by wall id. With Auto Merge on, each
-  split fixture loads as its whole form (`core/tees-registries.test.ts`).
+  `polyKey`, `joinSegments`), never by wall id. Asked to merge at every
+  joint (`requestEveryJoint`, in a commit), each split fixture becomes its
+  whole form (`core/tees-registries.test.ts`); with every feature loaded
+  `wholeForm` re-homes wall-keyed data through the features' merge hooks,
+  so the parity tests check those too.
 - `npm run dev` — the browser build at http://localhost:5173 (any port: `npx vite --port 5181`;
   set `VITE_CACHE_DIR` to give parallel dev servers separate dependency caches) with
   `window.__app` (the App) for inspection in dev builds.

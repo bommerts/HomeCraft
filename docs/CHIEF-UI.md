@@ -1074,7 +1074,7 @@ every view unless a view is named.
 | Key | Command (Chief) [n] | Our id |
 |---|---|---|
 | **Ctrl+Shift+R** | General Plan/Layout Defaults [511] | MISSING (`defaults.generalPlan`) |
-| **Alt+Q** | General Wall Defaults [20168] (no menu item; "press Alt+Q", manual *Wall, Railing and Fencing Defaults*) | `defaults.generalWall` (hotkey only) |
+| **Alt+Q** | General Wall Defaults [20168] (no menu item; "press Alt+Q", manual *Wall, Railing and Fencing Defaults*): the Default Settings 'walls' section, with Auto Merge Collinear Walls (`settings.autoMergeCollinearWalls`, on by default) | `defaults.generalWall` (hotkey only) |
 | **Ctrl+Shift+Y** | Floor Defaults [518] | `levels.settings` |
 | **Ctrl+Shift+U** | Foundation Defaults [519] | `defaults.foundation` (hotkey only) |
 | **Ctrl+Shift+I** | Electrical Defaults [520] | `electrical.defaults` |
@@ -1518,7 +1518,7 @@ Stairs and Ramps ▸ Stairs · Ramps · Landings                                
 Structural Member Reporting                                                        (MISSING skip)
 Terrain ▸ Terrain · Driveways · Sidewalks · Plants · Fencing                       [site]
 Text, Callouts and Markers ▸ Text · Rich Text · Callouts · Markers · Text Styles  [text]
-Walls ▸ General Wall Defaults · Exterior/Interior Wall · Foundation Wall · Glass Wall · Half-Wall · Railing · Deck Railing · Fencing   [walls]
+Walls ▸ General Wall Defaults (wall types, Auto Merge Collinear Walls) · Exterior/Interior Wall · Foundation Wall · Glass Wall · Half-Wall · Railing · Deck Railing · Fencing   [walls]
 Windows ▸ Window Defaults                                                          [windows]
 ```
 
