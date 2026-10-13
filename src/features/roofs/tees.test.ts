@@ -22,6 +22,7 @@ import { topsDiffer, wallTopSamples, wallTopsAt } from '../ceilings/tees-kit';
 import { fakeCtx } from '../ceilings/test-kit';
 import { wallHooks } from '../walls/index';
 import { exteriorMaterialId, roofWallProfile } from './build3d';
+import { topOfPlate } from './planespec';
 import { applyRoofStyle, STYLE_OPTIONS } from './styles';
 import { roofSettings } from './types';
 
@@ -111,6 +112,15 @@ describe('roofs on whole walls at T-junctions', () => {
       const { split, whole } = await bothForms(raked, { registries: false });
       for (const s of [split, whole]) s.commit((d) => applyRoofStyle(d, style.value, 8, roofSettings(d.settings)));
       expect(planes(whole), style.value).toEqual(planes(split));
+    }
+  });
+
+  it('finds the same top plate under every roof plane', async () => {
+    for (const [name, builder] of Object.entries(FIXTURES)) {
+      const { split, whole } = await bothForms(builder, { registries: false });
+      const plates = (s: PlanStore): string[] =>
+        (s.data.roofPlanes ?? []).map((p) => `${polyKey(p.outline)} ${r2(topOfPlate(s.data, p, s.elevation(p.levelId)) ?? NaN)}`).sort();
+      expect(plates(whole), name).toEqual(plates(split));
     }
   });
 
