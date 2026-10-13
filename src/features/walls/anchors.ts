@@ -219,6 +219,27 @@ class PointIndex<T extends { levelId: string; p: Vec2 }> {
   at(levelId: string, p: Vec2): T[] {
     return (this.cells.get(cellKey(levelId, cellOf(p.x), cellOf(p.y))) ?? []).filter((x) => x.levelId === levelId && samePoint(x.p, p));
   }
+
+  /** Those within POINT_EPS of segment ab on the level, each once. */
+  along(levelId: string, a: Vec2, b: Vec2): T[] {
+    const out = new Set<T>();
+    for (const k of cellsAlong(levelId, a, b)) {
+      for (const x of this.cells.get(k) ?? []) if (x.levelId === levelId && closestOnSegment(x.p, a, b).d < POINT_EPS) out.add(x);
+    }
+    return [...out];
+  }
+}
+
+// Points along segment ab at most CELL / 2 apart, each with the cells within
+// CELL / 2 of it: any point within POINT_EPS of the segment lies in one of them.
+function cellsAlong(levelId: string, a: Vec2, b: Vec2): Set<string> {
+  const keys = new Set<string>();
+  const steps = Math.max(1, Math.ceil(dist(a, b) / (CELL / 2)));
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    for (const k of cellsAbout(levelId, { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }, CELL / 2)) keys.add(k);
+  }
+  return keys;
 }
 
 /**
@@ -245,6 +266,13 @@ class WallGrid {
     return list ? [...list].sort((x, y) => this.order.get(x)! - this.order.get(y)!) : [];
   }
 
+  /** File a wall the grid did not have yet (after the others in plan order). */
+  add(w: Wall): void {
+    if (this.order.has(w)) return;
+    this.order.set(w, this.order.size);
+    this.file(w);
+  }
+
   /** File a wall again after its ends moved. */
   update(w: Wall): void {
     if (!this.order.has(w)) return;
@@ -255,15 +283,8 @@ class WallGrid {
     this.file(w);
   }
 
-  // Points along the wall at most CELL / 2 apart, each with the cells within
-  // CELL / 2 of it: any point within POINT_EPS of the wall lies in one of them.
   private file(w: Wall): void {
-    const keys = new Set<string>();
-    const steps = Math.max(1, Math.ceil(dist(w.a, w.b) / (CELL / 2)));
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      for (const k of cellsAbout(w.levelId, { x: w.a.x + (w.b.x - w.a.x) * t, y: w.a.y + (w.b.y - w.a.y) * t }, CELL / 2)) keys.add(k);
-    }
+    const keys = cellsAlong(w.levelId, w.a, w.b);
     for (const k of keys) {
       const list = this.cells.get(k);
       if (list) list.push(w);
@@ -282,6 +303,8 @@ interface Lookup {
   walls(levelId: string, p: Vec2): readonly Wall[];
   /** Ends of turned walls that were at p before they turned, in the order the walls turned. */
   turnedAt(levelId: string, p: Vec2): TurnedEnd[];
+  /** Turned walls (as they are now) that p lay on the middle of before they turned. */
+  turnedThrough(levelId: string, p: Vec2): Wall[];
 }
 
 /** Turned walls closer than this to parallel (the sine of 0.5°) end along one line. */
@@ -323,15 +346,25 @@ interface Corner {
  * unit direction; `was` is the wall's direction before). The walls ending
  * at `c` (other than `except`) keep their own lines, so the corner goes
  * where those lines cross the new line; when `c` lies on the middle of a
- * wall (a tee), the corner slides along that wall. Walls (nearly) collinear
- * with the moving wall or parallel to its new line say nothing about the
- * point (they just follow it); with `slack`, neither do walls the corner
- * would slide along more than MAX_SLIDE times the distance the new line
- * passes from it. Returns null when a wall would vanish or turn around, or
- * a tee would slide off the wall it meets. `walls`: the plan's walls, or
- * at least all those at `c`.
+ * wall (a tee), the corner slides along that wall, and along the new line
+ * of a wall it lay on the middle of before that wall turned too (`hosts`,
+ * as they are now). Walls (nearly) collinear with the moving wall or
+ * parallel to its new line say nothing about the point (they just follow
+ * it); with `slack`, neither do walls the corner would slide along more
+ * than MAX_SLIDE times the distance the new line passes from it. Returns
+ * null when a wall would vanish or turn around, or a tee would slide off the
+ * wall it meets. `walls`: the plan's walls, or at least all those at `c`.
  */
-function cornerOnLine(walls: readonly Wall[], levelId: string, c: Vec2, line: { p: Vec2; u: Vec2 }, was: Vec2, except: Ids, slack = false): Corner | null {
+function cornerOnLine(
+  walls: readonly Wall[],
+  levelId: string,
+  c: Vec2,
+  line: { p: Vec2; u: Vec2 },
+  was: Vec2,
+  except: Ids,
+  slack = false,
+  hosts: readonly Wall[] = [],
+): Corner | null {
   const out: Corner = { point: null, ends: [], curved: false };
   const pts: Vec2[] = [];
   const off = Math.abs(cross(line.u, sub(c, line.p)));
@@ -339,6 +372,17 @@ function cornerOnLine(walls: readonly Wall[], levelId: string, c: Vec2, line: { 
     if (Math.abs(cross(u, was)) < COLLINEAR || Math.abs(cross(u, line.u)) < COLLINEAR) return null;
     const x = lineIntersect(q, u, line.p, line.u);
     return x && slack && dist(x, c) > MAX_SLIDE * off + 0.01 ? null : x;
+  };
+  /** A tee on wall o: the corner slides along o's line; false when it would slide off o. */
+  const tee = (o: Wall): boolean => {
+    const L = dist(o.a, o.b);
+    const u = norm(sub(o.b, o.a));
+    const q = crossing(o.a, u);
+    if (!q) return true;
+    const s = dot(sub(q, o.a), u);
+    if (s < 0 || s > L) return false;
+    pts.push(q);
+    return true;
   };
   for (const o of walls) {
     if (o.levelId !== levelId || except.has(o.id)) continue;
@@ -357,18 +401,18 @@ function cornerOnLine(walls: readonly Wall[], levelId: string, c: Vec2, line: { 
     }
     if (joined) continue;
     // A tee: the corner lies on the middle of `o`, which stays where it is.
-    const L = dist(o.a, o.b);
-    const on = closestOnSegment(c, o.a, o.b);
-    if (L < 3 * POINT_EPS || on.d >= POINT_EPS || on.t * L <= POINT_EPS || on.t * L >= L - POINT_EPS) continue;
-    const u = norm(sub(o.b, o.a));
-    const q = crossing(o.a, u);
-    if (!q) continue;
-    const s = dot(sub(q, o.a), u);
-    if (s < 0 || s > L) return null;
-    pts.push(q);
+    if (onMiddle(c, o) && !tee(o)) return null;
   }
+  for (const o of hosts) if (dist(o.a, o.b) >= 3 * POINT_EPS && !tee(o)) return null;
   if (!out.curved && pts.length && pts.every((q) => dist(q, pts[0]) < 0.01)) out.point = roundPoint(pts[0]);
   return out;
+}
+
+/** Does p lie on the middle of wall o (within POINT_EPS of it, not at its ends)? */
+function onMiddle(p: Vec2, o: Pick<Wall, 'a' | 'b'>): boolean {
+  const L = dist(o.a, o.b);
+  const on = closestOnSegment(p, o.a, o.b);
+  return L >= 3 * POINT_EPS && on.d < POINT_EPS && on.t * L > POINT_EPS && on.t * L < L - POINT_EPS;
 }
 
 /** Ends of walls on a level (other than `except`) at p; `walls`: the plan's walls, or at least all those at p. */
@@ -589,13 +633,13 @@ export function acrossWall(w: Pick<Wall, 'a' | 'b'>, delta: Vec2): Vec2 {
  * contact"). At each corner where the turned walls end along one line, the
  * walls that stayed extend or contract along their own lines to meet it and
  * the turned walls' ends go to the same point; a turned wall that tees into
- * a wall that stayed slides along it. Walls that stayed and cannot meet
- * the turned walls along their own lines (they are (nearly) in line with
- * them, or the turned walls end there along different lines) follow the
- * turned walls' end instead. Corners at curved walls, or where the turned
- * walls no longer end at one point, are left where the turn put them. Doors
- * and windows stay where they are (those in the turned walls where the turn
- * put them).
+ * a wall that stayed slides along it (along the new line of one that turned
+ * too). Walls that stayed and cannot meet the turned walls along their own
+ * lines (they are (nearly) in line with them, or the turned walls end there
+ * along different lines) follow the turned walls' end instead. Corners at
+ * curved walls, or where the turned walls no longer end at one point, are
+ * left where the turn put them. Doors and windows stay where they are (those
+ * in the turned walls where the turn put them).
  */
 export function followTurnedWalls(d: PlanData, turned: Map<string, { a: Vec2; b: Vec2 }>): void {
   const walls = new Map(d.walls.map((w) => [w.id, w]));
@@ -606,7 +650,13 @@ export function followTurnedWalls(d: PlanData, turned: Map<string, { a: Vec2; b:
     const w = walls.get(id);
     if (w) for (const end of ['a', 'b'] as const) wasEnds.add({ id, end, levelId: w.levelId, p: was[end] });
   }
-  const look: Lookup = { walls: (levelId, p) => grid.near(levelId, p), turnedAt: (levelId, p) => wasEnds.at(levelId, p) };
+  // The turned walls as they were, for the corners that teed into them.
+  const wasGrid = new WallGrid([...turned].flatMap(([id, was]) => (walls.has(id) ? [{ ...walls.get(id)!, a: was.a, b: was.b }] : [])));
+  const look: Lookup = {
+    walls: (levelId, p) => grid.near(levelId, p),
+    turnedAt: (levelId, p) => wasEnds.at(levelId, p),
+    turnedThrough: (levelId, p) => turnedThrough(wasGrid, walls, levelId, p),
+  };
   const moves: EndMove[] = [];
   const done = new PointIndex<{ levelId: string; p: Vec2 }>();
   for (const [id, was] of turned) {
@@ -631,10 +681,16 @@ export function followTurnedWalls(d: PlanData, turned: Map<string, { a: Vec2; b:
   restoreOpenings(d, anchors);
 }
 
+/** The walls (as they are now) whose shapes before they turned, filed in `was`, had p on their middle. */
+function turnedThrough(was: WallGrid, walls: Map<string, Wall>, levelId: string, p: Vec2): Wall[] {
+  return was.near(levelId, p).flatMap((o) => (onMiddle(p, o) && walls.has(o.id) ? [walls.get(o.id)!] : []));
+}
+
 /**
  * The wall ends that keep corner `c` (where walls in `turned` ended before
- * they turned) with the walls that stayed, as followTurnedWalls describes.
- * Empty when the corner stays as the turn put it.
+ * they turned) with the walls that stayed, as followTurnedWalls describes;
+ * where they teed into a wall that turned too, they slide along its new
+ * line. Empty when the corner stays as the turn put it.
  */
 function turnedCorner(levelId: string, c: Vec2, turned: Map<string, { a: Vec2; b: Vec2 }>, walls: Map<string, Wall>, look: Lookup): EndMove[] {
   // The turned walls that ended here, which must all end at one point now.
@@ -664,7 +720,8 @@ function turnedCorner(levelId: string, c: Vec2, turned: Map<string, { a: Vec2; b
   const was = turned.get(w.id)!;
   const line = { p: q, u };
   const dir = norm(sub(was[end], was[otherEnd(end)]));
-  const corner = cornerOnLine(near, levelId, c, line, dir, except) ?? cornerOnLine(near, levelId, c, line, dir, except, true);
+  const hosts = look.turnedThrough(levelId, c).filter((h) => !group.some((e) => e.id === h.id));
+  const corner = cornerOnLine(near, levelId, c, line, dir, except, false, hosts) ?? cornerOnLine(near, levelId, c, line, dir, except, true, hosts);
   if (!corner || corner.curved) return [];
   const p = corner.point;
   if (!p) return follow(corner.ends);
@@ -689,17 +746,20 @@ interface KeptCorner {
  * turned by the group rotate handle, Make Parallel/Perpendicular, Transform)
  * after every turn, as followTurnedWalls would once the whole edit is done,
  * so a drag's preview already shows what its drop will hold. Each turn works
- * the corners at the turned wall's ends out again from the walls as they
- * were and as turned, so the order the walls turn in does not matter. The
- * plan is indexed once for the edit (its walls by id and by where they run,
- * its doors and windows by wall), so turning every wall of a floor takes
- * time in proportion to its walls.
+ * the corners at the turned wall's ends, and those of turned walls teeing
+ * into its middle, out again from the walls as they were and as turned, so
+ * the order the walls turn in does not matter. The plan is indexed once for
+ * the edit (its walls by id and by where they run, its doors and windows by
+ * wall), so turning every wall of a floor takes time in proportion to its
+ * walls.
  */
 export class TurnedCorners {
   /** Turned walls: their ends before the edit. */
   private was = new Map<string, { a: Vec2; b: Vec2 }>();
   /** The same ends, by where they were. */
   private wasEnds = new PointIndex<TurnedEnd>();
+  /** The turned walls as they were, by where they ran (for the corners teeing into them). */
+  private wasGrid = new WallGrid([]);
   /** Turned walls: their ends as turned, before their corners moved them. */
   private turned = new Map<string, { a: Vec2; b: Vec2 }>();
   /** Walls that stayed and were stretched to a corner: their ends before the edit. */
@@ -722,15 +782,21 @@ export class TurnedCorners {
     regionsByWall: Map<string, WallRegion[]>;
   } | null = null;
 
-  /** Turn wall `w` (`turn` turns it in place), keeping the corners at its ends. */
+  /** Turn wall `w` (`turn` turns it in place), keeping the corners at its ends and where turned walls tee into it. */
   turn(d: PlanData, w: Wall, turn: () => void): void {
     const ix = this.index(d);
     const walls = ix.byId;
-    const look: Lookup = { walls: (levelId, p) => ix.grid.near(levelId, p), turnedAt: (levelId, p) => this.wasEnds.at(levelId, p) };
+    const look: Lookup = {
+      walls: (levelId, p) => ix.grid.near(levelId, p),
+      turnedAt: (levelId, p) => this.wasEnds.at(levelId, p),
+      turnedThrough: (levelId, p) => turnedThrough(this.wasGrid, walls, levelId, p),
+    };
     const moved = new Set([w.id]);
-    // Its corners go back to how the turns alone left them (a wall that stayed so far, to how it was).
+    // Its corners, and those where turned walls teed into its middle (they slide along it as it turns), go
+    // back to how the turns alone left them (a wall that stayed so far, to how it was).
     const at = this.was.get(w.id) ?? this.stayed.get(w.id) ?? { a: { ...w.a }, b: { ...w.b } };
-    for (const c of [at.a, at.b]) {
+    const points = [at.a, at.b, ...this.wasEnds.along(w.levelId, at.a, at.b).flatMap((e) => (e.id !== w.id && onMiddle(e.p, at) ? [e.p] : []))];
+    for (const c of points) {
       for (const k of this.corners.at(w.levelId, c)) {
         for (const m of k.moves) {
           const x = walls.get(m.id);
@@ -744,12 +810,13 @@ export class TurnedCorners {
     if (!this.was.has(w.id)) {
       this.was.set(w.id, { a: { ...at.a }, b: { ...at.b } });
       for (const end of ['a', 'b'] as const) this.wasEnds.add({ id: w.id, end, levelId: w.levelId, p: { ...at[end] } });
+      this.wasGrid.add({ ...w, a: { ...at.a }, b: { ...at.b } });
       this.keepOffsets(ix, w.id);
     }
     turn();
     this.turned.set(w.id, { a: { ...w.a }, b: { ...w.b } });
     for (const id of moved) this.refile(ix, id);
-    for (const c of [at.a, at.b]) {
+    for (const c of points) {
       if (this.corners.at(w.levelId, c).length) continue;
       const moves = turnedCorner(w.levelId, c, this.was, walls, look);
       if (!moves.length) continue;

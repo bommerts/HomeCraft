@@ -17,6 +17,7 @@ import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { dist, samePoint, type Vec2 } from '../../core/geometry';
 import { addWallPieces, samplePlan, type Wall } from '../../core/model';
 import { entityTypes, features, layers, type Handle, type SnapOptions, type SnapResult } from '../../core/registry';
+import { mergeAtTees } from '../../core/tee-fixtures';
 import { EDIT_PREFS_KEY, editPrefs } from '../../core/view-colors';
 import { openValueEditor } from '../annotations/inline';
 import { curveChain } from './curved';
@@ -587,15 +588,25 @@ describe('turning many walls at once', () => {
     }
   });
 
-  it('turns a whole floor as one: every corner stays joined', async () => {
-    const t = await editor();
-    rooms(t, 3);
-    const before = t.app.store.wallsOn(t.app.levelId).map((w) => dist(w.a, w.b)).sort((a, b) => a - b);
-    t.app.store.commit((d) => {
-      for (const w of [...d.walls]) entityTypes.get('wall')!.rotate!(d, w.id, Math.PI / 12, P(180, 180));
-    });
-    const after = t.app.store.wallsOn(t.app.levelId).map((w) => dist(w.a, w.b)).sort((a, b) => a - b);
-    expect(after.map((x) => Math.round(x * 100) / 100)).toEqual(before.map((x) => Math.round(x * 100) / 100));
+  it('turns a whole floor as one: every corner and T stays joined, whichever wall turns first', async () => {
+    // The grid's outside walls whole where its inside walls tee into them (as Chief keeps them).
+    for (const reversed of [false, true]) {
+      const t = await editor();
+      rooms(t, 3);
+      t.app.store.commit((d) => void mergeAtTees(d));
+      const L = t.app.levelId;
+      const lengths = (): number[] => t.app.store.wallsOn(L).map((w) => Math.round(dist(w.a, w.b) * 100) / 100).sort((a, b) => a - b);
+      const tees = (): number => [...t.app.store.teeStems(L).values()].flat().length;
+      const before = lengths();
+      expect(tees()).toBe(8);
+      t.app.store.commit((d) => {
+        const walls = reversed ? [...d.walls].reverse() : [...d.walls];
+        for (const w of walls) entityTypes.get('wall')!.rotate!(d, w.id, Math.PI / 12, P(180, 180));
+      });
+      expect(lengths(), `${reversed}`).toEqual(before);
+      expect(tees(), `${reversed}`).toBe(8);
+      expect(t.app.store.rooms(L), `${reversed}`).toHaveLength(9);
+    }
   });
 });
 
