@@ -673,7 +673,16 @@ export function exportIfc(store: PlanStore, options: IfcExportOptions = {}): Ifc
       if (!opts.spaces) return;
       const inner = cleanPolygon(room.inner.map(toIfc));
       if (!inner) return;
-      const hs = room.wallIds.map((id) => store.wall(id)?.height).filter((h): h is number => typeof h === 'number');
+      // The lowest wall top where the room runs along it (a raked top slopes from `height` at a to `heightB` at b).
+      const hs: number[] = [];
+      room.wallIds.forEach((id, k) => {
+        const wall = store.wall(id);
+        if (!wall) return;
+        const L = Math.hypot(wall.b.x - wall.a.x, wall.b.y - wall.a.y);
+        const rise = typeof wall.heightB === 'number' && Number.isFinite(wall.heightB) && L > 0 ? (wall.heightB - wall.height) / L : 0;
+        const e = room.edges?.[k];
+        hs.push(Math.min(wall.height + rise * (e?.s0 ?? 0), wall.height + rise * (e?.s1 ?? L)));
+      });
       const ceiling = hs.length ? Math.min(...hs) : level.height;
       const pl = localPlacement(stPlacement, identity3);
       const solid = extrudePolygon(inner, m(ceiling), 'space');

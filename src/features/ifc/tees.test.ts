@@ -4,10 +4,13 @@
 // is (core/tee-fixtures.ts).
 
 import { describe, expect, it } from 'vitest';
-import type { PlanStore } from '../../core/model';
+import type { Vec2 } from '../../core/geometry';
+import { addWall, emptyPlan, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import { bothForms, FIXTURES, joinSegments, sortedKeys } from '../../core/tee-fixtures';
 import { exportIfc } from './export';
 import { parseStep, type StepRef, type StepValue } from './step';
+
+const P = (x: number, y: number): Vec2 => ({ x, y });
 
 const isTrue = (v: StepValue): boolean => {
   const x = v && typeof v === 'object' && 'value' in v ? v.value : v;
@@ -42,7 +45,35 @@ function externals(s: PlanStore): { openings: Record<string, number>; walls: str
   return { openings, walls: sortedKeys(joinSegments(walls.filter((w) => floors.has(w.levelId)))) };
 }
 
+/** The IfcSpace heights (Qto_SpaceBaseQuantities) of the rooms, in metres (not the crawl space under them). */
+function spaceHeights(s: PlanStore): number[] {
+  const f = parseStep(exportIfc(s, { timeStamp: new Date(0) }).text);
+  return [...f.entities.values()]
+    .filter((e) => e.type === 'IFCQUANTITYLENGTH' && e.args[0] === 'Height')
+    .map((e) => Math.round((e.args[3] as number) * 1000) / 1000)
+    .filter((h) => h > 2)
+    .sort();
+}
+
+/** A box of 150" walls whose top wall is raked from 96" (x = 0) to 144" (x = 240), a wall teeing into it at x = 120. */
+function rakedRooms(): PlanData {
+  const d = emptyPlan();
+  addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 } as Partial<Wall>);
+  addWall(d, 'L1', P(240, 0), P(240, 180), 6, 150);
+  addWall(d, 'L1', P(240, 180), P(0, 180), 6, 150);
+  addWall(d, 'L1', P(0, 180), P(0, 0), 6, 150);
+  addWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 150);
+  d.roomTags.push({ id: 'r1', levelId: 'L1', at: P(60, 90), name: 'West', type: 'living' }, { id: 'r2', levelId: 'L1', at: P(180, 90), name: 'East', type: 'bedroom' });
+  return d;
+}
+
 describe('IFC export of whole walls at T-junctions', () => {
+  it('makes each space as high as the lowest wall top along it, raked or not', async () => {
+    const { split, whole } = await bothForms(rakedRooms);
+    expect(spaceHeights(split)).toEqual([2.438, 3.048]);
+    expect(spaceHeights(whole)).toEqual(spaceHeights(split));
+  });
+
   for (const name of Object.keys(FIXTURES)) {
     it(`marks the split form's doors, windows and walls external: ${name}`, async () => {
       const { split, whole } = await bothForms(FIXTURES[name]);
