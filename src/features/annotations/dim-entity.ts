@@ -10,8 +10,8 @@
 
 import { getApp, type App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
-import { add, dist, dot, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, moveJoint, newId, type PlanData } from '../../core/model';
+import { add, cross, dist, dot, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
+import { clone, moveJoint, newId, type PlanData, type Wall } from '../../core/model';
 import { entityTypes, registerEntityType, registerOverlay, registerProps, type DragSession, type Field, type Handle, type PropSection } from '../../core/registry';
 import { registerEditTool } from '../../core/edit-tools';
 import { SELECT_COLOR } from '../../core/render2d';
@@ -103,35 +103,67 @@ export interface WallResize {
 /**
  * If a two-point dimension measures exactly one wall (both of its points
  * are the two ends of the same straight wall run), how to resize that wall
- * by typing a new value.
+ * by typing a new value. Chief keeps a wall whole where another tees into
+ * it, so a T on the measured face ends the run there as the split pieces
+ * would: a point at a T is located through the end of the wall teeing in,
+ * and that wall (or, at the other end of the dimension, the run of the
+ * wall it tees into) moves.
  */
 export function wallResizeFor(world: AnchorWorld, dim: Dimension, pts: Vec2[]): WallResize | null {
   if (dim.kind === 'angular' || dim.mid?.length || !dim.anchors) return null;
   const A = dim.anchors[0];
   const B = dim.anchors[dim.anchors.length - 1];
   if (A?.k !== 'wend' || B?.k !== 'wend') return null;
-  const wa = world.ix.walls.get(A.w);
-  const wb = world.ix.walls.get(B.w);
+  const { ix } = world;
+  const wa = ix.walls.get(A.w);
+  const wb = ix.walls.get(B.w);
   if (!wa || !wb) return null;
-  const ra = walkRun(world.ix, wa, A.end, A.side);
-  const rb = walkRun(world.ix, wb, B.end, B.side);
-  // Same straight run: the whole run of A's wall on A's face must contain B's wall.
-  const run = new Set([...walkRun(world.ix, wa, 'a', A.side).walls, ...walkRun(world.ix, wa, 'b', A.side).walls].map((w) => w.id));
-  if (!run.has(wb.id)) return null;
+  const ra = walkRun(ix, wa, A.end, A.side);
+  const rb = walkRun(ix, wb, B.end, B.side);
   if (dist(ra.joint, rb.joint) < 1) return null;
   const t = scale(sub(rb.joint, ra.joint), 1 / dist(ra.joint, rb.joint));
+  const runOf = (w: Wall, side: -1 | 0 | 1): Set<string> => new Set([...walkRun(ix, w, 'a', side).walls, ...walkRun(ix, w, 'b', side).walls].map((x) => x.id));
+  /** Walls along t whose middle a run end lies on (a T). */
+  const hostsAlong = (p: Vec2): string[] => ix.hostsAt(p).flatMap((h) => (Math.abs(dot(wallU(h), t)) > 0.9999 ? [h.id] : []));
+  // Same straight run: the whole run of A's wall on A's face must contain B's wall (or the wall B's tees
+  // into), or the other way round, or both must tee into one wall.
+  const runA = runOf(wa, A.side);
+  const runB = runOf(wb, B.side);
+  let line: Set<string> | null = null;
+  if (runA.has(wb.id) || hostsAlong(rb.joint).some((id) => runA.has(id))) line = runA;
+  else if (hostsAlong(ra.joint).some((id) => runB.has(id))) line = runB;
+  else {
+    const host = hostsAlong(ra.joint).find((id) => hostsAlong(rb.joint).includes(id));
+    if (host) line = new Set(straightLine(ix, ix.walls.get(host)!).map((w) => w.id));
+  }
+  if (!line) return null;
+  // A wall teeing into the measured face (any, for the centerline) between the two points divides the run.
+  const side = Math.sign(cross(t, sub(ra.point, ra.joint)));
+  const L = dist(ra.joint, rb.joint);
+  for (const id of line) {
+    for (const J of ix.tees.get(id) ?? []) {
+      const s = dot(sub(J, ra.joint), t);
+      if (s < 0.5 || s > L - 0.5 || Math.abs(cross(t, sub(J, ra.joint))) > 0.5) continue;
+      for (const e of ix.at(J)) {
+        if (!line.has(e.wall.id) && (!side || Math.sign(cross(t, sub(e.wall[e.end === 'a' ? 'b' : 'a'], J))) === side)) return null;
+      }
+    }
+  }
   const u = measureAxis(dim.kind, pts[0], pts[pts.length - 1], dim.dir);
   const c = Math.abs(dot(t, u));
   if (c < 0.99) return null;
   const value = Math.abs(dot(sub(pts[pts.length - 1], pts[0]), u));
   const moveWalls = new Set<string>();
-  for (const e of world.ix.at(rb.joint)) {
-    if (run.has(e.wall.id)) continue;
-    const away = e.end === 'a' ? wallU(e.wall) : scale(wallU(e.wall), -1);
-    if (Math.abs(dot(away, t)) > 0.9999) continue;
-    for (const w of straightLine(world.ix, e.wall)) moveWalls.add(w.id);
+  // The walls meeting the moving end: ending there, or running through it (it is a T on them).
+  const away = [
+    ...ix.at(rb.joint).map((e) => ({ wall: e.wall, dir: e.end === 'a' ? wallU(e.wall) : scale(wallU(e.wall), -1) })),
+    ...ix.hostsAt(rb.joint).map((h) => ({ wall: h, dir: wallU(h) })),
+  ];
+  for (const e of away) {
+    if (line.has(e.wall.id) || Math.abs(dot(e.dir, t)) > 0.9999) continue;
+    for (const w of straightLine(ix, e.wall)) moveWalls.add(w.id);
   }
-  for (const w of run) moveWalls.delete(w);
+  for (const w of line) moveWalls.delete(w);
   return { levelId: dim.levelId, joint: rb.joint, t, value, k: 1 / c, moveWalls: [...moveWalls] };
 }
 

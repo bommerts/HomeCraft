@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import { buildAnchorWorld, resolveAnchor } from './anchors';
 import { locateAlong } from './locate';
-import { dimFromLocated } from './dimlocate';
+import { dimFromLocated, exteriorSides } from './dimlocate';
 import { insertDimPoint, removeDimPoint } from './dimedit';
 import { linearLayout, measureAxis } from './dimgeom';
 import { DEFAULT_LOCATE, type Dimension } from './types';
@@ -33,14 +33,7 @@ function house(): { d: PlanData; store: PlanStore } {
 
 function input(store: PlanStore) {
   const world = buildAnchorWorld(store.data, 'L1', store.outlines('L1'));
-  const exterior = new Map<string, 1 | -1>();
-  for (const w of store.exteriorWalls('L1')) {
-    const n = { x: -(w.b.y - w.a.y), y: w.b.x - w.a.x };
-    const L = Math.hypot(n.x, n.y);
-    const mid = { x: (w.a.x + w.b.x) / 2 + (n.x / L) * (T / 2 + 3), y: (w.a.y + w.b.y) / 2 + (n.y / L) * (T / 2 + 3) };
-    exterior.set(w.id, store.roomAt('L1', mid) ? -1 : 1);
-  }
-  return { world, exterior };
+  return { world, exterior: exteriorSides(store, 'L1') };
 }
 
 describe('locating along a drawn dimension line (Manual Dimension)', () => {

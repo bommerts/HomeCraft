@@ -513,7 +513,10 @@ Notes on some of these:
   meets its middle (a T), so one wall can face several rooms and be
   exterior along part of its length only; work per stretch, not per wall
   midpoint (wall types do: wall-types/logic.ts `wallPosition` with the
-  `levelRooms` stretches): `wallStretches(levelId)` (per wall id, its stretches between
+  `levelRooms` stretches; dimensions do: annotations/anchors.ts
+  `WallIndex.hostsAt` and `tees`, `teeGaps`, `teeCorner`, where a T on a
+  whole wall's face ends a run and its corner is the end of the wall
+  teeing in): `wallStretches(levelId)` (per wall id, its stretches between
   its ends and its T points, `{index, s0, s1, a, b, left, right}` with the
   Room on each side, null = outside; the same faces as `rooms`),
   `exteriorStretches(levelId)` (those with the outside on one side, and

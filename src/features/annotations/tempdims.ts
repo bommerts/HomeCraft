@@ -5,13 +5,14 @@
 //
 //  objects   ±x / ±y in the object's own frame to the nearest wall surface
 //  openings  along the wall to the nearest jamb of another opening or the
-//            corner where the wall's face meets another wall
+//            corner where the wall's face meets another wall (one ending
+//            there or teeing into its middle)
 //  walls     to the facing surface of the nearest parallel wall on each side
 
 import { add, dist, dot, lineIntersect, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
 import type { Opening, PlacedObject, Wall } from '../../core/model';
 import type { EntityRef } from '../../core/drawing';
-import { objectAxes, openingPoint, wallU, walkRun, type WallIndex } from './anchors';
+import { objectAxes, openingPoint, teeGaps, wallU, walkRun, type WallIndex } from './anchors';
 
 export interface TempDim {
   /** Ends of the measurement (a on the selection, b on what it measures to). */
@@ -90,6 +91,11 @@ export function openingTempDims(ix: WallIndex, o: Opening, openings: Opening[], 
   const toB = walkRun(ix, w, 'b', side);
   let lo = sOf(toA.point);
   let hi = sOf(toB.point);
+  // A wall teeing into this face ends it there too (Chief keeps the wall whole at the T).
+  for (const [g0, g1] of teeGaps(ix, w, side)) {
+    if (g1 <= s0 + 1e-6) lo = Math.max(lo, g1);
+    if (g0 >= s1 - 1e-6) hi = Math.min(hi, g0);
+  }
   // Other openings on the same straight run of wall.
   const runWalls = new Map<string, Wall>();
   for (const x of [...toA.walls, ...toB.walls]) runWalls.set(x.id, x);
