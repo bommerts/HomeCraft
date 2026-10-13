@@ -460,16 +460,21 @@ Notes on some of these:
   (the drawing tools and the selection follow it). "Identical
   specifications" is every wall field but id, ends and tops, plus its
   painted faces (`materials`) and layer (`layer`), as
-  `registerWallMergeSpec((w, spec))` leaves it: wall types drop the type,
-  thickness and layer side of a wall typed by position, rooms drop the
-  painted sections of one room's part of a side (`left@<room>`), and
-  generated foundation walls never merge (return false: the foundation
+  `registerWallMergeSpec((w, spec))` leaves it: wall types drop the layer
+  orientation worked out for where a wall is (`extSide`; only a Reverse
+  Layers chosen against it counts, and the merged wall is oriented again)
+  and the type, thickness and how the type was chosen (`typeAuto`), rooms
+  drop the painted sections of one room's part of a side (`left@<room>`),
+  and generated foundation walls never merge (return false: the foundation
   rebuild, which works per stretch, makes each straight run through a T
   one wall itself, and a run it rebuilds keeps the id, and so the paint, of
   the generated wall along it; `notifyWallEndSlide` tells the end slide
   hooks when its end a moved), and `registerWallMergeCheck((d, kept,
   other))` keeps apart a pair whose specifications match, for what only
-  the pair can tell. `splitWall` (Add Break, Break Wall, a wall
+  the pair can tell: wall types want one Wall Type (both typed by position,
+  or the same type and thickness however chosen; the merged wall keeps the
+  more definite choice: by hand, a tool's default, by position).
+  `splitWall` (Add Break, Break Wall, a wall
   drawn across another) cuts a raked top at the split and tells
   `registerWallSplitHook` listeners the pieces (`{id, s0, s1}` along the
   old wall). Features that keep wall ids and distances along walls re-home

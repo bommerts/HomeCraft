@@ -3,7 +3,7 @@
 // every wall's type, thickness and layer orientation consistent.
 
 import { add, detectFaces, norm, perp, pointInPolygon, scale, sub, type Stretch, type Vec2 } from '../../core/geometry';
-import { clone, definesRooms, migrationSourceVersion, newId, type PlanData, type Wall } from '../../core/model';
+import { clone, definesRooms, migrationSourceVersion, newId, type PlanData, type Wall, type WallMerge } from '../../core/model';
 import { roomTypes, wallKindOf } from '../../core/registry';
 import type { WallLayer, WallType } from '../../core/shared';
 import { formatLength } from '../../core/units';
@@ -486,18 +486,51 @@ export function normalizeWallTypes(d: PlanData): void {
 }
 
 /**
- * What counts when collinear walls merge (registerWallMergeSpec): a wall
- * whose type follows its position compares by that choice, not by the type,
- * thickness and layer orientation worked out for where it is (a house wall
- * is exterior beside the outside and interior beside a garage teeing into
- * it); the merged wall gets them again from its whole length.
+ * What counts when collinear walls merge (registerWallMergeSpec): not the
+ * layer orientation worked out for where a wall is (an exterior wall turns
+ * its exterior layer outside, and a wall drawn on beyond a room has no
+ * outside yet), only a Reverse Layers the user chose against it; the merged
+ * wall is oriented again from its whole length. A wall with no side
+ * outside has nothing to keep it oriented to: the merged wall takes the
+ * kept wall's layers. The Wall Type is compared per pair (wallTypeMergeCheck),
+ * however it was chosen.
  */
 export function wallTypeMergeSpec(w: Wall, spec: Record<string, unknown>): void {
-  if (w.typeAuto !== 'position') return;
+  delete spec.extSide;
+  if (w.extSide && !!w.reverseLayers !== (w.extSide === 'right')) spec.reverseLayers = true;
+  else delete spec.reverseLayers;
+  if (!isLayeredWall(w)) return;
   delete spec.typeId;
   delete spec.thickness;
-  delete spec.extSide;
-  delete spec.reverseLayers;
+  delete spec.typeAuto;
+}
+
+/**
+ * Do two collinear walls have one Wall Type (registerWallMergeCheck; Chief:
+ * "the same Wall Type and identical specifications")? Walls whose type
+ * follows their position do, whatever type each has where it is now (a
+ * house wall is exterior beside the outside and interior beside a garage
+ * teeing into it; the merged wall gets one from its whole length). Any other
+ * pair needs the same type and thickness, whether chosen by hand, by the
+ * tool that drew it or by position.
+ */
+export function wallTypeMergeCheck(_d: PlanData, kept: Wall, other: Wall): boolean {
+  if (!isLayeredWall(kept)) return true;
+  if (kept.typeAuto === 'position' && other.typeAuto === 'position') return true;
+  return kept.typeId === other.typeId && near(kept.thickness, other.thickness);
+}
+
+/**
+ * Walls merged (registerWallMergeHook): the merged wall keeps the more
+ * definite of the two ways its type was chosen: by hand, else a tool's
+ * default, else by position (so a type the user picked does not start
+ * following where the wall is).
+ */
+export function wallTypeMerged(_d: PlanData, m: WallMerge): void {
+  const rank = (w: Wall): number => (!w.typeAuto ? 2 : w.typeAuto === 'position' ? 0 : 1);
+  if (!isLayeredWall(m.kept) || rank(m.dropped) <= rank(m.kept)) return;
+  if (m.dropped.typeAuto) m.kept.typeAuto = m.dropped.typeAuto;
+  else delete m.kept.typeAuto;
 }
 
 /** Set every wall of a type to its current total thickness (after the type was edited). */

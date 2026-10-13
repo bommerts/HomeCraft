@@ -77,6 +77,60 @@ describe('drawing a wall on in line with another', () => {
     expect(wallsAt(h, 0)).toHaveLength(2);
   });
 
+  it('makes one wall of a room wall and its continuation beyond the room, its layers turned outside again', async () => {
+    for (const tool of ['wall', 'interior-wall']) {
+      const t = await editor(tool);
+      t.drag(P(0, 0), P(240, 0));
+      t.drag(P(240, 0), P(240, 120));
+      t.drag(P(240, 120), P(0, 120));
+      t.drag(P(0, 120), P(0, 0));
+      // The room's walls turn their exterior layer outside (to the right of each); the wall drawn on has no outside.
+      expect(wallsAt(t, 0)[0], tool).toMatchObject({ extSide: 'right', reverseLayers: true });
+      t.drag(P(240, 0), P(480, 0));
+      expect(wallsAt(t, 0).map((w) => [w.a, w.b]), tool).toEqual([[P(0, 0), P(480, 0)]]);
+      expect(wallsAt(t, 0)[0], tool).toMatchObject({ extSide: 'right', reverseLayers: true });
+      // Drawn on toward the room's other end, the wall kept is the new one, and it is turned outside too.
+      t.drag(P(-240, 0), P(0, 0));
+      expect(wallsAt(t, 0).map((w) => [w.a, w.b]), tool).toEqual([[P(-240, 0), P(480, 0)]]);
+      expect(wallsAt(t, 0)[0], tool).toMatchObject({ extSide: 'right', reverseLayers: true });
+    }
+  });
+
+  it('keeps a Reverse Layers chosen on one of them apart', async () => {
+    const t = await editor();
+    t.drag(P(0, 0), P(240, 0));
+    t.drag(P(240, 0), P(240, 120));
+    t.drag(P(240, 120), P(0, 120));
+    t.drag(P(0, 120), P(0, 0));
+    const id = wallsAt(t, 0)[0].id;
+    t.app.store.commit((d) => void delete d.walls.find((w) => w.id === id)!.reverseLayers);
+    expect(t.app.store.wall(id)!.reverseLayers).toBeUndefined();
+    t.drag(P(240, 0), P(480, 0));
+    expect(wallsAt(t, 0)).toHaveLength(2);
+  });
+
+  it('merges walls of one Wall Type whether it was chosen by hand, by the tool or by position', async () => {
+    const t = await editor();
+    t.drag(P(0, 0), P(240, 0));
+    const typeId = t.app.store.data.walls[0].typeId;
+    // Chosen by hand in the Wall Specification (the same type the Exterior Wall tool gives).
+    t.app.store.commit((d) => void delete d.walls[0].typeAuto);
+    t.drag(P(240, 0), P(480, 0));
+    expect(wallsAt(t, 0).map((w) => [w.a, w.b, w.typeId, w.typeAuto])).toEqual([[P(0, 0), P(480, 0), typeId, undefined]]);
+    // An older plan's wall typed by position, and a wall drawn on with the tool: the type picked by hand or by the
+    // tool stays the merged wall's, rather than following where it is.
+    const old = emptyPlan();
+    old.walls = [wall('w1', P(0, 0), P(240, 0), { typeAuto: 'position' } as Partial<Wall>)];
+    const p = await editor('wall', old);
+    expect(p.app.store.wall('w1')).toMatchObject({ typeId, typeAuto: 'position' });
+    p.drag(P(240, 0), P(480, 0));
+    expect(wallsAt(p, 0).map((w) => [w.id, w.a, w.b, w.typeAuto])).toEqual([['w1', P(0, 0), P(480, 0), 'exterior']]);
+    // Another type stays apart.
+    p.setTool('interior-wall');
+    p.drag(P(480, 0), P(600, 0));
+    expect(wallsAt(p, 0)).toHaveLength(2);
+  });
+
   it('keeps them apart with Auto Merge Collinear Walls off in General Wall Defaults', async () => {
     const t = await editor();
     const field = autoMergeField(t.app);
