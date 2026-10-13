@@ -20,6 +20,7 @@ import type { DimAnchor } from '../annotations/types';
 import type { CornerTrim } from '../moldings/corner-trim';
 import type { StoredMember } from '../framing/objects';
 import { dimPoints } from '../annotations/data';
+import { roomFaceKey } from '../rooms/faces';
 import { moveWallEnd } from './anchors';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -281,6 +282,63 @@ describe('moving and joining walls', () => {
     t.drag(P(120, 120), P(120, 0));
     t.key('Escape');
     expect(wallsAt(t, 0)).toHaveLength(2);
+  });
+});
+
+describe('paint on one room’s part of a side (sections)', () => {
+  /**
+   * A 30' x 10' box whose bottom wall is broken at x = 180 (Add Break) into
+   * A (0..180) and B (180..360); walls tee in from inside at x = 90 and 270,
+   * so A's inside faces rooms r1 and r2, and B's r2 and r3.
+   */
+  function plan(): PlanData {
+    const d = emptyPlan();
+    d.walls = [
+      wall('A', P(0, 0), P(180, 0)),
+      wall('B', P(180, 0), P(360, 0)),
+      wall('C', P(360, 0), P(360, 120)),
+      wall('D', P(360, 120), P(0, 120)),
+      wall('E', P(0, 120), P(0, 0)),
+      wall('S1', P(90, 0), P(90, 120), { thickness: 4.5 }),
+      wall('S2', P(270, 0), P(270, 120), { thickness: 4.5 }),
+    ];
+    d.roomTags = [
+      { id: 'r1', levelId: 'L1', at: P(45, 60) },
+      { id: 'r2', levelId: 'L1', at: P(180, 60) },
+      { id: 'r3', levelId: 'L1', at: P(315, 60) },
+    ];
+    return d;
+  }
+  /** The plan with each room part of A's and B's inside painted, by the keys the Material Painter writes. */
+  async function painted(paint: { A?: Record<string, string>; B?: Record<string, string> }): Promise<TestEditor> {
+    const t = await editor('select', plan());
+    const s = t.app.store;
+    s.commit((d) => {
+      for (const id of ['A', 'B'] as const) {
+        for (const [room, m] of Object.entries(paint[id] ?? {})) d.materials[roomFaceKey(s, s.wall(id)!, 'left', room)] = m;
+      }
+    });
+    return t;
+  }
+  const merge = (t: TestEditor): void => t.app.store.commit((d) => requestWallMerge(d, 'L1', P(180, 0), ['B']));
+  const sections = (t: TestEditor): Record<string, string> => Object.fromEntries(Object.entries(t.app.store.data.materials).filter(([k]) => k.includes('@')));
+
+  it('keeps apart walls whose parts of one room are painted differently, or on one of them only', async () => {
+    for (const paint of [{ A: { r2: 'paint-blue' }, B: { r2: 'paint-red' } }, { B: { r2: 'paint-red' } }, { A: { r2: 'paint-blue' } }]) {
+      const t = await painted(paint);
+      const before = sections(t);
+      expect(Object.keys(before).length, JSON.stringify(paint)).toBeGreaterThan(0);
+      merge(t);
+      expect(wallsAt(t, 0), JSON.stringify(paint)).toHaveLength(2);
+      expect(sections(t), JSON.stringify(paint)).toEqual(before);
+    }
+  });
+
+  it('merges walls painted alike in the rooms both face, with the paint of rooms only one faces', async () => {
+    const t = await painted({ A: { r1: 'paint-green', r2: 'paint-blue' }, B: { r2: 'paint-blue', r3: 'paint-red' } });
+    merge(t);
+    expect(wallsAt(t, 0).map((w) => [w.id, w.a, w.b])).toEqual([['A', P(0, 0), P(360, 0)]]);
+    expect(sections(t)).toEqual({ 'A:left@r1': 'paint-green', 'A:left@r2': 'paint-blue', 'A:left@r3': 'paint-red' });
   });
 });
 

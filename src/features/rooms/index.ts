@@ -5,8 +5,8 @@
 // (registered from room-types, kept in step with the Room Types dialog).
 
 import type { App } from '../../core/app';
-import { add, dist, labelPoint, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, ensureRoomTag, newId, registerWallMergeHook, registerWallMergeSpec, type Opening, type PlanData, type PlanStore, type Room, type RoomTag, type Wall } from '../../core/model';
+import { add, detectFaces, dist, faceProbe, labelPoint, norm, perp, pointInPolygon, roomIndexAt, scale, sub, type Vec2 } from '../../core/geometry';
+import { clone, definesRooms, ensureRoomTag, newId, registerWallMergeCheck, registerWallMergeHook, registerWallMergeSpec, type Opening, type PlanData, type PlanStore, type Room, type RoomTag, type Wall } from '../../core/model';
 import {
   entityTypes,
   registerBuilder3D,
@@ -27,7 +27,7 @@ import { formatArea, formatLength } from '../../core/units';
 import { isDeletedType, planType, planTypes, registerBuiltinTypes, syncRoomTypeRegistry } from '../room-types/types';
 import { openRoomTypes } from '../room-types/types-dialog';
 import { tagRoomForEditing } from '../room-types/ui';
-import { paintedFace, parseSection, roomFaceKeys, sectionForTag, shownFaceKey, wallTopAt, type WallSide } from './faces';
+import { OUTSIDE, paintedFace, parseSection, roomFaceKeys, sectionForTag, shownFaceKey, wallTopAt, type WallSide } from './faces';
 import { cleanFloorOffset, FLOOR_FINISH, FLOOR_OFFSET_MAX, FLOOR_OFFSET_MIN, roomFloorOffset } from './structure';
 
 export { roomFloorOffset } from './structure';
@@ -62,15 +62,38 @@ registerNormalizer((d) => {
   }
 });
 
-// Collinear walls merging (Auto Merge Collinear Walls) compare their painted faces, but not their sections: each is
-// one room's part of a side, and the merged wall's side faces the rooms of both. The dropped wall's sections go to
-// the merged wall (the kept wall's own, where both painted one room's part).
+// Collinear walls merging (Auto Merge Collinear Walls) compare their painted faces, but their sections only per pair:
+// each is one room's part of a side, and the merged wall's side faces the rooms of both, so the walls merge when each
+// room's part of the merged side shows what it showed on each wall (the section's paint, else the side's), and a
+// section of a room only one wall faces is that wall's alone. The dropped wall's sections go to the merged wall.
 registerWallMergeSpec((_w, spec) => {
   const slots = spec.materials as Record<string, string> | undefined;
   if (!slots) return;
   const rest = Object.fromEntries(Object.entries(slots).filter(([slot]) => !/^(left|right)@/.test(slot)));
   if (Object.keys(rest).length) spec.materials = rest;
   else delete spec.materials;
+});
+registerWallMergeCheck((d, kept, other) => {
+  const slots = new Set<string>();
+  for (const k of Object.keys(d.materials)) {
+    const s = parseSection(k);
+    if (s && (s.wallId === kept.id || s.wallId === other.id)) slots.add(k.slice(s.wallId.length + 1));
+  }
+  if (!slots.size) return true;
+  const shown = (w: Wall, slot: string, side: WallSide): string | undefined => d.materials[`${w.id}:${slot}`] ?? d.materials[`${w.id}:${side}`];
+  let facing: ((w: Wall) => SideRooms) | null = null;
+  for (const slot of slots) {
+    const at = slot.indexOf('@');
+    const side = slot.slice(0, at) as WallSide;
+    if (shown(kept, slot, side) === shown(other, slot, side)) continue;
+    const mine = d.materials[`${kept.id}:${slot}`];
+    const theirs = d.materials[`${other.id}:${slot}`];
+    if (mine !== undefined && theirs !== undefined) return false;
+    // Only one wall painted that room's part: the other's part would take its paint if it faces that room too.
+    facing ??= sideRooms(d, kept.levelId);
+    if (facing(mine === undefined ? kept : other)[side].has(slot.slice(at + 1))) return false;
+  }
+  return true;
 });
 registerWallMergeHook((d, m) => {
   for (const [k, mat] of Object.entries(d.materials)) {
@@ -79,6 +102,41 @@ registerWallMergeHook((d, m) => {
     d.materials[`${m.kept.id}${k.slice(m.droppedId.length)}`] ??= mat;
   }
 });
+
+type SideRooms = Record<WallSide, Set<string>>;
+
+/**
+ * The rooms each side of a level's walls looks into along its stretches,
+ * from the plan alone (as PlanStore.wallStretches), by what sections are
+ * keyed by: a room's tag id, OUTSIDE for no room ('' for a room with no
+ * tag, which no section names).
+ */
+function sideRooms(d: PlanData, levelId: string): (w: Wall) => SideRooms {
+  const faces = detectFaces(d.walls.filter((w) => w.levelId === levelId && definesRooms(w)));
+  const tags = d.roomTags.filter((t) => t.levelId === levelId);
+  // Tags go to rooms as the store matches them.
+  const used = new Set<string>();
+  const ids = faces.rooms.map((r) => {
+    const t = tags.find((x) => !used.has(x.id) && pointInPolygon(x.at, r.center));
+    if (t) used.add(t.id);
+    return t?.id ?? '';
+  });
+  const key = (i: number): string => (i >= 0 ? (ids[i] ?? '') : OUTSIDE);
+  return (w) => {
+    const out: SideRooms = { left: new Set(), right: new Set() };
+    const mine = faces.stretches.filter((st) => st.wallId === w.id);
+    for (const st of mine) {
+      out.left.add(key(st.left));
+      out.right.add(key(st.right));
+    }
+    // A wall that bounds no room: the rooms around it, probed beside its middle.
+    if (!mine.length && dist(w.a, w.b) > 1e-9) {
+      out.left.add(key(roomIndexAt(faces.rooms, faceProbe(w.a, w.b, w.thickness, 1))));
+      out.right.add(key(roomIndexAt(faces.rooms, faceProbe(w.a, w.b, w.thickness, -1))));
+    }
+    return out;
+  };
+}
 
 function typeLabel(tag: RoomTag | undefined): string | undefined {
   if (!tag?.type || tag.type === 'unspecified') return undefined;

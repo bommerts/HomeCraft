@@ -475,8 +475,10 @@ Notes on some of these:
   other))` keeps apart a pair whose specifications match, for what only
   the pair can tell: wall types want one Wall Type (both typed by position,
   or the same type and thickness however chosen; the merged wall keeps the
-  more definite choice: by hand, a tool's default, by position).
-  `splitWall` (Add Break, Break Wall, a wall
+  more definite choice: by hand, a tool's default, by position), and rooms
+  want each room's part of the merged side to show what it showed on each
+  wall (its section's paint, else the side's; a section of a room only one
+  of them faces is that wall's own). `splitWall` (Add Break, Break Wall, a wall
   drawn across another) cuts a raked top at the split and tells
   `registerWallSplitHook` listeners the pieces (`{id, s0, s1}` along the
   old wall). Features that keep wall ids and distances along walls re-home
