@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from './geometry';
-import { addLevel, addWall, addWallPieces, autoMergeOn, emptyPlan, PlanStore, registerWallMergeHook, requestWallMerge, splitWall, type PlanData, type Wall, type WallMerge } from './model';
+import { addLevel, addWall, addWallPieces, autoMergeOn, emptyPlan, PlanStore, registerWallMergeCheck, registerWallMergeHook, requestWallMerge, splitWall, type PlanData, type Wall, type WallMerge } from './model';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const wall = (id: string, a: Vec2, b: Vec2, extra: Partial<Wall> = {}): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96, ...extra });
@@ -115,6 +115,23 @@ describe('Auto Merge Collinear Walls: requested joints', () => {
     const h = load(head);
     h.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
     expect(h.data.walls).toHaveLength(2);
+  });
+
+  it('keeps apart a pair the features say no to (registerWallMergeCheck), told the walls as they are', () => {
+    const seen: string[] = [];
+    let veto = false;
+    registerWallMergeCheck((d, kept, other) => {
+      seen.push(`${kept.id}>${other.id} ${d.walls.length}`);
+      return !veto;
+    });
+    veto = true;
+    const s = load(broken());
+    s.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
+    expect(s.data.walls).toHaveLength(2);
+    expect(seen).toEqual(['a>b 2']);
+    veto = false;
+    s.commit((d) => requestWallMerge(d, 'L1', P(120, 0)));
+    expect(segs(s)).toEqual(['a 0,0-240,0']);
   });
 
   it('merges through a T from one side, never where walls meet from both sides or one runs through', () => {

@@ -1425,6 +1425,33 @@ export function registerWallMergeSpec(fn: (w: Wall, spec: Record<string, unknown
   wallMergeSpecs.push(fn);
 }
 
+const wallMergeChecks: ((d: PlanData, kept: Wall, other: Wall) => boolean)[] = [];
+
+/**
+ * Say whether two walls whose specifications match (registerWallMergeSpec)
+ * may merge, for what only the pair can tell: `kept` (ending at the joint)
+ * and `other` (starting there) as they are in `d`, before the merge.
+ * Returning false keeps them apart (e.g. a field the specification left out,
+ * a wall's own choice that the other wall's differs from, or paint on part
+ * of a side that the other wall's part would take over).
+ */
+export function registerWallMergeCheck(fn: (d: PlanData, kept: Wall, other: Wall) => boolean): void {
+  wallMergeChecks.push(fn);
+}
+
+/** Do the features let walls `kept` and `other` merge (registerWallMergeCheck)? */
+function mergeAllowed(d: PlanData, kept: Wall, other: Wall): boolean {
+  for (const fn of wallMergeChecks) {
+    try {
+      if (!fn(d, kept, other)) return false;
+    } catch (err) {
+      console.error('A wall merge check failed', err);
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * The specification of a wall (everything but its id, position and top
  * heights, with its painted faces and layer, as registerWallMergeSpec leaves
@@ -1483,9 +1510,10 @@ export interface MergeOptions {
 /**
  * Merge collinear, same-direction walls of identical specification (and
  * painted faces, and a top that carries on) that meet end to end, unless
- * walls meet that point from both sides (a crossing) or another wall runs
- * through it. Rooms and wall joins treat the T-junctions this leaves along a
- * wall as nodes (core/geometry.ts).
+ * walls meet that point from both sides (a crossing), another wall runs
+ * through it, or a feature keeps the pair apart (registerWallMergeCheck).
+ * Rooms and wall joins treat the T-junctions this leaves along a wall as
+ * nodes (core/geometry.ts).
  *
  * The first wall (whose end b is the joint) is kept and stretched to the
  * second's end b; the second's openings move to it with `shift` (the first
@@ -1577,7 +1605,7 @@ export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallM
         if (samePoint(w.a, J) || samePoint(w.b, J)) return false;
         return closestOnSegment(J, w.a, w.b).d < ON_LINE;
       });
-      if (through) continue;
+      if (through || !mergeAllowed(d, p1, p2)) continue;
       const was = clone(p2);
       index.remove(p1, [J]);
       index.remove(p2);
