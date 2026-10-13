@@ -6,7 +6,7 @@
 // on their side; a full one fills its own stretch of the face, not a wall it
 // was merged into), moving, nudging, dragging and turning a wall and the
 // walls teeing into it, dragging the end of a wall that tees into another,
-// and Add Break. Walls feature only (no wall types):
+// Fix Wall Connections and Add Break. Walls feature only (no wall types):
 // tees-editor.test.ts drives the editor with every feature.
 
 import { describe, expect, it } from 'vitest';
@@ -18,6 +18,7 @@ import { FIXTURES, fixtureApp, ptKey, segKey, wholeForm, type PlanBuilder } from
 import './index';
 import { jointDrag, moveWallEnd } from './index';
 import { REGION_MATERIAL, regionQuadsIn, regionSurface, rectSpan, type WallRegion } from './regions';
+import { fixWallConnections } from './tools';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const EXT = 6;
@@ -523,6 +524,44 @@ describe('editing walls kept whole at T-junctions gives the same walls, doors, w
       }
       expectSame(split, whole);
     }
+  });
+
+  it('Fix Wall Connections joins a wall stopping short of a whole wall, or of a T on it, the same way', () => {
+    // Inside short of the top wall's middle, and short of where the garden wall tees into it from outside.
+    for (const [x, gap] of [
+      [180, 4],
+      [60, 3],
+      [240, 5],
+    ]) {
+      const build = (): PlanData => {
+        const d = teePlan();
+        addWall(d, d.levels[0].id, P(x, 100), P(x, gap), INT, 96);
+        return d;
+      };
+      const { split, whole } = forms(build);
+      for (const s of [split, whole]) s.commit((d) => void fixWallConnections(d, d.levels[0].id));
+      expectSame(split, whole, `${x}`);
+    }
+  });
+
+  it('Fix Wall Connections leaves the doors, windows and regions of a wall it stretches where they are', () => {
+    // A wall outside the box stopping 4" short of its right wall, with a wall teeing into it and a door and a region beyond.
+    const build = (): PlanData => {
+      const d = teePlan();
+      const L = d.levels[0].id;
+      addWall(d, L, P(364, 100), P(600, 100), INT, 96);
+      addWall(d, L, P(480, 100), P(480, 200), INT, 96);
+      const w = d.walls.find((x) => x.a.y === 100 && x.b.y === 100 && Math.min(x.a.x, x.b.x) >= 480)!;
+      d.openings.push({ id: 'o9', wallId: w.id, kind: 'door', offset: dist(w.a, P(540, 100)), width: 30, height: 80, sill: 0 });
+      region(d, 'r9', P(540, 100), { side: 'left', s0: dist(w.a, P(500, 100)), s1: dist(w.a, P(580, 100)), y0: 0, y1: 40 }, 'm9');
+      return d;
+    };
+    const { split, whole } = forms(build);
+    const before = openings(whole);
+    for (const s of [split, whole]) s.commit((d) => void fixWallConnections(d, d.levels[0].id));
+    expect(whole.wallsOn(whole.data.levels[0].id).some((w) => w.a.x === 360 && w.a.y === 100)).toBe(true);
+    expectSame(split, whole);
+    expectGroups(openings(whole), before, 'doors and windows stay');
   });
 
   it('keeps regions where they are when the walls they are on stretch to follow a moved wall', () => {
