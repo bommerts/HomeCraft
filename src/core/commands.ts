@@ -413,11 +413,8 @@ export function autoMergeField(app: App): Field {
     kind: 'checkbox',
     label: 'Auto Merge Collinear Walls',
     value: autoMergeOn(app.store.data.settings),
-    set: (v) =>
-      setting(app, (x) => {
-        if (v) delete x.autoMergeCollinearWalls;
-        else x.autoMergeCollinearWalls = false;
-      }),
+    // Stored either way, so Restore Defaults and Import Settings (which merge in the keys they have) turn it back on.
+    set: (v) => setting(app, (x) => void (x.autoMergeCollinearWalls = v)),
   };
 }
 

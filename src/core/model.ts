@@ -164,9 +164,10 @@ export interface PlanSettings {
   latitude: number;
   longitude: number;
   /**
-   * General Wall Defaults > Auto Merge Collinear Walls (Chief, on when
-   * absent): collinear walls of identical specifications that an edit joins
-   * end to end become one wall (requestWallMerge). False keeps them apart.
+   * General Wall Defaults > Auto Merge Collinear Walls (Chief, on by
+   * default; plans load with it filled in, and absent still means on):
+   * collinear walls of identical specifications that an edit joins end to
+   * end become one wall (requestWallMerge). False keeps them apart.
    */
   autoMergeCollinearWalls?: boolean;
 }
@@ -249,6 +250,7 @@ export const DEFAULT_SETTINGS: PlanSettings = {
   northAngle: 0,
   latitude: 39.1,
   longitude: -94.6,
+  autoMergeCollinearWalls: true,
 };
 
 /** Back-compat alias used by older code. */

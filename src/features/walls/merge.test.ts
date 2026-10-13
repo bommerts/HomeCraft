@@ -14,13 +14,14 @@ import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { editTools, runEditTool } from '../../core/edit-tools';
 import { installEditTools } from '../../core/edit-tools-builtin';
 import type { Vec2 } from '../../core/geometry';
-import { emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, splitWall, type Opening, type PlanData, type Wall } from '../../core/model';
+import { autoMergeOn, emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, splitWall, type Opening, type PlanData, type Wall } from '../../core/model';
 import { commands, entityTypes, features } from '../../core/registry';
 import type { DimAnchor } from '../annotations/types';
 import type { CornerTrim } from '../moldings/corner-trim';
 import type { StoredMember } from '../framing/objects';
 import { dimPoints } from '../annotations/data';
 import { roomFaceKey } from '../rooms/faces';
+import { importDefaults, resetSettings } from '../templates/defaults-ui';
 import { moveWallEnd } from './anchors';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -169,7 +170,29 @@ describe('drawing a wall on in line with another', () => {
     expect(t.walls()).toEqual(['(0,0)-(240,0)', '(240,0)-(480,0)']);
     const again = autoMergeField(t.app);
     if (again.kind === 'checkbox') again.set(true);
-    expect('autoMergeCollinearWalls' in t.app.store.data.settings).toBe(false);
+    expect(t.app.store.data.settings.autoMergeCollinearWalls).toBe(true);
+  });
+
+  it('is turned back on by Restore Defaults and by Import Settings from a plan with it on (also an older one)', async () => {
+    const off = async (): Promise<TestEditor> => {
+      const t = await editor();
+      const field = autoMergeField(t.app);
+      if (field.kind === 'checkbox') field.set(false);
+      expect(autoMergeOn(t.app.store.data.settings)).toBe(false);
+      return t;
+    };
+    const t = await off();
+    expect(resetSettings(t.app, 'factory')).toBe(true);
+    expect(autoMergeOn(t.app.store.data.settings)).toBe(true);
+    for (const old of [false, true]) {
+      const m = await off();
+      const src = emptyPlan();
+      if (old) delete src.settings.autoMergeCollinearWalls;
+      (m.app as unknown as { files: unknown }).files = { open: async () => ({ name: 'on.house', text: JSON.stringify(src) }) };
+      (m.app.ui as unknown as { dialog: () => Promise<string> }).dialog = async () => 'ok';
+      await importDefaults(m.app);
+      expect(autoMergeOn(m.app.store.data.settings), `older file ${old}`).toBe(true);
+    }
   });
 });
 
