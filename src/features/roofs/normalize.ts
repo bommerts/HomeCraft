@@ -5,7 +5,7 @@
 // their openings in the planes they sit on.
 
 import type { Vec2 } from '../../core/geometry';
-import { migrationSourceVersion, type PlanData } from '../../core/model';
+import { migrationSourceVersion, registerWallMergeHook, type PlanData } from '../../core/model';
 import { registerMigration, registerNormalizer, roomTypes } from '../../core/registry';
 import type { RoofPlane } from '../../core/shared';
 import { rebuildAutoRoof } from './generate';
@@ -141,6 +141,15 @@ export function updateRoofChildren(d: PlanData): void {
   });
   d.roofPlanes = [...planes, ...dormerPlanes];
 }
+
+// Collinear walls merged (Auto Merge Collinear Walls): planes clipped at or returning from the dropped wall are the
+// merged wall's (the automatic roof is rebuilt from the walls anyway and keeps its planes' ids: generate.ts).
+registerWallMergeHook((d, m) => {
+  for (const p of d.roofPlanes ?? []) {
+    if (p.clipWalls?.includes(m.droppedId)) p.clipWalls = [...new Set(p.clipWalls.map((id) => (id === m.droppedId ? m.kept.id : id)))];
+    if (p.returnOf === m.droppedId) p.returnOf = m.kept.id;
+  }
+});
 
 registerNormalizer((d) => {
   const levelIds = new Set(d.levels.map((l) => l.id));

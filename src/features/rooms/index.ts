@@ -6,7 +6,7 @@
 
 import type { App } from '../../core/app';
 import { add, dist, labelPoint, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, ensureRoomTag, newId, type Opening, type PlanData, type PlanStore, type Room, type RoomTag, type Wall } from '../../core/model';
+import { clone, ensureRoomTag, newId, registerWallMergeHook, registerWallMergeSpec, type Opening, type PlanData, type PlanStore, type Room, type RoomTag, type Wall } from '../../core/model';
 import {
   entityTypes,
   registerBuilder3D,
@@ -59,6 +59,24 @@ registerNormalizer((d) => {
     tags ??= new Map(d.roomTags.map((t) => [t.id, t.levelId]));
     const level = walls.get(s.wallId);
     if (!level || (s.roomId !== null && tags.get(s.roomId) !== level)) delete d.materials[k];
+  }
+});
+
+// Collinear walls merging (Auto Merge Collinear Walls) compare their painted faces, but not their sections: each is
+// one room's part of a side, and the merged wall's side faces the rooms of both. The dropped wall's sections go to
+// the merged wall (the kept wall's own, where both painted one room's part).
+registerWallMergeSpec((_w, spec) => {
+  const slots = spec.materials as Record<string, string> | undefined;
+  if (!slots) return;
+  const rest = Object.fromEntries(Object.entries(slots).filter(([slot]) => !/^(left|right)@/.test(slot)));
+  if (Object.keys(rest).length) spec.materials = rest;
+  else delete spec.materials;
+});
+registerWallMergeHook((d, m) => {
+  for (const [k, mat] of Object.entries(d.materials)) {
+    const s = parseSection(k);
+    if (!s || s.wallId !== m.droppedId) continue;
+    d.materials[`${m.kept.id}${k.slice(m.droppedId.length)}`] ??= mat;
   }
 });
 

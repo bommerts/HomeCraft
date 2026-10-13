@@ -9,8 +9,8 @@
 
 import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
-import { add, dist, dot, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
-import { clone, newId, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import { add, cross, dist, dot, norm, perp, pointInPolygon, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
+import { clone, newId, registerWallMergeHook, registerWallSplitHook, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import {
   registerBuilder3D,
   registerCommand,
@@ -311,6 +311,42 @@ registerNormalizer((d) => {
     }
     return false;
   });
+});
+
+// Collinear walls merged (Auto Merge Collinear Walls): a trim at the dropped wall's far end follows the merged wall's
+// end; one at the old joint, now on the merged wall's middle, follows a wall teeing in there on its side (whose
+// corner it is), and with none (a straight face, no corner) it is left to the normalizer, which removes it.
+registerWallMergeHook((d, m) => {
+  const J = m.dropped.a;
+  const u = norm(sub(m.kept.b, m.kept.a));
+  for (const t of d.cornerTrims ?? []) {
+    if (t.wallId !== m.droppedId && t.wallId !== m.kept.id) continue;
+    const atJoint = t.wallId === m.droppedId ? t.end === 'a' : t.end === 'b';
+    if (!atJoint) {
+      t.wallId = m.kept.id;
+      continue;
+    }
+    const side = Math.sign(cross(u, sub(t.at, J)));
+    const stem = d.walls.find((x) => {
+      if (x.levelId !== m.kept.levelId || x.id === m.kept.id) return false;
+      const far = samePoint(x.a, J) ? x.b : samePoint(x.b, J) ? x.a : null;
+      return !!far && Math.sign(cross(u, sub(far, J))) === side;
+    });
+    if (!stem) {
+      t.wallId = m.kept.id;
+      delete t.end;
+      continue;
+    }
+    t.wallId = stem.id;
+    t.end = samePoint(stem.a, J) ? 'a' : 'b';
+    t.side = cross(norm(sub(stem.b, stem.a)), sub(t.at, J)) > 0 ? 'left' : 'right';
+  }
+});
+
+// A wall divided (Add Break, Break Wall, a wall drawn across it): a trim at its far end follows the last piece.
+registerWallSplitHook((d, oldId, pieces) => {
+  const last = pieces[pieces.length - 1].id;
+  for (const t of d.cornerTrims ?? []) if (t.wallId === oldId && t.end === 'b') t.wallId = last;
 });
 
 // ---------------------------------------------------------------------------

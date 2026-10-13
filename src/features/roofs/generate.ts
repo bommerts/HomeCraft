@@ -1057,12 +1057,44 @@ export function retained(p: RoofPlane, rs: RoofSettings): boolean {
   return p.edited ? rs.retainEdited : rs.retainManual;
 }
 
+/** Same level, slope and outline (from any start vertex, to 0.01"). */
+function samePlane(a: RoofPlane, b: RoofPlane): boolean {
+  if (a.levelId !== b.levelId || Math.abs(a.pitch - b.pitch) > 1e-6 || Math.abs(a.baseHeight - b.baseHeight) > 0.01 || dist(a.up, b.up) > 1e-6) return false;
+  const n = a.outline.length;
+  if (b.outline.length !== n) return false;
+  for (let k = 0; k < n; k++) if (a.outline.every((p, i) => dist(p, b.outline[(i + k) % n]) < 0.01)) return true;
+  return false;
+}
+
+/**
+ * Keep the ids of automatic planes a rebuild only renamed: an automatic
+ * plane's id comes from the walls under it (generateRoofPlanes), so walls
+ * merged (Auto Merge Collinear Walls) or divided under an unchanged roof
+ * would rename it, and lose what is kept by plane id (painted surfaces,
+ * retained roof framing, layers). A new plane exactly where a plane of the
+ * old roof was whose id is gone takes that id.
+ */
+function keepRenamedIds(before: RoofPlane[], generated: RoofPlane[]): void {
+  const ids = new Set(generated.map((p) => p.id));
+  const gone = before.filter((p) => p.auto && !ids.has(p.id));
+  if (!gone.length) return;
+  const had = new Set(before.map((p) => p.id));
+  for (const p of generated) {
+    if (had.has(p.id)) continue;
+    const i = gone.findIndex((o) => samePlane(o, p));
+    if (i < 0) continue;
+    p.id = gone[i].id;
+    gone.splice(i, 1);
+  }
+}
+
 /** Replace the automatic planes of a plan (dormer planes, and the manual and edited planes the settings retain, are kept). */
 export function rebuildAutoRoof(d: PlanData, store?: PlanStore): void {
   const rs = roofSettings(d.settings);
   const keep = (d.roofPlanes ?? []).filter((p) => retained(p, rs));
   const keepIds = new Set(keep.map((p) => p.id));
   const generated = generateRoofPlanes(d, store).filter((p) => !keepIds.has(p.id) && !retainedOver(p, keep));
+  keepRenamedIds(d.roofPlanes ?? [], generated);
   d.roofPlanes = [...generated, ...keep];
 }
 

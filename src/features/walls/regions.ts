@@ -17,7 +17,7 @@
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import { add, closestOnSegment, cross, dist, dot, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, type Vec2, type WallOutline } from '../../core/geometry';
-import { newId, registerNormalizer, registerWallEndSlideHook, registerWallSplitHook, wallLength, type Opening, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import { newId, registerNormalizer, registerWallEndSlideHook, registerWallMergeHook, registerWallSplitHook, wallLength, type Opening, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import {
   registerBuilder3D,
   registerDrawer,
@@ -548,6 +548,32 @@ registerWallSplitHook((d, oldId, pieces) => {
       const m = d.materials[regionSurface(r.id)];
       if (m) d.materials[regionSurface(x.id)] = m;
     });
+  }
+});
+
+// Collinear walls merged (Auto Merge Collinear Walls): the regions of the dropped wall go on the kept one, as far along
+// as it started, so every region stays where it was. A full region stops where its own wall ended: one on the kept wall
+// up to the old joint, one on the dropped wall from it (a T there ties the stop to the wall teeing in; at a plain joint
+// the two meet there), so neither grows over the other's part.
+registerWallMergeHook((d, m) => {
+  for (const r of d.wallRegions ?? []) {
+    if (r.wallId === m.kept.id) {
+      if (r.full && !r.to) {
+        r.to = {};
+        r.s1 = round3(m.shift);
+      }
+      continue;
+    }
+    if (r.wallId !== m.droppedId) continue;
+    r.wallId = m.kept.id;
+    if (!r.full) {
+      r.s0 = round3(r.s0 + m.shift);
+      r.s1 = round3(r.s1 + m.shift);
+      continue;
+    }
+    r.s0 = round3((r.from ? r.s0 : 0) + m.shift);
+    r.s1 = round3(r.s1 + m.shift);
+    if (!r.from) r.from = {};
   }
 });
 
