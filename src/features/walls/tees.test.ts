@@ -13,6 +13,7 @@ import { describe, expect, it } from 'vitest';
 import { DrawingBuilder } from '../../core/drawing';
 import { add, closestOnSegment, cross, dist, dot, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { addWall, clone, emptyPlan, PlanStore, splitWall, type PlanData, type Wall } from '../../core/model';
+import { translateDrag } from '../../core/plan-handles';
 import { drawers, entityTypes, propsProviders, type EntityRef, type ToolPointer } from '../../core/registry';
 import { FIXTURES, fixtureApp, ptKey, segKey, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import './index';
@@ -575,6 +576,24 @@ describe('editing walls kept whole at T-junctions gives the same walls, doors, w
     expectSame(split, whole);
     // The bottom wall runs from x = 360: its region is measured from the end that moved, and stays where it was.
     expectGroups(new Map([['m6', perRegion(whole).get('m6')!]]), new Map([['m6', before.get('m6')!]]), 'm6');
+  });
+
+  it('dragging the pieces of a split wall moves them even when the drag starts along the wall', () => {
+    const { split, whole } = forms(teePlan);
+    const level = whole.data.levels[0].id;
+    const top = whole.wallsOn(level).find((w) => w.a.y === 0 && w.b.y === 0)!;
+    for (const [s, ids] of [
+      [split, along(split, top).map((x) => x.id)],
+      [whole, [top.id]],
+    ] as const) {
+      const app = fixtureApp(s, level);
+      s.beginPreview();
+      const drag = translateDrag(app, refs([...ids]), P(180, 0));
+      for (const p of [P(192, 0), P(192, 12), P(192, 24)]) s.preview(() => drag.move(p, pointer(p)));
+      s.endPreview();
+    }
+    expectSame(split, whole);
+    expect(split.wallsOn(level).filter((w) => w.a.y === 24 && w.b.y === 24).length).toBe(3);
   });
 
   it('keeps regions where they are when a corner moves (a typed length about Lock End, moveWallEnd)', () => {

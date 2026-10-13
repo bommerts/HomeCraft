@@ -12,7 +12,7 @@
 import type * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { Prim } from '../../core/drawing';
-import type { Build3DContext, DragSession, Handle, SnapOptions, Tool, ToolPointer } from '../../core/registry';
+import type { Build3DContext, DragSession, EntityRef, Handle, SnapOptions, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
 import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
@@ -540,8 +540,9 @@ function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec
 /**
  * What the edit in progress did to walls: the walls it turned and the
  * corners they keep, the walls it pasted, and the pieces of split walls
- * moved as one with the first of them (for this state of the plan's walls:
- * a drag starts each step over). The rotations of a selection
+ * moved as one with the first of them in the move under way (one pass over
+ * the selection: a pass with another selection, or one that comes back to a
+ * wall, is the next move, as each step of a drag). The rotations of a selection
  * arrive one wall at a time; after each one the walls that stayed extend or
  * contract along their own lines to stay joined (Make Parallel/Perpendicular,
  * Transform, the group rotate handle), worked out so that every frame of a
@@ -549,12 +550,29 @@ function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec
  * (Transform/Replicate) leave the walls they meet alone. The edit ends with
  * the commit or drag (the normalizer below runs at the end of each).
  */
-let edit: { d: PlanData; turns: TurnedCorners; pasted: Set<string>; runs: { walls: Wall[]; moved: Set<string> } } | null = null;
+let edit: { d: PlanData; turns: TurnedCorners; pasted: Set<string>; runs: RunPass } | null = null;
+
+/** One move of a selection: the walls it went over and those it moved with another (the pieces of a run). */
+interface RunPass {
+  walls: Wall[];
+  moving: readonly EntityRef[] | null;
+  seen: Set<string>;
+  moved: Set<string>;
+}
+
+const newPass = (walls: Wall[], moving: readonly EntityRef[] | null): RunPass => ({ walls, moving, seen: new Set(), moved: new Set() });
 
 function editOf(d: PlanData): NonNullable<typeof edit> {
-  if (edit?.d !== d) edit = { d, turns: new TurnedCorners(), pasted: new Set(), runs: { walls: d.walls, moved: new Set() } };
-  if (edit.runs.walls !== d.walls) edit.runs = { walls: d.walls, moved: new Set() };
+  if (edit?.d !== d) edit = { d, turns: new TurnedCorners(), pasted: new Set(), runs: newPass(d.walls, null) };
   return edit;
+}
+
+/** The move under way when wall `id` of the selection `moving` moves (see `edit`). */
+function passOf(d: PlanData, id: string, moving: readonly EntityRef[]): RunPass {
+  const e = editOf(d);
+  if (e.runs.walls !== d.walls || e.runs.moving !== moving || e.runs.seen.has(id)) e.runs = newPass(d.walls, moving);
+  e.runs.seen.add(id);
+  return e.runs;
 }
 
 registerNormalizer((d) => {
@@ -594,7 +612,7 @@ registerEntityType({
     if (!w) return;
     // The selected pieces of a wall split where others tee into it move as
     // the one wall Chief keeps (anchors.ts WallRun), all with the first of them.
-    const runs = editOf(d).runs;
+    const runs = passOf(d, id, moving);
     if (runs.moved.has(id)) return;
     const movingWalls = new Set(moving.filter((r) => r.type === 'wall').map((r) => r.id));
     movingWalls.add(w.id);
