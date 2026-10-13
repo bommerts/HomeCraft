@@ -19,6 +19,24 @@ describe('wall outlines', () => {
     expect(b.aRight.y).toBeCloseTo(-3);
   });
 
+  it('meets the face of a whole wall with a wall ending a fraction of an inch off its line, as it meets the wall split there', () => {
+    // A 6" wall along y = 0, whole; a 4.5" wall from just off its line (inside the join tolerance) up to y = 100.
+    for (const y of [0.4, 0.2, -0.2, -0.4]) {
+      const host = W('h', 0, 0, 240, 0);
+      const stem = W('s', 120, y, 120, 100, 4.5);
+      const whole = computeWallOutlines([host, stem]).get('s')!;
+      const split = computeWallOutlines([W('h1', 0, 0, 120, 0), W('h2', 120, 0, 240, 0), stem]).get('s')!;
+      // Its end corners lie on the host's face y = 3: no gap, no overlap.
+      expect(whole.aLeft.y, String(y)).toBeCloseTo(3, 6);
+      expect(whole.aRight.y, String(y)).toBeCloseTo(3, 6);
+      expect(whole.aLeft.x, String(y)).toBeCloseTo(split.aLeft.x, 6);
+      expect(whole.aRight.x, String(y)).toBeCloseTo(split.aRight.x, 6);
+      // The host's own faces stay straight.
+      const h = computeWallOutlines([host, stem]).get('h')!;
+      expect([h.aLeft.y, h.bLeft.y, h.aRight.y, h.bRight.y], String(y)).toEqual([3, 3, -3, -3]);
+    }
+  });
+
   it('leaves free ends square', () => {
     const o = computeWallOutlines([W('a', 0, 0, 100, 0)]).get('a')!;
     expect(o.aLeft).toEqual({ x: 0, y: 3 });

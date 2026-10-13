@@ -303,17 +303,29 @@ export function computeWallOutlines(walls: WallLike[]): Map<string, WallOutline>
   for (const node of nodes.values()) {
     const k = node.edges.length;
     if (k < 2) continue;
+    /**
+     * An edge's line at the node: a wall running through a T on its middle
+     * keeps its own line there, also where the wall teeing in ends a
+     * fraction of an inch off it (the node is that wall's end).
+     */
+    const lineOf = (e: GraphEdge): { p: Vec2; dir: Vec2 } => {
+      if (e.real) return { p: node.p, dir: e.dir };
+      const u = norm(sub(e.wall.b, e.wall.a));
+      return { p: add(e.wall.a, scale(u, dot(sub(node.p, e.wall.a), u))), dir: e.atA ? u : scale(u, -1) };
+    };
     for (let i = 0; i < k; i++) {
       const e1 = node.edges[i];
       const e2 = node.edges[(i + 1) % k];
+      const l1 = lineOf(e1);
+      const l2 = lineOf(e2);
       // Between consecutive walls (by angle), join e1's left side to e2's right side.
-      const n1 = perp(e1.dir);
-      const n2 = perp(e2.dir);
+      const n1 = perp(l1.dir);
+      const n2 = perp(l2.dir);
       const h1 = e1.wall.thickness / 2;
       const h2 = e2.wall.thickness / 2;
-      const p1 = add(node.p, scale(n1, h1));
-      const p2 = sub(node.p, scale(n2, h2));
-      let corner = lineIntersect(p1, e1.dir, p2, e2.dir);
+      const p1 = add(l1.p, scale(n1, h1));
+      const p2 = sub(l2.p, scale(n2, h2));
+      let corner = lineIntersect(p1, l1.dir, p2, l2.dir);
       const limit = Math.max(h1, h2) * 6;
       if (!corner || dist(corner, node.p) > limit) corner = null;
       const c1 = corner ?? p1;
