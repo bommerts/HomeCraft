@@ -15,11 +15,12 @@ import '../ceilings/index';
 import './index';
 import { editTools } from '../../core/edit-tools';
 import { dist } from '../../core/geometry';
-import { PlanStore, type PlanData, type Wall } from '../../core/model';
-import { propsProviders, type Build3DContext, type PropSection } from '../../core/registry';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
+import { estimators, propsProviders, type Build3DContext, type PropSection } from '../../core/registry';
+import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { topsDiffer, wallTopSamples, wallTopsAt } from '../ceilings/tees-kit';
 import { fakeCtx } from '../ceilings/test-kit';
+import { isRaked } from '../walls/data';
 import { wallHooks } from '../walls/index';
 import { exteriorMaterialId, roofWallProfile } from './build3d';
 import { applyRoofStyle, STYLE_OPTIONS } from './styles';
@@ -35,6 +36,28 @@ const planes = (s: PlanStore): string[] =>
   (s.data.roofPlanes ?? []).map((p) => `${p.levelId} ${polyKey(p.outline)} p${r2(p.pitch)} up${ptKey(p.up)} h${r2(p.baseHeight)}`).sort();
 
 const tops = (s: PlanStore, pts = wallTopSamples(s)): Record<string, number> => wallTopsAt(fixtureApp(s), pts);
+
+/**
+ * The roof directives over each exterior stretch, keyed by where the stretch
+ * is. (Not the upper pitch's start over a raked wall: the roof styles start
+ * it from each wall's own start height, which differs between the pieces of
+ * a split raked wall; the roof takes the longest piece's.)
+ */
+const directives = (s: PlanStore): Record<string, string> => {
+  const out: Record<string, string> = {};
+  for (const level of s.data.levels) {
+    for (const [id, list] of s.exteriorStretches(level.id)) {
+      const w = s.wall(id)!;
+      const roof = { ...(w.roof ?? {}) };
+      if (isRaked(w)) delete roof.upperStart;
+      for (const st of list) out[`${level.id} ${segKey(st.a, st.b)}`] = JSON.stringify(roof);
+    }
+  }
+  return out;
+};
+
+/** The roofing materials list. */
+const estimate = (s: PlanStore): string[] => (estimators.get('roofs')?.estimate(fixtureApp(s)) ?? []).map((l) => `${l.code} ${l.qty} ${l.notes ?? ''}`);
 
 /** Walls along x = 240 (the ell's box right wall: exterior above the wing, interior beside it). */
 const along240 = (d: PlanData): Wall[] => d.walls.filter((w) => w.levelId === 'L1' && w.a.x === 240 && w.b.x === 240);
@@ -57,16 +80,44 @@ const load = (d: PlanData): PlanStore => {
 
 describe('roofs on whole walls at T-junctions', () => {
   for (const [name, builder] of Object.entries(FIXTURES)) {
-    it(`${name}: the same roof planes and wall tops for every roof style`, async () => {
+    it(`${name}: the same roof planes, roofing and wall tops for every roof style`, async () => {
       for (const style of STYLE_OPTIONS) {
         const { split, whole } = await bothForms(builder, { registries: false });
         for (const s of [split, whole]) s.commit((d) => applyRoofStyle(d, style.value, 8, roofSettings(d.settings)));
+        expect(directives(whole), style.value).toEqual(directives(split));
         expect(planes(whole), style.value).toEqual(planes(split));
+        expect(estimate(whole), style.value).toEqual(estimate(split));
         const pts = wallTopSamples(whole);
         expect(topsDiffer(tops(whole, pts), tops(split, pts)), style.value).toEqual([]);
       }
     });
   }
+
+  it('bears the roof on a raked wall where the stretch under each eave starts', async () => {
+    // The raked fixture's top wall (96" up to 144"), with the wall inside teeing into it at x = 60 instead of
+    // 120: the eave over the longer stretch, past the T, is the one that counts, as over the longer piece.
+    const raked = (): PlanData => {
+      const d = emptyPlan();
+      const P = (x: number, y: number) => ({ x, y });
+      addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 } as Partial<Wall>);
+      addWall(d, 'L1', P(240, 0), P(240, 180), 6, 96);
+      addWall(d, 'L1', P(240, 180), P(0, 180), 6, 96);
+      addWall(d, 'L1', P(0, 180), P(0, 0), 6, 96);
+      addWall(d, 'L1', P(60, 0), P(60, 180), 4.5, 96);
+      return d;
+    };
+    for (const gableLine of [false, true]) {
+      const build = (): PlanData => {
+        const d = raked();
+        // A Gable/Roof Line outside the raked wall, over the longer stretch.
+        if (gableLine) d.gableLines = [{ id: 'gl1', levelId: 'L1', a: { x: 120, y: -24 }, b: { x: 200, y: -24 } }];
+        return d;
+      };
+      const { split, whole } = await bothForms(build, { registries: false });
+      expect(whole.data.walls.length).toBe(split.data.walls.length - 2);
+      expect(planes(whole)).toEqual(planes(split));
+    }
+  });
 
   it('raises a partly exterior wall only along its exterior stretches', async () => {
     const { split, whole } = await bothForms(ellPlan, { registries: false });

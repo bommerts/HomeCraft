@@ -15,6 +15,7 @@ import { add, cross, dist, dot, lineIntersect, norm, perp, pointInPolygon, polyg
 import { PlanStore, nonExteriorWallKinds, type Level, type PlanData, type Wall } from '../../core/model';
 import { roomKind } from '../../core/registry';
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
+import { isRaked } from '../walls/data';
 import { ccw, cleanPolygon, distToSegment, insideOrOn, offsetEdges, regionsOf, unionByEdges, unionPolygons, type Region } from './poly';
 import { straightSkeleton, type SkEdge, type SkFace } from './skeleton';
 import { roofRaise, roofSettings, verticalThickness, type BayRoof, type GableLine, type RoofPlaneOptions, type RoofSettings, type WallRoofDirectives } from './types';
@@ -46,6 +47,27 @@ export function storeFor(d: PlanData): PlanStore {
   s.data = d;
   return s;
 }
+
+/** The top of wall `w` (above its floor) that a roof edge along it at plan point `at` bears on. */
+export type WallTop = (w: Wall, at: Vec2) => number;
+
+/**
+ * Wall tops for roof edges: a wall's height, or for a raked wall its top
+ * where the stretch of it under the edge starts. Chief keeps a raked wall
+ * whole where walls tee into it, and a wall split there starts each piece
+ * at that top, so both bear the roof alike.
+ */
+export function wallTops(st: PlanStore): WallTop {
+  return (w, at) => {
+    if (!isRaked(w)) return w.height;
+    const L = dist(w.a, w.b);
+    const s = Math.max(0, Math.min(L, dot(sub(at, w.a), norm(sub(w.b, w.a)))));
+    const s0 = st.wallStretches(w.levelId).get(w.id)?.find((x) => s >= x.s0 - 1e-6 && s <= x.s1 + 1e-6)?.s0 ?? 0;
+    return Math.round((w.height + (((w.heightB as number) - w.height) * s0) / L) * 1000) / 1000;
+  };
+}
+
+const plainTop: WallTop = (w) => w.height;
 
 /** Directives of the wall whose face runs along segment a-b (a wall of the level), or null. */
 function wallAlong(walls: Wall[], a: Vec2, b: Vec2): Wall | null {
@@ -117,7 +139,7 @@ export interface GableBump {
  * Bumps for the Gable/Roof Lines of a level: each line, parallel to and within
  * 10 feet outside a footprint edge facing it, sweeps back to that edge [M p.862].
  */
-export function gableBumps(lines: GableLine[], footprints: Vec2[][], walls: Wall[], levelHeight: number, rs: RoofSettings): GableBump[] {
+export function gableBumps(lines: GableLine[], footprints: Vec2[][], walls: Wall[], levelHeight: number, rs: RoofSettings, top: WallTop = plainTop): GableBump[] {
   const out: GableBump[] = [];
   for (const line of lines) {
     const L = dist(line.a, line.b);
@@ -164,7 +186,7 @@ export function gableBumps(lines: GableLine[], footprints: Vec2[][], walls: Wall
       pitch: typeof line.pitch === 'number' && line.pitch >= 0 ? line.pitch : undefined,
       // The gable end reaches at least the eave of the roof it stands out from.
       frontOverhang: line.overhang ?? Math.max(rs.gableOverhang, rs.eaveOverhang - best.off),
-      wallHeight: w?.height ?? levelHeight,
+      wallHeight: w ? top(w, scale(add(best.e[0], best.e[1]), 0.5)) : levelHeight,
     });
   }
   return out;
@@ -197,7 +219,7 @@ function bumpEdge(bumps: GableBump[], a: Vec2, b: Vec2): { dir: WallRoofDirectiv
 }
 
 /** Build the edge description for one region edge from the wall (or Gable/Roof Line) under it. */
-function edgeFor(a: Vec2, b: Vec2, level: Level, walls: Wall[], upper: Vec2[][], rs: RoofSettings, bumps: GableBump[] = []): RoofEdge {
+function edgeFor(a: Vec2, b: Vec2, level: Level, walls: Wall[], upper: Vec2[][], rs: RoofSettings, bumps: GableBump[] = [], top: WallTop = plainTop): RoofEdge {
   const baseFor = (h: number): number => level.elevation + h + verticalThickness(rs.roofThickness, rs.roofPitch) + roofRaise(rs);
   if (onPolygonEdges(upper, a, b)) {
     return { a, b, kind: 'upper', pitch: rs.roofPitch, overhang: 0, base: baseFor(level.height), changes: [], wallIds: [] };
@@ -205,7 +227,7 @@ function edgeFor(a: Vec2, b: Vec2, level: Level, walls: Wall[], upper: Vec2[][],
   const bump = bumps.length ? bumpEdge(bumps, a, b) : null;
   const w = bump ? null : wallAlong(walls, a, b);
   const dir: WallRoofDirectives = bump?.dir ?? w?.roof ?? {};
-  const height = bump?.height ?? w?.height ?? level.height;
+  const height = bump?.height ?? (w ? top(w, scale(add(a, b), 0.5)) : level.height);
   const base = baseFor(height);
   const startAt = level.elevation + (typeof dir.upperStart === 'number' ? dir.upperStart : defaultUpperStart(height));
   const wallIds = w ? [w.id] : [];
@@ -702,11 +724,11 @@ function returnDrafts(loop: RoofEdge[], walls: Wall[], level: Level, rs: RoofSet
 }
 
 /** Roof planes for one region of a level. */
-export function roofRegion(region: Region, level: Level, walls: Wall[], upper: Vec2[][], rs: RoofSettings, bumps: GableBump[] = []): { drafts: PlaneDraft[]; ok: boolean } {
+export function roofRegion(region: Region, level: Level, walls: Wall[], upper: Vec2[][], rs: RoofSettings, bumps: GableBump[] = [], top: WallTop = plainTop): { drafts: PlaneDraft[]; ok: boolean } {
   const loops = [region.outer, ...region.holes];
   const extensions: Extension[] = [];
   const edgeLoops = loops.map((loop, li) => {
-    let edges = tidyEdges(loop.map((a, i) => edgeFor(a, loop[(i + 1) % loop.length], level, walls, upper, rs, bumps)), rs.minAlcove);
+    let edges = tidyEdges(loop.map((a, i) => edgeFor(a, loop[(i + 1) % loop.length], level, walls, upper, rs, bumps, top)), rs.minAlcove);
     if (li > 0) return edges;
     if (walls.some((w) => w.roof?.bayRoof)) {
       const before = edges.length;
@@ -904,6 +926,7 @@ export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] 
   const rs = roofSettings(d.settings);
   const out: RoofPlane[] = [];
   const used = new Set<string>();
+  const top = wallTops(st);
   // Ignore Top Floor: the roof bears on the walls of the floor below the top living floor.
   let levels = d.levels;
   if (rs.ignoreTopFloor) {
@@ -931,14 +954,14 @@ export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] 
     }
     const walls = st.wallsOn(level.id).filter((w) => !nonExteriorWallKinds.has(w.kind ?? 'wall'));
     // Gable/Roof Lines add their cross gables to the footprint.
-    const bumps = gableBumps((d.gableLines ?? []).filter((g) => g.levelId === level.id), F, walls, level.height, rs);
+    const bumps = gableBumps((d.gableLines ?? []).filter((g) => g.levelId === level.id), F, walls, level.height, rs, top);
     const Fb = bumps.length ? unionPolygons([...F, ...bumps.map((b) => b.rect)]) : F;
     for (const region of regionsOf(Fb.length ? Fb : F, [...Fa, ...ext])) {
-      let res = roofRegion(region, level, walls, Fa, rs, bumps);
+      let res = roofRegion(region, level, walls, Fa, rs, bumps, top);
       if (!res.ok) {
         // Fall back to a plain hip roof at the default pitch if the directives produce something invalid.
         const plain = walls.map((w) => ({ ...w, roof: undefined }));
-        const retry = roofRegion(region, level, plain, Fa, rs);
+        const retry = roofRegion(region, level, plain, Fa, rs, [], top);
         if (retry.ok || retry.drafts.length >= res.drafts.length) res = retry;
         console.warn('Roofs: the automatic roof for part of this plan could not follow every wall setting.');
       }
