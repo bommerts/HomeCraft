@@ -19,6 +19,7 @@ import {
   samePoint,
   scale,
   sub,
+  type RoomEdge,
   type Vec2,
 } from '../../core/geometry';
 import {
@@ -52,6 +53,8 @@ export interface SidedRoom {
   /** Polygon of the inside wall faces. */
   inner: Vec2[];
   wallIds: string[];
+  /** The part of the wall each edge center[i] -> center[i + 1] runs along, and the face toward the room. */
+  edges: RoomEdge[];
   side: RoomSide;
   tagId?: string;
 }
@@ -69,8 +72,50 @@ export function classifyRooms(d: PlanData, levelId: string): SidedRoom[] {
     const kind = roomTypes.get(tag?.type ?? '')?.kind ?? 'interior';
     // Decks (exterior rooms) and porches carry their own platforms and supports (the decks feature).
     const side: RoomSide = kind === 'exterior' || kind === 'porch' ? 'none' : kind === 'garage' ? 'garage' : 'house';
-    return { center: r.center, inner: r.inner, wallIds: r.wallIds, side, tagId: tag?.id };
+    return { center: r.center, inner: r.inner, wallIds: r.wallIds, edges: r.edges, side, tagId: tag?.id };
   });
+}
+
+/** A stretch of a wall between its ends and the T-junctions along it, with what is under the room on each side. */
+export interface SidedStretch {
+  /** Along the wall from its end a (s0 < s1), and the centerline points there. */
+  s0: number;
+  s1: number;
+  a: Vec2;
+  b: Vec2;
+  /** Under the room on the wall's left (perp of a -> b) and right; 'none' where no room is. */
+  left: RoomSide;
+  right: RoomSide;
+}
+
+/**
+ * Per wall id, the stretches of a level's walls that bound `rooms` (cut
+ * where other walls end on their middle, as the room edges run), in order
+ * from end a. Chief keeps a wall whole at a T, so one wall can be exterior
+ * along part of its length and a garage separator along the rest; a wall
+ * split at the T is a stretch of its own, so both forms give the same.
+ */
+export function wallSides(d: PlanData, levelId: string, rooms: SidedRoom[]): Map<string, SidedStretch[]> {
+  const walls = new Map(d.walls.filter((w) => w.levelId === levelId).map((w) => [w.id, w]));
+  const out = new Map<string, SidedStretch[]>();
+  for (const r of rooms) {
+    for (const e of r.edges) {
+      const w = walls.get(e.wallId);
+      if (!w) continue;
+      let list = out.get(w.id);
+      if (!list) out.set(w.id, (list = []));
+      let st = list.find((x) => Math.abs(x.s0 - e.s0) < 1e-6);
+      if (!st) {
+        const L = wallLength(w);
+        const at = (s: number): Vec2 => (s < 1e-6 ? w.a : s > L - 1e-6 ? w.b : add(w.a, scale(wallDir(w), s)));
+        st = { s0: e.s0, s1: e.s1, a: at(e.s0), b: at(e.s1), left: 'none', right: 'none' };
+        list.push(st);
+      }
+      st[e.side] = r.side;
+    }
+  }
+  for (const list of out.values()) list.sort((p, q) => p.s0 - q.s0);
+  return out;
 }
 
 /** A foundation line: the centerline of a foundation wall / beam. */
@@ -110,49 +155,35 @@ const offLine = (s: RawSeg, p: Vec2): number => Math.abs(dot(sub(p, lineBase(s))
  * line when the rooms on its two sides differ (house / garage / outside):
  * against the outside the foundation's outer face lines up with the wall's
  * outer face (so a `thickness` foundation sits `thickness/2` inside it);
- * between a garage and the house it is centred under the wall. Lines are
- * joined at corners and T's, and straight runs are merged.
+ * between a garage and the house it is centred under the wall. Each stretch
+ * of a wall between the T's along it gets its own line (a wall whole at a
+ * T gives the lines a wall split there gives). Lines are joined at corners
+ * and T's, and straight runs are merged.
  */
 export function foundationSegments(d: PlanData, levelId: string, thickness: number, opts: { exteriorOnly?: boolean; rooms?: SidedRoom[] } = {}): FoundationSeg[] {
   const rooms = opts.rooms ?? classifyRooms(d, levelId);
   if (!rooms.length) return [];
   const walls = new Map(d.walls.filter((w) => w.levelId === levelId).map((w) => [w.id, w]));
-  const sides = new Map<string, { left: RoomSide; right: RoomSide }>();
-  for (const r of rooms) {
-    const n = r.center.length;
-    for (let i = 0; i < n; i++) {
-      const w = walls.get(r.wallIds[i]);
-      if (!w) continue;
-      const s = sides.get(w.id) ?? { left: 'none' as RoomSide, right: 'none' as RoomSide };
-      // Room polygons run counter-clockwise (x/y algebra), so the room is on
-      // the left of each edge; the wall's own left is perp(a -> b).
-      if (samePoint(r.center[i], w.a)) s.left = r.side;
-      else s.right = r.side;
-      sides.set(w.id, s);
-    }
-  }
   const segs: RawSeg[] = [];
-  for (const [id, s] of sides) {
-    if (s.left === s.right) {
-      // An interior bearing wall marked for a footing: a line centred under it.
-      const w = walls.get(id)!;
-      if (s.left === 'house' && w.bearingFooting && !opts.exteriorOnly) {
-        const u = wallDir(w);
-        segs.push({ pa: w.a, pb: w.b, u, n: perp(u), o: 0, exterior: false, garage: false });
-      }
-      continue;
-    }
-    const exterior = s.left === 'none' || s.right === 'none';
-    if (opts.exteriorOnly && !exterior) continue;
+  for (const [id, stretches] of wallSides(d, levelId, rooms)) {
     const w = walls.get(id)!;
     const u = wallDir(w);
     const n = perp(u);
-    let o = 0;
-    if (exterior) {
-      const inward = s.left !== 'none' ? 1 : -1;
-      o = inward * (thickness / 2 - w.thickness / 2);
+    for (const s of stretches) {
+      if (s.left === s.right) {
+        // An interior bearing wall marked for a footing: a line centred under it.
+        if (s.left === 'house' && w.bearingFooting && !opts.exteriorOnly) segs.push({ pa: s.a, pb: s.b, u, n, o: 0, exterior: false, garage: false });
+        continue;
+      }
+      const exterior = s.left === 'none' || s.right === 'none';
+      if (opts.exteriorOnly && !exterior) continue;
+      let o = 0;
+      if (exterior) {
+        const inward = s.left !== 'none' ? 1 : -1;
+        o = inward * (thickness / 2 - w.thickness / 2);
+      }
+      segs.push({ pa: s.a, pb: s.b, u, n, o, exterior, garage: s.left === 'garage' || s.right === 'garage' });
     }
-    segs.push({ pa: w.a, pb: w.b, u, n, o, exterior, garage: s.left === 'garage' || s.right === 'garage' });
   }
   if (!segs.length) return [];
 

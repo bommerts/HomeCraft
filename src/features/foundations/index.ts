@@ -39,7 +39,7 @@ import { buildFoundation, buildFoundationWall } from './build3d';
 import { drawFoundation, drawFoundationWall } from './draw2d';
 import { foundationEstimate, sillSize } from './estimate';
 import { chainWallTool } from './chain';
-import { applyFoundation, classifyRooms, removeFoundation, syncFoundation } from './generate';
+import { applyFoundation, classifyRooms, removeFoundation, syncFoundation, wallSides } from './generate';
 import './slabs';
 import {
   DEFAULT_FOUNDATION,
@@ -380,15 +380,16 @@ registerProps({
     if (!w || !f.built || w.kind === 'foundation' || firstFloor(d)?.id !== w.levelId) return null;
     const k = wallKindOf(w);
     if (k.hostsOpenings === false || k.build3d) return null;
-    // Only walls with house rooms on both sides: the foundation already runs under walls next to the outside, a garage, deck or porch.
-    const sides = classifyRooms(d, w.levelId)
-      .filter((r) => r.wallIds.includes(w.id))
-      .map((r) => r.side);
+    // Only stretches with house rooms on both sides: the foundation already runs under those next to the
+    // outside, a garage, deck or porch. A wall kept whole at a T can have both (Chief), per stretch between T's.
+    const stretches = wallSides(d, w.levelId, classifyRooms(d, w.levelId)).get(w.id) ?? [];
+    const bearing = stretches.filter((s) => s.left === 'house' && s.right === 'house');
     const fields: Field[] = [];
-    if (sides.length < 2 || sides.some((s) => s !== 'house')) {
-      if (!sides.length) return null;
+    if (!bearing.length) {
+      if (!stretches.length) return null;
       fields.push({ kind: 'info', label: 'Footing', value: 'The foundation runs under this wall.' });
     } else {
+      if (bearing.length < stretches.length) fields.push({ kind: 'info', label: 'Footing', value: 'The foundation runs under part of this wall.' });
       fields.push({
         kind: 'checkbox',
         label: 'Create wall/footing below',
