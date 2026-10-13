@@ -6,7 +6,7 @@
 import { cross, dist, dot, norm, perp, sub, type Vec2 } from '../../core/geometry';
 import type { PlanData, PlanStore, Wall } from '../../core/model';
 import { isRaked } from '../walls/data';
-import { storeFor } from './generate';
+import { roofBearings, storeFor } from './generate';
 import { distToSegment } from './poly';
 import { verticalThickness, type RoofSettings, type WallRoofDirectives } from './types';
 
@@ -96,42 +96,21 @@ export function setRoof(w: Wall, r: WallRoofDirectives | null): void {
   else w.roof = r;
 }
 
-/** The top of a raked wall's slope line at plan point p (beyond its ends too). */
-function lineTop(w: Wall, p: Vec2): number {
-  const L = dist(w.a, w.b);
-  return w.height + (((w.heightB ?? w.height) - w.height) * dot(sub(p, w.a), norm(sub(w.b, w.a)))) / L;
-}
-
-/**
- * The wall top an upper pitch over wall w starts above: its height, or for a
- * raked wall the top where the longest stretch of its slope line under the
- * edge starts (the first of equal length), where the roof also bears on it
- * (generate.ts wallTops). The same for a raked wall kept whole at its T's as
- * for every piece of it split there.
- */
-function upperBase(st: PlanStore, e: FootEdge, w: Wall): number {
-  if (!isRaked(w)) return w.height;
-  const u = norm(sub(e.b, e.a));
-  const along = (p: Vec2): number => dot(sub(p, e.a), u);
-  const [lo, hi] = [0, dist(e.a, e.b)];
-  let best: { len: number; at: number; top: number } | null = null;
-  for (const x of e.walls) {
-    // Raked walls on w's slope line.
-    if (!isRaked(x) || Math.abs(lineTop(x, w.a) - lineTop(w, w.a)) > 0.01 || Math.abs(lineTop(x, w.b) - lineTop(w, w.b)) > 0.01) continue;
-    for (const s of st.wallStretches(x.levelId).get(x.id) ?? []) {
-      const [s0, s1] = [Math.min(along(s.a), along(s.b)), Math.max(along(s.a), along(s.b))];
-      if (Math.min(hi, s1) - Math.max(lo, s0) < 1) continue;
-      const len = s.s1 - s.s0;
-      if (!best || len > best.len + 1e-6 || (len > best.len - 1e-6 && s0 < best.at)) best = { len, at: s0, top: Math.round(lineTop(x, s.a) * 1000) / 1000 };
-    }
-  }
-  return best?.top ?? w.height;
-}
-
 /** Apply a roof style to the exterior walls of every floor (inside a commit). */
 export function applyRoofStyle(d: PlanData, style: RoofStyle, pitch: number, rs: RoofSettings): void {
   if (style === 'keep') return;
   const st = storeFor(d);
+  const T = verticalThickness(rs.roofThickness, rs.roofPitch);
+  // Upper pitches start a rise above the wall top the roof bears on. Over a
+  // raked wall that top depends on how the generator merges the roof edges
+  // along it (generate.ts roofBearings), so those starts are set last, the
+  // same for the wall kept whole at its T's as for its pieces split there.
+  const raked = new Map<Wall, number>();
+  const startAt = (w: Wall, inset: number, lowerPitch: number): number => {
+    const rise = T + (inset * lowerPitch) / 12;
+    if (isRaked(w)) raked.set(w, rise);
+    return Math.round(w.height + rise);
+  };
   for (const level of d.levels) {
     if (level.kind === 'basement') continue;
     for (const edges of footprintEdges(d, level.id, st)) {
@@ -140,8 +119,6 @@ export function applyRoofStyle(d: PlanData, style: RoofStyle, pitch: number, rs:
       const ys = edges.map((e) => e.a.y);
       const halfDepth = Math.min(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) / 2;
       const ends = wingEnds(edges);
-      const T = verticalThickness(rs.roofThickness, rs.roofPitch);
-      const startAt = (e: FootEdge, w: Wall, inset: number, lowerPitch: number): number => Math.round(upperBase(st, e, w) + T + (inset * lowerPitch) / 12);
       // Shed: the longest back-facing edge is the high wall.
       let high: FootEdge | null = null;
       if (style === 'shed') {
@@ -160,7 +137,7 @@ export function applyRoofStyle(d: PlanData, style: RoofStyle, pitch: number, rs:
               setRoof(w, end ? { gable: true } : pitch !== rs.roofPitch ? { pitch } : null);
               break;
             case 'dutch':
-              setRoof(w, end ? { dutch: true, upperStart: startAt(e, w, Math.min(halfDepth * 0.4, 72), pitch) } : pitch !== rs.roofPitch ? { pitch } : null);
+              setRoof(w, end ? { dutch: true, upperStart: startAt(w, Math.min(halfDepth * 0.4, 72), pitch) } : pitch !== rs.roofPitch ? { pitch } : null);
               break;
             case 'shed': {
               const hd = edir(high!);
@@ -173,12 +150,12 @@ export function applyRoofStyle(d: PlanData, style: RoofStyle, pitch: number, rs:
             }
             case 'gambrel': {
               const lower = Math.min(24, Math.max(16, pitch * 3));
-              setRoof(w, end ? { gable: true } : { pitch: lower, upperPitch: pitch, upperStart: startAt(e, w, Math.max(24, halfDepth * 0.3), lower) });
+              setRoof(w, end ? { gable: true } : { pitch: lower, upperPitch: pitch, upperStart: startAt(w, Math.max(24, halfDepth * 0.3), lower) });
               break;
             }
             case 'mansard': {
               const lower = 24;
-              setRoof(w, { pitch: lower, upperPitch: Math.min(pitch, 4), upperStart: startAt(e, w, Math.min(48, Math.max(18, halfDepth * 0.2)), lower) });
+              setRoof(w, { pitch: lower, upperPitch: Math.min(pitch, 4), upperStart: startAt(w, Math.min(48, Math.max(18, halfDepth * 0.2)), lower) });
               break;
             }
             case 'saltbox': {
@@ -193,5 +170,11 @@ export function applyRoofStyle(d: PlanData, style: RoofStyle, pitch: number, rs:
         }
       }
     }
+  }
+  if (!raked.size) return;
+  const bearing = roofBearings(d, st);
+  for (const [w, rise] of raked) {
+    const top = bearing.get(w.id);
+    if (top !== undefined && typeof w.roof?.upperStart === 'number') w.roof.upperStart = Math.round(top + rise);
   }
 }

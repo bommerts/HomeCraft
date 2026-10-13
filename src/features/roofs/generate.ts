@@ -36,6 +36,8 @@ export interface RoofEdge {
   /** Scheduled pitch changes (absolute heights); pitch 0 = becomes vertical (Dutch gable). */
   changes: { t: number; pitch: number }[];
   wallIds: string[];
+  /** Top of the wall (or the gable's wall) under the edge, above its floor, that the roof bears on; none along an upper floor. */
+  top?: number;
 }
 
 const MIN_PITCH = 0.25;
@@ -242,9 +244,10 @@ function edgeFor(a: Vec2, b: Vec2, level: Level, walls: Wall[], upper: Vec2[][],
       base,
       changes: upperPitch ? [{ t: startAt, pitch: upperPitch }] : [],
       wallIds,
+      top: height,
     };
   }
-  if (dir.shedHigh) return { a, b, kind: 'shed', pitch: rs.roofPitch, overhang: dir.overhang ?? rs.eaveOverhang, base, changes: [], wallIds };
+  if (dir.shedHigh) return { a, b, kind: 'shed', pitch: rs.roofPitch, overhang: dir.overhang ?? rs.eaveOverhang, base, changes: [], wallIds, top: height };
   const pitch = typeof dir.pitch === 'number' && dir.pitch >= 0 ? dir.pitch : rs.roofPitch;
   const changes = dir.dutch ? [{ t: startAt, pitch: 0 }] : upperPitch ? [{ t: startAt, pitch: upperPitch }] : [];
   if (rs.sameHeight) {
@@ -252,14 +255,14 @@ function edgeFor(a: Vec2, b: Vec2, level: Level, walls: Wall[], upper: Vec2[][],
     // plane gets a shorter or longer overhang so all eaves line up.
     const sameEave = pitch > 0.01 && rs.roofPitch > 0.01 ? Math.min(2, Math.max(0.25, rs.roofPitch / pitch)) : 1;
     const overhang = dir.overhang ?? rs.eaveOverhang * sameEave;
-    return { a, b, kind: 'eave', pitch, overhang, base, changes, wallIds };
+    return { a, b, kind: 'eave', pitch, overhang, base, changes, wallIds, top: height };
   }
   // "Same Height Eaves": the overhang stays, the plane moves up or down so its
   // eave is at the height of a default plane's eave.
   const overhang = dir.overhang ?? rs.eaveOverhang;
   const eave = base - (rs.roofPitch / 12) * rs.eaveOverhang;
   const moved = eave + (pitch / 12) * overhang;
-  return { a, b, kind: 'eave', pitch, overhang, base: Math.round(moved * 1e4) / 1e4, changes, wallIds };
+  return { a, b, kind: 'eave', pitch, overhang, base: Math.round(moved * 1e4) / 1e4, changes, wallIds, top: height };
 }
 
 const moving = (e: RoofEdge): boolean => e.kind === 'eave';
@@ -917,23 +920,27 @@ function exteriorHole(st: PlanStore, r: { center: Vec2[]; inner: Vec2[]; wallIds
   return out;
 }
 
-/**
- * The automatic roof for a whole plan (every level), with stable ids
- * derived from the walls that carry each plane.
- */
-export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] {
-  const st = store ?? storeFor(d);
-  const rs = roofSettings(d.settings);
-  const out: RoofPlane[] = [];
-  const used = new Set<string>();
-  const top = wallTops(st);
+/** What the automatic roof of one level is built from. */
+interface LevelRoof {
+  level: Level;
+  /** The level's walls that can carry a roof. */
+  walls: Wall[];
+  /** Footprints of the level above: roof edges along them do not move. */
+  upper: Vec2[][];
+  bumps: GableBump[];
+  regions: Region[];
+}
+
+/** The levels the automatic roof covers, with their footprint regions, walls and Gable/Roof Line bumps. */
+function levelRoofs(d: PlanData, st: PlanStore, rs: RoofSettings, top: WallTop): LevelRoof[] {
   // Ignore Top Floor: the roof bears on the walls of the floor below the top living floor.
   let levels = d.levels;
   if (rs.ignoreTopFloor) {
     const living = levels.filter((l) => l.kind !== 'basement' && st.footprints(l.id).length);
-    const top = living.length > 1 ? living[living.length - 1] : null;
-    if (top) levels = levels.slice(0, levels.indexOf(top));
+    const topFloor = living.length > 1 ? living[living.length - 1] : null;
+    if (topFloor) levels = levels.slice(0, levels.indexOf(topFloor));
   }
+  const out: LevelRoof[] = [];
   for (let li = 0; li < levels.length; li++) {
     const level = levels[li];
     if (level.kind === 'basement') continue;
@@ -956,7 +963,59 @@ export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] 
     // Gable/Roof Lines add their cross gables to the footprint.
     const bumps = gableBumps((d.gableLines ?? []).filter((g) => g.levelId === level.id), F, walls, level.height, rs, top);
     const Fb = bumps.length ? unionPolygons([...F, ...bumps.map((b) => b.rect)]) : F;
-    for (const region of regionsOf(Fb.length ? Fb : F, [...Fa, ...ext])) {
+    out.push({ level, walls, upper: Fa, bumps, regions: regionsOf(Fb.length ? Fb : F, [...Fa, ...ext]) });
+  }
+  return out;
+}
+
+/**
+ * The wall top (above its floor) the automatic roof bears on over each wall,
+ * by wall id. Collinear roof edges merge pair by pair in loop order and the
+ * longer one's bearing wins (tidyEdges), so over a raked wall it is the top
+ * where one stretch under the merged edge starts, the same whether the wall
+ * is kept whole at its T's or split there. A wall under several roof edges
+ * takes the one over most of it.
+ */
+export function roofBearings(d: PlanData, store?: PlanStore): Map<string, number> {
+  const st = store ?? storeFor(d);
+  const rs = roofSettings(d.settings);
+  const top = wallTops(st);
+  const out = new Map<string, number>();
+  const most = new Map<string, number>();
+  for (const { level, walls, upper, bumps, regions } of levelRoofs(d, st, rs, top)) {
+    const byId = new Map(walls.map((w) => [w.id, w]));
+    for (const loop of regions.flatMap((r) => [r.outer, ...r.holes])) {
+      for (const e of tidyEdges(loop.map((a, i) => edgeFor(a, loop[(i + 1) % loop.length], level, walls, upper, rs, bumps, top)), rs.minAlcove)) {
+        if (e.top === undefined) continue;
+        const u = dirOf(e);
+        for (const id of e.wallIds) {
+          const w = byId.get(id);
+          if (!w) continue;
+          // How much of the wall the edge runs along.
+          const [p, q] = [dot(sub(w.a, e.a), u), dot(sub(w.b, e.a), u)];
+          const over = Math.min(len(e), Math.max(p, q)) - Math.max(0, Math.min(p, q));
+          if (over <= (most.get(id) ?? -Infinity)) continue;
+          most.set(id, over);
+          out.set(id, e.top);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * The automatic roof for a whole plan (every level), with stable ids
+ * derived from the walls that carry each plane.
+ */
+export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] {
+  const st = store ?? storeFor(d);
+  const rs = roofSettings(d.settings);
+  const out: RoofPlane[] = [];
+  const used = new Set<string>();
+  const top = wallTops(st);
+  for (const { level, walls, upper: Fa, bumps, regions } of levelRoofs(d, st, rs, top)) {
+    for (const region of regions) {
       let res = roofRegion(region, level, walls, Fa, rs, bumps, top);
       if (!res.ok) {
         // Fall back to a plain hip roof at the default pitch if the directives produce something invalid.

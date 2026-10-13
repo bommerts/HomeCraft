@@ -23,7 +23,7 @@ import { fakeCtx } from '../ceilings/test-kit';
 import { wallHooks } from '../walls/index';
 import { exteriorMaterialId, roofWallProfile } from './build3d';
 import { topOfPlate } from './planespec';
-import { applyRoofStyle, STYLE_OPTIONS } from './styles';
+import { applyRoofStyle, STYLE_OPTIONS, type RoofStyle } from './styles';
 import { roofSettings } from './types';
 
 // The roofs feature adds its wall hook in init: walls under a roof edge rise to the roof.
@@ -112,6 +112,74 @@ describe('roofs on whole walls at T-junctions', () => {
       const { split, whole } = await bothForms(raked, { registries: false });
       for (const s of [split, whole]) s.commit((d) => applyRoofStyle(d, style.value, 8, roofSettings(d.settings)));
       expect(planes(whole), style.value).toEqual(planes(split));
+    }
+  });
+
+  it('starts upper pitches over a raked wall teed at several points where the roof bears on it', async () => {
+    // A box whose top wall is raked from 96" up to `high`, with interior walls teeing into it at `tees`. The
+    // split form's planes are the ones the roof styles made before whole walls (each piece its own start).
+    const box = (width: number, depth: number, tees: number[], high: number) => (): PlanData => {
+      const d = emptyPlan();
+      const P = (x: number, y: number) => ({ x, y });
+      addWall(d, 'L1', P(0, 0), P(width, 0), 6, 96, { heightB: high } as Partial<Wall>);
+      addWall(d, 'L1', P(width, 0), P(width, depth), 6, 96);
+      addWall(d, 'L1', P(width, depth), P(0, depth), 6, 96);
+      addWall(d, 'L1', P(0, depth), P(0, 0), 6, 96);
+      for (const x of tees) addWall(d, 'L1', P(x, 0), P(x, depth), 4.5, 96);
+      return d;
+    };
+    const cases: { plan: () => PlanData; style: RoofStyle; planes: string[] }[] = [
+      {
+        plan: box(240, 180, [100, 140], 144),
+        style: 'gambrel',
+        planes: [
+          'L1 -15.00,-7.50 255.00,-7.50 255.00,25.11 -15.00,25.11 p24 up0.00,1.00 h133.78',
+          'L1 -15.00,154.89 -15.00,69.00 255.00,69.00 255.00,154.89 p8 up0.00,-1.00 h162',
+          'L1 -15.00,154.89 255.00,154.89 255.00,187.50 -15.00,187.50 p24 up0.00,-1.00 h105.78',
+          'L1 -15.00,25.11 255.00,25.11 255.00,69.00 -15.00,69.00 p8 up0.00,1.00 h190',
+        ],
+      },
+      {
+        plan: box(240, 180, [100, 140], 192),
+        style: 'gambrel',
+        planes: [
+          'L1 -15.00,-7.50 255.00,-7.50 255.00,25.11 -15.00,25.11 p24 up0.00,1.00 h161.78',
+          'L1 -15.00,154.89 -15.00,48.00 255.00,48.00 255.00,154.89 p8 up0.00,-1.00 h162',
+          'L1 -15.00,154.89 255.00,154.89 255.00,187.50 -15.00,187.50 p24 up0.00,-1.00 h105.78',
+          'L1 -15.00,25.11 255.00,25.11 255.00,48.00 -15.00,48.00 p8 up0.00,1.00 h218',
+        ],
+      },
+      {
+        plan: box(240, 180, [90, 130, 170], 144),
+        style: 'mansard',
+        planes: [
+          'L1 -7.50,-16.50 15.61,6.61 15.61,164.39 -7.50,187.50 p24 up1.00,0.00 h105.78',
+          'L1 -7.50,187.50 15.61,164.39 224.39,164.39 247.50,187.50 p24 up0.00,-1.00 h105.78',
+          'L1 1.50,-7.50 238.50,-7.50 224.39,6.61 170.39,15.61 69.61,15.61 15.61,6.61 p24 up0.00,1.00 h123.78',
+          'L1 117.00,63.00 123.00,63.00 224.39,164.39 15.61,164.39 p4 up0.00,-1.00 h143',
+          'L1 117.00,63.00 15.61,164.39 15.61,6.61 69.61,15.61 p4 up1.00,0.00 h143',
+          'L1 117.00,63.00 69.61,15.61 170.39,15.61 123.00,63.00 p4 up0.00,1.00 h161',
+          'L1 123.00,63.00 170.39,15.61 224.39,6.61 224.39,164.39 p4 up-1.00,0.00 h143',
+          'L1 224.39,164.39 224.39,6.61 247.50,-16.50 247.50,187.50 p24 up-1.00,0.00 h105.78',
+        ],
+      },
+      {
+        // The raked wall is the end of a deep box: a Dutch gable over it.
+        plan: box(180, 300, [50, 110], 144),
+        style: 'dutch',
+        planes: [
+          'L1 -16.50,-79.67 78.33,46.77 90.00,46.77 90.00,252.57 34.83,252.57 -16.50,321.00 p8 up1.00,0.00 h105.78',
+          'L1 -16.50,321.00 34.83,252.57 145.17,252.57 196.50,321.00 p6 up0.00,-1.00 h105.78',
+          'L1 101.67,46.77 196.50,-79.67 196.50,321.00 145.17,252.57 90.00,252.57 90.00,46.77 p8 up-1.00,0.00 h105.78',
+          'L1 101.67,46.77 78.33,46.77 27.50,-21.00 152.50,-21.00 p6 up0.00,1.00 h135.12',
+        ],
+      },
+    ];
+    for (const c of cases) {
+      const { split, whole } = await bothForms(c.plan, { registries: false });
+      for (const s of [split, whole]) s.commit((d) => applyRoofStyle(d, c.style, 8, roofSettings(d.settings)));
+      expect(planes(split), c.style).toEqual(c.planes);
+      expect(planes(whole), c.style).toEqual(c.planes);
     }
   });
 
