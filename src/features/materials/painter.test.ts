@@ -110,20 +110,31 @@ describe('painter scopes', () => {
   });
 
   it('Room scope without matching only takes the clicked kind of surface', () => {
-    const store = twoRooms(addSplitWall);
-    const index = indexFor(store);
-    const a = roomAt(store, 60, 72);
-    const sides = wallSidesFacing(store.wallsOn('L1'), a);
-    // One wall side already shows a different material: without matching it is repainted too.
-    index.set(sides[1], { material: 'paint-red', levelId: 'L1' });
-    expect(scopeSurfaces(store, index, { surface: `${a.id}:floor`, levelId: 'L1' }, 'room', false)).toEqual([`${a.id}:floor`]);
-    expect(scopeSurfaces(store, index, { surface: `${a.id}:ceiling`, levelId: 'L1' }, 'room', false)).toEqual([`${a.id}:ceiling`]);
-    const walls = scopeSurfaces(store, index, { surface: sides[0], levelId: 'L1', at: { x: 60, y: 72 } }, 'room', false);
-    expect(new Set(walls)).toEqual(new Set(sides));
-    // With matching, the differently painted side is left alone, and floors/ceilings never join a wall click.
-    const matched = scopeSurfaces(store, index, { surface: sides[0], levelId: 'L1', at: { x: 60, y: 72 } }, 'room', true);
-    expect(matched).not.toContain(sides[1]);
-    expect(matched.some((k) => k.endsWith(':floor') || k.endsWith(':ceiling'))).toBe(false);
+    // Walls split at the T, or whole there: the room's sections of the sides facing both rooms.
+    for (const [form, add] of [
+      ['split', addSplitWall],
+      ['whole', addWall],
+    ] as const) {
+      const store = twoRooms(add);
+      const index = indexFor(store);
+      const a = roomAt(store, 60, 72);
+      const sides = wallSidesFacing(store.wallsOn('L1'), a);
+      const faces = roomFaceKeys(store, a);
+      // One wall side already shows a different material (whole, the front wall's side facing both rooms).
+      index.set(sides[1], { material: 'paint-red', levelId: 'L1' });
+      const red = faces.filter((k) => k === sides[1] || k.startsWith(`${sides[1]}@`));
+      expect({ form, red }).toEqual({ form, red: [form === 'split' ? sides[1] : `${sides[1]}@${a.id}`] });
+      expect(scopeSurfaces(store, index, { surface: `${a.id}:floor`, levelId: 'L1' }, 'room', false)).toEqual([`${a.id}:floor`]);
+      expect(scopeSurfaces(store, index, { surface: `${a.id}:ceiling`, levelId: 'L1' }, 'room', false)).toEqual([`${a.id}:ceiling`]);
+      // Without matching it is repainted too.
+      const walls = scopeSurfaces(store, index, { surface: sides[0], levelId: 'L1', at: { x: 60, y: 72 } }, 'room', false);
+      expect({ form, keys: new Set(walls) }).toEqual({ form, keys: new Set(faces) });
+      if (form === 'split') expect(new Set(walls)).toEqual(new Set(sides));
+      // With matching, the differently painted side is left alone, and floors/ceilings never join a wall click.
+      const matched = scopeSurfaces(store, index, { surface: sides[0], levelId: 'L1', at: { x: 60, y: 72 } }, 'room', true);
+      expect({ form, keys: new Set(matched) }).toEqual({ form, keys: new Set(faces.filter((k) => !red.includes(k))) });
+      expect(matched.some((k) => k.endsWith(':floor') || k.endsWith(':ceiling'))).toBe(false);
+    }
   });
 
   it('Room scope with matching takes the room’s moldings showing the clicked material', () => {
