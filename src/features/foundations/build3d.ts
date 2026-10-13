@@ -3,8 +3,8 @@
 // monolithic slab with thickened edges, garage slabs, and pier foundations.
 
 import type * as THREE from 'three';
-import { computeWallOutlines, dot, norm, pointInPolygon, polygonArea, sub, type Vec2, type WallOutline } from '../../core/geometry';
-import type { Level, PlanData, PlanStore, Wall } from '../../core/model';
+import { computeWallOutlines, detectFaces, dot, norm, pointInPolygon, polygonArea, sub, type Vec2, type WallOutline } from '../../core/geometry';
+import { definesRooms, type Level, type PlanData, type PlanStore, type Wall } from '../../core/model';
 import type { Build3DContext, EntityRef, MeshMeta } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
 import { gradeOf } from '../../core/shared';
@@ -115,9 +115,13 @@ export interface OutsideSpan {
  * pieces of a wall split there.
  */
 export function outsideSides(store: PlanStore, w: Wall): OutsideSpan[] {
-  const rooms = store.rooms(w.levelId);
+  return spansOutside(store.rooms(w.levelId), levelTees(store, w.levelId).get(w.id), w);
+}
+
+/** outsideSides with the rooms of a level (their centerline polygons) and the T offsets along w given. */
+function spansOutside(rooms: { center: Vec2[] }[], tees: number[] | undefined, w: Wall): OutsideSpan[] {
   const { u, n } = wallFrame(w);
-  const spans = stretchSpans(w, levelTees(store, w.levelId).get(w.id));
+  const spans = stretchSpans(w, tees);
   const off = w.thickness / 2 + 3;
   return spans.map(([s0, s1]) => {
     const mid = spans.length === 1 ? { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 } : { x: w.a.x + (u.x * (s0 + s1)) / 2, y: w.a.y + (u.y * (s0 + s1)) / 2 };
@@ -130,9 +134,28 @@ export function outsideSides(store: PlanStore, w: Wall): OutsideSpan[] {
 
 /** Which face of a wall is outside the level's rooms (that of its longest stretch with one): 1 = left, -1 = right, 0 = both/neither. */
 export function outsideSide(store: PlanStore, w: Wall): number {
+  return longestSide(outsideSides(store, w));
+}
+
+function longestSide(spans: OutsideSpan[]): number {
   let best: OutsideSpan | null = null;
-  for (const sp of outsideSides(store, w)) if (sp.side && (!best || sp.s1 - sp.s0 > best.s1 - best.s0)) best = sp;
+  for (const sp of spans) if (sp.side && (!best || sp.s1 - sp.s0 > best.s1 - best.s0)) best = sp;
   return best?.side ?? 0;
+}
+
+/**
+ * The plan direction a foundation wall's footing is moved toward in plan `d`
+ * (footingShift's, with the rooms found from `d` itself, so it works inside
+ * a commit): the wall's inside, its right side where neither face (or both)
+ * is outside the rooms.
+ */
+export function footingSideIn(d: PlanData, w: Wall): Vec2 {
+  const walls = d.walls.filter((x) => x.levelId === w.levelId);
+  const roomWalls = walls.filter(definesRooms);
+  const rooms = roomWalls.length < 3 ? [] : detectFaces(roomWalls).rooms;
+  const inside = -(longestSide(spansOutside(rooms, teeOffsets(walls).get(w.id), w)) || 1);
+  const { n } = wallFrame(w);
+  return { x: n.x * inside, y: n.y * inside };
 }
 
 /** Top of the sill plates / concrete of a foundation wall. */

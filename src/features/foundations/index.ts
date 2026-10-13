@@ -11,7 +11,7 @@
 
 import type { App } from '../../core/app';
 import type { Vec2 } from '../../core/geometry';
-import { migrationSourceVersion, registerWallMergeSpec, type PlanData, type Wall } from '../../core/model';
+import { migrationSourceVersion, registerWallMergeCheck, registerWallMergeSpec, type PlanData, type Wall } from '../../core/model';
 import {
   registerBuilder3D,
   registerCommand,
@@ -35,7 +35,7 @@ import {
 } from '../../core/registry';
 import { gradeOf } from '../../core/shared';
 import { formatLength } from '../../core/units';
-import { buildFoundation, buildFoundationWall } from './build3d';
+import { buildFoundation, buildFoundationWall, footingSideIn } from './build3d';
 import { drawFoundation, drawFoundationWall } from './draw2d';
 import { foundationEstimate, sillSize } from './estimate';
 import { chainWallTool } from './chain';
@@ -51,6 +51,7 @@ import {
   foundationLevel,
   foundationOf,
   gradeFor,
+  hasFooting,
   levelHeightFor,
   usesLevel,
   wallSill,
@@ -124,6 +125,18 @@ registerNormalizer((d) => {
 // per straight run through a T, wholeRuns): merged further, they would only
 // be rebuilt (with new ids) after every edit.
 registerWallMergeSpec((w) => (w.foundationAuto ? false : undefined));
+
+// A footing moved off its wall's centre goes toward the wall's inside, its right side where neither face (or both)
+// is outside the rooms (footingShift): walls whose footings go opposite ways (one turned around to merge, with no
+// outside face to fix its side) stay apart, so no footing crosses to the other face.
+registerWallMergeCheck((d, kept, other) => {
+  if (kept.kind !== 'foundation') return true;
+  const f = foundationOf(d);
+  if (!hasFooting(kept, f) || Math.abs(footingOffsetOf(kept, f, d.wallTypes)) < 1e-9) return true;
+  const a = footingSideIn(d, kept);
+  const b = footingSideIn(d, other);
+  return a.x * b.x + a.y * b.y > 0;
+});
 
 // ---------------------------------------------------------------------------
 // Foundation walls

@@ -23,6 +23,7 @@ import type { CornerTrim } from '../moldings/corner-trim';
 import type { StoredMember } from '../framing/objects';
 import { dimPoints } from '../annotations/data';
 import { mullComponents } from '../door-window-library/mulled';
+import { footingShift } from '../foundations/build3d';
 import { sideInfo } from '../door-window-library/resolve';
 import { applyWallResize, dimWallResize } from '../annotations/dim-entity';
 import { roomFaceKey } from '../rooms/faces';
@@ -636,6 +637,33 @@ describe('what features keep by wall id goes with the merged wall', () => {
       t.app.store.commit((x) => requestWallMerge(x, 'L1', P(120, y)));
       expect(t.app.store.wall('w2'), where).toBeUndefined();
       expect(all(t), where).toEqual(before);
+    }
+  });
+
+  it('keeps a foundation wall’s footing on the side it is moved to', async () => {
+    const fw = (id: string, a: Vec2, b: Vec2): Wall => wall(id, a, b, { kind: 'foundation', footingOffset: 4 } as Partial<Wall>);
+    const box = [fw('o2', P(240, -120), P(240, 120)), fw('o3', P(240, 120), P(0, 120)), fw('o4', P(0, 120), P(0, -120))];
+    // The plan direction each part of the line is moved toward, at x = 60 and 180.
+    const shifts = (t: TestEditor, y: number): string[] =>
+      [60, 180].map((x) => {
+        const w = t.app.store.wallsOn('L1').find((v) => v.a.y === y && v.b.y === y && Math.min(v.a.x, v.b.x) < x && Math.max(v.a.x, v.b.x) > x)!;
+        return ptKey(footingShift(t.app.store, w));
+      });
+    // w1 (0..120) and w2: running the same way, or w2 back from 240 (turned around to merge), free-standing or the top of a room.
+    for (const [turned, room, merges] of [
+      [false, false, true],
+      [true, false, false],
+      [true, true, true],
+    ] as const) {
+      const d = emptyPlan();
+      const y = room ? -120 : 0;
+      d.walls = [...(room ? box : []), fw('w1', P(0, y), P(120, y)), turned ? fw('w2', P(240, y), P(120, y)) : fw('w2', P(120, y), P(240, y))];
+      const t = await editor('select', d);
+      const before = shifts(t, y);
+      t.app.store.commit((x) => requestWallMerge(x, 'L1', P(120, y)));
+      const why = JSON.stringify({ turned, room });
+      expect(t.app.store.wallsOn('L1').filter((w) => w.a.y === y && w.b.y === y), why).toHaveLength(merges ? 1 : 2);
+      expect(shifts(t, y), why).toEqual(before);
     }
   });
 
