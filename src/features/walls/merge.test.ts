@@ -26,7 +26,7 @@ import { mullComponents } from '../door-window-library/mulled';
 import { footingShift } from '../foundations/build3d';
 import { sideInfo } from '../door-window-library/resolve';
 import { applyWallResize, dimWallResize } from '../annotations/dim-entity';
-import { roomFaceKey } from '../rooms/faces';
+import { faceSpans, paintedFace, roomFaceKey } from '../rooms/faces';
 import { importDefaults, resetSettings } from '../templates/defaults-ui';
 import { moveWallEnd } from './anchors';
 import { resizedEnds } from './data';
@@ -46,6 +46,7 @@ async function editor(tool = 'wall', plan?: PlanData): Promise<TestEditor> {
   return t;
 }
 
+const faceSpansOf = (s: PlanStore, w: Wall): ReturnType<typeof faceSpans> => faceSpans(s, w, 'left');
 const wallsAt = (t: TestEditor, y: number): Wall[] => t.app.store.wallsOn(t.app.levelId).filter((w) => w.a.y === y && w.b.y === y);
 
 describe('drawing a wall on in line with another', () => {
@@ -491,6 +492,73 @@ describe('paint on one room’s part of a side (sections)', () => {
       expect(wallsAt(t, 0).map((w) => [w.id, w.a, w.b]), String(turned)).toEqual([['A', P(0, 0), P(360, 0)]]);
       expect(sections(t), String(turned)).toEqual({ 'A:left@r1': 'paint-green', 'A:left@r2': 'paint-blue', 'A:left@r3': 'paint-red' });
     }
+  });
+});
+
+describe('paint on part of a side, by the room it faces, as walls are broken and joined again', () => {
+  /** A 40' x 20' box whose top wall (0,0)-(480,0) meets a wall from the top to the bottom at x = 240: rooms rL and rR. */
+  function box(): PlanData {
+    const d = emptyPlan();
+    d.walls = [
+      wall('T', P(0, 0), P(480, 0)),
+      wall('R', P(480, 0), P(480, 240)),
+      wall('B', P(480, 240), P(0, 240)),
+      wall('L', P(0, 240), P(0, 0)),
+      wall('S', P(240, 0), P(240, 240), { thickness: 4.5 }),
+    ];
+    d.roomTags = [
+      { id: 'rL', levelId: 'L1', at: P(120, 120) },
+      { id: 'rR', levelId: 'L1', at: P(360, 120) },
+    ];
+    return d;
+  }
+  /** Paint a room's part of the top walls' inside (+y, their left side), by the key the Material Painter writes. */
+  const paint = (t: TestEditor, room: string, m: string): void => {
+    const s = t.app.store;
+    s.commit((d) => {
+      for (const w of wallsAt(t, 0)) if (faceSpansOf(s, w).some((sp) => sp.room?.id === room)) d.materials[roomFaceKey(s, w, 'left', room)] = m;
+    });
+  };
+  /** What the inside of the top shows every 30", by room. */
+  const shown = (t: TestEditor): string[] =>
+    [...Array(16).keys()].map((i) => {
+      const x = 15 + i * 30;
+      const w = wallsAt(t, 0).find((v) => Math.min(v.a.x, v.b.x) < x && Math.max(v.a.x, v.b.x) > x)!;
+      const sp = faceSpansOf(t.app.store, w).find((f) => {
+        const s = Math.abs(x - w.a.x);
+        return f.f0 <= s && f.f1 >= s;
+      });
+      return `${x} ${sp?.room?.id} ${paintedFace(t.app.store.data, w.id, 'left', sp?.room?.id ?? null) ?? '-'}`;
+    });
+  const breakAt = (t: TestEditor, x: number): void => t.app.store.commit((d) => void splitWall(d, d.walls.find((w) => w.id === 'T')!, P(x, 0)));
+  const join = (t: TestEditor, x: number): void => t.app.store.commit((d) => requestWallMerge(d, 'L1', P(x, 0)));
+
+  it('removes a break painted before or after it was made (dragged away and back), each room’s part keeping its paint', async () => {
+    for (const order of ['break, paint', 'paint, break']) {
+      const t = await editor('select', box());
+      if (order === 'break, paint') breakAt(t, 120);
+      paint(t, 'rL', 'paint-red');
+      if (order === 'paint, break') breakAt(t, 120);
+      expect(wallsAt(t, 0), order).toHaveLength(2);
+      const before = shown(t);
+      expect(before.filter((x) => x.endsWith('paint-red')), order).toHaveLength(8);
+      join(t, 120);
+      expect(wallsAt(t, 0), order).toHaveLength(1);
+      expect(shown(t), order).toEqual(before);
+    }
+  });
+
+  it('removes a break made at a T after a room on one side is painted again', async () => {
+    const t = await editor('select', box());
+    paint(t, 'rL', 'paint-red');
+    paint(t, 'rR', 'paint-blue');
+    breakAt(t, 240);
+    paint(t, 'rL', 'paint-green');
+    const before = shown(t);
+    expect(before.filter((x) => x.endsWith('paint-green'))).toHaveLength(8);
+    join(t, 240);
+    expect(wallsAt(t, 0)).toHaveLength(1);
+    expect(shown(t)).toEqual(before);
   });
 });
 

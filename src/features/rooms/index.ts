@@ -62,61 +62,77 @@ registerNormalizer((d) => {
   }
 });
 
-// Collinear walls merging (Auto Merge Collinear Walls) compare their painted faces, but their sections only per pair:
-// each is one room's part of a side, and the merged wall's side faces the rooms of both, so the walls merge when each
-// room's part of the merged side shows what it showed on each wall (the section's paint, else the side's), and a
-// section of a room only one wall faces is that wall's alone. The dropped wall's sections go to the merged wall.
+// Collinear walls merging (Auto Merge Collinear Walls) compare their sides' paint only per pair, by what each room's
+// part of a side shows (its section's paint, else the side's): one wall's side may be painted as a whole and the
+// other's by sections (as the Material Painter paints a side looking into one room, or into several), and the merged
+// wall's side faces the rooms of both. They merge when each room both walls face shows the same on each; a room only
+// one wall faces keeps what it showed there, and a section of a room a wall does not face (left on a piece of a wall
+// divided at a T) is ignored.
 registerWallMergeSpec((_w, spec) => {
   const slots = spec.materials as Record<string, string> | undefined;
   if (!slots) return;
-  const rest = Object.fromEntries(Object.entries(slots).filter(([slot]) => !/^(left|right)@/.test(slot)));
+  const rest = Object.fromEntries(Object.entries(slots).filter(([slot]) => !/^(left|right)(@|$)/.test(slot)));
   if (Object.keys(rest).length) spec.materials = rest;
   else delete spec.materials;
 });
 registerWallMergeCheck((d, kept, other, turned) => {
   // Sides as the merged wall runs: a wall to be turned around has its left on the merged wall's right.
   const own = (w: Wall, side: WallSide): WallSide => (w !== turned ? side : side === 'left' ? 'right' : 'left');
-  const parts = new Map<string, { side: WallSide; room: string }>();
-  for (const k of Object.keys(d.materials)) {
-    const s = parseSection(k);
-    const w = s?.wallId === kept.id ? kept : s?.wallId === other.id ? other : null;
-    if (!s || !w) continue;
-    const side = own(w, s.side);
-    const room = k.slice(k.indexOf('@') + 1);
-    parts.set(`${side}@${room}`, { side, room });
-  }
-  if (!parts.size) return true;
-  const section = (w: Wall, side: WallSide, room: string): string | undefined => d.materials[`${w.id}:${own(w, side)}@${room}`];
-  const shown = (w: Wall, side: WallSide, room: string): string | undefined => section(w, side, room) ?? d.materials[`${w.id}:${own(w, side)}`];
-  let facing: ((w: Wall) => SideRooms) | null = null;
-  for (const { side, room } of parts.values()) {
-    if (shown(kept, side, room) === shown(other, side, room)) continue;
-    const mine = section(kept, side, room);
-    if (mine !== undefined && section(other, side, room) !== undefined) return false;
-    // Only one wall painted that room's part: the other's part would take its paint if it faces that room too.
-    const bare = mine === undefined ? kept : other;
-    facing ??= sideRooms(d, kept.levelId);
-    if (facing(bare)[own(bare, side)].has(room)) return false;
+  const plain = (w: Wall, side: WallSide): string | undefined => d.materials[`${w.id}:${own(w, side)}`];
+  const ids = new Set([kept.id, other.id]);
+  const sections = Object.keys(d.materials).some((k) => ids.has(parseSection(k)?.wallId ?? ''));
+  if (!sections && plain(kept, 'left') === plain(other, 'left') && plain(kept, 'right') === plain(other, 'right')) return true;
+  const facing = sideRooms(d, kept.levelId);
+  const [fk, fo] = [facing(kept), facing(other)];
+  for (const side of ['left', 'right'] as const) {
+    const rk = fk[own(kept, side)];
+    const ro = fo[own(other, side)];
+    const shown = (w: Wall, room: string): string | undefined => d.materials[`${w.id}:${own(w, side)}@${room}`] ?? plain(w, side);
+    for (const room of rk) if (ro.has(room) && shown(kept, room) !== shown(other, room)) return false;
+    const [pk, po] = [plain(kept, side), plain(other, side)];
+    if (pk === po) continue;
+    // The merged side keeps the rooms' paint as sections (see the merge hook): a room with no tag can have none.
+    if (po !== undefined && [...ro].some((room) => room === '' && !rk.has(room))) return false;
+    if (po === undefined && rk.has('')) return false;
   }
   return true;
 });
 registerWallMergeHook((d, m) => {
-  for (const [k, mat] of Object.entries(d.materials)) {
-    const s = parseSection(k);
-    if (!s || s.wallId !== m.droppedId) continue;
-    d.materials[`${m.kept.id}${k.slice(m.droppedId.length)}`] ??= mat;
+  const L = dist(m.kept.a, m.kept.b);
+  const facing = sideRooms(d, m.kept.levelId);
+  // The rooms each part of the merged wall faces: the kept wall's (before the joint) and the dropped wall's.
+  const [fk, fd] = [facing(m.kept, 0, m.shift), facing(m.kept, m.shift, L)];
+  const key = (id: string, side: WallSide, room?: string): string => `${id}:${side}${room === undefined ? '' : `@${room}`}`;
+  for (const side of ['left', 'right'] as const) {
+    const pk = d.materials[key(m.kept.id, side)];
+    const pd = d.materials[key(m.droppedId, side)];
+    const set = (room: string, mat: string | undefined): void => {
+      if (mat === undefined) delete d.materials[key(m.kept.id, side, room)];
+      else d.materials[key(m.kept.id, side, room)] = mat;
+    };
+    // A room only the dropped wall faced shows what it showed there: its section, else its side's paint (a section
+    // of the kept wall's for that room was left from a division).
+    for (const room of fd[side]) {
+      if (room === '' || fk[side].has(room)) continue;
+      set(room, d.materials[key(m.droppedId, side, room)] ?? (pd !== pk ? pd : undefined));
+    }
+    // The dropped wall's side was not painted as a whole: the kept wall's side paint stays on its own rooms only.
+    if (pd === undefined && pk !== undefined) {
+      for (const room of fk[side]) if (room !== '' && d.materials[key(m.kept.id, side, room)] === undefined) set(room, pk);
+      delete d.materials[key(m.kept.id, side)];
+    }
   }
 });
 
 type SideRooms = Record<WallSide, Set<string>>;
 
 /**
- * The rooms each side of a level's walls looks into along its stretches,
- * from the plan alone (as PlanStore.wallStretches), by what sections are
- * keyed by: a room's tag id, OUTSIDE for no room ('' for a room with no
- * tag, which no section names).
+ * The rooms each side of a level's walls looks into along its stretches
+ * (between s0 and s1 along it from end a, when given), from the plan alone
+ * (as PlanStore.wallStretches), by what sections are keyed by: a room's tag
+ * id, OUTSIDE for no room ('' for a room with no tag, which no section names).
  */
-function sideRooms(d: PlanData, levelId: string): (w: Wall) => SideRooms {
+function sideRooms(d: PlanData, levelId: string): (w: Wall, s0?: number, s1?: number) => SideRooms {
   const faces = detectFaces(d.walls.filter((w) => w.levelId === levelId && definesRooms(w)));
   const tags = d.roomTags.filter((t) => t.levelId === levelId);
   // Tags go to rooms as the store matches them.
@@ -127,17 +143,22 @@ function sideRooms(d: PlanData, levelId: string): (w: Wall) => SideRooms {
     return t?.id ?? '';
   });
   const key = (i: number): string => (i >= 0 ? (ids[i] ?? '') : OUTSIDE);
-  return (w) => {
+  return (w, s0 = -Infinity, s1 = Infinity) => {
     const out: SideRooms = { left: new Set(), right: new Set() };
-    const mine = faces.stretches.filter((st) => st.wallId === w.id);
+    const mine = faces.stretches.filter((st) => st.wallId === w.id && Math.min(st.s1, s1) - Math.max(st.s0, s0) > 0.01);
     for (const st of mine) {
       out.left.add(key(st.left));
       out.right.add(key(st.right));
     }
-    // A wall that bounds no room: the rooms around it, probed beside its middle.
-    if (!mine.length && dist(w.a, w.b) > 1e-9) {
-      out.left.add(key(roomIndexAt(faces.rooms, faceProbe(w.a, w.b, w.thickness, 1))));
-      out.right.add(key(roomIndexAt(faces.rooms, faceProbe(w.a, w.b, w.thickness, -1))));
+    // A wall that bounds no room: the rooms around it, probed beside its middle (of the part asked about).
+    const L = dist(w.a, w.b);
+    if (!mine.length && L > 1e-9) {
+      const u = { x: (w.b.x - w.a.x) / L, y: (w.b.y - w.a.y) / L };
+      const lo = Math.max(0, s0);
+      const hi = Math.min(L, s1);
+      const [a, b] = hi > lo ? [{ x: w.a.x + u.x * lo, y: w.a.y + u.y * lo }, { x: w.a.x + u.x * hi, y: w.a.y + u.y * hi }] : [w.a, w.b];
+      out.left.add(key(roomIndexAt(faces.rooms, faceProbe(a, b, w.thickness, 1))));
+      out.right.add(key(roomIndexAt(faces.rooms, faceProbe(a, b, w.thickness, -1))));
     }
     return out;
   };
