@@ -48,16 +48,17 @@ registerBuiltinTypes();
 registerMigration((d) => syncRoomTypeRegistry(d));
 registerNormalizer((d) => syncRoomTypeRegistry(d));
 
-// Paint on the part of a wall side facing one room (a section, see faces.ts) goes with its wall and its room's tag.
+// Paint on the part of a wall side facing one room (a section, see faces.ts) goes with its wall and its room's tag on that floor.
 registerNormalizer((d) => {
-  let walls: Set<string> | null = null;
-  let tags: Set<string> | null = null;
+  let walls: Map<string, string> | null = null;
+  let tags: Map<string, string> | null = null;
   for (const k of Object.keys(d.materials)) {
     const s = parseSection(k);
     if (!s) continue;
-    walls ??= new Set(d.walls.map((w) => w.id));
-    tags ??= new Set(d.roomTags.map((t) => t.id));
-    if (!walls.has(s.wallId) || (s.roomId !== null && !tags.has(s.roomId))) delete d.materials[k];
+    walls ??= new Map(d.walls.map((w) => [w.id, w.levelId]));
+    tags ??= new Map(d.roomTags.map((t) => [t.id, t.levelId]));
+    const level = walls.get(s.wallId);
+    if (!level || (s.roomId !== null && tags.get(s.roomId) !== level)) delete d.materials[k];
   }
 });
 

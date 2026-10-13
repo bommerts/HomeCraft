@@ -10,7 +10,7 @@ import '../walls/index';
 import './index';
 import '../openings/index';
 import { add, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
+import { addLevel, addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import { entityTypes, propsProviders, type Field } from '../../core/registry';
 import { bothForms, deckPlan, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { faceSpans, paintedFace, parseSection, sectionKey } from './faces';
@@ -173,12 +173,17 @@ describe('rooms of whole walls at T-junctions', () => {
 
   it('drops a section with its wall or its room', () => {
     const s = new PlanStore();
-    s.load(dividedPlan());
+    const plan = dividedPlan();
+    const L2 = addLevel(plan, 'above').id;
+    plan.roomTags.push({ id: 'upstairs', levelId: L2, at: P(60, 60) });
+    s.load(plan);
     const w = s.wallsOn('L1')[0];
     s.commit((d) => {
       d.materials[sectionKey(w.id, 'left', 'top')] = 'paint-sage';
       d.materials[sectionKey(w.id, 'right', null)] = 'paint-sage';
       d.materials[sectionKey('gone', 'left', 'top')] = 'paint-sage';
+      // A room on another floor (a wall pasted there with its paint).
+      d.materials[sectionKey(w.id, 'right', 'upstairs')] = 'paint-sage';
     });
     expect(Object.keys(s.data.materials).sort()).toEqual([sectionKey(w.id, 'left', 'top'), sectionKey(w.id, 'right', null)].sort());
     s.commit((d) => (d.roomTags = d.roomTags.filter((t) => t.id !== 'top')));

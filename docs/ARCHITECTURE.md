@@ -404,6 +404,12 @@ Notes on some of these:
   tag first with `ensureRoomTag()` inside the commit and use the tag id, or
   the override is lost when the walls move. Overrides follow walls when
   they are split (`copyMaterialOverrides`), pasted or copied to a new floor.
+  A wall side that looks into several rooms is painted per room with a
+  section key `w12:left@<roomId>` (`@outside` for no room; rooms/faces.ts
+  `roomFaceKey`, `paintedFace`), kept by the room's tag and drawn over the
+  face by the materials feature; the Material Painter's Component, Object
+  and Room modes and a room's Walls material paint only the clicked room's
+  part of such a side, as Chief does.
 - **Walls (features/walls)**: `addWall` / `addWallPieces` (model.ts) split
   existing walls where a new wall starts, ends or crosses them, break the
   new wall where other walls meet it, and never duplicate a stretch that an
@@ -521,6 +527,10 @@ Notes on some of these:
   that edge `center[i] -> center[i + 1]` runs along and the face toward
   the room). `s` is measured along the wall from its end a; left is the
   perp of a->b, as in `WallOutline`. All are cached until the next change.
+  features/rooms/faces.ts gives each side's faces per stretch (`faceSpans`:
+  the room it looks into and where its face runs, cut back at stems) and a
+  raked wall's top along it (`wallTopAt`); estimating, schedules, room
+  areas and the painter read rooms through them.
 - **Materials (core/materials.ts)**: `getMaterial(id)` (cached; unknown ids
   fall back to `default`), `invalidateMaterials()`, `onMaterialsChanged`.
   Starter ids: `default`, `paint-white`, `paint-ceiling`, `trim-white`,
