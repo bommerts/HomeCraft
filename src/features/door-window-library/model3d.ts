@@ -9,6 +9,7 @@ import { add, scale, type Vec2 } from '../../core/geometry';
 import type { Opening } from '../../core/model';
 import type { Build3DContext, MeshMeta, OpeningFrame } from '../../core/registry';
 import { wallHooks } from '../walls/index';
+import { openingSpan, wallTees } from '../openings/tees';
 import { leafLayout, type Rect } from './designs';
 import { M, Parts, type SlotInfo, type V3 } from './parts';
 import { storedDefaults } from './defaults';
@@ -137,6 +138,8 @@ function cacheKey(ctx: Build3DContext, o: Opening, f: OpeningFrame, side: SideIn
     passMats.get(o.id) ?? null,
     passMats.get(w.id) ?? null,
     neighbours,
+    // Pocket doors stop at the wall's T-junctions.
+    wallTees(ctx.plan.walls, w),
     wallFaceMaterial(w, 'left'),
     wallFaceMaterial(w, 'right'),
     wallFaceMaterial(w, 'end'),
@@ -758,8 +761,9 @@ function buildPocket(b: B): void {
       P.box(x - 0.6, 34, z0 + (s > 0 ? 0 : -0.06), x + 0.6, 38, z0 + (s > 0 ? 0.06 : 0), 'hardware');
     }
   };
-  // A leaf slides no further than the free wall beside the opening.
-  const room = (side: -1 | 1): number => Math.max(0, roomBeside(b.o, b.f.wall, b.ctx.plan.openings, side) - 1);
+  // A leaf slides no further than the free wall beside the opening (to a T-junction at most).
+  const span = openingSpan(b.ctx.plan.walls, b.f.wall, b.o.offset);
+  const room = (side: -1 | 1): number => Math.max(0, roomBeside(b.o, b.f.wall, b.ctx.plan.openings, side, span) - 1);
   if (b.r.pair) {
     const lw = clear / 2 + 0.5;
     const want = (openPct3d(b) / 100) * lw;

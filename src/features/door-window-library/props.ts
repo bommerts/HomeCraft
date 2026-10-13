@@ -10,7 +10,7 @@ import type { App } from '../../core/app';
 import { clampOpening, clone, type Opening, type PlanData } from '../../core/model';
 import { openingStyles, type Field, type PropSection } from '../../core/registry';
 import { formatLength } from '../../core/units';
-import { freeOffset } from '../openings/index';
+import { freeOffset, openingSpan } from '../openings/index';
 import { atFloor, HEADER_SIZES, roughOpening } from '../openings/rough';
 import { DYNAMIC_KEYS, placedDefaults, typeInfo, type DefaultsKey, type DynamicOptions, type TypeDefaults } from './defaults';
 import { BAY_LABEL_OPTIONS, BAY_UNIT_OPTIONS, bayComponents, bayOperable, componentLabel, hasBayAngle, hasComponents, type BayLabel, type BayUnit } from './bays';
@@ -53,16 +53,17 @@ import {
 const find = (d: PlanData, id: string): Opening | undefined => d.openings.find((o) => o.id === id);
 const overlap = new Error('overlap');
 
-/** Commit an edit to one opening, keeping it inside its wall and off its neighbours. */
+/** Commit an edit to one opening, keeping it inside its wall (between the T-junctions around it) and off its neighbours. */
 export function editOpening(app: App, id: string, fn: (x: Opening, d: PlanData) => void): void {
   try {
     app.store.commit((d) => {
       const x = find(d, id);
       const w = x && d.walls.find((ww) => ww.id === x.wallId);
       if (!x || !w) return;
+      const span = openingSpan(d.walls, w, x.offset);
       fn(x, d);
-      clampOpening(w, x);
-      const at = freeOffset(w, d.openings, x.width, x.offset, x.id);
+      clampOpening(w, x, span);
+      const at = freeOffset(w, d.openings, x.width, x.offset, x.id, span);
       if (at === null) throw overlap;
       x.offset = at;
     });

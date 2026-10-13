@@ -13,6 +13,7 @@ import type { OpeningFrame } from '../../core/registry';
 import { BAY_END, bayComponents, bayPolyline } from './bays';
 import { hingedLeaves, resolve, roomBeside, sideInfo, specFor, type Resolved, type SideInfo } from './resolve';
 import { offsetPolyline } from './shapes';
+import { openingSpan } from '../openings/tees';
 import type { StyleSpec } from './styles';
 
 const LINE = '#22211e';
@@ -291,9 +292,10 @@ function pocket(c: C): void {
   const t = 1.375;
   const clear = W - 1.5;
   const openings = c.app.store.data.openings;
+  const span = openingSpan(c.app.store.data.walls, c.f.wall, c.o.offset);
   const cavity = (sideSign: -1 | 1, len: number): void => {
-    // The pocket stops at the wall's end or the next door or window.
-    const avail = roomBeside(c.o, c.f.wall, openings, sideSign);
+    // The pocket stops at the wall's end, a T-junction or the next door or window.
+    const avail = roomBeside(c.o, c.f.wall, openings, sideSign, span);
     const L = Math.max(0, Math.min(len, avail - 1));
     if (L < 1) return;
     const xa = sideSign * (W / 2);
@@ -319,8 +321,8 @@ function pocket(c: C): void {
     splitJamb(-W / 2, -W / 2 + 0.75);
     splitJamb(W / 2 - 0.75, W / 2);
     const want = (pct2d(c) / 100) * lw;
-    const sa = Math.min(want, Math.max(0, roomBeside(c.o, c.f.wall, openings, -1) - 1));
-    const sb = Math.min(want, Math.max(0, roomBeside(c.o, c.f.wall, openings, 1) - 1));
+    const sa = Math.min(want, Math.max(0, roomBeside(c.o, c.f.wall, openings, -1, span) - 1));
+    const sb = Math.min(want, Math.max(0, roomBeside(c.o, c.f.wall, openings, 1, span) - 1));
     leaf(-W / 2 + 0.75 - sa, -W / 2 + 0.75 - sa + lw);
     leaf(W / 2 - 0.75 - lw + sb, W / 2 - 0.75 + sb);
   } else {
@@ -334,7 +336,7 @@ function pocket(c: C): void {
       splitJamb(W / 2 - 0.75, W / 2);
       rect(c, -W / 2, -h, -W / 2 + 0.75, h, { fill: FILL, stroke: S_THIN });
     }
-    const shift = Math.min((pct2d(c) / 100) * clear, Math.max(0, roomBeside(c.o, c.f.wall, openings, left ? -1 : 1) - 1));
+    const shift = Math.min((pct2d(c) / 100) * clear, Math.max(0, roomBeside(c.o, c.f.wall, openings, left ? -1 : 1, span) - 1));
     const x0 = left ? -W / 2 + 0.75 - 0.75 - shift : -W / 2 + 0.75 + shift;
     leaf(x0, x0 + lw);
   }
