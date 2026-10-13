@@ -93,7 +93,42 @@ function dividedPlan(): PlanData {
   return d;
 }
 
+/**
+ * A box with walls teeing into it at a slant: one at 45 degrees across its
+ * lower right corner, one cutting off its upper left corner at about 27
+ * degrees to the top wall (whose face on the obtuse side runs on past the T).
+ */
+function slantedPlan(): PlanData {
+  const d = emptyPlan();
+  const pts = [P(0, 0), P(240, 0), P(240, 180), P(0, 180)];
+  for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+  addWall(d, 'L1', P(100, 0), P(240, 140), 4.5, 96);
+  addWall(d, 'L1', P(0, 120), P(120, 180), 4.5, 96);
+  return d;
+}
+
 describe('rooms of whole walls at T-junctions', () => {
+  it('finds the same wall faces looking into each room where walls tee in at a slant', () => {
+    const forms = [slantedPlan(), wholeForm(slantedPlan())].map((d) => {
+      const s = new PlanStore();
+      s.load(d);
+      return s;
+    });
+    const [split, whole] = forms;
+    expect(whole.data.walls.length).toBeLessThan(split.data.walls.length);
+    expect(split.allRooms()).toHaveLength(3);
+    for (const room of split.allRooms()) {
+      const runs = (s: PlanStore): string[] => faceRuns(s, roomWallFaces(fixtureApp(s), s.room(room.id)!));
+      expect(runs(whole), room.id).toEqual(runs(split));
+    }
+    // The bottom wall's face in the big room ends where the 45-degree wall's face meets it, not at its thickness about the T.
+    const bottom = whole.wallsOn('L1').find((w) => w.a.y === 0 && w.b.y === 0)!;
+    expect(faceSpans(whole, bottom, 'left').map((sp) => [sp.f0, sp.f1].map((x) => x.toFixed(2)))).toEqual([
+      ['3.00', '99.82'],
+      ['106.18', '237.00'],
+    ]);
+  });
+
   for (const [name, builder] of Object.entries(FIXTURES)) {
     it(`finds the same wall faces looking into each room and the same ceiling heights (${name})`, async () => {
       const { split, whole } = await bothForms(builder, { registries: false });

@@ -9,9 +9,9 @@ import '../walls/index';
 import '../rooms/index';
 import '../openings/index';
 import { add, dist, norm, perp, scale, sub } from '../../core/geometry';
-import type { PlanStore } from '../../core/model';
+import { addWall, emptyPlan, PlanStore } from '../../core/model';
 import { registerEstimator } from '../../core/registry';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, joinSegments, sortedKeys } from '../../core/tee-fixtures';
+import { bothForms, ellPlan, FIXTURES, fixtureApp, joinSegments, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { roomFaceKeys } from '../rooms/faces';
 import { collectLines } from './collect';
 import { ceilingLines, flooringLines, objectLines, OWN_ESTIMATORS, paintLines, wallFaces, type WallFace } from './takeoff';
@@ -73,6 +73,8 @@ function facesOf(s: PlanStore): { area: Record<string, number>; lines: Record<st
 
 const byCode = (lines: { code: string; roomId?: string; qty: number }[]): Record<string, number> => totals(lines, (l) => `${l.code}|${l.roomId ?? ''}`, (l) => l.qty);
 
+const P = (x: number, y: number): { x: number; y: number } => ({ x, y });
+
 describe('estimates of whole walls at T-junctions', () => {
   for (const [name, builder] of Object.entries(FIXTURES)) {
     it(`measures the same wall faces in each room (${name})`, async () => {
@@ -94,6 +96,30 @@ describe('estimates of whole walls at T-junctions', () => {
       }
     });
   }
+
+  it('measures the same faces and paint per room where walls tee in at a slant', () => {
+    // A box with a wall across its lower right corner at 45 degrees and one across its upper left corner at about 27 degrees to the top wall.
+    const plan = emptyPlan();
+    const pts = [P(0, 0), P(240, 0), P(240, 180), P(0, 180)];
+    for (let i = 0; i < 4; i++) addWall(plan, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    addWall(plan, 'L1', P(100, 0), P(240, 140), 4.5, 96);
+    addWall(plan, 'L1', P(0, 120), P(120, 180), 4.5, 96);
+    const [split, whole] = [plan, wholeForm(plan)].map((d) => {
+      const s = new PlanStore();
+      s.load(d);
+      return s;
+    });
+    expect(whole.data.walls.length).toBeLessThan(split.data.walls.length);
+    const a = facesOf(split);
+    const b = facesOf(whole);
+    expectSame(a.area, b.area);
+    expect(b.lines).toEqual(a.lines);
+    expectSame(byCode(paintLines(fixtureApp(split))), byCode(paintLines(fixtureApp(whole))));
+    for (const room of split.allRooms()) {
+      const list = (s: PlanStore): Record<string, number> => byCode(collectLines(fixtureApp(s), { kind: 'room', roomId: room.id }).lines);
+      expectSame(list(split), list(whole));
+    }
+  });
 
   it('paints only the part of a shared wall that faces the painted room', async () => {
     const { split, whole } = await bothForms(ellPlan, { registries: false });

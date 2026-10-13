@@ -12,8 +12,8 @@
 // side looks into more than one room; the materials feature draws it over
 // the wall's face in 3D.
 
-import { dot, norm, perp, sub, type WallOutline } from '../../core/geometry';
-import { ensureRoomTag, wallLength, type PlanData, type PlanStore, type Room, type Wall, type WallStretch } from '../../core/model';
+import { dot, norm, perp, POINT_EPS, sub, type WallOutline } from '../../core/geometry';
+import { ensureRoomTag, wallLength, type PlanData, type PlanStore, type Room, type TeeStem, type Wall, type WallStretch } from '../../core/model';
 
 export type WallSide = 'left' | 'right';
 
@@ -48,10 +48,34 @@ export interface FaceSpan {
   room: Room | null;
   /**
    * The face along the wall from end a: the stretch, out to the mitred end
-   * at the wall's own ends and cut back where other walls end on this side.
+   * at the wall's own ends, and cut where other walls end on this side at
+   * their faces (on a slanted wall's obtuse side, a little past the T).
    */
   f0: number;
   f1: number;
+}
+
+/**
+ * Where a wall ending on a host's side (a T) covers that side's face, along
+ * the host from end a: between the stem's two faces where they cross the
+ * host's face, as the mitred outlines of a host split there end. A square T
+ * covers the stem's thickness about the T; a stem meeting at an angle θ
+ * covers half / sin θ either side of a point h·cot θ off it (h = half the
+ * host's thickness).
+ */
+export function stemCover(store: PlanStore, host: Wall, t: TeeStem): [number, number] {
+  const stem = store.wall(t.stemId);
+  if (stem) {
+    // The stem's direction away from the host, in the host's frame (along it, and out of the stem's side).
+    const v = norm(sub(stem[t.stemEnd === 'a' ? 'b' : 'a'], stem[t.stemEnd]));
+    const cos = dot(v, norm(sub(host.b, host.a)));
+    const sin = dot(v, sideNormal(host, t.side));
+    if (sin > 1e-3) {
+      const mid = t.s + ((host.thickness / 2) * cos) / sin;
+      return [mid - t.half / sin, mid + t.half / sin];
+    }
+  }
+  return [t.s - t.half, t.s + t.half];
 }
 
 /**
@@ -63,11 +87,21 @@ export function faceSpans(store: PlanStore, w: Wall, side: WallSide): FaceSpan[]
   const stretches = [...(store.wallStretches(w.levelId).get(w.id) ?? [])].sort((m, n) => m.s0 - n.s0);
   if (!stretches.length) return [];
   const [e0, e1] = faceExtent(w, store.outlines(w.levelId).get(w.id), side);
-  // The walls ending on this side cover the face across their thickness.
-  const covered = (store.teeStems(w.levelId).get(w.id) ?? []).filter((t) => t.side === side).map((t) => [t.s - t.half, t.s + t.half] as const);
+  // The walls ending on this side cover the face between their own faces.
+  const stems = (store.teeStems(w.levelId).get(w.id) ?? []).filter((t) => t.side === side).map((t) => ({ s: t.s, cover: stemCover(store, w, t) }));
+  const covered = stems.map((t) => t.cover);
+  // Where a stretch's face ends and the next one's starts: at the T, or at the faces of the walls ending on this side there
+  // (a stem at a slant leaves the face on its obtuse side running on past the T).
+  const cut = (s: number): [number, number] => {
+    const here = stems.filter((t) => Math.abs(t.s - s) < POINT_EPS).map((t) => t.cover);
+    return here.length ? [Math.min(...here.map((c) => c[0])), Math.max(...here.map((c) => c[1]))] : [s, s];
+  };
   const out: FaceSpan[] = [];
+  let from = e0;
   stretches.forEach((st, i) => {
-    let parts: [number, number][] = [[i === 0 ? e0 : st.s0, i === stretches.length - 1 ? e1 : st.s1]];
+    const [to, next] = i === stretches.length - 1 ? [e1, e1] : cut(st.s1);
+    let parts: [number, number][] = [[from, to]];
+    from = next;
     for (const [c0, c1] of covered) {
       parts = parts.flatMap(([p0, p1]): [number, number][] => {
         if (c1 <= p0 || c0 >= p1) return [[p0, p1]];

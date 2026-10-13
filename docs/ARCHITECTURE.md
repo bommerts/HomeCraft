@@ -528,7 +528,8 @@ Notes on some of these:
   the room). `s` is measured along the wall from its end a; left is the
   perp of a->b, as in `WallOutline`. All are cached until the next change.
   features/rooms/faces.ts gives each side's faces per stretch (`faceSpans`:
-  the room it looks into and where its face runs, cut back at stems) and a
+  the room it looks into and where its face runs, cut back where a stem's
+  faces meet it, as a host split there ends, slanted stems too) and a
   raked wall's top along it (`wallTopAt`); estimating, schedules, room
   areas and the painter read rooms through them.
 - **Materials (core/materials.ts)**: `getMaterial(id)` (cached; unknown ids
