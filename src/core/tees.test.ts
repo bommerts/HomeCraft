@@ -496,6 +496,20 @@ describe('parity fixtures: split and whole forms', () => {
     expect(resolved(whole)).toEqual(resolved(plan));
     expect(resolved(whole)).toEqual([ptKey(P(483, 36)), ptKey(P(483, 336))]);
     expect(whole.dimensions![0].anchors!.every((an) => an?.k === 'wpt' && an.w === right.id)).toBe(true);
+    // Run ends: at the garage's corners on the outside face (the T's), on the centerline at the T, and at
+    // the wall's far end; the inside face runs on past the garage's T to that far end.
+    const runs = garagePlan();
+    const [top, mid, low] = runs.walls.filter((w) => w.a.x === 480 && w.b.x === 480).sort((m, n) => m.a.y - n.a.y);
+    expect([top.b, mid.b, low.b]).toEqual([P(480, 72), P(480, 312), P(480, 360)]);
+    runs.dimensions![0].anchors = [
+      { k: 'wend', w: top.id, end: 'b', side: -1 },
+      { k: 'wend', w: mid.id, end: 'b', side: 1 },
+      { k: 'wend', w: mid.id, end: 'b', side: 0 },
+      { k: 'wend', w: low.id, end: 'b', side: -1 },
+    ];
+    const merged = wholeForm(runs);
+    expect(resolved(merged)).toEqual(resolved(runs));
+    expect(merged.dimensions![0].anchors!.map((an) => (an!.k === 'wend' ? `wend ${an!.end}` : an!.k))).toEqual(['wpt', 'wend b', 'wpt', 'wend b']);
   });
 });
 
