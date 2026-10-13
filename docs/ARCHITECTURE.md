@@ -428,7 +428,12 @@ Notes on some of these:
   Break, walls drawn onto a wall) cuts a raked top at the split and tells
   `registerWallSplitHook` listeners the pieces (`{id, s0, s1}` along the
   old wall). Features that keep wall ids and distances along walls re-home
-  them in the split, merge and end slide hooks. `wallHooks.topProfile` (raise or clip a wall's top along a
+  them in the split, merge and end slide hooks (wall material regions:
+  split and end slide). Wall material regions (walls/regions.ts) are cut
+  where walls tee in on their side (`faceTees`, `regionQuadsIn`); a full
+  one (`spanned`) fills the face stretches between the T's whose middles lie
+  within its `s0..s1` (a click fills the stretch between the T's on that
+  side), so it never grows over a wall it becomes part of. `wallHooks.topProfile` (raise or clip a wall's top along a
   profile, e.g. gable walls under roof planes) and `wallHooks.faceMaterial`
   (default face materials, e.g. siding outside) extend the default builder;
   `jointDrag(app, from, ownerId?)` (the optional owner is the wall whose end
@@ -451,9 +456,13 @@ Notes on some of these:
   and when a corner cannot slide along a wall within about 15° of in line,
   that wall follows the moved wall instead of stopping the move. A wall
   moved on its own while joined at an angle to walls that stay moves only
-  across itself. The doors and windows of a moved wall move with its line
-  (a wall held at both ends by the walls it meets cannot move along itself,
-  and neither can its openings); those of the walls that stretch stay put.
+  across itself. The selected pieces of a wall split where others tee into
+  it (older plans) move as the one wall Chief keeps (`wallRun`): the walls
+  teeing in where they meet slide along their own lines, as they follow a
+  whole wall. The doors, windows and wall material regions of a moved wall
+  move with its line (a wall held at both ends by the walls it meets cannot
+  move along itself, and neither can its openings); those of the walls that
+  stretch stay put (a full region reaching a wall's end goes on reaching it).
   Turning walls (`rotate`: the group rotate handle, Make
   Parallel/Perpendicular, Transform) keeps their corners after every turn,
   so a drag's preview matches its drop (the plan is indexed once per edit,
@@ -467,9 +476,10 @@ Notes on some of these:
   Snaps are on (Shift 45°/90°; Ctrl or Angle Snaps off turn it freely). End
   handles turn the wall about its far end at Allowed Angles, snap back to a
   connected corner when dragged less than the wall's thickness, and never
-  collapse a wall; at a T the wall the others meet stays straight (the
-  joint slides along it), and a curved wall has end handles only at its
-  two ends.
+  collapse a wall; at a T only the end of the wall teeing in moves: the
+  wall it meets stays straight, whole or split there (the joint slides
+  along it, between the T's next to it), and a curved wall has end handles
+  only at its two ends.
 - **Openings (features/openings)**: `freeOffset(wall, openings, width,
   want)` (nearest spot that doesn't overlap other openings; placement,
   dragging, pasting and resizing all use it), `registerPlacementTool(spec)`
