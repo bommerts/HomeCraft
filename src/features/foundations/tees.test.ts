@@ -435,48 +435,49 @@ describe('generated foundation walls through edits of Floor 1', () => {
       expect({ form, ...outputs(s) }).toEqual({ form, ...outputs(load(make(garageBox(300)))) });
       slide(s, 300, 400);
       expect({ form, ...outputs(s) }).toEqual({ form, ...outputs(load(make(garageBox(400)))) });
-      expect({ form, top: [...top(s).values()] }).toEqual({ form, top: ['0.41-400', '400-599.59'] });
+      expect({ form, top: [...top(s).values()] }).toEqual({ form, top: ['0.41-599.59'] });
     }
   });
 
-  it('keeps a wall along a run, with its id and paint, when only another part of the run changes', async () => {
+  it('keeps a wall along a run whole through a T, with its id and paint, when part of the run past the T changes', async () => {
     await bothForms(ellPlan);
     for (const [form, make] of Object.entries(FORMS)) {
       const s = load(make(garageBox(360)));
       const [id, at] = [...top(s)][0];
-      expect(at).toBe('0.41-360');
+      expect(at).toBe('0.41-599.59');
       s.commit((d) => {
         d.materials[`${id}:left`] = 'brick';
         d.materials[`${id}:right`] = 'paint-white';
       });
       // The garage's end wall moves out: the run along the top grows beyond the T.
       slide(s, 600, 650);
-      expect({ form, at: top(s).get(id) }).toEqual({ form, at });
+      expect({ form, top: [...top(s)] }).toEqual({ form, top: [[id, '0.41-649.59']] });
       expect([s.data.materials[`${id}:left`], s.data.materials[`${id}:right`]]).toEqual(['brick', 'paint-white']);
       expect({ form, ...outputs(s) }).toEqual({ form, ...outputs(load(make(garageBox(360, 650)))) });
     }
   });
 
-  it('keeps a wall whole through a T, and its pieces where another wall cuts it', async () => {
+  it('keeps a wall whole through a T, also one a foundation wall drawn from it makes, and its pieces where a wall crosses it', async () => {
     await bothForms(ellPlan);
     const s = load(garageBox(360));
     const F = foundationLevel(s.data)!.id;
-    // The generated walls along the top made one through the separator's T (as they will be once walls stay whole at T's).
-    s.commit((d) => {
-      const [left, right] = [...top(s).keys()].map((id) => d.walls.find((w) => w.id === id)!);
-      Object.assign(left, { a: left.a.x < left.b.x ? left.a : left.b, b: right.a.x > right.b.x ? right.a : right.b });
-      d.walls = d.walls.filter((w) => w !== right);
-    });
+    // The generated wall along the top runs whole through the separator's T, as walls are drawn.
     const [whole] = top(s);
     expect(whole[1]).toBe('0.41-599.59');
     s.commit(() => {});
     expect([...top(s)]).toEqual([whole]);
-    // A foundation wall drawn into the crawl space from it cuts it there, and only there.
+    // A foundation wall drawn into the crawl space from it leaves it whole.
     s.commit((d) => void addWall(d, F, P(200, 0.41), P(200, 120), 8, 30, { kind: 'foundation' }));
-    const ids = generatedIds(s);
+    let ids = generatedIds(s);
     s.commit(() => {});
     expect(generatedIds(s)).toEqual(ids);
-    expect([...top(s).values()]).toEqual(['0.41-200', '200-599.59']);
+    expect([...top(s)]).toEqual([whole]);
+    // One drawn across it cuts it there, and only there.
+    s.commit((d) => void addWall(d, F, P(400, -60), P(400, 120), 8, 30, { kind: 'foundation' }));
+    ids = generatedIds(s);
+    s.commit(() => {});
+    expect(generatedIds(s)).toEqual(ids);
+    expect([...top(s).values()]).toEqual(['0.41-400', '400-599.59']);
   });
 });
 

@@ -17,7 +17,6 @@ import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { dist, samePoint, type Vec2 } from '../../core/geometry';
 import { addWallPieces, samplePlan, type Wall } from '../../core/model';
 import { entityTypes, features, layers, type Handle, type SnapOptions, type SnapResult } from '../../core/registry';
-import { mergeAtTees } from '../../core/tee-fixtures';
 import { EDIT_PREFS_KEY, editPrefs } from '../../core/view-colors';
 import { openValueEditor } from '../annotations/inline';
 import { curveChain } from './curved';
@@ -433,10 +432,8 @@ describe('rotating a wall', () => {
 
   it('by its Rotate handle even beside a parallel wall: the handle is never under a temporary dimension', async () => {
     const cases: { zoom: number; plan: 'sample' | 'hall'; a: Vec2; b: Vec2 }[] = [];
-    for (const zoom of [0.5, 1]) {
-      cases.push({ zoom, plan: 'sample', a: P(288, 228), b: P(408, 228) });
-      cases.push({ zoom, plan: 'sample', a: P(408, 228), b: P(528, 228) });
-    }
+    // The sample's y = 19' wall, whole where the x = 34' wall tees into its middle.
+    for (const zoom of [0.5, 1]) cases.push({ zoom, plan: 'sample', a: P(288, 228), b: P(528, 228) });
     for (const zoom of [0.75, 1, 1.5]) for (const y of [0, 40.5]) cases.push({ zoom, plan: 'hall', a: P(0, y), b: P(96, y) });
     for (const c of cases) {
       const t = await editor(c.zoom);
@@ -589,11 +586,10 @@ describe('turning many walls at once', () => {
   });
 
   it('turns a whole floor as one: every corner and T stays joined, whichever wall turns first', async () => {
-    // The grid's outside walls whole where its inside walls tee into them (as Chief keeps them).
+    // The grid's outside walls stay whole where its inside walls tee into them.
     for (const reversed of [false, true]) {
       const t = await editor();
       rooms(t, 3);
-      t.app.store.commit((d) => void mergeAtTees(d));
       const L = t.app.levelId;
       const lengths = (): number[] => t.app.store.wallsOn(L).map((w) => Math.round(dist(w.a, w.b) * 100) / 100).sort((a, b) => a - b);
       const tees = (): number => [...t.app.store.teeStems(L).values()].flat().length;
@@ -672,29 +668,25 @@ describe('wall end handles', () => {
 });
 
 describe('the end of a wall that tees into another', () => {
-  /** A through wall (0,0)-(0,240), split where a stem (0,120)-(120,120) meets it. */
+  /** A through wall (0,0)-(0,240), whole where a stem (0,120)-(120,120) meets it (as Chief keeps it). */
   function tee(t: TestEditor): Wall {
     run(t, [P(0, 0), P(0, 240)], { open: true });
     run(t, [P(0, 120), P(120, 120)], { open: true });
-    expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(3);
+    expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(2);
     return wallBetween(t, P(0, 120), P(120, 120))!;
   }
 
-  /** The through wall is still two pieces on x = 0, end to end from y = 0 to 240 (none bent or turned around), and the stem meets them. */
+  /** The through wall is still whole on x = 0 from y = 0 to 240 (not bent or turned around), and the stem meets its middle. */
   function throughWallKept(t: TestEditor, stemId: string): void {
     const walls = t.app.store.wallsOn(t.app.levelId);
     const stem = t.app.store.wall(stemId)!;
     const joint = samePoint(stem.a, P(120, 120)) ? stem.b : stem.a;
     const host = walls.filter((w) => w.id !== stemId);
-    expect(host).toHaveLength(2);
-    for (const w of host) expect([w.a.x + 0, w.b.x + 0]).toEqual([0, 0]);
-    const ys = host.map((w) => [w.a.y, w.b.y].sort((a, b) => a - b)).sort((a, b) => a[0] - b[0]);
-    expect(ys[0][0]).toBe(0);
-    expect(ys[1][1]).toBe(240);
-    expect(ys[0][1]).toBe(ys[1][0]);
-    expect(ys[0][1]).toBeGreaterThan(0);
-    expect(ys[0][1]).toBeLessThan(240);
-    expect(joint).toEqual(P(0, ys[0][1]));
+    expect(host).toHaveLength(1);
+    expect([host[0].a.x + 0, host[0].a.y + 0, host[0].b.x + 0, host[0].b.y + 0]).toEqual([0, 0, 0, 240]);
+    expect(joint.x + 0).toBe(0);
+    expect(joint.y).toBeGreaterThan(0);
+    expect(joint.y).toBeLessThan(240);
   }
 
   it('slides along the wall it meets when its end handle is dragged; that wall is never bent or turned around', async () => {
@@ -719,19 +711,20 @@ describe('the end of a wall that tees into another', () => {
         const t = await editor(zoom);
         t.app.store.load(samplePlan());
         t.editor.invalidate();
-        const hall = wallBetween(t, P(288, 168), P(408, 168))!;
+        // The hall wall at y = 14' and the x = 24' wall are whole where walls tee into them.
+        const hall = wallBetween(t, P(288, 168), P(528, 168))!;
         const host = t.app.store.wallsOn(t.app.levelId).filter((w) => w.a.x === 288 && w.b.x === 288);
-        expect(host.length).toBeGreaterThanOrEqual(2);
+        expect(host).toHaveLength(1);
         // (A door sits in the middle of the hall wall.)
         t.app.select({ type: 'wall', id: hall.id });
         t.drag(P(288, 168), P(288, 168 + by), { steps: 12 });
         const h = t.app.store.wall(hall.id)!;
-        const joint = samePoint(h.a, P(408, 168)) ? h.b : h.a;
+        const joint = samePoint(h.a, P(528, 168)) ? h.b : h.a;
         expect(joint.x).toBe(288);
         for (const w of host) {
           const x = t.app.store.wall(w.id)!;
           expect([x.a.x, x.b.x]).toEqual([288, 288]);
-          // Each piece still runs the way it did (none turned around).
+          // It still runs the way it did (not turned around).
           expect(Math.sign(x.b.y - x.a.y)).toBe(Math.sign(w.b.y - w.a.y));
         }
       }
@@ -760,7 +753,7 @@ describe('the end of a wall that tees into another', () => {
         const t = await editor();
         run(t, [P(0, 0), P(300, 300)], { open: true });
         run(t, [P(150, 150), P(250, 50)], { open: true });
-        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(3);
+        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(2);
         const stem = wallBetween(t, P(150, 150), P(250, 50))!;
         select(t, stem);
         t.drag(P(150, 150), to, { steps: 12, ctrl });
@@ -770,7 +763,7 @@ describe('the end of a wall that tees into another', () => {
         expect(Math.abs(joint.x - joint.y)).toBeLessThan(0.01);
         expect(dist(joint, end)).toBeGreaterThanOrEqual(4);
         expect(dist(joint, end)).toBeLessThan(4.01);
-        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(3);
+        expect(t.app.store.wallsOn(t.app.levelId)).toHaveLength(2);
       }
     }
   });

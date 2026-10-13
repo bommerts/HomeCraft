@@ -1303,10 +1303,11 @@ function removeDuplicateWalls(d: PlanData): void {
 /**
  * Run mergeCollinearWalls after every edit, after the feature normalizers
  * (Chief's "Auto Merge Collinear Walls", General Wall Defaults). Off for now:
- * features still look for wall ends at T-junctions (auto/temporary
- * dimensions, wall runs, ceilings, paint takeoff, painter room sides, IFC
- * dividers) and Add Break must mark its breaks first. Core geometry already
- * handles unsplit T-junctions (PlanStore.wallStretches, teeStems).
+ * merging must only happen at the joints an edit just made (an Add Break
+ * break stays until its end is dragged away and back), and the features
+ * that keep wall ids need merge hooks first. Walls already stay whole at
+ * T-junctions (addWallPieces), which core geometry and the features handle
+ * (PlanStore.wallStretches, teeStems).
  */
 let autoMergeWalls = false;
 export function setAutoMergeCollinearWalls(on: boolean): void {
@@ -1705,8 +1706,9 @@ export interface WallSplitPiece {
 const wallSplitHooks: ((d: PlanData, oldId: string, pieces: WallSplitPiece[]) => void)[] = [];
 
 /**
- * Told when splitWall divides wall `oldId` (Add Break, or a wall drawn onto
- * it): `pieces` in order from the old wall's end a; the first keeps `oldId`.
+ * Told when splitWall divides wall `oldId` (Add Break, Break Wall, or a wall
+ * drawn across it): `pieces` in order from the old wall's end a; the first
+ * keeps `oldId`.
  * Openings and painted faces move over automatically; a feature that keeps
  * its own references to wall ids (and distances along walls) re-homes them
  * here (the counterpart of registerWallMergeHook).
@@ -1779,7 +1781,10 @@ export function splitWall(d: PlanData, wall: Wall, p: Vec2): Wall | null {
   return second;
 }
 
-/** If p lands on the middle of an existing wall on the level, split it there so walls join. */
+/**
+ * Split each wall on the level whose middle p lands on, there. Walls that
+ * meet at a T need no split (they stay whole, as in Chief: see addWallPieces).
+ */
 export function splitAtPoint(d: PlanData, p: Vec2, levelId: string, exceptIds: string[] = []): void {
   for (const w of [...d.walls]) {
     if (w.levelId !== levelId || exceptIds.includes(w.id)) continue;
@@ -1801,13 +1806,14 @@ const ON_LINE = 0.5;
 const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000 });
 
 /**
- * Add a wall from a to b the way Chief Architect does: existing walls are
- * split where the new wall starts, ends or crosses them; the new wall is
- * broken wherever another wall meets or crosses it (so rooms are divided);
- * and stretches already covered by a collinear wall are not added again,
- * except a Room Divider's: an invisible wall gives way to a new wall of
- * another kind drawn along it (the stretch they share becomes the new wall).
- * A raked top (`extra.heightB`) slopes on from piece to piece.
+ * Add a wall from a to b the way Chief Architect does: a wall the new one
+ * starts or ends on the middle of stays whole (a T-junction, which rooms and
+ * wall joins treat as a node), and so does the new wall where other walls
+ * end on its middle; where the new wall crosses another (an X) both are
+ * split there. Stretches already covered by a collinear wall are not added
+ * again, except a Room Divider's: an invisible wall gives way to a new wall
+ * of another kind drawn along it (the stretch they share becomes the new
+ * wall). A raked top (`extra.heightB`) slopes on from piece to piece.
  * Returns the new pieces in order from a to b (none if all was covered).
  */
 export function addWallPieces(
@@ -1827,27 +1833,35 @@ export function addWallPieces(
     d.walls.push(w);
     return [w];
   }
-  splitAtPoint(d, a, levelId);
-  splitAtPoint(d, b, levelId);
   const u = scale(sub(b, a), 1 / L);
   const n = perp(u);
   const cuts: number[] = [0, L];
   const covered: [number, number][] = [];
   const interior = (t: number): boolean => t > ON_LINE && t < L - ON_LINE;
   const newKind = extra.kind ?? 'wall';
+  const along = (w: Wall): boolean => Math.abs(dot(sub(w.a, a), n)) < ON_LINE && Math.abs(dot(sub(w.b, a), n)) < ON_LINE;
+  // A Room Divider running on past the new wall's ends is cut there, so the stretch they share can give way to it below.
+  if (newKind !== 'divider') {
+    for (const p of [a, b]) {
+      for (const w of [...d.walls]) {
+        if (w.levelId !== levelId || w.kind !== 'divider' || !along(w) || samePoint(w.a, p) || samePoint(w.b, p)) continue;
+        if (closestOnSegment(p, w.a, w.b).d < ON_LINE) splitWall(d, w, p);
+      }
+    }
+  }
   for (const w of [...d.walls]) {
     if (w.levelId !== levelId) continue;
     const da = dot(sub(w.a, a), n);
     const db = dot(sub(w.b, a), n);
     const ta = dot(sub(w.a, a), u);
     const tb = dot(sub(w.b, a), u);
-    // A divider piece along the new wall (split at its ends above) is replaced by it.
-    const lies = Math.abs(da) < ON_LINE && Math.abs(db) < ON_LINE && Math.min(ta, tb) > -ON_LINE && Math.max(ta, tb) < L + ON_LINE;
+    // A divider (or the piece of one cut above) lying along the new wall is replaced by it.
+    const lies = along(w) && Math.min(ta, tb) > -ON_LINE && Math.max(ta, tb) < L + ON_LINE;
     if (lies && w.kind === 'divider' && newKind !== 'divider' && Math.abs(tb - ta) > 1) {
       d.walls.splice(d.walls.indexOf(w), 1);
       continue;
     }
-    if (Math.abs(da) < ON_LINE && Math.abs(db) < ON_LINE) {
+    if (along(w)) {
       // Collinear: the part of the new wall it already covers is not added again.
       const lo = Math.max(0, Math.min(ta, tb));
       const hi = Math.min(L, Math.max(ta, tb));
@@ -1855,10 +1869,8 @@ export function addWallPieces(
       for (const t of [ta, tb]) if (interior(t)) cuts.push(t);
       continue;
     }
-    // Another wall ending on the new wall's middle (a T): break the new wall there.
-    if (Math.abs(da) < ON_LINE && interior(ta)) cuts.push(ta);
-    if (Math.abs(db) < ON_LINE && interior(tb)) cuts.push(tb);
-    // A proper crossing: split the crossed wall and break the new one.
+    // A wall ending on the new wall's middle (a T) leaves it whole. A proper
+    // crossing (an X): split the crossed wall and break the new one.
     if ((da > ON_LINE && db < -ON_LINE) || (da < -ON_LINE && db > ON_LINE)) {
       const p = round3(lerp(w.a, w.b, da / (da - db)));
       const t = dot(sub(p, a), u);

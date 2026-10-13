@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { addWall, emptyPlan, PlanStore, samplePlan, type PlanData, type Wall } from '../../core/model';
 import { gradeOf } from '../../core/shared';
+import { addSplitWall } from '../../core/tee-fixtures';
 import '../rooms/index';
 import './index';
 import { applyFoundation, chainLoops, footprintLoops, foundationSegments, pierLayout, spacedPoints } from './generate';
@@ -75,11 +76,13 @@ describe('foundation walls', () => {
   });
 
   it('keeps straight runs as one wall even where interior walls meet the wall above', () => {
-    const store = load(samplePlan());
-    const walls = foundationWalls(store);
-    // 44' x 32' box: four stem walls, despite the exterior walls being split at every interior wall.
-    expect(walls).toHaveLength(4);
-    expect(corners(walls)).toEqual(['1,1', '1,383', '527,1', '527,383'].sort());
+    // 44' x 32' box: four stem walls, whether the exterior walls are whole where the interior walls tee into
+    // them or split there (as older plans have them).
+    for (const plan of [samplePlan(), samplePlan(addSplitWall)]) {
+      const walls = foundationWalls(load(plan));
+      expect(walls).toHaveLength(4);
+      expect(corners(walls)).toEqual(['1,1', '1,383', '527,1', '527,383'].sort());
+    }
   });
 
   it('separates a garage with its own wall and drops its slab', () => {
@@ -88,8 +91,9 @@ describe('foundation walls', () => {
     d.roomTags.push({ id: 'g1', levelId: 'L1', at: { x: 480, y: 150 }, type: 'garage' });
     const store = load(d);
     const walls = foundationWalls(store);
-    // Exterior walls broken at the separator (a T), plus the separator itself, centred under the wall above.
-    expect(walls).toHaveLength(7);
+    // Exterior walls whole through the separator's T (as walls drawn there are), plus the separator itself,
+    // centred under the wall above.
+    expect(walls).toHaveLength(5);
     expect(walls.some((w) => Math.abs(w.a.x - 360) < 1e-6 && Math.abs(w.b.x - 360) < 1e-6)).toBe(true);
     expect(corners(walls)).toContain('360,1');
     const level = foundationLevel(store.data)!;
@@ -140,7 +144,7 @@ describe('foundation walls', () => {
   it('keeps walls an interior foundation wall was joined to', () => {
     const store = load(planWith([{ x: 0, y: 0 }, { x: 240, y: 0 }, { x: 240, y: 180 }, { x: 0, y: 180 }]));
     const level = foundationLevel(store.data)!;
-    // A bearing wall drawn in the crawlspace splits two stem walls (T joints).
+    // A bearing wall drawn in the crawlspace tees into two stem walls (which stay whole).
     store.commit((d) => void addWall(d, level.id, { x: 120, y: 1 }, { x: 120, y: 179 }, 8, level.height));
     expect(store.rooms(level.id)).toHaveLength(2);
     store.commit((d) => (d.materials['x:y'] = 'paint-white'));

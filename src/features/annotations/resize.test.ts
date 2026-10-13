@@ -20,7 +20,7 @@ function house(): PlanData {
     { x: 0, y: ft(20) },
   ];
   for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], T, 96);
-  // An interior wall T'd into the top and bottom walls.
+  // An interior wall T'd into the top and bottom walls (which stay whole there).
   addWall(d, 'L1', { x: ft(12), y: 0 }, { x: ft(12), y: ft(20) }, 4, 96);
   return d;
 }
@@ -53,11 +53,11 @@ describe('typing a wall length into its dimension', () => {
     const r = wallResizeFor(world, dim, resolvedPoints(dim, world))!;
     expect(r).not.toBeNull();
     expect(r.value).toBeCloseTo(ft(20) + T);
-    // The whole top wall line (both pieces either side of the T) moves.
-    expect(r.moveWalls).toHaveLength(2);
+    // The top wall (whole at the T) moves.
+    expect(r.moveWalls).toHaveLength(1);
     expect(applyWallResize(app, r, ft(22) + T)).toBe(true);
     const top = app.store.data.walls.filter((w) => w.a.y === w.b.y && w.a.y < 0);
-    expect(top).toHaveLength(2);
+    expect(top).toHaveLength(1);
     expect(top.every((w) => w.a.y === -24)).toBe(true);
     // Left, right and the interior wall stretched up to it.
     expect(app.store.data.walls.filter((w) => w.a.x === w.b.x && Math.min(w.a.y, w.b.y) === -24)).toHaveLength(3);

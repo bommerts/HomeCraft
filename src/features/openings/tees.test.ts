@@ -301,9 +301,10 @@ describe('doors and windows near a T-junction (focused)', () => {
 
   it('a wall ending on a window pushes it off the T in both forms', () => {
     const { split, whole } = forms(teeBox());
-    split.commit((d) => addWall(d, d.levels[0].id, P(180, 120), P(180, 0), 4.5, 96));
-    // The whole form as Chief draws it: the top wall stays whole under the new wall's end.
-    whole.commit((d) => d.walls.push({ id: newId('w'), levelId: d.levels[0].id, a: P(180, 120), b: P(180, 0), thickness: 4.5, height: 96 }));
+    // As older plans were drawn, the wall it ends on split there; as walls are drawn now (and in Chief), that wall stays whole.
+    split.commit((d) => addSplitWall(d, d.levels[0].id, P(180, 120), P(180, 0), 4.5, 96));
+    whole.commit((d) => addWall(d, d.levels[0].id, P(180, 120), P(180, 0), 4.5, 96));
+    expect(split.data.walls.filter((w) => w.a.y === 0 && w.b.y === 0)).toHaveLength(3);
     expect(whole.data.walls.filter((w) => w.a.y === 0 && w.b.y === 0)).toHaveLength(1);
     expect(allKeys(whole)).toEqual(allKeys(split));
   });

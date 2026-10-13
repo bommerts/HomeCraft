@@ -3,12 +3,13 @@
 //
 // Chief Architect X18 keeps a wall whole where another wall's end meets its
 // middle (a T-junction): only Add Break divides walls, and collinear walls of
-// one specification merge (Auto Merge Collinear Walls). This app still
-// splits the host there (addWallPieces), so until it stops, every feature
-// must give the same results for both forms of a plan:
+// one specification merge (Auto Merge Collinear Walls). addWallPieces keeps
+// walls whole there too, but plans drawn before it did have their hosts
+// split at every T, so every feature must give the same results for both
+// forms of a plan:
 //
-//   split  the plan split at every T, as older plans have it (build it with
-//          addSplitWall, which splits there whatever addWall does)
+//   split  the plan as older plans have it (hosts split at every T: build it
+//          with addSplitWall, which adds walls as addWall used to)
 //   whole  wholeForm(split): each host split only because of a T merged back
 //          into one wall, as Chief keeps it (never across a crossing, never
 //          pieces whose specifications or tops differ); Auto Merge

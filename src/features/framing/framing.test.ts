@@ -230,11 +230,11 @@ describe('floor framing', () => {
     expect(r.platforms).toHaveLength(1);
   });
 
-  /** Mark the wall at x = 24' (split where the hall walls meet it) as a Bearing Wall, as the Wall Specification does. */
+  /** Mark the wall at x = 24' (whole where the hall walls tee into it) as a Bearing Wall, as the Wall Specification does. */
   const bearing24 = (d: PlanData): void => {
     const w = d.walls.find((x) => x.levelId === 'L1' && x.a.x === 288 && x.b.x === 288)!;
     const run = collinearRun(d, w);
-    expect(run).toHaveLength(3);
+    expect(run).toEqual([w]);
     for (const x of run) x.bearing = true;
   };
 

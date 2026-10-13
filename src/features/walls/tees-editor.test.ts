@@ -1,15 +1,24 @@
 // Whole walls at T-junctions in the plan editor, every feature loaded
 // (tees.test.ts compares the walls feature alone): the end of a wall teeing
 // into a whole wall, dragged by its handle or from a press on that wall near
-// the T, slides along it just as along the pieces of a wall split there; and
-// continuous drawing goes on from a corner on a whole wall's middle.
+// the T, slides along it just as along the pieces of a wall split there;
+// continuous drawing goes on from a corner on a whole wall's middle; and a
+// wall drawn, dragged or joined (Fix Wall Connections) onto another wall's
+// middle leaves that wall whole, with the same rooms, foundation, roof and
+// automatic dimensions as the wall split there, while Add Break and a wall
+// drawn across another still divide walls.
 
 import { describe, expect, it } from 'vitest';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { closestOnSegment, dist, type Vec2 } from '../../core/geometry';
-import { clone, emptyPlan, type PlanData } from '../../core/model';
-import { features, layers } from '../../core/registry';
-import { addSplitWall, joinSegments, mergeAtTees, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { editTools, runEditTool } from '../../core/edit-tools';
+import { installEditTools } from '../../core/edit-tools-builtin';
+import { addWall, clone, emptyPlan, PlanStore, splitWall, type PlanData } from '../../core/model';
+import { commands, features, layers } from '../../core/registry';
+import { addSplitWall, joinSegments, polyKey, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import type { NewDimension } from '../annotations/autodims';
+import { exteriorDimsFor, roomDimsFor } from '../annotations/dim-tools';
+import { foundationLevel } from '../foundations/model';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 
@@ -93,12 +102,162 @@ describe('continuous drawing', () => {
     t.click(P(60, -120), { alt: true });
     t.click(P(60, 0));
     const at = (p: Vec2): boolean => t.app.store.wallsOn(t.app.levelId).some((w) => closestOnSegment(p, w.a, w.b).d < 0.5 && dist(p, w.a) > 1 && dist(p, w.b) > 1);
-    // The top wall is whole again (as Auto Merge Collinear Walls will keep it): the corner drawing goes on from is on its middle.
-    t.app.store.commit((d) => void mergeAtTees(d));
+    // The top wall stays whole: the corner drawing goes on from is on its middle.
     expect(at(P(60, 0))).toBe(true);
     t.click(P(180, -120));
     // A wall from that corner to the click (at 45°, on the snap grid).
     const drawn = (w: { a: Vec2; b: Vec2 }): boolean => (dist(w.a, P(60, 0)) < 0.5 && dist(w.b, P(180, -120)) < 1) || (dist(w.b, P(60, 0)) < 0.5 && dist(w.a, P(180, -120)) < 1);
     expect(t.app.store.wallsOn(t.app.levelId).some(drawn)).toBe(true);
+  });
+});
+
+describe('walls kept whole at T-junctions, as Chief draws them', () => {
+  /** The walls on Floor 1 as "(x,y)-(x,y)" keys (either way round), sorted. */
+  const keys = (t: TestEditor): string[] => t.app.store.wallsOn(t.app.levelId).map((w) => segKey(w.a, w.b)).sort();
+  const BOX = [segKey(P(0, 0), P(360, 0)), segKey(P(360, 0), P(360, 240)), segKey(P(360, 240), P(0, 240)), segKey(P(0, 240), P(0, 0))];
+  const PARTITION = [...BOX, segKey(P(180, 0), P(180, 240))].sort();
+
+  /** A 30' x 20' room drawn with the Rectangular Room tool, then an Interior Wall from the middle of its top wall to the middle of its bottom wall. */
+  async function drawn(): Promise<TestEditor> {
+    const t = await editor(emptyPlan());
+    t.setTool('room-rect');
+    t.drag(P(0, 0), P(360, 240));
+    t.setTool('interior-wall');
+    t.drag(P(180, 0), P(180, 240));
+    t.key('Escape');
+    t.setTool('select');
+    return t;
+  }
+
+  /** The same plan as older plans have it: each wall others tee into split there. */
+  function splitCopy(t: TestEditor): PlanStore {
+    const d = clone(t.app.store.data);
+    for (const [hostId, stems] of t.app.store.teeStems(t.app.levelId)) {
+      // From the far end back, so the host keeps its id and each cut is on the piece still holding it.
+      for (const s of [...stems].reverse()) splitWall(d, d.walls.find((w) => w.id === hostId)!, s.p);
+    }
+    const s = new PlanStore();
+    s.load(d);
+    return s;
+  }
+
+  it('leaves the top and bottom walls whole when a wall is drawn from one to the other, and divides the room', async () => {
+    const t = await drawn();
+    expect(keys(t)).toEqual(PARTITION);
+    expect(t.app.store.rooms(t.app.levelId)).toHaveLength(2);
+    // A click either side of the T selects the one top wall.
+    const top = t.app.store.wallsOn(t.app.levelId).find((w) => w.a.y === 0 && w.b.y === 0)!;
+    for (const x of [60, 300]) {
+      t.app.select(null);
+      t.click(P(x, 0));
+      expect(t.sel()).toEqual([`wall:${top.id}`]);
+    }
+    // One undo step takes the wall away again (the top and bottom walls were never cut); redo brings it back.
+    t.app.store.undo();
+    expect(keys(t)).toEqual([...BOX].sort());
+    t.app.store.redo();
+    expect(keys(t)).toEqual(PARTITION);
+  });
+
+  it('builds the same foundation, roof and automatic dimensions as the plan split at its T’s', async () => {
+    const t = await drawn();
+    const whole = t.app.store;
+    const split = splitCopy(t);
+    const L = t.app.levelId;
+    expect(split.wallsOn(L)).toHaveLength(7);
+    expect([...split.teeStems(L).values()].flat()).toHaveLength(0);
+    expect([...whole.teeStems(L).values()].flat()).toHaveLength(2);
+    const area = (s: PlanStore): string[] => s.rooms(L).map((r) => r.area.toFixed(3)).sort();
+    expect(area(whole)).toEqual(area(split));
+    // Foundation: stem walls under the box only (the partition bears nothing), whole from corner to corner.
+    const stems = (s: PlanStore): { a: Vec2; b: Vec2 }[] => s.data.walls.filter((w) => w.levelId === foundationLevel(s.data)?.id && w.kind === 'foundation');
+    expect(stems(whole)).toHaveLength(4);
+    expect(sortedKeys(joinSegments(stems(whole)))).toEqual(sortedKeys(joinSegments(stems(split))));
+    // Roof planes.
+    const roof = (s: PlanStore): string[] => (s.data.roofPlanes ?? []).map((p) => `${polyKey(p.outline)} ${p.pitch}`).sort();
+    expect(roof(whole).length).toBeGreaterThan(0);
+    expect(roof(whole)).toEqual(roof(split));
+    // Auto Exterior and Room Dimensions: the same rows, the top and bottom rows locating the partition.
+    const dims = (rows: NewDimension[]): string[] => rows.map((x) => [x.a, ...(x.mid ?? []), x.b].map(ptKey).sort().join(' ')).sort();
+    const ext = exteriorDimsFor(whole.data, L);
+    expect(dims(ext)).toEqual(dims(exteriorDimsFor(split.data, L)));
+    expect(ext.some((x) => (x.mid ?? []).some((p) => Math.abs(p.x - 180) < 0.01))).toBe(true);
+    expect(dims(roomDimsFor(whole.data, L, null))).toEqual(dims(roomDimsFor(split.data, L, null)));
+  });
+
+  it('makes a T without splitting the wall a dragged wall end lands on (undo and redo)', async () => {
+    const t = await editor(emptyPlan());
+    t.setTool('room-rect');
+    t.drag(P(0, 0), P(360, 240));
+    t.setTool('interior-wall');
+    t.drag(P(180, 60), P(180, 240));
+    t.key('Escape');
+    t.setTool('select');
+    const stem = t.app.store.wallsOn(t.app.levelId).find((w) => w.a.x === 180 && w.b.x === 180)!;
+    t.click(P(180, 150));
+    expect(t.sel()).toEqual([`wall:${stem.id}`]);
+    const before = keys(t);
+    // Its free end dragged onto the middle of the top wall.
+    t.drag(P(180, 60), P(180, 0), { steps: 8 });
+    expect(keys(t)).toEqual(PARTITION);
+    expect(t.app.store.rooms(t.app.levelId)).toHaveLength(2);
+    t.app.store.undo();
+    expect(keys(t)).toEqual(before);
+    t.app.store.redo();
+    expect(keys(t)).toEqual(PARTITION);
+  });
+
+  it('Fix Wall Connections joins a wall to the middle of another without splitting it (undo and redo)', async () => {
+    const d = emptyPlan();
+    const pts = [P(0, 0), P(360, 0), P(360, 240), P(0, 240)];
+    for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+    // 4" short of the top wall's centerline (1" short of its face).
+    addWall(d, 'L1', P(180, 240), P(180, 4), 4.5, 96);
+    const t = await editor(d);
+    const before = keys(t);
+    commands.get('walls.fixConnections')!.run(t.app);
+    expect(keys(t)).toEqual(PARTITION);
+    expect(t.app.store.rooms(t.app.levelId)).toHaveLength(2);
+    t.app.store.undo();
+    expect(keys(t)).toEqual(before);
+    t.app.store.redo();
+    expect(keys(t)).toEqual(PARTITION);
+  });
+
+  it('Add Break still divides a wall, at a T or anywhere along it, and the break stays (undo and redo)', async () => {
+    for (const x of [180, 90]) {
+      const t = await drawn();
+      installEditTools(t.app);
+      const top = t.app.store.wallsOn(t.app.levelId).find((w) => w.a.y === 0 && w.b.y === 0)!;
+      t.click(P(270, 0));
+      expect(t.sel()).toEqual([`wall:${top.id}`]);
+      runEditTool(t.app, editTools.get('edit.addBreak')!, t.app.selection);
+      t.click(P(x, 0));
+      const broken = [...BOX.slice(1), segKey(P(0, 0), P(x, 0)), segKey(P(x, 0), P(360, 0)), segKey(P(180, 0), P(180, 240))].sort();
+      expect(keys(t), `${x}`).toEqual(broken);
+      // Another edit leaves the break.
+      t.app.store.commit((dd) => void (dd.walls.find((w) => w.a.x === 180 && w.b.x === 180)!.height = 100));
+      expect(keys(t), `${x}`).toEqual(broken);
+      t.app.store.undo();
+      t.app.store.undo();
+      expect(keys(t), `${x}`).toEqual(PARTITION);
+      t.app.store.redo();
+      expect(keys(t), `${x}`).toEqual(broken);
+    }
+  });
+
+  it('still splits both walls where a new wall crosses another (undo and redo)', async () => {
+    const t = await drawn();
+    t.setTool('interior-wall');
+    t.drag(P(0, 120), P(360, 120));
+    t.key('Escape');
+    // The partition and the new wall cross at (180, 120): both split there; the walls they tee into stay whole.
+    const crossed = [...BOX, ...[P(180, 0), P(180, 240), P(0, 120), P(360, 120)].map((p) => segKey(p, P(180, 120)))].sort();
+    expect(keys(t)).toEqual(crossed);
+    expect(t.app.store.rooms(t.app.levelId)).toHaveLength(4);
+    t.app.store.undo();
+    expect(keys(t)).toEqual(PARTITION);
+    t.app.store.redo();
+    expect(keys(t)).toEqual(crossed);
   });
 });

@@ -548,13 +548,25 @@ export function carryFoundationSettings(w: Wall, old: Wall[]): void {
   for (const k of WALL_FOUNDATION_KEYS) if (from[k] !== undefined && to[k] === undefined) to[k] = from[k];
 }
 
+/** How far walls w and o run along the same line together (0 when they are not on one line). */
+function sharedLength(w: Wall, o: Wall): number {
+  const L = wallLength(w);
+  if (L < 1e-6 || wallLength(o) < 1e-6) return 0;
+  const u = wallDir(w);
+  const n = perp(u);
+  if (!parallel(u, wallDir(o)) || Math.abs(dot(sub(o.a, w.a), n)) > 0.05 || Math.abs(dot(sub(o.b, w.a), n)) > 0.05) return 0;
+  const [t0, t1] = [dot(sub(o.a, w.a), u), dot(sub(o.b, w.a), u)];
+  return Math.max(0, Math.min(L, Math.max(t0, t1)) - Math.max(0, Math.min(t0, t1)));
+}
+
 /**
  * Make the foundation level's generated walls match `segs`; returns true if
  * walls changed. A line keeps the walls that cover it (however they are cut
  * along it). Walls kept whole through the T's of a straight run (wholeRuns)
  * cover several of its lines, and are kept when they meet only where lines
  * or other walls end, never at a cut left where a T was. Lines no walls
- * cover get new walls, one per stretch of a run (whole through its T's).
+ * cover get new walls, one per stretch of a run (whole through its T's),
+ * each taking the id of a replaced wall along it.
  */
 function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: FoundationSettings): boolean {
   const T = f.wallThickness;
@@ -618,7 +630,24 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
   const gone = d.walls.filter((w) => removed.has(w.id));
   d.walls = d.walls.filter((w) => !removed.has(w.id));
   const before = new Set(d.walls.map((w) => w.id));
-  for (const s of missing) addWallPieces(d, level.id, s.a, s.b, T, H, { kind: 'foundation', foundationAuto: true });
+  const taken = new Set<Wall>();
+  for (const s of missing) {
+    for (const w of addWallPieces(d, level.id, s.a, s.b, T, H, { kind: 'foundation', foundationAuto: true })) {
+      // The replaced wall running along it furthest goes on as the new one (its id, so its paint, and its
+      // direction): a wall whole through the T's of a run is kept when part of the run changes, as its pieces were.
+      let old: Wall | null = null;
+      let most = 1;
+      for (const g of gone) {
+        const t = taken.has(g) ? 0 : sharedLength(g, w);
+        if (t > most) [old, most] = [g, t];
+      }
+      if (!old) continue;
+      taken.add(old);
+      w.id = old.id;
+      if (dot(sub(old.b, old.a), sub(w.b, w.a)) < 0) [w.a, w.b] = [w.b, w.a];
+      carryFoundationSettings(w, [old]);
+    }
+  }
   // A replaced wall's Foundation panel settings carry over to the new walls along it.
   for (const w of d.walls) if (w.levelId === level.id && !before.has(w.id)) carryFoundationSettings(w, gone);
   for (const { o, at } of orphans) {

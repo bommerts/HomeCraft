@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { pointInPolygon } from '../../core/geometry';
 import { addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
+import { addSplitWall } from '../../core/tee-fixtures';
 import {
   applyPaint,
   collinearRun,
@@ -13,17 +14,20 @@ import {
   wallSidesFacing,
   type SurfaceIndex,
 } from './painter-core';
+import { roomFaceKeys } from '../rooms/faces';
 
 /**
- * Two rooms side by side: a 240" x 144" box split by an interior wall at
- * x = 120 (left room "A", right room "B").
+ * Two rooms side by side: a 240" x 144" box divided by an interior wall at
+ * x = 120 (left room "A", right room "B"). `add` adds the walls: addWall
+ * keeps the front and back walls whole where it tees into them,
+ * addSplitWall splits them there (as older plans have them).
  */
-function twoRooms(): PlanStore {
+function twoRooms(add: typeof addWall = addWall): PlanStore {
   const d = emptyPlan();
   const P = (x: number, y: number): { x: number; y: number } => ({ x, y });
   const pts = [P(0, 0), P(240, 0), P(240, 144), P(0, 144)];
-  for (let i = 0; i < 4; i++) addWall(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
-  addWall(d, 'L1', P(120, 0), P(120, 144), 4, 96);
+  for (let i = 0; i < 4; i++) add(d, 'L1', pts[i], pts[(i + 1) % 4], 6, 96);
+  add(d, 'L1', P(120, 0), P(120, 144), 4, 96);
   const store = new PlanStore();
   store.load(d);
   return store;
@@ -49,8 +53,8 @@ function indexFor(store: PlanStore): SurfaceIndex {
 }
 
 describe('wall sides facing a room', () => {
-  it('finds exactly the four sides around each room', () => {
-    const store = twoRooms();
+  it('finds exactly the four sides around each room (walls split at the T, as older plans have them)', () => {
+    const store = twoRooms(addSplitWall);
     expect(store.rooms('L1')).toHaveLength(2);
     const a = roomAt(store, 60, 72);
     const sides = wallSidesFacing(store.wallsOn('L1'), a);
@@ -73,20 +77,40 @@ describe('wall sides facing a room', () => {
     expect(shared).toHaveLength(1);
     expect(sidesB.find((q) => splitKey(q).entity === splitKey(shared[0]).entity)).not.toBe(shared[0]);
   });
+
+  it('finds the inside of a front or back wall kept whole at the T facing both rooms', () => {
+    const store = twoRooms();
+    const [a, b] = [roomAt(store, 60, 72), roomAt(store, 180, 72)];
+    const [sidesA, sidesB] = [a, b].map((r) => wallSidesFacing(store.wallsOn('L1'), r));
+    expect(sidesA).toHaveLength(4);
+    expect(sidesB).toHaveLength(4);
+    // The front and back walls' inside sides face both; the interior wall shows one side to each.
+    const both = sidesA.filter((k) => sidesB.includes(k)).map((k) => store.wall(splitKey(k).entity)!);
+    expect(both.map((w) => w.a.y).sort((m, n) => m - n)).toEqual([0, 144]);
+    // The Material Painter paints each room's part of those sides (a section per room).
+    expect(roomFaceKeys(store, a).filter((k) => k.includes('@'))).toHaveLength(2);
+  });
 });
 
 describe('painter scopes', () => {
   it('Room scope with matching paints only the walls around the clicked room', () => {
-    const store = twoRooms();
-    const index = indexFor(store);
-    const a = roomAt(store, 60, 72);
-    const sides = wallSidesFacing(store.wallsOn('L1'), a);
-    const keys = scopeSurfaces(store, index, { surface: sides[0], levelId: 'L1', at: { x: 60, y: 72 } }, 'room', true);
-    expect(new Set(keys)).toEqual(new Set(sides));
+    // Walls split at the T (each side faces one room) or whole there (the room's sections of the sides facing both).
+    for (const [form, add] of [
+      ['split', addSplitWall],
+      ['whole', addWall],
+    ] as const) {
+      const store = twoRooms(add);
+      const index = indexFor(store);
+      const a = roomAt(store, 60, 72);
+      const sides = wallSidesFacing(store.wallsOn('L1'), a);
+      const keys = scopeSurfaces(store, index, { surface: sides[0], levelId: 'L1', at: { x: 60, y: 72 } }, 'room', true);
+      expect({ form, keys: new Set(keys) }).toEqual({ form, keys: new Set(roomFaceKeys(store, a)) });
+      if (form === 'split') expect(new Set(keys)).toEqual(new Set(sides));
+    }
   });
 
   it('Room scope without matching only takes the clicked kind of surface', () => {
-    const store = twoRooms();
+    const store = twoRooms(addSplitWall);
     const index = indexFor(store);
     const a = roomAt(store, 60, 72);
     const sides = wallSidesFacing(store.wallsOn('L1'), a);
@@ -115,9 +139,14 @@ describe('painter scopes', () => {
   });
 
   it('Component scope paints a whole straight facade outside, split walls included', () => {
-    const store = twoRooms();
+    // The front wall kept whole at the interior wall's T: its outside side.
+    const whole = twoRooms();
+    const wall = whole.wallsOn('L1').find((w) => w.thickness === 6 && w.a.y === 144 && w.b.y === 144)!;
+    const out = `${wall.id}:${wallSideAt(wall, { x: 60, y: 160 })}`;
+    expect(scopeSurfaces(whole, indexFor(whole), { surface: out, levelId: 'L1' }, 'component', true)).toEqual([out]);
+    const store = twoRooms(addSplitWall);
     const index = indexFor(store);
-    // The interior wall at x = 120 splits the front (y = 144) and back (y = 0) walls in two.
+    // Split at the T (as older plans have it): the front (y = 144) and back (y = 0) walls are in two.
     const front = store.wallsOn('L1').filter((w) => w.thickness === 6 && w.a.y === 144 && w.b.y === 144);
     expect(front).toHaveLength(2);
     expect(collinearRun(store.wallsOn('L1'), front[0]).map((w) => w.id).sort()).toEqual(front.map((w) => w.id).sort());

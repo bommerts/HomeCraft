@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { dist, dot, type Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, newId, PlanStore, type PlanData } from '../../core/model';
-import { buildAnchorWorld, resolveAnchor, walkRun } from './anchors';
+import { addSplitWall } from '../../core/tee-fixtures';
+import { buildAnchorWorld, resolveAnchor, teeGaps, walkRun } from './anchors';
 import { autoExteriorDims, autoInteriorDims, autoRoomDims, roomLabelBox, type NewDimension } from './autodims';
 import { linearLayout, measureAxis } from './dimgeom';
 import './data';
@@ -30,6 +31,7 @@ function exterior(store: PlanStore): NewDimension[] {
       ix: world.ix,
       footprints: store.footprints('L1'),
       exteriorWallIds: new Set(store.exteriorWalls('L1').map((w) => w.id)),
+      exteriorStretches: store.exteriorStretches('L1'),
       openings: store.openingsOn('L1'),
     },
     { firstOffset: 40, separation: 20 },
@@ -162,17 +164,19 @@ describe('auto exterior dimensions', () => {
 });
 
 describe('wall runs', () => {
-  it('walks the outside face past a T but stops on the inside', () => {
-    const d = polygonHouse([
+  it('walks the outside face of a wall split at a T on past it but stops on the inside', () => {
+    const d = emptyPlan();
+    const pts = [
       { x: 0, y: 0 },
       { x: ft(30), y: 0 },
       { x: ft(30), y: ft(20) },
       { x: 0, y: ft(20) },
-    ]);
-    addWall(d, 'L1', { x: ft(12), y: 0 }, { x: ft(12), y: ft(20) }, 4.5, H);
+    ];
+    for (let i = 0; i < 4; i++) addSplitWall(d, 'L1', pts[i], pts[(i + 1) % 4], T, H);
+    addSplitWall(d, 'L1', { x: ft(12), y: 0 }, { x: ft(12), y: ft(20) }, 4.5, H);
     const store = storeOf(d);
     const world = buildAnchorWorld(store.data, 'L1', store.outlines('L1'));
-    // The top wall was split at the T (12').
+    // The top wall is split at the T (12'), as older plans have it.
     const left = store.data.walls.find((w) => w.a.y === 0 && w.b.y === 0 && Math.min(w.a.x, w.b.x) === 0)!;
     const toT = left.a.x === 0 ? 'b' : 'a';
     // Which side of `left` is outside (y < 0)?
@@ -184,6 +188,25 @@ describe('wall runs', () => {
     expect(inRun.point.x).toBeCloseTo(ft(12) - 2.25);
     // Resolving a wall-end anchor gives the same corner.
     expect(resolveAnchor(world, { k: 'wend', w: left.id, end: toT, side: outside })!.x).toBeCloseTo(ft(30) + T / 2);
+  });
+
+  it('runs along a wall kept whole at a T to its far corner, the wall teeing in interrupting only the face it meets', () => {
+    const d = polygonHouse([
+      { x: 0, y: 0 },
+      { x: ft(30), y: 0 },
+      { x: ft(30), y: ft(20) },
+      { x: 0, y: ft(20) },
+    ]);
+    addWall(d, 'L1', { x: ft(12), y: 0 }, { x: ft(12), y: ft(20) }, 4.5, H);
+    const store = storeOf(d);
+    const world = buildAnchorWorld(store.data, 'L1', store.outlines('L1'));
+    // The top wall stays whole at the T (12'), as in Chief. It runs +x: its left face (+1) is inside.
+    const top = store.data.walls.filter((w) => w.a.y === 0 && w.b.y === 0);
+    expect(top).toHaveLength(1);
+    expect(walkRun(world.ix, top[0], 'b', -1).point.x).toBeCloseTo(ft(30) + T / 2);
+    expect(walkRun(world.ix, top[0], 'b', 1).point.x).toBeCloseTo(ft(30) - T / 2);
+    expect(teeGaps(world.ix, top[0], 1)).toEqual([[ft(12) - 2.25, ft(12) + 2.25]]);
+    expect(teeGaps(world.ix, top[0], -1)).toEqual([]);
   });
 });
 

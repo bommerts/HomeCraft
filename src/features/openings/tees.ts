@@ -1,6 +1,6 @@
 // Doors and windows at T-junctions. Chief Architect keeps a wall whole where
-// another wall's end meets its middle (a T); plans drawn before that have the
-// wall split there (core addWallPieces). A door or window keeps to one
+// another wall's end meets its middle (a T), as core addWallPieces does;
+// older plans have the wall split there. A door or window keeps to one
 // stretch of its wall, between the wall's ends and its T's, just as it keeps
 // to its piece of a split wall: the stretch is the piece, with the same end
 // margins, so placing, dragging, resizing and pasting give the same result

@@ -62,8 +62,9 @@ export function isFramedWall(d: PlanData, w: Wall): boolean {
 
 /**
  * The straight run a wall belongs to: walls that continue it in line through
- * the joints where other walls meet it (Chief's walls don't break there, ours
- * do), so a Bearing Wall setting applies to the whole wall a user sees.
+ * the joints where other walls meet it (walls stay whole there, as in Chief,
+ * but older plans have them split there), so a Bearing Wall setting applies
+ * to the whole wall a user sees.
  */
 export function collinearRun(d: PlanData, w: Wall): Wall[] {
   const u = norm(sub(w.b, w.a));

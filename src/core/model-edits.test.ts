@@ -54,18 +54,37 @@ describe('addWall', () => {
     expect(s.data.walls.filter((w) => w.a.x === 240 && w.b.x === 240)).toHaveLength(2);
   });
 
-  it('breaks the new wall where another wall ends on it (T-junction)', () => {
+  it('keeps the new wall whole where other walls end on it, from either side (T-junctions, as Chief does)', () => {
     const d = emptyPlan();
     addWall(d, 'L1', P(120, 0), P(120, 100), 6, 96);
+    addWall(d, 'L1', P(120, 200), P(120, 100), 6, 96);
+    addWall(d, 'L1', P(60, 0), P(60, 100), 6, 96);
     const pieces = addWallPieces(d, 'L1', P(0, 100), P(240, 100), 6, 96);
-    expect(pieces.map((w) => [w.a, w.b])).toEqual([
-      [P(0, 100), P(120, 100)],
-      [P(120, 100), P(240, 100)],
-    ]);
+    expect(pieces.map((w) => [w.a, w.b])).toEqual([[P(0, 100), P(240, 100)]]);
+    expect(d.walls).toHaveLength(4);
   });
 
-  it('builds the sample house with the same walls as before', () => {
-    expect(samplePlan().walls).toHaveLength(21);
+  it('keeps a wall whole where a new wall starts or ends on its middle, and rooms are still divided there', () => {
+    const s = new PlanStore();
+    const d = emptyPlan();
+    box(d);
+    s.load(d);
+    s.commit((dd) => addWall(dd, 'L1', P(120, 0), P(120, 180), 4, 96));
+    expect(s.data.walls).toHaveLength(5);
+    expect(s.rooms('L1')).toHaveLength(2);
+    for (const r of s.rooms('L1')) expect(r.area).toBeCloseTo(115 * 174, 6);
+    // A Room Divider is no different.
+    s.commit((dd) => addWall(dd, 'L1', P(0, 90), P(120, 90), 2, 96, { kind: 'divider' }));
+    s.commit((dd) => addWall(dd, 'L1', P(60, 90), P(60, 180), 4, 96));
+    expect(s.data.walls).toHaveLength(7);
+    expect(s.rooms('L1')).toHaveLength(4);
+  });
+
+  it('builds the sample house with its walls whole where others tee into them', () => {
+    const s = new PlanStore();
+    s.load(samplePlan());
+    expect(s.data.walls).toHaveLength(10);
+    expect(s.rooms(s.data.levels[0].id)).toHaveLength(6);
   });
 
   it('removes exact duplicate walls on normalize and keeps their openings', () => {

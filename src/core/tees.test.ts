@@ -28,6 +28,7 @@ import {
   type Wall,
 } from './model';
 import {
+  addSplitWall,
   bothForms,
   ellPlan,
   FIXTURES,
@@ -120,7 +121,7 @@ describe('wall stretches', () => {
   });
 
   it('agrees with the rooms: each room edge is a stretch with that room on the side it faces', () => {
-    for (const d of [tee(), ell(), samplePlan()]) {
+    for (const d of [tee(), ell(), samplePlan(), samplePlan(addSplitWall)]) {
       const s = load(d);
       const levelId = s.data.levels[0].id;
       const stretches = s.wallStretches(levelId);
@@ -146,7 +147,7 @@ describe('wall stretches', () => {
 
 describe('exterior walls and stretches', () => {
   it('keeps the exterior walls of a plan split at its T-junctions as they were', () => {
-    const s = load(samplePlan());
+    const s = load(samplePlan(addSplitWall));
     const levelId = s.data.levels[0].id;
     expect(s.exteriorWalls(levelId).map((w) => w.id)).toEqual(midpointExterior(s, levelId));
     // Three pieces on the top, bottom and right walls, two on the left.
@@ -196,8 +197,11 @@ describe('T stems', () => {
       [60, 'right', 'out', 2.25],
       [120, 'left', 'mid', 2],
     ]);
-    const split = load(samplePlan());
+    const split = load(samplePlan(addSplitWall));
     expect(split.teeStems(split.data.levels[0].id).size).toBe(0);
+    // As walls are drawn now, the sample's walls stay whole where others tee into them.
+    const whole = load(samplePlan());
+    expect([...whole.teeStems(whole.data.levels[0].id).values()].flat()).toHaveLength(11);
   });
 });
 
@@ -331,24 +335,36 @@ describe('splitWall', () => {
     expect('heightB' in piece || 'heightB' in flat.walls[0]).toBe(false);
   });
 
-  it('cuts the raked top of a new wall broken where walls tee into or cross it, so its pieces merge back', () => {
+  it('cuts the raked top of a new wall broken where it crosses a wall, and keeps it whole where a wall tees into it', () => {
     const d = emptyPlan();
     addWall(d, 'L1', P(60, 0), P(60, 120), 4.5, 96);
     addWall(d, 'L1', P(180, -60), P(180, 60), 4.5, 96);
     // As a pasted or imported raked wall is added: its top runs from `height` at a to heightB at b.
     const pieces = addWallPieces(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 } as Partial<Wall>) as Raked[];
     expect(pieces.map((w) => [w.a.x, w.b.x, w.height, w.heightB])).toEqual([
+      [0, 180, 96, 132],
+      [180, 240, 132, 144],
+    ]);
+    // The crossed wall is split; the tee'd one is not. Pieces meeting at a crossing never merge.
+    expect(d.walls.filter((w) => w.a.x === 180 && w.b.x === 180)).toHaveLength(2);
+    expect(mergeCollinearWalls(d)).toEqual([]);
+    // Added as older plans were drawn (split at the T as well), its pieces slope on and merge back at the T.
+    const old = emptyPlan();
+    addWall(old, 'L1', P(60, 0), P(60, 120), 4.5, 96);
+    addWall(old, 'L1', P(180, -60), P(180, 60), 4.5, 96);
+    addSplitWall(old, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 } as Partial<Wall>);
+    const three = old.walls.filter((w) => w.a.y === 0 && w.b.y === 0) as Raked[];
+    expect(three.map((w) => [w.a.x, w.b.x, w.height, w.heightB])).toEqual([
       [0, 60, 96, 108],
       [60, 180, 108, 132],
       [180, 240, 132, 144],
     ]);
-    // The crossed wall is split; the tee'd one is not. The new wall's pieces merge at the T, not at the crossing.
-    expect(mergeCollinearWalls(d).map((m) => [m.kept.id, m.shift])).toEqual([[pieces[0].id, 60]]);
-    const merged = d.walls.find((w) => w.id === pieces[0].id) as Raked;
+    expect(mergeCollinearWalls(old).map((m) => [m.kept.id, m.shift])).toEqual([[three[0].id, 60]]);
+    const merged = old.walls.find((w) => w.id === three[0].id) as Raked;
     expect([merged.a, merged.b, merged.height, merged.heightB]).toEqual([P(0, 0), P(180, 0), 96, 132]);
     // A level wall's pieces stay level.
     const flat = emptyPlan();
-    addWall(flat, 'L1', P(60, 0), P(60, 120), 4.5, 96);
+    addWall(flat, 'L1', P(180, -60), P(180, 60), 4.5, 96);
     for (const w of addWallPieces(flat, 'L1', P(0, 0), P(240, 0), 6, 96)) expect('heightB' in w).toBe(false);
   });
 
@@ -359,9 +375,11 @@ describe('splitWall', () => {
     d.walls = [wall('host', P(0, 0), P(240, 0))];
     splitWall(d, d.walls[0], P(90, 0));
     expect(seen).toEqual(['host: old 0-90, new 90-240']);
-    // A wall drawn onto another wall's middle splits it the same way.
+    // A wall drawn onto another wall's middle leaves it whole (a T); one drawn across it splits it the same way.
     addWall(d, 'L1', P(150, 0), P(150, 120), 4.5, 96);
-    expect(seen[1]).toMatch(/^w\S+: old 0-60, new 60-150$/);
+    expect(seen).toHaveLength(1);
+    addWall(d, 'L1', P(200, -60), P(200, 60), 4.5, 96);
+    expect(seen[1]).toMatch(/^w\S+: old 0-110, new 110-150$/);
   });
 });
 
@@ -371,7 +389,7 @@ describe('mergeCollinearWalls', () => {
   it('merges the pieces of a raked wall whose top slopes on, but not a top that bends or steps', () => {
     const d = emptyPlan();
     d.walls = [wall('w', P(0, 0), P(240, 0), { heightB: 144 } as Partial<Wall>)];
-    addWall(d, 'L1', P(60, 0), P(60, 120), 4.5, 96);
+    addSplitWall(d, 'L1', P(60, 0), P(60, 120), 4.5, 96);
     expect(d.walls).toHaveLength(3);
     const merges = mergeCollinearWalls(d);
     expect(merges.map((m) => [m.kept.id, m.shift])).toEqual([['w', 60]]);
@@ -474,7 +492,7 @@ describe('mergeCollinearWalls', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Parity: the fixtures split at their T's (as addWall builds them) and whole (Chief)
+// Parity: the fixtures split at their T's (as older plans have them: addSplitWall) and whole (Chief)
 
 describe('parity fixtures: split and whole forms', () => {
   const forms = (name: string): Promise<{ split: PlanStore; whole: PlanStore }> => bothForms(FIXTURES[name], { registries: false });

@@ -382,7 +382,9 @@ describe('Reset to Defaults', () => {
     // Room heights: the room follows its floor and its walls come back down.
     counts = resetToDefaults(s.data, roomsOf(s), [L.id], { heights: true, roofDirectives: true, wallHeights: false, dimensionText: true });
     expect(counts.rooms).toBe(1);
-    expect(counts.walls).toBe(great.wallIds.length);
+    // Each wall once: a wall kept whole where others tee into it bounds the room along several edges.
+    expect(great.wallIds.length).toBeGreaterThan(new Set(great.wallIds).size);
+    expect(counts.walls).toBe(new Set(great.wallIds).size);
     expect(counts.roofWalls).toBe(1);
     expect(counts.dimensions).toBe(1);
     for (const id of great.wallIds) expect(s.wall(id)!.height).toBe(L.height);

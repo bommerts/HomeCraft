@@ -163,7 +163,7 @@ export function supportsOn(store: PlanStore, levelId: string): Support[] {
   return mergeCollinear(out.filter((x) => Math.hypot(x.b.x - x.a.x, x.b.y - x.a.y) > 1));
 }
 
-/** Join supports that continue each other in a straight line (walls are split where others meet them). */
+/** Join supports that continue each other in a straight line (the pieces of a wall split where others meet it, or by Add Break). */
 export function mergeCollinear(list: Support[]): Support[] {
   const out = list.map((x) => ({ ...x }));
   let merged = true;

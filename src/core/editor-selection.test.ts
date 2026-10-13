@@ -180,7 +180,7 @@ describe('nudging with the arrow keys', () => {
 });
 
 describe('moving a group', () => {
-  /** A 360" x 240" box with a partition across it at y = 120 (7 walls); top and bottom selected. */
+  /** A 360" x 240" box with a partition across it at y = 120 (5 walls: the sides stay whole at its T's); top and bottom selected. */
   async function box(): Promise<{ t: TestEditor; before: string[]; undo: number }> {
     const t = await editor();
     wall(t, P(0, 0), P(360, 0));
@@ -189,7 +189,7 @@ describe('moving a group', () => {
     wall(t, P(0, 240), P(0, 0));
     wall(t, P(0, 120), P(360, 120));
     const before = t.walls();
-    expect(before).toHaveLength(7);
+    expect(before).toHaveLength(5);
     t.setTool('select');
     t.click(P(180, 0));
     t.click(P(180, 240), { shift: true });

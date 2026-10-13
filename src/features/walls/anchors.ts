@@ -12,7 +12,12 @@
 // end to end as an open polyline, and "adjacent segments may extend or
 // contract in their original directions to maintain their connections"
 // (Editing_Open_Polyline_Based_Objects; Make Parallel/Perpendicular: "adjacent
-// edges extend or contract to maintain contact"). Pure: no DOM.
+// edges extend or contract to maintain contact"). A wall stays whole where
+// another wall's end meets its middle (a T, as in Chief): the wall teeing in
+// slides along its own line as the wall it meets moves (core followTees), or
+// along that wall's new line when both turn in one edit; the pieces of a
+// wall split at its T's (older plans) move as the one wall (WallRun). Pure:
+// no DOM.
 
 import { add, closestOnSegment, cross, dist, dot, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
 import type { Opening, PlanData, Wall } from '../../core/model';

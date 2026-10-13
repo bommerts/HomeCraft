@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { add, dot, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, mergeCollinearWalls, PlanStore, samplePlan, type PlanData, type Wall } from '../../core/model';
+import { addSplitWall } from '../../core/tee-fixtures';
 import '../walls/index';
 import '../rooms/index';
 import './hooks';
@@ -146,7 +147,8 @@ describe('typing walls by location', () => {
       [P(720, 72), P(720, 312)],
       [P(720, 312), P(480, 312)],
     ];
-    for (const [a, b] of pts) addWall(d, 'L1', a, b, 6, 96);
+    // The house's right wall split at the garage's T's, as older plans have it.
+    for (const [a, b] of pts) addSplitWall(d, 'L1', a, b, 6, 96);
     const plan = load(d).data;
     const pieces = (x: PlanData): Wall[] => x.walls.filter((w) => w.a.x === 480 && w.b.x === 480);
     expect(pieces(plan).map((w) => [w.typeId, w.typeAuto])).toEqual([

@@ -15,7 +15,7 @@ import type { Prim } from '../../core/drawing';
 import type { Build3DContext, DragSession, EntityRef, Handle, SnapOptions, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
 import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
-import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoint, type Opening, type PlanData, type Wall } from '../../core/model';
+import { addWallPieces, clone, deleteWall, newId, registerNormalizer, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { editPrefs, handlePixels } from '../../core/view-colors';
@@ -227,10 +227,11 @@ const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000 + 0, y: Ma
 /**
  * Drag the joint at `from`: the wall ends there when the drag starts move
  * together (passing over or stopping on another corner never picks up that
- * corner's walls); T-joins on drop. Doors and windows in the stretched
- * walls stay where they are. The wall `ownerId` (whose end handle is
- * dragged), or a lone wall end, turns about its far end at Allowed Angles
- * (Chief's Extend/Change Angle; Shift 45°/90°, Ctrl unrestricted). At a T
+ * corner's walls); dropped on another wall's middle they make a T, and that
+ * wall stays whole (Chief: only Add Break divides walls). Doors and windows
+ * in the stretched walls stay where they are. The wall `ownerId` (whose end
+ * handle is dragged), or a lone wall end, turns about its far end at Allowed
+ * Angles (Chief's Extend/Change Angle; Shift 45°/90°, Ctrl unrestricted). At a T
  * only the end of the wall teeing in moves (Chief): the wall it meets stays
  * straight and whole and the joint slides along it (where the owner's
  * Allowed Angle ray crosses it, or straight across from the pointer when
@@ -298,9 +299,6 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
       setEnds(app.store.data, ends, target);
       restoreOpenings(app.store.data, anchors);
       current = { ...target };
-    },
-    end() {
-      if (ends.length) splitAtPoint(app.store.data, current, levelId);
     },
   };
 }
@@ -669,7 +667,7 @@ registerEntityType({
     }
     const pa = add(a, delta);
     const pb = add(b, delta);
-    // The pasted wall may be split where it meets or crosses other walls.
+    // The pasted wall may be split where it crosses other walls (walls it meets at a T stay whole).
     const pieces = addWallPieces(d, levelId, pa, pb, thickness, height, extra);
     if (!pieces.length) return null;
     for (const p of pieces) {

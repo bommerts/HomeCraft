@@ -8,7 +8,7 @@
 
 import type { App } from '../../core/app';
 import { closestOnSegment, cross, dist, dot, lineIntersect, norm, samePoint, sub, type Vec2 } from '../../core/geometry';
-import { addWallPieces, splitAtPoint, type PlanData, type Wall } from '../../core/model';
+import { addWallPieces, type PlanData, type Wall } from '../../core/model';
 import { registerCommand, registerTool } from '../../core/registry';
 import { anchorOpenings, restoreOpenings } from './anchors';
 import { chainTool } from './chain';
@@ -283,14 +283,12 @@ registerCommand({
 
 const r3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000 });
 
-/** Where a loose wall end could connect: a point, how far it is, and what else moves or splits. */
+/** Where a loose wall end could connect: a point, how far it is, and what else moves. */
 interface Candidate {
   at: Vec2;
   d: number;
   /** Another wall's loose end that moves to the same point. */
   corner?: { o: Wall; end: 'a' | 'b' };
-  /** A wall whose side is split at the point (a T). */
-  side?: Wall;
 }
 
 /** Does a wall end at p touch another wall (an end or a point along it)? */
@@ -323,10 +321,10 @@ function carriedOn(walls: Wall[], o: Wall, p: Vec2): boolean {
  * thickness) of another wall [M p.390]. Two loose ends meet where their
  * walls' lines cross (so both keep their angles), or at the other end; an
  * end short of (or past) a wall's side extends along its own wall to that
- * side, which is split there (a T), whether that wall is whole there or
- * already split at a T on its other side. Doors, windows and wall material
- * regions stay where they are. Call inside a commit. Returns the number of
- * wall ends connected.
+ * side (a T; also to the joint of a wall split at a T on its other side, as
+ * older plans keep it). The wall it meets stays whole (Chief: only Add Break
+ * divides walls). Doors, windows and wall material regions stay where they
+ * are. Call inside a commit. Returns the number of wall ends connected.
  */
 export function fixWallConnections(d: PlanData, levelId: string, tol = 6): number {
   let fixed = 0;
@@ -357,8 +355,8 @@ export function fixWallConnections(d: PlanData, levelId: string, tol = 6): numbe
         const along = (q: { t: number; point: Vec2 }): boolean => (q.t > 0 && q.t < 1) || ((q.t <= 0 || q.t >= 1) && carriedOn(walls, o, q.t <= 0 ? o.a : o.b));
         const x = linesMeet(w, o);
         const onSide = x ? closestOnSegment(x, o.a, o.b) : null;
-        if (x && onSide && onSide.d < 0.01 && along(onSide)) consider({ at: r3(x), d: dist(p, x), side: o });
-        else if (along(c)) consider({ at: r3(c.point), d: c.d, side: o });
+        if (x && onSide && onSide.d < 0.01 && along(onSide)) consider({ at: r3(x), d: dist(p, x) });
+        else if (along(c)) consider({ at: r3(c.point), d: c.d });
       }
       if (!options.length) continue;
       const b = options.reduce((m, c) => (c.d < m.d ? c : m));
@@ -366,7 +364,6 @@ export function fixWallConnections(d: PlanData, levelId: string, tol = 6): numbe
       w[end] = b.at;
       if (b.corner) b.corner.o[b.corner.end] = { ...b.at };
       restoreOpenings(d, anchors);
-      if (b.side) splitAtPoint(d, b.at, levelId, [w.id]);
       fixed += 1;
     }
   }

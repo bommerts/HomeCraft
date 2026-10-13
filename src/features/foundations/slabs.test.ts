@@ -95,8 +95,8 @@ describe('footings under walls', () => {
     const inner = foundationSegments(store.data, 'L1', 8).filter((s) => !s.exterior);
     expect(inner).toHaveLength(1);
     expect(inner[0].a.x).toBeCloseTo(120, 6);
-    // The interior line splits the front and back stem walls where it meets them.
-    expect(count()).toBe(before + 3);
+    // The interior line tees into the front and back stem walls, which stay whole there.
+    expect(count()).toBe(before + 1);
   });
 
   /** The generated back stem wall (y = 1, outside toward -y). */
