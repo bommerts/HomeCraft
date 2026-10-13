@@ -19,7 +19,7 @@ import { addWallPieces, clone, deleteWall, newId, registerNormalizer, splitAtPoi
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { editPrefs, handlePixels } from '../../core/view-colors';
-import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, TurnedCorners, wallsWithEndAt, type WallEnd } from './anchors';
+import { acrossWall, anchorOpenings, applyEndMoves, followTurnedWalls, joinedAcross, plainMoves, restoreOpenings, segmentMoves, TurnedCorners, wallRun, wallsWithEndAt, type WallEnd } from './anchors';
 import { chainTool, newWallFields } from './chain';
 import { drawSnap, exteriorSettings, findWall, interiorSettings, lengthDimension, minWallLength, PREVIEW, WALL_FILL, wallHeight, wallThickness, wallTitle, type NewWallSettings } from './common';
 import { curveChain, drawCurveReadout } from './curved';
@@ -169,9 +169,9 @@ interface ThroughWall {
 
 /**
  * The walls that run straight through the joint at `at`, where a third wall
- * ends too (a T). Chief keeps such a wall whole; here it is split at the T,
- * so two of the wall ends there continue each other in a straight line.
- * Each piece keeps at least the shortest wall's length.
+ * ends too (a T), when the wall is split at the T (as older plans keep it):
+ * two of the wall ends there continue each other in a straight line. Each
+ * piece keeps at least the shortest wall's length.
  */
 function throughWalls(app: App, at: Vec2, ends: WallEnd[], farOf: (e: WallEnd) => Vec2): ThroughWall[] {
   const out: ThroughWall[] = [];
@@ -190,6 +190,38 @@ function throughWalls(app: App, at: Vec2, ends: WallEnd[], farOf: (e: WallEnd) =
   return out;
 }
 
+/**
+ * The walls that run whole through the joint at `at` (Chief keeps a wall
+ * whole where other walls end on its middle), each as a through wall from
+ * the T or end before the joint: it stays between the T's next to it, as
+ * between the pieces of a wall split there.
+ */
+function wholeThrough(app: App, levelId: string, at: Vec2): { wall: Wall; line: ThroughWall }[] {
+  const walls = app.store.wallsOn(levelId);
+  const out: { wall: Wall; line: ThroughWall }[] = [];
+  for (const w of walls) {
+    const L = dist(w.a, w.b);
+    if (w.curve || L < 1e-6 || samePoint(w.a, at) || samePoint(w.b, at) || closestOnSegment(at, w.a, w.b).d >= POINT_EPS) continue;
+    const u = norm(sub(w.b, w.a));
+    const s = dot(sub(at, w.a), u);
+    let lo = 0;
+    let hi = L;
+    for (const o of walls) {
+      if (o === w) continue;
+      for (const q of [o.a, o.b]) {
+        if (samePoint(q, at) || closestOnSegment(q, w.a, w.b).d >= POINT_EPS) continue;
+        const t = dot(sub(q, w.a), u);
+        if (t <= POINT_EPS || t >= L - POINT_EPS) continue;
+        if (t < s) lo = Math.max(lo, t);
+        else hi = Math.min(hi, t);
+      }
+    }
+    const min = minWallLength(app, w.thickness);
+    out.push({ wall: w, line: { a: add(w.a, scale(u, lo)), u, lo: min, hi: hi - lo - min } });
+  }
+  return out;
+}
+
 const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000 + 0, y: Math.round(p.y * 1000) / 1000 + 0 });
 
 /**
@@ -199,9 +231,12 @@ const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000 + 0, y: Ma
  * walls stay where they are. The wall `ownerId` (whose end handle is
  * dragged), or a lone wall end, turns about its far end at Allowed Angles
  * (Chief's Extend/Change Angle; Shift 45°/90°, Ctrl unrestricted). At a T
- * the wall the others meet stays straight: the joint slides along it (where
- * the owner's Allowed Angle ray crosses it), its pieces never turn around,
- * and where two such walls cross the joint stays. Walls on locked or hidden
+ * only the end of the wall teeing in moves (Chief): the wall it meets stays
+ * straight and whole and the joint slides along it (where the owner's
+ * Allowed Angle ray crosses it, or straight across from the pointer when
+ * `ownerId` is that wall), between the T's next to it (a wall split there
+ * stays straight the same way: its pieces never turn around), and where two
+ * such walls cross the joint stays. Walls on locked or hidden
  * layers move with the corner too ("Locking a layer does not prevent
  * objects on that layer from being modified", Chief: Layer Attributes), a
  * connected end dragged less than the wall's thickness snaps back to its
@@ -212,12 +247,15 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   const levelId = app.levelId;
   let current = { ...from };
   const ends = endsAt(app, levelId, from);
-  const owner = ends.find((e) => e.id === ownerId) ?? (ends.length === 1 ? ends[0] : undefined);
+  // A wall running whole through the joint (a T on its middle) stays as it is.
+  const hosts = wholeThrough(app, levelId, from);
+  const host = hosts.find((h) => h.wall.id === ownerId)?.wall;
+  const owner = host ? undefined : (ends.find((e) => e.id === ownerId) ?? (ends.length === 1 ? ends[0] : undefined));
   const farOf = (e: WallEnd): Vec2 => {
     const w = app.store.wall(e.id)!;
     return e.end === 'a' ? { ...w.b } : { ...w.a };
   };
-  const through = throughWalls(app, from, ends, farOf);
+  const through = [...throughWalls(app, from, ends, farOf), ...hosts.map((h) => h.line)];
   const line = through[0] as ThroughWall | undefined;
   const held = !!line && (line.lo > line.hi || through.some((x) => Math.abs(cross(x.u, line.u)) >= IN_LINE));
   // The owner turns about its far end, unless it is a piece of the wall the joint slides along.
@@ -235,7 +273,7 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
   };
   // Wall ends join other walls within the wall's thickness (Chief: Connecting Walls > Wall Snapping).
   const thick = ends.map((e) => app.store.wall(e.id)!.thickness);
-  const join = Math.max(1, owner ? app.store.wall(owner.id)!.thickness : Math.max(0, ...thick));
+  const join = Math.max(1, host ? host.thickness : owner ? app.store.wall(owner.id)!.thickness : Math.max(0, ...thick));
   // The joint never lands on the far end of a wall it stretches: the wall would vanish with its doors and windows.
   const fars = ends.map((e, i) => ({ p: farOf(e), min: minWallLength(app, thick[i]) }));
   const tooShort = (q: Vec2): boolean => fars.some((f) => dist(q, f.p) < f.min);
@@ -244,7 +282,7 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
     move(p: Vec2, e: ToolPointer) {
       if (!ends.length || held) return;
       let target: Vec2;
-      if (ends.length > 1 && !e.ctrl && dist(p, from) < join) target = { ...from };
+      if ((ends.length > 1 || hosts.length) && !e.ctrl && dist(p, from) < join) target = { ...from };
       else {
         const opts: WallSnapOptions = { from: anchor, ...drawSnap(e), preferAngle: true, joinDistance: join, ignore: [current] };
         // With Ctrl the joint goes straight across from the pointer onto the through wall.
@@ -387,10 +425,10 @@ function rotateHandleAt(app: App, w: Wall): Vec2 {
 }
 
 /**
- * Remember wall `id`, the walls joined at its ends and their doors and
- * windows as they are; the returned function puts them back. A drag starts
- * every move from them, so the walls it moves are fixed when it starts and
- * moving over other corners never drags their walls along.
+ * Remember wall `id`, the walls joined at its ends and their doors, windows
+ * and wall material regions as they are; the returned function puts them
+ * back. A drag starts every move from them, so the walls it moves are fixed
+ * when it starts and moving over other corners never drags their walls along.
  */
 function keepWall(app: App, id: string): (d: PlanData) => void {
   const d0 = app.store.data;
@@ -399,6 +437,7 @@ function keepWall(app: App, id: string): (d: PlanData) => void {
   const ids = new Set([id, ...[...wallsWithEndAt(d0, w.levelId, w.a, others), ...wallsWithEndAt(d0, w.levelId, w.b, others)].map((x) => x.id)]);
   const base = d0.walls.filter((x) => ids.has(x.id)).map((x) => ({ id: x.id, a: { ...x.a }, b: { ...x.b } }));
   const offsets = d0.openings.filter((o) => ids.has(o.wallId)).map((o) => ({ id: o.id, offset: o.offset }));
+  const spans = (d0.wallRegions ?? []).filter((r) => ids.has(r.wallId)).map((r) => ({ id: r.id, s0: r.s0, s1: r.s1 }));
   const c0 = w.curve ? { ...w.curve } : null;
   return (d) => {
     for (const b of base) {
@@ -410,6 +449,10 @@ function keepWall(app: App, id: string): (d: PlanData) => void {
     for (const o of offsets) {
       const x = d.openings.find((q) => q.id === o.id);
       if (x) x.offset = o.offset;
+    }
+    for (const r of spans) {
+      const x = d.wallRegions?.find((q) => q.id === r.id);
+      if (x) Object.assign(x, { s0: r.s0, s1: r.s1 });
     }
     const x = findWall(d, id);
     if (x?.curve && c0) {
@@ -496,7 +539,9 @@ function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec
 
 /**
  * What the edit in progress did to walls: the walls it turned and the
- * corners they keep, and the walls it pasted. The rotations of a selection
+ * corners they keep, the walls it pasted, and the pieces of split walls
+ * moved as one with the first of them (for this state of the plan's walls:
+ * a drag starts each step over). The rotations of a selection
  * arrive one wall at a time; after each one the walls that stayed extend or
  * contract along their own lines to stay joined (Make Parallel/Perpendicular,
  * Transform, the group rotate handle), worked out so that every frame of a
@@ -504,10 +549,11 @@ function moveDelta(app: App, n: Vec2, start: Vec2, p: Vec2, e: ToolPointer): Vec
  * (Transform/Replicate) leave the walls they meet alone. The edit ends with
  * the commit or drag (the normalizer below runs at the end of each).
  */
-let edit: { d: PlanData; turns: TurnedCorners; pasted: Set<string> } | null = null;
+let edit: { d: PlanData; turns: TurnedCorners; pasted: Set<string>; runs: { walls: Wall[]; moved: Set<string> } } | null = null;
 
 function editOf(d: PlanData): NonNullable<typeof edit> {
-  if (edit?.d !== d) edit = { d, turns: new TurnedCorners(), pasted: new Set() };
+  if (edit?.d !== d) edit = { d, turns: new TurnedCorners(), pasted: new Set(), runs: { walls: d.walls, moved: new Set() } };
+  if (edit.runs.walls !== d.walls) edit.runs = { walls: d.walls, moved: new Set() };
   return edit;
 }
 
@@ -546,19 +592,26 @@ registerEntityType({
   translate(d, id, delta, moving) {
     const w = findWall(d, id);
     if (!w) return;
+    // The selected pieces of a wall split where others tee into it move as
+    // the one wall Chief keeps (anchors.ts WallRun), all with the first of them.
+    const runs = editOf(d).runs;
+    if (runs.moved.has(id)) return;
     const movingWalls = new Set(moving.filter((r) => r.type === 'wall').map((r) => r.id));
     movingWalls.add(w.id);
+    const run = wallRun(d, w, { has: (x: string) => movingWalls.has(x) && !runs.moved.has(x) });
+    const own = new Set(run.walls.map((x) => x.wall.id));
+    if (own.size > 1) for (const x of own) runs.moved.add(x);
     // A wall moved on its own (a nudge, Transform, Point to Point Move) while
     // joined across to walls that stay moves only perpendicular to itself,
     // so those joins stay square (Chief's Move handle; the 3D nudge does the same).
-    const alone = moving.every((r) => r.type === 'wall' && r.id === id);
-    const step = alone && !w.curve && joinedAcross(d, w, movingWalls) ? acrossWall(w, delta) : delta;
+    const alone = moving.every((r) => r.type === 'wall' && own.has(r.id));
+    const step = alone && !run.curved && joinedAcross(d, run, movingWalls) ? acrossWall(run, delta) : delta;
     if (len(step) < 1e-9) return;
     // The walls joined at its ends extend or contract along their own lines
     // (Chief: connected walls edit as an open polyline); their doors and
     // windows stay put.
-    applyEndMoves(d, w, step, segmentMoves(d, w, step, movingWalls) ?? plainMoves(d, w, step, movingWalls));
-    translateCurve(w, step);
+    applyEndMoves(d, run, step, segmentMoves(d, run, step, movingWalls) ?? plainMoves(d, run, step, movingWalls));
+    for (const x of run.walls) translateCurve(x.wall, step);
   },
   rotate(d, id, angle, about) {
     const e = editOf(d);
@@ -683,7 +736,8 @@ registerFeature({
       const j = jointNear(a, e.screen);
       if (!j) return null;
       const w = a.store.wall(hit.id);
-      const owner = w && (samePoint(w.a, j) || samePoint(w.b, j)) ? w.id : undefined;
+      // The wall pressed when it ends at the corner, or runs whole through it (a T on its middle: the corner slides along it).
+      const owner = w && (samePoint(w.a, j) || samePoint(w.b, j) || closestOnSegment(j, w.a, w.b).d < POINT_EPS) ? w.id : undefined;
       return () => jointDrag(a, j, owner);
     });
   },
