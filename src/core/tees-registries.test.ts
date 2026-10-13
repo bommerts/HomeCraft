@@ -7,9 +7,9 @@
 import { describe, expect, it } from 'vitest';
 import type { DimAnchor } from '../features/annotations/types';
 import { add, norm, scale, sub, type Vec2 } from './geometry';
-import { emptyPlan, PlanStore, type PlanData, type Wall } from './model';
+import { emptyPlan, PlanStore, setAutoMergeCollinearWalls, type PlanData, type Wall } from './model';
 import { entityTypes, type ToolPointer } from './registry';
-import { fixtureApp } from './tee-fixtures';
+import { FIXTURES, fixtureApp, garagePlan, segKey, wholeForm } from './tee-fixtures';
 import { loadAllRegistries } from './ui/chief-test-env';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -98,5 +98,54 @@ describe('a T stem following its host, every feature loaded', () => {
     expect(along(s)).toEqual(STAYS);
     expect(s.data.wallRegions![0]).toMatchObject({ s0: 60, s1: 90 });
     expect(s.opening('door')!.offset).toBe(30);
+  });
+});
+
+describe('Auto Merge Collinear Walls, every feature loaded', () => {
+  /** Every wall drawn (not generated) by level name, kind, where it is and its type. */
+  const walls = (s: PlanStore): string[] =>
+    s.data.walls
+      .filter((w) => !w.foundationAuto)
+      .map((w) => `${s.level(w.levelId)!.name} ${w.kind ?? 'wall'} ${segKey(w.a, w.b)} ${w.typeId} ${w.thickness} ${w.extSide ?? '-'}`)
+      .sort();
+
+  it('merges a house wall a garage tees into back into one exterior wall, and then settles', async () => {
+    await loadAllRegistries();
+    setAutoMergeCollinearWalls(true);
+    try {
+      const s = new PlanStore();
+      s.load(garagePlan());
+      const right = s.wallsOn('L1').filter((w) => w.a.x === 480 && w.b.x === 480);
+      expect(right.map((w) => [w.a, w.b])).toEqual([[P(480, 0), P(480, 360)]]);
+      // Exterior beside the outside above and below the garage, so the exterior type, siding outside (+x).
+      expect(right[0]).toMatchObject({ typeAuto: 'position', typeId: 'siding-6', thickness: 7.1875, extSide: 'right', reverseLayers: true });
+      // A no-op edit changes nothing (generated foundation walls are not merged, so not rebuilt).
+      const before = JSON.stringify(s.data);
+      s.commit(() => {});
+      expect(JSON.stringify(s.data)).toBe(before);
+      expect(s.canUndo).toBe(false);
+    } finally {
+      setAutoMergeCollinearWalls(false);
+    }
+  });
+
+  it('turns each fixture split at its T-junctions into its whole form, which then stays as it is', async () => {
+    await loadAllRegistries();
+    for (const name of Object.keys(FIXTURES)) {
+      const whole = new PlanStore();
+      whole.load(wholeForm(FIXTURES[name]()));
+      setAutoMergeCollinearWalls(true);
+      try {
+        const merged = new PlanStore();
+        merged.load(FIXTURES[name]());
+        // The walls drawn; the foundation rebuilt along the way is not always cut where the whole form's is.
+        expect({ name, walls: walls(merged) }).toEqual({ name, walls: walls(whole) });
+        const before = JSON.stringify(merged.data);
+        merged.commit(() => {});
+        expect({ name, same: JSON.stringify(merged.data) === before }).toEqual({ name, same: true });
+      } finally {
+        setAutoMergeCollinearWalls(false);
+      }
+    }
   });
 });

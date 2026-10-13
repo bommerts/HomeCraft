@@ -11,7 +11,7 @@
 
 import type { App } from '../../core/app';
 import type { Vec2 } from '../../core/geometry';
-import { migrationSourceVersion, type PlanData, type Wall } from '../../core/model';
+import { migrationSourceVersion, registerWallMergeSpec, type PlanData, type Wall } from '../../core/model';
 import {
   registerBuilder3D,
   registerCommand,
@@ -119,6 +119,10 @@ registerNormalizer((d) => {
     if (f.gradeAuto) delete d.settings.grade;
   }
 });
+
+// The rebuild keeps its generated walls in step with Floor 1 piece by piece:
+// merged, they would only be rebuilt (with new ids) after every edit.
+registerWallMergeSpec((w) => (w.foundationAuto ? false : undefined));
 
 // ---------------------------------------------------------------------------
 // Foundation walls

@@ -485,6 +485,21 @@ export function normalizeWallTypes(d: PlanData): void {
   syncDefaultThickness(d);
 }
 
+/**
+ * What counts when collinear walls merge (registerWallMergeSpec): a wall
+ * whose type follows its position compares by that choice, not by the type,
+ * thickness and layer orientation worked out for where it is (a house wall
+ * is exterior beside the outside and interior beside a garage teeing into
+ * it); the merged wall gets them again from its whole length.
+ */
+export function wallTypeMergeSpec(w: Wall, spec: Record<string, unknown>): void {
+  if (w.typeAuto !== 'position') return;
+  delete spec.typeId;
+  delete spec.thickness;
+  delete spec.extSide;
+  delete spec.reverseLayers;
+}
+
 /** Set every wall of a type to its current total thickness (after the type was edited). */
 export function applyTypeThickness(d: PlanData): void {
   for (const w of d.walls) {

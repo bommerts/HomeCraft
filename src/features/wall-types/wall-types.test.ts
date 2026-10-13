@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { add, dot, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, PlanStore, samplePlan, type PlanData, type Wall } from '../../core/model';
+import { addWall, emptyPlan, mergeCollinearWalls, PlanStore, samplePlan, type PlanData, type Wall } from '../../core/model';
 import '../walls/index';
 import '../rooms/index';
 import './hooks';
@@ -133,6 +133,34 @@ describe('typing walls by location', () => {
     expect(wallPosition(right, rooms.regions).position).toBe('interior');
     expect(right).toMatchObject({ typeId: 'siding-6', extSide: 'right', reverseLayers: true });
     expect(right.thickness).toBeCloseTo(7.1875, 6);
+  });
+
+  it('lets pieces typed by position merge whatever type their position gave them, but not a type chosen by hand', () => {
+    const d = emptyPlan();
+    const pts: [Vec2, Vec2][] = [
+      [P(0, 0), P(480, 0)],
+      [P(480, 0), P(480, 360)],
+      [P(480, 360), P(0, 360)],
+      [P(0, 360), P(0, 0)],
+      [P(480, 72), P(720, 72)],
+      [P(720, 72), P(720, 312)],
+      [P(720, 312), P(480, 312)],
+    ];
+    for (const [a, b] of pts) addWall(d, 'L1', a, b, 6, 96);
+    const plan = load(d).data;
+    const pieces = (x: PlanData): Wall[] => x.walls.filter((w) => w.a.x === 480 && w.b.x === 480);
+    expect(pieces(plan).map((w) => [w.typeId, w.typeAuto])).toEqual([
+      ['siding-6', 'position'],
+      ['interior-4', 'position'],
+      ['siding-6', 'position'],
+    ]);
+    const merged = JSON.parse(JSON.stringify(plan)) as PlanData;
+    expect(mergeCollinearWalls(merged)).toHaveLength(2);
+    expect(pieces(merged).map((w) => [w.a.y, w.b.y])).toEqual([[0, 360]]);
+    // The garage's wall typed by hand stays apart.
+    const chosen = JSON.parse(JSON.stringify(plan)) as PlanData;
+    delete pieces(chosen)[1].typeAuto;
+    expect(mergeCollinearWalls(chosen)).toEqual([]);
   });
 
   it('turns the exterior layer outside whichever way the walls were drawn', () => {
