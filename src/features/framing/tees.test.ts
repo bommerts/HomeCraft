@@ -3,14 +3,16 @@
 // framing only (tees-registries.test.ts loads every feature).
 
 import { describe, expect, it } from 'vitest';
+import { DrawingBuilder } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, rakedPlan, type PlanBuilder } from '../../core/tee-fixtures';
+import { bothForms, ellPlan, FIXTURES, fixtureApp, joinSegments, rakedPlan, sortedKeys, type PlanBuilder } from '../../core/tee-fixtures';
 import '../walls/index';
 import '../rooms/index';
 import { framingEstimate } from './estimate';
 import type { Member } from './members';
 import { buildFraming, deriveFraming } from './model';
+import { drawFramingPlan } from './plan2d';
 import { FRAMING_DEFAULTS, framingSettings, type FramingSettings } from './settings';
 import { frameWalls } from './walls';
 import './index';
@@ -56,6 +58,18 @@ const count = (ms: Member[]): Record<string, number> => {
 const derived = (s: PlanStore): Member[] => deriveFraming(s, fixtureApp(s)).members;
 const estimate = (s: PlanStore): string[] => framingEstimate(buildFraming(s, fixtureApp(s))).map((l) => `${l.item}: ${l.qty}`);
 
+/** The framing plan's wall outline lines (faces, jambs and free ends), joined where they run on. */
+function outlineLines(s: PlanStore): string[] {
+  const app = fixtureApp(s);
+  const d = new DrawingBuilder();
+  for (const level of s.data.levels) drawFramingPlan(app, d, level, { ghost: false, print: true, zoom: 1 });
+  const segs: { a: Vec2; b: Vec2 }[] = [];
+  for (const p of d.prims) {
+    if (p.k === 'poly' && !p.closed && p.pts.length === 2 && p.stroke?.color === '#3b3a36' && p.stroke.width === 0.75) segs.push({ a: p.pts[0], b: p.pts[1] });
+  }
+  return sortedKeys(joinSegments(segs));
+}
+
 describe('framing of whole walls at T-junctions, as of the same plans split there', () => {
   for (const [name, builder] of Object.entries(FIXTURES)) {
     it(`frames the ${name} fixture the same in both forms`, async () => {
@@ -67,6 +81,13 @@ describe('framing of whole walls at T-junctions, as of the same plans split ther
       expect(estimate(whole)).toEqual(estimate(split));
     });
   }
+
+  it('draws the same wall outlines in the framing plan (a whole wall open where a stem meets it)', async () => {
+    for (const builder of Object.values(FIXTURES)) {
+      const { split, whole } = await bothForms(builder, { registries: false });
+      expect(outlineLines(whole)).toEqual(outlineLines(split));
+    }
+  });
 
   it('puts blocking on exterior stretches only, in both forms', async () => {
     // The ell's right wall is exterior above the wing and interior beside it.
