@@ -326,9 +326,10 @@ export interface RoomWallRun {
 
 /**
  * The parts of the walls around a room, wall by wall as its edges reach them:
- * a wall others tee into is cut at the room's corners, and where the room
- * across changes (as the wall split at its T's is), so each part keeps the
- * paint its far side shows.
+ * a wall others tee into is cut at the room's corners, and where the paint
+ * its far side shows changes with the room across (as the wall split at its
+ * T's is), so each part keeps that paint; where the rooms across show the
+ * same paint, the part runs on whole.
  */
 export function roomWallRuns(store: PlanStore, room: Room): RoomWallRun[] {
   const stretches = store.wallStretches(room.levelId);
@@ -342,11 +343,16 @@ export function roomWallRuns(store: PlanStore, room: Room): RoomWallRun[] {
     const across = (e.side === 'left' ? st?.right : st?.left)?.id ?? null;
     list.push({ wallId: e.wallId, s0: e.s0, s1: e.s1, side: e.side, across });
   }
+  /** Does the far side of wall `id` (from the room on `side`) show the same paint toward rooms `p` and `q`? */
+  const looksAlike = (id: string, side: WallSide, p: string | null, q: string | null): boolean => {
+    const far = side === 'left' ? 'right' : 'left';
+    return p === q || paintedFace(store.data, id, far, p) === paintedFace(store.data, id, far, q);
+  };
   for (const list of byWall.values()) {
     list.sort((m, n) => m.s0 - n.s0);
     let cur: RoomWallRun | null = null;
     for (const r of list) {
-      if (cur && cur.side === r.side && cur.across === r.across && r.s0 <= cur.s1 + 1e-6) cur.s1 = Math.max(cur.s1, r.s1);
+      if (cur && cur.side === r.side && looksAlike(r.wallId, r.side, cur.across, r.across) && r.s0 <= cur.s1 + 1e-6) cur.s1 = Math.max(cur.s1, r.s1);
       else out.push((cur = { ...r }));
     }
   }

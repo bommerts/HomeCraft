@@ -12,7 +12,7 @@ import '../openings/index';
 import { add, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { addLevel, addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import { entityTypes, propsProviders, type Field } from '../../core/registry';
-import { addSplitWall, bothForms, deckPlan, ellPlan, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { addSplitWall, bothForms, deckPlan, ellPlan, FIXTURES, garagePlan, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { buildNewFloor, exteriorParts } from '../levels/logic';
 import { faceSpans, paintedFace, parseSection, roomFaceKey, sectionKey } from './faces';
 import { dividerCeilings, roomCeilingHeight, roomWallFaces } from './index';
@@ -196,6 +196,29 @@ describe('rooms of whole walls at T-junctions', () => {
     expect(Object.values(a.paint)).toContain('paint-sage');
     expect(Object.values(a.paint)).toContain('paint-rose');
     expect(paste(whole)).toEqual(a);
+  });
+
+  it('copies a room with a wall whole where the rooms across it show the same paint, cut where that paint changes', async () => {
+    const { whole } = await bothForms(garagePlan, { registries: false });
+    const kitchen = whole.allRooms().find((r) => r.tag?.name === 'Kitchen')!;
+    const roomType = entityTypes.get('room')!;
+    /** The walls the Kitchen's copy, 2000" to the right, has along its right side. */
+    const pastedRight = (): string[] => {
+      const before = new Set(whole.data.walls.map((w) => w.id));
+      const clip = roomType.copy!(fixtureApp(whole), kitchen.id, [{ type: 'room', id: kitchen.id }]);
+      whole.commit((d) => void roomType.paste!(d, clip, 'L1', P(2000, 0)));
+      const out = whole.data.walls.filter((w) => !before.has(w.id) && w.a.x === 2480 && w.b.x === 2480).map((w) => segKey(w.a, w.b));
+      whole.undo();
+      return out.sort();
+    };
+    // Beyond the house's right wall: the outside, the garage, the outside again, all unpainted.
+    expect(pastedRight()).toEqual([segKey(P(2480, 0), P(2480, 360))]);
+    // The garage's part of that wall's far side painted: the copy is cut where that paint starts and ends.
+    const right = whole.wallsOn('L1').find((w) => w.a.x === 480 && w.b.x === 480 && Math.min(w.a.y, w.b.y) === 0)!;
+    const garage = whole.allRooms().find((r) => r.tag?.name === 'Garage')!;
+    const far = faceSpans(whole, right, 'left').some((sp) => sp.room?.id === garage.id) ? 'left' : 'right';
+    whole.commit((d) => void (d.materials[roomFaceKey(whole, right, far, garage.id)] = 'paint-sage'));
+    expect(pastedRight()).toEqual([segKey(P(2480, 0), P(2480, 72)), segKey(P(2480, 72), P(2480, 312)), segKey(P(2480, 312), P(2480, 360))].sort());
   });
 
   it('gives each stretch of a room divider the lower ceiling of the rooms it divides', () => {
