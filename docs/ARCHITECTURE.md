@@ -465,6 +465,8 @@ Notes on some of these:
   Layers chosen against it counts, and the merged wall is oriented again)
   and the type, thickness and how the type was chosen (`typeAuto`), rooms
   drop the painted sections of one room's part of a side (`left@<room>`),
+  IFC the GlobalId a wall was imported with (`ifcGuid`) and walls its Lock
+  Start / Center / End (`lock`), neither of which specifies the wall,
   and generated foundation walls never merge (return false: the foundation
   rebuild, which works per stretch, makes each straight run through a T
   one wall itself, and a run it rebuilds keeps the id, and so the paint, of

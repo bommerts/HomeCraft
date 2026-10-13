@@ -131,6 +131,18 @@ describe('drawing a wall on in line with another', () => {
     expect(wallsAt(p, 0)).toHaveLength(2);
   });
 
+  it('merges a wall imported from IFC, or locked at another point, with a wall drawn on from it', async () => {
+    for (const extra of [{ ifcGuid: '2O2Fr$t4X7Zf8NOew3FLOH' }, { lock: 'end' }] as Partial<Wall>[]) {
+      const d = emptyPlan();
+      d.walls = [wall('w1', P(0, 0), P(240, 0), { typeAuto: 'position', ...extra } as Partial<Wall>)];
+      const t = await editor('wall', d);
+      t.drag(P(240, 0), P(480, 0));
+      // The merged wall keeps the kept wall's GlobalId or lock.
+      expect(wallsAt(t, 0).map((w) => [w.id, w.a, w.b]), JSON.stringify(extra)).toEqual([['w1', P(0, 0), P(480, 0)]]);
+      expect(t.app.store.wall('w1')).toMatchObject(extra);
+    }
+  });
+
   it('keeps them apart with Auto Merge Collinear Walls off in General Wall Defaults', async () => {
     const t = await editor();
     const field = autoMergeField(t.app);
