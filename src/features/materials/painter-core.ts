@@ -6,9 +6,17 @@
 // A "surface index" maps every paintable surface key ("<entityId>:<slot>",
 // see docs/ARCHITECTURE.md) to its current material and level; the app
 // builds it from the 3D model, tests build it by hand.
+//
+// Chief keeps a wall whole where others tee into it, so one side of a wall
+// can look into several rooms; Component, Object and Room modes "only paint
+// the section of the wall that defines the room" [Material Painter and
+// Walls]. Such a part of a side is a section key, `<wallId>:<side>@<roomId>`
+// (rooms/faces.ts); a side that looks into one room only is painted as a
+// whole, so walls split at their T's paint exactly as before.
 
-import { add, closestOnSegment, cross, dot, norm, perp, pointInPolygon, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, cross, dist, dot, norm, perp, pointInPolygon, samePoint, scale, sub, type Vec2 } from '../../core/geometry';
 import { ensureRoomTag, type PlanData, type PlanStore, type Room, type Wall } from '../../core/model';
+import { alongWall, faceSpans, openingFacesRoom, parseSection, roomFaceKey, roomFaceKeys, sectionForTag, stretchAt, type WallSection, type WallSide } from '../rooms/faces';
 
 export type Scope = 'component' | 'object' | 'room' | 'floor' | 'plan';
 
@@ -49,9 +57,55 @@ export function surfacesOf(index: SurfaceIndex, entity: string): string[] {
   return out;
 }
 
-/** The material a surface shows now: the index (from the model), else the plan's override. */
+/**
+ * The material a surface shows now: the index (from the model), else the
+ * plan's override. A wall section not painted yet shows its side's.
+ */
 export function currentMaterial(index: SurfaceIndex, plan: PlanData, key: string): string | undefined {
-  return index.get(key)?.material ?? plan.materials[key];
+  const own = index.get(key)?.material ?? plan.materials[key];
+  if (own !== undefined) return own;
+  const s = parseSection(key);
+  return s ? currentMaterial(index, plan, `${s.wallId}:${s.side}`) : undefined;
+}
+
+/** Is a surface in the model (or painted)? Anything is with no index; a wall section is when its side is. */
+export function knownSurface(index: SurfaceIndex, plan: PlanData, key: string): boolean {
+  if (index.size === 0 || index.has(key) || key in plan.materials) return true;
+  const s = parseSection(key);
+  return !!s && knownSurface(index, plan, `${s.wallId}:${s.side}`);
+}
+
+/** The wall face a surface key names: a wall side, or a room's section of one (`section`). */
+export function wallFaceOf(store: PlanStore, key: string): { wall: Wall; side: WallSide; section: WallSection | null } | null {
+  const section = parseSection(key);
+  if (section) {
+    const wall = store.wall(section.wallId);
+    return wall ? { wall, side: section.side, section } : null;
+  }
+  const { entity, slot } = splitKey(key);
+  const wall = slot === 'left' || slot === 'right' ? store.wall(entity) : undefined;
+  return wall ? { wall, side: slot as WallSide, section: null } : null;
+}
+
+/** The room the part of a wall side at `at` (else its middle) looks into: its id, null outside. */
+export function roomAlongSide(store: PlanStore, w: Wall, side: WallSide, at?: Vec2): string | null {
+  const spans = faceSpans(store, w, side);
+  if (!spans.length) return roomFacing(store, w, side)?.id ?? null;
+  const s = at ? alongWall(w, at) : dist(w.a, w.b) / 2;
+  const gap = (sp: (typeof spans)[number]): number => Math.max(sp.f0 - s, s - sp.f1, 0);
+  const span = spans.reduce((best, sp) => (gap(sp) < gap(best) ? sp : best));
+  return span.room?.id ?? null;
+}
+
+/**
+ * The key a Component, Object or Room mode click paints: a click on a wall
+ * side paints the part of it that looks into the clicked room (the whole
+ * side when it looks into that room only); other surfaces as they are.
+ */
+export function clickedSurface(store: PlanStore, target: PaintTarget): string {
+  const face = wallFaceOf(store, target.surface);
+  if (!face || face.section) return target.surface;
+  return roomFaceKey(store, face.wall, face.side, roomAlongSide(store, face.wall, face.side, target.at));
 }
 
 /** Which side of a wall a plan point is on ('left' = the side of the wall's left normal, a -> b). */
@@ -68,7 +122,11 @@ function offFace(w: Wall, side: 'left' | 'right', t: number, gap = 1.5): Vec2 {
   return add(add(w.a, scale(d, t)), scale(n, s * (w.thickness / 2 + gap)));
 }
 
-/** Surface keys of the wall sides that face a room (any part of the side borders the room). */
+/**
+ * Surface keys of the wall sides that face a room (any part of the side
+ * borders the room), by probing beside the walls. Painting uses the room's
+ * own parts of the sides instead (rooms/faces.ts roomFaceKeys).
+ */
 export function wallSidesFacing(walls: Wall[], room: Pick<Room, 'inner'>): string[] {
   const out: string[] = [];
   for (const w of walls) {
@@ -79,7 +137,7 @@ export function wallSidesFacing(walls: Wall[], room: Pick<Room, 'inner'>): strin
   return out;
 }
 
-/** The room one side of a wall faces (undefined outside the building). */
+/** The room one side of a wall faces at its middle (undefined outside the building). */
 export function roomFacing(store: PlanStore, w: Wall, side: 'left' | 'right'): Room | undefined {
   return store.roomAt(w.levelId, offFace(w, side, 0.5, 3));
 }
@@ -88,9 +146,9 @@ const typeOf = (w: Wall): unknown => (w as { typeId?: unknown }).typeId;
 
 /**
  * The straight wall a wall record belongs to: the wall plus the collinear
- * walls of the same kind, type and thickness joined to it end to end. Walls
- * are split wherever another wall meets them, so one straight facade is
- * usually several wall records; Chief Architect treats it as one wall.
+ * walls of the same kind, type and thickness joined to it end to end. A
+ * wall split where others tee into it (or at a break) is several wall
+ * records; Chief Architect treats the straight facade as one wall.
  */
 export function collinearRun(walls: Wall[], w: Wall): Wall[] {
   const dir = norm(sub(w.b, w.a));
@@ -130,31 +188,31 @@ export function matchingSide(w: Wall, side: 'left' | 'right', x: Wall): 'left' |
 }
 
 /**
- * The rest of a clicked wall side: the same side of the collinear walls it
- * continues into that face the same room (or, outside, no room) and show
- * the same material. Chief's walls are continuous, so Component and Object
- * modes paint the whole stretch of wall that bounds the clicked room (the
- * whole straight facade outside) rather than one split wall record.
+ * The rest of a clicked wall side (a side, or a room's section of one): the
+ * same side of the collinear walls it continues into, where they face the
+ * same room (or, outside, no room) and show the same material. Chief's
+ * walls are continuous, so Component and Object modes paint the whole
+ * stretch of wall that bounds the clicked room (the whole straight facade
+ * outside) rather than one split wall record.
  */
 export function continuedWallSides(store: PlanStore, index: SurfaceIndex, key: string): string[] {
-  const { entity, slot } = splitKey(key);
-  if (slot !== 'left' && slot !== 'right') return [];
-  const w = store.wall(entity);
-  if (!w) return [];
+  const face = wallFaceOf(store, key);
+  if (!face) return [];
+  const { wall: w, side: slot } = face;
   const plan = store.data;
   const walls = store.wallsOn(w.levelId);
   const run = collinearRun(walls, w);
   if (run.length < 2) return [];
-  const room = roomFacing(store, w, slot)?.id;
+  const room = face.section ? face.section.roomId : roomAlongSide(store, w, slot);
   const mat = currentMaterial(index, plan, key);
   const out: string[] = [];
   for (const x of run) {
     if (x.id === w.id) continue;
     const s = matchingSide(w, slot, x);
-    const k = `${x.id}:${s}`;
-    if (index.size && !index.has(k) && !(k in plan.materials)) continue;
+    if (!faceSpans(store, x, s).some((sp) => (sp.room?.id ?? null) === room)) continue;
+    const k = roomFaceKey(store, x, s, room);
+    if (!knownSurface(index, plan, k)) continue;
     if (currentMaterial(index, plan, k) !== mat) continue;
-    if (roomFacing(store, x, s)?.id !== room) continue;
     out.push(k);
   }
   return out;
@@ -162,6 +220,8 @@ export function continuedWallSides(store: PlanStore, index: SurfaceIndex, key: s
 
 /** The room a painted surface belongs to or faces. */
 export function roomForTarget(store: PlanStore, t: PaintTarget): Room | undefined {
+  const section = parseSection(t.surface);
+  if (section) return section.roomId === null ? undefined : store.room(section.roomId);
   const { entity, slot } = splitKey(t.surface);
   if (slot === 'floor' || slot === 'ceiling') {
     const r = store.room(entity);
@@ -184,47 +244,58 @@ export function roomForTarget(store: PlanStore, t: PaintTarget): Room | undefine
  *
  * - Component: the clicked surface; a wall side together with the rest of
  *   that straight wall bounding the same room (outside: the whole facade)
- *   that shows the same material.
+ *   that shows the same material. A wall that faces several rooms on the
+ *   clicked side is painted only where it faces the clicked room.
  * - Object: with `match`, every surface of the clicked object showing the
- *   clicked material (a wall also along its straight run), else all of them.
+ *   clicked material (a wall also along its straight run, and its far side
+ *   across the clicked stretch), else all of them.
  * - Room: the clicked material on the walls (and solid railings) bounding
  *   the room, its floor, ceiling and moldings, the objects in it and the
  *   doors and windows in its walls. Without `match` only the clicked kind
  *   of surface is taken, whatever it shows: a wall click paints every wall
- *   side facing the room, a floor click the floor, a ceiling click the
- *   ceiling.
+ *   face looking into the room, a floor click the floor, a ceiling click
+ *   the ceiling. A wall face shared with other rooms is painted only where
+ *   it looks into this one.
  * - Floor and Plan: the clicked material everywhere on the level or plan.
  */
 export function scopeSurfaces(store: PlanStore, index: SurfaceIndex, target: PaintTarget, scope: Scope, match: boolean): string[] {
   const plan = store.data;
-  const clicked = target.surface;
+  const local = scope === 'component' || scope === 'object' || scope === 'room';
+  const clicked = local ? clickedSurface(store, target) : target.surface;
   const mat = currentMaterial(index, plan, clicked);
   const same = (k: string): boolean => currentMaterial(index, plan, k) === mat;
-  const known = (k: string): boolean => index.size === 0 || index.has(k) || k in plan.materials;
+  const known = (k: string): boolean => knownSurface(index, plan, k);
   const uniq = (keys: string[]): string[] => [...new Set([clicked, ...keys])];
+  const face = wallFaceOf(store, clicked);
   switch (scope) {
     case 'component':
       return uniq(continuedWallSides(store, index, clicked));
     case 'object': {
+      if (face) {
+        // The wall's far side across the clicked stretch (a split wall's other side), for each room it looks into there.
+        const st = stretchAt(store, face.wall, target.at ? alongWall(face.wall, target.at) : dist(face.wall.a, face.wall.b) / 2);
+        const far: WallSide = face.side === 'left' ? 'right' : 'left';
+        const across = new Set(faceSpans(store, face.wall, far).filter((sp) => sp.stretch === st).map((sp) => sp.room?.id ?? null));
+        const keys = [...across].map((r) => roomFaceKey(store, face.wall, far, r)).filter(known);
+        return uniq([...(match ? keys.filter(same) : keys), ...continuedWallSides(store, index, clicked)]);
+      }
       const keys = surfacesOf(index, splitKey(clicked).entity);
       return uniq([...(match ? keys.filter(same) : keys), ...continuedWallSides(store, index, clicked)]);
     }
     case 'room': {
       const room = roomForTarget(store, target);
       if (!room) return [clicked];
-      const walls = store.wallsOn(room.levelId);
-      const sides = wallSidesFacing(walls, room);
+      const sides = roomFaceKeys(store, room);
       const { slot } = splitKey(clicked);
       if (!match) {
         // Only the clicked kind of surface, whatever material it shows now.
         if (slot === 'floor' || slot === 'ceiling') return uniq([`${room.id}:${slot}`].filter(known));
-        if (slot === 'left' || slot === 'right') return uniq(sides.filter(known));
+        if (face) return uniq(sides.filter(known));
       }
       // Chief's Room mode repaints everything in the room that shows the clicked material.
       const keys = [`${room.id}:floor`, `${room.id}:ceiling`, ...surfacesOf(index, room.id), ...sides].filter(known);
-      const facing = new Set(sides.map((k) => splitKey(k).entity));
       for (const o of store.objectsOn(room.levelId)) if (pointInPolygon({ x: o.x, y: o.y }, room.center)) keys.push(...surfacesOf(index, o.id));
-      for (const op of plan.openings) if (facing.has(op.wallId)) keys.push(...surfacesOf(index, op.id));
+      for (const op of plan.openings) if (openingFacesRoom(store, op.wallId, op.offset, room.id)) keys.push(...surfacesOf(index, op.id));
       return uniq(keys.filter(same));
     }
     case 'floor': {
@@ -269,8 +340,9 @@ export function applyPaint(store: PlanStore, keys: string[], material: string | 
   return changed;
 }
 
-/** The key to write for a surface: untagged rooms are tagged first (inside a commit). */
+/** The key to write for a surface: untagged rooms are tagged first (inside a commit), also for their sections of wall sides. */
 export function resolveKey(store: PlanStore, d: PlanData, key: string, tags: Map<string, string>): string | null {
+  if (parseSection(key)) return sectionForTag(store, d, key, tags);
   const { entity, slot } = splitKey(key);
   if (!entity.startsWith('auto:')) return key;
   let id = tags.get(entity);

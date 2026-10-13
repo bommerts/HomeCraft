@@ -21,17 +21,20 @@ import {
   type PropSection,
 } from '../../core/registry';
 import { markNoChange } from '../../core/ui/fields';
+import { faceSpans, parseSection, roomFaceKeys, shownFaceKey } from '../rooms/faces';
 import { roomName } from '../rooms/index';
 import { isSolidColor, paintBlended } from './blend';
 import {
   applyPaint,
   currentMaterial,
+  knownSurface,
+  roomAlongSide,
   scopeSurfaces,
   SCOPES,
   splitKey,
   surfacesOf,
   wallFaceAt,
-  wallSidesFacing,
+  wallFaceOf,
   type PaintTarget,
   type Scope,
   type SurfaceIndex,
@@ -188,7 +191,9 @@ export function planTarget(app: App, p: Vec2): PlanTarget | null {
   const face = wallFaceAt(walls, p, 10 / zoom);
   if (face) {
     const room = store.roomAt(levelId, face.at);
-    return { surface: `${face.wall.id}:${face.side}`, levelId, at: face.at, label: room ? `Wall (${roomName(room)})` : 'Wall (exterior)' };
+    // The part of the side under the click: the section of the room it looks into when that is painted.
+    const surface = shownFaceKey(store.data, face.wall.id, face.side, roomAlongSide(store, face.wall, face.side, face.at));
+    return { surface, levelId, at: face.at, label: room ? `Wall (${roomName(room)})` : 'Wall (exterior)' };
   }
   const room = store.roomAt(levelId, p);
   if (room) {
@@ -215,6 +220,18 @@ function drawSurfaces(app: App, d: DrawingBuilder, keys: string[]): void {
   const others = new Set<string>();
   for (const key of keys) {
     const { entity, slot } = splitKey(key);
+    const face = wallFaceOf(app.store, key);
+    if (face?.section) {
+      // A room's section of a side: where the side looks into that room.
+      const w = face.wall;
+      if (w.levelId !== levelId) continue;
+      const u = norm(sub(w.b, w.a));
+      const off = scale(perp(u), (face.side === 'left' ? 1 : -1) * (w.thickness / 2));
+      for (const sp of faceSpans(app.store, w, face.side)) {
+        if ((sp.room?.id ?? null) === face.section.roomId) d.line(add(add(w.a, scale(u, sp.f0)), off), add(add(w.a, scale(u, sp.f1)), off), { color: HL, width: 4 });
+      }
+      continue;
+    }
     const w = app.store.wall(entity);
     if (w && (slot === 'left' || slot === 'right')) {
       const o = w.levelId === levelId ? outlines.get(w.id) : undefined;
@@ -579,8 +596,8 @@ export function entitySlots(app: App, ref: EntityRef): Slot[] {
       { key: `${ref.id}:floor`, label: 'Floor' },
       { key: `${ref.id}:ceiling`, label: 'Ceiling' },
     ];
-    // Chief: a room's wall material can be changed in the Room Specification dialog [M p.393].
-    const sides = wallSidesFacing(store.wallsOn(room.levelId), room).filter((k) => !idx.size || idx.has(k) || k in store.data.materials);
+    // Chief: a room's wall material can be changed in the Room Specification dialog [M p.393]; a wall shared with other rooms only where it faces this one.
+    const sides = roomFaceKeys(store, room).filter((k) => knownSurface(idx, store.data, k));
     if (sides.length) out.push({ key: sides[0], keys: sides, label: 'Walls' });
     const own = surfacesOf(idx, ref.id)
       .map((k) => splitKey(k).slot)
@@ -593,16 +610,14 @@ export function entitySlots(app: App, ref: EntityRef): Slot[] {
   if (ref.type === 'wall') {
     const w = store.wall(ref.id);
     if (!w || (w.kind && w.kind !== 'wall' && !surfaceIndex(app, false).has(`${w.id}:left`))) return [];
-    const n = perp(norm(sub(w.b, w.a)));
-    const mid = scale(add(w.a, w.b), 0.5);
-    const side = (s: 1 | -1): string => {
-      const r = store.roomAt(w.levelId, add(mid, scale(n, s * (w.thickness / 2 + 3))));
-      return r ? `${roomName(r)} side` : 'Exterior side';
+    // Each side names the rooms it looks into (several where walls tee into it); its rooms' sections go with it.
+    const side = (s: 'left' | 'right'): Slot => {
+      const names = [...new Set(faceSpans(store, w, s).map((sp) => (sp.room ? roomName(sp.room) : 'Exterior')))];
+      const key = `${w.id}:${s}`;
+      const sections = Object.keys(store.data.materials).filter((k) => parseSection(k)?.wallId === w.id && parseSection(k)?.side === s);
+      return { key, keys: [key, ...sections], label: `${names.join(', ') || 'Exterior'} side` };
     };
-    return [
-      { key: `${w.id}:left`, label: side(1) },
-      { key: `${w.id}:right`, label: side(-1) },
-    ];
+    return [side('left'), side('right')];
   }
   if (ref.type === 'object') {
     const o = store.object(ref.id);
