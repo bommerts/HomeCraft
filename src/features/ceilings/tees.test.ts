@@ -2,7 +2,8 @@
 // another wall's end meets its middle, so one wall can bound several rooms
 // with different ceilings. The split and whole forms of the parity fixtures
 // (core/tee-fixtures.ts) must give the same ceilings, ceiling quantities and
-// wall tops under sloped ceilings, compared by where they are. Only the
+// wall tops under sloped ceilings, compared by where they are; a ceiling
+// height change moves a whole wall to the highest ceiling along it. Only the
 // features ceilings build on are loaded: wall types give a partly exterior
 // whole wall one type (and thickness) over its whole length, by design,
 // which moves its faces and so the rooms' inside outlines.
@@ -13,13 +14,15 @@ import '../rooms/index';
 import '../decks/index';
 import './index';
 import '../roofs/index';
-import { labelPoint } from '../../core/geometry';
+import { closestOnSegment, cross, labelPoint, norm, sub } from '../../core/geometry';
 import type { PlanStore, Wall } from '../../core/model';
 import type { Build3DContext } from '../../core/registry';
 import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, type PlanBuilder } from '../../core/tee-fixtures';
 import { roofWallProfile } from '../roofs/build3d';
+import { isRaked } from '../walls/data';
 import { wallHooks } from '../walls/index';
 import { ceilingQuantities } from './estimate';
+import { setHeight } from './props';
 import { resolveCeiling } from './resolve';
 import type { CeilingSpec } from './spec';
 import { topsDiffer, wallTopSamples, wallTopsAt } from './tees-kit';
@@ -71,6 +74,10 @@ const quantities = (s: PlanStore): Record<string, number> => {
 
 const tops = (s: PlanStore, pts = wallTopSamples(s)): Record<string, number> => wallTopsAt(fixtureApp(s), pts);
 
+/** The walls of `s` lying along wall w (on its line, within its ends). */
+const along = (s: PlanStore, w: Wall): Wall[] =>
+  s.data.walls.filter((x) => x.levelId === w.levelId && closestOnSegment(x.a, w.a, w.b).d < 0.5 && closestOnSegment(x.b, w.a, w.b).d < 0.5 && Math.abs(cross(norm(sub(x.b, x.a)), norm(sub(w.b, w.a)))) < 1e-6);
+
 describe('ceilings on whole walls at T-junctions', () => {
   for (const [name, builder] of Object.entries(FIXTURES)) {
     it(`${name}: the same ceilings, quantities and wall tops for every ceiling type`, async () => {
@@ -101,4 +108,26 @@ describe('ceilings on whole walls at T-junctions', () => {
     expect(low(split)).toBe(false);
     expect(low(whole)).toBe(false);
   });
+
+  for (const [name, builder] of Object.entries(FIXTURES)) {
+    it(`${name}: a new ceiling height moves a whole wall to the highest ceiling along it`, async () => {
+      const ids = builder().roomTags.map((t) => t.id);
+      for (const id of ids) {
+        for (const h of [110, 84]) {
+          const { split, whole } = await bothForms(builder, { registries: false });
+          const raked = new Map(whole.data.walls.filter(isRaked).map((w) => [w.id, [w.height, w.heightB]]));
+          for (const s of [split, whole]) setHeight(fixtureApp(s), id, h);
+          const what = `${id} at ${h}`;
+          expect(ceilings(whole), what).toEqual(ceilings(split));
+          for (const w of whole.data.walls) {
+            // A raked wall keeps the top typed for it.
+            if (raked.has(w.id)) expect([w.height, w.heightB], what).toEqual(raked.get(w.id));
+            else expect(w.height, `${what}: ${w.id}`).toBe(Math.max(...along(split, w).map((x) => x.height)));
+          }
+          const pts = wallTopSamples(whole).filter(({ p }) => whole.data.walls.some((w) => raked.has(w.id) && closestOnSegment(p, w.a, w.b).d < 0.01));
+          expect(topsDiffer(tops(whole, pts), tops(split, pts)), what).toEqual([]);
+        }
+      }
+    });
+  }
 });

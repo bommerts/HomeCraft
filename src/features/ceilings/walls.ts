@@ -8,6 +8,7 @@ import { dot, sub } from '../../core/geometry';
 import { ensureRoomTag, type PlanData, type Room } from '../../core/model';
 import type { Build3DContext } from '../../core/registry';
 import { roomKind, wallKindOf } from '../../core/registry';
+import { isRaked } from '../walls/data';
 import { wallHooks, type WallProfilePoint } from '../walls/index';
 import { fieldProfile, mergeProfiles, simplifyProfile, type ProfilePoint } from './geom';
 import { raisesWalls, resolveCeiling, type ResolvedCeiling } from './resolve';
@@ -134,16 +135,21 @@ function wallTargetOf(app: App, room: Room): number | null {
 
 /**
  * Inside a commit, after a room's ceiling height changed to `height`: set the
- * walls around the room to that height (a wall shared with a room whose
- * ceiling is higher keeps reaching that ceiling). Neighbouring rooms whose
- * ceiling followed their walls keep their ceiling height (it is pinned).
+ * walls around the room to that height. A wall has one height, and Chief
+ * keeps a wall whole where another wall tees into it, so a wall running past
+ * several rooms takes the highest ceiling along it (a wall shared with a
+ * room whose ceiling is higher keeps reaching that ceiling). A raked wall
+ * keeps the tops typed for it. Neighbouring rooms whose ceiling followed
+ * their walls keep their ceiling height (it is pinned).
  */
 export function adjustWallsToCeiling(app: App, d: PlanData, room: Room, height: number): void {
-  const others = app.store.rooms(room.levelId).filter((r) => r.id !== room.id && r.wallIds.some((id) => room.wallIds.includes(id)));
+  // (A room lists a wall once per edge: twice for a wall it runs along on both sides of a T.)
+  const ids = new Set(room.wallIds);
+  const others = app.store.rooms(room.levelId).filter((r) => r.id !== room.id && r.wallIds.some((id) => ids.has(id)));
   const before = new Map(others.map((r) => [r.id, wallTargetOf(app, r)]));
-  for (const id of room.wallIds) {
+  for (const id of ids) {
     const w = d.walls.find((x) => x.id === id);
-    if (!w) continue;
+    if (!w || isRaked(w)) continue;
     // Railings and room dividers keep their own height (a porch's railings stay 36").
     const k = wallKindOf(w);
     if (k.hostsOpenings === false && k.exterior === false) continue;
