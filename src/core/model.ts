@@ -1554,15 +1554,50 @@ export function migrate(input: unknown): PlanData {
 // ---------------------------------------------------------------------------
 // Edit operations (call inside store.commit / store.preview)
 
+/** One of the walls a split wall became: it covers [s0, s1] along the old wall, from its end a. */
+export interface WallSplitPiece {
+  id: string;
+  s0: number;
+  s1: number;
+}
+const wallSplitHooks: ((d: PlanData, oldId: string, pieces: WallSplitPiece[]) => void)[] = [];
+
+/**
+ * Told when splitWall divides wall `oldId` (Add Break, or a wall drawn onto
+ * it): `pieces` in order from the old wall's end a; the first keeps `oldId`.
+ * Openings and painted faces move over automatically; a feature that keeps
+ * its own references to wall ids (and distances along walls) re-homes them
+ * here (the counterpart of registerWallMergeHook).
+ */
+export function registerWallSplitHook(fn: (d: PlanData, oldId: string, pieces: WallSplitPiece[]) => void): void {
+  wallSplitHooks.push(fn);
+}
+
+/** A wall with a raked top (features/walls adds `heightB`: the top at end b; `height` is the top at end a). */
+type RakedWall = Wall & { heightB?: number };
+
+/** Top heights at a wall's two ends (equal unless it is raked). */
+function wallTops(w: Wall): [number, number] {
+  const hb = (w as RakedWall).heightB;
+  return [w.height, typeof hb === 'number' && Number.isFinite(hb) ? hb : w.height];
+}
+
 /**
  * Split `wall` at point p (which should lie on it). Openings move to whichever
- * piece contains their center. Returns the new second piece.
+ * piece contains their center; a raked top is cut at its height at p, so the
+ * pieces slope on as one wall did. Returns the new second piece.
  */
 export function splitWall(d: PlanData, wall: Wall, p: Vec2): Wall | null {
   const L = wallLength(wall);
   const t = dot(sub(p, wall.a), wallDir(wall));
   if (t < 1 || t > L - 1) return null;
   const second: Wall = { ...clone(wall), id: newId('w'), a: { ...p }, b: { ...wall.b } };
+  const [ha, hb] = wallTops(wall);
+  if (Math.abs(hb - ha) > 0.01) {
+    const hp = Math.round((ha + ((hb - ha) * t) / L) * 1000) / 1000;
+    (wall as RakedWall).heightB = hp;
+    second.height = hp;
+  }
   wall.b = { ...p };
   d.walls.push(second);
   copyMaterialOverrides(d, wall.id, second.id);
@@ -1571,6 +1606,17 @@ export function splitWall(d: PlanData, wall: Wall, p: Vec2): Wall | null {
     if (o.offset > t) {
       o.wallId = second.id;
       o.offset -= t;
+    }
+  }
+  const pieces: WallSplitPiece[] = [
+    { id: wall.id, s0: 0, s1: t },
+    { id: second.id, s0: t, s1: L },
+  ];
+  for (const fn of wallSplitHooks) {
+    try {
+      fn(d, wall.id, pieces);
+    } catch (err) {
+      console.error('A wall split hook failed', err);
     }
   }
   return second;

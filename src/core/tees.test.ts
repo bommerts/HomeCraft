@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { add, dist, pointInPolygon, scale, sub, norm, perp, type Vec2 } from './geometry';
-import { addWall, emptyPlan, nonRoomWallKinds, PlanStore, samplePlan, type PlanData, type Wall } from './model';
+import { addWall, emptyPlan, nonRoomWallKinds, PlanStore, registerWallSplitHook, samplePlan, splitWall, type PlanData, type Wall } from './model';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const wall = (id: string, a: Vec2, b: Vec2, extra: Partial<Wall> = {}): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96, ...extra });
@@ -234,5 +234,35 @@ describe('T stems following their host', () => {
       d.walls.find((w) => w.id === 'mid')!.a = P(120, -12);
     });
     expect(s.opening('door')!.offset).toBe(30);
+  });
+});
+
+describe('splitWall', () => {
+  type Raked = Wall & { heightB?: number };
+
+  it('cuts a raked top at its height there, so the pieces slope on as one wall', () => {
+    const d = emptyPlan();
+    d.walls = [wall('w', P(0, 0), P(240, 0), { heightB: 144 } as Partial<Wall>)];
+    const second = splitWall(d, d.walls[0], P(60, 0)) as Raked;
+    const first = d.walls[0] as Raked;
+    expect([first.height, first.heightB]).toEqual([96, 108]);
+    expect([second.height, second.heightB]).toEqual([108, 144]);
+    // A level top stays level, with no heightB.
+    const flat = emptyPlan();
+    flat.walls = [wall('f', P(0, 0), P(240, 0))];
+    const piece = splitWall(flat, flat.walls[0], P(60, 0)) as Raked;
+    expect('heightB' in piece || 'heightB' in flat.walls[0]).toBe(false);
+  });
+
+  it('tells the split hooks which pieces cover which part of the old wall', () => {
+    const seen: string[] = [];
+    registerWallSplitHook((_d, oldId, pieces) => seen.push(`${oldId}: ${pieces.map((p) => `${p.id === oldId ? 'old' : 'new'} ${p.s0}-${p.s1}`).join(', ')}`));
+    const d = emptyPlan();
+    d.walls = [wall('host', P(0, 0), P(240, 0))];
+    splitWall(d, d.walls[0], P(90, 0));
+    expect(seen).toEqual(['host: old 0-90, new 90-240']);
+    // A wall drawn onto another wall's middle splits it the same way.
+    addWall(d, 'L1', P(150, 0), P(150, 120), 4.5, 96);
+    expect(seen[1]).toMatch(/^w\S+: old 0-60, new 60-150$/);
   });
 });
