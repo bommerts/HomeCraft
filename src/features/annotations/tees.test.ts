@@ -7,18 +7,20 @@
 // compared by geometry (core/tee-fixtures.ts), never by wall id.
 
 import { describe, expect, it } from 'vitest';
-import { dist, dot, labelPoint, perp, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, dist, dot, labelPoint, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import { entityTypes } from '../../core/registry';
-import { bothForms, FIXTURES, joinSegments, ptKey, segKey, sortedKeys } from '../../core/tee-fixtures';
+import { bothForms, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys } from '../../core/tee-fixtures';
 import '../walls/index';
 import { outlinePolygon } from '../walls/pieces';
-import { buildAnchorWorld, faceLines, resolveAnchor, snapCandidates, type AnchorWorld } from './anchors';
+import { buildAnchorWorld, faceLines, resolveAnchor, snapCandidates, wallU, type AnchorWorld } from './anchors';
 import type { NewDimension } from './autodims';
+import { exteriorSides } from './dimlocate';
 import { measureAxis } from './dimgeom';
-import { exteriorDimsFor, roomDimsFor } from './dim-tools';
+import { endToEndDim, exteriorDimsFor, roomDimsFor } from './dim-tools';
+import { locateAlong, type LocateInput } from './locate';
 import { objectTempDims, openingTempDims } from './tempdims';
-import type { Dimension } from './types';
+import { DEFAULT_LOCATE, type Dimension } from './types';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const r2 = (x: number): string => (Math.round(x * 100) / 100 + 0).toFixed(2);
@@ -173,6 +175,64 @@ describe('dimension tool snaps on whole walls', () => {
         // Wall surfaces, interrupted where walls meet them.
         const faces = (store: PlanStore): string[] => sortedKeys(joinSegments(faceLines(worldOf(store, levelId))));
         expect(faces(whole), levelId).toEqual(faces(split));
+      }
+    });
+  }
+});
+
+/** The Locate input of a level (as dimlocate.locateInput builds it for the app). */
+function locateInputOf(store: PlanStore, levelId: string): LocateInput {
+  return { world: worldOf(store, levelId), exterior: exteriorSides(store, levelId) };
+}
+
+describe('locating along a dimension line on whole walls', () => {
+  for (const [name, builder] of Object.entries(FIXTURES)) {
+    it(`${name}: lines across the rooms and along the walls locate the same points`, async () => {
+      const { split, whole } = await bothForms(builder, { registries: false });
+      for (const levelId of levelsOf(split)) {
+        const walls = split.wallsOn(levelId);
+        const xs = walls.flatMap((w) => [w.a.x, w.b.x]);
+        const ys = walls.flatMap((w) => [w.a.y, w.b.y]);
+        const lines: [Vec2, Vec2][] = [];
+        for (const r of split.rooms(levelId)) {
+          const p = labelPoint(r.inner);
+          lines.push([P(Math.min(...xs) - 48, p.y), P(Math.max(...xs) + 48, p.y)], [P(p.x, Math.min(...ys) - 48), P(p.x, Math.max(...ys) + 48)]);
+        }
+        // Along each wall (piece), 10" off its centerline on each side.
+        for (const w of walls) {
+          const u = norm(sub(w.b, w.a));
+          for (const s of [1, -1]) lines.push([add(sub(w.a, scale(u, 30)), scale(perp(u), s * 10)), add(add(w.b, scale(u, 30)), scale(perp(u), s * 10))]);
+        }
+        const si = locateInputOf(split, levelId);
+        const wi = locateInputOf(whole, levelId);
+        for (const [S, E] of lines) {
+          for (const tool of ['manual', 'centerline', 'interior'] as const) {
+            const key = (input: LocateInput): string[] =>
+              locateAlong(input, S, E, DEFAULT_LOCATE[tool], 24).map((l) => `${ptKey(l.p)}${l.anchor ? `:${l.anchor.k}` : ''}${l.center ? 'c' : ''}`);
+            expect(key(wi), `${tool} ${ptKey(S)} -> ${ptKey(E)}`).toEqual(key(si));
+          }
+        }
+      }
+    });
+
+    it(`${name}: End-to-End on a wall dimensions the same run`, async () => {
+      const { split, whole } = await bothForms(builder, { registries: false });
+      for (const levelId of levelsOf(split)) {
+        for (const piece of split.wallsOn(levelId)) {
+          const u = norm(sub(piece.b, piece.a));
+          for (const s of [1, -1]) {
+            // A click just off the middle of each piece, on each side.
+            const p = add(scale(add(piece.a, piece.b), 0.5), scale(perp(u), s * (piece.thickness / 2 + 1)));
+            const key = (store: PlanStore): string => {
+              const app = fixtureApp(store, levelId);
+              const w = store.wallsOn(levelId).reduce((m, x) => (closestOnSegment(p, x.a, x.b).d < closestOnSegment(p, m.a, m.b).d ? x : m));
+              const dim = endToEndDim(app, w, dot(sub(p, w.a), perp(wallU(w))) >= 0 ? 1 : -1, p);
+              if (dim) expectAnchored(worldOf(store, levelId), [dim]);
+              return dim ? dimKey(dim) : 'none';
+            };
+            expect(key(whole), `${piece.id} ${s}`).toEqual(key(split));
+          }
+        }
       }
     });
   }

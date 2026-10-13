@@ -24,7 +24,7 @@ import { registerEditTool } from '../../core/edit-tools';
 import { SELECT_COLOR } from '../../core/render2d';
 import { formatAngle } from '../../core/units';
 import { lineLineX } from '../cad-tools/geom';
-import { faceAnchor, faceLines, walkRun, wallU } from './anchors';
+import { faceAnchor, faceLines, teeCorner, teeGaps, walkRun, wallU } from './anchors';
 import { autoExteriorDims, autoRoomDims, exteriorInput, levelGeometry, roomLabelBox, roomSpan, type NewDimension } from './autodims';
 import { anchorWorld, dimLayer, dimStyleOf, formatStep, dimFormatOf, layerShown, resolvedPoints } from './data';
 import { formatDimNumber } from './dimgeom';
@@ -223,26 +223,35 @@ function wallAt(app: App, p: Vec2): { wall: Wall; side: 1 | -1 } | null {
   return best;
 }
 
-/** The dimension for a wall's whole run on its outside face (or the clicked face of an interior wall). */
-export function endToEndDim(app: App, w: Wall, clickedSide: 1 | -1): Omit<Dimension, 'id'> | null {
+/**
+ * The dimension for a wall's whole run on its outside face (or the clicked
+ * face of an interior wall), clicked at `at` (default: its middle). Chief
+ * keeps a wall whole where others tee into it: the wall is exterior or not
+ * where it was clicked, and a wall teeing into the face ends the run there.
+ */
+export function endToEndDim(app: App, w: Wall, clickedSide: 1 | -1, at?: Vec2): Omit<Dimension, 'id'> | null {
   const world = anchorWorld(app, app.levelId);
-  let side = clickedSide;
   const u = wallU(w);
   const n = perp(u);
-  const mid = scale(add(w.a, w.b), 0.5);
-  const probe = (s: number): boolean => !!app.store.roomAt(app.levelId, add(mid, scale(n, s * (w.thickness / 2 + 3))));
-  // Exterior walls are dimensioned on the outside.
-  if (probe(1) !== probe(-1)) side = probe(1) ? -1 : 1;
-  const ra = walkRun(world.ix, w, 'a', side);
-  const rb = walkRun(world.ix, w, 'b', side);
-  if (dist(ra.point, rb.point) < 1) return null;
-  const anchors: DimAnchor[] = [
-    { k: 'wend', w: w.id, end: 'a', side },
-    { k: 'wend', w: w.id, end: 'b', side },
-  ];
-  const du = norm(sub(rb.point, ra.point));
+  const sOf = (p: Vec2): number => dot(sub(p, w.a), u);
+  const s = at ? Math.max(0, Math.min(dist(w.a, w.b), sOf(at))) : dist(w.a, w.b) / 2;
+  // Exterior walls (a room on one side only, where clicked) are dimensioned on the outside.
+  const st = app.store.wallStretches(app.levelId).get(w.id)?.find((x) => s >= x.s0 && s <= x.s1);
+  const side: 1 | -1 = st && !st.left !== !st.right ? (st.left ? -1 : 1) : clickedSide;
+  let A: { p: Vec2; anchor: DimAnchor } = { p: walkRun(world.ix, w, 'a', side).point, anchor: { k: 'wend', w: w.id, end: 'a', side } };
+  let B: { p: Vec2; anchor: DimAnchor } = { p: walkRun(world.ix, w, 'b', side).point, anchor: { k: 'wend', w: w.id, end: 'b', side } };
+  // A wall teeing into the face ends the run there, on either side of the click.
+  const face = (g: number): Vec2 => add(add(w.a, scale(u, g)), scale(n, (side * w.thickness) / 2));
+  for (const [g0, g1] of teeGaps(world.ix, w, side)) {
+    const an0 = g1 <= s && g1 > sOf(A.p) ? teeCorner(world.ix, w, face(g1)) : null;
+    if (an0) A = { p: face(g1), anchor: an0 };
+    const an1 = g0 >= s && g0 < sOf(B.p) ? teeCorner(world.ix, w, face(g0)) : null;
+    if (an1) B = { p: face(g0), anchor: an1 };
+  }
+  if (dist(A.p, B.p) < 1) return null;
+  const du = norm(sub(B.p, A.p));
   const off = 30 * dot(scale(n, side), perp(du));
-  return { levelId: app.levelId, kind: 'aligned', a: ra.point, b: rb.point, offset: Math.round(off), anchors, tool: 'end' };
+  return { levelId: app.levelId, kind: 'aligned', a: A.p, b: B.p, offset: Math.round(off), anchors: [A.anchor, B.anchor], tool: 'end' };
 }
 
 registerTool(
@@ -256,7 +265,7 @@ registerTool(
     hint: 'Drag along where the dimension line goes (it locates the first and last objects), or click a wall for its whole length.',
     click(app, p) {
       const hit = wallAt(app, p);
-      const dim = hit && endToEndDim(app, hit.wall, hit.side);
+      const dim = hit && endToEndDim(app, hit.wall, hit.side, p);
       if (dim) addDims(app, [dim]);
       return !!dim;
     },

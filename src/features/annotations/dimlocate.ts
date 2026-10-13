@@ -1,33 +1,29 @@
-// The model-facing side of locating: which walls are exterior (and which
-// side faces out), the Locate settings of each dimension tool, and building
-// a new dimension string from what a line drawn from S to E locates.
+// The model-facing side of locating: which walls are exterior where (and
+// which side faces out), the Locate settings of each dimension tool, and
+// building a new dimension string from what a line drawn from S to E
+// locates.
 
 import type { App } from '../../core/app';
-import { add, dot, perp, scale, sub, type Vec2 } from '../../core/geometry';
+import { dot, perp, scale, sub, type Vec2 } from '../../core/geometry';
+import type { PlanStore } from '../../core/model';
 import { anchorWorld, dimStyleOf } from './data';
-import { locateAlong, type LocateInput, type Located } from './locate';
-import { wallU } from './anchors';
+import { locateAlong, type ExteriorSide, type LocateInput, type Located } from './locate';
 import type { DimExt, DimKind, Dimension, DimStyle, DimTool, LocateSettings, LocateTool } from './types';
 
-let cache: { rev: number; level: string; input: LocateInput } | null = null;
+let cache: { store: object; rev: number; level: string; input: LocateInput } | null = null;
 
-/** Exterior walls of a level and the side of each that faces outside. */
-export function exteriorSides(app: App, levelId: string): Map<string, 1 | -1> {
-  const out = new Map<string, 1 | -1>();
-  for (const w of app.store.exteriorWalls(levelId)) {
-    const mid = scale(add(w.a, w.b), 0.5);
-    const n = perp(wallU(w));
-    const inside = !!app.store.roomAt(levelId, add(mid, scale(n, w.thickness / 2 + 3)));
-    out.set(w.id, inside ? -1 : 1);
-  }
+/** Exterior walls of a level: the exterior stretches of each and the side of each that faces outside. */
+export function exteriorSides(store: Pick<PlanStore, 'exteriorStretches'>, levelId: string): Map<string, ExteriorSide[]> {
+  const out = new Map<string, ExteriorSide[]>();
+  for (const [id, list] of store.exteriorStretches(levelId)) out.set(id, list.map((st) => ({ s0: st.s0, s1: st.s1, side: st.outside === 'left' ? 1 : -1 })));
   return out;
 }
 
 export function locateInput(app: App, levelId = app.levelId): LocateInput {
   const rev = app.store.revision;
-  if (cache && cache.rev === rev && cache.level === levelId) return cache.input;
-  const input = { world: anchorWorld(app, levelId), exterior: exteriorSides(app, levelId) };
-  cache = { rev, level: levelId, input };
+  if (cache && cache.store === app.store && cache.rev === rev && cache.level === levelId) return cache.input;
+  const input = { world: anchorWorld(app, levelId), exterior: exteriorSides(app.store, levelId) };
+  cache = { store: app.store, rev, level: levelId, input };
   return input;
 }
 
