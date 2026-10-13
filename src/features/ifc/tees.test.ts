@@ -5,9 +5,10 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from '../../core/geometry';
-import { addWall, emptyPlan, type PlanData, type PlanStore, type Wall } from '../../core/model';
-import { bothForms, FIXTURES, joinSegments, sortedKeys } from '../../core/tee-fixtures';
+import { addWall, emptyPlan, pointOnWall, type PlanData, type PlanStore, type Wall } from '../../core/model';
+import { bothForms, FIXTURES, joinSegments, ptKey, sortedKeys } from '../../core/tee-fixtures';
 import { exportIfc } from './export';
+import { GuidSource } from './guid';
 import { parseStep, type StepRef, type StepValue } from './step';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
@@ -17,9 +18,14 @@ const isTrue = (v: StepValue): boolean => {
   return x === true || (!!x && typeof x === 'object' && 'enum' in x && x.enum === 'T');
 };
 
-/** What the export says is external: doors and windows counted by kind, external walls by where they run. */
-function externals(s: PlanStore): { openings: Record<string, number>; walls: string[] } {
+/** What the export says is external: doors and windows by where they are, external walls by where they run. */
+function externals(s: PlanStore): { openings: string[]; walls: string[] } {
   const f = parseStep(exportIfc(s, { timeStamp: new Date(0) }).text);
+  // Living floors only: generated foundations differ between the forms (the foundations feature's own work).
+  const floors = new Set(s.data.levels.filter((l) => l.kind === 'floor').map((l) => l.id));
+  // A door's or window's GlobalId names its opening (the export's "fill:<opening id>").
+  const seed = s.data.ifcProjectId || 'open-3d-house-designer';
+  const byGuid = new Map(s.data.openings.map((o) => [new GuidSource(seed).get(`fill:${o.id}`, o.ifcGuid), o]));
   const ext = new Map<number, boolean>();
   for (const e of f.entities.values()) {
     if (e.type !== 'IFCRELDEFINESBYPROPERTIES') continue;
@@ -31,18 +37,17 @@ function externals(s: PlanStore): { openings: Record<string, number>; walls: str
       for (const o of e.args[4] as StepRef[]) ext.set(o.ref, isTrue(prop.args[2]));
     }
   }
-  const openings: Record<string, number> = {};
+  const openings: string[] = [];
   const walls = [];
   for (const e of f.entities.values()) {
     if (e.type === 'IFCDOOR' || e.type === 'IFCWINDOW') {
-      const k = `${e.type} ${ext.get(e.id) ? 'external' : 'internal'}`;
-      openings[k] = (openings[k] ?? 0) + 1;
+      const o = byGuid.get(e.args[0] as string)!;
+      const wall = s.wall(o.wallId)!;
+      if (floors.has(wall.levelId)) openings.push(`${e.type} ${ptKey(pointOnWall(wall, o.offset))} ${ext.get(e.id) ? 'external' : 'internal'}`);
     }
     if (e.type === 'IFCWALL' && ext.get(e.id)) walls.push(s.wall(e.args[7] as string)!);
   }
-  // Living floors only: generated foundations differ between the forms (the foundations feature's own work).
-  const floors = new Set(s.data.levels.filter((l) => l.kind === 'floor').map((l) => l.id));
-  return { openings, walls: sortedKeys(joinSegments(walls.filter((w) => floors.has(w.levelId)))) };
+  return { openings: openings.sort(), walls: sortedKeys(joinSegments(walls.filter((w) => floors.has(w.levelId)))) };
 }
 
 /** The IfcSpace heights (Qto_SpaceBaseQuantities) of the rooms, in metres (not the crawl space under them). */
@@ -80,9 +85,12 @@ describe('IFC export of whole walls at T-junctions', () => {
       const want = externals(split);
       const got = externals(whole);
       expect(got.openings).toEqual(want.openings);
-      // ell and garage: a wall exterior along part of its length is external as a whole (one wall, as in Chief).
-      if (name === 'ell' || name === 'garage') expect(got.walls).not.toEqual(want.walls);
-      else expect(got.walls).toEqual(want.walls);
+      // ell and garage: a wall exterior along part of its length is external as a whole (one wall, as in Chief),
+      // while a door in its interior stretch is not.
+      if (name === 'ell' || name === 'garage') {
+        expect(got.walls).not.toEqual(want.walls);
+        expect(want.openings.some((k) => k.startsWith('IFCDOOR') && k.endsWith(' internal'))).toBe(true);
+      } else expect(got.walls).toEqual(want.walls);
     });
   }
 });
