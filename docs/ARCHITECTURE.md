@@ -438,7 +438,8 @@ Notes on some of these:
   generated foundation walls never merge (return false: the foundation
   rebuild, which works per stretch, makes each straight run through a T
   one wall itself, and a run it rebuilds keeps the id, and so the paint, of
-  the generated wall along it). `splitWall` (Add Break, Break Wall, a wall
+  the generated wall along it; `notifyWallEndSlide` tells the end slide
+  hooks when its end a moved). `splitWall` (Add Break, Break Wall, a wall
   drawn across another) cuts a raked top at the split and tells
   `registerWallSplitHook` listeners the pieces (`{id, s0, s1}` along the
   old wall). Features that keep wall ids and distances along walls re-home

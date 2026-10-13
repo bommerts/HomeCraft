@@ -12,6 +12,7 @@ import { closestOnSegment, type Vec2 } from '../../core/geometry';
 import { addLevel, addWall, emptyPlan, moveJoint, PlanStore, setAutoMergeCollinearWalls, type Opening, type PlanData, type Wall } from '../../core/model';
 import { drawers, propsProviders, type Field, type PropSection } from '../../core/registry';
 import { addSplitWall, bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
+import { buildAnchorWorld, resolveAnchor } from '../annotations/anchors';
 import { footingOutlines, footingPolygon, outsideSides } from './build3d';
 import { foundationEstimate } from './estimate';
 import { applyFoundation, foundationSegments, wholeRuns, type FoundationSeg } from './generate';
@@ -474,6 +475,56 @@ describe('generated foundation walls through edits of Floor 1', () => {
         return `${o.id} ${host.id === id ? 'top' : host.id} x ${r2(host.a.x + Math.sign(host.b.x - host.a.x) * o.offset)}`;
       });
       expect({ form, vents }).toEqual({ form, vents: ['v1 top x 200'] });
+    }
+  });
+
+  it('keeps wall material regions and dimension points where they were on a run that grows or shrinks at its wall’s end a', async () => {
+    await bothForms(ellPlan);
+    for (const [form, make] of Object.entries(FORMS)) {
+      // The house's left wall or the garage's end wall moves: one of them is at the top wall's end a.
+      for (const [from, to] of [
+        [0, -50],
+        [0, 30],
+        [600, 650],
+        [600, 560],
+      ]) {
+        const s = load(make(garageBox(360)));
+        const F = foundationLevel(s.data)!.id;
+        const [[id]] = [...top(s)];
+        const w = s.wall(id)!;
+        const along = (x: number): number => Math.abs(x - w.a.x);
+        const [s0, s1] = [along(200), along(260)].sort((m, n) => m - n);
+        s.commit((d) => {
+          d.wallRegions = [{ id: 'reg1', wallId: id, side: w.a.x < w.b.x ? 'right' : 'left', s0, s1, y0: 0, y1: 20 }];
+          d.dimensions = [
+            {
+              id: 'dim1',
+              levelId: F,
+              a: P(200, -10),
+              b: P(260, -10),
+              offset: 12,
+              kind: 'aligned',
+              anchors: [
+                { k: 'wpt', w: id, s: along(200), side: 0 },
+                { k: 'wpt', w: id, s: along(260), side: 0 },
+              ],
+            },
+          ];
+        });
+        const where = (): string[] => {
+          const d = s.data;
+          const r = d.wallRegions!.find((x) => x.id === 'reg1')!;
+          const host = s.wall(r.wallId)!;
+          const x = (t: number): number => r2(host.a.x + Math.sign(host.b.x - host.a.x) * t);
+          const world = buildAnchorWorld(d, F);
+          return [`region ${[x(r.s0), x(r.s1)].sort((m, n) => m - n).join('..')}`, ...d.dimensions![0].anchors!.map((an) => `point ${ptKey(resolveAnchor(world, an!)!)}`)];
+        };
+        const before = where();
+        expect(before).toEqual(['region 200..260', `point ${ptKey(P(200, 0.41))}`, `point ${ptKey(P(260, 0.41))}`]);
+        slide(s, from, to);
+        expect(top(s).has(id)).toBe(true);
+        expect({ form, from, to, at: where() }).toEqual({ form, from, to, at: before });
+      }
     }
   });
 

@@ -27,6 +27,7 @@ import {
   addWallPieces,
   newId,
   nonRoomWallKinds,
+  notifyWallEndSlide,
   restackLevels,
   wallDir,
   wallLength,
@@ -566,7 +567,8 @@ function sharedLength(w: Wall, o: Wall): number {
  * cover several of its lines, and are kept when they meet only where lines
  * or other walls end, never at a cut left where a T was. Lines no walls
  * cover get new walls, one per stretch of a run (whole through its T's),
- * each taking the id of a replaced wall along it. Doors and windows of
+ * each taking the id of a replaced wall along it (what features measure
+ * from that wall's end a stays where it was). Doors and windows of
  * replaced walls move to the new wall at the same spot, or go with the wall.
  */
 function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: FoundationSettings): boolean {
@@ -646,6 +648,10 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
       taken.add(old);
       w.id = old.id;
       if (dot(sub(old.b, old.a), sub(w.b, w.a)) < 0) [w.a, w.b] = [w.b, w.a];
+      // Its end a may be somewhere else: what features measure from it (wall material regions, dimension
+      // points) stays where it was in plan, as for a T stem sliding with its host.
+      const shift = Math.round(dot(sub(old.a, w.a), wallDir(w)) * 1000) / 1000;
+      if (shift) notifyWallEndSlide(d, w.id, shift);
       carryFoundationSettings(w, [old]);
     }
   }

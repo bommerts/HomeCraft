@@ -768,14 +768,7 @@ export class PlanStore {
           o.offset = Math.round(dot(sub(c, next), now) * 1000) / 1000;
         }
         // The stem slid along its own line: every other distance from end a changes by as much.
-        const shift = Math.round(dot(sub(cur, next), now) * 1000) / 1000;
-        for (const fn of wallEndSlideHooks) {
-          try {
-            fn(this.data, stem.id, shift);
-          } catch (err) {
-            console.error('A wall end slide hook failed', err);
-          }
-        }
+        notifyWallEndSlide(this.data, stem.id, Math.round(dot(sub(cur, next), now) * 1000) / 1000);
       }
       stem[t.end] = next;
       t.last = { ...next };
@@ -1722,7 +1715,8 @@ const wallEndSlideHooks: ((d: PlanData, wallId: string, shift: number) => void)[
 /**
  * Told when end a of wall `wallId` slid along the wall's own line because
  * the wall it tees into moved (a T stem following its host, inside a commit
- * or drag preview): every distance measured from end a changes by `shift`
+ * or drag preview), or a rebuilt wall took its id (notifyWallEndSlide):
+ * every distance measured from end a changes by `shift`
  * (inches, rounded to 0.001; negative when end a slid toward end b) for it
  * to stay where it is in plan. The wall's doors and windows are re-measured
  * already; a feature that keeps its own distances along walls re-measures
@@ -1730,6 +1724,23 @@ const wallEndSlideHooks: ((d: PlanData, wallId: string, shift: number) => void)[
  */
 export function registerWallEndSlideHook(fn: (d: PlanData, wallId: string, shift: number) => void): void {
   wallEndSlideHooks.push(fn);
+}
+
+/**
+ * Tell the end slide hooks (registerWallEndSlideHook) that end a of wall
+ * `wallId` slid `shift` along the wall's line: a T stem following its host,
+ * or a rebuilt wall that goes on under the id of the wall it replaces with
+ * end a somewhere else (generated foundation walls), so what features
+ * measure from end a stays where it is in plan.
+ */
+export function notifyWallEndSlide(d: PlanData, wallId: string, shift: number): void {
+  for (const fn of wallEndSlideHooks) {
+    try {
+      fn(d, wallId, shift);
+    } catch (err) {
+      console.error('A wall end slide hook failed', err);
+    }
+  }
 }
 
 /** A wall with a raked top (features/walls adds `heightB`: the top at end b; `height` is the top at end a). */
