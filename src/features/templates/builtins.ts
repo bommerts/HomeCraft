@@ -3,7 +3,7 @@
 // types and sizes, plus starter houses (ranch, two-story, cottage/ADU,
 // garage). Each template builds a fresh plan (new ids) every time it is used.
 
-import { closestOnSegment, dist, dot, perp, sub, type Vec2 } from '../../core/geometry';
+import { closestOnSegment, dot, perp, sub, type Vec2 } from '../../core/geometry';
 import { addLevel, addWall, clampOpening, emptyPlan, newId, samplePlan, wallDir, type Level, type Opening, type PlanData, type PlanSettings } from '../../core/model';
 import { openingStyles, roomTypes } from '../../core/registry';
 import type { WallLayer, WallType } from '../../core/shared';
@@ -165,7 +165,7 @@ function imperial(d: PlanData, plate = PLATE_9, perLevel: Record<string, number>
 // ---------------------------------------------------------------------------
 
 /** A small helper for drawing starter plans in feet. */
-class Draft {
+export class Draft {
   readonly d = emptyPlan();
 
   get first(): Level {
@@ -205,14 +205,16 @@ class Draft {
 
   /**
    * A door centred at `at`, swinging into the room containing `into`, hinged
-   * on the side nearer `hingeNear` (if given).
+   * on the side toward `hingeNear` (if given): toward the wall's end b when
+   * that lies ahead of `at` along the wall, however long the wall runs on
+   * (Chief keeps a wall whole past the walls teeing into it).
    */
   door(level: Level, at: Vec2, width: number, into: Vec2, hingeNear?: Vec2, extra: Partial<Opening> = {}): void {
     const w = this.wallAt(level, at);
     const n = perp(wallDir(w));
     const o = this.add(level, at, { kind: 'door', width, height: this.d.settings.door.height, sill: 0, ...extra });
     if (dot(sub(into, at), n) < 0) o.swingRight = true;
-    if (hingeNear && dist(w.b, hingeNear) < dist(w.a, hingeNear)) o.hingeAtB = true;
+    if (hingeNear && dot(sub(hingeNear, at), wallDir(w)) > 0) o.hingeAtB = true;
   }
 
   window(level: Level, at: Vec2, width: number, height = this.d.settings.window.height, sill = this.d.settings.window.sill): void {
