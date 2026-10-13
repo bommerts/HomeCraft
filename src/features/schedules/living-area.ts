@@ -32,9 +32,8 @@ registerLayer({ id: LIVING_LAYER, name: 'Living Area Labels', group: 'Annotation
 /** Living area of a floor (square inches) and where its label goes, or null when the floor has no living space. */
 export function livingArea(app: App, levelId: string): { area: number; at: Vec2 } | null {
   const store = app.store;
-  const ext = new Set(store.exteriorWalls(levelId).map((w) => w.id));
   let area = 0;
-  for (const r of store.rooms(levelId)) if (countsAsLiving(store, r)) area += roomStandardArea(store, r, ext);
+  for (const r of store.rooms(levelId)) if (countsAsLiving(store, r)) area += roomStandardArea(store, r);
   if (!(area > 0)) return null;
   const fps = store.footprints(levelId);
   if (!fps.length) return null;
