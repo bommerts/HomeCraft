@@ -4,12 +4,13 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Vec2 } from '../../core/geometry';
-import { emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
-import { bothForms, ellPlan, fixtureApp, rakedPlan, type PlanBuilder } from '../../core/tee-fixtures';
+import { addWall, emptyPlan, PlanStore, type PlanData, type Wall } from '../../core/model';
+import { bothForms, ellPlan, FIXTURES, fixtureApp, rakedPlan, type PlanBuilder } from '../../core/tee-fixtures';
 import '../walls/index';
 import '../rooms/index';
+import { framingEstimate } from './estimate';
 import type { Member } from './members';
-import { deriveFraming } from './model';
+import { buildFraming, deriveFraming } from './model';
 import { FRAMING_DEFAULTS, framingSettings, type FramingSettings } from './settings';
 import { frameWalls } from './walls';
 import './index';
@@ -46,9 +47,27 @@ function expectSameMembers(whole: Member[], split: Member[]): void {
   expect({ whole: unmatched(whole, split), split: unmatched(split, whole) }).toEqual({ whole: [], split: [] });
 }
 
+const count = (ms: Member[]): Record<string, number> => {
+  const out: Record<string, number> = {};
+  for (const m of ms) out[`${m.group} ${m.role} ${m.size}`] = (out[`${m.group} ${m.role} ${m.size}`] ?? 0) + 1;
+  return out;
+};
+
 const derived = (s: PlanStore): Member[] => deriveFraming(s, fixtureApp(s)).members;
+const estimate = (s: PlanStore): string[] => framingEstimate(buildFraming(s, fixtureApp(s))).map((l) => `${l.item}: ${l.qty}`);
 
 describe('framing of whole walls at T-junctions, as of the same plans split there', () => {
+  for (const [name, builder] of Object.entries(FIXTURES)) {
+    it(`frames the ${name} fixture the same in both forms`, async () => {
+      const { split, whole } = await bothForms(builder, { registries: false });
+      const ws = derived(whole);
+      const ss = derived(split);
+      expect(count(ws)).toEqual(count(ss));
+      expectSameMembers(ws, ss);
+      expect(estimate(whole)).toEqual(estimate(split));
+    });
+  }
+
   it('puts blocking on exterior stretches only, in both forms', async () => {
     // The ell's right wall is exterior above the wing and interior beside it.
     const blocked: PlanBuilder = () => {
@@ -77,6 +96,26 @@ describe('framing of whole walls at T-junctions, as of the same plans split ther
     expectSameMembers(derived(whole), derived(split));
     const flat = (s: PlanStore): Member[] => frameWalls(s, 'L1', { settings: framingSettings(s.data.settings) });
     expectSameMembers(flat(whole), flat(split));
+  });
+
+  it('hangs each room\'s ceiling joists under the raked wall\'s top where the room starts along it', async () => {
+    // A 240" x 180" box of 144" walls whose top wall rises from 96" to 144", a wall teeing into
+    // it at x = 120: the east room's lowest wall top is the raked wall's 120" there.
+    const raked: PlanBuilder = () => {
+      const d = emptyPlan();
+      addWall(d, 'L1', P(0, 0), P(240, 0), 6, 96, { heightB: 144 });
+      addWall(d, 'L1', P(240, 0), P(240, 180), 6, 144);
+      addWall(d, 'L1', P(240, 180), P(0, 180), 6, 144);
+      addWall(d, 'L1', P(0, 180), P(0, 0), 6, 144);
+      addWall(d, 'L1', P(120, 0), P(120, 180), 4.5, 144);
+      return d;
+    };
+    const { split, whole } = await bothForms(raked, { registries: false });
+    const joists = (s: PlanStore): Member[] => derived(s).filter((m) => m.role === 'ceiling-joist');
+    const heights = (s: PlanStore): number[] => [...new Set(joists(s).map((m) => Math.round(m.a.y - m.depth / 2)))].sort((p, q) => p - q);
+    expect(heights(split)).toEqual([96, 120]);
+    expect(heights(whole)).toEqual([96, 120]);
+    expectSameMembers(derived(whole), derived(split));
   });
 });
 
