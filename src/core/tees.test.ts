@@ -17,6 +17,7 @@ import {
   nonRoomWallKinds,
   PlanStore,
   registerNormalizer,
+  registerWallEndSlideHook,
   registerWallSplitHook,
   samplePlan,
   setAutoMergeCollinearWalls,
@@ -278,6 +279,27 @@ describe('T stems following their host', () => {
     expect(at(s, 'door')).toEqual(P(120, 30));
     // Nothing changed, so there is nothing to undo.
     expect(s.canUndo).toBe(false);
+  });
+
+  it('tells the end slide hooks how far a stem end a slid, so what features measure from it stays put', () => {
+    const seen: string[] = [];
+    registerWallEndSlideHook((_d, wallId, shift) => seen.push(`${wallId} ${shift}`));
+    const s = withDoor();
+    s.commit((d) => raiseTop(d, 24));
+    expect(seen).toEqual(['mid 24']);
+    s.beginPreview();
+    s.preview((d) => raiseTop(d, -6));
+    s.preview((d) => raiseTop(d, 6));
+    s.endPreview();
+    // End b sliding changes no distance from end a.
+    s.commit((d) => {
+      for (const w of d.walls) {
+        if (w.id === 'bottom') Object.assign(w, { a: P(240, 132), b: P(0, 132) });
+        if (w.id === 'right') w.b = P(240, 132);
+        if (w.id === 'left') w.a = P(0, 132);
+      }
+    });
+    expect(seen).toEqual(['mid 24', 'mid -6', 'mid 6']);
   });
 
   it('leaves the openings of a stem the edit moved itself to the edit', () => {

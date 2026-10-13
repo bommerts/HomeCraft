@@ -11,7 +11,7 @@
 import * as THREE from 'three';
 import type { App } from '../../core/app';
 import { add, closestOnSegment, dist, dot, scale, sub, type Vec2, type WallOutline } from '../../core/geometry';
-import { newId, registerNormalizer, wallLength, type Opening, type PlanData, type Wall } from '../../core/model';
+import { newId, registerNormalizer, registerWallEndSlideHook, wallLength, type Opening, type PlanData, type Wall } from '../../core/model';
 import {
   registerBuilder3D,
   registerDrawer,
@@ -249,6 +249,15 @@ registerNormalizer((d) => {
     keep.push(r);
   }
   if (keep.length !== d.wallRegions.length) d.wallRegions = keep;
+});
+
+// A T stem's end a slid with the wall it tees into: its regions stay where they are, as its doors and windows do.
+registerWallEndSlideHook((d, wallId, shift) => {
+  for (const r of d.wallRegions ?? []) {
+    if (r.wallId !== wallId || r.full) continue;
+    r.s0 = Math.round((r.s0 + shift) * 1000) / 1000;
+    r.s1 = Math.round((r.s1 + shift) * 1000) / 1000;
+  }
 });
 
 /** What a wall face looks onto: the room on that side, or the outside. */

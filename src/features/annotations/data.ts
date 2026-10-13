@@ -6,7 +6,7 @@
 // modules.
 
 import type { App } from '../../core/app';
-import type { PlanData, PlanSettings } from '../../core/model';
+import { registerWallEndSlideHook, type PlanData, type PlanSettings } from '../../core/model';
 import { layers, registerMigration, registerNormalizer, type Field } from '../../core/registry';
 import { unitSystem } from '../../core/units';
 import { buildAnchorWorld, resolveAnchor, type AnchorWorld } from './anchors';
@@ -304,5 +304,13 @@ registerNormalizer((d) => {
       }
       return true;
     });
+  }
+});
+
+// A T stem's end a slid with the wall it tees into: points along it keep their place (they resolve from
+// where they were), and their distance from end a keeps in step.
+registerWallEndSlideHook((d, wallId, shift) => {
+  for (const dim of d.dimensions ?? []) {
+    for (const an of dim.anchors ?? []) if (an?.k === 'wpt' && an.w === wallId) an.s = Math.round((an.s + shift) * 1000) / 1000;
   }
 });

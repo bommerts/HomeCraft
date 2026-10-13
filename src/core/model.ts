@@ -725,7 +725,8 @@ export class PlanStore {
    * walls connected to a moved wall stretch with it): a stem end the edit did
    * not move itself slides along its own line onto the host's new centerline.
    * The stem's doors and windows stay where they are in plan (offsets are
-   * measured from end a, so they are re-measured when end a slides).
+   * measured from end a, so they are re-measured when end a slides), and so
+   * does what features measure from end a (registerWallEndSlideHook).
    */
   private followTees(tees: Tee[]): void {
     for (const t of tees) {
@@ -765,6 +766,15 @@ export class PlanStore {
           if (o.wallId !== stem.id) continue;
           const c = add(cur, scale(was, o.offset));
           o.offset = Math.round(dot(sub(c, next), now) * 1000) / 1000;
+        }
+        // The stem slid along its own line: every other distance from end a changes by as much.
+        const shift = Math.round(dot(sub(cur, next), now) * 1000) / 1000;
+        for (const fn of wallEndSlideHooks) {
+          try {
+            fn(this.data, stem.id, shift);
+          } catch (err) {
+            console.error('A wall end slide hook failed', err);
+          }
         }
       }
       stem[t.end] = next;
@@ -1622,6 +1632,21 @@ const wallSplitHooks: ((d: PlanData, oldId: string, pieces: WallSplitPiece[]) =>
  */
 export function registerWallSplitHook(fn: (d: PlanData, oldId: string, pieces: WallSplitPiece[]) => void): void {
   wallSplitHooks.push(fn);
+}
+
+const wallEndSlideHooks: ((d: PlanData, wallId: string, shift: number) => void)[] = [];
+
+/**
+ * Told when end a of wall `wallId` slid along the wall's own line because
+ * the wall it tees into moved (a T stem following its host, inside a commit
+ * or drag preview): every distance measured from end a changes by `shift`
+ * (inches, rounded to 0.001; negative when end a slid toward end b) for it
+ * to stay where it is in plan. The wall's doors and windows are re-measured
+ * already; a feature that keeps its own distances along walls re-measures
+ * them here.
+ */
+export function registerWallEndSlideHook(fn: (d: PlanData, wallId: string, shift: number) => void): void {
+  wallEndSlideHooks.push(fn);
 }
 
 /** A wall with a raked top (features/walls adds `heightB`: the top at end b; `height` is the top at end a). */
