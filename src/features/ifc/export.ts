@@ -562,7 +562,9 @@ export function exportIfc(store: PlanStore, options: IfcExportOptions = {}): Ifc
   // ------------------------------------------------------------ walls, doors, windows
   function exportWalls(level: Level, stPlacement: StepRef, contained: StepRef[]): void {
     const outlines = store.outlines(level.id);
-    const exterior = new Set(store.exteriorWalls(level.id).map((x) => x.id));
+    // A wall is external when any stretch of it is (Chief keeps a wall whole where others tee into it); a door or window when its own stretch is.
+    const exterior = store.exteriorStretches(level.id);
+    const openingExt = (o: Opening): boolean => (exterior.get(o.wallId) ?? []).some((st) => o.offset >= st.s0 - 0.5 && o.offset <= st.s1 + 0.5);
     const openings = store.openingsOn(level.id);
     for (const wall of store.wallsOn(level.id)) {
       const cls = wallClass(wall);
@@ -613,7 +615,7 @@ export function exportIfc(store: PlanStore, options: IfcExportOptions = {}): Ifc
       }
       contained.push(ref);
       if (cls !== 'wall') continue;
-      for (const o of openings) if (o.wallId === wall.id) exportOpening(o, wall, ref, placement, isExt, contained);
+      for (const o of openings) if (o.wallId === wall.id) exportOpening(o, wall, ref, placement, openingExt(o), contained);
     }
   }
 
