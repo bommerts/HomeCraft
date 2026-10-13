@@ -10,7 +10,8 @@
 //   split  the plan as addWallPieces builds it (hosts split at every T)
 //   whole  wholeForm(split): each host split only because of a T merged back
 //          into one wall, as Chief keeps it (never across a crossing, never
-//          pieces whose specifications or tops differ)
+//          pieces whose specifications or tops differ); Auto Merge
+//          (setAutoMergeCollinearWalls) turns split into the same walls
 //
 // Fixtures (FIXTURES, by name), all built with today's addWall:
 //   sample    samplePlan()

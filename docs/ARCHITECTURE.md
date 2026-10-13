@@ -409,18 +409,26 @@ Notes on some of these:
   new wall where other walls meet it, and never duplicate a stretch that an
   existing collinear wall covers, except a Room Divider, which gives way to
   a new wall of another kind drawn along it; exact duplicates are removed by
-  normalization. Core geometry also treats a wall end on another wall's
-  middle as a T-junction node (rooms, joins), and walls T-joined to a moved
-  wall follow it (their doors and windows stay put); `mergeCollinearWalls`
-  (Chief's Auto Merge Collinear Walls, with `registerWallMergeHook`; it
-  keeps the first wall and adds its length to the second's opening
-  offsets, merges raked pieces whose top slopes on, and takes a `joint`
-  filter) exists but is not run automatically yet
-  (`setAutoMergeCollinearWalls`; it would run after the feature
-  normalizers). `splitWall` (Add Break, walls drawn onto a wall) cuts a
-  raked top at the split and tells `registerWallSplitHook` listeners the
-  pieces (`{id, s0, s1}` along the old wall). Features that keep wall ids
-  and distances along walls re-home them in both hooks. `wallHooks.topProfile` (raise or clip a wall's top along a
+  normalization; a raked top (`heightB`) slopes on from piece to piece.
+  Core geometry also treats a wall end on another wall's middle as a
+  T-junction node (rooms, joins), and walls T-joined to a moved wall follow
+  it (also back to where a drag started): their doors and windows stay put,
+  and `registerWallEndSlideHook((d, wallId, shift))` tells features how far
+  a stem's end a slid along its line (wall material regions and `wpt`
+  dimension points add `shift`). `mergeCollinearWalls` (Chief's Auto Merge
+  Collinear Walls, with `registerWallMergeHook`; it keeps the first wall
+  and adds its length to the second's opening offsets, merges raked pieces
+  whose top slopes on, and takes a `joint` filter) exists but is not run
+  automatically yet (`setAutoMergeCollinearWalls`; it runs after the
+  feature normalizers, and they run once more over walls merged in the last
+  pass). "Identical specifications" is every wall field but id, ends and
+  tops, as `registerWallMergeSpec((w, spec))` leaves it: wall types drop
+  the type, thickness and layer side of a wall typed by position, and
+  generated foundation walls never merge (return false). `splitWall` (Add
+  Break, walls drawn onto a wall) cuts a raked top at the split and tells
+  `registerWallSplitHook` listeners the pieces (`{id, s0, s1}` along the
+  old wall). Features that keep wall ids and distances along walls re-home
+  them in the split, merge and end slide hooks. `wallHooks.topProfile` (raise or clip a wall's top along a
   profile, e.g. gable walls under roof planes) and `wallHooks.faceMaterial`
   (default face materials, e.g. siding outside) extend the default builder;
   `jointDrag(app, from, ownerId?)` (the optional owner is the wall whose end
@@ -502,7 +510,8 @@ Notes on some of these:
   an exterior stretch). Chief keeps a wall whole where another wall's end
   meets its middle (a T), so one wall can face several rooms and be
   exterior along part of its length only; work per stretch, not per wall
-  midpoint: `wallStretches(levelId)` (per wall id, its stretches between
+  midpoint (wall types do: wall-types/logic.ts `wallPosition` with the
+  `levelRooms` stretches): `wallStretches(levelId)` (per wall id, its stretches between
   its ends and its T points, `{index, s0, s1, a, b, left, right}` with the
   Room on each side, null = outside; the same faces as `rooms`),
   `exteriorStretches(levelId)` (those with the outside on one side, and
@@ -721,7 +730,8 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
   builds them and the same plans with those walls whole (Chief's form,
   `wholeForm`, `bothForms`, `fixtureApp`); a feature must give the same
   results for both, compared by geometry (`ptKey`, `segKey`, `polyKey`,
-  `joinSegments`), never by wall id.
+  `joinSegments`), never by wall id. With Auto Merge on, each split
+  fixture loads as its whole form (`core/tees-registries.test.ts`).
 - `npm run dev` — the browser build at http://localhost:5173 (any port: `npx vite --port 5181`;
   set `VITE_CACHE_DIR` to give parallel dev servers separate dependency caches) with
   `window.__app` (the App) for inspection in dev builds.
