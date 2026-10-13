@@ -1,21 +1,21 @@
 // Foundations on whole walls at T-junctions (Chief keeps a wall whole where
 // another wall's end meets its middle): every fixture of core/tee-fixtures.ts
 // gets the same foundation in its split and whole forms, compared by
-// geometry (lines, generated walls, footings, rooms, plan drawing, 3D and
-// materials list).
+// geometry (lines, generated walls, footings, rooms, plan drawing, 3D,
+// materials list), and so do foundation walls drawn or generated whole.
 
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { buildScene } from '../../core/build3d';
 import { DrawingBuilder, type Prim } from '../../core/drawing';
 import { closestOnSegment, type Vec2 } from '../../core/geometry';
-import { PlanStore, setAutoMergeCollinearWalls, type PlanData, type Wall } from '../../core/model';
+import { addLevel, addWall, emptyPlan, PlanStore, setAutoMergeCollinearWalls, type PlanData, type Wall } from '../../core/model';
 import { drawers, propsProviders, type Field, type PropSection } from '../../core/registry';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, segKey, sortedKeys, type PlanBuilder } from '../../core/tee-fixtures';
-import { footingOutlines, footingPolygon } from './build3d';
+import { bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
+import { footingOutlines, footingPolygon, outsideSides } from './build3d';
 import { foundationEstimate } from './estimate';
 import { applyFoundation, foundationSegments } from './generate';
-import { firstFloor, foundationLevel, foundationOf, type FoundationType } from './model';
+import { firstFloor, foundationLevel, foundationOf, withDefaults, type FoundationType } from './model';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const r2 = (x: number): number => Math.round(x * 100) / 100 + 0;
@@ -69,6 +69,22 @@ function prims(store: PlanStore): Prim[] {
 }
 
 const plan2d = (store: PlanStore): string[] => prims(store).map(primKey).sort();
+
+/**
+ * The plan's lines with straight runs joined (a wall's face drawn in pieces
+ * reads as one line) and its other strokes, per layer; fills left out (a
+ * whole wall is one polygon where a split one is several).
+ */
+function strokes(store: PlanStore): string[] {
+  const out: string[] = [];
+  for (const layer of ['foundation', 'footings']) {
+    const ps = prims(store).filter((p) => p.layer === layer && p.k === 'poly' && !p.fill);
+    const lines = ps.filter((p) => p.k === 'poly' && p.pts.length === 2 && !p.closed) as { pts: Vec2[] }[];
+    out.push(...sortedKeys(joinSegments(lines.map((p) => ({ a: p.pts[0], b: p.pts[1] })))).map((k) => `${layer} line ${k}`));
+    out.push(...ps.filter((p) => p.k === 'poly' && (p.pts.length !== 2 || p.closed)).map(primKey));
+  }
+  return out.sort();
+}
 
 /** Volume and surface area of a mesh (world space). */
 function measure(mesh: THREE.Mesh): { volume: number; area: number } {
@@ -265,5 +281,118 @@ describe('footings under bearing walls kept whole at a T', () => {
     // The top wall is exterior all along.
     const top = whole.wallsOn('L1').find((w) => w.a.y === 0 && w.b.y === 0)!;
     expect(labels(panel(whole, top))).toEqual(['Footing: The foundation runs under this wall.']);
+  });
+});
+
+describe('foundation walls drawn whole at a T', () => {
+  /** A 240" x 120" box of foundation walls with one from the middle of the top to the middle of the bottom, a door in it. */
+  const drawnTee = (): PlanData => {
+    const d = emptyPlan();
+    d.foundation = withDefaults({ built: false, auto: false });
+    // 30" high under a floor (so they carry sill plates and anchor bolts).
+    d.levels[0].height = 30;
+    addLevel(d, 'above');
+    const box = [P(0, 0), P(240, 0), P(240, 120), P(0, 120)];
+    for (let i = 0; i < 4; i++) addWall(d, 'L1', box[i], box[(i + 1) % 4], 8, 30, { kind: 'foundation' });
+    const mid = addWall(d, 'L1', P(120, 0), P(120, 120), 8, 30, { kind: 'foundation' });
+    d.openings.push({ id: 'o1', wallId: mid.id, kind: 'door', offset: 60, width: 30, height: 24, sill: 0 });
+    return d;
+  };
+
+  it('is counted per stretch between its T’s in the materials list', async () => {
+    const plan = drawnTee();
+    const split = new PlanStore();
+    split.load(plan);
+    const whole = new PlanStore();
+    whole.load(wholeForm(plan));
+    expect(split.wallsOn('L1')).toHaveLength(7);
+    expect(whole.wallsOn('L1')).toHaveLength(5);
+    const lines = (s: PlanStore): string[] => foundationEstimate(s.data).map((l) => `${l.code} ${l.qty}`);
+    expect(lines(whole)).toContain('anchor-bolt 21');
+    expect(lines(whole)).toEqual(lines(split));
+  });
+
+  it('is drawn as the pieces of a wall split there are: no end lines at the T, faces open where the walls meet', async () => {
+    await bothForms(ellPlan);
+    const plan = drawnTee();
+    const split = new PlanStore();
+    split.load(plan);
+    const whole = new PlanStore();
+    whole.load(wholeForm(plan));
+    expect(strokes(whole)).toEqual(strokes(split));
+  });
+});
+
+describe('generated foundation walls whole at a T', () => {
+  /**
+   * A foundation level under an empty Floor 1 (auto rebuild off): a 480" x
+   * 360" box of generated stem walls with a wing teeing into its right wall
+   * from y = 72 to y = 312, that wall whole or split at the T's.
+   */
+  const stemPlan = (whole: boolean): PlanData => {
+    const d = emptyPlan();
+    d.levels.unshift({ id: 'F', name: 'Foundation', height: 30, floorThickness: 4, kind: 'basement', elevation: 0 });
+    d.foundation = withDefaults({ built: true, auto: false, type: 'crawlspace', levelId: 'F' });
+    d.settings.grade = -19.5;
+    let n = 0;
+    const wall = (a: Vec2, b: Vec2): void => void d.walls.push({ id: `s${++n}`, levelId: 'F', a, b, thickness: 8, height: 30, kind: 'foundation', foundationAuto: true });
+    wall(P(0, 0), P(480, 0));
+    if (whole) wall(P(480, 0), P(480, 360));
+    else for (const [y0, y1] of [[0, 72], [72, 312], [312, 360]]) wall(P(480, y0), P(480, y1));
+    wall(P(480, 360), P(0, 360));
+    wall(P(0, 360), P(0, 0));
+    wall(P(480, 72), P(720, 72));
+    wall(P(720, 72), P(720, 312));
+    wall(P(720, 312), P(480, 312));
+    return d;
+  };
+  const load = (d: PlanData): PlanStore => {
+    const s = new PlanStore();
+    s.load(d);
+    return s;
+  };
+
+  it('faces outside per stretch: exterior beside the outside, neither beside the wing', async () => {
+    await bothForms(ellPlan);
+    const whole = load(stemPlan(true));
+    const right = whole.wallsOn('F').find((w) => w.a.x === 480 && w.b.x === 480)!;
+    expect(outsideSides(whole, right).map((s) => [s.s0, s.s1, s.side])).toEqual([
+      [0, 72, -1],
+      [72, 312, 0],
+      [312, 360, -1],
+    ]);
+  });
+
+  it('gets the vents, sill plates, footings and materials list of the split wall', async () => {
+    await bothForms(ellPlan);
+    const split = load(stemPlan(false));
+    const whole = load(stemPlan(true));
+    const lines = (s: PlanStore): string[] => foundationEstimate(s.data).map((l) => `${l.code} ${l.qty}`);
+    expect(lines(whole)).toEqual(lines(split));
+    // Vents: in the outside stretches only, where the split wall's pieces have them.
+    const vents = (s: PlanStore): number[] =>
+      meshes(s)
+        .filter((m) => /metal/.test(materialOf(m)))
+        .map((m) => r2(measure(m).volume))
+        .sort((a, b) => a - b);
+    expect(vents(whole)).toEqual(vents(split));
+    expect(vents(whole).length).toBeGreaterThan(0);
+    // Sill plates along x = 480 (5 1/2" on the 8" wall): flush with the outside face beside the outside, centred beside the wing.
+    const sillAt = (s: PlanStore): string[] => {
+      const sills = meshes(s).filter((m) => /:sill$/.test(String(m.userData.surface)));
+      const ray = new THREE.Raycaster();
+      const out: string[] = [];
+      for (const z of [36, 192, 336]) {
+        for (let x = 476.5; x <= 484.5; x += 0.5) {
+          ray.set(new THREE.Vector3(x, 100, z), new THREE.Vector3(0, -1, 0));
+          if (ray.intersectObjects(sills).length) out.push(`${x},${z}`);
+        }
+      }
+      return out;
+    };
+    const row = (from: number, to: number, z: number): string[] => Array.from({ length: (to - from) * 2 + 1 }, (_, i) => `${from + i / 2},${z}`);
+    expect(sillAt(whole)).toEqual([...row(478.5, 484, 36), ...row(477.5, 482.5, 192), ...row(478.5, 484, 336)]);
+    expect(sillAt(whole)).toEqual(sillAt(split));
+    expect(strokes(whole)).toEqual(strokes(split));
   });
 });

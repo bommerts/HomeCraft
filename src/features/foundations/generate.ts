@@ -19,6 +19,7 @@ import {
   samePoint,
   scale,
   sub,
+  teePoints,
   type RoomEdge,
   type Vec2,
 } from '../../core/geometry';
@@ -116,6 +117,29 @@ export function wallSides(d: PlanData, levelId: string, rooms: SidedRoom[]): Map
   }
   for (const list of out.values()) list.sort((p, q) => p.s0 - q.s0);
   return out;
+}
+
+/**
+ * Per wall id, where (along the wall from its end a, ascending) other walls
+ * of `walls` end on its middle: the T-junctions Chief keeps a wall whole
+ * through. A wall split at each T has none, so counting per stretch between
+ * them (stretchSpans) gives the same for both.
+ */
+export function teeOffsets(walls: Wall[]): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  const byId = new Map(walls.map((w) => [w.id, w]));
+  for (const [id, pts] of teePoints(walls)) {
+    const w = byId.get(id)!;
+    const u = wallDir(w);
+    out.set(id, pts.map((p) => dot(sub(p, w.a), u)));
+  }
+  return out;
+}
+
+/** A wall's stretches [s0, s1] between its ends and the T offsets along it (teeOffsets). */
+export function stretchSpans(w: Wall, tees: number[] | undefined): [number, number][] {
+  const cuts = [0, ...(tees ?? []), wallLength(w)];
+  return cuts.slice(1).map((s, i) => [cuts[i], s]);
 }
 
 /** A foundation line: the centerline of a foundation wall / beam. */
