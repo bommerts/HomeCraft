@@ -11,6 +11,7 @@ import { at3, cross3, dir3, norm3, scale3, sub3, UP, type Member, type MemberGro
 import { lineRef, linesOf, memberOf, type FramingLine, type StoredMember } from './objects';
 import { roofFramingAt, sloped } from './roofs';
 import type { FramingSettings } from './settings';
+import { exteriorWallTop } from './walls';
 
 /** A drawn (manual) stored member with its heights resolved from its platform or roof plane. */
 export function resolveDrawn(store: PlanStore, s: FramingSettings, sm: StoredMember): Member {
@@ -159,8 +160,7 @@ export function drawnRoofTruss(store: PlanStore, s: FramingSettings, line: Frami
   }
   if (samples.length > best.length) best = [...samples];
   if (best.length < 3) return [];
-  const ext = store.exteriorWalls(line.levelId);
-  const plate = level.elevation + (ext.length ? Math.max(...ext.map((w) => w.height)) : level.height);
+  const plate = level.elevation + (exteriorWallTop(store, line.levelId) ?? level.height);
   const ta = best[0].t;
   const tb = best[best.length - 1].t;
   // Breakpoints where the top chord changes slope.

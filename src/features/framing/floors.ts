@@ -33,7 +33,7 @@ import {
   type TaggedPoly,
 } from './poly';
 import { platformSettings, type FramingSettings, type PlatformSettings } from './settings';
-import { isFramedWall, isStructuralUnframed, wallStrip } from './walls';
+import { isFramedWall, isStructuralUnframed, pieceStarts, wallStrip, wallTopAt } from './walls';
 
 export const SUBFLOOR = 0.75;
 /** Joists lap 8" centred over a support (Chief). */
@@ -65,7 +65,23 @@ function framingOuter(store: PlanStore, wallId: string, out: Vec2, exterior: Set
   return dot(st.n, out) * st.c + st.depth / 2;
 }
 
-/** A room's centreline polygon (positive area) with, per edge, whether it is an exterior wall and the offset of that wall's framing outer face. */
+/**
+ * Does room edge i (center[i] -> center[i + 1]) run along an exterior stretch
+ * of its wall? A wall a wing or garage tees into is exterior along part of
+ * its length only (store.exteriorStretches).
+ */
+function exteriorEdge(store: PlanStore, room: Room, i: number): boolean {
+  const e = room.edges[i];
+  if (!e) return false;
+  const mid = (e.s0 + e.s1) / 2;
+  return (store.exteriorStretches(room.levelId).get(e.wallId) ?? []).some((x) => x.s0 - 0.01 <= mid && mid <= x.s1 + 0.01);
+}
+
+/**
+ * A room's centreline polygon (positive area) with, per edge, whether it runs
+ * along an exterior stretch and the offset of that wall's framing outer face
+ * (`exterior`: the walls exterior anywhere, framed as exterior walls).
+ */
 function roomEdges(store: PlanStore, room: Room, exterior: Set<string>, s: FramingSettings): { poly: Vec2[]; outs: Vec2[]; ext: boolean[]; fo: number[] } {
   const center = room.center;
   const poly = ccw(center);
@@ -73,18 +89,31 @@ function roomEdges(store: PlanStore, room: Room, exterior: Set<string>, s: Frami
   // Edge i runs poly[i] -> poly[i+1] and lies on wall room.wallIds[i]. After
   // reversing the vertex order it was edge (n - 2 - i) of the original.
   const n = poly.length;
-  const edgeWall = (i: number): string | undefined => room.wallIds[reversed ? (n - 2 - i + 2 * n) % n : i];
+  const edgeIndex = (i: number): number => (reversed ? (n - 2 - i + 2 * n) % n : i);
+  const edgeWall = (i: number): string | undefined => room.wallIds[edgeIndex(i)];
   const outs = poly.map((_, i) => outwardNormal(poly, i));
-  const ext = poly.map((_, i) => {
-    const id = edgeWall(i);
-    return !!id && exterior.has(id);
-  });
+  const ext = poly.map((_, i) => !!edgeWall(i) && exteriorEdge(store, room, edgeIndex(i)));
   const fo = poly.map((_, i) => {
     const id = edgeWall(i);
     if (!id || !ext[i]) return 0;
     return framingOuter(store, id, outs[i], exterior, s) ?? 0;
   });
   return { poly, outs, ext, fo };
+}
+
+/**
+ * The tops of the walls around a room, each where a piece of the room's edge
+ * along it starts (a raked wall slopes): the heights the pieces of the wall
+ * split at its T's would have.
+ */
+function roomWallTops(store: PlanStore, room: Room): number[] {
+  const out: number[] = [];
+  room.wallIds.forEach((id, i) => {
+    const w = store.wall(id);
+    const e = room.edges[i];
+    if (w) for (const s of e ? pieceStarts(store, w, e.s0, e.s1) : [0]) out.push(wallTopAt(w, s));
+  });
+  return out;
 }
 
 /** A room's floor outline: its centreline polygon pushed out to the framing's outer face at exterior walls. */
@@ -114,15 +143,20 @@ export interface Support {
   width: number;
 }
 
-/** The supports on a level: exterior walls, Bearing Walls, foundation walls, beams and Bearing Lines. */
+/**
+ * The supports on a level: exterior walls (where they face outside, not
+ * beside a wing or garage teeing into them), Bearing Walls, foundation
+ * walls, beams and Bearing Lines.
+ */
 export function supportsOn(store: PlanStore, levelId: string): Support[] {
   const d = store.data;
   const out: Support[] = [];
-  const exterior = new Set(store.exteriorWalls(levelId).map((w) => w.id));
+  const exterior = store.exteriorStretches(levelId);
   for (const w of store.wallsOn(levelId)) {
     const kind = wallKindOf(w);
     if (kind.boundsRooms === false && !w.bearing) continue;
-    if (exterior.has(w.id) || w.bearing || isStructuralUnframed(d, w)) out.push({ a: w.a, b: w.b, width: w.thickness });
+    if (w.bearing || isStructuralUnframed(d, w)) out.push({ a: w.a, b: w.b, width: w.thickness });
+    else for (const x of exterior.get(w.id) ?? []) out.push({ a: x.a, b: x.b, width: w.thickness });
   }
   for (const bm of d.beams ?? []) if (bm.levelId === levelId) out.push({ a: bm.a, b: bm.b, width: bm.width });
   for (const l of linesOf(d)) if (l.kind === 'bearing-line' && l.levelId === levelId) out.push({ a: l.a, b: l.b, width: 0 });
@@ -702,7 +736,7 @@ export function frameFloorsAndCeilings(
         const p = insidePoint(room.inner);
         if (roomsAbove.some((r) => pointInPolygon(p, r.center))) continue;
         if (opts.trussCovered?.(level, p)) continue;
-        const heights = room.wallIds.map((id) => store.wall(id)?.height).filter((h): h is number => typeof h === 'number');
+        const heights = roomWallTops(store, room);
         const ceiling = level.elevation + (heights.length ? Math.min(...heights) : level.height);
         regions.push({ ...roomRegion(store, room, exterior, s), roomId: room.id, y0: ceiling, y1: ceiling });
       }
@@ -746,7 +780,7 @@ export function platformAt(store: PlanStore, s: FramingSettings, levelId: string
     }
   }
   const room = store.rooms(levelId).find((r) => pointInPolygon(p, r.center));
-  const heights = room ? room.wallIds.map((id) => store.wall(id)?.height).filter((h): h is number => typeof h === 'number') : [];
+  const heights = room ? roomWallTops(store, room) : [];
   const ceiling = level.elevation + (heights.length ? Math.min(...heights) : level.height);
   const size = platformSettings(s, level, 'ceiling').size;
   return { kind: 'ceiling', top: ceiling + lumber(size).depth, size };
