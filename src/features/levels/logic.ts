@@ -14,6 +14,7 @@
 //   - Floors are numbered from Floor 1 up; the floor heights follow from the
 //     floor below (Floor 2's floor = Floor 1's ceiling + floor structure).
 
+import { samePoint, type Vec2 } from '../../core/geometry';
 import { copyMaterialOverrides, newId, nonExteriorWallKinds, requestWallMerge, restackLevels, type Level, type PlanData, type PlanStore, type Room, type Wall } from '../../core/model';
 import { roomKind } from '../../core/registry';
 
@@ -84,10 +85,17 @@ export function exteriorParts(store: PlanStore, levelId: string): Wall[] {
 /**
  * Copy `walls` (exteriorParts of the floor derived from) onto `levelId`.
  * Copies meeting end to end in line merge where they are alike (Auto Merge
- * Collinear Walls), as the pieces of a wall split at its T's (older plans) are.
+ * Collinear Walls) and stand for one wall: the parts of one wall, and the
+ * pieces of a wall split where another tees in (older plans: a wall not
+ * copied ends there). A break between two walls (Add Break) stays.
  */
 function copyWalls(d: PlanData, walls: Wall[], levelId: string, height: number): number {
   const curveIds = new Map<string, string>();
+  const copied = new Set(walls.map((w) => w.id));
+  /** Do the copy of `w` and the copy ending beside it at p stand for one wall? */
+  const oneWall = (w: Wall, p: Vec2): boolean =>
+    walls.some((o) => o !== w && o.id === w.id && (samePoint(o.a, p) || samePoint(o.b, p))) ||
+    d.walls.some((o) => o.levelId === w.levelId && !copied.has(o.id) && (samePoint(o.a, p) || samePoint(o.b, p)));
   for (const w of walls) {
     const id = newId('w');
     const copy: Wall = { ...JSON.parse(JSON.stringify(w)), id, levelId, height };
@@ -112,8 +120,7 @@ function copyWalls(d: PlanData, walls: Wall[], levelId: string, height: number):
     d.walls.push(copy);
     // Painted faces (siding outside, paint inside) carry over to the new floor.
     copyMaterialOverrides(d, w.id, id);
-    requestWallMerge(d, levelId, copy.a, [id]);
-    requestWallMerge(d, levelId, copy.b, [id]);
+    for (const p of [w.a, w.b]) if (oneWall(w, p)) requestWallMerge(d, levelId, p, [id]);
   }
   return walls.length;
 }
