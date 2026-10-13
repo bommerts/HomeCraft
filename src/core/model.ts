@@ -724,6 +724,8 @@ export class PlanStore {
    * Keep T-joined walls attached when the wall they meet moves (Chief: the
    * walls connected to a moved wall stretch with it): a stem end the edit did
    * not move itself slides along its own line onto the host's new centerline.
+   * The stem's doors and windows stay where they are in plan (offsets are
+   * measured from end a, so they are re-measured when end a slides).
    */
   private followTees(tees: Tee[]): void {
     for (const t of tees) {
@@ -750,6 +752,16 @@ export class PlanStore {
       const along = dot(sub(q, host.a), hu);
       if (along < -ON_LINE || along > L + ON_LINE) continue;
       const next = round3(q);
+      if (t.end === 'a' && dist(next, cur) > 1e-9) {
+        // Openings are measured from end a: re-measure them from where it is now.
+        const was = norm(sub(other, cur));
+        const now = norm(sub(other, next));
+        for (const o of this.data.openings) {
+          if (o.wallId !== stem.id) continue;
+          const c = add(cur, scale(was, o.offset));
+          o.offset = Math.round(dot(sub(c, next), now) * 1000) / 1000;
+        }
+      }
       stem[t.end] = next;
       t.last = { ...next };
     }

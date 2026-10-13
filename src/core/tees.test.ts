@@ -175,3 +175,64 @@ describe('a store without T-junctions', () => {
     expect(s.exteriorWalls('L1')).toEqual([]);
   });
 });
+
+describe('T stems following their host', () => {
+  /** Where an opening's center is in plan. */
+  const at = (s: PlanStore, id: string): Vec2 => {
+    const o = s.opening(id)!;
+    const w = s.wall(o.wallId)!;
+    return add(w.a, scale(norm(sub(w.b, w.a)), o.offset));
+  };
+  /** Move the top wall and its corners up by dy (as the walls feature does); the middle wall's end follows. */
+  const raiseTop = (d: PlanData, dy: number): void => {
+    for (const w of d.walls) {
+      if (w.id === 'top') {
+        w.a = P(w.a.x, w.a.y - dy);
+        w.b = P(w.b.x, w.b.y - dy);
+      }
+      if (w.id === 'right') w.a = P(w.a.x, w.a.y - dy);
+      if (w.id === 'left') w.b = P(w.b.x, w.b.y - dy);
+    }
+  };
+  const withDoor = (): PlanStore => {
+    const d = tee();
+    d.openings.push({ id: 'door', wallId: 'mid', kind: 'door', offset: 30, width: 30, height: 80, sill: 0 });
+    return load(d);
+  };
+
+  it('keeps the doors and windows of a stem in place when its end a slides with the host', () => {
+    const s = withDoor();
+    expect(at(s, 'door')).toEqual(P(120, 30));
+    s.commit((d) => raiseTop(d, 24));
+    expect(s.wall('mid')!.a).toEqual(P(120, -24));
+    expect(s.opening('door')!.offset).toBe(54);
+    expect(at(s, 'door')).toEqual(P(120, 30));
+  });
+
+  it('keeps them in place step by step during a drag preview, and when the stem end b slides', () => {
+    const s = withDoor();
+    s.beginPreview();
+    for (let i = 0; i < 3; i++) s.preview((d) => raiseTop(d, 8));
+    expect(at(s, 'door')).toEqual(P(120, 30));
+    s.endPreview();
+    expect(s.opening('door')!.offset).toBe(54);
+    s.commit((d) => {
+      const b = d.walls.find((w) => w.id === 'bottom')!;
+      b.a = P(b.a.x, b.a.y + 12);
+      b.b = P(b.b.x, b.b.y + 12);
+      d.walls.find((w) => w.id === 'right')!.b = P(240, 132);
+      d.walls.find((w) => w.id === 'left')!.a = P(0, 132);
+    });
+    expect(s.wall('mid')!.b).toEqual(P(120, 132));
+    expect(at(s, 'door')).toEqual(P(120, 30));
+  });
+
+  it('leaves the openings of a stem the edit moved itself to the edit', () => {
+    const s = withDoor();
+    s.commit((d) => {
+      raiseTop(d, 12);
+      d.walls.find((w) => w.id === 'mid')!.a = P(120, -12);
+    });
+    expect(s.opening('door')!.offset).toBe(30);
+  });
+});
