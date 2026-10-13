@@ -29,8 +29,12 @@ import {
   sub,
   detectFaces,
   computeWallOutlines,
+  cross,
+  faceProbe,
+  roomIndexAt,
   teePoints,
   Room as GeoRoom,
+  Stretch as GeoStretch,
   WallOutline,
 } from './geometry';
 
@@ -185,6 +189,45 @@ export interface Room extends GeoRoom {
   id: string;
   levelId: string;
   tag?: RoomTag;
+}
+
+/**
+ * A stretch of a wall between its ends and the T-junctions along it (where
+ * other walls end on its middle), with the room on each side
+ * (PlanStore.wallStretches). Chief keeps a wall whole at a T, so one wall
+ * can face several rooms, and be exterior along part of its length only.
+ */
+export interface WallStretch {
+  wallId: string;
+  /** Order along the wall from end a (0 = the stretch at end a). */
+  index: number;
+  /** Along the wall from its end a (s0 < s1), and the centerline points there. */
+  s0: number;
+  s1: number;
+  a: Vec2;
+  b: Vec2;
+  /** The room on the wall's left (perp of a->b, as WallOutline's aLeft) and right side; null = outside. */
+  left: Room | null;
+  right: Room | null;
+}
+
+/** A stretch with a room on one side and the outside on the other (PlanStore.exteriorStretches). */
+export interface ExteriorStretch extends WallStretch {
+  /** The side that faces outside. */
+  outside: 'left' | 'right';
+}
+
+/** Where a wall end (the stem) meets the middle of another wall (the host): a T-junction (PlanStore.teeStems). */
+export interface TeeStem {
+  /** Along the host from its end a, and the point on its centerline. */
+  s: number;
+  p: Vec2;
+  /** The host's side the stem stands on (left = perp of the host's a->b). */
+  side: 'left' | 'right';
+  stemId: string;
+  stemEnd: 'a' | 'b';
+  /** Half the stem's thickness: the stem covers [s - half, s + half] of the host's face on `side`. */
+  half: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -354,6 +397,12 @@ interface Derived {
   rooms: Room[];
   outlines: Map<string, WallOutline>;
   footprints: Vec2[][];
+  /** Stretches of the room-bounding walls, from the same faces as `rooms` (sides are indices into it). */
+  stretches: GeoStretch[];
+  /** Built on first use. */
+  wallStretches?: Map<string, WallStretch[]>;
+  exteriorStretches?: Map<string, ExteriorStretch[]>;
+  teeStems?: Map<string, TeeStem[]>;
 }
 
 /**
@@ -945,19 +994,105 @@ export class PlanStore {
   }
 
   /**
-   * Walls on a level that separate a room from the outside. Kinds registered
-   * with `exterior: false` (dividers, railings...) never count.
+   * Walls on a level that separate a room from the outside along at least
+   * part of their length (see exteriorStretches). Kinds registered with
+   * `exterior: false` (dividers, railings...) never count.
    */
   exteriorWalls(levelId: string): Wall[] {
-    const rooms = this.rooms(levelId);
-    const inside = (p: Vec2): boolean => rooms.some((r) => pointInPolygon(p, r.center));
-    return this.wallsOn(levelId).filter((w) => {
-      if (nonExteriorWallKinds.has(w.kind ?? 'wall')) return false;
-      const mid = scale(add(w.a, w.b), 0.5);
-      const n = perp(norm(sub(w.b, w.a)));
-      const off = w.thickness / 2 + 3;
-      return inside(add(mid, scale(n, off))) !== inside(sub(mid, scale(n, off)));
-    });
+    const ext = this.exteriorStretches(levelId);
+    return this.wallsOn(levelId).filter((w) => ext.has(w.id));
+  }
+
+  /**
+   * Per wall id, the stretches of every wall on a level in order from end a,
+   * with the room on each side. Room-bounding walls are cut where other
+   * room-bounding walls end on their middle (the stretches of the room graph,
+   * so the sides agree with rooms()); a side no room is traced on gets the
+   * room around it, if any (walls standing inside a room). Other walls (No
+   * Room Definition, footings...) are one stretch whose sides are probed the
+   * same way. Cached until the next change.
+   */
+  wallStretches(levelId: string): Map<string, WallStretch[]> {
+    const der = this.derived(levelId);
+    if (der.wallStretches) return der.wallStretches;
+    const rooms = der.rooms;
+    const room = (i: number): Room | null => (i >= 0 ? (rooms[i] ?? null) : null);
+    const out = new Map<string, WallStretch[]>();
+    for (const st of der.stretches) {
+      let list = out.get(st.wallId);
+      if (!list) out.set(st.wallId, (list = []));
+      list.push({ wallId: st.wallId, index: st.index, s0: st.s0, s1: st.s1, a: { ...st.a }, b: { ...st.b }, left: room(st.left), right: room(st.right) });
+    }
+    for (const w of this.wallsOn(levelId)) {
+      if (out.has(w.id)) continue;
+      const L = dist(w.a, w.b);
+      const probe = (side: 1 | -1): Room | null => (L > 1e-9 ? room(roomIndexAt(rooms, faceProbe(w.a, w.b, w.thickness, side))) : null);
+      out.set(w.id, [{ wallId: w.id, index: 0, s0: 0, s1: L, a: { ...w.a }, b: { ...w.b }, left: probe(1), right: probe(-1) }]);
+    }
+    der.wallStretches = out;
+    return out;
+  }
+
+  /**
+   * Per wall id, the stretches of a level's walls that have a room on one
+   * side and the outside on the other, and which side is outside. A wall a
+   * garage or a wing tees into is exterior along part of its length only.
+   * Kinds registered with `exterior: false` are left out.
+   */
+  exteriorStretches(levelId: string): Map<string, ExteriorStretch[]> {
+    const der = this.derived(levelId);
+    if (der.exteriorStretches) return der.exteriorStretches;
+    const out = new Map<string, ExteriorStretch[]>();
+    for (const w of this.wallsOn(levelId)) {
+      if (nonExteriorWallKinds.has(w.kind ?? 'wall')) continue;
+      for (const st of this.wallStretches(levelId).get(w.id) ?? []) {
+        if (!st.left === !st.right) continue;
+        let list = out.get(w.id);
+        if (!list) out.set(w.id, (list = []));
+        list.push({ ...st, outside: st.left ? 'right' : 'left' });
+      }
+    }
+    der.exteriorStretches = out;
+    return out;
+  }
+
+  /**
+   * Per host wall id, the T-junctions along it (sorted by `s`): every wall
+   * end of the level lying on the host's middle, any kind. A stretch of the
+   * host's face is covered by a stem over [s - half, s + half] on its side.
+   */
+  teeStems(levelId: string): Map<string, TeeStem[]> {
+    const der = this.derived(levelId);
+    if (der.teeStems) return der.teeStems;
+    const walls = this.wallsOn(levelId);
+    const out = new Map<string, TeeStem[]>();
+    const tees = teePoints(walls);
+    if (tees.size) {
+      const index = new WallEndIndex();
+      for (const w of walls) index.add(w);
+      for (const host of walls) {
+        const pts = tees.get(host.id);
+        if (!pts) continue;
+        const u = norm(sub(host.b, host.a));
+        const list: TeeStem[] = [];
+        for (const p of pts) {
+          for (const stem of index.near(p)) {
+            if (stem === host) continue;
+            for (const end of ['a', 'b'] as const) {
+              if (!samePoint(stem[end], p)) continue;
+              const far = stem[end === 'a' ? 'b' : 'a'];
+              // A wall lying along the host overlaps it rather than meeting it.
+              const c = cross(u, norm(sub(far, stem[end])));
+              if (Math.abs(c) < 1e-6) continue;
+              list.push({ s: dot(sub(p, host.a), u), p: { ...p }, side: c > 0 ? 'left' : 'right', stemId: stem.id, stemEnd: end, half: stem.thickness / 2 });
+            }
+          }
+        }
+        if (list.length) out.set(host.id, list.sort((m, n) => m.s - n.s));
+      }
+    }
+    der.teeStems = out;
+    return out;
   }
 
   /** Outline of any wall on any level. */
@@ -992,6 +1127,7 @@ export class PlanStore {
         rooms: matchRooms(levelId, faces.rooms, this.data.roomTags),
         outlines: computeWallOutlines(walls),
         footprints: faces.outer,
+        stretches: faces.stretches,
       };
       this.derivedCache.set(levelId, d);
     }
