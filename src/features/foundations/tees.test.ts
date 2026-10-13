@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { buildScene } from '../../core/build3d';
 import { DrawingBuilder, type Prim } from '../../core/drawing';
 import { closestOnSegment, type Vec2 } from '../../core/geometry';
-import { addLevel, addWall, emptyPlan, moveJoint, PlanStore, setAutoMergeCollinearWalls, type PlanData, type Wall } from '../../core/model';
+import { addLevel, addWall, emptyPlan, moveJoint, PlanStore, setAutoMergeCollinearWalls, type Opening, type PlanData, type Wall } from '../../core/model';
 import { drawers, propsProviders, type Field, type PropSection } from '../../core/registry';
 import { addSplitWall, bothForms, ellPlan, FIXTURES, fixtureApp, garagePlan, joinSegments, polyKey, ptKey, segKey, sortedKeys, wholeForm, type PlanBuilder } from '../../core/tee-fixtures';
 import { footingOutlines, footingPolygon, outsideSides } from './build3d';
@@ -454,6 +454,26 @@ describe('generated foundation walls through edits of Floor 1', () => {
       expect({ form, top: [...top(s)] }).toEqual({ form, top: [[id, '0.41-649.59']] });
       expect([s.data.materials[`${id}:left`], s.data.materials[`${id}:right`]]).toEqual(['brick', 'paint-white']);
       expect({ form, ...outputs(s) }).toEqual({ form, ...outputs(load(make(garageBox(360, 650)))) });
+    }
+  });
+
+  it('drops a door or window of a run that got shorter where no wall runs any more, though the wall keeps its id', async () => {
+    await bothForms(ellPlan);
+    for (const [form, make] of Object.entries(FORMS)) {
+      const s = load(make(garageBox(360)));
+      const [[id, at]] = [...top(s)];
+      expect(at).toBe('0.41-599.59');
+      const w = s.wall(id)!;
+      const vent = (ventId: string, x: number): Opening => ({ id: ventId, wallId: id, kind: 'window', offset: Math.abs(x - w.a.x), width: 16, height: 8, sill: 12 });
+      s.commit((d) => void d.openings.push(vent('v1', 200), vent('v2', 500)));
+      // The garage's end wall moves in to x = 400: the run along the top now ends short of the vent at x = 500.
+      slide(s, 600, 400);
+      expect({ form, top: [...top(s)] }).toEqual({ form, top: [[id, '0.41-399.59']] });
+      const vents = s.data.openings.map((o) => {
+        const host = s.wall(o.wallId)!;
+        return `${o.id} ${host.id === id ? 'top' : host.id} x ${r2(host.a.x + Math.sign(host.b.x - host.a.x) * o.offset)}`;
+      });
+      expect({ form, vents }).toEqual({ form, vents: ['v1 top x 200'] });
     }
   });
 

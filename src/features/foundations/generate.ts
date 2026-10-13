@@ -566,7 +566,8 @@ function sharedLength(w: Wall, o: Wall): number {
  * cover several of its lines, and are kept when they meet only where lines
  * or other walls end, never at a cut left where a T was. Lines no walls
  * cover get new walls, one per stretch of a run (whole through its T's),
- * each taking the id of a replaced wall along it.
+ * each taking the id of a replaced wall along it. Doors and windows of
+ * replaced walls move to the new wall at the same spot, or go with the wall.
  */
 function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: FoundationSettings): boolean {
   const T = f.wallThickness;
@@ -621,7 +622,7 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
   }
   const removed = new Set(auto.filter((w) => !used.has(w.id)).map((w) => w.id));
   if (!removed.size && !missing.length) return false;
-  // Doors and windows in replaced walls move to the new wall at the same spot.
+  // Doors and windows in replaced walls move to the new wall at the same spot (below).
   const orphans: { o: Opening; at: Vec2 }[] = [];
   for (const o of d.openings) {
     const w = removed.has(o.wallId) ? d.walls.find((x) => x.id === o.wallId) : undefined;
@@ -650,6 +651,8 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
   }
   // A replaced wall's Foundation panel settings carry over to the new walls along it.
   for (const w of d.walls) if (w.levelId === level.id && !before.has(w.id)) carryFoundationSettings(w, gone);
+  // One no new wall runs past is dropped, also when its wall's id goes on (a run that got shorter).
+  const lost = new Set<Opening>();
   for (const { o, at } of orphans) {
     let best: { w: Wall; dd: number } | null = null;
     for (const w of d.walls) {
@@ -663,10 +666,10 @@ function syncWalls(d: PlanData, level: Level, segs: FoundationSeg[], f: Foundati
     if (best) {
       o.wallId = best.w.id;
       o.offset = dot(sub(at, best.w.a), wallDir(best.w));
-    }
+    } else lost.add(o);
   }
   const ids = new Set(d.walls.map((w) => w.id));
-  d.openings = d.openings.filter((o) => ids.has(o.wallId));
+  d.openings = d.openings.filter((o) => ids.has(o.wallId) && !lost.has(o));
   return true;
 }
 
