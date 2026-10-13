@@ -5,8 +5,9 @@
 // the Materials side panel, Chief's Plan Materials and Define Material
 // dialogs, plan materials (custom, imported, blended, edited library
 // materials) saved with the plan, the User Catalog of the user's own
-// materials, and a "Surface Materials" section (Chief's MATERIALS panel) in
-// the specification of anything selected.
+// materials, a "Surface Materials" section (Chief's MATERIALS panel) in the
+// specification of anything selected, and in 3D the paint on one room's part
+// of a wall side shared with other rooms (wall-sections.ts).
 //
 // Library materials and generators are registered in init() so they replace
 // the core starter set and other features' simple fallbacks.
@@ -25,6 +26,7 @@ import { loadPainterPrefs, onPainterChange, painter } from './state';
 import { setAssetSource } from './thumbs';
 import { libraryItemActions, registerUserLibrary, userEntries, userImage } from './user-library';
 import { materialPattern } from './material-pattern';
+import './wall-sections';
 
 registerSidePanel({
   id: 'materials',

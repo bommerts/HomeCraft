@@ -92,10 +92,9 @@ describe('room areas', () => {
     addWall(d, 'L1', { x: 120, y: 0 }, { x: 120, y: 144 }, 4, 96);
     const store = new PlanStore();
     store.load(d);
-    const ext = new Set(store.exteriorWalls('L1').map((w) => w.id));
     const rooms = store.rooms('L1');
     expect(rooms).toHaveLength(2);
-    const total = rooms.reduce((s, r) => s + roomStandardArea(store, r, ext), 0);
+    const total = rooms.reduce((s, r) => s + roomStandardArea(store, r), 0);
     // The whole footprint: 246 x 150.
     expect(total).toBeCloseTo(246 * 150, 3);
   });

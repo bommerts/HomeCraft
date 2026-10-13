@@ -4,22 +4,33 @@
 
 import type { PlanStore, Room } from '../../core/model';
 import { roomKind, roomTypes, type RoomKind } from '../../core/registry';
+import { wallTopAt } from '../rooms/faces';
 import { roomFrame, standardArea, formatRoomDims } from './labels';
 import { planType } from './types';
 
-/** Lowest wall height around a room, else the level height (the core ceiling rule). */
+/** Lowest wall height around a room (each wall's top where the room's edge along it starts), else the level height (the core ceiling rule). */
 export function roomWallHeight(store: PlanStore, room: Room): number {
-  const hs = room.wallIds.map((id) => store.wall(id)?.height).filter((h): h is number => typeof h === 'number');
+  const hs: number[] = [];
+  for (const e of room.edges) {
+    const w = store.wall(e.wallId);
+    if (w && typeof w.height === 'number') hs.push(wallTopAt(w, e.s0));
+  }
   return hs.length ? Math.min(...hs) : store.level(room.levelId)?.height ?? 96;
 }
 
 /**
- * Standard Area of a room: to the centre of interior walls and the outside
- * face of exterior walls. `exteriorIds` = ids of the level's exterior walls
- * (PlanStore.exteriorWalls), passed in so a caller can compute it once per level.
+ * Is a room's edge on an exterior stretch of its wall? A wall a garage or a
+ * wing tees into is exterior along part of its length only.
  */
-export function roomStandardArea(store: PlanStore, room: Room, exteriorIds: Set<string>): number {
-  const exterior = room.wallIds.map((id) => exteriorIds.has(id));
+export function edgeIsExterior(store: PlanStore, room: Room, i: number): boolean {
+  const e = room.edges[i];
+  if (!e) return false;
+  return (store.exteriorStretches(room.levelId).get(e.wallId) ?? []).some((st) => st.s0 < e.s1 - 1e-6 && st.s1 > e.s0 + 1e-6);
+}
+
+/** Standard Area of a room: to the centre of interior walls and the outside face of exterior walls (per stretch: PlanStore.exteriorStretches). */
+export function roomStandardArea(store: PlanStore, room: Room): number {
+  const exterior = room.edges.map((_e, i) => edgeIsExterior(store, room, i));
   const thickness = room.wallIds.map((id) => store.wall(id)?.thickness ?? 0);
   return standardArea(room.center, exterior, thickness);
 }
@@ -76,7 +87,6 @@ export interface RoomAreaRow {
 export function areaRows(store: PlanStore): RoomAreaRow[] {
   const rows: RoomAreaRow[] = [];
   for (const level of store.data.levels) {
-    const ext = new Set(store.exteriorWalls(level.id).map((w) => w.id));
     for (const room of store.rooms(level.id)) {
       const f = roomFrame(room.inner);
       rows.push({
@@ -88,7 +98,7 @@ export function areaRows(store: PlanStore): RoomAreaRow[] {
         kind: roomKind(room),
         dims: formatRoomDims(f.width, f.depth),
         interior: room.area,
-        standard: roomStandardArea(store, room, ext),
+        standard: roomStandardArea(store, room),
         living: countsAsLiving(store, room),
         conditioned: countsAsConditioned(store, room),
       });

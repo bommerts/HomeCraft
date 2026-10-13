@@ -102,12 +102,12 @@ registerNormalizer(syncTypeDefaults);
 const NAME_COLOR = '#2d2a24';
 const SIZE_COLOR = '#5b5446';
 
-function areaFor(app: App, room: Room, defaults: RoomLabelDefaults, ext: () => Set<string>): number {
-  return defaults.areaKind === 'standard' ? roomStandardArea(app.store, room, ext()) : room.area;
+function areaFor(app: App, room: Room, defaults: RoomLabelDefaults): number {
+  return defaults.areaKind === 'standard' ? roomStandardArea(app.store, room) : room.area;
 }
 
 /** The lines of a room's label (none when it is suppressed). */
-function labelLines(app: App, room: Room, defaults: RoomLabelDefaults, ext: () => Set<string>, visible: (layer: string) => boolean): LabelLine[] {
+function labelLines(app: App, room: Room, defaults: RoomLabelDefaults, visible: (layer: string) => boolean): LabelLine[] {
   if (room.tag?.labelOptions?.show === false) return [];
   const type = planType(app.store.data, room.tag?.type);
   const parts = labelParts(room.tag, defaults, type?.labelParts);
@@ -125,22 +125,20 @@ function labelLines(app: App, room: Room, defaults: RoomLabelDefaults, ext: () =
     const f = roomFrame(room.inner);
     lines.push({ text: formatRoomDims(f.width, f.depth), size: small, bold: false, layer: 'room-dims' });
   }
-  if (showSize && parts.area) lines.push({ text: formatArea(areaFor(app, room, defaults, ext)), size: small, bold: false, layer: 'room-labels' });
+  if (showSize && parts.area) lines.push({ text: formatArea(areaFor(app, room, defaults)), size: small, bold: false, layer: 'room-labels' });
   return lines;
 }
 
 function drawRoomLabels(app: App, d: DrawingBuilder, level: Level, opts: { ghost: boolean }): void {
   if (opts.ghost) return;
   const defaults = labelDefaults(app.store.data.settings);
-  let ext: Set<string> | null = null;
-  const extIds = (): Set<string> => (ext ??= new Set(app.store.exteriorWalls(level.id).map((w) => w.id)));
   const visible = (layer: string): boolean => app.isLayerVisible(layer);
   for (const r of app.store.rooms(level.id)) {
     if (r.area < 144 * 2) continue;
     const f = roomFrame(r.inner);
     const spec = r.tag?.labelSpec;
     // A label the user placed keeps its size; an automatic one shrinks to fit its room.
-    const raw = labelLines(app, r, defaults, extIds, visible);
+    const raw = labelLines(app, r, defaults, visible);
     const lines = spec?.x !== undefined || spec?.y !== undefined || spec?.size ? raw : fitLabel(raw, f.width, f.depth);
     if (!lines.length) continue;
     const { lines: placed, box } = layoutLabel(lines, roomLabelAnchor(r), spec?.angle ?? 0);
@@ -158,11 +156,9 @@ function drawRoomLabels(app: App, d: DrawingBuilder, level: Level, opts: { ghost
 
 registerLabels3D((app, levelId) => {
   const defaults = labelDefaults(app.store.data.settings);
-  let ext: Set<string> | null = null;
-  const extIds = (): Set<string> => (ext ??= new Set(app.store.exteriorWalls(levelId).map((w) => w.id)));
   const out: Label3D[] = [];
   for (const room of app.store.rooms(levelId)) {
-    const lines = labelLines(app, room, defaults, extIds, () => true);
+    const lines = labelLines(app, room, defaults, () => true);
     const head = lines.find((l) => l.bold);
     if (!head) continue;
     out.push({ roomId: room.id, levelId, name: head.text, lines: lines.filter((l) => l !== head).map((l) => l.text), at: roomLabelAnchor(room), floor: roomFloorOffset(room.tag) });
@@ -282,7 +278,6 @@ registerProps({
     if (spec.x !== undefined || spec.y !== undefined || spec.absolute || spec.angle)
       position.push({ kind: 'button', label: 'Automatic position (room centre)', run: () => editSpec(app, ref.id, (s) => void (delete s.x, delete s.y, delete s.absolute, delete s.angle)) });
     const f = roomFrame(room.inner);
-    const ext = new Set(app.store.exteriorWalls(room.levelId).map((w) => w.id));
     return [
       { title: 'Display Options', order: 20, panel: 'Label', fields: display },
       { title: 'Label Content', order: 20.1, panel: 'Label', fields: content },
@@ -295,7 +290,7 @@ registerProps({
         fields: [
           { kind: 'info', label: 'Interior dimensions', value: formatRoomDims(f.width, f.depth) },
           { kind: 'info', label: 'Interior area', value: formatArea(room.area) },
-          { kind: 'info', label: 'Standard area', value: formatArea(roomStandardArea(app.store, room, ext)) },
+          { kind: 'info', label: 'Standard area', value: formatArea(roomStandardArea(app.store, room)) },
         ],
       },
     ];
