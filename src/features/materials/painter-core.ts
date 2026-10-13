@@ -218,10 +218,14 @@ export function continuedWallSides(store: PlanStore, index: SurfaceIndex, key: s
   return out;
 }
 
-/** The room a painted surface belongs to or faces. */
+/** The room a painted surface belongs to or faces (a wall side: the room the clicked part of it looks into). */
 export function roomForTarget(store: PlanStore, t: PaintTarget): Room | undefined {
-  const section = parseSection(t.surface);
-  if (section) return section.roomId === null ? undefined : store.room(section.roomId);
+  const face = wallFaceOf(store, t.surface);
+  if (face) {
+    // Not the room at the side's middle: a whole wall's side can look into a room there and outside where clicked.
+    const id = face.section ? face.section.roomId : roomAlongSide(store, face.wall, face.side, t.at);
+    return id === null ? undefined : store.room(id);
+  }
   const { entity, slot } = splitKey(t.surface);
   if (slot === 'floor' || slot === 'ceiling') {
     const r = store.room(entity);
@@ -231,8 +235,6 @@ export function roomForTarget(store: PlanStore, t: PaintTarget): Room | undefine
     const r = store.roomAt(t.levelId, t.at);
     if (r) return r;
   }
-  const w = store.wall(entity);
-  if (w && (slot === 'left' || slot === 'right')) return store.roomAt(w.levelId, offFace(w, slot, 0.5, 3));
   const o = store.object(entity);
   if (o) return store.roomAt(o.levelId, { x: o.x, y: o.y });
   return undefined;

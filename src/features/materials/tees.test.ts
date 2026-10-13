@@ -19,7 +19,7 @@ import type { PlanStore, Wall } from '../../core/model';
 import { registerMaterial, wallKinds } from '../../core/registry';
 import { bothForms, ellPlan, FIXTURES, garagePlan, joinSegments, segKey, sortedKeys } from '../../core/tee-fixtures';
 import { faceSpans, paintedFace, parseSection, shownFaceKey } from '../rooms/faces';
-import { applyPaint, roomAlongSide, scopeSurfaces, wallFaceAt, type Scope } from './painter-core';
+import { applyPaint, roomAlongSide, scopeSurfaces, wallFaceAt, wallFaceOf, type Scope } from './painter-core';
 
 registerMaterial({ id: 'paint-sage', name: 'Sage Green', category: 'Paint', color: '#9caf88' });
 
@@ -40,8 +40,12 @@ function painted(s: PlanStore, material: string): string[] {
   return sortedKeys(joinSegments(segs));
 }
 
-/** Points just off every face of every stretch of the plan's standard walls (the same in both forms); `rooms`: faces looking into a room only. */
-function clickPoints(s: PlanStore, rooms = false): { levelId: string; p: Vec2 }[] {
+/**
+ * Points just off every face of every stretch of the plan's standard walls
+ * (the same in both forms); `rooms`: faces looking into a room only,
+ * `outside`: faces looking into none.
+ */
+function clickPoints(s: PlanStore, faces: 'all' | 'rooms' | 'outside' = 'all'): { levelId: string; p: Vec2 }[] {
   const out: { levelId: string; p: Vec2 }[] = [];
   for (const level of s.data.levels) {
     for (const w of s.wallsOn(level.id)) {
@@ -49,20 +53,27 @@ function clickPoints(s: PlanStore, rooms = false): { levelId: string; p: Vec2 }[
       const n = perp(norm(sub(w.b, w.a)));
       for (const st of s.wallStretches(level.id).get(w.id) ?? []) {
         const mid = scale(add(st.a, st.b), 0.5);
-        for (const sg of [1, -1]) if (!rooms || (sg === 1 ? st.left : st.right)) out.push({ levelId: level.id, p: add(mid, scale(n, sg * (w.thickness / 2 + 1))) });
+        for (const sg of [1, -1]) {
+          const room = sg === 1 ? st.left : st.right;
+          if (faces === 'all' || (faces === 'rooms') === !!room) out.push({ levelId: level.id, p: add(mid, scale(n, sg * (w.thickness / 2 + 1))) });
+        }
       }
     }
   }
   return out;
 }
 
-/** Click a wall face at p, as the plan's painter does, in a scope; paint it and return where the paint shows. */
-function paintAt(s: PlanStore, levelId: string, p: Vec2, scope: Scope, match: boolean): string[] {
+/** The surfaces a click on a wall face at p, as the plan's painter makes it, paints in a scope; and the wall clicked. */
+function keysAt(s: PlanStore, levelId: string, p: Vec2, scope: Scope, match: boolean): { wall: Wall; keys: string[] } {
   const walls = s.wallsOn(levelId).filter((w) => !wallKinds.get(w.kind ?? 'wall')?.build3d);
   const face = wallFaceAt(walls, p, 2)!;
   const surface = shownFaceKey(s.data, face.wall.id, face.side, roomAlongSide(s, face.wall, face.side, face.at));
-  const keys = scopeSurfaces(s, new Map(), { surface, levelId, at: face.at }, scope, match);
-  applyPaint(s, keys, 'paint-sage');
+  return { wall: face.wall, keys: scopeSurfaces(s, new Map(), { surface, levelId, at: face.at }, scope, match) };
+}
+
+/** Click a wall face at p in a scope; paint it and return where the paint shows. */
+function paintAt(s: PlanStore, levelId: string, p: Vec2, scope: Scope, match: boolean): string[] {
+  applyPaint(s, keysAt(s, levelId, p, scope, match).keys, 'paint-sage');
   const out = painted(s, 'paint-sage');
   s.undo();
   return out;
@@ -77,13 +88,32 @@ describe('the Material Painter on whole walls at T-junctions', () => {
     ] as const) {
       it(`paints the same faces in ${scope} mode${match ? ' (matching)' : ''} (${name})`, async () => {
         const { split, whole } = await bothForms(builder, { registries: false });
-        // Room mode outside the building has no room: it paints the clicked wall's face, a whole wall's whole face.
-        for (const { levelId, p } of clickPoints(split, scope === 'room')) {
+        // Room mode outside the building has no room: it paints the clicked wall's face, a whole wall's whole face (below).
+        for (const { levelId, p } of clickPoints(split, scope === 'room' ? 'rooms' : 'all')) {
           const at = `${p.x},${p.y}`;
           expect(paintAt(whole, levelId, p, scope, match), at).toEqual(paintAt(split, levelId, p, scope, match));
         }
       });
     }
+
+    it(`paints in room mode from outside only the clicked wall's faces looking outside (${name})`, async () => {
+      const { split, whole } = await bothForms(builder, { registries: false });
+      for (const s of [split, whole]) {
+        for (const { levelId, p } of clickPoints(s, 'outside')) {
+          for (const match of [false, true]) {
+            const at = `${p.x},${p.y}`;
+            const { wall, keys } = keysAt(s, levelId, p, 'room', match);
+            // No room's floor, ceiling or walls: the face the click is on (a whole wall's part of it looking outside).
+            expect(keys, at).toHaveLength(1);
+            const face = wallFaceOf(s, keys[0])!;
+            expect(face.wall.id, at).toBe(wall.id);
+            const spans = faceSpans(s, wall, face.side).filter((sp) => !face.section || (sp.room?.id ?? null) === face.section.roomId);
+            expect(spans.length, at).toBeGreaterThan(0);
+            expect(spans.every((sp) => sp.room === null), at).toBe(true);
+          }
+        }
+      }
+    });
   }
 
   it('paints only the clicked room’s part of a side shared with other rooms', async () => {
