@@ -169,13 +169,15 @@ interface ThroughWall {
 
 /**
  * The walls that run straight through the joint at `at`, where a third wall
- * ends too (a T), when the wall is split at the T (as older plans keep it):
- * two of the wall ends there continue each other in a straight line. Each
- * piece keeps at least the shortest wall's length.
+ * ends too or runs whole through it (`hosts` of them): two of the wall ends
+ * there continue each other in a straight line, as the pieces of a wall
+ * split at a T (as older plans keep it), or as two walls teeing into a
+ * whole wall from both sides in line, which cross it as one wall would.
+ * Each piece keeps at least the shortest wall's length.
  */
-function throughWalls(app: App, at: Vec2, ends: WallEnd[], farOf: (e: WallEnd) => Vec2): ThroughWall[] {
+function throughWalls(app: App, at: Vec2, ends: WallEnd[], farOf: (e: WallEnd) => Vec2, hosts = 0): ThroughWall[] {
   const out: ThroughWall[] = [];
-  if (ends.length < 3) return out;
+  if (ends.length + hosts < 3) return out;
   for (let i = 0; i < ends.length; i++) {
     for (let j = i + 1; j < ends.length; j++) {
       const p = farOf(ends[i]);
@@ -237,7 +239,11 @@ const round3 = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 1000) / 1000 + 0, y: Ma
  * Allowed Angle ray crosses it, or straight across from the pointer when
  * `ownerId` is that wall), between the T's next to it (a wall split there
  * stays straight the same way: its pieces never turn around), and where two
- * such walls cross the joint stays. Walls on locked or hidden
+ * such walls cross the joint stays: also where two walls tee into a whole
+ * wall from both sides in a straight line, as at the four-way joint of
+ * those walls split there (Chief's manual does not say; they cross it as
+ * one wall would); walls teeing in from both sides at an angle slide
+ * along it together, as they do where it is split. Walls on locked or hidden
  * layers move with the corner too ("Locking a layer does not prevent
  * objects on that layer from being modified", Chief: Layer Attributes), a
  * connected end dragged less than the wall's thickness snaps back to its
@@ -256,7 +262,7 @@ export function jointDrag(app: App, from: Vec2, ownerId?: string): DragSession {
     const w = app.store.wall(e.id)!;
     return e.end === 'a' ? { ...w.b } : { ...w.a };
   };
-  const through = [...throughWalls(app, from, ends, farOf), ...hosts.map((h) => h.line)];
+  const through = [...throughWalls(app, from, ends, farOf, hosts.length), ...hosts.map((h) => h.line)];
   const line = through[0] as ThroughWall | undefined;
   const held = !!line && (line.lo > line.hi || through.some((x) => Math.abs(cross(x.u, line.u)) >= IN_LINE));
   // The owner turns about its far end, unless it is a piece of the wall the joint slides along.

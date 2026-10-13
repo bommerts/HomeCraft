@@ -496,8 +496,10 @@ Notes on some of these:
   connected corner when dragged less than the wall's thickness, and never
   collapse a wall; at a T only the end of the wall teeing in moves: the
   wall it meets stays straight, whole or split there (the joint slides
-  along it, between the T's next to it), and a curved wall has end handles
-  only at its two ends.
+  along it, between the T's next to it; two walls teeing into it from both
+  sides in a straight line hold the joint, as at the four-way joint of
+  those walls split there), and a curved wall has end handles only at its
+  two ends.
 - **Openings (features/openings)**: `freeOffset(wall, openings, width,
   want, exceptId?, span?)` (nearest spot that doesn't overlap other
   openings; placement, dragging, pasting and resizing all use it). A door or

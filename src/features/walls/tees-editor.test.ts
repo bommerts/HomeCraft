@@ -1,12 +1,14 @@
 // Whole walls at T-junctions in the plan editor, every feature loaded
 // (tees.test.ts compares the walls feature alone): the end of a wall teeing
 // into a whole wall, dragged by its handle or from a press on that wall near
-// the T, slides along it just as along the pieces of a wall split there;
-// continuous drawing goes on from a corner on a whole wall's middle; and a
-// wall drawn, dragged or joined (Fix Wall Connections) onto another wall's
-// middle leaves that wall whole, with the same rooms, foundation, roof and
-// automatic dimensions as the wall split there, while Add Break and a wall
-// drawn across another still divide walls.
+// the T, slides along it just as along the pieces of a wall split there
+// (two teeing in from both sides in line hold their joint, as the four-way
+// joint of the walls split there does); continuous drawing goes on from a
+// corner on a whole wall's middle; and a wall drawn, dragged or joined (Fix
+// Wall Connections) onto another wall's middle leaves that wall whole, with
+// the same rooms, foundation, roof and automatic dimensions as the wall
+// split there, while Add Break and a wall drawn across another still divide
+// walls.
 
 import { describe, expect, it } from 'vitest';
 import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
@@ -92,6 +94,57 @@ describe('the end of a wall teeing into a whole wall', () => {
       expect(whole, `${press.x},${press.y}`).toEqual(split);
       expect(whole.some((k) => k.endsWith(segKey(P(0, 0), P(360, 0))))).toBe(true);
     }
+  });
+});
+
+describe('the ends of walls teeing into a whole wall from both sides at one point', () => {
+  /**
+   * A 40' x 30' box with a wall across it at y = 180 and two walls ending on
+   * that wall's middle at (240, 180): one from the middle of the top wall,
+   * one from `from` below. `add` adds the walls: addWall keeps the wall
+   * across whole there, addSplitWall splits it (a four-way joint).
+   */
+  const crossEnds = (add: typeof addWall, from: Vec2): PlanData => {
+    const d = emptyPlan();
+    const L = d.levels[0].id;
+    const box = [P(0, 0), P(480, 0), P(480, 360), P(0, 360)];
+    for (let i = 0; i < 4; i++) add(d, L, box[i], box[(i + 1) % 4], 6, 96);
+    add(d, L, P(0, 180), P(480, 180), 4.5, 96);
+    add(d, L, P(240, 0), P(240, 180), 4.5, 96);
+    add(d, L, from, P(240, 180), 4.5, 96);
+    return d;
+  };
+  /** Drag the end handle of the wall from the top wall to `to`, in each form: the walls after, by form. */
+  const dragged = async (from: Vec2, to: Vec2): Promise<{ split: string[]; whole: string[]; before: string[] }> => {
+    const out: string[][] = [];
+    let before: string[] = [];
+    for (const add of [addSplitWall, addWall]) {
+      const t = await editor(crossEnds(add, from));
+      before = shapes(t);
+      const stem = t.app.store.wallsOn(t.app.levelId).find((w) => w.a.x === 240 && w.b.x === 240 && Math.max(w.a.y, w.b.y) <= 180)!;
+      t.app.select({ type: 'wall', id: stem.id });
+      t.drag(P(240, 180), to, { steps: 8 });
+      out.push(shapes(t));
+    }
+    return { split: out[0], whole: out[1], before };
+  };
+
+  it('stays where it is when they continue each other in a straight line: they cross the wall as one wall would', async () => {
+    // Along the wall, off it, and back up the stem.
+    for (const to of [P(300, 180), P(300, 186), P(200, 150)]) {
+      const { split, whole, before } = await dragged(P(240, 360), to);
+      expect({ to, whole }).toEqual({ to, whole: before });
+      expect({ to, split }).toEqual({ to, split: before });
+    }
+  });
+
+  it('slides along the wall with both their ends when they meet it at an angle, as at the joint of a wall split there', async () => {
+    const { split, whole, before } = await dragged(P(360, 360), P(300, 186));
+    expect(whole).toEqual(split);
+    expect(whole).not.toEqual(before);
+    // The wall across stays one straight run; both ends left (240, 180) together.
+    expect(whole).toContain(`4.5 ${segKey(P(0, 180), P(480, 180))}`);
+    expect(whole.some((k) => k.includes(ptKey(P(240, 180))))).toBe(false);
   });
 });
 
