@@ -9,7 +9,7 @@
 import type { App } from '../../core/app';
 import type { DrawingBuilder, EntityRef } from '../../core/drawing';
 import { registerEditTool } from '../../core/edit-tools';
-import { add, dist, dot, norm, perp, pointInPolygon, scale, sub, type Vec2 } from '../../core/geometry';
+import { add, dist, dot, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { newId, type PlanData, type Wall } from '../../core/model';
 import { registerDrawer, registerEntityType, registerLayer, registerProps, registerTool, type Field, type PropSection, type ToolPointer } from '../../core/registry';
 import { formatLength } from '../../core/units';
@@ -257,22 +257,25 @@ registerTool({
 // ---------------------------------------------------------------------------
 // Gable Over Door/Window and Delete Gable Over Opening (Edit Toolbar)
 
-/** An opening's wall, if it is an exterior wall, with its outward normal. */
+/**
+ * An opening's wall, if the opening is in an exterior stretch of it (a wall a
+ * wing tees into is exterior along part of its length only), with the outward
+ * normal there.
+ */
 function exteriorHost(app: App, openingId: string): { wall: Wall; out: Vec2; u: Vec2 } | null {
-  if (typeof app.store?.exteriorWalls !== 'function') return null;
+  if (typeof app.store?.exteriorStretches !== 'function') return null;
   const o = app.store.data.openings.find((x) => x.id === openingId);
   if (!o) return null;
   const wall = app.store.data.walls.find((x) => x.id === o.wallId);
-  if (!wall || !app.store.exteriorWalls(wall.levelId).some((w) => w.id === wall.id)) return null;
+  if (!wall) return null;
+  const st = app.store.exteriorStretches(wall.levelId).get(wall.id)?.find((x) => o.offset >= x.s0 - 1e-6 && o.offset <= x.s1 + 1e-6);
+  if (!st) return null;
   if (wall.roof?.gable) return null; // not over a Full Gable Wall [M p.862]
   const L = dist(wall.a, wall.b);
   if (L < 1) return null;
   const u = scale(sub(wall.b, wall.a), 1 / L);
   const n = perp(u);
-  const mid = scale(add(wall.a, wall.b), 0.5);
-  const rooms = app.store.rooms(wall.levelId);
-  const leftInside = rooms.some((r) => pointInPolygon(add(mid, scale(n, wall.thickness / 2 + 3)), r.center));
-  return { wall, u, out: leftInside ? scale(n, -1) : n };
+  return { wall, u, out: st.outside === 'left' ? n : scale(n, -1) };
 }
 
 const openingRefs = (app: App, refs: EntityRef[]): string[] => (refs.every((r) => r.type === 'opening') ? refs.map((r) => r.id).filter((id) => !!exteriorHost(app, id)) : []);

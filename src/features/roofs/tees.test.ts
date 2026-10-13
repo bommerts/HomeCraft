@@ -13,10 +13,11 @@ import '../rooms/index';
 import '../decks/index';
 import '../ceilings/index';
 import './index';
+import { editTools } from '../../core/edit-tools';
 import { dist } from '../../core/geometry';
 import { PlanStore, type PlanData, type Wall } from '../../core/model';
-import type { Build3DContext } from '../../core/registry';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, wholeForm } from '../../core/tee-fixtures';
+import { propsProviders, type Build3DContext, type PropSection } from '../../core/registry';
+import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { wallTopSamples, wallTopsAt } from '../ceilings/tees-kit';
 import { fakeCtx } from '../ceilings/test-kit';
 import { wallHooks } from '../walls/index';
@@ -96,6 +97,51 @@ describe('roofs on whole walls at T-junctions', () => {
     // Exterior above the wing: the wall keeps its 150" top; beside it the knee wall comes down to the roof.
     expect(top[`L1|${ptKey({ x: 240, y: 30 })}`]).toBe(150);
     expect(top[`L1|${ptKey({ x: 240, y: 70 })}`]).toBeLessThan(150);
+  });
+
+  it('offers the exterior Roof Options and Knee Wall by stretch', async () => {
+    const { split, whole } = await bothForms(ellPlan, { registries: false });
+    const provider = propsProviders.get('roofs-wall')!;
+    const labels = (s: PlanStore, w: Wall): string[] => {
+      const r = provider.sections(fixtureApp(s), { type: 'wall', id: w.id });
+      return (r ? ([] as PropSection[]).concat(r) : []).flatMap((sec) => sec.fields.map((f) => f.label ?? ''));
+    };
+    const pieces = along240(split.data);
+    expect(pieces).toHaveLength(3);
+    for (const w of pieces) {
+      const exterior = split.exteriorStretches('L1').has(w.id);
+      expect(labels(split, w).includes('Roof over wall')).toBe(exterior);
+      expect(labels(split, w).includes('Knee Wall')).toBe(!exterior);
+    }
+    // The whole wall is exterior above the wing and interior beside it: both.
+    const [W] = along240(whole.data);
+    expect(labels(whole, W)).toContain('Roof over wall');
+    expect(labels(whole, W)).toContain('Knee Wall');
+    const app = fixtureApp(whole);
+    const sections = ([] as PropSection[]).concat(provider.sections(app, { type: 'wall', id: W.id }) ?? []);
+    const knee = sections.flatMap((s) => s.fields).find((f) => f.label === 'Knee Wall')!;
+    (knee as { set: (v: boolean) => void }).set(true);
+    expect(whole.wall(W.id)!.roof?.knee).toBe(true);
+  });
+
+  it('makes gables over doors and windows on exterior stretches only, on the outside', async () => {
+    const split = load(reverse240(ellPlan()));
+    const whole = load(reverse240(wholeForm(ellPlan())));
+    const tool = editTools.get('roofs.gableOverOpening')!;
+    let made = 0;
+    for (const o of split.data.openings) {
+      const refs = [{ type: 'opening', id: o.id }];
+      const applies = tool.appliesTo!(fixtureApp(split), refs);
+      expect(tool.appliesTo!(fixtureApp(whole), refs), o.id).toBe(applies);
+      if (!applies) continue;
+      for (const s of [split, whole]) void tool.run!(fixtureApp(s), refs);
+      made++;
+    }
+    // The window above the wing (and the ones in the outside walls) get gables; the door beside the wing does not.
+    expect(made).toBe(5);
+    expect(sortedKeys(whole.data.gableLines ?? [])).toEqual(sortedKeys(split.data.gableLines ?? []));
+    const onRight = (whole.data.gableLines ?? []).filter((g) => Math.abs(g.a.x - g.b.x) < 1e-6 && g.a.x > 240);
+    expect(onRight.map((g) => g.a.x)).toEqual([244, 364]);
   });
 
   it('takes the outside material from the outside face of an exterior stretch', () => {
