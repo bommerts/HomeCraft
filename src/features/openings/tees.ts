@@ -31,6 +31,22 @@ export function wallTees(walls: readonly Wall[], w: Wall): number[] {
   return (teePoints(near).get(w.id) ?? []).map((p) => dot(sub(p, w.a), u));
 }
 
+/**
+ * Every wall's T-junctions at once (as wallTees gives them one wall at a
+ * time), for the walls of one level: wall id -> distances from end a, in
+ * order. Walls without T's are left out.
+ */
+export function levelTees(walls: readonly Wall[]): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  const byId = new Map(walls.map((w) => [w.id, w]));
+  for (const [id, pts] of teePoints(walls as Wall[])) {
+    const w = byId.get(id)!;
+    const u = wallDir(w);
+    out.set(id, pts.map((p) => dot(sub(p, w.a), u)));
+  }
+  return out;
+}
+
 /** The stretch of w between its ends and its T's (`tees`, in order) that holds s; at a T, the one before it (as splitWall keeps it). */
 export function teeSpan(w: Wall, tees: readonly number[], s: number): WallSpan {
   let s0 = 0;

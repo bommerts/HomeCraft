@@ -25,7 +25,7 @@ import { formatLength } from '../../core/units';
 import { DrawingBuilder } from '../../core/drawing';
 import { openingSpan, roundAlong, spanTop, teeSpan, wallSpans, wallTees, type WallSpan } from './tees';
 
-export { openingSpan, spanTop, teeSpan, wallSpans, wallTees, type WallSpan } from './tees';
+export { levelTees, openingSpan, spanTop, teeSpan, wallSpans, wallTees, type WallSpan } from './tees';
 
 registerLayer({ id: 'doors', name: 'Doors', group: 'Architectural', order: 40, has3d: true });
 registerLayer({ id: 'windows', name: 'Windows', group: 'Architectural', order: 41, has3d: true });
