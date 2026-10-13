@@ -2,9 +2,10 @@
 // house wrap (Siding), batt and rigid insulation (Insulation), drywall
 // sheets (Wallboard) and brick/stone/block/concrete (Masonry). Areas are
 // net of doors and windows, measured along each layer (outside corners make
-// siding longer than drywall). Studs are left to the framing feature.
+// siding longer than drywall, and walls teeing into a wall's middle cover
+// that face). Studs are left to the framing feature.
 
-import { dot, sub, type Vec2, type WallOutline } from '../../core/geometry';
+import { cross, dist, dot, norm, samePoint, sub, teePoints, type Vec2, type WallOutline } from '../../core/geometry';
 import { wallLength, type Opening, type PlanData, type Wall } from '../../core/model';
 import type { EstimateLine } from '../../core/registry';
 import type { WallLayer, WallType } from '../../core/shared';
@@ -32,8 +33,60 @@ export interface WallAreas {
 
 const R_VALUES: Record<string, string> = { '2x3': 'R-11', '2x4': 'R-15', '2x6': 'R-21', '2x8': 'R-30', '2x10': 'R-38', '2x12': 'R-38' };
 
-/** Net area of each layer of each zone of a wall. */
-export function wallLayerAreas(d: PlanData, w: Wall, outline: WallOutline | undefined, openings: Opening[]): WallAreas[] {
+/** Where a wall teeing into a wall's middle covers its faces: at `s` along it, this much of each face. */
+export interface StemCover {
+  s: number;
+  left: number;
+  right: number;
+}
+
+/**
+ * Per wall id, where walls ending on its middle (T stems, on either side)
+ * cover its faces: a wall stays whole at a T, as in Chief, but its face
+ * stops at the stem there as it does at a corner.
+ */
+export function stemCovers(d: PlanData): Map<string, StemCover[]> {
+  const out = new Map<string, StemCover[]>();
+  const byLevel = new Map<string, Wall[]>();
+  for (const w of d.walls) {
+    let list = byLevel.get(w.levelId);
+    if (!list) byLevel.set(w.levelId, (list = []));
+    list.push(w);
+  }
+  for (const walls of byLevel.values()) {
+    for (const [hostId, pts] of teePoints(walls)) {
+      const host = walls.find((w) => w.id === hostId)!;
+      const u = norm(sub(host.b, host.a));
+      const list: StemCover[] = [];
+      for (const p of pts) {
+        const cover: StemCover = { s: dot(sub(p, host.a), u), left: 0, right: 0 };
+        for (const x of walls) {
+          if (x === host) continue;
+          for (const [end, far] of [
+            [x.a, x.b],
+            [x.b, x.a],
+          ]) {
+            if (!samePoint(end, p) || dist(end, far) < 1e-6) continue;
+            // A stem at an angle covers its thickness / sin(angle) of the face; one along the host overlaps it instead.
+            const c = cross(u, norm(sub(far, end)));
+            if (Math.abs(c) < 1e-6) continue;
+            cover[c > 0 ? 'left' : 'right'] += x.thickness / Math.abs(c);
+          }
+        }
+        if (cover.left || cover.right) list.push(cover);
+      }
+      if (list.length) out.set(hostId, list);
+    }
+  }
+  return out;
+}
+
+/**
+ * Net area of each layer of each zone of a wall, under its top (a raked top
+ * slopes from `height` at a to `heightB` at b). `covers` are where its T
+ * stems cover its faces (stemCovers).
+ */
+export function wallLayerAreas(d: PlanData, w: Wall, outline: WallOutline | undefined, openings: Opening[], covers: StemCover[] = []): WallAreas[] {
   const t = findType(d, w.typeId);
   if (!t || typeThickness(t) <= 0) return [];
   const zones: Zone[] = [];
@@ -46,28 +99,37 @@ export function wallLayerAreas(d: PlanData, w: Wall, outline: WallOutline | unde
   const L = wallLength(w);
   const u = L > 0 ? { x: (w.b.x - w.a.x) / L, y: (w.b.y - w.a.y) / L } : { x: 1, y: 0 };
   const s = (p: Vec2): number => dot(sub(p, w.a), u);
-  // Face lengths from the joined outline (outside corners lengthen one face, inside corners shorten the other).
+  // The top zone's top at s along the wall (a raked top slopes on).
+  const rise = typeof w.heightB === 'number' && Number.isFinite(w.heightB) && L > 0 ? (w.heightB - w.height) / L : 0;
+  const topZone = zones[zones.length - 1];
+  const topAt = (z: Zone, at: number): number => (z === topZone ? w.height + rise * at : z.y1);
+  // Face extents from the joined outline (outside corners lengthen one face, inside corners shorten the other).
   const h = w.thickness / 2;
-  const leftLen = outline ? s(outline.bLeft) - s(outline.aLeft) : L;
-  const rightLen = outline ? s(outline.bRight) - s(outline.aRight) : L;
-  const lenAt = (o: number): number => {
-    if (h <= 0) return L;
+  const left = outline ? [s(outline.aLeft), s(outline.bLeft)] : [0, L];
+  const right = outline ? [s(outline.aRight), s(outline.bRight)] : [0, L];
+  const across = (r: number, l: number, k: number): number => r + (l - r) * k;
+  /** A layer at offset `o` in zone z: along its extent, less what the T stems cover. */
+  const areaAt = (z: Zone, o: number): number => {
+    if (h <= 0) return L * (topAt(z, L / 2) - z.y0);
     const k = Math.min(Math.max((o + h) / (2 * h), -0.5), 1.5);
-    return Math.max(0, rightLen + (leftLen - rightLen) * k);
+    const s0 = across(right[0], left[0], k);
+    const s1 = across(right[1], left[1], k);
+    let area = Math.max(0, s1 - s0) * (topAt(z, (s0 + s1) / 2) - z.y0);
+    for (const c of covers) area -= Math.max(0, across(c.right, c.left, k)) * (topAt(z, c.s) - z.y0);
+    return area;
   };
   return zones.map((z) => {
     let holes = 0;
     for (const o of openings) {
-      const top = Math.min(z.y1, o.sill + o.height);
+      const top = Math.min(topAt(z, o.offset), o.sill + o.height);
       const bottom = Math.max(z.y0, o.sill);
       if (top > bottom) holes += o.width * (top - bottom);
     }
     const bandWall = z.faceAt === undefined ? w : { thickness: typeThickness(z.type), reverseLayers: w.reverseLayers };
     const bands = layerBands(bandWall, z.type, z.faceAt);
-    const height = z.y1 - z.y0;
     return {
       type: z.type,
-      layerArea: bands.map((b) => Math.max(0, lenAt((b.o0 + b.o1) / 2) * height - holes)),
+      layerArea: bands.map((b) => Math.max(0, areaAt(z, (b.o0 + b.o1) / 2) - holes)),
     };
   });
 }
@@ -88,10 +150,11 @@ export function estimateWallLayers(d: PlanData, outlineOf: (w: Wall) => WallOutl
     if (!a) acc.set(code, (a = { line: { ...make(), code, qty: 0 }, sf: 0, sheets }));
     a.sf += sqIn / 144;
   };
+  const covers = stemCovers(d);
   for (const w of d.walls) {
     if (!isLayeredWall(w)) continue;
     const openings = d.openings.filter((o) => o.wallId === w.id);
-    for (const zone of wallLayerAreas(d, w, outlineOf(w), openings)) {
+    for (const zone of wallLayerAreas(d, w, outlineOf(w), openings, covers.get(w.id))) {
       const layers = zone.type.layers;
       const main = zone.type.main;
       const hasFinishOutside = (i: number): boolean => layers.slice(0, i).some((l) => l.role === 'cladding' || isVeneer(l));
