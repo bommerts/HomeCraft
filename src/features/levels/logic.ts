@@ -14,7 +14,7 @@
 //   - Floors are numbered from Floor 1 up; the floor heights follow from the
 //     floor below (Floor 2's floor = Floor 1's ceiling + floor structure).
 
-import { copyMaterialOverrides, newId, restackLevels, type Level, type PlanData, type Wall } from '../../core/model';
+import { copyMaterialOverrides, newId, restackLevels, type Level, type PlanData, type PlanStore, type Wall } from '../../core/model';
 
 /** "Floor 3" style names (renumbered automatically); anything else was named by hand. */
 const AUTO_NAME = /^Floor \d+$/;
@@ -50,9 +50,30 @@ export interface NewFloorOptions {
 }
 
 /**
- * The walls of `levelId` that a derived floor copies: its exterior walls
- * (`exterior` from PlanStore.exteriorWalls), never interior walls.
+ * The walls a floor derived from `levelId` copies: its exterior walls, never
+ * interior walls. A wall a garage or a wing tees into is exterior along part
+ * of its length only (PlanStore.exteriorStretches): only that part is
+ * copied (consecutive exterior stretches facing out the same way stay one
+ * wall). Parts keep the wall's id, for its painted faces.
  */
+export function exteriorParts(store: PlanStore, levelId: string): Wall[] {
+  const out: Wall[] = [];
+  for (const [id, list] of store.exteriorStretches(levelId)) {
+    const w = store.wall(id);
+    if (!w) continue;
+    const L = Math.hypot(w.b.x - w.a.x, w.b.y - w.a.y);
+    const runs: { s0: number; s1: number; a: Wall['a']; b: Wall['b']; outside: string }[] = [];
+    for (const st of [...list].sort((m, n) => m.s0 - n.s0)) {
+      const last = runs[runs.length - 1];
+      if (last && last.outside === st.outside && Math.abs(st.s0 - last.s1) < 0.01) Object.assign(last, { s1: st.s1, b: st.b });
+      else runs.push({ s0: st.s0, s1: st.s1, a: st.a, b: st.b, outside: st.outside });
+    }
+    for (const r of runs) out.push(r.s0 < 0.01 && r.s1 > L - 0.01 ? w : { ...w, a: { ...r.a }, b: { ...r.b } });
+  }
+  return out;
+}
+
+/** Copy `walls` (exteriorParts of the floor derived from) onto `levelId`. */
 function copyWalls(d: PlanData, walls: Wall[], levelId: string, height: number): number {
   const curveIds = new Map<string, string>();
   for (const w of walls) {
