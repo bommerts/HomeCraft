@@ -3,7 +3,8 @@
 // walls previewed on the plan, and create them in one undo step.
 
 import type { App } from '../../core/app';
-import { addWallPieces } from '../../core/model';
+import { closestOnSegment } from '../../core/geometry';
+import { addWallPieces, type Wall } from '../../core/model';
 import { registerOverlay } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { cadToWalls, DEFAULT_CAD_TO_WALLS, type WallLine } from './cad-to-walls';
@@ -223,6 +224,7 @@ export async function convertCadToWalls(app: App, importId?: string): Promise<vo
   const height = level.height;
   const id = st.importId;
   const layersUsed = [...st.layers];
+  const before = app.store.wallsOn(levelId).map((w) => ({ id: w.id, a: { ...w.a }, b: { ...w.b } }));
   app.store.commit((d) => {
     for (const w of walls) addWallPieces(d, levelId, w.a, w.b, w.thickness, height);
     if (st.hide) {
@@ -231,5 +233,14 @@ export async function convertCadToWalls(app: App, importId?: string): Promise<vo
     }
   });
   app.select(null);
-  app.ui.toast(`Created ${walls.length} wall${walls.length === 1 ? '' : 's'} from CAD lines`, 'success');
+  // The walls the plan has now, not the lines: lines meet at T's as drawn walls do, and walls already there are not doubled.
+  const n = newWalls(before, app.store.wallsOn(levelId)).length;
+  app.ui.toast(`Created ${n} wall${n === 1 ? '' : 's'} from CAD lines`, 'success');
+}
+
+/** The walls in `after` that `before` did not have: a piece cut off a wall that was there is not new. */
+export function newWalls<W extends Pick<Wall, 'id' | 'a' | 'b'>>(before: Pick<Wall, 'id' | 'a' | 'b'>[], after: W[]): W[] {
+  const ids = new Set(before.map((w) => w.id));
+  const along = (w: Pick<Wall, 'a' | 'b'>, o: Pick<Wall, 'a' | 'b'>): boolean => closestOnSegment(w.a, o.a, o.b).d < 0.5 && closestOnSegment(w.b, o.a, o.b).d < 0.5;
+  return after.filter((w) => !ids.has(w.id) && !before.some((o) => along(w, o)));
 }
