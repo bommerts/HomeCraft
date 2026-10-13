@@ -14,7 +14,7 @@ import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { editTools, runEditTool } from '../../core/edit-tools';
 import { installEditTools } from '../../core/edit-tools-builtin';
 import type { Vec2 } from '../../core/geometry';
-import { autoMergeOn, emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, splitWall, type Opening, type PlanData, type Wall } from '../../core/model';
+import { autoMergeOn, emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, reverseWall, splitWall, type Opening, type PlanData, type Wall } from '../../core/model';
 import { commands, entityTypes, features } from '../../core/registry';
 import type { DimAnchor } from '../annotations/types';
 import type { CornerTrim } from '../moldings/corner-trim';
@@ -23,6 +23,7 @@ import { dimPoints } from '../annotations/data';
 import { roomFaceKey } from '../rooms/faces';
 import { importDefaults, resetSettings } from '../templates/defaults-ui';
 import { moveWallEnd } from './anchors';
+import { resizedEnds } from './data';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const wall = (id: string, a: Vec2, b: Vec2, extra: Partial<Wall> = {}): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96, ...extra });
@@ -493,6 +494,36 @@ describe('what features keep by wall id goes with the merged wall', () => {
     // A selected automatic framing member of the dropped wall becomes the merged wall's member there.
     expect(entityTypes.get('framing-member')!.mergedId!(t.app, 'auto:wall:w1|stud|1,2,3|4,5,6')).toBe('auto:wall:w2|stud|1,2,3|4,5,6');
     expect(entityTypes.get('framing-member')!.mergedId!(t.app, 'auto:wall:w3|stud|1,2,3|4,5,6')).toBeUndefined();
+  });
+
+  it('keeps Lock Start or End on the same point of a wall turned around to merge', async () => {
+    // b, drawn from 240 back to 0 with Lock End (0,0), merges tail to tail with a (240..480): b is kept, turned around.
+    for (const lock of ['end', undefined] as const) {
+      const d = emptyPlan();
+      d.walls = [wall('a', P(240, 0), P(480, 0)), wall('b', P(240, 0), P(0, 0), lock ? { lock } : {})];
+      const t = await editor('select', d);
+      const pinned = lock === 'end' ? P(0, 0) : P(240, 0);
+      t.app.store.commit((x) => requestWallMerge(x, 'L1', P(240, 0), ['b']));
+      const kept = t.app.store.wall('b')!;
+      expect([kept.a, kept.b], String(lock)).toEqual([P(0, 0), P(480, 0)]);
+      // A typed length keeps the locked end in place: (0,0) under Lock End; the start b had at 240 is its end now
+      // (which the merge carried on to 480), so Lock Start became Lock End.
+      const ends = resizedEnds(kept, 400, kept.lock ?? 'start');
+      expect(lock === 'end' ? ends.a : ends.b, String(lock)).toEqual(lock === 'end' ? pinned : P(480, 0));
+    }
+    // reverseWall alone: Lock End and Start trade places, Center stays.
+    for (const [lock, turned] of [
+      ['end', undefined],
+      [undefined, 'end'],
+      ['start', 'end'],
+      ['center', 'center'],
+    ] as const) {
+      const d = emptyPlan();
+      const w = wall('w', P(0, 0), P(120, 0), lock ? { lock } : {});
+      d.walls = [w];
+      reverseWall(d, w);
+      expect(w.lock, String(lock)).toBe(turned);
+    }
   });
 
   it('keeps everything in place on a wall running the other way, turned around to merge', async () => {

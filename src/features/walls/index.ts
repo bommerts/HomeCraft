@@ -15,7 +15,7 @@ import type { Prim } from '../../core/drawing';
 import type { Build3DContext, DragSession, EntityRef, Handle, SnapOptions, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
 import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
-import { addWallPieces, clone, deleteWall, newId, registerNormalizer, registerWallMergeSpec, requestWallMerge, type Opening, type PlanData, type Wall } from '../../core/model';
+import { addWallPieces, clone, deleteWall, newId, registerNormalizer, registerWallMergeSpec, registerWallReverseHook, requestWallMerge, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { formatLength } from '../../core/units';
 import { editPrefs, handlePixels } from '../../core/view-colors';
@@ -660,8 +660,12 @@ registerNormalizer((d) => {
 });
 
 // Lock Start / Center / End only says which point a typed Length or Angle keeps in place, so walls locked differently
-// still merge (the merged wall keeps the kept wall's).
+// still merge (the merged wall keeps the kept wall's). A wall turned around (to merge) keeps the same end locked.
 registerWallMergeSpec((_w, spec) => void delete spec.lock);
+registerWallReverseHook((_d, w) => {
+  if (w.lock === 'end') delete w.lock;
+  else if (w.lock !== 'center') w.lock = 'end';
+});
 
 // ---------------------------------------------------------------------------
 // Entity type
