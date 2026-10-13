@@ -15,6 +15,7 @@ import './index';
 import '../rooms/index';
 import '../door-window-library/index';
 import { placementCandidate } from './index';
+import { moveSelectionBy } from '../annotations/overlay';
 
 const r2 = (x: number): string => (Math.round(x * 100) / 100 + 0).toFixed(2);
 const PTR = {} as ToolPointer;
@@ -296,6 +297,31 @@ describe('doors and windows near a T-junction (focused)', () => {
         const b = resizeKeys(whole, id(whole), whole.data.levels[0].id);
         expect(diffs(a.map((_, i) => `T ${tee} window ${at} step ${i}`), a, b)).toEqual([]);
       }
+    }
+  });
+
+  it('a typed move keeps a window off the T’s, refusing a move past one or into a stretch too narrow for it, in both forms', () => {
+    // T's at 100 and 140 (a 40" stretch between them); the 36" window at 70 moved by a typed distance.
+    const plan = teeBox();
+    addSplitWall(plan, plan.levels[0].id, P(140, 120), P(140, 0), 4.5, 96);
+    const run = (s: PlanStore, by: number): string => {
+      const id = s.data.openings.find((o) => Math.abs(pointOnWall(s.wall(o.wallId)!, o.offset).x - 70) < 1)!.id;
+      const ok = moveSelectionBy(fixtureApp(s), { type: 'opening', id }, P(by, 0));
+      const out = `${ok} ${keyIn(s, id)}`;
+      if (ok) s.undo();
+      return out;
+    };
+    for (const [by, ok] of [
+      [5, true],
+      [20, false],
+      [50, false],
+      [60, false],
+      [120, false],
+    ] as const) {
+      const { split, whole } = forms(plan);
+      const a = run(split, by);
+      expect(a.startsWith(String(ok)), `${by}: ${a}`).toBe(true);
+      expect(run(whole, by), String(by)).toBe(a);
     }
   });
 
