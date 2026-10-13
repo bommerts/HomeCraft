@@ -267,6 +267,24 @@ describe('Add Break', () => {
     expect(t.walls()).toEqual(['(0,0)-(240,0)']);
   });
 
+  it('keeps doors and windows where they are when the end at it is dragged over them, removing it', async () => {
+    for (const [piece, kind, at, to] of [
+      ['second', 'door', 140, P(150, 0)],
+      ['first', 'window', 100, P(90, 0)],
+    ] as const) {
+      const { t, ...ids } = await brokenWall();
+      const id = ids[piece];
+      const start = t.app.store.wall(id)!.a.x;
+      t.app.store.commit((d) => void d.openings.push({ id: 'o', wallId: id, kind, offset: at - start, width: 30, height: 48, sill: kind === 'door' ? 0 : 36 }));
+      t.app.select({ type: 'wall', id });
+      t.drag(P(120, 0), to, { steps: 6 });
+      expect(t.walls(), kind).toEqual(['(0,0)-(240,0)']);
+      const o = t.app.store.opening('o')!;
+      expect(t.app.store.wall(o.wallId)!.a.x + o.offset, kind).toBeCloseTo(at, 6);
+      expect(o.width, kind).toBe(30);
+    }
+  });
+
   it('moves, and stays, where a segment’s length or end is typed in the Wall Specification', async () => {
     const field = (t: TestEditor, id: string, label: string): Field => sectionsFor(t.app, { type: 'wall', id }).flatMap((x) => x.fields).find((f) => f.label === label)!;
     const typed = async (piece: 'first' | 'second', label: string, value: number): Promise<string[]> => {

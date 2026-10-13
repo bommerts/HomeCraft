@@ -1207,14 +1207,19 @@ export class PlanStore {
       let merged = false;
       for (let pass = 0; pass < 3; pass++) {
         const before = wallSignature(this.data);
+        this.heldOpenings = false;
         merged = this.normalizePass(true);
-        if (wallSignature(this.data) === before) return;
+        // Doors and windows held for a merge that did not happen were placed after the normalizers ran: once more.
+        if (wallSignature(this.data) === before && !this.heldOpenings) return;
       }
-      if (merged) this.normalizePass(false);
+      if (merged || this.heldOpenings) this.normalizePass(false);
     } finally {
       mergeRequests.delete(d);
     }
   }
+
+  /** Set by a normalization pass that held doors or windows for a merge (see normalizePass). */
+  private heldOpenings = false;
 
   /** One pass of normalization; true when it merged walls (at the requested joints, when `merge`). */
   private normalizePass(merge: boolean): boolean {
@@ -1225,16 +1230,38 @@ export class PlanStore {
     removeDuplicateWalls(d);
     const wallIds = new Set(d.walls.map((w) => w.id));
     d.openings = d.openings.filter((o) => wallIds.has(o.wallId));
+    // A door or window reaching past an end of its wall where the edit asked walls to merge waits for the merge
+    // (Chief removes a break by dragging the end at it over them): on the merged wall it stays where it is.
+    const merging = merge && autoMergeOn(d.settings);
+    const waits = (w: Wall, o: Opening): boolean => {
+      const asked = merging ? mergeRequests.get(d) : undefined;
+      if (!asked?.length) return false;
+      const L = wallLength(w);
+      const margin = w.thickness / 2 + 1;
+      const at = (p: Vec2): boolean => asked.some((r) => r.levelId === w.levelId && samePoint(r.p, p));
+      return (o.offset - o.width / 2 < margin && at(w.a)) || (o.offset + o.width / 2 > L - margin && at(w.b));
+    };
     // A door or window keeps to the stretch of its wall between the T-junctions around its centre, as on a wall split
     // there: a wall ending on one pushes it off the T, narrowing it (dropped at 1" or less), under a raked top where the stretch starts.
-    const tees = new Map<string, Map<string, Vec2[]>>();
-    for (const o of d.openings) {
-      const w = this.wall(o.wallId)!;
-      let level = tees.get(w.levelId);
-      if (!level) tees.set(w.levelId, (level = teePoints(this.wallsOn(w.levelId))));
-      clampOpening(w, o, teeStretch(w, level.get(w.id), o.offset));
-    }
-    d.openings = d.openings.filter((o) => o.width > 1);
+    const held: Opening[] = [];
+    const clampOpenings = (list: Opening[]): void => {
+      const tees = new Map<string, Map<string, Vec2[]>>();
+      for (const o of list) {
+        const w = this.wall(o.wallId);
+        if (!w) continue;
+        let level = tees.get(w.levelId);
+        if (!level) tees.set(w.levelId, (level = teePoints(this.wallsOn(w.levelId))));
+        clampOpening(w, o, teeStretch(w, level.get(w.id), o.offset));
+      }
+      d.openings = d.openings.filter((o) => o.width > 1);
+    };
+    clampOpenings(
+      d.openings.filter((o) => {
+        if (!waits(this.wall(o.wallId)!, o)) return true;
+        held.push(o);
+        return false;
+      }),
+    );
     d.objects = d.objects.filter((o) => levelIds.has(o.levelId));
     d.roomTags = d.roomTags.filter((t) => levelIds.has(t.levelId));
     // Re-centre each tag in its room so it stays inside as walls move.
@@ -1252,8 +1279,8 @@ export class PlanStore {
     // Merging comes last: the comparison reads specification fields the
     // feature normalizers fill (a new wall's Wall Type...). A merge changes
     // the walls, so normalize() runs another pass over the merged walls.
-    const asked = merge ? mergeRequests.get(d) : undefined;
-    if (!asked?.length || !autoMergeOn(d.settings)) return false;
+    const asked = merging ? mergeRequests.get(d) : undefined;
+    if (!asked?.length) return false;
     const mine = (r: MergeRequest, w: Wall): boolean => !r.walls || r.walls.has(w.id);
     const merges = mergeCollinearWalls(d, {
       at: (p, levelId) => asked.some((r) => r.levelId === levelId && samePoint(r.p, p)),
@@ -1263,10 +1290,18 @@ export class PlanStore {
         for (const r of asked) if (r.walls?.has(m.droppedId)) r.walls.add(m.kept.id);
       },
     });
-    if (!merges.length) return false;
-    for (const m of merges) this.merging.set(m.droppedId, m.kept.id);
-    this.derivedCache.clear();
-    return true;
+    if (merges.length) {
+      for (const m of merges) this.merging.set(m.droppedId, m.kept.id);
+      this.derivedCache.clear();
+    }
+    if (held.length) {
+      // On the merged walls, or clamped to their own after all.
+      this.derivedCache.clear();
+      clampOpenings(held);
+      this.derivedCache.clear();
+      this.heldOpenings = true;
+    }
+    return merges.length > 0;
   }
 }
 
