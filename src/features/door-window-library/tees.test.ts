@@ -1,8 +1,10 @@
 // Doors and windows of the library at T-junctions: a pocket door slides only
 // as far as the next T (as to the end of a piece of a wall split there),
-// Make Mulled Unit never joins across a T, and the specification keeps a door
-// or window off the T's, in both forms of a plan (core/tee-fixtures.ts),
-// compared by geometry, never by wall id.
+// Make Mulled Unit never joins across a T, the specification keeps a door or
+// window off the T's, and on a raked wall the 3D parts kept under the wall
+// top (a barn door's track) follow the top where the stretch starts, in both
+// forms of a plan (core/tee-fixtures.ts), compared by geometry, never by
+// wall id.
 
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
@@ -163,6 +165,21 @@ describe('a pocket door beside a T-junction', () => {
     const far = boxes3d(load(wholeForm(plan(110))), 'pocket');
     expect(far).not.toEqual(near);
     expect(far).toEqual(boxes3d(load(plan(110)), 'pocket'));
+  });
+});
+
+describe('a barn door on a raked wall beyond a T-junction', () => {
+  it('keeps its track under the wall top where the stretch starts, as on the split piece', async () => {
+    // The raked wall rises from 96" to 144"; the door at x = 150 is between the T's at x = 120 and 180 (top 120" there).
+    const tall: PlanBuilder = () => {
+      const d = FIXTURES.raked();
+      const door = d.openings.find((o) => o.kind === 'door' && o.width === 30 && Math.abs(o.offset - 30) < 1e-6)!;
+      Object.assign(door, { style: 'door-barn', height: 90 });
+      return d;
+    };
+    const { split, whole } = await bothForms(tall, { registries: false });
+    const door = (s: PlanStore): string => s.data.openings.find((o) => o.style === 'door-barn')!.id;
+    expect(boxes3d(whole, door(whole))).toEqual(boxes3d(split, door(split)));
   });
 });
 
