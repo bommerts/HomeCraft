@@ -501,8 +501,9 @@ Notes on some of these:
   raises the room above instead; floors above here don't step up for it.
   A vaulted or cathedral room raises its walls only along its own span of
   each (`room.edges`); a new ceiling height moves the room's walls, a wall
-  running past several rooms to the highest ceiling along it, and a raked
-  wall keeps its tops.
+  running past several rooms to the highest ceiling along it. A raked wall
+  is never lowered: its low end comes up until it reaches the ceiling along
+  the room.
   `PlanData.ceilingPlanes` holds Chief's Ceiling Planes. Structure/Columns
   and Structure/Soffits objects with `props.fitCeiling` (Floor to Ceiling /
   Place Under Ceiling) are kept fitted to that ceiling by a structure

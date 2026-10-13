@@ -4,8 +4,8 @@
 // the ceiling height of the rooms they bound).
 
 import type { App } from '../../core/app';
-import { dot, sub } from '../../core/geometry';
-import { ensureRoomTag, type PlanData, type Room } from '../../core/model';
+import { dist, dot, sub } from '../../core/geometry';
+import { ensureRoomTag, type PlanData, type Room, type Wall } from '../../core/model';
 import type { Build3DContext } from '../../core/registry';
 import { roomKind, wallKindOf } from '../../core/registry';
 import { isRaked } from '../walls/data';
@@ -134,13 +134,43 @@ function wallTargetOf(app: App, room: Room): number | null {
 }
 
 /**
+ * Raise a raked wall until its top reaches `target` along the spans (from end
+ * a) of the room beside it, never lowering it: its low end comes up, the top
+ * turning about the high end, or it goes level at `target` when that is above
+ * both ends. A wall split at its T's comes up piece by piece beside the room;
+ * a whole wall keeps one slope, so past the room it ends up at or above where
+ * its pieces would be (above the ceilings there).
+ */
+function raiseRaked(w: Wall, target: number, spans: [number, number][]): void {
+  const L = dist(w.a, w.b);
+  const ha = w.height;
+  const hb = w.heightB as number;
+  const up = hb > ha;
+  // The room's lowest point along the wall: nearest the low end.
+  const s = !spans.length ? (up ? 0 : L) : up ? Math.min(...spans.map((x) => x[0])) : Math.max(...spans.map((x) => x[1]));
+  if (!(L > 0) || ha + ((hb - ha) * s) / L >= target - 1e-3) return;
+  const round = (x: number): number => Math.round(x * 1000) / 1000;
+  if (target >= Math.max(ha, hb) - 1e-3) {
+    w.height = round(target);
+    delete w.heightB;
+  } else if (up) {
+    const t = s / L;
+    w.height = round((target - hb * t) / (1 - t));
+  } else {
+    const t = (L - s) / L;
+    w.heightB = round((target - ha * t) / (1 - t));
+  }
+}
+
+/**
  * Inside a commit, after a room's ceiling height changed to `height`: set the
  * walls around the room to that height. A wall has one height, and Chief
  * keeps a wall whole where another wall tees into it, so a wall running past
  * several rooms takes the highest ceiling along it (a wall shared with a
- * room whose ceiling is higher keeps reaching that ceiling). A raked wall
- * keeps the tops typed for it. Neighbouring rooms whose ceiling followed
- * their walls keep their ceiling height (it is pinned).
+ * room whose ceiling is higher keeps reaching that ceiling). A raked wall is
+ * never lowered: it comes up to the ceiling along the room (raiseRaked).
+ * Neighbouring rooms whose ceiling followed their walls keep their ceiling
+ * height (it is pinned).
  */
 export function adjustWallsToCeiling(app: App, d: PlanData, room: Room, height: number): void {
   // (A room lists a wall once per edge: twice for a wall it runs along on both sides of a T.)
@@ -149,10 +179,14 @@ export function adjustWallsToCeiling(app: App, d: PlanData, room: Room, height: 
   const before = new Map(others.map((r) => [r.id, wallTargetOf(app, r)]));
   for (const id of ids) {
     const w = d.walls.find((x) => x.id === id);
-    if (!w || isRaked(w)) continue;
+    if (!w) continue;
     // Railings and room dividers keep their own height (a porch's railings stay 36").
     const k = wallKindOf(w);
     if (k.hostsOpenings === false && k.exterior === false) continue;
+    if (isRaked(w)) {
+      raiseRaked(w, height, room.edges.filter((e) => e.wallId === id).map((e): [number, number] => [e.s0, e.s1]));
+      continue;
+    }
     let target = height;
     for (const r of others) {
       const h = before.get(r.id);

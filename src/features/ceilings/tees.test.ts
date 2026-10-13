@@ -16,8 +16,8 @@ import './index';
 import '../roofs/index';
 import { closestOnSegment, cross, labelPoint, norm, sub } from '../../core/geometry';
 import type { PlanStore, Wall } from '../../core/model';
-import type { Build3DContext } from '../../core/registry';
-import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, type PlanBuilder } from '../../core/tee-fixtures';
+import { roomKind, wallKindOf, type Build3DContext } from '../../core/registry';
+import { bothForms, ellPlan, FIXTURES, fixtureApp, polyKey, ptKey, rakedPlan, type PlanBuilder } from '../../core/tee-fixtures';
 import { roofWallProfile } from '../roofs/build3d';
 import { isRaked } from '../walls/data';
 import { wallHooks } from '../walls/index';
@@ -25,7 +25,7 @@ import { ceilingQuantities } from './estimate';
 import { setHeight } from './props';
 import { resolveCeiling } from './resolve';
 import type { CeilingSpec } from './spec';
-import { topsDiffer, wallTopSamples, wallTopsAt } from './tees-kit';
+import { topsDiffer, wallTopSamples, wallTopsAt, type TopSample } from './tees-kit';
 
 // The roofs feature adds its wall hook in init (the ceilings hook merges it in).
 wallHooks.topProfile.push((ctx: Build3DContext, w: Wall) => roofWallProfile(ctx, w));
@@ -115,19 +115,65 @@ describe('ceilings on whole walls at T-junctions', () => {
       for (const id of ids) {
         for (const h of [110, 84]) {
           const { split, whole } = await bothForms(builder, { registries: false });
-          const raked = new Map(whole.data.walls.filter(isRaked).map((w) => [w.id, [w.height, w.heightB]]));
+          const raked = new Set(whole.data.walls.filter(isRaked).map((w) => w.id));
           for (const s of [split, whole]) setHeight(fixtureApp(s), id, h);
           const what = `${id} at ${h}`;
           expect(ceilings(whole), what).toEqual(ceilings(split));
-          for (const w of whole.data.walls) {
-            // A raked wall keeps the top typed for it.
-            if (raked.has(w.id)) expect([w.height, w.heightB], what).toEqual(raked.get(w.id));
-            else expect(w.height, `${what}: ${w.id}`).toBe(Math.max(...along(split, w).map((x) => x.height)));
-          }
+          for (const s of [split, whole]) expect(shortOfCeilings(s), what).toEqual([]);
+          for (const w of whole.data.walls) if (!raked.has(w.id)) expect(w.height, `${what}: ${w.id}`).toBe(Math.max(...along(split, w).map((x) => x.height)));
+          // A raked wall kept whole keeps one slope: at or above its split pieces.
           const pts = wallTopSamples(whole).filter(({ p }) => whole.data.walls.some((w) => raked.has(w.id) && closestOnSegment(p, w.a, w.b).d < 0.01));
-          expect(topsDiffer(tops(whole, pts), tops(split, pts)), what).toEqual([]);
+          const [a, b] = [tops(whole, pts), tops(split, pts)];
+          expect(Object.keys(a).filter((k) => !(a[k] >= b[k] - 0.02)), what).toEqual([]);
         }
       }
     });
   }
+
+  it('raises a raked wall to a higher ceiling along the room, never lowering it', async () => {
+    // The raked fixture's top wall: 96" at x = 0 up to 144" at x = 240, West (r1) left of x = 120, East (r2) right.
+    const topWall = (s: PlanStore): string[] =>
+      s.data.walls.filter((w) => w.a.y === 0 && w.b.y === 0).map((w) => `${w.a.x}-${w.b.x} ${w.height}/${w.heightB ?? w.height}`).sort();
+    const cases: [string, number, string[], string[]][] = [
+      // Split (an older plan): the piece beside the room comes up, as before; whole: the low end comes up to the ceiling.
+      ['r1', 110, ['0-120 110/120', '120-180 120/132', '180-240 132/144'], ['0-240 110/144']],
+      // The whole wall turns about its high end until it reaches 130" where East starts.
+      ['r2', 130, ['0-120 96/120', '120-180 130/132', '180-240 132/144'], ['0-240 116/144']],
+      // Above both ends of the piece: level.
+      ['r1', 130, ['0-120 130/130', '120-180 120/132', '180-240 132/144'], ['0-240 130/144']],
+      // Already above the ceiling along the room, or lower: unchanged.
+      ['r2', 110, ['0-120 96/120', '120-180 120/132', '180-240 132/144'], ['0-240 96/144']],
+      ['r1', 84, ['0-120 96/120', '120-180 120/132', '180-240 132/144'], ['0-240 96/144']],
+    ];
+    for (const [id, h, splitTops, wholeTops] of cases) {
+      const { split, whole } = await bothForms(rakedPlan, { registries: false });
+      for (const s of [split, whole]) setHeight(fixtureApp(s), id, h);
+      expect(topWall(split), `${id} at ${h}`).toEqual(splitTops);
+      expect(topWall(whole), `${id} at ${h}`).toEqual(wholeTops);
+      for (const s of [split, whole]) expect(shortOfCeilings(s), `${id} at ${h}`).toEqual([]);
+    }
+  });
 });
+
+/** Where a wall top falls short of the ceiling of a room beside it, along the room's own edges (rooms with a ceiling). */
+function shortOfCeilings(s: PlanStore): string[] {
+  const app = fixtureApp(s);
+  const out: string[] = [];
+  for (const level of s.data.levels) {
+    for (const room of s.rooms(level.id)) {
+      const r = resolveCeiling(app, room);
+      if (r.type === 'none' || roomKind(room) === 'exterior' || roomKind(room) === 'attic') continue;
+      const pts: TopSample[] = [];
+      for (const e of room.edges) {
+        const w = s.wall(e.wallId)!;
+        // Railings and room dividers keep their own height.
+        if (wallKindOf(w).hostsOpenings === false && wallKindOf(w).exterior === false) continue;
+        const u = norm(sub(w.b, w.a));
+        for (let t = e.s0 + 2; t < e.s1 - 1.5; t += 4) pts.push({ levelId: level.id, p: { x: w.a.x + u.x * t, y: w.a.y + u.y * t } });
+      }
+      const ceiling = s.elevation(level.id) + r.base;
+      for (const [k, y] of Object.entries(wallTopsAt(app, pts))) if (!(y >= ceiling - 0.01)) out.push(`${room.id} ${k}: ${y} under ${ceiling}`);
+    }
+  }
+  return out;
+}
