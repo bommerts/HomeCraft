@@ -159,6 +159,23 @@ describe('drawing a wall on in line with another', () => {
     }
   });
 
+  it('keeps an imported wall’s IFC GlobalId whichever end a wall is drawn on from, and whichever way', async () => {
+    const guid = '2O2Fr$t4X7Zf8NOew3FLOH';
+    for (const [a, b] of [
+      [P(-240, 0), P(0, 0)],
+      [P(0, 0), P(-240, 0)],
+      [P(480, 0), P(240, 0)],
+    ]) {
+      const d = emptyPlan();
+      d.walls = [wall('w1', P(0, 0), P(240, 0), { typeAuto: 'position', ifcGuid: guid } as Partial<Wall>)];
+      const t = await editor('wall', d);
+      t.drag(a, b);
+      const merged = wallsAt(t, 0);
+      expect(merged, JSON.stringify([a, b])).toHaveLength(1);
+      expect(merged[0].ifcGuid, JSON.stringify([a, b])).toBe(guid);
+    }
+  });
+
   it('keeps them apart with Auto Merge Collinear Walls off in General Wall Defaults', async () => {
     const t = await editor();
     const field = autoMergeField(t.app);
