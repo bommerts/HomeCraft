@@ -27,7 +27,7 @@ import { formatArea, formatLength } from '../../core/units';
 import { isDeletedType, planType, planTypes, registerBuiltinTypes, syncRoomTypeRegistry } from '../room-types/types';
 import { openRoomTypes } from '../room-types/types-dialog';
 import { tagRoomForEditing } from '../room-types/ui';
-import { faceSpans, paintedFace, parseSection, roomFaceKeys, sectionForTag, shownFaceKey, wallTopAt, type WallSide } from './faces';
+import { paintedFace, parseSection, roomFaceKeys, sectionForTag, shownFaceKey, wallTopAt, type WallSide } from './faces';
 import { cleanFloorOffset, FLOOR_FINISH, FLOOR_OFFSET_MAX, FLOOR_OFFSET_MIN, roomFloorOffset } from './structure';
 
 export { roomFloorOffset } from './structure';
@@ -145,7 +145,7 @@ registerEntityType({
     if (!room) return null;
     const wallType = entityTypes.get('wall');
     const picked = new Set((selection ?? []).filter((r) => r.type === 'wall').map((r) => r.id));
-    const walls = roomWallRuns(room)
+    const walls = roomWallRuns(app.store, room)
       .filter((run) => !picked.has(run.wallId))
       .map((run) => {
         const clip = wallType?.copy?.(app, run.wallId, selection);
@@ -210,28 +210,41 @@ interface RoomClip {
   at: Vec2;
 }
 
-/** The part of a wall around a room: its edges along that wall joined where they meet, and the side facing the room. */
+/**
+ * The part of a wall around a room: its edges along that wall joined where
+ * they meet, the side facing the room, and the room across (null: outside).
+ */
 export interface RoomWallRun {
   wallId: string;
   s0: number;
   s1: number;
   side: WallSide;
+  across: string | null;
 }
 
-/** The parts of the walls around a room, wall by wall as its edges reach them (a wall others tee into is cut at the room's corners). */
-export function roomWallRuns(room: Room): RoomWallRun[] {
+/**
+ * The parts of the walls around a room, wall by wall as its edges reach them:
+ * a wall others tee into is cut at the room's corners, and where the room
+ * across changes (as the wall split at its T's is), so each part keeps the
+ * paint its far side shows.
+ */
+export function roomWallRuns(store: PlanStore, room: Room): RoomWallRun[] {
+  const stretches = store.wallStretches(room.levelId);
   const out: RoomWallRun[] = [];
   const byWall = new Map<string, RoomWallRun[]>();
   for (const e of room.edges) {
     let list = byWall.get(e.wallId);
     if (!list) byWall.set(e.wallId, (list = []));
-    list.push({ wallId: e.wallId, s0: e.s0, s1: e.s1, side: e.side });
+    // Each room edge is a stretch of its wall.
+    const st = stretches.get(e.wallId)?.find((x) => x.s0 < e.s1 - 1e-6 && x.s1 > e.s0 + 1e-6);
+    const across = (e.side === 'left' ? st?.right : st?.left)?.id ?? null;
+    list.push({ wallId: e.wallId, s0: e.s0, s1: e.s1, side: e.side, across });
   }
   for (const list of byWall.values()) {
     list.sort((m, n) => m.s0 - n.s0);
     let cur: RoomWallRun | null = null;
     for (const r of list) {
-      if (cur && cur.side === r.side && r.s0 <= cur.s1 + 1e-6) cur.s1 = Math.max(cur.s1, r.s1);
+      if (cur && cur.side === r.side && cur.across === r.across && r.s0 <= cur.s1 + 1e-6) cur.s1 = Math.max(cur.s1, r.s1);
       else out.push((cur = { ...r }));
     }
   }
@@ -248,9 +261,9 @@ interface WallClipLike {
 
 /**
  * A copied wall cut to the part of it around a copied room, with its doors
- * and windows there. Each side keeps the paint it shows there: toward the
- * room, the room's section if the side has one; across, the section of the
- * room beyond when that part looks into one room only.
+ * and windows there. Each side keeps the paint it shows there: the section
+ * of the room it looks into (toward the room, the room; across, the room
+ * beyond, one per run) if the side has one, else the side's.
  */
 function cutWallClip(store: PlanStore, clip: unknown, run: RoomWallRun, room: Room): unknown {
   const c = clip as WallClipLike;
@@ -273,12 +286,7 @@ function cutWallClip(store: PlanStore, clip: unknown, run: RoomWallRun, room: Ro
   }
   const materials = Object.fromEntries(Object.entries(c.materials ?? {}).filter(([slot]) => !parseSection(`${w.id}:${slot}`)));
   for (const side of ['left', 'right'] as const) {
-    let roomId: string | null | undefined = room.id;
-    if (side !== run.side) {
-      const across = new Set(faceSpans(store, w, side).filter((sp) => sp.stretch.s0 < s1 - 1e-6 && sp.stretch.s1 > s0 + 1e-6).map((sp) => sp.room?.id ?? null));
-      roomId = across.size === 1 ? [...across][0] : undefined;
-    }
-    const m = roomId === undefined ? store.data.materials[`${w.id}:${side}`] : paintedFace(store.data, w.id, side, roomId);
+    const m = paintedFace(store.data, w.id, side, side === run.side ? room.id : run.across);
     if (m) materials[side] = m;
     else delete materials[side];
   }

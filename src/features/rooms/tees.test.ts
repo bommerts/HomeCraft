@@ -12,7 +12,7 @@ import '../openings/index';
 import { add, norm, perp, scale, sub, type Vec2 } from '../../core/geometry';
 import { addLevel, addWall, emptyPlan, PlanStore, type PlanData } from '../../core/model';
 import { entityTypes, propsProviders, type Field } from '../../core/registry';
-import { bothForms, deckPlan, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
+import { bothForms, deckPlan, ellPlan, FIXTURES, fixtureApp, joinSegments, ptKey, segKey, sortedKeys, wholeForm } from '../../core/tee-fixtures';
 import { faceSpans, paintedFace, parseSection, sectionKey } from './faces';
 import { dividerCeilings, roomCeilingHeight, roomWallFaces } from './index';
 
@@ -172,6 +172,28 @@ describe('rooms of whole walls at T-junctions', () => {
     };
     const a = paste(split);
     expect(Object.values(a.paint)).toContain('paint-sage');
+    expect(paste(whole)).toEqual(a);
+  });
+
+  it('copies a room with the paint of each room across a wall that looks into several', async () => {
+    const { split, whole } = await bothForms(ellPlan, { registries: false });
+    // Beyond the wing's bedroom (r4), the box's right wall looks into the kitchen (r2) and Bedroom 2 (r3).
+    for (const s of [split, whole]) {
+      s.commit((d) => {
+        for (const k of roomWallFaces(fixtureApp(s), s.room('r2')!)) d.materials[k] = 'paint-sage';
+        for (const k of roomWallFaces(fixtureApp(s), s.room('r3')!)) d.materials[k] = 'paint-rose';
+      });
+    }
+    const roomType = entityTypes.get('room')!;
+    const paste = (s: PlanStore): ReturnType<typeof added> => {
+      const before = new Set(s.data.walls.map((w) => w.id));
+      const clip = roomType.copy!(fixtureApp(s), 'r4', [{ type: 'room', id: 'r4' }]);
+      s.commit((d) => void roomType.paste!(d, clip, 'L1', P(2000, 0)));
+      return added(s, before);
+    };
+    const a = paste(split);
+    expect(Object.values(a.paint)).toContain('paint-sage');
+    expect(Object.values(a.paint)).toContain('paint-rose');
     expect(paste(whole)).toEqual(a);
   });
 
