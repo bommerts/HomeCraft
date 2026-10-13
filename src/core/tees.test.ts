@@ -5,7 +5,20 @@
 
 import { describe, expect, it } from 'vitest';
 import { add, dist, pointInPolygon, scale, sub, norm, perp, type Vec2 } from './geometry';
-import { addWall, emptyPlan, nonRoomWallKinds, PlanStore, registerWallSplitHook, samplePlan, splitWall, type PlanData, type Wall } from './model';
+import {
+  addWall,
+  emptyPlan,
+  mergeCollinearWalls,
+  nonRoomWallKinds,
+  PlanStore,
+  registerNormalizer,
+  registerWallSplitHook,
+  samplePlan,
+  setAutoMergeCollinearWalls,
+  splitWall,
+  type PlanData,
+  type Wall,
+} from './model';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const wall = (id: string, a: Vec2, b: Vec2, extra: Partial<Wall> = {}): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96, ...extra });
@@ -264,5 +277,59 @@ describe('splitWall', () => {
     // A wall drawn onto another wall's middle splits it the same way.
     addWall(d, 'L1', P(150, 0), P(150, 120), 4.5, 96);
     expect(seen[1]).toMatch(/^w\S+: old 0-60, new 60-150$/);
+  });
+});
+
+describe('mergeCollinearWalls', () => {
+  type Raked = Wall & { heightB?: number };
+
+  it('merges the pieces of a raked wall whose top slopes on, but not a top that bends or steps', () => {
+    const d = emptyPlan();
+    d.walls = [wall('w', P(0, 0), P(240, 0), { heightB: 144 } as Partial<Wall>)];
+    addWall(d, 'L1', P(60, 0), P(60, 120), 4.5, 96);
+    expect(d.walls).toHaveLength(3);
+    const merges = mergeCollinearWalls(d);
+    expect(merges.map((m) => [m.kept.id, m.shift])).toEqual([['w', 60]]);
+    const w = d.walls.find((x) => x.id === 'w') as Raked;
+    expect([w.b, w.height, w.heightB]).toEqual([P(240, 0), 96, 144]);
+    const bent = emptyPlan();
+    bent.walls = [wall('a', P(0, 0), P(120, 0), { heightB: 120 } as Partial<Wall>), wall('b', P(120, 0), P(240, 0), { height: 120 })];
+    const stepped = emptyPlan();
+    stepped.walls = [wall('a', P(0, 0), P(120, 0)), wall('b', P(120, 0), P(240, 0), { height: 108 })];
+    for (const x of [bent, stepped]) expect(mergeCollinearWalls(x)).toEqual([]);
+  });
+
+  it('merges only at the joints the caller accepts; a merged level wall keeps no top height at end b', () => {
+    const d = emptyPlan();
+    d.walls = [
+      wall('a1', P(0, 0), P(120, 0), { heightB: 96 } as Partial<Wall>),
+      wall('a2', P(120, 0), P(240, 0)),
+      wall('stem', P(120, 0), P(120, 100)),
+      wall('b1', P(0, 200), P(120, 200)),
+      wall('b2', P(120, 200), P(240, 200)),
+    ];
+    const merges = mergeCollinearWalls(d, { joint: (_p, levelId, others) => levelId === 'L1' && others.length > 0 });
+    expect(merges.map((m) => `${m.droppedId}->${m.kept.id}`)).toEqual(['a2->a1']);
+    expect(d.walls.map((w) => w.id)).toEqual(['a1', 'stem', 'b1', 'b2']);
+    expect('heightB' in d.walls[0]).toBe(false);
+  });
+
+  it('runs after the feature normalizers when merging automatically, so fields they fill count', () => {
+    let fill = false;
+    registerNormalizer((d) => {
+      if (fill) for (const w of d.walls) (w as Wall & { testType?: string }).testType ??= 'ext';
+    });
+    const d = emptyPlan();
+    d.walls = [wall('a1', P(0, 0), P(120, 0), { testType: 'ext' } as Partial<Wall>), wall('a2', P(120, 0), P(240, 0)), wall('stem', P(120, 0), P(120, 100))];
+    fill = true;
+    setAutoMergeCollinearWalls(true);
+    try {
+      const s = load(d);
+      expect(s.data.walls.map((w) => w.id)).toEqual(['a1', 'stem']);
+      expect(s.wall('a1')!.b).toEqual(P(240, 0));
+    } finally {
+      setAutoMergeCollinearWalls(false);
+      fill = false;
+    }
   });
 });

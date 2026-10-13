@@ -1169,7 +1169,6 @@ export class PlanStore {
     const levelIds = new Set(d.levels.map((l) => l.id));
     d.walls = d.walls.filter((w) => dist(w.a, w.b) >= 1 && levelIds.has(w.levelId));
     removeDuplicateWalls(d);
-    if (autoMergeWalls) mergeCollinearWalls(d);
     const wallIds = new Set(d.walls.map((w) => w.id));
     d.openings = d.openings.filter((o) => wallIds.has(o.wallId));
     for (const o of d.openings) clampOpening(this.wall(o.wallId)!, o);
@@ -1188,6 +1187,10 @@ export class PlanStore {
     this.derivedCache.clear();
     for (const fn of normalizers) runHook('normalizer', fn, d);
     this.derivedCache.clear();
+    // Merging comes last: the comparison reads specification fields the
+    // feature normalizers fill (Wall Type...). A merge changes the walls, so
+    // normalize() runs another pass over the merged walls.
+    if (autoMergeWalls && mergeCollinearWalls(d).length) this.derivedCache.clear();
   }
 }
 
@@ -1268,11 +1271,12 @@ function removeDuplicateWalls(d: PlanData): void {
 }
 
 /**
- * Run mergeCollinearWalls after every edit (Chief's "Auto Merge Collinear
- * Walls", General Wall Defaults). Off for now: features still look for wall
- * ends at T-junctions (auto/temporary dimensions, wall runs, ceilings, paint
- * takeoff, painter room sides, IFC dividers) and Add Break must mark its
- * breaks first. Core geometry already handles unsplit T-junctions.
+ * Run mergeCollinearWalls after every edit, after the feature normalizers
+ * (Chief's "Auto Merge Collinear Walls", General Wall Defaults). Off for now:
+ * features still look for wall ends at T-junctions (auto/temporary
+ * dimensions, wall runs, ceilings, paint takeoff, painter room sides, IFC
+ * dividers) and Add Break must mark its breaks first. Core geometry already
+ * handles unsplit T-junctions (PlanStore.wallStretches, teeStems).
  */
 let autoMergeWalls = false;
 export function setAutoMergeCollinearWalls(on: boolean): void {
@@ -1299,23 +1303,57 @@ export function registerWallMergeHook(fn: (d: PlanData, m: WallMerge) => void): 
   wallMergeHooks.push(fn);
 }
 
-/** The specification of a wall (everything but its id and position), for "identical specifications". */
+/**
+ * The specification of a wall (everything but its id, position and top
+ * heights), for "identical specifications". Tops are compared by
+ * sameSlope: a raked wall split in two still slopes as one.
+ */
 function wallSpecKey(w: Wall): string {
   const rec = w as unknown as Record<string, unknown>;
   const keys = Object.keys(rec)
-    .filter((k) => k !== 'id' && k !== 'a' && k !== 'b' && rec[k] !== undefined)
+    .filter((k) => k !== 'id' && k !== 'a' && k !== 'b' && k !== 'height' && k !== 'heightB' && rec[k] !== undefined)
     .sort();
   return JSON.stringify(keys.map((k) => [k, rec[k]]));
 }
 
 /**
- * Merge collinear, same-direction walls of identical specification (and
- * painted faces) that meet end to end, unless walls meet that point from both
- * sides (a crossing) or another wall runs through it. Rooms and wall joins
- * treat the T-junctions this leaves along a wall as nodes (core/geometry.ts).
+ * Does wall p2 (from p1's end b on) carry on p1's top: the same height at
+ * the joint, which lies on the merged wall's top (from p1's start to p2's end)?
  */
-export function mergeCollinearWalls(d: PlanData): void {
-  if (d.walls.length < 2) return;
+function sameSlope(p1: Wall, L1: number, p2: Wall, L2: number): boolean {
+  const [a1, b1] = wallTops(p1);
+  const [a2, b2] = wallTops(p2);
+  if (Math.abs(b1 - a2) > 0.01) return false;
+  return Math.abs(a1 + ((b2 - a1) * L1) / (L1 + L2) - b1) <= 0.01;
+}
+
+/** Which joints mergeCollinearWalls may merge at. */
+export interface MergeOptions {
+  /**
+   * Accept the joint `p` on a level, where `others` are the walls other than
+   * the two pieces ending there (T stems). Default: every joint. Auto Merge
+   * passes the joints an edit asked for; the parity fixtures only T joints.
+   */
+  joint?: (p: Vec2, levelId: string, others: Wall[]) => boolean;
+}
+
+/**
+ * Merge collinear, same-direction walls of identical specification (and
+ * painted faces, and a top that carries on) that meet end to end, unless
+ * walls meet that point from both sides (a crossing) or another wall runs
+ * through it. Rooms and wall joins treat the T-junctions this leaves along a
+ * wall as nodes (core/geometry.ts).
+ *
+ * The first wall (whose end b is the joint) is kept and stretched to the
+ * second's end b; the second's openings move to it with `shift` (the first
+ * wall's length) added to their offsets, its painted faces are dropped (they
+ * equal the first's) and the merge hooks are told. Run it after the feature
+ * normalizers: they fill specification fields (Wall Type, its outside side)
+ * that the comparison reads. Returns the merges in the order they were made.
+ */
+export function mergeCollinearWalls(d: PlanData, opts: MergeOptions = {}): WallMerge[] {
+  const merges: WallMerge[] = [];
+  if (d.walls.length < 2) return merges;
   const slots = new Map<string, [string, string][]>();
   for (const [k, m] of Object.entries(d.materials)) {
     const i = k.indexOf(':');
@@ -1354,9 +1392,10 @@ export function mergeCollinearWalls(d: PlanData): void {
         const u2 = scale(sub(w.b, w.a), 1 / L2);
         if (dot(u, u2) < 1 - 1e-6) return false;
         if (Math.abs(u.x * (w.b.y - p1.a.y) - u.y * (w.b.x - p1.a.x)) > 0.25) return false;
-        return spec(w) === spec(p1);
+        return spec(w) === spec(p1) && sameSlope(p1, L1, w, L2);
       });
       if (!p2) continue;
+      if (opts.joint && !opts.joint(J, p1.levelId, at.filter((o) => o !== p2))) continue;
       // Other walls ending here must all come from one side (a T), not both (a crossing).
       let side = 0;
       let ok = true;
@@ -1386,6 +1425,10 @@ export function mergeCollinearWalls(d: PlanData): void {
       index.remove(p1, [J]);
       index.remove(p2);
       p1.b = { ...p2.b };
+      // The kept wall's top runs on to the second's far end.
+      const top = wallTops(p2)[1];
+      if (Math.abs(top - p1.height) > 0.01) (p1 as RakedWall).heightB = top;
+      else delete (p1 as RakedWall).heightB;
       index.add(p1, [p1.b]);
       dropped.add(p2.id);
       for (const o of d.openings) {
@@ -1395,9 +1438,11 @@ export function mergeCollinearWalls(d: PlanData): void {
       }
       const prefix = `${p2.id}:`;
       for (const k of Object.keys(d.materials)) if (k.startsWith(prefix)) delete d.materials[k];
+      const m: WallMerge = { kept: p1, droppedId: p2.id, shift: L1 };
+      merges.push(m);
       for (const fn of wallMergeHooks) {
         try {
-          fn(d, { kept: p1, droppedId: p2.id, shift: L1 });
+          fn(d, m);
         } catch (err) {
           console.error('A wall merge hook failed', err);
         }
@@ -1407,6 +1452,7 @@ export function mergeCollinearWalls(d: PlanData): void {
     }
   }
   if (any) d.walls = d.walls.filter((w) => !dropped.has(w.id));
+  return merges;
 }
 
 function matchRooms(levelId: string, rooms: GeoRoom[], tags: RoomTag[]): Room[] {
