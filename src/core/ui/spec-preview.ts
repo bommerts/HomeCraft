@@ -712,10 +712,6 @@ export function frontView(rotation: number): THREE.Vector3 {
 }
 
 /**
- * The plan as the preview's builders see it: every collection that holds
- * one of the previewed objects holds only those (other keys are shared).
- */
-/**
  * Keys ("type:id") of what a preview of `refs` shows: the objects, and a
  * wall's doors and windows. A room is shown with the walls around it and
  * the doors and windows in the parts of them it runs along (a wall others
@@ -737,6 +733,10 @@ export function previewKeysOf(store: PlanStore, refs: EntityRef[]): Set<string> 
   return keys;
 }
 
+/**
+ * The plan as the preview's builders see it: every collection that holds
+ * one of the previewed objects holds only those (other keys are shared).
+ */
 export function narrowPlan(d: PlanData, ids: Set<string>): PlanData {
   const out: Record<string, unknown> = { ...(d as unknown as Record<string, unknown>) };
   for (const [k, v] of Object.entries(out)) {

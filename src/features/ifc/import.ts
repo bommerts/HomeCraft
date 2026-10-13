@@ -1471,7 +1471,8 @@ export function importIfc(text: string): IfcImportResult {
     w.b = sh(w.b);
   }
 
-  // Heal joints per level, then add the walls (splitting at junctions like the Wall tool).
+  // Heal joints per level, then add the walls (split only where they cross, as the Wall tool does; a wall others tee
+  // into stays whole).
   for (let i = 0; i < levels.length; i++) healJoints(walls.filter((w) => levelOfStorey(w.storey) === i));
   let wallCount = 0;
   for (const w of walls) {

@@ -1074,7 +1074,8 @@ function init3D(app: App): void {
     const p1 = add(d.wall.a, scale(u, s1));
     let n = 0;
     app.store.commit((dd) => {
-      // The rectangle covers every wall it crosses along this wall line (walls are split where others tee in).
+      // The rectangle covers every wall it crosses along this wall line (one wall line can be several walls: Add
+      // Break, crossings, or older plans split at their T's).
       for (const piece of rectSpan(dd, d.wall, d.side, p0, p1)) {
         addRegion(dd, { wallId: piece.wall.id, side: piece.side, s0: r8(piece.s0), s1: r8(piece.s1), y0: r8(y0), y1: r8(y1) });
         n += 1;
