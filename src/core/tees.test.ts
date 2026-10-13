@@ -1,12 +1,17 @@
 // Whole walls at T-junctions (Chief keeps a wall whole where another wall's
 // end meets its middle): the store's per-stretch wall information (rooms on
 // each side, exterior stretches, T stems), T stems that follow their host,
-// splitting and merging walls.
+// splitting and merging walls, and the parity fixtures (tee-fixtures.ts):
+// core geometry is the same for a plan split at its T's and for the same
+// plan with those walls whole.
 
 import { describe, expect, it } from 'vitest';
+import { buildAnchorWorld, resolveAnchor } from '../features/annotations/anchors';
+import { getApp } from './app';
 import { add, dist, pointInPolygon, scale, sub, norm, perp, type Vec2 } from './geometry';
 import {
   addWall,
+  clone,
   emptyPlan,
   mergeCollinearWalls,
   nonRoomWallKinds,
@@ -19,6 +24,22 @@ import {
   type PlanData,
   type Wall,
 } from './model';
+import {
+  bothForms,
+  ellPlan,
+  FIXTURES,
+  fixtureApp,
+  garagePlan,
+  joinSegments,
+  mergeAtTees,
+  polyKey,
+  ptKey,
+  rakedPlan,
+  segKey,
+  sortedKeys,
+  twoFloorPlan,
+  wholeForm,
+} from './tee-fixtures';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const wall = (id: string, a: Vec2, b: Vec2, extra: Partial<Wall> = {}): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96, ...extra });
@@ -331,5 +352,179 @@ describe('mergeCollinearWalls', () => {
       setAutoMergeCollinearWalls(false);
       fill = false;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Parity: the fixtures split at their T's (as addWall builds them) and whole (Chief)
+
+describe('parity fixtures: split and whole forms', () => {
+  const forms = (name: string): Promise<{ split: PlanStore; whole: PlanStore }> => bothForms(FIXTURES[name], { registries: false });
+  /** Each stretch as "from>to L:<room> R:<room>", the same whichever way its wall runs. */
+  const stretchKeys = (s: PlanStore, levelId: string): string[] =>
+    [...s.wallStretches(levelId).values()]
+      .flat()
+      .map((st) => {
+        const flip = ptKey(st.a) > ptKey(st.b);
+        const [a, b, l, r] = flip ? [st.b, st.a, st.right, st.left] : [st.a, st.b, st.left, st.right];
+        return `${ptKey(a)}>${ptKey(b)} L:${l?.id ?? '-'} R:${r?.id ?? '-'}`;
+      })
+      .sort();
+  const exteriorKeys = (s: PlanStore, levelId: string): string[] =>
+    [...s.exteriorStretches(levelId).values()]
+      .flat()
+      .map((st) => {
+        const flip = ptKey(st.a) > ptKey(st.b);
+        const out = flip ? (st.outside === 'left' ? 'right' : 'left') : st.outside;
+        return `${segKey(st.a, st.b)} outside ${out}`;
+      })
+      .sort();
+
+  for (const name of Object.keys(FIXTURES)) {
+    describe(name, () => {
+      it('has the same rooms and outer outlines', async () => {
+        const { split, whole } = await forms(name);
+        expect(whole.data.walls.length).toBeLessThan(split.data.walls.length);
+        for (const l of split.data.levels) {
+          const rooms = (s: PlanStore): string[] => s.rooms(l.id).map((r) => `${r.id} ${r.area.toFixed(3)} ${polyKey(r.center)} | ${polyKey(r.inner)}`).sort();
+          expect(rooms(whole)).toEqual(rooms(split));
+          expect(rooms(split).length).toBeGreaterThan(0);
+          const outer = (s: PlanStore): string[] => s.footprints(l.id).map((p) => polyKey(p)).sort();
+          expect(outer(whole)).toEqual(outer(split));
+        }
+      });
+
+      it('has the same wall stretches with the same rooms beside them, and the same exterior stretches', async () => {
+        const { split, whole } = await forms(name);
+        for (const l of split.data.levels) {
+          expect(stretchKeys(whole, l.id)).toEqual(stretchKeys(split, l.id));
+          expect(exteriorKeys(whole, l.id)).toEqual(exteriorKeys(split, l.id));
+          // Split at every T, the store lists the exterior walls the midpoint test did.
+          expect(split.exteriorWalls(l.id).map((w) => w.id)).toEqual(midpointExterior(split, l.id));
+          // Every room edge is a stretch of its wall in both forms.
+          for (const s of [split, whole]) {
+            for (const r of s.rooms(l.id)) {
+              for (const e of r.edges) expect(s.wallStretches(l.id).get(e.wallId)!.some((st) => st.s0 === e.s0 && st.s1 === e.s1 && st[e.side] === r)).toBe(true);
+            }
+          }
+        }
+      });
+
+      it('has T stems in the whole form exactly where hosts were merged, none split', async () => {
+        const plan = FIXTURES[name]();
+        const joints = mergeAtTees(clone(plan)).map((m) => {
+          const w = plan.walls.find((x) => x.id === m.droppedId)!;
+          return `${w.levelId} ${ptKey(w.a)}`;
+        });
+        const { split, whole } = await forms(name);
+        const tees: string[] = [];
+        for (const l of whole.data.levels) {
+          expect(split.teeStems(l.id).size).toBe(0);
+          for (const [hostId, stems] of whole.teeStems(l.id)) {
+            const host = whole.wall(hostId)!;
+            for (const t of stems) {
+              tees.push(`${l.id} ${ptKey(t.p)}`);
+              const stem = whole.wall(t.stemId)!;
+              expect(dist(stem[t.stemEnd], t.p)).toBeLessThan(0.5);
+              expect(dist(add(host.a, scale(norm(sub(host.b, host.a)), t.s)), t.p)).toBeLessThan(1e-6);
+              const far = stem[t.stemEnd === 'a' ? 'b' : 'a'];
+              const c = (host.b.x - host.a.x) * (far.y - host.a.y) - (host.b.y - host.a.y) * (far.x - host.a.x);
+              expect(t.side).toBe(c > 0 ? 'left' : 'right');
+              expect(t.half).toBe(stem.thickness / 2);
+              // Split, the stem and two pieces of the host end there.
+              expect(split.wallsOn(l.id).filter((w) => dist(w.a, t.p) < 0.5 || dist(w.b, t.p) < 0.5).length).toBeGreaterThanOrEqual(3);
+            }
+          }
+        }
+        expect([...new Set(tees)].sort()).toEqual([...new Set(joints)].sort());
+      });
+
+      it('keeps every door and window where it was', async () => {
+        const { split, whole } = await forms(name);
+        const where = (s: PlanStore): string[] =>
+          s.data.openings
+            .map((o) => {
+              const w = s.wall(o.wallId)!;
+              const u = norm(sub(w.b, w.a));
+              const c = add(w.a, scale(u, o.offset));
+              return `${o.id} ${ptKey(c)} ${o.width} ${o.hingeAtB ? 'B' : 'A'}${o.swingRight ? 'R' : 'L'} ${ptKey(u)}`;
+            })
+            .sort();
+        expect(where(whole)).toEqual(where(split));
+      });
+    });
+  }
+
+  it('merges every piece of a host split only at T points, and nothing else', () => {
+    const counts = Object.fromEntries(
+      Object.entries(FIXTURES).map(([k, b]) => {
+        const plan = b();
+        return [k, `${plan.walls.length} -> ${wholeForm(plan).walls.length}`];
+      }),
+    );
+    expect(counts).toEqual({ sample: '21 -> 10', ell: '14 -> 8', garage: '12 -> 8', deck: '13 -> 9', twoFloor: '22 -> 14', raked: '9 -> 7' });
+  });
+
+  it('keeps a crossing split, and pieces whose tops differ apart', () => {
+    const two = wholeForm(twoFloorPlan());
+    expect(two.walls.filter((w) => w.levelId === 'L1' && (dist(w.a, P(240, 180)) < 0.5 || dist(w.b, P(240, 180)) < 0.5))).toHaveLength(4);
+    type Raked = Wall & { heightB?: number };
+    const raked = wholeForm(rakedPlan());
+    const top = raked.walls.find((w) => w.a.y === 0 && w.b.y === 0) as Raked;
+    expect([top.a, top.b, top.height, top.heightB]).toEqual([P(0, 0), P(240, 0), 96, 144]);
+    expect(raked.walls.filter((w) => w.a.y === 180 && w.b.y === 180).map((w) => w.height)).toEqual([96, 120]);
+    // Split, the raked top's pieces slope on from one to the next.
+    const split = rakedPlan().walls.filter((w) => w.a.y === 0 && w.b.y === 0) as Raked[];
+    expect(split.map((w) => [w.a.x, w.b.x, w.height, w.heightB]).sort((m, n) => m[0]! - n[0]!)).toEqual([
+      [0, 120, 96, 120],
+      [120, 180, 120, 132],
+      [180, 240, 132, 144],
+    ]);
+  });
+
+  it('moves painted faces, wall material regions and dimension points to the whole wall', () => {
+    const plan = garagePlan();
+    const whole = wholeForm(plan);
+    const right = whole.walls.find((w) => w.a.x === 480 && w.b.x === 480 && w.a.y === 0)!;
+    expect(right.b).toEqual(P(480, 360));
+    expect(Object.keys(whole.materials).filter((k) => k.endsWith(':left'))).toEqual([`${right.id}:left`]);
+    expect(whole.wallRegions).toEqual([expect.objectContaining({ wallId: right.id, side: 'right', s0: 318, s1: 342 })]);
+    const resolved = (d: PlanData): string[] => {
+      const world = buildAnchorWorld(d, 'L1');
+      return d.dimensions![0].anchors!.map((an) => ptKey(resolveAnchor(world, an!)!));
+    };
+    expect(resolved(whole)).toEqual(resolved(plan));
+    expect(resolved(whole)).toEqual([ptKey(P(483, 36)), ptKey(P(483, 336))]);
+    expect(whole.dimensions![0].anchors!.every((an) => an?.k === 'wpt' && an.w === right.id)).toBe(true);
+  });
+});
+
+describe('geometry keys for comparing the forms', () => {
+  it('compare polygons from any start, and runs however they were cut', () => {
+    expect(polyKey([P(0, 0), P(10, 0), P(10, 10)])).toBe(polyKey([P(10, 10), P(0, 0), P(10, 0)]));
+    expect(polyKey([P(0, 0), P(5, 0), P(10, 0), P(10, 10)], { collinear: false })).toBe(polyKey([P(0, 0), P(10, 0), P(10, 10)]));
+    expect(segKey(P(0, 0), P(1, 2))).toBe(segKey(P(1, 2), P(0, 0)));
+    const joined = joinSegments([
+      { a: P(0, 0), b: P(120, 0) },
+      { a: P(240, 0), b: P(120, 0) },
+      { a: P(300, 0), b: P(360, 0) },
+      { a: P(0, 10), b: P(0, 50) },
+    ]);
+    expect(sortedKeys(joined)).toEqual(
+      sortedKeys([
+        { a: P(0, 0), b: P(240, 0) },
+        { a: P(300, 0), b: P(360, 0) },
+        { a: P(0, 10), b: P(0, 50) },
+      ]),
+    );
+  });
+
+  it('gives feature code a running app around a fixture store', async () => {
+    const { whole } = await bothForms(ellPlan, { registries: false });
+    const app = fixtureApp(whole);
+    expect(app.store).toBe(whole);
+    expect(app.levelId).toBe('L1');
+    expect(app.editor.zoom).toBe(1);
+    expect(getApp()).toBe(app);
   });
 });
