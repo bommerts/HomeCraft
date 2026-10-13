@@ -14,18 +14,22 @@ import { createTestEditor, type TestEditor } from '../../core/editor-test-env';
 import { editTools, runEditTool } from '../../core/edit-tools';
 import { installEditTools } from '../../core/edit-tools-builtin';
 import type { Vec2 } from '../../core/geometry';
-import { autoMergeOn, emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, reverseWall, splitWall, type Opening, type PlanData, type Wall } from '../../core/model';
+import { autoMergeOn, clone, emptyPlan, mergeCollinearWalls, PlanStore, requestWallMerge, reverseWall, splitWall, type Opening, type PlanData, type Wall } from '../../core/model';
 import { commands, entityTypes, features, type Field } from '../../core/registry';
+import { ptKey } from '../../core/tee-fixtures';
 import { sectionsFor } from '../../core/ui/panels';
 import type { DimAnchor } from '../annotations/types';
 import type { CornerTrim } from '../moldings/corner-trim';
 import type { StoredMember } from '../framing/objects';
 import { dimPoints } from '../annotations/data';
+import { mullComponents } from '../door-window-library/mulled';
+import { sideInfo } from '../door-window-library/resolve';
 import { applyWallResize, dimWallResize } from '../annotations/dim-entity';
 import { roomFaceKey } from '../rooms/faces';
 import { importDefaults, resetSettings } from '../templates/defaults-ui';
 import { moveWallEnd } from './anchors';
 import { resizedEnds } from './data';
+import { wallFrame } from './pieces';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const wall = (id: string, a: Vec2, b: Vec2, extra: Partial<Wall> = {}): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96, ...extra });
@@ -591,6 +595,47 @@ describe('what features keep by wall id goes with the merged wall', () => {
       d.walls = [w];
       reverseWall(d, w);
       expect(w.lock, String(lock)).toBe(turned);
+    }
+  });
+
+  it('keeps a window’s exterior side on a wall turned around to merge', async () => {
+    /** Where the window (or a unit's component) is, and the plan direction its exterior faces. */
+    const outside = (t: TestEditor, o: Opening): string => {
+      const w = t.app.store.wall(o.wallId)!;
+      const { u, n, at } = wallFrame(w);
+      const E = sideInfo(t.app, o, w, u, n).E;
+      return `${ptKey(at(o.offset, 0))} ${Math.round(E * n.x) + 0},${Math.round(E * n.y) + 0}`;
+    };
+    const all = (t: TestEditor): string[] => t.app.store.data.openings.flatMap((o) => [outside(t, o), ...(o.mulled ? mullComponents(o).map((c) => outside(t, c)) : [])]).sort();
+    const box = [wall('o1', P(0, -120), P(240, -120)), wall('o2', P(240, -120), P(240, 120)), wall('o3', P(240, 120), P(0, 120)), wall('o4', P(0, 120), P(0, -120))];
+    const unit: Opening = {
+      id: 'unit',
+      wallId: 'w2',
+      kind: 'window',
+      offset: 30,
+      width: 50,
+      height: 48,
+      sill: 36,
+      mulled: {
+        components: [
+          { x: 0, kind: 'window', style: 'casement', width: 24, height: 48, sill: 36 },
+          { x: 26, kind: 'window', style: 'casement', width: 24, height: 48, sill: 36, reverseSides: true },
+        ],
+      },
+    } as Opening;
+    // w2 runs from 240 back to 120, head to head with w1 (0..120): turned around to merge. Free-standing (no rooms), between
+    // two rooms, and as the outer wall of a room below it (where the rooms decide the exterior side).
+    for (const where of ['free', 'between', 'outer'] as const) {
+      const d = emptyPlan();
+      const y = where === 'outer' ? -120 : 0;
+      d.walls = [...(where === 'free' ? [] : box.filter((w) => where === 'between' || w.id !== 'o1')), wall('w1', P(0, y), P(120, y)), wall('w2', P(240, y), P(120, y))];
+      if (where !== 'free') d.roomTags = [{ id: 'r1', levelId: 'L1', at: P(120, 60) }, ...(where === 'between' ? [{ id: 'r2', levelId: 'L1', at: P(120, -60) }] : [])];
+      d.openings = [{ id: 'win', wallId: 'w2', kind: 'window', offset: 80, width: 30, height: 48, sill: 36 }, clone(unit)];
+      const t = await editor('select', d);
+      const before = all(t);
+      t.app.store.commit((x) => requestWallMerge(x, 'L1', P(120, y)));
+      expect(t.app.store.wall('w2'), where).toBeUndefined();
+      expect(all(t), where).toEqual(before);
     }
   });
 
