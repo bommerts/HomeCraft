@@ -279,7 +279,9 @@ tex('roof-metal-white', 'White Metal Roof', 'standing-seam', seam('#e8e8e4'), [4
 tex('roof-tile-clay', 'Clay Barrel Tile', 'barrel-tile', { color: '#b45f3c', color2: '#c88050', seed: 239 }, [48, 48], 0.8, { bump: 0.8 });
 tex('roof-slate', 'Slate Roof', 'slate', { color: '#55595e', rows: 8, cols: 4, seed: 241 }, [48, 48], 0.7, { bump: 0.6 });
 tex('roof-shake-cedar', 'Cedar Shake Roof', 'cedar-shake', { color: '#9a6e4a', color2: '#6a482d', rows: 6, weathered: 0.2, seed: 243 }, [48, 60], 0.9, { bump: 0.8 });
-solid('roof-membrane-white', 'White Roof Membrane', '#eeeeea', 0.6);
+solid('roof-membrane-white', 'White Roof Membrane (TPO)', '#eeeeea', 0.6);
+solid('roof-membrane-black', 'Black Rubber Membrane (EPDM)', '#2c2d2f', 0.85);
+tex('roof-gravel', 'Built-Up Roof with Gravel', 'gravel', { color: '#a49d90', palette: ['#b3ab9d', '#8e877b', '#c4bcae', '#7b766d'], cells: 120, seed: 245 }, [24, 24], 0.95, { bump: 0.7 });
 
 // ---------------------------------------------------------------------------
 group('Concrete & Paving');

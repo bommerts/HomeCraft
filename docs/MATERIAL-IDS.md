@@ -27,7 +27,7 @@ Siding: siding-lap-white, siding-lap-gray, siding-lap-blue, siding-lap-sage, sid
 Masonry: brick-red, brick-brown, brick-white, brick-painted-white, block-concrete
 Roofing: roof-shingle-charcoal, roof-shingle-weathered, roof-shingle-brown, roof-shingle-black,
   roof-metal-black, roof-metal-red, roof-metal-galvalume, roof-metal-green, roof-tile-clay, roof-slate,
-  roof-shake-cedar
+  roof-shake-cedar, roof-membrane-white, roof-membrane-black, roof-gravel
 Ground & paving: concrete, concrete-broom, concrete-stamped, asphalt, pavers-brick, pavers-gray, flagstone,
   gravel, mulch, dirt, sand, ground-grass, water
 Metals: metal-brushed, metal-stainless, metal-chrome, metal-black, metal-bronze, metal-brass, metal-copper,

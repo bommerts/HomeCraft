@@ -15,7 +15,7 @@ import { isRaked } from '../walls/data';
 import { planArea, planeArea } from './analysis';
 import { planeHeights, runOf, setPlaneHeight, setPlaneOverhang, setPlanePitch, type HeightKind, type HeightLock } from './planeedit';
 import { editPlane, findPlane } from './planes';
-import { pitchField, pitchText, planeSettings, roofSettings, verticalThickness, type RoofPlaneOptions } from './types';
+import { pitchField, pitchText, planeSettings, roofingFor, roofSettings, verticalThickness, type RoofPlaneOptions } from './types';
 
 /** The lock (pivot) for height and pitch edits; Chief remembers it while the program runs. */
 let lock: HeightLock = 'baseline';
@@ -224,7 +224,7 @@ function sectionsFor(app: App, p: RoofPlane): PropSection[] {
         {
           kind: 'material',
           label: 'Roofing',
-          value: d.materials[surfaceKey] ?? p.material ?? rs.roofMaterial,
+          value: d.materials[surfaceKey] ?? p.material ?? roofingFor(rs, p.pitch),
           set: (v) =>
             app.store.commit((x) => {
               if (v) x.materials[surfaceKey] = v;

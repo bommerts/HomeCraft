@@ -395,6 +395,7 @@ registerDefaultsSection({
       { kind: 'length', label: 'Roof thickness', value: rs.roofThickness, min: 1, set: (v) => set((d) => (d.settings.roofThickness = v)) },
       { kind: 'length', label: 'Rafter depth', value: rs.rafterDepth, min: 3.5, set: (v) => set((d) => (d.settings.rafterDepth = v)) },
       { kind: 'material', label: 'Roofing', value: rs.roofMaterial, set: (v) => set((d) => (d.settings.roofMaterial = v ?? 'roof-shingle-charcoal')) },
+      { kind: 'material', label: 'Low-slope roofing (under 2/12)', value: rs.lowSlopeMaterial, set: (v) => set((d) => (d.settings.roofLowSlopeMaterial = v ?? 'roof-membrane-white')) },
       { kind: 'length', label: 'Fascia height', value: rs.fasciaHeight, min: 1, set: (v) => set((d) => (d.settings.fasciaHeight = v)) },
       { kind: 'checkbox', label: 'Boxed eaves', value: rs.soffit === 'boxed', set: (v) => set((d) => (d.settings.soffit = v ? 'boxed' : 'sloped')) },
       { kind: 'checkbox', label: 'Gutters', value: rs.gutters, set: (v) => set((d) => (d.settings.gutters = v)) },

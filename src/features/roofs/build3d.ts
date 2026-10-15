@@ -15,7 +15,7 @@ import { wallHooks, type WallProfilePoint } from '../walls/index';
 import { analyzeRoof, ccwOutline, type LineKind, type RoofLine, type WallSpan } from './analysis';
 import { GeoBuilder, at, v3, type V3 } from './mesh';
 import { clipHalfPlane, insideOrOn, lineInside } from './poly';
-import { planeSettings, roofRaise, roofSettings, type RoofSettings } from './types';
+import { planeSettings, roofingFor, roofRaise, roofSettings, type RoofSettings } from './types';
 
 export const ROOF_LAYER = 'roof';
 export const TRIM_LAYER = 'roof-trim';
@@ -1099,7 +1099,7 @@ export function buildRoofs(ctx: Build3DContext): void {
     const fasciaKey = `${plane.id}:fascia`;
     const owner = plane.dormerId ?? plane.id;
     const mats: SlabMats = {
-      top: ctx.mat(topKey, plane.material ?? rs.roofMaterial),
+      top: ctx.mat(topKey, plane.material ?? roofingFor(rs, plane.pitch)),
       soffit: ctx.mat(`${owner}:soffit`, rs.soffitMaterial),
       fascia: ctx.mat(`${owner}:fascia`, rs.fasciaMaterial),
       topKey,
@@ -1128,7 +1128,7 @@ export function buildRoofs(ctx: Build3DContext): void {
     const B = line.planes[1];
     if (!settingsOf.get(A)?.ridgeCaps && (!B || !settingsOf.get(B)?.ridgeCaps)) continue;
     const gb = new GeoBuilder(true);
-    buildRidgeCap(gb, line, ctx.mat(`${A.id}:surface`, A.material ?? rs.roofMaterial), `${A.id}:surface`);
+    buildRidgeCap(gb, line, ctx.mat(`${A.id}:surface`, A.material ?? roofingFor(rs, A.pitch)), `${A.id}:surface`);
     const mesh = gb.mesh();
     if (mesh) ctx.add(mesh, { layer: ROOF_LAYER, ref: refOf(A), levelId: A.levelId, keepUVs: true });
   }

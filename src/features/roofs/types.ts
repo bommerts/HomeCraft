@@ -211,6 +211,8 @@ declare module '../../core/model' {
     roofShadowBoardHeight?: number;
     roofSupply?: Partial<RoofSupply>;
     roofFasciaMaterial?: string;
+    /** Roofing for planes flatter than LOW_SLOPE_PITCH (shingles aren't allowed there). */
+    roofLowSlopeMaterial?: string;
     roofSoffitMaterial?: string;
     roofGutterMaterial?: string;
     roofCeilingMaterial?: string;
@@ -275,6 +277,7 @@ export interface RoofSettings {
   shadowBoardHeight: number;
   supply: RoofSupply;
   fasciaMaterial: string;
+  lowSlopeMaterial: string;
   soffitMaterial: string;
   gutterMaterial: string;
   ceilingMaterial: string;
@@ -320,6 +323,7 @@ export const ROOF_OPTION_DEFAULTS = {
   shadowBoards: false,
   shadowBoardHeight: 3.5,
   fasciaMaterial: 'trim-white',
+  lowSlopeMaterial: 'roof-membrane-white',
   soffitMaterial: 'trim-white',
   gutterMaterial: 'trim-white',
   ceilingMaterial: 'paint-ceiling',
@@ -374,10 +378,23 @@ export function roofSettings(s: Partial<PlanSettings> | undefined): RoofSettings
       valleyFlashing: supply.valleyFlashing ?? SUPPLY_DEFAULTS.valleyFlashing,
     },
     fasciaMaterial: str(src.roofFasciaMaterial, D.fasciaMaterial),
+    lowSlopeMaterial: str(src.roofLowSlopeMaterial, D.lowSlopeMaterial),
     soffitMaterial: str(src.roofSoffitMaterial, D.soffitMaterial),
     gutterMaterial: str(src.roofGutterMaterial, D.gutterMaterial),
     ceilingMaterial: str(src.roofCeilingMaterial, D.ceilingMaterial),
   };
+}
+
+/**
+ * Below this pitch (rise in 12) a roof gets low-slope roofing: asphalt
+ * shingles need at least 2/12, so flat and near-flat roofs are membrane,
+ * rolled or built-up roofing instead.
+ */
+export const LOW_SLOPE_PITCH = 2;
+
+/** The roofing a new plane of this pitch gets: the low-slope material below 2/12. */
+export function roofingFor(rs: RoofSettings, pitch: number): string {
+  return pitch < LOW_SLOPE_PITCH ? rs.lowSlopeMaterial : rs.roofMaterial;
 }
 
 /** The settings that apply to one plane: the plan's, with the plane's own Options on top. */

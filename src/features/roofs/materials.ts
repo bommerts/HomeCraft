@@ -129,6 +129,10 @@ const FALLBACKS: MaterialDef[] = [
   { id: 'roof-tile-clay', name: 'Clay Barrel Tile', category: 'Roofing', color: '#b8653f', roughness: 0.85, texture: 'roofs-tiles', tile: [36, 36], bump: 0.8 },
   { ...shingle('roof-slate', 'Slate', '#556170', 11), tile: [24, 20] },
   { ...shingle('roof-shake-cedar', 'Cedar Shakes', '#8d6c4a', 12), tile: [30, 20] },
+  // Low-slope roofing (flat roofs); plain colours here, textured by the Materials feature.
+  { id: 'roof-membrane-white', name: 'White Roof Membrane (TPO)', category: 'Roofing', color: '#eeeeea', roughness: 0.6 },
+  { id: 'roof-membrane-black', name: 'Black Rubber Membrane (EPDM)', category: 'Roofing', color: '#2c2d2f', roughness: 0.85 },
+  { id: 'roof-gravel', name: 'Built-Up Roof with Gravel', category: 'Roofing', color: '#a49d90', roughness: 0.95 },
 ];
 
 // Only fill ids nobody registered yet (the Materials feature may load first or later).

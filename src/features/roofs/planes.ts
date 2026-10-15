@@ -16,7 +16,7 @@ import { registerEntityType, registerTool, type PropSection, type Tool, type Too
 import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { ROOF_COLOR } from './draw2d';
 import { ccw, distToSegment, insideOrOn } from './poly';
-import { pitchField, roofRaise, roofSettings, verticalThickness } from './types';
+import { pitchField, roofingFor, roofRaise, roofSettings, verticalThickness } from './types';
 
 /** Planes this module draws and edits (ceiling planes are the ceilings feature's). */
 export type PlaneKind = 'roof';
@@ -304,7 +304,7 @@ function planeTool(kind: PlaneKind, def: Pick<Tool, 'id' | 'label' | 'order' | '
       framing: rs.roofFraming,
       auto: false,
     };
-    if (isRoof) plane.material = rs.roofMaterial;
+    if (isRoof) plane.material = roofingFor(rs, pitch);
     app.store.commit((d) => {
       d.roofPlanes = [...(d.roofPlanes ?? []), plane];
     });

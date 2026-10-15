@@ -57,6 +57,7 @@ export function storeRoofSettings(s: Record<string, unknown>, f: RoofSettings): 
   s.roofShadowBoardHeight = f.shadowBoardHeight;
   s.roofSupply = { ...f.supply };
   s.roofFasciaMaterial = f.fasciaMaterial;
+  s.roofLowSlopeMaterial = f.lowSlopeMaterial;
   s.roofSoffitMaterial = f.soffitMaterial;
   s.roofGutterMaterial = f.gutterMaterial;
   s.roofCeilingMaterial = f.ceilingMaterial;
@@ -268,6 +269,7 @@ export function buildRoofPanels(f: BuildRoofForm, changed: () => void): PanelDef
         title: 'Materials',
         fields: [
           { kind: 'material', label: 'Roofing', value: f.roofMaterial, set: (v) => (f.roofMaterial = v ?? 'roof-shingle-charcoal') },
+          { kind: 'material', label: 'Low-Slope Roofing (under 2/12)', value: f.lowSlopeMaterial, set: (v) => (f.lowSlopeMaterial = v ?? 'roof-membrane-white') },
           { kind: 'material', label: 'Fascia', value: f.fasciaMaterial, set: (v) => (f.fasciaMaterial = v ?? 'trim-white') },
           { kind: 'material', label: 'Soffit', value: f.soffitMaterial, set: (v) => (f.soffitMaterial = v ?? 'trim-white') },
           { kind: 'material', label: 'Gutter', value: f.gutterMaterial, set: (v) => (f.gutterMaterial = v ?? 'trim-white') },

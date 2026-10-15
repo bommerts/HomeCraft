@@ -1,5 +1,5 @@
 // Materials list lines for roofs (category Roofing / Exterior Trim):
-// shingles and underlayment by the square (+10% waste), drip edge, ridge and
+// shingles and underlayment by the square (+10% waste), low-slope roofing, drip edge, ridge and
 // hip cap, valley flashing, gutters and downspouts, fascia, soffit, skylights.
 
 import { polygonArea } from '../../core/geometry';
@@ -8,7 +8,7 @@ import { analyzeRoof, lineLength, planArea, planeArea } from './analysis';
 import { downspoutSpots, gutterRuns, wallSpans } from './build3d';
 import { formatLength } from '../../core/units';
 import { regionsOf } from './poly';
-import { planeSettings, roofRaise, roofSettings } from './types';
+import { LOW_SLOPE_PITCH, planeSettings, roofRaise, roofSettings } from './types';
 
 const SQ = 144 * 100;
 const round = (x: number, step = 1): number => Math.round(Math.ceil(x / step - 1e-9) * step * 100) / 100;
@@ -22,11 +22,22 @@ registerEstimator({
     const rs = roofSettings(d.settings);
     const { lines } = analyzeRoof(planes, wallSpans(app.store));
     const out: EstimateLine[] = [];
-    const surface = planes.reduce((s, p) => s + planeArea(p), 0);
     const len = (kinds: string[]): number => lines.filter((l) => kinds.includes(l.kind)).reduce((s, l) => s + lineLength(l), 0) / 12;
-    const squares = (surface * 1.1) / SQ;
-    out.push({ category: 'Roofing', item: 'Roofing, by the square (incl. 10% waste)', code: 'roofing-sq', qty: round(squares, 1 / 3), unit: 'sq', unitCost: 135, notes: `${Math.round(surface / 144)} sf of roof surface` });
-    out.push({ category: 'Roofing', item: 'Synthetic underlayment (incl. 10% waste)', code: 'roof-underlayment-sq', qty: round(squares, 1 / 3), unit: 'sq', unitCost: 28 });
+    // Steep-slope roofing (shingles, metal, tile) goes over underlayment;
+    // flat and near-flat planes get low-slope roofing instead.
+    const steep = planes.filter((p) => p.pitch >= LOW_SLOPE_PITCH).reduce((s, p) => s + planeArea(p), 0);
+    const low = planes.filter((p) => p.pitch < LOW_SLOPE_PITCH).reduce((s, p) => s + planeArea(p), 0);
+    if (steep > 0) {
+      const squares = (steep * 1.1) / SQ;
+      out.push({ category: 'Roofing', item: 'Roofing, by the square (incl. 10% waste)', code: 'roofing-sq', qty: round(squares, 1 / 3), unit: 'sq', unitCost: 135, notes: `${Math.round(steep / 144)} sf of roof surface` });
+      out.push({ category: 'Roofing', item: 'Synthetic underlayment (incl. 10% waste)', code: 'roof-underlayment-sq', qty: round(squares, 1 / 3), unit: 'sq', unitCost: 28 });
+    }
+    if (low > 0) {
+      const squares = (low * 1.1) / SQ;
+      const gravel = planes.some((p) => p.pitch < LOW_SLOPE_PITCH && (p.material ?? rs.lowSlopeMaterial) === 'roof-gravel');
+      const item = gravel ? 'Built-up roofing with gravel, by the square (incl. 10% waste)' : 'Low-slope roofing membrane, by the square (incl. 10% waste)';
+      out.push({ category: 'Roofing', item, code: 'roofing-low-slope-sq', qty: round(squares, 1 / 3), unit: 'sq', unitCost: gravel ? 260 : 190, notes: `${Math.round(low / 144)} sf of roof under 2/12` });
+    }
     // Build Roof > Options > Supply decides which of these are listed [M p.832].
     const sup = rs.supply;
     const dripEave = sup.dripEdgeEave ? len(['eave']) : 0;

@@ -18,7 +18,7 @@ import { roofHeightAt, type RoofPlane } from '../../core/shared';
 import { isRaked } from '../walls/data';
 import { ccw, cleanPolygon, distToSegment, insideOrOn, offsetEdges, regionsOf, unionByEdges, unionPolygons, type Region } from './poly';
 import { straightSkeleton, type SkEdge, type SkFace } from './skeleton';
-import { roofRaise, roofSettings, verticalThickness, type BayRoof, type GableLine, type RoofPlaneOptions, type RoofSettings, type WallRoofDirectives } from './types';
+import { roofingFor, roofRaise, roofSettings, verticalThickness, type BayRoof, type GableLine, type RoofPlaneOptions, type RoofSettings, type WallRoofDirectives } from './types';
 
 export type EdgeKind = 'eave' | 'gable' | 'shed' | 'upper';
 
@@ -417,7 +417,7 @@ function planeFor(face: SkFace, edge: RoofEdge, outline: Vec2[], level: Level, r
     rafterDepth: rs.rafterDepth,
     framing: rs.roofFraming,
     auto: true,
-    material: rs.roofMaterial,
+    material: roofingFor(rs, pitch),
   };
 }
 
@@ -680,7 +680,7 @@ function returnDrafts(loop: RoofEdge[], walls: Wall[], level: Level, rs: RoofSet
       const options: RoofPlaneOptions = { gutters: !!ret.gutters };
       if (ret.shadowBoards !== undefined) options.shadowBoards = ret.shadowBoards;
       if (ret.ridgeCaps !== undefined) options.ridgeCaps = ret.ridgeCaps;
-      const common = { levelId: level.id, rafterDepth: rs.rafterDepth, framing: rs.roofFraming, auto: true, material: rs.roofMaterial, returnOf: wall.id } as const;
+      const common = { levelId: level.id, rafterDepth: rs.rafterDepth, framing: rs.roofFraming, auto: true, material: roofingFor(rs, pitch), returnOf: wall.id } as const;
       const hip = hipEnd && ret.sloping && s1 - D > s0;
       out.push({
         key: `${wall.id}_ret${key}`,
@@ -766,7 +766,7 @@ export function roofRegion(region: Region, level: Level, walls: Wall[], upper: V
       rafterDepth: rs.rafterDepth,
       framing: rs.roofFraming,
       auto: true,
-      material: rs.roofMaterial,
+      material: rs.lowSlopeMaterial,
     };
     const cut = edgeLoops.slice(1).map(off).filter((h) => Math.abs(polygonArea(h)) > 1);
     if (cut.length) plane.cutouts = cut;
