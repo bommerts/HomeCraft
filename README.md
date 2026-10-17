@@ -182,6 +182,10 @@ Plans save as `.house` files (JSON). Work is also autosaved between sessions.
 
 Lengths are stored in inches.
 
+## Authors
+
+Open 3D House Designer is written by [bommerts](https://github.com/bommerts).
+
 ## License
 
 Copyright (C) 2026 the Open 3D House Designer authors.
