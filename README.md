@@ -182,6 +182,17 @@ Plans save as `.house` files (JSON). Work is also autosaved between sessions.
 
 Lengths are stored in inches.
 
+## License
+
+Copyright (C) 2026 the Open 3D House Designer authors.
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+
 ## Trademarks
 
 Chief Architect is a trademark of Chief Architect, Inc. Open 3D House Designer
