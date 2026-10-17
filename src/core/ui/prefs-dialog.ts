@@ -1,4 +1,4 @@
-// The Preferences dialog, Chief style (docs/CHIEF-UI.md §8.4, [M p.123–155]):
+// The Preferences dialog, Chief style (docs/UI-REFERENCE.md §8.4, [M p.123–155]):
 // Chief's 25 panels in the list on the left (those we have nothing for are
 // greyed), our registerPrefsSection sections as group boxes in their panel,
 // OK / Cancel / Help. Preferences are global (not saved with a plan) and

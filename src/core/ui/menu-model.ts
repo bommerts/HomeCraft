@@ -1,4 +1,4 @@
-// Turns the Chief menu layout (chief-menus.ts) plus the live registries into
+// Turns the Chief menu layout (menu-bar.ts) plus the live registries into
 // a plain menu tree with labels, access keys, hotkeys, enabled/checked state
 // and icons, and a table of actions by item key. Both the HTML menu bar
 // (menus.ts) and the native Electron menu (native-menu.ts) render this tree,
@@ -7,7 +7,7 @@
 import type { App } from '../app';
 import { commands, sidePanels, tools, workspaceViews } from '../registry';
 import {
-  CHIEF_MENUS,
+  MENU_BAR,
   fallbackPath,
   GROUP_FALLBACK,
   isDynamicRef,
@@ -18,8 +18,8 @@ import {
   type ItemSpec,
   type MenuSpec,
   type TopSpec,
-} from './chief-menus';
-import { CHIEF_KEYMAP, formatKey, keysFor, normalizeKey, toElectronAccelerator } from './hotkeys';
+} from './menu-bar';
+import { DEFAULT_KEYMAP, formatKey, keysFor, normalizeKey, toElectronAccelerator } from './hotkeys';
 import { designedIcon } from './icons';
 
 /** Side-window toggles share their toolbar button's icon. */
@@ -299,7 +299,7 @@ export function unplacedItems(): { path: string[]; entry: FallbackEntry }[] {
 
 /** A mutable copy of the layout with the fallback items inserted. */
 export function layoutWithFallbacks(): TopSpec[] {
-  const tops: TopSpec[] = CHIEF_MENUS.map((t) => ({ ...t, items: cloneItems(t.items) }));
+  const tops: TopSpec[] = MENU_BAR.map((t) => ({ ...t, items: cloneItems(t.items) }));
   const extra = unplacedItems();
   if (!extra.length) return tops;
   const byMenu = new Map<MenuSpec[], FallbackEntry[]>();
@@ -431,7 +431,7 @@ export function resolveMenus(app: App, env: MenuEnv): ResolvedMenus {
       if (!st && keyText) {
         // A greyed placeholder does not advertise a key that another command answers to.
         bound ??= boundKeys();
-        if (bound.has(normalizeKey(CHIEF_KEYMAP[keyId]?.[0] ?? ''))) keyText = undefined;
+        if (bound.has(normalizeKey(DEFAULT_KEYMAP[keyId]?.[0] ?? ''))) keyText = undefined;
       }
       const node: MenuNode & { raw: string; keyText?: string } = {
         key,

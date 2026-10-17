@@ -1,5 +1,5 @@
 // Test helper: parity fixtures for whole walls at T-junctions. Only for
-// *.test.ts files (like ui/chief-test-env.ts).
+// *.test.ts files (like ui/ui-test-env.ts).
 //
 // Chief Architect X18 keeps a wall whole where another wall's end meets its
 // middle (a T-junction): only Add Break divides walls, and collinear walls of
@@ -599,7 +599,7 @@ export function drawnForm(builder: PlanBuilder): PlanData {
  */
 export async function bothForms(builder: PlanBuilder, opts: { registries?: boolean; drawn?: boolean } = {}): Promise<{ split: PlanStore; whole: PlanStore }> {
   if (opts.registries !== false) {
-    const { loadAllRegistries } = await import('./ui/chief-test-env');
+    const { loadAllRegistries } = await import('./ui/ui-test-env');
     await loadAllRegistries();
   }
   const plan = builder();

@@ -1,4 +1,4 @@
-// The Default Settings dialog, X18 style (docs/CHIEF-UI.md §8.3,
+// The Default Settings dialog, X18 style (docs/UI-REFERENCE.md §8.3,
 // [M p.101–102]): a Search field, a tree list of categories, Edit / Close /
 // Help. Double-click an item (or select it and click Edit, or press Enter)
 // to open its defaults dialog, itself paneled like a Specification dialog.

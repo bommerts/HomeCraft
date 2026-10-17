@@ -17,7 +17,7 @@ import { applyPlanStyle } from './plan-style';
 import { entityCenter, handleCursor, handleProviders, hideStacked, toolCursor, translateDrag, type PlanHandle } from './plan-handles';
 import { editPrefs, grayscale, handlePixels, isDarkColor, planInk, viewColors, withAlpha, type EditPrefs, type ViewColors } from './view-colors';
 import './ui/theme';
-import './chief-plan';
+import './opening-headers';
 import {
   catalog,
   drawers,
@@ -1177,7 +1177,7 @@ export class PlanEditor {
       return this.gestureActive;
     }
     // S held suspends Object Snaps (Chief): while hovering before a click, between
-    // the clicks of a chain and during a drag. S binds nothing else (chief-hotkeys
+    // the clicks of a chain and during a drag. S binds nothing else (key-router
     // RESERVED_HOLD); it is taken with a drawing tool, mid-gesture and while held
     // (autorepeat), so it never reaches the router. Idle in Select Objects it is
     // still held for a drag that starts while it is down.

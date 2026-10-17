@@ -1,4 +1,4 @@
-/* Chief Architect X18 interface theme (CHIEF-UI §10): light and dark tokens
+/* Chief Architect X18 interface theme (UI-REFERENCE §10): light and dark tokens
    for the chrome (menus, toolbars, dialogs, side windows, status bar) and the
    global base styles. theme.ts sets <html data-theme="light|dark">; the
    prefers-color-scheme block covers "Use System" before the script runs.

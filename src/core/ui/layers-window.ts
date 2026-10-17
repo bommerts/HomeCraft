@@ -17,7 +17,7 @@ import { newId, registerHeavyKey } from '../model';
 import { layers, registerDrawer, registerSidePanel, type Layer } from '../registry';
 import { formatLength } from '../units';
 import { popMenu } from './popmenu';
-import { activeViewType } from './chief-toolbars';
+import { activeViewType } from './toolbar-layout';
 import { planInventory, type Inventory, type LayerUse } from './plan-inventory';
 import { ITEM_LABELS } from '../../features/layout/model';
 import { currentSheet, editLayout, onLayoutState, selectedItem, selectItem } from '../../features/layout/state';

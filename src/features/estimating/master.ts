@@ -7,7 +7,7 @@
 // a plan or the preferences are read.
 
 import type { App } from '../../core/app';
-import { CHIEF_CATEGORIES } from './categories';
+import { ESTIMATE_CATEGORIES } from './categories';
 import { COST_NUMBER_KEYS, COST_TEXT_KEYS, ESTIMATE_UNITS, NO_SUPPLIER, type ColumnId, type CostEntry, type ListSpec, type ManualRow, type ReportRow, type SavedList } from './types';
 
 export const MASTER_PREF = 'estimatingMasterList';
@@ -85,7 +85,7 @@ export function defaultSpec(): ListSpec {
 export function sanitizeSpec(raw: unknown): ListSpec {
   const d = defaultSpec();
   if (!isObj(raw)) return d;
-  const cats = new Set<string>(CHIEF_CATEGORIES);
+  const cats = new Set<string>(ESTIMATE_CATEGORIES);
   const hiddenCategories = Array.isArray(raw.hiddenCategories) ? [...new Set(raw.hiddenCategories.filter((c): c is string => typeof c === 'string' && cats.has(c)))] : [];
   const columns: ListSpec['columns'] = [];
   if (Array.isArray(raw.columns)) {

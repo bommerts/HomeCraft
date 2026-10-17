@@ -1,4 +1,4 @@
-// The Status Bar (docs/CHIEF-UI.md §1.6), left to right: Active Status
+// The Status Bar (docs/UI-REFERENCE.md §1.6), left to right: Active Status
 // (hover help for buttons and menu items, else the active tool's hint, the
 // selection), Floor Level, Object Layer, Object Drawing Group, Coordinates,
 // View Window Size, Render Status. Which fields show is a preference
@@ -12,8 +12,8 @@
 import type { App } from '../app';
 import { layers as layerRegistry, workspaceViews } from '../registry';
 import { layersOf } from '../edit-tools-builtin';
-import { activeViewType } from './chief-toolbars';
-import { focusedView } from './chief-commands';
+import { activeViewType } from './toolbar-layout';
+import { focusedView } from './shell-commands';
 import { openContextMenu, setContextStatusSink } from './contextmenu';
 import { onDialogStackChange } from './dialog';
 import { currentSheet, onLayoutState, sheetIndex } from '../../features/layout/state';
@@ -47,7 +47,7 @@ export class StatusBar {
     const host = document.querySelector<HTMLElement>('#statusbar');
     if (!host) throw new Error('Missing #statusbar');
     this.host = host;
-    host.classList.add('chief-status');
+    host.classList.add('app-status');
     host.replaceChildren();
     const active = el('div', 'sb-active');
     this.help = el('span', 'sb-help');

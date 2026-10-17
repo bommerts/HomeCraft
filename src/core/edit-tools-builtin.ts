@@ -1,4 +1,4 @@
-// Chief Architect's Edit Toolbar tools (docs/CHIEF-UI.md §4.2-4.3), built on
+// Chief Architect's Edit Toolbar tools (docs/UI-REFERENCE.md §4.2-4.3), built on
 // the EntityType hooks every feature already provides (translate, rotate,
 // copy/paste, remove, open) plus thin wrappers around existing commands
 // (Change Hinge/Swing Side, Reverse Layers, room ceilings, Calculate

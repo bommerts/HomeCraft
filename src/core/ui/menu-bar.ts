@@ -1,4 +1,4 @@
-// The Chief Architect X18 menu bar as data (docs/CHIEF-UI.md §2): the twelve
+// The Chief Architect X18 menu bar as data (docs/UI-REFERENCE.md §2): the twelve
 // menus in Chief order, their submenus, item order, separators and labels,
 // with each item bound BY ID to our commands and tools. The HTML menu bar and
 // the native Electron menu are both generated from this table (menu-model.ts).
@@ -1027,7 +1027,7 @@ const HELP: MenuSpec[] = [
   I('&About Open 3D House Designer', 'help.about'),
 ];
 
-export const CHIEF_MENUS: readonly TopSpec[] = [
+export const MENU_BAR: readonly TopSpec[] = [
   { label: '&File', items: FILE },
   { label: '&Edit', items: EDIT },
   { label: '&Build', items: BUILD },
@@ -1197,7 +1197,7 @@ export function layoutRefs(): Set<string> {
       else if (s.kind === 'sub') walk(s.items);
     }
   };
-  for (const t of CHIEF_MENUS) walk(t.items);
+  for (const t of MENU_BAR) walk(t.items);
   for (const w of WINDOW_LIST_FALLBACK) out.add(w.ref);
   return out;
 }

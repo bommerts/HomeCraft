@@ -1,4 +1,4 @@
-// Chief Architect commands and tools we did not have yet (docs/CHIEF-UI.md
+// Chief Architect commands and tools we did not have yet (docs/UI-REFERENCE.md
 // §2 and §3.2 "MISSING (cheap)"): Zoom, Zoom In/Out, Undo Zoom, Fill Window
 // variants, Pan Window, Refresh Display, Rebuild 3D, View toggles for the
 // status bar and toolbars, Send to Layout, View File Information, Capture
@@ -19,7 +19,7 @@ import { scale, sub, type Vec2 } from '../geometry';
 import { breakPoint, wallClicked } from '../edit-tools-builtin';
 import { splitWall, type Wall } from '../model';
 import { commands, defaultsSections, entityTypes, registerCommand, registerTool, type SnapOptions, type SnapResult } from '../registry';
-import { activeViewType } from './chief-toolbars';
+import { activeViewType } from './toolbar-layout';
 import { openDefaultsSection } from './defaults-dialog';
 import { ICONS } from './icons';
 
@@ -128,9 +128,9 @@ function toggleSnap(app: App, k: SnapKind, label: string): void {
 
 /** Wrap the editor's snapping once so the three snap toggles apply to every tool. */
 export function installSnapToggles(app: App): void {
-  const ed = app.editor as unknown as { snap(p: Vec2, o?: SnapOptions): SnapResult; __chiefSnaps?: boolean };
-  if (ed.__chiefSnaps) return;
-  ed.__chiefSnaps = true;
+  const ed = app.editor as unknown as { snap(p: Vec2, o?: SnapOptions): SnapResult; __shellSnaps?: boolean };
+  if (ed.__shellSnaps) return;
+  ed.__shellSnaps = true;
   const orig = ed.snap.bind(app.editor);
   ed.snap = (p: Vec2, opts: SnapOptions = {}): SnapResult => {
     const o: SnapOptions = { ...opts };
@@ -276,7 +276,7 @@ registerCommand({
       title: 'Open 3D House Designer Help',
       width: '520px',
       body:
-        'The window works like Chief Architect: menus and two toolbar rows at the top (parent buttons open their child tools in the Child Tool Palette, or in a drop-down list), view tabs in the middle, side windows (Library Browser, Project Browser, Active Layer Display Options) at the sides, and the Edit Toolbar and status bar at the bottom.\n\n' +
+        'The window has menus and two toolbar rows at the top (parent buttons open their child tools in the Child Tool Palette, or in a drop-down list), view tabs in the middle, side windows (Library Browser, Project Browser, Active Layer Display Options) at the sides, and the Edit Toolbar and status bar at the bottom.\n\n' +
         'Select an object to see its Edit Toolbar; double-click it (or Ctrl+E) to open its Specification dialog. Double-click a toolbar button for its defaults. Esc cancels, or goes back to the previous tool. Tool Search (top right) finds any tool or command by name.',
       buttons: [
         { id: 'keys', label: 'Create Hotkey List' },
@@ -487,8 +487,8 @@ function chromeToggle(id: string, label: string, pref: string, cls: string): voi
 }
 
 const chromeAppliers: ((app: App) => void)[] = [];
-chromeToggle('view.statusBar', 'Status Bar', 'chiefShowStatusBar', 'chief-hide-statusbar');
-chromeToggle('view.toolbars', 'Toolbars', 'chiefShowToolbars', 'chief-hide-toolbars');
+chromeToggle('view.statusBar', 'Status Bar', 'showStatusBar', 'app-hide-statusbar');
+chromeToggle('view.toolbars', 'Toolbars', 'showToolbars', 'app-hide-toolbars');
 
 // ---------------------------------------------------------------------------
 // File menu
@@ -514,7 +514,7 @@ registerCommand({
       width: '380px',
       body: (el) => {
         const t = document.createElement('table');
-        t.className = 'chief-info-table';
+        t.className = 'app-info-table';
         for (const [k, v] of rows) {
           const tr = document.createElement('tr');
           const th = document.createElement('th');
@@ -563,7 +563,7 @@ registerCommand({
 });
 
 // ---------------------------------------------------------------------------
-// Hotkey-only commands (docs/CHIEF-UI.md §5.1): X18 runs these from its default
+// Hotkey-only commands (docs/UI-REFERENCE.md §5.1): X18 runs these from its default
 // hotkeys or a toolbar button the user adds; they have no menu item.
 
 // They share the icons of the closest buttons (as icons/index.ts does for the Edit Toolbar click modes).
@@ -648,7 +648,7 @@ function wallNear(app: App, p: Vec2): { wall: Wall; point: Vec2 } | null {
 let installed = false;
 
 /** Wire focus tracking, the Undo Zoom history for wheel zooms, the 3D mouse map and the saved View toggles. */
-export function installChiefCommands(app: App): void {
+export function installShellCommands(app: App): void {
   if (installed) return;
   installed = true;
   for (const apply of chromeAppliers) apply(app);

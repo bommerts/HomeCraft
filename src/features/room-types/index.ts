@@ -377,7 +377,7 @@ function labelDefaultFields(app: App): Field[] {
       label: 'Unspecified rooms',
       value: s.unspecified,
       options: [
-        { value: 'none', label: 'No label (Chief default)' },
+        { value: 'none', label: 'No label (default)' },
         { value: 'size', label: 'Show size only' },
       ],
       set: (v) => setLabelDefaults(app, (x) => (x.unspecified = v === 'size' ? 'size' : 'none')),

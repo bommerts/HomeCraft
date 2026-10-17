@@ -19,6 +19,12 @@ export const DEFAULT_PREFS: PrefsData = {
 
 const UNIT_SYSTEMS = ['ft-in', 'in', 'mm', 'cm', 'm'];
 
+/** Preference keys saved under an older name: [old, new]. */
+const RENAMED_KEYS: [string, string][] = [
+  ['chiefShowStatusBar', 'showStatusBar'],
+  ['chiefShowToolbars', 'showToolbars'],
+];
+
 export class LocalPrefs implements Prefs {
   readonly data: PrefsData;
   private listeners: (() => void)[] = [];
@@ -30,6 +36,11 @@ export class LocalPrefs implements Prefs {
       if (raw) stored = JSON.parse(raw) as Partial<PrefsData>;
     } catch {
       stored = {};
+    }
+    const raw = stored as Record<string, unknown>;
+    for (const [from, to] of RENAMED_KEYS) {
+      if (from in raw && !(to in raw)) raw[to] = raw[from];
+      delete raw[from];
     }
     this.data = { ...DEFAULT_PREFS, ...stored, recentFiles: [...(stored.recentFiles ?? [])] };
     if (!UNIT_SYSTEMS.includes(this.data.units)) this.data.units = 'ft-in';

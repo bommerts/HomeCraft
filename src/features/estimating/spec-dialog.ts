@@ -6,7 +6,7 @@
 
 import type { App } from '../../core/app';
 import { PaneledDialog } from '../../core/ui/paneled';
-import { CHIEF_CATEGORIES } from './categories';
+import { ESTIMATE_CATEGORIES } from './categories';
 import type { Scope } from './collect';
 import { COLUMNS } from './columns';
 import { computeRows, scopeLabel, updateSavedList } from './estimate';
@@ -77,12 +77,12 @@ export function openSpecDialog(app: App, view: MaterialsListView): void {
     box.setAttribute('role', 'group');
     box.setAttribute('aria-label', 'Categories');
     const hidden = new Set(spec.hiddenCategories);
-    for (const c of CHIEF_CATEGORIES) {
+    for (const c of ESTIMATE_CATEGORIES) {
       box.append(
         check(c, !hidden.has(c), (v) => {
           if (v) hidden.delete(c);
           else hidden.add(c);
-          spec.hiddenCategories = CHIEF_CATEGORIES.filter((x) => hidden.has(x));
+          spec.hiddenCategories = ESTIMATE_CATEGORIES.filter((x) => hidden.has(x));
         }),
       );
     }
@@ -93,7 +93,7 @@ export function openSpecDialog(app: App, view: MaterialsListView): void {
         dlg.refresh();
       }),
       btn('Clear All', () => {
-        spec.hiddenCategories = [...CHIEF_CATEGORIES];
+        spec.hiddenCategories = [...ESTIMATE_CATEGORIES];
         dlg.refresh();
       }),
     );
@@ -101,7 +101,7 @@ export function openSpecDialog(app: App, view: MaterialsListView): void {
   };
 
   const columnsPanel = (el: HTMLElement): void => {
-    el.append(h('p', 'cdlg-note', 'Checked columns display in this order. Count and Price always count toward Total; a hidden Extra, % Markup, Labor or Equipment column counts as 0, as in Chief.'));
+    el.append(h('p', 'cdlg-note', 'Checked columns display in this order. Count and Price always count toward Total; a hidden Extra, % Markup, Labor or Equipment column counts as 0.'));
     const wrap = h('div', 'est-spec-columns');
     const list = h('div', 'est-spec-list est-spec-collist');
     list.setAttribute('role', 'listbox');

@@ -1,4 +1,4 @@
-// The Edit Toolbar (docs/CHIEF-UI.md §1.5, §4): docked at the bottom of the
+// The Edit Toolbar (docs/UI-REFERENCE.md §1.5, §4): docked at the bottom of the
 // program window just above the Status Bar. Blank while nothing is
 // selected; otherwise the Edit Toolbar tools for the selection (core
 // common tools plus object-specific ones registered with registerEditTool /
@@ -10,10 +10,10 @@ import type { App } from '../app';
 import type { EntityRef } from '../drawing';
 import { editTools, editToolChecked, editToolEnabled, editToolsFor, runEditTool, type EditTool } from '../edit-tools';
 import { onEditModeChange } from '../edit-tools-builtin';
-import { activeViewType } from './chief-toolbars';
-import { focusedView, onFocusedViewChange } from './chief-commands';
-import { hotkeyText } from './chief-hotkeys';
-import { statusHelp } from './chief-ui';
+import { activeViewType } from './toolbar-layout';
+import { focusedView, onFocusedViewChange } from './shell-commands';
+import { hotkeyText } from './key-router';
+import { statusHelp } from './toolbar-wiring';
 import { openContextMenu } from './contextmenu';
 import { iconFor } from './icons';
 

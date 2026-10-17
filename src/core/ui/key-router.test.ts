@@ -1,4 +1,4 @@
-// The key router (chief-hotkeys.ts) on a real PlanEditor: Chief X18's default
+// The key router (key-router.ts) on a real PlanEditor: Chief X18's default
 // hotkeys by view, the hold-key gate during a mouse gesture, typed wall
 // lengths, Tab keeping the focus on the plan, the classic preset, and the
 // menu bar leaving a lone Alt tap during a drag alone.
@@ -10,18 +10,18 @@ import { createTestEditor, type TestEditor } from '../editor-test-env';
 
 const P = (x: number, y: number): { x: number; y: number } => ({ x, y });
 
-let router: typeof import('./chief-hotkeys');
+let router: typeof import('./key-router');
 let hk: typeof import('./hotkeys');
 let reg: typeof import('../registry');
 let editTools: typeof import('../edit-tools');
 
 beforeAll(async () => {
   await createTestEditor();
-  router = await import('./chief-hotkeys');
+  router = await import('./key-router');
   hk = await import('./hotkeys');
   reg = await import('../registry');
   editTools = await import('../edit-tools');
-  router.applyChiefKeymap(null);
+  router.applyDefaultKeymap(null);
 }, 60_000);
 
 interface KeyOpts {
@@ -120,7 +120,7 @@ function levelListeners(t: TestEditor): void {
   };
 }
 
-/** installChiefHotkeys on the harness app: `win` fires the window listeners it added, `altUp` an Alt keyup through them. */
+/** installHotkeys on the harness app: `win` fires the window listeners it added, `altUp` an Alt keyup through them. */
 function nativeAlt(t: TestEditor): { win: (type: string, e: object) => void; altUp: () => KeyboardEvent } {
   const g = globalThis as any;
   const added: { type: string; fn: (e: unknown) => void }[] = [];
@@ -130,7 +130,7 @@ function nativeAlt(t: TestEditor): { win: (type: string, e: object) => void; alt
     add(type, fn, opt);
   };
   try {
-    router.installChiefHotkeys(t.app);
+    router.installHotkeys(t.app);
   } finally {
     g.addEventListener = add;
   }
@@ -340,7 +340,7 @@ describe('Chief X18 hotkeys by view', () => {
     const t = await createTestEditor();
     addFloorAbove(t);
     levelListeners(t);
-    router.installChiefHotkeys(t.app);
+    router.installHotkeys(t.app);
     const floor1 = t.app.store.data.levels[0].id;
     const cancel = vi.fn();
     reg.registerTool({ id: 'test.chain', label: 'Chain', cancel } as never);
@@ -366,7 +366,7 @@ describe('Chief X18 hotkeys by view', () => {
     const t = await createTestEditor();
     addFloorAbove(t);
     levelListeners(t);
-    router.installChiefHotkeys(t.app);
+    router.installHotkeys(t.app);
     // App.select makes the floor of what it selects current (src/main.ts).
     const select = t.app.select;
     (t.app as any).select = (s: any) => {
@@ -397,7 +397,7 @@ describe('Chief X18 hotkeys by view', () => {
     const t = await createTestEditor();
     addFloorAbove(t);
     levelListeners(t);
-    router.installChiefHotkeys(t.app);
+    router.installHotkeys(t.app);
     (t.app as any).runCommand = (id: string) => reg.commands.get(id)?.run(t.app);
     const floor1 = t.app.levelId;
     const cadLines = (): string[] =>
@@ -439,7 +439,7 @@ describe('Chief X18 hotkeys by view', () => {
     const t = await createTestEditor();
     addFloorAbove(t);
     levelListeners(t);
-    router.installChiefHotkeys(t.app);
+    router.installHotkeys(t.app);
     const floor1 = t.app.levelId;
     let pressing = false;
     let made = 0;
@@ -594,7 +594,7 @@ describe('classic hotkey preset', () => {
   it('keeps only old keys that are not X18 keys, in the Floor Plan', async () => {
     const t = await createTestEditor();
     t.app.prefs.set('hotkeyPreset', 'classic');
-    router.applyChiefKeymap(t.app);
+    router.applyDefaultKeymap(t.app);
     try {
       expect(reg.tools.get('door')?.key).toBe('d');
       expect(reg.tools.get('wall')?.key).toBeUndefined(); // W is Draw Line
@@ -607,8 +607,8 @@ describe('classic hotkey preset', () => {
       // In a 3D view D moves the camera down.
       expect(router.commandForKey('D', '3d')).toBe('view3d.moveDown');
     } finally {
-      t.app.prefs.set('hotkeyPreset', 'chief');
-      router.applyChiefKeymap(t.app);
+      t.app.prefs.set('hotkeyPreset', 'default');
+      router.applyDefaultKeymap(t.app);
     }
     expect(reg.tools.get('door')?.key).toBeUndefined();
     expect(reg.commands.get('view.walk')?.key).toBeUndefined();

@@ -22,7 +22,7 @@ g.navigator ??= { platform: 'Win32' };
 
 type Registry = typeof import('../registry');
 type Model = typeof import('./menu-model');
-type Layout = typeof import('./chief-menus');
+type Layout = typeof import('./menu-bar');
 type Hotkeys = typeof import('./hotkeys');
 type Menus = typeof import('./menus');
 
@@ -40,10 +40,10 @@ beforeAll(async () => {
   await import('../catalog');
   await import('../editor2d');
   await import('../../features');
-  await import('./chief-commands');
+  await import('./shell-commands');
   reg = await import('../registry');
   model = await import('./menu-model');
-  layout = await import('./chief-menus');
+  layout = await import('./menu-bar');
   hk = await import('./hotkeys');
   menus = await import('./menus');
 }, 30000);
@@ -317,9 +317,9 @@ describe('hotkeys', () => {
 describe('key router', () => {
   const key = (k: string, code: string, mods: Partial<KeyboardEvent> = {}): KeyboardEvent =>
     ({ key: k, code, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods }) as KeyboardEvent;
-  let router: typeof import('./chief-hotkeys');
+  let router: typeof import('./key-router');
   beforeAll(async () => {
-    router = await import('./chief-hotkeys');
+    router = await import('./key-router');
   });
 
   it('parses shortcuts', () => {

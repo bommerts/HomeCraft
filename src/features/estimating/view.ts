@@ -11,7 +11,7 @@ import type { EntityRef, Field } from '../../core/registry';
 import { entityTypes } from '../../core/registry';
 import { isMetric } from '../../core/units';
 import { roomName } from '../rooms/index';
-import { CHIEF_CATEGORIES } from './categories';
+import { ESTIMATE_CATEGORIES } from './categories';
 import type { Scope } from './collect';
 import { COLUMNS, NUMERIC_COLUMNS } from './columns';
 import { displayUnit, formatMoney, formatQty, parseNumber, type Row } from './costing';
@@ -866,8 +866,8 @@ export class MaterialsListView {
     };
     let value = '';
     if (c === 'category') {
-      for (const cat of CHIEF_CATEGORIES) add(cat, cat);
-      if (!(CHIEF_CATEGORIES as readonly string[]).includes(r.category)) add(r.category, r.category);
+      for (const cat of ESTIMATE_CATEGORIES) add(cat, cat);
+      if (!(ESTIMATE_CATEGORIES as readonly string[]).includes(r.category)) add(r.category, r.category);
       value = r.category;
     } else if (c === 'unit') {
       for (const u of ESTIMATE_UNITS) add(u, u);

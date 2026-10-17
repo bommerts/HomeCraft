@@ -7,7 +7,7 @@
 // Pure, no DOM.
 
 import type { EntityRef, EstimateUnit } from '../../core/registry';
-import { categoryRank as chiefRank } from './categories';
+import { categoryRank as baseCategoryRank } from './categories';
 import { lookupOverride, resolvePrice, type PriceSource } from './prices';
 import type { ColumnId, CostEntry, EstimateSettings, ManualRow, ReportRow, TakeoffLine } from './types';
 
@@ -360,7 +360,7 @@ export function autoNotes(g: TakeoffLine[], opts: Pick<RowOptions, 'formatArea'>
 
 /** Chief's category order; anything else after them, General last. */
 export function categoryRank(category: string): number {
-  return chiefRank(category);
+  return baseCategoryRank(category);
 }
 
 export function compareCategories(a: string, b: string): number {

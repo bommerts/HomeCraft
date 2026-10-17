@@ -1,9 +1,9 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { loadAllRegistries } from './chief-test-env';
+import { loadAllRegistries } from './ui-test-env';
 
 type PC = typeof import('./plan-commands');
 type SP = typeof import('./spec-preview');
-type TB = typeof import('./chief-toolbars');
+type TB = typeof import('./toolbar-layout');
 let pc: PC;
 let sp: SP;
 let tb: TB;
@@ -12,7 +12,7 @@ beforeAll(async () => {
   await loadAllRegistries();
   pc = await import('./plan-commands');
   sp = await import('./spec-preview');
-  tb = await import('./chief-toolbars');
+  tb = await import('./toolbar-layout');
 });
 
 const close = (a: { x: number; y: number } | null, x: number, y: number): void => {

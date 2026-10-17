@@ -36,7 +36,7 @@ import type { PlacedObject, PlanStore } from './model';
 import { DEFAULT_EYE_HEIGHT, eyeHeightOf, gradeOf } from './shared';
 // --- Agent E: Chief 3D defaults (axes gizmo, selection bounding box in the Selection Line colour)
 import { viewColors } from './view-colors';
-import { AxesGizmo, boxOutline } from './view3d-chief';
+import { AxesGizmo, boxOutline } from './view3d-overlays';
 import { View3DNav } from './view3d-nav';
 
 registerLayer({ id: 'ground', name: 'Ground', group: 'Site', order: 0, has3d: true });

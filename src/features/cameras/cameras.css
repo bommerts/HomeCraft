@@ -10,7 +10,7 @@
   gap: 8px;
   max-width: calc(100% - 20px);
   padding: 3px 4px 3px 10px;
-  /* Flat, square, chrome-coloured (CHIEF-UI §10.1). */
+  /* Flat, square, chrome-coloured (UI-REFERENCE §10.1). */
   background: var(--chrome, #f0f0f0);
   border: 1px solid var(--chrome-border, #c8c8c8);
   border-radius: 0;

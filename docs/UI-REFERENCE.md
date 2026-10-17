@@ -1,10 +1,14 @@
-# Chief Architect X18 user interface: implementation specification
+# User interface reference
 
-This is the spec for making Open 3D House Designer **look, feel and work like
-Chief Architect Premier X18**. The rule is simple: if Chief does it a certain
-way, we copy it. Five developers will implement it in parallel (see
+This is the spec for the Open 3D House Designer interface. Its menus, toolbars,
+hotkeys and workflows follow the conventions of Chief Architect Premier X18,
+so that people who know that product feel at home. The icons, text and code are
+written for this project. Chief Architect is a trademark of Chief Architect, Inc.;
+this project is not affiliated with or endorsed by Chief Architect, Inc.
+
+The work is split into parallel pieces (see
 [§11](#11-implementation-split)). Every command, tool, tool group, side panel
-and workspace view we have today is placed somewhere in the Chief structure.
+and workspace view we have today is placed somewhere in this structure.
 [Appendix A](#appendix-a-every-registered-id-and-where-it-goes) lists all 351
 of them and was checked by a script against the live registries.
 
@@ -14,8 +18,8 @@ of them and was checked by a script against the live registries.
 
 | Tag | Meaning |
 |---|---|
-| **[M p.N]** | Read in the *Chief Architect Premier X18 Reference Manual*, page N (`pdf/chief-architect-x18-reference-manual.txt`). |
-| **[T]** | Read in the X18 *Tutorial Guide* (`pdf/x18-tutorial.txt`). Its "Hotkeys used in this chapter" boxes list some default hotkeys. |
+| **[M p.N]** | Read in the *Chief Architect Premier X18 Reference Manual*, page N. |
+| **[T]** | Read in the X18 *Tutorial Guide*. Its "Hotkeys used in this chapter" boxes list some default hotkeys. |
 | **[H]** | Read in X18's installed default hotkey file (`Hotkeys/UserHotkeys.xml`), joined by key with Chief's public default-hotkey list for the command names. The complete list of default keys (§5.1). |
 | **[N]** | Read in the X18 new-features list, changelog or update notes. |
 | **[I]** | **Inferred.** Not stated in the texts we have. It comes from familiarity with the Chief X-series UI (screenshots, earlier versions) or is a design decision made here. Check it against the running product when you can. Where an [I] item is a *decision* rather than a recollection, it says so. |
@@ -874,7 +878,7 @@ The behaviour is [M p.158–159].
 
 Do not edit 60 feature files.
 
-- **`src/core/ui/chief-toolbars.ts`** holds the layout:
+- **`src/core/ui/toolbar-layout.ts`** holds the layout:
   - Rows and configurations, as arrays of parent descriptors `{ id, label, icon, children: string[] /* tool or command ids */ }`, per view type (`plan`, `3d`, `layout`, `terrain`, `extended`).
   - Unknown ids are skipped with a console warning.
   - Tools whose `group` is not in any parent fall into the Extended configuration, so nothing disappears.
@@ -1023,7 +1027,7 @@ the tutorial confirm many of them ([M], [T]). Chief has **many single-letter
 defaults** (W Draw Line, Q Roof Plane, T Soffit, the 3D camera letters...);
 an earlier version of this section said it had none, which was wrong.
 
-Our keymap is `CHIEF_KEYMAP` in `core/ui/hotkeys.ts`. An id nobody has
+Our keymap is `DEFAULT_KEYMAP` in `core/ui/hotkeys.ts`. An id nobody has
 registered yet keeps its key reserved and shows greyed in the menus with
 its hotkey. *Where* is Chief's "Tool Available In": keys of tools and Edit
 Toolbar actions work where the tool or action does; the others work in
@@ -1251,9 +1255,9 @@ X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 
 ### 5.3 Keymap implementation
 
-- **`src/core/ui/hotkeys.ts`** holds the data: `CHIEF_KEYMAP` (`{ [commandToolOrEditToolId]: string[] }`, the first key is the one shown), `SILENT_KEYS`, `KEY_SCOPES` (`plan`, `3d`, `layout`, or `model` = plan and 3D), `X18_RESERVED_KEYS` (every X18 key plus the six unnamed ones), key parsing (`parseShortcut`, `eventKey`: physical keys, so \` [ ] \\ and Num + / Num - work on any layout; ~ is Shift+\`; an IME or dead key on those keys, such as 半角/全角, runs nothing), display text (Del, Num +, ~) and Electron accelerators. The menus, the Tool Search results, the Edit Toolbar and the tooltips read their hotkey text from here. A command's or tool's own `key` is shown and bound only when it is not an X18 key.
-- **`src/core/ui/chief-hotkeys.ts`** is the one key router, `routeKey`, which the shell calls for every keydown that is not typed into a field: the walk-through's keys; the workspace view's `keyDown`; the active plan tool's `keyDown` (only while the Floor Plan is the active view: typed lengths, Tab / Enter = Enter Coordinates); the hold-key gate (`editor.gestureActive`); `resolveKey`; Tab never leaves the plan or 3D view; then the editor's editing keys (Esc, Del, arrows).
-- **`resolveKey`** walks the keymap, the silent keys, commands' own keys, then the classic preset's tool keys (plan) and workspace view keys. A command runs if it is enabled; a tool if it is available in the view (every tool in the plan, tools whose `views` include '3d' in 3D views, only Select Objects elsewhere); an Edit Toolbar id if it applies to the selection and is enabled. A registered id that does not apply falls through to the next id on the same key (Shift+M, W, 3); an id bound in the view that cannot run now still takes the key. A held key runs once, except camera moves, zoom and undo. AltGr never runs a Ctrl+Alt key. Every floor change calls the active tool's `cancel` (`installChiefHotkeys` listens to `App.onLevelChange`), whatever changed the floor: Shift+N / Shift+M, Build New Floor, Change Floor/Reference, the toolbar's floor list or the Project Browser. A wall chain never continues on another floor. Without a `cancel`, a Select drag is dropped, an Edit Toolbar click mode (the CAD edit clicks and Join Roof Planes too) returns to Select Objects (it never reselects, and so never returns to, the floor left) and a tool with a button down gets Esc.
+- **`src/core/ui/hotkeys.ts`** holds the data: `DEFAULT_KEYMAP` (`{ [commandToolOrEditToolId]: string[] }`, the first key is the one shown), `SILENT_KEYS`, `KEY_SCOPES` (`plan`, `3d`, `layout`, or `model` = plan and 3D), `X18_RESERVED_KEYS` (every X18 key plus the six unnamed ones), key parsing (`parseShortcut`, `eventKey`: physical keys, so \` [ ] \\ and Num + / Num - work on any layout; ~ is Shift+\`; an IME or dead key on those keys, such as 半角/全角, runs nothing), display text (Del, Num +, ~) and Electron accelerators. The menus, the Tool Search results, the Edit Toolbar and the tooltips read their hotkey text from here. A command's or tool's own `key` is shown and bound only when it is not an X18 key.
+- **`src/core/ui/key-router.ts`** is the one key router, `routeKey`, which the shell calls for every keydown that is not typed into a field: the walk-through's keys; the workspace view's `keyDown`; the active plan tool's `keyDown` (only while the Floor Plan is the active view: typed lengths, Tab / Enter = Enter Coordinates); the hold-key gate (`editor.gestureActive`); `resolveKey`; Tab never leaves the plan or 3D view; then the editor's editing keys (Esc, Del, arrows).
+- **`resolveKey`** walks the keymap, the silent keys, commands' own keys, then the classic preset's tool keys (plan) and workspace view keys. A command runs if it is enabled; a tool if it is available in the view (every tool in the plan, tools whose `views` include '3d' in 3D views, only Select Objects elsewhere); an Edit Toolbar id if it applies to the selection and is enabled. A registered id that does not apply falls through to the next id on the same key (Shift+M, W, 3); an id bound in the view that cannot run now still takes the key. A held key runs once, except camera moves, zoom and undo. AltGr never runs a Ctrl+Alt key. Every floor change calls the active tool's `cancel` (`installHotkeys` listens to `App.onLevelChange`), whatever changed the floor: Shift+N / Shift+M, Build New Floor, Change Floor/Reference, the toolbar's floor list or the Project Browser. A wall chain never continues on another floor. Without a `cancel`, a Select drag is dropped, an Edit Toolbar click mode (the CAD edit clicks and Join Roof Planes too) returns to Select Objects (it never reselects, and so never returns to, the floor left) and a tool with a button down gets Esc.
 - The HTML menu bar opens a menu for Alt+letter only when that key is not a hotkey that can run in the active view (Alt+T tilts a 3D camera, Alt+L draws a leader line in plan), and never from a held key's auto-repeat (the router uses the repeats of a held hotkey). Alt pressed or released while a mouse button is held never focuses the bar; every pointer move re-reads the buttons, so a release that another listener stopped, or one let go outside the window, does not leave the bar thinking a drag goes on. Releasing Alt after an Alt or Ctrl+Alt hotkey (Alt+F2, Ctrl+Alt+V) is not a lone Alt tap either: the native menu bar never sees that release.
 - The native menu's accelerators are display only on Windows and Linux; macOS registers them itself, so there an item shows an accelerator only when it has Cmd or Alt.
 - Hold-keys (§5.1) are not commands. The editor handles them (`holdKeys` lists them).
@@ -1814,7 +1818,7 @@ against them.
 
 - **Owns:**
   - `src/core/ui/menus.ts` (MENU_ORDER, menu rendering, shortcut parsing)
-  - new `src/core/ui/chief-menus.ts` (§2 as data: the tree, order, separators, `→ id` bindings, disabled placeholders for MISSING items)
+  - new `src/core/ui/menu-bar.ts` (§2 as data: the tree, order, separators, `→ id` bindings, disabled placeholders for MISSING items)
   - new `src/core/ui/hotkeys.ts` (§5 keymap, user overrides, Customize Hotkeys dialog, Create Hotkey List)
   - new `src/core/ui/css/menus.css`
   - `electron/main.cjs`, `electron/preload.cjs` (native menu, IPC: `menu:set`, `menu:invoke`, `theme:set`)
@@ -1824,13 +1828,13 @@ against them.
   - the classic-keys preset;
   - the native menu on Windows/macOS and the HTML menu in the browser;
   - macOS app menu.
-- **Does not touch** `commands.ts`. Labels are overridden in `chief-menus.ts`, e.g. "Open…" → "Open Plan…".
+- **Does not touch** `commands.ts`. Labels are overridden in `menu-bar.ts`, e.g. "Open…" → "Open Plan…".
 
 ### 11.4 Agent B: toolbars, icons, Tool Search, Child Tool Palette, Edit Toolbar, contextual menus, status bar
 
 - **Owns:**
   - `src/core/ui/toolbar.ts`
-  - new `src/core/ui/chief-toolbars.ts` (§3 rows, configurations, parent families)
+  - new `src/core/ui/toolbar-layout.ts` (§3 rows, configurations, parent families)
   - new `src/core/ui/icons.ts` (all icons, light and dark)
   - new `src/core/ui/toolsearch.ts`, `toolpalette.ts` (renders into a side window from C), `edittoolbar.ts`, `contextmenu.ts`, `statusbar.ts`
   - new `src/core/edit-tools.ts` (registry + the common tools of §4.2)
@@ -1898,7 +1902,7 @@ against them.
 
 1. **Day 1:** contract stubs (§11.2) merged first by whoever finishes them. Each agent works behind them.
 2. **Acceptance:**
-   - Every id in Appendix A is reachable at its listed place, by menu, toolbar, Edit Toolbar, contextual menu or side window. A test can iterate the registries and query `chief-menus.ts`, `chief-toolbars.ts` and `edit-tools.ts`.
+   - Every id in Appendix A is reachable at its listed place, by menu, toolbar, Edit Toolbar, contextual menu or side window. A test can iterate the registries and query `menu-bar.ts`, `toolbar-layout.ts` and `edit-tools.ts`.
    - The default keymap equals §5.1.
    - Nothing in the UI says "Openings", "Interior", "Annotate", "Site" or "Split" as a top-level menu or layout button.
    - `npm test` and the existing integration tests still pass.

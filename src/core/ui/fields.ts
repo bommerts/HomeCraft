@@ -2,7 +2,7 @@
 // properties panel, tool settings and dialogs. Text inputs commit on Enter or
 // blur and revert on Esc; invalid input flashes and reverts.
 //
-// Chief-style behaviour (docs/CHIEF-UI.md §8.1):
+// Chief-style behaviour (docs/UI-REFERENCE.md §8.1):
 // - value fields accept one math operation (+ - * " /") [M p.20];
 // - fields marked with markNoChange() show "No Change" (multi-selection):
 //   text fields read "No Change" (typing N restores it), drop-downs get a

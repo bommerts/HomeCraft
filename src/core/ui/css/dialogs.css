@@ -1,4 +1,4 @@
-/* Chief Architect style dialogs (docs/CHIEF-UI.md §8, §10.1): grey Windows
+/* Chief Architect style dialogs (docs/UI-REFERENCE.md §8, §10.1): grey Windows
    dialogs, Segoe UI 9 pt, a title bar with ? and X, group boxes, tree lists
    on the left, 22–24 px field rows, OK / Cancel / Help at the bottom right.
    Colours come from the shared tokens (§10.1) with light fallbacks, so dark

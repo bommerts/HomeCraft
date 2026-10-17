@@ -1,4 +1,4 @@
-// The Chief Architect X18 toolbar layout as data (docs/CHIEF-UI.md §3):
+// The Chief Architect X18 toolbar layout as data (docs/UI-REFERENCE.md §3):
 // rows of toolbars per view type and Toolbar Configuration, each toolbar a
 // list of buttons (tool or command ids), parent buttons with their child
 // families, and a few controls (floor, saved plan view, view tab, Tool

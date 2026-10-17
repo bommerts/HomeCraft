@@ -3,7 +3,7 @@
 Features planned for Open 3D House Designer. The app is modelled on Chief
 Architect Premier X18: its feature set and its interface (menus, toolbars,
 specification dialogs, view tabs, side windows, hotkeys). See
-[docs/CHIEF-UI.md](docs/CHIEF-UI.md) for the interface specification.
+[docs/UI-REFERENCE.md](docs/UI-REFERENCE.md) for the interface specification.
 
 ## Done
 

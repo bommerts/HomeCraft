@@ -1,5 +1,5 @@
 // Pure logic behind the Chief-style Specification, Default Settings and
-// Preferences dialogs (docs/CHIEF-UI.md §8): math in fields, Number Style
+// Preferences dialogs (docs/UI-REFERENCE.md §8): math in fields, Number Style
 // formats, section → panel mapping, the Default Settings tree, the
 // Preferences panels and multi-selection "No Change" merging.
 

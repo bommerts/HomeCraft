@@ -1,4 +1,4 @@
-// The menu bar: Chief Architect X18's twelve menus (chief-menus.ts), rendered
+// The menu bar: Chief Architect X18's twelve menus (menu-bar.ts), rendered
 // as a Windows-style HTML menu bar in the browser, or as the real native menu
 // bar in the Electron desktop app (native-menu.ts). Exactly one is shown.
 //
@@ -10,12 +10,12 @@
 // to the drag (Chief's Alternate behaviour), never to the menu bar.
 //
 // Keyboard shortcut parsing lives in hotkeys.ts and is re-exported here; the
-// key router is chief-hotkeys.ts.
+// key router is key-router.ts.
 
 import type { App } from '../app';
-import { installChiefCommands } from './chief-commands';
-import { gestureActive, isTyping, resolveKey } from './chief-hotkeys';
-import { MENU_ORDER as CHIEF_MENU_ORDER } from './chief-menus';
+import { installShellCommands } from './shell-commands';
+import { gestureActive, isTyping, resolveKey } from './key-router';
+import { MENU_ORDER as MENU_BAR_ORDER } from './menu-bar';
 import { isDialogOpen } from './dialog';
 import { resolveMenus, type MenuEnv, type MenuNode } from './menu-model';
 import { NativeMenuBridge, nativeMenuApi } from './native-menu';
@@ -24,7 +24,7 @@ import './css/menus.css';
 export { eventKey, matchesShortcut, parseShortcut, shortcutsOf, type Shortcut } from './hotkeys';
 
 /** Top-level menus in Chief order (the single place to change the order). */
-export const MENU_ORDER: readonly string[] = CHIEF_MENU_ORDER;
+export const MENU_ORDER: readonly string[] = MENU_BAR_ORDER;
 
 // ---------------------------------------------------------------------------
 // The menu bar
@@ -78,7 +78,7 @@ export class MenuBar {
     private app: App,
     private host: HTMLElement,
   ) {
-    installChiefCommands(app);
+    installShellCommands(app);
   }
 
   /** True while a menu is open or the bar has keyboard focus. */
@@ -91,7 +91,7 @@ export class MenuBar {
     const api = nativeMenuApi();
     if (api) {
       // Desktop: the native menu bar replaces the HTML one.
-      document.documentElement.classList.add('chief-native-menubar');
+      document.documentElement.classList.add('app-native-menubar');
       this.host.replaceChildren();
       this.native ??= new NativeMenuBridge(this.app, api, menuEnv(true));
       this.native.refreshSoon();
@@ -99,7 +99,7 @@ export class MenuBar {
     }
     this.listen();
     this.close();
-    this.host.classList.add('chief-menubar');
+    this.host.classList.add('app-menubar');
     this.host.setAttribute('role', 'menubar');
     this.host.replaceChildren();
     this.topEls = [];

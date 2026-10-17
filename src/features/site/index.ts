@@ -46,7 +46,7 @@ registerSnapPoints({
 });
 
 // ---------------------------------------------------------------------------
-// Default Settings ▸ Terrain: Terrain · Driveways · Sidewalks · Plants · Fencing [CHIEF-UI §8.3]
+// Default Settings ▸ Terrain: Terrain · Driveways · Sidewalks · Plants · Fencing [UI-REFERENCE §8.3]
 
 export function setSiteDefault<K extends keyof SiteDefaults>(app: App, k: K, v: SiteDefaults[K]): void {
   app.store.commit((d) => {

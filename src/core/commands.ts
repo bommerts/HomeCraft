@@ -12,9 +12,9 @@ import { autoMergeOn, type PlanSettings } from './model';
 import { DEFAULT_PREFS } from './prefs';
 import { editTools } from './edit-tools';
 import { commands, entityTypes, registerCommand, registerDefaultsSection, registerPrefsSection, tools, type Field } from './registry';
-import { CHIEF_MENUS, type MenuSpec } from './ui/chief-menus';
+import { MENU_BAR, type MenuSpec } from './ui/menu-bar';
 import { openDefaults } from './ui/defaults-dialog';
-import { CHIEF_KEYMAP, formatKey, KEY_SCOPES, keysFor, type KeyScope } from './ui/hotkeys';
+import { DEFAULT_KEYMAP, formatKey, KEY_SCOPES, keysFor, type KeyScope } from './ui/hotkeys';
 import { resetDialogPlacements } from './ui/dialog';
 import { openPreferences as openPreferencesDialog } from './ui/prefs-dialog';
 // Specification dialogs: the Open Object command (edit.openObject), double-click in 3D, Enter.
@@ -152,7 +152,7 @@ function menuPaths(): Map<string, string> {
         }
     }
   };
-  for (const t of CHIEF_MENUS) walk(t.items, [plainLabel(t.label)]);
+  for (const t of MENU_BAR) walk(t.items, [plainLabel(t.label)]);
   return out;
 }
 
@@ -189,10 +189,10 @@ function showShortcuts(app: App): void {
         table.append(tr);
       };
       // The X18 keymap in its order, by Chief menu path: one row per key and view, for what is registered.
-      head('Hotkeys (Chief Architect X18 defaults)');
+      head('Default hotkeys');
       const paths = menuPaths();
       const listed = new Set<string>();
-      for (const id of Object.keys(CHIEF_KEYMAP)) {
+      for (const id of Object.keys(DEFAULT_KEYMAP)) {
         // Ids nobody registered keep their key reserved but run nothing: not listed.
         const own = commands.get(id)?.label ?? tools.get(id)?.label;
         const et = own ? undefined : editTools.get(id)?.label;
@@ -208,7 +208,7 @@ function showShortcuts(app: App): void {
       // Keys outside the keymap: commands' own keys (never an X18 key) and, with the classic preset, tool keys (plan only).
       const other: [string, string][] = [];
       for (const c of commands.all()) {
-        const keys = c.id in CHIEF_KEYMAP ? [] : keysFor(c.id);
+        const keys = c.id in DEFAULT_KEYMAP ? [] : keysFor(c.id);
         if (keys.length) other.push([keys.map(formatKey).join(' / '), plainLabel(c.label)]);
       }
       for (const t of tools.all()) {

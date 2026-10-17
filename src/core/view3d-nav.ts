@@ -4,7 +4,7 @@
 //   Mouse-Tilt (left-drag = the mode, right-drag = its secondary behaviour),
 //   3D Center Camera on Point and 3D Focus on Object (click once). Each view
 //   tab keeps its own mode: Full Cameras open in Mouse-Dolly, overviews in
-//   Mouse-Orbit (CHIEF-UI §6.2). The middle button pans and the wheel moves
+//   Mouse-Orbit (UI-REFERENCE §6.2). The middle button pans and the wheel moves
 //   the camera toward the pointer.
 // - Move Camera With Keyboard: the arrow keys move the camera in the tab's
 //   Keyboard mode (Orbit, Pan, Dolly, Tilt) by the camera's Incremental Move
@@ -1111,7 +1111,7 @@ function registerViewOptionCommands(): void {
 
 registerViewOptionCommands();
 registerNavCommands();
-// Registered again when features start, after core/ui/chief-commands has registered
+// Registered again when features start, after core/ui/shell-commands has registered
 // its global Mouse-Orbit/Pan/Dolly commands: these per-tab versions replace them.
 registerFeature({
   id: 'core.camera-navigation',

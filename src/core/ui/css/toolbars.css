@@ -1,5 +1,5 @@
 /* Chief Architect X18 toolbars, Tool Search, Edit Toolbar, contextual menus
-   and status bar (docs/CHIEF-UI.md §3, §4, §1.6, §10). Colours come from the
+   and status bar (docs/UI-REFERENCE.md §3, §4, §1.6, §10). Colours come from the
    §10 interface tokens when they exist (Agent E), with Chief's light values
    as fallbacks. */
 
@@ -46,7 +46,7 @@
 
 /* ---------------------------------------------------------------- toolbar rows */
 
-#toolbar.chief-toolbars {
+#toolbar.app-toolbars {
   display: block;
   padding: 0;
   gap: 0;
@@ -57,7 +57,7 @@
   user-select: none;
 }
 
-.chief-toolbars .tb-row {
+.app-toolbars .tb-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -65,7 +65,7 @@
   padding: 1px 2px;
 }
 
-.chief-toolbars .tb-row + .tb-row {
+.app-toolbars .tb-row + .tb-row {
   border-top: 1px solid color-mix(in srgb, var(--tb-border) 55%, transparent);
 }
 
@@ -501,7 +501,7 @@
 
 /* ---------------------------------------------------------------- status bar */
 
-#statusbar.chief-status {
+#statusbar.app-status {
   display: flex;
   align-items: stretch;
   gap: 0;
@@ -516,7 +516,7 @@
   user-select: none;
 }
 
-.chief-status .sb-active {
+.app-status .sb-active {
   flex: 1 1 auto;
   min-width: 0;
   padding: 0 8px;
@@ -524,24 +524,24 @@
   text-overflow: ellipsis;
 }
 
-.chief-status .sb-active > span {
+.app-status .sb-active > span {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.chief-status .sb-help {
+.app-status .sb-help {
   color: var(--tb-text);
 }
 
-.chief-status .sb-field {
+.app-status .sb-field {
   flex: none;
   padding: 0 10px;
   border-left: 1px solid var(--tb-border);
   color: var(--tb-text);
 }
 
-.chief-status .sb-coords {
+.app-status .sb-coords {
   min-width: 180px;
   font-variant-numeric: tabular-nums;
 }
@@ -586,32 +586,32 @@
 
 /* ---------------------------------------------------------------- Toolbars > Button Size (Preferences > Appearance) */
 
-.chief-toolbars.tb-size-24 .tb-bar {
+.app-toolbars.tb-size-24 .tb-bar {
   height: 32px;
 }
 
-.chief-toolbars.tb-size-24 .tb-btn {
+.app-toolbars.tb-size-24 .tb-btn {
   width: 30px;
   height: 30px;
 }
 
-.chief-toolbars.tb-size-24 .tb-btn .ico,
-.chief-toolbars.tb-size-24 .tb-btn .ico svg {
+.app-toolbars.tb-size-24 .tb-btn .ico,
+.app-toolbars.tb-size-24 .tb-btn .ico svg {
   width: 24px;
   height: 24px;
 }
 
-.chief-toolbars.tb-size-32 .tb-bar {
+.app-toolbars.tb-size-32 .tb-bar {
   height: 40px;
 }
 
-.chief-toolbars.tb-size-32 .tb-btn {
+.app-toolbars.tb-size-32 .tb-btn {
   width: 38px;
   height: 38px;
 }
 
-.chief-toolbars.tb-size-32 .tb-btn .ico,
-.chief-toolbars.tb-size-32 .tb-btn .ico svg {
+.app-toolbars.tb-size-32 .tb-btn .ico,
+.app-toolbars.tb-size-32 .tb-btn .ico svg {
   width: 32px;
   height: 32px;
 }

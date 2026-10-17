@@ -10,7 +10,7 @@
 // Chief: the plan stays white in dark mode unless Plan/Detail Background is
 // changed (Preferences > Colors, with a one-click "Dark plan background").
 //
-// Contract (CHIEF-UI §11.2): setInterfaceTheme('system' | 'light' | 'dark').
+// Contract (UI-REFERENCE §11.2): setInterfaceTheme('system' | 'light' | 'dark').
 
 import './theme.css';
 import type { App } from '../app';
@@ -201,7 +201,7 @@ registerPrefsSection({
       label: 'Wall fill in plan',
       value: editPrefs(a.prefs).wallFill,
       options: [
-        { value: 'none', label: 'Layer lines only (Chief default)' },
+        { value: 'none', label: 'Layer lines only (default)' },
         { value: 'solid', label: 'Solid fill (poché)' },
       ],
       set: (v) => setEdit(a, { wallFill: v === 'solid' ? 'solid' : 'none' }),

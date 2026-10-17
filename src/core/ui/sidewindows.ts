@@ -56,7 +56,7 @@ export const PANEL_ALIASES: Record<string, { window: string; folder?: string }> 
 };
 
 /** Side windows that sit directly in the View menu (Chief's View Tools); the rest go in View > Side Windows. */
-const CHIEF_WINDOWS: Record<string, { order: number; key?: string }> = {
+const SIDE_WINDOW_SLOTS: Record<string, { order: number; key?: string }> = {
   'library-browser': { order: 30, key: 'Ctrl+L' },
   'project-browser': { order: 31 },
   layers: { order: 33 },
@@ -79,14 +79,14 @@ export function windowTitle(p: SidePanel): string {
 
 /** The View menu command that opens / closes a side window (Chief's View Tools). */
 export function sideWindowCommand(p: SidePanel): { id: string; label: string; menu: string; order: number; key?: string; separator?: boolean } {
-  const chief = CHIEF_WINDOWS[p.id];
+  const slot = SIDE_WINDOW_SLOTS[p.id];
   return {
     id: `window.side.${p.id}`,
     label: windowTitle(p),
-    menu: chief ? 'View' : 'View/Side Windows',
-    order: chief?.order ?? 100 + p.order,
+    menu: slot ? 'View' : 'View/Side Windows',
+    order: slot?.order ?? 100 + p.order,
     separator: p.id === 'library-browser',
-    key: chief?.key,
+    key: slot?.key,
   };
 }
 

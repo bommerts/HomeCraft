@@ -1,6 +1,6 @@
-// Chief Architect X18 default hotkeys (docs/CHIEF-UI.md §5): the key router
+// Chief Architect X18 default hotkeys (docs/UI-REFERENCE.md §5): the key router
 // and the keymap's effect on the registries. The key data (which key runs
-// which id, in which view) lives in ./hotkeys (CHIEF_KEYMAP, KEY_SCOPES,
+// which id, in which view) lives in ./hotkeys (DEFAULT_KEYMAP, KEY_SCOPES,
 // SILENT_KEYS); this module binds it.
 //
 // One router, routeKey, sees every key the shell gets that is not typed into
@@ -20,11 +20,11 @@ import type { App } from '../app';
 import type { PlanEditor } from '../editor2d';
 import { editToolApplies, editToolEnabled, editTools, runEditTool } from '../edit-tools';
 import { commands, tools, workspaceViews, type Command, type Tool } from '../registry';
-import { focusedView } from './chief-commands';
-import { activeViewType } from './chief-toolbars';
+import { focusedView } from './shell-commands';
+import { activeViewType } from './toolbar-layout';
 import { isDialogOpen } from './dialog';
 import {
-  CHIEF_KEYMAP,
+  DEFAULT_KEYMAP,
   eventKey,
   hotkeyText as keymapHotkeyText,
   isReservedIn,
@@ -65,20 +65,20 @@ export const CLEARED_COMMAND_KEYS: readonly string[] = [
 ];
 
 /** Hotkeys of Edit Toolbar buttons that are not in the keymap under their own id (display text). */
-export const CHIEF_OTHER_KEYS: Record<string, string> = {
+export const DEFAULT_OTHER_KEYS: Record<string, string> = {
   'edit.selectObjects': 'Space',
 };
 
 /** Keys Chief uses as hold keys while drawing (never assigned by the classic preset). */
 const RESERVED_HOLD = new Set(['s', 'f', 'z', 'x', 'c']);
 
-type Preset = 'chief' | 'classic';
+type Preset = 'default' | 'classic';
 const originalToolKeys = new Map<string, string | undefined>();
 const originalViewKeys = new Map<string, string | undefined>();
 const originalCommandKeys = new Map<string, string | undefined>();
 
 function preset(app: App | null): Preset {
-  return app?.prefs.get('hotkeyPreset') === 'classic' ? 'classic' : 'chief';
+  return app?.prefs.get('hotkeyPreset') === 'classic' ? 'classic' : 'default';
 }
 
 /** A classic key that is neither an X18 key of the Floor Plan nor a hold key. */
@@ -99,7 +99,7 @@ function classicKeys(text: string | undefined): string | undefined {
 let current: App | null = null;
 
 /** Apply the keymap to everything registered so far (idempotent). */
-export function applyChiefKeymap(app: App | null = current): void {
+export function applyDefaultKeymap(app: App | null = current): void {
   const p = preset(app);
   for (const id of CLEARED_COMMAND_KEYS) {
     const c = commands.get(id);
@@ -125,7 +125,7 @@ export function applyChiefKeymap(app: App | null = current): void {
 
 /** Hotkey text for an id (tooltips, Tool Search, menus): the first alternative. */
 export function hotkeyText(id: string): string | undefined {
-  const other = CHIEF_OTHER_KEYS[id];
+  const other = DEFAULT_OTHER_KEYS[id];
   if (other) return other;
   return keymapHotkeyText(id);
 }
@@ -198,7 +198,7 @@ interface KeyEntry {
  * and workspace view keys. Own and classic keys never take an X18 key.
  */
 function* keyEntries(view: KeyView): Generator<KeyEntry> {
-  for (const map of [CHIEF_KEYMAP, SILENT_KEYS]) for (const [id, keys] of Object.entries(map)) for (const text of keys) yield { id, text, source: 'keymap' };
+  for (const map of [DEFAULT_KEYMAP, SILENT_KEYS]) for (const [id, keys] of Object.entries(map)) for (const text of keys) yield { id, text, source: 'keymap' };
   for (const c of commands.all()) {
     if (!c.key) continue;
     for (const text of c.key.split('/').map((k) => k.trim())) if (text && !isReservedKey(text)) yield { id: c.id, text, source: 'keymap' };
@@ -436,11 +436,11 @@ function routeKeyDown(app: App, e: KeyboardEvent): void {
 }
 
 /** Apply the keymap now and to later registrations; keep Space and Alt where they belong. */
-export function installChiefHotkeys(app: App): void {
+export function installHotkeys(app: App): void {
   current = app;
-  applyChiefKeymap(app);
-  for (const reg of [commands, tools, workspaceViews]) reg.onChange(() => applyChiefKeymap(app));
-  app.prefs.onChange(() => applyChiefKeymap(app));
+  applyDefaultKeymap(app);
+  for (const reg of [commands, tools, workspaceViews]) reg.onChange(() => applyDefaultKeymap(app));
+  app.prefs.onChange(() => applyDefaultKeymap(app));
   // Every floor change ends the drawing in progress, whatever changed the floor (Shift+N/M,
   // Build New Floor, Change Floor/Reference, the toolbar's floor list, the Project Browser):
   // a wall chain never goes on from a corner on the floor left behind.

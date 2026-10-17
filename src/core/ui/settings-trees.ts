@@ -1,5 +1,5 @@
 // Where our Default Settings and Preferences sections go in Chief's
-// dialogs (docs/CHIEF-UI.md §8.3–8.4). Pure data and functions, no DOM.
+// dialogs (docs/UI-REFERENCE.md §8.3–8.4). Pure data and functions, no DOM.
 
 // ---------------------------------------------------------------------------
 // Default Settings tree [M p.101–102]

@@ -1,6 +1,6 @@
-// The Chief Architect X18 toolbars (docs/CHIEF-UI.md §3): two docked rows
+// The Chief Architect X18 toolbars (docs/UI-REFERENCE.md §3): two docked rows
 // of icon-only 20 px buttons grouped into toolbars with a dotted grab bar,
-// laid out per view type and Toolbar Configuration (chief-toolbars.ts).
+// laid out per view type and Toolbar Configuration (toolbar-layout.ts).
 // Parent buttons show the most recently used child of their family, carry
 // a small blue triangle in the lower-right corner and open their child list
 // from the arrow beside them or by click-and-hold. The active tool, and any
@@ -26,11 +26,11 @@ import {
   type ToolbarConfigId,
   type ToolbarSpec,
   type ViewType,
-} from './chief-toolbars';
-import { focusedView, onFocusedViewChange } from './chief-commands';
-import { withHotkey, hotkeyText } from './chief-hotkeys';
+} from './toolbar-layout';
+import { focusedView, onFocusedViewChange } from './shell-commands';
+import { withHotkey, hotkeyText } from './key-router';
 import { openDefaults as openDefaultSettings, openDefaultsSection } from './defaults-dialog';
-import { installChiefUi, setToolbar, statusHelp } from './chief-ui';
+import { installShellUi, setToolbar, statusHelp } from './toolbar-wiring';
 import { openContextMenu, type MenuEntry } from './contextmenu';
 import { iconFor } from './icons';
 import { TOOL_DESCRIPTIONS, ToolSearch } from './toolsearch';
@@ -74,11 +74,11 @@ export function rememberChild(family: string, id: string): void {
 export function labelOf(id: string | ChildSpec): string {
   if (typeof id !== 'string') return id.label;
   if (id === 'panel.layers') return 'Active Layer Display Options';
-  return CHIEF_LABELS[id] ?? tools.get(id)?.label ?? commands.get(id)?.label.replace(/…$/, '') ?? id;
+  return TOOLBAR_LABELS[id] ?? tools.get(id)?.label ?? commands.get(id)?.label.replace(/…$/, '') ?? id;
 }
 
 /** Chief's names for buttons whose command label reads differently in our menus. */
-export const CHIEF_LABELS: Record<string, string> = {
+export const TOOLBAR_LABELS: Record<string, string> = {
   'file.new': 'New Plan',
   'file.open': 'Open Plan',
   'layout.print': 'Print',
@@ -281,9 +281,9 @@ export class Toolbar {
     private app: App,
     private host: HTMLElement,
   ) {
-    installChiefUi(app);
+    installShellUi(app);
     setToolbar(this);
-    host.classList.add('chief-toolbars');
+    host.classList.add('app-toolbars');
     host.addEventListener('contextmenu', (e) => {
       if ((e.target as HTMLElement).closest('input, select')) return;
       e.preventDefault();

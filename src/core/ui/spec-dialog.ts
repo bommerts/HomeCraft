@@ -1,4 +1,4 @@
-// "<Object> Specification" dialogs (docs/CHIEF-UI.md §8.1–8.2, [M p.20–24]).
+// "<Object> Specification" dialogs (docs/UI-REFERENCE.md §8.1–8.2, [M p.20–24]).
 //
 // Open Object (Edit Toolbar button `edit.openObject`, Ctrl+E), a
 // double-click on an object in plan or 3D, or Enter on a selection opens
@@ -302,7 +302,7 @@ registerCommand({
 });
 
 registerFeature({
-  id: 'chief-spec-dialogs',
+  id: 'spec-dialogs',
   init(app) {
     // 3D: the first click of a double-click selects; the double-click opens the selection.
     const canvas = app.view3d?.renderer?.domElement;

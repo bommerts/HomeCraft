@@ -100,7 +100,7 @@ export function iconBody(id: string): string | null {
 }
 
 /** True when the central set (or a prefix rule) draws this id. */
-export function hasChiefIcon(id: string): boolean {
+export function hasSetIcon(id: string): boolean {
   return iconBody(id) !== null;
 }
 

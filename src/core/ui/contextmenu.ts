@@ -1,4 +1,4 @@
-// Contextual (right-click) menus (docs/CHIEF-UI.md §4.4). On a selected
+// Contextual (right-click) menus (docs/UI-REFERENCE.md §4.4). On a selected
 // object the menu holds the same entries as its Edit Toolbar, in the same
 // order with their icons (families become submenus), under a Cut / Copy /
 // Paste group. On empty plan or 3D space it offers the view actions; on a
@@ -13,8 +13,8 @@ import type { EntityRef } from '../drawing';
 import { editToolChecked, editToolEnabled, editToolsFor, runEditTool, type EditTool, type EditView } from '../edit-tools';
 import type { MeshMeta } from '../registry';
 import { commands, tools } from '../registry';
-import { hotkeyText } from './chief-hotkeys';
-import { getToolbar } from './chief-ui';
+import { hotkeyText } from './key-router';
+import { getToolbar } from './toolbar-wiring';
 import { iconFor } from './icons';
 
 export type ContextWhere = 'plan' | '3d' | 'tab' | 'toolbar' | 'statusbar' | 'custom';

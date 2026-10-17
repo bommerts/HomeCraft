@@ -40,15 +40,15 @@ src/
     catalog.ts         library objects: entity type, place tool, Library panel, ModelKit
     commands.ts        core File/Edit/View/Help commands, Preferences and Default Settings
     edit-tools*.ts     the Edit Toolbar / contextual-menu registry and Chief's built-in edit tools
-    ui/                the Chief Architect X18 interface (docs/CHIEF-UI.md):
+    ui/                the Chief Architect X18 interface (docs/UI-REFERENCE.md):
       shell.ts           Ui object + key listener; builds menus, toolbars, side windows
-      chief-menus.ts     the 12 Chief menus as data; menu-model.ts resolves them
+      menu-bar.ts     the 12 Chief menus as data; menu-model.ts resolves them
                          (labels, access keys, hotkeys, icons, states) for menus.ts
                          (HTML menu bar) and native-menu.ts (Electron menu bar)
       hotkeys.ts         X18 keymap by id and view scope, key parsing and display;
-                         chief-hotkeys.ts is the key router (routeKey) and the
+                         key-router.ts is the key router (routeKey) and the
                          classic preset (pref hotkeyPreset 'classic')
-      chief-toolbars.ts  toolbar rows per view type and configuration (data);
+      toolbar-layout.ts  toolbar rows per view type and configuration (data);
                          toolbar.ts renders them, toolpalette.ts is the Child Tool
                          Palette, toolsearch.ts Tool Search, icons/ the icon set
       edittoolbar.ts, contextmenu.ts, statusbar.ts, popmenu.ts
@@ -197,7 +197,7 @@ Notes on some of these:
   for two mouse buttons, and for a pointercancel or a lost release (a move
   with no button down, a lost pointer capture, the window losing the focus,
   a new press) after a press the tool
-  received, and `installChiefHotkeys` on every floor change (after the
+  received, and `installHotkeys` on every floor change (after the
   floor has changed), so it must be harmless with nothing in progress. A
   tool without `cancel` gets an Esc `keyDown` from the editor instead (on a
   floor change only while a button is down; an Edit Toolbar click mode then
@@ -659,7 +659,7 @@ Notes on some of these:
   `refreshPanels`, `showPanel`, `setHint`, `rebuildChrome` (automatic when
   commands, tools, tool groups or workspace views are registered after
   start-up).
-- **Menus** (core/ui/chief-menus.ts): Chief's File, Edit, Build, Terrain,
+- **Menus** (core/ui/menu-bar.ts): Chief's File, Edit, Build, Terrain,
   CAD, Tools, 3D, View, Window, Library, Help, laid out as data by
   id. A command or tool the table does not name is still shown: its old
   `menu` path is mapped onto Chief's menus (`fallbackPath`), so features
@@ -674,7 +674,7 @@ Notes on some of these:
   and alternatives separated by `/` are bound globally after the Chief
   keymap, unless the key is an X18 default of another command (see
   Hotkeys below).
-- **Toolbars** (core/ui/chief-toolbars.ts): two rows per view type (plan;
+- **Toolbars** (core/ui/toolbar-layout.ts): two rows per view type (plan;
   3D for every camera, overview, elevation, walk-through and ray-trace tab;
   layout; Materials List) and Toolbar Configuration (Default, Terrain,
   Extended). Parent buttons hold a family of child tools: in Child Tool
@@ -759,7 +759,7 @@ Notes on some of these:
   `edit.undo|redo|cut|copy|paste|duplicate|delete|selectAll|prefs|defaults`,
   `view.plan|split|3d|walk|fit|grid|levelsAbove|frame3d`, `help.keys|about`;
   `levels.addAbove|addBelow|delete|settings|up|down`;
-  `openings.flipHinge|flipSwing`. The Chief UI adds (core/ui/chief-commands.ts
+  `openings.flipHinge|flipSwing`. The Chief UI adds (core/ui/shell-commands.ts
   and friends) `edit.pasteHold|copyPasteInPlace|openObject`, `help.launch`
   (F1), `view.toolPalette`, `view.axesFloating|axesFixed|axesOrigin`,
   `window.*` (tabs, tiling, side windows) and the zoom/pan window tools.
@@ -775,15 +775,15 @@ Notes on some of these:
 
 - **Menus**: Chief's top level (File, Edit, Build, Terrain, CAD, Tools, 3D,
   View, Window, Library, Help). Place new items in
-  core/ui/chief-menus.ts by id; a `menu` path on the command is the
+  core/ui/menu-bar.ts by id; a `menu` path on the command is the
   fallback (old names such as Openings, Interior, Site and Annotate are
   mapped onto Chief's menus).
 - **Toolbar groups** (order): select 0, walls 10, doors 20, windows 25,
   stairs 30, roof 35, foundation 40, structure 45, cabinets 50,
   electrical 60, plumbing 65, materials 70, dimensions 80, text 85, cad 87,
   site 90, cameras 95.
-- **Hotkeys**: X18's default keymap (`CHIEF_KEYMAP` in core/ui/hotkeys.ts,
-  docs/CHIEF-UI.md §5) owns the keys, by command, tool or Edit Toolbar id:
+- **Hotkeys**: X18's default keymap (`DEFAULT_KEYMAP` in core/ui/hotkeys.ts,
+  docs/UI-REFERENCE.md §5) owns the keys, by command, tool or Edit Toolbar id:
   Space Select Objects, Shift+Q Straight Exterior Wall, W Draw Line, Ctrl+D
   Make Parallel/Perpendicular, 3 Add Break, F6 Fill Window, the camera
   letters in 3D views... `KEY_SCOPES` limits ids to the plan, 3D views,
@@ -791,7 +791,7 @@ Notes on some of these:
   allow, Edit Toolbar ids for a selection they apply to. Several ids on one
   key are alternatives: the first that applies in the active view runs
   (Shift+M: Down One Floor in plan, Page Down in a layout). The one key
-  router is `routeKey` (core/ui/chief-hotkeys.ts): workspace view
+  router is `routeKey` (core/ui/key-router.ts): workspace view
   `keyDown`, the plan tool's `keyDown` (Floor Plan active only), the hold-key
   gate (no letter, digit, Delete, Tab, Enter, Ctrl or Alt hotkey runs while
   `editor.gestureActive`), the keymap, then the plan editing keys. A
@@ -799,7 +799,7 @@ Notes on some of these:
   (`X18_RESERVED_KEYS`); tools' own single-letter `key`s apply only with
   the classic preset (pref `hotkeyPreset`), in the plan, and only when
   they are not X18 keys there. Every floor change, from a key or not, calls
-  the active tool's `cancel` (`installChiefHotkeys` listens to
+  the active tool's `cancel` (`installHotkeys` listens to
   `App.onLevelChange`), so no drawing goes on across floors.
 - **Library categories** (top level of `CatalogItem.category`): Furniture,
   Decor, Appliances, Plumbing, Cabinets, Lighting, Electrical, Mechanical,
@@ -833,7 +833,7 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
 - `npm run typecheck` — TypeScript, strict.
 - `npm test` — Vitest unit tests (`*.test.ts` next to the code). Test pure
   logic (geometry, generators, writers, parsers) without a DOM. Test
-  helpers: `core/ui/chief-test-env.ts` (`loadAllRegistries`),
+  helpers: `core/ui/ui-test-env.ts` (`loadAllRegistries`),
   `core/editor-test-env.ts` (`createTestEditor`), and
   `core/tee-fixtures.ts`: plans split at their T-junctions as older plans
   have them (`addSplitWall` adds walls the way `addWall` did before walls

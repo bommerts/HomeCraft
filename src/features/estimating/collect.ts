@@ -31,7 +31,7 @@ import { PlanStore, type Opening, type PlanData, type Room, type Wall } from '..
 import { catalog, entityTypes, estimators, materialDefs, type EntityRef, type EstimateLine, type EstimateUnit, type Estimator } from '../../core/registry';
 import { unitSystem } from '../../core/units';
 import { wallTopAt } from '../rooms/faces';
-import { chiefCategory, ROOM_FINISH_CATEGORIES, STRUCTURAL_SOURCE_CATEGORIES } from './categories';
+import { estimateCategory, ROOM_FINISH_CATEGORIES, STRUCTURAL_SOURCE_CATEGORIES } from './categories';
 import { OWN_ESTIMATOR_IDS, wallFaces } from './takeoff';
 import type { TakeoffLine } from './types';
 
@@ -430,7 +430,7 @@ function levelOfRefs(app: App, refs: EntityRef[]): string | undefined {
 /** Map a line's category onto Chief's (the estimator's own becomes the subcategory). */
 export function normalizeLine(l: TakeoffLine): TakeoffLine {
   if (l.sourceCategory !== undefined) return l;
-  const m = chiefCategory(l.category, { source: l.source, code: l.code, item: l.item });
+  const m = estimateCategory(l.category, { source: l.source, code: l.code, item: l.item });
   const out: TakeoffLine = { ...l, category: m.category, sourceCategory: l.category };
   if (out.subcategory === undefined && m.subcategory) out.subcategory = m.subcategory;
   return out;

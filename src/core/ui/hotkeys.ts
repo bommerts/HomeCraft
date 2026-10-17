@@ -1,7 +1,7 @@
-// The Chief Architect X18 keymap (docs/CHIEF-UI.md §5): which keys run which
+// The Chief Architect X18 keymap (docs/UI-REFERENCE.md §5): which keys run which
 // command, tool or Edit Toolbar action, by id. The menus (and the toolbar
 // tooltips and Tool Search) read their hotkey text from here, so a key is
-// described in one place. The key router (chief-hotkeys.ts) binds them.
+// described in one place. The key router (key-router.ts) binds them.
 //
 // The keys are X18's own defaults (its Hotkeys/UserHotkeys.xml). A command's
 // own `key` still works when it is not one of these keys: an X18 key always
@@ -30,7 +30,7 @@ const KEY_ALIASES: Record<string, string> = {
  * that applies in the active view (KEY_SCOPES), so a disabled or
  * out-of-scope id falls through to the next.
  */
-export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
+export const DEFAULT_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   // File
   'file.new': ['Ctrl+N'], // New Plan [101, 23958]
   'file.newLayout': ['Ctrl+Shift+N'], // New Layout [23959]
@@ -175,7 +175,7 @@ export const CHIEF_KEYMAP: Readonly<Record<string, readonly string[]>> = {
   // Editor keys, not in this map: Esc = Cancel Selection/Previous Command [20151], Shift+Esc = Next Command [20142].
 };
 
-/** Extra keys we keep: bound after CHIEF_KEYMAP, never displayed, none of them an X18 key. */
+/** Extra keys we keep: bound after DEFAULT_KEYMAP, never displayed, none of them an X18 key. */
 export const SILENT_KEYS: Readonly<Record<string, readonly string[]>> = {
   'edit.redo': ['Ctrl+Shift+Z'],
   'levels.up': ['PageUp'],
@@ -188,13 +188,13 @@ export const SILENT_KEYS: Readonly<Record<string, readonly string[]>> = {
 /** Where a key works: the Floor Plan, a 3D view, a layout, or 'model' = the Floor Plan or a 3D view. */
 export type KeyScope = 'plan' | '3d' | 'layout' | 'model';
 
-/** The kind of view a key goes to (core/ui/chief-toolbars.ts activeViewType). */
+/** The kind of view a key goes to (core/ui/toolbar-layout.ts activeViewType). */
 export type KeyView = 'plan' | '3d' | 'layout' | 'materials-list';
 
 /**
  * Keys that only apply in some views (Chief's "Tool Available In"). Ids not
  * listed work everywhere their command is enabled; tools and edit tools take
- * their views from their own data (chief-hotkeys.ts).
+ * their views from their own data (key-router.ts).
  */
 export const KEY_SCOPES: Readonly<Record<string, KeyScope>> = {
   'layout.prevSheet': 'layout',
@@ -245,7 +245,7 @@ export function scopeIncludes(scope: KeyScope | undefined, view: KeyView): boole
 export const X18_UNKNOWN_KEYS: readonly string[] = ['L', 'Shift+S', 'Ctrl+K', 'Ctrl+0', 'J', 'P'];
 
 /** Every X18 default key (normalized). A command's own key, a feature key or the classic preset never binds one. */
-export const X18_RESERVED_KEYS: ReadonlySet<string> = new Set([...Object.values(CHIEF_KEYMAP).flat(), ...X18_UNKNOWN_KEYS].map(normalizeKey));
+export const X18_RESERVED_KEYS: ReadonlySet<string> = new Set([...Object.values(DEFAULT_KEYMAP).flat(), ...X18_UNKNOWN_KEYS].map(normalizeKey));
 
 /** Is this key an X18 default key? */
 export function isReservedKey(text: string): boolean {
@@ -256,7 +256,7 @@ export function isReservedKey(text: string): boolean {
 export function isReservedIn(text: string, view: KeyView): boolean {
   const n = normalizeKey(text);
   if (X18_UNKNOWN_KEYS.some((k) => normalizeKey(k) === n)) return true;
-  for (const [id, keys] of Object.entries(CHIEF_KEYMAP)) if (scopeIncludes(KEY_SCOPES[id], view) && keys.some((k) => normalizeKey(k) === n)) return true;
+  for (const [id, keys] of Object.entries(DEFAULT_KEYMAP)) if (scopeIncludes(KEY_SCOPES[id], view) && keys.some((k) => normalizeKey(k) === n)) return true;
   return false;
 }
 
@@ -291,7 +291,7 @@ export const holdKeys = {
  * that are not X18 keys of something else.
  */
 export function keysFor(id: string): string[] {
-  const out: string[] = [...(CHIEF_KEYMAP[id] ?? [])];
+  const out: string[] = [...(DEFAULT_KEYMAP[id] ?? [])];
   const add = (k: string): void => {
     if (!out.some((o) => sameKey(o, k)) && !isReservedKey(k)) out.push(k);
   };

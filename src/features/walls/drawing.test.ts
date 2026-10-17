@@ -396,7 +396,7 @@ describe('curved wall tools (Chief: Start/End/On Arc)', () => {
   });
 
   it('ends the wall being bent on a floor change (Up One Floor) and on cancel, so none is built from the old floor’s ends', async () => {
-    const router = await import('../../core/ui/chief-hotkeys');
+    const router = await import('../../core/ui/key-router');
     for (const id of ['curved-wall', 'curved-interior-wall', 'curved-foundation-wall', 'curved-half-wall']) {
       const t = await wallEditor();
       t.app.store.commit((d) => {
@@ -414,7 +414,7 @@ describe('curved wall tools (Chief: Start/End/On Arc)', () => {
         if (t.app.levelId !== was) for (const fn of fns) fn();
       };
       app.runCommand = (cmd: string) => void commands.get(cmd)?.run(t.app);
-      router.installChiefHotkeys(t.app);
+      router.installHotkeys(t.app);
       t.setTool(id);
       t.drag(P(0, 0), P(240, 0));
       // The bend stage holds no button, so Shift+N goes through.

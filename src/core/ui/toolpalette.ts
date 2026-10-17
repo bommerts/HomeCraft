@@ -1,4 +1,4 @@
-// The Child Tool Palette [M p.158-159] (docs/CHIEF-UI.md §1.1 item 4, §3.4):
+// The Child Tool Palette [M p.158-159] (docs/UI-REFERENCE.md §1.1 item 4, §3.4):
 // a side window, docked left by default, that shows the child tools of the
 // last parent button pressed. Clicking a parent button (in Child Tool
 // Palette mode, Preferences > Appearance > Toolbars) shows its family here
@@ -9,8 +9,8 @@
 
 import type { App } from '../app';
 import { registerCommand, registerFeature, registerSidePanel, tools } from '../registry';
-import { activeViewType, familyOf, FAMILIES, isMissing, isRegistered, LAYOUT_PALETTE, paletteFamilyFor, type ParentSpec, type ToolbarConfigId } from './chief-toolbars';
-import { hotkeyText } from './chief-hotkeys';
+import { activeViewType, familyOf, FAMILIES, isMissing, isRegistered, LAYOUT_PALETTE, paletteFamilyFor, type ParentSpec, type ToolbarConfigId } from './toolbar-layout';
+import { hotkeyText } from './key-router';
 import { iconFor } from './icons';
 import { popMenu } from './popmenu';
 import { activate, commandState, labelOf, lastUsedChild, openFamilyDefaults, rememberChild, toolbarMode } from './toolbar';

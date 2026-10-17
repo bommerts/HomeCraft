@@ -121,7 +121,7 @@ function fakeCanvas(width: number, height: number): { canvas: any; listeners: Li
 
 /** Build an app with a real PlanStore, prefs and PlanEditor (plan view active, Floor 1). */
 export async function createTestEditor(opts: { width?: number; height?: number; zoom?: number } = {}): Promise<TestEditor> {
-  const { loadAllRegistries } = await import('./ui/chief-test-env');
+  const { loadAllRegistries } = await import('./ui/ui-test-env');
   await loadAllRegistries();
   stubDom();
   const { PlanStore, emptyPlan } = await import('./model');

@@ -1,5 +1,5 @@
 // Section → Chief panel table for the Specification dialogs
-// (docs/CHIEF-UI.md §8.1–8.2). Pure data and functions, no DOM.
+// (docs/UI-REFERENCE.md §8.1–8.2). Pure data and functions, no DOM.
 //
 // Our property sections (registerProps) become the panels of Chief's
 // "<Object> Specification" dialogs. How a section finds its panel:

@@ -1,11 +1,11 @@
 // The UI shell: menu bar, toolbar, side windows, status bar and the global
-// key listener (the router itself is routeKey in chief-hotkeys.ts).
+// key listener (the router itself is routeKey in key-router.ts).
 // Implements the `Ui` part of the App. The view tabs live in views.ts
 // (app.views), the docked side windows in sidewindows.ts.
 
 import type { App, DialogOptions, Ui } from '../app';
 import { commands, entityTypes, toolGroups, tools, workspaceViews, type Field } from '../registry';
-import { routeKey } from './chief-hotkeys';
+import { routeKey } from './key-router';
 import { confirmDialog, isDialogOpen, promptDialog, showDialog, toast } from './dialog';
 import { renderFields } from './fields';
 import { MenuBar } from './menus';
@@ -178,7 +178,7 @@ export class Shell implements Ui {
       e.preventDefault();
       return;
     }
-    // The walk-through, the view in front, the plan tool, hotkeys and plan editing keys (chief-hotkeys.ts).
+    // The walk-through, the view in front, the plan tool, hotkeys and plan editing keys (key-router.ts).
     routeKey(this.app, e);
   }
 }

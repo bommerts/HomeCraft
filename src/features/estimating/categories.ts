@@ -4,7 +4,7 @@
 // is kept as the line's subcategory. Pure, no DOM.
 
 /** The categories in the order Chief lists them (the ID column and the Categories panel). */
-export const CHIEF_CATEGORIES = [
+export const ESTIMATE_CATEGORIES = [
   'Subfloor',
   'Framing',
   'Roofing',
@@ -28,12 +28,12 @@ export const CHIEF_CATEGORIES = [
   'General',
 ] as const;
 
-export type ChiefCategory = (typeof CHIEF_CATEGORIES)[number];
+export type EstimateCategory = (typeof ESTIMATE_CATEGORIES)[number];
 
-const CANONICAL = new Map<string, ChiefCategory>(CHIEF_CATEGORIES.map((c) => [c.toLowerCase(), c]));
+const CANONICAL = new Map<string, EstimateCategory>(ESTIMATE_CATEGORIES.map((c) => [c.toLowerCase(), c]));
 
 /** Estimator categories that are not Chief's, by lower-case name. */
-const ALIASES: Record<string, ChiefCategory> = {
+const ALIASES: Record<string, EstimateCategory> = {
   appliances: 'Appliance',
   // Ceiling materials are Wallboard in Chief [M p.838]; wall coverings (paint) are Interior Trim [M p.393].
   drywall: 'Wallboard',
@@ -114,13 +114,13 @@ export interface CategoryContext {
 }
 
 export interface MappedCategory {
-  category: ChiefCategory;
+  category: EstimateCategory;
   /** The estimator's own category when it is not Chief's (shown in the Sub Category column). */
   subcategory?: string;
 }
 
 /** Is this one of Chief's categories (any case)? */
-export function isChiefCategory(category: string): boolean {
+export function isEstimateCategory(category: string): boolean {
   return CANONICAL.has(category.trim().toLowerCase());
 }
 
@@ -129,10 +129,10 @@ export function isChiefCategory(category: string): boolean {
  * automatic categories [M p.905]: floor and ceiling joists, rim boards and
  * blocking are Subfloor, rafters, ridges and trusses are Roofing.
  */
-export function chiefCategory(category: string, ctx: CategoryContext = {}): MappedCategory {
+export function estimateCategory(category: string, ctx: CategoryContext = {}): MappedCategory {
   const raw = (category ?? '').trim();
   const lower = raw.toLowerCase();
-  const sub = (c: ChiefCategory): MappedCategory => (raw && raw.toLowerCase() !== c.toLowerCase() ? { category: c, subcategory: raw } : { category: c });
+  const sub = (c: EstimateCategory): MappedCategory => (raw && raw.toLowerCase() !== c.toLowerCase() ? { category: c, subcategory: raw } : { category: c });
   if (ctx.source && SITE_SOURCES.has(ctx.source)) return sub('Landscaping');
   const code = (ctx.code ?? '').toLowerCase();
   const item = (ctx.item ?? '').toLowerCase();
@@ -154,7 +154,7 @@ export function chiefCategory(category: string, ctx: CategoryContext = {}): Mapp
 export function categoryRank(category: string): number {
   const c = CANONICAL.get(category.trim().toLowerCase());
   if (c === 'General') return 1000;
-  if (c) return CHIEF_CATEGORIES.indexOf(c);
+  if (c) return ESTIMATE_CATEGORIES.indexOf(c);
   return 500;
 }
 

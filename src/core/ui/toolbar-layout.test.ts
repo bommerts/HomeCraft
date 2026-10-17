@@ -3,12 +3,12 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { App } from '../app';
-import { loadAllRegistries } from './chief-test-env';
+import { loadAllRegistries } from './ui-test-env';
 
 let reg: typeof import('../registry');
-let layout: typeof import('./chief-toolbars');
+let layout: typeof import('./toolbar-layout');
 let icons: typeof import('./icons');
-let keys: typeof import('./chief-hotkeys');
+let keys: typeof import('./key-router');
 let search: typeof import('./toolsearch');
 let edit: typeof import('../edit-tools');
 let menus: typeof import('./menus');
@@ -17,21 +17,21 @@ let hotkeys: typeof import('./hotkeys');
 beforeAll(async () => {
   await loadAllRegistries();
   reg = await import('../registry');
-  layout = await import('./chief-toolbars');
+  layout = await import('./toolbar-layout');
   icons = await import('./icons');
-  keys = await import('./chief-hotkeys');
+  keys = await import('./key-router');
   hotkeys = await import('./hotkeys');
   search = await import('./toolsearch');
   edit = await import('../edit-tools');
   menus = await import('./menus');
-  keys.applyChiefKeymap(null);
+  keys.applyDefaultKeymap(null);
 }, 60_000);
 
 /** Every id (strings and placeholders) and family in every configuration and view type. */
-function allLayoutItems(): { ids: string[]; missing: string[]; families: import('./chief-toolbars').ParentSpec[] } {
+function allLayoutItems(): { ids: string[]; missing: string[]; families: import('./toolbar-layout').ParentSpec[] } {
   const ids: string[] = [];
   const missing: string[] = [];
-  const families: import('./chief-toolbars').ParentSpec[] = [];
+  const families: import('./toolbar-layout').ParentSpec[] = [];
   for (const config of ['default', 'terrain', 'extended'] as const)
     for (const view of ['plan', '3d', 'layout', 'materials-list'] as const)
       for (const row of layout.rowsFor(config, view))
@@ -99,7 +99,7 @@ describe('icons', () => {
     const want = new Set([...ids, ...missing, ...reg.tools.all().map((t) => t.id), ...reg.commands.all().map((c) => c.id), ...edit.editTools.all().map((t) => t.id)]);
     for (const t of edit.editTools.all()) for (const k of t.children ?? []) want.add(k.id);
     want.delete('panel.layers');
-    const without = [...want].filter((id) => !icons.hasChiefIcon(id));
+    const without = [...want].filter((id) => !icons.hasSetIcon(id));
     expect(without).toEqual([]);
   });
 
@@ -178,7 +178,7 @@ describe('Chief hotkeys', () => {
       ['edit.addBreak', 'cad.addBreak'],
     ];
     const texts = new Set<string>();
-    for (const map of [hotkeys.CHIEF_KEYMAP, hotkeys.SILENT_KEYS]) for (const ks of Object.values(map)) for (const k of ks) texts.add(k);
+    for (const map of [hotkeys.DEFAULT_KEYMAP, hotkeys.SILENT_KEYS]) for (const ks of Object.values(map)) for (const k of ks) texts.add(k);
     for (const c of reg.commands.all()) for (const k of (c.key ?? '').split('/')) if (k.trim()) texts.add(k.trim());
     const clashes: string[] = [];
     for (const view of ['plan', '3d', 'layout', 'materials-list'] as const)

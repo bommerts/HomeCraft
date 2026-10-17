@@ -1,4 +1,4 @@
-// Chief Architect touches for the 3D view (CHIEF-UI §7.2):
+// Chief Architect touches for the 3D view (UI-REFERENCE §7.2):
 // - the floating coordinate axes at the lower left (X red, Y green, Z blue,
 //   in Chief's axes: Z up, Y north = up the plan, i.e. world -Z here);
 // - the selection's bounding-box outline in the Selection Line colour

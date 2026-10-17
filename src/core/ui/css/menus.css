@@ -1,5 +1,5 @@
 /*
- * Chief Architect X18 menu bar (docs/CHIEF-UI.md §2, §10): a Windows-style
+ * Chief Architect X18 menu bar (docs/UI-REFERENCE.md §2, §10): a Windows-style
  * menu bar and popup menus for the browser build. The desktop app uses the
  * native menu bar instead and collapses #menubar.
  *
@@ -28,7 +28,7 @@
 
 /* ---------------------------------------------------------------- the bar */
 
-#menubar.chief-menubar {
+#menubar.app-menubar {
   display: flex;
   align-items: center;
   height: 22px;
@@ -65,12 +65,12 @@
 }
 
 /* Access-key underlines show only while the keyboard drives the menus (Alt). */
-.chief-menubar u,
+.app-menubar u,
 .cm-menu u {
   text-decoration: none;
 }
 
-.chief-menubar.cm-cues u,
+.app-menubar.cm-cues u,
 .cm-menu.cm-cues u {
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -180,9 +180,9 @@
 /* ---------------------------------------------------------------- desktop & View toggles */
 
 /* The desktop app shows the native menu bar; keep #menubar's grid row but collapse it. */
-html.chief-native-menubar #menubar,
-html.chief-hide-toolbars #toolbar,
-html.chief-hide-statusbar #statusbar {
+html.app-native-menubar #menubar,
+html.app-hide-toolbars #toolbar,
+html.app-hide-statusbar #statusbar {
   height: 0 !important;
   min-height: 0 !important;
   padding: 0 !important;
@@ -193,12 +193,12 @@ html.chief-hide-statusbar #statusbar {
 }
 
 /* View File Information dialog */
-.chief-info-table {
+.app-info-table {
   border-collapse: collapse;
   width: 100%;
 }
 
-.chief-info-table th {
+.app-info-table th {
   text-align: left;
   font-weight: normal;
   color: var(--cm-muted);
@@ -206,6 +206,6 @@ html.chief-hide-statusbar #statusbar {
   white-space: nowrap;
 }
 
-.chief-info-table td {
+.app-info-table td {
   padding: 3px 0;
 }

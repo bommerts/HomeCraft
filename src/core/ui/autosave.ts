@@ -1,5 +1,5 @@
 // Auto Save, Auto Archive and recovery (Chief's File Management [M p.74-75,
-// 134-135]; docs/CHIEF-UI.md §1.7).
+// 134-135]; docs/UI-REFERENCE.md §1.7).
 //
 // - Every open document has its own Auto Save entry, keyed by a document key
 //   (a new one per New/Open), so several browser tabs or windows never

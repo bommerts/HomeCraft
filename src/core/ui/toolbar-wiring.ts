@@ -5,8 +5,8 @@
 
 import type { App } from '../app';
 import { installEditTools } from '../edit-tools-builtin';
-import { installChiefCommands } from './chief-commands';
-import { installChiefHotkeys } from './chief-hotkeys';
+import { installShellCommands } from './shell-commands';
+import { installHotkeys } from './key-router';
 import { install3dContextMenu, installContextMenuDismiss, planContextClick } from './contextmenu';
 import { EditToolbar } from './edittoolbar';
 import { StatusBar } from './statusbar';
@@ -43,11 +43,11 @@ export function setStatusField(name: string, text: string): void {
   statusBar?.setField(name, text);
 }
 
-export function installChiefUi(app: App): void {
+export function installShellUi(app: App): void {
   if (installed === app) return;
   installed = app;
-  installChiefCommands(app);
-  installChiefHotkeys(app);
+  installShellCommands(app);
+  installHotkeys(app);
   installEditTools(app);
   installContextMenuDismiss();
   statusBar = new StatusBar(app);
@@ -59,5 +59,5 @@ export function installChiefUi(app: App): void {
   // Expose the status-field contract on the UI object (app.ui.setStatusField).
   (app.ui as unknown as { setStatusField?: typeof setStatusField }).setStatusField = setStatusField;
   // Debug handle (dev builds), next to window.__app.
-  if (import.meta.env?.DEV) Object.assign(window, { __chiefUi: { statusBar, editToolbar, getToolbar } });
+  if (import.meta.env?.DEV) Object.assign(window, { __shellUi: { statusBar, editToolbar, getToolbar } });
 }

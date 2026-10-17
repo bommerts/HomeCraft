@@ -11,7 +11,7 @@ import { add, norm, scale, sub, type Vec2 } from './geometry';
 import { emptyPlan, PlanStore, type PlanData, type Wall } from './model';
 import { entityTypes, type ToolPointer } from './registry';
 import { FIXTURES, fixtureApp, garagePlan, requestEveryJoint, segKey, wholeForm } from './tee-fixtures';
-import { loadAllRegistries } from './ui/chief-test-env';
+import { loadAllRegistries } from './ui/ui-test-env';
 
 const P = (x: number, y: number): Vec2 => ({ x, y });
 const wall = (id: string, a: Vec2, b: Vec2, extra: Partial<Wall> = {}): Wall => ({ id, levelId: 'L1', a, b, thickness: 6, height: 96, ...extra });

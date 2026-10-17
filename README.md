@@ -24,12 +24,13 @@ npm run typecheck  # TypeScript
 
 ## Using it
 
-The interface follows **Chief Architect Premier X18** (see
-[docs/CHIEF-UI.md](docs/CHIEF-UI.md)):
+The interface follows the conventions of Chief Architect Premier X18, so
+people who know that product feel at home (see
+[docs/UI-REFERENCE.md](docs/UI-REFERENCE.md)):
 
 - **Menu bar**: File, Edit, Build, Terrain, CAD, Tools, 3D, View, Window,
   Library, Help. Items show their toolbar icon and hotkey; items
-  we do not have yet are shown greyed, as in Chief. The desktop app uses a
+  we do not have yet are shown greyed. The desktop app uses a
   native menu bar with the same contents.
 - **Toolbars**: two rows that change with the active view (plan, 3D,
   layout, Materials List). Parent buttons (with a small blue triangle) hold
@@ -52,15 +53,15 @@ The interface follows **Chief Architect Premier X18** (see
 - **Specification dialogs**: double-click an object, or select it and
   press Ctrl+E, for its paneled Specification dialog with a live preview
   (OK is one undo step, Cancel undoes everything). Edit > Default Settings
-  is a searchable tree of defaults dialogs; Edit > Preferences has Chief's
-  panels.
+  is a searchable tree of defaults dialogs; Edit > Preferences holds the
+  app's settings.
 - **Status bar**: hover help or the active tool's hint, floor or layout
   page, layer of the selection, coordinates (right-click to choose fields).
 - **Dark mode**: Preferences > Colors > Interface Colors = System / Force
   Light / Force Dark. The plan keeps its own View Colors.
 
-The keys are Chief Architect X18's defaults (the full table is in
-[docs/CHIEF-UI.md §5](docs/CHIEF-UI.md#5-default-hotkeys)); the most used:
+The default keys match Chief Architect X18's (the full table is in
+[docs/UI-REFERENCE.md §5](docs/UI-REFERENCE.md#5-default-hotkeys)); the most used:
 
 | Key | Action |
 |---|---|
@@ -88,7 +89,7 @@ The keys are Chief Architect X18's defaults (the full table is in
 | F1 | Help (Help > Create Hotkey List lists every key) |
 | Wheel, middle-drag | Zoom and pan the plan |
 
-Keys only work where Chief's do (W draws a line in the plan and on a layout
+Keys only work in their own views (W draws a line in the plan and on a layout
 page; R moves a 3D camera), and while a mouse button is held letters and
 digits are hold keys, never hotkeys. The old single-letter tool keys that
 X18 does not use (I, D, N, O, B in the plan; 4, 5, Home; R rotate) are
@@ -103,7 +104,7 @@ marquee-select (Preferences > Edit > Marquee Select: Contained by default,
 Intersected or Center); Shift+drag adds and Ctrl+drag toggles, even when
 the drag starts on an object. Right-click selects an object without
 leaving the current tool and opens its contextual menu. Pressing both
-mouse buttons cancels, like Esc. A single selection shows Chief's edit
+mouse buttons cancels, like Esc. A single selection shows edit
 handles (move, rotate, resize, wall ends).
 
 **Walls:** with a straight wall tool, click and drag to draw one wall; a
@@ -119,8 +120,8 @@ next one draws. While drawing, type a length such as `12'6`, `150`, or
 shows the length and angle. Walls snap to 15° angles first (corners and
 walls count where that line meets them) and join a wall within their
 thickness; hold **Shift** to restrict to 45°/90°, **Ctrl** for no snaps
-and **S** to suspend object snaps (the same for every drawing tool). As in
-Chief, a wall stays whole where another wall starts or ends on its middle
+and **S** to suspend object snaps (the same for every drawing tool). A
+wall stays whole where another wall starts or ends on its middle
 (a T, also when a wall end is dragged there or Fix Wall Connections joins
 one there): Add Break (3) and Break Wall (Ctrl+B) divide walls, and walls
 drawn across each other are split where they cross. A wall drawn, dragged
@@ -173,10 +174,17 @@ Plans save as `.house` files (JSON). Work is also autosaved between sessions.
 | `src/core/materials.ts` | Materials and procedural textures |
 | `src/core/catalog.ts` | Library objects: placing, editing, Library panel |
 | `src/core/commands.ts` | File / Edit / View / Help commands, Preferences, Default Settings |
-| `src/core/ui/` | The Chief Architect X18 interface: menus, toolbars, Child Tool Palette, Tool Search, view tabs, side windows, Edit Toolbar, Specification dialogs, preferences, dark mode |
+| `src/core/ui/` | The interface: menus, toolbars, Child Tool Palette, Tool Search, view tabs, side windows, Edit Toolbar, Specification dialogs, preferences, dark mode |
 | `src/core/units.ts`, `prefs.ts`, `files.ts` | Units, user preferences, file access |
 | `src/features/<name>/` | One folder per feature (walls, openings, rooms, levels, ...) |
 | `electron/` | Desktop window, native menu bar and native open/save dialogs |
 | `docs/ARCHITECTURE.md` | The contract for writing features |
 
 Lengths are stored in inches.
+
+## Trademarks
+
+Chief Architect is a trademark of Chief Architect, Inc. Open 3D House Designer
+is an independent project. It is not affiliated with, sponsored by or endorsed
+by Chief Architect, Inc. The name is used only to describe the interface
+conventions this app follows.

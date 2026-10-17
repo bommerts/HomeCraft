@@ -103,15 +103,15 @@ export function describe(app: App, d: ViewDesc, raytrace: boolean): { kind: View
         const v = viewOf(c);
         const kind: ViewKind = v === 'section' || v === 'elevation' || v === 'wall-elevation' ? 'elevation' : v === 'camera' ? 'camera' : 'overview';
         // The tool that made it: "Back Clipped Cross Section", "Orthographic Floor Overview"...
-        return { kind, typeLabel: v === 'elevation' ? chiefLabel(v) : toolLabel(c), name: c.name };
+        return { kind, typeLabel: v === 'elevation' ? viewTabLabel(v) : toolLabel(c), name: c.name };
       }
       case 'kind': {
         const a = runtime()?.views.active;
         const name = d.kind === 'isometric' && a?.kind === 'isometric' ? a.title.replace(/^Isometric\s*—\s*/, '') : d.kind === 'floor-overview' ? app.level().name : null;
-        return { kind: 'overview', typeLabel: d.kind === 'floor-overview' && d.ortho ? 'Orthographic Floor Overview' : chiefLabel(d.kind), name };
+        return { kind: 'overview', typeLabel: d.kind === 'floor-overview' && d.ortho ? 'Orthographic Floor Overview' : viewTabLabel(d.kind), name };
       }
       case 'section':
-        return { kind: 'elevation', typeLabel: chiefLabel(d.kind), name: d.title };
+        return { kind: 'elevation', typeLabel: viewTabLabel(d.kind), name: d.title };
       case 'playback':
         return { kind: 'walk', typeLabel: 'Walkthrough', name: d.title };
     }
@@ -120,7 +120,7 @@ export function describe(app: App, d: ViewDesc, raytrace: boolean): { kind: View
   return out;
 }
 
-function chiefLabel(v: Parameters<typeof viewLabel>[0]): string {
+function viewTabLabel(v: Parameters<typeof viewLabel>[0]): string {
   switch (v) {
     case 'camera':
       return 'Full Camera';

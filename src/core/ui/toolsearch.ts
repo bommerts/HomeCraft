@@ -1,4 +1,4 @@
-// Tool Search (docs/CHIEF-UI.md §3.3, manual p.19): a search field
+// Tool Search (docs/UI-REFERENCE.md §3.3, manual p.19): a search field
 // right-aligned on the first toolbar row. Typing drops down a live list of
 // tools and commands whose name or description matches; each row shows the
 // icon, the name, where it lives (grey) and its hotkey. Up/Down move,
@@ -6,11 +6,11 @@
 
 import type { App } from '../app';
 import { commands, tools } from '../registry';
-import { familyOf, placedIds } from './chief-toolbars';
-import { hotkeyText } from './chief-hotkeys';
-import { activate, CHIEF_LABELS } from './toolbar';
+import { familyOf, placedIds } from './toolbar-layout';
+import { hotkeyText } from './key-router';
+import { activate, TOOLBAR_LABELS } from './toolbar';
 import { designedIcon, iconFor } from './icons';
-import { fallbackPath, isDynamicRef, type MenuSpec } from './chief-menus';
+import { fallbackPath, isDynamicRef, type MenuSpec } from './menu-bar';
 import { layoutWithFallbacks, parseAccessLabel } from './menu-model';
 
 export interface SearchItem {
@@ -153,7 +153,7 @@ export function searchIndex(): SearchItem[] {
     out.push({
       id: t.id,
       kind: 'tool',
-      label: menus.get(t.id)?.label ?? CHIEF_LABELS[t.id] ?? t.label,
+      label: menus.get(t.id)?.label ?? TOOLBAR_LABELS[t.id] ?? t.label,
       description: t.description ?? TOOL_DESCRIPTIONS[t.id] ?? '',
       path: pathOf(t.id, 'tool', placed, menus),
       hotkey: hotkeyText(t.id) ?? '',
@@ -166,7 +166,7 @@ export function searchIndex(): SearchItem[] {
     out.push({
       id: c.id,
       kind: 'command',
-      label: menus.get(c.id)?.label ?? (CHIEF_LABELS[c.id] ?? c.label).replace(/…$/, ''),
+      label: menus.get(c.id)?.label ?? (TOOLBAR_LABELS[c.id] ?? c.label).replace(/…$/, ''),
       description: c.description ?? '',
       path: pathOf(c.id, 'command', placed, menus),
       hotkey: hotkeyText(c.id) ?? '',

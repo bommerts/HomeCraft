@@ -11,7 +11,7 @@
   gap: 2px;
   max-width: calc(100% - 20px);
   padding: 2px 4px;
-  /* A flat docked strip in the chrome colours (CHIEF-UI §10.1: no rounded web cards). */
+  /* A flat docked strip in the chrome colours (UI-REFERENCE §10.1: no rounded web cards). */
   background: var(--chrome, #f0f0f0);
   border: 1px solid var(--chrome-border, #c8c8c8);
   border-radius: 0;
