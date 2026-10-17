@@ -306,7 +306,7 @@ export function parseTemplateFile(text: string, fileName: string, now = new Date
   try {
     raw = JSON.parse(text);
   } catch {
-    throw new Error(`"${fileName}" is not an Open 3D House Designer plan or template.`);
+    throw new Error(`"${fileName}" is not an Open Architect plan or template.`);
   }
   // Validates the plan (throws on anything that is not one).
   migrate(raw);

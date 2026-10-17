@@ -353,7 +353,7 @@ describe('user templates', () => {
     expect(plain.name).toBe('Lake House');
     expect(plain.units).toBe('imperial');
     expect(() => parseTemplateFile('{"hello":1}', 'x.house')).toThrow();
-    expect(() => parseTemplateFile('not json', 'x.house')).toThrow(/not an Open 3D House Designer/);
+    expect(() => parseTemplateFile('not json', 'x.house')).toThrow(/not an Open Architect/);
   });
 });
 

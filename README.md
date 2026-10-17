@@ -1,4 +1,4 @@
-# Open 3D House Designer
+# Open Architect
 
 Draw a house in 2D and walk through it in 3D. A Windows desktop app built with
 TypeScript, [three.js](https://threejs.org/) and [Electron](https://www.electronjs.org/)
@@ -184,11 +184,11 @@ Lengths are stored in inches.
 
 ## Authors
 
-Open 3D House Designer is written by [bommerts](https://github.com/bommerts).
+Open Architect is written by [bommerts](https://github.com/bommerts).
 
 ## License
 
-Copyright (C) 2026 the Open 3D House Designer authors.
+Copyright (C) 2026 the Open Architect authors.
 
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -199,7 +199,7 @@ PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
 
 ## Trademarks
 
-Chief Architect is a trademark of Chief Architect, Inc. Open 3D House Designer
+Chief Architect is a trademark of Chief Architect, Inc. Open Architect
 is an independent project. It is not affiliated with, sponsored by or endorsed
 by Chief Architect, Inc. The name is used only to describe the interface
 conventions this app follows.

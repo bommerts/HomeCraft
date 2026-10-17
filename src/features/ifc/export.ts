@@ -254,9 +254,9 @@ export function exportIfc(store: PlanStore, options: IfcExportOptions = {}): Ifc
   const orgName = (opts.organization ?? '').trim();
   const person = w.add('IFCPERSON', null, null, author || 'Designer', null, null, null, null, null);
   const org = w.add('IFCORGANIZATION', null, orgName || 'Unknown', null, null, null);
-  const appOrg = w.add('IFCORGANIZATION', null, 'Open 3D House Designer', null, null, null);
+  const appOrg = w.add('IFCORGANIZATION', null, 'Open Architect', null, null, null);
   const pao = w.add('IFCPERSONANDORGANIZATION', person, org, null);
-  const app = w.add('IFCAPPLICATION', appOrg, opts.appVersion ?? '0.1.0', 'Open 3D House Designer', 'Open3DHouseDesigner');
+  const app = w.add('IFCAPPLICATION', appOrg, opts.appVersion ?? '0.1.0', 'Open Architect', 'OpenArchitect');
   const oh = w.add('IFCOWNERHISTORY', pao, app, null, enm('ADDED'), null, null, null, int(Math.floor(now.getTime() / 1000)));
 
   const units = w.add('IFCUNITASSIGNMENT', [
@@ -1164,8 +1164,8 @@ export function exportIfc(store: PlanStore, options: IfcExportOptions = {}): Ifc
     timeStamp: now.toISOString().slice(0, 19),
     author: [author],
     organization: [orgName],
-    preprocessor: `Open 3D House Designer ${opts.appVersion ?? '0.1.0'}`,
-    originatingSystem: 'Open 3D House Designer',
+    preprocessor: `Open Architect ${opts.appVersion ?? '0.1.0'}`,
+    originatingSystem: 'Open Architect',
     authorization: '',
     schema: 'IFC4',
   });

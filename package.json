@@ -1,6 +1,6 @@
 {
-  "name": "open-3d-house-designer",
-  "productName": "Open 3D House Designer",
+  "name": "open-architect",
+  "productName": "Open Architect",
   "version": "0.1.0",
   "private": true,
   "description": "Draw houses in 2D and walk through them in 3D.",
@@ -20,8 +20,8 @@
     "three-mesh-bvh": "0.9.14"
   },
   "build": {
-    "appId": "org.open3dhousedesigner.app",
-    "productName": "Open 3D House Designer",
+    "appId": "org.openarchitect.app",
+    "productName": "Open Architect",
     "files": [
       "dist/**",
       "electron/**",
@@ -30,9 +30,9 @@
     "fileAssociations": [
       {
         "ext": "house",
-        "name": "Open 3D House Designer Plan",
-        "description": "Open 3D House Designer plan",
-        "mimeType": "application/x-open3dhousedesigner-plan",
+        "name": "Open Architect Plan",
+        "description": "Open Architect plan",
+        "mimeType": "application/x-openarchitect-plan",
         "role": "Editor"
       }
     ]

@@ -1,6 +1,6 @@
 # User interface reference
 
-This is the spec for the Open 3D House Designer interface. Its menus, toolbars,
+This is the spec for the Open Architect interface. Its menus, toolbars,
 hotkeys and workflows follow the conventions of Chief Architect Premier X18,
 so that people who know that product feel at home. The icons, text and code are
 written for this project. Chief Architect is a trademark of Chief Architect, Inc.;
@@ -81,7 +81,7 @@ The **membership** of each menu is [M]. Every item was found as a
 
 The pieces, top to bottom:
 
-1. **Title bar.** Native window frame [I]. In Electron keep `frame: true` (Windows) and set the title from the active tab: `<Document> - [<view type>: <view name>] - Open 3D House Designer` [I]. Chief names the document and the view type, or the saved view's name if it has one, in every view window's title and tab [M p.181].
+1. **Title bar.** Native window frame [I]. In Electron keep `frame: true` (Windows) and set the title from the active tab: `<Document> - [<view type>: <view name>] - Open Architect` [I]. Chief names the document and the view type, or the saved view's name if it has one, in every view window's title and tab [M p.181].
 2. **Menu bar** directly below the title bar [M p.18]. Items with an icon on the left also have a toolbar button. Default hotkeys are shown right-aligned [M p.18]. A submenu shows an arrow on its right [M p.18].
 3. **Toolbars** are docked at the top in **two rows** in the Default configuration [I]. Toolbars belong to *view types*: the toolbars in a plan view differ from those in a camera view, a layout or a Materials List [M p.158]. A tool that cannot be used in the current view is drawn pale grey [M p.158]. Every toolbar has a dotted grab bar on its left and can be docked to any side or floated [M p.161]. The button size defaults to 20 px [M p.160]. See §3.
 4. **Child Tool Palette.** A side window docked on the **left** by default [M p.158]. It shows the child tools of the last parent button pressed. It applies only when Preferences > Appearance > Toolbars is set to *Child Tool Palette*. The other mode is *Drop Down*, where an arrow beside a parent button opens a list [M p.125]. **Decision [I]:** ship *Child Tool Palette* as the default and support both.
@@ -200,7 +200,7 @@ object or edit handle opens Help on that topic [M p.33].
 
 - All twelve menus exist [M]. Each is used as a `Menu>` path prefix in the manual: File 126×, Build 158×, Tools 138×, Edit 95×, CAD 91×, 3D 86×, View 52×, Terrain 38×, Window 23×, Library 10×, Help 9×, Account 5×.
 - The order is [I]. It follows the long-standing Chief/Home Designer sequence `File Edit Build Terrain CAD Tools 3D View Window Help`, with Library and Account inserted before Help. (`ca-x18-reference.md` lists `… Tools, 3D, CAD, View …`. If a screenshot settles it, change only `MENU_ORDER`.)
-- On macOS the app menu ("Open 3D House Designer") comes first and holds About, Preferences and Quit [M p.123].
+- On macOS the app menu ("Open Architect") comes first and holds About, Preferences and Quit [M p.123].
 
 **Rules for Agent A**
 
@@ -716,7 +716,7 @@ These are the Window and Zoom tools [M p.181–186].
 | ——— Technical Support · ChiefTalk · Export Logs | | MISSING (skip; Export Logs is cheap in Electron) |
 | Download Program Updates | | MISSING (skip) |
 | Visit … Web Site | | MISSING (cheap link) |
-| ——— About Open 3D House Designer | | → `help.about` |
+| ——— About Open Architect | | → `help.about` |
 
 ### 2.13 Native Electron menu (Agent A)
 
@@ -1217,7 +1217,7 @@ Shift, Ctrl, Alt and S take effect when pressed or released, without moving the 
 
 **Chief wins.** Every key X18 uses means what it means in X18, in the views
 where X18 uses it. Our earlier keys that X18 does not use stay available as
-the opt-in hotkey preset *"Classic Open 3D House Designer keys"* (pref
+the opt-in hotkey preset *"Classic Open Architect keys"* (pref
 `hotkeyPreset: 'classic'`), only in the Floor Plan and only when they are not
 X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 
@@ -1972,7 +1972,7 @@ positions see §4.
 | command | `view.levelsAbove` | Show Levels Above Current (3D) | View | 3D > Camera View Options > Show Floors Above | OURS (Chief: Floor Overview vs Full Overview) |
 | command | `view.frame3d` | Frame House in 3D | View | Window > Fill Window Building Only (3D tab active) |  |
 | command | `help.keys` | Keyboard Shortcuts | Help [F1] | Tools > Toolbars and Hotkeys > Create Hotkey List | F1 moves to Help > Launch Help |
-| command | `help.about` | About Open 3D House Designer | Help | Help > About Open 3D House Designer |  |
+| command | `help.about` | About Open Architect | Help | Help > About Open Architect |  |
 | command | `openings.flipHinge` | Flip Door Hinge Side | Openings [F] | Door Edit Toolbar: Change Opening/Hinge Side | key F dropped (Chief F = Fillet edit behavior) |
 | command | `openings.flipSwing` | Flip Door Swing | Openings [Shift+F] | Door Edit Toolbar: Change Swing Side | Shift+F dropped |
 | command | `levels.addAbove` | Add Floor Above… | Build/Floors | Build > Floor > Build New Floor… |  |

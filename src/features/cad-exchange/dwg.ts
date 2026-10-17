@@ -85,8 +85,8 @@ export async function showDwgHelp(app: App, kind: 'import' | 'export'): Promise<
       };
       p(
         desktop
-          ? 'DWG is AutoCAD’s closed format. Open 3D House Designer reads and writes it through the free ODA File Converter from the Open Design Alliance, which was not found on this computer.'
-          : 'DWG is AutoCAD’s closed format. In the desktop app, Open 3D House Designer reads and writes it through the free ODA File Converter; a web browser cannot.',
+          ? 'DWG is AutoCAD’s closed format. Open Architect reads and writes it through the free ODA File Converter from the Open Design Alliance, which was not found on this computer.'
+          : 'DWG is AutoCAD’s closed format. In the desktop app, Open Architect reads and writes it through the free ODA File Converter; a web browser cannot.',
       );
       p(
         desktop

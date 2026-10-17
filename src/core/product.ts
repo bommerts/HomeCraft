@@ -16,7 +16,7 @@ const pkg: PackageInfo = (() => {
   }
 })();
 
-export const PRODUCT_NAME = pkg.productName || 'Open 3D House Designer';
+export const PRODUCT_NAME = pkg.productName || 'Open Architect';
 export const APP_VERSION = pkg.version || '0.0.0';
 
 /** "Version 0.1.0 (development build, desktop, Electron 33.2)". */

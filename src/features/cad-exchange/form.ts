@@ -72,7 +72,7 @@ export function planBaseName(app: App): string {
   const path = app.filePath;
   const fromPath = path ? path.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, '') : '';
   const title = typeof document !== 'undefined' ? document.title.split(' — ')[0].replace(/\s*•\s*$/, '').trim() : '';
-  const name = fromPath || (title && title !== 'Untitled' && title !== 'Open 3D House Designer' ? title : '') || 'My House';
+  const name = fromPath || (title && title !== 'Untitled' && title !== 'Open Architect' ? title : '') || 'My House';
   return name.replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim() || 'My House';
 }
 

@@ -118,7 +118,7 @@ registerCommand({ id: 'view.frame3d', label: 'Frame House in 3D', menu: 'View', 
 
 // Help
 registerCommand({ id: 'help.keys', label: 'Keyboard Shortcuts', menu: 'Help', order: 1, key: 'F1', run: (app) => showShortcuts(app) });
-registerCommand({ id: 'help.about', label: 'About Open 3D House Designer', menu: 'Help', order: 2, run: (app) => showAbout(app) });
+registerCommand({ id: 'help.about', label: 'About Open Architect', menu: 'Help', order: 2, run: (app) => showAbout(app) });
 
 // ---------------------------------------------------------------------------
 // Dialogs

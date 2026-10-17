@@ -1,6 +1,6 @@
 # Architecture
 
-Open 3D House Designer is a TypeScript + three.js app (Vite for the browser
+Open Architect is a TypeScript + three.js app (Vite for the browser
 build, Electron for the desktop shell). This document is the contract that
 every feature module follows.
 

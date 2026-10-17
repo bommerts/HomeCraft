@@ -119,6 +119,6 @@ describe('titles', () => {
   it('states the file name, view type and view name like Chief', () => {
     expect(tabTitle('Sample House', 'Floor Plan', 'Working Plan View')).toBe('Sample House [Floor Plan: Working Plan View]');
     expect(tabTitle('Sample House', 'Perspective Full Overview', null)).toBe('Sample House [Perspective Full Overview]');
-    expect(windowTitle('Sample House', true, 'Full Camera', 'Camera 1', 'Open 3D House Designer')).toBe('Sample House * - [Full Camera: Camera 1] - Open 3D House Designer');
+    expect(windowTitle('Sample House', true, 'Full Camera', 'Camera 1', 'Open Architect')).toBe('Sample House * - [Full Camera: Camera 1] - Open Architect');
   });
 });

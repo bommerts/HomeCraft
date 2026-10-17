@@ -465,7 +465,7 @@ export function openRecoveryDialog(manager: AutosaveManager, entries: AutosaveEn
       'p',
       'recover-intro',
       opts.startup
-        ? 'Open 3D House Designer closed before these plans were saved. Open one to recover its Auto Save file, then save it.'
+        ? 'Open Architect closed before these plans were saved. Open one to recover its Auto Save file, then save it.'
         : 'Auto Save files of plans with unsaved changes. Open one to recover it, then save it.',
     );
     const wrap = h('div', 'recover-wrap');

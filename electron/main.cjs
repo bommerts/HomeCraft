@@ -19,11 +19,17 @@ const fsSync = require('node:fs');
 const path = require('node:path');
 const { archiveDirName, archiveFileName, planArgFromArgv, restoreBounds, safeKey, writeFileAtomic, ARCHIVE_MODES } = require('./file-utils.cjs');
 
-const FILTERS = [{ name: 'Open 3D House Designer plan', extensions: ['house'] }];
-const APP_NAME = 'Open 3D House Designer';
+const FILTERS = [{ name: 'Open Architect plan', extensions: ['house'] }];
+const APP_NAME = 'Open Architect';
 
 // Automated tests: a private profile folder, and windows that are never shown.
 if (process.env.O3HD_USER_DATA) app.setPath('userData', path.resolve(process.env.O3HD_USER_DATA));
+else {
+  // The app was called Open 3D House Designer: an existing profile folder from
+  // then (preferences, templates, Auto Save, archives) stays in use.
+  const legacy = path.join(app.getPath('appData'), 'Open 3D House Designer');
+  if (fsSync.existsSync(legacy)) app.setPath('userData', legacy);
+}
 const KEEP_HIDDEN = process.env.O3HD_HIDDEN === '1';
 
 // Small JSON files under userData: the interface theme (applied before the

@@ -44,7 +44,7 @@ import './core/ui/toolpalette';
 import './core/ui/project-browser';
 import './core/ui/plan-commands';
 
-const PLAN_FILTERS = [{ name: 'Open 3D House Designer plan', extensions: ['house'] }];
+const PLAN_FILTERS = [{ name: 'Open Architect plan', extensions: ['house'] }];
 
 /** The document side of electron/preload.cjs (beyond core/files.ts's DesktopApi). */
 interface DesktopDocs {
@@ -262,13 +262,13 @@ class AppImpl implements App {
   updateTitle(): void {
     // The page title keeps "<plan> • — <app>" (features read the plan name from it);
     // the desktop window shows Chief's "<plan> - [<view type>: <view name>] - <app>".
-    const title = `${this.displayName()}${this.dirty ? ' •' : ''} — Open 3D House Designer`;
+    const title = `${this.displayName()}${this.dirty ? ' •' : ''} — Open Architect`;
     if (document.title !== title) {
       document.title = title;
       this.views?.refresh();
     }
     const v = this.views?.active;
-    const native = v ? windowTitle(this.displayName(), this.dirty, v.typeLabel, v.name, 'Open 3D House Designer') : title;
+    const native = v ? windowTitle(this.displayName(), this.dirty, v.typeLabel, v.name, 'Open Architect') : title;
     if (native !== this.nativeTitle) {
       this.nativeTitle = native;
       void this.files.desktop?.setTitle(native);
@@ -290,7 +290,7 @@ class AppImpl implements App {
   async confirmDiscard(): Promise<boolean> {
     if (!this.dirty) return true;
     const r = await this.ui.dialog({
-      title: 'Open 3D House Designer',
+      title: 'Open Architect',
       body: `Do you want to save changes to ${this.displayName()}?\n\nYour changes will be lost if you don't save them.`,
       buttons: [
         { id: 'save', label: 'Save', primary: true },
@@ -661,7 +661,7 @@ window.addEventListener('drop', (e) => {
   e.preventDefault();
   const file = [...(e.dataTransfer?.files ?? [])].find((f) => /\.(house|json)$/i.test(f.name));
   if (file) void app.openDropped(file);
-  else app.ui.toast('Drop an Open 3D House Designer plan (.house) to open it.');
+  else app.ui.toast('Drop an Open Architect plan (.house) to open it.');
 });
 
 app.views.install();

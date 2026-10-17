@@ -99,7 +99,7 @@ export async function saveDefaults(app: App): Promise<void> {
 
 export async function importDefaults(app: App): Promise<void> {
   const file = await app.files.open([
-    { name: 'Open 3D House Designer plan', extensions: ['house'] },
+    { name: 'Open Architect plan', extensions: ['house'] },
     { name: 'JSON', extensions: ['json'] },
   ]);
   if (!file?.text) return;

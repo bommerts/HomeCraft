@@ -86,7 +86,7 @@ export function planName(app: App): string {
   const fromPath = app.filePath?.split(/[\\/]/).pop()?.replace(/\.(house|json)$/i, '');
   if (fromPath) return fromPath;
   const t = document.title.split(' — ')[0].replace(/\s*•\s*$/, '').trim();
-  return t && t !== 'Open 3D House Designer' && t !== 'Untitled' ? t : 'My House';
+  return t && t !== 'Open Architect' && t !== 'Untitled' ? t : 'My House';
 }
 
 function fileSafe(s: string): string {

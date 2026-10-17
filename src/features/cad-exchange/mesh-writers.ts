@@ -265,7 +265,7 @@ export function writeCollada(meshes: THREE.Mesh[], opts: ColladaOptions = {}): s
   return [
     '<?xml version="1.0" encoding="utf-8"?>',
     '<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">',
-    `<asset><contributor><authoring_tool>Open 3D House Designer</authoring_tool></contributor><created>${date}</created><modified>${date}</modified><unit name="${xml(unit.name)}" meter="${unit.meter}"/><up_axis>${opts.upAxis ?? 'Y_UP'}</up_axis></asset>`,
+    `<asset><contributor><authoring_tool>Open Architect</authoring_tool></contributor><created>${date}</created><modified>${date}</modified><unit name="${xml(unit.name)}" meter="${unit.meter}"/><up_axis>${opts.upAxis ?? 'Y_UP'}</up_axis></asset>`,
     images.length ? `<library_images>${images.join('')}</library_images>` : '',
     `<library_effects>${effects.join('')}</library_effects>`,
     `<library_materials>${materials.join('')}</library_materials>`,
@@ -286,7 +286,7 @@ export function writeCollada(meshes: THREE.Mesh[], opts: ColladaOptions = {}): s
  */
 export function writeObj(meshes: THREE.Mesh[], mtlFile: string, textures?: Map<THREE.Material, TextureFile>): { obj: string; mtl: string } {
   const namer = new MaterialNamer(textures);
-  const out: string[] = ['# Open 3D House Designer', `mtllib ${mtlFile}`];
+  const out: string[] = ['# Open Architect', `mtllib ${mtlFile}`];
   const usedNames = new Set<string>();
   const v3 = new THREE.Vector3();
   let base = 1;
@@ -328,7 +328,7 @@ export function writeObj(meshes: THREE.Mesh[], mtlFile: string, textures?: Map<T
     }
     base += pos.count;
   });
-  const mtl: string[] = ['# Open 3D House Designer'];
+  const mtl: string[] = ['# Open Architect'];
   for (const m of namer.all()) {
     mtl.push('', `newmtl ${m.name}`, 'Ka 0 0 0', `Kd ${m.color.map(num).join(' ')}`, 'Ks 0.04 0.04 0.04', 'Ns 12', `d ${num(m.opacity)}`, `Tr ${num(1 - m.opacity)}`, 'illum 2');
     if (m.texture) mtl.push(`map_Kd ${m.texture.path}`);

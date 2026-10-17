@@ -13,7 +13,7 @@
 //
 // The old command keys that clash with Chief are cleared from the registries,
 // and single-letter tool keys are removed. Those that are not X18 keys stay
-// available as the opt-in "Classic Open 3D House Designer keys" preset (pref
+// available as the opt-in "Classic Open Architect keys" preset (pref
 // `hotkeyPreset`), in the Floor Plan only, and never as hold keys.
 
 import type { App } from '../app';

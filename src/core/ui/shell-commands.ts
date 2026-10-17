@@ -273,7 +273,7 @@ registerCommand({
   description: 'How the program window works, with a link to the hotkey list.',
   run: async (app) => {
     const res = await app.ui.dialog({
-      title: 'Open 3D House Designer Help',
+      title: 'Open Architect Help',
       width: '520px',
       body:
         'The window has menus and two toolbar rows at the top (parent buttons open their child tools in the Child Tool Palette, or in a drop-down list), view tabs in the middle, side windows (Library Browser, Project Browser, Active Layer Display Options) at the sides, and the Edit Toolbar and status bar at the bottom.\n\n' +

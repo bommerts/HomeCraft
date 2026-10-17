@@ -116,7 +116,7 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, 
 }
 
 export const TEMPLATE_FILTERS = [
-  { name: 'Open 3D House Designer template or plan', extensions: ['house'] },
+  { name: 'Open Architect template or plan', extensions: ['house'] },
   { name: 'JSON', extensions: ['json'] },
 ];
 

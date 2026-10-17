@@ -1901,7 +1901,7 @@ export function migrationSourceVersion(): number | null {
 export function migrate(input: unknown): PlanData {
   const raw = clone(input) as Record<string, unknown> | null;
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.walls)) {
-    throw new Error('This file is not an Open 3D House Designer plan.');
+    throw new Error('This file is not an Open Architect plan.');
   }
   if (raw.version !== 1 && raw.version !== 2) {
     throw new Error(`Unsupported plan version: ${String(raw.version)}`);

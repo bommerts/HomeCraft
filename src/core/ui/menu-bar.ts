@@ -1024,7 +1024,7 @@ const HELP: MenuSpec[] = [
   X('Download Program Updates'),
   I('Visit &Web Site', 'help.website'),
   S,
-  I('&About Open 3D House Designer', 'help.about'),
+  I('&About Open Architect', 'help.about'),
 ];
 
 export const MENU_BAR: readonly TopSpec[] = [

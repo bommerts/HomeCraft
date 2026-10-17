@@ -307,8 +307,8 @@ export async function buildPdf(pages: PdfPage[], opts: PdfOptions = {}): Promise
   file.set(pagesId, `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`);
   file.set(catalogId, `<< /Type /Catalog /Pages ${pagesId} 0 R >>`);
   const info = [
-    `/Producer ${infoString('Open 3D House Designer')}`,
-    `/Creator ${infoString('Open 3D House Designer')}`,
+    `/Producer ${infoString('Open Architect')}`,
+    `/Creator ${infoString('Open Architect')}`,
     `/CreationDate (${pdfDate(opts.creationDate ?? new Date())})`,
     opts.title ? `/Title ${infoString(opts.title)}` : '',
     opts.author ? `/Author ${infoString(opts.author)}` : '',
