@@ -1,9 +1,15 @@
 # Open Architect
 
-Draw a house in 2D and walk through it in 3D. A Windows desktop app built with
+Draw a house in 2D and walk through it in 3D. A desktop app for Windows, macOS and Linux, built with
 TypeScript, [three.js](https://threejs.org/) and [Electron](https://www.electronjs.org/)
 (all MIT-licensed). The feature set is modelled on professional home-design
 software such as Chief Architect; see [ROADMAP.md](ROADMAP.md).
+
+## Download
+
+Installers for Windows, macOS and Linux are on the
+[Releases page](https://github.com/bommerts/Open-Architect/releases/latest).
+They are not code-signed yet; the release notes say how to open them.
 
 ## Run it
 
@@ -20,6 +26,7 @@ npm start          # builds, then opens the desktop app
 npm run dev        # browser version with live reload at http://localhost:5173
 npm test           # unit tests (Vitest)
 npm run typecheck  # TypeScript
+npm run dist       # installer for this system, in release/
 ```
 
 ## Using it

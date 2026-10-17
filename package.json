@@ -5,23 +5,25 @@
   "private": true,
   "description": "Draw houses in 2D and walk through them in 3D.",
   "license": "GPL-3.0-or-later",
+  "author": "bommerts",
+  "homepage": "https://github.com/bommerts/Open-Architect",
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --publish never",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
-  },
-  "dependencies": {
-    "three": "0.183.2",
-    "three-gpu-pathtracer": "0.0.24",
-    "three-mesh-bvh": "0.9.14"
   },
   "build": {
     "appId": "org.openarchitect.app",
     "productName": "Open Architect",
+    "artifactName": "Open-Architect-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "release"
+    },
     "files": [
       "dist/**",
       "electron/**",
@@ -35,11 +37,33 @@
         "mimeType": "application/x-openarchitect-plan",
         "role": "Editor"
       }
-    ]
+    ],
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "mac": {
+      "target": [{ "target": "dmg", "arch": ["universal"] }],
+      "category": "public.app-category.graphics-design",
+      "identity": null
+    },
+    "linux": {
+      "target": ["AppImage", "deb"],
+      "category": "Graphics",
+      "maintainer": "bommerts <44821497+bommerts@users.noreply.github.com>"
+    }
   },
   "devDependencies": {
     "@types/three": "0.183.1",
     "electron": "^33.2.0",
+    "electron-builder": "^26.15.3",
+    "three": "0.183.2",
+    "three-gpu-pathtracer": "0.0.24",
+    "three-mesh-bvh": "0.9.14",
     "typescript": "^5.6.3",
     "vite": "^5.4.11",
     "vitest": "3.2.7"
