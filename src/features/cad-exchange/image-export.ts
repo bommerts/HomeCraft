@@ -76,22 +76,39 @@ export async function renderPlanImage(app: App, o: PlanImageOptions): Promise<Bl
   canvas.height = Math.round(L.height * L.scale);
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas is not available.');
-  let pending = 0;
+  // Preload any uncached underlay images before drawing so exports wait for all of them without sleeping on cached ones.
+  const imgUrls = new Set<string>();
+  for (const p of L.prims) if (p.k === 'image' && p.src) imgUrls.add(p.src);
+  if (imgUrls.size) {
+    await Promise.race([
+      Promise.all(
+        [...imgUrls].map(
+          (src) =>
+            new Promise<void>((resolve) => {
+              const im = new Image();
+              im.onload = () => resolve();
+              im.onerror = () => resolve();
+              im.src = src;
+              if (im.complete) resolve();
+            }),
+        ),
+      ),
+      new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+    ]);
+  }
+  let loaded = false;
   const draw = (): void => {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.setTransform(L.scale, 0, 0, L.scale, 0, 0);
-    renderPrims(ctx, L.prims, L.vp, { onImageLoad: () => (pending += 1) });
+    renderPrims(ctx, L.prims, L.vp, { onImageLoad: () => (loaded = true) });
   };
   draw();
-  // Underlay images load asynchronously: wait for them, then draw again.
-  if (L.prims.some((p) => p.k === 'image')) {
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 100));
-      if (pending) break;
-    }
-    draw();
+  if (imgUrls.size) {
+    // Allow render2d's own image cache objects (if newly created above) to fire synchronous/microtask load before finishing.
+    await new Promise((r) => setTimeout(r, 0));
+    if (loaded) draw();
   }
   const fmt = IMAGE_FORMATS.find((f) => f.id === o.format) ?? IMAGE_FORMATS[0];
   return toBlob(canvas, fmt.mime);

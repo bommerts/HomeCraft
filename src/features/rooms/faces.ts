@@ -71,8 +71,9 @@ export function stemCover(store: PlanStore, host: Wall, t: TeeStem): [number, nu
     const cos = dot(v, norm(sub(host.b, host.a)));
     const sin = dot(v, sideNormal(host, t.side));
     if (sin > 1e-3) {
-      const mid = t.s + ((host.thickness / 2) * cos) / sin;
-      return [mid - t.half / sin, mid + t.half / sin];
+      const s = Math.max(sin, 0.1);
+      const mid = t.s + ((host.thickness / 2) * cos) / s;
+      return [mid - t.half / s, mid + t.half / s];
     }
   }
   return [t.s - t.half, t.s + t.half];

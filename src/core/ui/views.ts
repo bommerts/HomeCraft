@@ -561,12 +561,22 @@ export class ViewManager implements Views {
     }
   }
 
+  private lastSnapKey = '';
+
   /** Keep the live 3D tab's picture current, for when another 3D view takes the renderer (shown while tiled). */
   private snapshotLive(): void {
-    if (this.restoring || !this.current3d) return;
+    if (this.restoring || !this.current3d || this._tiling === 'tabs') return;
+    if (typeof document !== 'undefined' && document.hidden) return;
     if (this.order.filter((id) => !!this.tab(id).desc).length < 2) return;
     const t = this.tabs.get(this.current3d);
-    if (t) this.snapshot(t);
+    if (!t) return;
+    const v3 = this.app.view3d;
+    const cp = v3.camera.position;
+    const ct = v3.orbit.target;
+    const key = `${this.current3d}|${this.app.store.revision}|${cp.x.toFixed(1)},${cp.y.toFixed(1)},${cp.z.toFixed(1)}|${ct.x.toFixed(1)},${ct.y.toFixed(1)},${ct.z.toFixed(1)}|${v3.mode}`;
+    if (key === this.lastSnapKey && t.snap) return;
+    this.lastSnapKey = key;
+    this.snapshot(t);
   }
 
   // ---------------------------------------------------------------- tabs

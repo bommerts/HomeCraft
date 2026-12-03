@@ -34,6 +34,36 @@ export interface HlrResult {
  * @param edges 6 numbers per edge: x, y, n for each end.
  */
 export function hiddenLines(tris: Float32Array | number[], edges: Float32Array | number[], opts: HlrOptions): HlrResult {
+  const res = hiddenLineSets(tris, [edges], opts);
+  return { segs: res.sets[0], px: res.px };
+}
+
+/** Clip segment (x1,y1)->(x2,y2) to [minX,maxX]x[minY,maxY]; returns [t0,t1] or null. */
+function clipRectT(x1: number, y1: number, x2: number, y2: number, minX: number, minY: number, maxX: number, maxY: number): [number, number] | null {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  let t0 = 0;
+  let t1 = 1;
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) < 1e-12) return q >= 0;
+    const t = q / p;
+    if (p < 0) {
+      if (t > t1) return false;
+      if (t > t0) t0 = t;
+    } else {
+      if (t < t0) return false;
+      if (t < t1) t1 = t;
+    }
+    return true;
+  };
+  if (!clip(-dx, x1 - minX) || !clip(dx, maxX - x1) || !clip(-dy, y1 - minY) || !clip(dy, maxY - y1)) return null;
+  return [t0, t1];
+}
+
+/**
+ * Hidden-line removal for multiple edge sets sharing one rasterized depth buffer.
+ */
+export function hiddenLineSets(tris: Float32Array | number[], edgeSets: (Float32Array | number[])[], opts: HlrOptions): { sets: Float32Array[]; px: number } {
   const [wx0, wy0, wx1, wy1] = opts.window;
   const ww = Math.max(wx1 - wx0, 1e-6);
   const wh = Math.max(wy1 - wy0, 1e-6);
@@ -119,51 +149,66 @@ export function hiddenLines(tris: Float32Array | number[], edges: Float32Array |
     }
     return d;
   };
-  const out: number[] = [];
-  const ne = Math.floor(edges.length / 6);
-  for (let e = 0; e < ne; e++) {
-    const o = e * 6;
-    const x1 = edges[o];
-    const y1 = edges[o + 1];
-    const n1 = edges[o + 2];
-    const x2 = edges[o + 3];
-    const y2 = edges[o + 4];
-    const n2 = edges[o + 5];
-    const c1 = sx(x1);
-    const r1 = sy(y1);
-    const c2 = sx(x2);
-    const r2 = sy(y2);
-    const lenPx = Math.hypot(c2 - c1, r2 - r1);
-    const steps = Math.max(1, Math.ceil(lenPx / 0.5));
-    let runStart = -1;
-    const flush = (endT: number): void => {
-      if (runStart < 0) return;
-      const t0 = runStart;
-      runStart = -1;
-      if ((endT - t0) * lenPx < 0.35) return;
-      out.push(x1 + (x2 - x1) * t0, y1 + (y2 - y1) * t0, x1 + (x2 - x1) * endT, y1 + (y2 - y1) * endT);
-    };
-    for (let s = 0; s <= steps; s++) {
-      const t = s / steps;
-      const c = c1 + (c2 - c1) * t;
-      const r = r1 + (r2 - r1) * t;
-      const n = n1 + (n2 - n1) * t;
-      const z = depthOf(n);
-      const ci = Math.floor(c);
-      const ri = Math.floor(r);
-      let vis: boolean;
-      if (ci < 0 || ri < 0 || ci >= W || ri >= H) vis = true;
-      else {
-        const far = farthest(ci, ri);
-        const slack = opts.perspective ? tol + z * 0.004 : tol;
-        vis = z <= far + slack;
+  const sampleSet = (edges: Float32Array | number[]): Float32Array => {
+    if (!edges.length) return new Float32Array();
+    const out: number[] = [];
+    const ne = Math.floor(edges.length / 6);
+    for (let e = 0; e < ne; e++) {
+      const o = e * 6;
+      const x1 = edges[o];
+      const y1 = edges[o + 1];
+      const n1 = edges[o + 2];
+      const x2 = edges[o + 3];
+      const y2 = edges[o + 4];
+      const n2 = edges[o + 5];
+      const c1 = sx(x1);
+      const r1 = sy(y1);
+      const c2 = sx(x2);
+      const r2 = sy(y2);
+      const lenPx = Math.hypot(c2 - c1, r2 - r1);
+      if (lenPx < 0.35) continue;
+      // Clip pixel stepping to the z-buffer bounds so huge off-screen edges resolve in O(W + H).
+      const span = clipRectT(c1, r1, c2, r2, -1, -1, W + 1, H + 1);
+      if (!span) {
+        out.push(x1, y1, x2, y2);
+        continue;
       }
-      if (vis && runStart < 0) runStart = t;
-      else if (!vis && runStart >= 0) flush(Math.max(runStart, t - 1 / steps));
+      const [tIn, tOut] = span;
+      const inLenPx = (tOut - tIn) * lenPx;
+      const steps = Math.max(1, Math.ceil(inLenPx / 0.5));
+      const dt = (tOut - tIn) / steps;
+      let runStart = tIn > 0 ? 0 : -1;
+      const flush = (endT: number): void => {
+        if (runStart < 0) return;
+        const t0 = runStart;
+        runStart = -1;
+        if ((endT - t0) * lenPx < 0.35) return;
+        out.push(x1 + (x2 - x1) * t0, y1 + (y2 - y1) * t0, x1 + (x2 - x1) * endT, y1 + (y2 - y1) * endT);
+      };
+      for (let s = 0; s <= steps; s++) {
+        const t = tIn + dt * s;
+        const c = c1 + (c2 - c1) * t;
+        const r = r1 + (r2 - r1) * t;
+        const n = n1 + (n2 - n1) * t;
+        const z = depthOf(n);
+        const ci = Math.floor(c);
+        const ri = Math.floor(r);
+        let vis: boolean;
+        if (ci < 0 || ri < 0 || ci >= W || ri >= H) vis = true;
+        else {
+          const far = farthest(ci, ri);
+          const slack = opts.perspective ? tol + z * 0.004 : tol;
+          vis = z <= far + slack;
+        }
+        if (vis && runStart < 0) runStart = t;
+        else if (!vis && runStart >= 0) flush(Math.max(runStart, t - dt));
+      }
+      if (tOut < 1 && runStart < 0) runStart = tOut;
+      flush(1);
     }
-    flush(1);
-  }
-  return { segs: mergeSegments(out), px };
+    return mergeSegments(out);
+  };
+  return { sets: edgeSets.map(sampleSet), px };
 }
 
 /**

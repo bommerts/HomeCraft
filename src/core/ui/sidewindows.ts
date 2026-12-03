@@ -509,6 +509,7 @@ export class SideWindowManager implements SideWindows {
       const onUp = (): void => {
         s.removeEventListener('pointermove', onMove);
         s.removeEventListener('pointerup', onUp);
+        s.removeEventListener('pointercancel', onUp);
         document.body.classList.remove('sw-resizing-v');
         const total = groups.reduce((a, g) => a + g.getBoundingClientRect().height, 0) || 1;
         const sizes = groups.map((g) => (g.getBoundingClientRect().height / total) * groups.length);
@@ -517,6 +518,7 @@ export class SideWindowManager implements SideWindows {
       };
       s.addEventListener('pointermove', onMove);
       s.addEventListener('pointerup', onUp);
+      s.addEventListener('pointercancel', onUp);
     });
     return s;
   }

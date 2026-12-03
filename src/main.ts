@@ -55,8 +55,7 @@ interface DesktopDocs {
   finishClose?(): void;
   pendingPlans?(): Promise<string[]>;
   onOpenRequest?(fn: (path: string) => void): void;
-  pathForFile?(file: File): string | null;
-  openDroppedPlan?(path: string): Promise<{ path: string; text: string } | null>;
+  openDroppedPlan?(file: File): Promise<{ path: string; text: string } | null>;
   autosave?: DesktopAutosaveApi;
   archives?: { open(planPath: string | null): Promise<{ error?: string; dir?: string }>; count(planPath: string): Promise<number> };
 }
@@ -362,9 +361,8 @@ class AppImpl implements App {
   async openDropped(file: File): Promise<void> {
     if (!(await this.confirmDiscard())) return;
     const desk = this.docs;
-    const path = desk?.pathForFile?.(file) ?? null;
-    if (path && desk?.openDroppedPlan) {
-      const r = await desk.openDroppedPlan(path);
+    if (desk?.openDroppedPlan) {
+      const r = await desk.openDroppedPlan(file);
       if (r) {
         await this.openText(r.text, r.path, null);
         return;
@@ -509,7 +507,7 @@ class AppImpl implements App {
     }
     if (!opened) {
       // File > New Plan: the default template (the templates feature), else an empty plan.
-      if (commands.get('file.new')) this.runCommand('file.new');
+      if (commands.get('file.new')) await this.runCommand('file.new');
       else await this.loadPlan(emptyPlan(), { confirm: false });
     }
     // Like Chief, only work cut off by an improper shutdown is offered; files of a
@@ -574,14 +572,14 @@ const restorePlanViewport = (): void => {
   minimapSaved = null;
   app.editor.requestDraw();
 };
+const planCanvas = $<HTMLCanvasElement>('#plan-canvas');
 app.view3d.onWalkerMove = (p, heading, levelId) => {
   app.editor.cameraMarker = p ? { p, heading } : null;
   if (levelId && levelId !== app.levelId) app.setLevel(levelId);
   const ed = app.editor;
-  const canvas = $<HTMLCanvasElement>('#plan-canvas');
-  if (p && minimapShowing() && canvas.clientWidth > 0) {
-    const w = canvas.clientWidth;
-    const h = canvas.clientHeight;
+  if (p && minimapShowing() && planCanvas.clientWidth > 0) {
+    const w = planCanvas.clientWidth;
+    const h = planCanvas.clientHeight;
     let recentre = false;
     if (!minimapSaved) {
       minimapSaved = { zoom: ed.zoom, origin: { ...ed.origin } };

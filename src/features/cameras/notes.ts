@@ -152,9 +152,9 @@ export function dimText(n: Pick<SectionNote, 'a' | 'b'>): string {
 
 const textCache = new Map<string, THREE.CanvasTexture>();
 
-function textTexture(text: string, color: string): { tex: THREE.CanvasTexture; aspect: number } {
+function textTexture(text: string, color: string, useCache = true): { tex: THREE.CanvasTexture; aspect: number; owned: boolean } {
   const key = `${color}|${text}`;
-  let tex = textCache.get(key);
+  let tex = useCache ? textCache.get(key) : undefined;
   const px = 64;
   const font = `${px}px Arial, Helvetica, sans-serif`;
   if (!tex) {
@@ -171,11 +171,10 @@ function textTexture(text: string, color: string): { tex: THREE.CanvasTexture; a
     tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 4;
-    if (textCache.size > 400) textCache.clear();
-    textCache.set(key, tex);
+    if (useCache) textCache.set(key, tex);
   }
   const img = tex.image as HTMLCanvasElement;
-  return { tex, aspect: img.width / img.height };
+  return { tex, aspect: img.width / img.height, owned: !useCache };
 }
 
 class NoteBuilder {
@@ -203,14 +202,15 @@ function noteMaterial(color: string): THREE.MeshBasicMaterial {
 }
 
 /** A text label as a textured plane: centred on `at` horizontally, its baseline at `at` (rotated by `angle`). */
-function textMesh(text: string, at: Vec2, h: number, angle: number, color: string): THREE.Mesh {
-  const { tex, aspect } = textTexture(text, color);
+function textMesh(text: string, at: Vec2, h: number, angle: number, color: string, useCache = true): THREE.Mesh {
+  const { tex, aspect, owned } = textTexture(text, color, useCache);
   const H = h * 1.25;
   const W = H * aspect;
   const geo = new THREE.PlaneGeometry(W, H);
   // Baseline at 0.95/1.25 of the canvas height from its top.
   geo.translate(0, H / 2 - H * (0.95 / 1.25) + 0.0, 0);
   const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide, depthTest: false, depthWrite: false, fog: false, toneMapped: false });
+  if (owned) mat.userData.ownsMap = true;
   const m = new THREE.Mesh(geo, mat);
   m.position.set(at.x, at.y, 0);
   m.rotation.z = angle;
@@ -219,7 +219,7 @@ function textMesh(text: string, at: Vec2, h: number, angle: number, color: strin
 }
 
 /** Build the notes of a view (in view coordinates; the caller places the group on the cut plane). */
-export function buildNotes(notes: SectionNote[], ink: string, selected: Set<string>, selColor: string): THREE.Group {
+export function buildNotes(notes: SectionNote[], ink: string, selected: Set<string>, selColor: string, useCache = true): THREE.Group {
   const group = new THREE.Group();
   const byColor = new Map<string, NoteBuilder>();
   const lines = (color: string): NoteBuilder => {
@@ -230,7 +230,7 @@ export function buildNotes(notes: SectionNote[], ink: string, selected: Set<stri
   for (const n of notes) {
     const color = selected.has(n.id) ? selColor : ink;
     if (n.kind === 'text') {
-      if (n.text) group.add(textMesh(n.text, n.a, TEXT_H, 0, color));
+      if (n.text) group.add(textMesh(n.text, n.a, TEXT_H, 0, color, useCache));
       continue;
     }
     const b = n.b ?? n.a;
@@ -253,7 +253,7 @@ export function buildNotes(notes: SectionNote[], ink: string, selected: Set<stri
     const nx = -Math.sin(angle);
     const ny = Math.cos(angle);
     const mid = { x: (n.a.x + b.x) / 2 + nx * 2, y: (n.a.y + b.y) / 2 + ny * 2 };
-    group.add(textMesh(dimText(n), mid, DIM_TEXT_H, angle, color));
+    group.add(textMesh(dimText(n), mid, DIM_TEXT_H, angle, color, useCache));
   }
   for (const [color, b] of byColor) {
     if (!b.pos.length) continue;
@@ -271,7 +271,9 @@ function disposeGroup(g: THREE.Object3D): void {
     const m = o as THREE.Mesh;
     if (!m.isMesh) return;
     m.geometry.dispose();
-    (m.material as THREE.Material).dispose();
+    const mat = m.material as THREE.MeshBasicMaterial;
+    if (mat.userData?.ownsMap) mat.map?.dispose();
+    mat.dispose();
   });
 }
 
@@ -429,6 +431,20 @@ export class SectionNotes {
       disposeGroup(g.group);
       this.groups.delete(id);
     }
+    if (textCache.size > 400) {
+      const live = new Set<THREE.Texture>();
+      for (const entry of this.groups.values()) {
+        entry.group.traverse((o) => {
+          const map = ((o as THREE.Mesh).material as THREE.MeshBasicMaterial | undefined)?.map;
+          if (map) live.add(map);
+        });
+      }
+      for (const [key, tex] of textCache) {
+        if (live.has(tex)) continue;
+        tex.dispose();
+        textCache.delete(key);
+      }
+    }
   }
 
   /** Before a render: show the notes of the camera being rendered (by the live view, a thumbnail or a layout sheet). */
@@ -482,7 +498,7 @@ export class SectionNotes {
     if (!cam?.section || !this.armed || !this.start || !this.cur) return;
     const note: SectionNote = { id: 'preview', kind: this.armed, a: this.start, b: this.cur };
     const vc = viewColors(this.app.prefs);
-    const g = buildNotes([note], vc.selectionLine, new Set(), vc.selectionLine);
+    const g = buildNotes([note], vc.selectionLine, new Set(), vc.selectionLine, false);
     placeOnPlane(g, cam.section);
     g.visible = false;
     this.preview = g;

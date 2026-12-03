@@ -34,6 +34,7 @@ import {
   type PropSection,
 } from '../../core/registry';
 import { gradeOf } from '../../core/shared';
+import { openDefaultsSection } from '../../core/ui/defaults-dialog';
 import { formatLength } from '../../core/units';
 import { buildFoundation, buildFoundationWall, footingSideIn } from './build3d';
 import { drawFoundation, drawFoundationWall } from './draw2d';
@@ -447,7 +448,7 @@ registerTool(
             { kind: 'info', label: 'Thickness', value: formatLength(f.wallThickness) },
             { kind: 'info', label: 'Footing', value: `${formatLength(f.footingWidth)} wide, ${formatLength(f.footingDepth)} deep` },
             { kind: 'info', label: 'Height', value: `${formatLength(app.level().height)} (the floor's height)` },
-            { kind: 'button', label: 'Foundation defaults…', run: () => void import('../../core/ui/defaults-dialog').then((m) => m.openDefaultsSection('foundation', app)) },
+            { kind: 'button', label: 'Foundation defaults…', run: () => void openDefaultsSection('foundation', app) },
           ],
         },
       ];

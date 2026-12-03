@@ -767,7 +767,8 @@ registerEntityType({
   paste(d, data, levelId, delta) {
     const src = data as WallClip;
     if (!src?.wall) return null;
-    const { id: _id, levelId: _l, a, b, thickness, height, ...extra } = src.wall;
+    const { id: _id, levelId: _l, a, b, thickness, height, ...rawExtra } = src.wall;
+    const extra = clone(rawExtra);
     void _id;
     void _l;
     if (extra.curve) {
@@ -790,7 +791,7 @@ registerEntityType({
       const host = pieces.find((p) => closestOnSegment(at, p.a, p.b).d < 1);
       if (!host) continue;
       const id = newId('o');
-      d.openings.push({ ...o, id, wallId: host.id, offset: dist(host.a, at) });
+      d.openings.push({ ...clone(o), id, wallId: host.id, offset: dist(host.a, at) });
       applyOverrides(d, id, src.openingMaterials?.[o.id]);
     }
     return pieces[0].id;
@@ -880,7 +881,12 @@ registerDrawer({
   order: 30,
   draw(app, d, level, opts) {
     const outlines = app.store.outlines(level.id);
-    const openings = app.store.openingsOn(level.id);
+    const openingsByWall = new Map<string, Opening[]>();
+    for (const o of app.store.openingsOn(level.id)) {
+      let list = openingsByWall.get(o.wallId);
+      if (!list) openingsByWall.set(o.wallId, (list = []));
+      list.push(o);
+    }
     for (const w of app.store.wallsOn(level.id)) {
       const outline = outlines.get(w.id);
       if (!outline) continue;
@@ -897,11 +903,7 @@ registerDrawer({
           kind.draw2d(app, d, w, outline, opts);
           return;
         }
-        const { pieces } = wallPieces(
-          w,
-          outline,
-          openings.filter((o) => o.wallId === w.id),
-        );
+        const { pieces } = wallPieces(w, outline, openingsByWall.get(w.id) ?? []);
         for (const p of pieces) d.polygon(p.poly, { fill: WALL_FILL });
       });
     }
@@ -977,6 +979,12 @@ registerBuilder3D({
   order: 10,
   build(ctx) {
     const store = ctx.store;
+    const openingsByWall = new Map<string, Opening[]>();
+    for (const o of store.data.openings) {
+      let list = openingsByWall.get(o.wallId);
+      if (!list) openingsByWall.set(o.wallId, (list = []));
+      list.push(o);
+    }
     for (const level of ctx.plan.levels) {
       const outlines = store.outlines(level.id);
       const elev = level.elevation;
@@ -1041,11 +1049,9 @@ registerBuilder3D({
           for (const p of profile) if (p.s > s0 && p.s < s1) m = Math.max(m, p.y);
           return m;
         };
-        const { pieces, gaps } = wallPieces(
-          w,
-          outline,
-          [...store.data.openings.filter((o) => o.wallId === w.id), ...wallCuts(store.data, w)],
-        );
+        const ownOpenings = openingsByWall.get(w.id) ?? [];
+        const cuts = wallCuts(store.data, w);
+        const { pieces, gaps } = wallPieces(w, outline, cuts.length ? [...ownOpenings, ...cuts] : ownOpenings);
         const seg = (s0: number, s1: number, ya: number, yb: number): void => {
           if (yb - ya < 0.01 || s1 - s0 < 0.01) return;
           ctx.addBlocker({ a: add(w.a, scale(u, s0)), b: add(w.a, scale(u, s1)), thickness: w.thickness, y0: ya, y1: yb });

@@ -161,6 +161,7 @@ function textureColor(tex: THREE.Texture | null | undefined): THREE.Color | null
   } catch {
     out = null;
   }
+  if (avgCache.size >= 512) avgCache.clear();
   avgCache.set(tex.uuid, out);
   return out;
 }
@@ -310,6 +311,7 @@ export class TechniqueController {
   reapply(): void {
     this.restore();
     this.apply();
+    this.pruneCache();
   }
 
   private onRebuild(): void {
@@ -318,6 +320,22 @@ export class TechniqueController {
     this.clearLines();
     this.groundOrig = null;
     this.apply();
+    this.pruneCache();
+  }
+
+  private pruneCache(): void {
+    if (this.cache.size <= 128) return;
+    const used = new Set<THREE.Material>();
+    for (const mesh of this.swapped.keys()) {
+      const m = mesh.material;
+      if (Array.isArray(m)) for (const x of m) used.add(x);
+      else used.add(m);
+    }
+    for (const [key, m] of this.cache) {
+      if (used.has(m)) continue;
+      m.dispose();
+      this.cache.delete(key);
+    }
   }
 
   /** Called when the view's settings change: update colours, rebuild what depends on the settings. */
@@ -613,7 +631,7 @@ export class TechniqueController {
     for (const b of this.buckets) {
       if (!b.line) continue;
       let shown = false;
-      for (let i = 0; i < b.sources.length && i < 4; i++) {
+      for (let i = 0; i < b.sources.length; i++) {
         if (isShown(b.sources[i])) {
           shown = true;
           break;

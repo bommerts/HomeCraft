@@ -333,7 +333,8 @@ registerTool({
   description: 'Drag a rectangle around the area to zoom in on; click to zoom in about a point.',
   hint: () => 'Drag a rectangle to zoom into it, or click to zoom in. Esc returns to the previous tool.',
   activate: (app) => {
-    prevTool = app.tool === 'window-zoom' || app.tool === 'window-pan' ? prevTool : app.tool;
+    const prev = app.editor.previousTool;
+    if (prev && prev !== 'window-zoom' && prev !== 'window-pan') prevTool = prev;
     zoomRect = null;
   },
   deactivate: () => (zoomRect = null),
@@ -389,6 +390,7 @@ registerTool({
   hint: () => 'Drag to pan the view. Middle-drag pans with any tool; Space returns to Select Objects.',
   pointerDown: (app, e) => {
     if (e.button !== 0) return;
+    pushZoom(app);
     panStart = { screen: e.screen, origin: { ...app.editor.origin } };
     app.editor.canvas.style.cursor = 'grabbing';
   },
@@ -399,7 +401,6 @@ registerTool({
     app.editor.requestDraw();
   },
   pointerUp: (app) => {
-    if (panStart) pushZoom(app);
     panStart = null;
     app.editor.canvas.style.cursor = 'grab';
   },

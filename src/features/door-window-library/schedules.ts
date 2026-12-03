@@ -198,9 +198,9 @@ export function scheduleLabelSettings(settings: PlanSettings): { door: LabelForm
 }
 
 /** Rows of a schedule (similar openings summed unless the preference is off), in schedule order. */
-function scheduleGroups(app: App, kind: 'door' | 'window'): Row[] {
+function scheduleGroups(app: App, kind: 'door' | 'window', allInfos?: OpeningInfo[]): Row[] {
   const sum = app.prefs.get(SUM_SIMILAR_PREF) !== false;
-  const list = scheduleInfos(app).filter((i) => (kind === 'door' ? i.o.kind !== 'window' : i.o.kind === 'window'));
+  const list = (allInfos ?? scheduleInfos(app)).filter((i) => (kind === 'door' ? i.o.kind !== 'window' : i.o.kind === 'window'));
   const rows: Row[] = [];
   const byKey = new Map<string, Row>();
   for (const info of list) {
@@ -226,15 +226,24 @@ function markOf(settings: PlanSettings, kind: 'door' | 'window', i: number): str
   return `${l.prefix}${l.start + i}`;
 }
 
+let marksCache: { store: unknown; key: string; map: Map<string, string> } | null = null;
+
 /** Schedule number (callout text) of every door and window: "D1", "W3"... */
 export function scheduleMarks(app: App): Map<string, string> {
+  const settings = app.store.data.settings;
+  const dl = scheduleLabels(settings, 'door');
+  const wl = scheduleLabels(settings, 'window');
+  const key = `${app.store.revision}|${app.prefs.get(SUM_SIMILAR_PREF) !== false ? 1 : 0}|${dl.prefix}:${dl.start}|${wl.prefix}:${wl.start}`;
+  if (marksCache && marksCache.store === app.store && marksCache.key === key) return marksCache.map;
   const out = new Map<string, string>();
+  const infos = scheduleInfos(app);
   for (const kind of ['door', 'window'] as const) {
-    scheduleGroups(app, kind).forEach((row, i) => {
-      const mark = markOf(app.store.data.settings, kind, i);
+    scheduleGroups(app, kind, infos).forEach((row, i) => {
+      const mark = markOf(settings, kind, i);
       for (const id of row.ids) out.set(id, mark);
     });
   }
+  marksCache = { store: app.store, key, map: out };
   return out;
 }
 

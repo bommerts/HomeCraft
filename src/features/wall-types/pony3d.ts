@@ -133,11 +133,20 @@ function polygonArea(poly: Vec2[]): number {
 export function buildPonyWalls(ctx: Build3DContext): void {
   const d = ctx.plan;
   if (!d.wallTypes?.length) return;
+  let openingsByWall: Map<string, PlanData['openings']> | null = null;
   for (const level of d.levels) {
     const walls = ctx.store.wallsOn(level.id);
     if (!walls.some((w) => w.pony)) continue;
+    if (!openingsByWall) {
+      openingsByWall = new Map();
+      for (const o of d.openings) {
+        let list = openingsByWall.get(o.wallId);
+        if (!list) openingsByWall.set(o.wallId, (list = []));
+        list.push(o);
+      }
+    }
     const outlines = lowerOutlines(d, walls);
-    const capFootprints = capFootprintsOf(d, walls);
+    const capFootprints = walls.some((w) => w.pony?.cap) ? capFootprintsOf(d, walls) : null;
     const elev = level.elevation;
     const y0 = ctx.store.levelBelow(level.id) ? elev - level.floorThickness : elev;
     for (const w of walls) {
@@ -170,8 +179,8 @@ export function buildPonyWalls(ctx: Build3DContext): void {
       const sMin = Math.min(...footprint.map(sOf));
       const sMax = Math.max(...footprint.map(sOf));
       // Openings that reach below the split cut the lower part.
-      const cuts = d.openings
-        .filter((o) => o.wallId === w.id && o.sill < split)
+      const cuts = (openingsByWall.get(w.id) ?? [])
+        .filter((o) => o.sill < split)
         .map((o) => ({ s0: Math.max(0, o.offset - o.width / 2), s1: Math.min(L, o.offset + o.width / 2), y: [elev + o.sill, elev + o.sill + o.height] as Interval }))
         .filter((c) => c.s1 - c.s0 > 0.01);
       const events = [sMin, sMax, ...cuts.flatMap((c) => [c.s0, c.s1]).filter((s) => s > sMin + 0.01 && s < sMax - 0.01)].sort((p, q) => p - q);
@@ -229,7 +238,7 @@ export function buildPonyWalls(ctx: Build3DContext): void {
           if (last && Math.abs(last[1] - st.s0) < 0.02) last[1] = st.s1;
           else capped.push([st.s0, st.s1]);
         }
-        const capFoot = capFootprints.get(w.id);
+        const capFoot = capFootprints?.get(w.id);
         if (capFoot && capped.length) {
           const mat = ctx.mat(`${w.id}:cap`, capMaterial(lower));
           for (const [s0, s1] of capped) {
@@ -265,6 +274,7 @@ function capFootprintsOf(d: PlanData, walls: Wall[]): Map<string, Vec2[]> {
     return Math.max(band.faceAt, w.thickness / 2) + CAP_OVERHANG;
   };
   const wide = walls.map((w) => ({ ...w, thickness: 2 * reach(w) }));
+  const wallById = new Map(walls.map((w) => [w.id, w]));
   const outlines = computeWallOutlines(wide);
   for (const w of wide) {
     if (!w.pony?.cap) continue;
@@ -273,7 +283,7 @@ function capFootprintsOf(d: PlanData, walls: Wall[]): Map<string, Vec2[]> {
     const [whole] = solidPieces(w, outline, []);
     if (!whole) continue;
     const sign = exteriorSign(w);
-    const half = (walls.find((x) => x.id === w.id)?.thickness ?? 0) / 2;
+    const half = (wallById.get(w.id)?.thickness ?? 0) / 2;
     const inner = sign * (half - 0.25);
     const outer = sign * (w.thickness / 2);
     const foot = clipBand(whole.poly, w.a, frameOf(w).n, Math.min(inner, outer), Math.max(inner, outer));

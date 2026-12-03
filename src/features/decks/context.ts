@@ -24,9 +24,17 @@ export interface DeckContext {
 
 const cache = new Map<string, { rev: number; data: PlanData; value: DeckContext }>();
 const faceCache = new Map<string, { rev: number; data: PlanData; faces: Seg[] }>();
+let cachedData: PlanData | null = null;
+let cachedRev = -1;
 
 /** Layout of a deck in a plan (pure; `rev` keys the cache, -1 skips it). */
 export function deckContextOf(d: PlanData, deck: Deck, rev = -1): DeckContext {
+  if (rev >= 0 && (cachedData !== d || cachedRev !== rev)) {
+    cache.clear();
+    faceCache.clear();
+    cachedData = d;
+    cachedRev = rev;
+  }
   const hit = cache.get(deck.id);
   if (rev >= 0 && hit && hit.rev === rev && hit.data === d) return hit.value;
   const level = d.levels.find((l) => l.id === deck.levelId);

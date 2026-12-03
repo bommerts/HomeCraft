@@ -163,7 +163,7 @@ function pairWalls(segs: Seg[], o: CadToWallsOptions): WallLine[] {
   const lines = segs
     .map((s) => line(s.a, s.b))
     .filter((l): l is Line => !!l && l.s1 - l.s0 >= Math.min(o.minLength, o.minThickness));
-  lines.sort((p, q) => p.theta - q.theta);
+  lines.sort((p, q) => p.theta - q.theta || p.c - q.c);
   interface Cand {
     i: number;
     j: number;
@@ -176,6 +176,7 @@ function pairWalls(segs: Seg[], o: CadToWallsOptions): WallLine[] {
     const A = lines[i];
     for (let j = i + 1; j < lines.length && lines[j].theta - A.theta <= ANGLE_TOL; j++) {
       const B = lines[j];
+      if (B.theta === A.theta && B.c - A.c > o.maxThickness + 0.5) continue;
       // Signed distances of B's ends from A's line: both must agree (parallel).
       const da = A.n.x * B.a.x + A.n.y * B.a.y - A.c;
       const db = A.n.x * B.b.x + A.n.y * B.b.y - A.c;
@@ -192,12 +193,21 @@ function pairWalls(segs: Seg[], o: CadToWallsOptions): WallLine[] {
   }
   // Nearest faces first: a face belongs to the closest parallel face.
   cands.sort((p, q) => p.d - q.d || q.s1 - q.s0 - (p.s1 - p.s0));
+  // Each used[k] holds intervals projected onto line k's own direction vector u.
   const used: [number, number][][] = lines.map(() => []);
+  const projSpan = (from: Line, to: Line, s0: number, s1: number): [number, number] => {
+    const p0 = at(from, s0);
+    const p1 = at(from, s1);
+    const t0 = to.u.x * p0.x + to.u.y * p0.y;
+    const t1 = to.u.x * p1.x + to.u.y * p1.y;
+    return t0 <= t1 ? [t0, t1] : [t1, t0];
+  };
   const walls: WallLine[] = [];
   for (const c of cands) {
     const A = lines[c.i];
     const B = lines[c.j];
-    const free = subtract(c.s0, c.s1, [...used[c.i], ...used[c.j]]);
+    const usedBInA = used[c.j].map(([u0, u1]) => projSpan(B, A, u0, u1));
+    const free = subtract(c.s0, c.s1, [...used[c.i], ...usedBInA]);
     for (const [f0, f1] of free) {
       if (f1 - f0 < Math.max(o.minLength, c.d)) continue;
       const mid = (s: number): Vec2 => {
@@ -208,7 +218,7 @@ function pairWalls(segs: Seg[], o: CadToWallsOptions): WallLine[] {
       };
       walls.push({ a: mid(f0), b: mid(f1), thickness: round16(c.d) });
       used[c.i].push([f0, f1]);
-      used[c.j].push([f0, f1]);
+      used[c.j].push(projSpan(A, B, f0, f1));
     }
   }
   return walls;

@@ -117,26 +117,28 @@ function draw(item: CatalogItem, size: number): string | null {
     return null;
   }
   scene.add(model);
-  model.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(model);
-  if (box.isEmpty()) return null;
-  const sphere = box.getBoundingSphere(new THREE.Sphere());
-  const cam = new THREE.PerspectiveCamera(28, 1, 1, 10000);
-  const dist = sphere.radius / Math.sin(((cam.fov / 2) * Math.PI) / 180);
-  cam.position.copy(sphere.center).addScaledVector(THUMB_VIEW, dist * 1.04);
-  cam.near = Math.max(0.1, dist / 50);
-  cam.far = dist * 4 + sphere.radius * 4;
-  cam.lookAt(sphere.center);
-  cam.updateProjectionMatrix();
-  const px = Math.round(size * Math.min(2, Math.max(1, window.devicePixelRatio || 1)));
-  r.setSize(px, px, false);
-  r.render(scene, cam);
-  const url = r.domElement.toDataURL('image/png');
-  model.traverse((o) => {
-    const m = o as THREE.Mesh;
-    if (m.isMesh) m.geometry.dispose();
-  });
-  return url;
+  try {
+    model.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(model);
+    if (box.isEmpty()) return null;
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    const cam = new THREE.PerspectiveCamera(28, 1, 1, 10000);
+    const dist = sphere.radius / Math.sin(((cam.fov / 2) * Math.PI) / 180);
+    cam.position.copy(sphere.center).addScaledVector(THUMB_VIEW, dist * 1.04);
+    cam.near = Math.max(0.1, dist / 50);
+    cam.far = dist * 4 + sphere.radius * 4;
+    cam.lookAt(sphere.center);
+    cam.updateProjectionMatrix();
+    const px = Math.round(size * Math.min(2, Math.max(1, window.devicePixelRatio || 1)));
+    r.setSize(px, px, false);
+    r.render(scene, cam);
+    return r.domElement.toDataURL('image/png');
+  } finally {
+    model.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh && !m.geometry.userData?.shared) m.geometry.dispose();
+    });
+  }
 }
 
 function pump(): void {
@@ -146,7 +148,8 @@ function pump(): void {
     const job = queue.shift()!;
     let url: string | null = null;
     try {
-      url = draw(job.item, job.size);
+      const fresh = catalog.get(job.item.id) ?? job.item;
+      url = draw(fresh, job.size);
     } catch (err) {
       console.warn('Library thumbnail failed', job.item.id, err);
     }

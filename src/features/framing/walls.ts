@@ -239,13 +239,48 @@ export function wallTees(store: PlanStore, levelId: string, strips: WallStrip[])
   return out;
 }
 
+type StripBuckets = Map<string, WallStrip[]>;
+
+function buildStripBuckets(strips: WallStrip[]): StripBuckets {
+  const buckets: StripBuckets = new Map();
+  const add = (p: Vec2, st: WallStrip): void => {
+    const key = `${Math.floor(p.x)},${Math.floor(p.y)}`;
+    let list = buckets.get(key);
+    if (!list) buckets.set(key, (list = []));
+    list.push(st);
+  };
+  for (const st of strips) {
+    add(st.wall.a, st);
+    add(st.wall.b, st);
+  }
+  return buckets;
+}
+
 /** The framed walls leaving end `end` of `st`: those ending there and, both ways, any it ends on the middle of. */
-function armsAtEnd(st: WallStrip, end: 'a' | 'b', strips: WallStrip[], tees: WallTees): Arm[] {
+function armsAtEnd(st: WallStrip, end: 'a' | 'b', strips: WallStrip[], tees: WallTees, buckets?: StripBuckets): Arm[] {
   const j = st.wall[end];
   const arms: Arm[] = [];
-  for (const o of strips) {
-    const dir = bodyDir(o, j);
-    if (dir) arms.push({ st: o, dir });
+  if (buckets) {
+    const seen = new Set<WallStrip>();
+    const gx = Math.floor(j.x);
+    const gy = Math.floor(j.y);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const list = buckets.get(`${gx + dx},${gy + dy}`);
+        if (!list) continue;
+        for (const o of list) {
+          if (seen.has(o)) continue;
+          seen.add(o);
+          const dir = bodyDir(o, j);
+          if (dir) arms.push({ st: o, dir });
+        }
+      }
+    }
+  } else {
+    for (const o of strips) {
+      const dir = bodyDir(o, j);
+      if (dir) arms.push({ st: o, dir });
+    }
   }
   for (const h of tees.hosts.get(`${st.wall.id}:${end}`) ?? []) arms.push({ st: h, dir: h.u }, { st: h, dir: scale(h.u, -1) });
   return arms;
@@ -344,10 +379,17 @@ export function frameWalls(store: PlanStore, levelId: string, opts: WallFramingO
   const walls = store.wallsOn(levelId).filter((w) => isFramedWall(d, w));
   const strips = walls.map((w) => wallStrip(d, w, exterior.has(w.id), opts.settings));
   const tees = wallTees(store, levelId, strips);
+  const buckets = buildStripBuckets(strips);
+  const openingsByWall = new Map<string, Opening[]>();
+  for (const o of d.openings) {
+    let list = openingsByWall.get(o.wallId);
+    if (!list) openingsByWall.set(o.wallId, (list = []));
+    list.push(o);
+  }
   const out: Member[] = [];
   for (const st of strips) {
     try {
-      out.push(...frameWall(store, st, strips, level.elevation, opts, tees));
+      out.push(...frameWall(store, st, strips, level.elevation, opts, tees, buckets, openingsByWall.get(st.wall.id) ?? []));
     } catch (err) {
       console.error('Framing a wall failed', err);
     }
@@ -373,17 +415,19 @@ export function frameWall(
   elev: number,
   opts: WallFramingOptions,
   tees: WallTees = wallTees(store, st.wall.levelId, strips),
+  buckets?: StripBuckets,
+  wallOpenings?: Opening[],
 ): Member[] {
   const w = st.wall;
   const flatTop = elev + w.height;
   let profile = opts.profile?.(w) ?? null;
   if (profile && (profile.length === 0 || profile.every((p) => Math.abs(p.y - flatTop) < 0.5))) profile = null;
   if (profile) profile = [...profile].sort((p, q) => p.s - q.s);
-  const openings = store.data.openings.filter((o) => o.wallId === w.id).sort((p, q) => p.offset - q.offset);
+  const openings = (wallOpenings ? [...wallOpenings] : store.data.openings.filter((o) => o.wallId === w.id)).sort((p, q) => p.offset - q.offset);
   const exterior = store.exteriorStretches(w.levelId).get(w.id) ?? [];
   const own = (arms: Arm[]): Arm => arms.find((o) => o.st === st)!;
-  const atA = armsAtEnd(st, 'a', strips, tees);
-  const atB = armsAtEnd(st, 'b', strips, tees);
+  const atA = armsAtEnd(st, 'a', strips, tees, buckets);
+  const atB = armsAtEnd(st, 'b', strips, tees, buckets);
   // At a T point the wall leaves both ways (back toward a and on toward b).
   const points = (tees.points.get(w.id) ?? []).map((tp) => {
     const back: Arm = { st, dir: scale(st.u, -1) };

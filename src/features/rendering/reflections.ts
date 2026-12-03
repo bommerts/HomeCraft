@@ -160,6 +160,7 @@ export class MirrorReflections {
     this.group.userData.techniqueOverlay = true;
     app.view3d.scene.add(this.group);
     app.view3d.onRebuild.push(() => {
+      this.clear();
       this.builtFor = '';
     });
   }
@@ -168,6 +169,10 @@ export class MirrorReflections {
   update(enabled: boolean): void {
     const v = this.app.view3d;
     if (!enabled) {
+      if (this.entries.length) {
+        this.clear();
+        this.builtFor = '';
+      }
       this.group.visible = false;
       return;
     }

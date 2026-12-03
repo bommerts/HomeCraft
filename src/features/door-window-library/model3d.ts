@@ -6,6 +6,7 @@
 
 import * as THREE from 'three';
 import { add, scale, type Vec2 } from '../../core/geometry';
+import { onMaterialsChanged } from '../../core/materials';
 import type { Opening, Wall } from '../../core/model';
 import type { Build3DContext, MeshMeta, OpeningFrame } from '../../core/registry';
 import { wallHooks } from '../walls/index';
@@ -62,10 +63,20 @@ const spanOf = (b: B): WallSpan => teeSpan(b.f.wall, teesOf(b.ctx, b.f.wall), b.
 const topOver = (b: B): number => spanTop(b.f.wall, spanOf(b));
 
 const treatmentMats = new Map<string, THREE.Material>();
+onMaterialsChanged(() => {
+  for (const m of treatmentMats.values()) m.dispose();
+  treatmentMats.clear();
+});
 /** A fabric material in a treatment's colour (cached). */
 function fabric(color: string): THREE.Material {
   let m = treatmentMats.get(color);
-  if (!m) treatmentMats.set(color, (m = new THREE.MeshStandardMaterial({ color, roughness: 0.95, metalness: 0, side: THREE.DoubleSide, name: `fabric ${color}` })));
+  if (m) {
+    treatmentMats.delete(color);
+    treatmentMats.set(color, m);
+    return m;
+  }
+  m = new THREE.MeshStandardMaterial({ color, roughness: 0.95, metalness: 0, side: THREE.DoubleSide, name: `fabric ${color}` });
+  treatmentMats.set(color, m);
   return m;
 }
 
@@ -110,26 +121,47 @@ interface CacheEntry {
 const buildCache = new Map<string, CacheEntry>();
 let pass = 0;
 let passCtx: Build3DContext | null = null;
-/** Material overrides per entity id for the current pass. */
-let passMats = new Map<string, [string, string][]>();
+/** Openings grouped by wallId for the current build pass (avoids O(O^2) scans). */
+let passOpeningsByWall = new Map<string, Opening[]>();
+/** Material overrides grouped by entity id prefix once per pass. */
+let passMats = new Map<string, string[]>();
 /** Per level, each wall's T-junctions in the current pass: found for all its walls at once, the first time an opening there needs them. */
 let passTees = new Map<string, Map<string, number[]>>();
 /** Cache statistics (tests, profiling). */
 export const buildCacheStats = { hits: 0, misses: 0 };
 
+function disposeEntry(e: CacheEntry): void {
+  for (const c of e.meshes) c.geo.dispose();
+}
+
 function startPass(ctx: Build3DContext): void {
-  for (const [id, e] of buildCache) if (e.pass < pass) buildCache.delete(id);
-  pass++;
+  const isFullHouse = ctx.shared?.get('fullScene') === true;
+  if (isFullHouse) {
+    // Only evict stale openings during full scene builds (keep a small buffer so preview builds never drop live geometries).
+    for (const [id, e] of buildCache) {
+      if (pass - e.pass > 2) {
+        disposeEntry(e);
+        buildCache.delete(id);
+      }
+    }
+    pass++;
+  }
   passCtx = ctx;
-  passMats = new Map();
   passTees = new Map();
+  passOpeningsByWall = new Map();
+  for (const op of ctx.plan.openings) {
+    let list = passOpeningsByWall.get(op.wallId);
+    if (!list) passOpeningsByWall.set(op.wallId, (list = []));
+    list.push(op);
+  }
+  passMats = new Map();
   for (const [k, v] of Object.entries(ctx.plan.materials)) {
     const c = k.indexOf(':');
-    if (c < 0) continue;
-    const id = k.slice(0, c);
-    const list = passMats.get(id) ?? [];
-    list.push([k, v]);
-    passMats.set(id, list);
+    if (c <= 0) continue;
+    const prefix = k.slice(0, c);
+    let list = passMats.get(prefix);
+    if (!list) passMats.set(prefix, (list = []));
+    list.push(`${k}=${v}`);
   }
 }
 
@@ -142,21 +174,22 @@ function teesOf(ctx: Build3DContext, w: Wall): number[] {
 
 function cacheKey(ctx: Build3DContext, o: Opening, f: OpeningFrame, side: SideInfo, r: Resolved): string {
   const w = f.wall;
-  const neighbours = ctx.plan.openings.filter((x) => x.wallId === w.id && x.id !== o.id).map((x) => [x.offset, x.width]);
+  const neighbours: [number, number][] = [];
+  for (const x of passOpeningsByWall.get(w.id) ?? []) {
+    if (x.id !== o.id) neighbours.push([x.offset, x.width]);
+  }
   return JSON.stringify([
     o,
     w,
     f.floorY,
     side,
     storedDefaults(r.key),
-    passMats.get(o.id) ?? null,
-    passMats.get(w.id) ?? null,
     neighbours,
+    passMats.get(o.id) ?? null,
+    ctx.plan.materials[`${w.id}:left`] ?? wallFaceMaterial(w, 'left'),
+    ctx.plan.materials[`${w.id}:right`] ?? wallFaceMaterial(w, 'right'),
     // Pocket doors stop at the wall's T-junctions.
     teesOf(ctx, w),
-    wallFaceMaterial(w, 'left'),
-    wallFaceMaterial(w, 'right'),
-    wallFaceMaterial(w, 'end'),
   ]);
 }
 
@@ -240,7 +273,14 @@ export function buildOpening3d(ctx: Build3DContext, o: Opening, f: OpeningFrame,
   }
   const fill = wallP.meshes().solid;
   if (fill) add(fill, { layer: 'walls', ref: { type: 'wall', id: w.id }, levelId: w.levelId }, true);
-  if (key) buildCache.set(o.id, { key, meshes: built, pass });
+  if (key) {
+    // Mark cached geometries shared so disposeTree does not dispose live buffers on rebuild or preview close.
+    for (const c of built) c.geo.userData.shared = true;
+    // Note: an overwritten entry may still be mounted in the live scene during a preview build; only dispose during full house builds.
+    const prev = buildCache.get(o.id);
+    if (prev && ctx.shared?.get('fullScene') === true) disposeEntry(prev);
+    buildCache.set(o.id, { key, meshes: built, pass });
+  }
 }
 
 // ---------------------------------------------------------------------------

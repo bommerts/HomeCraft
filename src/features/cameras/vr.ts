@@ -26,10 +26,15 @@ export async function vrSupported(): Promise<boolean> {
 }
 
 interface ControllerState {
-  group: THREE.Group;
+  group: THREE.XRTargetRaySpace;
   ray: THREE.Line;
   selecting: boolean;
   hand: string;
+  onConnected: (e: unknown) => void;
+  onDisconnected: () => void;
+  onSelectStart: () => void;
+  onSelectEnd: () => void;
+  onSqueezeStart: () => void;
 }
 
 export class VRSessionManager {
@@ -167,19 +172,29 @@ export class VRSessionManager {
       ray.scale.z = 5;
       ray.visible = false;
       group.add(ray);
-      const state: ControllerState = { group, ray, selecting: false, hand: i === 0 ? 'left' : 'right' };
-      group.addEventListener('connected', (e) => {
-        const data = (e as unknown as { data?: XRInputSource }).data;
-        state.hand = data?.handedness ?? state.hand;
-        ray.visible = data?.targetRayMode === 'tracked-pointer';
-      });
-      group.addEventListener('disconnected', () => (ray.visible = false));
-      group.addEventListener('selectstart', () => (state.selecting = true));
-      group.addEventListener('selectend', () => {
-        state.selecting = false;
-        this.teleport();
-      });
-      group.addEventListener('squeezestart', () => this.turn(state.hand === 'left' ? Math.PI / 4 : -Math.PI / 4));
+      const state: ControllerState = {
+        group,
+        ray,
+        selecting: false,
+        hand: i === 0 ? 'left' : 'right',
+        onConnected: (e) => {
+          const data = (e as { data?: XRInputSource }).data;
+          state.hand = data?.handedness ?? state.hand;
+          ray.visible = data?.targetRayMode === 'tracked-pointer';
+        },
+        onDisconnected: () => (ray.visible = false),
+        onSelectStart: () => (state.selecting = true),
+        onSelectEnd: () => {
+          state.selecting = false;
+          this.teleport();
+        },
+        onSqueezeStart: () => this.turn(state.hand === 'left' ? Math.PI / 4 : -Math.PI / 4),
+      };
+      group.addEventListener('connected', state.onConnected);
+      group.addEventListener('disconnected', state.onDisconnected);
+      group.addEventListener('selectstart', state.onSelectStart);
+      group.addEventListener('selectend', state.onSelectEnd);
+      group.addEventListener('squeezestart', state.onSqueezeStart);
       dolly.add(group);
       this.controllers.push(state);
     }
@@ -260,7 +275,19 @@ export class VRSessionManager {
       v.scene.remove(this.dolly);
     }
     this.dolly = null;
-    for (const c of this.controllers) c.ray.geometry.dispose();
+    if (this.controllers.length) {
+      const first = this.controllers[0];
+      for (const c of this.controllers) {
+        c.group.remove(c.ray);
+        c.group.removeEventListener('connected', c.onConnected);
+        c.group.removeEventListener('disconnected', c.onDisconnected);
+        c.group.removeEventListener('selectstart', c.onSelectStart);
+        c.group.removeEventListener('selectend', c.onSelectEnd);
+        c.group.removeEventListener('squeezestart', c.onSqueezeStart);
+      }
+      first.ray.geometry.dispose();
+      (first.ray.material as THREE.Material).dispose();
+    }
     this.controllers = [];
     if (this.marker) {
       v.scene.remove(this.marker);

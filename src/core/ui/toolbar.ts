@@ -417,11 +417,16 @@ export class Toolbar {
         if (t.bar) t.bar.dataset.side = t.after ? 'after' : 'before';
         mark(t.bar ?? t.row);
       };
-      const onUp = (ev: PointerEvent): void => {
+      const onCancel = (): void => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        window.removeEventListener('blur', onCancel);
         document.body.style.cursor = '';
         mark(null);
+      };
+      const onUp = (ev: PointerEvent): void => {
+        onCancel();
         if (!moved) return;
         const t = target(ev.clientX, ev.clientY);
         const rows = [...this.host.querySelectorAll<HTMLElement>(':scope > .tb-row')].map((r) => [...r.querySelectorAll<HTMLElement>(':scope > .tb-bar')].map((b) => b.dataset.toolbar!));
@@ -443,6 +448,8 @@ export class Toolbar {
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+      window.addEventListener('blur', onCancel);
     });
   }
 

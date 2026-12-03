@@ -26,6 +26,7 @@ function validPlane(p: unknown): p is RoofPlane {
     r.outline.every(isPt) &&
     isPt(r.baseA) &&
     isPt(r.up) &&
+    Math.hypot(r.up.x, r.up.y) > 1e-6 &&
     finite(r.baseHeight) &&
     finite(r.pitch)
   );
@@ -69,10 +70,10 @@ function autoSignature(d: PlanData): string {
   const exteriorTypes = new Set(roomTypes.all().filter((t) => t.kind === 'exterior').map((t) => t.id));
   return JSON.stringify([
     d.levels.map((l) => [l.id, l.kind, r2(l.elevation), r2(l.height)]),
-    d.walls.map((w) => [w.id, w.levelId, r2(w.a.x), r2(w.a.y), r2(w.b.x), r2(w.b.y), w.thickness, w.height, w.kind ?? '', w.roof ?? 0]),
+    d.walls.map((w) => [w.id, w.levelId, r2(w.a.x), r2(w.a.y), r2(w.b.x), r2(w.b.y), w.thickness, w.height, w.kind ?? '', w.noRoomDef ? 1 : 0, w.roof ?? 0]),
     d.roomTags.filter((t) => (t.type && exteriorTypes.has(t.type)) || t.roofOver !== undefined).map((t) => [t.levelId, r2(t.at.x), r2(t.at.y), t.roofOver ?? null]),
     roofSettings(d.settings),
-    (d.roofPlanes ?? []).filter((p) => !p.auto && !p.dormerId).map((p) => [p.id, p.levelId, p.pitch, r2(p.baseHeight), p.outline.length, p.edited ? 1 : 0]),
+    (d.roofPlanes ?? []).filter((p) => !p.auto && !p.dormerId).map((p) => [p.id, p.levelId, p.pitch, r2(p.baseHeight), p.outline.map((q) => [r2(q.x), r2(q.y)]), p.edited ? 1 : 0]),
     (d.gableLines ?? []).map((g) => [g.levelId, r2(g.a.x), r2(g.a.y), r2(g.b.x), r2(g.b.y), g.pitch ?? '', g.overhang ?? '']),
   ]);
 }

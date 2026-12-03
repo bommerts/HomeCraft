@@ -120,18 +120,21 @@ export function cleanPolygon(input: P2[]): P2[] | null {
   let changed = true;
   while (changed && pts.length >= 3) {
     changed = false;
-    for (let i = 0; i < pts.length; i++) {
-      const a = pts[(i + pts.length - 1) % pts.length];
+    const next: P2[] = [];
+    const n = pts.length;
+    for (let i = 0; i < n; i++) {
+      const a = next.length ? next[next.length - 1] : pts[n - 1];
       const b = pts[i];
-      const c = pts[(i + 1) % pts.length];
+      const c = pts[(i + 1) % n];
       const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
       const scaleLen = Math.hypot(b[0] - a[0], b[1] - a[1]) * Math.hypot(c[0] - b[0], c[1] - b[1]);
       if (Math.abs(cross) <= 1e-9 * Math.max(scaleLen, 1e-12)) {
-        pts = pts.filter((_, k) => k !== i);
         changed = true;
-        break;
+        continue;
       }
+      next.push(b);
     }
+    pts = next;
   }
   if (pts.length < 3) return null;
   const area = signedArea(pts);
@@ -973,8 +976,14 @@ export function exportIfc(store: PlanStore, options: IfcExportOptions = {}): Ifc
     };
     const tris: [number, number, number][] = [];
     const add3 = (a: [number, number], b: [number, number], c: [number, number]): void => {
-      const cx = x0 + ((a[0] + b[0] + c[0]) / 3) * cell;
-      const cy = y0 + ((a[1] + b[1] + c[1]) / 3) * cell;
+      const ax = Math.min(x1, x0 + a[0] * cell);
+      const ay = Math.min(y1, y0 + a[1] * cell);
+      const bx = Math.min(x1, x0 + b[0] * cell);
+      const by = Math.min(y1, y0 + b[1] * cell);
+      const gx = Math.min(x1, x0 + c[0] * cell);
+      const gy = Math.min(y1, y0 + c[1] * cell);
+      const cx = (ax + bx + gx) / 3;
+      const cy = (ay + by + gy) / 3;
       if (!field.inside(cx, cy)) return;
       const t: [number, number, number] = [vertex(...a), vertex(...b), vertex(...c)];
       // Counter-clockwise seen from above (IFC Y is plan -y).

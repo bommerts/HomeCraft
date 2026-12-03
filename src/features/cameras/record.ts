@@ -448,7 +448,14 @@ export async function encodeMp4(canvas: HTMLCanvasElement, job: OfflineJob): Pro
   const encoder = new VideoEncoder({
     output: (chunk, meta) => {
       const desc = meta?.decoderConfig?.description;
-      if (desc && !avcC) avcC = desc instanceof ArrayBuffer ? new Uint8Array(desc.slice(0)) : new Uint8Array((desc as ArrayBufferView).buffer.slice(0));
+      if (desc && !avcC) {
+        if (desc instanceof ArrayBuffer) {
+          avcC = new Uint8Array(desc.slice(0));
+        } else {
+          const view = desc as ArrayBufferView;
+          avcC = new Uint8Array(view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength));
+        }
+      }
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
       samples.push({ data, key: chunk.type === 'key' });
@@ -466,11 +473,16 @@ export async function encodeMp4(canvas: HTMLCanvasElement, job: OfflineJob): Pro
       if (job.cancelled?.()) return null;
       job.render(i);
       const frame = new VideoFrame(canvas, { timestamp: Math.round(i * frameUs), duration: Math.round(frameUs) });
-      encoder.encode(frame, { keyFrame: i % keyEvery === 0 });
-      frame.close();
+      try {
+        encoder.encode(frame, { keyFrame: i % keyEvery === 0 });
+      } finally {
+        frame.close();
+      }
       job.onProgress?.(i + 1);
       // Keep the encoder's queue short and let the page breathe.
-      while (encoder.encodeQueueSize > 4) await new Promise((r) => setTimeout(r, 4));
+      while (encoder.encodeQueueSize > 4 && !failure && !job.cancelled?.() && encoder.state === 'configured') {
+        await new Promise((r) => setTimeout(r, 4));
+      }
       if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
     }
     await encoder.flush();

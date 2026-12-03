@@ -174,13 +174,21 @@ function trimmable(wall: Wall, y1: number, span?: Span): boolean {
  * wall others tee into faces several rooms) whose trim the band [y0, y1]
  * would hit, and cabinets standing against the face.
  */
-function faceGaps(store: PlanStore, wall: Wall, p: Vec2, q: Vec2, y0: number, y1: number, cabinets: PlacedObject[], span?: Span): [number, number][] {
+function faceGaps(
+  openings: ReturnType<PlanStore['openingsOn']>,
+  wall: Wall,
+  p: Vec2,
+  q: Vec2,
+  y0: number,
+  y1: number,
+  cabinets: PlacedObject[],
+  span?: Span,
+): [number, number][] {
   const u = norm(sub(q, p));
   const nIn = perp(u);
   const L = Math.hypot(q.x - p.x, q.y - p.y);
   const gaps: [number, number][] = [];
-  for (const o of store.data.openings) {
-    if (o.wallId !== wall.id) continue;
+  for (const o of openings) {
     if (span && (o.offset < span[0] - 0.5 || o.offset > span[1] + 0.5)) continue;
     const top = o.sill + o.height + CASING;
     const bottom = o.kind === 'window' ? o.sill - APRON : 0;
@@ -224,6 +232,12 @@ export function roomRuns(store: PlanStore, room: Room, y0: number, y1: number): 
     const own = (o.props as { suppressRoomMoldings?: boolean } | undefined)?.suppressRoomMoldings;
     return (own ?? (!!item && suppressesMoldings(item.category))) && overlaps(o.elevation, o.elevation + o.height, y0, y1);
   });
+  const openingsByWall = new Map<string, ReturnType<PlanStore['openingsOn']>>();
+  for (const o of store.openingsOn(room.levelId)) {
+    let list = openingsByWall.get(o.wallId);
+    if (!list) openingsByWall.set(o.wallId, (list = []));
+    list.push(o);
+  }
   const edges: EdgeGaps[] = [];
   for (let i = 0; i < n; i++) {
     const wall = store.wall(room.wallIds[i]);
@@ -233,10 +247,10 @@ export function roomRuns(store: PlanStore, room: Room, y0: number, y1: number): 
       edges.push({ skip: true, gaps: [] });
       continue;
     }
-    edges.push({ gaps: faceGaps(store, wall, poly[i], poly[(i + 1) % n], y0, y1, cabinets, span) });
+    edges.push({ gaps: faceGaps(openingsByWall.get(wall.id) ?? [], wall, poly[i], poly[(i + 1) % n], y0, y1, cabinets, span) });
   }
   const runs = moldingRuns(poly, edges);
-  runs.push(...innerWallRuns(store, room, y0, y1, cabinets));
+  runs.push(...innerWallRuns(store, room, y0, y1, cabinets, openingsByWall));
   return runs;
 }
 
@@ -245,7 +259,14 @@ export function roomRuns(store: PlanStore, room: Room, y0: number, y1: number): 
  * by stretch between the T-junctions along them (as if the wall were split
  * there): a face stops at a wall teeing into it, and an end at a T is joined.
  */
-function innerWallRuns(store: PlanStore, room: Room, y0: number, y1: number, cabinets: PlacedObject[]): MoldingRun[] {
+function innerWallRuns(
+  store: PlanStore,
+  room: Room,
+  y0: number,
+  y1: number,
+  cabinets: PlacedObject[],
+  openingsByWall: Map<string, ReturnType<PlanStore['openingsOn']>>,
+): MoldingRun[] {
   const walls = store.wallsOn(room.levelId);
   const others = store.rooms(room.levelId).filter((r) => r.id !== room.id);
   const outlines = store.outlines(room.levelId);
@@ -301,7 +322,7 @@ function innerWallRuns(store: PlanStore, room: Room, y0: number, y1: number, cab
         const f = norm(sub(q, p));
         const probe = add(scale(add(p, q), 0.5), scale(perp(f), 2));
         if (!pointInPolygon(probe, room.inner) || others.some((r) => pointInPolygon(probe, r.inner))) return { skip: true, gaps: [] };
-        return { gaps: isEnd ? [] : faceGaps(store, w, p, q, y0, y1, cabinets, [st.s0, st.s1]) };
+        return { gaps: isEnd ? [] : faceGaps(openingsByWall.get(w.id) ?? [], w, p, q, y0, y1, cabinets, [st.s0, st.s1]) };
       });
       runs.push(...moldingRuns(quad, edges));
     }

@@ -363,10 +363,56 @@ class Importer {
         return list(e.args[0]).flatMap((p) => p2(this.point(p)));
       case 'IFCINDEXEDPOLYCURVE': {
         const pl = this.m.e(e.args[0]);
-        return list(pl?.args[0]).map((c) => {
+        const coords = list(pl?.args[0]).map((c) => {
           const xy = list(c).map((x) => num(x) ?? 0);
           return [xy[0] ?? 0, xy[1] ?? 0] as [number, number];
         });
+        const segs = list(e.args[1]);
+        if (!segs.length) return coords;
+        const out: [number, number][] = [];
+        const pushPt = (p: [number, number] | undefined): void => {
+          if (!p) return;
+          const prev = out[out.length - 1];
+          if (!prev || Math.hypot(p[0] - prev[0], p[1] - prev[1]) > 1e-9) out.push(p);
+        };
+        for (const s of segs) {
+          if (!isTyped(s)) continue;
+          const idxs = list(s.value).map((x) => Math.round(num(x) ?? 0) - 1);
+          if (s.type === 'IFCLINEINDEX') {
+            for (const i of idxs) pushPt(coords[i]);
+          } else if (s.type === 'IFCARCINDEX' && idxs.length >= 3) {
+            const p0 = coords[idxs[0]];
+            const pm = coords[idxs[1]];
+            const p1 = coords[idxs[2]];
+            if (p0 && pm && p1) {
+              const d = 2 * (p0[0] * (pm[1] - p1[1]) + pm[0] * (p1[1] - p0[1]) + p1[0] * (p0[1] - pm[1]));
+              if (Math.abs(d) < 1e-9) {
+                pushPt(p0);
+                pushPt(pm);
+                pushPt(p1);
+              } else {
+                const a2 = p0[0] * p0[0] + p0[1] * p0[1];
+                const b2 = pm[0] * pm[0] + pm[1] * pm[1];
+                const c2 = p1[0] * p1[0] + p1[1] * p1[1];
+                const cx = (a2 * (pm[1] - p1[1]) + b2 * (p1[1] - p0[1]) + c2 * (p0[1] - pm[1])) / d;
+                const cy = (a2 * (p1[0] - pm[0]) + b2 * (p0[0] - p1[0]) + c2 * (pm[0] - p0[0])) / d;
+                const r = Math.hypot(p0[0] - cx, p0[1] - cy);
+                const TAU = Math.PI * 2;
+                const wrap = (x: number): number => ((x % TAU) + TAU) % TAU;
+                const a0 = Math.atan2(p0[1] - cy, p0[0] - cx);
+                const toM = wrap(Math.atan2(pm[1] - cy, pm[0] - cx) - a0);
+                const to1 = wrap(Math.atan2(p1[1] - cy, p1[0] - cx) - a0);
+                const sweep = toM < to1 ? to1 : to1 - TAU;
+                const steps = Math.max(2, Math.min(48, Math.ceil((Math.abs(sweep) / TAU) * 24)));
+                for (let k = 0; k <= steps; k++) {
+                  const t = a0 + (sweep * k) / steps;
+                  pushPt([cx + Math.cos(t) * r, cy + Math.sin(t) * r]);
+                }
+              }
+            }
+          }
+        }
+        return out.length ? out : coords;
       }
       case 'IFCCOMPOSITECURVE':
       case 'IFCCOMPOSITECURVEONSURFACE':
@@ -394,6 +440,50 @@ class Importer {
         };
         const pa = trimPoint(e.args[1]);
         const pb = trimPoint(e.args[2]);
+        if (basis?.type === 'IFCCIRCLE') {
+          const pos = this.axisPlacement(basis.args[0]);
+          const r = num(basis.args[1]) ?? 0;
+          const ptAngle = (p: V3): number => {
+            const dx = p[0] - pos.t[0];
+            const dy = p[1] - pos.t[1];
+            const dz = p[2] - pos.t[2];
+            const lx = dx * pos.x[0] + dy * pos.x[1] + dz * pos.x[2];
+            const ly = dx * pos.y[0] + dy * pos.y[1] + dz * pos.y[2];
+            return Math.atan2(ly, lx);
+          };
+          const tp1 = trimParam(e.args[1]);
+          const tp2 = trimParam(e.args[2]);
+          let t1: number;
+          let t2: number;
+          if (tp1 !== undefined && tp2 !== undefined) {
+            const toRad = Math.abs(tp2 - tp1) > 2 * Math.PI + 1e-6 ? Math.PI / 180 : 1;
+            t1 = tp1 * toRad;
+            t2 = tp2 * toRad;
+          } else if (pa && pb) {
+            t1 = ptAngle(pa);
+            t2 = ptAngle(pb);
+          } else {
+            t1 = tp1 !== undefined ? tp1 : pa ? ptAngle(pa) : 0;
+            t2 = tp2 !== undefined ? tp2 : pb ? ptAngle(pb) : Math.PI * 2;
+            if (Math.abs(t2 - t1) > 2 * Math.PI + 1e-6) {
+              t1 *= Math.PI / 180;
+              t2 *= Math.PI / 180;
+            }
+          }
+          const sense = bool(e.args[3]) !== false;
+          const TAU = Math.PI * 2;
+          const rawSweep = sense ? t2 - t1 : t1 - t2;
+          const mod = ((rawSweep % TAU) + TAU) % TAU;
+          const sweep = mod <= 1e-9 ? TAU : mod;
+          const out: [number, number][] = [];
+          const n = Math.max(2, Math.min(96, Math.ceil((sweep / TAU) * 24)));
+          for (let i = 0; i <= n; i++) {
+            const t = t1 + ((sense ? 1 : -1) * sweep * i) / n;
+            const p = applyXf(pos, [Math.cos(t) * r, Math.sin(t) * r, 0]);
+            out.push([p[0], p[1]]);
+          }
+          return out;
+        }
         if (pa && pb) return [[pa[0], pa[1]], [pb[0], pb[1]]];
         if (basis?.type === 'IFCLINE') {
           const o = this.point(basis.args[0]) ?? [0, 0, 0];
@@ -404,26 +494,6 @@ class Importer {
           const t1 = trimParam(e.args[1]);
           const t2 = trimParam(e.args[2]);
           if (t1 !== undefined && t2 !== undefined) return [at(t1), at(t2)];
-        }
-        if (basis?.type === 'IFCCIRCLE') {
-          const pos = this.axisPlacement(basis.args[0]);
-          const r = num(basis.args[1]) ?? 0;
-          let t1 = trimParam(e.args[1]) ?? 0;
-          let t2 = trimParam(e.args[2]) ?? 360;
-          // Parameters are plane angles (degrees in most files); radians if small.
-          const toRad = Math.abs(t2 - t1) > 2 * Math.PI + 1e-6 ? Math.PI / 180 : 1;
-          t1 *= toRad;
-          t2 *= toRad;
-          if (bool(e.args[3]) === false) [t1, t2] = [t2, t1];
-          if (t2 < t1) t2 += Math.PI * 2;
-          const out: [number, number][] = [];
-          const n = Math.max(2, Math.ceil(((t2 - t1) / (Math.PI * 2)) * 24));
-          for (let i = 0; i <= n; i++) {
-            const t = t1 + ((t2 - t1) * i) / n;
-            const p = applyXf(pos, [Math.cos(t) * r, Math.sin(t) * r, 0]);
-            out.push([p[0], p[1]]);
-          }
-          return out;
         }
         return this.curvePoints(e.args[0], depth + 1);
       }
@@ -1115,26 +1185,32 @@ export function importIfc(text: string): IfcImportResult {
       layerTotal !== undefined && (bodyThickness === undefined || (layerTotal > bodyThickness * 0.5 && layerTotal < bodyThickness * 2)) ? layerTotal : bodyThickness;
 
     // Extent along the centreline.
+    const rangeOf = <T>(items: T[], fn: (x: T) => number): [number, number] => {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const x of items) {
+        const v = fn(x);
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      return [lo, hi];
+    };
     let s0: number;
     let s1: number;
     const axisOnCenter = axis.length >= 2 && Math.abs(T(axis[0]) - tc) * k < 0.75;
     if (axisOnCenter) {
-      s0 = Math.min(...axis.map(S));
-      s1 = Math.max(...axis.map(S));
+      [s0, s1] = rangeOf(axis, S);
     } else {
       const span = ring.length >= 3 ? lineSpan(ring, [origin[0] + n[0] * tc, origin[1] + n[1] * tc], d) : null;
       if (span) [s0, s1] = span;
-      else {
-        s0 = Math.min(...pts2.map(S));
-        s1 = Math.max(...pts2.map(S));
-      }
+      else [s0, s1] = rangeOf(pts2, S);
     }
     if (!(s1 - s0 > 1e-6)) return null;
     const at = (s: number): V3 => [origin[0] + d![0] * s + n[0] * tc, origin[1] + d![1] * s + n[1] * tc, 0];
     let height = extrusionHeight;
     if (height === undefined && pts3.length) {
-      const zs = pts3.map((p) => p[2]);
-      height = Math.max(...zs) - Math.min(...zs);
+      const [zMin, zMax] = rangeOf(pts3, (p) => p[2]);
+      height = zMax - zMin;
     }
     const heightIn = (height ?? 0) * k;
     const storey = imp.storeyOf(e.id) ?? storeyByZ(P.t[2] * k);
@@ -1191,8 +1267,14 @@ export function importIfc(text: string): IfcImportResult {
     width = width && width > 0 ? width * k : undefined;
     height = height && height > 0 ? height * k : undefined;
     if ((!width || !height) && pts.length && hostDir) {
-      const along = pts.map((p) => dot(toPlan(p), hostDir!));
-      width ??= Math.max(...along) - Math.min(...along);
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const p of pts) {
+        const a = dot(toPlan(p), hostDir);
+        if (a < lo) lo = a;
+        if (a > hi) hi = a;
+      }
+      width ??= hi - lo;
       height ??= bb ? (bb.max[2] - bb.min[2]) * k : undefined;
     }
     if (!width || !height || width < 4 || height < 4) return null;
@@ -1453,15 +1535,24 @@ export function importIfc(text: string): IfcImportResult {
   const storeyZ = (storeyId: number): number => storeys[levelOfStorey(storeyId)]?.z ?? 0;
 
   // Large site coordinates: move the building near the origin.
-  const allPts = walls.flatMap((w) => [w.a, w.b]);
   let shift: Vec2 = { x: 0, y: 0 };
-  if (allPts.length) {
-    const xs = allPts.map((p) => p.x);
-    const ys = allPts.map((p) => p.y);
-    const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
-    const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+  if (walls.length) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const w of walls) {
+      for (const p of [w.a, w.b]) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+    }
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
     if (Math.abs(cx) > 12000 || Math.abs(cy) > 12000) {
-      shift = { x: Math.round(Math.min(...xs) / 12) * 12, y: Math.round(Math.min(...ys) / 12) * 12 };
+      shift = { x: Math.round(minX / 12) * 12, y: Math.round(minY / 12) * 12 };
       imp.warnings.push('The building was far from the origin and has been moved next to it.');
     }
   }

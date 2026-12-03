@@ -187,10 +187,18 @@ export function decodeString(raw: string): string {
       const body = raw.slice(i + 4, end < 0 ? n : end);
       if (width === 4) {
         const units: number[] = [];
-        for (let k = 0; k + 4 <= body.length; k += 4) units.push(parseInt(body.slice(k, k + 4), 16));
-        out += String.fromCharCode(...units);
+        for (let k = 0; k + 4 <= body.length; k += 4) {
+          const u = parseInt(body.slice(k, k + 4), 16);
+          if (Number.isFinite(u)) units.push(u);
+        }
+        for (let off = 0; off < units.length; off += 8192) {
+          out += String.fromCharCode(...units.slice(off, off + 8192));
+        }
       } else {
-        for (let k = 0; k + 8 <= body.length; k += 8) out += String.fromCodePoint(parseInt(body.slice(k, k + 8), 16));
+        for (let k = 0; k + 8 <= body.length; k += 8) {
+          const cp = parseInt(body.slice(k, k + 8), 16);
+          out += Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '\uFFFD';
+        }
       }
       i = end < 0 ? n : end + 4;
     } else if (raw.startsWith('\\X\\', i)) {

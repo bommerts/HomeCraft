@@ -268,8 +268,13 @@ export class SpecPreview {
     if (this.disposed) return;
     window.clearTimeout(this.rebuildTimer);
     this.lastRebuild = performance.now();
-    this.collect3d();
-    this.collectPlan();
+    const wantPlan = this.technique === 'plan' || this.forcedPlan;
+    if (wantPlan) {
+      this.collectPlan();
+    } else {
+      this.collect3d();
+      if (!this.has3d) this.collectPlan();
+    }
     const plan = this.planMode;
     if (this.renderer) this.renderer.domElement.hidden = plan;
     if (this.planCanvas) this.planCanvas.hidden = !plan;
@@ -615,7 +620,7 @@ export class SpecPreview {
         const px = v.cx + (mx - r.width / 2) / v.zoom;
         const py = v.cy + (my - r.height / 2) / v.zoom;
         const k = Math.exp(-e.deltaY * 0.0015);
-        v.zoom *= k;
+        v.zoom = Math.max(0.05, Math.min(20, v.zoom * k));
         v.cx = px - (mx - r.width / 2) / v.zoom;
         v.cy = py - (my - r.height / 2) / v.zoom;
         this.drawPlan();
@@ -636,9 +641,11 @@ export class SpecPreview {
       const up = (): void => {
         canvas.removeEventListener('pointermove', move);
         canvas.removeEventListener('pointerup', up);
+        canvas.removeEventListener('pointercancel', up);
       };
       canvas.addEventListener('pointermove', move);
       canvas.addEventListener('pointerup', up);
+      canvas.addEventListener('pointercancel', up);
     });
   }
 
@@ -666,7 +673,11 @@ export class SpecPreview {
       const pad = 24;
       const bw = Math.max(b.maxX - b.minX, 1);
       const bh = Math.max(b.maxY - b.minY, 1);
-      this.planView = { zoom: Math.min((w - pad * 2) / bw, (hgt - pad * 2) / bh, 12), cx: (b.minX + b.maxX) / 2, cy: (b.minY + b.maxY) / 2 };
+      this.planView = {
+        zoom: Math.max(0.05, Math.min((w - pad * 2) / bw, (hgt - pad * 2) / bh, 12)),
+        cx: (b.minX + b.maxX) / 2,
+        cy: (b.minY + b.maxY) / 2,
+      };
     }
     const v = this.planView;
     const origin = { x: v.cx - w / 2 / v.zoom, y: v.cy - hgt / 2 / v.zoom };

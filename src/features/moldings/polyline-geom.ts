@@ -52,13 +52,33 @@ export function polylineNormals(pl: Pick<MoldingPolyline, 'pts' | 'closed' | 'fl
 
 /** The runs a polyline's moldings sweep along (split where edges are skipped). */
 export function polylineRuns(pl: Pick<MoldingPolyline, 'pts' | 'closed' | 'flip' | 'skip'>): MoldingRun[] {
-  const pts = pl.pts.filter((p, i) => i === 0 || dist(p, pl.pts[i - 1]) > 1e-6);
-  if (pl.closed && pts.length > 2 && dist(pts[0], pts[pts.length - 1]) < 1e-6) pts.pop();
+  const origLen = pl.pts.length;
+  const pts: Vec2[] = [];
+  const origIdx: number[] = [];
+  for (let i = 0; i < origLen; i++) {
+    if (i === 0 || dist(pl.pts[i], pl.pts[i - 1]) > 1e-6) {
+      pts.push(pl.pts[i]);
+      origIdx.push(i);
+    }
+  }
+  let poppedCloseIdx: number | undefined;
+  if (pl.closed && pts.length > 2 && dist(pts[0], pts[pts.length - 1]) < 1e-6) {
+    pts.pop();
+    poppedCloseIdx = origIdx.pop();
+  }
   const closed = pl.closed && pts.length >= 3;
   if (pts.length < 2) return [];
   const normals = polylineNormals({ pts, closed, flip: pl.flip });
-  const skip = new Set(pl.skip ?? []);
   const segs = normals.length;
+  const rawSkip = pl.skip?.length ? new Set(pl.skip) : null;
+  const skip = new Set<number>();
+  if (rawSkip) {
+    for (let k = 0; k < segs; k++) {
+      const endOrig = k + 1 < pts.length ? origIdx[k + 1] : poppedCloseIdx ?? origLen;
+      const origEdge = endOrig - 1;
+      if (rawSkip.has(origEdge)) skip.add(k);
+    }
+  }
   if (!skip.size) return [{ pts: pts.map((p) => ({ ...p })), normals, closed }];
   const runs: MoldingRun[] = [];
   // Start just after a skipped edge so a closed path's run wraps round.

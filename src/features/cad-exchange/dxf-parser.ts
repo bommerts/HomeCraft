@@ -241,18 +241,18 @@ export function decodeTextValue(s: string): string {
 /** Plain text of an MTEXT value: formatting codes removed, \P as line breaks. */
 export function stripMText(s: string): string {
   let t = decodeTextValue(s);
+  // Protect escaped backslashes and braces before matching formatting codes.
+  t = t.replace(/\\([\\{}])/g, (_m, c: string) => `\u0000${c.charCodeAt(0)}\u0000`);
   // Stacked fractions \S1/2; or \S1^2; or \S1#2;
   t = t.replace(/\\S([^;]*?)[\^/#]([^;]*?);/g, (_m, a: string, b: string) => `${a.trim()}/${b.trim()}`);
   // Codes with an argument ending at ';'
-  t = t.replace(/\\[ACcFfHQTWpX][^;]*;/g, '');
+  t = t.replace(/\\[ACcFfHQTWp][^;]*;/g, '');
   // Paragraph and column breaks
   t = t.replace(/\\P/g, '\n').replace(/\\N/g, '\n').replace(/\\X/g, '\n');
   // Non-breaking space
   t = t.replace(/\\~/g, ' ');
   // On/off toggles
   t = t.replace(/\\[LlOoKk]/g, '');
-  // Escaped characters
-  t = t.replace(/\\([\\{}])/g, (_m, c: string) => `\u0000${c.charCodeAt(0)}\u0000`);
   t = t.replace(/[{}]/g, '');
   t = t.replace(/\u0000(\d+)\u0000/g, (_m, n: string) => String.fromCharCode(Number(n)));
   return t
@@ -336,6 +336,17 @@ function tokenize(text: string): Pair[] {
   return pairs;
 }
 
+function finiteNum(v: string, def = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : def;
+}
+
+function posSweep(diff: number, period: number): number {
+  if (!Number.isFinite(diff)) return period;
+  const m = ((diff % period) + period) % period;
+  return m <= 1e-12 ? period : m;
+}
+
 /** Accessors over one record's pairs. */
 class Rec {
   constructor(readonly pairs: Pair[]) {}
@@ -345,10 +356,7 @@ class Rec {
   }
   num(code: number, def = 0): number {
     for (const [c, v] of this.pairs) {
-      if (c === code) {
-        const n = Number(v);
-        return Number.isFinite(n) ? n : def;
-      }
+      if (c === code) return finiteNum(v, def);
     }
     return def;
   }
@@ -357,7 +365,7 @@ class Rec {
   }
   nums(code: number): number[] {
     const out: number[] = [];
-    for (const [c, v] of this.pairs) if (c === code) out.push(Number(v) || 0);
+    for (const [c, v] of this.pairs) if (c === code) out.push(finiteNum(v, 0));
     return out;
   }
   pt(code: number): P {
@@ -597,9 +605,8 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
       emit({ ...st, kind: 'arc', c: cc, r: r * s, start: norm360(a0), end: norm360(a1) });
       return;
     }
-    let sweep = end - start;
-    while (sweep <= 0) sweep += 360;
-    const n = Math.max(4, Math.ceil(sweep / 5));
+    const sweep = posSweep(end - start, 360);
+    const n = Math.max(4, Math.min(360, Math.ceil(sweep / 5)));
     const pts: P[] = [];
     for (let k = 0; k <= n; k++) {
       const a = (start + (sweep * k) / n) * toRad;
@@ -644,9 +651,11 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
     textOut(st, at, r.num(40, 1), r.num(50), decodeTextValue(r.str(1)), halign, valign, mul(m, r.ext()));
   };
 
+  let visits = 0;
+  const maxVisits = Math.max(maxShapes * 8, 200_000);
   const expand = (ents: RawEnt[], ctx: Ctx): void => {
     for (const ent of ents) {
-      if (out.length >= maxShapes) {
+      if (out.length >= maxShapes || ++visits > maxVisits) {
         doc.truncated = true;
         return;
       }
@@ -740,13 +749,15 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
         let p1 = r.num(42, Math.PI * 2);
         const nz = r.num(230, 1);
         const min = nz >= 0 ? { x: -maj.y * ratio, y: maj.x * ratio } : { x: maj.y * ratio, y: -maj.x * ratio };
-        while (p1 <= p0) p1 += Math.PI * 2;
-        const full = p1 - p0 >= Math.PI * 2 - 1e-6;
+        const sweep = posSweep(p1 - p0, Math.PI * 2);
+        const full = sweep >= Math.PI * 2 - 1e-6;
         if (full) {
           p0 = 0;
           p1 = Math.PI * 2;
+        } else {
+          p1 = p0 + sweep;
         }
-        const n = Math.max(8, Math.ceil(((p1 - p0) / (Math.PI * 2)) * 72));
+        const n = Math.max(8, Math.min(360, Math.ceil(((p1 - p0) / (Math.PI * 2)) * 72)));
         const pts: P[] = [];
         for (let k = 0; k <= n; k++) {
           if (full && k === n) break;
@@ -798,8 +809,8 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
       case 'LEADER': {
         const pts: P[] = [];
         for (const [c, v] of ent.pairs) {
-          if (c === 10) pts.push({ x: Number(v) || 0, y: 0 });
-          else if (c === 20 && pts.length) pts[pts.length - 1].y = Number(v) || 0;
+          if (c === 10) pts.push({ x: finiteNum(v), y: 0 });
+          else if (c === 20 && pts.length) pts[pts.length - 1].y = finiteNum(v);
         }
         polyOut(st, pts, null, false, m);
         return;
@@ -877,15 +888,21 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
       return;
     }
     // Polygon mesh: M x N grid of vertices.
-    const M = Math.max(1, new Rec(ent.pairs).num(71, 1));
-    const N = Math.max(1, new Rec(ent.pairs).num(72, 1));
-    for (let a = 0; a < M; a++) {
+    if (!verts.length) return;
+    const rec = new Rec(ent.pairs);
+    const M = Math.min(verts.length, Math.max(1, Math.floor(rec.num(71, 1))));
+    const N = Math.min(verts.length, Math.max(1, Math.floor(rec.num(72, 1))));
+    const maxRows = Math.min(M, Math.ceil(verts.length / N));
+    for (let a = 0; a < maxRows; a++) {
       const row = verts.slice(a * N, a * N + N);
       if (row.length >= 2) polyOut(st, row, null, (flags & 32) !== 0, m);
     }
     for (let b = 0; b < N; b++) {
       const col: P[] = [];
-      for (let a = 0; a < M; a++) if (verts[a * N + b]) col.push(verts[a * N + b]);
+      for (let a = 0; a < maxRows; a++) {
+        const v = verts[a * N + b];
+        if (v) col.push(v);
+      }
       if (col.length >= 2) polyOut(st, col, null, (flags & 1) !== 0, m);
     }
   };
@@ -896,7 +913,7 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
     let k = 0;
     const at = (code: number): boolean => k < p.length && p[k][0] === code;
     const take = (code: number, def = 0): number => {
-      if (at(code)) return Number(p[k++][1]) || 0;
+      if (at(code)) return finiteNum(p[k++][1], def);
       return def;
     };
     const skipTo = (code: number): boolean => {
@@ -906,19 +923,19 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
     const name = r.str(2).toUpperCase();
     const solid = r.num(70) === 1 || name === 'SOLID';
     if (!skipTo(91)) return;
-    const nPaths = take(91);
+    const nPaths = Math.max(0, Math.min(p.length - k, Math.floor(take(91))));
     const loops: P[][] = [];
-    for (let path = 0; path < nPaths; path++) {
+    for (let path = 0; path < nPaths && k < p.length; path++) {
       if (!skipTo(92)) break;
       const flags = take(92);
       const loop: P[] = [];
       if (flags & 2) {
         const hasBulge = take(72) !== 0;
         take(73);
-        const n = take(93);
+        const n = Math.max(0, Math.min(p.length - k, Math.floor(take(93))));
         const verts: P[] = [];
         const bulges: number[] = [];
-        for (let v = 0; v < n; v++) {
+        for (let v = 0; v < n && at(10); v++) {
           const x = take(10);
           const y = take(20);
           verts.push({ x, y });
@@ -932,8 +949,8 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
         }
         if (loop.length > 1 && samePt(loop[0], loop[loop.length - 1])) loop.pop();
       } else {
-        const nEdges = take(93);
-        for (let e = 0; e < nEdges; e++) {
+        const nEdges = Math.max(0, Math.min(p.length - k, Math.floor(take(93))));
+        for (let e = 0; e < nEdges && k < p.length; e++) {
           if (!at(72)) break;
           const type = take(72);
           const seg: P[] = [];
@@ -951,10 +968,8 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
               s = 360 - s;
               en = 360 - en;
             }
-            let sweep = ccw ? en - s : s - en;
-            while (sweep <= 0) sweep += 360;
-            if (sweep > 360) sweep = 360;
-            const n = Math.max(4, Math.ceil(sweep / 6));
+            const sweep = Math.min(360, posSweep(ccw ? en - s : s - en, 360));
+            const n = Math.max(4, Math.min(360, Math.ceil(sweep / 6)));
             for (let q = 0; q <= n; q++) {
               const a = ((s + (ccw ? 1 : -1) * (sweep * q) / n) * Math.PI) / 180;
               seg.push({ x: c.x + Math.cos(a) * rad, y: c.y + Math.sin(a) * rad });
@@ -970,10 +985,9 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
               s = 360 - s;
               en = 360 - en;
             }
-            let sweep = ccw ? en - s : s - en;
-            while (sweep <= 0) sweep += 360;
+            const sweep = Math.min(360, posSweep(ccw ? en - s : s - en, 360));
             const min = { x: -maj.y * ratio, y: maj.x * ratio };
-            const n = Math.max(6, Math.ceil(sweep / 6));
+            const n = Math.max(6, Math.min(360, Math.ceil(sweep / 6)));
             for (let q = 0; q <= n; q++) {
               const t = ((s + (ccw ? 1 : -1) * (sweep * q) / n) * Math.PI) / 180;
               seg.push({ x: c.x + Math.cos(t) * maj.x + Math.sin(t) * min.x, y: c.y + Math.cos(t) * maj.y + Math.sin(t) * min.y });
@@ -982,19 +996,19 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
             const degree = take(94, 3);
             const rational = take(73) !== 0;
             take(74);
-            const nk = take(95);
-            const nc = take(96);
+            const nk = Math.max(0, Math.min(p.length - k, Math.floor(take(95))));
+            const nc = Math.max(0, Math.min(p.length - k, Math.floor(take(96))));
             const knots: number[] = [];
-            for (let q = 0; q < nk; q++) knots.push(take(40));
+            for (let q = 0; q < nk && at(40); q++) knots.push(take(40));
             const ctrl: P[] = [];
             const weights: number[] = [];
-            for (let q = 0; q < nc; q++) {
+            for (let q = 0; q < nc && at(10); q++) {
               ctrl.push({ x: take(10), y: take(20) });
               weights.push(rational && at(42) ? take(42) : 1);
             }
             if (at(97) && p[k + 1]?.[0] === 11) {
-              const nf = take(97);
-              for (let q = 0; q < nf; q++) {
+              const nf = Math.max(0, Math.min(p.length - k, Math.floor(take(97))));
+              for (let q = 0; q < nf && at(11); q++) {
                 take(11);
                 take(21);
               }
@@ -1007,7 +1021,7 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
                 take(23);
               }
             }
-            seg.push(...nurbs(degree, ctrl, knots, weights, Math.min(256, Math.max(16, nc * 8))));
+            seg.push(...nurbs(degree, ctrl, knots, weights, Math.min(256, Math.max(16, ctrl.length * 8))));
           } else break;
           for (const q of seg) if (!loop.length || !samePt(loop[loop.length - 1], q)) loop.push(q);
         }
@@ -1015,7 +1029,7 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
       }
       // Source boundary objects.
       if (at(97)) {
-        const ns = take(97);
+        const ns = Math.max(0, Math.min(p.length - k, Math.floor(take(97))));
         for (let q = 0; q < ns && at(330); q++) k++;
       }
       if (loop.length >= 3) loops.push(loop.map((q) => ap(m, q)));
@@ -1036,11 +1050,55 @@ export function parseDxf(text: string, opts: ParseOptions = {}): DxfDocument {
       pattern = { angle: norm360((Math.atan2(dir.y, dir.x) * 180) / Math.PI), spacing: spacing * sc };
       if (lines.num(450) === 1) pattern = undefined; // gradient fill: show as solid
     }
-    // Outer loops get the loops inside them bridged in as holes.
-    const outers = loops.filter((l, idx) => !loops.some((o, j) => j !== idx && Math.abs(area(o)) > Math.abs(area(l)) && pointIn(l[0], o)));
-    for (const o of outers) {
-      const holes = loops.filter((l) => l !== o && Math.abs(area(l)) < Math.abs(area(o)) && pointIn(l[0], o) && !loops.some((mid) => mid !== o && mid !== l && pointIn(l[0], mid) && pointIn(mid[0], o)));
-      const pts = holes.length ? keyhole(o, holes) : o;
+    // Outer loops (even nesting depth, including islands inside holes) get their direct holes bridged in.
+    const info = loops.map((pts) => {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const q of pts) {
+        if (q.x < minX) minX = q.x;
+        if (q.y < minY) minY = q.y;
+        if (q.x > maxX) maxX = q.x;
+        if (q.y > maxY) maxY = q.y;
+      }
+      return { pts, absArea: Math.abs(area(pts)), minX, minY, maxX, maxY };
+    });
+    const depth = new Int32Array(info.length);
+    const parent = new Int32Array(info.length).fill(-1);
+    for (let i = 0; i < info.length; i++) {
+      const a = info[i];
+      const probe = a.pts[0];
+      let bestParent = -1;
+      let bestArea = Infinity;
+      let d = 0;
+      for (let j = 0; j < info.length; j++) {
+        if (i === j) continue;
+        const b = info[j];
+        if (b.absArea <= a.absArea) continue;
+        if (probe.x < b.minX || probe.x > b.maxX || probe.y < b.minY || probe.y > b.maxY) continue;
+        if (!pointIn(probe, b.pts)) continue;
+        d++;
+        if (b.absArea < bestArea) {
+          bestArea = b.absArea;
+          bestParent = j;
+        }
+      }
+      depth[i] = d;
+      parent[i] = bestParent;
+    }
+    const holesByOuter = new Map<number, P[][]>();
+    for (let i = 0; i < info.length; i++) {
+      if (depth[i] % 2 === 1 && parent[i] >= 0) {
+        let list = holesByOuter.get(parent[i]);
+        if (!list) holesByOuter.set(parent[i], (list = []));
+        list.push(info[i].pts);
+      }
+    }
+    for (let i = 0; i < info.length; i++) {
+      if (depth[i] % 2 !== 0) continue;
+      const holes = holesByOuter.get(i);
+      const pts = holes?.length ? keyhole(info[i].pts, holes) : info[i].pts;
       emit({ ...st, kind: 'polyline', pts, closed: true, ...(pattern ? { hatch: pattern } : { fill: true }) });
     }
   };
@@ -1228,9 +1286,9 @@ function extentsOf(shapes: DxfShape[]): DxfDocument['extents'] {
 
 /** End points of a CCW arc (degrees) plus the quadrant points it passes, for extents. */
 export function arcExtremes(c: P, r: number, start: number, end: number): P[] {
+  if (!Number.isFinite(c.x) || !Number.isFinite(c.y) || !Number.isFinite(r) || !Number.isFinite(start) || !Number.isFinite(end)) return [c];
   const at = (deg: number): P => ({ x: c.x + Math.cos((deg * Math.PI) / 180) * r, y: c.y + Math.sin((deg * Math.PI) / 180) * r });
-  let sweep = end - start;
-  while (sweep <= 0) sweep += 360;
+  const sweep = posSweep(end - start, 360);
   const out = [at(start), at(start + sweep)];
   for (let q = Math.ceil(start / 90) * 90; q < start + sweep; q += 90) out.push(at(q));
   return out;

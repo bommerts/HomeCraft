@@ -124,7 +124,10 @@ export class MaterialPreview {
   private technique: PreviewTechnique;
   private key: THREE.DirectionalLight | null = null;
   private readonly ambient = new THREE.AmbientLight(0xffffff, 0);
-  private environment: THREE.Texture | null = null;
+  private environment: THREE.WebGLRenderTarget | null = null;
+  private floor: THREE.Mesh | null = null;
+  private builtShape: PreviewShape | null = null;
+  private builtVector: boolean | null = null;
   private def: MaterialDef | null = null;
   private shape: PreviewShape;
   private yaw = -0.5;
@@ -194,8 +197,10 @@ export class MaterialPreview {
       r.toneMappingExposure = 1.05;
       this.renderer = r;
       const pm = new THREE.PMREMGenerator(r);
-      this.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
-      this.scene.environment = this.environment;
+      const room = new RoomEnvironment();
+      this.environment = pm.fromScene(room, 0.04);
+      room.dispose();
+      this.scene.environment = this.environment.texture;
       // The room environment alone is a bright studio: with the key light at
       // full strength light colours wash out to white. Keep a diffuse surface
       // close to its swatch colour (as in the 3D views) while metals and gloss
@@ -216,6 +221,7 @@ export class MaterialPreview {
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -SHAPE_SIZE / 2 - 0.05;
     floor.name = 'floor';
+    this.floor = floor;
     this.scene.add(floor);
   }
 
@@ -280,27 +286,45 @@ export class MaterialPreview {
 
   private rebuild(): void {
     if (this.disposed || !this.renderer) return;
-    if (this.mesh) {
-      this.pivot.remove(this.mesh);
-      this.mesh.geometry.dispose();
-    }
-    this.disposeLines();
     this.disposeMaterial();
     if (!this.def) {
-      this.mesh = null;
+      if (this.mesh) {
+        this.pivot.remove(this.mesh);
+        this.mesh.geometry.dispose();
+        this.mesh = null;
+      }
+      this.disposeLines();
+      this.builtShape = null;
+      this.builtVector = null;
       this.render();
       return;
     }
     const vector = this.technique === 'vector';
     this.material = vector ? this.makeVectorMaterial(this.def) : this.makeMaterial(this.def);
-    this.mesh = new THREE.Mesh(geometryFor(this.shape), this.material);
-    if (this.shape === 'teapot') {
-      const bb = this.mesh.geometry.boundingBox!;
-      this.mesh.position.y = -SHAPE_SIZE / 2 - bb.min.y;
-    } else if (this.shape === 'plane') this.mesh.position.y = -SHAPE_SIZE / 2 + 0.2;
-    else if (this.shape === 'cube') this.mesh.position.y = -SHAPE_SIZE / 2 + SHAPE_SIZE * 0.4;
-    this.pivot.add(this.mesh);
-    if (vector) this.addLines(this.mesh);
+    if (this.mesh && this.builtShape === this.shape) {
+      this.mesh.material = this.material;
+      if (this.builtVector !== vector) {
+        this.disposeLines();
+        if (vector) this.addLines(this.mesh);
+        this.builtVector = vector;
+      }
+    } else {
+      if (this.mesh) {
+        this.pivot.remove(this.mesh);
+        this.mesh.geometry.dispose();
+      }
+      this.disposeLines();
+      this.mesh = new THREE.Mesh(geometryFor(this.shape), this.material);
+      if (this.shape === 'teapot') {
+        const bb = this.mesh.geometry.boundingBox!;
+        this.mesh.position.y = -SHAPE_SIZE / 2 - bb.min.y;
+      } else if (this.shape === 'plane') this.mesh.position.y = -SHAPE_SIZE / 2 + 0.2;
+      else if (this.shape === 'cube') this.mesh.position.y = -SHAPE_SIZE / 2 + SHAPE_SIZE * 0.4;
+      this.pivot.add(this.mesh);
+      if (vector) this.addLines(this.mesh);
+      this.builtShape = this.shape;
+      this.builtVector = vector;
+    }
     this.render();
   }
 
@@ -441,7 +465,7 @@ export class MaterialPreview {
     const vector = this.technique === 'vector';
     // Vector View: flat colours, without the studio reflections, floor or tone mapping.
     r.toneMapping = vector ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping;
-    this.scene.environment = vector ? null : this.environment;
+    this.scene.environment = vector ? null : (this.environment?.texture ?? null);
     if (!vector) {
       this.ambient.intensity = 0;
       if (this.key) this.key.intensity = KEY_INTENSITY;
@@ -464,9 +488,15 @@ export class MaterialPreview {
     this.disposed = true;
     window.clearTimeout(this.timer);
     if (this.mesh) this.mesh.geometry.dispose();
+    if (this.floor) {
+      this.floor.geometry.dispose();
+      (this.floor.material as THREE.Material).dispose();
+      this.floor = null;
+    }
     this.disposeLines();
     this.disposeMaterial();
     this.environment?.dispose();
+    this.environment = null;
     this.renderer?.dispose();
     this.renderer?.forceContextLoss();
     this.renderer = null;

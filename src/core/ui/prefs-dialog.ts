@@ -19,11 +19,14 @@ export function openPreferences(panel?: string, app: App = getApp()): void {
   const data = app.prefs.data as Record<string, unknown>;
   const before = new Map(Object.entries(data).map(([k, v]) => [k, JSON.stringify(v)]));
   let done = false;
+  let unsubPrefs: (() => void) | void = undefined;
+  let dlg: PaneledDialog | null = null;
   const finish = (ok: boolean): void => {
     if (done) return;
-    dlg.close();
     done = true;
     open = false;
+    unsubPrefs?.();
+    dlg?.close();
     if (ok) return;
     // Cancel: restore every preference that changed (units, grid, feature settings...).
     for (const [k, v] of Object.entries(data)) {
@@ -51,23 +54,31 @@ export function openPreferences(panel?: string, app: App = getApp()): void {
       }),
       note: p.live && !p.sections.length ? 'There are no settings in this panel yet.' : undefined,
     }));
-  const dlg = new PaneledDialog({
-    title: 'Preferences',
-    key: 'preferences',
-    className: 'prefs-dialog',
-    width: 720,
-    height: 640,
-    numberStyle: false,
-    initialPanel: panel,
-    panels,
-    onOk: () => finish(true),
-    onCancel: () => finish(false),
-    onHelp: () =>
-      void app.ui.dialog({
-        title: 'Help: Preferences',
-        width: '480px',
-        body: 'Preferences are your own settings for the program; they are not saved in plans. Choose a panel on the left (Ctrl+Tab moves to the next one). Greyed panels have no settings in this version.\n\nChanges show at once. OK keeps them; Cancel restores the preferences as they were when the dialog opened.',
-      }),
-  });
-  app.prefs.onChange(() => !done && dlg.refresh());
+  try {
+    dlg = new PaneledDialog({
+      title: 'Preferences',
+      key: 'preferences',
+      className: 'prefs-dialog',
+      width: 720,
+      height: 640,
+      numberStyle: false,
+      initialPanel: panel,
+      panels,
+      onOk: () => finish(true),
+      onCancel: () => finish(false),
+      onHelp: () =>
+        void app.ui.dialog({
+          title: 'Help: Preferences',
+          width: '480px',
+          body: 'Preferences are your own settings for the program; they are not saved in plans. Choose a panel on the left (Ctrl+Tab moves to the next one). Greyed panels have no settings in this version.\n\nChanges show at once. OK keeps them; Cancel restores the preferences as they were when the dialog opened.',
+        }),
+    });
+    unsubPrefs = app.prefs.onChange(() => !done && dlg?.refresh());
+  } catch (err) {
+    open = false;
+    done = true;
+    unsubPrefs?.();
+    dlg?.close();
+    throw err;
+  }
 }

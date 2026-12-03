@@ -8,6 +8,7 @@ import { dist, dot, sub } from '../../core/geometry';
 import { ensureRoomTag, type PlanData, type Room, type Wall } from '../../core/model';
 import type { Build3DContext } from '../../core/registry';
 import { roomKind, wallKindOf } from '../../core/registry';
+import { wallTopAt } from '../rooms/faces';
 import { isRaked } from '../walls/data';
 import { wallHooks, type WallProfilePoint } from '../walls/index';
 import { fieldProfile, mergeProfiles, simplifyProfile, type ProfilePoint } from './geom';
@@ -198,7 +199,14 @@ export function adjustWallsToCeiling(app: App, d: PlanData, room: Room, height: 
   for (const r of others) {
     const h = before.get(r.id);
     if (h === null || h === undefined || r.tag?.ceiling?.height !== undefined) continue;
-    const walls = r.wallIds.map((id) => d.walls.find((x) => x.id === id)?.height).filter((x): x is number => typeof x === 'number');
+    const walls: number[] = [];
+    for (const e of r.edges) {
+      const w = d.walls.find((x) => x.id === e.wallId);
+      if (!w || typeof w.height !== 'number') continue;
+      const k = wallKindOf(w);
+      if (k.hostsOpenings === false && k.exterior === false) continue;
+      walls.push(wallTopAt(w, e.s0));
+    }
     const now = walls.length ? Math.min(...walls) : h;
     if (Math.abs(now - h) < 1e-6) continue;
     const tag = ensureRoomTag(d, r);

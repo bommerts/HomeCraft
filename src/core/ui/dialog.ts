@@ -221,10 +221,12 @@ export function openFrame(opts: FrameOptions): DialogFrame {
       const up = (): void => {
         grip.removeEventListener('pointermove', move);
         grip.removeEventListener('pointerup', up);
+        grip.removeEventListener('pointercancel', up);
         remember();
       };
       grip.addEventListener('pointermove', move);
       grip.addEventListener('pointerup', up);
+      grip.addEventListener('pointercancel', up);
     });
   }
 
@@ -273,10 +275,12 @@ export function openFrame(opts: FrameOptions): DialogFrame {
     const up = (): void => {
       titlebar.removeEventListener('pointermove', move);
       titlebar.removeEventListener('pointerup', up);
+      titlebar.removeEventListener('pointercancel', up);
       remember();
     };
     titlebar.addEventListener('pointermove', move);
     titlebar.addEventListener('pointerup', up);
+    titlebar.addEventListener('pointercancel', up);
   });
 
   if (opts.closeOnBackdrop) {

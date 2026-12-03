@@ -63,7 +63,7 @@ export function installPlanHistory(app: App, editor: { onToolChange(fn: () => vo
           while (running?.done) running = running.prev;
         };
         // A command that waits for a dialog records its step when the dialog closes.
-        if (result && typeof (result as Promise<void>).finally === 'function') void (result as Promise<void>).finally(done);
+        if (result && typeof (result as Promise<void>).then === 'function') (result as Promise<void>).then(done, done);
         else done();
       }
     };
@@ -115,10 +115,12 @@ const timeText = (t: number): string => new Date(t).toLocaleTimeString([], { hou
 class ActionHistoryPanel {
   private host: HTMLElement | null = null;
   private pending = false;
+  private lastSig = '';
   constructor(private app: App) {}
 
   render(host: HTMLElement): void {
     this.host = host;
+    this.lastSig = '';
     this.draw();
   }
 
@@ -137,6 +139,12 @@ class ActionHistoryPanel {
     if (!host) return;
     const store = this.app.store;
     const { undo, redo } = store.history();
+    const uLast = undo.at(-1);
+    const rFirst = redo[0];
+    const sig = `${store.undoEnabled ? 1 : 0}|${undo.length}|${uLast?.time ?? 0}|${uLast?.label ?? ''}|${redo.length}|${rFirst?.time ?? 0}|${rFirst?.label ?? ''}`;
+    if (sig === this.lastSig) return;
+    this.lastSig = sig;
+    const keepFocus = typeof document !== 'undefined' && host.contains(document.activeElement) && document.activeElement?.tagName === 'OL';
     host.replaceChildren();
     host.classList.add('ah-window');
     const bar = document.createElement('div');
@@ -191,6 +199,7 @@ class ActionHistoryPanel {
       else return;
       e.preventDefault();
     });
+    if (keepFocus) list.focus({ preventScroll: true });
   }
 }
 

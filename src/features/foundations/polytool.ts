@@ -9,7 +9,7 @@ import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import { add, closestOnSegment, computeWallOutlines, dist, dot, lineIntersect, norm, polygonArea, scale, sub, type Vec2 } from '../../core/geometry';
 import type { PlanData } from '../../core/model';
-import type { PropSection, Tool, ToolPointer } from '../../core/registry';
+import { wallKindOf, type PropSection, type Tool, type ToolPointer } from '../../core/registry';
 import { formatArea } from '../../core/units';
 import { lengthDimension } from '../walls/index';
 
@@ -21,9 +21,13 @@ export interface Face {
   b: Vec2;
 }
 
-/** Faces (both sides) of every wall on a level. */
+/** Faces (both sides) of every solid wall on a level. */
 export function wallFaces(d: PlanData, levelId: string): Face[] {
-  const walls = d.walls.filter((w) => w.levelId === levelId);
+  const walls = d.walls.filter((w) => {
+    if (w.levelId !== levelId) return false;
+    const k = wallKindOf(w);
+    return k.boundsRooms !== false && (k.hostsOpenings !== false || k.exterior !== false) && w.kind !== 'divider' && w.kind !== 'slab-footing' && w.kind !== 'railing';
+  });
   const outlines = computeWallOutlines(walls);
   const faces: Face[] = [];
   for (const w of walls) {

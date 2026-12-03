@@ -51,12 +51,17 @@ export function defaultBayAngle(fam: string): number {
 export function bayPolyline(family: string, W: number, h: number, depth: number, sections: number, angle = defaultBayAngle(family)): Vec2[] {
   const d = Math.max(4, depth);
   if (family === 'bow') {
-    const P = Math.min(d, W / 2 - 1);
+    const n = Math.max(2, Math.min(12, sections));
+    if (W <= 4) {
+      const pts: Vec2[] = [];
+      for (let i = 0; i <= n; i++) pts.push({ x: -W / 2 + (W * i) / n, y: h });
+      return pts;
+    }
+    const P = Math.max(0.25, Math.min(d, W / 2 - 1));
     const R = (W * W) / 4 / (2 * P) + P / 2;
     const cz = h + P - R;
     const a0 = Math.atan2(h - cz, -W / 2);
     const a1 = Math.atan2(h - cz, W / 2);
-    const n = Math.max(2, Math.min(12, sections));
     const pts: Vec2[] = [];
     for (let i = 0; i <= n; i++) {
       const a = a0 + ((a1 - a0) * i) / n;

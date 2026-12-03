@@ -193,11 +193,13 @@ export function curveInfo(d: PlanData, id: string): CurveInfo | null {
  */
 export function setCurve(d: PlanData, id: string, change: { r?: number; facet?: number }): void {
   const ch = curveChain(d, id);
-  if (!ch || !ch.walls.length) return;
+  if (!ch || !ch.walls.length || Math.abs(ch.arc.sweep) < 1e-6) return;
+  if (change.r !== undefined && samePoint(ch.start, ch.end)) return;
   const facet = Math.min(45, Math.max(1, change.facet ?? ch.facet));
   const arc = change.r !== undefined && Math.abs(change.r - ch.arc.r) > 1e-3 ? arcWithRadius(ch.start, ch.end, ch.arc, change.r) : ch.arc;
   if (Math.abs(facet - ch.facet) < 1e-6 && arc === ch.arc) return;
   const pts = arcPoints(arc, facet, ch.start, ch.end);
+  if (pts.length < 2) return;
   const curve: WallCurve = { id, cx: r3(arc.c.x), cy: r3(arc.c.y), r: r3(arc.r), ...(Math.abs(facet - DEFAULT_FACET) > 1e-6 ? { facet } : {}) };
   const template = clone(ch.walls[0]);
   const keep = ch.walls.slice(0, pts.length - 1);
@@ -215,6 +217,10 @@ export function setCurve(d: PlanData, id: string, change: { r?: number; facet?: 
   if (drop.size) {
     d.walls = d.walls.filter((w) => !drop.has(w.id));
     d.openings = d.openings.filter((o) => !drop.has(o.wallId));
+    for (const k of Object.keys(d.materials)) {
+      const colon = k.indexOf(':');
+      if (colon > 0 && drop.has(k.slice(0, colon))) delete d.materials[k];
+    }
   }
 }
 

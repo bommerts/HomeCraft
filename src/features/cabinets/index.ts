@@ -55,6 +55,7 @@ import {
 import { formatLength } from '../../core/units';
 import {
   blindFor,
+  clearCabinetCache,
   customTopsFor,
   exposureOf,
   fillersFor,
@@ -404,6 +405,7 @@ registerSnapPoints({
 // Normalizer: library-placed cabinets snap; painted countertops/backsplashes apply to the whole run
 
 registerNormalizer((d) => {
+  clearCabinetCache();
   const runKeys = Object.keys(d.materials).filter((k) => k.endsWith(':countertop-run') || k.endsWith(':backsplash-run'));
   for (const key of runKeys) {
     const value = d.materials[key];
@@ -426,6 +428,7 @@ registerNormalizer((d) => {
     if (!isCabinet(o)) continue;
     try {
       finishPlacement(d, o, 4);
+      clearCabinetCache();
     } catch (err) {
       console.error('Cabinet placement failed', err);
     }

@@ -258,7 +258,10 @@ async function deleteTypes(app: App, ids: string[]): Promise<void> {
     }
     dropDeletedTypes(d);
   });
-  for (const t of list) selectedTypes.delete(t.id);
+  for (const t of list) {
+    selectedTypes.delete(t.id);
+    if (anchorType === t.id) anchorType = null;
+  }
 }
 
 function restoreDeleted(app: App): void {
@@ -275,6 +278,7 @@ function roomTypesField(app: App): Field {
       el.classList.add('rt-types');
       const types = planTypes(app.store.data);
       for (const id of [...selectedTypes]) if (!types.some((t) => t.id === id)) selectedTypes.delete(id);
+      if (anchorType && !types.some((t) => t.id === anchorType)) anchorType = null;
       const lead = h('p', 'rt-types-lead', 'Available Room Types');
       const top = h('div', 'rt-types-top');
       const wrap = h('div', 'rt-types-list');
@@ -308,7 +312,12 @@ function roomTypesField(app: App): Field {
           if (e.shiftKey && anchorType) {
             const a = types.findIndex((x) => x.id === anchorType);
             if (!e.ctrlKey) selectedTypes.clear();
-            for (let k = Math.min(a, i); k <= Math.max(a, i); k++) selectedTypes.add(types[k].id);
+            if (a >= 0) {
+              for (let k = Math.min(a, i); k <= Math.max(a, i); k++) selectedTypes.add(types[k].id);
+            } else {
+              selectedTypes.add(t.id);
+              anchorType = t.id;
+            }
           } else if (e.ctrlKey || e.metaKey) {
             if (selectedTypes.has(t.id)) selectedTypes.delete(t.id);
             else selectedTypes.add(t.id);

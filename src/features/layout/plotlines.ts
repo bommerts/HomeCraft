@@ -11,7 +11,7 @@ import * as THREE from 'three';
 import type { App } from '../../core/app';
 import type { MeshMeta } from '../../core/registry';
 import { gradeOf, type SavedCamera } from '../../core/shared';
-import { clipTriangle, hiddenLines, mergeSegments, segBounds, triangleCut } from './hlr';
+import { clipTriangle, hiddenLineSets, mergeSegments, segBounds, triangleCut } from './hlr';
 import type { CameraPose, ElevationSide } from './model';
 
 export interface PlotLines {
@@ -214,102 +214,122 @@ export function computePlotLines(app: App, cam: PlotCamera, opts: { window?: [nu
     }
   };
 
+  const instMat = new THREE.Matrix4();
+  const worldMat = new THREE.Matrix4();
   v.root.traverse((o) => {
     const mesh = o as THREE.Mesh;
     if (!mesh.isMesh || (o as unknown as { isLine?: boolean }).isLine) return;
     if (!meshShown(app, mesh, v.root, layerOn)) return;
+    if (mesh.userData.countertopMask) return;
     const layer = (mesh.userData as MeshMeta).layer;
     const geom = mesh.geometry as THREE.BufferGeometry;
     const pos = geom?.getAttribute('position') as THREE.BufferAttribute | undefined;
     if (!pos) return;
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    if (mats.every((m) => !m || (m.transparent && m.opacity < 0.05) || m.visible === false)) return;
+    if (mats.every((m) => !m || (m.transparent && m.opacity < 0.05) || m.visible === false || m.colorWrite === false)) return;
     // Terrain occludes but its triangulation is not drawn.
     const drawEdges = layer !== 'terrain' && layer !== 'ground';
     const index = geom.getIndex();
     const count = index ? index.count : pos.count;
-    const m = mesh.matrixWorld;
-    // World positions per triangle corner.
-    const world = new Float64Array(count * 3);
-    for (let i = 0; i < count; i++) {
-      const vi = index ? index.getX(i) : i;
-      wp.fromBufferAttribute(pos, vi).applyMatrix4(m);
-      world[i * 3] = wp.x;
-      world[i * 3 + 1] = wp.y;
-      world[i * 3 + 2] = wp.z;
-    }
     const triCount = Math.floor(count / 3);
+    if (triCount <= 0) return;
+    const world = new Float64Array(count * 3);
     const normals = new Float64Array(triCount * 3);
-    for (let t = 0; t < triCount; t++) {
-      const o9 = t * 9;
-      const ax = world[o9 + 3] - world[o9];
-      const ay = world[o9 + 4] - world[o9 + 1];
-      const az = world[o9 + 5] - world[o9 + 2];
-      const bx = world[o9 + 6] - world[o9];
-      const by = world[o9 + 7] - world[o9 + 1];
-      const bz = world[o9 + 8] - world[o9 + 2];
-      let nx = ay * bz - az * by;
-      let ny = az * bx - ax * bz;
-      let nz = ax * by - ay * bx;
-      const len = Math.hypot(nx, ny, nz);
-      if (len > 1e-12) {
-        nx /= len;
-        ny /= len;
-        nz /= len;
+    const processMatrix = (m: THREE.Matrix4): void => {
+      // World positions per triangle corner.
+      for (let i = 0; i < count; i++) {
+        const vi = index ? index.getX(i) : i;
+        wp.fromBufferAttribute(pos, vi).applyMatrix4(m);
+        world[i * 3] = wp.x;
+        world[i * 3 + 1] = wp.y;
+        world[i * 3 + 2] = wp.z;
       }
-      normals[t * 3] = nx;
-      normals[t * 3 + 1] = ny;
-      normals[t * 3 + 2] = nz;
-      pushTri(Array.from(world.subarray(o9, o9 + 9)));
-      if (cam.clip) {
-        const cut = triangleCut(Array.from(world.subarray(o9, o9 + 9)), [cam.clip.normal.x, cam.clip.normal.y, cam.clip.normal.z], cam.clip.constant);
-        if (cut && drawEdges) cutWorld.push(...cut);
-      }
-    }
-    if (!drawEdges) return;
-    // Edges: shared by two faces at an angle, boundary edges, and silhouettes.
-    const vid = new Map<string, number>();
-    const idOf = (i: number): number => {
-      const k = `${Math.round(world[i * 3] * 64)},${Math.round(world[i * 3 + 1] * 64)},${Math.round(world[i * 3 + 2] * 64)}`;
-      let id = vid.get(k);
-      if (id === undefined) vid.set(k, (id = vid.size));
-      return id;
-    };
-    const ids = new Int32Array(count);
-    for (let i = 0; i < count; i++) ids[i] = idOf(i);
-    const edges = new Map<number, { a: number; b: number; f1: number; f2: number; n: number }>();
-    for (let t = 0; t < triCount; t++) {
-      for (let k = 0; k < 3; k++) {
-        const ia = t * 3 + k;
-        const ib = t * 3 + ((k + 1) % 3);
-        const va = ids[ia];
-        const vb = ids[ib];
-        if (va === vb) continue;
-        const key = va < vb ? va * 67108864 + vb : vb * 67108864 + va;
-        const e = edges.get(key);
-        if (!e) edges.set(key, { a: ia, b: ib, f1: t, f2: -1, n: 1 });
-        else {
-          if (e.n === 1) e.f2 = t;
-          e.n += 1;
+      for (let t = 0; t < triCount; t++) {
+        const o9 = t * 9;
+        const ax = world[o9 + 3] - world[o9];
+        const ay = world[o9 + 4] - world[o9 + 1];
+        const az = world[o9 + 5] - world[o9 + 2];
+        const bx = world[o9 + 6] - world[o9];
+        const by = world[o9 + 7] - world[o9 + 1];
+        const bz = world[o9 + 8] - world[o9 + 2];
+        let nx = ay * bz - az * by;
+        let ny = az * bx - ax * bz;
+        let nz = ax * by - ay * bx;
+        const len = Math.hypot(nx, ny, nz);
+        if (len > 1e-12) {
+          nx /= len;
+          ny /= len;
+          nz /= len;
+        }
+        normals[t * 3] = nx;
+        normals[t * 3 + 1] = ny;
+        normals[t * 3 + 2] = nz;
+        const tri = [
+          world[o9], world[o9 + 1], world[o9 + 2],
+          world[o9 + 3], world[o9 + 4], world[o9 + 5],
+          world[o9 + 6], world[o9 + 7], world[o9 + 8],
+        ];
+        pushTri(tri);
+        if (cam.clip) {
+          const cut = triangleCut(tri, [cam.clip.normal.x, cam.clip.normal.y, cam.clip.normal.z], cam.clip.constant);
+          if (cut && drawEdges) cutWorld.push(...cut);
         }
       }
-    }
-    const facing = (t: number, at: number): number => {
-      const nx = normals[t * 3];
-      const ny = normals[t * 3 + 1];
-      const nz = normals[t * 3 + 2];
-      if (persp) return nx * (world[at * 3] - eye.x) + ny * (world[at * 3 + 1] - eye.y) + nz * (world[at * 3 + 2] - eye.z);
-      return nx * cam.forward.x + ny * cam.forward.y + nz * cam.forward.z;
-    };
-    for (const e of edges.values()) {
-      let draw = e.n !== 2;
-      if (!draw) {
-        const c = normals[e.f1 * 3] * normals[e.f2 * 3] + normals[e.f1 * 3 + 1] * normals[e.f2 * 3 + 1] + normals[e.f1 * 3 + 2] * normals[e.f2 * 3 + 2];
-        if (c < thresholdCos) draw = true;
-        else if (facing(e.f1, e.a) < 0 !== facing(e.f2, e.a) < 0) draw = true; // silhouette of a curved surface
+      if (!drawEdges) return;
+      // Edges: shared by two faces at an angle, boundary edges, and silhouettes.
+      const vid = new Map<string, number>();
+      const idOf = (i: number): number => {
+        const k = `${Math.round(world[i * 3] * 64)},${Math.round(world[i * 3 + 1] * 64)},${Math.round(world[i * 3 + 2] * 64)}`;
+        let id = vid.get(k);
+        if (id === undefined) vid.set(k, (id = vid.size));
+        return id;
+      };
+      const ids = new Int32Array(count);
+      for (let i = 0; i < count; i++) ids[i] = idOf(i);
+      const edges = new Map<number, { a: number; b: number; f1: number; f2: number; n: number }>();
+      for (let t = 0; t < triCount; t++) {
+        for (let k = 0; k < 3; k++) {
+          const ia = t * 3 + k;
+          const ib = t * 3 + ((k + 1) % 3);
+          const va = ids[ia];
+          const vb = ids[ib];
+          if (va === vb) continue;
+          const key = va < vb ? va * 67108864 + vb : vb * 67108864 + va;
+          const e = edges.get(key);
+          if (!e) edges.set(key, { a: ia, b: ib, f1: t, f2: -1, n: 1 });
+          else {
+            if (e.n === 1) e.f2 = t;
+            e.n += 1;
+          }
+        }
       }
-      if (!draw) continue;
-      pushEdge([world[e.a * 3], world[e.a * 3 + 1], world[e.a * 3 + 2]], [world[e.b * 3], world[e.b * 3 + 1], world[e.b * 3 + 2]]);
+      const facing = (t: number, at: number): number => {
+        const nx = normals[t * 3];
+        const ny = normals[t * 3 + 1];
+        const nz = normals[t * 3 + 2];
+        if (persp) return nx * (world[at * 3] - eye.x) + ny * (world[at * 3 + 1] - eye.y) + nz * (world[at * 3 + 2] - eye.z);
+        return nx * cam.forward.x + ny * cam.forward.y + nz * cam.forward.z;
+      };
+      for (const e of edges.values()) {
+        let draw = e.n !== 2;
+        if (!draw) {
+          const c = normals[e.f1 * 3] * normals[e.f2 * 3] + normals[e.f1 * 3 + 1] * normals[e.f2 * 3 + 1] + normals[e.f1 * 3 + 2] * normals[e.f2 * 3 + 2];
+          if (c < thresholdCos) draw = true;
+          else if (facing(e.f1, e.a) < 0 !== facing(e.f2, e.a) < 0) draw = true; // silhouette of a curved surface
+        }
+        if (!draw) continue;
+        pushEdge([world[e.a * 3], world[e.a * 3 + 1], world[e.a * 3 + 2]], [world[e.b * 3], world[e.b * 3 + 1], world[e.b * 3 + 2]]);
+      }
+    };
+    const inst = mesh as THREE.InstancedMesh;
+    if (inst.isInstancedMesh) {
+      for (let i = 0; i < inst.count; i++) {
+        inst.getMatrixAt(i, instMat);
+        worldMat.multiplyMatrices(mesh.matrixWorld, instMat);
+        processMatrix(worldMat);
+      }
+    } else {
+      processMatrix(mesh.matrixWorld);
     }
   });
 
@@ -324,20 +344,42 @@ export function computePlotLines(app: App, cam: PlotCamera, opts: { window?: [nu
   }
   const pad = Math.max(win[2] - win[0], win[3] - win[1]) * 0.01 + (persp ? 0.001 : 1);
   const window: [number, number, number, number] = [win[0] - pad, win[1] - pad, win[2] + pad, win[3] + pad];
-  const above = hiddenLines(tris, edgesAbove, { window, perspective: persp, tolerance: persp ? 0.75 : undefined });
-  const below = edgesBelow.length ? hiddenLines(tris, edgesBelow, { window, perspective: persp, tolerance: persp ? 0.75 : undefined }).segs : new Float32Array();
+  const { sets } = hiddenLineSets(tris, [edgesAbove, edgesBelow], { window, perspective: persp, tolerance: persp ? 0.75 : undefined });
+  const aboveSegs = sets[0];
+  const below = sets[1];
   const cut: number[] = [];
   for (let i = 0; i + 5 < cutWorld.length; i += 6) {
-    const a = project(cutWorld[i], cutWorld[i + 1], cutWorld[i + 2]);
-    const b = project(cutWorld[i + 3], cutWorld[i + 4], cutWorld[i + 5]);
+    let p = [cutWorld[i], cutWorld[i + 1], cutWorld[i + 2]];
+    let q = [cutWorld[i + 3], cutWorld[i + 4], cutWorld[i + 5]];
+    let clipped = false;
+    if (persp) {
+      // Clip perspective cut segments against the near plane so points behind the camera do not invert.
+      for (const pl of planes) {
+        const sa = pl.a[0] * p[0] + pl.a[1] * p[1] + pl.a[2] * p[2] + pl.d;
+        const sb = pl.a[0] * q[0] + pl.a[1] * q[1] + pl.a[2] * q[2] + pl.d;
+        if (sa < -1e-6 && sb < -1e-6) {
+          clipped = true;
+          break;
+        }
+        if (sa < -1e-6 || sb < -1e-6) {
+          const t = sa / (sa - sb);
+          const mid = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t];
+          if (sa < -1e-6) p = mid;
+          else q = mid;
+        }
+      }
+    }
+    if (clipped) continue;
+    const a = project(p[0], p[1], p[2]);
+    const b = project(q[0], q[1], q[2]);
     cut.push(a.x, a.y, b.x, b.y);
   }
   const cutSegs = mergeSegments(cut);
-  const bounds = segBounds([...above.segs, ...below, ...cutSegs]);
+  const bounds = segBounds([...aboveSegs, ...below, ...cutSegs]);
   let gradeLine: [number, number, number] | null = null;
   if (horizontal && bounds) {
     const g = viewPoint(cam, { x: 0, y: grade, z: 0 }).y;
     if (g > bounds[1] - 1 && g < bounds[3]) gradeLine = [g, bounds[0] - 24, bounds[2] + 24];
   }
-  return { segs: above.segs, below, cut: cutSegs, grade: gradeLine, bounds, perspective: persp };
+  return { segs: aboveSegs, below, cut: cutSegs, grade: gradeLine, bounds, perspective: persp };
 }

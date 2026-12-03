@@ -114,7 +114,11 @@ registerEntityType({
           const o2 = find(app.store.data, id);
           if (!o2) return;
           let a = Math.atan2(p.y - o2.y, p.x - o2.x) - Math.PI / 2;
-          if (!e.shift) a = Math.round(a / (Math.PI / 12)) * (Math.PI / 12);
+          // Chief hold keys: Ctrl = free rotation, Shift = 45 deg, default = 15 deg when Angle Snaps are on.
+          if (!e.ctrl && (e.shift || app.prefs.get('snapAngles') !== false)) {
+            const step = e.shift ? Math.PI / 4 : Math.PI / 12;
+            a = Math.round(a / step) * step;
+          }
           o2.rotation = normAngle(a);
         },
       }),
@@ -412,21 +416,25 @@ function attrSignature(mesh: THREE.Mesh): string | null {
 
 /** Merge a model's meshes into one mesh per attribute layout, with a material group per (material, slot). */
 function mergeModel(root: THREE.Object3D): THREE.Object3D {
-  const meshes: THREE.Mesh[] = [];
+  const meshes: [THREE.Mesh, string][] = [];
   let mergeable = true;
   root.traverse((o) => {
     if (o === root) return;
     const mesh = o as THREE.Mesh;
     if (mesh.isMesh) {
-      if (attrSignature(mesh) === null) mergeable = false;
-      meshes.push(mesh);
+      const sig = attrSignature(mesh);
+      if (sig === null) mergeable = false;
+      else meshes.push([mesh, sig]);
     } else if (o.type !== 'Group' && o.type !== 'Object3D') mergeable = false;
   });
   if (!mergeable || meshes.length < 2) return root;
   // Layout -> (material, surface) -> geometries in the model's space.
   const layouts = new Map<string, Map<string, { mat: THREE.Material; surface: string | null; geos: THREE.BufferGeometry[] }>>();
-  for (const mesh of meshes) {
-    const sig = attrSignature(mesh)!;
+  const temps: THREE.BufferGeometry[] = [];
+  const disposeTemps = (keep?: Set<THREE.BufferGeometry>): void => {
+    for (const g of temps) if (!keep?.has(g)) g.dispose();
+  };
+  for (const [mesh, sig] of meshes) {
     let buckets = layouts.get(sig);
     if (!buckets) layouts.set(sig, (buckets = new Map()));
     const mat = mesh.material as THREE.Material;
@@ -435,10 +443,13 @@ function mergeModel(root: THREE.Object3D): THREE.Object3D {
     let b = buckets.get(key);
     if (!b) buckets.set(key, (b = { mat, surface, geos: [] }));
     const geo = (mesh.geometry as THREE.BufferGeometry).clone();
+    temps.push(geo);
     geo.applyMatrix4(mesh.matrixWorld);
     if (!geo.index) {
       const n = geo.getAttribute('position').count;
-      geo.setIndex(Array.from({ length: n }, (_, i) => i));
+      const arr = n < 65536 ? new Uint16Array(n) : new Uint32Array(n);
+      for (let i = 0; i < n; i++) arr[i] = i;
+      geo.setIndex(new THREE.BufferAttribute(arr, 1));
     }
     if (mesh.matrixWorld.determinant() < 0) {
       // A mirrored part: flip its winding so it still faces out.
@@ -453,23 +464,36 @@ function mergeModel(root: THREE.Object3D): THREE.Object3D {
     b.geos.push(geo);
   }
   const out = new THREE.Group();
+  const kept = new Set<THREE.BufferGeometry>();
   for (const buckets of layouts.values()) {
     const geos: THREE.BufferGeometry[] = [];
     const mats: THREE.Material[] = [];
     const surfaces: (string | null)[] = [];
     for (const b of buckets.values()) {
       const one = b.geos.length === 1 ? b.geos[0] : mergeGeometries(b.geos, false);
-      if (!one) return root;
+      if (!one) {
+        disposeTemps();
+        return root;
+      }
+      if (b.geos.length > 1) temps.push(one);
       geos.push(one);
       mats.push(b.mat);
       surfaces.push(b.surface);
     }
     const merged = geos.length === 1 ? geos[0] : mergeGeometries(geos, true);
-    if (!merged) return root;
+    if (!merged) {
+      disposeTemps();
+      return root;
+    }
     if (geos.length === 1) merged.addGroup(0, merged.index ? merged.index.count : merged.getAttribute('position').count, 0);
+    kept.add(merged);
     const mesh = new THREE.Mesh(merged, mats);
     mesh.userData = { keepUVs: true, surfaces };
     out.add(mesh);
+  }
+  disposeTemps(kept);
+  for (const [mesh] of meshes) {
+    if (!mesh.geometry.userData?.shared) mesh.geometry.dispose();
   }
   return out;
 }
@@ -786,6 +810,7 @@ function sampleObject(item: CatalogItem): PlacedObject {
 }
 
 const thumbCache = new Map<string, string>();
+catalog.onChange(() => thumbCache.clear());
 
 /** A data-URL thumbnail of an item's plan symbol. */
 export function itemThumbnail(item: CatalogItem, size = 44): string {

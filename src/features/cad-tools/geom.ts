@@ -207,7 +207,15 @@ function shoelace(pts: Vec2[]): number {
 /** Enclosed area of a closed shape in square inches (0 for open ones). */
 export function shapeArea(s: CadShape): number {
   if (s.kind === 'circle') return Math.PI * (s.r ?? 0) ** 2;
-  if (s.kind === 'ellipse') return Math.PI * (s.rx ?? 0) * (s.ry ?? 0);
+  if (s.kind === 'ellipse') {
+    const rx = Math.abs(s.rx ?? 0);
+    const ry = Math.abs(s.ry ?? 0);
+    if (s.oval) {
+      const r = Math.min(rx, ry);
+      return Math.PI * r * r + 4 * r * (Math.max(rx, ry) - r);
+    }
+    return Math.PI * rx * ry;
+  }
   if (s.kind === 'spline' && s.closed) return shoelace(splinePoints(s.pts, true));
   if (s.kind !== 'polyline' || !s.closed || s.pts.length < 3) return 0;
   return shoelace(s.pts);

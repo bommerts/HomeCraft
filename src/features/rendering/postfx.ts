@@ -162,13 +162,19 @@ export class PostFX {
   }
 
   dispose(): void {
+    if (!this.composer) return;
     this.gtao?.dispose();
     this.bokeh?.dispose();
     this.bloom?.dispose();
     this.output?.dispose();
     this.watercolor?.dispose();
     this.duotone?.dispose();
-    this.composer?.dispose();
+    this.composer.dispose();
+    this.gtao = null;
+    this.bloom = null;
+    this.output = null;
+    this.watercolor = null;
+    this.duotone = null;
     this.composer = null;
     this.bokeh = null;
     this.camera = null;

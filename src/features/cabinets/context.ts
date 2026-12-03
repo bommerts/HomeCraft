@@ -103,16 +103,22 @@ interface LevelCache {
   runs?: CounterRun[];
   tops?: Vec2[][];
   blind: Map<string, { left: number; right: number }>;
+  exposure: Map<string, { left: boolean; right: boolean; back: boolean }>;
 }
 
 let cache: { data: PlanData; rev: number; levels: Map<string, LevelCache> } | null = null;
+
+/** Drop the per-revision cabinet environment cache (e.g. after in-place normalizer edits). */
+export function clearCabinetCache(): void {
+  cache = null;
+}
 
 function levelCache(plan: PlanData, levelId: string): LevelCache {
   const rev = appRef && appRef.store.data === plan ? appRef.store.revision : -1;
   // Plans other than the live one (tests, exports) are not cached across calls.
   if (!cache || cache.data !== plan || cache.rev !== rev || rev < 0) cache = { data: plan, rev, levels: new Map() };
   let c = cache.levels.get(levelId);
-  if (!c) cache.levels.set(levelId, (c = { blind: new Map() }));
+  if (!c) cache.levels.set(levelId, (c = { blind: new Map(), exposure: new Map() }));
   return c;
 }
 
@@ -197,6 +203,9 @@ export function isBlindCorner(plan: PlanData, o: PlacedObject): boolean {
 
 /** Which ends of a cabinet are exposed (no cabinet of its tier or wall against them), in model (unmirrored) terms. */
 export function exposureOf(plan: PlanData, o: PlacedObject): { left: boolean; right: boolean; back: boolean } {
+  const lc = levelCache(plan, o.levelId);
+  const hit = lc.exposure.get(o.id);
+  if (hit) return hit;
   const env = snapEnvFor(plan, o.levelId);
   const c = sideContacts(o, env, 0.3);
   // Fillers close an end too.
@@ -219,5 +228,7 @@ export function exposureOf(plan: PlanData, o: PlacedObject): { left: boolean; ri
   }
   const k = kindOf(o);
   const back = k?.family === 'island';
-  return o.mirrored ? { left: right, right: left, back } : { left, right, back };
+  const res = o.mirrored ? { left: right, right: left, back } : { left, right, back };
+  lc.exposure.set(o.id, res);
+  return res;
 }

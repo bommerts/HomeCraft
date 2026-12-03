@@ -15,6 +15,7 @@ import { findStair, stairInfo, stairsOn } from './heights';
 import { toPlan } from './layout';
 import { stairDefaults, type Stair } from './model';
 import { stairwellFor } from './stairwell';
+import { isGuardingWall } from './railsides';
 
 const RAIL_T = 3.5;
 
@@ -57,7 +58,7 @@ export function makeStairwell(d: PlanData, stairId: string): string | null {
   if (!upper || !open) return null;
   const poly = open.poly;
   const n = poly.length;
-  const walls = d.walls.filter((w) => w.levelId === upper.id && w.thickness >= 2.5);
+  const walls = d.walls.filter((w) => w.levelId === upper.id && isGuardingWall(w));
   // The floor above as it is now: its room-bounding walls and rooms.
   const roomWalls = d.walls.filter((w) => w.levelId === upper.id && definesRooms(w));
   const roomsBefore = detectRooms(roomWalls);

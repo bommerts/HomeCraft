@@ -17,6 +17,7 @@ import { geometryRev, getLayout } from './state';
 const primCache = new Map<string, Prim[]>();
 const tableCache = new Map<string, ScheduleTable | null>();
 const imageCache = new Map<string, ImageInfo>();
+const MAX_IMAGE_CACHE = 64;
 let cacheRev = -1;
 
 function checkRev(): void {
@@ -28,16 +29,35 @@ function checkRev(): void {
   }
 }
 
+/** Clear cached layout image metadata (e.g. when a new plan loads). */
+export function clearLayoutImageCache(): void {
+  imageCache.clear();
+  pendingSizes.clear();
+  loadingSizes.clear();
+}
+
 /** Natural size of an image data URL (JPEG header, else decoded once in the browser). */
 const pendingSizes = new Map<string, { w: number; h: number }>();
+const loadingSizes = new Set<string>();
 function imageSize(src: string): { w: number; h: number } | null {
   const j = jpegDataUrlSize(src);
   if (j) return j;
-  const known = pendingSizes.get(src.slice(0, 64) + src.length);
+  const key = src.slice(0, 64) + '|' + src.length + '|' + src.slice(-32);
+  const known = pendingSizes.get(key);
   if (known) return known;
-  if (typeof Image !== 'undefined') {
+  if (typeof Image !== 'undefined' && !loadingSizes.has(key)) {
+    loadingSizes.add(key);
     const img = new Image();
-    img.onload = () => pendingSizes.set(src.slice(0, 64) + src.length, { w: img.naturalWidth, h: img.naturalHeight });
+    img.onload = () => {
+      loadingSizes.delete(key);
+      if (pendingSizes.size >= MAX_IMAGE_CACHE) pendingSizes.clear();
+      pendingSizes.set(key, { w: img.naturalWidth || 4, h: img.naturalHeight || 3 });
+    };
+    img.onerror = () => {
+      loadingSizes.delete(key);
+      if (pendingSizes.size >= MAX_IMAGE_CACHE) pendingSizes.clear();
+      pendingSizes.set(key, { w: 4, h: 3 });
+    };
     img.src = src;
   }
   return null;
@@ -111,6 +131,10 @@ export function composeContext(app: App, opts: { screen?: boolean; request?: boo
       const size = imageSize(src);
       if (!size) return { src, w: 4, h: 3 };
       const info = { src, w: size.w, h: size.h };
+      if (imageCache.size >= MAX_IMAGE_CACHE) {
+        const oldest = imageCache.keys().next().value;
+        if (oldest !== undefined) imageCache.delete(oldest);
+      }
       imageCache.set(id, info);
       return info;
     },

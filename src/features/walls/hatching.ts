@@ -27,15 +27,22 @@ registerDrawer({
   draw(app, d, level, opts) {
     if (opts.ghost) return;
     const outlines = app.store.outlines(level.id);
-    const openings = app.store.openingsOn(level.id);
+    const walls = app.store.wallsOn(level.id);
+    if (!walls.some((w) => w.hatch && PATTERNS[w.hatch])) return;
+    const openingsByWall = new Map<string, ReturnType<typeof app.store.openingsOn>>();
+    for (const o of app.store.openingsOn(level.id)) {
+      let list = openingsByWall.get(o.wallId);
+      if (!list) openingsByWall.set(o.wallId, (list = []));
+      list.push(o);
+    }
     d.with({ layer: 'wall-hatching', ref: null }, () => {
-      for (const w of app.store.wallsOn(level.id)) {
+      for (const w of walls) {
         const pattern = w.hatch ? PATTERNS[w.hatch] : undefined;
         const outline = outlines.get(w.id);
         if (!pattern || !outline || wallKindOf(w).draw2d) continue;
         const u = norm(sub(w.b, w.a));
         const wallDeg = (Math.atan2(-u.y, u.x) * 180) / Math.PI;
-        const { pieces } = wallPieces(w, outline, openings.filter((o) => o.wallId === w.id));
+        const { pieces } = wallPieces(w, outline, openingsByWall.get(w.id) ?? []);
         for (const p of pieces) d.polygon(p.poly, { hatch: { spacing: pattern.spacing, angle: wallDeg + pattern.angle, color: HATCH_COLOR, cross: pattern.cross } });
       }
     });

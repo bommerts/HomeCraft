@@ -282,11 +282,18 @@ export function platformOf(d: PlanData, room: RoomShape, tag: RoomTag | undefine
 // Platforms in a store (cached per plan revision)
 
 const levelCache = new Map<string, { rev: number; data: PlanData; value: Platform[] }>();
+let levelCacheData: PlanData | null = null;
+let levelCacheRev = -1;
 
 /** The Deck and Porch platforms on a level. */
 export function platformsOn(store: PlanStore, levelId: string): Platform[] {
+  if (levelCacheData !== store.data || levelCacheRev !== store.revision) {
+    levelCache.clear();
+    levelCacheData = store.data;
+    levelCacheRev = store.revision;
+  }
   const hit = levelCache.get(levelId);
-  if (hit && hit.rev === store.revision && hit.data === store.data) return hit.value;
+  if (hit) return hit.value;
   const value: Platform[] = [];
   for (const room of store.rooms(levelId)) {
     try {
@@ -337,11 +344,18 @@ export function roomSide(w: Wall, poly: Vec2[]): number {
 }
 
 const railCache = new Map<string, { rev: number; data: PlanData; value: RailContext }>();
+let railCacheData: PlanData | null = null;
+let railCacheRev = -1;
 
 /** Everything a Deck Railing segment needs to draw and build itself. */
 export function railContext(store: PlanStore, w: Wall): RailContext {
+  if (railCacheData !== store.data || railCacheRev !== store.revision) {
+    railCache.clear();
+    railCacheData = store.data;
+    railCacheRev = store.revision;
+  }
   const hit = railCache.get(w.id);
-  if (hit && hit.rev === store.revision && hit.data === store.data) return hit.value;
+  if (hit) return hit.value;
   const level = store.level(w.levelId);
   const elev = level?.elevation ?? 0;
   const platforms = platformsOn(store, w.levelId).filter((p) => p.room.wallIds.includes(w.id));

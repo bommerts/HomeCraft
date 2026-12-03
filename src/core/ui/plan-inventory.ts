@@ -9,6 +9,8 @@
 
 import type { App } from '../app';
 import { DrawingBuilder, type EntityRef, type Prim } from '../drawing';
+import type { PlanStore } from '../model';
+import { applyLayerOverrides } from '../plan-layers';
 import { drawers } from '../registry';
 
 export interface LayerStyle {
@@ -91,15 +93,16 @@ export function floorPrims(app: App, levelId: string): Prim[] {
       // the editor reports failing drawers
     }
   }
+  applyLayerOverrides(app.store.data, d.prims);
   return d.prims;
 }
 
-let cache: { key: string; inv: Inventory } | null = null;
+let cache: { store: PlanStore; key: string; inv: Inventory } | null = null;
 
 /** The plan's inventory (all floors), cached until the plan changes. */
 export function planInventory(app: App): Inventory {
   const key = `${app.store.revision}|${app.levelId}|${app.store.data.levels.length}`;
-  if (cache?.key === key) return cache.inv;
+  if (cache?.store === app.store && cache.key === key) return cache.inv;
   const layers = new Map<string, LayerUse>();
   const entities = new Map<string, EntityUse>();
   const weights = new Map<string, Map<number, number>>();
@@ -174,6 +177,6 @@ export function planInventory(app: App): Inventory {
     use.style.textSize = most(texts.get(id));
   }
   const inv = { layers, entities };
-  cache = { key, inv };
+  cache = { store: app.store, key, inv };
   return inv;
 }

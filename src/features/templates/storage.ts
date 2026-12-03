@@ -256,27 +256,44 @@ export class TemplateLibrary {
     this.emit();
   }
 
+  private opQueue: Promise<void> = Promise.resolve();
+
+  private enqueue(fn: () => Promise<void>): Promise<void> {
+    const run = this.opQueue.then(fn, fn);
+    this.opQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   /** Add a template, or replace the one with the same id. */
-  async put(t: UserTemplate): Promise<void> {
-    await this.ready();
-    const has = this.list.some((x) => x.id === t.id);
-    await this.write(has ? this.list.map((x) => (x.id === t.id ? t : x)) : [...this.list, t]);
-  }
-
-  async remove(id: string): Promise<void> {
-    await this.ready();
-    await this.write(this.list.filter((t) => t.id !== id));
-  }
-
-  async update(id: string, fn: (t: UserTemplate) => void): Promise<void> {
-    await this.ready();
-    const next = this.list.map((t) => {
-      if (t.id !== id) return t;
-      const copy = { ...t };
-      fn(copy);
-      return copy;
+  put(t: UserTemplate): Promise<void> {
+    return this.enqueue(async () => {
+      await this.ready();
+      const has = this.list.some((x) => x.id === t.id);
+      await this.write(has ? this.list.map((x) => (x.id === t.id ? t : x)) : [...this.list, t]);
     });
-    await this.write(next);
+  }
+
+  remove(id: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.ready();
+      await this.write(this.list.filter((t) => t.id !== id));
+    });
+  }
+
+  update(id: string, fn: (t: UserTemplate) => void): Promise<void> {
+    return this.enqueue(async () => {
+      await this.ready();
+      const next = this.list.map((t) => {
+        if (t.id !== id) return t;
+        const copy = { ...t };
+        fn(copy);
+        return copy;
+      });
+      await this.write(next);
+    });
   }
 }
 

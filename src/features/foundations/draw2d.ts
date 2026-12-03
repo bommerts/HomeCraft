@@ -17,13 +17,77 @@ const LINE = '#3b3a36';
 const FOOTING: Stroke = { color: '#55524b', width: 0.75, dash: [7, 4] };
 const BEAM: Stroke = { color: '#6b5a44', width: 1 };
 
+interface DrawCache {
+  store: PlanStore | null;
+  rev: number;
+  levelId: string;
+  openingsByWall: Map<string, ReturnType<PlanStore['openingsOn']>>;
+  endBuckets: Map<string, Wall[]>;
+  stemHosts: Map<string, Wall[]>;
+}
+
+const drawCache: DrawCache = {
+  store: null,
+  rev: -1,
+  levelId: '',
+  openingsByWall: new Map(),
+  endBuckets: new Map(),
+  stemHosts: new Map(),
+};
+
+function levelDrawCache(store: PlanStore, levelId: string): DrawCache {
+  if (drawCache.store === store && drawCache.rev === store.revision && drawCache.levelId === levelId) return drawCache;
+  drawCache.store = store;
+  drawCache.rev = store.revision;
+  drawCache.levelId = levelId;
+  drawCache.openingsByWall = new Map();
+  for (const o of store.openingsOn(levelId)) {
+    let list = drawCache.openingsByWall.get(o.wallId);
+    if (!list) drawCache.openingsByWall.set(o.wallId, (list = []));
+    list.push(o);
+  }
+  drawCache.endBuckets = new Map();
+  const addEnd = (p: Vec2, w: Wall): void => {
+    const key = `${Math.floor(p.x)},${Math.floor(p.y)}`;
+    let list = drawCache.endBuckets.get(key);
+    if (!list) drawCache.endBuckets.set(key, (list = []));
+    list.push(w);
+  };
+  for (const w of store.wallsOn(levelId)) {
+    addEnd(w.a, w);
+    addEnd(w.b, w);
+  }
+  drawCache.stemHosts = new Map();
+  for (const [hostId, stems] of store.teeStems(levelId)) {
+    const host = store.wall(hostId);
+    if (!host) continue;
+    for (const t of stems) {
+      const k = `${t.stemId}:${t.stemEnd}`;
+      let list = drawCache.stemHosts.get(k);
+      if (!list) drawCache.stemHosts.set(k, (list = []));
+      list.push(host);
+    }
+  }
+  return drawCache;
+}
+
 /** Is a wall end joined to another wall on its level (another wall's end, or its middle: a T)? */
 function joined(store: PlanStore, w: Wall, p: Vec2, end: 'a' | 'b', only?: (o: Wall) => boolean): boolean {
-  if (store.wallsOn(w.levelId).some((o) => o.id !== w.id && (!only || only(o)) && (samePoint(o.a, p) || samePoint(o.b, p)))) return true;
-  for (const [hostId, stems] of store.teeStems(w.levelId)) {
-    if (!stems.some((t) => t.stemId === w.id && t.stemEnd === end)) continue;
-    const host = store.wall(hostId);
-    if (host && (!only || only(host))) return true;
+  const c = levelDrawCache(store, w.levelId);
+  const gx = Math.floor(p.x);
+  const gy = Math.floor(p.y);
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dy = -1; dy <= 1; dy++) {
+      const list = c.endBuckets.get(`${gx + dx},${gy + dy}`);
+      if (!list) continue;
+      for (const o of list) {
+        if (o.id !== w.id && (!only || only(o)) && (samePoint(o.a, p) || samePoint(o.b, p))) return true;
+      }
+    }
+  }
+  const hosts = c.stemHosts.get(`${w.id}:${end}`);
+  if (hosts) {
+    for (const host of hosts) if (!only || only(host)) return true;
   }
   return false;
 }
@@ -75,7 +139,7 @@ export function drawFoundationWall(app: App, d: DrawingBuilder, w: Wall, outline
   // The floor above shows its own walls; a ghost of the stem walls under them is just noise.
   if (opts.ghost) return;
   const store = app.store;
-  const openings = store.openingsOn(w.levelId).filter((o) => o.wallId === w.id);
+  const openings = levelDrawCache(store, w.levelId).openingsByWall.get(w.id) ?? [];
   const { pieces } = wallPieces(w, outline, openings);
   const { at } = wallFrame(w);
   const capA = !joined(store, w, w.a, 'a');

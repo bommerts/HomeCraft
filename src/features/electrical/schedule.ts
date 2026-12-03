@@ -179,7 +179,7 @@ export function estimateElectrical(app: App): EstimateLine[] {
       const ceiling = room ? ceilingOf(app.store, room) : app.store.level(o.levelId)?.height ?? 96;
       return s + Math.max(0, ceiling - (o.elevation + o.height / 2));
     }, 0);
-    nm14 += (wireLength(app.store.data, w) + drops) * 1.2;
+    nm14 += (wireLength(app.store.data, w, a, b) + drops) * 1.2;
   }
   nm14 += lightingCircuits * homeRun(panel, lights);
   // Receptacle circuits: outlet to outlet along the walls, plus home runs.

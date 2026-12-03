@@ -466,13 +466,62 @@ registerDrawer({
 // ---------------------------------------------------------------------------
 // 3D
 
+interface TerrainPadGeo {
+  position: Float32Array;
+  normal: Float32Array;
+  uv: Float32Array;
+  index: Uint32Array;
+}
+
 interface TerrainGeometry {
   field: TerrainField;
   key: string;
   surface: { position: Float32Array; normal: Float32Array; uv: Float32Array; index: Uint32Array };
   skirtPositions: Float32Array;
+  pads?: { key: string; list: TerrainPadGeo[] };
 }
 let geometryCache: TerrainGeometry | null = null;
+
+function padGeometries(field: TerrainField, footprints: Vec2[][]): TerrainPadGeo[] {
+  const out: TerrainPadGeo[] = [];
+  const base = field.spec;
+  for (const fp of footprints) {
+    if (fp.length < 3) continue;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const p of fp) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const i0 = Math.max(0, Math.floor((minX - base.x0) / base.cell) - 1);
+    const j0 = Math.max(0, Math.floor((minY - base.y0) / base.cell) - 1);
+    const i1 = Math.min(base.nx, Math.ceil((maxX - base.x0) / base.cell) + 1);
+    const j1 = Math.min(base.ny, Math.ceil((maxY - base.y0) / base.cell) + 1);
+    if (i1 <= i0 || j1 <= j0) continue;
+    const subSpec = { x0: base.x0 + i0 * base.cell, y0: base.y0 + j0 * base.cell, cell: base.cell, nx: i1 - i0, ny: j1 - j0 };
+    const pm = meshRegion(fp, [], subSpec, (x, y) => field.heightAt(x, y) - TERRAIN_DROP);
+    if (!pm.indices.length) continue;
+    const position = new Float32Array(pm.positions);
+    const uv = new Float32Array((position.length / 3) * 2);
+    for (let k = 0; k < position.length / 3; k++) {
+      uv[k * 2] = position[k * 3];
+      uv[k * 2 + 1] = -position[k * 3 + 2];
+    }
+    const index = new Uint32Array(pm.indices);
+    const tmp = new THREE.BufferGeometry();
+    tmp.setAttribute('position', new THREE.BufferAttribute(position, 3));
+    tmp.setIndex(new THREE.BufferAttribute(index, 1));
+    tmp.computeVertexNormals();
+    const normal = new Float32Array((tmp.getAttribute('normal') as THREE.BufferAttribute).array as Float32Array);
+    tmp.dispose();
+    out.push({ position, normal, uv, index });
+  }
+  return out;
+}
 
 function terrainGeometry(field: TerrainField, skirt: number, follow: boolean): TerrainGeometry {
   const key = `${skirt}|${follow}`;
@@ -526,17 +575,15 @@ registerBuilder3D({
     // The building pad under the house, hidden in the model (the house stands there) but shown
     // by the Terrain Specification preview, which draws the terrain without the house.
     if (t.clipBuilding !== false) {
-      for (const fp of ctx.store.footprints(levelId)) {
-        if (fp.length < 3) continue;
-        const pm = meshRegion(fp, [], field.spec, (x, y) => field.heightAt(x, y) - TERRAIN_DROP);
-        if (!pm.indices.length) continue;
+      const fps = ctx.store.footprints(levelId);
+      const padKey = fps.map((fp) => fp.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(';')).join('|');
+      if (!g.pads || g.pads.key !== padKey) g.pads = { key: padKey, list: padGeometries(field, fps) };
+      for (const pm of g.pads.list) {
         const pg = new THREE.BufferGeometry();
-        pg.setAttribute('position', new THREE.Float32BufferAttribute(pm.positions, 3));
-        const puv: number[] = [];
-        for (let k = 0; k < pm.positions.length; k += 3) puv.push(pm.positions[k], -pm.positions[k + 2]);
-        pg.setAttribute('uv', new THREE.Float32BufferAttribute(puv, 2));
-        pg.setIndex(pm.indices);
-        pg.computeVertexNormals();
+        pg.setAttribute('position', new THREE.BufferAttribute(pm.position, 3));
+        pg.setAttribute('normal', new THREE.BufferAttribute(pm.normal, 3));
+        pg.setAttribute('uv', new THREE.BufferAttribute(pm.uv, 2));
+        pg.setIndex(new THREE.BufferAttribute(pm.index, 1));
         const pad = new THREE.Mesh(pg, surface.material);
         pad.visible = false;
         pad.userData = { ref: TERRAIN_REF, previewOnly: true };

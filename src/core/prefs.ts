@@ -58,7 +58,7 @@ export class LocalPrefs implements Prefs {
     this.data[key] = value;
     this.save();
     this.applyUnits();
-    for (const fn of this.listeners) {
+    for (const fn of [...this.listeners]) {
       try {
         fn();
       } catch (err) {
@@ -67,8 +67,12 @@ export class LocalPrefs implements Prefs {
     }
   }
 
-  onChange(fn: () => void): void {
+  onChange(fn: () => void): () => void {
     this.listeners.push(fn);
+    return () => {
+      const i = this.listeners.indexOf(fn);
+      if (i >= 0) this.listeners.splice(i, 1);
+    };
   }
 
   /** Remember a recently opened/saved file path (most recent first, max 10). */

@@ -23,6 +23,8 @@ import { SkyDome } from './sky';
 import { anglePosition, findSunAngle, type SunAngle } from './sunangle';
 import { clockSunTimes, sunDirection, sunPositionFor, type SunSettings, type SunTimes } from './solar';
 
+const SCRATCH_DIR = new THREE.Vector3();
+
 export interface SunPreview {
   latitude?: number;
   longitude?: number;
@@ -172,38 +174,14 @@ export class SunController {
     // Sun Follows Camera: the sun moves with the camera's heading.
     let follow = '';
     if (r.sunFollowsCamera && r.sunSource === 'generic') {
-      const dir = new THREE.Vector3();
-      this.app.view3d.camera.getWorldDirection(dir);
+      const dir = this.app.view3d.camera.getWorldDirection(SCRATCH_DIR);
       follow = String(Math.round((Math.atan2(dir.x, dir.z) * 180) / Math.PI / 2));
     }
-    const sig = JSON.stringify([
-      e,
-      r.sky,
-      r.backdrop,
-      r.backgroundColor,
-      r.clouds,
-      renderOf(plan).nightLights,
-      r.sunlight,
-      r.sunSource,
-      angle,
-      r.sunIntensity,
-      r.sunColor,
-      r.sunMode,
-      r.sunTilt,
-      r.sunDirection,
-      follow,
-      r.moonAzimuth,
-      r.moonElevation,
-      r.interiorAmbient,
-      r.daytimeAmbient,
-      r.nighttimeAmbient,
-      this.interior,
-      this.ambientScale,
-      this.forceBackground,
-      this.skyAllowed,
-      this.backdropTexture?.uuid ?? '',
-      !!cam.isOrthographicCamera,
-    ]);
+    const sun = e.sun;
+    const angleSig = angle
+      ? `${angle.id}|${angle.date}|${angle.minutes}|${angle.utcOffset}|${angle.dst}|${angle.intensity}|${angle.color}|${angle.castsShadows}`
+      : '';
+    const sig = `${e.latitude}|${e.longitude}|${e.northAngle}|${sun.auto}|${sun.date}|${sun.minutes}|${sun.utcOffset}|${sun.dst}|${sun.azimuth}|${sun.elevation}|${r.sky}|${r.backdrop}|${r.backdropRotation}|${r.backgroundColor}|${r.clouds}|${renderOf(plan).nightLights}|${r.sunlight}|${r.sunSource}|${angleSig}|${r.sunIntensity}|${r.sunColor}|${r.sunMode}|${r.sunTilt}|${r.sunDirection}|${follow}|${r.moonAzimuth}|${r.moonElevation}|${r.interiorAmbient}|${r.daytimeAmbient}|${r.nighttimeAmbient}|${this.interior}|${this.ambientScale}|${this.forceBackground}|${this.skyAllowed}|${this.backdropTexture?.uuid ?? ''}|${!!cam.isOrthographicCamera}`;
     if (sig !== this.signature) {
       this.signature = sig;
       this.apply();
@@ -284,10 +262,10 @@ export class SunController {
     if (!light.moon && !off) {
       if (pos.angle) {
         intensity *= pos.angle.intensity;
-        tint.set(pos.angle.color).convertSRGBToLinear();
+        tint.set(pos.angle.color);
       } else {
         intensity *= render.sunIntensity;
-        tint.set(render.sunColor).convertSRGBToLinear();
+        tint.set(render.sunColor);
       }
     }
     sun.color.setRGB(light.keyColor[0] * tint.r, light.keyColor[1] * tint.g, light.keyColor[2] * tint.b);

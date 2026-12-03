@@ -13,6 +13,9 @@ type Done = (url: string) => void;
 /** Resolution of the texture tile a swatch is drawn from. */
 const SWATCH_TILE = 192;
 
+const MAX_SWATCH_CACHE = 512;
+const MAX_ASSET_IMAGES = 64;
+
 const cache = new Map<string, string>();
 const waiting = new Map<string, Done[]>();
 const queue: { key: string; def: MaterialDef; size: number; image: HTMLImageElement | null; tex?: HTMLCanvasElement | null }[] = [];
@@ -30,7 +33,14 @@ function assetImage(id: string): HTMLImageElement | null {
   const url = assetSource(id);
   if (!url) return null;
   let img = assetImages.get(url);
-  if (!img) {
+  if (img) {
+    assetImages.delete(url);
+    assetImages.set(url, img);
+  } else {
+    if (assetImages.size >= MAX_ASSET_IMAGES) {
+      const oldest = assetImages.keys().next().value;
+      if (oldest !== undefined) assetImages.delete(oldest);
+    }
     img = new Image();
     img.src = url;
     assetImages.set(url, img);
@@ -86,17 +96,22 @@ function schedule(): void {
     while (queue.length) {
       const job = queue[0];
       if (job.image && !(job.image.complete && job.image.naturalWidth > 0)) {
-        // Wait for an imported image to load, then carry on.
-        queue.shift();
-        job.image.addEventListener(
-          'load',
-          () => {
+        if (job.image.complete) {
+          // Broken image: fall back to solid/procedural swatch so waiters are flushed.
+          job.image = null;
+        } else {
+          // Wait for an imported image to load or fail, then carry on.
+          queue.shift();
+          const img = job.image;
+          const resume = (ok: boolean): void => {
+            if (!ok) job.image = null;
             queue.push(job);
             schedule();
-          },
-          { once: true },
-        );
-        continue;
+          };
+          img.addEventListener('load', () => resume(true), { once: true });
+          img.addEventListener('error', () => resume(false), { once: true });
+          continue;
+        }
       }
       const gen = job.def.texture && hasGenerator(job.def.texture) ? job.def.texture : null;
       if (gen && job.tex === undefined) {
@@ -116,6 +131,10 @@ function schedule(): void {
         url = renderSwatch(job.def, job.size, job.image, job.tex).toDataURL();
       } catch (err) {
         console.error('Material swatch failed', job.def.id, err);
+      }
+      if (cache.size >= MAX_SWATCH_CACHE) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
       }
       cache.set(job.key, url);
       const cbs = waiting.get(job.key) ?? [];

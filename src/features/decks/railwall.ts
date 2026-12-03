@@ -48,7 +48,8 @@ function drawDeckRailing(app: App, d: DrawingBuilder, w: Wall, o: WallOutline, o
   // An invisible band so the whole segment can be clicked.
   d.polygon([o.aLeft, o.bLeft, o.bRight, o.aRight], { fill: 'rgba(255,255,255,0.001)' });
   d.with({ layer: 'railings' }, () => {
-    const { own } = railPosts(app.store, w, c);
+    const posts = railPosts(app.store, w, c);
+    const { own } = posts;
     const edge = c.rail.edge;
     // Which face is the deck's outer edge (away from the platform).
     const nrm = perp(axis);
@@ -59,7 +60,7 @@ function drawDeckRailing(app: App, d: DrawingBuilder, w: Wall, o: WallOutline, o
       d.line(o.aLeft, o.bLeft, RAIL);
       d.line(o.aRight, o.bRight, RAIL);
     } else if (edge === 'gate') {
-      drawGate(d, c, railPosts(app.store, w, c).all);
+      drawGate(d, c, posts.all);
       d.line(outer[0], outer[1], { ...RAIL, dash: [2, 2] });
     } else {
       // An open edge or the top of the steps: the edge of the deck, the railing line faint.

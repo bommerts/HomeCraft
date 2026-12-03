@@ -42,16 +42,16 @@ contextBridge.exposeInMainWorld('desktop', {
   onOpenRequest: (fn) => {
     ipcRenderer.on('plan:open-request', (_event, p) => fn(String(p)));
   },
-  /** The path of a dropped File (Electron no longer exposes File.path). */
-  pathForFile: (file) => {
+  /** Read a dropped .house File (resolves the OS path inside preload so arbitrary paths cannot be read). */
+  openDroppedPlan: (file) => {
+    let filePath = null;
     try {
-      return webUtils.getPathForFile(file) || null;
+      filePath = webUtils.getPathForFile(file) || null;
     } catch {
-      return null;
+      filePath = null;
     }
+    return filePath ? ipcRenderer.invoke('plan:dropped', filePath) : Promise.resolve(null);
   },
-  /** Read a dropped .house file by its path. */
-  openDroppedPlan: (filePath) => ipcRenderer.invoke('plan:dropped', filePath),
 
   // --- Auto Save and Auto Archive (userData/Archives)
   autosave: {

@@ -7,9 +7,11 @@ import type { App } from '../../core/app';
 import type { DrawingBuilder } from '../../core/drawing';
 import type { Vec2 } from '../../core/geometry';
 import { registerDrawer, registerEntityType, registerLayer, registerMigration, registerNormalizer, schedules } from '../../core/registry';
+import { unitSystem } from '../../core/units';
 import { composeSchedule } from '../layout/compose';
 import type { El } from '../layout/elements';
 import { scheduleTable } from '../layout/context';
+import { scheduleSpecDialog } from '../layout/spec-dialog';
 import type { ScheduleSpec } from './spec';
 
 export interface PlanSchedule {
@@ -65,14 +67,37 @@ function factor(s: PlanSchedule): number {
   return s.size / ((COMPOSE_PT / 72) * CAP);
 }
 
+interface ComposedResult {
+  els: El[];
+  k: number;
+  w: number;
+  h: number;
+}
+
+const composedCache = {
+  store: null as App['store'] | null,
+  rev: -1,
+  entries: new Map<string, ComposedResult>(),
+};
+
 /** The table's elements (composed in paper inches) and the scale to plan inches. */
-function composed(app: App, s: PlanSchedule): { els: El[]; k: number; w: number; h: number } {
+function composed(app: App, s: PlanSchedule): ComposedResult {
+  if (composedCache.store !== app.store || composedCache.rev !== app.store.revision) {
+    composedCache.store = app.store;
+    composedCache.rev = app.store.revision;
+    composedCache.entries.clear();
+  }
+  const key = `${s.id}|${s.scheduleId}|${s.sumSimilar}|${unitSystem()}|${s.size}|${s.width ?? ''}|${s.spec ? JSON.stringify(s.spec) : ''}`;
+  const hit = composedCache.entries.get(key);
+  if (hit) return hit;
   const k = factor(s);
   const table = scheduleTable(app, s.scheduleId, s.sumSimilar, s.spec);
-  const probe = composeSchedule(table, { w: 1, fontSize: COMPOSE_PT, showTitle: true });
-  const w = s.width ? s.width / k : Math.max(1.5, probe.naturalWidth);
+  const w = s.width ? s.width / k : Math.max(1.5, composeSchedule(table, { w: 1, fontSize: COMPOSE_PT, showTitle: true }).naturalWidth);
   const r = composeSchedule(table, { w, fontSize: COMPOSE_PT, showTitle: true });
-  return { els: r.elements, k, w: r.width, h: r.height };
+  const res = { els: r.elements, k, w: r.width, h: r.height };
+  if (composedCache.entries.size >= 64) composedCache.entries.clear();
+  composedCache.entries.set(key, res);
+  return res;
 }
 
 const hex = (c: { r: number; g: number; b: number; a: number }): string => (c.a < 1 ? `rgba(${c.r},${c.g},${c.b},${c.a})` : `#${[c.r, c.g, c.b].map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`);
@@ -168,7 +193,7 @@ registerEntityType({
   },
   layerOf: () => PLAN_SCHEDULE_LAYER,
   open(app, id) {
-    void import('../layout/spec-dialog').then((m) => m.scheduleSpecDialog(app, null, undefined, { planScheduleId: id }));
+    void scheduleSpecDialog(app, null, undefined, { planScheduleId: id });
   },
 });
 

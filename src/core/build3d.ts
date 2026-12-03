@@ -24,9 +24,13 @@ import {
 const va = new THREE.Vector3();
 const vb = new THREE.Vector3();
 const vc = new THREE.Vector3();
+const vd = new THREE.Vector3();
+const vw = new THREE.Vector3();
 const e1 = new THREE.Vector3();
 const e2 = new THREE.Vector3();
 const nrm = new THREE.Vector3();
+const UP_VEC = new THREE.Vector3(0, 1, 0);
+const DOWN_VEC = new THREE.Vector3(0, -1, 0);
 
 /** Which box face a triangle with world normal `n` projects onto: 0 top/bottom, 1/2 ±x, 3/4 ±z. */
 function projectionCode(n: THREE.Vector3): number {
@@ -172,7 +176,7 @@ function indexedWorldUVs(mesh: THREE.Mesh, geo: THREE.BufferGeometry): boolean {
     out.setAttribute(name, new THREE.BufferAttribute(arr, size, attr.normalized));
   }
   out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-  out.setIndex(new THREE.BufferAttribute(count < 65536 ? Uint16Array.from(newIndex) : newIndex, 1));
+  out.setIndex(new THREE.BufferAttribute(count < 65536 ? new Uint16Array(newIndex) : newIndex, 1));
   for (const g of geo.groups) out.addGroup(g.start, g.count, g.materialIndex);
   out.userData = { ...geo.userData };
   out.name = geo.name;
@@ -266,35 +270,52 @@ export function prismSides(
     const out = area > 0 ? { x: dy / L, y: -dx / L } : { x: -dy / L, y: dx / L };
     const mat = sideMaterial(i, out);
     const surface = surfaces?.sideSurface?.(i, out) ?? null;
-    const want = new THREE.Vector3(out.x, 0, out.y);
-    const P0 = new THREE.Vector3(p.x, y0, p.y);
-    const P1 = new THREE.Vector3(q.x, y0, q.y);
-    const P2 = new THREE.Vector3(q.x, Math.max(y0, topAt(q)), q.y);
-    const P3 = new THREE.Vector3(p.x, Math.max(y0, topAt(p)), p.y);
-    tri(mat, surface, P0, P1, P2, want);
-    tri(mat, surface, P0, P2, P3, want);
+    vw.set(out.x, 0, out.y);
+    va.set(p.x, y0, p.y);
+    vb.set(q.x, y0, q.y);
+    vc.set(q.x, Math.max(y0, topAt(q)), q.y);
+    vd.set(p.x, Math.max(y0, topAt(p)), p.y);
+    tri(mat, surface, va, vb, vc, vw);
+    tri(mat, surface, va, vc, vd, vw);
   }
   if (top || bottom) {
     const contour = pts.map((p) => new THREE.Vector2(p.x, p.y));
     const faces = THREE.ShapeUtils.triangulateShape(contour, []);
+    const topSurf = surfaces?.topSurface ?? null;
+    const botSurf = surfaces?.bottomSurface ?? null;
     for (const f of faces) {
-      const [a, b, c] = f.map((k) => pts[k]);
-      const V = (p: Vec2, y: number): THREE.Vector3 => new THREE.Vector3(p.x, y, p.y);
-      if (top) tri(top, surfaces?.topSurface ?? null, V(a, topAt(a)), V(b, topAt(b)), V(c, topAt(c)), new THREE.Vector3(0, 1, 0));
-      if (bottom) tri(bottom, surfaces?.bottomSurface ?? null, V(a, y0), V(b, y0), V(c, y0), new THREE.Vector3(0, -1, 0));
+      const a = pts[f[0]];
+      const b = pts[f[1]];
+      const c = pts[f[2]];
+      if (top) {
+        va.set(a.x, topAt(a), a.y);
+        vb.set(b.x, topAt(b), b.y);
+        vc.set(c.x, topAt(c), c.y);
+        tri(top, topSurf, va, vb, vc, UP_VEC);
+      }
+      if (bottom) {
+        va.set(a.x, y0, a.y);
+        vb.set(b.x, y0, b.y);
+        vc.set(c.x, y0, c.y);
+        tri(bottom, botSurf, va, vb, vc, DOWN_VEC);
+      }
     }
   }
-  const all: number[] = [];
+  let total = 0;
+  for (const { list } of buckets.values()) total += list.length;
+  const all = new Float32Array(total);
   const geo = new THREE.BufferGeometry();
   const mats: THREE.Material[] = [];
   const keys: (string | null)[] = [];
+  let offset = 0;
   for (const { mat, surface, list } of buckets.values()) {
-    geo.addGroup(all.length / 3, list.length / 3, mats.length);
+    geo.addGroup(offset / 3, list.length / 3, mats.length);
     mats.push(mat);
     keys.push(surface);
-    for (const v of list) all.push(v);
+    for (let j = 0; j < list.length; j++) all[offset + j] = list[j];
+    offset += list.length;
   }
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(all, 3));
+  geo.setAttribute('position', new THREE.BufferAttribute(all, 3));
   geo.computeVertexNormals();
   const mesh = new THREE.Mesh(geo, mats);
   if (surfaces) mesh.userData.surfaces = keys;
@@ -415,6 +436,7 @@ export function buildScene(app: App): BuildResult {
   const root = new THREE.Group();
   root.name = 'house';
   const ctx = new BuildContext(app, root);
+  ctx.shared.set('fullScene', true);
   const failed: BuildResult['failed'] = [];
   for (const b of builders3d.sorted()) {
     ctx.builderId = b.id;
@@ -435,8 +457,10 @@ export function buildScene(app: App): BuildResult {
  */
 export function disposeTree(obj: THREE.Object3D): void {
   obj.traverse((o) => {
-    const mesh = o as THREE.Mesh;
-    if (mesh.isMesh && !mesh.geometry.userData?.shared) mesh.geometry.dispose();
+    const renderable = o as THREE.Mesh | THREE.Line | THREE.Points;
+    if (((renderable as THREE.Mesh).isMesh || (renderable as THREE.Line).isLine || (renderable as THREE.Points).isPoints) && renderable.geometry && !renderable.geometry.userData?.shared) {
+      renderable.geometry.dispose();
+    }
     const light = o as THREE.DirectionalLight;
     if (light.isLight && light.shadow?.map) light.shadow.map.dispose();
   });

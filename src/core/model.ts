@@ -401,6 +401,11 @@ export function registerHeavyKey(key: string): void {
   NON_HISTORY_KEYS.add(key);
 }
 
+/** True when a top-level plan key is kept out of undo snapshots (textures, layer sets, heavy collections). */
+export function isNonHistoryKey(key: string): boolean {
+  return NON_HISTORY_KEYS.has(key);
+}
+
 interface Derived {
   rooms: Room[];
   outlines: Map<string, WallOutline>;
@@ -598,7 +603,7 @@ export class PlanStore {
    * step in the Action History (default: the active tool or command).
    */
   commit(edit: (d: PlanData) => void, label?: string): void {
-    const before = this.snapshot();
+    const before = this.current ?? this.snapshot();
     try {
       const tees = this.captureTees();
       edit(this.data);
@@ -608,6 +613,7 @@ export class PlanStore {
       this.restore(before);
       throw err;
     }
+    this.current = before;
     const after = this.snapshot();
     if (sameSnap(after, before)) {
       this.current = after;
@@ -665,8 +671,8 @@ export class PlanStore {
     return this.previewBase !== null;
   }
   beginPreview(): void {
-    this.previewBase = this.snapshot();
-    this.current = this.previewBase;
+    this.previewBase = this.current ?? this.snapshot();
+    this.current = null;
     this.previewKeys = new Set();
     try {
       this.previewTees = this.captureTees();
@@ -675,6 +681,7 @@ export class PlanStore {
     }
   }
   preview(edit: (d: PlanData) => void): void {
+    this.current = null;
     edit(this.data);
     this.followTees(this.previewTees);
     this.emit(this.previewChanges());
@@ -697,7 +704,12 @@ export class PlanStore {
     const base = this.previewBase;
     this.previewBase = null;
     this.previewTees = [];
-    this.normalize();
+    try {
+      this.normalize();
+    } catch (err) {
+      this.restore(base);
+      throw err;
+    }
     this.current = base;
     const after = this.snapshot();
     this.current = after;
@@ -731,11 +743,13 @@ export class PlanStore {
     for (const list of byLevel.values()) {
       const tees = teePoints(list);
       if (!tees.size) continue;
+      const index = new WallEndIndex();
+      for (const w of list) index.add(w);
       for (const host of list) {
         const pts = tees.get(host.id);
         if (!pts) continue;
         for (const p of pts) {
-          for (const w of list) {
+          for (const w of index.near(p)) {
             if (w === host) continue;
             for (const end of ['a', 'b'] as const) {
               if (!samePoint(w[end], p)) continue;
@@ -827,7 +841,7 @@ export class PlanStore {
 
   /** Start grouping commits into one undo step. */
   beginTransaction(): void {
-    const snap = this.snapshot();
+    const snap = this.current ?? this.snapshot();
     this.current = snap;
     this.txBases.push(snap);
   }
@@ -841,7 +855,7 @@ export class PlanStore {
   commitTransaction(label?: string): boolean {
     const base = this.txBases.pop();
     if (base === undefined) return false;
-    const now = this.snapshot();
+    const now = this.current ?? this.snapshot();
     this.current = now;
     const changed = !sameSnap(now, base);
     if (!this.txBases.length && changed) {
@@ -858,7 +872,7 @@ export class PlanStore {
     if (base === undefined) return;
     this.previewBase = null;
     this.previewTees = [];
-    const now = this.snapshot();
+    const now = this.current ?? this.snapshot();
     if (sameSnap(now, base)) return;
     this.restore(base);
     this.emit(changedSnapKeys(now, base));
@@ -888,7 +902,7 @@ export class PlanStore {
     if (this.previewing || this.inTransaction) return;
     const target = Math.max(0, Math.min(this.undoStack.length + this.redoStack.length, Math.round(count)));
     if (target === this.undoStack.length) return;
-    const start = this.snapshot();
+    const start = this.current ?? this.snapshot();
     this.current = start;
     let cur = start;
     while (this.undoStack.length > target) {
@@ -1097,9 +1111,10 @@ export class PlanStore {
     const der = this.derived(levelId);
     if (der.exteriorStretches) return der.exteriorStretches;
     const out = new Map<string, ExteriorStretch[]>();
+    const stretches = this.wallStretches(levelId);
     for (const w of this.wallsOn(levelId)) {
       if (nonExteriorWallKinds.has(w.kind ?? 'wall')) continue;
-      for (const st of this.wallStretches(levelId).get(w.id) ?? []) {
+      for (const st of stretches.get(w.id) ?? []) {
         if (!st.left === !st.right) continue;
         let list = out.get(w.id);
         if (!list) out.set(w.id, (list = []));
@@ -1159,16 +1174,20 @@ export class PlanStore {
   room(id: string): Room | undefined {
     if (id.startsWith('auto:')) {
       const [, levelId, xy] = id.split(':');
+      if (!levelId || !xy) return undefined;
       const [x, y] = xy.split(',').map(Number);
-      return this.rooms(levelId).find((r) => pointInPolygon({ x, y }, r.center));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+      return this.roomAt(levelId, { x, y });
     }
     const tag = this.roomTag(id);
     return tag ? this.rooms(tag.levelId).find((r) => r.tag?.id === id) : undefined;
   }
 
-  /** The room containing plan point p on a level. */
+  /** The smallest room containing plan point p on a level (handles nested/island rooms). */
   roomAt(levelId: string, p: Vec2): Room | undefined {
-    return this.rooms(levelId).find((r) => pointInPolygon(p, r.center));
+    const list = this.rooms(levelId);
+    const i = roomIndexAt(list, p);
+    return i >= 0 ? list[i] : undefined;
   }
 
   private derived(levelId: string): Derived {
@@ -1264,16 +1283,20 @@ export class PlanStore {
     );
     d.objects = d.objects.filter((o) => levelIds.has(o.levelId));
     d.roomTags = d.roomTags.filter((t) => levelIds.has(t.levelId));
-    // Re-centre each tag in its room so it stays inside as walls move.
+    // Re-centre each tag in its room so it stays inside as walls move (skip levels with no tags).
     this.derivedCache.clear();
-    for (const level of d.levels) {
-      for (const r of this.rooms(level.id)) {
-        if (!r.tag) continue;
-        const p = labelPoint(r.inner);
-        r.tag.at = { x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100 };
+    if (d.roomTags.length) {
+      const tagLevels = new Set(d.roomTags.map((t) => t.levelId));
+      for (const level of d.levels) {
+        if (!tagLevels.has(level.id)) continue;
+        for (const r of this.rooms(level.id)) {
+          if (!r.tag) continue;
+          const p = labelPoint(r.inner);
+          r.tag.at = { x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100 };
+        }
       }
+      this.derivedCache.clear();
     }
-    this.derivedCache.clear();
     for (const fn of normalizers) runHook('normalizer', fn, d);
     this.derivedCache.clear();
     // Merging comes last: the comparison reads specification fields the
@@ -1810,15 +1833,21 @@ function mergePair(d: PlanData, first: Wall, second: Wall, index: WallEndIndex, 
 function matchRooms(levelId: string, rooms: GeoRoom[], tags: RoomTag[]): Room[] {
   const levelTags = tags.filter((t) => t.levelId === levelId);
   const used = new Set<string>();
-  return rooms.map((r) => {
+  const out = new Array<Room>(rooms.length);
+  // Match smallest rooms first so tags inside an enclosed island room bind to it rather than the outer room.
+  const order = rooms.map((_, i) => i).sort((a, b) => rooms[a].area - rooms[b].area);
+  for (const i of order) {
+    const r = rooms[i];
     const tag = levelTags.find((t) => !used.has(t.id) && pointInPolygon(t.at, r.center));
     if (tag) {
       used.add(tag.id);
-      return { ...r, id: tag.id, levelId, tag };
+      out[i] = { ...r, id: tag.id, levelId, tag };
+    } else {
+      const p = labelPoint(r.inner);
+      out[i] = { ...r, id: `auto:${levelId}:${Math.round(p.x)},${Math.round(p.y)}`, levelId };
     }
-    const p = labelPoint(r.inner);
-    return { ...r, id: `auto:${levelId}:${Math.round(p.x)},${Math.round(p.y)}`, levelId };
-  });
+  }
+  return out;
 }
 
 /**
@@ -1841,16 +1870,17 @@ export function ensureRoomTag(d: PlanData, room: Room): RoomTag {
  * stretch starts, as on the piece of a wall split there.
  */
 export function clampOpening(w: Wall, o: Opening, span?: { s0: number; s1: number }): void {
+  const fullL = wallLength(w);
   const s0 = span?.s0 ?? 0;
-  const s1 = span?.s1 ?? wallLength(w);
+  const s1 = span?.s1 ?? fullL;
   const L = s1 - s0;
   const margin = Math.min(w.thickness / 2 + 1, L / 4);
   o.width = Math.min(o.width, L - 2 * margin);
   o.offset = Math.max(s0 + margin + o.width / 2, Math.min(s1 - margin - o.width / 2, o.offset));
   const hb = (w as RakedWall).heightB;
-  const top = s0 > 0 && typeof hb === 'number' && Number.isFinite(hb) ? Math.round((w.height + ((hb - w.height) * s0) / wallLength(w)) * 1000) / 1000 : w.height;
+  const top = s0 > 0 && fullL > 0 && typeof hb === 'number' && Number.isFinite(hb) ? Math.round((w.height + ((hb - w.height) * s0) / fullL) * 1000) / 1000 : w.height;
+  o.sill = Math.max(0, Math.min(o.sill, Math.max(0, top - 1)));
   o.height = Math.max(1, Math.min(o.height, top - o.sill));
-  o.sill = Math.max(0, Math.min(o.sill, top - 1));
 }
 
 /**
@@ -1913,8 +1943,8 @@ export function migrate(input: unknown): PlanData {
   d.settings.door = { ...base.settings.door, ...((raw.settings as PlanSettings | undefined)?.door ?? {}) };
   d.settings.window = { ...base.settings.window, ...((raw.settings as PlanSettings | undefined)?.window ?? {}) };
 
-  const levels = Array.isArray(raw.levels) && raw.levels.length ? (raw.levels as Partial<Level>[]) : base.levels;
-  d.levels = levels.map((l, i) => ({
+  const levels = Array.isArray(raw.levels) && raw.levels.length ? (raw.levels as Partial<Level>[]).filter((l) => l && typeof l === 'object') : base.levels;
+  d.levels = (levels.length ? levels : base.levels).map((l, i) => ({
     ...l,
     id: String(l.id ?? `L${i + 1}`),
     name: String(l.name ?? `Floor ${i + 1}`),
@@ -1923,19 +1953,26 @@ export function migrate(input: unknown): PlanData {
     kind: l.kind === 'basement' ? 'basement' : 'floor',
     elevation: 0,
   }));
-  const firstLevel = d.levels.find((l) => l.kind === 'floor')!.id;
+  restackLevels(d.levels);
+  const firstLevel = (d.levels.find((l) => l.kind === 'floor') ?? d.levels[d.levels.length - 1]).id;
   const levelIds = new Set(d.levels.map((l) => l.id));
 
-  d.walls = (raw.walls as Partial<Wall>[]).map((w) => ({
-    ...w,
-    id: String(w.id),
-    levelId: w.levelId && levelIds.has(String(w.levelId)) ? String(w.levelId) : firstLevel,
-    a: pt(w.a),
-    b: pt(w.b),
-    thickness: num(w.thickness, d.settings.exteriorWallThickness) || d.settings.exteriorWallThickness,
-    height: num(w.height, d.settings.ceilingHeight) || d.settings.ceilingHeight,
-  }));
-  d.openings = (Array.isArray(raw.openings) ? (raw.openings as Partial<Opening>[]) : []).map((o) => ({
+  const posNum = (x: unknown, fallback: number): number => {
+    const n = num(x, fallback);
+    return n > 0 ? n : fallback;
+  };
+  d.walls = (raw.walls as Partial<Wall>[])
+    .filter((w) => w && typeof w === 'object')
+    .map((w) => ({
+      ...w,
+      id: String(w.id),
+      levelId: w.levelId && levelIds.has(String(w.levelId)) ? String(w.levelId) : firstLevel,
+      a: pt(w.a),
+      b: pt(w.b),
+      thickness: posNum(w.thickness, d.settings.exteriorWallThickness),
+      height: posNum(w.height, d.settings.ceilingHeight),
+    }));
+  d.openings = (Array.isArray(raw.openings) ? (raw.openings as Partial<Opening>[]).filter((o) => o && typeof o === 'object') : []).map((o) => ({
     ...o,
     id: String(o.id),
     wallId: String(o.wallId),
@@ -1945,13 +1982,13 @@ export function migrate(input: unknown): PlanData {
     height: num(o.height, 80),
     sill: num(o.sill, 0),
   }));
-  d.roomTags = (Array.isArray(raw.roomTags) ? (raw.roomTags as Partial<RoomTag>[]) : []).map((t) => ({
+  d.roomTags = (Array.isArray(raw.roomTags) ? (raw.roomTags as Partial<RoomTag>[]).filter((t) => t && typeof t === 'object') : []).map((t) => ({
     ...t,
     id: String(t.id),
     levelId: t.levelId && levelIds.has(String(t.levelId)) ? String(t.levelId) : firstLevel,
     at: pt(t.at),
   }));
-  d.objects = (Array.isArray(raw.objects) ? (raw.objects as Partial<PlacedObject>[]) : []).map((o) => ({
+  d.objects = (Array.isArray(raw.objects) ? (raw.objects as Partial<PlacedObject>[]).filter((o) => o && typeof o === 'object') : []).map((o) => ({
     ...o,
     id: String(o.id),
     levelId: o.levelId && levelIds.has(String(o.levelId)) ? String(o.levelId) : firstLevel,
@@ -1964,12 +2001,20 @@ export function migrate(input: unknown): PlanData {
     height: num(o.height, 24),
     elevation: num(o.elevation, 0),
   }));
-  d.materials = raw.materials && typeof raw.materials === 'object' ? (raw.materials as Record<string, string>) : {};
+  d.materials = raw.materials && typeof raw.materials === 'object' && !Array.isArray(raw.materials) ? (raw.materials as Record<string, string>) : {};
   d.textures = Array.isArray(raw.textures) ? (raw.textures as TextureAsset[]) : [];
-  d.layerSets = Array.isArray(raw.layerSets) && raw.layerSets.length ? (raw.layerSets as LayerSet[]) : base.layerSets;
+  const rawSets = Array.isArray(raw.layerSets)
+    ? (raw.layerSets as Partial<LayerSet>[])
+        .filter((s) => s && typeof s === 'object' && typeof s.id === 'string')
+        .map((s) => ({
+          id: s.id!,
+          name: String(s.name ?? s.id),
+          overrides: s.overrides && typeof s.overrides === 'object' && !Array.isArray(s.overrides) ? s.overrides : {},
+        }))
+    : [];
+  d.layerSets = rawSets.length ? rawSets : base.layerSets;
   d.activeLayerSet = d.layerSets.some((s) => s.id === raw.activeLayerSet) ? String(raw.activeLayerSet) : d.layerSets[0].id;
-  d.layers3d = raw.layers3d && typeof raw.layers3d === 'object' ? (raw.layers3d as Record<string, boolean>) : {};
-  restackLevels(d.levels);
+  d.layers3d = raw.layers3d && typeof raw.layers3d === 'object' && !Array.isArray(raw.layers3d) ? (raw.layers3d as Record<string, boolean>) : {};
   const outer = migrating;
   migrating = { version: raw.version };
   try {

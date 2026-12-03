@@ -142,8 +142,9 @@ export function followWalls(d: PlanData, rules: AttachRules): string[] {
         const now = line(w.a, w.b, w.thickness);
         const s = mapAlong(was, now, sat.s, backOf(o));
         if (s >= -0.5 && s <= now.L + 0.5) {
-          // Keep the side: flip it if the wall was reversed (its a/b swapped).
-          const side = dot(was.n, now.n) >= 0 ? sat.side : ((-sat.side) as 1 | -1);
+          // Keep the side: flip only when the wall's endpoints were swapped (reversed), not on a >90 deg rotation.
+          const reversed = samePt(ref.a, w.b) && samePt(ref.b, w.a);
+          const side = reversed ? ((-sat.side) as 1 | -1) : sat.side;
           placeOnWall(o, w, side, s);
           continue;
         }

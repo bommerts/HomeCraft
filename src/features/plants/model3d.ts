@@ -816,9 +816,9 @@ export function generatePlant(sp: Species, width: number, depth: number, height:
       maxY = Math.max(maxY, acc.pos[i + 1]);
     }
   }
-  const sx = width / 2 / ex;
-  const sz = depth / 2 / ez;
-  const sy = height / Math.max(maxY, 1e-3);
+  const sx = Math.max(1e-3, width) / 2 / Math.max(ex, 1e-3);
+  const sz = Math.max(1e-3, depth) / 2 / Math.max(ez, 1e-3);
+  const sy = Math.max(1e-3, height) / Math.max(maxY, 1e-3);
   const fit = (x: number, y: number, z: number): [number, number, number] => [x * sx, y * sy, z * sz];
   const nfit = (x: number, y: number, z: number): [number, number, number] => {
     const nx = x / sx;

@@ -48,6 +48,11 @@ export function layerOverride(d: PlanData, ref: EntityRef | undefined | null): s
 /** Each entity's default layer as last drawn (the first prim's layer before overrides), by "<type>:<id>". */
 const drawnLayers = new Map<string, string>();
 
+/** Forget remembered default layers (e.g. when loading a different plan). */
+export function clearDrawnLayers(): void {
+  drawnLayers.clear();
+}
+
 /**
  * Put the prims of entities that have a layer of their own on that layer
  * (core/editor2d runs it on every display list). Remembers each entity's
@@ -56,10 +61,14 @@ const drawnLayers = new Map<string, string>();
 export function applyLayerOverrides(d: PlanData, prims: Prim[]): void {
   const over = d.objectLayers;
   const hasOver = !!over && Object.keys(over).length > 0;
+  const seen = new Set<string>();
   for (const p of prims) {
     if (!p.ref) continue;
     const k = refKey(p.ref);
-    if (!drawnLayers.has(k)) drawnLayers.set(k, p.layer);
+    if (!seen.has(k)) {
+      seen.add(k);
+      drawnLayers.set(k, p.layer);
+    }
     if (hasOver) {
       const l = over![k];
       if (l) p.layer = l;
@@ -161,44 +170,67 @@ export function setEntityLayer(app: App, refs: EntityRef[], layer: string | null
   }, 'Change Layer');
 }
 
-async function newLayerFor(app: App, refs: EntityRef[]): Promise<void> {
-  const name = await app.ui.prompt('Name of the new layer:', 'New Layer');
-  if (name === null) return;
-  app.store.commit((d) => {
-    const id = addUserLayer(d, name);
-    if (refs.length) {
-      const over = { ...(d.objectLayers ?? {}) };
-      for (const r of refs) over[refKey(r)] = id;
-      d.objectLayers = over;
-    }
-  }, 'New Layer');
-  syncUserLayers(app.store.data);
-  app.ui.refreshPanels();
+let layerDialogBusy = false;
+
+async function newLayerFor(app: App, refs: EntityRef[]): Promise<string | null> {
+  if (layerDialogBusy) return null;
+  layerDialogBusy = true;
+  try {
+    const name = await app.ui.prompt('Name of the new layer:', 'New Layer');
+    if (name === null) return null;
+    let created: string | null = null;
+    app.store.commit((d) => {
+      const id = addUserLayer(d, name);
+      created = id;
+      if (refs.length) {
+        const over = { ...(d.objectLayers ?? {}) };
+        for (const r of refs) over[refKey(r)] = id;
+        d.objectLayers = over;
+      }
+    }, 'New Layer');
+    syncUserLayers(app.store.data);
+    app.ui.refreshPanels();
+    return created;
+  } finally {
+    layerDialogBusy = false;
+  }
 }
 
 async function renameLayer(app: App, layerId: string): Promise<void> {
+  if (layerDialogBusy) return;
   const u = app.store.data.userLayers?.find((x) => PREFIX + x.id === layerId);
   if (!u) return;
-  const name = await app.ui.prompt('New name for the layer:', u.name);
-  if (!name?.trim()) return;
-  app.store.commit((d) => {
-    d.userLayers = (d.userLayers ?? []).map((x) => (x.id === u.id ? { ...x, name: name.trim() } : x));
-  }, 'Rename Layer');
-  syncUserLayers(app.store.data);
-  app.ui.refreshPanels();
+  layerDialogBusy = true;
+  try {
+    const name = await app.ui.prompt('New name for the layer:', u.name);
+    if (!name?.trim()) return;
+    app.store.commit((d) => {
+      d.userLayers = (d.userLayers ?? []).map((x) => (x.id === u.id ? { ...x, name: name.trim() } : x));
+    }, 'Rename Layer');
+    syncUserLayers(app.store.data);
+    app.ui.refreshPanels();
+  } finally {
+    layerDialogBusy = false;
+  }
 }
 
 async function deleteLayer(app: App, layerId: string): Promise<void> {
+  if (layerDialogBusy) return;
   const u = app.store.data.userLayers?.find((x) => PREFIX + x.id === layerId);
   if (!u) return;
-  const n = Object.values(app.store.data.objectLayers ?? {}).filter((l) => l === layerId).length;
-  const ok = await app.ui.confirm(`Delete the layer "${u.name}"?${n ? ` ${n} object${n === 1 ? '' : 's'} on it go back to their default layers.` : ''}`, 'Delete');
-  if (!ok) return;
-  app.store.commit((d) => {
-    d.userLayers = (d.userLayers ?? []).filter((x) => x.id !== u.id);
-  }, 'Delete Layer');
-  syncUserLayers(app.store.data);
-  app.ui.refreshPanels();
+  layerDialogBusy = true;
+  try {
+    const n = Object.values(app.store.data.objectLayers ?? {}).filter((l) => l === layerId).length;
+    const ok = await app.ui.confirm(`Delete the layer "${u.name}"?${n ? ` ${n} object${n === 1 ? '' : 's'} on it go back to their default layers.` : ''}`, 'Delete');
+    if (!ok) return;
+    app.store.commit((d) => {
+      d.userLayers = (d.userLayers ?? []).filter((x) => x.id !== u.id);
+    }, 'Delete Layer');
+    syncUserLayers(app.store.data);
+    app.ui.refreshPanels();
+  } finally {
+    layerDialogBusy = false;
+  }
 }
 
 registerProps({
@@ -221,7 +253,14 @@ registerProps({
           setEntityLayer(app, [ref], v || null);
         },
       },
-      { kind: 'button', label: 'New Layer…', run: () => void newLayerFor(app, [ref]) },
+      {
+        kind: 'button',
+        label: 'New Layer…',
+        run: () => {
+          const targets = app.selection.length > 1 && app.selection.some((r) => r.type === ref.type && r.id === ref.id) ? [...app.selection] : [ref];
+          void newLayerFor(app, targets);
+        },
+      },
     ];
     if (cur && isUserLayer(cur)) {
       fields.push({ kind: 'button', label: 'Rename Layer…', run: () => void renameLayer(app, cur) });
@@ -276,7 +315,16 @@ registerTool({
         title: 'Layer Painter',
         fields: [
           { kind: 'select', label: 'Layer', value: paintLayer ?? '', options: layerOptions(), set: (v) => (paintLayer = v) },
-          { kind: 'button', label: 'New Layer…', run: () => void newLayerFor(app, []).then(() => (paintLayer = PREFIX + (app.store.data.userLayers?.at(-1)?.id ?? ''))) },
+          {
+            kind: 'button',
+            label: 'New Layer…',
+            run: () =>
+              void newLayerFor(app, []).then((id) => {
+                if (!id) return;
+                paintLayer = id;
+                app.ui.refreshPanels();
+              }),
+          },
         ],
       },
     ];

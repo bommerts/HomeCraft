@@ -52,19 +52,49 @@ export const HOVER_COLOR = '#7a8699';
 
 const FONT = '"Segoe UI", system-ui, -apple-system, sans-serif';
 
+const MAX_IMAGE_CACHE = 64;
+const EMPTY_DASH: number[] = [];
 const images = new Map<string, HTMLImageElement>();
+const imageWaiters = new Map<string, Set<() => void>>();
 
 function imageFor(src: string, onLoad?: () => void): HTMLImageElement | null {
   let img = images.get(src);
-  if (!img) {
+  if (img) {
+    // Refresh LRU order.
+    images.delete(src);
+    images.set(src, img);
+  } else {
     img = new Image();
     img.decoding = 'async';
+    const flush = (notify: boolean): void => {
+      const set = imageWaiters.get(src);
+      imageWaiters.delete(src);
+      if (notify && set) for (const fn of set) fn();
+    };
+    img.addEventListener('load', () => flush(true), { once: true });
+    img.addEventListener('error', () => flush(false), { once: true });
     img.src = src;
     images.set(src, img);
+    while (images.size > MAX_IMAGE_CACHE) {
+      const oldest = images.keys().next().value;
+      if (oldest === undefined) break;
+      images.delete(oldest);
+      imageWaiters.delete(oldest);
+    }
   }
-  if (img.complete && img.naturalWidth > 0) return img;
-  if (onLoad) img.addEventListener('load', () => onLoad(), { once: true });
+  if (img.complete) return img.naturalWidth > 0 ? img : null;
+  if (onLoad) {
+    let set = imageWaiters.get(src);
+    if (!set) imageWaiters.set(src, (set = new Set()));
+    set.add(onLoad);
+  }
   return null;
+}
+
+/** Release cached 2D images (e.g. when loading a different plan). */
+export function clearRenderImageCache(): void {
+  images.clear();
+  imageWaiters.clear();
 }
 
 /**
@@ -103,28 +133,29 @@ export function renderPrims(ctx: CanvasRenderingContext2D, prims: Prim[], vp: Vi
   const refColor = opts.referenceColor ?? '#e05050';
   const fills = opts.part !== 'line';
   const strokes = opts.part !== 'fill';
+  const hasHighlightFill = !!(opts.highlight && opts.highlightFill);
+  const hlFillAlpha = opts.highlightFillAlpha ?? 0.12;
+  const fillAlpha = (pick: number | undefined): number => (hasHighlightFill ? hlFillAlpha : (pick ?? 1) <= 0 ? 0.16 : 0.55);
+  const tracePoly = (pts: Vec2[], closed?: boolean): void => {
+    ctx.beginPath();
+    ctx.moveTo(sx(pts[0]), sy(pts[0]));
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(sx(pts[i]), sy(pts[i]));
+    if (closed) ctx.closePath();
+  };
   for (const prim of prims) {
     if (opts.visible && !opts.visible(prim.layer)) continue;
     const isRef = !!opts.reference?.(prim);
     if (isRef && (prim.k === 'text' || prim.k === 'image')) continue;
     const tint = isRef ? refColor : opts.highlight;
     // Selection fill (Chief): its own colour and opacity; otherwise the tint at a fixed opacity.
-    const fillTint = isRef ? undefined : opts.highlight && opts.highlightFill ? opts.highlightFill : tint;
-    const fillAlpha = (pick: number | undefined): number =>
-      opts.highlight && opts.highlightFill ? opts.highlightFillAlpha ?? 0.12 : (pick ?? 1) <= 0 ? 0.16 : 0.55;
+    const fillTint = isRef ? undefined : hasHighlightFill ? opts.highlightFill : tint;
     ctx.save();
     ctx.globalAlpha = baseAlpha * (isRef ? 0.6 : opts.faded?.(prim) ? 0.35 : 1);
     const lineAlpha = tint && !isRef ? opts.highlightAlpha ?? 1 : 1;
     try {
       if (prim.k === 'poly') {
         if (prim.pts.length < 2) continue;
-        const path = (): void => {
-          ctx.beginPath();
-          ctx.moveTo(sx(prim.pts[0]), sy(prim.pts[0]));
-          for (let i = 1; i < prim.pts.length; i++) ctx.lineTo(sx(prim.pts[i]), sy(prim.pts[i]));
-          if (prim.closed) ctx.closePath();
-        };
-        path();
+        tracePoly(prim.pts, prim.closed);
         if (prim.fill && !isRef && fills) {
           const a = ctx.globalAlpha;
           if (fillTint) ctx.globalAlpha = a * fillAlpha(prim.pick);
@@ -135,10 +166,24 @@ export function renderPrims(ctx: CanvasRenderingContext2D, prims: Prim[], vp: Vi
         if (prim.hatch && !tint && prim.closed && fills) {
           ctx.save();
           ctx.clip();
-          drawHatch(ctx, prim.pts.map((p) => ({ x: sx(p), y: sy(p) })), prim.hatch.spacing * z, prim.hatch.angle, map(prim.hatch.color));
-          if (prim.hatch.cross) drawHatch(ctx, prim.pts.map((p) => ({ x: sx(p), y: sy(p) })), prim.hatch.spacing * z, prim.hatch.angle + 90, map(prim.hatch.color));
+          const hColor = map(prim.hatch.color);
+          const hSpace = prim.hatch.spacing * z;
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const p of prim.pts) {
+            const px = sx(p);
+            const py = sy(p);
+            if (px < minX) minX = px;
+            if (py < minY) minY = py;
+            if (px > maxX) maxX = px;
+            if (py > maxY) maxY = py;
+          }
+          drawHatchBox(ctx, minX, minY, maxX, maxY, hSpace, prim.hatch.angle, hColor);
+          if (prim.hatch.cross) drawHatchBox(ctx, minX, minY, maxX, maxY, hSpace, prim.hatch.angle + 90, hColor);
           ctx.restore();
-          path();
+          tracePoly(prim.pts, prim.closed);
         }
         ctx.globalAlpha *= lineAlpha;
         if (!strokes) continue;
@@ -202,32 +247,40 @@ function applyStroke(ctx: CanvasRenderingContext2D, s: Stroke, z: number, tint: 
   ctx.strokeStyle = tint ?? map(s.color);
   const w = s.planWidth !== undefined ? s.planWidth * z : s.width ?? 1;
   ctx.lineWidth = Math.max(reference ? Math.min(w, 1) : tint ? w + 1 : w, 0.5);
-  ctx.setLineDash(s.dash ?? []);
+  ctx.setLineDash(s.dash ?? EMPTY_DASH);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'butt';
 }
 
-function drawHatch(ctx: CanvasRenderingContext2D, pts: Vec2[], spacingPx: number, angleDeg: number, color: string): void {
-  if (!(spacingPx >= 2)) {
-    // Too dense to read at this zoom: a light wash instead.
+const MAX_HATCH_LINES = 4000;
+
+function drawHatchBox(ctx: CanvasRenderingContext2D, minX: number, minY: number, maxX: number, maxY: number, spacingPx: number, angleDeg: number, color: string): void {
+  // Clamp huge off-screen polygons to the canvas bounds (in CSS pixels) when unrotated.
+  const canvas = ctx.canvas;
+  if (canvas && canvas.width > 0 && canvas.height > 0 && typeof ctx.getTransform === 'function') {
+    const m = ctx.getTransform();
+    if (m.b === 0 && m.c === 0 && m.a > 0 && m.d > 0) {
+      const vx0 = -m.e / m.a;
+      const vy0 = -m.f / m.d;
+      const vx1 = (canvas.width - m.e) / m.a;
+      const vy1 = (canvas.height - m.f) / m.d;
+      if (maxX < vx0 || minX > vx1 || maxY < vy0 || minY > vy1) return;
+      minX = Math.max(minX, vx0);
+      minY = Math.max(minY, vy0);
+      maxX = Math.min(maxX, vx1);
+      maxY = Math.min(maxY, vy1);
+    }
+  }
+  const R = Math.hypot(maxX - minX, maxY - minY) / 2 + spacingPx;
+  if (!(spacingPx >= 2) || !Number.isFinite(R) || (2 * R) / spacingPx > MAX_HATCH_LINES) {
+    // Too dense to read (or huge off-scale area): draw a light wash instead of hanging the canvas.
     ctx.fillStyle = color;
     ctx.globalAlpha *= 0.25;
     ctx.fill();
     return;
   }
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const p of pts) {
-    minX = Math.min(minX, p.x);
-    minY = Math.min(minY, p.y);
-    maxX = Math.max(maxX, p.x);
-    maxY = Math.max(maxY, p.y);
-  }
   const cx = (minX + maxX) / 2;
   const cy = (minY + maxY) / 2;
-  const R = Math.hypot(maxX - minX, maxY - minY) / 2 + spacingPx;
   // Counter-clockwise on screen: negate the angle because y runs down.
   const a = (-angleDeg * Math.PI) / 180;
   const dx = Math.cos(a);
@@ -236,7 +289,7 @@ function drawHatch(ctx: CanvasRenderingContext2D, pts: Vec2[], spacingPx: number
   const ny = dx;
   ctx.strokeStyle = color;
   ctx.lineWidth = 0.75;
-  ctx.setLineDash([]);
+  ctx.setLineDash(EMPTY_DASH);
   ctx.beginPath();
   for (let t = -R; t <= R; t += spacingPx) {
     const ox = cx + nx * t;
@@ -401,7 +454,20 @@ export function rankHits(prims: Prim[], p: Vec2, tol: number, zoom = 1, near = t
  * selectable one is within `tol`.
  */
 export function hitTest(prims: Prim[], p: Vec2, tol: number, zoom = 1, near = tol): Prim | null {
-  return rankHits(prims, p, tol, zoom, near)[0] ?? null;
+  let best: HitCandidate | null = null;
+  const reach = Math.max(tol, near);
+  for (let i = 0; i < prims.length; i++) {
+    const prim = prims[i];
+    if (!prim.ref) continue;
+    const pick = prim.pick ?? 0;
+    // Skip background or lower-tier primitives once we already have a better tier candidate.
+    if (best && best.tier === 0 && pick <= 0) continue;
+    const d = primDistance(prim, p, zoom);
+    if (d > (pick > 0 ? reach : tol)) continue;
+    const c: HitCandidate = { prim, tier: pick <= 0 ? 2 : d <= tol ? 0 : 1, pick, d, i };
+    if (!best || compareHits(c, best) < 0) best = c;
+  }
+  return best ? best.prim : null;
 }
 
 export interface Rect {
@@ -469,7 +535,8 @@ function primTouchesRect(prim: Prim, r: Rect, zoom: number): boolean {
     { x: r.maxX, y: r.maxY },
     { x: r.minX, y: r.maxY },
   ];
-  const closed = prim.k !== 'poly' || !!prim.closed;
+  const closed =
+    prim.k === 'poly' ? !!prim.closed : prim.k === 'arc' ? !!prim.fill || Math.abs(prim.a1 - prim.a0) >= Math.PI * 2 - 1e-9 : true;
   if (closed && pts.length >= 3 && corners.some((c) => pointInPolygon(c, pts))) return true;
   const n = closed ? pts.length : pts.length - 1;
   for (let i = 0; i < n; i++) {

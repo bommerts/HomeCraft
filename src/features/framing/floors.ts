@@ -166,27 +166,28 @@ export function supportsOn(store: PlanStore, levelId: string): Support[] {
 /** Join supports that continue each other in a straight line (the pieces of a wall split where others meet it, or by Add Break). */
 export function mergeCollinear(list: Support[]): Support[] {
   const out = list.map((x) => ({ ...x }));
-  let merged = true;
-  while (merged) {
-    merged = false;
-    for (let i = 0; i < out.length && !merged; i++) {
-      for (let j = i + 1; j < out.length && !merged; j++) {
-        const A = out[i];
+  for (let i = 0; i < out.length; i++) {
+    let grew = true;
+    while (grew) {
+      grew = false;
+      const A = out[i];
+      const u = norm(sub(A.b, A.a));
+      const a1 = dot(sub(A.b, A.a), u);
+      for (let j = i + 1; j < out.length; j++) {
         const B = out[j];
-        const u = norm(sub(A.b, A.a));
-        const off = (p: Vec2): number => Math.abs(u.x * (p.y - A.a.y) - u.y * (p.x - A.a.x));
-        if (off(B.a) > 0.5 || off(B.b) > 0.5) continue;
-        const t = (p: Vec2): number => dot(sub(p, A.a), u);
-        const a0 = 0;
-        const a1 = t(A.b);
-        const b0 = Math.min(t(B.a), t(B.b));
-        const b1 = Math.max(t(B.a), t(B.b));
-        if (b0 > a1 + 0.5 || b1 < a0 - 0.5) continue;
-        const lo = Math.min(a0, b0);
-        const hi = Math.max(a1, b1);
+        if (Math.abs(u.x * (B.a.y - A.a.y) - u.y * (B.a.x - A.a.x)) > 0.5) continue;
+        if (Math.abs(u.x * (B.b.y - A.a.y) - u.y * (B.b.x - A.a.x)) > 0.5) continue;
+        const tA = (B.a.x - A.a.x) * u.x + (B.a.y - A.a.y) * u.y;
+        const tB = (B.b.x - A.a.x) * u.x + (B.b.y - A.a.y) * u.y;
+        const b0 = tA < tB ? tA : tB;
+        const b1 = tA < tB ? tB : tA;
+        if (b0 > a1 + 0.5 || b1 < -0.5) continue;
+        const lo = b0 < 0 ? b0 : 0;
+        const hi = b1 > a1 ? b1 : a1;
         out[i] = { a: add(A.a, scale(u, lo)), b: add(A.a, scale(u, hi)), width: Math.max(A.width, B.width) };
         out.splice(j, 1);
-        merged = true;
+        grew = true;
+        break;
       }
     }
   }
@@ -380,11 +381,27 @@ export function platformBays(inp: PlatformInput): Bay[] {
     pieces = pieces.flatMap((pc) => splitAlong(pc, sp.a, sp.b, 12, sp.width / 2 + 3).map((tp) => ({ ...tp, region: pc.region })));
   }
   // Bays: pieces joined across non-bearing walls at the same height.
+  const boxes = pieces.map((pc) => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const p of pc.poly) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { minX, minY, maxX, maxY };
+  });
   const parent = pieces.map((_, i) => i);
   const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
   for (let i = 0; i < pieces.length; i++) {
+    const ba = boxes[i];
     for (let j = i + 1; j < pieces.length; j++) {
       if (find(i) === find(j)) continue;
+      const bb = boxes[j];
+      if (ba.maxX < bb.minX - 1 || bb.maxX < ba.minX - 1 || ba.maxY < bb.minY - 1 || bb.maxY < ba.minY - 1) continue;
       const A = pieces[i];
       const B = pieces[j];
       if (Math.abs(A.region.y0 - B.region.y0) > 0.5 || Math.abs(A.region.y1 - B.region.y1) > 0.5) continue;

@@ -30,17 +30,11 @@ function roundRect(g: CanvasRenderingContext2D, x: number, y: number, w: number,
   g.closePath();
 }
 
-function labelCard(name: string, lines: string[]): CachedLabel | null {
+function labelCard(name: string, lines: string[], used: Set<string>): CachedLabel | null {
   const key = [name, ...lines].join('\n');
+  used.add(key);
   const hit = cache.get(key);
   if (hit) return hit;
-  if (cache.size > 400) {
-    for (const c of cache.values()) {
-      c.material.map?.dispose();
-      c.material.dispose();
-    }
-    cache.clear();
-  }
   const canvas = document.createElement('canvas');
   const g = canvas.getContext('2d');
   if (!g) return null;
@@ -99,12 +93,13 @@ export function registerLabels3D(labels: (app: App, levelId: string) => Label3D[
     order: 90,
     build(ctx) {
       if (typeof document === 'undefined') return;
+      const used = new Set<string>();
       for (const level of ctx.plan.levels) {
         const rooms = new Map(ctx.store.rooms(level.id).map((r) => [r.id, r]));
         for (const l of labels(ctx.app, level.id)) {
           const room = rooms.get(l.roomId);
           if (!room) continue;
-          const card = labelCard(l.name, l.lines);
+          const card = labelCard(l.name, l.lines, used);
           if (!card) continue;
           // (The view disposes geometries on rebuild, so each mesh gets its own.)
           const mesh = new THREE.Mesh(new THREE.PlaneGeometry(card.width, card.height), card.material);
@@ -122,6 +117,15 @@ export function registerLabels3D(labels: (app: App, levelId: string) => Label3D[
             card.material.depthTest = app.view3d?.mode === 'walk' || app.levelId !== levelId;
           };
           ctx.add(mesh, { layer: 'room-labels-3d', ref: { type: 'room', id: room.id }, levelId: level.id, shadows: false, keepUVs: true });
+        }
+      }
+      // Evict only unused label textures/materials after the pass so live meshes are never disposed mid-build.
+      if (cache.size > 400 && ctx.shared?.get('fullScene') === true) {
+        for (const [key, c] of cache) {
+          if (used.has(key)) continue;
+          c.material.map?.dispose();
+          c.material.dispose();
+          cache.delete(key);
         }
       }
     },

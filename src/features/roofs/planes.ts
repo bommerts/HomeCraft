@@ -135,6 +135,7 @@ function registerPlaneEntity(kind: PlaneKind): void {
       p.baseB = rotatePt(p.baseB, c, s, about);
       p.up = { x: p.up.x * c - p.up.y * s, y: p.up.x * s + p.up.y * c };
       if (p.cutouts) p.cutouts = p.cutouts.map((h) => h.map((q) => rotatePt(q, c, s, about)));
+      markEdited(d, p);
     },
     copy(app, id) {
       const p = find(app.store.data, id);
@@ -154,6 +155,8 @@ function registerPlaneEntity(kind: PlaneKind): void {
         outline: p.outline.map((q) => add(q, delta)),
         baseA: add(p.baseA, delta),
         baseB: add(p.baseB, delta),
+        up: { ...p.up },
+        ...(p.cutouts ? { cutouts: p.cutouts.map((h) => h.map((q) => add(q, delta))) } : {}),
         baseHeight: p.baseHeight + elev(levelId) - elev(p.levelId),
       };
       delete moved.holes;

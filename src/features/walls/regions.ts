@@ -670,12 +670,24 @@ registerBuilder3D({
   build(ctx) {
     const regions = regionsOf(ctx.plan);
     if (!regions.length) return;
+    const openingsByWall = new Map<string, Opening[]>();
+    for (const o of ctx.plan.openings) {
+      let list = openingsByWall.get(o.wallId);
+      if (!list) openingsByWall.set(o.wallId, (list = []));
+      list.push(o);
+    }
+    const teesByWall = new Map<string, FaceTee[]>();
+    const profileByWall = new Map<string, WallProfilePoint[] | null>();
     for (const r of regions) {
       const w = ctx.store.wall(r.wallId);
       const level = w && ctx.store.level(w.levelId);
       if (!w || !level || !canCarry(w)) continue;
       const E = level.elevation;
-      const quads = regionQuadsIn(ctx.store, r, topProfile(ctx, w, E));
+      let tees = teesByWall.get(w.id);
+      if (!tees) teesByWall.set(w.id, (tees = faceTees(ctx.store, w)));
+      let profile = profileByWall.get(w.id);
+      if (profile === undefined) profileByWall.set(w.id, (profile = topProfile(ctx, w, E)));
+      const quads = regionQuads(w, r, ctx.store.outlines(w.levelId).get(w.id), openingsByWall.get(w.id) ?? [], profile, tees);
       if (!quads.length) continue;
       const mesh = new THREE.Mesh(panelGeometry(w, r.side, quads, E), ctx.mat(regionSurface(r.id), REGION_MATERIAL));
       ctx.add(mesh, { layer: 'wall-regions', ref: { type: 'wall-region', id: r.id }, levelId: level.id, surface: regionSurface(r.id) });
@@ -1053,16 +1065,16 @@ function init3D(app: App): void {
   });
   const finish = (e: PointerEvent | null): void => {
     const d = drag;
+    const end = d && e ? (at(e) ?? d.cur) : null;
     drag = null;
     view.orbit.enabled = true;
     endPreview();
-    if (!d || !e) return;
+    if (!d || !e || !end) return;
     const moved = Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4;
     if (!moved) {
       addFull(app, d.wall, d.side, d.start.s);
       return;
     }
-    const end = at(e) ?? d.cur;
     const s0 = Math.min(d.start.s, end.s);
     const s1 = Math.max(d.start.s, end.s);
     const y0 = Math.max(0, Math.min(d.start.y, end.y));

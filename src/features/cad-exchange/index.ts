@@ -90,8 +90,9 @@ registerFeature({
       const hasFiles = (e: DragEvent): boolean => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');
       window.addEventListener('dragover', (e) => {
         if (!hasFiles(e)) return;
+        const handled = e.defaultPrevented;
         e.preventDefault();
-        if (e.dataTransfer && !e.defaultPrevented) e.dataTransfer.dropEffect = 'copy';
+        if (e.dataTransfer && !handled) e.dataTransfer.dropEffect = 'copy';
       });
       window.addEventListener('drop', (e) => {
         if (!hasFiles(e)) return;

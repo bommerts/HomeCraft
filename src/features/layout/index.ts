@@ -17,6 +17,7 @@ import type { App } from '../../core/app';
 import { registerCommand, registerFeature, registerHeavyKey, registerMigration, registerNormalizer, registerOverlay, registerWorkspaceView } from '../../core/registry';
 import * as A from './actions';
 import { currentPose } from './capture';
+import { clearLayoutImageCache } from './context';
 import { createDefaultSheets } from './defaults';
 import * as D from './dialogs';
 import { drawSheetOutline, isDrawingSheetOn, toggleDrawingSheet } from './drawing-sheet';
@@ -243,6 +244,7 @@ registerFeature({
     app.store.onChange(() => refreshLayoutView());
     app.store.onLoad(() => {
       clearLinked();
+      clearLayoutImageCache();
       seedLegacy(legacyRenders);
       legacyRenders = new Map();
       setCurrentSheet(null);

@@ -32,7 +32,7 @@ export interface Prefs {
   readonly data: PrefsData;
   get<K extends keyof PrefsData>(key: K): PrefsData[K];
   set<K extends keyof PrefsData>(key: K, value: PrefsData[K]): void;
-  onChange(fn: () => void): void;
+  onChange(fn: () => void): (() => void) | void;
 }
 
 export interface FileFilter {

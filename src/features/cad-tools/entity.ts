@@ -36,22 +36,31 @@ export function shapeTitle(s: CadShape | undefined): string {
 }
 
 function pointDrag(app: App, id: string, i: number): DragSession {
+  const init = findShape(app.store.data, id);
+  const boxFrame =
+    init?.box && init.pts.length === 4
+      ? (() => {
+          const o = { ...init.pts[(i + 2) % 4] };
+          const d1 = sub(init.pts[(i + 1) % 4], init.pts[i]);
+          const d2 = sub(init.pts[(i + 3) % 4], init.pts[i]);
+          const ux = Math.hypot(d1.x, d1.y) > 1e-6 ? norm(d1) : Math.hypot(d2.x, d2.y) > 1e-6 ? perp(norm(d2)) : { x: 1, y: 0 };
+          return { o, ux, uy: perp(ux) };
+        })()
+      : null;
   return {
     move(_p: Vec2, e: ToolPointer) {
       const s = findShape(app.store.data, id);
       if (!s) return;
       const prev = s.pts[(i - 1 + s.pts.length) % s.pts.length];
       const target = annoSnap(app, e.p, { free: e.shift, from: s.kind === 'polyline' || s.kind === 'line' ? prev : null, ignore: id }).point;
-      if (s.box && s.pts.length === 4) {
+      if (boxFrame && s.box && s.pts.length === 4) {
         // A box keeps right angles: the opposite corner stays, the neighbours follow.
-        const o = s.pts[(i + 2) % 4];
-        const ux = norm(sub(s.pts[(i + 1) % 4], s.pts[i]));
-        const uy = perp(ux);
+        const { o, ux, uy } = boxFrame;
         const d = sub(target, o);
         const along = (u: Vec2): Vec2 => scale(u, dot(d, u));
         s.pts[i] = r3(target);
-        s.pts[(i + 1) % 4] = r3(add(o, i % 2 === 0 ? along(uy) : along(ux)));
-        s.pts[(i + 3) % 4] = r3(add(o, i % 2 === 0 ? along(ux) : along(uy)));
+        s.pts[(i + 1) % 4] = r3(add(o, along(uy)));
+        s.pts[(i + 3) % 4] = r3(add(o, along(ux)));
       } else s.pts[i] = r3(target);
       if (s.rect) delete s.rect; // no longer drawn as a true rectangle
     },

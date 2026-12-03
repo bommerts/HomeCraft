@@ -197,10 +197,13 @@ function buildPond(ctx: BuildCtx, p: Paved, poly: Vec2[], H: (x: number, y: numb
   const bottom = water - Math.max(6, Math.abs(p.raise ?? PAVED_KINDS.pond.raise));
   const surface = `${p.id}:surface`;
   const waterMesh = meshRegion(poly, [], spec, () => water);
-  if (waterMesh.indices.length) ctx.add(new THREE.Mesh(meshOf(waterMesh.positions, waterMesh.indices), ctx.mat(surface, p.material)), { layer: 'site', ref, levelId, surface, shadows: false });
-  const bed = meshRegion(poly, [], spec, () => bottom);
   const bank = `${p.id}:bank`;
-  if (bed.indices.length) ctx.add(new THREE.Mesh(meshOf(bed.positions, bed.indices), ctx.mat(bank, 'dirt')), { layer: 'site', ref, levelId, surface: bank });
+  if (waterMesh.indices.length) {
+    ctx.add(new THREE.Mesh(meshOf(waterMesh.positions, waterMesh.indices), ctx.mat(surface, p.material)), { layer: 'site', ref, levelId, surface, shadows: false });
+    const bedPos = waterMesh.positions.slice();
+    for (let k = 1; k < bedPos.length; k += 3) bedPos[k] = bottom;
+    ctx.add(new THREE.Mesh(meshOf(bedPos, waterMesh.indices), ctx.mat(bank, 'dirt')), { layer: 'site', ref, levelId, surface: bank });
+  }
   // Banks face into the pond.
   const walls = ringWall(rim, (q) => H(q.x, q.y), () => bottom, (q) => !pointInPolygon(q, poly));
   if (walls.length) ctx.add(new THREE.Mesh(meshOf(walls), ctx.mat(bank, 'dirt')), { layer: 'site', ref, levelId, surface: bank });

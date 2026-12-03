@@ -6,7 +6,7 @@
 import type { App } from '../app';
 import type { Vec2 } from '../geometry';
 import { pointInPolygon } from '../geometry';
-import { newId } from '../model';
+import { isNonHistoryKey, newId, type PlanData } from '../model';
 import { entityTypes, layers, registerCommand, registerDrawer, registerFeature, type Field } from '../registry';
 import { formatLength } from '../units';
 import { dialogButton, openFrame } from './dialog';
@@ -162,10 +162,12 @@ function selectedRoomPolys(app: App): Vec2[][] {
 /** Deletable objects in a scope, by their primary layer. */
 export function deleteCategories(app: App, scope: Scope, rooms: Vec2[][] = []): Category[] {
   const inv = planInventory(app);
+  const locks = (app.store.data as PlanData & { layerLocks?: Record<string, boolean> }).layerLocks;
   const byLayer = new Map<string, Category>();
   for (const e of inv.entities.values()) {
     const t = entityTypes.get(e.ref.type);
     if (!t?.remove || e.ref.type === 'room') continue;
+    if (locks && e.layers.some((l) => locks[l])) continue;
     if (scope !== 'all' && !e.levels.has(app.levelId)) continue;
     if (scope === 'room') {
       const b = e.bounds.get(app.levelId);
@@ -471,7 +473,8 @@ function inputLineDialog(app: App): void {
     dialogButton('Cancel', () => frame.close()),
   );
   frame.onKey = (e) => {
-    if (e.key !== 'Enter' || (e.target as HTMLElement | null)?.tagName === 'SELECT') return false;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (e.key !== 'Enter' || tag === 'SELECT' || tag === 'BUTTON') return false;
     setTimeout(ok, 0);
     return true;
   };
@@ -504,7 +507,7 @@ registerCommand({
 /** Plan fields that hold text the user typed. */
 const TEXT_FIELDS = ['text', 'label', 'name', 'title', 'note', 'notes', 'caption', 'description', 'comment'];
 /** Plan collections that are not drawing objects. */
-const NOT_OBJECTS = new Set(['levels', 'layerSets']);
+const NOT_OBJECTS = new Set(['levels', 'layerSets', 'userLayers', 'textures', 'wallTypes', 'roomTypes', 'renderBackdrops', 'layoutImages', 'cadImports']);
 
 export interface TextMatch {
   /** Collection key in PlanData and the object's id. */
@@ -521,7 +524,7 @@ export function findText(d: Record<string, unknown>, find: string, matchCase: bo
   const needle = matchCase ? find : find.toLowerCase();
   const out: TextMatch[] = [];
   for (const [key, v] of Object.entries(d)) {
-    if (NOT_OBJECTS.has(key) || !Array.isArray(v)) continue;
+    if (NOT_OBJECTS.has(key) || isNonHistoryKey(key) || !Array.isArray(v)) continue;
     for (const o of v) {
       if (!o || typeof o !== 'object' || typeof (o as { id?: unknown }).id !== 'string') continue;
       const rec = o as Record<string, unknown>;
@@ -579,6 +582,7 @@ function findReplaceDialog(app: App): void {
           return;
         }
         app.views.activate('plan');
+        if (m.levelId && m.levelId !== app.levelId) app.setLevel(m.levelId);
         app.select([ref]);
       });
       results.append(row);

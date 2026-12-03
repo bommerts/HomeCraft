@@ -169,8 +169,12 @@ function selectedOpenings(app: App): string[] {
 
 /** Selected library objects (furniture, fixtures, appliances, cabinets...): choosing an object replaces them. */
 export function selectedObjects(app: App): string[] {
-  const ids = new Set(app.store.data.objects.map((o) => o.id));
-  return app.selection.filter((r) => r.type === 'object' && ids.has(r.id)).map((r) => r.id);
+  if (!app.selection.length) return [];
+  const out: string[] = [];
+  for (const r of app.selection) {
+    if (r.type === 'object' && app.store.object(r.id)) out.push(r.id);
+  }
+  return out;
 }
 
 export function replacesSelection(app: App, it: LibItem): boolean {

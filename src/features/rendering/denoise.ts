@@ -196,6 +196,13 @@ export class TraceDenoiser {
     const clearA = renderer.getClearAlpha();
     const auto = renderer.autoClear;
     const shadows = renderer.shadowMap.autoUpdate;
+    const hidden: THREE.Object3D[] = [];
+    for (const c of scene.children) {
+      if (c.visible && (c.userData?.isSky || c.userData?.techniqueOverlay)) {
+        c.visible = false;
+        hidden.push(c);
+      }
+    }
     try {
       scene.overrideMaterial = gbufferMaterial;
       scene.background = null;
@@ -207,6 +214,7 @@ export class TraceDenoiser {
       renderer.clear();
       renderer.render(scene, camera);
     } finally {
+      for (const c of hidden) c.visible = true;
       scene.overrideMaterial = prevOverride;
       scene.background = prevBg;
       scene.fog = prevFog;

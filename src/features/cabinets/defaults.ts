@@ -8,6 +8,7 @@
 import type { App } from '../../core/app';
 import type { PlanData } from '../../core/model';
 import { materialDefs, registerCommand, registerDefaultsSection, registerMigration, type Field } from '../../core/registry';
+import { openDefaultsSections } from '../../core/ui/defaults-dialog';
 import { formatLength } from '../../core/units';
 import {
   BACKSPLASH,
@@ -229,7 +230,6 @@ const TOOL_FAMILY: Record<string, DefaultsFamily> = {
  * use (double-clicking a child button selects that tool first).
  */
 export async function openCabinetDefaults(app: App): Promise<void> {
-  const { openDefaultsSections } = await import('../../core/ui/defaults-dialog');
   const first = TOOL_FAMILY[app.tool] ?? 'base';
   const order: (DefaultsFamily | 'general')[] = [first, ...(['base', 'wall', 'tall'] as const).filter((f) => f !== first), 'general'];
   const labels: Record<string, string> = {};

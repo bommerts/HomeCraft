@@ -390,8 +390,12 @@ registerPrefsSection({
       danger: true,
       run: async () => {
         if (!(await app.ui.confirm('Restore all preferences to the values originally installed with the program?', 'Reset Preferences'))) return;
+        for (const k of Object.keys(app.prefs.data)) {
+          if (k === 'recentFiles') continue;
+          if (Object.prototype.hasOwnProperty.call(DEFAULT_PREFS, k)) app.prefs.set(k, structuredClone(DEFAULT_PREFS[k]));
+          else app.prefs.set(k, undefined);
+        }
         for (const [k, v] of Object.entries(DEFAULT_PREFS)) if (k !== 'recentFiles') app.prefs.set(k, structuredClone(v));
-        for (const k of ['dialogMemory', 'dialogLastPanel', 'dialogPreview']) app.prefs.set(k, undefined);
       },
     },
   ],

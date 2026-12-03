@@ -11,11 +11,32 @@ import { getApp } from './app';
 import { materialDefs, registerMaterial, registerTextureGenerator, textureGenerators, type MaterialDef } from './registry';
 import type { TextureAsset } from './model';
 
+const MAX_CANVAS_CACHE = 128;
 const cache = new Map<string, THREE.Material>();
 const canvasCache = new Map<string, HTMLCanvasElement>();
 const assetImages = new Map<string, HTMLImageElement>();
+const assetWaiters = new Map<string, Set<THREE.Texture>>();
+const disposedTextures = new WeakSet<THREE.Texture>();
 const listeners: (() => void)[] = [];
-let assetSignature = '';
+let lastAssets: { id: string; width: number; height: number; dataUrl: string }[] = [];
+
+function getCachedCanvas(key: string): HTMLCanvasElement | undefined {
+  const c = canvasCache.get(key);
+  if (!c) return undefined;
+  canvasCache.delete(key);
+  canvasCache.set(key, c);
+  return c;
+}
+
+function setCachedCanvas(key: string, canvas: HTMLCanvasElement): void {
+  canvasCache.delete(key);
+  canvasCache.set(key, canvas);
+  while (canvasCache.size > MAX_CANVAS_CACHE) {
+    const oldest = canvasCache.keys().next().value;
+    if (oldest === undefined) break;
+    canvasCache.delete(oldest);
+  }
+}
 
 /** Called when cached materials were thrown away (e.g. a texture finished loading); the 3D view rebuilds. */
 export function onMaterialsChanged(fn: () => void): void {
@@ -37,8 +58,14 @@ textureGenerators.onChange(() => {
 
 function disposeMaterial(m: THREE.Material): void {
   const std = m as THREE.MeshStandardMaterial;
-  std.map?.dispose();
-  std.bumpMap?.dispose();
+  if (std.map) {
+    disposedTextures.add(std.map);
+    std.map.dispose();
+  }
+  if (std.bumpMap) {
+    disposedTextures.add(std.bumpMap);
+    std.bumpMap.dispose();
+  }
   m.dispose();
 }
 
@@ -52,12 +79,19 @@ function planTextures(): TextureAsset[] {
 
 /** Call when plan.textures may have changed; invalidates materials that use imported images. */
 export function syncTextureAssets(): void {
-  const sig = planTextures()
-    .map((t) => `${t.id}:${t.width}x${t.height}:${t.dataUrl.length}`)
-    .join('|');
-  if (sig === assetSignature) return;
-  assetSignature = sig;
+  const cur = planTextures();
+  if (
+    cur.length === lastAssets.length &&
+    cur.every((t, i) => {
+      const p = lastAssets[i];
+      return p.id === t.id && p.width === t.width && p.height === t.height && p.dataUrl === t.dataUrl;
+    })
+  ) {
+    return;
+  }
+  lastAssets = cur.map((t) => ({ id: t.id, width: t.width, height: t.height, dataUrl: t.dataUrl }));
   assetImages.clear();
+  assetWaiters.clear();
   invalidateMaterials();
 }
 
@@ -111,29 +145,53 @@ function applyTexture(m: THREE.MeshStandardMaterial, def: MaterialDef): void {
     let img = assetImages.get(asset.id);
     if (!img) {
       img = new Image();
+      const id = asset.id;
+      const owned = img;
+      img.addEventListener(
+        'load',
+        () => {
+          if (assetImages.get(id) !== owned) return;
+          const set = assetWaiters.get(id);
+          assetWaiters.delete(id);
+          let updated = false;
+          if (set) {
+            for (const tx of set) {
+              if (disposedTextures.has(tx)) continue;
+              tx.needsUpdate = true;
+              updated = true;
+            }
+          }
+          if (updated) for (const fn of listeners) fn();
+        },
+        { once: true },
+      );
+      img.addEventListener(
+        'error',
+        () => {
+          if (assetImages.get(id) === owned) assetWaiters.delete(id);
+        },
+        { once: true },
+      );
       img.src = asset.dataUrl;
-      assetImages.set(asset.id, img);
+      assetImages.set(id, img);
     }
     const t = new THREE.Texture(img);
     configure(t, tile, true, def);
     m.map = t;
-    if (img.complete && img.naturalWidth > 0) t.needsUpdate = true;
-    else
-      img.addEventListener(
-        'load',
-        () => {
-          t.needsUpdate = true;
-          for (const fn of listeners) fn();
-        },
-        { once: true },
-      );
+    if (img.complete) {
+      if (img.naturalWidth > 0) t.needsUpdate = true;
+    } else {
+      let set = assetWaiters.get(asset.id);
+      if (!set) assetWaiters.set(asset.id, (set = new Set()));
+      set.add(t);
+    }
     return;
   }
   const gen = textureGenerators.get(tex);
   if (!gen) return;
   const params = def.textureParams ?? {};
   const key = `${tex}:${JSON.stringify(params)}`;
-  let canvas = canvasCache.get(key);
+  let canvas = getCachedCanvas(key);
   if (!canvas) {
     try {
       canvas = gen.generate(params);
@@ -141,7 +199,7 @@ function applyTexture(m: THREE.MeshStandardMaterial, def: MaterialDef): void {
       console.error(`Texture generator ${tex} failed`, err);
       return;
     }
-    canvasCache.set(key, canvas);
+    setCachedCanvas(key, canvas);
   }
   const tile = def.tile ?? [48, 48];
   const t = new THREE.CanvasTexture(canvas);
@@ -151,11 +209,11 @@ function applyTexture(m: THREE.MeshStandardMaterial, def: MaterialDef): void {
     let height = canvas;
     if (gen.bump) {
       const bumpKey = `bump:${key}`;
-      let hc = canvasCache.get(bumpKey);
+      let hc = getCachedCanvas(bumpKey);
       if (!hc) {
         try {
           hc = gen.bump(params);
-          canvasCache.set(bumpKey, hc);
+          setCachedCanvas(bumpKey, hc);
         } catch (err) {
           console.error(`Texture generator ${tex} (bump) failed`, err);
         }
@@ -212,7 +270,8 @@ registerTextureGenerator({
   id: 'wood-planks',
   generate(params) {
     const [c, g] = makeCanvas(512);
-    const planks = Number(params.planks ?? 16);
+    const rawPlanks = Math.round(Number(params.planks ?? 16));
+    const planks = Number.isFinite(rawPlanks) && rawPlanks > 0 ? Math.min(128, rawPlanks) : 16;
     const ph = c.height / planks;
     const rnd = seededRandom(Number(params.seed ?? 7));
     const tone = Number(params.base ?? 150);
@@ -251,7 +310,8 @@ registerTextureGenerator({
     const rnd = seededRandom(Number(params.seed ?? 11));
     g.fillStyle = String(params.tint ?? '#ffffff');
     g.fillRect(0, 0, c.width, c.height);
-    const dots = Number(params.dots ?? 5000);
+    const rawDots = Math.round(Number(params.dots ?? 5000));
+    const dots = Number.isFinite(rawDots) ? Math.max(0, Math.min(50000, rawDots)) : 5000;
     const spread = Number(params.spread ?? 0.18);
     for (let i = 0; i < dots; i++) {
       const v = rnd();

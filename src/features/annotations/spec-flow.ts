@@ -44,7 +44,15 @@ export function placeWithSpec(app: App, ref: EntityRef, add: (d: PlanData) => vo
     app.editor.requestDraw();
     onDone?.(kept);
   };
-  showSpecDialog(app, [ref]);
+  try {
+    showSpecDialog(app, [ref]);
+  } catch (err) {
+    busy = false;
+    store.rollbackTransaction();
+    app.editor.requestDraw();
+    onDone?.(false);
+    throw err;
+  }
   if (!isSpecDialogOpen()) {
     finish();
     return;

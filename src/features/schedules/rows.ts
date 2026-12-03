@@ -7,7 +7,7 @@ import type { App } from '../../core/app';
 import { dist, labelPoint, type Vec2 } from '../../core/geometry';
 import type { Room, Wall } from '../../core/model';
 import { catalog, materialDefs, roomKind, roomTypes, wallKinds, type ScheduleColumn } from '../../core/registry';
-import { formatLength } from '../../core/units';
+import { formatLength, unitSystem } from '../../core/units';
 import { noteNumbers } from '../annotations/data';
 import { expandMacros } from '../annotations/macros';
 import type { Annotation } from '../annotations/types';
@@ -135,8 +135,13 @@ export function roomRows(app: App): Record<string, Cell>[] {
         wallFinish: fin.walls,
         crown: fin.crown,
         ceilingFinish: fin.ceiling,
-        // Cubic feet.
-        volume: ceil === null ? '—' : Math.round((r.area * ceil) / 1728),
+        // Cubic metres in metric units, cubic feet in imperial units.
+        volume:
+          ceil === null
+            ? '\u2014'
+            : unitSystem() === 'mm' || unitSystem() === 'cm' || unitSystem() === 'm'
+              ? Math.round(((r.area * ceil) / 61023.744094732284) * 10) / 10
+              : Math.round((r.area * ceil) / 1728),
       });
     });
   }

@@ -24,17 +24,23 @@ export const lerp = (a: Vec2, b: Vec2, t: number): Vec2 => ({ x: a.x + (b.x - a.
 
 export const POINT_EPS = 0.5; // inches; endpoints closer than this are the same joint
 
+const POINT_EPS_SQ = POINT_EPS * POINT_EPS;
+
 export function samePoint(a: Vec2, b: Vec2): boolean {
-  return dist(a, b) < POINT_EPS;
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  return dx * dx + dy * dy < POINT_EPS_SQ;
 }
 
 /** Closest point on segment ab to p, with its parameter t in [0,1]. */
 export function closestOnSegment(p: Vec2, a: Vec2, b: Vec2): { point: Vec2; t: number; d: number } {
-  const ab = sub(b, a);
-  const l2 = dot(ab, ab);
-  const t = l2 < 1e-9 ? 0 : Math.max(0, Math.min(1, dot(sub(p, a), ab) / l2));
-  const point = lerp(a, b, t);
-  return { point, t, d: dist(p, point) };
+  const abx = b.x - a.x;
+  const aby = b.y - a.y;
+  const l2 = abx * abx + aby * aby;
+  const t = l2 < 1e-9 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / l2));
+  const px = a.x + abx * t;
+  const py = a.y + aby * t;
+  return { point: { x: px, y: py }, t, d: Math.hypot(p.x - px, p.y - py) };
 }
 
 /** Intersection of two infinite lines p + s*d and q + t*e, or null when parallel. */
@@ -67,6 +73,7 @@ export function pointInPolygon(p: Vec2, poly: Vec2[]): boolean {
 
 /** A point guaranteed inside the polygon, preferring the centroid; used for room labels. */
 export function labelPoint(poly: Vec2[]): Vec2 {
+  if (!poly.length) return v(0, 0);
   const area = polygonArea(poly);
   let cx = 0;
   let cy = 0;
@@ -203,21 +210,34 @@ export function teePoints(walls: WallLike[]): Map<string, Vec2[]> {
     const x1 = Math.floor((Math.max(w.a.x, w.b.x) + POINT_EPS) / CELL);
     const y0 = Math.floor((Math.min(w.a.y, w.b.y) - POINT_EPS) / CELL);
     const y1 = Math.floor((Math.max(w.a.y, w.b.y) + POINT_EPS) / CELL);
-    const u = scale(sub(w.b, w.a), 1 / L);
-    let hits: { t: number; p: Vec2 }[] | null = null;
-    for (let cx = x0; cx <= x1; cx++) {
-      for (let cy = y0; cy <= y1; cy++) {
-        const list = grid.get(`${cx},${cy}`);
-        if (!list) continue;
-        for (const p of list) {
-          const t = dot(sub(p, w.a), u);
-          if (t <= POINT_EPS || t >= L - POINT_EPS) continue;
-          if (Math.abs(cross(u, sub(p, w.a))) >= POINT_EPS) continue;
-          (hits ??= []).push({ t, p });
+    const ux = (w.b.x - w.a.x) / L;
+    const uy = (w.b.y - w.a.y) / L;
+    const hits: { t: number; p: Vec2 }[] = [];
+    const testPoint = (p: Vec2): void => {
+      const dx = p.x - w.a.x;
+      const dy = p.y - w.a.y;
+      const t = dx * ux + dy * uy;
+      if (t <= POINT_EPS || t >= L - POINT_EPS) return;
+      if (Math.abs(ux * dy - uy * dx) >= POINT_EPS) return;
+      hits.push({ t, p });
+    };
+    const cellCount = (x1 - x0 + 1) * (y1 - y0 + 1);
+    if (!Number.isFinite(cellCount) || cellCount > walls.length * 2) {
+      for (const other of walls) {
+        if (other === w) continue;
+        testPoint(other.a);
+        testPoint(other.b);
+      }
+    } else {
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let cy = y0; cy <= y1; cy++) {
+          const list = grid.get(`${cx},${cy}`);
+          if (!list) continue;
+          for (const p of list) testPoint(p);
         }
       }
     }
-    if (!hits) continue;
+    if (!hits.length) continue;
     hits.sort((m, n) => m.t - n.t);
     const pts: Vec2[] = [];
     let last = -Infinity;
@@ -442,20 +462,29 @@ export function detectFaces(walls: WallLike[]): { rooms: Room[]; outer: Vec2[][]
   /** Half-edge "from|stretch id" -> index of the room it bounds. */
   const faceOf = new Map<string, number>();
 
-  // Prune dangling walls (degree-1 nodes), repeatedly, so spikes don't enter rooms.
+  // Prune dangling walls (degree-1 nodes) with a linear-time queue so spikes do not enter rooms.
   const removed = new Set<string>();
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const n of nodes.values()) {
-      const live = n.edges.filter((e) => !removed.has(e.sid));
-      if (live.length === 1) {
-        removed.add(live[0].sid);
-        changed = true;
-      }
-    }
+  const degree = new Map<string, number>();
+  const queue: Node[] = [];
+  for (const n of nodes.values()) {
+    const deg = n.edges.length;
+    degree.set(n.key, deg);
+    if (deg === 1) queue.push(n);
   }
-  for (const n of nodes.values()) n.edges = n.edges.filter((e) => !removed.has(e.sid));
+  for (let qi = 0; qi < queue.length; qi++) {
+    const n = queue[qi];
+    if ((degree.get(n.key) ?? 0) !== 1) continue;
+    const edge = n.edges.find((e) => !removed.has(e.sid));
+    if (!edge) continue;
+    removed.add(edge.sid);
+    degree.set(n.key, 0);
+    const other = nodes.get(edge.other);
+    if (!other) continue;
+    const nextDeg = (degree.get(other.key) ?? 0) - 1;
+    degree.set(other.key, nextDeg);
+    if (nextDeg === 1) queue.push(other);
+  }
+  if (removed.size) for (const n of nodes.values()) n.edges = n.edges.filter((e) => !removed.has(e.sid));
 
   const visited = new Set<string>(); // half-edge "from|stretch id"
   const rooms: Room[] = [];
@@ -532,9 +561,12 @@ function insetPolygon(poly: Vec2[], insets: number[]): Vec2[] {
   });
   const out: Vec2[] = [];
   for (let i = 0; i < n; i++) {
-    const prev = lines[(i - 1 + n) % n];
+    const prevIdx = (i - 1 + n) % n;
+    const prev = lines[prevIdx];
     const cur = lines[i];
-    out.push(lineIntersect(prev.p, prev.d, cur.p, cur.d) ?? cur.p);
+    const hit = lineIntersect(prev.p, prev.d, cur.p, cur.d);
+    const limit = Math.max(Math.abs(insets[prevIdx]), Math.abs(insets[i])) * 6;
+    out.push(hit && (limit === 0 || dist(hit, poly[i]) <= limit) ? hit : cur.p);
   }
   return out;
 }

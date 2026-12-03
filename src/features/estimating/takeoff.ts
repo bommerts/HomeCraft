@@ -234,6 +234,12 @@ export interface WallFace {
 export function wallFaces(app: App, opts: { perStretch?: boolean } = {}): WallFace[] {
   const store = app.store;
   const out: WallFace[] = [];
+  const openingsByWall = new Map<string, Opening[]>();
+  for (const o of store.data.openings) {
+    let list = openingsByWall.get(o.wallId);
+    if (!list) openingsByWall.set(o.wallId, (list = []));
+    list.push(o);
+  }
   for (const level of store.data.levels) {
     const outlines = store.outlines(level.id);
     const below = !!store.levelBelow(level.id);
@@ -241,7 +247,7 @@ export function wallFaces(app: App, opts: { perStretch?: boolean } = {}): WallFa
       // Kinds with their own 3D (railings, invisible dividers, foundations...) have no paintable faces.
       if (wallKinds.get(w.kind ?? 'wall')?.build3d) continue;
       if (!outlines.get(w.id)) continue;
-      const openings = store.data.openings.filter((o) => o.wallId === w.id);
+      const openings = openingsByWall.get(w.id) ?? [];
       for (const side of ['left', 'right'] as const) {
         const spans = faceSpans(store, w, side);
         // Each door or window cuts the face of the stretch it is in.

@@ -53,16 +53,22 @@ function planArgFromArgv(argv, cwd) {
  * (an atomic replace on the same volume). Renames are retried briefly, since
  * antivirus scanners and indexers hold new files open for a moment on Windows.
  */
+let tmpSeq = 0;
+
 async function writeFileAtomic(fsp, filePath, data, { retries = 6, delay = 60 } = {}) {
   const dir = path.dirname(filePath);
-  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now().toString(36)}.tmp`);
+  tmpSeq = (tmpSeq + 1) % 0x1000000;
+  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now().toString(36)}.${tmpSeq.toString(36)}.tmp`);
   const fh = await fsp.open(tmp, 'w');
+  let wrote = false;
   try {
     if (typeof data === 'string') await fh.writeFile(data, 'utf8');
     else await fh.writeFile(data);
     await fh.sync();
+    wrote = true;
   } finally {
     await fh.close();
+    if (!wrote) await fsp.rm(tmp, { force: true }).catch(() => {});
   }
   for (let i = 0; ; i++) {
     try {

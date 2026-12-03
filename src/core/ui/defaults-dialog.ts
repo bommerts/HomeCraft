@@ -50,12 +50,15 @@ export function openDefaultsSections(app: App, ids: string[], labels: Record<str
     if (store.previewing) app.editor.cancelPending();
     store.beginTransaction();
     let done = false;
+    let dlg: PaneledDialog | null = null;
+    let unsubscribe: (() => void) | undefined;
+    let unsubPrefs: (() => void) | void;
     const finish = (ok: boolean): void => {
       if (done) return;
-      dlg.close();
       done = true;
-      unsubscribe();
-      unsubscribePrefs = true;
+      dlg?.close();
+      unsubscribe?.();
+      unsubPrefs?.();
       if (ok) store.commitTransaction(title);
       else store.rollbackTransaction();
       app.editor.requestDraw();
@@ -64,42 +67,46 @@ export function openDefaultsSections(app: App, ids: string[], labels: Record<str
     };
     const title = list.length === 1 ? defaultsSections.get(list[0])?.dialogTitle ?? defaultsTitle(labelOf(list[0])) : 'Default Settings';
     const paneled = list.length === 1 && !!defaultsSections.get(list[0])?.panels;
-    const dlg = new PaneledDialog({
-      title,
-      key: list.length === 1 ? `defaults:${list[0]}` : 'defaults:multi',
-      className: 'defaults-section-dialog',
-      width: list.length === 1 && !paneled ? 600 : 720,
-      height: list.length === 1 && !paneled ? 460 : 560,
-      panels: () =>
-        list.flatMap((id) => {
-          const s = defaultsSections.get(id);
-          // A section with its own panels (e.g. Dimension Defaults) shows them, as one dialog in Chief.
-          if (s?.panels && list.length === 1) {
+    try {
+      dlg = new PaneledDialog({
+        title,
+        key: list.length === 1 ? `defaults:${list[0]}` : 'defaults:multi',
+        className: 'defaults-section-dialog',
+        width: list.length === 1 && !paneled ? 600 : 720,
+        height: list.length === 1 && !paneled ? 460 : 560,
+        panels: () =>
+          list.flatMap((id) => {
+            const s = defaultsSections.get(id);
+            // A section with its own panels (e.g. Dimension Defaults) shows them, as one dialog in Chief.
+            if (s?.panels && list.length === 1) {
+              try {
+                return s.panels(app);
+              } catch (err) {
+                console.error(`Defaults "${id}" failed`, err);
+              }
+            }
+            let fields: ReturnType<NonNullable<typeof s>['fields']> = [];
             try {
-              return s.panels(app);
+              fields = s ? s.fields(app) : [];
             } catch (err) {
               console.error(`Defaults "${id}" failed`, err);
             }
-          }
-          let fields: ReturnType<NonNullable<typeof s>['fields']> = [];
-          try {
-            fields = s ? s.fields(app) : [];
-          } catch (err) {
-            console.error(`Defaults "${id}" failed`, err);
-          }
-          return [{ name: labelOf(id), groups: [{ fields }] }];
-        }),
-      onOk: () => finish(true),
-      onCancel: () => finish(false),
-      onHelp: () =>
-        void app.ui.dialog({
-          title: `Help: ${title}`,
-          body: 'These defaults apply to objects you create from now on in this plan. They are saved with the plan.\n\nClick OK to keep your changes (one undo step) or Cancel to discard them.',
-        }),
-    });
-    const unsubscribe = store.onChange(() => !done && dlg.refresh());
-    let unsubscribePrefs = false;
-    app.prefs.onChange(() => !unsubscribePrefs && !done && dlg.refresh());
+            return [{ name: labelOf(id), groups: [{ fields }] }];
+          }),
+        onOk: () => finish(true),
+        onCancel: () => finish(false),
+        onHelp: () =>
+          void app.ui.dialog({
+            title: `Help: ${title}`,
+            body: 'These defaults apply to objects you create from now on in this plan. They are saved with the plan.\n\nClick OK to keep your changes (one undo step) or Cancel to discard them.',
+          }),
+      });
+      unsubscribe = store.onChange(() => !done && dlg?.refresh());
+      unsubPrefs = app.prefs.onChange(() => !done && dlg?.refresh());
+    } catch (err) {
+      finish(false);
+      throw err;
+    }
   });
 }
 

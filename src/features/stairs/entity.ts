@@ -51,6 +51,8 @@ export function reverseStair(d: PlanData, s: Stair): void {
     const right = turn === 'right' ? scale(radial, -1) : radial;
     s.rotation = normAngle(Math.atan2(right.y, right.x));
     s.turn = turn;
+    [s.railLeft, s.railRight] = [s.railRight, s.railLeft];
+    [s.wallRailLeft, s.wallRailRight] = [s.wallRailRight, s.wallRailLeft];
     return;
   }
   const topMid = toPlan(f, scale(add(L.top[0], L.top[1]), 0.5));
@@ -66,9 +68,8 @@ export function reverseStair(d: PlanData, s: Stair): void {
   s.y = round3(topMid.y);
   s.rotation = rotationOf(fwd);
   // The climber's sides swap, and so do the first and second flights.
-  const rl = s.railLeft;
-  s.railLeft = s.railRight;
-  s.railRight = rl;
+  [s.railLeft, s.railRight] = [s.railRight, s.railLeft];
+  [s.wallRailLeft, s.wallRailRight] = [s.wallRailRight, s.wallRailLeft];
   if (s.railEdges) {
     const swapKey = (k: string): string => {
       const [side, sec] = k.split(':');

@@ -112,7 +112,7 @@ export class PathTracer {
   /** Samples (tiles) rendered per frame, adapted to keep the view responsive. */
   private perFrame = 1;
   private lastFrame = 0;
-  private readonly meter = new ExposureMeter();
+  private meter: ExposureMeter | null = null;
   private readonly denoiser = new TraceDenoiser();
   /** Automatic exposure: last measured log-average luminance and the exposure in use. */
   private logAvg: number | null = null;
@@ -247,11 +247,15 @@ export class PathTracer {
     this.paused = false;
     // Free the proxies and environment; the tracer itself is kept (its shaders are slow to compile).
     this.disposeProxies();
+    for (const m of this.glassCache.values()) m.dispose();
+    this.glassCache.clear();
     this.lightLayer.clear();
     this.disposeEnv();
     this.traceScene.environment = null;
     this.traceScene.background = null;
     this.denoiser.dispose();
+    this.meter?.dispose();
+    this.meter = null;
     this.setStatus('off');
   }
 
@@ -299,6 +303,7 @@ export class PathTracer {
     const due = force || this.lastMeter < 0 || (samples < 16 ? samples - this.lastMeter >= 2 : samples - this.lastMeter >= Math.max(8, samples * 0.25));
     if (!due) return;
     this.lastMeter = samples;
+    this.meter ??= new ExposureMeter();
     const la = this.meter.measure(renderer, target.texture);
     if (la === null || !Number.isFinite(la)) return;
     const first = this.logAvg === null;
@@ -320,8 +325,9 @@ export class PathTracer {
     try {
       const w = target.width;
       const h = target.height;
-      if (r.ptDenoise) this.denoiser.updateGuide(renderer, this.app.view3d.scene, this.camObj ?? this.app.view3d.camera, w, h, String(this.sceneKey));
-      this.denoiser.present(renderer, target.texture, w, h, { denoise: r.ptDenoise, samples, hue: r.hue, saturation: r.saturation, brightness: r.brightness });
+      const denoise = r.ptDenoise || this.exporting;
+      if (denoise) this.denoiser.updateGuide(renderer, this.app.view3d.scene, this.camObj ?? this.app.view3d.camera, w, h, String(this.sceneKey));
+      this.denoiser.present(renderer, target.texture, w, h, { denoise, samples, hue: r.hue, saturation: r.saturation, brightness: r.brightness });
     } finally {
       renderer.autoClear = auto;
     }
@@ -631,6 +637,7 @@ export class PathTracer {
       t.renderToCanvas = true;
     }
     // The last call draws the image (and renders one more sample unless paused or finished).
+    t.renderToCanvas = true;
     t.pausePathTracing = this.paused || t.samples >= max;
     t.renderSample();
     const status: TraceStatus = compiling ? 'compiling' : this.paused ? 'paused' : t.samples >= max ? 'done' : 'tracing';
@@ -729,6 +736,7 @@ export class PathTracer {
         t.setCamera(cam);
       } else t.updateCamera();
       this.denoiser.invalidateGuide();
+      t.renderToCanvas = true;
       t.pausePathTracing = this.paused;
       this.exporting = false;
       this.startedAt = performance.now();

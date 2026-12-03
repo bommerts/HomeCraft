@@ -66,6 +66,9 @@ export function gatherMeshes(app: App, opts: SceneFilter): SourceMesh[] {
   root.traverse((o) => {
     const mesh = o as THREE.Mesh;
     if (!mesh.isMesh) return;
+    if (mesh.userData.countertopMask) return;
+    const mat = mesh.material;
+    if (Array.isArray(mat) ? mat.length > 0 && mat.every((m) => m.colorWrite === false) : mat?.colorWrite === false) return;
     const meta = mesh.userData as Partial<MeshMeta>;
     if (opts.visibleOnly) {
       // The orbit view hides ceilings; they are exported while their layer is on.

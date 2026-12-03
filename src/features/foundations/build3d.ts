@@ -202,7 +202,17 @@ export function buildFoundationWall(ctx: Build3DContext, w: Wall, outline: WallO
     const mesh = prismSides(poly, ya, yb, side, plain, plain, surfaces);
     if (mesh) ctx.add(mesh, meta);
   };
-  const openings = ctx.plan.openings.filter((o) => o.wallId === w.id);
+  let openingsByWall = ctx.shared.get('foundation:openingsByWall') as Map<string, PlanData['openings']> | undefined;
+  if (!openingsByWall) {
+    openingsByWall = new Map();
+    for (const o of ctx.plan.openings) {
+      let list = openingsByWall.get(o.wallId);
+      if (!list) openingsByWall.set(o.wallId, (list = []));
+      list.push(o);
+    }
+    ctx.shared.set('foundation:openingsByWall', openingsByWall);
+  }
+  const openings = openingsByWall.get(w.id) ?? [];
   const { pieces, gaps } = wallPieces(w, outline, openings);
   const sillBatch = new MeshBatch();
   const at = (s: number): Vec2 => ({ x: w.a.x + u.x * s, y: w.a.y + u.y * s });
@@ -264,11 +274,11 @@ export function buildFoundationWall(ctx: Build3DContext, w: Wall, outline: WallO
   }
 
   // Crawlspace vents in the exposed band of auto-generated exterior stem walls.
-  if (f.built && f.type === 'crawlspace' && f.vents && w.foundationAuto) buildVents(ctx, w, concrete, meta);
+  if (f.built && f.type === 'crawlspace' && f.vents && w.foundationAuto) buildVents(ctx, w, concrete, meta, openings);
 }
 
 /** Vents spaced along each stretch between T's that faces outside, as along the pieces of a wall split at its T's. */
-function buildVents(ctx: Build3DContext, w: Wall, concreteTop: number, meta: MeshMeta): void {
+function buildVents(ctx: Build3DContext, w: Wall, concreteTop: number, meta: MeshMeta, openings: PlanData['openings']): void {
   const grade = gradeOf(ctx.plan.settings);
   const exposed = concreteTop - grade;
   if (exposed < 3.5) return;
@@ -276,7 +286,7 @@ function buildVents(ctx: Build3DContext, w: Wall, concreteTop: number, meta: Mes
   const width = 16;
   const height = Math.min(6, exposed - 1.5);
   const ventTop = concreteTop - 0.75;
-  const gaps = ctx.plan.openings.filter((o) => o.wallId === w.id).map((o) => [o.offset - o.width / 2 - 12, o.offset + o.width / 2 + 12]);
+  const gaps = openings.map((o) => [o.offset - o.width / 2 - 12, o.offset + o.width / 2 + 12]);
   const frame = new MeshBatch();
   const louver = new MeshBatch();
   for (const { s0, s1, side: outward } of outsideSides(ctx.store, w)) {
@@ -348,9 +358,9 @@ export function buildFoundation(ctx: Build3DContext): void {
     const inner = footprintLoops(d, floor1.id, f.footingWidth, rooms);
     const slabMat = ctx.mat('foundation:slab', 'concrete');
     for (const loop of outer) {
-      const holes = garages.map((g) => g.inner).filter((h) => pointInPolygon(h[0], loop));
+      const holes = garages.map((g) => g.inner).filter((h) => h.length >= 3 && pointInPolygon(h[0], loop));
       ctx.prism(loop, E1 - f.slabThickness, E1 - 0.02, slabMat, { ...meta, surface: 'foundation:slab' }, holes);
-      const ring = inner.filter((h) => pointInPolygon(h[0], loop) && Math.abs(polygonArea(h)) < Math.abs(polygonArea(loop)));
+      const ring = inner.filter((h) => h.length >= 3 && pointInPolygon(h[0], loop) && Math.abs(polygonArea(h)) < Math.abs(polygonArea(loop)));
       if (f.slabEdgeDepth > f.slabThickness) {
         ctx.prism(loop, E1 - f.slabEdgeDepth, E1 - f.slabThickness, ctx.mat('foundation:footing', 'concrete'), { layer: 'footings', ref: FOUNDATION_REF, levelId: floor1.id, surface: 'foundation:footing' }, ring);
         // Chamfer where the thickened edge meets the underside of the slab.

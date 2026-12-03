@@ -54,8 +54,10 @@ export function stemCovers(d: PlanData): Map<string, StemCover[]> {
     list.push(w);
   }
   for (const walls of byLevel.values()) {
+    const byId = new Map(walls.map((w) => [w.id, w]));
     for (const [hostId, pts] of teePoints(walls)) {
-      const host = walls.find((w) => w.id === hostId)!;
+      const host = byId.get(hostId);
+      if (!host) continue;
       const u = norm(sub(host.b, host.a));
       const list: StemCover[] = [];
       for (const p of pts) {
@@ -69,8 +71,9 @@ export function stemCovers(d: PlanData): Map<string, StemCover[]> {
             if (!samePoint(end, p) || dist(end, far) < 1e-6) continue;
             // A stem at an angle covers its thickness / sin(angle) of the face; one along the host overlaps it instead.
             const c = cross(u, norm(sub(far, end)));
-            if (Math.abs(c) < 1e-6) continue;
-            cover[c > 0 ? 'left' : 'right'] += x.thickness / Math.abs(c);
+            const absC = Math.abs(c);
+            if (absC < 1e-6) continue;
+            cover[c > 0 ? 'left' : 'right'] += x.thickness / Math.max(absC, 0.1);
           }
         }
         if (cover.left || cover.right) list.push(cover);
@@ -114,8 +117,8 @@ export function wallLayerAreas(d: PlanData, w: Wall, outline: WallOutline | unde
     const k = Math.min(Math.max((o + h) / (2 * h), -0.5), 1.5);
     const s0 = across(right[0], left[0], k);
     const s1 = across(right[1], left[1], k);
-    let area = Math.max(0, s1 - s0) * (topAt(z, (s0 + s1) / 2) - z.y0);
-    for (const c of covers) area -= Math.max(0, across(c.right, c.left, k)) * (topAt(z, c.s) - z.y0);
+    let area = Math.max(0, s1 - s0) * Math.max(0, topAt(z, (s0 + s1) / 2) - z.y0);
+    for (const c of covers) area -= Math.max(0, across(c.right, c.left, k)) * Math.max(0, topAt(z, c.s) - z.y0);
     return area;
   };
   return zones.map((z) => {
@@ -151,9 +154,15 @@ export function estimateWallLayers(d: PlanData, outlineOf: (w: Wall) => WallOutl
     a.sf += sqIn / 144;
   };
   const covers = stemCovers(d);
+  const openingsByWall = new Map<string, Opening[]>();
+  for (const o of d.openings) {
+    let list = openingsByWall.get(o.wallId);
+    if (!list) openingsByWall.set(o.wallId, (list = []));
+    list.push(o);
+  }
   for (const w of d.walls) {
     if (!isLayeredWall(w)) continue;
-    const openings = d.openings.filter((o) => o.wallId === w.id);
+    const openings = openingsByWall.get(w.id) ?? [];
     for (const zone of wallLayerAreas(d, w, outlineOf(w), openings, covers.get(w.id))) {
       const layers = zone.type.layers;
       const main = zone.type.main;

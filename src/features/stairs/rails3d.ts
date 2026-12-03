@@ -112,7 +112,7 @@ export function buildRailRun(acc: RailAccs, segs: RailSeg3[], posts: RailPost[],
     if (spec.style === 'open') continue;
     if (spec.style === 'middle') {
       const mid = (t: number): number => (lowAt(t) + highAt(t)) / 2;
-      acc.rail.slab(s.a, s.b, RAIL_W / 2 - 0.5, mid(0) - 0.75, mid(0) + 0.75, mid(1) - 0.75, mid(1) + 0.75);
+      acc.rail.slab(s.a, s.b, Math.max(0.25, RAIL_W / 2 - 0.5), mid(0) - 0.75, mid(0) + 0.75, mid(1) - 0.75, mid(1) + 0.75);
       continue;
     }
     if (spec.style === 'glass') {

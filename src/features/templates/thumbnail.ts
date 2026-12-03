@@ -56,16 +56,21 @@ export function planStats(plan: PlanData): PlanStats {
   return { floors: living.length, living: t.living, garage: t.garage, walls: s.data.walls.length, settings: s.data.settings };
 }
 
+function escXml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
 /** An empty-plan thumbnail: a sheet with a faint grid. */
 function blankSvg(label: string, w: number, h: number): string {
+  const safe = escXml(label);
   const lines: string[] = [];
   for (let x = 10; x < w; x += 10) lines.push(`M${x} 0V${h}`);
   for (let y = 10; y < h; y += 10) lines.push(`M0 ${y}H${w}`);
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="${label}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="${safe}">` +
     `<path d="${lines.join('')}" stroke="#e7e3da" stroke-width="0.6" fill="none"/>` +
     `<path d="M${w / 2 - 18} ${h / 2 + 14}V${h / 2 - 4}L${w / 2} ${h / 2 - 18}L${w / 2 + 18} ${h / 2 - 4}V${h / 2 + 14}Z" fill="none" stroke="#b9b4a8" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="4 3"/>` +
-    `<text x="${w / 2}" y="${h - 9}" text-anchor="middle" font-size="9" fill="#9a958a" font-family="Segoe UI, system-ui, sans-serif">${label}</text>` +
+    `<text x="${w / 2}" y="${h - 9}" text-anchor="middle" font-size="9" fill="#9a958a" font-family="Segoe UI, system-ui, sans-serif">${safe}</text>` +
     `</svg>`
   );
 }

@@ -15,6 +15,12 @@ import type { BackdropAsset } from './settings';
 const cache = new Map<string, { src: string; tex: THREE.Texture | null; loading: boolean }>();
 let onLoaded: (() => void) | null = null;
 
+/** Dispose and clear all cached backdrop textures (call when loading a new plan). */
+export function clearBackdropCache(): void {
+  for (const entry of cache.values()) entry.tex?.dispose();
+  cache.clear();
+}
+
 /** Called when a backdrop finishes loading (the view re-applies it). */
 export function onBackdropLoaded(fn: () => void): void {
   onLoaded = fn;
@@ -42,6 +48,10 @@ export function backdropTexture(asset: BackdropAsset | undefined): THREE.Texture
   const entry = { src: asset.src, tex: null as THREE.Texture | null, loading: true };
   cache.set(asset.id, entry);
   const done = (tex: THREE.Texture): void => {
+    if (cache.get(asset.id) !== entry) {
+      tex.dispose();
+      return;
+    }
     tex.mapping = asset.spherical ? THREE.EquirectangularReflectionMapping : THREE.UVMapping;
     tex.name = `backdrop:${asset.name}`;
     entry.tex = tex;

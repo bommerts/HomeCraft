@@ -25,8 +25,8 @@ import {
 } from '../../core/geometry';
 import {
   addWallPieces,
+  definesRooms,
   newId,
-  nonRoomWallKinds,
   notifyWallEndSlide,
   restackLevels,
   wallDir,
@@ -63,7 +63,7 @@ export interface SidedRoom {
 
 /** The rooms on a level (detected from its walls, like PlanStore.rooms) with what goes under them. */
 export function classifyRooms(d: PlanData, levelId: string): SidedRoom[] {
-  const walls = d.walls.filter((w) => w.levelId === levelId && !nonRoomWallKinds.has(w.kind ?? 'wall'));
+  const walls = d.walls.filter((w) => w.levelId === levelId && definesRooms(w));
   if (walls.length < 3) return [];
   const faces = detectFaces(walls);
   const tags = d.roomTags.filter((t) => t.levelId === levelId);

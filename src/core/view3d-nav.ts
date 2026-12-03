@@ -294,11 +294,10 @@ export class View3DNav {
     if (this.fullCamera && this.bumps() && (delta.x !== 0 || delta.z !== 0)) {
       const eye = this.v.eyeHeight;
       const len = Math.hypot(delta.x, delta.z);
-      const steps = Math.max(1, Math.ceil(len / 4));
+      const steps = Math.min(256, Math.max(1, Math.ceil(len / 4)));
       const sx = delta.x / steps;
       const sz = delta.z / steps;
       let feet = this.v.groundBelow({ x: cam.position.x, y: cam.position.z }, cam.position.y - eye);
-      let blocked = false;
       for (let i = 0; i < steps; i++) {
         const p = cam.position;
         const nx = p.x + sx;
@@ -311,10 +310,7 @@ export class View3DNav {
           mz = sz;
         } else if (tryMove(nx, p.z)) mx = sx;
         else if (tryMove(p.x, nz)) mz = sz;
-        else {
-          blocked = true;
-          break;
-        }
+        else break;
         p.x += mx;
         p.z += mz;
         target.x += mx;
@@ -332,17 +328,12 @@ export class View3DNav {
         cam.position.y += delta.y;
         target.y += delta.y;
       }
-      if (blocked && !this.bumpToast) {
-        this.bumpToast = true;
-        setTimeout(() => (this.bumpToast = false), 1500);
-      }
     } else {
       cam.position.add(delta);
       target.add(delta);
     }
     this.changed();
   }
-  private bumpToast = false;
 
   /** Rotate the camera about the focal point (Orbit Camera): yaw > 0 moves it to its left, pitch > 0 up. */
   orbitBy(yaw: number, pitch: number, maxPolar = Math.PI - 0.02): void {
@@ -389,6 +380,10 @@ export class View3DNav {
     const offset = new THREE.Vector3().subVectors(cam.position, target);
     const d = offset.length();
     const next = Math.max(6, d - by);
+    if (d < 1e-6) {
+      cam.getWorldDirection(offset).negate();
+      if (offset.lengthSq() < 1e-6) offset.set(0, 0, 1);
+    }
     offset.setLength(next);
     cam.position.copy(target).add(offset);
     this.changed();
@@ -578,6 +573,7 @@ export class View3DNav {
     const cam = this.cam as THREE.PerspectiveCamera;
     // Zoom by moving the camera toward the pointer, faster the farther the surface under it [M p.1161].
     const rect = this.v.renderer.domElement.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
     const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     const ray = new THREE.Raycaster();
     ray.setFromCamera(ndc, cam);
@@ -620,6 +616,7 @@ export class View3DNav {
       this.app.ui?.setHint?.('Click on a wall or a floor to place it there.');
       return true;
     }
+    if (place.levelId !== this.app.levelId) this.app.setLevel(place.levelId);
     const ptr = this.pointer(e, place.p, place.wallId);
     try {
       tool!.pointerMove?.(this.app, ptr);
@@ -783,7 +780,7 @@ export class View3DNav {
     this.v.scene.remove(this.ghost.obj);
     this.ghost.obj.traverse((c) => {
       const mesh = c as THREE.Mesh;
-      if (mesh.isMesh) mesh.geometry.dispose();
+      if (mesh.isMesh && !mesh.geometry.userData?.shared) mesh.geometry.dispose();
     });
     this.ghost = null;
   }
@@ -791,8 +788,7 @@ export class View3DNav {
   private clearHover(): void {
     this.hover = null;
     if (this.marker) {
-      this.v.scene.remove(this.marker);
-      this.marker = null;
+      this.marker.visible = false;
     }
     this.removeGhost();
     this.v.requestRender();

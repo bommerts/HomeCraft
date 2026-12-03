@@ -198,6 +198,7 @@ class ProjectBrowser {
     };
     const camList = cams.filter((c) => !isSectionView(c)).sort((a, b) => a.name.localeCompare(b.name));
     const secList = cams.filter((c) => isSectionView(c)).sort((a, b) => a.name.localeCompare(b.name));
+    const firstFloor = Math.max(0, d.levels.findIndex((lv) => lv.kind === 'floor'));
     const floors: PNode[] = d.levels.map((l, i) => ({
       key: `doc/floors/${l.id}`,
       label: l.name,
@@ -210,7 +211,7 @@ class ProjectBrowser {
       details: () => [
         ['Type', 'Floor Level'],
         ['Name', l.name],
-        ['Floor', String(i)],
+        ['Floor', String(i - firstFloor + 1)],
         ['Rooms', String(app.store.rooms(l.id).length)],
       ],
       menu: () => [

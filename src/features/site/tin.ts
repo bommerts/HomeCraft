@@ -23,14 +23,18 @@ function circum(pts: TinSample[], a: number, b: number, c: number): Tri | null {
   const A = pts[a];
   const B = pts[b];
   const C = pts[c];
-  const d = 2 * (A.x * (B.y - C.y) + B.x * (C.y - A.y) + C.x * (A.y - B.y));
+  // Shift relative to A to avoid catastrophic cancellation at large site coordinates.
+  const bx = B.x - A.x;
+  const by = B.y - A.y;
+  const cx0 = C.x - A.x;
+  const cy0 = C.y - A.y;
+  const d = 2 * (bx * cy0 - by * cx0);
   if (Math.abs(d) < 1e-12) return null;
-  const a2 = A.x * A.x + A.y * A.y;
-  const b2 = B.x * B.x + B.y * B.y;
-  const c2 = C.x * C.x + C.y * C.y;
-  const cx = (a2 * (B.y - C.y) + b2 * (C.y - A.y) + c2 * (A.y - B.y)) / d;
-  const cy = (a2 * (C.x - B.x) + b2 * (A.x - C.x) + c2 * (B.x - A.x)) / d;
-  return { a, b, c, cx, cy, r2: (A.x - cx) ** 2 + (A.y - cy) ** 2 };
+  const b2 = bx * bx + by * by;
+  const c2 = cx0 * cx0 + cy0 * cy0;
+  const ox = (cy0 * b2 - by * c2) / d;
+  const oy = (bx * c2 - cx0 * b2) / d;
+  return { a, b, c, cx: A.x + ox, cy: A.y + oy, r2: ox * ox + oy * oy };
 }
 
 /** Delaunay triangles (index triples into `samples`). Duplicate points must be merged first. */
@@ -52,27 +56,32 @@ export function delaunay(samples: TinSample[]): [number, number, number][] {
   const my = (minY + maxY) / 2;
   // A super triangle well outside the samples.
   const pts: TinSample[] = [...samples, { x: mx - 30 * span, y: my - 30 * span, z: 0 }, { x: mx + 30 * span, y: my - 30 * span, z: 0 }, { x: mx, y: my + 30 * span, z: 0 }];
-  let tris: Tri[] = [circum(pts, n, n + 1, n + 2)!];
+  const superTri = circum(pts, n, n + 1, n + 2);
+  if (!superTri) return [];
+  let tris: Tri[] = [superTri];
+  const stride = n + 3;
+  const edges = new Map<number, [number, number]>();
   for (let i = 0; i < n; i++) {
     const p = pts[i];
     const bad: Tri[] = [];
     const keep: Tri[] = [];
     for (const t of tris) {
-      if ((p.x - t.cx) ** 2 + (p.y - t.cy) ** 2 < t.r2 * (1 + 1e-12)) bad.push(t);
+      const dx = p.x - t.cx;
+      const dy = p.y - t.cy;
+      if (dx * dx + dy * dy < t.r2 * (1 + 1e-12)) bad.push(t);
       else keep.push(t);
     }
     // The boundary of the cavity: edges used by exactly one bad triangle.
-    const edges = new Map<string, [number, number]>();
+    edges.clear();
+    const toggle = (u: number, v: number): void => {
+      const key = u < v ? u * stride + v : v * stride + u;
+      if (edges.has(key)) edges.delete(key);
+      else edges.set(key, [u, v]);
+    };
     for (const t of bad) {
-      for (const [u, v] of [
-        [t.a, t.b],
-        [t.b, t.c],
-        [t.c, t.a],
-      ] as [number, number][]) {
-        const key = u < v ? `${u},${v}` : `${v},${u}`;
-        if (edges.has(key)) edges.delete(key);
-        else edges.set(key, [u, v]);
-      }
+      toggle(t.a, t.b);
+      toggle(t.b, t.c);
+      toggle(t.c, t.a);
     }
     for (const [u, v] of edges.values()) {
       const t = circum(pts, u, v, i);

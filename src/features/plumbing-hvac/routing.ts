@@ -432,8 +432,9 @@ export function lineRoute(source: Vec2, targets: Vec2[], line: TrunkLine, gap: n
   if (leadAt !== null) comb = combRoute(source, targets, { ...opts, leadAt });
   // Branches: trunk -> target.
   const trunk = comb.mains.flat().filter((p) => Math.abs(across(p) - at) < 0.01).map(along);
-  const tlo = Math.min(...trunk);
-  const thi = Math.max(...trunk);
+  const srcAlong = along(source);
+  const tlo = trunk.length ? Math.min(...trunk) : srcAlong;
+  const thi = trunk.length ? Math.max(...trunk) : srcAlong;
   // Where each branch leg runs (along the trunk), so moved legs don't land on another one.
   const legAt = comb.branches.map((b) => along(targets[b.target]));
   const branchTo = (i: number, t: Vec2, c: number): Vec2[] => {

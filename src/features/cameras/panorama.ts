@@ -126,6 +126,11 @@ export async function renderPanorama(app: App, position: THREE.Vector3, yaw: num
     cubeCam.update(r, scene);
     r.setRenderTarget(target);
     r.render(quadScene, quadCam);
+    // Restore live renderer state before pixel readback yields to the event loop.
+    r.setRenderTarget(prevTarget);
+    r.clippingPlanes = clips;
+    for (const o of hidden) o.visible = true;
+    hidden.length = 0;
     // Read back in bands (row 0 is the bottom of the image) into a canvas.
     const canvas = document.createElement('canvas');
     canvas.width = size.width;

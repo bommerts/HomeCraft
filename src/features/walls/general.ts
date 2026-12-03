@@ -155,8 +155,8 @@ function generalSection(app: App, w: Wall): PropSection {
     min: footing ? 1 : 6,
     set: (h) =>
       editWall(app, id, (x) => {
-        // A raked wall keeps its slope: both ends move by the same amount.
-        if (isRaked(x)) x.heightB = (x.heightB as number) + h - x.height;
+        // A raked wall keeps its slope: both ends move by the same amount, clamped to valid height.
+        if (isRaked(x)) x.heightB = Math.max(footing ? 1 : 6, (x.heightB as number) + h - x.height);
         x.height = h;
       }),
   });

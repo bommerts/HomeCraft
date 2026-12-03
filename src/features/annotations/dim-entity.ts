@@ -510,6 +510,8 @@ registerEntityType({
         dim.dir = Math.round(a * 1e6) / 1e6;
       }
       if (dim.kind !== 'linear') delete dim.dir;
+      const nu = measureAxis(dim.kind, dim.a, dim.b, dim.dir);
+      if (c * nu.x + s * nu.y < 0) dim.offset = -dim.offset;
     }
     dimPoints(dim).forEach((p, i) => {
       if (!dim.anchors?.[i]) setPoint(dim, i, rotateAbout(p, about, angle));
@@ -535,7 +537,8 @@ registerEntityType({
       else delete dim.dir;
       const nu = measureAxis(dim.kind, dim.a, dim.b, dim.dir);
       const rl = reflectPoint(lineP, pa, pb);
-      dim.offset = Math.round((dot(rl, perp(nu)) - dot(dim.a, perp(nu))) * 1000) / 1000;
+      const refA = dim.anchors?.[0] ? reflectPoint(before[0], pa, pb) : dim.a;
+      dim.offset = Math.round((dot(rl, perp(nu)) - dot(refA, perp(nu))) * 1000) / 1000;
     }
     markEdited(dim);
   },

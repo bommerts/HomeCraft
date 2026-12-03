@@ -10,7 +10,7 @@ import type { Level, PlanData } from '../../core/model';
 import { dirToPlan, spiralWellHalf, toPlan, type StairLayout } from './layout';
 import { stairInfo, stairsOn } from './heights';
 import { stairDefaults, type Stair } from './model';
-import { stairRails } from './railsides';
+import { isGuardingWall, stairRails } from './railsides';
 
 export interface Rect {
   x0: number;
@@ -456,8 +456,8 @@ export function stairwellFor(d: PlanData, upper: Level, rooms?: Vec2[][]): Stair
         if (c) cuts.push(c);
       }
       for (const w of walls) {
-        // Thin invisible dividers don't protect an opening; walls and railings do.
-        if (w.thickness < 2.5) continue;
+        // Thin invisible dividers and slab footings don't protect an opening; walls and railings do.
+        if (!isGuardingWall(w)) continue;
         const wu = norm(sub(w.b, w.a));
         if (Math.abs(cross(wu, u)) > 0.02) continue;
         const c = collinearCover(a, u, w.a, w.b, w.thickness / 2 + 2, w.thickness / 2);

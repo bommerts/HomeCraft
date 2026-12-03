@@ -257,24 +257,44 @@ export function elevationSamples(points: { p: Vec2; z: number }[], lines: { pts:
   }
   const budget = Math.max(8, max - out.length);
   const spacing = Math.max(24, total / budget);
+  const lineSamples: Sample[] = [];
   for (const l of lines) {
     if (l.pts.length === 0) continue;
     if (l.pts.length === 1) {
-      out.push({ x: l.pts[0].x, y: l.pts[0].y, z: l.z });
+      lineSamples.push({ x: l.pts[0].x, y: l.pts[0].y, z: l.z });
       continue;
     }
     const n = l.closed ? l.pts.length : l.pts.length - 1;
+    let carry = 0;
+    lineSamples.push({ x: l.pts[0].x, y: l.pts[0].y, z: l.z });
     for (let i = 0; i < n; i++) {
       const a = l.pts[i];
       const b = l.pts[(i + 1) % l.pts.length];
       const L = Math.hypot(b.x - a.x, b.y - a.y);
-      const k = Math.max(1, Math.ceil(L / spacing));
-      for (let j = 0; j < k; j++) out.push({ x: a.x + ((b.x - a.x) * j) / k, y: a.y + ((b.y - a.y) * j) / k, z: l.z });
+      if (L < 1e-6) continue;
+      let d = spacing - carry;
+      while (d <= L + 1e-6) {
+        const t = Math.min(1, d / L);
+        // Avoid duplicating the closing vertex on closed loops or the very end point added below.
+        if (!(i === n - 1 && t > 1 - 1e-6)) {
+          lineSamples.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: l.z });
+        }
+        d += spacing;
+      }
+      carry = L - (d - spacing);
     }
     if (!l.closed) {
       const e = l.pts[l.pts.length - 1];
-      out.push({ x: e.x, y: e.y, z: l.z });
+      const prev = lineSamples[lineSamples.length - 1];
+      if (!prev || Math.hypot(e.x - prev.x, e.y - prev.y) > 1e-6) lineSamples.push({ x: e.x, y: e.y, z: l.z });
     }
+  }
+  const rem = Math.max(0, max - out.length);
+  if (lineSamples.length <= rem) {
+    out.push(...lineSamples);
+  } else if (rem > 0) {
+    const step = lineSamples.length / rem;
+    for (let i = 0; i < rem; i++) out.push(lineSamples[Math.floor(i * step)]);
   }
   return out;
 }
@@ -1076,14 +1096,17 @@ export function contourLines(spec: GridSpec, values: ArrayLike<number>, level: n
       used[n] = 1;
       chain.push(segs[n][0] === end ? segs[n][1] : segs[n][0]);
     }
+    const back: number[] = [];
+    let start = chain[0];
     for (;;) {
-      const start = chain[0];
       const n = nextFrom(start);
       if (n < 0) break;
       used[n] = 1;
-      chain.unshift(segs[n][0] === start ? segs[n][1] : segs[n][0]);
+      start = segs[n][0] === start ? segs[n][1] : segs[n][0];
+      back.push(start);
     }
-    lines.push(chain.map(edgePoint));
+    const full = back.length ? [...back.reverse(), ...chain] : chain;
+    lines.push(full.map(edgePoint));
   }
   return lines;
 }

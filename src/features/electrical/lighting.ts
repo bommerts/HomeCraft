@@ -201,6 +201,8 @@ function removeCoreFixtureLights(ctx: BuildContext): void {
   }
 }
 
+let positionMarkMat: THREE.LineBasicMaterial | null = null;
+
 /** Show Position in Camera View: a small crosshair at each such light. */
 function addPositionMarks(ctx: BuildContext, sources: LightSource[]): void {
   const marks = sources.filter((s) => s.showPosition);
@@ -213,7 +215,8 @@ function addPositionMarks(ctx: BuildContext, sources: LightSource[]): void {
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  const lines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xff8c00, depthTest: false, transparent: true }));
+  positionMarkMat ??= new THREE.LineBasicMaterial({ color: 0xff8c00, depthTest: false, transparent: true });
+  const lines = new THREE.LineSegments(g, positionMarkMat);
   lines.renderOrder = 999;
   lines.name = 'light-positions';
   ctx.add(lines, { layer: 'electrical', shadows: false, keepUVs: true });

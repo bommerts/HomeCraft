@@ -106,26 +106,37 @@ class SpecDialog {
             TYPE_LABELS[type],
           )
         : 'Multiple Object Specification';
-    this.preview = new SpecPreview(app, refs, {
-      technique: defaultTechnique(app),
-      onTechnique: (t) => {
-        if (t !== 'plan') previewTechnique = t;
-      },
-    });
-    this.dlg = new PaneledDialog({
-      title,
-      key: `spec:${type}`,
-      className: 'spec-dialog',
-      preview: this.preview.el,
-      panels: () => this.panels(type),
-      onOk: () => this.finish(true),
-      onCancel: () => this.finish(false),
-      onHelp: () => showSpecHelp(app, title),
-      onPanel: (name) => this.preview.setPanelWantsPlan(PLAN_PREVIEW_PANELS.has(name)),
-    });
-    this.preview.setPanelWantsPlan(PLAN_PREVIEW_PANELS.has(this.dlg.activePanel));
-    this.preview.start();
-    this.unsubscribe = store.onChange(() => this.onStoreChange());
+    let preview: SpecPreview | null = null;
+    let dlg: PaneledDialog | null = null;
+    try {
+      preview = new SpecPreview(app, refs, {
+        technique: defaultTechnique(app),
+        onTechnique: (t) => {
+          if (t !== 'plan') previewTechnique = t;
+        },
+      });
+      this.preview = preview;
+      dlg = new PaneledDialog({
+        title,
+        key: `spec:${type}`,
+        className: 'spec-dialog',
+        preview: preview.el,
+        panels: () => this.panels(type),
+        onOk: () => this.finish(true),
+        onCancel: () => this.finish(false),
+        onHelp: () => showSpecHelp(app, title),
+        onPanel: (name) => preview!.setPanelWantsPlan(PLAN_PREVIEW_PANELS.has(name)),
+      });
+      this.dlg = dlg;
+      preview.setPanelWantsPlan(PLAN_PREVIEW_PANELS.has(dlg.activePanel));
+      preview.start();
+      this.unsubscribe = store.onChange(() => this.onStoreChange());
+    } catch (err) {
+      preview?.dispose();
+      dlg?.close();
+      store.rollbackTransaction();
+      throw err;
+    }
   }
 
   private panels(type: string): PanelDef[] {

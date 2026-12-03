@@ -380,9 +380,12 @@ export function tile(id: string, params: Params, size: number, urgent = false): 
     tiles.delete(old);
     const i = queue.indexOf(o);
     if (i >= 0) queue.splice(i, 1);
+    const waiters = o.waiters.splice(0);
+    for (const w of waiters) w();
   }
   if (size === TILE_PX && CACHE_ON) {
     void restore(t).then((ok) => {
+      if (tiles.get(t.key) !== t) return;
       if (!ok && !t.ready) enqueue(t, urgent);
     });
   } else enqueue(t, urgent);

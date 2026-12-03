@@ -159,16 +159,21 @@ const columns: CatalogItem[] = [
     model(o, kit) {
       const w = o.width;
       const dd = o.depth;
-      const H = o.height;
+      const H = Math.max(1, o.height);
       const ped = Math.min(36, H * 0.4);
       const capH = Math.min(5, H * 0.06);
+      const baseTrim = Math.min(4, ped * 0.4);
+      const pedTrim = Math.min(1.5, ped * 0.25);
+      const pedBody = Math.max(0.1, ped - baseTrim - pedTrim);
+      const capTop = Math.min(1.5, capH * 0.45);
+      const capBot = Math.max(0.1, capH - capTop);
       return kit.group(
-        kit.box(w, 4, dd, 0, 0, 0, 'trim'),
-        kit.box(w - 1.5, ped - 5.5, dd - 1.5, 0, 4, 0, 'pedestal'),
-        kit.box(w, 1.5, dd, 0, ped - 1.5, 0, 'trim'),
-        part(kit, o, frustumGeometry(kit, w * 0.72, dd * 0.72, w * 0.5, dd * 0.5, ped, H - capH), 'shaft'),
-        kit.box(w * 0.6, capH - 1.5, dd * 0.6, 0, H - capH, 0, 'trim'),
-        kit.box(w * 0.72, 1.5, dd * 0.72, 0, H - 1.5, 0, 'trim'),
+        kit.box(w, baseTrim, dd, 0, 0, 0, 'trim'),
+        kit.box(Math.max(0.5, w - 1.5), pedBody, Math.max(0.5, dd - 1.5), 0, baseTrim, 0, 'pedestal'),
+        kit.box(w, pedTrim, dd, 0, ped - pedTrim, 0, 'trim'),
+        part(kit, o, frustumGeometry(kit, w * 0.72, dd * 0.72, w * 0.5, dd * 0.5, ped, Math.max(ped + 0.1, H - capH)), 'shaft'),
+        kit.box(w * 0.6, capBot, dd * 0.6, 0, H - capH, 0, 'trim'),
+        kit.box(w * 0.72, capTop, dd * 0.72, 0, H - capTop, 0, 'trim'),
       );
     },
   },
@@ -189,12 +194,15 @@ const columns: CatalogItem[] = [
     },
     model(o, kit) {
       const w = o.width;
-      const H = o.height;
+      const H = Math.max(1, o.height);
       const D = w * 0.72;
       const R = D / 2;
-      const y0 = 0.28 * D;
-      const ys0 = y0 + 0.3 * D;
-      const ys1 = H - 0.4 * D;
+      // Scale vertical proportions down on very short columns so the lathe profile never folds/inverts.
+      const vScale = Math.min(1, H / Math.max(1e-3, 1.25 * D));
+      const dV = D * vScale;
+      const y0 = 0.28 * dV;
+      const ys0 = y0 + 0.3 * dV;
+      const ys1 = Math.max(ys0 + 0.1, H - 0.4 * dV);
       const top = 0.84 * R;
       const shaft: Vec2[] = [];
       for (let i = 0; i <= 6; i++) {
@@ -203,31 +211,31 @@ const columns: CatalogItem[] = [
         const t = f <= 1 / 3 ? 0 : (f - 1 / 3) / (2 / 3);
         shaft.push({ x: R - (R - top) * (t * t * 0.4 + t * 0.6), y: ys0 + (ys1 - ys0) * f });
       }
-      const yE = ys1 + 0.16 * D;
+      const yE = ys1 + 0.16 * dV;
       const profile: Vec2[] = [
         { x: 0, y: y0 },
         { x: R + 0.13 * D, y: y0 },
-        { x: R + 0.16 * D, y: y0 + 0.05 * D },
-        { x: R + 0.16 * D, y: y0 + 0.11 * D },
-        { x: R + 0.12 * D, y: y0 + 0.17 * D },
-        { x: R + 0.05 * D, y: y0 + 0.2 * D },
-        { x: R + 0.04 * D, y: y0 + 0.25 * D },
+        { x: R + 0.16 * D, y: y0 + 0.05 * dV },
+        { x: R + 0.16 * D, y: y0 + 0.11 * dV },
+        { x: R + 0.12 * D, y: y0 + 0.17 * dV },
+        { x: R + 0.05 * D, y: y0 + 0.2 * dV },
+        { x: R + 0.04 * D, y: y0 + 0.25 * dV },
         ...shaft,
-        { x: top + 0.06 * D, y: ys1 + 0.02 * D },
-        { x: top + 0.06 * D, y: ys1 + 0.07 * D },
-        { x: top, y: ys1 + 0.09 * D },
+        { x: top + 0.06 * D, y: ys1 + 0.02 * dV },
+        { x: top + 0.06 * D, y: ys1 + 0.07 * dV },
+        { x: top, y: ys1 + 0.09 * dV },
         { x: top, y: yE },
-        { x: top + 0.08 * D, y: yE + 0.02 * D },
-        { x: R + 0.04 * D, y: yE + 0.06 * D },
-        { x: R + 0.1 * D, y: yE + 0.1 * D },
-        { x: R + 0.12 * D, y: yE + 0.12 * D },
-        { x: 0, y: yE + 0.12 * D },
+        { x: top + 0.08 * D, y: yE + 0.02 * dV },
+        { x: R + 0.04 * D, y: yE + 0.06 * dV },
+        { x: R + 0.1 * D, y: yE + 0.1 * dV },
+        { x: R + 0.12 * D, y: yE + 0.12 * dV },
+        { x: 0, y: yE + 0.12 * dV },
       ];
-      const abacusY = yE + 0.12 * D;
+      const abacusY = yE + 0.12 * dV;
       return kit.group(
-        kit.box(w, y0, o.depth, 0, 0, 0, 'column'),
+        kit.box(w, Math.max(0.1, y0), o.depth, 0, 0, 0, 'column'),
         lathe(kit, o, profile, 'column'),
-        kit.box(w * 0.94, Math.max(0.5, H - abacusY), o.depth * 0.94, 0, abacusY, 0, 'column'),
+        kit.box(w * 0.94, Math.max(0.1, H - abacusY), o.depth * 0.94, 0, abacusY, 0, 'column'),
       );
     },
   },

@@ -29,6 +29,7 @@ import { riserSummary, rotationOf } from './entity';
 import { fitRun, landingHeight, riseRunIssues, stairInfo, stairsOn, startPoint } from './heights';
 import { footprint, layoutBounds, stairFrame, toLocal, toPlan } from './layout';
 import { RAIL_STYLE_LABELS, TYPE_LABELS, bestFitRisers, clampStair, isTurning, makeStair, stairDefaults, type RailStyle, type Stair, type StairType } from './model';
+import { isGuardingWall } from './railsides';
 
 // ---------------------------------------------------------------------------
 // Settings for new stairs (shared by the stair tools; start from plan defaults)
@@ -105,7 +106,7 @@ export function snapToWalls(app: App, s: Stair, axes: 'x' | 'xy'): Stair {
   const b = layoutBounds(L);
   const centre = toPlan(f, { x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2 });
   const best: { x: number | null; y: number | null } = { x: null, y: null };
-  const walls = app.store.wallsOn(s.levelId).filter((w) => w.thickness >= 2.5);
+  const walls = app.store.wallsOn(s.levelId).filter(isGuardingWall);
   // The ends where people step on and off never snap against a wall.
   const onEnd = (a: Vec2, b: Vec2): boolean =>
     [L.bottom, L.top].some(([p, q]) => {
@@ -173,7 +174,7 @@ interface Face {
 function facesNear(app: App, levelId: string, p: Vec2, reach: number): Face[] {
   const out: Face[] = [];
   for (const w of app.store.wallsOn(levelId)) {
-    if (w.thickness < 2.5) continue;
+    if (!isGuardingWall(w)) continue;
     const len = dist(w.a, w.b);
     if (len < 1) continue;
     const u = norm(sub(w.b, w.a));

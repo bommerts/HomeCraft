@@ -683,7 +683,7 @@ export function placementCandidate(app: App, toolId: string, p: Vec2): Candidate
     // Chief: a library door clicked on a doorway (or another door) goes into it.
     const fill = st.spec.style === null && plan.kind !== 'window' && under.kind !== 'window';
     if (!fill) return { o: under, wall: w, span, plan, ok: false, select: under.id };
-    const o: Opening = { ...clone(under), ...(plan.extra ?? {}), kind: plan.kind, style: plan.style, sill: under.kind === 'window' ? 0 : under.sill };
+    const o: Opening = { ...clone(under), ...(plan.extra ?? {}), kind: plan.kind, style: plan.style, sill: plan.kind === 'door' ? 0 : under.sill };
     if (o.kind === 'door' && under.kind !== 'door') {
       if (side < 0) o.swingRight = true;
       else delete o.swingRight;

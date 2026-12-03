@@ -16,7 +16,7 @@
 
 import { samePoint, type Vec2 } from '../../core/geometry';
 import { copyMaterialOverrides, newId, nonExteriorWallKinds, requestWallMerge, restackLevels, type Level, type PlanData, type PlanStore, type Room, type Wall } from '../../core/model';
-import { roomKind } from '../../core/registry';
+import { roomKind, wallKindOf } from '../../core/registry';
 import { faceSpans, paintedFace, parseSection, type FaceSpan, type WallSide } from '../rooms/faces';
 
 /** "Floor 3" style names (renumbered automatically); anything else was named by hand. */
@@ -152,8 +152,8 @@ function copyWalls(d: PlanData, walls: ExteriorPart[], levelId: string, height: 
     // Painted faces (siding outside, paint inside) carry over to the new floor, as the sides of the copy.
     copyMaterialOverrides(d, w.id, id);
     if (faces) {
+      for (const k of Object.keys(d.materials)) if (parseSection(k)?.wallId === id) delete d.materials[k];
       for (const side of ['left', 'right'] as const) {
-        for (const k of Object.keys(d.materials)) if (parseSection(k)?.wallId === id) delete d.materials[k];
         const m = faces[side];
         if (m) d.materials[`${id}:${side}`] = m;
         else delete d.materials[`${id}:${side}`];
@@ -251,6 +251,8 @@ export function setCeilingHeight(d: PlanData, levelId: string, height: number): 
   l.height = Math.round(height * 1000) / 1000;
   for (const w of d.walls) {
     if (w.levelId !== l.id || Math.abs(w.height - old) > 1e-6) continue;
+    const k = wallKindOf(w);
+    if (k.boundsRooms === false || (k.hostsOpenings === false && k.exterior === false)) continue;
     if (typeof w.heightB === 'number' && Math.abs(w.heightB - old) > 1e-6) continue;
     w.height = l.height;
     if (typeof w.heightB === 'number') w.heightB = l.height;

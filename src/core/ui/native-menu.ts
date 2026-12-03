@@ -62,10 +62,13 @@ export class NativeMenuBridge {
     app.editor.onToolChange(soon);
     app.prefs.onChange(soon);
     for (const reg of [commands, tools, toolGroups, sidePanels, workspaceViews]) reg.onChange(soon);
+    app.views?.onChange(soon);
     window.addEventListener('focus', soon);
-    // Layout switches, 3D modes, view tabs... have no common event: poll
-    // cheaply as well (a template is only sent when something changed).
-    window.setInterval(() => this.refresh(), 700);
+    // Catch 3D mode / layout states that have no direct event, skipping hidden tabs and active drags.
+    window.setInterval(() => {
+      if ((typeof document !== 'undefined' && document.hidden) || this.app.store.previewing) return;
+      this.refresh();
+    }, 700);
   }
 
   /** Debounced refresh. */
@@ -80,16 +83,17 @@ export class NativeMenuBridge {
     let template: NativeItem[];
     try {
       const resolved = resolveMenus(this.app, this.env);
-      template = toNativeTemplate(resolved.tops, (svg, pressed) => this.icons.get(svg, pressed));
+      const color = iconColor();
+      template = toNativeTemplate(resolved.tops, (svg, pressed) => this.icons.get(svg, pressed, color));
       this.actions = resolved.actions;
     } catch (err) {
       console.error('Building the native menu failed', err);
       return;
     }
     if (isDialogOpen()) template = disabledTemplate(template);
-    const text = JSON.stringify(template);
-    if (text === this.last && !force) return;
-    this.last = text;
+    const sig = templateSignature(template, this.icons);
+    if (sig === this.last && !force) return;
+    this.last = sig;
     this.api.set(template);
   }
 
@@ -117,22 +121,56 @@ export class NativeMenuBridge {
   }
 }
 
+/** Compact digest of a menu template that replaces multi-KB PNG data URLs with integer ids. */
+function templateSignature(items: NativeItem[], icons: IconRasterizer): string {
+  const parts: string[] = [];
+  const walk = (list: NativeItem[]): void => {
+    parts.push('[');
+    for (const it of list) {
+      if (it.type === 'separator') {
+        parts.push('|');
+        continue;
+      }
+      parts.push(
+        `${it.type ?? ''}\0${it.id ?? ''}\0${it.label ?? ''}\0${it.role ?? ''}\0${it.accelerator ?? ''}\0${it.enabled === false ? 0 : 1}\0${it.checked ? 1 : 0}\0${it.icon ? icons.idOf(it.icon) : 0};`,
+      );
+      if (it.submenu) walk(it.submenu);
+    }
+    parts.push(']');
+  };
+  walk(items);
+  return parts.join('');
+}
+
 /** Renders SVG icons to 32×32 PNG data URLs (16 px at 2x) for native menus. */
 class IconRasterizer {
   private cache = new Map<string, string | null>();
+  private urlIds = new Map<string, number>();
+  private nextUrlId = 1;
 
   constructor(private onReady: () => void) {}
 
-  get(svg: string, pressed = false): string | undefined {
+  idOf(url: string): number {
+    let id = this.urlIds.get(url);
+    if (id === undefined) {
+      id = this.nextUrlId++;
+      this.urlIds.set(url, id);
+    }
+    return id;
+  }
+
+  get(svg: string, pressed = false, color = iconColor()): string | undefined {
     if (!svg.trim().startsWith('<svg')) return undefined;
-    const color = iconColor();
     const key = `${color}|${pressed ? 1 : 0}|${svg}`;
     const hit = this.cache.get(key);
     if (hit !== undefined) return hit ?? undefined;
     this.cache.set(key, null);
     void this.render(resolveCssVars(svg), color, pressed).then((url) => {
       this.cache.set(key, url);
-      if (url) this.onReady();
+      if (url) {
+        this.idOf(url);
+        this.onReady();
+      }
     });
     return undefined;
   }

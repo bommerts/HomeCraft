@@ -157,12 +157,26 @@ export function linkedState(app: App, it: LinkedItem, request = false): LinkedSt
   return { result: r, stale: !!r && (stale || !sigOk), pending: queue.has(it.id) };
 }
 
+const MAX_LINKED_CACHE = 48;
+
 function generate(app: App, it: LinkedItem): LinkedResult | null {
   const spec = specFor(app, it);
   const res = spec.make();
   res.sig = spec.sig;
   res.rev = modelRev();
+  cache.delete(it.id);
   cache.set(it.id, res);
+  if (cache.size > MAX_LINKED_CACHE) {
+    // First prune items that no longer exist in the layout, then evict oldest LRU entries.
+    for (const k of [...cache.keys()]) {
+      if (k !== it.id && !findLinked(app, k)) cache.delete(k);
+    }
+    while (cache.size > MAX_LINKED_CACHE) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
   return res;
 }
 

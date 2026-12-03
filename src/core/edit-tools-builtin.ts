@@ -13,6 +13,7 @@ import { add, closestOnSegment, dist, dot, norm, pointInPolygon, scale, sub, v, 
 import { splitWall, type Wall } from './model';
 import { commands, entityTypes, registerTool, type DragSession, type ToolPointer } from './registry';
 import { translateDrag } from './plan-handles';
+import { layerOverride } from './plan-layers';
 import { parseAngle, parseLength, formatLength } from './units';
 import { editPrefs } from './view-colors';
 import { sectionsFor } from './ui/panels';
@@ -49,8 +50,10 @@ function unionBounds(list: (Bounds | null)[]): Bounds | null {
 
 const centerOf = (b: Bounds): Vec2 => v((b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2);
 
-/** Layers the entity is drawn on (the `layerOf` hook, else its prims' layers). */
+/** Layers the entity is drawn on (per-object override first, else `layerOf`, else its prims' layers). */
 export function layersOf(app: App, r: EntityRef): string[] {
+  const over = layerOverride(app.store.data, r);
+  if (over) return [over];
   const t = entityTypes.get(r.type);
   try {
     const l = t?.layerOf?.(app, r.id);
@@ -117,12 +120,13 @@ function copyDrag(app: App, start: Vec2): DragSession | null {
     .map((r) => {
       try {
         const data = entityTypes.get(r.type)!.copy!(app, r.id, sel);
-        return data === null || data === undefined ? null : { type: r.type, data: JSON.parse(JSON.stringify(data)) as unknown };
+        if (data === null || data === undefined) return null;
+        return { type: r.type, data: JSON.parse(JSON.stringify(data)) as unknown, layer: layerOverride(app.store.data, r) };
       } catch {
         return null;
       }
     })
-    .filter((x): x is { type: string; data: unknown } => !!x);
+    .filter((x): x is { type: string; data: unknown; layer: string | undefined } => !!x);
   if (!items.length) return null;
   // The selection moves as a Move handle drag does (from where it was, whatever the way); the copies stay behind.
   const drag = translateDrag(app, app.editor.withFollowers(sel).filter((r) => has(r, 'translate')), start);
@@ -132,7 +136,10 @@ function copyDrag(app: App, start: Vec2): DragSession | null {
     end: () => {
       if (!drag.delta.x && !drag.delta.y) return;
       const d = app.store.data;
-      for (const it of items) entityTypes.get(it.type)?.paste?.(d, JSON.parse(JSON.stringify(it.data)), levelId, v(0, 0));
+      for (const it of items) {
+        const id = entityTypes.get(it.type)?.paste?.(d, JSON.parse(JSON.stringify(it.data)), levelId, v(0, 0));
+        if (id && it.layer) (d.objectLayers ??= {})[`${it.type}:${id}`] = it.layer;
+      }
       if (copyMode === 'once') setTimeout(() => setCopyMode('off'), 0);
     },
   };
@@ -220,9 +227,9 @@ async function transformDialog(app: App, refs: EntityRef[]): Promise<void> {
   }
   const items = refs
     .filter((r) => has(r, 'copy'))
-    .map((r) => ({ type: r.type, data: entityTypes.get(r.type)!.copy!(app, r.id, refs) }))
+    .map((r) => ({ type: r.type, data: entityTypes.get(r.type)!.copy!(app, r.id, refs), layer: layerOverride(app.store.data, r) }))
     .filter((it) => it.data !== null && it.data !== undefined)
-    .map((it) => ({ type: it.type, json: JSON.stringify(it.data) }));
+    .map((it) => ({ type: it.type, json: JSON.stringify(it.data), layer: it.layer }));
   const created: EntityRef[] = [];
   app.store.commit((d) => {
     for (let i = 1; i <= copies; i++) {
@@ -231,6 +238,7 @@ async function transformDialog(app: App, refs: EntityRef[]): Promise<void> {
         const t = entityTypes.get(it.type);
         const id = t?.paste?.(d, JSON.parse(it.json), app.levelId, off);
         if (!id) continue;
+        if (it.layer) (d.objectLayers ??= {})[`${it.type}:${id}`] = it.layer;
         if (angle && t?.rotate) t.rotate(d, id, angle * i, add(center, off));
         created.push({ type: it.type, id });
       }

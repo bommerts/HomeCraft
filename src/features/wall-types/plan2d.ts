@@ -40,7 +40,12 @@ export function drawWallLayers(app: App, d: DrawingBuilder, level: Level, opts: 
   if (!data.wallTypes?.length) return;
   const walls = app.store.wallsOn(level.id);
   const outlines = app.store.outlines(level.id);
-  const openings = app.store.openingsOn(level.id);
+  const openingsByWall = new Map<string, ReturnType<typeof app.store.openingsOn>>();
+  for (const o of app.store.openingsOn(level.id)) {
+    let list = openingsByWall.get(o.wallId);
+    if (!list) openingsByWall.set(o.wallId, (list = []));
+    list.push(o);
+  }
   const px = 1 / Math.max(opts.zoom, 1e-3);
   let lowers: Map<string, WallOutline> | null = null;
   d.with({ layer: 'wall-layers', ref: null }, () => {
@@ -48,7 +53,7 @@ export function drawWallLayers(app: App, d: DrawingBuilder, level: Level, opts: 
       const t = findType(data, w.typeId);
       const outline = outlines.get(w.id);
       if (!t || !outline || !isLayeredWall(w) || typeThickness(t) <= 0) continue;
-      const own = openings.filter((o) => o.wallId === w.id);
+      const own = openingsByWall.get(w.id) ?? [];
       const { u, n, L } = frameOf(w);
       const tees = teeCuts(app, w, w.thickness / 2, (stem) => stem.thickness / 2);
       const pieces = solidPieces(w, outline, gapsOf(L, own));
@@ -120,8 +125,9 @@ function teeCuts(app: App, w: Wall, h: number, halfOf: (stem: Wall) => number): 
     const cos = v.x * u.x + v.y * u.y;
     const sin = (t.side === 'left' ? 1 : -1) * (v.x * n.x + v.y * n.y);
     const half = halfOf(stem);
-    const mid = sin > 1e-3 ? t.s + (h * cos) / sin : t.s;
-    const k = sin > 1e-3 ? 1 / sin : 1;
+    const s = Math.max(sin, 0.1);
+    const mid = sin > 1e-3 ? t.s + (h * cos) / s : t.s;
+    const k = sin > 1e-3 ? 1 / s : 1;
     const cover: [number, number] = [mid - half * k, mid + half * k];
     let cut = out.find((c) => Math.abs(c.s - t.s) < POINT_EPS);
     if (!cut) out.push((cut = { s: t.s, h, left: [t.s, t.s], right: [t.s, t.s], sides: new Set() }));
@@ -134,8 +140,8 @@ function teeCuts(app: App, w: Wall, h: number, halfOf: (stem: Wall) => number): 
 
 /** The range along the wall a joint takes on the line `o` off the wall's line (null: none). */
 function cutAt(c: TeeCut, o: number): [number, number] | null {
-  if (o <= -c.h || o >= c.h) return null;
-  const f = (o + c.h) / (2 * c.h);
+  if (c.h <= 0 || o < -c.h - 1e-6 || o > c.h + 1e-6) return null;
+  const f = Math.min(1, Math.max(0, (o + c.h) / (2 * c.h)));
   return [c.right[0] + (c.left[0] - c.right[0]) * f, c.right[1] + (c.left[1] - c.right[1]) * f];
 }
 

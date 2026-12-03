@@ -464,6 +464,8 @@ const HEADER_KEYS: Record<string, keyof PriceRow> = {
  * waste, notes]). A header row is recognised by its names; without one the
  * columns are taken in that order. Returns plan.costs entries by code.
  */
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function parsePriceListCSV(text: string): { entries: Record<string, CostEntry>; count: number; skipped: number } {
   const rows = parseDelimited(text);
   const entries: Record<string, CostEntry> = {};
@@ -495,7 +497,7 @@ export function parsePriceListCSV(text: string): { entries: Record<string, CostE
         if (n !== null) e[k] = n;
       }
     });
-    if (!code || (e.unitCost === undefined && e.labor === undefined && e.equipment === undefined && e.markup === undefined && e.waste === undefined && !e.notes && !e.supplier && !e.manufacturer)) {
+    if (!code || FORBIDDEN_KEYS.has(code) || (e.unitCost === undefined && e.labor === undefined && e.equipment === undefined && e.markup === undefined && e.waste === undefined && !e.notes && !e.supplier && !e.manufacturer)) {
       skipped += 1;
       continue;
     }

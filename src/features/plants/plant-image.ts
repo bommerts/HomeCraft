@@ -41,7 +41,11 @@ export function plantPicture(sp: Species, aspect: number, variant: number, mats:
   const a = Math.max(0.15, Math.min(6, Math.round(aspect * 8) / 8));
   const key = `${sp.id}|${a}|${variant}|${mats.trunk}|${mats.foliage}|${mats.flowers}|${opts.bare ? 1 : 0}|${opts.noFlowers ? 1 : 0}`;
   const hit = pictures.get(key);
-  if (hit) return hit;
+  if (hit) {
+    pictures.delete(key);
+    pictures.set(key, hit);
+    return hit;
+  }
   const r = rendererFor();
   if (!r) return null;
   const W = 100;
@@ -95,11 +99,8 @@ export function plantPicture(sp: Species, aspect: number, variant: number, mats:
   const pic = { canvas, texture, material, depth };
   pictures.set(key, pic);
   if (pictures.size > 300) {
+    // Only drop from cache without disposing immediately in case a live scene mesh still binds the texture.
     const first = pictures.keys().next().value!;
-    const old = pictures.get(first)!;
-    old.texture.dispose();
-    old.material.dispose();
-    old.depth.dispose();
     pictures.delete(first);
   }
   return pic;

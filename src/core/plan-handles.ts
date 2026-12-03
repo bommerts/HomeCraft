@@ -17,7 +17,7 @@
 import type { App } from './app';
 import type { EntityRef } from './drawing';
 import { add, dist, dot, norm, perp, scale, sub, teePoints, v, type Vec2 } from './geometry';
-import { clampOpening, wallDir, wallLength, type PlanData } from './model';
+import { clampOpening, isNonHistoryKey, wallDir, wallLength, type PlanData } from './model';
 import { entityTypes, type DragSession, type Handle } from './registry';
 
 /** A handle as the editor draws it: Chief's role decides its shape and pointer. */
@@ -80,10 +80,12 @@ export function hideStacked<T extends Pick<PlanHandle, 'kind' | 'secondary'>>(it
  */
 export function resizeSpan(fixed: number, s: number, lo: number, hi: number, minWidth = 12): { offset: number; width: number } {
   const dir = s >= fixed ? 1 : -1;
+  const avail = Math.max(0, dir > 0 ? hi - fixed : fixed - lo);
+  const minW = Math.min(minWidth, avail);
   let end = Math.round(s);
-  if (dir > 0) end = Math.min(hi, Math.max(fixed + minWidth, end));
-  else end = Math.max(lo, Math.min(fixed - minWidth, end));
-  const width = Math.max(minWidth, Math.abs(end - fixed));
+  if (dir > 0) end = Math.min(hi, Math.max(fixed + minW, end));
+  else end = Math.max(lo, Math.min(fixed - minW, end));
+  const width = Math.max(minW, Math.abs(end - fixed));
   return { offset: (end + fixed) / 2, width };
 }
 
@@ -197,12 +199,13 @@ handleProviders.set('opening', (app, id) => {
       drag: (a) => {
         const o0 = a.store.opening(id)!;
         const fixed = o0.offset - (sign * o0.width) / 2;
+        // Walls and neighbor openings stay static during a single opening resize drag: compute limits once.
+        const lim = openingLimits(a.store.data, id);
         return {
           move(p) {
             const d = a.store.data;
             const x = d.openings.find((q) => q.id === id);
             const xw = x && d.walls.find((q) => q.id === x.wallId);
-            const lim = openingLimits(d, id);
             if (!x || !xw || !lim) return;
             const s = dot(sub(p, xw.a), norm(sub(xw.b, xw.a)));
             // Whole inches from the stretch's start (a T-junction), as from the end of a piece split there.
@@ -324,6 +327,7 @@ export function translateDrag(app: App, refs: EntityRef[], start: Vec2): DragSes
   const since = store.revision;
   const base = new Map<string, string>();
   for (const [k, val] of Object.entries(store.data)) {
+    if (isNonHistoryKey(k)) continue;
     const json = JSON.stringify(val);
     if (json !== undefined) base.set(k, json);
   }
@@ -342,6 +346,7 @@ export function translateDrag(app: App, refs: EntityRef[], start: Vec2): DragSes
       const changed = store.changedKeysSince(since);
       const keys = changed === 'all' ? new Set([...base.keys(), ...Object.keys(d)]) : changed;
       for (const k of keys) {
+        if (isNonHistoryKey(k)) continue;
         const json = base.get(k);
         if (json === undefined) delete d[k];
         else if (changed !== 'all' || JSON.stringify(d[k]) !== json) d[k] = JSON.parse(json);

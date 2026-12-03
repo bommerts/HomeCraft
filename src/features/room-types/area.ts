@@ -3,7 +3,7 @@
 // room function. Works on a PlanStore (no DOM), unit-tested.
 
 import type { PlanStore, Room } from '../../core/model';
-import { roomKind, roomTypes, type RoomKind } from '../../core/registry';
+import { roomKind, roomTypes, wallKindOf, type RoomKind } from '../../core/registry';
 import { wallTopAt } from '../rooms/faces';
 import { roomFrame, standardArea, formatRoomDims } from './labels';
 import { planType } from './types';
@@ -13,7 +13,10 @@ export function roomWallHeight(store: PlanStore, room: Room): number {
   const hs: number[] = [];
   for (const e of room.edges) {
     const w = store.wall(e.wallId);
-    if (w && typeof w.height === 'number') hs.push(wallTopAt(w, e.s0));
+    if (!w || typeof w.height !== 'number') continue;
+    const k = wallKindOf(w);
+    if (k.hostsOpenings === false && k.exterior === false) continue;
+    hs.push(wallTopAt(w, e.s0));
   }
   return hs.length ? Math.min(...hs) : store.level(room.levelId)?.height ?? 96;
 }

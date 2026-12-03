@@ -117,9 +117,9 @@ export function bowThrough(a: Vec2, b: Vec2, m: Vec2): number {
 }
 
 /** Length of a wire along its arc, in inches (0 if an end is missing). */
-export function wireLength(d: PlanData, w: Wire): number {
-  const a = d.objects.find((o) => o.id === w.from);
-  const b = d.objects.find((o) => o.id === w.to);
+export function wireLength(d: PlanData, w: Wire, from?: PlacedObject, to?: PlacedObject): number {
+  const a = from ?? d.objects.find((o) => o.id === w.from);
+  const b = to ?? d.objects.find((o) => o.id === w.to);
   return a && b ? polylineLength(wireCurve(anchorOf(a), anchorOf(b), wireBow(d, w))) : 0;
 }
 
@@ -200,15 +200,27 @@ export function wiresAt(d: PlanData, objectId: string): Wire[] {
   return wiresOf(d).filter((w) => w.from === objectId || w.to === objectId);
 }
 
+let cachedDevicePrims: { primsRef: App['editor']['prims'] | null; rev: number; list: App['editor']['prims'] } = {
+  primsRef: null,
+  rev: -1,
+  list: [],
+};
+
 /** The connectable device under plan point p on the current level (by its plan symbol). */
 export function deviceAt(app: App, p: Vec2): string | null {
   const zoom = app.editor.zoom;
-  const prims = app.editor.prims.filter((pr) => {
-    if (pr.ref?.type !== 'object') return false;
-    const o = app.store.object(pr.ref.id);
-    return !!o && connectable(o);
-  });
-  const hit = hitTest(prims, p, 5 / zoom, zoom);
+  if (cachedDevicePrims.primsRef !== app.editor.prims || cachedDevicePrims.rev !== app.store.revision) {
+    cachedDevicePrims = {
+      primsRef: app.editor.prims,
+      rev: app.store.revision,
+      list: app.editor.prims.filter((pr) => {
+        if (pr.ref?.type !== 'object') return false;
+        const o = app.store.object(pr.ref.id);
+        return !!o && connectable(o);
+      }),
+    };
+  }
+  const hit = hitTest(cachedDevicePrims.list, p, 5 / zoom, zoom);
   if (hit?.ref) return hit.ref.id;
   let best: string | null = null;
   let bestD = 14 / zoom;

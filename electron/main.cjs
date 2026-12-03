@@ -44,10 +44,15 @@ function readState(name, fallback) {
     return fallback;
   }
 }
+const stateWrites = new Map();
 function writeState(name, value) {
-  fs.mkdir(app.getPath('userData'), { recursive: true })
-    .then(() => fs.writeFile(stateFile(name), JSON.stringify(value), 'utf8'))
+  const json = JSON.stringify(value);
+  const prev = stateWrites.get(name) ?? Promise.resolve();
+  const next = prev
+    .then(() => fs.mkdir(app.getPath('userData'), { recursive: true }))
+    .then(() => writeFileAtomic(fs, stateFile(name), json))
     .catch(() => {});
+  stateWrites.set(name, next);
 }
 
 let knownPlans = null; // Set of resolved paths
@@ -141,7 +146,16 @@ function createWindow() {
   const wcId = win.webContents.id;
 
   let shown = false;
+  let readyTimer = null;
+  let fallbackTimer = null;
+  const clearShowTimers = () => {
+    clearTimeout(readyTimer);
+    clearTimeout(fallbackTimer);
+    readyTimer = null;
+    fallbackTimer = null;
+  };
   const show = () => {
+    clearShowTimers();
     if (shown || win.isDestroyed() || KEEP_HIDDEN) return;
     shown = true;
     if (placed?.maximized) win.maximize();
@@ -149,8 +163,10 @@ function createWindow() {
   };
   win.__showWhenReady = show;
   // Fallbacks: a page that never sends its menu (an error during start-up) still appears.
-  win.once('ready-to-show', () => setTimeout(show, 1500));
-  setTimeout(show, 8000);
+  win.once('ready-to-show', () => {
+    if (!shown) readyTimer = setTimeout(show, 1500);
+  });
+  fallbackTimer = setTimeout(show, 8000);
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) win.loadURL(devUrl);
@@ -192,6 +208,7 @@ function createWindow() {
     capture();
   });
   win.on('closed', () => {
+    clearShowTimers();
     clearTimeout(placeTimer);
     writePlacement(lastPlacement, true);
     docStates.delete(wcId);
@@ -217,8 +234,8 @@ function createWindow() {
       detail: "Your changes will be lost if you don't save them.",
     });
     if (choice === 1) {
-      // Don't Save: the work is discarded on purpose, so its Auto Save file goes too.
-      if (st.key) void removeAutosave(st.key);
+      // Don't Save: remove the Auto Save file synchronously before unload exits the process.
+      if (st.key) removeAutosaveSync(st.key);
       event.preventDefault();
     } else if (choice === 0) {
       // Save: the page saves (Save As for an untitled plan), then asks to finish closing.
@@ -335,12 +352,13 @@ async function archivePrevious(filePath, mode) {
 
 ipcMain.handle('plan:save', async (event, { text, suggestedPath, saveAs, archive }) => {
   if (typeof text !== 'string') throw new Error('Nothing to save.');
-  let filePath = saveAs ? null : suggestedPath;
+  const candidate = !saveAs && typeof suggestedPath === 'string' && suggestedPath ? path.resolve(suggestedPath) : null;
+  let filePath = candidate && path.extname(candidate).toLowerCase() === '.house' && knownPlanSet().has(candidate) ? candidate : null;
   if (!filePath) {
     const win = BrowserWindow.fromWebContents(event.sender);
     const result = await dialog.showSaveDialog(win, {
       title: 'Save Plan',
-      defaultPath: suggestedPath || 'My House.house',
+      defaultPath: (typeof suggestedPath === 'string' && suggestedPath) || 'My House.house',
       filters: FILTERS,
     });
     if (result.canceled || !result.filePath) return null;
@@ -469,6 +487,49 @@ function saveAutosaveIndex() {
   return indexWrite;
 }
 
+const MAX_AUTOSAVE_ENTRIES = 30;
+let autosaveOp = Promise.resolve();
+function queueAutosave(fn) {
+  const run = autosaveOp.then(fn, fn);
+  autosaveOp = run.catch(() => {});
+  return run;
+}
+
+function removeAutosaveSync(key) {
+  try {
+    let entries;
+    if (autosaveIndex) {
+      const e = autosaveIndex.get(key);
+      if (!e) return;
+      autosaveIndex.delete(key);
+      fsSync.rmSync(path.join(autosaveDir(), e.file), { force: true });
+      entries = [...autosaveIndex.values()];
+    } else {
+      const raw = JSON.parse(fsSync.readFileSync(autosaveIndexFile(), 'utf8'));
+      if (!Array.isArray(raw)) return;
+      const e = raw.find((x) => x && x.key === key && typeof x.file === 'string');
+      if (!e) return;
+      fsSync.rmSync(path.join(autosaveDir(), e.file), { force: true });
+      entries = raw.filter((x) => x && x.key !== key);
+    }
+    fsSync.writeFileSync(autosaveIndexFile(), JSON.stringify(entries), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+
+async function trimAutosaves(index) {
+  if (index.size <= MAX_AUTOSAVE_ENTRIES) return;
+  const live = new Set(liveSessions.values());
+  const stale = [...index.values()].filter((e) => !live.has(e.session)).sort((a, b) => (a.time || 0) - (b.time || 0));
+  const dropCount = Math.min(stale.length, index.size - MAX_AUTOSAVE_ENTRIES);
+  for (let i = 0; i < dropCount; i++) {
+    const e = stale[i];
+    index.delete(e.key);
+    await fs.rm(path.join(autosaveDir(), e.file), { force: true }).catch(() => {});
+  }
+}
+
 async function removeAutosave(key) {
   const index = await loadAutosaveIndex();
   const e = index.get(key);
@@ -478,59 +539,70 @@ async function removeAutosave(key) {
   await saveAutosaveIndex();
 }
 
-ipcMain.handle('autosave:write', async (event, entry) => {
-  const { key, session, name, path: planPath, text } = entry || {};
-  if (typeof key !== 'string' || typeof text !== 'string') throw new Error('Bad auto save.');
-  const index = await loadAutosaveIndex();
-  const file = `${safeKey(key)}_auto_save.house`;
-  await fs.mkdir(autosaveDir(), { recursive: true });
-  await writeFileAtomic(fs, path.join(autosaveDir(), file), text);
-  if (typeof session === 'string') liveSessions.set(event.sender.id, session);
-  index.set(key, {
-    key,
-    file,
-    session: typeof session === 'string' ? session : '',
-    name: typeof name === 'string' ? name.slice(0, 260) : 'Untitled',
-    path: typeof planPath === 'string' ? planPath : null,
-    time: Date.now(),
-    size: Buffer.byteLength(text, 'utf8'),
-  });
-  await saveAutosaveIndex();
-  return true;
-});
+ipcMain.handle('autosave:write', (event, entry) =>
+  queueAutosave(async () => {
+    const { key, session, name, path: planPath, text } = entry || {};
+    if (typeof key !== 'string' || typeof text !== 'string') throw new Error('Bad auto save.');
+    const index = await loadAutosaveIndex();
+    const file = `${safeKey(key)}_auto_save.house`;
+    await fs.mkdir(autosaveDir(), { recursive: true });
+    await writeFileAtomic(fs, path.join(autosaveDir(), file), text);
+    if (typeof session === 'string') liveSessions.set(event.sender.id, session);
+    index.set(key, {
+      key,
+      file,
+      session: typeof session === 'string' ? session : '',
+      name: typeof name === 'string' ? name.slice(0, 260) : 'Untitled',
+      path: typeof planPath === 'string' ? planPath : null,
+      time: Date.now(),
+      size: Buffer.byteLength(text, 'utf8'),
+    });
+    await trimAutosaves(index);
+    await saveAutosaveIndex();
+    return true;
+  }),
+);
 
-ipcMain.handle('autosave:list', async () => {
-  const index = await loadAutosaveIndex();
-  const live = new Set(liveSessions.values());
-  return [...index.values()].map((e) => ({ ...e, live: live.has(e.session) }));
-});
+ipcMain.handle('autosave:list', () =>
+  queueAutosave(async () => {
+    const index = await loadAutosaveIndex();
+    const live = new Set(liveSessions.values());
+    return [...index.values()].map((e) => ({ ...e, live: live.has(e.session) }));
+  }),
+);
 
-ipcMain.handle('autosave:read', async (_event, key) => {
-  const index = await loadAutosaveIndex();
-  const e = typeof key === 'string' ? index.get(key) : undefined;
-  if (!e) return null;
-  try {
-    return await fs.readFile(path.join(autosaveDir(), e.file), 'utf8');
-  } catch {
-    return null;
-  }
-});
+ipcMain.handle('autosave:read', (_event, key) =>
+  queueAutosave(async () => {
+    const index = await loadAutosaveIndex();
+    const e = typeof key === 'string' ? index.get(key) : undefined;
+    if (!e) return null;
+    try {
+      return await fs.readFile(path.join(autosaveDir(), e.file), 'utf8');
+    } catch {
+      return null;
+    }
+  }),
+);
 
-ipcMain.handle('autosave:remove', async (_event, key) => {
-  if (typeof key === 'string') await removeAutosave(key);
-  return true;
-});
+ipcMain.handle('autosave:remove', (_event, key) =>
+  queueAutosave(async () => {
+    if (typeof key === 'string') await removeAutosave(key);
+    return true;
+  }),
+);
 
 // Recovering an Auto Save file makes it the open document's (the entry moves to the page's session).
-ipcMain.handle('autosave:claim', async (event, { key, session }) => {
-  const index = await loadAutosaveIndex();
-  const e = typeof key === 'string' ? index.get(key) : undefined;
-  if (!e || typeof session !== 'string') return false;
-  e.session = session;
-  liveSessions.set(event.sender.id, session);
-  await saveAutosaveIndex();
-  return true;
-});
+ipcMain.handle('autosave:claim', (event, { key, session }) =>
+  queueAutosave(async () => {
+    const index = await loadAutosaveIndex();
+    const e = typeof key === 'string' ? index.get(key) : undefined;
+    if (!e || typeof session !== 'string') return false;
+    e.session = session;
+    liveSessions.set(event.sender.id, session);
+    await saveAutosaveIndex();
+    return true;
+  }),
+);
 
 function cleanFilters(filters) {
   if (!Array.isArray(filters) || filters.length === 0) return [{ name: 'All files', extensions: ['*'] }];
@@ -724,19 +796,38 @@ function cleanMenuItems(items, send, budget, depth = 0) {
   return out;
 }
 
-/** The page's template without enabled/checked: when this is unchanged, states are patched in place. */
-function menuStructure(items) {
-  return JSON.stringify(items, (key, value) => (key === 'enabled' || key === 'checked' ? undefined : value));
+/** Compare two raw menu item trees ignoring enabled/checked, without stringifying icons. */
+function sameMenuStructure(a, b, depth = 0) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || depth > 8) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (!x || !y || typeof x !== 'object' || typeof y !== 'object') return false;
+    if (x.type !== y.type || x.id !== y.id || x.label !== y.label || x.role !== y.role || x.accelerator !== y.accelerator || x.icon !== y.icon) {
+      return false;
+    }
+    if (x.type === 'submenu' && !sameMenuStructure(x.submenu, y.submenu, depth + 1)) return false;
+  }
+  return true;
 }
 
-function patchMenuStates(menu, items) {
+function patchRawMenuStates(menu, items, budget = { n: 0 }, depth = 0) {
+  if (!Array.isArray(items) || depth > 8) return;
   for (const it of items) {
-    if (it.submenu) patchMenuStates(menu, it.submenu);
-    if (!it.id) continue;
-    const mi = menu.getMenuItemById(it.id);
+    if (!it || typeof it !== 'object' || ++budget.n > MENU_ITEM_LIMIT) break;
+    if (it.type === 'separator' || it.role === 'quit') continue;
+    if (it.type === 'submenu') patchRawMenuStates(menu, it.submenu, budget, depth + 1);
+    const id = String(it.id ?? '').slice(0, 500);
+    if (!id) continue;
+    const mi = menu.getMenuItemById(id);
     if (!mi) continue;
-    if (mi.enabled !== it.enabled) mi.enabled = it.enabled;
-    if (it.type === 'checkbox' && mi.checked !== it.checked) mi.checked = it.checked;
+    const enabled = it.enabled !== false;
+    if (mi.enabled !== enabled) mi.enabled = enabled;
+    if (it.type === 'checkbox') {
+      const checked = !!it.checked;
+      if (mi.checked !== checked) mi.checked = checked;
+    }
   }
 }
 
@@ -762,16 +853,15 @@ function macAppMenu(send) {
 ipcMain.on('menu:set', (event, items) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win || win.isDestroyed() || !Array.isArray(items)) return;
+  const current = windowMenus.get(win);
+  if (current && sameMenuStructure(current.items, items)) {
+    patchRawMenuStates(current.menu, items);
+    return;
+  }
   const send = (id) => {
     if (!win.isDestroyed()) win.webContents.send('menu:invoke', id);
   };
   const template = cleanMenuItems(items, send, { n: 0 });
-  const structure = menuStructure(items);
-  const current = windowMenus.get(win);
-  if (current && current.structure === structure) {
-    patchMenuStates(current.menu, template);
-    return;
-  }
   const menu = Menu.buildFromTemplate(IS_MAC ? [macAppMenu(send), ...template] : template);
   // Ask the page for fresh enabled/checked states whenever a menu opens.
   const willShow = () => {
@@ -781,7 +871,7 @@ ipcMain.on('menu:set', (event, items) => {
   for (const top of menu.items) top.submenu?.on('menu-will-show', willShow);
   if (IS_MAC) Menu.setApplicationMenu(menu);
   else win.setMenu(menu);
-  windowMenus.set(win, { structure, menu });
+  windowMenus.set(win, { items, menu });
   // The page is built and its menu bar is in place: show the window now (see createWindow).
   win.__showWhenReady?.();
 });

@@ -24,6 +24,8 @@ export function fixAxis(dim: Dimension): void {
     dim.kind = 'linear';
     dim.dir = Math.round(Math.atan2(u.y, u.x) * 1e6) / 1e6;
   }
+  const nu = measureAxis(dim.kind, dim.a, dim.b, dim.dir);
+  if (dot(u, nu) < 0) dim.offset = -dim.offset;
 }
 
 function padded<T>(list: (T | null)[] | undefined, n: number): (T | null)[] {

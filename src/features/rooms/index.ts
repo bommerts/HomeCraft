@@ -777,7 +777,6 @@ export interface DividerCeiling {
  */
 export function dividerCeilings(app: App, levelId: string): DividerCeiling[] {
   const store = app.store;
-  const rooms = store.rooms(levelId);
   const outlines = store.outlines(levelId);
   const out: DividerCeiling[] = [];
   for (const w of store.wallsOn(levelId)) {
@@ -790,8 +789,8 @@ export function dividerCeilings(app: App, levelId: string): DividerCeiling[] {
     const stretches = store.wallStretches(levelId).get(w.id) ?? [];
     stretches.forEach((st, i) => {
       let best: { room: Room; h: number } | null = null;
-      for (const r of rooms) {
-        if (!r.edges.some((e) => e.wallId === w.id && e.s0 < st.s1 - 1e-6 && e.s1 > st.s0 + 1e-6)) continue;
+      for (const r of [st.left, st.right]) {
+        if (!r) continue;
         const h = flatCeilingHeight(app, r);
         if (h === null) continue;
         if (!best || h < best.h - 1e-6) best = { room: r, h };

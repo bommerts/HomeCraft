@@ -59,7 +59,8 @@ function model3d(s: PlanStore): Record<string, string> {
     const mesh = o as THREE.Mesh;
     if (!mesh.isMesh) return;
     const slot = String(mesh.userData.surface ?? '').split(':')[1];
-    const g = mesh.geometry.clone().applyMatrix4(mesh.matrixWorld).toNonIndexed();
+    const cloned = mesh.geometry.clone().applyMatrix4(mesh.matrixWorld);
+    const g = cloned.index ? cloned.toNonIndexed() : cloned;
     const pos = g.getAttribute('position');
     let area = 0;
     const a = new THREE.Vector3();

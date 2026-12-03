@@ -8,10 +8,10 @@
 import type { App } from './app';
 import { DrawingBuilder, primBounds, type EntityRef, type Prim } from './drawing';
 import { add, closestOnSegment, cross, dist, dot, lineIntersect, samePoint, sub, v, type Vec2 } from './geometry';
-import { beginFrame, HOVER_COLOR, primsInRect, rankHits, refsCenter, renderPrims, SELECT_COLOR, watchPixelRatio, type Rect, type RenderOptions } from './render2d';
+import { beginFrame, clearRenderImageCache, HOVER_COLOR, primsInRect, rankHits, refsCenter, renderPrims, SELECT_COLOR, watchPixelRatio, type Rect, type RenderOptions } from './render2d';
 import type { PlanData, Wall } from './model';
 import { installPlanHistory } from './plan-history';
-import { applyLayerOverrides, layerOverride, syncUserLayers } from './plan-layers';
+import { applyLayerOverrides, clearDrawnLayers, layerOverride, syncUserLayers } from './plan-layers';
 // --- Agent E: Chief Architect plan look, edit handles and view colours
 import { applyPlanStyle } from './plan-style';
 import { entityCenter, handleCursor, handleProviders, hideStacked, toolCursor, translateDrag, type PlanHandle } from './plan-handles';
@@ -334,9 +334,16 @@ export class PlanEditor {
       this.repeatMove(e);
     });
     window.addEventListener('blur', () => {
+      hold.shift = false;
+      hold.ctrl = false;
+      hold.alt = false;
       hold.s = false;
       // The focus left the window mid-press (Alt+Tab...): its release will not reach the plan.
       if (this.pressing) this.abortPress();
+    });
+    app.store.onLoad(() => {
+      clearDrawnLayers();
+      clearRenderImageCache();
     });
     const loop = (): void => {
       // A hidden plan (a 3D, layout or other tab in front) draws when it shows again.
@@ -547,9 +554,10 @@ export class PlanEditor {
     const print = !!opts.print;
     const zoom = opts.zoom ?? this.zoom;
     const out: Prim[] = [];
-    const run = (lvl: typeof level, ghost: boolean): Prim[] => {
+    const run = (lvl: typeof level, ghost: boolean, style: boolean): Prim[] => {
       const d = new DrawingBuilder();
       for (const dr of drawers.sorted()) {
+        if (dr.id === 'layer-locks') continue;
         try {
           dr.draw(this.app, d, lvl, { ghost, print, zoom });
         } catch (err) {
@@ -559,9 +567,23 @@ export class PlanEditor {
           }
         }
       }
+      // Style against each entity's default layer first (walls/rooms/openings keep their look even on custom layers).
+      const prims = style ? applyPlanStyle(d.prims, { print, wallFill: editPrefs(this.app.prefs).wallFill }) : d.prims;
       // Objects the user put on another layer (Specification > Layer, Layer Painter).
-      applyLayerOverrides(store.data, d.prims);
-      return d.prims;
+      applyLayerOverrides(store.data, prims);
+      // Apply locked-layer stripping after overrides so locks honor the entity's effective layer.
+      if (!ghost && !print) {
+        const locks = (store.data as PlanData & { layerLocks?: Record<string, boolean> }).layerLocks;
+        if (locks) {
+          for (const p of prims) {
+            if (locks[p.layer]) {
+              delete p.ref;
+              delete p.pick;
+            }
+          }
+        }
+      }
+      return prims;
     };
     if (!print) {
       const below = this.referenceLevelFor(levelId);
@@ -570,7 +592,7 @@ export class PlanEditor {
         const key = `${below.id}|${Math.round(Math.log2(zoom) * 4)}|${this.displayEpoch}|${levelSignature(store.data, below.id)}`;
         let prims = this.ghostCache?.key === key ? this.ghostCache.prims : null;
         if (!prims) {
-          prims = run(below, true);
+          prims = run(below, true, false);
           for (const p of prims) {
             delete p.ref;
             delete p.pick;
@@ -585,7 +607,7 @@ export class PlanEditor {
       }
     }
     // Chief's default plan look (white walls with black outlines, no room fill...), for screen and print alike.
-    for (const p of applyPlanStyle(run(level, false), { print, wallFill: editPrefs(this.app.prefs).wallFill })) out.push(p);
+    for (const p of run(level, false, true)) out.push(p);
     const visible = out.filter((p) => this.app.isLayerVisible(p.layer, opts.layerSetId));
     return { prims: visible, ghosts };
   }
@@ -929,7 +951,7 @@ export class PlanEditor {
       console.error(err);
     }
     this.updateStatus();
-    this.requestDraw();
+    if (this.toolId !== 'select' || this.pending || editPrefs(this.app.prefs).crosshairs) this.requestDraw();
   }
 
   private onPointerUp(e: PointerEvent): void {
@@ -1444,10 +1466,8 @@ export class PlanEditor {
     const saved = this.clipboard;
     const savedCount = this.pasteCount;
     if (this.copySelection()) this.paste();
-    if (saved) {
-      this.clipboard = saved;
-      this.pasteCount = savedCount;
-    }
+    this.clipboard = saved;
+    this.pasteCount = savedCount;
   }
 
   cut(): void {
@@ -1755,7 +1775,6 @@ export class PlanEditor {
         return;
       }
       this.hover = null;
-      store.preview(() => {});
     }
     const s = pend.session;
     if (s) store.preview(() => s.move(e.p, e));
@@ -1789,13 +1808,21 @@ export class PlanEditor {
         let refs: EntityRef[];
         if (mode === 'center') {
           const r = pend.rect;
-          const seen = new Set<string>();
-          refs = [];
+          const byRef = new Map<string, { ref: EntityRef; prims: Prim[] }>();
           for (const p of this.prims) {
-            if (!p.ref || seen.has(refKey(p.ref))) continue;
-            seen.add(refKey(p.ref));
-            const c = refsCenter(this.prims, [p.ref]);
-            if (c && c.x >= r.minX && c.x <= r.maxX && c.y >= r.minY && c.y <= r.maxY) refs.push(p.ref);
+            if (!p.ref) continue;
+            const k = refKey(p.ref);
+            let entry = byRef.get(k);
+            if (!entry) byRef.set(k, (entry = { ref: p.ref, prims: [] }));
+            entry.prims.push(p);
+          }
+          refs = [];
+          for (const entry of byRef.values()) {
+            const b = primBounds(entry.prims);
+            if (!b) continue;
+            const cx = (b.minX + b.maxX) / 2;
+            const cy = (b.minY + b.maxY) / 2;
+            if (cx >= r.minX && cx <= r.maxX && cy >= r.minY && cy <= r.maxY) refs.push(entry.ref);
           }
         } else refs = primsInRect(this.prims, pend.rect, mode === 'intersected' ? 'crossing' : 'window', this.zoom);
         // Rooms (pick <= 0) are backgrounds: only take them when fully enclosed.
@@ -1927,9 +1954,10 @@ export class PlanEditor {
         highlightFill: vc.selectionFill,
         highlightFillAlpha: 1,
       };
-      const off = this.scratchCanvas();
+      const hasFill = vc.selectionFillOpacity > 0 && selPrims.some((p) => (p.k === 'poly' || p.k === 'arc') && !!p.fill);
+      const off = hasFill ? this.scratchCanvas() : null;
       const octx = off?.getContext('2d');
-      if (off && octx && vc.selectionFillOpacity > 0) {
+      if (off && octx) {
         octx.setTransform(1, 0, 0, 1, 0, 0);
         octx.clearRect(0, 0, off.width, off.height);
         beginFrame(octx, dpr);

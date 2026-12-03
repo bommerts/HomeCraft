@@ -57,17 +57,21 @@ export function isLayerLocked(app: App, layerId: string): boolean {
 
 export function setLayerLocked(app: App, layerId: string, on: boolean): void {
   const before = app.store.revision;
-  app.store.mutateWithoutHistory((d) => {
-    const locks = { ...(d.layerLocks ?? {}) };
-    if (on) locks[layerId] = true;
-    else delete locks[layerId];
-    d.layerLocks = locks;
-  });
+  app.store.mutateWithoutHistory(
+    (d) => {
+      const locks = { ...(d.layerLocks ?? {}) };
+      if (on) locks[layerId] = true;
+      else delete locks[layerId];
+      d.layerLocks = locks;
+    },
+    ['layerLocks'],
+  );
   app.view3d.acceptRevision(before);
   app.editor.invalidate();
   // Locked objects leave the selection.
   if (on) {
-    const keep = app.selection.filter((r) => !refsOnLayer(app, layerId).has(`${r.type}:${r.id}`));
+    const locked = refsOnLayer(app, layerId);
+    const keep = app.selection.filter((r) => !locked.has(`${r.type}:${r.id}`));
     if (keep.length !== app.selection.length) app.select(keep);
   }
   app.editor.requestDraw();
@@ -539,9 +543,12 @@ class LayersWindow {
     const want = this.selectedRows;
     const byLevel = new Map<string, { type: string; id: string }[]>();
     for (const e of planInventory(app).entities.values()) {
-      if (!e.layers.some((l) => want.has(l))) continue;
-      if (want.size && [...want].every((l) => isLayerLocked(app, l))) continue;
-      for (const lv of e.levels) byLevel.set(lv, [...(byLevel.get(lv) ?? []), e.ref]);
+      if (!e.layers.some((l) => want.has(l) && !isLayerLocked(app, l))) continue;
+      for (const lv of e.levels) {
+        let arr = byLevel.get(lv);
+        if (!arr) byLevel.set(lv, (arr = []));
+        arr.push(e.ref);
+      }
     }
     const level = byLevel.has(app.levelId) ? app.levelId : app.store.data.levels.map((l) => l.id).find((id) => byLevel.has(id));
     if (!level) {

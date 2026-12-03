@@ -351,7 +351,7 @@ export function linearLayout(points: Vec2[], axis: Vec2, offset: number, style: 
           const s = dot(mid, tdir);
           const s0 = s - w / 2 - size * 0.3;
           const s1 = s + w / 2 + size * 0.3;
-          const tier: number = lastTier && s0 < lastTier.s1 ? lastTier.tier + 1 : 1;
+          const tier: number = lastTier && s0 < lastTier.s1 && s1 > lastTier.s0 ? lastTier.tier + 1 : 1;
           lastTier = { s0, s1, tier };
           const dir = pos === 'below' ? -1 : 1;
           shift = scale(up, dir * (size * 1.35 * tier + (opts.label2 ? size * 1.3 : 0)));

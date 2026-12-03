@@ -8,6 +8,7 @@
 
 import { cross, dist, dot, norm, sub, type Vec2 } from '../../core/geometry';
 import type { PlanData, Wall } from '../../core/model';
+import { wallKindOf } from '../../core/registry';
 import type { StairInfo } from './heights';
 import { SECTION_LABELS, dirToPlan, sidePosts, toPlan, type SidePath, type SideSeg, type StairLayout } from './layout';
 import type { RailEdgeMode, Stair } from './model';
@@ -54,9 +55,14 @@ export function sideOn(s: Stair, side: Side): boolean {
   return side === 'left' ? s.railLeft !== false : s.railRight !== false;
 }
 
+/** True when a wall is tall/solid enough (walls and railings, not dividers or slab footings) to guard a stair edge. */
+export function isGuardingWall(w: Wall): boolean {
+  return w.thickness >= 2.5 && wallKindOf(w).boundsRooms !== false && w.kind !== 'divider' && w.kind !== 'slab-footing';
+}
+
 /** Thick walls (and railings) on a level: the ones a stair edge can stand against. */
 export function guardingWalls(d: PlanData, levelId: string): Wall[] {
-  return d.walls.filter((w) => w.levelId === levelId && w.thickness >= 2.5);
+  return d.walls.filter((w) => w.levelId === levelId && isGuardingWall(w));
 }
 
 /**

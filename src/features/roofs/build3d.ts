@@ -1217,7 +1217,10 @@ function buildFriezes(
           const wl = dist(w.a, w.b);
           if (wl < 1) return false;
           const wu = scale(sub(w.b, w.a), 1 / wl);
-          return Math.abs(cross(wu, u)) < 0.03 && Math.abs(Math.abs(dot(sub(mid, w.a), perp(wu))) - w.thickness / 2) < 1.5;
+          if (Math.abs(cross(wu, u)) >= 0.03 || Math.abs(Math.abs(dot(sub(mid, w.a), perp(wu))) - w.thickness / 2) >= 1.5) return false;
+          const sa = dot(sub(a, w.a), wu);
+          const sb = dot(sub(b, w.a), wu);
+          return Math.min(sa, sb) < wl + 1 && Math.max(sa, sb) > -1;
         });
         if (wall?.roof?.noFrieze) continue;
         const slab = slabs.get(P)!;

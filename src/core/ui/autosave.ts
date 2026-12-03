@@ -170,11 +170,23 @@ export class LocalAutosaveBackend implements AutosaveBackend {
   async write(e: AutosaveWrite): Promise<void> {
     const now = this.now();
     const entry: StoredEntry = { key: e.key, session: e.session, name: e.name, path: e.path, time: now, size: e.text.length, alive: now };
+    const hadKey = this.index().some((x) => x.key === e.key);
     const put = (): void => {
       this.ls.setItem(DATA_PREFIX + e.key, e.text);
-      const list = this.index().filter((x) => x.key !== e.key);
-      list.push(entry);
-      this.saveIndex(list);
+      try {
+        const list = this.index().filter((x) => x.key !== e.key);
+        list.push(entry);
+        this.saveIndex(list);
+      } catch (err) {
+        if (!hadKey) {
+          try {
+            this.ls.removeItem(DATA_PREFIX + e.key);
+          } catch {
+            // ignore
+          }
+        }
+        throw err;
+      }
     };
     try {
       put();
@@ -305,6 +317,8 @@ export class AutosaveManager {
   private failed = false;
   private writing: Promise<void> | null = null;
   private timer = 0;
+  private listenersBound = false;
+  private removedKeys = new Set<string>();
 
   constructor(
     private readonly host: AutosaveHost,
@@ -325,17 +339,22 @@ export class AutosaveManager {
       this.backend.heartbeat?.(this.session);
       void this.maybeWrite('tick');
     }, 20_000);
-    window.addEventListener('blur', () => void this.maybeWrite('blur'));
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') void this.maybeWrite('blur');
-    });
+    if (!this.listenersBound) {
+      this.listenersBound = true;
+      window.addEventListener('blur', () => void this.maybeWrite('blur'));
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') void this.maybeWrite('blur');
+      });
+    }
   }
 
   maybeWrite(reason: 'tick' | 'blur'): Promise<void> | void {
+    const store = this.host.app.store;
+    if (store.previewing || store.inTransaction) return;
     const due = autosaveDue({
       enabled: this.enabled,
       dirty: this.host.dirty,
-      changedSinceLast: this.host.app.store.revision !== this.lastRevision,
+      changedSinceLast: store.revision !== this.lastRevision,
       now: Date.now(),
       lastWrite: this.lastWrite,
       minutes: autosaveMinutes(this.host.app),
@@ -348,7 +367,8 @@ export class AutosaveManager {
   writeNow(): Promise<void> {
     if (this.writing) return this.writing;
     const app = this.host.app;
-    // An open drag preview or dialog transaction is not part of the plan yet; write what is committed.
+    // An open drag preview or dialog transaction is not committed yet; skip saving transient edits.
+    if (app.store.previewing || app.store.inTransaction) return Promise.resolve();
     const revision = app.store.revision;
     let text: string;
     try {
@@ -358,13 +378,16 @@ export class AutosaveManager {
       return Promise.resolve();
     }
     const key = this.key;
+    this.removedKeys.delete(key);
     this.writing = this.backend
       .write({ key, session: this.session, name: this.host.displayName(), path: this.host.filePath, text })
       .then(() => {
-        if (key === this.key) {
-          this.lastRevision = revision;
-          this.lastWrite = Date.now();
+        if (this.removedKeys.delete(key) || key !== this.key) {
+          return this.backend.remove(key).catch(() => undefined);
         }
+        this.lastRevision = revision;
+        this.lastWrite = Date.now();
+        return undefined;
       })
       .catch((err) => this.report(err))
       .finally(() => {
@@ -385,12 +408,15 @@ export class AutosaveManager {
   saved(): void {
     this.lastRevision = this.host.app.store.revision;
     this.lastWrite = Date.now();
+    this.removedKeys.add(this.key);
     void this.backend.remove(this.key).catch(() => undefined);
   }
 
   /** Another document replaces this one (its changes were saved or discarded). */
   newDocument(): void {
-    void this.backend.remove(this.key).catch(() => undefined);
+    const oldKey = this.key;
+    this.removedKeys.add(oldKey);
+    void this.backend.remove(oldKey).catch(() => undefined);
     this.key = newDocKey();
     this.failed = false;
     this.lastRevision = this.host.app.store.revision;
@@ -487,16 +513,25 @@ export function openRecoveryDialog(manager: AutosaveManager, entries: AutosaveEn
         name.append(h('strong', '', e.name || 'Untitled'), h('span', 'recover-path', e.path ?? 'Never saved to a file'));
         name.title = e.path ?? '';
         const actions = h('td', 'recover-actions');
-        actions.append(
-          dialogButton(
-            'Open',
-            () => {
-              void opts.open(e).then((ok) => {
+        const openBtn = dialogButton(
+          'Open',
+          () => {
+            if (openBtn.disabled) return;
+            openBtn.disabled = true;
+            void opts
+              .open(e)
+              .then((ok) => {
                 if (ok) close();
+                else openBtn.disabled = false;
+              })
+              .catch(() => {
+                openBtn.disabled = false;
               });
-            },
-            { primary: list.length === 1, title: `Recover ${e.name || 'Untitled'}` },
-          ),
+          },
+          { primary: list.length === 1, title: `Recover ${e.name || 'Untitled'}` },
+        );
+        actions.append(
+          openBtn,
           dialogButton(
             'Delete',
             () => {

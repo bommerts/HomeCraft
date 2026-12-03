@@ -219,27 +219,36 @@ class LibraryBrowser {
       if (e.button !== 0) return;
       e.preventDefault();
       const panes = [this.panes.folders, this.panes.results, this.panes.preview];
-      const a = panes[i];
-      const b = panes[i + 1];
+      let ia = i;
+      while (ia > 0 && panes[ia].hidden) ia -= 1;
+      let ib = i + 1;
+      while (ib < panes.length - 1 && panes[ib].hidden) ib += 1;
+      const a = panes[ia];
+      const b = panes[ib];
+      if (!a || !b || a === b || a.hidden || b.hidden) return;
       const ha = a.getBoundingClientRect().height;
       const hb = b.getBoundingClientRect().height;
+      if (ha + hb <= 0) return;
       const y0 = e.clientY;
       s.setPointerCapture(e.pointerId);
-      const total = this.prefs.sizes[i] + this.prefs.sizes[i + 1];
+      const total = this.prefs.sizes[ia] + this.prefs.sizes[ib];
       const onMove = (ev: PointerEvent): void => {
         const dy = ev.clientY - y0;
-        const na = Math.max(50, Math.min(ha + hb - 50, ha + dy));
-        this.prefs.sizes[i] = (total * na) / (ha + hb);
-        this.prefs.sizes[i + 1] = total - this.prefs.sizes[i];
+        const pad = Math.min(50, (ha + hb) / 2);
+        const na = Math.max(pad, Math.min(ha + hb - pad, ha + dy));
+        this.prefs.sizes[ia] = (total * na) / (ha + hb);
+        this.prefs.sizes[ib] = total - this.prefs.sizes[ia];
         this.applySizes();
       };
       const onUp = (): void => {
         s.removeEventListener('pointermove', onMove);
         s.removeEventListener('pointerup', onUp);
+        s.removeEventListener('pointercancel', onUp);
         this.savePrefs();
       };
       s.addEventListener('pointermove', onMove);
       s.addEventListener('pointerup', onUp);
+      s.addEventListener('pointercancel', onUp);
     });
     return s;
   }
@@ -497,6 +506,8 @@ class LibraryBrowser {
     const folder = this.state.folder ? findFolder(this.tree, this.state.folder) : null;
     this.resHead.textContent = `Filter Results (${list.length})`;
     this.resHead.title = folder ? `In ${this.folderPath(folder.key)}` : 'In all catalogs';
+    const itemByKey = new Map(list.slice(0, MAX_RESULTS).map((it) => [it.key, it]));
+    const favSet = new Set(this.prefs.favorites);
     this.io?.disconnect();
     this.io = new IntersectionObserver(
       (entries) => {
@@ -504,7 +515,7 @@ class LibraryBrowser {
           if (!en.isIntersecting) continue;
           const t = en.target as HTMLElement;
           this.io?.unobserve(t);
-          const it = this.items.find((x) => x.key === t.dataset.key);
+          const it = t.dataset.key ? itemByKey.get(t.dataset.key) : undefined;
           if (it) fillThumb(t, it, Number(t.dataset.size));
         }
       },
@@ -531,7 +542,7 @@ class LibraryBrowser {
       this.io.observe(thumb);
       b.append(thumb, el('span', 'lb-name', it.name));
       if (!tiles && it.size) b.append(el('span', 'lb-size', it.size));
-      if (this.prefs.favorites.includes(it.key)) {
+      if (favSet.has(it.key)) {
         const star = el('span', 'lb-star');
         star.innerHTML = LIB_ICONS.star;
         b.append(star);

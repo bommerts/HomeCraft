@@ -539,11 +539,23 @@ function segmentAlong(d: PlanData, run: WallRun, delta: Vec2, moving: Set<string
   for (let i = 1; i < run.walls.length; i++) {
     const j = run.walls[i].wall[run.walls[i].start];
     const stay = endsAtPoint(d.walls, run.levelId, j, moving);
-    const pts = stay.map((e) => {
-      const far = wallById(d, e.id)[otherEnd(e.end)];
-      return lineIntersect(far, sub(j, far), line.p, line.u);
-    });
-    const q = pts.length && pts.every((x) => x && dist(x, pts[0]!) < 0.01) ? roundPoint(pts[0]!) : add(j, delta);
+    let curved = false;
+    const pts: Vec2[] = [];
+    for (const e of stay) {
+      const o = wallById(d, e.id);
+      if (o.curve) {
+        curved = true;
+        continue;
+      }
+      const far = o[otherEnd(e.end)];
+      const u = norm(sub(j, far));
+      if (Math.abs(cross(u, was)) < COLLINEAR || Math.abs(cross(u, line.u)) < COLLINEAR) continue;
+      const x = lineIntersect(far, u, line.p, line.u);
+      if (!x) continue;
+      if (dot(sub(x, far), u) < MIN_PIECE) return null;
+      pts.push(x);
+    }
+    const q = !curved && pts.length && pts.every((x) => dist(x, pts[0]) < 0.01) ? roundPoint(pts[0]) : add(j, delta);
     for (const e of stay) out.push({ ...e, to: q });
     points.push(q);
   }

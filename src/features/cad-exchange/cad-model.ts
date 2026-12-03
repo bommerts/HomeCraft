@@ -191,12 +191,14 @@ export function toCadData(doc: DxfDocument, id: string, name: string, opts: Conv
   const X = (x: number): number => r3((x - ext.minX) * u);
   const Y = (y: number): number => r3((ext.maxY - y) * u);
 
+  const docLayerByName = new Map(doc.layers.map((l) => [l.name, l]));
+  const shapeLayers = new Set(shapes.map((s) => s.layer));
   const usedLayers = new Map<string, number>();
   const layers: CadLayer[] = [];
   const layerIndex = (nm: string): number => {
     let i = usedLayers.get(nm);
     if (i === undefined) {
-      const src = doc.layers.find((l) => l.name === nm);
+      const src = docLayerByName.get(nm);
       const layer: CadLayer = { name: nm, color: src?.color ?? FOREGROUND };
       const dash = dashStyleOf(src?.ltype, doc.ltypes[(src?.ltype ?? '').toUpperCase()]);
       if (dash) layer.dash = dash;
@@ -208,7 +210,7 @@ export function toCadData(doc: DxfDocument, id: string, name: string, opts: Conv
     return i;
   };
   // Keep the drawing's layer order.
-  for (const l of doc.layers) if (shapes.some((s) => s.layer === l.name)) layerIndex(l.name);
+  for (const l of doc.layers) if (shapeLayers.has(l.name)) layerIndex(l.name);
 
   const out: CadShape[] = [];
   for (const s of shapes) {
@@ -249,7 +251,7 @@ export function toCadData(doc: DxfDocument, id: string, name: string, opts: Conv
           const p = s.pts[k];
           const q = s.pts[(k + 1) % s.pts.length];
           const b = s.bulges![k] ?? 0;
-          if (Math.abs(b) < 1e-9) {
+          if (Math.abs(b) < 1e-9 || Math.hypot(q.x - p.x, q.y - p.y) < 1e-9) {
             run.push(X(q.x), Y(q.y));
             continue;
           }
@@ -381,9 +383,9 @@ export function chainLines(shapes: CadShape[]): CadShape[] {
 type ArcPart = { t: 'ar'; x: number; y: number; r: number; a0: number; a1: number };
 
 function arcShape(c: Vec2, r: number, start: number, end: number, X: (x: number) => number, Y: (y: number) => number, u: number): ArcPart {
-  let sweep = end - start;
-  while (sweep <= 0) sweep += 360;
-  if (sweep > 360) sweep -= 360;
+  const diff = Number.isFinite(end - start) ? end - start : 360;
+  const mod = ((diff % 360) + 360) % 360;
+  const sweep = mod <= 1e-12 ? 360 : mod;
   // Plan angle = -DXF angle; the CCW sweep start->end becomes a plan sweep from -end up to -start.
   const a0 = (-end * Math.PI) / 180;
   return { t: 'ar', x: X(c.x), y: Y(c.y), r: r3(r * u), a0: r5(a0), a1: r5(a0 + (sweep * Math.PI) / 180) };
@@ -396,7 +398,7 @@ function tessellate(pts: Vec2[], bulges: number[], closed: boolean): Vec2[] {
     const p = pts[k];
     const q = pts[(k + 1) % pts.length];
     const b = bulges[k] ?? 0;
-    if (Math.abs(b) < 1e-9) {
+    if (Math.abs(b) < 1e-9 || Math.hypot(q.x - p.x, q.y - p.y) < 1e-9) {
       out.push(q);
       continue;
     }

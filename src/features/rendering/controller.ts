@@ -9,7 +9,7 @@ import * as THREE from 'three';
 import type { App } from '../../core/app';
 import { pointInPolygon } from '../../core/geometry';
 import { runtime } from '../cameras/runtime';
-import { backdropTexture, findBackdrop, onBackdropLoaded } from './backdrop';
+import { backdropTexture, clearBackdropCache, findBackdrop, onBackdropLoaded } from './backdrop';
 import { toneMappingFor } from './exposure';
 import { applyHidden, hiddenForCamera } from './facing';
 import { isShown } from './meshdata';
@@ -28,6 +28,7 @@ type Override = NonNullable<App['view3d']['renderOverride']>;
 
 /** Interior lights that cast shadows in Standard views at night (the strongest near the camera). */
 const SHADOW_LIGHTS = 2;
+const SCRATCH_LIGHT_POS = new THREE.Vector3();
 
 const POCHE_COLOR = '#30343b';
 
@@ -97,6 +98,10 @@ export class RenderingController {
     app.store.onChange(() => this.syncSettings());
     app.store.onLoad(() => {
       if (this.pt.active) this.pt.stop();
+      clearBackdropCache();
+      this.backdropSig = '';
+      this.sun.backdropTexture = null;
+      this.pt.backdropEnv = null;
       this.syncSettings();
     });
     onBackdropLoaded(() => {
@@ -171,7 +176,7 @@ export class RenderingController {
     this.applyToneMapping();
     if (!this.pt.active) v.renderer.toneMappingExposure = r.exposure * techniqueTraits(raster).exposure;
     (v.scene.userData as { renderTechnique?: string }).renderTechnique = wantPt ? 'physically-based' : raster;
-    const ptSig = JSON.stringify([r.ptBounces, r.ptTransBounces, r.ptEnvironment, r.ptNightEnvironment, r.ptOnlyBackdrop, r.backdrop, r.backdropImage, r.clouds, r.dof, r.fStop, r.focusDistance, r.sunlight, this.views.key]);
+    const ptSig = JSON.stringify([r.ptBounces, r.ptTransBounces, r.ptEnvironment, r.ptNightEnvironment, r.ptOnlyBackdrop, r.backdrop, r.backdropImage, r.backdropRotation, r.clouds, r.dof, r.fStop, r.focusDistance, r.sunlight, this.views.key]);
     if (ptSig !== this.ptSig) {
       this.ptSig = ptSig;
       this.pt.settingsChanged();
@@ -316,7 +321,7 @@ export class RenderingController {
         const l = b.light;
         if (!(l as THREE.PointLight).isPointLight && !(l as THREE.SpotLight).isSpotLight) continue;
         if (l.intensity <= 0 || !isShown(l)) continue;
-        const d = l.getWorldPosition(new THREE.Vector3()).distanceTo(cam);
+        const d = l.getWorldPosition(SCRATCH_LIGHT_POS).distanceTo(cam);
         scored.push({ l, s: l.intensity / (1 + (d * d) / (240 * 240)) });
       }
       scored.sort((a, b) => b.s - a.s);
@@ -339,11 +344,14 @@ export class RenderingController {
           cam.updateProjectionMatrix();
           s.autoUpdate = false;
           s.needsUpdate = true;
+        } else {
+          (l as THREE.PointLight).shadow?.dispose();
+          this.lightPos.delete(l);
         }
       }
       if (on) {
         // Static lights only need their shadow map again when they move (the electrical pool reassigns them).
-        const p = l.getWorldPosition(new THREE.Vector3());
+        const p = l.getWorldPosition(SCRATCH_LIGHT_POS);
         const key = `${p.x.toFixed(1)},${p.y.toFixed(1)},${p.z.toFixed(1)}`;
         if (this.lightPos.get(l) !== key) {
           this.lightPos.set(l, key);
@@ -510,8 +518,11 @@ export class RenderingController {
           fStop: r.fStop,
           pixelScale: Math.max(1, buf.y / Math.max(1, cssH)),
         });
+        if (this.slicePlanes.length) this.pochePass(renderer, scene, camera);
+        this.app.view3d.axesGizmo.render(renderer, camera);
         return true;
       }
+      this.postfx.dispose();
       if (this.prevOverride && this.prevOverride(renderer, scene, camera)) return true;
       if (!this.slicePlanes.length) return false;
       // The Cross Section Slider in a view without its own poché pass: draw the view and fill the cuts.

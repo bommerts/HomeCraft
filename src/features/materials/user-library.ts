@@ -85,7 +85,7 @@ export function materialForLibrary(id: string): CustomMaterial | null {
 type AddResult = { id: string; added: boolean } | { id: null; added: false; full: true };
 
 /** Add one material to the User Catalog (no messages). `folder` files it in a sub-folder. */
-function addEntry(app: App, source: CustomMaterial, image?: Omit<UserImage, 'id'>, folder?: string): AddResult {
+function addEntry(app: App, source: CustomMaterial, image?: Omit<UserImage, 'id'>, folder?: string, deferPersist = false): AddResult {
   const copy: CustomMaterial = { ...JSON.parse(JSON.stringify(source)), id: `user:${newId('m')}`, basedOn: source.basedOn ?? source.id };
   if (folder !== undefined) copy.category = folder;
   const entry: UserEntry = { material: copy };
@@ -101,11 +101,13 @@ function addEntry(app: App, source: CustomMaterial, image?: Omit<UserImage, 'id'
     if (tex) entry.image = { id: tex.id, name: tex.name, dataUrl: tex.dataUrl, width: tex.width, height: tex.height };
   }
   userEntries().push(entry);
-  if (!persist()) {
-    userEntries().pop();
-    return { id: null, added: false, full: true };
+  if (!deferPersist) {
+    if (!persist()) {
+      userEntries().pop();
+      return { id: null, added: false, full: true };
+    }
+    registerMaterial(customDef(copy, undefined, true));
   }
-  registerMaterial(customDef(copy, undefined, true));
   return { id: copy.id, added: true };
 }
 
@@ -129,17 +131,33 @@ export function addToLibrary(app: App, source: CustomMaterial, image?: Omit<User
  */
 export function createPlanMaterialsLibrary(app: App, ids: string[], planName: string): number {
   const folder = planName.replace(/\.[^.]+$/, '').replace(/\//g, '-').trim() || 'Untitled';
-  let added = 0;
+  const list = userEntries();
+  const startLen = list.length;
   for (const id of ids) {
     const cm = materialForLibrary(id);
     if (!cm) continue;
-    const r = addEntry(app, cm, undefined, folder);
-    if (!r.id) {
-      app.ui.toast(`The User Catalog is full: ${added} of ${ids.length} materials were added.`, 'error');
-      return added;
-    }
-    if (r.added) added++;
+    addEntry(app, cm, undefined, folder, true);
   }
+  const staged = list.slice(startLen);
+  if (staged.length && !persist()) {
+    // Batch exceeded quota: roll back and add one by one so as many as fit are saved.
+    list.length = startLen;
+    let added = 0;
+    for (const id of ids) {
+      const cm = materialForLibrary(id);
+      if (!cm) continue;
+      const r = addEntry(app, cm, undefined, folder);
+      if (!r.id) {
+        app.ui.toast(`The User Catalog is full: ${added} of ${ids.length} materials were added.`, 'error');
+        return added;
+      }
+      if (r.added) added++;
+    }
+    app.ui.toast(added ? `Added ${added} material${added === 1 ? '' : 's'} to User Catalog > Materials > ${folder}.` : 'Every plan material is already in the User Catalog.', added ? 'success' : 'info');
+    return added;
+  }
+  for (const entry of staged) registerMaterial(customDef(entry.material, undefined, true));
+  const added = staged.length;
   app.ui.toast(added ? `Added ${added} material${added === 1 ? '' : 's'} to User Catalog > Materials > ${folder}.` : 'Every plan material is already in the User Catalog.', added ? 'success' : 'info');
   return added;
 }
@@ -182,7 +200,10 @@ export async function editLibraryMaterial(app: App, id: string): Promise<boolean
   if (newImage) entry.image = newImage;
   else if (!out.texture?.startsWith('asset:') || out.texture.slice(6) !== entry.image?.id) delete entry.image;
   if (!persist()) {
-    Object.assign(entry, JSON.parse(before));
+    const prev = JSON.parse(before) as UserEntry;
+    entry.material = prev.material;
+    if (prev.image) entry.image = prev.image;
+    else delete entry.image;
     app.ui.toast('The User Catalog could not be saved.', 'error');
     return false;
   }

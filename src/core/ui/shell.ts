@@ -115,6 +115,8 @@ export class Shell implements Ui {
     this.sideWindows.build();
 
     app.store.onChange(() => {
+      // Skip heavy side-panel rebuilds (all-floor inventory, camera thumbnail renders) during active drag previews.
+      if (app.store.previewing) return;
       // The selected item's title can change (renamed room, door restyled...).
       this.updateSelectionStatus();
       this.refreshPanels();

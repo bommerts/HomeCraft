@@ -99,6 +99,11 @@ export interface Hit3D {
 
 /** Overview direction (from the target toward the camera): the front-left corner, about 20° above the horizon (sky shows at the top). */
 const OVERVIEW_DIR = new THREE.Vector3(-0.62, 0.43, 1).normalize();
+const SCRATCH_EULER = new THREE.Euler(0, 0, 0, 'YXZ');
+const SCRATCH_FWD = new THREE.Vector3();
+const SCRATCH_RIGHT = new THREE.Vector3();
+const SCRATCH_DIR = new THREE.Vector3();
+const SCRATCH_BOX = new THREE.Box3();
 
 export class View3D {
   readonly renderer: THREE.WebGLRenderer;
@@ -251,16 +256,17 @@ export class View3D {
     el.addEventListener('pointermove', (e) => {
       const d = this.dragLook;
       if (!d || this.mode !== 'walk' || this.look.isLocked) return;
-      const euler = new THREE.Euler(0, 0, 0, 'YXZ').setFromQuaternion(this.perspCamera.quaternion);
-      euler.y -= (e.clientX - d.x) * 0.004;
-      euler.x = Math.max(-Math.PI / 2 + 0.05, Math.min(Math.PI / 2 - 0.05, euler.x - (e.clientY - d.y) * 0.004));
-      this.perspCamera.quaternion.setFromEuler(euler);
+      SCRATCH_EULER.setFromQuaternion(this.perspCamera.quaternion);
+      SCRATCH_EULER.y -= (e.clientX - d.x) * 0.004;
+      SCRATCH_EULER.x = Math.max(-Math.PI / 2 + 0.05, Math.min(Math.PI / 2 - 0.05, SCRATCH_EULER.x - (e.clientY - d.y) * 0.004));
+      this.perspCamera.quaternion.setFromEuler(SCRATCH_EULER);
       this.dragLook = { x: e.clientX, y: e.clientY };
     });
     const endDrag = (): void => {
       this.dragLook = null;
     };
     el.addEventListener('pointerleave', endDrag);
+    el.addEventListener('pointercancel', endDrag);
     el.addEventListener('pointerup', (e) => {
       endDrag();
       const d = this.down;
@@ -519,20 +525,33 @@ export class View3D {
     const prevSize = r.getSize(new THREE.Vector2());
     const prevRatio = r.getPixelRatio();
     const cam = this.camera;
-    r.setPixelRatio(1);
-    r.setSize(width, height, false);
-    this.setAspect(width / height);
-    r.shadowMap.needsUpdate = true;
-    if (!this.renderOverride?.(r, this.scene, cam)) r.render(this.scene, cam);
+    const restore = (): void => {
+      r.setPixelRatio(prevRatio);
+      r.setSize(prevSize.x, prevSize.y, false);
+      this.setAspect(prevSize.x / Math.max(prevSize.y, 1));
+      this.requestRender();
+    };
+    try {
+      r.setPixelRatio(1);
+      r.setSize(width, height, false);
+      this.setAspect(width / height);
+      r.shadowMap.needsUpdate = true;
+      if (!this.renderOverride?.(r, this.scene, cam)) r.render(this.scene, cam);
+    } catch (err) {
+      restore();
+      return Promise.reject(err);
+    }
     return new Promise<Blob>((resolve, reject) => {
-      r.domElement.toBlob((b) => {
-        r.setPixelRatio(prevRatio);
-        r.setSize(prevSize.x, prevSize.y);
-        this.setAspect(prevSize.x / Math.max(prevSize.y, 1));
-        this.requestRender();
-        if (b) resolve(b);
-        else reject(new Error('Could not capture the 3D view'));
-      }, 'image/png');
+      try {
+        r.domElement.toBlob((b) => {
+          restore();
+          if (b) resolve(b);
+          else reject(new Error('Could not capture the 3D view'));
+        }, 'image/png');
+      } catch (err) {
+        restore();
+        reject(err);
+      }
     });
   }
 
@@ -615,38 +634,55 @@ export class View3D {
     const s = this.signature;
     const cam = this.camera;
     cam.updateMatrixWorld();
-    const vals: number[] = [];
-    vals.push(...cam.matrixWorld.elements, ...cam.projectionMatrix.elements);
-    const sun = this.sun;
-    const bg = this.scene.background as THREE.Color | null;
-    vals.push(
-      sun.position.x,
-      sun.position.y,
-      sun.position.z,
-      sun.intensity,
-      sun.visible ? 1 : 0,
-      sun.castShadow ? 1 : 0,
-      this.hemi.intensity,
-      this.indoorFill.intensity,
-      this.ground.position.y,
-      this.ground.visible ? 1 : 0,
-      this.renderer.toneMappingExposure,
-      bg && (bg as THREE.Color).isColor ? bg.r + bg.g * 2 + bg.b * 4 : bg ? 9 : -1,
-      this.highlight.children.length,
-      this.scene.children.length,
-      this.root.children.length,
-      this.root.id,
-      this.renderer.getPixelRatio(),
-      this.renderOverride ? 1 : 0,
-    );
     let camera = false;
     let scene = false;
-    for (let i = 0; i < vals.length && i < s.length; i++) {
-      if (s[i] === vals[i]) continue;
-      if (i < 32) camera = true;
-      else scene = true;
-      s[i] = vals[i];
+    const mw = cam.matrixWorld.elements;
+    for (let i = 0; i < 16; i++) {
+      if (s[i] !== mw[i]) {
+        s[i] = mw[i];
+        camera = true;
+      }
     }
+    const pm = cam.projectionMatrix.elements;
+    for (let i = 0; i < 16; i++) {
+      const idx = 16 + i;
+      if (s[idx] !== pm[i]) {
+        s[idx] = pm[i];
+        camera = true;
+      }
+    }
+    let idx = 32;
+    const put = (val: number): void => {
+      if (s[idx] !== val) {
+        s[idx] = val;
+        scene = true;
+      }
+      idx += 1;
+    };
+    const sun = this.sun;
+    const bg = this.scene.background as THREE.Color | null;
+    const isColor = !!(bg && (bg as THREE.Color).isColor);
+    put(sun.position.x);
+    put(sun.position.y);
+    put(sun.position.z);
+    put(sun.intensity);
+    put(sun.visible ? 1 : 0);
+    put(sun.castShadow ? 1 : 0);
+    put(this.hemi.intensity);
+    put(this.indoorFill.intensity);
+    put(this.ground.position.y);
+    put(this.ground.visible ? 1 : 0);
+    put(this.renderer.toneMappingExposure);
+    put(isColor ? 1 : bg ? 2 : 0);
+    put(isColor ? bg!.r : 0);
+    put(isColor ? bg!.g : 0);
+    put(isColor ? bg!.b : 0);
+    put(this.highlight.children.length);
+    put(this.scene.children.length);
+    put(this.root.children.length);
+    put(this.root.id);
+    put(this.renderer.getPixelRatio());
+    put(this.renderOverride ? 1 : 0);
     return scene ? 'scene' : camera ? 'camera' : 'none';
   }
 
@@ -717,12 +753,11 @@ export class View3D {
       const r = (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0) - (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0);
       if (f !== 0 || r !== 0) {
         const speed = k.has('ShiftLeft') || k.has('ShiftRight') ? RUN_SPEED : WALK_SPEED;
-        const fwd = new THREE.Vector3();
-        cam.getWorldDirection(fwd);
-        fwd.y = 0;
-        fwd.normalize();
-        const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
-        const move = fwd.multiplyScalar(f).add(right.multiplyScalar(r)).normalize().multiplyScalar(speed * dt);
+        cam.getWorldDirection(SCRATCH_FWD);
+        SCRATCH_FWD.y = 0;
+        SCRATCH_FWD.normalize();
+        SCRATCH_RIGHT.set(-SCRATCH_FWD.z, 0, SCRATCH_FWD.x);
+        const move = SCRATCH_FWD.multiplyScalar(f).addScaledVector(SCRATCH_RIGHT, r).normalize().multiplyScalar(speed * dt);
         // Move each axis separately so walls slide rather than stop you dead.
         const pos = cam.position;
         if (!this.blocked(pos.x + move.x, pos.z)) pos.x += move.x;
@@ -800,8 +835,7 @@ export class View3D {
   }
 
   private reportWalker(): void {
-    const dir = new THREE.Vector3();
-    this.perspCamera.getWorldDirection(dir);
+    this.perspCamera.getWorldDirection(SCRATCH_DIR);
     // The level whose floor is the highest at or below the feet.
     let levelId: string | null = null;
     let bestElev = -Infinity;
@@ -816,7 +850,7 @@ export class View3D {
       this.walkerLevel = levelId;
       this.applyVisibility();
     }
-    this.onWalkerMove({ x: this.perspCamera.position.x, y: this.perspCamera.position.z }, Math.atan2(dir.z, dir.x), levelId);
+    this.onWalkerMove({ x: this.perspCamera.position.x, y: this.perspCamera.position.z }, Math.atan2(SCRATCH_DIR.z, SCRATCH_DIR.x), levelId);
   }
 
   // ---------------------------------------------------------------- picking
@@ -917,19 +951,33 @@ export class View3D {
   }
 
   /** Each library object's model (a child of root) and what it was built from, for moving it without a rebuild. */
-  private objectModels = new Map<string, { node: THREE.Object3D; rest: string }>();
+  private objectModels = new Map<string, { node: THREE.Object3D; snap: PlacedObject; propsJson: string }>();
 
-  private static objectRest(o: PlacedObject): string {
-    const { x: _x, y: _y, rotation: _r, ...rest } = o;
-    return JSON.stringify(rest);
+  private static sameRest(a: PlacedObject, b: PlacedObject, bPropsJson: string): boolean {
+    if (
+      a.levelId !== b.levelId ||
+      a.catalogId !== b.catalogId ||
+      a.width !== b.width ||
+      a.depth !== b.depth ||
+      a.height !== b.height ||
+      a.elevation !== b.elevation ||
+      a.mirrored !== b.mirrored ||
+      a.label !== b.label
+    ) {
+      return false;
+    }
+    if (!a.props && !bPropsJson) return true;
+    return (a.props ? JSON.stringify(a.props) : '') === bPropsJson;
   }
 
-  /** Every library object as it was built (JSON), to tell which ones a drag changed. */
-  private builtObjects = new Map<string, string>();
+  /** Every library object as it was built, to tell which ones a drag changed. */
+  private builtObjects = new Map<string, { snap: PlacedObject; propsJson: string }>();
 
   private indexObjectModels(): void {
     this.objectModels.clear();
-    this.builtObjects = new Map(this.app.store.data.objects.map((o) => [o.id, JSON.stringify(o)]));
+    this.builtObjects = new Map(
+      this.app.store.data.objects.map((o) => [o.id, { snap: { ...o }, propsJson: o.props ? JSON.stringify(o.props) : '' }]),
+    );
     const byId = new Map(this.app.store.data.objects.map((o) => [o.id, o]));
     for (const child of this.root.children) {
       let id: string | null = null;
@@ -949,7 +997,8 @@ export class View3D {
         if (o) this.objectModels.delete(o.id);
         continue;
       }
-      this.objectModels.set(o.id, { node: child, rest: View3D.objectRest(o) });
+      const entry = this.builtObjects.get(o.id)!;
+      this.objectModels.set(o.id, { node: child, snap: entry.snap, propsJson: entry.propsJson });
     }
   }
 
@@ -960,14 +1009,16 @@ export class View3D {
     const moves: [THREE.Object3D, PlacedObject][] = [];
     for (const o of objects) {
       const built = this.builtObjects.get(o.id);
-      if (built === undefined) return false;
+      if (!built) return false;
       const m = this.objectModels.get(o.id);
       if (!m) {
         // Not movable on its own (e.g. a cabinet with a shared countertop): it must be unchanged.
-        if (built !== JSON.stringify(o)) return false;
+        if (o.x !== built.snap.x || o.y !== built.snap.y || o.rotation !== built.snap.rotation || !View3D.sameRest(o, built.snap, built.propsJson)) {
+          return false;
+        }
         continue;
       }
-      if (m.rest !== View3D.objectRest(o)) return false;
+      if (!View3D.sameRest(o, m.snap, m.propsJson)) return false;
       moves.push([m.node, o]);
     }
     for (const [node, o] of moves) {
@@ -979,7 +1030,7 @@ export class View3D {
     }
     this.shadowDirty = true;
     this.requestRender();
-    this.updateHighlight();
+    this.syncHighlightTransforms();
     return true;
   }
 
@@ -1071,7 +1122,9 @@ export class View3D {
   applyVisibility(): void {
     const app = this.app;
     const levels = app.store.data.levels;
-    const index = (id: string | undefined): number => levels.findIndex((l) => l.id === id);
+    const levelIndex = new Map<string, number>();
+    for (let i = 0; i < levels.length; i++) levelIndex.set(levels[i].id, i);
+    const index = (id: string | undefined): number => (id !== undefined ? (levelIndex.get(id) ?? -1) : -1);
     const walking = this.mode === 'walk';
     const current = index(app.levelId);
     const hideAbove = !walking && !this._showLevelsAbove;
@@ -1192,12 +1245,53 @@ export class View3D {
       const line = new THREE.LineSegments(new THREE.EdgesGeometry(mesh.geometry, 25), this.highlightMat);
       line.matrixAutoUpdate = false;
       line.matrix.copy(mesh.matrixWorld);
+      line.matrixWorld.copy(mesh.matrixWorld);
+      line.userData.source = mesh;
       line.renderOrder = 10;
       this.highlight.add(line);
-      box.expandByObject(mesh);
+      const geo = mesh.geometry;
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      if (geo.boundingBox) box.union(SCRATCH_BOX.copy(geo.boundingBox).applyMatrix4(mesh.matrixWorld));
       count += 1;
     });
-    if (!box.isEmpty()) this.highlight.add(boxOutline(box.expandByScalar(0.5), this.boxMat));
+    if (!box.isEmpty()) {
+      const outline = boxOutline(box.expandByScalar(0.5), this.boxMat);
+      outline.userData.isBox = true;
+      this.highlight.add(outline);
+    }
+  }
+
+  /** Reposition existing highlight edge lines during an in-place object drag without rebuilding EdgesGeometry. */
+  private syncHighlightTransforms(): void {
+    if (!this.highlight.children.length) return;
+    const box = new THREE.Box3();
+    let oldBox: THREE.LineSegments | null = null;
+    for (const c of this.highlight.children) {
+      const line = c as THREE.LineSegments;
+      if (line.userData.isBox) {
+        oldBox = line;
+        continue;
+      }
+      const mesh = line.userData.source as THREE.Mesh | undefined;
+      if (!mesh) {
+        this.updateHighlight();
+        return;
+      }
+      line.matrix.copy(mesh.matrixWorld);
+      line.matrixWorld.copy(mesh.matrixWorld);
+      const geo = mesh.geometry;
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      if (geo.boundingBox) box.union(SCRATCH_BOX.copy(geo.boundingBox).applyMatrix4(mesh.matrixWorld));
+    }
+    if (oldBox) {
+      oldBox.geometry.dispose();
+      this.highlight.remove(oldBox);
+    }
+    if (!box.isEmpty()) {
+      const outline = boxOutline(box.expandByScalar(0.5), this.boxMat);
+      outline.userData.isBox = true;
+      this.highlight.add(outline);
+    }
   }
 }
 
@@ -1220,14 +1314,12 @@ export function exteriorFaces(store: PlanStore): Map<string, ExteriorFace[]> {
       const w = store.wall(id);
       if (!w) continue;
       const faces: ExteriorFace[] = [];
-      for (const { a, b } of list) {
+      for (const { a, b, outside } of list) {
         const L = Math.hypot(b.x - a.x, b.y - a.y);
         if (L < 1) continue;
         const n = { x: -(b.y - a.y) / L, y: (b.x - a.x) / L };
         const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-        const off = w.thickness / 2 + 3;
-        const leftInside = !!store.roomAt(level.id, { x: mid.x + n.x * off, y: mid.y + n.y * off });
-        faces.push({ mid, out: leftInside ? { x: -n.x, y: -n.y } : n });
+        faces.push({ mid, out: outside === 'left' ? n : { x: -n.x, y: -n.y } });
       }
       if (faces.length) out.set(id, faces);
     }

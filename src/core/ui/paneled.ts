@@ -11,7 +11,7 @@
 import { getApp } from '../app';
 import type { Field } from '../registry';
 import { dialogButton, loadPlacement, openFrame, savePlacement, type DialogFrame } from './dialog';
-import { renderFields } from './fields';
+import { onNumberStyleChange, renderFields } from './fields';
 import { openNumberStyleDialog } from './number-style';
 
 export interface PanelGroup {
@@ -84,6 +84,7 @@ export class PaneledDialog {
   private active = '';
   private closed = false;
   private refreshTimer = 0;
+  private unsubNumberStyle: (() => void) | null = null;
 
   constructor(private readonly opts: PaneledOptions) {
     const remembered = loadPlacement(opts.key);
@@ -141,13 +142,19 @@ export class PaneledDialog {
       if (enabled[next]) this.select(enabled[next].name);
     });
 
-    this.panels = opts.panels();
-    let first = opts.initialPanel;
-    if (!first && lastPanelPref()) first = typeof extra.lastPanel === 'string' ? extra.lastPanel : undefined;
-    const ok = (n: string | undefined): boolean => !!n && this.panels.some((p) => p.name === n && !p.disabled);
-    this.active = ok(first) ? first! : this.panels.find((p) => !p.disabled)?.name ?? '';
-    this.renderList();
-    this.renderContent(false);
+    try {
+      this.panels = opts.panels();
+      let first = opts.initialPanel;
+      if (!first && lastPanelPref()) first = typeof extra.lastPanel === 'string' ? extra.lastPanel : undefined;
+      const ok = (n: string | undefined): boolean => !!n && this.panels.some((p) => p.name === n && !p.disabled);
+      this.active = ok(first) ? first! : this.panels.find((p) => !p.disabled)?.name ?? '';
+      this.renderList();
+      this.renderContent(false);
+      this.unsubNumberStyle = onNumberStyleChange(() => !this.closed && this.refresh());
+    } catch (err) {
+      this.close();
+      throw err;
+    }
     // Focus the first setting, like Chief (Tab moves on from there).
     setTimeout(() => {
       if (this.closed) return;
@@ -183,10 +190,12 @@ export class PaneledDialog {
       const up = (): void => {
         s.removeEventListener('pointermove', move);
         s.removeEventListener('pointerup', up);
+        s.removeEventListener('pointercancel', up);
         savePlacement(this.opts.key, { extra: { [key]: Math.round(col.getBoundingClientRect().width) } });
       };
       s.addEventListener('pointermove', move);
       s.addEventListener('pointerup', up);
+      s.addEventListener('pointercancel', up);
     });
     return s;
   }
@@ -350,6 +359,8 @@ export class PaneledDialog {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.unsubNumberStyle?.();
+    this.unsubNumberStyle = null;
     window.clearTimeout(this.refreshTimer);
     this.frame.close();
   }
