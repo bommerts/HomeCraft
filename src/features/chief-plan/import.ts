@@ -8,6 +8,7 @@ import type { WallType } from '../../core/shared';
 import { foundationOf } from '../foundations/model';
 import { MOLDING_DEFAULTS } from '../moldings/settings';
 import { defaultWallTypes } from '../wall-types/library';
+import { importStructures, type StructureCounts } from './structures';
 import {
   parseChiefPlan,
   type ChiefBoxObject,
@@ -22,7 +23,7 @@ export interface ChiefImportSkip {
   reason: string;
 }
 
-export interface ChiefImportSummary {
+export interface ChiefImportSummary extends StructureCounts {
   version: number;
   product: string;
   build: string;
@@ -446,7 +447,8 @@ function healWallEndpoints(walls: { a: Vec2; b: Vec2; map: WallMapping }[]): voi
 
 const RECORD_NAMES: Record<number, string> = {
   6: 'Walls', 9: 'Doors', 10: 'Windows', 15: 'Cabinets', 21: 'Electrical', 24: 'Dimensions',
-  31: 'Lines', 33: 'Boxes', 38: 'Page boundaries', 48: 'Leaders', 52: 'CAD outlines', 55: 'Mulled units',
+  31: 'Lines', 33: 'Boxes', 38: 'Page boundaries', 46: 'Stair flights', 47: 'Landings', 48: 'Leaders',
+  50: 'Roof planes', 52: 'CAD outlines', 55: 'Mulled units',
   67: 'Markers', 75: 'Pictures', 79: 'Sheet details', 93: 'Moldings', 123: 'Fixtures', 320: 'Rich text',
 };
 
@@ -461,7 +463,7 @@ export function importChiefPlan(input: ArrayBuffer | Uint8Array): ChiefImportRes
   // Keep non-empty floors (ignore Chief's empty placeholder Attic floor when it has nothing on it)
   const nonEmptyFloors = parsed.floors.filter(
     (f) => f.walls.length || f.cabinets.length || f.fixtures.length || f.electrical.length ||
-      f.dimensions.length || f.lines.length || f.notes.length || f.labels.length,
+      f.dimensions.length || f.lines.length || f.notes.length || f.labels.length || f.roofs.length || f.stairs.length,
   );
   if (!parsed.floors.length) throw new Error('No readable floors found. The plan may be damaged or use an unsupported version.');
   const activeFloors = nonEmptyFloors.length ? nonEmptyFloors : parsed.floors.slice(0, 1);
@@ -470,8 +472,7 @@ export function importChiefPlan(input: ArrayBuffer | Uint8Array): ChiefImportRes
   }
 
   const plan: PlanData = emptyPlan();
-  // Do not let the new-plan defaults add a roof or a crawlspace to a
-  // drawing that did not supply those elements.
+  // A roof is imported or reconstructed once. Keep edits on later loads.
   plan.foundation = foundationOf(plan);
   plan.settings.autoRoof = false;
   const base = activeFloors.find(f => f.baseMolding)?.baseMolding;
@@ -492,6 +493,11 @@ export function importChiefPlan(input: ArrayBuffer | Uint8Array): ChiefImportRes
   let shift: Vec2 = { x: 0, y: 0 };
   const allPts: Vec2[] = [];
   for (const fl of activeFloors) {
+    for (const roof of fl.roofs) for (const pt of roof.outline) allPts.push(toPlanPt(pt.x, pt.y));
+    for (const stair of fl.stairs) {
+      const pt = stair.kind === 'landing' ? stair.center : stair.axis.start;
+      allPts.push(toPlanPt(pt.x, pt.y));
+    }
     for (const w of fl.walls) {
       allPts.push(toPlanPt(w.x1, w.y1), toPlanPt(w.x2, w.y2));
     }
@@ -516,10 +522,10 @@ export function importChiefPlan(input: ArrayBuffer | Uint8Array): ChiefImportRes
 
   // Build levels
   const levels: Level[] = [];
-  const floor0MostlyFoundation =
-    activeFloors.length >= 2 &&
+  const floor0MostlyFoundation = activeFloors.length >= 2 && (
+    ((activeFloors[0].elevation ?? 0) < 0 && activeFloors[1].elevation === 0) ||
     activeFloors[0].walls.length > 0 &&
-    activeFloors[0].walls.filter((w) => /stem wall|foundation|concrete|cmu/i.test(w.wallTypeName ?? '')).length > activeFloors[0].walls.length * 0.5;
+    activeFloors[0].walls.filter((w) => /stem wall|foundation|concrete|cmu/i.test(w.wallTypeName ?? '')).length > activeFloors[0].walls.length * 0.5);
 
   activeFloors.forEach((fl, i) => {
     const isBasement = floor0MostlyFoundation && i === 0;
@@ -743,6 +749,19 @@ export function importChiefPlan(input: ArrayBuffer | Uint8Array): ChiefImportRes
   // Detect rooms and attach RoomTags from Chief room names & room text labels
   const probe = new PlanStore();
   probe.load(plan);
+  // The model fits openings to each wall and its junctions when loading.
+  // Report those adjustments, including any caused by a lower ceiling.
+  let fitted = 0;
+  for (const o of plan.openings) {
+    const fit = probe.opening(o.id);
+    if (!fit) continue;
+    if (Math.abs(fit.width - o.width) > 0.001 || Math.abs(fit.height - o.height) > 0.001 ||
+        Math.abs(fit.offset - o.offset) > 0.001 || Math.abs(fit.sill - o.sill) > 0.001) {
+      fitted++;
+      Object.assign(o, { width: fit.width, height: fit.height, offset: fit.offset, sill: fit.sill });
+    }
+  }
+  if (fitted) warnings.push(`${fitted} ${fitted === 1 ? 'opening was' : 'openings were'} adjusted to fit the imported walls. Check door and window sizes and positions.`);
   let roomCount = 0;
   activeFloors.forEach((fl, fi) => {
     const levelId = levels[fi].id;
@@ -821,11 +840,13 @@ export function importChiefPlan(input: ArrayBuffer | Uint8Array): ChiefImportRes
     else other += count;
   }
   if (other) skipped.push({ type: 'Other records', count: other, reason: 'Unrecognized drawing data or settings.' });
-  warnings.push('Check styles, materials, door swings and dimensions against the original. Roofs, stairs and terrain are not reconstructed in 3D.');
+  const structures = importStructures(plan, probe, parsed, activeFloors, point, warnings);
+  warnings.push('Check styles, materials, door swings and dimensions against the original. Terrain is not imported.');
 
   return {
     plan,
     summary: {
+      ...structures,
       version: parsed.version,
       product: parsed.product ?? `Chief Architect (format v${parsed.version})`,
       build: parsed.build ?? '',

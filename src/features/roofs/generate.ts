@@ -1008,7 +1008,7 @@ export function roofBearings(d: PlanData, store?: PlanStore): Map<string, number
  * The automatic roof for a whole plan (every level), with stable ids
  * derived from the walls that carry each plane.
  */
-export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] {
+export function generateRoofPlanes(d: PlanData, store?: PlanStore, onFallback?: (level: Level) => void): RoofPlane[] {
   const st = store ?? storeFor(d);
   const rs = roofSettings(d.settings);
   const out: RoofPlane[] = [];
@@ -1022,7 +1022,8 @@ export function generateRoofPlanes(d: PlanData, store?: PlanStore): RoofPlane[] 
         const plain = walls.map((w) => ({ ...w, roof: undefined }));
         const retry = roofRegion(region, level, plain, Fa, rs, [], top);
         if (retry.ok || retry.drafts.length >= res.drafts.length) res = retry;
-        console.warn('Roofs: the automatic roof for part of this plan could not follow every wall setting.');
+        if (onFallback) onFallback(level);
+        else console.warn('Roofs: the automatic roof for part of this plan could not follow every wall setting.');
       }
       for (const dr of res.drafts) {
         let id = `rf_${dr.key}`;

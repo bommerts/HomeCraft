@@ -406,6 +406,7 @@ export function stairSections(app: App, s: Stair): PropSection[] {
   // ----- General
   const general: Field[] = [];
   const info1: Field[] = [];
+  if (s.reconstructed) info1.push(note('Estimated from imported stair marks. Verify the steps and landing.', 'warn'));
   const advanced: Field[] = [];
   const shape: Field[] = [];
   if (s.type === 'landing') {

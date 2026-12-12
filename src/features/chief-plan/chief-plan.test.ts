@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
+import type { Mesh } from 'three';
 import type { App } from '../../core/app';
 import { buildScene, disposeTree } from '../../core/build3d';
 import { DrawingBuilder } from '../../core/drawing';
 import { catalog, drawers } from '../../core/registry';
 import { loadAllRegistries } from '../../core/ui/ui-test-env';
 import { PlanStore } from '../../core/model';
+import { stairInfo } from '../stairs/heights';
+import { stairwellFor } from '../stairs/stairwell';
 import { importChiefPlan } from './import';
 import { parseChiefPlan } from './parser';
 
@@ -167,6 +170,77 @@ function makeSyntheticPlan(version: number, floorChunks: Uint8Array[], extraRoot
     ...extraRootChunks,
     ...floorChunks,
   );
+}
+
+function rectangle(x: number, y: number, width: number, length: number): Uint8Array {
+  const edge = (a: number, b: number, dx: number, dy: number, len: number) => {
+    const e = new Uint8Array(114);
+    e.set(u16(31));
+    e[23] = 254;
+    e.set(concatBytes(...[a, b, dx, dy, len].map(f64)), 44);
+    return e;
+  };
+  return concatBytes(u32(4), edge(x, y, 0, 1, length), edge(x, y + length, 1, 0, width),
+    edge(x + width, y + length, 0, -1, length), edge(x + width, y, -1, 0, width));
+}
+
+function roofChunk(placed: boolean, pitch = 8) {
+  const baseline = new Uint8Array(140);
+  baseline.set([254, 255, 255, 255, 255], 4);
+  baseline.set(concatBytes(...[8, 0, 0, 1, 180].map(f64)), 25);
+  baseline.set(f64(115), 25 + 56);
+  baseline.set(u32(1), 25 + 64);
+  baseline.set(f64(Math.atan(pitch / 12)), 25 + 68);
+  const outline = placed ? concatBytes(rectangle(0, 0, 120, 180), rectangle(40, 50, 10, 20)) : new Uint8Array();
+  return chunk(50, concatBytes(outline, baseline, chunk(93, new Uint8Array(16))));
+}
+
+function stairChunk(treads = 8) {
+  const axis = new Uint8Array(100);
+  axis[4] = 254;
+  axis.set(concatBytes(...[35, 90, 1, 0, 80].map(f64), new Uint8Array([1]), u32(4), u16(8)), 25);
+  const dims = new Uint8Array(224);
+  dims.set(concatBytes(f64(42), f64(58), f64(2)), 17);
+  dims.set(concatBytes(f64(10), u16(treads), f64(7)), 17 + 149 - 8);
+  return chunk(46, concatBytes(axis, chunk(93, new Uint8Array(8)), dims));
+}
+
+function stairRoom(up: boolean, down: boolean, secondFloor = true, reversed = false) {
+  const walls = concatBytes(makeWallChunk(0, 0, 1, 0, 48, 1), makeWallChunk(48, 0, 0, 1, 150, 1),
+    makeWallChunk(48, 150, -1, 0, 48, 1), makeWallChunk(0, 150, 0, -1, 150, 1));
+  const header = (z: number) => concatBytes(new Uint8Array(287), f64(z), new Uint8Array(1), f64(108));
+  const mark = (text: string, y: number) => {
+    const c = makeTextChunk(text, 24, y);
+    c.set(u32(-55), 42);
+    return c;
+  };
+  const main = chunk(30, concatBytes(header(0), walls,
+    ...(up ? [mark('UP', reversed ? 130 : 20)] : []), ...(down ? [mark('DN', reversed ? 20 : 130)] : [])));
+  const upper = chunk(30, concatBytes(header(120), walls));
+  return makeSyntheticPlan(2994, secondFloor ? [main, upper] : [main], [roofChunk(false)]);
+}
+
+function verifyScene(app: App): void {
+  const d = app.store.data;
+  const scene = buildScene(app);
+  try {
+    expect(scene.failed).toEqual([]);
+    expect(scene.root.children.length).toBeGreaterThan(0);
+    scene.root.updateMatrixWorld();
+    const rendered = new Set<string>();
+    scene.root.traverse(obj => {
+      if (!obj.matrixWorld.elements.every(Number.isFinite)) throw new Error('Invalid 3D position');
+      const ref = obj.userData.ref;
+      if (ref?.type !== 'roofPlane' && ref?.type !== 'stair') return;
+      const positions = (obj as Mesh).geometry?.getAttribute('position');
+      if (!positions?.count) return;
+      if (!positions.array.every(Number.isFinite)) throw new Error('Invalid 3D geometry');
+      rendered.add(ref.id);
+    });
+    for (const item of [...(d.roofPlanes ?? []), ...(d.stairs ?? [])]) expect(rendered.has(item.id), item.id).toBe(true);
+  } finally {
+    disposeTree(scene.root);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -344,7 +418,88 @@ describe('Chief Architect .plan importer', () => {
     expect(store.data.openings[0].offset).toBeCloseTo(42);
   });
 
+  it('reports openings resized to fit the imported level', () => {
+    const wall = makeWallChunk(0, 0, 1, 0, 120, 1, [makeOpeningChunk(9, 60, 36, 120, 120, 'Door')]);
+    const { plan, summary } = importChiefPlan(makeSyntheticPlan(3810, [chunk(30, wall)]));
+    expect(plan.openings[0].height).toBeLessThanOrEqual(plan.levels[0].height);
+    expect(summary.warnings.join(' ')).toContain('adjusted to fit');
+  });
+
+  it('reads placed roofs, cutouts, flights and landings without generating duplicates', () => {
+    const landing = chunk(47, concatBytes(rectangle(115, 69, 42, 42), new Uint8Array(1), f64(65), new Uint8Array(18)));
+    const floor = chunk(30, concatBytes(roofChunk(true), stairChunk(), landing));
+    const { plan, summary } = importChiefPlan(makeSyntheticPlan(2994, [floor], [roofChunk(false, 6), stairChunk()]));
+    expect(summary).toMatchObject({ roofPlanes: 1, stairFlights: 1, landings: 1, rebuiltRoofPlanes: 0, rebuiltStairs: 0 });
+    expect(plan.settings.roofPitch).toBe(6);
+    expect(plan.roofPlanes![0]).toMatchObject({ pitch: 8, baseHeight: 115, baseB: { x: 8, y: -180 }, up: { x: 1 }, auto: false });
+    expect(plan.stairs![0]).toMatchObject({ type: 'straight', x: 35, y: -90, rotation: Math.PI / 2, risers: 9, width: 42, tread: 10, bottom: 2, rise: 63 });
+    expect(plan.stairs![1]).toMatchObject({ type: 'landing', x: 136, y: -90, width: 42, length: 42, rise: 65 });
+    const s = new PlanStore();
+    s.load(plan);
+    s.load(JSON.parse(JSON.stringify(s.data)));
+    expect(s.data.roofPlanes![0].holes).toHaveLength(1);
+    expect(s.data.stairs).toHaveLength(2);
+  });
+
+  it('does not create objects from defaults, invalid flight counts, or an unclosed roof', () => {
+    const roof = roofChunk(true);
+    roof.set(f64(5), 8 + 4 + 44);
+    const floor = chunk(30, concatBytes(stairChunk(7), roof));
+    const { plan, summary } = importChiefPlan(makeSyntheticPlan(2994, [floor], [roofChunk(false), stairChunk()]));
+    expect(plan.stairs).toHaveLength(0);
+    expect(plan.roofPlanes).toHaveLength(0);
+    expect(summary.skipped.map(k => k.type)).toEqual(['Stair flights', 'Roof planes']);
+  });
+
+  it('reconstructs a marked stair between floors and roofs the footprint once', () => {
+    const { plan, summary } = importChiefPlan(stairRoom(true, true));
+    expect(summary.rebuiltStairs).toBe(1);
+    expect(summary.rebuiltRoofPlanes).toBeGreaterThan(0);
+    expect(summary.roofPlanes).toBe(0);
+    expect(summary.warnings.join(' ')).toContain('wall crosses');
+    expect(plan.roofPlanes!.every(p => p.auto && p.pitch === 8)).toBe(true);
+    const s = new PlanStore();
+    s.load(plan);
+    s.load(JSON.parse(JSON.stringify(s.data)));
+    const stair = s.data.stairs![0];
+    expect(stair).toMatchObject({ levelId: 'L1', risers: 16, width: 43.5, tread: 10, reconstructed: true });
+    expect(stairInfo(s.data, stair).h).toMatchObject({ rise: 120, reachesAbove: true });
+    expect(stairwellFor(s.data, s.data.levels[1]).holes).toHaveLength(1);
+    expect(s.data.roofPlanes).toHaveLength(summary.rebuiltRoofPlanes);
+  });
+
+  it('keeps a reversed stair ending on the other edge of the upstairs room', () => {
+    const { plan } = importChiefPlan(stairRoom(true, true, true, true));
+    expect(plan.stairs).toHaveLength(1);
+    expect(Math.cos(plan.stairs![0].rotation)).toBeCloseTo(-1);
+  });
+
+  it('requires paired stair marks, a matching enclosure and an upper level', () => {
+    for (const buf of [stairRoom(false, true), stairRoom(true, false), stairRoom(true, true, false)]) {
+      expect(importChiefPlan(buf).plan.stairs).toHaveLength(0);
+    }
+  });
+
   // Opt-in for local drawings. Never include customer plans in the repository.
+  const native = process.env.CHIEF_STRUCTURE_SAMPLE;
+  it.runIf(native)('builds native roof planes, cutouts and stairs from a separate reference plan', () => {
+    const { plan, summary } = importChiefPlan(fs.readFileSync(native!));
+    expect(summary.roofPlanes).toBeGreaterThan(0);
+    expect(summary.stairFlights).toBeGreaterThan(0);
+    expect(summary.rebuiltRoofPlanes + summary.rebuiltStairs).toBe(0);
+    const store = new PlanStore();
+    store.load(plan);
+    store.load(JSON.parse(JSON.stringify(store.data)));
+    const d = store.data;
+    expect(d.roofPlanes).toHaveLength(summary.roofPlanes);
+    for (const plane of d.roofPlanes!) {
+      expect(plane.holes ?? []).toEqual(plane.cutouts ?? []);
+      expect(plane.auto).toBe(false);
+    }
+    expect(d.stairs).toHaveLength(summary.stairFlights + summary.landings);
+    verifyScene({ store, prefs: { get: () => undefined }, isLayerVisible3d: () => true } as unknown as App);
+  }, 30000);
+
   const sample = process.env.CHIEF_PLAN_SAMPLE;
   it.runIf(sample)('round-trips a local plan through the full model, drawing and 3D builders', () => {
     const buf = fs.readFileSync(sample!);
@@ -360,7 +515,13 @@ describe('Chief Architect .plan importer', () => {
     const d = store.data;
     const walls = parsed.floors.flatMap(f => f.walls);
     expect(d.levels).toHaveLength(summary.levels);
-    expect(d.roofPlanes).toHaveLength(0);
+    expect(d.roofPlanes).toHaveLength(summary.roofPlanes + summary.rebuiltRoofPlanes);
+    expect(d.stairs).toHaveLength(summary.stairFlights + summary.landings + summary.rebuiltStairs);
+    expect(summary.roofPlanes).toBe(parsed.floors.flatMap(f => f.roofs).length);
+    expect(summary.stairFlights + summary.landings).toBe(parsed.floors.flatMap(f => f.stairs).length);
+    for (const s of d.stairs ?? []) {
+      if (s.reconstructed) expect(stairInfo(d, s).h.reachesAbove).toBe(true);
+    }
     expect(summary.walls).toBe(walls.length);
     expect(d.openings).toHaveLength(walls.flatMap(w => w.openings).length);
     expect(d.objects).toHaveLength(summary.cabinets + summary.fixtures + summary.electrical);
@@ -387,16 +548,6 @@ describe('Chief Architect .plan importer', () => {
       images += drawing.prims.filter(p => p.k === 'image').length;
     }
     expect(images).toBe(d.textures.length);
-    const scene = buildScene(app);
-    try {
-      expect(scene.failed).toEqual([]);
-      expect(scene.root.children.length).toBeGreaterThan(0);
-      scene.root.updateMatrixWorld();
-      scene.root.traverse(obj => {
-        if (!obj.matrixWorld.elements.every(Number.isFinite)) throw new Error('Invalid 3D position');
-      });
-    } finally {
-      disposeTree(scene.root);
-    }
+    verifyScene(app);
   }, 30000);
 });

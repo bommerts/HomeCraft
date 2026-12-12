@@ -116,6 +116,8 @@ export interface ChiefElectrical {
 
 export interface ChiefFloor {
   index: number;
+  roofs: ChiefRoof[];
+  stairs: ChiefStair[];
   elevation?: number;
   ceilingHeight?: number;
   baseMolding?: { height: number; width: number };
@@ -132,6 +134,7 @@ export interface ChiefFloor {
 
 export interface ParsedChiefPlan {
   version: number;
+  roofPitch?: number;
   isLayout: boolean;
   product?: string;
   build?: string;
@@ -152,6 +155,9 @@ const T_ROOM = 23;
 const T_TEXT = 25;
 const T_FLOOR = 30;
 const T_WALL_LINE = 31;
+const T_STAIR = 46;
+const T_LANDING = 47;
+const T_ROOF = 50;
 const T_MULLED = 55;
 const T_WALL_SURF = 93;
 const T_FIXTURE = 123;
@@ -760,6 +766,151 @@ function richTextX12(dv: DataView, c: ChiefChunk): ChiefTextLabel | null {
   return lines.length ? { x, y, text: lines.join('\n'), width, height } : null;
 }
 
+interface Segment {
+  start: Point;
+  dir: Point;
+  length: number;
+}
+
+export interface ChiefRoof {
+  outline: Point[];
+  holes: Point[][];
+  baseline: Segment;
+  pitch: number;
+  height: number;
+}
+
+export type ChiefStair =
+  | { kind: 'flight'; axis: Segment; width: number; treads: number; bottom: number; rise: number }
+  | { kind: 'landing'; center: Point; dir: Point; width: number; length: number; height: number };
+
+const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+const endpoint = (s: Segment) => ({ x: s.start.x + s.length * s.dir.x, y: s.start.y + s.length * s.dir.y });
+
+function segmentAt(dv: DataView, pos: number, end: number): Segment | undefined {
+  if (pos + 40 > end) return;
+  const n = (k: number) => dv.getFloat64(pos + k, true);
+  const x = n(0), y = n(8), dx = n(16), dy = n(24), length = n(32);
+  if (Math.abs(x) <= 1e7 && Math.abs(y) <= 1e7 && Math.abs(Math.hypot(dx, dy) - 1) < 1e-6 &&
+      length >= 0 && length <= 100000) return { start: { x, y }, dir: { x: dx, y: dy }, length };
+}
+
+// A roof's outer boundary and cutouts are separate counted chains of
+// inline line records. A landing uses the same encoding. Never bridge a
+// missing edge or consume a nested roof accessory as part of the outline.
+function outlines(dv: DataView, c: ChiefChunk, end: number): Point[][] {
+  const loops: Point[][] = [];
+  let points: Point[] = [], left = 0, last: Point | undefined;
+  let child = 0;
+  for (let at = c.off + 12; at + 84 <= end; at++) {
+    if (dv.getUint16(at, true) !== T_WALL_LINE) continue;
+    while (child < c.children.length && c.children[child].end <= at) child++;
+    const style = c.children[child];
+    if (style && style.off <= at) continue;
+    // An inline style, a reference to a shared style, or no style.
+    const pos = style?.type === 131 && style.off === at + 19 ? style.end + 25 :
+      at + (dv.getUint8(at + 18) === 1 && dv.getUint32(at + 19, true) === 1 ? 56 : 44);
+    if (pos + 40 > end || dv.getUint8(pos - 21) !== 254) continue;
+    const segment = segmentAt(dv, pos, end);
+    if (!segment) continue;
+    if (!left) {
+      const count = dv.getUint32(at - 4, true);
+      if (count < 3 || count > 8192) continue;
+      left = count;
+    } else if (last && distance(last, segment.start) > 0.01) return [];
+    last = endpoint(segment);
+    if (segment.length > 0.001) points.push(segment.start);
+    if (--left === 0) {
+      if (points.length < 3 || distance(last, points[0]) > 0.01) return [];
+      loops.push(points);
+      points = [];
+    }
+    at = pos + 39;
+  }
+  return left ? [] : loops;
+}
+
+// The pitch is an angle in radians. A root-level record describes the
+// default only. Placed roof planes belong to floors and have a baseline.
+function roofRecord(dv: DataView, c: ChiefChunk, version: number, defaults: true): number | undefined;
+function roofRecord(dv: DataView, c: ChiefChunk, version: number, defaults: false): ChiefRoof | undefined;
+function roofRecord(dv: DataView, c: ChiefChunk, version: number, defaults: boolean): ChiefRoof | number | undefined {
+  const stop = c.children.find(child => child.type === T_ROOF || child.type === T_WALL_SURF)?.off ?? c.end;
+  const angleOffset = version >= 3500 ? 76 : 68;
+  // The baseline's unindexed style distinguishes it from the boundary lines.
+  for (let pos = stop - angleOffset - 8; pos >= Math.max(c.off + 33, stop - 1024); pos--) {
+    if (dv.getUint8(pos - 21) !== 254 || dv.getUint32(pos - 20, true) !== 0xffffffff ||
+        ![1, 2].includes(dv.getUint32(pos + 64, true))) continue;
+    const baseline = segmentAt(dv, pos, stop);
+    if (!baseline || baseline.length < 0.01) continue;
+    const angle = dv.getFloat64(pos + angleOffset, true);
+    if (!(angle >= 0 && angle <= Math.atan(4))) continue;
+    const pitch = Math.round(Math.tan(angle) * 12 * 1e6) / 1e6;
+    if (defaults) return pitch;
+    const height = dv.getFloat64(pos + 56, true) + (version >= 3500 ? dv.getFloat64(pos + 68, true) : 0);
+    if (!(Math.abs(height) <= 100000)) return;
+    const [outline, ...holes] = outlines(dv, c, pos - 25);
+    if (outline && Math.abs(outline.reduce((area, p, i) => {
+      const q = outline[(i + 1) % outline.length];
+      return area + p.x * q.y - q.x * p.y;
+    }, 0)) > 0.02) return { outline, holes, baseline, pitch, height };
+  }
+}
+
+function stairRecord(dv: DataView, c: ChiefChunk): ChiefStair | undefined {
+  if (c.type === T_LANDING) {
+    const [poly] = outlines(dv, c, c.children.find(x => x.type === T_WALL_SURF)?.off ?? c.end);
+    if (poly?.length !== 4 || c.end - c.off < 27) return;
+    const [a, b, d, e] = poly;
+    const width = distance(a, b), length = distance(a, e);
+    const height = dv.getFloat64(c.end - 26, true);
+    if (!(width >= 12 && width <= 240 && length >= 12 && length <= 1200 && height >= 1 && height <= 600 &&
+          Math.abs(width - distance(d, e)) < 0.01 && Math.abs(length - distance(b, d)) < 0.01 &&
+          Math.abs(distance(a, d) - distance(b, e)) < 0.01)) return;
+    return { kind: 'landing', center: { x: (a.x + d.x) / 2, y: (a.y + d.y) / 2 },
+      dir: { x: (e.x - a.x) / length, y: (e.y - a.y) / length }, width, length, height };
+  }
+
+  // Type 46 can contain several collinear sections. Each lists its own
+  // tread count. Reject bends instead of turning them into a straight run.
+  const ranges = ownRanges(c);
+  let axis: Segment | undefined, treads = 0;
+  for (const [start, end] of ranges) {
+    if (start > c.off + 65536) break;
+    for (let pos = start + 25; pos + 47 <= Math.min(end, c.off + 65536); pos++) {
+      if (dv.getUint8(pos - 21) !== 254 || dv.getUint8(pos + 40) !== 1 || dv.getUint32(pos + 41, true) !== 4) continue;
+      const s = segmentAt(dv, pos, end);
+      const n = dv.getUint16(pos + 45, true);
+      if (!s || n < 1 || n > 79 || s.length < 4 * n || s.length > 30 * n) continue;
+      if (!axis) axis = s;
+      else {
+        if (distance(endpoint(axis), s.start) > 0.01 || distance(axis.dir, s.dir) > 1e-5) return;
+        axis.length += s.length;
+      }
+      treads += n;
+      pos += 46;
+    }
+  }
+  if (!axis || treads > 79) return;
+  // The final dimensions repeat the count and run per tread. Cross-check
+  // those with the axis and both elevations before accepting a flight.
+  for (const [start, end] of ranges) {
+    if (start < c.off + 100 || end - start < 168) continue;
+    for (const widthAt of [start + 4, start + 17]) {
+      for (const delta of [149, 150]) {
+        const at = widthAt + delta;
+        if (at + 26 > end || dv.getUint16(at, true) !== treads) continue;
+        const n = (pos: number) => dv.getFloat64(pos, true);
+        const width = n(widthAt), topStep = n(widthAt + 8), bottom = n(widthAt + 16), riser = n(at + 2);
+        if (width >= 12 && width <= 240 && riser >= 1 && riser <= 20 && (treads + 1) * riser <= 600 && Math.abs(bottom) <= 100000 &&
+            Math.abs(axis.length - n(at - 8) * treads) < 0.01 && Math.abs(topStep - bottom - treads * riser) < 0.01) {
+          return { kind: 'flight', axis, treads, width, bottom, rise: riser * (treads + 1) };
+        }
+      }
+    }
+  }
+}
+
 /** Parse a Chief Architect .plan binary into structured floors, walls, openings, rooms, and objects. */
 export function parseChiefPlan(input: ArrayBuffer | Uint8Array): ParsedChiefPlan {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
@@ -806,6 +957,8 @@ export function parseChiefPlan(input: ArrayBuffer | Uint8Array): ParsedChiefPlan
   const { all, roots } = scanChunkTree(bytes, dv, scanStart);
   const wallTypeMap = parseWallTypes(bytes, dv, all);
   const floorChunks = roots.filter((r) => r.type === T_FLOOR);
+  const roofDefault = roots.find(r => r.type === T_ROOF);
+  const roofPitch = roofDefault && roofRecord(dv, roofDefault, version, true);
 
   const unhandledCounts: Record<number, number> = {};
   const skip = (type: number) => { unhandledCounts[type] = (unhandledCounts[type] ?? 0) + 1; };
@@ -814,6 +967,8 @@ export function parseChiefPlan(input: ArrayBuffer | Uint8Array): ParsedChiefPlan
 
   floorChunks.forEach((fl, idx) => {
     const walls: ChiefWall[] = [];
+    const roofs: ChiefRoof[] = [];
+    const stairs: ChiefStair[] = [];
     const rooms: ChiefRoom[] = [];
     const labels: ChiefTextLabel[] = [];
     const cabinets: ChiefBoxObject[] = [];
@@ -872,6 +1027,12 @@ export function parseChiefPlan(input: ArrayBuffer | Uint8Array): ParsedChiefPlan
           layers: wt?.layers,
           openings,
         });
+      } else if (ch.type === T_ROOF) {
+        const roof = roofRecord(dv, ch, version, false);
+        if (roof) roofs.push(roof); else skip(ch.type);
+      } else if (ch.type === T_STAIR || ch.type === T_LANDING) {
+        const stair = stairRecord(dv, ch);
+        if (stair) stairs.push(stair); else skip(ch.type);
       } else if (ch.type === T_ROOM) {
         const r = parseRoom(bytes, dv, ch, version);
         if (r) rooms.push(r);
@@ -918,13 +1079,16 @@ export function parseChiefPlan(input: ArrayBuffer | Uint8Array): ParsedChiefPlan
         heightCounts.set(k, (heightCounts.get(k) ?? 0) + 1);
       }
     }
-    const header = x12 && (fl.children[0]?.off ?? fl.end) >= fl.off + 312;
-    const ceiling = header ? dv.getFloat64(fl.off + 304, true) : NaN;
-    const elevation = header ? dv.getFloat64(fl.off + 295, true) : NaN;
+    const z = x12 ? 295 : version === 3589 ? 477 : 0;
+    const header = z && (fl.children[0]?.off ?? fl.end) >= fl.off + z + 17;
+    const ceiling = header ? dv.getFloat64(fl.off + z + 9, true) : NaN;
+    const elevation = header ? dv.getFloat64(fl.off + z, true) : NaN;
     const ceilingHeight = ceiling >= 36 && ceiling <= 600 ? ceiling : [...heightCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
 
     floors.push({
       index: idx,
+      roofs,
+      stairs,
       baseMolding,
       elevation: Math.abs(elevation) <= 100000 ? elevation : undefined,
       ceilingHeight,
@@ -947,6 +1111,7 @@ export function parseChiefPlan(input: ArrayBuffer | Uint8Array): ParsedChiefPlan
 
   return {
     version,
+    roofPitch,
     isLayout,
     product: metadata['Last Save Product'] ?? metadata['First Save Product'],
     build: metadata['Last Save Build'] ?? metadata['First Save Build'],

@@ -19,6 +19,8 @@ export type TreadLock = 'depth' | 'count';
 export interface Stair {
   id: string;
   levelId: string;
+  /** Inferred from plan annotations and room geometry during import. */
+  reconstructed?: boolean;
   type: StairType;
   /**
    * Reference point in plan inches. Straight, L, U, winder stairs and ramps:

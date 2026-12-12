@@ -40,6 +40,9 @@ async function showSummary(app: App, fileName: string, s: ChiefImportSummary, no
           ['Windows', String(s.windows)],
         ];
         if (s.openings) rows.push(['Cased openings', String(s.openings)]);
+        if (s.roofPlanes) rows.push(['Roof planes', String(s.roofPlanes)]);
+        if (s.stairFlights) rows.push(['Stair flights', String(s.stairFlights)]);
+        if (s.landings) rows.push(['Stair landings', String(s.landings)]);
         rows.push(['Named rooms', String(s.rooms)]);
         if (s.cabinets) rows.push(['Cabinets', String(s.cabinets)]);
         if (s.fixtures) rows.push(['Fixtures & furniture', String(s.fixtures)]);
@@ -55,6 +58,12 @@ async function showSummary(app: App, fileName: string, s: ChiefImportSummary, no
           t.append(tr);
         }
         box.append(h, t);
+        if (s.rebuiltRoofPlanes || s.rebuiltStairs) {
+          const estimates = [];
+          if (s.rebuiltRoofPlanes) estimates.push(plural(s.rebuiltRoofPlanes, 'roof plane'));
+          if (s.rebuiltStairs) estimates.push(plural(s.rebuiltStairs, 'stair flight'));
+          box.append(el('h3', '', 'Reconstructed from the drawing'), el('p', '', estimates.join(' and ')));
+        }
       }
       if (s.skipped.length) {
         box.append(el('h3', '', 'Not imported'));
@@ -76,7 +85,7 @@ async function showSummary(app: App, fileName: string, s: ChiefImportSummary, no
           el(
             'p',
             'muted ifc-note',
-            'Loaded as a new Open Architect plan so your original .plan file stays untouched. Use File > Save to save as a .house file, and Build > Roof to add a roof.',
+            'Your original .plan file stays untouched. Use File > Save to keep this drawing as a .house file.',
           ),
         );
       }
@@ -101,7 +110,8 @@ export async function importChiefPlanBytes(app: App, data: ArrayBuffer | Uint8Ar
   }
 
   const s = result.summary;
-  const totalItems = s.walls + s.rooms + s.cabinets + s.fixtures + s.electrical + s.dimensions + s.notes + s.lines;
+  const totalItems = s.walls + s.rooms + s.cabinets + s.fixtures + s.electrical + s.dimensions + s.notes + s.lines +
+    s.roofPlanes + s.stairFlights + s.landings;
   if (!totalItems) {
     await showSummary(app, fileName, result.summary, true);
     return false;
