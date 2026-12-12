@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
-import type { Mesh } from 'three';
+import { Raycaster, Vector3, type Mesh } from 'three';
 import type { App } from '../../core/app';
 import { buildScene, disposeTree } from '../../core/build3d';
 import { DrawingBuilder } from '../../core/drawing';
 import { catalog, drawers } from '../../core/registry';
 import { loadAllRegistries } from '../../core/ui/ui-test-env';
-import { PlanStore } from '../../core/model';
+import { add, dot, perp, scale, sub } from '../../core/geometry';
+import { PlanStore, pointOnWall } from '../../core/model';
+import { EYE_HEIGHT, View3D } from '../../core/view3d';
 import { stairInfo } from '../stairs/heights';
 import { stairwellFor } from '../stairs/stairwell';
 import { importChiefPlan } from './import';
@@ -205,7 +207,10 @@ function stairChunk(treads = 8) {
   return chunk(46, concatBytes(axis, chunk(93, new Uint8Array(8)), dims));
 }
 
-function stairRoom(up: boolean, down: boolean, secondFloor = true, reversed = false) {
+type LandingCase = 'closed' | 'door' | 'window' | 'side-exit' | 'outside' | 'siding' | 'closet' | 'void';
+
+function stairRoom(up: boolean, down: boolean, options: { singleFloor?: boolean; reversed?: boolean; landing?: LandingCase } = {}) {
+  const { singleFloor, reversed, landing } = options;
   const walls = concatBytes(makeWallChunk(0, 0, 1, 0, 48, 1), makeWallChunk(48, 0, 0, 1, 150, 1),
     makeWallChunk(48, 150, -1, 0, 48, 1), makeWallChunk(0, 150, 0, -1, 150, 1));
   const header = (z: number) => concatBytes(new Uint8Array(287), f64(z), new Uint8Array(1), f64(108));
@@ -216,8 +221,22 @@ function stairRoom(up: boolean, down: boolean, secondFloor = true, reversed = fa
   };
   const main = chunk(30, concatBytes(header(0), walls,
     ...(up ? [mark('UP', reversed ? 130 : 20)] : []), ...(down ? [mark('DN', reversed ? 20 : 130)] : [])));
-  const upper = chunk(30, concatBytes(header(120), walls));
-  return makeSyntheticPlan(2994, secondFloor ? [main, upper] : [main], [roofChunk(false)]);
+  // The landing is offset slightly from the stair. Its far wall runs past
+  // both side walls, in the opposite direction to the near wall.
+  const door = (offset: number) => makeOpeningChunk(9, offset, 36, 80, 80, 'Door', 2994);
+  const upperWalls = !landing ? walls : concatBytes(
+    makeWallChunk(0.5, 145, 1, 0, 50, 1, landing === 'door' ? [door(23.5)] : []),
+    makeWallChunk(0.5, 145, 0, 1, 74, 1, landing === 'side-exit' ? [door(37)] : []),
+    makeWallChunk(50.5, 145, 0, 1, 74, 1),
+    makeWallChunk(96, 219, -1, 0, 144, 2, landing === 'window' ? [makeOpeningChunk(10, 72, 36, 48, 80, 'Window', 2994)] : []),
+    ...(landing === 'outside' ? [] : [makeWallChunk(-48, 219, 0, 1, 120, 1),
+      makeWallChunk(-48, 339, 1, 0, 144, 1), makeWallChunk(96, 339, 0, -1, 120, 1)]),
+    ...(landing === 'closet' ? [makeRoomChunk('Closet', 24, 180, 108)] : []),
+    ...(landing === 'void' ? [makeRoomChunk('Open Below', 24, 262, 108)] : []),
+  );
+  const upper = chunk(30, concatBytes(header(120), upperWalls));
+  const farType = makeWallTypeChunk(2, landing === 'siding' ? 'Siding-6' : 'Interior-6', [0.5, 6, 6.5]);
+  return makeSyntheticPlan(2994, singleFloor ? [main] : [main, upper], [roofChunk(false), farType]);
 }
 
 function verifyScene(app: App): void {
@@ -238,6 +257,33 @@ function verifyScene(app: App): void {
       rendered.add(ref.id);
     });
     for (const item of [...(d.roofPlanes ?? []), ...(d.stairs ?? [])]) expect(rendered.has(item.id), item.id).toBe(true);
+    // Exercise the walkthrough's actual floor and collision queries without
+    // constructing a WebGL renderer. Cross the last step and both openings.
+    const walk: View3D = Object.assign(Object.create(View3D.prototype), { app, blockers: scene.blockers, surfaces: scene.surfaces });
+    for (const stair of d.stairs ?? []) {
+      const passages = d.openings.filter(o => o.id.startsWith(`${stair.id}-passage-`));
+      if (passages.length !== 2) continue;
+      const forward = { x: Math.sin(stair.rotation), y: -Math.cos(stair.rotation) };
+      const top = add(stair, scale(forward, stair.tread * (stair.risers! - 1)));
+      const elevation = app.store.levelAbove(stair.levelId)!.elevation;
+      const offsets = passages.map(o => {
+        const delta = sub(pointOnWall(app.store.wall(o.wallId)!, o.offset), top);
+        expect(dot(delta, perp(forward))).toBeCloseTo(0);
+        return dot(delta, forward);
+      });
+      const end = Math.max(...offsets) + 12;
+      const start = add(top, scale(forward, -24));
+      const ray = new Raycaster(new Vector3(start.x, elevation + EYE_HEIGHT, start.y),
+        new Vector3(forward.x, 0, forward.y), 0, end + 24);
+      expect(ray.intersectObject(scene.root).map(hit => hit.object.userData.ref?.type)).toEqual([]);
+      let feet = elevation - 3 * stairInfo(d, stair).L.rH;
+      for (let at = -24; at < end; at++) {
+        const p = add(top, scale(forward, at));
+        feet = walk.groundBelow(p, feet);
+        expect(walk.blockedAt(p.x, p.y, feet, feet + EYE_HEIGHT), `Blocked ${at} inches from stair exit`).toBe(false);
+        if (at > 0) expect(feet, `Landing height at ${at}`).toBeCloseTo(elevation);
+      }
+    }
   } finally {
     disposeTree(scene.root);
   }
@@ -469,15 +515,45 @@ describe('Chief Architect .plan importer', () => {
   });
 
   it('keeps a reversed stair ending on the other edge of the upstairs room', () => {
-    const { plan } = importChiefPlan(stairRoom(true, true, true, true));
+    const { plan } = importChiefPlan(stairRoom(true, true, { reversed: true }));
     expect(plan.stairs).toHaveLength(1);
     expect(Math.cos(plan.stairs![0].rotation)).toBeCloseTo(-1);
   });
 
   it('requires paired stair marks, a matching enclosure and an upper level', () => {
-    for (const buf of [stairRoom(false, true), stairRoom(true, false), stairRoom(true, true, false)]) {
+    for (const buf of [stairRoom(false, true), stairRoom(true, false), stairRoom(true, true, { singleFloor: true })]) {
       expect(importChiefPlan(buf).plan.stairs).toHaveLength(0);
     }
+  });
+
+  it('keeps two aligned, walkable passages across an enclosed landing after reload', () => {
+    const { plan, summary } = importChiefPlan(stairRoom(true, true, { landing: 'closed' }));
+    expect(summary).toMatchObject({ stairOpenings: 2, rebuiltStairs: 1, openings: 0 });
+    expect(summary.warnings.join(' ')).not.toContain('wall crosses');
+    const store = new PlanStore();
+    store.load(plan);
+    store.load(JSON.parse(JSON.stringify(store.data)));
+    const openings = store.openingsOn('L2');
+    expect(openings).toHaveLength(2);
+    expect(store.rooms('L2')).toHaveLength(2);
+    expect(store.openingsOn('L1')).toHaveLength(0);
+    for (const o of openings) expect(o).toMatchObject({ kind: 'opening', width: 38, height: 84, sill: 0 });
+    expect(openings.map(o => pointOnWall(store.wall(o.wallId)!, o.offset))).toEqual([{ x: 24, y: -145 }, { x: 24, y: -219 }]);
+    verifyScene({ store, prefs: { get: () => undefined }, isLayerVisible3d: () => true } as unknown as App);
+  });
+
+  it('uses an existing door without cutting a duplicate or resizing it', () => {
+    const { plan, summary } = importChiefPlan(stairRoom(true, true, { landing: 'door' }));
+    expect(summary.stairOpenings).toBe(1);
+    expect(plan.openings).toMatchObject([{ kind: 'door', width: 36, offset: 23.5 }, { kind: 'opening', width: 36, offset: 72 }]);
+  });
+
+  it.each(['window', 'side-exit', 'outside', 'siding', 'closet', 'void'] as const)('preserves both walls for an ambiguous landing (%s)', landing => {
+    const { plan, summary } = importChiefPlan(stairRoom(true, true, { landing }));
+    expect(summary.rebuiltStairs).toBe(1);
+    expect(summary.stairOpenings).toBe(0);
+    expect(plan.openings).toHaveLength(landing === 'window' || landing === 'side-exit' ? 1 : 0);
+    expect(summary.warnings.join(' ')).toContain('wall crosses');
   });
 
   // Opt-in for local drawings. Never include customer plans in the repository.
@@ -523,7 +599,7 @@ describe('Chief Architect .plan importer', () => {
       if (s.reconstructed) expect(stairInfo(d, s).h.reachesAbove).toBe(true);
     }
     expect(summary.walls).toBe(walls.length);
-    expect(d.openings).toHaveLength(walls.flatMap(w => w.openings).length);
+    expect(d.openings).toHaveLength(walls.flatMap(w => w.openings).length + summary.stairOpenings);
     expect(d.objects).toHaveLength(summary.cabinets + summary.fixtures + summary.electrical);
     expect(d.dimensions).toHaveLength(summary.dimensions);
     expect(d.cadShapes).toHaveLength(summary.lines);

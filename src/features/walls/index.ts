@@ -14,7 +14,7 @@ import type { App } from '../../core/app';
 import type { Prim } from '../../core/drawing';
 import type { Build3DContext, DragSession, EntityRef, Handle, SnapOptions, Tool, ToolPointer } from '../../core/registry';
 import { prismSides } from '../../core/build3d';
-import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp, POINT_EPS, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
+import { add, closestOnSegment, cross, dist, dot, len, lineIntersect, norm, perp, POINT_EPS, pointInPolygon, samePoint, scale, sub, v, type Vec2 } from '../../core/geometry';
 import { addWallPieces, clone, deleteWall, newId, registerNormalizer, registerWallMergeSpec, registerWallReverseHook, requestWallMerge, type Opening, type PlanData, type Wall } from '../../core/model';
 import { registerBuilder3D, registerDrawer, registerEntityType, registerFeature, registerLayer, registerTool, registerToolGroup, registerWallKind, wallKinds } from '../../core/registry';
 import { formatLength } from '../../core/units';
@@ -990,6 +990,7 @@ registerBuilder3D({
       const elev = level.elevation;
       // Walls above the bottom level run down through the floor structure so the rim is closed.
       const y0 = store.levelBelow(level.id) ? elev - level.floorThickness : elev;
+      const holes = y0 < elev ? ctx.floorHoles(level.id) : [];
       for (const w of store.wallsOn(level.id)) {
         const outline = outlines.get(w.id);
         if (!outline) continue;
@@ -1063,7 +1064,10 @@ registerBuilder3D({
         for (const g of gaps) {
           const o = g.opening;
           const top = maxTop(g.s0, g.s1);
-          const sillY = elev + o.sill;
+          // No floor rim under a doorway entirely over a stairwell. Leaving
+          // it here would put a solid bar across the final treads.
+          const overHole = o.kind !== 'window' && o.sill === 0 && holes.some(h => g.rect.every(p => pointInPolygon(p, h)));
+          const sillY = overHole ? y0 : elev + o.sill;
           const headY = Math.min(top, elev + o.sill + o.height);
           addPiece(g.rect, y0, sillY);
           addPiece(g.rect, headY, null);

@@ -62,7 +62,8 @@ async function showSummary(app: App, fileName: string, s: ChiefImportSummary, no
           const estimates = [];
           if (s.rebuiltRoofPlanes) estimates.push(plural(s.rebuiltRoofPlanes, 'roof plane'));
           if (s.rebuiltStairs) estimates.push(plural(s.rebuiltStairs, 'stair flight'));
-          box.append(el('h3', '', 'Reconstructed from the drawing'), el('p', '', estimates.join(' and ')));
+          if (s.stairOpenings) estimates.push(plural(s.stairOpenings, 'stair landing opening'));
+          box.append(el('h3', '', 'Reconstructed from the drawing'), el('p', '', estimates.join(', ')));
         }
       }
       if (s.skipped.length) {
