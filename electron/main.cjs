@@ -10,16 +10,21 @@
 //   - Auto Save files live in userData/Archives/AutoSave, one per open
 //     document, written by the page on its Auto Save interval.
 //   - Closing with unsaved changes asks Save / Don't Save / Cancel.
-//   - A second launch (double-clicking a .house file, Open With) hands its
+//   - A second launch (double-clicking a plan, Open With) hands its
 //     file to the running window instead of starting another instance.
 
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, screen, shell } = require('electron');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 const path = require('node:path');
-const { archiveDirName, archiveFileName, planArgFromArgv, restoreBounds, safeKey, writeFileAtomic, ARCHIVE_MODES } = require('./file-utils.cjs');
+const { archiveDirName, datedArchives, savePlanFile, planArgFromArgv, readPlanFile, readAutosaves, saveAutosaveIndex, restoreBounds, safeKey, writeFileAtomic } = require('./file-utils.cjs');
 
 const FILTERS = [{ name: 'Open Architect plan', extensions: ['house'] }];
+const OPEN_FILTERS = [
+  { name: 'All supported plans', extensions: ['house', 'plan'] },
+  { name: 'Open Architect plan', extensions: ['house'] },
+  { name: 'Chief Architect plan', extensions: ['plan'] },
+];
 const APP_NAME = 'Open Architect';
 
 // Automated tests: a private profile folder, and windows that are never shown.
@@ -64,6 +69,7 @@ function knownPlanSet() {
   return knownPlans;
 }
 function rememberPlan(filePath) {
+  if (path.extname(filePath).toLowerCase() !== '.house') return;
   const set = knownPlanSet();
   const p = path.resolve(filePath);
   set.delete(p);
@@ -87,6 +93,8 @@ const closeRequested = new WeakSet();
 const liveSessions = new Map(); // webContents id -> session id
 /** Plans named on the command line or by a second instance, waiting for the page. */
 const pendingOpen = [];
+// One-time read access for OS-supplied Chief files, never a writable or persisted path.
+const pendingImports = new Set();
 const pageReady = new WeakSet();
 
 const WINDOW_FILE = 'window.json';
@@ -296,14 +304,18 @@ function requestOpen(filePath) {
   let p;
   try {
     p = path.resolve(filePath);
-    if (path.extname(p).toLowerCase() !== '.house' || !fsSync.statSync(p).isFile()) return;
+    if (!['.house', '.plan'].includes(path.extname(p).toLowerCase()) || !fsSync.statSync(p).isFile()) return;
   } catch {
     return;
   }
-  rememberPlan(p);
+  if (path.extname(p).toLowerCase() === '.plan') {
+    pendingImports.delete(p);
+    pendingImports.add(p);
+    if (pendingImports.size > 50) pendingImports.delete(pendingImports.values().next().value);
+  } else rememberPlan(p);
   const win = mainWindow;
   if (win && !win.isDestroyed() && pageReady.has(win.webContents)) win.webContents.send('plan:open-request', p);
-  else pendingOpen.push(p);
+  else pendingOpen[0] = p; // At startup the app opens the most recent request.
 }
 
 // The page's document state, for the close question and Auto Save clean-up.
@@ -337,20 +349,7 @@ ipcMain.handle('plan:pending', (event) => {
 const archivesRoot = () => path.join(app.getPath('userData'), 'Archives');
 const archiveDirFor = (planPath) => path.join(archivesRoot(), archiveDirName(planPath));
 
-/** Copy the file that is about to be replaced into the plan's Archive folder. */
-async function archivePrevious(filePath, mode) {
-  if (!ARCHIVE_MODES.includes(mode) || mode === 'off') return;
-  try {
-    await fs.access(filePath);
-  } catch {
-    return; // a new file: nothing to archive
-  }
-  const dir = archiveDirFor(filePath);
-  await fs.mkdir(dir, { recursive: true });
-  await fs.copyFile(filePath, path.join(dir, archiveFileName(filePath, mode)));
-}
-
-ipcMain.handle('plan:save', async (event, { text, suggestedPath, saveAs, archive }) => {
+ipcMain.handle('plan:save', async (event, { text, suggestedPath, saveAs, archive, archiveMax }) => {
   if (typeof text !== 'string') throw new Error('Nothing to save.');
   const candidate = !saveAs && typeof suggestedPath === 'string' && suggestedPath ? path.resolve(suggestedPath) : null;
   let filePath = candidate && path.extname(candidate).toLowerCase() === '.house' && knownPlanSet().has(candidate) ? candidate : null;
@@ -366,13 +365,7 @@ ipcMain.handle('plan:save', async (event, { text, suggestedPath, saveAs, archive
   }
   filePath = path.resolve(filePath);
   try {
-    await archivePrevious(filePath, typeof archive === 'string' ? archive : 'previous');
-  } catch (err) {
-    // An archive that cannot be written must not stop the save itself.
-    console.warn('Auto Archive failed', err);
-  }
-  try {
-    await writeFileAtomic(fs, filePath, text);
+    await savePlanFile(fs, filePath, text, archiveDirFor(filePath), archive ?? 'previous', archiveMax);
   } catch (err) {
     throw new Error(saveErrorText(err, filePath));
   }
@@ -396,25 +389,27 @@ ipcMain.handle('plan:open', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   const result = await dialog.showOpenDialog(win, {
     title: 'Open Plan',
-    filters: FILTERS,
+    filters: OPEN_FILTERS,
     properties: ['openFile'],
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   const filePath = result.filePaths[0];
-  const text = await fs.readFile(filePath, 'utf8');
+  const file = await readPlanFile(fs, filePath);
   rememberPlan(filePath);
-  return { path: filePath, text };
+  return file;
 });
 
 // File > Open Recent Documents, files from the command line and dropped files:
-// reopen a .house file, but only one that main itself returned from its
-// dialogs or was handed by the system (never an arbitrary page-supplied path).
+// accept only known native files or a pending Chief import from the OS.
 ipcMain.handle('plan:openPath', async (_event, requested) => {
   if (typeof requested !== 'string' || requested.length > 4096) return null;
   const filePath = path.resolve(requested);
-  if (path.extname(filePath).toLowerCase() !== '.house' || !knownPlanSet().has(filePath)) return null;
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.plan') {
+    if (!pendingImports.delete(filePath)) return null;
+  } else if (ext !== '.house' || !knownPlanSet().has(filePath)) return null;
   try {
-    return { path: filePath, text: await fs.readFile(filePath, 'utf8') };
+    return await readPlanFile(fs, filePath);
   } catch {
     return null;
   }
@@ -446,7 +441,7 @@ ipcMain.handle('archives:open', async (_event, planPath) => {
 ipcMain.handle('archives:count', async (_event, planPath) => {
   if (typeof planPath !== 'string' || !planPath) return 0;
   try {
-    return (await fs.readdir(archiveDirFor(planPath))).filter((f) => f.toLowerCase().endsWith('.house')).length;
+    return (await datedArchives(fs, archiveDirFor(planPath), planPath)).length;
   } catch {
     return 0;
   }
@@ -456,35 +451,10 @@ ipcMain.handle('archives:count', async (_event, planPath) => {
 // Auto Save files: userData/Archives/AutoSave/<key>.house plus index.json.
 
 const autosaveDir = () => path.join(archivesRoot(), 'AutoSave');
-const autosaveIndexFile = () => path.join(autosaveDir(), 'index.json');
 let autosaveIndex = null; // key -> entry
-let indexWrite = Promise.resolve();
 
 async function loadAutosaveIndex() {
-  if (autosaveIndex) return autosaveIndex;
-  autosaveIndex = new Map();
-  try {
-    const list = JSON.parse(await fs.readFile(autosaveIndexFile(), 'utf8'));
-    if (Array.isArray(list)) for (const e of list) if (e && typeof e.key === 'string' && typeof e.file === 'string') autosaveIndex.set(e.key, e);
-  } catch {
-    // no index yet
-  }
-  // Temporary files of writes cut short when the program quit.
-  try {
-    for (const f of await fs.readdir(autosaveDir())) if (/^\..+\.tmp$/.test(f)) await fs.rm(path.join(autosaveDir(), f), { force: true });
-  } catch {
-    // no folder yet
-  }
-  return autosaveIndex;
-}
-
-function saveAutosaveIndex() {
-  const list = [...autosaveIndex.values()];
-  indexWrite = indexWrite
-    .then(() => fs.mkdir(autosaveDir(), { recursive: true }))
-    .then(() => writeFileAtomic(fs, autosaveIndexFile(), JSON.stringify(list)))
-    .catch((err) => console.warn('Auto Save index could not be written', err));
-  return indexWrite;
+  return (autosaveIndex ??= await readAutosaves(fs, autosaveDir()));
 }
 
 const MAX_AUTOSAVE_ENTRIES = 30;
@@ -496,23 +466,11 @@ function queueAutosave(fn) {
 }
 
 function removeAutosaveSync(key) {
+  if (typeof key !== 'string' || key !== safeKey(key)) return;
   try {
-    let entries;
-    if (autosaveIndex) {
-      const e = autosaveIndex.get(key);
-      if (!e) return;
-      autosaveIndex.delete(key);
-      fsSync.rmSync(path.join(autosaveDir(), e.file), { force: true });
-      entries = [...autosaveIndex.values()];
-    } else {
-      const raw = JSON.parse(fsSync.readFileSync(autosaveIndexFile(), 'utf8'));
-      if (!Array.isArray(raw)) return;
-      const e = raw.find((x) => x && x.key === key && typeof x.file === 'string');
-      if (!e) return;
-      fsSync.rmSync(path.join(autosaveDir(), e.file), { force: true });
-      entries = raw.filter((x) => x && x.key !== key);
-    }
-    fsSync.writeFileSync(autosaveIndexFile(), JSON.stringify(entries), 'utf8');
+    // Startup discards stale index rows. Avoid truncating the index on shutdown.
+    fsSync.rmSync(path.join(autosaveDir(), `${key}_auto_save.house`), { force: true });
+    autosaveIndex?.delete(key);
   } catch {
     // ignore
   }
@@ -523,26 +481,33 @@ async function trimAutosaves(index) {
   const live = new Set(liveSessions.values());
   const stale = [...index.values()].filter((e) => !live.has(e.session)).sort((a, b) => (a.time || 0) - (b.time || 0));
   const dropCount = Math.min(stale.length, index.size - MAX_AUTOSAVE_ENTRIES);
+  let failure;
   for (let i = 0; i < dropCount; i++) {
     const e = stale[i];
-    index.delete(e.key);
-    await fs.rm(path.join(autosaveDir(), e.file), { force: true }).catch(() => {});
+    try {
+      await fs.rm(path.join(autosaveDir(), e.file), { force: true });
+      index.delete(e.key);
+    } catch (err) {
+      // Retry a locked file next time, but continue pruning the other expired files.
+      failure = err;
+    }
   }
+  if (failure) console.warn('Auto Save cleanup failed', failure);
 }
 
 async function removeAutosave(key) {
   const index = await loadAutosaveIndex();
   const e = index.get(key);
   if (!e) return;
+  await fs.rm(path.join(autosaveDir(), e.file), { force: true });
   index.delete(key);
-  await fs.rm(path.join(autosaveDir(), e.file), { force: true }).catch(() => {});
-  await saveAutosaveIndex();
+  await saveAutosaveIndex(fs, autosaveDir(), index);
 }
 
 ipcMain.handle('autosave:write', (event, entry) =>
   queueAutosave(async () => {
     const { key, session, name, path: planPath, text } = entry || {};
-    if (typeof key !== 'string' || typeof text !== 'string') throw new Error('Bad auto save.');
+    if (typeof key !== 'string' || key !== safeKey(key) || typeof text !== 'string') throw new Error('Bad auto save.');
     const index = await loadAutosaveIndex();
     const file = `${safeKey(key)}_auto_save.house`;
     await fs.mkdir(autosaveDir(), { recursive: true });
@@ -558,7 +523,7 @@ ipcMain.handle('autosave:write', (event, entry) =>
       size: Buffer.byteLength(text, 'utf8'),
     });
     await trimAutosaves(index);
-    await saveAutosaveIndex();
+    await saveAutosaveIndex(fs, autosaveDir(), index);
     return true;
   }),
 );
@@ -599,7 +564,7 @@ ipcMain.handle('autosave:claim', (event, { key, session }) =>
     if (!e || typeof session !== 'string') return false;
     e.session = session;
     liveSessions.set(event.sender.id, session);
-    await saveAutosaveIndex();
+    await saveAutosaveIndex(fs, autosaveDir(), index);
     return true;
   }),
 );
@@ -888,7 +853,7 @@ ipcMain.handle('theme:set', (_event, mode) => {
 
 // ---------------------------------------------------------------------------
 // One program instance (Chief opens every plan in the running program): a
-// second launch hands its .house file to this window and quits. Without the
+// second launch hands its plan to this window and quits. Without the
 // lock a second instance shares userData, cannot use its caches and storage
 // (no preferences or Auto Save reach the disk) and takes seconds to start.
 

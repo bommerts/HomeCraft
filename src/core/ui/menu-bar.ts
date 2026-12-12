@@ -141,6 +141,7 @@ const FILE: MenuSpec[] = [
   M('&Import', [
     I('Import Drawing (DWG/DXF)…', 'cad.import'),
     I('Import IFC (BIM)…', 'ifc.import'),
+    I('Import Chief Architect Plan (.plan)…', 'chiefPlan.import'),
     X('Import PDF…'),
     I('Import Picture…', 'cad.importPicture'),
     I('Import 3D Symbol…', 'library.import3dSymbol'),

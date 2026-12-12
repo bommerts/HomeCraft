@@ -4,7 +4,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('desktop', {
   // archive: the Auto Archive Files mode ('previous' | 'daily' | 'hourly' | 'off'); the file is written atomically.
-  savePlan: (text, suggestedPath, saveAs, archive) => ipcRenderer.invoke('plan:save', { text, suggestedPath, saveAs, archive }),
+  savePlan: (text, suggestedPath, saveAs, archive, archiveMax) => ipcRenderer.invoke('plan:save', { text, suggestedPath, saveAs, archive, archiveMax }),
   openPlan: () => ipcRenderer.invoke('plan:open'),
   // Reopen a recent plan (main only accepts paths its own dialogs returned or the system handed it).
   openPlanPath: (filePath) => ipcRenderer.invoke('plan:openPath', filePath),

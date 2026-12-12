@@ -73,6 +73,11 @@ export const AUTOSAVE_MINUTES_DEFAULT = 10;
 export type ArchiveMode = 'previous' | 'daily' | 'hourly' | 'off';
 export const ARCHIVE_MAX_DEFAULT = 30;
 
+export function archiveMax(app: Pick<App, 'prefs'>): number {
+  const max = Number(app.prefs.get('autoArchiveMax'));
+  return Number.isFinite(max) && max >= 1 ? Math.min(999, Math.round(max)) : ARCHIVE_MAX_DEFAULT;
+}
+
 export function autosaveMinutes(app: Pick<App, 'prefs'>): number {
   const v = Number(app.prefs.get('autosaveMinutes'));
   return Number.isFinite(v) && v >= 1 ? Math.min(120, Math.round(v)) : AUTOSAVE_MINUTES_DEFAULT;
@@ -318,7 +323,8 @@ export class AutosaveManager {
   private writing: Promise<void> | null = null;
   private timer = 0;
   private listenersBound = false;
-  private removedKeys = new Set<string>();
+  /** Invalidate stale writes without retaining every document key ever used. */
+  private generation = 0;
 
   constructor(
     private readonly host: AutosaveHost,
@@ -378,18 +384,17 @@ export class AutosaveManager {
       return Promise.resolve();
     }
     const key = this.key;
-    this.removedKeys.delete(key);
+    const generation = this.generation;
     this.writing = this.backend
       .write({ key, session: this.session, name: this.host.displayName(), path: this.host.filePath, text })
       .then(() => {
-        if (this.removedKeys.delete(key) || key !== this.key) {
-          return this.backend.remove(key).catch(() => undefined);
-        }
+        if (generation !== this.generation || key !== this.key) return;
         this.lastRevision = revision;
         this.lastWrite = Date.now();
-        return undefined;
       })
-      .catch((err) => this.report(err))
+      .catch((err) => {
+        if (generation === this.generation && key === this.key) this.report(err);
+      })
       .finally(() => {
         this.writing = null;
       });
@@ -404,22 +409,34 @@ export class AutosaveManager {
     this.host.app.ui.toast(`Auto Save failed (${why}). Save your work with File › Save.`, 'error');
   }
 
-  /** The plan was saved to its file: nothing left to recover. */
-  saved(): void {
-    this.lastRevision = this.host.app.store.revision;
-    this.lastWrite = Date.now();
-    this.removedKeys.add(this.key);
-    void this.backend.remove(this.key).catch(() => undefined);
+  /** Remove this document's recovery copy after any outstanding write finishes. */
+  async clear(): Promise<void> {
+    const key = this.key;
+    this.generation++;
+    this.lastRevision = -1;
+    if (this.writing) await this.writing;
+    await this.backend.remove(key).catch(() => undefined);
+  }
+
+  /** If edits arrived during the file write, protect those newer edits immediately. */
+  async saved(): Promise<void> {
+    if (!this.host.dirty) {
+      this.lastWrite = Date.now();
+      return this.clear();
+    }
+    const generation = this.generation;
+    if (this.writing) await this.writing;
+    if (generation !== this.generation) return;
+    this.lastRevision = -1;
+    if (this.enabled && this.host.dirty) await this.writeNow();
   }
 
   /** Another document replaces this one (its changes were saved or discarded). */
   newDocument(): void {
-    const oldKey = this.key;
-    this.removedKeys.add(oldKey);
-    void this.backend.remove(oldKey).catch(() => undefined);
+    void this.clear();
     this.key = newDocKey();
     this.failed = false;
-    this.lastRevision = this.host.app.store.revision;
+    this.lastRevision = this.host.dirty ? -1 : this.host.app.store.revision;
     this.lastWrite = Date.now();
   }
 
@@ -600,8 +617,8 @@ registerPrefsSection({
       { kind: 'checkbox', label: 'Auto Archive Warning', value: app.prefs.get('autoArchiveWarning') !== false, set: (v) => app.prefs.set('autoArchiveWarning', v) },
       {
         kind: 'number',
-        label: 'Maximum Files',
-        value: Number(app.prefs.get('autoArchiveMax')) || ARCHIVE_MAX_DEFAULT,
+        label: 'Maximum dated backups per plan',
+        value: archiveMax(app),
         min: 1,
         max: 999,
         step: 1,
@@ -611,7 +628,7 @@ registerPrefsSection({
         kind: 'info',
         label: 'Archive folder',
         value: desktop
-          ? 'Every save copies the replaced plan file into its Archive folder (File › Manage Auto Archives).'
+            ? 'Daily and hourly backups share the limit. Older dated backups are removed first. Previous Save keeps one separate copy.'
           : 'In the browser, saving downloads a copy; Auto Save files stay in this browser (File › Manage Auto Archives).',
       },
     ];

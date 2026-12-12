@@ -131,15 +131,11 @@ export function parseAngle(text: string): number | null {
 function parseNumberWithFraction(text: string): number | null {
   const t = text.trim();
   if (t === '') return 0;
-  const mixed = /^(\d+(?:\.\d*)?|\.\d+)?\s*(?:(\d+)\/(\d+))?$/.exec(t);
-  if (!mixed || (mixed[1] === undefined && mixed[2] === undefined)) return null;
-  let value = mixed[1] !== undefined ? parseFloat(mixed[1]) : 0;
-  if (mixed[2] !== undefined) {
-    const den = parseInt(mixed[3], 10);
-    if (den === 0) return null;
-    value += parseInt(mixed[2], 10) / den;
-  }
-  return value;
+  if (/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(t)) return Number(t);
+  // A whole number must be separated from the numerator. 11/16 is one fraction.
+  const mixed = /^(?:(\d+(?:\.\d*)?|\.\d+)\s+)?(\d+)\/(\d+)$/.exec(t);
+  if (!mixed || !Number(mixed[3])) return null;
+  return Number(mixed[1] ?? 0) + Number(mixed[2]) / Number(mixed[3]);
 }
 
 /** Inches per bare-number unit of a system. */

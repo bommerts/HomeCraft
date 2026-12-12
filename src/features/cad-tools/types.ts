@@ -33,6 +33,8 @@ export interface CadShape {
   /** Drawn with the Rectangular Polyline tool (shown as "Rectangle"); `box` = Chief's Box (keeps right angles). */
   rect?: boolean;
   box?: boolean;
+  /** Picture in plan.textures shown within a rectangular outline. */
+  imageId?: string;
   /** A Construction Line (on the Construction Lines layer, optionally infinite). */
   construction?: boolean;
   infinite?: boolean;

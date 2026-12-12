@@ -503,7 +503,7 @@ export function exportColumns(spec: ListSpec): ColumnId[] {
 }
 
 /** The list (as shown: search, sort and units applied; suppressed categories included) as an export document. */
-export function exportDoc(app: App, label: string, view: ListView, planName: string, spec: ListSpec, title = 'Materials List'): ExportDoc {
+export function exportDoc(app: App, label: string, view: Pick<ListView, 'groups' | 'exportRows'>, planName: string, spec: ListSpec, title = 'Materials List'): ExportDoc {
   const metric = isMetric();
   const group = view.groups.length > 0;
   const cols = exportColumns(spec);
@@ -519,13 +519,15 @@ export function exportDoc(app: App, label: string, view: ListView, planName: str
       code: r.sku,
       size: r.size,
       item: r.item,
-      qty: round(r.qty * du.factor),
-      extra: round(r.extra * du.factor),
+      // Keep the precision of formula inputs through metric conversion.
+      // Rounding here changes the price when Excel recalculates the list.
+      qty: r.qty * du.factor,
+      extra: r.extra * du.factor,
       unit: du.label,
-      unitCost: round(r.unitCost / du.factor, 4),
-      markup: round(r.markup, 2),
-      labor: round(r.labor / du.factor, 4),
-      equipment: round(r.equipment / du.factor, 4),
+      unitCost: r.unitCost / du.factor,
+      markup: r.markup,
+      labor: r.labor / du.factor,
+      equipment: r.equipment / du.factor,
       total: round(r.total, 2),
       notes: r.userNotes ?? r.notes,
     };
@@ -538,13 +540,13 @@ export function exportDoc(app: App, label: string, view: ListView, planName: str
     : [{ title: 'All items', rows: rows.map(cell), subtotal: round(summarize(rows, tax).subtotal, 2) }];
   const s = summarize(rows, tax);
   const totals: ExportDoc['totals'] = [
-    { label: 'Materials', value: s.material },
-    { label: 'Markup', value: s.markup },
-    { label: 'Labor', value: s.labor },
+    { kind: 'material', label: 'Materials', value: s.material },
+    { kind: 'markup', label: 'Markup', value: s.markup },
+    { kind: 'labor', label: 'Labor', value: s.labor },
   ];
-  if (s.equipment > 0) totals.push({ label: 'Equipment', value: s.equipment });
-  if (s.tax > 0) totals.push({ label: `Sales tax (${tax}% of materials)`, value: s.tax });
-  totals.push({ label: 'Grand total', value: s.total, strong: true });
+  if (cols.includes('equipment')) totals.push({ kind: 'equipment', label: 'Equipment', value: s.equipment });
+  if (tax > 0) totals.push({ kind: 'tax', label: `Sales tax (${tax}% of materials)`, value: s.tax });
+  totals.push({ kind: 'grand', label: 'Grand total', value: s.total, strong: true });
   const date = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   const columns: ExportColumn[] = cols.map((id) => ({ key: id, label: COLUMNS[id].label, type: COLUMNS[id].type, width: COLUMNS[id].width }));
   return {
@@ -555,7 +557,7 @@ export function exportDoc(app: App, label: string, view: ListView, planName: str
     totals,
     footnote: FOOTNOTE,
     labelColumn: cols.includes('item') ? 'item' : undefined,
-    formula: { qty: 'qty', extra: 'extra', unitCost: 'unitCost', markup: 'markup', labor: 'labor', equipment: 'equipment', total: 'total' },
+    formula: { qty: 'qty', extra: 'extra', unitCost: 'unitCost', markup: 'markup', labor: 'labor', equipment: 'equipment', total: 'total', taxRate: tax },
   };
 }
 

@@ -180,7 +180,7 @@ async function importCommand(app: App): Promise<void> {
     return;
   }
   const base = file.name.replace(/\.ifc$/i, '');
-  const loaded = await app.loadPlan(result.plan, { name: base });
+  const loaded = await app.loadPlan(result.plan, { name: base, unsaved: true });
   if (!loaded) return;
   await showSummary(app, file.name, result.summary, false);
 }

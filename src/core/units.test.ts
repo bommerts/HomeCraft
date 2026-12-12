@@ -63,6 +63,16 @@ describe('formatArea / formatAngle', () => {
 });
 
 describe('parseLength', () => {
+  it('keeps multi-digit numerators together in fractions and mixed lengths', () => {
+    expect(parseLength('11/16"')).toBe(11 / 16);
+    expect(parseLength('-13/16')).toBe(-13 / 16);
+    expect(parseLength("12' 15/16")).toBe(144 + 15 / 16);
+    expect(parseLength('6 11/16')).toBe(6 + 11 / 16);
+    for (const steps of [16, 32]) {
+      setUnitSystem('ft-in', steps);
+      for (let n = 1; n < steps; n++) expect(parseLength(formatLength(n / steps))).toBe(n / steps);
+    }
+  });
   it('parses imperial input', () => {
     expect(parseLength("12'6")).toBe(150);
     expect(parseLength(`12' 6 1/2"`)).toBe(150.5);

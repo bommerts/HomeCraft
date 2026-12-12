@@ -50,6 +50,8 @@ export interface MoldingDefaults {
   /** Base profile for finished rooms, or 'none'. */
   baseProfile: string;
   baseHeight: number;
+  /** Explicit projection, when specified separately from the profile size. */
+  baseWidth?: number;
   crownProfile: string;
   crownHeight: number;
   /** Which rooms get crown by default. */
@@ -147,7 +149,11 @@ export interface TypeMoldingInfo {
 export function floorMoldings(trim: TrimClass, chairRail: boolean, defaults: MoldingDefaults): MoldingItem[] {
   const out: MoldingItem[] = [];
   const base = (): void => {
-    if (defaults.baseProfile !== 'none' && profileById(defaults.baseProfile)) out.push({ profile: defaults.baseProfile, type: 'base', height: defaults.baseHeight, vOffset: 0 });
+    if (defaults.baseProfile !== 'none' && profileById(defaults.baseProfile)) {
+      const item: MoldingItem = { profile: defaults.baseProfile, type: 'base', height: defaults.baseHeight, vOffset: 0 };
+      if (defaults.baseWidth && defaults.baseWidth > 0 && Number.isFinite(defaults.baseWidth)) item.width = defaults.baseWidth;
+      out.push(item);
+    }
   };
   const chair = (): void => {
     if (defaults.chairRailProfile !== 'none' && profileById(defaults.chairRailProfile)) {

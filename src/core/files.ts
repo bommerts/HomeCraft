@@ -2,14 +2,22 @@
 // window.desktop) with browser fallbacks (download links and file inputs).
 
 import type { FileFilter, Files, OpenedFile } from './app';
+import type { PlanSavePoint, PlanStore } from './model';
+
+export interface OpenedPlan {
+  path: string | null;
+  name?: string;
+  text?: string;
+  data?: ArrayBuffer | Uint8Array;
+}
 
 /** What electron/preload.cjs exposes as `window.desktop`. */
 export interface DesktopApi {
   /** Save a plan as UTF-8 text; asks for a path when `saveAs` or no suggested path. */
-  savePlan(text: string, suggestedPath: string | null, saveAs: boolean): Promise<string | null>;
-  openPlan(): Promise<{ path: string; text: string } | null>;
-  /** Reopen a recent plan; main accepts only paths its own dialogs returned. */
-  openPlanPath?(path: string): Promise<{ path: string; text: string } | null>;
+  savePlan(text: string, suggestedPath: string | null, saveAs: boolean, archive?: string, archiveMax?: number): Promise<string | null>;
+  openPlan(): Promise<OpenedPlan | null>;
+  /** Reopen a recent native plan or consume a one-time OS import request. */
+  openPlanPath?(path: string): Promise<OpenedPlan | null>;
   setTitle(title: string): Promise<void>;
   /** Save any file through a native dialog. Returns the saved path or null. */
   saveFile(opts: { suggestedName: string; filters?: FileFilter[]; data: string | Uint8Array }): Promise<string | null>;
@@ -109,4 +117,60 @@ export function pickFile(filters: FileFilter[]): Promise<File | null> {
     });
     input.click();
   });
+}
+
+/** Serialize writes and keep the saved state attached to the document that requested them. */
+export class PlanSaves {
+  private document = 0;
+  private saved: PlanSavePoint | null = null;
+  private pending: Promise<boolean> | null = null;
+
+  constructor(private readonly store: PlanStore) {}
+
+  reset(unsaved = false): void {
+    this.document++;
+    this.saved = unsaved ? null : this.store.savePoint();
+  }
+
+  get dirty(): boolean {
+    return !this.saved || !this.store.matchesSavePoint(this.saved);
+  }
+
+  get busy(): boolean {
+    return !!this.pending;
+  }
+
+  /** Consent to discard applies only to the revision seen by the user. */
+  async approveReplacement(ask: () => Promise<boolean>): Promise<number | null> {
+    const revision = this.store.revision;
+    if (this.pending) await this.pending.catch(() => false);
+    if (!this.canReplace(revision)) return null;
+    if (this.dirty && !(await ask())) return null;
+    return this.canReplace(revision) ? revision : null;
+  }
+
+  canReplace(revision: number): boolean {
+    return !this.pending && !this.store.previewing && !this.store.inTransaction && this.store.revision === revision;
+  }
+
+  /** A completed write only permits closing or replacing a plan if no new changes remain. */
+  save(write: (text: string) => Promise<string | null>, onSaved: (path: string) => void | Promise<void>): Promise<boolean> {
+    const doc = this.document;
+    const run = async (): Promise<boolean> => {
+      if (doc !== this.document || this.store.previewing || this.store.inTransaction) return false;
+      const point = this.store.savePoint();
+      const path = await write(JSON.stringify(this.store.data));
+      if (!path || doc !== this.document) return false;
+      this.saved = point;
+      await onSaved(path);
+      return doc === this.document && !this.dirty && !this.store.previewing && !this.store.inTransaction;
+    };
+    // Capture the data and destination only at the front of the queue. A preceding
+    // Save As may have changed the path, and pending requests need no plan copies.
+    const task = this.pending ? this.pending.then(run, run) : run();
+    this.pending = task;
+    return task.finally(() => {
+      if (this.pending === task) this.pending = null;
+    });
+  }
 }

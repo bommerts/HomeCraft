@@ -425,6 +425,12 @@ interface Derived {
  */
 type Snap = Map<string, string>;
 
+/** Undo can return to a saved snapshot, but does not rewind textures or view settings. */
+export interface PlanSavePoint {
+  readonly snapshot: ReadonlyMap<string, string>;
+  readonly outsideHistory: number;
+}
+
 /** One step in the undo (or redo) history. */
 export interface HistoryEntry {
   /** What the step did ("Move", "Straight Exterior Wall"...), for the Action History. */
@@ -489,6 +495,18 @@ export class PlanStore {
   loadedVersion = 2;
   /** The snapshot of the plan as it is now, when known (reused so unchanged keys share memory). */
   private current: Snap | null = null;
+  private outsideHistory = 0;
+
+  /** Use the existing undo snapshot so a pointer move never has to serialize a plan. */
+  savePoint(): PlanSavePoint {
+    const snapshot = this.previewBase ?? (this.current ??= this.snapshot());
+    return { snapshot, outsideHistory: this.outsideHistory };
+  }
+
+  matchesSavePoint(point: PlanSavePoint): boolean {
+    return point.outsideHistory === this.outsideHistory && point.snapshot === (this.previewBase ?? this.current);
+  }
+
   /** Revision at which each plan key last changed, and the last revision whose changes are unknown. */
   private keyRevisions = new Map<string, number>();
   private unknownRevision = 0;
@@ -615,10 +633,7 @@ export class PlanStore {
     }
     this.current = before;
     const after = this.snapshot();
-    if (sameSnap(after, before)) {
-      this.current = after;
-      return;
-    }
+    if (sameSnap(after, before)) return;
     this.current = after;
     this.pushUndo(before, label);
     this.emit(changedSnapKeys(before, after));
@@ -631,6 +646,7 @@ export class PlanStore {
    */
   mutateWithoutHistory(edit: (d: PlanData) => void, keys?: string[]): void {
     edit(this.data);
+    this.outsideHistory++;
     this.current = null;
     this.emit(keys ?? null);
   }
@@ -712,8 +728,8 @@ export class PlanStore {
     }
     this.current = base;
     const after = this.snapshot();
-    this.current = after;
     const changed = !sameSnap(after, base);
+    this.current = changed ? after : base;
     if (changed) this.pushUndo(base, label);
     this.emit(changedSnapKeys(base, after));
   }
@@ -856,8 +872,8 @@ export class PlanStore {
     const base = this.txBases.pop();
     if (base === undefined) return false;
     const now = this.current ?? this.snapshot();
-    this.current = now;
     const changed = !sameSnap(now, base);
+    this.current = changed ? now : base;
     if (!this.txBases.length && changed) {
       this.pushUndo(base, label);
       // Listeners (Undo menu state, title) learn about the new undo step.
@@ -873,7 +889,10 @@ export class PlanStore {
     this.previewBase = null;
     this.previewTees = [];
     const now = this.current ?? this.snapshot();
-    if (sameSnap(now, base)) return;
+    if (sameSnap(now, base)) {
+      this.current = base;
+      return;
+    }
     this.restore(base);
     this.emit(changedSnapKeys(now, base));
   }

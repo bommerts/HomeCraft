@@ -12,14 +12,14 @@ import { setApp, type App, type LoadPlanOptions } from './core/app';
 // Core commands register at module load, before any feature (so features can override them).
 import { registerCoreCommands } from './core/commands';
 import { PlanEditor } from './core/editor2d';
-import { AppFiles } from './core/files';
+import { AppFiles, pickFile, PlanSaves, type DesktopApi, type OpenedPlan } from './core/files';
 import { emptyPlan, PlanStore, samplePlan, setHookErrorReporter, type Level } from './core/model';
 import { LocalPrefs } from './core/prefs';
 import { commands, entityTypes, features, layers, registerCommand, tools, workspaceViews, type EntityRef } from './core/registry';
 import { Shell } from './core/ui/shell';
 import { is3dKind, windowTitle } from './core/ui/views-model';
 import {
-  ARCHIVE_MAX_DEFAULT,
+  archiveMax,
   archiveMode,
   AutosaveManager,
   DesktopAutosaveBackend,
@@ -43,13 +43,18 @@ import './core/ui/library-browser';
 import './core/ui/toolpalette';
 import './core/ui/project-browser';
 import './core/ui/plan-commands';
+import { importChiefPlanBytes } from './features/chief-plan';
 
 const PLAN_FILTERS = [{ name: 'Open Architect plan', extensions: ['house'] }];
+const OPEN_FILTERS = [
+  { name: 'All supported plans', extensions: ['house', 'plan'] },
+  { name: 'Open Architect plan', extensions: ['house'] },
+  { name: 'Chief Architect plan', extensions: ['plan'] },
+  { name: 'JSON', extensions: ['json'] },
+];
 
 /** The document side of electron/preload.cjs (beyond core/files.ts's DesktopApi). */
-interface DesktopDocs {
-  savePlan(text: string, suggestedPath: string | null, saveAs: boolean, archive?: string): Promise<string | null>;
-  openPlanPath?(path: string): Promise<{ path: string; text: string } | null>;
+interface DesktopDocs extends DesktopApi {
   setDocState?(state: { name: string; dirty: boolean; key: string }): void;
   onSaveAndClose?(fn: () => void): void;
   finishClose?(): void;
@@ -74,8 +79,7 @@ class AppImpl implements App {
   filePath: string | null = null;
   /** Display name of the plan's file (browser files have a name but no path). */
   fileName: string | null = null;
-  /** store.revision when the plan last matched its file; -1 = never (e.g. recovered from Auto Save). */
-  savedRevision = 0;
+  readonly saves = new PlanSaves(this.store);
   private _levelId = 'L1';
   private levelListeners: (() => void)[] = [];
 
@@ -120,7 +124,7 @@ class AppImpl implements App {
 
   /** The desktop bridge's document API (undefined in the browser). */
   get docs(): DesktopDocs | undefined {
-    return this.files.desktop as unknown as DesktopDocs | undefined;
+    return this.files.desktop as DesktopDocs | undefined;
   }
 
   // ---------------------------------------------------------------- levels
@@ -246,7 +250,7 @@ class AppImpl implements App {
   // ---------------------------------------------------------------- files
 
   get dirty(): boolean {
-    return this.store.revision !== this.savedRevision;
+    return this.saves.dirty;
   }
 
   /** The plan's display name without the .house extension. */
@@ -286,8 +290,7 @@ class AppImpl implements App {
    * Chief's "Do you want to save changes to <plan>?" with Save, Don't Save and
    * Cancel. Save runs File > Save (Save As for an untitled plan) first.
    */
-  async confirmDiscard(): Promise<boolean> {
-    if (!this.dirty) return true;
+  private async confirmDiscard(): Promise<boolean> {
     const r = await this.ui.dialog({
       title: 'Open Architect',
       body: `Do you want to save changes to ${this.displayName()}?\n\nYour changes will be lost if you don't save them.`,
@@ -302,12 +305,17 @@ class AppImpl implements App {
   }
 
   async loadPlan(data: unknown, opts: LoadPlanOptions = {}): Promise<boolean> {
-    if (opts.confirm !== false && !(await this.confirmDiscard())) return false;
     if (this.store.previewing) this.editor.cancelPending();
+    if (opts.confirm !== false) {
+      const approved = await this.saves.approveReplacement(() => this.confirmDiscard());
+      if (approved === null || !this.saves.canReplace(approved)) return false;
+    }
+    if (this.store.previewing || this.store.inTransaction) return false;
     this.store.load(data);
     this.filePath = opts.path ?? null;
     this.fileName = opts.name ?? null;
     // The previous document's changes were saved or discarded: its Auto Save goes.
+    this.saves.reset(opts.unsaved || this.store.loadedVersion < 2);
     this.autosave.newDocument();
     this.afterLoad();
     return true;
@@ -317,113 +325,129 @@ class AppImpl implements App {
     await this.loadPlan(data);
   }
 
-  async openPlan(): Promise<void> {
-    if (!(await this.confirmDiscard())) return;
-    let result: { path: string | null; name: string | null; text: string } | null = null;
-    const desktop = this.files.desktop;
-    if (desktop) {
-      const r = await desktop.openPlan();
-      result = r ? { path: r.path, name: null, text: r.text } : null;
-    } else {
-      const f = await this.files.open([...PLAN_FILTERS, { name: 'JSON', extensions: ['json'] }]);
-      result = f?.text !== undefined ? { path: f.path, name: f.name, text: f.text } : null;
-    }
-    if (!result) return;
-    await this.openText(result.text, result.path, result.name);
-  }
-
-  /** Load plan text as the document (after the Save question was answered). */
-  private async openText(text: string, path: string | null, name: string | null): Promise<boolean> {
+  /** Ask before reading, especially when re-opening the same file. A slow read
+   * must never replace edits or another document opened while it was pending. */
+  private async openFile(read: () => Promise<OpenedPlan | null>): Promise<boolean> {
+    if (this.store.previewing) this.editor.cancelPending();
+    const approved = await this.saves.approveReplacement(() => this.confirmDiscard());
+    if (approved === null) return false;
     try {
-      await this.loadPlan(JSON.parse(text), { path, name, confirm: false });
+      const file = await read();
+      if (!file) return false;
+      if (!this.saves.canReplace(approved)) {
+        this.ui.toast('Open cancelled because the current plan changed. Try opening the file again.');
+        return false;
+      }
+      if (file.data) {
+        const name = file.name ?? file.path?.split(/[\\/]/).pop() ?? 'Chief Plan.plan';
+        return await importChiefPlanBytes(this, file.data, name, false);
+      }
+      if (file.text === undefined) return false;
+      const ok = await this.loadPlan(JSON.parse(file.text), { path: file.path, name: file.name, confirm: false });
+      if (ok && file.path) this.prefs.addRecent(file.path);
+      return ok;
     } catch (err) {
       await this.ui.dialog({ title: "Couldn't open that file", body: err instanceof Error ? err.message : String(err) });
       return false;
     }
-    if (path) this.prefs.addRecent(path);
-    return true;
+  }
+
+  private async readBrowserFile(file: File): Promise<OpenedPlan> {
+    return /\.plan$/i.test(file.name)
+      ? { path: null, name: file.name, data: await file.arrayBuffer() }
+      : { path: null, name: file.name, text: await file.text() };
+  }
+
+  async openPlan(): Promise<void> {
+    await this.openFile(async () => {
+      if (this.files.desktop) return this.files.desktop.openPlan();
+      const picked = await pickFile(OPEN_FILTERS);
+      return picked ? this.readBrowserFile(picked) : null;
+    });
   }
 
   /** File > Open Recent Documents, a plan from the command line or a second launch (desktop): open a plan by path. */
-  async openPlanPath(path: string): Promise<void> {
-    const desktop = this.docs;
-    if (!desktop?.openPlanPath || !(await this.confirmDiscard())) return;
-    const r = await desktop.openPlanPath(path);
-    if (!r) {
-      this.ui.toast(`Couldn't open ${path}`, 'error');
-      this.prefs.set('recentFiles', this.prefs.get('recentFiles').filter((p) => p !== path));
-      return;
-    }
-    await this.openText(r.text, r.path, null);
-  }
-
-  /** A .house file dropped on the window. */
-  async openDropped(file: File): Promise<void> {
-    if (!(await this.confirmDiscard())) return;
-    const desk = this.docs;
-    if (desk?.openDroppedPlan) {
-      const r = await desk.openDroppedPlan(file);
-      if (r) {
-        await this.openText(r.text, r.path, null);
-        return;
+  openPlanPath(path: string): Promise<boolean> {
+    return this.openFile(async () => {
+      if (!this.docs?.openPlanPath) return null;
+      const file = await this.docs.openPlanPath(path);
+      if (!file) {
+        this.ui.toast(`Couldn't open ${path}`, 'error');
+        this.prefs.set('recentFiles', this.prefs.get('recentFiles').filter((p) => p !== path));
       }
-    }
-    // Browser (or a file without a path): read it here; Save downloads a copy under its name.
-    await this.openText(await file.text(), null, file.name);
+      return file;
+    });
   }
 
-  /** File > Save / Save As. Resolves true when the plan was written. */
+  /** A .house or Chief Architect .plan file dropped on the window. */
+  openDropped(file: File): Promise<boolean> {
+    return this.openFile(async () => {
+      if (/\.house$/i.test(file.name) && this.docs?.openDroppedPlan) {
+        const opened = await this.docs.openDroppedPlan(file);
+        if (opened) return opened;
+      }
+      return this.readBrowserFile(file);
+    });
+  }
+
+  /** File > Save / Save As. True only if the active document is now safe to close. */
   async savePlan(saveAs: boolean): Promise<boolean> {
-    // Compact JSON: indentation made files several times larger for nothing.
-    const text = JSON.stringify(this.store.data);
-    const revision = this.store.revision;
+    if (this.store.previewing) this.editor.cancelPending();
+    if (this.store.previewing || this.store.inTransaction) {
+      this.ui.toast('Finish or cancel the current edit before saving.');
+      return false;
+    }
     const desktop = this.docs;
+    const key = this.autosave.key;
     try {
-      if (desktop) {
-        const saved = await desktop.savePlan(text, this.filePath, saveAs, archiveMode(this));
-        if (!saved) return false;
-        this.filePath = saved;
-        this.fileName = null;
-        this.prefs.addRecent(saved);
-      } else {
-        // Browser: a download named after the opened file.
-        const name = `${this.displayName() === 'Untitled' ? 'My House' : this.displayName()}.house`;
-        const saved = await this.files.save(name, text, PLAN_FILTERS);
-        if (!saved) return false;
-        this.fileName = name;
-      }
+      return await this.saves.save(
+        (text) => {
+          const name = `${this.displayName() === 'Untitled' ? 'My House' : this.displayName()}.house`;
+          if (!desktop) return this.files.save(name, text, PLAN_FILTERS);
+          return desktop.savePlan(text, this.filePath ?? name, saveAs || !this.filePath, archiveMode(this), archiveMax(this));
+        },
+        (saved) => {
+          if (desktop) {
+            this.filePath = saved;
+            this.fileName = null;
+            this.prefs.addRecent(saved);
+          } else this.fileName = saved;
+          this.updateTitle();
+          const cleanup = this.autosave.saved();
+          if (this.dirty) this.ui.toast('Saved the earlier changes. Newer edits still need saving.');
+          else this.ui.toast('Plan saved', 'success');
+          void this.archiveWarning();
+          return cleanup;
+        },
+      );
     } catch (err) {
       console.warn('Save failed', err);
+      if (key !== this.autosave.key) return false;
       await this.ui.dialog({
         title: "Couldn't save the plan",
         body: `${this.displayName()} was not saved: ${err instanceof Error ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : String(err)}\n\nThe file on disk was left as it was. Try Save As to save it somewhere else.`,
       });
       return false;
     }
-    this.savedRevision = revision;
-    this.updateTitle();
-    this.autosave.saved();
-    this.ui.toast('Plan saved', 'success');
-    void this.archiveWarning();
-    return true;
   }
 
   /** Auto Archive Warning: too many archive files for this plan [M p.75]. */
   private async archiveWarning(): Promise<void> {
     const desk = this.docs;
     if (!desk?.archives || !this.filePath || this.prefs.get('autoArchiveWarning') === false || archiveMode(this) === 'off') return;
-    const max = Number(this.prefs.get('autoArchiveMax')) || ARCHIVE_MAX_DEFAULT;
-    const n = await desk.archives.count(this.filePath).catch(() => 0);
-    if (n <= max) return;
+    const max = archiveMax(this);
+    const path = this.filePath;
+    const n = await desk.archives.count(path).catch(() => 0);
+    if (n <= max || this.filePath !== path) return;
     const r = await this.ui.dialog({
       title: 'Archived Files',
-      body: `${this.displayName()} has ${n} archive files (more than ${max}).\n\nOpen its Archive folder to delete the ones you no longer need?`,
+      body: `${this.displayName()} has ${n} dated backups, above the limit of ${max}.\n\nOpen its Archive folder to review them?`,
       buttons: [
         { id: 'yes', label: 'Yes', primary: true },
         { id: 'no', label: 'No' },
       ],
     });
-    if (r === 'yes') void desk.archives.open(this.filePath);
+    if (r === 'yes') void desk.archives.open(path);
   }
 
   /** File > Manage Auto Archives: the plan's Archive folder (desktop) or the browser's Auto Save files. */
@@ -446,14 +470,13 @@ class AppImpl implements App {
     }
     let ok = false;
     try {
-      ok = await this.loadPlan(JSON.parse(text), { path: entry.path, name: entry.path ? null : entry.name === 'Untitled' ? null : `${entry.name}.house` });
+      ok = await this.loadPlan(JSON.parse(text), { unsaved: true, path: entry.path, name: entry.path ? null : entry.name === 'Untitled' ? null : `${entry.name}.house` });
     } catch (err) {
       await this.ui.dialog({ title: "Couldn't recover that plan", body: err instanceof Error ? err.message : String(err) });
       return false;
     }
     if (!ok) return false;
     this.autosave.adopt(entry);
-    this.savedRevision = -1;
     this.updateTitle();
     return true;
   }
@@ -464,10 +487,8 @@ class AppImpl implements App {
   }
 
   afterLoad(): void {
-    this.savedRevision = this.store.revision;
     // A plan converted from an older format is not the file on disk any more: offer to save it.
     if (this.store.loadedVersion < 2) {
-      this.savedRevision = -1;
       this.ui.toast('Converted from an older file format. Save to keep it in the current format.');
     }
     this.editor.setSelection(null);
@@ -481,7 +502,7 @@ class AppImpl implements App {
   loadInitial(): void {
     this.store.load(emptyPlan());
     this._levelId = this.firstFloorId();
-    this.savedRevision = this.store.revision;
+    this.saves.reset();
   }
 
   /**
@@ -494,16 +515,11 @@ class AppImpl implements App {
     const desk = this.docs;
     const pending = (await desk?.pendingPlans?.().catch(() => [] as string[])) ?? [];
     let opened = false;
-    if (pending.length) {
-      await this.openPlanPath(pending[pending.length - 1]);
-      opened = !!this.filePath;
-    }
+    // An imported drawing is open even though it has no .house destination.
+    if (pending.length) opened = await this.openPlanPath(pending[pending.length - 1]);
     if (!opened && this.prefs.get('startup') === 'last' && desk?.openPlanPath) {
       const last = this.prefs.get('recentFiles')[0];
-      if (last) {
-        await this.openPlanPath(last);
-        opened = !!this.filePath;
-      }
+      if (last) opened = await this.openPlanPath(last);
     }
     if (!opened) {
       // File > New Plan: the default template (the templates feature), else an empty plan.
@@ -615,7 +631,7 @@ let autosaveWasOn = !!app.prefs.get('autosave');
 app.prefs.onChange(() => {
   // Turning Auto Save off forgets this plan's Auto Save file, so a later start doesn't bring back stale work.
   const on = !!app.prefs.get('autosave');
-  if (autosaveWasOn && !on) void app.autosave.backend.remove(app.autosave.key).catch(() => undefined);
+  if (autosaveWasOn && !on) void app.autosave.clear();
   autosaveWasOn = on;
 });
 app.autosave.start();
@@ -623,7 +639,8 @@ app.autosave.start();
 // Closing with unsaved changes asks first: the browser shows its own "Leave site?"
 // question; the desktop app asks Save / Don't Save / Cancel (electron/main.cjs).
 window.addEventListener('beforeunload', (e) => {
-  if (!app.dirty) {
+  if (app.store.previewing) app.editor.cancelPending();
+  if (!app.dirty && !app.saves.busy) {
     // Nothing unsaved (e.g. every change undone): no Auto Save file to keep.
     void app.autosave.backend.remove(app.autosave.key).catch(() => undefined);
     return;
@@ -641,8 +658,9 @@ window.addEventListener('pagehide', () => {
 
 // Desktop: "Save" in the close question, files from the system.
 app.docs?.onSaveAndClose?.(() => {
+  const key = app.autosave.key;
   void app.savePlan(false).then((ok) => {
-    if (ok) app.docs?.finishClose?.();
+    if (ok && key === app.autosave.key && !app.dirty && !app.saves.busy) app.docs?.finishClose?.();
   });
 });
 app.docs?.onOpenRequest?.((p) => void app.openPlanPath(p));
@@ -657,9 +675,9 @@ window.addEventListener('dragover', (e) => {
 window.addEventListener('drop', (e) => {
   if (!hasFiles(e) || e.defaultPrevented) return;
   e.preventDefault();
-  const file = [...(e.dataTransfer?.files ?? [])].find((f) => /\.(house|json)$/i.test(f.name));
+  const file = [...(e.dataTransfer?.files ?? [])].find((f) => /\.(house|plan|json)$/i.test(f.name));
   if (file) void app.openDropped(file);
-  else app.ui.toast('Drop an Open Architect plan (.house) to open it.');
+  else app.ui.toast('Drop an Open Architect (.house) or Chief Architect (.plan) file to open it.');
 });
 
 app.views.install();

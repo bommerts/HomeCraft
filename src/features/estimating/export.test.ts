@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import type { App } from '../../core/app';
+import { manualRowToRow } from './costing';
+import { applyHiddenColumns, exportDoc } from './estimate';
+import { settingsOf, type ColumnId, type ListSpec } from './types';
 import {
   csvField,
   delimitedRow,
@@ -121,6 +125,51 @@ describe('delimited export', () => {
 });
 
 describe('Excel XML', () => {
+  function estimate(columns: ColumnId[], taxRate: number, price: number): ExportDoc {
+    const settings = settingsOf({ taxRate });
+    const app = { store: { data: { estimateSettings: settings } } } as App;
+    const spec = {
+      columns: (['item', 'qty', 'extra', 'unitCost', 'markup', 'labor', 'equipment', 'total'] as ColumnId[]).map((id) => ({ id, visible: columns.includes(id) })),
+    } as ListSpec;
+    const row = manualRowToRow(
+      { id: '1', category: 'Flooring', description: 'Oak', unit: 'sf', qty: 100, extra: 10, unitCost: price, markup: 10, labor: 4.75, equipment: 0 },
+      { settings, levelName: () => '' },
+    );
+    const view = { groups: [], exportRows: applyHiddenColumns([row], spec) };
+    return exportDoc(app, 'All floors', view, 'House', spec);
+  }
+
+  it('links the summary to the detail columns and taxes only materials, including initially zero amounts', () => {
+    const d = estimate(['item', 'qty', 'extra', 'unitCost', 'markup', 'labor', 'equipment', 'total'], 6.25, 0);
+    const xml = toExcelXml(d);
+    expect(xml).toContain('ss:Formula="=SUMPRODUCT(R5C3:R7C3,R5C5:R7C5)+SUMPRODUCT(R5C4:R7C4,R5C5:R7C5)"');
+    expect(xml).toContain('ss:Formula="=(SUMPRODUCT(R5C3:R7C3,R5C5:R7C5,R5C6:R7C6)+SUMPRODUCT(R5C4:R7C4,R5C5:R7C5,R5C6:R7C6))/100"');
+    for (const c of [7, 8]) {
+      expect(xml).toContain(`ss:Formula="=SUMPRODUCT(R5C3:R7C3,R5C${c}:R7C${c})+SUMPRODUCT(R5C4:R7C4,R5C${c}:R7C${c})"`);
+    }
+    expect(xml).toContain('ss:Formula="=R[-4]C*6.25/100"');
+    expect(xml).toContain('ss:Formula="=SUM(R[-5]C:R[-1]C)"><Data ss:Type="Number">522.5</Data>');
+  });
+
+  it('skips hidden costs and excludes the subtotal column across groups', () => {
+    const d = estimate(['item', 'qty', 'unitCost', 'total'], 0, 7.125);
+    expect(d.totals.at(-1)?.value).toBe(712.5);
+    d.groups.push({ ...d.groups[0], title: 'Another group' });
+    const xml = toExcelXml(d);
+    expect(xml).toContain('ss:Formula="=SUMPRODUCT(R5C3:R10C3,R5C4:R10C4)"');
+    expect(xml.match(/ss:Formula="=0"/g)).toHaveLength(2);
+    expect(xml).toContain('ss:Formula="=SUM(R[-3]C:R[-1]C)"');
+    expect(xml).not.toContain('Sales tax');
+  });
+
+  it('keeps omitted price data out of the workbook and never references a nonexistent column', () => {
+    const xml = toExcelXml(estimate(['item', 'qty', 'total'], 6, 7.125));
+    expect(xml).not.toContain('>7.125<');
+    expect(xml).not.toContain('C0');
+    expect(xml).toContain('ss:Formula="=R[-3]C*6/100"');
+    expect(xml).toContain('ss:Formula="=SUM(R[-4]C:R[-1]C)"');
+  });
+
   it('escapes markup and drops characters XML cannot carry', () => {
     expect(xmlEscape(`a & b < c > "d" 'e'`)).toBe('a &amp; b &lt; c &gt; &quot;d&quot; &apos;e&apos;');
     expect(xmlEscape('x\u0001y\u000Bz')).toBe('xyz');

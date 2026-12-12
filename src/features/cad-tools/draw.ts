@@ -4,7 +4,7 @@
 // show as small crosses.
 
 import type { DrawingBuilder, Stroke } from '../../core/drawing';
-import { add, norm, scale, sub, type Vec2 } from '../../core/geometry';
+import { add, dist, norm, scale, sub, type Vec2 } from '../../core/geometry';
 import { registerDrawer, registerOverlay, registerSnapPoints } from '../../core/registry';
 import { drawMark } from '../annotations/draw';
 import { arcThrough, shapeOutline, shapeSnapPoints, splinePoints } from './geom';
@@ -94,7 +94,17 @@ registerDrawer({
     const size = cadDefaultsOf(app.store.data.settings).arrowSize;
     for (const s of app.store.data.cadShapes ?? []) {
       if (s.levelId !== level.id) continue;
-      d.with({ layer: shapeLayer(s), ref: { type: 'cad', id: s.id }, pick: PICK_CAD }, () => drawShape(d, s, undefined, size));
+      d.with({ layer: shapeLayer(s), ref: { type: 'cad', id: s.id }, pick: PICK_CAD }, () => {
+        if (s.imageId && s.pts.length === 4) {
+          const src = app.store.data.textures.find(t => t.id === s.imageId)?.dataUrl;
+          if (src?.startsWith('data:image/jpeg;base64,')) {
+            const [a, b, , c] = s.pts;
+            d.image(src, a, dist(a, b), dist(a, c), { angle: Math.atan2(b.y - a.y, b.x - a.x) });
+            return;
+          }
+        }
+        drawShape(d, s, undefined, size);
+      });
     }
   },
 });

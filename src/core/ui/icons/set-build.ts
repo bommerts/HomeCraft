@@ -472,6 +472,7 @@ export const BUILD_ICONS: Record<string, string> = {
   'cad.export3d': r(2, 2, 13, 16, C.paper, C.line, 1) + p('M8.5 5l4 2.2v4.6l-4 2.2l-4-2.2V7.2z', C.blueL, C.line, 0.8) + arrow(15.5, 15, 'right', C.green, 0.6),
   'ifc.import': r(2, 2, 13, 16, C.paper, C.line, 1) + t(8.5, 12, 'IFC', 5, C.blue, 800) + arrow(15.5, 14, 'down', C.green, 0.6),
   'ifc.export': r(2, 2, 13, 16, C.paper, C.line, 1) + t(8.5, 12, 'IFC', 5, C.blue, 800) + arrow(15.5, 14, 'right', C.green, 0.6),
+  'chiefPlan.import': r(2, 2, 13, 16, C.paper, C.line, 1) + t(8.5, 12, 'CA', 5.2, C.blue, 800) + arrow(15.5, 14, 'down', C.green, 0.6),
   // Painter
   paint: bucket(),
   'paint-eyedropper': eyedropper(),

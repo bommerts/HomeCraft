@@ -176,6 +176,8 @@ export interface LoadPlanOptions {
   name?: string | null;
   /** Ask before discarding unsaved changes to the current plan. Default true. */
   confirm?: boolean;
+  /** A conversion or recovery has no matching saved file yet. */
+  unsaved?: boolean;
 }
 
 export interface App {

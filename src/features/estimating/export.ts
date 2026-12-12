@@ -1,6 +1,6 @@
 // Materials List file formats: comma- and tab-delimited text, Excel 2003 XML
 // Spreadsheet (.xls — Chief Architect's "Spreadsheet (XML)", with live
-// formulas for line totals and subtotals) and a printable HTML page; plus
+// formulas for line totals, subtotals and the summary) and a printable HTML page; plus
 // the price-list CSV (export and import). Pure string builders, no DOM.
 
 import type { EstimateUnit } from '../../core/registry';
@@ -30,7 +30,7 @@ export interface ExportDoc {
   columns: ExportColumn[];
   groups: ExportGroup[];
   /** Summary lines after the table (Materials, Labor, Tax, Total...). */
-  totals: { label: string; value: number; strong?: boolean }[];
+  totals: { label: string; value: number; strong?: boolean; kind?: 'material' | 'markup' | 'labor' | 'equipment' | 'tax' | 'grand' }[];
   footnote?: string;
   /** Worksheet name for spreadsheets (default "Materials List"). */
   sheet?: string;
@@ -41,7 +41,7 @@ export interface ExportDoc {
    * Price and Total must be columns; Extra, Markup, Labor and Equipment count
    * as 0 when they are not (as in Chief).
    */
-  formula?: { qty: string; extra?: string; unitCost: string; markup?: string; labor?: string; equipment?: string; total: string };
+  formula?: { qty: string; extra?: string; unitCost: string; markup?: string; labor?: string; equipment?: string; total: string; taxRate?: number };
 }
 
 /** 0-based index of the column that carries subtotal/total labels. */
@@ -188,7 +188,7 @@ function xlCell(v: CellValue, col: ExportColumn | null, style?: string, formula?
   if (formula) attrs.push(`ss:Formula="${xmlEscape(formula)}"`);
   const a = attrs.length ? ` ${attrs.join(' ')}` : '';
   if (v === undefined || v === null || v === '') return `<Cell${a}/>`;
-  if (typeof v === 'number') return Number.isFinite(v) ? `<Cell${a}><Data ss:Type="Number">${round(v, 6)}</Data></Cell>` : `<Cell${a}/>`;
+  if (typeof v === 'number') return Number.isFinite(v) ? `<Cell${a}><Data ss:Type="Number">${v}</Data></Cell>` : `<Cell${a}/>`;
   return `<Cell${a}><Data ss:Type="String">${xmlEscape(String(v))}</Data></Cell>`;
 }
 
@@ -206,7 +206,35 @@ export function lineTotalFormula(f: NonNullable<ExportDoc['formula']>, idx: (key
   return out;
 }
 
-/** The list as an Excel 2003 XML Spreadsheet, with formulas for line totals and category subtotals. */
+/** Summary amounts use the input columns only. SUMPRODUCT ignores the text
+ * group headings and blank inputs on subtotal rows, even on very long lists. */
+function summaryFormula(doc: ExportDoc, idx: (key: string) => number, first: number, last: number, i: number): string | undefined {
+  const f = doc.formula;
+  const kind = doc.totals[i].kind;
+  if (!f || !kind) return undefined;
+  if (kind === 'grand') return i ? `=SUM(R[-${i}]C:R[-1]C)` : undefined;
+  if (kind === 'tax') {
+    const material = doc.totals.findIndex((t) => t.kind === 'material');
+    return material >= 0 && Number.isFinite(f.taxRate) ? `=R[${material - i}]C*${f.taxRate}/100` : undefined;
+  }
+  if (last < first) return '=0';
+  const range = (key?: string): string => {
+    const c = key && idx(key);
+    return c ? `R${first}C${c}:R${last}C${c}` : '';
+  };
+  const qty = range(f.qty);
+  const price = range(f.unitCost);
+  // Preserve the original amount when an essential input has been omitted.
+  // Hidden prices must stay out of the workbook.
+  if (!qty || (!price && (kind === 'material' || kind === 'markup'))) return undefined;
+  const rate = kind === 'material' ? price : range(f[kind]);
+  if (!rate) return '=0';
+  const factors = kind === 'markup' ? `${price},${rate}` : rate;
+  const products = [qty, range(f.extra)].filter(Boolean).map((n) => `SUMPRODUCT(${n},${factors})`);
+  return kind === 'markup' ? `=(${products.join('+')})/100` : `=${products.join('+')}`;
+}
+
+/** The list as an Excel 2003 XML Spreadsheet. */
 export function toExcelXml(doc: ExportDoc, created = new Date()): string {
   const cols = doc.columns;
   const idx = (key: string): number => cols.findIndex((c) => c.key === key) + 1;
@@ -270,11 +298,15 @@ export function toExcelXml(doc: ExportDoc, created = new Date()): string {
     }
   }
   if (doc.totals.length) {
+    const last = rowNo;
+    const valueCol = totalCol || Math.max(2, cols.length);
+    const label = labelCol + 1 === valueCol ? 0 : labelCol;
     row([]);
-    for (const t of doc.totals) {
-      const cells = cols.map((c, i) => {
-        if (i + 1 === (totalCol || cols.length)) return xlCell(t.value, c, t.strong ? 'grand' : 'sum');
-        if (i === labelCol) return xlCell(t.label, null, t.strong ? 'grandLabel' : undefined);
+    for (const [index, t] of doc.totals.entries()) {
+      const formula = summaryFormula(doc, idx, headerRow + 1, last, index);
+      const cells = Array.from({ length: Math.max(valueCol, cols.length) }, (_, i) => {
+        if (i + 1 === valueCol) return xlCell(t.value, null, t.strong ? 'grand' : 'sum', formula);
+        if (i === label) return xlCell(t.label, null, t.strong ? 'grandLabel' : undefined);
         return '<Cell/>';
       });
       row(cells);
