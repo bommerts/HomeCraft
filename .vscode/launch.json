@@ -1,8 +1,15 @@
 {
-  // Press F5 to run the desktop app. The first run installs the npm packages;
-  // after that it starts the Vite dev server (live reload) and opens Electron.
+  // F5 builds and starts the native C desktop app.
   "version": "0.2.0",
   "configurations": [
+    {
+      "name": "Open Architect (C17)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/Open Architect.exe",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Build Open Architect"
+    },
     {
       "name": "Desktop app",
       "type": "node",

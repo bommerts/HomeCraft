@@ -3,3 +3,5 @@ dist/
 release/
 *.log
 .vite-cache/
+/build/
+/Open Architect.exe
