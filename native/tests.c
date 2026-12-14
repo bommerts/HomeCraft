@@ -274,9 +274,8 @@ int main(int argc, char **argv) {
     test_files();
     test_walls();
     test_grid();
-    HRSRC res = FindResourceW(NULL, MAKEINTRESOURCEW(101), RT_RCDATA);
-    CHECK(res);
-    Json *lib = parse(LockResource(LoadResource(NULL, res)), SizeofResource(NULL, res));
+    app.lib = embedded_library();
+    Json *lib = app.lib.data;
     CHECK(lib);
     Json *templates = get(lib, "templates");
     CHECK(count(templates) == 7);
@@ -9860,9 +9859,11 @@ static void test_dock_controls(void) {
     HWND results = browser_control(P_BROWSER, 60);
     CHECK(tree && results && !IsWindowVisible(tree) && TreeView_GetCount(tree) > 40);
     int folder_count = (int)TreeView_GetCount(tree);
-    CHECK(ListView_GetItemCount(results) > 20 && ListView_GetItemCount(results) < 365);
+    CHECK(ListView_GetItemCount(results) == 2297);
+    browser_reveal(P_BROWSER, "core/Interiors");
+    CHECK(ListView_GetItemCount(results) == 1160);
     browser_reveal(P_BROWSER, "");
-    CHECK(ListView_GetItemCount(results) == 787);
+    CHECK(ListView_GetItemCount(results) == 2297);
     CHECK(TreeView_GetCount(browser_control(P_PALETTE, 2)) >= 12);
     panel_toolbar(LINE_TOOL);
     CHECK(is(app.prefs, "paletteFamily", "family.cad"));
@@ -25608,10 +25609,86 @@ static void test_json_limits(void) {
     CHECK(!json("{\"\\u0061\":1,\"a\":2}"));
     CHECK(!json("{\"nested\":{\"n\":null,\"n\":false}}"));
 }
+static void test_stock_objects(void) {
+    Json *items = get(app.lib.data, "items"), *collections = get(app.lib.data, "collections");
+    size_t end = 0;
+    int models = 0, lights = 0, trees = 0;
+    CHECK(count(collections) == 8);
+    CHECK(load_doc(&app.doc, empty_plan()));
+    app.level = 0;
+    EACH (items, i) {
+        Json *item = at(items, i), *mesh = get(item, "mesh");
+        if (!get(mesh, "stockOffset"))
+            continue;
+        Json *credit = get(collections, text(item, "collection"));
+        CHECK(*text(item, "creator") && *text(item, "original") && *text(credit, "license") &&
+              *text(credit, "url") && *text(credit, "terms"));
+        CHECK(num(item, "width") > 0 && num(item, "depth") > 0 && num(item, "height") > 0);
+        CHECK(num(mesh, "stockOffset") == (double)end && num(mesh, "scale") > 0);
+        size_t vertices = (size_t)num(mesh, "count"), faces = (size_t)num(mesh, "triangles");
+        CHECK(vertices >= 3 && vertices <= 65536 && faces > 0 && faces <= 20000);
+        end += 6 * vertices + 8 * faces;
+        CHECK(end <= app.lib.stock_bytes);
+        Json *slots = get(mesh, "slots");
+        EACH (slots, k)
+            CHECK(get(get(app.lib.data, "materials"), text(get(item, "slots"), str(at(slots, k)))));
+        SpecPreview preview = {0};
+        CHECK(preview_asset(&preview, item, LIB_OBJECT) && preview.ground.valid);
+        preview_dispose(&preview);
+        models++;
+        trees += is(item, "category", "Plants/Trees/3D Models");
+        lights += count(get(item, "lights")) > 0;
+    }
+    CHECK(end == app.lib.stock_bytes && models == 1510 && lights == 52 && trees == 25);
+    const char *keys[] = {"stock-bs0-001", "stock-co-045", "stock-tr-002", "stock-sc-101"};
+    const wchar_t *terms[] = {L"armchair", L"floor lamp", L"quaking aspen tree", L"chandelier"};
+    for (int i = 0; i < COUNT(keys); i++) {
+        Json *def = get(items, keys[i]);
+        char path[1024];
+        CHECK(library_path(def, LIB_OBJECT, path) && library_match(def, LIB_OBJECT, path, terms[i]));
+        Json *o = new_item(plan(), floor_data(), def, v(100 * i, 0), PI / 4);
+        CHECK(definition(app.lib, o) == def);
+        if (i == 2) {
+            setnum(settings(plan()), "grade", -12);
+            setnum(o, "elevation", 3);
+            PlantProbe probe = {0};
+            Scene scene = {.lib = app.lib, .plan = plan(), .level = floor_data(),
+                           .triangle = plant_points, .user = &probe};
+            catalog_mesh(&scene, o, NULL, 0);
+            CLOSE_TO(probe.lo, -9 - TERRAIN_DROP);
+            double slope[] = {0, 20, 0, 20};
+            TerrainField ground = {.nx = 1, .ny = 1, .dx = 400, .dy = 400, .grade = -12, .z = slope};
+            scene.ground = &ground;
+            probe = (PlantProbe){0};
+            catalog_mesh(&scene, o, NULL, 0);
+            CLOSE_TO(probe.lo, 1 - TERRAIN_DROP);
+        }
+        if (i == 3) {
+            Json *src = light_sources(o);
+            CHECK(count(src) == 4 && light_state(plan(), o, NULL));
+            CLOSE_TO(num(o, "elevation") + num(o, "height"), num(floor_data(), "height"));
+            drop(src);
+        }
+    }
+    char *saved = encode(plan());
+    CHECK(saved);
+    release_doc(&app.doc);
+    CHECK(load_doc(&app.doc, parse(saved, strlen(saved))));
+    free(saved);
+    Json *objects = get(plan(), "objects");
+    CHECK(count(objects) == COUNT(keys));
+    EACH (objects, i)
+        CHECK(definition(app.lib, at(objects, i)) == get(items, keys[i]));
+    CHECK(triangles(false) > 10000);
+    Json *desk = new_item(plan(), floor_data(), get(items, "stock-co-053"), v(600, 0), 0);
+    Json *lamp = new_item(plan(), floor_data(), get(items, "stock-bs0-015"), xy(desk), 0);
+    land_object(plan(), lamp, xy(desk));
+    CHECK(is(get(lamp, "host"), "id", id(desk)) && has_lights(lamp));
+    // A desk with a hutch should support the lamp at the work surface.
+    CHECK(fabs(num(lamp, "elevation") - 74.2 / 2.54) < .001);
+    release_doc(&app.doc);
+}
 static void desktop_tests(Json *lib) {
-    HRSRC meshes = FindResourceW(NULL, MAKEINTRESOURCEW(102), RT_RCDATA);
-    CHECK(meshes);
-    app.lib = (Library){lib, LockResource(LoadResource(NULL, meshes)), SizeofResource(NULL, meshes)};
     CHECK(app.lib.bytes > 6000000);
     CHECK(num(settings(get(at(get(lib, "templates"), 0), "plan")), "exteriorWallThickness") > 7);
     test_preferences();
@@ -25691,6 +25768,7 @@ static void desktop_tests(Json *lib) {
     test_workspace_tabs();
     test_dock_layout();
     test_library_browser();
+    test_stock_objects();
     test_dock_controls();
     test_vector_icons();
     test_toolbar_controls();
@@ -25893,7 +25971,7 @@ static void desktop_tests(Json *lib) {
     Json *items = get(lib, "items");
     int expected = 0, raw_count = 0, cab_count = 0;
     Scene original = {app.lib, plan(), inspect, &raw_count};
-    CHECK(count(items) == 365);
+    CHECK(count(items) == 1875);
     EACH (items, i) {
         Json *item = at(items, i), *o = create(plan(), "objects", "L1");
         setstr(o, "catalogId", id(item));

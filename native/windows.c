@@ -92,14 +92,6 @@ static HWND child(const wchar_t *cls, DWORD style, int cmd) {
     SendMessageW(h, WM_SETFONT, (WPARAM)app.font, FALSE);
     return h;
 }
-static void *resource(int key, size_t *len) {
-    HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(key), RT_RCDATA);
-    if (!r)
-        return NULL;
-    *len = SizeofResource(NULL, r);
-    HGLOBAL data = LoadResource(NULL, r);
-    return data ? LockResource(data) : NULL;
-}
 static HWND toolbar(int cmd, const Button *buttons, int n) {
     HWND h = child(TOOLBARCLASSNAMEW,
                    CCS_NODIVIDER | CCS_NORESIZE | CCS_NOPARENTALIGN | TBSTYLE_TOOLTIPS | TBSTYLE_FLAT, cmd);
@@ -1834,10 +1826,7 @@ bool desktop_init(HINSTANCE instance, const wchar_t *window_class, const wchar_t
     app.zoom = 1;
     INITCOMMONCONTROLSEX init = {sizeof init, ICC_WIN95_CLASSES | ICC_DATE_CLASSES};
     InitCommonControlsEx(&init);
-    size_t size = 0;
-    const char *raw = resource(101, &size);
-    app.lib.data = parse(raw, size);
-    app.lib.models = resource(102, &app.lib.bytes);
+    app.lib = embedded_library();
     app.roaming[0] = 0;
     if (roaming && wcslen(roaming) < COUNT(app.roaming))
         wcscpy(app.roaming, roaming);

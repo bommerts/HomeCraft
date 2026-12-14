@@ -2602,6 +2602,7 @@ void view_refresh(void);
 void view_title(wchar_t title[1024]);
 bool view_shortcut(int key, bool ctrl, bool shift, bool alt);
 enum { PATH_CHARS = 32768 };
+Library embedded_library(void);
 wchar_t *file_buffer(void);
 wchar_t *select_path(bool save, const wchar_t *extension, const wchar_t *filter);
 bool native_file(wchar_t *path, bool save, const wchar_t *ext, const wchar_t *filter);

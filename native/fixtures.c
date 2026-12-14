@@ -206,7 +206,7 @@ static void sync_object(Json *p, Json *o, bool migration) {
         remember_support(o, NULL, num(o, "elevation"));
 }
 static bool floor_covering(Json *o) {
-    return !strncmp(text(o, "catalogId"), "furn-rug-", 9);
+    return !strncmp(text(o, "catalogId"), "furn-rug-", 9) || is(item_of(o), "category", "Decor/Rugs");
 }
 static void rugs_first(Json *objects) {
     int rugs = 0;
@@ -533,17 +533,19 @@ static void apply_options(Json *o, Json *draft) {
 }
 bool fixture_specification(Json *o) {
     Json *it = item_of(o), *fx = fixture(o);
-    if (!it || (!fx && strncmp(id(it), "furn-", 5)))
+    bool stock = get(it, "collection") != NULL;
+    if (!it || (!stock && !fx && strncmp(id(it), "furn-", 5)))
         return false;
     Json *types = fixture_types(o), *draft = node(OBJECT), *initial = copy(o);
     Json *defaults = get(it, "defaultProps"), *values = node(OBJECT);
     merge_fields(values, defaults);
     merge_fields(values, get(o, "props"));
     put(initial, "props", values);
+    double minimum = stock ? .01 : .1;
     Setting own[] = {{L"General", "label", L"Label", LABEL},
-                     {L"General", "width", L"Width", POSITIVE, 24, .1, 6000},
-                     {L"General", "depth", L"Depth", POSITIVE, 24, .1, 6000},
-                     {L"General", "height", L"Height", POSITIVE, 24, .1, 6000},
+                     {L"General", "width", L"Width", POSITIVE, 24, minimum, 6000},
+                     {L"General", "depth", L"Depth", POSITIVE, 24, minimum, 6000},
+                     {L"General", "height", L"Height", POSITIVE, 24, minimum, 6000},
                      {L"General", "elevation", L"Bottom above floor", DISTANCE, 0, -1200, 12000},
                      {L"General", "rotation", L"Rotation in degrees", DEGREES},
                      {L"General", "mirrored", L"Mirror", CHECK_BOX},
@@ -555,6 +557,8 @@ bool fixture_specification(Json *o) {
         f[n++] = (Setting){L"General", "catalogId", L"Type", CHOICE, 0, 0, 0, NULL, types};
     memcpy(f + n, own, sizeof own);
     n += COUNT(own);
+    if (stock && is(it, "layer", "plants"))
+        f[n++] = (Setting){L"Position", "props.followTerrain", L"Sits on terrain", CHECK_BOX, 1};
     Json *p = plan();
     char counter_height[64], stack_height[64];
     if (*text(fx, "spec"))

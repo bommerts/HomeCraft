@@ -127,8 +127,8 @@ bool library_match(Json *item, int source, const char *path, const wchar_t *quer
     char code[80] = "";
     if (source == LIB_STYLE)
         opening_size(plan(), get(item, "defaults"), code);
-    snprintf(data, sizeof data, "%s %s %s %s %s", asset_name(item, source), sub ? sub + 1 : path,
-             asset_kind(item, source), id(item), code);
+    snprintf(data, sizeof data, "%s %s %s %s %s %s %s", asset_name(item, source), sub ? sub + 1 : path,
+             asset_kind(item, source), id(item), code, text(item, "collection"), text(item, "creator"));
     Json *keywords = get(item, "keywords");
     EACH (keywords, i) {
         size_t n = strlen(data);
@@ -486,6 +486,12 @@ static Json *asset_of(Json *row) {
     int source = (int)num(row, "source");
     Json *a = asset_collection(source);
     const char *key = text(row, "ref");
+    // The embedded object list is immutable. Avoid a full ID scan per search result.
+    if (source == LIB_OBJECT && get(row, "objectIndex")) {
+        Json *item = at(a, (int)num(row, "objectIndex"));
+        if (is(item, "id", key))
+            return item;
+    }
     return a && a->kind == OBJECT ? get(a, key) : find_id(a, key);
 }
 
@@ -2549,6 +2555,8 @@ static void catalog_collect(Browser *b) {
             setnum(r, "type", NODE_ASSET);
             setnum(r, "source", source);
             setstr(r, "ref", id(o));
+            if (source == LIB_OBJECT)
+                setnum(r, "objectIndex", i);
             setstr(r, "path", path);
             setstr(r, "label", asset_name(o, source));
             for (HTREEITEM item = handle_of(b, g); item; item = TreeView_GetParent(b->tree, item)) {
@@ -3476,6 +3484,23 @@ static void project_action(Browser *b, Json *r, int cmd) {
     }
 }
 
+enum { OBJECT_CREDITS = 37 };
+static void object_credits(Json *item) {
+    const char *pack = text(item, "collection"), *url = text(item, "origin");
+    Json *source = get(get(app.lib.data, "collections"), pack);
+    if (!source)
+        return;
+    char info[2048];
+    wchar_t message[2048];
+    format_utf8(info, sizeof info,
+                "%s\n%s by %s%s%s\n\nSweet Home 3D / %s 1.9.3\n%s\n%s\n\n%s\n%s\n\n"
+                "Open Architect contributors adapted the geometry, finishes and plan symbol. "
+                "The model keeps its original license.",
+                text(item, "name"), text(item, "original"), text(item, "creator"), *url ? "\n" : "", url,
+                pack, text(source, "credit"), text(source, "url"), text(source, "license"), text(source, "terms"));
+    wide(message, COUNT(message), info);
+    native_prompt(app.main, message, L"Object Credits", MB_OK | MB_ICONINFORMATION);
+}
 static void menu(Browser *b, POINT pt, bool context) {
     Json *r = current_row(b);
     int t = r ? (int)num(r, "type") : -1;
@@ -3500,6 +3525,8 @@ static void menu(Browser *b, POINT pt, bool context) {
             AppendMenuW(m, MF_STRING, 3,
                         member(fav_items(), id(r)) ? L"Remove from Favorites" : L"Add to Favorites");
             AppendMenuW(m, MF_STRING, 4, L"Show in Folder");
+            if (num(r, "source") == LIB_OBJECT && get(asset_of(r), "collection"))
+                AppendMenuW(m, MF_STRING, OBJECT_CREDITS, L"Object Credits...");
             if (num(r, "source") >= LIB_MATERIAL && find_id(asset_collection(LIB_USER), text(r, "ref"))) {
                 AppendMenuW(m, MF_STRING, 31, L"Open Object...");
                 AppendMenuW(m, MF_STRING, 32, L"Delete from User Catalog...");
@@ -3595,6 +3622,9 @@ static void menu(Browser *b, POINT pt, bool context) {
         return;
     }
     switch (cmd) {
+    case OBJECT_CREDITS:
+        object_credits(asset_of(r));
+        return;
     case FIT_TOOLS:
         palette_fit();
         return;
@@ -4099,8 +4129,7 @@ static void catalog_init(Browser *b) {
     c->results = option(panels, "results", true);
     if (!b->show_preview && !c->folders && !c->results)
         c->results = true;
-    snprintf(b->filter_path, sizeof b->filter_path, "%s",
-             get(pref, "folder") ? text(pref, "folder") : "core/Interiors");
+    snprintf(b->filter_path, sizeof b->filter_path, "%s", text(pref, "folder"));
     const double defaults[] = {1, 1.6, .9};
     for (int i = 0; i < 3; i++) {
         Json *v0 = at(sizes, i);

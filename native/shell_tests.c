@@ -1546,15 +1546,16 @@ static int edit_sample_catalog(HWND h) {
     return IDOK;
 }
 static void catalog_commands(void) {
+    const int total = 1875 + 46 + 376; // Objects, opening styles and materials.
     command(NEW_PLAN);
     panel_reveal(P_BROWSER, "");
     HWND h = browser_control(P_BROWSER, 0), list = GetDlgItem(h, 60), search = GetDlgItem(h, 1),
          tree = GetDlgItem(h, 2);
-    CHECK(h && list && panel_visible(P_BROWSER) && ListView_GetItemCount(list) == 787);
+    CHECK(h && list && panel_visible(P_BROWSER) && ListView_GetItemCount(list) == total);
     CHECK((GetWindowLongW(list, GWL_STYLE) & LVS_TYPEMASK) == LVS_ICON);
     int folders = (int)TreeView_GetCount(tree);
     HTREEITEM core = TreeView_GetRoot(tree);
-    CHECK(core && TreeView_SelectItem(tree, core) && ListView_GetItemCount(list) == 787);
+    CHECK(core && TreeView_SelectItem(tree, core) && ListView_GetItemCount(list) == total);
     SendMessageW(h, WM_COMMAND, 65, 0);
     CHECK(!flag(get(app.prefs, "libraryBrowser"), "subfolders") && !ListView_GetItemCount(list));
     CHECK(catalog_search(h, L"shape-box") == 1);
@@ -1565,7 +1566,18 @@ static void catalog_commands(void) {
     CHECK(ListView_GetItemCount(list) == 1 && !*text(get(app.prefs, "libraryBrowser"), "folder"));
     expect_popup(L"Clear All Filters");
     SendMessageW(h, WM_COMMAND, 68, 0);
-    CHECK(ListView_GetItemCount(list) == 787);
+    CHECK(ListView_GetItemCount(list) == total);
+    CHECK(catalog_search(h, L"quaking aspen") == 1);
+    show_first(h);
+    CHECK(catalog_thumbnail(h) >= 0);
+    expect_prompt(L"Object Credits", L"Wolfram Diestel", IDOK);
+    choose_popup(list, L"Object Credits");
+    CHECK(catalog_search(h, L"Scopia chandelier") == 1);
+    show_first(h);
+    key_event(list, VK_RETURN, false, false, false);
+    CHECK(app.tool == PLACE && is(app.item, "id", "stock-sc-101"));
+    command(SELECT_TOOL);
+    CHECK(catalog_search(h, L"") == total);
     SendMessageW(h, WM_COMMAND, 65, 0);
     HWND sash = GetDlgItem(h, 69);
     CHECK((GetWindowLongW(sash, GWL_STYLE) & WS_VISIBLE));
@@ -1598,7 +1610,7 @@ static void catalog_commands(void) {
     CHECK(IsDlgButtonChecked(h, 63) == BST_CHECKED && ListView_GetItemCount(list) == 1);
     CHECK(catalog_search(h, L"") == 1);
     SendMessageW(h, WM_COMMAND, 61, 0);
-    CHECK(ListView_GetItemCount(list) == 787 && !IsDlgButtonChecked(h, 63));
+    CHECK(ListView_GetItemCount(list) == total && !IsDlgButtonChecked(h, 63));
     SendMessageW(h, WM_COMMAND, 62, 0);
     CHECK(ListView_GetItemCount(list) == 1 && IsDlgButtonChecked(h, 63));
     show_first(h);
@@ -1613,7 +1625,7 @@ static void catalog_commands(void) {
     key_event(search, VK_BACK, false, false, false);
     CHECK(ListView_GetItemCount(list) == 21);
     SendMessageW(h, WM_COMMAND, 67, 0);
-    CHECK(ListView_GetItemCount(list) == 787);
+    CHECK(ListView_GetItemCount(list) == total);
     CHECK(catalog_search(h, L"door-shaker") == 1);
     show_first(h);
     CHECK(catalog_thumbnail(h) != box);
@@ -1676,7 +1688,7 @@ static void catalog_commands(void) {
     CHECK(count(get(app.catalog, "customMaterials")) == 1);
     expect_prompt(L"Delete Material", L"User Catalog", IDYES);
     choose_popup(list, L"Delete from User Catalog");
-    CHECK(count(get(app.catalog, "customMaterials")) == 0 && ListView_GetItemCount(list) == 787);
+    CHECK(count(get(app.catalog, "customMaterials")) == 0 && ListView_GetItemCount(list) == total);
     CHECK(DeleteFileW(app.catalog_path));
     panel_close(P_BROWSER);
     expect_prompt(L"Open Architect", L"Save changes", IDNO);
@@ -3264,11 +3276,11 @@ static void library_routes(void) {
         const char *folder;
         int n;
     } routes[] = {{STYLE_LIBRARY, "core/Architectural/Doors", 21},
-                  {CAB_LIBRARY, "core/Architectural/Cabinets", 23},
-                  {FX_APPLIANCES, "core/Interiors/Appliances", 29},
-                  {FX_PLUMBING, "core/Interiors/Bath and Kitchen Fixtures", 25},
-                  {FX_FIREPLACES, "core/Architectural/Fireplaces", 5},
-                  {PLANT_LIBRARY, "core/Exteriors/Plants", 98},
+                  {CAB_LIBRARY, "core/Architectural/Cabinets", 81},
+                  {FX_APPLIANCES, "core/Interiors/Appliances", 86},
+                  {FX_PLUMBING, "core/Interiors/Bath and Kitchen Fixtures", 68},
+                  {FX_FIREPLACES, "core/Architectural/Fireplaces", 9},
+                  {PLANT_LIBRARY, "core/Exteriors/Plants", 134},
                   {MATERIAL_PANEL, "core/Materials", 376},
                   {PAINT_TOOL, "core/Materials", 376}};
     command(NEW_PLAN);

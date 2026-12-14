@@ -2,6 +2,48 @@
 #include "exchange.h"
 #include <io.h>
 
+static const void *resource(int key, size_t *len) {
+    HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(key), RT_RCDATA);
+    if (!r)
+        return NULL;
+    *len = SizeofResource(NULL, r);
+    HGLOBAL data = LoadResource(NULL, r);
+    return data ? LockResource(data) : NULL;
+}
+static Json *catalog_resource(int key) {
+    size_t size = 0;
+    const char *raw = resource(key, &size);
+    return raw ? parse(raw, size) : NULL;
+}
+Library embedded_library(void) {
+    Library lib = {.data = catalog_resource(101)};
+    lib.models = resource(102, &lib.bytes);
+    lib.stock = resource(105, &lib.stock_bytes);
+    Json *base = get(lib.data, "items"), *stock = catalog_resource(104);
+    Json *items = get(stock, "items"), *sources = get(stock, "collections");
+    bool ok = lib.models && lib.stock && base && base->kind == OBJECT && count(items) &&
+              items->kind == OBJECT && count(sources);
+    // Keep the original IDs and mesh offsets intact. Both mesh banks stay
+    // mapped from resources, and each definition has just one owner.
+    for (int i = 0; ok && i < count(items); i++) {
+        Json *item = at(items, i);
+        ok = item->key && is(item, "id", item->key) && !get(base, item->key) &&
+             get(sources, text(item, "collection")) && get(get(item, "mesh"), "stockOffset");
+        if (ok) {
+            items->child[i] = NULL;
+            push(base, item);
+        }
+    }
+    if (ok)
+        put(lib.data, "collections", copy(sources));
+    drop(stock);
+    if (!ok) {
+        drop(lib.data);
+        return (Library){0};
+    }
+    return lib;
+}
+
 // Windows allows long paths. Keep these buffers out of nested message handlers.
 wchar_t *file_buffer(void) {
     wchar_t *path = resize(NULL, PATH_CHARS * sizeof *path);

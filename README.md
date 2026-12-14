@@ -67,6 +67,27 @@ In VS Code, press **F5** with the **Open Architect (C17)** launch configuration
   points and lines, hills, valleys, retaining walls, driveways, pads, contour
   lines and plants.
 
+### Stock objects
+
+Press **Ctrl+L** to search 1,875 objects in the Library Browser. Try
+`rocking chair`, `desk lamp` or `quaking aspen`. If a folder filter is active,
+use **Show All Folders** to search across the catalog. Select an object to
+preview it, then place it in the plan. The library works offline. Saved plans
+reference the embedded models by ID.
+
+The library includes 1,510 models adapted from the eight free
+[Sweet Home 3D collections](https://www.sweethome3d.com/import-models/)
+in release 1.9.3. These include 52 lights with editable light sources and
+25 tree models under **Exteriors > Plants > Trees > 3D Models**. Fixed plant
+models follow terrain. For seasonal appearance and growth, use the 98 species
+in **Plant Chooser**. Doors, windows, stairs and cabinets labeled **(Model)**
+are freestanding objects. Use the dedicated building tools for wall openings,
+stairwells and configurable cabinets.
+
+Open Architect uses simplified geometry and its own paintable finishes.
+Source texture maps and fine details can look different. No Chief Architect
+catalogs, login or network connection are used.
+
 ### Common hotkeys
 
 The default hotkeys follow Chief Architect X18 conventions (see
@@ -172,6 +193,7 @@ preset is also available in Preferences.
 | `native/layout.c`, `layout_editor.c`, `sheets.c`, `pdf.c`, `schedules.c`, `materials_list.c`, `estimate.c` | Layout sheets, PDF/print output, schedules and cost estimating |
 | `native/dxf*.c`, `dwg.c`, `ifc.c`, `chief.c`, `mesh.c`, `svg.c`, `images.c`, `legacy.c` | CAD, BIM, Chief Architect, 3D mesh, image and legacy Electron data exchange |
 | `native/resources.rc`, `library.json`, `models.bin`, `icons.svg` | Embedded Windows resources, catalog/pricing metadata, indexed 3D geometry and toolbar icons |
+| `native/stock.json`, `stock.bin` | Additional object definitions, source credits, floor-plan outlines and indexed meshes |
 | `native/tests.c`, `shell_tests.c` | Core model/exchange and desktop UI automated test suites |
 
 ## Authors
@@ -188,6 +210,29 @@ Foundation, either version 3 of the License, or (at your option) any later
 version. It is distributed in the hope that it will be useful, but WITHOUT ANY
 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+
+### Model credits
+
+Right-click an added object and choose **Object Credits** for the original
+title, creator, download location and license. The same information is in
+[`native/stock.json`](native/stock.json). The models are separately licensed.
+Open Architect contributors converted dimensions to inches, simplified and
+indexed the geometry, mapped finishes, and added plan outlines and lighting.
+The adapted models retain their respective licenses.
+
+- Contributions, LucaPresidente and Trees use the
+  [Free Art License 1.3](https://artlibre.org/licence/lal/en/).
+- Scopia and Blend Swap CC BY use [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+  Scopia models are credited to Scopia Visual Interfaces Systems, s.l.
+  (2006-2024) and Space Mushrooms (2024).
+- Andrew Kator and Jennifer Legaz (2003-2008) and Reallusion (2008-2016)
+  use [CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/).
+- Blend Swap CC0 uses [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
+Each `mesh.stockOffset` is a byte offset into [`native/stock.bin`](native/stock.bin).
+Read `count` signed 16-bit XYZ triples, multiply by `scale`, then read
+`triangles` unsigned 16-bit quadruples (three zero-based vertex indices and
+a material slot index). All values are little-endian, with Y up.
 
 ## Trademarks
 

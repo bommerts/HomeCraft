@@ -980,9 +980,6 @@ void plant_model(Scene *s, Json *o, Json *def, double base) {
     double w = num(o, "width"), d = num(o, "depth"), h = num(o, "height");
     if (w <= 0 || d <= 0 || h <= 0)
         return;
-    if (s->level == site_floor(s->plan) && option(props, "followTerrain", true))
-        base = landscape_height(s->ground, xy(o), number(settings(s->plan), "grade", grade_height(s->plan))) +
-               num(o, "elevation");
     bool winter = is(s->plan, "plantSeason", "winter"), deciduous = !flag(sp, "evergreen");
     bool bare = winter && deciduous && woody(sp);
     bool fall = deciduous && !bare && (winter || is(s->plan, "plantSeason", "fall"));

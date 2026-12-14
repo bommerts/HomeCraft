@@ -201,13 +201,22 @@ void object_model(Scene *s, Json *o, double base) {
 void catalog_mesh(Scene *s, Json *o, Json *w, double base) {
     Json *def = definition(s->lib, o), *variant = item_variant(def, o), *m = get(variant, "mesh"),
          *slots = get(m, "slots");
+    // Both species with growth settings and fixed plant meshes sit on the site.
+    if (!w && is(def, "layer", "plants") && s->level == site_floor(s->plan) &&
+        option(get(o, "props"), "followTerrain", true))
+        base = landscape_height(s->ground, xy(o), number(settings(s->plan), "grade", grade_height(s->plan))) +
+               num(o, "elevation");
     if (!w && get(def, "plant")) {
         plant_model(s, o, def, base);
         return;
     }
     int n = (int)num(m, "count"), nt = (int)num(m, "triangles");
-    size_t offset = (size_t)num(m, "offset");
-    if (!n || !nt || offset + 6u * (size_t)n + 8u * (size_t)nt > s->lib.bytes) {
+    bool stock = get(m, "stockOffset") != NULL;
+    const unsigned char *models = stock ? s->lib.stock : s->lib.models;
+    size_t bytes = stock ? s->lib.stock_bytes : s->lib.bytes;
+    size_t offset = (size_t)num(m, stock ? "stockOffset" : "offset");
+    if (!models || n <= 0 || nt <= 0 || offset > bytes || (offset & 1) ||
+        6u * (size_t)n + 8u * (size_t)nt > bytes - offset) {
         if (!w && !def) {
             V q[4];
             footprint(xy(o), num(o, "rotation"), num(o, "width"), num(o, "depth"), q);
@@ -221,7 +230,7 @@ void catalog_mesh(Scene *s, Json *o, Json *w, double base) {
     double sz = num(o, "height") / fmax(.01, num(w ? get(def, "defaults") : variant, "height"));
     if (w)
         sy = (sy < 0 ? -1 : 1) * num(w, "thickness") / 6;
-    const int16_t *data = (const int16_t *)(s->lib.models + offset);
+    const int16_t *data = (const int16_t *)(models + offset);
     double scale = num(m, "scale");
     V3 *verts = resize(NULL, sizeof *verts * (size_t)n);
     V u = rotate(v(1, 0), r), d = perp(u);

@@ -503,6 +503,8 @@ typedef struct {
     Json *data;
     const unsigned char *models;
     size_t bytes;
+    const unsigned char *stock;
+    size_t stock_bytes;
 } Library;
 typedef struct {
     double x, y, z;
