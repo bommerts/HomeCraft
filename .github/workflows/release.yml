@@ -1,6 +1,6 @@
-# Builds the Windows, macOS and Linux installers for a version tag (v0.1.0,
-# ...) and attaches them to that tag's GitHub Release. The release starts as a
-# draft and is published once every platform has uploaded.
+# Builds the Windows x64 executable for a version tag (v0.1.0, ...) and
+# attaches it to that tag's GitHub Release. The release starts as a draft
+# and is published once the build and tests pass and artifacts are uploaded.
 
 name: Release
 
@@ -19,57 +19,47 @@ permissions:
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  # electron-builder downloads its own Electron; the npm package's copy is not needed.
-  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
-  # No signing certificates yet: build unsigned.
-  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
 jobs:
-  draft:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
-      - name: Create the draft release
-        run: |
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "Open Architect ${TAG#v}" --notes-file .github/release-notes.md
-
   build:
-    needs: draft
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform: --win
-            files: release/*.exe
-          - os: macos-latest
-            platform: --mac
-            files: release/*.dmg
-          - os: ubuntu-latest
-            platform: --linux
-            files: release/*.AppImage release/*.deb
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     defaults:
       run:
-        shell: bash
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm test
-      - run: npm run dist -- ${{ matrix.platform }}
-      - name: Upload to the release
-        run: gh release upload "$TAG" ${{ matrix.files }} --clobber
 
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+      - name: Configure CMake
+        run: cmake -S . -B build/desktop -A x64
+
+      - name: Build Release
+        run: cmake --build build/desktop --config Release
+
+      - name: Run tests
+        run: ctest --test-dir build/desktop -C Release --output-on-failure
+
+      - name: Package Windows release
+        run: |
+          $version = $env:TAG.TrimStart('v')
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $exeOut = "release/Open-Architect-$version-win-x64.exe"
+          $zipOut = "release/Open-Architect-$version-win-x64.zip"
+          Copy-Item -LiteralPath "Open Architect.exe" -Destination $exeOut -Force
+          Compress-Archive -Path "Open Architect.exe", "LICENSE" -DestinationPath $zipOut -Force
+
+      - name: Create or update draft release
+        run: |
+          gh release view "$env:TAG" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:TAG" --draft --title "Open Architect $($env:TAG.TrimStart('v'))" --notes-file .github/release-notes.md
+          }
+
+      - name: Upload release artifacts
+        run: |
+          $version = $env:TAG.TrimStart('v')
+          gh release upload "$env:TAG" "release/Open-Architect-$version-win-x64.exe" "release/Open-Architect-$version-win-x64.zip" --clobber
+
+      - name: Publish release
+        run: gh release edit "$env:TAG" --repo "$env:GITHUB_REPOSITORY" --draft=false

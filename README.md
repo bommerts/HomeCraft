@@ -1,22 +1,22 @@
 # Open Architect
 
-## Windows desktop edition in C17
+Draw a house in 2D and walk through it in 3D. Open Architect is a native
+Windows desktop application written in pure C17, modelled on professional
+home-design software such as Chief Architect (see [ROADMAP.md](ROADMAP.md)
+and [docs/UI-REFERENCE.md](docs/UI-REFERENCE.md)).
 
-Run **Open Architect.exe** in the repository root. This is the native Windows
-edition. All application code in this build is C17. The executable contains
-the seven plan templates, the object library, door and window styles, material
-colors and toolbar icons. It uses Windows controls, GDI, OpenGL, Windows
-Imaging Component and Media Foundation. Windows N editions need the
-Media Feature Pack. The C build has no Node or Electron dependency.
+The build produces a single self-contained executable, **Open Architect.exe**,
+with the plan templates, object library, door and window styles, material
+definitions, 3D models, pricing data and toolbar icons embedded inside. It
+uses standard Windows system libraries (Win32 controls, GDI, Direct2D, OpenGL,
+Windows Imaging Component and Media Foundation) with no Node, Electron or
+third-party runtime dependencies. Windows N editions require the Media Feature
+Pack for MP4 video export.
 
-The port is in progress. The original TypeScript source remains available for
-features that still need to be ported. The existing installers and release
-workflow are for that original edition.
+## Build and test
 
-### Build and test
-
-Use CMake with the Visual Studio C compiler, Windows SDK and a 64-bit target.
-Run these commands from the repository root.
+Requires CMake 3.22+, the Visual Studio C compiler (MSVC) and the Windows SDK
+targeting 64-bit Windows (`x64`). Run these commands from the repository root:
 
 ```powershell
 cmake -S . -B build/desktop -A x64
@@ -24,354 +24,155 @@ cmake --build build/desktop --config Release
 ctest --test-dir build/desktop -C Release --output-on-failure
 ```
 
-The build only uses CMakeLists.txt and the files under native/. The tests use
-memory-backed drawing surfaces and temporary files. They do not open the
-desktop app. In VS Code, select **Open Architect (C17)** to build and start it
-with F5 using the Microsoft C/C++ extension.
+The build compiles strictly as C17 (`/TC /W4 /WX`) using only
+[CMakeLists.txt](CMakeLists.txt) and the files under `native/`, and outputs
+`Open Architect.exe` in the repository root. The automated test suites
+(`house_tests` and `shell_tests`) exercise the core model, geometry, file
+importers/exporters and desktop UI using memory-backed surfaces and temporary
+files.
 
-### Using the C editor
+In VS Code, press **F5** with the **Open Architect (C17)** launch configuration
+(using the Microsoft C/C++ extension) to build and run the app.
 
-- Choose File > New from Template, open an existing .house file or drop one
-  onto the window. You can also drop .plan, .ifc, .dxf and .dwg drawings
-  to import them. Use Save As for an existing project while checking the port.
-  The editor preserves extra JSON fields but cannot interpret every feature or
-  update all its references when you change the underlying walls and floors.
-- Drag to draw. Shift+Q selects exterior walls. Shift+E and Shift+W place
-  doors and windows on a wall. Hold Alt to chain walls. Enter a length while
-  drawing and press Enter. The wheel zooms, middle-drag pans and F6 fits.
-- Press Space to select. Double-click a room or object to edit it. Right-click
-  inside a room to choose its type. The right panel has library search,
-  material colors, layer visibility and saved cameras.
-- Drag from empty space to enclose a group. Shift-click toggles one item.
-  Ctrl+A selects the visible items on the floor. Move, rotate, cut, copy,
-  paste or delete a selection of up to 4,096 items. Include the wall when
-  moving a group containing its doors or windows.
-- Use the tabs for plan, perspective, walkthrough, framing and elevations.
-  Floor Overview shows the current floor with the roof removed.
-  Drag to change the camera direction. In Walkthrough, use WASD to move.
-- Build > Stairs, Ramps and Landings includes straight, L, U, winder, spiral
-  and curved stairs. Drag in the direction of travel. For spiral and curved
-  stairs, start at the center of the arc. Double-click to adjust dimensions.
-  The 3D model opens the floor and ceiling above steps with less than the
-  required headroom. The default is 80 inches.
-- Build Roof follows closed exterior walls. Flat and shed roofs can follow
-  recessed corners. A gable ridge runs parallel to the longest edge and must
-  split the outline into two connected faces. Hip roofs support convex
-  outlines and right-angled wings with up to 40 corners. Roof cutouts affect
-  the plan, 3D model, framing and roofing quantities.
-  Rebuild roofs, foundations and exterior dimensions after wall changes.
-- Use Terrain to draw a perimeter, add survey points, elevation lines, hills
-  and valleys, or adjust the building pad and contour spacing. Click an
-  existing point with Elevation Point to change its height. Clear Terrain
-  hides the surface and Build Terrain restores it.
-- File > Import DXF or DWG Drawing reads points, lines, polylines, arcs, circles, ellipses
-  and text from ASCII DXF files. Select lines and use CAD > Build Walls from
-  Selected Lines to use wall face pairs or centerlines. The original CAD
-  drawing stays in the plan. A closed polyline can define the site perimeter.
-  Export the active floor or all floors. All Floors adds a floor number to
-  each layer name. DWG uses a separately installed ODA File Converter in
-  Program Files. DXF works without it.
-- File > Import Chief Architect Plan opens a binary .plan drawing as an
-  unsaved project. Check the import summary for skipped records, adjusted
-  openings and estimated stairs, passages or roofs. Save as a .house file.
-  Keep the original drawing for comparison.
-- File > Import IFC Building opens an uncompressed IFC file as a new,
-  unsaved plan. Review the counts before importing. File > Export > Building
-  Model writes IFC4 in meters. The editor keeps project and element IDs for
-  matching revisions across exports.
+## Using the editor
 
-### Cameras, sunlight and video
+- **Plans and templates**: Choose **File > New from Template**, open an
+  existing `.house` file, or drag and drop `.house`, `.plan`, `.ifc`, `.dxf`
+  or `.dwg` files onto the window. Plans save as `.house` (JSON), storing
+  lengths in inches. Earlier Electron-edition saved data and preferences can
+  be imported from the File menu.
+- **Drawing and editing**: Drag to draw walls (`Shift+Q` for exterior walls,
+  `Shift+E` for doors, `Shift+W` for windows). Hold `Alt` to chain walls.
+  Type a length while drawing (such as `12'6`, `150`, or `3.2m`) and press
+  `Enter`. Use the mouse wheel to zoom, middle-drag to pan and `F6` to fit.
+- **Selection and specifications**: Press `Space` to select. Double-click an
+  item (or press `Ctrl+E`) to open its Specification dialog. Right-click for
+  contextual commands. Drag from empty space to marquee-select, `Shift`-click
+  to toggle, `Ctrl+A` to select visible items on the current floor, and move,
+  rotate, cut, copy, paste or delete selections of up to 4,096 items.
+- **Side panels and toolbars**: Two view-aware toolbars, Child Tool Palette,
+  Edit Toolbar, Tool Search, Library Browser (`Ctrl+L`), Project Browser,
+  Active Layer Display Options and Object Properties dock left or right, with
+  light and dark themes.
+- **3D views and walkthroughs**: Open tabs for Plan, Perspective, Floor
+  Overview, Walkthrough, Framing and Elevations/Sections. Drag to orbit or
+  look around; in Walkthrough mode, use `WASD` to move. OpenXR VR viewing is
+  supported when a system OpenXR runtime is installed.
+- **Stairs, roofs, framing and foundations**: Includes straight, L, U, winder,
+  spiral and curved stairs with automatic stairwell openings; automatic and
+  manual roof planes, cutouts, dormers and straight-skeleton hip roofs; full
+  wall, floor, ceiling and roof framing; foundations, decks, railings,
+  cabinets, countertops, moldings, electrical, lighting and plumbing/HVAC.
+- **Site and terrain**: Draw terrain perimeters, survey bearings, elevation
+  points and lines, hills, valleys, retaining walls, driveways, pads, contour
+  lines and plants.
 
-- Use 3D > Sun by Location and Time to set the date, local time, standard
-  UTC offset and north angle. Enter 840 minutes for 2 PM. For a fixed
-  direction use 3D > Set Sun Angle. Azimuth runs clockwise from north.
-- Choose a 3D view, then File > Export > Path Traced Image or 360 Panorama.
-  Both write PNG files. More samples reduce grain. Light bounces add
-  reflected light. The panorama covers the full sphere from the camera
-  position. From the floor plan, exports use an exterior overview.
-- Use 3D > Draw Walkthrough Path and click points on the plan. Backspace
-  removes the last point. Enter, double-click or right-click finishes the
-  path. Click the first point to close a loop. Escape cancels. You can also
-  select connected CAD lines and choose Walkthrough from Selected CAD Lines.
-- Open 3D > Walkthrough Paths to preview a route, change its speed or
-  record a silent H.264 MP4. Move the slider and click Edit nearest key
-  frame to change eye height, tilt, camera turn, speed or pause at a point.
-  Enter 1 in Clear key to remove that key frame. File > Export > Orbit
-  Video records one full turn around the current target.
+### Common hotkeys
 
-### Drawings, estimates and exports
-
-- File > Layout Sheets manages paper sizes, the title block, sheet order,
-  text, a sheet index, plan scale and view frames. New plan adds the active
-  floor and layer set. New 3D sheet captures a camera position. The views
-  redraw from the current model. Use Fit after changing the paper size.
-- File > Export > Construction Sheets writes a multi-page PDF. With no
-  sheets it creates a temporary page for the active floor. Check the preview
-  for clipping at your chosen scale. Print the PDF at actual size for scale
-  drawings. File > Print Floor Plan fits the active floor to one page.
-- Tools > Materials and Costs shows the whole project or the current floor.
-  Double-click a row to edit rates. Defaults controls markup, material tax,
-  flooring waste and paint coverage. Manual items and rates stay in the
-  project. Estimates use US dollars and imperial quantities. A missing price
-  contributes zero material cost. Check quantities and rates before use.
-- File > Export also writes schedules and materials lists as CSV, plan or 3D
-  images as PNG, 2D and 3D DXF in inches, OBJ in inches, STL in millimeters,
-  and 3D Studio (3DS), glTF, GLB, USDZ and COLLADA (DAE) in meters. The
-  single-file glTF embeds its vertex data. 3DS uses Z up and splits large
-  models into meshes with up to 65,535 vertices each.
-
-### Current limits
-
-Library objects use scaled default models. Stairwells, rails, framing,
-foundations and utilities are simplified. The terrain grid approximates
-irregular edges and uses up to 320 elevation samples and 128 circular
-modifiers. Advanced parametric editing, complex roof intersections, detailed
-site grading, full estimating and VR still require the original edition.
-
-Chief import is partial. It recognizes straight walls and layers, doors,
-windows, floor heights, room names, cabinets, fixtures, devices, roof planes
-and some stair layouts. Support for CAD details, dimensions, molding and
-formatted notes varies by file version. Images and unsupported objects may
-be omitted. Check the geometry and library matches before using a drawing.
-Only synthetic drawings have been tested. Import accepts up to 32 MiB,
-250,000 binary records, 5,000 source walls and 16,000 floor items. Roof
-estimates use the plan pitch when placed planes are absent. Check lower
-roofs where upper stories overlap. Cutout processing supports up to 2,048
-combined outline and opening vertices per surface.
-
-DWG conversion uses the AutoCAD 2018 format, a temporary drawing copy and
-a three-minute timeout. Press Escape to cancel. DWG files and imported DXF
-files are limited to 32 MiB. The automated tests use a stand-in for ODA. Real converter output
-has not been checked.
-
-IFC exchange covers straight walls, hosted doors and windows, room labels,
-floor levels, beams, simple decks, roof planes and furnishing outlines.
-Stairs export as solid steps. Imports omit stairs, detailed wall layers,
-complex solids and unsupported site elements. Unknown furniture may come
-in as boxes. Keep the original file and check the imported geometry.
-The IFC file limit is 32 MiB. Import handles up to 500,000 entities,
-16,384 building elements and 100,000 profile points.
-
-The CPU renderer uses the model's material colors, daylight and simplified
-glass. Detailed texture maps and interior lighting are still limited.
-Walkthroughs follow the path at the chosen heights and can pass through
-walls. The preview uses OpenGL. Video uses direct lighting. The renderer
-accepts up to one million triangles and 16 million pixels per still.
-Video uses even dimensions up to 1920 x 1080, up to 60 fps, five minutes
-and 512 MiB. It encodes one frame at a time and discards the temporary
-file if the export fails or is canceled.
-
-PDF pages are rasterized one at a time with up to 16 million pixels per
-page. Unsupported sheet items such as section cuts or embedded images
-prevent PDF export. PDF sets are limited to 128 pages. PDF and 3D model
-exports are capped at 512 MiB. DXF import handles up to 10,000 entities
-and 100,000 polyline vertices. The wall conversion accepts up to 2,048
-segments. Materials lists are limited to 4,096 rows.
-
-Plans are limited to 32 MiB and one million JSON values. Undo and redo share
-up to 50 edits and roughly 64 MiB of snapshots. File > Recover Autosave
-opens the last recovery copy as an unsaved plan. The editor replaces this
-single copy every minute while there are unsaved changes. Its location is
-`%LOCALAPPDATA%\OpenArchitect-recovery.house`.
-
-The embedded data in native/ comes from this project's original catalog,
-templates, estimating data and icon definitions. library.json contains the
-metadata, 197 base price entries, item prices and 2D
-symbols. models.bin contains indexed geometry with 16-bit coordinates and
-material slots. icons.bin contains 24-pixel toolbar bitmaps.
-
-## Original Electron edition
-
-The remaining instructions describe the original implementation.
-
-Draw a house in 2D and walk through it in 3D. A desktop app for Windows, macOS and Linux, built with
-TypeScript, [three.js](https://threejs.org/) and [Electron](https://www.electronjs.org/)
-(all MIT-licensed). The feature set is modelled on professional home-design
-software such as Chief Architect; see [ROADMAP.md](ROADMAP.md).
-
-## Download
-
-Installers for Windows, macOS and Linux are on the
-[Releases page](https://github.com/bommerts/Open-Architect/releases/latest).
-They are not code-signed yet; the release notes say how to open them.
-
-## Run it
-
-**In VS Code:** open the folder and press **F5**. The first run installs the
-npm packages; then it starts the dev server (live reload) and opens the
-desktop app. The Run and Debug list also has "Browser (Edge)", "Browser
-(Chrome)" and "Desktop app + page debugging" (breakpoints in `src/`).
-
-From a terminal:
-
-```bash
-npm install
-npm start          # builds, then opens the desktop app
-npm run dev        # browser version with live reload at http://localhost:5173
-npm test           # unit tests (Vitest)
-npm run typecheck  # TypeScript
-npm run dist       # installer for this system, in release/
-```
-
-## Using it
-
-The interface follows the conventions of Chief Architect Premier X18, so
-people who know that product feel at home (see
-[docs/UI-REFERENCE.md](docs/UI-REFERENCE.md)):
-
-- **Menu bar**: File, Edit, Build, Terrain, CAD, Tools, 3D, View, Window,
-  Library, Help. Items show their toolbar icon and hotkey; items
-  we do not have yet are shown greyed. The desktop app uses a
-  native menu bar with the same contents.
-- **Toolbars**: two rows that change with the active view (plan, 3D,
-  layout, Materials List). Parent buttons (with a small blue triangle) hold
-  a family of child tools, shown in the **Child Tool Palette** on the left;
-  Preferences > Appearance > Toolbars switches to **Drop Down** lists. The
-  floor control, Saved Plan View and **Select Current Tab** lists and
-  **Tool Search** are on the first row. Double-click a tool button
-  for its defaults; drag a toolbar by its dotted grab bar to move it.
-- **View tabs**: the Floor Plan, every 3D view (overviews, Full Camera,
-  elevations, the walkthrough, ray traces), the Layout and the Materials
-  List open as tabs. Window > Tile Vertically / Horizontally shows them side
-  by side; F7 swaps the last two; Ctrl+Tab cycles; Ctrl+W closes a view.
-- **Side windows**: Library Browser and Project Browser (tabbed, right),
-  Active Layer Display Options, Object Properties (optional), all from the
-  View menu; dock them left or right, tab or tile them, or auto-hide them.
-- **Edit Toolbar** above the status bar: the edit buttons for the current
-  selection (Open Object, Copy/Paste, Delete, Transform/Replicate, Point to
-  Point Move, door hinge and swing, ...). Right-click an object for the same
-  commands.
-- **Specification dialogs**: double-click an object, or select it and
-  press Ctrl+E, for its paneled Specification dialog with a live preview
-  (OK is one undo step, Cancel undoes everything). Edit > Default Settings
-  is a searchable tree of defaults dialogs; Edit > Preferences holds the
-  app's settings.
-- **Status bar**: hover help or the active tool's hint, floor or layout
-  page, layer of the selection, coordinates (right-click to choose fields).
-- **Dark mode**: Preferences > Colors > Interface Colors = System / Force
-  Light / Force Dark. The plan keeps its own View Colors.
-
-The default keys match Chief Architect X18's (the full table is in
-[docs/UI-REFERENCE.md §5](docs/UI-REFERENCE.md#5-default-hotkeys)); the most used:
+The default hotkeys follow Chief Architect X18 conventions (see
+[docs/UI-REFERENCE.md](docs/UI-REFERENCE.md#5-default-hotkeys)); a classic
+preset is also available in Preferences.
 
 | Key | Action |
 |---|---|
-| Space | Select Objects |
-| Esc | Cancel / clear the selection, else back to the previous tool (Shift+Esc forward) |
-| Ctrl+E, double-click, Enter | Open Object (Specification dialog) |
-| Tab | Select the next object under the last click (while drawing: Enter Coordinates) |
-| Ctrl+Z / Ctrl+Y | Undo / redo |
-| Ctrl+N / Ctrl+O / Ctrl+S | New / open / save |
-| Ctrl+C / Ctrl+X / Ctrl+A | Copy / cut / select all |
-| Ctrl+V | Paste mode: click where the copy goes (Ctrl+Alt+V pastes in place) |
-| Del | Delete the selection |
-| Arrows (Shift) | Nudge the selection one snap grid unit (one reference grid step, 48"); scroll the plan 12" when nothing is selected |
-| Shift+Q / Shift+E / Shift+W | Straight Exterior Wall / Hinged Door / Window |
-| W / E / K / Y | Draw Line / Draw Arc / Circle / Text |
-| Ctrl+D / Ctrl+G / 3 | Make Parallel/Perpendicular / Center Object / Add Break (selected object) |
-| Ctrl+B | Break Wall (click walls to break them) |
-| Shift+N / Shift+M | Up / down one floor (in a layout: previous / next page) |
-| F, B, L, R, U, D, I, O | Move a 3D camera forward, back, left, right, up, down, in, out |
-| F6 | Fill Window |
-| Shift+F6 / F7 | Tile Vertically / Swap Views |
-| Ctrl+Tab / Ctrl+W | Next tab / close the view |
-| Ctrl+L | Library Browser |
-| Ctrl+R / Ctrl+F | Build Roof / Build Foundation |
-| F1 | Help (Help > Create Hotkey List lists every key) |
-| Wheel, middle-drag | Zoom and pan the plan |
+| `Space` | Select Objects |
+| `Esc` | Cancel / clear selection, or return to previous tool |
+| `Ctrl+E`, double-click, `Enter` | Open Object (Specification dialog) |
+| `Tab` | Cycle selection under cursor (while drawing: enter coordinates) |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | New / open / save |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste (`Ctrl+Alt+V` pastes in place) |
+| `Ctrl+A` / `Del` | Select all / delete selection |
+| `Shift+Q` / `Shift+E` / `Shift+W` | Straight Exterior Wall / Hinged Door / Window |
+| `W` / `E` / `K` / `Y` | Draw Line / Draw Arc / Circle / Text |
+| `Ctrl+D` / `Ctrl+G` / `3` / `Ctrl+B` | Make Parallel/Perpendicular / Center Object / Add Break / Break Wall |
+| `Shift+N` / `Shift+M` | Up / down one floor (in layout: previous / next page) |
+| `F`, `B`, `L`, `R`, `U`, `D`, `I`, `O` | Move 3D camera forward, back, left, right, up, down, in, out |
+| `F6` / `Shift+F6` / `F7` | Fill Window / Tile Vertically / Swap Views |
+| `Ctrl+Tab` / `Ctrl+W` | Next view tab / close view |
+| `Ctrl+L` | Library Browser |
+| `Ctrl+R` / `Ctrl+F` | Build Roof / Build Foundation |
+| `F1` | Help |
 
-Keys only work in their own views (W draws a line in the plan and on a layout
-page; R moves a 3D camera), and while a mouse button is held letters and
-digits are hold keys, never hotkeys. The old single-letter tool keys that
-X18 does not use (I, D, N, O, B in the plan; 4, 5, Home; R rotate) are
-available as the classic hotkey preset (preference `hotkeyPreset:
-'classic'`).
+## Cameras, sunlight, rendering and video
 
-**Selecting:** click to select (a click reaches objects within the Snap
-Distance, Preferences > Snap Properties, 12 px by default); Shift+click or
-Ctrl+click adds, Ctrl+click on a selected object removes it; Tab selects
-the next object under the last click. Drag from empty space to
-marquee-select (Preferences > Edit > Marquee Select: Contained by default,
-Intersected or Center); Shift+drag adds and Ctrl+drag toggles, even when
-the drag starts on an object. Right-click selects an object without
-leaving the current tool and opens its contextual menu. Pressing both
-mouse buttons cancels, like Esc. A single selection shows edit
-handles (move, rotate, resize, wall ends).
+- **Sunlight**: Use **3D > Sun by Location and Time** for date, local time,
+  UTC offset and north angle, or **3D > Set Sun Angle** for a fixed direction.
+- **Rendering and panoramas**: Choose a 3D view and use **File > Export > Path
+  Traced Image** or **360 Panorama** to write PNG stills with configurable
+  samples and bounces.
+- **Walkthrough paths and video**: Use **3D > Draw Walkthrough Path** (or
+  convert selected CAD lines) and manage routes in **3D > Walkthrough Paths**
+  to preview, adjust key frames and record silent H.264 MP4 videos. **File >
+  Export > Orbit Video** records a full turn around the camera target.
 
-**Walls:** with a straight wall tool, click and drag to draw one wall; a
-plain click selects a wall (Shift adds, Ctrl toggles) and a double-click
-opens its Specification dialog. Right-drag, Alt+drag or Alt+click draws
-walls continuously: each click adds a wall from the last corner, and so
-does a drag from the last corner. It
-stops on Esc, a double-click, a click on the last corner, both mouse
-buttons, another tool or floor, or when the walls close a room. While
-something is selected, the first press in empty space only deselects; the
-next one draws. While drawing, type a length such as `12'6`, `150`, or
-`3.2m` and press Enter, or press Tab to enter coordinates; the status bar
-shows the length and angle. Walls snap to 15° angles first (corners and
-walls count where that line meets them) and join a wall within their
-thickness; hold **Shift** to restrict to 45°/90°, **Ctrl** for no snaps
-and **S** to suspend object snaps (the same for every drawing tool). A
-wall stays whole where another wall starts or ends on its middle
-(a T, also when a wall end is dragged there or Fix Wall Connections joins
-one there): Add Break (3) and Break Wall (Ctrl+B) divide walls, and walls
-drawn across each other are split where they cross. A wall drawn, dragged
-or moved on in line with a wall of the same specification becomes part of
-it, whichever way each was drawn (Auto Merge Collinear Walls in General
-Wall Defaults, Alt+Q); a break
-made with Add Break stays until the end at it is dragged away and back,
-and a plan opened from a file keeps its walls as saved. Drawing over an
-existing wall doesn't duplicate it, and drawing along a Room Divider
-replaces it. Drag a wall to move it (the walls joined to it extend or
-shorten along their own lines, and walls teeing into it slide along
-theirs), drag an end or a corner to reshape, and turn a selected wall with
-its rotate handle. Rooms are found automatically. Room names travel with
-their walls when you move or rotate them.
+## Drawings, estimates and file exchange
 
-**Doors and windows:** click on a wall to place. Drag to slide along the wall
-(or onto a nearby wall); doors and windows never overlap each other or a
-wall that meets theirs. Styles, sizes and sills are in the Specification
-dialog; double-click the Door or Window button for their defaults.
+- **Layout sheets and PDF**: Manage paper sizes, title blocks, revisions,
+  sheet indexes, schedules, pictures and scaled plan/3D view frames in
+  **File > Layout Sheets**. Export multi-page PDF sets with **File > Export >
+  Construction Sheets** or print directly.
+- **Materials lists and estimating**: **Tools > Materials and Costs** computes
+  whole-project, floor, room or selection takeoffs with editable rates,
+  master list sync, markup, tax, waste factors and CSV export.
+- **CAD, BIM and 3D exchange**:
+  - **DXF / DWG**: Import ASCII DXF (points, lines, polylines, arcs, circles,
+    ellipses, text) and convert selected lines to walls; export 2D/3D DXF in
+    inches. DWG import uses a separately installed ODA File Converter in
+    Program Files.
+  - **Chief Architect (`.plan`)**: Import binary `.plan` drawings as unsaved
+    projects with an import summary.
+  - **IFC**: Import uncompressed IFC models and export IFC4 in meters while
+    preserving project and element IDs.
+  - **3D and image exports**: OBJ (inches), STL (millimeters), 3DS, glTF, GLB,
+    USDZ, COLLADA (DAE), PNG, WebP and WebM.
 
-**Floors:** Build › Floor › Build New Floor copies the exterior walls of
-the floor below (only the exterior part of a wall a wing or garage tees
-into). The floor below shows faded under the plan. 3D shows every
-floor with its floor structure.
+## Limits and operational caps
 
-**Library Browser** (Ctrl+L): catalogs as a folder tree with search; click
-an item, then click in the plan to place it (near a wall it backs onto the
-wall). Esc ends.
-
-**Layers:** View › Active Layer Display Options toggles each layer in 2D
-and 3D and manages layer sets (Saved Plan Views, saved with the plan).
-
-**Walkthrough:** 3D › Create Perspective View › Walkthrough Camera opens a Full Camera tab: click the 3D
-view, then W A S D to move, mouse to look, Shift to run, Esc to release the
-mouse. Walls block you; doors don't. You step onto floors up to 14" higher,
-and a plan mini-map follows you.
-
-Plans save as `.house` files (JSON). Work is also autosaved between sessions.
+- **Plans and history**: Plan files are capped at 32 MiB and 1,000,000 JSON
+  values. Undo and redo share up to 50 edits (~64 MiB of snapshots). Autosave
+  replaces a single recovery file every minute while unsaved changes exist at
+  `%LOCALAPPDATA%\OpenArchitect-recovery.house` (**File > Recover Autosave**).
+- **Importers**:
+  - Chief `.plan` import is partial (focused on straight walls, layers,
+    openings, floors, rooms, cabinets, fixtures, devices, roofs and common
+    stairs) and capped at 32 MiB, 250,000 binary records, 5,000 source walls
+    and 16,000 floor items. Only synthetic drawings have been tested.
+  - DWG conversion uses AutoCAD 2018 format with a 3-minute timeout and 32 MiB
+    limit; automated tests use a converter stand-in rather than the external
+    ODA binary.
+  - IFC import is capped at 32 MiB, 500,000 entities, 16,384 building elements
+    and 100,000 profile points; complex solids, stairs and some site elements
+    may be simplified or omitted.
+  - DXF import handles up to 10,000 entities, 100,000 polyline vertices and
+    2,048 converted wall segments.
+- **Rendering, PDF and exports**:
+  - Still renders accept up to 1,000,000 triangles and 16 million pixels;
+    videos support even dimensions up to 1920 x 1080, 60 fps, 5 minutes and
+    512 MiB, encoded one frame at a time with automatic cleanup on failure or
+    cancel.
+  - PDF sets support up to 128 pages and 16 million pixels per page; PDF and
+    3D exports are capped at 512 MiB.
+  - Materials lists are capped at 4,096 rows; terrain grids use up to 320
+    elevation samples and 128 circular modifiers.
 
 ## Code map
 
 | Path | What it does |
 |---|---|
-| `src/main.ts` | Starts everything: store, editor, 3D view, UI shell, features; files, autosave, layouts |
-| `src/core/model.ts` | Plan data (levels, walls, openings, rooms, objects...), undo/redo, migration |
-| `src/core/registry.ts` | Every extension point features register with |
-| `src/core/drawing.ts`, `render2d.ts` | The 2D display list, canvas rendering and hit-testing |
-| `src/core/editor2d.ts` | Plan editor: viewport, tools, snapping, selection, handles, marquee, keys |
-| `src/core/view3d.ts`, `build3d.ts` | 3D scene, builder pipeline, picking, walk-through, geometry helpers |
-| `src/core/materials.ts` | Materials and procedural textures |
-| `src/core/catalog.ts` | Library objects: placing, editing, Library panel |
-| `src/core/commands.ts` | File / Edit / View / Help commands, Preferences, Default Settings |
-| `src/core/ui/` | The interface: menus, toolbars, Child Tool Palette, Tool Search, view tabs, side windows, Edit Toolbar, Specification dialogs, preferences, dark mode |
-| `src/core/units.ts`, `prefs.ts`, `files.ts` | Units, user preferences, file access |
-| `src/features/<name>/` | One folder per feature (walls, openings, rooms, levels, ...) |
-| `electron/` | Desktop window, native menu bar and native open/save dialogs |
-| `docs/ARCHITECTURE.md` | The contract for writing features |
-
-Lengths are stored in inches.
+| `CMakeLists.txt` | C17 Windows build and CTest configuration |
+| `native/main.c`, `windows.c` | Application entry point, Win32 window shell and dialogs |
+| `native/house.h`, `desktop.h`, `exchange.h`, `layout.h` | Core data structures, desktop shell, file exchange and layout headers |
+| `native/json.c`, `units.c`, `geometry.c`, `model.c`, `plan.c` | JSON DOM, unit conversion, 2D/3D math, plan model, undo/redo |
+| `native/editor.c`, `selection.c`, `clipboard.c`, `commands.c` | 2D plan editor, snapping, selection, clipboard and command dispatch |
+| `native/menus.c`, `toolbars.c`, `docks.c`, `browsers.c`, `inspector.c`, `spec.c`, `theme.c` | Menus, toolbars, dockable browsers, Specification dialogs and theming |
+| `native/walls.c`, `openings.c`, `rooms.c`, `levels.c`, `stairs.c`, `roofs.c`, `foundations.c`, `framing.c`, `decks.c`, `railings.c` | Architectural building systems and structural framing |
+| `native/cabinets.c`, `counters.c`, `fixtures.c`, `moldings.c`, `electrical.c`, `lighting.c`, `mep.c`, `site.c`, `terrain.c`, `plants.c` | Interiors, MEP, site, terrain and landscaping |
+| `native/scene.c`, `view3d.c`, `render.c`, `shadows.c`, `solar.c`, `effects.c`, `textures.c`, `walkthrough.c`, `movie.c`, `vr.c` | 3D scene builder, OpenGL viewport, CPU path tracer, video and OpenXR VR |
+| `native/layout.c`, `layout_editor.c`, `sheets.c`, `pdf.c`, `schedules.c`, `materials_list.c`, `estimate.c` | Layout sheets, PDF/print output, schedules and cost estimating |
+| `native/dxf*.c`, `dwg.c`, `ifc.c`, `chief.c`, `mesh.c`, `svg.c`, `images.c`, `legacy.c` | CAD, BIM, Chief Architect, 3D mesh, image and legacy Electron data exchange |
+| `native/resources.rc`, `library.json`, `models.bin`, `icons.svg` | Embedded Windows resources, catalog/pricing metadata, indexed 3D geometry and toolbar icons |
+| `native/tests.c`, `shell_tests.c` | Core model/exchange and desktop UI automated test suites |
 
 ## Authors
 

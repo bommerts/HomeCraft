@@ -1,5 +1,5 @@
 {
-  // F5 builds and starts the native C desktop app.
+  // F5 builds and starts the native C17 desktop app.
   "version": "0.2.0",
   "configurations": [
     {
@@ -9,51 +9,6 @@
       "program": "${workspaceFolder}/Open Architect.exe",
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Build Open Architect"
-    },
-    {
-      "name": "Desktop app",
-      "type": "node",
-      "request": "launch",
-      "cwd": "${workspaceFolder}",
-      "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron",
-      "windows": { "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron.cmd" },
-      "args": [".", "--remote-debugging-port=9223"],
-      "env": { "VITE_DEV_SERVER_URL": "http://localhost:5179" },
-      "outputCapture": "std",
-      "preLaunchTask": "Dev server"
-    },
-    {
-      "name": "Browser (Edge)",
-      "type": "msedge",
-      "request": "launch",
-      "url": "http://localhost:5179",
-      "webRoot": "${workspaceFolder}",
-      "preLaunchTask": "Dev server"
-    },
-    {
-      "name": "Browser (Chrome)",
-      "type": "chrome",
-      "request": "launch",
-      "url": "http://localhost:5179",
-      "webRoot": "${workspaceFolder}",
-      "preLaunchTask": "Dev server"
-    },
-    {
-      // Debug the page inside the desktop app (breakpoints in src/).
-      // Start "Desktop app" first, or use the "Desktop app + page debugging" compound.
-      "name": "Attach to desktop app page",
-      "type": "chrome",
-      "request": "attach",
-      "port": 9223,
-      "webRoot": "${workspaceFolder}",
-      "timeout": 30000
-    }
-  ],
-  "compounds": [
-    {
-      "name": "Desktop app + page debugging",
-      "configurations": ["Desktop app", "Attach to desktop app page"],
-      "stopAll": true
     }
   ]
 }

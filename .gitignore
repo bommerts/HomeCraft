@@ -1,7 +1,4 @@
-node_modules
-dist/
+/build/
 release/
 *.log
-.vite-cache/
-/build/
 /Open Architect.exe
