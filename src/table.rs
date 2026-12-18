@@ -374,40 +374,6 @@ pub unsafe extern "C" fn end_table(t: *mut TableWriter, note: *mut i8) -> bool {
     return (*t).count > 0 && !(*t).failed && ferror((*t).file) == 0;
 }
 
-struct ReportFont(std::ptr::NonNull<c_void>);
-impl ReportFont {
-    fn new(height: i32, bold: bool) -> Option<Self> {
-        // SAFETY: the face name is static and all arguments are scalar.
-        std::ptr::NonNull::new(unsafe {
-            CreateFontW(
-                height,
-                0,
-                0,
-                0,
-                if bold { 700 } else { 400 },
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                0,
-                wide_ptr!("Segoe UI"),
-            )
-        })
-        .map(Self)
-    }
-}
-impl Drop for ReportFont {
-    fn drop(&mut self) {
-        // SAFETY: page selection is scoped to the saved printer DC.
-        unsafe {
-            DeleteObject(self.0.as_ptr());
-        }
-    }
-}
-
 struct ReportLayout {
     width: i32,
     margin: i32,
@@ -484,7 +450,7 @@ struct ReportPrint<'a> {
     headers: &'a [&'a std::ffi::CStr],
     lines: PlanRef<'a>,
     totals: PlanRef<'a>,
-    prepared: Option<(ReportLayout, ReportFont, ReportFont)>,
+    prepared: Option<(ReportLayout, DrawingObject, DrawingObject)>,
 }
 
 impl PrintDocument for ReportPrint<'_> {
@@ -500,10 +466,10 @@ impl PrintDocument for ReportPrint<'_> {
         let Some(layout) = ReportLayout::new(area, self.headers.len() as i32, count) else {
             return -1;
         };
-        let Some(regular) = ReportFont::new(layout.height, false) else {
+        let Some(regular) = DrawingObject::ui_font(layout.height, 400, false, false, 0) else {
             return -1;
         };
-        let Some(bold) = ReportFont::new(layout.height, true) else {
+        let Some(bold) = DrawingObject::ui_font(layout.height, 700, false, false, 0) else {
             return -1;
         };
         let pages = layout.pages;
@@ -537,7 +503,7 @@ impl PrintDocument for ReportPrint<'_> {
         // SAFETY: fonts belong to this document until the saved DC is
         // restored. TextOutW reads exactly the provided code units.
         unsafe {
-            SelectObject(dc, bold.0.as_ptr());
+            SelectObject(dc, bold.raw());
             SelectObject(dc, GetStockObject(5));
             SetBkMode(dc, 1);
             if TextOutW(
@@ -567,7 +533,7 @@ impl PrintDocument for ReportPrint<'_> {
             let font = if j < 0 { bold } else { regular };
             // SAFETY: this selected font stays owned through RestoreDC.
             unsafe {
-                SelectObject(dc, font.0.as_ptr());
+                SelectObject(dc, font.raw());
             }
             for k in 0..cols {
                 let col = if k == 0 { 0 } else { first + k - 1 };

@@ -127,17 +127,35 @@ fn set_material(materials: &mut PlanEdit<'_>, key: &CStr, material: &CStr) {
 }
 
 fn area_label(area: f64, u: i32) -> CString {
-    let mut out = [0i8; 64];
-    // SAFETY: format_area terminates its text within the 64 bytes it expects.
-    unsafe { format_area(out.as_mut_ptr(), area, u) };
-    buffer_text(&out)
+    CString::new(area_text(area, u >= MM).as_bytes()).unwrap_or_default()
 }
 
 fn size_label(size: V, u: i32) -> CString {
-    let mut out = [0i8; 160];
-    // SAFETY: format_room_size prints at most 160 bytes.
-    unsafe { format_room_size(out.as_mut_ptr(), size, u) };
-    buffer_text(&out)
+    let (x, y) = (size.x, size.y);
+    let mut text = match u {
+        FEET => {
+            let (w, h) = (x.round(), y.round());
+            format!(
+                "{:.0}'-{:.0}\" x {:.0}'-{:.0}\"",
+                (w / 12.).floor(),
+                w % 12.,
+                (h / 12.).floor(),
+                h % 12.
+            )
+        }
+        INCHES => format!("{:.0}\" x {:.0}\"", x.round(), y.round()),
+        METERS => format!("{:.2} x {:.2} m", x * 0.0254, y * 0.0254),
+        _ => {
+            let (scale, suffix) = if u == MM { (25.4, "mm") } else { (2.54, "cm") };
+            format!(
+                "{:.0} x {:.0} {suffix}",
+                (x * scale).round(),
+                (y * scale).round()
+            )
+        }
+    };
+    text.truncate(159);
+    CString::new(text).unwrap_or_default()
 }
 
 fn wide_label<const N: usize>(s: &CStr) -> [u16; N] {
@@ -154,7 +172,7 @@ fn compare_labels(a: &CStr, b: &CStr) -> Ordering {
 }
 
 /// The size of a room along its longest wall.
-fn ring_dimensions(ring: &[V]) -> V {
+pub(crate) fn ring_dimensions(ring: &[V]) -> V {
     let mut u = v(1.0, 0.0);
     let mut longest = 0.0;
     for (i, &p) in ring.iter().enumerate() {
@@ -174,7 +192,7 @@ fn ring_dimensions(ring: &[V]) -> V {
     sub(b.hi, b.lo)
 }
 
-fn ring_bounds(ring: &[V]) -> Bounds {
+pub(crate) fn ring_bounds(ring: &[V]) -> Bounds {
     let mut b = Bounds::default();
     for &p in ring {
         grow(&mut b, p);
@@ -188,6 +206,12 @@ fn ring_perimeter(ring: &[V]) -> f64 {
         total += dist(p, ring[(i + 1) % ring.len()]);
     }
     total
+}
+
+/// # Safety
+/// A detected room owns one initialized point per corner for this borrow.
+pub(crate) unsafe fn room_corners(room: &Room) -> &[V] {
+    unsafe { elements(room.p, room.n) }
 }
 
 #[no_mangle]
@@ -372,50 +396,18 @@ pub unsafe extern "C" fn room_counts(
     RoomProfiles::from_raw(lib, p).counts(PlanRef::from_raw(tag), conditioned)
 }
 
+/// # Safety
+/// Supply at least 160 writable bytes for the terminated measurement.
 #[no_mangle]
 pub unsafe extern "C" fn format_room_size(out: *mut i8, size: V, u: i32) {
-    if u == FEET {
-        let w: f64 = round(size.x);
-        let h: f64 = round(size.y);
-        snprintf(
-            out,
-            160usize,
-            c"%.0f'-%.0f\" x %.0f'-%.0f\"".as_ptr().cast_mut(),
-            floor(w / 12.0f64),
-            fmod(w, 12.0f64),
-            floor(h / 12.0f64),
-            fmod(h, 12.0f64),
-        );
-    } else if u == INCHES {
-        snprintf(
-            out,
-            160usize,
-            c"%.0f\" x %.0f\"".as_ptr().cast_mut(),
-            round(size.x),
-            round(size.y),
-        );
-    } else if u == METERS {
-        snprintf(
-            out,
-            160usize,
-            c"%.2f x %.2f m".as_ptr().cast_mut(),
-            size.x * 0.0254f64,
-            size.y * 0.0254f64,
-        );
-    } else {
-        let scale: f64 = if u == MM { 25.4f64 } else { 2.54f64 };
-        snprintf(
-            out,
-            160usize,
-            c"%.0f x %.0f %s".as_ptr().cast_mut(),
-            round(size.x * scale),
-            round(size.y * scale),
-            if u == MM {
-                c"mm".as_ptr().cast_mut()
-            } else {
-                c"cm".as_ptr().cast_mut()
-            },
-        );
+    if out.is_null() {
+        return;
+    }
+    let label = size_label(size, u);
+    let bytes = label.as_bytes_with_nul();
+    // SAFETY: size_label returns at most 159 bytes plus the terminator.
+    unsafe {
+        out.copy_from_nonoverlapping(bytes.as_ptr().cast(), bytes.len());
     }
 }
 
@@ -467,95 +459,227 @@ fn split_caption(text: &mut [i8]) -> ([usize; 10], usize) {
     (starts, n)
 }
 
-/* Keep the line storage in the caller's buffer. The same label may be used
-to draw a plan or a camera-facing card on another floor. */
+// Only the C result contains pointers into itself. An editor caption
+// stores offsets and optional owned text. It can move freely between layout,
+// clipping and rasterization, and a line cannot outlive the caption.
+pub(crate) struct CaptionText {
+    name: [i8; 1024],
+    offsets: [usize; 10],
+    names: usize,
+    measure: Option<CString>,
+    area: Option<CString>,
+    pub(crate) anchor: V,
+    pub(crate) height: f64,
+}
 
-#[no_mangle]
-pub unsafe extern "C" fn room_caption_lines(r: *mut Room, three: bool, out: *mut RoomCaption) {
-    out.write(RoomCaption::default());
-    let out = &mut *out;
-    let p = plan();
-    let tag = (*r).tag;
-    let room = PlanRef::from_raw(tag);
-    let spec = room.field(c"labelSpec");
-    let options = room.field(c"labelOptions");
-    let profiles = RoomProfiles::from_raw(scene_library(), p);
-    let type_ = profiles.edits.field(room.text(c"type"));
-    let defaults = PlanRef::from_raw(settings(p)).field(c"roomLabels");
-    let labels = three || object_visible(p, tag, native(c"room-labels"), false);
-    let dims = three || object_visible(p, tag, native(c"room-dims"), false);
-    if !options.option(c"show", true) || (!labels && !dims) {
-        return;
-    }
-    let unnamed = (room.text(c"type").is_empty() || room.is(c"type", c"unspecified"))
-        && room.text(c"name").is_empty();
-    let custom = spec.text(c"text");
-    let blank = custom
-        .to_bytes()
-        .iter()
-        .take_while(|c| b" \t\r\n".contains(c))
-        .count();
-    let custom = &custom[blank..];
-    if unnamed && custom.is_empty() && !defaults.is(c"unspecified", c"size") {
-        return;
-    }
-    out.anchor = spec.xy();
-    if !spec.flag(c"absolute") || spec.field(c"x").is_null() || spec.field(c"y").is_null() {
-        out.anchor = add((*r).label, out.anchor);
-    }
-    out.height = clamp(
-        spec.number(c"size", defaults.number(c"size", 9.0)),
-        0.1,
-        120.0,
-    );
-    if labels && (!custom.is_empty() || (!unnamed && part_shown(options, type_, defaults, c"name")))
-    {
-        let label = if custom.is_empty() {
-            profiles.room_name(room)
-        } else {
-            custom
-        };
-        copy_label(&mut out.name, label);
-        if custom.is_empty() && defaults.flag(c"uppercase") {
-            let mut unicode: [u16; 1024] = wide_label(&buffer_text(&out.name));
-            let n = unicode.iter().position(|&c| c == 0).unwrap_or(0);
-            CharUpperBuffW(unicode.as_mut_ptr(), n as u32);
-            WideCharToMultiByte(
-                65001,
-                0,
-                unicode.as_mut_ptr(),
-                -1,
-                out.name.as_mut_ptr(),
-                out.name.len() as i32,
-                null_mut(),
-                null_mut(),
-            );
-            // A name that grows past the buffer arrives without its end.
-            out.name[1023] = 0;
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CaptionPart {
+    Name,
+    Dimensions,
+    Area,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct CaptionLine<'a> {
+    pub(crate) part: CaptionPart,
+    pub(crate) text: &'a CStr,
+}
+
+impl CaptionText {
+    fn empty() -> Self {
+        Self {
+            name: [0; 1024],
+            offsets: [0; 10],
+            names: 0,
+            measure: None,
+            area: None,
+            anchor: V::default(),
+            height: 0.,
         }
-        let (starts, n) = split_caption(&mut out.name);
-        // The caller's buffer owns the text of every line.
+    }
+
+    fn set_name(&mut self, label: &CStr, upper: bool) {
+        copy_label(&mut self.name, label);
+        if upper {
+            let mut unicode: [u16; 1024] = wide_label(fixed_cstr(&self.name));
+            let n = unicode.iter().position(|&c| c == 0).unwrap_or(0);
+            // SAFETY: Windows case mapping is part of label appearance.
+            // Both buffers have the declared sizes, and the terminator is
+            // outside the part passed to CharUpperBuffW.
+            unsafe {
+                CharUpperBuffW(unicode.as_mut_ptr(), n as u32);
+                WideCharToMultiByte(
+                    65001,
+                    0,
+                    unicode.as_mut_ptr(),
+                    -1,
+                    self.name.as_mut_ptr(),
+                    self.name.len() as i32,
+                    null_mut(),
+                    null_mut(),
+                );
+            }
+            self.name[1023] = 0;
+        }
+        (self.offsets, self.names) = split_caption(&mut self.name);
+    }
+
+    pub(crate) fn has_name(&self) -> bool {
+        self.names != 0
+    }
+
+    pub(crate) fn has_label(&self) -> bool {
+        self.name[0] != 0 || self.area.as_ref().is_some_and(|text| !text.is_empty())
+    }
+
+    pub(crate) fn has_dimensions(&self) -> bool {
+        self.measure.as_ref().is_some_and(|text| !text.is_empty())
+    }
+
+    pub(crate) fn lines(&self) -> impl Iterator<Item = CaptionLine<'_>> {
+        self.offsets[..self.names]
+            .iter()
+            .map(|&i| CaptionLine {
+                part: CaptionPart::Name,
+                text: fixed_cstr(&self.name[i..]),
+            })
+            .chain(self.measure.as_deref().map(|text| CaptionLine {
+                part: CaptionPart::Dimensions,
+                text,
+            }))
+            .chain(self.area.as_deref().map(|text| CaptionLine {
+                part: CaptionPart::Area,
+                text,
+            }))
+    }
+
+    fn write_native(&self, out: &mut RoomCaption) {
+        *out = RoomCaption {
+            name: self.name,
+            anchor: self.anchor,
+            height: self.height,
+            names: self.names as i32,
+            ..Default::default()
+        };
         let name = out.name.as_mut_ptr();
-        for (line, &start) in out.lines.iter_mut().zip(&starts[..n]) {
-            *line = name.wrapping_add(start);
+        let mut n = 0;
+        for &start in &self.offsets[..self.names] {
+            out.lines[n] = name.wrapping_add(start);
+            n += 1;
+        }
+        if let Some(measure) = &self.measure {
+            copy_label(&mut out.measure, measure);
+            out.lines[n] = out.measure.as_mut_ptr();
+            n += 1;
+        }
+        if let Some(area) = &self.area {
+            copy_label(&mut out.area, area);
+            out.lines[n] = out.area.as_mut_ptr();
+            n += 1;
         }
         out.n = n as i32;
     }
-    out.names = out.n;
-    if dims && part_shown(options, type_, defaults, c"dims") {
-        copy_label(&mut out.measure, &size_label(room_dimensions(r), units(p)));
-        out.lines[out.n as usize] = out.measure.as_mut_ptr();
-        out.n += 1;
+}
+
+struct CaptionSource<'a> {
+    tag: PlanRef<'a>,
+    profiles: RoomProfiles<'a>,
+    defaults: PlanRef<'a>,
+    labels: bool,
+    dimensions: bool,
+    units: i32,
+}
+
+impl CaptionSource<'_> {
+    fn build(&self, r: &Room, corners: &[V]) -> CaptionText {
+        let room = self.tag;
+        let spec = room.field(c"labelSpec");
+        let options = room.field(c"labelOptions");
+        let type_ = self.profiles.edits.field(room.text(c"type"));
+        let defaults = self.defaults;
+        let mut out = CaptionText::empty();
+        if !options.option(c"show", true) || (!self.labels && !self.dimensions) {
+            return out;
+        }
+        let unnamed = (room.text(c"type").is_empty() || room.is(c"type", c"unspecified"))
+            && room.text(c"name").is_empty();
+        let custom = spec.text(c"text");
+        let blank = custom
+            .to_bytes()
+            .iter()
+            .take_while(|c| b" \t\r\n".contains(c))
+            .count();
+        let custom = &custom[blank..];
+        if unnamed && custom.is_empty() && !defaults.is(c"unspecified", c"size") {
+            return out;
+        }
+        out.anchor = spec.xy();
+        if !spec.flag(c"absolute") || spec.field(c"x").is_null() || spec.field(c"y").is_null() {
+            out.anchor = add(r.label, out.anchor);
+        }
+        out.height = clamp(
+            spec.number(c"size", defaults.number(c"size", 9.0)),
+            0.1,
+            120.0,
+        );
+        let shown = |part: &CStr| part_shown(options, type_, defaults, part);
+        if self.labels && (!custom.is_empty() || (!unnamed && shown(c"name"))) {
+            if custom.is_empty() {
+                out.set_name(self.profiles.room_name(room), defaults.flag(c"uppercase"));
+            } else {
+                out.set_name(custom, false);
+            }
+        }
+        if self.dimensions && shown(c"dims") {
+            out.measure = Some(size_label(ring_dimensions(corners), self.units));
+        }
+        if self.labels && shown(c"area") {
+            let area = if defaults.is(c"areaKind", c"standard") {
+                r.standard_area
+            } else {
+                r.area
+            };
+            out.area = Some(area_label(area, self.units));
+        }
+        out
     }
-    if labels && part_shown(options, type_, defaults, c"area") {
-        let area = if defaults.is(c"areaKind", c"standard") {
-            (*r).standard_area
-        } else {
-            (*r).area
-        };
-        copy_label(&mut out.area, &area_label(area, units(p)));
-        out.lines[out.n as usize] = out.area.as_mut_ptr();
-        out.n += 1;
+}
+
+/// # Safety
+/// The tag belongs to the active plan. The library, plan and tag remain
+/// unchanged during the calculation. The result is independent of all three.
+pub(crate) unsafe fn caption_text(r: &Room, corners: &[V], three: bool) -> CaptionText {
+    // SAFETY: these plan lookups borrow no data past this call.
+    let source = unsafe {
+        let p = plan();
+        let data = PlanRef::from_raw(p);
+        CaptionSource {
+            tag: PlanRef::from_raw(r.tag),
+            profiles: RoomProfiles::from_raw(scene_library(), p),
+            defaults: data.settings().field(c"roomLabels"),
+            labels: three || object_visible(p, r.tag, native(c"room-labels"), false),
+            dimensions: three || object_visible(p, r.tag, native(c"room-dims"), false),
+            units: plan_units(data),
+        }
+    };
+    source.build(r, corners)
+}
+
+/// # Safety
+/// Supply a detected room with live corners and tag and a separate writable
+/// output. Its line pointers are valid only at the original output address.
+#[no_mangle]
+pub unsafe extern "C" fn room_caption_lines(r: *mut Room, three: bool, out: *mut RoomCaption) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: initialize native storage before borrowing it. Only the ABI
+    // result contains pointers and those refer to its final location.
+    unsafe {
+        out.write(RoomCaption::default());
+        if let Some(room) = r.as_ref() {
+            caption_text(room, room_corners(room), three).write_native(&mut *out);
+        }
     }
 }
 
@@ -922,11 +1046,13 @@ pub unsafe extern "C" fn normalize_room_tags(p: *mut Json) {
     }
 }
 
+pub(crate) fn floor_adjustment(tag: PlanRef<'_>) -> f64 {
+    tag.number(c"floorOffset", tag.field(c"structure").num(c"floorOffset"))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn room_floor_offset(tag: *mut Json) -> f64 {
-    let tag = PlanRef::from_raw(tag);
-
-    return tag.number(c"floorOffset", tag.field(c"structure").num(c"floorOffset"));
+    floor_adjustment(unsafe { PlanRef::from_raw(tag) })
 }
 
 /// Dividers and railings do not carry a ceiling.
@@ -3377,13 +3503,11 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0,
     ];
-    let length0: f64 = ring_perimeter(elements((*room).p, (*room).n));
-    format_area(&raw mut area as *mut i8, (*room).area, units(plan()));
-    format_room_size(
-        &raw mut size as *mut i8,
-        room_dimensions(room),
-        units(plan()),
-    );
+    let corners = room_corners(&*room);
+    let length0 = ring_perimeter(corners);
+    let unit = plan_units(PlanRef::from_raw(plan()));
+    copy_label(&mut area, &area_label((*room).area, unit));
+    copy_label(&mut size, &size_label(ring_dimensions(corners), unit));
     plan_length(&raw mut perimeter as *mut i8, length0, plan());
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
     if app().level.get() > 0 {
@@ -5018,6 +5142,94 @@ pub unsafe extern "C" fn place_ceiling_plane(at0: V) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captions_remain_readable_after_a_move_and_rebuild_native_line_addresses() {
+        let mut corners = rectangle();
+        let room = room(&mut corners, &mut [0, 1, 2, 3]);
+        let moved = {
+            let tag = Plan::new(
+                r#"{"labelSpec":{"text":" \t0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10","x":4,"y":3}}"#,
+            );
+            let empty = PlanRef::empty();
+            let src = CaptionSource {
+                tag: tag.view(),
+                labels: true,
+                dimensions: true,
+                defaults: empty,
+                units: FEET,
+                profiles: RoomProfiles {
+                    types: empty,
+                    functions: empty,
+                    edits: empty,
+                },
+            };
+            Box::new(src.build(&room, &corners))
+        };
+        assert!(near(moved.anchor, v(64., 51.)));
+        assert!(moved.has_label() && moved.has_name() && moved.has_dimensions());
+        let lines: Vec<_> = moved.lines().collect();
+        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[9].part, CaptionPart::Name);
+        assert_eq!(lines[9].text, c"9");
+        assert_eq!(lines[10].part, CaptionPart::Dimensions);
+        assert_eq!(lines[10].text, c"10'-0\" x 8'-0\"");
+        assert_eq!(lines[11].part, CaptionPart::Area);
+        assert_eq!(lines[11].text, c"80 sq ft");
+        let mut a = RoomCaption::default();
+        let mut b = RoomCaption::default();
+        moved.write_native(&mut a);
+        moved.write_native(&mut b);
+        assert_eq!(a.lines[0], a.name.as_mut_ptr());
+        assert_eq!(b.lines[0], b.name.as_mut_ptr());
+        assert_ne!(a.lines[0], b.lines[0]);
+        assert_eq!(b.lines[10], b.measure.as_mut_ptr());
+        assert_eq!(b.lines[11], b.area.as_mut_ptr());
+        CaptionText::empty().write_native(&mut a);
+        assert_eq!(a.n, 0);
+        assert!(a.lines.iter().all(|p| p.is_null()));
+    }
+
+    #[test]
+    fn caption_dimensions_and_area_can_be_enabled_independently() {
+        let mut corners = rectangle();
+        let mut room = room(&mut corners, &mut [0, 1, 2, 3]);
+        room.standard_area = 144.;
+        let tag = Plan::new(r#"{"name":"Loft","labelOptions":{"name":false}}"#);
+        let defaults = Plan::new(r#"{"areaKind":"standard"}"#);
+        let empty = PlanRef::empty();
+        let mut src = CaptionSource {
+            tag: tag.view(),
+            labels: true,
+            dimensions: false,
+            defaults: defaults.view(),
+            units: INCHES,
+            profiles: RoomProfiles {
+                types: empty,
+                functions: empty,
+                edits: empty,
+            },
+        };
+        let area = src.build(&room, &corners);
+        assert!(!area.has_name() && area.has_label() && !area.has_dimensions());
+        assert_eq!(area.lines().next().unwrap().text, c"1 sq ft");
+        src.dimensions = true;
+        src.labels = false;
+        let size = src.build(&room, &corners);
+        assert!(size.has_dimensions() && !size.has_label());
+        assert_eq!(size.lines().next().unwrap().text, c"120\" x 96\"");
+        src.dimensions = false;
+        assert_eq!(src.build(&room, &corners).lines().count(), 0);
+    }
+
+    #[test]
+    fn room_measurements_keep_the_original_units_and_output_bounds() {
+        let size = v(120., 96.);
+        assert_eq!(size_label(size, METERS).as_c_str(), c"3.05 x 2.44 m");
+        assert_eq!(size_label(size, CM).as_c_str(), c"305 x 244 cm");
+        assert_eq!(size_label(size, MM).as_c_str(), c"3048 x 2438 mm");
+        assert_eq!(size_label(v(f64::MAX, f64::MAX), INCHES).count_bytes(), 159);
+    }
 
     struct Plan(*mut Json);
 

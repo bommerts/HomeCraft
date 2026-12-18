@@ -37,20 +37,6 @@ struct NoteChange {
     flags: [bool; 3],
 }
 
-struct NoteFont(*mut c_void);
-
-impl Drop for NoteFont {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: this editor owns the font until it is replaced or the
-            // control has been destroyed. No other object deletes this font.
-            unsafe {
-                DeleteObject(self.0);
-            }
-        }
-    }
-}
-
 /// No borrow of the caller's drawing crosses the modal loop. Commit the
 /// accepted fields only after the window and its child controls have closed.
 struct InlineEditor {
@@ -60,7 +46,7 @@ struct InlineEditor {
     have_styles: bool,
     overlay: bool,
     field: &'static CStr,
-    font: Cell<Option<NoteFont>>,
+    font: Cell<Option<DrawingObject>>,
     dirty_style: Cell<bool>,
     handling: Cell<bool>,
     change: Cell<Option<NoteChange>>,
@@ -161,31 +147,28 @@ unsafe extern "C" fn note_keys(
 }
 
 unsafe fn editor_font(h: *mut c_void, ed: &InlineEditor) {
-    let font = CreateFontW(
-        -MulDiv(11, GetDpiForWindow(h) as i32, 72),
-        0,
-        0,
-        0,
-        if IsDlgButtonChecked(h, 11) != 0 {
-            700
-        } else {
-            400
-        },
-        IsDlgButtonChecked(h, 12),
-        IsDlgButtonChecked(h, 13),
-        0u32,
-        1u32,
-        0u32,
-        0u32,
-        5u32,
-        0u32,
-        wide_ptr!("Segoe UI"),
-    );
-    if font.is_null() {
+    // SAFETY: the dialog controls remain on the editor thread.
+    let (height, weight, italic, underline) = unsafe {
+        (
+            -MulDiv(11, GetDpiForWindow(h) as i32, 72),
+            if IsDlgButtonChecked(h, 11) != 0 {
+                700
+            } else {
+                400
+            },
+            IsDlgButtonChecked(h, 12) != 0,
+            IsDlgButtonChecked(h, 13) != 0,
+        )
+    };
+    let Some(font) = DrawingObject::ui_font(height, weight, italic, underline, 5) else {
         return;
+    };
+    let handle = font.raw();
+    let old = ed.font.replace(Some(font));
+    // SAFETY: keep both objects live until the control switches fonts.
+    unsafe {
+        SendDlgItemMessageW(h, 16, 48, handle as u64, 1);
     }
-    let old = ed.font.replace(Some(NoteFont(font)));
-    SendDlgItemMessageW(h, 16, 48, font as u64, 1);
     std::mem::drop(old);
 }
 

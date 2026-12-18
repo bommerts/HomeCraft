@@ -1193,8 +1193,8 @@ pub struct OpeningPlacement {
     pub draft: *mut Json,
     pub fit: bool,
 }
+/// Native output only. Its line pointers refer to this exact address.
 #[repr(C)]
-#[derive(Copy, Clone)]
 pub struct RoomCaption {
     pub name: [i8; 1024],
     pub measure: [i8; 160],

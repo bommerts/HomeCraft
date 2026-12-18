@@ -10711,6 +10711,9 @@ static void test_room_card_visibility(Json *tag) {
     room_caption_lines(app.faces.room, false, &label);
     CHECK(label.names == 2 && label.n == 4 && SAME(label.lines[0], "Living Room"));
     CHECK(SAME(label.lines[1], "Sitting Area"));
+    CHECK(label.lines[0] == label.name && label.lines[1] > label.name &&
+          label.lines[1] < label.name + sizeof(label.name));
+    CHECK(label.lines[2] == label.measure && label.lines[3] == label.area);
     setbool(visibility(plan(), false), "room-dims", false);
     room_caption_lines(app.faces.room, false, &label);
     CHECK(label.n == 3);
@@ -10725,6 +10728,7 @@ static void test_room_card_visibility(Json *tag) {
     setstr(tag, "name", "Great Room");
     room_caption_lines(app.faces.room, true, &label);
     CHECK(label.names == 1 && label.n == 3 && SAME(label.lines[0], "GREAT ROOM"));
+    CHECK(label.lines[1] == label.measure && label.lines[2] == label.area && !label.lines[3]);
     V c = label.anchor;
     TestSurface surface = open_test_surface(480, 360);
     HDC dc = surface.dc;

@@ -1440,18 +1440,15 @@ unsafe fn inventory_rooms(q: *mut LayerQuery, index: i32, faces: *mut Faces) {
                     } as usize] = object_layer(p, tag, c"decks".as_ptr().cast_mut());
                 }
                 if (*r).area >= 288.0f64 {
-                    let mut caption: RoomCaption = RoomCaption::default();
-                    room_caption_lines(r, true, &raw mut caption);
-                    if (*(&raw mut caption.name as *mut i8) as i32) != 0
-                        || (*(&raw mut caption.area as *mut i8) as i32) != 0
-                    {
+                    let caption = caption_text(&*r, room_corners(&*r), true);
+                    if caption.has_label() {
                         keys[{
                             let old = n;
                             n += 1;
                             old
                         } as usize] = object_layer(p, tag, c"room-labels".as_ptr().cast_mut());
                     }
-                    if (*(&raw mut caption.measure as *mut i8)) != 0 {
+                    if caption.has_dimensions() {
                         keys[{
                             let old = n;
                             n += 1;

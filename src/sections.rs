@@ -31,7 +31,7 @@ fn ascending(a: f64, b: f64) -> Ordering {
 
 /// The clip planes of one view. A point is kept where `n . p + k >= 0`.
 #[derive(Copy, Clone, Default)]
-struct Cuts {
+pub(crate) struct Cuts {
     planes: [CutPlane; MAX_PLANES],
     len: usize,
 }
@@ -47,7 +47,7 @@ impl Cuts {
         self.push(axis(u.x, 0.0, u.y), -dot(a, u));
     }
 
-    fn as_slice(&self) -> &[CutPlane] {
+    pub(crate) fn as_slice(&self) -> &[CutPlane] {
         &self.planes[..self.len]
     }
 }
@@ -140,7 +140,7 @@ unsafe fn read_section_cuts(p: *mut Json, camera: *mut Json) -> Cuts {
     cuts
 }
 
-unsafe fn read_camera_cuts(p: *mut Json, camera: *mut Json) -> Cuts {
+pub(crate) unsafe fn read_camera_cuts(p: *mut Json, camera: *mut Json) -> Cuts {
     let mut cuts = read_section_cuts(p, camera);
     let sliders = get(camera, c"_slices".as_ptr().cast_mut());
     if !sliders.is_null() {

@@ -55,21 +55,6 @@ pub(crate) fn swap_red_blue(c: u32) -> u32 {
     (c & 0xff00ff00) | ((c >> 16) & 0xff) | ((c & 0xff) << 16)
 }
 
-fn upload_pixels(name: u32, width: i32, height: i32, pixels: &mut [u32]) -> bool {
-    if name == 0 || gl::pixel_count(width, height) != Some(pixels.len()) {
-        return false;
-    }
-    for pixel in pixels.iter_mut() {
-        *pixel = swap_red_blue(*pixel);
-    }
-    glBindTexture(3553, name);
-    glTexParameteri(3553, 10241, 9987);
-    glTexParameteri(3553, 10240, 9729);
-    glTexParameteri(3553, 10242, 10497);
-    glTexParameteri(3553, 10243, 10497);
-    gl::mipmaps(width, height, pixels)
-}
-
 /// The material book owns the unique decoded pixel allocation until upload.
 unsafe fn upload_texture(map: &MaterialMap) {
     let Some(count) = gl::pixel_count(map.width, map.height) else {
@@ -80,7 +65,12 @@ unsafe fn upload_texture(map: &MaterialMap) {
     }
     // SAFETY: the decoded image owns width * height initialized BGRA pixels.
     let pixels = unsafe { std::slice::from_raw_parts_mut(map.pixels, count) };
-    upload_pixels(map.texture, map.width, map.height, pixels);
+    gl::upload_bgra(
+        gl::TextureUpload::Reserved(map.texture),
+        map.width,
+        map.height,
+        pixels,
+    );
 }
 
 unsafe fn bind_surface(d: *mut Display, index: i32, map: *mut MaterialMap) {
@@ -1756,270 +1746,241 @@ pub struct RoomCard {
     pub depth: f64,
     pub through: bool,
 }
-/* Rasterize at a fixed resolution in plan units. Store textures with the
-active GL display list so switching documents and previews frees them. */
+// Rasterize at the original fixed resolution in plan units. The private
+// measuring DC is destroyed before the font owners even on an early exit.
+struct CardPainter {
+    measure: MemoryDc,
+    title: DrawingObject,
+    detail: DrawingObject,
+    pen: DrawingObject,
+}
 
-unsafe fn room_texture(
-    dc: *mut c_void,
-    title: *mut c_void,
-    subfont: *mut c_void,
-    lines: &RoomCaption,
-    budget: &mut i32,
-    half: &mut V,
-) -> u32 {
-    let Some(labels) = lines
-        .lines
-        .get(..lines.n as usize)
-        .filter(|lines| !lines.is_empty())
-    else {
-        return 0;
-    };
-    let mut text0: [u16; 1024] = [0; 1024];
-    let oldfont: *mut c_void = SelectObject(dc, title);
-    let mut w: i32 = 0;
-    let h: i32 = 101 + (lines.n - 1) * 48;
-    {
-        for (index, &label) in labels.iter().enumerate() {
-            let i = index as i32;
-            if i == 1 {
-                SelectObject(dc, subfont);
-            }
-            wide_source(&mut text0, label);
-            let mut size: tagSIZE = tagSIZE::default();
-            GetTextExtentPoint32W(
-                dc,
-                &raw mut text0 as *mut u16,
-                wcslen(&raw mut text0 as *mut u16) as i32,
-                &raw mut size,
-            );
-            if size.cx > w {
-                w = size.cx;
-            }
+impl CardPainter {
+    fn new() -> Option<Self> {
+        Some(Self {
+            measure: MemoryDc::screen()?,
+            title: DrawingObject::ui_font(-60, 600, false, false, 4)?,
+            detail: DrawingObject::ui_font(-38, 400, false, false, 4)?,
+            pen: DrawingObject::solid_pen(2, 0xafb4b7)?,
+        })
+    }
+
+    fn font(&self, index: usize) -> &DrawingObject {
+        if index == 0 {
+            &self.title
+        } else {
+            &self.detail
         }
     }
-    SelectObject(dc, oldfont);
-    w = clamp((w + 44) as f64, 64.0f64, 1024.0f64) as i32;
-    let cost = ((w as u32).next_power_of_two() * (h as u32).next_power_of_two() * 4) as i32;
-    if cost > *budget {
-        return 0;
+
+    fn dimensions(&mut self, text: &[Vec<u16>]) -> Option<(i32, i32, usize)> {
+        if !(1..=12).contains(&text.len()) {
+            return None;
+        }
+        let dc = self.measure.raw();
+        let mut width = 0;
+        // SAFETY: our DC and both fonts are private. Each slice includes
+        // one final zero. All extents use the preceding UTF-16 units only.
+        let saved = unsafe { SavedDc::save(dc) }?;
+        for (i, line) in text.iter().enumerate() {
+            let n = i32::try_from(line.len().checked_sub(1)?).ok()?;
+            let mut size = tagSIZE::default();
+            unsafe {
+                if SelectObject(dc, self.font(i).raw()).is_null()
+                    || GetTextExtentPoint32W(dc, line.as_ptr().cast_mut(), n, &raw mut size) == 0
+                {
+                    return None;
+                }
+            }
+            width = width.max(size.cx);
+        }
+        if !saved.restore() {
+            return None;
+        }
+        let w = width.saturating_add(44).clamp(64, 1024);
+        let h = 101 + (text.len() as i32 - 1) * 48;
+        let cost = (w as usize).next_power_of_two() * (h as usize).next_power_of_two() * 4;
+        Some((w, h, cost))
     }
-    let Some(surface) = MemorySurface::dib(w, -h) else {
-        return 0;
-    };
-    let dc = surface.dc();
-    let pen: *mut c_void = CreatePen(
-        0,
-        2,
-        ((((183u8 as i32) | (((180u8 as u16) as i32) << 8)) as u32) | ((175u8 as u32) << 16)),
-    );
-    let oldpen: *mut c_void = SelectObject(dc, pen);
-    let oldbrush: *mut c_void = SelectObject(dc, GetStockObject(0));
-    RoundRect(dc, 1, 1, w - 1, h - 1, 28, 28);
-    SetBkMode(dc, 1);
-    {
-        for (index, &label) in labels.iter().enumerate() {
-            let i = index as i32;
-            SelectObject(dc, if i != 0 { subfont } else { title });
-            SetTextColor(
-                dc,
-                (if i != 0 {
-                    ((((91u8 as i32) | (((84u8 as u16) as i32) << 8)) as u32)
-                        | ((70u8 as u32) << 16))
-                } else {
-                    ((((43u8 as i32) | (((41u8 as u16) as i32) << 8)) as u32)
-                        | ((36u8 as u32) << 16))
-                }),
-            );
-            wide_source(&mut text0, label);
-            let top: i32 = if i != 0 { (83 + (i - 1) * 48) } else { 17 };
-            let mut bounds: tagRECT = tagRECT {
-                left: 17,
-                top: top,
-                right: w - 17,
-                bottom: top + (if i != 0 { 48 } else { 66 }),
+
+    fn paint(&self, text: &mut [Vec<u16>], w: i32, h: i32) -> Option<OwnedBitmap> {
+        let surface = MemorySurface::dib(w, -h)?;
+        let dc = surface.dc();
+        // SAFETY: the surface is private and deselects all objects on
+        // destruction. Each DrawText call receives the slice length and
+        // the flags never request in-place modification of the text.
+        unsafe {
+            if SelectObject(dc, self.pen.raw()).is_null()
+                || SelectObject(dc, GetStockObject(0)).is_null()
+                || RoundRect(dc, 1, 1, w - 1, h - 1, 28, 28) == 0
+            {
+                return None;
+            }
+            SetBkMode(dc, 1);
+            for (i, line) in text.iter_mut().enumerate() {
+                let n = i32::try_from(line.len().checked_sub(1)?).ok()?;
+                if SelectObject(dc, self.font(i).raw()).is_null() {
+                    return None;
+                }
+                SetTextColor(dc, if i == 0 { 0x24292b } else { 0x46545b });
+                let top = if i == 0 { 17 } else { 83 + (i as i32 - 1) * 48 };
+                let mut bounds = tagRECT {
+                    left: 17,
+                    top,
+                    right: w - 17,
+                    bottom: top + if i == 0 { 66 } else { 48 },
+                };
+                DrawTextW(
+                    dc,
+                    line.as_mut_ptr(),
+                    n,
+                    &raw mut bounds,
+                    2048 | 32768 | 1 | 32 | 4,
+                );
+            }
+        }
+        Some(surface.finish())
+    }
+
+    fn texture(&mut self, lines: &CaptionText, budget: &mut usize) -> Option<(u32, V)> {
+        let mut text: Vec<Vec<u16>> = lines
+            .lines()
+            .map(|line| windows_units(line.text).chain([0]).collect())
+            .collect();
+        let (w, h, cost) = self.dimensions(&text)?;
+        let remaining = budget.checked_sub(cost)?;
+        let mut bitmap = self.paint(&mut text, w, h)?;
+        // SAFETY: the private DC has been dropped. Only this bitmap owns
+        // the mapping, and OpenGL copies the slice before returning.
+        let pixels = unsafe { bitmap.pixels_mut() }?;
+        for pixel in pixels.iter_mut() {
+            let color = *pixel & 0xffffff;
+            *pixel = match color {
+                0 => 0x00ffffff,
+                0xffffff => 0xdbffffff,
+                _ => color | 0xff000000,
             };
-            DrawTextW(
-                dc,
-                &raw mut text0 as *mut u16,
-                -1i32,
-                &raw mut bounds,
-                ((((2048 | 32768) | 1) | 32) | 4) as u32,
-            );
         }
+        let texture = gl::upload_bgra(gl::TextureUpload::New, w, h, pixels)?;
+        *budget = remaining;
+        Some((texture, v(f64::from(w) / 11., f64::from(h) / 11.)))
     }
-    // Drop the private drawing DC before accessing any of its pixels.
-    SelectObject(dc, oldbrush);
-    SelectObject(dc, oldpen);
-    DeleteObject(pen);
-    let mut bitmap = surface.finish();
-    // SAFETY: no native user can still be drawing to the DIB.
-    let Some(pixels) = (unsafe { bitmap.pixels_mut() }) else {
-        return 0;
-    };
-    for pixel in pixels.iter_mut() {
-        let color = *pixel & 0xffffff;
-        *pixel = match color {
-            0 => 0x00ffffff,
-            0xffffff => 0xdbffffff,
-            _ => color | 0xff000000,
-        };
-    }
-    let texture = gl::new_texture();
-    if !upload_pixels(texture, w, h, pixels) {
-        return 0;
-    }
-    *budget -= cost;
-    *half = v(f64::from(w) / 11.0, f64::from(h) / 11.0);
-    texture
+}
+
+fn card_levels(
+    count: i32,
+    current: i32,
+    top: bool,
+    floor_view: bool,
+    lower: bool,
+) -> impl Iterator<Item = i32> {
+    (0..count)
+        .map(move |offset| {
+            (i64::from(current) + i64::from(offset)).rem_euclid(i64::from(count)) as i32
+        })
+        .filter(move |&index| {
+            (!top || index <= current)
+                && (!floor_view || index == current || (index < current && lower))
+        })
 }
 
 unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
-    if !app().preview_hosts.get().is_null()
-        || (!headset && app().view.get() == FRAME_VIEW)
-        || !visible(plan(), c"room-labels-3d".as_ptr().cast_mut(), true)
-    {
+    if !app().preview_hosts.get().is_null() || (!headset && app().view.get() == FRAME_VIEW) {
         return;
     }
+    // SAFETY: the active frame pins this plan and camera until it finishes
+    // building the display list. Detection borrows the level ID only during
+    // the call and owns the resulting rings, even on budget exhaustion.
+    let p = unsafe { plan() };
+    if !unsafe { visible(p, c"room-labels-3d".as_ptr().cast_mut(), true) } {
+        return;
+    }
+    let Some(mut painter) = CardPainter::new() else {
+        return;
+    };
+    let cuts = unsafe { read_camera_cuts(p, lens) };
+    let camera = unsafe { PlanRef::from_raw(lens) };
+    let levels = unsafe { PlanRef::from_raw(p) }.field(c"levels");
+    let order = card_levels(
+        levels.count(),
+        app().level.get(),
+        !camera.field(c"_topLevel").is_null(),
+        !headset && app().view.get() == FLOOR_VIEW,
+        camera.option(c"showLowerFloors", true),
+    );
+    let mut budget = 24 * 1024 * 1024;
     let mut cards = Vec::new();
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    if dc.is_null() {
-        return;
-    }
-    let heading: *mut c_void = CreateFontW(
-        -60i32,
-        0,
-        0,
-        0,
-        600,
-        0u32,
-        0u32,
-        0u32,
-        1u32,
-        0u32,
-        0u32,
-        4u32,
-        0u32,
-        wide_ptr!("Segoe UI"),
-    );
-    let subfont: *mut c_void = CreateFontW(
-        -38i32,
-        0,
-        0,
-        0,
-        400,
-        0u32,
-        0u32,
-        0u32,
-        1u32,
-        0u32,
-        0u32,
-        4u32,
-        0u32,
-        wide_ptr!("Segoe UI"),
-    );
-    let mut budget: i32 = 24 * 1024 * 1024;
-    let mut planes: [CutPlane; 9] = [CutPlane::default(); 9];
-    let n: i32 = camera_cuts(plan(), lens, &raw mut planes as *mut CutPlane);
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < count(levels) {
-            {
-                let i: i32 = (app().level.get() + k) % count(levels);
-                let level: *mut Json = at(levels, i);
-                if !get(lens, c"_topLevel".as_ptr().cast_mut()).is_null() && i > app().level.get() {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !headset
-                    && app().view.get() == FLOOR_VIEW
-                    && i != app().level.get()
-                    && (i > app().level.get()
-                        || !option(lens, c"showLowerFloors".as_ptr().cast_mut(), true))
-                {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut f: Faces = detect(plan(), id(level));
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < f.n && budget > 0 && cards.len() < 512 {
-                        {
-                            let r: *mut Room = f.room.offset(j as isize);
-                            let mut lines: RoomCaption = RoomCaption::default();
-                            room_caption_lines(r, true, &raw mut lines);
-                            if lines.names == 0 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let pos: V3 = V3 {
-                                x: lines.anchor.x,
-                                y: num(level, c"elevation".as_ptr().cast_mut())
-                                    + room_floor_offset((*r).tag)
-                                    + 60.0f64,
-                                z: lines.anchor.y,
-                            };
-                            let mut cut: bool = false;
-                            {
-                                let mut m: i32 = 0;
-                                while m < n {
-                                    if (dot3(planes[m as usize].n, pos) + planes[m as usize].k
-                                        < 0.0f64)
-                                    {
-                                        cut = true;
-                                    }
-                                    m += 1;
-                                }
-                            }
-                            if cut {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut card: RoomCard = RoomCard {
-                                center: pos,
-                                tag: (*r).tag,
-                                floor: i,
-                                ..Default::default()
-                            };
-                            card.texture = room_texture(
-                                dc,
-                                heading,
-                                subfont,
-                                &lines,
-                                &mut budget,
-                                &mut card.half,
-                            );
-                            if card.texture == 0 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            cards.push(card);
-                        }
-                        j += 1;
-                    }
-                }
-                free_faces(&raw mut f);
-                if budget <= 0 || cards.len() >= 512 {
-                    break 'cycle1;
-                }
+    'levels: for floor in order {
+        let level = levels.at(floor);
+        let elevation = level.num(c"elevation");
+        let faces = unsafe { DetectedFaces::new(p, level.id().as_ptr().cast_mut()) };
+        for (index, room) in faces.rooms().iter().enumerate() {
+            let lines = unsafe { caption_text(room, faces.corners(index), true) };
+            if !lines.has_name() {
+                continue;
             }
-            k += 1;
+            let center = V3 {
+                x: lines.anchor.x,
+                z: lines.anchor.y,
+                y: elevation + floor_adjustment(unsafe { PlanRef::from_raw(room.tag) }) + 60.,
+            };
+            if cuts
+                .as_slice()
+                .iter()
+                .any(|plane| dot3(plane.n, center) + plane.k < 0.)
+            {
+                continue;
+            }
+            let Some((texture, half)) = painter.texture(&lines, &mut budget) else {
+                continue;
+            };
+            cards.push(RoomCard {
+                center,
+                half,
+                texture,
+                tag: room.tag,
+                floor,
+                ..Default::default()
+            });
+            if budget == 0 || cards.len() >= 512 {
+                break 'levels;
+            }
         }
     }
-    DeleteObject(heading);
-    DeleteObject(subfont);
-    DeleteDC(dc);
     gl::set_cards(cards);
+}
+
+#[test]
+fn room_cards_visit_active_floor_first_and_obey_camera_limits() {
+    let order = |count, current, top, view, lower| {
+        card_levels(count, current, top, view, lower).collect::<Vec<_>>()
+    };
+    assert!(order(0, 0, false, false, true).is_empty());
+    assert_eq!(order(4, 2, false, false, true), [2, 3, 0, 1]);
+    assert_eq!(order(4, 2, true, false, true), [2, 0, 1]);
+    assert_eq!(order(4, 2, false, true, false), [2]);
+    assert_eq!(order(4, 2, false, true, true), [2, 0, 1]);
+    assert_eq!(order(2, i32::MAX, false, false, true), [1, 0]);
+}
+
+#[test]
+fn room_card_painter_keeps_a_private_surface_and_bounded_texture_size() {
+    let mut painter = CardPainter::new().unwrap();
+    let mut text = vec![vec![b'W' as u16, 0]; 13];
+    assert!(painter.dimensions(&text).is_none());
+    assert!(painter.dimensions(&[]).is_none());
+    text.pop();
+    text[0] = vec![b'W' as u16; 1023];
+    text[0].push(0);
+    let (w, h, cost) = painter.dimensions(&text).unwrap();
+    assert_eq!((w, h, cost), (1024, 629, 4194304));
+    let mut bitmap = painter.paint(&mut text, w, h).unwrap();
+    std::mem::drop(painter);
+    // SAFETY: paint returned an owned, deselected bitmap.
+    let pixels = unsafe { bitmap.pixels_mut() }.unwrap();
+    assert_eq!(pixels.len(), (w * h) as usize);
+    assert!(pixels.contains(&0xffffff));
+    assert_eq!(pixels[0], 0);
 }
 
 fn draw_room_cards(walk: bool) {
@@ -2120,14 +2081,14 @@ pub unsafe extern "C" fn room_card_hit(x: i32, y: i32) -> *mut Json {
                 continue;
             }
         }
-        if !card.tag.is_null()
-            && strcmp(
-                entity_group(plan(), card.tag),
-                c"roomTags".as_ptr().cast_mut(),
-            ) == 0
-            && !item_locked(card.tag)
-        {
-            return card.tag;
+        // A cached card can point at a room from an earlier document.
+        // Resolve its identity against the live plan before reading the tag.
+        let tags = PlanRef::from_raw(plan()).field(c"roomTags");
+        if let Some(i) = tags.child_index(card.tag) {
+            let live = tags.at(i).as_ptr().cast_mut();
+            if !item_locked(live) {
+                return live;
+            }
         }
     }
     null_mut()

@@ -262,7 +262,7 @@ fn group_thousands(number: &str) -> String {
     out
 }
 
-fn area_text(square_inches: f64, metric: bool) -> Cow<'static, str> {
+pub(crate) fn area_text(square_inches: f64, metric: bool) -> Cow<'static, str> {
     if !square_inches.is_finite() || square_inches.abs() > 1e25 {
         return "?".into();
     }
@@ -327,12 +327,15 @@ fn display_decimals(display: PlanRef<'_>) -> i32 {
     decimals_setting(display.number(c"decimals", -1.0))
 }
 
+pub(crate) fn plan_units(plan: PlanRef<'_>) -> i32 {
+    display_unit(plan, display_settings(plan))
+}
+
 /// # Safety
 /// The plan must be null or remain readable during the call.
 #[no_mangle]
 pub unsafe extern "C" fn units(p: *mut Json) -> i32 {
-    let plan = unsafe { PlanRef::from_raw(p) };
-    display_unit(plan, display_settings(plan))
+    plan_units(unsafe { PlanRef::from_raw(p) })
 }
 
 #[no_mangle]

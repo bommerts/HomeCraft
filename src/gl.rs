@@ -103,6 +103,8 @@ unsafe extern "system" {
     fn glDeleteTextures(a0: i32, a1: *const u32);
     fn glDrawPixels(a0: i32, a1: i32, a2: u32, a3: u32, a4: *const c_void);
     fn glGenTextures(a0: i32, a1: *mut u32);
+    #[cfg(test)]
+    safe fn glIsTexture(name: u32) -> u8;
     fn glGetDoublev(a0: u32, a1: *mut f64);
     fn glGetIntegerv(a0: u32, a1: *mut i32);
     fn glGetString(a0: u32) -> *const u8;
@@ -725,24 +727,12 @@ pub(crate) fn headset_changed(headset: bool) -> bool {
 }
 
 pub(crate) fn new_texture() -> u32 {
-    let Some(context) = current() else { return 0 };
-    let name = generate_texture();
-    if name == 0 {
+    let Some(access) = Access::begin(Activity::Transfer) else {
         return 0;
-    }
-    let mut scene = context.scene.borrow_mut();
-    let names = &mut scene.textures;
-    // Each name is held only until the next scene rebuild. Avoid integer
-    // truncation in the count exposed to the host.
-    if names.len() == i32::MAX as usize || names.try_reserve(1).is_err() {
-        std::mem::drop(scene);
-        delete_textures(&[name]);
-        return 0;
-    }
-    names.push(name);
-    app().texture_names.set(names.as_mut_ptr());
-    app().texture_count.set(names.len() as i32);
-    name
+    };
+    FrameTexture::allocate(&access)
+        .and_then(FrameTexture::retain)
+        .unwrap_or(0)
 }
 
 pub(crate) fn set_cards(mut cards: Vec<RoomCard>) {
@@ -906,25 +896,45 @@ fn delete_textures(names: &[u32]) {
     }
 }
 
-/// A reflection uses a texture only while drawing one frame.
+/// The context owns a name until the end of a reflection or a failed
+/// upload. Only a successful scene upload or display list reserves the
+/// name until the next rebuild.
 pub(crate) struct FrameTexture {
     name: u32,
     context: Rc<Context>,
 }
 
 impl FrameTexture {
+    fn allocate(_access: &Access) -> Option<Self> {
+        let context = current()?;
+        let name = generate_texture();
+        (name != 0).then_some(Self { name, context })
+    }
+
+    fn retain(mut self) -> Option<u32> {
+        if !self.context.is_current() {
+            return None;
+        }
+        let mut scene = self.context.scene.try_borrow_mut().ok()?;
+        let names = &mut scene.textures;
+        if names.len() == i32::MAX as usize {
+            return None;
+        }
+        names.try_reserve(1).ok()?;
+        names.push(self.name);
+        app().texture_names.set(names.as_mut_ptr());
+        app().texture_count.set(names.len() as i32);
+        Some(std::mem::take(&mut self.name))
+    }
+
     pub(crate) fn create(size: i32) -> Option<Self> {
         if size <= 0 {
             return None;
         }
-        let context = current()?;
-        let _access = Access::begin(Activity::Transfer)?;
-        let _unpack = Transfer::begin(Direction::Unpack, &_access)?;
-        let name = generate_texture();
-        if name == 0 {
-            return None;
-        }
-        glBindTexture(3553, name);
+        let access = Access::begin(Activity::Transfer)?;
+        let _unpack = Transfer::begin(Direction::Unpack, &access)?;
+        let texture = Self::allocate(&access)?;
+        texture.bind();
         glTexParameteri(3553, 10241, 9729);
         glTexParameteri(3553, 10240, 9729);
         // SAFETY: null requests storage only. The guard also verifies that
@@ -932,7 +942,7 @@ impl FrameTexture {
         unsafe {
             glTexImage2D(3553, 0, 6407, size, size, 0, 6407, 5121, std::ptr::null());
         }
-        Some(Self { name, context })
+        Some(texture)
     }
 
     pub(crate) fn bind(&self) {
@@ -942,7 +952,7 @@ impl FrameTexture {
 
 impl Drop for FrameTexture {
     fn drop(&mut self) {
-        if self.context.is_current() {
+        if self.name != 0 && self.context.is_current() {
             delete_textures(&[self.name]);
         }
     }
@@ -1123,22 +1133,60 @@ pub(crate) fn draw_pixels(width: i32, height: i32, pixels: &[u32]) -> bool {
     true
 }
 
-pub(crate) fn mipmaps(width: i32, height: i32, pixels: &[u32]) -> bool {
+pub(crate) enum TextureUpload {
+    New,
+    Reserved(u32),
+}
+
+/// The driver must see the exact pixels and the same context from the
+/// first bind to the end of mipmap generation. The conversion is in-place.
+pub(crate) fn upload_bgra(
+    target: TextureUpload,
+    width: i32,
+    height: i32,
+    pixels: &mut [u32],
+) -> Option<u32> {
     if pixel_count(width, height) != Some(pixels.len()) {
-        return false;
+        return None;
     }
-    let Some(access) = Access::begin(Activity::Transfer) else {
-        return false;
+    let access = Access::begin(Activity::Transfer)?;
+    let pack = Transfer::begin(Direction::Pack, &access)?;
+    let _unpack = Transfer::begin(Direction::Unpack, &access)?;
+    let pending;
+    let name = match target {
+        TextureUpload::New => {
+            let texture = FrameTexture::allocate(&access)?;
+            let name = texture.name;
+            pending = Some(texture);
+            name
+        }
+        TextureUpload::Reserved(name) => {
+            if name == 0
+                || !pack
+                    .context
+                    .scene
+                    .try_borrow()
+                    .ok()?
+                    .textures
+                    .contains(&name)
+            {
+                return None;
+            }
+            pending = None;
+            name
+        }
     };
-    let Some(_pack) = Transfer::begin(Direction::Pack, &access) else {
-        return false;
-    };
-    let Some(_unpack) = Transfer::begin(Direction::Unpack, &access) else {
-        return false;
-    };
+    for pixel in pixels.iter_mut() {
+        *pixel = swap_red_blue(*pixel);
+    }
+    glBindTexture(3553, name);
+    glTexParameteri(3553, 10241, 9987);
+    glTexParameteri(3553, 10240, 9729);
+    glTexParameteri(3553, 10242, 10497);
+    glTexParameteri(3553, 10243, 10497);
     // SAFETY: the source is an exact, tightly packed RGBA8 image. GLU
     // generates its own intermediate images and retains no client pointer.
-    unsafe {
+    let result = unsafe {
         gluBuild2DMipmaps(
             3553,
             6408,
@@ -1147,8 +1195,55 @@ pub(crate) fn mipmaps(width: i32, height: i32, pixels: &[u32]) -> bool {
             6408,
             5121,
             pixels.as_ptr().cast(),
-        ) == 0
+        )
+    };
+    if result != 0 {
+        return None;
     }
+    match pending {
+        Some(texture) => texture.retain(),
+        None => Some(name),
+    }
+}
+
+#[test]
+fn only_successful_uploads_transfer_texture_ownership_to_the_scene() {
+    with_test_editor(|| {
+        let surface = MemorySurface::dib(32, 32).unwrap();
+        // SAFETY: our bitmap DC stays live until release_gl.
+        assert!(unsafe { init_gl(surface.dc(), true) });
+        {
+            let frame = Frame::begin().unwrap();
+            let mut data = [0xff123456; 4];
+            {
+                let access = Access::begin(Activity::Transfer).unwrap();
+                let pending = FrameTexture::allocate(&access).unwrap();
+                pending.bind();
+                let name = pending.name;
+                assert_ne!(glIsTexture(name), 0);
+                assert!(upload_bgra(TextureUpload::New, 2, 2, &mut data).is_none());
+                std::mem::drop(pending);
+                assert_eq!(glIsTexture(name), 0);
+                assert_eq!(app().texture_count.get(), 0);
+            }
+            assert!(upload_bgra(TextureUpload::Reserved(999), 2, 2, &mut data).is_none());
+            assert_eq!(data, [0xff123456; 4]);
+            let name = upload_bgra(TextureUpload::New, 2, 2, &mut data).unwrap();
+            assert_eq!(data, [0xff563412; 4]);
+            assert_ne!(glIsTexture(name), 0);
+            assert_eq!(app().texture_count.get(), 1);
+            assert_eq!(
+                upload_bgra(TextureUpload::Reserved(name), 2, 2, &mut data),
+                Some(name)
+            );
+            assert_eq!(app().texture_count.get(), 1);
+            frame.reset_scene();
+            assert_eq!(glIsTexture(name), 0);
+            assert_eq!(app().texture_count.get(), 0);
+            assert!(upload_bgra(TextureUpload::Reserved(name), 2, 2, &mut data).is_none());
+        }
+        release_gl();
+    });
 }
 
 #[test]
@@ -1162,7 +1257,7 @@ fn invalid_transfers_do_not_touch_memory_or_need_a_context() {
     assert!(!read_color(0, 0, 3, 1, &mut dest));
     assert!(!read_depth(0, 0, 3, 1, &mut [0.0; 2]));
     assert!(!draw_pixels(2, 1, &dest));
-    assert!(!mipmaps(2, 2, &dest));
+    assert!(upload_bgra(TextureUpload::New, 2, 2, &mut dest).is_none());
     assert_eq!(dest, [0xfeedcafe; 3]);
 }
 

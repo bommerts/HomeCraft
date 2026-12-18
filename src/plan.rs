@@ -5109,131 +5109,79 @@ unsafe fn roof_owner(o: *mut Json) -> *mut Json {
     return if !dm.is_null() { dm } else { o };
 }
 
-unsafe fn pitch_position(d: *mut Draw, c: V, u: V, q: *mut V, n: i32, size: f64, span: f64) -> V {
-    let mut ring: FrameNote = FrameNote {
-        region: q,
-        points: n,
-        ..zeroed()
-    };
-    let mut shifts: [i32; 13] = [
-        0, 1, -1i32, 2, -2i32, 3, -3i32, 4, -4i32, 5, -5i32, 6, -6i32,
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 13]>() / size_of::<i32>()) as i32)) {
+fn pitch_position(d: &mut Draw, c: V, u: V, ring: &[V], size: f64, span: f64) -> V {
+    const SHIFTS: [i32; 13] = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6];
+    let points = i32::try_from(ring.len()).unwrap_or(i32::MAX);
+    let work = points.saturating_mul(2).saturating_add(1);
+    for (i, &a) in SHIFTS.iter().enumerate() {
+        for &b in &SHIFTS[..=i] {
+            for (x, y) in [(b, a), (a, b)]
+                .into_iter()
+                .take(if a == b { 1 } else { 2 })
             {
-                {
-                    let mut j: i32 = 0;
-                    while j <= i {
-                        {
-                            {
-                                let mut flip: i32 = 0;
-                                'cycle3: while (flip <= ((i != j) as i32)) {
-                                    {
-                                        let at0: V = add(
-                                            c,
-                                            add(
-                                                mul(
-                                                    u,
-                                                    (shifts
-                                                        [(if flip != 0 { i } else { j }) as usize]
-                                                        * 16)
-                                                        as f64,
-                                                ),
-                                                mul(
-                                                    perp(u),
-                                                    (shifts
-                                                        [(if flip != 0 { j } else { i }) as usize]
-                                                        * 16)
-                                                        as f64,
-                                                ),
-                                            ),
-                                        );
-                                        let label: FrameLabelBox = FrameLabelBox {
-                                            center: at0,
-                                            axis: v(1.0f64, 0.0f64),
-                                            half_width: size * 1.65f64 + 1.5f64,
-                                            half_height: size * 0.75f64 + 1.0f64,
-                                            wall: false,
-                                        };
-                                        let arrow: FrameLabelBox = FrameLabelBox {
-                                            center: add(at0, mul(u, span * 0.5f64)),
-                                            axis: u,
-                                            half_width: span * 0.5f64,
-                                            half_height: 3.5f64,
-                                            wall: false,
-                                        };
-                                        if {
-                                            let place = &raw mut (*d).note_budget;
-                                            *place = (*place) - (1 + 2 * n);
-                                            *place
-                                        } < 0
-                                        {
-                                            return c;
-                                        }
-                                        if !note_inside(label, &raw mut ring)
-                                            || (span != 0.0 && !note_inside(arrow, &raw mut ring))
-                                        {
-                                            {
-                                                flip += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let mut hit: bool = false;
-                                        {
-                                            let (obstacles, budget) = (*d).obstacle_budget();
-                                            for &other in obstacles {
-                                                *budget -= 1;
-                                                if *budget <= 0 {
-                                                    return c;
-                                                }
-                                                if note_overlap(label, other)
-                                                    || (span != 0.0 && note_overlap(arrow, other))
-                                                {
-                                                    hit = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        if !hit {
-                                            if span != 0.0 {
-                                                note_obstacle(d, arrow);
-                                            }
-                                            return at0;
-                                        }
-                                    }
-                                    flip += 1;
-                                }
-                            }
-                        }
-                        j += 1;
+                let at = add(
+                    c,
+                    add(mul(u, f64::from(x * 16)), mul(perp(u), f64::from(y * 16))),
+                );
+                let label = FrameLabelBox {
+                    center: at,
+                    axis: v(1., 0.),
+                    half_width: size * 1.65 + 1.5,
+                    half_height: size * 0.75 + 1.,
+                    wall: false,
+                };
+                let arrow = FrameLabelBox {
+                    center: add(at, mul(u, span * 0.5)),
+                    axis: u,
+                    half_width: span * 0.5,
+                    half_height: 3.5,
+                    wall: false,
+                };
+                d.note_budget = d.note_budget.saturating_sub(work);
+                if d.note_budget < 0 {
+                    return c;
+                }
+                if !note_inside(label, ring) || (span != 0. && !note_inside(arrow, ring)) {
+                    continue;
+                }
+                let (obstacles, budget) = d.obstacle_budget();
+                let mut hit = false;
+                for &other in obstacles {
+                    *budget -= 1;
+                    if *budget <= 0 {
+                        return c;
+                    }
+                    if note_overlap(label, other) || (span != 0. && note_overlap(arrow, other)) {
+                        hit = true;
+                        break;
                     }
                 }
+                if !hit {
+                    if span != 0. {
+                        d.add_obstacle(arrow);
+                    }
+                    return at;
+                }
             }
-            i += 1;
         }
     }
-    return c;
+    c
 }
 
-unsafe fn pitch_arrow(d: *mut Draw, r: *mut Json, q: *mut V, n: i32, ink: u32, degrees: bool) {
-    if (n < 3
-        || fabs(ring_area(q, n)) < ((16 * 144) as f64)
-        || !get(r, c"dormerId".as_ptr().cast_mut()).is_null())
-    {
+unsafe fn pitch_arrow(d: *mut Draw, r: PlanRef<'_>, ring: &[V], ink: u32, degrees: bool) {
+    if ring.len() < 3 || outline_area(ring).abs() < 16. * 144. || !r.field(c"dormerId").is_null() {
         return;
     }
-    let u: V = unit(pt(r, c"up".as_ptr().cast_mut()));
-    // SAFETY: the caller supplies n ring points, read only during this draw.
-    let ring = raw_slice(q, n);
-    let mut c: V = ring_mean(ring);
-    if !inside(c, q, n) {
-        match ring_ear_anchor(ring, |p| inside(p, q, n)) {
-            Some(p) => c = p,
-            None => return,
-        }
+    let u = unit(r.point(c"up"));
+    let mut c = ring_mean(ring);
+    if !contains(ring, c) {
+        let Some(point) = ring_ear_anchor(ring, |p| contains(ring, p)) else {
+            return;
+        };
+        c = point;
     }
-    let pitch: f64 = num(r, c"pitch".as_ptr().cast_mut());
+    let pitch = r.num(c"pitch");
+
     let mut buf: [i8; 64] = [0; 64];
     if pitch < 0.01f64 {
         strcpy(&raw mut buf as *mut i8, c"FLAT".as_ptr().cast_mut());
@@ -5254,11 +5202,10 @@ unsafe fn pitch_arrow(d: *mut Draw, r: *mut Json, q: *mut V, n: i32, ink: u32, d
     }
     let px_height: i32 = px(clamp(7.0f64 * tool_zoom(), 8.0f64, 48.0f64));
     c = pitch_position(
-        d,
+        &mut *d,
         c,
         u,
-        q,
-        n,
+        ring,
         (px_height as f64) / fmax(0.001f64, tool_zoom()),
         ((if pitch < 0.01f64 { 0 } else { 33 }) as f64),
     );
@@ -5270,7 +5217,7 @@ unsafe fn pitch_arrow(d: *mut Draw, r: *mut Json, q: *mut V, n: i32, ink: u32, d
     let font: f64 = (px_height as f64) / fmax(0.001f64, tool_zoom());
     let gap: f64 = fmax(
         7.0f64,
-        font * (fabs(u.x) * paper_text_width(&raw mut buf as *mut i8, false, false) * 0.53f64
+        font * (fabs(u.x) * paper_width(fixed_cstr(&buf), false, false) * 0.53f64
             + fabs(u.y) * 0.65f64)
             + 1.5f64,
     );
@@ -5373,9 +5320,8 @@ pub unsafe extern "C" fn draw_roof_example(
                 if count(outline) < 256 && count(planes) < 256 {
                     pitch_arrow(
                         &raw mut d,
-                        plane,
-                        q.as_mut_ptr(),
-                        count(outline),
+                        PlanRef::from_raw(plane),
+                        vertex_prefix(&q, count(outline)),
                         ink,
                         degrees,
                     );
@@ -9133,365 +9079,294 @@ unsafe fn opening_symbols(d: *mut Draw, p: *mut Json, ops: *mut Json) {
     (*d).openings = false;
 }
 
-unsafe fn clear_caption(
-    box_: FrameLabelBox,
-    ring: *mut FrameNote,
-    nearby: *mut FrameLabelBox,
-    n: i32,
-) -> bool {
-    if !note_inside(box_, ring) {
-        return false;
+fn note_inside(box_: FrameLabelBox, ring: &[V]) -> bool {
+    if ring.is_empty() {
+        return true;
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if note_overlap(box_, *nearby.offset(i as isize)) {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    return true;
+    let u = mul(box_.axis, box_.half_width);
+    let n = mul(perp(box_.axis), box_.half_height);
+    [sub(box_.center, u), add(box_.center, u)]
+        .into_iter()
+        .all(|end| contains(ring, add(end, n)) && contains(ring, sub(end, n)))
 }
 
-/* Only move automatic labels. Use the same swing arcs and schedule marks
-for printing, picking and dragging. No coordinates are saved on redraw. */
-
-unsafe fn place_caption(
-    d: *mut Draw,
-    room: *mut Room,
-    anchor: *mut V,
+// Only move automatic labels. Use the same swing arcs and schedule marks
+// for printing, picking and dragging. No coordinates are saved on redraw.
+fn place_caption(
+    d: &Draw,
+    ring: &[V],
+    anchor: &mut V,
     angle: f64,
     width: f64,
     height: f64,
     fixed_size: bool,
 ) -> f64 {
-    let b: Bounds = room_bounds(room);
-    let half: V = mul(sub(b.hi, b.lo), 0.5f64);
-    let center: V = mul(add(b.lo, b.hi), 0.5f64);
-    let bounds0: FrameLabelBox = FrameLabelBox {
-        center: center,
-        axis: v(1.0f64, 0.0f64),
+    let b = ring_bounds(ring);
+    let half = mul(sub(b.hi, b.lo), 0.5);
+    let center = mul(add(b.lo, b.hi), 0.5);
+    let bounds = FrameLabelBox {
+        center,
+        axis: v(1., 0.),
         half_width: half.x,
         half_height: half.y,
         wall: false,
     };
-    let mut nearby: [FrameLabelBox; 128] = [FrameLabelBox::default(); 128];
-    let mut n: i32 = 0;
     // Spans 0..1 and 2..3 bound the two label passes tested here.
+    let mut nearby = [FrameLabelBox::default(); 128];
+    let mut n = 0;
     for k in [0, 2] {
-        for &other in (*d).obstacle_span((*d).spans[k], (*d).spans[k + 1]) {
-            if n as usize >= nearby.len() {
+        for &other in d.obstacle_span(d.spans[k], d.spans[k + 1]) {
+            if n == nearby.len() {
                 break;
             }
-            if note_overlap(bounds0, other) {
-                nearby[n as usize] = other;
+            if note_overlap(bounds, other) {
+                nearby[n] = other;
                 n += 1;
             }
         }
     }
-    let mut ring: FrameNote = FrameNote {
-        region: (*room).p,
-        points: (*room).n,
-        ..zeroed()
-    };
-    let mut box_: FrameLabelBox = FrameLabelBox {
+    let nearby = &nearby[..n];
+    let clear = |label| note_inside(label, ring) && !nearby.iter().any(|&o| note_overlap(label, o));
+    let mut label = FrameLabelBox {
         center: *anchor,
-        axis: rotate(v(1.0f64, 0.0f64), angle),
-        half_width: width * 0.5f64 + 1.5f64,
-        half_height: height * 0.5f64 + 1.0f64,
+        axis: rotate(v(1., 0.), angle),
+        half_width: width * 0.5 + 1.5,
+        half_height: height * 0.5 + 1.,
         wall: false,
     };
-    if clear_caption(
-        box_,
-        &raw mut ring,
-        &raw mut nearby as *mut FrameLabelBox,
-        n,
-    ) {
-        return 1.0f64;
+    if clear(label) {
+        return 1.;
     }
-    let mut chosen: V = *anchor;
-    let mut best: f64 = f64::INFINITY;
-    let mut scale: f64 = 1.0f64;
-    let mut budget: i32 = 500000;
-    'to_done: {
-        {
-            let mut k: i32 = 0;
-            'cycle3: while (k <= (if (fixed_size as i32) != 0 { 0 } else { 7 })) {
-                {
-                    let f: f64 = 1.0f64 - (k as f64) * 0.065f64;
-                    let loss: f64 = (1.0f64 - f) * fmax(24.0f64, width);
-                    if loss >= best {
-                        break 'cycle3;
-                    }
-                    box_.half_width = width * f * 0.5f64 + 1.5f64;
-                    box_.half_height = height * f * 0.5f64 + 1.0f64;
-                    {
-                        let mut i: i32 = -6i32;
-                        while i <= 6 {
-                            {
-                                {
-                                    let mut j: i32 = -6i32;
-                                    'cycle5: while j <= 6 {
-                                        {
-                                            let c: V = add(
-                                                center,
-                                                v(
-                                                    (half.x * (j as f64)) / 7.0f64,
-                                                    (half.y * (i as f64)) / 7.0f64,
-                                                ),
-                                            );
-                                            let cost: f64 = loss + dist(c, *anchor);
-                                            if cost >= best {
-                                                {
-                                                    j += 1;
-                                                    continue 'cycle5;
-                                                }
-                                            }
-                                            if {
-                                                let place = &raw mut budget;
-                                                *place = (*place) - (4 * (*room).n + n);
-                                                *place
-                                            } < 0
-                                            {
-                                                break 'to_done;
-                                            }
-                                            box_.center = c;
-                                            if !clear_caption(
-                                                box_,
-                                                &raw mut ring,
-                                                &raw mut nearby as *mut FrameLabelBox,
-                                                n,
-                                            ) {
-                                                {
-                                                    j += 1;
-                                                    continue 'cycle5;
-                                                }
-                                            }
-                                            best = cost;
-                                            chosen = c;
-                                            scale = f;
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
+    let mut chosen = *anchor;
+    let mut best = f64::INFINITY;
+    let mut scale = 1.;
+    let mut budget = 500_000usize;
+    let cost_per_check = ring.len().saturating_mul(4).saturating_add(n);
+    'sizes: for k in 0..=if fixed_size { 0 } else { 7 } {
+        let factor = 1. - f64::from(k) * 0.065;
+        let loss = (1. - factor) * width.max(24.);
+        if loss >= best {
+            break;
+        }
+        label.half_width = width * factor * 0.5 + 1.5;
+        label.half_height = height * factor * 0.5 + 1.;
+        for i in -6..=6 {
+            for j in -6..=6 {
+                let point = add(
+                    center,
+                    v(half.x * f64::from(j) / 7., half.y * f64::from(i) / 7.),
+                );
+                let cost = loss + dist(point, *anchor);
+                if cost >= best {
+                    continue;
                 }
-                k += 1;
+                let Some(left) = budget.checked_sub(cost_per_check) else {
+                    break 'sizes;
+                };
+                budget = left;
+                label.center = point;
+                if clear(label) {
+                    best = cost;
+                    chosen = point;
+                    scale = factor;
+                }
             }
         }
     }
-    (*anchor) = chosen;
-    return scale;
+    *anchor = chosen;
+    scale
 }
 
-unsafe fn room_back(tag: *mut Json) -> u32 {
-    let type_: *mut Json = get(
-        get(plan(), c"roomTypeEdits".as_ptr().cast_mut()),
-        text(tag, c"type".as_ptr().cast_mut()),
-    );
-    return color(
-        text(
-            if !get(tag, c"fill".as_ptr().cast_mut()).is_null() {
-                tag
+struct PlacedCaption<'a> {
+    lines: Vec<(CaptionLine<'a>, f64)>,
+    anchor: V,
+    angle: f64,
+    scale: f64,
+    width: f64,
+    height: f64,
+    automatic: bool,
+}
+
+fn layout_caption<'a>(
+    d: &Draw,
+    ring: &[V],
+    label: &'a CaptionText,
+    spec: PlanRef<'_>,
+) -> Option<PlacedCaption<'a>> {
+    let mut lines: Vec<_> = label
+        .lines()
+        .map(|line| {
+            let height = if line.part == CaptionPart::Name {
+                label.height
             } else {
-                type_
-            },
-            c"fill".as_ptr().cast_mut(),
-        ),
-        16513783u32,
-    );
+                label.height * 0.72
+            };
+            (line, height)
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let size = ring_dimensions(ring);
+    let automatic = spec.field(c"x").is_null() && spec.field(c"y").is_null();
+    let fixed_size = !spec.field(c"size").is_null();
+    let angle = (spec.num(c"angle") % 360.) * std::f64::consts::PI / 180.;
+    let mut anchor = label.anchor;
+    let (width, height, mut scale) = loop {
+        let mut height = 0.;
+        let mut width = 0_f64;
+        for &(line, size) in &lines {
+            height += size * 1.35;
+            let bold = line.part == CaptionPart::Name;
+            width = width.max(paper_width(line.text, bold, false) * size * 1.04);
+        }
+        let fit = if automatic && !fixed_size {
+            1_f64.min((size.x * 0.92 / width.max(1.)).min(size.y * 0.9 / height))
+        } else {
+            1.
+        };
+        if fit >= 0.55 || lines.len() == 1 {
+            break (width, height, fit.max(0.55));
+        }
+        lines.pop();
+    };
+    if automatic && ring.len() >= 3 {
+        scale *= place_caption(
+            d,
+            ring,
+            &mut anchor,
+            angle,
+            width * scale,
+            height * scale,
+            fixed_size,
+        );
+    }
+    Some(PlacedCaption {
+        lines,
+        anchor,
+        angle,
+        scale,
+        width: width * scale,
+        height: height * scale,
+        automatic,
+    })
+}
+
+fn room_color(plan: PlanRef<'_>, tag: PlanRef<'_>) -> u32 {
+    let source = if tag.field(c"fill").is_null() {
+        plan.field(c"roomTypeEdits").field(tag.text(c"type"))
+    } else {
+        tag
+    };
+    parse_color(source.text(c"fill").to_bytes(), true).unwrap_or(16513783)
 }
 
 unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
-    if (*room).area < 288.0f64 {
+    // SAFETY: the draw pass owns the detected room and its corners. Read
+    // the layout and style before issuing any drawing commands.
+    let Some(room) = (unsafe { room.as_ref() }) else {
+        return;
+    };
+    if room.area < 288. {
         return;
     }
-    let mut label: RoomCaption = RoomCaption::default();
-    room_caption_lines(room, false, &raw mut label);
-    let mut n: i32 = label.n;
-    if n == 0 {
+    let tag = room.tag;
+    let ring = unsafe { room_corners(room) };
+    let label = unsafe { caption_text(room, ring, false) };
+    let spec = unsafe { PlanRef::from_raw(tag) }.field(c"labelSpec");
+    let Some(placed) = layout_caption(unsafe { &*d }, ring, &label, spec) else {
         return;
-    }
-    let tag: *mut Json = (*room).tag;
-    let spec: *mut Json = get(tag, c"labelSpec".as_ptr().cast_mut());
-    let lines: *mut *mut i8 = &raw mut label.lines as *mut *mut i8;
-    let size: V = room_dimensions(room);
-    let mut anchor: V = label.anchor;
-    let mut sizes: [f64; 12] = [0.0; 12];
-    let height: f64 = label.height;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            sizes[i as usize] = if i < label.names {
-                height
-            } else {
-                (height * 0.72f64)
-            };
-            i += 1;
-        }
-    }
-    let mut total: f64 = 0.0;
-    let mut span: f64 = 0.0;
-    let mut scale: f64 = 0.0;
-    'cycle2: loop {
-        total = {
-            let value = 0.0f64;
-            span = value;
-            value
-        };
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    total += sizes[i as usize] * 1.35f64;
-                    span = fmax(
-                        span,
-                        (paper_text_width(*lines.offset(i as isize), i < label.names, false)
-                            * sizes[i as usize]
-                            * 1.04f64),
-                    );
-                }
-                i += 1;
-            }
-        }
-        scale = fmin(
-            1.0f64,
-            fmin(
-                (size.x * 0.92f64) / fmax(1.0f64, span),
-                (size.y * 0.9f64) / total,
-            ),
-        );
-        if !get(spec, c"x".as_ptr().cast_mut()).is_null()
-            || !get(spec, c"y".as_ptr().cast_mut()).is_null()
-            || !get(spec, c"size".as_ptr().cast_mut()).is_null()
-        {
-            scale = 1.0f64;
-        }
-        if scale >= 0.55f64 || n == 1 {
-            break 'cycle2;
-        }
-        n -= 1;
-    }
-    scale = fmax(0.55f64, scale);
-    let angle: f64 =
-        (fmod(num(spec, c"angle".as_ptr().cast_mut()), 360.0f64) * 3.141592653589793f64) / 180.0f64;
-    if get(spec, c"x".as_ptr().cast_mut()).is_null()
-        && get(spec, c"y".as_ptr().cast_mut()).is_null()
-        && (*room).n >= 3
-    {
-        scale *= place_caption(
-            d,
-            room,
-            &raw mut anchor,
-            angle,
-            span * scale,
-            total * scale,
-            (get(spec, c"size".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
-        );
-    }
-    (*d).label_anchor = anchor;
-    (*d).label_size = height * scale;
-    span *= scale;
-    total *= scale;
-    owner_layer(d, tag, c"room-labels".as_ptr().cast_mut());
-    let mut mask: bool = false;
-    if ((*d).has_roof as i32) != 0
-        && !(*d).dc.is_null()
-        && get(spec, c"x".as_ptr().cast_mut()).is_null()
-        && get(spec, c"y".as_ptr().cast_mut()).is_null()
-        && (*text(spec, c"fill".as_ptr().cast_mut())) == 0
-    {
-        let box_: FrameLabelBox = FrameLabelBox {
+    };
+    let PlacedCaption {
+        lines,
+        anchor,
+        angle,
+        scale,
+        width,
+        height,
+        automatic,
+    } = placed;
+    let border = spec.flag(c"border");
+    let fill = spec.text(c"fill");
+    let has_fill = !fill.is_empty();
+    let mut back = if has_fill {
+        rgb(parse_color(fill.to_bytes(), true).unwrap_or(0xffffff))
+    } else {
+        u32::MAX
+    };
+    let mask = {
+        let draw = unsafe { &mut *d };
+        draw.label_anchor = anchor;
+        draw.label_size = label.height * scale;
+        let bounds = FrameLabelBox {
             center: anchor,
-            axis: rotate(v(1.0f64, 0.0f64), angle),
-            half_width: span * 0.5f64,
-            half_height: total * 0.5f64,
+            axis: rotate(v(1., 0.), angle),
+            half_width: width * 0.5,
+            half_height: height * 0.5,
             wall: false,
         };
-        if (*d)
-            .obstacle_span((*d).roof_start, (*d).roof_end)
-            .iter()
-            .any(|&o| note_overlap(box_, o))
-        {
-            mask = true;
-        }
-    }
-    if (flag(spec, c"border".as_ptr().cast_mut()) as i32) != 0
-        || (*text(spec, c"fill".as_ptr().cast_mut()) as i32) != 0
-        || (mask as i32) != 0
-    {
-        let mut corners: [V; 4] = [V::default(); 4];
-        footprint(
-            anchor,
-            angle,
-            span + 6.0f64,
-            total + 3.0f64,
-            &raw mut corners as *mut V,
-        );
-        let mut back: u32 = if (*text(spec, c"fill".as_ptr().cast_mut()) as i32) != 0 {
-            rgb(color(text(spec, c"fill".as_ptr().cast_mut()), 16777215u32))
-        } else {
-            4294967295u32
-        };
+        draw.has_roof
+            && !draw.dc.is_null()
+            && automatic
+            && !has_fill
+            && draw
+                .obstacle_span(draw.roof_start, draw.roof_end)
+                .iter()
+                .any(|&o| note_overlap(bounds, o))
+    };
+    // SAFETY: the live plan and tag belong to this drawing. No borrowed
+    // style string or geometry is needed after the layer switch.
+    unsafe {
         if mask {
-            back = if (visible(plan(), c"rooms".as_ptr().cast_mut(), false) as i32) != 0 {
-                rgb(room_back(tag))
+            back = if visible(plan(), c"rooms".as_ptr().cast_mut(), false) {
+                rgb(room_color(
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(tag),
+                ))
             } else {
                 PALETTE.get().background
             };
         }
-        path(
-            d,
-            &corners,
-            true,
-            (if (flag(spec, c"border".as_ptr().cast_mut()) as i32) != 0 {
-                ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16))
-            } else {
-                4294967295u32
-            }),
-            back,
-            1,
-        );
-    }
-    let mut y: f64 = (-total) * 0.5f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                owner_layer(
-                    d,
-                    tag,
-                    if (*lines.offset(i as isize)) == (&raw mut label.measure as *mut i8) {
-                        c"room-dims".as_ptr().cast_mut()
-                    } else {
-                        c"room-labels".as_ptr().cast_mut()
-                    },
-                );
-                let h0: f64 = sizes[i as usize] * scale;
-                let pos: V = add(anchor, rotate(v(0.0f64, y + h0 * 0.675f64), angle));
-                styled_caption(
-                    d,
-                    pos,
-                    *lines.offset(i as isize),
-                    px(clamp(h0 * tool_zoom(), 3.0f64, 512.0f64)),
-                    if i < label.names {
-                        rgb(2959908u32)
-                    } else {
-                        rgb(5985350u32)
-                    },
-                    angle,
-                    i < label.names,
-                    false,
-                    false,
-                );
-                y += h0 * 1.35f64;
-            }
-            i += 1;
+        owner_layer(d, tag, c"room-labels".as_ptr().cast_mut());
+        if border || has_fill || mask {
+            let corners = footprint_points(anchor, angle, width + 6., height + 3.);
+            path(
+                d,
+                &corners,
+                true,
+                if border { rgb(0x2b2a26) } else { u32::MAX },
+                back,
+                1,
+            );
         }
+    }
+    let mut y = -height * 0.5;
+    for (line, size) in lines {
+        let layer = if line.part == CaptionPart::Dimensions {
+            c"room-dims"
+        } else {
+            c"room-labels"
+        };
+        let bold = line.part == CaptionPart::Name;
+        let h = size * scale;
+        let pos = add(anchor, rotate(v(0., y + h * 0.675), angle));
+        let ink = rgb(if bold { 2959908 } else { 5985350 });
+        // SAFETY: drawing borrows the caption for the duration of the call.
+        unsafe {
+            owner_layer(d, tag, layer.as_ptr().cast_mut());
+            styled_caption(
+                d,
+                pos,
+                line.text.as_ptr().cast_mut(),
+                px(clamp(h * tool_zoom(), 3., 512.)),
+                ink,
+                angle,
+                bold,
+                false,
+                false,
+            );
+        }
+        y += h * 1.35;
     }
 }
 
@@ -9885,132 +9760,115 @@ pub extern "C" fn note_overlap(a: FrameLabelBox, b: FrameLabelBox) -> bool {
         && !note_axis_gap(a, b, perp(b.axis));
 }
 
-unsafe fn note_inside(box_: FrameLabelBox, note: *mut FrameNote) -> bool {
-    if (*note).points == 0 {
-        return true;
-    }
-    let u: V = mul(box_.axis, box_.half_width);
-    let n: V = mul(perp(box_.axis), box_.half_height);
-    {
-        let mut i: i32 = -1i32;
-        while i <= 1 {
-            {
-                let end: V = add(box_.center, mul(u, i as f64));
-                if !inside(add(end, n), (*note).region, (*note).points)
-                    || !inside(sub(end, n), (*note).region, (*note).points)
-                {
-                    return false;
-                }
-            }
-            i += 2;
-        }
-    }
-    return true;
-}
-
 fn note_offset(zoom: f64) -> f64 {
     return 6.0f64 + (round(clamp(5.5f64 * zoom, 10.0f64, 32.0f64)) * 0.65f64) / zoom;
 }
 
-unsafe fn note_boxes(note: *mut FrameNote, at0: V, zoom: f64, out: *mut FrameLabelBox) {
-    let u: V = unit((*note).u);
-    let axis: V = rotate(v(1.0f64, 0.0f64), upright_angle(u));
-    let size: f64 = round(clamp(5.5f64 * zoom, 10.0f64, 32.0f64)) / zoom;
-    (*out.offset(0isize)) = FrameLabelBox {
-        center: at0,
-        axis: u,
-        half_width: (*note).length * 0.5f64,
-        half_height: 4.0f64,
-        wall: false,
-    };
-    (*out.offset(1isize)) = FrameLabelBox {
-        center: sub(at0, mul(perp(axis), note_offset(zoom))),
-        axis: axis,
-        half_width: (strlen(&raw mut (*note).label as *mut i8) as f64) * size * 0.28f64 + 1.5f64,
-        half_height: size * 0.68f64 + 1.5f64,
-        wall: false,
-    };
+fn note_boxes(note: &FrameNote, at: V, zoom: f64) -> [FrameLabelBox; 2] {
+    let u = unit(note.u);
+    let axis = rotate(v(1., 0.), upright_angle(u));
+    let size = round(clamp(5.5 * zoom, 10., 32.)) / zoom;
+    [
+        FrameLabelBox {
+            center: at,
+            axis: u,
+            half_width: note.length * 0.5,
+            half_height: 4.,
+            wall: false,
+        },
+        FrameLabelBox {
+            center: sub(at, mul(perp(axis), note_offset(zoom))),
+            axis,
+            half_width: fixed_cstr(&note.label).count_bytes() as f64 * size * 0.28 + 1.5,
+            half_height: size * 0.68 + 1.5,
+            wall: false,
+        },
+    ]
 }
 
+fn frame_position(
+    note: &FrameNote,
+    ring: &[V],
+    obstacles: &[FrameLabelBox],
+    zoom: f64,
+    budget: &mut i32,
+) -> (V, [FrameLabelBox; 2]) {
+    let axis = unit(note.u);
+    let zoom = zoom.max(0.001);
+    let mut fallback = None;
+    let work = i32::try_from(ring.len())
+        .unwrap_or(i32::MAX)
+        .saturating_add(1);
+    'search: for along in [0., 0.3, -0.3, 0.6, -0.6] {
+        for step in [0, 1, -1, 2, -2, 3, -3, 4, -4] {
+            if *budget <= 0 {
+                break 'search;
+            }
+            let pos = add(
+                note.pos,
+                add(
+                    mul(axis, along * note.length),
+                    mul(perp(axis), f64::from(step * 16)),
+                ),
+            );
+            let [line, label] = note_boxes(note, pos, zoom);
+            *budget = budget.saturating_sub(work);
+            if !note_inside(line, ring) || !note_inside(label, ring) {
+                continue;
+            }
+            fallback.get_or_insert(pos);
+            let mut hit = false;
+            for &other in obstacles {
+                *budget -= 1;
+                if *budget <= 0 {
+                    break 'search;
+                }
+                if note_overlap(other, label) || (!other.wall && note_overlap(other, line)) {
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                return (pos, [line, label]);
+            }
+        }
+    }
+    let pos = fallback.unwrap_or(note.pos);
+    (pos, note_boxes(note, pos, zoom))
+}
+
+/// # Safety
+/// The note and counted arrays must remain readable. Supply a writable
+/// budget and two output boxes, separate from the inputs and each other.
 #[no_mangle]
 pub unsafe extern "C" fn frame_note_position(
     note: *mut FrameNote,
     obstacles: *mut FrameLabelBox,
-    count0: i32,
-    mut zoom: f64,
+    count: i32,
+    zoom: f64,
     budget: *mut i32,
     boxes: *mut FrameLabelBox,
 ) -> V {
-    static ALONG0: [f64; 5] = [0.0f64, 0.3f64, -0.3f64, 0.6f64, -0.6f64];
-    static STEPS: [i32; 9] = [0, 1, -1i32, 2, -2i32, 3, -3i32, 4, -4i32];
-    // SAFETY: the caller passes `count0` boxes that stay unchanged during the search.
-    let obstacles = unsafe { raw_slice(obstacles, count0) };
-    let axis: V = unit((*note).u);
-    let mut fallback: V = (*note).pos;
-    let mut found: bool = false;
-    zoom = fmax(0.001f64, zoom);
-    'to_done: {
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[f64; 5]>() / size_of::<f64>()) as i32)) {
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while (j < ((size_of::<[i32; 9]>() / size_of::<i32>()) as i32)) {
-                        {
-                            if (*budget) <= 0 {
-                                break 'to_done;
-                            }
-                            let c: V = add(
-                                (*note).pos,
-                                add(
-                                    mul(axis, ALONG0[i as usize] * (*note).length),
-                                    mul(perp(axis), (STEPS[j as usize] * 16) as f64),
-                                ),
-                            );
-                            note_boxes(note, c, zoom, boxes);
-                            *budget -= 1 + (*note).points;
-                            if !note_inside(*boxes.offset(0isize), note)
-                                || !note_inside(*boxes.offset(1isize), note)
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !found {
-                                fallback = c;
-                                found = true;
-                            }
-                            let (line, label) = (*boxes, *boxes.add(1));
-                            let mut hit: bool = false;
-                            for &other in obstacles {
-                                *budget -= 1;
-                                if *budget <= 0 {
-                                    break 'to_done;
-                                }
-                                if note_overlap(other, label)
-                                    || (!other.wall && note_overlap(other, line))
-                                {
-                                    hit = true;
-                                    break;
-                                }
-                            }
-                            if !hit {
-                                return c;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                i += 1;
-            }
-        }
+    if note.is_null() || budget.is_null() || boxes.is_null() {
+        return V::default();
     }
-    note_boxes(note, fallback, zoom, boxes);
-    return fallback;
+    // SAFETY: borrow both arrays for the calculation only. The pair is
+    // completely initialized before the caller's output is written.
+    unsafe {
+        let note = &*note;
+        let (pos, pair) = frame_position(
+            note,
+            raw_slice(note.region, note.points),
+            raw_slice(obstacles, count),
+            zoom,
+            &mut *budget,
+        );
+        boxes.cast::<[FrameLabelBox; 2]>().write(pair);
+        pos
+    }
 }
 
-unsafe fn framing_arrow(d: *mut Draw, a: V, b: V, text0: *mut i8, group: i32, ink: u32) {
+unsafe fn framing_arrow(d: *mut Draw, a: V, b: V, text0: &std::ffi::CStr, group: i32, ink: u32) {
     let u: V = unit(sub(b, a));
     let angle: f64 = upright_angle(u);
     if group == FRAME_CEILING {
@@ -10031,7 +9889,17 @@ unsafe fn framing_arrow(d: *mut Draw, a: V, b: V, text0: *mut i8, group: i32, in
         mul(add(a, b), 0.5f64),
         rotate(v(0.0f64, -note_offset(tool_zoom())), angle),
     );
-    styled_caption(d, pos, text0, font, ink, angle, false, false, true);
+    styled_caption(
+        d,
+        pos,
+        text0.as_ptr().cast_mut(),
+        font,
+        ink,
+        angle,
+        false,
+        false,
+        true,
+    );
 }
 
 unsafe fn frame_line_plan(d: *mut Draw, line: *mut Json, labels: bool) {
@@ -10103,11 +9971,7 @@ unsafe fn frame_line_plan(d: *mut Draw, line: *mut Json, labels: bool) {
             d,
             a,
             b,
-            if (labels as i32) != 0 {
-                (&raw mut label as *mut i8)
-            } else {
-                c"".as_ptr().cast_mut()
-            },
+            if labels { fixed_cstr(&label) } else { c"" },
             FRAME_FLOOR,
             ink,
         );
@@ -10382,44 +10246,27 @@ unsafe fn framing_plan(d: *mut Draw) {
                     i += 1;
                 }
             }
-            {
-                let mut pass: i32 = 0;
-                while pass < 2 {
-                    {
-                        let mut i: i32 = 0;
-                        'cycle5: while i < f.count {
-                            {
-                                let note: *mut FrameNote = f.notes.offset(i as isize);
-                                if (((*note).group == FRAME_ROOF) as i32) != ((pass == 0) as i32) {
-                                    {
-                                        i += 1;
-                                        continue 'cycle5;
-                                    }
-                                }
-                                let arm: V = mul((*note).u, (*note).length * 0.5f64);
-                                let mut boxes: [FrameLabelBox; 2] = [FrameLabelBox::default(); 2];
-                                let pos: V = frame_note_position(
-                                    note,
-                                    (*d).obstacles.as_mut_ptr(),
-                                    (*d).obstacles.len() as i32,
-                                    tool_zoom(),
-                                    &raw mut (*d).note_budget,
-                                    &raw mut boxes as *mut FrameLabelBox,
-                                );
-                                note_obstacle(d, boxes[0]);
-                                framing_arrow(
-                                    d,
-                                    sub(pos, arm),
-                                    add(pos, arm),
-                                    &raw mut (*note).label as *mut i8,
-                                    (*note).group,
-                                    rgb(6044188u32),
-                                );
-                            }
-                            i += 1;
-                        }
+            // SAFETY: the frame owns these notes and their regions until
+            // free_frame below. Drawing only changes the obstacle collection.
+            let notes = raw_slice(f.notes, f.count);
+            for roof in [true, false] {
+                for note in notes {
+                    if (note.group == FRAME_ROOF) != roof {
+                        continue;
                     }
-                    pass += 1;
+                    let arm = mul(note.u, note.length * 0.5);
+                    let ring = raw_slice(note.region, note.points);
+                    let (obstacles, budget) = (*d).obstacle_budget();
+                    let (pos, boxes) = frame_position(note, ring, obstacles, tool_zoom(), budget);
+                    (*d).add_obstacle(boxes[0]);
+                    framing_arrow(
+                        d,
+                        sub(pos, arm),
+                        add(pos, arm),
+                        fixed_cstr(&note.label),
+                        note.group,
+                        rgb(6044188),
+                    );
                 }
             }
         }
@@ -12381,7 +12228,8 @@ unsafe fn draw_all(d: *mut Draw) {
                         }
                     }
                     owner_layer(d, r.tag, c"rooms".as_ptr().cast_mut());
-                    let mut shade: u32 = room_back(r.tag);
+                    let mut shade: u32 =
+                        room_color(PlanRef::from_raw(plan()), PlanRef::from_raw(r.tag));
                     if app().tool.get() == PAINT_TOOL && !app().printing.get() {
                         let slot: *mut i8 = if (is(
                             get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
@@ -13019,9 +12867,8 @@ unsafe fn draw_all(d: *mut Draw) {
                     let mut q = points(pts);
                     pitch_arrow(
                         d,
-                        r,
-                        q.as_mut_ptr(),
-                        count(pts),
+                        PlanRef::from_raw(r),
+                        vertex_prefix(&q, count(pts)),
                         ((((77u8 as i32) | (((91u8 as u16) as i32) << 8)) as u32)
                             | ((120u8 as u32) << 16)),
                         flag(settings(plan()), c"roofPitchDegrees".as_ptr().cast_mut()),

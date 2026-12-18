@@ -277,6 +277,59 @@ impl Drop for SavedDc {
     }
 }
 
+/// A GDI object created on this thread, never a borrowed stock object.
+/// Drop any DC selections before releasing their owners.
+pub(crate) struct DrawingObject(NonNull<c_void>);
+
+impl DrawingObject {
+    pub(crate) fn ui_font(
+        height: i32,
+        weight: i32,
+        italic: bool,
+        underline: bool,
+        quality: u32,
+    ) -> Option<Self> {
+        // SAFETY: the face name is static and the other arguments are scalar.
+        NonNull::new(unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                weight,
+                u32::from(italic),
+                u32::from(underline),
+                0,
+                1,
+                0,
+                0,
+                quality,
+                0,
+                wide_ptr!("Segoe UI"),
+            )
+        })
+        .map(Self)
+    }
+
+    pub(crate) fn solid_pen(width: i32, color: u32) -> Option<Self> {
+        // SAFETY: CreatePen returns either null or a new caller-owned pen.
+        NonNull::new(unsafe { CreatePen(0, width, color) }).map(Self)
+    }
+
+    pub(crate) fn raw(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for DrawingObject {
+    fn drop(&mut self) {
+        // SAFETY: each constructor takes unique ownership of a new handle.
+        unsafe {
+            DeleteObject(self.raw());
+        }
+    }
+}
+
 pub(crate) struct MemoryDc(NonNull<c_void>);
 
 impl MemoryDc {
