@@ -796,6 +796,80 @@ pub unsafe extern "C" fn terrain_inside(f: *mut TerrainField, at0: V) -> bool {
     yes
 }
 
+/// One owned terrain reference. Rendering needs the exact surface shown by
+/// the editor, which can differ from recomputing a frozen survey. Never
+/// let a render thread share its caches or its non-atomic reference count.
+pub(crate) struct RenderTerrain(std::ptr::NonNull<TerrainField>);
+
+impl RenderTerrain {
+    /// # Safety
+    /// Capture on the editor thread from its current, live plan.
+    pub(crate) unsafe fn capture(plan: *mut Json) -> Option<Self> {
+        let field = Self(std::ptr::NonNull::new(unsafe { terrain_field(plan) })?);
+        // SAFETY: terrain_field gave us a retained reference. No callbacks
+        // can run while we read it. A fresh uncached field is already unique.
+        if unsafe { field.0.as_ref().refs } == 1 {
+            return Some(field);
+        }
+        Some(field.independent())
+    }
+
+    fn independent(&self) -> Self {
+        // SAFETY: only capture constructs this owner, from terrain_compute
+        // or the editor cache. All three allocations live through this copy.
+        let (source, heights, rings, perimeter) = unsafe {
+            let source = self.0.as_ref();
+            (
+                source,
+                terrain_heights(source).to_vec().into_boxed_slice(),
+                PlanRef::from_raw(source.rings).duplicate(),
+                PlanRef::from_raw(source.perimeter).duplicate(),
+            )
+        };
+        // Copy profiles iteratively, preserving the order used for roads
+        // with matching IDs. Contours are derived lazily by the new owner.
+        let mut bands = None;
+        let mut tail = &mut bands;
+        // SAFETY: the band chain belongs to this same live field.
+        let mut current = unsafe { source.bands.cast::<TerrainBand>().as_ref() };
+        while let Some(item) = current {
+            let copy = tail.insert(Box::new(TerrainBand {
+                next: None,
+                id: item.id.clone(),
+                points: item.points.clone(),
+                ds: item.ds,
+                z: item.z.clone(),
+            }));
+            tail = &mut copy.next;
+            current = item.next.as_deref();
+        }
+        let field = Box::new(TerrainField {
+            z: Box::into_raw(heights).cast(),
+            rings: rings.map_or(null_mut(), crate::json::Owned::into_raw),
+            perimeter: perimeter.map_or(null_mut(), crate::json::Owned::into_raw),
+            refs: 1,
+            contours: null_mut(),
+            bands: bands.map_or(null_mut(), Box::into_raw).cast(),
+            ..*source
+        });
+        Self(std::ptr::NonNull::new(Box::into_raw(field)).expect("boxed terrain"))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut TerrainField {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for RenderTerrain {
+    fn drop(&mut self) {
+        // SAFETY: exactly one retained reference, with the same allocation
+        // layout and ownership as terrain_compute, including all caches.
+        unsafe {
+            terrain_free(self.as_ptr());
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn terrain_free(field: *mut TerrainField) {
     if field.is_null() {
@@ -2276,10 +2350,18 @@ mod tests {
             bands: bands.map_or(null_mut(), Box::into_raw).cast(),
             band_samples: 0,
         }));
+        let held = RenderTerrain(std::ptr::NonNull::new(field).unwrap());
+        let snapshot = held.independent();
+        // SAFETY: one test reference plus held, with a separately owned
+        // snapshot. No render pointer aliases either the grid or a band.
         unsafe {
-            terrain_free(field);
+            assert_eq!((*snapshot.as_ptr()).refs, 1);
+            assert_ne!((*snapshot.as_ptr()).bands, (*field).bands);
+            assert_ne!((*snapshot.as_ptr()).z, (*field).z);
+            std::mem::drop(held);
             assert_eq!(terrain_value(field, v(3.0, 3.0)), 2.5);
             terrain_free(field);
+            assert_eq!(terrain_value(snapshot.as_ptr(), v(3.0, 3.0)), 2.5);
         }
     }
 }

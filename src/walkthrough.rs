@@ -837,7 +837,7 @@ pub unsafe extern "C" fn walk_key_at(
 
 // A running path retains only numeric samples and camera settings. The
 // control points in the drawing can disappear while a timer is pending.
-struct Playback {
+pub(crate) struct Playback {
     points: Vec<V>,
     along: Vec<f64>,
     feet: Vec<f64>,
@@ -854,6 +854,32 @@ struct Playback {
 }
 
 impl Playback {
+    /// # Safety
+    /// Supply a live plan and walkthrough for the synchronous height query.
+    /// No references or pointers into either tree survive the return.
+    pub(crate) unsafe fn prepare(
+        plan: *mut Json,
+        walk: *mut Json,
+        speed: f64,
+        repeating: bool,
+    ) -> Option<Self> {
+        let path = PlanRef::from_raw(walk);
+        let mut trace = Trace::default();
+        if !trace.build(path) {
+            return None;
+        }
+        let shot = Shot::read(PlanRef::from_raw(plan), path);
+        let feet = walk_heights(plan, walk, &trace.points);
+        Some(Self::new(trace, feet, shot, speed, repeating))
+    }
+
+    pub(crate) fn duration(&self) -> f64 {
+        self.duration
+    }
+    pub(crate) fn closed(&self) -> bool {
+        self.closed
+    }
+
     fn new(trace: Trace<'_>, feet: Vec<f64>, shot: Shot, speed: f64, repeating: bool) -> Self {
         // Trace::build leaves the legacy key.point fields null. Only the
         // path_curve ABI adapter attaches pointers to editable control points.
@@ -882,6 +908,11 @@ impl Playback {
         if end && self.repeating {
             self.elapsed %= self.duration;
         }
+        let (eye, target) = self.at_time(self.elapsed, dt);
+        (eye, target, end && !self.repeating)
+    }
+
+    pub(crate) fn at_time(&mut self, time: f64, dt: f64) -> (V3, V3) {
         let course = Course {
             points: &self.points,
             along: &self.along,
@@ -891,8 +922,7 @@ impl Playback {
             duration: self.duration,
             closed: self.closed,
         };
-        let (eye, target) = course.pose(&self.shot, &mut self.heading, self.elapsed, dt);
-        (eye, target, end && !self.repeating)
+        course.pose(&self.shot, &mut self.heading, time, dt)
     }
 }
 
@@ -958,14 +988,10 @@ pub unsafe extern "C" fn walk_play(walk: *mut Json, loop_: bool, speed: f64) -> 
     if STARTING.get() {
         return false;
     }
-    let path = PlanRef::from_raw(walk);
-    let mut trace = Trace::default();
-    if !trace.build(path) {
+    let Some(mut play) = Playback::prepare(plan(), walk, speed, loop_) else {
         return false;
-    }
-    let shot = Shot::read(PlanRef::from_raw(plan()), path);
-    let feet = walk_heights(plan(), walk, &trace.points);
-    let mut play = Playback::new(trace, feet, shot, speed, loop_);
+    };
+    let path = PlanRef::from_raw(walk);
     let name = path.text(c"name").to_owned();
     let level = path.text(c"levelId").to_owned();
     let fov = clamp(
@@ -1866,6 +1892,56 @@ mod tests {
         assert_eq!(pick(f64::NEG_INFINITY, 14.0), Some(12.0));
         assert_eq!(pick(13.0, 39.0), None);
         assert_eq!(pick(12.0, 12.0), Some(12.0));
+    }
+
+    #[test]
+    fn movie_poses_match_the_native_route_before_and_after_turns() {
+        let mut frames = Vec::new();
+        let mut playback = {
+            let plan = Doc::new("{}");
+            let path = Doc::new(
+                r#"{"speed":90,"points":[{"x":0,"y":0},{"x":60,"y":0,"key":{"pause":0.3,"eyeHeight":74}},{"x":60,"y":80}]}"#,
+            );
+            // SAFETY: both source trees live until the ABI route is released.
+            // The Rust playback below must survive independently.
+            unsafe {
+                let mut native = Route::default();
+                assert!(path_curve(path.0, &mut native));
+                route_heights(plan.0, path.0, &mut native);
+                let playback = Playback::prepare(plan.0, path.0, 1., false).unwrap();
+                close(playback.duration(), native.duration);
+                assert_eq!(playback.closed(), native.closed);
+                for i in 0..=60 {
+                    let t = native.duration * f64::from(i) / 60.;
+                    let (mut eye, mut target) = (V3::default(), V3::default());
+                    route_pose(
+                        plan.0,
+                        path.0,
+                        &mut native,
+                        t,
+                        1. / 30.,
+                        &mut eye,
+                        &mut target,
+                    );
+                    frames.push((t, eye, target));
+                }
+                release_route(&mut native);
+                playback
+            }
+        };
+        for (time, eye, target) in frames {
+            let (a, b) = playback.at_time(time, 1. / 30.);
+            for (x, y) in [
+                (a.x, eye.x),
+                (a.y, eye.y),
+                (a.z, eye.z),
+                (b.x, target.x),
+                (b.y, target.y),
+                (b.z, target.z),
+            ] {
+                close(x, y);
+            }
+        }
     }
 
     #[test]

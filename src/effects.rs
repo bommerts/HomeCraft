@@ -529,18 +529,18 @@ pub unsafe extern "C" fn sky_color(s: *mut Sky, ray: V3, u: f64, v0: f64) -> V3 
 
 /// # Safety
 /// `o` must be null or a live JSON tree.
+pub(crate) fn tone_mapping(options: PlanRef<'_>) -> i32 {
+    match options.text(c"toneMapping").to_bytes() {
+        b"hable" => 1,
+        b"agx" => 2,
+        b"neutral" => 3,
+        _ => 0,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn film_type(o: *mut Json) -> i32 {
-    let tone = |name: *mut i8| is(o, c"toneMapping".as_ptr().cast_mut(), name);
-    if tone(c"hable".as_ptr().cast_mut()) {
-        1
-    } else if tone(c"agx".as_ptr().cast_mut()) {
-        2
-    } else if tone(c"neutral".as_ptr().cast_mut()) {
-        3
-    } else {
-        0
-    }
+    tone_mapping(PlanRef::from_raw(o))
 }
 
 fn hable(x: f64) -> f64 {

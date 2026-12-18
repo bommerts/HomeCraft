@@ -1,6 +1,8 @@
 use crate::effects::{active_processors, film_response, zero_buffer, SkyShade};
+use crate::json::Owned;
 use crate::*;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::slice::ChunksExactMut;
 use std::sync::{
     atomic::{AtomicI32, Ordering},
@@ -45,12 +47,12 @@ fn tint(a: V3, b: V3) -> V3 {
     }
 }
 
-unsafe fn vector3(j: *mut Json) -> V3 {
-    return V3 {
-        x: num(j, c"x".as_ptr().cast_mut()),
-        y: num(j, c"y".as_ptr().cast_mut()),
-        z: num(j, c"z".as_ptr().cast_mut()),
-    };
+fn vector3(j: PlanRef<'_>) -> V3 {
+    V3 {
+        x: j.num(c"x"),
+        y: j.num(c"y"),
+        z: j.num(c"z"),
+    }
 }
 
 fn component(a: V3, k: i32) -> f64 {
@@ -282,34 +284,31 @@ struct Job {
     denoising: bool,
     path: Vec<u16>,
     inputs: SceneInputs,
-    options: *mut Json,
-    walk: *mut Json,
-    model: *mut Json,
-    camera: *mut Json,
-    render: *mut Json,
-    ground: *mut TerrainField,
+    options: Owned,
+    walk: Option<Owned>,
+    model: Owned,
+    camera: Owned,
+    render: Owned,
+    ground: Option<RenderTerrain>,
 }
-// SAFETY: the model, camera, render options, sky and materials belong to this
-// job. The terrain is only read, and its reference count only changes on the
-// interface thread, which gets the job back from its worker before dropping it.
-// The path, options and route belong to the job. The only shared resource in
-// inputs is the immutable catalog, which outlives all jobs. The synchronous
-// media dialog joins its worker before returning, and desktop shutdown joins
-// the live preview before releasing the catalog.
+// SAFETY: all mutable trees, terrain (including its caches), material
+// buffers and sky are private to the job. No HWND or graphics context
+// crosses threads. The only shared inputs are atomics and the frozen
+// catalog, which the desktop keeps until all its render workers are joined.
 unsafe impl Send for Job {}
 
 impl Job {
     /// # Safety
-    /// `model` and `camera` must be null or JSON trees that the job may free.
-    unsafe fn new(set: TraceSettings, model: *mut Json, camera: *mut Json) -> Box<Job> {
+    /// Create on the editor thread with a live catalog and preferences.
+    /// The desktop must join workers before releasing its catalog.
+    unsafe fn new(set: TraceSettings, model: Owned, camera: Owned) -> Box<Job> {
         Box::new(Job {
             control: Arc::default(),
             data: TraceData {
                 set,
-                // SAFETY: zero is the documented empty state of these C structs.
-                sky: zeroed(),
-                lights: zeroed(),
-                book: zeroed(),
+                sky: Sky::default(),
+                lights: Lamps::default(),
+                book: MaterialBook::default(),
                 faces: Vec::new(),
                 tree: Vec::new(),
             },
@@ -336,12 +335,12 @@ impl Job {
                 view: app().view.get(),
                 lighting: LightSettings::capture(),
             },
-            options: null_mut(),
-            walk: null_mut(),
+            options: Owned::empty_object(),
+            walk: None,
             model,
             camera,
-            render: null_mut(),
-            ground: null_mut(),
+            render: Owned::empty_object(),
+            ground: RenderTerrain::capture(plan()),
         })
     }
 }
@@ -353,12 +352,6 @@ impl Drop for Job {
         unsafe {
             free_material_book(&raw mut self.data.book);
             sky_free(&raw mut self.data.sky);
-            drop(self.walk);
-            drop(self.options);
-            drop(self.render);
-            drop(self.camera);
-            terrain_free(self.ground);
-            drop(self.model);
         }
     }
 }
@@ -1241,7 +1234,7 @@ unsafe fn meter_scene(job: &mut Job) {
         return;
     };
     job.data.set.peak = peak;
-    if flag(job.render, c"autoExposure".as_ptr().cast_mut()) {
+    if job.render.view().flag(c"autoExposure") {
         job.data.set.exposure *= gain;
     }
 }
@@ -1624,8 +1617,8 @@ pub unsafe extern "C" fn view_ray(pixel: V, position: *mut V3, direction: *mut V
     capture_camera(cam);
     let lens = aim(
         false,
-        vector3(get(cam, c"position".as_ptr().cast_mut())),
-        vector3(get(cam, c"target".as_ptr().cast_mut())),
+        vector3(PlanRef::from_raw(cam).field(c"position")),
+        vector3(PlanRef::from_raw(cam).field(c"target")),
         num(cam, c"fov".as_ptr().cast_mut()),
         is(
             cam,
@@ -1669,8 +1662,8 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
     let overview: bool = app().view.get() == FLOOR_VIEW;
     let lens = aim(
         false,
-        vector3(get(camera, c"position".as_ptr().cast_mut())),
-        vector3(get(camera, c"target".as_ptr().cast_mut())),
+        vector3(PlanRef::from_raw(camera).field(c"position")),
+        vector3(PlanRef::from_raw(camera).field(c"target")),
         num(camera, c"fov".as_ptr().cast_mut()),
         ortho,
     );
@@ -1835,73 +1828,64 @@ pub unsafe extern "C" fn paint_model_hit(x: i32, y: i32) -> bool {
     return (view_surface(x, y, &raw mut target) as i32) != 0 && (paint_hit(target) as i32) != 0;
 }
 
-unsafe fn walk_pose(job: &Job, r: *mut Route, fraction: f64) -> Lens {
-    let mut pos = ZERO;
-    let mut target = ZERO;
-    route_pose(
-        job.model,
-        job.walk,
-        r,
-        fraction * (*r).duration,
-        1.0 / (job.fps as f64),
-        &raw mut pos,
-        &raw mut target,
-    );
-    let fov = number(
-        job.walk,
-        c"fov".as_ptr().cast_mut(),
-        number(camera_defaults(job.model), c"fov".as_ptr().cast_mut(), 55.0),
-    );
+fn walk_pose(job: &Job, route: &mut Playback, fraction: f64) -> Lens {
+    let (eye, target) = route.at_time(fraction * route.duration(), 1.0 / f64::from(job.fps));
+    let defaults = job.model.view().settings().field(c"cameraDefaults");
+    let walk = job.walk.as_ref().map_or_else(PlanRef::empty, Owned::view);
+    let fov = walk.number(c"fov", defaults.number(c"fov", 55.0));
     aim(
         job.data.set.panorama(),
-        pos,
+        eye,
         target,
         clamp(fov, 10.0, 120.0),
         false,
     )
 }
 
-unsafe fn trace_settings(job: &mut Job, options: *mut Json) {
-    job.render = copy(options);
-    display_slices(job.render, job.camera);
-    let eye: V3 = vector3(get(job.camera, c"position".as_ptr().cast_mut()));
-    let target: V3 = vector3(get(job.camera, c"target".as_ptr().cast_mut()));
+unsafe fn trace_settings(job: &mut Job, options: PlanRef<'_>) {
+    job.render = options.duplicate().unwrap_or_else(Owned::empty_object);
+    display_slices(job.render.as_mut_ptr(), job.camera.as_mut_ptr());
+    let eye = vector3(job.camera.view().field(c"position"));
+    let target = vector3(job.camera.view().field(c"target"));
     sky_build(
-        &raw mut job.data.sky,
+        &mut job.data.sky,
         plan(),
-        job.render,
-        job.camera,
+        job.render.as_mut_ptr(),
+        job.camera.as_mut_ptr(),
         normalized(diff(target, eye)),
         true,
     );
+    apply_lighting(job, options);
+    if !job.camera.view().is(c"kind", c"orthographic") {
+        job.data.set.near_clip = near_plane(
+            job.view == WALK_VIEW,
+            app().distance.get(),
+            job.camera.as_mut_ptr(),
+        );
+    }
+}
+
+fn apply_lighting(job: &mut Job, options: PlanRef<'_>) {
     let sky = &job.data.sky;
     let set = &mut job.data.set;
     set.sun = sky.key;
     set.day = sky.day;
-    set.transmission = clamp(
-        number(options, c"ptTransBounces".as_ptr().cast_mut(), 8.0),
-        1.0,
-        30.0,
-    ) as i32;
-    set.reflect = option(options, c"reflections".as_ptr().cast_mut(), true);
-    set.lamp_shadows = option(options, c"shadows".as_ptr().cast_mut(), true);
-    set.opaque = flag(options, c"opaqueGlass".as_ptr().cast_mut());
+    set.transmission = clamp(options.number(c"ptTransBounces", 8.0), 1.0, 30.0) as i32;
+    set.reflect = options.option(c"reflections", true);
+    set.lamp_shadows = options.option(c"shadows", true);
+    set.opaque = options.flag(c"opaqueGlass");
     set.shadow = if sky.casts {
-        clamp(
-            num(options, c"shadowIntensity".as_ptr().cast_mut()) * 1.8,
-            0.0,
-            1.0,
-        )
+        clamp(options.num(c"shadowIntensity") * 1.8, 0.0, 1.0)
     } else {
         0.0
     };
-    set.only_backdrop = flag(options, c"ptOnlyBackdrop".as_ptr().cast_mut());
+    set.only_backdrop = options.flag(c"ptOnlyBackdrop");
     let environment = if sky.night {
         c"ptNightEnvironment"
     } else {
         c"ptEnvironment"
     };
-    set.environment = number(options, environment.as_ptr().cast_mut(), 1.0) * 1.6;
+    set.environment = options.number(environment, 1.0) * 1.6;
     let ambient = if job.view == WALK_VIEW {
         c"interiorAmbient"
     } else if sky.night {
@@ -1909,29 +1893,21 @@ unsafe fn trace_settings(job: &mut Job, options: *mut Json) {
     } else {
         c"daytimeAmbient"
     };
-    set.lighting = number(options, ambient.as_ptr().cast_mut(), 1.0);
-    set.tone = film_type(options);
-    set.exposure *= number(options, c"exposure".as_ptr().cast_mut(), 1.0);
-    let hue = num(options, c"hue".as_ptr().cast_mut()) * (3.141592653589793 / 180.0);
+    set.lighting = options.number(ambient, 1.0);
+    set.tone = tone_mapping(options);
+    set.exposure *= options.number(c"exposure", 1.0);
+    let hue = options.num(c"hue") * (3.141592653589793 / 180.0);
     set.hue_sin = hue.sin();
     set.hue_cos = hue.cos();
-    set.saturation = number(options, c"saturation".as_ptr().cast_mut(), 1.0);
-    set.brightness = number(options, c"brightness".as_ptr().cast_mut(), 1.0);
-    job.denoising = option(options, c"ptDenoise".as_ptr().cast_mut(), true);
-    if flag(options, c"dof".as_ptr().cast_mut()) {
-        let fov = clamp(num(job.camera, c"fov".as_ptr().cast_mut()), 5.0, 150.0);
+    set.saturation = options.number(c"saturation", 1.0);
+    set.brightness = options.number(c"brightness", 1.0);
+    job.denoising = options.option(c"ptDenoise", true);
+    if options.flag(c"dof") {
+        let fov = clamp(job.camera.view().num(c"fov"), 5.0, 150.0);
         set.aperture = 0.23622
-            / ((fov * 0.5 * (3.141592653589793 / 180.0)).tan()
-                * fmax(0.5, num(options, c"fStop".as_ptr().cast_mut())));
+            / ((fov * 0.5 * (3.141592653589793 / 180.0)).tan() * fmax(0.5, options.num(c"fStop")));
     }
-    set.focus = num(options, c"focusDistance".as_ptr().cast_mut());
-    if !is(
-        job.camera,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    ) {
-        set.near_clip = near_plane(job.view == WALK_VIEW, app().distance.get(), job.camera);
-    }
+    set.focus = options.num(c"focusDistance");
 }
 
 /// What draw_sequence needs to know about a collected scene.
@@ -1942,7 +1918,11 @@ struct TracedScene {
 }
 
 unsafe fn trace_scene(job: &mut Job, eye: V3, walk: bool, movie: bool) -> Option<TracedScene> {
-    let camera: *mut Json = if movie { null_mut() } else { job.camera };
+    let camera = if movie {
+        null_mut()
+    } else {
+        job.camera.as_mut_ptr()
+    };
     let overview = job.view == FLOOR_VIEW && !movie;
     let control = Arc::clone(&job.control);
     let book = &raw mut job.data.book;
@@ -1950,19 +1930,22 @@ unsafe fn trace_scene(job: &mut Job, eye: V3, walk: bool, movie: bool) -> Option
         faces: Vec::new(),
         failed: false,
         opaque: job.data.set.opaque,
-        model: job.model,
+        model: job.model.as_mut_ptr(),
         book,
         control: &control,
     };
     let mut scene: Scene = Scene {
         lib: job.inputs.library,
-        plan: job.model,
+        plan: job.model.as_mut_ptr(),
         triangle: Triangle::new(collect),
         user: (&raw mut collector).cast(),
         framing: job.view == FRAME_VIEW && !walk,
         ceilings: walk || job.view == WALK_VIEW,
         only_level: if overview {
-            id(at(get(job.model, c"levels".as_ptr().cast_mut()), job.level))
+            id(at(
+                get(job.model.as_mut_ptr(), c"levels".as_ptr().cast_mut()),
+                job.level,
+            ))
         } else {
             null_mut()
         },
@@ -1971,7 +1954,10 @@ unsafe fn trace_scene(job: &mut Job, eye: V3, walk: bool, movie: bool) -> Option
         book,
         ..zeroed()
     };
-    scene.ground = job.ground;
+    scene.ground = job
+        .ground
+        .as_ref()
+        .map_or(null_mut(), RenderTerrain::as_ptr);
     scene.camera = v(eye.x, eye.z);
     scene.camera_known = true;
     if !job.data.set.only_backdrop {
@@ -1993,12 +1979,8 @@ unsafe fn trace_scene(job: &mut Job, eye: V3, walk: bool, movie: bool) -> Option
     let live = set.command == R_PBR;
     job.strips = !movie
         && !live
-        && !is(
-            job.options,
-            c"format".as_ptr().cast_mut(),
-            c"webp".as_ptr().cast_mut(),
-        )
-        && !flag(job.options, c"alpha".as_ptr().cast_mut());
+        && !job.options.view().is(c"format", c"webp")
+        && !job.options.view().flag(c"alpha");
     let frame = &mut job.frame;
     frame.rows = set.height;
     frame.output_end = set.height;
@@ -2063,45 +2045,50 @@ unsafe fn turn_plants(data: &mut TraceData, from: V, to: V) {
     }
 }
 
-unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
+unsafe fn draw_sequence(job: &mut Job) -> bool {
     let command = job.data.set.command;
     let width = job.data.set.width;
     let height = job.data.set.height;
     let walk = command == WALK_FILE;
     let movie = walk || command == ORBIT_FILE;
-    if walk {
-        if !path_curve(job.walk, route) {
+    let mut route = if walk {
+        let Some(path) = job.walk.as_mut() else {
             return false;
-        }
-        route_heights(job.model, job.walk, route);
-    }
-    let opt: *mut Json = job.options;
-    let duration = if walk {
-        (*route).duration
+        };
+        let Some(route) = Playback::prepare(job.model.as_mut_ptr(), path.as_mut_ptr(), 1., false)
+        else {
+            return false;
+        };
+        Some(route)
     } else {
-        number(opt, c"duration".as_ptr().cast_mut(), 10.0)
+        None
     };
+    let opt = job.options.as_mut_ptr();
+    let duration = route.as_ref().map_or_else(
+        || job.options.view().number(c"duration", 10.),
+        Playback::duration,
+    );
     if movie && (!(duration > 0.0) || duration > 300.0 || duration * (job.fps as f64) > 18000.0) {
         return false;
     }
     let frames = if movie {
-        let last = if walk && !(*route).closed { 1.0 } else { 0.0 };
+        let last = if route.as_ref().is_some_and(|r| !r.closed()) {
+            1.0
+        } else {
+            0.0
+        };
         (fmax(2.0, (duration * (job.fps as f64)).round() + last) as i32).min(18000)
     } else {
         1
     };
     job.control.frames.store(frames, Ordering::SeqCst);
-    let camera: *mut Json = job.camera;
-    let mut eye: V3 = vector3(get(camera, c"position".as_ptr().cast_mut()));
-    let mut target: V3 = vector3(get(camera, c"target".as_ptr().cast_mut()));
-    let ortho = is(
-        camera,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    );
-    let fov = num(camera, c"fov".as_ptr().cast_mut());
+    let camera = job.camera.view();
+    let mut eye = vector3(camera.field(c"position"));
+    let mut target = vector3(camera.field(c"target"));
+    let ortho = camera.is(c"kind", c"orthographic");
+    let fov = camera.num(c"fov");
     if command == ORBIT_FILE && job.view == WALK_VIEW {
-        let b: Bounds = bounds(job.model, null_mut());
+        let b: Bounds = bounds(job.model.as_mut_ptr(), null_mut());
         let center = mul(add(b.lo, b.hi), 0.5);
         let size = fmax(180.0, dist(b.lo, b.hi));
         target = V3 {
@@ -2140,8 +2127,8 @@ unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
         if job.control.canceled() || !ok {
             break;
         }
-        job.data.set.lens = if walk {
-            let steps = if (*route).closed {
+        job.data.set.lens = if let Some(route) = &mut route {
+            let steps = if route.closed() {
                 frames
             } else {
                 (frames - 1).max(1)
@@ -2159,10 +2146,10 @@ unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
             }
             aim(job.data.set.panorama(), pos, target, fov, ortho)
         };
-        if movie && flag(job.render, c"sunFollowsCamera".as_ptr().cast_mut()) {
+        if movie && job.render.view().flag(c"sunFollowsCamera") {
             render_sun(
-                job.render,
-                job.model,
+                job.render.as_mut_ptr(),
+                job.model.as_mut_ptr(),
                 job.data.set.lens.forward,
                 &raw mut job.data.set.sun,
                 &raw mut job.data.sky.tint,
@@ -2184,8 +2171,17 @@ unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
                 }
             }
         }
-        if !scene.framing && interior_lights(job.model, if walk { WALK_VIEW } else { job.view }) {
-            job.data.lights = scene_lamps(job.model, lens_eye, light_limit(job.model));
+        if !scene.framing
+            && interior_lights(
+                job.model.as_mut_ptr(),
+                if walk { WALK_VIEW } else { job.view },
+            )
+        {
+            job.data.lights = scene_lamps(
+                job.model.as_mut_ptr(),
+                lens_eye,
+                light_limit(job.model.as_mut_ptr()),
+            );
         }
         if !movie {
             meter_scene(job);
@@ -2233,7 +2229,7 @@ unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
 /// The part of a live preview that the interface reads while its worker runs.
 struct PreviewImage {
     control: Arc<Control>,
-    front: RwLock<Vec<u32>>,
+    front: RwLock<Arc<[u32]>>,
     width: i32,
     height: i32,
     limit: i32,
@@ -2246,10 +2242,19 @@ impl PreviewImage {
         self.control.published.load(Ordering::Acquire)
     }
 
+    /// Never keep the read lock across a call to OpenGL. The driver can
+    /// dispatch a stop request that joins a worker waiting to publish.
+    fn snapshot(&self) -> Arc<[u32]> {
+        Arc::clone(&self.front.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Replace the visible image and count the sample as published.
     fn publish(&self, pixels: &[u32], samples: i32) {
         let mut front = self.front.write().unwrap_or_else(PoisonError::into_inner);
-        for (shown, &pixel) in front.iter_mut().zip(pixels) {
+        if pixels.len() != front.len() {
+            return;
+        }
+        for (shown, &pixel) in Arc::make_mut(&mut front).iter_mut().zip(pixels) {
             *shown = 0xff000000 | swap_channels(pixel);
         }
         // Still under the lock, so a reader never sees the count without its image.
@@ -2286,16 +2291,16 @@ struct LiveState {
     moved: u64,
     sample: i32,
 }
-// Only held for short reads and updates, never across Windows or editor calls.
-static LIVE: Mutex<LiveState> = Mutex::new(LiveState {
-    preview: None,
-    signature: 0,
-    moved: 0,
-    sample: 0,
-});
+// A worker only receives the Arc<PreviewImage>. The state of the desktop
+// and responsibility for joining a worker stay on the thread that started it.
+thread_local! {
+    static LIVE: RefCell<LiveState> = const {RefCell::new(LiveState {
+        preview: None, signature: 0, moved: 0, sample: 0,
+    })};
+}
 
 fn live_image() -> Option<Arc<PreviewImage>> {
-    lock(&LIVE).preview.as_ref().map(|p| Arc::clone(&p.image))
+    LIVE.with_borrow(|state| state.preview.as_ref().map(|p| Arc::clone(&p.image)))
 }
 
 /// # Safety
@@ -2322,16 +2327,19 @@ unsafe fn progressive(job: &mut Job, image: &PreviewImage) {
 
 #[no_mangle]
 pub unsafe extern "C" fn preview_stop() {
-    let preview = {
-        let mut state = lock(&LIVE);
-        if state.signature == 0 && state.preview.is_none() {
-            return;
-        }
+    if !editor_available() {
+        return;
+    }
+    let (preview, was_running) = LIVE.with_borrow_mut(|state| {
+        let running = state.signature != 0 || state.preview.is_some();
         state.signature = 0;
         state.moved = 0;
         state.sample = 0;
-        state.preview.take()
-    };
+        (state.preview.take(), running)
+    });
+    if !was_running {
+        return;
+    }
     if !app().main.get().is_null() {
         KillTimer(app().main.get(), 7);
     }
@@ -2351,18 +2359,17 @@ unsafe fn begin_preview(o: *mut Json, camera: *mut Json, single: bool) -> Option
     // Every early return below drops the job, which frees whatever it has so far.
     let mut job = Job::new(
         TraceSettings::new(R_PBR, width, height, 1, bounces),
-        copy(plan()),
-        copy(camera),
+        PlanRef::from_raw(plan()).duplicate()?,
+        PlanRef::from_raw(camera).duplicate()?,
     );
     job.limit = clamp(
         num(o, c"ptMaxSamples".as_ptr().cast_mut()),
         1.0,
         if single { 4.0 } else { 100000.0 },
     ) as i32;
-    job.ground = terrain_field(plan());
-    let eye: V3 = vector3(get(camera, c"position".as_ptr().cast_mut()));
-    let target: V3 = vector3(get(camera, c"target".as_ptr().cast_mut()));
-    trace_settings(&mut job, o);
+    let eye: V3 = vector3(PlanRef::from_raw(camera).field(c"position"));
+    let target: V3 = vector3(PlanRef::from_raw(camera).field(c"target"));
+    trace_settings(&mut job, PlanRef::from_raw(o));
     let scene = trace_scene(&mut job, eye, false, false)?;
     job.data.set.lens = aim(
         false,
@@ -2373,13 +2380,17 @@ unsafe fn begin_preview(o: *mut Json, camera: *mut Json, single: bool) -> Option
     );
     auto_focus(&mut job.data);
     if !scene.framing && interior_lights(plan(), app().view.get()) {
-        job.data.lights = scene_lamps(job.model, eye, light_limit(job.model));
+        job.data.lights = scene_lamps(
+            job.model.as_mut_ptr(),
+            eye,
+            light_limit(job.model.as_mut_ptr()),
+        );
     }
     let n = (width as usize) * (height as usize);
     job.frame.radiance = Some(zero_buffer(n * 3)?);
     let image = Arc::new(PreviewImage {
         control: Arc::clone(&job.control),
-        front: RwLock::new(vec![0; n]),
+        front: RwLock::new(vec![0; n].into()),
         width,
         height,
         limit: job.limit,
@@ -2403,10 +2414,10 @@ unsafe fn begin_preview(o: *mut Json, camera: *mut Json, single: bool) -> Option
 
 #[no_mangle]
 pub unsafe extern "C" fn preview_timer() {
-    let (signature, seen) = {
-        let state = lock(&LIVE);
-        (state.signature, state.sample)
-    };
+    if !editor_available() {
+        return;
+    }
+    let (signature, seen) = LIVE.with_borrow(|state| (state.signature, state.sample));
     if app().printing.get() || signature == 0 {
         return;
     }
@@ -2418,7 +2429,7 @@ pub unsafe extern "C" fn preview_timer() {
     let published = image.as_ref().map(|p| p.published());
     if published.is_none_or(|n| n != seen) {
         if let Some(n) = published {
-            lock(&LIVE).sample = n;
+            LIVE.with_borrow_mut(|state| state.sample = n);
         }
         if !app().gl.get().is_null() {
             InvalidateRect(app().gl.get(), null_mut::<tagRECT>(), 0);
@@ -2427,7 +2438,10 @@ pub unsafe extern "C" fn preview_timer() {
             status();
         }
     }
-    if image.is_some_and(|p| published >= Some(p.limit)) && !app().main.get().is_null() {
+    if image.is_some_and(|p| published >= Some(p.limit))
+        && !app().main.get().is_null()
+        && LIVE.with_borrow(|state| state.signature == signature)
+    {
         KillTimer(app().main.get(), 7);
     }
 }
@@ -2436,7 +2450,7 @@ fn show_preview(image: &PreviewImage) -> bool {
     if image.published() == 0 {
         return false;
     }
-    let front = image.front.read().unwrap_or_else(PoisonError::into_inner);
+    let front = image.snapshot();
     show_image(
         &front,
         image.width,
@@ -2448,7 +2462,7 @@ fn show_preview(image: &PreviewImage) -> bool {
 
 #[no_mangle]
 pub extern "C" fn tracing_view() -> bool {
-    lock(&LIVE).preview.is_some()
+    LIVE.with_borrow(|state| state.preview.is_some())
 }
 
 unsafe fn preview_key(o: *mut Json, camera: *mut Json) -> u64 {
@@ -2500,7 +2514,7 @@ pub unsafe extern "C" fn trace_samples() -> i32 {
     let mut sun = ZERO;
     let mut tint0 = ZERO;
     render_sun(o, plan(), image.forward, &raw mut sun, &raw mut tint0);
-    let current = preview_key(o, camera) == lock(&LIVE).signature;
+    let current = preview_key(o, camera) == LIVE.with_borrow(|state| state.signature);
     drop(camera);
     drop(o);
     if current {
@@ -2540,7 +2554,7 @@ pub unsafe extern "C" fn save_live_preview(path: *mut u16, options: *mut Json) -
         return false;
     };
     {
-        let front = image.front.read().unwrap_or_else(PoisonError::into_inner);
+        let front = image.snapshot();
         let from = (image.width as usize, image.height as usize);
         resample(&front, from, &mut pixels, size);
     }
@@ -2561,122 +2575,168 @@ pub unsafe extern "C" fn preview_trace(o: *mut Json, camera: *mut Json, now: u64
         return show_preview(&single.image);
     }
     let signature = preview_key(o, camera);
-    if signature != lock(&LIVE).signature {
+    if signature != LIVE.with_borrow(|state| state.signature) {
         preview_stop();
-        {
-            let mut state = lock(&LIVE);
+        LIVE.with_borrow_mut(|state| {
             state.signature = signature;
             state.moved = now;
-        }
+        });
         if SetTimer(app().main.get(), 7, 90, None) == 0 {
             preview_stop();
         }
         return false;
     }
-    let (idle, moved) = {
-        let state = lock(&LIVE);
-        (state.preview.is_none(), state.moved)
-    };
+    let (idle, moved) = LIVE.with_borrow(|state| (state.preview.is_none(), state.moved));
     if idle && now.wrapping_sub(moved) >= 160 && app().drag.get() == 0 && app().spin.get() == 0.0 {
-        let preview = begin_preview(o, camera, false);
-        if preview.is_none() {
+        let mut preview = begin_preview(o, camera, false);
+        let failed = LIVE.with_borrow_mut(|state| {
+            if state.signature != signature || state.moved != moved || state.preview.is_some() {
+                return false;
+            }
+            state.preview = preview.take();
+            state.preview.is_none()
+        });
+        // A callback could have replaced the preview while building a scene.
+        // Stop and join the discarded worker only after the TLS borrow ends.
+        std::mem::drop(preview);
+        if failed {
             KillTimer(app().main.get(), 7);
         }
-        lock(&LIVE).preview = preview;
     }
     live_image().is_some_and(|image| show_preview(&image))
 }
 
 /// # Safety
-/// The catalog and terrain must stay live until the job returns.
+/// The frozen catalog must stay live until the job returns.
 unsafe fn run_job(job: &mut Job) -> bool {
-    let mut r: Route = zeroed::<Route>();
-    let ok = scoped_value(&INPUTS, Some(job.inputs), || draw_sequence(job, &raw mut r));
-    release_route(&raw mut r);
-    ok
+    scoped_value(&INPUTS, Some(job.inputs), || draw_sequence(job))
 }
 
-/// State for the progress window. The window only ever borrows it, because
-/// setting its text can call the window procedure again.
+/// One task owns the render until it transfers it to the worker. The
+/// window and its caller share the task, never a pointer to a stack frame.
 struct MediaTask {
     control: Arc<Control>,
     width: i32,
     height: i32,
     job: Cell<Option<Box<Job>>>,
-    worker: OnceCell<JoinHandle<(Box<Job>, bool)>>,
+    worker: RefCell<Option<JoinHandle<(Box<Job>, bool)>>>,
+    updating: Cell<bool>,
 }
+
 impl MediaTask {
+    fn new(job: Box<Job>) -> Self {
+        Self {
+            control: job.control.clone(),
+            width: job.data.set.width,
+            height: job.data.set.height,
+            job: Cell::new(Some(job)),
+            worker: RefCell::new(None),
+            updating: Cell::new(false),
+        }
+    }
+
     /// # Safety
-    /// The catalog and terrain must stay live until the worker ends.
-    unsafe fn start(&self) {
+    /// The frozen catalog remains live until the worker is joined.
+    unsafe fn start(&self) -> bool {
         let Some(mut job) = self.job.take() else {
-            return;
+            return false;
         };
         let worker = thread::Builder::new().spawn(move || {
-            // SAFETY: the caller keeps the borrowed values alive, and the job has
-            // moved to this thread.
+            // SAFETY: the job moved to this thread. The dialog owner joins
+            // on every exit before releasing the desktop's catalog.
             let ok = unsafe { run_job(&mut job) };
             (job, ok)
         });
-        if let Ok(worker) = worker {
-            // The job was still here, so no worker has been stored yet.
-            let _ = self.worker.set(worker);
+        let Ok(worker) = worker else { return false };
+        self.worker.replace(Some(worker));
+        true
+    }
+
+    fn finish(&self) -> bool {
+        let worker = self.worker.take();
+        worker.and_then(|w| w.join().ok()).is_some_and(|(_, ok)| ok)
+    }
+
+    fn percent(&self) -> Option<i32> {
+        let completed = self.control.completed.load(Ordering::Acquire);
+        if completed <= 0 || self.control.canceled() {
+            return None;
         }
+        let frames = self.control.frames.load(Ordering::Acquire);
+        let total = (i64::from(frames) * i64::from(self.height)).max(1);
+        Some((i64::from(completed) * 100 / total).min(100) as i32)
+    }
+
+    /// # Safety
+    /// Handle messages for the rendering dialog on its owning thread.
+    unsafe fn message(&self, window: DialogWindow<'_>, msg: u32, wp: u64) -> i64 {
+        let h = window.handle;
+        if !window.is_live() {
+            return 0;
+        }
+        if msg == 16 || (msg == 273 && wp & 65535 == 2) {
+            if !self.control.canceled() {
+                self.control.stop();
+                let button = GetDlgItem(h, 2);
+                if window.is_live() && !button.is_null() {
+                    EnableWindow(button, 0);
+                }
+                if window.is_live() {
+                    SetDlgItemTextW(h, 10, wide_ptr!("Stopping..."));
+                }
+            }
+            return 1;
+        }
+        if self.updating.get() || !matches!(msg, 272 | 275) {
+            return 0;
+        }
+        let _updating = TemporaryCell::new(&self.updating, true);
+        if msg == 272 {
+            let timer = SetTimer(h, 1, 100, None);
+            if window.is_live() && (timer == 0 || !self.start()) {
+                if timer != 0 {
+                    KillTimer(h, 1);
+                }
+                if window.is_live() {
+                    EndDialog(h, 0);
+                }
+            }
+            return 1;
+        }
+        let finished = self
+            .worker
+            .borrow()
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished);
+        if finished {
+            KillTimer(h, 1);
+            if window.is_live() {
+                EndDialog(h, 1);
+            }
+        } else if let Some(percent) = self.percent() {
+            let mut label: Vec<u16> = format!(
+                "{} x {} pixels, {percent}% complete",
+                self.width, self.height
+            )
+            .encode_utf16()
+            .chain([0])
+            .collect();
+            SetDlgItemTextW(h, 10, label.as_mut_ptr());
+            if window.is_live() && !self.control.canceled() {
+                SendDlgItemMessageW(h, 11, 1024 + 2, percent as u64, 0);
+            }
+        }
+        1
     }
 }
 
-unsafe extern "C" fn progress(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    // DWLP_USER, just past the message result and dialog procedure slots.
-    const USER: i32 = (size_of::<i64>() + size_of::<*mut c_void>()) as i32;
-    if msg == 272 {
-        SetWindowLongPtrW(h, USER, lp);
-    }
-    // SAFETY: render_media passes a MediaTask that outlives the window, and this
-    // procedure only takes shared borrows of it.
-    let Some(task) = (GetWindowLongPtrW(h, USER) as *const MediaTask).as_ref() else {
-        return 0;
-    };
-    if msg == 272 {
-        if SetTimer(h, 1, 100, None) != 0 {
-            task.start();
+impl Drop for MediaTask {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.get_mut().take() {
+            self.control.stop();
+            let _ = worker.join();
         }
-        if task.worker.get().is_none() {
-            EndDialog(h, 0);
-        }
-        return 1;
     }
-    if msg == 275 {
-        if task.worker.get().is_some_and(JoinHandle::is_finished) {
-            KillTimer(h, 1);
-            EndDialog(h, 1);
-        } else {
-            let completed = task.control.completed.load(Ordering::Acquire);
-            if completed == 0 || task.control.canceled() {
-                return 1;
-            }
-            let mut caption: [u16; 128] = [0; 128];
-            let total = task.control.frames.load(Ordering::Acquire) * task.height;
-            let percent = (((completed as i64) * 100) / (total.max(1) as i64)) as i32;
-            swprintf(
-                caption.as_mut_ptr(),
-                caption.len(),
-                wide_ptr!("%d x %d pixels, %d%% complete"),
-                task.width,
-                task.height,
-                percent,
-            );
-            SetDlgItemTextW(h, 10, caption.as_mut_ptr());
-            SendDlgItemMessageW(h, 11, 1024 + 2, percent as u64, 0);
-        }
-        return 1;
-    }
-    if msg == 16 || (msg == 273 && (wp & 65535) == 2) {
-        task.control.stop();
-        EnableWindow(GetDlgItem(h, 2), 0);
-        SetDlgItemTextW(h, 10, wide_ptr!("Stopping..."));
-        return 1;
-    }
-    return 0;
 }
 
 fn whole(n: f64, lo: i32, hi: i32) -> bool {
@@ -2690,6 +2750,9 @@ pub unsafe extern "C" fn render_media(
     opt: *mut Json,
     walk: *mut Json,
 ) -> bool {
+    if !editor_available() {
+        return false;
+    }
     let movie = command == ORBIT_FILE || command == WALK_FILE;
     let pan = command == PANORAMA_FILE;
     let w = num(opt, c"width".as_ptr().cast_mut());
@@ -2723,16 +2786,21 @@ pub unsafe extern "C" fn render_media(
     }
     let mut set = TraceSettings::new(command, w as i32, h as i32, samples as i32, bounces as i32);
     set.exposure = ev.exp2();
-    let mut job = Job::new(set, copy(plan()), node(OBJECT));
-    job.fps = fps as i32;
-    let path = files::wide_units(path);
-    if path.is_empty() || path.len() >= DRAWING_PATH_UNITS {
+    let Some(model) = PlanRef::from_raw(plan()).duplicate() else {
         return false;
-    }
-    job.path.extend_from_slice(path);
+    };
+    let Some(options) = PlanRef::from_raw(opt).duplicate() else {
+        return false;
+    };
+    let Some(path) = DrawingPath::from_native(path).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let mut job = Job::new(set, model, Owned::empty_object());
+    job.fps = fps as i32;
+    job.path.extend_from_slice(path.units());
     job.path.push(0);
-    job.options = copy(opt);
-    job.walk = copy(walk);
+    job.options = options;
+    job.walk = PlanRef::from_raw(walk).duplicate();
     let snapshot = recent_camera();
     let recent: *mut Json = if pan && app().view.get() == PLAN_VIEW {
         snapshot.as_ptr()
@@ -2747,52 +2815,40 @@ pub unsafe extern "C" fn render_media(
             c"orthographic".as_ptr().cast_mut(),
         )
     {
-        merge_fields(job.camera, recent);
+        merge_fields(job.camera.as_mut_ptr(), recent);
         job.view = camera_view_kind(recent);
-        let levels: *mut Json = get(job.model, c"levels".as_ptr().cast_mut());
+        let levels: *mut Json = get(job.model.as_mut_ptr(), c"levels".as_ptr().cast_mut());
         for i in 0..count(levels) {
             if is(recent, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
                 job.level = i;
             }
         }
     } else {
-        capture_camera(job.camera);
+        capture_camera(job.camera.as_mut_ptr());
     }
-    job.ground = terrain_field(plan());
     let options: *mut Json = render_options(
         plan(),
         if !recent.is_null() {
-            job.camera
+            job.camera.as_mut_ptr()
         } else {
             app().lens.get()
         },
     );
-    trace_settings(&mut job, options);
+    trace_settings(&mut job, PlanRef::from_raw(options));
     drop(options);
     let control = Arc::clone(&job.control);
     let success = if app().main.get().is_null() {
         run_job(&mut job)
     } else {
-        let task = MediaTask {
-            control: Arc::clone(&control),
-            width: w as i32,
-            height: h as i32,
-            job: Cell::new(Some(job)),
-            worker: OnceCell::new(),
-        };
-        native_dialog(
-            app().instance.get(),
-            (204u16 as u64) as *mut u16,
-            app().main.get(),
-            progress,
-            &raw const task as i64,
-        );
-        // Join before releasing the dialog resources or the catalog. The job
-        // comes back with the result and is freed on this thread.
-        task.worker
-            .into_inner()
-            .and_then(|worker| worker.join().ok())
-            .is_some_and(|(_job, ok)| ok)
+        let _busy = EditorGuard::enter();
+        let task = Rc::new(MediaTask::new(job));
+        let dialog = Rc::clone(&task);
+        run_dialog(app().main.get(), 204, move |window, msg, wp, _| {
+            dialog.message(window, msg, wp)
+        });
+        // A host may close the progress window before the last frame is
+        // written. Join before releasing either the job or its catalog.
+        task.finish()
     };
     success || control.canceled()
 }
@@ -4221,7 +4277,7 @@ mod tests {
     fn published_images_swap_channels_and_count_samples() {
         let image = PreviewImage {
             control: Arc::default(),
-            front: RwLock::new(vec![0; 2]),
+            front: RwLock::new(vec![0; 2].into()),
             width: 2,
             height: 1,
             limit: 4,
@@ -4231,7 +4287,53 @@ mod tests {
         };
         image.publish(&[0x112233, 0xff0000], 3);
         assert_eq!(image.published(), 3);
-        assert_eq!(*image.front.read().unwrap(), [0xff332211, 0xff0000ff]);
+        let shown = image.snapshot();
+        assert_eq!(*shown, [0xff332211, 0xff0000ff]);
+        assert!(image.front.try_write().is_ok());
+        image.publish(&[0xabcdef, 0x0], 4);
+        assert_eq!(*shown, [0xff332211, 0xff0000ff]);
+        assert_eq!(*image.snapshot(), [0xffefcdab, 0xff000000]);
+        image.publish(&[0x111111], 5);
+        assert_eq!(image.published(), 4);
+    }
+
+    #[test]
+    fn media_progress_is_bounded_and_cancellation_is_idempotent() {
+        let task = MediaTask {
+            control: Arc::default(),
+            width: 640,
+            height: 480,
+            job: Cell::new(None),
+            worker: RefCell::default(),
+            updating: Cell::new(false),
+        };
+        assert_eq!(task.percent(), None);
+        task.control.frames.store(10, Ordering::Release);
+        task.control.completed.store(2400, Ordering::Release);
+        assert_eq!(task.percent(), Some(50));
+        task.control.completed.store(i32::MAX, Ordering::Release);
+        assert_eq!(task.percent(), Some(100));
+        task.control.stop();
+        task.control.stop();
+        assert_eq!(task.percent(), None);
+        assert!(!task.finish());
+        assert!(!task.finish());
+    }
+
+    #[test]
+    fn live_previews_are_confined_to_their_desktop_thread() {
+        LIVE.with_borrow_mut(|state| state.signature = 123);
+        thread::spawn(|| {
+            assert_eq!(LIVE.with_borrow(|state| state.signature), 0);
+            assert!(!tracing_view());
+            assert_eq!(trace_progress(), 0);
+        })
+        .join()
+        .unwrap();
+        LIVE.with_borrow_mut(|state| {
+            assert_eq!(state.signature, 123);
+            state.signature = 0;
+        });
     }
 
     #[test]
