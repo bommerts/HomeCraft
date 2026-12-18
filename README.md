@@ -1,7 +1,7 @@
 # Open Architect
 
 Draw a house in 2D and walk through it in 3D. Open Architect is a native
-Windows desktop application written in pure C17, modelled on professional
+Windows desktop application written in Rust, modelled on professional
 home-design software such as Chief Architect (see [ROADMAP.md](ROADMAP.md)
 and [docs/UI-REFERENCE.md](docs/UI-REFERENCE.md)).
 
@@ -15,24 +15,26 @@ Pack for MP4 video export.
 
 ## Build and test
 
-Requires CMake 3.22+, the Visual Studio C compiler (MSVC) and the Windows SDK
-targeting 64-bit Windows (`x64`). Run these commands from the repository root:
+On 64-bit Windows, use stable Rust and Cargo for
+`x86_64-pc-windows-msvc`, Visual Studio Build Tools with the MSVC x64 tools
+and Windows SDK, and PowerShell 7. From the repository root, run
 
 ```powershell
-cmake -S . -B build/desktop -A x64
-cmake --build build/desktop --config Release
-ctest --test-dir build/desktop -C Release --output-on-failure
+.\build.ps1
 ```
 
-The build compiles strictly as C17 (`/TC /W4 /WX`) using only
-[CMakeLists.txt](CMakeLists.txt) and the files under `native/`, and outputs
-`Open Architect.exe` in the repository root. The automated test suites
-(`house_tests` and `shell_tests`) exercise the core model, geometry, file
-importers/exporters and desktop UI using memory-backed surfaces and temporary
-files.
+The script sets up the Visual Studio developer shell, builds the release
+executable with Cargo and puts **Open Architect.exe** in the repository
+root. Run that file. The Rust 2021 project uses no third-party crates.
 
-In VS Code, press **F5** with the **Open Architect (C17)** launch configuration
-(using the Microsoft C/C++ extension) to build and run the app.
+Use `.\build.ps1 -Test` to build and run the Rust unit tests and the original
+**house** and **shell** regression suites. The C suites call the Rust implementation
+to exercise the plan model, geometry, importers, exporters and desktop UI.
+They use temporary files and offscreen drawing surfaces.
+
+In VS Code, press **F5** with the **Open Architect (Rust)** launch
+configuration. The tasks use PowerShell 7 (`pwsh`) and the debugger comes
+from the Microsoft C/C++ extension.
 
 ## Using the editor
 
@@ -179,22 +181,29 @@ preset is also available in Preferences.
 
 ## Code map
 
+Most of the editor was mechanically translated from C17 to Rust. It still
+uses raw pointers, `unsafe` code, the Windows C runtime and native Win32
+calls. The JSON, file handling and catalog code was written directly in
+Rust. See [Architecture](docs/ARCHITECTURE.md) for ownership and build details.
+The [performance comparison](docs/PERFORMANCE.md) covers runtime, memory,
+executable size and clean builds against the C edition with the same catalog.
+
 | Path | What it does |
 |---|---|
-| `CMakeLists.txt` | C17 Windows build and CTest configuration |
-| `native/main.c`, `windows.c` | Application entry point, Win32 window shell and dialogs |
-| `native/house.h`, `desktop.h`, `exchange.h`, `layout.h` | Core data structures, desktop shell, file exchange and layout headers |
-| `native/json.c`, `units.c`, `geometry.c`, `model.c`, `plan.c` | JSON DOM, unit conversion, 2D/3D math, plan model, undo/redo |
-| `native/editor.c`, `selection.c`, `clipboard.c`, `commands.c` | 2D plan editor, snapping, selection, clipboard and command dispatch |
-| `native/menus.c`, `toolbars.c`, `docks.c`, `browsers.c`, `inspector.c`, `spec.c`, `theme.c` | Menus, toolbars, dockable browsers, Specification dialogs and theming |
-| `native/walls.c`, `openings.c`, `rooms.c`, `levels.c`, `stairs.c`, `roofs.c`, `foundations.c`, `framing.c`, `decks.c`, `railings.c` | Architectural building systems and structural framing |
-| `native/cabinets.c`, `counters.c`, `fixtures.c`, `moldings.c`, `electrical.c`, `lighting.c`, `mep.c`, `site.c`, `terrain.c`, `plants.c` | Interiors, MEP, site, terrain and landscaping |
-| `native/scene.c`, `view3d.c`, `render.c`, `shadows.c`, `solar.c`, `effects.c`, `textures.c`, `walkthrough.c`, `movie.c`, `vr.c` | 3D scene builder, OpenGL viewport, CPU path tracer, video and OpenXR VR |
-| `native/layout.c`, `layout_editor.c`, `sheets.c`, `pdf.c`, `schedules.c`, `materials_list.c`, `estimate.c` | Layout sheets, PDF/print output, schedules and cost estimating |
-| `native/dxf*.c`, `dwg.c`, `ifc.c`, `chief.c`, `mesh.c`, `svg.c`, `images.c`, `legacy.c` | CAD, BIM, Chief Architect, 3D mesh, image and legacy Electron data exchange |
+| `build.ps1`, `Cargo.toml`, `build.rs`, `tools/resources.rs` | Windows release build, resource packing and test setup |
+| `src/main.rs`, `windows.rs` | Application entry point, Win32 window shell and dialogs |
+| `src/lib.rs`, `types.rs`, `sys.rs` | Shared editor modules, data structures and system interfaces |
+| `src/json.rs`, `files.rs`, `units.rs`, `geometry.rs`, `model.rs`, `plan.rs` | JSON, files, unit conversion, geometry, plan drawing and undo/redo |
+| `src/editor.rs`, `selection.rs`, `clipboard.rs`, `commands.rs` | 2D plan editor, snapping, selection, clipboard and command dispatch |
+| `src/menus.rs`, `toolbars.rs`, `docks.rs`, `browsers.rs`, `inspector.rs`, `spec.rs`, `theme.rs` | Menus, toolbars, dockable browsers, Specification dialogs and theming |
+| `src/walls.rs`, `openings.rs`, `rooms.rs`, `levels.rs`, `stairs.rs`, `roofs.rs`, `foundations.rs`, `framing.rs`, `decks.rs`, `railings.rs` | Architectural building systems and structural framing |
+| `src/cabinets.rs`, `counters.rs`, `fixtures.rs`, `moldings.rs`, `electrical.rs`, `lighting.rs`, `mep.rs`, `site.rs`, `terrain.rs`, `plants.rs` | Interiors, MEP, site, terrain and landscaping |
+| `src/scene.rs`, `view3d.rs`, `render.rs`, `shadows.rs`, `solar.rs`, `effects.rs`, `textures.rs`, `walkthrough.rs`, `movie.rs`, `vr.rs` | 3D scene builder, OpenGL viewport, CPU path tracer, video and OpenXR VR |
+| `src/layout.rs`, `layout_editor.rs`, `sheets.rs`, `pdf.rs`, `schedules.rs`, `materials_list.rs`, `estimate.rs` | Layout sheets, PDF/print output, schedules and cost estimating |
+| `src/dxf*.rs`, `dwg.rs`, `ifc.rs`, `chief.rs`, `mesh.rs`, `svg.rs`, `images.rs`, `legacy.rs` | CAD, BIM, Chief Architect, 3D mesh, image and legacy Electron data exchange |
 | `native/resources.rc`, `library.json`, `models.bin`, `icons.svg` | Embedded Windows resources, catalog/pricing metadata, indexed 3D geometry and toolbar icons |
 | `native/stock.json`, `stock.bin` | Additional object definitions, source credits, floor-plan outlines and indexed meshes |
-| `native/tests.c`, `shell_tests.c` | Core model/exchange and desktop UI automated test suites |
+| `native/tests.c`, `shell_tests.c`, `*.h` | C regression tests and their interface to the Rust code |
 
 ## Authors
 

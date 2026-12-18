@@ -34,7 +34,10 @@ static inline const char *str(const Json *j) {
     return j && j->kind == STRING ? j->value : "";
 }
 void *resize(void *p, size_t n);
-void format_utf8(char *dst, size_t cap, const char *fmt, ...);
+// The C regression drivers supply printf varargs to the same UTF-8 repair
+// routine used by Rust's format_utf8! macro.
+void repair_utf8(char *dst, size_t cap, int result);
+#define format_utf8(dst, cap, ...) repair_utf8((dst), (cap), snprintf((dst), (cap), __VA_ARGS__))
 Json *parse(const char *s, size_t len);
 char *encode(const Json *j);
 char *encode_fields(const Json *j, size_t *offsets);

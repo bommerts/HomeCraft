@@ -256,6 +256,9 @@ int main(int argc, char **argv) {
         return converter_stub();
     HHOOK hook = SetWindowsHookExW(WH_CBT, no_dialog, NULL, GetCurrentThreadId());
     CHECK(hook);
+    // Isolate simulated gestures from keys held when the test process starts.
+    BYTE initial_keys[256] = {0};
+    CHECK(SetKeyboardState(initial_keys));
     if (argc == 2) {
         wchar_t path[1024];
         wide(path, 1024, argv[1]);
@@ -2236,6 +2239,14 @@ static void test_preferences(void) {
     drop(value);
     CHECK(command_id("wall") == EXTERIOR && command_id("dwl.place.hinged") == STYLES);
     CHECK(command_id("fixtures.place.fx-fridge-french-36") >= LIBRARY_ITEM);
+    // Export names keep the front of a title longer than the conversion buffer.
+    char long_title[3001];
+    memset(long_title, 'A', sizeof long_title - 1);
+    long_title[sizeof long_title - 1] = 0;
+    wchar_t *long_export = file_buffer();
+    export_filename(long_export, long_title, NULL, L".png");
+    CHECK(wcslen(long_export) == 224 && long_export[219] == L'A' && !wcscmp(long_export + 220, L".png"));
+    free(long_export);
     CHECK(shortcut_command('N', true, false, false) == NEW_PLAN);
     CHECK(shortcut_command(VK_F9, true, false, false) == GRID_SNAPS);
     char key[64];

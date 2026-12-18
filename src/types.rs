@@ -1,0 +1,3594 @@
+use crate::*;
+pub const SELECT_TOOL: i32 = 100;
+pub const EXTERIOR: i32 = 101;
+pub const INTERIOR: i32 = 102;
+pub const DIVIDER: i32 = 103;
+pub const HALF_WALL: i32 = 104;
+pub const FOUNDATION: i32 = 105;
+pub const ROOM: i32 = 106;
+pub const DOOR: i32 = 107;
+pub const WINDOW_TOOL: i32 = 108;
+pub const OPENING: i32 = 109;
+pub const STAIR: i32 = 110;
+pub const BEAM: i32 = 111;
+pub const LINE_TOOL: i32 = 112;
+pub const RECT_TOOL: i32 = 113;
+pub const CIRCLE_TOOL: i32 = 114;
+pub const ARC_TOOL: i32 = 115;
+pub const TEXT_TOOL: i32 = 116;
+pub const DIMENSION: i32 = 117;
+pub const ARROW: i32 = 118;
+pub const PLACE: i32 = 119;
+pub const PAINT_TOOL: i32 = 120;
+pub const PATIO: i32 = 121;
+pub const DRIVE: i32 = 122;
+pub const SIDEWALK: i32 = 123;
+pub const DECK: i32 = 124;
+pub const COLD: i32 = 125;
+pub const HOT: i32 = 126;
+pub const DRAIN: i32 = 127;
+pub const DUCT: i32 = 128;
+pub const WIRE: i32 = 129;
+pub const BREAK_TOOL: i32 = 130;
+pub const SITE_BOUNDARY: i32 = 131;
+pub const SITE_POINT: i32 = 132;
+pub const SITE_LINE: i32 = 133;
+pub const SITE_HILL: i32 = 134;
+pub const SITE_VALLEY: i32 = 135;
+pub const WALK_PATH: i32 = 136;
+pub const END_TOOLS: i32 = 137;
+pub const NEW_PLAN: i32 = 138;
+pub const OPEN_PLAN: i32 = 139;
+pub const SAVE_PLAN: i32 = 140;
+pub const SAVE_AS: i32 = 141;
+pub const PRINT_PLAN: i32 = 142;
+pub const EXIT_APP: i32 = 143;
+pub const UNDO: i32 = 144;
+pub const REDO: i32 = 145;
+pub const CUT: i32 = 146;
+pub const COPY_ITEM: i32 = 147;
+pub const PASTE: i32 = 148;
+pub const DELETE_ITEM: i32 = 149;
+pub const SPEC: i32 = 150;
+pub const DEFAULTS: i32 = 151;
+pub const ROTATE_ITEM: i32 = 152;
+pub const MIRROR: i32 = 153;
+pub const HINGE: i32 = 154;
+pub const SWING: i32 = 155;
+pub const GRID: i32 = 156;
+pub const FIT: i32 = 157;
+pub const ZOOM_IN: i32 = 158;
+pub const ZOOM_OUT: i32 = 159;
+pub const LIBRARY_PANEL: i32 = 160;
+pub const LAYERS_PANEL: i32 = 161;
+pub const UP_FLOOR: i32 = 162;
+pub const DOWN_FLOOR: i32 = 163;
+pub const NEW_FLOOR: i32 = 164;
+pub const BASEMENT: i32 = 165;
+pub const FLOOR_SPEC: i32 = 166;
+pub const ROOF: i32 = 167;
+pub const DELETE_ROOF: i32 = 168;
+pub const AUTO_DIM: i32 = 169;
+pub const AREA_LIST: i32 = 170;
+pub const CSV_FILE: i32 = 171;
+pub const OBJ_FILE: i32 = 172;
+pub const STL_FILE: i32 = 173;
+pub const DXF_FILE: i32 = 174;
+pub const DXF_ALL_FILE: i32 = 175;
+pub const DWG_FILE: i32 = 176;
+pub const DWG_ALL_FILE: i32 = 177;
+pub const DXF_OPEN: i32 = 178;
+pub const HELP_KEYS: i32 = 179;
+pub const ABOUT: i32 = 180;
+pub const RECOVER: i32 = 181;
+pub const TOGGLE_SIDE: i32 = 182;
+pub const PLAN_VIEW: i32 = 183;
+pub const ORBIT_VIEW: i32 = 184;
+pub const WALK_VIEW: i32 = 185;
+pub const FRAME_VIEW: i32 = 186;
+pub const FRONT_VIEW: i32 = 187;
+pub const SIDE_VIEW: i32 = 188;
+pub const ISO_VIEW: i32 = 189;
+pub const FLOOR_VIEW: i32 = 190;
+pub const INSERT_LEVEL: i32 = 191;
+pub const SWAP_UP: i32 = 192;
+pub const SWAP_DOWN: i32 = 193;
+pub const REMOVE_LEVEL: i32 = 194;
+pub const REVERSE_WALL: i32 = 195;
+pub const ROOM_BOUNDARY: i32 = 196;
+pub const SAVE_CAMERA: i32 = 197;
+pub const LOAD_CAMERA: i32 = 198;
+pub const CLAY: i32 = 199;
+pub const LINE_MODE: i32 = 200;
+pub const SHADED: i32 = 201;
+pub const SHOW_GHOST: i32 = 202;
+pub const SHEETS: i32 = 203;
+pub const PDF_FILE: i32 = 204;
+pub const PNG_FILE: i32 = 205;
+pub const GLB_FILE: i32 = 206;
+pub const GLTF_FILE: i32 = 207;
+pub const USDZ_FILE: i32 = 208;
+pub const DAE_FILE: i32 = 209;
+pub const STUDIO_FILE: i32 = 210;
+pub const DXF3D_FILE: i32 = 211;
+pub const ESTIMATE: i32 = 212;
+pub const ESTIMATE_FILE: i32 = 213;
+pub const SELECT_ALL: i32 = 214;
+pub const SITE_SETUP: i32 = 215;
+pub const SITE_CLEAR: i32 = 216;
+pub const SITE_BUILD: i32 = 217;
+pub const SITE_UNDO_POINT: i32 = 218;
+pub const CAD_WALLS: i32 = 219;
+pub const CAD_TERRAIN: i32 = 220;
+pub const IFC_OPEN: i32 = 221;
+pub const IFC_FILE: i32 = 222;
+pub const CHIEF_OPEN: i32 = 223;
+pub const TRACE_FILE: i32 = 224;
+pub const PANORAMA_FILE: i32 = 225;
+pub const WALK_FILE: i32 = 226;
+pub const ORBIT_FILE: i32 = 227;
+pub const PATH_FROM_CAD: i32 = 228;
+pub const SUN_SPEC: i32 = 229;
+pub const SUN_ANGLE: i32 = 230;
+pub const STAIR_KIND: i32 = 400;
+pub const TREE: i32 = 500;
+pub const SEARCH: i32 = 501;
+pub const FLOORS: i32 = 502;
+pub const TABS: i32 = 503;
+pub const PANELS: i32 = 504;
+pub const TOOLBAR: i32 = 505;
+pub const TOOLS: i32 = 506;
+pub const TEMPLATES: i32 = 1000;
+pub const STYLES: i32 = 1100;
+pub const UNITS_MENU: i32 = 1200;
+pub const ROOM_TYPES: i32 = 1300;
+pub const WALL_TYPES: i32 = 2000;
+pub const LAYER_SETS: i32 = 3000;
+pub const RECENT_PLAN: i32 = 4000;
+pub const CLEAR_RECENT: i32 = 4010;
+pub const AUTO_ARCHIVES: i32 = 4011;
+pub const FILE_DETAILS: i32 = 4012;
+pub const FRAME_ORTHO: i32 = 4013;
+pub const IMPORT_PROFILE: i32 = 4014;
+pub const VIEW_SWAP: i32 = 4100;
+pub const VIEW_NEXT: i32 = 4101;
+pub const VIEW_PREVIOUS: i32 = 4102;
+pub const VIEW_TABS: i32 = 4103;
+pub const VIEW_HORIZONTAL: i32 = 4104;
+pub const VIEW_VERTICAL: i32 = 4105;
+pub const VIEW_MORE: i32 = 4106;
+pub const VIEW_CLOSE: i32 = 4107;
+pub const VIEW_CLOSE_3D: i32 = 4108;
+pub const VIEW_CLOSE_ALL: i32 = 4109;
+pub const VIEW_CLOSE_OTHERS: i32 = 4110;
+pub const VIEW_RENAME: i32 = 4111;
+pub const VIEW_PROJECT: i32 = 4112;
+pub const VIEW_TAB_PICKER: i32 = 4113;
+pub const VIEW_FIRST: i32 = 4200;
+pub const VIEW_LIMIT: i32 = 4232;
+pub const DOCK_FIRST: i32 = 4300;
+pub const DOCK_RESTORE: i32 = 4350;
+pub const REPLACE_LIBRARY: i32 = 4351;
+pub const BAR_RESET: i32 = 4400;
+pub const BAR_PALETTE: i32 = 4401;
+pub const BAR_DROPDOWN: i32 = 4402;
+pub const BAR_CONFIG: i32 = 4410;
+pub const BAR_SIZE: i32 = 4420;
+pub const BAR_TOGGLE: i32 = 4500;
+pub const PREFERENCES: i32 = 5000;
+pub const USER_TEMPLATES: i32 = 5001;
+pub const SAVE_TEMPLATE: i32 = 5002;
+pub const SAVE_DEFAULTS: i32 = 5003;
+pub const IMPORT_DEFAULTS: i32 = 5004;
+pub const RESET_DEFAULTS: i32 = 5005;
+pub const PLAN_INFO: i32 = 5006;
+pub const ACTION_HISTORY: i32 = 5007;
+pub const TOOL_SEARCH: i32 = 5008;
+pub const TOGGLE_TOOLBARS: i32 = 5009;
+pub const TOGGLE_STATUS: i32 = 5010;
+pub const OBJECT_SNAPS: i32 = 5011;
+pub const ANGLE_SNAPS: i32 = 5012;
+pub const GRID_SNAPS: i32 = 5013;
+pub const CROSSHAIRS: i32 = 5014;
+pub const COLOR_MODE: i32 = 5015;
+pub const SHOW_ABOVE: i32 = 5016;
+pub const SPLIT_VIEW: i32 = 5017;
+pub const ZOOM_BACK: i32 = 5018;
+pub const ZOOM_SELECTION: i32 = 5019;
+pub const PROJECT_PANEL: i32 = 5020;
+pub const TOOLS_PANEL: i32 = 5021;
+pub const REBUILD: i32 = 5022;
+pub const WALL_DEFAULTS: i32 = 5023;
+pub const GO_TO_LEVEL: i32 = 5024;
+pub const DIM_DEFAULTS: i32 = 5025;
+pub const ELECTRICAL_DEFAULTS: i32 = 5026;
+pub const FRAMING_DEFAULTS: i32 = 5027;
+pub const MATERIAL_PANEL: i32 = 5028;
+pub const STYLE_LIBRARY: i32 = 5029;
+pub const EDIT_SEARCH: i32 = 5030;
+pub const DELETE_OBJECTS: i32 = 5031;
+pub const SHOW_LINE_WEIGHTS: i32 = 5032;
+pub const LY_SEND: i32 = 5033;
+pub const LY_TEXT: i32 = 5034;
+pub const LY_CALLOUT: i32 = 5035;
+pub const LY_DIM: i32 = 5036;
+pub const LY_LINE: i32 = 5037;
+pub const LY_ARROW: i32 = 5038;
+pub const LY_RECT: i32 = 5039;
+pub const LY_CIRCLE: i32 = 5040;
+pub const LY_CLOUD: i32 = 5041;
+pub const LY_PAGES: i32 = 5042;
+pub const LY_REVISIONS: i32 = 5043;
+pub const LY_ZOOM_IN: i32 = 5044;
+pub const LY_ZOOM_OUT: i32 = 5045;
+pub const LY_FIT: i32 = 5046;
+pub const LY_IMAGE: i32 = 5047;
+pub const LY_OUTLINE: i32 = 5048;
+pub const LY_NEW: i32 = 5049;
+pub const LY_PLAN_PDF: i32 = 5050;
+pub const LY_SHEET_PDF: i32 = 5051;
+pub const LY_PREVIEW: i32 = 5052;
+pub const LY_SETUP: i32 = 5053;
+pub const LY_AFTER: i32 = 5054;
+pub const LY_BEFORE: i32 = 5055;
+pub const LY_COPY: i32 = 5056;
+pub const LY_DELETE: i32 = 5057;
+pub const LY_UP: i32 = 5058;
+pub const LY_DOWN: i32 = 5059;
+pub const LY_CHANGE: i32 = 5060;
+pub const LY_RENUMBER: i32 = 5061;
+pub const LY_DEFAULTS: i32 = 5062;
+pub const LY_PAGE_INFO: i32 = 5063;
+pub const LY_TITLE: i32 = 5064;
+pub const LY_MASTER: i32 = 5065;
+pub const LY_DISPLAY: i32 = 5066;
+pub const LY_PLAN: i32 = 5067;
+pub const LY_3D: i32 = 5068;
+pub const LY_ELEVATION: i32 = 5069;
+pub const LY_SCHEDULE: i32 = 5070;
+pub const LY_UPDATE: i32 = 5071;
+pub const LY_LIVE: i32 = 5072;
+pub const LY_PLOTS: i32 = 5073;
+pub const LY_REVISION: i32 = 5074;
+pub const LY_PREV: i32 = 5075;
+pub const LY_NEXT: i32 = 5076;
+pub const SAMPLE_HOUSE: i32 = 5077;
+pub const SCHEDULES: i32 = 5078;
+pub const SCHED_DOOR: i32 = 5079;
+pub const SCHED_WINDOW: i32 = 5080;
+pub const SCHED_FINISH: i32 = 5081;
+pub const SCHED_WALL: i32 = 5082;
+pub const SCHED_NOTE: i32 = 5083;
+pub const COST_FLOOR: i32 = 5084;
+pub const COST_SELECTED: i32 = 5085;
+pub const COST_ROOM: i32 = 5086;
+pub const COST_MASTER: i32 = 5087;
+pub const COST_MANAGE: i32 = 5088;
+pub const COST_REPORT: i32 = 5089;
+pub const COST_PULL: i32 = 5090;
+pub const COST_PUSH: i32 = 5091;
+pub const R_PBR: i32 = 5092;
+pub const R_GLASS: i32 = 5093;
+pub const R_TECH: i32 = 5094;
+pub const R_WATER: i32 = 5095;
+pub const R_HAND: i32 = 5096;
+pub const R_DUO: i32 = 5097;
+pub const R_NEXT: i32 = 5098;
+pub const R_PREV: i32 = 5099;
+pub const R_OPTIONS: i32 = 5100;
+pub const R_REFLECT: i32 = 5101;
+pub const R_DEPTH: i32 = 5102;
+pub const R_SLICE: i32 = 5103;
+pub const R_DENOISE: i32 = 5104;
+pub const R_ROTATE: i32 = 5105;
+pub const R_EDGES: i32 = 5106;
+pub const R_AO: i32 = 5107;
+pub const R_BLOOM: i32 = 5108;
+pub const R_SKY: i32 = 5109;
+pub const R_BACKDROP: i32 = 5110;
+pub const R_IMPORT: i32 = 5111;
+pub const R_EXPORT: i32 = 5112;
+pub const R_TRACE: i32 = 5113;
+pub const R_BAR: i32 = 5114;
+pub const SUN_DATE: i32 = 5115;
+pub const SUN_STUDY: i32 = 5116;
+pub const SUN_IMAGES: i32 = 5117;
+pub const SUN_NOW: i32 = 5118;
+pub const SUN_ON: i32 = 5119;
+pub const SUN_MOVE: i32 = 5120;
+pub const MOON_MOVE: i32 = 5121;
+pub const SUN_NIGHT: i32 = 5122;
+pub const SUN_SHAPE: i32 = 5123;
+pub const SUN_CLEAR: i32 = 5124;
+pub const CAM_VR: i32 = 5125;
+pub const WALK_RECORD: i32 = 5126;
+pub const WALK_PAUSE: i32 = 5127;
+pub const WALK_STOP_RECORD: i32 = 5128;
+pub const WALK_FRAME: i32 = 5129;
+pub const WALK_PLAY: i32 = 5130;
+pub const WALK_STOP: i32 = 5131;
+pub const WALK_KEY_DELETE: i32 = 5132;
+pub const WALK_PREVIEW: i32 = 5133;
+pub const WALK_KEY_ADD: i32 = 5134;
+pub const NAV_ORBIT: i32 = 5135;
+pub const NAV_PAN: i32 = 5136;
+pub const NAV_DOLLY: i32 = 5137;
+pub const NAV_TILT: i32 = 5138;
+pub const NAV_CENTER: i32 = 5139;
+pub const NAV_FOCUS: i32 = 5140;
+pub const NAV_SELECTION: i32 = 5141;
+pub const KEY_ORBIT: i32 = 5142;
+pub const KEY_PAN: i32 = 5143;
+pub const KEY_DOLLY: i32 = 5144;
+pub const KEY_TILT: i32 = 5145;
+pub const NAV_FORWARD: i32 = 5146;
+pub const NAV_BACK: i32 = 5147;
+pub const NAV_LEFT: i32 = 5148;
+pub const NAV_RIGHT: i32 = 5149;
+pub const NAV_UP: i32 = 5150;
+pub const NAV_DOWN: i32 = 5151;
+pub const NAV_IN: i32 = 5152;
+pub const NAV_OUT: i32 = 5153;
+pub const NAV_ORBIT_UP: i32 = 5154;
+pub const NAV_ORBIT_DOWN: i32 = 5155;
+pub const NAV_ORBIT_LEFT: i32 = 5156;
+pub const NAV_ORBIT_RIGHT: i32 = 5157;
+pub const NAV_TILT_UP: i32 = 5158;
+pub const NAV_TILT_DOWN: i32 = 5159;
+pub const NAV_TURN_LEFT: i32 = 5160;
+pub const NAV_TURN_RIGHT: i32 = 5161;
+pub const NAV_SPIN: i32 = 5162;
+pub const NAV_SHADOW: i32 = 5163;
+pub const NAV_HIDE: i32 = 5164;
+pub const NAV_CAPTURE: i32 = 5165;
+pub const AXES_FLOAT: i32 = 5166;
+pub const AXES_FIXED: i32 = 5167;
+pub const AXES_ORIGIN: i32 = 5168;
+pub const CAM_PLACE: i32 = 5169;
+pub const CAM_SECTION: i32 = 5170;
+pub const CAM_BACK_CLIP: i32 = 5171;
+pub const CAM_WALL: i32 = 5172;
+pub const CAM_OPEN: i32 = 5173;
+pub const CAM_ORTHO: i32 = 5174;
+pub const CAM_ORTHO_FLOOR: i32 = 5175;
+pub const CAM_BACK: i32 = 5176;
+pub const CAM_LEFT: i32 = 5177;
+pub const CAM_ALL: i32 = 5178;
+pub const CAM_EDIT: i32 = 5179;
+pub const CAM_SAVE: i32 = 5180;
+pub const CAM_RESET: i32 = 5181;
+pub const CAM_POSITION: i32 = 5182;
+pub const CAM_BAR: i32 = 5183;
+pub const CAM_DEFAULTS: i32 = 5184;
+pub const CAM_PATH: i32 = 5185;
+pub const DIM_AUTO_INSIDE: i32 = 5186;
+pub const DIM_DELETE_AUTO: i32 = 5187;
+pub const DIM_DELETE_SHOWN: i32 = 5188;
+pub const DIM_TEMP: i32 = 5189;
+pub const DIM_EXTENSIONS: i32 = 5190;
+pub const DIM_TEXT: i32 = 5191;
+pub const DIM_MARK: i32 = 5192;
+pub const DIM_AUTO_ROOM: i32 = 5193;
+pub const DIM_END: i32 = 5194;
+pub const DIM_POINTS: i32 = 5195;
+pub const DIM_INTERIOR: i32 = 5196;
+pub const DIM_BASELINE: i32 = 5197;
+pub const DIM_RUNNING: i32 = 5198;
+pub const DIM_CENTERLINE: i32 = 5199;
+pub const DIM_ANGLE: i32 = 5200;
+pub const DIM_TAPE: i32 = 5201;
+pub const NOTE_TYPES: i32 = 5202;
+pub const NOTE_FIND: i32 = 5203;
+pub const NOTE_MACROS: i32 = 5204;
+pub const NOTE_RICH: i32 = 5205;
+pub const NOTE_LEADER: i32 = 5206;
+pub const NOTE_CALLOUT: i32 = 5207;
+pub const NOTE_MARK: i32 = 5208;
+pub const NOTE_POINT: i32 = 5209;
+pub const NOTE_FLAG: i32 = 5210;
+pub const NOTE_LIST: i32 = 5211;
+pub const NOTE_LABEL: i32 = 5212;
+pub const NOTE_NORTH: i32 = 5213;
+pub const NOTE_CLOUD: i32 = 5214;
+pub const NOTE_INLINE: i32 = 5215;
+pub const NOTE_DEFAULTS: i32 = 5216;
+pub const NOTE_STYLES: i32 = 5217;
+pub const NOTE_ADD_LEADER: i32 = 5218;
+pub const NOTE_CLEAR_LEADERS: i32 = 5219;
+pub const CAD_CLEAR_POINTS: i32 = 5220;
+pub const CAD_INPUT_POINT: i32 = 5221;
+pub const CAD_INPUT_LINE: i32 = 5222;
+pub const CAD_INPUT_ARC: i32 = 5223;
+pub const CAD_ARC_FREE: i32 = 5224;
+pub const CAD_ARC_CENTER: i32 = 5225;
+pub const CAD_ARC_THIRD: i32 = 5226;
+pub const CAD_ARC_TANGENT: i32 = 5227;
+pub const CAD_ARC_ABOUT: i32 = 5228;
+pub const CAD_BLOCKS: i32 = 5229;
+pub const CAD_ARROW: i32 = 5230;
+pub const CAD_POLY: i32 = 5231;
+pub const CAD_GUIDE: i32 = 5232;
+pub const CAD_SPLINE: i32 = 5233;
+pub const CAD_BOX: i32 = 5234;
+pub const CAD_OVAL: i32 = 5235;
+pub const CAD_ELLIPSE: i32 = 5236;
+pub const CAD_CIRCLE_RAD: i32 = 5237;
+pub const CAD_POINT: i32 = 5238;
+pub const CAD_STRETCH: i32 = 5239;
+pub const CAD_INSERT_BLOCK: i32 = 5240;
+pub const CAD_PICK: i32 = 5241;
+pub const CAD_MAKE_BLOCK: i32 = 5242;
+pub const CAD_EXPLODE: i32 = 5243;
+pub const CAD_BREAK: i32 = 5244;
+pub const CAD_JOIN: i32 = 5245;
+pub const CAD_FILLET: i32 = 5246;
+pub const CAD_CHAMFER: i32 = 5247;
+pub const CAD_SET_RADIUS: i32 = 5248;
+pub const CAD_TRIM: i32 = 5249;
+pub const CAD_EXTEND: i32 = 5250;
+pub const CAD_LINE_ARC: i32 = 5251;
+pub const CAD_CLOSE: i32 = 5252;
+pub const CAD_SIMPLIFY: i32 = 5253;
+pub const CAD_CONVERT: i32 = 5254;
+pub const CAD_OFFSET: i32 = 5255;
+pub const CAD_JOIN_CHAINS: i32 = 5256;
+pub const CAD_DEFAULTS: i32 = 5257;
+pub const CAD_SPLIT_LINES: i32 = 5258;
+pub const PLANT_CHOOSE: i32 = 5259;
+pub const PLANT_LIBRARY: i32 = 5260;
+pub const PLANT_IMAGE: i32 = 5261;
+pub const PLANT_GROW: i32 = 5262;
+pub const PLANT_ZONES: i32 = 5263;
+pub const PLANT_SCHEDULE: i32 = 5264;
+pub const PLANT_DEFAULTS: i32 = 5265;
+pub const SITE_CONTOURS: i32 = 5266;
+pub const SITE_DELETE: i32 = 5267;
+pub const SITE_BEARINGS: i32 = 5268;
+pub const SITE_IMPORT: i32 = 5269;
+pub const SITE_SPLINE: i32 = 5270;
+pub const SITE_ELEVATION: i32 = 5271;
+pub const SITE_BREAK: i32 = 5272;
+pub const SITE_FLAT: i32 = 5273;
+pub const SITE_RAISED: i32 = 5274;
+pub const SITE_LOWERED: i32 = 5275;
+pub const SITE_HOLE: i32 = 5276;
+pub const SITE_PROPERTY: i32 = 5277;
+pub const SITE_DRIVE_CURVE: i32 = 5278;
+pub const SITE_DRIVE_LINE: i32 = 5279;
+pub const SITE_WALK_CURVE: i32 = 5280;
+pub const SITE_WALK_LINE: i32 = 5281;
+pub const SITE_PATH: i32 = 5282;
+pub const SITE_ROUND: i32 = 5283;
+pub const SITE_KIDNEY: i32 = 5284;
+pub const SITE_BED: i32 = 5285;
+pub const SITE_BED_ROUND: i32 = 5286;
+pub const SITE_BED_KIDNEY: i32 = 5287;
+pub const SITE_GRASS: i32 = 5288;
+pub const SITE_GRASS_ROUND: i32 = 5289;
+pub const SITE_POND: i32 = 5290;
+pub const SITE_POND_ROUND: i32 = 5291;
+pub const SITE_POND_KIDNEY: i32 = 5292;
+pub const SITE_STEP: i32 = 5293;
+pub const SITE_STEP_ROUND: i32 = 5294;
+pub const SITE_FENCE: i32 = 5295;
+pub const SITE_WALL: i32 = 5296;
+pub const SITE_WALL_CURVE: i32 = 5297;
+pub const SITE_RETAIN: i32 = 5298;
+pub const SITE_RETAIN_CURVE: i32 = 5299;
+pub const SITE_CURB: i32 = 5300;
+pub const SITE_CURB_CURVE: i32 = 5301;
+pub const SITE_SET_REF: i32 = 5302;
+pub const SITE_DEL_REF: i32 = 5303;
+pub const SITE_CUT_HOUSE: i32 = 5304;
+pub const PIPE_VENT: i32 = 5305;
+pub const PIPE_GAS: i32 = 5306;
+pub const DUCT_RETURN: i32 = 5307;
+pub const DUCT_FLEX: i32 = 5308;
+pub const PIPE_CONNECT: i32 = 5309;
+pub const DUCT_CONNECT: i32 = 5310;
+pub const MEP_REMOVE: i32 = 5311;
+pub const MEP_DEFAULTS: i32 = 5312;
+pub const PIPE_SCHEDULE: i32 = 5313;
+pub const DUCT_SCHEDULE: i32 = 5314;
+pub const PIPE_SHOW: i32 = 5315;
+pub const DUCT_SHOW: i32 = 5316;
+pub const MEP_XRAY: i32 = 5317;
+pub const EL_MASTER: i32 = 5318;
+pub const EL_AUTO_OUTLET: i32 = 5319;
+pub const EL_FLOOR_OUTLETS: i32 = 5320;
+pub const EL_AUTO_LIGHT: i32 = 5321;
+pub const EL_ON: i32 = 5322;
+pub const EL_OFF: i32 = 5323;
+pub const EL_DELETE: i32 = 5324;
+pub const EL_SCHEDULE: i32 = 5325;
+pub const EL_ADJUST: i32 = 5326;
+pub const EL_OUTLET: i32 = 5327;
+pub const EL_GFCI: i32 = 5328;
+pub const EL_220: i32 = 5329;
+pub const EL_SWITCH: i32 = 5330;
+pub const EL_LIGHT: i32 = 5331;
+pub const EL_ADD_LIGHT: i32 = 5332;
+pub const EL_TO_GFCI: i32 = 5333;
+pub const EL_TO_110: i32 = 5334;
+pub const EL_BRIGHTNESS: i32 = 5335;
+pub const EL_LIGHT_SET: i32 = 5336;
+pub const EL_SET_DEFAULT: i32 = 5337;
+pub const EL_RESET_BOW: i32 = 5338;
+pub const EL_SELECTION_ON: i32 = 5339;
+pub const EL_SELECTION_OFF: i32 = 5340;
+pub const TRIM_BOARDS: i32 = 5341;
+pub const TRIM_QUOINS: i32 = 5342;
+pub const MOLD_DEFAULTS: i32 = 5343;
+pub const MOLD_ROOMS: i32 = 5344;
+pub const MOLD_RESET: i32 = 5345;
+pub const MOLD_REPORT: i32 = 5346;
+pub const MOLD_LINE: i32 = 5347;
+pub const MOLD_PATH: i32 = 5348;
+pub const TRIM_BOARD: i32 = 5349;
+pub const TRIM_QUOIN: i32 = 5350;
+pub const MOLD_REPLACE: i32 = 5351;
+pub const MOLD_ROOM_PATH: i32 = 5352;
+pub const MOLD_COVERINGS: i32 = 5353;
+pub const FX_APPLIANCES: i32 = 5354;
+pub const FX_PLUMBING: i32 = 5355;
+pub const FX_FIREPLACES: i32 = 5356;
+pub const FX_REPORT: i32 = 5357;
+pub const FX_LAND: i32 = 5358;
+pub const CAB_DEFAULTS: i32 = 5359;
+pub const CAB_SCHEDULE: i32 = 5360;
+pub const CAB_LIBRARY: i32 = 5361;
+pub const COUNTER_DRAW: i32 = 5362;
+pub const COUNTER_HOLE: i32 = 5363;
+pub const SPLASH_DRAW: i32 = 5364;
+pub const CAB_BASE: i32 = 5365;
+pub const CAB_WALL: i32 = 5366;
+pub const CAB_TALL: i32 = 5367;
+pub const CAB_ISLAND: i32 = 5368;
+pub const CAB_VANITY: i32 = 5369;
+pub const CAB_FILLER: i32 = 5370;
+pub const CAB_WALL_FILLER: i32 = 5371;
+pub const CAB_TALL_FILLER: i32 = 5372;
+pub const CAB_SHELF: i32 = 5373;
+pub const CAB_PARTITION: i32 = 5374;
+pub const CAB_GENERATE: i32 = 5375;
+pub const CAB_OPEN_DOORS: i32 = 5376;
+pub const CAB_CLOSE_DOORS: i32 = 5377;
+pub const CAB_OPEN_DRAWERS: i32 = 5378;
+pub const CAB_CLOSE_DRAWERS: i32 = 5379;
+pub const CAB_SET_DEFAULT: i32 = 5380;
+pub const CAB_FRONTS: i32 = 5381;
+pub const CAB_RESET: i32 = 5382;
+pub const MAT_PLAN: i32 = 5383;
+pub const MAT_NEW: i32 = 5384;
+pub const MAT_EDIT: i32 = 5385;
+pub const MAT_IMPORT: i32 = 5386;
+pub const MAT_COMPONENT: i32 = 5387;
+pub const MAT_OBJECT: i32 = 5388;
+pub const MAT_ROOM: i32 = 5389;
+pub const MAT_FLOOR: i32 = 5390;
+pub const MAT_WHOLE: i32 = 5391;
+pub const MAT_MATCH: i32 = 5392;
+pub const MAT_BLEND: i32 = 5393;
+pub const MAT_LIBRARY: i32 = 5394;
+pub const MAT_REPLACE: i32 = 5395;
+pub const MAT_PURGE: i32 = 5396;
+pub const PAINT_PICK: i32 = 5397;
+pub const PAINT_EDIT: i32 = 5398;
+pub const MAT_OPTIONS: i32 = 5399;
+pub const MAT_DUPLICATE: i32 = 5400;
+pub const MAT_RESTORE: i32 = 5401;
+pub const MAT_CATALOG: i32 = 5402;
+pub const MAT_KEEP: i32 = 5403;
+pub const SHOW_FRAME: i32 = 5404;
+pub const FRAME_ALL: i32 = 5405;
+pub const FRAME_PLAN: i32 = 5406;
+pub const FRAME_JOIST: i32 = 5407;
+pub const FRAME_RAFTER: i32 = 5408;
+pub const FRAME_BEAM: i32 = 5409;
+pub const FRAME_BLOCK: i32 = 5410;
+pub const FRAME_GENERAL: i32 = 5411;
+pub const FRAME_BEARING: i32 = 5412;
+pub const FRAME_DIRECTION: i32 = 5413;
+pub const FRAME_TRUSS: i32 = 5414;
+pub const FRAME_FLOOR_TRUSS: i32 = 5415;
+pub const FRAME_GIRDER: i32 = 5416;
+pub const FRAME_REF: i32 = 5417;
+pub const FRAME_SELECTED: i32 = 5418;
+pub const FRAME_PARENT: i32 = 5419;
+pub const FRAME_KEEP: i32 = 5420;
+pub const FRAME_HEADERS: i32 = 5421;
+pub const FRAME_LEVEL: i32 = 5422;
+pub const DECK_RAIL: i32 = 5423;
+pub const DRAW_PORCH: i32 = 5424;
+pub const SITE_POLYGON: i32 = 5425;
+pub const DECK_DETAILS: i32 = 5426;
+pub const DRAW_RAILING: i32 = 5427;
+pub const MAKE_WELL: i32 = 5428;
+pub const ADD_STAIR_BREAK: i32 = 5429;
+pub const REMOVE_STAIR_BREAK: i32 = 5430;
+pub const STAIR_DEFAULTS: i32 = 5431;
+pub const STAIR_DOWN: i32 = 5432;
+pub const STRUCT_COLUMN: i32 = 5433;
+pub const STRUCT_SOFFIT: i32 = 5434;
+pub const REBUILD_ROOF: i32 = 5435;
+pub const AUTO_ROOF: i32 = 5436;
+pub const EDIT_ROOFS: i32 = 5437;
+pub const ROOF_PLANE: i32 = 5438;
+pub const GABLE_LINE: i32 = 5439;
+pub const ROOF_JOIN_TOOL: i32 = 5440;
+pub const SKY_LIGHT: i32 = 5441;
+pub const ROOF_HOLE: i32 = 5442;
+pub const DORMER: i32 = 5443;
+pub const FLOAT_DORMER: i32 = 5444;
+pub const GABLE_WINDOW: i32 = 5445;
+pub const REMOVE_GABLE: i32 = 5446;
+pub const JOIN_ROOFS: i32 = 5447;
+pub const GABLE_WALLS: i32 = 5448;
+pub const HIP_WALLS: i32 = 5449;
+pub const FOUNDATION_DEFAULTS: i32 = 5450;
+pub const FOUNDATION_AUTO: i32 = 5451;
+pub const FOUNDATION_SELECT: i32 = 5452;
+pub const FOUNDATION_REMOVE: i32 = 5453;
+pub const SLAB_DRAW: i32 = 5454;
+pub const SLAB_EDGE: i32 = 5455;
+pub const SLAB_CUT: i32 = 5456;
+pub const ROUND_PIER: i32 = 5457;
+pub const SQUARE_PAD: i32 = 5458;
+pub const ROOM_DEFINITIONS: i32 = 5459;
+pub const AUTO_ROOM_NAMES: i32 = 5460;
+pub const CEILING_MENU: i32 = 5461;
+pub const FLAT_CEILING: i32 = 5462;
+pub const VAULT_CEILING: i32 = 5463;
+pub const CATHEDRAL: i32 = 5464;
+pub const TRAY_CEILING: i32 = 5465;
+pub const COFFER_CEILING: i32 = 5466;
+pub const NO_CEILING: i32 = 5467;
+pub const CEILING_PLANE: i32 = 5468;
+pub const DELETE_CEILINGS: i32 = 5469;
+pub const MAKE_UNIT: i32 = 5470;
+pub const EXPLODE_UNIT: i32 = 5471;
+pub const OPEN_2D: i32 = 5472;
+pub const CLOSE_2D: i32 = 5473;
+pub const OPEN_3D: i32 = 5474;
+pub const CLOSE_3D: i32 = 5475;
+pub const SLIDING_DOOR: i32 = 5476;
+pub const GARAGE_DOOR: i32 = 5477;
+pub const BAY_WINDOW: i32 = 5478;
+pub const BOW_WINDOW: i32 = 5479;
+pub const OPENING_DEFAULTS: i32 = 5480;
+pub const POLYGON_ROOM: i32 = 5481;
+pub const FIX_WALLS: i32 = 5482;
+pub const WALL_TYPES_EDIT: i32 = 5483;
+pub const WALL_HATCH: i32 = 5484;
+pub const WALL_REGION: i32 = 5485;
+pub const SLAB_FOOTING: i32 = 5486;
+pub const PONY_WALL: i32 = 5487;
+pub const GLASS_WALL: i32 = 5488;
+pub const GLASS_PONY: i32 = 5489;
+pub const CURVE_EXT: i32 = 5490;
+pub const CURVE_INT: i32 = 5491;
+pub const CURVE_FOUND: i32 = 5492;
+pub const CURVE_HALF: i32 = 5493;
+pub const CURVE_PONY: i32 = 5494;
+pub const KEY_EDITOR: i32 = 5495;
+pub const PASTE_HOLD: i32 = 5496;
+pub const COPY_IN_PLACE: i32 = 5497;
+pub const DUPLICATE_ITEM: i32 = 5498;
+pub const COPY_POSITION: i32 = 5499;
+pub const POSITION_PASTE: i32 = 5500;
+pub const NEXT_HIT: i32 = 5501;
+pub const TRANSFORM: i32 = 5502;
+pub const MULTIPLE_COPY: i32 = 5503;
+pub const PARALLEL_ITEM: i32 = 5504;
+pub const POINT_MOVE: i32 = 5505;
+pub const CENTER_ITEM: i32 = 5506;
+pub const REFLECT_ITEM: i32 = 5507;
+pub const ADD_BREAK: i32 = 5508;
+pub const ENTITY_LAYER: i32 = 5509;
+pub const ALIGN_ITEMS: i32 = 5510;
+pub const LAYER_PAINT: i32 = 5511;
+pub const LAYER_PICK: i32 = 5512;
+pub const MANAGE_LAYERS: i32 = 5513;
+pub const NEW_LAYER: i32 = 5514;
+pub const LAYER_PRESETS: i32 = 5515;
+pub const ZOOM_REGION: i32 = 5516;
+pub const PAN_TOOL: i32 = 5517;
+pub const NEW_WALL_OPTIONS: i32 = 5518;
+pub const RESET_WALL_OPTIONS: i32 = 5519;
+pub const NEW_OPENING_OPTIONS: i32 = 5520;
+pub const RESET_OPENING_OPTIONS: i32 = 5521;
+pub const NEW_BEAM_OPTIONS: i32 = 5522;
+pub const RESET_BEAM_OPTIONS: i32 = 5523;
+pub const NEW_DECK_OPTIONS: i32 = 5524;
+pub const RESET_DECK_OPTIONS: i32 = 5525;
+pub const DECK_TO_ROOM: i32 = 5526;
+pub const NEW_STAIR_OPTIONS: i32 = 5527;
+pub const RESET_STAIR_OPTIONS: i32 = 5528;
+pub const NEW_ROOF_OPTIONS: i32 = 5529;
+pub const RESET_ROOF_OPTIONS: i32 = 5530;
+pub const NEW_SITE_OPTIONS: i32 = 5531;
+pub const RESET_SITE_OPTIONS: i32 = 5532;
+pub const DORMER_DEFAULTS: i32 = 5533;
+pub const IMAGE_PLAN: i32 = 5534;
+pub const IMAGE_3D: i32 = 5535;
+pub const MODEL_EXPORT: i32 = 5536;
+pub const WALK_SELECTED_FILE: i32 = 5537;
+pub const NEW_SHAPED_STAIR: i32 = 5538;
+pub const FIT_BUILDING: i32 = 5539;
+pub const FIT_MODEL: i32 = 5540;
+pub const EXIT_CAMERA: i32 = 5541;
+pub const CAM_ISO_PREV: i32 = 5542;
+pub const CAM_ISO_NEXT: i32 = 5543;
+pub const CAM_LOWER: i32 = 5544;
+pub const LIBRARY_ITEM: i32 = 6000;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WallPreset {
+    pub width: f64,
+    pub height: f64,
+    pub kind: i32,
+    pub style: [i8; 32],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BeamPreset {
+    pub width: f64,
+    pub depth: f64,
+    pub top: f64,
+    pub plies: i32,
+    pub drywall: bool,
+    pub fixed: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DeckPreset {
+    pub material: [i8; 256],
+    pub edges: [i8; 16],
+    pub style: [i8; 32],
+    pub height: f64,
+    pub rail: f64,
+    pub fixed: bool,
+    pub steps: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct StairPreset {
+    pub width: [f64; 8],
+    pub tread: f64,
+    pub rotation: [f64; 9],
+    pub rails: [i8; 8],
+    pub style: [i8; 32],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ViewBox {
+    pub lo: V3,
+    pub hi: V3,
+    pub valid: bool,
+    pub has_frame: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PasteOutline {
+    pub points: *mut V,
+    pub delta: V,
+    pub box_: Bounds,
+    pub n: i32,
+    pub capacity: i32,
+    pub limited: bool,
+    pub placed: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct AppPart0 {
+    pub style: [i8; 32],
+    pub material: [[i8; 64]; 6],
+    pub height: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct AppPart1 {
+    pub pitch: f64,
+    pub overhang: f64,
+    pub ceiling_pitch: f64,
+    pub pitch_set: bool,
+    pub overhang_set: bool,
+    pub shaft: bool,
+    pub ceiling_pitch_set: bool,
+    pub shape: [i8; 12],
+    pub lock: [i8; 16],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct AppPart2 {
+    pub center: V,
+    pub scale: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct AppPart3 {
+    pub wall: *mut Json,
+    pub a: V,
+    pub b: V,
+    pub normal: V,
+    pub base: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct App {
+    pub main: *mut c_void,
+    pub canvas: *mut c_void,
+    pub gl: *mut c_void,
+    pub tab: *mut c_void,
+    pub view_list: *mut c_void,
+    pub status: *mut c_void,
+    pub instance: *mut c_void,
+    pub font: *mut c_void,
+    pub dpi: i32,
+    pub rc: *mut c_void,
+    pub dc: *mut c_void,
+    pub list: u32,
+    pub outline_list: u32,
+    pub feature_list: u32,
+    pub pane_list: u32,
+    pub feature_limited: bool,
+    pub outline_selection: u64,
+    pub mirrors: *mut MirrorBook,
+    pub image_eye: V,
+    pub turning_plants: bool,
+    pub lens: *mut Json,
+    pub focus_length: f64,
+    pub camera_moved: bool,
+    pub alternate_camera: bool,
+    pub fit_box: ViewBox,
+    pub fit_aspect: f64,
+    pub fit_revision: u64,
+    pub mouse_nav: i32,
+    pub key_nav: i32,
+    pub click_nav: i32,
+    pub drag_nav: i32,
+    pub spin: f64,
+    pub drag_speed: f64,
+    pub nav_time: u64,
+    pub drag_time: u64,
+    pub camera_bar: *mut c_void,
+    pub camera_title: *mut c_void,
+    pub texture_names: *mut u32,
+    pub texture_count: i32,
+    pub room_cards: *mut RoomCard,
+    pub card_count: i32,
+    pub doc: Document,
+    pub lib: Library,
+    pub faces: Faces,
+    pub room_refs: *mut Json,
+    pub preview_member: *mut Json,
+    pub preview_hosts: *mut Json,
+    pub thin_lines: bool,
+    pub spec_edit: bool,
+    pub sel: *mut Json,
+    pub item: *mut Json,
+    pub clipboard: *mut Json,
+    pub style: *mut Json,
+    pub wire: *mut Json,
+    pub draft_path: *mut Json,
+    pub structure_items: [*mut Json; 2],
+    pub structure_angles: [f64; 2],
+    pub paste: PasteOutline,
+    pub last_walk_click: V,
+    pub walk_click_valid: bool,
+    pub picked_frame: i32,
+    pub wire_first: *mut Json,
+    pub wire_press: *mut Json,
+    pub wire_chained: bool,
+    pub wire_star: bool,
+    pub prefs: *mut Json,
+    pub templates: *mut Json,
+    pub catalog: *mut Json,
+    pub catalog_path: [u16; 1024],
+    pub roaming: [u16; 640],
+    pub preferences_path: [u16; 1024],
+    pub templates_path: [u16; 1024],
+    pub action: [i8; 128],
+    pub tiled: bool,
+    pub above: bool,
+    pub hide_above: bool,
+    pub crosshairs: bool,
+    pub snap_active: bool,
+    pub reference_level: [i8; 512],
+    pub snap_kind: i32,
+    pub snapped: V,
+    pub edit_mode: i32,
+    pub edit_step: i32,
+    pub marquee: i32,
+    pub copy_mode: i32,
+    pub resume_tool: bool,
+    pub drag_copy: bool,
+    pub drag_ctrl: bool,
+    pub drag_shift: bool,
+    pub context_selection: bool,
+    pub chorded: bool,
+    pub press_moved: bool,
+    pub deselected: bool,
+    pub have_click: bool,
+    pub double_wall: bool,
+    pub dim_extensions: bool,
+    pub chain_press: bool,
+    pub chain_next: bool,
+    pub chain_placed: bool,
+    pub press_alt: bool,
+    pub suppress_double: bool,
+    pub press_button: u32,
+    pub press_keys: u64,
+    pub press_pixel: V,
+    pub last_click: V,
+    pub chain_start: V,
+    pub variant: i32,
+    pub lights_mode: i32,
+    pub wall_preset: [WallPreset; 12],
+    pub beam_preset: BeamPreset,
+    pub deck_preset: [DeckPreset; 3],
+    pub stair_preset: StairPreset,
+    pub site_preset: AppPart0,
+    pub roof_preset: AppPart1,
+    pub render_tabs: *mut Json,
+    pub render_preview: *mut Json,
+    pub render_bar: *mut c_void,
+    pub stair_down: bool,
+    pub stair_lock_top: bool,
+    pub tool_options: *mut Json,
+    pub sketch: *mut Json,
+    pub cad_points: *mut Json,
+    pub arc_track: *mut Json,
+    pub sketch_closed: bool,
+    pub sketch_done: *mut c_void,
+    pub bending: bool,
+    pub bend_a: V,
+    pub bend_b: V,
+    pub picked_layer: [i8; 512],
+    pub edit_start: V,
+    pub zoom_history: [AppPart2; 50],
+    pub zoom_count: i32,
+    pub wheel_tick: u64,
+    pub others: [*mut Json; 4095],
+    pub others_count: i32,
+    pub stair_kind: i32,
+    pub level: i32,
+    pub tool: i32,
+    pub view: i32,
+    pub mode: i32,
+    pub width: i32,
+    pub height: i32,
+    pub drag: i32,
+    pub handle: i32,
+    pub tiled_view: i32,
+    pub recovery_revision: u64,
+    pub recovery_time: u64,
+    pub zoom: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub distance: f64,
+    pub eye: f64,
+    pub fov: f64,
+    pub placement_angle: f64,
+    pub walk_base: f64,
+    pub center: V,
+    pub start: V,
+    pub end: V,
+    pub mouse: V,
+    pub last: V,
+    pub target: V,
+    pub model_pixel: V,
+    pub picked_normal: V,
+    pub picked_owner: *mut Json,
+    pub model_hover: bool,
+    pub corner_hover: bool,
+    pub region_drag: AppPart3,
+    pub mep_xray: bool,
+    pub grid: bool,
+    pub ghost: bool,
+    pub side: bool,
+    pub rebuild: bool,
+    pub chain: bool,
+    pub sync: bool,
+    pub printing: bool,
+    pub monochrome: bool,
+    pub image_output: bool,
+    pub image_failed: bool,
+    pub typed: [i8; 96],
+    pub path: [u16; 32768],
+    pub recovery: [u16; 1024],
+}
+#[inline]
+pub unsafe extern "C" fn ui_dpi() -> i32 {
+    return if app.dpi >= 96 && app.dpi <= 768 {
+        app.dpi
+    } else {
+        96
+    };
+}
+
+#[inline]
+pub unsafe extern "C" fn tool_zoom() -> f64 {
+    return if (app.printing as i32) != 0 {
+        app.zoom
+    } else {
+        (app.zoom * (96.0f64 / (ui_dpi() as f64)))
+    };
+}
+
+#[inline]
+pub unsafe extern "C" fn ui_px(units0: i32) -> i32 {
+    return MulDiv(units0, ui_dpi(), 96);
+}
+
+#[inline]
+pub unsafe extern "C" fn ui_units(pixels: i32) -> i32 {
+    return MulDiv(pixels, 96, ui_dpi());
+}
+
+#[inline]
+pub unsafe extern "C" fn ui_metric(id0: i32) -> i32 {
+    return GetSystemMetricsForDpi(id0, ui_dpi() as u32);
+}
+
+#[inline]
+pub unsafe extern "C" fn window_dpi(h: *mut c_void) -> i32 {
+    let dpi: u32 = GetDpiForWindow(h);
+    return (if dpi >= 96u32 && dpi <= 768u32 {
+        (dpi as i32)
+    } else {
+        ui_dpi()
+    });
+}
+
+#[inline]
+pub unsafe extern "C" fn select_one(o: *mut Json) {
+    app.context_selection = false;
+    if o.is_null() || app.sel != o {
+        app.dim_extensions = false;
+        app.picked_frame = -1i32;
+    }
+    if o.is_null() {
+        app.copy_mode = 0;
+    }
+    app.sel = o;
+    app.others_count = 0;
+}
+
+#[inline]
+pub unsafe extern "C" fn selection_count() -> i32 {
+    return if !app.sel.is_null() {
+        (app.others_count + 1)
+    } else {
+        0
+    };
+}
+
+#[inline]
+pub unsafe extern "C" fn selected_at(i: i32) -> *mut Json {
+    return if i != 0 {
+        (*(&raw mut app.others as *mut *mut Json).offset((i - 1) as isize))
+    } else {
+        app.sel
+    };
+}
+
+pub const GRIP_MOVE: i32 = 3;
+pub const GRIP_ROTATE: i32 = 4;
+pub const GRIP_SWING: i32 = 5;
+pub const GRIP_JAMB_A: i32 = 6;
+pub const GRIP_JAMB_B: i32 = 7;
+pub const GRIP_CURVE_A: i32 = 8;
+pub const GRIP_CURVE_B: i32 = 9;
+pub const GRIP_CONNECT: i32 = 10;
+pub const GRIP_SITE_REFERENCE: i32 = 11;
+pub const GRIP_SITE_RADIUS: i32 = 12;
+pub const GRIP_SITE_GATE: i32 = 13;
+pub const GRIP_NOTE_TIP: i32 = 14;
+pub const GRIP_NOTE_WIDTH: i32 = 15;
+pub const GRIP_CORNER: i32 = 16;
+pub const GRIP_EDGE: i32 = 20;
+pub const GRIP_END: i32 = 24;
+pub const SNAP_END: i32 = 0;
+pub const SNAP_MID: i32 = 1;
+pub const SNAP_CENTER: i32 = 2;
+pub const SNAP_QUAD: i32 = 3;
+pub const SNAP_CROSS: i32 = 4;
+pub const SNAP_PERP: i32 = 5;
+pub const SNAP_NEAR: i32 = 6;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PlanGrips {
+    pub center: V,
+    pub at: [V; 12],
+    pub code: [i32; 12],
+    pub n: i32,
+    pub box_: Bounds,
+    pub fence: *mut Json,
+    pub leaders: *mut Json,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Transform {
+    pub delta: V,
+    pub center: V,
+    pub angle: f64,
+    pub reflect: bool,
+}
+pub type WallPreview = *mut c_void;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct EditAction {
+    pub definition: *mut Json,
+    pub cmd: i32,
+    pub band: i32,
+    pub enabled: bool,
+    pub checked: bool,
+}
+pub const EDIT_CAP: i32 = 128;
+pub const EDIT_BASE: i32 = 10000;
+pub const EDIT_ALIGN: i32 = 10200;
+pub const DISTANCE: i32 = 0;
+pub const REAL_VALUE: i32 = 1;
+pub const LABEL: i32 = 2;
+pub const POSITIVE: i32 = 3;
+pub const CHECK_BOX: i32 = 4;
+pub const CHOICE: i32 = 5;
+pub const INTEGER: i32 = 6;
+pub const DEGREES: i32 = 7;
+pub const ANGLE_VALUE: i32 = 8;
+pub const ROOF_PITCH: i32 = 9;
+pub const PITCH_ANGLE: i32 = 10;
+pub const HEX_COLOR: i32 = 11;
+pub const READ_FIELD: i32 = 12;
+pub const ACTION_FIELD: i32 = 13;
+pub const PAPER_LENGTH: i32 = 14;
+pub const PAPER_HEIGHT: i32 = 15;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Field {
+    pub o: *mut Json,
+    pub key: *mut i8,
+    pub label: *mut u16,
+    pub type_: i32,
+    pub value: f64,
+    pub edited: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Form {
+    pub fields: [Field; 8],
+    pub n: i32,
+    pub title: *mut u16,
+    pub owner: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Setting {
+    pub page: *mut u16,
+    pub path: *mut i8,
+    pub label: *mut u16,
+    pub type_: i32,
+    pub initial: f64,
+    pub min: f64,
+    pub max: f64,
+    pub options: *mut i8,
+    pub items: *mut Json,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Inspector {
+    pub title: *mut u16,
+    pub target: *mut Json,
+    pub fields: *mut Setting,
+    pub count: i32,
+    pub owner: *mut c_void,
+    pub initial_page: *mut u16,
+    pub defaults: *mut Json,
+    pub mixed: *mut Json,
+    pub material: bool,
+    pub image: *mut Json,
+    pub diagram: *mut c_void,
+    pub context: *mut c_void,
+    pub on_edit: *mut c_void,
+    pub validation_error: *mut u16,
+    pub preview_fields: *mut Json,
+    pub help: *mut u16,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PlanPalette {
+    pub background: u32,
+    pub line: u32,
+    pub fill: u32,
+    pub handle: u32,
+    pub secondary: u32,
+    pub selected_edge: u32,
+    pub grid: u32,
+    pub grid_major: u32,
+    pub snap: u32,
+    pub extension: u32,
+    pub crosshair: u32,
+    pub reference: u32,
+    pub dark: bool,
+    pub handle_size: i32,
+    pub fill_alpha: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct InterfacePalette {
+    pub chrome: u32,
+    pub raised: u32,
+    pub border: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub hover: u32,
+    pub pressed: u32,
+    pub accent: u32,
+    pub active: u32,
+    pub inactive: u32,
+    pub field: u32,
+    pub menu: u32,
+    pub dark: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PrintArea {
+    pub width: i32,
+    pub height: i32,
+    pub dpi_x: i32,
+    pub dpi_y: i32,
+    pub paper_width: i32,
+    pub paper_height: i32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+pub type PreparePrint = *mut c_void;
+pub type PrintPage = *mut c_void;
+pub const GROW_X: i32 = 1;
+pub const GROW_Y: i32 = 2;
+pub const MOVE_X: i32 = 4;
+pub const MOVE_Y: i32 = 8;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DialogAnchor {
+    pub id: i32,
+    pub flags: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DialogLayout {
+    pub size: tagSIZE,
+    pub anchors: *mut DialogAnchor,
+    pub count: i32,
+    pub dpi: i32,
+    pub base: [tagRECT; 32],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RoomSection {
+    pub valid: bool,
+    pub below: bool,
+    pub above: bool,
+    pub type_: [i8; 24],
+    pub base: f64,
+    pub floor: f64,
+    pub floor_finish: f64,
+    pub slab: f64,
+    pub ceiling: f64,
+    pub finish: f64,
+    pub depth: f64,
+    pub peak: f64,
+    pub upper: f64,
+    pub platform: f64,
+    pub drop: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SpecPreview {
+    pub plan: *mut Json,
+    pub hosts: *mut Json,
+    pub flat: Bounds,
+    pub ground: Bounds,
+    pub low: f64,
+    pub high: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub scale: f64,
+    pub pan: V,
+    pub technique: i32,
+    pub monochrome: bool,
+    pub weights: bool,
+    pub frame: bool,
+    pub room: RoomSection,
+}
+pub const MAX_TEXTURE_FIELDS: i32 = 24;
+pub type FilterRows = *mut c_void;
+pub const TOOL_MATCH_LIMIT: i32 = 14;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct OpeningPlacement {
+    pub wall: *mut Json,
+    pub existing: *mut Json,
+    pub draft: *mut Json,
+    pub fit: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RoomCaption {
+    pub name: [i8; 1024],
+    pub measure: [i8; 160],
+    pub area: [i8; 64],
+    pub lines: [*mut i8; 12],
+    pub n: i32,
+    pub names: i32,
+    pub anchor: V,
+    pub height: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FrameLabelBox {
+    pub center: V,
+    pub axis: V,
+    pub half_width: f64,
+    pub half_height: f64,
+    pub wall: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PlatformEdit {
+    pub defaults: *mut Json,
+    pub height: f64,
+    pub angle: f64,
+    pub base: f64,
+    pub grade: f64,
+    pub auto_height: f64,
+    pub auto_angle: f64,
+    pub follow: bool,
+    pub align: bool,
+    pub porch: bool,
+    pub slab: bool,
+    pub kind: *mut i8,
+}
+#[inline]
+pub unsafe extern "C" fn frame_tool() -> bool {
+    return app.variant >= FRAME_JOIST && app.variant <= FRAME_REF;
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Plank {
+    pub along: f64,
+    pub across: f64,
+    pub edge: f64,
+    pub board: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PaintHit {
+    pub owner: *mut Json,
+    pub level: *mut Json,
+    pub at: V,
+    pub room: i32,
+    pub slot: [i8; 128],
+    pub normal: V3,
+    pub elevation: f64,
+    pub distance: f64,
+    pub molding: i32,
+    pub source: *mut Json,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PaintSet {
+    pub items: *mut PaintHit,
+    pub n: i32,
+    pub capacity: i32,
+    pub limited: bool,
+}
+pub const CAB_BACK: i32 = 0;
+pub const CAB_SIDE: i32 = 1;
+pub const CAB_FRONT: i32 = 2;
+pub const CAB_CUT: i32 = 3;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Footprint {
+    pub pt: [V; 16],
+    pub edge: [i32; 16],
+    pub n: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Cabinet {
+    pub owner: *mut Json,
+    pub kind: *mut Json,
+    pub props: *mut Json,
+    pub family: *mut i8,
+    pub type_: *mut i8,
+    pub defaults: *mut i8,
+    pub center: V,
+    pub u: V,
+    pub d: V,
+    pub width: f64,
+    pub depth: f64,
+    pub height: f64,
+    pub z: f64,
+    pub toe: f64,
+    pub recess: f64,
+    pub seat: f64,
+    pub thick: f64,
+    pub overhang: f64,
+    pub top: bool,
+    pub wall: bool,
+    pub island: bool,
+    pub vanity: bool,
+    pub filler: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CabinetFace {
+    pub kind: *mut i8,
+    pub style: *mut i8,
+    pub a: V,
+    pub b: V,
+    pub bottom: f64,
+    pub top: f64,
+    pub row: i32,
+    pub left: bool,
+    pub low_pull: bool,
+    pub outside: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Basin {
+    pub center: V,
+    pub faucet: V,
+    pub w: f64,
+    pub d: f64,
+    pub r: f64,
+    pub depth: f64,
+    pub oval: bool,
+    pub show_faucet: bool,
+    pub vessel: bool,
+    pub apron: bool,
+    pub cooktop: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Filler {
+    pub owner: *mut Json,
+    pub other: *mut Json,
+    pub pts: [V; 4],
+    pub width: f64,
+    pub depth: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Splash {
+    pub a: V,
+    pub b: V,
+    pub n: V,
+    pub bottom: f64,
+    pub top: f64,
+    pub thickness: f64,
+    pub owner: *mut Json,
+    pub material: *mut i8,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CounterCell {
+    pub owner: *mut Json,
+    pub normal: [V; 16],
+    pub plane: [f64; 16],
+    pub n: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Counter {
+    pub owner: *mut Json,
+    pub outline: *mut Json,
+    pub holes: *mut Json,
+    pub members: *mut Json,
+    pub bottom: f64,
+    pub thickness: f64,
+    pub area: f64,
+    pub material: *mut i8,
+    pub edge: *mut i8,
+    pub waterfall: *mut bool,
+    pub cells: *mut CounterCell,
+    pub ncells: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Kitchen {
+    pub tops: *mut Counter,
+    pub splash: *mut Splash,
+    pub fill: *mut Filler,
+    pub n: i32,
+    pub ns: i32,
+    pub nf: i32,
+    pub limited: bool,
+    pub cells: *mut CounterCell,
+    pub ncells: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CabinetEnds {
+    pub left: bool,
+    pub right: bool,
+}
+#[inline]
+pub unsafe extern "C" fn corner_tool() -> bool {
+    return (app.variant == TRIM_BOARD || app.variant == TRIM_QUOIN)
+        && app.view == PLAN_VIEW
+        && app.edit_mode == 0;
+}
+
+pub const DRAG_CONNECTION: i32 = 6;
+pub const DRAG_RUN: i32 = 7;
+pub const DRAG_SITE: i32 = 8;
+pub const DRAG_CAD: i32 = 9;
+pub const DRAG_NOTE: i32 = 10;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct LightPanel {
+    pub item: *mut Json,
+    pub fields: *mut Setting,
+    pub output: [i8; 128],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Lamp {
+    pub point: V3,
+    pub dir: V3,
+    pub rgb: V3,
+    pub gain: f64,
+    pub range: f64,
+    pub cosine: f64,
+    pub dropoff: f64,
+    pub spot: bool,
+    pub shadows: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Lamps {
+    pub count: i32,
+    pub lamps: [Lamp; 64],
+}
+#[inline]
+pub unsafe extern "C" fn tee_count(mask: u8) -> i32 {
+    return ((mask as i32) & 1) + (((mask as i32) >> 1) & 1);
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FencePost {
+    pub p: V,
+    pub dir: V,
+    pub s: f64,
+    pub end: bool,
+    pub gate: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FenceLayout {
+    pub post: *mut FencePost,
+    pub length: f64,
+    pub n: i32,
+    pub closed: bool,
+    pub limited: bool,
+}
+pub const CAD_DEFAULT_FIELDS: i32 = 12;
+pub const NOTE_MAX_TEXT: i32 = 32767;
+pub const NOTE_MAX_LINES: i32 = 4096;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct NoteBox {
+    pub content: *mut u16,
+    pub lines: *mut *mut u16,
+    pub n: i32,
+    pub size: f64,
+    pub width: f64,
+    pub height: f64,
+    pub left: f64,
+    pub angle: f64,
+    pub at: V,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub ink: *mut i8,
+    pub fill: *mut i8,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PlanTextMatch {
+    pub item: *mut Json,
+    pub group: *mut i8,
+    pub field: *mut i8,
+    pub value: *mut i8,
+    pub occurrences: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PlanTextResults {
+    pub entries: [PlanTextMatch; 200],
+    pub fields: i32,
+}
+pub const LEADER_GRIP: i32 = 1000000;
+pub const DIM_MAX_POINTS: i32 = 2048;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DimFoot {
+    pub p: V,
+    pub foot: V,
+    pub start: V,
+    pub end: V,
+    pub dir: V,
+    pub s: f64,
+    pub index: i32,
+    pub extension: bool,
+    pub center: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DimText {
+    pub center: V,
+    pub home: V,
+    pub a: V,
+    pub b: V,
+    pub line_start: V,
+    pub line_end: V,
+    pub angle: f64,
+    pub value: f64,
+    pub raw: f64,
+    pub from: i32,
+    pub to: i32,
+    pub seg: i32,
+    pub secondary: bool,
+    pub leader: bool,
+    pub value_text: [i8; 512],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DimLayout {
+    pub feet: *mut DimFoot,
+    pub texts: *mut DimText,
+    pub n: i32,
+    pub labels: i32,
+    pub u: V,
+    pub normal: V,
+    pub center: V,
+    pub total: f64,
+    pub angle: f64,
+    pub radius: f64,
+    pub start: f64,
+    pub sweep: f64,
+    pub size: f64,
+    pub mark: f64,
+    pub style: *mut Json,
+    pub angular: bool,
+    pub running: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DimHit {
+    pub p: V,
+    pub anchor: *mut Json,
+    pub center: bool,
+    pub along: f64,
+    pub away: f64,
+    pub order: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DimHits {
+    pub hits: *mut DimHit,
+    pub n: i32,
+    pub cap: i32,
+    pub limited: bool,
+}
+pub const MAX_CLEARANCES: i32 = 8;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Clearance {
+    pub a: V,
+    pub b: V,
+    pub shift: V,
+    pub value: f64,
+    pub label: [i8; 64],
+}
+pub const DIM_GRIP: i32 = 16384;
+pub const DIM_LABEL_GRIP: i32 = 18432;
+pub const DIM_ROTATE_GRIP: i32 = 20480;
+pub const DIM_GAP_GRIP: i32 = 22528;
+pub const DIM_OVER_GRIP: i32 = 24576;
+pub const DIM_EXTEND_LOW: i32 = 26624;
+pub const DIM_EXTEND_HIGH: i32 = 26625;
+pub const DIM_ADD_GRIP: i32 = 26626;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CutPlane {
+    pub n: V3,
+    pub k: f64,
+}
+pub const EYE: i32 = 0;
+pub const PITCH: i32 = 1;
+pub const HEADING: i32 = 2;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Key {
+    pub distance: f64,
+    pub arrival: f64,
+    pub departure: f64,
+    pub value: [f64; 3],
+    pub speed: f64,
+    pub point: *mut Json,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Route {
+    pub pts: *mut V,
+    pub cum: *mut f64,
+    pub feet: *mut f64,
+    pub keys: *mut Key,
+    pub n: i32,
+    pub controls: i32,
+    pub length: f64,
+    pub yaw: f64,
+    pub duration: f64,
+    pub closed: bool,
+    pub started: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct HeadView {
+    pub eye: V3,
+    pub forward: V3,
+    pub up: V3,
+    pub left: f64,
+    pub right: f64,
+    pub down: f64,
+    pub top: f64,
+    pub width: i32,
+    pub height: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct HeadOrigin {
+    pub base: V3,
+    pub yaw: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SolarDay {
+    pub rise: f64,
+    pub set: f64,
+    pub noon: f64,
+    pub polar: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SunMap {
+    pub origin: V,
+    pub offset: V,
+    pub grade: f64,
+    pub cell: f64,
+    pub width: i32,
+    pub height: i32,
+    pub height_map: *mut f32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Sky {
+    pub w: i32,
+    pub h: i32,
+    pub pixels: *mut u32,
+    pub image: *mut c_void,
+    pub sun: V3,
+    pub moon: V3,
+    pub key: V3,
+    pub tint: V3,
+    pub zenith: V3,
+    pub horizon: V3,
+    pub intensity: f64,
+    pub rotation: f64,
+    pub clouds: f64,
+    pub day: f64,
+    pub background: u32,
+    pub sphere: bool,
+    pub sky: bool,
+    pub night: bool,
+    pub casts: bool,
+    pub hdr: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DrawingEdges {
+    pub hand: bool,
+    pub ink: u32,
+    pub alpha: f64,
+    pub width: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TableWriter {
+    pub file: *mut c_void,
+    pub count: i32,
+    pub column: i32,
+    pub row: i32,
+    pub excel: bool,
+    pub html: bool,
+    pub tab: bool,
+    pub failed: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ReportText {
+    pub data: *mut i8,
+    pub size: usize,
+    pub capacity: usize,
+    pub failed: bool,
+}
+pub const SCOPE_ROOMS: i32 = 0;
+pub const SCOPE_FLOOR: i32 = 1;
+pub const SCOPE_PLAN: i32 = 2;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FeatureMesh {
+    pub faces: *mut FeatureFace,
+    pub n: i32,
+    pub cap: i32,
+    pub hash: u32,
+    pub limited: bool,
+}
+pub type EdgeFn = *mut c_void;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct EdgeSketch {
+    pub extend: f64,
+    pub amplitude: f64,
+    pub frequency: f64,
+    pub seed: u32,
+    pub draw: *mut c_void,
+    pub context: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CurveChain {
+    pub parts: [*mut Json; 360],
+    pub points: [V; 361],
+    pub center: V,
+    pub reverse: [bool; 360],
+    pub count: i32,
+    pub radius: f64,
+    pub sweep: f64,
+}
+pub const P_BROWSER: i32 = 0;
+pub const P_MATERIALS: i32 = 1;
+pub const P_LAYERS: i32 = 2;
+pub const P_PROJECT: i32 = 3;
+pub const P_PALETTE: i32 = 4;
+pub const P_PROPERTIES: i32 = 5;
+pub const P_HISTORY: i32 = 6;
+pub const P_WALK: i32 = 7;
+pub const P_CAMERAS: i32 = 8;
+pub const P_ESTIMATE: i32 = 9;
+pub const P_LIBRARY: i32 = 10;
+pub const P_OPENINGS: i32 = 11;
+pub const PANEL_COUNT: i32 = 12;
+pub const DOCK_TAB: i32 = 0;
+pub const DOCK_ABOVE: i32 = 1;
+pub const DOCK_BELOW: i32 = 2;
+pub const DOCK_END: i32 = 3;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DockPos {
+    pub side: i32,
+    pub group: i32,
+    pub index: i32,
+}
+pub const LIB_OBJECT: i32 = 0;
+pub const LIB_STYLE: i32 = 1;
+pub const LIB_MATERIAL: i32 = 2;
+pub const LIB_CUSTOM: i32 = 3;
+pub const LIB_USER: i32 = 4;
+#[inline]
+pub unsafe extern "C" fn plan() -> *mut Json {
+    return app.doc.plan;
+}
+
+#[inline]
+pub unsafe extern "C" fn floor_data() -> *mut Json {
+    return at(get(plan(), c"levels".as_ptr().cast_mut()), app.level);
+}
+
+#[inline]
+pub unsafe extern "C" fn level_id() -> *mut i8 {
+    return id(floor_data());
+}
+
+#[inline]
+pub unsafe extern "C" fn living_label() -> *mut Json {
+    return get(
+        get(plan(), c"livingAreaLabels".as_ptr().cast_mut()),
+        level_id(),
+    );
+}
+
+#[inline]
+pub unsafe extern "C" fn here(o: *mut Json) -> bool {
+    return is(o, c"levelId".as_ptr().cast_mut(), level_id());
+}
+
+#[inline]
+pub unsafe extern "C" fn screen(q: V) -> V {
+    return add(
+        mul(sub(q, app.center), app.zoom),
+        v((app.width as f64) * 0.5f64, (app.height as f64) * 0.5f64),
+    );
+}
+
+#[inline]
+pub unsafe extern "C" fn world(q: V) -> V {
+    return add(
+        mul(
+            sub(
+                q,
+                v((app.width as f64) * 0.5f64, (app.height as f64) * 0.5f64),
+            ),
+            1.0f64 / app.zoom,
+        ),
+        app.center,
+    );
+}
+
+#[inline]
+pub unsafe extern "C" fn keydown(key: i32) -> bool {
+    return ((GetKeyState(key) as i32) & 32768) != 0;
+}
+
+#[inline]
+pub unsafe extern "C" fn redraw() {
+    if visiting_specs() {
+        return;
+    }
+    if (app.tiled as i32) != 0 && !app.canvas.is_null() && !app.gl.is_null() {
+        InvalidateRect(app.canvas, null_mut::<tagRECT>(), 0);
+        InvalidateRect(app.gl, null_mut::<tagRECT>(), 0);
+        return;
+    }
+    let window: *mut c_void = if app.view == PLAN_VIEW {
+        app.canvas
+    } else {
+        app.gl
+    };
+    if !window.is_null() {
+        InvalidateRect(window, null_mut::<tagRECT>(), 0);
+    }
+}
+
+#[inline]
+pub unsafe extern "C" fn wide(out: *mut u16, size: i32, s: *mut i8) {
+    if size > 0 && MultiByteToWideChar(65001u32, 0u32, s, -1i32, out, size) == 0 {
+        (*out.offset(0isize)) = 0u16;
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TabOrder {
+    pub n: i32,
+    pub order: [i32; 32],
+    pub recent: [i32; 32],
+}
+pub const PATH_CHARS: i32 = 32768;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ChiefReport {
+    pub version: u32,
+    pub skipped: i32,
+    pub fitted: i32,
+    pub rebuilt_roofs: i32,
+    pub rebuilt_stairs: i32,
+    pub passages: i32,
+    pub walls: i32,
+    pub custom_types: i32,
+    pub unknown_types: i32,
+    pub cabinets: i32,
+    pub fixtures: i32,
+    pub electrical: i32,
+    pub unresolved: i32,
+    pub rooms: i32,
+    pub flights: i32,
+    pub landings: i32,
+    pub omitted: [i32; 24],
+    pub blocked: i32,
+    pub shifted: bool,
+    pub molding_varies: bool,
+    pub product: [u16; 128],
+    pub build: [u16; 64],
+    pub error: *mut u16,
+}
+pub type PixelRows = *mut c_void;
+#[inline]
+pub unsafe extern "C" fn image_strip(w: i32, h: i32) -> i32 {
+    let lines: i32 = 2097152 / w;
+    return if lines < h { lines } else { h };
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FileOutput {
+    pub target: *mut u16,
+    pub temp: *mut u16,
+    pub stream: *mut c_void,
+}
+pub const SAVE_ERROR: i32 = 0;
+pub const SAVE_COMPLETE: i32 = 1;
+pub const SAVE_NO_ARCHIVE: i32 = 2;
+pub const SAVE_ARCHIVE_FULL: i32 = 3;
+pub type PlanSave = i32;
+pub const MIN_DESKTOP_WIDTH: i32 = 990;
+pub const MIN_DESKTOP_HEIGHT: i32 = 580;
+pub const MAX_WALL_TYPES: i32 = 256;
+pub const MAX_LAYER_SETS: i32 = 999;
+pub const NIL: i32 = 0;
+pub const J_BOOL: i32 = 1;
+pub const NUMBER: i32 = 2;
+pub const STRING: i32 = 3;
+pub const ARRAY: i32 = 4;
+pub const OBJECT: i32 = 5;
+pub type Kind = i32;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Json {
+    pub key: *mut i8,
+    pub value: *mut i8,
+    pub number: f64,
+    pub kind: i32,
+    pub n: i32,
+    pub cap: i32,
+    pub child: *mut *mut Json,
+}
+// Null nodes represent optional plan fields. Children borrow their parent's
+// storage until the field is removed or the owning tree is dropped.
+#[inline]
+pub unsafe fn count(j: *mut Json) -> i32 {
+    if j.is_null() {
+        0
+    } else {
+        (*j).n
+    }
+}
+
+#[inline]
+pub unsafe fn at(j: *mut Json, index: i32) -> *mut Json {
+    if index < 0 || index >= count(j) {
+        return null_mut();
+    }
+    *(*j).child.add(index as usize)
+}
+
+#[inline]
+pub unsafe fn str(j: *mut Json) -> *mut i8 {
+    if !j.is_null() && (*j).kind == STRING {
+        (*j).value
+    } else {
+        c"".as_ptr().cast_mut()
+    }
+}
+
+#[inline]
+pub unsafe fn option(o: *mut Json, key: *mut i8, fallback: bool) -> bool {
+    let value = get(o, key);
+    if value.is_null() || (*value).kind != J_BOOL {
+        fallback
+    } else {
+        (*value).number != 0.0
+    }
+}
+
+#[inline]
+pub unsafe fn num(j: *mut Json, key: *mut i8) -> f64 {
+    number(j, key, 0.0)
+}
+
+#[inline]
+pub unsafe fn flag(j: *mut Json, key: *mut i8) -> bool {
+    option(j, key, false)
+}
+
+#[inline]
+pub unsafe fn text(j: *mut Json, key: *mut i8) -> *mut i8 {
+    str(get(j, key))
+}
+
+#[inline]
+pub unsafe fn id(j: *mut Json) -> *mut i8 {
+    text(j, c"id".as_ptr().cast_mut())
+}
+
+#[inline]
+pub unsafe fn is(j: *mut Json, key: *mut i8, value: *mut i8) -> bool {
+    strcmp(text(j, key), value) == 0
+}
+
+#[inline]
+pub fn clamp(x: f64, low: f64, high: f64) -> f64 {
+    x.max(low).min(high)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct V {
+    pub x: f64,
+    pub y: f64,
+}
+#[inline]
+pub fn v(x: f64, y: f64) -> V {
+    V { x, y }
+}
+#[inline]
+pub unsafe fn xy(j: *mut Json) -> V {
+    v(
+        num(j, c"x".as_ptr().cast_mut()),
+        num(j, c"y".as_ptr().cast_mut()),
+    )
+}
+#[inline]
+pub unsafe fn pt(j: *mut Json, key: *mut i8) -> V {
+    xy(get(j, key))
+}
+#[inline]
+pub fn add(a: V, b: V) -> V {
+    v(a.x + b.x, a.y + b.y)
+}
+#[inline]
+pub fn sub(a: V, b: V) -> V {
+    v(a.x - b.x, a.y - b.y)
+}
+#[inline]
+pub fn mul(a: V, t: f64) -> V {
+    v(a.x * t, a.y * t)
+}
+#[inline]
+pub fn dot(a: V, b: V) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+#[inline]
+pub fn cross(a: V, b: V) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+#[inline]
+pub fn perp(a: V) -> V {
+    v(-a.y, a.x)
+}
+#[inline]
+pub fn length(a: V) -> f64 {
+    a.x.hypot(a.y)
+}
+#[inline]
+pub fn dist(a: V, b: V) -> f64 {
+    length(sub(a, b))
+}
+#[inline]
+pub fn unit(a: V) -> V {
+    let d = length(a);
+    if d > 1e-9 {
+        mul(a, 1.0 / d)
+    } else {
+        v(1.0, 0.0)
+    }
+}
+#[inline]
+pub fn rotate(a: V, r: f64) -> V {
+    let (sin, cos) = r.sin_cos();
+    v(a.x * cos - a.y * sin, a.x * sin + a.y * cos)
+}
+
+#[inline]
+pub unsafe extern "C" fn vec(w: *mut Json) -> V {
+    return sub(
+        pt(w, c"b".as_ptr().cast_mut()),
+        pt(w, c"a".as_ptr().cast_mut()),
+    );
+}
+
+#[inline]
+pub unsafe extern "C" fn along(w: *mut Json, s: f64) -> V {
+    return add(pt(w, c"a".as_ptr().cast_mut()), mul(unit(vec(w)), s));
+}
+
+#[inline]
+pub unsafe extern "C" fn setxy(j: *mut Json, p: V) {
+    setnum(j, c"x".as_ptr().cast_mut(), p.x);
+    setnum(j, c"y".as_ptr().cast_mut(), p.y);
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CadPath {
+    pub p: *mut V,
+    pub n: i32,
+    pub closed: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Range1 {
+    pub lo: f64,
+    pub hi: f64,
+}
+pub const SHAPE_UNION: i32 = 0;
+pub const SHAPE_DIFFERENCE: i32 = 1;
+pub const SHAPE_INTERSECTION: i32 = 2;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Bounds {
+    pub lo: V,
+    pub hi: V,
+    pub valid: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Room {
+    pub p: *mut V,
+    pub label: V,
+    pub n: i32,
+    pub area: f64,
+    pub tag: *mut Json,
+    pub edges: *mut i32,
+    pub standard_area: f64,
+    pub bounds: Bounds,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Stretch {
+    pub a: V,
+    pub b: V,
+    pub wall: *mut Json,
+    pub left: i32,
+    pub right: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Faces {
+    pub room: *mut Room,
+    pub n: i32,
+    pub edge: *mut Stretch,
+    pub edges: i32,
+    pub limited: bool,
+    pub living_ready: bool,
+    pub living_valid: bool,
+    pub living_spot: V,
+}
+pub const WALL_UPPER: i32 = 0;
+pub const WALL_LOWER: i32 = 1;
+pub const WALL_CAP: i32 = 2;
+pub const WALL_FOOTING: i32 = 3;
+pub type WallSection = i32;
+pub type LayerMeasure = *mut c_void;
+pub type StripVisitor = *mut c_void;
+pub const FEET: i32 = 0;
+pub const INCHES: i32 = 1;
+pub const MM: i32 = 2;
+pub const CM: i32 = 3;
+pub const METERS: i32 = 4;
+pub type Units = i32;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct HistoryFields {
+    pub fields: *mut *mut HistoryField,
+    pub n: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Snapshot {
+    pub json: *mut i8,
+    pub revision: u64,
+    pub label: [i8; 128],
+    pub time_label: [i8; 12],
+    pub data: HistoryFields,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Document {
+    pub plan: *mut Json,
+    pub schedule_cache: *mut Json,
+    pub history: [Snapshot; 101],
+    pub display: HistoryFields,
+    pub current: i32,
+    pub last: i32,
+    pub max_undos: i32,
+    pub bytes: usize,
+    pub revision: u64,
+    pub saved: u64,
+    pub roof_stamp: u64,
+    pub shadow_stamp: u64,
+    pub room_stamp: u64,
+    pub instance: u32,
+    pub terrain_cache: *mut TerrainCache,
+    pub edit_error: *mut u16,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FreeWallInterval {
+    pub start: f64,
+    pub end: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Leaf {
+    pub a: V,
+    pub b: V,
+    pub closed: V,
+    pub low: f64,
+    pub high: f64,
+    pub sweep: f64,
+    pub glass: bool,
+}
+pub const MAX_LITE_LINES: i32 = 192;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct LiteLine {
+    pub a: V,
+    pub b: V,
+}
+pub const ROOF_EDGES: i32 = 512;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RoofEdge {
+    pub a: V,
+    pub b: V,
+    pub wall: *mut Json,
+    pub base: f64,
+    pub pitch: f64,
+    pub overhang: f64,
+    pub change: f64,
+    pub upper: f64,
+    pub next: i32,
+    pub fixed: bool,
+    pub abut: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RoofFace {
+    pub normal: V,
+    pub pitch: f64,
+    pub offset: f64,
+    pub start: f64,
+    pub edge: i32,
+    pub stage: i32,
+}
+pub type RoofSweep = *mut c_void;
+pub const EDGE_EAVE: i32 = 0;
+pub const EDGE_RAKE: i32 = 1;
+pub const EDGE_TOP: i32 = 2;
+pub const EDGE_RIDGE: i32 = 3;
+pub const EDGE_HIP: i32 = 4;
+pub const EDGE_VALLEY: i32 = 5;
+pub const EDGE_BREAK: i32 = 6;
+pub const EDGE_WALL: i32 = 7;
+pub const EDGE_KINDS: i32 = 8;
+pub type RoofLineKind = i32;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RoofLine {
+    pub a: V,
+    pub b: V,
+    pub out: V,
+    pub ma: V,
+    pub mb: V,
+    pub ha: f64,
+    pub hb: f64,
+    pub span: f64,
+    pub overhang: f64,
+    pub plane: *mut Json,
+    pub other: *mut Json,
+    pub wall: *mut Json,
+    pub kind: i32,
+    pub gutter: bool,
+    pub down_a: bool,
+    pub down_b: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RailRun {
+    pub a: V,
+    pub b: V,
+    pub za: f64,
+    pub zb: f64,
+    pub height: f64,
+    pub step: f64,
+    pub owner: *mut Json,
+    pub style: *mut i8,
+    pub start: bool,
+    pub end: bool,
+    pub wall: bool,
+    pub guard: bool,
+    pub posts: i32,
+    pub pickets: i32,
+    pub follows: bool,
+    pub lower_a: f64,
+    pub lower_b: f64,
+    pub columns: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RailList {
+    pub runs: *mut RailRun,
+    pub n: i32,
+    pub cap: i32,
+}
+pub const DK_PLANK: i32 = 0;
+pub const DK_BORDER: i32 = 1;
+pub const DK_JOINT: i32 = 2;
+pub const DK_RIM: i32 = 3;
+pub const DK_LEDGER: i32 = 4;
+pub const DK_JOIST: i32 = 5;
+pub const DK_BEAM: i32 = 6;
+pub const DK_POST: i32 = 7;
+pub const DK_FOOT: i32 = 8;
+pub const DK_SKIRT: i32 = 9;
+pub const DK_STEP: i32 = 10;
+pub const DK_STRINGER: i32 = 11;
+pub const DK_PAD: i32 = 12;
+pub const DK_COLUMN: i32 = 13;
+pub const DK_LINTEL: i32 = 14;
+pub const DK_GATE: i32 = 15;
+pub const DK_STEP_BLOCK: i32 = 16;
+pub const DK_KINDS: i32 = 17;
+pub type DeckKind = i32;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DeckPart {
+    pub q: [V; 4],
+    pub z: f64,
+    pub depth: f64,
+    pub length: f64,
+    pub slope: f64,
+    pub type_: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Deck {
+    pub owner: *mut Json,
+    pub cfg: *mut Json,
+    pub level: *mut Json,
+    pub material: *mut i8,
+    pub surface_slot: *mut i8,
+    pub joist_size: *mut i8,
+    pub beam_size: *mut i8,
+    pub outline: *mut V,
+    pub u: V,
+    pub v: V,
+    pub n: i32,
+    pub slab: bool,
+    pub porch: bool,
+    pub patio: bool,
+    pub limited: bool,
+    pub grade: f64,
+    pub top: f64,
+    pub thickness: f64,
+    pub plank_length: f64,
+    pub joist_top: f64,
+    pub joist_depth: f64,
+    pub beam_top: f64,
+    pub beam_depth: f64,
+    pub post_width: f64,
+    pub auto_angle: f64,
+    pub plies: i32,
+    pub counts: [i32; 17],
+    pub lengths: [f64; 17],
+    pub parts: *mut DeckPart,
+    pub used: i32,
+    pub cap: i32,
+    pub rails: RailList,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Library {
+    pub data: *mut Json,
+    pub models: *mut u8,
+    pub bytes: usize,
+    pub stock: *mut u8,
+    pub stock_bytes: usize,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct V3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+#[inline]
+pub fn plus(a: V3, b: V3) -> V3 {
+    V3 {
+        x: a.x + b.x,
+        y: a.y + b.y,
+        z: a.z + b.z,
+    }
+}
+#[inline]
+pub fn times(a: V3, b: f64) -> V3 {
+    V3 {
+        x: a.x * b,
+        y: a.y * b,
+        z: a.z * b,
+    }
+}
+#[inline]
+pub fn dot3(a: V3, b: V3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+#[inline]
+pub fn normal3(a: V3, b: V3) -> V3 {
+    V3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+#[inline]
+pub fn normalized(a: V3) -> V3 {
+    let d = dot3(a, a).sqrt();
+    if d > 1e-12 {
+        times(a, 1.0 / d)
+    } else {
+        V3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct MaterialMap {
+    pub def: *mut Json,
+    pub rough: f64,
+    pub metal: f64,
+    pub opacity: f64,
+    pub transmission: f64,
+    pub glow: f64,
+    pub bump: f64,
+    pub angle: f64,
+    pub color: u32,
+    pub light: u32,
+    pub tint: u32,
+    pub tile: V,
+    pub offset: V,
+    pub pixels: *mut u32,
+    pub relief: *mut u8,
+    pub width: i32,
+    pub height: i32,
+    pub texture: u32,
+    pub prepared: bool,
+    pub flame: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FinishRef {
+    pub owner: *mut Json,
+    pub level: *mut Json,
+    pub slot: [i8; 128],
+    pub map: i32,
+    pub room: i32,
+    pub rgb: u32,
+    pub used: bool,
+    pub molding: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct MaterialBook {
+    pub maps: *mut MaterialMap,
+    pub refs: *mut FinishRef,
+    pub n: i32,
+    pub cap: i32,
+    pub count: i32,
+    pub capacity: i32,
+    pub bytes: usize,
+    pub limited: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Chimney {
+    pub owner: *mut Json,
+    pub q: [V; 16],
+    pub center: V,
+    pub base: f64,
+    pub top: f64,
+    pub roof: f64,
+    pub radius: f64,
+    pub ceiling: f64,
+    pub n: i32,
+    pub pipe: bool,
+    pub exterior: bool,
+    pub short_pipe: bool,
+}
+pub type Triangle = *mut c_void;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Scene {
+    pub lib: Library,
+    pub plan: *mut Json,
+    pub triangle: *mut c_void,
+    pub user: *mut c_void,
+    pub framing: bool,
+    pub ceilings: bool,
+    pub only_level: *mut i8,
+    pub omit_roofs: bool,
+    pub glass: *mut c_void,
+    pub book: *mut MaterialBook,
+    pub level: *mut Json,
+    pub faces: *mut Faces,
+    pub room: i32,
+    pub proxy: *mut Json,
+    pub stacks: *mut Chimney,
+    pub nstacks: i32,
+    pub ground: *mut TerrainField,
+    pub camera: V,
+    pub camera_known: bool,
+    pub turning_plants: bool,
+    pub hide_facing: bool,
+    pub cut_floor: *mut i8,
+    pub cut_index: i32,
+    pub section_solid: bool,
+    pub skip_terrain: bool,
+    pub opening_hosts: *mut Json,
+    pub drawing_member: *mut *mut Timber,
+    pub molding: i32,
+    pub xray: bool,
+    pub cut_only: *mut c_void,
+    pub part: *mut c_void,
+    pub top_level: *mut Json,
+    pub neighbor_walls: *mut Json,
+}
+#[inline]
+pub unsafe extern "C" fn scene_part(s: *mut Scene, owner: *mut Json, layer: *mut i8) {
+    if !(*s).part.is_null() {
+        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut Json, *mut Json, *mut i8)>(
+            (*s).part,
+        )((*s).user, (*s).level, owner, layer);
+    }
+}
+
+#[inline]
+pub unsafe extern "C" fn mulberry_next(state: *mut u32) -> f64 {
+    let mut x: u32 = {
+        let place = state;
+        *place = (*place) + 1831565813u32;
+        *place
+    };
+    x = (x ^ (x >> 15)) * (x | 1u32);
+    x ^= x + (x ^ (x >> 7)) * (x | 61u32);
+    return ((x ^ (x >> 14)) as f64) / 4294967296.0f64;
+}
+
+pub const FRAME_WALL: i32 = 1;
+pub const FRAME_FLOOR: i32 = 2;
+pub const FRAME_CEILING: i32 = 4;
+pub const FRAME_ROOF: i32 = 8;
+pub const FRAME_OTHER: i32 = 16;
+pub const FRAME_EVERY: i32 = 31;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Lumber {
+    pub size: *mut i8,
+    pub depth: f64,
+    pub width: f64,
+    pub floor_span: f64,
+    pub ceiling_span: f64,
+    pub nominal: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Timber {
+    pub a: V3,
+    pub b: V3,
+    pub axis: V3,
+    pub width: f64,
+    pub depth: f64,
+    pub precut: f64,
+    pub span: f64,
+    pub level: *mut Json,
+    pub parent: *mut Json,
+    pub source: *mut Json,
+    pub role: *mut i8,
+    pub size: *mut i8,
+    pub chord: *mut i8,
+    pub label: [i8; 80],
+    pub group: i32,
+    pub plies: i32,
+    pub plumb: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FrameNote {
+    pub pos: V,
+    pub u: V,
+    pub length: f64,
+    pub level: *mut Json,
+    pub parent: *mut Json,
+    pub group: i32,
+    pub label: [i8; 96],
+    pub region: *mut V,
+    pub points: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct HouseFramePart0 {
+    pub sheathing: f64,
+    pub subfloor: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct HouseFrame {
+    pub items: *mut Timber,
+    pub n: i32,
+    pub cap: i32,
+    pub notes: *mut FrameNote,
+    pub count: i32,
+    pub capacity: i32,
+    pub note_points: i32,
+    pub sheathing: f64,
+    pub subfloor: f64,
+    pub areas: [HouseFramePart0; 256],
+    pub limited: bool,
+}
+pub type FrameEdge = *mut c_void;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Rise {
+    pub wall: *mut Json,
+    pub a: f64,
+    pub b: f64,
+    pub start: f64,
+    pub end: f64,
+    pub rule: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Profiles {
+    pub items: *mut Rise,
+    pub n: i32,
+    pub capacity: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RoomMeasure {
+    pub floor: f64,
+    pub ceiling: f64,
+    pub board: f64,
+    pub beams: f64,
+    pub crown: f64,
+    pub peak: f64,
+}
+pub type VentBuilder = *mut c_void;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WallFinishSpan {
+    pub from: f64,
+    pub to: f64,
+    pub start: f64,
+    pub stop: f64,
+    pub edge: i32,
+    pub room: i32,
+    pub left: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Tread {
+    pub points: *mut V,
+    pub count: i32,
+    pub top: f64,
+    pub step: f64,
+    pub ramp: bool,
+    pub landing: bool,
+    pub front: [V; 2],
+    pub back: [V; 2],
+    pub start: f64,
+    pub end: f64,
+    pub index: i32,
+    pub flight: i32,
+    pub first_step: bool,
+    pub last_step: bool,
+    pub last: bool,
+}
+pub type TreadVisitor = *mut c_void;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct StairLayout {
+    pub box_: Bounds,
+    pub local: Bounds,
+    pub base: f64,
+    pub rise: f64,
+    pub landing_area: f64,
+    pub ramp_area: f64,
+    pub flights: [i32; 2],
+    pub risers: i32,
+    pub treads: i32,
+    pub label: V,
+    pub bottom: [V; 2],
+    pub top: [V; 2],
+    pub break_a: V,
+    pub break_b: V,
+    pub upper: *mut Json,
+    pub bottom_landing: *mut Json,
+    pub top_landing: *mut Json,
+    pub tread: f64,
+    pub riser: f64,
+    pub floor: f64,
+    pub floor_height: f64,
+    pub run_lock: f64,
+    pub path: f64,
+    pub break_at: f64,
+    pub break_index: i32,
+    pub break_flight: i32,
+    pub down: bool,
+    pub reaches_above: bool,
+    pub has_break: bool,
+    pub high_riser: bool,
+    pub short_tread: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TerrainField {
+    pub box_: Bounds,
+    pub nx: i32,
+    pub ny: i32,
+    pub dx: f64,
+    pub dy: f64,
+    pub datum: f64,
+    pub grade: f64,
+    pub low: f64,
+    pub high: f64,
+    pub z: *mut f64,
+    pub rings: *mut Json,
+    pub reference: V,
+    pub refs: i32,
+    pub perimeter: *mut Json,
+    pub contours: *mut ContourMap,
+    pub bands: *mut TerrainBand,
+    pub band_samples: i32,
+}
+pub type GroundTriangle = *mut c_void;
+pub type Contour = *mut c_void;
+pub type ContourPath = *mut c_void;
+pub const IMPORT_PATH: i32 = 0;
+pub const IMPORT_CIRCLE: i32 = 1;
+pub const IMPORT_ARC: i32 = 2;
+pub const IMPORT_LABEL: i32 = 3;
+pub const IMPORT_POINT: i32 = 4;
+pub type ImportKind = i32;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ImportElement {
+    pub kind: i32,
+    pub source: *mut Json,
+    pub owner: *mut Json,
+    pub layer: *mut i8,
+    pub mapped: *mut i8,
+    pub dash: *mut i8,
+    pub color: u32,
+    pub weight: f64,
+    pub anchor: V,
+    pub points: *mut V,
+    pub n: i32,
+    pub fill: bool,
+    pub hatch: bool,
+    pub closed: bool,
+    pub radius: f64,
+    pub angle: f64,
+    pub sweep: f64,
+    pub spacing: f64,
+    pub height: f64,
+}
+pub type ImportVisitor = *mut c_void;
+pub const IMPORT_DRAW_LIMIT: i32 = 40000;
+pub const IMPORT_SNAP_LIMIT: i32 = 20000;
+pub const IMPORT_LAYER_LIMIT: i32 = 4096;
+pub const CAD_MAP_PLACED: i32 = 0;
+pub const CAD_MAP_NEW: i32 = 1;
+pub const CAD_MAP_WALLS: i32 = 2;
+pub type CadLayerMode = i32;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DxfVertex {
+    pub pos: V,
+    pub z: f64,
+    pub bulge: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DxfItem {
+    pub kind: i32,
+    pub layer: i32,
+    pub weight: i32,
+    pub rgb: u32,
+    pub dash: *mut i8,
+    pub v: *mut DxfVertex,
+    pub n: i32,
+    pub anchor: V,
+    pub radius: f64,
+    pub angle: f64,
+    pub sweep: f64,
+    pub spacing: f64,
+    pub height: f64,
+    pub z: f64,
+    pub label: *mut i8,
+    pub align: i32,
+    pub baseline: i32,
+    pub closed: bool,
+    pub fill: bool,
+    pub hatch: bool,
+    pub ellipse: bool,
+    pub skip: bool,
+    pub mesh: bool,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DxfFile {
+    pub layers: *mut Json,
+    pub items: *mut DxfItem,
+    pub count: i32,
+    pub capacity: i32,
+    pub units: i32,
+    pub measurement: i32,
+    pub skipped: i32,
+    pub points: usize,
+    pub text_bytes: usize,
+    pub extent: Bounds,
+    pub version: [i8; 48],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DxfUnit {
+    pub id: *mut i8,
+    pub code: i32,
+    pub scale: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WallTrace {
+    pub a: V,
+    pub b: V,
+    pub thickness: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TraceOptions {
+    pub pairs: bool,
+    pub thickness: f64,
+    pub minimum: f64,
+    pub maximum: f64,
+    pub join: f64,
+    pub shortest: f64,
+    pub gap: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ModelBounds {
+    pub lo: V3,
+    pub hi: V3,
+    pub triangles: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PlanWindow {
+    pub faces: Faces,
+    pub colors: PlanPalette,
+    pub center: V,
+    pub zoom: f64,
+    pub level: i32,
+    pub width: i32,
+    pub height: i32,
+    pub printing: bool,
+    pub ghost: bool,
+    pub above: bool,
+    pub monochrome: bool,
+    pub active: *mut Json,
+    pub value: *mut i8,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ImageLayout {
+    pub width: i32,
+    pub height: i32,
+    pub level: i32,
+    pub logical_width: i32,
+    pub logical_height: i32,
+    pub center: V,
+    pub zoom: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PaperSize {
+    pub id: *mut i8,
+    pub w: f64,
+    pub h: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DrawingScale {
+    pub name: *mut i8,
+    pub divisor: f64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PaperFrame {
+    pub w: f64,
+    pub h: f64,
+    pub m: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub pad: f64,
+}
+pub const PRINT_COLOR: i32 = 0;
+pub const PRINT_GRAY: i32 = 1;
+pub const PRINT_BW: i32 = 2;
+pub type PrintColor = i32;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SheetStyle {
+    pub color: i32,
+    pub fine: bool,
+}
+pub type XrVersion = u64;
+pub type XrStructureType = i32;
+pub type XrInstanceCreateFlags = u64;
+pub type XrFormFactor = i32;
+pub type XrSessionCreateFlags = u64;
+pub type XrSystemId = u64;
+pub type XrReferenceSpaceType = i32;
+pub type XrAction = *mut c_void;
+pub type XrPath = u64;
+pub type XrSpaceLocationFlags = u64;
+pub type XrSwapchainCreateFlags = u64;
+pub type XrSwapchainUsageFlags = u64;
+pub type XrDuration = i64;
+pub type XrViewConfigurationType = i32;
+pub type XrTime = i64;
+pub type XrBool32 = u32;
+pub type XrCompositionLayerFlags = u64;
+pub type XrSpace = *mut c_void;
+pub type XrEnvironmentBlendMode = i32;
+pub type XrViewStateFlags = u64;
+pub type XrActionType = i32;
+pub type XrActionSet = *mut c_void;
+pub type XrSwapchain = *mut c_void;
+pub type XrSession = *mut c_void;
+pub type XrSessionState = i32;
+pub type XrLoaderInterfaceStructs = i32;
+pub type XrResult = i32;
+pub type XrInstance = *mut c_void;
+pub type PFN_xrVoidFunction = *mut c_void;
+pub type PFN_xrGetInstanceProcAddr = *mut c_void;
+pub const XR_TYPE_INSTANCE_CREATE_INFO: i32 = 3;
+pub const XR_TYPE_SYSTEM_GET_INFO: i32 = 4;
+pub const XR_TYPE_VIEW_LOCATE_INFO: i32 = 6;
+pub const XR_TYPE_VIEW: i32 = 7;
+pub const XR_TYPE_SESSION_CREATE_INFO: i32 = 8;
+pub const XR_TYPE_SWAPCHAIN_CREATE_INFO: i32 = 9;
+pub const XR_TYPE_SESSION_BEGIN_INFO: i32 = 10;
+pub const XR_TYPE_VIEW_STATE: i32 = 11;
+pub const XR_TYPE_FRAME_END_INFO: i32 = 12;
+pub const XR_TYPE_EVENT_DATA_BUFFER: i32 = 16;
+pub const XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: i32 = 17;
+pub const XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: i32 = 18;
+pub const XR_TYPE_ACTION_STATE_BOOLEAN: i32 = 23;
+pub const XR_TYPE_ACTION_STATE_POSE: i32 = 27;
+pub const XR_TYPE_ACTION_SET_CREATE_INFO: i32 = 28;
+pub const XR_TYPE_ACTION_CREATE_INFO: i32 = 29;
+pub const XR_TYPE_FRAME_WAIT_INFO: i32 = 33;
+pub const XR_TYPE_COMPOSITION_LAYER_PROJECTION: i32 = 35;
+pub const XR_TYPE_REFERENCE_SPACE_CREATE_INFO: i32 = 37;
+pub const XR_TYPE_ACTION_SPACE_CREATE_INFO: i32 = 38;
+pub const XR_TYPE_VIEW_CONFIGURATION_VIEW: i32 = 41;
+pub const XR_TYPE_SPACE_LOCATION: i32 = 42;
+pub const XR_TYPE_FRAME_STATE: i32 = 44;
+pub const XR_TYPE_FRAME_BEGIN_INFO: i32 = 46;
+pub const XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW: i32 = 48;
+pub const XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING: i32 = 51;
+pub const XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO: i32 = 55;
+pub const XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO: i32 = 56;
+pub const XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO: i32 = 57;
+pub const XR_TYPE_ACTION_STATE_GET_INFO: i32 = 58;
+pub const XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO: i32 = 60;
+pub const XR_TYPE_ACTIONS_SYNC_INFO: i32 = 61;
+pub const XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR: i32 = 1000023000;
+pub const XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR: i32 = 1000023004;
+pub const XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR: i32 = 1000023005;
+pub const XR_EVENT_UNAVAILABLE: i32 = 4;
+pub const XR_SESSION_NOT_FOCUSED: i32 = 8;
+pub const XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY: i32 = 1;
+pub const XR_ENVIRONMENT_BLEND_MODE_OPAQUE: i32 = 1;
+pub const XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO: i32 = 2;
+pub const XR_REFERENCE_SPACE_TYPE_LOCAL: i32 = 2;
+pub const XR_REFERENCE_SPACE_TYPE_STAGE: i32 = 3;
+pub const XR_ACTION_TYPE_BOOLEAN_INPUT: i32 = 1;
+pub const XR_ACTION_TYPE_POSE_INPUT: i32 = 4;
+pub const XR_SESSION_STATE_UNKNOWN: i32 = 0;
+pub const XR_SESSION_STATE_IDLE: i32 = 1;
+pub const XR_SESSION_STATE_READY: i32 = 2;
+pub const XR_SESSION_STATE_SYNCHRONIZED: i32 = 3;
+pub const XR_SESSION_STATE_VISIBLE: i32 = 4;
+pub const XR_SESSION_STATE_FOCUSED: i32 = 5;
+pub const XR_SESSION_STATE_STOPPING: i32 = 6;
+pub const XR_SESSION_STATE_LOSS_PENDING: i32 = 7;
+pub const XR_SESSION_STATE_EXITING: i32 = 8;
+pub const XR_LOADER_INTERFACE_STRUCT_LOADER_INFO: i32 = 1;
+pub const XR_LOADER_INTERFACE_STRUCT_RUNTIME_REQUEST: i32 = 3;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrApplicationInfo {
+    pub applicationName: [i8; 128],
+    pub applicationVersion: u32,
+    pub engineName: [i8; 128],
+    pub engineVersion: u32,
+    pub apiVersion: u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrInstanceCreateInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub createFlags: u64,
+    pub applicationInfo: XrApplicationInfo,
+    pub enabledApiLayerCount: u32,
+    pub enabledApiLayerNames: *mut *mut i8,
+    pub enabledExtensionCount: u32,
+    pub enabledExtensionNames: *mut *mut i8,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrEventDataBuffer {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub varying: [u8; 4000],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSystemGetInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub formFactor: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSessionCreateInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub createFlags: u64,
+    pub systemId: u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrQuaternionf {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrVector3f {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrPosef {
+    pub orientation: XrQuaternionf,
+    pub position: XrVector3f,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrReferenceSpaceCreateInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub referenceSpaceType: i32,
+    pub poseInReferenceSpace: XrPosef,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrActionSpaceCreateInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub action: *mut c_void,
+    pub subactionPath: u64,
+    pub poseInActionSpace: XrPosef,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSpaceLocation {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub locationFlags: u64,
+    pub pose: XrPosef,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrViewConfigurationView {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub recommendedImageRectWidth: u32,
+    pub maxImageRectWidth: u32,
+    pub recommendedImageRectHeight: u32,
+    pub maxImageRectHeight: u32,
+    pub recommendedSwapchainSampleCount: u32,
+    pub maxSwapchainSampleCount: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSwapchainCreateInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub createFlags: u64,
+    pub usageFlags: u64,
+    pub format: i64,
+    pub sampleCount: u32,
+    pub width: u32,
+    pub height: u32,
+    pub faceCount: u32,
+    pub arraySize: u32,
+    pub mipCount: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSwapchainImageBaseHeader {
+    pub type_: i32,
+    pub next: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSwapchainImageAcquireInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSwapchainImageWaitInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub timeout: i64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSwapchainImageReleaseInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSessionBeginInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub primaryViewConfigurationType: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrFrameState {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub predictedDisplayTime: i64,
+    pub predictedDisplayPeriod: i64,
+    pub shouldRender: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrFrameWaitInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrFrameBeginInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrCompositionLayerBaseHeader {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub layerFlags: u64,
+    pub space: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrFrameEndInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub displayTime: i64,
+    pub environmentBlendMode: i32,
+    pub layerCount: u32,
+    pub layers: *mut *mut XrCompositionLayerBaseHeader,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrViewState {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub viewStateFlags: u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrViewLocateInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub viewConfigurationType: i32,
+    pub displayTime: i64,
+    pub space: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrFovf {
+    pub angleLeft: f32,
+    pub angleRight: f32,
+    pub angleUp: f32,
+    pub angleDown: f32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrView {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub pose: XrPosef,
+    pub fov: XrFovf,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrActionSetCreateInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub actionSetName: [i8; 64],
+    pub localizedActionSetName: [i8; 128],
+    pub priority: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrActionCreateInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub actionName: [i8; 64],
+    pub actionType: i32,
+    pub countSubactionPaths: u32,
+    pub subactionPaths: *mut u64,
+    pub localizedActionName: [i8; 128],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrActionSuggestedBinding {
+    pub action: *mut c_void,
+    pub binding: u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrInteractionProfileSuggestedBinding {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub interactionProfile: u64,
+    pub countSuggestedBindings: u32,
+    pub suggestedBindings: *mut XrActionSuggestedBinding,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSessionActionSetsAttachInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub countActionSets: u32,
+    pub actionSets: *mut *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrActionStateGetInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub action: *mut c_void,
+    pub subactionPath: u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrActionStateBoolean {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub currentState: u32,
+    pub changedSinceLastSync: u32,
+    pub lastChangeTime: i64,
+    pub isActive: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrActionStatePose {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub isActive: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrActiveActionSet {
+    pub actionSet: *mut c_void,
+    pub subactionPath: u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrActionsSyncInfo {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub countActiveActionSets: u32,
+    pub activeActionSets: *mut XrActiveActionSet,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrOffset2Di {
+    pub x: i32,
+    pub y: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrExtent2Di {
+    pub width: i32,
+    pub height: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrRect2Di {
+    pub offset: XrOffset2Di,
+    pub extent: XrExtent2Di,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSwapchainSubImage {
+    pub swapchain: *mut c_void,
+    pub imageRect: XrRect2Di,
+    pub imageArrayIndex: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrCompositionLayerProjectionView {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub pose: XrPosef,
+    pub fov: XrFovf,
+    pub subImage: XrSwapchainSubImage,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrCompositionLayerProjection {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub layerFlags: u64,
+    pub space: *mut c_void,
+    pub viewCount: u32,
+    pub views: *mut XrCompositionLayerProjectionView,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrEventDataSessionStateChanged {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub session: *mut c_void,
+    pub state: i32,
+    pub time: i64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrGraphicsBindingOpenGLWin32KHR {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub hDC: *mut c_void,
+    pub hGLRC: *mut c_void,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrSwapchainImageOpenGLKHR {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub image: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrGraphicsRequirementsOpenGLKHR {
+    pub type_: i32,
+    pub next: *mut c_void,
+    pub minApiVersionSupported: u64,
+    pub maxApiVersionSupported: u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrNegotiateLoaderInfo {
+    pub structType: i32,
+    pub structVersion: u32,
+    pub structSize: usize,
+    pub minInterfaceVersion: u32,
+    pub maxInterfaceVersion: u32,
+    pub minApiVersion: u64,
+    pub maxApiVersion: u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct XrNegotiateRuntimeRequest {
+    pub structType: i32,
+    pub structVersion: u32,
+    pub structSize: usize,
+    pub runtimeInterfaceVersion: u32,
+    pub runtimeApiVersion: u64,
+    pub getInstanceProcAddr: *mut c_void,
+}
+pub type PFN_xrCreateInstance = *mut c_void;
+pub type PFN_xrDestroyInstance = *mut c_void;
+pub type PFN_xrGetSystem = *mut c_void;
+pub type PFN_xrGetOpenGLGraphicsRequirementsKHR = *mut c_void;
+pub type PFN_xrCreateSession = *mut c_void;
+pub type PFN_xrDestroySession = *mut c_void;
+pub type PFN_xrCreateReferenceSpace = *mut c_void;
+pub type PFN_xrEnumerateViewConfigurationViews = *mut c_void;
+pub type PFN_xrEnumerateSwapchainFormats = *mut c_void;
+pub type PFN_xrCreateSwapchain = *mut c_void;
+pub type PFN_xrEnumerateSwapchainImages = *mut c_void;
+pub type PFN_xrAcquireSwapchainImage = *mut c_void;
+pub type PFN_xrWaitSwapchainImage = *mut c_void;
+pub type PFN_xrReleaseSwapchainImage = *mut c_void;
+pub type PFN_xrBeginSession = *mut c_void;
+pub type PFN_xrEndSession = *mut c_void;
+pub type PFN_xrRequestExitSession = *mut c_void;
+pub type PFN_xrWaitFrame = *mut c_void;
+pub type PFN_xrBeginFrame = *mut c_void;
+pub type PFN_xrEndFrame = *mut c_void;
+pub type PFN_xrLocateViews = *mut c_void;
+pub type PFN_xrPollEvent = *mut c_void;
+pub type PFN_xrStringToPath = *mut c_void;
+pub type PFN_xrCreateActionSet = *mut c_void;
+pub type PFN_xrCreateAction = *mut c_void;
+pub type PFN_xrSuggestInteractionProfileBindings = *mut c_void;
+pub type PFN_xrCreateActionSpace = *mut c_void;
+pub type PFN_xrAttachSessionActionSets = *mut c_void;
+pub type PFN_xrSyncActions = *mut c_void;
+pub type PFN_xrGetActionStateBoolean = *mut c_void;
+pub type PFN_xrGetActionStatePose = *mut c_void;
+pub type PFN_xrLocateSpace = *mut c_void;
+pub type PFN_xrNegotiateLoaderRuntimeInterface = *mut c_void;
+pub type XrGraphicsProc = *mut c_void;
+pub const XR_KEEP: i32 = 0;
+pub const XR_CLOSE: i32 = 1;
+pub const XR_FAILURE: i32 = 2;
+pub type XrTransition = i32;
+extern "C" {
+    pub static mut app: App;
+    pub fn native_folder(a0: *mut c_void, a1: *mut u16) -> bool;
+    pub fn native_clipboard(a0: *mut c_void, a1: u32, a2: *mut c_void) -> bool;
+    pub fn native_prompt(a0: *mut c_void, a1: *mut u16, a2: *mut u16, a3: u32) -> i32;
+    pub fn native_popup(a0: *mut c_void, a1: u32, a2: i32, a3: i32, a4: *mut c_void) -> i32;
+    pub fn native_print(
+        a0: *mut c_void,
+        a1: *mut u16,
+        a2: *mut c_void,
+        a3: *mut c_void,
+        a4: *mut c_void,
+    ) -> bool;
+    pub fn native_file(a0: *mut u16, a1: bool, a2: *mut u16, a3: *mut u16) -> bool;
+    pub fn native_modal(
+        a0: *mut c_void,
+        a1: *mut u16,
+        a2: *mut c_void,
+        a3: *mut c_void,
+        a4: i64,
+    ) -> i64;
+    pub fn notice(a0: *mut u16);
+    pub fn arrange_windows();
+    pub fn status();
+    pub fn update_ui();
+    pub fn refresh();
+    pub fn changed(a0: bool);
+    pub fn show_view(a0: i32);
+    pub fn set_tool(a0: i32);
+    pub fn change_floor(a0: i32);
+    pub fn install_plan(a0: *mut Json, a1: *mut u16, a2: bool) -> bool;
+    pub fn dispatch(a0: i32);
+    pub fn desktop_init(a0: *mut c_void, a1: *mut u16, a2: *mut u16, a3: *mut u16) -> bool;
+    pub fn desktop_start(a0: *mut u16);
+    pub fn desktop_requests();
+    pub fn desktop_input(a0: *mut tagMSG) -> bool;
+    pub fn desktop_dispose();
+}

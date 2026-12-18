@@ -1,10 +1,10 @@
 # Canonical material ids
 
-Reference these ids from features. Core registers: default, paint-white, paint-ceiling, trim-white,
-window-frame-white, door-wood, metal-brushed, glass-clear, floor-oak, concrete, ground-grass.
-The Materials feature registers rich versions (procedural textures) of ALL ids below inside its init().
-If your feature uses a non-core id, ALSO register a simple fallback definition (color + roughness) with
-registerMaterial at module load so your feature looks right on its own; the Materials feature replaces it.
+Use the IDs in [the embedded library](../native/library.json) when referring
+to built-in finishes. Keep existing IDs stable so saved plans still resolve
+their materials. In `src/materials.rs`, `material_def` checks the plan's
+custom materials first, then the built-in library. Texture generation and
+sampling live in `src/textures.rs`. The list below covers common finishes.
 
 Paint: paint-white, paint-ceiling, paint-cream, paint-greige, paint-gray, paint-charcoal, paint-black, paint-navy,
   paint-blue, paint-sage, paint-green, paint-red, paint-yellow, paint-terracotta

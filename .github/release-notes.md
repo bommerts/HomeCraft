@@ -1,4 +1,4 @@
-Draw a house in 2D and walk through it in 3D. Native Windows desktop edition written in pure C17. Free and open source (GPL-3.0).
+Draw a house in 2D and walk through it in 3D. Native Windows desktop edition written in Rust. Free and open source (GPL-3.0).
 
 ## Downloads
 

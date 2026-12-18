@@ -1,0 +1,2544 @@
+use crate::*;
+unsafe fn dots(x: f64) -> i32 {
+    return (clamp(round((x * 102.0f64)), ((-100000i32) as f64), 100000.0f64) as i32);
+}
+
+unsafe fn box_(x: f64, y: f64, w: f64, h: f64) -> tagRECT {
+    return tagRECT {
+        left: dots(x),
+        top: dots(y),
+        right: dots((x + w)),
+        bottom: dots((y + h)),
+    };
+}
+
+unsafe fn item_box(o: *mut Json) -> tagRECT {
+    if is(
+        o,
+        c"kind".as_ptr().cast_mut(),
+        c"schedule".as_ptr().cast_mut(),
+    ) {
+        let size: V = schedule_dimensions(schedule_content(plan(), o), o, true);
+        return box_(
+            num(o, c"x".as_ptr().cast_mut()),
+            num(o, c"y".as_ptr().cast_mut()),
+            (size).x,
+            (size).y,
+        );
+    }
+    return box_(
+        num(o, c"x".as_ptr().cast_mut()),
+        num(o, c"y".as_ptr().cast_mut()),
+        num(o, c"w".as_ptr().cast_mut()),
+        num(o, c"h".as_ptr().cast_mut()),
+    );
+}
+
+unsafe fn styled_label(
+    dc: *mut c_void,
+    mut r: tagRECT,
+    s: *mut i8,
+    pts: f64,
+    bold: bool,
+    align: i32,
+    style: *mut Json,
+) {
+    if ((*s) == 0) {
+        return;
+    }
+    let mut w: [u16; 4096] = [0; 4096];
+    wide_label(
+        ((&raw mut w) as *mut u16),
+        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
+        s,
+    );
+    let font: *mut c_void = CreateFontW(
+        (-dots((clamp(pts, 3.0f64, 144.0f64) / 72.0f64))),
+        0,
+        0,
+        0,
+        (if ((bold as i32) != 0) { 700 } else { 400 }),
+        (flag(style, c"italic".as_ptr().cast_mut()) as u32),
+        (flag(style, c"underline".as_ptr().cast_mut()) as u32),
+        (0u32),
+        (1u32),
+        (0u32),
+        (0u32),
+        (4u32),
+        (0u32),
+        wide_ptr!("Segoe UI"),
+    );
+    let old: *mut c_void = SelectObject(dc, font);
+    let old_align: u32 = SetTextAlign(dc, ((0 | 0) as u32));
+    DrawTextW(
+        dc,
+        ((&raw mut w) as *mut u16),
+        (-1i32),
+        (&raw mut r),
+        (((2048 | 16) | align) as u32),
+    );
+    SetTextAlign(dc, old_align);
+    SelectObject(dc, old);
+    DeleteObject(font);
+}
+
+unsafe fn label(dc: *mut c_void, r: tagRECT, s: *mut i8, pts: f64, bold: bool, align: i32) {
+    styled_label(dc, r, s, pts, bold, align, null_mut::<Json>());
+}
+
+unsafe fn border(dc: *mut c_void, r: tagRECT) {
+    Rectangle(dc, (r).left, (r).top, (r).right, (r).bottom);
+}
+
+unsafe fn line(dc: *mut c_void, x: i32, y: i32, u: i32, z: i32) {
+    MoveToEx(dc, x, y, null_mut::<tagPOINT>());
+    LineTo(dc, u, z);
+}
+
+unsafe fn scale_label(o: *mut Json, out: *mut i8) {
+    let k: i32 = scale_index(o);
+    snprintf(
+        out,
+        (48usize),
+        c"%s%s".as_ptr().cast_mut(),
+        (*((&raw mut scales) as *mut DrawingScale).offset(k as isize)).name,
+        (if (k < 9) {
+            c"\" = 1'-0\"".as_ptr().cast_mut()
+        } else {
+            c"".as_ptr().cast_mut()
+        }),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn page_macros(
+    out: *mut i8,
+    mut s: *mut i8,
+    layout: *mut Json,
+    sheet: *mut Json,
+) {
+    let tb: *mut Json = get(layout, c"titleBlock".as_ptr().cast_mut());
+    let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
+    let items: *mut Json = get(sheet, c"items".as_ptr().cast_mut());
+    let mut page: [i8; 20] = [
+        49i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut pages: [i8; 20] = [0; 20];
+    let mut date: [i8; 32] = [0; 32];
+    let mut scale: [i8; 48] = [
+        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut t: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+    GetLocalTime((&raw mut t));
+    snprintf(
+        ((&raw mut date) as *mut i8),
+        size_of::<[i8; 32]>(),
+        c"%04u-%02u-%02u".as_ptr().cast_mut(),
+        ((t).wYear as i32),
+        ((t).wMonth as i32),
+        ((t).wDay as i32),
+    );
+    {
+        let mut i: i32 = 0;
+        while (i < count(sheets)) {
+            if (at(sheets, i) == sheet) {
+                snprintf(
+                    ((&raw mut page) as *mut i8),
+                    size_of::<[i8; 20]>(),
+                    c"%d".as_ptr().cast_mut(),
+                    (i + 1),
+                );
+            }
+            i += 1;
+        }
+    }
+    snprintf(
+        ((&raw mut pages) as *mut i8),
+        size_of::<[i8; 20]>(),
+        c"%d".as_ptr().cast_mut(),
+        count(sheets),
+    );
+    {
+        let mut i: i32 = 0;
+        'cycle2: while (i < count(items)) {
+            {
+                let a: *mut Json = at(items, i);
+                if (!is(a, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut())
+                    && !is(
+                        a,
+                        c"kind".as_ptr().cast_mut(),
+                        c"elevation".as_ptr().cast_mut(),
+                    ))
+                {
+                    {
+                        i += 1;
+                        continue 'cycle2;
+                    }
+                }
+                let mut sc: [i8; 48] = [0; 48];
+                scale_label(a, ((&raw mut sc) as *mut i8));
+                if ((((*((&raw mut scale) as *mut i8)) as i32) != 0)
+                    && !(strcmp(((&raw mut sc) as *mut i8), ((&raw mut scale) as *mut i8)) == 0))
+                {
+                    strcpy(
+                        ((&raw mut scale) as *mut i8),
+                        c"AS NOTED".as_ptr().cast_mut(),
+                    );
+                    break 'cycle2;
+                }
+                strcpy(((&raw mut scale) as *mut i8), ((&raw mut sc) as *mut i8));
+            }
+            i += 1;
+        }
+    }
+    let mut names: [*mut i8; 15] = [
+        c"page".as_ptr().cast_mut(),
+        c"numpages".as_ptr().cast_mut(),
+        c"sheet_name".as_ptr().cast_mut(),
+        c"sheet_number".as_ptr().cast_mut(),
+        c"scale".as_ptr().cast_mut(),
+        c"today".as_ptr().cast_mut(),
+        c"date".as_ptr().cast_mut(),
+        c"project".as_ptr().cast_mut(),
+        c"address".as_ptr().cast_mut(),
+        c"client".as_ptr().cast_mut(),
+        c"designer".as_ptr().cast_mut(),
+        c"company".as_ptr().cast_mut(),
+        c"phone".as_ptr().cast_mut(),
+        c"revision".as_ptr().cast_mut(),
+        c"notes".as_ptr().cast_mut(),
+    ];
+    let mut values: [*mut i8; 7] = [
+        ((&raw mut page) as *mut i8),
+        ((&raw mut pages) as *mut i8),
+        text(sheet, c"name".as_ptr().cast_mut()),
+        text(sheet, c"number".as_ptr().cast_mut()),
+        ((&raw mut scale) as *mut i8),
+        ((&raw mut date) as *mut i8),
+        (if (((*text(tb, c"date".as_ptr().cast_mut())) as i32) != 0) {
+            text(tb, c"date".as_ptr().cast_mut())
+        } else {
+            ((&raw mut date) as *mut i8)
+        }),
+    ];
+    let mut n: usize = (0usize);
+    while ((((*s) as i32) != 0) && (n < (4095usize))) {
+        let end: *mut i8 = (if (((*s) as i32) == 37) {
+            strchr((s).offset((1isize)), 37)
+        } else {
+            null_mut::<i8>()
+        });
+        let mut substitution: *mut i8 = null_mut::<i8>();
+        if !(end).is_null() {
+            {
+                let mut i: i32 = 0;
+                'cycle4: while (i < ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32)) {
+                    {
+                        let len: usize = (((end).offset_from(s) - (1isize)) as usize);
+                        if ((len
+                            == strlen((*((&raw mut names) as *mut *mut i8).offset(i as isize))))
+                            && (_strnicmp(
+                                (*((&raw mut names) as *mut *mut i8).offset(i as isize)),
+                                (s).offset((1isize)),
+                                len,
+                            ) == 0))
+                        {
+                            substitution = (if (i
+                                < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32))
+                            {
+                                (*((&raw mut values) as *mut *mut i8).offset(i as isize))
+                            } else {
+                                text(tb, (*((&raw mut names) as *mut *mut i8).offset(i as isize)))
+                            });
+                            break 'cycle4;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if !(substitution).is_null() {
+            while ((((*substitution) as i32) != 0) && (n < (4095usize))) {
+                (*(out).offset({
+                    let place = (&raw mut n);
+                    let old = *place;
+                    *place += 1;
+                    old
+                } as isize)) = (*{
+                    let place = (&raw mut substitution);
+                    let old = *place;
+                    *place = (*place).add(1);
+                    old
+                });
+            }
+            s = (end).offset((1isize));
+        } else {
+            (*(out).offset({
+                let place = (&raw mut n);
+                let old = *place;
+                *place += 1;
+                old
+            } as isize)) = (*{
+                let place = (&raw mut s);
+                let old = *place;
+                *place = (*place).add(1);
+                old
+            });
+        }
+    }
+    (*(out).offset(n as isize)) = (0 as i8);
+}
+
+/* Rounded GDI character widths can overflow a column at small scales.
+Fit the whole string, including the final digit of a measurement. */
+
+#[no_mangle]
+pub unsafe extern "C" fn paper_line(
+    dc: *mut c_void,
+    mut r: tagRECT,
+    w: *mut u16,
+    n: i32,
+    align: i32,
+) {
+    if (((n <= 0) || ((r).left >= (r).right)) || ((r).top >= (r).bottom)) {
+        return;
+    }
+    let mut dx: [i32; 4096] = [0; 4096];
+    let mut extent: tagSIZE = zeroed::<tagSIZE>();
+    if (((n <= ((size_of::<[i32; 4096]>() / size_of::<i32>()) as i32))
+        && (GetTextExtentExPointW(
+            dc,
+            w,
+            n,
+            2147483647,
+            null_mut::<i32>(),
+            ((&raw mut dx) as *mut i32),
+            (&raw mut extent),
+        ) != 0))
+        && ((extent).cx > ((r).right - (r).left)))
+    {
+        let mut last: i32 = 0;
+        {
+            let mut i: i32 = 0;
+            while (i < n) {
+                {
+                    let next: i32 = (round(
+                        ((((*((&raw mut dx) as *mut i32).offset(i as isize)) as f64)
+                            * (((r).right - (r).left) as f64))
+                            / ((extent).cx as f64)),
+                    ) as i32);
+                    (*((&raw mut dx) as *mut i32).offset(i as isize)) = (next - last);
+                    last = next;
+                }
+                i += 1;
+            }
+        }
+        ExtTextOutW(
+            dc,
+            (r).left,
+            ((((r).top + (r).bottom) - (extent).cy) / 2),
+            (4u32),
+            (&raw mut r),
+            w,
+            (n as u32),
+            ((&raw mut dx) as *mut i32),
+        );
+    } else {
+        DrawTextW(dc, w, n, (&raw mut r), ((((32 | 4) | 2048) | align) as u32));
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SheetText {
+    pub dc: *mut c_void,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub size: f64,
+    pub lines: i32,
+    pub align: i32,
+    pub bold: bool,
+    pub limit: i32,
+}
+unsafe fn write_line(t: *mut SheetText, w: *mut u16, n: i32) {
+    if (((*t).limit != 0) && ((*t).lines >= (*t).limit)) {
+        return;
+    }
+    if (!((*t).dc).is_null() && (n > 0)) {
+        paper_line(
+            (*t).dc,
+            box_(
+                (*t).x,
+                ((*t).y + ((((*t).lines as f64) * (*t).size) * 1.25f64)),
+                (*t).w,
+                ((*t).size * 1.25f64),
+            ),
+            w,
+            n,
+            (*t).align,
+        );
+    }
+    (*t).lines += 1;
+}
+
+/* Measure the same paragraphs for drawing, selection and placement. A long
+word breaks between code points. Explicit empty lines still use height. */
+
+unsafe fn wrap_paragraph(t: *mut SheetText, start: *mut u16, end: *mut u16) {
+    let available: f64 = (((*t).w * 1000.0f64) / (*t).size);
+    let space: i32 = paper_advance((32u16), (*t).bold);
+    let mut width: i32 = 0;
+    let mut used: i32 = 0;
+    let mut line0: [u16; 4096] = [0; 4096];
+    let mut p: *mut u16 = start;
+    'cycle1: while (p < end) {
+        if (((*t).limit != 0) && ((*t).lines >= (*t).limit)) {
+            return;
+        }
+        while ((p < end) && (((*p) as i32) == 32)) {
+            p = (p).add(1);
+        }
+        if (p == end) {
+            break 'cycle1;
+        }
+        let mut word: *mut u16 = p;
+        let mut advance0: i32 = 0;
+        while ((p < end) && (((*p) as i32) != 32)) {
+            advance0 += paper_advance((*p), (*t).bold);
+            if ((((((*p) as i32) >= 55296) && (((*p) as i32) <= 56319))
+                && ((p).offset((1isize)) < end))
+                && ((((*(p).offset(1isize)) as i32) >= 56320)
+                    && (((*(p).offset(1isize)) as i32) <= 57343)))
+            {
+                p = (p).add(1);
+            }
+            p = (p).add(1);
+        }
+        if ((used != 0) && ((((width + space) + advance0) as f64) > (available + 1e-07f64))) {
+            write_line(t, ((&raw mut line0) as *mut u16), used);
+            used = 0;
+            width = 0;
+        }
+        if (used != 0) {
+            (*((&raw mut line0) as *mut u16).offset({
+                let place = (&raw mut used);
+                let old = *place;
+                *place += 1;
+                old
+            } as isize)) = (32u16);
+            width += space;
+        }
+        while (word < p) {
+            let advance1: i32 = paper_advance((*word), (*t).bold);
+            if ((used != 0) && (((width + advance1) as f64) > (available + 1e-07f64))) {
+                write_line(t, ((&raw mut line0) as *mut u16), used);
+                used = 0;
+                width = 0;
+            }
+            width += advance1;
+            (*((&raw mut line0) as *mut u16).offset({
+                let place = (&raw mut used);
+                let old = *place;
+                *place += 1;
+                old
+            } as isize)) = (*word);
+            if ((((((*word) as i32) >= 55296) && (((*word) as i32) <= 56319))
+                && ((word).offset((1isize)) < p))
+                && ((((*(word).offset(1isize)) as i32) >= 56320)
+                    && (((*(word).offset(1isize)) as i32) <= 57343)))
+            {
+                (*((&raw mut line0) as *mut u16).offset({
+                    let place = (&raw mut used);
+                    let old = *place;
+                    *place += 1;
+                    old
+                } as isize)) = (*{
+                    let place = (&raw mut word);
+                    *place = (*place).add(1);
+                    *place
+                });
+            }
+            word = (word).add(1);
+        }
+    }
+    write_line(t, ((&raw mut line0) as *mut u16), used);
+}
+
+unsafe fn wrap_text(t: *mut SheetText, w: *mut u16) {
+    let mut p: *mut u16 = w;
+    'cycle1: loop {
+        let end: *mut u16 = (p).offset((wcscspn(p, wide_ptr!("\r\n")) as isize));
+        wrap_paragraph(t, p, end);
+        if ((((*t).limit != 0) && ((*t).lines >= (*t).limit)) || ((*end) == 0)) {
+            break 'cycle1;
+        }
+        p = (end).offset((1isize));
+        if ((((*end) as i32) == 13) && (((*p) as i32) == 10)) {
+            p = (p).add(1);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sheet_text(
+    dc: *mut c_void,
+    layout: *mut Json,
+    sheet: *mut Json,
+    o: *mut Json,
+) -> f64 {
+    let mut expanded: [i8; 4096] = [0; 4096];
+    let mut w: [u16; 4096] = [0; 4096];
+    page_macros(
+        ((&raw mut expanded) as *mut i8),
+        text(o, c"text".as_ptr().cast_mut()),
+        layout,
+        sheet,
+    );
+    wide(
+        ((&raw mut w) as *mut u16),
+        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
+        ((&raw mut expanded) as *mut i8),
+    );
+    let size: f64 = (clamp(
+        number(o, c"fontSize".as_ptr().cast_mut(), 12.0f64),
+        2.0f64,
+        144.0f64,
+    ) / 72.0f64);
+    let pad: f64 = (if ((flag(o, c"border".as_ptr().cast_mut()) as i32) != 0) {
+        fmax(0.06f64, (size * 0.5f64))
+    } else {
+        0.0f64
+    });
+    let mut t: SheetText = SheetText {
+        dc: dc,
+        x: (num(o, c"x".as_ptr().cast_mut()) + pad),
+        y: (num(o, c"y".as_ptr().cast_mut()) + pad),
+        w: fmax(0.1f64, (num(o, c"w".as_ptr().cast_mut()) - (2.0f64 * pad))),
+        size: size,
+        lines: 0,
+        align: (if ((is(
+            o,
+            c"align".as_ptr().cast_mut(),
+            c"right".as_ptr().cast_mut(),
+        ) as i32)
+            != 0)
+        {
+            2
+        } else {
+            (if ((is(
+                o,
+                c"align".as_ptr().cast_mut(),
+                c"center".as_ptr().cast_mut(),
+            ) as i32)
+                != 0)
+            {
+                1
+            } else {
+                0
+            })
+        }),
+        bold: flag(o, c"bold".as_ptr().cast_mut()),
+        ..zeroed()
+    };
+    let mut font: *mut c_void = null_mut::<c_void>();
+    let mut old: *mut c_void = null_mut::<c_void>();
+    let mut align: u32 = (0u32);
+    if !(dc).is_null() {
+        font = CreateFontW(
+            (-dots(size)),
+            0,
+            0,
+            0,
+            (if (((t).bold as i32) != 0) { 700 } else { 400 }),
+            (flag(o, c"italic".as_ptr().cast_mut()) as u32),
+            (flag(o, c"underline".as_ptr().cast_mut()) as u32),
+            (0u32),
+            (1u32),
+            (0u32),
+            (0u32),
+            (4u32),
+            (0u32),
+            wide_ptr!("Segoe UI"),
+        );
+        old = SelectObject(dc, font);
+        align = SetTextAlign(dc, ((0 | 0) as u32));
+    }
+    wrap_text((&raw mut t), ((&raw mut w) as *mut u16));
+    let height: f64 =
+        (((pad * 2.0f64) + (((((t).lines - 1) as f64) * size) * 1.25f64)) + (size * 1.21f64));
+    if !(dc).is_null() {
+        SetTextAlign(dc, align);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        if flag(o, c"border".as_ptr().cast_mut()) {
+            let brush: *mut c_void = SelectObject(dc, GetStockObject(5));
+            border(
+                dc,
+                box_(
+                    num(o, c"x".as_ptr().cast_mut()),
+                    num(o, c"y".as_ptr().cast_mut()),
+                    num(o, c"w".as_ptr().cast_mut()),
+                    height,
+                ),
+            );
+            SelectObject(dc, brush);
+        }
+    }
+    return height;
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TitleCell {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub pad: f64,
+    pub scale: f64,
+}
+const TITLE_BOLD: i32 = 1;
+const TITLE_CENTER: i32 = 2;
+const TITLE_MUTED: i32 = 4;
+const TITLE_UPPER: i32 = 8;
+unsafe fn title_value(
+    dc: *mut c_void,
+    cell: TitleCell,
+    top: f64,
+    s: *mut i8,
+    pts: f64,
+    flags: i32,
+    mut lines: i32,
+) -> f64 {
+    if (((*s) == 0) || (lines < 1)) {
+        return 0.0f64;
+    }
+    let mut w: [u16; 4096] = [0; 4096];
+    wide_label(
+        ((&raw mut w) as *mut u16),
+        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
+        s,
+    );
+    if ((flags & TITLE_UPPER) != 0) {
+        CharUpperBuffW(
+            ((&raw mut w) as *mut u16),
+            (wcslen(((&raw mut w) as *mut u16)) as u32),
+        );
+    }
+    let width: f64 = ((cell).w - (2.0f64 * (cell).pad));
+    let size: f64 = ((pts * (cell).scale) / 72.0f64);
+    let bold: bool = ((flags & TITLE_BOLD) != 0);
+    if ((width <= 0.0f64) || (size <= 0.0f64)) {
+        return 0.0f64;
+    }
+    let remaining: i32 = (floor(((((cell).h - top) + 1e-05f64) / (size * 1.25f64))) as i32);
+    if (remaining < 1) {
+        return 0.0f64;
+    }
+    if (lines > remaining) {
+        lines = remaining;
+    }
+    let mut t: SheetText = SheetText {
+        dc: dc,
+        x: ((cell).x + (cell).pad),
+        y: ((cell).y + top),
+        w: width,
+        size: size,
+        lines: 0,
+        align: (if ((flags & TITLE_CENTER) != 0) { 1 } else { 0 }),
+        bold: bold,
+        limit: lines,
+    };
+    let font: *mut c_void = CreateFontW(
+        (-(fmax(1.0f64, (dots(size) as f64)) as i32)),
+        0,
+        0,
+        0,
+        (if ((bold as i32) != 0) { 700 } else { 400 }),
+        (0u32),
+        (0u32),
+        (0u32),
+        (1u32),
+        (0u32),
+        (0u32),
+        (4u32),
+        (0u32),
+        wide_ptr!("Segoe UI"),
+    );
+    let prev: *mut c_void = SelectObject(dc, font);
+    let color0: u32 = SetTextColor(
+        dc,
+        (if ((flags & TITLE_MUTED) != 0) {
+            (((((89u8) as i32) | ((((88u8) as u16) as i32) << 8)) as u32) | (((84u8) as u32) << 16))
+        } else {
+            (((((0u8) as i32) | ((((0u8) as u16) as i32) << 8)) as u32) | (((0u8) as u32) << 16))
+        }),
+    );
+    if (lines == 1) {
+        write_line(
+            (&raw mut t),
+            ((&raw mut w) as *mut u16),
+            (wcslen(((&raw mut w) as *mut u16)) as i32),
+        );
+    } else {
+        wrap_text((&raw mut t), ((&raw mut w) as *mut u16));
+    }
+    SetTextColor(dc, color0);
+    SelectObject(dc, prev);
+    DeleteObject(font);
+    return ((((t).lines as f64) * size) * 1.25f64);
+}
+
+unsafe fn title_caption(dc: *mut c_void, cell: TitleCell, caption0: *mut i8) -> f64 {
+    let pts: f64 = ((5.5f64 * fmax((cell).scale, 0.85f64)) / (cell).scale);
+    return (((cell).pad
+        + title_value(
+            dc,
+            cell,
+            (cell).pad,
+            caption0,
+            pts,
+            ((TITLE_BOLD | TITLE_MUTED) | TITLE_UPPER),
+            1,
+        ))
+        + (0.04f64 * (cell).scale));
+}
+
+unsafe fn title_rule(dc: *mut c_void, x: f64, y: f64, x2: f64, y2: f64) {
+    line(dc, dots(x), dots(y), dots(x2), dots(y2));
+}
+
+unsafe fn title_block(dc: *mut c_void, layout: *mut Json, s: *mut Json, b: PaperFrame) {
+    let d: *mut Json = get(layout, c"defaults".as_ptr().cast_mut());
+    let tb: *mut Json = get(layout, c"titleBlock".as_ptr().cast_mut());
+    let right: bool = ((b).right > 0.0f64);
+    let saved: i32 = SaveDC(dc);
+    if (saved == 0) {
+        return;
+    }
+    let main_pen: *mut c_void = CreatePen(
+        0,
+        dots(
+            ((if (fmax((b).w, (b).h) >= 22.0f64) {
+                0.7f64
+            } else {
+                0.5f64
+            }) / 25.4f64),
+        ),
+        (((((0u8) as i32) | ((((0u8) as u16) as i32) << 8)) as u32) | (((0u8) as u32) << 16)),
+    );
+    let divider: *mut c_void = CreatePen(
+        0,
+        dots((0.5f64 / 25.4f64)),
+        (((((0u8) as i32) | ((((0u8) as u16) as i32) << 8)) as u32) | (((0u8) as u32) << 16)),
+    );
+    SelectObject(dc, main_pen);
+    SetTextAlign(dc, ((0 | 0) as u32));
+    if option(d, c"border".as_ptr().cast_mut(), true) {
+        border(
+            dc,
+            box_(
+                (b).m,
+                (b).m,
+                ((b).w - (2.0f64 * (b).m)),
+                ((b).h - (2.0f64 * (b).m)),
+            ),
+        );
+    }
+    if (((right as i32) != 0) || ((b).bottom != 0.0)) {
+        let mut x: f64 = (if ((right as i32) != 0) {
+            (((b).w - (b).m) - (b).right)
+        } else {
+            (b).m
+        });
+        let mut y: f64 = (if ((right as i32) != 0) {
+            (b).m
+        } else {
+            (((b).h - (b).m) - (b).bottom)
+        });
+        let width: f64 = (if ((right as i32) != 0) {
+            (b).right
+        } else {
+            ((b).w - (2.0f64 * (b).m))
+        });
+        let height: f64 = (if ((right as i32) != 0) {
+            ((b).h - (2.0f64 * (b).m))
+        } else {
+            (b).bottom
+        });
+        let mut k: f64 = (if ((right as i32) != 0) {
+            ((b).right / 3.25f64)
+        } else {
+            ((b).bottom / 1.2f64)
+        });
+        let mut pad: f64 = (((if ((right as i32) != 0) {
+            0.12f64
+        } else {
+            0.08f64
+        }) * k)
+            + 0.02f64);
+        let mut measures: [f64; 6] = [0.2f64, 0.27f64, 0.18f64, 0.11f64, 0.15f64, 0.09f64];
+        let mut sizes: [f64; 6] = [
+            (1.05f64 * k),
+            (1.6f64 * k),
+            (height - (5.35f64 * k)),
+            (0.55f64 * k),
+            (0.9f64 * k),
+            (1.25f64 * k),
+        ];
+        if (((right as i32) != 0) && ((*((&raw mut sizes) as *mut f64).offset(2isize)) < 0.25f64)) {
+            k = ((height - 0.25f64) / 5.35f64);
+            (*((&raw mut sizes) as *mut f64).offset(0isize)) = (1.05f64 * k);
+            (*((&raw mut sizes) as *mut f64).offset(1isize)) = (1.6f64 * k);
+            (*((&raw mut sizes) as *mut f64).offset(2isize)) = 0.25f64;
+            (*((&raw mut sizes) as *mut f64).offset(3isize)) = (0.55f64 * k);
+            (*((&raw mut sizes) as *mut f64).offset(4isize)) = (0.9f64 * k);
+            (*((&raw mut sizes) as *mut f64).offset(5isize)) = (1.25f64 * k);
+            pad = ((0.12f64 * k) + 0.02f64);
+        }
+        let mut cells: [TitleCell; 6] = [zeroed::<TitleCell>(); 6];
+        {
+            let mut i: i32 = 0;
+            while (i < ((size_of::<[TitleCell; 6]>() / size_of::<TitleCell>()) as i32)) {
+                {
+                    let w0: f64 = (if ((right as i32) != 0) {
+                        width
+                    } else {
+                        (width * (*((&raw mut measures) as *mut f64).offset(i as isize)))
+                    });
+                    let h0: f64 = (if ((right as i32) != 0) {
+                        (*((&raw mut sizes) as *mut f64).offset(i as isize))
+                    } else {
+                        height
+                    });
+                    (*((&raw mut cells) as *mut TitleCell).offset(i as isize)) = TitleCell {
+                        x: x,
+                        y: y,
+                        w: w0,
+                        h: h0,
+                        pad: pad,
+                        scale: k,
+                    };
+                    SelectObject(
+                        dc,
+                        (if ((i == 0) || (i == 5)) {
+                            divider
+                        } else {
+                            GetStockObject(7)
+                        }),
+                    );
+                    if right {
+                        if (i == 0) {
+                            title_rule(dc, x, y, x, (y + height));
+                        } else {
+                            title_rule(dc, x, y, (x + width), y);
+                        }
+                        y += h0;
+                    } else {
+                        if (i == 0) {
+                            title_rule(dc, x, y, (x + width), y);
+                        } else {
+                            title_rule(dc, x, y, x, (y + h0));
+                        }
+                        x += w0;
+                    }
+                }
+                i += 1;
+            }
+        }
+        SelectObject(dc, GetStockObject(7));
+        let designer: *mut i8 = text(tb, c"designer".as_ptr().cast_mut());
+        let company: *mut i8 = text(tb, c"company".as_ptr().cast_mut());
+        let client: *mut i8 = text(tb, c"client".as_ptr().cast_mut());
+        let mut c: TitleCell = (*((&raw mut cells) as *mut TitleCell).offset(0isize));
+        let mut top: f64 = title_caption(dc, c, c"Designed by".as_ptr().cast_mut());
+        top += title_value(
+            dc,
+            c,
+            top,
+            (if (((*company) as i32) != 0) {
+                company
+            } else {
+                designer
+            }),
+            ((if ((right as i32) != 0) { 11 } else { 10 }) as f64),
+            TITLE_BOLD,
+            2,
+        );
+        if ((*company) != 0) {
+            top += title_value(
+                dc,
+                c,
+                top,
+                designer,
+                (if ((right as i32) != 0) {
+                    7.5f64
+                } else {
+                    7.0f64
+                }),
+                0,
+                1,
+            );
+        }
+        title_value(
+            dc,
+            c,
+            top,
+            text(tb, c"phone".as_ptr().cast_mut()),
+            (if ((right as i32) != 0) {
+                7.5f64
+            } else {
+                7.0f64
+            }),
+            0,
+            1,
+        );
+        c = (*((&raw mut cells) as *mut TitleCell).offset(1isize));
+        top = title_caption(dc, c, c"Project".as_ptr().cast_mut());
+        top += title_value(
+            dc,
+            c,
+            top,
+            text(tb, c"project".as_ptr().cast_mut()),
+            ((if ((right as i32) != 0) { 13 } else { 12 }) as f64),
+            TITLE_BOLD,
+            (if ((right as i32) != 0) { 2 } else { 1 }),
+        );
+        top += title_value(
+            dc,
+            c,
+            top,
+            text(tb, c"address".as_ptr().cast_mut()),
+            ((if ((right as i32) != 0) { 8 } else { 7 }) as f64),
+            0,
+            (if ((right as i32) != 0) { 3 } else { 2 }),
+        );
+        if ((*client) != 0) {
+            let mut buf: [i8; 4096] = [0; 4096];
+            format_utf8!(
+                ((&raw mut buf) as *mut i8),
+                size_of::<[i8; 4096]>(),
+                c"Client: %.4080s".as_ptr().cast_mut(),
+                client
+            );
+            title_value(
+                dc,
+                c,
+                top,
+                ((&raw mut buf) as *mut i8),
+                ((if ((right as i32) != 0) { 8 } else { 7 }) as f64),
+                0,
+                (if ((right as i32) != 0) { 2 } else { 1 }),
+            );
+        }
+        c = (*((&raw mut cells) as *mut TitleCell).offset(2isize));
+        top = title_caption(dc, c, c"Notes".as_ptr().cast_mut());
+        title_value(
+            dc,
+            c,
+            top,
+            text(tb, c"notes".as_ptr().cast_mut()),
+            (if ((right as i32) != 0) {
+                7.0f64
+            } else {
+                6.5f64
+            }),
+            0,
+            512,
+        );
+        c = (*((&raw mut cells) as *mut TitleCell).offset(3isize));
+        if right {
+            (c).w *= 0.5f64;
+            title_rule(dc, ((c).x + (c).w), (c).y, ((c).x + (c).w), ((c).y + (c).h));
+        } else {
+            (c).h *= 0.5f64;
+            title_rule(dc, (c).x, ((c).y + (c).h), ((c).x + (c).w), ((c).y + (c).h));
+        }
+        let mut buf: [i8; 4096] = [0; 4096];
+        page_macros(
+            ((&raw mut buf) as *mut i8),
+            c"%date%".as_ptr().cast_mut(),
+            layout,
+            s,
+        );
+        {
+            let mut i: i32 = 0;
+            while (i < 2) {
+                {
+                    top = title_caption(
+                        dc,
+                        c,
+                        (if (i != 0) {
+                            c"Revision".as_ptr().cast_mut()
+                        } else {
+                            c"Date".as_ptr().cast_mut()
+                        }),
+                    );
+                    title_value(
+                        dc,
+                        c,
+                        fmax(top, (((c).h - pad) - (0.14f64 * k))),
+                        (if (i != 0) {
+                            text(tb, c"revision".as_ptr().cast_mut())
+                        } else {
+                            ((&raw mut buf) as *mut i8)
+                        }),
+                        (if ((right as i32) != 0) {
+                            8.5f64
+                        } else {
+                            8.0f64
+                        }),
+                        0,
+                        1,
+                    );
+                    if right {
+                        (c).x += (c).w;
+                    } else {
+                        (c).y += (c).h;
+                    }
+                }
+                i += 1;
+            }
+        }
+        c = (*((&raw mut cells) as *mut TitleCell).offset(4isize));
+        top = title_caption(dc, c, c"Sheet title".as_ptr().cast_mut());
+        title_value(
+            dc,
+            c,
+            top,
+            text(s, c"name".as_ptr().cast_mut()),
+            (if ((right as i32) != 0) {
+                11.5f64
+            } else {
+                10.0f64
+            }),
+            (TITLE_BOLD | TITLE_UPPER),
+            2,
+        );
+        page_macros(
+            ((&raw mut buf) as *mut i8),
+            c"%scale%".as_ptr().cast_mut(),
+            layout,
+            s,
+        );
+        if ((*((&raw mut buf) as *mut i8)) != 0) {
+            let mut line0: [i8; 128] = [0; 128];
+            format_utf8!(
+                ((&raw mut line0) as *mut i8),
+                size_of::<[i8; 128]>(),
+                c"SCALE: %.115s".as_ptr().cast_mut(),
+                ((&raw mut buf) as *mut i8)
+            );
+            title_value(
+                dc,
+                c,
+                (((c).h - pad) - (0.125f64 * k)),
+                ((&raw mut line0) as *mut i8),
+                (if ((right as i32) != 0) {
+                    7.5f64
+                } else {
+                    7.0f64
+                }),
+                TITLE_MUTED,
+                1,
+            );
+        }
+        c = (*((&raw mut cells) as *mut TitleCell).offset(5isize));
+        top = title_caption(dc, c, c"Sheet".as_ptr().cast_mut());
+        title_value(
+            dc,
+            c,
+            top,
+            text(s, c"number".as_ptr().cast_mut()),
+            ((if ((right as i32) != 0) { 34 } else { 26 }) as f64),
+            (TITLE_BOLD | TITLE_CENTER),
+            1,
+        );
+        page_macros(
+            ((&raw mut buf) as *mut i8),
+            c"%page% OF %numpages%".as_ptr().cast_mut(),
+            layout,
+            s,
+        );
+        title_value(
+            dc,
+            c,
+            (((c).h - pad) - (0.14f64 * k)),
+            ((&raw mut buf) as *mut i8),
+            ((if ((right as i32) != 0) { 8 } else { 7 }) as f64),
+            ((TITLE_BOLD | TITLE_CENTER) | TITLE_MUTED),
+            1,
+        );
+    }
+    RestoreDC(dc, saved);
+    DeleteObject(main_pen);
+    DeleteObject(divider);
+}
+
+/* Share the plan renderer. All viewport overrides are local to this draw, including the saved layer set. */
+
+unsafe fn viewport(dc: *mut c_void, o: *mut Json, r: tagRECT, measure: *mut Bounds) -> bool {
+    let mut level: i32 = (-1i32);
+    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
+    {
+        let mut i: i32 = 0;
+        while (i < count(levels)) {
+            if is(o, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
+                level = i;
+            }
+            i += 1;
+        }
+    }
+    if (((level < 0) || ((r).right <= (r).left)) || ((r).bottom <= (r).top)) {
+        return false;
+    }
+    let mut saved: i32 = 0;
+    if (measure).is_null() {
+        saved = SaveDC(dc);
+        if (saved == 0) {
+            return false;
+        }
+        IntersectClipRect(dc, (r).left, (r).top, (r).right, (r).bottom);
+        OffsetWindowOrgEx(dc, (-(r).left), (-(r).top), null_mut::<tagPOINT>());
+    }
+    let state: PlanWindow = begin_plan_output(
+        level,
+        o,
+        v(
+            num(o, c"cx".as_ptr().cast_mut()),
+            num(o, c"cy".as_ptr().cast_mut()),
+        ),
+        (if !(measure).is_null() {
+            (102.0f64 / 48.0f64)
+        } else {
+            (102.0f64
+                / (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(o) as isize))
+                    .divisor)
+        }),
+        ((r).right - (r).left),
+        ((r).bottom - (r).top),
+    );
+    if !(measure).is_null() {
+        (*measure) = measure_plan();
+    } else {
+        render_plan(dc);
+    }
+    end_plan_output(state);
+    if !(measure).is_null() {
+        return true;
+    }
+    RestoreDC(dc, saved);
+    if flag(o, c"border".as_ptr().cast_mut()) {
+        border(dc, r);
+    }
+    if flag(o, c"showTitle".as_ptr().cast_mut()) {
+        let mut sc: [i8; 48] = [0; 48];
+        let mut title: [i8; 1024] = [0; 1024];
+        scale_label(o, ((&raw mut sc) as *mut i8));
+        snprintf(
+            ((&raw mut title) as *mut i8),
+            size_of::<[i8; 1024]>(),
+            c"%s    %s".as_ptr().cast_mut(),
+            text(o, c"title".as_ptr().cast_mut()),
+            ((&raw mut sc) as *mut i8),
+        );
+        label(
+            dc,
+            tagRECT {
+                left: (r).left,
+                top: ((r).bottom + 3),
+                right: (r).right,
+                bottom: ((r).bottom + 40),
+            },
+            ((&raw mut title) as *mut i8),
+            12.0f64,
+            true,
+            1,
+        );
+    }
+    return true;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sheet_plan_extent(o: *mut Json) -> Bounds {
+    let mut box_: Bounds = zeroed::<Bounds>();
+    viewport(
+        null_mut::<c_void>(),
+        o,
+        tagRECT {
+            left: 0,
+            top: 0,
+            right: 2048,
+            bottom: 2048,
+        },
+        (&raw mut box_),
+    );
+    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
+    {
+        let mut pass: i32 = 0;
+        while (!(box_).valid && (pass < 2)) {
+            {
+                let mut i: i32 = 0;
+                while (i < count(walls)) {
+                    {
+                        let w: *mut Json = at(walls, i);
+                        if ((pass != 0)
+                            || ((is(
+                                w,
+                                c"levelId".as_ptr().cast_mut(),
+                                text(o, c"levelId".as_ptr().cast_mut()),
+                            ) as i32)
+                                != 0))
+                        {
+                            include((&raw mut box_), pt(w, c"a".as_ptr().cast_mut()));
+                            include((&raw mut box_), pt(w, c"b".as_ptr().cast_mut()));
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            pass += 1;
+        }
+    }
+    return (if (((box_).valid as i32) != 0) {
+        box_
+    } else {
+        Bounds {
+            lo: v(0.0f64, 0.0f64),
+            hi: v(480.0f64, 360.0f64),
+            valid: true,
+        }
+    });
+}
+
+unsafe fn ink(o: *mut Json, key: *mut i8) -> u32 {
+    let c: u32 = color(text(o, key), (2368548u32));
+    return ((((((c >> 16) as u8) as i32) | (((((c >> 8) as u8) as u16) as i32) << 8)) as u32)
+        | (((c as u8) as u32) << 16));
+}
+
+unsafe fn dot_point(a: V) -> tagPOINT {
+    return tagPOINT {
+        x: (clamp(round((a).x), ((-1000000i32) as f64), 1000000.0f64) as i32),
+        y: (clamp(round((a).y), ((-1000000i32) as f64), 1000000.0f64) as i32),
+    };
+}
+
+unsafe fn stroke_line(dc: *mut c_void, a: V, b: V) {
+    let p: tagPOINT = dot_point(a);
+    let q: tagPOINT = dot_point(b);
+    line(dc, (p).x, (p).y, (q).x, (q).y);
+}
+
+unsafe fn cloud(dc: *mut c_void, r: tagRECT) {
+    let mut corner: [V; 4] = [
+        V {
+            x: ((r).left as f64),
+            y: ((r).top as f64),
+        },
+        V {
+            x: ((r).right as f64),
+            y: ((r).top as f64),
+        },
+        V {
+            x: ((r).right as f64),
+            y: ((r).bottom as f64),
+        },
+        V {
+            x: ((r).left as f64),
+            y: ((r).bottom as f64),
+        },
+    ];
+    let arc: f64 = clamp(
+        (fmin(
+            (((r).right - (r).left) as f64),
+            (((r).bottom - (r).top) as f64),
+        ) * 0.25f64),
+        (0.12f64 * 102.0f64),
+        (0.45f64 * 102.0f64),
+    );
+    {
+        let mut j: i32 = 0;
+        while (j < 4) {
+            {
+                let a: V = (*((&raw mut corner) as *mut V).offset(j as isize));
+                let delta: V = sub(
+                    (*((&raw mut corner) as *mut V).offset(((j + 1) % 4) as isize)),
+                    a,
+                );
+                let n: i32 = (clamp(round((length(delta) / arc)), 1.0f64, 2048.0f64) as i32);
+                let step: V = mul(delta, (1.0f64 / (n as f64)));
+                let offset: V = mul(perp(step), (-0.55f64));
+                {
+                    let mut i: i32 = 0;
+                    while (i < n) {
+                        {
+                            let c: V = add(a, mul(step, (i as f64)));
+                            let mut pts: [tagPOINT; 4] = [
+                                dot_point(c),
+                                dot_point(add(c, offset)),
+                                dot_point(add(add(c, step), offset)),
+                                dot_point(add(c, step)),
+                            ];
+                            PolyBezier(dc, ((&raw mut pts) as *mut tagPOINT), (4u32));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            j += 1;
+        }
+    }
+}
+
+unsafe fn paper_dimension(
+    dc: *mut c_void,
+    layout: *mut Json,
+    s: *mut Json,
+    o: *mut Json,
+    r: tagRECT,
+) {
+    let a: V = v(((r).left as f64), ((r).top as f64));
+    let b: V = v(((r).right as f64), ((r).bottom as f64));
+    let u: V = unit(sub(b, a));
+    let normal: V = mul(perp(u), ((-1i32) as f64));
+    if (length(u) < 0.001f64) {
+        return;
+    }
+    let offset: f64 = (clamp(
+        number(o, c"offset".as_ptr().cast_mut(), 0.375f64),
+        ((-5000i32) as f64),
+        5000.0f64,
+    ) * 102.0f64);
+    let delta: V = mul(normal, offset);
+    let tick: V = mul(add(u, normal), (102.0f64 / 22.627417f64));
+    {
+        let mut i: i32 = 0;
+        while (i < 2) {
+            {
+                let end: V = (if (i != 0) { b } else { a });
+                let tip: V = add(end, delta);
+                let extension: V = mul(normal, copysign((102.0f64 / 16.0f64), offset));
+                if (fabs(offset) > (102.0f64 / 16.0f64)) {
+                    stroke_line(dc, add(end, extension), add(tip, extension));
+                }
+                stroke_line(dc, sub(tip, tick), add(tip, tick));
+            }
+            i += 1;
+        }
+    }
+    stroke_line(
+        dc,
+        add(sub(a, mul(u, (102.0f64 / 16.0f64))), delta),
+        add(add(b, mul(u, (102.0f64 / 16.0f64))), delta),
+    );
+    let mut text0: [i8; 64] = [0; 64];
+    sheet_dimension(layout, s, o, ((&raw mut text0) as *mut i8));
+    let mut angle: f64 = atan2((u).y, (u).x);
+    if ((angle > ((3.141592653589793f64 * 0.5f64) + 1e-06f64))
+        || (angle <= (((-3.141592653589793f64) * 0.5f64) + 1e-06f64)))
+    {
+        angle += (if (angle > 0.0f64) {
+            (-3.141592653589793f64)
+        } else {
+            3.141592653589793f64
+        });
+    }
+    let rot: i32 = (round((((-angle) * 1800.0f64) / 3.141592653589793f64)) as i32);
+    let size: i32 = dots(
+        (clamp(
+            number(o, c"fontSize".as_ptr().cast_mut(), 9.0f64),
+            3.0f64,
+            144.0f64,
+        ) / 72.0f64),
+    );
+    let font: *mut c_void = CreateFontW(
+        (-size),
+        0,
+        rot,
+        rot,
+        400,
+        (0u32),
+        (0u32),
+        (0u32),
+        (1u32),
+        (0u32),
+        (0u32),
+        (4u32),
+        (0u32),
+        wide_ptr!("Segoe UI"),
+    );
+    let old: *mut c_void = SelectObject(dc, font);
+    let mut label0: [u16; 128] = [0; 128];
+    wide(
+        ((&raw mut label0) as *mut u16),
+        ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
+        ((&raw mut text0) as *mut i8),
+    );
+    let p: V = add(
+        add(mul(add(a, b), 0.5f64), delta),
+        mul(v(sin(angle), (-cos(angle))), ((size as f64) * 0.35f64)),
+    );
+    let c: tagPOINT = dot_point(p);
+    SetTextAlign(dc, ((6 | 24) as u32));
+    TextOutW(
+        dc,
+        (c).x,
+        (c).y,
+        ((&raw mut label0) as *mut u16),
+        (wcslen(((&raw mut label0) as *mut u16)) as i32),
+    );
+    SelectObject(dc, old);
+    DeleteObject(font);
+}
+
+unsafe fn detail_label(dc: *mut c_void, mut r: tagRECT, text0: *mut i8, size: f64, bold: bool) {
+    let mut w: [u16; 4096] = [0; 4096];
+    wide_label(
+        ((&raw mut w) as *mut u16),
+        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
+        text0,
+    );
+    let mut h: i32 = (clamp(
+        (dots((size / 72.0f64)) as f64),
+        3.0f64,
+        fmax(3.0f64, (((r).bottom - (r).top) as f64)),
+    ) as i32);
+    let fit: f64 = ((((r).right - (r).left) as f64)
+        / fmax(
+            1.0f64,
+            ((wcslen(((&raw mut w) as *mut u16)) as f64) * 0.63f64),
+        ));
+    h = (fmax(3.0f64, fmin((h as f64), fit)) as i32);
+    let font: *mut c_void = CreateFontW(
+        (-h),
+        0,
+        0,
+        0,
+        (if ((bold as i32) != 0) { 700 } else { 400 }),
+        (0u32),
+        (0u32),
+        (0u32),
+        (1u32),
+        (0u32),
+        (0u32),
+        (4u32),
+        (0u32),
+        wide_ptr!("Segoe UI"),
+    );
+    let old: *mut c_void = SelectObject(dc, font);
+    DrawTextW(
+        dc,
+        ((&raw mut w) as *mut u16),
+        (-1i32),
+        (&raw mut r),
+        ((((32 | 1) | 4) | 2048) as u32),
+    );
+    SelectObject(dc, old);
+    DeleteObject(font);
+}
+
+unsafe fn detail_symbol(
+    dc: *mut c_void,
+    layout: *mut Json,
+    s: *mut Json,
+    o: *mut Json,
+    mut r: tagRECT,
+) {
+    let cx: i32 = (((r).left + (r).right) / 2);
+    let cy: i32 = (((r).top + (r).bottom) / 2);
+    let radius: i32 = (fmax(
+        1.0f64,
+        (fmin(
+            (((r).right - (r).left) as f64),
+            (((r).bottom - (r).top) as f64),
+        ) * 0.5f64),
+    ) as i32);
+    SelectObject(dc, GetStockObject(0));
+    if is(o, c"shape".as_ptr().cast_mut(), c"box".as_ptr().cast_mut()) {
+        border(dc, r);
+    } else {
+        r = tagRECT {
+            left: (cx - radius),
+            top: (cy - radius),
+            right: (cx + radius),
+            bottom: (cy + radius),
+        };
+        if is(
+            o,
+            c"shape".as_ptr().cast_mut(),
+            c"hexagon".as_ptr().cast_mut(),
+        ) {
+            let mut pts: [tagPOINT; 6] = [zeroed::<tagPOINT>(); 6];
+            {
+                let mut i: i32 = 0;
+                while (i < 6) {
+                    (*((&raw mut pts) as *mut tagPOINT).offset(i as isize)) = dot_point(v(
+                        ((cx as f64)
+                            + ((radius as f64)
+                                * cos((((i as f64) * 3.141592653589793f64) / 3.0f64)))),
+                        ((cy as f64)
+                            + ((radius as f64)
+                                * sin((((i as f64) * 3.141592653589793f64) / 3.0f64)))),
+                    ));
+                    i += 1;
+                }
+            }
+            Polygon(dc, ((&raw mut pts) as *mut tagPOINT), 6);
+        } else {
+            Ellipse(dc, (r).left, (r).top, (r).right, (r).bottom);
+        }
+    }
+    let mut top: [i8; 4096] = [0; 4096];
+    page_macros(
+        ((&raw mut top) as *mut i8),
+        text(o, c"text".as_ptr().cast_mut()),
+        layout,
+        s,
+    );
+    let size: f64 = clamp(
+        number(o, c"fontSize".as_ptr().cast_mut(), 10.0f64),
+        3.0f64,
+        144.0f64,
+    );
+    if is(
+        o,
+        c"shape".as_ptr().cast_mut(),
+        c"split".as_ptr().cast_mut(),
+    ) {
+        let mut bottom: [i8; 4096] = [0; 4096];
+        page_macros(
+            ((&raw mut bottom) as *mut i8),
+            text(o, c"sub".as_ptr().cast_mut()),
+            layout,
+            s,
+        );
+        line(dc, (r).left, cy, (r).right, cy);
+        detail_label(
+            dc,
+            tagRECT {
+                left: (cx - ((radius * 2) / 3)),
+                top: (cy - ((radius * 4) / 5)),
+                right: (cx + ((radius * 2) / 3)),
+                bottom: cy,
+            },
+            ((&raw mut top) as *mut i8),
+            size,
+            true,
+        );
+        detail_label(
+            dc,
+            tagRECT {
+                left: (cx - ((radius * 2) / 3)),
+                top: cy,
+                right: (cx + ((radius * 2) / 3)),
+                bottom: (cy + ((radius * 4) / 5)),
+            },
+            ((&raw mut bottom) as *mut i8),
+            (size * 0.8f64),
+            false,
+        );
+    } else {
+        InflateRect(
+            (&raw mut r),
+            ((-((r).right - (r).left)) / 8),
+            ((-((r).bottom - (r).top)) / 8),
+        );
+        let mut start: *mut i8 = ((&raw mut top) as *mut i8);
+        let mut lines: [*mut i8; 3] = {
+            let mut values = [null_mut::<i8>(); 3];
+            values[0] = ((&raw mut top) as *mut i8);
+            values
+        };
+        let mut n: i32 = 1;
+        while ((n < 3)
+            && ({
+                let value = strchr(start, 10);
+                start = value;
+                value
+            } != (null_mut::<c_void>() as *mut i8)))
+        {
+            (*{
+                let place = (&raw mut start);
+                let old = *place;
+                *place = (*place).add(1);
+                old
+            }) = (0 as i8);
+            (*((&raw mut lines) as *mut *mut i8).offset({
+                let place = (&raw mut n);
+                let old = *place;
+                *place += 1;
+                old
+            } as isize)) = start;
+        }
+        {
+            let mut i: i32 = 0;
+            while (i < n) {
+                detail_label(
+                    dc,
+                    tagRECT {
+                        left: (r).left,
+                        top: ((r).top + ((i * ((r).bottom - (r).top)) / n)),
+                        right: (r).right,
+                        bottom: ((r).top + (((i + 1) * ((r).bottom - (r).top)) / n)),
+                    },
+                    (*((&raw mut lines) as *mut *mut i8).offset(i as isize)),
+                    size,
+                    true,
+                );
+                i += 1;
+            }
+        }
+    }
+}
+
+unsafe fn draw_picture(dc: *mut c_void, layout: *mut Json, o: *mut Json, r: tagRECT) -> bool {
+    let key: *mut i8 = text(o, c"imageId".as_ptr().cast_mut());
+    let mut value: *mut Json = get(get(layout, c"_pictures".as_ptr().cast_mut()), key);
+    if (value).is_null() {
+        value = get(get(plan(), c"layoutImages".as_ptr().cast_mut()), key);
+    }
+    if ((*str(value)) == 0) {
+        return false;
+    }
+    let image: *mut Json = node(OBJECT);
+    setstr(image, c"dataUrl".as_ptr().cast_mut(), str(value));
+    let ok: bool = draw_plan_picture(
+        dc,
+        image,
+        v(((r).left as f64), ((r).top as f64)),
+        v(((r).right as f64), ((r).top as f64)),
+        v(((r).left as f64), ((r).bottom as f64)),
+        false,
+    );
+    drop(image);
+    if flag(o, c"border".as_ptr().cast_mut()) {
+        border(dc, r);
+    }
+    return ok;
+}
+
+unsafe fn draw_item(
+    dc: *mut c_void,
+    layout: *mut Json,
+    s: *mut Json,
+    o: *mut Json,
+    output: bool,
+) -> bool {
+    let r: tagRECT = item_box(o);
+    let k: *mut i8 = text(o, c"kind".as_ptr().cast_mut());
+    if sheet_hidden(layout, o) {
+        return true;
+    }
+    if (strcmp(k, c"plan".as_ptr().cast_mut()) == 0) {
+        return viewport(dc, o, r, null_mut::<Bounds>());
+    }
+    if (strcmp(k, c"image".as_ptr().cast_mut()) == 0) {
+        return draw_picture(dc, layout, o, r);
+    }
+    if ((strcmp(k, c"view3d".as_ptr().cast_mut()) == 0)
+        || (strcmp(k, c"elevation".as_ptr().cast_mut()) == 0))
+    {
+        let legacy: bool = (((strcmp(k, c"view3d".as_ptr().cast_mut()) == 0)
+            && (((*text(o, c"imageId".as_ptr().cast_mut())) as i32) != 0))
+            && !is(
+                o,
+                c"style".as_ptr().cast_mut(),
+                c"lines".as_ptr().cast_mut(),
+            ));
+        let picture: bool = (((((legacy as i32) != 0) && !output)
+            && ((plot_stale(o) as i32) != 0))
+            && ((draw_picture(dc, layout, o, r) as i32) != 0));
+        if ((!picture && !draw_plot(dc, r, o, 102.0f64, output))
+            && !(((legacy as i32) != 0) && ((draw_picture(dc, layout, o, r) as i32) != 0)))
+        {
+            return false;
+        }
+        if flag(o, c"border".as_ptr().cast_mut()) {
+            border(dc, r);
+        }
+        if flag(o, c"showTitle".as_ptr().cast_mut()) {
+            let mut sc: [i8; 48] = [
+                0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            let mut title: [i8; 1024] = [0; 1024];
+            if (strcmp(k, c"elevation".as_ptr().cast_mut()) == 0) {
+                scale_label(o, ((&raw mut sc) as *mut i8));
+            }
+            snprintf(
+                ((&raw mut title) as *mut i8),
+                size_of::<[i8; 1024]>(),
+                c"%s   %s".as_ptr().cast_mut(),
+                text(o, c"title".as_ptr().cast_mut()),
+                ((&raw mut sc) as *mut i8),
+            );
+            label(
+                dc,
+                tagRECT {
+                    left: (r).left,
+                    top: ((r).bottom + 3),
+                    right: (r).right,
+                    bottom: ((r).bottom + 40),
+                },
+                ((&raw mut title) as *mut i8),
+                12.0f64,
+                true,
+                1,
+            );
+        }
+        return true;
+    }
+    if (strcmp(k, c"schedule".as_ptr().cast_mut()) == 0) {
+        let t: *mut Json = schedule_content(plan(), o);
+        if ((t).is_null() || ((flag(t, c"limited".as_ptr().cast_mut()) as i32) != 0)) {
+            return false;
+        }
+        schedule_draw(
+            dc,
+            r,
+            t,
+            o,
+            (((((43u8) as i32) | ((((42u8) as u16) as i32) << 8)) as u32)
+                | (((38u8) as u32) << 16)),
+            true,
+        );
+        return true;
+    }
+    if (strcmp(k, c"table".as_ptr().cast_mut()) == 0) {
+        let t: *mut Json = layout_table(layout, s, o);
+        let dim: V = schedule_dimensions(t, o, true);
+        schedule_draw(
+            dc,
+            box_(
+                num(o, c"x".as_ptr().cast_mut()),
+                num(o, c"y".as_ptr().cast_mut()),
+                (dim).x,
+                (dim).y,
+            ),
+            t,
+            o,
+            (((((43u8) as i32) | ((((42u8) as u16) as i32) << 8)) as u32)
+                | (((38u8) as u32) << 16)),
+            true,
+        );
+        drop(t);
+        return true;
+    }
+    let saved: i32 = SaveDC(dc);
+    if (saved == 0) {
+        return false;
+    }
+    let c: u32 = ink(o, c"color".as_ptr().cast_mut());
+    let pen: *mut c_void = CreatePen(
+        (if ((flag(o, c"dash".as_ptr().cast_mut()) as i32) != 0) {
+            1
+        } else {
+            0
+        }),
+        (if ((flag(o, c"dash".as_ptr().cast_mut()) as i32) != 0) {
+            1
+        } else {
+            dots(
+                (clamp(
+                    number(o, c"weight".as_ptr().cast_mut(), 0.25f64),
+                    0.13f64,
+                    4.0f64,
+                ) / 25.4f64),
+            )
+        }),
+        c,
+    );
+    let brush: *mut c_void = (if !(get(o, c"fill".as_ptr().cast_mut())).is_null() {
+        CreateSolidBrush(ink(o, c"fill".as_ptr().cast_mut()))
+    } else {
+        null_mut::<c_void>()
+    });
+    SelectObject(dc, pen);
+    if !(brush).is_null() {
+        SelectObject(dc, brush);
+    }
+    SetTextColor(dc, c);
+    let mut ok: bool = true;
+    if (strcmp(k, c"text".as_ptr().cast_mut()) == 0) {
+        sheet_text(dc, layout, s, o);
+    } else if (strcmp(k, c"callout".as_ptr().cast_mut()) == 0) {
+        detail_symbol(dc, layout, s, o, r);
+    } else if (strcmp(k, c"dim".as_ptr().cast_mut()) == 0) {
+        paper_dimension(dc, layout, s, o, r);
+    } else if (strcmp(k, c"cloud".as_ptr().cast_mut()) == 0) {
+        cloud(dc, r);
+    } else if (strcmp(k, c"rect".as_ptr().cast_mut()) == 0) {
+        border(dc, r);
+    } else if (strcmp(k, c"circle".as_ptr().cast_mut()) == 0) {
+        Ellipse(dc, (r).left, (r).top, (r).right, (r).bottom);
+    } else if (strcmp(k, c"line".as_ptr().cast_mut()) == 0) {
+        line(dc, (r).left, (r).top, (r).right, (r).bottom);
+        {
+            let mut i: i32 = 0;
+            while (i < 2) {
+                if flag(
+                    o,
+                    (if (i != 0) {
+                        c"arrowEnd".as_ptr().cast_mut()
+                    } else {
+                        c"arrowStart".as_ptr().cast_mut()
+                    }),
+                ) {
+                    let p: V = (if (i != 0) {
+                        v(((r).right as f64), ((r).bottom as f64))
+                    } else {
+                        v(((r).left as f64), ((r).top as f64))
+                    });
+                    let u: V = mul(
+                        unit(v(
+                            (((r).right - (r).left) as f64),
+                            (((r).bottom - (r).top) as f64),
+                        )),
+                        ((if (i != 0) { (-12i32) } else { 12 }) as f64),
+                    );
+                    {
+                        let mut j: i32 = (-1i32);
+                        while (j <= 1) {
+                            {
+                                let t: V = add(p, rotate(u, ((j as f64) * 0.42f64)));
+                                line(
+                                    dc,
+                                    ((p).x as i32),
+                                    ((p).y as i32),
+                                    ((t).x as i32),
+                                    ((t).y as i32),
+                                );
+                            }
+                            j += 2;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    } else {
+        ok = false;
+    }
+    RestoreDC(dc, saved);
+    DeleteObject(pen);
+    if !(brush).is_null() {
+        DeleteObject(brush);
+    }
+    return ok;
+}
+
+unsafe fn compose_page(
+    dc: *mut c_void,
+    layout: *mut Json,
+    s: *mut Json,
+    mut area: tagRECT,
+    selection: *mut Json,
+    output: bool,
+) -> bool {
+    let b: PaperFrame = sheet_frame(layout, s);
+    let saved: i32 = SaveDC(dc);
+    if (saved == 0) {
+        return false;
+    }
+    IntersectClipRect(dc, (area).left, (area).top, (area).right, (area).bottom);
+    FillRect(dc, (&raw mut area), GetStockObject(0));
+    SetMapMode(dc, 8);
+    SetWindowExtEx(dc, dots((b).w), dots((b).h), null_mut::<tagSIZE>());
+    SetViewportExtEx(
+        dc,
+        ((area).right - (area).left),
+        ((area).bottom - (area).top),
+        null_mut::<tagSIZE>(),
+    );
+    SetViewportOrgEx(dc, (area).left, (area).top, null_mut::<tagPOINT>());
+    SetBkMode(dc, 1);
+    SelectObject(dc, GetStockObject(5));
+    title_block(dc, layout, s, b);
+    let mut ok: bool = true;
+    {
+        let mut layer: i32 = (if ((flag(s, c"noMaster".as_ptr().cast_mut()) as i32) != 0) {
+            1
+        } else {
+            0
+        });
+        while (layer <= 1) {
+            {
+                let items: *mut Json = (if (layer != 0) {
+                    sheet_items(layout, s)
+                } else {
+                    get(layout, c"master".as_ptr().cast_mut())
+                });
+                {
+                    let mut i: i32 = 0;
+                    while (i < count(items)) {
+                        {
+                            let o: *mut Json = at(items, i);
+                            if !draw_item(dc, layout, s, o, output) {
+                                ok = false;
+                                let r: tagRECT = item_box(o);
+                                border(dc, r);
+                                label(
+                                    dc,
+                                    r,
+                                    c"Unavailable view or item".as_ptr().cast_mut(),
+                                    12.0f64,
+                                    true,
+                                    1,
+                                );
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            layer += 1;
+        }
+    }
+    if !(selection).is_null() {
+        SelectObject(dc, GetStockObject(19));
+        SetDCPenColor(
+            dc,
+            (((((10u8) as i32) | ((((100u8) as u16) as i32) << 8)) as u32)
+                | (((255u8) as u32) << 16)),
+        );
+        let bb: Bounds = sheet_bounds(layout, s, selection);
+        let mut r: tagRECT = box_(
+            ((bb).lo).x,
+            ((bb).lo).y,
+            (((bb).hi).x - ((bb).lo).x),
+            (((bb).hi).y - ((bb).lo).y),
+        );
+        InflateRect((&raw mut r), 6, 6);
+        border(dc, r);
+    }
+    RestoreDC(dc, saved);
+    return ok;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn draw_page(
+    dc: *mut c_void,
+    layout: *mut Json,
+    s: *mut Json,
+    area: tagRECT,
+    selection: *mut Json,
+) -> bool {
+    return compose_page(dc, layout, s, area, selection, true);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn draw_layout_page(
+    dc: *mut c_void,
+    layout: *mut Json,
+    s: *mut Json,
+    area: tagRECT,
+) -> bool {
+    return compose_page(dc, layout, s, area, null_mut::<Json>(), false);
+}
+
+/* Restyle vector marks only. Placed photos and rendered views keep their
+color, and no print settings are written back to individual items. */
+
+#[no_mangle]
+pub unsafe extern "C" fn output_color(style: SheetStyle, c: u32, fill: bool) -> u32 {
+    if ((style).color == PRINT_COLOR) {
+        return c;
+    }
+    let y: f64 = (((0.299f64 * (((((c as u64) & (255u64)) as u8) as i32) as f64))
+        + (0.587f64 * ((((((((c as u16) as i32) >> 8) as u64) & (255u64)) as u8) as i32) as f64)))
+        + (0.114f64 * ((((((c >> 16) as u64) & (255u64)) as u8) as i32) as f64)));
+    let level: i32 = (if (((fill as i32) != 0) && ((style).color == PRINT_GRAY)) {
+        (round(y) as i32)
+    } else {
+        (if (y > ((if ((fill as i32) != 0) { 127 } else { 235 }) as f64)) {
+            255
+        } else {
+            0
+        })
+    });
+    return (((((level as u8) as i32) | ((((level as u8) as u16) as i32) << 8)) as u32)
+        | (((level as u8) as u32) << 16));
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Output {
+    pub style: SheetStyle,
+    pub writer: *mut c_void,
+    pub context: *mut c_void,
+}
+unsafe extern "C" fn restyle(
+    dc: *mut c_void,
+    objects: *mut tagHANDLETABLE,
+    mut rec: *mut tagENHMETARECORD,
+    count0: i32,
+    user: i64,
+) -> i32 {
+    let out: *mut Output = (user as *mut Output);
+    let style: SheetStyle = (*out).style;
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    union SheetsRecord716 {
+        pub align: [u32; 256],
+        pub rec: tagENHMETARECORD,
+    }
+    let mut data: SheetsRecord716 = zeroed::<SheetsRecord716>();
+    'cases1: {
+        match (*rec).iType {
+            38 | 95 | 39 | 24 | 25 | 37 => {
+                if (((*rec).nSize as usize) > size_of::<SheetsRecord716>()) {
+                    return 0;
+                }
+                memcpy(
+                    ((&raw mut data) as *mut c_void),
+                    (rec as *mut c_void),
+                    ((*rec).nSize as usize),
+                );
+                rec = (&raw mut (data).rec);
+            }
+            _ => {}
+        }
+    }
+    'cases2: {
+        match (*rec).iType {
+            38 => {
+                let pen: *mut tagLOGPEN =
+                    (&raw mut (*((&raw mut data) as *mut tagEMRCREATEPEN)).lopn);
+                (*pen).lopnColor = output_color(style, (*pen).lopnColor, false);
+                if ((((style).fine as i32) != 0) && ((*out).writer).is_null()) {
+                    ((*pen).lopnWidth).x = 0;
+                }
+                break 'cases2;
+            }
+            95 => {
+                let pen: *mut tagEXTLOGPEN32 =
+                    (&raw mut (*((&raw mut data) as *mut tagEMREXTCREATEPEN)).elp);
+                (*pen).elpColor = output_color(style, (*pen).elpColor, false);
+                if ((((style).fine as i32) != 0) && ((*out).writer).is_null()) {
+                    (*pen).elpWidth = (1u32);
+                }
+                break 'cases2;
+            }
+            39 => {
+                let br: *mut tagLOGBRUSH32 =
+                    (&raw mut (*((&raw mut data) as *mut tagEMRCREATEBRUSHINDIRECT)).lb);
+                (*br).lbColor = output_color(style, (*br).lbColor, true);
+                break 'cases2;
+            }
+            24 | 25 => {
+                (*((&raw mut ((data).rec).dParm) as *mut u32).offset(0isize)) = output_color(
+                    style,
+                    (*((&raw mut ((data).rec).dParm) as *mut u32).offset(0isize)),
+                    ((*rec).iType == (25u32)),
+                );
+            }
+            37 => {
+                if (((style).color == PRINT_BW)
+                    && (((*((&raw mut ((data).rec).dParm) as *mut u32).offset(0isize))
+                        & 2147483648u32)
+                        != 0))
+                {
+                    let stock: u32 = ((*((&raw mut ((data).rec).dParm) as *mut u32)
+                        .offset(0isize))
+                        & 2147483647u32);
+                    if (((stock == (1u32)) || (stock == (2u32))) || (stock == (3u32))) {
+                        (*((&raw mut ((data).rec).dParm) as *mut u32).offset(0isize)) =
+                            (2147483648u32 | ((if (stock == (3u32)) { 4 } else { 0 }) as u32));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !((*out).writer).is_null() {
+        return transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut tagHANDLETABLE,
+                *mut tagENHMETARECORD,
+                i32,
+                i64,
+            ) -> i32,
+        >((*out).writer)(dc, objects, rec, count0, ((*out).context as i64));
+    }
+    return PlayEnhMetaFileRecord(dc, objects, rec, (count0 as u32));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn output_records(
+    dc: *mut c_void,
+    emf: *mut c_void,
+    area: *mut tagRECT,
+    style: SheetStyle,
+    writer: *mut c_void,
+    context: *mut c_void,
+) -> bool {
+    if (((style).color == 0) && !(style).fine) {
+        return ((if !(writer).is_null() {
+            ((EnumEnhMetaFile(dc, emf, writer, context, area) != 0) as i32)
+        } else {
+            ((PlayEnhMetaFile(dc, emf, area) != 0) as i32)
+        }) != 0);
+    }
+    let mut out: Output = Output {
+        style: style,
+        writer: writer,
+        context: context,
+    };
+    return (EnumEnhMetaFile(
+        dc,
+        emf,
+        (restyle as *mut c_void),
+        ((&raw mut out) as *mut c_void),
+        area,
+    ) != 0);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn draw_output(
+    dc: *mut c_void,
+    layout: *mut Json,
+    s: *mut Json,
+    mut area: tagRECT,
+    style: SheetStyle,
+) -> bool {
+    if (((style).color == 0) && !(style).fine) {
+        return draw_page(dc, layout, s, area, null_mut::<Json>());
+    }
+    let b: PaperFrame = sheet_frame(layout, s);
+    let recording: *mut c_void = CreateEnhMetaFileW(
+        null_mut::<c_void>(),
+        null_mut::<u16>(),
+        null_mut::<tagRECT>(),
+        null_mut::<u16>(),
+    );
+    if (recording).is_null() {
+        return false;
+    }
+    let valid: bool = draw_page(
+        recording,
+        layout,
+        s,
+        tagRECT {
+            left: 0,
+            top: 0,
+            right: dots((b).w),
+            bottom: dots((b).h),
+        },
+        null_mut::<Json>(),
+    );
+    let emf: *mut c_void = CloseEnhMetaFile(recording);
+    if (emf).is_null() {
+        return false;
+    }
+    let mut head: tagENHMETAHEADER = zeroed::<tagENHMETAHEADER>();
+    let saved: i32 = SaveDC(dc);
+    let ok: bool = ((((saved != 0)
+        && (GetEnhMetaFileHeader(emf, (size_of::<tagENHMETAHEADER>() as u32), (&raw mut head))
+            != 0))
+        && ((head).nBytes <= ((128u32 * 1024u32) * 1024u32)))
+        && ((output_records(
+            dc,
+            emf,
+            (&raw mut area),
+            style,
+            null_mut::<c_void>(),
+            null_mut::<c_void>(),
+        ) as i32)
+            != 0));
+    if (saved != 0) {
+        RestoreDC(dc, saved);
+    }
+    DeleteEnhMetaFile(emf);
+    return (((ok as i32) != 0) && ((valid as i32) != 0));
+}
+
+/* Flow complete rows across the available columns, then onto adjacent
+pages. Do all work on a draft so a sheet limit cannot leave half a table. */
+
+unsafe fn place_table(
+    layout: *mut Json,
+    s: *mut Json,
+    o: *mut Json,
+    t: *mut Json,
+    from: i32,
+    to: *mut i32,
+) -> bool {
+    if (count(sheet_items(layout, s)) >= 2048) {
+        return false;
+    }
+    let b: PaperFrame = sheet_frame(layout, s);
+    let inset: f64 = ((b).m + (b).pad);
+    let width: f64 = (((b).w - (2.0f64 * inset)) - (b).right);
+    let height: f64 = (((b).h - (2.0f64 * inset)) - (b).bottom);
+    let mut pos: V = v(inset, inset);
+    setnum(
+        o,
+        c"fontSize".as_ptr().cast_mut(),
+        ((if (fmax((b).w, (b).h) >= 30.0f64) {
+            10
+        } else {
+            (if (fmax((b).w, (b).h) >= 22.0f64) {
+                9
+            } else {
+                7
+            })
+        }) as f64),
+    );
+    if (from != 0) {
+        setnum(o, c"rowFrom".as_ptr().cast_mut(), (from as f64));
+    }
+    let natural: f64 = (schedule_dimensions(t, o, true)).x;
+    setnum(
+        o,
+        c"w".as_ptr().cast_mut(),
+        fmin(width, fmax(2.0f64, natural)),
+    );
+    let mut size: V = schedule_dimensions(t, o, true);
+    if ((size).x > (width + 1e-06f64)) {
+        return false;
+    }
+    (*to) = count(get(t, c"rows".as_ptr().cast_mut()));
+    if ((size).y <= (height + 1e-06f64)) {
+        if !sheet_space(layout, s, null_mut::<Json>(), size, 0.45f64, (&raw mut pos)) {
+            return false;
+        }
+    } else {
+        if !sheet_space(
+            layout,
+            s,
+            null_mut::<Json>(),
+            v((size).x, height),
+            0.45f64,
+            (&raw mut pos),
+        ) {
+            return false;
+        }
+        let mut right: f64 = (inset + width);
+        let items: *mut Json = sheet_items(layout, s);
+        {
+            let mut i: i32 = 0;
+            'cycle1: while (i < count(items)) {
+                {
+                    let other: *mut Json = at(items, i);
+                    if sheet_hidden(layout, other) {
+                        {
+                            i += 1;
+                            continue 'cycle1;
+                        }
+                    }
+                    let a: Bounds = sheet_bounds(layout, s, other);
+                    if (((((a).lo).x > (pos).x) && (((a).hi).y > inset))
+                        && (((a).lo).y < (inset + height)))
+                    {
+                        right = fmin(right, (((a).lo).x - 0.45f64));
+                    }
+                }
+                i += 1;
+            }
+        }
+        (*to) = schedule_split(t, o, v((right - (pos).x), height));
+        if ((*to) <= from) {
+            return false;
+        }
+        size = schedule_dimensions(t, o, true);
+        if (((size).x > ((right - (pos).x) + 1e-06f64)) || ((size).y > (height + 1e-06f64))) {
+            return false;
+        }
+    }
+    setxy(o, pos);
+    setnum(o, c"h".as_ptr().cast_mut(), (size).y);
+    return true;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn schedule_on_sheets(
+    layout: *mut Json,
+    index: i32,
+    key: *mut i8,
+    sum: bool,
+) -> bool {
+    let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
+    let existing: *mut Json = at(sheets, index);
+    if (((((layout).is_null() || ((*layout).kind != OBJECT))
+        || (!(sheets).is_null() && ((*sheets).kind != ARRAY)))
+        || (count(sheets) > 128))
+        || ((index >= 0)
+            && (((existing).is_null() || (get(existing, c"items".as_ptr().cast_mut())).is_null())
+                || ((*get(existing, c"items".as_ptr().cast_mut())).kind != ARRAY))))
+    {
+        return false;
+    }
+    let t: *mut Json = schedule_table(plan(), key, null_mut::<Json>(), sum);
+    if flag(t, c"limited".as_ptr().cast_mut()) {
+        drop(t);
+        return false;
+    }
+    let pending: *mut Json = node(OBJECT);
+    let pages: *mut Json = put(pending, c"sheets".as_ptr().cast_mut(), node(ARRAY));
+    let defaults: *mut Json = get(layout, c"defaults".as_ptr().cast_mut());
+    let spec: *mut Json = get(get(plan(), c"scheduleSpecs".as_ptr().cast_mut()), key);
+    if !(defaults).is_null() {
+        put(pending, c"defaults".as_ptr().cast_mut(), copy(defaults));
+    }
+    let mut from: i32 = 0;
+    let n: i32 = count(get(t, c"rows".as_ptr().cast_mut()));
+    let mut ok: bool = true;
+    let mut current: *mut Json = existing;
+    let mut first: *mut Json = null_mut::<Json>();
+    'cycle1: loop {
+        {
+            if (current).is_null() {
+                if ((count(sheets) + count(pages)) >= 128) {
+                    ok = false;
+                    break 'cycle1;
+                }
+                current = new_sheet(pending, false);
+                setstr(
+                    current,
+                    c"name".as_ptr().cast_mut(),
+                    text(t, c"title".as_ptr().cast_mut()),
+                );
+                if !(existing).is_null() {
+                    setstr(
+                        current,
+                        c"paper".as_ptr().cast_mut(),
+                        text(existing, c"paper".as_ptr().cast_mut()),
+                    );
+                    setstr(
+                        current,
+                        c"orientation".as_ptr().cast_mut(),
+                        text(existing, c"orientation".as_ptr().cast_mut()),
+                    );
+                }
+            }
+            let o: *mut Json = create(pending, c"tables".as_ptr().cast_mut(), null_mut::<i8>());
+            setstr(
+                o,
+                c"kind".as_ptr().cast_mut(),
+                c"schedule".as_ptr().cast_mut(),
+            );
+            setstr(o, c"scheduleId".as_ptr().cast_mut(), key);
+            setstr(
+                o,
+                c"title".as_ptr().cast_mut(),
+                text(t, c"title".as_ptr().cast_mut()),
+            );
+            setbool(o, c"sumSimilar".as_ptr().cast_mut(), sum);
+            setbool(o, c"showTitle".as_ptr().cast_mut(), true);
+            if !(spec).is_null() {
+                put(o, c"spec".as_ptr().cast_mut(), copy(spec));
+            }
+            let mut to: i32 = 0;
+            if !place_table(layout, current, o, t, from, (&raw mut to)) {
+                if (current == existing) {
+                    current = null_mut::<Json>();
+                    {
+                        if !(from < n) {
+                            break;
+                        }
+                        continue 'cycle1;
+                    }
+                }
+                ok = false;
+                break 'cycle1;
+            }
+            if (current == existing) {
+                first = o;
+            } else {
+                push(get(current, c"items".as_ptr().cast_mut()), copy(o));
+            }
+            current = null_mut::<Json>();
+            from = to;
+        }
+        if !(from < n) {
+            break;
+        }
+    }
+    if ok {
+        if !(first).is_null() {
+            push(get(existing, c"items".as_ptr().cast_mut()), copy(first));
+        }
+        let dest: *mut Json = ensure(layout, c"sheets".as_ptr().cast_mut(), ARRAY);
+        let mut insert: i32 = (if !(existing).is_null() {
+            (index + 1)
+        } else {
+            count(dest)
+        });
+        {
+            let mut i: i32 = 0;
+            while (i < count(pages)) {
+                {
+                    push(dest, copy(at(pages, i)));
+                    if (insert < (count(dest) - 1)) {
+                        exchange_sheet(layout, (count(dest) - 1), insert);
+                    }
+                    insert += 1;
+                }
+                i += 1;
+            }
+        }
+        renumber(dest);
+    }
+    drop(pending);
+    drop(t);
+    return ok;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn write_drawing(f: *mut c_void, pdf: bool) -> bool {
+    if (f).is_null() {
+        return false;
+    }
+    if pdf {
+        let layout: *mut Json = get(plan(), c"layout".as_ptr().cast_mut());
+        let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
+        if (!(sheets).is_null() && ((*sheets).kind != ARRAY)) {
+            return false;
+        }
+        if (count(sheets) != 0) {
+            return write_layout_pdf(f, layout, null_mut::<i32>(), count(sheets));
+        }
+        let setup: *mut Json = drawing_setup(plan());
+        let temp: *mut Json = quick_page(plan(), setup, true);
+        let ok: bool = write_layout_pdf(f, temp, null_mut::<i32>(), 1);
+        drop(temp);
+        drop(setup);
+        return ok;
+    }
+    return write_current_png(f);
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct DrawingPrint {
+    pub owner: *mut c_void,
+    pub layout: *mut Json,
+    pub order: *mut i32,
+    pub n: i32,
+    pub actual: bool,
+    pub style: SheetStyle,
+    pub area: [tagRECT; 128],
+}
+unsafe extern "C" fn drawing_pages(a: *mut PrintArea, data: *mut c_void) -> i32 {
+    let job: *mut DrawingPrint = (data as *mut DrawingPrint);
+    if (((((*a).width <= 0) || ((*a).height <= 0)) || ((*a).dpi_x <= 0)) || ((*a).dpi_y <= 0)) {
+        return (-1i32);
+    }
+    let sheets: *mut Json = get((*job).layout, c"sheets".as_ptr().cast_mut());
+    {
+        let mut i: i32 = 0;
+        while (i < (*job).n) {
+            {
+                let b: PaperFrame = sheet_frame(
+                    (*job).layout,
+                    at(sheets, (*((*job).order).offset(i as isize))),
+                );
+                let width: f64 = ((b).w * ((*a).dpi_x as f64));
+                let height: f64 = ((b).h * ((*a).dpi_y as f64));
+                if !((((width >= 1.0f64) && (width <= 2147483647.0f64)) && (height >= 1.0f64))
+                    && (height <= 2147483647.0f64))
+                {
+                    return (-1i32);
+                }
+                let mut w: i32 = (round(width) as i32);
+                let mut h: i32 = (round(height) as i32);
+                if !(*job).actual {
+                    let scale: f64 = fmin(
+                        (((*a).width as f64) / width),
+                        (((*a).height as f64) / height),
+                    );
+                    w = (round((width * scale)) as i32);
+                    h = (round((height * scale)) as i32);
+                    if ((w < 1) || (h < 1)) {
+                        return (-1i32);
+                    }
+                } else if (((w as f64)
+                    > (((*a).paper_width as f64) + (((*a).dpi_x as f64) / 32.0f64)))
+                    || ((h as f64)
+                        > (((*a).paper_height as f64) + (((*a).dpi_y as f64) / 32.0f64))))
+                {
+                    native_prompt((*job).owner, wide_ptr!("The sheet is larger than the printer paper. Match the paper size and orientation or choose Fit to paper."), wide_ptr!("Print"), (48u32));
+                    return 0;
+                }
+                let x: i32 = (if (((*job).actual as i32) != 0) {
+                    (-(*a).offset_x)
+                } else {
+                    (((*a).width - w) / 2)
+                });
+                let y: i32 = (if (((*job).actual as i32) != 0) {
+                    (-(*a).offset_y)
+                } else {
+                    (((*a).height - h) / 2)
+                });
+                (*((&raw mut (*job).area) as *mut tagRECT).offset(i as isize)) = tagRECT {
+                    left: x,
+                    top: y,
+                    right: (x + w),
+                    bottom: (y + h),
+                };
+            }
+            i += 1;
+        }
+    }
+    return (*job).n;
+}
+
+unsafe extern "C" fn drawing_page(dc: *mut c_void, i: i32, data: *mut c_void) -> bool {
+    let job: *mut DrawingPrint = (data as *mut DrawingPrint);
+    let s: *mut Json = at(
+        get((*job).layout, c"sheets".as_ptr().cast_mut()),
+        (*((*job).order).offset(i as isize)),
+    );
+    return draw_output(
+        dc,
+        (*job).layout,
+        s,
+        (*((&raw mut (*job).area) as *mut tagRECT).offset(i as isize)),
+        (*job).style,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn print_pages(
+    owner: *mut c_void,
+    layout: *mut Json,
+    order: *mut i32,
+    n: i32,
+    actual: bool,
+    style: SheetStyle,
+) -> bool {
+    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
+    if (((order).is_null() || (n <= 0)) || (n > 128)) {
+        return false;
+    }
+    {
+        let mut i: i32 = 0;
+        while (i < n) {
+            if (at(a, (*(order).offset(i as isize)))).is_null() {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    let mut job: DrawingPrint = DrawingPrint {
+        owner: owner,
+        layout: layout,
+        order: order,
+        n: n,
+        actual: actual,
+        style: style,
+        ..zeroed()
+    };
+    return native_print(
+        owner,
+        wide_ptr!("Open Architect Drawings"),
+        (drawing_pages as *mut c_void),
+        (drawing_page as *mut c_void),
+        ((&raw mut job) as *mut c_void),
+    );
+}

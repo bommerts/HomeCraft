@@ -1,0 +1,260 @@
+//! The stock models are individually compressed so viewing one model never
+//! requires expanding the entire library. The metadata is compiled once into
+//! a breadth-first tree with an interned, NUL-terminated string pool.
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_void, CStr};
+use std::path::Path;
+use std::process::Command;
+use std::ptr::{null, null_mut};
+use std::{env, fs};
+
+// Use exactly the same JSON parser (including numeric spellings) as the editor.
+// The build host does not load the application's Win32 or graphics modules.
+type Kind = i32;
+const NIL: Kind = 0;
+const J_BOOL: Kind = 1;
+const NUMBER: Kind = 2;
+const STRING: Kind = 3;
+const ARRAY: Kind = 4;
+const OBJECT: Kind = 5;
+#[repr(C)]
+struct Json {
+    key: *mut i8,
+    value: *mut i8,
+    number: f64,
+    kind: Kind,
+    n: i32,
+    cap: i32,
+    child: *mut *mut Json,
+}
+mod files {
+    pub unsafe fn drop_catalog(_: *mut super::Json) {
+        unreachable!("Only the editor loads compiled catalogs")
+    }
+}
+#[allow(dead_code)]
+#[path = "../src/json.rs"]
+mod json;
+
+#[link(name = "cabinet")]
+extern "system" {
+    fn CreateCompressor(algorithm: u32, alloc: *const c_void, handle: *mut *mut c_void) -> i32;
+    fn Compress(
+        handle: *mut c_void,
+        src: *const u8,
+        size: usize,
+        dst: *mut u8,
+        capacity: usize,
+        written: *mut usize,
+    ) -> i32;
+    fn CloseCompressor(handle: *mut c_void) -> i32;
+}
+
+struct Compressor(*mut c_void);
+impl Compressor {
+    fn new() -> Self {
+        let mut handle = null_mut();
+        // Windows XPRESS_HUFF, buffer mode. No third party runtime.
+        assert_ne!(unsafe { CreateCompressor(4, null(), &mut handle) }, 0);
+        Self(handle)
+    }
+
+    fn append(&self, out: &mut Vec<u8>, data: &[u8]) {
+        let start = out.len();
+        let mut len = 0;
+        out.reserve(data.len() * 2 + 4096);
+        unsafe {
+            assert_ne!(
+                Compress(
+                    self.0,
+                    data.as_ptr(),
+                    data.len(),
+                    out.as_mut_ptr().add(start),
+                    out.capacity() - start,
+                    &mut len
+                ),
+                0
+            );
+            out.set_len(start + len);
+        }
+    }
+}
+impl Drop for Compressor {
+    fn drop(&mut self) {
+        unsafe {
+            CloseCompressor(self.0);
+        }
+    }
+}
+
+fn word(buf: &mut Vec<u8>, value: usize) {
+    buf.extend_from_slice(&u32::try_from(value).unwrap().to_le_bytes());
+}
+
+unsafe fn parse_file(path: &str) -> *mut Json {
+    let raw = fs::read(path).unwrap();
+    let root = json::parse(raw.as_ptr() as *mut i8, raw.len());
+    assert!(!root.is_null(), "Invalid catalog in {path}");
+    root
+}
+
+unsafe fn children<'a>(value: *mut Json) -> &'a [*mut Json] {
+    if value.is_null() || (*value).n == 0 {
+        return &[];
+    }
+    std::slice::from_raw_parts((*value).child, (*value).n as usize)
+}
+
+unsafe fn field(value: *mut Json, key: &CStr) -> *mut Json {
+    let entry = json::get(value, key.as_ptr().cast_mut());
+    assert!(!entry.is_null(), "Missing catalog field {key:?}");
+    entry
+}
+
+unsafe fn string_field<'a>(value: *mut Json, key: &CStr) -> &'a CStr {
+    let entry = field(value, key);
+    assert_eq!((*entry).kind, STRING, "Expected text in {key:?}");
+    CStr::from_ptr((*entry).value)
+}
+
+// Keep the original 365 definitions first. This order is reflected in menus,
+// saved IDs and browser lists. Check every offset while producing the index.
+unsafe fn merge(pack: &Compressor, out: &Path) -> *mut Json {
+    let root = parse_file("native/library.json");
+    let stock = parse_file("native/stock.json");
+    let base = field(root, c"items");
+    let items = field(stock, c"items");
+    let sources = field(stock, c"collections");
+    for group in [base, items, sources] {
+        assert!((*group).kind == OBJECT && (*group).n > 0);
+    }
+    let mut ids = HashSet::new();
+    for &item in children(base) {
+        assert!(ids.insert(CStr::from_ptr((*item).key)));
+    }
+    let bank = fs::read("native/stock.bin").unwrap();
+    let count = children(items).len();
+    let mut index = Vec::new();
+    word(&mut index, bank.len());
+    word(&mut index, count);
+    let mut frames = Vec::new();
+    let mut start = 0;
+    for i in 0..count {
+        let slot = (*items).child.add(i);
+        let item = *slot;
+        let id = CStr::from_ptr((*item).key);
+        assert!(ids.insert(id) && id == string_field(item, c"id"));
+        field(sources, string_field(item, c"collection"));
+        let mesh = field(item, c"mesh");
+        let n = (*field(mesh, c"count")).number as usize;
+        let faces = (*field(mesh, c"triangles")).number as usize;
+        assert!((3..=65536).contains(&n) && (1..=20000).contains(&faces));
+        assert_eq!((*field(mesh, c"stockOffset")).number, start as f64);
+        let end = start + n * 6 + faces * 8;
+        word(&mut index, start);
+        word(&mut index, frames.len());
+        pack.append(&mut frames, &bank[start..end]);
+        start = end;
+        *slot = null_mut();
+        assert_eq!(json::push(base, item), item);
+    }
+    assert_eq!(start, bank.len());
+    word(&mut index, start);
+    word(&mut index, frames.len());
+    index.extend_from_slice(&frames);
+    fs::write(out.join("stock.pack"), index).unwrap();
+    json::put(
+        root,
+        c"collections".as_ptr().cast_mut(),
+        json::copy(sources),
+    );
+    json::drop(stock);
+    root
+}
+
+// Every 8-byte record is a key offset and a tagged payload. The payload is
+// a child count, a boolean or a string offset. Keep an f64 immediately before
+// each number's source string to avoid reparsing coordinates during startup.
+unsafe fn compile(pack: &Compressor, out: &Path, root: *mut Json) {
+    let mut queue = vec![root];
+    let mut records = Vec::new();
+    let mut pool = vec![0u8];
+    let mut offsets = HashMap::new();
+    let mut index_entries = 0;
+    let mut intern = |ptr: *mut i8, number: Option<f64>| {
+        let text = CStr::from_ptr(ptr);
+        *offsets.entry((text, number.is_some())).or_insert_with(|| {
+            if let Some(value) = number {
+                pool.extend_from_slice(&value.to_le_bytes());
+            }
+            let start = pool.len();
+            pool.extend_from_slice(text.to_bytes_with_nul());
+            start
+        })
+    };
+    let mut i = 0;
+    while i < queue.len() {
+        let j = &*queue[i];
+        let key = if j.key.is_null() {
+            0
+        } else {
+            intern(j.key, None)
+        };
+        let value = match j.kind {
+            OBJECT | ARRAY => {
+                if i != 0 && j.kind == OBJECT && j.n >= 32 {
+                    index_entries += j.n as usize;
+                }
+                queue.extend_from_slice(children(queue[i]));
+                j.n as usize
+            }
+            NUMBER => intern(j.value, Some(j.number)),
+            STRING => intern(j.value, None),
+            J_BOOL => (j.number != 0.0) as usize,
+            NIL => 0,
+            _ => unreachable!(),
+        };
+        word(&mut records, key);
+        word(&mut records, (value << 3) | j.kind as usize);
+        i += 1;
+    }
+    let mut catalog = Vec::new();
+    word(&mut catalog, queue.len());
+    word(&mut catalog, index_entries);
+    word(&mut catalog, pool.len());
+    records.extend_from_slice(&pool);
+    pack.append(&mut catalog, &records);
+    fs::write(out.join("catalog.pack"), catalog).unwrap();
+}
+
+pub fn build(out: &Path) {
+    for input in [
+        "resources.rc",
+        "library.json",
+        "stock.json",
+        "models.bin",
+        "stock.bin",
+        "icons.svg",
+    ] {
+        println!("cargo:rerun-if-changed=native/{input}");
+    }
+    println!("cargo:rerun-if-changed=src/json.rs");
+    println!("cargo:rerun-if-changed=tools/resources.rs");
+    println!("cargo:rerun-if-env-changed=RC");
+    let pack = Compressor::new();
+    unsafe {
+        let root = merge(&pack, out);
+        compile(&pack, out, root);
+        json::drop(root);
+    }
+    let rc = env::var_os("RC").unwrap_or_else(|| "rc.exe".into());
+    let status = Command::new(rc)
+        .args(["/nologo", "/I", "native", "/I"])
+        .arg(out)
+        .arg("/fo")
+        .arg(out.join("resources.res"))
+        .arg("native/resources.rc")
+        .status()
+        .expect("Windows SDK resource compiler (rc.exe) is required");
+    assert!(status.success(), "Windows resource compilation failed");
+}

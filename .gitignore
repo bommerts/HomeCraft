@@ -2,3 +2,4 @@
 release/
 *.log
 /Open Architect.exe
+/target/

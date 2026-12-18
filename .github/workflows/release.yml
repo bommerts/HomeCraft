@@ -31,14 +31,13 @@ jobs:
         with:
           ref: ${{ env.TAG }}
 
-      - name: Configure CMake
-        run: cmake -S . -B build/desktop -A x64
+      - name: Set up Rust for Windows x64
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
 
-      - name: Build Release
-        run: cmake --build build/desktop --config Release
-
-      - name: Run tests
-        run: ctest --test-dir build/desktop -C Release --output-on-failure
+      - name: Build release and run house and shell tests
+        env:
+          RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+        run: .\build.ps1 -Test
 
       - name: Package Windows release
         run: |

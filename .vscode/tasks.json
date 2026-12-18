@@ -3,36 +3,18 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "Configure Open Architect",
-      "type": "process",
-      "command": "cmake",
-      "args": ["-S", ".", "-B", "build/desktop", "-A", "x64"],
-      "problemMatcher": []
-    },
-    {
       "label": "Build Open Architect",
       "type": "process",
-      "command": "cmake",
-      "args": ["--build", "build/desktop", "--config", "Release", "--target", "architect"],
-      "dependsOn": "Configure Open Architect",
+      "command": "pwsh",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/build.ps1"],
       "group": { "kind": "build", "isDefault": true },
-      "problemMatcher": "$msCompile"
-    },
-    {
-      "label": "Build All Targets",
-      "type": "process",
-      "command": "cmake",
-      "args": ["--build", "build/desktop", "--config", "Release"],
-      "dependsOn": "Configure Open Architect",
-      "group": "build",
-      "problemMatcher": "$msCompile"
+      "problemMatcher": []
     },
     {
       "label": "Test Open Architect",
       "type": "process",
-      "command": "ctest",
-      "args": ["--test-dir", "build/desktop", "-C", "Release", "--output-on-failure"],
-      "dependsOn": "Build All Targets",
+      "command": "pwsh",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/build.ps1", "-Test"],
       "group": { "kind": "test", "isDefault": true },
       "problemMatcher": []
     }

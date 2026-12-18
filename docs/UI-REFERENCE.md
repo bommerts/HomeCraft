@@ -6,11 +6,11 @@ so that people who know that product feel at home. The icons, text and code are
 written for this project. Chief Architect is a trademark of Chief Architect, Inc.;
 this project is not affiliated with or endorsed by Chief Architect, Inc.
 
-The work is split into parallel pieces (see
-[§11](#11-implementation-split)). Every command, tool, tool group, side panel
-and workspace view we have today is placed somewhere in this structure.
-[Appendix A](#appendix-a-every-registered-id-and-where-it-goes) lists all 351
-of them and was checked by a script against the live registries.
+This design reference dates from the Electron edition. Its implementation
+notes, file paths, command counts and missing-feature labels describe that
+stage of development. The native Rust editor uses Win32 controls. See the
+[current user guide](../README.md#using-the-editor) and
+[architecture](ARCHITECTURE.md) for the Windows edition.
 
 ## 0. How to read this document
 

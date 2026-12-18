@@ -11887,7 +11887,20 @@ static void display_commands(void) {
     CHECK(tool_escape(false) && app.tool == WINDOW_TOOL);
     command(SELECT_TOOL);
     CHECK(!dirty(&app.doc));
-    expect_prompt(L"Open Architect", L"Windows C17 edition", IDOK);
+    // Commands must reach the expanded library, including its last item.
+    Json *catalog = get(app.lib.data, "items");
+    int last_slot = count(catalog) - 1;
+    Json *last_item = at(catalog, last_slot);
+    CHECK(last_slot >= 1000 && last_item && last_item->key);
+    char placement[256];
+    snprintf(placement, sizeof placement, "fixtures.place.%s", last_item->key);
+    int placement_id = command_id(placement);
+    CHECK(placement_id == LIBRARY_ITEM + last_slot);
+    CHECK(SAME(action_name(placement_id), text(last_item, "name")));
+    command(placement_id);
+    CHECK(app.item == last_item && app.tool == PLACE);
+    command(SELECT_TOOL);
+    expect_prompt(L"Open Architect", L"Windows Rust edition", IDOK);
     command(ABOUT);
     command(NEW_PLAN);
     check_ui_idle();
@@ -14459,6 +14472,9 @@ int main(int argc, char **argv) {
     HINSTANCE instance = GetModuleHandleW(NULL);
     HHOOK hook = SetWindowsHookExW(WH_CBT, no_dialog, NULL, GetCurrentThreadId());
     CHECK(hook);
+    // Isolate simulated gestures from keys held when the test process starts.
+    BYTE initial_keys[256] = {0};
+    CHECK(SetKeyboardState(initial_keys));
     wchar_t dir[900], current[768];
     DWORD n = GetCurrentDirectoryW(COUNT(current), current);
     CHECK(n && n < COUNT(current));

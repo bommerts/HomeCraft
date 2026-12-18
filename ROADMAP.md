@@ -16,7 +16,7 @@ specification dialogs, view tabs, side windows, hotkeys). See
 - [x] 3D orbit view ("dollhouse")
 - [x] First-person walk-through where walls stop you, plus a mini-map
 - [x] Undo and redo, `.house` files, autosave
-- [x] Windows desktop app (Electron)
+- [x] Native Windows desktop app in Rust with Win32 controls and OpenGL
 - [x] Chief Architect X18 interface: one menu bar (native in the desktop app),
       icon toolbars with flyouts and a Child Tool Palette, Tool Search, Edit
       Toolbar, right-click menus, view tabs and tiling, Library Browser,
@@ -108,4 +108,3 @@ specification dialogs, view tabs, side windows, hotkeys). See
 - [ ] A Windows installer and auto-updates
 - [ ] Float side windows and toolbars (they dock left or right today)
 - [ ] Verify DWG conversion with the ODA File Converter installed, and IFC files in Revit/ArchiCAD
-- [ ] Split the main JavaScript bundle (about 3.9 MB) into smaller chunks

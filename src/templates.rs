@@ -1,0 +1,3459 @@
+use crate::*;
+static mut template_filter: [u16; 55] = unsafe {
+    [
+        79u16, 112, 101, 110, 32, 65, 114, 99, 104, 105, 116, 101, 99, 116, 32, 40, 42, 46, 104,
+        111, 117, 115, 101, 41, 0, 42, 46, 104, 111, 117, 115, 101, 0, 74, 83, 79, 78, 32, 40, 42,
+        46, 106, 115, 111, 110, 41, 0, 42, 46, 106, 115, 111, 110, 0, 0,
+    ]
+};
+unsafe fn metric_unit(u: *mut i8) -> bool {
+    return strcmp(u, c"mm".as_ptr().cast_mut()) == 0
+        || strcmp(u, c"cm".as_ptr().cast_mut()) == 0
+        || strcmp(u, c"m".as_ptr().cast_mut()) == 0;
+}
+
+unsafe fn metric_defaults() -> bool {
+    return (is(
+        app.prefs,
+        c"newPlanUnits".as_ptr().cast_mut(),
+        c"metric".as_ptr().cast_mut(),
+    ) as i32)
+        != 0
+        || (!is(
+            app.prefs,
+            c"newPlanUnits".as_ptr().cast_mut(),
+            c"imperial".as_ptr().cast_mut(),
+        ) && (metric_unit(text(app.prefs, c"units".as_ptr().cast_mut())) as i32) != 0);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn normalize_plan_units(p: *mut Json) {
+    let s: *mut Json = settings(p);
+    let mut display: *mut Json = get(s, c"unitDisplay".as_ptr().cast_mut());
+    let mut shown: *mut i8 = text(display, c"units".as_ptr().cast_mut());
+    let metric: bool = (is(
+        p,
+        c"units".as_ptr().cast_mut(),
+        c"metric".as_ptr().cast_mut(),
+    ) as i32)
+        != 0
+        || (!is(
+            p,
+            c"units".as_ptr().cast_mut(),
+            c"imperial".as_ptr().cast_mut(),
+        ) && (if (*shown as i32) != 0 {
+            (metric_unit(shown) as i32)
+        } else {
+            (metric_defaults() as i32)
+        }) != 0);
+    setstr(
+        p,
+        c"units".as_ptr().cast_mut(),
+        if (metric as i32) != 0 {
+            c"metric".as_ptr().cast_mut()
+        } else {
+            c"imperial".as_ptr().cast_mut()
+        },
+    );
+    let legacy: bool = display.is_null()
+        && !app.prefs.is_null()
+        && (metric_unit(text(app.prefs, c"units".as_ptr().cast_mut())) as i32) == (metric as i32);
+    if display.is_null() || (*display).kind != OBJECT {
+        display = put(s, c"unitDisplay".as_ptr().cast_mut(), node(OBJECT));
+    }
+    if legacy {
+        setstr(
+            display,
+            c"units".as_ptr().cast_mut(),
+            text(app.prefs, c"units".as_ptr().cast_mut()),
+        );
+        setnum(
+            display,
+            c"fraction".as_ptr().cast_mut(),
+            number(app.prefs, c"fraction".as_ptr().cast_mut(), 8.0f64),
+        );
+    }
+    shown = text(display, c"units".as_ptr().cast_mut());
+    if !metric_unit(shown)
+        && !(strcmp(shown, c"ft-in".as_ptr().cast_mut()) == 0)
+        && !(strcmp(shown, c"in".as_ptr().cast_mut()) == 0)
+    {
+        setstr(
+            display,
+            c"units".as_ptr().cast_mut(),
+            if (metric as i32) != 0 {
+                c"mm".as_ptr().cast_mut()
+            } else {
+                c"ft-in".as_ptr().cast_mut()
+            },
+        );
+    }
+    let f: f64 = num(display, c"fraction".as_ptr().cast_mut());
+    if f != 2.0f64 && f != 4.0f64 && f != 8.0f64 && f != 16.0f64 && f != 32.0f64 {
+        setnum(display, c"fraction".as_ptr().cast_mut(), 8.0f64);
+    }
+    if !get(display, c"decimals".as_ptr().cast_mut()).is_null()
+        && (*get(display, c"decimals".as_ptr().cast_mut())).kind == NUMBER
+    {
+        setnum(
+            display,
+            c"decimals".as_ptr().cast_mut(),
+            clamp(
+                round(num(display, c"decimals".as_ptr().cast_mut())),
+                0.0f64,
+                4.0f64,
+            ),
+        );
+    } else {
+        put(display, c"decimals".as_ptr().cast_mut(), node(NIL));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sync_plan_display() {
+    if app.prefs.is_null() || plan().is_null() {
+        return;
+    }
+    let u: i32 = units(plan());
+    let previous: bool = metric_unit(text(app.prefs, c"units".as_ptr().cast_mut()));
+    if ((previous as i32) != ((u >= MM) as i32)
+        && !get(app.prefs, c"grid".as_ptr().cast_mut()).is_null()
+        && fabs(
+            num(app.prefs, c"grid".as_ptr().cast_mut())
+                - (if (previous as i32) != 0 {
+                    (10.0f64 / 25.4f64)
+                } else {
+                    1.0f64
+                }),
+        ) < 1e-06f64)
+    {
+        setnum(
+            app.prefs,
+            c"grid".as_ptr().cast_mut(),
+            if u >= MM { (10.0f64 / 25.4f64) } else { 1.0f64 },
+        );
+    }
+    if !is(
+        app.prefs,
+        c"units".as_ptr().cast_mut(),
+        *(&raw mut unit_names as *mut *mut i8).offset(u as isize),
+    ) {
+        setstr(
+            app.prefs,
+            c"units".as_ptr().cast_mut(),
+            *(&raw mut unit_names as *mut *mut i8).offset(u as isize),
+        );
+    }
+    if num(app.prefs, c"fraction".as_ptr().cast_mut()) != (plan_fraction(plan()) as f64) {
+        setnum(
+            app.prefs,
+            c"fraction".as_ptr().cast_mut(),
+            plan_fraction(plan()) as f64,
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn metric_plan(p: *mut Json) -> bool {
+    return (is(
+        p,
+        c"units".as_ptr().cast_mut(),
+        c"metric".as_ptr().cast_mut(),
+    ) as i32)
+        != 0
+        || (!is(
+            p,
+            c"units".as_ptr().cast_mut(),
+            c"imperial".as_ptr().cast_mut(),
+        ) && units(p) >= MM);
+}
+
+unsafe fn system_of(p: *mut Json) -> *mut i8 {
+    return if (metric_plan(p) as i32) != 0 {
+        c"metric".as_ptr().cast_mut()
+    } else {
+        c"imperial".as_ptr().cast_mut()
+    };
+}
+
+unsafe fn default_key(metric: bool) -> *mut i8 {
+    return if (metric as i32) != 0 {
+        c"defaultMetricTemplate".as_ptr().cast_mut()
+    } else {
+        c"defaultTemplate".as_ptr().cast_mut()
+    };
+}
+
+unsafe fn template_by_id(key: *mut i8) -> *mut Json {
+    let built: *mut Json = find_id(get(app.lib.data, c"templates".as_ptr().cast_mut()), key);
+    return if !built.is_null() {
+        built
+    } else {
+        find_id(get(app.templates, c"items".as_ptr().cast_mut()), key)
+    };
+}
+
+unsafe fn default_template(metric: bool) -> *mut Json {
+    let mut t: *mut Json = template_by_id(text(app.prefs, default_key(metric)));
+    if get(t, c"plan".as_ptr().cast_mut()).is_null()
+        || (metric as i32) != (metric_plan(get(t, c"plan".as_ptr().cast_mut())) as i32)
+    {
+        t = template_by_id(if (metric as i32) != 0 {
+            c"blank-metric".as_ptr().cast_mut()
+        } else {
+            c"blank".as_ptr().cast_mut()
+        });
+    }
+    return t;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn migrate_templates() {
+    if !is(
+        app.prefs,
+        c"newPlanUnits".as_ptr().cast_mut(),
+        c"imperial".as_ptr().cast_mut(),
+    ) && !is(
+        app.prefs,
+        c"newPlanUnits".as_ptr().cast_mut(),
+        c"metric".as_ptr().cast_mut(),
+    ) {
+        setstr(
+            app.prefs,
+            c"newPlanUnits".as_ptr().cast_mut(),
+            if (metric_defaults() as i32) != 0 {
+                c"metric".as_ptr().cast_mut()
+            } else {
+                c"imperial".as_ptr().cast_mut()
+            },
+        );
+    }
+    let old: *mut Json = template_by_id(text(app.prefs, c"defaultTemplate".as_ptr().cast_mut()));
+    if !old.is_null() && (metric_plan(get(old, c"plan".as_ptr().cast_mut())) as i32) != 0 {
+        if (*text(app.prefs, c"defaultMetricTemplate".as_ptr().cast_mut())) == 0 {
+            setstr(
+                app.prefs,
+                c"defaultMetricTemplate".as_ptr().cast_mut(),
+                id(old),
+            );
+        }
+        setstr(
+            app.prefs,
+            c"defaultTemplate".as_ptr().cast_mut(),
+            c"blank".as_ptr().cast_mut(),
+        );
+    }
+    if !get(app.templates, c"settings".as_ptr().cast_mut()).is_null()
+        && (*get(app.templates, c"settings".as_ptr().cast_mut())).kind == OBJECT
+    {
+        let key: *mut i8 = system_of(app.templates);
+        if get(app.templates, key).is_null() {
+            let legacy: *mut Json = node(OBJECT);
+            let mut fields: [*mut i8; 3] = [
+                c"settings".as_ptr().cast_mut(),
+                c"wallTypes".as_ptr().cast_mut(),
+                c"saved".as_ptr().cast_mut(),
+            ];
+            {
+                let mut i: i32 = 0;
+                while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
+                    if !get(
+                        app.templates,
+                        *(&raw mut fields as *mut *mut i8).offset(i as isize),
+                    )
+                    .is_null()
+                    {
+                        put(
+                            legacy,
+                            *(&raw mut fields as *mut *mut i8).offset(i as isize),
+                            copy(get(
+                                app.templates,
+                                *(&raw mut fields as *mut *mut i8).offset(i as isize),
+                            )),
+                        );
+                        unset(
+                            app.templates,
+                            *(&raw mut fields as *mut *mut i8).offset(i as isize),
+                        );
+                    }
+                    i += 1;
+                }
+            }
+            setstr(legacy, c"units".as_ptr().cast_mut(), key);
+            put(app.templates, key, legacy);
+        }
+    }
+}
+
+unsafe fn blank(metric: bool) -> *mut Json {
+    return get(
+        find_id(
+            get(app.lib.data, c"templates".as_ptr().cast_mut()),
+            if (metric as i32) != 0 {
+                c"blank-metric".as_ptr().cast_mut()
+            } else {
+                c"blank".as_ptr().cast_mut()
+            },
+        ),
+        c"plan".as_ptr().cast_mut(),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn template_copy(source: *mut Json, defaults_only: bool) -> *mut Json {
+    if source.is_null() || (*source).kind != OBJECT {
+        return null_mut::<Json>();
+    }
+    let system: *mut i8 = system_of(source);
+    let p: *mut Json = copy(if (defaults_only as i32) != 0 {
+        blank(strcmp(system, c"metric".as_ptr().cast_mut()) == 0)
+    } else {
+        source
+    });
+    if p.is_null() {
+        return null_mut::<Json>();
+    }
+    unset(p, c"ifcProjectId".as_ptr().cast_mut());
+    prepare_ifc_copies(p, null_mut::<Json>());
+    unset(p, c"templateInfo".as_ptr().cast_mut());
+    setstr(p, c"units".as_ptr().cast_mut(), system);
+    if !defaults_only {
+        return p;
+    }
+    let mut fields: [*mut i8; 5] = [
+        c"settings".as_ptr().cast_mut(),
+        c"wallTypes".as_ptr().cast_mut(),
+        c"layerSets".as_ptr().cast_mut(),
+        c"activeLayerSet".as_ptr().cast_mut(),
+        c"layers3d".as_ptr().cast_mut(),
+    ];
+    {
+        let mut i: i32 = 0;
+        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
+            {
+                let value: *mut Json = get(
+                    source,
+                    *(&raw mut fields as *mut *mut i8).offset(i as isize),
+                );
+                if !value.is_null() && ((*value).kind != ARRAY || count(value) != 0) {
+                    put(
+                        p,
+                        *(&raw mut fields as *mut *mut i8).offset(i as isize),
+                        copy(value),
+                    );
+                }
+            }
+            i += 1;
+        }
+    }
+    if find_id(
+        get(p, c"layerSets".as_ptr().cast_mut()),
+        text(p, c"activeLayerSet".as_ptr().cast_mut()),
+    )
+    .is_null()
+    {
+        setstr(
+            p,
+            c"activeLayerSet".as_ptr().cast_mut(),
+            id(at(get(p, c"layerSets".as_ptr().cast_mut()), 0)),
+        );
+    }
+    let levels: *mut Json = get(source, c"levels".as_ptr().cast_mut());
+    let mut first: *mut Json = at(levels, 0);
+    let level: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), 0);
+    {
+        let mut i: i32 = 0;
+        'cycle2: while i < count(levels) {
+            if is(
+                at(levels, i),
+                c"kind".as_ptr().cast_mut(),
+                c"floor".as_ptr().cast_mut(),
+            ) {
+                first = at(levels, i);
+                break 'cycle2;
+            }
+            i += 1;
+        }
+    }
+    if (*text(first, c"name".as_ptr().cast_mut())) != 0 {
+        setstr(
+            level,
+            c"name".as_ptr().cast_mut(),
+            text(first, c"name".as_ptr().cast_mut()),
+        );
+    }
+    setnum(
+        level,
+        c"height".as_ptr().cast_mut(),
+        number(
+            first,
+            c"height".as_ptr().cast_mut(),
+            number(settings(p), c"ceilingHeight".as_ptr().cast_mut(), 96.0f64),
+        ),
+    );
+    setnum(
+        level,
+        c"floorThickness".as_ptr().cast_mut(),
+        number(
+            first,
+            c"floorThickness".as_ptr().cast_mut(),
+            number(settings(p), c"floorThickness".as_ptr().cast_mut(), 12.0f64),
+        ),
+    );
+    let m: *mut Json = get(source, c"materials".as_ptr().cast_mut());
+    let keep: *mut Json = put(p, c"materials".as_ptr().cast_mut(), node(OBJECT));
+    {
+        let mut i: i32 = 0;
+        while i < count(m) {
+            {
+                let v0: *mut Json = at(m, i);
+                if !(*v0).key.is_null() && strchr((*v0).key, 58).is_null() {
+                    put(keep, (*v0).key, copy(v0));
+                }
+            }
+            i += 1;
+        }
+    }
+    return p;
+}
+
+unsafe fn same_name(list: *mut Json, name: *mut i8) -> *mut Json {
+    if name.is_null() || (*name) == 0 {
+        return null_mut::<Json>();
+    }
+    let mut wanted: [u16; 1024] = [0; 1024];
+    let mut candidate: [u16; 1024] = [0; 1024];
+    wide(
+        &raw mut wanted as *mut u16,
+        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+        name,
+    );
+    {
+        let mut i: i32 = 0;
+        'cycle1: while i < count(list) {
+            {
+                let item: *mut i8 = text(at(list, i), c"name".as_ptr().cast_mut());
+                if (*(&raw mut wanted as *mut u16)) == 0 {
+                    if _stricmp(item, name) == 0 {
+                        return at(list, i);
+                    }
+                    {
+                        i += 1;
+                        continue 'cycle1;
+                    }
+                }
+                wide(
+                    &raw mut candidate as *mut u16,
+                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                    item,
+                );
+                if (*(&raw mut candidate as *mut u16) as i32) != 0
+                    && CompareStringOrdinal(
+                        &raw mut candidate as *mut u16,
+                        -1i32,
+                        &raw mut wanted as *mut u16,
+                        -1i32,
+                        1,
+                    ) == 2
+                {
+                    return at(list, i);
+                }
+            }
+            i += 1;
+        }
+    }
+    return null_mut::<Json>();
+}
+
+unsafe fn merge_entries(dest: *mut Json, source: *mut Json, layers: bool, names: *mut Json) {
+    if dest.is_null()
+        || (*dest).kind != ARRAY
+        || source.is_null()
+        || (*source).kind != ARRAY
+        || dest == source
+    {
+        return;
+    }
+    {
+        let mut i: i32 = 0;
+        'cycle1: while i < count(source) {
+            {
+                let src: *mut Json = at(source, i);
+                let key: *mut i8 = id(src);
+                if (*key) == 0 {
+                    {
+                        i += 1;
+                        continue 'cycle1;
+                    }
+                }
+                let entry: *mut Json = if !names.is_null() {
+                    same_name(dest, text(src, c"name".as_ptr().cast_mut()))
+                } else {
+                    find_id(dest, key)
+                };
+                if (layers as i32) != 0 && !entry.is_null() {
+                    if !get(src, c"overrides".as_ptr().cast_mut()).is_null() {
+                        put(
+                            entry,
+                            c"overrides".as_ptr().cast_mut(),
+                            copy(get(src, c"overrides".as_ptr().cast_mut())),
+                        );
+                    }
+                    {
+                        i += 1;
+                        continue 'cycle1;
+                    }
+                }
+                let next: *mut Json = copy(src);
+                if !entry.is_null() {
+                    setstr(next, c"id".as_ptr().cast_mut(), id(entry));
+                    {
+                        let mut j: i32 = 0;
+                        'cycle2: while j < count(dest) {
+                            if at(dest, j) == entry {
+                                (*(*dest).child.offset(j as isize)) = next;
+                                drop(entry);
+                                break 'cycle2;
+                            }
+                            j += 1;
+                        }
+                    }
+                } else {
+                    if !find_id(dest, key).is_null() {
+                        let mut buf: [i8; 48] = [0; 48];
+                        let mut suffix: i32 = count(dest) + 1;
+                        loop {
+                            {
+                                snprintf(
+                                    &raw mut buf as *mut i8,
+                                    size_of::<[i8; 48]>(),
+                                    c"%s-%d".as_ptr().cast_mut(),
+                                    if (layers as i32) != 0 {
+                                        c"layer-set".as_ptr().cast_mut()
+                                    } else {
+                                        c"wall-type".as_ptr().cast_mut()
+                                    },
+                                    {
+                                        let place = &raw mut suffix;
+                                        let old = *place;
+                                        *place += 1;
+                                        old
+                                    },
+                                );
+                            }
+                            if find_id(dest, &raw mut buf as *mut i8).is_null() {
+                                break;
+                            }
+                        }
+                        setstr(next, c"id".as_ptr().cast_mut(), &raw mut buf as *mut i8);
+                    }
+                    push(dest, next);
+                }
+                if !names.is_null() && !layers {
+                    setstr(names, key, id(next));
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+unsafe fn take_settings(
+    p: *mut Json,
+    src: *mut Json,
+    by_name: bool,
+    include_settings: bool,
+    walls: bool,
+    layers: bool,
+) {
+    if p.is_null() || src.is_null() || src == p {
+        return;
+    }
+    let names: *mut Json = (if (by_name as i32) != 0 {
+        node(OBJECT)
+    } else {
+        null_mut::<Json>()
+    });
+    if walls {
+        merge_entries(
+            ensure(p, c"wallTypes".as_ptr().cast_mut(), ARRAY),
+            get(src, c"wallTypes".as_ptr().cast_mut()),
+            false,
+            names,
+        );
+    }
+    if layers {
+        merge_entries(
+            ensure(p, c"layerSets".as_ptr().cast_mut(), ARRAY),
+            get(src, c"layerSets".as_ptr().cast_mut()),
+            true,
+            names,
+        );
+    }
+    if include_settings {
+        let s: *mut Json = ensure(p, c"settings".as_ptr().cast_mut(), OBJECT);
+        let incoming: *mut Json = copy(settings(src));
+        if (by_name as i32) != 0 && (metric_plan(p) as i32) != (metric_plan(src) as i32) {
+            unset(incoming, c"unitDisplay".as_ptr().cast_mut());
+        }
+        let mut paths: [*mut i8; 3] = [
+            c"exteriorWallType".as_ptr().cast_mut(),
+            c"interiorWallType".as_ptr().cast_mut(),
+            c"ponyDefaults.lowerTypeId".as_ptr().cast_mut(),
+        ];
+        {
+            let mut i: i32 = 0;
+            'cycle1: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
+                {
+                    let old: *mut i8 = str(property(
+                        incoming,
+                        *(&raw mut paths as *mut *mut i8).offset(i as isize),
+                    ));
+                    if (*old) == 0 {
+                        {
+                            i += 1;
+                            continue 'cycle1;
+                        }
+                    }
+                    let mapped: *mut i8 = text(names, old);
+                    if (*mapped) != 0 {
+                        assign_property(
+                            incoming,
+                            *(&raw mut paths as *mut *mut i8).offset(i as isize),
+                            string_value(mapped),
+                        );
+                    } else if !walls {
+                        let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
+                        let source: *mut Json =
+                            find_id(get(src, c"wallTypes".as_ptr().cast_mut()), old);
+                        let match_: *mut Json = if !source.is_null() {
+                            same_name(types, text(source, c"name".as_ptr().cast_mut()))
+                        } else {
+                            find_id(types, old)
+                        };
+                        assign_property(
+                            incoming,
+                            *(&raw mut paths as *mut *mut i8).offset(i as isize),
+                            if !match_.is_null() {
+                                string_value(id(match_))
+                            } else {
+                                copy(property(
+                                    s,
+                                    *(&raw mut paths as *mut *mut i8).offset(i as isize),
+                                ))
+                            },
+                        );
+                    }
+                }
+                i += 1;
+            }
+        }
+        merge_fields(s, incoming);
+        drop(incoming);
+    }
+    drop(names);
+}
+
+unsafe fn merge_fits(current: *mut Json, incoming: *mut Json, limit: i32) -> bool {
+    if count(incoming) == 0 {
+        return true;
+    }
+    if !current.is_null() && (*current).kind != ARRAY {
+        return false;
+    }
+    if count(current) + count(incoming) <= limit {
+        return true;
+    }
+    if count(current) > limit || count(incoming) > limit {
+        return false;
+    }
+    let extra: *mut Json = node(ARRAY);
+    {
+        let mut i: i32 = 0;
+        'cycle1: while i < count(incoming) {
+            {
+                let o: *mut Json = at(incoming, i);
+                let name: *mut i8 = text(o, c"name".as_ptr().cast_mut());
+                if (*id(o)) == 0
+                    || !same_name(current, name).is_null()
+                    || !same_name(extra, name).is_null()
+                {
+                    {
+                        i += 1;
+                        continue 'cycle1;
+                    }
+                }
+                if count(current) + count(extra) == limit {
+                    drop(extra);
+                    return false;
+                }
+                setstr(push(extra, node(OBJECT)), c"name".as_ptr().cast_mut(), name);
+            }
+            i += 1;
+        }
+    }
+    drop(extra);
+    return true;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn import_settings(
+    p: *mut Json,
+    src: *mut Json,
+    config: bool,
+    walls: bool,
+    layers: bool,
+) -> bool {
+    if p.is_null()
+        || src.is_null()
+        || p == src
+        || ((walls as i32) != 0
+            && !merge_fits(
+                get(p, c"wallTypes".as_ptr().cast_mut()),
+                get(src, c"wallTypes".as_ptr().cast_mut()),
+                MAX_WALL_TYPES,
+            ))
+        || ((layers as i32) != 0
+            && !merge_fits(
+                get(p, c"layerSets".as_ptr().cast_mut()),
+                get(src, c"layerSets".as_ptr().cast_mut()),
+                MAX_LAYER_SETS,
+            ))
+    {
+        return false;
+    }
+    take_settings(p, src, true, config, walls, layers);
+    return true;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn apply_defaults(p: *mut Json, defaults: *mut Json) {
+    if p.is_null() || defaults.is_null() || p == defaults {
+        return;
+    }
+    take_settings(p, defaults, false, true, true, false);
+    if count(get(p, c"walls".as_ptr().cast_mut())) == 0 {
+        let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
+        let s: *mut Json = settings(p);
+        {
+            let mut i: i32 = 0;
+            while i < count(levels) {
+                {
+                    let l: *mut Json = at(levels, i);
+                    if num(s, c"ceilingHeight".as_ptr().cast_mut()) > 0.0f64 {
+                        setnum(
+                            l,
+                            c"height".as_ptr().cast_mut(),
+                            num(s, c"ceilingHeight".as_ptr().cast_mut()),
+                        );
+                    }
+                    if num(s, c"floorThickness".as_ptr().cast_mut()) > 0.0f64 {
+                        setnum(
+                            l,
+                            c"floorThickness".as_ptr().cast_mut(),
+                            num(s, c"floorThickness".as_ptr().cast_mut()),
+                        );
+                    }
+                }
+                i += 1;
+            }
+        }
+        restack(p);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn reset_plan_settings(p: *mut Json, mine: bool) -> bool {
+    let stock: *mut Json = blank(metric_plan(p));
+    let saved: *mut Json = get(app.templates, system_of(p));
+    if stock.is_null()
+        || ((mine as i32) != 0 && get(saved, c"settings".as_ptr().cast_mut()).is_null())
+    {
+        return false;
+    }
+    let s: *mut Json = ensure(p, c"settings".as_ptr().cast_mut(), OBJECT);
+    merge_fields(s, settings(stock));
+    if mine {
+        take_settings(p, saved, false, true, true, false);
+    }
+    return true;
+}
+
+static mut original_templates: *mut Json = unsafe { null_mut::<Json>() };
+#[no_mangle]
+pub unsafe extern "C" fn template_preferences_begin() {
+    original_templates = app.templates;
+}
+
+unsafe fn store_templates(data: *mut Json) -> bool {
+    if !save_bounded_json(
+        if !original_templates.is_null() {
+            wide_ptr!("")
+        } else {
+            (&raw mut app.templates_path as *mut u16)
+        },
+        data,
+        (32u32 * 1024u32 * 1024u32) as usize,
+    ) {
+        drop(data);
+        return false;
+    }
+    if app.templates != original_templates {
+        drop(app.templates);
+    }
+    app.templates = data;
+    return true;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn template_preferences_end(accept: bool) -> bool {
+    let before: *mut Json = original_templates;
+    original_templates = null_mut::<Json>();
+    if before == app.templates {
+        return true;
+    }
+    if (accept as i32) != 0
+        && (save_bounded_json(
+            &raw mut app.templates_path as *mut u16,
+            app.templates,
+            (32u32 * 1024u32 * 1024u32) as usize,
+        ) as i32)
+            != 0
+    {
+        drop(before);
+        return true;
+    }
+    drop(app.templates);
+    app.templates = before;
+    return !accept;
+}
+
+unsafe fn timestamp(iso: *mut i8) {
+    let mut t: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+    GetSystemTime(&raw mut t);
+    snprintf(
+        iso,
+        32usize,
+        c"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ".as_ptr().cast_mut(),
+        t.wYear as i32,
+        t.wMonth as i32,
+        t.wDay as i32,
+        t.wHour as i32,
+        t.wMinute as i32,
+        t.wSecond as i32,
+        t.wMilliseconds as i32,
+    );
+}
+
+unsafe fn store_entry(
+    p: *mut Json,
+    name: *mut i8,
+    description: *mut i8,
+    defaults_only: bool,
+    replace: *mut Json,
+) -> bool {
+    if p.is_null()
+        || (*name) == 0
+        || strlen(name) > 1023usize
+        || strlen(description) > 4095usize
+        || (replace.is_null() && count(get(app.templates, c"items".as_ptr().cast_mut())) >= 32)
+    {
+        return false;
+    }
+    let sample: *mut Json = template_copy(p, defaults_only);
+    if sample.is_null() {
+        return false;
+    }
+    let data: *mut Json = copy(app.templates);
+    let items: *mut Json = ensure(data, c"items".as_ptr().cast_mut(), ARRAY);
+    let t: *mut Json = node(OBJECT);
+    let mut iso: [i8; 32] = [0; 32];
+    let mut key: [i8; 64] = [0; 64];
+    timestamp(&raw mut iso as *mut i8);
+    let mut i: i32 = 1;
+    loop {
+        {
+            snprintf(
+                &raw mut key as *mut i8,
+                size_of::<[i8; 64]>(),
+                c"user:%d".as_ptr().cast_mut(),
+                {
+                    let place = &raw mut i;
+                    let old = *place;
+                    *place += 1;
+                    old
+                },
+            );
+        }
+        if find_id(items, &raw mut key as *mut i8).is_null() {
+            break;
+        }
+    }
+    setstr(t, c"created".as_ptr().cast_mut(), &raw mut iso as *mut i8);
+    setstr(
+        t,
+        c"id".as_ptr().cast_mut(),
+        if !replace.is_null() {
+            id(replace)
+        } else {
+            (&raw mut key as *mut i8)
+        },
+    );
+    setstr(t, c"units".as_ptr().cast_mut(), system_of(p));
+    setstr(t, c"name".as_ptr().cast_mut(), name);
+    setstr(t, c"description".as_ptr().cast_mut(), description);
+    put(t, c"plan".as_ptr().cast_mut(), sample);
+    let previous: *mut Json = if !replace.is_null() {
+        find_id(items, id(replace))
+    } else {
+        null_mut::<Json>()
+    };
+    if !previous.is_null() {
+        {
+            let mut k: i32 = 0;
+            'cycle2: while k < count(items) {
+                if at(items, k) == previous {
+                    (*(*items).child.offset(k as isize)) = t;
+                    drop(previous);
+                    break 'cycle2;
+                }
+                k += 1;
+            }
+        }
+    } else {
+        push(items, t);
+    }
+    return store_templates(data);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn template_insert(
+    p: *mut Json,
+    name: *mut i8,
+    description: *mut i8,
+    defaults_only: bool,
+) -> bool {
+    return store_entry(p, name, description, defaults_only, null_mut::<Json>());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn plan_from_template(t: *mut Json, use_mine: bool) -> *mut Json {
+    let p: *mut Json = template_copy(get(t, c"plan".as_ptr().cast_mut()), false);
+    if !p.is_null()
+        && ((is(
+            t,
+            c"units".as_ptr().cast_mut(),
+            c"imperial".as_ptr().cast_mut(),
+        ) as i32)
+            != 0
+            || (is(
+                t,
+                c"units".as_ptr().cast_mut(),
+                c"metric".as_ptr().cast_mut(),
+            ) as i32)
+                != 0)
+    {
+        setstr(
+            p,
+            c"units".as_ptr().cast_mut(),
+            text(t, c"units".as_ptr().cast_mut()),
+        );
+    }
+    if !p.is_null() && (use_mine as i32) != 0 {
+        apply_defaults(p, get(app.templates, system_of(p)));
+    }
+    return p;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sample_plan() -> *mut Json {
+    let p: *mut Json = template_copy(blank(false), false);
+    if p.is_null() {
+        return null_mut::<Json>();
+    }
+    let l: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), 0);
+    let s: *mut Json = settings(p);
+    static mut lines: [[f64; 4]; 10] = unsafe {
+        [
+            [0.0f64, 0.0f64, 44.0f64, 0.0f64],
+            [44.0f64, 0.0f64, 44.0f64, 32.0f64],
+            [44.0f64, 32.0f64, 0.0f64, 32.0f64],
+            [0.0f64, 32.0f64, 0.0f64, 0.0f64],
+            [24.0f64, 0.0f64, 24.0f64, 32.0f64],
+            [24.0f64, 14.0f64, 44.0f64, 14.0f64],
+            [24.0f64, 19.0f64, 44.0f64, 19.0f64],
+            [34.0f64, 19.0f64, 34.0f64, 32.0f64],
+            [34.0f64, 0.0f64, 34.0f64, 14.0f64],
+            [0.0f64, 18.0f64, 12.0f64, 18.0f64],
+        ]
+    };
+    let mut walls: [*mut Json; 10] = [null_mut::<Json>(); 10];
+    {
+        let mut i: i32 = 0;
+        while (i < ((size_of::<[[f64; 4]; 10]>() / size_of::<[f64; 4]>()) as i32)) {
+            {
+                let a: *mut f64 = (&raw mut lines as *mut [f64; 4]).offset(i as isize) as *mut f64;
+                let w: *mut Json = {
+                    let value = wall_add(
+                        p,
+                        id(l),
+                        v((*a.offset(0isize)) * 12.0f64, (*a.offset(1isize)) * 12.0f64),
+                        v((*a.offset(2isize)) * 12.0f64, (*a.offset(3isize)) * 12.0f64),
+                        num(
+                            s,
+                            if i < 4 {
+                                c"exteriorWallThickness".as_ptr().cast_mut()
+                            } else {
+                                c"interiorWallThickness".as_ptr().cast_mut()
+                            },
+                        ),
+                        c"wall".as_ptr().cast_mut(),
+                    );
+                    (*(&raw mut walls as *mut *mut Json).offset(i as isize)) = value;
+                    value
+                };
+                if w.is_null() {
+                    drop(p);
+                    return null_mut::<Json>();
+                }
+                setstr(
+                    w,
+                    c"typeId".as_ptr().cast_mut(),
+                    text(
+                        s,
+                        if i < 4 {
+                            c"exteriorWallType".as_ptr().cast_mut()
+                        } else {
+                            c"interiorWallType".as_ptr().cast_mut()
+                        },
+                    ),
+                );
+                setstr(
+                    w,
+                    c"typeAuto".as_ptr().cast_mut(),
+                    c"position".as_ptr().cast_mut(),
+                );
+                if i < 4 {
+                    setstr(
+                        w,
+                        c"extSide".as_ptr().cast_mut(),
+                        c"right".as_ptr().cast_mut(),
+                    );
+                    setbool(w, c"reverseLayers".as_ptr().cast_mut(), true);
+                }
+            }
+            i += 1;
+        }
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct TemplatesRecord387 {
+        pub wall: i32,
+        pub offset: f64,
+        pub width: f64,
+        pub window: bool,
+        pub reverse: bool,
+        pub hinge: bool,
+    }
+    static mut cuts: [TemplatesRecord387; 17] = unsafe {
+        [
+            TemplatesRecord387 {
+                wall: 2,
+                offset: 28.0f64,
+                width: 36.0f64,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 2,
+                offset: 38.0f64,
+                width: 60.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 2,
+                offset: 15.0f64,
+                width: 36.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 2,
+                offset: 5.0f64,
+                width: 36.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 0,
+                offset: 6.0f64,
+                width: 48.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 0,
+                offset: 17.0f64,
+                width: 72.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 0,
+                offset: 29.0f64,
+                width: 36.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 0,
+                offset: 39.0f64,
+                width: 36.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 1,
+                offset: 7.0f64,
+                width: 36.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 1,
+                offset: 26.0f64,
+                width: 36.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 3,
+                offset: 23.0f64,
+                width: 48.0f64,
+                window: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 4,
+                offset: 16.5f64,
+                width: 32.0f64,
+                window: false,
+                reverse: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 5,
+                offset: 5.0f64,
+                width: 30.0f64,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 5,
+                offset: 15.0f64,
+                width: 30.0f64,
+                window: false,
+                reverse: false,
+                hinge: true,
+            },
+            TemplatesRecord387 {
+                wall: 6,
+                offset: 5.0f64,
+                width: 30.0f64,
+                window: false,
+                reverse: true,
+                ..zeroed()
+            },
+            TemplatesRecord387 {
+                wall: 6,
+                offset: 15.0f64,
+                width: 30.0f64,
+                window: false,
+                reverse: true,
+                hinge: true,
+            },
+            TemplatesRecord387 {
+                wall: 9,
+                offset: 8.0f64,
+                width: 32.0f64,
+                ..zeroed()
+            },
+        ]
+    };
+    {
+        let mut i: i32 = 0;
+        while (i
+            < ((size_of::<[TemplatesRecord387; 17]>() / size_of::<TemplatesRecord387>()) as i32))
+        {
+            {
+                let o: *mut Json = create(p, c"openings".as_ptr().cast_mut(), null_mut::<i8>());
+                let window: bool =
+                    (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).window;
+                setstr(
+                    o,
+                    c"kind".as_ptr().cast_mut(),
+                    if (window as i32) != 0 {
+                        c"window".as_ptr().cast_mut()
+                    } else {
+                        c"door".as_ptr().cast_mut()
+                    },
+                );
+                setstr(
+                    o,
+                    c"style".as_ptr().cast_mut(),
+                    if (window as i32) != 0 {
+                        c"double-hung".as_ptr().cast_mut()
+                    } else {
+                        c"hinged".as_ptr().cast_mut()
+                    },
+                );
+                setnum(
+                    o,
+                    c"width".as_ptr().cast_mut(),
+                    (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).width,
+                );
+                setnum(
+                    o,
+                    c"height".as_ptr().cast_mut(),
+                    (if (window as i32) != 0 {
+                        (if i == 4 { 38 } else { 48 })
+                    } else {
+                        80
+                    }) as f64,
+                );
+                setnum(
+                    o,
+                    c"sill".as_ptr().cast_mut(),
+                    (if (window as i32) != 0 {
+                        (if i == 4 { 42 } else { 32 })
+                    } else {
+                        0
+                    }) as f64,
+                );
+                if (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).reverse {
+                    setbool(o, c"swingRight".as_ptr().cast_mut(), true);
+                }
+                if (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).hinge {
+                    setbool(o, c"hingeAtB".as_ptr().cast_mut(), true);
+                }
+                if !place_opening(
+                    p,
+                    *(&raw mut walls as *mut *mut Json).offset(
+                        (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).wall
+                            as isize,
+                    ),
+                    o,
+                    (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).offset
+                        * 12.0f64,
+                ) {
+                    drop(p);
+                    return null_mut::<Json>();
+                }
+            }
+            i += 1;
+        }
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct TemplatesRecord425 {
+        pub x: f64,
+        pub y: f64,
+        pub name: *mut i8,
+        pub type_: *mut i8,
+    }
+    static mut rooms: [TemplatesRecord425; 6] = unsafe {
+        [
+            TemplatesRecord425 {
+                x: 12.0f64,
+                y: 8.0f64,
+                name: c"Great Room".as_ptr().cast_mut(),
+                type_: c"living".as_ptr().cast_mut(),
+            },
+            TemplatesRecord425 {
+                x: 29.0f64,
+                y: 7.0f64,
+                name: c"Bedroom 2".as_ptr().cast_mut(),
+                type_: c"bedroom".as_ptr().cast_mut(),
+            },
+            TemplatesRecord425 {
+                x: 39.0f64,
+                y: 7.0f64,
+                name: c"Bath".as_ptr().cast_mut(),
+                type_: c"bath".as_ptr().cast_mut(),
+            },
+            TemplatesRecord425 {
+                x: 34.0f64,
+                y: 16.5f64,
+                name: c"Hall".as_ptr().cast_mut(),
+                type_: c"hall".as_ptr().cast_mut(),
+            },
+            TemplatesRecord425 {
+                x: 29.0f64,
+                y: 25.0f64,
+                name: c"Bedroom 3".as_ptr().cast_mut(),
+                type_: c"bedroom".as_ptr().cast_mut(),
+            },
+            TemplatesRecord425 {
+                x: 39.0f64,
+                y: 25.0f64,
+                name: c"Primary Bedroom".as_ptr().cast_mut(),
+                type_: c"bedroom".as_ptr().cast_mut(),
+            },
+        ]
+    };
+    {
+        let mut i: i32 = 0;
+        while (i
+            < ((size_of::<[TemplatesRecord425; 6]>() / size_of::<TemplatesRecord425>()) as i32))
+        {
+            {
+                let tag: *mut Json = create(p, c"roomTags".as_ptr().cast_mut(), id(l));
+                setpt(
+                    tag,
+                    c"at".as_ptr().cast_mut(),
+                    v(
+                        (*(&raw mut rooms as *mut TemplatesRecord425).offset(i as isize)).x
+                            * 12.0f64,
+                        (*(&raw mut rooms as *mut TemplatesRecord425).offset(i as isize)).y
+                            * 12.0f64,
+                    ),
+                );
+                setstr(
+                    tag,
+                    c"name".as_ptr().cast_mut(),
+                    (*(&raw mut rooms as *mut TemplatesRecord425).offset(i as isize)).name,
+                );
+                setstr(
+                    tag,
+                    c"type".as_ptr().cast_mut(),
+                    (*(&raw mut rooms as *mut TemplatesRecord425).offset(i as isize)).type_,
+                );
+            }
+            i += 1;
+        }
+    }
+    return p;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn default_plan() -> *mut Json {
+    return plan_from_template(
+        default_template(metric_defaults()),
+        option(
+            get(app.prefs, c"templates".as_ptr().cast_mut()),
+            c"useMyDefaults".as_ptr().cast_mut(),
+            true,
+        ),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn save_defaults(p: *mut Json) -> bool {
+    let next: *mut Json = copy(app.templates);
+    let d: *mut Json = put(next, system_of(p), node(OBJECT));
+    put(d, c"settings".as_ptr().cast_mut(), copy(settings(p)));
+    setstr(d, c"units".as_ptr().cast_mut(), system_of(p));
+    if count(get(p, c"wallTypes".as_ptr().cast_mut())) != 0 {
+        put(
+            d,
+            c"wallTypes".as_ptr().cast_mut(),
+            copy(get(p, c"wallTypes".as_ptr().cast_mut())),
+        );
+    }
+    let mut iso: [i8; 32] = [0; 32];
+    timestamp(&raw mut iso as *mut i8);
+    setstr(d, c"saved".as_ptr().cast_mut(), &raw mut iso as *mut i8);
+    return store_templates(next);
+}
+
+unsafe fn template_error() {
+    notice(wide_ptr!("Could not save the template library. Check the folder permissions and the limits of 32 custom templates and 32 MB total."));
+}
+
+unsafe fn default_choice(t: *mut Json) {
+    setstr(
+        app.prefs,
+        default_key(metric_plan(get(t, c"plan".as_ptr().cast_mut()))),
+        id(t),
+    );
+    if !preferences_save() {
+        notice(wide_ptr!("The default template changed for this session only. Windows could not save the preference."));
+    }
+}
+
+unsafe fn base_name(path: *mut u16, out: *mut i8) {
+    let mut base: *mut u16 = path;
+    {
+        let mut c: *mut u16 = path;
+        while (*c) != 0 {
+            if (*c as i32) == (47u16 as i32) || (*c as i32) == (92u16 as i32) {
+                base = c.offset(1isize);
+            }
+            c = c.add(1);
+        }
+    }
+    let dot: *mut u16 = wcsrchr(base, 46u16);
+    let n: i32 = (if !dot.is_null() && dot != base {
+        (dot.offset_from(base) as usize)
+    } else {
+        wcslen(base)
+    }) as i32;
+    let end: i32 = if n != 0 {
+        WideCharToMultiByte(
+            65001u32,
+            128u32,
+            base,
+            n,
+            out,
+            1023,
+            null_mut::<i8>(),
+            null_mut::<i32>(),
+        )
+    } else {
+        0
+    };
+    (*out.offset(end as isize)) = 0 as i8;
+}
+
+unsafe fn simplify_name(out: *mut i8, mut in_: *mut i8) {
+    let mut space: bool = false;
+    let mut n: usize = 0usize;
+    'cycle1: while ((*in_ as i32) != 0 && n < 1022usize) {
+        {
+            if isspace((*in_ as u8) as i32) != 0 {
+                space = n > 0usize;
+                {
+                    in_ = in_.add(1);
+                    continue 'cycle1;
+                }
+            }
+            if space {
+                (*out.offset({
+                    let place = &raw mut n;
+                    let old = *place;
+                    *place += 1;
+                    old
+                } as isize)) = 32 as i8;
+            }
+            space = false;
+            (*out.offset({
+                let place = &raw mut n;
+                let old = *place;
+                *place += 1;
+                old
+            } as isize)) = *in_;
+        }
+        in_ = in_.add(1);
+    }
+    if (((*in_ as u8) as i32) & 192) == 128 {
+        while n != 0 && (((*out.offset((n - 1usize) as isize) as u8) as i32) & 192) == 128 {
+            n -= 1;
+        }
+        if n != 0 {
+            n -= 1;
+        }
+    }
+    while n != 0 && (*out.offset((n - 1usize) as isize) as i32) == 32 {
+        n -= 1;
+    }
+    (*out.offset(n as isize)) = 0 as i8;
+}
+
+unsafe fn edit_template(owner: *mut c_void, t: *mut Json, open_new: *mut bool) -> *mut Json {
+    let items: *mut Json = get(app.templates, c"items".as_ptr().cast_mut());
+    let draft: *mut Json = node(OBJECT);
+    let mut initial: [i8; 1024] = [0; 1024];
+    base_name(&raw mut app.path as *mut u16, &raw mut initial as *mut i8);
+    setstr(
+        draft,
+        c"name".as_ptr().cast_mut(),
+        if !t.is_null() {
+            text(t, c"name".as_ptr().cast_mut())
+        } else {
+            (if (*(&raw mut initial as *mut i8) as i32) != 0 {
+                (&raw mut initial as *mut i8)
+            } else {
+                c"My Template".as_ptr().cast_mut()
+            })
+        },
+    );
+    setstr(
+        draft,
+        c"description".as_ptr().cast_mut(),
+        text(t, c"description".as_ptr().cast_mut()),
+    );
+    let mut f: [Setting; 5] = [
+        Setting {
+            page: wide_ptr!("Template"),
+            path: c"name".as_ptr().cast_mut(),
+            label: wide_ptr!("Name"),
+            type_: LABEL,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Template"),
+            path: c"description".as_ptr().cast_mut(),
+            label: wide_ptr!("Description"),
+            type_: LABEL,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Template"),
+            path: c"keep".as_ptr().cast_mut(),
+            label: wide_ptr!("Include the drawing"),
+            type_: CHECK_BOX,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Template"),
+            path: c"default".as_ptr().cast_mut(),
+            label: if (metric_plan(plan()) as i32) != 0 {
+                wide_ptr!("Default for metric plans")
+            } else {
+                wide_ptr!("Default for U.S. plans")
+            },
+            type_: CHECK_BOX,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Template"),
+            path: c"open".as_ptr().cast_mut(),
+            label: wide_ptr!("Start a new plan after saving"),
+            type_: CHECK_BOX,
+            ..zeroed()
+        },
+    ];
+    let mut ui: Inspector = Inspector {
+        title: if !t.is_null() {
+            wide_ptr!("Edit Template")
+        } else {
+            wide_ptr!("Save as Plan Template")
+        },
+        target: draft,
+        fields: &raw mut f as *mut Setting,
+        count: (if !t.is_null() {
+            2
+        } else {
+            ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32)
+        }),
+        owner: owner,
+        ..zeroed()
+    };
+    let mut result: *mut Json = null_mut::<Json>();
+    if inspect_settings(&raw mut ui) {
+        let mut name: [i8; 1024] = [0; 1024];
+        simplify_name(
+            &raw mut name as *mut i8,
+            text(draft, c"name".as_ptr().cast_mut()),
+        );
+        let prior: *mut Json = same_name(items, &raw mut name as *mut i8);
+        if (*(&raw mut name as *mut i8)) == 0 {
+            notice(wide_ptr!("Enter a name for this template."));
+        } else if !t.is_null() {
+            if !prior.is_null() && prior != t {
+                notice(wide_ptr!("A template already uses that name."));
+            } else {
+                let data: *mut Json = copy(app.templates);
+                let entry: *mut Json = find_id(get(data, c"items".as_ptr().cast_mut()), id(t));
+                setstr(entry, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
+                setstr(
+                    entry,
+                    c"description".as_ptr().cast_mut(),
+                    text(draft, c"description".as_ptr().cast_mut()),
+                );
+                if store_templates(data) {
+                    result = entry;
+                } else {
+                    template_error();
+                }
+            }
+        } else if prior.is_null()
+            || native_prompt(
+                owner,
+                wide_ptr!("Replace the existing template with this name?"),
+                wide_ptr!("Save as Plan Template"),
+                ((4 | 32) | 256) as u32,
+            ) == 6
+        {
+            if store_entry(
+                plan(),
+                &raw mut name as *mut i8,
+                text(draft, c"description".as_ptr().cast_mut()),
+                !flag(draft, c"keep".as_ptr().cast_mut()),
+                prior,
+            ) {
+                result = same_name(
+                    get(app.templates, c"items".as_ptr().cast_mut()),
+                    &raw mut name as *mut i8,
+                );
+                if flag(draft, c"default".as_ptr().cast_mut()) {
+                    default_choice(result);
+                }
+                if !open_new.is_null() {
+                    (*open_new) = flag(draft, c"open".as_ptr().cast_mut());
+                }
+            } else {
+                template_error();
+            }
+        }
+    }
+    drop(draft);
+    return result;
+}
+
+unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
+    let pick: *mut Json = node(OBJECT);
+    let mut h: [i8; 64] = [0; 64];
+    let mut d: [i8; 64] = [0; 64];
+    let mut f: [i8; 64] = [0; 64];
+    let mut system: [i8; 72] = [0; 72];
+    plan_length(
+        &raw mut h as *mut i8,
+        num(settings(p), c"ceilingHeight".as_ptr().cast_mut()),
+        p,
+    );
+    plan_length(
+        &raw mut d as *mut i8,
+        num(
+            get(settings(p), c"door".as_ptr().cast_mut()),
+            c"width".as_ptr().cast_mut(),
+        ),
+        p,
+    );
+    plan_length(
+        &raw mut f as *mut i8,
+        num(settings(p), c"floorThickness".as_ptr().cast_mut()),
+        p,
+    );
+    snprintf(
+        &raw mut system as *mut i8,
+        size_of::<[i8; 72]>(),
+        c"%s%s".as_ptr().cast_mut(),
+        if (metric_plan(p) as i32) != 0 {
+            c"Metric".as_ptr().cast_mut()
+        } else {
+            c"U.S. units".as_ptr().cast_mut()
+        },
+        if (metric_plan(p) as i32) != (metric_plan(plan()) as i32) {
+            c". The current plan keeps its units and display format."
+                .as_ptr()
+                .cast_mut()
+        } else {
+            c"".as_ptr().cast_mut()
+        },
+    );
+    let mut types: [u16; 80] = [0; 80];
+    let mut sets: [u16; 80] = [0; 80];
+    swprintf(
+        &raw mut types as *mut u16,
+        (((size_of::<[u16; 80]>() / size_of::<u16>()) as i32) as usize),
+        wide_ptr!("Wall types (%d)"),
+        count(get(p, c"wallTypes".as_ptr().cast_mut())),
+    );
+    swprintf(
+        &raw mut sets as *mut u16,
+        (((size_of::<[u16; 80]>() / size_of::<u16>()) as i32) as usize),
+        wide_ptr!("Layer sets (%d)"),
+        count(get(p, c"layerSets".as_ptr().cast_mut())),
+    );
+    let mut fields: [Setting; 9] = [
+        Setting {
+            page: wide_ptr!("Import"),
+            path: c"_units".as_ptr().cast_mut(),
+            label: wide_ptr!("Source units"),
+            type_: READ_FIELD,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: &raw mut system as *mut i8,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Import"),
+            path: c"_ceiling".as_ptr().cast_mut(),
+            label: wide_ptr!("Ceiling height"),
+            type_: READ_FIELD,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: &raw mut h as *mut i8,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Import"),
+            path: c"_floor".as_ptr().cast_mut(),
+            label: wide_ptr!("Floor structure"),
+            type_: READ_FIELD,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: &raw mut f as *mut i8,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Import"),
+            path: c"_door".as_ptr().cast_mut(),
+            label: wide_ptr!("Door width"),
+            type_: READ_FIELD,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: &raw mut d as *mut i8,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Import"),
+            path: c"settings".as_ptr().cast_mut(),
+            label: wide_ptr!("Default settings"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Import"),
+            path: c"walls".as_ptr().cast_mut(),
+            label: &raw mut types as *mut u16,
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Import"),
+            path: c"layers".as_ptr().cast_mut(),
+            label: &raw mut sets as *mut u16,
+            type_: CHECK_BOX,
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Import"),
+            path: c"_replace".as_ptr().cast_mut(),
+            label: wide_ptr!("Matching names"),
+            type_: READ_FIELD,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: c"Replace definitions and keep links.".as_ptr().cast_mut(),
+            ..zeroed()
+        },
+        Setting {
+            page: wide_ptr!("Import"),
+            path: c"_history".as_ptr().cast_mut(),
+            label: wide_ptr!("Undo"),
+            type_: READ_FIELD,
+            initial: 0.0f64,
+            min: 0.0f64,
+            max: 0.0f64,
+            options: c"Layer sets stay in place after Undo.".as_ptr().cast_mut(),
+            ..zeroed()
+        },
+    ];
+    let mut ui: Inspector = Inspector {
+        title: wide_ptr!("Import Settings"),
+        target: pick,
+        fields: &raw mut fields as *mut Setting,
+        count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
+        owner: owner,
+        ..zeroed()
+    };
+    if inspect_settings(&raw mut ui) {
+        let config: bool = option(pick, c"settings".as_ptr().cast_mut(), true);
+        let walls: bool = option(pick, c"walls".as_ptr().cast_mut(), true);
+        let layers: bool = flag(pick, c"layers".as_ptr().cast_mut());
+        if (config as i32) != 0 || (walls as i32) != 0 || (layers as i32) != 0 {
+            if import_settings(plan(), p, config, walls, layers) {
+                changed(true);
+            } else {
+                notice(wide_ptr!("Import would exceed 256 wall types or 999 saved views. No settings were changed."));
+            }
+        }
+    }
+    drop(pick);
+}
+
+unsafe fn confirm_save_defaults(owner: *mut c_void, p: *mut Json, import: bool) -> bool {
+    let mut prompt: [u16; 512] = [0; 512];
+    let mut date: [u16; 32] = [0; 32];
+    let mut height: [u16; 64] = [0; 64];
+    let mut depth: [u16; 64] = [0; 64];
+    let mine: *mut Json = get(app.templates, system_of(p));
+    let mut value: [i8; 64] = [0; 64];
+    plan_length(
+        &raw mut value as *mut i8,
+        num(settings(p), c"ceilingHeight".as_ptr().cast_mut()),
+        p,
+    );
+    wide(&raw mut height as *mut u16, 64, &raw mut value as *mut i8);
+    plan_length(
+        &raw mut value as *mut i8,
+        num(settings(p), c"floorThickness".as_ptr().cast_mut()),
+        p,
+    );
+    wide(&raw mut depth as *mut u16, 64, &raw mut value as *mut i8);
+    wide(
+        &raw mut date as *mut u16,
+        ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
+        text(mine, c"saved".as_ptr().cast_mut()),
+    );
+    (*(&raw mut date as *mut u16).offset(10isize)) = 0u16;
+    swprintf(  &raw mut prompt  as *mut u16 , (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls My Defaults for %ls plans%ls%ls?\n\nCeiling height %ls\nFloor structure %ls\n%d wall types, location and plan settings"),  if ! mine .is_null() { wide_ptr!("Replace") } else { (if  (import as i32) != 0  { wide_ptr!("Import") } else { wide_ptr!("Save") }) } ,  if  (metric_plan(p) as i32) != 0  { wide_ptr!("metric") } else { wide_ptr!("U.S.") } ,  if  ( *( &raw mut date  as *mut u16)  as i32) != 0  { wide_ptr!(" saved on ") } else { wide_ptr!("") } ,   &raw mut date  as *mut u16 ,   &raw mut height  as *mut u16 ,   &raw mut depth  as *mut u16 , count(get(p, c"wallTypes".as_ptr().cast_mut())));
+    if native_prompt(
+        owner,
+        &raw mut prompt as *mut u16,
+        if (import as i32) != 0 {
+            wide_ptr!("Import My Defaults")
+        } else {
+            wide_ptr!("Save My Defaults")
+        },
+        (1 | 32) as u32,
+    ) != 1
+    {
+        return false;
+    }
+    if save_defaults(p) {
+        return true;
+    }
+    template_error();
+    return false;
+}
+
+const IMPORT_TEMPLATE: i32 = 0;
+const IMPORT_MINE: i32 = 1;
+const IMPORT_SETTINGS_FILE: i32 = 2;
+const IMPORT_US: i32 = 3;
+const IMPORT_METRIC: i32 = 4;
+unsafe fn read_template(owner: *mut c_void, mode: i32) -> *mut Json {
+    let path: *mut u16 = select_path(
+        false,
+        wide_ptr!("house"),
+        &raw mut template_filter as *mut u16,
+    );
+    if path.is_null() {
+        return null_mut::<Json>();
+    }
+    let mut d: Document = zeroed::<Document>();
+    let p: *mut Json = read_plan(path);
+    let info: *mut Json = get(p, c"templateInfo".as_ptr().cast_mut());
+    let mut base: [i8; 1024] = [0; 1024];
+    base_name(path, &raw mut base as *mut i8);
+    free(path as *mut c_void);
+    if (is(
+        info,
+        c"units".as_ptr().cast_mut(),
+        c"metric".as_ptr().cast_mut(),
+    ) as i32)
+        != 0
+        || (is(
+            info,
+            c"units".as_ptr().cast_mut(),
+            c"imperial".as_ptr().cast_mut(),
+        ) as i32)
+            != 0
+    {
+        setstr(
+            p,
+            c"units".as_ptr().cast_mut(),
+            text(info, c"units".as_ptr().cast_mut()),
+        );
+    }
+    if !load_doc(&raw mut d, p) {
+        notice(wide_ptr!("Choose a valid Open Architect plan or template."));
+        return null_mut::<Json>();
+    }
+    let mut added: *mut Json = null_mut::<Json>();
+    if (mode == IMPORT_METRIC || mode == IMPORT_US)
+        && (metric_plan(p) as i32) != ((mode == IMPORT_METRIC) as i32)
+    {
+        native_prompt(
+            owner,
+            if mode == IMPORT_METRIC {
+                wide_ptr!("Choose a metric template for metric plans.")
+            } else {
+                wide_ptr!("Choose a U.S. template for U.S. plans.")
+            },
+            wide_ptr!("Plan Templates"),
+            (0 | 64) as u32,
+        );
+    } else if mode == IMPORT_SETTINGS_FILE {
+        import_options(owner, p);
+    } else if mode == IMPORT_MINE {
+        confirm_save_defaults(owner, p, true);
+    } else {
+        let mut name: [i8; 1024] = [0; 1024];
+        let mut candidate: [i8; 1100] = [0; 1100];
+        simplify_name(
+            &raw mut name as *mut i8,
+            if (*text(info, c"name".as_ptr().cast_mut()) as i32) != 0 {
+                text(info, c"name".as_ptr().cast_mut())
+            } else {
+                (&raw mut base as *mut i8)
+            },
+        );
+        if (*(&raw mut name as *mut i8)) == 0 {
+            strcpy(
+                &raw mut name as *mut i8,
+                c"Imported Template".as_ptr().cast_mut(),
+            );
+        }
+        strcpy(&raw mut candidate as *mut i8, &raw mut name as *mut i8);
+        let items: *mut Json = get(app.templates, c"items".as_ptr().cast_mut());
+        let mut twin: *mut Json = (if mode == IMPORT_TEMPLATE {
+            null_mut::<Json>()
+        } else {
+            same_name(items, &raw mut candidate as *mut i8)
+        });
+        if !twin.is_null()
+            && ((flag(twin, c"defaultsOnly".as_ptr().cast_mut()) as i32) != 0
+                || (metric_plan(get(twin, c"plan".as_ptr().cast_mut())) as i32)
+                    != (metric_plan(p) as i32))
+        {
+            twin = null_mut::<Json>();
+        }
+        if !twin.is_null()
+            && native_prompt(
+                owner,
+                wide_ptr!("Replace the existing template of this name with the selected file?"),
+                wide_ptr!("Plan Templates"),
+                ((4 | 256) | 32) as u32,
+            ) != 6
+        {
+            release_doc(&raw mut d);
+            return null_mut::<Json>();
+        }
+        {
+            let mut i: i32 = 2;
+            while twin.is_null() && !same_name(items, &raw mut candidate as *mut i8).is_null() {
+                {
+                    let mut suffix: [i8; 24] = [0; 24];
+                    snprintf(
+                        &raw mut suffix as *mut i8,
+                        size_of::<[i8; 24]>(),
+                        c" (%d)".as_ptr().cast_mut(),
+                        i,
+                    );
+                    let mut keep: usize = 1023usize - strlen(&raw mut suffix as *mut i8);
+                    if strlen(&raw mut name as *mut i8) > keep {
+                        while keep != 0
+                            && (((*(&raw mut name as *mut i8).offset(keep as isize) as u8) as i32)
+                                & 192)
+                                == 128
+                        {
+                            keep -= 1;
+                        }
+                        (*(&raw mut name as *mut i8).offset(keep as isize)) = 0 as i8;
+                    }
+                    snprintf(
+                        &raw mut candidate as *mut i8,
+                        size_of::<[i8; 1100]>(),
+                        c"%s%s".as_ptr().cast_mut(),
+                        &raw mut name as *mut i8,
+                        &raw mut suffix as *mut i8,
+                    );
+                }
+                i += 1;
+            }
+        }
+        if store_entry(
+            p,
+            &raw mut candidate as *mut i8,
+            text(info, c"description".as_ptr().cast_mut()),
+            false,
+            twin,
+        ) {
+            added = same_name(
+                get(app.templates, c"items".as_ptr().cast_mut()),
+                &raw mut candidate as *mut i8,
+            );
+        } else {
+            template_error();
+        }
+    }
+    release_doc(&raw mut d);
+    return added;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn template_file(t: *mut Json, defaults: bool) -> *mut Json {
+    let source: *mut Json = get(t, c"plan".as_ptr().cast_mut());
+    let p: *mut Json = template_copy(source, defaults);
+    if p.is_null() {
+        return null_mut::<Json>();
+    }
+    let info: *mut Json = put(p, c"templateInfo".as_ptr().cast_mut(), node(OBJECT));
+    setstr(
+        info,
+        c"kind".as_ptr().cast_mut(),
+        if (defaults as i32) != 0 {
+            c"defaults".as_ptr().cast_mut()
+        } else {
+            c"template".as_ptr().cast_mut()
+        },
+    );
+    setstr(info, c"units".as_ptr().cast_mut(), system_of(p));
+    setstr(
+        info,
+        c"name".as_ptr().cast_mut(),
+        text(t, c"name".as_ptr().cast_mut()),
+    );
+    setstr(
+        info,
+        c"description".as_ptr().cast_mut(),
+        text(t, c"description".as_ptr().cast_mut()),
+    );
+    let mut iso: [i8; 32] = [0; 32];
+    timestamp(&raw mut iso as *mut i8);
+    setstr(
+        info,
+        c"created".as_ptr().cast_mut(),
+        if (*text(t, c"created".as_ptr().cast_mut()) as i32) != 0 {
+            text(t, c"created".as_ptr().cast_mut())
+        } else {
+            (&raw mut iso as *mut i8)
+        },
+    );
+    return p;
+}
+
+unsafe fn export_template(t: *mut Json, defaults: bool) {
+    let path: *mut u16 = file_buffer();
+    export_filename(
+        path,
+        text(t, c"name".as_ptr().cast_mut()),
+        c"".as_ptr().cast_mut(),
+        wide_ptr!(".house"),
+    );
+    if select_file(
+        path,
+        true,
+        wide_ptr!("house"),
+        &raw mut template_filter as *mut u16,
+    ) {
+        if !plan_target(path) || _wcsicmp(path, &raw mut app.path as *mut u16) == 0 {
+            notice(wide_ptr!("Choose a separate .house file for the template."));
+        } else {
+            let file: *mut Json = template_file(t, defaults);
+            if file.is_null()
+                || !save_bounded_json(path, file, (32u32 * 1024u32 * 1024u32) as usize)
+            {
+                notice(wide_ptr!("The file could not be written."));
+            }
+            drop(file);
+        }
+    }
+    free(path as *mut c_void);
+}
+
+unsafe fn export_defaults(saved: bool, metric: bool) {
+    let t: *mut Json = node(OBJECT);
+    let source: *mut Json = if (saved as i32) != 0 {
+        copy(blank(metric))
+    } else {
+        copy(plan())
+    };
+    if saved {
+        let mine: *mut Json = get(
+            app.templates,
+            if (metric as i32) != 0 {
+                c"metric".as_ptr().cast_mut()
+            } else {
+                c"imperial".as_ptr().cast_mut()
+            },
+        );
+        if mine.is_null() {
+            drop(source);
+            drop(t);
+            return;
+        }
+        put(
+            source,
+            c"settings".as_ptr().cast_mut(),
+            copy(settings(mine)),
+        );
+        if !get(mine, c"wallTypes".as_ptr().cast_mut()).is_null() {
+            put(
+                source,
+                c"wallTypes".as_ptr().cast_mut(),
+                copy(get(mine, c"wallTypes".as_ptr().cast_mut())),
+            );
+        }
+        setstr(
+            t,
+            c"created".as_ptr().cast_mut(),
+            text(mine, c"saved".as_ptr().cast_mut()),
+        );
+        setstr(
+            t,
+            c"name".as_ptr().cast_mut(),
+            if (metric as i32) != 0 {
+                c"My Defaults (Metric)".as_ptr().cast_mut()
+            } else {
+                c"My Defaults (U.S.)".as_ptr().cast_mut()
+            },
+        );
+    } else {
+        setstr(
+            t,
+            c"name".as_ptr().cast_mut(),
+            c"Current Plan Defaults".as_ptr().cast_mut(),
+        );
+    }
+    put(t, c"plan".as_ptr().cast_mut(), source);
+    export_template(t, true);
+    drop(t);
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TemplatePreview {
+    pub plan: *mut Json,
+    pub main: *mut Json,
+    pub site: *mut Json,
+    pub rooms: Faces,
+    pub area: Bounds,
+    pub corners: *mut [V; 4],
+    pub floors: i32,
+    pub living: f64,
+    pub garage: f64,
+}
+unsafe fn floor_wall(w: *mut Json, l: *mut Json) -> bool {
+    return !l.is_null()
+        && (is(w, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
+        && !flag(w, c"foundationAuto".as_ptr().cast_mut())
+        && !is(
+            w,
+            c"kind".as_ptr().cast_mut(),
+            c"foundation".as_ptr().cast_mut(),
+        );
+}
+
+unsafe fn plant_radius(o: *mut Json, site: *mut Json) -> f64 {
+    if site.is_null()
+        || !is(o, c"levelId".as_ptr().cast_mut(), id(site))
+        || get(
+            get(
+                get(app.lib.data, c"items".as_ptr().cast_mut()),
+                text(o, c"catalogId".as_ptr().cast_mut()),
+            ),
+            c"plant".as_ptr().cast_mut(),
+        )
+        .is_null()
+    {
+        return 0.0f64;
+    }
+    return fmax(
+        num(o, c"width".as_ptr().cast_mut()),
+        num(o, c"depth".as_ptr().cast_mut()),
+    ) / 2.0f64;
+}
+
+static mut site_groups: [*mut i8; 4] = unsafe {
+    [
+        c"terrain".as_ptr().cast_mut(),
+        c"paved".as_ptr().cast_mut(),
+        c"propertyLines".as_ptr().cast_mut(),
+        c"fences".as_ptr().cast_mut(),
+    ]
+};
+unsafe fn preview_path(p: *mut Json, group: i32, i: i32) -> *mut Json {
+    if group == 0 {
+        return copy(get(
+            get(p, c"terrain".as_ptr().cast_mut()),
+            c"perimeter".as_ptr().cast_mut(),
+        ));
+    }
+    let obj: *mut Json = at(
+        get(
+            p,
+            *(&raw mut site_groups as *mut *mut i8).offset(group as isize),
+        ),
+        i,
+    );
+    return if group == 1 {
+        site_polygon(obj)
+    } else {
+        site_path(obj, flag(obj, c"closed".as_ptr().cast_mut()))
+    };
+}
+
+unsafe fn preview_template(v0: *mut TemplatePreview, p: *mut Json) {
+    free_faces(&raw mut (*v0).rooms);
+    free((*v0).corners as *mut c_void);
+    (*v0) = TemplatePreview {
+        plan: p,
+        ..zeroed()
+    };
+    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
+    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
+    {
+        let mut i: i32 = 0;
+        'cycle1: while i < count(levels) {
+            {
+                let l: *mut Json = at(levels, i);
+                if (*v0).site.is_null()
+                    || ((is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut()) as i32)
+                        != 0
+                        && !is(
+                            (*v0).site,
+                            c"kind".as_ptr().cast_mut(),
+                            c"floor".as_ptr().cast_mut(),
+                        ))
+                {
+                    (*v0).site = l;
+                }
+                let mut found: bool = false;
+                {
+                    let mut j: i32 = 0;
+                    'cycle2: while j < count(walls) {
+                        if floor_wall(at(walls, j), l) {
+                            found = true;
+                            break 'cycle2;
+                        }
+                        j += 1;
+                    }
+                }
+                if !found {
+                    {
+                        i += 1;
+                        continue 'cycle1;
+                    }
+                }
+                (*v0).floors += 1;
+                let mut f: Faces = detect(p, id(l));
+                {
+                    let mut k: i32 = 0;
+                    'cycle3: while k < f.n {
+                        {
+                            let tag: *mut Json = (*f.room.offset(k as isize)).tag;
+                            let kind: *mut i8 = room_kind(app.lib, p, tag);
+                            if strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0 {
+                                {
+                                    k += 1;
+                                    continue 'cycle3;
+                                }
+                            }
+                            if room_living(p, &raw mut f, k, l) {
+                                (*v0).living += (*f.room.offset(k as isize)).standard_area;
+                            } else if strcmp(kind, c"garage".as_ptr().cast_mut()) == 0 {
+                                (*v0).garage += (*f.room.offset(k as isize)).standard_area;
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                if (*v0).main.is_null()
+                    || ((is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut()) as i32)
+                        != 0
+                        && !is(
+                            (*v0).main,
+                            c"kind".as_ptr().cast_mut(),
+                            c"floor".as_ptr().cast_mut(),
+                        ))
+                {
+                    free_faces(&raw mut (*v0).rooms);
+                    (*v0).rooms = f;
+                    (*v0).main = l;
+                } else {
+                    free_faces(&raw mut f);
+                }
+            }
+            i += 1;
+        }
+    }
+    if count(walls) != 0 {
+        (*v0).corners = (resize(
+            null_mut::<c_void>(),
+            ((count(walls) as usize) * size_of::<[V; 4]>()),
+        ) as *mut [V; 4]);
+    }
+    {
+        let mut i: i32 = 0;
+        'cycle4: while i < count(walls) {
+            {
+                let w: *mut Json = at(walls, i);
+                if !floor_wall(w, (*v0).main) {
+                    {
+                        i += 1;
+                        continue 'cycle4;
+                    }
+                }
+                let q: *mut V = (*v0).corners.offset(i as isize) as *mut V;
+                outline(walls, w, q);
+                {
+                    let mut k: i32 = 0;
+                    while k < 4 {
+                        include(&raw mut (*v0).area, *q.offset(k as isize));
+                        k += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    {
+        let mut k: i32 = 0;
+        while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
+            {
+                let n: i32 = if k != 0 {
+                    count(get(
+                        p,
+                        *(&raw mut site_groups as *mut *mut i8).offset(k as isize),
+                    ))
+                } else {
+                    1
+                };
+                {
+                    let mut i: i32 = 0;
+                    while i < n {
+                        {
+                            let path: *mut Json = preview_path(p, k, i);
+                            {
+                                let mut j: i32 = 0;
+                                while j < count(path) {
+                                    include(&raw mut (*v0).area, xy(at(path, j)));
+                                    j += 1;
+                                }
+                            }
+                            drop(path);
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            k += 1;
+        }
+    }
+    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
+    {
+        let mut i: i32 = 0;
+        while i < count(objects) {
+            {
+                let o: *mut Json = at(objects, i);
+                let radius: f64 = plant_radius(o, (*v0).site);
+                if radius > 0.0f64 {
+                    include(&raw mut (*v0).area, sub(xy(o), v(radius, radius)));
+                    include(&raw mut (*v0).area, add(xy(o), v(radius, radius)));
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Thumbnail {
+    pub dc: *mut c_void,
+    pub origin: V,
+    pub center: V,
+    pub zoom: f64,
+}
+unsafe fn thumb_pixel(t: Thumbnail, p: V) -> tagPOINT {
+    let q: V = add(t.center, mul(sub(p, t.origin), t.zoom));
+    return tagPOINT {
+        x: round(clamp(q.x, -100000i32 as f64, 100000.0f64)) as i32,
+        y: round(clamp(q.y, -100000i32 as f64, 100000.0f64)) as i32,
+    };
+}
+
+unsafe fn thumb_shape(
+    t: Thumbnail,
+    points: *mut V,
+    path: *mut Json,
+    n: i32,
+    color: u32,
+    line: bool,
+    closed: bool,
+) {
+    if n < 2 {
+        return;
+    }
+    let mut local: [tagPOINT; 8] = [zeroed::<tagPOINT>(); 8];
+    let q: *mut tagPOINT = ((if n <= 7 {
+        ((&raw mut local as *mut tagPOINT) as *mut c_void)
+    } else {
+        resize(
+            null_mut::<c_void>(),
+            (((n as usize) + 1usize) * size_of::<tagPOINT>()),
+        )
+    }) as *mut tagPOINT);
+    {
+        let mut i: i32 = 0;
+        while i < n {
+            (*q.offset(i as isize)) = thumb_pixel(
+                t,
+                if !points.is_null() {
+                    (*points.offset(i as isize))
+                } else {
+                    xy(at(path, i))
+                },
+            );
+            i += 1;
+        }
+    }
+    SetDCPenColor(t.dc, color);
+    SetDCBrushColor(t.dc, color);
+    if line {
+        (*q.offset(n as isize)) = *q.offset(0isize);
+        Polyline(t.dc, q, n + (closed as i32));
+    } else {
+        Polygon(t.dc, q, n);
+    }
+    if q != (&raw mut local as *mut tagPOINT) {
+        free(q as *mut c_void);
+    }
+}
+
+unsafe fn paint_template(dc: *mut c_void, mut r: tagRECT, v0: *mut TemplatePreview) {
+    let saved: i32 = SaveDC(dc);
+    let width: i32 = r.right - r.left;
+    let height: i32 = r.bottom - r.top;
+    if saved == 0 {
+        return;
+    }
+    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+    SelectObject(dc, GetStockObject(18));
+    SelectObject(dc, GetStockObject(19));
+    let paper_local: u32 =
+        ((((252u8 as i32) | (((251u8 as u16) as i32) << 8)) as u32) | ((248u8 as u32) << 16));
+    SetDCBrushColor(dc, paper_local);
+    FillRect(dc, &raw mut r, GetStockObject(18));
+    let b: Bounds = (*v0).area;
+    let p: *mut Json = (*v0).plan;
+    if !b.valid || width <= 0 || height <= 0 {
+        SetDCPenColor(
+            dc,
+            ((((231u8 as i32) | (((227u8 as u16) as i32) << 8)) as u32) | ((218u8 as u32) << 16)),
+        );
+        {
+            let mut i: i32 = r.left + 12;
+            while i < r.right {
+                {
+                    MoveToEx(dc, i, r.top, null_mut::<tagPOINT>());
+                    LineTo(dc, i, r.bottom);
+                }
+                i += 12;
+            }
+        }
+        {
+            let mut i: i32 = r.top + 12;
+            while i < r.bottom {
+                {
+                    MoveToEx(dc, r.left, i, null_mut::<tagPOINT>());
+                    LineTo(dc, r.right, i);
+                }
+                i += 12;
+            }
+        }
+        SetBkMode(dc, 1);
+        SetTextColor(
+            dc,
+            ((((76u8 as i32) | (((73u8 as u16) as i32) << 8)) as u32) | ((68u8 as u32) << 16)),
+        );
+        DrawTextW(
+            dc,
+            if !p.is_null() {
+                (if (metric_plan(p) as i32) != 0 {
+                    wide_ptr!("Empty metric plan")
+                } else {
+                    wide_ptr!("Empty U.S. plan")
+                })
+            } else {
+                wide_ptr!("No preview")
+            },
+            -1i32,
+            &raw mut r,
+            ((1 | 4) | 32) as u32,
+        );
+        RestoreDC(dc, saved);
+        return;
+    }
+    let extent: V = sub(b.hi, b.lo);
+    let t: Thumbnail = Thumbnail {
+        dc: dc,
+        origin: mul(add(b.lo, b.hi), 0.5f64),
+        center: v(
+            ((r.left + r.right) as f64) * 0.5f64,
+            ((r.top + r.bottom) as f64) * 0.5f64,
+        ),
+        zoom: fmin(
+            (width as f64) / fmax(1.0f64, extent.x),
+            (height as f64) / fmax(1.0f64, extent.y),
+        ) * 0.86f64,
+    };
+    let mut site: [u32; 4] = [
+        ((((230u8 as i32) | (((239u8 as u16) as i32) << 8)) as u32) | ((220u8 as u32) << 16)),
+        ((((217u8 as i32) | (((214u8 as u16) as i32) << 8)) as u32) | ((207u8 as u32) << 16)),
+        ((((176u8 as i32) | (((80u8 as u16) as i32) << 8)) as u32) | ((60u8 as u32) << 16)),
+        ((((138u8 as i32) | (((122u8 as u16) as i32) << 8)) as u32) | ((98u8 as u32) << 16)),
+    ];
+    {
+        let mut k: i32 = 0;
+        while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
+            {
+                let objects: *mut Json = get(
+                    p,
+                    *(&raw mut site_groups as *mut *mut i8).offset(k as isize),
+                );
+                let n: i32 = if k != 0 { count(objects) } else { 1 };
+                let dash: *mut c_void = (if k == 2 {
+                    CreatePen(3, 1, *(&raw mut site as *mut u32).offset(k as isize))
+                } else {
+                    null_mut::<c_void>()
+                });
+                if !dash.is_null() {
+                    SelectObject(dc, dash);
+                    SetBkMode(dc, 1);
+                }
+                {
+                    let mut i: i32 = 0;
+                    while i < n {
+                        {
+                            let path: *mut Json = preview_path(p, k, i);
+                            thumb_shape(
+                                t,
+                                null_mut::<V>(),
+                                path,
+                                count(path),
+                                *(&raw mut site as *mut u32).offset(k as isize),
+                                k >= 2,
+                                flag(at(objects, i), c"closed".as_ptr().cast_mut()),
+                            );
+                            drop(path);
+                        }
+                        i += 1;
+                    }
+                }
+                if !dash.is_null() {
+                    SelectObject(dc, GetStockObject(19));
+                    DeleteObject(dash);
+                }
+            }
+            k += 1;
+        }
+    }
+    {
+        let mut i: i32 = 0;
+        while i < (*v0).rooms.n {
+            {
+                let room: *mut Room = (*v0).rooms.room.offset(i as isize);
+                thumb_shape(
+                    t,
+                    (*room).p,
+                    null_mut::<Json>(),
+                    (*room).n,
+                    ((((241u8 as i32) | (((233u8 as u16) as i32) << 8)) as u32)
+                        | ((218u8 as u32) << 16)),
+                    false,
+                    true,
+                );
+            }
+            i += 1;
+        }
+    }
+    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
+    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
+    {
+        let mut i: i32 = 0;
+        while i < count(walls) {
+            {
+                let w: *mut Json = at(walls, i);
+                if (floor_wall(w, (*v0).main) as i32) != 0
+                    && !is(
+                        w,
+                        c"kind".as_ptr().cast_mut(),
+                        c"divider".as_ptr().cast_mut(),
+                    )
+                    && !is(
+                        w,
+                        c"kind".as_ptr().cast_mut(),
+                        c"railing".as_ptr().cast_mut(),
+                    )
+                    && !is(
+                        w,
+                        c"kind".as_ptr().cast_mut(),
+                        c"deck-railing".as_ptr().cast_mut(),
+                    )
+                {
+                    thumb_shape(
+                        t,
+                        (*v0).corners.offset(i as isize) as *mut V,
+                        null_mut::<Json>(),
+                        4,
+                        ((((52u8 as i32) | (((50u8 as u16) as i32) << 8)) as u32)
+                            | ((45u8 as u32) << 16)),
+                        false,
+                        true,
+                    );
+                }
+            }
+            i += 1;
+        }
+    }
+    {
+        let mut i: i32 = 0;
+        'cycle7: while i < count(ops) {
+            {
+                let op: *mut Json = at(ops, i);
+                let w: *mut Json = host(p, op);
+                if !floor_wall(w, (*v0).main) {
+                    {
+                        i += 1;
+                        continue 'cycle7;
+                    }
+                }
+                let x: f64 = num(op, c"offset".as_ptr().cast_mut());
+                let width0: f64 = num(op, c"width".as_ptr().cast_mut()) / 2.0f64;
+                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                section_corners(
+                    p,
+                    w,
+                    WALL_UPPER,
+                    x - width0,
+                    x + width0,
+                    &raw mut q as *mut V,
+                );
+                thumb_shape(
+                    t,
+                    &raw mut q as *mut V,
+                    null_mut::<Json>(),
+                    4,
+                    (if (is(
+                        op,
+                        c"kind".as_ptr().cast_mut(),
+                        c"window".as_ptr().cast_mut(),
+                    ) as i32)
+                        != 0
+                    {
+                        ((((169u8 as i32) | (((212u8 as u16) as i32) << 8)) as u32)
+                            | ((239u8 as u32) << 16))
+                    } else {
+                        paper_local
+                    }),
+                    false,
+                    true,
+                );
+            }
+            i += 1;
+        }
+    }
+    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
+    SetDCPenColor(
+        dc,
+        ((((79u8 as i32) | (((125u8 as u16) as i32) << 8)) as u32) | ((58u8 as u32) << 16)),
+    );
+    SetDCBrushColor(
+        dc,
+        ((((127u8 as i32) | (((174u8 as u16) as i32) << 8)) as u32) | ((99u8 as u32) << 16)),
+    );
+    {
+        let mut i: i32 = 0;
+        'cycle8: while i < count(objects) {
+            {
+                let o: *mut Json = at(objects, i);
+                let radius: f64 = plant_radius(o, (*v0).site);
+                if radius <= 0.0f64 {
+                    {
+                        i += 1;
+                        continue 'cycle8;
+                    }
+                }
+                let k: i32 = round(clamp(radius * t.zoom, 2.0f64, 100000.0f64)) as i32;
+                let at0: tagPOINT = thumb_pixel(t, xy(o));
+                Ellipse(dc, at0.x - k, at0.y - k, at0.x + k, at0.y + k);
+            }
+            i += 1;
+        }
+    }
+    RestoreDC(dc, saved);
+}
+
+unsafe fn forget_defaults(h: *mut c_void, metric: bool) {
+    if native_prompt(
+        h,
+        wide_ptr!("Forget saved defaults for this unit system?"),
+        wide_ptr!("My Defaults"),
+        ((4 | 32) | 256) as u32,
+    ) != 6
+    {
+        return;
+    }
+    let next: *mut Json = copy(app.templates);
+    unset(
+        next,
+        if (metric as i32) != 0 {
+            c"metric".as_ptr().cast_mut()
+        } else {
+            c"imperial".as_ptr().cast_mut()
+        },
+    );
+    if !store_templates(next) {
+        template_error();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn template_preferences_edit(
+    h: *mut c_void,
+    changes: *mut Json,
+    lists: *mut *mut Json,
+) {
+    let action: *mut i8 = if (flag(changes, c"_browseUS".as_ptr().cast_mut()) as i32) != 0 {
+        c"US".as_ptr().cast_mut()
+    } else {
+        (if (flag(changes, c"_browseMetric".as_ptr().cast_mut()) as i32) != 0 {
+            c"metric".as_ptr().cast_mut()
+        } else {
+            c"".as_ptr().cast_mut()
+        })
+    };
+    if (*action) != 0 {
+        let metric: bool = strcmp(action, c"metric".as_ptr().cast_mut()) == 0;
+        let added: *mut Json = read_template(
+            h,
+            if (metric as i32) != 0 {
+                IMPORT_METRIC
+            } else {
+                IMPORT_US
+            },
+        );
+        if !added.is_null() {
+            let key: *mut i8 = default_key(metric);
+            let list: *mut Json = *lists.offset(metric as isize);
+            if find_id(list, id(added)).is_null() {
+                setstr(
+                    list_row(
+                        list,
+                        text(added, c"name".as_ptr().cast_mut()),
+                        null_mut::<i8>(),
+                    ),
+                    c"id".as_ptr().cast_mut(),
+                    id(added),
+                );
+            }
+            setstr(changes, key, id(added));
+            refresh_inspector_field(h, key);
+        }
+    }
+    let metric: bool = is(
+        if !get(changes, c"newPlanUnits".as_ptr().cast_mut()).is_null() {
+            changes
+        } else {
+            app.prefs
+        },
+        c"newPlanUnits".as_ptr().cast_mut(),
+        c"metric".as_ptr().cast_mut(),
+    );
+    let key: *mut i8 = if (metric as i32) != 0 {
+        c"metric".as_ptr().cast_mut()
+    } else {
+        c"imperial".as_ptr().cast_mut()
+    };
+    if flag(changes, c"_importMine".as_ptr().cast_mut()) {
+        read_template(h, IMPORT_MINE);
+    }
+    if !get(app.templates, key).is_null() {
+        if flag(changes, c"_exportMine".as_ptr().cast_mut()) {
+            export_defaults(true, metric);
+        }
+        if flag(changes, c"_forgetMine".as_ptr().cast_mut()) {
+            forget_defaults(h, metric);
+        }
+    }
+    let mine: *mut Json = get(app.templates, key);
+    let mut info: [i8; 144] = [0; 144];
+    format_utf8!(
+        ((&raw mut info) as *mut i8),
+        size_of::<[i8; 144]>(),
+        c"%s plans (%s%.10s)".as_ptr().cast_mut(),
+        (if ((metric as i32) != 0) {
+            c"Metric".as_ptr().cast_mut()
+        } else {
+            c"U.S.".as_ptr().cast_mut()
+        }),
+        (if !(mine).is_null() {
+            c"saved ".as_ptr().cast_mut()
+        } else {
+            c"none saved".as_ptr().cast_mut()
+        }),
+        text(mine, c"saved".as_ptr().cast_mut())
+    );
+    setstr(
+        changes,
+        c"_savedDefaults".as_ptr().cast_mut(),
+        &raw mut info as *mut i8,
+    );
+    refresh_inspector_field(h, c"_savedDefaults".as_ptr().cast_mut());
+    enable_inspector_field(
+        h,
+        c"_exportMine".as_ptr().cast_mut(),
+        (mine != (null_mut::<c_void>() as *mut Json)),
+    );
+    enable_inspector_field(
+        h,
+        c"_forgetMine".as_ptr().cast_mut(),
+        (mine != (null_mut::<c_void>() as *mut Json)),
+    );
+}
+
+unsafe fn manage_defaults(h: *mut c_void, metric: bool) {
+    let key: *mut i8 = if (metric as i32) != 0 {
+        c"metric".as_ptr().cast_mut()
+    } else {
+        c"imperial".as_ptr().cast_mut()
+    };
+    let mine: *mut Json = get(app.templates, key);
+    let rows: *mut Json = node(ARRAY);
+    list_row(
+        rows,
+        c"Save current settings as My Defaults..."
+            .as_ptr()
+            .cast_mut(),
+        if (metric_plan(plan()) as i32) != 0 {
+            c"Save the open metric plan's settings and wall types."
+                .as_ptr()
+                .cast_mut()
+        } else {
+            c"Save the open U.S. plan's settings and wall types."
+                .as_ptr()
+                .cast_mut()
+        },
+    );
+    list_row(
+        rows,
+        c"Import My Defaults...".as_ptr().cast_mut(),
+        c"Read a plan or defaults file from another computer."
+            .as_ptr()
+            .cast_mut(),
+    );
+    list_row(
+        rows,
+        c"Export current settings...".as_ptr().cast_mut(),
+        if (metric_plan(plan()) as i32) != 0 {
+            c"Save the metric settings without the drawing."
+                .as_ptr()
+                .cast_mut()
+        } else {
+            c"Save the U.S. settings without the drawing."
+                .as_ptr()
+                .cast_mut()
+        },
+    );
+    list_row(
+        rows,
+        c"Reset plan to factory settings...".as_ptr().cast_mut(),
+        c"Keep the drawing and restore the original settings for this plan's units."
+            .as_ptr()
+            .cast_mut(),
+    );
+    if !mine.is_null() {
+        list_row(
+            rows,
+            c"Export My Defaults...".as_ptr().cast_mut(),
+            text(mine, c"saved".as_ptr().cast_mut()),
+        );
+        list_row(
+            rows,
+            c"Forget My Defaults...".as_ptr().cast_mut(),
+            text(mine, c"saved".as_ptr().cast_mut()),
+        );
+        if (metric_plan(plan()) as i32) == (metric as i32) {
+            list_row(
+                rows,
+                c"Apply My Defaults to this plan".as_ptr().cast_mut(),
+                c"Keep the current drawing. Undo restores the previous settings."
+                    .as_ptr()
+                    .cast_mut(),
+            );
+        }
+    }
+    let choice: i32 = choose_item(
+        h,
+        if (metric as i32) != 0 {
+            wide_ptr!("My Defaults (Metric)")
+        } else {
+            wide_ptr!("My Defaults (U.S.)")
+        },
+        rows,
+        0,
+        wide_ptr!("Continue"),
+    );
+    drop(rows);
+    if  choice == 0  {
+confirm_save_defaults(h, plan(), false);
+}
+else if  choice == 1  {
+read_template(h, IMPORT_MINE);
+}
+else if  choice == 2  {
+export_defaults(false, metric);
+}
+else if   choice == 3  &&  native_prompt(h, wide_ptr!("Restore factory defaults for this plan's units? Existing objects will stay in the plan."), wide_ptr!("Default Settings"),  ((4 | 32) | 256) as u32 ) == 6   {
+changed(reset_plan_settings(plan(), false));
+}
+else if  choice == 4  {
+export_defaults(true, metric);
+}
+else if  choice == 5  {
+forget_defaults(h, metric);
+}
+else if   choice == 6  &&  (reset_plan_settings(plan(), true) as i32) != 0   {
+changed(true);
+}
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TemplateDialog {
+    pub layout: DialogLayout,
+    pub preview: TemplatePreview,
+    pub drawing: Document,
+    pub result: *mut Json,
+    pub use_mine: bool,
+    pub make_default: bool,
+}
+unsafe fn template_at(i: i32) -> *mut Json {
+    let built: *mut Json = get(app.lib.data, c"templates".as_ptr().cast_mut());
+    return if i < count(built) {
+        at(built, i)
+    } else {
+        at(
+            get(app.templates, c"items".as_ptr().cast_mut()),
+            i - count(built),
+        )
+    };
+}
+
+unsafe fn selected_template(h: *mut c_void) -> *mut Json {
+    let i: i32 = SendDlgItemMessageW(h, 11, 392u32, 0u64, 0i64) as i32;
+    return (if i < 0 {
+        null_mut::<Json>()
+    } else {
+        template_at(SendDlgItemMessageW(h, 11, 409u32, i as u64, 0i64) as i32)
+    });
+}
+
+unsafe fn template_options(h: *mut c_void, d: *mut TemplateDialog) {
+    let t: *mut Json = selected_template(h);
+    let p: *mut Json = (*d).preview.plan;
+    let user: bool =
+        !t.is_null() && find_id(get(app.templates, c"items".as_ptr().cast_mut()), id(t)) == t;
+    let metric: bool = !p.is_null() && (metric_plan(p) as i32) != 0;
+    let is_default: bool = !t.is_null() && t == default_template(metric);
+    let mine: *mut Json = if !p.is_null() {
+        get(app.templates, system_of(p))
+    } else {
+        null_mut::<Json>()
+    };
+    let mut hint: [u16; 160] = [0; 160];
+    let mut date: [u16; 32] = [0; 32];
+    wide(
+        &raw mut date as *mut u16,
+        ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
+        text(mine, c"saved".as_ptr().cast_mut()),
+    );
+    (*(&raw mut date as *mut u16).offset(10isize)) = 0u16;
+    swprintf(
+        &raw mut hint as *mut u16,
+        (((size_of::<[u16; 160]>() / size_of::<u16>()) as i32) as usize),
+        wide_ptr!("Start with My Defaults%ls%ls"),
+        if !mine.is_null() {
+            (if (*(&raw mut date as *mut u16) as i32) != 0 {
+                wide_ptr!(" saved on ")
+            } else {
+                wide_ptr!("")
+            })
+        } else {
+            wide_ptr!(" (none saved for these units)")
+        },
+        &raw mut date as *mut u16,
+    );
+    SetDlgItemTextW(h, 20, &raw mut hint as *mut u16);
+    swprintf(
+        &raw mut hint as *mut u16,
+        (((size_of::<[u16; 160]>() / size_of::<u16>()) as i32) as usize),
+        if (is_default as i32) != 0 {
+            wide_ptr!("Default template for new %ls plans")
+        } else {
+            wide_ptr!("Set as default for new %ls plans")
+        },
+        if (metric as i32) != 0 {
+            wide_ptr!("metric")
+        } else {
+            wide_ptr!("U.S.")
+        },
+    );
+    SetDlgItemTextW(h, 21, &raw mut hint as *mut u16);
+    CheckDlgButton(
+        h,
+        20,
+        (if ((*d).use_mine as i32) != 0 && !mine.is_null() {
+            1
+        } else {
+            0
+        }) as u32,
+    );
+    CheckDlgButton(
+        h,
+        21,
+        (if ((*d).make_default as i32) != 0 || (is_default as i32) != 0 {
+            1
+        } else {
+            0
+        }) as u32,
+    );
+    EnableWindow(
+        GetDlgItem(h, 20),
+        ((mine != (null_mut::<c_void>() as *mut Json)) as i32),
+    );
+    EnableWindow(GetDlgItem(h, 21), (!p.is_null() && !is_default) as i32);
+    EnableWindow(
+        GetDlgItem(h, 16),
+        ((p != (null_mut::<c_void>() as *mut Json)) as i32),
+    );
+    EnableWindow(GetDlgItem(h, 17), user as i32);
+    EnableWindow(GetDlgItem(h, 19), user as i32);
+    EnableWindow(
+        GetDlgItem(h, 23),
+        ((p != (null_mut::<c_void>() as *mut Json)) as i32),
+    );
+    EnableWindow(
+        GetDlgItem(h, 1),
+        ((p != (null_mut::<c_void>() as *mut Json)) as i32),
+    );
+}
+
+unsafe fn refresh_template(h: *mut c_void, d: *mut TemplateDialog) {
+    let t: *mut Json = selected_template(h);
+    preview_template(&raw mut (*d).preview, null_mut::<Json>());
+    release_doc(&raw mut (*d).drawing);
+    let ok: bool = !t.is_null()
+        && (load_doc(&raw mut (*d).drawing, plan_from_template(t, (*d).use_mine)) as i32) != 0;
+    let p: *mut Json = (if (ok as i32) != 0 {
+        (*d).drawing.plan
+    } else {
+        null_mut::<Json>()
+    });
+    if !p.is_null() {
+        preview_template(&raw mut (*d).preview, p);
+    }
+    template_options(h, d);
+    let mut label: [u16; 1024] = [0; 1024];
+    let mut description: [u16; 4096] = [0; 4096];
+    if p.is_null() {
+        wcscpy(
+            &raw mut label as *mut u16,
+            if !t.is_null() {
+                wide_ptr!("This template could not be read.")
+            } else {
+                wide_ptr!("No templates in this group.")
+            },
+        );
+    } else {
+        let mut living: [i8; 64] = [0; 64];
+        let mut garage: [i8; 64] = [0; 64];
+        let mut height: [i8; 64] = [0; 64];
+        let mut detail: [i8; 512] = [0; 512];
+        format_area(&raw mut living as *mut i8, (*d).preview.living, units(p));
+        format_area(&raw mut garage as *mut i8, (*d).preview.garage, units(p));
+        plan_length(
+            &raw mut height as *mut i8,
+            num(settings(p), c"ceilingHeight".as_ptr().cast_mut()),
+            p,
+        );
+        snprintf(
+            &raw mut detail as *mut i8,
+            size_of::<[i8; 512]>(),
+            c"%s   |   %d %s   |   %d walls   |   %s ceilings\nLiving %s     Garage %s"
+                .as_ptr()
+                .cast_mut(),
+            if (metric_plan(p) as i32) != 0 {
+                c"Metric".as_ptr().cast_mut()
+            } else {
+                c"U.S. units".as_ptr().cast_mut()
+            },
+            (*d).preview.floors,
+            if (*d).preview.floors == 1 {
+                c"floor".as_ptr().cast_mut()
+            } else {
+                c"floors".as_ptr().cast_mut()
+            },
+            count(get(p, c"walls".as_ptr().cast_mut())),
+            &raw mut height as *mut i8,
+            &raw mut living as *mut i8,
+            &raw mut garage as *mut i8,
+        );
+        wide(
+            &raw mut label as *mut u16,
+            ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+            &raw mut detail as *mut i8,
+        );
+    }
+    wide(
+        &raw mut description as *mut u16,
+        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
+        text(t, c"description".as_ptr().cast_mut()),
+    );
+    SetDlgItemTextW(h, 13, &raw mut label as *mut u16);
+    SetDlgItemTextW(h, 14, &raw mut description as *mut u16);
+    InvalidateRect(GetDlgItem(h, 12), null_mut::<tagRECT>(), 0);
+}
+
+unsafe fn select_template(h: *mut c_void, d: *mut TemplateDialog) {
+    (*d).make_default = false;
+    refresh_template(h, d);
+}
+
+unsafe fn template_list(h: *mut c_void, d: *mut TemplateDialog, selected0: *mut Json) {
+    let built: *mut Json = get(app.lib.data, c"templates".as_ptr().cast_mut());
+    let items: *mut Json = get(app.templates, c"items".as_ptr().cast_mut());
+    let filter: i32 = SendDlgItemMessageW(h, 10, 327u32, 0u64, 0i64) as i32;
+    let mut first: i32 = 0;
+    SendDlgItemMessageW(h, 11, 11u32, 0u64, 0i64);
+    SendDlgItemMessageW(h, 11, 388u32, 0u64, 0i64);
+    {
+        let mut i: i32 = 0;
+        'cycle1: while i < count(built) + count(items) {
+            {
+                let t: *mut Json = template_at(i);
+                let p: *mut Json = get(t, c"plan".as_ptr().cast_mut());
+                let metric: bool = metric_plan(p);
+                let user: bool = i >= count(built);
+                if (filter == 1 && (metric as i32) != 0)
+                    || (filter == 2 && !metric)
+                    || (filter == 3 && !user)
+                {
+                    {
+                        i += 1;
+                        continue 'cycle1;
+                    }
+                }
+                let mut name: [u16; 1024] = [0; 1024];
+                let mut label: [u16; 1100] = [0; 1100];
+                wide(
+                    &raw mut name as *mut u16,
+                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                    text(t, c"name".as_ptr().cast_mut()),
+                );
+                swprintf(
+                    &raw mut label as *mut u16,
+                    (((size_of::<[u16; 1100]>() / size_of::<u16>()) as i32) as usize),
+                    wide_ptr!("%ls%ls%ls"),
+                    if (*(&raw mut name as *mut u16) as i32) != 0 {
+                        (&raw mut name as *mut u16)
+                    } else {
+                        wide_ptr!("Unnamed template")
+                    },
+                    if (user as i32) != 0 {
+                        wide_ptr!("  (mine)")
+                    } else {
+                        wide_ptr!("")
+                    },
+                    if t == default_template(metric) {
+                        wide_ptr!("  *")
+                    } else {
+                        wide_ptr!("")
+                    },
+                );
+                let j: i32 =
+                    SendDlgItemMessageW(h, 11, 384u32, 0u64, (&raw mut label as *mut u16) as i64)
+                        as i32;
+                if j >= 0 {
+                    SendDlgItemMessageW(h, 11, 410u32, j as u64, i as i64);
+                    if t == selected0 {
+                        first = j;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    SendDlgItemMessageW(h, 11, 390u32, first as u64, 0i64);
+    SendDlgItemMessageW(h, 11, 11u32, 1u64, 0i64);
+    InvalidateRect(GetDlgItem(h, 11), null_mut::<tagRECT>(), 1);
+    select_template(h, d);
+}
+
+unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
+    let mut d: *mut TemplateDialog = (GetWindowLongPtrW(
+        h,
+        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
+    ) as *mut TemplateDialog);
+    if msg == 272u32 {
+        static mut anchors: [DialogAnchor; 15] = unsafe {
+            [
+                DialogAnchor {
+                    id: 11,
+                    flags: GROW_Y,
+                },
+                DialogAnchor {
+                    id: 12,
+                    flags: GROW_X | GROW_Y,
+                },
+                DialogAnchor {
+                    id: 13,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 14,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 15,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 16,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 17,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 18,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 19,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 20,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 21,
+                    flags: GROW_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 22,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 23,
+                    flags: MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 1,
+                    flags: MOVE_X | MOVE_Y,
+                },
+                DialogAnchor {
+                    id: 2,
+                    flags: MOVE_X | MOVE_Y,
+                },
+            ]
+        };
+        let mut groups: [*mut u16; 4] = [
+            wide_ptr!("All templates"),
+            wide_ptr!("U.S. units"),
+            wide_ptr!("Metric units"),
+            wide_ptr!("My templates"),
+        ];
+        d = lp as *mut TemplateDialog;
+        SetWindowLongPtrW(
+            h,
+            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
+            lp,
+        );
+        init_dialog_layout(
+            h,
+            &raw mut (*d).layout,
+            &raw mut anchors as *mut DialogAnchor,
+            ((size_of::<[DialogAnchor; 15]>() / size_of::<DialogAnchor>()) as i32),
+        );
+        {
+            let mut i: i32 = 0;
+            while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
+                SendDlgItemMessageW(
+                    h,
+                    10,
+                    323u32,
+                    0u64,
+                    *(&raw mut groups as *mut *mut u16).offset(i as isize) as i64,
+                );
+                i += 1;
+            }
+        }
+        SendDlgItemMessageW(h, 10, 334u32, 0u64, 0i64);
+        template_list(h, d, default_template(metric_defaults()));
+        SetFocus(GetDlgItem(h, 11));
+        return 0i64;
+    }
+    if d.is_null() {
+        return 0i64;
+    }
+    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+        return 1i64;
+    }
+    if msg == 43u32 && wp == 12u64 {
+        let di: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
+        paint_template((*di).hDC, (*di).rcItem, &raw mut (*d).preview);
+        return 1i64;
+    }
+    if msg != 273u32 {
+        return 0i64;
+    }
+    let control: i32 = ((wp & 65535u64) as u16) as i32;
+    let event: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
+    let t: *mut Json = selected_template(h);
+    if control == 2 {
+        EndDialog(h, 2i64);
+    } else if control == 10 && event == 1 {
+        template_list(h, d, t);
+    } else if control == 11 && event == 1 {
+        select_template(h, d);
+    } else if control == 20 {
+        (*d).use_mine = IsDlgButtonChecked(h, 20) == 1u32;
+        refresh_template(h, d);
+    } else if control == 21 {
+        (*d).make_default = IsDlgButtonChecked(h, 21) == 1u32;
+    } else if (control == 1 || (control == 11 && event == 2))
+        && !(*d).preview.plan.is_null()
+        && !t.is_null()
+    {
+        (*d).result = t;
+        EndDialog(h, 1i64);
+    } else if control == 15 || control == 17 || control == 18 {
+        let mut start: bool = false;
+        let added: *mut Json = if control == 15 {
+            read_template(h, IMPORT_TEMPLATE)
+        } else {
+            edit_template(
+                h,
+                if control == 17 { t } else { null_mut::<Json>() },
+                &raw mut start,
+            )
+        };
+        if !added.is_null() {
+            if start {
+                (*d).result = added;
+                (*d).use_mine = {
+                    let value = false;
+                    (*d).make_default = value;
+                    value
+                };
+                EndDialog(h, 1i64);
+            } else {
+                if control != 17 {
+                    SendDlgItemMessageW(h, 10, 334u32, 0u64, 0i64);
+                }
+                template_list(h, d, added);
+            }
+        }
+    } else if control == 16 && !t.is_null() {
+        export_template(t, false);
+    } else if control == 19
+        && !t.is_null()
+        && find_id(get(app.templates, c"items".as_ptr().cast_mut()), id(t)) == t
+    {
+        if native_prompt(
+            h,
+            wide_ptr!("Delete this template from the local library?"),
+            wide_ptr!("Plan Templates"),
+            ((4 | 32) | 256) as u32,
+        ) == 6
+        {
+            let key: *mut i8 = default_key(metric_plan(get(t, c"plan".as_ptr().cast_mut())));
+            let current: bool = is(app.prefs, key, id(t));
+            let data: *mut Json = copy(app.templates);
+            let items: *mut Json = get(data, c"items".as_ptr().cast_mut());
+            {
+                let mut i: i32 = 0;
+                'cycle2: while i < count(items) {
+                    if is(at(items, i), c"id".as_ptr().cast_mut(), id(t)) {
+                        remove_at(items, i);
+                        break 'cycle2;
+                    }
+                    i += 1;
+                }
+            }
+            if !store_templates(data) {
+                template_error();
+            } else {
+                if current {
+                    unset(app.prefs, key);
+                    preferences_save();
+                }
+                template_list(h, d, default_template(metric_defaults()));
+            }
+        }
+    } else if control == 22 {
+        let metric: bool = (if !t.is_null() {
+            (metric_plan(get(t, c"plan".as_ptr().cast_mut())) as i32)
+        } else {
+            (metric_defaults() as i32)
+        }) != 0;
+        manage_defaults(h, metric);
+        refresh_template(h, d);
+    } else if control == 23 && !(*d).preview.plan.is_null() && !t.is_null() {
+        if ((*d).use_mine as i32) != 0
+            && !get(app.templates, system_of((*d).preview.plan)).is_null()
+        {
+            let mut original: Document = zeroed::<Document>();
+            if load_doc(&raw mut original, plan_from_template(t, false)) {
+                import_options(h, original.plan);
+            }
+            release_doc(&raw mut original);
+        } else {
+            import_options(h, (*d).preview.plan);
+        }
+    } else {
+        return 0i64;
+    }
+    return 1i64;
+}
+
+unsafe fn templates() {
+    let mut d: TemplateDialog = TemplateDialog {
+        use_mine: option(
+            get(app.prefs, c"templates".as_ptr().cast_mut()),
+            c"useMyDefaults".as_ptr().cast_mut(),
+            true,
+        ),
+        ..zeroed()
+    };
+    let result: i64 = native_dialog(
+        app.instance,
+        (219u16 as u64) as *mut u16,
+        app.main,
+        template_proc as *mut c_void,
+        &raw mut d as i64,
+    );
+    preview_template(&raw mut d.preview, null_mut::<Json>());
+    release_doc(&raw mut d.drawing);
+    if result == 1i64 && !d.result.is_null() {
+        if (install_plan(
+            plan_from_template(d.result, d.use_mine),
+            wide_ptr!(""),
+            false,
+        ) as i32)
+            != 0
+            && (d.make_default as i32) != 0
+        {
+            default_choice(d.result);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn template_command(cmd: i32) {
+    'cases1: {
+        match cmd {
+            USER_TEMPLATES => {
+                templates();
+            }
+            SAVE_TEMPLATE => {
+                let mut start: bool = false;
+                let t: *mut Json = edit_template(app.main, null_mut::<Json>(), &raw mut start);
+                if !t.is_null() && (start as i32) != 0 {
+                    install_plan(plan_from_template(t, false), wide_ptr!(""), false);
+                }
+            }
+            SAVE_DEFAULTS => {
+                confirm_save_defaults(app.main, plan(), false);
+            }
+            IMPORT_DEFAULTS => {
+                read_template(app.main, IMPORT_SETTINGS_FILE);
+            }
+            _ => {}
+        }
+    }
+}

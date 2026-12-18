@@ -1,8 +1,72 @@
 # Architecture
 
-Open Architect is a TypeScript + three.js app (Vite for the browser
-build, Electron for the desktop shell). This document is the contract that
-every feature module follows.
+Open Architect is a Rust 2021 application for 64-bit Windows. See the
+[build instructions and code map](../README.md) for the main files.
+
+## Window and drawing code
+
+- `src/main.rs` starts the Win32 message loop and provides native dialogs.
+  `src/windows.rs` creates the controls and canvases, handles window
+  messages and dispatches commands. Menus and toolbars share command IDs
+  from `src/types.rs`.
+- `src/model.rs` loads and upgrades drawings and manages undo and redo.
+  Plans are JSON trees with lengths in inches. Plan X runs right and Y
+  runs down. The 3D axes for these coordinates are X and Z, with Y up.
+- `src/plan.rs` paints floor plans. `src/scene.rs` builds the geometry
+  used by the OpenGL viewport in `src/view3d.rs`. The CPU path tracer
+  lives in `src/render.rs`.
+
+## Data ownership
+
+The editor was largely translated mechanically from C. Much of it uses
+`unsafe` Rust, raw pointers and C-compatible data layouts. The Windows and
+OpenGL declarations in `src/sys.rs` also cover the C runtime used for
+allocation, formatting and file operations. Check pointer lifetimes at
+each call, especially when a callback can replace the current document.
+
+The JSON implementation in `src/json.rs` owns each editable node's
+children and strings. Copy library data into a plan before changing it.
+The library uses one read-only allocation shared by all its nodes.
+`src/files.rs` reads plans and stages file writes in temporary files
+before replacing the destination.
+
+## Offline resources
+
+`build.rs` invokes `tools/resources.rs` to combine the 365 original catalog
+items with 1,510 stock items and their credits. It shares the editor's JSON
+parser, stores repeated strings once and compresses the stock meshes
+individually. The Windows resource compiler embeds the resulting data,
+original model bank, icons and dialogs in the EXE using `native/resources.rc`.
+
+`src/files.rs` unpacks stock geometry on demand. Each thread caches up to
+64 meshes or 1 MiB of mesh data, whichever limit comes first. A reference
+keeps a mesh alive while a renderer is using it, even if a nested draw
+removes it from the cache.
+
+## Regression tests
+
+`.\build.ps1 -Test` enables the Cargo `regression` feature for the test
+targets. MSVC compiles `native/tests.c` and `native/shell_tests.c` into
+separate test drivers. They exercise the Rust editor through its C calling
+interface. Keep the matching declarations and structure layouts in the
+test headers up to date when that interface changes.
+
+For an optional side-by-side check, run `tools/benchmark.py` with 64-bit
+Python and pywin32. Pass the two release executables as arguments. Use a
+baseline built from commit `37d50d6` so both apps have the same catalog.
+The script uses a private desktop and temporary profiles. It alternates
+launch order, measures editing and navigation, and compares the saved
+plan and two PNG exports. Use `--outputs` with a new directory to retain
+one set of comparison files per executable.
+
+## Historical design notes
+
+<details>
+<summary>Retired TypeScript, three.js and Electron edition</summary>
+
+These notes document the earlier implementation for reference when
+working with older drawings. The module paths, extension APIs and npm
+commands below apply only to that edition.
 
 ## Units and coordinates
 
@@ -852,3 +916,5 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
 - `npm run dev` — the browser build at http://localhost:5173 (any port: `npx vite --port 5181`;
   set `VITE_CACHE_DIR` to give parallel dev servers separate dependency caches) with
   `window.__app` (the App) for inspection in dev builds.
+
+</details>

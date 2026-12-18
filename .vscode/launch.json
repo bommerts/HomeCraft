@@ -1,9 +1,9 @@
 {
-  // F5 builds and starts the native C17 desktop app.
+  // F5 builds and starts the native Rust desktop app.
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Open Architect (C17)",
+      "name": "Open Architect (Rust)",
       "type": "cppvsdbg",
       "request": "launch",
       "program": "${workspaceFolder}/Open Architect.exe",
