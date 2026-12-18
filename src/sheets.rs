@@ -2533,11 +2533,16 @@ pub unsafe extern "C" fn write_drawing(f: *mut c_void, pdf: bool) -> bool {
             return false;
         }
         if (count(sheets) != 0) {
-            return write_layout_pdf(f, layout, null_mut::<i32>(), count(sheets));
+            let count = count(sheets);
+            if !(1..=128).contains(&count) {
+                return false;
+            }
+            let order: Vec<_> = (0..count).collect();
+            return pdf_pages(f, layout, &order, SheetStyle::default());
         }
         let setup: *mut Json = drawing_setup(plan());
         let temp: *mut Json = quick_page(plan(), setup, true);
-        let ok: bool = write_layout_pdf(f, temp, null_mut::<i32>(), 1);
+        let ok = pdf_pages(f, temp, &[0], SheetStyle::default());
         drop(temp);
         drop(setup);
         return ok;
@@ -2545,110 +2550,136 @@ pub unsafe extern "C" fn write_drawing(f: *mut c_void, pdf: bool) -> bool {
     return write_current_png(f);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct DrawingPrint {
-    pub owner: *mut c_void,
-    pub layout: *mut Json,
-    pub order: *mut i32,
-    pub n: i32,
-    pub actual: bool,
-    pub style: SheetStyle,
-    pub area: [tagRECT; 128],
-}
-impl Default for DrawingPrint {
-    fn default() -> Self {
-        Self {
-            owner: null_mut(),
-            layout: null_mut(),
-            order: null_mut(),
-            n: 0,
-            actual: false,
-            style: Default::default(),
-            area: [Default::default(); 128],
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum PrintSizeError {
+    Invalid,
+    TooLarge,
 }
 
-unsafe extern "C" fn drawing_pages(a: *mut PrintArea, data: *mut c_void) -> i32 {
-    let job: *mut DrawingPrint = (data as *mut DrawingPrint);
-    if (((((*a).width <= 0) || ((*a).height <= 0)) || ((*a).dpi_x <= 0)) || ((*a).dpi_y <= 0)) {
-        return (-1i32);
+fn print_area(a: PrintArea, frame: PaperFrame, actual: bool) -> Result<tagRECT, PrintSizeError> {
+    use PrintSizeError::*;
+    if a.width <= 0 || a.height <= 0 || a.dpi_x <= 0 || a.dpi_y <= 0 {
+        return Err(Invalid);
     }
-    let sheets: *mut Json = get((*job).layout, c"sheets".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while (i < (*job).n) {
-            {
-                let b: PaperFrame = sheet_frame(
-                    (*job).layout,
-                    at(sheets, (*((*job).order).offset(i as isize))),
-                );
-                let width: f64 = ((b).w * ((*a).dpi_x as f64));
-                let height: f64 = ((b).h * ((*a).dpi_y as f64));
-                if !((((width >= 1.0f64) && (width <= 2147483647.0f64)) && (height >= 1.0f64))
-                    && (height <= 2147483647.0f64))
-                {
-                    return (-1i32);
-                }
-                let mut w: i32 = (round(width) as i32);
-                let mut h: i32 = (round(height) as i32);
-                if !(*job).actual {
-                    let scale: f64 = fmin(
-                        (((*a).width as f64) / width),
-                        (((*a).height as f64) / height),
-                    );
-                    w = (round((width * scale)) as i32);
-                    h = (round((height * scale)) as i32);
-                    if ((w < 1) || (h < 1)) {
-                        return (-1i32);
-                    }
-                } else if (((w as f64)
-                    > (((*a).paper_width as f64) + (((*a).dpi_x as f64) / 32.0f64)))
-                    || ((h as f64)
-                        > (((*a).paper_height as f64) + (((*a).dpi_y as f64) / 32.0f64))))
-                {
-                    native_prompt((*job).owner, wide_ptr!("The sheet is larger than the printer paper. Match the paper size and orientation or choose Fit to paper."), wide_ptr!("Print"), (48u32));
+    let width = frame.w * f64::from(a.dpi_x);
+    let height = frame.h * f64::from(a.dpi_y);
+    let range = 1.0..=f64::from(i32::MAX);
+    if !range.contains(&width) || !range.contains(&height) {
+        return Err(Invalid);
+    }
+    let (x, y, w, h) = if actual {
+        let w = round(width) as i32;
+        let h = round(height) as i32;
+        if f64::from(w) > f64::from(a.paper_width) + f64::from(a.dpi_x) / 32.
+            || f64::from(h) > f64::from(a.paper_height) + f64::from(a.dpi_y) / 32.
+        {
+            return Err(TooLarge);
+        }
+        (
+            a.offset_x.checked_neg().ok_or(Invalid)?,
+            a.offset_y.checked_neg().ok_or(Invalid)?,
+            w,
+            h,
+        )
+    } else {
+        let scale = (a.width as f64 / width).min(a.height as f64 / height);
+        let w = round(width * scale) as i32;
+        let h = round(height * scale) as i32;
+        if w < 1 || h < 1 {
+            return Err(Invalid);
+        }
+        ((a.width - w) / 2, (a.height - h) / 2, w, h)
+    };
+    Ok(tagRECT {
+        left: x,
+        top: y,
+        right: x.checked_add(w).ok_or(Invalid)?,
+        bottom: y.checked_add(h).ok_or(Invalid)?,
+    })
+}
+
+struct DrawingPrint<'a> {
+    frames: Vec<PaperFrame>,
+    areas: Vec<tagRECT>,
+    actual: bool,
+    warn: &'a mut dyn FnMut(),
+    page: &'a mut dyn FnMut(PrintCanvas<'_>, usize, tagRECT) -> bool,
+}
+
+impl PrintDocument for DrawingPrint<'_> {
+    fn prepare(&mut self, area: PrintArea) -> i32 {
+        self.areas.clear();
+        for &frame in &self.frames {
+            match print_area(area, frame, self.actual) {
+                Ok(r) => self.areas.push(r),
+                Err(PrintSizeError::Invalid) => return -1,
+                Err(PrintSizeError::TooLarge) => {
+                    (self.warn)();
                     return 0;
                 }
-                let x: i32 = (if (((*job).actual as i32) != 0) {
-                    (-(*a).offset_x)
-                } else {
-                    (((*a).width - w) / 2)
-                });
-                let y: i32 = (if (((*job).actual as i32) != 0) {
-                    (-(*a).offset_y)
-                } else {
-                    (((*a).height - h) / 2)
-                });
-                (*((&raw mut (*job).area) as *mut tagRECT).offset(i as isize)) = tagRECT {
-                    left: x,
-                    top: y,
-                    right: (x + w),
-                    bottom: (y + h),
-                };
             }
-            i += 1;
         }
+        self.areas.len() as i32
     }
-    return (*job).n;
+
+    fn draw(&mut self, canvas: PrintCanvas<'_>, index: usize) -> bool {
+        self.areas
+            .get(index)
+            .is_some_and(|&area| (self.page)(canvas, index, area))
+    }
 }
 
-unsafe extern "C" fn drawing_page(dc: *mut c_void, i: i32, data: *mut c_void) -> bool {
-    let job: *mut DrawingPrint = (data as *mut DrawingPrint);
-    let s: *mut Json = at(
-        get((*job).layout, c"sheets".as_ptr().cast_mut()),
-        (*((*job).order).offset(i as isize)),
-    );
-    return draw_output(
-        dc,
-        (*job).layout,
-        s,
-        (*((&raw mut (*job).area) as *mut tagRECT).offset(i as isize)),
-        (*job).style,
-    );
+/// # Safety
+/// The owner and drawing remain live on the editor thread. No pointer into
+/// the layout or array borrowed from native code is held by the printer.
+pub(crate) unsafe fn print_sheets(
+    owner: *mut c_void,
+    layout: *mut Json,
+    order: &[i32],
+    actual: bool,
+    style: SheetStyle,
+) -> bool {
+    if !(1..=128).contains(&order.len()) {
+        return false;
+    }
+    let frames = {
+        let plan = PlanRef::from_raw(layout);
+        let sheets = plan.field(c"sheets");
+        let mut frames = Vec::with_capacity(order.len());
+        for &index in order {
+            let sheet = sheets.at(index);
+            if sheet.is_null() {
+                return false;
+            }
+            frames.push(crate::layout::frame_of(plan, sheet));
+        }
+        frames
+    };
+    let mut warn = || {
+        native_prompt(owner, wide_ptr!("The sheet is larger than the printer paper. Match the paper size and orientation or choose Fit to paper."),wide_ptr!("Print"),48);
+    };
+    let mut page = |canvas: PrintCanvas<'_>, index: usize, area: tagRECT| {
+        let Some(&number) = order.get(index) else {
+            return false;
+        };
+        // SAFETY: resolve after the modal print dialog. The editor guard
+        // keeps the document alive through this synchronous draw.
+        let sheet = at(get(layout, c"sheets".as_ptr().cast_mut()), number);
+        !sheet.is_null() && draw_output(canvas.dc(), layout, sheet, area, style)
+    };
+    let mut job = DrawingPrint {
+        frames,
+        areas: Vec::new(),
+        actual,
+        warn: &mut warn,
+        page: &mut page,
+    };
+    print_document(owner, wide_str!("Open Architect Drawings"), &mut job)
 }
 
+/// # Safety
+/// The native host supplies n readable sheet indices and lends a live
+/// layout and owner on the editor thread for the print dialog.
 #[no_mangle]
 pub unsafe extern "C" fn print_pages(
     owner: *mut c_void,
@@ -2658,33 +2689,55 @@ pub unsafe extern "C" fn print_pages(
     actual: bool,
     style: SheetStyle,
 ) -> bool {
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    if (((order).is_null() || (n <= 0)) || (n > 128)) {
+    if order.is_null() || !(1..=128).contains(&n) {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        while (i < n) {
-            if (at(a, (*(order).offset(i as isize)))).is_null() {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    let mut job: DrawingPrint = DrawingPrint {
-        owner: owner,
-        layout: layout,
-        order: order,
-        n: n,
-        actual: actual,
-        style: style,
-        ..Default::default()
+    // SAFETY: copy the bounded native order before opening the dialog.
+    let order = unsafe { std::slice::from_raw_parts(order, n as usize) }.to_vec();
+    print_sheets(owner, layout, &order, actual, style)
+}
+
+#[test]
+fn print_layout_bounds_clipping_and_extreme_offsets() {
+    let frame = PaperFrame {
+        w: 8.,
+        h: 10.,
+        m: 0.,
+        right: 0.,
+        bottom: 0.,
+        pad: 0.,
     };
-    return native_print(
-        owner,
-        wide_ptr!("Open Architect Drawings"),
-        drawing_pages,
-        drawing_page,
-        ((&raw mut job) as *mut c_void),
+    let mut area = PrintArea {
+        width: 600,
+        height: 800,
+        dpi_x: 100,
+        dpi_y: 100,
+        paper_width: 800,
+        paper_height: 1000,
+        offset_x: 10,
+        offset_y: 20,
+    };
+    let actual = print_area(area, frame, true).unwrap();
+    assert_eq!(
+        (actual.left, actual.top, actual.right, actual.bottom),
+        (-10, -20, 790, 980)
     );
+    let fit = print_area(area, frame, false).unwrap();
+    assert_eq!(
+        (fit.left, fit.top, fit.right, fit.bottom),
+        (0, 25, 600, 775)
+    );
+    area.offset_x = i32::MIN;
+    assert!(matches!(
+        print_area(area, frame, true),
+        Err(PrintSizeError::Invalid)
+    ));
+    area.offset_x = 0;
+    area.paper_width = 700;
+    assert!(matches!(
+        print_area(area, frame, true),
+        Err(PrintSizeError::TooLarge)
+    ));
+    area.dpi_y = 0;
+    assert!(print_area(area, frame, false).is_err());
 }

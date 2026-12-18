@@ -446,17 +446,39 @@ pub unsafe fn choose_drawing(command: i32, current: &DrawingPath) -> Option<Draw
         DXF_OPEN => (false, "dxf", "AutoCAD drawings (*.dxf, *.dwg)\0*.dxf;*.dwg\0"),
         _ => return None,
     };
+    let suggested = if save && current.is_empty() {
+        "My House.house".encode_utf16().collect()
+    } else if save {
+        current.units().to_vec()
+    } else {
+        Vec::new()
+    };
+    choose_file(&suggested, save, ext, filter)
+}
+
+/// # Safety
+/// Call on the initialized desktop thread. The host must not retain the
+/// buffers after its synchronous file dialog. The filter contains pairs
+/// of terminated descriptions and patterns, plus one final NUL added here.
+pub(crate) unsafe fn choose_file(
+    suggested: &[u16],
+    save: bool,
+    ext: &str,
+    filter: &str,
+) -> Option<DrawingPath> {
+    let fields = filter.strip_suffix('\0')?;
+    if fields.split('\0').any(str::is_empty)
+        || fields.split('\0').count() % 2 != 0
+        || ext.contains('\0')
+        || suggested.len() >= DRAWING_PATH_UNITS
+        || suggested.contains(&0)
+    {
+        return None;
+    }
     let mut ext = wide_z(ext);
     let mut filter = wide_z(filter);
     let mut file = vec![0; DRAWING_PATH_UNITS];
-    if save {
-        if current.is_empty() {
-            let name = wide_z("My House.house");
-            file[..name.len()].copy_from_slice(&name);
-        } else {
-            file[..current.units().len()].copy_from_slice(current.units());
-        }
-    }
+    file[..suggested.len()].copy_from_slice(suggested);
     let _dialog = EditorGuard::enter();
     if !native_file(
         file.as_mut_ptr(),
@@ -518,13 +540,9 @@ pub unsafe extern "C" fn select_path(save: bool, ext: *mut u16, filter: *mut u16
 }
 
 // SAFETY: text must be null or NUL-terminated.
-unsafe fn title_part(text: *const i8) -> Vec<u16> {
-    if text.is_null() {
-        return Vec::new();
-    }
-    // We use at most 220 UTF-16 units. A very long drawing title must
-    // not trigger an allocation proportional to the entire source string.
-    let bytes = CStr::from_ptr(text).to_bytes();
+fn title_part(text: &CStr) -> Vec<u16> {
+    // Only the first 220 UTF-16 units can appear in a file name.
+    let bytes = text.to_bytes();
     String::from_utf8_lossy(&bytes[..bytes.len().min(2048)])
         .encode_utf16()
         .collect()
@@ -556,6 +574,11 @@ unsafe fn finish_name(out: *mut u16, mut name: Vec<u16>, suffix: *const u16) {
 
 #[no_mangle]
 pub unsafe extern "C" fn media_filename(name: *mut u16, title: *mut i8, extension: *mut u16) {
+    let title = if title.is_null() {
+        c""
+    } else {
+        CStr::from_ptr(title)
+    };
     let mut base = title_part(title);
     base.truncate(220);
     if let Some(dot) = base.iter().rposition(|&ch| ch == 46) {
@@ -600,16 +623,15 @@ fn filename_part(input: &[u16], limit: usize) -> Vec<u16> {
     out
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn export_filename(
-    name: *mut u16,
-    title: *mut i8,
-    suffix: *mut i8,
-    extension: *mut u16,
-) {
+pub(crate) fn export_name(
+    current: &DrawingPath,
+    title: &CStr,
+    suffix: &CStr,
+    extension: &[u16],
+) -> Option<DrawingPath> {
     let mut base = filename_part(&title_part(title), 220);
     if base.is_empty() {
-        let file = path_leaf(wide_units(app().path.as_ptr().cast()));
+        let file = path_leaf(current.units());
         let dot = file
             .iter()
             .rposition(|&ch| ch == 46)
@@ -628,7 +650,42 @@ pub unsafe extern "C" fn export_filename(
         base.extend(" - ".encode_utf16());
         base.extend_from_slice(&part);
     }
-    finish_name(name, base, extension);
+    if reserved_name(&base) {
+        base.insert(0, 95);
+    }
+    if extension.len() >= DRAWING_PATH_UNITS - base.len() {
+        return None;
+    }
+    base.extend_from_slice(extension);
+    DrawingPath::new(&base)
+}
+
+/// # Safety
+/// Name must hold DRAWING_PATH_UNITS writable units. Inputs may be null
+/// or terminated strings, borrowed until the suggestion has been copied.
+#[no_mangle]
+pub unsafe extern "C" fn export_filename(
+    name: *mut u16,
+    title: *mut i8,
+    suffix: *mut i8,
+    extension: *mut u16,
+) {
+    if name.is_null() {
+        return;
+    }
+    let title = if title.is_null() {
+        c""
+    } else {
+        CStr::from_ptr(title)
+    };
+    let suffix = if suffix.is_null() {
+        c""
+    } else {
+        CStr::from_ptr(suffix)
+    };
+    let current = DrawingPath::current(&app());
+    let result = export_name(&current, title, suffix, wide_units(extension)).unwrap_or_default();
+    put_wide(name, DRAWING_PATH_UNITS, result.units());
 }
 
 #[no_mangle]

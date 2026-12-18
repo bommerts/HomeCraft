@@ -321,7 +321,7 @@ fn paper_index(o: PlanRef<'_>) -> Option<usize> {
     PAPERS.iter().position(|size| size.0 == name)
 }
 
-fn frame_of(layout: PlanRef<'_>, sheet: PlanRef<'_>) -> PaperFrame {
+pub(crate) fn frame_of(layout: PlanRef<'_>, sheet: PlanRef<'_>) -> PaperFrame {
     let defaults = layout.field(c"defaults");
     let (_, short, long) = PAPERS[paper_index(sheet).unwrap_or(DEFAULT_PAPER)];
     let (w, h) = if sheet.is(c"orientation", c"portrait") {
@@ -1047,7 +1047,7 @@ pub unsafe extern "C" fn page_range(s: *mut i8, pages: i32, out: *mut i32) -> i3
     write_pages(&chosen.unwrap_or_default(), out)
 }
 
-fn chosen_pages(sheets: PlanRef<'_>, page: i32, choice: PlanRef<'_>) -> Vec<i32> {
+pub(crate) fn chosen_pages(sheets: PlanRef<'_>, page: i32, choice: PlanRef<'_>) -> Vec<i32> {
     let n = sheets.count();
     if n > MAX_SHEETS {
         return Vec::new();

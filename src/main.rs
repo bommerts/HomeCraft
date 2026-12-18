@@ -72,6 +72,73 @@ pub unsafe extern "C" fn native_popup(
     return TrackPopupMenu(menu, flags, x, y, 0, owner, null_mut::<tagRECT>());
 }
 
+struct PrinterChoice(tagPDW);
+
+impl Drop for PrinterChoice {
+    fn drop(&mut self) {
+        // SAFETY: PrintDlgW gave the caller ownership of these resources.
+        // Any started document finishes or aborts before the choice drops.
+        unsafe {
+            if !self.0.hDC.is_null() {
+                DeleteDC(self.0.hDC);
+            }
+            for block in [self.0.hDevMode, self.0.hDevNames] {
+                if !block.is_null() {
+                    GlobalFree(block);
+                }
+            }
+        }
+    }
+}
+
+impl PrinterChoice {
+    fn area(&self) -> PrintArea {
+        // SAFETY: the caller keeps the selected printer DC live.
+        let caps = |index| unsafe { GetDeviceCaps(self.0.hDC, index) };
+        let width = caps(8);
+        let height = caps(10);
+        let paper_width = caps(110);
+        let paper_height = caps(111);
+        PrintArea {
+            width,
+            height,
+            dpi_x: caps(88),
+            dpi_y: caps(90),
+            paper_width: if paper_width > 0 { paper_width } else { width },
+            paper_height: if paper_height > 0 {
+                paper_height
+            } else {
+                height
+            },
+            offset_x: caps(112),
+            offset_y: caps(113),
+        }
+    }
+}
+
+struct StartedPrint<'a>(&'a PrinterChoice);
+
+impl StartedPrint<'_> {
+    fn finish(self) -> bool {
+        // SAFETY: EndDoc completes the one started document.
+        let printer = std::mem::ManuallyDrop::new(self);
+        unsafe { EndDoc(printer.0 .0.hDC) > 0 }
+    }
+}
+
+impl Drop for StartedPrint<'_> {
+    fn drop(&mut self) {
+        // SAFETY: StartDoc succeeded and finish was not called. Abort
+        // the complete job even if a page was only partially rendered.
+        unsafe {
+            AbortDoc(self.0 .0.hDC);
+        }
+    }
+}
+
+/// # Safety
+/// The caller lends a valid owner, terminated title and live callback
+/// state on the UI thread until printing or cancellation is complete.
 #[no_mangle]
 pub unsafe extern "C" fn native_print(
     owner: *mut c_void,
@@ -80,74 +147,39 @@ pub unsafe extern "C" fn native_print(
     draw: PrintPage,
     state: *mut c_void,
 ) -> bool {
-    let mut dlg: tagPDW = tagPDW {
-        lStructSize: (size_of::<tagPDW>() as u32),
+    let mut printer = PrinterChoice(tagPDW {
+        lStructSize: size_of::<tagPDW>() as u32,
         hwndOwner: modal_owner(owner),
-        Flags: (((256 | 8) | 4) | 262144) as u32,
+        Flags: 256 | 8 | 4 | 262144,
+        ..Default::default()
+    });
+    if PrintDlgW(&mut printer.0) == 0 {
+        return CommDlgExtendedError() == 0;
+    }
+    let dc = printer.0.hDC;
+    if dc.is_null() {
+        return false;
+    }
+    let mut area = printer.area();
+    let pages = prepare(&mut area, state);
+    if pages <= 0 {
+        return pages == 0;
+    }
+    let mut info = _DOCINFOW {
+        cbSize: size_of::<_DOCINFOW>() as i32,
+        lpszDocName: name,
         ..Default::default()
     };
-    let mut ok: bool = PrintDlgW(&raw mut dlg) != 0;
-    let dc: *mut c_void = dlg.hDC;
-    if !ok {
-        ok = CommDlgExtendedError() == 0u32;
-    } else if dc.is_null() {
-        ok = false;
-    } else {
-        let mut area: PrintArea = PrintArea {
-            width: GetDeviceCaps(dc, 8),
-            height: GetDeviceCaps(dc, 10),
-            dpi_x: GetDeviceCaps(dc, 88),
-            dpi_y: GetDeviceCaps(dc, 90),
-            paper_width: GetDeviceCaps(dc, 110),
-            paper_height: GetDeviceCaps(dc, 111),
-            offset_x: GetDeviceCaps(dc, 112),
-            offset_y: GetDeviceCaps(dc, 113),
-        };
-        if area.paper_width <= 0 {
-            area.paper_width = area.width;
-        }
-        if area.paper_height <= 0 {
-            area.paper_height = area.height;
-        }
-        let pages: i32 = prepare(&raw mut area, state);
-        ok = pages >= 0;
-        if pages > 0 {
-            let mut info: _DOCINFOW = _DOCINFOW {
-                cbSize: (size_of::<_DOCINFOW>() as i32),
-                lpszDocName: name,
-                ..Default::default()
-            };
-            ok = StartDocW(dc, &raw mut info) > 0;
-            if ok {
-                {
-                    let mut page: i32 = 0;
-                    while (page < pages && (ok as i32) != 0) {
-                        {
-                            ok = (StartPage(dc) > 0
-                                && (draw(dc, page, state) as i32) != 0
-                                && EndPage(dc) > 0);
-                        }
-                        page += 1;
-                    }
-                }
-                if ok {
-                    ok = EndDoc(dc) > 0;
-                } else {
-                    AbortDoc(dc);
-                }
-            }
+    if StartDocW(dc, &mut info) <= 0 {
+        return false;
+    }
+    let job = StartedPrint(&printer);
+    for page in 0..pages {
+        if StartPage(dc) <= 0 || !draw(dc, page, state) || EndPage(dc) <= 0 {
+            return false;
         }
     }
-    if !dc.is_null() {
-        DeleteDC(dc);
-    }
-    if !dlg.hDevMode.is_null() {
-        GlobalFree(dlg.hDevMode);
-    }
-    if !dlg.hDevNames.is_null() {
-        GlobalFree(dlg.hDevNames);
-    }
-    return ok;
+    job.finish()
 }
 
 #[no_mangle]

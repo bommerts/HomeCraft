@@ -374,187 +374,268 @@ pub unsafe extern "C" fn end_table(t: *mut TableWriter, note: *mut i8) -> bool {
     return (*t).count > 0 && !(*t).failed && ferror((*t).file) == 0;
 }
 
-unsafe fn print_cell(dc: *mut c_void, x: i32, y: i32, width: i32, height: i32, s: *mut i8) {
-    let mut cell0: [u16; 4096] = [0; 4096];
-    label_source(&mut cell0, s);
-    let mut r: tagRECT = tagRECT {
-        left: x,
-        top: y,
-        right: x + width,
-        bottom: y + height,
-    };
-    Rectangle(dc, r.left, r.top, r.right, r.bottom);
-    InflateRect(&raw mut r, (-height) / 5, (-height) / 8);
-    DrawTextW(
-        dc,
-        &raw mut cell0 as *mut u16,
-        -1i32,
-        &raw mut r,
-        (((32 | 4) | 32768) | 2048) as u32,
-    );
+struct ReportFont(std::ptr::NonNull<c_void>);
+impl ReportFont {
+    fn new(height: i32, bold: bool) -> Option<Self> {
+        // SAFETY: the face name is static and all arguments are scalar.
+        std::ptr::NonNull::new(unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                if bold { 700 } else { 400 },
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                wide_ptr!("Segoe UI"),
+            )
+        })
+        .map(Self)
+    }
 }
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct ReportPrint {
-    pub title: *mut u16,
-    pub headers: *mut Json,
-    pub lines: *mut Json,
-    pub regular: *mut c_void,
-    pub bold: *mut c_void,
-    pub width: i32,
-    pub margin: i32,
-    pub step: i32,
-    pub rows: i32,
-    pub columns: i32,
-    pub vertical: i32,
-}
-unsafe extern "C" fn report_pages(a: *mut PrintArea, data: *mut c_void) -> i32 {
-    let r: *mut ReportPrint = data as *mut ReportPrint;
-    if (*a).dpi_x <= 0 || (*a).dpi_y <= 0 || (*a).height <= 0 || (*a).width <= 0 {
-        return -1i32;
-    }
-    let horizontal: i32 = MulDiv(17, (*a).dpi_x, 72);
-    (*r).step = MulDiv(17, (*a).dpi_y, 72);
-    if horizontal < 1 || (*r).step < 1 {
-        return -1i32;
-    }
-    (*r).margin = horizontal / 2;
-    (*r).width = (*a).width - horizontal;
-    (*r).rows = (*a).height / (*r).step - 5;
-    if ((*r).rows < 1 || ((*r).width as f64) < 4.0f64 * (horizontal as f64)) {
-        return -1i32;
-    }
-    let height: i32 = -MulDiv(9, (*a).dpi_y, 72);
-    (*r).regular = CreateFontW(
-        height,
-        0,
-        0,
-        0,
-        400,
-        0u32,
-        0u32,
-        0u32,
-        1u32,
-        0u32,
-        0u32,
-        0u32,
-        0u32,
-        wide_ptr!("Segoe UI"),
-    );
-    (*r).bold = CreateFontW(
-        height,
-        0,
-        0,
-        0,
-        700,
-        0u32,
-        0u32,
-        0u32,
-        1u32,
-        0u32,
-        0u32,
-        0u32,
-        0u32,
-        wide_ptr!("Segoe UI"),
-    );
-    if (*r).regular.is_null() || (*r).bold.is_null() {
-        return -1i32;
-    }
-    let n: i32 = count((*r).headers);
-    (*r).columns = clamp(
-        floor(((*r).width as f64) / ((horizontal as f64) * 5.0f64)),
-        2.0f64,
-        128.0f64,
-    ) as i32;
-    if (*r).columns > n {
-        (*r).columns = n;
-    }
-    let tiles: i32 = if n == 1 {
-        1
-    } else {
-        (1 + (n - 2) / ((*r).columns - 1))
-    };
-    (*r).vertical = if count((*r).lines) != 0 {
-        (1 + (count((*r).lines) - 1) / (*r).rows)
-    } else {
-        1
-    };
-    if (*r).vertical > 2147483647 / tiles {
-        return -1i32;
-    }
-    return tiles * (*r).vertical;
-}
-
-unsafe extern "C" fn report_page(dc: *mut c_void, page: i32, data: *mut c_void) -> bool {
-    let r: *mut ReportPrint = data as *mut ReportPrint;
-    let start: i32 = (page % (*r).vertical) * (*r).rows;
-    let first: i32 = 1 + (page / (*r).vertical) * ((*r).columns - 1);
-    let cols: i32 = fmin(
-        (*r).columns as f64,
-        ((1 + count((*r).headers)) - first) as f64,
-    ) as i32;
-    if cols < 1 {
-        return false;
-    }
-    let saved: i32 = SaveDC(dc);
-    if saved == 0 {
-        return false;
-    }
-    let mut title: [u16; 512] = [0; 512];
-    swprintf(
-        &raw mut title as *mut u16,
-        (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%.380ls     Page %d"),
-        (*r).title,
-        page + 1,
-    );
-    SelectObject(dc, (*r).bold);
-    SelectObject(dc, GetStockObject(5));
-    SetBkMode(dc, 1);
-    let ok: bool = TextOutW(
-        dc,
-        (*r).margin,
-        (*r).step / 2,
-        &raw mut title as *mut u16,
-        wcslen(&raw mut title as *mut u16) as i32,
-    ) != 0;
-    {
-        let mut j: i32 = -1i32;
-        while ((ok as i32) != 0 && j < (*r).rows && (j < 0 || start + j < count((*r).lines))) {
-            {
-                let line: *mut Json = if j < 0 {
-                    (*r).headers
-                } else {
-                    at((*r).lines, start + j)
-                };
-                SelectObject(dc, if j < 0 { (*r).bold } else { (*r).regular });
-                {
-                    let mut k: i32 = 0;
-                    while k < cols {
-                        {
-                            let col: i32 = if k != 0 { ((first + k) - 1) } else { 0 };
-                            let left: i32 = MulDiv(k, (*r).width, cols);
-                            let right: i32 = MulDiv(k + 1, (*r).width, cols);
-                            print_cell(
-                                dc,
-                                (*r).margin + left,
-                                (3 + j) * (*r).step,
-                                right - left,
-                                (*r).step,
-                                str(at(line, col)),
-                            );
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            j += 1;
+impl Drop for ReportFont {
+    fn drop(&mut self) {
+        // SAFETY: page selection is scoped to the saved printer DC.
+        unsafe {
+            DeleteObject(self.0.as_ptr());
         }
     }
-    return RestoreDC(dc, saved) != 0 && (ok as i32) != 0;
 }
 
+struct ReportLayout {
+    width: i32,
+    margin: i32,
+    step: i32,
+    height: i32,
+    rows: i32,
+    columns: i32,
+    vertical: i32,
+    pages: i32,
+}
+
+// MulDiv rounds positive measurements to the nearest printer dot.
+fn printer_dots(value: i32, scale: i32, denominator: i32) -> Option<i32> {
+    if value < 0 || scale < 0 || denominator <= 0 {
+        return None;
+    }
+    let result =
+        (i64::from(value) * i64::from(scale) + i64::from(denominator) / 2) / i64::from(denominator);
+    result.try_into().ok()
+}
+
+impl ReportLayout {
+    fn new(a: PrintArea, headers: i32, lines: i32) -> Option<Self> {
+        if !(1..=128).contains(&headers) || lines < 0 || a.height < 1 || a.width < 1 {
+            return None;
+        }
+        let horizontal = printer_dots(17, a.dpi_x, 72)?;
+        let step = printer_dots(17, a.dpi_y, 72)?;
+        if horizontal < 1 || step < 1 {
+            return None;
+        }
+        let width = a.width - horizontal;
+        let rows = a.height / step - 5;
+        if rows < 1 || width < horizontal.checked_mul(4)? {
+            return None;
+        }
+        let height = -printer_dots(9, a.dpi_y, 72)?;
+        let columns = (i64::from(width) / (5 * i64::from(horizontal))).clamp(2, 128) as i32;
+        let columns = columns.min(headers);
+        // Repeat the identifying column on every horizontal tile.
+        let tiles = if headers == 1 {
+            1
+        } else {
+            1 + (headers - 2) / (columns - 1)
+        };
+        let vertical = 1 + (lines - 1).max(0) / rows;
+        let pages = vertical.checked_mul(tiles)?;
+        Some(Self {
+            width,
+            margin: horizontal / 2,
+            step,
+            height,
+            rows,
+            columns,
+            vertical,
+            pages,
+        })
+    }
+
+    fn tile(&self, index: usize, headers: i32) -> Option<(i32, i32, i32)> {
+        let index = i32::try_from(index).ok()?;
+        if index >= self.pages {
+            return None;
+        }
+        let start = (index % self.vertical).checked_mul(self.rows)?;
+        let first = 1 + (index / self.vertical) * (self.columns - 1);
+        let count = self.columns.min(1 + headers - first);
+        (count >= 1).then_some((start, first, count))
+    }
+}
+
+struct ReportPrint<'a> {
+    title: &'a [u16],
+    headers: &'a [&'a std::ffi::CStr],
+    lines: PlanRef<'a>,
+    totals: PlanRef<'a>,
+    prepared: Option<(ReportLayout, ReportFont, ReportFont)>,
+}
+
+impl PrintDocument for ReportPrint<'_> {
+    fn prepare(&mut self, area: PrintArea) -> i32 {
+        self.prepared = None;
+        let Some(count) = self
+            .lines
+            .count()
+            .checked_add(i32::from(!self.totals.is_null()))
+        else {
+            return -1;
+        };
+        let Some(layout) = ReportLayout::new(area, self.headers.len() as i32, count) else {
+            return -1;
+        };
+        let Some(regular) = ReportFont::new(layout.height, false) else {
+            return -1;
+        };
+        let Some(bold) = ReportFont::new(layout.height, true) else {
+            return -1;
+        };
+        let pages = layout.pages;
+        self.prepared = Some((layout, regular, bold));
+        pages
+    }
+
+    fn draw(&mut self, canvas: PrintCanvas<'_>, index: usize) -> bool {
+        let Some((layout, regular, bold)) = &self.prepared else {
+            return false;
+        };
+        let Some((start, first, cols)) = layout.tile(index, self.headers.len() as i32) else {
+            return false;
+        };
+        let dc = canvas.dc();
+        // SAFETY: the host keeps this DC live for the duration of draw.
+        let Some(saved) = (unsafe { SavedDc::save(dc) }) else {
+            return false;
+        };
+        let mut title: Vec<_> = self
+            .title
+            .iter()
+            .copied()
+            .take_while(|&ch| ch != 0)
+            .take(380)
+            .collect();
+        if matches!(title.last(), Some(0xd800..=0xdbff)) {
+            title.pop();
+        }
+        title.extend(format!("     Page {}", index + 1).encode_utf16());
+        // SAFETY: fonts belong to this document until the saved DC is
+        // restored. TextOutW reads exactly the provided code units.
+        unsafe {
+            SelectObject(dc, bold.0.as_ptr());
+            SelectObject(dc, GetStockObject(5));
+            SetBkMode(dc, 1);
+            if TextOutW(
+                dc,
+                layout.margin,
+                layout.step / 2,
+                title.as_mut_ptr(),
+                title.len() as i32,
+            ) == 0
+            {
+                return false;
+            }
+        }
+        for j in -1..layout.rows {
+            let Some(row) = start.checked_add(j) else {
+                return false;
+            };
+            let line = if j < 0 {
+                PlanRef::empty()
+            } else if row < self.lines.count() {
+                self.lines.at(row)
+            } else if row == self.lines.count() && !self.totals.is_null() {
+                self.totals
+            } else {
+                break;
+            };
+            let font = if j < 0 { bold } else { regular };
+            // SAFETY: this selected font stays owned through RestoreDC.
+            unsafe {
+                SelectObject(dc, font.0.as_ptr());
+            }
+            for k in 0..cols {
+                let col = if k == 0 { 0 } else { first + k - 1 };
+                let text = if j < 0 {
+                    self.headers[col as usize]
+                } else {
+                    line.at(col).as_text()
+                };
+                let Some(left) = printer_dots(k, layout.width, cols) else {
+                    return false;
+                };
+                let Some(right) = printer_dots(k + 1, layout.width, cols) else {
+                    return false;
+                };
+                // The page layout reserves five extra rows, and a full
+                // horizontal margin. All four coordinates fit the print area.
+                let mut rect = tagRECT {
+                    left: layout.margin + left,
+                    right: layout.margin + right,
+                    top: (3 + j) * layout.step,
+                    bottom: (4 + j) * layout.step,
+                };
+                let mut buffer = [0; 4096];
+                write_wide_label(&mut buffer, text);
+                // SAFETY: the private label is terminated and this mode
+                // does not modify its contents. The DC is lent by canvas.
+                unsafe {
+                    Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+                    InflateRect(&mut rect, -layout.step / 5, -layout.step / 8);
+                    DrawTextW(
+                        dc,
+                        buffer.as_mut_ptr(),
+                        -1,
+                        &mut rect,
+                        32 | 4 | 32768 | 2048,
+                    );
+                }
+            }
+        }
+        saved.restore()
+    }
+}
+
+/// # Safety
+/// The owner belongs to the editor thread. The caller lends an immutable
+/// table for the synchronous print session, including modal callbacks.
+pub(crate) unsafe fn print_rows(
+    owner: *mut c_void,
+    title: &[u16],
+    headers: &[&std::ffi::CStr],
+    lines: PlanRef<'_>,
+    totals: PlanRef<'_>,
+) -> bool {
+    if !(1..=128).contains(&headers.len()) {
+        return false;
+    }
+    let mut job = ReportPrint {
+        title,
+        headers,
+        lines,
+        totals,
+        prepared: None,
+    };
+    print_document(owner, title, &mut job)
+}
+
+/// # Safety
+/// The caller lends a terminated name and a live, immutable table.
 #[no_mangle]
 pub unsafe extern "C" fn print_table(
     owner: *mut c_void,
@@ -562,27 +643,44 @@ pub unsafe extern "C" fn print_table(
     headers: *mut Json,
     lines: *mut Json,
 ) -> bool {
-    if name.is_null() || count(headers) == 0 || count(headers) > 128 {
+    if name.is_null() {
         return false;
     }
-    let mut r: ReportPrint = ReportPrint {
-        title: name,
-        headers: headers,
-        lines: lines,
-        ..Default::default()
-    };
-    let ok: bool = native_print(
+    let heads = PlanRef::from_raw(headers);
+    if !(1..=128).contains(&heads.count()) {
+        return false;
+    }
+    let names: Vec<_> = heads.children().map(PlanRef::as_text).collect();
+    print_rows(
         owner,
-        name,
-        report_pages,
-        report_page,
-        &raw mut r as *mut c_void,
-    );
-    if !r.regular.is_null() {
-        DeleteObject(r.regular);
-    }
-    if !r.bold.is_null() {
-        DeleteObject(r.bold);
-    }
-    return ok;
+        wide_units(name),
+        &names,
+        PlanRef::from_raw(lines),
+        PlanRef::empty(),
+    )
+}
+
+#[test]
+fn print_tiles_repeat_the_first_column_and_check_page_bounds() {
+    let mut area = PrintArea {
+        width: 275,
+        height: 255,
+        dpi_x: 72,
+        dpi_y: 72,
+        paper_width: 275,
+        paper_height: 255,
+        offset_x: 0,
+        offset_y: 0,
+    };
+    let layout = ReportLayout::new(area, 6, 11).unwrap();
+    assert_eq!((layout.columns, layout.rows, layout.pages), (3, 10, 6));
+    assert_eq!(layout.tile(0, 6), Some((0, 1, 3)));
+    assert_eq!(layout.tile(3, 6), Some((10, 3, 3)));
+    assert_eq!(layout.tile(5, 6), Some((10, 5, 2)));
+    assert!(layout.tile(6, 6).is_none());
+    assert_eq!(ReportLayout::new(area, 1, 0).unwrap().pages, 1);
+    assert!(ReportLayout::new(area, 128, i32::MAX).is_none());
+    area.dpi_y = 0;
+    assert!(ReportLayout::new(area, 3, 3).is_none());
+    assert_eq!(printer_dots(i32::MAX, i32::MAX, 1), None);
 }

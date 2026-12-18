@@ -2208,7 +2208,18 @@ unsafe fn print_materials(
             }
         }
     }
-    let ok: bool = print_table(h, title, headers, lines);
+    let names: Vec<_> = PlanRef::from_raw(headers)
+        .children()
+        .map(PlanRef::as_text)
+        .collect();
+    let ok = !title.is_null()
+        && print_rows(
+            h,
+            wide_units(title),
+            &names,
+            PlanRef::from_raw(lines),
+            PlanRef::empty(),
+        );
     drop(headers);
     drop(lines);
     return ok;

@@ -953,8 +953,7 @@ struct Grid {
 }
 
 fn text_width(s: &CStr, bold: bool, upper: bool) -> f64 {
-    // SAFETY: the measurement only reads this terminated text.
-    unsafe { paper_text_width(s.as_ptr().cast_mut(), bold, upper) }
+    paper_width(s, bold, upper)
 }
 
 /// Natural column widths at unit text size. Measuring is slow, so each width
@@ -2099,50 +2098,25 @@ unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
         let mut j: i32 = 0;
         while j < count(cols) {
             {
-                let c: *mut Json = at(cols, j);
-                write_wide_label(&mut value, PlanRef::from_raw(c).text(c"label"));
-                let mut width: f64 =
-                    paper_text_width(text(c, c"label".as_ptr().cast_mut()), true, false) * 14.0f64
-                        + 26.0f64;
-                {
-                    let mut i: i32 = 0;
-                    while i < count(rows) {
-                        width = fmax(
-                            width,
-                            paper_text_width(str(at(at(rows, i), j)), false, false) * 13.0f64
-                                + 22.0f64,
-                        );
-                        i += 1;
-                    }
+                let c = PlanRef::from_raw(cols).at(j);
+                let label = c.text(c"label");
+                write_wide_label(&mut value, label);
+                let mut width = paper_width(label, true, false) * 14. + 26.;
+                for row in PlanRef::from_raw(rows).children() {
+                    width = width.max(paper_width(row.at(j).as_text(), false, false) * 13. + 22.);
                 }
                 if !totals.is_null() {
-                    width = fmax(
-                        width,
-                        paper_text_width(str(at(totals, j)), true, false) * 13.0f64 + 22.0f64,
+                    width = width.max(
+                        paper_width(PlanRef::from_raw(totals).at(j).as_text(), true, false) * 13.
+                            + 22.,
                     );
                 }
-                let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
-                    mask: ((4 | 2) | 1) as u32,
-                    fmt: if (is(
-                        c,
-                        c"align".as_ptr().cast_mut(),
-                        c"right".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        1
-                    } else {
-                        (if (is(
-                            c,
-                            c"align".as_ptr().cast_mut(),
-                            c"center".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            2
-                        } else {
-                            0
-                        })
+                let mut col = tagLVCOLUMNW {
+                    mask: 4 | 2 | 1,
+                    fmt: match c.text(c"align").to_bytes() {
+                        b"right" => 1,
+                        b"center" => 2,
+                        _ => 0,
                     },
                     cx: clamp(width, 60.0f64, 540.0f64) as i32,
                     pszText: &raw mut value as *mut u16,
@@ -2292,40 +2266,33 @@ unsafe fn export_schedule(h: *mut c_void, table: *mut Json) {
 }
 
 unsafe fn print_schedule(h: *mut c_void, t: *mut Json) {
-    let cols: *mut Json = get(t, c"columns".as_ptr().cast_mut());
-    let headers: *mut Json = node(ARRAY);
-    let lines: *mut Json = copy(get(t, c"rows".as_ptr().cast_mut()));
-    {
-        let mut j: i32 = 0;
-        while j < count(cols) {
-            push(
-                headers,
-                string_value(
-                    if (option(t, c"headings".as_ptr().cast_mut(), true) as i32) != 0 {
-                        text(at(cols, j), c"label".as_ptr().cast_mut())
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                ),
-            );
-            j += 1;
-        }
-    }
-    if !get(t, c"totals".as_ptr().cast_mut()).is_null() {
-        push(lines, copy(get(t, c"totals".as_ptr().cast_mut())));
-    }
-    let mut title: [u16; 512] = [0; 512];
-    write_wide(&mut title, PlanRef::from_raw(t).text(c"title"));
-    if !print_table(h, &raw mut title as *mut u16, headers, lines) {
+    // Own the table through modal callbacks, independent of the live grid.
+    let Some(snapshot) = PlanRef::from_raw(t).duplicate() else {
+        return;
+    };
+    let table = snapshot.view();
+    let show = table.option(c"headings", true);
+    let headers: Vec<_> = table
+        .field(c"columns")
+        .children()
+        .map(|col| if show { col.text(c"label") } else { c"" })
+        .collect();
+    let mut title = [0; 512];
+    write_wide(&mut title, table.text(c"title"));
+    if !print_rows(
+        h,
+        &title,
+        &headers,
+        table.field(c"rows"),
+        table.field(c"totals"),
+    ) {
         native_prompt(
             h,
             wide_ptr!("Could not print the schedule."),
             wide_ptr!("Schedules"),
-            48u32,
+            48,
         );
     }
-    drop(headers);
-    drop(lines);
 }
 
 unsafe fn send_schedule(h: *mut c_void, key: *mut i8, sum: bool) -> bool {

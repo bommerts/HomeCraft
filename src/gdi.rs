@@ -248,6 +248,12 @@ pub(crate) struct SavedDc {
 }
 
 impl SavedDc {
+    pub(crate) fn restore(self) -> bool {
+        let dc = std::mem::ManuallyDrop::new(self);
+        // SAFETY: consume the saved level exactly once and report failure.
+        unsafe { RestoreDC(dc.handle.as_ptr(), dc.level) != 0 }
+    }
+
     /// # Safety
     /// Keep this DC alive on its drawing thread, and balance any other
     /// save/restore calls inside this scope before dropping the guard.
@@ -535,4 +541,161 @@ fn cached_bitmap_can_be_reselected_after_each_draw() {
         let source = bitmap.source().unwrap();
         assert!(!source.dc().is_null());
     }
+}
+
+/// A printer or a metafile DC lent for one draw callback.
+pub(crate) struct PrintCanvas<'a> {
+    dc: NonNull<c_void>,
+    scope: std::marker::PhantomData<&'a mut ()>,
+}
+
+impl PrintCanvas<'_> {
+    pub(crate) fn dc(&self) -> *mut c_void {
+        self.dc.as_ptr()
+    }
+}
+
+pub(crate) trait PrintDocument {
+    /// A negative result is an error. Zero cancels before StartDoc.
+    fn prepare(&mut self, area: PrintArea) -> i32;
+    fn draw(&mut self, canvas: PrintCanvas<'_>, page: usize) -> bool;
+}
+
+struct PrintSession<'a> {
+    document: std::cell::RefCell<&'a mut dyn PrintDocument>,
+    pages: std::cell::Cell<usize>,
+}
+
+impl<'a> PrintSession<'a> {
+    fn new(job: &'a mut dyn PrintDocument) -> Self {
+        Self {
+            document: std::cell::RefCell::new(job),
+            pages: std::cell::Cell::new(0),
+        }
+    }
+
+    fn prepare(&self, area: PrintArea) -> i32 {
+        let Ok(mut job) = self.document.try_borrow_mut() else {
+            return -1;
+        };
+        self.pages.set(0);
+        let count = job.prepare(area);
+        self.pages.set(count.max(0) as usize);
+        count
+    }
+
+    fn draw(&self, canvas: PrintCanvas<'_>, page: i32) -> bool {
+        let Ok(index) = usize::try_from(page) else {
+            return false;
+        };
+        index < self.pages.get()
+            && self
+                .document
+                .try_borrow_mut()
+                .is_ok_and(|mut job| job.draw(canvas, index))
+    }
+}
+
+unsafe extern "C" fn prepare_document(area: *mut PrintArea, data: *mut c_void) -> i32 {
+    if !on_editor_thread() || area.is_null() || data.is_null() {
+        return -1;
+    }
+    // SAFETY: the host lends an initialized PrintArea. print_document
+    // owns the callback state through the synchronous native_print call.
+    let session = unsafe { &*data.cast::<PrintSession<'_>>() };
+    session.prepare(unsafe { area.read() })
+}
+
+unsafe extern "C" fn draw_document(dc: *mut c_void, page: i32, data: *mut c_void) -> bool {
+    if !on_editor_thread() || data.is_null() {
+        return false;
+    }
+    let Some(dc) = NonNull::new(dc) else {
+        return false;
+    };
+    // SAFETY: as for prepare_document. The host owns the DC and keeps it
+    // valid only during this invocation, including any nested messages.
+    let session = unsafe { &*data.cast::<PrintSession<'_>>() };
+    session.draw(
+        PrintCanvas {
+            dc,
+            scope: std::marker::PhantomData,
+        },
+        page,
+    )
+}
+
+/// # Safety
+/// The window must be a live owner on the editor thread. Documents retain
+/// no printer DC or borrowed host storage after returning from draw.
+pub(crate) unsafe fn print_document(
+    owner: *mut c_void,
+    title: &[u16],
+    job: &mut impl PrintDocument,
+) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let end = title.iter().position(|&ch| ch == 0).unwrap_or(title.len());
+    let mut name = title[..end].to_vec();
+    name.push(0);
+    let _busy = EditorGuard::enter();
+    let session = PrintSession::new(job);
+    // SAFETY: the host never retains the title, callback or state. The
+    // dialog borrows the job through a reentry-checked session.
+    unsafe {
+        native_print(
+            owner,
+            name.as_mut_ptr(),
+            prepare_document,
+            draw_document,
+            (&raw const session).cast_mut().cast(),
+        )
+    }
+}
+
+#[test]
+fn printing_rejects_out_of_order_nested_and_off_thread_callbacks() {
+    struct Job(i32, usize);
+    impl PrintDocument for Job {
+        fn prepare(&mut self, _: PrintArea) -> i32 {
+            self.0
+        }
+        fn draw(&mut self, _: PrintCanvas<'_>, _: usize) -> bool {
+            self.1 += 1;
+            true
+        }
+    }
+    let mut job = Job(2, 0);
+    let session = PrintSession::new(&mut job);
+    let data = (&raw const session).cast_mut().cast();
+    let dc = MemoryDc::screen().unwrap();
+    let mut area = PrintArea {
+        width: 100,
+        height: 100,
+        dpi_x: 96,
+        dpi_y: 96,
+        paper_width: 100,
+        paper_height: 100,
+        offset_x: 0,
+        offset_y: 0,
+    };
+    // SAFETY: the test owns the area, private DC and session throughout.
+    unsafe {
+        assert_eq!(prepare_document(&mut area, data), -1);
+        assert!(!draw_document(dc.raw(), 0, data));
+        with_test_editor(|| {
+            assert!(!draw_document(dc.raw(), 0, data));
+            assert_eq!(prepare_document(&mut area, data), 2);
+            let held = session.document.borrow_mut();
+            assert_eq!(prepare_document(&mut area, data), -1);
+            assert!(!draw_document(dc.raw(), 0, data));
+            std::mem::drop(held);
+            assert!(!draw_document(dc.raw(), -1, data));
+            assert!(!draw_document(dc.raw(), 2, data));
+            assert!(!draw_document(null_mut(), 0, data));
+            assert!(draw_document(dc.raw(), 1, data));
+        });
+    }
+    assert_eq!(job.1, 1);
 }

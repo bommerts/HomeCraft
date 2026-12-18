@@ -90,135 +90,96 @@ unsafe fn choose_page(
 }
 
 thread_local! {static OUTPUT_STYLE:std::cell::Cell<SheetStyle>=std::cell::Cell::default();}
-const PRINT_COLORS: [*mut i8; 3] = [
-    c"color".as_ptr().cast_mut(),
-    c"gray".as_ptr().cast_mut(),
-    c"bw".as_ptr().cast_mut(),
-];
-#[no_mangle]
-pub unsafe extern "C" fn pdf_name(path: *mut u16, layout: *mut Json, page: *mut Json, quick: bool) {
-    let mut project: *mut i8 = text(
-        get(layout, c"titleBlock".as_ptr().cast_mut()),
-        c"project".as_ptr().cast_mut(),
-    );
-    let mut suffix: [i8; 1400] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
+fn pdf_suggestion(
+    current: &DrawingPath,
+    layout: PlanRef<'_>,
+    page: PlanRef<'_>,
+    quick: bool,
+) -> Option<DrawingPath> {
+    let project = layout.field(c"titleBlock").text(c"project");
+    let extension = [46, 112, 100, 102];
     if quick {
-        {
-            let place = &raw mut project;
-            *place = (*place).offset(strspn(project, c" \t\r\n".as_ptr().cast_mut()) as isize);
-            *place
+        let blank = project
+            .to_bytes()
+            .iter()
+            .all(|ch| matches!(ch, b' ' | b'\t' | b'\r' | b'\n'));
+        let suffix = if !blank {
+            c""
+        } else if page.is_null() {
+            c"Floor Plans"
+        } else {
+            page.text(c"name")
         };
-        if (*project) == 0 {
-            snprintf(
-                &raw mut suffix as *mut i8,
-                size_of::<[i8; 1400]>(),
-                c"%s".as_ptr().cast_mut(),
-                if !page.is_null() {
-                    text(page, c"name".as_ptr().cast_mut())
-                } else {
-                    c"Floor Plans".as_ptr().cast_mut()
-                },
-            );
-        }
-    } else if !page.is_null() {
-        project = null_mut::<i8>();
-        format_utf8!(
-            ((&raw mut suffix) as *mut i8),
-            size_of::<[i8; 1400]>(),
-            c"%.128s %.1240s".as_ptr().cast_mut(),
-            text(page, c"number".as_ptr().cast_mut()),
-            text(page, c"name".as_ptr().cast_mut())
-        );
+        return export_name(current, project, suffix, &extension);
     }
-    export_filename(path, project, &raw mut suffix as *mut i8, wide_ptr!(".pdf"));
+    if page.is_null() {
+        return export_name(current, project, c"", &extension);
+    }
+    let mut suffix = Vec::with_capacity(1369);
+    suffix.extend(page.text(c"number").to_bytes().iter().take(128));
+    suffix.push(b' ');
+    suffix.extend(page.text(c"name").to_bytes().iter().take(1240));
+    let suffix = std::ffi::CString::new(suffix).ok()?;
+    export_name(current, c"", &suffix, &extension)
 }
 
-unsafe fn save_pages(h: *mut c_void, layout: *mut Json, order: *mut i32, n: i32, quick: bool) {
-    let path: *mut u16 = file_buffer();
-    pdf_name(
-        path,
-        layout,
-        if n == 1 {
-            at(
-                get(layout, c"sheets".as_ptr().cast_mut()),
-                *order.offset(0isize),
-            )
-        } else {
-            null_mut::<Json>()
-        },
-        quick,
-    );
-    if !select_file(
-        path,
-        true,
-        wide_ptr!("pdf"),
-        wide_ptr!("PDF documents (*.pdf)\0*.pdf\0"),
-    ) {
-        free(path as *mut c_void);
+/// # Safety
+/// The editor thread lends a live layout and optional page. The caller
+/// supplies a full path buffer, as for export_filename.
+#[no_mangle]
+pub unsafe extern "C" fn pdf_name(path: *mut u16, layout: *mut Json, page: *mut Json, quick: bool) {
+    if path.is_null() {
         return;
     }
-    let mut out: FileOutput = FileOutput::default();
-    let f: *mut c_void = begin_output(&raw mut out, path);
-    let old: *mut c_void = SetCursor(LoadCursorW(
-        null_mut::<c_void>(),
-        (32514u16 as u64) as *mut u16,
-    ));
-    let ok: bool = !f.is_null()
-        && (end_output(
-            &raw mut out,
-            write_styled_pdf(f, layout, order, n, OUTPUT_STYLE.get()),
-        ) as i32)
-            != 0;
-    SetCursor(old);
-    free(path as *mut c_void);
+    let name = pdf_suggestion(
+        &DrawingPath::current(&app()),
+        PlanRef::from_raw(layout),
+        PlanRef::from_raw(page),
+        quick,
+    )
+    .unwrap_or_default();
+    put_wide(path, DRAWING_PATH_UNITS, name.units());
+}
+
+struct PdfCursor(*mut c_void);
+impl Drop for PdfCursor {
+    fn drop(&mut self) {
+        // SAFETY: the cursor was displaced on this thread for one save.
+        unsafe {
+            SetCursor(self.0);
+        }
+    }
+}
+
+unsafe fn save_pages(
+    h: *mut c_void,
+    layout: *mut Json,
+    order: &[i32],
+    quick: bool,
+    style: SheetStyle,
+) {
+    let _busy = EditorGuard::enter();
+    let suggestion = {
+        let layout = PlanRef::from_raw(layout);
+        let page = match order {
+            [index] => layout.field(c"sheets").at(*index),
+            _ => PlanRef::empty(),
+        };
+        pdf_suggestion(&DrawingPath::current(&app()), layout, page, quick).unwrap_or_default()
+    };
+    let Some(path) = choose_file(
+        suggestion.units(),
+        true,
+        "pdf",
+        "PDF documents (*.pdf)\0*.pdf\0",
+    ) else {
+        return;
+    };
+    let ok = StagedFile::create(&path).is_some_and(|out| {
+        let _cursor = PdfCursor(SetCursor(LoadCursorW(null_mut(), 32514usize as *mut u16)));
+        let written = pdf_pages(out.stream(), layout, order, style);
+        out.finish(written)
+    });
     if !ok {
         warning(
             h,
@@ -263,43 +224,13 @@ unsafe extern "C" fn output_preview(
     } else {
         quick_sheets(plan(), draft)
     };
-    let mut order: [i32; 128] = [0; 128];
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let n: i32 = output_pages(a, (*opts).page, draft, &raw mut order as *mut i32);
-    let s: *mut Json = (if n != 0 {
-        at(a, order[0])
-    } else {
-        null_mut::<Json>()
-    });
-    let mut caption: [u16; 768] = [
-        78u16, 111, 32, 112, 97, 103, 101, 115, 32, 105, 110, 32, 116, 104, 105, 115, 32, 114, 97,
-        110, 103, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0,
-    ];
+    let a = get(layout, c"sheets".as_ptr().cast_mut());
+    let order =
+        crate::layout::chosen_pages(PlanRef::from_raw(a), (*opts).page, PlanRef::from_raw(draft));
+    let n = order.len() as i32;
+    let s = order.first().map_or(null_mut(), |&idx| at(a, idx));
+    let mut caption = [0; 768];
+    write_wide(&mut caption, c"No pages in this range");
     FillRect(dc, &raw mut r, GetSysColorBrush(12));
     let mut status0: tagRECT = r;
     let mut tm: tagTEXTMETRICW = tagTEXTMETRICW::default();
@@ -356,14 +287,19 @@ unsafe extern "C" fn output_preview(
     }
 }
 
-unsafe fn output_fields(f: *mut Setting, d: *mut Json, pdf: bool) -> i32 {
-    setstr(
-        d,
-        c"color".as_ptr().cast_mut(),
-        PRINT_COLORS[OUTPUT_STYLE.get().color as usize],
-    );
-    setbool(d, c"weights".as_ptr().cast_mut(), !OUTPUT_STYLE.get().fine);
-    (*f.offset(0isize)) = Setting {
+fn output_fields(fields: &mut [Setting], mut draft: PlanEdit<'_>, pdf: bool) -> i32 {
+    let [color, weights, scaling] = fields else {
+        return 0;
+    };
+    let style = OUTPUT_STYLE.get();
+    let value = match style.color {
+        PRINT_GRAY => c"gray",
+        PRINT_BW => c"bw",
+        _ => c"color",
+    };
+    draft.set_text(c"color", value);
+    draft.set_flag(c"weights", !style.fine);
+    *color = Setting {
         page: wide_ptr!("Output"),
         path: c"color".as_ptr().cast_mut(),
         label: wide_ptr!("Print colors"),
@@ -376,7 +312,7 @@ unsafe fn output_fields(f: *mut Setting, d: *mut Json, pdf: bool) -> i32 {
             .cast_mut(),
         ..Default::default()
     };
-    (*f.offset(1isize)) = Setting {
+    *weights = Setting {
         page: wide_ptr!("Output"),
         path: c"weights".as_ptr().cast_mut(),
         label: wide_ptr!("Use line weights"),
@@ -384,7 +320,7 @@ unsafe fn output_fields(f: *mut Setting, d: *mut Json, pdf: bool) -> i32 {
         initial: 1.0f64,
         ..Default::default()
     };
-    (*f.offset(2isize)) = Setting {
+    *scaling = Setting {
         page: wide_ptr!("Output"),
         path: c"actual".as_ptr().cast_mut(),
         label: wide_ptr!("Printer scaling"),
@@ -401,23 +337,18 @@ unsafe fn output_fields(f: *mut Setting, d: *mut Json, pdf: bool) -> i32 {
 unsafe fn deliver_pages(
     h: *mut c_void,
     layout: *mut Json,
-    order: *mut i32,
-    n: i32,
+    order: &[i32],
     pdf: bool,
     quick: bool,
     d: *mut Json,
 ) {
-    OUTPUT_STYLE.set(selection_style(PlanRef::from_raw(d)));
+    let settings = PlanRef::from_raw(d);
+    let style = selection_style(settings);
+    let actual = !settings.is(c"actual", c"fit");
+    OUTPUT_STYLE.set(style);
     if pdf {
-        save_pages(h, layout, order, n, quick);
-    } else if !print_pages(
-        h,
-        layout,
-        order,
-        n,
-        !is(d, c"actual".as_ptr().cast_mut(), c"fit".as_ptr().cast_mut()),
-        OUTPUT_STYLE.get(),
-    ) {
+        save_pages(h, layout, order, quick, style);
+    } else if !print_sheets(h, layout, order, actual, style) {
         warning(
             h,
             wide_ptr!("The printer could not complete this sheet set."),
@@ -450,7 +381,6 @@ pub unsafe extern "C" fn sheet_output(
     if (current as i32) != 0 && at(a, page).is_null() {
         return;
     }
-    let mut order: [i32; 128] = [0; 128];
     let d: *mut Json = node(OBJECT);
     if current {
         setstr(d, c"mode".as_ptr().cast_mut(), c"page".as_ptr().cast_mut());
@@ -479,7 +409,7 @@ pub unsafe extern "C" fn sheet_output(
         };
         values
     };
-    let nfields: i32 = 2 + output_fields((&raw mut f as *mut Setting).offset(2isize), d, pdf);
+    let nfields: i32 = 2 + output_fields(&mut f[2..], PlanEdit::from_raw(d), pdf);
     let mut context: OutputPreview = OutputPreview {
         layout: layout,
         page: page,
@@ -499,9 +429,13 @@ pub unsafe extern "C" fn sheet_output(
     ui.diagram = Some(output_preview);
     ui.context = &raw mut context as *mut c_void;
     'cycle1: while inspect_settings(&raw mut ui) {
-        let n: i32 = output_pages(a, page, d, &raw mut order as *mut i32);
-        if n != 0 {
-            deliver_pages(h, layout, &raw mut order as *mut i32, n, pdf, false, d);
+        let order = crate::layout::chosen_pages(
+            PlanRef::from_raw(layout).field(c"sheets"),
+            page,
+            PlanRef::from_raw(d),
+        );
+        if !order.is_empty() {
+            deliver_pages(h, layout, &order, pdf, false, d);
             break 'cycle1;
         }
         if is(d, c"mode".as_ptr().cast_mut(), c"page".as_ptr().cast_mut()) {
@@ -899,7 +833,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
         };
         values
     };
-    let nfields: i32 = 6 + output_fields((&raw mut f as *mut Setting).offset(6isize), setup, pdf);
+    let nfields: i32 = 6 + output_fields(&mut f[6..], PlanEdit::from_raw(setup), pdf);
     if flag(setup, c"mono".as_ptr().cast_mut()) {
         setstr(
             setup,
@@ -924,23 +858,13 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
     ui.context = &raw mut context as *mut c_void;
     if inspect_settings(&raw mut ui) {
         let layout: *mut Json = quick_sheets(plan(), setup);
-        let mut order: [i32; 128] = [0; 128];
-        let n: i32 = output_pages(
-            get(layout, c"sheets".as_ptr().cast_mut()),
+        let order = crate::layout::chosen_pages(
+            PlanRef::from_raw(layout).field(c"sheets"),
             0,
-            null_mut::<Json>(),
-            &raw mut order as *mut i32,
+            PlanRef::empty(),
         );
-        if n != 0 {
-            deliver_pages(
-                owner,
-                layout,
-                &raw mut order as *mut i32,
-                n,
-                pdf,
-                true,
-                setup,
-            );
+        if !order.is_empty() {
+            deliver_pages(owner, layout, &order, pdf, true, setup);
         } else {
             warning(
                 owner,
