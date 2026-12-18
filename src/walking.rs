@@ -487,7 +487,7 @@ unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
                         }
                     }
                 } else if is(
-                    get(definition(app.lib, o), c"fx".as_ptr().cast_mut()),
+                    get(definition(scene_library(), o), c"fx".as_ptr().cast_mut()),
                     c"chimney".as_ptr().cast_mut(),
                     c"masonry".as_ptr().cast_mut(),
                 ) {
@@ -563,7 +563,7 @@ unsafe fn level_blocks(w: *mut WalkWorld, index: i32, slots: &[*mut Json], rail:
     let beams: *mut Json = get(p, c"beams".as_ptr().cast_mut());
     let base: f64 = num(level, c"elevation".as_ptr().cast_mut());
     let mut faces: Faces = detect(p, id(level));
-    let prof: Profiles = build_wall_profiles(app.lib, p, index, &raw mut faces);
+    let prof: Profiles = build_wall_profiles(scene_library(), p, index, &raw mut faces);
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(walls) {
@@ -612,7 +612,7 @@ unsafe fn level_blocks(w: *mut WalkWorld, index: i32, slots: &[*mut Json], rail:
                         continue 'cycle2;
                     }
                 }
-                let top: f64 = base + beam_top(app.lib, p, level, &raw mut faces, o);
+                let top: f64 = base + beam_top(scene_library(), p, level, &raw mut faces, o);
                 (*w).block(
                     pt(o, c"a".as_ptr().cast_mut()),
                     pt(o, c"b".as_ptr().cast_mut()),
@@ -773,7 +773,7 @@ pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut W
     }
     free(runs.runs as *mut c_void);
     let mut scene: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: p,
         ..Default::default()
     };

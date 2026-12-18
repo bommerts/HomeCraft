@@ -1,21 +1,35 @@
 use crate::*;
-#[repr(C)]
-#[derive(Copy, Clone)]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
 struct MenuPane {
-    pub handle: *mut c_void,
-    pub definition: *mut Json,
+    handle: *mut c_void,
+    definition: *mut Json,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct MenusRecord9 {
-    pub root: *mut c_void,
-    pub panes: *mut MenuPane,
-    pub n: i32,
-    pub icons: *mut *mut c_void,
-    pub count: i32,
-    pub px: i32,
+
+struct Menus {
+    // Windows owns the attached menu. The application owns its item bitmaps.
+    root: *mut c_void,
+    panes: Vec<MenuPane>,
+    icons: Vec<RefCell<Option<OwnedBitmap>>>,
+    px: Cell<i32>,
 }
-static mut menus: MenusRecord9 = unsafe { zeroed::<MenusRecord9>() };
+
+thread_local! {
+    static MENUS:RefCell<Option<Rc<Menus>>>=const {RefCell::new(None)};
+}
+
+impl Menus {
+    fn pane(&self, handle: *mut c_void) -> Option<*mut Json> {
+        self.panes
+            .iter()
+            .find(|p| p.handle == handle)
+            .map(|p| p.definition)
+    }
+}
+
 fn menu_label(out: &mut [std::mem::MaybeUninit<u16>], name: &[u16]) {
     let mut used = 0;
     for &ch in name {
@@ -61,50 +75,45 @@ fn menu_labels_keep_ampersands_together() {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn dispose_menu_icons() {
-    {
-        let mut i: i32 = 0;
-        while i < menus.count {
-            if !(*menus.icons.offset(i as isize)).is_null() {
-                DeleteObject(*menus.icons.offset(i as isize));
-            }
-            i += 1;
-        }
-    }
-    free(menus.icons as *mut c_void);
-    free(menus.panes as *mut c_void);
-    memset(&raw mut menus as *mut c_void, 0, size_of::<MenusRecord9>());
+pub extern "C" fn dispose_menu_icons() {
+    MENUS.take();
 }
 
-/* Windows uses its own menu background, independent of the canvas theme. */
-
-unsafe fn menu_glyph(key: *mut i8) -> *mut c_void {
-    if !option(app.prefs, c"menuShowIcons".as_ptr().cast_mut(), true) {
-        return null_mut::<c_void>();
+unsafe fn menu_glyph(menus: &Menus, key: *mut i8) -> *mut c_void {
+    if !option(
+        app().prefs.get(),
+        c"menuShowIcons".as_ptr().cast_mut(),
+        true,
+    ) {
+        return null_mut();
     }
-    let index: i32 = number(
-        get(app.lib.data, c"icons".as_ptr().cast_mut()),
+    let index = number(
+        get(scene_library().data, c"icons".as_ptr().cast_mut()),
         key,
-        -1i32 as f64,
+        -1.,
     ) as i32;
-    if index < 0 || index >= menus.count {
-        return null_mut::<c_void>();
+    let Some(slot) = menus.icons.get(index as usize) else {
+        return null_mut();
+    };
+    if let Some(bitmap) = slot.borrow().as_ref() {
+        return bitmap.handle();
     }
-    if (*menus.icons.offset(index as isize)).is_null() {
-        let c: u32 = GetSysColor(4);
-        (*menus.icons.offset(index as isize)) = action_bitmap(
-            key,
-            menus.px,
-            (((((c as u64) & 255u64) as u8) as i32)
-                + 2 * (((((((c as u16) as i32) >> 8) as u64) & 255u64) as u8) as i32)
-                + (((((c >> 16) as u64) & 255u64) as u8) as i32)
-                < 512),
-        );
+    // Windows supplies the menu background independently of the canvas theme.
+    let [r, g, b, _] = GetSysColor(4).to_le_bytes();
+    let dark = u32::from(r) + 2 * u32::from(g) + u32::from(b) < 512;
+    let px = menus.px.get();
+    let Some(surface) = action_surface(key, px, dark) else {
+        return null_mut();
+    };
+    if menus.px.get() != px {
+        return null_mut();
     }
-    return *menus.icons.offset(index as isize);
+    slot.borrow_mut()
+        .get_or_insert_with(|| surface.finish())
+        .handle()
 }
 
-unsafe fn build_menu(parent: *mut c_void, list: *mut Json) {
+unsafe fn build_menu(parent: *mut c_void, list: *mut Json, panes: &mut Vec<MenuPane>) {
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(list) {
@@ -137,19 +146,11 @@ unsafe fn build_menu(parent: *mut c_void, list: *mut Json) {
                             continue 'cycle1;
                         }
                     }
-                    menus.panes = (resize(
-                        menus.panes as *mut c_void,
-                        (((menus.n + 1) as usize) * size_of::<MenuPane>()),
-                    ) as *mut MenuPane);
-                    (*menus.panes.offset({
-                        let old = menus.n;
-                        menus.n += 1;
-                        old
-                    } as isize)) = MenuPane {
+                    panes.push(MenuPane {
                         handle: sub,
                         definition: entry,
-                    };
-                    build_menu(sub, items);
+                    });
+                    build_menu(sub, items, panes);
                 } else {
                     let cmd: i32 = command_id(id(entry));
                     AppendMenuW(
@@ -168,23 +169,31 @@ unsafe fn build_menu(parent: *mut c_void, list: *mut Json) {
 #[no_mangle]
 pub unsafe extern "C" fn main_menu() -> *mut c_void {
     dispose_menu_icons();
-    menus.root = CreateMenu();
-    menus.px = clamp(ui_metric(49) as f64, 16.0f64, 96.0f64) as i32;
-    let count0: i32 = num(app.lib.data, c"iconCount".as_ptr().cast_mut()) as i32;
-    if count0 > 0 && count0 <= 2048 {
-        menus.icons = (calloc(count0 as usize, size_of::<*mut c_void>()) as *mut *mut c_void);
-        if !menus.icons.is_null() {
-            menus.count = count0;
-        }
+    let root = CreateMenu();
+    if root.is_null() {
+        return root;
     }
-    if !menus.root.is_null() {
-        build_menu(menus.root, get(app.lib.data, c"menus".as_ptr().cast_mut()));
-    }
-    return menus.root;
+    let px = ui_metric(49).clamp(16, 96);
+    let n = num(scene_library().data, c"iconCount".as_ptr().cast_mut()) as i32;
+    let count = if (1..=2048).contains(&n) { n } else { 0 };
+    let icons = (0..count).map(|_| RefCell::new(None)).collect();
+    let mut panes = Vec::new();
+    build_menu(
+        root,
+        get(scene_library().data, c"menus".as_ptr().cast_mut()),
+        &mut panes,
+    );
+    MENUS.set(Some(Rc::new(Menus {
+        root,
+        px: Cell::new(px),
+        panes,
+        icons,
+    })));
+    root
 }
 
 unsafe fn recent_plans(m: *mut c_void) {
-    let files: *mut Json = get(app.prefs, c"recentFiles".as_ptr().cast_mut());
+    let files: *mut Json = get(app().prefs.get(), c"recentFiles".as_ptr().cast_mut());
     let n: i32 = count(files);
     let path: *mut u16 = if n != 0 {
         file_buffer()
@@ -247,7 +256,7 @@ unsafe fn definition_menu(m: *mut c_void, source: *mut i8) {
     let wall: bool = strcmp(source, c"wall-types".as_ptr().cast_mut()) == 0;
     let templates: bool = strcmp(source, c"templates".as_ptr().cast_mut()) == 0;
     let options: *mut Json = if (templates as i32) != 0 {
-        get(app.lib.data, c"templates".as_ptr().cast_mut())
+        get(scene_library().data, c"templates".as_ptr().cast_mut())
     } else {
         get(
             plan(),
@@ -259,7 +268,7 @@ unsafe fn definition_menu(m: *mut c_void, source: *mut i8) {
         )
     };
     let selected0: *mut i8 = if (wall as i32) != 0 {
-        text(app.sel, c"typeId".as_ptr().cast_mut())
+        text(app().sel.get(), c"typeId".as_ptr().cast_mut())
     } else {
         text(plan(), c"activeLayerSet".as_ptr().cast_mut())
     };
@@ -304,8 +313,8 @@ unsafe fn definition_menu(m: *mut c_void, source: *mut i8) {
                     0
                 }) as u32;
                 if (wall as i32) != 0
-                    && (get(app.sel, c"thickness".as_ptr().cast_mut()).is_null()
-                        || (item_locked(app.sel) as i32) != 0)
+                    && (get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
+                        || (item_locked(app().sel.get()) as i32) != 0)
                 {
                     mode |= 1u32;
                 }
@@ -354,27 +363,27 @@ unsafe fn populate(m: *mut c_void, source: *mut i8) {
 
 unsafe fn tool_checked(cmd: i32, action: *mut Json) -> bool {
     if cmd == LAYER_PAINT || cmd == LAYER_PICK || cmd == ZOOM_REGION || cmd == PAN_TOOL {
-        return app.edit_mode == cmd;
+        return app().edit_mode.get() == cmd;
     }
-    if cmd == SELECT_TOOL && app.edit_mode != 0 {
+    if cmd == SELECT_TOOL && app().edit_mode.get() != 0 {
         return false;
     }
     if cmd == DIM_EXTENSIONS {
-        return app.dim_extensions;
+        return app().dim_extensions.get();
     }
     if cmd >= STYLES && cmd < UNITS_MENU {
-        return !app.style.is_null()
-            && app.style
+        return !app().style.get().is_null()
+            && app().style.get()
                 == at(
-                    get(app.lib.data, c"styles".as_ptr().cast_mut()),
+                    get(scene_library().data, c"styles".as_ptr().cast_mut()),
                     cmd - STYLES,
                 );
     }
     if is_library_command(cmd) {
-        return app.tool == PLACE
-            && app.item
+        return app().tool.get() == PLACE
+            && app().item.get()
                 == at(
-                    get(app.lib.data, c"items".as_ptr().cast_mut()),
+                    get(scene_library().data, c"items".as_ptr().cast_mut()),
                     cmd - LIBRARY_ITEM,
                 );
     }
@@ -384,15 +393,15 @@ unsafe fn tool_checked(cmd: i32, action: *mut Json) -> bool {
     if cmd == TOOLS_PANEL {
         return panel_visible(P_PALETTE);
     }
-    return (cmd == app.variant && app.variant != 0)
+    return (cmd == app().variant.get() && app().variant.get() != 0)
         || ((is(
             action,
             c"category".as_ptr().cast_mut(),
             c"tool".as_ptr().cast_mut(),
         ) as i32)
             != 0
-            && app.variant == 0
-            && cmd == app.tool);
+            && app().variant.get() == 0
+            && cmd == app().tool.get());
 }
 
 unsafe fn menu_action(entry: *mut Json, view: i32) -> *mut i8 {
@@ -407,69 +416,49 @@ unsafe fn menu_action(entry: *mut Json, view: i32) -> *mut i8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn menu_help(menu: *mut c_void, cmd: i32, view: i32) -> bool {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < menus.n {
-            {
-                if (*menus.panes.offset(i as isize)).handle != menu {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let items: *mut Json = get(
-                    (*menus.panes.offset(i as isize)).definition,
-                    c"items".as_ptr().cast_mut(),
-                );
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(items) {
-                        {
-                            let name: *mut i8 = menu_action(at(items, j), view);
-                            if (*name) == 0 || command_id(name) != cmd {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let a: *mut Json =
-                                find_id(get(app.lib.data, c"actions".as_ptr().cast_mut()), name);
-                            let message: *mut i8 =
-                                if (*text(a, c"hint".as_ptr().cast_mut()) as i32) != 0 {
-                                    text(a, c"hint".as_ptr().cast_mut())
-                                } else {
-                                    text(a, c"label".as_ptr().cast_mut())
-                                };
-                            if (*message) == 0 {
-                                return false;
-                            }
-                            let mut line: [u16; 1200] = [0; 1200];
-                            wide(
-                                &raw mut line as *mut u16,
-                                ((size_of::<[u16; 1200]>() / size_of::<u16>()) as i32),
-                                message,
-                            );
-                            SetWindowTextW(app.status, &raw mut line as *mut u16);
-                            return true;
-                        }
-                        j += 1;
-                    }
-                }
-                break 'cycle1;
-            }
-            i += 1;
+    let Some(menus) = MENUS.with_borrow(Clone::clone) else {
+        return false;
+    };
+    let Some(pane) = menus.pane(menu) else {
+        return false;
+    };
+    let items = get(pane, c"items".as_ptr().cast_mut());
+    for j in 0..count(items) {
+        let name = menu_action(at(items, j), view);
+        if *name == 0 || command_id(name) != cmd {
+            continue;
         }
+        let action = find_id(
+            get(scene_library().data, c"actions".as_ptr().cast_mut()),
+            name,
+        );
+        let hint = text(action, c"hint".as_ptr().cast_mut());
+        let message = if *hint != 0 {
+            hint
+        } else {
+            text(action, c"label".as_ptr().cast_mut())
+        };
+        if *message == 0 {
+            return false;
+        }
+        let mut line = [0u16; 1200];
+        wide(line.as_mut_ptr(), line.len() as i32, message);
+        SetWindowTextW(app().status.get(), line.as_mut_ptr());
+        return true;
     }
-    return false;
+    false
 }
 
-unsafe fn menu_entry(m: *mut c_void, position: i32, entry: *mut Json, view: i32) {
+unsafe fn menu_entry(menus: &Menus, m: *mut c_void, position: i32, entry: *mut Json, view: i32) {
     let name: *mut i8 = menu_action(entry, view);
     let cmd: i32 = command_id(name);
     if cmd == 0 {
         return;
     }
-    let action: *mut Json = find_id(get(app.lib.data, c"actions".as_ptr().cast_mut()), name);
+    let action: *mut Json = find_id(
+        get(scene_library().data, c"actions".as_ptr().cast_mut()),
+        name,
+    );
     let key: *mut i8 = if cmd == EXIT_APP {
         c"Alt+F4".as_ptr().cast_mut()
     } else {
@@ -525,64 +514,34 @@ unsafe fn menu_entry(m: *mut c_void, position: i32, entry: *mut Json, view: i32)
     mi.hbmpItem = if (state & 8u32) != 0 {
         null_mut::<c_void>()
     } else {
-        menu_glyph(name)
+        menu_glyph(menus, name)
     };
     SetMenuItemInfoW(m, position as u32, 1, &raw mut mi);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn main_menu_popup(m: *mut c_void, view: i32) -> bool {
-    let mut pane: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < menus.n {
-            if (*menus.panes.offset(i as isize)).handle == m {
-                pane = (*menus.panes.offset(i as isize)).definition;
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
-    if pane.is_null() {
+    let Some(menus) = MENUS.with_borrow(Clone::clone) else {
         return false;
-    }
-    let px: i32 = clamp(ui_metric(49) as f64, 16.0f64, 96.0f64) as i32;
-    if menus.px != px {
-        let mut clear: tagMENUITEMINFOW = tagMENUITEMINFOW {
-            cbSize: (size_of::<tagMENUITEMINFOW>() as u32),
-            fMask: 128u32,
+    };
+    let Some(pane) = menus.pane(m) else {
+        return false;
+    };
+    let px = ui_metric(49).clamp(16, 96);
+    if menus.px.replace(px) != px {
+        let mut clear = tagMENUITEMINFOW {
+            cbSize: size_of::<tagMENUITEMINFOW>() as u32,
+            fMask: 128,
             ..Default::default()
         };
-        {
-            let mut k: i32 = 0;
-            while k < menus.n {
-                {
-                    let popup: *mut c_void = (*menus.panes.offset(k as isize)).handle;
-                    let n: i32 = GetMenuItemCount(popup);
-                    {
-                        let mut j: i32 = 0;
-                        while j < n {
-                            SetMenuItemInfoW(popup, j as u32, 1, &raw mut clear);
-                            j += 1;
-                        }
-                    }
-                }
-                k += 1;
+        for popup in &menus.panes {
+            for j in 0..GetMenuItemCount(popup.handle) {
+                SetMenuItemInfoW(popup.handle, j as u32, 1, &mut clear);
             }
         }
-        {
-            let mut i: i32 = 0;
-            while i < menus.count {
-                {
-                    if !(*menus.icons.offset(i as isize)).is_null() {
-                        DeleteObject(*menus.icons.offset(i as isize));
-                    }
-                    (*menus.icons.offset(i as isize)) = null_mut::<c_void>();
-                }
-                i += 1;
-            }
+        for slot in &menus.icons {
+            slot.take();
         }
-        menus.px = px;
     }
     let items: *mut Json = get(pane, c"items".as_ptr().cast_mut());
     if !get(pane, c"source".as_ptr().cast_mut()).is_null() {
@@ -594,7 +553,7 @@ pub unsafe extern "C" fn main_menu_popup(m: *mut c_void, view: i32) -> bool {
                 {
                     let entry: *mut Json = at(items, i);
                     if (*id(entry)) != 0 {
-                        menu_entry(m, i, entry, view);
+                        menu_entry(&menus, m, i, entry, view);
                     }
                 }
                 i += 1;

@@ -1,99 +1,5 @@
+use crate::gl::{self, fixed::*};
 use crate::*;
-#[no_mangle]
-pub unsafe extern "C" fn init_gl(dc: *mut c_void, bitmap: bool) -> bool {
-    app.dc = dc;
-    let mut desc: tagPIXELFORMATDESCRIPTOR = tagPIXELFORMATDESCRIPTOR::default();
-    desc.nSize = (size_of::<tagPIXELFORMATDESCRIPTOR>() as u16);
-    desc.nVersion = 1u16;
-    desc.dwFlags = (32 | (if (bitmap as i32) != 0 { 8 } else { (4 | 1) })) as u32;
-    desc.iPixelType = 0u8;
-    desc.cColorBits = 32u8;
-    desc.cDepthBits = (if (bitmap as i32) != 0 { 16 } else { 24 }) as u8;
-    desc.iLayerType = 0u8;
-    if dc.is_null() {
-        return false;
-    }
-    if GetPixelFormat(dc) == 0 {
-        let format: i32 = ChoosePixelFormat(dc, &raw mut desc);
-        if format == 0 || SetPixelFormat(dc, format, &raw mut desc) == 0 {
-            return false;
-        }
-    }
-    app.rc = wglCreateContext(app.dc);
-    if app.rc.is_null() || wglMakeCurrent(app.dc, app.rc) == 0 {
-        return false;
-    }
-    app.room_cards = null_mut::<RoomCard>();
-    app.card_count = 0;
-    app.texture_names = null_mut::<u32>();
-    app.texture_count = 0;
-    app.list = glGenLists(1);
-    app.outline_list = 0u32;
-    app.feature_list = 0u32;
-    app.pane_list = 0u32;
-    app.feature_limited = false;
-    app.outline_selection = 0u64;
-    glEnable(2929u32);
-    glEnable(2977u32);
-    glEnable(2903u32);
-    glColorMaterial(1032u32, 5634u32);
-    glEnable(2896u32);
-    glEnable(16384u32);
-    glLightModeli(2898u32, 1);
-    let mut diffuse: [f32; 4] = [0.720000029f32, 0.699999988f32, 0.680000007f32, 1.0f32];
-    let mut ambient: [f32; 4] = [0.569999993f32, 0.569999993f32, 0.589999974f32, 1.0f32];
-    glLightfv(16384u32, 4609u32, &raw mut diffuse as *mut f32);
-    glLightModelfv(2899u32, &raw mut ambient as *mut f32);
-    return true;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn release_texture_names() {
-    if app.pane_list != 0 {
-        glDeleteLists(app.pane_list, 1);
-    }
-    if app.feature_list != 0 {
-        glDeleteLists(app.feature_list, 1);
-    }
-    if app.outline_list != 0 {
-        glDeleteLists(app.outline_list, 1);
-    }
-    app.outline_list = 0u32;
-    app.feature_list = 0u32;
-    app.pane_list = 0u32;
-    app.feature_limited = false;
-    app.outline_selection = 0u64;
-    free(app.room_cards as *mut c_void);
-    app.room_cards = null_mut::<RoomCard>();
-    app.card_count = 0;
-    if app.texture_count > 0 {
-        glDeleteTextures(app.texture_count, app.texture_names);
-    }
-    free(app.texture_names as *mut c_void);
-    app.texture_names = null_mut::<u32>();
-    app.texture_count = 0;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn release_gl() {
-    invalidate_walk_map();
-    mirrors_reset();
-    if !app.rc.is_null() {
-        release_texture_names();
-        if app.list != 0 {
-            glDeleteLists(app.list, 1);
-        }
-        wglMakeCurrent(null_mut::<c_void>(), null_mut::<c_void>());
-        wglDeleteContext(app.rc);
-        app.rc = null_mut::<c_void>();
-    }
-    if !app.dc.is_null() {
-        if !app.gl.is_null() {
-            ReleaseDC(app.gl, app.dc);
-        }
-        app.dc = null_mut::<c_void>();
-    }
-}
 
 const SOLID_LOOK: i32 = 0;
 const GHOST_LOOK: i32 = 1;
@@ -109,8 +15,7 @@ struct Pane {
     pub c: V3,
     pub rgba: u32,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Default)]
 struct Display {
     pub ghost: *mut Display,
     pub last_owner: *mut Json,
@@ -132,9 +37,7 @@ struct Display {
     pub high: f64,
     pub edges: FeatureMesh,
     pub features: FeatureMesh,
-    pub panes: *mut Pane,
-    pub n_panes: i32,
-    pub pane_cap: i32,
+    panes: Vec<Pane>,
     pub lines: bool,
     pub shell: bool,
     pub skip: bool,
@@ -148,52 +51,36 @@ struct Display {
 /* Upload once after compiling the list. Windows' OpenGL 1.1 implementation
 otherwise replays image conversion and mip generation for every orbit. */
 
-unsafe fn upload_texture(map: *mut MaterialMap) {
-    if (*map).texture == 0 || (*map).pixels.is_null() {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*map).width * (*map).height {
-            {
-                let c: u32 = *(*map).pixels.offset(i as isize);
-                (*(*map).pixels.offset(i as isize)) =
-                    ((c & 4278255360u32) | ((c >> 16) & 255u32)) | ((c & 255u32) << 16);
-            }
-            i += 1;
-        }
-    }
-    glBindTexture(3553u32, (*map).texture);
-    glTexParameteri(3553u32, 10241u32, 9987);
-    glTexParameteri(3553u32, 10240u32, 9729);
-    glTexParameteri(3553u32, 10242u32, 10497);
-    glTexParameteri(3553u32, 10243u32, 10497);
-    gluBuild2DMipmaps(
-        3553u32,
-        6408,
-        (*map).width,
-        (*map).height,
-        6408u32,
-        5121u32,
-        (*map).pixels as *mut c_void,
-    );
+pub(crate) fn swap_red_blue(c: u32) -> u32 {
+    (c & 0xff00ff00) | ((c >> 16) & 0xff) | ((c & 0xff) << 16)
 }
 
-unsafe fn new_texture() -> u32 {
-    let mut name: u32 = 0u32;
-    glGenTextures(1, &raw mut name);
-    if name != 0 {
-        app.texture_names = (resize(
-            app.texture_names as *mut c_void,
-            (((app.texture_count as usize) + 1usize) * size_of::<u32>()),
-        ) as *mut u32);
-        (*app.texture_names.offset({
-            let old = app.texture_count;
-            app.texture_count += 1;
-            old
-        } as isize)) = name;
+fn upload_pixels(name: u32, width: i32, height: i32, pixels: &mut [u32]) -> bool {
+    if name == 0 || gl::pixel_count(width, height) != Some(pixels.len()) {
+        return false;
     }
-    return name;
+    for pixel in pixels.iter_mut() {
+        *pixel = swap_red_blue(*pixel);
+    }
+    glBindTexture(3553, name);
+    glTexParameteri(3553, 10241, 9987);
+    glTexParameteri(3553, 10240, 9729);
+    glTexParameteri(3553, 10242, 10497);
+    glTexParameteri(3553, 10243, 10497);
+    gl::mipmaps(width, height, pixels)
+}
+
+/// The material book owns the unique decoded pixel allocation until upload.
+unsafe fn upload_texture(map: &MaterialMap) {
+    let Some(count) = gl::pixel_count(map.width, map.height) else {
+        return;
+    };
+    if map.texture == 0 || map.pixels.is_null() || !map.pixels.is_aligned() {
+        return;
+    }
+    // SAFETY: the decoded image owns width * height initialized BGRA pixels.
+    let pixels = unsafe { std::slice::from_raw_parts_mut(map.pixels, count) };
+    upload_pixels(map.texture, map.width, map.height, pixels);
 }
 
 unsafe fn bind_surface(d: *mut Display, index: i32, map: *mut MaterialMap) {
@@ -202,10 +89,10 @@ unsafe fn bind_surface(d: *mut Display, index: i32, map: *mut MaterialMap) {
     }
     if !map.is_null()
         && !(*map).prepared
-        && app.list != 0
+        && app().list.get() != 0
         && (prepare_map(&raw mut (*d).book, index, plan(), 256, false) as i32) != 0
     {
-        (*map).texture = new_texture();
+        (*map).texture = gl::new_texture();
     }
     if !map.is_null() && (*map).texture != 0 {
         glEnable(3553u32);
@@ -231,8 +118,7 @@ unsafe fn bind_surface(d: *mut Display, index: i32, map: *mut MaterialMap) {
             }
         }
     }
-    glMaterialfv(1032u32, 5632u32, &raw mut emission as *mut f32);
-    glMaterialfv(1032u32, 4610u32, &raw mut spec as *mut f32);
+    gl::material(&emission, &spec);
     glMaterialf(
         1032u32,
         5633u32,
@@ -261,26 +147,18 @@ unsafe fn bind_surface(d: *mut Display, index: i32, map: *mut MaterialMap) {
     glBegin(4u32);
 }
 
-unsafe fn draw_vertex(map: *mut MaterialMap, pos: V3, normal: V3, q: *mut V3) {
-    if !map.is_null() && (*map).texture != 0 {
-        let uv: V = if !q.is_null() {
-            card_uv(
-                pos,
-                normal,
-                *q.offset(0isize),
-                *q.offset(1isize),
-                *q.offset(2isize),
-            )
+fn draw_vertex(map: Option<&MaterialMap>, pos: V3, normal: V3, triangle: &[V3; 3]) {
+    if let Some(map) = map.filter(|map| map.texture != 0) {
+        let uv = if map.flame {
+            let [a, b, c] = *triangle;
+            card_uv(pos, normal, a, b, c)
         } else {
-            texture_uv(map, pos, normal)
+            textures::map_uv(map, pos, normal)
         };
         glTexCoord2d(uv.x, uv.y);
     }
     glVertex3d(pos.x, pos.y, pos.z);
 }
-
-/* Retain only visible creases and boundaries, suppressing diagonals shared
-by nearly coplanar triangles. Limit temporary storage on dense imports. */
 
 unsafe fn selected_key() -> u64 {
     let mut key: u64 = 0u64;
@@ -343,7 +221,7 @@ unsafe extern "C" fn draw_edge(arg: *mut c_void, a: V3, b: V3) {
     if !arg.is_null() {
         let n: *mut i32 = arg as *mut i32;
         if (*n) >= 1000000 {
-            app.feature_limited = true;
+            app().feature_limited.set(true);
             return;
         }
         *n += 1;
@@ -545,7 +423,7 @@ unsafe fn record_features(d: *mut Display, o: *mut Json) {
     if (*mesh).n == 0 {
         return;
     }
-    let style: DrawingEdges = drawing_edges(app.mode, o);
+    let style: DrawingEdges = drawing_edges(app().mode.get(), o);
     let hand: bool = style.hand;
     let mut n: i32 = 0;
     let mut pen: EdgeSketch = EdgeSketch {
@@ -556,12 +434,12 @@ unsafe fn record_features(d: *mut Display, o: *mut Json) {
         draw: Some(draw_edge),
         context: &raw mut n as *mut c_void,
     };
-    app.feature_list = glGenLists(1);
-    if app.feature_list == 0 {
+    app().feature_list.set(glGenLists(1));
+    if app().feature_list.get() == 0 {
         feature_edges(mesh, None, null_mut::<c_void>());
         return;
     }
-    glNewList(app.feature_list, 4864u32);
+    glNewList(app().feature_list.get(), 4864u32);
     glPushAttrib(1048575u32);
     glDisable(2896u32);
     glDisable(3553u32);
@@ -597,7 +475,7 @@ unsafe fn record_features(d: *mut Display, o: *mut Json) {
     glPopAttrib();
     glEndList();
     {
-        let place = &raw mut app.feature_limited;
+        let place = app().feature_limited.as_ptr();
         *place = ((*place as i32) | ((*mesh).limited as i32)) != 0;
         *place
     };
@@ -624,9 +502,9 @@ unsafe fn record_outline(d: *mut Display) {
     if (*d).edges.n == 0 {
         return;
     }
-    app.outline_list = glGenLists(1);
-    if app.outline_list != 0 {
-        glNewList(app.outline_list, 4864u32);
+    app().outline_list.set(glGenLists(1));
+    if app().outline_list.get() != 0 {
+        glNewList(app().outline_list.get(), 4864u32);
         glPushAttrib(1048575u32);
         glDisable(2896u32);
         glDisable(2929u32);
@@ -634,7 +512,7 @@ unsafe fn record_outline(d: *mut Display) {
         glEnable(3042u32);
         glBlendFunc(770u32, 771u32);
         glLineWidth(1.5f32);
-        let ink: u32 = drawing_colors(app.prefs).line;
+        let ink: u32 = drawing_colors(app().prefs.get()).line;
         glColor4ub(
             ((ink as u64) & 255u64) as u8,
             (((((ink as u16) as i32) >> 8) as u64) & 255u64) as u8,
@@ -725,7 +603,7 @@ unsafe fn xray_look(d: *mut Display, ref_: *mut FinishRef, code: u32) -> i32 {
         (*d).last_owner = owner;
         (*d).last_look = GHOST_LOOK;
         if !get(owner, c"catalogId".as_ptr().cast_mut()).is_null() {
-            let it: *mut Json = definition(app.lib, owner);
+            let it: *mut Json = definition(scene_library(), owner);
             if !get(it, c"mep".as_ptr().cast_mut()).is_null() {
                 (*d).last_look = SOLID_LOOK;
             } else if !get(it, c"fixtureProfile".as_ptr().cast_mut()).is_null()
@@ -772,95 +650,64 @@ unsafe fn bind_xray(d: *mut Display, look: i32) {
 /* Translucent panes must be composited after the opaque surfaces and sky.
 Keeping them separate also lets hidden-line depth tests see through them. */
 
-unsafe fn save_pane(
-    d: *mut Display,
-    a: V3,
-    b: V3,
-    c: V3,
-    mut rgb: u32,
-    map: *mut MaterialMap,
+fn save_pane(
+    panes: &mut Vec<Pane>,
+    [a, b, c]: [V3; 3],
+    rgb: u32,
+    map: Option<&MaterialMap>,
+    glass: u32,
+    glass_opacity: f64,
 ) -> bool {
-    if (*d).n_panes >= 262144 {
+    if panes.len() >= 262_144 || panes.try_reserve(1).is_err() {
         return false;
     }
-    if (*d).n_panes == (*d).pane_cap {
-        (*d).pane_cap = if (*d).pane_cap != 0 {
-            (2 * (*d).pane_cap)
-        } else {
-            128
-        };
-        (*d).panes = (resize(
-            (*d).panes as *mut c_void,
-            (((*d).pane_cap as usize) * size_of::<Pane>()),
-        ) as *mut Pane);
-    }
-    let mut alpha: f64 = 0.3f64;
-    if app.mode == R_GLASS {
-        rgb = (*d).glass;
-        alpha = (*d).glass_opacity;
-    } else if app.mode == R_HAND {
-        rgb = 15660024u32;
-        alpha = 0.25f64;
-    } else if app.mode == LINE_MODE || app.mode == R_TECH {
-        rgb = 14543090u32;
-    } else if app.mode == CLAY {
-        rgb = 15134451u32;
-    } else if !map.is_null() {
-        alpha = (*map).opacity * (1.0f64 - (*map).transmission * 0.7f64);
-    }
-    (*(*d).panes.offset({
-        let old = (*d).n_panes;
-        (*d).n_panes += 1;
-        old
-    } as isize)) = Pane {
-        a: a,
-        b: b,
-        c: c,
-        rgba: ((rgb & 16777215u32)
-            | ((clamp(round(alpha * 255.0f64), 0.0f64, 255.0f64) as u32) << 24)),
+    let (color, alpha) = match app().mode.get() {
+        R_GLASS => (glass, glass_opacity),
+        R_HAND => (15660024, 0.25),
+        LINE_MODE | R_TECH => (14543090, 0.3),
+        CLAY => (15134451, 0.3),
+        _ => (
+            rgb,
+            map.map_or(0.3, |m| m.opacity * (1.0 - m.transmission * 0.7)),
+        ),
     };
-    return true;
+    panes.push(Pane {
+        a,
+        b,
+        c,
+        rgba: (color & 0xffffff) | ((clamp(round(alpha * 255.0), 0.0, 255.0) as u32) << 24),
+    });
+    true
 }
 
-unsafe fn record_panes(d: *mut Display) {
-    if (*d).n_panes == 0 {
+fn record_panes(panes: &[Pane]) {
+    if panes.is_empty() {
         return;
     }
-    app.pane_list = glGenLists(1);
-    if app.pane_list != 0 {
-        glNewList(app.pane_list, 4864u32);
-        glPushAttrib(1048575u32);
-        glDisable(2896u32);
-        glDisable(3553u32);
-        glDisable(3008u32);
-        glEnable(3042u32);
-        glBlendFunc(770u32, 771u32);
-        glDepthMask(0u8);
-        glBegin(4u32);
-        {
-            let mut i: i32 = 0;
-            while i < (*d).n_panes {
-                {
-                    let p: *mut Pane = (*d).panes.offset(i as isize);
-                    let ink: u32 = (*p).rgba;
-                    glColor4ub(
-                        (ink >> 16) as u8,
-                        (ink >> 8) as u8,
-                        ink as u8,
-                        (ink >> 24) as u8,
-                    );
-                    glVertex3d((*p).a.x, (*p).a.y, (*p).a.z);
-                    glVertex3d((*p).b.x, (*p).b.y, (*p).b.z);
-                    glVertex3d((*p).c.x, (*p).c.y, (*p).c.z);
-                }
-                i += 1;
-            }
-        }
-        glEnd();
-        glPopAttrib();
-        glEndList();
+    let list = glGenLists(1);
+    app().pane_list.set(list);
+    if list == 0 {
+        return;
     }
-    free((*d).panes as *mut c_void);
+    glNewList(list, 4864);
+    glPushAttrib(1048575);
+    glDisable(2896);
+    glDisable(3553);
+    glDisable(3008);
+    glEnable(3042);
+    glBlendFunc(770, 771);
+    glDepthMask(0);
+    glBegin(4);
+    for pane in panes {
+        let [b, g, r, alpha] = pane.rgba.to_le_bytes();
+        glColor4ub(r, g, b, alpha);
+        for vertex in [pane.a, pane.b, pane.c] {
+            glVertex3d(vertex.x, vertex.y, vertex.z);
+        }
+    }
+    glEnd();
+    glPopAttrib();
+    glEndList();
 }
 
 unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u32) {
@@ -881,11 +728,11 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u3
             active = true;
         }
         rgb = (*ref_).rgb;
-        if app.mode != CLAY
-            && app.mode != LINE_MODE
-            && app.mode != R_GLASS
-            && app.mode != R_TECH
-            && app.mode != R_HAND
+        if app().mode.get() != CLAY
+            && app().mode.get() != LINE_MODE
+            && app().mode.get() != R_GLASS
+            && app().mode.get() != R_TECH
+            && app().mode.get() != R_HAND
         {
             index = (*ref_).map;
         }
@@ -924,7 +771,7 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u3
             edge_triangle(&raw mut (*d).features, a, b, c, (*d).group);
         }
     }
-    let transparent: bool = (if app.mode == R_GLASS {
+    let transparent: bool = (if app().mode.get() == R_GLASS {
         ((((*d).shell as i32) != 0 || (glass as i32) != 0) as i32)
     } else {
         ((look == 0 && !(*d).opaque && (glass as i32) != 0) as i32)
@@ -934,7 +781,14 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u3
     }
     if (transparent as i32) != 0
         && (*d).ghost.is_null()
-        && (save_pane(d, a, b, c, rgb, original) as i32) != 0
+        && save_pane(
+            &mut (*d).panes,
+            [a, b, c],
+            rgb,
+            original.as_ref(),
+            (*d).glass,
+            (*d).glass_opacity,
+        )
     {
         return;
     }
@@ -982,19 +836,19 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u3
         if look == BORDER_LOOK {
             rgb = (rgb & 16711422u32) >> 1;
         }
-    } else if (transparent as i32) != 0 && app.mode == CLAY {
+    } else if (transparent as i32) != 0 && app().mode.get() == CLAY {
         rgb = 15134451u32;
-    } else if (transparent as i32) != 0 && app.mode == R_TECH {
+    } else if (transparent as i32) != 0 && app().mode.get() == R_TECH {
         rgb = 14543090u32;
-    } else if app.mode == CLAY {
+    } else if app().mode.get() == CLAY {
         rgb = if ((*d).tinted as i32) != 0 {
             rgb
         } else {
             (*d).clay
         };
-    } else if app.mode == R_HAND {
+    } else if app().mode.get() == R_HAND {
         rgb = 16645110u32;
-    } else if app.mode == LINE_MODE || app.mode == R_TECH {
+    } else if app().mode.get() == LINE_MODE || app().mode.get() == R_TECH {
         if glass {
             rgb = 10467017u32;
         } else if !original.is_null() && (*original).glow > 0.0f64 {
@@ -1007,7 +861,7 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u3
         {
             rgb = 15987437u32;
         }
-    } else if app.mode == R_GLASS {
+    } else if app().mode.get() == R_GLASS {
         rgb = if (transparent as i32) != 0 {
             (*d).glass
         } else {
@@ -1025,7 +879,7 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u3
             (if look != 0 {
                 1.0f64
             } else {
-                (if app.mode == R_GLASS {
+                (if app().mode.get() == R_GLASS {
                     (if (transparent as i32) != 0 {
                         (*d).glass_opacity
                     } else {
@@ -1051,35 +905,31 @@ unsafe extern "C" fn triangle(arg: *mut c_void, a: V3, b: V3, c: V3, mut rgb: u3
         rgb as u8,
         clamp(round(255.0f64 * opacity), 0.0f64, 255.0f64) as u8,
     );
-    let mut vertices: [V3; 3] = [a, b, c];
-    let q: *mut V3 = (if !map.is_null() && ((*map).flame as i32) != 0 {
-        (&raw mut vertices as *mut V3)
-    } else {
-        null_mut::<V3>()
-    });
-    draw_vertex(map, a, normal, q);
-    draw_vertex(map, b, normal, q);
-    draw_vertex(map, c, normal, q);
+    let vertices = [a, b, c];
+    // SAFETY: a non-null map belongs to the scene's live material book.
+    let material = unsafe { map.as_ref() };
+    for vertex in vertices {
+        draw_vertex(material, vertex, normal, &vertices);
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn clear_camera() {
-    drop(app.lens);
-    app.lens = null_mut::<Json>();
-    app.camera_moved = false;
-    app.focus_length = 0.0f64;
-    app.fit_aspect = 0.0f64;
-    app.fit_box = ViewBox::default();
+    drop(app().lens.take());
+    app().camera_moved.set(false);
+    app().focus_length.set(0.0f64);
+    app().fit_aspect.set(0.0f64);
+    app().fit_box.set(ViewBox::default());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn orthographic_view() -> bool {
-    return app.view == ISO_VIEW
-        || app.view == FRONT_VIEW
-        || app.view == SIDE_VIEW
-        || ((app.view == FRAME_VIEW || app.view == FLOOR_VIEW)
+    return app().view.get() == ISO_VIEW
+        || app().view.get() == FRONT_VIEW
+        || app().view.get() == SIDE_VIEW
+        || ((app().view.get() == FRAME_VIEW || app().view.get() == FLOOR_VIEW)
             && (is(
-                app.lens,
+                app().lens.get(),
                 c"kind".as_ptr().cast_mut(),
                 c"orthographic".as_ptr().cast_mut(),
             ) as i32)
@@ -1088,8 +938,11 @@ pub unsafe extern "C" fn orthographic_view() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn current_camera() -> *mut Json {
-    return (if (*id(app.lens) as i32) != 0 {
-        find_id(get(plan(), c"cameras".as_ptr().cast_mut()), id(app.lens))
+    return (if (*id(app().lens.get()) as i32) != 0 {
+        find_id(
+            get(plan(), c"cameras".as_ptr().cast_mut()),
+            id(app().lens.get()),
+        )
     } else {
         null_mut::<Json>()
     });
@@ -1184,7 +1037,7 @@ unsafe fn overview_box(view: i32) -> ViewBox {
     m.current = &raw mut m.house;
     let floor0: bool = view == FLOOR_VIEW;
     let mut s: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: plan(),
         triangle: Triangle::new(measure_vertex_range),
         user: &raw mut m as *mut c_void,
@@ -1382,8 +1235,8 @@ unsafe fn frame_box_view(
 }
 
 unsafe fn canvas_aspect() -> f64 {
-    return if app.width > 0 && app.height > 0 {
-        ((app.width as f64) / (app.height as f64))
+    return if app().width.get() > 0 && app().height.get() > 0 {
+        ((app().width.get() as f64) / (app().height.get() as f64))
     } else {
         1.6f64
     };
@@ -1474,25 +1327,33 @@ unsafe fn overview_pose(view: i32, lens: *mut Json, fov: f64, box_: ViewBox) -> 
 }
 
 unsafe fn set_overview() {
-    app.fit_aspect = canvas_aspect();
-    let pose: Overview = overview_pose(app.view, app.lens, app.fov, app.fit_box);
-    app.target = v(pose.target.x, pose.target.z);
-    app.eye = pose.target.y;
-    app.distance = pose.distance;
-    app.yaw = pose.yaw;
-    app.pitch = pose.pitch;
-    app.camera_moved = false;
+    app().fit_aspect.set(canvas_aspect());
+    let pose: Overview = overview_pose(
+        app().view.get(),
+        app().lens.get(),
+        app().fov.get(),
+        app().fit_box.get(),
+    );
+    app().target.set(v(pose.target.x, pose.target.z));
+    app().eye.set(pose.target.y);
+    app().distance.set(pose.distance);
+    app().yaw.set(pose.yaw);
+    app().pitch.set(pose.pitch);
+    app().camera_moved.set(false);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fit_overview() {
-    app.fit_box = overview_box(app.view);
-    app.fit_revision = app.doc.revision;
+    app().fit_box.set(overview_box(app().view.get()));
+    app().fit_revision.set(app().doc.get().revision);
     set_overview();
 }
 
 unsafe fn refit_overview() {
-    if !app.fit_box.valid || app.fit_aspect <= 0.0f64 || app.doc.revision != app.fit_revision {
+    if !app().fit_box.get().valid
+        || app().fit_aspect.get() <= 0.0f64
+        || app().doc.get().revision != app().fit_revision.get()
+    {
         fit_overview();
     } else {
         set_overview();
@@ -1511,7 +1372,7 @@ pub unsafe extern "C" fn open_overview(kind: i32, ortho: bool) -> bool {
     }
     if ortho {
         setstr(
-            app.lens,
+            app().lens.get(),
             c"view".as_ptr().cast_mut(),
             if kind == FRAME_VIEW {
                 c"framing".as_ptr().cast_mut()
@@ -1524,15 +1385,15 @@ pub unsafe extern "C" fn open_overview(kind: i32, ortho: bool) -> bool {
             },
         );
         setstr(
-            app.lens,
+            app().lens.get(),
             c"kind".as_ptr().cast_mut(),
             c"orthographic".as_ptr().cast_mut(),
         );
-        unset(app.lens, c"iso".as_ptr().cast_mut());
-        camera_look(plan(), app.lens);
+        unset(app().lens.get(), c"iso".as_ptr().cast_mut());
+        camera_look(plan(), app().lens.get());
         refit_overview();
         nav_reset();
-        app.rebuild = true;
+        app().rebuild.set(true);
         arrange_windows();
         update_ui();
         redraw();
@@ -1542,20 +1403,20 @@ pub unsafe extern "C" fn open_overview(kind: i32, ortho: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn resize_overview() {
-    if (app.lens.is_null()
-        || (app.camera_moved as i32) != 0
-        || (app.printing as i32) != 0
-        || app.view == PLAN_VIEW
-        || app.view == WALK_VIEW
-        || fabs(canvas_aspect() - app.fit_aspect) < 0.01f64)
+    if (app().lens.get().is_null()
+        || (app().camera_moved.get() as i32) != 0
+        || (app().printing.get() as i32) != 0
+        || app().view.get() == PLAN_VIEW
+        || app().view.get() == WALK_VIEW
+        || fabs(canvas_aspect() - app().fit_aspect.get()) < 0.01f64)
     {
         return;
     }
-    if !get(app.lens, c"section".as_ptr().cast_mut()).is_null() {
-        if option(app.lens, c"fit".as_ptr().cast_mut(), true) {
-            apply_camera(app.lens);
+    if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null() {
+        if option(app().lens.get(), c"fit".as_ptr().cast_mut(), true) {
+            apply_camera(app().lens.get());
         }
-    } else if (*id(app.lens)) == 0 {
+    } else if (*id(app().lens.get())) == 0 {
         refit_overview();
     }
 }
@@ -1564,9 +1425,9 @@ pub unsafe extern "C" fn resize_overview() {
 pub unsafe extern "C" fn frame_view() {
     clear_camera();
     let d: *mut Json = camera_defaults(plan());
-    app.lens = node(OBJECT);
+    app().lens.set(node(OBJECT));
     setstr(
-        app.lens,
+        app().lens.get(),
         c"kind".as_ptr().cast_mut(),
         if (orthographic_view() as i32) != 0 {
             c"orthographic".as_ptr().cast_mut()
@@ -1574,19 +1435,19 @@ pub unsafe extern "C" fn frame_view() {
             c"perspective".as_ptr().cast_mut()
         },
     );
-    let view: *mut i8 = if app.view == WALK_VIEW {
+    let view: *mut i8 = if app().view.get() == WALK_VIEW {
         c"camera".as_ptr().cast_mut()
     } else {
-        (if app.view == FLOOR_VIEW {
+        (if app().view.get() == FLOOR_VIEW {
             c"floor-overview".as_ptr().cast_mut()
         } else {
-            (if app.view == ISO_VIEW {
+            (if app().view.get() == ISO_VIEW {
                 c"isometric".as_ptr().cast_mut()
             } else {
                 (if (orthographic_view() as i32) != 0 {
                     c"ortho-overview".as_ptr().cast_mut()
                 } else {
-                    (if app.view == FRAME_VIEW {
+                    (if app().view.get() == FRAME_VIEW {
                         c"framing".as_ptr().cast_mut()
                     } else {
                         c"overview".as_ptr().cast_mut()
@@ -1595,19 +1456,19 @@ pub unsafe extern "C" fn frame_view() {
             })
         })
     };
-    setstr(app.lens, c"view".as_ptr().cast_mut(), view);
-    if app.view == ISO_VIEW {
-        setnum(app.lens, c"iso".as_ptr().cast_mut(), 0.0f64);
+    setstr(app().lens.get(), c"view".as_ptr().cast_mut(), view);
+    if app().view.get() == ISO_VIEW {
+        setnum(app().lens.get(), c"iso".as_ptr().cast_mut(), 0.0f64);
     }
-    if app.view == FLOOR_VIEW || app.view == WALK_VIEW {
-        setstr(app.lens, c"levelId".as_ptr().cast_mut(), level_id());
+    if app().view.get() == FLOOR_VIEW || app().view.get() == WALK_VIEW {
+        setstr(app().lens.get(), c"levelId".as_ptr().cast_mut(), level_id());
     }
-    camera_look(plan(), app.lens);
-    app.fov = clamp(
-        if app.view == WALK_VIEW {
+    camera_look(plan(), app().lens.get());
+    app().fov.set(clamp(
+        if app().view.get() == WALK_VIEW {
             number(d, c"fov".as_ptr().cast_mut(), 55.0f64)
         } else {
-            (if app.view == FLOOR_VIEW {
+            (if app().view.get() == FLOOR_VIEW {
                 number(d, c"floorFov".as_ptr().cast_mut(), 50.0f64)
             } else {
                 49.0f64
@@ -1615,27 +1476,35 @@ pub unsafe extern "C" fn frame_view() {
         },
         5.0f64,
         150.0f64,
-    );
-    if app.view != WALK_VIEW {
+    ));
+    if app().view.get() != WALK_VIEW {
         fit_overview();
     } else {
         let b: Bounds = model_box(plan(), null_mut::<f64>(), null_mut::<f64>());
-        app.target = mul(add(b.lo, b.hi), 0.5f64);
-        app.distance = fmax(200.0f64, dist(b.lo, b.hi) * 1.22f64);
-        app.pitch = clamp(
+        app().target.set(mul(add(b.lo, b.hi), 0.5f64));
+        app()
+            .distance
+            .set(fmax(200.0f64, dist(b.lo, b.hi) * 1.22f64));
+        app().pitch.set(clamp(
             ((-num(d, c"pitch".as_ptr().cast_mut())) * 3.141592653589793f64) / 180.0f64,
             -1.5f64,
             1.5f64,
-        );
-        app.focus_length = 100.0f64;
-        app.yaw = 0.0f64;
-        if app.faces.n != 0 {
-            app.target = (*app.faces.room.offset(0isize)).label;
+        ));
+        app().focus_length.set(100.0f64);
+        app().yaw.set(0.0f64);
+        if app().faces.get().n != 0 {
+            app()
+                .target
+                .set((*app().faces.get().room.offset(0isize)).label);
         }
-        app.walk_base = walk_base_at(plan(), floor_data(), app.target);
-        app.eye = app.walk_base + number(d, c"eyeHeight".as_ptr().cast_mut(), 60.0f64);
+        app()
+            .walk_base
+            .set(walk_base_at(plan(), floor_data(), app().target.get()));
+        app()
+            .eye
+            .set(app().walk_base.get() + number(d, c"eyeHeight".as_ptr().cast_mut(), 60.0f64));
     }
-    if !app.printing {
+    if !app().printing.get() {
         nav_reset();
     }
 }
@@ -1643,77 +1512,45 @@ pub unsafe extern "C" fn frame_view() {
 const MAP_WIDTH: i32 = 300;
 const MAP_HEIGHT: i32 = 220;
 const MAP_INSET: i32 = 14;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct WalkMap {
-    pub width: i32,
-    pub height: i32,
-    pub level: i32,
-    pub dpi: i32,
-    pub ready: bool,
-    pub center: V,
-    pub pixels: *mut u32,
+    width: i32,
+    height: i32,
+    level: i32,
+    dpi: i32,
+    center: V,
+    pixels: Vec<u32>,
 }
-static mut floor_map: WalkMap = unsafe { zeroed::<WalkMap>() };
+
+thread_local! {
+    // A draw keeps its snapshot across invalidation, never a borrowed TLS slot.
+    static FLOOR_MAP: std::cell::RefCell<Option<std::rc::Rc<WalkMap>>> = const { std::cell::RefCell::new(None) };
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn invalidate_walk_map() {
-    free(floor_map.pixels as *mut c_void);
-    floor_map = WalkMap::default();
+pub extern "C" fn invalidate_walk_map() {
+    FLOOR_MAP.set(None);
 }
 
-/* Use the regular plan renderer and keep just one small bitmap. Panning
-this view never changes the user's zoom, origin or layer selection. */
-
-unsafe fn map_image(w: i32, h: i32) -> bool {
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    if dc.is_null() {
-        return false;
-    }
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO {
-        bmiHeader: tagBITMAPINFOHEADER {
-            biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-            biWidth: w,
-            biHeight: h,
-            biPlanes: 1u16,
-            biBitCount: 32u16,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut c_void = null_mut::<c_void>();
-    let bitmap: *mut c_void = CreateDIBSection(
-        dc,
-        &raw mut bi,
-        0u32,
-        &raw mut bits,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    if bitmap.is_null() || bits.is_null() {
-        if !bitmap.is_null() {
-            DeleteObject(bitmap);
-        }
-        DeleteDC(dc);
-        return false;
-    }
-    let old: *mut c_void = SelectObject(dc, bitmap);
-    let state: PlanWindow = begin_plan_output(
-        app.level,
+unsafe fn map_image(w: i32, h: i32) -> Option<WalkMap> {
+    let surface = MemorySurface::dib(w, h)?;
+    let dc = surface.dc();
+    let state = PlanOutput::begin(
+        app().level.get(),
         null_mut::<Json>(),
-        app.target,
+        app().target.get(),
         (ui_dpi() as f64) / 192.0f64,
         w,
         h,
     );
     render_plan(dc);
-    end_plan_output(state);
+    std::mem::drop(state);
     let mut frame: tagRECT = tagRECT {
         left: 0,
         top: 0,
         right: w,
         bottom: h,
     };
-    SetDCBrushColor(dc, ui_palette.border);
+    SetDCBrushColor(dc, ui_colors().border);
     FrameRect(dc, &raw mut frame, GetStockObject(18));
     let mut label: tagRECT = tagRECT {
         left: 1,
@@ -1721,11 +1558,11 @@ unsafe fn map_image(w: i32, h: i32) -> bool {
         right: ui_px(74),
         bottom: ui_px(19),
     };
-    SetDCBrushColor(dc, ui_palette.chrome);
+    SetDCBrushColor(dc, ui_colors().chrome);
     FillRect(dc, &raw mut label, GetStockObject(18));
-    SetTextColor(dc, ui_palette.muted);
-    if !app.font.is_null() {
-        SelectObject(dc, app.font);
+    SetTextColor(dc, ui_colors().muted);
+    if !app().font.get().is_null() {
+        SelectObject(dc, app().font.get());
     }
     DrawTextW(
         dc,
@@ -1734,34 +1571,21 @@ unsafe fn map_image(w: i32, h: i32) -> bool {
         &raw mut label,
         (((32 | 1) | 4) | 2048) as u32,
     );
-    GdiFlush();
-    floor_map.pixels = (resize(
-        floor_map.pixels as *mut c_void,
-        ((w as usize) * (h as usize) * size_of::<u32>()),
-    ) as *mut u32);
-    let pixels: *mut u32 = bits as *mut u32;
-    {
-        let mut i: i32 = 0;
-        while i < w * h {
-            {
-                let c: u32 = *pixels.offset(i as isize);
-                (*floor_map.pixels.offset(i as isize)) = ((4278190080u32 | ((c >> 16) & 255u32))
-                    | (c & 65280u32))
-                    | ((c & 255u32) << 16);
-            }
-            i += 1;
-        }
-    }
-    SelectObject(dc, old);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-    floor_map.level = app.level;
-    floor_map.dpi = ui_dpi();
-    floor_map.width = w;
-    floor_map.height = h;
-    floor_map.center = app.target;
-    floor_map.ready = true;
-    return true;
+    let mut bitmap = surface.finish();
+    // SAFETY: the drawing DC has been released, and GDI has no other user.
+    let image = unsafe { bitmap.pixels_mut()? };
+    let pixels = image
+        .iter()
+        .map(|&c| swap_red_blue(c) | 0xff000000)
+        .collect();
+    Some(WalkMap {
+        level: app().level.get(),
+        dpi: ui_dpi(),
+        width: w,
+        height: h,
+        center: app().target.get(),
+        pixels,
+    })
 }
 
 unsafe fn minimap() {
@@ -1769,27 +1593,33 @@ unsafe fn minimap() {
     let factor: f64 = (ui_dpi() as f64) / 96.0f64;
     let w: i32 = fmin(
         ui_px(MAP_WIDTH) as f64,
-        (app.width / 2 - inset - ui_px(6)) as f64,
+        (app().width.get() / 2 - inset - ui_px(6)) as f64,
     ) as i32;
     let h: i32 = fmin(
         ui_px(MAP_HEIGHT) as f64,
-        (app.height / 2 - inset - ui_px(6)) as f64,
+        (app().height.get() / 2 - inset - ui_px(6)) as f64,
     ) as i32;
-    let mut delta: V = mul(sub(app.target, floor_map.center), 0.5f64 * factor);
-    let mut show: bool = !app.tiled && w >= ui_px(110) && h >= ui_px(80);
-    if (show as i32) != 0
-        && (!floor_map.ready
-            || floor_map.dpi != ui_dpi()
-            || floor_map.level != app.level
-            || w != floor_map.width
-            || h != floor_map.height
-            || fabs(delta.x) > (w as f64) * 0.3f64
-            || fabs(delta.y) > (h as f64) * 0.3f64)
-    {
-        show = map_image(w, h);
-        delta = v(0.0f64, 0.0f64);
+    let mut map = None;
+    let mut delta = V::default();
+    if !app().tiled.get() && w >= ui_px(110) && h >= ui_px(80) {
+        map = FLOOR_MAP.with_borrow(Clone::clone);
+        if let Some(old) = &map {
+            delta = mul(sub(app().target.get(), old.center), 0.5 * factor);
+        }
+        if map.as_ref().is_none_or(|old| {
+            old.dpi != ui_dpi()
+                || old.level != app().level.get()
+                || old.width != w
+                || old.height != h
+                || delta.x.abs() > f64::from(w) * 0.3
+                || delta.y.abs() > f64::from(h) * 0.3
+        }) {
+            map = map_image(w, h).map(std::rc::Rc::new);
+            FLOOR_MAP.set(map.clone());
+            delta = V::default();
+        }
     }
-    if !show && !walker_locked() {
+    if map.is_none() && !walker_locked() {
         return;
     }
     glPushAttrib(((((((8192 | 1) | 16384) | 8) | 4096) | 4) | 524288) as u32);
@@ -1805,8 +1635,8 @@ unsafe fn minimap() {
     glLoadIdentity();
     glOrtho(
         0.0f64,
-        app.width as f64,
-        app.height as f64,
+        app().width.get() as f64,
+        app().height.get() as f64,
         0.0f64,
         -1i32 as f64,
         1.0f64,
@@ -1814,19 +1644,19 @@ unsafe fn minimap() {
     glMatrixMode(5888u32);
     glPushMatrix();
     glLoadIdentity();
-    if show {
+    if let Some(map) = map {
         glEnable(3089u32);
         glScissor(inset, inset, w, h);
-        glRasterPos2i(inset, app.height - inset);
-        glDrawPixels(w, h, 6408u32, 5121u32, floor_map.pixels as *mut c_void);
+        glRasterPos2i(inset, app().height.get() - inset);
+        gl::draw_pixels(w, h, &map.pixels);
         glTranslated(
             (inset as f64) + (w as f64) * 0.5f64 + delta.x,
-            (((app.height - inset) as f64) - (h as f64) * 0.5f64) + delta.y,
+            (((app().height.get() - inset) as f64) - (h as f64) * 0.5f64) + delta.y,
             0.0f64,
         );
         glScaled(factor, factor, 1.0f64);
         glRotated(
-            ((-app.yaw) * 180.0f64) / 3.141592653589793f64,
+            ((-app().yaw.get()) * 180.0f64) / 3.141592653589793f64,
             0.0f64,
             0.0f64,
             1.0f64,
@@ -1859,8 +1689,8 @@ unsafe fn minimap() {
     if walker_locked() {
         glLoadIdentity();
         glTranslated(
-            (app.width as f64) * 0.5f64,
-            (app.height as f64) * 0.5f64,
+            (app().width.get() as f64) * 0.5f64,
+            (app().height.get() as f64) * 0.5f64,
             0.0f64,
         );
         glScaled(factor, factor, 1.0f64);
@@ -1879,19 +1709,14 @@ unsafe fn minimap() {
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_gl() {
-    if app.width < 1 || app.height < 1 {
+    if app().width.get() < 1 || app().height.get() < 1 {
         return;
     }
-    if (if !app.rc.is_null() {
-        wglMakeCurrent(app.dc, app.rc)
-    } else {
-        (init_gl(GetDC(app.gl), false) as i32)
-    }) == 0
-    {
+    if !gl::bind_window() {
         release_gl();
-        let dc: *mut c_void = GetDC(app.gl);
+        let dc: *mut c_void = GetDC(app().gl.get());
         let mut r: tagRECT = tagRECT::default();
-        GetClientRect(app.gl, &raw mut r);
+        GetClientRect(app().gl.get(), &raw mut r);
         DrawTextW(
             dc,
             wide_ptr!("OpenGL could not initialize."),
@@ -1899,11 +1724,11 @@ pub unsafe extern "C" fn paint_gl() {
             &raw mut r,
             ((1 | 4) | 32) as u32,
         );
-        ReleaseDC(app.gl, dc);
+        ReleaseDC(app().gl.get(), dc);
         return;
     }
     render_gl();
-    SwapBuffers(app.dc);
+    gl::present();
 }
 
 #[no_mangle]
@@ -1930,73 +1755,54 @@ unsafe fn room_texture(
     dc: *mut c_void,
     title: *mut c_void,
     subfont: *mut c_void,
-    lines: *mut RoomCaption,
-    budget: *mut i32,
-    half: *mut V,
+    lines: &RoomCaption,
+    budget: &mut i32,
+    half: &mut V,
 ) -> u32 {
+    let Some(labels) = lines
+        .lines
+        .get(..lines.n as usize)
+        .filter(|lines| !lines.is_empty())
+    else {
+        return 0;
+    };
     let mut text0: [u16; 1024] = [0; 1024];
     let oldfont: *mut c_void = SelectObject(dc, title);
     let mut w: i32 = 0;
-    let h: i32 = 101 + ((*lines).n - 1) * 48;
+    let h: i32 = 101 + (lines.n - 1) * 48;
     {
-        let mut i: i32 = 0;
-        while i < (*lines).n {
-            {
-                if i == 1 {
-                    SelectObject(dc, subfont);
-                }
-                wide(
-                    &raw mut text0 as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    (*lines).lines[i as usize],
-                );
-                let mut size: tagSIZE = tagSIZE::default();
-                GetTextExtentPoint32W(
-                    dc,
-                    &raw mut text0 as *mut u16,
-                    wcslen(&raw mut text0 as *mut u16) as i32,
-                    &raw mut size,
-                );
-                if size.cx > w {
-                    w = size.cx;
-                }
+        for (index, &label) in labels.iter().enumerate() {
+            let i = index as i32;
+            if i == 1 {
+                SelectObject(dc, subfont);
             }
-            i += 1;
+            wide(
+                &raw mut text0 as *mut u16,
+                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                label,
+            );
+            let mut size: tagSIZE = tagSIZE::default();
+            GetTextExtentPoint32W(
+                dc,
+                &raw mut text0 as *mut u16,
+                wcslen(&raw mut text0 as *mut u16) as i32,
+                &raw mut size,
+            );
+            if size.cx > w {
+                w = size.cx;
+            }
         }
     }
     SelectObject(dc, oldfont);
     w = clamp((w + 44) as f64, 64.0f64, 1024.0f64) as i32;
-    let mut cost: i32 = 1;
-    while cost < w {
-        cost *= 2;
+    let cost = ((w as u32).next_power_of_two() * (h as u32).next_power_of_two() * 4) as i32;
+    if cost > *budget {
+        return 0;
     }
-    let mut rows: i32 = 1;
-    while rows < h {
-        rows *= 2;
-    }
-    cost *= rows * 4;
-    if cost > (*budget) {
-        return 0u32;
-    }
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO::default();
-    bi.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;
-    bi.bmiHeader.biPlanes = 1u16;
-    bi.bmiHeader.biBitCount = 32u16;
-    let mut data: *mut c_void = null_mut::<c_void>();
-    let bitmap: *mut c_void = CreateDIBSection(
-        dc,
-        &raw mut bi,
-        0u32,
-        &raw mut data,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    if bitmap.is_null() {
-        return 0u32;
-    }
-    let old: *mut c_void = SelectObject(dc, bitmap);
+    let Some(surface) = MemorySurface::dib(w, -h) else {
+        return 0;
+    };
+    let dc = surface.dc();
     let pen: *mut c_void = CreatePen(
         0,
         2,
@@ -2004,96 +1810,77 @@ unsafe fn room_texture(
     );
     let oldpen: *mut c_void = SelectObject(dc, pen);
     let oldbrush: *mut c_void = SelectObject(dc, GetStockObject(0));
-    memset(data, 0, (w as usize) * (h as usize) * 4usize);
     RoundRect(dc, 1, 1, w - 1, h - 1, 28, 28);
     SetBkMode(dc, 1);
     {
-        let mut i: i32 = 0;
-        while i < (*lines).n {
-            {
-                SelectObject(dc, if i != 0 { subfont } else { title });
-                SetTextColor(
-                    dc,
-                    (if i != 0 {
-                        ((((91u8 as i32) | (((84u8 as u16) as i32) << 8)) as u32)
-                            | ((70u8 as u32) << 16))
-                    } else {
-                        ((((43u8 as i32) | (((41u8 as u16) as i32) << 8)) as u32)
-                            | ((36u8 as u32) << 16))
-                    }),
-                );
-                wide(
-                    &raw mut text0 as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    (*lines).lines[i as usize],
-                );
-                let top: i32 = if i != 0 { (83 + (i - 1) * 48) } else { 17 };
-                let mut bounds: tagRECT = tagRECT {
-                    left: 17,
-                    top: top,
-                    right: w - 17,
-                    bottom: top + (if i != 0 { 48 } else { 66 }),
-                };
-                DrawTextW(
-                    dc,
-                    &raw mut text0 as *mut u16,
-                    -1i32,
-                    &raw mut bounds,
-                    ((((2048 | 32768) | 1) | 32) | 4) as u32,
-                );
-            }
-            i += 1;
+        for (index, &label) in labels.iter().enumerate() {
+            let i = index as i32;
+            SelectObject(dc, if i != 0 { subfont } else { title });
+            SetTextColor(
+                dc,
+                (if i != 0 {
+                    ((((91u8 as i32) | (((84u8 as u16) as i32) << 8)) as u32)
+                        | ((70u8 as u32) << 16))
+                } else {
+                    ((((43u8 as i32) | (((41u8 as u16) as i32) << 8)) as u32)
+                        | ((36u8 as u32) << 16))
+                }),
+            );
+            wide(
+                &raw mut text0 as *mut u16,
+                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                label,
+            );
+            let top: i32 = if i != 0 { (83 + (i - 1) * 48) } else { 17 };
+            let mut bounds: tagRECT = tagRECT {
+                left: 17,
+                top: top,
+                right: w - 17,
+                bottom: top + (if i != 0 { 48 } else { 66 }),
+            };
+            DrawTextW(
+                dc,
+                &raw mut text0 as *mut u16,
+                -1i32,
+                &raw mut bounds,
+                ((((2048 | 32768) | 1) | 32) | 4) as u32,
+            );
         }
     }
-    GdiFlush();
-    SelectObject(dc, oldfont);
+    // Drop the private drawing DC before accessing any of its pixels.
     SelectObject(dc, oldbrush);
     SelectObject(dc, oldpen);
     DeleteObject(pen);
-    let pixels: *mut u32 = data as *mut u32;
-    {
-        let mut i: i32 = 0;
-        while i < w * h {
-            {
-                let c: u32 = (*pixels.offset(i as isize)) & 16777215u32;
-                (*pixels.offset(i as isize)) = if c == 0 {
-                    16777215u32
-                } else {
-                    (c | (if c == 16777215u32 {
-                        3674210304u32
-                    } else {
-                        4278190080u32
-                    }))
-                };
-            }
-            i += 1;
-        }
-    }
-    let texture: u32 = new_texture();
-    if texture != 0 {
-        let mut image: MaterialMap = MaterialMap {
-            pixels: pixels,
-            width: w,
-            height: h,
-            texture: texture,
-            ..Default::default()
+    let mut bitmap = surface.finish();
+    // SAFETY: no native user can still be drawing to the DIB.
+    let Some(pixels) = (unsafe { bitmap.pixels_mut() }) else {
+        return 0;
+    };
+    for pixel in pixels.iter_mut() {
+        let color = *pixel & 0xffffff;
+        *pixel = match color {
+            0 => 0x00ffffff,
+            0xffffff => 0xdbffffff,
+            _ => color | 0xff000000,
         };
-        upload_texture(&raw mut image);
-        *budget -= cost;
-        (*half) = v((w as f64) / 11.0f64, (h as f64) / 11.0f64);
     }
-    SelectObject(dc, old);
-    DeleteObject(bitmap);
-    return texture;
+    let texture = gl::new_texture();
+    if !upload_pixels(texture, w, h, pixels) {
+        return 0;
+    }
+    *budget -= cost;
+    *half = v(f64::from(w) / 11.0, f64::from(h) / 11.0);
+    texture
 }
 
 unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
-    if !app.preview_hosts.is_null()
-        || (!headset && app.view == FRAME_VIEW)
+    if !app().preview_hosts.get().is_null()
+        || (!headset && app().view.get() == FRAME_VIEW)
         || !visible(plan(), c"room-labels-3d".as_ptr().cast_mut(), true)
     {
         return;
     }
+    let mut cards = Vec::new();
     let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
     if dc.is_null() {
         return;
@@ -2138,18 +1925,18 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
         let mut k: i32 = 0;
         'cycle1: while k < count(levels) {
             {
-                let i: i32 = (app.level + k) % count(levels);
+                let i: i32 = (app().level.get() + k) % count(levels);
                 let level: *mut Json = at(levels, i);
-                if !get(lens, c"_topLevel".as_ptr().cast_mut()).is_null() && i > app.level {
+                if !get(lens, c"_topLevel".as_ptr().cast_mut()).is_null() && i > app().level.get() {
                     {
                         k += 1;
                         continue 'cycle1;
                     }
                 }
                 if !headset
-                    && app.view == FLOOR_VIEW
-                    && i != app.level
-                    && (i > app.level
+                    && app().view.get() == FLOOR_VIEW
+                    && i != app().level.get()
+                    && (i > app().level.get()
                         || !option(lens, c"showLowerFloors".as_ptr().cast_mut(), true))
                 {
                     {
@@ -2160,7 +1947,7 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
                 let mut f: Faces = detect(plan(), id(level));
                 {
                     let mut j: i32 = 0;
-                    'cycle2: while j < f.n && budget > 0 && app.card_count < 512 {
+                    'cycle2: while j < f.n && budget > 0 && cards.len() < 512 {
                         {
                             let r: *mut Room = f.room.offset(j as isize);
                             let mut lines: RoomCaption = RoomCaption::default();
@@ -2206,9 +1993,9 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
                                 dc,
                                 heading,
                                 subfont,
-                                &raw mut lines,
-                                &raw mut budget,
-                                &raw mut card.half,
+                                &lines,
+                                &mut budget,
+                                &mut card.half,
                             );
                             if card.texture == 0 {
                                 {
@@ -2216,21 +2003,13 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
                                     continue 'cycle2;
                                 }
                             }
-                            app.room_cards = (resize(
-                                app.room_cards as *mut c_void,
-                                (((app.card_count as usize) + 1usize) * size_of::<RoomCard>()),
-                            ) as *mut RoomCard);
-                            (*app.room_cards.offset({
-                                let old = app.card_count;
-                                app.card_count += 1;
-                                old
-                            } as isize)) = card;
+                            cards.push(card);
                         }
                         j += 1;
                     }
                 }
                 free_faces(&raw mut f);
-                if budget <= 0 || app.card_count >= 512 {
+                if budget <= 0 || cards.len() >= 512 {
                     break 'cycle1;
                 }
             }
@@ -2240,18 +2019,17 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
     DeleteObject(heading);
     DeleteObject(subfont);
     DeleteDC(dc);
+    gl::set_cards(cards);
 }
 
-unsafe fn draw_room_cards(walk: bool) {
-    if app.card_count == 0 {
+fn draw_room_cards(walk: bool) {
+    let count = gl::card_count();
+    if count == 0 {
         return;
     }
-    let mut m: [f64; 16] = [0.0; 16];
-    let mut p: [f64; 16] = [0.0; 16];
-    let mut viewport: [i32; 4] = [0; 4];
-    glGetDoublev(2982u32, &raw mut m as *mut f64);
-    glGetDoublev(2983u32, &raw mut p as *mut f64);
-    glGetIntegerv(2978u32, &raw mut viewport as *mut i32);
+    let m = gl::modelview();
+    let p = gl::projection();
+    let viewport = gl::viewport();
     let u: V3 = V3 {
         x: m[0],
         y: m[4],
@@ -2270,149 +2048,118 @@ unsafe fn draw_room_cards(walk: bool) {
     glEnable(3042u32);
     glBlendFunc(770u32, 771u32);
     glColor4ub(255u8, 255u8, 255u8, 255u8);
-    {
-        let mut i: i32 = app.card_count - 1;
-        while i >= 0 {
-            {
-                let card: *mut RoomCard = app.room_cards.offset(i as isize);
-                (*card).screen = Bounds::default();
-                (*card).through = !walk && app.level == (*card).floor;
-                if (*card).through {
-                    glDisable(2929u32);
-                } else {
-                    glEnable(2929u32);
-                }
-                glBindTexture(3553u32, (*card).texture);
-                let a: V3 = times(u, (*card).half.x);
-                let b: V3 = times(v0, (*card).half.y);
-                let c: V3 = (*card).center;
-                let left: V3 = plus(c, times(a, -1i32 as f64));
-                let right: V3 = plus(c, a);
-                let mut q: [V3; 4] = [
-                    plus(left, b),
-                    plus(right, b),
-                    plus(right, times(b, -1i32 as f64)),
-                    plus(left, times(b, -1i32 as f64)),
-                ];
-                glBegin(7u32);
-                {
-                    let mut k: i32 = 0;
-                    while k < 4 {
-                        {
-                            glTexCoord2i((k == 1 || k == 2) as i32, (k >= 2) as i32);
-                            glVertex3d(q[k as usize].x, q[k as usize].y, q[k as usize].z);
-                        }
-                        k += 1;
-                    }
-                }
-                glEnd();
-                {
-                    let mut k: i32 = 0;
-                    while k < 4 {
-                        {
-                            let mut x: f64 = 0.0;
-                            let mut y: f64 = 0.0;
-                            let mut z: f64 = 0.0;
-                            if (gluProject(
-                                q[k as usize].x,
-                                q[k as usize].y,
-                                q[k as usize].z,
-                                &raw mut m as *mut f64,
-                                &raw mut p as *mut f64,
-                                &raw mut viewport as *mut i32,
-                                &raw mut x,
-                                &raw mut y,
-                                &raw mut z,
-                            ) != 0
-                                && z >= 0.0f64
-                                && z <= 1.0f64)
-                            {
-                                (*card).depth = z;
-                                include(&raw mut (*card).screen, v(x, (viewport[3] as f64) - y));
-                            }
-                        }
-                        k += 2;
-                    }
+    for index in (0..count).rev() {
+        let Some(mut card) = gl::card(index) else {
+            continue;
+        };
+        card.screen = Bounds::default();
+        card.through = !walk && app().level.get() == card.floor;
+        if card.through {
+            glDisable(2929);
+        } else {
+            glEnable(2929);
+        }
+        glBindTexture(3553, card.texture);
+        let a = times(u, card.half.x);
+        let b = times(v0, card.half.y);
+        let left = plus(card.center, times(a, -1.0));
+        let right = plus(card.center, a);
+        let q = [
+            plus(left, b),
+            plus(right, b),
+            plus(right, times(b, -1.0)),
+            plus(left, times(b, -1.0)),
+        ];
+        glBegin(7);
+        for (i, point) in q.iter().enumerate() {
+            glTexCoord2i(i32::from(i == 1 || i == 2), i32::from(i >= 2));
+            glVertex3d(point.x, point.y, point.z);
+        }
+        glEnd();
+        for point in [q[0], q[2]] {
+            if let Some(screen) = gl::project(point, &m, &p, &viewport) {
+                if (0.0..=1.0).contains(&screen.z) {
+                    card.depth = screen.z;
+                    geometry::grow(
+                        &mut card.screen,
+                        v(screen.x, f64::from(viewport[3]) - screen.y),
+                    );
                 }
             }
-            i -= 1;
         }
+        gl::update_card(index, card);
     }
     glPopAttrib();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_card_hit(x: i32, y: i32) -> *mut Json {
-    if (app.rebuild as i32) != 0 || !visible(plan(), c"room-labels-3d".as_ptr().cast_mut(), true) {
-        return null_mut::<Json>();
-    }
+    if !on_editor_thread()
+        || app().rebuild.get()
+        || !visible(plan(), c"room-labels-3d".as_ptr().cast_mut(), true)
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < app.card_count {
+        return null_mut();
+    }
+    for index in 0..gl::card_count() {
+        let Some(card) = gl::card(index) else {
+            continue;
+        };
+        let b = card.screen;
+        if !b.valid
+            || !(b.lo.x..=b.hi.x).contains(&f64::from(x))
+            || !(b.lo.y..=b.hi.y).contains(&f64::from(y))
+        {
+            continue;
+        }
+        if !card.through && gl::is_current() {
+            let mut depth = [1.0f32];
+            let row = app().height.get().saturating_sub(1).saturating_sub(y);
+            if !gl::read_depth(x, row, 1, 1, &mut depth)
+                || f64::from(depth[0]) + 0.0001 < card.depth
             {
-                let c: *mut RoomCard = app.room_cards.offset(i as isize);
-                let b: Bounds = (*c).screen;
-                if (!b.valid
-                    || (x as f64) < b.lo.x
-                    || (x as f64) > b.hi.x
-                    || (y as f64) < b.lo.y
-                    || (y as f64) > b.hi.y)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !(*c).through && wglGetCurrentContext() == app.rc {
-                    let mut depth: f32 = 1.0f32;
-                    glReadPixels(
-                        x,
-                        app.height - 1 - y,
-                        1,
-                        1,
-                        6402u32,
-                        5126u32,
-                        &raw mut depth as *mut c_void,
-                    );
-                    if ((depth as f64) + 0.0001f64 < (*c).depth) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                }
-                if !(*c).tag.is_null()
-                    && strcmp(
-                        entity_group(plan(), (*c).tag),
-                        c"roomTags".as_ptr().cast_mut(),
-                    ) == 0
-                    && !item_locked((*c).tag)
-                {
-                    return (*c).tag;
-                }
+                continue;
             }
-            i += 1;
+        }
+        if !card.tag.is_null()
+            && strcmp(
+                entity_group(plan(), card.tag),
+                c"roomTags".as_ptr().cast_mut(),
+            ) == 0
+            && !item_locked(card.tag)
+        {
+            return card.tag;
         }
     }
-    return null_mut::<Json>();
+    null_mut()
 }
 
-// Upload a bottom-up GDI bitmap over the 3D viewport, preserving the caller's GL state.
-
+/// # Safety
+/// Provide a writable bottom-up GDI image containing w * h pixels. The
+/// pointer must be unique and no GDI operation may write during the upload.
 #[no_mangle]
 pub unsafe extern "C" fn overlay_pixels(pixels: *mut u32, w: i32, h: i32, left: i32, bottom: i32) {
-    GdiFlush();
-    {
-        let mut i: i32 = 0;
-        while i < w * h {
-            if (*pixels.offset(i as isize)) != 0 {
-                let c: u32 = *pixels.offset(i as isize);
-                (*pixels.offset(i as isize)) = ((4278190080u32 | ((c & 255u32) << 16))
-                    | (c & 65280u32))
-                    | ((c >> 16) & 255u32);
-            }
-            i += 1;
-        }
+    let Some(n) = gl::pixel_count(w, h) else {
+        return;
+    };
+    if pixels.is_null() || !pixels.is_aligned() || GdiFlush() == 0 {
+        return;
+    }
+    // SAFETY: the host owns the image and guarantees the checked dimensions.
+    overlay_image(
+        unsafe { std::slice::from_raw_parts_mut(pixels, n) },
+        w,
+        h,
+        left,
+        bottom,
+    );
+}
+
+pub(crate) fn overlay_image(pixels: &mut [u32], w: i32, h: i32, left: i32, bottom: i32) {
+    if gl::pixel_count(w, h) != Some(pixels.len()) || !gl::is_current() {
+        return;
+    }
+    for pixel in pixels.iter_mut().filter(|c| **c != 0) {
+        *pixel = swap_red_blue(*pixel) | 0xff000000;
     }
     glPushAttrib((((8192 | 16384) | 1) | 4096) as u32);
     glDisable(2929u32);
@@ -2427,10 +2174,10 @@ pub unsafe extern "C" fn overlay_pixels(pixels: *mut u32, w: i32, h: i32, left: 
     glPushMatrix();
     glLoadIdentity();
     glRasterPos2d(
-        (2.0f64 * (left as f64)) / (app.width as f64) - 1.0f64,
-        (2.0f64 * (bottom as f64)) / (app.height as f64) - 1.0f64,
+        (2.0f64 * (left as f64)) / (app().width.get() as f64) - 1.0f64,
+        (2.0f64 * (bottom as f64)) / (app().height.get() as f64) - 1.0f64,
     );
-    glDrawPixels(w, h, 6408u32, 5121u32, pixels as *mut c_void);
+    gl::draw_pixels(w, h, pixels);
     glPopMatrix();
     glMatrixMode(5889u32);
     glPopMatrix();
@@ -2462,45 +2209,20 @@ unsafe fn compass_heading(degrees: f64) -> *mut u16 {
 }
 
 unsafe fn sky_indicator(options: *mut Json) {
-    let moon: bool = app.mouse_nav == MOON_MOVE;
-    if ((!moon && app.mouse_nav != SUN_MOVE)
-        || (app.printing as i32) != 0
+    let moon: bool = app().mouse_nav.get() == MOON_MOVE;
+    if ((!moon && app().mouse_nav.get() != SUN_MOVE)
+        || (app().printing.get() as i32) != 0
         || (recording_active() as i32) != 0
-        || app.width < ui_px(160)
-        || app.height < ui_px(156))
+        || app().width.get() < ui_px(160)
+        || app().height.get() < ui_px(156))
     {
         return;
     }
     let W: i32 = ui_px(124);
     let H: i32 = ui_px(116);
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    if dc.is_null() {
-        return;
-    }
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO {
-        bmiHeader: tagBITMAPINFOHEADER {
-            biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-            biWidth: W,
-            biHeight: H,
-            biPlanes: 1u16,
-            biBitCount: 32u16,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut c_void = null_mut::<c_void>();
-    let bmp: *mut c_void = CreateDIBSection(
-        dc,
-        &raw mut bi,
-        0u32,
-        &raw mut bits,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    if !bmp.is_null() && !bits.is_null() {
-        let old: *mut c_void = SelectObject(dc, bmp);
-        memset(bits, 0, (W * H * 4) as usize);
-        let angle: V = sky_angles(options, app.mouse_nav);
+    if let Some(surface) = MemorySurface::dib(W, H) {
+        let dc = surface.dc();
+        let angle: V = sky_angles(options, app().mouse_nav.get());
         let north: f64 = num(settings(plan()), c"northAngle".as_ptr().cast_mut());
         let az: f64 = (angle.x * 3.141592653589793f64) / 180.0f64;
         let radius: f64 = (ui_px(4) as f64)
@@ -2509,8 +2231,8 @@ unsafe fn sky_indicator(options: *mut Json) {
         let y: i32 = ui_px(44) - (round(cos(az) * radius) as i32);
         SelectObject(dc, GetStockObject(18));
         SelectObject(dc, GetStockObject(19));
-        SetDCPenColor(dc, ui_palette.border);
-        SetDCBrushColor(dc, ui_palette.raised);
+        SetDCPenColor(dc, ui_colors().border);
+        SetDCBrushColor(dc, ui_colors().raised);
         Ellipse(
             dc,
             W / 2 - ui_px(39),
@@ -2518,8 +2240,8 @@ unsafe fn sky_indicator(options: *mut Json) {
             W / 2 + ui_px(40),
             ui_px(84),
         );
-        SetDCPenColor(dc, ui_palette.muted);
-        SetDCBrushColor(dc, ui_palette.field);
+        SetDCPenColor(dc, ui_colors().muted);
+        SetDCBrushColor(dc, ui_colors().field);
         Ellipse(
             dc,
             W / 2 - ui_px(19),
@@ -2527,15 +2249,15 @@ unsafe fn sky_indicator(options: *mut Json) {
             W / 2 + ui_px(20),
             ui_px(64),
         );
-        SetDCPenColor(dc, ui_palette.text);
+        SetDCPenColor(dc, ui_colors().text);
         Rectangle(dc, W / 2 - ui_px(8), ui_px(38), W / 2 + ui_px(9), ui_px(51));
-        SetDCPenColor(dc, ui_palette.accent);
+        SetDCPenColor(dc, ui_colors().accent);
         MoveToEx(dc, W / 2 - ui_px(5), ui_px(49), null_mut::<tagPOINT>());
         LineTo(dc, W / 2 + ui_px(6), ui_px(49));
-        if !app.font.is_null() {
-            SelectObject(dc, app.font);
+        if !app().font.get().is_null() {
+            SelectObject(dc, app().font.get());
         }
-        SetTextColor(dc, ui_palette.text);
+        SetTextColor(dc, ui_colors().text);
         SetBkMode(dc, 1);
         let mut top: tagRECT = tagRECT {
             left: 0,
@@ -2575,8 +2297,8 @@ unsafe fn sky_indicator(options: *mut Json) {
         );
         Ellipse(dc, x - ui_px(6), y - ui_px(6), x + ui_px(7), y + ui_px(7));
         if moon {
-            SetDCPenColor(dc, ui_palette.raised);
-            SetDCBrushColor(dc, ui_palette.raised);
+            SetDCPenColor(dc, ui_colors().raised);
+            SetDCBrushColor(dc, ui_colors().raised);
             Ellipse(dc, x - ui_px(1), y - ui_px(7), x + ui_px(9), y + ui_px(3));
         }
         let mut title: [u16; 64] = [0; 64];
@@ -2592,8 +2314,8 @@ unsafe fn sky_indicator(options: *mut Json) {
             angle.y,
             compass_heading(angle.x - north),
         );
-        theme_fill(dc, &raw mut label, ui_palette.raised);
-        SetDCBrushColor(dc, ui_palette.border);
+        theme_fill(dc, &raw mut label, ui_colors().raised);
+        SetDCBrushColor(dc, ui_colors().border);
         FrameRect(dc, &raw mut label, GetStockObject(18));
         DrawTextW(
             dc,
@@ -2602,31 +2324,29 @@ unsafe fn sky_indicator(options: *mut Json) {
             &raw mut label,
             ((32 | 1) | 4) as u32,
         );
-        overlay_pixels(
-            bits as *mut u32,
-            W,
-            H,
-            app.width - W - ui_px(12),
-            app.height - H - ui_px(12),
-        );
-        SelectObject(dc, old);
+        let mut bitmap = surface.finish();
+        // SAFETY: all GDI drawing is complete and the DC has been released.
+        if let Some(pixels) = unsafe { bitmap.pixels_mut() } {
+            overlay_image(
+                pixels,
+                W,
+                H,
+                app().width.get() - W - ui_px(12),
+                app().height.get() - H - ui_px(12),
+            );
+        }
     }
-    if !bmp.is_null() {
-        DeleteObject(bmp);
-    }
-    DeleteDC(dc);
 }
 
 unsafe fn coordinate_axes() {
-    if ((app.printing as i32) != 0
-        || app.width < ui_px(152)
-        || app.height < ui_px(152)
-        || !option(app.prefs, c"axesFloating".as_ptr().cast_mut(), true))
+    if ((app().printing.get() as i32) != 0
+        || app().width.get() < ui_px(152)
+        || app().height.get() < ui_px(152)
+        || !option(app().prefs.get(), c"axesFloating".as_ptr().cast_mut(), true))
     {
         return;
     }
-    let mut m: [f64; 16] = [0.0; 16];
-    glGetDoublev(2982u32, &raw mut m as *mut f64);
+    let m = gl::modelview();
     glPushAttrib(1048575u32);
     glDisable(2896u32);
     glDisable(3553u32);
@@ -2636,9 +2356,9 @@ unsafe fn coordinate_axes() {
     glLoadIdentity();
     glOrtho(
         0.0f64,
-        app.width as f64,
+        app().width.get() as f64,
         0.0f64,
-        app.height as f64,
+        app().height.get() as f64,
         -1i32 as f64,
         1.0f64,
     );
@@ -2650,78 +2370,76 @@ unsafe fn coordinate_axes() {
         V { x: -m[8], y: -m[9] },
         V { x: m[4], y: m[5] },
     ];
-    static mut colors: [[u8; 3]; 3] = [
+    const COLORS: [[u8; 3]; 3] = [
         [224u8, 60u8, 49u8],
         [46u8, 157u8, 58u8],
         [47u8, 111u8, 224u8],
     ];
-    static mut glyphs: [[V; 6]; 3] = unsafe {
+    const glyphs: &[[V; 6]; 3] = &[
+        {
+            let mut values = [V { x: 0., y: 0. }; 6];
+            values[0] = V {
+                x: -3i32 as f64,
+                y: 4.0f64,
+            };
+            values[1] = V {
+                x: 3.0f64,
+                y: -4i32 as f64,
+            };
+            values[2] = V {
+                x: 3.0f64,
+                y: 4.0f64,
+            };
+            values[3] = V {
+                x: -3i32 as f64,
+                y: -4i32 as f64,
+            };
+            values
+        },
         [
-            {
-                let mut values = [zeroed::<V>(); 6];
-                values[0] = V {
-                    x: -3i32 as f64,
-                    y: 4.0f64,
-                };
-                values[1] = V {
-                    x: 3.0f64,
-                    y: -4i32 as f64,
-                };
-                values[2] = V {
-                    x: 3.0f64,
-                    y: 4.0f64,
-                };
-                values[3] = V {
-                    x: -3i32 as f64,
-                    y: -4i32 as f64,
-                };
-                values
+            V {
+                x: -3i32 as f64,
+                y: 4.0f64,
             },
-            [
-                V {
-                    x: -3i32 as f64,
-                    y: 4.0f64,
-                },
-                zeroed::<V>(),
-                V {
-                    x: 3.0f64,
-                    y: 4.0f64,
-                },
-                zeroed::<V>(),
-                zeroed::<V>(),
-                V {
-                    x: 0.0f64,
-                    y: -4i32 as f64,
-                },
-            ],
-            [
-                V {
-                    x: -3i32 as f64,
-                    y: 4.0f64,
-                },
-                V {
-                    x: 3.0f64,
-                    y: 4.0f64,
-                },
-                V {
-                    x: 3.0f64,
-                    y: 4.0f64,
-                },
-                V {
-                    x: -3i32 as f64,
-                    y: -4i32 as f64,
-                },
-                V {
-                    x: -3i32 as f64,
-                    y: -4i32 as f64,
-                },
-                V {
-                    x: 3.0f64,
-                    y: -4i32 as f64,
-                },
-            ],
-        ]
-    };
+            V { x: 0., y: 0. },
+            V {
+                x: 3.0f64,
+                y: 4.0f64,
+            },
+            V { x: 0., y: 0. },
+            V { x: 0., y: 0. },
+            V {
+                x: 0.0f64,
+                y: -4i32 as f64,
+            },
+        ],
+        [
+            V {
+                x: -3i32 as f64,
+                y: 4.0f64,
+            },
+            V {
+                x: 3.0f64,
+                y: 4.0f64,
+            },
+            V {
+                x: 3.0f64,
+                y: 4.0f64,
+            },
+            V {
+                x: -3i32 as f64,
+                y: -4i32 as f64,
+            },
+            V {
+                x: -3i32 as f64,
+                y: -4i32 as f64,
+            },
+            V {
+                x: 3.0f64,
+                y: -4i32 as f64,
+            },
+        ],
+    ];
     {
         let mut k: i32 = 0;
         while k < 3 {
@@ -2735,7 +2453,8 @@ unsafe fn coordinate_axes() {
                 let factor: f32 = (ui_dpi() as f32) / 96.0f32;
                 glScalef(factor, factor, 1.0f32);
                 glTranslated(44.0f64, 44.0f64, 0.0f64);
-                glColor3ubv((&raw mut colors as *mut [u8; 3]).offset(k as isize) as *mut u8);
+                let [red, green, blue] = COLORS[k as usize];
+                glColor3ub(red, green, blue);
                 glLineWidth(2.0f32 * factor);
                 glBegin(1u32);
                 glVertex2i(0, 0);
@@ -2753,28 +2472,15 @@ unsafe fn coordinate_axes() {
                         {
                             glLineWidth(factor * (if pass != 0 { 1.5f32 } else { 3.5f32 }));
                             if pass != 0 {
-                                glColor3ubv(
-                                    (&raw mut colors as *mut [u8; 3]).offset(k as isize) as *mut u8
-                                );
+                                let [red, green, blue] = COLORS[k as usize];
+                                glColor3ub(red, green, blue);
                             } else {
                                 glColor3ub(255u8, 255u8, 255u8);
                             }
                             glBegin(1u32);
-                            {
-                                let mut i: i32 = 0;
-                                while i < (if k != 0 { 6 } else { 4 }) {
-                                    glVertex2d(
-                                        (*((&raw mut glyphs as *mut [V; 6]).offset(k as isize)
-                                            as *mut V)
-                                            .offset(i as isize))
-                                        .x,
-                                        (*((&raw mut glyphs as *mut [V; 6]).offset(k as isize)
-                                            as *mut V)
-                                            .offset(i as isize))
-                                        .y,
-                                    );
-                                    i += 1;
-                                }
+                            let end = if k == 0 { 4 } else { 6 };
+                            for point in &glyphs[k as usize][..end] {
+                                glVertex2d(point.x, point.y);
                             }
                             glEnd();
                         }
@@ -2794,25 +2500,27 @@ unsafe fn coordinate_axes() {
 
 #[no_mangle]
 pub unsafe extern "C" fn render_head(head: *mut HeadView) {
-    let walk: bool = !head.is_null() || app.view == WALK_VIEW;
+    if !gl::is_current() {
+        return;
+    }
+    let _busy = EditorGuard::enter();
+    let walk: bool = !head.is_null() || app().view.get() == WALK_VIEW;
     let ortho: bool = head.is_null() && (orthographic_view() as i32) != 0;
     let width: i32 = if !head.is_null() {
         (*head).width
     } else {
-        app.width
+        app().width.get()
     };
     let height: i32 = if !head.is_null() {
         (*head).height
     } else {
-        app.height
+        app().height.get()
     };
     if width < 1 || height < 1 {
         return;
     }
-    static mut last_head: bool = false;
-    if ((last_head as i32) != ((head != (null_mut::<c_void>() as *mut HeadView)) as i32)) {
-        last_head = (head != (null_mut::<c_void>() as *mut HeadView));
-        app.rebuild = true;
+    if gl::headset_changed(!head.is_null()) {
+        app().rebuild.set(true);
     }
     let lens: *mut Json = node(OBJECT);
     if head.is_null() {
@@ -2823,37 +2531,37 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         if !head.is_null() {
             null_mut::<Json>()
         } else {
-            app.lens
+            app().lens.get()
         },
     );
     if head.is_null() {
         display_slices(options, lens);
     }
-    let xray: bool = (app.mep_xray as i32) != 0
-        && (!head.is_null() || app.view != FRAME_VIEW)
-        && app.preview_hosts.is_null();
+    let xray: bool = (app().mep_xray.get() as i32) != 0
+        && (!head.is_null() || app().view.get() != FRAME_VIEW)
+        && app().preview_hosts.get().is_null();
     let mode: i32 = if !head.is_null() || (xray as i32) != 0 {
         SHADED
     } else {
         render_mode(options)
     };
-    if mode != app.mode {
-        app.rebuild = true;
-        app.mode = mode;
+    if mode != app().mode.get() {
+        app().rebuild.set(true);
+        app().mode.set(mode);
     }
     let mut sky: Sky = Sky::default();
     let forward: V3 = if !head.is_null() {
         (*head).forward
     } else {
         V3 {
-            x: (-sin(app.yaw)) * cos(app.pitch),
-            y: -sin(app.pitch),
-            z: (-cos(app.yaw)) * cos(app.pitch),
+            x: (-sin(app().yaw.get())) * cos(app().pitch.get()),
+            y: -sin(app().pitch.get()),
+            z: (-cos(app().yaw.get())) * cos(app().pitch.get()),
         }
     };
     sky_build(&raw mut sky, plan(), options, lens, forward, head.is_null());
     let aspect: f64 = (width as f64) / (height as f64);
-    let far_clip: f64 = fmax(1600.0f64, app.distance * 4.0f64);
+    let far_clip: f64 = fmax(1600.0f64, app().distance.get() * 4.0f64);
     glViewport(0, 0, width, height);
     let bg: u32 = sky.background;
     glClearColor(
@@ -2875,7 +2583,7 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
             fmax(12000.0f64, far_clip),
         );
     } else if ortho {
-        let half: f64 = app.distance * 0.52f64;
+        let half: f64 = app().distance.get() * 0.52f64;
         glOrtho(
             (-half) * aspect,
             half * aspect,
@@ -2886,25 +2594,25 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         );
     } else {
         gluPerspective(
-            if app.fov > 0.0f64 {
-                app.fov
+            if app().fov.get() > 0.0f64 {
+                app().fov.get()
             } else {
                 ((if (walk as i32) != 0 { 67 } else { 49 }) as f64)
             },
             aspect,
-            near_plane(walk, app.distance, lens),
+            near_plane(walk, app().distance.get(), lens),
             far_clip,
         );
     }
     glMatrixMode(5888u32);
     glLoadIdentity();
-    let dx: f64 = sin(app.yaw) * cos(app.pitch);
-    let dy: f64 = sin(app.pitch);
-    let dz: f64 = cos(app.yaw) * cos(app.pitch);
-    let mut x: f64 = app.target.x;
-    let mut y: f64 = app.eye;
-    let mut z: f64 = app.target.y;
-    let r: f64 = app.distance;
+    let dx: f64 = sin(app().yaw.get()) * cos(app().pitch.get());
+    let dy: f64 = sin(app().pitch.get());
+    let dz: f64 = cos(app().yaw.get()) * cos(app().pitch.get());
+    let mut x: f64 = app().target.get().x;
+    let mut y: f64 = app().eye.get();
+    let mut z: f64 = app().target.get().y;
+    let r: f64 = app().distance.get();
     if !head.is_null() {
         x = (*head).eye.x;
         y = (*head).eye.y;
@@ -2967,10 +2675,10 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         (ambient + 0.015f64) as f32,
         1.0f32,
     ];
-    glLightModelfv(2899u32, &raw mut fill as *mut f32);
-    glLightfv(16384u32, 4609u32, &raw mut power as *mut f32);
-    glLightfv(16384u32, 4610u32, &raw mut power as *mut f32);
-    glLightfv(16384u32, 4611u32, &raw mut light as *mut f32);
+    gl::ambient(&fill);
+    gl::light(16384u32, gl::Light::Diffuse, &power);
+    gl::light(16384u32, gl::Light::Specular, &power);
+    gl::light(16384u32, gl::Light::Position, &light);
     let eye: V3 = if (walk as i32) != 0 {
         V3 { x: x, y: y, z: z }
     } else {
@@ -2987,22 +2695,23 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         x + (if (walk as i32) != 0 { 0.0f64 } else { (dx * r) }),
         z + (if (walk as i32) != 0 { 0.0f64 } else { (dz * r) }),
     );
-    let selection: u64 = if head.is_null() && !app.printing && !walker_view() {
+    let selection: u64 = if head.is_null() && !app().printing.get() && !walker_view() {
         selected_key()
     } else {
         0u64
     };
-    if (app.rebuild as i32) != 0
-        || app.list == 0
-        || selection != app.outline_selection
-        || (((app.turning_plants as i32) != 0
+    if (app().rebuild.get() as i32) != 0
+        || app().list.get() == 0
+        || selection != app().outline_selection.get()
+        || (((app().turning_plants.get() as i32) != 0
             || (flag(lens, c"hideFacing".as_ptr().cast_mut()) as i32) != 0)
-            && dist(camera_xz, app.image_eye) > (if !head.is_null() { 18.0f64 } else { 0.01f64 }))
+            && dist(camera_xz, app().image_eye.get())
+                > (if !head.is_null() { 18.0f64 } else { 0.01f64 }))
     {
         release_texture_names();
         mirrors_reset();
         rebuilt = true;
-        let mut ghost: Display = zeroed::<Display>();
+        let mut ghost = Display::default();
         let mut display: Display = Display {
             ghost: (if (xray as i32) != 0 {
                 (&raw mut ghost)
@@ -3014,31 +2723,31 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
             clay: color(text(options, c"clayColor".as_ptr().cast_mut()), 15460578u32),
             glass: color(text(options, c"glassColor".as_ptr().cast_mut()), 8365775u32),
             glass_opacity: num(options, c"glassOpacity".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Display::default()
         };
-        if head.is_null() && !app.printing {
+        if head.is_null() && !app().printing.get() {
             section_mark_reset();
         }
-        if app.list != 0 {
-            glNewList(app.list, 4864u32);
+        if app().list.get() != 0 {
+            glNewList(app().list.get(), 4864u32);
         }
         glPushAttrib((((((((8192 | 64) | 262144) | 16384) | 1) | 256) | 8) | 4) as u32);
         if mode == R_GLASS || mode == LINE_MODE || mode == R_TECH || mode == R_HAND {
             glDisable(2896u32);
         }
         let mut s: Scene = Scene {
-            lib: app.lib,
+            lib: scene_library(),
             plan: plan(),
             triangle: Triangle::new(triangle),
             user: &raw mut display as *mut c_void,
-            framing: head.is_null() && app.view == FRAME_VIEW,
+            framing: head.is_null() && app().view.get() == FRAME_VIEW,
             ceilings: walk,
-            only_level: if head.is_null() && app.view == FLOOR_VIEW {
+            only_level: if head.is_null() && app().view.get() == FLOOR_VIEW {
                 level_id()
             } else {
                 null_mut::<i8>()
             },
-            omit_roofs: head.is_null() && app.view == FLOOR_VIEW,
+            omit_roofs: head.is_null() && app().view.get() == FLOOR_VIEW,
             glass: Triangle::new(triangle),
             book: &raw mut display.book,
             ..Default::default()
@@ -3049,22 +2758,25 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         display.lines = head.is_null() && !xray && drawing_edges(mode, options).alpha > 0.0f64;
         if display.outline {
             s.drawing_member = &raw mut display.member;
-            display.auto_member = (selected(app.preview_member) as i32) != 0
-                && (read_timber(plan(), app.preview_member, &raw mut display.proxy) as i32) != 0;
+            display.auto_member = (selected(app().preview_member.get()) as i32) != 0
+                && (read_timber(plan(), app().preview_member.get(), &raw mut display.proxy) as i32)
+                    != 0;
         }
-        s.opening_hosts = app.preview_hosts;
+        s.opening_hosts = app().preview_hosts.get();
         s.camera_known = true;
-        if (!app.printing || (app.image_output as i32) != 0) && app.preview_hosts.is_null() {
+        if (!app().printing.get() || (app().image_output.get() as i32) != 0)
+            && app().preview_hosts.get().is_null()
+        {
             draw_ground(
                 &raw mut s,
                 lens,
-                app.level,
+                app().level.get(),
                 ((walk as i32) != 0 || head != (null_mut::<c_void>() as *mut HeadView)),
             );
         }
         build_view(&raw mut s, lens);
-        app.image_eye = camera_xz;
-        app.turning_plants = s.turning_plants;
+        app().image_eye.set(camera_xz);
+        app().turning_plants.set(s.turning_plants);
         if display.begun {
             glEnd();
         }
@@ -3072,41 +2784,43 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
             ghost_edges(&raw mut ghost);
         }
         glPopAttrib();
-        if app.list != 0 {
+        if app().list.get() != 0 {
             glEndList();
         }
-        record_panes(&raw mut display);
+        record_panes(&display.panes);
         record_outline(&raw mut display);
         record_features(&raw mut display, options);
-        app.outline_selection = selection;
+        app().outline_selection.set(selection);
+        if display.book.n > 0 && display.book.n <= display.book.cap && !display.book.maps.is_null()
         {
-            let mut i: i32 = 0;
-            while i < display.book.n {
-                upload_texture(display.book.maps.offset(i as isize));
-                i += 1;
+            // SAFETY: the finished book owns n initialized maps up to cap.
+            let maps =
+                unsafe { std::slice::from_raw_parts(display.book.maps, display.book.n as usize) };
+            for material in maps {
+                upload_texture(material);
             }
         }
         build_room_cards(lens, (head != (null_mut::<c_void>() as *mut HeadView)));
         glBindTexture(3553u32, 0u32);
         free_material_book(&raw mut display.book);
-        app.rebuild = false;
+        app().rebuild.set(false);
     }
     if head.is_null()
         && !ortho
         && (flag(options, c"reflections".as_ptr().cast_mut()) as i32) != 0
-        && !app.mirrors.is_null()
+        && !app().mirrors.get().is_null()
     {
         draw_reflections(eye);
-    } else if app.list != 0 {
-        glCallList(app.list);
+    } else if app().list.get() != 0 {
+        glCallList(app().list.get());
     }
     let trace: bool = head.is_null()
-        && app.mode == R_PBR
+        && app().mode.get() == R_PBR
         && !ortho
         && !study_running()
         && !walk_playing()
         && !recording_active();
-    if head.is_null() && !trace && !app.printing {
+    if head.is_null() && !trace && !app().printing.get() {
         preview_stop();
     }
     let traced: bool =
@@ -3114,18 +2828,22 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
     if head.is_null() && !xray && !traced {
         render_effects(options, lens, &raw mut sky, rebuilt);
     }
-    if app.pane_list != 0 && !traced {
-        glCallList(app.pane_list);
+    if app().pane_list.get() != 0 && !traced {
+        glCallList(app().pane_list.get());
     }
-    if app.feature_list != 0 && head.is_null() && !xray {
-        glCallList(app.feature_list);
+    if app().feature_list.get() != 0 && head.is_null() && !xray {
+        glCallList(app().feature_list.get());
     }
     draw_room_cards(walk);
-    if head.is_null() && !app.printing && !recording_active() && app.view != FRAME_VIEW {
+    if head.is_null()
+        && !app().printing.get()
+        && !recording_active()
+        && app().view.get() != FRAME_VIEW
+    {
         draw_light_positions();
     }
-    if selection != 0 && app.outline_list != 0 {
-        glCallList(app.outline_list);
+    if selection != 0 && app().outline_list.get() != 0 {
+        glCallList(app().outline_list.get());
     }
     if head.is_null() {
         sky_indicator(options);
@@ -3137,35 +2855,35 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         return;
     }
     coordinate_axes();
-    if !app.printing
-        && (app.model_hover as i32) != 0
-        && app.drag == 0
-        && (camera_placement(app.tool) as i32) != 0
+    if !app().printing.get()
+        && (app().model_hover.get() as i32) != 0
+        && app().drag.get() == 0
+        && (camera_placement(app().tool.get()) as i32) != 0
     {
-        model_place(app.model_pixel, true);
+        model_place(app().model_pixel.get(), true);
     }
-    if !app.printing && app.drag == 5 {
+    if !app().printing.get() && app().drag.get() == 5 {
         region_preview();
     }
     section_overlay();
-    if !app.printing && (recording_active() as i32) != 0 {
+    if !app().printing.get() && (recording_active() as i32) != 0 {
         recording_draw();
     }
-    if (walker_view() as i32) != 0 && !app.printing {
+    if (walker_view() as i32) != 0 && !app().printing.get() {
         minimap();
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
-    let walk: bool = app.view == WALK_VIEW;
+    let walk: bool = app().view.get() == WALK_VIEW;
     let orthographic: bool = orthographic_view();
-    let mut target: V = app.target;
-    let mut eye: f64 = app.eye;
-    let mut yaw: f64 = app.yaw;
-    let mut pitch: f64 = app.pitch;
-    let mut distance: f64 = app.distance;
-    if app.view <= PLAN_VIEW {
+    let mut target: V = app().target.get();
+    let mut eye: f64 = app().eye.get();
+    let mut yaw: f64 = app().yaw.get();
+    let mut pitch: f64 = app().pitch.get();
+    let mut distance: f64 = app().distance.get();
+    if app().view.get() <= PLAN_VIEW {
         let pose: Overview = overview_pose(
             ORBIT_VIEW,
             null_mut::<Json>(),
@@ -3178,12 +2896,12 @@ pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
         yaw = pose.yaw;
         pitch = pose.pitch;
     }
-    if app.view > PLAN_VIEW && !app.lens.is_null() && camera != app.lens {
+    if app().view.get() > PLAN_VIEW && !app().lens.get().is_null() && camera != app().lens.get() {
         {
             let mut i: i32 = 0;
-            while i < count(app.lens) {
+            while i < count(app().lens.get()) {
                 {
-                    let v0: *mut Json = at(app.lens, i);
+                    let v0: *mut Json = at(app().lens.get(), i);
                     if (*(*v0).key as i32) != 95
                         && !(strcmp((*v0).key, c"notes".as_ptr().cast_mut()) == 0)
                         && !(strcmp((*v0).key, c"id".as_ptr().cast_mut()) == 0)
@@ -3198,7 +2916,11 @@ pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
         }
         let stored: *mut Json = current_camera();
         let notes: *mut Json = get(
-            if !stored.is_null() { stored } else { app.lens },
+            if !stored.is_null() {
+                stored
+            } else {
+                app().lens.get()
+            },
             c"notes".as_ptr().cast_mut(),
         );
         if !notes.is_null() && camera != stored {
@@ -3220,7 +2942,7 @@ pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
             },
         );
     }
-    if (walk as i32) != 0 || app.view == FLOOR_VIEW {
+    if (walk as i32) != 0 || app().view.get() == FLOOR_VIEW {
         setstr(camera, c"levelId".as_ptr().cast_mut(), level_id());
     }
     if walk {
@@ -3230,7 +2952,9 @@ pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
             eye - num(floor_data(), c"elevation".as_ptr().cast_mut()),
         );
     }
-    if !get(camera, c"section".as_ptr().cast_mut()).is_null() && (app.camera_moved as i32) != 0 {
+    if !get(camera, c"section".as_ptr().cast_mut()).is_null()
+        && (app().camera_moved.get() as i32) != 0
+    {
         setbool(camera, c"fit".as_ptr().cast_mut(), false);
     }
     setstr(
@@ -3248,11 +2972,11 @@ pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
         (if (orthographic as i32) != 0 {
             (distance * 1.04f64)
         } else {
-            (if app.view <= PLAN_VIEW {
+            (if app().view.get() <= PLAN_VIEW {
                 49.0f64
             } else {
-                (if app.fov > 0.0f64 {
-                    app.fov
+                (if app().fov.get() > 0.0f64 {
+                    app().fov.get()
                 } else {
                     ((if (walk as i32) != 0 { 67 } else { 49 }) as f64)
                 })
@@ -3273,7 +2997,7 @@ pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
                     node(OBJECT),
                 );
                 let k: f64 = if (walk as i32) != 0 {
-                    ((-i as f64) * fmax(1.0f64, app.focus_length))
+                    ((-i as f64) * fmax(1.0f64, app().focus_length.get()))
                 } else {
                     (if i != 0 { 0.0f64 } else { distance })
                 };
@@ -3411,8 +3135,8 @@ pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
         fit_section(
             plan(),
             lens,
-            if app.height > 0 {
-                ((app.width as f64) / (app.height as f64))
+            if app().height.get() > 0 {
+                ((app().width.get() as f64) / (app().height.get() as f64))
             } else {
                 1.5f64
             },
@@ -3434,41 +3158,43 @@ pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
         c"kind".as_ptr().cast_mut(),
         c"orthographic".as_ptr().cast_mut(),
     );
-    app.view = camera_view_kind(lens);
-    let walk: bool = app.view == WALK_VIEW;
+    app().view.set(camera_view_kind(lens));
+    let walk: bool = app().view.get() == WALK_VIEW;
     clear_camera();
-    app.lens = lens;
+    app().lens.set(lens);
     if !get(lens, c"section".as_ptr().cast_mut()).is_null() {
-        app.fit_aspect = canvas_aspect();
+        app().fit_aspect.set(canvas_aspect());
     }
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(levels) {
             if is(lens, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                app.level = i;
+                app().level.set(i);
                 break 'cycle1;
             }
             i += 1;
         }
     }
-    app.walk_base = if (walk as i32) != 0 {
+    app().walk_base.set(if (walk as i32) != 0 {
         walk_base_at(plan(), floor_data(), q)
     } else {
         num(floor_data(), c"elevation".as_ptr().cast_mut())
-    };
-    app.eye = num(
+    });
+    app().eye.set(num(
         if (walk as i32) != 0 { a } else { b },
         c"y".as_ptr().cast_mut(),
-    );
-    app.target = if (walk as i32) != 0 { q } else { target };
-    app.yaw = atan2(d.x, d.y);
-    app.pitch = clamp(
+    ));
+    app()
+        .target
+        .set(if (walk as i32) != 0 { q } else { target });
+    app().yaw.set(atan2(d.x, d.y));
+    app().pitch.set(clamp(
         atan2(h, length(d)),
         (-3.141592653589793f64) / 2.0f64 + 1e-05f64,
         3.141592653589793f64 / 2.0f64 - 1e-05f64,
-    );
-    app.fov = clamp(
+    ));
+    app().fov.set(clamp(
         number(
             lens,
             c"fov".as_ptr().cast_mut(),
@@ -3476,8 +3202,8 @@ pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
         ),
         5.0f64,
         150.0f64,
-    );
-    app.distance = if (ortho as i32) != 0 {
+    ));
+    app().distance.set(if (ortho as i32) != 0 {
         clamp(
             number(lens, c"fov".as_ptr().cast_mut(), r * 1.04f64) / 1.04f64,
             1.0f64,
@@ -3485,12 +3211,12 @@ pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
         )
     } else {
         fmax(1.0f64, r)
-    };
-    app.focus_length = r;
-    if !app.printing {
+    });
+    app().focus_length.set(r);
+    if !app().printing.get() {
         nav_reset();
     }
-    app.rebuild = true;
+    app().rebuild.set(true);
     return true;
 }
 
@@ -3500,7 +3226,7 @@ pub unsafe extern "C" fn open_camera(cam: *mut Json) -> bool {
         return false;
     }
     let snapshot: *mut Json = copy(cam);
-    let old_level: i32 = app.level;
+    let old_level: i32 = app().level.get();
     set_tool(SELECT_TOOL);
     if view_count() != 0 {
         let accepted: bool = view_open(camera_view_kind(snapshot), snapshot, true);
@@ -3510,7 +3236,7 @@ pub unsafe extern "C" fn open_camera(cam: *mut Json) -> bool {
     show_view(camera_view_kind(snapshot));
     let ok: bool = apply_camera(snapshot);
     drop(snapshot);
-    if old_level != app.level {
+    if old_level != app().level.get() {
         select_one(null_mut::<Json>());
         refresh();
     }
@@ -3519,9 +3245,30 @@ pub unsafe extern "C" fn open_camera(cam: *mut Json) -> bool {
     return ok;
 }
 
-/* The bitmap owns its own OpenGL context. Restore the window's display
-list and current context even when a driver rejects bitmap rendering. */
+// OpenGL returns RGBA bytes. GDI uses BGRA. The original monochrome
+// conversion weights blue, green and red by 11, 59 and 30 respectively.
+fn camera_color(color: u32, monochrome: bool) -> u32 {
+    if !monochrome {
+        return swap_red_blue(color);
+    }
+    let [red, green, blue, alpha] = color.to_le_bytes();
+    let level = ((u32::from(red) * 30 + u32::from(green) * 59 + u32::from(blue) * 11) / 100) as u8;
+    u32::from_le_bytes([level, level, level, alpha])
+}
 
+#[test]
+fn camera_channels_and_gray_values_match_windows_bitmaps() {
+    assert_eq!(camera_color(0xab123456, false), 0xab563412);
+    assert_eq!(camera_color(0x7f0000ff, true), 0x7f4c4c4c);
+    assert_eq!(camera_color(0x80ff0000, true), 0x801c1c1c);
+    assert_eq!(camera_color(0xff00ff00, true), 0xff969696);
+    assert_eq!(camera_color(0xffffffff, true), 0xffffffff);
+}
+
+/// # Safety
+/// The optional camera must be a live tree. The caller provides writable
+/// storage for bits and takes ownership of the returned HBITMAP, if any.
+/// Its pixels are borrowed until the bitmap is deleted.
 #[no_mangle]
 pub unsafe extern "C" fn camera_bitmap(
     w: i32,
@@ -3530,68 +3277,59 @@ pub unsafe extern "C" fn camera_bitmap(
     bits: *mut *mut u8,
     output: bool,
 ) -> *mut c_void {
-    (*bits) = null_mut::<u8>();
-    if w < 1 || h < 1 || w > 8192 || h > 8192 {
-        return null_mut::<c_void>();
+    if bits.is_null() {
+        return null_mut();
     }
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    if dc.is_null() {
-        return null_mut::<c_void>();
+    bits.write(null_mut());
+    let Some(bitmap) = camera_image(w, h, camera, output) else {
+        return null_mut();
+    };
+    let (handle, pixels) = bitmap.into_raw();
+    bits.write(pixels);
+    handle
+}
+
+struct CameraLens;
+
+impl Drop for CameraLens {
+    fn drop(&mut self) {
+        // SAFETY: the preview owns a private copy of the lens. This runs
+        // before the saved editor fields and original lens are restored.
+        unsafe {
+            clear_camera();
+        }
     }
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO::default();
-    bi.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = h;
-    bi.bmiHeader.biPlanes = 1u16;
-    bi.bmiHeader.biBitCount = 32u16;
-    let mut pixels: *mut c_void = null_mut::<c_void>();
-    let bitmap: *mut c_void = CreateDIBSection(
-        dc,
-        &raw mut bi,
-        0u32,
-        &raw mut pixels,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    if bitmap.is_null() {
-        DeleteDC(dc);
-        return null_mut::<c_void>();
+}
+
+/// # Safety
+/// camera is null or remains readable for the duration of this render.
+pub(crate) unsafe fn camera_image(
+    w: i32,
+    h: i32,
+    camera: *mut Json,
+    output: bool,
+) -> Option<OwnedBitmap> {
+    if !on_editor_thread() || !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
+        return None;
     }
-    let prev: *mut c_void = SelectObject(dc, bitmap);
-    if prev.is_null() {
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        return null_mut::<c_void>();
-    }
-    let rc: *mut c_void = wglGetCurrentContext();
-    let prior: *mut c_void = wglGetCurrentDC();
-    let saved: *mut App = (resize(null_mut::<c_void>(), size_of::<App>()) as *mut App);
-    (*saved) = app;
-    app.gl = null_mut::<c_void>();
-    app.rc = null_mut::<c_void>();
-    app.room_cards = null_mut::<RoomCard>();
-    app.card_count = 0;
-    app.texture_names = null_mut::<u32>();
-    app.texture_count = 0;
-    app.mirrors = null_mut();
-    app.lens = copy((*saved).lens);
-    app.list = 0u32;
-    app.outline_list = 0u32;
-    app.feature_list = 0u32;
-    app.pane_list = 0u32;
-    app.feature_limited = false;
-    app.outline_selection = 0u64;
-    app.dc = null_mut::<c_void>();
-    app.width = w;
-    app.height = h;
-    app.printing = true;
-    app.image_output = output;
-    app.image_failed = false;
-    app.rebuild = true;
-    let mut ok: bool = camera.is_null() || (apply_camera(camera) as i32) != 0;
+    let mut surface = MemorySurface::dib(w, h)?;
+    let saved = EditorSnapshot::save();
+    let suspended = gl::Suspended::take()?;
+    app().gl.set(null_mut());
+    app().lens.set(copy(saved.original().lens.get()));
+    let _lens = CameraLens;
+    app().width.set(w);
+    app().height.set(h);
+    app().printing.set(true);
+    app().image_output.set(output);
+    app().image_failed.set(false);
+    app().rebuild.set(true);
     if !camera.is_null() {
-        app.mode = SHADED;
-        app.render_preview = null_mut::<Json>();
+        if !apply_camera(camera) {
+            return None;
+        }
+        app().mode.set(SHADED);
+        app().render_preview.set(null_mut::<Json>());
         let slot: i32 = view_slot(camera);
         if slot > 0 && (*id(camera)) == 0 {
             let mut key: [i8; 20] = [0; 20];
@@ -3601,67 +3339,49 @@ pub unsafe extern "C" fn camera_bitmap(
                 c"tab%d".as_ptr().cast_mut(),
                 slot,
             );
-            app.render_preview = get(app.render_tabs, &raw mut key as *mut i8);
+            app()
+                .render_preview
+                .set(get(app().render_tabs.get(), &raw mut key as *mut i8));
         }
-        app.render_tabs = null_mut::<Json>();
+        app().render_tabs.set(null_mut::<Json>());
     }
-    if (ok as i32) != 0 && (init_gl(dc, true) as i32) != 0 {
-        let mut maximum: [i32; 2] = [0; 2];
-        glGetIntegerv(3386u32, &raw mut maximum as *mut i32);
-        ok = (w <= maximum[0] && h <= maximum[1]);
-    } else {
-        ok = false;
+    if !init_gl(surface.dc(), true) {
+        return None;
     }
-    if ok {
-        render_gl();
-        glFinish();
-        glReadPixels(0, 0, w, h, 6408u32, 5121u32, pixels);
-        ok = glGetError() == 0u32 && !app.image_failed;
-        if ok {
-            let bytes: *mut u8 = pixels as *mut u8;
-            {
-                let mut i: i32 = 0;
-                while i < w * h * 4 {
-                    {
-                        let b: u8 = *bytes.offset(i as isize);
-                        (*bytes.offset(i as isize)) = *bytes.offset((i + 2) as isize);
-                        (*bytes.offset((i + 2) as isize)) = b;
-                        if app.monochrome {
-                            let shade: u8 = (((*bytes.offset(i as isize) as i32) * 11
-                                + (*bytes.offset((i + 1) as isize) as i32) * 59
-                                + (*bytes.offset((i + 2) as isize) as i32) * 30)
-                                / 100) as u8;
-                            (*bytes.offset(i as isize)) = {
-                                let value = {
-                                    let value = shade;
-                                    (*bytes.offset((i + 2) as isize)) = value;
-                                    value
-                                };
-                                (*bytes.offset((i + 1) as isize)) = value;
-                                value
-                            };
-                        }
-                    }
-                    i += 4;
-                }
-            }
+    let [max_width, max_height] = gl::max_viewport();
+    if w > max_width || h > max_height {
+        return None;
+    }
+    render_gl();
+    glFinish();
+    if app().image_failed.get() || glGetError() != 0 {
+        return None;
+    }
+
+    // A bitmap DC can be its own GL framebuffer. Never lend that storage
+    // to glReadPixels as both source and destination. A band uses at most
+    // 2 MiB even for an 8192-wide export.
+    let band_height = h.min(64);
+    let mut band = zero_buffer::<u32>(gl::pixel_count(w, band_height)?)?;
+    let monochrome = app().monochrome.get();
+    for y in (0..h).step_by(band_height as usize) {
+        let rows = (h - y).min(band_height);
+        let count = gl::pixel_count(w, rows)?;
+        if !gl::read_color(0, y, w, rows, &mut band[..count]) || glGetError() != 0 {
+            return None;
+        }
+        let start = y as usize * w as usize;
+        // SAFETY: glFinish completed drawing. The slice ends before any
+        // subsequent GL call. Only this function owns the DIB and its DC.
+        let dest = unsafe { surface.pixels_mut()? }.get_mut(start..start + count)?;
+        for (pixel, &source) in dest.iter_mut().zip(&band) {
+            *pixel = camera_color(source, monochrome);
         }
     }
-    release_gl();
-    clear_camera();
-    app = *saved;
-    free(saved as *mut c_void);
-    if !rc.is_null() && wglMakeCurrent(prior, rc) == 0 {
-        ok = false;
+    if !suspended.finish() {
+        return None;
     }
-    SelectObject(dc, prev);
-    DeleteDC(dc);
-    if !ok {
-        DeleteObject(bitmap);
-        return null_mut::<c_void>();
-    }
-    (*bits) = pixels as *mut u8;
-    return bitmap;
+    Some(surface.finish())
 }
 
 #[no_mangle]
@@ -3684,24 +3404,26 @@ pub unsafe extern "C" fn draw_camera(dest: *mut c_void, r: tagRECT, camera: *mut
     if width < 1 || height < 1 {
         return false;
     }
-    let ratio: f64 = if !camera.is_null() || (app.printing as i32) != 0 {
+    let ratio: f64 = if !camera.is_null() || (app().printing.get() as i32) != 0 {
         fmin(1.0f64, 2048.0f64 / fmax(width as f64, height as f64))
     } else {
         1.0f64
     };
     if camera.is_null()
-        && !app.printing
+        && !app().printing.get()
         && (width > 8192 || height > 8192 || (width as usize) * (height as usize) > 16777216usize)
     {
         return false;
     }
     let w: i32 = fmax(1.0f64, round((width as f64) * ratio)) as i32;
     let h: i32 = fmax(1.0f64, round((height as f64) * ratio)) as i32;
-    let mut pixels: *mut u8 = null_mut::<u8>();
-    let bitmap: *mut c_void = camera_bitmap(w, h, camera, &raw mut pixels, false);
-    if bitmap.is_null() {
+    let Some(mut bitmap) = camera_image(w, h, camera, false) else {
         return false;
-    }
+    };
+    // SAFETY: the camera context and memory DC have both been released.
+    let Some(pixels) = (unsafe { bitmap.pixels_mut() }) else {
+        return false;
+    };
     let mut bi: tagBITMAPINFO = tagBITMAPINFO {
         bmiHeader: tagBITMAPINFOHEADER {
             biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
@@ -3724,12 +3446,11 @@ pub unsafe extern "C" fn draw_camera(dest: *mut c_void, r: tagRECT, camera: *mut
         0,
         w,
         h,
-        pixels as *mut c_void,
+        pixels.as_mut_ptr().cast(),
         &raw mut bi,
         0u32,
         13369376u32,
     );
     SetStretchBltMode(dest, mode);
-    DeleteObject(bitmap);
-    return result > 0;
+    result > 0
 }

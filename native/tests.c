@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 App app;
+extern bool bind_editor_thread(void);
 void change_floor(int index) {
     app.level = index;
 }
@@ -251,9 +252,20 @@ static int converter_stub(void) {
     CHECK(!ferror(in) && !fclose(in) && !fclose(out));
     return 0;
 }
+static DWORD WINAPI second_editor_thread(void *unused) {
+    (void)unused;
+    return bind_editor_thread() ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 8 && (SAME(argv[3], "ACAD2018") || SAME(argv[3], "ACAD2013")))
         return converter_stub();
+    CHECK(bind_editor_thread());
+    HANDLE other = CreateThread(NULL, 0, second_editor_thread, NULL, 0, NULL);
+    CHECK(other && WaitForSingleObject(other, 10000) == WAIT_OBJECT_0);
+    DWORD accepted = 1;
+    CHECK(GetExitCodeThread(other, &accepted) && !accepted);
+    CHECK(CloseHandle(other) && bind_editor_thread());
     HHOOK hook = SetWindowsHookExW(WH_CBT, no_dialog, NULL, GetCurrentThreadId());
     CHECK(hook);
     // Isolate simulated gestures from keys held when the test process starts.
@@ -414,6 +426,33 @@ static void test_gl_bitmap(void) {
     TestSurface surface = open_test_surface(480, 360);
     HDC dc = surface.dc;
     printf("Offscreen OpenGL renderer: %s\n", (const char *)glGetString(GL_RENDERER));
+    HGLRC initial = app.rc;
+    CHECK(!init_gl(NULL, true) && !init_gl(dc, true));
+    CHECK(app.rc == initial && app.dc == dc && wglGetCurrentContext() == initial);
+    BYTE *failed_bits = (BYTE *)1;
+    CHECK(!camera_bitmap(8193, 1, NULL, &failed_bits, false) && !failed_bits);
+    CHECK(!camera_bitmap(1, 1, NULL, NULL, false));
+    CHECK(app.rc == initial && app.dc == dc && !app.printing);
+
+    // An odd-width upload must use tightly packed client pixels, then put
+    // every caller-supplied unpack setting back before returning.
+    const GLenum store[] = { GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS,
+                             GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SWAP_BYTES };
+    const GLint values[] = { 8, 7, 1, 2, 1 };
+    uint32_t test_image[32] = { 0x102030, 0, 0x112233, 0x556677, 0xabcdef, 0x775533, 0xfeedface };
+    for (int i = 0; i < 5; ++i)
+        glPixelStorei(store[i], values[i]);
+    overlay_pixels(test_image, 3, 2, 0, 0);
+    CHECK(test_image[0] == 0xff302010 && test_image[1] == 0 && test_image[5] == 0xff335577);
+    CHECK(test_image[6] == 0xfeedface);
+    for (int i = 0; i < 5; ++i) {
+        GLint actual = 0;
+        glGetIntegerv(store[i], &actual);
+        CHECK(actual == values[i]);
+        glPixelStorei(store[i], i == 0 ? 4 : 0);
+    }
+    overlay_pixels(test_image, -3, 2, 0, 0);
+    CHECK(test_image[0] == 0xff302010 && glGetError() == GL_NO_ERROR);
     app.faces = detect(plan(), level_id());
     uint32_t *pixels = resize(NULL, 480 * 360 * sizeof(uint32_t));
     for (int view = ORBIT_VIEW; view <= FLOOR_VIEW; view++) {

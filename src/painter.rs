@@ -1,9 +1,14 @@
 use crate::*;
 use std::cmp::Ordering;
+use std::{cell::Cell, rc::Rc};
 unsafe fn painter() -> *mut Json {
-    let mut state: *mut Json = ensure(app.prefs, c"materials".as_ptr().cast_mut(), OBJECT);
-    if state.is_null() && !app.prefs.is_null() {
-        state = put(app.prefs, c"materials".as_ptr().cast_mut(), node(OBJECT));
+    let mut state: *mut Json = ensure(app().prefs.get(), c"materials".as_ptr().cast_mut(), OBJECT);
+    if state.is_null() && !app().prefs.get().is_null() {
+        state = put(
+            app().prefs.get(),
+            c"materials".as_ptr().cast_mut(),
+            node(OBJECT),
+        );
     }
     return state;
 }
@@ -61,13 +66,13 @@ pub unsafe extern "C" fn paint_activate(mat: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn material_set_scope(scope: *mut i8) {
-    let key: *mut i8 = if app.variant == PAINT_EDIT {
+    let key: *mut i8 = if app().variant.get() == PAINT_EDIT {
         c"adjustScope".as_ptr().cast_mut()
     } else {
         c"scope".as_ptr().cast_mut()
     };
     setstr(painter(), key, scope);
-    if app.tool != PAINT_TOOL || app.variant == PAINT_PICK {
+    if app().tool.get() != PAINT_TOOL || app().variant.get() == PAINT_PICK {
         set_tool(PAINT_TOOL);
     }
     refresh_painter();
@@ -215,7 +220,7 @@ pub unsafe extern "C" fn paint_target(
             );
         }
     } else if strcmp(group, c"objects".as_ptr().cast_mut()) == 0 {
-        let def: *mut Json = definition(app.lib, picked);
+        let def: *mut Json = definition(scene_library(), picked);
         let slot: *mut Json = at(get(def, c"slots".as_ptr().cast_mut()), 0);
         set_slot(
             hit,
@@ -389,7 +394,7 @@ unsafe fn shown_id(p: *mut Json, mut hit: PaintHit) -> *mut i8 {
     return if (*name as i32) != 0 {
         name
     } else {
-        surface_default(app.lib, p, hit.owner, &raw mut hit.slot as *mut i8)
+        surface_default(scene_library(), p, hit.owner, &raw mut hit.slot as *mut i8)
     };
 }
 
@@ -414,7 +419,7 @@ unsafe extern "C" fn note_surface(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb: u3
 pub unsafe extern "C" fn surface_index(p: *mut Json, only_level: *mut Json) -> MaterialBook {
     let mut book: MaterialBook = MaterialBook::default();
     let mut s: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: p,
         triangle: Triangle::new(note_surface),
         user: &raw mut book as *mut c_void,
@@ -1338,8 +1343,8 @@ unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
     base[n as usize] = 0u16;
     let mut sources: [*mut Json; 3] = [
         get(p, c"customMaterials".as_ptr().cast_mut()),
-        get(app.catalog, c"customMaterials".as_ptr().cast_mut()),
-        get(app.lib.data, c"materials".as_ptr().cast_mut()),
+        get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut()),
+        get(scene_library().data, c"materials".as_ptr().cast_mut()),
     ];
     let mut limit: i32 = 3;
     {
@@ -1544,7 +1549,9 @@ pub unsafe extern "C" fn paint_hit(hit: PaintHit) -> bool {
     let p: *mut Json = plan();
     let state: *mut Json = painter();
     let current: *mut Json = shown_material(p, hit);
-    if app.variant == PAINT_PICK || (app.variant != PAINT_EDIT && (keydown(18) as i32) != 0) {
+    if app().variant.get() == PAINT_PICK
+        || (app().variant.get() != PAINT_EDIT && (keydown(18) as i32) != 0)
+    {
         if !current.is_null() {
             paint_activate(current);
         } else {
@@ -1552,7 +1559,7 @@ pub unsafe extern "C" fn paint_hit(hit: PaintHit) -> bool {
         }
         return true;
     }
-    if app.variant == PAINT_EDIT {
+    if app().variant.get() == PAINT_EDIT {
         if current.is_null() {
             notice(wide_ptr!("That surface has no editable material."));
             return true;
@@ -1598,7 +1605,7 @@ pub unsafe extern "C" fn paint_at(pos: V, hit: *mut PaintHit) -> bool {
     if !picked.is_null()
         && !(strcmp(group, c"walls".as_ptr().cast_mut()) == 0)
         && !(strcmp(group, c"roomTags".as_ptr().cast_mut()) == 0)
-        && (paint_target(p, floor_data(), &raw mut app.faces, pos, picked, hit) as i32) != 0
+        && (paint_target(p, floor_data(), app().faces.as_ptr(), pos, picked, hit) as i32) != 0
         && (*hit).owner == picked
     {
         return true;
@@ -1651,44 +1658,83 @@ pub unsafe extern "C" fn paint_at(pos: V, hit: *mut PaintHit) -> bool {
             i += 1;
         }
     }
-    return paint_target(p, floor_data(), &raw mut app.faces, pos, best, hit);
+    return paint_target(p, floor_data(), app().faces.as_ptr(), pos, best, hit);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct PainterRecord719 {
-    pub p: *mut Json,
-    pub revision: u64,
-    pub book: MaterialBook,
-    pub indexed: bool,
-    pub pending: bool,
-    pub ready: bool,
-    pub pick0: bool,
-    pub match_: bool,
-    pub scope: [i8; 24],
-    pub hit: PaintHit,
-    pub set: PaintSet,
-    pub pixel: V,
-    pub pos: V,
-    pub view: i32,
-    pub label: [i8; 512],
+struct PaintHover {
+    p: Cell<*mut Json>,
+    revision: Cell<u64>,
+    book: Cell<MaterialBook>,
+    indexed: Cell<bool>,
+    pending: Cell<bool>,
+    ready: Cell<bool>,
+    pick0: Cell<bool>,
+    match_: Cell<bool>,
+    scope: Cell<[i8; 24]>,
+    hit: Cell<PaintHit>,
+    set: Cell<PaintSet>,
+    pixel: Cell<V>,
+    pos: Cell<V>,
+    view: Cell<i32>,
+    label: Cell<[i8; 512]>,
 }
-static mut paint_hover: PainterRecord719 = unsafe { zeroed::<PainterRecord719>() };
+impl Default for PaintHover {
+    fn default() -> Self {
+        Self {
+            p: Cell::new(Default::default()),
+            revision: Cell::new(Default::default()),
+            book: Cell::new(Default::default()),
+            indexed: Cell::new(Default::default()),
+            pending: Cell::new(Default::default()),
+            ready: Cell::new(Default::default()),
+            pick0: Cell::new(Default::default()),
+            match_: Cell::new(Default::default()),
+            scope: Cell::new(Default::default()),
+            hit: Cell::new(Default::default()),
+            set: Cell::new(Default::default()),
+            pixel: Cell::new(Default::default()),
+            pos: Cell::new(Default::default()),
+            view: Cell::new(Default::default()),
+            label: Cell::new([Default::default(); 512]),
+        }
+    }
+}
+impl PaintHover {
+    fn reset(&self) {
+        self.p.set(Default::default());
+        self.revision.set(Default::default());
+        self.book.set(Default::default());
+        self.indexed.set(Default::default());
+        self.pending.set(Default::default());
+        self.ready.set(Default::default());
+        self.pick0.set(Default::default());
+        self.match_.set(Default::default());
+        self.scope.set(Default::default());
+        self.hit.set(Default::default());
+        self.set.set(Default::default());
+        self.pixel.set(Default::default());
+        self.pos.set(Default::default());
+        self.view.set(Default::default());
+        self.label.set([Default::default(); 512]);
+    }
+}
+thread_local! {
+    static PAINT_HOVER: Rc<PaintHover> = Rc::default();
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn clear_paint_hover() {
-    if (paint_hover.pending as i32) != 0 && !app.main.is_null() {
-        KillTimer(app.main, 9u64);
+    let paint_hover = PAINT_HOVER.with(Rc::clone);
+    if (paint_hover.pending.get() as i32) != 0 && !app().main.get().is_null() {
+        KillTimer(app().main.get(), 9u64);
     }
-    free_material_book(&raw mut paint_hover.book);
-    free(paint_hover.set.items as *mut c_void);
-    memset(
-        &raw mut paint_hover as *mut c_void,
-        0,
-        size_of::<PainterRecord719>(),
-    );
+    free_material_book(paint_hover.book.as_ptr());
+    free(paint_hover.set.get().items as *mut c_void);
+    paint_hover.reset();
 }
 
 unsafe fn describe_paint(hit: PaintHit) {
+    let paint_hover = PAINT_HOVER.with(Rc::clone);
     let current: *mut Json = shown_material(plan(), hit);
     let color0: *mut Json = paint_current();
     let name: *mut i8 = if !current.is_null() {
@@ -1696,35 +1742,35 @@ unsafe fn describe_paint(hit: PaintHit) {
     } else {
         c"Default finish".as_ptr().cast_mut()
     };
-    let pick0: bool =
-        app.variant == PAINT_PICK || ((keydown(18) as i32) != 0 && app.variant != PAINT_EDIT);
+    let pick0: bool = app().variant.get() == PAINT_PICK
+        || ((keydown(18) as i32) != 0 && app().variant.get() != PAINT_EDIT);
     let mut count0: [i8; 48] = [
         0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    if paint_hover.set.n > 1 {
+    if paint_hover.set.get().n > 1 {
         snprintf(
             &raw mut count0 as *mut i8,
             size_of::<[i8; 48]>(),
             c"  (%d surfaces)".as_ptr().cast_mut(),
-            paint_hover.set.n,
+            paint_hover.set.get().n,
         );
     }
     format_utf8!(
-        ((&raw mut (paint_hover).label) as *mut i8),
+        ((paint_hover.label.as_ptr()) as *mut i8),
         size_of::<[i8; 512]>(),
         c"%.185s  %s%.185s%s".as_ptr().cast_mut(),
         name,
         (if ((pick0 as i32) != 0) {
             c"(pick up)".as_ptr().cast_mut()
         } else {
-            (if ((app).variant == PAINT_EDIT) {
+            (if (app().variant.get() == PAINT_EDIT) {
                 c"(edit)".as_ptr().cast_mut()
             } else {
                 c"->  ".as_ptr().cast_mut()
             })
         }),
-        (if (((pick0 as i32) != 0) || ((app).variant == PAINT_EDIT)) {
+        (if (((pick0 as i32) != 0) || (app().variant.get() == PAINT_EDIT)) {
             c"".as_ptr().cast_mut()
         } else {
             (if !(color0).is_null() {
@@ -1738,24 +1784,25 @@ unsafe fn describe_paint(hit: PaintHit) {
 }
 
 unsafe extern "C" fn paint_readout(h: *mut c_void, message: u32, timer: u64, time0: u32) {
+    let paint_hover = PAINT_HOVER.with(Rc::clone);
     message;
     time0;
     if !h.is_null() {
         KillTimer(h, timer);
     }
-    paint_hover.pending = false;
-    if app.drag != 0
-        || app.tool != PAINT_TOOL
-        || app.view != paint_hover.view
-        || app.view == PLAN_VIEW
+    paint_hover.pending.set(false);
+    if app().drag.get() != 0
+        || app().tool.get() != PAINT_TOOL
+        || app().view.get() != paint_hover.view.get()
+        || app().view.get() == PLAN_VIEW
     {
         return;
     }
     let mut hit: PaintHit = zeroed::<PaintHit>();
-    paint_hover.label[0] = 0 as i8;
+    paint_hover.label.as_array_of_cells()[0].set(0 as i8);
     if view_surface(
-        paint_hover.pixel.x as i32,
-        paint_hover.pixel.y as i32,
+        paint_hover.pixel.get().x as i32,
+        paint_hover.pixel.get().y as i32,
         &raw mut hit,
     ) {
         describe_paint(hit);
@@ -1765,23 +1812,25 @@ unsafe extern "C" fn paint_readout(h: *mut c_void, message: u32, timer: u64, tim
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_preview() -> *mut PaintSet {
-    if app.tool != PAINT_TOOL
-        || app.view != paint_hover.view
-        || app.drag != 0
-        || (app.printing as i32) != 0
-        || !paint_hover.ready
-        || paint_hover.p != plan()
-        || app.doc.revision != paint_hover.revision
+    let paint_hover = PAINT_HOVER.with(Rc::clone);
+    if app().tool.get() != PAINT_TOOL
+        || app().view.get() != paint_hover.view.get()
+        || app().drag.get() != 0
+        || (app().printing.get() as i32) != 0
+        || !paint_hover.ready.get()
+        || paint_hover.p.get() != plan()
+        || app().doc.get().revision != paint_hover.revision.get()
     {
         return null_mut::<PaintSet>();
     }
-    return &raw mut paint_hover.set;
+    return paint_hover.set.as_ptr();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_readout_text() -> *mut i8 {
+    let paint_hover = PAINT_HOVER.with(Rc::clone);
     return if !paint_preview().is_null() {
-        (&raw mut paint_hover.label as *mut i8)
+        (paint_hover.label.as_ptr() as *mut i8)
     } else {
         c"".as_ptr().cast_mut()
     };
@@ -1789,27 +1838,29 @@ pub unsafe extern "C" fn paint_readout_text() -> *mut i8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_motion(pos: V, pixel: V) {
-    if app.tool != PAINT_TOOL || app.drag != 0 || (app.printing as i32) != 0 {
+    let paint_hover = PAINT_HOVER.with(Rc::clone);
+    if app().tool.get() != PAINT_TOOL || app().drag.get() != 0 || (app().printing.get() as i32) != 0
+    {
         return;
     }
-    if app.view != paint_hover.view
-        || paint_hover.p != plan()
-        || paint_hover.revision != app.doc.revision
+    if app().view.get() != paint_hover.view.get()
+        || paint_hover.p.get() != plan()
+        || paint_hover.revision.get() != app().doc.get().revision
     {
         clear_paint_hover();
-        paint_hover.view = app.view;
-        paint_hover.p = plan();
-        paint_hover.revision = app.doc.revision;
+        paint_hover.view.set(app().view.get());
+        paint_hover.p.set(plan());
+        paint_hover.revision.set(app().doc.get().revision);
     }
-    paint_hover.pos = pos;
-    paint_hover.pixel = pixel;
-    if app.view != PLAN_VIEW {
-        paint_hover.ready = true;
-        if !paint_hover.pending {
-            if !app.main.is_null()
-                && SetTimer(app.main, 9u64, 90u32, paint_readout as *mut c_void) != 0
+    paint_hover.pos.set(pos);
+    paint_hover.pixel.set(pixel);
+    if app().view.get() != PLAN_VIEW {
+        paint_hover.ready.set(true);
+        if !paint_hover.pending.get() {
+            if !app().main.get().is_null()
+                && SetTimer(app().main.get(), 9u64, 90u32, Some(paint_readout)) != 0
             {
-                paint_hover.pending = true;
+                paint_hover.pending.set(true);
             } else {
                 paint_readout(null_mut::<c_void>(), 0u32, 0u64, 0u32);
             }
@@ -1820,88 +1871,92 @@ pub unsafe extern "C" fn paint_motion(pos: V, pixel: V) {
     let p: *mut Json = plan();
     let state: *mut Json = painter();
     if !paint_at(pos, &raw mut hit) {
-        paint_hover.ready = false;
+        paint_hover.ready.set(false);
         return;
     }
     let mut scope: *mut i8 = text(
         state,
-        if app.variant == PAINT_EDIT {
+        if app().variant.get() == PAINT_EDIT {
             c"adjustScope".as_ptr().cast_mut()
         } else {
             c"scope".as_ptr().cast_mut()
         },
     );
     if (*scope) == 0 {
-        scope = if app.variant == PAINT_EDIT {
+        scope = if app().variant.get() == PAINT_EDIT {
             c"plan".as_ptr().cast_mut()
         } else {
             c"component".as_ptr().cast_mut()
         };
     }
-    let pick0: bool =
-        app.variant == PAINT_PICK || ((keydown(18) as i32) != 0 && app.variant != PAINT_EDIT);
-    let match_: bool = app.variant == PAINT_EDIT
+    let pick0: bool = app().variant.get() == PAINT_PICK
+        || ((keydown(18) as i32) != 0 && app().variant.get() != PAINT_EDIT);
+    let match_: bool = app().variant.get() == PAINT_EDIT
         || (option(state, c"match".as_ptr().cast_mut(), true) as i32) != 0;
-    if !paint_hover.ready
-        || (paint_hover.pick0 as i32) != (pick0 as i32)
-        || (paint_hover.match_ as i32) != (match_ as i32)
-        || !(strcmp(scope, &raw mut paint_hover.scope as *mut i8) == 0)
-        || paint_order(&hit, &paint_hover.hit).is_ne()
+    let previous_hit = paint_hover.hit.get();
+    if !paint_hover.ready.get()
+        || (paint_hover.pick0.get() as i32) != (pick0 as i32)
+        || (paint_hover.match_.get() as i32) != (match_ as i32)
+        || !(strcmp(scope, paint_hover.scope.as_ptr() as *mut i8) == 0)
+        || paint_order(&hit, &previous_hit).is_ne()
         || (strcmp(scope, c"object".as_ptr().cast_mut()) == 0
             && wall_side(&hit.slot)
             && side_room(
-                &raw mut app.faces,
+                app().faces.as_ptr(),
                 hit.owner,
                 (*(&raw mut hit.slot as *mut i8) as i32) != 108,
                 hit.at,
             ) != side_room(
-                &raw mut app.faces,
+                app().faces.as_ptr(),
                 hit.owner,
                 (*(&raw mut hit.slot as *mut i8) as i32) != 108,
-                paint_hover.hit.at,
+                paint_hover.hit.get().at,
             ))
     {
-        if !pick0 && !(strcmp(scope, c"component".as_ptr().cast_mut()) == 0) && !paint_hover.indexed
+        if !pick0
+            && !(strcmp(scope, c"component".as_ptr().cast_mut()) == 0)
+            && !paint_hover.indexed.get()
         {
-            paint_hover.book = surface_index(p, null_mut::<Json>());
-            paint_hover.indexed = true;
+            paint_hover.book.set(surface_index(p, null_mut::<Json>()));
+            paint_hover.indexed.set(true);
         }
-        free(paint_hover.set.items as *mut c_void);
-        paint_hover.set = PaintSet::default();
+        free(paint_hover.set.get().items as *mut c_void);
+        paint_hover.set.set(PaintSet::default());
         if pick0 {
-            add_paint(p, &raw mut paint_hover.set, hit);
+            add_paint(p, paint_hover.set.as_ptr(), hit);
         } else {
-            paint_hover.set = collect_paint(
+            paint_hover.set.set(collect_paint(
                 p,
                 hit,
                 scope,
                 match_,
                 shown_id(p, hit),
-                (if (paint_hover.indexed as i32) != 0 {
-                    (&raw mut paint_hover.book)
+                (if (paint_hover.indexed.get() as i32) != 0 {
+                    (paint_hover.book.as_ptr())
                 } else {
                     null_mut::<MaterialBook>()
                 }),
-            );
+            ));
         }
-        paint_hover.hit = hit;
-        paint_hover.pick0 = pick0;
-        paint_hover.match_ = match_;
+        paint_hover.hit.set(hit);
+        paint_hover.pick0.set(pick0);
+        paint_hover.match_.set(match_);
         snprintf(
-            &raw mut paint_hover.scope as *mut i8,
+            paint_hover.scope.as_ptr() as *mut i8,
             size_of::<[i8; 24]>(),
             c"%s".as_ptr().cast_mut(),
             scope,
         );
     }
-    paint_hover.ready = true;
+    paint_hover.ready.set(true);
     describe_paint(hit);
 }
 
 unsafe fn refresh_painter() {
+    let paint_hover = PAINT_HOVER.with(Rc::clone);
     preferences_save();
     if !paint_preview().is_null() {
-        paint_motion(paint_hover.pos, paint_hover.pixel);
+        paint_motion(paint_hover.pos.get(), paint_hover.pixel.get());
     }
     update_ui();
     redraw();
@@ -1909,7 +1964,7 @@ unsafe fn refresh_painter() {
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_click(pos: V) -> bool {
-    if app.tool != PAINT_TOOL {
+    if app().tool.get() != PAINT_TOOL {
         return false;
     }
     let mut hit: PaintHit = zeroed::<PaintHit>();

@@ -745,7 +745,7 @@ unsafe fn plan_targets() -> Vec<Target> {
     // SAFETY: the catalog, plan and new list stay unchanged while they are read,
     // and no view is used after the list is released.
     let targets = mapping_targets(
-        PlanRef::from_raw(app.lib.data).field(c"layers"),
+        PlanRef::from_raw(scene_library().data).field(c"layers"),
         PlanRef::from_raw(plan()).field(c"userLayers"),
         PlanRef::from_raw(extra),
     );
@@ -849,7 +849,7 @@ pub unsafe extern "C" fn map_cad_layers(o: *mut Json, layers: *mut Json, key: *m
     }
 }
 
-static mut convert_titles: [*mut u16; 3] = [
+const convert_titles: &[*mut u16; 3] = &[
     wide_ptr!("CAD objects"),
     wide_ptr!("Terrain perimeter"),
     wide_ptr!("Elevation data"),
@@ -1259,7 +1259,7 @@ unsafe extern "C" fn layer_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        static mut anchors: [DialogAnchor; 15] = [
+        static anchors: [DialogAnchor; 15] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X,
@@ -1321,19 +1321,14 @@ unsafe extern "C" fn layer_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        init_dialog_layout(
-            h,
-            &raw mut (*s).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 15]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*s).layout = dialog_layout(h, &anchors);
         fill_layer_list(h, s);
         return 1i64;
     }
     if s.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*s).layout, msg, wp, lp) {
+    if resize_dialog(h, (*s).layout, msg, wp, lp) {
         if msg == 5u32 {
             layer_columns(h, s);
         }
@@ -1497,7 +1492,7 @@ pub unsafe extern "C" fn edit_import_layers(
         ..Default::default()
     };
     let ok: bool = native_dialog(
-        app.instance,
+        app().instance.get(),
         (218u16 as u64) as *mut u16,
         owner,
         layer_dialog,
@@ -1722,7 +1717,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
         target: draft,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
-        owner: app.main,
+        owner: app().main.get(),
         ..Default::default()
     };
     ui.on_edit = Some(drawing_options);
@@ -1746,7 +1741,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
                 setxy(draft, add(xy(draft), sub(arm, rotate(arm, angle))));
             }
         }
-        let mut index: i32 = app.level;
+        let mut index: i32 = app().level.get();
         let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
         {
             let mut i: i32 = 0;
@@ -1763,7 +1758,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             merge_fields(o, draft);
             changed(true);
         }
-        if index != app.level {
+        if index != app().level.get() {
             change_floor(index);
             select_one(find_id(
                 get(plan(), c"cadImports".as_ptr().cast_mut()),
@@ -1771,7 +1766,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             ));
             update_ui();
         }
-        if (convert as i32) != 0 && !app.sel.is_null() {
+        if (convert as i32) != 0 && !app().sel.get().is_null() {
             edit_command(CAD_WALLS);
         }
     }

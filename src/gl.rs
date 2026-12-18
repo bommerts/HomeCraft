@@ -1,0 +1,987 @@
+//! Windows OpenGL 1.1 bindings and resources of the editor's current view.
+//! One context owns one set of lists, texture names and projected room cards.
+//! Offscreen rendering suspends that context and restores it on every exit.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use crate::*;
+use std::cell::{Cell, RefCell};
+use std::ffi::CStr;
+use std::ptr::NonNull;
+use std::rc::Rc;
+
+// These fixed-function commands accept only scalars, never Rust pointers,
+// client arrays, callbacks or host memory offsets. Incorrect drawing state
+// is a GL error, not a memory-safety precondition. Keep these private to
+// the renderer. All client-memory operations live behind typed calls below.
+pub(crate) mod fixed {
+    unsafe extern "system" {
+        pub(crate) safe fn glAlphaFunc(a0: u32, a1: f32);
+        pub(crate) safe fn glBegin(a0: u32);
+        pub(crate) safe fn glBindTexture(a0: u32, a1: u32);
+        pub(crate) safe fn glBlendFunc(a0: u32, a1: u32);
+        pub(crate) safe fn glCallList(a0: u32);
+        pub(crate) safe fn glClear(a0: u32);
+        pub(crate) safe fn glClearColor(a0: f32, a1: f32, a2: f32, a3: f32);
+        pub(crate) safe fn glColor3ub(a0: u8, a1: u8, a2: u8);
+        pub(crate) safe fn glColor4ub(a0: u8, a1: u8, a2: u8, a3: u8);
+        pub(crate) safe fn glColorMaterial(a0: u32, a1: u32);
+        pub(crate) safe fn glCopyTexSubImage2D(
+            a0: u32,
+            a1: i32,
+            a2: i32,
+            a3: i32,
+            a4: i32,
+            a5: i32,
+            a6: i32,
+            a7: i32,
+        );
+        pub(crate) safe fn glCullFace(a0: u32);
+        pub(crate) safe fn glDeleteLists(a0: u32, a1: i32);
+        pub(crate) safe fn glDepthFunc(a0: u32);
+        pub(crate) safe fn glDepthMask(a0: u8);
+        pub(crate) safe fn glDepthRange(a0: f64, a1: f64);
+        pub(crate) safe fn glDisable(a0: u32);
+        pub(crate) safe fn glEnable(a0: u32);
+        pub(crate) safe fn glEnd();
+        pub(crate) safe fn glEndList();
+        pub(crate) safe fn glFinish();
+        pub(crate) safe fn glFlush();
+        pub(crate) safe fn glFrustum(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
+        pub(crate) safe fn glGenLists(a0: i32) -> u32;
+        pub(crate) safe fn glGetError() -> u32;
+        pub(crate) safe fn glLightModeli(a0: u32, a1: i32);
+        pub(crate) safe fn glLightf(a0: u32, a1: u32, a2: f32);
+        pub(crate) safe fn glLineWidth(a0: f32);
+        pub(crate) safe fn glLoadIdentity();
+        pub(crate) safe fn glMaterialf(a0: u32, a1: u32, a2: f32);
+        pub(crate) safe fn glMatrixMode(a0: u32);
+        pub(crate) safe fn glNewList(a0: u32, a1: u32);
+        pub(crate) safe fn glNormal3d(a0: f64, a1: f64, a2: f64);
+        pub(crate) safe fn glOrtho(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
+        pub(crate) safe fn glPixelZoom(a0: f32, a1: f32);
+        pub(crate) safe fn glPolygonMode(a0: u32, a1: u32);
+        pub(crate) safe fn glPolygonOffset(a0: f32, a1: f32);
+        pub(crate) safe fn glPopAttrib();
+        pub(crate) safe fn glPopMatrix();
+        pub(crate) safe fn glPushAttrib(a0: u32);
+        pub(crate) safe fn glPushMatrix();
+        pub(crate) safe fn glRasterPos2d(a0: f64, a1: f64);
+        pub(crate) safe fn glRasterPos2i(a0: i32, a1: i32);
+        pub(crate) safe fn glRecti(a0: i32, a1: i32, a2: i32, a3: i32);
+        pub(crate) safe fn glRotated(a0: f64, a1: f64, a2: f64, a3: f64);
+        pub(crate) safe fn glScaled(a0: f64, a1: f64, a2: f64);
+        pub(crate) safe fn glScalef(a0: f32, a1: f32, a2: f32);
+        pub(crate) safe fn glScissor(a0: i32, a1: i32, a2: i32, a3: i32);
+        pub(crate) safe fn glTexCoord2d(a0: f64, a1: f64);
+        pub(crate) safe fn glTexCoord2i(a0: i32, a1: i32);
+        pub(crate) safe fn glTexCoord4d(a0: f64, a1: f64, a2: f64, a3: f64);
+        pub(crate) safe fn glTexParameteri(a0: u32, a1: u32, a2: i32);
+        pub(crate) safe fn glTranslated(a0: f64, a1: f64, a2: f64);
+        pub(crate) safe fn glVertex2d(a0: f64, a1: f64);
+        pub(crate) safe fn glVertex2i(a0: i32, a1: i32);
+        pub(crate) safe fn glVertex3d(a0: f64, a1: f64, a2: f64);
+        pub(crate) safe fn glViewport(a0: i32, a1: i32, a2: i32, a3: i32);
+        pub(crate) safe fn gluLookAt(
+            a0: f64,
+            a1: f64,
+            a2: f64,
+            a3: f64,
+            a4: f64,
+            a5: f64,
+            a6: f64,
+            a7: f64,
+            a8: f64,
+        );
+        pub(crate) safe fn gluPerspective(a0: f64, a1: f64, a2: f64, a3: f64);
+    }
+}
+use fixed::*;
+
+// These declarations cannot be called from other modules.
+unsafe extern "system" {
+    fn glClipPlane(a0: u32, a1: *const f64);
+    fn glDeleteTextures(a0: i32, a1: *const u32);
+    fn glDrawPixels(a0: i32, a1: i32, a2: u32, a3: u32, a4: *const c_void);
+    fn glGenTextures(a0: i32, a1: *mut u32);
+    fn glGetDoublev(a0: u32, a1: *mut f64);
+    fn glGetIntegerv(a0: u32, a1: *mut i32);
+    fn glGetString(a0: u32) -> *const u8;
+    fn glLightModelfv(a0: u32, a1: *const f32);
+    fn glLightfv(a0: u32, a1: u32, a2: *const f32);
+    fn glMaterialfv(a0: u32, a1: u32, a2: *const f32);
+    fn glMultMatrixd(a0: *const f64);
+    fn glReadPixels(a0: i32, a1: i32, a2: i32, a3: i32, a4: u32, a5: u32, a6: *mut c_void);
+    fn glTexImage2D(
+        a0: u32,
+        a1: i32,
+        a2: i32,
+        a3: i32,
+        a4: i32,
+        a5: i32,
+        a6: u32,
+        a7: u32,
+        a8: *const c_void,
+    );
+    fn gluBuild2DMipmaps(
+        a0: u32,
+        a1: i32,
+        a2: i32,
+        a3: i32,
+        a4: u32,
+        a5: u32,
+        a6: *const c_void,
+    ) -> i32;
+    fn gluProject(
+        a0: f64,
+        a1: f64,
+        a2: f64,
+        a3: *const f64,
+        a4: *const f64,
+        a5: *const i32,
+        a6: *mut f64,
+        a7: *mut f64,
+        a8: *mut f64,
+    ) -> i32;
+    fn wglCreateContext(a0: *mut c_void) -> *mut c_void;
+    fn wglDeleteContext(a0: *mut c_void) -> i32;
+    safe fn wglGetCurrentContext() -> *mut c_void;
+    safe fn wglGetCurrentDC() -> *mut c_void;
+    fn wglMakeCurrent(a0: *mut c_void, a1: *mut c_void) -> i32;
+    fn glPixelStorei(name: u32, value: i32);
+}
+
+struct Device {
+    dc: NonNull<c_void>,
+    // Window DCs from GetDC are owned. Bitmap DCs are borrowed from a
+    // MemorySurface (or from the native regression host) until release_gl.
+    window: Option<NonNull<c_void>>,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        if let Some(window) = self.window {
+            // SAFETY: paired with GetDC on this thread, including on errors
+            // before wglCreateContext succeeds.
+            unsafe {
+                ReleaseDC(window.as_ptr(), self.dc.as_ptr());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scene {
+    textures: Vec<u32>,
+    cards: Vec<RoomCard>,
+    headset: bool,
+    mirrors: Option<Rc<crate::effects::MirrorBook>>,
+}
+
+struct Context {
+    device: Device,
+    rc: NonNull<c_void>,
+    version: (u32, u32),
+    pixel_buffers: bool,
+    scene: RefCell<Scene>,
+}
+
+impl Context {
+    fn is_current(&self) -> bool {
+        wglGetCurrentContext() == self.rc.as_ptr() && wglGetCurrentDC() == self.device.dc.as_ptr()
+    }
+
+    fn bind(&self) -> bool {
+        // SAFETY: these live, compatible handles are owned on this thread.
+        self.is_current()
+            || unsafe { wglMakeCurrent(self.device.dc.as_ptr(), self.rc.as_ptr()) != 0 }
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        // SAFETY: a private, unshared WGL context owns all of its GL names.
+        // Deleting it releases the server objects even after a failed bind.
+        // Never issue glDelete* against an unrelated current context.
+        unsafe {
+            if wglGetCurrentContext() == self.rc.as_ptr() {
+                wglMakeCurrent(null_mut(), null_mut());
+            }
+            wglDeleteContext(self.rc.as_ptr());
+        }
+        // Device drops after the rendering context has been detached.
+    }
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<Rc<Context>>> = const { RefCell::new(None) };
+    static SWITCHING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn active() -> Option<Rc<Context>> {
+    ACTIVE.with_borrow(Clone::clone)
+}
+
+fn current() -> Option<Rc<Context>> {
+    active().filter(|ctx| ctx.is_current())
+}
+
+pub(crate) fn is_current() -> bool {
+    current().is_some()
+}
+
+pub(crate) fn bind() -> bool {
+    if !on_editor_thread() || SWITCHING.get() {
+        return false;
+    }
+    let Some(context) = active() else {
+        return false;
+    };
+    scoped_value(&SWITCHING, true, || context.bind())
+}
+
+pub(crate) fn version() -> Option<(u32, u32)> {
+    Some(current()?.version)
+}
+
+fn parse_version(version: &[u8]) -> Option<(u32, u32)> {
+    let mut parts = version.split(|&b| !b.is_ascii_digit());
+    let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse().ok();
+    Some((number()?, number()?))
+}
+
+// GL strings belong to the current context. Consume them immediately, never
+// exposing a borrowed driver pointer or keeping it across another GL call.
+fn capabilities() -> Option<((u32, u32), bool)> {
+    // SAFETY: called just after binding a fresh OpenGL context. The two
+    // standard string selectors return immutable terminated byte strings.
+    unsafe {
+        let version = glGetString(0x1f02);
+        if version.is_null() {
+            return None;
+        }
+        let version = parse_version(CStr::from_ptr(version.cast()).to_bytes())?;
+        let buffers = if version >= (2, 1) {
+            true
+        } else {
+            let extensions = glGetString(0x1f03);
+            if extensions.is_null() {
+                return None;
+            }
+            CStr::from_ptr(extensions.cast())
+                .to_bytes()
+                .split(|&b| b == b' ')
+                .any(|ext| {
+                    ext == b"GL_ARB_pixel_buffer_object" || ext == b"GL_EXT_pixel_buffer_object"
+                })
+        };
+        Some((version, buffers))
+    }
+}
+
+fn create(device: Device, bitmap: bool) -> Option<Rc<Context>> {
+    let dc = device.dc.as_ptr();
+    let mut format = tagPIXELFORMATDESCRIPTOR {
+        nSize: size_of::<tagPIXELFORMATDESCRIPTOR>() as u16,
+        nVersion: 1,
+        dwFlags: 32 | if bitmap { 8 } else { 4 | 1 },
+        cColorBits: 32,
+        cDepthBits: if bitmap { 16 } else { 24 },
+        ..Default::default()
+    };
+    // SAFETY: the DC lives until the returned context is deleted. Windows
+    // permits setting the pixel format only once for a given window.
+    let rc = unsafe {
+        if GetPixelFormat(dc) == 0 {
+            let index = ChoosePixelFormat(dc, &mut format);
+            if index == 0 || SetPixelFormat(dc, index, &mut format) == 0 {
+                return None;
+            }
+        }
+        NonNull::new(wglCreateContext(dc))?
+    };
+    let mut context = Context {
+        rc,
+        device,
+        version: (0, 0),
+        pixel_buffers: false,
+        scene: RefCell::default(),
+    };
+    if !context.bind() {
+        return None;
+    }
+    (context.version, context.pixel_buffers) = capabilities()?;
+    Some(Rc::new(context))
+}
+
+fn clear_scene_fields(editor: &App) {
+    editor.mirrors.set(null_mut());
+    editor.room_cards.set(null_mut());
+    editor.card_count.set(0);
+    editor.texture_names.set(null_mut());
+    editor.texture_count.set(0);
+    editor.outline_list.set(0);
+    editor.feature_list.set(0);
+    editor.pane_list.set(0);
+    editor.feature_limited.set(false);
+    editor.outline_selection.set(0);
+}
+
+fn detach_fields() {
+    let editor = app();
+    clear_scene_fields(&editor);
+    editor.list.set(0);
+    editor.rc.set(null_mut());
+    editor.dc.set(null_mut());
+}
+
+#[derive(Copy, Clone)]
+struct Binding {
+    dc: *mut c_void,
+    rc: *mut c_void,
+}
+
+impl Binding {
+    fn capture() -> Self {
+        Self {
+            dc: wglGetCurrentDC(),
+            rc: wglGetCurrentContext(),
+        }
+    }
+
+    fn restore(self) -> bool {
+        if self.rc == wglGetCurrentContext() && self.dc == wglGetCurrentDC() {
+            return true;
+        }
+        // SAFETY: the outer owner keeps this exact DC/context pair alive
+        // until the nested call returns. Two null handles mean unbind.
+        unsafe { wglMakeCurrent(self.dc, self.rc) != 0 }
+    }
+}
+
+fn initialize(device: Device, bitmap: bool) -> bool {
+    if SWITCHING.get() || active().is_some() {
+        return false;
+    }
+    let _busy = EditorGuard::enter();
+    scoped_value(&SWITCHING, true, || {
+        let previous = Binding::capture();
+        let Some(context) = create(device, bitmap) else {
+            previous.restore();
+            return false;
+        };
+        let list = glGenLists(1);
+        if list == 0 {
+            std::mem::drop(context);
+            previous.restore();
+            return false;
+        }
+        glEnable(2929);
+        glEnable(2977);
+        glEnable(2903);
+        glColorMaterial(1032, 5634);
+        glEnable(2896);
+        glEnable(16384);
+        glLightModeli(2898, 1);
+        light(16384, Light::Diffuse, &[0.72, 0.70, 0.68, 1.0]);
+        ambient(&[0.57, 0.57, 0.59, 1.0]);
+
+        // Publish only a complete context. App contains borrowed ABI mirrors.
+        let editor = app();
+        clear_scene_fields(&editor);
+        editor.dc.set(context.device.dc.as_ptr());
+        editor.rc.set(context.rc.as_ptr());
+        editor.list.set(list);
+        ACTIVE.set(Some(context));
+        true
+    })
+}
+
+/// # Safety
+/// For bitmap rendering the host must keep dc alive until release_gl. A
+/// window dc transfers one GetDC acquisition for the editor's GL child.
+#[no_mangle]
+pub unsafe extern "C" fn init_gl(dc: *mut c_void, bitmap: bool) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let Some(dc) = NonNull::new(dc) else {
+        return false;
+    };
+    let window = if bitmap {
+        None
+    } else {
+        NonNull::new(app().gl.get())
+    };
+    initialize(Device { dc, window }, bitmap)
+}
+
+pub(crate) fn bind_window() -> bool {
+    if !on_editor_thread() || SWITCHING.get() {
+        return false;
+    }
+    if active().is_some() {
+        return bind();
+    }
+    let Some(window) = NonNull::new(app().gl.get()) else {
+        return false;
+    };
+    // SAFETY: the window belongs to the editor. Device balances this call
+    // even if format selection or loading the GL driver fails.
+    let Some(dc) = NonNull::new(unsafe { GetDC(window.as_ptr()) }) else {
+        return false;
+    };
+    initialize(
+        Device {
+            dc,
+            window: Some(window),
+        },
+        false,
+    )
+}
+
+pub(crate) fn present() {
+    if let Some(ctx) = current() {
+        // SAFETY: current checked this context's own bound DC.
+        unsafe {
+            SwapBuffers(ctx.device.dc.as_ptr());
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn release_texture_names() {
+    let Some(context) = current() else { return };
+    let scene = context.scene.take();
+    context.scene.borrow_mut().headset = scene.headset;
+    let editor = app();
+    let lists = [
+        editor.pane_list.get(),
+        editor.feature_list.get(),
+        editor.outline_list.get(),
+    ];
+    clear_scene_fields(&editor);
+    for list in lists {
+        if list != 0 {
+            glDeleteLists(list, 1);
+        }
+    }
+    delete_textures(&scene.textures);
+}
+
+#[no_mangle]
+pub extern "C" fn release_gl() {
+    if !on_editor_thread() || SWITCHING.get() {
+        return;
+    }
+    let _busy = EditorGuard::enter();
+    scoped_value(&SWITCHING, true, || {
+        let context = ACTIVE.take();
+        detach_fields();
+        invalidate_walk_map();
+        std::mem::drop(context);
+    });
+}
+
+/// Offscreen cameras use a separate context. Preserve both the logical
+/// editor owner and the actual WGL binding, which need not be the same.
+pub(crate) struct Suspended {
+    context: Option<Rc<Context>>,
+    previous: Option<Binding>,
+}
+
+impl Suspended {
+    pub(crate) fn take() -> Option<Self> {
+        if !on_editor_thread() || SWITCHING.get() {
+            return None;
+        }
+        let previous = Some(Binding::capture());
+        let context = ACTIVE.take();
+        detach_fields();
+        app().mirrors.set(null_mut());
+        Some(Self { context, previous })
+    }
+
+    fn restore(&mut self) -> bool {
+        let Some(previous) = self.previous.take() else {
+            return true;
+        };
+        release_gl();
+        ACTIVE.set(self.context.take());
+        scoped_value(&SWITCHING, true, || previous.restore())
+    }
+
+    pub(crate) fn finish(mut self) -> bool {
+        self.restore()
+    }
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+pub(crate) fn headset_changed(headset: bool) -> bool {
+    let Some(context) = active() else {
+        return false;
+    };
+    let mut scene = context.scene.borrow_mut();
+    std::mem::replace(&mut scene.headset, headset) != headset
+}
+
+pub(crate) fn new_texture() -> u32 {
+    let Some(context) = current() else { return 0 };
+    let name = generate_texture();
+    if name == 0 {
+        return 0;
+    }
+    let mut scene = context.scene.borrow_mut();
+    let names = &mut scene.textures;
+    // Each name is held only until the next scene rebuild. Avoid integer
+    // truncation in the count exposed to the host.
+    if names.len() == i32::MAX as usize || names.try_reserve(1).is_err() {
+        std::mem::drop(scene);
+        delete_textures(&[name]);
+        return 0;
+    }
+    names.push(name);
+    app().texture_names.set(names.as_mut_ptr());
+    app().texture_count.set(names.len() as i32);
+    name
+}
+
+pub(crate) fn set_cards(mut cards: Vec<RoomCard>) {
+    let Some(context) = active() else { return };
+    cards.truncate(512);
+    app().room_cards.set(if cards.is_empty() {
+        null_mut()
+    } else {
+        cards.as_mut_ptr()
+    });
+    app().card_count.set(cards.len() as i32);
+    context.scene.borrow_mut().cards = cards;
+}
+
+pub(crate) fn card_count() -> usize {
+    active().map_or(0, |context| context.scene.borrow().cards.len())
+}
+
+pub(crate) fn card(index: usize) -> Option<RoomCard> {
+    active()?.scene.borrow().cards.get(index).copied()
+}
+
+pub(crate) fn update_card(index: usize, card: RoomCard) {
+    if let Some(context) = active() {
+        if let Some(item) = context.scene.borrow_mut().cards.get_mut(index) {
+            *item = card;
+        }
+    }
+}
+
+// Fixed selectors make the number of elements consumed by GL part of the
+// Rust type. In particular a spot direction is shorter than a position.
+pub(crate) enum Light {
+    Diffuse = 0x1201,
+    Specular = 0x1202,
+    Position = 0x1203,
+}
+
+pub(crate) fn light(id: u32, kind: Light, value: &[f32; 4]) {
+    // SAFETY: the three supported selectors read four floats synchronously.
+    unsafe {
+        glLightfv(id, kind as u32, value.as_ptr());
+    }
+}
+
+pub(crate) fn spot_direction(id: u32, direction: &[f32; 3]) {
+    // SAFETY: GL_SPOT_DIRECTION reads exactly three floats.
+    unsafe {
+        glLightfv(id, 0x1204, direction.as_ptr());
+    }
+}
+
+pub(crate) fn ambient(value: &[f32; 4]) {
+    // SAFETY: GL_LIGHT_MODEL_AMBIENT reads exactly four floats.
+    unsafe {
+        glLightModelfv(0x0b53, value.as_ptr());
+    }
+}
+
+pub(crate) fn material(emission: &[f32; 4], specular: &[f32; 4]) {
+    // SAFETY: both parameters are four-component RGBA colors.
+    unsafe {
+        glMaterialfv(0x0408, 0x1600, emission.as_ptr());
+        glMaterialfv(0x0408, 0x1202, specular.as_ptr());
+    }
+}
+
+pub(crate) fn reflection(matrix: &[f64; 16], plane: &[f64; 4]) {
+    // SAFETY: GL copies a 4x4 matrix and a plane equation during the calls.
+    unsafe {
+        glMultMatrixd(matrix.as_ptr());
+        glClipPlane(0x3000, plane.as_ptr());
+    }
+}
+
+pub(crate) fn modelview() -> [f64; 16] {
+    let mut matrix = [0.0; 16];
+    // SAFETY: GL_MODELVIEW_MATRIX writes exactly 16 doubles.
+    unsafe {
+        glGetDoublev(0x0ba6, matrix.as_mut_ptr());
+    }
+    matrix
+}
+
+pub(crate) fn projection() -> [f64; 16] {
+    let mut matrix = [0.0; 16];
+    // SAFETY: GL_PROJECTION_MATRIX writes exactly 16 doubles.
+    unsafe {
+        glGetDoublev(0x0ba7, matrix.as_mut_ptr());
+    }
+    matrix
+}
+
+pub(crate) fn viewport() -> [i32; 4] {
+    let mut bounds = [0; 4];
+    // SAFETY: GL_VIEWPORT writes x, y, width and height.
+    unsafe {
+        glGetIntegerv(0x0ba2, bounds.as_mut_ptr());
+    }
+    bounds
+}
+
+pub(crate) fn max_viewport() -> [i32; 2] {
+    let mut size = [0; 2];
+    // SAFETY: GL_MAX_VIEWPORT_DIMS writes width and height.
+    unsafe {
+        glGetIntegerv(0x0d3a, size.as_mut_ptr());
+    }
+    size
+}
+
+pub(crate) fn max_texture_size() -> i32 {
+    let mut value = 0;
+    // SAFETY: GL_MAX_TEXTURE_SIZE is a single integer.
+    unsafe {
+        glGetIntegerv(0x0d33, &mut value);
+    }
+    value
+}
+
+pub(crate) fn project(
+    point: V3,
+    model: &[f64; 16],
+    projection: &[f64; 16],
+    viewport: &[i32; 4],
+) -> Option<V3> {
+    let mut out = V3::default();
+    // SAFETY: GLU consumes two 4x4 matrices and a 4-element viewport. Its
+    // three independent outputs go into separate initialized fields.
+    let ok = unsafe {
+        gluProject(
+            point.x,
+            point.y,
+            point.z,
+            model.as_ptr(),
+            projection.as_ptr(),
+            viewport.as_ptr(),
+            &mut out.x,
+            &mut out.y,
+            &mut out.z,
+        )
+    };
+    (ok != 0).then_some(out)
+}
+
+fn generate_texture() -> u32 {
+    let mut name = 0;
+    // SAFETY: one output name, not an array with a caller-supplied count.
+    unsafe {
+        glGenTextures(1, &mut name);
+    }
+    name
+}
+
+fn delete_textures(names: &[u32]) {
+    for chunk in names.chunks(i32::MAX as usize) {
+        // SAFETY: GL only reads the count passed here, taken from the slice.
+        unsafe {
+            glDeleteTextures(chunk.len() as i32, chunk.as_ptr());
+        }
+    }
+}
+
+/// A reflection uses a texture only while drawing one frame.
+pub(crate) struct FrameTexture {
+    name: u32,
+    context: Rc<Context>,
+}
+
+impl FrameTexture {
+    pub(crate) fn create(size: i32) -> Option<Self> {
+        if size <= 0 {
+            return None;
+        }
+        let context = current()?;
+        let _unpack = Transfer::begin(Direction::Unpack)?;
+        let name = generate_texture();
+        if name == 0 {
+            return None;
+        }
+        glBindTexture(3553, name);
+        glTexParameteri(3553, 10241, 9729);
+        glTexParameteri(3553, 10240, 9729);
+        // SAFETY: null requests storage only. The guard also verifies that
+        // the driver cannot treat null as an offset into a buffer object.
+        unsafe {
+            glTexImage2D(3553, 0, 6407, size, size, 0, 6407, 5121, std::ptr::null());
+        }
+        Some(Self { name, context })
+    }
+
+    pub(crate) fn bind(&self) {
+        glBindTexture(3553, self.name);
+    }
+}
+
+impl Drop for FrameTexture {
+    fn drop(&mut self) {
+        if self.context.is_current() {
+            delete_textures(&[self.name]);
+        }
+    }
+}
+
+/// All client formats below use four bytes per pixel. Limit the row stride
+/// to a positive GLsizei and require the whole slice to fit in isize.
+pub(crate) fn pixel_count(width: i32, height: i32) -> Option<usize> {
+    if width <= 0 || height <= 0 || width > i32::MAX / 4 {
+        return None;
+    }
+    let count = (width as usize).checked_mul(height as usize)?;
+    (count <= isize::MAX as usize / size_of::<u32>()).then_some(count)
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Pack,
+    Unpack,
+}
+
+impl Direction {
+    // Swap bytes, row length, skipped rows, skipped pixels, alignment.
+    fn selectors(self) -> [u32; 5] {
+        match self {
+            Self::Pack => [0x0d00, 0x0d02, 0x0d03, 0x0d04, 0x0d05],
+            Self::Unpack => [0x0cf0, 0x0cf2, 0x0cf3, 0x0cf4, 0x0cf5],
+        }
+    }
+}
+
+// glPushAttrib does not save client pixel storage. An arbitrary row length,
+// skip or alignment can make even a correctly sized slice too short.
+struct Transfer {
+    context: Rc<Context>,
+    direction: Direction,
+    saved: [i32; 5],
+}
+
+impl Transfer {
+    const TIGHT: [i32; 5] = [0, 0, 0, 0, 4];
+
+    fn begin(direction: Direction) -> Option<Self> {
+        let context = current()?;
+        let mut saved = [-1; 5];
+        let selectors = direction.selectors();
+        // SAFETY: all selectors here are fixed single-integer GL state. A
+        // negative sentinel also detects calls made inside a glBegin block.
+        unsafe {
+            if context.pixel_buffers {
+                let mut bound = -1;
+                let key = match direction {
+                    Direction::Pack => 0x88ed,
+                    Direction::Unpack => 0x88ef,
+                };
+                glGetIntegerv(key, &mut bound);
+                if bound != 0 {
+                    return None;
+                }
+            }
+            for (key, value) in selectors.into_iter().zip(&mut saved) {
+                glGetIntegerv(key, value);
+                if *value < 0 {
+                    return None;
+                }
+            }
+        }
+        let guard = Self {
+            context,
+            direction,
+            saved,
+        };
+        for ((key, old), value) in selectors.into_iter().zip(saved).zip(Self::TIGHT) {
+            if old == value {
+                continue;
+            }
+            // SAFETY: these parameters are writable pixel-store settings.
+            // Verify the layout before handing any borrowed pointer to GL.
+            let mut actual = -1;
+            unsafe {
+                glPixelStorei(key, value);
+                glGetIntegerv(key, &mut actual);
+            }
+            if actual != value {
+                return None;
+            }
+        }
+        Some(guard)
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        if !self.context.is_current() {
+            return;
+        }
+        for ((key, old), tight) in self
+            .direction
+            .selectors()
+            .into_iter()
+            .zip(self.saved)
+            .zip(Self::TIGHT)
+        {
+            if old != tight {
+                // SAFETY: restore only values read from this same context.
+                unsafe {
+                    glPixelStorei(key, old);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn read_color(x: i32, y: i32, width: i32, height: i32, pixels: &mut [u32]) -> bool {
+    if pixel_count(width, height) != Some(pixels.len()) {
+        return false;
+    }
+    let Some(_pack) = Transfer::begin(Direction::Pack) else {
+        return false;
+    };
+    // SAFETY: RGBA8 is one u32 per pixel in the verified tight layout.
+    unsafe {
+        glReadPixels(
+            x,
+            y,
+            width,
+            height,
+            0x1908,
+            0x1401,
+            pixels.as_mut_ptr().cast(),
+        );
+    }
+    true
+}
+
+pub(crate) fn read_depth(x: i32, y: i32, width: i32, height: i32, depth: &mut [f32]) -> bool {
+    if pixel_count(width, height) != Some(depth.len()) {
+        return false;
+    }
+    let Some(_pack) = Transfer::begin(Direction::Pack) else {
+        return false;
+    };
+    // SAFETY: GL_FLOAT with GL_DEPTH_COMPONENT writes one f32 per pixel.
+    unsafe {
+        glReadPixels(
+            x,
+            y,
+            width,
+            height,
+            0x1902,
+            0x1406,
+            depth.as_mut_ptr().cast(),
+        );
+    }
+    true
+}
+
+pub(crate) fn draw_pixels(width: i32, height: i32, pixels: &[u32]) -> bool {
+    if pixel_count(width, height) != Some(pixels.len()) {
+        return false;
+    }
+    let Some(_unpack) = Transfer::begin(Direction::Unpack) else {
+        return false;
+    };
+    // SAFETY: GL reads only these tightly packed RGBA8 pixels during the call.
+    unsafe {
+        glDrawPixels(width, height, 0x1908, 0x1401, pixels.as_ptr().cast());
+    }
+    true
+}
+
+pub(crate) fn mipmaps(width: i32, height: i32, pixels: &[u32]) -> bool {
+    if pixel_count(width, height) != Some(pixels.len()) {
+        return false;
+    }
+    let Some(_pack) = Transfer::begin(Direction::Pack) else {
+        return false;
+    };
+    let Some(_unpack) = Transfer::begin(Direction::Unpack) else {
+        return false;
+    };
+    // SAFETY: the source is an exact, tightly packed RGBA8 image. GLU
+    // generates its own intermediate images and retains no client pointer.
+    unsafe {
+        gluBuild2DMipmaps(
+            3553,
+            6408,
+            width,
+            height,
+            6408,
+            5121,
+            pixels.as_ptr().cast(),
+        ) == 0
+    }
+}
+
+#[test]
+fn invalid_transfers_do_not_touch_memory_or_need_a_context() {
+    assert_eq!(pixel_count(11, 3), Some(33));
+    for (w, h) in [(-1, 4), (0, 1), (2, -3), (i32::MAX, i32::MAX)] {
+        assert_eq!(pixel_count(w, h), None);
+    }
+    let mut dest = [0xfeedcafe; 3];
+    assert!(!read_color(0, 0, 2, 2, &mut dest));
+    assert!(!read_color(0, 0, 3, 1, &mut dest));
+    assert!(!read_depth(0, 0, 3, 1, &mut [0.0; 2]));
+    assert!(!draw_pixels(2, 1, &dest));
+    assert!(!mipmaps(2, 2, &dest));
+    assert_eq!(dest, [0xfeedcafe; 3]);
+}
+
+#[test]
+fn desktop_gl_version_parsing_keeps_the_driver_suffix_out() {
+    assert_eq!(parse_version(b"1.1.0"), Some((1, 1)));
+    assert_eq!(parse_version(b"4.6 Vendor"), Some((4, 6)));
+    assert_eq!(parse_version(b"4"), None);
+    assert_eq!(parse_version(b""), None);
+}
+
+pub(crate) fn mirrors() -> Option<Rc<crate::effects::MirrorBook>> {
+    active()?.scene.borrow().mirrors.clone()
+}
+
+pub(crate) fn clear_mirrors() {
+    if let Some(context) = active() {
+        app().mirrors.set(null_mut());
+        context.scene.borrow_mut().mirrors = None;
+    }
+}
+
+pub(crate) fn add_mirror(normal: V3, k: f64, area: f64, face: [V3; 3]) {
+    let Some(context) = active() else { return };
+    let mut scene = context.scene.borrow_mut();
+    let mirrors = scene.mirrors.get_or_insert_with(Rc::default);
+    Rc::make_mut(mirrors).add(normal, k, area, face);
+    // Non-owning ABI mirror. Rendering holds its own immutable snapshot.
+    app().mirrors.set(Rc::as_ptr(mirrors).cast_mut().cast());
+}

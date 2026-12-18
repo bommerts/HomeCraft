@@ -7,7 +7,7 @@ pub unsafe extern "C" fn opening_rooms(
     sides: *mut i32,
 ) -> bool {
     let mut exterior: bool = false;
-    opening_side(app.lib, plan(), f, w, o, sides, &raw mut exterior);
+    opening_side(scene_library(), plan(), f, w, o, sides, &raw mut exterior);
     return (if (*text(o, c"location".as_ptr().cast_mut()) as i32) != 0 {
         (is(
             o,
@@ -119,7 +119,7 @@ unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Face
             i += 1;
         }
     }
-    let spec: *mut Json = definition(app.lib, o);
+    let spec: *mut Json = definition(scene_library(), o);
     let r: *mut Json = opening_details(o);
     let def: *mut Json = get(spec, c"defaults".as_ptr().cast_mut());
     let family: *mut i8 = text(r, c"family".as_ptr().cast_mut());
@@ -780,7 +780,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
         return;
     }
     let mut scene: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: p,
         ..Default::default()
     };
@@ -865,7 +865,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
                 if m.is_null() {
                     additional += 1;
                     if is(
-                        definition(app.lib, o),
+                        definition(scene_library(), o),
                         c"mount".as_ptr().cast_mut(),
                         c"ceiling".as_ptr().cast_mut(),
                     ) {

@@ -14,7 +14,7 @@ fn wants_metric(prefs: PlanRef<'_>) -> bool {
 }
 
 unsafe fn metric_defaults() -> bool {
-    wants_metric(PlanRef::from_raw(app.prefs))
+    wants_metric(PlanRef::from_raw(app().prefs.get()))
 }
 
 fn normalize_display(plan: &mut PlanEdit<'_>, prefs: PlanRef<'_>) {
@@ -62,7 +62,10 @@ fn normalize_display(plan: &mut PlanEdit<'_>, prefs: PlanRef<'_>) {
 /// The editor thread must exclusively own the plan, separate from preferences.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_plan_units(p: *mut Json) {
-    normalize_display(&mut PlanEdit::from_raw(p), PlanRef::from_raw(app.prefs));
+    normalize_display(
+        &mut PlanEdit::from_raw(p),
+        PlanRef::from_raw(app().prefs.get()),
+    );
 }
 
 fn default_grid(metric: bool) -> f64 {
@@ -92,10 +95,10 @@ fn update_display(prefs: &mut PlanEdit<'_>, u: i32, fraction: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn sync_plan_display() {
     let p = plan();
-    if !app.prefs.is_null() && !p.is_null() {
+    if !app().prefs.get().is_null() && !p.is_null() {
         let u = units(p);
         let fraction = plan_fraction(p);
-        update_display(&mut PlanEdit::from_raw(app.prefs), u, fraction);
+        update_display(&mut PlanEdit::from_raw(app().prefs.get()), u, fraction);
     }
 }
 
@@ -122,16 +125,22 @@ fn default_key(metric: bool) -> *mut i8 {
 }
 
 unsafe fn template_by_id(key: *mut i8) -> *mut Json {
-    let built: *mut Json = find_id(get(app.lib.data, c"templates".as_ptr().cast_mut()), key);
+    let built: *mut Json = find_id(
+        get(scene_library().data, c"templates".as_ptr().cast_mut()),
+        key,
+    );
     return if !built.is_null() {
         built
     } else {
-        find_id(get(app.templates, c"items".as_ptr().cast_mut()), key)
+        find_id(
+            get(app().templates.get(), c"items".as_ptr().cast_mut()),
+            key,
+        )
     };
 }
 
 unsafe fn default_template(metric: bool) -> *mut Json {
-    let mut t: *mut Json = template_by_id(text(app.prefs, default_key(metric)));
+    let mut t: *mut Json = template_by_id(text(app().prefs.get(), default_key(metric)));
     if get(t, c"plan".as_ptr().cast_mut()).is_null()
         || (metric as i32) != (metric_plan(get(t, c"plan".as_ptr().cast_mut())) as i32)
     {
@@ -147,16 +156,16 @@ unsafe fn default_template(metric: bool) -> *mut Json {
 #[no_mangle]
 pub unsafe extern "C" fn migrate_templates() {
     if !is(
-        app.prefs,
+        app().prefs.get(),
         c"newPlanUnits".as_ptr().cast_mut(),
         c"imperial".as_ptr().cast_mut(),
     ) && !is(
-        app.prefs,
+        app().prefs.get(),
         c"newPlanUnits".as_ptr().cast_mut(),
         c"metric".as_ptr().cast_mut(),
     ) {
         setstr(
-            app.prefs,
+            app().prefs.get(),
             c"newPlanUnits".as_ptr().cast_mut(),
             if (metric_defaults() as i32) != 0 {
                 c"metric".as_ptr().cast_mut()
@@ -165,26 +174,33 @@ pub unsafe extern "C" fn migrate_templates() {
             },
         );
     }
-    let old: *mut Json = template_by_id(text(app.prefs, c"defaultTemplate".as_ptr().cast_mut()));
+    let old: *mut Json = template_by_id(text(
+        app().prefs.get(),
+        c"defaultTemplate".as_ptr().cast_mut(),
+    ));
     if !old.is_null() && (metric_plan(get(old, c"plan".as_ptr().cast_mut())) as i32) != 0 {
-        if (*text(app.prefs, c"defaultMetricTemplate".as_ptr().cast_mut())) == 0 {
+        if (*text(
+            app().prefs.get(),
+            c"defaultMetricTemplate".as_ptr().cast_mut(),
+        )) == 0
+        {
             setstr(
-                app.prefs,
+                app().prefs.get(),
                 c"defaultMetricTemplate".as_ptr().cast_mut(),
                 id(old),
             );
         }
         setstr(
-            app.prefs,
+            app().prefs.get(),
             c"defaultTemplate".as_ptr().cast_mut(),
             c"blank".as_ptr().cast_mut(),
         );
     }
-    if !get(app.templates, c"settings".as_ptr().cast_mut()).is_null()
-        && (*get(app.templates, c"settings".as_ptr().cast_mut())).kind == OBJECT
+    if !get(app().templates.get(), c"settings".as_ptr().cast_mut()).is_null()
+        && (*get(app().templates.get(), c"settings".as_ptr().cast_mut())).kind == OBJECT
     {
-        let key: *mut i8 = system_of(app.templates);
-        if get(app.templates, key).is_null() {
+        let key: *mut i8 = system_of(app().templates.get());
+        if get(app().templates.get(), key).is_null() {
             let legacy: *mut Json = node(OBJECT);
             let mut fields: [*mut i8; 3] = [
                 c"settings".as_ptr().cast_mut(),
@@ -194,19 +210,19 @@ pub unsafe extern "C" fn migrate_templates() {
             {
                 let mut i: i32 = 0;
                 while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                    if !get(app.templates, fields[i as usize]).is_null() {
+                    if !get(app().templates.get(), fields[i as usize]).is_null() {
                         put(
                             legacy,
                             fields[i as usize],
-                            copy(get(app.templates, fields[i as usize])),
+                            copy(get(app().templates.get(), fields[i as usize])),
                         );
-                        unset(app.templates, fields[i as usize]);
+                        unset(app().templates.get(), fields[i as usize]);
                     }
                     i += 1;
                 }
             }
             setstr(legacy, c"units".as_ptr().cast_mut(), key);
-            put(app.templates, key, legacy);
+            put(app().templates.get(), key, legacy);
         }
     }
 }
@@ -214,7 +230,7 @@ pub unsafe extern "C" fn migrate_templates() {
 unsafe fn blank(metric: bool) -> *mut Json {
     return get(
         find_id(
-            get(app.lib.data, c"templates".as_ptr().cast_mut()),
+            get(scene_library().data, c"templates".as_ptr().cast_mut()),
             if (metric as i32) != 0 {
                 c"blank-metric".as_ptr().cast_mut()
             } else {
@@ -673,7 +689,7 @@ pub unsafe extern "C" fn apply_defaults(p: *mut Json, defaults: *mut Json) {
 #[no_mangle]
 pub unsafe extern "C" fn reset_plan_settings(p: *mut Json, mine: bool) -> bool {
     let stock: *mut Json = blank(metric_plan(p));
-    let saved: *mut Json = get(app.templates, system_of(p));
+    let saved: *mut Json = get(app().templates.get(), system_of(p));
     if stock.is_null()
         || ((mine as i32) != 0 && get(saved, c"settings".as_ptr().cast_mut()).is_null())
     {
@@ -687,18 +703,23 @@ pub unsafe extern "C" fn reset_plan_settings(p: *mut Json, mine: bool) -> bool {
     return true;
 }
 
-static mut original_templates: *mut Json = null_mut::<Json>();
+thread_local! {
+    // None means no transaction. A null pointer is a valid original library.
+    static ORIGINAL: std::cell::Cell<Option<*mut Json>>=const { std::cell::Cell::new(None) };
+}
 #[no_mangle]
 pub unsafe extern "C" fn template_preferences_begin() {
-    original_templates = app.templates;
+    if ORIGINAL.get().is_none() {
+        ORIGINAL.set(Some(app().templates.get()));
+    }
 }
 
 unsafe fn store_templates(data: *mut Json) -> bool {
     if !save_bounded_json(
-        if !original_templates.is_null() {
+        if ORIGINAL.get().is_some() {
             wide_ptr!("")
         } else {
-            (&raw mut app.templates_path as *mut u16)
+            (app().templates_path.as_ptr().cast::<u16>())
         },
         data,
         (32u32 * 1024u32 * 1024u32) as usize,
@@ -706,24 +727,25 @@ unsafe fn store_templates(data: *mut Json) -> bool {
         drop(data);
         return false;
     }
-    if app.templates != original_templates {
-        drop(app.templates);
+    if Some(app().templates.get()) != ORIGINAL.get() {
+        drop(app().templates.get());
     }
-    app.templates = data;
+    app().templates.set(data);
     return true;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn template_preferences_end(accept: bool) -> bool {
-    let before: *mut Json = original_templates;
-    original_templates = null_mut::<Json>();
-    if before == app.templates {
+    let Some(before) = ORIGINAL.take() else {
+        return true;
+    };
+    if before == app().templates.get() {
         return true;
     }
     if (accept as i32) != 0
         && (save_bounded_json(
-            &raw mut app.templates_path as *mut u16,
-            app.templates,
+            app().templates_path.as_ptr().cast::<u16>(),
+            app().templates.get(),
             (32u32 * 1024u32 * 1024u32) as usize,
         ) as i32)
             != 0
@@ -731,8 +753,8 @@ pub unsafe extern "C" fn template_preferences_end(accept: bool) -> bool {
         drop(before);
         return true;
     }
-    drop(app.templates);
-    app.templates = before;
+    drop(app().templates.get());
+    app().templates.set(before);
     return !accept;
 }
 
@@ -764,7 +786,8 @@ unsafe fn store_entry(
         || (*name) == 0
         || strlen(name) > 1023usize
         || strlen(description) > 4095usize
-        || (replace.is_null() && count(get(app.templates, c"items".as_ptr().cast_mut())) >= 32)
+        || (replace.is_null()
+            && count(get(app().templates.get(), c"items".as_ptr().cast_mut())) >= 32)
     {
         return false;
     }
@@ -772,7 +795,7 @@ unsafe fn store_entry(
     if sample.is_null() {
         return false;
     }
-    let data: *mut Json = copy(app.templates);
+    let data: *mut Json = copy(app().templates.get());
     let items: *mut Json = ensure(data, c"items".as_ptr().cast_mut(), ARRAY);
     let t: *mut Json = node(OBJECT);
     let mut iso: [i8; 32] = [0; 32];
@@ -867,7 +890,7 @@ pub unsafe extern "C" fn plan_from_template(t: *mut Json, use_mine: bool) -> *mu
         );
     }
     if !p.is_null() && (use_mine as i32) != 0 {
-        apply_defaults(p, get(app.templates, system_of(p)));
+        apply_defaults(p, get(app().templates.get(), system_of(p)));
     }
     return p;
 }
@@ -880,7 +903,7 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
     }
     let l: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), 0);
     let s: *mut Json = settings(p);
-    static mut lines: [[f64; 4]; 10] = [
+    const lines: &[[f64; 4]; 10] = &[
         [0.0f64, 0.0f64, 44.0f64, 0.0f64],
         [44.0f64, 0.0f64, 44.0f64, 32.0f64],
         [44.0f64, 32.0f64, 0.0f64, 32.0f64],
@@ -897,13 +920,13 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
         let mut i: i32 = 0;
         while (i < ((size_of::<[[f64; 4]; 10]>() / size_of::<[f64; 4]>()) as i32)) {
             {
-                let a: *mut f64 = (&raw mut lines as *mut [f64; 4]).offset(i as isize) as *mut f64;
+                let [x1, y1, x2, y2] = lines[i as usize];
                 let w: *mut Json = {
                     let value = wall_add(
                         p,
                         id(l),
-                        v((*a.offset(0isize)) * 12.0f64, (*a.offset(1isize)) * 12.0f64),
-                        v((*a.offset(2isize)) * 12.0f64, (*a.offset(3isize)) * 12.0f64),
+                        v(x1 * 12.0, y1 * 12.0),
+                        v(x2 * 12.0, y2 * 12.0),
                         num(
                             s,
                             if i < 4 {
@@ -960,130 +983,144 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
         pub reverse: bool,
         pub hinge: bool,
     }
-    static mut cuts: [TemplatesRecord387; 17] = unsafe {
-        [
-            TemplatesRecord387 {
-                wall: 2,
-                offset: 28.0f64,
-                width: 36.0f64,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 2,
-                offset: 38.0f64,
-                width: 60.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 2,
-                offset: 15.0f64,
-                width: 36.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 2,
-                offset: 5.0f64,
-                width: 36.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 0,
-                offset: 6.0f64,
-                width: 48.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 0,
-                offset: 17.0f64,
-                width: 72.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 0,
-                offset: 29.0f64,
-                width: 36.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 0,
-                offset: 39.0f64,
-                width: 36.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 1,
-                offset: 7.0f64,
-                width: 36.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 1,
-                offset: 26.0f64,
-                width: 36.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 3,
-                offset: 23.0f64,
-                width: 48.0f64,
-                window: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 4,
-                offset: 16.5f64,
-                width: 32.0f64,
-                window: false,
-                reverse: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 5,
-                offset: 5.0f64,
-                width: 30.0f64,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 5,
-                offset: 15.0f64,
-                width: 30.0f64,
-                window: false,
-                reverse: false,
-                hinge: true,
-            },
-            TemplatesRecord387 {
-                wall: 6,
-                offset: 5.0f64,
-                width: 30.0f64,
-                window: false,
-                reverse: true,
-                ..zeroed()
-            },
-            TemplatesRecord387 {
-                wall: 6,
-                offset: 15.0f64,
-                width: 30.0f64,
-                window: false,
-                reverse: true,
-                hinge: true,
-            },
-            TemplatesRecord387 {
-                wall: 9,
-                offset: 8.0f64,
-                width: 32.0f64,
-                ..zeroed()
-            },
-        ]
-    };
+    const cuts: &[TemplatesRecord387; 17] = &[
+        TemplatesRecord387 {
+            wall: 2,
+            offset: 28.0f64,
+            width: 36.0f64,
+            window: false,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 2,
+            offset: 38.0f64,
+            width: 60.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 2,
+            offset: 15.0f64,
+            width: 36.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 2,
+            offset: 5.0f64,
+            width: 36.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 0,
+            offset: 6.0f64,
+            width: 48.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 0,
+            offset: 17.0f64,
+            width: 72.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 0,
+            offset: 29.0f64,
+            width: 36.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 0,
+            offset: 39.0f64,
+            width: 36.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 1,
+            offset: 7.0f64,
+            width: 36.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 1,
+            offset: 26.0f64,
+            width: 36.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 3,
+            offset: 23.0f64,
+            width: 48.0f64,
+            window: true,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 4,
+            offset: 16.5f64,
+            width: 32.0f64,
+            window: false,
+            reverse: true,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 5,
+            offset: 5.0f64,
+            width: 30.0f64,
+            window: false,
+            reverse: false,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 5,
+            offset: 15.0f64,
+            width: 30.0f64,
+            window: false,
+            reverse: false,
+            hinge: true,
+        },
+        TemplatesRecord387 {
+            wall: 6,
+            offset: 5.0f64,
+            width: 30.0f64,
+            window: false,
+            reverse: true,
+            hinge: false,
+        },
+        TemplatesRecord387 {
+            wall: 6,
+            offset: 15.0f64,
+            width: 30.0f64,
+            window: false,
+            reverse: true,
+            hinge: true,
+        },
+        TemplatesRecord387 {
+            wall: 9,
+            offset: 8.0f64,
+            width: 32.0f64,
+            window: false,
+            reverse: false,
+            hinge: false,
+        },
+    ];
     {
         let mut i: i32 = 0;
         while (i
@@ -1220,7 +1257,7 @@ pub unsafe extern "C" fn default_plan() -> *mut Json {
     return plan_from_template(
         default_template(metric_defaults()),
         option(
-            get(app.prefs, c"templates".as_ptr().cast_mut()),
+            get(app().prefs.get(), c"templates".as_ptr().cast_mut()),
             c"useMyDefaults".as_ptr().cast_mut(),
             true,
         ),
@@ -1229,7 +1266,7 @@ pub unsafe extern "C" fn default_plan() -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn save_defaults(p: *mut Json) -> bool {
-    let next: *mut Json = copy(app.templates);
+    let next: *mut Json = copy(app().templates.get());
     let d: *mut Json = put(next, system_of(p), node(OBJECT));
     put(d, c"settings".as_ptr().cast_mut(), copy(settings(p)));
     setstr(d, c"units".as_ptr().cast_mut(), system_of(p));
@@ -1252,7 +1289,7 @@ unsafe fn template_error() {
 
 unsafe fn default_choice(t: *mut Json) {
     setstr(
-        app.prefs,
+        app().prefs.get(),
         default_key(metric_plan(get(t, c"plan".as_ptr().cast_mut()))),
         id(t),
     );
@@ -1338,10 +1375,13 @@ unsafe fn simplify_name(out: *mut i8, mut in_: *mut i8) {
 }
 
 unsafe fn edit_template(owner: *mut c_void, t: *mut Json, open_new: *mut bool) -> *mut Json {
-    let items: *mut Json = get(app.templates, c"items".as_ptr().cast_mut());
+    let items: *mut Json = get(app().templates.get(), c"items".as_ptr().cast_mut());
     let draft: *mut Json = node(OBJECT);
     let mut initial: [i8; 1024] = [0; 1024];
-    base_name(&raw mut app.path as *mut u16, &raw mut initial as *mut i8);
+    base_name(
+        app().path.as_ptr().cast::<u16>(),
+        &raw mut initial as *mut i8,
+    );
     setstr(
         draft,
         c"name".as_ptr().cast_mut(),
@@ -1431,7 +1471,7 @@ unsafe fn edit_template(owner: *mut c_void, t: *mut Json, open_new: *mut bool) -
             if !prior.is_null() && prior != t {
                 notice(wide_ptr!("A template already uses that name."));
             } else {
-                let data: *mut Json = copy(app.templates);
+                let data: *mut Json = copy(app().templates.get());
                 let entry: *mut Json = find_id(get(data, c"items".as_ptr().cast_mut()), id(t));
                 setstr(entry, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
                 setstr(
@@ -1461,7 +1501,7 @@ unsafe fn edit_template(owner: *mut c_void, t: *mut Json, open_new: *mut bool) -
                 prior,
             ) {
                 result = same_name(
-                    get(app.templates, c"items".as_ptr().cast_mut()),
+                    get(app().templates.get(), c"items".as_ptr().cast_mut()),
                     &raw mut name as *mut i8,
                 );
                 if flag(draft, c"default".as_ptr().cast_mut()) {
@@ -1653,7 +1693,7 @@ unsafe fn confirm_save_defaults(owner: *mut c_void, p: *mut Json, import: bool) 
     let mut date: [u16; 32] = [0; 32];
     let mut height: [u16; 64] = [0; 64];
     let mut depth: [u16; 64] = [0; 64];
-    let mine: *mut Json = get(app.templates, system_of(p));
+    let mine: *mut Json = get(app().templates.get(), system_of(p));
     let mut value: [i8; 64] = [0; 64];
     plan_length(
         &raw mut value as *mut i8,
@@ -1773,7 +1813,7 @@ unsafe fn read_template(owner: *mut c_void, mode: i32) -> *mut Json {
             );
         }
         strcpy(&raw mut candidate as *mut i8, &raw mut name as *mut i8);
-        let items: *mut Json = get(app.templates, c"items".as_ptr().cast_mut());
+        let items: *mut Json = get(app().templates.get(), c"items".as_ptr().cast_mut());
         let mut twin: *mut Json = (if mode == IMPORT_TEMPLATE {
             null_mut::<Json>()
         } else {
@@ -1834,7 +1874,7 @@ unsafe fn read_template(owner: *mut c_void, mode: i32) -> *mut Json {
             twin,
         ) {
             added = same_name(
-                get(app.templates, c"items".as_ptr().cast_mut()),
+                get(app().templates.get(), c"items".as_ptr().cast_mut()),
                 &raw mut candidate as *mut i8,
             );
         } else {
@@ -1901,7 +1941,7 @@ unsafe fn export_template(t: *mut Json, defaults: bool) {
         wide_ptr!("house"),
         TEMPLATE_FILTER.as_ptr().cast_mut(),
     ) {
-        if !plan_target(path) || _wcsicmp(path, &raw mut app.path as *mut u16) == 0 {
+        if !plan_target(path) || _wcsicmp(path, app().path.as_ptr().cast::<u16>()) == 0 {
             notice(wide_ptr!("Choose a separate .house file for the template."));
         } else {
             let file: *mut Json = template_file(t, defaults);
@@ -1925,7 +1965,7 @@ unsafe fn export_defaults(saved: bool, metric: bool) {
     };
     if saved {
         let mine: *mut Json = get(
-            app.templates,
+            app().templates.get(),
             if (metric as i32) != 0 {
                 c"metric".as_ptr().cast_mut()
             } else {
@@ -2000,7 +2040,7 @@ unsafe fn plant_radius(o: *mut Json, site: *mut Json) -> f64 {
         || !is(o, c"levelId".as_ptr().cast_mut(), id(site))
         || get(
             get(
-                get(app.lib.data, c"items".as_ptr().cast_mut()),
+                get(scene_library().data, c"items".as_ptr().cast_mut()),
                 text(o, c"catalogId".as_ptr().cast_mut()),
             ),
             c"plant".as_ptr().cast_mut(),
@@ -2085,7 +2125,7 @@ unsafe fn preview_template(v0: *mut TemplatePreview, p: *mut Json) {
                     'cycle3: while k < f.n {
                         {
                             let tag: *mut Json = (*f.room.offset(k as isize)).tag;
-                            let kind: *mut i8 = room_kind(app.lib, p, tag);
+                            let kind: *mut i8 = room_kind(scene_library(), p, tag);
                             if strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0 {
                                 {
                                     k += 1;
@@ -2532,7 +2572,7 @@ unsafe fn forget_defaults(h: *mut c_void, metric: bool) {
     {
         return;
     }
-    let next: *mut Json = copy(app.templates);
+    let next: *mut Json = copy(app().templates.get());
     unset(
         next,
         if (metric as i32) != 0 {
@@ -2593,7 +2633,7 @@ pub unsafe extern "C" fn template_preferences_edit(
         if !get(changes, c"newPlanUnits".as_ptr().cast_mut()).is_null() {
             changes
         } else {
-            app.prefs
+            app().prefs.get()
         },
         c"newPlanUnits".as_ptr().cast_mut(),
         c"metric".as_ptr().cast_mut(),
@@ -2606,7 +2646,7 @@ pub unsafe extern "C" fn template_preferences_edit(
     if flag(changes, c"_importMine".as_ptr().cast_mut()) {
         read_template(h, IMPORT_MINE);
     }
-    if !get(app.templates, key).is_null() {
+    if !get(app().templates.get(), key).is_null() {
         if flag(changes, c"_exportMine".as_ptr().cast_mut()) {
             export_defaults(true, metric);
         }
@@ -2614,7 +2654,7 @@ pub unsafe extern "C" fn template_preferences_edit(
             forget_defaults(h, metric);
         }
     }
-    let mine: *mut Json = get(app.templates, key);
+    let mine: *mut Json = get(app().templates.get(), key);
     let mut info: [i8; 144] = [0; 144];
     format_utf8!(
         ((&raw mut info) as *mut i8),
@@ -2656,7 +2696,7 @@ unsafe fn manage_defaults(h: *mut c_void, metric: bool) {
     } else {
         c"imperial".as_ptr().cast_mut()
     };
-    let mine: *mut Json = get(app.templates, key);
+    let mine: *mut Json = get(app().templates.get(), key);
     let rows: *mut Json = node(ARRAY);
     list_row(
         rows,
@@ -2767,12 +2807,12 @@ struct TemplateDialog {
     pub make_default: bool,
 }
 unsafe fn template_at(i: i32) -> *mut Json {
-    let built: *mut Json = get(app.lib.data, c"templates".as_ptr().cast_mut());
+    let built: *mut Json = get(scene_library().data, c"templates".as_ptr().cast_mut());
     return if i < count(built) {
         at(built, i)
     } else {
         at(
-            get(app.templates, c"items".as_ptr().cast_mut()),
+            get(app().templates.get(), c"items".as_ptr().cast_mut()),
             i - count(built),
         )
     };
@@ -2790,12 +2830,15 @@ unsafe fn selected_template(h: *mut c_void) -> *mut Json {
 unsafe fn template_options(h: *mut c_void, d: *mut TemplateDialog) {
     let t: *mut Json = selected_template(h);
     let p: *mut Json = (*d).preview.plan;
-    let user: bool =
-        !t.is_null() && find_id(get(app.templates, c"items".as_ptr().cast_mut()), id(t)) == t;
+    let user: bool = !t.is_null()
+        && find_id(
+            get(app().templates.get(), c"items".as_ptr().cast_mut()),
+            id(t),
+        ) == t;
     let metric: bool = !p.is_null() && (metric_plan(p) as i32) != 0;
     let is_default: bool = !t.is_null() && t == default_template(metric);
     let mine: *mut Json = if !p.is_null() {
-        get(app.templates, system_of(p))
+        get(app().templates.get(), system_of(p))
     } else {
         null_mut::<Json>()
     };
@@ -2959,8 +3002,8 @@ unsafe fn select_template(h: *mut c_void, d: *mut TemplateDialog) {
 }
 
 unsafe fn template_list(h: *mut c_void, d: *mut TemplateDialog, selected0: *mut Json) {
-    let built: *mut Json = get(app.lib.data, c"templates".as_ptr().cast_mut());
-    let items: *mut Json = get(app.templates, c"items".as_ptr().cast_mut());
+    let built: *mut Json = get(scene_library().data, c"templates".as_ptr().cast_mut());
+    let items: *mut Json = get(app().templates.get(), c"items".as_ptr().cast_mut());
     let filter: i32 = SendDlgItemMessageW(h, 10, 327u32, 0u64, 0i64) as i32;
     let mut first: i32 = 0;
     SendDlgItemMessageW(h, 11, 11u32, 0u64, 0i64);
@@ -3034,7 +3077,7 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut TemplateDialog);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 15] = [
+        static anchors: [DialogAnchor; 15] = [
             DialogAnchor {
                 id: 11,
                 flags: GROW_Y,
@@ -3108,12 +3151,7 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 15]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*d).layout = dialog_layout(h, &anchors);
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
@@ -3129,7 +3167,7 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         return 1i64;
     }
     if msg == 43u32 && wp == 12u64 {
@@ -3191,7 +3229,10 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         export_template(t, false);
     } else if control == 19
         && !t.is_null()
-        && find_id(get(app.templates, c"items".as_ptr().cast_mut()), id(t)) == t
+        && find_id(
+            get(app().templates.get(), c"items".as_ptr().cast_mut()),
+            id(t),
+        ) == t
     {
         if native_prompt(
             h,
@@ -3201,8 +3242,8 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         ) == 6
         {
             let key: *mut i8 = default_key(metric_plan(get(t, c"plan".as_ptr().cast_mut())));
-            let current: bool = is(app.prefs, key, id(t));
-            let data: *mut Json = copy(app.templates);
+            let current: bool = is(app().prefs.get(), key, id(t));
+            let data: *mut Json = copy(app().templates.get());
             let items: *mut Json = get(data, c"items".as_ptr().cast_mut());
             {
                 let mut i: i32 = 0;
@@ -3218,7 +3259,7 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                 template_error();
             } else {
                 if current {
-                    unset(app.prefs, key);
+                    unset(app().prefs.get(), key);
                     preferences_save();
                 }
                 template_list(h, d, default_template(metric_defaults()));
@@ -3234,7 +3275,7 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         refresh_template(h, d);
     } else if control == 23 && !(*d).preview.plan.is_null() && !t.is_null() {
         if ((*d).use_mine as i32) != 0
-            && !get(app.templates, system_of((*d).preview.plan)).is_null()
+            && !get(app().templates.get(), system_of((*d).preview.plan)).is_null()
         {
             let mut original: Document = zeroed::<Document>();
             if load_doc(&raw mut original, plan_from_template(t, false)) {
@@ -3253,16 +3294,16 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
 unsafe fn templates() {
     let mut d: TemplateDialog = TemplateDialog {
         use_mine: option(
-            get(app.prefs, c"templates".as_ptr().cast_mut()),
+            get(app().prefs.get(), c"templates".as_ptr().cast_mut()),
             c"useMyDefaults".as_ptr().cast_mut(),
             true,
         ),
         ..zeroed()
     };
     let result: i64 = native_dialog(
-        app.instance,
+        app().instance.get(),
         (219u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         template_proc,
         &raw mut d as i64,
     );
@@ -3291,16 +3332,17 @@ pub unsafe extern "C" fn template_command(cmd: i32) {
             }
             SAVE_TEMPLATE => {
                 let mut start: bool = false;
-                let t: *mut Json = edit_template(app.main, null_mut::<Json>(), &raw mut start);
+                let t: *mut Json =
+                    edit_template(app().main.get(), null_mut::<Json>(), &raw mut start);
                 if !t.is_null() && (start as i32) != 0 {
                     install_plan(plan_from_template(t, false), wide_ptr!(""), false);
                 }
             }
             SAVE_DEFAULTS => {
-                confirm_save_defaults(app.main, plan(), false);
+                confirm_save_defaults(app().main.get(), plan(), false);
             }
             IMPORT_DEFAULTS => {
-                read_template(app.main, IMPORT_SETTINGS_FILE);
+                read_template(app().main.get(), IMPORT_SETTINGS_FILE);
             }
             _ => {}
         }

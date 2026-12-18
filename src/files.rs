@@ -563,7 +563,7 @@ pub unsafe extern "C" fn export_filename(
 ) {
     let mut base = filename_part(&title_part(title), 220);
     if base.is_empty() {
-        let file = path_leaf(wide_units(addr_of!(app.path).cast()));
+        let file = path_leaf(wide_units(app().path.as_ptr().cast()));
         let dot = file
             .iter()
             .rposition(|&ch| ch == 46)
@@ -779,8 +779,8 @@ unsafe fn schedule(stream: *mut c_void) {
                 csv_cell(stream, text(floor, key(c"name")));
                 fprintf(stream, key(c",%s,"), group.as_ptr());
                 let label = match kind {
-                    2 => text(definition(app.lib, item), key(c"name")),
-                    1 => text(definition(app.lib, item), key(c"label")),
+                    2 => text(definition(scene_library(), item), key(c"name")),
+                    1 => text(definition(scene_library(), item), key(c"label")),
                     _ => text(item, key(c"kind")),
                 };
                 csv_cell(stream, if *label == 0 { key(group) } else { label });
@@ -873,7 +873,7 @@ pub unsafe extern "C" fn write_export(path: *mut u16, command: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn printing() {
-    quick_output(app.main, PRINT_PLAN);
+    quick_output(app().main.get(), PRINT_PLAN);
 }
 
 #[cfg(test)]

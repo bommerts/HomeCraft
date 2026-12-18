@@ -238,6 +238,37 @@ struct FrameBuffers {
     radiance: Option<Vec<f32>>,
 }
 
+// Scene building also calls C-compatible helpers that have no explicit
+// context argument. Give them a read-only view of the job for this call.
+// The catalog is the frozen resource bank. No pointer into preferences,
+// UI selections or the active plan crosses to the worker.
+#[derive(Clone, Copy)]
+struct SceneInputs {
+    library: Library,
+    view: i32,
+    lighting: LightSettings,
+}
+
+thread_local! {
+    static INPUTS: Cell<Option<SceneInputs>> = const { Cell::new(None) };
+}
+
+pub(crate) fn rendering_copy() -> bool {
+    INPUTS.get().is_some()
+}
+
+pub(crate) fn scene_library() -> Library {
+    INPUTS.get().map_or_else(|| app().lib.get(), |s| s.library)
+}
+
+pub(crate) fn scene_view() -> i32 {
+    INPUTS.get().map_or_else(|| app().view.get(), |s| s.view)
+}
+
+pub(crate) fn scene_lighting() -> Option<LightSettings> {
+    INPUTS.get().map(|s| s.lighting)
+}
+
 /// A still, movie or live preview. One thread owns it at a time.
 struct Job {
     control: Arc<Control>,
@@ -249,7 +280,8 @@ struct Job {
     level: i32,
     strips: bool,
     denoising: bool,
-    path: *mut u16,
+    path: Vec<u16>,
+    inputs: SceneInputs,
     options: *mut Json,
     walk: *mut Json,
     model: *mut Json,
@@ -260,8 +292,10 @@ struct Job {
 // SAFETY: the model, camera, render options, sky and materials belong to this
 // job. The terrain is only read, and its reference count only changes on the
 // interface thread, which gets the job back from its worker before dropping it.
-// The path, options and walk are borrowed from render_media, which stays on the
-// stack until the worker has finished.
+// The path, options and route belong to the job. The only shared resource in
+// inputs is the immutable catalog, which outlives all jobs. The synchronous
+// media dialog joins its worker before returning, and desktop shutdown joins
+// the live preview before releasing the catalog.
 unsafe impl Send for Job {}
 
 impl Job {
@@ -292,11 +326,16 @@ impl Job {
             },
             fps: 0,
             limit: 0,
-            view: app.view,
-            level: app.level,
+            view: app().view.get(),
+            level: app().level.get(),
             strips: false,
             denoising: false,
-            path: null_mut(),
+            path: Vec::new(),
+            inputs: SceneInputs {
+                library: app().lib.get(),
+                view: app().view.get(),
+                lighting: LightSettings::capture(),
+            },
             options: null_mut(),
             walk: null_mut(),
             model,
@@ -314,6 +353,8 @@ impl Drop for Job {
         unsafe {
             free_material_book(&raw mut self.data.book);
             sky_free(&raw mut self.data.sky);
+            drop(self.walk);
+            drop(self.options);
             drop(self.render);
             drop(self.camera);
             terrain_free(self.ground);
@@ -1536,7 +1577,7 @@ pub unsafe extern "C" fn walk_surface(start: V3, direction: V3, hit: *mut V3) ->
     };
     let mut book: MaterialBook = zeroed::<MaterialBook>();
     let mut scene: Scene = Scene {
-        lib: app.lib,
+        lib: app().lib.get(),
         plan: plan(),
         triangle: Triangle::new(closest_model),
         user: &raw mut pick0 as *mut c_void,
@@ -1576,7 +1617,7 @@ pub unsafe extern "C" fn walk_surface(start: V3, direction: V3, hit: *mut V3) ->
 
 #[no_mangle]
 pub unsafe extern "C" fn view_ray(pixel: V, position: *mut V3, direction: *mut V3) -> bool {
-    if app.width <= 0 || app.height <= 0 || app.view == PLAN_VIEW {
+    if app().width.get() <= 0 || app().height.get() <= 0 || app().view.get() == PLAN_VIEW {
         return false;
     }
     let cam: *mut Json = node(OBJECT);
@@ -1594,8 +1635,8 @@ pub unsafe extern "C" fn view_ray(pixel: V, position: *mut V3, direction: *mut V
     );
     let r = primary(
         &lens,
-        app.width,
-        app.height,
+        app().width.get(),
+        app().height.get(),
         false,
         pixel.x + 0.5,
         pixel.y + 0.5,
@@ -1607,16 +1648,16 @@ pub unsafe extern "C" fn view_ray(pixel: V, position: *mut V3, direction: *mut V
 }
 
 unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool) -> bool {
-    if app.width <= 0
-        || app.height <= 0
-        || app.view == PLAN_VIEW
-        || (app.view == FRAME_VIEW && !select_member)
+    if app().width.get() <= 0
+        || app().height.get() <= 0
+        || app().view.get() == PLAN_VIEW
+        || (app().view.get() == FRAME_VIEW && !select_member)
     {
         return false;
     }
     let camera: *mut Json = node(OBJECT);
     capture_camera(camera);
-    let options: *mut Json = render_options(plan(), app.lens);
+    let options: *mut Json = render_options(plan(), app().lens.get());
     display_slices(options, camera);
     drop(options);
     let ortho: bool = is(
@@ -1624,8 +1665,8 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
         c"kind".as_ptr().cast_mut(),
         c"orthographic".as_ptr().cast_mut(),
     );
-    let walk: bool = app.view == WALK_VIEW;
-    let overview: bool = app.view == FLOOR_VIEW;
+    let walk: bool = app().view.get() == WALK_VIEW;
+    let overview: bool = app().view.get() == FLOOR_VIEW;
     let lens = aim(
         false,
         vector3(get(camera, c"position".as_ptr().cast_mut())),
@@ -1635,28 +1676,28 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
     );
     let ray = primary(
         &lens,
-        app.width,
-        app.height,
+        app().width.get(),
+        app().height.get(),
         false,
         (x as f64) + 0.5,
         (y as f64) + 0.5,
     );
     let factor: f64 = fmax(0.001f64, dot3(lens.forward, ray.dir));
-    let far0: f64 = fmax(1600.0f64, 4.0f64 * app.distance);
+    let far0: f64 = fmax(1600.0f64, 4.0f64 * app().distance.get());
     let mut pick0: PointerRay = PointerRay {
         ray: ray,
         distance: far0 / factor,
         clip: (if (ortho as i32) != 0 {
             (-far0)
         } else {
-            near_plane(walk, app.distance, camera)
+            near_plane(walk, app().distance.get(), camera)
         }) / factor,
         surface: 0u32,
         ..zeroed()
     };
     let mut book: MaterialBook = zeroed::<MaterialBook>();
     let mut scene: Scene = Scene {
-        lib: app.lib,
+        lib: app().lib.get(),
         plan: plan(),
         triangle: Triangle::new(closest_model),
         user: &raw mut pick0 as *mut c_void,
@@ -1672,15 +1713,15 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
         book: &raw mut book,
         ..zeroed()
     };
-    scene.framing = app.view == FRAME_VIEW;
-    scene.xray = (app.mep_xray as i32) != 0 && !scene.framing;
+    scene.framing = app().view.get() == FRAME_VIEW;
+    scene.xray = (app().mep_xray.get() as i32) != 0 && !scene.framing;
     pick0.far_clip = pick0.distance;
     if select_member {
         scene.drawing_member = &raw mut pick0.member;
     }
     scene.camera = v(lens.eye.x, lens.eye.z);
     scene.camera_known = true;
-    draw_ground(&raw mut scene, camera, app.level, walk);
+    draw_ground(&raw mut scene, camera, app().level.get(), walk);
     build_view(&raw mut scene, camera);
     drop(camera);
     let mut success: bool = ((pick0.surface & 1073741824u32) != 0u32
@@ -1771,7 +1812,7 @@ pub unsafe extern "C" fn model_selection(x: i32, y: i32, extend: bool) -> bool {
         o = hit.owner;
     }
     if !o.is_null()
-        && o != app.preview_member
+        && o != app().preview_member.get()
         && ((*entity_group(plan(), o)) == 0 || (item_locked(o) as i32) != 0)
     {
         o = null_mut::<Json>();
@@ -1781,8 +1822,8 @@ pub unsafe extern "C" fn model_selection(x: i32, y: i32, extend: bool) -> bool {
     } else if !extend {
         select_one(o);
     }
-    app.picked_owner = o;
-    app.picked_normal = v(hit.normal.x, hit.normal.z);
+    app().picked_owner.set(o);
+    app().picked_normal.set(v(hit.normal.x, hit.normal.z));
     update_ui();
     redraw();
     return (o != (null_mut::<c_void>() as *mut Json));
@@ -1889,7 +1930,7 @@ unsafe fn trace_settings(job: &mut Job, options: *mut Json) {
         c"kind".as_ptr().cast_mut(),
         c"orthographic".as_ptr().cast_mut(),
     ) {
-        set.near_clip = near_plane(job.view == WALK_VIEW, app.distance, job.camera);
+        set.near_clip = near_plane(job.view == WALK_VIEW, app().distance.get(), job.camera);
     }
 }
 
@@ -1914,7 +1955,7 @@ unsafe fn trace_scene(job: &mut Job, eye: V3, walk: bool, movie: bool) -> Option
         control: &control,
     };
     let mut scene: Scene = Scene {
-        lib: app.lib,
+        lib: job.inputs.library,
         plan: job.model,
         triangle: Triangle::new(collect),
         user: (&raw mut collector).cast(),
@@ -2080,20 +2121,20 @@ unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
     let Some(mut scene) = trace_scene(job, eye, walk, movie) else {
         return false;
     };
-    let stream: *mut Movie = if movie {
-        movie_begin(
-            job.path,
+    let mut stream = if movie {
+        let Some(encoder) = Encoder::open(
+            job.path.as_mut_ptr(),
             width,
             height,
             job.fps,
             text(opt, c"quality".as_ptr().cast_mut()),
-        )
+        ) else {
+            return false;
+        };
+        Some(encoder)
     } else {
-        null_mut()
+        None
     };
-    if movie && stream.is_null() {
-        return false;
-    }
     let mut ok = true;
     for i in 0..frames {
         if job.control.canceled() || !ok {
@@ -2144,12 +2185,7 @@ unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
             }
         }
         if !scene.framing && interior_lights(job.model, if walk { WALK_VIEW } else { job.view }) {
-            collect_lamps(
-                job.model,
-                lens_eye,
-                &raw mut job.data.lights,
-                light_limit(job.model),
-            );
+            job.data.lights = scene_lamps(job.model, lens_eye, light_limit(job.model));
         }
         if !movie {
             meter_scene(job);
@@ -2158,7 +2194,7 @@ unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
             if job.control.canceled() {
                 return false;
             }
-            let path = job.path;
+            let path = job.path.as_mut_ptr();
             let cancel = job.control.cancel.as_ptr();
             // trace_rows is the only user of the job until this returns.
             let source: *mut Job = job;
@@ -2173,19 +2209,19 @@ unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
             );
         }
         render_frame(job);
-        if movie && !job.control.canceled() {
-            ok = movie_frame(stream, job.frame.pixels.as_mut_ptr());
+        if let Some(encoder) = &mut stream {
+            ok = !job.control.canceled() && encoder.write(&job.frame.pixels);
         }
     }
-    if !stream.is_null() {
-        return movie_end(stream, ok && !job.control.canceled());
+    if let Some(encoder) = stream {
+        return encoder.finish(ok && !job.control.canceled());
     }
     denoise(job);
     if job.control.canceled() {
         return false;
     }
     let mut out: FileOutput = zeroed::<FileOutput>();
-    let f: *mut c_void = begin_output(&raw mut out, job.path);
+    let f: *mut c_void = begin_output(&raw mut out, job.path.as_mut_ptr());
     if f.is_null() {
         return false;
     }
@@ -2296,8 +2332,8 @@ pub unsafe extern "C" fn preview_stop() {
         state.sample = 0;
         state.preview.take()
     };
-    if !app.main.is_null() {
-        KillTimer(app.main, 7);
+    if !app().main.get().is_null() {
+        KillTimer(app().main.get(), 7);
     }
     core::mem::drop(preview);
 }
@@ -2305,11 +2341,12 @@ pub unsafe extern "C" fn preview_stop() {
 unsafe fn begin_preview(o: *mut Json, camera: *mut Json, single: bool) -> Option<LivePreview> {
     let scale = fmin(
         1.0,
-        ((if single { 4194304.0 } else { 1600000.0 }) / ((app.width as f64) * (app.height as f64)))
+        ((if single { 4194304.0 } else { 1600000.0 })
+            / ((app().width.get() as f64) * (app().height.get() as f64)))
             .sqrt(),
     );
-    let width = fmax(1.0, ((app.width as f64) * scale).round()) as i32;
-    let height = fmax(1.0, ((app.height as f64) * scale).round()) as i32;
+    let width = fmax(1.0, ((app().width.get() as f64) * scale).round()) as i32;
+    let height = fmax(1.0, ((app().height.get() as f64) * scale).round()) as i32;
     let bounces = clamp(num(o, c"ptBounces".as_ptr().cast_mut()), 1.0, 20.0) as i32;
     // Every early return below drops the job, which frees whatever it has so far.
     let mut job = Job::new(
@@ -2335,13 +2372,8 @@ unsafe fn begin_preview(o: *mut Json, camera: *mut Json, single: bool) -> Option
         false,
     );
     auto_focus(&mut job.data);
-    if !scene.framing && interior_lights(plan(), app.view) {
-        collect_lamps(
-            job.model,
-            eye,
-            &raw mut job.data.lights,
-            light_limit(job.model),
-        );
+    if !scene.framing && interior_lights(plan(), app().view.get()) {
+        job.data.lights = scene_lamps(job.model, eye, light_limit(job.model));
     }
     let n = (width as usize) * (height as usize);
     job.frame.radiance = Some(zero_buffer(n * 3)?);
@@ -2375,10 +2407,10 @@ pub unsafe extern "C" fn preview_timer() {
         let state = lock(&LIVE);
         (state.signature, state.sample)
     };
-    if app.printing || signature == 0 {
+    if app().printing.get() || signature == 0 {
         return;
     }
-    if app.view == PLAN_VIEW && !app.tiled {
+    if app().view.get() == PLAN_VIEW && !app().tiled.get() {
         preview_stop();
         return;
     }
@@ -2388,32 +2420,30 @@ pub unsafe extern "C" fn preview_timer() {
         if let Some(n) = published {
             lock(&LIVE).sample = n;
         }
-        if !app.gl.is_null() {
-            InvalidateRect(app.gl, null_mut::<tagRECT>(), 0);
+        if !app().gl.get().is_null() {
+            InvalidateRect(app().gl.get(), null_mut::<tagRECT>(), 0);
         }
-        if image.is_some() && app.view != PLAN_VIEW {
+        if image.is_some() && app().view.get() != PLAN_VIEW {
             status();
         }
     }
-    if image.is_some_and(|p| published >= Some(p.limit)) && !app.main.is_null() {
-        KillTimer(app.main, 7);
+    if image.is_some_and(|p| published >= Some(p.limit)) && !app().main.get().is_null() {
+        KillTimer(app().main.get(), 7);
     }
 }
 
-unsafe fn show_preview(image: &PreviewImage) -> bool {
+fn show_preview(image: &PreviewImage) -> bool {
     if image.published() == 0 {
         return false;
     }
     let front = image.front.read().unwrap_or_else(PoisonError::into_inner);
-    // SAFETY: the image holds width * height pixels, and OpenGL only reads them.
-    show_pixels(
-        front.as_ptr().cast_mut(),
+    show_image(
+        &front,
         image.width,
         image.height,
-        (app.width as f64) / (image.width as f64),
-        (-(app.height as f64)) / (image.height as f64),
-    );
-    true
+        (app().width.get() as f64) / (image.width as f64),
+        (-(app().height.get() as f64)) / (image.height as f64),
+    )
 }
 
 #[no_mangle]
@@ -2422,10 +2452,16 @@ pub unsafe extern "C" fn tracing_view() -> bool {
 }
 
 unsafe fn preview_key(o: *mut Json, camera: *mut Json) -> u64 {
-    let mut key: u64 = json_stamp(json_stamp(drawing_revision(&raw mut app.doc), camera), o);
-    key = json_stamp(key, get(app.prefs, c"lighting".as_ptr().cast_mut()));
-    key = (key ^ (app.doc.instance as u64)).wrapping_mul(1099511628211);
-    for field in [app.width, app.height, app.view, app.level, app.lights_mode] {
+    let mut key: u64 = json_stamp(json_stamp(drawing_revision(app().doc.as_ptr()), camera), o);
+    key = json_stamp(key, get(app().prefs.get(), c"lighting".as_ptr().cast_mut()));
+    key = (key ^ (app().doc.get().instance as u64)).wrapping_mul(1099511628211);
+    for field in [
+        app().width.get(),
+        app().height.get(),
+        app().view.get(),
+        app().level.get(),
+        app().lights_mode.get(),
+    ] {
         key = (key ^ ((field as u32) as u64)).wrapping_mul(1099511628211);
     }
     if key != 0 {
@@ -2438,7 +2474,9 @@ unsafe fn preview_key(o: *mut Json, camera: *mut Json) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn trace_progress() -> i32 {
     match live_image() {
-        Some(image) if app.view == image.view && app.level == image.level => image.published(),
+        Some(image) if app().view.get() == image.view && app().level.get() == image.level => {
+            image.published()
+        }
         _ => 0,
     }
 }
@@ -2448,11 +2486,12 @@ pub unsafe extern "C" fn trace_samples() -> i32 {
     let Some(image) = live_image() else {
         return 0;
     };
-    if image.published() == 0 || app.view != image.view || app.level != image.level {
+    if image.published() == 0 || app().view.get() != image.view || app().level.get() != image.level
+    {
         return 0;
     }
     let camera: *mut Json = node(OBJECT);
-    let o: *mut Json = render_options(plan(), app.lens);
+    let o: *mut Json = render_options(plan(), app().lens.get());
     capture_camera(camera);
     display_slices(o, camera);
     let mut sun = ZERO;
@@ -2481,8 +2520,8 @@ fn resample(source: &[u32], from: (usize, usize), out: &mut [u32], to: (usize, u
 
 #[no_mangle]
 pub unsafe extern "C" fn save_live_preview(path: *mut u16, options: *mut Json) -> bool {
-    let w = app.width;
-    let h = app.height;
+    let w = app().width.get();
+    let h = app().height.get();
     if trace_samples() == 0
         || w < 1
         || w > 8192
@@ -2507,10 +2546,10 @@ pub unsafe extern "C" fn save_live_preview(path: *mut u16, options: *mut Json) -
 
 #[no_mangle]
 pub unsafe extern "C" fn preview_trace(o: *mut Json, camera: *mut Json, now: u64) -> bool {
-    if app.width <= 0 || app.height <= 0 || camera.is_null() || o.is_null() {
+    if app().width.get() <= 0 || app().height.get() <= 0 || camera.is_null() || o.is_null() {
         return false;
     }
-    if app.printing || app.main.is_null() {
+    if app().printing.get() || app().main.get().is_null() {
         let Some(mut single) = begin_preview(o, camera, true) else {
             return false;
         };
@@ -2526,7 +2565,7 @@ pub unsafe extern "C" fn preview_trace(o: *mut Json, camera: *mut Json, now: u64
             state.signature = signature;
             state.moved = now;
         }
-        if SetTimer(app.main, 7, 90, null_mut()) == 0 {
+        if SetTimer(app().main.get(), 7, 90, None) == 0 {
             preview_stop();
         }
         return false;
@@ -2535,10 +2574,10 @@ pub unsafe extern "C" fn preview_trace(o: *mut Json, camera: *mut Json, now: u64
         let state = lock(&LIVE);
         (state.preview.is_none(), state.moved)
     };
-    if idle && now.wrapping_sub(moved) >= 160 && app.drag == 0 && app.spin == 0.0 {
+    if idle && now.wrapping_sub(moved) >= 160 && app().drag.get() == 0 && app().spin.get() == 0.0 {
         let preview = begin_preview(o, camera, false);
         if preview.is_none() {
-            KillTimer(app.main, 7);
+            KillTimer(app().main.get(), 7);
         }
         lock(&LIVE).preview = preview;
     }
@@ -2546,10 +2585,10 @@ pub unsafe extern "C" fn preview_trace(o: *mut Json, camera: *mut Json, now: u64
 }
 
 /// # Safety
-/// The job's path, options and walk must stay valid until this returns.
+/// The catalog and terrain must stay live until the job returns.
 unsafe fn run_job(job: &mut Job) -> bool {
     let mut r: Route = zeroed::<Route>();
-    let ok = draw_sequence(job, &raw mut r);
+    let ok = scoped_value(&INPUTS, Some(job.inputs), || draw_sequence(job, &raw mut r));
     release_route(&raw mut r);
     ok
 }
@@ -2565,7 +2604,7 @@ struct MediaTask {
 }
 impl MediaTask {
     /// # Safety
-    /// The job's path, options and walk must stay valid until the worker ends.
+    /// The catalog and terrain must stay live until the worker ends.
     unsafe fn start(&self) {
         let Some(mut job) = self.job.take() else {
             return;
@@ -2595,7 +2634,7 @@ unsafe extern "C" fn progress(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64
         return 0;
     };
     if msg == 272 {
-        if SetTimer(h, 1, 100, null_mut()) != 0 {
+        if SetTimer(h, 1, 100, None) != 0 {
             task.start();
         }
         if task.worker.get().is_none() {
@@ -2683,10 +2722,15 @@ pub unsafe extern "C" fn render_media(
     set.exposure = ev.exp2();
     let mut job = Job::new(set, copy(plan()), node(OBJECT));
     job.fps = fps as i32;
-    job.path = path;
-    job.options = opt;
-    job.walk = walk;
-    let recent: *mut Json = if pan && app.view == PLAN_VIEW {
+    let path = files::wide_units(path);
+    if path.is_empty() || path.len() >= DRAWING_PATH_UNITS {
+        return false;
+    }
+    job.path.extend_from_slice(path);
+    job.path.push(0);
+    job.options = copy(opt);
+    job.walk = copy(walk);
+    let recent: *mut Json = if pan && app().view.get() == PLAN_VIEW {
         recent_camera_pose()
     } else {
         null_mut()
@@ -2716,13 +2760,13 @@ pub unsafe extern "C" fn render_media(
         if !recent.is_null() {
             job.camera
         } else {
-            app.lens
+            app().lens.get()
         },
     );
     trace_settings(&mut job, options);
     drop(options);
     let control = Arc::clone(&job.control);
-    let success = if app.main.is_null() {
+    let success = if app().main.get().is_null() {
         run_job(&mut job)
     } else {
         let task = MediaTask {
@@ -2733,13 +2777,13 @@ pub unsafe extern "C" fn render_media(
             worker: OnceCell::new(),
         };
         native_dialog(
-            app.instance,
+            app().instance.get(),
             (204u16 as u64) as *mut u16,
-            app.main,
+            app().main.get(),
             progress,
             &raw const task as i64,
         );
-        // Wait for the worker before the path, options and walk go away. The job
+        // Join before releasing the dialog resources or the catalog. The job
         // comes back with the result and is freed on this thread.
         task.worker
             .into_inner()
@@ -2798,44 +2842,47 @@ unsafe fn new_route() -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_click(q: V) {
-    if app.draft_path.is_null() {
-        app.draft_path = new_route();
+    if app().draft_path.get().is_null() {
+        app().draft_path.set(new_route());
     }
-    let a: *mut Json = get(app.draft_path, c"points".as_ptr().cast_mut());
+    let a: *mut Json = get(app().draft_path.get(), c"points".as_ptr().cast_mut());
     let n: i32 = count(a);
     if n >= 4096 {
         notice(wide_ptr!("A walkthrough can have up to 4,096 points."));
         return;
     }
     if n >= 3 && dist(q, xy(at(a, 0))) * tool_zoom() < 8.0f64 {
-        setbool(app.draft_path, c"closed".as_ptr().cast_mut(), true);
+        setbool(app().draft_path.get(), c"closed".as_ptr().cast_mut(), true);
         media_command(WALK_PATH);
         return;
     }
     if n == 0 || dist(q, xy(at(a, n - 1))) > 1.0f64 {
         push(a, point(q));
     }
-    app.end = q;
+    app().end.set(q);
     redraw();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_draft_key(key: i32) -> bool {
-    if app.view != PLAN_VIEW || app.tool != WALK_PATH || app.draft_path.is_null() {
+    if app().view.get() != PLAN_VIEW
+        || app().tool.get() != WALK_PATH
+        || app().draft_path.get().is_null()
+    {
         return false;
     }
     if key == 13 {
         media_command(WALK_PATH);
     } else if key == 27 || key == 8 {
-        let a: *mut Json = get(app.draft_path, c"points".as_ptr().cast_mut());
+        let a: *mut Json = get(app().draft_path.get(), c"points".as_ptr().cast_mut());
         if key == 8 {
             remove_at(a, count(a) - 1);
         }
-        app.walk_click_valid = false;
+        app().walk_click_valid.set(false);
         if key == 27 || count(a) == 0 {
             cancel_drag();
         } else {
-            pointer_motion(app.mouse, 0u64);
+            pointer_motion(app().mouse.get(), 0u64);
         }
         redraw();
         status();
@@ -3125,7 +3172,7 @@ unsafe fn preview_path(h: *mut c_void, p: *mut Preview, index: i32) {
         }
     }
     let mut preferred: i32 = if (*p).command != WALK_PLAY
-        || (flag(app.prefs, c"recordPath".as_ptr().cast_mut()) as i32) != 0
+        || (flag(app().prefs.get(), c"recordPath".as_ptr().cast_mut()) as i32) != 0
     {
         18
     } else {
@@ -3207,7 +3254,7 @@ unsafe extern "C" fn paths_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut Preview);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 15] = unsafe {
+        static anchors: [DialogAnchor; 15] = unsafe {
             [
                 DialogAnchor {
                     id: 10,
@@ -3277,14 +3324,11 @@ unsafe extern "C" fn paths_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        init_dialog_layout(
-            h,
-            &raw mut (*p).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 15]>() / size_of::<DialogAnchor>()) as i32),
+        (*p).layout = dialog_layout(h, &anchors);
+        let selection: *mut Json = find_id(
+            get(plan(), c"walkPaths".as_ptr().cast_mut()),
+            id(app().sel.get()),
         );
-        let selection: *mut Json =
-            find_id(get(plan(), c"walkPaths".as_ptr().cast_mut()), id(app.sel));
         let mut active: *mut Json = if (*p).command == WALK_FILE {
             walk_panel_path()
         } else {
@@ -3324,13 +3368,13 @@ unsafe extern "C" fn paths_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
     if p.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*p).layout, msg, wp, lp) {
+    if resize_dialog(h, (*p).layout, msg, wp, lp) {
         return 1i64;
     }
     let walk: *mut Json = at((*p).paths, (*p).index);
     if msg == 43u32 && wp == 14u64 {
         let draw: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        theme_fill((*draw).hDC, &raw mut (*draw).rcItem, ui_palette.field);
+        theme_fill((*draw).hDC, &raw mut (*draw).rcItem, ui_colors().field);
         if (*p).duration > 0.0f64 {
             let camera: *mut Json = walk_camera(walk, &raw mut (*p).route, (*p).elapsed);
             draw_camera((*draw).hDC, (*draw).rcItem, camera);
@@ -3408,9 +3452,7 @@ unsafe extern "C" fn paths_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             17 => {
                 if (*p).playing {
                     pause_path(h, p);
-                } else if (*p).duration > 0.0f64
-                    && SetTimer(h, 1u64, 33u32, null_mut::<c_void>()) != 0
-                {
+                } else if (*p).duration > 0.0f64 && SetTimer(h, 1u64, 33u32, None) != 0 {
                     if (*p).elapsed >= (*p).duration {
                         seek_path(h, p, 0.0f64);
                     }
@@ -3458,7 +3500,7 @@ unsafe fn choose_path(cmd: i32) -> *mut Json {
     let paths: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
     if count(paths) == 0 {
         if native_prompt(
-            app.main,
+            app().main.get(),
             wide_ptr!("There are no walkthrough paths. Draw a path on the floor plan now?"),
             wide_ptr!("Walkthrough Paths"),
             (4 | 32) as u32,
@@ -3475,9 +3517,9 @@ unsafe fn choose_path(cmd: i32) -> *mut Json {
         ..zeroed()
     };
     let result: i64 = native_dialog(
-        app.instance,
+        app().instance.get(),
         (205u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         paths_dialog,
         &raw mut p as i64,
     );
@@ -3497,9 +3539,9 @@ unsafe fn choose_path(cmd: i32) -> *mut Json {
     } else {
         drop(p.paths);
     }
-    if cmd == WALK_PLAY && !walk.is_null() && !app.prefs.is_null() {
+    if cmd == WALK_PLAY && !walk.is_null() && !app().prefs.get().is_null() {
         setbool(
-            app.prefs,
+            app().prefs.get(),
             c"recordPath".as_ptr().cast_mut(),
             result == 18i64,
         );
@@ -3571,10 +3613,10 @@ unsafe extern "C" fn panorama_width(h: *mut c_void, edits: *mut Json, context: *
 }
 
 unsafe fn still_options(opt: *mut Json, panorama: bool) -> bool {
-    let pose: *mut Json = if (panorama as i32) != 0 && app.view == PLAN_VIEW {
+    let pose: *mut Json = if (panorama as i32) != 0 && app().view.get() == PLAN_VIEW {
         recent_camera_pose()
     } else {
-        app.lens
+        app().lens.get()
     };
     if (panorama as i32) != 0
         && ((orthographic_view() as i32) != 0
@@ -3590,7 +3632,11 @@ unsafe fn still_options(opt: *mut Json, panorama: bool) -> bool {
         ));
         return false;
     }
-    let mut width: f64 = number(app.prefs, c"panoSize".as_ptr().cast_mut(), 4096.0f64);
+    let mut width: f64 = number(
+        app().prefs.get(),
+        c"panoSize".as_ptr().cast_mut(),
+        4096.0f64,
+    );
     if !whole(width, 128, 8192) || ((width as i32) & 1) != 0 {
         width = 4096.0f64;
     }
@@ -3799,9 +3845,9 @@ unsafe fn still_options(opt: *mut Json, panorama: bool) -> bool {
                     continue 'cycle1;
                 }
             }
-            if !app.prefs.is_null() {
+            if !app().prefs.get().is_null() {
                 setnum(
-                    app.prefs,
+                    app().prefs.get(),
                     c"panoSize".as_ptr().cast_mut(),
                     num(opt, c"width".as_ptr().cast_mut()),
                 );
@@ -3824,13 +3870,13 @@ unsafe fn still_options(opt: *mut Json, panorama: bool) -> bool {
 pub unsafe extern "C" fn media_command(mut cmd: i32) {
     if cmd == PATH_FROM_CAD || cmd == WALK_PATH {
         let walk: *mut Json = if cmd == WALK_PATH {
-            app.draft_path
+            app().draft_path.get()
         } else {
             selected_path()
         };
         if cmd == WALK_PATH {
-            app.draft_path = null_mut::<Json>();
-            app.walk_click_valid = false;
+            app().draft_path.set(null_mut::<Json>());
+            app().walk_click_valid.set(false);
             let pts: *mut Json = get(walk, c"points".as_ptr().cast_mut());
             let mut prev: i32 = 0;
             {
@@ -3864,7 +3910,7 @@ pub unsafe extern "C" fn media_command(mut cmd: i32) {
             notice(wide_ptr!(
                 "The path is too short or too long. Choose another route."
             ));
-        } else if cmd == WALK_PATH || (path_spec(app.main, walk) as i32) != 0 {
+        } else if cmd == WALK_PATH || (path_spec(app().main.get(), walk) as i32) != 0 {
             let entry: *mut Json = create(plan(), c"walkPaths".as_ptr().cast_mut(), level_id());
             {
                 let mut i: i32 = 0;

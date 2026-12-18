@@ -55,18 +55,18 @@ unsafe fn encode_wic(
     };
     let mut encoder: *mut IWICBitmapEncoder = null_mut::<IWICBitmapEncoder>();
     let mut frame0: *mut IWICBitmapFrameEncode = null_mut::<IWICBitmapFrameEncode>();
-    let requested: *mut _GUID = if (alpha as i32) != 0 {
-        (&raw mut GUID_WICPixelFormat32bppBGRA)
+    let requested = if alpha {
+        GUID_WICPixelFormat32bppBGRA
     } else {
-        (&raw mut GUID_WICPixelFormat24bppBGR)
+        GUID_WICPixelFormat24bppBGR
     };
-    let mut fmt: _GUID = *requested;
+    let mut fmt = requested;
     let mut ok: bool = (((*(*factory).lpVtbl).CreateEncoder)(
         factory,
         if (jpeg as i32) != 0 {
-            (&raw mut GUID_ContainerFormatJpeg)
+            (&raw const GUID_ContainerFormatJpeg)
         } else {
-            (&raw mut GUID_ContainerFormatPng)
+            (&raw const GUID_ContainerFormatPng)
         },
         null_mut::<_GUID>(),
         &raw mut encoder,
@@ -95,11 +95,7 @@ unsafe fn encode_wic(
         && ((*(*frame0).lpVtbl).SetSize)(frame0, w as u32, h as u32) >= 0
         && ((*(*frame0).lpVtbl).SetResolution)(frame0, dpi, dpi) >= 0
         && ((*(*frame0).lpVtbl).SetPixelFormat)(frame0, &raw mut fmt) >= 0
-        && memcmp(
-            requested as *mut c_void,
-            &raw mut fmt as *mut c_void,
-            size_of::<_GUID>(),
-        ) == 0);
+        && requested == fmt);
     let lines: i32 = image_strip(w, h);
     let packed: *mut u8 = ((if !alpha && (ok as i32) != 0 {
         malloc((w as usize) * (lines as usize) * 3usize)
@@ -262,10 +258,10 @@ pub unsafe extern "C" fn save_image_rows(
     let mut factory: *mut IWICImagingFactory = null_mut::<IWICImagingFactory>();
     let mut out: *mut IStream = null_mut::<IStream>();
     let mut ok: bool = (CoCreateInstance(
-        &raw mut CLSID_WICImagingFactory2,
+        &raw const CLSID_WICImagingFactory2,
         null_mut::<IUnknown>(),
         CLSCTX_INPROC_SERVER as u32,
-        &raw mut IID_IWICImagingFactory,
+        &raw const IID_IWICImagingFactory,
         &raw mut factory as *mut *mut c_void,
     ) >= 0
         && SHCreateStreamOnFileEx(
@@ -320,85 +316,175 @@ pub unsafe extern "C" fn bitmap_png(
     return image_stream(factory, pixels, w, h, alpha, null_mut::<Json>());
 }
 
-unsafe fn read_bitmap(
-    factory: *mut IWICImagingFactory,
-    decoder: *mut IWICBitmapDecoder,
-    limit: i32,
-    pixels: *mut *mut u32,
-    width: *mut i32,
-    height: *mut i32,
-) -> bool {
-    let mut frame0: *mut IWICBitmapFrameDecode = null_mut::<IWICBitmapFrameDecode>();
-    let mut converter: *mut IWICFormatConverter = null_mut::<IWICFormatConverter>();
-    let mut scale: *mut IWICBitmapScaler = null_mut::<IWICBitmapScaler>();
-    let mut w: u32 = 0u32;
-    let mut h: u32 = 0u32;
-    (*pixels) = null_mut::<u32>();
-    (*width) = {
-        let value = 0;
-        (*height) = value;
-        value
-    };
-    let mut ok: bool = (limit > 0
-        && limit <= 4096
-        && ((*(*decoder).lpVtbl).GetFrame)(decoder, 0u32, &raw mut frame0) >= 0
-        && ((*(*frame0).lpVtbl).GetSize)(frame0, &raw mut w, &raw mut h) >= 0
-        && w > 0u32
-        && h > 0u32
-        && w <= 32768u32
-        && h <= 32768u32
-        && (w as u64) * (h as u64) <= 100000000u64);
-    let mut src: *mut IWICBitmapSource = frame0 as *mut IWICBitmapSource;
-    if (ok as i32) != 0 && (w > (limit as u32) || h > (limit as u32)) {
-        let ratio: f64 = (limit as f64) / fmax(w as f64, h as f64);
-        w = fmax(1.0f64, round((w as f64) * ratio)) as u32;
-        h = fmax(1.0f64, round((h as f64) * ratio)) as u32;
-        ok = ((*(*factory).lpVtbl).CreateBitmapScaler)(factory, &raw mut scale) >= 0
-            && ((*(*scale).lpVtbl).Initialize)(scale, src, w, h, WICBitmapInterpolationModeFant)
-                >= 0;
-        src = scale as *mut IWICBitmapSource;
+/// The decoder owns exactly width * height initialized BGRA pixels.
+pub(crate) struct DecodedPicture {
+    pub(crate) pixels: Vec<u32>,
+    width: i32,
+    height: i32,
+}
+
+impl DecodedPicture {
+    pub(crate) fn blank(width: i32, height: i32) -> Option<Self> {
+        if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
+            return None;
+        }
+        let count = width as usize * height as usize;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(count).ok()?;
+        pixels.resize(count, 0);
+        Some(Self {
+            pixels,
+            width,
+            height,
+        })
     }
-    if ok {
-        ok = ((*(*factory).lpVtbl).CreateFormatConverter)(factory, &raw mut converter) >= 0
-            && ((*(*converter).lpVtbl).Initialize)(
-                converter,
-                src,
-                &raw mut GUID_WICPixelFormat32bppBGRA,
-                WICBitmapDitherTypeNone,
-                null_mut::<IWICPalette>(),
-                0.0f64,
-                WICBitmapPaletteTypeCustom,
-            ) >= 0;
-    }
-    if ok {
-        let stride: u32 = w * 4u32;
-        let data: *mut u32 =
-            (resize(null_mut::<c_void>(), (stride as usize) * (h as usize)) as *mut u32);
-        ok = (((*(*converter).lpVtbl).CopyPixels)(
-            converter,
-            null_mut::<WICRect>(),
-            stride,
-            stride * h,
-            data as *mut u8,
-        ) >= 0);
-        if ok {
-            (*width) = w as i32;
-            (*height) = h as i32;
-            (*pixels) = data;
-        } else {
-            free(data as *mut c_void);
+
+    pub(crate) fn colors(&mut self) -> &mut [[u8; 4]] {
+        // SAFETY: BGRA is the byte order of a native u32 on Windows. Both
+        // types are four bytes, accept every bit pattern, and the result borrows
+        // the original pixels exclusively for exactly this slice's lifetime.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.pixels.as_mut_ptr().cast(), self.pixels.len())
         }
     }
-    if !converter.is_null() {
-        ((*(*converter).lpVtbl).Release)(converter);
+
+    fn average(&self) -> u32 {
+        let mut sums = [0u64; 3];
+        let mut weight = 0;
+        for pixel in &self.pixels {
+            let [b, g, r, a] = pixel.to_le_bytes();
+            let alpha = u64::from(a);
+            weight += alpha;
+            for (sum, channel) in sums.iter_mut().zip([r, g, b]) {
+                *sum += alpha * u64::from(channel);
+            }
+        }
+        if weight == 0 {
+            return 0xffffff;
+        }
+        let [r, g, b] = sums.map(|sum| (sum / weight) as u32);
+        (r << 16) | (g << 8) | b
     }
-    if !scale.is_null() {
-        ((*(*scale).lpVtbl).Release)(scale);
+
+    /// # Safety
+    /// All three outputs are distinct, writable C storage. The recipient
+    /// takes responsibility for freeing a successful result with free().
+    pub(crate) unsafe fn write_native(&self, out: *mut *mut u32, w: *mut i32, h: *mut i32) -> bool {
+        if out.is_null() || w.is_null() || h.is_null() {
+            return false;
+        }
+        let data = unsafe { malloc(std::mem::size_of_val(self.pixels.as_slice())) }.cast::<u32>();
+        if data.is_null() {
+            return false;
+        }
+        // SAFETY: the fresh allocation cannot alias the decoder or outputs.
+        unsafe {
+            data.copy_from_nonoverlapping(self.pixels.as_ptr(), self.pixels.len());
+            out.write(data);
+            w.write(self.width);
+            h.write(self.height);
+        }
+        true
     }
-    if !frame0.is_null() {
-        ((*(*frame0).lpVtbl).Release)(frame0);
+}
+
+/// # Safety
+/// COM must be initialized until the last factory reference is released.
+pub(crate) unsafe fn imaging_factory() -> Option<Com<IWICImagingFactory>> {
+    let mut factory = null_mut::<IWICImagingFactory>();
+    // SAFETY: the requested interface matches the output pointer type.
+    if unsafe {
+        CoCreateInstance(
+            &raw const CLSID_WICImagingFactory2,
+            null_mut(),
+            CLSCTX_INPROC_SERVER as u32,
+            &raw const IID_IWICImagingFactory,
+            (&raw mut factory).cast(),
+        )
+    } < 0
+    {
+        return None;
     }
-    return ok;
+    unsafe { Com::from_raw(factory) }
+}
+
+unsafe fn read_bitmap(
+    factory: &Com<IWICImagingFactory>,
+    decoder: &Com<IWICBitmapDecoder>,
+    limit: i32,
+) -> Option<DecodedPicture> {
+    if !(1..=4096).contains(&limit) {
+        return None;
+    }
+    let factory = factory.ptr();
+    let decoder = decoder.ptr();
+    let mut frame = null_mut();
+    if ((*(*decoder).lpVtbl).GetFrame)(decoder, 0, &mut frame) < 0 {
+        return None;
+    }
+    let frame = Com::from_raw(frame)?;
+    let (mut w, mut h) = (0, 0);
+    if ((*(*frame.ptr()).lpVtbl).GetSize)(frame.ptr(), &mut w, &mut h) < 0
+        || !(1..=32768).contains(&w)
+        || !(1..=32768).contains(&h)
+        || u64::from(w) * u64::from(h) > 100_000_000
+    {
+        return None;
+    }
+    let mut src = frame.ptr().cast::<IWICBitmapSource>();
+    // Keep the optional scaler alive through the converter's final CopyPixels.
+    let scaler;
+    if w > limit as u32 || h > limit as u32 {
+        let ratio = f64::from(limit) / f64::from(w.max(h));
+        w = (f64::from(w) * ratio).round().max(1.) as u32;
+        h = (f64::from(h) * ratio).round().max(1.) as u32;
+        let mut scale = null_mut();
+        if ((*(*factory).lpVtbl).CreateBitmapScaler)(factory, &mut scale) < 0 {
+            return None;
+        }
+        scaler = Com::from_raw(scale)?;
+        if ((*(*scaler.ptr()).lpVtbl).Initialize)(
+            scaler.ptr(),
+            src,
+            w,
+            h,
+            WICBitmapInterpolationModeFant,
+        ) < 0
+        {
+            return None;
+        }
+        src = scaler.ptr().cast();
+    }
+    let mut converter = null_mut();
+    if ((*(*factory).lpVtbl).CreateFormatConverter)(factory, &mut converter) < 0 {
+        return None;
+    }
+    let converter = Com::from_raw(converter)?;
+    if ((*(*converter.ptr()).lpVtbl).Initialize)(
+        converter.ptr(),
+        src,
+        &raw const GUID_WICPixelFormat32bppBGRA,
+        WICBitmapDitherTypeNone,
+        null_mut(),
+        0.0,
+        WICBitmapPaletteTypeCustom,
+    ) < 0
+    {
+        return None;
+    }
+    let mut picture = DecodedPicture::blank(w as i32, h as i32)?;
+    // The allocation is bounded to 4096 per side with four bytes per pixel.
+    if ((*(*converter.ptr()).lpVtbl).CopyPixels)(
+        converter.ptr(),
+        null_mut(),
+        w * 4,
+        w * h * 4,
+        picture.pixels.as_mut_ptr().cast(),
+    ) < 0
+    {
+        return None;
+    }
+    Some(picture)
 }
 
 unsafe fn embed_bytes(picture: *mut Json, data: *mut u8, bytes: u32, prefix: *mut i8) -> bool {
@@ -484,10 +570,10 @@ pub unsafe extern "C" fn picture_jpeg(picture: *mut Json, pixels: *mut u8, w: i3
     );
     setnum(options, c"quality".as_ptr().cast_mut(), 88.0f64);
     let ok: bool = (CoCreateInstance(
-        &raw mut CLSID_WICImagingFactory2,
+        &raw const CLSID_WICImagingFactory2,
         null_mut::<IUnknown>(),
         CLSCTX_INPROC_SERVER as u32,
-        &raw mut IID_IWICImagingFactory,
+        &raw const IID_IWICImagingFactory,
         &raw mut factory as *mut *mut c_void,
     ) >= 0
         && (embed_picture(
@@ -520,124 +606,183 @@ pub unsafe extern "C" fn import_picture(
     {
         return false;
     }
-    let init: i32 = CoInitializeEx(null_mut::<c_void>(), COINIT_APARTMENTTHREADED as u32);
-    let mut factory: *mut IWICImagingFactory = null_mut::<IWICImagingFactory>();
-    let mut decoder: *mut IWICBitmapDecoder = null_mut::<IWICBitmapDecoder>();
-    let mut pixels: *mut u32 = null_mut::<u32>();
-    let mut w: i32 = 0;
-    let mut h: i32 = 0;
-    let mut ok: bool = (CoCreateInstance(
-        &raw mut CLSID_WICImagingFactory2,
-        null_mut::<IUnknown>(),
-        CLSCTX_INPROC_SERVER as u32,
-        &raw mut IID_IWICImagingFactory,
-        &raw mut factory as *mut *mut c_void,
-    ) >= 0);
-    let extension: *mut u16 = wcsrchr(path, 46u16);
-    if (ok as i32) != 0 && !extension.is_null() && _wcsicmp(extension, wide_ptr!(".svg")) == 0 {
-        ok = svg_picture(
-            factory,
+    let _apartment = ComApartment::single_threaded();
+    let Some(factory) = imaging_factory() else {
+        return false;
+    };
+    let extension = wcsrchr(path, 46);
+    let decoded = if !extension.is_null() && _wcsicmp(extension, wide_ptr!(".svg")) == 0 {
+        svg_pixels(factory.ptr(), path, limit)
+    } else {
+        let mut decoder = null_mut();
+        if ((*(*factory.ptr()).lpVtbl).CreateDecoderFromFilename)(
+            factory.ptr(),
             path,
-            limit,
-            &raw mut pixels,
-            &raw mut w,
-            &raw mut h,
-        );
-    } else if ok {
-        ok = (((*(*factory).lpVtbl).CreateDecoderFromFilename)(
-            factory,
-            path,
-            null_mut::<_GUID>(),
-            2147483648u32,
+            null_mut(),
+            0x8000_0000,
             WICDecodeMetadataCacheOnDemand,
-            &raw mut decoder,
-        ) >= 0
-            && (read_bitmap(
-                factory,
-                decoder,
-                limit,
-                &raw mut pixels,
-                &raw mut w,
-                &raw mut h,
-            ) as i32)
-                != 0);
-    }
-    if ok {
-        ok = embed_picture(
-            picture,
-            bitmap_png(factory, pixels as *mut u8, w as u32, h as u32, true),
-            false,
-        );
-    }
-    if ok {
-        let name: *mut u16 = wcsrchr(path, 92u16);
-        let mut label: [i8; 1024] = [0; 1024];
-        if (WideCharToMultiByte(
-            65001u32,
-            0u32,
-            if !name.is_null() {
-                name.offset(1isize)
-            } else {
-                path
-            },
-            -1i32,
-            &raw mut label as *mut i8,
-            (size_of::<[i8; 1024]>() as i32),
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) <= 0)
+            &mut decoder,
+        ) < 0
         {
-            strcpy(
-                &raw mut label as *mut i8,
-                c"Imported image".as_ptr().cast_mut(),
-            );
+            return false;
         }
-        setstr(
-            picture,
-            c"name".as_ptr().cast_mut(),
+        let Some(decoder) = Com::from_raw(decoder) else {
+            return false;
+        };
+        read_bitmap(&factory, &decoder, limit)
+    };
+    let Some(mut image) = decoded else {
+        return false;
+    };
+    let (w, h) = (image.width, image.height);
+    if !embed_picture(
+        picture,
+        bitmap_png(
+            factory.ptr(),
+            image.pixels.as_mut_ptr().cast(),
+            w as u32,
+            h as u32,
+            true,
+        ),
+        false,
+    ) {
+        return false;
+    }
+    let name: *mut u16 = wcsrchr(path, 92u16);
+    let mut label: [i8; 1024] = [0; 1024];
+    if (WideCharToMultiByte(
+        65001u32,
+        0u32,
+        if !name.is_null() {
+            name.offset(1isize)
+        } else {
+            path
+        },
+        -1i32,
+        &raw mut label as *mut i8,
+        (size_of::<[i8; 1024]>() as i32),
+        null_mut::<i8>(),
+        null_mut::<i32>(),
+    ) <= 0)
+    {
+        strcpy(
             &raw mut label as *mut i8,
+            c"Imported image".as_ptr().cast_mut(),
         );
-        setnum(picture, c"width".as_ptr().cast_mut(), w as f64);
-        setnum(picture, c"height".as_ptr().cast_mut(), h as f64);
-        if !average.is_null() {
-            let mut red: u64 = 0u64;
-            let mut green: u64 = 0u64;
-            let mut blue: u64 = 0u64;
-            let mut total: u64 = 0u64;
-            {
-                let mut i: i32 = 0;
-                while i < w * h {
-                    {
-                        let c: u32 = *pixels.offset(i as isize);
-                        let a: u32 = c >> 24;
-                        total += a as u64;
-                        red += (a * ((c >> 16) & 255u32)) as u64;
-                        green += (a * ((c >> 8) & 255u32)) as u64;
-                        blue += (a * (c & 255u32)) as u64;
-                    }
-                    i += 1;
-                }
-            }
-            (*average) = (if total != 0 {
-                (((((red / total) << 16) | ((green / total) << 8)) | (blue / total)) as u32)
-            } else {
-                16777215u32
-            });
-        }
     }
-    free(pixels as *mut c_void);
-    if !decoder.is_null() {
-        ((*(*decoder).lpVtbl).Release)(decoder);
+    setstr(
+        picture,
+        c"name".as_ptr().cast_mut(),
+        &raw mut label as *mut i8,
+    );
+    setnum(picture, c"width".as_ptr().cast_mut(), w as f64);
+    setnum(picture, c"height".as_ptr().cast_mut(), h as f64);
+    if !average.is_null() {
+        average.write(image.average());
     }
-    if !factory.is_null() {
-        ((*(*factory).lpVtbl).Release)(factory);
-    }
-    if init >= 0 {
-        CoUninitialize();
-    }
-    return ok;
+    true
 }
 
+fn image_bytes(data: &[u8], hdr: bool) -> Option<Vec<u8>> {
+    let start = if hdr {
+        &b"data:"[..]
+    } else {
+        &b"data:image/"[..]
+    };
+    if !data.starts_with(start) {
+        return None;
+    }
+    let marker = data
+        .windows(8)
+        .take(73)
+        .position(|bytes| bytes == b";base64,")?;
+    let encoded = &data[marker + 8..];
+    if encoded.is_empty() || encoded.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut size = 0;
+    let input = encoded.as_ptr().cast::<i8>().cast_mut();
+    // SAFETY: CryptStringToBinaryA takes an explicit input byte count and
+    // treats it as read-only. Query the size, then supply that exact capacity.
+    if unsafe {
+        CryptStringToBinaryA(
+            input,
+            encoded.len() as u32,
+            1,
+            null_mut(),
+            &mut size,
+            null_mut(),
+            null_mut(),
+        )
+    } == 0
+        || size == 0
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size as usize).ok()?;
+    bytes.resize(size as usize, 0);
+    if unsafe {
+        CryptStringToBinaryA(
+            input,
+            encoded.len() as u32,
+            1,
+            bytes.as_mut_ptr(),
+            &mut size,
+            null_mut(),
+            null_mut(),
+        )
+    } == 0
+    {
+        return None;
+    }
+    bytes.truncate(size as usize);
+    Some(bytes)
+}
+
+fn decode_url(url: &[u8], limit: i32) -> Option<DecodedPicture> {
+    let mut data = image_bytes(url, false)?;
+    let _apartment = ComApartment::single_threaded();
+    // SAFETY: owned COM interfaces are dropped in reverse order. WIC's
+    // in-memory stream and its decoder both die before their backing bytes.
+    unsafe {
+        let factory = imaging_factory()?;
+        let mut stream = null_mut();
+        if ((*(*factory.ptr()).lpVtbl).CreateStream)(factory.ptr(), &mut stream) < 0 {
+            return None;
+        }
+        let stream = Com::from_raw(stream)?;
+        if ((*(*stream.ptr()).lpVtbl).InitializeFromMemory)(
+            stream.ptr(),
+            data.as_mut_ptr(),
+            data.len() as u32,
+        ) < 0
+        {
+            return None;
+        }
+        let mut decoder = null_mut();
+        if ((*(*factory.ptr()).lpVtbl).CreateDecoderFromStream)(
+            factory.ptr(),
+            stream.ptr().cast(),
+            null_mut(),
+            WICDecodeMetadataCacheOnDemand,
+            &mut decoder,
+        ) < 0
+        {
+            return None;
+        }
+        let decoder = Com::from_raw(decoder)?;
+        read_bitmap(&factory, &decoder, limit)
+    }
+}
+
+pub(crate) fn decode_asset(picture: PlanRef<'_>, limit: i32) -> Option<DecodedPicture> {
+    decode_url(picture.text(c"dataUrl").to_bytes(), limit)
+}
+
+/// # Safety
+/// The picture must be a live JSON tree and the distinct result pointers
+/// must be writable. The C caller owns a successful pixel allocation.
 #[no_mangle]
 pub unsafe extern "C" fn decode_picture(
     picture: *mut Json,
@@ -646,83 +791,18 @@ pub unsafe extern "C" fn decode_picture(
     width: *mut i32,
     height: *mut i32,
 ) -> bool {
-    (*pixels) = null_mut::<u32>();
-    (*width) = {
-        let value = 0;
-        (*height) = value;
-        value
+    if pixels.is_null() || width.is_null() || height.is_null() {
+        return false;
+    }
+    unsafe {
+        pixels.write(null_mut());
+        width.write(0);
+        height.write(0);
+    }
+    let Some(image) = decode_asset(unsafe { PlanRef::from_raw(picture) }, limit) else {
+        return false;
     };
-    let url: *mut i8 = text(picture, c"dataUrl".as_ptr().cast_mut());
-    let key: *mut i8 = strstr(url, c";base64,".as_ptr().cast_mut());
-    if key.is_null()
-        || strncmp(url, c"data:image/".as_ptr().cast_mut(), 11usize) != 0
-        || key.offset_from(url) > 72isize
-    {
-        return false;
-    }
-    let src: *mut i8 = key.offset(8isize);
-    let len: usize = strlen(src);
-    let mut bytes: u32 = 0u32;
-    if (len == 0
-        || len > ((16u32 * 1024u32 * 1024u32) as usize)
-        || CryptStringToBinaryA(
-            src,
-            len as u32,
-            1u32,
-            null_mut::<u8>(),
-            &raw mut bytes,
-            null_mut::<u32>(),
-            null_mut::<u32>(),
-        ) == 0
-        || bytes == 0)
-    {
-        return false;
-    }
-    let raw: *mut u8 = (resize(null_mut::<c_void>(), bytes as usize) as *mut u8);
-    let init: i32 = CoInitializeEx(null_mut::<c_void>(), COINIT_APARTMENTTHREADED as u32);
-    let mut factory: *mut IWICImagingFactory = null_mut::<IWICImagingFactory>();
-    let mut decoder: *mut IWICBitmapDecoder = null_mut::<IWICBitmapDecoder>();
-    let mut stream: *mut IWICStream = null_mut::<IWICStream>();
-    let ok: bool = (CryptStringToBinaryA(
-        src,
-        len as u32,
-        1u32,
-        raw,
-        &raw mut bytes,
-        null_mut::<u32>(),
-        null_mut::<u32>(),
-    ) != 0
-        && CoCreateInstance(
-            &raw mut CLSID_WICImagingFactory2,
-            null_mut::<IUnknown>(),
-            CLSCTX_INPROC_SERVER as u32,
-            &raw mut IID_IWICImagingFactory,
-            &raw mut factory as *mut *mut c_void,
-        ) >= 0
-        && ((*(*factory).lpVtbl).CreateStream)(factory, &raw mut stream) >= 0
-        && ((*(*stream).lpVtbl).InitializeFromMemory)(stream, raw, bytes) >= 0
-        && ((*(*factory).lpVtbl).CreateDecoderFromStream)(
-            factory,
-            stream as *mut IStream,
-            null_mut::<_GUID>(),
-            WICDecodeMetadataCacheOnDemand,
-            &raw mut decoder,
-        ) >= 0
-        && (read_bitmap(factory, decoder, limit, pixels, width, height) as i32) != 0);
-    if !decoder.is_null() {
-        ((*(*decoder).lpVtbl).Release)(decoder);
-    }
-    if !stream.is_null() {
-        ((*(*stream).lpVtbl).Release)(stream);
-    }
-    if !factory.is_null() {
-        ((*(*factory).lpVtbl).Release)(factory);
-    }
-    if init >= 0 {
-        CoUninitialize();
-    }
-    free(raw as *mut c_void);
-    return ok;
+    unsafe { image.write_native(pixels, width, height) }
 }
 
 use std::rc::Rc;
@@ -758,19 +838,7 @@ struct PictureTile {
     key: TileKey,
     width: i32,
     height: i32,
-    bitmap: *mut c_void,
-}
-
-impl Drop for PictureTile {
-    fn drop(&mut self) {
-        if !self.bitmap.is_null() {
-            // SAFETY: the tile owns its bitmap. Each draw keeps a reference
-            // until the bitmap is deselected from its device context.
-            unsafe {
-                DeleteObject(self.bitmap);
-            }
-        }
-    }
+    bitmap: Option<OwnedBitmap>,
 }
 
 // GDI objects stay on the drawing thread. Never hold a cache borrow during
@@ -842,13 +910,7 @@ impl Picture<'_> {
         pixel
     }
 
-    fn render(
-        &self,
-        key: TileKey,
-        tw: usize,
-        th: usize,
-        out: &mut [std::mem::MaybeUninit<[u8; 4]>],
-    ) {
+    fn render(&self, key: TileKey, tw: usize, th: usize, out: &mut [u32]) {
         let TileKey { u, axis, mono, .. } = key;
         if !mono
             && tw == self.w
@@ -858,7 +920,7 @@ impl Picture<'_> {
             && fabs(u.y) + fabs(axis.x) < 1e-12
         {
             for (target, &source) in out.iter_mut().zip(self.pixels) {
-                target.write(source);
+                *target = u32::from_le_bytes(source);
             }
             return;
         }
@@ -873,7 +935,8 @@ impl Picture<'_> {
                 y0 + (i as f64 + 0.5) * height / th as f64,
             );
             for pixel in row {
-                pixel.write(self.color(cross(p, axis) / det, cross(u, p) / det, mono));
+                *pixel =
+                    u32::from_le_bytes(self.color(cross(p, axis) / det, cross(u, p) / det, mono));
                 p.x += width / tw as f64;
             }
         }
@@ -904,57 +967,30 @@ unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> Option<
     }) {
         return Some(found);
     }
-    let mut pixels = null_mut();
-    let (mut w, mut h) = (0, 0);
-    if !decode_picture(picture, 2048, &mut pixels, &mut w, &mut h) {
+    let Some(mut decoded) = decode_asset(PlanRef::from_raw(picture), 2048) else {
         cache_tile(PictureTile {
             key,
             width: 0,
             height: 0,
-            bitmap: null_mut(),
+            bitmap: None,
         });
         return None;
-    }
-    let (tw, th) = key.dimensions(w as usize, h as usize);
-    TILES.with_borrow_mut(|tiles| reserve_tile(tiles, tw * th * 4));
-    let mut info = tagBITMAPINFO::default();
-    info.bmiHeader = tagBITMAPINFOHEADER {
-        biSize: size_of::<tagBITMAPINFOHEADER>() as u32,
-        biWidth: tw as i32,
-        biHeight: -(th as i32),
-        biPlanes: 1,
-        biBitCount: 32,
-        ..Default::default()
     };
-    let mut dst = null_mut();
-    let bitmap = CreateDIBSection(null_mut(), &mut info, 0, &mut dst, null_mut(), 0);
-    let tile = PictureTile {
+    let (w, h) = (decoded.width as usize, decoded.height as usize);
+    let (tw, th) = key.dimensions(w, h);
+    TILES.with_borrow_mut(|tiles| reserve_tile(tiles, tw * th * 4));
+    let mut surface = MemorySurface::dib(tw as i32, -(th as i32))?;
+    let pixels = decoded.colors();
+    premultiply(pixels);
+    let image = Picture { pixels, w, h };
+    // The new DIB is private until rendering finishes and it enters the cache.
+    image.render(key, tw, th, surface.pixels_mut()?);
+    Some(cache_tile(PictureTile {
         key,
         width: tw as i32,
         height: th as i32,
-        bitmap,
-    };
-    if bitmap.is_null() || dst.is_null() {
-        free(pixels.cast());
-        return None;
-    }
-    // SAFETY: decode_picture owns w*h initialized BGRA pixels and the new
-    // top-down 32-bit DIB has exactly tw*th writable pixels, with no padding.
-    let source = std::slice::from_raw_parts_mut(pixels.cast::<[u8; 4]>(), w as usize * h as usize);
-    premultiply(source);
-    let image = Picture {
-        pixels: source,
-        w: w as usize,
-        h: h as usize,
-    };
-    image.render(
-        key,
-        tw,
-        th,
-        std::slice::from_raw_parts_mut(dst.cast(), tw * th),
-    );
-    free(pixels.cast());
-    Some(cache_tile(tile))
+        bitmap: Some(surface.finish()),
+    }))
 }
 
 #[cfg(test)]
@@ -993,7 +1029,7 @@ mod picture_tests {
                 key,
                 width,
                 height: 2048,
-                bitmap: null_mut(),
+                bitmap: None,
             })
         };
         let mut entries = vec![entry(2048); 2];
@@ -1057,41 +1093,28 @@ pub unsafe extern "C" fn draw_plan_picture(
     let Some(tile) = picture_tile(picture, mul(u, 1. / span), mul(axis, 1. / span), mono) else {
         return false;
     };
-    if tile.bitmap.is_null() {
+    let Some(surface) = tile.bitmap.as_ref().and_then(OwnedBitmap::source) else {
         return false;
-    }
-    let src: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    let old: *mut c_void = if !src.is_null() {
-        SelectObject(src, tile.bitmap)
-    } else {
-        null_mut::<c_void>()
     };
-    let ok: bool = !old.is_null()
-        && AlphaBlend(
-            dc,
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            src,
-            0,
-            0,
-            tile.width,
-            tile.height,
-            _BLENDFUNCTION {
-                BlendOp: 0u8,
-                BlendFlags: 0u8,
-                SourceConstantAlpha: 255u8,
-                AlphaFormat: 1u8,
-            },
-        ) != 0;
-    if !old.is_null() {
-        SelectObject(src, old);
-    }
-    if !src.is_null() {
-        DeleteDC(src);
-    }
-    return ok;
+    let src = surface.dc();
+    AlphaBlend(
+        dc,
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        src,
+        0,
+        0,
+        tile.width,
+        tile.height,
+        _BLENDFUNCTION {
+            BlendOp: 0u8,
+            BlendFlags: 0u8,
+            SourceConstantAlpha: 255u8,
+            AlphaFormat: 1u8,
+        },
+    ) != 0
 }
 
 /* Texture coordinates are inches before rotation and repeat. A shared origin
@@ -1955,7 +1978,7 @@ pub unsafe extern "C" fn texture_uv(map: *mut MaterialMap, p: V3, normal: V3) ->
 }
 
 /// Projects a model point onto the map's tiled texture plane.
-fn map_uv(map: &MaterialMap, p: V3, normal: V3) -> V {
+pub(crate) fn map_uv(map: &MaterialMap, p: V3, normal: V3) -> V {
     let mut pos: V = v(p.x, -p.z);
     if fabs(normal.y) < 0.9999f64 {
         let horizontal: V = unit(v(normal.z, -normal.x));
@@ -2410,7 +2433,7 @@ unsafe fn studio_vertex(s: *mut Studio, pos: V3, normal: V3, uv: V) -> SwatchVer
 }
 
 unsafe fn studio_bg(s: *mut Studio, x: i32, y: i32) -> u32 {
-    let bg: u32 = (if (ui_palette.dark as i32) != 0 {
+    let bg: u32 = (if (ui_colors().dark as i32) != 0 {
         (if ((*s).vector as i32) != 0 {
             4868684
         } else {
@@ -2645,12 +2668,15 @@ unsafe fn sample_sphere(s: *mut Studio) {
     }
 }
 
-unsafe fn profile_point(path: *mut V3, n: i32, u: f64) -> V3 {
-    let i: i32 = clamp(floor(u), 0.0f64, (n - 2) as f64) as i32;
-    let a: V3 = *path.offset((if i != 0 { (i - 1) } else { 0 }) as isize);
-    let b: V3 = *path.offset(i as isize);
-    let c: V3 = *path.offset((i + 1) as isize);
-    let d: V3 = (*path.offset((if i + 2 < n { (i + 2) } else { (n - 1) }) as isize));
+fn profile_point(path: &[V3], u: f64) -> V3 {
+    if path.len() < 2 {
+        return path.first().copied().unwrap_or_default();
+    }
+    let i = (u.floor() as usize).min(path.len() - 2);
+    let a = path[i.saturating_sub(1)];
+    let b = path[i];
+    let c = path[i + 1];
+    let d = path[(i + 2).min(path.len() - 1)];
     let t: f64 = clamp(u - (i as f64), 0.0f64, 1.0f64);
     let q: f64 = t * t;
     let r: f64 = q * t;
@@ -2666,7 +2692,11 @@ unsafe fn profile_point(path: *mut V3, n: i32, u: f64) -> V3 {
     );
 }
 
-unsafe fn sample_curve(s: *mut Studio, path: *mut V3, n: i32, tube: bool) {
+unsafe fn sample_curve(s: *mut Studio, path: &[V3], tube: bool) {
+    if path.len() < 2 {
+        return;
+    }
+    let n = path.len() as i32;
     let mut row: [SwatchVertex; 81] = [SwatchVertex::default(); 81];
     let mut length0: f64 = 0.0f64;
     let mut prev: V = V::default();
@@ -2675,9 +2705,9 @@ unsafe fn sample_curve(s: *mut Studio, path: *mut V3, n: i32, tube: bool) {
         while i <= (n - 1) * 5 {
             {
                 let f: f64 = (i as f64) * 0.2f64;
-                let a: V3 = profile_point(path, n, f - 0.01f64);
-                let b: V3 = profile_point(path, n, f);
-                let c: V3 = profile_point(path, n, f + 0.01f64);
+                let a: V3 = profile_point(path, f - 0.01f64);
+                let b: V3 = profile_point(path, f);
+                let c: V3 = profile_point(path, f + 0.01f64);
                 let dir: V = unit(v(c.x - a.x, c.y - a.y));
                 let pos: V = v(b.x, b.y);
                 if i != 0 {
@@ -2707,130 +2737,126 @@ unsafe fn sample_curve(s: *mut Studio, path: *mut V3, n: i32, tube: bool) {
 }
 
 unsafe fn sample_teapot(s: *mut Studio) {
-    static mut body: [V3; 13] = unsafe {
-        [
-            V3 {
-                x: 0.0f64,
-                y: -7i32 as f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 6.4f64,
-                y: -7i32 as f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 7.2f64,
-                y: -6.7f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 7.15f64,
-                y: -6.3f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 8.6f64,
-                y: -5.3f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 9.8f64,
-                y: -3.8f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 10.0f64,
-                y: -1.5f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 9.1f64,
-                y: 1.9f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 7.9f64,
-                y: 4.6f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 7.9f64,
-                y: 5.35f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 7.3f64,
-                y: 5.55f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 7.0f64,
-                y: 5.4f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 6.95f64,
-                y: 5.05f64,
-                ..zeroed()
-            },
-        ]
-    };
-    static mut top: [V3; 10] = unsafe {
-        [
-            V3 {
-                x: 0.0f64,
-                y: 5.0f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 6.85f64,
-                y: 5.2f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 6.9f64,
-                y: 5.58f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 6.6f64,
-                y: 5.82f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 3.3f64,
-                y: 6.7f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 1.0f64,
-                y: 7.3f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 1.5f64,
-                y: 8.3f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 1.75f64,
-                y: 8.9f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 1.29f64,
-                y: 9.5f64,
-                ..zeroed()
-            },
-            V3 {
-                x: 0.0f64,
-                y: 9.8f64,
-                ..zeroed()
-            },
-        ]
-    };
-    static mut grip: [V3; 7] = [
+    const body: &[V3; 13] = &[
+        V3 {
+            x: 0.0f64,
+            y: -7i32 as f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 6.4f64,
+            y: -7i32 as f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 7.2f64,
+            y: -6.7f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 7.15f64,
+            y: -6.3f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 8.6f64,
+            y: -5.3f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 9.8f64,
+            y: -3.8f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 10.0f64,
+            y: -1.5f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 9.1f64,
+            y: 1.9f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 7.9f64,
+            y: 4.6f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 7.9f64,
+            y: 5.35f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 7.3f64,
+            y: 5.55f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 7.0f64,
+            y: 5.4f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 6.95f64,
+            y: 5.05f64,
+            z: 0.0,
+        },
+    ];
+    const top: &[V3; 10] = &[
+        V3 {
+            x: 0.0f64,
+            y: 5.0f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 6.85f64,
+            y: 5.2f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 6.9f64,
+            y: 5.58f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 6.6f64,
+            y: 5.82f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 3.3f64,
+            y: 6.7f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 1.0f64,
+            y: 7.3f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 1.5f64,
+            y: 8.3f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 1.75f64,
+            y: 8.9f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 1.29f64,
+            y: 9.5f64,
+            z: 0.0,
+        },
+        V3 {
+            x: 0.0f64,
+            y: 9.8f64,
+            z: 0.0,
+        },
+    ];
+    const grip: &[V3; 7] = &[
         V3 {
             x: -7.5f64,
             y: 3.2f64,
@@ -2867,7 +2893,7 @@ unsafe fn sample_teapot(s: *mut Studio) {
             z: 1.27f64,
         },
     ];
-    static mut spout: [V3; 9] = [
+    const spout: &[V3; 9] = &[
         V3 {
             x: 7.4f64,
             y: -2i32 as f64,
@@ -2914,30 +2940,10 @@ unsafe fn sample_teapot(s: *mut Studio) {
             z: 0.85f64,
         },
     ];
-    sample_curve(
-        s,
-        &raw mut body as *mut V3,
-        ((size_of::<[V3; 13]>() / size_of::<V3>()) as i32),
-        false,
-    );
-    sample_curve(
-        s,
-        &raw mut top as *mut V3,
-        ((size_of::<[V3; 10]>() / size_of::<V3>()) as i32),
-        false,
-    );
-    sample_curve(
-        s,
-        &raw mut grip as *mut V3,
-        ((size_of::<[V3; 7]>() / size_of::<V3>()) as i32),
-        true,
-    );
-    sample_curve(
-        s,
-        &raw mut spout as *mut V3,
-        ((size_of::<[V3; 9]>() / size_of::<V3>()) as i32),
-        true,
-    );
+    sample_curve(s, body, false);
+    sample_curve(s, top, false);
+    sample_curve(s, grip, true);
+    sample_curve(s, spout, true);
 }
 
 #[no_mangle]
@@ -2975,7 +2981,7 @@ pub unsafe extern "C" fn sample_preview(
         )
         .is_null()
         {
-            source = app.catalog;
+            source = app().catalog.get();
         }
     }
     material_pixels(map, source, 256, vector);
@@ -3308,10 +3314,10 @@ pub unsafe extern "C" fn encode_pixels(
     let mut factory: *mut IWICImagingFactory = null_mut::<IWICImagingFactory>();
     let mut ok: bool = false;
     if (CoCreateInstance(
-        &raw mut CLSID_WICImagingFactory2,
+        &raw const CLSID_WICImagingFactory2,
         null_mut::<IUnknown>(),
         CLSCTX_INPROC_SERVER as u32,
-        &raw mut IID_IWICImagingFactory,
+        &raw const IID_IWICImagingFactory,
         &raw mut factory as *mut *mut c_void,
     ) >= 0)
     {
@@ -3705,124 +3711,145 @@ pub unsafe extern "C" fn import_hdr(path: *mut u16, img: *mut Json) -> bool {
     true
 }
 
-unsafe fn decode_hdr(url: *mut i8, out: *mut *mut u32, w: *mut i32, h: *mut i32) -> bool {
-    let prefix: *mut i8 = strstr(url, c";base64,".as_ptr().cast_mut());
-    if prefix.is_null()
-        || prefix.offset_from(url) > 72isize
-        || strncmp(url, c"data:".as_ptr().cast_mut(), 5usize) != 0
-    {
-        return false;
-    }
-    let base: *mut i8 = prefix.offset(8isize);
-    let len: usize = strlen(base);
-    let mut bytes: u32 = 0u32;
-    if (len == 0
-        || len > ((16u32 * 1024u32 * 1024u32) as usize)
-        || CryptStringToBinaryA(
-            base,
-            len as u32,
-            1u32,
-            null_mut::<u8>(),
-            &raw mut bytes,
-            null_mut::<u32>(),
-            null_mut::<u32>(),
-        ) == 0
-        || bytes == 0)
-    {
-        return false;
-    }
-    let raw: *mut u8 = malloc(bytes as usize) as *mut u8;
-    let ok: bool = (!raw.is_null()
-        && CryptStringToBinaryA(
-            base,
-            len as u32,
-            1u32,
-            raw,
-            &raw mut bytes,
-            null_mut::<u32>(),
-            null_mut::<u32>(),
-        ) != 0
-        && (read_hdr(raw, bytes as usize, out, w, h) as i32) != 0);
-    free(raw as *mut c_void);
-    return ok;
+fn decode_hdr(url: &[u8]) -> Option<DecodedPicture> {
+    let data = image_bytes(url, true)?;
+    let image = radiance::Image::parse(&data)?;
+    let len = image.width.checked_mul(image.height)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    pixels.resize(len, 0);
+    image.decode(|i, p| pixels[i] = p)?;
+    Some(DecodedPicture {
+        pixels,
+        width: image.width as i32,
+        height: image.height as i32,
+    })
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+use std::sync::Arc;
 struct Backdrop {
-    pub refs: i32,
-    pub src: *mut i8,
-    pub hdr: bool,
-    pub pixels: *mut u32,
-    pub w: i32,
-    pub h: i32,
+    source: Box<[u8]>,
+    hdr: bool,
+    picture: Option<DecodedPicture>,
 }
-static mut active_backdrop: *mut Backdrop = null_mut::<Backdrop>();
-unsafe fn release_backdrop(b: *mut Backdrop) {
-    if !b.is_null() && _InterlockedDecrement(&raw mut (*b).refs) == 0 {
-        free((*b).src as *mut c_void);
-        free((*b).pixels as *mut c_void);
-        free(b as *mut c_void);
+
+thread_local! {
+    static BACKDROP: std::cell::RefCell<Option<Arc<Backdrop>>> = const {std::cell::RefCell::new(None)};
+}
+
+fn load_backdrop(source: &[u8], hdr: bool) -> Option<Arc<Backdrop>> {
+    if source.is_empty() || source.len() > 16 * 1024 * 1024 {
+        return None;
     }
+    if let Some(active) = BACKDROP.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|v| v.hdr == hdr && v.source.as_ref() == source)
+            .cloned()
+    }) {
+        return Some(active);
+    }
+    // Decoding can enter COM and pump messages. Copy the key first and do
+    // not hold a cache borrow or a reference into the drawing during the call.
+    let source: Box<[u8]> = source.into();
+    clear_backdrop();
+    let picture = if hdr {
+        decode_hdr(&source)
+    } else {
+        decode_url(&source, 4096)
+    };
+    let loaded = Arc::new(Backdrop {
+        source,
+        hdr,
+        picture,
+    });
+    BACKDROP.set(Some(Arc::clone(&loaded)));
+    Some(loaded)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn clear_backdrop() {
-    release_backdrop(active_backdrop);
-    active_backdrop = null_mut::<Backdrop>();
+pub extern "C" fn clear_backdrop() {
+    BACKDROP.take();
 }
 
+/// # Safety
+/// A non-null sky must be exclusively owned and initialized. Free each
+/// successful sky once. A shallow C copy does not acquire a reference.
 #[no_mangle]
 pub unsafe extern "C" fn sky_free(s: *mut Sky) {
-    release_backdrop((*s).image as *mut Backdrop);
-    (*s) = Sky::default();
+    let Some(sky) = (unsafe { s.as_mut() }) else {
+        return;
+    };
+    let old = std::mem::take(sky);
+    if !old.image.is_null() {
+        // SAFETY: backdrop_image put exactly one Arc in this opaque field.
+        // Clear the field first, so a repeated cleanup cannot release it twice.
+        std::mem::drop(unsafe { Arc::from_raw(old.image.cast::<Backdrop>()) });
+    }
 }
 
+/// # Safety
+/// Supply a fresh sky and a readable asset. The exported pixels are read-only
+/// and valid until sky_free. The image field holds the sky's own reference,
+/// so cache replacement cannot invalidate a worker's view of the image.
 #[no_mangle]
 pub unsafe extern "C" fn backdrop_image(s: *mut Sky, asset: *mut Json) {
-    let data: *mut i8 = text(asset, c"src".as_ptr().cast_mut());
-    let length0: usize = strlen(data);
-    let hdr: bool = flag(asset, c"hdr".as_ptr().cast_mut());
-    if length0 == 0 || length0 > ((16u32 * 1024u32 * 1024u32) as usize) {
+    if s.is_null() {
         return;
     }
-    let mut b: *mut Backdrop = active_backdrop;
-    if b.is_null() || ((*b).hdr as i32) != (hdr as i32) || !(strcmp((*b).src, data) == 0) {
-        clear_backdrop();
-        b = (calloc(1usize, size_of::<Backdrop>()) as *mut Backdrop);
-        if b.is_null() {
-            return;
-        }
-        (*b).refs = 1;
-        (*b).hdr = hdr;
-        (*b).src = (resize(null_mut::<c_void>(), length0 + 1usize) as *mut i8);
-        memcpy(
-            (*b).src as *mut c_void,
-            data as *mut c_void,
-            length0 + 1usize,
-        );
-        if hdr {
-            decode_hdr(data, &raw mut (*b).pixels, &raw mut (*b).w, &raw mut (*b).h);
-        } else {
-            let ref_: *mut Json = node(OBJECT);
-            setstr(ref_, c"dataUrl".as_ptr().cast_mut(), data);
-            decode_picture(
-                ref_,
-                4096,
-                &raw mut (*b).pixels,
-                &raw mut (*b).w,
-                &raw mut (*b).h,
-            );
-            drop(ref_);
-        }
-        active_backdrop = b;
+    let asset = unsafe { PlanRef::from_raw(asset) };
+    let hdr = asset.flag(c"hdr");
+    let Some(data) = load_backdrop(asset.text(c"src").to_bytes(), hdr) else {
+        return;
+    };
+    let (pixels, w, h) = data.picture.as_ref().map_or((null_mut(), 0, 0), |image| {
+        (image.pixels.as_ptr().cast_mut(), image.width, image.height)
+    });
+    // SAFETY: write only the backdrop fields, even for a failed decode.
+    unsafe {
+        (*s).image = Arc::into_raw(data).cast_mut().cast();
+        (*s).pixels = pixels;
+        (*s).w = w;
+        (*s).h = h;
+        (*s).hdr = hdr;
     }
-    _InterlockedIncrement(&raw mut (*b).refs);
-    (*s).image = b as *mut c_void;
-    (*s).pixels = (*b).pixels;
-    (*s).w = (*b).w;
-    (*s).h = (*b).h;
-    (*s).hdr = hdr;
+}
+
+#[test]
+fn backdrop_replacement_does_not_release_a_worker_reference() {
+    let first = load_backdrop(b"invalid", true).unwrap();
+    assert!(first.picture.is_none());
+    assert!(Arc::ptr_eq(
+        &first,
+        &load_backdrop(b"invalid", true).unwrap()
+    ));
+    let weak = Arc::downgrade(&first);
+    let next = load_backdrop(b"second", true).unwrap();
+    assert!(!Arc::ptr_eq(&first, &next));
+    clear_backdrop();
+    assert_eq!(weak.strong_count(), 1);
+    std::thread::spawn(move || assert_eq!(&*first.source, b"invalid"))
+        .join()
+        .unwrap();
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn image_decoding_checks_dimensions_color_and_payloads() {
+    assert!(DecodedPicture::blank(0, 4).is_none());
+    assert!(DecodedPicture::blank(4097, 1).is_none());
+    let mut image = DecodedPicture::blank(2, 1).unwrap();
+    assert_eq!(image.average(), 0xffffff);
+    image
+        .pixels
+        .copy_from_slice(&[0x80_80_40_20, 0x00_ff_ff_ff]);
+    assert_eq!(image.average(), 0x804020);
+    assert_eq!(image.colors()[0], [32, 64, 128, 128]);
+    assert!(image_bytes(b"data:image/png;base64,", false).is_none());
+    assert!(image_bytes(b"data:text/plain;base64,QUJD", false).is_none());
+    assert_eq!(
+        image_bytes(b"data:image/png;base64,QUJD", false).unwrap(),
+        b"ABC"
+    );
 }
 
 #[cfg(test)]

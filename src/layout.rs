@@ -74,9 +74,9 @@ const KINDS: [(&CStr, &CStr, &CStr); 13] = [
 
 // The native dialogs and tests read these tables. They are never written.
 #[no_mangle]
-pub static mut paper: [PaperSize; 10] = {
+pub static paper: [PaperSize; 10] = {
     let mut out = [PaperSize {
-        id: null_mut(),
+        id: StaticText::new(c""),
         w: 0.0,
         h: 0.0,
     }; 10];
@@ -84,7 +84,7 @@ pub static mut paper: [PaperSize; 10] = {
     while i < out.len() {
         let (id, w, h) = PAPERS[i];
         out[i] = PaperSize {
-            id: id.as_ptr().cast_mut(),
+            id: StaticText::new(id),
             w,
             h,
         };
@@ -93,16 +93,16 @@ pub static mut paper: [PaperSize; 10] = {
     out
 };
 #[no_mangle]
-pub static mut scales: [DrawingScale; 13] = {
+pub static scales: [DrawingScale; 13] = {
     let mut out = [DrawingScale {
-        name: null_mut(),
+        name: StaticText::new(c""),
         divisor: 0.0,
     }; 13];
     let mut i = 0;
     while i < out.len() {
         let (name, divisor) = SCALES[i];
         out[i] = DrawingScale {
-            name: name.as_ptr().cast_mut(),
+            name: StaticText::new(name),
             divisor,
         };
         i += 1;
@@ -2482,7 +2482,7 @@ pub unsafe extern "C" fn sheet_view(
                 link_sheet_camera(o, source);
             }
         }
-        let ratio = view_ratio(app.width, app.height);
+        let ratio = view_ratio(app().width.get(), app().height.get());
         let dim = v(fmin(size.x, size.y * ratio), fmin(size.y, size.x / ratio));
         shrink_item(&mut PlanEdit::from_raw(o), dim);
     }
@@ -2915,7 +2915,7 @@ unsafe fn has_electrical(p: *mut Json, level: &CStr) -> bool {
         if !PlanRef::from_raw(o).is(c"levelId", level) {
             return false;
         }
-        let kind = PlanRef::from_raw(definition(app.lib, o));
+        let kind = PlanRef::from_raw(definition(scene_library(), o));
         let category = kind.text(c"category").to_bytes();
         starts_with_ignoring_case(category, b"Electrical")
             || starts_with_ignoring_case(category, b"Lighting")
@@ -2982,7 +2982,7 @@ unsafe fn build_pages(layout: *mut Json) -> bool {
 /// As for `build_pages`.
 unsafe fn default_schedules(layout: *mut Json, p: *mut Json) -> bool {
     let mut page = -1;
-    for schedule in PlanRef::from_raw(app.lib.data)
+    for schedule in PlanRef::from_raw(scene_library().data)
         .field(c"schedules")
         .children()
     {
@@ -3051,7 +3051,7 @@ fn hide_service_roofs(sets: &mut PlanEdit<'_>) {
 /// The plan must be live with no views in use.
 unsafe fn print_layers(p: *mut Json) {
     let a = ensure(p, key(c"layerSets"), ARRAY);
-    let templates = get(app.lib.data, key(c"templates"));
+    let templates = get(scene_library().data, key(c"templates"));
     let blank = get(find_id(templates, key(c"blank")), key(c"plan"));
     let stock = get(blank, key(c"layerSets"));
     for i in 0..count(stock) {
@@ -3181,18 +3181,13 @@ mod tests {
 
     #[test]
     fn exported_tables_match() {
-        // SAFETY: the tables are never written.
-        unsafe {
-            for i in 0..SCALES.len() {
-                let scale = scales[i];
-                assert_eq!(CStr::from_ptr(scale.name), SCALES[i].0);
-                assert_eq!(scale.divisor, SCALES[i].1);
-            }
-            for i in 0..PAPERS.len() {
-                let size = paper[i];
-                assert_eq!(CStr::from_ptr(size.id), PAPERS[i].0);
-                assert_eq!((size.w, size.h), (PAPERS[i].1, PAPERS[i].2));
-            }
+        for (scale, &(name, divisor)) in scales.iter().zip(SCALES.iter()) {
+            assert_eq!(scale.name.text(), name);
+            assert_eq!(scale.divisor, divisor);
+        }
+        for (size, &(id, w, h)) in paper.iter().zip(PAPERS.iter()) {
+            assert_eq!(size.id.text(), id);
+            assert_eq!((size.w, size.h), (w, h));
         }
     }
 

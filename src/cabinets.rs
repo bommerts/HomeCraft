@@ -1,10 +1,10 @@
 use crate::*;
 unsafe fn specs() -> *mut Json {
-    return get(app.lib.data, c"cabinets".as_ptr().cast_mut());
+    return get(scene_library().data, c"cabinets".as_ptr().cast_mut());
 }
 
 unsafe fn item_by_id(key: *mut i8) -> *mut Json {
-    return get(get(app.lib.data, c"items".as_ptr().cast_mut()), key);
+    return get(get(scene_library().data, c"items".as_ptr().cast_mut()), key);
 }
 
 #[no_mangle]
@@ -893,10 +893,10 @@ pub unsafe extern "C" fn drag_kitchen_item(
     ctrl: bool,
     shift: bool,
 ) -> bool {
-    if !ctrl && (option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
+    if !ctrl && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
         let grid: f64 = clamp(
             number(
-                app.prefs,
+                app().prefs.get(),
                 c"grid".as_ptr().cast_mut(),
                 if units(plan()) >= MM {
                     (10.0f64 / 25.4f64)
@@ -1464,12 +1464,12 @@ unsafe fn preview_at(item: *mut Json, cursor: V, w: *mut Json, ok: *mut bool) ->
         c"_place".as_ptr().cast_mut(),
     );
     cabinet_size(plan(), o);
-    if !get(app.tool_options, c"width".as_ptr().cast_mut()).is_null() {
+    if !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null() {
         setnum(
             o,
             c"width".as_ptr().cast_mut(),
             clamp(
-                num(app.tool_options, c"width".as_ptr().cast_mut()),
+                num(app().tool_options.get(), c"width".as_ptr().cast_mut()),
                 0.25f64,
                 600.0f64,
             ),
@@ -1481,7 +1481,7 @@ unsafe fn preview_at(item: *mut Json, cursor: V, w: *mut Json, ok: *mut bool) ->
         c"cab-island".as_ptr().cast_mut(),
     );
     let free0: bool = keydown(17);
-    let mut angle: f64 = app.placement_angle;
+    let mut angle: f64 = app().placement_angle.get();
     let mut q: V = cursor;
     if !w.is_null() && !island && !free0 {
         let mut normal: V = perp(unit(vec(w)));
@@ -1576,7 +1576,7 @@ pub unsafe extern "C" fn cabinet_preview(item: *mut Json, cursor: V, ok: *mut bo
         cursor,
         fmax(
             num(item, c"depth".as_ptr().cast_mut()) * 0.5f64 + 6.0f64,
-            if app.view == PLAN_VIEW {
+            if app().view.get() == PLAN_VIEW {
                 (14.0f64 / fmax(tool_zoom(), 0.05f64))
             } else {
                 8.0f64
@@ -1597,7 +1597,7 @@ pub unsafe extern "C" fn cabinet_preview(item: *mut Json, cursor: V, ok: *mut bo
                 c"id".as_ptr().cast_mut(),
                 c"cab-base".as_ptr().cast_mut(),
             ))
-        || !get(app.tool_options, c"width".as_ptr().cast_mut()).is_null()
+        || !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null()
         || (keydown(17) as i32) != 0
     {
         return o;
@@ -3067,301 +3067,299 @@ pub unsafe extern "C" fn cabinet_label(p: *mut Json, o: *mut Json, label: *mut i
     );
 }
 
-static mut common_fields: [Setting; 31] = unsafe {
-    [
-        Setting {
-            page: wide_ptr!("Door and drawer styles"),
-            path: c"doorStyle".as_ptr().cast_mut(),
-            label: wide_ptr!("Door style"),
-            type_: CHOICE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass|open=Open"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Door and drawer styles"),
-            path: c"drawerStyle".as_ptr().cast_mut(),
-            label: wide_ptr!("Drawer style"),
-            type_: CHOICE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Door and drawer styles"),
-            path: c"hardware".as_ptr().cast_mut(),
-            label: wide_ptr!("Hardware"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"bar=Bar pull|knob=Knob|cup=Cup pull|none=None"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Construction"),
-            path: c"construction".as_ptr().cast_mut(),
-            label: wide_ptr!("Construction"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"framed=Framed|frameless=Frameless".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Construction"),
-            path: c"overlay".as_ptr().cast_mut(),
-            label: wide_ptr!("Overlay"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"full=Full|traditional=Traditional|inset=Inset"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Construction"),
-            path: c"stile".as_ptr().cast_mut(),
-            label: wide_ptr!("Stile width"),
-            type_: POSITIVE,
-            initial: 1.5f64,
-            min: 0.5f64,
-            max: 4.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Construction"),
-            path: c"reveal".as_ptr().cast_mut(),
-            label: wide_ptr!("Reveal"),
-            type_: DISTANCE,
-            initial: 0.125f64,
-            min: 0.0f64,
-            max: 1.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Construction"),
-            path: c"overlap".as_ptr().cast_mut(),
-            label: wide_ptr!("Overlap"),
-            type_: DISTANCE,
-            initial: 0.5f64,
-            min: 0.0f64,
-            max: 4.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Toe kick and molding"),
-            path: c"toeKick".as_ptr().cast_mut(),
-            label: wide_ptr!("Toe kick"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Toe kick and molding"),
-            path: c"toeHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Toe kick height"),
-            type_: DISTANCE,
-            initial: 4.0f64,
-            min: 0.0f64,
-            max: 24.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Toe kick and molding"),
-            path: c"toeDepth".as_ptr().cast_mut(),
-            label: wide_ptr!("Toe kick depth"),
-            type_: DISTANCE,
-            initial: 3.0f64,
-            min: 0.0f64,
-            max: 24.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Toe kick and molding"),
-            path: c"crown".as_ptr().cast_mut(),
-            label: wide_ptr!("Crown molding"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Toe kick and molding"),
-            path: c"lightRail".as_ptr().cast_mut(),
-            label: wide_ptr!("Light rail"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Toe kick and molding"),
-            path: c"baseMolding".as_ptr().cast_mut(),
-            label: wide_ptr!("Base molding"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Countertop"),
-            path: c"counterThickness".as_ptr().cast_mut(),
-            label: wide_ptr!("Thickness"),
-            type_: POSITIVE,
-            initial: 1.5f64,
-            min: 0.25f64,
-            max: 24.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Countertop"),
-            path: c"overhang".as_ptr().cast_mut(),
-            label: wide_ptr!("Overhang"),
-            type_: DISTANCE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Countertop"),
-            path: c"counterEdge".as_ptr().cast_mut(),
-            label: wide_ptr!("Edge profile"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"square=Square|eased=Eased|bevel=Beveled|bullnose=Bullnose"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Countertop"),
-            path: c"counterCorner".as_ptr().cast_mut(),
-            label: wide_ptr!("Corner treatment"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"none=Square|clipped=Clipped|rounded=Rounded"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Countertop"),
-            path: c"counterCornerWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Corner width"),
-            type_: DISTANCE,
-            initial: 2.0f64,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Countertop"),
-            path: c"backsplash".as_ptr().cast_mut(),
-            label: wide_ptr!("Backsplash"),
-            type_: CHOICE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"none=None|4in=Standard height|full=Full height"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Countertop"),
-            path: c"backsplashHeight".as_ptr().cast_mut(),
-            label: wide_ptr!("Backsplash height"),
-            type_: POSITIVE,
-            initial: 4.0f64,
-            min: 0.25f64,
-            max: 120.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.box".as_ptr().cast_mut(),
-            label: wide_ptr!("Cabinet box"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.door".as_ptr().cast_mut(),
-            label: wide_ptr!("Door"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.hardware".as_ptr().cast_mut(),
-            label: wide_ptr!("Hardware"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.countertop".as_ptr().cast_mut(),
-            label: wide_ptr!("Countertop"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.backsplash".as_ptr().cast_mut(),
-            label: wide_ptr!("Backsplash"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.sink".as_ptr().cast_mut(),
-            label: wide_ptr!("Sink"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.faucet".as_ptr().cast_mut(),
-            label: wide_ptr!("Faucet"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.glass".as_ptr().cast_mut(),
-            label: wide_ptr!("Glass"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.appliance".as_ptr().cast_mut(),
-            label: wide_ptr!("Appliance"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Materials"),
-            path: c"mat.cooktop".as_ptr().cast_mut(),
-            label: wide_ptr!("Cooktop"),
-            type_: CHOICE,
-            ..zeroed()
-        },
-    ]
-};
+const common_fields: &[Setting; 31] = &[
+    Setting {
+        page: wide_ptr!("Door and drawer styles"),
+        path: c"doorStyle".as_ptr().cast_mut(),
+        label: wide_ptr!("Door style"),
+        type_: CHOICE,
+        initial: 1.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass|open=Open"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Door and drawer styles"),
+        path: c"drawerStyle".as_ptr().cast_mut(),
+        label: wide_ptr!("Drawer style"),
+        type_: CHOICE,
+        initial: 1.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Door and drawer styles"),
+        path: c"hardware".as_ptr().cast_mut(),
+        label: wide_ptr!("Hardware"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"bar=Bar pull|knob=Knob|cup=Cup pull|none=None"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Construction"),
+        path: c"construction".as_ptr().cast_mut(),
+        label: wide_ptr!("Construction"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"framed=Framed|frameless=Frameless".as_ptr().cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Construction"),
+        path: c"overlay".as_ptr().cast_mut(),
+        label: wide_ptr!("Overlay"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"full=Full|traditional=Traditional|inset=Inset"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Construction"),
+        path: c"stile".as_ptr().cast_mut(),
+        label: wide_ptr!("Stile width"),
+        type_: POSITIVE,
+        initial: 1.5f64,
+        min: 0.5f64,
+        max: 4.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Construction"),
+        path: c"reveal".as_ptr().cast_mut(),
+        label: wide_ptr!("Reveal"),
+        type_: DISTANCE,
+        initial: 0.125f64,
+        min: 0.0f64,
+        max: 1.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Construction"),
+        path: c"overlap".as_ptr().cast_mut(),
+        label: wide_ptr!("Overlap"),
+        type_: DISTANCE,
+        initial: 0.5f64,
+        min: 0.0f64,
+        max: 4.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Toe kick and molding"),
+        path: c"toeKick".as_ptr().cast_mut(),
+        label: wide_ptr!("Toe kick"),
+        type_: CHECK_BOX,
+        initial: 1.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Toe kick and molding"),
+        path: c"toeHeight".as_ptr().cast_mut(),
+        label: wide_ptr!("Toe kick height"),
+        type_: DISTANCE,
+        initial: 4.0f64,
+        min: 0.0f64,
+        max: 24.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Toe kick and molding"),
+        path: c"toeDepth".as_ptr().cast_mut(),
+        label: wide_ptr!("Toe kick depth"),
+        type_: DISTANCE,
+        initial: 3.0f64,
+        min: 0.0f64,
+        max: 24.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Toe kick and molding"),
+        path: c"crown".as_ptr().cast_mut(),
+        label: wide_ptr!("Crown molding"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Toe kick and molding"),
+        path: c"lightRail".as_ptr().cast_mut(),
+        label: wide_ptr!("Light rail"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Toe kick and molding"),
+        path: c"baseMolding".as_ptr().cast_mut(),
+        label: wide_ptr!("Base molding"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Countertop"),
+        path: c"counterThickness".as_ptr().cast_mut(),
+        label: wide_ptr!("Thickness"),
+        type_: POSITIVE,
+        initial: 1.5f64,
+        min: 0.25f64,
+        max: 24.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Countertop"),
+        path: c"overhang".as_ptr().cast_mut(),
+        label: wide_ptr!("Overhang"),
+        type_: DISTANCE,
+        initial: 1.0f64,
+        min: 0.0f64,
+        max: 120.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Countertop"),
+        path: c"counterEdge".as_ptr().cast_mut(),
+        label: wide_ptr!("Edge profile"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"square=Square|eased=Eased|bevel=Beveled|bullnose=Bullnose"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Countertop"),
+        path: c"counterCorner".as_ptr().cast_mut(),
+        label: wide_ptr!("Corner treatment"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"none=Square|clipped=Clipped|rounded=Rounded"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Countertop"),
+        path: c"counterCornerWidth".as_ptr().cast_mut(),
+        label: wide_ptr!("Corner width"),
+        type_: DISTANCE,
+        initial: 2.0f64,
+        min: 0.0f64,
+        max: 120.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Countertop"),
+        path: c"backsplash".as_ptr().cast_mut(),
+        label: wide_ptr!("Backsplash"),
+        type_: CHOICE,
+        initial: 1.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"none=None|4in=Standard height|full=Full height"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Countertop"),
+        path: c"backsplashHeight".as_ptr().cast_mut(),
+        label: wide_ptr!("Backsplash height"),
+        type_: POSITIVE,
+        initial: 4.0f64,
+        min: 0.25f64,
+        max: 120.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.box".as_ptr().cast_mut(),
+        label: wide_ptr!("Cabinet box"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.door".as_ptr().cast_mut(),
+        label: wide_ptr!("Door"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.hardware".as_ptr().cast_mut(),
+        label: wide_ptr!("Hardware"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.countertop".as_ptr().cast_mut(),
+        label: wide_ptr!("Countertop"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.backsplash".as_ptr().cast_mut(),
+        label: wide_ptr!("Backsplash"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.sink".as_ptr().cast_mut(),
+        label: wide_ptr!("Sink"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.faucet".as_ptr().cast_mut(),
+        label: wide_ptr!("Faucet"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.glass".as_ptr().cast_mut(),
+        label: wide_ptr!("Glass"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.appliance".as_ptr().cast_mut(),
+        label: wide_ptr!("Appliance"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Materials"),
+        path: c"mat.cooktop".as_ptr().cast_mut(),
+        label: wide_ptr!("Cooktop"),
+        type_: CHOICE,
+        ..Setting::EMPTY
+    },
+];
 #[no_mangle]
 pub unsafe extern "C" fn set_cabinet_defaults(p: *mut Json, o: *mut Json) -> bool {
     let c: Cabinet = cabinet(p, o);
@@ -3538,10 +3536,10 @@ unsafe fn prepare_options(
 
 unsafe fn family_defaults() {
     category_defaults(
-        if app.variant == CAB_WALL || app.variant == CAB_WALL_FILLER {
+        if app().variant.get() == CAB_WALL || app().variant.get() == CAB_WALL_FILLER {
             c"cabinets-wall".as_ptr().cast_mut()
         } else {
-            (if app.variant == CAB_TALL || app.variant == CAB_TALL_FILLER {
+            (if app().variant.get() == CAB_TALL || app().variant.get() == CAB_TALL_FILLER {
                 c"cabinets-tall".as_ptr().cast_mut()
             } else {
                 c"cabinets-base".as_ptr().cast_mut()
@@ -4979,7 +4977,7 @@ struct FaceEditor {
     pub editable: bool,
     pub custom: bool,
 }
-static mut cabinet_sides: [*mut i8; 4] = [
+const cabinet_sides: &[*mut i8; 4] = &[
     c"front".as_ptr().cast_mut(),
     c"back".as_ptr().cast_mut(),
     c"left".as_ptr().cast_mut(),
@@ -5204,7 +5202,7 @@ unsafe fn face_show(d: *mut FaceEditor) {
     (*d).selected = clamp((*d).selected as f64, 0.0f64, (n - 1) as f64) as i32;
     let type_: *mut c_void = GetDlgItem(h, 12);
     ((SendMessageW(type_, 331u32, 0u64, 0i64) as u32) as i32);
-    face_option(type_, c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), text(get( (*d).c .props, c"sides".as_ptr().cast_mut()),  *(( &raw mut cabinet_sides  as *mut *mut i8)).offset((*d).side as isize) ), null_mut::<u16>());
+    face_option(type_, c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), text(get( (*d).c .props, c"sides".as_ptr().cast_mut()),  cabinet_sides[(*d).side as usize] ), null_mut::<u16>());
     EnableWindow(
         type_,
         ((*d).side != 0 && ((*d).editable as i32) != 0) as i32,
@@ -5652,14 +5650,14 @@ unsafe fn draw_front(
     let mut saved: i32 = 0;
     if !dc.is_null() {
         saved = SaveDC(dc);
-        theme_fill(dc, &raw mut box_, ui_palette.raised);
+        theme_fill(dc, &raw mut box_, ui_colors().raised);
         SelectObject(dc, GetStockObject(18));
         SelectObject(dc, GetStockObject(19));
-        outline_face(dc, base, ui_palette.muted, ui_palette.field);
+        outline_face(dc, base, ui_colors().muted, ui_colors().field);
         if c.toe > 0.0f64 {
             let mut toe: tagRECT = base;
             toe.top = round(y - c.toe * scale) as i32;
-            outline_face(dc, toe, ui_palette.muted, ui_palette.border);
+            outline_face(dc, toe, ui_colors().muted, ui_colors().border);
         }
     }
     let start: V = cabinet_xy(
@@ -5714,26 +5712,26 @@ unsafe fn draw_front(
                 let chosen: bool =
                     (*d).side == 0 && ((*d).editable as i32) != 0 && (*d).selected == f.row;
                 let ink: u32 = if (chosen as i32) != 0 {
-                    ui_palette.accent
+                    ui_colors().accent
                 } else {
-                    ui_palette.muted
+                    ui_colors().muted
                 };
                 let open: bool = strcmp(f.kind, c"opening".as_ptr().cast_mut()) == 0;
                 let glass: bool = strcmp(f.style, c"glass".as_ptr().cast_mut()) == 0;
                 let mut fill: u32 = if (open as i32) != 0 {
-                    ui_palette.field
+                    ui_colors().field
                 } else {
                     (if (glass as i32) != 0 {
-                        blend_color(ui_palette.field, ui_palette.accent, 0.2f64)
+                        blend_color(ui_colors().field, ui_colors().accent, 0.2f64)
                     } else {
-                        ui_palette.chrome
+                        ui_colors().chrome
                     })
                 };
                 if strcmp(f.kind, c"appliance".as_ptr().cast_mut()) == 0 {
-                    fill = ui_palette.border;
+                    fill = ui_colors().border;
                 }
                 if chosen {
-                    fill = blend_color(fill, ui_palette.accent, 0.23f64);
+                    fill = blend_color(fill, ui_colors().accent, 0.23f64);
                 }
                 outline_face(dc, r, ink, fill);
                 let cx: i32 = (r.left + r.right) / 2;
@@ -5847,7 +5845,7 @@ unsafe extern "C" fn face_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut FaceEditor);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 15] = [
+        static anchors: [DialogAnchor; 15] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_Y,
@@ -5917,12 +5915,7 @@ unsafe extern "C" fn face_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 15]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*d).layout = dialog_layout(h, &anchors);
         let mut titles: [*mut u16; 4] = [
             wide_ptr!("Front"),
             wide_ptr!("Back"),
@@ -5938,20 +5931,15 @@ unsafe extern "C" fn face_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
             }
         }
         ((SendMessageW(GetDlgItem(h, 11), 334u32, 0u64, 0i64) as u32) as i32);
-        SetWindowSubclass((*d).list, face_input as *mut c_void, 10u64, d as u64);
-        SetWindowSubclass(
-            GetDlgItem(h, 14),
-            face_input as *mut c_void,
-            14u64,
-            d as u64,
-        );
+        SetWindowSubclass((*d).list, face_input, 10u64, d as u64);
+        SetWindowSubclass(GetDlgItem(h, 14), face_input, 14u64, d as u64);
         face_show(d);
         return 1i64;
     }
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         return 1i64;
     }
     if msg == 43u32 && wp == 14u64 {
@@ -5997,7 +5985,7 @@ unsafe fn edit_faces(owner: *mut c_void, draft: *mut Json) -> bool {
     };
     let stamp: u64 = json_stamp(0u64, get(draft, c"props".as_ptr().cast_mut()));
     let ok: bool = native_dialog(
-        app.instance,
+        app().instance.get(),
         (224u16 as u64) as *mut u16,
         owner,
         face_proc,
@@ -6014,7 +6002,7 @@ unsafe fn front_editor(o: *mut Json) {
         return;
     }
     let draft: *mut Json = copy(o);
-    if edit_faces(app.main, draft) {
+    if edit_faces(app().main.get(), draft) {
         put(
             o,
             c"props".as_ptr().cast_mut(),
@@ -6218,7 +6206,7 @@ pub unsafe extern "C" fn cabinet_schedule(p: *mut Json, level: *mut i8) -> *mut 
                     },
                 );
                 let mut finish: *mut i8 = text(
-                    material_def(app.lib, p, material0),
+                    material_def(scene_library(), p, material0),
                     c"name".as_ptr().cast_mut(),
                 );
                 if (*finish) == 0 {
@@ -6343,7 +6331,7 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
             c"cab-shelf".as_ptr().cast_mut(),
             c"cab-partition".as_ptr().cast_mut(),
         ];
-        app.item = item_by_id(ITEMS[(cmd - CAB_BASE) as usize]);
+        app().item.set(item_by_id(ITEMS[(cmd - CAB_BASE) as usize]));
         start_variant(PLACE, cmd, null_mut::<Json>());
         return true;
     }
@@ -6384,10 +6372,12 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
                 }
             }
             CAB_FRONTS => {
-                front_editor(app.sel);
+                front_editor(app().sel.get());
             }
             CAB_SET_DEFAULT => {
-                if selection_count() == 1 && (set_cabinet_defaults(plan(), app.sel) as i32) != 0 {
+                if selection_count() == 1
+                    && (set_cabinet_defaults(plan(), app().sel.get()) as i32) != 0
+                {
                     changed(true);
                 } else {
                     notice(wide_ptr!(

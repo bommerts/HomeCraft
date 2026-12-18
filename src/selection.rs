@@ -309,9 +309,9 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         let mut pos: V = pt(o, c"at".as_ptr().cast_mut());
         {
             let mut i: i32 = 0;
-            'cycle10: while i < app.faces.n {
-                if (*app.faces.room.offset(i as isize)).tag == o {
-                    pos = (*app.faces.room.offset(i as isize)).label;
+            'cycle10: while i < app().faces.get().n {
+                if (*app().faces.get().room.offset(i as isize)).tag == o {
+                    pos = (*app().faces.get().room.offset(i as isize)).label;
                     break 'cycle10;
                 }
                 i += 1;
@@ -919,7 +919,7 @@ pub unsafe extern "C" fn transform_selection(
     center: V,
     reflect: bool,
 ) -> bool {
-    if (app.sel.is_null()
+    if (app().sel.get().is_null()
         || !(fpclassify(
             2,
             1,
@@ -1093,10 +1093,10 @@ pub unsafe extern "C" fn apply_transform(delta: V, angle: f64, copies: i32) -> b
     if copies == 0 {
         return transform_selection(delta, angle, center, false);
     }
-    let clip: *mut Json = app.clipboard;
-    app.clipboard = selection_clip(false);
-    if app.clipboard.is_null() {
-        app.clipboard = clip;
+    let clip: *mut Json = app().clipboard.get();
+    app().clipboard.set(selection_clip(false));
+    if app().clipboard.get().is_null() {
+        app().clipboard.set(clip);
         return false;
     }
     let mut resources: [*mut i8; 7] = [
@@ -1111,7 +1111,7 @@ pub unsafe extern "C" fn apply_transform(delta: V, angle: f64, copies: i32) -> b
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            unset(app.clipboard, resources[i as usize]);
+            unset(app().clipboard.get(), resources[i as usize]);
             i += 1;
         }
     }
@@ -1120,13 +1120,13 @@ pub unsafe extern "C" fn apply_transform(delta: V, angle: f64, copies: i32) -> b
     {
         let mut i: i32 = 0;
         while !object_group_name(i).is_null() {
-            n += count(get(app.clipboard, object_group_name(i)));
+            n += count(get(app().clipboard.get(), object_group_name(i)));
             i += 1;
         }
     }
     let mut ok: bool = (n > 0
         && n * copies <= ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32) + 1);
-    let payload: *mut i8 = encode(app.clipboard);
+    let payload: *mut i8 = encode(app().clipboard.get());
     if payload.is_null()
         || strlen(payload) * (copies as usize) > (((32u32 * 1024u32 * 1024u32) as u64) as usize)
     {
@@ -1192,18 +1192,14 @@ pub unsafe extern "C" fn apply_transform(delta: V, angle: f64, copies: i32) -> b
             i += 1;
         }
     }
-    drop(app.clipboard);
-    app.clipboard = clip;
+    drop(app().clipboard.get());
+    app().clipboard.set(clip);
     if (ok as i32) != 0 && total > 0 {
         select_one(*created.offset(0isize));
         {
             let mut i: i32 = 1;
             while i < total {
-                app.others[{
-                    let old = app.others_count;
-                    app.others_count += 1;
-                    old
-                } as usize] = *created.offset(i as isize);
+                app().add_secondary(*created.offset(i as isize));
                 i += 1;
             }
         }
@@ -1297,18 +1293,20 @@ pub unsafe extern "C" fn align_items(how: i32) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn edit_hint() -> *mut u16 {
     'cases1: {
-        match app.edit_mode {
+        match app().edit_mode.get() {
             LAYER_PICK => {
                 return wide_ptr!("Pick the source layer from an object");
             }
             LAYER_PAINT => {
-                static mut hint: [u16; 384] = [0; 384];
+                // The native status bar reads this until the next hint on its UI thread.
+                thread_local! {static BUFFER: std::cell::Cell<[u16;384]>=const {std::cell::Cell::new([0;384])};}
+                let mut hint = [0u16; 384];
                 let mut name: [u16; 256] = [0; 256];
                 wide(
                     &raw mut name as *mut u16,
                     ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    if (*(&raw mut app.picked_layer as *mut i8) as i32) != 0 {
-                        layer_display_name(&raw mut app.picked_layer as *mut i8)
+                    if (*(app().picked_layer.as_ptr().cast::<i8>()) as i32) != 0 {
+                        layer_display_name(app().picked_layer.as_ptr().cast::<i8>())
                     } else {
                         c"Default layer".as_ptr().cast_mut()
                     },
@@ -1319,7 +1317,10 @@ pub unsafe extern "C" fn edit_hint() -> *mut u16 {
                     wide_ptr!("Click objects to move them to %ls. Esc finishes"),
                     &raw mut name as *mut u16,
                 );
-                return &raw mut hint as *mut u16;
+                return BUFFER.with(|buffer| {
+                    buffer.set(hint);
+                    buffer.as_ptr().cast()
+                });
             }
             ADD_BREAK => {
                 return wide_ptr!("Click the point to insert a break");
@@ -1328,7 +1329,7 @@ pub unsafe extern "C" fn edit_hint() -> *mut u16 {
                 return wide_ptr!("Click the new center for the copy. Esc finishes");
             }
             POINT_MOVE => {
-                return if app.edit_step != 0 {
+                return if app().edit_step.get() != 0 {
                     wide_ptr!("Click the destination")
                 } else {
                     wide_ptr!("Click a reference point to move from")
@@ -1361,11 +1362,11 @@ pub unsafe extern "C" fn edit_hint() -> *mut u16 {
 #[no_mangle]
 pub unsafe extern "C" fn hover_paste(p: V, ctrl: bool, suspend: bool) {
     let snapped: V = snap_position(p, false, ctrl, suspend, false);
-    let mut delta: V = sub(snapped, middle(app.paste.box_));
-    if !ctrl && (option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
+    let mut delta: V = sub(snapped, middle(app().paste.get().box_));
+    if !ctrl && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
         let grid: f64 = clamp(
             number(
-                app.prefs,
+                app().prefs.get(),
                 c"grid".as_ptr().cast_mut(),
                 if units(plan()) >= MM {
                     (10.0f64 / 25.4f64)
@@ -1384,8 +1385,20 @@ pub unsafe extern "C" fn hover_paste(p: V, ctrl: bool, suspend: bool) {
             grid,
         );
     }
-    app.paste.delta = delta;
-    app.paste.placed = true;
+    {
+        let value = delta;
+        app().paste.update(|mut state| {
+            state.delta = value;
+            state
+        });
+    };
+    {
+        let value = true;
+        app().paste.update(|mut state| {
+            state.placed = value;
+            state
+        });
+    };
 }
 
 unsafe fn center_on_wall(w: *mut Json, p: V) {
@@ -1423,15 +1436,15 @@ unsafe fn center_on_wall(w: *mut Json, p: V) {
             }
         } else {
             if others == 0 {
-                app.sel = o;
+                app().sel.set(o);
             } else {
-                app.others[others - 1] = o;
+                app().others.as_array_of_cells()[others - 1].set(o);
             }
             others += 1;
         }
     }
     if ok && others > 0 {
-        app.others_count = (others - 1) as i32;
+        app().others_count.set((others - 1) as i32);
         let b = selection_bounds();
         if b.valid {
             let shift = target - dot(sub(middle(b), pt(w, c"a".as_ptr().cast_mut())), axis);
@@ -1439,9 +1452,11 @@ unsafe fn center_on_wall(w: *mut Json, p: V) {
             edited = true;
         }
     }
-    app.sel = first;
-    app.others_count = rest.len() as i32;
-    app.others[..rest.len()].copy_from_slice(rest);
+    app().sel.set(first);
+    app().others_count.set(rest.len() as i32);
+    for (cell, &item) in app().others.as_array_of_cells().iter().zip(rest) {
+        cell.set(item);
+    }
     edit_mode(0);
     if (edited as i32) != 0 || !ok {
         changed(ok);
@@ -1450,21 +1465,21 @@ unsafe fn center_on_wall(w: *mut Json, p: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn edit_click(p: V) -> bool {
-    let mode: i32 = app.edit_mode;
+    let mode: i32 = app().edit_mode.get();
     if mode == 0 || mode == PAN_TOOL || mode == ZOOM_REGION {
         return false;
     }
     if mode == POSITION_PASTE {
         hover_paste(
             p,
-            (app.press_keys & 8u64) != 0 || (keydown(17) as i32) != 0,
+            (app().press_keys.get() & 8u64) != 0 || (keydown(17) as i32) != 0,
             keydown(83),
         );
-        let shift: V = app.paste.delta;
+        let shift: V = app().paste.get().delta;
         edit_mode(0);
-        if !app.clipboard.is_null() {
+        if !app().clipboard.get().is_null() {
             snprintf(
-                &raw mut app.action as *mut i8,
+                app().action.as_ptr().cast::<i8>(),
                 size_of::<[i8; 128]>(),
                 c"Paste".as_ptr().cast_mut(),
             );
@@ -1477,7 +1492,7 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
     if mode == LAYER_PICK {
         if !o.is_null() {
             snprintf(
-                &raw mut app.picked_layer as *mut i8,
+                app().picked_layer.as_ptr().cast::<i8>(),
                 size_of::<[i8; 512]>(),
                 c"%s".as_ptr().cast_mut(),
                 object_layer(plan(), o, default_layer(o)),
@@ -1488,15 +1503,15 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
     }
     if mode == LAYER_PAINT {
         if !o.is_null() && !item_locked(o) {
-            let dest: *mut i8 = if (*(&raw mut app.picked_layer as *mut i8) as i32) != 0 {
-                (&raw mut app.picked_layer as *mut i8)
+            let dest: *mut i8 = if (*(app().picked_layer.as_ptr().cast::<i8>()) as i32) != 0 {
+                (app().picked_layer.as_ptr().cast::<i8>())
             } else {
                 default_layer(o)
             };
             if strcmp(object_layer(plan(), o, default_layer(o)), dest) == 0 {
                 return true;
             }
-            assign_layer(o, &raw mut app.picked_layer as *mut i8);
+            assign_layer(o, app().picked_layer.as_ptr().cast::<i8>());
             clear_locked_selection();
             changed(true);
         }
@@ -1512,7 +1527,7 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
     }
     if mode == ADD_BREAK {
         if o.is_null() {
-            o = app.sel;
+            o = app().sel.get();
         }
         if o.is_null()
             || (item_locked(o) as i32) != 0
@@ -1579,13 +1594,18 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
             unset(o, c"box".as_ptr().cast_mut());
         }
     } else if mode == POINT_MOVE {
-        if app.edit_step == 0 {
-            app.edit_start = p;
-            app.edit_step = 1;
+        if app().edit_step.get() == 0 {
+            app().edit_start.set(p);
+            app().edit_step.set(1);
             update_ui();
             return true;
         }
-        ok = transform_selection(sub(p, app.edit_start), 0.0f64, v(0.0f64, 0.0f64), false);
+        ok = transform_selection(
+            sub(p, app().edit_start.get()),
+            0.0f64,
+            v(0.0f64, 0.0f64),
+            false,
+        );
     } else {
         if get(o, c"a".as_ptr().cast_mut()).is_null() || get(o, c"b".as_ptr().cast_mut()).is_null()
         {
@@ -1593,13 +1613,13 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
                 p,
                 24.0f64 / tool_zoom(),
                 if mode == PARALLEL_ITEM {
-                    app.sel
+                    app().sel.get()
                 } else {
                     null_mut::<Json>()
                 },
             );
         }
-        if o.is_null() || (mode == PARALLEL_ITEM && o == app.sel) {
+        if o.is_null() || (mode == PARALLEL_ITEM && o == app().sel.get()) {
             return true;
         }
         let a: V = pt(o, c"a".as_ptr().cast_mut());
@@ -1610,11 +1630,11 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
         if mode == REFLECT_ITEM {
             ok = transform_selection(v(0.0f64, 0.0f64), theta, a, true);
         } else if mode == PARALLEL_ITEM {
-            let u: V = vec(app.sel);
-            let r: f64 = if !get(app.sel, c"a".as_ptr().cast_mut()).is_null() {
+            let u: V = vec(app().sel.get());
+            let r: f64 = if !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null() {
                 atan2(u.y, u.x)
             } else {
-                num(app.sel, c"rotation".as_ptr().cast_mut())
+                num(app().sel.get(), c"rotation".as_ptr().cast_mut())
             };
             let turn: f64 = (theta - r)
                 + floor((r - theta) / (3.141592653589793f64 / 2.0f64) + 0.5f64)
@@ -1834,12 +1854,12 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
                     return true;
                 }
                 let next_hit: *mut Json = pick_next(
-                    if (app.have_click as i32) != 0 {
-                        app.last_click
+                    if (app().have_click.get() as i32) != 0 {
+                        app().last_click.get()
                     } else {
-                        app.mouse
+                        app().mouse.get()
                     },
-                    app.sel,
+                    app().sel.get(),
                 );
                 if !next_hit.is_null() {
                     select_one(next_hit);
@@ -1887,9 +1907,9 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
                 break 'cases1;
             }
             TRANSFORM => {
-                if !app.sel.is_null()
+                if !app().sel.get().is_null()
                     && (selection_count() > 1
-                        || app.sel != get(plan(), c"foundation".as_ptr().cast_mut()))
+                        || app().sel.get() != get(plan(), c"foundation".as_ptr().cast_mut()))
                 {
                     transform_dialog();
                 }
@@ -1907,29 +1927,29 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
                 }
             }
             PASTE_HOLD => {
-                if app.edit_mode == POSITION_PASTE {
+                if app().edit_mode.get() == POSITION_PASTE {
                     edit_mode(0);
                 }
-                if !app.clipboard.is_null() {
+                if !app().clipboard.get().is_null() {
                     changed(paste_selection(v(0.0f64, 0.0f64)));
                 }
             }
             MULTIPLE_COPY | COPY_POSITION => {
-                if !app.sel.is_null() {
-                    let next: i32 = if app.copy_mode == cmd { 0 } else { cmd };
+                if !app().sel.get().is_null() {
+                    let next: i32 = if app().copy_mode.get() == cmd { 0 } else { cmd };
                     set_tool(SELECT_TOOL);
-                    app.copy_mode = next;
+                    app().copy_mode.set(next);
                     update_ui();
                     redraw();
                 }
             }
             POSITION_PASTE => {
-                if !app.clipboard.is_null() {
+                if !app().clipboard.get().is_null() {
                     edit_mode(POSITION_PASTE);
                 }
             }
             POINT_MOVE | CENTER_ITEM | PARALLEL_ITEM | REFLECT_ITEM | ADD_BREAK => {
-                if !app.sel.is_null() || cmd == ADD_BREAK {
+                if !app().sel.get().is_null() || cmd == ADD_BREAK {
                     edit_mode(cmd);
                 }
             }
@@ -2044,16 +2064,16 @@ pub unsafe extern "C" fn ring_grip(pts: *mut Json, q: V) -> i32 {
     if count(pts) == 0 {
         return 0;
     }
-    let spacing: i32 = if !run_info(app.sel).is_null() {
+    let spacing: i32 = if !run_info(app().sel.get()).is_null() {
         36
     } else {
-        (if (site_is_path(app.sel) as i32) != 0 {
+        (if (site_is_path(app().sel.get()) as i32) != 0 {
             28
         } else {
             22
         })
     };
-    let open: bool = open_edit_path(app.sel);
+    let open: bool = open_edit_path(app().sel.get());
     {
         let mut mid: i32 = 0;
         while mid < 2 {
@@ -2071,24 +2091,24 @@ pub unsafe extern "C" fn ring_grip(pts: *mut Json, q: V) -> i32 {
                         }
                         if mid != 0
                             && ((is(
-                                app.sel,
+                                app().sel.get(),
                                 c"kind".as_ptr().cast_mut(),
                                 c"arc".as_ptr().cast_mut(),
                             ) as i32)
                                 != 0
                                 || (is(
-                                    app.sel,
+                                    app().sel.get(),
                                     c"kind".as_ptr().cast_mut(),
                                     c"line".as_ptr().cast_mut(),
                                 ) as i32)
                                     != 0
                                 || (is(
-                                    app.sel,
+                                    app().sel.get(),
                                     c"kind".as_ptr().cast_mut(),
                                     c"spline".as_ptr().cast_mut(),
                                 ) as i32)
                                     != 0)
-                            && (cad_selected(app.sel) as i32) != 0
+                            && (cad_selected(app().sel.get()) as i32) != 0
                         {
                             {
                                 i += 1;
@@ -2133,7 +2153,7 @@ pub unsafe extern "C" fn edit_ring_vertex(o: *mut Json, handle: i32, dest: V) ->
         return false;
     }
     if !run_info(o).is_null() {
-        return edit_run_handle(o, handle, app.start, dest, app.drag_ctrl);
+        return edit_run_handle(o, handle, app().start.get(), dest, app().drag_ctrl.get());
     }
     let edited: *mut Json = copy(pts);
     if split {
@@ -2322,9 +2342,9 @@ pub unsafe extern "C" fn roof_edge(w: *mut Json, offset: f64, outside: *mut V) -
     }
     {
         let mut i: i32 = 0;
-        'cycle1: while i < app.faces.edges {
+        'cycle1: while i < app().faces.get().edges {
             {
-                let e: Stretch = *app.faces.edge.offset(i as isize);
+                let e: Stretch = *app().faces.get().edge.offset(i as isize);
                 if e.wall != w {
                     {
                         i += 1;
@@ -2341,9 +2361,13 @@ pub unsafe extern "C" fn roof_edge(w: *mut Json, offset: f64, outside: *mut V) -
                     }
                 }
                 let left: bool = e.left >= 0
-                    && (building_room(plan(), app.faces.room.offset(e.left as isize)) as i32) != 0;
+                    && (building_room(plan(), app().faces.get().room.offset(e.left as isize))
+                        as i32)
+                        != 0;
                 let right: bool = e.right >= 0
-                    && (building_room(plan(), app.faces.room.offset(e.right as isize)) as i32) != 0;
+                    && (building_room(plan(), app().faces.get().room.offset(e.right as isize))
+                        as i32)
+                        != 0;
                 if (left as i32) != (right as i32) {
                     if !outside.is_null() {
                         (*outside) = mul(
@@ -2361,7 +2385,7 @@ pub unsafe extern "C" fn roof_edge(w: *mut Json, offset: f64, outside: *mut V) -
 }
 
 unsafe fn describe(o: *mut Json) -> Subject {
-    let group: *mut i8 = if o == app.preview_member {
+    let group: *mut i8 = if o == app().preview_member.get() {
         c"framingMembers".as_ptr().cast_mut()
     } else {
         entity_group(plan(), o)
@@ -2428,11 +2452,11 @@ unsafe fn compatible(types: *mut Json, kind: *mut i8) -> bool {
 
 unsafe fn paint_action(a: *mut EditAction) -> bool {
     let cmd: i32 = (*a).cmd;
-    if app.tool != PAINT_TOOL || app.variant == PAINT_PICK {
+    if app().tool.get() != PAINT_TOOL || app().variant.get() == PAINT_PICK {
         return false;
     }
-    let opts: *mut Json = get(app.prefs, c"materials".as_ptr().cast_mut());
-    let adjust: bool = app.variant == PAINT_EDIT;
+    let opts: *mut Json = get(app().prefs.get(), c"materials".as_ptr().cast_mut());
+    let adjust: bool = app().variant.get() == PAINT_EDIT;
     if cmd >= MAT_COMPONENT && cmd <= MAT_WHOLE {
         const SCOPES: [*mut i8; 5] = [
             c"component".as_ptr().cast_mut(),
@@ -2482,7 +2506,7 @@ unsafe fn paint_action(a: *mut EditAction) -> bool {
 unsafe fn edit_visible(a: *mut EditAction, subjects: *mut Subject, n: i32) -> bool {
     let cmd: i32 = (*a).cmd;
     let p: *mut Json = plan();
-    let first: *mut Json = app.sel;
+    let first: *mut Json = app().sel.get();
     let types: *mut Json = get((*a).definition, c"types".as_ptr().cast_mut());
     if flag((*a).definition, c"empty".as_ptr().cast_mut()) {
         return paint_action(a);
@@ -2501,11 +2525,12 @@ unsafe fn edit_visible(a: *mut EditAction, subjects: *mut Subject, n: i32) -> bo
             }
         }
     }
-    (*a).checked = app.edit_mode == cmd || app.variant == cmd || app.copy_mode == cmd;
+    (*a).checked =
+        app().edit_mode.get() == cmd || app().variant.get() == cmd || app().copy_mode.get() == cmd;
     'cases2: {
         match cmd {
             PASTE_HOLD => {
-                (*a).enabled = (app.clipboard != (null_mut::<c_void>() as *mut Json));
+                (*a).enabled = (app().clipboard.get() != (null_mut::<c_void>() as *mut Json));
                 return true;
             }
             ADD_BREAK | PARALLEL_ITEM | POINT_MOVE | CENTER_ITEM | COPY_POSITION
@@ -2656,7 +2681,7 @@ unsafe fn edit_visible(a: *mut EditAction, subjects: *mut Subject, n: i32) -> bo
             }
             MOLD_ROOM_PATH => {
                 return !(strcmp(
-                    room_kind(app.lib, p, first),
+                    room_kind(scene_library(), p, first),
                     c"exterior".as_ptr().cast_mut(),
                 ) == 0);
             }
@@ -2886,14 +2911,22 @@ unsafe fn edit_visible(a: *mut EditAction, subjects: *mut Subject, n: i32) -> bo
             }
             WALK_KEY_ADD => {
                 (*a).enabled = !item_locked(first);
-                (*a).checked = app.variant == cmd
-                    && (is(app.tool_options, c"id".as_ptr().cast_mut(), id(first)) as i32) != 0;
+                (*a).checked = app().variant.get() == cmd
+                    && (is(
+                        app().tool_options.get(),
+                        c"id".as_ptr().cast_mut(),
+                        id(first),
+                    ) as i32)
+                        != 0;
                 return true;
             }
             WALK_KEY_DELETE => {
                 (*a).enabled = !item_locked(first)
                     && count(get(
-                        at(get(first, c"points".as_ptr().cast_mut()), app.picked_frame),
+                        at(
+                            get(first, c"points".as_ptr().cast_mut()),
+                            app().picked_frame.get(),
+                        ),
                         c"key".as_ptr().cast_mut(),
                     )) > 0;
                 return true;
@@ -3073,7 +3106,7 @@ pub unsafe extern "C" fn edit_actions(out: *mut EditAction, capacity: i32) -> i3
     }
     let mut total: i32 = 0;
     let n: i32 = selection_count();
-    if n == 0 && app.tool != PAINT_TOOL {
+    if n == 0 && app().tool.get() != PAINT_TOOL {
         return 0;
     }
     let subjects: *mut Subject = ((if n != 0 {
@@ -3088,12 +3121,12 @@ pub unsafe extern "C" fn edit_actions(out: *mut EditAction, capacity: i32) -> i3
             i += 1;
         }
     }
-    let view: *mut i8 = if app.view == PLAN_VIEW {
+    let view: *mut i8 = if app().view.get() == PLAN_VIEW {
         c"plan".as_ptr().cast_mut()
     } else {
         c"3d".as_ptr().cast_mut()
     };
-    let defs: *mut Json = get(app.lib.data, c"editBar".as_ptr().cast_mut());
+    let defs: *mut Json = get(scene_library().data, c"editBar".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         'cycle2: while i < count(defs) {
@@ -3171,7 +3204,11 @@ unsafe fn rotate_grip(w: *mut Json, mid: V) -> V {
     let reach: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 18.0f64 / zoom;
     let home: V = sub(mid, mul(normal, reach));
     let mut pick0: V = home;
-    if !option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) {
+    if !option(
+        app().prefs.get(),
+        c"temporaryDimensions".as_ptr().cast_mut(),
+        true,
+    ) {
         return home;
     }
     let mut dims: [Clearance; 8] = [Clearance::default(); 8];
@@ -3386,7 +3423,7 @@ unsafe fn drag_stair(o: *mut Json, grip: i32, dest: V, ctrl: bool, shift: bool) 
         let center: V = add(origin, rotate(middle(h.local), angle));
         let delta: f64 = grip_angle(
             center,
-            app.start,
+            app().start.get(),
             dest,
             (ctrl as i32) != 0 || (shift as i32) != 0,
             false,
@@ -3514,11 +3551,11 @@ unsafe fn drag_stair(o: *mut Json, grip: i32, dest: V, ctrl: bool, shift: bool) 
 #[no_mangle]
 pub unsafe extern "C" fn plan_grips() -> PlanGrips {
     let mut g: PlanGrips = PlanGrips::default();
-    let o: *mut Json = app.sel;
+    let o: *mut Json = app().sel.get();
     if o.is_null()
-        || (app.printing as i32) != 0
-        || app.tool != SELECT_TOOL
-        || app.edit_mode != 0
+        || (app().printing.get() as i32) != 0
+        || app().tool.get() != SELECT_TOOL
+        || app().edit_mode.get() != 0
         || (selection_count() == 1 && o == get(plan(), c"foundation".as_ptr().cast_mut()))
     {
         return g;
@@ -3984,7 +4021,7 @@ pub unsafe extern "C" fn grip_cursor(g: *mut PlanGrips, code: i32) -> *mut u16 {
         if code < DIM_GAP_GRIP {
             return (32649u16 as u64) as *mut u16;
         }
-        let mut axis: V = dim_axis(app.sel);
+        let mut axis: V = dim_axis(app().sel.get());
         if code < DIM_EXTEND_LOW {
             axis = perp(axis);
         }
@@ -4052,7 +4089,8 @@ pub unsafe extern "C" fn grip_cursor(g: *mut PlanGrips, code: i32) -> *mut u16 {
 
 #[no_mangle]
 pub unsafe extern "C" fn snap_rotation(angle: f64, ctrl: bool, shift: bool) -> f64 {
-    if (ctrl as i32) != 0 || (!shift && !option(app.prefs, c"angleSnaps".as_ptr().cast_mut(), true))
+    if (ctrl as i32) != 0
+        || (!shift && !option(app().prefs.get(), c"angleSnaps".as_ptr().cast_mut(), true))
     {
         return remainder(angle, 2.0f64 * 3.141592653589793f64);
     }
@@ -4060,7 +4098,7 @@ pub unsafe extern "C" fn snap_rotation(angle: f64, ctrl: bool, shift: bool) -> f
         45.0f64
     } else {
         clamp(
-            number(app.prefs, c"angleStep".as_ptr().cast_mut(), 15.0f64),
+            number(app().prefs.get(), c"angleStep".as_ptr().cast_mut(), 15.0f64),
             0.01f64,
             180.0f64,
         )
@@ -4170,7 +4208,7 @@ pub unsafe extern "C" fn drag_shape(
         return false;
     }
     if !get(o, c"src".as_ptr().cast_mut()).is_null() && !cad_source_data(plan(), o).is_null() {
-        return resize_import(o, grip, app.start, dest, shift);
+        return resize_import(o, grip, app().start.get(), dest, shift);
     }
     if grip == GRIP_ROTATE
         && !get(o, c"def".as_ptr().cast_mut()).is_null()
@@ -4178,7 +4216,7 @@ pub unsafe extern "C" fn drag_shape(
     {
         let angle: f64 = grip_angle(
             pt(o, c"at".as_ptr().cast_mut()),
-            app.start,
+            app().start.get(),
             dest,
             ctrl,
             shift,
@@ -4198,7 +4236,7 @@ pub unsafe extern "C" fn drag_shape(
         return true;
     }
     if grip == GRIP_SITE_GATE {
-        return drag_gate(o, app.start, dest);
+        return drag_gate(o, app().start.get(), dest);
     }
     if grip == GRIP_SITE_RADIUS
         && !get(o, c"c".as_ptr().cast_mut()).is_null()

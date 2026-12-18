@@ -18,7 +18,7 @@ const SOLID: u8 = 1;
 const GROWN: u8 = 2;
 
 /// How far a shadow moves per inch of height, and the ground it falls on.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Sun {
     offset: V,
     grade: f64,
@@ -158,10 +158,9 @@ struct HeightMap<'a> {
 
 impl<'a> HeightMap<'a> {
     /// # Safety
-    /// `m` must be null or a map whose `height_map` is null or holds
+    /// `m` must be a map whose `height_map` is null or holds
     /// `width * height` heights, unchanged for `'a`.
-    unsafe fn from_raw(m: *const SunMap) -> Option<Self> {
-        let m = m.as_ref()?;
+    unsafe fn from_raw(m: &'a SunMap) -> Option<Self> {
         if m.height_map.is_null() {
             return None;
         }
@@ -171,13 +170,22 @@ impl<'a> HeightMap<'a> {
             width: usize::try_from(m.width).ok()?,
             height: usize::try_from(m.height).ok()?,
         };
+        let len = grid.width.checked_mul(grid.height)?;
+        if len == 0
+            || len > CELL_LIMIT as usize
+            || !grid.cell.is_finite()
+            || grid.cell <= 0.
+            || !m.height_map.is_aligned()
+        {
+            return None;
+        }
         Some(HeightMap {
             sun: Sun {
                 offset: m.offset,
                 grade: m.grade,
             },
             grid,
-            heights: core::slice::from_raw_parts(m.height_map, grid.cells()),
+            heights: core::slice::from_raw_parts(m.height_map, len),
         })
     }
 
@@ -360,35 +368,71 @@ unsafe fn each_face<F: FnMut([V3; 3])>(scene: &mut Scene, camera: *mut Json, mut
     scene.user = null_mut();
 }
 
+/// Rust consumers own the storage while sampling a map or tracing its outline.
+#[derive(Default)]
+pub(crate) struct ShadowMap {
+    sun: Sun,
+    grid: Option<Grid>,
+    heights: Vec<f32>,
+}
+
+impl ShadowMap {
+    fn view(&self) -> Option<HeightMap<'_>> {
+        Some(HeightMap {
+            sun: self.sun,
+            grid: self.grid?,
+            heights: &self.heights,
+        })
+    }
+
+    pub(crate) fn shade(&self) -> SunShade<'_> {
+        SunShade::from_map(self.view())
+    }
+
+    // Only the native export needs a CRT allocation.
+    fn into_native(self) -> SunMap {
+        let mut out = SunMap {
+            offset: self.sun.offset,
+            grade: self.sun.grade,
+            ..Default::default()
+        };
+        if let Some(grid) = self.grid {
+            out.origin = grid.origin;
+            out.width = grid.width as i32;
+            out.height = grid.height as i32;
+            out.cell = grid.cell;
+            // SAFETY: resize returns a fresh block of the requested size or
+            // aborts. The Rust vector stays live through this last copy.
+            unsafe {
+                out.height_map =
+                    resize(null_mut(), std::mem::size_of_val(self.heights.as_slice())).cast();
+                out.height_map
+                    .copy_from_nonoverlapping(self.heights.as_ptr(), self.heights.len());
+            }
+        }
+        out
+    }
+}
+
 /// # Safety
-/// The plan must be live, the camera live or null, and `out` writable. This
-/// overwrites `out` without releasing an older map.
-#[no_mangle]
-pub unsafe extern "C" fn sun_map(
+/// The drawing and camera (if present) must remain live for both scene visits.
+pub(crate) unsafe fn build_shadow_map(
     p: *mut Json,
     camera: *mut Json,
     direction: V3,
     plan_only: bool,
-    out: *mut SunMap,
-) -> bool {
-    out.write(SunMap::default());
+) -> ShadowMap {
     let lowest = if plan_only { 3.0 } else { 1.0 };
     if direction.y <= sin((lowest * std::f64::consts::PI) / 180.0) {
-        return false;
+        return ShadowMap::default();
     }
     let sun = Sun {
         offset: v(direction.x / direction.y, direction.z / direction.y),
         grade: grade_height(p),
     };
-    let mut map = SunMap {
-        offset: sun.offset,
-        grade: sun.grade,
-        ..Default::default()
-    };
-    out.write(map);
     let view = PlanRef::from_raw(camera);
     let mut scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: p,
         ceilings: !plan_only && view.is(c"view", c"camera"),
         glass: Triangle::new(ignore_glass),
@@ -406,28 +450,42 @@ pub unsafe extern "C" fn sun_map(
         }
     });
     if !bounds.valid {
-        return false;
+        return ShadowMap {
+            sun,
+            ..Default::default()
+        };
     }
     let grid = Grid::covering(&bounds, plan_only);
-    let n = grid.cells();
-    // `sun_map_drop` releases this with the CRT, so it cannot be a Vec.
-    let heights = resize(null_mut(), n * size_of::<f32>()).cast::<f32>();
-    for i in 0..n {
-        heights.add(i).write(f32::MIN);
-    }
-    // SAFETY: all `n` heights are set, and nothing else can reach them until
-    // the map is published below.
-    let cells = core::slice::from_raw_parts_mut(heights, n);
+    let mut heights = vec![f32::MIN; grid.cells()];
     each_face(&mut scene, camera, |face| {
-        draw_face(sun, grid, cells, face);
+        draw_face(sun, grid, &mut heights, face)
     });
-    map.origin = grid.origin;
-    map.cell = grid.cell;
-    map.width = grid.width as i32;
-    map.height = grid.height as i32;
-    map.height_map = heights;
-    out.write(map);
-    true
+    ShadowMap {
+        sun,
+        grid: Some(grid),
+        heights,
+    }
+}
+
+/// # Safety
+/// The plan must be live, the camera live or null, and the output writable.
+/// This overwrites the output without releasing an older allocation.
+#[no_mangle]
+pub unsafe extern "C" fn sun_map(
+    p: *mut Json,
+    camera: *mut Json,
+    direction: V3,
+    plan_only: bool,
+    out: *mut SunMap,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let result = unsafe { build_shadow_map(p, camera, direction, plan_only) }.into_native();
+    unsafe {
+        out.write(result);
+    }
+    !result.height_map.is_null()
 }
 
 /// # Safety
@@ -451,11 +509,15 @@ impl<'a> SunShade<'a> {
     /// The height buffer must be absent or initialized for the map dimensions
     /// and remain allocated and unchanged for the whole borrow.
     pub(crate) unsafe fn new(source: &'a SunMap) -> Self {
-        let map = HeightMap::from_raw(source);
+        Self::from_map(unsafe { HeightMap::from_raw(source) })
+    }
+
+    fn from_map(map: Option<HeightMap<'a>>) -> Self {
+        let cell = map.map_or(1., |view| view.grid.cell);
         Self {
             map,
-            scale: 1.0 / source.cell,
-            bias: fmax(0.35, source.cell * 1.45),
+            scale: 1. / cell,
+            bias: fmax(0.35, cell * 1.45),
         }
     }
 
@@ -518,12 +580,11 @@ pub unsafe extern "C" fn shadow_loops(p: *mut Json, angle: *mut Json) -> *mut Js
     let s = settings(p);
     let north = PlanRef::from_raw(s).num(c"northAngle");
     let direction = sun_vector(solar_at(s, angle), north);
-    let mut map = SunMap::default();
-    if !sun_map(p, null_mut(), direction, true, &raw mut map) {
+    let map = build_shadow_map(p, null_mut(), direction, true);
+    let Some(view) = map.view() else {
         return node(ARRAY);
-    }
-    let rings = HeightMap::from_raw(&raw const map).and_then(|map| map.outlines());
-    sun_map_drop(&raw mut map);
+    };
+    let rings = view.outlines();
     rings.map_or(null_mut(), |rings| ring_list(&rings))
 }
 

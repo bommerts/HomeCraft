@@ -68,11 +68,14 @@ pub unsafe extern "C" fn preview_reset(p: *mut SpecPreview) {
 }
 
 unsafe fn room_section(model: *mut Json, rooms: *mut Faces, index: i32) -> RoomSection {
-    let l: *mut Json = at(get(model, c"levels".as_ptr().cast_mut()), app.level);
-    let above: *mut Json = at(get(model, c"levels".as_ptr().cast_mut()), app.level + 1);
+    let l: *mut Json = at(get(model, c"levels".as_ptr().cast_mut()), app().level.get());
+    let above: *mut Json = at(
+        get(model, c"levels".as_ptr().cast_mut()),
+        app().level.get() + 1,
+    );
     let t: *mut Json = (*(*rooms).room.offset(index as isize)).tag;
     let c: *mut Json = get(t, c"ceiling".as_ptr().cast_mut());
-    let kind: *mut i8 = room_kind(app.lib, model, t);
+    let kind: *mut i8 = room_kind(scene_library(), model, t);
     let type_: *mut i8 = if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
         || strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
     {
@@ -82,7 +85,7 @@ unsafe fn room_section(model: *mut Json, rooms: *mut Faces, index: i32) -> RoomS
     };
     let mut d: RoomSection = RoomSection {
         valid: true,
-        below: app.level > 0,
+        below: app().level.get() > 0,
         above: (above != (null_mut::<c_void>() as *mut Json)),
         base: num(l, c"elevation".as_ptr().cast_mut()),
         floor: room_floor_offset(t),
@@ -116,7 +119,7 @@ unsafe fn room_section(model: *mut Json, rooms: *mut Faces, index: i32) -> RoomS
         4.0f64
     };
     d.upper = num(above, c"elevation".as_ptr().cast_mut()) - d.base;
-    d.peak = ceiling_peak(app.lib, model, app.level, rooms, index);
+    d.peak = ceiling_peak(scene_library(), model, app().level.get(), rooms, index);
     if d.peak > 0.0f64 {
         d.ceiling = fmin(d.peak, d.ceiling);
     } else {
@@ -138,7 +141,7 @@ unsafe fn include_rooms(ids: *mut Json, p: *mut SpecPreview) {
             {
                 let r: *mut Room = rooms.room.offset(i as isize);
                 if ((*r).tag.is_null() || get(ids, id((*r).tag)).is_null())
-                    && !room_selected(room_at(&raw mut app.faces, (*r).label))
+                    && !room_selected(room_at(app().faces.as_ptr(), (*r).label))
                 {
                     {
                         i += 1;
@@ -337,7 +340,7 @@ pub unsafe extern "C" fn preview_model(p: *mut SpecPreview, model: *mut Json) ->
                                 model,
                                 child,
                                 c"walls".as_ptr().cast_mut(),
-                                exterior_finish(app.lib, plan(), &raw mut app.faces),
+                                exterior_finish(scene_library(), plan(), app().faces.as_ptr()),
                             );
                         }
                     }
@@ -403,7 +406,7 @@ pub unsafe extern "C" fn preview_model(p: *mut SpecPreview, model: *mut Json) ->
 unsafe fn measure_model(p: *mut SpecPreview) -> bool {
     let model: *mut Json = (*p).plan;
     let mut s: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: model,
         triangle: Triangle::new(measure_preview),
         user: p as *mut c_void,
@@ -430,39 +433,39 @@ unsafe fn measure_model(p: *mut SpecPreview) -> bool {
 }
 
 unsafe fn paint_plan(p: *mut SpecPreview, dc: *mut c_void, r: tagRECT) {
-    app.view = PLAN_VIEW;
-    app.ghost = {
+    app().view.set(PLAN_VIEW);
+    app().ghost.set({
         let value = {
             let value = false;
-            app.tiled = value;
+            app().tiled.set(value);
             value
         };
-        app.above = value;
+        app().above.set(value);
         value
-    };
-    app.tool = SELECT_TOOL;
-    app.thin_lines = !(*p).weights;
-    app.faces = detect(plan(), level_id());
+    });
+    app().tool.set(SELECT_TOOL);
+    app().thin_lines.set(!(*p).weights);
+    app().faces.set(detect(plan(), level_id()));
     let extent: V = sub((*p).flat.hi, (*p).flat.lo);
-    app.zoom = clamp(
+    app().zoom.set(clamp(
         fmin(
-            (app.width as f64) / fmax(4.0f64, extent.x),
-            (app.height as f64) / fmax(4.0f64, extent.y),
+            (app().width.get() as f64) / fmax(4.0f64, extent.x),
+            (app().height.get() as f64) / fmax(4.0f64, extent.y),
         ) * 0.75f64
             * (*p).scale,
         0.001f64,
         2000.0f64,
-    );
-    app.center = sub(
+    ));
+    app().center.set(sub(
         mul(add((*p).flat.hi, (*p).flat.lo), 0.5f64),
-        mul((*p).pan, 1.0f64 / app.zoom),
-    );
+        mul((*p).pan, 1.0f64 / app().zoom.get()),
+    ));
     let saved: i32 = SaveDC(dc);
     IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
     OffsetViewportOrgEx(dc, r.left, r.top, null_mut::<tagPOINT>());
     render_plan(dc);
     RestoreDC(dc, saved);
-    free_faces(&raw mut app.faces);
+    free_faces(app().faces.as_ptr());
 }
 
 unsafe fn band(dc: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32, color0: u32) {
@@ -564,9 +567,9 @@ unsafe fn paint_room_section(p: *mut SpecPreview, dc: *mut c_void, mut r: tagREC
     if saved == 0 {
         return false;
     }
-    let mut bg: u32 = ui_palette.field;
-    let mut ink: u32 = ui_palette.text;
-    let mut mark: u32 = ui_palette.accent;
+    let mut bg: u32 = ui_colors().field;
+    let mut ink: u32 = ui_colors().text;
+    let mut mark: u32 = ui_colors().accent;
     if bg == ink {
         bg = GetSysColor(5);
         ink = GetSysColor(8);
@@ -605,8 +608,8 @@ unsafe fn paint_room_section(p: *mut SpecPreview, dc: *mut c_void, mut r: tagREC
     SetTextColor(dc, ink);
     let mut lf: tagLOGFONTW = tagLOGFONTW::default();
     GetObjectW(
-        if !app.font.is_null() {
-            app.font
+        if !app().font.get().is_null() {
+            app().font.get()
         } else {
             GetStockObject(17)
         },
@@ -841,41 +844,60 @@ pub unsafe extern "C" fn preview_paint(p: *mut SpecPreview, dc: *mut c_void, r: 
     if !(*p).flat.valid {
         return false;
     }
-    let saved: *mut App = (resize(null_mut::<c_void>(), size_of::<App>()) as *mut App);
-    (*saved) = app;
+    let saved = EditorSnapshot::save();
     select_one(null_mut::<Json>());
-    app.doc.plan = (*p).plan;
-    app.doc.terrain_cache = null_mut::<TerrainCache>();
-    app.doc.schedule_cache = null_mut::<Json>();
-    app.printing = true;
-    app.width = w;
-    app.height = h;
-    app.monochrome = (*p).monochrome;
-    app.lens = null_mut::<Json>();
-    app.render_preview = null_mut::<Json>();
-    app.preview_hosts = (*p).hosts;
-    app.mep_xray = false;
+    {
+        let value = (*p).plan;
+        app().doc.update(|mut state| {
+            state.plan = value;
+            state
+        });
+    };
+    {
+        let value = null_mut::<TerrainCache>();
+        app().doc.update(|mut state| {
+            state.terrain_cache = value;
+            state
+        });
+    };
+    {
+        let value = null_mut::<Json>();
+        app().doc.update(|mut state| {
+            state.schedule_cache = value;
+            state
+        });
+    };
+    app().printing.set(true);
+    app().width.set(w);
+    app().height.set(h);
+    app().monochrome.set((*p).monochrome);
+    app().lens.set(null_mut::<Json>());
+    app().render_preview.set(null_mut::<Json>());
+    app().preview_hosts.set((*p).hosts);
+    app().mep_xray.set(false);
     let mut rendered: bool = false;
     if ((*p).ground.valid as i32) != 0 && (*p).technique != 3 {
-        app.view = if ((*p).frame as i32) != 0 {
+        app().view.set(if ((*p).frame as i32) != 0 {
             FRAME_VIEW
         } else {
             ORBIT_VIEW
-        };
-        app.yaw = (*p).yaw;
-        app.pitch = (*p).pitch;
-        app.fov = 35.0f64;
-        app.target = mul(add((*p).ground.lo, (*p).ground.hi), 0.5f64);
-        app.eye = ((*p).low + (*p).high) * 0.5f64;
+        });
+        app().yaw.set((*p).yaw);
+        app().pitch.set((*p).pitch);
+        app().fov.set(35.0f64);
+        app()
+            .target
+            .set(mul(add((*p).ground.lo, (*p).ground.hi), 0.5f64));
+        app().eye.set(((*p).low + (*p).high) * 0.5f64);
         let radius: f64 =
             0.5f64 * hypot(dist((*p).ground.hi, (*p).ground.lo), (*p).high - (*p).low);
-        app.distance = fmax(
+        app().distance.set(fmax(
             2.5f64,
             (radius * 3.55f64 * fmax(1.0f64, (h as f64) / (w as f64))) / (*p).scale,
-        );
+        ));
         let opts: *mut Json = {
             let value = node(OBJECT);
-            app.render_preview = value;
+            app().render_preview.set(value);
             value
         };
         setstr(
@@ -900,13 +922,12 @@ pub unsafe extern "C" fn preview_paint(p: *mut SpecPreview, dc: *mut c_void, r: 
         setbool(opts, c"reflections".as_ptr().cast_mut(), false);
         rendered = draw_camera(dc, r, null_mut::<Json>());
         drop(opts);
-        app.render_preview = null_mut::<Json>();
+        app().render_preview.set(null_mut::<Json>());
     }
     if !rendered {
         paint_plan(p, dc, r);
     }
-    drop(app.doc.schedule_cache);
-    app = *saved;
-    free(saved as *mut c_void);
+    drop(app().doc.get().schedule_cache);
+    std::mem::drop(saved);
     return true;
 }

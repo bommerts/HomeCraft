@@ -5,21 +5,21 @@ use std::ffi::CStr;
 const MAX_LISTS: i32 = 128;
 const MAX_COST_ROWS: i32 = 4096;
 const MAX_PRICE_FIELD: i32 = 4096;
-static mut number_keys: [*mut i8; 5] = [
+const number_keys: &[*mut i8; 5] = &[
     c"unitCost".as_ptr().cast_mut(),
     c"labor".as_ptr().cast_mut(),
     c"equipment".as_ptr().cast_mut(),
     c"markup".as_ptr().cast_mut(),
     c"waste".as_ptr().cast_mut(),
 ];
-static mut info_keys: [*mut i8; 5] = [
+const info_keys: &[*mut i8; 5] = &[
     c"supplier".as_ptr().cast_mut(),
     c"manufacturer".as_ptr().cast_mut(),
     c"size".as_ptr().cast_mut(),
     c"sku".as_ptr().cast_mut(),
     c"notes".as_ptr().cast_mut(),
 ];
-static mut cost_units: [*mut i8; 10] = [
+const cost_units: &[*mut i8; 10] = &[
     c"ea".as_ptr().cast_mut(),
     c"lf".as_ptr().cast_mut(),
     c"sf".as_ptr().cast_mut(),
@@ -98,7 +98,7 @@ pub unsafe extern "C" fn list_source(cmd: i32) -> *mut Json {
                 pt(tag, c"at".as_ptr().cast_mut()),
             );
         }
-        label = room_name(app.lib, plan(), tag);
+        label = room_name(scene_library(), plan(), tag);
     } else if cmd == COST_SELECTED {
         setstr(
             scope,
@@ -170,156 +170,160 @@ struct CostColumn {
     pub numeric: bool,
     pub hidden: bool,
 }
-static mut columns: [CostColumn; 19] = unsafe {
-    [
-        CostColumn {
-            id: c"category".as_ptr().cast_mut(),
-            key: c"category".as_ptr().cast_mut(),
-            label: c"Category".as_ptr().cast_mut(),
-            width: 120,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"subcategory".as_ptr().cast_mut(),
-            key: c"subcategory".as_ptr().cast_mut(),
-            label: c"Subcategory".as_ptr().cast_mut(),
-            width: 120,
-            numeric: false,
-            hidden: true,
-        },
-        CostColumn {
-            id: c"floor".as_ptr().cast_mut(),
-            key: c"floor".as_ptr().cast_mut(),
-            label: c"Floor".as_ptr().cast_mut(),
-            width: 92,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"label".as_ptr().cast_mut(),
-            key: c"label".as_ptr().cast_mut(),
-            label: c"Label".as_ptr().cast_mut(),
-            width: 104,
-            numeric: false,
-            hidden: true,
-        },
-        CostColumn {
-            id: c"supplier".as_ptr().cast_mut(),
-            key: c"supplier".as_ptr().cast_mut(),
-            label: c"Supplier".as_ptr().cast_mut(),
-            width: 120,
-            numeric: false,
-            hidden: true,
-        },
-        CostColumn {
-            id: c"manufacturer".as_ptr().cast_mut(),
-            key: c"manufacturer".as_ptr().cast_mut(),
-            label: c"Manufacturer".as_ptr().cast_mut(),
-            width: 125,
-            numeric: false,
-            hidden: true,
-        },
-        CostColumn {
-            id: c"code".as_ptr().cast_mut(),
-            key: c"code".as_ptr().cast_mut(),
-            label: c"Code".as_ptr().cast_mut(),
-            width: 154,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"size".as_ptr().cast_mut(),
-            key: c"size".as_ptr().cast_mut(),
-            label: c"Size".as_ptr().cast_mut(),
-            width: 100,
-            numeric: false,
-            hidden: true,
-        },
-        CostColumn {
-            id: c"item".as_ptr().cast_mut(),
-            key: c"description".as_ptr().cast_mut(),
-            label: c"Description".as_ptr().cast_mut(),
-            width: 222,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"qty".as_ptr().cast_mut(),
-            key: c"qty".as_ptr().cast_mut(),
-            label: c"Count".as_ptr().cast_mut(),
-            width: 78,
-            numeric: true,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"extra".as_ptr().cast_mut(),
-            key: c"extra".as_ptr().cast_mut(),
-            label: c"Extra".as_ptr().cast_mut(),
-            width: 74,
-            numeric: true,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"unit".as_ptr().cast_mut(),
-            key: c"unit".as_ptr().cast_mut(),
-            label: c"Units".as_ptr().cast_mut(),
-            width: 48,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"unitCost".as_ptr().cast_mut(),
-            key: c"unitCost".as_ptr().cast_mut(),
-            label: c"Price".as_ptr().cast_mut(),
-            width: 88,
-            numeric: true,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"markup".as_ptr().cast_mut(),
-            key: c"markup".as_ptr().cast_mut(),
-            label: c"Markup %".as_ptr().cast_mut(),
-            width: 78,
-            numeric: true,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"labor".as_ptr().cast_mut(),
-            key: c"labor".as_ptr().cast_mut(),
-            label: c"Labor".as_ptr().cast_mut(),
-            width: 82,
-            numeric: true,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"equipment".as_ptr().cast_mut(),
-            key: c"equipment".as_ptr().cast_mut(),
-            label: c"Equipment".as_ptr().cast_mut(),
-            width: 86,
-            numeric: true,
-            hidden: true,
-        },
-        CostColumn {
-            id: c"total".as_ptr().cast_mut(),
-            key: c"subtotal".as_ptr().cast_mut(),
-            label: c"Total".as_ptr().cast_mut(),
-            width: 98,
-            numeric: true,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"notes".as_ptr().cast_mut(),
-            key: c"notes".as_ptr().cast_mut(),
-            label: c"Comment".as_ptr().cast_mut(),
-            width: 204,
-            ..zeroed()
-        },
-        CostColumn {
-            id: c"waste".as_ptr().cast_mut(),
-            key: c"waste".as_ptr().cast_mut(),
-            label: c"Waste %".as_ptr().cast_mut(),
-            width: 78,
-            numeric: true,
-            hidden: true,
-        },
-    ]
-};
+const columns: &[CostColumn; 19] = &[
+    CostColumn {
+        id: c"category".as_ptr().cast_mut(),
+        key: c"category".as_ptr().cast_mut(),
+        label: c"Category".as_ptr().cast_mut(),
+        width: 120,
+        numeric: false,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"subcategory".as_ptr().cast_mut(),
+        key: c"subcategory".as_ptr().cast_mut(),
+        label: c"Subcategory".as_ptr().cast_mut(),
+        width: 120,
+        numeric: false,
+        hidden: true,
+    },
+    CostColumn {
+        id: c"floor".as_ptr().cast_mut(),
+        key: c"floor".as_ptr().cast_mut(),
+        label: c"Floor".as_ptr().cast_mut(),
+        width: 92,
+        numeric: false,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"label".as_ptr().cast_mut(),
+        key: c"label".as_ptr().cast_mut(),
+        label: c"Label".as_ptr().cast_mut(),
+        width: 104,
+        numeric: false,
+        hidden: true,
+    },
+    CostColumn {
+        id: c"supplier".as_ptr().cast_mut(),
+        key: c"supplier".as_ptr().cast_mut(),
+        label: c"Supplier".as_ptr().cast_mut(),
+        width: 120,
+        numeric: false,
+        hidden: true,
+    },
+    CostColumn {
+        id: c"manufacturer".as_ptr().cast_mut(),
+        key: c"manufacturer".as_ptr().cast_mut(),
+        label: c"Manufacturer".as_ptr().cast_mut(),
+        width: 125,
+        numeric: false,
+        hidden: true,
+    },
+    CostColumn {
+        id: c"code".as_ptr().cast_mut(),
+        key: c"code".as_ptr().cast_mut(),
+        label: c"Code".as_ptr().cast_mut(),
+        width: 154,
+        numeric: false,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"size".as_ptr().cast_mut(),
+        key: c"size".as_ptr().cast_mut(),
+        label: c"Size".as_ptr().cast_mut(),
+        width: 100,
+        numeric: false,
+        hidden: true,
+    },
+    CostColumn {
+        id: c"item".as_ptr().cast_mut(),
+        key: c"description".as_ptr().cast_mut(),
+        label: c"Description".as_ptr().cast_mut(),
+        width: 222,
+        numeric: false,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"qty".as_ptr().cast_mut(),
+        key: c"qty".as_ptr().cast_mut(),
+        label: c"Count".as_ptr().cast_mut(),
+        width: 78,
+        numeric: true,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"extra".as_ptr().cast_mut(),
+        key: c"extra".as_ptr().cast_mut(),
+        label: c"Extra".as_ptr().cast_mut(),
+        width: 74,
+        numeric: true,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"unit".as_ptr().cast_mut(),
+        key: c"unit".as_ptr().cast_mut(),
+        label: c"Units".as_ptr().cast_mut(),
+        width: 48,
+        numeric: false,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"unitCost".as_ptr().cast_mut(),
+        key: c"unitCost".as_ptr().cast_mut(),
+        label: c"Price".as_ptr().cast_mut(),
+        width: 88,
+        numeric: true,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"markup".as_ptr().cast_mut(),
+        key: c"markup".as_ptr().cast_mut(),
+        label: c"Markup %".as_ptr().cast_mut(),
+        width: 78,
+        numeric: true,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"labor".as_ptr().cast_mut(),
+        key: c"labor".as_ptr().cast_mut(),
+        label: c"Labor".as_ptr().cast_mut(),
+        width: 82,
+        numeric: true,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"equipment".as_ptr().cast_mut(),
+        key: c"equipment".as_ptr().cast_mut(),
+        label: c"Equipment".as_ptr().cast_mut(),
+        width: 86,
+        numeric: true,
+        hidden: true,
+    },
+    CostColumn {
+        id: c"total".as_ptr().cast_mut(),
+        key: c"subtotal".as_ptr().cast_mut(),
+        label: c"Total".as_ptr().cast_mut(),
+        width: 98,
+        numeric: true,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"notes".as_ptr().cast_mut(),
+        key: c"notes".as_ptr().cast_mut(),
+        label: c"Comment".as_ptr().cast_mut(),
+        width: 204,
+        numeric: false,
+        hidden: false,
+    },
+    CostColumn {
+        id: c"waste".as_ptr().cast_mut(),
+        key: c"waste".as_ptr().cast_mut(),
+        label: c"Waste %".as_ptr().cast_mut(),
+        width: 78,
+        numeric: true,
+        hidden: true,
+    },
+];
 unsafe fn column_index(key: *mut i8) -> i32 {
     {
         let mut i: i32 = 0;
@@ -678,17 +682,11 @@ pub unsafe extern "C" fn materials_view(
     return filtered_materials(raw, spec, query, sort, reverse, false, false);
 }
 
-unsafe fn move_fields(dest: *mut Json, src: *mut Json, fields: *mut *mut i8, n: i32) {
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let v: *mut Json = get(src, *fields.offset(i as isize));
-                if !v.is_null() && ((*v).kind == NUMBER || (*str(v) as i32) != 0) {
-                    put(dest, *fields.offset(i as isize), copy(v));
-                }
-            }
-            i += 1;
+unsafe fn move_fields(dest: *mut Json, src: *mut Json, fields: &[*mut i8]) {
+    for &key in fields {
+        let value = get(src, key);
+        if !value.is_null() && ((*value).kind == NUMBER || *str(value) != 0) {
+            put(dest, key, copy(value));
         }
     }
 }
@@ -711,12 +709,7 @@ unsafe fn save_line(dest: *mut Json, r: *mut Json) {
         c"equipment".as_ptr().cast_mut(),
         c"notes".as_ptr().cast_mut(),
     ];
-    move_fields(
-        dest,
-        r,
-        &raw mut keys as *mut *mut i8,
-        ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32),
-    );
+    move_fields(dest, r, &keys);
     setstr(
         dest,
         c"item".as_ptr().cast_mut(),
@@ -899,18 +892,8 @@ pub unsafe extern "C" fn transfer_costs(
                         c"unitCost".as_ptr().cast_mut(),
                         c"labor".as_ptr().cast_mut(),
                     ];
-                    move_fields(
-                        entry,
-                        r,
-                        &raw mut keys as *mut *mut i8,
-                        ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32),
-                    );
-                    move_fields(
-                        entry,
-                        r,
-                        &raw mut info_keys as *mut *mut i8,
-                        ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32),
-                    );
+                    move_fields(entry, r, &keys);
+                    move_fields(entry, r, info_keys);
                     if num(r, c"equipment".as_ptr().cast_mut()) != 0.0 {
                         setnum(
                             entry,
@@ -974,19 +957,9 @@ pub unsafe extern "C" fn transfer_costs(
                     move_fields(
                         dest,
                         entry,
-                        &raw mut number_keys as *mut *mut i8,
-                        (if (manual as i32) != 0 {
-                            (((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32) - 1)
-                        } else {
-                            ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)
-                        }),
+                        &number_keys[..number_keys.len() - usize::from(manual)],
                     );
-                    move_fields(
-                        dest,
-                        entry,
-                        &raw mut info_keys as *mut *mut i8,
-                        ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32),
-                    );
+                    move_fields(dest, entry, info_keys);
                     if (manual as i32) != 0 && !get(dest, c"sku".as_ptr().cast_mut()).is_null() {
                         if (*text(dest, c"code".as_ptr().cast_mut())) == 0 {
                             setstr(
@@ -1089,7 +1062,7 @@ unsafe fn unit_name(value: *mut i8) -> *mut i8 {
             i += 1;
         }
     }
-    static mut aliases: [[*mut i8; 2]; 17] = [
+    const aliases: &[[*mut i8; 2]; 17] = &[
         [c"each".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut()],
         [c"pc".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut()],
         [c"pcs".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut()],
@@ -1111,15 +1084,8 @@ unsafe fn unit_name(value: *mut i8) -> *mut i8 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[[*mut i8; 2]; 17]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if _stricmp(
-                value,
-                *((&raw mut aliases as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                    .offset(0isize),
-            ) == 0
-            {
-                return *((&raw mut aliases as *mut [*mut i8; 2]).offset(i as isize)
-                    as *mut *mut i8)
-                    .offset(1isize);
+            if _stricmp(value, aliases[i as usize][0]) == 0 {
+                return aliases[i as usize][1];
             }
             i += 1;
         }
@@ -1572,7 +1538,7 @@ unsafe fn display_unit(row: *mut Json, metric: bool, factor: *mut f64) -> *mut i
         pub metric: *mut i8,
         pub scale: f64,
     }
-    static mut map: [MaterialsListRecord589; 6] = [
+    const map: &[MaterialsListRecord589; 6] = &[
         MaterialsListRecord589 {
             unit: c"lf".as_ptr().cast_mut(),
             metric: c"m".as_ptr().cast_mut(),
@@ -2315,7 +2281,7 @@ unsafe fn active_spec(e: *mut ListEditor) -> *mut Json {
 }
 
 unsafe fn save_prices(h: *mut c_void, prices: *mut Json) -> bool {
-    let prefs: *mut Json = app.prefs;
+    let prefs: *mut Json = app().prefs.get();
     let old: *mut Json = get(prefs, c"estimatingMasterList".as_ptr().cast_mut());
     let bytes: *mut i8 = encode(prices);
     let fits: bool = (!bytes.is_null()
@@ -2356,7 +2322,10 @@ unsafe fn save_prices(h: *mut c_void, prices: *mut Json) -> bool {
 }
 
 unsafe fn draft_prices() -> *mut Json {
-    let prices: *mut Json = get(app.prefs, c"estimatingMasterList".as_ptr().cast_mut());
+    let prices: *mut Json = get(
+        app().prefs.get(),
+        c"estimatingMasterList".as_ptr().cast_mut(),
+    );
     return if !prices.is_null() && (*prices).kind == OBJECT {
         copy(prices)
     } else {
@@ -2374,8 +2343,11 @@ fn master_order(a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
 unsafe fn master_table(show: i32) -> *mut Json {
     let raw: *mut Json = catalog_estimate(plan());
     let rows: *mut Json = get(raw, c"rows".as_ptr().cast_mut());
-    let book: *mut Json = get(app.prefs, c"estimatingMasterList".as_ptr().cast_mut());
-    let built: *mut Json = get(app.lib.data, c"prices".as_ptr().cast_mut());
+    let book: *mut Json = get(
+        app().prefs.get(),
+        c"estimatingMasterList".as_ptr().cast_mut(),
+    );
+    let built: *mut Json = get(scene_library().data, c"prices".as_ptr().cast_mut());
     {
         let mut i: i32 = count(rows) - 1;
         'cycle1: while i >= 0 {
@@ -2429,12 +2401,7 @@ unsafe fn master_table(show: i32) -> *mut Json {
                     c"unit".as_ptr().cast_mut(),
                     text(item, c"unit".as_ptr().cast_mut()),
                 );
-                move_fields(
-                    r,
-                    item,
-                    &raw mut number_keys as *mut *mut i8,
-                    ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32),
-                );
+                move_fields(r, item, number_keys);
                 setstr(
                     r,
                     c"source".as_ptr().cast_mut(),
@@ -2472,18 +2439,8 @@ unsafe fn master_table(show: i32) -> *mut Json {
                         text(item, c"description".as_ptr().cast_mut()),
                     );
                 }
-                move_fields(
-                    r,
-                    item,
-                    &raw mut number_keys as *mut *mut i8,
-                    ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32),
-                );
-                move_fields(
-                    r,
-                    item,
-                    &raw mut info_keys as *mut *mut i8,
-                    ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32),
-                );
+                move_fields(r, item, number_keys);
+                move_fields(r, item, info_keys);
                 if !get(item, c"unitCost".as_ptr().cast_mut()).is_null() {
                     setstr(
                         r,
@@ -2642,7 +2599,7 @@ unsafe fn edit_defaults(h: *mut c_void, e: *mut ListEditor) {
 
 #[no_mangle]
 pub unsafe extern "C" fn estimate_defaults() {
-    edit_defaults(app.main, null_mut::<ListEditor>());
+    edit_defaults(app().main.get(), null_mut::<ListEditor>());
 }
 
 unsafe fn raw_row(h: *mut c_void, e: *mut ListEditor, mut i: i32) -> *mut Json {
@@ -2703,7 +2660,10 @@ unsafe fn edit_cost(h: *mut c_void, e: *mut ListEditor, add: bool) {
         native_prompt(h, wide_ptr!("Manual items belong to a floor, the whole plan, or a saved report. Generate a report to add a row to this selection."), wide_ptr!("Materials"),  64u32 );
         return;
     }
-    let pricebook: *mut Json = get(app.prefs, c"estimatingMasterList".as_ptr().cast_mut());
+    let pricebook: *mut Json = get(
+        app().prefs.get(),
+        c"estimatingMasterList".as_ptr().cast_mut(),
+    );
     let owner: *mut Json = if (report as i32) != 0 {
         saved_list(e)
     } else {
@@ -3553,7 +3513,7 @@ unsafe fn update_spec(h: *mut c_void, e: *mut ListEditor) {
             ) == 6
             {
                 put(
-                    app.prefs,
+                    app().prefs.get(),
                     c"estimatingListSpec".as_ptr().cast_mut(),
                     copy(draft),
                 );
@@ -3863,7 +3823,10 @@ unsafe fn change_source(h: *mut c_void, e: *mut ListEditor, src: *mut Json) {
         put(
             src,
             c"spec".as_ptr().cast_mut(),
-            copy(get(app.prefs, c"estimatingListSpec".as_ptr().cast_mut())),
+            copy(get(
+                app().prefs.get(),
+                c"estimatingListSpec".as_ptr().cast_mut(),
+            )),
         );
     }
     drop((*e).src);
@@ -4576,10 +4539,13 @@ unsafe fn fill_list(h: *mut c_void, e: *mut ListEditor, recalculate: bool) {
             materials_list(plan(), (*e).src, (*e).sum)
         };
         (*e).plan = plan();
-        (*e).revision = app.doc.history[app.doc.current as usize].revision;
+        (*e).revision = app().current_snapshot().map_or(0, |s| s.revision);
         (*e).prices = json_stamp(
             0u64,
-            get(app.prefs, c"estimatingMasterList".as_ptr().cast_mut()),
+            get(
+                app().prefs.get(),
+                c"estimatingMasterList".as_ptr().cast_mut(),
+            ),
         );
         style_list(h, e);
         let mut next: [i32; 19] = [0; 19];
@@ -4853,7 +4819,7 @@ unsafe fn fill_list(h: *mut c_void, e: *mut ListEditor, recalculate: bool) {
     );
     let s: *mut Json = (*e).shown;
     if (*e).master {
-        swprintf(  &raw mut summary  as *mut u16 , (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%d saved prices. Showing %d entries from the master list, this plan, and built-in prices.\nPrice edits apply to all plans. Explicit prices in a plan take precedence."), count(get( app .prefs, c"estimatingMasterList".as_ptr().cast_mut())), count(rows));
+        swprintf(  &raw mut summary  as *mut u16 , (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%d saved prices. Showing %d entries from the master list, this plan, and built-in prices.\nPrice edits apply to all plans. Explicit prices in a plan take precedence."), count(get( app().prefs.get(), c"estimatingMasterList".as_ptr().cast_mut())), count(rows));
     } else {
         swprintf(  &raw mut summary  as *mut u16 , (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("Materials $%.2f     Markup $%.2f     Labor $%.2f     Equipment $%.2f     Tax $%.2f     Total $%.2f\n%ls%d rows. %.0f hidden. %.0f missing prices. Check quantities before ordering."), num(s, c"material".as_ptr().cast_mut()), num(s, c"markupAmount".as_ptr().cast_mut()), num(s, c"laborAmount".as_ptr().cast_mut()), num(s, c"equipmentAmount".as_ptr().cast_mut()), num(s, c"tax".as_ptr().cast_mut()), num(s, c"total".as_ptr().cast_mut()),  if  (flag(s, c"limited".as_ptr().cast_mut()) as i32) != 0  { wide_ptr!("Plan limit reached. List incomplete.  ") } else { wide_ptr!("") } , count(rows), num(s, c"hidden".as_ptr().cast_mut()), num(s, c"missing".as_ptr().cast_mut()));
     }
@@ -4926,7 +4892,7 @@ unsafe fn fill_list(h: *mut c_void, e: *mut ListEditor, recalculate: bool) {
     list_status(h, e);
 }
 
-static mut editing_list: *mut c_void = null_mut::<c_void>();
+thread_local! {static EDITING_LIST: std::cell::Cell<*mut c_void>=const { std::cell::Cell::new(null_mut()) };}
 unsafe fn cost_editable(e: *mut ListEditor, r: *mut Json, field: *mut i8) -> bool {
     if r.is_null() || strcmp(field, c"total".as_ptr().cast_mut()) == 0 {
         return false;
@@ -4951,11 +4917,14 @@ unsafe fn cost_editable(e: *mut ListEditor, r: *mut Json, field: *mut i8) -> boo
 
 unsafe fn cost_current(e: *mut ListEditor) -> bool {
     return plan() == (*e).plan
-        && (*e).revision == app.doc.history[app.doc.current as usize].revision
+        && (*e).revision == app().current_snapshot().map_or(0, |s| s.revision)
         && (*e).prices
             == json_stamp(
                 0u64,
-                get(app.prefs, c"estimatingMasterList".as_ptr().cast_mut()),
+                get(
+                    app().prefs.get(),
+                    c"estimatingMasterList".as_ptr().cast_mut(),
+                ),
             );
 }
 
@@ -5065,7 +5034,7 @@ unsafe fn cost_choices(edit: *mut c_void, r: *mut Json, field: *mut i8, initial:
 }
 
 unsafe fn start_cost_edit(h: *mut c_void, e: *mut ListEditor, row: i32, col: i32) -> bool {
-    if !editing_list.is_null() || col < 0 || col >= (*e).n || row < 0 || !cost_current(e) {
+    if !EDITING_LIST.get().is_null() || col < 0 || col >= (*e).n || row < 0 || !cost_current(e) {
         return false;
     }
     let list: *mut c_void = GetDlgItem(h, 10);
@@ -5129,7 +5098,7 @@ unsafe fn start_cost_edit(h: *mut c_void, e: *mut ListEditor, row: i32, col: i32
     (*e).combo = combo;
     (*e).row = row;
     (*e).column = col;
-    editing_list = h;
+    EDITING_LIST.set(h);
     (*e).edit = edit;
     SetWindowPos(
         edit,
@@ -5311,7 +5280,7 @@ unsafe fn apply_cost_edit(
         unset(get(plan(), c"costs".as_ptr().cast_mut()), code);
     }
     snprintf(
-        &raw mut app.action as *mut i8,
+        app().action.as_ptr().cast::<i8>(),
         size_of::<[i8; 128]>(),
         c"Edit materials list %s".as_ptr().cast_mut(),
         c.label,
@@ -5592,7 +5561,7 @@ unsafe fn end_cost_edit(h: *mut c_void, e: *mut ListEditor, move_: i32, back: bo
         return;
     }
     (*e).edit = null_mut::<c_void>();
-    editing_list = null_mut::<c_void>();
+    EDITING_LIST.set(null_mut());
     DestroyWindow(edit);
     if (edited as i32) != 0 && (valid as i32) != 0 {
         let before: *mut Json = copy(r);
@@ -5655,26 +5624,23 @@ unsafe fn end_cost_edit(h: *mut c_void, e: *mut ListEditor, move_: i32, back: bo
 
 #[no_mangle]
 pub unsafe extern "C" fn finish_cost_edit() {
-    if !editing_list.is_null() {
-        end_cost_edit(
-            editing_list,
-            (GetWindowLongPtrW(
-                editing_list,
-                ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            ) as *mut ListEditor),
-            0,
-            false,
-            true,
-        );
+    let h = EDITING_LIST.get();
+    if h.is_null() {
+        return;
+    }
+    let editor = GetWindowLongPtrW(h, (size_of::<i64>() + size_of::<*mut c_void>()) as i32)
+        as *mut ListEditor;
+    if !editor.is_null() && EDITING_LIST.get() == h {
+        end_cost_edit(h, editor, 0, false, true);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn materials_input(msg: *mut tagMSG) -> bool {
-    if editing_list.is_null() {
+    if EDITING_LIST.get().is_null() {
         return false;
     }
-    let h: *mut c_void = editing_list;
+    let h: *mut c_void = EDITING_LIST.get();
     let e: *mut ListEditor = (GetWindowLongPtrW(
         h,
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
@@ -5712,7 +5678,7 @@ pub unsafe extern "C" fn materials_input(msg: *mut tagMSG) -> bool {
                     let cmd: i32 =
                         shortcut_for_view(ESTIMATE, k, true, ((GetKeyState(16) as i32) < 0), false);
                     if cmd != 0 {
-                        SendMessageW(app.main, 273u32, cmd as u64, 0i64);
+                        SendMessageW(app().main.get(), 273u32, cmd as u64, 0i64);
                     }
                     return true;
                 }
@@ -5866,7 +5832,7 @@ unsafe fn reorder_columns(h: *mut c_void, e: *mut ListEditor) {
         commit_list(e);
     } else if !(*e).master {
         put(
-            app.prefs,
+            app().prefs.get(),
             c"estimatingListSpec".as_ptr().cast_mut(),
             copy(spec),
         );
@@ -5875,7 +5841,7 @@ unsafe fn reorder_columns(h: *mut c_void, e: *mut ListEditor) {
 }
 
 unsafe fn list_controls(h: *mut c_void, e: *mut ListEditor) {
-    static mut anchors: [DialogAnchor; 18] = [
+    static anchors: [DialogAnchor; 18] = [
         DialogAnchor {
             id: 10,
             flags: GROW_X | GROW_Y,
@@ -5949,12 +5915,7 @@ unsafe fn list_controls(h: *mut c_void, e: *mut ListEditor) {
             flags: MOVE_X | MOVE_Y,
         },
     ];
-    init_dialog_layout(
-        h,
-        &raw mut (*e).frame,
-        &raw mut anchors as *mut DialogAnchor,
-        ((size_of::<[DialogAnchor; 18]>() / size_of::<DialogAnchor>()) as i32),
-    );
+    (*e).frame = dialog_layout(h, &anchors);
 }
 
 fn list_action(cmd: i32) -> i32 {
@@ -6059,7 +6020,7 @@ unsafe extern "C" fn list_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
     if msg == 5u32 && wp != 1u64 && !(*e).edit.is_null() {
         finish_cost_edit();
     }
-    if size_dialog(h, &raw mut (*e).frame, msg, wp, lp) {
+    if resize_dialog(h, (*e).frame, msg, wp, lp) {
         return 1i64;
     }
     if msg == ((32768 + 50) as u32) {
@@ -6129,12 +6090,12 @@ unsafe extern "C" fn list_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         return 1i64;
     }
     if msg == 16u32 {
-        PostMessageW(app.main, (32768 + 52) as u32, h as u64, 0i64);
+        PostMessageW(app().main.get(), (32768 + 52) as u32, h as u64, 0i64);
         return 1i64;
     }
     if msg == 2u32 {
-        if editing_list == h {
-            editing_list = null_mut::<c_void>();
+        if EDITING_LIST.get() == h {
+            EDITING_LIST.set(null_mut());
         }
         (*e).edit = null_mut::<c_void>();
         SetWindowLongPtrW(
@@ -6194,8 +6155,11 @@ unsafe extern "C" fn list_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                 });
                 (*e).reverse = (same as i32) != 0 && !(*e).reverse;
                 if !(*e).master {
-                    let prefs: *mut Json =
-                        ensure(app.prefs, c"estimatingList".as_ptr().cast_mut(), OBJECT);
+                    let prefs: *mut Json = ensure(
+                        app().prefs.get(),
+                        c"estimatingList".as_ptr().cast_mut(),
+                        OBJECT,
+                    );
                     if !(*e).sort.is_null() {
                         let sort: *mut Json = put(prefs, c"sort".as_ptr().cast_mut(), node(OBJECT));
                         setstr(sort, c"key".as_ptr().cast_mut(), (*e).sort);
@@ -6276,7 +6240,7 @@ unsafe extern "C" fn list_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         return 1i64;
     }
     if cmd == 1 {
-        PostMessageW(app.main, (32768 + 52) as u32, h as u64, 0i64);
+        PostMessageW(app().main.get(), (32768 + 52) as u32, h as u64, 0i64);
         return 1i64;
     }
     if cmd == 22 {
@@ -6400,8 +6364,11 @@ unsafe extern "C" fn list_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             27 | 28 => {
                 (*e).sum = IsDlgButtonChecked(h, 27) == 1u32;
                 (*e).group = IsDlgButtonChecked(h, 28) == 1u32;
-                let prefs: *mut Json =
-                    ensure(app.prefs, c"estimatingList".as_ptr().cast_mut(), OBJECT);
+                let prefs: *mut Json = ensure(
+                    app().prefs.get(),
+                    c"estimatingList".as_ptr().cast_mut(),
+                    OBJECT,
+                );
                 setbool(prefs, c"sumSimilar".as_ptr().cast_mut(), (*e).sum);
                 setbool(prefs, c"group".as_ptr().cast_mut(), (*e).group);
                 preferences_save();
@@ -6518,7 +6485,7 @@ unsafe fn locate_cost(refs: *mut Json) {
                             if floor < 0 {
                                 set_tool(SELECT_TOOL);
                                 show_view(PLAN_VIEW);
-                                if j != app.level {
+                                if j != app().level.get() {
                                     change_floor(j);
                                 }
                                 select_one(null_mut::<Json>());
@@ -6627,10 +6594,10 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
         return true;
     }
     let src: *mut Json = if cmd == COST_MANAGE {
-        manage_lists(app.main)
+        manage_lists(app().main.get())
     } else {
         (if cmd == ESTIMATE_FILE {
-            choose_scope(app.main)
+            choose_scope(app().main.get())
         } else {
             list_source(cmd)
         })
@@ -6658,10 +6625,13 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
         put(
             src,
             c"spec".as_ptr().cast_mut(),
-            copy(get(app.prefs, c"estimatingListSpec".as_ptr().cast_mut())),
+            copy(get(
+                app().prefs.get(),
+                c"estimatingListSpec".as_ptr().cast_mut(),
+            )),
         );
     }
-    let prefs: *mut Json = get(app.prefs, c"estimatingList".as_ptr().cast_mut());
+    let prefs: *mut Json = get(app().prefs.get(), c"estimatingList".as_ptr().cast_mut());
     if !open.is_null() && cmd != ESTIMATE_FILE {
         let e: *mut ListEditor = (GetWindowLongPtrW(
             open,
@@ -6731,12 +6701,12 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
             null_mut::<i8>(),
             false,
         );
-        export_materials(app.main, e);
+        export_materials(app().main.get(), e);
         destroy_list_editor(e as *mut c_void);
     } else if !workspace_open(
         kind,
         203,
-        list_dialog as *mut c_void,
+        Some(list_dialog),
         e as *mut c_void,
         Some(destroy_list_editor),
     ) {

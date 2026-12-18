@@ -1,5 +1,5 @@
 use crate::*;
-static mut up: V3 = V3 {
+const up: V3 = V3 {
     x: 0.0f64,
     y: 1.0f64,
     z: 0.0f64,
@@ -1011,7 +1011,7 @@ unsafe fn frame_walls(
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
     let mut all: Vec<Strip> = Vec::with_capacity(count(walls).max(0) as usize);
-    let profiles: Profiles = build_wall_profiles(app.lib, p, index, faces);
+    let profiles: Profiles = build_wall_profiles(scene_library(), p, index, faces);
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(walls) {
@@ -1336,7 +1336,7 @@ unsafe fn platform_ring(p: *mut Json, l: *mut Json, faces: *mut Faces, r: Room) 
 }
 
 unsafe fn floored_room(p: *mut Json, r: Room, level: i32) -> bool {
-    let kind: *mut i8 = room_kind(app.lib, p, r.tag);
+    let kind: *mut i8 = room_kind(scene_library(), p, r.tag);
     if strcmp(kind, c"garage".as_ptr().cast_mut()) == 0
         && (flag(
             get(p, c"foundation".as_ptr().cast_mut()),
@@ -2912,7 +2912,7 @@ unsafe fn platform_frame(
         'cycle1: while j < (*faces).n {
             {
                 let r: Room = *(*faces).room.offset(j as isize);
-                let kind: *mut i8 = room_kind(app.lib, p, r.tag);
+                let kind: *mut i8 = room_kind(scene_library(), p, r.tag);
                 if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
                     || strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0
                     || (is(
@@ -2967,7 +2967,7 @@ unsafe fn platform_frame(
                     };
                     if k >= 0
                         && !(strcmp(
-                            room_kind(app.lib, p, (*upper.room.offset(k as isize)).tag),
+                            room_kind(scene_library(), p, (*upper.room.offset(k as isize)).tag),
                             c"open-below".as_ptr().cast_mut(),
                         ) == 0)
                     {
@@ -3058,7 +3058,7 @@ unsafe fn platform_frame(
                                 let r: Room = *(*faces).room.offset(j as isize);
                                 if r.edges.is_null()
                                     || !(strcmp(
-                                        room_kind(app.lib, p, r.tag),
+                                        room_kind(scene_library(), p, r.tag),
                                         c"garage".as_ptr().cast_mut(),
                                     ) == 0)
                                 {
@@ -4075,7 +4075,7 @@ unsafe fn platform_at(p: *mut Json, l: *mut Json, mid: V) -> PlatformAt {
         let framed: bool = i >= 0
             && (building_room(p, upper.room.offset(i as isize)) as i32) != 0
             && !(strcmp(
-                room_kind(app.lib, p, (*upper.room.offset(i as isize)).tag),
+                room_kind(scene_library(), p, (*upper.room.offset(i as isize)).tag),
                 c"open-below".as_ptr().cast_mut(),
             ) == 0);
         free_faces(&raw mut upper);

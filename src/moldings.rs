@@ -40,7 +40,7 @@ impl Default for Section {
     }
 }
 
-static mut types: [*mut i8; 3] = [
+const types: &[*mut i8; 3] = &[
     c"base".as_ptr().cast_mut(),
     c"chair".as_ptr().cast_mut(),
     c"crown".as_ptr().cast_mut(),
@@ -407,7 +407,7 @@ pub unsafe extern "C" fn migrate_molding_lists(p: *mut Json) {
                     put(
                         tag,
                         c"moldingList".as_ptr().cast_mut(),
-                        room_moldings(app.lib, p, tag),
+                        room_moldings(scene_library(), p, tag),
                     );
                 }
                 unset(tag, c"moldings".as_ptr().cast_mut());
@@ -424,7 +424,7 @@ pub unsafe extern "C" fn migrate_molding_lists(p: *mut Json) {
                     put(
                         o,
                         c"items".as_ptr().cast_mut(),
-                        valid_moldings(app.lib, p, get(o, c"items".as_ptr().cast_mut())),
+                        valid_moldings(scene_library(), p, get(o, c"items".as_ptr().cast_mut())),
                     );
                 }
             }
@@ -1130,7 +1130,7 @@ unsafe fn section(s: *mut Scene, o: *mut Json, pl: *mut Json) -> Section {
 #[no_mangle]
 pub unsafe extern "C" fn molding_depth(path: *mut Json) -> f64 {
     let mut s: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: plan(),
         ..Default::default()
     };
@@ -1650,7 +1650,8 @@ pub unsafe extern "C" fn molding_table(p: *mut Json) -> *mut Json {
         while i < count(rows) {
             {
                 let o: *mut Json = at(rows, i);
-                let pr: *mut Json = profile_by_id(app.lib, text(o, c"profile".as_ptr().cast_mut()));
+                let pr: *mut Json =
+                    profile_by_id(scene_library(), text(o, c"profile".as_ptr().cast_mut()));
                 let line: *mut Json = push(get(table, c"rows".as_ptr().cast_mut()), node(ARRAY));
                 push(
                     line,
@@ -1735,7 +1736,7 @@ pub unsafe extern "C" fn molding_totals(
     let rows: *mut Json = node(ARRAY);
     let lines: *mut Json = get(p, c"moldingPolylines".as_ptr().cast_mut());
     let mut s: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: p,
         ..Default::default()
     };
@@ -1864,8 +1865,8 @@ unsafe fn tag_of(p: *mut Json, l: *mut Json, r: *mut Room) -> *mut Json {
     if (*r).tag.is_null() && p == plan() && l == floor_data() {
         {
             let mut i: i32 = 0;
-            while i < app.faces.n {
-                if r == app.faces.room.offset(i as isize) {
+            while i < app().faces.get().n {
+                if r == app().faces.get().room.offset(i as isize) {
                     return stored_room(i);
                 }
                 i += 1;
@@ -1892,10 +1893,10 @@ pub unsafe extern "C" fn molding_room_path(
         return null_mut::<Json>();
     }
     let room: *mut Room = (*faces).room.offset(index as isize);
-    let list: *mut Json = room_moldings(app.lib, p, (*room).tag);
+    let list: *mut Json = room_moldings(scene_library(), p, (*room).tag);
     let item: *mut Json = at(list, choice);
     let mut s: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: p,
         level: l,
         faces: faces,
@@ -2004,7 +2005,7 @@ pub unsafe extern "C" fn replace_moldings(
     let list: *mut Json = if (path as i32) != 0 {
         copy(get(o, c"items".as_ptr().cast_mut()))
     } else {
-        room_moldings(app.lib, p, o)
+        room_moldings(scene_library(), p, o)
     };
     let mut n: i32 = 0;
     {
@@ -2066,7 +2067,7 @@ pub unsafe extern "C" fn replace_moldings(
 
 unsafe fn profile_rows(none: bool) -> *mut Json {
     let out: *mut Json = node(ARRAY);
-    let profiles: *mut Json = get(trim_data(app.lib), c"profiles".as_ptr().cast_mut());
+    let profiles: *mut Json = get(trim_data(scene_library()), c"profiles".as_ptr().cast_mut());
     if none {
         setstr(
             list_row(out, c"None".as_ptr().cast_mut(), null_mut::<i8>()),
@@ -2101,7 +2102,7 @@ struct ProfilePicker {
     pub grid: *mut c_void,
     pub filling: bool,
 }
-static mut last_profile: [i8; 128] = [0; 128];
+thread_local! {static LAST_PROFILE:std::cell::Cell<[i8;128]>=const {std::cell::Cell::new([0;128])};}
 unsafe fn trim_section(item: *mut Json, covering: bool) -> Section {
     if !covering {
         let mut pl: Json = Json {
@@ -2109,7 +2110,7 @@ unsafe fn trim_section(item: *mut Json, covering: bool) -> Section {
             ..Default::default()
         };
         let mut s: Scene = Scene {
-            lib: app.lib,
+            lib: scene_library(),
             plan: plan(),
             ..Default::default()
         };
@@ -2155,7 +2156,7 @@ unsafe fn profile_shape(
     item: *mut Json,
     covering: bool,
 ) {
-    theme_fill(dc, &raw mut r, ui_palette.field);
+    theme_fill(dc, &raw mut r, ui_colors().field);
     if item.is_null() {
         return;
     }
@@ -2194,7 +2195,7 @@ unsafe fn profile_shape(
                     );
                     SelectObject(dc, GetStockObject(19));
                     SelectObject(dc, GetStockObject(18));
-                    SetDCPenColor(dc, ui_palette.border);
+                    SetDCPenColor(dc, ui_colors().border);
                     let x: i32 = round(clamp(origin.x, -1000000.0f64, 1000000.0f64)) as i32;
                     MoveToEx(dc, x, r.top, null_mut::<tagPOINT>());
                     LineTo(dc, x, r.bottom);
@@ -2276,17 +2277,17 @@ unsafe fn profile_shape(
                             SetDCPenColor(
                                 dc,
                                 if (active as i32) != 0 {
-                                    ui_palette.accent
+                                    ui_colors().accent
                                 } else {
-                                    ui_palette.muted
+                                    ui_colors().muted
                                 },
                             );
                             SetDCBrushColor(
                                 dc,
                                 if (active as i32) != 0 {
-                                    ui_palette.pressed
+                                    ui_colors().pressed
                                 } else {
-                                    ui_palette.raised
+                                    ui_colors().raised
                                 },
                             );
                             Polygon(dc, &raw mut q as *mut tagPOINT, s.n);
@@ -2547,7 +2548,7 @@ unsafe extern "C" fn profile_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut ProfilePicker);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 5] = [
+        static anchors: [DialogAnchor; 5] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X | GROW_Y,
@@ -2577,12 +2578,7 @@ unsafe extern "C" fn profile_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
         );
         (*d).grid = GetDlgItem(h, 10);
         (*d).filling = true;
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 5]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*d).layout = dialog_layout(h, &anchors);
         profile_tiles(h, d);
         SetFocus((*d).grid);
         return 0i64;
@@ -2590,7 +2586,7 @@ unsafe extern "C" fn profile_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         return 1i64;
     }
     if msg == 78u32 && wp == 10u64 && !(*d).filling {
@@ -2622,20 +2618,21 @@ unsafe extern "C" fn profile_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
 }
 
 unsafe fn pick_profile(owner: *mut c_void, key: *mut i8) -> *mut Json {
+    let mut last_profile = LAST_PROFILE.get();
     let mut d: ProfilePicker = ProfilePicker {
-        profiles: get(trim_data(app.lib), c"profiles".as_ptr().cast_mut()),
+        profiles: get(trim_data(scene_library()), c"profiles".as_ptr().cast_mut()),
         choice: profile_by_id(
-            app.lib,
+            scene_library(),
             if !key.is_null() {
                 key
             } else {
-                (&raw mut last_profile as *mut i8)
+                last_profile.as_mut_ptr()
             },
         ),
         ..Default::default()
     };
     if native_dialog(
-        app.instance,
+        app().instance.get(),
         (225u16 as u64) as *mut u16,
         owner,
         profile_dialog,
@@ -2645,23 +2642,18 @@ unsafe fn pick_profile(owner: *mut c_void, key: *mut i8) -> *mut Json {
     {
         return null_mut::<Json>();
     }
-    snprintf(
-        &raw mut last_profile as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%s".as_ptr().cast_mut(),
-        id(d.choice),
-    );
+    LAST_PROFILE.set(fixed_text(PlanRef::from_raw(d.choice).text(c"id")));
     return d.choice;
 }
 
 unsafe fn choose_profile() -> *mut Json {
-    return pick_profile(app.main, null_mut::<i8>());
+    return pick_profile(app().main.get(), null_mut::<i8>());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn molding_default_page(page: *mut u16) {
     let p: *mut Json = plan();
-    let draft: *mut Json = preferences(app.lib, p);
+    let draft: *mut Json = preferences(scene_library(), p);
     let profiles: *mut Json = profile_rows(true);
     let materials: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
     let base: *mut Json = get(settings(p), c"cornerBoards".as_ptr().cast_mut());
@@ -2669,12 +2661,18 @@ pub unsafe extern "C" fn molding_default_page(page: *mut u16) {
     put(
         draft,
         c"boards".as_ptr().cast_mut(),
-        copy(get(trim_data(app.lib), c"board".as_ptr().cast_mut())),
+        copy(get(
+            trim_data(scene_library()),
+            c"board".as_ptr().cast_mut(),
+        )),
     );
     put(
         draft,
         c"quoins".as_ptr().cast_mut(),
-        copy(get(trim_data(app.lib), c"quoin".as_ptr().cast_mut())),
+        copy(get(
+            trim_data(scene_library()),
+            c"quoin".as_ptr().cast_mut(),
+        )),
     );
     merge_fields(get(draft, c"boards".as_ptr().cast_mut()), base);
     merge_fields(get(draft, c"quoins".as_ptr().cast_mut()), quoins);
@@ -3207,7 +3205,7 @@ unsafe fn item_rows(rows: *mut Json, list: *mut Json) {
             {
                 let item: *mut Json = at(list, i);
                 let pr: *mut Json =
-                    profile_by_id(app.lib, text(item, c"profile".as_ptr().cast_mut()));
+                    profile_by_id(scene_library(), text(item, c"profile".as_ptr().cast_mut()));
                 let mut hint: [i8; 220] = [0; 220];
                 let mut height: [i8; 64] = [0; 64];
                 let mut offset: [i8; 64] = [0; 64];
@@ -3241,30 +3239,25 @@ unsafe fn item_rows(rows: *mut Json, list: *mut Json) {
 }
 
 unsafe fn trim_columns(d: *mut TrimEditor) {
-    let mut molding: [*mut u16; 5] = [
-        wide_ptr!("Type"),
-        wide_ptr!("Profile"),
-        wide_ptr!("Height"),
-        wide_ptr!("V. offset"),
-        wide_ptr!("H. offset"),
+    let molding: [&[u16]; 5] = [
+        wide_str!("Type"),
+        wide_str!("Profile"),
+        wide_str!("Height"),
+        wide_str!("V. offset"),
+        wide_str!("H. offset"),
     ];
-    let mut wall: [*mut u16; 5] = [
-        wide_ptr!("Covering"),
-        wide_ptr!("Material"),
-        wide_ptr!("Bottom"),
-        wide_ptr!("Height"),
-        wide_ptr!("Thickness"),
+    let wall: [&[u16]; 5] = [
+        wide_str!("Covering"),
+        wide_str!("Material"),
+        wide_str!("Bottom"),
+        wide_str!("Height"),
+        wide_str!("Thickness"),
     ];
-    let mut widths: [i32; 5] = [21, 31, 15, 16, 17];
-    fit_report_columns(
+    let widths: [i32; 5] = [21, 31, 15, 16, 17];
+    list_columns(
         (*d).grid,
-        if ((*d).covering as i32) != 0 {
-            (&raw mut wall as *mut *mut u16)
-        } else {
-            (&raw mut molding as *mut *mut u16)
-        },
-        &raw mut widths as *mut i32,
-        ((size_of::<[i32; 5]>() / size_of::<i32>()) as i32),
+        if (*d).covering { wall } else { molding },
+        widths,
     );
 }
 
@@ -3376,7 +3369,7 @@ unsafe fn trim_update(d: *mut TrimEditor) {
                 &raw mut name as *mut u16,
                 ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
                 text(
-                    profile_by_id(app.lib, text(item, c"profile".as_ptr().cast_mut())),
+                    profile_by_id(scene_library(), text(item, c"profile".as_ptr().cast_mut())),
                     c"label".as_ptr().cast_mut(),
                 ),
             );
@@ -3463,7 +3456,7 @@ unsafe fn trim_reload(d: *mut TrimEditor, mut focus: i32) {
                     );
                 } else {
                     let pr: *mut Json =
-                        profile_by_id(app.lib, text(item, c"profile".as_ptr().cast_mut()));
+                        profile_by_id(scene_library(), text(item, c"profile".as_ptr().cast_mut()));
                     wide(
                         &raw mut type_ as *mut u16,
                         ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
@@ -3491,18 +3484,8 @@ unsafe fn trim_reload(d: *mut TrimEditor, mut focus: i32) {
                         num(item, c"hOffset".as_ptr().cast_mut()),
                     );
                 }
-                let mut cells: [*mut u16; 5] = [
-                    &raw mut type_ as *mut u16,
-                    &raw mut name as *mut u16,
-                    &raw mut a as *mut u16,
-                    &raw mut b as *mut u16,
-                    &raw mut c as *mut u16,
-                ];
-                report_row(
-                    list,
-                    &raw mut cells as *mut *mut u16,
-                    ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32),
-                );
+                let cells: [&[u16]; 5] = [&type_, &name, &a, &b, &c];
+                insert_report_row(list, cells);
             }
             i += 1;
         }
@@ -3536,7 +3519,7 @@ unsafe fn trim_reload(d: *mut TrimEditor, mut focus: i32) {
 }
 
 unsafe fn choose_covering(owner: *mut c_void) -> *mut Json {
-    let rows: *mut Json = get(trim_data(app.lib), c"coverings".as_ptr().cast_mut());
+    let rows: *mut Json = get(trim_data(scene_library()), c"coverings".as_ptr().cast_mut());
     let k: i32 = choose_item(
         owner,
         wide_ptr!("Wall Coverings"),
@@ -3634,7 +3617,7 @@ unsafe extern "C" fn trim_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut TrimEditor);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 13] = [
+        static anchors: [DialogAnchor; 13] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X | GROW_Y,
@@ -3700,12 +3683,7 @@ unsafe extern "C" fn trim_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         if (*d).covering {
             SetWindowTextW(h, wide_ptr!("Wall Coverings"));
         }
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 13]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*d).layout = dialog_layout(h, &anchors);
         (SendMessageW(
             (*d).grid,
             (4096 + 54) as u32,
@@ -3720,7 +3698,7 @@ unsafe extern "C" fn trim_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         if msg == 5u32 {
             trim_columns(d);
         }
@@ -3780,7 +3758,7 @@ unsafe fn trim_list(owner: *mut c_void, list: *mut Json, covering: bool, path: b
         ..Default::default()
     };
     let ok: bool = native_dialog(
-        app.instance,
+        app().instance.get(),
         (226u16 as u64) as *mut u16,
         owner,
         trim_dialog,
@@ -3797,7 +3775,7 @@ unsafe fn trim_list(owner: *mut c_void, list: *mut Json, covering: bool, path: b
 
 #[no_mangle]
 pub unsafe extern "C" fn edit_molding_list(list: *mut Json, covering: bool) -> bool {
-    return trim_list(app.main, list, covering, false);
+    return trim_list(app().main.get(), list, covering, false);
 }
 
 unsafe fn selected_room() -> i32 {
@@ -3816,21 +3794,21 @@ unsafe fn selected_room() -> i32 {
     return if selection_count() != 0 {
         (-1i32)
     } else {
-        room_at(&raw mut app.faces, app.mouse)
+        room_at(app().faces.as_ptr(), app().mouse.get())
     };
 }
 
 unsafe fn can_trim(index: i32) -> bool {
     return (index >= 0
-        && index < app.faces.n
+        && index < app().faces.get().n
         && !layer_locked(c"rooms".as_ptr().cast_mut())
         && !layer_locked(c"moldings".as_ptr().cast_mut())
-        && !item_locked((*app.faces.room.offset(index as isize)).tag));
+        && !item_locked((*app().faces.get().room.offset(index as isize)).tag));
 }
 
 unsafe fn changed_profiles(tag: *mut Json, choices: *mut Json) -> *mut Json {
-    let defaults: *mut Json = type_moldings(app.lib, plan(), tag);
-    let old: *mut Json = room_moldings(app.lib, plan(), tag);
+    let defaults: *mut Json = type_moldings(scene_library(), plan(), tag);
+    let old: *mut Json = room_moldings(scene_library(), plan(), tag);
     let out: *mut Json = node(ARRAY);
     {
         let mut k: i32 = 0;
@@ -3843,7 +3821,7 @@ unsafe fn changed_profiles(tag: *mut Json, choices: *mut Json) -> *mut Json {
                         continue 'cycle1;
                     }
                 }
-                let pr: *mut Json = profile_by_id(app.lib, key);
+                let pr: *mut Json = profile_by_id(scene_library(), key);
                 if !pr.is_null() && profile_kind(PlanRef::from_raw(pr)) == k {
                     let mut y: f64 = if k == 1 {
                         number(
@@ -3913,7 +3891,7 @@ pub unsafe extern "C" fn apply_room_moldings(choices: *mut Json) -> bool {
                         continue 'cycle1;
                     }
                 }
-                let pr: *mut Json = profile_by_id(app.lib, key);
+                let pr: *mut Json = profile_by_id(scene_library(), key);
                 if !(strcmp(key, c"none".as_ptr().cast_mut()) == 0)
                     && !(strcmp(key, c"default".as_ptr().cast_mut()) == 0)
                     && (pr.is_null() || profile_kind(PlanRef::from_raw(pr)) != k)
@@ -3944,7 +3922,7 @@ pub unsafe extern "C" fn apply_room_moldings(choices: *mut Json) -> bool {
                         continue 'cycle2;
                     }
                 }
-                let mut tag: *mut Json = (*app.faces.room.offset(index as isize)).tag;
+                let mut tag: *mut Json = (*app().faces.get().room.offset(index as isize)).tag;
                 if choices.is_null() {
                     if get(tag, c"moldingList".as_ptr().cast_mut()).is_null()
                         && get(tag, c"moldings".as_ptr().cast_mut()).is_null()
@@ -4002,7 +3980,7 @@ unsafe fn rooms_dialog(index: i32, covers: bool, reset: bool) {
     }
     if covers {
         let mut list: *mut Json = copy(get(
-            (*app.faces.room.offset(index as isize)).tag,
+            (*app().faces.get().room.offset(index as isize)).tag,
             c"wallCoverings".as_ptr().cast_mut(),
         ));
         if list.is_null() {
@@ -4036,7 +4014,7 @@ unsafe fn rooms_dialog(index: i32, covers: bool, reset: bool) {
         return;
     }
     let form: *mut Json = node(OBJECT);
-    let profiles: *mut Json = get(trim_data(app.lib), c"profiles".as_ptr().cast_mut());
+    let profiles: *mut Json = get(trim_data(scene_library()), c"profiles".as_ptr().cast_mut());
     let mut labels: [*mut u16; 3] = [
         wide_ptr!("Base molding"),
         wide_ptr!("Chair rail"),
@@ -4211,7 +4189,7 @@ unsafe fn edge_text(points: *mut Json, hidden: *mut bool, n: i32, out: *mut i8) 
 }
 
 unsafe fn draw_edges(e: *mut EdgeSelection, dc: *mut c_void, mut r: tagRECT) {
-    theme_fill(dc, &raw mut r, ui_palette.field);
+    theme_fill(dc, &raw mut r, ui_colors().field);
     let mut b: Bounds = Bounds::default();
     let points: *mut Json = (*e).points;
     {
@@ -4242,9 +4220,9 @@ unsafe fn draw_edges(e: *mut EdgeSelection, dc: *mut c_void, mut r: tagRECT) {
         ((r.bottom + r.top) as f64) * 0.5f64,
     );
     IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    let hidden: *mut c_void = CreatePen(2, 1, ui_palette.muted);
-    let normal: *mut c_void = CreatePen(0, 2, ui_palette.text);
-    let active: *mut c_void = CreatePen(0, 4, ui_palette.accent);
+    let hidden: *mut c_void = CreatePen(2, 1, ui_colors().muted);
+    let normal: *mut c_void = CreatePen(0, 2, ui_colors().text);
+    let active: *mut c_void = CreatePen(0, 4, ui_colors().accent);
     SelectObject(
         dc,
         SendMessageW((*e).grid, 49u32, 0u64, 0i64) as *mut c_void,
@@ -4290,9 +4268,9 @@ unsafe fn draw_edges(e: *mut EdgeSelection, dc: *mut c_void, mut r: tagRECT) {
                     SetTextColor(
                         dc,
                         if (last as i32) != 0 {
-                            ui_palette.accent
+                            ui_colors().accent
                         } else {
-                            ui_palette.muted
+                            ui_colors().muted
                         },
                     );
                     let mut name: [u16; 32] = [0; 32];
@@ -4344,14 +4322,9 @@ unsafe fn edge_update(h: *mut c_void, e: *mut EdgeSelection) {
 }
 
 unsafe fn edge_columns(list: *mut c_void) {
-    let mut columns: [*mut u16; 2] = [wide_ptr!("Edge"), wide_ptr!("Length")];
-    let mut widths: [i32; 2] = [44, 56];
-    fit_report_columns(
-        list,
-        &raw mut columns as *mut *mut u16,
-        &raw mut widths as *mut i32,
-        2,
-    );
+    let columns: [&[u16]; 2] = [wide_str!("Edge"), wide_str!("Length")];
+    let widths: [i32; 2] = [44, 56];
+    list_columns(list, columns, widths);
 }
 
 unsafe extern "C" fn edge_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
@@ -4360,7 +4333,7 @@ unsafe extern "C" fn edge_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut EdgeSelection);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 7] = [
+        static anchors: [DialogAnchor; 7] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_Y,
@@ -4402,12 +4375,7 @@ unsafe extern "C" fn edge_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             value
         };
         (*e).busy = true;
-        init_dialog_layout(
-            h,
-            &raw mut (*e).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 7]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*e).layout = dialog_layout(h, &anchors);
         (SendMessageW(
             list,
             (4096 + 54) as u32,
@@ -4432,9 +4400,8 @@ unsafe extern "C" fn edge_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                         &raw mut length0 as *mut u16,
                         edge_length(PlanRef::from_raw((*e).points), i),
                     );
-                    let mut cells: [*mut u16; 2] =
-                        [&raw mut name as *mut u16, &raw mut length0 as *mut u16];
-                    report_row(list, &raw mut cells as *mut *mut u16, 2);
+                    let cells: [&[u16]; 2] = [&name, &length0];
+                    insert_report_row(list, cells);
                     {
                         let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.stateMask = 61440u32;
@@ -4467,7 +4434,7 @@ unsafe extern "C" fn edge_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
     if e.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*e).layout, msg, wp, lp) {
+    if resize_dialog(h, (*e).layout, msg, wp, lp) {
         if msg == 5u32 {
             edge_columns((*e).grid);
         }
@@ -4640,7 +4607,7 @@ unsafe extern "C" fn path_edited(h: *mut c_void, edits: *mut Json, context: *mut
             ..Default::default()
         };
         if native_dialog(
-            app.instance,
+            app().instance.get(),
             (227u16 as u64) as *mut u16,
             h,
             edge_dialog,
@@ -4863,14 +4830,14 @@ unsafe fn convert_room(idx: i32) {
         return;
     }
     let p: *mut Json = plan();
-    let tag: *mut Json = (*app.faces.room.offset(idx as isize)).tag;
-    let list: *mut Json = room_moldings(app.lib, p, tag);
+    let tag: *mut Json = (*app().faces.get().room.offset(idx as isize)).tag;
+    let list: *mut Json = room_moldings(scene_library(), p, tag);
     let rows: *mut Json = node(ARRAY);
     let mut s: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: p,
         level: floor_data(),
-        faces: &raw mut app.faces,
+        faces: app().faces.as_ptr(),
         room: idx,
         ..Default::default()
     };
@@ -4977,7 +4944,7 @@ unsafe fn convert_room(idx: i32) {
         let path: *mut Json = molding_room_path(
             p,
             floor_data(),
-            &raw mut app.faces,
+            app().faces.as_ptr(),
             idx,
             num(opt, c"height".as_ptr().cast_mut()),
             item,
@@ -5003,11 +4970,11 @@ unsafe fn convert_room(idx: i32) {
 }
 
 unsafe fn line_profile() -> *mut Json {
-    let mut name: *mut i8 = text(app.tool_options, c"profile".as_ptr().cast_mut());
+    let mut name: *mut i8 = text(app().tool_options.get(), c"profile".as_ptr().cast_mut());
     if (*name) == 0 {
         name = c"board-1x4".as_ptr().cast_mut();
     }
-    let pr: *mut Json = profile_by_id(app.lib, name);
+    let pr: *mut Json = profile_by_id(scene_library(), name);
     return profile_item(
         pr,
         profile_kind(PlanRef::from_raw(pr)),
@@ -5026,8 +4993,8 @@ unsafe fn create_molding(q: *mut Json, closed: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn molding_draw(a: V, b: V) -> bool {
-    let closed: bool = app.variant == MOLD_PATH;
-    if !closed && app.variant != MOLD_LINE {
+    let closed: bool = app().variant.get() == MOLD_PATH;
+    if !closed && app().variant.get() != MOLD_LINE {
         return false;
     }
     if ((layer_locked(c"moldings".as_ptr().cast_mut()) as i32) != 0
@@ -5106,8 +5073,8 @@ pub unsafe extern "C" fn molding_hit(hit: PaintHit) -> bool {
         return false;
     }
     let pr: *mut Json = profile_by_id(
-        app.lib,
-        text(app.tool_options, c"profile".as_ptr().cast_mut()),
+        scene_library(),
+        text(app().tool_options.get(), c"profile".as_ptr().cast_mut()),
     );
     if pr.is_null() {
         return false;
@@ -5151,8 +5118,8 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
         if place_corner_trims(
             plan(),
             floor_data(),
-            &raw mut app.faces,
-            app.variant == TRIM_QUOIN,
+            app().faces.as_ptr(),
+            app().variant.get() == TRIM_QUOIN,
             &raw mut pos,
             &raw mut last,
         ) > 0
@@ -5167,24 +5134,24 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
         }
         return true;
     }
-    if app.variant != MOLD_REPLACE {
+    if app().variant.get() != MOLD_REPLACE {
         return false;
     }
     let pr: *mut Json = profile_by_id(
-        app.lib,
-        text(app.tool_options, c"profile".as_ptr().cast_mut()),
+        scene_library(),
+        text(app().tool_options.get(), c"profile".as_ptr().cast_mut()),
     );
     let mut o: *mut Json = pick_molding(pos);
     let path: bool = (o != (null_mut::<c_void>() as *mut Json));
     let r: i32 = if (path as i32) != 0 {
         (-1i32)
     } else {
-        room_at(&raw mut app.faces, pos)
+        room_at(app().faces.as_ptr(), pos)
     };
     if pr.is_null() || (!path && r < 0) {
-        if !app.status.is_null() {
+        if !app().status.get().is_null() {
             SetWindowTextW(
-                app.status,
+                app().status.get(),
                 wide_ptr!("Click inside a room or on a molding path."),
             );
         }
@@ -5193,7 +5160,7 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
     let room: *mut Room = (if (path as i32) != 0 {
         null_mut::<Room>()
     } else {
-        app.faces.room.offset(r as isize)
+        app().faces.get().room.offset(r as isize)
     });
     if !room.is_null() {
         o = (*room).tag;
@@ -5204,9 +5171,9 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
         || (item_locked(o) as i32) != 0
         || (layer_locked(c"moldings".as_ptr().cast_mut()) as i32) != 0
     {
-        if !app.status.is_null() {
+        if !app().status.get().is_null() {
             SetWindowTextW(
-                app.status,
+                app().status.get(),
                 wide_ptr!("Choose a visible, unlocked room or molding."),
             );
         }
@@ -5221,12 +5188,15 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
         let list: *mut Json = if (path as i32) != 0 {
             copy(get(o, c"items".as_ptr().cast_mut()))
         } else {
-            room_moldings(app.lib, plan(), o)
+            room_moldings(scene_library(), plan(), o)
         };
         if count(list) == 0 {
             drop(list);
-            if !app.status.is_null() {
-                SetWindowTextW(app.status, wide_ptr!("This room or path has no moldings."));
+            if !app().status.get().is_null() {
+                SetWindowTextW(
+                    app().status.get(),
+                    wide_ptr!("This room or path has no moldings."),
+                );
             }
             return true;
         }
@@ -5247,10 +5217,12 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
         drop(list);
         drop(rows);
     }
-    if k >= 0 && !change_profile(floor_data(), room, o, k - 1, pr, k == 0) && !app.status.is_null()
+    if k >= 0
+        && !change_profile(floor_data(), room, o, k - 1, pr, k == 0)
+        && !app().status.get().is_null()
     {
         SetWindowTextW(
-            app.status,
+            app().status.get(),
             wide_ptr!("No matching moldings need replacement. Shift-click to choose a profile."),
         );
     }
@@ -5283,7 +5255,7 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
         if place_corner_trims(
             plan(),
             floor_data(),
-            &raw mut app.faces,
+            app().faces.as_ptr(),
             cmd == TRIM_QUOINS,
             null_mut::<V>(),
             null_mut::<*mut Json>(),
@@ -5294,7 +5266,7 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
             notice(wide_ptr!("No untrimmed exterior corners found."));
         }
     } else if cmd == TRIM_BOARD || cmd == TRIM_QUOIN {
-        if app.view != PLAN_VIEW {
+        if app().view.get() != PLAN_VIEW {
             show_view(PLAN_VIEW);
         }
         start_variant(SELECT_TOOL, cmd, null_mut::<Json>());

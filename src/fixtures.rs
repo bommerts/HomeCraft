@@ -1,7 +1,7 @@
 use crate::*;
 unsafe fn item_of(o: *mut Json) -> *mut Json {
     return get(
-        get(app.lib.data, c"items".as_ptr().cast_mut()),
+        get(scene_library().data, c"items".as_ptr().cast_mut()),
         text(o, c"catalogId".as_ptr().cast_mut()),
     );
 }
@@ -917,7 +917,11 @@ pub unsafe extern "C" fn fixture_schedule(p: *mut Json, level: *mut i8) -> *mut 
                             let room: *mut i8 = (if at0 < 0 {
                                 c"".as_ptr().cast_mut()
                             } else {
-                                room_name(app.lib, p, (*rooms.room.offset(at0 as isize)).tag)
+                                room_name(
+                                    scene_library(),
+                                    p,
+                                    (*rooms.room.offset(at0 as isize)).tag,
+                                )
                             });
                             let mut w: [i8; 64] = [0; 64];
                             let mut d: [i8; 64] = [0; 64];
@@ -1046,7 +1050,7 @@ pub unsafe extern "C" fn fixture_command(cmd: i32) -> bool {
                 return true;
             }
             FX_LAND => {
-                let o: *mut Json = app.sel;
+                let o: *mut Json = app().sel.get();
                 let parent: *mut Json = if !o.is_null() {
                     support_at(plan(), o, xy(o), null_mut::<f64>())
                 } else {
@@ -1073,7 +1077,7 @@ pub unsafe extern "C" fn fixture_command(cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn placement_preview(pos: V, fits: *mut bool) -> *mut Json {
-    let item: *mut Json = app.item;
+    let item: *mut Json = app().item.get();
     let p: *mut Json = plan();
     (*fits) = true;
     if item.is_null() {
@@ -1086,7 +1090,7 @@ pub unsafe extern "C" fn placement_preview(pos: V, fits: *mut bool) -> *mut Json
         (get(item, c"special".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
     let fx: bool = (get(item, c"fx".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
     let free0: bool = keydown(17);
-    let range: f64 = if app.view == PLAN_VIEW {
+    let range: f64 = if app().view.get() == PLAN_VIEW {
         (14.0f64 / fmax(0.05f64, tool_zoom()))
     } else {
         8.0f64
@@ -1138,12 +1142,12 @@ pub unsafe extern "C" fn placement_preview(pos: V, fits: *mut bool) -> *mut Json
     }
     if !o.is_null()
         && !get(item, c"plant".as_ptr().cast_mut()).is_null()
-        && !get(app.tool_options, c"render".as_ptr().cast_mut()).is_null()
+        && !get(app().tool_options.get(), c"render".as_ptr().cast_mut()).is_null()
     {
         setstr(
             ensure(o, c"props".as_ptr().cast_mut(), OBJECT),
             c"render".as_ptr().cast_mut(),
-            text(app.tool_options, c"render".as_ptr().cast_mut()),
+            text(app().tool_options.get(), c"render".as_ptr().cast_mut()),
         );
     }
     return o;
@@ -1170,7 +1174,7 @@ pub unsafe extern "C" fn place_item(pos: V) -> *mut Json {
                 remove_builtin(o, parent);
             }
         }
-    } else if !cabinet_type(app.item).is_null() {
+    } else if !cabinet_type(app().item.get()).is_null() {
         notice(wide_ptr!("There is not enough room here for this cabinet. Hold Ctrl to place it without snapping."));
     } else {
         notice(wide_ptr!(
@@ -1183,7 +1187,7 @@ pub unsafe extern "C" fn place_item(pos: V) -> *mut Json {
 
 unsafe fn fixture_types(o: *mut Json) -> *mut Json {
     let rows: *mut Json = node(ARRAY);
-    let items: *mut Json = get(app.lib.data, c"items".as_ptr().cast_mut());
+    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
     let family: *mut i8 = text(fixture(o), c"family".as_ptr().cast_mut());
     if (*family) != 0 {
         {
@@ -1260,7 +1264,7 @@ unsafe fn apply_options(o: *mut Json, draft: *mut Json) {
             p,
             o,
             get(
-                get(app.lib.data, c"items".as_ptr().cast_mut()),
+                get(scene_library().data, c"items".as_ptr().cast_mut()),
                 text(draft, c"catalogId".as_ptr().cast_mut()),
             ),
         );
@@ -2161,7 +2165,7 @@ pub unsafe extern "C" fn item_mesh(s: *mut Scene, o: *mut Json, base: f64) -> bo
 
 #[no_mangle]
 pub unsafe extern "C" fn accepts_treatment(o: *mut Json) -> bool {
-    let def: *mut Json = definition(app.lib, o);
+    let def: *mut Json = definition(scene_library(), o);
     if is(
         o,
         c"kind".as_ptr().cast_mut(),

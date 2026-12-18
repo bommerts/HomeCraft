@@ -5,9 +5,9 @@
     non_camel_case_types,
     non_upper_case_globals,
     unused,
-    unreachable_code,
-    static_mut_refs
+    unreachable_code
 )]
+#![deny(static_mut_refs)]
 pub use core::{
     ffi::c_void,
     mem::{offset_of, size_of, zeroed},
@@ -49,10 +49,17 @@ pub const fn utf16<const N: usize>(s: &str) -> [u16; N] {
     out
 }
 #[macro_export]
-macro_rules! wide_ptr {
+macro_rules! wide_str {
     ($s:literal) => {{
         static TEXT: [u16; $s.len() + 1] = $crate::utf16($s);
-        TEXT.as_ptr().cast_mut()
+        &TEXT
+    }};
+}
+
+#[macro_export]
+macro_rules! wide_ptr {
+    ($s:literal) => {{
+        $crate::wide_str!($s).as_ptr().cast_mut()
     }};
 }
 
@@ -127,6 +134,12 @@ macro_rules! format_utf8 {
     }};
 }
 
+mod gl;
+pub use gl::{init_gl, release_gl, release_texture_names};
+mod gdi;
+pub use gdi::*;
+mod state;
+pub use state::*;
 mod sys;
 pub use sys::*;
 mod types;

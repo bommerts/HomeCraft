@@ -4,7 +4,7 @@ pub unsafe extern "C" fn building_room(p: *mut Json, r: *mut Room) -> bool {
     if r.is_null() {
         return false;
     }
-    let kind: *mut i8 = room_kind(app.lib, p, (*r).tag);
+    let kind: *mut i8 = room_kind(scene_library(), p, (*r).tag);
     return !(strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0)
         && !(strcmp(kind, c"porch".as_ptr().cast_mut()) == 0);
 }
@@ -823,8 +823,8 @@ unsafe fn edit_floor() {
     let l: *mut Json = floor_data();
     let temp: *mut Json = copy(l);
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let below: *mut Json = at(levels, app.level - 1);
-    let above: *mut Json = at(levels, app.level + 1);
+    let below: *mut Json = at(levels, app().level.get() - 1);
+    let above: *mut Json = at(levels, app().level.get() + 1);
     let floor0: bool = is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut());
     let can: bool = (floor0 as i32) != 0
         && (is(
@@ -1041,7 +1041,7 @@ unsafe fn edit_floor() {
         {
             unset(temp, c"_below".as_ptr().cast_mut());
         }
-        changed(floor_settings(plan(), app.level, temp));
+        changed(floor_settings(plan(), app().level.get(), temp));
     }
     drop(temp);
 }
@@ -1089,7 +1089,7 @@ unsafe fn build_floor(insert: bool) {
         }
     }
     let index: i32 = if (insert as i32) != 0 {
-        app.level
+        app().level.get()
     } else {
         count(a)
     };
@@ -1097,13 +1097,13 @@ unsafe fn build_floor(insert: bool) {
     setstr(
         options,
         c"from".as_ptr().cast_mut(),
-        if (is(app.prefs, method, c"blank".as_ptr().cast_mut()) as i32) != 0 {
+        if (is(app().prefs.get(), method, c"blank".as_ptr().cast_mut()) as i32) != 0 {
             c"blank".as_ptr().cast_mut()
         } else {
             id(at(
                 a,
                 if (insert as i32) != 0 {
-                    app.level
+                    app().level.get()
                 } else {
                     (count(a) - 1)
                 },
@@ -1194,7 +1194,7 @@ unsafe fn build_floor(insert: bool) {
         let l: *mut Json = new_floor(p, index, from, options);
         if !l.is_null() {
             setstr(
-                app.prefs,
+                app().prefs.get(),
                 method,
                 if !from.is_null() {
                     c"derive".as_ptr().cast_mut()
@@ -1203,7 +1203,7 @@ unsafe fn build_floor(insert: bool) {
                 },
             );
             preferences_save();
-            app.level = index;
+            app().level.set(index);
             select_one(null_mut::<Json>());
         }
         changed((l != (null_mut::<c_void>() as *mut Json)));
@@ -1214,19 +1214,26 @@ unsafe fn build_floor(insert: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn reference_floor() -> *mut Json {
-    if !app.ghost {
+    if !app().ghost.get() {
         return null_mut::<Json>();
     }
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let chosen: *mut Json = (if (*(&raw mut app.reference_level as *mut i8) as i32) != 0 {
-        find_id(levels, &raw mut app.reference_level as *mut i8)
+    let chosen: *mut Json = (if (*(app().reference_level.as_ptr().cast::<i8>()) as i32) != 0 {
+        find_id(levels, app().reference_level.as_ptr().cast::<i8>())
     } else {
         null_mut::<Json>()
     });
     if !chosen.is_null() && chosen != floor_data() {
         return chosen;
     }
-    return at(levels, if app.level != 0 { (app.level - 1) } else { 1 });
+    return at(
+        levels,
+        if app().level.get() != 0 {
+            (app().level.get() - 1)
+        } else {
+            1
+        },
+    );
 }
 
 unsafe extern "C" fn reference_edit(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
@@ -1271,12 +1278,12 @@ unsafe fn change_reference() {
         }
     }
     setstr(opts, c"current".as_ptr().cast_mut(), level_id());
-    setbool(opts, c"below".as_ptr().cast_mut(), app.ghost);
-    setbool(opts, c"above".as_ptr().cast_mut(), app.above);
+    setbool(opts, c"below".as_ptr().cast_mut(), app().ghost.get());
+    setbool(opts, c"above".as_ptr().cast_mut(), app().above.get());
     setstr(
         opts,
         c"reference".as_ptr().cast_mut(),
-        &raw mut app.reference_level as *mut i8,
+        app().reference_level.as_ptr().cast::<i8>(),
     );
     let mut f: [Setting; 4] = [
         Setting {
@@ -1327,21 +1334,21 @@ unsafe fn change_reference() {
     };
     if inspect_settings(&raw mut ui) {
         snprintf(
-            &raw mut app.reference_level as *mut i8,
+            app().reference_level.as_ptr().cast::<i8>(),
             size_of::<[i8; 512]>(),
             c"%s".as_ptr().cast_mut(),
             text(opts, c"reference".as_ptr().cast_mut()),
         );
-        if (flag(opts, c"below".as_ptr().cast_mut()) as i32) != (app.ghost as i32)
-            || (flag(opts, c"above".as_ptr().cast_mut()) as i32) != (app.above as i32)
+        if (flag(opts, c"below".as_ptr().cast_mut()) as i32) != (app().ghost.get() as i32)
+            || (flag(opts, c"above".as_ptr().cast_mut()) as i32) != (app().above.get() as i32)
         {
             setbool(
-                app.prefs,
+                app().prefs.get(),
                 c"showBelow".as_ptr().cast_mut(),
                 flag(opts, c"below".as_ptr().cast_mut()),
             );
             setbool(
-                app.prefs,
+                app().prefs.get(),
                 c"showAbove".as_ptr().cast_mut(),
                 flag(opts, c"above".as_ptr().cast_mut()),
             );
@@ -1352,7 +1359,7 @@ unsafe fn change_reference() {
             let mut i: i32 = 0;
             'cycle2: while i < count(levels) {
                 if is(opts, c"current".as_ptr().cast_mut(), id(at(levels, i))) {
-                    if app.level != i {
+                    if app().level.get() != i {
                         change_floor(i);
                     }
                     break 'cycle2;

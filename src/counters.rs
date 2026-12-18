@@ -812,7 +812,7 @@ unsafe fn decorate(r: &Run<'_>, top: &Counter, a: V, b: V) -> Edge {
         edge.splash = role != CAB_FRONT;
         edge.exposed = false;
     }
-    let items = get(app.lib.data, key(c"items"));
+    let items = get(scene_library().data, key(c"items"));
     let top_z = top.bottom + top.thickness;
     for o in nodes(get(r.plan, key(c"objects"))) {
         if !same_level(PlanRef::from_raw(o), owner) || in_group(r, o) {
@@ -1163,7 +1163,7 @@ unsafe fn grouped_top(r: &mut Run<'_>) {
 }
 
 unsafe fn default_size(p: *mut Json, family: &CStr, name: &CStr) -> f64 {
-    let builtin = PlanRef::from_raw(property(app.lib.data, key(c"cabinets.family")));
+    let builtin = PlanRef::from_raw(property(scene_library().data, key(c"cabinets.family")));
     PlanRef::from_raw(p)
         .settings()
         .field(c"cabinets")
@@ -1396,7 +1396,7 @@ pub unsafe extern "C" fn add_splash(p: *mut Json, level: *mut Json, a: V, b: V) 
 
 #[no_mangle]
 pub unsafe extern "C" fn custom_counter_draw(mut a: V, mut b: V) -> bool {
-    let cmd = app.variant;
+    let cmd = app().variant.get();
     let o = if cmd == SPLASH_DRAW {
         add_splash(plan(), floor_data(), a, b)
     } else if cmd == COUNTER_DRAW || cmd == COUNTER_HOLE {

@@ -827,7 +827,7 @@ pub unsafe extern "C" fn survey_points(
 
 #[no_mangle]
 pub unsafe extern "C" fn show_site() {
-    if app.view != PLAN_VIEW {
+    if app().view.get() != PLAN_VIEW {
         show_view(PLAN_VIEW);
     }
     let l: *mut Json = site_floor(plan());
@@ -889,9 +889,9 @@ unsafe extern "C" fn survey_diagram(
     let error: *mut u16 = survey_update(&mut *d, draft);
     let cloud: &SurveyCloud = &(*d).cloud;
     let points = cloud.data.as_slice();
-    theme_fill(dc, &raw mut r, ui_palette.field);
+    theme_fill(dc, &raw mut r, ui_colors().field);
     SetBkMode(dc, 1);
-    SetTextColor(dc, ui_palette.text);
+    SetTextColor(dc, ui_colors().text);
     InflateRect(&raw mut r, -8i32, -8i32);
     if !error.is_null() {
         DrawTextW(dc, error, -1i32, &raw mut r, ((1 | 16) | 2048) as u32);
@@ -990,7 +990,7 @@ unsafe extern "C" fn survey_diagram(
     let state: i32 = SaveDC(dc);
     SelectObject(dc, GetStockObject(19));
     SelectObject(dc, GetStockObject(5));
-    SetDCPenColor(dc, ui_palette.border);
+    SetDCPenColor(dc, ui_colors().border);
     let half: V = mul(size, zoom * 0.5f64);
     if flag(draft, c"fit".as_ptr().cast_mut()) {
         Rectangle(
@@ -1016,9 +1016,9 @@ unsafe extern "C" fn survey_diagram(
         SetDCBrushColor(
             dc,
             if sample.z >= middle {
-                ui_palette.accent
+                ui_colors().accent
             } else {
-                ui_palette.text
+                ui_colors().text
             },
         );
         Ellipse(dc, x - radius, y - radius, x + radius + 1, y + radius + 1);
@@ -1123,7 +1123,7 @@ unsafe fn import_data() {
             v(0.0f64, 0.0f64)
         },
     );
-    setpt(opts, c"view".as_ptr().cast_mut(), app.center);
+    setpt(opts, c"view".as_ptr().cast_mut(), app().center.get());
     setstr(
         opts,
         c"place".as_ptr().cast_mut(),
@@ -2005,7 +2005,7 @@ pub unsafe extern "C" fn survey_parcel(o: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn survey_click(p: V) -> bool {
-    if app.variant != SITE_BEARINGS {
+    if app().variant.get() != SITE_BEARINGS {
         return false;
     }
     set_tool(SELECT_TOOL);
@@ -2029,13 +2029,13 @@ pub unsafe extern "C" fn survey_command(cmd: i32) -> bool {
     }
     show_site();
     if strcmp(
-        entity_group(plan(), app.sel),
+        entity_group(plan(), app().sel.get()),
         c"propertyLines".as_ptr().cast_mut(),
     ) == 0
     {
         bearings(
-            xy(at(get(app.sel, c"pts".as_ptr().cast_mut()), 0)),
-            app.sel,
+            xy(at(get(app().sel.get(), c"pts".as_ptr().cast_mut()), 0)),
+            app().sel.get(),
             false,
         );
     } else {

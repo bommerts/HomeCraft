@@ -24,34 +24,34 @@ const MAX_LOOPS: usize = 8192;
 const MAX_DEGREE: usize = 32;
 
 #[no_mangle]
-pub static mut dxf_units: [DxfUnit; 6] = [
+pub static dxf_units: [DxfUnit; 6] = [
     DxfUnit {
-        id: c"in".as_ptr().cast_mut(),
+        id: StaticText::new(c"in"),
         code: 1,
         scale: 1.0f64,
     },
     DxfUnit {
-        id: c"ft".as_ptr().cast_mut(),
+        id: StaticText::new(c"ft"),
         code: 2,
         scale: 12.0f64,
     },
     DxfUnit {
-        id: c"mm".as_ptr().cast_mut(),
+        id: StaticText::new(c"mm"),
         code: 4,
         scale: 1.0f64 / 25.4f64,
     },
     DxfUnit {
-        id: c"cm".as_ptr().cast_mut(),
+        id: StaticText::new(c"cm"),
         code: 5,
         scale: 1.0f64 / 2.54f64,
     },
     DxfUnit {
-        id: c"m".as_ptr().cast_mut(),
+        id: StaticText::new(c"m"),
         code: 6,
         scale: 1.0f64 / 0.0254f64,
     },
     DxfUnit {
-        id: c"yd".as_ptr().cast_mut(),
+        id: StaticText::new(c"yd"),
         code: 10,
         scale: 36.0f64,
     },
@@ -78,35 +78,37 @@ fn guessed_unit(codes: [i32; 6], units: i32, measurement: i32, extent: Bounds) -
     }
 }
 
-/// # Safety
-/// `name` must be null or NUL-terminated text.
-#[no_mangle]
-pub unsafe extern "C" fn dxf_unit(name: *mut i8) -> *mut DxfUnit {
-    let first = (&raw mut dxf_units).cast::<DxfUnit>();
-    if name.is_null() {
-        return first;
-    }
-    // SAFETY: the caller passes terminated text. Every unit has a static name,
-    // the table is never edited, and the index stays inside it.
-    unsafe {
-        let name = CStr::from_ptr(name);
-        let units = (&raw const dxf_units).read();
-        let found = units.iter().position(|u| CStr::from_ptr(u.id) == name);
-        first.add(found.unwrap_or(0))
-    }
+pub(crate) fn drawing_unit(name: &CStr) -> &'static DxfUnit {
+    dxf_units
+        .iter()
+        .find(|u| u.id.text() == name)
+        .unwrap_or(&dxf_units[0])
+}
+
+pub(crate) fn guess_unit(d: &DxfFile) -> &'static DxfUnit {
+    let i = guessed_unit(dxf_units.map(|u| u.code), d.units, d.measurement, d.extent);
+    &dxf_units[i]
 }
 
 /// # Safety
-/// `d` must point to a live drawing.
+/// The name must be null or point to NUL-terminated text.
 #[no_mangle]
-pub unsafe extern "C" fn dxf_guess(d: *mut DxfFile) -> *mut DxfUnit {
-    // SAFETY: the caller passes a live drawing. The table is never edited, and
-    // `guessed_unit` returns an index inside it.
-    unsafe {
-        let codes = (&raw const dxf_units).read().map(|unit| unit.code);
-        let i = guessed_unit(codes, (*d).units, (*d).measurement, (*d).extent);
-        (&raw mut dxf_units).cast::<DxfUnit>().add(i)
+pub unsafe extern "C" fn dxf_unit(name: *const i8) -> *const DxfUnit {
+    if name.is_null() {
+        return &dxf_units[0];
     }
+    // SAFETY: the name is live and terminated for this lookup.
+    drawing_unit(unsafe { CStr::from_ptr(name) })
+}
+
+/// # Safety
+/// The file must be null or point to a live, initialized drawing.
+#[no_mangle]
+pub unsafe extern "C" fn dxf_guess(d: *const DxfFile) -> *const DxfUnit {
+    // SAFETY: the file is borrowed only for this lookup.
+    unsafe { d.as_ref() }
+        .map(guess_unit)
+        .unwrap_or(&dxf_units[0])
 }
 
 /// One DXF group: its code and the offset of its NUL-terminated value in
@@ -3038,7 +3040,7 @@ mod tests {
                 CStr::from_ptr((&raw const (*file).version).cast()),
                 c"AC1015"
             );
-            assert_eq!(CStr::from_ptr((*dxf_guess(file)).id), c"mm");
+            assert_eq!((*dxf_guess(file)).id.text(), c"mm");
             let layers = PlanRef::from_raw((*file).layers);
             assert_eq!(layers.count(), 2);
             assert_eq!(layers.at(0).text(c"name"), c"0");

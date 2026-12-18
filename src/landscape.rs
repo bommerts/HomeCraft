@@ -1037,8 +1037,8 @@ pub unsafe extern "C" fn walk_level_base(
 ) -> f64 {
     let mut own: Faces = Faces::default();
     let mut rooms: *mut Faces = &raw mut own;
-    if p == plan() && floor_data() == level && app.faces.n != 0 {
-        rooms = &raw mut app.faces;
+    if p == plan() && floor_data() == level && app().faces.get().n != 0 {
+        rooms = app().faces.as_ptr();
     } else if count(get(p, c"walls".as_ptr().cast_mut())) != 0 {
         own = detect(p, id(level));
     }

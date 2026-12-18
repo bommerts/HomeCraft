@@ -4,6 +4,7 @@
 //! the file stops at 512 MB and cues are limited by the frame count. The rest of
 //! this file adapts Media Foundation objects, which need unsafe calls.
 
+use crate::Com;
 use crate::{
     __MIDL___MIDL_itf_mfobjects_0000_0009_0003, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     IID_IMFTransform, IMFActivate, IMFByteStream, IMFCollection, IMFMediaBuffer, IMFMediaType,
@@ -17,7 +18,7 @@ use crate::{
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
 };
 use std::ffi::c_void;
-use std::ptr::{null_mut, NonNull};
+use std::ptr::null_mut;
 use std::slice;
 
 const FILE_LIMIT: u32 = 512 * 1024 * 1024;
@@ -376,31 +377,6 @@ macro_rules! com {
     }};
 }
 
-/// One counted reference to a COM object, released on drop.
-struct Com<T>(NonNull<T>);
-
-impl<T> Com<T> {
-    /// # Safety
-    /// `p` must be null or a COM interface with a reference to give up.
-    unsafe fn from_raw(p: *mut T) -> Option<Self> {
-        NonNull::new(p).map(Com)
-    }
-
-    fn ptr(&self) -> *mut T {
-        self.0.as_ptr()
-    }
-}
-
-impl<T> Drop for Com<T> {
-    fn drop(&mut self) {
-        // SAFETY: every COM interface starts with the IUnknown methods, and
-        // `from_raw` passed the reference to this object.
-        unsafe {
-            com!(self.ptr().cast::<IUnknown>(), Release());
-        }
-    }
-}
-
 /// The stream of the file being saved, borrowed from the movie.
 struct NativeStream(*mut IMFByteStream);
 
@@ -473,7 +449,7 @@ unsafe fn open_encoder(
     let mut tr: *mut IMFTransform = null_mut();
     if com!(
         activate.ptr(),
-        ActivateObject(&raw mut IID_IMFTransform, (&raw mut tr).cast())
+        ActivateObject(&raw const IID_IMFTransform, (&raw mut tr).cast())
     ) < 0
     {
         return None;

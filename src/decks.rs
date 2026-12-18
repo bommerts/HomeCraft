@@ -141,7 +141,7 @@ fn supporting(w: PlanRef<'_>) -> bool {
 /// `p` and `tag` must be null or live nodes, unchanged while the text is used.
 unsafe fn function_of<'a>(p: *mut Json, tag: *mut Json) -> &'a CStr {
     // SAFETY: room functions are terminated text in the plan or library.
-    unsafe { CStr::from_ptr(room_function(app.lib, p, tag)) }
+    unsafe { CStr::from_ptr(room_function(scene_library(), p, tag)) }
 }
 
 #[no_mangle]
@@ -1432,8 +1432,8 @@ pub unsafe extern "C" fn deck_surface(p: *mut Json, level: *mut Json, pos: V, la
     let mut own: Faces = Faces::default();
     let mut f: *mut Faces = &raw mut own;
     if platform {
-        if plan() == p && floor_data() == level && app.faces.n != 0 {
-            f = &raw mut app.faces;
+        if plan() == p && floor_data() == level && app().faces.get().n != 0 {
+            f = app().faces.as_ptr();
         } else {
             own = detect(p, id(level));
         }
@@ -1803,7 +1803,7 @@ unsafe fn bay_context<'a>(p: *mut Json, faces: FaceRef<'_>, e: Side<'a>, base: f
         };
         // SAFETY: the tag belongs to this plan, and a kind is terminated text.
         unsafe {
-            porch |= CStr::from_ptr(room_kind(app.lib, p, tag)) == c"porch";
+            porch |= CStr::from_ptr(room_kind(scene_library(), p, tag)) == c"porch";
             if is_platform(p, tag) {
                 let height = base + platform_height(p, tag);
                 if height > top {
@@ -2836,7 +2836,7 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
         .is_null()
         {
             let base = num(floor_data(), c"elevation".as_ptr().cast_mut());
-            let faces = FaceRef::from_raw(&raw const app.faces);
+            let faces = FaceRef::from_raw(app().faces.as_ptr().cast_const());
             let object = PlanRef::from_raw(o);
             inferred = faces
                 .sides()
@@ -3087,13 +3087,13 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
 
 unsafe fn active_deck(cmd: i32) -> *mut DeckPreset {
     return (if cmd == DECK {
-        (&raw mut app.deck_preset as *mut DeckPreset)
+        (app().deck_preset.as_ptr().cast::<DeckPreset>())
     } else {
         (if cmd == DRAW_PORCH {
-            (&raw mut app.deck_preset as *mut DeckPreset).offset(1isize)
+            (app().deck_preset.as_ptr().cast::<DeckPreset>()).offset(1isize)
         } else {
             (if cmd == PATIO {
-                (&raw mut app.deck_preset as *mut DeckPreset).offset(2isize)
+                (app().deck_preset.as_ptr().cast::<DeckPreset>()).offset(2isize)
             } else {
                 null_mut::<DeckPreset>()
             })
@@ -3169,16 +3169,16 @@ pub unsafe extern "C" fn deck_preset(command: i32) -> *mut Json {
 }
 
 unsafe fn edit_deck_preset(reset: bool) {
-    let d: *mut DeckPreset = active_deck(app.variant);
+    let d: *mut DeckPreset = active_deck(app().variant.get());
     if d.is_null() {
         return;
     }
     if reset {
         (*d) = DeckPreset::default();
     } else {
-        let o: *mut Json = deck_preset(app.variant);
+        let o: *mut Json = deck_preset(app().variant.get());
         let mats: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
-        let patio: bool = app.variant == PATIO;
+        let patio: bool = app().variant.get() == PATIO;
         let height: f64 = if (patio as i32) != 0 {
             (number(
                 settings(plan()),
@@ -3186,7 +3186,7 @@ unsafe fn edit_deck_preset(reset: bool) {
                 grade_height(plan()),
             ) - num(floor_data(), c"elevation".as_ptr().cast_mut()))
         } else {
-            (if app.variant == DRAW_PORCH {
+            (if app().variant.get() == DRAW_PORCH {
                 (-1i32 as f64)
             } else {
                 (-7.5f64)
@@ -3201,7 +3201,7 @@ unsafe fn edit_deck_preset(reset: bool) {
             title: if (patio as i32) != 0 {
                 wide_ptr!("New Patio Settings")
             } else {
-                (if app.variant == DRAW_PORCH {
+                (if app().variant.get() == DRAW_PORCH {
                     wide_ptr!("New Porch Settings")
                 } else {
                     wide_ptr!("New Deck Settings")
@@ -3252,12 +3252,12 @@ unsafe extern "C" fn finish_deck(pts: *mut Json) {
         notice(wide_ptr!("Draw a platform of at least four square feet."));
         return;
     }
-    let opts: *mut Json = deck_preset(app.variant);
-    if !opts.is_null() && !app.tool_options.is_null() {
-        merge_fields(opts, app.tool_options);
+    let opts: *mut Json = deck_preset(app().variant.get());
+    if !opts.is_null() && !app().tool_options.get().is_null() {
+        merge_fields(opts, app().tool_options.get());
     }
     let mut o: *mut Json = null_mut::<Json>();
-    if app.variant == PATIO {
+    if app().variant.get() == PATIO {
         o = create(plan(), c"decks".as_ptr().cast_mut(), level_id());
         setstr(o, c"kind".as_ptr().cast_mut(), c"patio".as_ptr().cast_mut());
         put(o, c"pts".as_ptr().cast_mut(), copy(pts));
@@ -3279,7 +3279,7 @@ unsafe extern "C" fn finish_deck(pts: *mut Json) {
         o = add_deck_room(
             plan(),
             floor_data(),
-            if app.variant == DRAW_PORCH {
+            if app().variant.get() == DRAW_PORCH {
                 c"porch".as_ptr().cast_mut()
             } else {
                 c"deck".as_ptr().cast_mut()
@@ -3302,7 +3302,7 @@ pub unsafe extern "C" fn deck_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == DECK_TO_ROOM {
-        let old: *mut Json = app.sel;
+        let old: *mut Json = app().sel.get();
         if old.is_null()
             || find_id(get(plan(), c"decks".as_ptr().cast_mut()), id(old)) != old
             || (is(
@@ -3339,13 +3339,14 @@ pub unsafe extern "C" fn deck_command(cmd: i32) -> bool {
     if cmd != DECK_DETAILS {
         return false;
     }
-    if deck_specification(app.sel) {
+    if deck_specification(app().sel.get()) {
         return true;
     }
-    let i: i32 = room_at(&raw mut app.faces, app.mouse);
-    if !app.sel.is_null() && (is_platform(plan(), app.sel) as i32) != 0 {
-        room_specification(app.sel, -1i32);
-    } else if i >= 0 && (is_platform(plan(), (*app.faces.room.offset(i as isize)).tag) as i32) != 0
+    let i: i32 = room_at(app().faces.as_ptr(), app().mouse.get());
+    if !app().sel.get().is_null() && (is_platform(plan(), app().sel.get()) as i32) != 0 {
+        room_specification(app().sel.get(), -1i32);
+    } else if i >= 0
+        && (is_platform(plan(), (*app().faces.get().room.offset(i as isize)).tag) as i32) != 0
     {
         room_specification(null_mut::<Json>(), i);
     } else {
@@ -3356,7 +3357,7 @@ pub unsafe extern "C" fn deck_command(cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn deck_draw(a: V, b: V) -> bool {
-    if app.variant != DECK_RAIL {
+    if app().variant.get() != DECK_RAIL {
         return false;
     }
     let w: *mut Json = draw_railing(plan(), floor_data(), a, b, true);

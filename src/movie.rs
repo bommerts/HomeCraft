@@ -1,3 +1,4 @@
+use crate::gl::{self, fixed::*};
 use crate::*;
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -16,31 +17,31 @@ pub struct Movie {
     pub com: bool,
     pub created: bool,
 }
-unsafe fn media_format(type_: *mut IMFMediaType, m: *mut Movie, codec: *mut _GUID) -> bool {
+unsafe fn media_format(type_: *mut IMFMediaType, m: *mut Movie, codec: *const _GUID) -> bool {
     return (((*(*type_).lpVtbl).SetGUID)(
         type_,
-        &raw mut MF_MT_MAJOR_TYPE,
-        &raw mut MFMediaType_Video,
+        &raw const MF_MT_MAJOR_TYPE,
+        &raw const MFMediaType_Video,
     ) >= 0
-        && ((*(*type_).lpVtbl).SetGUID)(type_, &raw mut MF_MT_SUBTYPE, codec) >= 0
+        && ((*(*type_).lpVtbl).SetGUID)(type_, &raw const MF_MT_SUBTYPE, codec) >= 0
         && ((*(*type_).lpVtbl).SetUINT32)(
             type_,
-            &raw mut MF_MT_INTERLACE_MODE,
+            &raw const MF_MT_INTERLACE_MODE,
             MFVideoInterlace_Progressive as u32,
         ) >= 0
         && ((*(*type_).lpVtbl).SetUINT64)(
             type_,
-            &raw mut MF_MT_FRAME_SIZE,
+            &raw const MF_MT_FRAME_SIZE,
             ((((*m).width as u64) << 32) | (((*m).height as u32) as u64)),
         ) >= 0
         && ((*(*type_).lpVtbl).SetUINT64)(
             type_,
-            &raw mut MF_MT_FRAME_RATE,
+            &raw const MF_MT_FRAME_RATE,
             ((((*m).fps as u64) << 32) | 1u64),
         ) >= 0
         && ((*(*type_).lpVtbl).SetUINT64)(
             type_,
-            &raw mut MF_MT_PIXEL_ASPECT_RATIO,
+            &raw const MF_MT_PIXEL_ASPECT_RATIO,
             4294967297u64,
         ) >= 0);
 }
@@ -140,19 +141,19 @@ pub unsafe extern "C" fn movie_begin(
             out,
             m,
             if (webm as i32) != 0 {
-                (&raw mut MFVideoFormat_VP90)
+                (&raw const MFVideoFormat_VP90)
             } else {
-                (&raw mut MFVideoFormat_H264)
+                (&raw const MFVideoFormat_H264)
             },
         ) as i32)
             != 0
         && ((*(*out).lpVtbl).SetUINT32)(
             out,
-            &raw mut MF_MT_AVG_BITRATE,
+            &raw const MF_MT_AVG_BITRATE,
             video_bitrate(width, height, fps, quality),
         ) >= 0
         && MFCreateMediaType(&raw mut in_) >= 0
-        && (media_format(in_, m, &raw mut MFVideoFormat_NV12) as i32) != 0);
+        && (media_format(in_, m, &raw const MFVideoFormat_NV12) as i32) != 0);
     if (ok as i32) != 0 && (webm as i32) != 0 {
         (*m).webm = webm_begin((*m).stream, in_, out, width, height, fps);
         ok = ((*m).webm != (null_mut::<c_void>() as *mut WebM));
@@ -185,67 +186,69 @@ pub unsafe extern "C" fn movie_begin(
     return m;
 }
 
-/* Limited-range BT.601 with one averaged UV pair per 2x2 block. */
+// Limited-range BT.601 with one averaged UV pair per 2x2 block. Encoder
+// buffers are uninitialized until every luma and chroma byte is written.
+use std::mem::MaybeUninit;
 
-unsafe fn nv12(dst: *mut u8, src: *mut u32, w: i32, h: i32) {
-    let mut uv: *mut u8 = dst.offset((w * h) as isize);
+fn nv12(dst: &mut [MaybeUninit<u8>], src: &[u32], width: usize, height: usize) -> bool {
+    if width == 0
+        || height == 0
+        || (width | height) & 1 != 0
+        || width.checked_mul(height) != Some(src.len())
+        || src.len().checked_add(src.len() / 2) != Some(dst.len())
     {
-        let mut y: i32 = 0;
-        while y < h {
-            {
-                let mut x: i32 = 0;
-                while x < w {
-                    {
-                        let mut rr: i32 = 0;
-                        let mut gg: i32 = 0;
-                        let mut bb: i32 = 0;
-                        {
-                            let mut k: i32 = 0;
-                            while k < 4 {
-                                {
-                                    let i: i32 = (y + k / 2) * w + x + (k & 1);
-                                    let p: u32 = *src.offset(i as isize);
-                                    let r: i32 = ((p >> 16) & 255u32) as i32;
-                                    let g: i32 = ((p >> 8) & 255u32) as i32;
-                                    let b: i32 = (p & 255u32) as i32;
-                                    (*dst.offset(i as isize)) =
-                                        (16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)) as u8;
-                                    rr += r;
-                                    gg += g;
-                                    bb += b;
-                                }
-                                k += 1;
-                            }
-                        }
-                        (*{
-                            let place = &raw mut uv;
-                            let old = *place;
-                            *place = (*place).add(1);
-                            old
-                        }) = (128 + ((((-38i32) * rr - 74 * gg) + 112 * bb + 512) >> 10)) as u8;
-                        (*{
-                            let place = &raw mut uv;
-                            let old = *place;
-                            *place = (*place).add(1);
-                            old
-                        }) = (128 + (((112 * rr - 94 * gg - 18 * bb) + 512) >> 10)) as u8;
-                    }
-                    x += 2;
-                }
-            }
-            y += 2;
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn movie_frame(m: *mut Movie, pixels: *mut u32) -> bool {
-    if m.is_null() || pixels.is_null() {
         return false;
     }
+    let (luma, chroma) = dst.split_at_mut(src.len());
+    let mut pairs = chroma.chunks_exact_mut(2);
+    for y in (0..height).step_by(2) {
+        for x in (0..width).step_by(2) {
+            let (mut rr, mut gg, mut bb) = (0, 0, 0);
+            for i in [y * width + x, (y + 1) * width + x] {
+                for j in [i, i + 1] {
+                    let [b, g, r, _] = src[j].to_le_bytes().map(i32::from);
+                    luma[j].write((16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)) as u8);
+                    rr += r;
+                    gg += g;
+                    bb += b;
+                }
+            }
+            let Some(pair) = pairs.next() else {
+                return false;
+            };
+            pair[0].write((128 + ((-38 * rr - 74 * gg + 112 * bb + 512) >> 10)) as u8);
+            pair[1].write((128 + ((112 * rr - 94 * gg - 18 * bb + 512) >> 10)) as u8);
+        }
+    }
+    true
+}
+
+/// # Safety
+/// m belongs to the current thread and was returned by movie_begin. Supply
+/// one readable, tightly packed frame for its dimensions. The caller may
+/// not reenter this encoder until the operation finishes.
+#[no_mangle]
+pub unsafe extern "C" fn movie_frame(m: *mut Movie, pixels: *mut u32) -> bool {
+    if m.is_null() || pixels.is_null() || !pixels.is_aligned() {
+        return false;
+    }
+    let Some(count) = gl::pixel_count((*m).width, (*m).height) else {
+        return false;
+    };
+    // SAFETY: the native caller guarantees the complete frame is readable.
+    unsafe { submit_frame(m, std::slice::from_raw_parts(pixels, count)) }
+}
+
+unsafe fn submit_frame(m: *mut Movie, pixels: &[u32]) -> bool {
+    let (width, height) = ((*m).width, (*m).height);
+    if gl::pixel_count(width, height) != Some(pixels.len()) || pixels.len() > 4096 * 2304 {
+        return false;
+    }
+
     let mut buffer: *mut IMFMediaBuffer = null_mut::<IMFMediaBuffer>();
     let mut sample: *mut IMFSample = null_mut::<IMFSample>();
     let mut dst: *mut u8 = null_mut::<u8>();
+    let mut capacity = 0u32;
     let size: u32 = (((*m).width * (*m).height * 3) / 2) as u32;
     let start: i64 = (((*m).frame as i64) * 10000000i64) / ((*m).fps as i64);
     let end: i64 = ((((*m).frame + 1) as i64) * 10000000i64) / ((*m).fps as i64);
@@ -254,11 +257,20 @@ pub unsafe extern "C" fn movie_frame(m: *mut Movie, pixels: *mut u32) -> bool {
         && ((*(*(*m).stream).lpVtbl).GetLength)((*m).stream, &raw mut bytes) >= 0
         && bytes < 512u64 * 1024u64 * 1024u64
         && MFCreateMemoryBuffer(size, &raw mut buffer) >= 0
-        && ((*(*buffer).lpVtbl).Lock)(buffer, &raw mut dst, null_mut::<u32>(), null_mut::<u32>())
-            >= 0;
+        && ((*(*buffer).lpVtbl).Lock)(buffer, &raw mut dst, &mut capacity, null_mut::<u32>()) >= 0;
     if ok {
-        nv12(dst, pixels, (*m).width, (*m).height);
+        // SAFETY: a successful Lock exposes capacity bytes until Unlock.
+        // Treat them as uninitialized until conversion has filled both planes.
+        let converted = !dst.is_null()
+            && capacity >= size
+            && nv12(
+                unsafe { std::slice::from_raw_parts_mut(dst.cast(), size as usize) },
+                pixels,
+                width as usize,
+                height as usize,
+            );
         ok = (((*(*buffer).lpVtbl).Unlock)(buffer) >= 0
+            && converted
             && ((*(*buffer).lpVtbl).SetCurrentLength)(buffer, size) >= 0
             && MFCreateSample(&raw mut sample) >= 0
             && ((*(*sample).lpVtbl).AddBuffer)(sample, buffer) >= 0
@@ -333,39 +345,233 @@ pub unsafe extern "C" fn movie_end(m: *mut Movie, save: bool) -> bool {
     return ok;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
+
+/// One encoder, always finalized or canceled on its creating thread. The
+/// temporary output is not moved into place on an early return.
+pub(crate) struct Encoder(Option<NonNull<Movie>>);
+
+impl Encoder {
+    /// # Safety
+    /// The path and quality are terminated strings readable during this call.
+    pub(crate) unsafe fn open(
+        path: *mut u16,
+        width: i32,
+        height: i32,
+        fps: i32,
+        quality: *mut i8,
+    ) -> Option<Self> {
+        // SAFETY: the caller supplies the strings. movie_begin validates
+        // dimensions and either returns a new encoder or frees its partial state.
+        let movie = unsafe { movie_begin(path, width, height, fps, quality) };
+        Some(Self(Some(NonNull::new(movie)?)))
+    }
+
+    pub(crate) fn write(&mut self, pixels: &[u32]) -> bool {
+        let Some(movie) = self.0 else { return false };
+        // SAFETY: private unique owner, and submit_frame checks the length.
+        unsafe { submit_frame(movie.as_ptr(), pixels) }
+    }
+
+    fn near_limit(&self) -> bool {
+        let Some(movie) = self.0 else { return true };
+        let mut bytes = 0;
+        // SAFETY: the encoder keeps the output stream alive.
+        unsafe {
+            let stream = movie.as_ref().stream;
+            ((*(*stream).lpVtbl).GetLength)(stream, &mut bytes) >= 0
+                && bytes >= (512 - 24) * 1024 * 1024
+        }
+    }
+
+    pub(crate) fn finish(mut self, save: bool) -> bool {
+        let Some(movie) = self.0.take() else {
+            return false;
+        };
+        // SAFETY: take relinquishes our only handle exactly once.
+        unsafe { movie_end(movie.as_ptr(), save) }
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if let Some(movie) = self.0.take() {
+            // SAFETY: still owned, success was never requested.
+            unsafe {
+                movie_end(movie.as_ptr(), false);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RecordingTime {
+    start: u64,
+    paused_at: u64,
+    frames: i32,
+    manual_frames: i32,
+    fps: i32,
+    paused: bool,
+    manual: bool,
+    failed: bool,
+    full: bool,
+}
+
+impl RecordingTime {
+    fn toggle_pause(&mut self, now: u64) {
+        if self.paused {
+            self.start = self
+                .start
+                .saturating_add(now.saturating_sub(self.paused_at));
+        } else {
+            self.paused_at = now;
+        }
+        self.paused = !self.paused;
+    }
+
+    fn due(self, now: u64) -> i32 {
+        if self.full || self.failed || self.fps <= 0 {
+            return 0;
+        }
+        if self.paused {
+            return i32::from(self.manual);
+        }
+        let elapsed = now.saturating_sub(self.start).min(300_000);
+        let timed = (elapsed * self.fps as u64 / 1000) as i32 + 1;
+        let target = (timed + self.manual_frames + i32::from(self.manual)).min(300 * self.fps);
+        (target - self.frames).clamp(0, self.fps)
+    }
+}
+
 struct LiveVideo {
-    pub movie: *mut Movie,
-    pub frame: *mut u32,
-    pub readback: *mut u32,
-    pub capacity: usize,
-    pub start: u64,
-    pub paused_at: u64,
-    pub frames: i32,
-    pub manual_frames: i32,
-    pub width: i32,
-    pub height: i32,
-    pub fps: i32,
-    pub paused: bool,
-    pub manual: bool,
-    pub failed: bool,
-    pub full: bool,
+    encoder: Encoder,
+    frame: Vec<u32>,
+    readback: Vec<u32>,
+    width: i32,
+    height: i32,
+    clock: RecordingTime,
 }
-static mut recording: LiveVideo = unsafe { zeroed::<LiveVideo>() };
-#[no_mangle]
-pub unsafe extern "C" fn recording_active() -> bool {
-    return (recording.movie != (null_mut::<c_void>() as *mut Movie));
+
+fn scale_recording(
+    src: &[u32],
+    sw: i32,
+    sh: i32,
+    gl_order: bool,
+    dst: &mut [u32],
+    dw: i32,
+    dh: i32,
+) -> bool {
+    if gl::pixel_count(sw, sh) != Some(src.len()) || gl::pixel_count(dw, dh) != Some(dst.len()) {
+        return false;
+    }
+    let scale = (f64::from(dw) / f64::from(sw)).min(f64::from(dh) / f64::from(sh));
+    let w = ((f64::from(sw) * scale).round() as i32).clamp(1, dw) as usize;
+    let h = ((f64::from(sh) * scale).round() as i32).clamp(1, dh) as usize;
+    let (dw, dh, sw, sh) = (dw as usize, dh as usize, sw as usize, sh as usize);
+    let left = (dw - w) / 2;
+    let top = (dh - h) / 2;
+    if w != dw || h != dh {
+        dst.fill(0);
+    }
+    for (y, row) in dst.chunks_exact_mut(dw).skip(top).take(h).enumerate() {
+        let sy = ((2 * y + 1) * sh) / (2 * h);
+        let sy = if gl_order { sh - 1 - sy } else { sy };
+        let input = &src[sy * sw..(sy + 1) * sw];
+        for (x, pixel) in row[left..left + w].iter_mut().enumerate() {
+            let color = input[((2 * x + 1) * sw) / (2 * w)];
+            *pixel = if gl_order {
+                swap_red_blue(color) & 0xffffff
+            } else {
+                color
+            };
+        }
+    }
+    true
+}
+
+impl LiveVideo {
+    fn submit(
+        &mut self,
+        pixels: &[u32],
+        width: i32,
+        height: i32,
+        gl_order: bool,
+        now: u64,
+    ) -> bool {
+        let pending = self.clock.due(now);
+        if pending == 0 {
+            return !self.clock.failed;
+        }
+        if !scale_recording(
+            pixels,
+            width,
+            height,
+            gl_order,
+            &mut self.frame,
+            self.width,
+            self.height,
+        ) {
+            return false;
+        }
+        if self.clock.manual {
+            self.clock.manual = false;
+            self.clock.manual_frames += 1;
+        }
+        for _ in 0..pending {
+            if self.clock.full {
+                break;
+            }
+            if !self.encoder.write(&self.frame) {
+                self.clock.failed = true;
+                return false;
+            }
+            self.clock.frames += 1;
+            self.clock.full = self.clock.frames >= 300 * self.clock.fps
+                || (self.clock.frames % self.clock.fps == 0 && self.encoder.near_limit());
+        }
+        true
+    }
+}
+
+thread_local! {
+    static RECORDING: RefCell<Option<LiveVideo>> = const { RefCell::new(None) };
+    static ENCODING: Cell<Option<RecordingTime>> = const { Cell::new(None) };
+    static OPENING: Cell<bool> = const { Cell::new(false) };
+}
+
+// The encoder can pump window messages. Transfer ownership out of the slot
+// before entering it. Reentrant status queries get a copy of the clock. A
+// second submission or a close cannot take the encoder while it's in use.
+fn with_video(run: impl FnOnce(&mut LiveVideo) -> bool) -> bool {
+    let Some(mut video) = RECORDING.take() else {
+        return false;
+    };
+    let _busy = EditorGuard::enter();
+    let result = scoped_value(&ENCODING, Some(video.clock), || run(&mut video));
+    RECORDING.set(Some(video));
+    result
+}
+
+fn recording_time() -> Option<RecordingTime> {
+    ENCODING
+        .get()
+        .or_else(|| RECORDING.with_borrow(|slot| slot.as_ref().map(|video| video.clock)))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn recording_paused() -> bool {
-    return recording.paused;
+pub extern "C" fn recording_active() -> bool {
+    recording_time().is_some()
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn recording_count() -> i32 {
-    return recording.frames;
+pub extern "C" fn recording_paused() -> bool {
+    recording_time().is_some_and(|clock| clock.paused)
+}
+
+#[no_mangle]
+pub extern "C" fn recording_count() -> i32 {
+    recording_time().map_or(0, |clock| clock.frames)
 }
 
 unsafe fn record_quality(
@@ -376,35 +582,35 @@ unsafe fn record_quality(
     now: u64,
     quality: *mut i8,
 ) -> bool {
-    if (recording_active() as i32) != 0 || path.is_null() || (*path) == 0 {
+    if !on_editor_thread() || recording_active() || OPENING.get() {
         return false;
     }
-    let m: *mut Movie = movie_begin(path, width, height, fps, quality);
-    if m.is_null() {
-        return false;
-    }
-    recording = LiveVideo {
-        movie: m,
-        start: now,
-        width: width,
-        height: height,
-        fps: fps,
-        ..Default::default()
-    };
-    recording.frame = (calloc((width as usize) * (height as usize), size_of::<u32>()) as *mut u32);
-    if (recording.frame.is_null()
-        || (!app.main.is_null()
-            && SetTimer(
-                app.main,
-                4u64,
-                fmax(10.0f64, (1000 / fps) as f64) as u32,
-                null_mut::<c_void>(),
-            ) == 0))
-    {
-        recording_end(false);
-        return false;
-    }
-    return true;
+    let _busy = EditorGuard::enter();
+    scoped_value(&OPENING, true, || {
+        let Some(encoder) = Encoder::open(path, width, height, fps, quality) else {
+            return false;
+        };
+        let Some(frame) = zero_buffer((width as usize) * (height as usize)) else {
+            return false;
+        };
+        let window = app().main.get();
+        if !window.is_null() && SetTimer(window, 4, (1000 / fps).max(10) as u32, None) == 0 {
+            return false;
+        }
+        RECORDING.set(Some(LiveVideo {
+            encoder,
+            frame,
+            readback: Vec::new(),
+            width,
+            height,
+            clock: RecordingTime {
+                start: now,
+                fps,
+                ..Default::default()
+            },
+        }));
+        true
+    })
 }
 
 #[no_mangle]
@@ -415,65 +621,36 @@ pub unsafe extern "C" fn recording_start(
     fps: i32,
     now: u64,
 ) -> bool {
-    return record_quality(path, width, height, fps, now, c"high".as_ptr().cast_mut());
+    record_quality(path, width, height, fps, now, c"high".as_ptr().cast_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn recording_end(save: bool) -> bool {
-    let r: *mut LiveVideo = &raw mut recording;
-    if (*r).movie.is_null() {
+    let Some(video) = RECORDING.take() else {
         return false;
-    }
-    if !app.main.is_null() {
-        KillTimer(app.main, 4u64);
-    }
-    let m: *mut Movie = (*r).movie;
-    let failed: bool = (*r).failed;
-    free((*r).frame as *mut c_void);
-    free((*r).readback as *mut c_void);
-    (*r) = LiveVideo::default();
-    return movie_end(m, (save as i32) != 0 && !failed);
+    };
+    let _busy = EditorGuard::enter();
+    scoped_value(&OPENING, true, || {
+        let window = app().main.get();
+        if !window.is_null() {
+            KillTimer(window, 4);
+        }
+        video.encoder.finish(save && !video.clock.failed)
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn recording_pause(now: u64) {
-    let r: *mut LiveVideo = &raw mut recording;
-    if (*r).movie.is_null() {
-        return;
-    }
-    if !(*r).paused {
-        (*r).paused_at = now;
-    } else if now >= (*r).paused_at {
-        (*r).start += now - (*r).paused_at;
-    }
-    (*r).paused = !(*r).paused;
+pub extern "C" fn recording_pause(now: u64) {
+    RECORDING.with_borrow_mut(|slot| {
+        if let Some(video) = slot {
+            video.clock.toggle_pause(now);
+        }
+    });
 }
 
-unsafe fn frames_due(now: u64) -> i32 {
-    let r: *mut LiveVideo = &raw mut recording;
-    if (*r).movie.is_null() || ((*r).full as i32) != 0 || ((*r).failed as i32) != 0 {
-        return 0;
-    }
-    if (*r).paused {
-        return if ((*r).manual as i32) != 0 { 1 } else { 0 };
-    }
-    let elapsed: u64 = if now > (*r).start {
-        (now - (*r).start)
-    } else {
-        0u64
-    };
-    let timed: i32 = if elapsed >= 300000u64 {
-        (300 * (*r).fps)
-    } else {
-        ((((elapsed * ((*r).fps as u64)) / 1000u64) as i32) + 1)
-    };
-    let target: i32 = fmin(
-        (timed + (*r).manual_frames + (if ((*r).manual as i32) != 0 { 1 } else { 0 })) as f64,
-        (300 * (*r).fps) as f64,
-    ) as i32;
-    return clamp((target - (*r).frames) as f64, 0.0f64, (*r).fps as f64) as i32;
-}
-
+/// # Safety
+/// data must point to width * height initialized image pixels. Hold them
+/// immutable until this submission returns.
 #[no_mangle]
 pub unsafe extern "C" fn recording_frame(
     data: *mut u32,
@@ -482,131 +659,47 @@ pub unsafe extern "C" fn recording_frame(
     gl_order: bool,
     now: u64,
 ) -> bool {
-    let r: *mut LiveVideo = &raw mut recording;
-    if (*r).movie.is_null()
-        || data.is_null()
-        || width <= 0
-        || height <= 0
-        || width > 16384
-        || height > 16384
-    {
+    if data.is_null() || !data.is_aligned() || width > 16384 || height > 16384 {
         return false;
     }
-    let mut pending: i32 = frames_due(now);
-    if pending == 0 {
-        return !(*r).failed;
-    }
-    if (*r).manual {
-        (*r).manual = false;
-        (*r).manual_frames += 1;
-    }
-    let scale: f64 = fmin(
-        ((*r).width as f64) / (width as f64),
-        ((*r).height as f64) / (height as f64),
-    );
-    let w: i32 = fmax(1.0f64, round((width as f64) * scale)) as i32;
-    let h: i32 = fmax(1.0f64, round((height as f64) * scale)) as i32;
-    let x0: i32 = ((*r).width - w) / 2;
-    let y0: i32 = ((*r).height - h) / 2;
-    if w != (*r).width || h != (*r).height {
-        memset(
-            (*r).frame as *mut c_void,
-            0,
-            (((*r).width as usize) * ((*r).height as usize) * size_of::<u32>()),
-        );
-    }
-    {
-        let mut y: i32 = 0;
-        while y < h {
-            {
-                let sy: i32 = ((((y as f64) + 0.5f64) * (height as f64)) / (h as f64)) as i32;
-                let src: *mut u32 = data.offset(
-                    (((if (gl_order as i32) != 0 {
-                        (height - sy - 1)
-                    } else {
-                        sy
-                    }) as usize)
-                        * (width as usize)) as isize,
-                );
-                let dst: *mut u32 = (*r)
-                    .frame
-                    .offset((((y0 + y) as usize) * ((*r).width as usize)) as isize)
-                    .offset(x0 as isize);
-                {
-                    let mut x: i32 = 0;
-                    while x < w {
-                        {
-                            let c: u32 = *src.offset(
-                                (((((x as f64) + 0.5f64) * (width as f64)) / (w as f64)) as i32)
-                                    as isize,
-                            );
-                            (*dst.offset(x as isize)) = (if (gl_order as i32) != 0 {
-                                ((((c & 255u32) << 16) | (c & 65280u32)) | ((c >> 16) & 255u32))
-                            } else {
-                                c
-                            });
-                        }
-                        x += 1;
-                    }
-                }
-            }
-            y += 1;
-        }
-    }
-    while {
-        let old = pending;
-        pending -= 1;
-        old
-    } > 0
-        && !(*r).full
-    {
-        if !movie_frame((*r).movie, (*r).frame) {
-            (*r).failed = true;
-            return false;
-        }
-        (*r).frames += 1;
-        (*r).full = (*r).frames >= 300 * (*r).fps;
-        if !(*r).full && ((*r).frames % (*r).fps) == 0 {
-            let mut bytes: u64 = 0u64;
-            if (((*(*(*(*r).movie).stream).lpVtbl).GetLength)((*(*r).movie).stream, &raw mut bytes)
-                >= 0
-                && bytes >= 512u64 * 1024u64 * 1024u64 - ((24 * 1024 * 1024) as u64))
-            {
-                (*r).full = true;
-            }
-        }
-    }
-    return true;
+    let Some(n) = gl::pixel_count(width, height) else {
+        return false;
+    };
+    with_video(|video| {
+        // SAFETY: the caller supplies the image for this synchronous submission.
+        let pixels = unsafe { std::slice::from_raw_parts(data, n) };
+        video.submit(pixels, width, height, gl_order, now)
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn recording_draw() {
-    let r: *mut LiveVideo = &raw mut recording;
-    let now: u64 = GetTickCount64();
-    if frames_due(now) == 0 || app.width <= 0 || app.height <= 0 {
+pub extern "C" fn recording_draw() {
+    let now = GetTickCount64();
+    if !gl::is_current() || recording_time().is_none_or(|clock| clock.due(now) == 0) {
         return;
     }
-    let n: usize = (app.width as usize) * (app.height as usize);
-    if n > 16777216usize {
-        (*r).failed = true;
+    let (width, height) = (app().width.get(), app().height.get());
+    let Some(n) = gl::pixel_count(width, height) else {
         return;
-    }
-    if (*r).capacity < n {
-        (*r).readback = (resize((*r).readback as *mut c_void, n * size_of::<u32>()) as *mut u32);
-        (*r).capacity = n;
-    }
-    glReadPixels(
-        0,
-        0,
-        app.width,
-        app.height,
-        6408u32,
-        5121u32,
-        (*r).readback as *mut c_void,
-    );
-    if glGetError() != 0u32 || !recording_frame((*r).readback, app.width, app.height, true, now) {
-        (*r).failed = true;
-    }
+    };
+    with_video(|video| {
+        if n > 16_777_216 || width > 16384 || height > 16384 {
+            video.clock.failed = true;
+            return false;
+        }
+        let mut pixels = std::mem::take(&mut video.readback);
+        if n > pixels.len() && pixels.try_reserve_exact(n - pixels.len()).is_err() {
+            video.clock.failed = true;
+            return false;
+        }
+        pixels.resize(n, 0);
+        let ok = gl::read_color(0, 0, width, height, &mut pixels)
+            && glGetError() == 0
+            && video.submit(&pixels, width, height, true, now);
+        video.readback = pixels;
+        video.clock.failed |= !ok;
+        ok
+    });
 }
 
 #[no_mangle]
@@ -614,7 +707,10 @@ pub unsafe extern "C" fn recording_finish() {
     if !recording_active() {
         return;
     }
-    let full: bool = recording.full;
+    if ENCODING.get().is_some() {
+        return;
+    }
+    let full = recording_time().is_some_and(|clock| clock.full);
     if !recording_end(true) {
         notice(wide_ptr!(
             "Windows could not finish the recording. The destination was left unchanged."
@@ -629,33 +725,36 @@ pub unsafe extern "C" fn recording_finish() {
 
 #[no_mangle]
 pub unsafe extern "C" fn recording_clock(now: u64) {
-    if !recording_active() {
+    let Some(clock) = recording_time() else {
+        return;
+    };
+    if ENCODING.get().is_some() {
         return;
     }
-    if (recording.failed as i32) != 0 || (recording.full as i32) != 0 {
+    if clock.failed || clock.full {
         recording_finish();
         return;
     }
-    if frames_due(now) != 0 {
+    if clock.due(now) > 0 {
         redraw();
     }
-    if !app.status.is_null() {
-        let mut text0: [u16; 96] = [0; 96];
-        let seconds: i32 = recording.frames / recording.fps;
+    if !app().status.get().is_null() {
+        let mut text0 = [0u16; 96];
+        let seconds = clock.frames / clock.fps;
         swprintf(
             &raw mut text0 as *mut u16,
             (((size_of::<[u16; 96]>() / size_of::<u16>()) as i32) as usize),
             wide_ptr!("  %ls   %02d:%02d    %d frames"),
-            if (recording.paused as i32) != 0 {
+            if clock.paused {
                 wide_ptr!("Recording paused")
             } else {
                 wide_ptr!("Recording")
             },
             seconds / 60,
             seconds % 60,
-            recording.frames,
+            clock.frames,
         );
-        SetWindowTextW(app.status, &raw mut text0 as *mut u16);
+        SetWindowTextW(app().status.get(), &raw mut text0 as *mut u16);
     }
 }
 
@@ -767,7 +866,7 @@ fn valid_custom(n: f64) -> bool {
 }
 
 unsafe fn video_defaults(opt: *mut Json, vp9: bool) {
-    let saved: *mut Json = get(app.prefs, c"video".as_ptr().cast_mut());
+    let saved: *mut Json = get(app().prefs.get(), c"video".as_ptr().cast_mut());
     let mut size: *mut i8 = text(saved, c"size".as_ptr().cast_mut());
     let mut quality: *mut i8 = text(saved, c"quality".as_ptr().cast_mut());
     if !(strcmp(size, c"view".as_ptr().cast_mut()) == 0)
@@ -979,7 +1078,7 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
         }
         width = num(opt, c"width".as_ptr().cast_mut());
         height = num(opt, c"height".as_ptr().cast_mut());
-        if video_dimensions(opt, app.width, app.height) {
+        if video_dimensions(opt, app().width.get(), app().height.get()) {
             break 'cycle1;
         }
         notice(wide_ptr!(
@@ -997,8 +1096,12 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
             wide_ptr!("Video")
         };
     }
-    if !app.prefs.is_null() {
-        let saved: *mut Json = put(app.prefs, c"video".as_ptr().cast_mut(), node(OBJECT));
+    if !app().prefs.get().is_null() {
+        let saved: *mut Json = put(
+            app().prefs.get(),
+            c"video".as_ptr().cast_mut(),
+            node(OBJECT),
+        );
         setstr(
             saved,
             c"size".as_ptr().cast_mut(),
@@ -1028,7 +1131,7 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn video_title(title: *mut i8, capacity: i32, orbit: bool) {
-    let base: *mut u16 = wcsrchr(&raw mut app.path as *mut u16, 92u16);
+    let base: *mut u16 = wcsrchr(app().path.as_ptr().cast::<u16>(), 92u16);
     let mut name: [u16; 300] = [0; 300];
     swprintf(
         &raw mut name as *mut u16,
@@ -1037,7 +1140,7 @@ pub unsafe extern "C" fn video_title(title: *mut i8, capacity: i32, orbit: bool)
         if !base.is_null() {
             base.offset(1isize)
         } else {
-            (&raw mut app.path as *mut u16)
+            (app().path.as_ptr().cast::<u16>())
         },
     );
     let ext: *mut u16 = wcsrchr(&raw mut name as *mut u16, 46u16);
@@ -1087,7 +1190,7 @@ pub unsafe extern "C" fn record_command(cmd: i32) -> bool {
         if (video_options(opts, cmd) as i32) != 0
             && (video_path(path, opts, &raw mut name as *mut i8) as i32) != 0
         {
-            if app.view == PLAN_VIEW {
+            if app().view.get() == PLAN_VIEW {
                 show_view(ORBIT_VIEW);
             }
             if !record_quality(
@@ -1113,11 +1216,15 @@ pub unsafe extern "C" fn record_command(cmd: i32) -> bool {
     if cmd == WALK_PAUSE {
         recording_pause(GetTickCount64());
     }
-    if cmd == WALK_FRAME && (recording.paused as i32) != 0 {
-        recording.manual = true;
-        if !app.gl.is_null() {
+    if cmd == WALK_FRAME && recording_paused() {
+        RECORDING.with_borrow_mut(|slot| {
+            if let Some(video) = slot {
+                video.clock.manual = true;
+            }
+        });
+        if !app().gl.get().is_null() {
             RedrawWindow(
-                app.gl,
+                app().gl.get(),
                 null_mut::<tagRECT>(),
                 null_mut::<c_void>(),
                 (1 | 256) as u32,
@@ -1130,4 +1237,58 @@ pub unsafe extern "C" fn record_command(cmd: i32) -> bool {
     update_ui();
     redraw();
     return true;
+}
+
+#[test]
+fn recording_resize_keeps_borders_orientation_and_channels() {
+    let mut out = [1; 8];
+    let input = [0x44ff0000, 0x3300ff00, 0x990000ff, 0xffffffff];
+    assert!(scale_recording(&input, 2, 2, true, &mut out, 4, 2));
+    assert_eq!(out, [0, 0xff0000, 0xffffff, 0, 0, 0x0000ff, 0x00ff00, 0]);
+    assert!(scale_recording(&input, 2, 2, false, &mut out, 2, 4));
+    assert_eq!(&out[2..6], &input);
+    assert!(!scale_recording(&input[..3], 2, 2, true, &mut out, 2, 4));
+    assert!(!scale_recording(&input, 2, 2, true, &mut out[..7], 2, 4));
+}
+
+#[test]
+fn recording_time_limits_and_backwards_clocks() {
+    let mut clock = RecordingTime {
+        start: 100,
+        fps: 10,
+        ..Default::default()
+    };
+    assert_eq!(clock.due(0), 1);
+    clock.frames = 1;
+    assert_eq!(clock.due(0), 0);
+    clock.toggle_pause(200);
+    assert_eq!(clock.due(800), 0);
+    clock.manual = true;
+    assert_eq!(clock.due(800), 1);
+    clock.manual = false;
+    clock.toggle_pause(800);
+    assert_eq!(clock.due(800), 1);
+    assert_eq!(clock.due(u64::MAX), 10);
+    clock.frames = 2999;
+    assert_eq!(clock.due(u64::MAX), 1);
+}
+
+#[test]
+fn nv12_uses_limited_range_and_two_by_two_averages() {
+    let mut output = [MaybeUninit::new(0u8); 6];
+    for (pixels, expected) in [
+        ([0; 4], [16, 16, 16, 16, 128, 128]),
+        ([0xffffff; 4], [235, 235, 235, 235, 128, 128]),
+        (
+            [0xff0000, 0x00ff00, 0x0000ff, 0xffffff],
+            [82, 144, 41, 235, 128, 128],
+        ),
+    ] {
+        assert!(nv12(&mut output, &pixels, 2, 2));
+        // SAFETY: the array is initialized before conversion as well as after.
+        assert_eq!(output.map(|v| unsafe { v.assume_init() }), expected);
+    }
+    assert!(!nv12(&mut output[..5], &[0; 4], 2, 2));
+    assert!(!nv12(&mut output, &[0; 4], 1, 4));
+    assert!(!nv12(&mut output, &[0; 3], 2, 2));
 }

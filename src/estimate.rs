@@ -185,7 +185,7 @@ fn polygon_area(pts: PlanRef<'_>) -> f64 {
 }
 
 unsafe fn paint_finish(p: *mut Json, mat: *mut i8) -> bool {
-    let def: *mut Json = material_def(app.lib, p, mat);
+    let def: *mut Json = material_def(scene_library(), p, mat);
     return (prefix(mat, c"paint".as_ptr().cast_mut()) as i32) != 0
         || (prefix(
             text(def, c"basedOn".as_ptr().cast_mut()),
@@ -226,7 +226,7 @@ unsafe fn record_part(
     }
     if label.is_null() {
         label = if (*d).room >= 0 {
-            room_name(app.lib, p, tag)
+            room_name(scene_library(), p, tag)
         } else {
             c"Exterior".as_ptr().cast_mut()
         };
@@ -304,7 +304,7 @@ unsafe fn object_parts(d: *mut CostDetails, p: *mut Json, scope: *mut Json, face
                         continue 'cycle1;
                     }
                 }
-                let item: *mut Json = definition(app.lib, o);
+                let item: *mut Json = definition(scene_library(), o);
                 if !cabinet_type(o).is_null()
                     || !get(item, c"plant".as_ptr().cast_mut()).is_null()
                     || !get(item, c"fx".as_ptr().cast_mut()).is_null()
@@ -361,7 +361,7 @@ unsafe fn object_parts(d: *mut CostDetails, p: *mut Json, scope: *mut Json, face
                     o,
                     c"label".as_ptr().cast_mut(),
                     if !tag.is_null() {
-                        room_name(app.lib, p, tag)
+                        room_name(scene_library(), p, tag)
                     } else {
                         c"".as_ptr().cast_mut()
                     },
@@ -500,7 +500,7 @@ unsafe fn paint_line(
                         size_of::<[i8; 512]>(),
                         c"%s - %s".as_ptr().cast_mut(),
                         value(
-                            material_def(app.lib, p, mat),
+                            material_def(scene_library(), p, mat),
                             c"name".as_ptr().cast_mut(),
                             mat,
                         ),
@@ -571,7 +571,7 @@ unsafe fn room_lines(
 ) {
     let tag: *mut Json = room.tag;
     let s: *mut Json = get(p, c"estimateSettings".as_ptr().cast_mut());
-    let kind: *mut i8 = room_kind(app.lib, p, tag);
+    let kind: *mut i8 = room_kind(scene_library(), p, tag);
     if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
         || ((flag(tag, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
             && (is(
@@ -630,7 +630,7 @@ unsafe fn room_lines(
             c"Flooring".as_ptr().cast_mut(),
             &raw mut code as *mut i8,
             value(
-                material_def(app.lib, p, mat),
+                material_def(scene_library(), p, mat),
                 c"name".as_ptr().cast_mut(),
                 mat,
             ),
@@ -766,7 +766,7 @@ unsafe fn room_lines(
                 c"Wallboard".as_ptr().cast_mut(),
                 &raw mut code as *mut i8,
                 value(
-                    material_def(app.lib, p, mat),
+                    material_def(scene_library(), p, mat),
                     c"name".as_ptr().cast_mut(),
                     mat,
                 ),
@@ -1202,7 +1202,7 @@ unsafe extern "C" fn measure_layer(context: *mut c_void, type_: *mut Json, i: i3
         );
     } else {
         let label: *mut i8 = value(
-            material_def(app.lib, (*cost).p, mat),
+            material_def(scene_library(), (*cost).p, mat),
             c"name".as_ptr().cast_mut(),
             mat,
         );
@@ -2293,7 +2293,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
         c"".as_ptr().cast_mut()
     };
     let name: *mut i8 = value(
-        material_def(app.lib, p, mat),
+        material_def(scene_library(), p, mat),
         c"name".as_ptr().cast_mut(),
         mat,
     );
@@ -3067,7 +3067,7 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                     })
                 };
                 let finish_label: *mut i8 = value(
-                    material_def(app.lib, p, finish0),
+                    material_def(scene_library(), p, finish0),
                     c"name".as_ptr().cast_mut(),
                     finish0,
                 );
@@ -3419,7 +3419,11 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                                 } else {
                                     c"C".as_ptr().cast_mut()
                                 },
-                                value(material_def(app.lib, p, m), c"name".as_ptr().cast_mut(), m),
+                                value(
+                                    material_def(scene_library(), p, m),
+                                    c"name".as_ptr().cast_mut(),
+                                    m,
+                                ),
                             );
                             let row: *mut Json = quantity(
                                 rows,
@@ -3477,7 +3481,11 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                                 } else {
                                     c"B".as_ptr().cast_mut()
                                 },
-                                value(material_def(app.lib, p, m), c"name".as_ptr().cast_mut(), m),
+                                value(
+                                    material_def(scene_library(), p, m),
+                                    c"name".as_ptr().cast_mut(),
+                                    m,
+                                ),
                             );
                             let row: *mut Json = quantity(
                                 rows,
@@ -3646,7 +3654,7 @@ unsafe fn landscape_description(p: *mut Json, r: *mut Json) {
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ];
             let types: *mut Json = get(r, c"kinds".as_ptr().cast_mut());
-            let defs: *mut Json = property(app.lib.data, c"site.paved".as_ptr().cast_mut());
+            let defs: *mut Json = property(scene_library().data, c"site.paved".as_ptr().cast_mut());
             {
                 let mut k: i32 = 0;
                 while k < count(types) {
@@ -3907,7 +3915,7 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
                     };
                     let label: *mut i8 = value(
                         find_id(
-                            property(app.lib.data, c"site.materials".as_ptr().cast_mut()),
+                            property(scene_library().data, c"site.materials".as_ptr().cast_mut()),
                             mat,
                         ),
                         c"label".as_ptr().cast_mut(),
@@ -3990,7 +3998,7 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
                 }
                 let style: *mut i8 = text(o, c"style".as_ptr().cast_mut());
                 let type_: *mut Json = get(
-                    property(app.lib.data, c"site.styles".as_ptr().cast_mut()),
+                    property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
                     style,
                 );
                 let mut f: FenceLayout = fence_layout(o);
@@ -4529,7 +4537,10 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
             {
                 let line: *mut Json = at(plants, j);
                 let sp: *mut Json = get(
-                    get(get(app.lib.data, c"items".as_ptr().cast_mut()), id(line)),
+                    get(
+                        get(scene_library().data, c"items".as_ptr().cast_mut()),
+                        id(line),
+                    ),
                     c"plant".as_ptr().cast_mut(),
                 );
                 let mut label: [i8; 384] = [0; 384];
@@ -4554,7 +4565,7 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                         row,
                         c"notes".as_ptr().cast_mut(),
                         text(
-                            get(app.lib.data, c"plantTypes".as_ptr().cast_mut()),
+                            get(scene_library().data, c"plantTypes".as_ptr().cast_mut()),
                             text(sp, c"type".as_ptr().cast_mut()),
                         ),
                     );
@@ -4589,7 +4600,7 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                         if !cabinet_type(o).is_null() {
                                             break 'cases4;
                                         }
-                                        let item: *mut Json = definition(app.lib, o);
+                                        let item: *mut Json = definition(scene_library(), o);
                                         let cost: *mut Json =
                                             get(item, c"price".as_ptr().cast_mut());
                                         if !get(item, c"plant".as_ptr().cast_mut()).is_null()
@@ -5352,7 +5363,10 @@ unsafe fn price_line(p: *mut Json, r: *mut Json, catalog: bool) {
     let master: *mut Json = (if (catalog as i32) != 0 {
         null_mut::<Json>()
     } else {
-        get(app.prefs, c"estimatingMasterList".as_ptr().cast_mut())
+        get(
+            app().prefs.get(),
+            c"estimatingMasterList".as_ptr().cast_mut(),
+        )
     });
     let code: *mut i8 = text(r, c"code".as_ptr().cast_mut());
     let unit: *mut i8 = text(r, c"unit".as_ptr().cast_mut());
@@ -5408,7 +5422,7 @@ unsafe fn price_line(p: *mut Json, r: *mut Json, catalog: bool) {
         null_mut::<Json>()
     } else {
         lookup(
-            get(app.lib.data, c"prices".as_ptr().cast_mut()),
+            get(scene_library().data, c"prices".as_ptr().cast_mut()),
             code,
             unit,
             text(r, c"description".as_ptr().cast_mut()),
@@ -5640,154 +5654,152 @@ struct Takeoff {
     pub description: *mut i8,
     pub board: i32,
 }
-static mut timber_items: [Takeoff; 24] = unsafe {
-    [
-        Takeoff {
-            role: c"stud".as_ptr().cast_mut(),
-            code: c"stud".as_ptr().cast_mut(),
-            description: c"stud".as_ptr().cast_mut(),
-            board: -1i32,
-        },
-        Takeoff {
-            role: c"end-stud".as_ptr().cast_mut(),
-            code: c"stud".as_ptr().cast_mut(),
-            description: c"stud".as_ptr().cast_mut(),
-            board: -1i32,
-        },
-        Takeoff {
-            role: c"corner-stud".as_ptr().cast_mut(),
-            code: c"stud".as_ptr().cast_mut(),
-            description: c"stud".as_ptr().cast_mut(),
-            board: -1i32,
-        },
-        Takeoff {
-            role: c"king".as_ptr().cast_mut(),
-            code: c"stud".as_ptr().cast_mut(),
-            description: c"stud".as_ptr().cast_mut(),
-            board: -1i32,
-        },
-        Takeoff {
-            role: c"jack".as_ptr().cast_mut(),
-            code: c"stud".as_ptr().cast_mut(),
-            description: c"stud".as_ptr().cast_mut(),
-            board: -1i32,
-        },
-        Takeoff {
-            role: c"cripple".as_ptr().cast_mut(),
-            code: c"cripple".as_ptr().cast_mut(),
-            description: c"stud".as_ptr().cast_mut(),
-            board: 1,
-        },
-        Takeoff {
-            role: c"bottom-plate".as_ptr().cast_mut(),
-            code: c"plate".as_ptr().cast_mut(),
-            description: c"plate".as_ptr().cast_mut(),
-            board: 16,
-        },
-        Takeoff {
-            role: c"top-plate".as_ptr().cast_mut(),
-            code: c"plate".as_ptr().cast_mut(),
-            description: c"plate".as_ptr().cast_mut(),
-            board: 16,
-        },
-        Takeoff {
-            role: c"rough-sill".as_ptr().cast_mut(),
-            code: c"plate".as_ptr().cast_mut(),
-            description: c"plate".as_ptr().cast_mut(),
-            board: 16,
-        },
-        Takeoff {
-            role: c"floor-joist".as_ptr().cast_mut(),
-            code: c"joist".as_ptr().cast_mut(),
-            description: c"floor joist".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"trimmer-joist".as_ptr().cast_mut(),
-            code: c"joist".as_ptr().cast_mut(),
-            description: c"floor joist".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"hole-header".as_ptr().cast_mut(),
-            code: c"fhdr".as_ptr().cast_mut(),
-            description: c"floor header".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"rim-joist".as_ptr().cast_mut(),
-            code: c"rim".as_ptr().cast_mut(),
-            description: c"rim board".as_ptr().cast_mut(),
-            board: 16,
-        },
-        Takeoff {
-            role: c"blocking".as_ptr().cast_mut(),
-            code: c"block".as_ptr().cast_mut(),
-            description: c"blocking".as_ptr().cast_mut(),
-            board: 8,
-        },
-        Takeoff {
-            role: c"ceiling-joist".as_ptr().cast_mut(),
-            code: c"cj".as_ptr().cast_mut(),
-            description: c"ceiling joist".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"rafter".as_ptr().cast_mut(),
-            code: c"rafter".as_ptr().cast_mut(),
-            description: c"rafter".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"roof-beam".as_ptr().cast_mut(),
-            code: c"rbeam".as_ptr().cast_mut(),
-            description: c"roof beam ply".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"lookout".as_ptr().cast_mut(),
-            code: c"lookout".as_ptr().cast_mut(),
-            description: c"lookout".as_ptr().cast_mut(),
-            board: 8,
-        },
-        Takeoff {
-            role: c"general-framing".as_ptr().cast_mut(),
-            code: c"gen".as_ptr().cast_mut(),
-            description: c"framing".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"ridge".as_ptr().cast_mut(),
-            code: c"ridge".as_ptr().cast_mut(),
-            description: c"ridge board".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"hip".as_ptr().cast_mut(),
-            code: c"hip".as_ptr().cast_mut(),
-            description: c"hip rafter".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"valley".as_ptr().cast_mut(),
-            code: c"valley".as_ptr().cast_mut(),
-            description: c"valley rafter".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"collar-tie".as_ptr().cast_mut(),
-            code: c"ctie".as_ptr().cast_mut(),
-            description: c"collar tie".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Takeoff {
-            role: c"subfascia".as_ptr().cast_mut(),
-            code: c"subfascia".as_ptr().cast_mut(),
-            description: c"subfascia".as_ptr().cast_mut(),
-            board: 16,
-        },
-    ]
-};
+const timber_items: &[Takeoff; 24] = &[
+    Takeoff {
+        role: c"stud".as_ptr().cast_mut(),
+        code: c"stud".as_ptr().cast_mut(),
+        description: c"stud".as_ptr().cast_mut(),
+        board: -1i32,
+    },
+    Takeoff {
+        role: c"end-stud".as_ptr().cast_mut(),
+        code: c"stud".as_ptr().cast_mut(),
+        description: c"stud".as_ptr().cast_mut(),
+        board: -1i32,
+    },
+    Takeoff {
+        role: c"corner-stud".as_ptr().cast_mut(),
+        code: c"stud".as_ptr().cast_mut(),
+        description: c"stud".as_ptr().cast_mut(),
+        board: -1i32,
+    },
+    Takeoff {
+        role: c"king".as_ptr().cast_mut(),
+        code: c"stud".as_ptr().cast_mut(),
+        description: c"stud".as_ptr().cast_mut(),
+        board: -1i32,
+    },
+    Takeoff {
+        role: c"jack".as_ptr().cast_mut(),
+        code: c"stud".as_ptr().cast_mut(),
+        description: c"stud".as_ptr().cast_mut(),
+        board: -1i32,
+    },
+    Takeoff {
+        role: c"cripple".as_ptr().cast_mut(),
+        code: c"cripple".as_ptr().cast_mut(),
+        description: c"stud".as_ptr().cast_mut(),
+        board: 1,
+    },
+    Takeoff {
+        role: c"bottom-plate".as_ptr().cast_mut(),
+        code: c"plate".as_ptr().cast_mut(),
+        description: c"plate".as_ptr().cast_mut(),
+        board: 16,
+    },
+    Takeoff {
+        role: c"top-plate".as_ptr().cast_mut(),
+        code: c"plate".as_ptr().cast_mut(),
+        description: c"plate".as_ptr().cast_mut(),
+        board: 16,
+    },
+    Takeoff {
+        role: c"rough-sill".as_ptr().cast_mut(),
+        code: c"plate".as_ptr().cast_mut(),
+        description: c"plate".as_ptr().cast_mut(),
+        board: 16,
+    },
+    Takeoff {
+        role: c"floor-joist".as_ptr().cast_mut(),
+        code: c"joist".as_ptr().cast_mut(),
+        description: c"floor joist".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"trimmer-joist".as_ptr().cast_mut(),
+        code: c"joist".as_ptr().cast_mut(),
+        description: c"floor joist".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"hole-header".as_ptr().cast_mut(),
+        code: c"fhdr".as_ptr().cast_mut(),
+        description: c"floor header".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"rim-joist".as_ptr().cast_mut(),
+        code: c"rim".as_ptr().cast_mut(),
+        description: c"rim board".as_ptr().cast_mut(),
+        board: 16,
+    },
+    Takeoff {
+        role: c"blocking".as_ptr().cast_mut(),
+        code: c"block".as_ptr().cast_mut(),
+        description: c"blocking".as_ptr().cast_mut(),
+        board: 8,
+    },
+    Takeoff {
+        role: c"ceiling-joist".as_ptr().cast_mut(),
+        code: c"cj".as_ptr().cast_mut(),
+        description: c"ceiling joist".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"rafter".as_ptr().cast_mut(),
+        code: c"rafter".as_ptr().cast_mut(),
+        description: c"rafter".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"roof-beam".as_ptr().cast_mut(),
+        code: c"rbeam".as_ptr().cast_mut(),
+        description: c"roof beam ply".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"lookout".as_ptr().cast_mut(),
+        code: c"lookout".as_ptr().cast_mut(),
+        description: c"lookout".as_ptr().cast_mut(),
+        board: 8,
+    },
+    Takeoff {
+        role: c"general-framing".as_ptr().cast_mut(),
+        code: c"gen".as_ptr().cast_mut(),
+        description: c"framing".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"ridge".as_ptr().cast_mut(),
+        code: c"ridge".as_ptr().cast_mut(),
+        description: c"ridge board".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"hip".as_ptr().cast_mut(),
+        code: c"hip".as_ptr().cast_mut(),
+        description: c"hip rafter".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"valley".as_ptr().cast_mut(),
+        code: c"valley".as_ptr().cast_mut(),
+        description: c"valley rafter".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"collar-tie".as_ptr().cast_mut(),
+        code: c"ctie".as_ptr().cast_mut(),
+        description: c"collar tie".as_ptr().cast_mut(),
+        board: 0,
+    },
+    Takeoff {
+        role: c"subfascia".as_ptr().cast_mut(),
+        code: c"subfascia".as_ptr().cast_mut(),
+        description: c"subfascia".as_ptr().cast_mut(),
+        board: 16,
+    },
+];
 unsafe fn takeoff_member(rows: *mut Json, m: *mut Timber) {
     let len: f64 = timber_length(m);
     let mut pieces: f64 = 1.0f64;
@@ -6593,7 +6605,7 @@ unsafe fn room_share(
                     }
                 }
                 let tag: *mut Json = (*(*f).room.offset(span.room as isize)).tag;
-                let kind: *mut i8 = room_kind(app.lib, p, tag);
+                let kind: *mut i8 = room_kind(scene_library(), p, tag);
                 if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
                     || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
                 {
@@ -6797,7 +6809,7 @@ unsafe fn wall_paint(
                 } else {
                     null_mut::<Json>()
                 });
-                let kind: *mut i8 = room_kind(app.lib, p, tag);
+                let kind: *mut i8 = room_kind(scene_library(), p, tag);
                 let exterior: bool =
                     span.room < 0 || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0;
                 if strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
@@ -6847,8 +6859,12 @@ unsafe fn wall_paint(
                                     c"right".as_ptr().cast_mut()
                                 })
                             };
-                            let material0: *mut i8 =
-                                finish_name(p, w, slot, surface_default(app.lib, p, w, slot));
+                            let material0: *mut i8 = finish_name(
+                                p,
+                                w,
+                                slot,
+                                surface_default(scene_library(), p, w, slot),
+                            );
                             let mut key: [i8; 300] = [0; 300];
                             snprintf(
                                 &raw mut key as *mut i8,
@@ -7350,7 +7366,8 @@ unsafe fn calculate(
                     (*details).level = at(levels, i);
                 }
                 object_parts(details, p, scope, &raw mut faces);
-                let measures: *mut RoomMeasure = measure_rooms(app.lib, p, i, &raw mut faces);
+                let measures: *mut RoomMeasure =
+                    measure_rooms(scene_library(), p, i, &raw mut faces);
                 {
                     let mut j: i32 = 0;
                     'cycle3: while j < faces.n {
@@ -7379,7 +7396,7 @@ unsafe fn calculate(
                             {
                                 if at(levels, i) == floor1
                                     && strcmp(
-                                        room_kind(app.lib, p, r.tag),
+                                        room_kind(scene_library(), p, r.tag),
                                         c"garage".as_ptr().cast_mut(),
                                     ) == 0
                                 {

@@ -3305,7 +3305,7 @@ pub unsafe extern "C" fn parse_chief(
     } else {
         std::slice::from_raw_parts(bytes, size)
     };
-    let library = app.lib.data;
+    let library = scene_library().data;
     let template = || {
         let templates = get(library, c"templates".as_ptr().cast_mut());
         OwnedTree(copy(get(at(templates, 0), c"plan".as_ptr().cast_mut())))

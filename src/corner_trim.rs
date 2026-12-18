@@ -398,7 +398,8 @@ unsafe fn remove_trim(p: *mut Json, o: *mut Json) {
 pub unsafe extern "C" fn normalize_trim(p: *mut Json, migration: bool) {
     let trim: *mut Json = get(p, c"cornerTrims".as_ptr().cast_mut());
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if (migration as i32) != 0 && !get(app.lib.data, c"trim".as_ptr().cast_mut()).is_null() {
+    if (migration as i32) != 0 && !get(scene_library().data, c"trim".as_ptr().cast_mut()).is_null()
+    {
         migrate_molding_lists(p);
     }
     if count(trim) == 0 {
@@ -562,9 +563,9 @@ pub unsafe extern "C" fn corner_preview(pos: V, q: *mut V) -> bool {
     if !corner_tool() || (layer_locked(c"corner-trim".as_ptr().cast_mut()) as i32) != 0 {
         return false;
     }
-    let list: Corners = corner_candidates(&raw mut app.faces, pos);
+    let list: Corners = corner_candidates(app().faces.as_ptr(), pos);
     let c: *mut Corner = nearest(list, pos, click_range());
-    let quoin: bool = app.variant == TRIM_QUOIN;
+    let quoin: bool = app().variant.get() == TRIM_QUOIN;
     let def: *mut Json = defaults(plan(), quoin);
     let width: f64 = number(
         def,
@@ -896,7 +897,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
     let materials: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
     let draft: *mut Json = copy(o);
     let def: *mut Json = copy(get(
-        get(app.lib.data, c"trim".as_ptr().cast_mut()),
+        get(scene_library().data, c"trim".as_ptr().cast_mut()),
         if (quoin as i32) != 0 {
             c"quoin".as_ptr().cast_mut()
         } else {
@@ -904,7 +905,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
         },
     ));
     merge_fields(def, defaults(p, quoin));
-    let list: Corners = corners(&raw mut app.faces, null_mut::<V>());
+    let list: Corners = corners(app().faces.as_ptr(), null_mut::<V>());
     let c: *mut Corner = resolve(p, o, list);
     let mut lo: f64 = 0.0f64;
     let mut hi: f64 = num(l, c"height".as_ptr().cast_mut());

@@ -827,12 +827,22 @@ pub unsafe extern "C" fn schedule_content(p: *mut Json, o: *mut Json) -> *mut Js
     if spec.is_null() {
         spec = p.item(c"scheduleSpecs").item(key);
     }
-    let sum = sum_openings(PlanRef::from_raw(app.prefs));
+    let sum = sum_openings(PlanRef::from_raw(app().prefs.get()));
     let code = content_signature(p, o.view(), spec, sum);
-    if app.doc.schedule_cache.is_null() {
-        app.doc.schedule_cache = node(OBJECT);
+    if app().doc.get().schedule_cache.is_null() {
+        {
+            let value = node(OBJECT);
+            app().doc.update(|mut state| {
+                state.schedule_cache = value;
+                state
+            });
+        };
     }
-    let cache = ensure(app.doc.schedule_cache, c"tables".as_ptr().cast_mut(), ARRAY);
+    let cache = ensure(
+        app().doc.get().schedule_cache,
+        c"tables".as_ptr().cast_mut(),
+        ARRAY,
+    );
     let tables = PlanItem::from_raw(cache);
     if let Some(t) = tables
         .items()
@@ -1864,7 +1874,7 @@ pub unsafe extern "C" fn schedule_specification(o: *mut Json) -> bool {
     }
     let mut sum = item.flag(c"sumSimilar");
     let key = item.text(c"scheduleId").as_ptr().cast_mut();
-    if schedule_options(app.main, o, key, &raw mut sum) {
+    if schedule_options(app().main.get(), o, key, &raw mut sum) {
         changed(true);
     }
     true
@@ -1872,7 +1882,7 @@ pub unsafe extern "C" fn schedule_specification(o: *mut Json) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn choose_schedule(h: *mut c_void, sum: *mut bool) -> *mut i8 {
-    let schedules = PlanItem::from_raw(app.lib.data).item(c"schedules");
+    let schedules = PlanItem::from_raw(scene_library().data).item(c"schedules");
     let mut choices = ScheduleTree::new(ARRAY);
     let mut edit = choices.edit();
     for s in schedules.children() {
@@ -1944,7 +1954,7 @@ fn remember_sum(index: i32, value: bool) {
 
 unsafe fn dialog_key(e: *mut ScheduleDialog) -> *mut i8 {
     return id(at(
-        get(app.lib.data, c"schedules".as_ptr().cast_mut()),
+        get(scene_library().data, c"schedules".as_ptr().cast_mut()),
         (*e).index,
     ));
 }
@@ -2400,12 +2410,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        init_dialog_layout(
-            h,
-            &raw mut (*e).layout,
-            CONTROLS.as_ptr().cast_mut(),
-            CONTROLS.len() as i32,
-        );
+        (*e).layout = dialog_layout(h, &CONTROLS);
         let combo: *mut c_void = GetDlgItem(h, 10);
         let list: *mut c_void = GetDlgItem(h, 16);
         (SendMessageW(
@@ -2451,7 +2456,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
             SetFocus(list);
             return 0i64;
         }
-        let defs: *mut Json = get(app.lib.data, c"schedules".as_ptr().cast_mut());
+        let defs: *mut Json = get(scene_library().data, c"schedules".as_ptr().cast_mut());
         {
             let mut i: i32 = 0;
             'cycle2: while i < count(defs) {
@@ -2475,7 +2480,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
         show_schedule(h, e);
         return 1i64;
     }
-    if !e.is_null() && (size_dialog(h, &raw mut (*e).layout, msg, wp, lp) as i32) != 0 {
+    if !e.is_null() && (resize_dialog(h, (*e).layout, msg, wp, lp) as i32) != 0 {
         return 1i64;
     }
     if !e.is_null() && !(*e).sources.is_null() && msg == 78u32 && wp == 16u64 {
@@ -2545,7 +2550,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                     ..Default::default()
                 };
                 native_dialog(
-                    app.instance,
+                    app().instance.get(),
                     (210u16 as u64) as *mut u16,
                     h,
                     schedule_dialog,
@@ -2633,9 +2638,9 @@ pub unsafe extern "C" fn show_report(t: *mut Json) {
         ..Default::default()
     };
     native_dialog(
-        app.instance,
+        app().instance.get(),
         (210u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         schedule_dialog,
         &raw mut e as i64,
     );
@@ -2667,9 +2672,9 @@ pub unsafe extern "C" fn object_report(key: *mut i8) {
         ..Default::default()
     };
     let result: i64 = native_dialog(
-        app.instance,
+        app().instance.get(),
         (210u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         schedule_dialog,
         &raw mut e as i64,
     );
@@ -2685,7 +2690,7 @@ pub unsafe extern "C" fn object_report(key: *mut i8) {
                     if !item_locked(e.locate) {
                         select_one(e.locate);
                     }
-                    app.center = xy(e.locate);
+                    app().center.set(xy(e.locate));
                     update_ui();
                     redraw();
                     break 'cycle1;
@@ -2716,7 +2721,7 @@ pub unsafe extern "C" fn schedule_command(cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
-    let defs: *mut Json = get(app.lib.data, c"schedules".as_ptr().cast_mut());
+    let defs: *mut Json = get(scene_library().data, c"schedules".as_ptr().cast_mut());
     let mut e: ScheduleDialog = ScheduleDialog::default();
     {
         let mut i: i32 = 0;
@@ -2730,9 +2735,9 @@ pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
         }
     }
     let result: i64 = native_dialog(
-        app.instance,
+        app().instance.get(),
         (210u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         schedule_dialog,
         &raw mut e as i64,
     );
@@ -2752,7 +2757,7 @@ pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
         }
         select_one(o);
         changed(true);
-        if !app.sel.is_null() {
+        if !app().sel.get().is_null() {
             zoom_to_selection();
             redraw();
         }

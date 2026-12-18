@@ -238,9 +238,9 @@ impl<'a> Source<'a> {
     /// `p` is null or a live plan. It and the catalog stay unchanged for `'a`.
     unsafe fn new(p: *mut Json) -> Self {
         Self {
-            lib: app.lib,
+            lib: scene_library(),
             plan: unsafe { PlanItem::from_raw(p) },
-            catalog: unsafe { PlanRef::from_raw(app.lib.data) },
+            catalog: unsafe { PlanRef::from_raw(scene_library().data) },
         }
     }
 
@@ -329,7 +329,10 @@ impl<'a> Source<'a> {
 
 #[no_mangle]
 pub unsafe extern "C" fn schedule_definition(key: *mut i8) -> *mut Json {
-    find_id(get(app.lib.data, c"schedules".as_ptr().cast_mut()), key)
+    find_id(
+        get(scene_library().data, c"schedules".as_ptr().cast_mut()),
+        key,
+    )
 }
 
 /// Add a value to a joined field unless the row already lists it. The hidden
@@ -691,7 +694,7 @@ pub unsafe extern "C" fn opening_size(p: *mut Json, o: *mut Json, size: *mut i8)
 /// The separate window units of a bay, or null when it is listed as one.
 #[no_mangle]
 pub unsafe extern "C" fn bay_components(o: *mut Json) -> *mut Json {
-    let spec = PlanRef::from_raw(definition(app.lib, o));
+    let spec = PlanRef::from_raw(definition(scene_library(), o));
     let bay = [c"bow", c"bay", c"box"];
     if !bay.iter().any(|family| spec.is(c"family", family)) {
         return null_mut();
@@ -1049,7 +1052,7 @@ fn opening_rows(src: Source<'_>, window: bool, sum: bool, limited: &mut bool) ->
 #[no_mangle]
 pub unsafe extern "C" fn opening_marks(p: *mut Json) -> *mut Json {
     let src = Source::new(p);
-    let sum = sum_openings(PlanRef::from_raw(app.prefs));
+    let sum = sum_openings(PlanRef::from_raw(app().prefs.get()));
     let mut marks = ScheduleTree::new(OBJECT);
     let mut edit = marks.edit();
     for window in [false, true] {
@@ -1706,7 +1709,7 @@ pub unsafe extern "C" fn schedule_data(
     limited: *mut bool,
 ) -> *mut Json {
     let mut capped = false;
-    let sum = sum_openings(PlanRef::from_raw(app.prefs));
+    let sum = sum_openings(PlanRef::from_raw(app().prefs.get()));
     let rows = build_rows(Source::new(p), borrowed(key), sum, &mut capped);
     if !limited.is_null() {
         limited.write(capped);

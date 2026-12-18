@@ -11,18 +11,18 @@ pub unsafe extern "C" fn layout_command(cmd: i32) -> bool {
     }
     if cmd == LY_OUTLINE {
         setbool(
-            app.prefs,
+            app().prefs.get(),
             c"layoutDrawingSheet".as_ptr().cast_mut(),
-            !flag(app.prefs, c"layoutDrawingSheet".as_ptr().cast_mut()),
+            !flag(app().prefs.get(), c"layoutDrawingSheet".as_ptr().cast_mut()),
         );
         preferences_save();
         show_view(PLAN_VIEW);
         update_ui();
         redraw();
     } else if cmd == LY_SETUP {
-        setup_drawing_sheet(app.main);
+        setup_drawing_sheet(app().main.get());
     } else if cmd == LY_PREVIEW || cmd == LY_PLAN_PDF {
-        quick_output(app.main, cmd);
+        quick_output(app().main.get(), cmd);
     } else {
         open_sheets(cmd);
     }
@@ -89,7 +89,7 @@ unsafe fn choose_page(
     return index - (include_master as i32);
 }
 
-static mut output_style: SheetStyle = unsafe { zeroed::<SheetStyle>() };
+thread_local! {static OUTPUT_STYLE:std::cell::Cell<SheetStyle>=std::cell::Cell::default();}
 const PRINT_COLORS: [*mut i8; 3] = [
     c"color".as_ptr().cast_mut(),
     c"gray".as_ptr().cast_mut(),
@@ -214,7 +214,7 @@ unsafe fn save_pages(h: *mut c_void, layout: *mut Json, order: *mut i32, n: i32,
     let ok: bool = !f.is_null()
         && (end_output(
             &raw mut out,
-            write_styled_pdf(f, layout, order, n, output_style),
+            write_styled_pdf(f, layout, order, n, OUTPUT_STYLE.get()),
         ) as i32)
             != 0;
     SetCursor(old);
@@ -368,9 +368,9 @@ unsafe fn output_fields(f: *mut Setting, d: *mut Json, pdf: bool) -> i32 {
     setstr(
         d,
         c"color".as_ptr().cast_mut(),
-        PRINT_COLORS[output_style.color as usize],
+        PRINT_COLORS[OUTPUT_STYLE.get().color as usize],
     );
-    setbool(d, c"weights".as_ptr().cast_mut(), !output_style.fine);
+    setbool(d, c"weights".as_ptr().cast_mut(), !OUTPUT_STYLE.get().fine);
     (*f.offset(0isize)) = Setting {
         page: wide_ptr!("Output"),
         path: c"color".as_ptr().cast_mut(),
@@ -415,7 +415,7 @@ unsafe fn deliver_pages(
     quick: bool,
     d: *mut Json,
 ) {
-    output_style = selection_style(PlanRef::from_raw(d));
+    OUTPUT_STYLE.set(selection_style(PlanRef::from_raw(d)));
     if pdf {
         save_pages(h, layout, order, n, quick);
     } else if !print_pages(
@@ -424,7 +424,7 @@ unsafe fn deliver_pages(
         order,
         n,
         !is(d, c"actual".as_ptr().cast_mut(), c"fit".as_ptr().cast_mut()),
-        output_style,
+        OUTPUT_STYLE.get(),
     ) {
         warning(
             h,
@@ -575,11 +575,16 @@ unsafe fn preview_update(h: *mut c_void, e: *mut Preview) {
         GetDlgItem(h, 15),
         if ((*e).quick as i32) != 0 { 5 } else { 0 },
     );
-    ((SendMessageW(GetDlgItem(h, 18), 334u32, output_style.color as u64, 0i64) as u32) as i32);
+    ((SendMessageW(
+        GetDlgItem(h, 18),
+        334u32,
+        OUTPUT_STYLE.get().color as u64,
+        0i64,
+    ) as u32) as i32);
     CheckDlgButton(
         h,
         19,
-        (if (output_style.fine as i32) != 0 {
+        (if (OUTPUT_STYLE.get().fine as i32) != 0 {
             0
         } else {
             1
@@ -624,7 +629,7 @@ unsafe extern "C" fn preview_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        static mut anchors: [DialogAnchor; 12] = [
+        static anchors: [DialogAnchor; 12] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X | GROW_Y,
@@ -674,12 +679,7 @@ unsafe extern "C" fn preview_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        init_dialog_layout(
-            h,
-            &raw mut (*e).controls,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 12]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*e).controls = dialog_layout(h, &anchors);
         let colors: *mut c_void = GetDlgItem(h, 18);
         ((SendMessageW(colors, 323u32, 0u64, wide_ptr!("Color") as i64) as u32) as i32);
         ((SendMessageW(colors, 323u32, 0u64, wide_ptr!("Grayscale") as i64) as u32) as i32);
@@ -690,7 +690,7 @@ unsafe extern "C" fn preview_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
     if e.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*e).controls, msg, wp, lp) {
+    if resize_dialog(h, (*e).controls, msg, wp, lp) {
         return 1i64;
     }
     let layout: *mut Json = (*e).layout;
@@ -708,7 +708,7 @@ unsafe extern "C" fn preview_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
             layout,
             s,
             fit_rect((*di).rcItem, b, 1.0f64, v(0.0f64, 0.0f64)),
-            output_style,
+            OUTPUT_STYLE.get(),
         );
         let mut info: [i8; 1024] = [0; 1024];
         let mut buf: [u16; 1024] = [0; 1024];
@@ -786,12 +786,18 @@ unsafe extern "C" fn preview_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
                 let mode: i32 = (SendMessageW(GetDlgItem(h, 18), 327u32, 0u64, 0i64) as u32) as i32;
                 if (mode >= 0 && mode < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32))
                 {
-                    output_style.color = mode;
+                    OUTPUT_STYLE.set(SheetStyle {
+                        color: mode,
+                        ..OUTPUT_STYLE.get()
+                    });
                 }
                 break 'cases1;
             }
             19 => {
-                output_style.fine = IsDlgButtonChecked(h, 19) != 1u32;
+                OUTPUT_STYLE.set(SheetStyle {
+                    fine: IsDlgButtonChecked(h, 19) != 1,
+                    ..OUTPUT_STYLE.get()
+                });
             }
             _ => {
                 return 0i64;
@@ -810,7 +816,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
             ..Default::default()
         };
         native_dialog(
-            app.instance,
+            app().instance.get(),
             (211u16 as u64) as *mut u16,
             owner,
             preview_dialog,
@@ -1036,18 +1042,19 @@ struct SheetEditor {
     pub applying: bool,
     pub frame: DialogLayout,
 }
-static mut active_sheet: [i8; 512] = [0; 512];
+thread_local! {
+    static ACTIVE_SHEET:std::cell::Cell<[i8;512]>=const {std::cell::Cell::new([0;512])};
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn reset_sheet_selection() {
-    active_sheet[0] = 0 as i8;
+pub extern "C" fn reset_sheet_selection() {
+    ACTIVE_SHEET.set([0; 512]);
 }
 
 unsafe fn current_sheet(sheets: *mut Json) -> i32 {
+    let mut active_sheet = ACTIVE_SHEET.get();
     if count(sheets) == 0
-        || strcmp(
-            &raw mut active_sheet as *mut i8,
-            c"__master__".as_ptr().cast_mut(),
-        ) == 0
+        || strcmp(active_sheet.as_mut_ptr(), c"__master__".as_ptr().cast_mut()) == 0
     {
         return -1i32;
     }
@@ -1057,7 +1064,7 @@ unsafe fn current_sheet(sheets: *mut Json) -> i32 {
             if is(
                 at(sheets, i),
                 c"id".as_ptr().cast_mut(),
-                &raw mut active_sheet as *mut i8,
+                active_sheet.as_mut_ptr(),
             ) {
                 return i;
             }
@@ -1194,16 +1201,12 @@ unsafe fn home_sheet(e: *mut SheetEditor) {
 unsafe fn switch_sheet(e: *mut SheetEditor, page: i32) {
     let n: i32 = count(get((*e).layout, c"sheets".as_ptr().cast_mut()));
     (*e).page = clamp(page as f64, -1i32 as f64, (n - 1) as f64) as i32;
-    snprintf(
-        &raw mut active_sheet as *mut i8,
-        size_of::<[i8; 512]>(),
-        c"%s".as_ptr().cast_mut(),
-        if n != 0 {
-            id(page_of(e))
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-    );
+    let id = if n != 0 {
+        PlanRef::from_raw(page_of(e)).text(c"id")
+    } else {
+        c""
+    };
+    ACTIVE_SHEET.set(fixed_text(id));
     choose_one(e, -1i32);
     home_sheet(e);
     (*e).arming = false;
@@ -1240,12 +1243,7 @@ unsafe fn sync_sheet(e: *mut SheetEditor, force: bool) {
 
 unsafe fn remember_sheet(e: *mut SheetEditor) {
     if (*e).page >= 0 {
-        snprintf(
-            &raw mut active_sheet as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%s".as_ptr().cast_mut(),
-            id(page_of(e)),
-        );
+        ACTIVE_SHEET.set(fixed_text(PlanRef::from_raw(page_of(e)).text(c"id")));
     }
     if (*e).draft_stamp == json_stamp(0u64, (*e).layout) {
         return;
@@ -1256,7 +1254,7 @@ unsafe fn remember_sheet(e: *mut SheetEditor) {
     if !ok {
         drop(draft);
     } else {
-        ok = commit_action(&raw mut app.doc, c"Edit layout".as_ptr().cast_mut());
+        ok = commit_action(app().doc.as_ptr(), c"Edit layout".as_ptr().cast_mut());
     }
     if ok {
         unset((*e).layout, c"_pictures".as_ptr().cast_mut());
@@ -1301,7 +1299,7 @@ unsafe fn sheet_status(e: *mut SheetEditor, ok: bool) {
             .as_ptr()
             .cast_mut();
     } else if (*e).tool != LY_SELECT {
-        let actions: *mut Json = get(app.lib.data, c"actions".as_ptr().cast_mut());
+        let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
         {
             let mut i: i32 = 0;
             'cycle1: while i < count(actions) {
@@ -1466,8 +1464,11 @@ unsafe fn reload_sheet(e: *mut SheetEditor) {
             i += 1;
         }
     }
-    EnableWindow(GetDlgItem(h, 36), (app.doc.current > 0) as i32);
-    EnableWindow(GetDlgItem(h, 37), ((app.doc.current < app.doc.last) as i32));
+    EnableWindow(GetDlgItem(h, 36), (app().doc.get().current > 0) as i32);
+    EnableWindow(
+        GetDlgItem(h, 37),
+        ((app().doc.get().current < app().doc.get().last) as i32),
+    );
     CheckDlgButton(h, 38, (if ((*e).snap as i32) != 0 { 1 } else { 0 }) as u32);
     ((SendMessageW(
         GetDlgItem(h, 35),
@@ -1482,7 +1483,7 @@ unsafe fn reload_sheet(e: *mut SheetEditor) {
     (*e).updating = false;
     InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
     if workspace_active() == h {
-        layout_checks(GetMenu(app.main));
+        layout_checks(GetMenu(app().main.get()));
         tools_refresh();
         browser_refresh(P_LAYERS, true);
         browser_refresh(P_PROJECT, false);
@@ -1810,58 +1811,56 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
 }
 
 unsafe fn layer_display(e: *mut SheetEditor) {
-    static mut fields: [Setting; 6] = unsafe {
-        [
-            Setting {
-                page: wide_ptr!("Layers"),
-                path: c"views".as_ptr().cast_mut(),
-                label: wide_ptr!("Layout boxes (views)"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..zeroed()
-            },
-            Setting {
-                page: wide_ptr!("Layers"),
-                path: c"schedules".as_ptr().cast_mut(),
-                label: wide_ptr!("Schedules and tables"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..zeroed()
-            },
-            Setting {
-                page: wide_ptr!("Layers"),
-                path: c"text".as_ptr().cast_mut(),
-                label: wide_ptr!("Text and callouts"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..zeroed()
-            },
-            Setting {
-                page: wide_ptr!("Layers"),
-                path: c"dims".as_ptr().cast_mut(),
-                label: wide_ptr!("Dimensions"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..zeroed()
-            },
-            Setting {
-                page: wide_ptr!("Layers"),
-                path: c"cad".as_ptr().cast_mut(),
-                label: wide_ptr!("CAD lines and shapes"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..zeroed()
-            },
-            Setting {
-                page: wide_ptr!("Layers"),
-                path: c"pictures".as_ptr().cast_mut(),
-                label: wide_ptr!("Pictures"),
-                type_: CHECK_BOX,
-                initial: 1.0f64,
-                ..zeroed()
-            },
-        ]
-    };
+    let mut fields: [Setting; 6] = [
+        Setting {
+            page: wide_ptr!("Layers"),
+            path: c"views".as_ptr().cast_mut(),
+            label: wide_ptr!("Layout boxes (views)"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..Setting::EMPTY
+        },
+        Setting {
+            page: wide_ptr!("Layers"),
+            path: c"schedules".as_ptr().cast_mut(),
+            label: wide_ptr!("Schedules and tables"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..Setting::EMPTY
+        },
+        Setting {
+            page: wide_ptr!("Layers"),
+            path: c"text".as_ptr().cast_mut(),
+            label: wide_ptr!("Text and callouts"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..Setting::EMPTY
+        },
+        Setting {
+            page: wide_ptr!("Layers"),
+            path: c"dims".as_ptr().cast_mut(),
+            label: wide_ptr!("Dimensions"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..Setting::EMPTY
+        },
+        Setting {
+            page: wide_ptr!("Layers"),
+            path: c"cad".as_ptr().cast_mut(),
+            label: wide_ptr!("CAD lines and shapes"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..Setting::EMPTY
+        },
+        Setting {
+            page: wide_ptr!("Layers"),
+            path: c"pictures".as_ptr().cast_mut(),
+            label: wide_ptr!("Pictures"),
+            type_: CHECK_BOX,
+            initial: 1.0f64,
+            ..Setting::EMPTY
+        },
+    ];
     let draft: *mut Json = node(OBJECT);
     let hidden: *mut Json = get((*e).layout, c"hidden".as_ptr().cast_mut());
     {
@@ -1874,7 +1873,7 @@ unsafe fn layer_display(e: *mut SheetEditor) {
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Layout Page Display Options"),
         target: draft,
-        fields: &raw mut fields as *mut Setting,
+        fields: fields.as_mut_ptr(),
         count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
         owner: (*e).owner,
         ..Default::default()
@@ -3084,18 +3083,18 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-struct LayoutEditorRecord1152 {
+struct SendChoices {
     pub scale: [i8; 16],
     pub style: [i8; 16],
     pub ortho: [i8; 16],
     pub show: bool,
 }
-static mut last_send: LayoutEditorRecord1152 = LayoutEditorRecord1152 {
-    scale: [0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    style: [105i8, 109, 97, 103, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    ortho: [108i8, 105, 110, 101, 115, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    show: true,
-};
+thread_local! {
+    static LAST_SEND:std::cell::Cell<SendChoices>=std::cell::Cell::new(SendChoices{
+        scale:[0;16],style:fixed_text(c"image"),ortho:fixed_text(c"lines"),show:true,
+    });
+}
+
 unsafe fn view_choices(rows: *mut Json, elevation: bool, insert: bool) {
     if elevation {
         if insert {
@@ -3239,6 +3238,7 @@ unsafe fn send_options(
     cmd: i32,
     current: *mut Json,
 ) -> bool {
+    let mut last_send = LAST_SEND.get();
     let from_camera: bool = cmd == LY_SEND && !current.is_null();
     let ortho: bool = (from_camera as i32) != 0
         && (is(
@@ -3261,7 +3261,7 @@ unsafe fn send_options(
     let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
     let pages: *mut Json = node(ARRAY);
     let views: *mut Json = node(ARRAY);
-    let mut page0: *mut Json = find_id(sheets, &raw mut active_sheet as *mut i8);
+    let mut page0 = find_id(sheets, ACTIVE_SHEET.get().as_mut_ptr());
     if page0.is_null() {
         page0 = at(sheets, 0);
     }
@@ -3419,9 +3419,9 @@ unsafe fn send_options(
             options,
             c"style".as_ptr().cast_mut(),
             if (ortho as i32) != 0 {
-                (&raw mut last_send.ortho as *mut i8)
+                (last_send.ortho.as_mut_ptr())
             } else {
-                (&raw mut last_send.style as *mut i8)
+                (last_send.style.as_mut_ptr())
             },
         );
         if !from_camera
@@ -3456,7 +3456,7 @@ unsafe fn send_options(
     }
     if (floor0 as i32) != 0 || (elevation as i32) != 0 || (ortho as i32) != 0 {
         let setup: *mut Json = drawing_setup(plan());
-        let mut scale: *mut i8 = &raw mut last_send.scale as *mut i8;
+        let mut scale: *mut i8 = last_send.scale.as_mut_ptr();
         if (*scale) == 0 || ((ortho as i32) != 0 && strcmp(scale, c"auto".as_ptr().cast_mut()) == 0)
         {
             scale = text(setup, c"scale".as_ptr().cast_mut());
@@ -3547,27 +3547,20 @@ unsafe fn send_options(
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
-        if (floor0 as i32) != 0 || (ortho as i32) != 0 {
-            snprintf(
-                &raw mut last_send.scale as *mut i8,
-                size_of::<[i8; 16]>(),
-                c"%s".as_ptr().cast_mut(),
-                text(options, c"scale".as_ptr().cast_mut()),
-            );
+        let values = PlanRef::from_raw(options);
+        if floor0 || ortho {
+            last_send.scale = fixed_text(values.text(c"scale"));
         }
         if from_camera {
-            snprintf(
-                if (ortho as i32) != 0 {
-                    (&raw mut last_send.ortho as *mut i8)
-                } else {
-                    (&raw mut last_send.style as *mut i8)
-                },
-                size_of::<[i8; 16]>(),
-                c"%s".as_ptr().cast_mut(),
-                text(options, c"style".as_ptr().cast_mut()),
-            );
+            let style = fixed_text(values.text(c"style"));
+            if ortho {
+                last_send.ortho = style;
+            } else {
+                last_send.style = style;
+            }
         }
-        last_send.show = flag(options, c"show".as_ptr().cast_mut());
+        last_send.show = values.flag(c"show");
+        LAST_SEND.set(last_send);
     }
     drop(views);
     drop(pages);
@@ -3585,7 +3578,7 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
     }
     let mut current: *mut Json = null_mut::<Json>();
     let options: *mut Json = node(OBJECT);
-    if (cmd == LY_SEND || cmd == LY_3D) && app.view != PLAN_VIEW {
+    if (cmd == LY_SEND || cmd == LY_3D) && app().view.get() != PLAN_VIEW {
         current = node(OBJECT);
         capture_camera(current);
         let saved: *mut Json = current_camera();
@@ -3742,13 +3735,13 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
             break 'to_done;
         }
         layout = null_mut::<Json>();
-        if !commit_action(&raw mut app.doc, c"Send to Layout".as_ptr().cast_mut()) {
+        if !commit_action(app().doc.as_ptr(), c"Send to Layout".as_ptr().cast_mut()) {
             select_one(null_mut::<Json>());
             refresh();
             warning(
                 owner,
-                if !app.doc.edit_error.is_null() {
-                    app.doc.edit_error
+                if !app().doc.get().edit_error.is_null() {
+                    app().doc.get().edit_error
                 } else {
                     wide_ptr!("The view could not be sent to the layout.")
                 },
@@ -3788,7 +3781,7 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
             reload_sheet(e);
             SetFocus((*e).canvas);
         } else {
-            SetWindowTextW(app.status, wide_ptr!("View sent to layout."));
+            SetWindowTextW(app().status.get(), wide_ptr!("View sent to layout."));
         }
     }
     drop(layout);
@@ -4159,7 +4152,7 @@ InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
 return;
 },
 LY_UNDO | LY_REDO => {
-if travel( &raw mut  app .doc ,  if  cmd == LY_UNDO  { (-1i32) } else { 1 } ) {
+if travel( app().doc.as_ptr() ,  if  cmd == LY_UNDO  { (-1i32) } else { 1 } ) {
 select_one(null_mut::<Json>());
 sync_sheet(e, true);
 refresh();
@@ -4345,7 +4338,7 @@ LY_PREVIEW => {
 {
 let mut preview: Preview = Preview { layout: layout, page:  if  index < 0  { 0 } else { index } , ..Default::default() };
 if  count(a) != 0  {
-native_dialog( app .instance,  ( 211u16  as u64) as *mut u16 , h,  preview_dialog ,   &raw mut preview  as i64 );
+native_dialog( app().instance.get(),  ( 211u16  as u64) as *mut u16 , h,  preview_dialog ,   &raw mut preview  as i64 );
 }
 else {
 quick_output(h, LY_PREVIEW);
@@ -5445,7 +5438,7 @@ unsafe extern "C" fn canvas_proc(
     'cases1: {
         match msg {
             130 => {
-                RemoveWindowSubclass(h, canvas_proc as *mut c_void, uid);
+                RemoveWindowSubclass(h, canvas_proc, uid);
             }
             20 => {
                 return 1i64;
@@ -5609,7 +5602,7 @@ unsafe extern "C" fn canvas_proc(
 }
 
 unsafe fn measure_controls(e: *mut SheetEditor) {
-    static mut anchors: [DialogAnchor; 9] = [
+    static anchors: [DialogAnchor; 9] = [
         DialogAnchor {
             id: 25,
             flags: GROW_X | GROW_Y,
@@ -5647,12 +5640,7 @@ unsafe fn measure_controls(e: *mut SheetEditor) {
             flags: MOVE_X | MOVE_Y,
         },
     ];
-    init_dialog_layout(
-        (*e).owner,
-        &raw mut (*e).frame,
-        &raw mut anchors as *mut DialogAnchor,
-        ((size_of::<[DialogAnchor; 9]>() / size_of::<DialogAnchor>()) as i32),
-    );
+    (*e).frame = dialog_layout((*e).owner, &anchors);
 }
 
 unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
@@ -5669,7 +5657,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        SetWindowSubclass((*e).canvas, canvas_proc as *mut c_void, 1u64, e as u64);
+        SetWindowSubclass((*e).canvas, canvas_proc, 1u64, e as u64);
         measure_controls(e);
         ((SendMessageW(GetDlgItem(h, 35), 323u32, 0u64, wide_ptr!("Select") as i64) as u32) as i32);
         {
@@ -5702,7 +5690,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                         &raw mut label as *mut i8,
                         size_of::<[i8; 128]>(),
                         c"%s%s".as_ptr().cast_mut(),
-                        scales[i as usize].name,
+                        scales[i as usize].name.as_ptr(),
                         if i < 9 {
                             c" in per ft".as_ptr().cast_mut()
                         } else {
@@ -5830,7 +5818,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         }
         return 1i64;
     }
-    if size_dialog(h, &raw mut (*e).frame, msg, wp, lp) {
+    if resize_dialog(h, (*e).frame, msg, wp, lp) {
         if msg == 5u32 {
             InvalidateRect((*e).canvas, null_mut::<tagRECT>(), 0);
         }
@@ -5842,7 +5830,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         return 1i64;
     }
     if msg == 16u32 {
-        PostMessageW(app.main, (32768 + 52) as u32, h as u64, 0i64);
+        PostMessageW(app().main.get(), (32768 + 52) as u32, h as u64, 0i64);
         return 1i64;
     }
     if msg != 273u32 || ((*e).updating as i32) != 0 {
@@ -5859,7 +5847,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             clear_drag(e, true);
             return 1i64;
         }
-        PostMessageW(app.main, (32768 + 52) as u32, h as u64, 0i64);
+        PostMessageW(app().main.get(), (32768 + 52) as u32, h as u64, 0i64);
         return 1i64;
     }
     if control == 10 || control == 11 {
@@ -5918,7 +5906,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             setstr(
                 primary(e),
                 c"scale".as_ptr().cast_mut(),
-                scales[i as usize].name,
+                scales[i as usize].name.as_ptr(),
             );
             remember_sheet(e);
             reload_sheet(e);
@@ -5943,7 +5931,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
     } else if control == 38 {
         (*e).snap = IsDlgButtonChecked(h, 38) == 1u32;
     } else {
-        static mut left: [i32; 9] = [
+        const left: &[i32; 9] = &[
             LY_AFTER,
             LY_COPY,
             LY_DELETE,
@@ -5954,7 +5942,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             LY_REFIT,
             LY_REMOVE,
         ];
-        static mut bottom: [i32; 18] = [
+        const bottom: &[i32; 18] = &[
             LY_TITLE,
             LY_PAGE_SETUP,
             LY_DISPLAY,
@@ -6002,7 +5990,7 @@ unsafe extern "C" fn destroy_sheet_editor(data: *mut c_void) {
 #[no_mangle]
 pub unsafe extern "C" fn open_sheets(cmd: i32) {
     if cmd == LY_SEND || cmd == LY_PLAN || cmd == LY_3D || cmd == LY_ELEVATION {
-        send_layout_view(app.main, cmd);
+        send_layout_view(app().main.get(), cmd);
         return;
     }
     let editor: *mut c_void = workspace_find(SHEETS);
@@ -6020,7 +6008,7 @@ pub unsafe extern "C" fn open_sheets(cmd: i32) {
     };
     if e.layout.is_null() {
         warning(
-            app.main,
+            app().main.get(),
             wide_ptr!("This project's layout data is incomplete."),
         );
         return;
@@ -6032,13 +6020,19 @@ pub unsafe extern "C" fn open_sheets(cmd: i32) {
         return;
     }
     if cmd == LY_SHEET_PDF || cmd == PDF_FILE {
-        sheet_output(app.main, e.layout, current, true, cmd == LY_SHEET_PDF);
+        sheet_output(
+            app().main.get(),
+            e.layout,
+            current,
+            true,
+            cmd == LY_SHEET_PDF,
+        );
         drop(e.layout);
         return;
     }
     if count(a) > 128 || count(get(e.layout, c"master".as_ptr().cast_mut())) > 2048 {
         warning(
-            app.main,
+            app().main.get(),
             wide_ptr!("Layouts support up to 128 pages and 2,048 items per page."),
         );
         drop(e.layout);
@@ -6049,7 +6043,7 @@ pub unsafe extern "C" fn open_sheets(cmd: i32) {
         while i < count(a) {
             if count(get(at(a, i), c"items".as_ptr().cast_mut())) > 2048 {
                 warning(
-                    app.main,
+                    app().main.get(),
                     wide_ptr!("One of the pages exceeds the limit of 2,048 items."),
                 );
                 drop(e.layout);
@@ -6069,13 +6063,13 @@ pub unsafe extern "C" fn open_sheets(cmd: i32) {
     if !workspace_open(
         SHEETS,
         202,
-        sheet_dialog as *mut c_void,
+        Some(sheet_dialog),
         session as *mut c_void,
         Some(destroy_sheet_editor),
     ) {
         destroy_sheet_editor(session as *mut c_void);
         warning(
-            app.main,
+            app().main.get(),
             wide_ptr!("Could not open the layout tab. Close an unused view and try again."),
         );
     }

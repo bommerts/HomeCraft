@@ -47,7 +47,7 @@ pub unsafe extern "C" fn group_layer(mut group: *mut i8, o: *mut Json) -> *mut i
         };
     }
     if strcmp(group, c"objects".as_ptr().cast_mut()) == 0 {
-        let layer: *mut i8 = text(definition(app.lib, o), c"layer".as_ptr().cast_mut());
+        let layer: *mut i8 = text(definition(scene_library(), o), c"layer".as_ptr().cast_mut());
         return if (*layer as i32) != 0 {
             layer
         } else {
@@ -101,7 +101,7 @@ pub unsafe extern "C" fn group_layer(mut group: *mut i8, o: *mut Json) -> *mut i
             })
         };
     }
-    static mut layers: [[*mut i8; 2]; 29] = [
+    const layers: &[[*mut i8; 2]; 29] = &[
         [
             c"roomTags".as_ptr().cast_mut(),
             c"room-labels".as_ptr().cast_mut(),
@@ -207,15 +207,8 @@ pub unsafe extern "C" fn group_layer(mut group: *mut i8, o: *mut Json) -> *mut i
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[[*mut i8; 2]; 29]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if strcmp(
-                group,
-                *((&raw mut layers as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                    .offset(0isize),
-            ) == 0
-            {
-                return *((&raw mut layers as *mut [*mut i8; 2]).offset(i as isize)
-                    as *mut *mut i8)
-                    .offset(1isize);
+            if strcmp(group, layers[i as usize][0]) == 0 {
+                return layers[i as usize][1];
             }
             i += 1;
         }
@@ -225,7 +218,7 @@ pub unsafe extern "C" fn group_layer(mut group: *mut i8, o: *mut Json) -> *mut i
 
 #[no_mangle]
 pub unsafe extern "C" fn default_layer(o: *mut Json) -> *mut i8 {
-    if !o.is_null() && o == app.preview_member {
+    if !o.is_null() && o == app().preview_member.get() {
         return c"framing".as_ptr().cast_mut();
     }
     return group_layer(entity_group(plan(), o), o);
@@ -340,7 +333,10 @@ unsafe fn layer_entry(key: *mut i8) -> *mut Json {
             key.offset(5isize),
         )
     } else {
-        find_id(get(app.lib.data, c"layers".as_ptr().cast_mut()), key)
+        find_id(
+            get(scene_library().data, c"layers".as_ptr().cast_mut()),
+            key,
+        )
     };
 }
 
@@ -480,10 +476,10 @@ pub unsafe extern "C" fn remove_layer(mut key: *mut i8) -> bool {
                 if is(defaults, c"layer".as_ptr().cast_mut(), key) {
                     unset(defaults, c"layer".as_ptr().cast_mut());
                 }
-                if strcmp(key, &raw mut app.picked_layer as *mut i8) == 0 {
-                    app.picked_layer[0] = 0 as i8;
-                    if app.edit_mode == LAYER_PAINT {
-                        app.edit_mode = 0;
+                if strcmp(key, app().picked_layer.as_ptr().cast::<i8>()) == 0 {
+                    app().picked_layer.as_array_of_cells()[0].set(0 as i8);
+                    if app().edit_mode.get() == LAYER_PAINT {
+                        app().edit_mode.set(0);
                     }
                 }
                 remove_at(a, i);
@@ -514,7 +510,7 @@ unsafe fn layer_name(key: *mut i8, len: usize, item: *mut Json, custom: bool) {
 pub unsafe extern "C" fn layer_choices(items: *mut Json, grouped: bool) {
     let created: *mut Json = import_layers(plan());
     let mut groups: [*mut Json; 3] = [
-        get(app.lib.data, c"layers".as_ptr().cast_mut()),
+        get(scene_library().data, c"layers".as_ptr().cast_mut()),
         get(plan(), c"userLayers".as_ptr().cast_mut()),
         created,
     ];
@@ -637,7 +633,7 @@ unsafe fn new_layer(paint: bool) {
         title: wide_ptr!("New Layer"),
         target: values,
         fields: &raw mut f as *mut Setting,
-        count: (if (paint as i32) != 0 || app.sel.is_null() {
+        count: (if (paint as i32) != 0 || app().sel.get().is_null() {
             3
         } else {
             ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32)
@@ -675,7 +671,7 @@ unsafe fn new_layer(paint: bool) {
             changed((entry != (null_mut::<c_void>() as *mut Json)));
             if (paint as i32) != 0 && !layer_entry(&raw mut key as *mut i8).is_null() {
                 snprintf(
-                    &raw mut app.picked_layer as *mut i8,
+                    app().picked_layer.as_ptr().cast::<i8>(),
                     size_of::<[i8; 512]>(),
                     c"%s".as_ptr().cast_mut(),
                     &raw mut key as *mut i8,
@@ -774,7 +770,7 @@ pub unsafe extern "C" fn layer_properties(source: *mut i8) {
     if inspect_settings(&raw mut ui) {
         if !entry.is_null() && (flag(values, c"delete".as_ptr().cast_mut()) as i32) != 0 {
             if native_prompt(
-                app.main,
+                app().main.get(),
                 wide_ptr!("Delete this layer and move its items to their default layers?"),
                 wide_ptr!("Delete Layer"),
                 (4 | 32) as u32,
@@ -827,8 +823,8 @@ unsafe fn layer_props(mode: i32) {
     }
     layer_choices(rows, true);
     let mut current: i32 = 0;
-    let mut active: *mut i8 = if !app.sel.is_null() {
-        object_layer(plan(), app.sel, default_layer(app.sel))
+    let mut active: *mut i8 = if !app().sel.get().is_null() {
+        object_layer(plan(), app().sel.get(), default_layer(app().sel.get()))
     } else {
         c"".as_ptr().cast_mut()
     };
@@ -843,10 +839,10 @@ unsafe fn layer_props(mode: i32) {
                 true,
             );
         }
-        active = if (*(&raw mut app.picked_layer as *mut i8) as i32) != 0
-            && !find_id(rows, &raw mut app.picked_layer as *mut i8).is_null()
+        active = if (*(app().picked_layer.as_ptr().cast::<i8>()) as i32) != 0
+            && !find_id(rows, app().picked_layer.as_ptr().cast::<i8>()).is_null()
         {
-            (&raw mut app.picked_layer as *mut i8)
+            (app().picked_layer.as_ptr().cast::<i8>())
         } else {
             (if !custom.is_null() {
                 (&raw mut first as *mut i8)
@@ -891,14 +887,14 @@ unsafe fn layer_props(mode: i32) {
         let key: *mut i8 = id(at(rows, choice));
         if mode == LAYER_PAINT {
             snprintf(
-                &raw mut app.picked_layer as *mut i8,
+                app().picked_layer.as_ptr().cast::<i8>(),
                 size_of::<[i8; 512]>(),
                 c"%s".as_ptr().cast_mut(),
                 key,
             );
             edit_mode(LAYER_PAINT);
         } else if mode == ENTITY_LAYER {
-            if !app.sel.is_null() {
+            if !app().sel.get().is_null() {
                 {
                     let mut i: i32 = 0;
                     while i < selection_count() {
@@ -1043,7 +1039,7 @@ unsafe fn change_set(which: i32, copy_name: bool, key: *mut i8) {
                 text(values, c"name".as_ptr().cast_mut()),
             );
             snprintf(
-                &raw mut app.action as *mut i8,
+                app().action.as_ptr().cast::<i8>(),
                 size_of::<[i8; 128]>(),
                 c"%s".as_ptr().cast_mut(),
                 if which != 0 {
@@ -1058,7 +1054,7 @@ unsafe fn change_set(which: i32, copy_name: bool, key: *mut i8) {
     } else if which == 2 {
         put(active, c"overrides".as_ptr().cast_mut(), node(OBJECT));
         snprintf(
-            &raw mut app.action as *mut i8,
+            app().action.as_ptr().cast::<i8>(),
             size_of::<[i8; 128]>(),
             c"Reset layer visibility".as_ptr().cast_mut(),
         );
@@ -1082,7 +1078,7 @@ unsafe fn change_set(which: i32, copy_name: bool, key: *mut i8) {
             &raw mut name as *mut u16,
         );
         if native_prompt(
-            app.main,
+            app().main.get(),
             &raw mut message as *mut u16,
             wide_ptr!("Delete View"),
             ((4 | 256) | 32) as u32,
@@ -1106,7 +1102,7 @@ unsafe fn change_set(which: i32, copy_name: bool, key: *mut i8) {
             select_one(null_mut::<Json>());
         }
         snprintf(
-            &raw mut app.action as *mut i8,
+            app().action.as_ptr().cast::<i8>(),
             size_of::<[i8; 128]>(),
             c"Delete plan view".as_ptr().cast_mut(),
         );
@@ -1119,7 +1115,7 @@ unsafe fn change_set(which: i32, copy_name: bool, key: *mut i8) {
         );
         select_one(null_mut::<Json>());
         snprintf(
-            &raw mut app.action as *mut i8,
+            app().action.as_ptr().cast::<i8>(),
             size_of::<[i8; 128]>(),
             c"Switch plan view".as_ptr().cast_mut(),
         );
@@ -1238,8 +1234,8 @@ unsafe fn inventory_item(
     size: i32,
     map: *mut Json,
 ) {
-    let current: bool = floor == app.level;
-    if (*q).stats.is_null() && !current && ((*q).best == app.level || floor > (*q).best) {
+    let current: bool = floor == app().level.get();
+    if (*q).stats.is_null() && !current && ((*q).best == app().level.get() || floor > (*q).best) {
         return;
     }
     let picked: bool = (current as i32) != 0
@@ -1356,7 +1352,7 @@ pub unsafe extern "C" fn opening_label_layer(o: *mut Json) -> *mut i8 {
         return c"door-labels".as_ptr().cast_mut();
     }
     return if (is(
-        definition(app.lib, o),
+        definition(scene_library(), o),
         c"family".as_ptr().cast_mut(),
         c"niche".as_ptr().cast_mut(),
     ) as i32)
@@ -1370,7 +1366,7 @@ pub unsafe extern "C" fn opening_label_layer(o: *mut Json) -> *mut i8 {
 
 unsafe fn symbol_label(group: *mut i8, o: *mut Json) -> *mut i8 {
     if strcmp(group, c"openings".as_ptr().cast_mut()) == 0 {
-        let spec: *mut Json = definition(app.lib, o);
+        let spec: *mut Json = definition(scene_library(), o);
         if (is(
             spec,
             c"family".as_ptr().cast_mut(),
@@ -1412,7 +1408,7 @@ unsafe fn symbol_label(group: *mut i8, o: *mut Json) -> *mut i8 {
             c"label".as_ptr().cast_mut(),
         ) as i32)
             != 0
-            && !get(definition(app.lib, o), c"plant".as_ptr().cast_mut()).is_null()
+            && !get(definition(scene_library(), o), c"plant".as_ptr().cast_mut()).is_null()
         {
             return c"plant-labels".as_ptr().cast_mut();
         }
@@ -1496,7 +1492,7 @@ pub unsafe extern "C" fn floor_room_layers() -> *mut Json {
         stats: node(OBJECT),
         ..Default::default()
     };
-    inventory_rooms(&raw mut q, app.level, &raw mut app.faces);
+    inventory_rooms(&raw mut q, app().level.get(), app().faces.as_ptr());
     return q.stats;
 }
 
@@ -1634,18 +1630,18 @@ unsafe fn inventory_plan(q: *mut LayerQuery, other_floors: *mut Json) {
     {
         return;
     }
-    inventory_rooms(q, app.level, &raw mut app.faces);
+    inventory_rooms(q, app().level.get(), app().faces.as_ptr());
     {
         let mut i: i32 = 0;
         'cycle4: while i < count(levels) {
             {
-                if i == app.level {
+                if i == app().level.get() {
                     {
                         i += 1;
                         continue 'cycle4;
                     }
                 }
-                if (*q).stats.is_null() && ((*q).best == app.level || i > (*q).best) {
+                if (*q).stats.is_null() && ((*q).best == app().level.get() || i > (*q).best) {
                     break 'cycle4;
                 }
                 let cached: *mut Json = get(other_floors, id(at(levels, i)));
@@ -1711,10 +1707,10 @@ unsafe fn find_layers(keys: *mut Json) -> i32 {
         free(matches as *mut c_void);
         return if q.n != 0 { (-1i32) } else { 0 };
     }
-    if app.view != PLAN_VIEW || !workspace_active().is_null() {
+    if app().view.get() != PLAN_VIEW || !workspace_active().is_null() {
         show_view(PLAN_VIEW);
     }
-    if app.level != q.best {
+    if app().level.get() != q.best {
         change_floor(q.best);
     }
     set_tool(SELECT_TOOL);
@@ -1734,14 +1730,10 @@ unsafe fn find_layers(keys: *mut Json) -> i32 {
                         continue 'cycle1;
                     }
                 }
-                if app.sel.is_null() {
+                if app().sel.get().is_null() {
                     select_one(o);
                 } else {
-                    app.others[{
-                        let old = app.others_count;
-                        app.others_count += 1;
-                        old
-                    } as usize] = o;
+                    app().add_secondary(o);
                 }
             }
             i += 1;
@@ -1768,7 +1760,7 @@ pub unsafe extern "C" fn find_layer_objects(key: *mut i8) -> i32 {
 unsafe fn have_room() -> bool {
     {
         let mut i: i32 = 0;
-        while i < app.faces.n {
+        while i < app().faces.get().n {
             if room_selected(i) {
                 return true;
             }
@@ -1784,7 +1776,7 @@ unsafe fn within_room(o: *mut Json) -> bool {
         return false;
     }
     let q: V = mul(add(b.lo, b.hi), 0.5f64);
-    return room_selected(room_at(&raw mut app.faces, q));
+    return room_selected(room_at(app().faces.as_ptr(), q));
 }
 
 /* A wall carrying a locked window cannot be removed without removing the
@@ -2028,7 +2020,7 @@ struct DeleteDialog {
     pub updating: bool,
     pub layout: DialogLayout,
 }
-static mut delete_controls: [DialogAnchor; 7] = [
+static delete_controls: [DialogAnchor; 7] = [
     DialogAnchor {
         id: 19,
         flags: GROW_X,
@@ -2317,19 +2309,14 @@ unsafe extern "C" fn delete_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         c.pszText = wide_ptr!("Objects");
         c.fmt = 1;
         (SendMessageW(list, (4096 + 97) as u32, 1u64, &raw mut c as i64) as i32);
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut delete_controls as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 7]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*d).layout = dialog_layout(h, &delete_controls);
         delete_fill(h, d);
         return 1i64;
     }
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         if msg == 5u32 {
             delete_columns(h, d);
         }
@@ -2412,7 +2399,7 @@ pub unsafe extern "C" fn layer_command(cmd: i32) -> bool {
                 layer_presets();
             }
             NEW_LAYER => {
-                new_layer(app.edit_mode == LAYER_PAINT);
+                new_layer(app().edit_mode.get() == LAYER_PAINT);
             }
             DELETE_OBJECTS => {
                 if !workspace_active().is_null() {
@@ -2423,9 +2410,9 @@ pub unsafe extern "C" fn layer_command(cmd: i32) -> bool {
                     ..Default::default()
                 };
                 if native_dialog(
-                    app.instance,
+                    app().instance.get(),
                     (212u16 as u64) as *mut u16,
-                    app.main,
+                    app().main.get(),
                     delete_dialog,
                     &raw mut d as i64,
                 ) == 1i64
@@ -2544,7 +2531,7 @@ struct LayerPanel {
     pub reverse: bool,
 }
 unsafe fn layer_column(k: i32) -> bool {
-    let hidden: *mut Json = get(app.prefs, c"layerColumns".as_ptr().cast_mut());
+    let hidden: *mut Json = get(app().prefs.get(), c"layerColumns".as_ptr().cast_mut());
     if k < LC_COLOR || k > LC_3D {
         return true;
     }
@@ -2569,7 +2556,11 @@ unsafe fn layer_column(k: i32) -> bool {
 }
 
 unsafe fn toggle_column(k: i32) {
-    let hidden: *mut Json = ensure(app.prefs, c"layerColumns".as_ptr().cast_mut(), ARRAY);
+    let hidden: *mut Json = ensure(
+        app().prefs.get(),
+        c"layerColumns".as_ptr().cast_mut(),
+        ARRAY,
+    );
     let key: *mut i8 = if k == LC_TEXT {
         c"textStyle".as_ptr().cast_mut()
     } else {
@@ -2806,7 +2797,7 @@ unsafe fn layer_match(query: *mut u16, name: *mut i8) -> bool {
 unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: *mut u16) {
     let created: *mut Json = import_layers(plan());
     let selected0: bool = selection_count() != 0 && IsDlgButtonChecked(h, 14) != 1u32;
-    let stamp: u64 = layer_style_revision(&raw mut app.doc);
+    let stamp: u64 = layer_style_revision(app().doc.as_ptr());
     if (*p).styles.is_null() || (*p).doc != plan() || (*p).stamp != stamp {
         drop((*p).styles);
         drop((*p).room_uses);
@@ -2826,7 +2817,7 @@ unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: *mut u16) {
                     (if pass != 0 {
                         get(plan(), c"userLayers".as_ptr().cast_mut())
                     } else {
-                        get(app.lib.data, c"layers".as_ptr().cast_mut())
+                        get(scene_library().data, c"layers".as_ptr().cast_mut())
                     })
                 };
                 {
@@ -2852,7 +2843,8 @@ unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: *mut u16) {
                             if !layer_match(query, name)
                                 || ((selected0 as i32) != 0
                                     && num(use_, c"selected".as_ptr().cast_mut()) == 0.0)
-                                || ((flag(app.prefs, c"layersUsedOnly".as_ptr().cast_mut()) as i32)
+                                || ((flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut())
+                                    as i32)
                                     != 0
                                     && num(use_, c"total".as_ptr().cast_mut()) == 0.0
                                     && count(style) == 0)
@@ -3229,7 +3221,10 @@ pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
     } else {
         null_mut::<LayerPanel>()
     });
-    if p.is_null() || ((*p).updating as i32) != 0 || plan().is_null() || (app.printing as i32) != 0
+    if p.is_null()
+        || ((*p).updating as i32) != 0
+        || plan().is_null()
+        || (app().printing.get() as i32) != 0
     {
         return;
     }
@@ -3429,7 +3424,7 @@ unsafe fn find_grid_rows(h: *mut c_void, p: *mut LayerPanel) {
         zoom_to_selection();
         if off {
             SetWindowTextW(
-                app.status,
+                app().status.get(),
                 wide_ptr!("The selected layer is hidden in plan view."),
             );
         }
@@ -3459,7 +3454,7 @@ unsafe fn grid_toggle(keys: *mut Json, k: i32, on: bool) {
     }
     if count(keys) != 0 {
         snprintf(
-            &raw mut app.action as *mut i8,
+            app().action.as_ptr().cast::<i8>(),
             size_of::<[i8; 128]>(),
             c"Change layer %s".as_ptr().cast_mut(),
             if k == LC_LOCK {
@@ -3527,7 +3522,7 @@ unsafe fn grid_popup(h: *mut c_void, p: *mut LayerPanel, mut at0: tagPOINT) {
             AppendMenuW(menu, 0u32, 7u64, wide_ptr!("Unlock Selected Layers"));
             if !r.is_null() {
                 AppendMenuW(menu, 0u32, 8u64, wide_ptr!("Layer Properties..."));
-                if !app.sel.is_null() {
+                if !app().sel.get().is_null() {
                     AppendMenuW(menu, 0u32, 9u64, wide_ptr!("Move Selection to This Layer"));
                 }
             }
@@ -3537,7 +3532,7 @@ unsafe fn grid_popup(h: *mut c_void, p: *mut LayerPanel, mut at0: tagPOINT) {
         AppendMenuW(menu, 0u32, 11u64, wide_ptr!("Manage Layer Sets..."));
         AppendMenuW(
             menu,
-            (0 | (if (flag(app.prefs, c"layersUsedOnly".as_ptr().cast_mut()) as i32) != 0 {
+            (0 | (if (flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut()) as i32) != 0 {
                 8
             } else {
                 0
@@ -3595,7 +3590,7 @@ unsafe fn grid_popup(h: *mut c_void, p: *mut LayerPanel, mut at0: tagPOINT) {
                 }
             }
             9 => {
-                if count(keys) == 1 && !app.sel.is_null() {
+                if count(keys) == 1 && !app().sel.get().is_null() {
                     {
                         let mut i: i32 = 0;
                         while i < selection_count() {
@@ -3614,9 +3609,9 @@ unsafe fn grid_popup(h: *mut c_void, p: *mut LayerPanel, mut at0: tagPOINT) {
             }
             12 => {
                 setbool(
-                    app.prefs,
+                    app().prefs.get(),
                     c"layersUsedOnly".as_ptr().cast_mut(),
-                    !flag(app.prefs, c"layersUsedOnly".as_ptr().cast_mut()),
+                    !flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut()),
                 );
             }
             13 => {
@@ -3630,7 +3625,7 @@ unsafe fn grid_popup(h: *mut c_void, p: *mut LayerPanel, mut at0: tagPOINT) {
                     }) as u32,
                 );
                 setbool(
-                    app.prefs,
+                    app().prefs.get(),
                     c"layersSelectedOnly".as_ptr().cast_mut(),
                     IsDlgButtonChecked(h, 14) != 1u32,
                 );
@@ -3851,7 +3846,13 @@ unsafe extern "C" fn layer_grid_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64)
         CheckDlgButton(
             h,
             14,
-            (if (option(app.prefs, c"layersSelectedOnly".as_ptr().cast_mut(), true) as i32) != 0 {
+            (if (option(
+                app().prefs.get(),
+                c"layersSelectedOnly".as_ptr().cast_mut(),
+                true,
+            ) as i32)
+                != 0
+            {
                 0
             } else {
                 1
@@ -3962,7 +3963,7 @@ unsafe extern "C" fn layer_grid_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64)
         );
     } else if cmd == 14 && event == 0 {
         setbool(
-            app.prefs,
+            app().prefs.get(),
             c"layersSelectedOnly".as_ptr().cast_mut(),
             IsDlgButtonChecked(h, 14) != 1u32,
         );
@@ -4009,10 +4010,10 @@ pub unsafe extern "C" fn create_layer_panel(host: *mut c_void) -> *mut c_void {
         return null_mut::<c_void>();
     }
     let h: *mut c_void = CreateDialogParamW(
-        app.instance,
+        app().instance.get(),
         (220u16 as u64) as *mut u16,
         host,
-        layer_grid_proc as *mut c_void,
+        layer_grid_proc,
         p as i64,
     );
     if h.is_null() {
@@ -4045,10 +4046,10 @@ pub unsafe extern "C" fn layer_panel_key(h: *mut c_void, m: *mut tagMSG) -> bool
             SetFocus(if !workspace_active().is_null() {
                 workspace_active()
             } else {
-                (if app.view == PLAN_VIEW {
-                    app.canvas
+                (if app().view.get() == PLAN_VIEW {
+                    app().canvas.get()
                 } else {
-                    app.gl
+                    app().gl.get()
                 })
             });
         }

@@ -225,7 +225,7 @@ impl<'a> RoomProfiles<'a> {
     /// profiles, or any text read from them, are in use.
     unsafe fn from_raw(lib: Library, p: *mut Json) -> Self {
         let loaded = if lib.data.is_null() {
-            app.lib.data
+            scene_library().data
         } else {
             lib.data
         };
@@ -480,7 +480,7 @@ pub unsafe extern "C" fn room_caption_lines(r: *mut Room, three: bool, out: *mut
     let room = PlanRef::from_raw(tag);
     let spec = room.field(c"labelSpec");
     let options = room.field(c"labelOptions");
-    let profiles = RoomProfiles::from_raw(app.lib, p);
+    let profiles = RoomProfiles::from_raw(scene_library(), p);
     let type_ = profiles.edits.field(room.text(c"type"));
     let defaults = PlanRef::from_raw(settings(p)).field(c"roomLabels");
     let labels = three || object_visible(p, tag, native(c"room-labels"), false);
@@ -625,7 +625,7 @@ unsafe fn resolved_type(
 
 unsafe fn plan_room_types(p: *mut Json) -> *mut Json {
     let result = node(ARRAY);
-    let types = get(app.lib.data, native(c"rooms"));
+    let types = get(scene_library().data, native(c"rooms"));
     let edits = get(p, native(c"roomTypeEdits"));
     for i in 0..count(types) {
         let t = at(types, i);
@@ -638,7 +638,7 @@ unsafe fn plan_room_types(p: *mut Json) -> *mut Json {
         }
         let key = (*o).key;
         if find_id(types, key).is_null() {
-            resolved_type(result, key, profile(app.lib, p, key), o, true);
+            resolved_type(result, key, profile(scene_library(), p, key), o, true);
         }
     }
     PlanEdit::from_raw(result).sort_rows(compare_types);
@@ -656,7 +656,7 @@ fn reset_type_moldings(tag: &mut PlanEdit<'_>) {
 }
 
 unsafe fn sync_type(p: *mut Json, tag: *mut Json, key: &CStr) {
-    let profiles = RoomProfiles::from_raw(app.lib, p);
+    let profiles = RoomProfiles::from_raw(scene_library(), p);
     let type_ = profiles.find(profiles.types, key);
     let edit = profiles.edits.field(key);
     let unspecified = key == c"unspecified";
@@ -715,7 +715,7 @@ pub unsafe extern "C" fn assign_room_type(tag: *mut Json, key: *mut i8) {
     // The key may come from the tag that is about to change.
     let key = CStr::from_ptr(key).to_owned();
     let mut room = PlanEdit::from_raw(tag);
-    let standard = RoomProfiles::from_raw(app.lib, p).type_name(room.view().text(c"type"));
+    let standard = RoomProfiles::from_raw(scene_library(), p).type_name(room.view().text(c"type"));
     let automatic = room.view().text(c"name").is_empty()
         || room.view().is(c"name", c"Room")
         || room.view().is(c"name", standard);
@@ -917,7 +917,7 @@ pub unsafe extern "C" fn normalize_room_tags(p: *mut Json) {
             room.unset(c"type");
             key = CString::default();
         }
-        if !room.view().id().is_empty() && !app.lib.data.is_null() {
+        if !room.view().id().is_empty() && !scene_library().data.is_null() {
             sync_type(p, tag, if key.is_empty() { c"unspecified" } else { &key });
         }
     }
@@ -997,7 +997,7 @@ unsafe fn living_room(p: *mut Json, faces: FaceView<'_>, index: i32, level: Plan
     let Some(room) = faces.room(index) else {
         return false;
     };
-    let standard = room_counts(app.lib, p, room.tag, false)
+    let standard = room_counts(scene_library(), p, room.tag, false)
         && boundary_height(faces, index, level.number(c"height", 96.0)) >= 48.0;
     PlanRef::from_raw(room.tag).option(c"livingArea", standard)
 }
@@ -1117,7 +1117,7 @@ unsafe fn room_suggestion(
         if !o.is(c"levelId", level) || !contains(corners, o.xy()) {
             continue;
         }
-        let def = PlanRef::from_raw(definition(app.lib, item));
+        let def = PlanRef::from_raw(definition(scene_library(), item));
         let name = match def.text(c"name") {
             s if s.is_empty() => o.text(c"catalogId"),
             s => s,
@@ -1261,7 +1261,11 @@ rebuild of the floor's room graph. */
 
 #[no_mangle]
 pub unsafe extern "C" fn automatic_room(o: *mut Json) -> bool {
-    PlanRef::from_raw(app.room_refs)
+    // A detached model cannot contain temporary selection identities.
+    if rendering_copy() {
+        return false;
+    }
+    PlanRef::from_raw(app().room_refs.get())
         .field(c"roomTags")
         .child_index(o)
         .is_some()
@@ -1269,7 +1273,7 @@ pub unsafe extern "C" fn automatic_room(o: *mut Json) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn clear_room_references() {
-    if app.room_refs.is_null() {
+    if app().room_refs.get().is_null() {
         return;
     }
     {
@@ -1281,22 +1285,22 @@ pub unsafe extern "C" fn clear_room_references() {
             i -= 1;
         }
     }
-    if automatic_room(app.picked_owner) {
-        app.picked_owner = null_mut::<Json>();
+    if automatic_room(app().picked_owner.get()) {
+        app().picked_owner.set(null_mut::<Json>());
     }
-    drop(app.room_refs);
-    app.room_refs = null_mut::<Json>();
+    drop(app().room_refs.get());
+    app().room_refs.set(null_mut::<Json>());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_index(tag: *mut Json) -> i32 {
     if tag.is_null() {
-        return room_at(&raw mut app.faces, app.mouse);
+        return room_at(app().faces.as_ptr(), app().mouse.get());
     }
     if automatic_room(tag) {
-        return room_at(&raw mut app.faces, PlanRef::from_raw(tag).point(c"at"));
+        return room_at(app().faces.as_ptr(), PlanRef::from_raw(tag).point(c"at"));
     }
-    FaceView::from_raw(&raw const app.faces)
+    FaceView::from_raw(app().faces.as_ptr().cast_const())
         .rooms
         .iter()
         .position(|r| r.tag == tag)
@@ -1304,7 +1308,7 @@ pub unsafe extern "C" fn room_index(tag: *mut Json) -> i32 {
 }
 
 unsafe fn temporary_tag(label: V) -> *mut Json {
-    let tags = get(app.room_refs, native(c"roomTags"));
+    let tags = get(app().room_refs.get(), native(c"roomTags"));
     for i in 0..count(tags) {
         let t = at(tags, i);
         if here(t) && dist(PlanRef::from_raw(t).point(c"at"), label) < 1e-6 {
@@ -1316,8 +1320,8 @@ unsafe fn temporary_tag(label: V) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn room_at_point(pos: V) -> *mut Json {
-    let index = room_at(&raw mut app.faces, pos);
-    let Some(tag) = FaceView::from_raw(&raw const app.faces)
+    let index = room_at(app().faces.as_ptr(), pos);
+    let Some(tag) = FaceView::from_raw(app().faces.as_ptr().cast_const())
         .room(index)
         .map(|r| r.tag)
     else {
@@ -1334,7 +1338,8 @@ pub unsafe extern "C" fn room_at_point(pos: V) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn room_reference(index: i32) -> *mut Json {
-    let Some(&Room { tag, label, .. }) = FaceView::from_raw(&raw const app.faces).room(index)
+    let Some(&Room { tag, label, .. }) =
+        FaceView::from_raw(app().faces.as_ptr().cast_const()).room(index)
     else {
         return null_mut();
     };
@@ -1343,10 +1348,10 @@ pub unsafe extern "C" fn room_reference(index: i32) -> *mut Json {
     }
     let mut tag = temporary_tag(label);
     if tag.is_null() {
-        if app.room_refs.is_null() {
-            app.room_refs = node(OBJECT);
+        if app().room_refs.get().is_null() {
+            app().room_refs.set(node(OBJECT));
         }
-        tag = create(app.room_refs, native(c"roomTags"), level_id());
+        tag = create(app().room_refs.get(), native(c"roomTags"), level_id());
         PlanEdit::from_raw(tag).set_point(c"at", label);
     }
     tag
@@ -1354,7 +1359,8 @@ pub unsafe extern "C" fn room_reference(index: i32) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn stored_room(index: i32) -> *mut Json {
-    let Some(&Room { tag, label, .. }) = FaceView::from_raw(&raw const app.faces).room(index)
+    let Some(&Room { tag, label, .. }) =
+        FaceView::from_raw(app().faces.as_ptr().cast_const()).room(index)
     else {
         return null_mut();
     };
@@ -1369,17 +1375,17 @@ pub unsafe extern "C" fn stored_room(index: i32) -> *mut Json {
     };
     PlanEdit::from_raw(tag).set_point(c"at", label);
     if !temp.is_null() {
-        if app.sel == temp {
-            app.sel = tag;
+        if app().sel.get() == temp {
+            app().sel.set(tag);
         }
-        for i in 0..app.others_count {
-            if app.others[i as usize] == temp {
-                app.others[i as usize] = tag;
+        for i in 0..app().others_count.get() {
+            if app().others.as_array_of_cells()[i as usize].get() == temp {
+                app().others.as_array_of_cells()[i as usize].set(tag);
             }
         }
     }
     // The index was checked against this graph above.
-    (*app.faces.room.add(index as usize)).tag = tag;
+    (*app().faces.get().room.add(index as usize)).tag = tag;
     tag
 }
 
@@ -1423,7 +1429,7 @@ unsafe fn room_edge(faces: FaceView<'_>, e: &Stretch) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn room_selected(index: i32) -> bool {
-    room_picked(FaceView::from_raw(&raw const app.faces), index)
+    room_picked(FaceView::from_raw(app().faces.as_ptr().cast_const()), index)
 }
 
 unsafe fn clip_stretch(clip: *mut Json, w: *mut Json, a: V, b: V, left: &CStr, right: &CStr) {
@@ -1486,8 +1492,8 @@ unsafe fn enclosed_by_selection(faces: FaceView<'_>, index: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn follow_room_walls(t: Transform) {
-    for i in 0..app.faces.n {
-        let faces = FaceView::from_raw(&raw const app.faces);
+    for i in 0..app().faces.get().n {
+        let faces = FaceView::from_raw(app().faces.as_ptr().cast_const());
         let tag = faces.room(i).map_or(null_mut(), |r| r.tag);
         if !tag.is_null() && !selected(tag) && enclosed_by_selection(faces, i) {
             transform_item(tag, t);
@@ -1514,7 +1520,7 @@ pub unsafe extern "C" fn copy_room_walls(clip: *mut Json) {
         setbool(clip, native(c"roomOnly"), true);
     }
     // Only the clipboard changes below, never the room graph.
-    let faces = FaceView::from_raw(&raw const app.faces);
+    let faces = FaceView::from_raw(app().faces.as_ptr().cast_const());
     for (i, r) in faces.rooms.iter().enumerate() {
         if r.tag.is_null() {
             continue;
@@ -1571,8 +1577,9 @@ unsafe fn ensure_tag(r: *mut Room, level: *mut i8) -> *mut Json {
     if !(*r).tag.is_null() {
         return (*r).tag;
     }
-    if !app.room_refs.is_null() && strcmp(level_id(), level) == 0 {
-        let shown = (0..app.faces.n).find(|&i| app.faces.room.wrapping_add(i as usize) == r);
+    if !app().room_refs.get().is_null() && strcmp(level_id(), level) == 0 {
+        let shown = (0..app().faces.get().n)
+            .find(|&i| app().faces.get().room.wrapping_add(i as usize) == r);
         if let Some(index) = shown {
             return stored_room(index);
         }
@@ -1591,7 +1598,7 @@ unsafe fn auto_rooms() {
         let level = PlanRef::from_raw(l);
         let graph = DetectedFaces::new(plan(), id(l));
         let faces = FaceView::detected(&graph);
-        let profiles = RoomProfiles::from_raw(app.lib, plan());
+        let profiles = RoomProfiles::from_raw(scene_library(), plan());
         for (j, r) in faces.rooms.iter().enumerate() {
             let tag = PlanRef::from_raw(r.tag);
             if !tag.text(c"type").is_empty() && !tag.is(c"type", c"unspecified") {
@@ -1676,7 +1683,7 @@ pub unsafe extern "C" fn room_summary() -> *mut Json {
         floor.set_text(c"name", level.text(c"name"));
         let graph = DetectedFaces::new(plan(), id(l));
         let faces = FaceView::detected(&graph);
-        let profiles = RoomProfiles::from_raw(app.lib, plan());
+        let profiles = RoomProfiles::from_raw(scene_library(), plan());
         for (j, r) in faces.rooms.iter().enumerate() {
             let j = j as i32;
             let tag = PlanRef::from_raw(r.tag);
@@ -1774,9 +1781,8 @@ unsafe fn fit_summary<const N: usize>(
     mut sizes: [i32; N],
     numeric: std::ops::Range<u64>,
 ) {
-    let mut words: [[u16; 64]; N] = titles.map(wide_label);
-    let mut labels = words.each_mut().map(|word| word.as_mut_ptr());
-    fit_report_columns(grid, labels.as_mut_ptr(), sizes.as_mut_ptr(), N as i32);
+    let words: [[u16; 64]; N] = titles.map(wide_label);
+    list_columns(grid, words.each_ref().map(|word| word.as_slice()), sizes);
     let mut fmt = tagLVCOLUMNW {
         mask: 1,
         fmt: 1,
@@ -1800,9 +1806,8 @@ unsafe fn summary_row<const N: usize>(
         append_cells(out, cells);
         return;
     }
-    let mut words: [[u16; 512]; N] = cells.map(wide_label);
-    let mut labels = words.each_mut().map(|word| word.as_mut_ptr());
-    report_row(grid, labels.as_mut_ptr(), N as i32);
+    let words: [[u16; 512]; N] = cells.map(wide_label);
+    insert_report_row(grid, words.each_ref().map(|word| word.as_slice()));
 }
 
 unsafe fn floor_summary_rows(
@@ -1862,7 +1867,7 @@ unsafe fn room_summary_rows(
         (false, true) => c"No",
         (false, false) => c"",
     };
-    let profiles = RoomProfiles::from_raw(app.lib, plan());
+    let profiles = RoomProfiles::from_raw(scene_library(), plan());
     let u = units(plan());
     for r in rooms.children() {
         let type_ = r.text(c"type");
@@ -1988,7 +1993,7 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        init_dialog_layout(h, &raw mut (*d).layout, ANCHORS.as_ptr().cast_mut(), 8);
+        (*d).layout = dialog_layout(h, &ANCHORS);
         (*d).filling = true;
         {
             let mut j: i32 = 10;
@@ -2012,26 +2017,26 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             SendMessageW(
                 list,
                 (4096 + 43) as u32,
-                app.level as u64,
+                app().level.get() as u64,
                 &raw mut _macro_lvi as i64,
             );
         }
         (SendMessageW(
             list,
             (4096 + 19) as u32,
-            app.level as u64,
+            app().level.get() as u64,
             (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
                 as i32) as u32) as i64),
         ) as i32);
         (*d).filling = false;
-        show_floor_areas(h, d, app.level);
+        show_floor_areas(h, d, app().level.get());
         SetFocus(list);
         return 0i64;
     }
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         if msg == 5u32 {
             summary_columns(h);
         }
@@ -2136,9 +2141,9 @@ pub unsafe extern "C" fn show_area_summary() {
         ..Default::default()
     };
     if native_dialog(
-        app.instance,
+        app().instance.get(),
         (235u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         area_dialog,
         &raw mut d as i64,
     ) == 1i64
@@ -2146,28 +2151,28 @@ pub unsafe extern "C" fn show_area_summary() {
     {
         let q: V = pt(d.choice, c"at".as_ptr().cast_mut());
         show_view(PLAN_VIEW);
-        if d.level != app.level {
+        if d.level != app().level.get() {
             change_floor(d.level);
         }
-        let index: i32 = if app.level == d.level {
-            room_at(&raw mut app.faces, q)
+        let index: i32 = if app().level.get() == d.level {
+            room_at(app().faces.as_ptr(), q)
         } else {
             (-1i32)
         };
         if index >= 0 {
             set_tool(SELECT_TOOL);
             remember_zoom();
-            let b: Bounds = room_bounds(app.faces.room.offset(index as isize));
-            app.center = mul(add(b.lo, b.hi), 0.5f64);
-            app.zoom = clamp(
+            let b: Bounds = room_bounds(app().faces.get().room.offset(index as isize));
+            app().center.set(mul(add(b.lo, b.hi), 0.5f64));
+            app().zoom.set(clamp(
                 0.8f64
                     * fmin(
-                        (app.width as f64) / fmax(1.0f64, b.hi.x - b.lo.x),
-                        (app.height as f64) / fmax(1.0f64, b.hi.y - b.lo.y),
+                        (app().width.get() as f64) / fmax(1.0f64, b.hi.x - b.lo.x),
+                        (app().height.get() as f64) / fmax(1.0f64, b.hi.y - b.lo.y),
                     ),
                 0.002f64,
                 80.0f64,
-            );
+            ));
             select_one(room_at_point(q));
             redraw();
             update_ui();
@@ -2178,7 +2183,7 @@ pub unsafe extern "C" fn show_area_summary() {
 
 unsafe fn has_ceiling(tag: *mut Json) -> bool {
     let tag = PlanRef::from_raw(tag);
-    let kind = RoomProfiles::from_raw(app.lib, plan()).kind(tag);
+    let kind = RoomProfiles::from_raw(scene_library(), plan()).kind(tag);
     !tag.field(c"ceiling").is(c"type", c"none") && !room_choice(c"attic|exterior", kind)
 }
 
@@ -2194,7 +2199,7 @@ unsafe fn ceiling_limit(room: *mut Room, level: *mut Json) -> f64 {
     let (upper, lower) = (PlanRef::from_raw(above), PlanRef::from_raw(level));
     let top = upper.num(c"elevation") - lower.num(c"elevation") - upper.num(c"floorThickness");
     let graph = DetectedFaces::new(plan(), id(above));
-    let profiles = RoomProfiles::from_raw(app.lib, plan());
+    let profiles = RoomProfiles::from_raw(scene_library(), plan());
     let mut limit = f64::INFINITY;
     for r in graph.rooms() {
         if profiles.kind(PlanRef::from_raw(r.tag)) != c"open-below" && overlaps_room(room, r.p, r.n)
@@ -2383,7 +2388,7 @@ pub unsafe extern "C" fn set_room_ceiling(
     );
     let tag = PlanRef::from_raw((*room).tag);
     let spec = tag.field(c"ceiling");
-    let kind = RoomProfiles::from_raw(app.lib, plan()).kind(tag);
+    let kind = RoomProfiles::from_raw(scene_library(), plan()).kind(tag);
     let shape = if type_.is_empty() {
         spec.text(c"type")
     } else {
@@ -2397,7 +2402,7 @@ pub unsafe extern "C" fn set_room_ceiling(
         }
         if height > cap {
             height = cap;
-            if !app.main.is_null() && !visiting_specs() {
+            if !app().main.get().is_null() && !visiting_specs() {
                 notice(wide_ptr!(
                     "The ceiling stops at the underside of the floor above."
                 ));
@@ -2506,8 +2511,8 @@ pub unsafe extern "C" fn ceiling_corners(plane: *mut Json, q: *mut V) {
 unsafe fn rooms_under_plane(plane: *mut Json, apply: bool) -> i32 {
     let outline = plane_outline(PlanRef::from_raw(plane));
     let mut n = 0;
-    for i in 0..app.faces.n {
-        let r = app.faces.room.add(i as usize);
+    for i in 0..app().faces.get().n {
+        let r = app().faces.get().room.add(i as usize);
         let tag = (*r).tag;
         if !contains(&outline, (*r).label)
             || !has_ceiling(tag)
@@ -2734,7 +2739,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
 /// # Safety
 /// The text belongs to the plan and is lost when its materials change.
 unsafe fn room_wall_material<'a>(room: *mut Room, index: i32) -> &'a CStr {
-    let faces = FaceView::from_raw(&raw const app.faces);
+    let faces = FaceView::from_raw(app().faces.as_ptr().cast_const());
     let mut common = None;
     for edge in faces.stretches(elements((*room).edges, (*room).n)) {
         if PlanRef::from_raw(edge.wall).is(c"kind", c"divider") {
@@ -2816,7 +2821,7 @@ unsafe fn room_paint_changes(edits: *mut Json, room: *mut Room, index: i32) -> b
 
 /// Paint the side of each wall that faces the room.
 unsafe fn paint_walls(p: *mut Json, room: *mut Room, index: i32, choice: &CStr) -> bool {
-    let faces = FaceView::from_raw(&raw const app.faces);
+    let faces = FaceView::from_raw(app().faces.as_ptr().cast_const());
     for edge in faces.stretches(elements((*room).edges, (*room).n)) {
         let wall = PlanRef::from_raw(edge.wall);
         if wall.is(c"kind", c"divider") || item_locked(edge.wall) {
@@ -2824,7 +2829,7 @@ unsafe fn paint_walls(p: *mut Json, room: *mut Room, index: i32, choice: &CStr) 
         }
         let mut slot = [0i8; 128];
         if !face_slot(
-            &raw mut app.faces,
+            app().faces.as_ptr(),
             edge.wall,
             edge.left == index,
             index,
@@ -2848,7 +2853,7 @@ unsafe fn paint_surface(p: *mut Json, tag: *mut Json, slot: &CStr, choice: &CStr
     let mut choice = choice;
     if choice.is_empty() {
         let type_ = PlanRef::from_raw(tag).text(c"type").to_owned();
-        let profiles = RoomProfiles::from_raw(app.lib, p);
+        let profiles = RoomProfiles::from_raw(scene_library(), p);
         let edit = profiles.edits.field(&type_);
         choice = if edit.field(slot).is_null() {
             profiles.find(profiles.types, &type_).text(slot)
@@ -3001,7 +3006,7 @@ unsafe fn room_finish_edit(temp: *mut Json, tag: *mut Json) -> bool {
         c"_roomMoldings".as_ptr().cast_mut(),
         c"edit".as_ptr().cast_mut(),
     ) {
-        let items: *mut Json = room_moldings(app.lib, plan(), temp);
+        let items: *mut Json = room_moldings(scene_library(), plan(), temp);
         if !edit_molding_list(items, false) {
             drop(items);
             return false;
@@ -3324,12 +3329,12 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         tag = null_mut::<Json>();
     }
     if (index < 0
-        || index >= app.faces.n
-        || (!tag.is_null() && (*app.faces.room.offset(index as isize)).tag != tag))
+        || index >= app().faces.get().n
+        || (!tag.is_null() && (*app().faces.get().room.offset(index as isize)).tag != tag))
     {
         return false;
     }
-    let room: *mut Room = app.faces.room.offset(index as isize);
+    let room: *mut Room = app().faces.get().room.offset(index as isize);
     if tag.is_null() {
         tag = (*room).tag;
     }
@@ -3347,7 +3352,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         );
     }
     let h: f64 = ceiling_base(
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         index,
         num(floor_data(), c"height".as_ptr().cast_mut()),
     );
@@ -3388,17 +3393,23 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
     );
     plan_length(&raw mut perimeter as *mut i8, length0, plan());
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    if app.level > 0 {
+    if app().level.get() > 0 {
         plan_length(
             &raw mut below as *mut i8,
-            num(at(levels, app.level - 1), c"elevation".as_ptr().cast_mut()),
+            num(
+                at(levels, app().level.get() - 1),
+                c"elevation".as_ptr().cast_mut(),
+            ),
             plan(),
         );
     }
-    if app.level + 1 < count(levels) {
+    if app().level.get() + 1 < count(levels) {
         plan_length(
             &raw mut above as *mut i8,
-            num(at(levels, app.level + 1), c"elevation".as_ptr().cast_mut()),
+            num(
+                at(levels, app().level.get() + 1),
+                c"elevation".as_ptr().cast_mut(),
+            ),
             plan(),
         );
     }
@@ -3406,7 +3417,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         types: types,
         temp: temp,
         full_height: room_wall_height(
-            &raw mut app.faces,
+            app().faces.as_ptr(),
             index,
             num(floor_data(), c"height".as_ptr().cast_mut()),
         ) >= 48.0f64,
@@ -3426,7 +3437,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         c"_conditioned".as_ptr().cast_mut(),
         area_rule(tag, c"conditioned".as_ptr().cast_mut()),
     );
-    let mut fields: [Setting; 62] = [Setting { page: wide_ptr!("Room"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Room type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Room"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Name (blank uses type)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_living".as_ptr().cast_mut(), label: wide_ptr!("Living area"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .living  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_conditioned".as_ptr().cast_mut(), label: wide_ptr!("Conditioned space"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .conditioned  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"roofOver".as_ptr().cast_mut(), label: wide_ptr!("Roof over this room"), type_: CHECK_BOX, initial:  (!(strcmp(room_kind( app .lib, plan(), tag), c"exterior".as_ptr().cast_mut()) == 0) as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Interior dimensions"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut size  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Interior area"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut area  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_perimeter".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut perimeter  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_types".as_ptr().cast_mut(), label: wide_ptr!("Room types"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Define Room Types...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_above".as_ptr().cast_mut(), label: wide_ptr!("Floor above"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut above  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_ceilingElevation".as_ptr().cast_mut(), label: wide_ptr!("Ceiling elevation"), type_: DISTANCE, initial:  elev + h , min:  elev + 24.0f64 , max:  elev + 600.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_floorElevation".as_ptr().cast_mut(), label: wide_ptr!("Floor elevation"), type_: DISTANCE, initial:  elev + off , min:  elev - 120.0f64 , max:  elev + 120.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_below".as_ptr().cast_mut(), label: wide_ptr!("Floor below"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut below  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_rough".as_ptr().cast_mut(), label: wide_ptr!("Rough ceiling (R)"), type_: DISTANCE, initial:  (h - off) + floor_finish , min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_finished".as_ptr().cast_mut(), label: wide_ptr!("Finished ceiling (F)"), type_: DISTANCE, initial:   h - number(ceil0, c"finish".as_ptr().cast_mut(), 0.5f64)  - off , min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorOffset".as_ptr().cast_mut(), label: wide_ptr!("Relative floor height"), type_: DISTANCE, initial: off, min:   -120i32  as f64 , max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorFinish".as_ptr().cast_mut(), label: wide_ptr!("Floor finish thickness"), type_: DISTANCE, initial: 0.75f64, min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_resetFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default finish thickness"), type_: CHECK_BOX, initial:  ( get(get(tag, c"structure".as_ptr().cast_mut()), c"floorFinish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_floorMaterial".as_ptr().cast_mut(), label: wide_ptr!("Floor"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_wallMaterial".as_ptr().cast_mut(), label: wide_ptr!("Walls facing this room"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_ceilingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Ceiling"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_fillMode".as_ptr().cast_mut(), label: wide_ptr!("Plan fill"), type_: CHOICE, initial:  (if  get(tag, c"fill".as_ptr().cast_mut()) .is_null() { 0 } else { (if  ( *text(tag, c"fill".as_ptr().cast_mut())  as i32) != 0  { 2 } else { 1 }) }) as f64 , min: 0.0f64, max: 0.0f64, options: c"auto=Room type default|none=No fill|color=Solid color".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill color (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|vaulted=Vaulted (shed)|cathedral=Cathedral|tray=Tray|coffered=Coffered|none=No ceiling".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.height".as_ptr().cast_mut(), label: wide_ptr!("Height above level"), type_: POSITIVE, initial: h, min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.finish".as_ptr().cast_mut(), label: wide_ptr!("Finish thickness"), type_: DISTANCE, initial: 0.5f64, min: 0.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"_resetCeilingFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default ceiling finish"), type_: CHECK_BOX, initial:  ( get(ceil0, c"finish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.adjustWalls".as_ptr().cast_mut(), label: wide_ptr!("Move walls with ceiling"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.direction".as_ptr().cast_mut(), label: wide_ptr!("Ridge or low side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|x=Horizontal|y=Vertical".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.flip".as_ptr().cast_mut(), label: wide_ptr!("Reverse slope"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.followRoof".as_ptr().cast_mut(), label: wide_ptr!("Follow roof above"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"followHeight".as_ptr().cast_mut(), label: wide_ptr!("Height from walls"), type_: CHECK_BOX, initial:  ( get(ceil0, c"height".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"_flat".as_ptr().cast_mut(), label: wide_ptr!("Flat ceiling over this room"), type_: CHECK_BOX, initial:  (( !is(ceil0, c"type".as_ptr().cast_mut(), c"vaulted".as_ptr().cast_mut()) && !is(ceil0, c"type".as_ptr().cast_mut(), c"cathedral".as_ptr().cast_mut())  && !is(ceil0, c"type".as_ptr().cast_mut(), c"none".as_ptr().cast_mut())) as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayInset".as_ptr().cast_mut(), label: wide_ptr!("Tray inset"), type_: POSITIVE, initial: 18.0f64, min: 1.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRise".as_ptr().cast_mut(), label: wide_ptr!("Tray rise"), type_: POSITIVE, initial: 12.0f64, min: 1.0f64, max: 72.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.traySides".as_ptr().cast_mut(), label: wide_ptr!("Tray sides"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"vertical=Vertical|sloped=Sloped".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRecess".as_ptr().cast_mut(), label: wide_ptr!("Raise center"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayCrown".as_ptr().cast_mut(), label: wide_ptr!("Crown molding"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.cofferSpacing".as_ptr().cast_mut(), label: wide_ptr!("Coffer spacing"), type_: POSITIVE, initial: 48.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamWidth".as_ptr().cast_mut(), label: wide_ptr!("Beam width"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamDepth".as_ptr().cast_mut(), label: wide_ptr!("Beam depth"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 36.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_retainFloor".as_ptr().cast_mut(), label: wide_ptr!("Retain floor framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_FLOOR, floor_data()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_retainCeiling".as_ptr().cast_mut(), label: wide_ptr!("Retain ceiling framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_CEILING, floor_data()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_scope".as_ptr().cast_mut(), label: wide_ptr!("Applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"The entire platform on this floor".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomMoldings".as_ptr().cast_mut(), label: wide_ptr!("Moldings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|default=Use room type defaults|edit=Edit individual moldings...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomCovers".as_ptr().cast_mut(), label: wide_ptr!("Wall coverings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|none=None|edit=Edit wall coverings...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.show".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.name".as_ptr().cast_mut(), label: wide_ptr!("Show name"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"name".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.dims".as_ptr().cast_mut(), label: wide_ptr!("Show dimensions"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"dims".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.area".as_ptr().cast_mut(), label: wide_ptr!("Show area"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"area".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.text".as_ptr().cast_mut(), label: wide_ptr!("Custom label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.size".as_ptr().cast_mut(), label: wide_ptr!("Name text height"), type_: POSITIVE, initial: number(get(settings(plan()), c"roomLabels".as_ptr().cast_mut()), c"size".as_ptr().cast_mut(), 9.0f64), min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.angle".as_ptr().cast_mut(), label: wide_ptr!("Clockwise angle"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.absolute".as_ptr().cast_mut(), label: wide_ptr!("Absolute position"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.x".as_ptr().cast_mut(), label: wide_ptr!("Horizontal position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.y".as_ptr().cast_mut(), label: wide_ptr!("Vertical position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.border".as_ptr().cast_mut(), label: wide_ptr!("Display border"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.fill".as_ptr().cast_mut(), label: wide_ptr!("Background (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelParts".as_ptr().cast_mut(), label: wide_ptr!("Use default label content"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelSize".as_ptr().cast_mut(), label: wide_ptr!("Use default text height"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelPosition".as_ptr().cast_mut(), label: wide_ptr!("Center label automatically"), type_: CHECK_BOX, ..Default::default() }];
+    let mut fields: [Setting; 62] = [Setting { page: wide_ptr!("Room"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Room type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Room"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Name (blank uses type)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_living".as_ptr().cast_mut(), label: wide_ptr!("Living area"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .living  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_conditioned".as_ptr().cast_mut(), label: wide_ptr!("Conditioned space"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .conditioned  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"roofOver".as_ptr().cast_mut(), label: wide_ptr!("Roof over this room"), type_: CHECK_BOX, initial:  (!(strcmp(room_kind( scene_library(), plan(), tag), c"exterior".as_ptr().cast_mut()) == 0) as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Interior dimensions"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut size  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Interior area"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut area  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_perimeter".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut perimeter  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_types".as_ptr().cast_mut(), label: wide_ptr!("Room types"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Define Room Types...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_above".as_ptr().cast_mut(), label: wide_ptr!("Floor above"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut above  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_ceilingElevation".as_ptr().cast_mut(), label: wide_ptr!("Ceiling elevation"), type_: DISTANCE, initial:  elev + h , min:  elev + 24.0f64 , max:  elev + 600.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_floorElevation".as_ptr().cast_mut(), label: wide_ptr!("Floor elevation"), type_: DISTANCE, initial:  elev + off , min:  elev - 120.0f64 , max:  elev + 120.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_below".as_ptr().cast_mut(), label: wide_ptr!("Floor below"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut below  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_rough".as_ptr().cast_mut(), label: wide_ptr!("Rough ceiling (R)"), type_: DISTANCE, initial:  (h - off) + floor_finish , min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_finished".as_ptr().cast_mut(), label: wide_ptr!("Finished ceiling (F)"), type_: DISTANCE, initial:   h - number(ceil0, c"finish".as_ptr().cast_mut(), 0.5f64)  - off , min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorOffset".as_ptr().cast_mut(), label: wide_ptr!("Relative floor height"), type_: DISTANCE, initial: off, min:   -120i32  as f64 , max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorFinish".as_ptr().cast_mut(), label: wide_ptr!("Floor finish thickness"), type_: DISTANCE, initial: 0.75f64, min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_resetFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default finish thickness"), type_: CHECK_BOX, initial:  ( get(get(tag, c"structure".as_ptr().cast_mut()), c"floorFinish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_floorMaterial".as_ptr().cast_mut(), label: wide_ptr!("Floor"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_wallMaterial".as_ptr().cast_mut(), label: wide_ptr!("Walls facing this room"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_ceilingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Ceiling"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_fillMode".as_ptr().cast_mut(), label: wide_ptr!("Plan fill"), type_: CHOICE, initial:  (if  get(tag, c"fill".as_ptr().cast_mut()) .is_null() { 0 } else { (if  ( *text(tag, c"fill".as_ptr().cast_mut())  as i32) != 0  { 2 } else { 1 }) }) as f64 , min: 0.0f64, max: 0.0f64, options: c"auto=Room type default|none=No fill|color=Solid color".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill color (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|vaulted=Vaulted (shed)|cathedral=Cathedral|tray=Tray|coffered=Coffered|none=No ceiling".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.height".as_ptr().cast_mut(), label: wide_ptr!("Height above level"), type_: POSITIVE, initial: h, min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.finish".as_ptr().cast_mut(), label: wide_ptr!("Finish thickness"), type_: DISTANCE, initial: 0.5f64, min: 0.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"_resetCeilingFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default ceiling finish"), type_: CHECK_BOX, initial:  ( get(ceil0, c"finish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.adjustWalls".as_ptr().cast_mut(), label: wide_ptr!("Move walls with ceiling"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.direction".as_ptr().cast_mut(), label: wide_ptr!("Ridge or low side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|x=Horizontal|y=Vertical".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.flip".as_ptr().cast_mut(), label: wide_ptr!("Reverse slope"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.followRoof".as_ptr().cast_mut(), label: wide_ptr!("Follow roof above"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"followHeight".as_ptr().cast_mut(), label: wide_ptr!("Height from walls"), type_: CHECK_BOX, initial:  ( get(ceil0, c"height".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"_flat".as_ptr().cast_mut(), label: wide_ptr!("Flat ceiling over this room"), type_: CHECK_BOX, initial:  (( !is(ceil0, c"type".as_ptr().cast_mut(), c"vaulted".as_ptr().cast_mut()) && !is(ceil0, c"type".as_ptr().cast_mut(), c"cathedral".as_ptr().cast_mut())  && !is(ceil0, c"type".as_ptr().cast_mut(), c"none".as_ptr().cast_mut())) as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayInset".as_ptr().cast_mut(), label: wide_ptr!("Tray inset"), type_: POSITIVE, initial: 18.0f64, min: 1.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRise".as_ptr().cast_mut(), label: wide_ptr!("Tray rise"), type_: POSITIVE, initial: 12.0f64, min: 1.0f64, max: 72.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.traySides".as_ptr().cast_mut(), label: wide_ptr!("Tray sides"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"vertical=Vertical|sloped=Sloped".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRecess".as_ptr().cast_mut(), label: wide_ptr!("Raise center"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayCrown".as_ptr().cast_mut(), label: wide_ptr!("Crown molding"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.cofferSpacing".as_ptr().cast_mut(), label: wide_ptr!("Coffer spacing"), type_: POSITIVE, initial: 48.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamWidth".as_ptr().cast_mut(), label: wide_ptr!("Beam width"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamDepth".as_ptr().cast_mut(), label: wide_ptr!("Beam depth"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 36.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_retainFloor".as_ptr().cast_mut(), label: wide_ptr!("Retain floor framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_FLOOR, floor_data()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_retainCeiling".as_ptr().cast_mut(), label: wide_ptr!("Retain ceiling framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_CEILING, floor_data()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_scope".as_ptr().cast_mut(), label: wide_ptr!("Applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"The entire platform on this floor".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomMoldings".as_ptr().cast_mut(), label: wide_ptr!("Moldings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|default=Use room type defaults|edit=Edit individual moldings...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomCovers".as_ptr().cast_mut(), label: wide_ptr!("Wall coverings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|none=None|edit=Edit wall coverings...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.show".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.name".as_ptr().cast_mut(), label: wide_ptr!("Show name"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"name".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.dims".as_ptr().cast_mut(), label: wide_ptr!("Show dimensions"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"dims".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.area".as_ptr().cast_mut(), label: wide_ptr!("Show area"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"area".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.text".as_ptr().cast_mut(), label: wide_ptr!("Custom label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.size".as_ptr().cast_mut(), label: wide_ptr!("Name text height"), type_: POSITIVE, initial: number(get(settings(plan()), c"roomLabels".as_ptr().cast_mut()), c"size".as_ptr().cast_mut(), 9.0f64), min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.angle".as_ptr().cast_mut(), label: wide_ptr!("Clockwise angle"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.absolute".as_ptr().cast_mut(), label: wide_ptr!("Absolute position"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.x".as_ptr().cast_mut(), label: wide_ptr!("Horizontal position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.y".as_ptr().cast_mut(), label: wide_ptr!("Vertical position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.border".as_ptr().cast_mut(), label: wide_ptr!("Display border"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.fill".as_ptr().cast_mut(), label: wide_ptr!("Background (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelParts".as_ptr().cast_mut(), label: wide_ptr!("Use default label content"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelSize".as_ptr().cast_mut(), label: wide_ptr!("Use default text height"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelPosition".as_ptr().cast_mut(), label: wide_ptr!("Center label automatically"), type_: CHECK_BOX, ..Default::default() }];
     let mut combined: [Setting; 94] = [Setting::default(); 94];
     memcpy(
         (&raw mut combined as *mut Setting) as *mut c_void,
@@ -3436,9 +3447,9 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
     let mut n: i32 = 62;
     if is_platform(plan(), tag) {
         let mut d: Deck = if (visiting_specs() as i32) != 0 {
-            walking_deck(plan(), tag, &raw mut app.faces, index)
+            walking_deck(plan(), tag, app().faces.as_ptr(), index)
         } else {
-            deck_layout(plan(), tag, &raw mut app.faces, index)
+            deck_layout(plan(), tag, app().faces.as_ptr(), index)
         };
         n += platform_settings(
             (&raw mut combined as *mut Setting).offset(n as isize),
@@ -3559,7 +3570,11 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
                     || (is(
                         t,
                         c"name".as_ptr().cast_mut(),
-                        type_name(app.lib, plan(), text(t, c"type".as_ptr().cast_mut())),
+                        type_name(
+                            scene_library(),
+                            plan(),
+                            text(t, c"type".as_ptr().cast_mut()),
+                        ),
                     ) as i32)
                         != 0)
             {
@@ -3672,7 +3687,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         merge_fields(t, temp);
         if (flag(t, c"roofOver".as_ptr().cast_mut()) as i32)
             == (!(strcmp(
-                room_kind(app.lib, plan(), t),
+                room_kind(scene_library(), plan(), t),
                 c"exterior".as_ptr().cast_mut(),
             ) == 0) as i32)
         {
@@ -3683,7 +3698,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
             unset(ceiling, c"height".as_ptr().cast_mut());
         } else if (ok as i32) != 0 && (adjust as i32) != 0 {
             ok = set_room_ceiling(
-                &raw mut app.faces,
+                app().faces.as_ptr(),
                 index,
                 text(ceiling, c"type".as_ptr().cast_mut()),
                 num(ceiling, c"height".as_ptr().cast_mut()),
@@ -4068,7 +4083,7 @@ unsafe fn edit_room_types(
                         put(
                             e,
                             c"moldings".as_ptr().cast_mut(),
-                            room_moldings(app.lib, p, room),
+                            room_moldings(scene_library(), p, room),
                         );
                         drop(room);
                     }
@@ -4322,7 +4337,7 @@ unsafe fn type_fields(
     {
         let tag: *mut Json = node(OBJECT);
         setstr(tag, c"type".as_ptr().cast_mut(), id(t));
-        let list: *mut Json = room_moldings(app.lib, model, tag);
+        let list: *mut Json = room_moldings(scene_library(), model, tag);
         drop(tag);
         ok = edit_molding_list(list, false);
         if ok {
@@ -4365,20 +4380,15 @@ impl Default for RoomTypePanel {
 }
 
 unsafe fn type_table(list: *mut c_void) {
-    let mut columns: [*mut u16; 5] = [
-        wide_ptr!("Name"),
-        wide_ptr!("Function"),
-        wide_ptr!("Living"),
-        wide_ptr!("Conditioned"),
-        wide_ptr!("Source"),
+    let columns: [&[u16]; 5] = [
+        wide_str!("Name"),
+        wide_str!("Function"),
+        wide_str!("Living"),
+        wide_str!("Conditioned"),
+        wide_str!("Source"),
     ];
-    let mut widths: [i32; 5] = [31, 22, 12, 19, 16];
-    fit_report_columns(
-        list,
-        &raw mut columns as *mut *mut u16,
-        &raw mut widths as *mut i32,
-        5,
-    );
+    let widths: [i32; 5] = [31, 22, 12, 19, 16];
+    list_columns(list, columns, widths);
 }
 
 unsafe fn update_type_list(h: *mut c_void, d: *mut RoomTypePanel) {
@@ -4463,30 +4473,30 @@ unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json,
                         k += 1;
                     }
                 }
-                let mut cells: [*mut u16; 5] = [
-                    &raw mut name as *mut u16,
-                    &raw mut fn_ as *mut u16,
+                let cells: [&[u16]; 5] = [
+                    &name,
+                    &fn_,
                     if (flag(t, c"living".as_ptr().cast_mut()) as i32) != 0 {
-                        wide_ptr!("Yes")
+                        wide_str!("Yes")
                     } else {
-                        wide_ptr!("No")
+                        wide_str!("No")
                     },
                     if (flag(t, c"conditioned".as_ptr().cast_mut()) as i32) != 0 {
-                        wide_ptr!("Yes")
+                        wide_str!("Yes")
                     } else {
-                        wide_ptr!("No")
+                        wide_str!("No")
                     },
                     if (flag(t, c"custom".as_ptr().cast_mut()) as i32) != 0 {
-                        wide_ptr!("Plan")
+                        wide_str!("Plan")
                     } else {
                         (if !get(edits, id(t)).is_null() {
-                            wide_ptr!("Edited")
+                            wide_str!("Edited")
                         } else {
-                            wide_ptr!("Built in")
+                            wide_str!("Built in")
                         })
                     },
                 ];
-                let row: i32 = report_row(list, &raw mut cells as *mut *mut u16, 5);
+                let row: i32 = insert_report_row(list, cells);
                 let pick: bool = ((if (added as i32) != 0 {
                     (find_id(old, id(t)).is_null() as i32)
                 } else {
@@ -4634,7 +4644,7 @@ unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        init_dialog_layout(h, &raw mut (*d).layout, ANCHORS.as_ptr().cast_mut(), 13);
+        (*d).layout = dialog_layout(h, &ANCHORS);
         let list: *mut c_void = GetDlgItem(h, 10);
         ShowWindow(GetDlgItem(h, 20), if (*d).model != plan() { 5 } else { 0 });
         (SendMessageW(
@@ -4651,7 +4661,7 @@ unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         if msg == 5u32 {
             type_table(GetDlgItem(h, 10));
         }
@@ -4848,7 +4858,7 @@ unsafe fn type_editor(owner: *mut c_void, model: *mut Json, initial: *mut i8, ch
         ..Default::default()
     };
     if native_dialog(
-        app.instance,
+        app().instance.get(),
         (213u16 as u64) as *mut u16,
         owner,
         type_dialog,
@@ -4864,7 +4874,7 @@ unsafe fn type_editor(owner: *mut c_void, model: *mut Json, initial: *mut i8, ch
 #[no_mangle]
 pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
     if cmd == ROOM_DEFINITIONS {
-        type_editor(app.main, plan(), null_mut::<i8>(), null_mut::<i8>());
+        type_editor(app().main.get(), plan(), null_mut::<i8>(), null_mut::<i8>());
         return true;
     }
     if cmd == AUTO_ROOM_NAMES {
@@ -4879,7 +4889,7 @@ pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
         let planes: *mut Json = get(plan(), c"ceilingPlanes".as_ptr().cast_mut());
         if (can_delete_ceilings() as i32) != 0
             && native_prompt(
-                app.main,
+                app().main.get(),
                 wide_ptr!("Delete ceiling planes on all floors? Locked planes will stay."),
                 wide_ptr!("Ceiling Planes"),
                 (4 | 32) as u32,
@@ -4902,9 +4912,9 @@ pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
     if cmd >= CEILING_MENU && cmd <= NO_CEILING {
         let current: i32 = selected_ceiling();
         if current == 0 {
-            if !app.status.is_null() {
+            if !app().status.get().is_null() {
                 SetWindowTextW(
-                    app.status,
+                    app().status.get(),
                     wide_ptr!("Select one or more unlocked rooms first."),
                 );
             }
@@ -4942,13 +4952,13 @@ pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
             if k >= 0
                 && ceiling_editable(selected_at(i))
                 && set_room_ceiling(
-                    &raw mut app.faces,
+                    app().faces.as_ptr(),
                     k,
                     native(CEILING_TYPES[(cmd - FLAT_CEILING) as usize]),
                     0.0,
                 )
             {
-                tags.push((*app.faces.room.add(k as usize)).tag);
+                tags.push((*app().faces.get().room.add(k as usize)).tag);
             }
         }
         if let [first, rest @ ..] = tags.as_slice() {
@@ -4965,14 +4975,14 @@ pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn place_ceiling_plane(at0: V) -> bool {
-    let d: *mut Json = app.tool_options;
-    if app.variant != CEILING_PLANE || get(d, c"a".as_ptr().cast_mut()).is_null() {
+    let d: *mut Json = app().tool_options.get();
+    if app().variant.get() != CEILING_PLANE || get(d, c"a".as_ptr().cast_mut()).is_null() {
         return false;
     }
     if layer_locked(c"ceiling-planes".as_ptr().cast_mut()) {
-        if !app.status.is_null() {
+        if !app().status.get().is_null() {
             SetWindowTextW(
-                app.status,
+                app().status.get(),
                 wide_ptr!("Unlock the Ceiling Planes layer first."),
             );
         }
@@ -4989,9 +4999,9 @@ pub unsafe extern "C" fn place_ceiling_plane(at0: V) -> bool {
         up = mul(up, -1i32 as f64);
     }
     let probe: V = add(mul(add(a, b), 0.5f64), mul(up, 4.0f64));
-    let index: i32 = room_at(&raw mut app.faces, probe);
+    let index: i32 = room_at(app().faces.as_ptr(), probe);
     let h: f64 = ceiling_base(
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         index,
         num(floor_data(), c"height".as_ptr().cast_mut()),
     );

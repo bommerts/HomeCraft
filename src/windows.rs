@@ -1,7 +1,32 @@
+#[cfg(not(test))]
+use architect::native_editor as app;
 use architect::*;
-#[no_mangle]
-pub static mut app: App = unsafe { zeroed::<App>() };
-static mut filter: [u16; 60] = [
+
+// The C host accesses the same cells by their original field offsets.
+// SAFETY: App contains only fields for which zero is a valid initial value.
+#[export_name = "app"]
+static mut DESKTOP: App = unsafe { zeroed() };
+use std::cell::Cell;
+
+#[derive(Copy, Clone, PartialEq)]
+enum Phase {
+    New,
+    Starting,
+    Running,
+    Closing,
+    Disposing,
+    Closed,
+}
+
+thread_local! {
+    static DESKTOP_PHASE: Cell<Phase> = const { Cell::new(Phase::New) };
+}
+
+fn desktop_available() -> bool {
+    matches!(DESKTOP_PHASE.get(), Phase::Running | Phase::Closing)
+}
+
+const filter: &[u16; 60] = &[
     79u16, 112, 101, 110, 32, 65, 114, 99, 104, 105, 116, 101, 99, 116, 32, 80, 108, 97, 110, 32,
     40, 42, 46, 104, 111, 117, 115, 101, 41, 0, 42, 46, 104, 111, 117, 115, 101, 0, 74, 83, 79, 78,
     32, 40, 42, 46, 106, 115, 111, 110, 41, 0, 42, 46, 106, 115, 111, 110, 0, 0,
@@ -61,148 +86,153 @@ struct Button {
     pub cmd: i32,
     pub name: *mut u16,
 }
-static mut render_buttons: [Button; 17] = unsafe {
-    [
-        Button {
-            cmd: SHADED,
-            name: wide_ptr!("Standard"),
-        },
-        Button {
-            cmd: LINE_MODE,
-            name: wide_ptr!("Vector"),
-        },
-        Button {
-            cmd: R_PBR,
-            name: wide_ptr!("Physically Based"),
-        },
-        Button {
-            cmd: CLAY,
-            name: wide_ptr!("Clay"),
-        },
-        Button {
-            cmd: R_GLASS,
-            name: wide_ptr!("Glass"),
-        },
-        Button {
-            cmd: R_TECH,
-            name: wide_ptr!("Technical"),
-        },
-        Button {
-            cmd: R_WATER,
-            name: wide_ptr!("Watercolor"),
-        },
-        Button {
-            cmd: R_HAND,
-            name: wide_ptr!("Hand Drawn"),
-        },
-        Button {
-            cmd: R_DUO,
-            name: wide_ptr!("Duotone"),
-        },
-        zeroed::<Button>(),
-        Button {
-            cmd: SUN_ON,
-            name: wide_ptr!("Sun"),
-        },
-        Button {
-            cmd: R_AO,
-            name: wide_ptr!("Occlusion"),
-        },
-        Button {
-            cmd: R_BLOOM,
-            name: wide_ptr!("Bloom"),
-        },
-        Button {
-            cmd: R_OPTIONS,
-            name: wide_ptr!("Options"),
-        },
-        Button {
-            cmd: SUN_DATE,
-            name: wide_ptr!("Sun Time"),
-        },
-        Button {
-            cmd: SUN_STUDY,
-            name: wide_ptr!("Sun Study"),
-        },
-        Button {
-            cmd: R_EXPORT,
-            name: wide_ptr!("Picture"),
-        },
-    ]
-};
-static mut camera_buttons: [Button; 17] = unsafe {
-    [
-        Button {
-            cmd: CAM_EDIT,
-            name: wide_ptr!("Edit"),
-        },
-        Button {
-            cmd: CAM_SAVE,
-            name: wide_ptr!("Save"),
-        },
-        Button {
-            cmd: CAM_RESET,
-            name: wide_ptr!("Reset"),
-        },
-        Button {
-            cmd: FIT,
-            name: wide_ptr!("Fit"),
-        },
-        Button {
-            cmd: CAM_ISO_PREV,
-            name: wide_ptr!("Previous Corner"),
-        },
-        Button {
-            cmd: CAM_ISO_NEXT,
-            name: wide_ptr!("Next Corner"),
-        },
-        Button {
-            cmd: CAM_LOWER,
-            name: wide_ptr!("Lower Floors"),
-        },
-        zeroed::<Button>(),
-        Button {
-            cmd: NAV_ORBIT,
-            name: wide_ptr!("Orbit"),
-        },
-        Button {
-            cmd: NAV_PAN,
-            name: wide_ptr!("Pan"),
-        },
-        Button {
-            cmd: NAV_DOLLY,
-            name: wide_ptr!("Dolly"),
-        },
-        Button {
-            cmd: NAV_TILT,
-            name: wide_ptr!("Tilt"),
-        },
-        Button {
-            cmd: NAV_CENTER,
-            name: wide_ptr!("Center"),
-        },
-        Button {
-            cmd: NAV_FOCUS,
-            name: wide_ptr!("Focus"),
-        },
-        zeroed::<Button>(),
-        Button {
-            cmd: NAV_HIDE,
-            name: wide_ptr!("Hide Walls"),
-        },
-        Button {
-            cmd: NAV_SPIN,
-            name: wide_ptr!("Spin"),
-        },
-    ]
-};
+const render_buttons: &[Button; 17] = &[
+    Button {
+        cmd: SHADED,
+        name: wide_ptr!("Standard"),
+    },
+    Button {
+        cmd: LINE_MODE,
+        name: wide_ptr!("Vector"),
+    },
+    Button {
+        cmd: R_PBR,
+        name: wide_ptr!("Physically Based"),
+    },
+    Button {
+        cmd: CLAY,
+        name: wide_ptr!("Clay"),
+    },
+    Button {
+        cmd: R_GLASS,
+        name: wide_ptr!("Glass"),
+    },
+    Button {
+        cmd: R_TECH,
+        name: wide_ptr!("Technical"),
+    },
+    Button {
+        cmd: R_WATER,
+        name: wide_ptr!("Watercolor"),
+    },
+    Button {
+        cmd: R_HAND,
+        name: wide_ptr!("Hand Drawn"),
+    },
+    Button {
+        cmd: R_DUO,
+        name: wide_ptr!("Duotone"),
+    },
+    Button {
+        cmd: 0,
+        name: null_mut(),
+    },
+    Button {
+        cmd: SUN_ON,
+        name: wide_ptr!("Sun"),
+    },
+    Button {
+        cmd: R_AO,
+        name: wide_ptr!("Occlusion"),
+    },
+    Button {
+        cmd: R_BLOOM,
+        name: wide_ptr!("Bloom"),
+    },
+    Button {
+        cmd: R_OPTIONS,
+        name: wide_ptr!("Options"),
+    },
+    Button {
+        cmd: SUN_DATE,
+        name: wide_ptr!("Sun Time"),
+    },
+    Button {
+        cmd: SUN_STUDY,
+        name: wide_ptr!("Sun Study"),
+    },
+    Button {
+        cmd: R_EXPORT,
+        name: wide_ptr!("Picture"),
+    },
+];
+const camera_buttons: &[Button; 17] = &[
+    Button {
+        cmd: CAM_EDIT,
+        name: wide_ptr!("Edit"),
+    },
+    Button {
+        cmd: CAM_SAVE,
+        name: wide_ptr!("Save"),
+    },
+    Button {
+        cmd: CAM_RESET,
+        name: wide_ptr!("Reset"),
+    },
+    Button {
+        cmd: FIT,
+        name: wide_ptr!("Fit"),
+    },
+    Button {
+        cmd: CAM_ISO_PREV,
+        name: wide_ptr!("Previous Corner"),
+    },
+    Button {
+        cmd: CAM_ISO_NEXT,
+        name: wide_ptr!("Next Corner"),
+    },
+    Button {
+        cmd: CAM_LOWER,
+        name: wide_ptr!("Lower Floors"),
+    },
+    Button {
+        cmd: 0,
+        name: null_mut(),
+    },
+    Button {
+        cmd: NAV_ORBIT,
+        name: wide_ptr!("Orbit"),
+    },
+    Button {
+        cmd: NAV_PAN,
+        name: wide_ptr!("Pan"),
+    },
+    Button {
+        cmd: NAV_DOLLY,
+        name: wide_ptr!("Dolly"),
+    },
+    Button {
+        cmd: NAV_TILT,
+        name: wide_ptr!("Tilt"),
+    },
+    Button {
+        cmd: NAV_CENTER,
+        name: wide_ptr!("Center"),
+    },
+    Button {
+        cmd: NAV_FOCUS,
+        name: wide_ptr!("Focus"),
+    },
+    Button {
+        cmd: 0,
+        name: null_mut(),
+    },
+    Button {
+        cmd: NAV_HIDE,
+        name: wide_ptr!("Hide Walls"),
+    },
+    Button {
+        cmd: NAV_SPIN,
+        name: wide_ptr!("Spin"),
+    },
+];
 #[no_mangle]
 pub unsafe extern "C" fn notice(message: *mut u16) {
     if spec_result(false) {
         return;
     }
     native_prompt(
-        app.main,
+        app().main.get(),
         message,
         wide_ptr!("Open Architect"),
         (0 | 64) as u32,
@@ -219,16 +249,16 @@ unsafe fn child(cls: *mut u16, style: u32, cmd: i32) -> *mut c_void {
         0,
         0,
         0,
-        app.main,
+        app().main.get(),
         (cmd as i64) as *mut c_void,
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
-    SendMessageW(h, 48u32, app.font as u64, 0i64);
+    SendMessageW(h, 48u32, app().font.get() as u64, 0i64);
     return h;
 }
 
-unsafe fn toolbar(cmd: i32, buttons: *mut Button, n: i32) -> *mut c_void {
+unsafe fn toolbar(cmd: i32, buttons: &[Button]) -> *mut c_void {
     let h: *mut c_void = child(
         wide_ptr!("ToolbarWindow32"),
         ((((64 | 4) | 8) | 256) | 2048) as u32,
@@ -243,52 +273,38 @@ unsafe fn toolbar(cmd: i32, buttons: *mut Button, n: i32) -> *mut c_void {
             | (((((ui_px(30) as u64) & 65535u64) as u16) as u32) << 16)) as i32) as u32)
             as i64),
     );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let entry: *mut Button = buttons.offset(i as isize);
-                let mut b: _TBBUTTON = _TBBUTTON::default();
-                if (*entry).cmd == 0 {
-                    b.fsStyle = 1u8;
-                    b.iBitmap = ui_px(7);
-                } else {
-                    b.idCommand = (*entry).cmd;
-                    b.fsState = 4u8;
-                    b.iBitmap = -2i32;
-                    b.fsStyle = (16 | 64) as u8;
-                    b.iString = (*entry).name as i64;
-                }
-                SendMessageW(h, (1024 + 68) as u32, 1u64, &raw mut b as i64);
-            }
-            i += 1;
-        }
-    }
-    SendMessageW(
-        h,
-        (1024 + 60) as u32,
-        (if buttons == (&raw mut camera_buttons as *mut Button)
-            || buttons == (&raw mut render_buttons as *mut Button)
-        {
-            1
+    for entry in buttons {
+        let mut b: _TBBUTTON = _TBBUTTON::default();
+        if entry.cmd == 0 {
+            b.fsStyle = 1u8;
+            b.iBitmap = ui_px(7);
         } else {
-            0
-        }) as u64,
-        0i64,
-    );
+            b.idCommand = entry.cmd;
+            b.fsState = 4u8;
+            b.iBitmap = -2i32;
+            b.fsStyle = (16 | 64) as u8;
+            b.iString = entry.name as i64;
+        }
+        SendMessageW(h, (1024 + 68) as u32, 1u64, &raw mut b as i64);
+    }
+    SendMessageW(h, 1024 + 60, 1, 0);
     return h;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn arrange_windows() {
-    if app.status.is_null() {
+    if app().status.get().is_null() {
         return;
     }
     let mut r: tagRECT = tagRECT::default();
-    GetClientRect(app.main, &raw mut r);
+    GetClientRect(app().main.get(), &raw mut r);
     let w: i32 = r.right;
     let h: i32 = r.bottom;
-    let status0: bool = option(app.prefs, c"showStatusBar".as_ptr().cast_mut(), true);
+    let status0: bool = option(
+        app().prefs.get(),
+        c"showStatusBar".as_ptr().cast_mut(),
+        true,
+    );
     let tab_height: i32 = ui_px(27);
     let bar_height: i32 = ui_px(32);
     let status_height: i32 = ui_px(24);
@@ -307,52 +323,55 @@ pub unsafe extern "C" fn arrange_windows() {
     });
     let x: i32 = work.left;
     let span: i32 = fmax(1.0f64, (work.right - x) as f64) as i32;
-    let camera_height: i32 = if ((app.tiled as i32) != 0 || app.view != PLAN_VIEW)
-        && (option(app.prefs, c"cameraBar".as_ptr().cast_mut(), true) as i32) != 0
+    let camera_height: i32 = if ((app().tiled.get() as i32) != 0 || app().view.get() != PLAN_VIEW)
+        && (option(app().prefs.get(), c"cameraBar".as_ptr().cast_mut(), true) as i32) != 0
     {
         bar_height
     } else {
         0
     };
-    let render_height: i32 = if ((app.tiled as i32) != 0 || app.view != PLAN_VIEW)
-        && (flag(app.prefs, c"renderingBar".as_ptr().cast_mut()) as i32) != 0
+    let render_height: i32 = if ((app().tiled.get() as i32) != 0 || app().view.get() != PLAN_VIEW)
+        && (flag(app().prefs.get(), c"renderingBar".as_ptr().cast_mut()) as i32) != 0
     {
         bar_height
     } else {
         0
     };
-    ShowWindow(app.status, if (status0 as i32) != 0 { 5 } else { 0 });
+    ShowWindow(
+        app().status.get(),
+        if (status0 as i32) != 0 { 5 } else { 0 },
+    );
     view_tabs_arrange(x, y, span);
     let iso: bool = is(
-        app.lens,
+        app().lens.get(),
         c"view".as_ptr().cast_mut(),
         c"isometric".as_ptr().cast_mut(),
     );
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 4) as u32,
         CAM_ISO_PREV as u64,
         (!iso as i32) as i64,
     );
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 4) as u32,
         CAM_ISO_NEXT as u64,
         (!iso as i32) as i64,
     );
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 4) as u32,
         CAM_LOWER as u64,
         (!is(
-            app.lens,
+            app().lens.get(),
             c"view".as_ptr().cast_mut(),
             c"floor-overview".as_ptr().cast_mut(),
         ) as i32) as i64,
     );
     let mut camera_size: tagSIZE = tagSIZE::default();
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 83) as u32,
         0u64,
         &raw mut camera_size as i64,
@@ -363,7 +382,7 @@ pub unsafe extern "C" fn arrange_windows() {
         ui_px(240) as f64,
     ) as i32;
     MoveWindow(
-        app.camera_title,
+        app().camera_title.get(),
         x + ui_px(6),
         y + tab_height,
         fmax(1.0f64, (label_w - ui_px(8)) as f64) as i32,
@@ -371,7 +390,7 @@ pub unsafe extern "C" fn arrange_windows() {
         1,
     );
     MoveWindow(
-        app.camera_bar,
+        app().camera_bar.get(),
         x + label_w,
         y + tab_height,
         span - label_w,
@@ -379,23 +398,29 @@ pub unsafe extern "C" fn arrange_windows() {
         1,
     );
     ShowWindow(
-        app.camera_title,
+        app().camera_title.get(),
         if camera_height != 0 && label_w > ui_px(10) {
             5
         } else {
             0
         },
     );
-    ShowWindow(app.camera_bar, if camera_height != 0 { 5 } else { 0 });
+    ShowWindow(
+        app().camera_bar.get(),
+        if camera_height != 0 { 5 } else { 0 },
+    );
     MoveWindow(
-        app.render_bar,
+        app().render_bar.get(),
         x,
         y + tab_height + camera_height,
         span,
         bar_height,
         1,
     );
-    ShowWindow(app.render_bar, if render_height != 0 { 5 } else { 0 });
+    ShowWindow(
+        app().render_bar.get(),
+        if render_height != 0 { 5 } else { 0 },
+    );
     let mut viewport: tagRECT = tagRECT {
         left: x,
         top: y + tab_height + camera_height + render_height,
@@ -404,7 +429,14 @@ pub unsafe extern "C" fn arrange_windows() {
     };
     viewport.bottom -= solar_arrange(viewport);
     view_arrange(viewport);
-    MoveWindow(app.status, 0, h - status_height, w, status_height, 1);
+    MoveWindow(
+        app().status.get(),
+        0,
+        h - status_height,
+        w,
+        status_height,
+        1,
+    );
     status();
 }
 
@@ -416,7 +448,7 @@ struct WindowsRecord156 {
     pub width: i32,
     pub show: bool,
 }
-static mut status_fields: [WindowsRecord156; 6] = [
+const status_fields: &[WindowsRecord156; 6] = &[
     WindowsRecord156 {
         key: c"floor".as_ptr().cast_mut(),
         label: wide_ptr!("Floor Level / Layout Page"),
@@ -456,7 +488,7 @@ static mut status_fields: [WindowsRecord156; 6] = [
 ];
 unsafe fn status_shown(i: i32) -> bool {
     return option(
-        get(app.prefs, c"statusFields".as_ptr().cast_mut()),
+        get(app().prefs.get(), c"statusFields".as_ptr().cast_mut()),
         status_fields[i as usize].key,
         status_fields[i as usize].show,
     );
@@ -472,7 +504,7 @@ unsafe extern "C" fn status_proc(
 ) -> i64 {
     data;
     if msg == 130u32 {
-        RemoveWindowSubclass(h, status_proc as *mut c_void, id0);
+        RemoveWindowSubclass(h, status_proc, id0);
     }
     if msg == 123u32 {
         let mut pt: tagPOINT = tagPOINT {
@@ -501,17 +533,21 @@ unsafe extern "C" fn status_proc(
                 i += 1;
             }
         }
-        let i: i32 = native_popup(m, (256 | 2) as u32, pt.x, pt.y, app.main) - 1;
+        let i: i32 = native_popup(m, (256 | 2) as u32, pt.x, pt.y, app().main.get()) - 1;
         DestroyMenu(m);
         if (i >= 0
             && i < ((size_of::<[WindowsRecord156; 6]>() / size_of::<WindowsRecord156>()) as i32))
         {
             setbool(
-                ensure(app.prefs, c"statusFields".as_ptr().cast_mut(), OBJECT),
+                ensure(
+                    app().prefs.get(),
+                    c"statusFields".as_ptr().cast_mut(),
+                    OBJECT,
+                ),
                 status_fields[i as usize].key,
                 !status_shown(i),
             );
-            SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+            SetTimer(app().main.get(), 8u64, 300u32, None);
         }
         status();
         return 0i64;
@@ -519,55 +555,42 @@ unsafe extern "C" fn status_proc(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-static mut selection_layer: [u16; 192] = [0; 192];
-unsafe fn status_selection() {
-    let mut layer: *mut i8 = null_mut::<i8>();
-    selection_layer[0] = 0u16;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                let key: *mut i8 = object_layer(plan(), o, default_layer(o));
-                if (*key) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !layer.is_null() && !(strcmp(key, layer) == 0) {
-                    wcscpy(
-                        &raw mut selection_layer as *mut u16,
-                        wide_ptr!("Layer: Multiple Values"),
-                    );
-                    return;
-                }
-                layer = key;
-            }
-            i += 1;
+thread_local! {
+    static SELECTION_LAYER: Cell<[u16;192]> = const { Cell::new([0;192]) };
+}
+
+unsafe fn selection_layer() -> [u16; 192] {
+    let mut layer: *mut i8 = null_mut();
+    let mut label = [0; 192];
+    for i in 0..selection_count() {
+        let object = selected_at(i);
+        let key = object_layer(plan(), object, default_layer(object));
+        if key.is_null() || *key == 0 {
+            continue;
         }
+        if !layer.is_null() && strcmp(key, layer) != 0 {
+            return utf16("Layer: Multiple Values");
+        }
+        layer = key;
     }
     if !layer.is_null() {
-        wcscpy(&raw mut selection_layer as *mut u16, wide_ptr!("Layer: "));
-        wide(
-            (&raw mut selection_layer as *mut u16).offset(7isize),
-            (((size_of::<[u16; 192]>() / size_of::<u16>()) as i32) - 7),
-            layer_display_name(layer),
-        );
+        label = utf16("Layer: ");
+        wide(label[7..].as_mut_ptr(), 185, layer_display_name(layer));
     }
+    label
 }
 
 unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mut u16) {
     let editor: *mut c_void = workspace_active();
     let sheet: bool = !editor.is_null() && editor == workspace_find(SHEETS);
-    let drawing: bool = editor.is_null() && app.view == PLAN_VIEW;
+    let drawing: bool = editor.is_null() && app().view.get() == PLAN_VIEW;
     let view: *mut c_void = if !editor.is_null() {
         editor
     } else {
         (if (drawing as i32) != 0 {
-            app.canvas
+            app().canvas.get()
         } else {
-            app.gl
+            app().gl.get()
         })
     };
     let mut floor0: [u16; 80] = [0; 80];
@@ -602,7 +625,7 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
             &raw mut floor0 as *mut u16,
             (((size_of::<[u16; 80]>() / size_of::<u16>()) as i32) as usize),
             wide_ptr!("Floor %d"),
-            (app.level - (if first < count(levels) { first } else { 0 })) + 1,
+            (app().level.get() - (if first < count(levels) { first } else { 0 })) + 1,
         );
     }
     if drawing {
@@ -649,14 +672,15 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
             );
         }
     }
+    let mut layer = SELECTION_LAYER.get();
     let mut fields: [*mut u16; 6] = [
         &raw mut floor0 as *mut u16,
-        if !app.sel.is_null() {
-            (&raw mut selection_layer as *mut u16)
+        if !app().sel.get().is_null() {
+            layer.as_mut_ptr()
         } else {
             wide_ptr!("")
         },
-        if !app.sel.is_null() {
+        if !app().sel.get().is_null() {
             wide_ptr!("Group: 0")
         } else {
             wide_ptr!("")
@@ -670,7 +694,7 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
     let mut n: i32 = 1;
     let mut total: i32 = 0;
     let mut bounds: tagRECT = tagRECT::default();
-    GetClientRect(app.status, &raw mut bounds);
+    GetClientRect(app().status.get(), &raw mut bounds);
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut u16; 6]>() / size_of::<*mut u16>()) as i32)) {
@@ -704,7 +728,7 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
     positions[(n - 1) as usize] = -1i32;
     let mut old: [i32; 7] = [0; 7];
     if (SendMessageW(
-        app.status,
+        app().status.get(),
         (1024 + 6) as u32,
         (((size_of::<[i32; 7]>() / size_of::<i32>()) as i32) as u64),
         (&raw mut old as *mut i32) as i64,
@@ -716,7 +740,7 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
         ) != 0)
     {
         SendMessageW(
-            app.status,
+            app().status.get(),
             (1024 + 4) as u32,
             n as u64,
             (&raw mut positions as *mut i32) as i64,
@@ -741,7 +765,8 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
                     hint
                 };
                 let mut previous: [u16; 1100] = [0; 1100];
-                let length0: i64 = SendMessageW(app.status, (1024 + 12) as u32, i as u64, 0i64);
+                let length0: i64 =
+                    SendMessageW(app().status.get(), (1024 + 12) as u32, i as u64, 0i64);
                 if (((((length0 as u64) & 65535u64) as u16) as i32)
                     >= ((size_of::<[u16; 1100]>() / size_of::<u16>()) as i32)
                     || ((((((length0 as u64) >> 16) & 65535u64) as u16) as i32) & 4096) != 0)
@@ -749,16 +774,21 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
                     previous[0] = 0u16;
                 } else {
                     SendMessageW(
-                        app.status,
+                        app().status.get(),
                         (1024 + 13) as u32,
                         i as u64,
                         (&raw mut previous as *mut u16) as i64,
                     );
                 }
                 if wcscmp(&raw mut previous as *mut u16, label) != 0 {
-                    SendMessageW(app.status, (1024 + 11) as u32, i as u64, label as i64);
+                    SendMessageW(
+                        app().status.get(),
+                        (1024 + 11) as u32,
+                        i as u64,
+                        label as i64,
+                    );
                 }
-                SendMessageW(app.status, (1024 + 17) as u32, i as u64, tip as i64);
+                SendMessageW(app().status.get(), (1024 + 17) as u32, i as u64, tip as i64);
             }
             i += 1;
         }
@@ -767,7 +797,11 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
 
 #[no_mangle]
 pub unsafe extern "C" fn status() {
-    if app.status.is_null() || plan().is_null() || app.tool < SELECT_TOOL || app.tool >= END_TOOLS {
+    if app().status.get().is_null()
+        || plan().is_null()
+        || app().tool.get() < SELECT_TOOL
+        || app().tool.get() >= END_TOOLS
+    {
         return;
     }
     let mut out: [u16; 1024] = [0; 1024];
@@ -776,9 +810,9 @@ pub unsafe extern "C" fn status() {
     let mut name: [u16; 128] = [0; 128];
     let mut typed: [u16; 96] = [0; 96];
     let mut tmp: [i8; 64] = [0; 64];
-    plan_length(&raw mut tmp as *mut i8, app.mouse.x, plan());
+    plan_length(&raw mut tmp as *mut i8, app().mouse.get().x, plan());
     wide(&raw mut x as *mut u16, 64, &raw mut tmp as *mut i8);
-    plan_length(&raw mut tmp as *mut i8, app.mouse.y, plan());
+    plan_length(&raw mut tmp as *mut i8, app().mouse.get().y, plan());
     wide(&raw mut y as *mut u16, 64, &raw mut tmp as *mut i8);
     wide(
         &raw mut name as *mut u16,
@@ -788,7 +822,7 @@ pub unsafe extern "C" fn status() {
     wide(
         &raw mut typed as *mut u16,
         96,
-        &raw mut app.typed as *mut i8,
+        app().typed.as_ptr().cast::<i8>(),
     );
     let mut hint: *mut u16 = if (walker_locked() as i32) != 0 {
         wide_ptr!("W A S D or arrows to walk, Shift to run, Esc to release the mouse")
@@ -796,49 +830,49 @@ pub unsafe extern "C" fn status() {
         (if (walker_view() as i32) != 0 {
             wide_ptr!("W A S D or arrows to walk, Shift to run. Click to capture the mouse or drag to look")
         } else {
-            (if app.view != PLAN_VIEW {
+            (if app().view.get() != PLAN_VIEW {
                 wide_ptr!("Drag to orbit, middle-drag to pan, wheel to zoom")
             } else {
-                (if app.tool == WALK_PATH {
+                (if app().tool.get() == WALK_PATH {
                     wide_ptr!(
                         "Click path points. Enter to finish, Backspace to undo, Esc to cancel"
                     )
                 } else {
-                    TOOL_NAMES[(app.tool - SELECT_TOOL) as usize]
+                    TOOL_NAMES[(app().tool.get() - SELECT_TOOL) as usize]
                 })
             })
         })
     };
     let mut variant_name: [u16; 256] = [0; 256];
-    if app.tool == BEAM && app.view == PLAN_VIEW {
-        hint = if (app.chain as i32) != 0 {
+    if app().tool.get() == BEAM && app().view.get() == PLAN_VIEW {
+        hint = if (app().chain.get() as i32) != 0 {
             wide_ptr!("Click the other end or type a length and press Enter. Esc cancels")
         } else {
             wide_ptr!("Drag a beam or click both ends. Change its size in Properties")
         };
     }
-    if app.variant != 0 {
+    if app().variant.get() != 0 {
         wide(
             &raw mut variant_name as *mut u16,
             ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            action_name(app.variant),
+            action_name(app().variant.get()),
         );
         hint = &raw mut variant_name as *mut u16;
-        if app.variant >= CURVE_EXT && app.variant <= CURVE_PONY {
-            hint = if (app.bending as i32) != 0 {
+        if app().variant.get() >= CURVE_EXT && app().variant.get() <= CURVE_PONY {
+            hint = if (app().bending.get() as i32) != 0 {
                 wide_ptr!("Click a point on the curved wall")
             } else {
                 wide_ptr!("Drag from the start to the end, then click to bend the wall")
             };
-        } else if app.variant == EL_AUTO_OUTLET {
+        } else if app().variant.get() == EL_AUTO_OUTLET {
             hint = if (layer_locked(c"electrical".as_ptr().cast_mut()) as i32) != 0 {
                 wide_ptr!("Unlock the Electrical layer to place outlets")
             } else {
                 wide_ptr!("Click a room to place outlets along its walls and lights above sinks. Esc ends")
             };
-        } else if app.tool == PLACE
-            && !get(app.item, c"electrical".as_ptr().cast_mut()).is_null()
-            && (layer_locked(text(app.item, c"layer".as_ptr().cast_mut())) as i32) != 0
+        } else if app().tool.get() == PLACE
+            && !get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null()
+            && (layer_locked(text(app().item.get(), c"layer".as_ptr().cast_mut())) as i32) != 0
         {
             hint = wide_ptr!("Unlock the device layer before placing electrical items");
         } else if corner_tool() {
@@ -847,62 +881,63 @@ pub unsafe extern "C" fn status() {
             } else {
                 wide_ptr!("Click where two wall faces meet. Choose the inside or outside corner. Esc ends")
             };
-        } else if app.variant == MOLD_REPLACE {
-            hint = if app.view == PLAN_VIEW {
+        } else if app().variant.get() == MOLD_REPLACE {
+            hint = if app().view.get() == PLAN_VIEW {
                 wide_ptr!("Click a room or molding path to replace matching profiles. Shift-click to choose one. Esc ends")
             } else {
                 wide_ptr!("Click a molding to replace its profile. Esc ends")
             };
-        } else if app.variant == FRAME_REF {
+        } else if app().variant.get() == FRAME_REF {
             hint = wide_ptr!("Click to set the framing reference point");
-        } else if app.variant == CAM_PLACE {
+        } else if app().variant.get() == CAM_PLACE {
             hint = wide_ptr!("Drag from the camera to the focal point. Shift allows any angle");
-        } else if app.variant == CAM_SECTION {
+        } else if app().variant.get() == CAM_SECTION {
             hint = wide_ptr!("Drag along the cut line. Shift allows any angle");
-        } else if app.variant == CAM_BACK_CLIP {
+        } else if app().variant.get() == CAM_BACK_CLIP {
             hint = wide_ptr!("Drag from the cut to the back limit of the view");
-        } else if app.variant == CAM_WALL {
+        } else if app().variant.get() == CAM_WALL {
             hint = wide_ptr!("Click inside a room near a wall, or drag toward the wall to show");
         } else if frame_tool() {
-            hint = if (app.chain as i32) != 0 || app.drag == 1 {
+            hint = if (app().chain.get() as i32) != 0 || app().drag.get() == 1 {
                 wide_ptr!("Click the end or type a length and press Enter. Ctrl allows any angle. Esc cancels")
             } else {
                 wide_ptr!("Click both ends or drag to draw a framing member or line")
             };
-        } else if app.variant == GABLE_LINE {
+        } else if app().variant.get() == GABLE_LINE {
             hint = if (plane_pending() as i32) != 0 {
                 wide_ptr!("Click the end of the gable line. Ctrl allows any angle. Esc cancels")
             } else {
                 wide_ptr!("Click both ends or drag a line outside an exterior wall")
             };
-        } else if app.variant == ROOF_PLANE || app.variant == CEILING_PLANE {
-            hint = if !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null() {
+        } else if app().variant.get() == ROOF_PLANE || app().variant.get() == CEILING_PLANE {
+            hint = if !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null() {
                 wide_ptr!("Click on the uphill side to set the depth of the plane")
             } else {
-                (if !get(app.tool_options, c"firstPt".as_ptr().cast_mut()).is_null() {
+                (if !get(app().tool_options.get(), c"firstPt".as_ptr().cast_mut()).is_null() {
                     wide_ptr!("Click the end of the baseline")
                 } else {
                     wide_ptr!("Click or drag the baseline, then click on the uphill side")
                 })
             };
-        } else if app.variant == ROOF_JOIN_TOOL || app.variant == JOIN_ROOFS {
-            hint = if (flag(app.tool_options, c"selected".as_ptr().cast_mut()) as i32) != 0 {
+        } else if app().variant.get() == ROOF_JOIN_TOOL || app().variant.get() == JOIN_ROOFS {
+            hint = if (flag(app().tool_options.get(), c"selected".as_ptr().cast_mut()) as i32) != 0
+            {
                 wide_ptr!("Click inside the other roof plane near the edge to join. Esc cancels")
             } else {
-                (if !get(app.tool_options, c"first".as_ptr().cast_mut()).is_null() {
+                (if !get(app().tool_options.get(), c"first".as_ptr().cast_mut()).is_null() {
                     wide_ptr!("Click the edge of the second plane to join")
                 } else {
                     wide_ptr!("Click an edge on the first roof plane")
                 })
             };
         } else if run_drawing() {
-            hint = if !app.sketch.is_null() {
+            hint = if !app().sketch.get().is_null() {
                 wide_ptr!("Click or type a length. Shift for 45 degrees, Ctrl for any angle. Esc finishes")
             } else {
                 wide_ptr!("Click or drag to start a run. Click a matching end to continue it")
             };
         } else if site_sketch() {
-            hint = if app.sketch.is_null() {
+            hint = if app().sketch.get().is_null() {
                 wide_ptr!("Click points or drag a section. Hold Ctrl for any angle")
             } else {
                 (if (site_closes() as i32) != 0 {
@@ -913,29 +948,29 @@ pub unsafe extern "C" fn status() {
                     )
                 })
             };
-        } else if site_shape_tool(app.variant) {
+        } else if site_shape_tool(app().variant.get()) {
             hint = wide_ptr!("Click for a default size or drag between opposite corners");
-        } else if !app.sketch.is_null() {
-            hint = if (app.sketch_closed as i32) != 0 {
+        } else if !app().sketch.get().is_null() {
+            hint = if (app().sketch_closed.get() as i32) != 0 {
                 wide_ptr!("Click corners or drag a rectangle. Enter to close, Backspace to undo, Esc to cancel")
             } else {
                 wide_ptr!("Click points. Enter to finish, Backspace to undo, Esc to cancel")
             };
-        } else if app.variant == WALL_REGION {
+        } else if app().variant.get() == WALL_REGION {
             hint = wide_ptr!("Click a wall face to cover it or drag along the wall to add a band");
         }
     }
-    if app.view == PLAN_VIEW && !cad_hint().is_null() {
+    if app().view.get() == PLAN_VIEW && !cad_hint().is_null() {
         hint = cad_hint();
     }
-    if app.view == PLAN_VIEW && app.tool == STAIR {
-        hint = if app.stair_kind == 7 {
+    if app().view.get() == PLAN_VIEW && app().tool.get() == STAIR {
+        hint = if app().stair_kind.get() == 7 {
             wide_ptr!("Click for a square landing or drag opposite corners. R rotates")
         } else {
-            (if app.variant == STAIR_KIND {
+            (if app().variant.get() == STAIR_KIND {
                 wide_ptr!("Click near a landing to climb to it. R rotates, Ctrl skips alignment")
             } else {
-                (if app.stair_kind == 0 || app.stair_kind == 6 {
+                (if app().stair_kind.get() == 0 || app().stair_kind.get() == 6 {
                     wide_ptr!(
                         "Click or drag a run. R rotates, Alt draws down, Ctrl skips alignment"
                     )
@@ -945,77 +980,77 @@ pub unsafe extern "C" fn status() {
             })
         };
     }
-    if app.view == PLAN_VIEW && (dim_tool(app.variant) as i32) != 0 {
+    if app().view.get() == PLAN_VIEW && (dim_tool(app().variant.get()) as i32) != 0 {
         let detail: *mut u16 = dim_hint();
         if !detail.is_null() {
             hint = detail;
         }
     }
-    if app.view == PLAN_VIEW
-        && app.tool == SELECT_TOOL
+    if app().view.get() == PLAN_VIEW
+        && app().tool.get() == SELECT_TOOL
         && selection_count() == 1
-        && !get(app.sel, c"a".as_ptr().cast_mut()).is_null()
+        && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
         && strcmp(
-            entity_group(plan(), app.sel),
+            entity_group(plan(), app().sel.get()),
             c"dimensions".as_ptr().cast_mut(),
         ) == 0
         && !is(
-            app.sel,
+            app().sel.get(),
             c"kind".as_ptr().cast_mut(),
             c"angular".as_ptr().cast_mut(),
         )
     {
-        hint = if (app.dim_extensions as i32) != 0 {
+        hint = if (app().dim_extensions.get() as i32) != 0 {
             wide_ptr!("Drag the ends of extension lines. Double-click the dimension for exact lengths. Edit Extensions exits this mode")
         } else {
             wide_ptr!("Drag a circle to rotate a label, a diamond at either end to extend, or the + to add a point")
         };
     }
-    if app.variant == WALK_KEY_ADD {
+    if app().variant.get() == WALK_KEY_ADD {
         hint = wide_ptr!("Click the path to add a key frame. Ctrl+E edits the selected frame");
     }
-    if app.variant == WALK_KEY_DELETE {
+    if app().variant.get() == WALK_KEY_DELETE {
         hint = wide_ptr!("Click a key frame on the selected path to remove it");
     }
     if walk_playing() {
         hint = wide_ptr!("Playing walkthrough. Press Esc to stop");
     }
-    if app.variant == CAM_WALL {
+    if app().variant.get() == CAM_WALL {
         hint = wide_ptr!("Click in a room near a wall or drag toward it");
     }
-    if app.variant == CAM_PLACE {
+    if app().variant.get() == CAM_PLACE {
         hint = wide_ptr!("Drag from the camera to its target");
     }
-    if app.variant == SUN_ANGLE {
+    if app().variant.get() == SUN_ANGLE {
         hint = wide_ptr!("Click to place a Sun Angle arrow");
     }
-    if app.variant == CAM_SECTION {
+    if app().variant.get() == CAM_SECTION {
         hint = wide_ptr!("Drag along the cut line");
     }
-    if app.variant == CAM_BACK_CLIP {
+    if app().variant.get() == CAM_BACK_CLIP {
         hint = wide_ptr!("Drag from the cut line to the back of the section");
     }
-    if app.view != PLAN_VIEW {
-        if app.mouse_nav == R_ROTATE {
+    if app().view.get() != PLAN_VIEW {
+        if app().mouse_nav.get() == R_ROTATE {
             hint =
                 wide_ptr!("Drag left or right to rotate the backdrop. Esc returns to the camera.");
-        } else if solar_drag(app.mouse_nav) {
-            hint = if app.mouse_nav == MOON_MOVE {
+        } else if solar_drag(app().mouse_nav.get()) {
+            hint = if app().mouse_nav.get() == MOON_MOVE {
                 wide_ptr!("Drag or Ctrl+click to place the moon. Esc returns to the camera.")
             } else {
                 wide_ptr!("Drag or Ctrl+click to place the sun. Esc returns to the camera.")
             };
-        } else if app.click_nav == NAV_CENTER {
+        } else if app().click_nav.get() == NAV_CENTER {
             hint = wide_ptr!("Click a surface to center the camera");
-        } else if app.click_nav == NAV_FOCUS {
+        } else if app().click_nav.get() == NAV_FOCUS {
             hint = wide_ptr!("Click an object to fill the view");
-        } else if app.spin != 0.0 {
+        } else if app().spin.get() != 0.0 {
             hint = wide_ptr!("Press Esc to stop spinning");
-        } else if app.mouse_nav == NAV_PAN {
+        } else if app().mouse_nav.get() == NAV_PAN {
             hint = wide_ptr!("Drag to pan, wheel to zoom");
-        } else if app.mouse_nav == NAV_DOLLY {
+        } else if app().mouse_nav.get() == NAV_DOLLY {
             hint = wide_ptr!("Drag to move and turn, right-drag to tilt");
-        } else if app.mouse_nav == NAV_TILT {
+        } else if app().mouse_nav.get() == NAV_TILT {
             hint = wide_ptr!("Drag to look, right-drag to orbit");
         }
     }
@@ -1026,29 +1061,29 @@ pub unsafe extern "C" fn status() {
             wide_ptr!("Drag or click two points in the section. Shift for any angle. Esc to finish")
         };
     }
-    if app.copy_mode != 0 {
-        hint = if app.copy_mode == MULTIPLE_COPY {
+    if app().copy_mode.get() != 0 {
+        hint = if app().copy_mode.get() == MULTIPLE_COPY {
             wide_ptr!("Drag to place each copy. Esc finishes")
         } else {
             wide_ptr!("Drag the selection to place a copy. Esc cancels")
         };
     }
-    if app.edit_mode != 0 {
+    if app().edit_mode.get() != 0 {
         hint = edit_hint();
     }
     let mut wall_hint: [u16; 256] = [0; 256];
-    if app.variant == DRAW_RAILING && app.view == PLAN_VIEW {
+    if app().variant.get() == DRAW_RAILING && app().view.get() == PLAN_VIEW {
         hint =
             wide_ptr!("Click to start a railing. Click each corner or type a length. Esc finishes");
     }
-    if (app.view == PLAN_VIEW
-        && app.tool >= EXTERIOR
-        && app.tool <= FOUNDATION
-        && (app.drag == 1 || (app.chain as i32) != 0)
-        && app.variant != WALL_REGION)
+    if (app().view.get() == PLAN_VIEW
+        && app().tool.get() >= EXTERIOR
+        && app().tool.get() <= FOUNDATION
+        && (app().drag.get() == 1 || (app().chain.get() as i32) != 0)
+        && app().variant.get() != WALL_REGION)
     {
-        let a: V = app.start;
-        let b: V = app.end;
+        let a: V = app().start.get();
+        let b: V = app().end.get();
         if dist(a, b) > 0.001f64 {
             let mut len: [i8; 64] = [0; 64];
             plan_length(&raw mut len as *mut i8, dist(a, b), plan());
@@ -1066,18 +1101,22 @@ pub unsafe extern "C" fn status() {
                 screen_angle(a, b),
             );
             hint = &raw mut wall_hint as *mut u16;
-        } else if app.chain {
+        } else if app().chain.get() {
             hint =
                 wide_ptr!("Click the next corner or enter a length. Double-click or Esc finishes");
         }
     }
     let mut selection: [u16; 256] = [0; 256];
-    if app.tool == STAIR && app.stair_kind != 0 {
+    if app().tool.get() == STAIR && app().stair_kind.get() != 0 {
         swprintf(
             &raw mut selection as *mut u16,
             (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
             wide_ptr!("(%hs)"),
-            stair_types[app.stair_kind as usize],
+            stair_types
+                .get(app().stair_kind.get() as usize)
+                .unwrap_or(&stair_types[0])
+                .text()
+                .as_ptr(),
         );
     } else if selection_count() > 1 {
         swprintf(
@@ -1086,12 +1125,12 @@ pub unsafe extern "C" fn status() {
             wide_ptr!("%d selected"),
             selection_count(),
         );
-    } else if app.tool == PAINT_TOOL {
+    } else if app().tool.get() == PAINT_TOOL {
         let m: *mut Json = paint_current();
-        let state: *mut Json = get(app.prefs, c"materials".as_ptr().cast_mut());
+        let state: *mut Json = get(app().prefs.get(), c"materials".as_ptr().cast_mut());
         let scope: *mut i8 = text(
             state,
-            if app.variant == PAINT_EDIT {
+            if app().variant.get() == PAINT_EDIT {
                 c"adjustScope".as_ptr().cast_mut()
             } else {
                 c"scope".as_ptr().cast_mut()
@@ -1115,17 +1154,17 @@ pub unsafe extern "C" fn status() {
             if (*scope as i32) != 0 {
                 scope
             } else {
-                (if app.variant == PAINT_EDIT {
+                (if app().variant.get() == PAINT_EDIT {
                     c"plan".as_ptr().cast_mut()
                 } else {
                     c"component".as_ptr().cast_mut()
                 })
             },
         );
-        hint = if app.variant == PAINT_PICK {
+        hint = if app().variant.get() == PAINT_PICK {
             wide_ptr!("Click a surface to sample its material")
         } else {
-            (if app.variant == PAINT_EDIT {
+            (if app().variant.get() == PAINT_EDIT {
                 wide_ptr!("Click to edit a material")
             } else {
                 wide_ptr!("Click to paint. Alt+click to sample")
@@ -1139,19 +1178,19 @@ pub unsafe extern "C" fn status() {
             );
             hint = &raw mut variant_name as *mut u16;
         }
-    } else if app.tool == PLACE {
+    } else if app().tool.get() == PLACE {
         wide(
             &raw mut selection as *mut u16,
             256,
-            text(app.item, c"name".as_ptr().cast_mut()),
+            text(app().item.get(), c"name".as_ptr().cast_mut()),
         );
-    } else if !app.style.is_null() {
+    } else if !app().style.get().is_null() {
         wide(
             &raw mut selection as *mut u16,
             256,
-            text(app.style, c"label".as_ptr().cast_mut()),
+            text(app().style.get(), c"label".as_ptr().cast_mut()),
         );
-    } else if app.faces.limited {
+    } else if app().faces.get().limited {
         wcscpy(
             &raw mut selection as *mut u16,
             wide_ptr!("Room detection limit reached"),
@@ -1172,7 +1211,7 @@ pub unsafe extern "C" fn status() {
             wide_ptr!(" %ls"),
             hint,
         );
-    } else if app.view == PLAN_VIEW {
+    } else if app().view.get() == PLAN_VIEW {
         swprintf(
             &raw mut out as *mut u16,
             (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
@@ -1180,8 +1219,8 @@ pub unsafe extern "C" fn status() {
             hint,
             &raw mut selection as *mut u16,
             &raw mut typed as *mut u16,
-            app.faces.n,
-            if app.faces.n == 1 {
+            app().faces.get().n,
+            if app().faces.get().n == 1 {
                 wide_ptr!("")
             } else {
                 wide_ptr!("s")
@@ -1211,7 +1250,7 @@ unsafe fn plan_command_checks(menu: *mut c_void) {
     let terrain: bool = !t.is_null() && !item_locked(t);
     let clear: bool = (terrain as i32) != 0 && !flag(t, c"cleared".as_ptr().cast_mut());
     let drawing: bool = workspace_active().is_null();
-    let flat: bool = (drawing as i32) != 0 && app.view == PLAN_VIEW;
+    let flat: bool = (drawing as i32) != 0 && app().view.get() == PLAN_VIEW;
     let rooms: bool = (drawing as i32) != 0 && (can_trim_rooms() as i32) != 0;
     let trim: bool = !layer_locked(c"corner-trim".as_ptr().cast_mut());
     let mut flip: bool = false;
@@ -1243,11 +1282,11 @@ unsafe fn plan_command_checks(menu: *mut c_void) {
         },
         WindowsRecord506 {
             cmd: SWAP_UP,
-            available: can_exchange_levels(p, app.level, app.level + 1),
+            available: can_exchange_levels(p, app().level.get(), app().level.get() + 1),
         },
         WindowsRecord506 {
             cmd: SWAP_DOWN,
-            available: can_exchange_levels(p, app.level, app.level - 1),
+            available: can_exchange_levels(p, app().level.get(), app().level.get() - 1),
         },
         WindowsRecord506 {
             cmd: REVERSE_WALL,
@@ -1267,16 +1306,16 @@ unsafe fn plan_command_checks(menu: *mut c_void) {
         },
         WindowsRecord506 {
             cmd: ZOOM_SELECTION,
-            available: (flat as i32) != 0 && !app.sel.is_null(),
+            available: (flat as i32) != 0 && !app().sel.get().is_null(),
         },
         WindowsRecord506 {
             cmd: ZOOM_BACK,
-            available: app.zoom_count > 0,
+            available: app().zoom_count.get() > 0,
         },
         WindowsRecord506 {
             cmd: SPEC,
             available: (drawing as i32) != 0
-                && (!app.sel.is_null() || (section_selected() as i32) != 0),
+                && (!app().sel.get().is_null() || (section_selected() as i32) != 0),
         },
         WindowsRecord506 {
             cmd: EL_AUTO_LIGHT,
@@ -1367,13 +1406,13 @@ pub unsafe extern "C" fn update_ui() {
     if visiting_specs() {
         return;
     }
-    status_selection();
-    let before: bool = app.sync;
-    app.sync = true;
+    SELECTION_LAYER.set(selection_layer());
+    let before: bool = app().sync.get();
+    app().sync.set(true);
     let mut title: [u16; 1024] = [0; 1024];
     view_sync();
     view_title(&raw mut title as *mut u16);
-    SetWindowTextW(app.main, &raw mut title as *mut u16);
+    SetWindowTextW(app().main.get(), &raw mut title as *mut u16);
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
     let mut commands: [i32; 9] = [
         UNDO,
@@ -1387,17 +1426,18 @@ pub unsafe extern "C" fn update_ui() {
         ROTATE_ITEM,
     ];
     let mut enabled: [bool; 9] = [
-        app.doc.current > 0,
-        app.doc.current < app.doc.last,
+        app().doc.get().current > 0,
+        app().doc.get().current < app().doc.get().last,
         can_copy_items(CUT),
         can_copy_items(COPY_ITEM),
-        (app.sel != (null_mut::<c_void>() as *mut Json) || (section_selected() as i32) != 0),
-        (app.clipboard != (null_mut::<c_void>() as *mut Json)),
-        app.level + 1 < count(levels),
-        app.level > 0,
+        (app().sel.get() != (null_mut::<c_void>() as *mut Json)
+            || (section_selected() as i32) != 0),
+        (app().clipboard.get() != (null_mut::<c_void>() as *mut Json)),
+        app().level.get() + 1 < count(levels),
+        app().level.get() > 0,
         can_rotate_items(),
     ];
-    let m: *mut c_void = GetMenu(app.main);
+    let m: *mut c_void = GetMenu(app().main.get());
     plan_command_checks(m);
     EnableMenuItem(
         m,
@@ -1473,27 +1513,31 @@ pub unsafe extern "C" fn update_ui() {
     let mut checks: [WindowsRecord581; 21] = [
         WindowsRecord581 {
             cmd: TOGGLE_TOOLBARS,
-            checked: option(app.prefs, c"showToolbars".as_ptr().cast_mut(), true),
+            checked: option(app().prefs.get(), c"showToolbars".as_ptr().cast_mut(), true),
         },
         WindowsRecord581 {
             cmd: TOGGLE_STATUS,
-            checked: option(app.prefs, c"showStatusBar".as_ptr().cast_mut(), true),
+            checked: option(
+                app().prefs.get(),
+                c"showStatusBar".as_ptr().cast_mut(),
+                true,
+            ),
         },
         WindowsRecord581 {
             cmd: SHOW_LINE_WEIGHTS,
-            checked: !app.thin_lines,
+            checked: !app().thin_lines.get(),
         },
         WindowsRecord581 {
             cmd: GRID_SNAPS,
-            checked: option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true),
+            checked: option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true),
         },
         WindowsRecord581 {
             cmd: OBJECT_SNAPS,
-            checked: option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true),
+            checked: option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true),
         },
         WindowsRecord581 {
             cmd: EL_AUTO_OUTLET,
-            checked: app.variant == EL_AUTO_OUTLET,
+            checked: app().variant.get() == EL_AUTO_OUTLET,
         },
         WindowsRecord581 {
             cmd: CAM_VR,
@@ -1501,7 +1545,7 @@ pub unsafe extern "C" fn update_ui() {
         },
         WindowsRecord581 {
             cmd: SHOW_FRAME,
-            checked: app.view == FRAME_VIEW
+            checked: app().view.get() == FRAME_VIEW
                 || (visible(plan(), c"framing".as_ptr().cast_mut(), true) as i32) != 0,
         },
         WindowsRecord581 {
@@ -1514,51 +1558,51 @@ pub unsafe extern "C" fn update_ui() {
         },
         WindowsRecord581 {
             cmd: FRAME_VIEW,
-            checked: app.view == FRAME_VIEW && !orthographic_view(),
+            checked: app().view.get() == FRAME_VIEW && !orthographic_view(),
         },
         WindowsRecord581 {
             cmd: FRAME_ORTHO,
-            checked: app.view == FRAME_VIEW && (orthographic_view() as i32) != 0,
+            checked: app().view.get() == FRAME_VIEW && (orthographic_view() as i32) != 0,
         },
         WindowsRecord581 {
             cmd: ANGLE_SNAPS,
-            checked: option(app.prefs, c"angleSnaps".as_ptr().cast_mut(), true),
+            checked: option(app().prefs.get(), c"angleSnaps".as_ptr().cast_mut(), true),
         },
         WindowsRecord581 {
             cmd: SPLIT_VIEW,
-            checked: app.tiled,
+            checked: app().tiled.get(),
         },
         WindowsRecord581 {
             cmd: CAM_BAR,
-            checked: option(app.prefs, c"cameraBar".as_ptr().cast_mut(), true),
+            checked: option(app().prefs.get(), c"cameraBar".as_ptr().cast_mut(), true),
         },
         WindowsRecord581 {
             cmd: AXES_FLOAT,
-            checked: option(app.prefs, c"axesFloating".as_ptr().cast_mut(), true),
+            checked: option(app().prefs.get(), c"axesFloating".as_ptr().cast_mut(), true),
         },
         WindowsRecord581 {
             cmd: AXES_FIXED,
-            checked: flag(app.prefs, c"axesFixed".as_ptr().cast_mut()),
+            checked: flag(app().prefs.get(), c"axesFixed".as_ptr().cast_mut()),
         },
         WindowsRecord581 {
             cmd: AXES_ORIGIN,
-            checked: flag(app.prefs, c"axesOrigin".as_ptr().cast_mut()),
+            checked: flag(app().prefs.get(), c"axesOrigin".as_ptr().cast_mut()),
         },
         WindowsRecord581 {
             cmd: NAV_SPIN,
-            checked: app.spin != 0.0f64,
+            checked: app().spin.get() != 0.0f64,
         },
         WindowsRecord581 {
             cmd: SHOW_ABOVE,
-            checked: !app.hide_above,
+            checked: !app().hide_above.get(),
         },
         WindowsRecord581 {
             cmd: CROSSHAIRS,
-            checked: app.crosshairs,
+            checked: app().crosshairs.get(),
         },
         WindowsRecord581 {
             cmd: COLOR_MODE,
-            checked: app.monochrome,
+            checked: app().monochrome.get(),
         },
     ];
     {
@@ -1618,7 +1662,11 @@ pub unsafe extern "C" fn update_ui() {
     EnableMenuItem(
         m,
         CAD_CLEAR_POINTS as u32,
-        (0 | (if count(app.cad_points) != 0 { 0 } else { 1 })) as u32,
+        (0 | (if count(app().cad_points.get()) != 0 {
+            0
+        } else {
+            1
+        })) as u32,
     );
     EnableMenuItem(
         m,
@@ -1669,30 +1717,30 @@ pub unsafe extern "C" fn update_ui() {
         (0 | (if (walk_playing() as i32) != 0 { 0 } else { 1 })) as u32,
     );
     let mut camera_name: [u16; 256] = [0; 256];
-    let active: i32 = if app.view == PLAN_VIEW {
-        app.tiled_view
+    let active: i32 = if app().view.get() == PLAN_VIEW {
+        app().tiled_view.get()
     } else {
-        app.view
+        app().view.get()
     };
     if active == WALK_VIEW
-        && app.view == WALK_VIEW
+        && app().view.get() == WALK_VIEW
         && !walker_view()
-        && (*text(app.lens, c"name".as_ptr().cast_mut())) == 0
+        && (*text(app().lens.get(), c"name".as_ptr().cast_mut())) == 0
     {
         wcscpy(&raw mut camera_name as *mut u16, wide_ptr!("Full Camera"));
-    } else if (*text(app.lens, c"name".as_ptr().cast_mut())) != 0 {
+    } else if (*text(app().lens.get(), c"name".as_ptr().cast_mut())) != 0 {
         wide(
             &raw mut camera_name as *mut u16,
             ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            text(app.lens, c"name".as_ptr().cast_mut()),
+            text(app().lens.get(), c"name".as_ptr().cast_mut()),
         );
-    } else if !app.lens.is_null()
+    } else if !app().lens.get().is_null()
         && (active == FRAME_VIEW || active == FLOOR_VIEW || active == ISO_VIEW)
     {
         wide(
             &raw mut camera_name as *mut u16,
             ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            camera_type_name(app.lens),
+            camera_type_name(app().lens.get()),
         );
     } else {
         wcscpy(
@@ -1704,7 +1752,7 @@ pub unsafe extern "C" fn update_ui() {
             }) as usize],
         );
     }
-    SetWindowTextW(app.camera_title, &raw mut camera_name as *mut u16);
+    SetWindowTextW(app().camera_title.get(), &raw mut camera_name as *mut u16);
     camera_checks(m);
     render_checks(m);
     let arrow: bool = solar_selection(false);
@@ -1723,12 +1771,12 @@ pub unsafe extern "C" fn update_ui() {
         })) as u32,
     );
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 2) as u32,
         NAV_SPIN as u64,
-        ((app.spin != 0.0f64) as i32) as i64,
+        ((app().spin.get() != 0.0f64) as i32) as i64,
     );
-    let paintState: *mut Json = get(app.prefs, c"materials".as_ptr().cast_mut());
+    let paintState: *mut Json = get(app().prefs.get(), c"materials".as_ptr().cast_mut());
     CheckMenuItem(
         m,
         MAT_MATCH as u32,
@@ -1756,14 +1804,14 @@ pub unsafe extern "C" fn update_ui() {
     ];
     let mut scope: *mut i8 = text(
         paintState,
-        if app.variant == PAINT_EDIT {
+        if app().variant.get() == PAINT_EDIT {
             c"adjustScope".as_ptr().cast_mut()
         } else {
             c"scope".as_ptr().cast_mut()
         },
     );
     if (*scope) == 0 {
-        scope = if app.variant == PAINT_EDIT {
+        scope = if app().variant.get() == PAINT_EDIT {
             c"plan".as_ptr().cast_mut()
         } else {
             c"component".as_ptr().cast_mut()
@@ -1819,12 +1867,16 @@ pub unsafe extern "C" fn update_ui() {
     CheckMenuItem(
         m,
         MEP_XRAY as u32,
-        (if (app.mep_xray as i32) != 0 { 8 } else { 0 }) as u32,
+        (if (app().mep_xray.get() as i32) != 0 {
+            8
+        } else {
+            0
+        }) as u32,
     );
     CheckMenuItem(
         m,
         EL_MASTER as u32,
-        (if (interior_lights(plan(), app.view) as i32) != 0 {
+        (if (interior_lights(plan(), app().view.get()) as i32) != 0 {
             8
         } else {
             0
@@ -1833,7 +1885,11 @@ pub unsafe extern "C" fn update_ui() {
     CheckMenuItem(
         m,
         STAIR_DOWN as u32,
-        (if (app.stair_down as i32) != 0 { 8 } else { 0 }) as u32,
+        (if (app().stair_down.get() as i32) != 0 {
+            8
+        } else {
+            0
+        }) as u32,
     );
     let foundation: *mut Json = get(plan(), c"foundation".as_ptr().cast_mut());
     let built: bool =
@@ -1887,12 +1943,12 @@ pub unsafe extern "C" fn update_ui() {
     CheckMenuItem(
         m,
         GRID as u32,
-        (if (app.grid as i32) != 0 { 8 } else { 0 }) as u32,
+        (if (app().grid.get() as i32) != 0 { 8 } else { 0 }) as u32,
     );
     CheckMenuItem(
         m,
         LY_OUTLINE as u32,
-        (if (flag(app.prefs, c"layoutDrawingSheet".as_ptr().cast_mut()) as i32) != 0 {
+        (if (flag(app().prefs.get(), c"layoutDrawingSheet".as_ptr().cast_mut()) as i32) != 0 {
             8
         } else {
             0
@@ -1901,12 +1957,22 @@ pub unsafe extern "C" fn update_ui() {
     CheckMenuItem(
         m,
         SHOW_GHOST as u32,
-        (if (app.ghost as i32) != 0 { 8 } else { 0 }) as u32,
+        (if (app().ghost.get() as i32) != 0 {
+            8
+        } else {
+            0
+        }) as u32,
     );
     CheckMenuItem(
         m,
         DIM_TEMP as u32,
-        (if (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0 {
+        (if (option(
+            app().prefs.get(),
+            c"temporaryDimensions".as_ptr().cast_mut(),
+            true,
+        ) as i32)
+            != 0
+        {
             8
         } else {
             0
@@ -1915,7 +1981,7 @@ pub unsafe extern "C" fn update_ui() {
     CheckMenuItem(
         m,
         TOGGLE_SIDE as u32,
-        (if (app.side as i32) != 0 { 8 } else { 0 }) as u32,
+        (if (app().side.get() as i32) != 0 { 8 } else { 0 }) as u32,
     );
     {
         let mut i: i32 = 0;
@@ -1930,7 +1996,7 @@ pub unsafe extern "C" fn update_ui() {
     }
     dock_check(m);
     tools_refresh();
-    app.sync = before;
+    app().sync.set(before);
     if !before {
         dock_refresh(false);
     }
@@ -1944,26 +2010,26 @@ pub unsafe extern "C" fn refresh() {
     sync_plan_display();
     clear_paint_hover();
     clear_room_references();
-    if !selected(app.picked_owner) {
-        app.picked_owner = null_mut::<Json>();
+    if !selected(app().picked_owner.get()) {
+        app().picked_owner.set(null_mut::<Json>());
     }
-    app.level = clamp(
-        app.level as f64,
+    app().level.set(clamp(
+        app().level.get() as f64,
         0.0f64,
         (count(get(plan(), c"levels".as_ptr().cast_mut())) - 1) as f64,
-    ) as i32;
-    if (*(&raw mut app.reference_level as *mut i8) as i32) != 0
+    ) as i32);
+    if (*(app().reference_level.as_ptr().cast::<i8>()) as i32) != 0
         && find_id(
             get(plan(), c"levels".as_ptr().cast_mut()),
-            &raw mut app.reference_level as *mut i8,
+            app().reference_level.as_ptr().cast::<i8>(),
         )
         .is_null()
     {
-        app.reference_level[0] = 0 as i8;
+        app().reference_level.as_array_of_cells()[0].set(0 as i8);
     }
-    free_faces(&raw mut app.faces);
-    app.faces = detect(plan(), level_id());
-    app.rebuild = true;
+    free_faces(app().faces.as_ptr());
+    app().faces.set(detect(plan(), level_id()));
+    app().rebuild.set(true);
     reset_wiring();
     sync_device_placement();
     view_refresh();
@@ -1975,7 +2041,7 @@ pub unsafe extern "C" fn refresh() {
 unsafe fn confirm_floor_height() -> bool {
     let mut hits: i32 = 0;
     let mut top: f64 = 0.0f64;
-    let index: i32 = raised_floor(&raw mut app.doc, &raw mut top, &raw mut hits);
+    let index: i32 = raised_floor(app().doc.as_ptr(), &raw mut top, &raw mut hits);
     if index < 0 {
         return true;
     }
@@ -2003,7 +2069,7 @@ unsafe fn confirm_floor_height() -> bool {
     );
     swprintf(  &raw mut note  as *mut u16 , (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%d %ls on %ls now %ls into the floor above. Raise %ls so the ceiling below it reaches %ls?\n\nChoose No to keep the floor where it is. Cancel undoes this edit."), hits,  if  hits == 1  { wide_ptr!("wall") } else { wide_ptr!("walls") } ,   &raw mut level  as *mut u16 ,  if  hits == 1  { wide_ptr!("extends") } else { wide_ptr!("extend") } ,   &raw mut name  as *mut u16 ,   &raw mut value  as *mut u16 );
     let answer: i32 = native_prompt(
-        app.main,
+        app().main.get(),
         &raw mut note as *mut u16,
         wide_ptr!("Floor Height"),
         (3 | 32) as u32,
@@ -2032,23 +2098,27 @@ pub unsafe extern "C" fn changed(ok: bool) {
         return;
     }
     if (ok as i32) != 0 && !confirm_floor_height() {
-        travel(&raw mut app.doc, 0);
+        travel(app().doc.as_ptr(), 0);
         select_one(null_mut::<Json>());
         refresh();
         return;
     }
     let active: *mut Json = floor_data();
-    if !ok || !commit_action(&raw mut app.doc, &raw mut app.action as *mut i8) {
+    if !ok || !commit_action(app().doc.as_ptr(), app().action.as_ptr().cast::<i8>()) {
         if !ok {
-            travel(&raw mut app.doc, 0);
+            travel(app().doc.as_ptr(), 0);
         }
         select_one(null_mut::<Json>());
         refresh();
-        notice(if (ok as i32) != 0 && !app.doc.edit_error.is_null() {
-            app.doc.edit_error
-        } else {
-            wide_ptr!("The edit does not fit this plan. Check the dimensions, walls and openings.")
-        });
+        notice(
+            if (ok as i32) != 0 && !app().doc.get().edit_error.is_null() {
+                app().doc.get().edit_error
+            } else {
+                wide_ptr!(
+                    "The edit does not fit this plan. Check the dimensions, walls and openings."
+                )
+            },
+        );
         return;
     }
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
@@ -2056,25 +2126,20 @@ pub unsafe extern "C" fn changed(ok: bool) {
         let mut i: i32 = 0;
         'cycle1: while i < count(levels) {
             if at(levels, i) == active {
-                app.level = i;
+                app().level.set(i);
                 break 'cycle1;
             }
             i += 1;
         }
     }
-    if !app.sel.is_null() && (*entity_group(plan(), app.sel)) == 0 {
+    if !app().sel.get().is_null() && (*entity_group(plan(), app().sel.get())) == 0 {
         select_one(null_mut::<Json>());
     } else {
-        {
-            let mut j: i32 = app.others_count - 1;
-            while j >= 0 {
-                if (*entity_group(plan(), app.others[j as usize])) == 0 {
-                    app.others[j as usize] = app.others[{
-                        app.others_count -= 1;
-                        app.others_count
-                    } as usize];
-                }
-                j -= 1;
+        let editor = app();
+        for j in (0..editor.secondary_count()).rev() {
+            let o = editor.others.as_array_of_cells()[j].get();
+            if *entity_group(plan(), o) == 0 {
+                editor.remove_secondary(j);
             }
         }
     }
@@ -2097,19 +2162,20 @@ pub unsafe extern "C" fn set_tool(command: i32) {
     if !workspace_active().is_null() {
         show_view(PLAN_VIEW);
     }
-    if app.view != PLAN_VIEW
+    if app().view.get() != PLAN_VIEW
         && command != PAINT_TOOL
         && command != SELECT_TOOL
         && !camera_placement(command)
-        && !(command == PLACE && !get(app.item, c"electrical".as_ptr().cast_mut()).is_null())
+        && !(command == PLACE
+            && !get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null())
     {
         show_view(PLAN_VIEW);
     }
     update_ui();
-    SetFocus(if app.view == PLAN_VIEW {
-        app.canvas
+    SetFocus(if app().view.get() == PLAN_VIEW {
+        app().canvas.get()
     } else {
-        app.gl
+        app().gl.get()
     });
     redraw();
 }
@@ -2124,29 +2190,29 @@ pub unsafe extern "C" fn change_floor(index: i32) {
     }
     cancel_drag();
     let old: f64 = num(floor_data(), c"elevation".as_ptr().cast_mut());
-    app.level = index;
-    if app.view == WALK_VIEW && !walk_playing() {
+    app().level.set(index);
+    if app().view.get() == WALK_VIEW && !walk_playing() {
         let delta: f64 = if (walker_view() as i32) != 0 {
-            (walk_base_at(plan(), floor_data(), app.target) - app.walk_base)
+            (walk_base_at(plan(), floor_data(), app().target.get()) - app().walk_base.get())
         } else {
             (num(floor_data(), c"elevation".as_ptr().cast_mut()) - old)
         };
-        app.eye += delta;
-        app.walk_base += delta;
-        setstr(app.lens, c"levelId".as_ptr().cast_mut(), level_id());
-        app.camera_moved = true;
+        app().eye.update(|old| old + (delta));
+        app().walk_base.update(|old| old + (delta));
+        setstr(app().lens.get(), c"levelId".as_ptr().cast_mut(), level_id());
+        app().camera_moved.set(true);
     }
     select_one(null_mut::<Json>());
     refresh();
-    if app.view == FLOOR_VIEW && current_camera().is_null() {
-        setstr(app.lens, c"levelId".as_ptr().cast_mut(), level_id());
+    if app().view.get() == FLOOR_VIEW && current_camera().is_null() {
+        setstr(app().lens.get(), c"levelId".as_ptr().cast_mut(), level_id());
         fit_overview();
         nav_reset();
     }
-    SetFocus(if app.view == PLAN_VIEW {
-        app.canvas
+    SetFocus(if app().view.get() == PLAN_VIEW {
+        app().canvas.get()
     } else {
-        app.gl
+        app().gl.get()
     });
 }
 
@@ -2165,14 +2231,14 @@ unsafe fn save(save_as: bool) -> bool {
     let path: *mut u16 = file_buffer();
     wcscpy(
         path,
-        if (*(&raw mut app.path as *mut u16) as i32) != 0 {
-            (&raw mut app.path as *mut u16)
+        if (*(app().path.as_ptr().cast::<u16>()) as i32) != 0 {
+            (app().path.as_ptr().cast::<u16>())
         } else {
             wide_ptr!("My House.house")
         },
     );
-    if ((save_as as i32) != 0 || (*(&raw mut app.path as *mut u16)) == 0)
-        && !select_file(path, true, wide_ptr!("house"), &raw mut filter as *mut u16)
+    if ((save_as as i32) != 0 || (*(app().path.as_ptr().cast::<u16>())) == 0)
+        && !select_file(path, true, wide_ptr!("house"), filter.as_ptr().cast_mut())
     {
         free(path as *mut c_void);
         return false;
@@ -2186,7 +2252,7 @@ unsafe fn save(save_as: bool) -> bool {
     }
     let result: i32 = save_with_archive(
         path,
-        app.doc.history[app.doc.current as usize].json,
+        app().current_snapshot().map_or(null_mut(), |s| s.json),
         null_mut::<_SYSTEMTIME>(),
     );
     if result == SAVE_ERROR {
@@ -2196,16 +2262,21 @@ unsafe fn save(save_as: bool) -> bool {
         ));
         return false;
     }
-    wcscpy(&raw mut app.path as *mut u16, path);
+    wcscpy(app().path.as_ptr().cast::<u16>(), path);
     preferences_recent(path);
     free(path as *mut c_void);
-    mark_saved(&raw mut app.doc);
+    mark_saved(app().doc.as_ptr());
     recovery_close(true);
     update_ui();
     if result == SAVE_NO_ARCHIVE {
         notice(wide_ptr!("The plan was saved, but Windows could not finish updating its backup. Check the archive folder and available disk space."));
     } else if result == SAVE_ARCHIVE_FULL
-        && (option(app.prefs, c"autoArchiveWarning".as_ptr().cast_mut(), true) as i32) != 0
+        && (option(
+            app().prefs.get(),
+            c"autoArchiveWarning".as_ptr().cast_mut(),
+            true,
+        ) as i32)
+            != 0
     {
         notice(wide_ptr!("The plan was saved. Its archive is at the backup limit. New dated copies replace the oldest ones."));
     }
@@ -2223,11 +2294,11 @@ unsafe fn proceed() -> bool {
     vr_stop();
     walk_stop();
     views_finish();
-    if !dirty(&raw mut app.doc) {
+    if !dirty(app().doc.as_ptr()) {
         return true;
     }
     let answer: i32 = native_prompt(
-        app.main,
+        app().main.get(),
         wide_ptr!("Save changes to the current plan?"),
         wide_ptr!("Open Architect"),
         (3 | 32) as u32,
@@ -2245,34 +2316,40 @@ unsafe fn replace_plan(p: *mut Json, path: *mut u16, recovered: bool) -> bool {
     let converted: bool = (*path as i32) != 0 && num(p, c"version".as_ptr().cast_mut()) == 1.0f64;
     recording_finish();
     cancel_drag();
-    if !load_doc(&raw mut app.doc, p) {
+    if !load_doc(app().doc.as_ptr(), p) {
         notice(wide_ptr!(
             "This file is not a supported Open Architect plan."
         ));
         return false;
     }
     views_init();
-    app.reference_level[0] = 0 as i8;
+    app().reference_level.as_array_of_cells()[0].set(0 as i8);
     reset_sheet_selection();
     clear_plan_pictures();
     clear_camera();
     render_reset();
     dispose_plots();
-    wcscpy(&raw mut app.path as *mut u16, path);
-    app.zoom_count = 0;
-    app.wheel_tick = 0u64;
-    drop(app.cad_points);
-    app.cad_points = null_mut::<Json>();
+    wcscpy(app().path.as_ptr().cast::<u16>(), path);
+    app().zoom_count.set(0);
+    app().wheel_tick.set(0u64);
+    drop(app().cad_points.get());
+    app().cad_points.set(null_mut::<Json>());
     recovery_close(true);
     preferences_apply();
     if !recovered && (*path as i32) != 0 {
         preferences_recent(path);
     }
     if (converted as i32) != 0 || (recovered as i32) != 0 {
-        app.doc.saved = 18446744073709551615u64;
+        {
+            let value = 18446744073709551615u64;
+            app().doc.update(|mut state| {
+                state.saved = value;
+                state
+            });
+        };
     }
     select_one(null_mut::<Json>());
-    app.level = 0;
+    app().level.set(0);
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
@@ -2282,7 +2359,7 @@ unsafe fn replace_plan(p: *mut Json, path: *mut u16, recovered: bool) -> bool {
                 c"kind".as_ptr().cast_mut(),
                 c"floor".as_ptr().cast_mut(),
             ) {
-                app.level = i;
+                app().level.set(i);
                 break 'cycle1;
             }
             i += 1;
@@ -2296,7 +2373,7 @@ unsafe fn replace_plan(p: *mut Json, path: *mut u16, recovered: bool) -> bool {
     redraw();
     if converted {
         SetWindowTextW(
-            app.status,
+            app().status.get(),
             wide_ptr!("Converted an older plan. Save to keep it in the current format."),
         );
     }
@@ -2328,7 +2405,7 @@ unsafe fn open_path(path: *mut u16) -> bool {
             notice(&raw mut summary as *mut u16);
         } else {
             if native_prompt(
-                app.main,
+                app().main.get(),
                 &raw mut summary as *mut u16,
                 wide_ptr!("Import Chief Architect Plan"),
                 (1 | 64) as u32,
@@ -2354,7 +2431,7 @@ unsafe fn open_path(path: *mut u16) -> bool {
             ));
         } else {
             if native_prompt(
-                app.main,
+                app().main.get(),
                 &raw mut summary as *mut u16,
                 wide_ptr!("Import IFC Building"),
                 (1 | 64) as u32,
@@ -2418,9 +2495,12 @@ unsafe extern "C" fn help_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
 
 #[no_mangle]
 pub unsafe extern "C" fn dispatch(cmd: i32) {
+    if !on_editor_thread() || editor_busy() || DESKTOP_PHASE.get() != Phase::Running {
+        return;
+    }
     finish_cost_edit();
     snprintf(
-        &raw mut app.action as *mut i8,
+        app().action.as_ptr().cast::<i8>(),
         size_of::<[i8; 128]>(),
         c"%s".as_ptr().cast_mut(),
         action_name(cmd),
@@ -2436,7 +2516,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
     if section_command(cmd) {
         return;
     }
-    if cmd >= PASTE_HOLD && cmd <= PAN_TOOL && app.view != PLAN_VIEW {
+    if cmd >= PASTE_HOLD && cmd <= PAN_TOOL && app().view.get() != PLAN_VIEW {
         show_view(PLAN_VIEW);
     }
     if (settings_action(cmd) as i32) != 0
@@ -2454,7 +2534,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
             path,
             PATH_CHARS,
             str(at(
-                get(app.prefs, c"recentFiles".as_ptr().cast_mut()),
+                get(app().prefs.get(), c"recentFiles".as_ptr().cast_mut()),
                 cmd - RECENT_PLAN,
             )),
         );
@@ -2466,11 +2546,11 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
     }
     if is_library_command(cmd) {
         let item: *mut Json = at(
-            get(app.lib.data, c"items".as_ptr().cast_mut()),
+            get(app().lib.get().data, c"items".as_ptr().cast_mut()),
             cmd - LIBRARY_ITEM,
         );
         if !item.is_null() {
-            app.item = item;
+            app().item.set(item);
             set_tool(PLACE);
         }
         return;
@@ -2482,7 +2562,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
             {
                 let mut i: i32 = 0;
                 while i < count(levels) {
-                    if at(levels, i) == site && i != app.level {
+                    if at(levels, i) == site && i != app().level.get() {
                         change_floor(i);
                     }
                     i += 1;
@@ -2503,11 +2583,11 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
         install_plan(
             plan_from_template(
                 at(
-                    get(app.lib.data, c"templates".as_ptr().cast_mut()),
+                    get(app().lib.get().data, c"templates".as_ptr().cast_mut()),
                     cmd - TEMPLATES,
                 ),
                 option(
-                    get(app.prefs, c"templates".as_ptr().cast_mut()),
+                    get(app().prefs.get(), c"templates".as_ptr().cast_mut()),
                     c"useMyDefaults".as_ptr().cast_mut(),
                     true,
                 ),
@@ -2519,7 +2599,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
     }
     if cmd >= STYLES && cmd < UNITS_MENU {
         let style: *mut Json = at(
-            get(app.lib.data, c"styles".as_ptr().cast_mut()),
+            get(app().lib.get().data, c"styles".as_ptr().cast_mut()),
             cmd - STYLES,
         );
         set_tool(
@@ -2545,7 +2625,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 })
             },
         );
-        app.style = style;
+        app().style.set(style);
         update_ui();
         status();
         return;
@@ -2612,12 +2692,12 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 return;
             }
             EXIT_APP => {
-                SendMessageW(app.main, 16u32, 0u64, 0i64);
+                SendMessageW(app().main.get(), 16u32, 0u64, 0i64);
                 return;
             }
             UNDO | REDO => {
                 cancel_drag();
-                if travel(&raw mut app.doc, if cmd == UNDO { (-1i32) } else { 1 }) {
+                if travel(app().doc.as_ptr(), if cmd == UNDO { (-1i32) } else { 1 }) {
                     select_one(null_mut::<Json>());
                     refresh();
                 }
@@ -2650,13 +2730,13 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 return;
             }
             ZOOM_BACK => {
-                if app.zoom_count > 0 {
+                if app().zoom_count.get() > 0 {
                     show_view(PLAN_VIEW);
                     previous_zoom();
                 }
             }
             ZOOM_SELECTION => {
-                if !app.sel.is_null() {
+                if !app().sel.get().is_null() {
                     show_view(PLAN_VIEW);
                     zoom_to_selection();
                 }
@@ -2682,15 +2762,15 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 return;
             }
             FIT_MODEL => {
-                if app.view == PLAN_VIEW {
+                if app().view.get() == PLAN_VIEW {
                     show_view(ORBIT_VIEW);
                 }
-                if app.view != PLAN_VIEW {
+                if app().view.get() != PLAN_VIEW {
                     fit_active();
                 }
             }
             FIT | FIT_BUILDING => {
-                if app.view == PLAN_VIEW {
+                if app().view.get() == PLAN_VIEW {
                     remember_zoom();
                     if cmd == FIT_BUILDING {
                         fit_building();
@@ -2702,11 +2782,13 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 }
             }
             ZOOM_IN | ZOOM_OUT => {
-                if app.view == PLAN_VIEW {
+                if app().view.get() == PLAN_VIEW {
                     // Zoom changes only the transform. remember_zoom enables Undo Zoom.
                     remember_zoom();
                     let ratio = if cmd == ZOOM_IN { 1.2 } else { 1.0 / 1.2 };
-                    app.zoom = (app.zoom * ratio).clamp(0.002, 80.0);
+                    app()
+                        .zoom
+                        .set((app().zoom.get() * ratio).clamp(0.002, 80.0));
                     status();
                     redraw();
                     return;
@@ -2718,7 +2800,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                 });
             }
             UP_FLOOR | DOWN_FLOOR => {
-                change_floor(app.level + (if cmd == UP_FLOOR { 1 } else { (-1i32) }));
+                change_floor(app().level.get() + (if cmd == UP_FLOOR { 1 } else { (-1i32) }));
                 return;
             }
             LIBRARY_PANEL | LAYERS_PANEL => {
@@ -2748,9 +2830,9 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
             }
             HELP_KEYS => {
                 if native_dialog(
-                    app.instance,
+                    app().instance.get(),
                     (236u16 as u64) as *mut u16,
-                    app.main,
+                    app().main.get(),
                     help_proc,
                     0i64,
                 ) == 10i64
@@ -2783,15 +2865,19 @@ unsafe fn shortcut(key: i32, repeat: bool) {
     if (alt_graph() as i32) != 0 || key == 229 || ((repeat as i32) != 0 && key == 27) {
         return;
     }
-    if app.view == PLAN_VIEW && (key == 17 || key == 16 || (key == 83 && !ctrl && !alt)) {
+    if app().view.get() == PLAN_VIEW && (key == 17 || key == 16 || (key == 83 && !ctrl && !alt)) {
         if !repeat {
             pointer_modifiers();
         }
-        if key != 83 || app.tool != SELECT_TOOL || app.drag != 0 || (repeat as i32) != 0 {
+        if key != 83
+            || app().tool.get() != SELECT_TOOL
+            || app().drag.get() != 0
+            || (repeat as i32) != 0
+        {
             return;
         }
     }
-    if app.chorded {
+    if app().chorded.get() {
         return;
     }
     if key == 82 && !ctrl && !alt && (rotate_stair_tool(shift) as i32) != 0 {
@@ -2803,7 +2889,7 @@ unsafe fn shortcut(key: i32, repeat: bool) {
     if key == 27 && (vr_stop() as i32) != 0 {
         return;
     }
-    if app.view == PLAN_VIEW
+    if app().view.get() == PLAN_VIEW
         && ((dim_key(key) as i32) != 0
             || (cad_key(key) as i32) != 0
             || (sketch_key(key) as i32) != 0)
@@ -2830,7 +2916,7 @@ unsafe fn shortcut(key: i32, repeat: bool) {
             walk_stop();
             return;
         }
-        if app.variant == WALK_KEY_ADD || app.variant == WALK_KEY_DELETE {
+        if app().variant.get() == WALK_KEY_ADD || app().variant.get() == WALK_KEY_DELETE {
             set_tool(SELECT_TOOL);
             return;
         }
@@ -2846,8 +2932,8 @@ unsafe fn shortcut(key: i32, repeat: bool) {
         }
         return;
     }
-    if ((app.drag == 1 && app.tool != SELECT_TOOL)
-        || (app.chain as i32) != 0
+    if ((app().drag.get() == 1 && app().tool.get() != SELECT_TOOL)
+        || (app().chain.get() as i32) != 0
         || ((cad_length_entry() as i32) != 0
             && !ctrl
             && !alt
@@ -2860,32 +2946,34 @@ unsafe fn shortcut(key: i32, repeat: bool) {
                 || key == 222
                 || key == 190
                 || key == 189
-                || ((*(&raw mut app.typed as *mut i8) as i32) != 0 && (key == 77 || key == 67))))
+                || ((app().typed.get()[0] as i32) != 0 && (key == 77 || key == 67))))
         || (((run_drawing() as i32) != 0 || (site_sketch() as i32) != 0)
-            && !app.sketch.is_null()
+            && !app().sketch.get().is_null()
             && !ctrl
             && !alt))
     {
-        if (key == 9 || (key == 13 && (*(&raw mut app.typed as *mut i8)) == 0))
+        if (key == 9 || (key == 13 && (app().typed.get()[0]) == 0))
             && !ctrl
             && !alt
             && (wall_coordinates() as i32) != 0
         {
             return;
         }
-        if key == 13 && (*(&raw mut app.typed as *mut i8) as i32) != 0 {
+        if key == 13 && (app().typed.get()[0] as i32) != 0 {
             typed_length();
         }
-        if (key == 8 || key == 46) && (*(&raw mut app.typed as *mut i8) as i32) != 0 {
-            app.typed[(strlen(&raw mut app.typed as *mut i8) - 1usize) as usize] = 0 as i8;
+        if (key == 8 || key == 46) && (app().typed.get()[0] as i32) != 0 {
+            app().pop_typed();
         }
-        if key == 32 && (*(&raw mut app.typed as *mut i8)) == 0 && app.drag == 0 {
+        if key == 32 && (app().typed.get()[0]) == 0 && app().drag.get() == 0 {
             set_tool(SELECT_TOOL);
         }
         status();
         return;
     }
-    if (app.drag != 0 && ((gesture_key(key, ctrl, alt) as i32) != 0 || (key >= 37 && key <= 40))) {
+    if (app().drag.get() != 0
+        && ((gesture_key(key, ctrl, alt) as i32) != 0 || (key >= 37 && key <= 40)))
+    {
         return;
     }
     let mapped: i32 = shortcut_command(key, ctrl, shift, alt);
@@ -2904,7 +2992,7 @@ unsafe fn shortcut(key: i32, repeat: bool) {
     }
     if mapped != 0 {
         if !repeat || (hotkey_repeat(mapped) as i32) != 0 {
-            if mapped != ADD_BREAK || !app.sel.is_null() {
+            if mapped != ADD_BREAK || !app().sel.get().is_null() {
                 dispatch(mapped);
             }
         }
@@ -2913,27 +3001,27 @@ unsafe fn shortcut(key: i32, repeat: bool) {
     if (ctrl as i32) != 0 || (alt as i32) != 0 {
         return;
     }
-    if app.view != PLAN_VIEW {
-        if key >= 37 && key <= 40 && !app.sel.is_null() {
+    if app().view.get() != PLAN_VIEW {
+        if key >= 37 && key <= 40 && !app().sel.get().is_null() {
             edit_command(key);
         } else if (key >= 37 && key <= 40) || key == 87 || key == 83 || key == 65 {
             move_camera(key);
         }
         return;
     }
-    if key == 8 && !repeat && !app.sel.is_null() {
+    if key == 8 && !repeat && !app().sel.get().is_null() {
         dispatch(DELETE_ITEM);
         return;
     }
     if key == 82
         && (is(
-            app.prefs,
+            app().prefs.get(),
             c"hotkeyPreset".as_ptr().cast_mut(),
             c"classic".as_ptr().cast_mut(),
         ) as i32)
             != 0
     {
-        if !repeat && !rotate_placement(shift) && !app.sel.is_null() {
+        if !repeat && !rotate_placement(shift) && !app().sel.get().is_null() {
             changed(apply_transform(
                 v(0.0f64, 0.0f64),
                 if (shift as i32) != 0 {
@@ -2958,15 +3046,15 @@ unsafe fn shortcut(key: i32, repeat: bool) {
 a shortcut using Alt consumes the release along with the press. */
 
 unsafe fn system_key(m: *mut tagMSG) -> bool {
-    static mut used_alt: bool = false;
+    thread_local! {static USED_ALT: Cell<bool> = const {Cell::new(false)};}
     let down: bool = (*m).message == 260u32 || (*m).message == 256u32;
     let key: i32 = (*m).wParam as i32;
     if ((*m).message == 261u32 || (*m).message == 257u32) && key == 18 {
-        let stop: bool = (used_alt as i32) != 0 || app.drag != 0;
-        if app.drag != 0 {
+        let stop: bool = USED_ALT.get() || app().drag.get() != 0;
+        if app().drag.get() != 0 {
             pointer_modifiers();
         }
-        used_alt = false;
+        USED_ALT.set(false);
         return stop;
     }
     if !down {
@@ -2975,21 +3063,24 @@ unsafe fn system_key(m: *mut tagMSG) -> bool {
     let repeat: bool = (((*m).lParam & ((1 << 30) as i64)) != 0i64);
     if key == 18 {
         if !repeat {
-            used_alt = app.drag != 0;
-            if used_alt {
+            USED_ALT.set(app().drag.get() != 0);
+            if USED_ALT.get() {
                 pointer_modifiers();
             }
         }
-        return used_alt;
+        return USED_ALT.get();
     }
     if !keydown(18) || (alt_graph() as i32) != 0 {
         return false;
     }
-    used_alt = true;
-    if app.drag != 0 && (gesture_key(key, keydown(17), true) as i32) != 0 {
+    USED_ALT.set(true);
+    if app().drag.get() != 0 && (gesture_key(key, keydown(17), true) as i32) != 0 {
         return true;
     }
-    if (*m).hwnd != app.gl && (*m).hwnd != app.canvas && (*m).hwnd != app.main {
+    if (*m).hwnd != app().gl.get()
+        && (*m).hwnd != app().canvas.get()
+        && (*m).hwnd != app().main.get()
+    {
         return false;
     }
     let cmd: i32 = shortcut_command(key, keydown(17), keydown(16), true);
@@ -3003,10 +3094,14 @@ unsafe fn system_key(m: *mut tagMSG) -> bool {
 }
 
 unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
+    if !on_editor_thread() || editor_busy() || !desktop_available() {
+        // DefWindowProc validates nested paints and releases raw input.
+        return DefWindowProcW(h, msg, wp, lp);
+    }
     'cases1: {
         match msg {
             255 => {
-                if h == app.gl && (walker_locked() as i32) != 0 {
+                if h == app().gl.get() && (walker_locked() as i32) != 0 {
                     if !walker_view() || GetCapture() != h || GetFocus() != h {
                         walker_stop();
                     } else {
@@ -3026,67 +3121,76 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                 }
             }
             307 => {
-                SetTextColor(wp as *mut c_void, ui_palette.text);
-                SetBkColor(wp as *mut c_void, ui_palette.field);
-                SetDCBrushColor(wp as *mut c_void, ui_palette.field);
+                SetTextColor(wp as *mut c_void, ui_colors().text);
+                SetBkColor(wp as *mut c_void, ui_colors().field);
+                SetDCBrushColor(wp as *mut c_void, ui_colors().field);
                 return GetStockObject(18) as i64;
             }
             20 => {
                 return 1i64;
             }
             15 => {
-                let mut paint: tagPAINTSTRUCT = tagPAINTSTRUCT::default();
-                let dest: *mut c_void = BeginPaint(h, &raw mut paint);
-                let width: i32 = app.width;
-                let height: i32 = app.height;
-                let mut viewport: tagRECT = tagRECT::default();
-                GetClientRect(h, &raw mut viewport);
-                app.width = viewport.right;
-                app.height = viewport.bottom;
-                if h == app.gl {
-                    let active: i32 = app.view;
-                    if (app.tiled as i32) != 0 && active == PLAN_VIEW {
-                        app.view = app.tiled_view;
-                    }
-                    paint_gl();
-                    app.view = active;
-                } else if app.width > 0 && app.height > 0 {
-                    let dc: *mut c_void = CreateCompatibleDC(dest);
-                    let bmp: *mut c_void = CreateCompatibleBitmap(dest, app.width, app.height);
-                    let old: *mut c_void = SelectObject(dc, bmp);
-                    render_plan(dc);
-                    position_measure();
-                    BitBlt(dest, 0, 0, app.width, app.height, dc, 0, 0, 13369376u32);
-                    SelectObject(dc, old);
-                    DeleteObject(bmp);
-                    DeleteDC(dc);
+                let _guard = EditorGuard::enter();
+                let Some(paint) = PaintSession::begin(h, msg, wp) else {
+                    return 0;
+                };
+                let mut viewport = tagRECT::default();
+                if GetClientRect(h, &mut viewport) == 0 {
+                    return 0;
                 }
-                app.width = width;
-                app.height = height;
-                EndPaint(h, &raw mut paint);
-                return 0i64;
+                let editor = app();
+                let _width = TemporaryCell::new(&editor.width, viewport.right);
+                let _height = TemporaryCell::new(&editor.height, viewport.bottom);
+                if h == editor.gl.get() {
+                    let active = editor.view.get();
+                    let view = if editor.tiled.get() && active == PLAN_VIEW {
+                        editor.tiled_view.get()
+                    } else {
+                        active
+                    };
+                    let _view = TemporaryCell::new(&editor.view, view);
+                    paint_gl();
+                } else if let Some(buffer) =
+                    MemorySurface::compatible(paint.dc(), viewport.right, viewport.bottom)
+                {
+                    render_plan(buffer.dc());
+                    position_measure();
+                    BitBlt(
+                        paint.dc(),
+                        0,
+                        0,
+                        viewport.right,
+                        viewport.bottom,
+                        buffer.dc(),
+                        0,
+                        0,
+                        13369376,
+                    );
+                }
+                return 0;
             }
             32 => {
                 if ((((lp as u64) & 65535u64) as u16) as i32) == 1 {
-                    if h == app.gl && (walker_locked() as i32) != 0 {
+                    if h == app().gl.get() && (walker_locked() as i32) != 0 {
                         SetCursor(null_mut::<c_void>());
                         return 1i64;
                     }
-                    if h == app.canvas
-                        && app.tool == SELECT_TOOL
-                        && !app.sel.is_null()
-                        && app.edit_mode == 0
+                    if h == app().canvas.get()
+                        && app().tool.get() == SELECT_TOOL
+                        && !app().sel.get().is_null()
+                        && app().edit_mode.get() == 0
                     {
                         let mut at0: tagPOINT = tagPOINT::default();
                         if GetCursorPos(&raw mut at0) != 0 && ScreenToClient(h, &raw mut at0) != 0 {
                             let mut grips: PlanGrips = plan_grips();
-                            let mut code: i32 = if app.drag != 0 {
-                                app.handle
+                            let mut code: i32 = if app().drag.get() != 0 {
+                                app().handle.get()
                             } else {
                                 grip_hit(&raw mut grips, world(v(at0.x as f64, at0.y as f64)))
                             };
-                            if code == 0 && app.drag == 0 && selection_count() == 1 {
-                                code = dim_grip(app.sel, world(v(at0.x as f64, at0.y as f64)));
+                            if code == 0 && app().drag.get() == 0 && selection_count() == 1 {
+                                code =
+                                    dim_grip(app().sel.get(), world(v(at0.x as f64, at0.y as f64)));
                             }
                             if (code >= 1 && code < GRIP_END)
                                 || code >= LEADER_GRIP
@@ -3100,10 +3204,10 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                             }
                         }
                     }
-                    if h == app.gl && (solar_drag(app.mouse_nav) as i32) != 0 {
+                    if h == app().gl.get() && (solar_drag(app().mouse_nav.get()) as i32) != 0 {
                         SetCursor(LoadCursorW(
                             null_mut::<c_void>(),
-                            if app.mouse_nav == R_ROTATE {
+                            if app().mouse_nav.get() == R_ROTATE {
                                 ((32644u16 as u64) as *mut u16)
                             } else {
                                 ((32515u16 as u64) as *mut u16)
@@ -3111,12 +3215,12 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                         ));
                         return 1i64;
                     }
-                    if h == app.gl
+                    if h == app().gl.get()
                         && (section_tool() != 0
-                            || app.click_nav != 0
-                            || (camera_placement(app.tool) as i32) != 0
-                            || app.variant == WALL_REGION
-                            || app.variant == MOLD_REPLACE)
+                            || app().click_nav.get() != 0
+                            || (camera_placement(app().tool.get()) as i32) != 0
+                            || app().variant.get() == WALL_REGION
+                            || app().variant.get() == MOLD_REPLACE)
                     {
                         SetCursor(LoadCursorW(
                             null_mut::<c_void>(),
@@ -3130,10 +3234,11 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                     }
                     SetCursor(LoadCursorW(
                         null_mut::<c_void>(),
-                        (if app.tool == SELECT_TOOL
-                            || (h == app.gl
-                                && app.tool != PAINT_TOOL
-                                && !(app.variant >= EL_OUTLET && app.variant <= EL_ADD_LIGHT))
+                        (if app().tool.get() == SELECT_TOOL
+                            || (h == app().gl.get()
+                                && app().tool.get() != PAINT_TOOL
+                                && !(app().variant.get() >= EL_OUTLET
+                                    && app().variant.get() <= EL_ADD_LIGHT))
                         {
                             ((32512u16 as u64) as *mut u16)
                         } else {
@@ -3144,33 +3249,33 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                 }
             }
             513 | 514 | 512 | 519 | 520 | 516 | 517 | 515 | 522 => {
-                if h == app.gl && (walker_locked() as i32) != 0 && msg != 522u32 {
+                if h == app().gl.get() && (walker_locked() as i32) != 0 && msg != 522u32 {
                     if msg == 516u32 {
                         walker_stop();
                     } else if msg == 513u32 {
-                        device_3d(app.width / 2, app.height / 2, true);
+                        device_3d(app().width.get() / 2, app().height.get() / 2, true);
                     }
                     return 0i64;
                 }
-                if (app.tiled as i32) != 0
-                    && (if h == app.gl {
-                        ((app.view == PLAN_VIEW) as i32)
+                if (app().tiled.get() as i32) != 0
+                    && (if h == app().gl.get() {
+                        ((app().view.get() == PLAN_VIEW) as i32)
                     } else {
                         ((view_active() != 0) as i32)
                     }) != 0
                 {
-                    if msg == 512u32 || app.drag != 0 {
+                    if msg == 512u32 || app().drag.get() != 0 {
                         return 0i64;
                     }
                     view_canvas(h);
                 }
                 if msg == 512u32
-                    && (app.edit_mode == POSITION_PASTE
-                        || app.tool == PAINT_TOOL
+                    && (app().edit_mode.get() == POSITION_PASTE
+                        || app().tool.get() == PAINT_TOOL
                         || (corner_tool() as i32) != 0
-                        || (h == app.gl
-                            && !app.model_hover
-                            && (camera_placement(app.tool) as i32) != 0))
+                        || (h == app().gl.get()
+                            && !app().model_hover.get()
+                            && (camera_placement(app().tool.get()) as i32) != 0))
                 {
                     let mut track: tagTRACKMOUSEEVENT = tagTRACKMOUSEEVENT {
                         cbSize: (size_of::<tagTRACKMOUSEEVENT>() as u32),
@@ -3180,22 +3285,22 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                     };
                     TrackMouseEvent(&raw mut track);
                 }
-                if app.edit_mode == 0 && (msg == 513u32 || msg == 515u32) {
+                if app().edit_mode.get() == 0 && (msg == 513u32 || msg == 515u32) {
                     snprintf(
-                        &raw mut app.action as *mut i8,
+                        app().action.as_ptr().cast::<i8>(),
                         size_of::<[i8; 128]>(),
                         c"%s".as_ptr().cast_mut(),
-                        if app.tool == SELECT_TOOL {
+                        if app().tool.get() == SELECT_TOOL {
                             (if msg == 515u32 {
                                 c"Object specification".as_ptr().cast_mut()
                             } else {
                                 c"Move or resize".as_ptr().cast_mut()
                             })
                         } else {
-                            action_name(if app.variant != 0 {
-                                app.variant
+                            action_name(if app().variant.get() != 0 {
+                                app().variant.get()
                             } else {
-                                app.tool
+                                app().tool.get()
                             })
                         },
                     );
@@ -3204,43 +3309,52 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                 return 0i64;
             }
             675 => {
-                if (app.corner_hover as i32) != 0 && h == app.canvas {
-                    app.corner_hover = false;
+                if (app().corner_hover.get() as i32) != 0 && h == app().canvas.get() {
+                    app().corner_hover.set(false);
                     redraw();
                 }
-                if app.edit_mode == POSITION_PASTE && (app.paste.placed as i32) != 0 {
-                    app.paste.placed = {
-                        let value = false;
-                        app.snap_active = value;
-                        value
+                if app().edit_mode.get() == POSITION_PASTE && (app().paste.get().placed as i32) != 0
+                {
+                    {
+                        let value = {
+                            let value = false;
+                            app().snap_active.set(value);
+                            value
+                        };
+                        app().paste.update(|mut state| {
+                            state.placed = value;
+                            state
+                        });
                     };
                     redraw();
                 }
-                if app.tool == PAINT_TOOL {
+                if app().tool.get() == PAINT_TOOL {
                     clear_paint_hover();
                     redraw();
                     status();
                 }
-                if h == app.gl && (app.model_hover as i32) != 0 {
-                    app.model_hover = false;
+                if h == app().gl.get() && (app().model_hover.get() as i32) != 0 {
+                    app().model_hover.set(false);
                     redraw();
                 }
                 return 0i64;
             }
             533 | 31 | 8 => {
-                if h == app.gl && (msg != 533u32 || (walker_locked() as i32) != 0) {
+                if h == app().gl.get() && (msg != 533u32 || (walker_locked() as i32) != 0) {
                     walker_stop();
                 }
-                if app.drag != 0 {
+                if app().drag.get() != 0 {
                     abort_pointer();
                 }
                 if msg != 533u32 {
-                    app.chorded = false;
+                    app().chorded.set(false);
                 }
                 return 0i64;
             }
             257 => {
-                if h == app.gl && (walker_key(wp as i32, false, GetTickCount64()) as i32) != 0 {
+                if h == app().gl.get()
+                    && (walker_key(wp as i32, false, GetTickCount64()) as i32) != 0
+                {
                     return 0i64;
                 }
                 if wp == 16u64 || wp == 17u64 || wp == 83u64 {
@@ -3253,23 +3367,20 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                 return 0i64;
             }
             258 => {
-                if (((app.drag == 1 && app.tool != SELECT_TOOL)
-                    || (app.chain as i32) != 0
+                if (((app().drag.get() == 1 && app().tool.get() != SELECT_TOOL)
+                    || (app().chain.get() as i32) != 0
                     || (cad_length_entry() as i32) != 0
                     || (((run_drawing() as i32) != 0 || (site_sketch() as i32) != 0)
-                        && !app.sketch.is_null()))
+                        && !app().sketch.get().is_null()))
                     && !keydown(17)
                     && !keydown(18)
                     && wp >= 32u64
                     && wp < 127u64
                     && !strchr(c"0123456789.'\"/ -mcMC".as_ptr().cast_mut(), wp as i32).is_null()
-                    && ((*(&raw mut app.typed as *mut i8) as i32) != 0
+                    && ((app().typed.get()[0] as i32) != 0
                         || strchr(c" mMcC".as_ptr().cast_mut(), wp as i32).is_null())
-                    && strlen(&raw mut app.typed as *mut i8) < size_of::<[i8; 96]>() - 1usize)
+                    && app().push_typed(wp as i8))
                 {
-                    let n: usize = strlen(&raw mut app.typed as *mut i8);
-                    app.typed[n as usize] = wp as i8;
-                    app.typed[(n + 1usize) as usize] = 0 as i8;
                     status();
                 }
                 return 0i64;
@@ -3301,7 +3412,7 @@ unsafe fn desktop_font() -> *mut c_void {
 
 unsafe extern "C" fn replace_font(h: *mut c_void, old: i64) -> i32 {
     if (SendMessageW(h, 49u32, 0u64, 0i64) as *mut c_void) == (old as *mut c_void) {
-        SendMessageW(h, 48u32, app.font as u64, 0i64);
+        SendMessageW(h, 48u32, app().font.get() as u64, 0i64);
     }
     return 1;
 }
@@ -3311,22 +3422,22 @@ unsafe fn resize_desktop(h: *mut c_void, dpi: i32, suggested: *mut tagRECT) {
     if dpi < 96 || dpi > 768 {
         return;
     }
-    let sync: bool = app.sync;
-    app.sync = true;
-    app.dpi = dpi;
-    if dpi != old_dpi && !app.status.is_null() {
+    let sync: bool = app().sync.get();
+    app().sync.set(true);
+    app().dpi.set(dpi);
+    if dpi != old_dpi && !app().status.get().is_null() {
         let font: *mut c_void = desktop_font();
         if !font.is_null() {
-            let previous: *mut c_void = app.font;
-            app.font = font;
+            let previous: *mut c_void = app().font.get();
+            app().font.set(font);
             if !previous.is_null() {
-                EnumChildWindows(h, replace_font as *mut c_void, previous as i64);
+                EnumChildWindows(h, replace_font, previous as i64);
                 DeleteObject(previous);
             }
         }
         let side: i32 = ui_px(30);
         SendMessageW(
-            app.camera_bar,
+            app().camera_bar.get(),
             (1024 + 31) as u32,
             0u64,
             ((((((((side as u64) & 65535u64) as u16) as u32)
@@ -3334,7 +3445,7 @@ unsafe fn resize_desktop(h: *mut c_void, dpi: i32, suggested: *mut tagRECT) {
                 as u32) as i64),
         );
         SendMessageW(
-            app.render_bar,
+            app().render_bar.get(),
             (1024 + 31) as u32,
             0u64,
             ((((((((side as u64) & 65535u64) as u16) as u32)
@@ -3342,17 +3453,14 @@ unsafe fn resize_desktop(h: *mut c_void, dpi: i32, suggested: *mut tagRECT) {
                 as u32) as i64),
         );
         let ratio: f64 = (dpi as f64) / (old_dpi as f64);
-        app.zoom = clamp(app.zoom * ratio, 0.002f64, 80.0f64);
-        {
-            let mut i: i32 = 0;
-            while i < app.zoom_count {
-                app.zoom_history[i as usize].scale = clamp(
-                    app.zoom_history[i as usize].scale * ratio,
-                    0.002f64,
-                    80.0f64,
-                );
-                i += 1;
-            }
+        app()
+            .zoom
+            .set(clamp(app().zoom.get() * ratio, 0.002f64, 80.0f64));
+        let editor = app();
+        for entry in editor.zoom_entries() {
+            let mut zoom = entry.get();
+            zoom.scale = clamp(zoom.scale * ratio, 0.002, 80.0);
+            entry.set(zoom);
         }
     }
     if !suggested.is_null() {
@@ -3366,8 +3474,8 @@ unsafe fn resize_desktop(h: *mut c_void, dpi: i32, suggested: *mut tagRECT) {
             (16 | 4) as u32,
         );
     }
-    app.sync = sync;
-    if !app.status.is_null() {
+    app().sync.set(sync);
+    if !app().status.get().is_null() {
         arrange_windows();
         position_measure();
         update_ui();
@@ -3381,31 +3489,29 @@ unsafe fn resize_desktop(h: *mut c_void, dpi: i32, suggested: *mut tagRECT) {
 }
 
 unsafe fn controls() {
-    app.dpi = window_dpi(app.main);
-    app.font = desktop_font();
+    app().dpi.set(window_dpi(app().main.get()));
+    app().font.set(desktop_font());
     let menu: *mut c_void = main_menu();
-    if SetMenu(app.main, menu) == 0 {
+    if SetMenu(app().main.get(), menu) == 0 {
         DestroyMenu(menu);
     }
     tools_init();
-    app.render_bar = toolbar(
+    app().render_bar.set(toolbar(0, render_buttons));
+    app().camera_bar.set(toolbar(0, camera_buttons));
+    app().camera_title.set(child(
+        wide_ptr!("STATIC"),
+        (((512 | 12) | 128) | 16384) as u32,
         0,
-        &raw mut render_buttons as *mut Button,
-        ((size_of::<[Button; 17]>() / size_of::<Button>()) as i32),
-    );
-    app.camera_bar = toolbar(
-        0,
-        &raw mut camera_buttons as *mut Button,
-        ((size_of::<[Button; 17]>() / size_of::<Button>()) as i32),
-    );
-    app.camera_title = child(wide_ptr!("STATIC"), (((512 | 12) | 128) | 16384) as u32, 0);
-    app.tab = child(
+    ));
+    app().tab.set(child(
         wide_ptr!("SysTabControl32"),
         ((((0 | 32768) | 8192) | 1024) | 16384) as u32,
         TABS,
-    );
-    app.view_list = child(wide_ptr!("BUTTON"), 0u32, VIEW_TAB_PICKER);
-    SetWindowTextW(app.view_list, wide_ptr!("▾"));
+    ));
+    app()
+        .view_list
+        .set(child(wide_ptr!("BUTTON"), 0u32, VIEW_TAB_PICKER));
+    SetWindowTextW(app().view_list.get(), wide_ptr!("▾"));
     let tips: *mut c_void = CreateWindowExW(
         0u32,
         wide_ptr!("tooltips_class32"),
@@ -3415,29 +3521,38 @@ unsafe fn controls() {
         2147483648u32 as i32,
         2147483648u32 as i32,
         2147483648u32 as i32,
-        app.main,
+        app().main.get(),
         null_mut::<c_void>(),
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
-    control_tip(tips, app.main, app.view_list, wide_ptr!("Open views"));
+    control_tip(
+        tips,
+        app().main.get(),
+        app().view_list.get(),
+        wide_ptr!("Open views"),
+    );
     views_init();
     dock_init();
-    app.canvas = child(wide_ptr!("ArchitectCanvas"), 33554432u32, 0);
-    app.gl = child(wide_ptr!("ArchitectCanvas"), 67108864u32, 0);
-    ShowWindow(app.gl, 0);
-    app.status = child(
+    app()
+        .canvas
+        .set(child(wide_ptr!("ArchitectCanvas"), 33554432u32, 0));
+    app()
+        .gl
+        .set(child(wide_ptr!("ArchitectCanvas"), 67108864u32, 0));
+    ShowWindow(app().gl.get(), 0);
+    app().status.set(child(
         wide_ptr!("msctls_statusbar32"),
         (((4 | 8) | 64) | 2048) as u32,
         0,
-    );
-    SetWindowSubclass(app.status, status_proc as *mut c_void, 1u64, 0u64);
+    ));
+    SetWindowSubclass(app().status.get(), status_proc, 1u64, 0u64);
     theme_update();
     arrange_windows();
     refresh();
     fit_plan();
-    DragAcceptFiles(app.main, 1);
-    SetTimer(app.main, 1u64, 60000u32, null_mut::<c_void>());
+    DragAcceptFiles(app().main.get(), 1);
+    SetTimer(app().main.get(), 1u64, 60000u32, None);
 }
 
 unsafe fn save_position(h: *mut c_void) {
@@ -3449,7 +3564,11 @@ unsafe fn save_position(h: *mut c_void) {
         return;
     }
     let r: tagRECT = wp.rcNormalPosition;
-    let place: *mut Json = put(app.prefs, c"mainWindow".as_ptr().cast_mut(), node(OBJECT));
+    let place: *mut Json = put(
+        app().prefs.get(),
+        c"mainWindow".as_ptr().cast_mut(),
+        node(OBJECT),
+    );
     setnum(place, c"x".as_ptr().cast_mut(), r.left as f64);
     setnum(place, c"y".as_ptr().cast_mut(), r.top as f64);
     setnum(
@@ -3472,10 +3591,30 @@ unsafe fn save_position(h: *mut c_void) {
 }
 
 unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
+    if !on_editor_thread() {
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+    if !desktop_available() {
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+    if editor_busy() {
+        match msg {
+            // No document, selection, tool or layout changes while painting,
+            // substituting a preview or calling a VR driver.
+            5 | 7 | 16 | 28 | 43 | 78 | 273 | 275 | 279 | 287 | 529 | 530 | 736 | 32820 | 32848 => {
+                return 0
+            }
+            563 => {
+                DragFinish(wp as *mut c_void);
+                return 0;
+            }
+            _ => {}
+        }
+    }
     'cases1: {
         match msg {
             1 => {
-                app.main = h;
+                app().main.set(h);
                 controls();
                 return 0i64;
             }
@@ -3513,7 +3652,7 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 return 0i64;
             }
             36 => {
-                let dpi: i32 = if !app.main.is_null() {
+                let dpi: i32 = if !app().main.get().is_null() {
                     ui_dpi()
                 } else {
                     window_dpi(h)
@@ -3540,18 +3679,18 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 return 0i64;
             }
             7 => {
-                if !app.canvas.is_null() {
-                    SetFocus(if app.view == PLAN_VIEW {
-                        app.canvas
+                if !app().canvas.get().is_null() {
+                    SetFocus(if app().view.get() == PLAN_VIEW {
+                        app().canvas.get()
                     } else {
-                        app.gl
+                        app().gl.get()
                     });
                 }
                 return 0i64;
             }
             273 => {
                 let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-                if app.sync {
+                if app().sync.get() {
                     return 0i64;
                 }
                 if cmd >= SELECT_TOOL {
@@ -3561,7 +3700,7 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 break 'cases1;
             }
             43 => {
-                if lp != 0 && (*(lp as *mut tagDRAWITEMSTRUCT)).hwndItem == app.tab {
+                if lp != 0 && (*(lp as *mut tagDRAWITEMSTRUCT)).hwndItem == app().tab.get() {
                     draw_view_tab(lp as *mut tagDRAWITEMSTRUCT);
                     return 1i64;
                 }
@@ -3571,12 +3710,14 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 if (view_tip(n) as i32) != 0 || (tools_notify(n) as i32) != 0 {
                     return 0i64;
                 }
-                if app.sync {
+                if app().sync.get() {
                     return 0i64;
                 }
                 if (*n).code == (-551i32 as u32) {
-                    if (*n).hwndFrom == app.tab {
-                        view_select(SendMessageW(app.tab, (4864 + 11) as u32, 0u64, 0i64) as i32);
+                    if (*n).hwndFrom == app().tab.get() {
+                        view_select(
+                            SendMessageW(app().tab.get(), (4864 + 11) as u32, 0u64, 0i64) as i32,
+                        );
                     }
                     return 0i64;
                 }
@@ -3637,7 +3778,7 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 }
                 if wp == 1u64 && !recovery_update(GetTickCount64(), false) {
                     SetWindowTextW(
-                        app.status,
+                        app().status.get(),
                         wide_ptr!("Auto Save could not finish. Save a copy of the plan."),
                     );
                 }
@@ -3652,7 +3793,7 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 }
                 if wp == 0 && !recovery_update(GetTickCount64(), true) {
                     SetWindowTextW(
-                        app.status,
+                        app().status.get(),
                         wide_ptr!("Auto Save could not finish. Save a copy of the plan."),
                     );
                 }
@@ -3666,7 +3807,7 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                     open_path(path);
                 } else {
                     SetWindowTextW(
-                        app.status,
+                        app().status.get(),
                         wide_ptr!(
                             "Drop a .house, .plan, .json, .dxf, .dwg or .ifc drawing to open it."
                         ),
@@ -3676,6 +3817,12 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 return 0i64;
             }
             16 => {
+                if DESKTOP_PHASE.get() != Phase::Running {
+                    return 0;
+                }
+                // Save prompts dispatch nested messages. A second WM_CLOSE
+                // cannot dispose the windows while the first is still using them.
+                DESKTOP_PHASE.set(Phase::Closing);
                 if proceed() {
                     save_position(h);
                     recovery_close(true);
@@ -3687,6 +3834,7 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                     release_gl();
                     DestroyWindow(h);
                 }
+                DESKTOP_PHASE.set(Phase::Running);
                 return 0i64;
             }
             2 => {
@@ -3708,40 +3856,57 @@ pub unsafe extern "C" fn desktop_init(
     local: *mut u16,
     roaming: *mut u16,
 ) -> bool {
-    app.instance = instance;
-    app.side = {
-        let value = {
-            let value = true;
-            app.ghost = value;
-            value
-        };
-        app.grid = value;
-        value
-    };
-    app.view = PLAN_VIEW;
-    app.tool = SELECT_TOOL;
-    app.zoom = 1.0f64;
+    if !bind_editor_thread() || DESKTOP_PHASE.get() != Phase::New {
+        return false;
+    }
+    DESKTOP_PHASE.set(Phase::Starting);
+    if !init_desktop(instance, window_class, local, roaming) {
+        DESKTOP_PHASE.set(Phase::Disposing);
+        dispose_desktop();
+        DESKTOP_PHASE.set(Phase::Closed);
+        return false;
+    }
+    DESKTOP_PHASE.set(Phase::Running);
+    true
+}
+
+unsafe fn init_desktop(
+    instance: *mut c_void,
+    window_class: *mut u16,
+    local: *mut u16,
+    roaming: *mut u16,
+) -> bool {
+    app().instance.set(instance);
+    app().side.set(true);
+    app().grid.set(true);
+    app().ghost.set(true);
+    app().view.set(PLAN_VIEW);
+    app().tool.set(SELECT_TOOL);
+    app().zoom.set(1.0f64);
     let mut init: tagINITCOMMONCONTROLSEX = tagINITCOMMONCONTROLSEX {
         dwSize: (size_of::<tagINITCOMMONCONTROLSEX>() as u32),
         dwICC: (255 | 256) as u32,
     };
     InitCommonControlsEx(&raw mut init);
-    app.lib = embedded_library();
-    app.roaming[0] = 0u16;
+    app().lib.set(embedded_library());
+    app().roaming.as_array_of_cells()[0].set(0u16);
     if (!roaming.is_null()
         && wcslen(roaming) < (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) as usize))
     {
-        wcscpy(&raw mut app.roaming as *mut u16, roaming);
+        wcscpy(app().roaming.as_ptr().cast::<u16>(), roaming);
     }
     recovery_init(local, roaming);
     preferences_init(local);
-    if app.lib.data.is_null()
-        || app.lib.models.is_null()
-        || (!load_doc(&raw mut app.doc, default_plan())
+    if app().lib.get().data.is_null()
+        || app().lib.get().models.is_null()
+        || (!load_doc(app().doc.as_ptr(), default_plan())
             && !load_doc(
-                &raw mut app.doc,
+                app().doc.as_ptr(),
                 copy(get(
-                    at(get(app.lib.data, c"templates".as_ptr().cast_mut()), 0),
+                    at(
+                        get(app().lib.get().data, c"templates".as_ptr().cast_mut()),
+                        0,
+                    ),
                     c"plan".as_ptr().cast_mut(),
                 )),
             ))
@@ -3749,7 +3914,7 @@ pub unsafe extern "C" fn desktop_init(
         return false;
     }
     preferences_apply();
-    app.recovery_revision = 18446744073709551615u64;
+    app().recovery_revision.set(18446744073709551615u64);
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
@@ -3759,7 +3924,7 @@ pub unsafe extern "C" fn desktop_init(
                 c"kind".as_ptr().cast_mut(),
                 c"floor".as_ptr().cast_mut(),
             ) {
-                app.level = i;
+                app().level.set(i);
                 break 'cycle1;
             }
             i += 1;
@@ -3770,27 +3935,35 @@ pub unsafe extern "C" fn desktop_init(
     cls.hCursor = LoadCursorW(null_mut::<c_void>(), (32512u16 as u64) as *mut u16);
     cls.lpszClassName = wide_ptr!("ArchitectCanvas");
     cls.style = (8 | 32) as u32;
-    cls.lpfnWndProc = canvas_proc as *mut c_void;
+    cls.lpfnWndProc = Some(canvas_proc);
     if RegisterClassW(&raw mut cls) == 0 {
         return false;
     }
     cls.lpszClassName = window_class;
-    cls.lpfnWndProc = main_proc as *mut c_void;
+    cls.lpfnWndProc = Some(main_proc);
     cls.style = 0u32;
     cls.hbrBackground = GetSysColorBrush(15);
     cls.hIcon = LoadIconW(null_mut::<c_void>(), (32512u16 as u64) as *mut u16);
     if RegisterClassW(&raw mut cls) == 0 {
+        UnregisterClassW(wide_ptr!("ArchitectCanvas"), instance);
         return false;
     }
-    return true;
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn desktop_start(path: *mut u16) {
+    if path.is_null()
+        || !on_editor_thread()
+        || editor_busy()
+        || DESKTOP_PHASE.get() != Phase::Running
+    {
+        return;
+    }
     let opened: bool = (*path as i32) != 0 && (open_path(path) as i32) != 0;
     if !opened
         && (is(
-            app.prefs,
+            app().prefs.get(),
             c"startup".as_ptr().cast_mut(),
             c"last".as_ptr().cast_mut(),
         ) as i32)
@@ -3800,7 +3973,10 @@ pub unsafe extern "C" fn desktop_start(path: *mut u16) {
         wide(
             last,
             PATH_CHARS,
-            str(at(get(app.prefs, c"recentFiles".as_ptr().cast_mut()), 0)),
+            str(at(
+                get(app().prefs.get(), c"recentFiles".as_ptr().cast_mut()),
+                0,
+            )),
         );
         if (*last as i32) != 0
             && _wcsicmp(last, path) != 0
@@ -3815,15 +3991,20 @@ pub unsafe extern "C" fn desktop_start(path: *mut u16) {
 
 #[no_mangle]
 pub unsafe extern "C" fn desktop_requests() {
+    if !on_editor_thread() || editor_busy() || DESKTOP_PHASE.get() != Phase::Running {
+        return;
+    }
     let mut path: *mut u16 = null_mut::<u16>();
-    while (IsWindowEnabled(app.main) != 0 && GetCapture().is_null() && {
+    while (IsWindowEnabled(app().main.get()) != 0 && GetCapture().is_null() && {
         let value = next_drawing();
         path = value;
         value
-    } != (null_mut::<c_void>()
+    } != (null_mut::<
+        c_void,
+    >()
         as *mut u16))
     {
-        if _wcsicmp(path, &raw mut app.path as *mut u16) != 0 {
+        if _wcsicmp(path, app().path.as_ptr().cast::<u16>()) != 0 {
             open_path(path);
         }
         free(path as *mut c_void);
@@ -3832,8 +4013,12 @@ pub unsafe extern "C" fn desktop_requests() {
 
 #[no_mangle]
 pub unsafe extern "C" fn desktop_input(m: *mut tagMSG) -> bool {
+    if m.is_null() || !on_editor_thread() || editor_busy() || DESKTOP_PHASE.get() != Phase::Running
+    {
+        return false;
+    }
     let sun: *mut c_void = (if (study_running() as i32) != 0 {
-        GetDlgItem(app.main, SUN_STUDY)
+        GetDlgItem(app().main.get(), SUN_STUDY)
     } else {
         null_mut::<c_void>()
     });
@@ -3844,12 +4029,12 @@ pub unsafe extern "C" fn desktop_input(m: *mut tagMSG) -> bool {
         }
         return IsDialogMessageW(sun, m) != 0;
     }
-    if !app.tab.is_null()
+    if !app().tab.get().is_null()
         && (*m).message == 256u32
         && (*m).wParam == 27u64
-        && GetCapture() == app.tab
+        && GetCapture() == app().tab.get()
     {
-        SendMessageW(app.tab, 31u32, 0u64, 0i64);
+        SendMessageW(app().tab.get(), 31u32, 0u64, 0i64);
         return true;
     }
     let prior: *mut c_void = if (*m).message == 256u32 {
@@ -3869,12 +4054,12 @@ pub unsafe extern "C" fn desktop_input(m: *mut tagMSG) -> bool {
         }
         return true;
     }
-    if (*m).message == 256u32 && (*m).hwnd != app.canvas && (*m).hwnd != app.gl {
+    if (*m).message == 256u32 && (*m).hwnd != app().canvas.get() && (*m).hwnd != app().gl.get() {
         if (*m).wParam == 27u64 {
-            SetFocus(if app.view == PLAN_VIEW {
-                app.canvas
+            SetFocus(if app().view.get() == PLAN_VIEW {
+                app().canvas.get()
             } else {
-                app.gl
+                app().gl.get()
             });
             return true;
         }
@@ -3891,35 +4076,50 @@ pub unsafe extern "C" fn desktop_input(m: *mut tagMSG) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn desktop_dispose() {
-    clear_walk_world();
-    let mut path: *mut u16 = null_mut::<u16>();
-    while ({
-        let value = next_drawing();
-        path = value;
-        value
-    } != (null_mut::<c_void>() as *mut u16))
-    {
-        free(path as *mut c_void);
+    if !on_editor_thread() || editor_busy() || DESKTOP_PHASE.get() != Phase::Running {
+        return;
     }
-    free_faces(&raw mut app.faces);
+    DESKTOP_PHASE.set(Phase::Disposing);
+    dispose_desktop();
+    DESKTOP_PHASE.set(Phase::Closed);
+}
+
+unsafe fn dispose_desktop() {
+    // The same path handles partial startup and normal shutdown. Join the
+    // preview worker and stop the viewer before freeing graphics or catalog data.
+    preview_stop();
+    vr_stop();
+    release_gl();
+    clear_walk_world();
+    loop {
+        let path = next_drawing();
+        if path.is_null() {
+            break;
+        }
+        free(path.cast());
+    }
+    free_faces(app().faces.as_ptr());
     render_reset();
     dispose_plots();
     clear_plant_models();
     reset_plant_search();
     clear_room_references();
     clear_plan_pictures();
-    release_doc(&raw mut app.doc);
+    release_doc(app().doc.as_ptr());
     reset_variant();
     reset_tool_history();
     clear_camera();
-    drop(app.prefs);
+    drop(app().prefs.take());
     theme_dispose();
-    drop(app.templates);
-    drop(app.catalog);
-    drop(app.lib.data);
-    drop(app.preview_member);
+    drop(app().templates.take());
+    drop(app().catalog.take());
+    drop(app().lib.take().data);
+    drop(app().preview_member.take());
     clear_clipboard();
-    drop(app.draft_path);
-    drop(app.cad_points);
-    DeleteObject(app.font);
+    drop(app().draft_path.take());
+    drop(app().cad_points.take());
+    let font = app().font.take();
+    if !font.is_null() {
+        DeleteObject(font);
+    }
 }

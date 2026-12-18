@@ -146,7 +146,7 @@ unsafe extern "C" fn list_keys(
 ) -> i64 {
     data;
     if msg == 130u32 {
-        RemoveWindowSubclass(h, list_keys as *mut c_void, subclass);
+        RemoveWindowSubclass(h, list_keys, subclass);
     }
     if msg == 256u32 && (wp == 38u64 || wp == 40u64 || wp == 34u64 || wp == 33u64) {
         let list: *mut c_void = GetDlgItem(GetParent(h), 11);
@@ -173,8 +173,8 @@ unsafe extern "C" fn chooser_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             SetDlgItemTextW(h, 1, (*c).button);
         }
         SendDlgItemMessageW(h, 10, 197u32, 255u64, 0i64);
-        SetWindowSubclass(GetDlgItem(h, 10), list_keys as *mut c_void, 1u64, 0u64);
-        static mut anchors: [DialogAnchor; 5] = [
+        SetWindowSubclass(GetDlgItem(h, 10), list_keys, 1u64, 0u64);
+        static anchors: [DialogAnchor; 5] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X,
@@ -196,16 +196,11 @@ unsafe extern "C" fn chooser_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        init_dialog_layout(
-            h,
-            &raw mut (*c).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 5]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*c).layout = dialog_layout(h, &anchors);
         filter_list(h, c);
         return 1i64;
     }
-    if !c.is_null() && (size_dialog(h, &raw mut (*c).layout, msg, wp, lp) as i32) != 0 {
+    if !c.is_null() && (resize_dialog(h, (*c).layout, msg, wp, lp) as i32) != 0 {
         return 1i64;
     }
     if c.is_null() || msg != 273u32 {
@@ -262,9 +257,13 @@ pub unsafe extern "C" fn choose_filtered(
         ..Default::default()
     };
     let r: i64 = native_dialog(
-        app.instance,
+        app().instance.get(),
         (206u16 as u64) as *mut u16,
-        if !owner.is_null() { owner } else { app.main },
+        if !owner.is_null() {
+            owner
+        } else {
+            app().main.get()
+        },
         chooser_proc,
         &raw mut c as i64,
     );
@@ -432,14 +431,26 @@ pub unsafe extern "C" fn read_field_number(
     return false;
 }
 
-static mut dialog_units: i32 = (-1i32);
-static mut dialog_fraction: i32 = 0;
-static mut dialog_dms: bool = false;
+#[derive(Copy, Clone)]
+struct NumberFormat {
+    units: i32,
+    fraction: i32,
+    dms: bool,
+}
+thread_local! {
+    // Remember choices between dialogs without passing addresses of shared
+    // buffers to nested color pickers.
+    static NUMBER_FORMAT: std::cell::Cell<NumberFormat> = const {
+        std::cell::Cell::new(NumberFormat {units: -1, fraction: 0, dms:false})
+    };
+    static CUSTOM_COLORS: std::cell::Cell<[u32;16]> = const { std::cell::Cell::new([0;16]) };
+    static LAST_TECHNIQUE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
 unsafe fn field_units() -> i32 {
-    return if dialog_units < 0 {
+    return if NUMBER_FORMAT.get().units < 0 {
         units(plan())
     } else {
-        dialog_units
+        NUMBER_FORMAT.get().units
     };
 }
 
@@ -465,20 +476,20 @@ unsafe extern "C" fn number_style_changed(h: *mut c_void, edits: *mut Json, cont
 
 unsafe fn number_style(h: *mut c_void) {
     let draft: *mut Json = node(OBJECT);
-    if dialog_units >= 0 {
+    if NUMBER_FORMAT.get().units >= 0 {
         setstr(
             draft,
             c"units".as_ptr().cast_mut(),
-            unit_name(dialog_units).as_ptr().cast_mut(),
+            unit_name(NUMBER_FORMAT.get().units).as_ptr().cast_mut(),
         );
     }
-    if dialog_fraction != 0 {
+    if NUMBER_FORMAT.get().fraction != 0 {
         let mut buf: [i8; 16] = [0; 16];
         snprintf(
             &raw mut buf as *mut i8,
             size_of::<[i8; 16]>(),
             c"%d".as_ptr().cast_mut(),
-            dialog_fraction,
+            NUMBER_FORMAT.get().fraction,
         );
         setstr(
             draft,
@@ -489,7 +500,7 @@ unsafe fn number_style(h: *mut c_void) {
     setstr(
         draft,
         c"angle".as_ptr().cast_mut(),
-        if (dialog_dms as i32) != 0 {
+        if (NUMBER_FORMAT.get().dms as i32) != 0 {
             c"dms".as_ptr().cast_mut()
         } else {
             c"decimal".as_ptr().cast_mut()
@@ -507,26 +518,24 @@ unsafe fn number_style(h: *mut c_void) {
     ui.on_edit = Some(number_style_changed);
     ui.context = draft as *mut c_void;
     if inspect_settings(&raw mut ui) {
-        dialog_units = -1i32;
-        {
-            let mut k: i32 = FEET;
-            while k <= METERS {
-                if is(
+        let units = (FEET..=METERS)
+            .find(|&k| {
+                is(
                     draft,
                     c"units".as_ptr().cast_mut(),
                     unit_name(k).as_ptr().cast_mut(),
-                ) {
-                    dialog_units = k;
-                }
-                k += 1;
-            }
-        }
-        dialog_fraction = atoi(text(draft, c"fraction".as_ptr().cast_mut()));
-        dialog_dms = is(
-            draft,
-            c"angle".as_ptr().cast_mut(),
-            c"dms".as_ptr().cast_mut(),
-        );
+                )
+            })
+            .unwrap_or(-1);
+        NUMBER_FORMAT.set(NumberFormat {
+            units,
+            fraction: atoi(text(draft, c"fraction".as_ptr().cast_mut())),
+            dms: is(
+                draft,
+                c"angle".as_ptr().cast_mut(),
+                c"dms".as_ptr().cast_mut(),
+            ),
+        });
     }
     drop(draft);
 }
@@ -693,7 +702,7 @@ unsafe extern "C" fn page_keys(
 ) -> i64 {
     data;
     if msg == 130u32 {
-        RemoveWindowSubclass(child, page_keys as *mut c_void, sid);
+        RemoveWindowSubclass(child, page_keys, sid);
     }
     if ((msg == 135u32 || msg == 256u32)
         && (wp == 9u64 || wp == 117u64)
@@ -832,8 +841,8 @@ pub unsafe extern "C" fn field_choice(
 
 unsafe fn field_length(data: *mut u16, cap: i32, number0: f64) {
     let mut buf: [i8; 64] = [0; 64];
-    let fraction: i32 = if dialog_fraction != 0 {
-        dialog_fraction
+    let fraction: i32 = if NUMBER_FORMAT.get().fraction != 0 {
+        NUMBER_FORMAT.get().fraction
     } else {
         plan_fraction(plan())
     };
@@ -1009,7 +1018,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
             );
         } else if (*f).type_ == ROOF_PITCH && ((*state).pitch_degrees as i32) != 0 {
             let degrees: f64 = (atan(number0 / 12.0f64) * 180.0f64) / 3.141592653589793f64;
-            if dialog_dms {
+            if NUMBER_FORMAT.get().dms {
                 let mut buf: [i8; 64] = [0; 64];
                 format_dms(&raw mut buf as *mut i8, degrees);
                 wide(
@@ -1025,7 +1034,9 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
                     degrees,
                 );
             }
-        } else if (dialog_dms as i32) != 0 && ((*f).type_ == DEGREES || (*f).type_ == ANGLE_VALUE) {
+        } else if (NUMBER_FORMAT.get().dms as i32) != 0
+            && ((*f).type_ == DEGREES || (*f).type_ == ANGLE_VALUE)
+        {
             let mut buf: [i8; 64] = [0; 64];
             format_dms(
                 &raw mut buf as *mut i8,
@@ -1264,7 +1275,7 @@ unsafe fn field_control(h: *mut c_void, state: *mut InspectorState, slot: i32, f
         l.bottom - l.top,
         h,
         ((LABEL_ID + slot) as i64) as *mut c_void,
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
     let check: bool = (*f).type_ == CHECK_BOX;
@@ -1307,13 +1318,13 @@ unsafe fn field_control(h: *mut c_void, state: *mut InspectorState, slot: i32, f
         r.bottom - r.top,
         h,
         ((FIELD_ID + slot) as i64) as *mut c_void,
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
     SendMessageW(title, 48u32, font as u64, 1i64);
     SendMessageW(input, 48u32, font as u64, 1i64);
     theme_control(input);
-    SetWindowSubclass(input, page_keys as *mut c_void, 2u64, 0u64);
+    SetWindowSubclass(input, page_keys, 2u64, 0u64);
     if (*f).type_ == HEX_COLOR {
         let picker: *mut c_void = CreateWindowExW(
             0u32,
@@ -1326,12 +1337,12 @@ unsafe fn field_control(h: *mut c_void, state: *mut InspectorState, slot: i32, f
             button.bottom - button.top,
             h,
             ((SWATCH_ID + slot) as i64) as *mut c_void,
-            app.instance,
+            app().instance.get(),
             null_mut::<c_void>(),
         );
         SendMessageW(picker, 48u32, font as u64, 1i64);
         theme_control(picker);
-        SetWindowSubclass(picker, page_keys as *mut c_void, 2u64, 0u64);
+        SetWindowSubclass(picker, page_keys, 2u64, 0u64);
     }
     fill_control(input, state, slot, f);
 }
@@ -1888,7 +1899,7 @@ const PREVIEW_ORBIT: i32 = 33;
 const PREVIEW_COLOR: i32 = 34;
 const PREVIEW_WEIGHT: i32 = 35;
 const PREVIEW_TIMER: i32 = 36;
-static mut last_technique: i32 = 0;
+
 unsafe fn flat_preview(s: *mut InspectorState) -> bool {
     if (*(*s).options).material {
         return (*s).preview.technique >= 4;
@@ -1912,12 +1923,12 @@ unsafe fn page_preview(h: *mut c_void, s: *mut InspectorState) {
         (*s).preview.technique = if (section as i32) != 0 {
             4
         } else {
-            last_technique
+            LAST_TECHNIQUE.get()
         };
         preview_reset(&raw mut (*s).preview);
         SendDlgItemMessageW(h, PREVIEW_MODE, 334u32, (*s).preview.technique as u64, 0i64);
     }
-    SetTimer(h, PREVIEW_TIMER as u64, 1u32, null_mut::<c_void>());
+    SetTimer(h, PREVIEW_TIMER as u64, 1u32, None);
 }
 
 unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
@@ -1931,7 +1942,7 @@ unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
     let edits: *mut Json = (*s).changes;
     let t: *mut Json = find_id(
         get((*s).preview.plan, c"roomTags".as_ptr().cast_mut()),
-        id(app.sel),
+        id(app().sel.get()),
     );
     let c: *mut Json = get(t, c"ceiling".as_ptr().cast_mut());
     if !get(edits, c"_rough".as_ptr().cast_mut()).is_null()
@@ -2101,17 +2112,16 @@ unsafe extern "C" fn pane_proc(
         return 1i64;
     }
     if msg == 15u32 || (msg == 792u32 && wp != 0 && !(*(*s).options).diagram.is_none()) {
-        let mut ps: tagPAINTSTRUCT = tagPAINTSTRUCT::default();
-        let dc: *mut c_void = if msg == 792u32 {
-            (wp as *mut c_void)
-        } else {
-            BeginPaint(h, &raw mut ps)
+        let Some(paint) = PaintSession::begin(h, msg, wp) else {
+            return 0;
         };
+        let dc = paint.dc();
         let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
-        let back: *mut c_void = CreateCompatibleDC(dc);
-        let bmp: *mut c_void = CreateCompatibleBitmap(dc, r.right, r.bottom);
-        let old: *mut c_void = SelectObject(back, bmp);
+        let Some(buffer) = MemorySurface::compatible(dc, r.right, r.bottom) else {
+            return 0;
+        };
+        let back = buffer.dc();
         let mut drawn: bool = false;
         if let Some(diagram) = (*(*s).options).diagram {
             let draft: *mut Json = inspector_draft((*(*s).options).target, (*s).changes);
@@ -2157,13 +2167,7 @@ unsafe extern "C" fn pane_proc(
             DrawFocusRect(back, &raw mut r);
         }
         BitBlt(dc, 0, 0, r.right, r.bottom, back, 0, 0, 13369376u32);
-        SelectObject(back, old);
-        DeleteObject(bmp);
-        DeleteDC(back);
-        if msg == 15u32 {
-            EndPaint(h, &raw mut ps);
-        }
-        return 0i64;
+        return 0;
     }
     if !(*(*s).options).diagram.is_none() {
         return DefSubclassProc(h, msg, wp, lp);
@@ -2273,7 +2277,7 @@ unsafe fn preview_control(
         r.bottom - r.top,
         h,
         (cmd as i64) as *mut c_void,
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
     SendMessageW(
@@ -2305,7 +2309,7 @@ unsafe fn preview_controls(
             width,
             height + 36,
         );
-        SetWindowSubclass((*s).pane, pane_proc as *mut c_void, 1u64, s as u64);
+        SetWindowSubclass((*s).pane, pane_proc, 1u64, s as u64);
         return;
     }
     let combo: *mut c_void = preview_control(
@@ -2343,14 +2347,14 @@ unsafe fn preview_controls(
         }
         (*s).preview.technique = (clamp(
             num(
-                get(app.prefs, c"materials".as_ptr().cast_mut()),
+                get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
                 c"previewShape".as_ptr().cast_mut(),
             ),
             0.0f64,
             ((((size_of::<[*mut u16; 6]>() / size_of::<*mut u16>()) as i32) - 1) as f64),
         ) as i32);
         (*s).preview.weights = flag(
-            get(app.prefs, c"materials".as_ptr().cast_mut()),
+            get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
             c"previewVector".as_ptr().cast_mut(),
         );
         preview_reset(&raw mut (*s).preview);
@@ -2363,7 +2367,7 @@ unsafe fn preview_controls(
             }
         }
         (*s).preview.technique = if (is(
-            app.prefs,
+            app().prefs.get(),
             c"dialogPreview".as_ptr().cast_mut(),
             c"vector".as_ptr().cast_mut(),
         ) as i32)
@@ -2371,7 +2375,7 @@ unsafe fn preview_controls(
         {
             1
         } else {
-            last_technique
+            LAST_TECHNIQUE.get()
         };
     }
     SendMessageW(combo, 334u32, (*s).preview.technique as u64, 0i64);
@@ -2397,7 +2401,7 @@ unsafe fn preview_controls(
         width,
         height,
     );
-    SetWindowSubclass((*s).pane, pane_proc as *mut c_void, 1u64, s as u64);
+    SetWindowSubclass((*s).pane, pane_proc, 1u64, s as u64);
     let bottom: i32 = y + height + 23;
     let button: i32 = width / 3;
     preview_control(
@@ -2704,7 +2708,7 @@ unsafe extern "C" fn column_sash(
         (&raw mut (*c).preview_width)
     };
     if msg == 130u32 {
-        RemoveWindowSubclass(child, column_sash as *mut c_void, sid);
+        RemoveWindowSubclass(child, column_sash, sid);
     }
     if msg == 513u32 || (msg == 512u32 && (*c).dragging == (sid as i32) && GetCapture() == child) {
         let mut pt: tagPOINT = tagPOINT {
@@ -2761,7 +2765,7 @@ unsafe extern "C" fn column_sash(
 }
 
 unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
-    static mut anchors: [DialogAnchor; 5] = [
+    static anchors: [DialogAnchor; 5] = [
         DialogAnchor {
             id: 14,
             flags: MOVE_Y,
@@ -2784,12 +2788,7 @@ unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
         },
     ];
     let c: *mut InspectorColumns = &raw mut (*s).columns;
-    init_dialog_layout(
-        h,
-        &raw mut (*c).frame,
-        &raw mut anchors as *mut DialogAnchor,
-        ((size_of::<[DialogAnchor; 5]>() / size_of::<DialogAnchor>()) as i32),
-    );
+    (*c).frame = dialog_layout(h, &anchors);
     let entry: *mut Json = dialog_details((*(*s).options).title, false);
     (*c).list_width = clamp(
         number(
@@ -2830,10 +2829,10 @@ unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
                     0,
                     h,
                     (id0 as i64) as *mut c_void,
-                    app.instance,
+                    app().instance.get(),
                     null_mut::<c_void>(),
                 );
-                SetWindowSubclass(child, column_sash as *mut c_void, id0 as u64, s as u64);
+                SetWindowSubclass(child, column_sash, id0 as u64, s as u64);
             }
             id0 += 1;
         }
@@ -2842,7 +2841,7 @@ unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
         let mut child: *mut c_void = GetWindow(h, 5u32);
         while !child.is_null() {
             if (GetWindowLongPtrW(child, -16i32) & 65536i64) != 0 {
-                SetWindowSubclass(child, page_keys as *mut c_void, 2u64, 0u64);
+                SetWindowSubclass(child, page_keys, 2u64, 0u64);
             }
             child = GetWindow(child, 2u32);
         }
@@ -2861,7 +2860,7 @@ unsafe fn preview_command(h: *mut c_void, s: *mut InspectorState, ctrl: i32, eve
                 preview_reset(&raw mut (*s).preview);
             }
             if !(*(*s).options).material && (*s).preview.technique < 3 {
-                last_technique = (*s).preview.technique;
+                LAST_TECHNIQUE.set((*s).preview.technique);
             }
             EnableWindow(GetDlgItem(h, PREVIEW_ORBIT), !flat_preview(s) as i32);
             EnableWindow(
@@ -2878,8 +2877,9 @@ unsafe fn preview_command(h: *mut c_void, s: *mut InspectorState, ctrl: i32, eve
         }
         (*s).preview.monochrome = IsDlgButtonChecked(h, PREVIEW_COLOR) == 0;
         (*s).preview.weights = IsDlgButtonChecked(h, PREVIEW_WEIGHT) != 0u32;
-        if ((*(*s).options).material as i32) != 0 && !app.prefs.is_null() {
-            let prefs: *mut Json = ensure(app.prefs, c"materials".as_ptr().cast_mut(), OBJECT);
+        if ((*(*s).options).material as i32) != 0 && !app().prefs.get().is_null() {
+            let prefs: *mut Json =
+                ensure(app().prefs.get(), c"materials".as_ptr().cast_mut(), OBJECT);
             setnum(
                 prefs,
                 c"previewShape".as_ptr().cast_mut(),
@@ -3016,7 +3016,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             wide_ptr!("Search settings") as i64,
         );
         SendDlgItemMessageW(h, 10, 197u32, 255u64, 0i64);
-        SetWindowSubclass(GetDlgItem(h, 10), list_keys as *mut c_void, 1u64, 0u64);
+        SetWindowSubclass(GetDlgItem(h, 10), list_keys, 1u64, 0u64);
         (*s).pitch_degrees = flag(settings(plan()), c"roofPitchDegrees".as_ptr().cast_mut());
         let mut style: bool = false;
         {
@@ -3048,7 +3048,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         focus_field(h, s);
         return 0i64;
     }
-    if !s.is_null() && (size_dialog(h, &raw mut (*s).columns.frame, msg, wp, lp) as i32) != 0 {
+    if !s.is_null() && (resize_dialog(h, (*s).columns.frame, msg, wp, lp) as i32) != 0 {
         if msg == 5u32 {
             arrange_columns(h, s);
         }
@@ -3140,7 +3140,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         return 1i64;
     }
     if ctrl >= SWATCH_ID && ctrl < SWATCH_ID + (*s).n && event == 0 {
-        static mut custom: [u32; 16] = [0; 16];
+        let mut custom = CUSTOM_COLORS.get();
         let index: i32 = (FIELD_ID + ctrl) - SWATCH_ID;
         let mut old: [u16; 32] = [0; 32];
         GetDlgItemTextW(
@@ -3165,11 +3165,13 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             rgbResult: ((((((rgb >> 16) as u8) as i32)
                 | (((((rgb >> 8) as u8) as u16) as i32) << 8)) as u32)
                 | (((rgb as u8) as u32) << 16)),
-            lpCustColors: &raw mut custom as *mut u32,
+            lpCustColors: custom.as_mut_ptr(),
             Flags: (2 | 1) as u32,
             ..Default::default()
         };
-        if ChooseColorW(&raw mut picker) != 0 {
+        let chosen = ChooseColorW(&raw mut picker) != 0;
+        CUSTOM_COLORS.set(custom);
+        if chosen {
             let c: u32 = picker.rgbResult;
             swprintf(
                 &raw mut old as *mut u16,
@@ -3216,7 +3218,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                 && (((*s).preview.room.valid as i32) != 0
                     || ((*(*s).options).material as i32) != 0))))
     {
-        SetTimer(h, PREVIEW_TIMER as u64, 170u32, null_mut::<c_void>());
+        SetTimer(h, PREVIEW_TIMER as u64, 170u32, None);
     }
     if preview_command(h, s, ctrl, event) {
         return 1i64;
@@ -3303,7 +3305,9 @@ pub unsafe extern "C" fn inspect_settings(mut options: *mut Inspector) -> bool {
     }
     let mut last: [u16; 256] = [0; 256];
     let initial: *mut u16 = (*options).initial_page;
-    if initial.is_null() && (flag(app.prefs, c"dialogLastPanel".as_ptr().cast_mut()) as i32) != 0 {
+    if initial.is_null()
+        && (flag(app().prefs.get(), c"dialogLastPanel".as_ptr().cast_mut()) as i32) != 0
+    {
         wide(
             &raw mut last as *mut u16,
             ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
@@ -3316,8 +3320,8 @@ pub unsafe extern "C" fn inspect_settings(mut options: *mut Inspector) -> bool {
             (*options).initial_page = &raw mut last as *mut u16;
         }
     }
-    let preview: bool = app.spec_edit;
-    app.spec_edit = false;
+    let preview: bool = app().spec_edit.get();
+    app().spec_edit.set(false);
     if !(*options).material
         && (*options).diagram.is_none()
         && (preview as i32) != 0
@@ -3330,12 +3334,12 @@ pub unsafe extern "C" fn inspect_settings(mut options: *mut Inspector) -> bool {
         };
     }
     let ok: bool = native_dialog(
-        app.instance,
+        app().instance.get(),
         (207u16 as u64) as *mut u16,
         if !(*options).owner.is_null() {
             (*options).owner
         } else {
-            app.main
+            app().main.get()
         },
         settings_proc,
         &raw mut s as i64,
@@ -3356,9 +3360,9 @@ pub unsafe extern "C" fn inspect_settings(mut options: *mut Inspector) -> bool {
             }
         }
     }
-    app.spec_edit = preview;
+    app().spec_edit.set(preview);
     (*options).initial_page = initial;
-    if (flag(app.prefs, c"dialogLastPanel".as_ptr().cast_mut()) as i32) != 0
+    if (flag(app().prefs.get(), c"dialogLastPanel".as_ptr().cast_mut()) as i32) != 0
         && (*(&raw mut s.active_page as *mut u16) as i32) != 0
     {
         let mut page: [i8; 1024] = [0; 1024];

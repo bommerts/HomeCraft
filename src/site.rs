@@ -154,7 +154,7 @@ pub unsafe extern "C" fn terrain_outdated(d: *mut Document) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn site_perimeter(t: *mut Json) -> *mut Json {
     let pts: *mut Json = get(t, c"perimeter".as_ptr().cast_mut());
-    let c: *mut TerrainCache = app.doc.terrain_cache;
+    let c: *mut TerrainCache = app().doc.get().terrain_cache;
     if c.is_null()
         || t.is_null()
         || t != get(plan(), c"terrain".as_ptr().cast_mut())
@@ -186,10 +186,10 @@ pub unsafe extern "C" fn site_perimeter(t: *mut Json) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn terrain_field(p: *mut Json) -> *mut TerrainField {
-    if p != app.doc.plan || app.doc.terrain_cache.is_null() {
+    if rendering_copy() || p != app().doc.get().plan || app().doc.get().terrain_cache.is_null() {
         return terrain_compute(p);
     }
-    let f: *mut TerrainField = cached_field(&raw mut app.doc);
+    let f: *mut TerrainField = cached_field(app().doc.as_ptr());
     if !f.is_null() {
         (*f).refs += 1;
     }
@@ -198,7 +198,7 @@ pub unsafe extern "C" fn terrain_field(p: *mut Json) -> *mut TerrainField {
 
 #[no_mangle]
 pub unsafe extern "C" fn site_default_elevation(q: V) -> f64 {
-    let cache: *mut TerrainCache = app.doc.terrain_cache;
+    let cache: *mut TerrainCache = app().doc.get().terrain_cache;
     if !cache.is_null() && ((*cache).has_z as i32) != 0 {
         return (*cache).last_z;
     }
@@ -214,7 +214,7 @@ pub unsafe extern "C" fn site_default_elevation(q: V) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn site_last_elevation(z: f64) {
-    let cache: *mut TerrainCache = app.doc.terrain_cache;
+    let cache: *mut TerrainCache = app().doc.get().terrain_cache;
     if !cache.is_null() {
         (*cache).last_z = z;
         (*cache).has_z = true;
@@ -223,7 +223,10 @@ pub unsafe extern "C" fn site_last_elevation(z: f64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn site_prefs(p: *mut Json) -> *mut Json {
-    let mut def: *mut Json = copy(property(app.lib.data, c"site.defaults".as_ptr().cast_mut()));
+    let mut def: *mut Json = copy(property(
+        scene_library().data,
+        c"site.defaults".as_ptr().cast_mut(),
+    ));
     if def.is_null() {
         def = node(OBJECT);
     }
@@ -233,7 +236,10 @@ pub unsafe extern "C" fn site_prefs(p: *mut Json) -> *mut Json {
 
 unsafe fn initial_terrain(p: *mut Json) -> *mut Json {
     let cfg: *mut Json = site_prefs(p);
-    let mut t: *mut Json = copy(property(app.lib.data, c"site.terrain".as_ptr().cast_mut()));
+    let mut t: *mut Json = copy(property(
+        scene_library().data,
+        c"site.terrain".as_ptr().cast_mut(),
+    ));
     if t.is_null() {
         t = node(OBJECT);
     }
@@ -500,7 +506,7 @@ unsafe fn clean_site_item(o: *mut Json, group: *mut i8, loading: bool) -> bool {
         }
         if (loading as i32) != 0
             && get(
-                property(app.lib.data, c"site.paved".as_ptr().cast_mut()),
+                property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
                 text(o, c"kind".as_ptr().cast_mut()),
             )
             .is_null()
@@ -542,7 +548,7 @@ unsafe fn clean_site_item(o: *mut Json, group: *mut i8, loading: bool) -> bool {
                 c"raise".as_ptr().cast_mut(),
                 number(
                     get(
-                        property(app.lib.data, c"site.paved".as_ptr().cast_mut()),
+                        property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
                         text(o, c"kind".as_ptr().cast_mut()),
                     ),
                     c"raise".as_ptr().cast_mut(),
@@ -553,7 +559,7 @@ unsafe fn clean_site_item(o: *mut Json, group: *mut i8, loading: bool) -> bool {
     } else if strcmp(group, c"terrainWalls".as_ptr().cast_mut()) == 0 {
         if (loading as i32) != 0
             && get(
-                property(app.lib.data, c"site.walls".as_ptr().cast_mut()),
+                property(scene_library().data, c"site.walls".as_ptr().cast_mut()),
                 text(o, c"kind".as_ptr().cast_mut()),
             )
             .is_null()
@@ -579,7 +585,7 @@ unsafe fn clean_site_item(o: *mut Json, group: *mut i8, loading: bool) -> bool {
     } else if strcmp(group, c"fences".as_ptr().cast_mut()) == 0 {
         if (loading as i32) != 0
             && get(
-                property(app.lib.data, c"site.styles".as_ptr().cast_mut()),
+                property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
                 text(o, c"style".as_ptr().cast_mut()),
             )
             .is_null()
@@ -1270,8 +1276,8 @@ unsafe fn paving_override(kind: *mut i8) -> *mut i8 {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
             if strcmp(kind, names[i as usize]) == 0 {
-                return (&raw mut app.site_preset.material as *mut [i8; 64]).offset(i as isize)
-                    as *mut i8;
+                return (&raw mut (*app().site_preset.as_ptr()).material as *mut [i8; 64])
+                    .offset(i as isize) as *mut i8;
             }
             i += 1;
         }
@@ -1292,7 +1298,7 @@ unsafe fn new_paving_material(cfg: *mut Json, kind: *mut i8) -> *mut i8 {
     }
     return text(
         get(
-            property(app.lib.data, c"site.paved".as_ptr().cast_mut()),
+            property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
             kind,
         ),
         c"material".as_ptr().cast_mut(),
@@ -1300,8 +1306,8 @@ unsafe fn new_paving_material(cfg: *mut Json, kind: *mut i8) -> *mut i8 {
 }
 
 unsafe fn new_fence_style(cfg: *mut Json) -> *mut i8 {
-    return if (*(&raw mut app.site_preset.style as *mut i8) as i32) != 0 {
-        (&raw mut app.site_preset.style as *mut i8)
+    return if (*(&raw mut (*app().site_preset.as_ptr()).style as *mut i8) as i32) != 0 {
+        (&raw mut (*app().site_preset.as_ptr()).style as *mut i8)
     } else {
         text(cfg, c"fenceStyle".as_ptr().cast_mut())
     };
@@ -1309,7 +1315,7 @@ unsafe fn new_fence_style(cfg: *mut Json) -> *mut i8 {
 
 unsafe fn default_fence_height(cfg: *mut Json, style: *mut i8) -> f64 {
     let type_: *mut Json = get(
-        property(app.lib.data, c"site.styles".as_ptr().cast_mut()),
+        property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
         style,
     );
     let height: f64 = number(type_, c"height".as_ptr().cast_mut(), 72.0f64);
@@ -1321,8 +1327,8 @@ unsafe fn default_fence_height(cfg: *mut Json, style: *mut i8) -> f64 {
 }
 
 unsafe fn new_fence_height(cfg: *mut Json) -> f64 {
-    if app.site_preset.height > 0.0f64 {
-        return app.site_preset.height;
+    if app().site_preset.get().height > 0.0f64 {
+        return app().site_preset.get().height;
     }
     return default_fence_height(cfg, new_fence_style(cfg));
 }
@@ -1373,8 +1379,17 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
     });
     if reset {
         if fence {
-            app.site_preset.style[0] = 0 as i8;
-            app.site_preset.height = 0.0f64;
+            app().site_preset.update(|mut preset| {
+                preset.style[0] = 0;
+                preset
+            });
+            {
+                let value = 0.0f64;
+                app().site_preset.update(|mut state| {
+                    state.height = value;
+                    state
+                });
+            };
         } else if !custom.is_null() {
             (*custom) = 0 as i8;
         }
@@ -1416,7 +1431,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut fence_styles as *mut i8,
+            options: fence_styles.as_ptr().cast_mut(),
             ..Default::default()
         };
         f[{
@@ -1483,7 +1498,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: null_mut::<i8>(),
-            items: property(app.lib.data, c"site.materials".as_ptr().cast_mut()),
+            items: property(scene_library().data, c"site.materials".as_ptr().cast_mut()),
         };
         f[{
             let old = n;
@@ -1540,15 +1555,27 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
         if fence {
             if !is(draft, c"style".as_ptr().cast_mut(), style) {
                 snprintf(
-                    &raw mut app.site_preset.style as *mut i8,
+                    &raw mut (*app().site_preset.as_ptr()).style as *mut i8,
                     size_of::<[i8; 32]>(),
                     c"%s".as_ptr().cast_mut(),
                     text(draft, c"style".as_ptr().cast_mut()),
                 );
-                app.site_preset.height = 0.0f64;
+                {
+                    let value = 0.0f64;
+                    app().site_preset.update(|mut state| {
+                        state.height = value;
+                        state
+                    });
+                };
             }
             if !get(draft, c"height".as_ptr().cast_mut()).is_null() {
-                app.site_preset.height = num(draft, c"height".as_ptr().cast_mut());
+                {
+                    let value = num(draft, c"height".as_ptr().cast_mut());
+                    app().site_preset.update(|mut state| {
+                        state.height = value;
+                        state
+                    });
+                };
             }
         } else {
             let width: bool = !get(draft, c"width".as_ptr().cast_mut()).is_null()
@@ -1696,7 +1723,7 @@ pub unsafe extern "C" fn site_create(p: *mut Json, cmd: i32, pts: *mut Json) -> 
         };
         o = create(p, c"terrainWalls".as_ptr().cast_mut(), null_mut::<i8>());
         let type_: *mut Json = get(
-            property(app.lib.data, c"site.walls".as_ptr().cast_mut()),
+            property(scene_library().data, c"site.walls".as_ptr().cast_mut()),
             kind,
         );
         setstr(o, c"kind".as_ptr().cast_mut(), kind);
@@ -1731,7 +1758,7 @@ pub unsafe extern "C" fn site_create(p: *mut Json, cmd: i32, pts: *mut Json) -> 
         o = create(p, c"paved".as_ptr().cast_mut(), null_mut::<i8>());
         let kind: *mut i8 = paved_kind(cmd);
         let type_: *mut Json = get(
-            property(app.lib.data, c"site.paved".as_ptr().cast_mut()),
+            property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
             kind,
         );
         let drive: bool = strcmp(kind, c"driveway".as_ptr().cast_mut()) == 0;
@@ -1821,7 +1848,7 @@ pub unsafe extern "C" fn site_create(p: *mut Json, cmd: i32, pts: *mut Json) -> 
 }
 
 unsafe extern "C" fn finish_site(pts: *mut Json) {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     let edit: *mut Json = node(OBJECT);
     let height: bool = cmd == SITE_LINE || cmd == SITE_SPLINE || cmd == SITE_ELEVATION;
     if height {
@@ -1870,69 +1897,70 @@ unsafe extern "C" fn finish_site(pts: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn site_sketch() -> bool {
-    return app.view == PLAN_VIEW
-        && app
+    return app().view.get() == PLAN_VIEW
+        && app()
             .sketch_done
+            .get()
             .is_some_and(|done| std::ptr::fn_addr_eq(done, finish_site as SketchDone))
-        && app.edit_mode == 0;
+        && app().edit_mode.get() == 0;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn site_closes() -> bool {
-    return (app.sketch_closed as i32) != 0
-        || app.variant == SITE_PROPERTY
-        || app.variant == SITE_FENCE
-        || app.variant == SITE_LINE
-        || app.variant == SITE_SPLINE;
+    return (app().sketch_closed.get() as i32) != 0
+        || app().variant.get() == SITE_PROPERTY
+        || app().variant.get() == SITE_FENCE
+        || app().variant.get() == SITE_LINE
+        || app().variant.get() == SITE_SPLINE;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn site_motion(raw: V, keys: u64) {
     let ctrl: bool = (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0;
     let shift: bool = (keys & 4u64) != 0u64 || (keydown(16) as i32) != 0;
-    app.end = snap_position(
+    app().end.set(snap_position(
         raw,
-        (app.sketch != (null_mut::<c_void>() as *mut Json)),
+        (app().sketch.get() != (null_mut::<c_void>() as *mut Json)),
         ctrl,
         keydown(83),
         shift,
-    );
-    if (count(app.sketch) >= 3
+    ));
+    if (count(app().sketch.get()) >= 3
         && (site_closes() as i32) != 0
-        && dist(xy(at(app.sketch, 0)), raw) * tool_zoom() < 10.0f64)
+        && dist(xy(at(app().sketch.get(), 0)), raw) * tool_zoom() < 10.0f64)
     {
-        app.end = {
-            let value = xy(at(app.sketch, 0));
-            app.snapped = value;
+        app().end.set({
+            let value = xy(at(app().sketch.get(), 0));
+            app().snapped.set(value);
             value
-        };
-        app.snap_active = true;
-        app.snap_kind = SNAP_END;
+        });
+        app().snap_active.set(true);
+        app().snap_kind.set(SNAP_END);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn site_vertex(raw: V, keys: u64) {
     site_motion(raw, keys);
-    let n: i32 = count(app.sketch);
-    let pos: V = app.end;
+    let n: i32 = count(app().sketch.get());
+    let pos: V = app().end.get();
     if (n >= 3
         && (site_closes() as i32) != 0
-        && dist(pos, xy(at(app.sketch, 0))) * tool_zoom() < 10.0f64)
+        && dist(pos, xy(at(app().sketch.get(), 0))) * tool_zoom() < 10.0f64)
     {
-        if !app.sketch_closed {
-            push(app.sketch, copy(at(app.sketch, 0)));
+        if !app().sketch_closed.get() {
+            push(app().sketch.get(), copy(at(app().sketch.get(), 0)));
         }
         sketch_key(13);
         return;
     }
-    if n != 0 && (dist(app.start, pos) < 0.5f64 || n >= 1024) {
+    if n != 0 && (dist(app().start.get(), pos) < 0.5f64 || n >= 1024) {
         return;
     }
     if n == 0 {
         select_one(null_mut::<Json>());
     }
-    app.typed[0] = 0 as i8;
+    app().clear_typed();
     sketch_point(v(
         round(pos.x * 1000.0f64) / 1000.0f64,
         round(pos.y * 1000.0f64) / 1000.0f64,
@@ -1941,25 +1969,25 @@ pub unsafe extern "C" fn site_vertex(raw: V, keys: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn site_key(key: i32) -> bool {
-    if !site_sketch() || app.sketch.is_null() {
+    if !site_sketch() || app().sketch.get().is_null() {
         return false;
     }
-    let n: i32 = count(app.sketch);
+    let n: i32 = count(app().sketch.get());
     if key == 8 || key == 46 {
-        if (*(&raw mut app.typed as *mut i8)) != 0 {
-            app.typed[(strlen(&raw mut app.typed as *mut i8) - 1usize) as usize] = 0 as i8;
+        if (app().typed.get()[0]) != 0 {
+            app().pop_typed();
         } else if n > 1 {
-            remove_at(app.sketch, n - 1);
-            app.start = xy(at(app.sketch, n - 2));
-            site_motion(app.mouse, 0u64);
+            remove_at(app().sketch.get(), n - 1);
+            app().start.set(xy(at(app().sketch.get(), n - 2)));
+            site_motion(app().mouse.get(), 0u64);
         } else {
             cancel_drag();
         }
     } else if key == 27 {
-        if (*(&raw mut app.typed as *mut i8)) != 0 {
-            app.typed[0] = 0 as i8;
+        if (app().typed.get()[0]) != 0 {
+            app().clear_typed();
         } else if n
-            >= (if (app.sketch_closed as i32) != 0 {
+            >= (if (app().sketch_closed.get() as i32) != 0 {
                 3
             } else {
                 2
@@ -1969,32 +1997,32 @@ pub unsafe extern "C" fn site_key(key: i32) -> bool {
         } else {
             cancel_drag();
         }
-    } else if key == 13 && (*(&raw mut app.typed as *mut i8) as i32) != 0 {
+    } else if key == 13 && (app().typed.get()[0] as i32) != 0 {
         let mut len: f64 = 0.0f64;
         let ok: bool = read_field_number(
-            &raw mut app.typed as *mut i8,
+            app().typed.as_ptr().cast::<i8>(),
             DISTANCE,
             units(plan()),
             &raw mut len,
         );
-        app.typed[0] = 0 as i8;
+        app().clear_typed();
         if ((ok as i32) != 0 && len >= 0.5f64 && len < 100000000.0f64) {
-            let u: V = if dist(app.end, app.start) > 0.001f64 {
-                unit(sub(app.end, app.start))
+            let u: V = if dist(app().end.get(), app().start.get()) > 0.001f64 {
+                unit(sub(app().end.get(), app().start.get()))
             } else {
                 v(1.0f64, 0.0f64)
             };
-            let p: V = add(app.start, mul(u, len));
+            let p: V = add(app().start.get(), mul(u, len));
             sketch_point(v(
                 round(p.x * 1000.0f64) / 1000.0f64,
                 round(p.y * 1000.0f64) / 1000.0f64,
             ));
-            if !app.sketch.is_null() {
-                app.end = app.start;
+            if !app().sketch.get().is_null() {
+                app().end.set(app().start.get());
             }
         }
     } else if (key == 13
-        && n < (if (app.sketch_closed as i32) != 0 {
+        && n < (if (app().sketch_closed.get() as i32) != 0 {
             3
         } else {
             2
@@ -2011,7 +2039,7 @@ pub unsafe extern "C" fn site_key(key: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn site_preview(pts: *mut Json) -> *mut Json {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     let o: *mut Json = node(OBJECT);
     let mut result: *mut Json = null_mut::<Json>();
     put(o, c"pts".as_ptr().cast_mut(), copy(pts));
@@ -2047,10 +2075,10 @@ pub unsafe extern "C" fn site_preview(pts: *mut Json) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn site_draw(a: V, b: V) -> bool {
-    if !site_shape_tool(app.variant) {
+    if !site_shape_tool(app().variant.get()) {
         return false;
     }
-    let pts: *mut Json = site_shape(app.variant, a, b);
+    let pts: *mut Json = site_shape(app().variant.get(), a, b);
     finish_site(pts);
     drop(pts);
     return true;
@@ -2058,7 +2086,7 @@ pub unsafe extern "C" fn site_draw(a: V, b: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn site_click(p: V) -> bool {
-    if app.variant != SITE_SET_REF {
+    if app().variant.get() != SITE_SET_REF {
         return false;
     }
     let t: *mut Json = terrain_edit();
@@ -2151,7 +2179,7 @@ unsafe fn cut_buildings() {
 #[no_mangle]
 pub unsafe extern "C" fn site_command(cmd: i32) -> bool {
     if cmd == NEW_SITE_OPTIONS || cmd == RESET_SITE_OPTIONS {
-        new_site_options(app.variant, cmd == RESET_SITE_OPTIONS);
+        new_site_options(app().variant.get(), cmd == RESET_SITE_OPTIONS);
         if !visiting_specs() {
             redraw();
         }
@@ -2253,7 +2281,7 @@ pub unsafe extern "C" fn site_command(cmd: i32) -> bool {
 }
 
 #[no_mangle]
-pub static mut fence_styles: [i8; 133] = [
+pub static fence_styles: [i8; 133] = [
     112i8, 105, 99, 107, 101, 116, 61, 80, 105, 99, 107, 101, 116, 124, 112, 114, 105, 118, 97, 99,
     121, 61, 80, 114, 105, 118, 97, 99, 121, 32, 98, 111, 97, 114, 100, 124, 115, 112, 108, 105,
     116, 45, 114, 97, 105, 108, 61, 83, 112, 108, 105, 116, 32, 114, 97, 105, 108, 124, 99, 104,
@@ -2295,7 +2323,7 @@ unsafe fn describe_terrain(draft: *mut Json, t: *mut Json, f: *mut TerrainField)
         (if f.is_null() {
             c"No surface".as_ptr().cast_mut()
         } else {
-            (if (terrain_outdated(&raw mut app.doc) as i32) != 0 {
+            (if (terrain_outdated(app().doc.as_ptr()) as i32) != 0 {
                 c"Changed. Use Build Terrain to update the surface."
                     .as_ptr()
                     .cast_mut()
@@ -2506,7 +2534,7 @@ pub unsafe extern "C" fn terrain_settings() -> bool {
     };
     let here: f64 = site_height(field, ref_, num(draft, c"grade".as_ptr().cast_mut()));
     terrain_free(field);
-    let mats: *mut Json = property(app.lib.data, c"site.materials".as_ptr().cast_mut());
+    let mats: *mut Json = property(scene_library().data, c"site.materials".as_ptr().cast_mut());
     let mut fields: [Setting; 54] = [Setting { page: wide_ptr!("Terrain"), path: c"grade".as_ptr().cast_mut(), label: wide_ptr!("Finished grade"), type_: DISTANCE, initial:   -12i32  as f64 , min:   -120000i32  as f64 , max: 120000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"elevationMode".as_ptr().cast_mut(), label: wide_ptr!("Elevation reference"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|reference=Reference point|contour0=Zero contour|pad=Building pad elevation".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"datum".as_ptr().cast_mut(), label: wide_ptr!("Building pad elevation"), type_: DISTANCE, initial: z, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"surfaceAt".as_ptr().cast_mut(), label: wide_ptr!("Reference height"), type_: DISTANCE, initial: num(draft, c"grade".as_ptr().cast_mut()), min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"pad".as_ptr().cast_mut(), label: wide_ptr!("Flatten under building"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"padMargin".as_ptr().cast_mut(), label: wide_ptr!("Pad margin"), type_: DISTANCE, initial: 60.0f64, min: 0.0f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"clipBuilding".as_ptr().cast_mut(), label: wide_ptr!("Cut around buildings"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"automaticBounds".as_ptr().cast_mut(), label: wide_ptr!("Automatic perimeter"), type_: CHECK_BOX, initial: (((count(get(t, c"perimeter".as_ptr().cast_mut())) < 3) as i32) as f64), ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"autoRebuild".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_status".as_ptr().cast_mut(), label: wide_ptr!("Status"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_range".as_ptr().cast_mut(), label: wide_ptr!("Elevation range"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_datum".as_ptr().cast_mut(), label: wide_ptr!("Current pad elevation"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_x".as_ptr().cast_mut(), label: wide_ptr!("Reference X"), type_: DISTANCE, initial:  ref_ .x, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_y".as_ptr().cast_mut(), label: wide_ptr!("Reference Y"), type_: DISTANCE, initial:  ref_ .y, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_outside".as_ptr().cast_mut(), label: wide_ptr!("Items outside perimeter"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_fit".as_ptr().cast_mut(), label: wide_ptr!("Fit perimeter to building"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_rebuild".as_ptr().cast_mut(), label: wide_ptr!("Rebuild on OK"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"quality".as_ptr().cast_mut(), label: wide_ptr!("Mesh quality"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"low=Low|medium=Medium|high=High|custom=Custom".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"triangles".as_ptr().cast_mut(), label: wide_ptr!("Custom triangle target"), type_: INTEGER, initial: 32000.0f64, min: 200.0f64, max: 124000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"smoothing".as_ptr().cast_mut(), label: wide_ptr!("Surface smoothing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"linear=Linear|low=Low|medium=Medium|high=High".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"material".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirtMaterial".as_ptr().cast_mut(), label: wide_ptr!("Skirt material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirt".as_ptr().cast_mut(), label: wide_ptr!("Skirt depth"), type_: DISTANCE, initial: 24.0f64, min: 0.0f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"skirtMode".as_ptr().cast_mut(), label: wide_ptr!("Skirt bottom"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|follow=Follow terrain".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"showContours".as_ptr().cast_mut(), label: wide_ptr!("Show contours"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourInterval".as_ptr().cast_mut(), label: wide_ptr!("Contour interval"), type_: POSITIVE, initial:  if  (metric as i32) != 0  { (250.0f64 / 25.4f64) } else { 12.0f64 } , min: 0.1f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"primaryEvery".as_ptr().cast_mut(), label: wide_ptr!("Primary every"), type_: INTEGER, initial:  (if  (metric as i32) != 0  { 4 } else { 5 }) as f64 , min: 1.0f64, max: 1000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourOffset".as_ptr().cast_mut(), label: wide_ptr!("Contour offset"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelContours".as_ptr().cast_mut(), label: wide_ptr!("Label contours"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelSecondary".as_ptr().cast_mut(), label: wide_ptr!("Label secondary"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"highlightNegative".as_ptr().cast_mut(), label: wide_ptr!("Highlight negative"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelUnits".as_ptr().cast_mut(), label: wide_ptr!("Label units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Plan units|ft=Decimal feet|in=Feet and inches|m=Meters|mm=Millimeters".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourSmoothing".as_ptr().cast_mut(), label: wide_ptr!("Smoothing passes"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 6.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"lineColor".as_ptr().cast_mut(), label: wide_ptr!("Perimeter color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"lineWeight".as_ptr().cast_mut(), label: wide_ptr!("Line weight"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"linePattern".as_ptr().cast_mut(), label: wide_ptr!("Line pattern"), type_: CHOICE, initial: 2.0f64, min: 0.0f64, max: 0.0f64, options: c"solid=Solid|dashed=Dashed|dash-dot=Dash-dot".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"fillColor".as_ptr().cast_mut(), label: wide_ptr!("Fill color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"showLabel".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"labelText".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"comments".as_ptr().cast_mut(), label: wide_ptr!("Comments"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_length".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_volume".as_ptr().cast_mut(), label: wide_ptr!("Volume"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_edges".as_ptr().cast_mut(), label: wide_ptr!("Perimeter edges"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_triangles".as_ptr().cast_mut(), label: wide_ptr!("Surface triangles"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Triangle size"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_points".as_ptr().cast_mut(), label: wide_ptr!("Elevation points"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_lines".as_ptr().cast_mut(), label: wide_ptr!("Lines and regions"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_breaks".as_ptr().cast_mut(), label: wide_ptr!("Terrain breaks"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_mods".as_ptr().cast_mut(), label: wide_ptr!("Modifiers and holes"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_defaultContours".as_ptr().cast_mut(), label: wide_ptr!("Reset contour spacing"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_remove".as_ptr().cast_mut(), label: wide_ptr!("Remove elevation data"), type_: CHECK_BOX, ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Terrain Specification"),
@@ -2625,7 +2653,7 @@ pub unsafe extern "C" fn terrain_settings() -> bool {
         if (flag(draft, c"_rebuild".as_ptr().cast_mut()) as i32) != 0
             || (flag(draft, c"_fit".as_ptr().cast_mut()) as i32) != 0
         {
-            terrain_rebuild(&raw mut app.doc);
+            terrain_rebuild(app().doc.as_ptr());
         } else if cleared {
             setbool(t, c"cleared".as_ptr().cast_mut(), true);
         }
@@ -2832,7 +2860,7 @@ unsafe fn valid_gates(fence: *mut Json) -> bool {
 
 unsafe fn fence_style(o: *mut Json) -> *mut Json {
     return get(
-        property(app.lib.data, c"site.styles".as_ptr().cast_mut()),
+        property(scene_library().data, c"site.styles".as_ptr().cast_mut()),
         text(o, c"style".as_ptr().cast_mut()),
     );
 }
@@ -3306,7 +3334,7 @@ unsafe fn edit_fence(o: *mut Json) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut fence_styles as *mut i8,
+            options: fence_styles.as_ptr().cast_mut(),
             ..Default::default()
         };
         values[1] = Setting {
@@ -3596,7 +3624,7 @@ unsafe fn feature_level(e: *mut SiteFeature, kind: *mut i8) -> f64 {
         );
     }
     let def: *mut Json = get(
-        property(app.lib.data, c"site.paved".as_ptr().cast_mut()),
+        property(scene_library().data, c"site.paved".as_ptr().cast_mut()),
         kind,
     );
     return fabs(num(def, c"raise".as_ptr().cast_mut()));
@@ -3688,14 +3716,14 @@ unsafe extern "C" fn site_feature_changed(
 }
 
 unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
-    let defs: *mut Json = property(app.lib.data, c"site.paved".as_ptr().cast_mut());
+    let defs: *mut Json = property(scene_library().data, c"site.paved".as_ptr().cast_mut());
     let def: *mut Json = get(defs, text(o, c"kind".as_ptr().cast_mut()));
     let feature: bool = flag(def, c"feature".as_ptr().cast_mut());
     let line: bool =
         !wall && (is(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0;
     let options: *mut Json = node(ARRAY);
     let materials: *mut Json = copy(property(
-        app.lib.data,
+        scene_library().data,
         c"site.materials".as_ptr().cast_mut(),
     ));
     if !wall {
@@ -3735,7 +3763,7 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
     }
     let mat: *mut i8 = site_surface(plan(), o);
     if find_id(materials, mat).is_null() {
-        let m: *mut Json = material_def(app.lib, plan(), mat);
+        let m: *mut Json = material_def(scene_library(), plan(), mat);
         setstr(
             list_row(
                 materials,

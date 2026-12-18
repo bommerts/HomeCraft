@@ -14647,6 +14647,8 @@ int main(int argc, char **argv) {
     SendMessageW(host, WM_CLOSE, 0, 0);
     CHECK(!IsWindow(host));
     desktop_dispose();
+    CHECK(!app.doc.plan && !app.lib.data && !app.prefs && !app.font && !app.rc && !app.dc);
+    desktop_dispose();
     check_ui_idle();
     CHECK(DeleteFileW(app.preferences_path) || (argc == 2 && GetLastError() == ERROR_FILE_NOT_FOUND));
     CHECK(RemoveDirectoryW(dir));

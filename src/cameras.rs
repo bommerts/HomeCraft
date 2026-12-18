@@ -1195,7 +1195,7 @@ pub unsafe extern "C" fn camera_preview(cmd: i32, a: V, b: V, edge: *mut V) -> *
         cmd,
         a,
         b,
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         1.0f64,
         true,
         edge,
@@ -1900,8 +1900,8 @@ pub unsafe extern "C" fn camera_drag(
             mul(add(first, last), 0.5f64),
             sub(last, first),
             dist(first, last),
-            if app.height != 0 {
-                ((app.width as f64) / (app.height as f64))
+            if app().height.get() != 0 {
+                ((app().width.get() as f64) / (app().height.get() as f64))
             } else {
                 1.5f64
             },

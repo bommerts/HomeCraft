@@ -4,12 +4,15 @@ unsafe fn electrical(p: *mut Json) -> *mut Json {
 }
 
 unsafe fn devices() -> *mut Json {
-    return get(app.lib.data, c"items".as_ptr().cast_mut());
+    return get(scene_library().data, c"items".as_ptr().cast_mut());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn device_meta(o: *mut Json) -> *mut Json {
-    return get(definition(app.lib, o), c"electrical".as_ptr().cast_mut());
+    return get(
+        definition(scene_library(), o),
+        c"electrical".as_ptr().cast_mut(),
+    );
 }
 
 #[no_mangle]
@@ -32,7 +35,7 @@ pub unsafe extern "C" fn electrical_slot(p: *mut Json, key: *mut i8) -> *mut Jso
             devices(),
             text(
                 property(
-                    app.lib.data,
+                    scene_library().data,
                     c"electrical.defaults.library".as_ptr().cast_mut(),
                 ),
                 key,
@@ -202,7 +205,7 @@ pub unsafe extern "C" fn select_device_default(
 #[no_mangle]
 pub unsafe extern "C" fn device_slot(o: *mut Json, exterior: bool) -> *mut i8 {
     let m: *mut Json = device_meta(o);
-    let it: *mut Json = definition(app.lib, o);
+    let it: *mut Json = definition(scene_library(), o);
     if it.is_null()
         || (is(
             o,
@@ -332,20 +335,20 @@ pub unsafe extern "C" fn electrical_set_default(
     return select_device_default(
         cfg,
         key,
-        definition(app.lib, o),
+        definition(scene_library(), o),
         get(o, c"props".as_ptr().cast_mut()),
     );
 }
 
 unsafe fn exterior_device(o: *mut Json) -> bool {
-    let index: i32 = room_at(&raw mut app.faces, device_anchor(o));
+    let index: i32 = room_at(app().faces.as_ptr(), device_anchor(o));
     if index < 0 {
         return true;
     }
     let kind: *mut i8 = room_kind(
-        app.lib,
+        scene_library(),
         plan(),
-        (*app.faces.room.offset(index as isize)).tag,
+        (*app().faces.get().room.offset(index as isize)).tag,
     );
     return strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
         || strcmp(kind, c"porch".as_ptr().cast_mut()) == 0;
@@ -393,7 +396,7 @@ unsafe fn back(o: *mut Json) -> V {
 #[no_mangle]
 pub unsafe extern "C" fn device_anchor(o: *mut Json) -> V {
     return if (is(
-        definition(app.lib, o),
+        definition(scene_library(), o),
         c"mount".as_ptr().cast_mut(),
         c"wall".as_ptr().cast_mut(),
     ) as i32)
@@ -606,7 +609,7 @@ unsafe fn remove_device(p: *mut Json, o: *mut Json) {
         if selected(o) {
             toggle_selection(o);
         }
-        if app.wire == o || app.wire_press == o || app.wire_first == o {
+        if app().wire.get() == o || app().wire_press.get() == o || app().wire_first.get() == o {
             reset_wiring();
         }
     }
@@ -634,7 +637,10 @@ unsafe fn unique_pair(wires: *mut Json, count0: i32, a: *mut i8, b: *mut i8) -> 
 }
 
 unsafe fn migrate_electrical(p: *mut Json) {
-    let d: *mut Json = property(app.lib.data, c"electrical.defaults".as_ptr().cast_mut());
+    let d: *mut Json = property(
+        scene_library().data,
+        c"electrical.defaults".as_ptr().cast_mut(),
+    );
     let s: *mut Json = settings(p);
     if d.is_null() || s.is_null() {
         return;
@@ -784,7 +790,10 @@ unsafe fn migrate_electrical(p: *mut Json) {
     let sets: *mut Json = get(p, c"layerSets".as_ptr().cast_mut());
     if find_id(sets, c"electrical-plan".as_ptr().cast_mut()).is_null() {
         let template0: *mut Json = get(
-            at(get(app.lib.data, c"templates".as_ptr().cast_mut()), 0),
+            at(
+                get(scene_library().data, c"templates".as_ptr().cast_mut()),
+                0,
+            ),
             c"plan".as_ptr().cast_mut(),
         );
         let original: *mut Json = find_id(
@@ -1069,7 +1078,7 @@ pub unsafe extern "C" fn normalize_electrical(p: *mut Json, migration: bool) {
     let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
     let cfg: *mut Json = electrical(p);
     let sets: *mut Json = get(p, c"lightSets".as_ptr().cast_mut());
-    if !get(app.lib.data, c"electrical".as_ptr().cast_mut()).is_null() {
+    if !get(scene_library().data, c"electrical".as_ptr().cast_mut()).is_null() {
         {
             let mut i: i32 = count(items) - 1;
             while i >= 0 {
@@ -1200,7 +1209,7 @@ unsafe fn endpoints(p: *mut Json, o: *mut Json, a: *mut *mut Json, b: *mut *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn wire_radius(o: *mut Json) -> f64 {
-    let it: *mut Json = definition(app.lib, o);
+    let it: *mut Json = definition(scene_library(), o);
     return if (is(
         it,
         c"mount".as_ptr().cast_mut(),
@@ -1339,16 +1348,16 @@ pub unsafe extern "C" fn wire_bend(p: *mut Json, o: *mut Json, q: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn reset_wiring() {
-    app.wire = {
+    app().wire.set({
         let value = {
             let value = null_mut::<Json>();
-            app.wire_press = value;
+            app().wire_press.set(value);
             value
         };
-        app.wire_first = value;
+        app().wire_first.set(value);
         value
-    };
-    app.wire_chained = false;
+    });
+    app().wire_chained.set(false);
 }
 
 #[no_mangle]
@@ -1398,13 +1407,17 @@ unsafe fn live_device(o: *mut Json) -> bool {
 }
 
 unsafe fn next_wire(target: *mut Json, mut star: bool, keep: bool) {
-    star = (star as i32) != 0 || (app.wire_star as i32) != 0;
-    let first: *mut Json = if (live_device(app.wire_first) as i32) != 0 {
-        app.wire_first
+    star = (star as i32) != 0 || (app().wire_star.get() as i32) != 0;
+    let first: *mut Json = if (live_device(app().wire_first.get()) as i32) != 0 {
+        app().wire_first.get()
     } else {
-        app.wire
+        app().wire.get()
     };
-    let start: *mut Json = if (star as i32) != 0 { first } else { app.wire };
+    let start: *mut Json = if (star as i32) != 0 {
+        first
+    } else {
+        app().wire.get()
+    };
     if !live_device(start)
         || target.is_null()
         || start == target
@@ -1415,12 +1428,16 @@ unsafe fn next_wire(target: *mut Json, mut star: bool, keep: bool) {
     let wire: *mut Json = connect_wire(plan(), start, target);
     if wire.is_null() {
         if !star {
-            app.wire = target;
+            app().wire.set(target);
         }
         return;
     }
     let a: *mut Json = string_value(id(first));
-    let b: *mut Json = string_value(id(if (star as i32) != 0 { app.wire } else { target }));
+    let b: *mut Json = string_value(id(if (star as i32) != 0 {
+        app().wire.get()
+    } else {
+        target
+    }));
     let link: *mut Json = string_value(id(wire));
     if keep {
         select_one(wire);
@@ -1430,8 +1447,12 @@ unsafe fn next_wire(target: *mut Json, mut star: bool, keep: bool) {
     if (keep as i32) != 0
         && !find_id(get(plan(), c"wires".as_ptr().cast_mut()), str(link)).is_null()
     {
-        app.wire_first = find_id(get(plan(), c"objects".as_ptr().cast_mut()), str(a));
-        app.wire = find_id(get(plan(), c"objects".as_ptr().cast_mut()), str(b));
+        app()
+            .wire_first
+            .set(find_id(get(plan(), c"objects".as_ptr().cast_mut()), str(a)));
+        app()
+            .wire
+            .set(find_id(get(plan(), c"objects".as_ptr().cast_mut()), str(b)));
     }
     drop(a);
     drop(b);
@@ -1441,7 +1462,7 @@ unsafe fn next_wire(target: *mut Json, mut star: bool, keep: bool) {
 #[no_mangle]
 pub unsafe extern "C" fn wire_click(q: V, star: bool) {
     let target: *mut Json = wire_target(q);
-    if !live_device(app.wire) {
+    if !live_device(app().wire.get()) {
         reset_wiring();
     }
     if target.is_null() || (layer_locked(c"electrical-wiring".as_ptr().cast_mut()) as i32) != 0 {
@@ -1450,20 +1471,20 @@ pub unsafe extern "C" fn wire_click(q: V, star: bool) {
         redraw();
         return;
     }
-    let chain: bool = (app.wire != (null_mut::<c_void>() as *mut Json));
+    let chain: bool = (app().wire.get() != (null_mut::<c_void>() as *mut Json));
     if !chain {
-        app.wire_first = {
+        app().wire_first.set({
             let value = target;
-            app.wire = value;
+            app().wire.set(value);
             value
-        };
+        });
         select_one(target);
-    } else if target != app.wire {
+    } else if target != app().wire.get() {
         next_wire(target, star, true);
     }
     if live_device(target) {
-        app.wire_press = target;
-        app.wire_chained = chain;
+        app().wire_press.set(target);
+        app().wire_chained.set(chain);
     }
     browser_refresh(P_PROPERTIES, false);
     redraw();
@@ -1471,17 +1492,17 @@ pub unsafe extern "C" fn wire_click(q: V, star: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn wire_release(q: V, star: bool, grip: bool) {
-    let press: *mut Json = app.wire_press;
-    let chain: bool = app.wire_chained;
-    app.wire_press = null_mut::<Json>();
+    let press: *mut Json = app().wire_press.get();
+    let chain: bool = app().wire_chained.get();
+    app().wire_press.set(null_mut::<Json>());
     if (live_device(press) as i32) != 0
-        && ((grip as i32) != 0 || dist(q, world(app.press_pixel)) * tool_zoom() >= 5.0f64)
+        && ((grip as i32) != 0 || dist(q, world(app().press_pixel.get())) * tool_zoom() >= 5.0f64)
     {
         let target: *mut Json = wire_target(q);
         if !target.is_null() && target != press {
-            app.wire = press;
-            if app.wire_first.is_null() {
-                app.wire_first = press;
+            app().wire.set(press);
+            if app().wire_first.get().is_null() {
+                app().wire_first.set(press);
             }
             next_wire(target, star, !grip);
             if !chain {
@@ -1746,7 +1767,7 @@ pub unsafe extern "C" fn electrical_schedule(p: *mut Json, level: *mut i8) -> *m
             {
                 let o: *mut Json = at(items, i);
                 let m: *mut Json = device_meta(o);
-                let it: *mut Json = definition(app.lib, o);
+                let it: *mut Json = definition(scene_library(), o);
                 if (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level))
                     || !device_connectable(o)
                 {
@@ -2058,7 +2079,7 @@ unsafe fn device_name(o: *mut Json, labels: *mut Json, out: *mut i8, cap: i32) -
         );
         return out;
     }
-    return text(definition(app.lib, o), c"name".as_ptr().cast_mut());
+    return text(definition(scene_library(), o), c"name".as_ptr().cast_mut());
 }
 
 // Keep the dialog's fixed byte limits, including the final zero.
@@ -2147,7 +2168,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
     }
     let p: *mut Json = plan();
     let m: *mut Json = device_meta(o);
-    let it: *mut Json = definition(app.lib, o);
+    let it: *mut Json = definition(scene_library(), o);
     if !get(o, c"from".as_ptr().cast_mut()).is_null()
         && !get(o, c"to".as_ptr().cast_mut()).is_null()
         && strcmp(entity_group(p, o), c"wires".as_ptr().cast_mut()) == 0
@@ -2565,11 +2586,11 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             let start: *mut Json = find_id(get(plan(), c"objects".as_ptr().cast_mut()), id(draft));
             if !start.is_null() && (live_device(start) as i32) != 0 {
                 set_tool(WIRE);
-                app.wire_first = {
+                app().wire_first.set({
                     let value = start;
-                    app.wire = value;
+                    app().wire.set(value);
                     value
-                };
+                });
                 select_one(start);
             }
         }
@@ -2601,27 +2622,29 @@ unsafe fn device_for_tool(cmd: i32) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn sync_device_placement() {
-    if app.tool == PLACE && (device_tool(app.variant) as i32) != 0 {
-        choose_placement_item(device_for_tool(app.variant));
+    if app().tool.get() == PLACE && (device_tool(app().variant.get()) as i32) != 0 {
+        choose_placement_item(device_for_tool(app().variant.get()));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn electrical_place(pos: V) -> bool {
-    if !device_tool(app.variant) && get(app.item, c"electrical".as_ptr().cast_mut()).is_null() {
+    if !device_tool(app().variant.get())
+        && get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null()
+    {
         return false;
     }
-    if layer_locked(text(app.item, c"layer".as_ptr().cast_mut())) {
+    if layer_locked(text(app().item.get(), c"layer".as_ptr().cast_mut())) {
         status();
         return true;
     }
     let o: *mut Json = device_at(
         plan(),
         floor_data(),
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         pos,
-        app.variant,
-        app.item,
+        app().variant.get(),
+        app().item.get(),
         false,
     );
     if o.is_null() {
@@ -2635,14 +2658,14 @@ pub unsafe extern "C" fn electrical_place(pos: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn electrical_click(q: V) -> bool {
-    if app.variant != EL_AUTO_OUTLET {
+    if app().variant.get() != EL_AUTO_OUTLET {
         return false;
     }
     if layer_locked(c"electrical".as_ptr().cast_mut()) {
         status();
         return true;
     }
-    let index: i32 = room_at(&raw mut app.faces, q);
+    let index: i32 = room_at(app().faces.as_ptr(), q);
     if index < 0 {
         notice(wide_ptr!(
             "Click inside a room. Use the Outlet tool to place outlets outside."
@@ -2652,7 +2675,7 @@ pub unsafe extern "C" fn electrical_click(q: V) -> bool {
     if auto_devices(
         plan(),
         floor_data(),
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         index,
         false,
         false,
@@ -2669,12 +2692,12 @@ pub unsafe extern "C" fn electrical_click(q: V) -> bool {
 pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
     let p: *mut Json = plan();
     if device_tool(cmd) {
-        app.item = device_for_tool(cmd);
+        app().item.set(device_for_tool(cmd));
         start_variant(PLACE, cmd, null_mut::<Json>());
         return true;
     }
     if cmd == EL_AUTO_OUTLET {
-        if app.view != PLAN_VIEW {
+        if app().view.get() != PLAN_VIEW {
             show_view(PLAN_VIEW);
         }
         start_variant(SELECT_TOOL, cmd, null_mut::<Json>());
@@ -2687,7 +2710,7 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
         let mut room: i32 = -1i32;
         {
             let mut j: i32 = 0;
-            'cycle1: while j < app.faces.n {
+            'cycle1: while j < app().faces.get().n {
                 if room_selected(j) {
                     room = -2i32;
                     break 'cycle1;
@@ -2698,7 +2721,7 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
         let n: i32 = auto_devices(
             p,
             floor_data(),
-            &raw mut app.faces,
+            app().faces.as_ptr(),
             room,
             cmd == EL_AUTO_LIGHT,
             cmd == EL_FLOOR_OUTLETS && room == (-1i32),
@@ -2771,7 +2794,7 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
             },
         );
         if native_prompt(
-            app.main,
+            app().main.get(),
             &raw mut message as *mut u16,
             wide_ptr!("Delete Wiring"),
             ((4 | 256) | 32) as u32,

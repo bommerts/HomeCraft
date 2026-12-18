@@ -1021,9 +1021,9 @@ struct JoinPart {
 pub unsafe extern "C" fn cad_join_selection() -> *mut Json {
     let n: i32 = selection_count();
     if (n < 2
-        || !open_line(PlanRef::from_raw(app.sel))
-        || !cad_selected(app.sel)
-        || (item_locked(app.sel) as i32) != 0)
+        || !open_line(PlanRef::from_raw(app().sel.get()))
+        || !cad_selected(app().sel.get())
+        || (item_locked(app().sel.get()) as i32) != 0)
     {
         return null_mut::<Json>();
     }
@@ -1152,7 +1152,7 @@ pub unsafe extern "C" fn cad_join_selection() -> *mut Json {
             remove_at(chain, count(chain) - 1);
         }
         out = piece(
-            app.sel,
+            app().sel.get(),
             c"polyline".as_ptr().cast_mut(),
             chain,
             false,
@@ -1633,26 +1633,26 @@ pub unsafe extern "C" fn cad_stretch(a: V, b: V, delta: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_stretch_preview(o: *mut Json) -> *mut Json {
-    if app.variant != CAD_STRETCH
-        || app.drag != DRAG_CAD
-        || (app.printing as i32) != 0
-        || get(app.tool_options, c"a".as_ptr().cast_mut()).is_null()
+    if app().variant.get() != CAD_STRETCH
+        || app().drag.get() != DRAG_CAD
+        || (app().printing.get() as i32) != 0
+        || get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()
     {
         return null_mut::<Json>();
     }
-    let a: V = pt(app.tool_options, c"a".as_ptr().cast_mut());
-    let b: V = pt(app.tool_options, c"b".as_ptr().cast_mut());
+    let a: V = pt(app().tool_options.get(), c"a".as_ptr().cast_mut());
+    let b: V = pt(app().tool_options.get(), c"b".as_ptr().cast_mut());
     if !stretchable(o, a, b) {
         return null_mut::<Json>();
     }
     let preview: *mut Json = copy(o);
-    stretch_body(preview, a, b, sub(app.end, app.start));
+    stretch_body(preview, a, b, sub(app().end.get(), app().start.get()));
     return preview;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_stretch_start(q: V) {
-    let ops: *mut Json = app.tool_options;
+    let ops: *mut Json = app().tool_options.get();
     if get(ops, c"a".as_ptr().cast_mut()).is_null()
         || !in_box(
             q,
@@ -1667,7 +1667,7 @@ pub unsafe extern "C" fn cad_stretch_start(q: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_stretch_release(start: V, end: V) {
-    let ops: *mut Json = app.tool_options;
+    let ops: *mut Json = app().tool_options.get();
     if get(ops, c"a".as_ptr().cast_mut()).is_null() {
         if fabs(start.x - end.x) >= 1.0f64 && fabs(start.y - end.y) >= 1.0f64 {
             setpt(ops, c"a".as_ptr().cast_mut(), start);
@@ -1687,7 +1687,7 @@ pub unsafe extern "C" fn cad_stretch_release(start: V, end: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_picking() -> bool {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     return cmd == CAD_PICK
         || cmd == CAD_BREAK
         || cmd == CAD_JOIN
@@ -1699,8 +1699,8 @@ pub unsafe extern "C" fn cad_picking() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_edit_motion(p: V, keys: u64) {
-    app.snap_active = false;
-    if app.variant == CAD_BREAK {
+    app().snap_active.set(false);
+    if app().variant.get() == CAD_BREAK {
         snap_position(
             p,
             false,
@@ -1711,9 +1711,13 @@ pub unsafe extern "C" fn cad_edit_motion(p: V, keys: u64) {
     } else {
         let hit: *mut Json = cad_target(p);
         if !hit.is_null() {
-            setstr(app.tool_options, c"hover".as_ptr().cast_mut(), id(hit));
+            setstr(
+                app().tool_options.get(),
+                c"hover".as_ptr().cast_mut(),
+                id(hit),
+            );
         } else {
-            unset(app.tool_options, c"hover".as_ptr().cast_mut());
+            unset(app().tool_options.get(), c"hover".as_ptr().cast_mut());
         }
     }
     redraw();
@@ -1738,11 +1742,11 @@ unsafe fn restore_boundaries(ids: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_edit_click(p: V) -> bool {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     if !cad_picking() {
         return false;
     }
-    let ops: *mut Json = app.tool_options;
+    let ops: *mut Json = app().tool_options.get();
     let o: *mut Json = cad_target(p);
     let shapes: *mut Json = get(plan(), c"cadShapes".as_ptr().cast_mut());
     if cmd == CAD_PICK {
@@ -2256,24 +2260,28 @@ pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
         || cmd == CAD_CHAMFER
     {
         let opts: *mut Json = node(OBJECT);
-        if cmd == CAD_BREAK && (cad_selected(app.sel) as i32) != 0 {
-            setstr(opts, c"target".as_ptr().cast_mut(), id(app.sel));
+        if cmd == CAD_BREAK && (cad_selected(app().sel.get()) as i32) != 0 {
+            setstr(opts, c"target".as_ptr().cast_mut(), id(app().sel.get()));
         }
         if (cmd == CAD_JOIN || cmd == CAD_FILLET || cmd == CAD_CHAMFER)
-            && (cad_selected(app.sel) as i32) != 0
-            && (open_line(PlanRef::from_raw(app.sel)) as i32) != 0
-            && count(get(app.sel, c"pts".as_ptr().cast_mut())) == 2
+            && (cad_selected(app().sel.get()) as i32) != 0
+            && (open_line(PlanRef::from_raw(app().sel.get())) as i32) != 0
+            && count(get(app().sel.get(), c"pts".as_ptr().cast_mut())) == 2
         {
-            let a: V = vertex(PlanRef::from_raw(app.sel), 0);
-            let b: V = vertex(PlanRef::from_raw(app.sel), 1);
-            let q: V = (if ((app.have_click as i32) != 0
-                && dist(closest(app.last_click, a, b), app.last_click) * tool_zoom() < 12.0f64)
+            let a: V = vertex(PlanRef::from_raw(app().sel.get()), 0);
+            let b: V = vertex(PlanRef::from_raw(app().sel.get()), 1);
+            let q: V = (if ((app().have_click.get() as i32) != 0
+                && dist(
+                    closest(app().last_click.get(), a, b),
+                    app().last_click.get(),
+                ) * tool_zoom()
+                    < 12.0f64)
             {
-                app.last_click
+                app().last_click.get()
             } else {
                 mul(add(a, b), 0.5f64)
             });
-            setstr(opts, c"first".as_ptr().cast_mut(), id(app.sel));
+            setstr(opts, c"first".as_ptr().cast_mut(), id(app().sel.get()));
             setpt(opts, c"pick".as_ptr().cast_mut(), q);
         }
         if cmd == CAD_TRIM || cmd == CAD_EXTEND {
@@ -2305,7 +2313,7 @@ pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
     {
         return false;
     }
-    if !cad_selected(app.sel) {
+    if !cad_selected(app().sel.get()) {
         notice(wide_ptr!("Select a CAD object first."));
         return true;
     }
@@ -2323,7 +2331,7 @@ pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == CAD_CONVERT {
-        if convert_dialog(app.sel) {
+        if convert_dialog(app().sel.get()) {
             changed(true);
         }
         return true;
@@ -2332,7 +2340,7 @@ pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
     if cmd == CAD_JOIN_CHAINS {
         ok = (cad_join_selection() != (null_mut::<c_void>() as *mut Json));
     } else if cmd == CAD_SPLIT_LINES {
-        ok = cad_convert(app.sel, c"segments".as_ptr().cast_mut(), 96);
+        ok = cad_convert(app().sel.get(), c"segments".as_ptr().cast_mut(), 96);
     } else {
         {
             let mut i: i32 = 0;

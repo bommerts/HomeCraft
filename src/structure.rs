@@ -174,7 +174,7 @@ unsafe fn fit_structure(p: *mut Json, level: *mut Json, f: *mut Faces, o: *mut J
         return;
     }
     let mut bottom: f64 = 0.0f64;
-    let ceiling: f64 = ceiling_at(app.lib, p, level, f, xy(o), &raw mut bottom);
+    let ceiling: f64 = ceiling_at(scene_library(), p, level, f, xy(o), &raw mut bottom);
     fit_size(o, ceiling - bottom);
     unset(props, c"autoFit".as_ptr().cast_mut());
     setbool(props, c"fitCeiling".as_ptr().cast_mut(), true);
@@ -406,16 +406,16 @@ pub unsafe extern "C" fn new_item(
 
 #[no_mangle]
 pub unsafe extern "C" fn item_placement(it: *mut Json, pos: V, w: *mut Json, angle: *mut f64) -> V {
-    let mut q: V = (if app.view != PLAN_VIEW {
+    let mut q: V = (if app().view.get() != PLAN_VIEW {
         pos
     } else {
-        (if ((app.snap_active as i32) != 0 && dist(pos, app.mouse) < 0.0001f64) {
-            app.snapped
+        (if ((app().snap_active.get() as i32) != 0 && dist(pos, app().mouse.get()) < 0.0001f64) {
+            app().snapped.get()
         } else {
             snap_position(pos, false, keydown(17), keydown(83), keydown(16))
         })
     });
-    (*angle) = app.placement_angle;
+    (*angle) = app().placement_angle.get();
     if !w.is_null()
         && (option(it, c"snapToWalls".as_ptr().cast_mut(), true) as i32) != 0
         && !keydown(17)
@@ -445,18 +445,19 @@ pub unsafe extern "C" fn item_placement(it: *mut Json, pos: V, w: *mut Json, ang
 
 #[no_mangle]
 pub unsafe extern "C" fn rotate_placement(backwards: bool) -> bool {
-    if app.tool != PLACE || app.item.is_null() {
+    if app().tool.get() != PLACE || app().item.get().is_null() {
         return false;
     }
-    app.placement_angle = remainder(
-        app.placement_angle
+    app().placement_angle.set(remainder(
+        app().placement_angle.get()
             + (((if (backwards as i32) != 0 { (-1i32) } else { 1 }) as f64) * 3.141592653589793f64)
                 / 2.0f64,
         2.0f64 * 3.141592653589793f64,
-    );
-    if app.variant == STRUCT_COLUMN || app.variant == STRUCT_SOFFIT {
-        app.structure_angles[((app.variant == STRUCT_SOFFIT) as i32) as usize] =
-            app.placement_angle;
+    ));
+    if app().variant.get() == STRUCT_COLUMN || app().variant.get() == STRUCT_SOFFIT {
+        app().structure_angles.as_array_of_cells()
+            [((app().variant.get() == STRUCT_SOFFIT) as i32) as usize]
+            .set(app().placement_angle.get());
     }
     redraw();
     return true;
@@ -464,10 +465,10 @@ pub unsafe extern "C" fn rotate_placement(backwards: bool) -> bool {
 
 unsafe fn structure_tool(cmd: i32) -> bool {
     let k: i32 = (cmd == STRUCT_SOFFIT) as i32;
-    let mut item: *mut Json = app.structure_items[k as usize];
+    let mut item: *mut Json = app().structure_items.get()[k as usize];
     if item.is_null() {
         item = get(
-            get(app.lib.data, c"items".as_ptr().cast_mut()),
+            get(scene_library().data, c"items".as_ptr().cast_mut()),
             if k != 0 {
                 c"soffit-box".as_ptr().cast_mut()
             } else {
@@ -478,15 +479,17 @@ unsafe fn structure_tool(cmd: i32) -> bool {
     if item.is_null() {
         return false;
     }
-    app.item = item;
+    app().item.set(item);
     start_variant(PLACE, cmd, null_mut::<Json>());
-    app.placement_angle = app.structure_angles[k as usize];
+    app()
+        .placement_angle
+        .set(app().structure_angles.get()[k as usize]);
     return true;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn beam_settings(o: *mut Json, a: V, b: V) {
-    let mut t: BeamPreset = app.beam_preset;
+    let mut t: BeamPreset = app().beam_preset.get();
     if t.plies == 0 {
         t = BeamPreset {
             width: 4.5f64,
@@ -540,10 +543,10 @@ pub unsafe extern "C" fn beam_stock(t: *mut Json, stock: *mut i8) {
 pub unsafe extern "C" fn structure_command(cmd: i32) -> bool {
     if cmd == NEW_BEAM_OPTIONS || cmd == RESET_BEAM_OPTIONS {
         if cmd == RESET_BEAM_OPTIONS {
-            app.beam_preset = BeamPreset::default();
+            app().beam_preset.set(BeamPreset::default());
         } else {
             let o: *mut Json = node(OBJECT);
-            beam_settings(o, app.mouse, app.mouse);
+            beam_settings(o, app().mouse.get(), app().mouse.get());
             beam_dialog(o, true);
             drop(o);
         }
@@ -653,10 +656,10 @@ unsafe fn resize_beam(draft: *mut Json, previous: *mut Json) {
             draft,
             c"top".as_ptr().cast_mut(),
             ceiling_at(
-                app.lib,
+                scene_library(),
                 plan(),
                 floor_data(),
-                &raw mut app.faces,
+                app().faces.as_ptr(),
                 mid,
                 null_mut::<f64>(),
             ),
@@ -730,7 +733,13 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
     setnum(
         t,
         c"top".as_ptr().cast_mut(),
-        beam_top(app.lib, plan(), floor_data(), &raw mut app.faces, o),
+        beam_top(
+            scene_library(),
+            plan(),
+            floor_data(),
+            app().faces.as_ptr(),
+            o,
+        ),
     );
     setnum(t, c"length".as_ptr().cast_mut(), length(vec(o)));
     setnum(t, c"angle".as_ptr().cast_mut(), atan2(vec(o).y, vec(o).x));
@@ -942,7 +951,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
     drop(e.previous);
     if ok {
         if preset {
-            app.beam_preset = BeamPreset {
+            app().beam_preset.set(BeamPreset {
                 width: num(t, c"width".as_ptr().cast_mut()),
                 depth: num(t, c"depth".as_ptr().cast_mut()),
                 top: num(t, c"top".as_ptr().cast_mut()),
@@ -953,7 +962,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
                     c"drywall".as_ptr().cast_mut(),
                 ),
                 fixed: !flag(t, c"atCeiling".as_ptr().cast_mut()),
-            };
+            });
             drop(t);
             release_finish_choices(materials);
             return;
@@ -1029,10 +1038,10 @@ unsafe extern "C" fn structure_edited(h: *mut c_void, changes: *mut Json, contex
     let t: *mut Json = inspector_draft((*e).initial, changes);
     let mut bottom: f64 = 0.0f64;
     let mut ceiling: f64 = ceiling_at(
-        app.lib,
+        scene_library(),
         plan(),
         floor_data(),
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         xy(t),
         &raw mut bottom,
     );

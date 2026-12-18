@@ -584,19 +584,25 @@ platform steps. Camera turns and pauses never change the ground level. */
 
 #[no_mangle]
 pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Route) {
-    if r.is_null()
-        || (*r).n < 2
-        || !(*r).feet.is_null()
-        || !get(walk, c"focus".as_ptr().cast_mut()).is_null()
-    {
+    if r.is_null() || (*r).n < 2 || !(*r).feet.is_null() {
         return;
+    }
+    let heights = walk_heights(p, walk, route_slice((*r).pts, (*r).n));
+    if !heights.is_empty() {
+        (*r).feet = crt_array(&heights);
+    }
+}
+
+unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> {
+    if points.len() < 2 || !get(walk, c"focus".as_ptr().cast_mut()).is_null() {
+        return Vec::new();
     }
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let base: *mut Json = find_id(levels, text(walk, c"levelId".as_ptr().cast_mut()));
     let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
     let decks: *mut Json = get(p, c"decks".as_ptr().cast_mut());
     if base.is_null() || count(levels) > 256 {
-        return;
+        return Vec::new();
     }
     let boxes: Vec<Bounds> = (0..count(stairs))
         .map(|i| stair_layout(p, at(stairs, i), None, null_mut::<c_void>()).box_)
@@ -631,7 +637,6 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
     let grade: f64 = number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p));
     let site: *mut WalkSite = walk_site(p);
     let mut feet: f64 = num(base, c"elevation".as_ptr().cast_mut());
-    let points = route_slice((*r).pts, (*r).n);
     let mut heights: Vec<f64> = Vec::with_capacity(points.len());
     for (k, &q) in points.iter().enumerate() {
         let limit = feet + STEP_LIMIT;
@@ -676,7 +681,6 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
         feet = surface.unwrap_or(feet);
         heights.push(feet);
     }
-    (*r).feet = crt_array(&heights);
     walk_site_free(site);
     for faces in &mut rooms {
         free_faces(faces);
@@ -684,6 +688,7 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
     for deck in &mut platforms {
         free_deck(deck);
     }
+    heights
 }
 
 /// Run a camera motion, keeping the route's heading up to date.
@@ -742,10 +747,10 @@ unsafe fn key_tolerance() -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_key_preview(r: *mut Route, hit: *mut V) -> bool {
-    if app.variant != WALK_KEY_ADD {
+    if app().variant.get() != WALK_KEY_ADD {
         return false;
     }
-    let Some(nearest) = Course::from_raw(r).nearest(app.mouse) else {
+    let Some(nearest) = Course::from_raw(r).nearest(app().mouse.get()) else {
         return false;
     };
     hit.write(nearest.point);
@@ -847,136 +852,180 @@ pub unsafe extern "C" fn walk_key_at(
     index
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+// A running path retains only numeric samples and camera settings. The
+// control points in the drawing can disappear while a timer is pending.
 struct Playback {
-    pub path: *mut Json,
-    pub route: Route,
-    pub elapsed: f64,
-    pub speed: f64,
-    pub now: u64,
-    pub loop_: bool,
+    points: Vec<V>,
+    along: Vec<f64>,
+    feet: Vec<f64>,
+    keys: Vec<Key>,
+    length: f64,
+    duration: f64,
+    closed: bool,
+    shot: Shot,
+    heading: Heading,
+    elapsed: f64,
+    speed: f64,
+    now: u64,
+    repeating: bool,
 }
-static mut current: Playback = unsafe { zeroed::<Playback>() };
+
+impl Playback {
+    fn new(trace: Trace<'_>, feet: Vec<f64>, shot: Shot, speed: f64, repeating: bool) -> Self {
+        // Trace::build leaves the legacy key.point fields null. Only the
+        // path_curve ABI adapter attaches pointers to editable control points.
+        Self {
+            points: trace.points,
+            along: trace.along,
+            keys: trace.keys,
+            feet,
+            length: trace.length,
+            duration: trace.duration,
+            closed: trace.closed,
+            shot,
+            heading: Heading::default(),
+            elapsed: 0.,
+            speed: clamp(speed, 0.1, 16.),
+            now: 0,
+            repeating,
+        }
+    }
+
+    fn advance(&mut self, now: u64) -> (V3, V3, bool) {
+        let dt = now.saturating_sub(self.now) as f64 * 0.001;
+        self.now = now;
+        self.elapsed += dt * self.speed;
+        let end = self.elapsed >= self.duration;
+        if end && self.repeating {
+            self.elapsed %= self.duration;
+        }
+        let course = Course {
+            points: &self.points,
+            along: &self.along,
+            feet: &self.feet,
+            keys: &self.keys,
+            length: self.length,
+            duration: self.duration,
+            closed: self.closed,
+        };
+        let (eye, target) = course.pose(&self.shot, &mut self.heading, self.elapsed, dt);
+        (eye, target, end && !self.repeating)
+    }
+}
+
+thread_local! {
+    static PLAYBACK:std::cell::RefCell<Option<Playback>>=const { std::cell::RefCell::new(None) };
+    static STARTING:std::cell::Cell<bool>=const { std::cell::Cell::new(false) };
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn walk_playing() -> bool {
-    return (current.path != (null_mut::<c_void>() as *mut Json));
+pub extern "C" fn walk_playing() -> bool {
+    PLAYBACK.with_borrow(Option::is_some)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_stop() {
-    if current.path.is_null() {
+    if PLAYBACK.take().is_none() {
         return;
     }
-    if !app.main.is_null() {
-        KillTimer(app.main, 3u64);
+    if !app().main.get().is_null() {
+        KillTimer(app().main.get(), 3);
     }
-    release_route(&raw mut current.route);
-    drop(current.path);
-    current = Playback::default();
-    if !app.printing && !app.lens.is_null() {
-        unset(app.lens, c"playback".as_ptr().cast_mut());
+    if !app().printing.get() && !app().lens.get().is_null() {
+        unset(app().lens.get(), c"playback".as_ptr().cast_mut());
     }
     update_ui();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_tick(now: u64) {
-    if current.path.is_null() {
+    if !walk_playing() {
         return;
     }
-    if app.view != WALK_VIEW {
+    if app().view.get() != WALK_VIEW {
         walk_stop();
         return;
     }
-    let dt: f64 = if now > current.now {
-        (((now - current.now) as f64) * 0.001f64)
-    } else {
-        0.0f64
+    let Some((eye, target, end)) =
+        PLAYBACK.with_borrow_mut(|slot| slot.as_mut().map(|play| play.advance(now)))
+    else {
+        return;
     };
-    current.now = now;
-    current.elapsed += dt * current.speed;
-    let end: bool = current.elapsed >= current.route.duration;
-    if (end as i32) != 0 && (current.loop_ as i32) != 0 {
-        current.elapsed = fmod(current.elapsed, current.route.duration);
-    }
-    let mut eye: V3 = V3::default();
-    let mut target: V3 = V3::default();
-    route_pose(
-        plan(),
-        current.path,
-        &raw mut current.route,
-        current.elapsed,
-        dt,
-        &raw mut eye,
-        &raw mut target,
-    );
-    let delta: V = v(eye.x - target.x, eye.z - target.z);
-    app.target = v(eye.x, eye.z);
-    app.eye = eye.y;
-    app.yaw = atan2(delta.x, delta.y);
-    app.pitch = clamp(atan2(eye.y - target.y, length(delta)), -1.57f64, 1.57f64);
-    app.focus_length = fmax(1.0f64, hypot(length(delta), eye.y - target.y));
-    if (end as i32) != 0 && !current.loop_ {
+    let delta = v(eye.x - target.x, eye.z - target.z);
+    app().target.set(v(eye.x, eye.z));
+    app().eye.set(eye.y);
+    app().yaw.set(atan2(delta.x, delta.y));
+    app()
+        .pitch
+        .set(clamp(atan2(eye.y - target.y, length(delta)), -1.57, 1.57));
+    app()
+        .focus_length
+        .set(fmax(1., hypot(length(delta), eye.y - target.y)));
+    if end {
         walk_stop();
     }
     redraw();
 }
 
+/// # Safety
+/// Supply a live walkthrough on the editor thread. All data used by the timer
+/// is copied before any editor command or window callback is dispatched.
 #[no_mangle]
 pub unsafe extern "C" fn walk_play(walk: *mut Json, loop_: bool, speed: f64) -> bool {
-    let mut play: Playback = Playback {
-        path: copy(walk),
-        speed: clamp(speed, 0.1f64, 16.0f64),
-        loop_: loop_,
-        ..Default::default()
-    };
-    if !path_curve(play.path, &raw mut play.route) {
-        release_route(&raw mut play.route);
-        drop(play.path);
+    if STARTING.get() {
         return false;
     }
-    route_heights(plan(), play.path, &raw mut play.route);
-    walk_stop();
-    set_tool(SELECT_TOOL);
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            if (is(play.path, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32) != 0
-                && i != app.level
-            {
-                change_floor(i);
-            }
-            i += 1;
-        }
+    let path = PlanRef::from_raw(walk);
+    let mut trace = Trace::default();
+    if !trace.build(path) {
+        return false;
     }
-    show_view(WALK_VIEW);
-    frame_view();
-    app.fov = clamp(
-        number(
-            play.path,
-            c"fov".as_ptr().cast_mut(),
-            number(camera_defaults(plan()), c"fov".as_ptr().cast_mut(), 55.0f64),
+    let shot = Shot::read(PlanRef::from_raw(plan()), path);
+    let feet = walk_heights(plan(), walk, &trace.points);
+    let mut play = Playback::new(trace, feet, shot, speed, loop_);
+    let name = path.text(c"name").to_owned();
+    let level = path.text(c"levelId").to_owned();
+    let fov = clamp(
+        path.number(
+            c"fov",
+            PlanRef::from_raw(camera_defaults(plan())).number(c"fov", 55.),
         ),
-        10.0f64,
-        120.0f64,
+        10.,
+        120.,
     );
-    setstr(
-        app.lens,
-        c"name".as_ptr().cast_mut(),
-        text(play.path, c"name".as_ptr().cast_mut()),
-    );
-    setbool(app.lens, c"playback".as_ptr().cast_mut(), true);
-    play.now = GetTickCount64();
-    current = play;
-    walk_tick(play.now);
-    if !app.main.is_null() && SetTimer(app.main, 3u64, 16u32, null_mut::<c_void>()) == 0 {
+    scoped_value(&STARTING, true, || {
         walk_stop();
-        return false;
-    }
-    update_ui();
-    return true;
+        set_tool(SELECT_TOOL);
+        let levels = PlanRef::from_raw(plan()).field(c"levels");
+        let index = levels.children().position(|v| v.id() == level.as_c_str());
+        if let Some(index) = index {
+            if index as i32 != app().level.get() {
+                change_floor(index as i32);
+            }
+        }
+        show_view(WALK_VIEW);
+        frame_view();
+        app().fov.set(fov);
+        setstr(
+            app().lens.get(),
+            c"name".as_ptr().cast_mut(),
+            name.as_ptr().cast_mut(),
+        );
+        setbool(app().lens.get(), c"playback".as_ptr().cast_mut(), true);
+        let now = GetTickCount64();
+        play.now = now;
+        PLAYBACK.set(Some(play));
+        walk_tick(now);
+        if !walk_playing() {
+            return false;
+        }
+        if !app().main.get().is_null() && SetTimer(app().main.get(), 3, 16, None) == 0 {
+            walk_stop();
+            return false;
+        }
+        update_ui();
+        true
+    })
 }
 
 unsafe fn edit_key_values(
@@ -1208,13 +1257,20 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
                         c"id".as_ptr().cast_mut(),
                         &raw mut key as *mut i8,
                     );
-                    let mut d: f64 = dist(xy(k.point), app.mouse);
-                    if app.sel == o
-                        && !at(get(o, c"points".as_ptr().cast_mut()), app.picked_frame).is_null()
+                    let mut d: f64 = dist(xy(k.point), app().mouse.get());
+                    if app().sel.get() == o
+                        && !at(
+                            get(o, c"points".as_ptr().cast_mut()),
+                            app().picked_frame.get(),
+                        )
+                        .is_null()
                     {
                         d = dist(
                             xy(k.point),
-                            xy(at(get(o, c"points".as_ptr().cast_mut()), app.picked_frame)),
+                            xy(at(
+                                get(o, c"points".as_ptr().cast_mut()),
+                                app().picked_frame.get(),
+                            )),
                         );
                     }
                     if d < best {
@@ -1427,7 +1483,7 @@ pub unsafe extern "C" fn walk_specification(o: *mut Json) -> bool {
     {
         return false;
     }
-    if !item_locked(o) && (path_spec(app.main, o) as i32) != 0 {
+    if !item_locked(o) && (path_spec(app().main.get(), o) as i32) != 0 {
         changed(true);
     }
     return true;
@@ -1435,23 +1491,23 @@ pub unsafe extern "C" fn walk_specification(o: *mut Json) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_key_click(q: V) -> bool {
-    if app.variant != WALK_KEY_ADD && app.variant != WALK_KEY_DELETE {
+    if app().variant.get() != WALK_KEY_ADD && app().variant.get() != WALK_KEY_DELETE {
         return false;
     }
     let walk: *mut Json = find_id(
         get(plan(), c"walkPaths".as_ptr().cast_mut()),
-        id(app.tool_options),
+        id(app().tool_options.get()),
     );
     let eligible: bool =
-        !walk.is_null() && app.sel == walk && selection_count() == 1 && !item_locked(walk);
-    let remove: bool = app.variant == WALK_KEY_DELETE;
+        !walk.is_null() && app().sel.get() == walk && selection_count() == 1 && !item_locked(walk);
+    let remove: bool = app().variant.get() == WALK_KEY_DELETE;
     let index: i32 = (if (eligible as i32) != 0 {
         walk_key_at(walk, q, remove, null_mut::<Json>(), key_tolerance())
     } else {
         (-1i32)
     });
     if index >= 0 {
-        app.picked_frame = index;
+        app().picked_frame.set(index);
         changed(true);
     }
     set_tool(SELECT_TOOL);
@@ -1469,7 +1525,7 @@ pub unsafe extern "C" fn walk_command(cmd: i32) -> bool {
     }
     if cmd == WALK_PREVIEW {
         let paths: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
-        let mut walk: *mut Json = find_id(paths, id(app.sel));
+        let mut walk: *mut Json = find_id(paths, id(app().sel.get()));
         if !walk.is_null() && walk_panel_path() == walk {
             panel_close(P_WALK);
             return true;
@@ -1535,8 +1591,9 @@ pub unsafe extern "C" fn walk_command(cmd: i32) -> bool {
         notice(wide_ptr!("Draw a walkthrough path first."));
         return true;
     }
-    if !app.sel.is_null() && !get(app.sel, c"points".as_ptr().cast_mut()).is_null() {
-        walk = find_id(paths, id(app.sel));
+    if !app().sel.get().is_null() && !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
+    {
+        walk = find_id(paths, id(app().sel.get()));
     }
     if walk.is_null() {
         walk = walk_panel_path();
@@ -1577,14 +1634,26 @@ pub unsafe extern "C" fn walk_command(cmd: i32) -> bool {
     if walk.is_null() || (item_locked(walk) as i32) != 0 {
         return true;
     }
-    if cmd == app.variant && (is(app.tool_options, c"id".as_ptr().cast_mut(), id(walk)) as i32) != 0
+    if cmd == app().variant.get()
+        && (is(
+            app().tool_options.get(),
+            c"id".as_ptr().cast_mut(),
+            id(walk),
+        ) as i32)
+            != 0
     {
         set_tool(SELECT_TOOL);
         return true;
     }
-    if cmd == WALK_KEY_DELETE && app.sel == walk && selection_count() == 1 && app.picked_frame >= 0
+    if cmd == WALK_KEY_DELETE
+        && app().sel.get() == walk
+        && selection_count() == 1
+        && app().picked_frame.get() >= 0
     {
-        let pt0: *mut Json = at(get(walk, c"points".as_ptr().cast_mut()), app.picked_frame);
+        let pt0: *mut Json = at(
+            get(walk, c"points".as_ptr().cast_mut()),
+            app().picked_frame.get(),
+        );
         if !get(pt0, c"key".as_ptr().cast_mut()).is_null() {
             unset(pt0, c"key".as_ptr().cast_mut());
             changed(true);
@@ -1600,7 +1669,7 @@ pub unsafe extern "C" fn walk_command(cmd: i32) -> bool {
             let mut i: i32 = 0;
             while i < count(levels) {
                 if (is(walk, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32) != 0
-                    && i != app.level
+                    && i != app().level.get()
                 {
                     change_floor(i);
                 }

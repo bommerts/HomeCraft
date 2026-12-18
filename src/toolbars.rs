@@ -1,4 +1,5 @@
 use crate::*;
+use std::{cell::Cell, rc::Rc};
 fn search_label(action: PlanRef<'_>) -> &std::ffi::CStr {
     for key in [c"search", c"toolbar"] {
         let name = action.text(key);
@@ -185,7 +186,7 @@ pub unsafe extern "C" fn tool_matches(query: *mut u16, out: *mut *mut Json, limi
     let Some(search) = ToolQuery::parse(line) else {
         return 0;
     };
-    let actions = get(app.lib.data, c"actions".as_ptr().cast_mut());
+    let actions = get(scene_library().data, c"actions".as_ptr().cast_mut());
     let results = matching_actions(search, PlanRef::from_raw(actions), limit as usize, |id| {
         command_id(id.as_ptr().cast_mut()) != 0
     });
@@ -197,7 +198,7 @@ pub unsafe extern "C" fn tool_matches(query: *mut u16, out: *mut *mut Json, limi
 }
 
 unsafe fn toolbars() -> *mut Json {
-    return get(app.lib.data, c"toolbars".as_ptr().cast_mut());
+    return get(scene_library().data, c"toolbars".as_ptr().cast_mut());
 }
 
 unsafe fn toolbar_base(config: *mut i8, view: *mut i8) -> *mut Json {
@@ -374,6 +375,22 @@ struct ToolButton {
     pub control: *mut i8,
     pub label: [u16; 512],
 }
+impl Default for ToolButton {
+    fn default() -> Self {
+        Self {
+            bar: Default::default(),
+            field: Default::default(),
+            code: Default::default(),
+            cmd: Default::default(),
+            index: Default::default(),
+            family: Default::default(),
+            key: Default::default(),
+            control: Default::default(),
+            label: [Default::default(); 512],
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct ToolGroup {
@@ -382,35 +399,94 @@ struct ToolGroup {
     pub first: i32,
     pub count: i32,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct Toolbars {
-    pub groups: [ToolGroup; 48],
-    pub buttons: [ToolButton; 160],
-    pub n: i32,
-    pub ng: i32,
-    pub width: i32,
-    pub height: i32,
-    pub px: i32,
-    pub holding: i32,
-    pub parent: *mut c_void,
-    pub rebar: *mut c_void,
-    pub search: *mut c_void,
-    pub results: [*mut Json; 14],
-    pub nr: i32,
-    pub highlight: i32,
-    pub stamp: u64,
-    pub busy: bool,
-    pub editing: bool,
-    pub pressed: bool,
-    pub dark: bool,
-    pub dropdown: bool,
-    pub icons: *mut c_void,
-    pub query: [u16; 256],
+    groups: Box<[Cell<ToolGroup>]>,
+    buttons: Box<[Cell<ToolButton>]>,
+    n: Cell<i32>,
+    ng: Cell<i32>,
+    width: Cell<i32>,
+    height: Cell<i32>,
+    px: Cell<i32>,
+    holding: Cell<i32>,
+    parent: Cell<*mut c_void>,
+    rebar: Cell<*mut c_void>,
+    search: Cell<*mut c_void>,
+    results: Cell<[*mut Json; 14]>,
+    nr: Cell<i32>,
+    highlight: Cell<i32>,
+    stamp: Cell<u64>,
+    busy: Cell<bool>,
+    editing: Cell<bool>,
+    pressed: Cell<bool>,
+    dark: Cell<bool>,
+    dropdown: Cell<bool>,
+    icons: Cell<*mut c_void>,
+    query: Cell<[u16; 256]>,
 }
-static mut bars: Toolbars = unsafe { zeroed::<Toolbars>() };
+impl Default for Toolbars {
+    fn default() -> Self {
+        Self {
+            groups: vec![Cell::default(); 48].into_boxed_slice(),
+            buttons: vec![Cell::default(); 160].into_boxed_slice(),
+            n: Cell::new(Default::default()),
+            ng: Cell::new(Default::default()),
+            width: Cell::new(Default::default()),
+            height: Cell::new(Default::default()),
+            px: Cell::new(Default::default()),
+            holding: Cell::new(Default::default()),
+            parent: Cell::new(Default::default()),
+            rebar: Cell::new(Default::default()),
+            search: Cell::new(Default::default()),
+            results: Cell::new(Default::default()),
+            nr: Cell::new(Default::default()),
+            highlight: Cell::new(Default::default()),
+            stamp: Cell::new(Default::default()),
+            busy: Cell::new(Default::default()),
+            editing: Cell::new(Default::default()),
+            pressed: Cell::new(Default::default()),
+            dark: Cell::new(Default::default()),
+            dropdown: Cell::new(Default::default()),
+            icons: Cell::new(Default::default()),
+            query: Cell::new([Default::default(); 256]),
+        }
+    }
+}
+impl Toolbars {
+    fn reset(&self) {
+        for slot in &self.groups {
+            slot.take();
+        }
+        for slot in &self.buttons {
+            slot.take();
+        }
+        self.n.set(Default::default());
+        self.ng.set(Default::default());
+        self.width.set(Default::default());
+        self.height.set(Default::default());
+        self.px.set(Default::default());
+        self.holding.set(Default::default());
+        self.parent.set(Default::default());
+        self.rebar.set(Default::default());
+        self.search.set(Default::default());
+        self.results.set(Default::default());
+        self.nr.set(Default::default());
+        self.highlight.set(Default::default());
+        self.stamp.set(Default::default());
+        self.busy.set(Default::default());
+        self.editing.set(Default::default());
+        self.pressed.set(Default::default());
+        self.dark.set(Default::default());
+        self.dropdown.set(Default::default());
+        self.icons.set(Default::default());
+        self.query.set([Default::default(); 256]);
+    }
+}
+thread_local! {
+    static BARS: Rc<Toolbars> = Rc::default();
+}
+
 unsafe fn config_id() -> *mut i8 {
-    let value: *mut i8 = text(app.prefs, c"toolbarConfig".as_ptr().cast_mut());
+    let value: *mut i8 = text(app().prefs.get(), c"toolbarConfig".as_ptr().cast_mut());
     return if strcmp(value, c"terrain".as_ptr().cast_mut()) == 0
         || strcmp(value, c"extended".as_ptr().cast_mut()) == 0
     {
@@ -428,7 +504,7 @@ unsafe fn view_id() -> *mut i8 {
             c"materials-list".as_ptr().cast_mut()
         };
     }
-    return if app.view == PLAN_VIEW {
+    return if app().view.get() == PLAN_VIEW {
         c"plan".as_ptr().cast_mut()
     } else {
         c"3d".as_ptr().cast_mut()
@@ -448,7 +524,7 @@ unsafe fn arrangement_key(key: *mut i8) {
 unsafe fn pixel_size() -> i32 {
     return clamp(
         round(number(
-            app.prefs,
+            app().prefs.get(),
             c"toolbarButtonSize".as_ptr().cast_mut(),
             20.0f64,
         )),
@@ -460,18 +536,24 @@ unsafe fn pixel_size() -> i32 {
 unsafe fn toolbar_stamp() -> u64 {
     let mut key: [i8; 64] = [0; 64];
     arrangement_key(&raw mut key as *mut i8);
-    let mut stamp: u64 = json_stamp(0u64, get(app.prefs, c"toolbarsHidden".as_ptr().cast_mut()));
+    let mut stamp: u64 = json_stamp(
+        0u64,
+        get(app().prefs.get(), c"toolbarsHidden".as_ptr().cast_mut()),
+    );
     stamp = json_stamp(
         stamp,
         get(
-            get(app.prefs, c"toolbarArrangement".as_ptr().cast_mut()),
+            get(app().prefs.get(), c"toolbarArrangement".as_ptr().cast_mut()),
             &raw mut key as *mut i8,
         ),
     );
-    stamp = json_stamp(stamp, get(app.prefs, c"toolbarMode".as_ptr().cast_mut()));
     stamp = json_stamp(
         stamp,
-        get(app.prefs, c"toolbarButtonSize".as_ptr().cast_mut()),
+        get(app().prefs.get(), c"toolbarMode".as_ptr().cast_mut()),
+    );
+    stamp = json_stamp(
+        stamp,
+        get(app().prefs.get(), c"toolbarButtonSize".as_ptr().cast_mut()),
     );
     {
         let mut s: *mut i8 = &raw mut key as *mut i8;
@@ -480,7 +562,7 @@ unsafe fn toolbar_stamp() -> u64 {
             s = s.add(1);
         }
     }
-    return (stamp * 2u64 + (ui_palette.dark as u64)) * 1024u64 + (ui_dpi() as u64);
+    return (stamp * 2u64 + (ui_colors().dark as u64)) * 1024u64 + (ui_dpi() as u64);
 }
 
 unsafe fn find_family(name: *mut i8) -> *mut Json {
@@ -509,10 +591,10 @@ unsafe fn ui_command(key: *mut i8) -> i32 {
 
 unsafe fn face(f: *mut Json) -> *mut i8 {
     let a: *mut Json = get(f, c"children".as_ptr().cast_mut());
-    let active: i32 = if app.variant != 0 {
-        app.variant
+    let active: i32 = if app().variant.get() != 0 {
+        app().variant.get()
     } else {
-        app.tool
+        app().tool.get()
     };
     {
         let mut i: i32 = 0;
@@ -527,7 +609,7 @@ unsafe fn face(f: *mut Json) -> *mut i8 {
         }
     }
     let last: *mut i8 = text(
-        get(app.prefs, c"lastChildTools".as_ptr().cast_mut()),
+        get(app().prefs.get(), c"lastChildTools".as_ptr().cast_mut()),
         text(f, c"family".as_ptr().cast_mut()),
     );
     {
@@ -544,211 +626,188 @@ unsafe fn face(f: *mut Json) -> *mut i8 {
 
 unsafe fn icon_number(key: *mut i8) -> i32 {
     return number(
-        get(app.lib.data, c"icons".as_ptr().cast_mut()),
+        get(scene_library().data, c"icons".as_ptr().cast_mut()),
         key,
         -2i32 as f64,
     ) as i32;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct IconSet {
-    pub pixels: *mut u8,
-    pub px: i32,
-    pub count: i32,
-    pub dark: bool,
-    pub bytes: usize,
+    pixels: Vec<u32>,
+    px: i32,
+    count: i32,
+    dark: bool,
 }
-static mut icon_sets: [IconSet; 4] = unsafe { [zeroed::<IconSet>(); 4] };
-unsafe fn forget_icons(first: i32) {
-    {
-        let mut i: i32 = first;
-        while (i < ((size_of::<[IconSet; 4]>() / size_of::<IconSet>()) as i32)) {
-            {
-                free(icon_sets[i as usize].pixels as *mut c_void);
-                icon_sets[i as usize] = IconSet::default();
-            }
-            i += 1;
-        }
+
+impl IconSet {
+    fn tiles(&self) -> std::slice::ChunksExact<'_, u32> {
+        self.pixels.chunks_exact((self.px * self.px) as usize)
+    }
+
+    fn matches(&self, px: i32, count: i32, dark: bool) -> bool {
+        self.px == px && self.count == count && self.dark == dark
     }
 }
 
-unsafe fn icon_data(px: i32, dark: bool) -> *mut u8 {
-    let n: i32 = num(app.lib.data, c"iconCount".as_ptr().cast_mut()) as i32;
-    if n <= 0 || n > 1024 || px < 8 || px > 96 {
-        return null_mut::<u8>();
+const ICON_CACHE_PIXELS: usize = 24 * 1024 * 1024 / size_of::<u32>();
+
+#[derive(Default)]
+struct IconCache(Vec<Rc<IconSet>>);
+
+impl IconCache {
+    fn lookup(&mut self, px: i32, count: i32, dark: bool) -> Option<Rc<IconSet>> {
+        let index = self.0.iter().position(|set| set.matches(px, count, dark))?;
+        self.0[..=index].rotate_right(1);
+        Some(Rc::clone(&self.0[0]))
     }
-    let bytes: usize = (n as usize) * (px as usize) * (px as usize) * 4usize;
-    let limit: usize = (24 * 1024 * 1024) as usize;
-    if bytes > limit {
-        return null_mut::<u8>();
+
+    fn insert(&mut self, set: Rc<IconSet>) {
+        // Rendering can pump messages. Discard any duplicate completed by a
+        // nested request. A caller using an evicted sheet still owns its Rc.
+        self.0
+            .retain(|entry| !entry.matches(set.px, set.count, set.dark));
+        let mut available = ICON_CACHE_PIXELS - set.pixels.len();
+        self.0.truncate(3);
+        let keep = self
+            .0
+            .iter()
+            .take_while(|entry| {
+                let Some(left) = available.checked_sub(entry.pixels.len()) else {
+                    return false;
+                };
+                available = left;
+                true
+            })
+            .count();
+        self.0.truncate(keep);
+        self.0.insert(0, set);
     }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[IconSet; 4]>() / size_of::<IconSet>()) as i32)) {
-            {
-                let s: IconSet = icon_sets[i as usize];
-                if s.px == px && (s.dark as i32) == (dark as i32) && s.count == n {
-                    memmove(
-                        (&raw mut icon_sets as *mut IconSet).offset(1isize) as *mut c_void,
-                        (&raw mut icon_sets as *mut IconSet) as *mut c_void,
-                        ((i as usize) * size_of::<IconSet>()),
-                    );
-                    icon_sets[0] = s;
-                    return s.pixels;
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut available: usize = limit - bytes;
-    let mut keep: i32 = 0;
-    while (keep < ((size_of::<[IconSet; 4]>() / size_of::<IconSet>()) as i32) - 1
-        && !icon_sets[keep as usize].pixels.is_null()
-        && icon_sets[keep as usize].bytes <= available)
-    {
-        available -= icon_sets[keep as usize].bytes;
-        keep += 1;
-    }
-    forget_icons(keep);
-    let pixels: *mut u8 = malloc(bytes) as *mut u8;
-    if pixels.is_null() || !paint_icon_sheet(n, px, dark, pixels) {
-        free(pixels as *mut c_void);
-        return null_mut::<u8>();
-    }
-    memmove(
-        (&raw mut icon_sets as *mut IconSet).offset(1isize) as *mut c_void,
-        (&raw mut icon_sets as *mut IconSet) as *mut c_void,
-        ((keep as usize) * size_of::<IconSet>()),
-    );
-    icon_sets[0] = IconSet {
-        pixels: pixels,
-        px: px,
-        count: n,
-        dark: dark,
-        bytes: bytes,
-    };
-    return pixels;
 }
 
-unsafe fn image_surface(px: i32, memory: *mut *mut c_void) -> *mut c_void {
-    let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
-    info.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
-    info.bmiHeader.biWidth = px;
-    info.bmiHeader.biHeight = -px;
-    info.bmiHeader.biPlanes = 1u16;
-    info.bmiHeader.biBitCount = 32u16;
-    return CreateDIBSection(
-        null_mut::<c_void>(),
-        &raw mut info,
-        0u32,
-        memory,
-        null_mut::<c_void>(),
-        0u32,
-    );
+thread_local! {
+    static ICONS:std::cell::RefCell<IconCache>=std::cell::RefCell::default();
 }
 
+unsafe fn icon_data(px: i32, dark: bool) -> Option<Rc<IconSet>> {
+    let count = num(scene_library().data, c"iconCount".as_ptr().cast_mut()) as i32;
+    if icon_pixel_count(count, px)? > ICON_CACHE_PIXELS {
+        return None;
+    }
+    if let Some(set) = ICONS.with_borrow_mut(|cache| cache.lookup(px, count, dark)) {
+        return Some(set);
+    }
+    let pixels = render_icon_sheet(count, px, dark)?;
+    let set = Rc::new(IconSet {
+        pixels,
+        px,
+        count,
+        dark,
+    });
+    ICONS.with_borrow_mut(|cache| cache.insert(Rc::clone(&set)));
+    Some(set)
+}
+
+pub(crate) unsafe fn action_surface(key: *mut i8, px: i32, dark: bool) -> Option<MemorySurface> {
+    let index = usize::try_from(icon_number(key)).ok()?;
+    let set = icon_data(px, dark)?;
+    let tile = set.tiles().nth(index)?;
+    let mut surface = MemorySurface::dib(px, -px)?;
+    // This new surface has not been exposed to any drawing code.
+    surface.pixels_mut()?.copy_from_slice(tile);
+    Some(surface)
+}
+
+/// # Safety
+/// Supply a valid action key on the editor thread. The caller owns the
+/// resulting bitmap and must release it with DeleteObject.
 #[no_mangle]
 pub unsafe extern "C" fn action_bitmap(key: *mut i8, px: i32, dark: bool) -> *mut c_void {
-    let idx: i32 = icon_number(key);
-    if (idx < 0 || idx >= (num(app.lib.data, c"iconCount".as_ptr().cast_mut()) as i32)) {
-        return null_mut::<c_void>();
-    }
-    let all: *mut u8 = icon_data(px, dark);
-    if all.is_null() {
-        return null_mut::<c_void>();
-    }
-    let mut bits: *mut c_void = null_mut::<c_void>();
-    let img: *mut c_void = image_surface(px, &raw mut bits);
-    let stride: usize = (px as usize) * (px as usize) * 4usize;
-    if !img.is_null() {
-        memcpy(
-            bits,
-            all.offset(((idx as usize) * stride) as isize) as *mut c_void,
-            stride,
-        );
-    }
-    return img;
+    unsafe { action_surface(key, px, dark) }
+        .map_or(null_mut(), |surface| surface.finish().into_raw().0)
 }
 
+/// # Safety
+/// The destination must be a valid drawing DC on this thread. The key must
+/// remain readable while the action is looked up.
 #[no_mangle]
 pub unsafe extern "C" fn draw_action_icon(dc: *mut c_void, x: i32, y: i32, key: *mut i8) {
-    let px: i32 = fmin(96.0f64, ui_px(16) as f64) as i32;
-    let bitmap: *mut c_void = action_bitmap(key, px, ui_palette.dark);
-    let src: *mut c_void = if !bitmap.is_null() {
-        CreateCompatibleDC(dc)
-    } else {
-        null_mut::<c_void>()
-    };
-    if !src.is_null() {
-        let prev: *mut c_void = SelectObject(src, bitmap);
+    let px = ui_px(16).min(96);
+    if let Some(surface) = action_surface(key, px, ui_colors().dark) {
         AlphaBlend(
             dc,
             x,
             y,
             px,
             px,
-            src,
+            surface.dc(),
             0,
             0,
             px,
             px,
             _BLENDFUNCTION {
-                BlendOp: 0u8,
-                BlendFlags: 0u8,
-                SourceConstantAlpha: 255u8,
-                AlphaFormat: 1u8,
+                BlendOp: 0,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 1,
             },
         );
-        SelectObject(src, prev);
-        DeleteDC(src);
-    }
-    if !bitmap.is_null() {
-        DeleteObject(bitmap);
     }
 }
 
 unsafe fn make_icons(px: i32, dark: bool) -> *mut c_void {
-    let mut pixels: *mut u8 = icon_data(px, dark);
-    if pixels.is_null() {
-        return null_mut::<c_void>();
-    }
-    let n: i32 = num(app.lib.data, c"iconCount".as_ptr().cast_mut()) as i32;
-    let stride: usize = (px as usize) * (px as usize) * 4usize;
-    let mut list: *mut c_void = ImageList_Create(px, px, 32u32, n, 8);
+    let Some(set) = icon_data(px, dark) else {
+        return null_mut();
+    };
+    let Some(surface) = MemorySurface::dib(px, -px) else {
+        return null_mut();
+    };
+    let mut image = surface.finish();
+    let list = ImageList_Create(px, px, 32, set.count, 8);
     if list.is_null() {
-        return null_mut::<c_void>();
+        return null_mut();
     }
-    let mut bits: *mut c_void = null_mut::<c_void>();
-    let image: *mut c_void = image_surface(px, &raw mut bits);
-    if image.is_null() || bits.is_null() {
-        if !image.is_null() {
-            DeleteObject(image);
-        }
-        ImageList_Destroy(list);
-        return null_mut::<c_void>();
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                memcpy(bits, pixels as *mut c_void, stride);
-                if ImageList_Add(list, image, null_mut::<c_void>()) != i {
-                    ImageList_Destroy(list);
-                    list = null_mut::<c_void>();
-                    break 'cycle1;
-                }
-                {
-                    let place = &raw mut pixels;
-                    *place = (*place).offset(stride as isize);
-                    *place
-                };
-            }
-            i += 1;
+    for (index, tile) in set.tiles().enumerate() {
+        // ImageList_Add copies synchronously. Flush before editing the bitmap
+        // again and end the slice borrow before handing it to the control.
+        let Some(pixels) = image.pixels_mut() else {
+            ImageList_Destroy(list);
+            return null_mut();
+        };
+        pixels.copy_from_slice(tile);
+        if ImageList_Add(list, image.handle(), null_mut()) != index as i32 {
+            ImageList_Destroy(list);
+            return null_mut();
         }
     }
-    DeleteObject(image);
-    return list;
+    list
+}
+
+#[test]
+fn icon_cache_eviction_keeps_active_tiles_alive() {
+    let mut cache = IconCache::default();
+    for px in 8..12 {
+        cache.insert(Rc::new(IconSet {
+            px,
+            count: 1,
+            dark: false,
+            pixels: vec![px as u32; icon_pixel_count(1, px).unwrap()],
+        }));
+    }
+    let held = cache.lookup(8, 1, false).unwrap();
+    for px in 12..16 {
+        cache.insert(Rc::new(IconSet {
+            px,
+            count: 1,
+            dark: false,
+            pixels: vec![0; icon_pixel_count(1, px).unwrap()],
+        }));
+    }
+    assert_eq!(cache.0.len(), 4);
+    assert!(cache.lookup(8, 1, false).is_none());
+    assert_eq!(held.tiles().next(), Some(&[8u32; 64][..]));
+    assert!(held.tiles().nth(1).is_none());
+    assert!(icon_pixel_count(0, 16).is_none());
+    assert!(icon_pixel_count(1, i32::MAX).is_none());
 }
 
 static SIZES: [i32; 6] = [16, 20, 24, 28, 32, 40];
@@ -818,7 +877,7 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
         DeleteMenu(m, 0u32, 1024u32);
     }
     let configs: *mut Json = get(toolbars(), c"configs".as_ptr().cast_mut());
-    let hidden: *mut Json = get(app.prefs, c"toolbarsHidden".as_ptr().cast_mut());
+    let hidden: *mut Json = get(app().prefs.get(), c"toolbarsHidden".as_ptr().cast_mut());
     let mut label: [u16; 256] = [0; 256];
     {
         let mut i: i32 = 0;
@@ -842,7 +901,7 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
     }
     AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
     let dropdown: bool = is(
-        app.prefs,
+        app().prefs.get(),
         c"toolbarMode".as_ptr().cast_mut(),
         c"dropdown".as_ptr().cast_mut(),
     );
@@ -898,7 +957,7 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
     let mut key: [i8; 64] = [0; 64];
     arrangement_key(&raw mut key as *mut i8);
     let arranged: bool = count(get(
-        get(app.prefs, c"toolbarArrangement".as_ptr().cast_mut()),
+        get(app().prefs.get(), c"toolbarArrangement".as_ptr().cast_mut()),
         &raw mut key as *mut i8,
     )) > 0;
     AppendMenuW(
@@ -910,12 +969,13 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
 }
 
 unsafe fn changed_bars() {
-    SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
-    PostMessageW(app.main, (32768 + 80) as u32, 0u64, 0i64);
+    SetTimer(app().main.get(), 8u64, 300u32, None);
+    PostMessageW(app().main.get(), (32768 + 80) as u32, 0u64, 0i64);
 }
 
 unsafe fn save_positions() {
-    if bars.rebar.is_null() || (bars.busy as i32) != 0 {
+    let bars = BARS.with(Rc::clone);
+    if bars.rebar.get().is_null() || (bars.busy.get() as i32) != 0 {
         return;
     }
     let rows: *mut Json = node(ARRAY);
@@ -923,7 +983,7 @@ unsafe fn save_positions() {
     let mut top: i32 = -1i32;
     {
         let mut i: i32 = 0;
-        'cycle1: while i < bars.ng {
+        'cycle1: while i < bars.ng.get() {
             {
                 let mut band: tagREBARBANDINFOW = tagREBARBANDINFOW {
                     cbSize: (size_of::<tagREBARBANDINFOW>() as u32),
@@ -931,7 +991,7 @@ unsafe fn save_positions() {
                     ..Default::default()
                 };
                 if SendMessageW(
-                    bars.rebar,
+                    bars.rebar.get(),
                     (1024 + 28) as u32,
                     i as u64,
                     &raw mut band as i64,
@@ -944,7 +1004,13 @@ unsafe fn save_positions() {
                     }
                 }
                 let mut r: tagRECT = tagRECT::default();
-                if SendMessageW(bars.rebar, (1024 + 9) as u32, i as u64, &raw mut r as i64) == 0 {
+                if SendMessageW(
+                    bars.rebar.get(),
+                    (1024 + 9) as u32,
+                    i as u64,
+                    &raw mut r as i64,
+                ) == 0
+                {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -954,14 +1020,17 @@ unsafe fn save_positions() {
                     row = push(rows, node(ARRAY));
                     top = r.top;
                 }
-                push(row, string_value(id(bars.groups[band.wID as usize].spec)));
+                push(
+                    row,
+                    string_value(id(bars.groups[band.wID as usize].get().spec)),
+                );
             }
             i += 1;
         }
     }
     if count(rows) != 0 {
-        let old: *mut Json = toolbar_order(config_id(), view_id(), app.prefs);
-        let hidden: *mut Json = get(app.prefs, c"toolbarsHidden".as_ptr().cast_mut());
+        let old: *mut Json = toolbar_order(config_id(), view_id(), app().prefs.get());
+        let hidden: *mut Json = get(app().prefs.get(), c"toolbarsHidden".as_ptr().cast_mut());
         {
             let mut i: i32 = 0;
             while i < count(old) {
@@ -999,7 +1068,11 @@ unsafe fn save_positions() {
         let mut key: [i8; 64] = [0; 64];
         arrangement_key(&raw mut key as *mut i8);
         put(
-            ensure(app.prefs, c"toolbarArrangement".as_ptr().cast_mut(), OBJECT),
+            ensure(
+                app().prefs.get(),
+                c"toolbarArrangement".as_ptr().cast_mut(),
+                OBJECT,
+            ),
             &raw mut key as *mut i8,
             rows,
         );
@@ -1013,7 +1086,11 @@ unsafe fn toggle_bar(spec: *mut Json) {
     if spec.is_null() {
         return;
     }
-    let a: *mut Json = ensure(app.prefs, c"toolbarsHidden".as_ptr().cast_mut(), ARRAY);
+    let a: *mut Json = ensure(
+        app().prefs.get(),
+        c"toolbarsHidden".as_ptr().cast_mut(),
+        ARRAY,
+    );
     if a.is_null() {
         return;
     }
@@ -1037,7 +1114,7 @@ unsafe fn toggle_bar(spec: *mut Json) {
 
 unsafe fn run_toolbar(cmd: i32) {
     if cmd != 0 {
-        PostMessageW(app.main, 273u32, cmd as u64, 0i64);
+        PostMessageW(app().main.get(), 273u32, cmd as u64, 0i64);
     }
 }
 
@@ -1045,7 +1122,7 @@ unsafe fn enabled(cmd: i32) -> bool {
     if cmd == 0 {
         return false;
     }
-    let state: u32 = GetMenuState(GetMenu(app.main), cmd as u32, 0u32);
+    let state: u32 = GetMenuState(GetMenu(app().main.get()), cmd as u32, 0u32);
     if state != (-1i32 as u32) && (state & ((1 | 2) as u32)) != 0 {
         return false;
     }
@@ -1054,24 +1131,24 @@ unsafe fn enabled(cmd: i32) -> bool {
 
 unsafe fn checked(cmd: i32) -> bool {
     if cmd == LAYER_PAINT || cmd == LAYER_PICK || cmd == ZOOM_REGION || cmd == PAN_TOOL {
-        return app.edit_mode == cmd;
+        return app().edit_mode.get() == cmd;
     }
-    if cmd == SELECT_TOOL && app.edit_mode != 0 {
+    if cmd == SELECT_TOOL && app().edit_mode.get() != 0 {
         return false;
     }
     if cmd == DIM_EXTENSIONS {
-        return app.dim_extensions;
+        return app().dim_extensions.get();
     }
     if cmd >= DOCK_FIRST && cmd < DOCK_FIRST + PANEL_COUNT {
         return panel_visible(cmd - DOCK_FIRST);
     }
-    if cmd == app.variant && app.variant != 0 {
+    if cmd == app().variant.get() && app().variant.get() != 0 {
         return true;
     }
     if cmd >= SELECT_TOOL && cmd < END_TOOLS {
-        return app.variant == 0 && cmd == app.tool;
+        return app().variant.get() == 0 && cmd == app().tool.get();
     }
-    let state: u32 = GetMenuState(GetMenu(app.main), cmd as u32, 0u32);
+    let state: u32 = GetMenuState(GetMenu(app().main.get()), cmd as u32, 0u32);
     return state != (-1i32 as u32) && (state & 8u32) != 0;
 }
 
@@ -1086,8 +1163,8 @@ pub unsafe extern "C" fn toolbar_defaults(f: *mut Json, mut child: *mut i8) {
         c"family.stairs".as_ptr().cast_mut(),
     ) as i32)
         != 0
-        && app.tool == STAIR
-        && (app.stair_kind == 1 || app.stair_kind == 2)
+        && app().tool.get() == STAIR
+        && (app().stair_kind.get() == 1 || app().stair_kind.get() == 2)
     {
         run_toolbar(NEW_SHAPED_STAIR);
         return;
@@ -1159,7 +1236,10 @@ pub unsafe extern "C" fn toolbar_defaults(f: *mut Json, mut child: *mut i8) {
 }
 
 unsafe fn full_label(key: *mut i8, title: *mut u16, capacity: i32, hotkey: bool) {
-    let a: *mut Json = find_id(get(app.lib.data, c"actions".as_ptr().cast_mut()), key);
+    let a: *mut Json = find_id(
+        get(scene_library().data, c"actions".as_ptr().cast_mut()),
+        key,
+    );
     let mut name: *mut i8 = if (*text(a, c"toolbar".as_ptr().cast_mut()) as i32) != 0 {
         text(a, c"toolbar".as_ptr().cast_mut())
     } else {
@@ -1211,6 +1291,7 @@ pub unsafe extern "C" fn toolbar_child_info(
 }
 
 unsafe fn activate_button(btn: *mut ToolButton, key: *mut i8) {
+    let bars = BARS.with(Rc::clone);
     let cmd: i32 = ui_command(key);
     if !enabled(cmd) {
         return;
@@ -1218,15 +1299,19 @@ unsafe fn activate_button(btn: *mut ToolButton, key: *mut i8) {
     if !btn.is_null() && !(*btn).family.is_null() {
         let family: *mut i8 = text((*btn).family, c"family".as_ptr().cast_mut());
         setstr(
-            ensure(app.prefs, c"lastChildTools".as_ptr().cast_mut(), OBJECT),
+            ensure(
+                app().prefs.get(),
+                c"lastChildTools".as_ptr().cast_mut(),
+                OBJECT,
+            ),
             family,
             key,
         );
-        if !bars.dropdown {
+        if !bars.dropdown.get() {
             panel(P_PALETTE);
         }
         palette_family((*btn).family);
-        SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+        SetTimer(app().main.get(), 8u64, 300u32, None);
     }
     run_toolbar(cmd);
 }
@@ -1254,26 +1339,54 @@ unsafe fn setup_bar(h: *mut c_void, px: i32, icons: *mut c_void) {
     SendMessageW(h, (1024 + 60) as u32, 0u64, 0i64);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ToolbarsRecord640 {
-    pub bar: *mut c_void,
-    pub entries: [EditAction; 128],
-    pub count: i32,
-    pub px: i32,
-    pub rows: i32,
-    pub width: i32,
-    pub updating: bool,
+struct EditToolbar {
+    bar: Cell<*mut c_void>,
+    entries: Box<[Cell<EditAction>]>,
+    count: Cell<i32>,
+    px: Cell<i32>,
+    rows: Cell<i32>,
+    width: Cell<i32>,
+    updating: Cell<bool>,
 }
-static mut editing: ToolbarsRecord640 = unsafe { zeroed::<ToolbarsRecord640>() };
+impl Default for EditToolbar {
+    fn default() -> Self {
+        Self {
+            bar: Cell::new(Default::default()),
+            entries: vec![Cell::default(); 128].into_boxed_slice(),
+            count: Cell::new(Default::default()),
+            px: Cell::new(Default::default()),
+            rows: Cell::new(Default::default()),
+            width: Cell::new(Default::default()),
+            updating: Cell::new(Default::default()),
+        }
+    }
+}
+impl EditToolbar {
+    fn reset(&self) {
+        self.bar.set(Default::default());
+        for slot in &self.entries {
+            slot.take();
+        }
+        self.count.set(Default::default());
+        self.px.set(Default::default());
+        self.rows.set(Default::default());
+        self.width.set(Default::default());
+        self.updating.set(Default::default());
+    }
+}
+thread_local! {
+    static EDITING: Rc<EditToolbar> = Rc::default();
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn edit_toolbar() -> *mut c_void {
-    return editing.bar;
+    let editing = EDITING.with(Rc::clone);
+    return editing.bar.get();
 }
 
 unsafe fn edit_text(definition0: *mut Json, out: *mut u16, capacity: i32, menu: bool) {
     let a: *mut Json = find_id(
-        get(app.lib.data, c"actions".as_ptr().cast_mut()),
+        get(scene_library().data, c"actions".as_ptr().cast_mut()),
         id(definition0),
     );
     let key: *mut i8 = hotkey_text(a);
@@ -1367,28 +1480,30 @@ pub unsafe extern "C" fn edit_context(m: *mut c_void) {
 }
 
 unsafe fn context_button(code: i32) -> *mut EditAction {
+    let editing = EDITING.with(Rc::clone);
     if (code < EDIT_BASE
-        || code >= EDIT_BASE + editing.count
+        || code >= EDIT_BASE + editing.count.get()
         || code >= EDIT_BASE + ((size_of::<[EditAction; 128]>() / size_of::<EditAction>()) as i32))
     {
         return null_mut::<EditAction>();
     }
-    return (&raw mut editing.entries as *mut EditAction).offset((code - EDIT_BASE) as isize);
+    return editing.entries[(code - EDIT_BASE) as usize].as_ptr();
 }
 
 unsafe fn edit_toolbar_command(cmd: i32) -> bool {
+    let editing = EDITING.with(Rc::clone);
     if cmd >= EDIT_ALIGN && cmd < EDIT_ALIGN + 8 {
         if selection_count() > 1 {
             let k: i32 = cmd - EDIT_ALIGN;
             snprintf(
-                &raw mut app.action as *mut i8,
+                app().action.as_ptr().cast::<i8>(),
                 size_of::<[i8; 128]>(),
                 c"%s".as_ptr().cast_mut(),
                 text(
                     at(
                         get(
                             find_id(
-                                get(app.lib.data, c"editBar".as_ptr().cast_mut()),
+                                get(scene_library().data, c"editBar".as_ptr().cast_mut()),
                                 c"edit.align".as_ptr().cast_mut(),
                             ),
                             c"children".as_ptr().cast_mut(),
@@ -1406,14 +1521,14 @@ unsafe fn edit_toolbar_command(cmd: i32) -> bool {
     if entry.is_null() {
         return false;
     }
-    if (editing.updating as i32) != 0 || !(*entry).enabled {
+    if (editing.updating.get() as i32) != 0 || !(*entry).enabled {
         return true;
     }
     let mut action: i32 = (*entry).cmd;
     if !get((*entry).definition, c"children".as_ptr().cast_mut()).is_null() {
         let mut rc: tagRECT = tagRECT::default();
         if SendMessageW(
-            editing.bar,
+            editing.bar.get(),
             (1024 + 51) as u32,
             cmd as u64,
             &raw mut rc as i64,
@@ -1422,23 +1537,23 @@ unsafe fn edit_toolbar_command(cmd: i32) -> bool {
             return true;
         }
         MapWindowPoints(
-            editing.bar,
+            editing.bar.get(),
             null_mut::<c_void>(),
             &raw mut rc as *mut tagPOINT,
             2u32,
         );
         let m: *mut c_void = edit_children(*entry);
-        action = native_popup(m, (32 | 256) as u32, rc.left, rc.top, app.main);
+        action = native_popup(m, (32 | 256) as u32, rc.left, rc.top, app().main.get());
         DestroyMenu(m);
     }
     if action != 0 {
-        if app.drag != 0 {
+        if app().drag.get() != 0 {
             cancel_drag();
         }
-        SetFocus(if app.view == PLAN_VIEW {
-            app.canvas
+        SetFocus(if app().view.get() == PLAN_VIEW {
+            app().canvas.get()
         } else {
-            app.gl
+            app().gl.get()
         });
         run_toolbar(action);
     }
@@ -1446,7 +1561,11 @@ unsafe fn edit_toolbar_command(cmd: i32) -> bool {
 }
 
 unsafe fn edit_notify(n: *mut tagNMHDR) -> bool {
-    if editing.bar.is_null() || (editing.updating as i32) != 0 || (*n).hwndFrom != editing.bar {
+    let editing = EDITING.with(Rc::clone);
+    if editing.bar.get().is_null()
+        || (editing.updating.get() as i32) != 0
+        || (*n).hwndFrom != editing.bar.get()
+    {
         return false;
     }
     if (*n).code == (-710i32 as u32) {
@@ -1470,9 +1589,9 @@ unsafe fn edit_notify(n: *mut tagNMHDR) -> bool {
         let entry: *mut EditAction = context_button((*hot).idNew);
         if entry.is_null() || ((*hot).dwFlags & 32u32) != 0 {
             status();
-        } else if !app.status.is_null() {
+        } else if !app().status.get().is_null() {
             let a: *mut Json = find_id(
-                get(app.lib.data, c"actions".as_ptr().cast_mut()),
+                get(scene_library().data, c"actions".as_ptr().cast_mut()),
                 id((*entry).definition),
             );
             let mut title: [u16; 512] = [0; 512];
@@ -1496,7 +1615,7 @@ unsafe fn edit_notify(n: *mut tagNMHDR) -> bool {
                 &raw mut title as *mut u16,
                 &raw mut hint as *mut u16,
             );
-            SetWindowTextW(app.status, &raw mut msg as *mut u16);
+            SetWindowTextW(app().status.get(), &raw mut msg as *mut u16);
         }
         return true;
     }
@@ -1504,7 +1623,8 @@ unsafe fn edit_notify(n: *mut tagNMHDR) -> bool {
 }
 
 unsafe fn init_edit_bar() {
-    editing.bar = CreateWindowExW(
+    let editing = EDITING.with(Rc::clone);
+    editing.bar.set(CreateWindowExW(
         0u32,
         wide_ptr!("ToolbarWindow32"),
         wide_ptr!("Edit Toolbar"),
@@ -1513,48 +1633,48 @@ unsafe fn init_edit_bar() {
         0,
         1,
         1,
-        app.main,
+        app().main.get(),
         null_mut::<c_void>(),
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
-    );
-    if !editing.bar.is_null() {
-        setup_bar(editing.bar, ui_px(24), null_mut::<c_void>());
+    ));
+    if !editing.bar.get().is_null() {
+        setup_bar(editing.bar.get(), ui_px(24), null_mut::<c_void>());
     }
 }
 
 unsafe fn edit_toolbar_reset() {
-    if !editing.bar.is_null() {
-        DestroyWindow(editing.bar);
+    let editing = EDITING.with(Rc::clone);
+    let window = editing.bar.take();
+    editing.reset();
+    if !window.is_null() {
+        DestroyWindow(window);
     }
-    memset(
-        &raw mut editing as *mut c_void,
-        0,
-        size_of::<ToolbarsRecord640>(),
-    );
 }
 
 unsafe fn edit_rows(width: i32) -> i32 {
-    if editing.bar.is_null()
-        || editing.px == 0
-        || !option(app.prefs, c"showToolbars".as_ptr().cast_mut(), true)
+    let editing = EDITING.with(Rc::clone);
+    if editing.bar.get().is_null()
+        || editing.px.get() == 0
+        || !option(app().prefs.get(), c"showToolbars".as_ptr().cast_mut(), true)
     {
         return 0;
     }
     let mut w: i32 = ui_px(4);
     {
         let mut i: i32 = 0;
-        while i < editing.count {
+        while i < editing.count.get() {
             {
                 if i != 0
-                    && editing.entries[(i - 1) as usize].band != editing.entries[i as usize].band
+                    && editing.entries[(i - 1) as usize].get().band
+                        != editing.entries[i as usize].get().band
                 {
                     w += ui_px(10);
                 }
-                w += editing.px
+                w += editing.px.get()
                     + ui_px(8)
                     + (if !get(
-                        editing.entries[i as usize].definition,
+                        editing.entries[i as usize].get().definition,
                         c"children".as_ptr().cast_mut(),
                     )
                     .is_null()
@@ -1576,28 +1696,29 @@ unsafe fn edit_rows(width: i32) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn edit_arrange(width: i32, bottom: i32) -> i32 {
-    if editing.bar.is_null() {
+    let editing = EDITING.with(Rc::clone);
+    if editing.bar.get().is_null() {
         return 0;
     }
-    editing.width = width;
-    editing.rows = edit_rows(width);
+    editing.width.set(width);
+    editing.rows.set(edit_rows(width));
     let mut height: i32 = 0;
-    if editing.rows > 0 {
-        height = editing.px + ui_px(10);
-        let n: i32 = SendMessageW(editing.bar, (1024 + 24) as u32, 0u64, 0i64) as i32;
+    if editing.rows.get() > 0 {
+        height = editing.px.get() + ui_px(10);
+        let n: i32 = SendMessageW(editing.bar.get(), (1024 + 24) as u32, 0u64, 0i64) as i32;
         if n > 0 {
             let mut bounds: tagRECT = tagRECT::default();
             let mut last: tagRECT = tagRECT::default();
             SendMessageW(
-                editing.bar,
+                editing.bar.get(),
                 (1024 + 39) as u32,
-                ((((((((editing.rows as u64) & 65535u64) as u16) as u32)
+                ((((((((editing.rows.get() as u64) & 65535u64) as u16) as u32)
                     | ((((1u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
                     as u64),
                 &raw mut bounds as i64,
             );
             if SendMessageW(
-                editing.bar,
+                editing.bar.get(),
                 (1024 + 29) as u32,
                 (n - 1) as u64,
                 &raw mut last as i64,
@@ -1606,40 +1727,40 @@ pub unsafe extern "C" fn edit_arrange(width: i32, bottom: i32) -> i32 {
                 height = fmax(height as f64, (last.bottom + ui_px(2)) as f64) as i32;
             }
         }
-        MoveWindow(editing.bar, 0, bottom - height, width, height, 1);
+        MoveWindow(editing.bar.get(), 0, bottom - height, width, height, 1);
     }
-    ShowWindow(editing.bar, if height != 0 { 8 } else { 0 });
+    ShowWindow(editing.bar.get(), if height != 0 { 8 } else { 0 });
     return height;
 }
 
 unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
-    if editing.bar.is_null() || (editing.updating as i32) != 0 {
+    let editing = EDITING.with(Rc::clone);
+    if editing.bar.get().is_null() || (editing.updating.get() as i32) != 0 {
         return;
     }
-    editing.updating = true;
+    editing.updating.set(true);
     let mut next: [EditAction; 128] = [EditAction::default(); 128];
     let n: i32 = edit_actions(
         &raw mut next as *mut EditAction,
         ((size_of::<[EditAction; 128]>() / size_of::<EditAction>()) as i32),
     );
-    let mut rebuild: bool = n != editing.count
-        || editing.px != px
-        || icons != (SendMessageW(editing.bar, (1024 + 49) as u32, 0u64, 0i64) as *mut c_void);
+    let mut rebuild: bool = n != editing.count.get()
+        || editing.px.get() != px
+        || icons
+            != (SendMessageW(editing.bar.get(), (1024 + 49) as u32, 0u64, 0i64) as *mut c_void);
     {
         let mut i: i32 = 0;
         while !rebuild && i < n {
-            rebuild = editing.entries[i as usize].definition != next[i as usize].definition;
+            rebuild = editing.entries[i as usize].get().definition != next[i as usize].definition;
             i += 1;
         }
     }
-    editing.count = n;
-    editing.px = px;
-    memcpy(
-        (&raw mut editing.entries as *mut EditAction) as *mut c_void,
-        (&raw mut next as *mut EditAction) as *mut c_void,
-        (size_of::<EditAction>() * (n as usize)),
-    );
-    let bar: *mut c_void = editing.bar;
+    editing.count.set(n);
+    editing.px.set(px);
+    for (entry, action) in editing.entries.iter().zip(&next[..n as usize]) {
+        entry.set(*action);
+    }
+    let bar: *mut c_void = editing.bar.get();
     if rebuild {
         let mut total: i32 = SendMessageW(bar, (1024 + 24) as u32, 0u64, 0i64) as i32;
         while total > 0 {
@@ -1695,21 +1816,22 @@ unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
             i += 1;
         }
     }
-    editing.updating = false;
-    if editing.width != 0 && edit_rows(editing.width) != editing.rows {
-        PostMessageW(app.main, (32768 + 80) as u32, 0u64, 0i64);
+    editing.updating.set(false);
+    if editing.width.get() != 0 && edit_rows(editing.width.get()) != editing.rows.get() {
+        PostMessageW(app().main.get(), (32768 + 80) as u32, 0u64, 0i64);
     }
 }
 
 unsafe fn from_id(code: i32) -> *mut ToolButton {
+    let bars = BARS.with(Rc::clone);
     if (code < 8700
         || code >= 8700 + ((size_of::<[ToolButton; 160]>() / size_of::<ToolButton>()) as i32))
     {
         return null_mut::<ToolButton>();
     }
     let i: i32 = code - 8700;
-    return (if i < bars.n {
-        (&raw mut bars.buttons as *mut ToolButton).offset(i as isize)
+    return (if i < bars.n.get() {
+        bars.buttons[i as usize].as_ptr()
     } else {
         null_mut::<ToolButton>()
     });
@@ -1717,12 +1839,13 @@ unsafe fn from_id(code: i32) -> *mut ToolButton {
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_command(cmd: i32) -> bool {
+    let bars = BARS.with(Rc::clone);
     if edit_toolbar_command(cmd) {
         return true;
     }
     let b: *mut ToolButton = from_id(cmd);
     if !b.is_null() {
-        if !(*b).key.is_null() && !bars.pressed {
+        if !(*b).key.is_null() && !bars.pressed.get() {
             activate_button(b, (*b).key);
         }
         return true;
@@ -1731,12 +1854,12 @@ pub unsafe extern "C" fn tools_command(cmd: i32) -> bool {
         let mut key: [i8; 64] = [0; 64];
         arrangement_key(&raw mut key as *mut i8);
         unset(
-            get(app.prefs, c"toolbarArrangement".as_ptr().cast_mut()),
+            get(app().prefs.get(), c"toolbarArrangement".as_ptr().cast_mut()),
             &raw mut key as *mut i8,
         );
     } else if cmd == BAR_PALETTE || cmd == BAR_DROPDOWN {
         setstr(
-            app.prefs,
+            app().prefs.get(),
             c"toolbarMode".as_ptr().cast_mut(),
             if cmd == BAR_PALETTE {
                 c"palette".as_ptr().cast_mut()
@@ -1753,7 +1876,7 @@ pub unsafe extern "C" fn tools_command(cmd: i32) -> bool {
         && cmd < BAR_CONFIG + count(get(toolbars(), c"configs".as_ptr().cast_mut()))
     {
         setstr(
-            app.prefs,
+            app().prefs.get(),
             c"toolbarConfig".as_ptr().cast_mut(),
             id(at(
                 get(toolbars(), c"configs".as_ptr().cast_mut()),
@@ -1764,7 +1887,7 @@ pub unsafe extern "C" fn tools_command(cmd: i32) -> bool {
         && cmd < BAR_SIZE + ((size_of::<[i32; 6]>() / size_of::<i32>()) as i32))
     {
         setnum(
-            app.prefs,
+            app().prefs.get(),
             c"toolbarButtonSize".as_ptr().cast_mut(),
             SIZES[(cmd - BAR_SIZE) as usize] as f64,
         );
@@ -1836,7 +1959,13 @@ unsafe fn family_popup(button: *mut ToolButton) {
         &raw mut r as *mut tagPOINT,
         2u32,
     );
-    let pos: i32 = native_popup(m, ((256 | 0) | 0) as u32, r.left, r.bottom, app.main);
+    let pos: i32 = native_popup(
+        m,
+        ((256 | 0) | 0) as u32,
+        r.left,
+        r.bottom,
+        app().main.get(),
+    );
     DestroyMenu(m);
     if pos == 1000 {
         toolbar_defaults((*button).family, (*button).key);
@@ -1858,18 +1987,17 @@ unsafe fn hit_button(h: *mut c_void, mut pt: tagPOINT) -> *mut ToolButton {
 }
 
 unsafe fn show_chevron(rb: *mut tagNMREBARCHEVRON) {
-    if (*rb).wID >= (bars.ng as u32) {
+    let bars = BARS.with(Rc::clone);
+    if (*rb).wID >= (bars.ng.get() as u32) {
         return;
     }
-    let g: *mut ToolGroup = (&raw mut bars.groups as *mut ToolGroup).offset((*rb).wID as isize);
+    let g: *mut ToolGroup = bars.groups[(*rb).wID as usize].as_ptr();
     let m: *mut c_void = CreatePopupMenu();
     {
         let mut i: i32 = 0;
         while i < (*g).count {
             {
-                let btn: *mut ToolButton = (&raw mut bars.buttons as *mut ToolButton)
-                    .offset((*g).first as isize)
-                    .offset(i as isize);
+                let btn: *mut ToolButton = bars.buttons[((*g).first + i) as usize].as_ptr();
                 if !(*btn).key.is_null() {
                     AppendMenuW(
                         m,
@@ -1888,12 +2016,12 @@ unsafe fn show_chevron(rb: *mut tagNMREBARCHEVRON) {
     }
     let mut r: tagRECT = (*rb).rc;
     MapWindowPoints(
-        bars.rebar,
+        bars.rebar.get(),
         null_mut::<c_void>(),
         &raw mut r as *mut tagPOINT,
         2u32,
     );
-    let cmd: i32 = native_popup(m, 256u32, r.left, r.bottom, app.main);
+    let cmd: i32 = native_popup(m, 256u32, r.left, r.bottom, app().main.get());
     DestroyMenu(m);
     let btn: *mut ToolButton = from_id(cmd);
     if !btn.is_null() {
@@ -1907,13 +2035,14 @@ unsafe fn show_chevron(rb: *mut tagNMREBARCHEVRON) {
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_notify(n: *mut tagNMHDR) -> bool {
-    if bars.rebar.is_null() || (bars.busy as i32) != 0 || n.is_null() {
+    let bars = BARS.with(Rc::clone);
+    if bars.rebar.get().is_null() || (bars.busy.get() as i32) != 0 || n.is_null() {
         return false;
     }
     if edit_notify(n) {
         return true;
     }
-    if (*n).hwndFrom == bars.rebar {
+    if (*n).hwndFrom == bars.rebar.get() {
         if (*n).code == (-836i32 as u32) {
             save_positions();
             return true;
@@ -1923,7 +2052,7 @@ pub unsafe extern "C" fn tools_notify(n: *mut tagNMHDR) -> bool {
             return true;
         }
         if (*n).code == (-831i32 as u32) {
-            PostMessageW(app.main, (32768 + 80) as u32, 0u64, 0i64);
+            PostMessageW(app().main.get(), (32768 + 80) as u32, 0u64, 0i64);
             return true;
         }
     }
@@ -1954,7 +2083,7 @@ pub unsafe extern "C" fn tools_notify(n: *mut tagNMHDR) -> bool {
             status();
         } else if !(*btn).key.is_null() {
             let a: *mut Json = find_id(
-                get(app.lib.data, c"actions".as_ptr().cast_mut()),
+                get(scene_library().data, c"actions".as_ptr().cast_mut()),
                 (*btn).key,
             );
             let mut hint: [u16; 1024] = [0; 1024];
@@ -1963,9 +2092,9 @@ pub unsafe extern "C" fn tools_notify(n: *mut tagNMHDR) -> bool {
                 ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
                 text(a, c"hint".as_ptr().cast_mut()),
             );
-            if !app.status.is_null() {
+            if !app().status.get().is_null() {
                 SetWindowTextW(
-                    app.status,
+                    app().status.get(),
                     if (*(&raw mut hint as *mut u16) as i32) != 0 {
                         (&raw mut hint as *mut u16)
                     } else {
@@ -1983,22 +2112,22 @@ unsafe fn current_view_focus() {
     SetFocus(if !h.is_null() {
         h
     } else {
-        (if app.view == PLAN_VIEW {
-            app.canvas
+        (if app().view.get() == PLAN_VIEW {
+            app().canvas.get()
         } else {
-            app.gl
+            app().gl.get()
         })
     });
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn toolbar_control(name: *mut i8) -> *mut c_void {
+    let bars = BARS.with(Rc::clone);
     {
         let mut i: i32 = 0;
-        while i < bars.n {
+        while i < bars.n.get() {
             {
-                let btn: *mut ToolButton =
-                    (&raw mut bars.buttons as *mut ToolButton).offset(i as isize);
+                let btn: *mut ToolButton = bars.buttons[i as usize].as_ptr();
                 if !(*btn).field.is_null()
                     && !(*btn).control.is_null()
                     && strcmp((*btn).control, name) == 0
@@ -2013,9 +2142,10 @@ pub unsafe extern "C" fn toolbar_control(name: *mut i8) -> *mut c_void {
 }
 
 unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
+    let bars = BARS.with(Rc::clone);
     if item.is_null()
         || (*item).CtlType != 3u32
-        || (*item).hwndItem != bars.search
+        || (*item).hwndItem != bars.search.get()
         || ((*item).itemState & 4096u32) != 0
     {
         return false;
@@ -2023,37 +2153,37 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
     let dc: *mut c_void = (*item).hDC;
     let depth: i32 = SaveDC(dc);
     let mut r: tagRECT = (*item).rcItem;
-    let active: bool = ((*item).itemState & 1u32) != 0u32 && bars.nr != 0;
+    let active: bool = ((*item).itemState & 1u32) != 0u32 && bars.nr.get() != 0;
     SetDCBrushColor(
         dc,
         if (active as i32) != 0 {
-            ui_palette.pressed
+            ui_colors().pressed
         } else {
-            ui_palette.field
+            ui_colors().field
         },
     );
     FillRect(dc, &raw mut r, GetStockObject(18));
     SetBkMode(dc, 1);
-    SelectObject(dc, app.font);
-    SetTextColor(dc, ui_palette.muted);
+    SelectObject(dc, app().font.get());
+    SetTextColor(dc, ui_colors().muted);
     let flags: u32 = (((2048 | 32768) | 4) | 32) as u32;
     r.left += ui_px(6);
     r.right -= ui_px(6);
-    if ((*item).itemID < (bars.nr as u32)) {
-        let a: *mut Json = bars.results[(*item).itemID as usize];
+    if ((*item).itemID < (bars.nr.get() as u32)) {
+        let a: *mut Json = bars.results.get()[(*item).itemID as usize];
         let available: bool = enabled(ui_command(id(a)));
         let icon: i32 = icon_number(id(a));
-        if !bars.icons.is_null() && icon >= 0 {
+        if !bars.icons.get().is_null() && icon >= 0 {
             ImageList_Draw(
-                bars.icons,
+                bars.icons.get(),
                 icon,
                 dc,
                 r.left,
-                ((r.top + r.bottom) - bars.px) / 2,
+                ((r.top + r.bottom) - bars.px.get()) / 2,
                 (if (available as i32) != 0 { 1 } else { 4 }) as u32,
             );
         }
-        r.left += bars.px + ui_px(8);
+        r.left += bars.px.get() + ui_px(8);
         let mut name: [u16; 512] = [0; 512];
         let mut path: [u16; 512] = [0; 512];
         let mut key: [u16; 96] = [0; 96];
@@ -2103,13 +2233,13 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
         SetTextColor(
             dc,
             if (available as i32) != 0 {
-                ui_palette.text
+                ui_colors().text
             } else {
-                ui_palette.muted
+                ui_colors().muted
             },
         );
         DrawTextW(dc, &raw mut name as *mut u16, -1i32, &raw mut r, flags);
-    } else if bars.nr == 0 && (*item).itemID == 0u32 {
+    } else if bars.nr.get() == 0 && (*item).itemID == 0u32 {
         DrawTextW(dc, wide_ptr!("No tools found"), -1i32, &raw mut r, flags);
     }
     RestoreDC(dc, depth);
@@ -2117,23 +2247,25 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
 }
 
 unsafe fn restore_search(range: u32) {
-    SetWindowTextW(bars.search, &raw mut bars.query as *mut u16);
-    SendMessageW(bars.search, 322u32, 0u64, range as i64);
+    let bars = BARS.with(Rc::clone);
+    SetWindowTextW(bars.search.get(), bars.query.as_ptr() as *mut u16);
+    SendMessageW(bars.search.get(), 322u32, 0u64, range as i64);
 }
 
 unsafe fn highlight_result(index: i32) {
-    if index < 0 || index >= bars.nr {
+    let bars = BARS.with(Rc::clone);
+    if index < 0 || index >= bars.nr.get() {
         return;
     }
-    bars.highlight = index;
+    bars.highlight.set(index);
     let mut info: tagCOMBOBOXINFO = tagCOMBOBOXINFO {
         cbSize: (size_of::<tagCOMBOBOXINFO>() as u32),
         ..Default::default()
     };
-    if GetComboBoxInfo(bars.search, &raw mut info) != 0 && !info.hwndList.is_null() {
+    if GetComboBoxInfo(bars.search.get(), &raw mut info) != 0 && !info.hwndList.is_null() {
         SendMessageW(info.hwndList, 390u32, index as u64, 0i64);
     }
-    let a: *mut Json = bars.results[index as usize];
+    let a: *mut Json = bars.results.get()[index as usize];
     let mut hint: [u16; 1024] = [0; 1024];
     wide(
         &raw mut hint as *mut u16,
@@ -2144,35 +2276,36 @@ unsafe fn highlight_result(index: i32) {
             search_name(a)
         },
     );
-    if !app.status.is_null() {
-        SetWindowTextW(app.status, &raw mut hint as *mut u16);
+    if !app().status.get().is_null() {
+        SetWindowTextW(app().status.get(), &raw mut hint as *mut u16);
     }
 }
 
 unsafe fn list_matches() {
-    if (bars.editing as i32) != 0 || bars.search.is_null() {
+    let bars = BARS.with(Rc::clone);
+    if (bars.editing.get() as i32) != 0 || bars.search.get().is_null() {
         return;
     }
-    bars.editing = true;
-    let h: *mut c_void = bars.search;
+    bars.editing.set(true);
+    let h: *mut c_void = bars.search.get();
     GetWindowTextW(
         h,
-        &raw mut bars.query as *mut u16,
+        bars.query.as_ptr() as *mut u16,
         ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
     );
     let range: u32 = SendMessageW(h, 320u32, 0u64, 0i64) as u32;
-    bars.nr = tool_matches(
-        &raw mut bars.query as *mut u16,
-        &raw mut bars.results as *mut *mut Json,
+    bars.nr.set(tool_matches(
+        bars.query.as_ptr() as *mut u16,
+        bars.results.as_ptr() as *mut *mut Json,
         ((size_of::<[*mut Json; 14]>() / size_of::<*mut Json>()) as i32),
-    );
-    bars.highlight = 0;
+    ));
+    bars.highlight.set(0);
     SendMessageW(h, 331u32, 0u64, 0i64);
     {
         let mut i: i32 = 0;
-        while i < bars.nr {
+        while i < bars.nr.get() {
             {
-                let a: *mut Json = bars.results[i as usize];
+                let a: *mut Json = bars.results.get()[i as usize];
                 let mut line: [i8; 1024] = [0; 1024];
                 let mut label: [u16; 1024] = [0; 1024];
                 snprintf(
@@ -2193,46 +2326,48 @@ unsafe fn list_matches() {
             i += 1;
         }
     }
-    let mut q: *mut u16 = &raw mut bars.query as *mut u16;
+    let mut q: *mut u16 = bars.query.as_ptr() as *mut u16;
     while search_space(*q) {
         q = q.add(1);
     }
-    if bars.nr == 0 && (*q as i32) != 0 {
+    if bars.nr.get() == 0 && (*q as i32) != 0 {
         ((SendMessageW(h, 323u32, 0u64, wide_ptr!("No tools found") as i64) as u32) as i32);
     }
     if IsWindowVisible(h) != 0 {
         SendMessageW(h, 335u32, (((*q as i32) != 0) as i32) as u64, 0i64);
     }
     restore_search(range);
-    if bars.nr != 0 {
+    if bars.nr.get() != 0 {
         highlight_result(0);
     } else {
         status();
     }
-    bars.editing = false;
+    bars.editing.set(false);
 }
 
 unsafe fn clear_search() {
-    bars.editing = true;
-    bars.query[0] = 0u16;
-    bars.nr = {
+    let bars = BARS.with(Rc::clone);
+    bars.editing.set(true);
+    bars.query.as_array_of_cells()[0].set(0u16);
+    bars.nr.set({
         let value = 0;
-        bars.highlight = value;
+        bars.highlight.set(value);
         value
-    };
-    ((SendMessageW(bars.search, 335u32, 0u64, 0i64) as u32) as i32);
-    ((SendMessageW(bars.search, 331u32, 0u64, 0i64) as u32) as i32);
-    SetWindowTextW(bars.search, wide_ptr!(""));
-    bars.editing = false;
+    });
+    ((SendMessageW(bars.search.get(), 335u32, 0u64, 0i64) as u32) as i32);
+    ((SendMessageW(bars.search.get(), 331u32, 0u64, 0i64) as u32) as i32);
+    SetWindowTextW(bars.search.get(), wide_ptr!(""));
+    bars.editing.set(false);
     current_view_focus();
     status();
 }
 
 unsafe fn choose_result(index: i32) {
-    if index < 0 || index >= bars.nr {
+    let bars = BARS.with(Rc::clone);
+    if index < 0 || index >= bars.nr.get() {
         return;
     }
-    let a: *mut Json = bars.results[index as usize];
+    let a: *mut Json = bars.results.get()[index as usize];
     if !enabled(ui_command(id(a))) {
         let mut label: [u16; 512] = [0; 512];
         let mut message: [u16; 600] = [0; 600];
@@ -2247,8 +2382,8 @@ unsafe fn choose_result(index: i32) {
             wide_ptr!("%ls is not available right now."),
             &raw mut label as *mut u16,
         );
-        if !app.status.is_null() {
-            SetWindowTextW(app.status, &raw mut message as *mut u16);
+        if !app().status.get().is_null() {
+            SetWindowTextW(app().status.get(), &raw mut message as *mut u16);
         }
         return;
     }
@@ -2258,12 +2393,13 @@ unsafe fn choose_result(index: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_focus_search() -> bool {
-    if bars.search.is_null() || IsWindowVisible(bars.search) == 0 {
+    let bars = BARS.with(Rc::clone);
+    if bars.search.get().is_null() || IsWindowVisible(bars.search.get()) == 0 {
         return false;
     }
-    SetFocus(bars.search);
+    SetFocus(bars.search.get());
     ((SendMessageW(
-        bars.search,
+        bars.search.get(),
         322u32,
         0u64,
         (((((((0u64 & 65535u64) as u16) as u32)
@@ -2275,12 +2411,13 @@ pub unsafe extern "C" fn tools_focus_search() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_input(m: *mut tagMSG) -> bool {
-    if bars.rebar.is_null() || (*m).message != 256u32 || (*m).hwnd.is_null() {
+    let bars = BARS.with(Rc::clone);
+    if bars.rebar.get().is_null() || (*m).message != 256u32 || (*m).hwnd.is_null() {
         return false;
     }
     let ctrl: bool = ((GetKeyState(17) as i32) < 0);
     let shift: bool = ((GetKeyState(16) as i32) < 0);
-    if IsChild(bars.rebar, (*m).hwnd) == 0 {
+    if IsChild(bars.rebar.get(), (*m).hwnd) == 0 {
         return false;
     }
     if view_shortcut(
@@ -2291,23 +2428,23 @@ pub unsafe extern "C" fn tools_input(m: *mut tagMSG) -> bool {
     ) {
         return true;
     }
-    let search: bool = !bars.search.is_null()
-        && ((*m).hwnd == bars.search || IsChild(bars.search, (*m).hwnd) != 0);
+    let search: bool = !bars.search.get().is_null()
+        && ((*m).hwnd == bars.search.get() || IsChild(bars.search.get(), (*m).hwnd) != 0);
     if search {
         if (*m).wParam == 40u64 || (*m).wParam == 38u64 {
-            if bars.nr != 0 {
-                if IsWindowVisible(bars.search) != 0
-                    && ((SendMessageW(bars.search, 343u32, 0u64, 0i64) as u32) as i32) == 0
+            if bars.nr.get() != 0 {
+                if IsWindowVisible(bars.search.get()) != 0
+                    && ((SendMessageW(bars.search.get(), 343u32, 0u64, 0i64) as u32) as i32) == 0
                 {
-                    ((SendMessageW(bars.search, 335u32, 1u64, 0i64) as u32) as i32);
+                    ((SendMessageW(bars.search.get(), 335u32, 1u64, 0i64) as u32) as i32);
                 }
                 let d: i32 = if (*m).wParam == 40u64 { 1 } else { (-1i32) };
-                highlight_result((bars.highlight + d + bars.nr) % bars.nr);
+                highlight_result((bars.highlight.get() + d + bars.nr.get()) % bars.nr.get());
             }
             return true;
         }
         if (*m).wParam == 13u64 {
-            choose_result(bars.highlight);
+            choose_result(bars.highlight.get());
             return true;
         }
         if (*m).wParam == 27u64 {
@@ -2316,7 +2453,7 @@ pub unsafe extern "C" fn tools_input(m: *mut tagMSG) -> bool {
         }
         if (ctrl as i32) != 0 && (*m).wParam == 65u64 {
             ((SendMessageW(
-                bars.search,
+                bars.search.get(),
                 322u32,
                 0u64,
                 (((((((0u64 & 65535u64) as u16) as u32)
@@ -2336,26 +2473,27 @@ pub unsafe extern "C" fn tools_input(m: *mut tagMSG) -> bool {
 }
 
 unsafe fn field_action(btn: *mut ToolButton, notify: i32) -> bool {
-    if (bars.busy as i32) != 0 || (bars.editing as i32) != 0 {
+    let bars = BARS.with(Rc::clone);
+    if (bars.busy.get() as i32) != 0 || (bars.editing.get() as i32) != 0 {
         return false;
     }
-    if (*btn).field == bars.search {
-        if notify == 5 || (notify == 3 && (*(&raw mut bars.query as *mut u16) as i32) != 0) {
+    if (*btn).field == bars.search.get() {
+        if notify == 5 || (notify == 3 && (*(bars.query.as_ptr() as *mut u16) as i32) != 0) {
             list_matches();
         }
         if notify == 9 {
-            choose_result((SendMessageW(bars.search, 327u32, 0u64, 0i64) as u32) as i32);
+            choose_result((SendMessageW(bars.search.get(), 327u32, 0u64, 0i64) as u32) as i32);
         }
-        if notify == 8 && (*(&raw mut bars.query as *mut u16) as i32) != 0 {
-            bars.editing = true;
+        if notify == 8 && (*(bars.query.as_ptr() as *mut u16) as i32) != 0 {
+            bars.editing.set(true);
             restore_search(
-                ((((((((wcslen(&raw mut bars.query as *mut u16) as u16) as u64) & 65535u64) as u16)
+                ((((((((wcslen(bars.query.as_ptr() as *mut u16) as u16) as u64) & 65535u64) as u16)
                     as u32)
-                    | ((((((wcslen(&raw mut bars.query as *mut u16) as u16) as u64) & 65535u64)
+                    | ((((((wcslen(bars.query.as_ptr() as *mut u16) as u16) as u64) & 65535u64)
                         as u16) as u32)
                         << 16)) as i32) as u32),
             );
-            bars.editing = false;
+            bars.editing.set(false);
         }
         if notify == 4 {
             status();
@@ -2366,12 +2504,12 @@ unsafe fn field_action(btn: *mut ToolButton, notify: i32) -> bool {
             return true;
         }
         if strcmp((*btn).control, c"floor".as_ptr().cast_mut()) == 0 {
-            if index != app.level {
+            if index != app().level.get() {
                 change_floor(index);
             }
         } else if strcmp((*btn).control, c"viewTab".as_ptr().cast_mut()) == 0 {
-            let active: i32 = if !app.tab.is_null() {
-                (SendMessageW(app.tab, (4864 + 11) as u32, 0u64, 0i64) as i32)
+            let active: i32 = if !app().tab.get().is_null() {
+                (SendMessageW(app().tab.get(), (4864 + 11) as u32, 0u64, 0i64) as i32)
             } else {
                 (-1i32)
             };
@@ -2389,8 +2527,9 @@ unsafe fn field_action(btn: *mut ToolButton, notify: i32) -> bool {
 }
 
 unsafe fn cancel_hold(h: *mut c_void) {
+    let bars = BARS.with(Rc::clone);
     KillTimer(h, 9447u64);
-    bars.holding = 0;
+    bars.holding.set(0);
 }
 
 unsafe extern "C" fn toolbar_proc(
@@ -2401,6 +2540,7 @@ unsafe extern "C" fn toolbar_proc(
     sid: u64,
     data: u64,
 ) -> i64 {
+    let bars = BARS.with(Rc::clone);
     data;
     if msg == 43u32 && (search_draw(lp as *mut tagDRAWITEMSTRUCT) as i32) != 0 {
         return 1i64;
@@ -2420,7 +2560,7 @@ unsafe extern "C" fn toolbar_proc(
         if !btn.is_null() {
             if !(*btn).field.is_null() {
                 field_action(btn, (((wp >> 16) & 65535u64) as u16) as i32);
-            } else if !bars.busy {
+            } else if !bars.busy.get() {
                 tools_command((*btn).code);
             }
             return 0i64;
@@ -2436,16 +2576,16 @@ unsafe extern "C" fn toolbar_proc(
                 y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
             };
             let btn: *mut ToolButton = hit_button(h, pt);
-            bars.pressed = false;
+            bars.pressed.set(false);
             cancel_hold(h);
             if !btn.is_null() && !(*btn).family.is_null() {
                 if msg == 515u32 {
                     toolbar_defaults((*btn).family, (*btn).key);
                     return 0i64;
                 }
-                if bars.dropdown {
-                    bars.holding = (*btn).code;
-                    SetTimer(h, 9447u64, 350u32, null_mut::<c_void>());
+                if bars.dropdown.get() {
+                    bars.holding.set((*btn).code);
+                    SetTimer(h, 9447u64, 350u32, None);
                     let mut ev: tagTRACKMOUSEEVENT = tagTRACKMOUSEEVENT {
                         cbSize: (size_of::<tagTRACKMOUSEEVENT>() as u32),
                         dwFlags: 2u32,
@@ -2456,8 +2596,8 @@ unsafe extern "C" fn toolbar_proc(
                 }
             }
         }
-        if msg == 31u32 && GetCapture() == h && !bars.pressed {
-            bars.pressed = true;
+        if msg == 31u32 && GetCapture() == h && !bars.pressed.get() {
+            bars.pressed.set(true);
             SendMessageW(
                 h,
                 514u32,
@@ -2466,10 +2606,10 @@ unsafe extern "C" fn toolbar_proc(
                     | (((((-1i32 as u64) & 65535u64) as u16) as u32) << 16))
                     as i32) as u32) as i64),
             );
-            bars.pressed = false;
+            bars.pressed.set(false);
         }
-        if msg == 275u32 && wp == 9447u64 && bars.holding != 0 {
-            let btn: *mut ToolButton = from_id(bars.holding);
+        if msg == 275u32 && wp == 9447u64 && bars.holding.get() != 0 {
+            let btn: *mut ToolButton = from_id(bars.holding.get());
             cancel_hold(h);
             if !btn.is_null() && (*btn).bar == h && GetCapture() == h {
                 SendMessageW(h, 31u32, 0u64, 0i64);
@@ -2477,7 +2617,9 @@ unsafe extern "C" fn toolbar_proc(
             }
             return 0i64;
         }
-        if (msg == 514u32 || msg == 533u32 || msg == 675u32 || msg == 31u32) && bars.holding != 0 {
+        if (msg == 514u32 || msg == 533u32 || msg == 675u32 || msg == 31u32)
+            && bars.holding.get() != 0
+        {
             cancel_hold(h);
         }
     }
@@ -2485,6 +2627,7 @@ unsafe extern "C" fn toolbar_proc(
 }
 
 unsafe fn create_combo(btn: *mut ToolButton, width: i32) -> *mut c_void {
+    let bars = BARS.with(Rc::clone);
     let search: bool = strcmp((*btn).control, c"search".as_ptr().cast_mut()) == 0;
     let kind: u32 = (if (search as i32) != 0 {
         (((2 | 64) | 512) | 16)
@@ -2502,20 +2645,20 @@ unsafe fn create_combo(btn: *mut ToolButton, width: i32) -> *mut c_void {
         ui_px(310),
         (*btn).bar,
         ((*btn).code as i64) as *mut c_void,
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
     if h.is_null() {
         return null_mut::<c_void>();
     }
-    SendMessageW(h, 48u32, app.font as u64, 1i64);
+    SendMessageW(h, 48u32, app().font.get() as u64, 1i64);
     if search {
-        bars.search = h;
+        bars.search.set(h);
         SendMessageW(
             h,
             339u32,
             0u64,
-            (fmax(ui_px(40) as f64, (bars.px + ui_px(4)) as f64) as i32) as i64,
+            (fmax(ui_px(40) as f64, (bars.px.get() + ui_px(4)) as f64) as i32) as i64,
         );
         ((SendMessageW(
             h,
@@ -2576,10 +2719,11 @@ unsafe fn update_button(btn: *mut ToolButton) {
 }
 
 unsafe fn make_button(h: *mut c_void, item: *mut Json) {
-    if bars.n >= 160 {
+    let bars = BARS.with(Rc::clone);
+    if bars.n.get() >= 160 {
         return;
     }
-    let btn: *mut ToolButton = (&raw mut bars.buttons as *mut ToolButton).offset(bars.n as isize);
+    let btn: *mut ToolButton = bars.buttons[bars.n.get() as usize].as_ptr();
     let field: bool =
         (get(item, c"control".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
     let family: *mut Json = find_family(text(item, c"family".as_ptr().cast_mut()));
@@ -2597,7 +2741,7 @@ unsafe fn make_button(h: *mut c_void, item: *mut Json) {
     }
     (*btn) = ToolButton {
         bar: h,
-        code: 8700 + bars.n,
+        code: 8700 + bars.n.get(),
         index: SendMessageW(h, (1024 + 24) as u32, 0u64, 0i64) as i32,
         family: family,
         key: key,
@@ -2631,25 +2775,30 @@ unsafe fn make_button(h: *mut c_void, item: *mut Json) {
             ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
             true,
         );
-        button.fsStyle = (if !family.is_null() && (bars.dropdown as i32) != 0 {
+        button.fsStyle = (if !family.is_null() && (bars.dropdown.get() as i32) != 0 {
             8
         } else {
             0
         }) as u8;
         button.iString = (&raw mut (*btn).label as *mut u16) as i64;
     }
-    bars.n += 1;
+    {
+        let next = 1;
+        bars.n.update(|mut state| {
+            state += next;
+            state
+        });
+    };
     SendMessageW(h, (1024 + 68) as u32, 1u64, &raw mut button as i64);
 }
 
 unsafe fn align_fields(group: *mut ToolGroup) {
+    let bars = BARS.with(Rc::clone);
     {
         let mut i: i32 = 0;
         'cycle1: while i < (*group).count {
             {
-                let btn: *mut ToolButton = (&raw mut bars.buttons as *mut ToolButton)
-                    .offset((*group).first as isize)
-                    .offset(i as isize);
+                let btn: *mut ToolButton = bars.buttons[((*group).first + i) as usize].as_ptr();
                 if (*btn).field.is_null() {
                     {
                         i += 1;
@@ -2685,7 +2834,8 @@ unsafe fn align_fields(group: *mut ToolGroup) {
 }
 
 unsafe fn add_section(spec: *mut Json, first: bool) {
-    if spec.is_null() || bars.ng >= 48 {
+    let bars = BARS.with(Rc::clone);
+    if spec.is_null() || bars.ng.get() >= 48 {
         return;
     }
     let h: *mut c_void = CreateWindowExW(
@@ -2698,23 +2848,23 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
         0,
         1,
         1,
-        bars.rebar,
-        ((8700 + 160 + bars.ng) as i64) as *mut c_void,
-        app.instance,
+        bars.rebar.get(),
+        ((8700 + 160 + bars.ng.get()) as i64) as *mut c_void,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
     if h.is_null() {
         return;
     }
-    let g: *mut ToolGroup = (&raw mut bars.groups as *mut ToolGroup).offset(bars.ng as isize);
+    let g: *mut ToolGroup = bars.groups[bars.ng.get() as usize].as_ptr();
     (*g) = ToolGroup {
         h: h,
         spec: spec,
-        first: bars.n,
+        first: bars.n.get(),
         ..Default::default()
     };
-    SetWindowSubclass(h, toolbar_proc as *mut c_void, 2u64, 0u64);
-    setup_bar(h, bars.px, bars.icons);
+    SetWindowSubclass(h, toolbar_proc, 2u64, 0u64);
+    setup_bar(h, bars.px.get(), bars.icons.get());
     let items: *mut Json = get(spec, c"items".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
@@ -2723,7 +2873,7 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
             i += 1;
         }
     }
-    (*g).count = bars.n - (*g).first;
+    (*g).count = bars.n.get() - (*g).first;
     if (*g).count == 0 {
         DestroyWindow(h);
         return;
@@ -2736,7 +2886,11 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
     {
         let mut i: i32 = 0;
         while i < (*g).count {
-            if !bars.buttons[((*g).first + i) as usize].field.is_null() {
+            if !bars.buttons[((*g).first + i) as usize]
+                .get()
+                .field
+                .is_null()
+            {
                 field = true;
             }
             i += 1;
@@ -2746,22 +2900,22 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
         cbSize: (size_of::<tagREBARBANDINFOW>() as u32),
         fMask: ((((((16 | 1) | 32) | 64) | 512) | 256) | 2) as u32,
         fStyle: ((128 | 512) | (if (first as i32) != 0 { 1 } else { 0 })) as u32,
-        clrFore: ui_palette.text,
-        clrBack: ui_palette.chrome,
+        clrFore: ui_colors().text,
+        clrBack: ui_colors().chrome,
         hwndChild: h,
         cxMinChild: (if (field as i32) != 0 {
             (width as f64)
         } else {
-            fmin(width as f64, (2 * (bars.px + ui_px(8))) as f64)
+            fmin(width as f64, (2 * (bars.px.get() + ui_px(8))) as f64)
         }) as u32,
         cyMinChild: height as u32,
         cx: (width + ui_px(13)) as u32,
-        wID: bars.ng as u32,
+        wID: bars.ng.get() as u32,
         cxIdeal: width as u32,
         ..Default::default()
     };
     if SendMessageW(
-        bars.rebar,
+        bars.rebar.get(),
         (1024 + 10) as u32,
         -1i32 as u64,
         &raw mut band as i64,
@@ -2770,24 +2924,33 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
         {
             let mut i: i32 = 0;
             while i < (*g).count {
-                if bars.buttons[((*g).first + i) as usize].field == bars.search {
-                    bars.search = null_mut::<c_void>();
+                if bars.buttons[((*g).first + i) as usize].get().field == bars.search.get() {
+                    bars.search.set(null_mut::<c_void>());
                 }
                 i += 1;
             }
         }
-        bars.n = (*g).first;
+        bars.n.set((*g).first);
         DestroyWindow(h);
         return;
     }
-    bars.ng += 1;
+    {
+        let next = 1;
+        bars.ng.update(|mut state| {
+            state += next;
+            state
+        });
+    };
     align_fields(g);
     theme_control(h);
 }
 
 unsafe fn update_selector(btn: *mut ToolButton) {
+    let bars = BARS.with(Rc::clone);
     let h: *mut c_void = (*btn).field;
-    if h.is_null() || h == bars.search || ((SendMessageW(h, 343u32, 0u64, 0i64) as u32) as i32) != 0
+    if h.is_null()
+        || h == bars.search.get()
+        || ((SendMessageW(h, 343u32, 0u64, 0i64) as u32) as i32) != 0
     {
         return;
     }
@@ -2801,8 +2964,8 @@ unsafe fn update_selector(btn: *mut ToolButton) {
             c"layerSets".as_ptr().cast_mut()
         },
     );
-    let mut n: i32 = if (views0 as i32) != 0 && !app.tab.is_null() {
-        (SendMessageW(app.tab, (4864 + 4) as u32, 0u64, 0i64) as i32)
+    let mut n: i32 = if (views0 as i32) != 0 && !app().tab.get().is_null() {
+        (SendMessageW(app().tab.get(), (4864 + 4) as u32, 0u64, 0i64) as i32)
     } else {
         (if (views0 as i32) != 0 {
             0
@@ -2810,11 +2973,11 @@ unsafe fn update_selector(btn: *mut ToolButton) {
             count(items)
         })
     };
-    let mut selected0: i32 = if (views0 as i32) != 0 && !app.tab.is_null() {
-        (SendMessageW(app.tab, (4864 + 11) as u32, 0u64, 0i64) as i32)
+    let mut selected0: i32 = if (views0 as i32) != 0 && !app().tab.get().is_null() {
+        (SendMessageW(app().tab.get(), (4864 + 11) as u32, 0u64, 0i64) as i32)
     } else {
         (if (floor0 as i32) != 0 {
-            app.level
+            app().level.get()
         } else {
             (-1i32)
         })
@@ -2847,7 +3010,12 @@ unsafe fn update_selector(btn: *mut ToolButton) {
                         cchTextMax: ((size_of::<[u16; 640]>() / size_of::<u16>()) as i32),
                         ..Default::default()
                     };
-                    SendMessageW(app.tab, (4864 + 60) as u32, i as u64, &raw mut item as i64);
+                    SendMessageW(
+                        app().tab.get(),
+                        (4864 + 60) as u32,
+                        i as u64,
+                        &raw mut item as i64,
+                    );
                 } else {
                     let o: *mut Json = at(items, i);
                     wide(
@@ -2901,11 +3069,13 @@ unsafe fn update_selector(btn: *mut ToolButton) {
 }
 
 unsafe fn clear_bands() {
-    if !bars.rebar.is_null() {
-        let mut count0: i32 = SendMessageW(bars.rebar, (1024 + 12) as u32, 0u64, 0i64) as i32;
+    let bars = BARS.with(Rc::clone);
+    let editing = EDITING.with(Rc::clone);
+    if !bars.rebar.get().is_null() {
+        let mut count0: i32 = SendMessageW(bars.rebar.get(), (1024 + 12) as u32, 0u64, 0i64) as i32;
         while count0 > 0 {
             SendMessageW(
-                bars.rebar,
+                bars.rebar.get(),
                 (1024 + 2) as u32,
                 {
                     count0 -= 1;
@@ -2916,69 +3086,79 @@ unsafe fn clear_bands() {
         }
         {
             let mut i: i32 = 0;
-            while i < bars.ng {
-                DestroyWindow(bars.groups[i as usize].h);
+            while i < bars.ng.get() {
+                DestroyWindow(bars.groups[i as usize].get().h);
                 i += 1;
             }
         }
     }
-    if !editing.bar.is_null() {
-        SendMessageW(editing.bar, (1024 + 48) as u32, 0u64, 0i64);
+    if !editing.bar.get().is_null() {
+        SendMessageW(editing.bar.get(), (1024 + 48) as u32, 0u64, 0i64);
     }
-    if !bars.icons.is_null() {
-        ImageList_Destroy(bars.icons);
+    if !bars.icons.get().is_null() {
+        ImageList_Destroy(bars.icons.get());
     }
-    bars.icons = null_mut::<c_void>();
-    bars.ng = {
+    bars.icons.set(null_mut::<c_void>());
+    bars.ng.set({
         let value = {
             let value = {
                 let value = 0;
-                bars.holding = value;
+                bars.holding.set(value);
                 value
             };
-            bars.nr = value;
+            bars.nr.set(value);
             value
         };
-        bars.n = value;
+        bars.n.set(value);
         value
-    };
-    bars.search = null_mut::<c_void>();
-    bars.query[0] = 0u16;
+    });
+    bars.search.set(null_mut::<c_void>());
+    bars.query.as_array_of_cells()[0].set(0u16);
 }
 
 unsafe fn build_bands() {
+    let bars = BARS.with(Rc::clone);
     clear_bands();
-    bars.px = fmin(96.0f64, ui_px(pixel_size()) as f64) as i32;
-    bars.dark = ui_palette.dark;
-    bars.dropdown = is(
-        app.prefs,
+    bars.px
+        .set(fmin(96.0f64, ui_px(pixel_size()) as f64) as i32);
+    bars.dark.set(ui_colors().dark);
+    bars.dropdown.set(is(
+        app().prefs.get(),
         c"toolbarMode".as_ptr().cast_mut(),
         c"dropdown".as_ptr().cast_mut(),
-    );
-    bars.icons = make_icons(bars.px, bars.dark);
+    ));
+    bars.icons.set(make_icons(bars.px.get(), bars.dark.get()));
     SendMessageW(
-        bars.rebar,
+        bars.rebar.get(),
         (1024 + 19) as u32,
         0u64,
-        ui_palette.chrome as i64,
+        ui_colors().chrome as i64,
     );
-    SendMessageW(bars.rebar, (1024 + 21) as u32, 0u64, ui_palette.text as i64);
+    SendMessageW(
+        bars.rebar.get(),
+        (1024 + 21) as u32,
+        0u64,
+        ui_colors().text as i64,
+    );
     let base: *mut Json = toolbar_base(config_id(), view_id());
-    let order: *mut Json = toolbar_order(config_id(), view_id(), app.prefs);
-    let hidden: *mut Json = get(app.prefs, c"toolbarsHidden".as_ptr().cast_mut());
+    let order: *mut Json = toolbar_order(config_id(), view_id(), app().prefs.get());
+    let hidden: *mut Json = get(app().prefs.get(), c"toolbarsHidden".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         while i < count(order) {
             {
                 let row: *mut Json = at(order, i);
-                let n: i32 = bars.ng;
+                let n: i32 = bars.ng.get();
                 {
                     let mut j: i32 = 0;
                     while j < count(row) {
                         {
                             let key: *mut i8 = str(at(row, j));
                             if !includes_name(hidden, key) {
-                                add_section(section_of(base, key), bars.ng == n && bars.ng > 0);
+                                add_section(
+                                    section_of(base, key),
+                                    bars.ng.get() == n && bars.ng.get() > 0,
+                                );
                             }
                         }
                         j += 1;
@@ -2989,14 +3169,15 @@ unsafe fn build_bands() {
         }
     }
     drop(order);
-    bars.stamp = toolbar_stamp();
-    theme_apply(bars.parent);
+    bars.stamp.set(toolbar_stamp());
+    theme_apply(bars.parent.get());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_init() {
+    let bars = BARS.with(Rc::clone);
     tools_dispose();
-    bars.parent = CreateWindowExW(
+    bars.parent.set(CreateWindowExW(
         65536u32,
         wide_ptr!("STATIC"),
         wide_ptr!(""),
@@ -3005,16 +3186,16 @@ pub unsafe extern "C" fn tools_init() {
         0,
         1,
         1,
-        app.main,
+        app().main.get(),
         null_mut::<c_void>(),
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
-    );
-    if bars.parent.is_null() {
+    ));
+    if bars.parent.get().is_null() {
         return;
     }
-    SetWindowSubclass(bars.parent, toolbar_proc as *mut c_void, 1u64, 0u64);
-    bars.rebar = CreateWindowExW(
+    SetWindowSubclass(bars.parent.get(), toolbar_proc, 1u64, 0u64);
+    bars.rebar.set(CreateWindowExW(
         0u32,
         wide_ptr!("ReBarWindow32"),
         wide_ptr!(""),
@@ -3024,46 +3205,47 @@ pub unsafe extern "C" fn tools_init() {
         0,
         1,
         1,
-        bars.parent,
+        bars.parent.get(),
         null_mut::<c_void>(),
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
-    );
-    if bars.rebar.is_null() {
+    ));
+    if bars.rebar.get().is_null() {
         return;
     }
-    SetWindowSubclass(bars.rebar, toolbar_proc as *mut c_void, 1u64, 0u64);
+    SetWindowSubclass(bars.rebar.get(), toolbar_proc, 1u64, 0u64);
     init_edit_bar();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_dispose() {
-    bars.busy = true;
+    let bars = BARS.with(Rc::clone);
+    bars.busy.set(true);
     edit_toolbar_reset();
     clear_bands();
-    forget_icons(0);
-    if !bars.parent.is_null() {
-        DestroyWindow(bars.parent);
+    ICONS.with_borrow_mut(|cache| cache.0.clear());
+    if !bars.parent.get().is_null() {
+        DestroyWindow(bars.parent.get());
     }
-    memset(&raw mut bars as *mut c_void, 0, size_of::<Toolbars>());
+    bars.reset();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_refresh() {
-    if bars.rebar.is_null() || (bars.busy as i32) != 0 {
+    let bars = BARS.with(Rc::clone);
+    if bars.rebar.get().is_null() || (bars.busy.get() as i32) != 0 {
         return;
     }
-    if toolbar_stamp() != bars.stamp {
-        PostMessageW(app.main, (32768 + 80) as u32, 0u64, 0i64);
+    if toolbar_stamp() != bars.stamp.get() {
+        PostMessageW(app().main.get(), (32768 + 80) as u32, 0u64, 0i64);
         return;
     }
-    bars.busy = true;
+    bars.busy.set(true);
     {
         let mut i: i32 = 0;
-        while i < bars.n {
+        while i < bars.n.get() {
             {
-                let btn: *mut ToolButton =
-                    (&raw mut bars.buttons as *mut ToolButton).offset(i as isize);
+                let btn: *mut ToolButton = bars.buttons[i as usize].as_ptr();
                 if !(*btn).field.is_null() {
                     update_selector(btn);
                 } else {
@@ -3073,61 +3255,67 @@ pub unsafe extern "C" fn tools_refresh() {
             i += 1;
         }
     }
-    edit_refresh(bars.icons, bars.px);
-    bars.busy = false;
+    edit_refresh(bars.icons.get(), bars.px.get());
+    bars.busy.set(false);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tools_arrange(mut width: i32) -> i32 {
-    if bars.rebar.is_null() || (bars.busy as i32) != 0 {
-        return bars.height;
+    let bars = BARS.with(Rc::clone);
+    if bars.rebar.get().is_null() || (bars.busy.get() as i32) != 0 {
+        return bars.height.get();
     }
-    bars.busy = true;
-    bars.width = {
+    bars.busy.set(true);
+    bars.width.set({
         let value = fmax(1.0f64, width as f64) as i32;
         width = value;
         value
-    };
+    });
     MoveWindow(
-        bars.parent,
+        bars.parent.get(),
         0,
         0,
         width,
-        fmax(1.0f64, bars.height as f64) as i32,
+        fmax(1.0f64, bars.height.get() as f64) as i32,
         0,
     );
     MoveWindow(
-        bars.rebar,
+        bars.rebar.get(),
         0,
         0,
         width,
-        fmax(1.0f64, bars.height as f64) as i32,
+        fmax(1.0f64, bars.height.get() as f64) as i32,
         0,
     );
-    if bars.stamp != toolbar_stamp() {
+    if bars.stamp.get() != toolbar_stamp() {
         build_bands();
     }
-    let h: i32 = SendMessageW(bars.rebar, (1024 + 27) as u32, 0u64, 0i64) as i32;
-    bars.height = if bars.ng != 0
-        && (option(app.prefs, c"showToolbars".as_ptr().cast_mut(), true) as i32) != 0
-    {
-        ((fmax(ui_px(26) as f64, h as f64) as i32) + ui_px(2))
-    } else {
-        0
-    };
-    MoveWindow(bars.parent, 0, 0, width, bars.height, 1);
-    MoveWindow(bars.rebar, 0, 0, width, bars.height, 1);
-    ShowWindow(bars.parent, if bars.height != 0 { 8 } else { 0 });
+    let h: i32 = SendMessageW(bars.rebar.get(), (1024 + 27) as u32, 0u64, 0i64) as i32;
+    bars.height.set(
+        if bars.ng.get() != 0
+            && (option(app().prefs.get(), c"showToolbars".as_ptr().cast_mut(), true) as i32) != 0
+        {
+            ((fmax(ui_px(26) as f64, h as f64) as i32) + ui_px(2))
+        } else {
+            0
+        },
+    );
+    MoveWindow(bars.parent.get(), 0, 0, width, bars.height.get(), 1);
+    MoveWindow(bars.rebar.get(), 0, 0, width, bars.height.get(), 1);
+    ShowWindow(
+        bars.parent.get(),
+        if bars.height.get() != 0 { 8 } else { 0 },
+    );
     {
         let mut i: i32 = 0;
-        while i < bars.ng {
-            align_fields((&raw mut bars.groups as *mut ToolGroup).offset(i as isize));
+        while i < bars.ng.get() {
+            align_fields(bars.groups[i as usize].as_ptr());
             i += 1;
         }
     }
-    bars.busy = false;
+    bars.busy.set(false);
     tools_refresh();
-    return bars.height;
+    return bars.height.get();
 }
 
 #[cfg(test)]

@@ -39,12 +39,16 @@ unsafe fn snap_anchor(q: V, x: *mut V) -> *mut Json {
     (*x) = q;
     if (keydown(17) as i32) != 0
         || (keydown(83) as i32) != 0
-        || !option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true)
+        || !option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true)
     {
         return null_mut::<Json>();
     }
     let radius: f64 = clamp(
-        number(app.prefs, c"snapRadius".as_ptr().cast_mut(), 12.0f64),
+        number(
+            app().prefs.get(),
+            c"snapRadius".as_ptr().cast_mut(),
+            12.0f64,
+        ),
         1.0f64,
         80.0f64,
     ) / fmax(0.02f64, tool_zoom());
@@ -55,7 +59,7 @@ unsafe fn snap_anchor(q: V, x: *mut V) -> *mut Json {
 at that moment. Moving to a third point or releasing Ctrl must not re-snap it. */
 
 unsafe fn picked(q: V, stored: *mut i8, x: *mut V) -> *mut Json {
-    let p: *mut Json = get(app.tool_options, stored);
+    let p: *mut Json = get(app().tool_options.get(), stored);
     if !p.is_null() && dist(xy(p), q) < 0.001f64 {
         (*x) = q;
         return copy(get(p, c"anchor".as_ptr().cast_mut()));
@@ -79,28 +83,28 @@ unsafe fn keep_pick(opts: *mut Json, dest: *mut i8, source: *mut i8, q: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_motion(raw: V, keys: u64) -> V {
-    let opts: *mut Json = app.tool_options;
+    let opts: *mut Json = app().tool_options.get();
     let ctrl: bool = (keys & 8u64) != 0 || (keydown(17) as i32) != 0;
     let shift: bool = (keys & 4u64) != 0 || (keydown(16) as i32) != 0;
     let suspend: bool = keydown(83);
-    if app.variant == DIM_POINTS && !get(opts, c"b".as_ptr().cast_mut()).is_null() {
-        app.snap_active = false;
+    if app().variant.get() == DIM_POINTS && !get(opts, c"b".as_ptr().cast_mut()).is_null() {
+        app().snap_active.set(false);
         return raw;
     }
     let mut origin: *mut Json = get(
         opts,
-        if app.variant == DIM_ANGLE {
+        if app().variant.get() == DIM_ANGLE {
             c"c".as_ptr().cast_mut()
         } else {
             c"a".as_ptr().cast_mut()
         },
     );
-    if origin.is_null() && app.drag == 1 {
+    if origin.is_null() && app().drag.get() == 1 {
         origin = get(opts, c"press".as_ptr().cast_mut());
     }
-    let save: V = app.start;
+    let save: V = app().start.get();
     if !origin.is_null() {
-        app.start = xy(origin);
+        app().start.set(xy(origin));
     }
     let mut q: V = snap_position(
         raw,
@@ -109,15 +113,19 @@ pub unsafe extern "C" fn dim_motion(raw: V, keys: u64) -> V {
         suspend,
         shift,
     );
-    app.start = save;
+    app().start.set(save);
     let mut ref_: *mut Json = null_mut::<Json>();
     if !ctrl
         && !suspend
-        && (option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
+        && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
     {
         let mut aim: V = V::default();
         let radius: f64 = clamp(
-            number(app.prefs, c"snapRadius".as_ptr().cast_mut(), 12.0f64),
+            number(
+                app().prefs.get(),
+                c"snapRadius".as_ptr().cast_mut(),
+                12.0f64,
+            ),
             1.0f64,
             80.0f64,
         ) / fmax(0.02f64, tool_zoom());
@@ -129,15 +137,19 @@ pub unsafe extern "C" fn dim_motion(raw: V, keys: u64) -> V {
                 || (is(ref_, c"k".as_ptr().cast_mut(), c"obj".as_ptr().cast_mut()) as i32) != 0
                 || (is(ref_, c"k".as_ptr().cast_mut(), c"cad".as_ptr().cast_mut()) as i32) != 0);
         if ((special as i32) != 0
-            && (option(app.prefs, c"ends".as_ptr().cast_mut(), true) as i32) != 0
+            && (option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true) as i32) != 0
             && (dist(aim, raw) <= dist(q, raw) + 2.5f64 / fmax(0.02f64, tool_zoom())
-                || app.snap_kind == SNAP_NEAR
-                || app.snap_kind == SNAP_PERP))
+                || app().snap_kind.get() == SNAP_NEAR
+                || app().snap_kind.get() == SNAP_PERP))
         {
             q = aim;
-            app.snapped = q;
-            app.snap_kind = SNAP_END;
-            app.snap_active = option(app.prefs, c"showSnap".as_ptr().cast_mut(), true);
+            app().snapped.set(q);
+            app().snap_kind.set(SNAP_END);
+            app().snap_active.set(option(
+                app().prefs.get(),
+                c"showSnap".as_ptr().cast_mut(),
+                true,
+            ));
         } else {
             drop(ref_);
             ref_ = dim_snap(plan(), level_id(), q, 0.01f64, &raw mut aim);
@@ -389,7 +401,7 @@ pub unsafe extern "C" fn drawn_dimensions(cmd: i32, from: V, to: V) -> *mut Json
     let mut b: V = V::default();
     let aa: *mut Json = picked(
         from,
-        if !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null() {
+        if !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null() {
             c"a".as_ptr().cast_mut()
         } else {
             c"press".as_ptr().cast_mut()
@@ -425,7 +437,7 @@ pub unsafe extern "C" fn drawn_dimensions(cmd: i32, from: V, to: V) -> *mut Json
     let mut located: DimHits = locate_dims(
         plan(),
         level_id(),
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         a,
         b,
         loc,
@@ -544,14 +556,14 @@ pub unsafe extern "C" fn drawn_dimensions(cmd: i32, from: V, to: V) -> *mut Json
 }
 
 unsafe fn clear_dimension() {
-    let o: *mut Json = app.tool_options;
+    let o: *mut Json = app().tool_options.get();
     unset(o, c"a".as_ptr().cast_mut());
     unset(o, c"b".as_ptr().cast_mut());
     unset(o, c"c".as_ptr().cast_mut());
     unset(o, c"start".as_ptr().cast_mut());
     unset(o, c"cursor".as_ptr().cast_mut());
     unset(o, c"press".as_ptr().cast_mut());
-    app.snap_active = false;
+    app().snap_active.set(false);
     redraw();
     status();
 }
@@ -583,10 +595,12 @@ unsafe fn tape_text(a: V, b: V, out: *mut i8) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_hint() -> *mut u16 {
-    static mut msg: [u16; 384] = [0; 384];
-    let o: *mut Json = app.tool_options;
+    // The native status bar reads this until the next hint on its UI thread.
+    thread_local! {static BUFFER: std::cell::Cell<[u16;384]>=const {std::cell::Cell::new([0;384])};}
+    let mut msg = [0u16; 384];
+    let o: *mut Json = app().tool_options.get();
     let first: bool = (get(o, c"a".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    if app.variant == DIM_POINTS {
+    if app().variant.get() == DIM_POINTS {
         return if !get(o, c"b".as_ptr().cast_mut()).is_null() {
             wide_ptr!("Click to place the dimension line. Esc goes back.")
         } else {
@@ -597,7 +611,7 @@ pub unsafe extern "C" fn dim_hint() -> *mut u16 {
             })
         };
     }
-    if app.variant == DIM_ANGLE {
+    if app().variant.get() == DIM_ANGLE {
         return if !get(o, c"c".as_ptr().cast_mut()).is_null() {
             (if (first as i32) != 0 {
                 wide_ptr!("Pick the second side of the angle.")
@@ -608,22 +622,22 @@ pub unsafe extern "C" fn dim_hint() -> *mut u16 {
             wide_ptr!("Drag between straight edges or click the vertex and then both sides.")
         };
     }
-    if app.variant == DIM_TAPE {
-        if (first as i32) != 0 || app.drag == 1 {
+    if app().variant.get() == DIM_TAPE {
+        if (first as i32) != 0 || app().drag.get() == 1 {
             let mut buf: [i8; 320] = [0; 320];
             tape_text(
                 if (first as i32) != 0 {
                     pt(o, c"a".as_ptr().cast_mut())
                 } else {
-                    app.start
+                    app().start.get()
                 },
-                if app.drag == 1 {
-                    app.end
+                if app().drag.get() == 1 {
+                    app().end.get()
                 } else {
                     (if !get(o, c"cursor".as_ptr().cast_mut()).is_null() {
                         pt(o, c"cursor".as_ptr().cast_mut())
                     } else {
-                        app.mouse
+                        app().mouse.get()
                     })
                 },
                 &raw mut buf as *mut i8,
@@ -633,7 +647,10 @@ pub unsafe extern "C" fn dim_hint() -> *mut u16 {
                 ((size_of::<[u16; 384]>() / size_of::<u16>()) as i32),
                 &raw mut buf as *mut i8,
             );
-            return &raw mut msg as *mut u16;
+            return BUFFER.with(|buffer| {
+                buffer.set(msg);
+                buffer.as_ptr().cast()
+            });
         }
         if (*text(o, c"last".as_ptr().cast_mut())) != 0 {
             wide(
@@ -641,19 +658,22 @@ pub unsafe extern "C" fn dim_hint() -> *mut u16 {
                 ((size_of::<[u16; 384]>() / size_of::<u16>()) as i32),
                 text(o, c"last".as_ptr().cast_mut()),
             );
-            return &raw mut msg as *mut u16;
+            return BUFFER.with(|buffer| {
+                buffer.set(msg);
+                buffer.as_ptr().cast()
+            });
         }
         return wide_ptr!("Drag or click two points to measure without placing a dimension.");
     }
     if first {
         return wide_ptr!("Click the end of the measurement. Esc cancels.");
     }
-    if app.variant == DIM_END {
+    if app().variant.get() == DIM_END {
         return wide_ptr!(
             "Click a wall to measure its run or draw across the features to measure."
         );
     }
-    if app.variant == DIM_INTERIOR {
+    if app().variant.get() == DIM_INTERIOR {
         return wide_ptr!("Click inside a room to measure both spans or draw across walls.");
     }
     return null_mut::<u16>();
@@ -712,8 +732,8 @@ unsafe fn one_dim(d: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_click(q: V) -> bool {
-    let cmd: i32 = app.variant;
-    let o: *mut Json = app.tool_options;
+    let cmd: i32 = app().variant.get();
+    let o: *mut Json = app().tool_options.get();
     if !dim_tool(cmd) {
         return false;
     }
@@ -723,8 +743,8 @@ pub unsafe extern "C" fn dim_click(q: V) -> bool {
     }
     let b: V = dim_motion(
         q,
-        if app.press_button == 1u32 {
-            app.press_keys
+        if app().press_button.get() == 1u32 {
+            app().press_keys.get()
         } else {
             0u64
         },
@@ -766,8 +786,8 @@ pub unsafe extern "C" fn dim_click(q: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_draw(a: V, b: V) -> bool {
-    let cmd: i32 = app.variant;
-    let o: *mut Json = app.tool_options;
+    let cmd: i32 = app().variant.get();
+    let o: *mut Json = app().tool_options.get();
     if !dim_tool(cmd) {
         return false;
     }
@@ -777,13 +797,13 @@ pub unsafe extern "C" fn dim_draw(a: V, b: V) -> bool {
         a
     };
     let click: bool = ((if !get(o, c"start".as_ptr().cast_mut()).is_null() {
-        dist(raw, app.mouse)
+        dist(raw, app().mouse.get())
     } else {
         dist(a, b)
     }) * fmax(0.02f64, tool_zoom())
         <= 6.0f64
         && get(o, c"a".as_ptr().cast_mut()).is_null()
-        && (*(&raw mut app.typed as *mut i8)) == 0);
+        && (app().typed.get()[0]) == 0);
     unset(o, c"start".as_ptr().cast_mut());
     if cmd == DIM_ANGLE {
         let row: *mut Json = (if (click as i32) != 0 {
@@ -816,13 +836,13 @@ pub unsafe extern "C" fn dim_draw(a: V, b: V) -> bool {
                 12.0f64 / fmax(tool_zoom(), 0.02f64),
                 null_mut::<Json>(),
             );
-            let row: *mut Json = dim_end_to_end(plan(), &raw mut app.faces, w, raw);
+            let row: *mut Json = dim_end_to_end(plan(), app().faces.as_ptr(), w, raw);
             if !row.is_null() {
                 one_dim(row);
                 return true;
             }
         } else {
-            let i: i32 = room_at(&raw mut app.faces, raw);
+            let i: i32 = room_at(app().faces.as_ptr(), raw);
             if i >= 0 {
                 let rows: *mut Json = node(ARRAY);
                 {
@@ -832,7 +852,7 @@ pub unsafe extern "C" fn dim_draw(a: V, b: V) -> bool {
                             rows,
                             room_span_dim(
                                 level_id(),
-                                &raw mut app.faces,
+                                app().faces.as_ptr(),
                                 i,
                                 raw,
                                 if k != 0 {
@@ -883,10 +903,10 @@ pub unsafe extern "C" fn dim_draw(a: V, b: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_key(key: i32) -> bool {
-    if !dim_tool(app.variant) || app.drag != 0 || (key != 27 && key != 8) {
+    if !dim_tool(app().variant.get()) || app().drag.get() != 0 || (key != 27 && key != 8) {
         return false;
     }
-    let o: *mut Json = app.tool_options;
+    let o: *mut Json = app().tool_options.get();
     let k: *mut i8 = if !get(o, c"b".as_ptr().cast_mut()).is_null() {
         c"b".as_ptr().cast_mut()
     } else {
@@ -906,7 +926,7 @@ pub unsafe extern "C" fn dim_key(key: i32) -> bool {
     unset(o, k);
     unset(o, c"cursor".as_ptr().cast_mut());
     unset(o, c"press".as_ptr().cast_mut());
-    app.snap_active = false;
+    app().snap_active.set(false);
     redraw();
     status();
     return true;
@@ -914,8 +934,8 @@ pub unsafe extern "C" fn dim_key(key: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_preview(q: V) -> *mut Json {
-    let o: *mut Json = app.tool_options;
-    let cmd: i32 = app.variant;
+    let o: *mut Json = app().tool_options.get();
+    let cmd: i32 = app().variant.get();
     if !dim_tool(cmd) {
         return null_mut::<Json>();
     }
@@ -924,9 +944,9 @@ pub unsafe extern "C" fn dim_preview(q: V) -> *mut Json {
         push(rows, pair_row(o, q));
     } else if cmd == DIM_ANGLE && !get(o, c"a".as_ptr().cast_mut()).is_null() {
         push(rows, angle_row(o, q));
-    } else if cmd == DIM_ANGLE && app.drag == 1 {
-        push(rows, edge_angle(app.start, q));
-    } else if app.drag == 1
+    } else if cmd == DIM_ANGLE && app().drag.get() == 1 {
+        push(rows, edge_angle(app().start.get(), q));
+    } else if app().drag.get() == 1
         || !get(o, c"a".as_ptr().cast_mut()).is_null()
         || !get(o, c"c".as_ptr().cast_mut()).is_null()
     {
@@ -936,7 +956,7 @@ pub unsafe extern "C" fn dim_preview(q: V) -> *mut Json {
             (if !get(o, c"c".as_ptr().cast_mut()).is_null() {
                 pt(o, c"c".as_ptr().cast_mut())
             } else {
-                app.start
+                app().start.get()
             })
         };
         if dist(a, q) > 0.5f64 {
@@ -1020,9 +1040,9 @@ pub unsafe extern "C" fn dim_command(cmd: i32) -> bool {
             where_ = node(ARRAY);
             {
                 let mut i: i32 = 0;
-                while i < app.faces.n {
+                while i < app().faces.get().n {
                     {
-                        let r: *mut Room = app.faces.room.offset(i as isize);
+                        let r: *mut Room = app().faces.get().room.offset(i as isize);
                         if room_selected(i) {
                             setstr(
                                 push(where_, point((*r).label)),
@@ -1035,13 +1055,13 @@ pub unsafe extern "C" fn dim_command(cmd: i32) -> bool {
                 }
             }
             if count(where_) == 0 {
-                let i: i32 = room_at(&raw mut app.faces, app.mouse);
+                let i: i32 = room_at(app().faces.as_ptr(), app().mouse.get());
                 if i < 0 {
                     drop(where_);
                     notice(wide_ptr!("Select a room or point inside one first."));
                     return true;
                 }
-                let r: *mut Room = app.faces.room.offset(i as isize);
+                let r: *mut Room = app().faces.get().room.offset(i as isize);
                 setstr(
                     push(where_, point((*r).label)),
                     c"room".as_ptr().cast_mut(),
@@ -1063,7 +1083,7 @@ pub unsafe extern "C" fn dim_command(cmd: i32) -> bool {
         if !can_remove_dimensions(cmd == DIM_DELETE_AUTO) {
             return true;
         }
-        if   cmd == DIM_DELETE_SHOWN  &&  native_prompt( app .main, wide_ptr!("Delete the visible dimensions on this floor? Dimensions on hidden or locked layers will be kept."), wide_ptr!("Delete Dimensions"),  (1 | 48) as u32 ) != 1   {
+        if   cmd == DIM_DELETE_SHOWN  &&  native_prompt( app().main.get(), wide_ptr!("Delete the visible dimensions on this floor? Dimensions on hidden or locked layers will be kept."), wide_ptr!("Delete Dimensions"),  (1 | 48) as u32 ) != 1   {
 return true;
 }
         select_one(null_mut::<Json>());
@@ -1074,9 +1094,13 @@ return true;
         }
     } else if cmd == DIM_TEMP {
         setbool(
-            app.prefs,
+            app().prefs.get(),
             c"temporaryDimensions".as_ptr().cast_mut(),
-            !option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true),
+            !option(
+                app().prefs.get(),
+                c"temporaryDimensions".as_ptr().cast_mut(),
+                true,
+            ),
         );
         preferences_save();
         update_ui();

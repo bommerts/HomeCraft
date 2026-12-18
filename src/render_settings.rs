@@ -13,15 +13,15 @@ const MODES: [*mut i8; 9] = [
     c"handdrawn".as_ptr().cast_mut(),
     c"duotone".as_ptr().cast_mut(),
 ];
-const TAB_NAMES: [*mut i8; 8] = [
-    c"plan".as_ptr().cast_mut(),
-    c"overview".as_ptr().cast_mut(),
-    c"camera".as_ptr().cast_mut(),
-    c"framing".as_ptr().cast_mut(),
-    c"front".as_ptr().cast_mut(),
-    c"side".as_ptr().cast_mut(),
-    c"isometric".as_ptr().cast_mut(),
-    c"floor".as_ptr().cast_mut(),
+const TAB_NAMES: [&std::ffi::CStr; 8] = [
+    c"plan",
+    c"overview",
+    c"camera",
+    c"framing",
+    c"front",
+    c"side",
+    c"isometric",
+    c"floor",
 ];
 fn render_class(cam: PlanRef<'_>) -> *mut i8 {
     return if !cam.field(c"section").is_null() || (cam.is(c"view", c"elevation") as i32) != 0 {
@@ -35,24 +35,18 @@ fn render_class(cam: PlanRef<'_>) -> *mut i8 {
     };
 }
 
-unsafe fn slot_name() -> *mut i8 {
-    let slot: i32 = view_live();
+unsafe fn slot_name() -> std::borrow::Cow<'static, std::ffi::CStr> {
+    use std::borrow::Cow;
+    let slot = view_live();
     if slot > 0 {
-        static mut key: [i8; 20] = [0; 20];
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 20]>(),
-            c"tab%d".as_ptr().cast_mut(),
-            slot,
-        );
-        return &raw mut key as *mut i8;
+        return Cow::Owned(std::ffi::CString::new(format!("tab{slot}")).expect("decimal tab ID"));
     }
-    let n: i32 = app.view - PLAN_VIEW;
-    return (if (n > 0 && n < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-        TAB_NAMES[n as usize]
+    let n = app().view.get() - PLAN_VIEW;
+    Cow::Borrowed(if n > 0 {
+        TAB_NAMES.get(n as usize).copied().unwrap_or(c"overview")
     } else {
-        c"overview".as_ptr().cast_mut()
-    });
+        c"overview"
+    })
 }
 
 unsafe fn mode_index(key: *mut i8) -> i32 {
@@ -293,7 +287,8 @@ pub unsafe extern "C" fn render_sanitize(o: *mut Json) {
     if o.is_null() || (*o).kind != OBJECT {
         return;
     }
-    let defaults: *mut Json = property(app.lib.data, c"render.settings".as_ptr().cast_mut());
+    let defaults: *mut Json =
+        property(scene_library().data, c"render.settings".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(defaults) {
@@ -519,7 +514,7 @@ pub unsafe extern "C" fn render_sanitize(o: *mut Json) {
 }
 
 unsafe fn known_options(o: *mut Json, defaults: bool) {
-    let schema: *mut Json = property(app.lib.data, c"render.settings".as_ptr().cast_mut());
+    let schema: *mut Json = property(scene_library().data, c"render.settings".as_ptr().cast_mut());
     if count(schema) != 0 {
         {
             let mut i: i32 = count(o) - 1;
@@ -547,7 +542,10 @@ unsafe fn known_options(o: *mut Json, defaults: bool) {
     if !techniques.is_null() && (*techniques).kind != OBJECT {
         unset(o, c"techniques".as_ptr().cast_mut());
     } else if !techniques.is_null() {
-        let types: *mut Json = property(app.lib.data, c"render.techniques".as_ptr().cast_mut());
+        let types: *mut Json = property(
+            scene_library().data,
+            c"render.techniques".as_ptr().cast_mut(),
+        );
         {
             let mut i: i32 = count(techniques) - 1;
             while i >= 0 {
@@ -640,18 +638,16 @@ pub unsafe extern "C" fn render_reset() {
     preview_stop();
     clear_backdrop();
     effects_reset();
-    drop(app.render_tabs);
-    app.render_tabs = null_mut::<Json>();
-    drop(app.render_preview);
-    app.render_preview = null_mut::<Json>();
+    drop(app().render_tabs.take());
+    drop(app().render_preview.take());
 }
 
 unsafe fn stored_view(p: *mut Json, cam: *mut Json) -> *mut Json {
     if (*id(cam)) != 0 {
         return get(get(p, c"renderViews".as_ptr().cast_mut()), id(cam));
     }
-    return if p == plan() && cam == app.lens {
-        get(app.render_tabs, slot_name())
+    return if p == plan() && cam == app().lens.get() {
+        get(app().render_tabs.get(), slot_name().as_ptr().cast_mut())
     } else {
         null_mut::<Json>()
     };
@@ -669,7 +665,7 @@ pub unsafe extern "C" fn render_specification(
     let lens: *mut Json = if (*id(camera) as i32) != 0 {
         camera
     } else {
-        app.lens
+        app().lens.get()
     };
     let view: *mut Json = stored_view(plan(), lens);
     let options: *mut Json = if !changes.is_null() {
@@ -718,7 +714,8 @@ pub unsafe extern "C" fn render_copy_camera(p: *mut Json, dest: *mut Json, sourc
 
 #[no_mangle]
 pub unsafe extern "C" fn render_options(p: *mut Json, camera: *mut Json) -> *mut Json {
-    let defaults: *mut Json = property(app.lib.data, c"render.settings".as_ptr().cast_mut());
+    let defaults: *mut Json =
+        property(scene_library().data, c"render.settings".as_ptr().cast_mut());
     let o: *mut Json = if !defaults.is_null() {
         copy(defaults)
     } else {
@@ -763,8 +760,8 @@ pub unsafe extern "C" fn render_options(p: *mut Json, camera: *mut Json) -> *mut
         );
     }
     merge_fields(o, stored_view(p, camera));
-    if p == plan() && camera == app.lens {
-        merge_fields(o, app.render_preview);
+    if p == plan() && camera == app().lens.get() {
+        merge_fields(o, app().render_preview.get());
     }
     setbool(
         o,
@@ -846,10 +843,14 @@ pub unsafe extern "C" fn render_change(patch: *mut Json) {
                                 OBJECT,
                             );
                         } else {
-                            if app.render_tabs.is_null() {
-                                app.render_tabs = node(OBJECT);
+                            if app().render_tabs.get().is_null() {
+                                app().render_tabs.set(node(OBJECT));
                             }
-                            target = ensure(app.render_tabs, slot_name(), OBJECT);
+                            target = ensure(
+                                app().render_tabs.get(),
+                                slot_name().as_ptr().cast_mut(),
+                                OBJECT,
+                            );
                         }
                     }
                     put(target, (*v0).key, copy(v0));
@@ -861,7 +862,7 @@ pub unsafe extern "C" fn render_change(patch: *mut Json) {
             i += 1;
         }
     }
-    app.rebuild = true;
+    app().rebuild.set(true);
     if edit {
         changed(true);
     } else {
@@ -897,11 +898,12 @@ pub unsafe extern "C" fn render_sun(
     } else {
         null_mut::<Json>()
     });
-    let preview: *mut Json = if p == plan() && get(o, c"_location".as_ptr().cast_mut()).is_null() {
-        study_time()
-    } else {
-        null_mut::<Json>()
-    };
+    let preview: *mut Json =
+        if !rendering_copy() && p == plan() && get(o, c"_location".as_ptr().cast_mut()).is_null() {
+            study_time()
+        } else {
+            null_mut::<Json>()
+        };
     let north: f64 = num(s, c"northAngle".as_ptr().cast_mut());
     if !preview.is_null() {
         angle = null_mut::<Json>();
@@ -1139,8 +1141,8 @@ pub unsafe extern "C" fn remove_backdrop(p: *mut Json, key: *mut i8) -> bool {
     if p == plan() {
         {
             let mut i: i32 = 0;
-            while i < count(app.render_tabs) {
-                clear_image_use(at(app.render_tabs, i), name);
+            while i < count(app().render_tabs.get()) {
+                clear_image_use(at(app().render_tabs.get(), i), name);
                 i += 1;
             }
         }
@@ -1248,7 +1250,7 @@ unsafe fn prepare_render_edit(patch: *mut Json, defaults: *mut Json) {
     render_sanitize(patch);
 }
 
-static mut panel_fields: [[*mut i8; 15]; 10] = [
+const panel_fields: &[[*mut i8; 15]; 10] = &[
     {
         let mut values = [null_mut::<i8>(); 15];
         values[0] = c"opaqueGlass".as_ptr().cast_mut();
@@ -1359,30 +1361,19 @@ static mut panel_fields: [[*mut i8; 15]; 10] = [
     },
 ];
 unsafe fn copy_panel(h: *mut c_void, dest: *mut Json, source: *mut Json, panel: i32) {
-    if (panel < 0
-        || panel >= ((size_of::<[[*mut i8; 15]; 10]>() / size_of::<[*mut i8; 15]>()) as i32))
-    {
+    let Some(keys) = panel_fields.get(panel as usize) else {
         return;
-    }
-    {
-        let mut i: i32 = 0;
-        while !(*((&raw mut panel_fields as *mut [*mut i8; 15]).offset(panel as isize)
-            as *mut *mut i8)
-            .offset(i as isize))
-        .is_null()
-        {
-            {
-                let key: *mut i8 = *((&raw mut panel_fields as *mut [*mut i8; 15])
-                    .offset(panel as isize) as *mut *mut i8)
-                    .offset(i as isize);
-                if !get(source, key).is_null() {
-                    put(dest, key, copy(get(source, key)));
-                    if !h.is_null() {
-                        refresh_inspector_field(h, key);
-                    }
-                }
+    };
+    for &key in keys {
+        if key.is_null() {
+            break;
+        }
+        let value = get(source, key);
+        if !value.is_null() {
+            put(dest, key, copy(value));
+            if !h.is_null() {
+                refresh_inspector_field(h, key);
             }
-            i += 1;
         }
     }
 }
@@ -1399,7 +1390,7 @@ unsafe fn adjust_render_fields(h: *mut c_void, changes: *mut Json, edit: *mut Re
         || (flag(changes, c"_resetSun".as_ptr().cast_mut()) as i32) != 0
     {
         let base: *mut Json = copy(property(
-            app.lib.data,
+            scene_library().data,
             c"render.settings".as_ptr().cast_mut(),
         ));
         merge_fields(base, get(plan(), c"rendering".as_ptr().cast_mut()));
@@ -1510,20 +1501,20 @@ unsafe extern "C" fn preview_render_edit(h: *mut c_void, changes: *mut Json, con
         }
     }
     prepare_render_edit(patch, (*edit).defaults);
-    if json_stamp(0u64, app.render_preview) == json_stamp(0u64, patch) {
+    if json_stamp(0u64, app().render_preview.get()) == json_stamp(0u64, patch) {
         drop(patch);
         return;
     }
-    drop(app.render_preview);
-    app.render_preview = patch;
-    app.rebuild = true;
+    drop(app().render_preview.get());
+    app().render_preview.set(patch);
+    app().rebuild.set(true);
     redraw();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn inspect_render(ui: *mut Inspector) -> bool {
-    let before: *mut Json = app.render_preview;
-    app.render_preview = null_mut::<Json>();
+    let before: *mut Json = app().render_preview.get();
+    app().render_preview.set(null_mut::<Json>());
     let mut edit: RenderEdit = RenderEdit {
         defaults: (*ui).defaults,
         last: copy((*ui).defaults),
@@ -1534,9 +1525,9 @@ pub unsafe extern "C" fn inspect_render(ui: *mut Inspector) -> bool {
     drop(edit.last);
     (*ui).on_edit = None;
     (*ui).context = null_mut::<c_void>();
-    drop(app.render_preview);
-    app.render_preview = before;
-    app.rebuild = true;
+    drop(app().render_preview.get());
+    app().render_preview.set(before);
+    app().rebuild.set(true);
     redraw();
     if ok {
         prepare_render_edit((*ui).target, (*ui).defaults);
@@ -1545,12 +1536,12 @@ pub unsafe extern "C" fn inspect_render(ui: *mut Inspector) -> bool {
 }
 
 unsafe fn render_dialog(cmd: i32) {
-    let r: *mut Json = render_options(plan(), app.lens);
+    let r: *mut Json = render_options(plan(), app().lens.get());
     let patch: *mut Json = node(OBJECT);
-    let choices: *mut Json = property(app.lib.data, c"render.modes".as_ptr().cast_mut());
+    let choices: *mut Json = property(scene_library().data, c"render.modes".as_ptr().cast_mut());
     let images: *mut Json = get(plan(), c"renderBackdrops".as_ptr().cast_mut());
     let defs: *mut Json = copy(property(
-        app.lib.data,
+        scene_library().data,
         c"render.techniques".as_ptr().cast_mut(),
     ));
     merge_fields(defs, get(r, c"techniques".as_ptr().cast_mut()));
@@ -2474,7 +2465,7 @@ unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
     if (i < 2
         && (on as i32) != 0
         && !(*s).loading
-        && !flag(app.render_preview, PLANES[i as usize])
+        && !flag(app().render_preview.get(), PLANES[i as usize])
         && !(*s).manual[i as usize])
     {
         CheckDlgButton(
@@ -2492,7 +2483,7 @@ unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
         (((SendDlgItemMessageW(h, 20 + i, 1024u32, 0u64, 0i64) as f64) * (*s).size[i as usize])
             / 2000.0f64)
     } else {
-        num(app.render_preview, AMOUNTS[i as usize])
+        num(app().render_preview.get(), AMOUNTS[i as usize])
     };
     if !slide {
         SendDlgItemMessageW(
@@ -2535,16 +2526,16 @@ unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
         SendDlgItemMessageW(h, 30 + i, 185u32, 0u64, 0i64);
         SetDlgItemTextW(h, 52, wide_ptr!(""));
     }
-    setbool(app.render_preview, PLANES[i as usize], on);
-    setnum(app.render_preview, AMOUNTS[i as usize], pos);
+    setbool(app().render_preview.get(), PLANES[i as usize], on);
+    setnum(app().render_preview.get(), AMOUNTS[i as usize], pos);
     if i < 2 {
         setnum(
-            app.render_preview,
+            app().render_preview.get(),
             SIDES[i as usize],
             (if (reverse as i32) != 0 { (-1i32) } else { 1 }) as f64,
         );
     }
-    app.rebuild = true;
+    app().rebuild.set(true);
     redraw();
 }
 
@@ -2579,7 +2570,7 @@ unsafe fn slice_text(h: *mut c_void, s: *mut Sliders, slot: i32) -> bool {
         SetDlgItemTextW(h, 52, wide_ptr!("Enter a valid distance of zero or more."));
         return false;
     }
-    setnum(app.render_preview, AMOUNTS[slot as usize], pos);
+    setnum(app().render_preview.get(), AMOUNTS[slot as usize], pos);
     SendDlgItemMessageW(h, 30 + slot, 185u32, 0u64, 0i64);
     CheckDlgButton(h, 10 + slot, 1u32);
     slice_preview(h, s, slot, false);
@@ -2615,7 +2606,7 @@ unsafe extern "C" fn slider_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                     SendDlgItemMessageW(h, 20 + i, (1024 + 20) as u32, 200u64, 0i64);
                     SendDlgItemMessageW(h, 30 + i, 197u32, 127u64, 0i64);
                     setnum(
-                        app.render_preview,
+                        app().render_preview.get(),
                         AMOUNTS[i as usize],
                         num((*s).options, AMOUNTS[i as usize]),
                     );
@@ -2641,7 +2632,9 @@ unsafe extern "C" fn slider_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         (*s).loading = false;
         let mut parent: tagRECT = tagRECT::default();
         let mut r: tagRECT = tagRECT::default();
-        if GetWindowRect(app.main, &raw mut parent) != 0 && GetWindowRect(h, &raw mut r) != 0 {
+        if GetWindowRect(app().main.get(), &raw mut parent) != 0
+            && GetWindowRect(h, &raw mut r) != 0
+        {
             SetWindowPos(
                 h,
                 null_mut::<c_void>(),
@@ -2691,7 +2684,7 @@ unsafe extern "C" fn slider_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             let mut i: i32 = 0;
             while i < 3 {
                 {
-                    setnum(app.render_preview, AMOUNTS[i as usize], 0.0f64);
+                    setnum(app().render_preview.get(), AMOUNTS[i as usize], 0.0f64);
                     SendDlgItemMessageW(h, 30 + i, 185u32, 0u64, 0i64);
                     CheckDlgButton(h, 10 + i, 0u32);
                     if i < 2 {
@@ -2737,7 +2730,7 @@ unsafe fn slide_view() {
             fmax(1.0f64, b.hi.y - b.lo.y),
             fmax(1.0f64, hi - lo),
         ],
-        options: render_options(plan(), app.lens),
+        options: render_options(plan(), app().lens.get()),
         ..Default::default()
     };
     let lens: *mut Json = node(OBJECT);
@@ -2748,23 +2741,23 @@ unsafe fn slide_view() {
     s.reverse[1] =
         (b.valid as i32) != 0 && num(eye, c"z".as_ptr().cast_mut()) > (b.hi.y + b.lo.y) * 0.5f64;
     drop(lens);
-    drop(app.render_preview);
-    app.render_preview = node(OBJECT);
+    drop(app().render_preview.get());
+    app().render_preview.set(node(OBJECT));
     let answer: i64 = native_dialog(
-        app.instance,
+        app().instance.get(),
         (209u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         slider_proc,
         &raw mut s as i64,
     );
-    let patch: *mut Json = app.render_preview;
-    app.render_preview = null_mut::<Json>();
+    let patch: *mut Json = app().render_preview.get();
+    app().render_preview.set(null_mut::<Json>());
     if answer == 1i64 || answer == 51i64 {
         render_change(patch);
     }
     drop(patch);
     drop(s.options);
-    app.rebuild = true;
+    app().rebuild.set(true);
     redraw();
     if answer == 51i64 {
         render_dialog(R_SLICE);
@@ -2983,7 +2976,7 @@ unsafe extern "C" fn picture_edit(h: *mut c_void, edits: *mut Json, context: *mu
     let draft: *mut Json = copy(o);
     merge_fields(draft, edits);
     let mut summary: [u16; 96] = [0; 96];
-    if picture_size(draft, app.width, app.height) {
+    if picture_size(draft, app().width.get(), app().height.get()) {
         swprintf(
             &raw mut summary as *mut u16,
             (((size_of::<[u16; 96]>() / size_of::<u16>()) as i32) as usize),
@@ -3003,11 +2996,11 @@ unsafe extern "C" fn picture_edit(h: *mut c_void, edits: *mut Json, context: *mu
 
 #[no_mangle]
 pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
-    if app.width < 1 || app.height < 1 {
+    if app().width.get() < 1 || app().height.get() < 1 {
         return false;
     }
-    let aspect: f64 = (app.width as f64) / (app.height as f64);
-    let options: *mut Json = render_options(plan(), app.lens);
+    let aspect: f64 = (app().width.get() as f64) / (app().height.get() as f64);
+    let options: *mut Json = render_options(plan(), app().lens.get());
     let live_samples: i32 = if (traced as i32) != 0 {
         trace_samples()
     } else {
@@ -3021,12 +3014,12 @@ pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
     setnum(
         o,
         c"w".as_ptr().cast_mut(),
-        clamp((app.width as f64) * 2.0f64, 16.0f64, 8192.0f64),
+        clamp((app().width.get() as f64) * 2.0f64, 16.0f64, 8192.0f64),
     );
     setnum(
         o,
         c"h".as_ptr().cast_mut(),
-        clamp((app.height as f64) * 2.0f64, 16.0f64, 8192.0f64),
+        clamp((app().height.get() as f64) * 2.0f64, 16.0f64, 8192.0f64),
     );
     setnum(o, c"inW".as_ptr().cast_mut(), 10.0f64);
     setnum(
@@ -3079,7 +3072,7 @@ pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
         ..Default::default()
     };
     while inspect_settings(&raw mut ui) {
-        if picture_size(o, app.width, app.height) {
+        if picture_size(o, app().width.get(), app().height.get()) {
             return true;
         }
         notice(wide_ptr!(
@@ -3091,7 +3084,7 @@ pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn export_picture(path: *mut u16, o: *mut Json, traced: bool) -> bool {
-    if !picture_size(o, app.width, app.height) {
+    if !picture_size(o, app().width.get(), app().height.get()) {
         return false;
     }
     if !traced {
@@ -3111,24 +3104,24 @@ pub unsafe extern "C" fn export_picture(path: *mut u16, o: *mut Json, traced: bo
 }
 
 unsafe fn export_dialog() {
-    if app.view == PLAN_VIEW {
+    if app().view.get() == PLAN_VIEW {
         show_view(ORBIT_VIEW);
     }
-    if app.view == PLAN_VIEW {
+    if app().view.get() == PLAN_VIEW {
         return;
     }
-    let settings0: *mut Json = render_options(plan(), app.lens);
+    let settings0: *mut Json = render_options(plan(), app().lens.get());
     let o: *mut Json = node(OBJECT);
     let traced: bool = render_mode(settings0) == R_PBR
         && !orthographic_view()
         && !study_running()
         && !walk_playing()
-        && !app.mep_xray
+        && !app().mep_xray.get()
         && !recording_active();
     drop(settings0);
     if picture_options(o, traced) {
         let path: *mut u16 = file_buffer();
-        let title: *mut i8 = text(app.lens, c"name".as_ptr().cast_mut());
+        let title: *mut i8 = text(app().lens.get(), c"name".as_ptr().cast_mut());
         if ((choose_picture_path(
             path,
             o,
@@ -3153,7 +3146,7 @@ unsafe fn export_dialog() {
 
 #[no_mangle]
 pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
-    let o: *mut Json = render_options(plan(), app.lens);
+    let o: *mut Json = render_options(plan(), app().lens.get());
     let mode: i32 = render_mode(o);
     {
         let mut i: i32 = 0;
@@ -3162,7 +3155,7 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
                 let cmd: i32 = COMMANDS[i as usize];
                 CheckMenuItem(menu, cmd as u32, (if mode == cmd { 8 } else { 0 }) as u32);
                 SendMessageW(
-                    app.render_bar,
+                    app().render_bar.get(),
                     (1024 + 2) as u32,
                     cmd as u64,
                     ((mode == cmd) as i32) as i64,
@@ -3185,7 +3178,12 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
                     cmd as u32,
                     (if (on as i32) != 0 { 8 } else { 0 }) as u32,
                 );
-                SendMessageW(app.render_bar, (1024 + 2) as u32, cmd as u64, on as i64);
+                SendMessageW(
+                    app().render_bar.get(),
+                    (1024 + 2) as u32,
+                    cmd as u64,
+                    on as i64,
+                );
             }
             i += 1;
         }
@@ -3197,7 +3195,7 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
             CheckMenuItem(
                 menu,
                 drags[i as usize] as u32,
-                (if app.view > PLAN_VIEW && app.mouse_nav == drags[i as usize] {
+                (if app().view.get() > PLAN_VIEW && app().mouse_nav.get() == drags[i as usize] {
                     8
                 } else {
                     0
@@ -3232,7 +3230,7 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
         (0 | (if (can_trace as i32) != 0 { 0 } else { 1 })) as u32,
     );
     SendMessageW(
-        app.render_bar,
+        app().render_bar.get(),
         (1024 + 1) as u32,
         R_PBR as u64,
         can_trace as i64,
@@ -3257,7 +3255,7 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
     CheckMenuItem(
         menu,
         R_BAR as u32,
-        (if (flag(app.prefs, c"renderingBar".as_ptr().cast_mut()) as i32) != 0 {
+        (if (flag(app().prefs.get(), c"renderingBar".as_ptr().cast_mut()) as i32) != 0 {
             8
         } else {
             0
@@ -3269,7 +3267,7 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
         (if (study_running() as i32) != 0 { 8 } else { 0 }) as u32,
     );
     SendMessageW(
-        app.render_bar,
+        app().render_bar.get(),
         (1024 + 2) as u32,
         SUN_STUDY as u64,
         study_running() as i64,
@@ -3293,7 +3291,7 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
         }) as u32,
     );
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 2) as u32,
         NAV_HIDE as u64,
         flag(o, c"hideFacingWalls".as_ptr().cast_mut()) as i64,
@@ -3309,9 +3307,9 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
     }
     if cmd == R_BAR {
         setbool(
-            app.prefs,
+            app().prefs.get(),
             c"renderingBar".as_ptr().cast_mut(),
-            !flag(app.prefs, c"renderingBar".as_ptr().cast_mut()),
+            !flag(app().prefs.get(), c"renderingBar".as_ptr().cast_mut()),
         );
         preferences_save();
         arrange_windows();
@@ -3335,7 +3333,7 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         }
         let patch: *mut Json = node(OBJECT);
         if render_import(plan(), path, patch) {
-            if app.view == PLAN_VIEW {
+            if app().view.get() == PLAN_VIEW {
                 show_view(ORBIT_VIEW);
             }
             render_change(patch);
@@ -3347,7 +3345,7 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         free(path as *mut c_void);
         return true;
     }
-    if app.view == PLAN_VIEW && cmd != SUN_NIGHT {
+    if app().view.get() == PLAN_VIEW && cmd != SUN_NIGHT {
         show_view(ORBIT_VIEW);
     }
     if cmd == R_SLICE {
@@ -3362,7 +3360,7 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         render_dialog(cmd);
         return true;
     }
-    let o: *mut Json = render_options(plan(), app.lens);
+    let o: *mut Json = render_options(plan(), app().lens.get());
     let patch: *mut Json = node(OBJECT);
     {
         let mut i: i32 = 0;

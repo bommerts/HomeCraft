@@ -387,7 +387,7 @@ unsafe fn link_asset(
         }
         let mut entry: *mut Json = asset_lookup(source, kind, key);
         if entry.is_null() && !(*assets).paste && (kind == FINISH || kind == PICTURE) {
-            entry = asset_lookup(asset_list(app.catalog, kind), kind, key);
+            entry = asset_lookup(asset_list(app().catalog.get(), kind), kind, key);
         }
         if entry.is_null() {
             return kind != BLOCK && kind != DRAWING;
@@ -549,7 +549,7 @@ unsafe fn transfer_assets(dest: *mut Json, source: *mut Json, paste: bool) -> bo
         dest: dest,
         paste: paste,
         external: (paste as i32) != 0
-            && num(clip, c"instance".as_ptr().cast_mut()) != (app.doc.instance as f64),
+            && num(clip, c"instance".as_ptr().cast_mut()) != (app().doc.get().instance as f64),
         ..Default::default()
     };
     {
@@ -622,7 +622,7 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
     setnum(
         clip,
         c"instance".as_ptr().cast_mut(),
-        app.doc.instance as f64,
+        app().doc.get().instance as f64,
     );
     {
         let mut g: i32 = 0;
@@ -771,10 +771,10 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
         ));
         return null_mut::<Json>();
     }
-    if !app.preview_member.is_null() && (selected(app.preview_member) as i32) != 0 {
+    if !app().preview_member.get().is_null() && (selected(app().preview_member.get()) as i32) != 0 {
         push(
             ensure(clip, c"framingMembers".as_ptr().cast_mut(), ARRAY),
-            copy(app.preview_member),
+            copy(app().preview_member.get()),
         );
     }
     let mut total: i32 = 0;
@@ -810,10 +810,8 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn clear_clipboard() {
-    drop(app.clipboard);
-    app.clipboard = null_mut::<Json>();
-    free(app.paste.points as *mut c_void);
-    app.paste = PasteOutline::default();
+    drop(app().clipboard.take());
+    free(app().paste.take().points.cast());
 }
 
 #[no_mangle]
@@ -823,8 +821,8 @@ pub unsafe extern "C" fn copy_selection(cutting: bool) -> bool {
         return false;
     }
     clear_clipboard();
-    app.clipboard = clip;
-    trace_clipboard(&raw mut app.paste);
+    app().clipboard.set(clip);
+    trace_clipboard(app().paste.as_ptr());
     return true;
 }
 
@@ -950,10 +948,10 @@ unsafe fn existing_room(tag: *mut Json, delta: V) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn paste_selection(delta: V) -> bool {
-    if ((flag(app.clipboard, c"roomOnly".as_ptr().cast_mut()) as i32) != 0
+    if ((flag(app().clipboard.get(), c"roomOnly".as_ptr().cast_mut()) as i32) != 0
         && length(delta) < 0.5f64)
     {
-        let tags: *mut Json = get(app.clipboard, c"roomTags".as_ptr().cast_mut());
+        let tags: *mut Json = get(app().clipboard.get(), c"roomTags".as_ptr().cast_mut());
         let mut same: bool = count(tags) > 0;
         {
             let mut i: i32 = 0;
@@ -996,7 +994,7 @@ unsafe fn wire_end(clip: *mut Json, items: *mut Json, key: *mut i8) -> *mut i8 {
     if (*replacement) != 0 {
         return replacement;
     }
-    if num(clip, c"instance".as_ptr().cast_mut()) != (app.doc.instance as f64)
+    if num(clip, c"instance".as_ptr().cast_mut()) != (app().doc.get().instance as f64)
         || !flag(get(clip, c"externalDevices".as_ptr().cast_mut()), key)
     {
         return c"".as_ptr().cast_mut();
@@ -1011,7 +1009,7 @@ unsafe fn wire_end(clip: *mut Json, items: *mut Json, key: *mut i8) -> *mut i8 {
 
 unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
     let p: *mut Json = plan();
-    let mut clip: *mut Json = app.clipboard;
+    let mut clip: *mut Json = app().clipboard.get();
     let map: *mut Json = node(OBJECT);
     let typed: *mut Json = node(OBJECT);
     let walls: *mut Json = ensure(typed, c"walls".as_ptr().cast_mut(), OBJECT);
@@ -1019,7 +1017,8 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
     let planes: *mut Json = ensure(typed, c"roofPlanes".as_ptr().cast_mut(), OBJECT);
     let openings: *mut Json = ensure(typed, c"openings".as_ptr().cast_mut(), OBJECT);
     select_one(null_mut::<Json>());
-    let same_plan: bool = num(clip, c"instance".as_ptr().cast_mut()) == (app.doc.instance as f64);
+    let same_plan: bool =
+        num(clip, c"instance".as_ptr().cast_mut()) == (app().doc.get().instance as f64);
     let working: *mut Json = (if (same_plan as i32) != 0 && !flag(clip, c"cut".as_ptr().cast_mut())
     {
         null_mut::<Json>()
@@ -1581,7 +1580,9 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
             i += 1;
         }
     }
-    if (ok as i32) != 0 && num(clip, c"instance".as_ptr().cast_mut()) == (app.doc.instance as f64) {
+    if (ok as i32) != 0
+        && num(clip, c"instance".as_ptr().cast_mut()) == (app().doc.get().instance as f64)
+    {
         paste_light_states(p, clip, items);
     }
     drop(working);

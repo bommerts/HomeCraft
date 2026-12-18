@@ -7,7 +7,10 @@ pub unsafe extern "C" fn note_styles(p: *mut Json) -> *mut Json {
     return (if (count(list) != 0) {
         list
     } else {
-        property(((app).lib).data, c"annotation.styles".as_ptr().cast_mut())
+        property(
+            (scene_library()).data,
+            c"annotation.styles".as_ptr().cast_mut(),
+        )
     });
 }
 
@@ -17,7 +20,10 @@ pub unsafe extern "C" fn note_types(p: *mut Json) -> *mut Json {
     return (if (count(list) != 0) {
         list
     } else {
-        property(((app).lib).data, c"annotation.notes".as_ptr().cast_mut())
+        property(
+            (scene_library()).data,
+            c"annotation.notes".as_ptr().cast_mut(),
+        )
     });
 }
 
@@ -48,7 +54,10 @@ pub unsafe extern "C" fn note_layer(o: *mut Json) -> *mut i8 {
         return text(o, c"layer".as_ptr().cast_mut());
     }
     let k: *mut i8 = text(
-        property(((app).lib).data, c"annotation.layers".as_ptr().cast_mut()),
+        property(
+            (scene_library()).data,
+            c"annotation.layers".as_ptr().cast_mut(),
+        ),
         text(o, c"kind".as_ptr().cast_mut()),
     );
     return (if (((*k) as i32) != 0) {
@@ -233,11 +242,11 @@ unsafe fn builtin_macro(
     let mut w: [u16; 1024] = [0; 1024];
     let w_len = w.len() as i32;
     if name == b"file" {
-        let mut file: *mut u16 = wcsrchr(((&raw mut (app).path) as *mut u16), 92u16);
+        let mut file: *mut u16 = wcsrchr(((app().path.as_ptr()) as *mut u16), 92u16);
         file = (if !(file).is_null() {
             (file).offset((1isize))
         } else {
-            ((&raw mut (app).path) as *mut u16)
+            ((app().path.as_ptr()) as *mut u16)
         });
         if (WideCharToMultiByte(
             (65001u32),
@@ -498,9 +507,9 @@ pub unsafe extern "C" fn label_tip(p: *mut Json, o: *mut Json) -> V {
         if (p == plan()) {
             {
                 let mut i: i32 = 0;
-                while (i < ((app).faces).n) {
-                    if ((*(((app).faces).room).offset(i as isize)).tag == item) {
-                        return (*(((app).faces).room).offset(i as isize)).label;
+                while (i < (app().faces.get()).n) {
+                    if ((*((app().faces.get()).room).offset(i as isize)).tag == item) {
+                        return (*((app().faces.get()).room).offset(i as isize)).label;
                     }
                     i += 1;
                 }
@@ -557,7 +566,10 @@ pub unsafe extern "C" fn note_text(p: *mut Json, o: *mut Json) -> *mut i8 {
         {
             src = text(item, c"label".as_ptr().cast_mut());
             if ((*src) == 0) {
-                src = text(definition((app).lib, item), c"name".as_ptr().cast_mut());
+                src = text(
+                    definition(scene_library(), item),
+                    c"name".as_ptr().cast_mut(),
+                );
             }
             if ((*src) == 0) {
                 src = c"Object".as_ptr().cast_mut();
@@ -570,7 +582,7 @@ pub unsafe extern "C" fn note_text(p: *mut Json, o: *mut Json) -> *mut i8 {
             ) as i32)
                 != 0))
         {
-            src = room_name((app).lib, p, item);
+            src = room_name(scene_library(), p, item);
         } else if (!(item).is_null()
             && ((is(
                 ref_,
@@ -1210,16 +1222,14 @@ unsafe fn scan_plan_text(
             if hit
                 && drawn
                 && (global || here(o))
-                && (app).others_count
+                && app().others_count.get()
                     < ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32)
                 && !item_locked(o)
             {
-                if ((app).sel).is_null() {
+                if (app().sel.get()).is_null() {
                     select_one(o);
                 } else {
-                    (*((&raw mut (app).others) as *mut *mut Json)
-                        .offset((app).others_count as isize)) = o;
-                    (app).others_count += 1;
+                    app().add_secondary(o);
                 }
             }
             if f.failed {
@@ -1386,11 +1396,12 @@ unsafe fn make_annotation(
             ),
         );
         if ((dist(a, b) * fmax(0.05f64, tool_zoom())) > 6.0f64) {
-            let step: f64 = ((if ((((app).drag_shift as i32) != 0) || ((keydown(16) as i32) != 0)) {
-                1
-            } else {
-                5
-            }) as f64);
+            let step: f64 =
+                ((if (((app().drag_shift.get() as i32) != 0) || ((keydown(16) as i32) != 0)) {
+                    1
+                } else {
+                    5
+                }) as f64);
             let angle: f64 =
                 ((atan2(((b).x - (a).x), ((a).y - (b).y)) * 180.0f64) / 3.141592653589793f64);
             setnum(

@@ -3608,7 +3608,7 @@ pub unsafe extern "C" fn generate_texture(map: *mut MaterialMap, pixels: i32) ->
         return false;
     };
     let info: *mut Json = crate::get(
-        crate::get(app.lib.data, c"generators".as_ptr().cast_mut()),
+        crate::get(scene_library().data, c"generators".as_ptr().cast_mut()),
         key,
     );
     let params: *mut Json = crate::get(map.def, c"textureParams".as_ptr().cast_mut());
@@ -3621,7 +3621,7 @@ pub unsafe extern "C" fn generate_texture(map: *mut MaterialMap, pixels: i32) ->
         p = node(OBJECT);
     }
     let catalog: bool = crate::get(
-        crate::get(app.lib.data, c"materials".as_ptr().cast_mut()),
+        crate::get(scene_library().data, c"materials".as_ptr().cast_mut()),
         id(map.def),
     ) == map.def;
     if (!catalog || params.is_null()) && *crate::text(map.def, c"color".as_ptr().cast_mut()) != 0 {

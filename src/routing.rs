@@ -71,7 +71,7 @@ unsafe fn gas_fuel(fuel: *mut i8) -> bool {
 }
 
 unsafe fn mech(o: *mut Json) -> *mut Json {
-    return get(definition(app.lib, o), c"mep".as_ptr().cast_mut());
+    return get(definition(scene_library(), o), c"mep".as_ptr().cast_mut());
 }
 
 unsafe fn handler(o: *mut Json) -> bool {
@@ -91,7 +91,7 @@ unsafe fn handler(o: *mut Json) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
-    let it: *mut Json = definition(app.lib, o);
+    let it: *mut Json = definition(scene_library(), o);
     let ports: *mut Json = node(ARRAY);
     if it.is_null() {
         return ports;
@@ -116,7 +116,7 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
         units0 = 0;
         if n != 0 && !b[0].cooktop {
             prof = property(
-                app.lib.data,
+                scene_library().data,
                 if (c.vanity as i32) != 0 {
                     c"items.cab-vanity.fixtureProfile".as_ptr().cast_mut()
                 } else {
@@ -1639,7 +1639,7 @@ unsafe fn signature(p: *mut Json, level: *mut i8, hvac: bool, out: *mut i8) {
                             continue 'cycle5;
                         }
                     }
-                    let it: *mut Json = definition(app.lib, o);
+                    let it: *mut Json = definition(scene_library(), o);
                     if get(it, c"fixtureProfile".as_ptr().cast_mut()).is_null()
                         && get(it, c"gasProfile".as_ptr().cast_mut()).is_null()
                         && get(
@@ -2064,9 +2064,9 @@ unsafe extern "C" fn route_diagram(
     let d: *mut RouteDialog = context as *mut RouteDialog;
     update_route(d, opts);
     let save: i32 = SaveDC(dc);
-    theme_fill(dc, &raw mut r, ui_palette.field);
+    theme_fill(dc, &raw mut r, ui_colors().field);
     SetBkMode(dc, 1);
-    SetTextColor(dc, ui_palette.text);
+    SetTextColor(dc, ui_colors().text);
     let error: *mut u16 = route_issue(d, opts);
     if !error.is_null() {
         InflateRect(&raw mut r, -10i32, -10i32);
@@ -2219,7 +2219,10 @@ unsafe fn route_unit_name(out: *mut i8, unit: *mut Json, fallback: *mut i8) {
             out,
             (240usize),
             c"%.145s (%.80s)".as_ptr().cast_mut(),
-            text(definition((app).lib, unit), c"name".as_ptr().cast_mut()),
+            text(
+                definition(scene_library(), unit),
+                c"name".as_ptr().cast_mut()
+            ),
             text(floor0, c"name".as_ptr().cast_mut())
         );
     }
@@ -2311,7 +2314,7 @@ unsafe fn route_port_info(d: *mut RouteDialog, stacks: *mut Json) {
                                 ((&raw mut title) as *mut i8),
                                 size_of::<[i8; 360]>(),
                                 c"%.180s #%d (%s, %s)".as_ptr().cast_mut(),
-                                text(definition((app).lib, o), c"name".as_ptr().cast_mut()),
+                                text(definition(scene_library(), o), c"name".as_ptr().cast_mut()),
                                 {
                                     let place = (&raw mut (*d).drains);
                                     *place += 1;
@@ -2376,7 +2379,7 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
     route_port_info(&raw mut d, stacks);
     if d.supply == 0 && d.returns == 0 && d.drains == 0 && d.gas == 0 {
         native_prompt(
-            app.main,
+            app().main.get(),
             if (hvac as i32) != 0 {
                 wide_ptr!("No registers on this floor. Place a supply register or return grille and a furnace or air handler first.")
             } else {
@@ -2674,7 +2677,7 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
             accept_routes(p, level_id(), hvac, opts, d.runs);
             d.runs = null_mut::<Json>();
             changed(true);
-            if !app.status.is_null() {
+            if !app().status.get().is_null() {
                 let mut status0: [u16; 128] = [0; 128];
                 swprintf(
                     &raw mut status0 as *mut u16,
@@ -2687,7 +2690,7 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
                         wide_ptr!("pipe")
                     },
                 );
-                SetWindowTextW(app.status, &raw mut status0 as *mut u16);
+                SetWindowTextW(app().status.get(), &raw mut status0 as *mut u16);
             }
         }
     }

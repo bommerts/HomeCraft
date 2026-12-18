@@ -48,7 +48,7 @@ unsafe fn words(s: *mut i8, keys: *mut i8) -> bool {
 }
 
 unsafe fn usage(p: *mut Json, tag: *mut Json) -> i32 {
-    let kind: *mut i8 = room_kind(app.lib, p, tag);
+    let kind: *mut i8 = room_kind(scene_library(), p, tag);
     if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
         || strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0
         || strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
@@ -78,7 +78,7 @@ unsafe fn usage(p: *mut Json, tag: *mut Json) -> i32 {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
             if (words(text(tag, c"type".as_ptr().cast_mut()), keys[i as usize]) as i32) != 0
-                || (words(room_name(app.lib, p, tag), keys[i as usize]) as i32) != 0
+                || (words(room_name(scene_library(), p, tag), keys[i as usize]) as i32) != 0
             {
                 return KITCHEN_SPACE + i;
             }
@@ -151,7 +151,7 @@ fn valid_host(w: PlanRef<'_>) -> bool {
 }
 
 unsafe fn catalog(key: *mut i8) -> *mut Json {
-    return get(get(app.lib.data, c"items".as_ptr().cast_mut()), key);
+    return get(get(scene_library().data, c"items".as_ptr().cast_mut()), key);
 }
 
 #[repr(C)]
@@ -223,7 +223,7 @@ unsafe fn mount_near(ctx: *mut Context, p: V, radius: f64) -> Mount {
                     c"exterior".as_ptr().cast_mut()
                 } else {
                     room_kind(
-                        app.lib,
+                        scene_library(),
                         (*ctx).p,
                         (*(*(*ctx).faces).room.offset(r as isize)).tag,
                     )
@@ -434,7 +434,7 @@ pub unsafe extern "C" fn drag_device(o: *mut Json, pos: V) -> bool {
         p: plan(),
         level: floor_data(),
         cfg: get(settings(plan()), c"electrical".as_ptr().cast_mut()),
-        faces: &raw mut app.faces,
+        faces: app().faces.as_ptr(),
         before: 0,
         ..Default::default()
     };
@@ -545,7 +545,7 @@ unsafe fn ceiling_height(ctx: *mut Context, q: V) -> f64 {
     {
         let mut floor_z: f64 = 0.0f64;
         let top: f64 = ceiling_at(
-            app.lib,
+            scene_library(),
             (*ctx).p,
             (*ctx).level,
             (*ctx).faces,
@@ -683,7 +683,7 @@ unsafe fn place_device(
             item,
             null_mut::<i8>(),
             q,
-            app.placement_angle,
+            app().placement_angle.get(),
             preview,
         );
     }
@@ -709,7 +709,7 @@ unsafe fn place_device(
                 item,
                 null_mut::<i8>(),
                 q,
-                app.placement_angle,
+                app().placement_angle.get(),
                 preview,
             );
         }
@@ -724,7 +724,11 @@ unsafe fn place_device(
         });
         let outside_room: bool = (room < 0
             || strcmp(
-                room_kind(app.lib, p, (*(*faces).room.offset(room as isize)).tag),
+                room_kind(
+                    scene_library(),
+                    p,
+                    (*(*faces).room.offset(room as isize)).tag,
+                ),
                 c"exterior".as_ptr().cast_mut(),
             ) == 0);
         if light {
@@ -741,7 +745,7 @@ unsafe fn place_device(
                 catalog(c"el-outlet-ceiling".as_ptr().cast_mut()),
                 null_mut::<i8>(),
                 q,
-                app.placement_angle,
+                app().placement_angle.get(),
                 preview,
             );
         } else {
@@ -752,7 +756,7 @@ unsafe fn place_device(
             electrical_slot(p, slot),
             slot,
             q,
-            app.placement_angle,
+            app().placement_angle.get(),
             preview,
         );
     }
@@ -1201,7 +1205,7 @@ unsafe fn existing(ctx: *mut Context, pos: V, n: V, light: bool) -> bool {
                 if light {
                     if (dist(xy(o), pos) < 18.0f64
                         && (is(
-                            definition(app.lib, o),
+                            definition(scene_library(), o),
                             c"mount".as_ptr().cast_mut(),
                             c"ceiling".as_ptr().cast_mut(),
                         ) as i32)
@@ -1700,7 +1704,7 @@ unsafe fn avoid_label(ctx: *mut Context, mut r: Room, point0: V, radius: f64) ->
     let w: f64 = size
         * fmax(
             4.0f64,
-            (strlen(room_name(app.lib, (*ctx).p, r.tag)) as f64) * 0.28f64,
+            (strlen(room_name(scene_library(), (*ctx).p, r.tag)) as f64) * 0.28f64,
         );
     let h: f64 = size * 1.4f64;
     if fabs(point0.x - label.x) > w + radius || fabs(point0.y - label.y) > h + radius {
@@ -1860,7 +1864,7 @@ unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
                 }
                 if (has_lights(o) as i32) != 0
                     && (is(
-                        definition(app.lib, o),
+                        definition(scene_library(), o),
                         c"mount".as_ptr().cast_mut(),
                         c"ceiling".as_ptr().cast_mut(),
                     ) as i32)
@@ -2319,7 +2323,7 @@ pub unsafe extern "C" fn auto_devices(
                 let r: Room = *(*faces).room.offset(i as isize);
                 if (room >= 0 && i != room)
                     || (room == (-2i32)
-                        && (if faces == (&raw mut app.faces) {
+                        && (if faces == (app().faces.as_ptr()) {
                             (room_selected(i) as i32)
                         } else {
                             (selected(r.tag) as i32)
@@ -2448,7 +2452,7 @@ pub unsafe extern "C" fn electrical_surface(
         let ri: i32 = room_at(&raw mut f, q);
         let inside_room: bool = ri >= 0
             && !(strcmp(
-                room_kind(app.lib, p, (*f.room.offset(ri as isize)).tag),
+                room_kind(scene_library(), p, (*f.room.offset(ri as isize)).tag),
                 c"exterior".as_ptr().cast_mut(),
             ) == 0);
         if cmd == EL_LIGHT {
@@ -2499,7 +2503,7 @@ pub unsafe extern "C" fn device_3d(x: i32, y: i32, walk_switch: bool) -> bool {
         }
         return true;
     }
-    let o: *mut Json = electrical_surface(plan(), &raw mut hit, app.variant);
+    let o: *mut Json = electrical_surface(plan(), &raw mut hit, app().variant.get());
     if !o.is_null() {
         select_one(o);
         changed(true);

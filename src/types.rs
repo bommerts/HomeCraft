@@ -827,207 +827,22 @@ pub struct AppPart3 {
     pub normal: V,
     pub base: f64,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct App {
-    pub main: *mut c_void,
-    pub canvas: *mut c_void,
-    pub gl: *mut c_void,
-    pub tab: *mut c_void,
-    pub view_list: *mut c_void,
-    pub status: *mut c_void,
-    pub instance: *mut c_void,
-    pub font: *mut c_void,
-    pub dpi: i32,
-    pub rc: *mut c_void,
-    pub dc: *mut c_void,
-    pub list: u32,
-    pub outline_list: u32,
-    pub feature_list: u32,
-    pub pane_list: u32,
-    pub feature_limited: bool,
-    pub outline_selection: u64,
-    /// Opaque mirror collection, owned and released by effects.
-    pub mirrors: *mut c_void,
-    pub image_eye: V,
-    pub turning_plants: bool,
-    pub lens: *mut Json,
-    pub focus_length: f64,
-    pub camera_moved: bool,
-    pub alternate_camera: bool,
-    pub fit_box: ViewBox,
-    pub fit_aspect: f64,
-    pub fit_revision: u64,
-    pub mouse_nav: i32,
-    pub key_nav: i32,
-    pub click_nav: i32,
-    pub drag_nav: i32,
-    pub spin: f64,
-    pub drag_speed: f64,
-    pub nav_time: u64,
-    pub drag_time: u64,
-    pub camera_bar: *mut c_void,
-    pub camera_title: *mut c_void,
-    pub texture_names: *mut u32,
-    pub texture_count: i32,
-    pub room_cards: *mut RoomCard,
-    pub card_count: i32,
-    pub doc: Document,
-    pub lib: Library,
-    pub faces: Faces,
-    pub room_refs: *mut Json,
-    pub preview_member: *mut Json,
-    pub preview_hosts: *mut Json,
-    pub thin_lines: bool,
-    pub spec_edit: bool,
-    pub sel: *mut Json,
-    pub item: *mut Json,
-    pub clipboard: *mut Json,
-    pub style: *mut Json,
-    pub wire: *mut Json,
-    pub draft_path: *mut Json,
-    pub structure_items: [*mut Json; 2],
-    pub structure_angles: [f64; 2],
-    pub paste: PasteOutline,
-    pub last_walk_click: V,
-    pub walk_click_valid: bool,
-    pub picked_frame: i32,
-    pub wire_first: *mut Json,
-    pub wire_press: *mut Json,
-    pub wire_chained: bool,
-    pub wire_star: bool,
-    pub prefs: *mut Json,
-    pub templates: *mut Json,
-    pub catalog: *mut Json,
-    pub catalog_path: [u16; 1024],
-    pub roaming: [u16; 640],
-    pub preferences_path: [u16; 1024],
-    pub templates_path: [u16; 1024],
-    pub action: [i8; 128],
-    pub tiled: bool,
-    pub above: bool,
-    pub hide_above: bool,
-    pub crosshairs: bool,
-    pub snap_active: bool,
-    pub reference_level: [i8; 512],
-    pub snap_kind: i32,
-    pub snapped: V,
-    pub edit_mode: i32,
-    pub edit_step: i32,
-    pub marquee: i32,
-    pub copy_mode: i32,
-    pub resume_tool: bool,
-    pub drag_copy: bool,
-    pub drag_ctrl: bool,
-    pub drag_shift: bool,
-    pub context_selection: bool,
-    pub chorded: bool,
-    pub press_moved: bool,
-    pub deselected: bool,
-    pub have_click: bool,
-    pub double_wall: bool,
-    pub dim_extensions: bool,
-    pub chain_press: bool,
-    pub chain_next: bool,
-    pub chain_placed: bool,
-    pub press_alt: bool,
-    pub suppress_double: bool,
-    pub press_button: u32,
-    pub press_keys: u64,
-    pub press_pixel: V,
-    pub last_click: V,
-    pub chain_start: V,
-    pub variant: i32,
-    pub lights_mode: i32,
-    pub wall_preset: [WallPreset; 12],
-    pub beam_preset: BeamPreset,
-    pub deck_preset: [DeckPreset; 3],
-    pub stair_preset: StairPreset,
-    pub site_preset: AppPart0,
-    pub roof_preset: AppPart1,
-    pub render_tabs: *mut Json,
-    pub render_preview: *mut Json,
-    pub render_bar: *mut c_void,
-    pub stair_down: bool,
-    pub stair_lock_top: bool,
-    pub tool_options: *mut Json,
-    pub sketch: *mut Json,
-    pub cad_points: *mut Json,
-    pub arc_track: *mut Json,
-    pub sketch_closed: bool,
-    pub sketch_done: Option<SketchDone>,
-    pub bending: bool,
-    pub bend_a: V,
-    pub bend_b: V,
-    pub picked_layer: [i8; 512],
-    pub edit_start: V,
-    pub zoom_history: [AppPart2; 50],
-    pub zoom_count: i32,
-    pub wheel_tick: u64,
-    pub others: [*mut Json; 4095],
-    pub others_count: i32,
-    pub stair_kind: i32,
-    pub level: i32,
-    pub tool: i32,
-    pub view: i32,
-    pub mode: i32,
-    pub width: i32,
-    pub height: i32,
-    pub drag: i32,
-    pub handle: i32,
-    pub tiled_view: i32,
-    pub recovery_revision: u64,
-    pub recovery_time: u64,
-    pub zoom: f64,
-    pub yaw: f64,
-    pub pitch: f64,
-    pub distance: f64,
-    pub eye: f64,
-    pub fov: f64,
-    pub placement_angle: f64,
-    pub walk_base: f64,
-    pub center: V,
-    pub start: V,
-    pub end: V,
-    pub mouse: V,
-    pub last: V,
-    pub target: V,
-    pub model_pixel: V,
-    pub picked_normal: V,
-    pub picked_owner: *mut Json,
-    pub model_hover: bool,
-    pub corner_hover: bool,
-    pub region_drag: AppPart3,
-    pub mep_xray: bool,
-    pub grid: bool,
-    pub ghost: bool,
-    pub side: bool,
-    pub rebuild: bool,
-    pub chain: bool,
-    pub sync: bool,
-    pub printing: bool,
-    pub monochrome: bool,
-    pub image_output: bool,
-    pub image_failed: bool,
-    pub typed: [i8; 96],
-    pub path: [u16; 32768],
-    pub recovery: [u16; 1024],
-}
 #[inline]
-pub unsafe extern "C" fn ui_dpi() -> i32 {
-    return if app.dpi >= 96 && app.dpi <= 768 {
-        app.dpi
+pub extern "C" fn ui_dpi() -> i32 {
+    let dpi = app().dpi.get();
+    if (96..=768).contains(&dpi) {
+        dpi
     } else {
         96
-    };
+    }
 }
 
 #[inline]
-pub unsafe extern "C" fn tool_zoom() -> f64 {
-    return if (app.printing as i32) != 0 {
-        app.zoom
+pub extern "C" fn tool_zoom() -> f64 {
+    return if (app().printing.get() as i32) != 0 {
+        app().zoom.get()
     } else {
-        (app.zoom * (96.0f64 / (ui_dpi() as f64)))
+        (app().zoom.get() * (96.0f64 / (ui_dpi() as f64)))
     };
 }
 
@@ -1058,60 +873,43 @@ pub unsafe extern "C" fn window_dpi(h: *mut c_void) -> i32 {
 
 #[inline]
 pub unsafe extern "C" fn select_one(o: *mut Json) {
-    app.context_selection = false;
-    if o.is_null() || app.sel != o {
-        app.dim_extensions = false;
-        app.picked_frame = -1i32;
+    app().context_selection.set(false);
+    if o.is_null() || app().sel.get() != o {
+        app().dim_extensions.set(false);
+        app().picked_frame.set(-1i32);
     }
     if o.is_null() {
-        app.copy_mode = 0;
+        app().copy_mode.set(0);
     }
-    app.sel = o;
-    app.others_count = 0;
-}
-
-fn selection_size(primary: *mut Json, count: i32, capacity: usize) -> usize {
-    if primary.is_null() {
-        0
-    } else {
-        1 + usize::try_from(count).unwrap_or(0).min(capacity)
-    }
-}
-
-fn selection_item(primary: *mut Json, others: &[*mut Json], count: i32, index: i32) -> *mut Json {
-    let Ok(i) = usize::try_from(index) else {
-        return null_mut();
-    };
-    if i >= selection_size(primary, count, others.len()) {
-        null_mut()
-    } else if i == 0 {
-        primary
-    } else {
-        others[i - 1]
-    }
+    app().sel.set(o);
+    app().others_count.set(0);
 }
 
 #[inline]
-pub unsafe extern "C" fn selection_count() -> i32 {
-    selection_size(app.sel, app.others_count, app.others.len()) as i32
+pub extern "C" fn selection_count() -> i32 {
+    app().selection_len() as i32
 }
 
 #[inline]
-pub unsafe extern "C" fn selected_at(i: i32) -> *mut Json {
-    selection_item(app.sel, &app.others, app.others_count, i)
+pub extern "C" fn selected_at(i: i32) -> *mut Json {
+    app().selection_at(i)
 }
 
-#[cfg(test)]
 #[test]
 fn selection_never_returns_a_stale_slot() {
+    let editor = app();
     let primary = std::ptr::dangling_mut::<Json>();
-    let others = [primary, primary];
-    assert_eq!(selection_size(primary, i32::MAX, others.len()), 3);
-    assert_eq!(selection_item(primary, &others, 1, 1), primary);
+    editor.sel.set(primary);
+    editor.others.as_array_of_cells()[0].set(primary);
+    editor.others_count.set(i32::MAX);
+    assert_eq!(selection_count(), 4096);
+    editor.others_count.set(1);
+    assert_eq!(selected_at(1), primary);
     for i in [i32::MIN, -1, 2, i32::MAX] {
-        assert!(selection_item(primary, &others, 1, i).is_null());
+        assert!(selected_at(i).is_null());
     }
-    assert!(selection_item(null_mut(), &others, 2, 1).is_null());
+    editor.sel.set(null_mut());
+    assert!(selected_at(1).is_null());
 }
 
 pub const GRIP_MOVE: i32 = 3;
@@ -1222,6 +1020,21 @@ pub struct Setting {
     pub options: *mut i8,
     pub items: *mut Json,
 }
+impl Setting {
+    /// Empty fields for immutable inspector descriptions shared by all dialogs.
+    pub(crate) const EMPTY: Self = Self {
+        page: null_mut(),
+        path: null_mut(),
+        label: null_mut(),
+        type_: 0,
+        initial: 0.0,
+        min: 0.0,
+        max: 0.0,
+        options: null_mut(),
+        items: null_mut(),
+    };
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct Inspector {
@@ -1309,7 +1122,7 @@ pub struct DialogAnchor {
 #[derive(Copy, Clone, Default)]
 pub struct DialogLayout {
     pub size: tagSIZE,
-    pub anchors: *mut DialogAnchor,
+    pub anchors: *const DialogAnchor,
     pub count: i32,
     pub dpi: i32,
     pub base: [tagRECT; 32],
@@ -1416,8 +1229,8 @@ pub struct PlatformEdit {
     pub kind: *mut i8,
 }
 #[inline]
-pub unsafe extern "C" fn frame_tool() -> bool {
-    return app.variant >= FRAME_JOIST && app.variant <= FRAME_REF;
+pub extern "C" fn frame_tool() -> bool {
+    return app().variant.get() >= FRAME_JOIST && app().variant.get() <= FRAME_REF;
 }
 
 #[repr(C)]
@@ -1442,6 +1255,23 @@ pub struct PaintHit {
     pub molding: i32,
     pub source: *mut Json,
 }
+impl Default for PaintHit {
+    fn default() -> Self {
+        Self {
+            owner: Default::default(),
+            level: Default::default(),
+            at: Default::default(),
+            room: Default::default(),
+            slot: [Default::default(); 128],
+            normal: Default::default(),
+            elevation: Default::default(),
+            distance: Default::default(),
+            molding: Default::default(),
+            source: Default::default(),
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct PaintSet {
@@ -1582,10 +1412,10 @@ pub struct CabinetEnds {
     pub right: bool,
 }
 #[inline]
-pub unsafe extern "C" fn corner_tool() -> bool {
-    return (app.variant == TRIM_BOARD || app.variant == TRIM_QUOIN)
-        && app.view == PLAN_VIEW
-        && app.edit_mode == 0;
+pub extern "C" fn corner_tool() -> bool {
+    return (app().variant.get() == TRIM_BOARD || app().variant.get() == TRIM_QUOIN)
+        && app().view.get() == PLAN_VIEW
+        && app().edit_mode.get() == 0;
 }
 
 pub const DRAG_CONNECTION: i32 = 6;
@@ -2011,13 +1841,16 @@ pub const LIB_MATERIAL: i32 = 2;
 pub const LIB_CUSTOM: i32 = 3;
 pub const LIB_USER: i32 = 4;
 #[inline]
-pub unsafe extern "C" fn plan() -> *mut Json {
-    return app.doc.plan;
+pub extern "C" fn plan() -> *mut Json {
+    return app().doc.get().plan;
 }
 
 #[inline]
 pub unsafe extern "C" fn floor_data() -> *mut Json {
-    return at(get(plan(), c"levels".as_ptr().cast_mut()), app.level);
+    return at(
+        get(plan(), c"levels".as_ptr().cast_mut()),
+        app().level.get(),
+    );
 }
 
 #[inline]
@@ -2047,11 +1880,14 @@ struct ViewTransform {
 
 impl ViewTransform {
     // Copy these values on the interface thread before doing coordinate math.
-    unsafe fn current() -> Self {
+    fn current() -> Self {
         Self {
-            center: app.center,
-            zoom: app.zoom,
-            origin: v(f64::from(app.width) * 0.5, f64::from(app.height) * 0.5),
+            center: app().center.get(),
+            zoom: app().zoom.get(),
+            origin: v(
+                f64::from(app().width.get()) * 0.5,
+                f64::from(app().height.get()) * 0.5,
+            ),
         }
     }
 
@@ -2065,12 +1901,12 @@ impl ViewTransform {
 }
 
 #[inline]
-pub unsafe extern "C" fn screen(q: V) -> V {
+pub extern "C" fn screen(q: V) -> V {
     ViewTransform::current().screen(q)
 }
 
 #[inline]
-pub unsafe extern "C" fn world(q: V) -> V {
+pub extern "C" fn world(q: V) -> V {
     ViewTransform::current().world(q)
 }
 
@@ -2097,19 +1933,42 @@ pub unsafe extern "C" fn redraw() {
     if visiting_specs() {
         return;
     }
-    if (app.tiled as i32) != 0 && !app.canvas.is_null() && !app.gl.is_null() {
-        InvalidateRect(app.canvas, null_mut::<tagRECT>(), 0);
-        InvalidateRect(app.gl, null_mut::<tagRECT>(), 0);
+    if (app().tiled.get() as i32) != 0 && !app().canvas.get().is_null() && !app().gl.get().is_null()
+    {
+        InvalidateRect(app().canvas.get(), null_mut::<tagRECT>(), 0);
+        InvalidateRect(app().gl.get(), null_mut::<tagRECT>(), 0);
         return;
     }
-    let window: *mut c_void = if app.view == PLAN_VIEW {
-        app.canvas
+    let window: *mut c_void = if app().view.get() == PLAN_VIEW {
+        app().canvas.get()
     } else {
-        app.gl
+        app().gl.get()
     };
     if !window.is_null() {
         InvalidateRect(window, null_mut::<tagRECT>(), 0);
     }
+}
+
+/// Copy a native identifier into fixed storage. Leave room for a terminator
+/// even when a legacy file supplies an overlong key.
+pub(crate) fn fixed_text<const N: usize>(value: &std::ffi::CStr) -> [i8; N] {
+    let mut out = [0; N];
+    for (slot, &byte) in out
+        .iter_mut()
+        .take(N.saturating_sub(1))
+        .zip(value.to_bytes())
+    {
+        *slot = byte as i8;
+    }
+    out
+}
+
+#[test]
+fn fixed_keys_always_leave_space_for_nul() {
+    assert_eq!(fixed_text::<0>(c"abc"), [] as [i8; 0]);
+    assert_eq!(fixed_text::<1>(c"abc"), [0]);
+    assert_eq!(fixed_text::<4>(c"abcde"), [97, 98, 99, 0]);
+    assert_eq!(fixed_text::<4>(c"ab"), [97, 98, 0, 0]);
 }
 
 #[inline]
@@ -2120,7 +1979,7 @@ pub unsafe extern "C" fn wide(out: *mut u16, size: i32, s: *mut i8) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct TabOrder {
     pub n: i32,
     pub order: [i32; 32],
@@ -2954,6 +2813,30 @@ pub struct Timber {
     pub plies: i32,
     pub plumb: bool,
 }
+
+impl Default for Timber {
+    fn default() -> Self {
+        Self {
+            a: V3::default(),
+            b: V3::default(),
+            axis: V3::default(),
+            width: 0.0,
+            depth: 0.0,
+            precut: 0.0,
+            span: 0.0,
+            level: null_mut(),
+            parent: null_mut(),
+            source: null_mut(),
+            role: null_mut(),
+            size: null_mut(),
+            chord: null_mut(),
+            label: [0; 80],
+            group: 0,
+            plies: 0,
+            plumb: false,
+        }
+    }
+}
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct FrameNote {
@@ -3194,10 +3077,34 @@ pub struct DxfFile {
     pub extent: Bounds,
     pub version: [i8; 48],
 }
+/// A pointer-sized entry in the read-only tables shared with the C host.
+#[repr(transparent)]
+#[derive(Copy, Clone)]
+pub struct StaticText(*const i8);
+
+// SAFETY: the private pointer only ever refers to immutable static C text.
+unsafe impl Sync for StaticText {}
+
+impl StaticText {
+    pub(crate) const fn new(value: &'static core::ffi::CStr) -> Self {
+        Self(value.as_ptr())
+    }
+
+    pub fn text(self) -> &'static core::ffi::CStr {
+        // SAFETY: new stores a complete, terminated string with static lifetime.
+        unsafe { core::ffi::CStr::from_ptr(self.0) }
+    }
+
+    /// For legacy input parameters declared as char*. The text is read-only.
+    pub(crate) const fn as_ptr(self) -> *mut i8 {
+        self.0.cast_mut()
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct DxfUnit {
-    pub id: *mut i8,
+    pub id: StaticText,
     pub code: i32,
     pub scale: f64,
 }
@@ -3257,14 +3164,14 @@ pub struct ImageLayout {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct PaperSize {
-    pub id: *mut i8,
+    pub id: StaticText,
     pub w: f64,
     pub h: f64,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct DrawingScale {
-    pub name: *mut i8,
+    pub name: StaticText,
     pub divisor: f64,
 }
 #[repr(C)]
@@ -3857,7 +3764,6 @@ pub const XR_CLOSE: i32 = 1;
 pub const XR_FAILURE: i32 = 2;
 pub type XrTransition = i32;
 extern "C" {
-    pub static mut app: App;
     pub fn native_folder(a0: *mut c_void, a1: *mut u16) -> bool;
     pub fn native_clipboard(a0: *mut c_void, a1: u32, a2: *mut c_void) -> bool;
     pub fn native_prompt(a0: *mut c_void, a1: *mut u16, a2: *mut u16, a3: u32) -> i32;
@@ -3874,7 +3780,7 @@ extern "C" {
         a0: *mut c_void,
         a1: *mut u16,
         a2: *mut c_void,
-        a3: *mut c_void,
+        a3: DialogProc,
         a4: i64,
     ) -> i64;
     pub fn notice(a0: *mut u16);

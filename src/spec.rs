@@ -1,19 +1,50 @@
 use crate::*;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+// A visitor borrows the caller's JSON trees for a synchronous inspector pass.
+// Callbacks share the flags, never a pointer into another function's stack.
+#[derive(Default)]
 struct Visit {
-    pub fields: *mut Json,
-    pub changes: *mut Json,
-    pub materials: *mut Json,
-    pub first: bool,
-    pub visited: bool,
-    pub applied: bool,
-    pub failed: bool,
+    fields: *mut Json,
+    changes: *mut Json,
+    materials: Option<RefCell<json::Owned>>,
+    first: Cell<bool>,
+    visited: Cell<bool>,
+    applied: Cell<bool>,
+    failed: Cell<bool>,
 }
-static mut active: *mut Visit = null_mut::<Visit>();
+
+thread_local! {
+    static ACTIVE: RefCell<Option<Rc<Visit>>> = const { RefCell::new(None) };
+}
+
+fn current_visit() -> Option<Rc<Visit>> {
+    ACTIVE.with_borrow(Clone::clone)
+}
+
+struct Registration;
+impl Registration {
+    fn enter(pass: &Rc<Visit>) -> Option<Self> {
+        ACTIVE.with_borrow_mut(|slot| {
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(Rc::clone(pass));
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        ACTIVE.take();
+    }
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn visiting_specs() -> bool {
-    return (active != (null_mut::<c_void>() as *mut Visit));
+pub extern "C" fn visiting_specs() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
 }
 
 // Batch visits are synchronous. All objects see the same material catalog,
@@ -21,11 +52,11 @@ pub unsafe extern "C" fn visiting_specs() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn finish_choices(label: *mut i8, value: *mut i8) -> *mut Json {
-    let cache: *mut Json = if !active.is_null() {
-        (*active).materials
-    } else {
-        null_mut::<Json>()
-    };
+    let pass = current_visit();
+    let cache = pass
+        .as_ref()
+        .and_then(|v| v.materials.as_ref())
+        .map_or(null_mut(), |catalog| catalog.borrow_mut().as_mut_ptr());
     let key: *mut i8 = if !label.is_null() {
         label
     } else {
@@ -50,7 +81,7 @@ pub unsafe extern "C" fn finish_choices(label: *mut i8, value: *mut i8) -> *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn release_finish_choices(list: *mut Json) {
-    if active.is_null() || (*active).materials.is_null() {
+    if current_visit().is_none_or(|pass| pass.materials.is_none()) {
         drop(list);
     }
 }
@@ -137,15 +168,15 @@ pub unsafe extern "C" fn inspect_finishes(ui: *mut Inspector, owner: *mut Json) 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn spec_result(ok: bool) -> bool {
-    if active.is_null() {
+pub extern "C" fn spec_result(ok: bool) -> bool {
+    let Some(pass) = current_visit() else {
         return false;
-    }
-    (*active).applied = true;
+    };
+    pass.applied.set(true);
     if !ok {
-        (*active).failed = true;
+        pass.failed.set(true);
     }
-    return true;
+    true
 }
 
 unsafe fn store_string(o: *mut Json, key: *mut i8, s: *mut u16) {
@@ -269,19 +300,19 @@ unsafe fn choices(f: *mut Setting) -> *mut Json {
     return items;
 }
 
-unsafe fn collect_first(ui: *mut Inspector) {
+unsafe fn collect_first(ui: *mut Inspector, fields: *mut Json) {
     {
         let mut i: i32 = 0;
         'cycle1: while i < (*ui).count {
             {
                 let f: *mut Setting = (*ui).fields.offset(i as isize);
-                if !shareable(f) || !get((*active).fields, (*f).path).is_null() {
+                if !shareable(f) || !get(fields, (*f).path).is_null() {
                     {
                         i += 1;
                         continue 'cycle1;
                     }
                 }
-                let m: *mut Json = put((*active).fields, (*f).path, node(OBJECT));
+                let m: *mut Json = put(fields, (*f).path, node(OBJECT));
                 store_string(m, c"page".as_ptr().cast_mut(), (*f).page);
                 store_string(m, c"label".as_ptr().cast_mut(), (*f).label);
                 setnum(m, c"type".as_ptr().cast_mut(), (*f).type_ as f64);
@@ -414,28 +445,30 @@ unsafe fn intersect(m: *mut Json, ui: *mut Inspector) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn visit_fields(ui: *mut Inspector) -> bool {
-    if active.is_null() || ((*active).visited as i32) != 0 || ((*active).failed as i32) != 0 {
+    let Some(pass) = current_visit() else {
+        return false;
+    };
+    if ui.is_null() || pass.failed.get() || pass.visited.replace(true) {
         return false;
     }
-    (*active).visited = true;
-    if !(*active).changes.is_null() {
+    if !pass.changes.is_null() {
         {
             let mut i: i32 = 0;
-            'cycle1: while i < count((*active).changes) {
+            'cycle1: while i < count(pass.changes) {
                 {
-                    let change: *mut Json = at((*active).changes, i);
+                    let change: *mut Json = at(pass.changes, i);
                     if strcmp((*change).key, c"$layer".as_ptr().cast_mut()) == 0 {
                         {
                             i += 1;
                             continue 'cycle1;
                         }
                     }
-                    let m: *mut Json = get((*active).fields, (*change).key);
+                    let m: *mut Json = get(pass.fields, (*change).key);
                     if m.is_null()
                         || matching(ui, m).is_null()
                         || !assign_property((*ui).target, (*change).key, copy(change))
                     {
-                        (*active).failed = true;
+                        pass.failed.set(true);
                         return false;
                     }
                 }
@@ -444,14 +477,14 @@ pub unsafe extern "C" fn visit_fields(ui: *mut Inspector) -> bool {
         }
         return true;
     }
-    if (*active).first {
-        collect_first(ui);
+    if pass.first.get() {
+        collect_first(ui, pass.fields);
     } else {
         {
-            let mut i: i32 = count((*active).fields) - 1;
+            let mut i: i32 = count(pass.fields) - 1;
             while i >= 0 {
-                if !intersect(at((*active).fields, i), ui) {
-                    remove_at((*active).fields, i);
+                if !intersect(at(pass.fields, i), ui) {
+                    remove_at(pass.fields, i);
                 }
                 i -= 1;
             }
@@ -469,7 +502,7 @@ pub unsafe extern "C" fn visit_defaults(
     fields: *mut Json,
     changes: *mut Json,
 ) -> bool {
-    if !active.is_null() || fields.is_null() {
+    if visiting_specs() || fields.is_null() {
         return false;
     }
     {
@@ -484,25 +517,25 @@ pub unsafe extern "C" fn visit_defaults(
             i += 1;
         }
     }
-    let mut pass: Visit = Visit {
-        fields: fields,
-        changes: changes,
-        first: true,
+    let pass = Rc::new(Visit {
+        fields,
+        changes,
+        first: Cell::new(true),
         ..Default::default()
+    });
+    let Some(registration) = Registration::enter(&pass) else {
+        return false;
     };
-    active = &raw mut pass;
     default_editor(key);
-    active = null_mut::<Visit>();
-    return (pass.visited as i32) != 0
-        && !pass.failed
-        && (changes.is_null() || (pass.applied as i32) != 0);
+    std::mem::drop(registration);
+    return pass.visited.get() && !pass.failed.get() && (changes.is_null() || pass.applied.get());
 }
 
 // These inspectors edit the next placement or painter, outside plan history.
 
 #[no_mangle]
 pub unsafe extern "C" fn visit_placement(cmd: i32, fields: *mut Json, changes: *mut Json) -> bool {
-    if !active.is_null() || fields.is_null() {
+    if visiting_specs() || fields.is_null() {
         return false;
     }
     {
@@ -517,13 +550,15 @@ pub unsafe extern "C" fn visit_placement(cmd: i32, fields: *mut Json, changes: *
             i += 1;
         }
     }
-    let mut pass: Visit = Visit {
-        fields: fields,
-        changes: changes,
-        first: true,
+    let pass = Rc::new(Visit {
+        fields,
+        changes,
+        first: Cell::new(true),
         ..Default::default()
+    });
+    let Some(registration) = Registration::enter(&pass) else {
+        return false;
     };
-    active = &raw mut pass;
     'cases2: {
         match cmd {
             NEW_WALL_OPTIONS => {
@@ -553,11 +588,11 @@ pub unsafe extern "C" fn visit_placement(cmd: i32, fields: *mut Json, changes: *
             _ => {}
         }
     }
-    active = null_mut::<Visit>();
-    if cmd == NEW_SITE_OPTIONS && !changes.is_null() && (pass.applied as i32) != 0 && !pass.failed {
+    std::mem::drop(registration);
+    if cmd == NEW_SITE_OPTIONS && !changes.is_null() && pass.applied.get() && !pass.failed.get() {
         changed(true);
     }
-    return (pass.visited as i32) != 0 && !pass.failed;
+    return pass.visited.get() && !pass.failed.get();
 }
 
 unsafe fn lookup(p: *mut Json, group: *mut i8, index: i32, o: *mut Json) -> *mut Json {
@@ -578,13 +613,13 @@ unsafe fn lookup(p: *mut Json, group: *mut i8, index: i32, o: *mut Json) -> *mut
         return same;
     }
     if (automatic_room(o) as i32) != 0 && find_id(list, id(o)).is_null() {
-        let k: i32 = room_at(&raw mut app.faces, pt(o, c"at".as_ptr().cast_mut()));
-        if (k < 0 || !(*app.faces.room.offset(k as isize)).tag.is_null()) {
+        let k: i32 = room_at(app().faces.as_ptr(), pt(o, c"at".as_ptr().cast_mut()));
+        if (k < 0 || !(*app().faces.get().room.offset(k as isize)).tag.is_null()) {
             return null_mut::<Json>();
         }
         return {
             let value = push(list, copy(o));
-            (*app.faces.room.offset(k as isize)).tag = value;
+            (*app().faces.get().room.offset(k as isize)).tag = value;
             value
         };
     }
@@ -592,14 +627,14 @@ unsafe fn lookup(p: *mut Json, group: *mut i8, index: i32, o: *mut Json) -> *mut
 }
 
 unsafe fn layer_field(fields: *mut Json) {
-    let key: *mut i8 = object_layer(plan(), app.sel, default_layer(app.sel));
+    let key: *mut i8 = object_layer(plan(), app().sel.get(), default_layer(app().sel.get()));
     let mut mixed: bool = false;
     {
         let mut i: i32 = 0;
         while i < selection_count() {
             {
                 let o: *mut Json = selected_at(i);
-                let group: *mut i8 = if o == app.preview_member {
+                let group: *mut i8 = if o == app().preview_member.get() {
                     c"framingMembers".as_ptr().cast_mut()
                 } else {
                     entity_group(plan(), o)
@@ -687,49 +722,73 @@ unsafe fn visit_selection(
     retained: *mut *mut Json,
 ) -> *mut Json {
     let n: i32 = selection_count();
-    if n == 0 || !active.is_null() {
+    if n == 0 || visiting_specs() {
         return null_mut::<Json>();
     }
-    let saved: *mut App = (resize(null_mut::<c_void>(), size_of::<App>()) as *mut App);
-    (*saved) = app;
+    let saved = EditorSnapshot::save();
     let original: *mut Json = plan();
     let trial: *mut Json = copy(original);
     let curves: *mut Json = node(OBJECT);
-    app.doc.plan = trial;
-    app.doc.schedule_cache = null_mut::<Json>();
-    app.doc.terrain_cache = null_mut::<TerrainCache>();
-    app.faces = detect(trial, level_id());
-    app.view = PLAN_VIEW;
-    reset_wiring();
-    let mut pass: Visit = Visit {
-        fields: fields,
-        changes: changes,
-        materials: node(OBJECT),
-        ..Default::default()
+    {
+        let value = trial;
+        app().doc.update(|mut state| {
+            state.plan = value;
+            state
+        });
     };
-    active = &raw mut pass;
+    {
+        let value = null_mut::<Json>();
+        app().doc.update(|mut state| {
+            state.schedule_cache = value;
+            state
+        });
+    };
+    {
+        let value = null_mut::<TerrainCache>();
+        app().doc.update(|mut state| {
+            state.terrain_cache = value;
+            state
+        });
+    };
+    app().faces.set(detect(trial, level_id()));
+    app().view.set(PLAN_VIEW);
+    reset_wiring();
+    let pass = Rc::new(Visit {
+        fields,
+        changes,
+        materials: Some(RefCell::new(json::Owned::empty_object())),
+        ..Default::default()
+    });
+    // The editor snapshot also restores the original drawing on early exit.
+    let Some(registration) = Registration::enter(&pass) else {
+        free_faces(app().faces.as_ptr());
+        drop(curves);
+        drop(trial);
+        return null_mut();
+    };
     let has_edits: bool = count(changes)
         > (if !get(changes, c"$layer".as_ptr().cast_mut()).is_null() {
             1
         } else {
             0
         });
-    let first_group: *mut i8 = if (*saved).sel == (*saved).preview_member {
-        c"framingMembers".as_ptr().cast_mut()
-    } else {
-        entity_group(original, (*saved).sel)
-    };
+    let first_group: *mut i8 =
+        if saved.original().sel.get() == saved.original().preview_member.get() {
+            c"framingMembers".as_ptr().cast_mut()
+        } else {
+            entity_group(original, saved.original().sel.get())
+        };
     {
         let mut i: i32 = 0;
-        'cycle1: while i < n && !pass.failed {
+        'cycle1: while i < n && !pass.failed.get() {
             {
                 let before: *mut Json = if i != 0 {
-                    (*saved).others[(i - 1) as usize]
+                    saved.original().selection_at(i)
                 } else {
-                    (*saved).sel
+                    saved.original().sel.get()
                 };
                 let mut index: i32 = -1i32;
-                let live: bool = before == (*saved).preview_member;
+                let live: bool = before == saved.original().preview_member.get();
                 let group: *mut i8 = if (live as i32) != 0 {
                     c"framingMembers".as_ptr().cast_mut()
                 } else {
@@ -760,7 +819,7 @@ unsafe fn visit_selection(
                 }
                 let mut o: *mut Json = null_mut::<Json>();
                 if (live as i32) != 0 && !changes.is_null() {
-                    let mut m: Timber = zeroed::<Timber>();
+                    let mut m: Timber = Timber::default();
                     o = null_mut::<Json>();
                     if (read_timber(trial, before, &raw mut m) as i32) != 0 && !m.parent.is_null() {
                         m.source = null_mut::<Json>();
@@ -777,16 +836,13 @@ unsafe fn visit_selection(
                     };
                 }
                 if o.is_null() {
-                    pass.failed = true;
+                    pass.failed.set(true);
                     break 'cycle1;
                 }
                 select_one(o);
-                pass.first = i == 0;
-                pass.visited = {
-                    let value = false;
-                    pass.applied = value;
-                    value
-                };
+                pass.first.set(i == 0);
+                pass.visited.set(false);
+                pass.applied.set(false);
                 if !changes.is_null() && !get(changes, c"$layer".as_ptr().cast_mut()).is_null() {
                     if (*curve) != 0 {
                         select_curve(o);
@@ -805,27 +861,25 @@ unsafe fn visit_selection(
                 }
                 if changes.is_null() || (has_edits as i32) != 0 {
                     single_properties(SPEC);
-                    if changes.is_null() && !pass.visited {
+                    if changes.is_null() && !pass.visited.get() {
                         while count(fields) != 0 {
                             remove_at(fields, count(fields) - 1);
                         }
                     }
-                    if !changes.is_null() && (!pass.visited || !pass.applied) {
-                        pass.failed = true;
+                    if !changes.is_null() && (!pass.visited.get() || !pass.applied.get()) {
+                        pass.failed.set(true);
                     }
                 }
             }
             i += 1;
         }
     }
-    active = null_mut::<Visit>();
-    drop(pass.materials);
+    std::mem::drop(registration);
     drop(curves);
-    free_faces(&raw mut app.faces);
-    drop(app.doc.schedule_cache);
-    app = *saved;
-    free(saved as *mut c_void);
-    if pass.failed {
+    free_faces(app().faces.as_ptr());
+    drop(app().doc.get().schedule_cache);
+    std::mem::drop(saved);
+    if pass.failed.get() {
         drop(trial);
         return null_mut::<Json>();
     }
@@ -882,7 +936,10 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
         copy(plan())
     };
     if !result.is_null() && !geometry.is_null() && selection_count() == 1 {
-        let plane: *mut Json = find_id(get(result, c"roofPlanes".as_ptr().cast_mut()), id(app.sel));
+        let plane: *mut Json = find_id(
+            get(result, c"roofPlanes".as_ptr().cast_mut()),
+            id(app().sel.get()),
+        );
         if !plane.is_null() {
             merge_fields(plane, geometry);
             mark_plane(result, plane);
@@ -891,9 +948,12 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
     if !result.is_null()
         && !get(changes, c"_fixtureSources".as_ptr().cast_mut()).is_null()
         && selection_count() == 1
-        && (has_lights(app.sel) as i32) != 0
+        && (has_lights(app().sel.get()) as i32) != 0
     {
-        let item: *mut Json = find_id(get(result, c"objects".as_ptr().cast_mut()), id(app.sel));
+        let item: *mut Json = find_id(
+            get(result, c"objects".as_ptr().cast_mut()),
+            id(app().sel.get()),
+        );
         if !item.is_null() {
             apply_source_data(item, changes);
         }
@@ -903,13 +963,13 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
         && (!get(changes, c"items".as_ptr().cast_mut()).is_null()
             || !get(changes, c"skip".as_ptr().cast_mut()).is_null())
         && strcmp(
-            entity_group(plan(), app.sel),
+            entity_group(plan(), app().sel.get()),
             c"moldingPolylines".as_ptr().cast_mut(),
         ) == 0
     {
         let path: *mut Json = find_id(
             get(result, c"moldingPolylines".as_ptr().cast_mut()),
-            id(app.sel),
+            id(app().sel.get()),
         );
         let mut keys: [*mut i8; 2] = [c"items".as_ptr().cast_mut(), c"skip".as_ptr().cast_mut()];
         {
@@ -930,9 +990,15 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
         && !gates.is_null()
         && (*gates).kind == ARRAY
         && selection_count() == 1
-        && strcmp(entity_group(plan(), app.sel), c"fences".as_ptr().cast_mut()) == 0
+        && strcmp(
+            entity_group(plan(), app().sel.get()),
+            c"fences".as_ptr().cast_mut(),
+        ) == 0
     {
-        let fence: *mut Json = find_id(get(result, c"fences".as_ptr().cast_mut()), id(app.sel));
+        let fence: *mut Json = find_id(
+            get(result, c"fences".as_ptr().cast_mut()),
+            id(app().sel.get()),
+        );
         if !fence.is_null() {
             put(fence, c"gates".as_ptr().cast_mut(), copy(gates));
         }
@@ -942,9 +1008,12 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
         && !face.is_null()
         && (*face).kind == ARRAY
         && selection_count() == 1
-        && !cabinet_type(app.sel).is_null()
+        && !cabinet_type(app().sel.get()).is_null()
     {
-        let item: *mut Json = find_id(get(result, c"objects".as_ptr().cast_mut()), id(app.sel));
+        let item: *mut Json = find_id(
+            get(result, c"objects".as_ptr().cast_mut()),
+            id(app().sel.get()),
+        );
         if !item.is_null() {
             if count(face) != 0 {
                 put(
@@ -984,10 +1053,13 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
         }
     }
     let roof_lock: bool = !get(changes, c"lock".as_ptr().cast_mut()).is_null()
-        && find_id(get(plan(), c"roofPlanes".as_ptr().cast_mut()), id(app.sel)) == app.sel;
+        && find_id(
+            get(plan(), c"roofPlanes".as_ptr().cast_mut()),
+            id(app().sel.get()),
+        ) == app().sel.get();
     if (roof_lock as i32) != 0 && count(changes) == 1 {
         snprintf(
-            &raw mut app.roof_preset.lock as *mut i8,
+            &raw mut (*app().roof_preset.as_ptr()).lock as *mut i8,
             size_of::<[i8; 16]>(),
             c"%s".as_ptr().cast_mut(),
             text(changes, c"lock".as_ptr().cast_mut()),
@@ -997,7 +1069,7 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
         return true;
     }
     let foundation: bool =
-        selection_count() == 1 && app.sel == get(plan(), c"foundation".as_ptr().cast_mut());
+        selection_count() == 1 && app().sel.get() == get(plan(), c"foundation".as_ptr().cast_mut());
     if (foundation as i32) != 0 && !foundation_switch_allowed(plan(), changes) {
         return false;
     }
@@ -1008,7 +1080,7 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
     }
     if roof_lock {
         snprintf(
-            &raw mut app.roof_preset.lock as *mut i8,
+            &raw mut (*app().roof_preset.as_ptr()).lock as *mut i8,
             size_of::<[i8; 16]>(),
             c"%s".as_ptr().cast_mut(),
             text(changes, c"lock".as_ptr().cast_mut()),
@@ -1022,7 +1094,7 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
         let before = selected_at(i);
         let mut index = 0;
         let group = entity_position(old, before, &raw mut index);
-        replacements.push(if before == app.preview_member {
+        replacements.push(if before == app().preview_member.get() {
             retained
         } else {
             lookup(trial, group, index, before)
@@ -1036,7 +1108,13 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
             }
         }
     }
-    app.doc.plan = trial;
+    {
+        let value = trial;
+        app().doc.update(|mut state| {
+            state.plan = value;
+            state
+        });
+    };
     if foundation {
         let levels: *mut Json = get(trial, c"levels".as_ptr().cast_mut());
         let l: *mut Json = foundation_level(trial);
@@ -1044,14 +1122,14 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
             let mut i: i32 = 0;
             while i < count(levels) {
                 if at(levels, i) == l {
-                    app.level = i;
+                    app().level.set(i);
                 }
                 i += 1;
             }
         }
     }
     reset_wiring();
-    free_faces(&raw mut app.faces);
+    free_faces(app().faces.as_ptr());
     drop(old);
     changed(true);
     return true;
@@ -1149,4 +1227,24 @@ pub unsafe extern "C" fn inspect_selection() {
     drop(fields);
     free(f as *mut c_void);
     free(names as *mut c_void);
+}
+
+#[test]
+fn visit_is_scoped_and_does_not_allow_a_second_owner() {
+    let pass = Rc::new(Visit::default());
+    assert!(!visiting_specs());
+    let registration = Registration::enter(&pass).unwrap();
+    assert!(Registration::enter(&Rc::new(Visit::default())).is_none());
+    assert!(visiting_specs());
+    assert!(
+        std::thread::spawn(|| !visiting_specs() && !spec_result(true))
+            .join()
+            .unwrap()
+    );
+    assert!(spec_result(false));
+    assert!(spec_result(true));
+    assert!(pass.applied.get() && pass.failed.get());
+    std::mem::drop(registration);
+    assert!(!visiting_specs());
+    assert!(!spec_result(false));
 }

@@ -778,7 +778,7 @@ unsafe fn cabinet_trim(
     if ((c.wall as i32) != 0 || strcmp(c.family, c"tall".as_ptr().cast_mut()) == 0)
         && (feature(m, c"crown".as_ptr().cast_mut()) as i32) != 0
     {
-        static mut steps: [[f64; 3]; 3] = [
+        const steps: &[[f64; 3]; 3] = &[
             [0.0f64, 1.25f64, 0.6f64],
             [1.25f64, 2.5f64, 1.5f64],
             [2.5f64, 3.25f64, 2.4f64],
@@ -787,15 +787,9 @@ unsafe fn cabinet_trim(
             let mut i: i32 = 0;
             while (i < ((size_of::<[[f64; 3]; 3]>() / size_of::<[f64; 3]>()) as i32)) {
                 {
-                    let lo: f64 = h
-                        + (*((&raw mut steps as *mut [f64; 3]).offset(i as isize) as *mut f64)
-                            .offset(0isize));
-                    let hi: f64 = h
-                        + (*((&raw mut steps as *mut [f64; 3]).offset(i as isize) as *mut f64)
-                            .offset(1isize));
-                    let out: f64 = *((&raw mut steps as *mut [f64; 3]).offset(i as isize)
-                        as *mut f64)
-                        .offset(2isize);
+                    let lo: f64 = h + (steps[i as usize][0]);
+                    let hi: f64 = h + (steps[i as usize][1]);
+                    let out: f64 = steps[i as usize][2];
                     panel_box(
                         s,
                         p,

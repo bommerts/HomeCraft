@@ -1,3 +1,4 @@
+use crate::gl::{self, fixed::*};
 use crate::*;
 use std::alloc::{alloc_zeroed, Layout};
 use std::sync::{Mutex, PoisonError};
@@ -580,16 +581,16 @@ pub unsafe extern "C" fn film_curve(x: f64, tone: i32) -> f64 {
 const MIRROR_LIMIT: usize = 32;
 const MIRROR_FACES: usize = 2048;
 
+#[derive(Clone)]
 struct Mirror {
     normal: V3,
     k: f64,
     area: f64,
     faces: Vec<[V3; 3]>,
-    texture: u32,
 }
-/// Mirror planes found while the OpenGL scene is built. The app holds it as an
-/// opaque pointer that only this file creates and frees.
-struct MirrorBook {
+/// Bounded set of planes, owned by the GL context that built the scene.
+#[derive(Clone, Default)]
+pub(crate) struct MirrorBook {
     items: Vec<Mirror>,
 }
 
@@ -612,7 +613,7 @@ fn mirror_plane(a: V3, b: V3, c: V3) -> Option<(V3, f64, f64)> {
 }
 
 impl MirrorBook {
-    fn add(&mut self, normal: V3, k: f64, area: f64, face: [V3; 3]) {
+    pub(crate) fn add(&mut self, normal: V3, k: f64, area: f64, face: [V3; 3]) {
         let found = self
             .items
             .iter()
@@ -626,7 +627,6 @@ impl MirrorBook {
                     k,
                     area: 0.0,
                     faces: Vec::new(),
-                    texture: 0,
                 });
                 self.items.len() - 1
             }
@@ -660,30 +660,16 @@ pub unsafe extern "C" fn mirror_surface(map: *mut MaterialMap) -> bool {
         )
 }
 
-/// # Safety
-/// Call on the interface thread, which owns `app.mirrors`.
 #[no_mangle]
-pub unsafe extern "C" fn mirrors_reset() {
-    let book = app.mirrors.cast::<MirrorBook>();
-    if !book.is_null() {
-        app.mirrors = null_mut();
-        // SAFETY: mirror_face made this with Box::into_raw, and the app's only
-        // pointer to it was just cleared.
-        core::mem::drop(Box::from_raw(book));
-    }
+pub extern "C" fn mirrors_reset() {
+    gl::clear_mirrors();
 }
 
-/// # Safety
-/// Call on the interface thread, which owns `app.mirrors`.
 #[no_mangle]
-pub unsafe extern "C" fn mirror_face(a: V3, b: V3, c: V3) {
-    let Some((normal, k, area)) = mirror_plane(a, b, c) else {
-        return;
-    };
-    if app.mirrors.is_null() {
-        app.mirrors = Box::into_raw(Box::new(MirrorBook { items: Vec::new() })).cast();
+pub extern "C" fn mirror_face(a: V3, b: V3, c: V3) {
+    if let Some((normal, k, area)) = mirror_plane(a, b, c) {
+        gl::add_mirror(normal, k, area, [a, b, c]);
     }
-    (*app.mirrors.cast::<MirrorBook>()).add(normal, k, area, [a, b, c]);
 }
 
 /// Projective texture position (s, t, q) for a point on a mirror.
@@ -740,28 +726,26 @@ fn reflection(normal: V3, k: f64, eye: V3) -> ([f64; 4], [f64; 16]) {
     )
 }
 
-/// # Safety
-/// Call on the interface thread with the preview's OpenGL context current.
 #[no_mangle]
-pub unsafe extern "C" fn draw_reflections(eye: V3) {
-    if app.mirrors.is_null() || app.list == 0 {
-        if app.list != 0 {
-            glCallList(app.list);
-        }
+pub extern "C" fn draw_reflections(eye: V3) {
+    if !gl::is_current() {
         return;
     }
-    let book = &mut *app.mirrors.cast::<MirrorBook>();
-    let mut model = [0.0; 16];
-    let mut proj = [0.0; 16];
-    let mut vp = [0; 4];
-    let mut maximum = 0;
-    glGetDoublev(2982, model.as_mut_ptr());
-    glGetDoublev(2983, proj.as_mut_ptr());
-    glGetIntegerv(2978, vp.as_mut_ptr());
-    glGetIntegerv(3379, &raw mut maximum);
+    let list = app().list.get();
+    if list == 0 {
+        return;
+    }
+    let Some(book) = gl::mirrors() else {
+        glCallList(list);
+        return;
+    };
+    let model = gl::modelview();
+    let proj = gl::projection();
+    let vp = gl::viewport();
+    let maximum = gl::max_texture_size();
     let size = if maximum >= 1024 { 1024 } else { maximum };
     if size <= 0 {
-        glCallList(app.list);
+        glCallList(list);
         return;
     }
     let scale = fmin(1.0, (size as f64) / fmax(vp[2] as f64, vp[3] as f64));
@@ -769,37 +753,31 @@ pub unsafe extern "C" fn draw_reflections(eye: V3) {
     let h = fmax(1.0, (vp[3] as f64) * scale) as i32;
     glPushAttrib(1048575);
     glViewport(0, 0, w, h);
-    let mut used = 0;
-    for m in &mut book.items {
-        if used >= 6 {
+    let mut reflections = Vec::with_capacity(6);
+    for m in &book.items {
+        if reflections.len() >= 6 {
             break;
         }
         if m.area < 16.0 {
             continue;
         }
-        let (mut plane, mut matrix) = reflection(m.normal, m.k, eye);
-        glGenTextures(1, &raw mut m.texture);
-        if m.texture == 0 {
+        let Some(texture) = gl::FrameTexture::create(size) else {
             continue;
-        }
-        glBindTexture(3553, m.texture);
-        glTexParameteri(3553, 10241, 9729);
-        glTexParameteri(3553, 10240, 9729);
-        glTexImage2D(3553, 0, 6407, size, size, 0, 6407, 5121, null_mut());
+        };
+        let (plane, matrix) = reflection(m.normal, m.k, eye);
         glPushMatrix();
-        glMultMatrixd(matrix.as_mut_ptr());
-        glClipPlane(12288, plane.as_mut_ptr());
+        gl::reflection(&matrix, &plane);
         glEnable(12288);
         glClear(16384 | 256);
-        glCallList(app.list);
+        glCallList(list);
         glDisable(12288);
         glPopMatrix();
         glCopyTexSubImage2D(3553, 0, 0, 0, 0, 0, w, h);
-        used += 1;
+        reflections.push((m, texture));
     }
     glPopAttrib();
     glClear(16384 | 256);
-    glCallList(app.list);
+    glCallList(list);
     glPushAttrib(1048575);
     glEnable(3553);
     glDisable(2896);
@@ -808,11 +786,8 @@ pub unsafe extern "C" fn draw_reflections(eye: V3) {
     glDepthFunc(515);
     glEnable(32823);
     glPolygonOffset(-1.0, -1.0);
-    for m in &mut book.items {
-        if m.texture == 0 {
-            continue;
-        }
-        glBindTexture(3553, m.texture);
+    for (m, texture) in reflections {
+        texture.bind();
         glBegin(4);
         for &p in m.faces.iter().flatten() {
             let (s, t, q) = mirror_coords(p, &model, &proj, w, h, size);
@@ -820,8 +795,6 @@ pub unsafe extern "C" fn draw_reflections(eye: V3) {
             glVertex3d(p.x, p.y, p.z);
         }
         glEnd();
-        glDeleteTextures(1, &raw mut m.texture);
-        m.texture = 0;
     }
     glPopAttrib();
 }
@@ -868,16 +841,40 @@ struct Effects {
     sine: f64,
     saturation: f64,
 }
-static mut sun_cache: SunMap = unsafe { zeroed::<SunMap>() };
-static mut cached_sun: V3 = ZERO;
-static mut cached_context: *mut c_void = null_mut();
+struct CachedShadow {
+    map: ShadowMap,
+    sun: V3,
+    context: *mut c_void,
+}
 
-/// # Safety
-/// Call on the interface thread, which owns the cached shadow map.
+thread_local! {
+    static SHADOW: std::cell::RefCell<Option<std::rc::Rc<CachedShadow>>>=const {std::cell::RefCell::new(None)};
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn effects_reset() {
-    sun_map_drop(&raw mut sun_cache);
-    cached_context = null_mut();
+pub extern "C" fn effects_reset() {
+    SHADOW.take();
+}
+
+unsafe fn frame_shadow(camera: *mut Json, sun: V3, rebuilt: bool) -> std::rc::Rc<CachedShadow> {
+    let context = app().rc.get();
+    if !rebuilt {
+        if let Some(cached) = SHADOW.with_borrow(|slot| {
+            slot.as_ref()
+                .filter(|entry| entry.context == context && dot3(entry.sun, sun) >= 0.9999999)
+                .cloned()
+        }) {
+            return cached;
+        }
+    }
+    effects_reset();
+    let result = std::rc::Rc::new(CachedShadow {
+        map: build_shadow_map(plan(), camera, sun, false),
+        sun,
+        context,
+    });
+    SHADOW.set(Some(std::rc::Rc::clone(&result)));
+    result
 }
 
 fn world_axis(m: &[f64; 16], x: f64, y: f64, z: f64) -> V3 {
@@ -1443,6 +1440,26 @@ fn tone_table(mode: i32, exposure: f64, tone: i32, brightness: f64) -> [u8; 256]
 /// current. The pixels are only read.
 #[no_mangle]
 pub unsafe extern "C" fn show_pixels(pixels: *mut u32, width: i32, height: i32, sx: f64, sy: f64) {
+    let Some(n) = gl::pixel_count(width, height) else {
+        return;
+    };
+    if pixels.is_null() || !pixels.is_aligned() {
+        return;
+    }
+    // SAFETY: native callers provide n initialized pixels, borrowed only for this call.
+    show_image(
+        unsafe { std::slice::from_raw_parts(pixels, n) },
+        width,
+        height,
+        sx,
+        sy,
+    );
+}
+
+pub(crate) fn show_image(pixels: &[u32], width: i32, height: i32, sx: f64, sy: f64) -> bool {
+    if !gl::is_current() || gl::pixel_count(width, height) != Some(pixels.len()) {
+        return false;
+    }
     glPushAttrib(1048575);
     glDisable(2929);
     glDisable(2896);
@@ -1457,12 +1474,13 @@ pub unsafe extern "C" fn show_pixels(pixels: *mut u32, width: i32, height: i32, 
     glLoadIdentity();
     glRasterPos2d(-1.0, if sy < 0.0 { 1.0 } else { -1.0 });
     glPixelZoom(sx as f32, sy as f32);
-    glDrawPixels(width, height, 6408, 5121, pixels as *mut c_void);
+    let shown = gl::draw_pixels(width, height, pixels);
     glPopMatrix();
     glMatrixMode(5889);
     glPopMatrix();
     glMatrixMode(5888);
     glPopAttrib();
+    shown
 }
 
 /// # Safety
@@ -1475,10 +1493,10 @@ pub unsafe extern "C" fn render_effects(
     sky: *mut Sky,
     rebuilt: bool,
 ) {
-    let width = app.width;
-    let height = app.height;
-    let mode = app.mode;
-    let limit = if app.image_output {
+    let width = app().width.get();
+    let height = app().height.get();
+    let mode = app().mode.get();
+    let limit = if app().image_output.get() {
         8192 * 8192
     } else {
         16777216
@@ -1487,30 +1505,29 @@ pub unsafe extern "C" fn render_effects(
         return;
     }
     let n = (width as usize) * (height as usize);
-    let mut proj = [0.0; 16];
-    let mut model = [0.0; 16];
-    glGetDoublev(2983, proj.as_mut_ptr());
-    glGetDoublev(2982, model.as_mut_ptr());
+    let proj = gl::projection();
+    let model = gl::modelview();
     if proj[0] == 0.0 || proj[5] == 0.0 {
         return;
     }
     let sky = &*sky;
-    let mut shade = None;
-    let mut shadow = 0.0;
-    if sky.casts && mode != R_HAND && mode != R_GLASS && app.view != FRAME_VIEW {
-        if rebuilt || app.rc != cached_context || dot3(cached_sun, sky.key) < 0.9999999 {
+    // The frame retains its own map through both passes. Invalidation during
+    // a nested redraw only removes the cache's copy of the reference.
+    let cached = if sky.casts && mode != R_HAND && mode != R_GLASS && app().view.get() != FRAME_VIEW
+    {
+        Some(frame_shadow(camera, sky.key, rebuilt))
+    } else {
+        if rebuilt {
             effects_reset();
-            cached_sun = sky.key;
-            cached_context = app.rc;
-            sun_map(plan(), camera, sky.key, false, &raw mut sun_cache);
         }
-        // SAFETY: sun_map sized the heights. The cache is only replaced on this
-        // thread, after both passes below have finished with it.
-        shade = Some(SunShade::new(&*(&raw const sun_cache)));
-        shadow = num(o, c"shadowIntensity".as_ptr().cast_mut());
-    } else if rebuilt {
-        effects_reset();
-    }
+        None
+    };
+    let shade = cached.as_ref().map(|entry| entry.map.shade());
+    let shadow = if shade.is_some() {
+        num(o, c"shadowIntensity".as_ptr().cast_mut())
+    } else {
+        0.
+    };
     let ortho = orthographic_view();
     let lines: DrawingEdges = drawing_edges(mode, o);
     let (light, dark) = if mode == R_DUO {
@@ -1547,7 +1564,7 @@ pub unsafe extern "C" fn render_effects(
         cue: num(o, c"depthOpacity".as_ptr().cast_mut()),
         start: num(o, c"depthStart".as_ptr().cast_mut()),
         end: num(o, c"depthEnd".as_ptr().cast_mut()),
-        edge: if app.feature_list != 0 && !app.feature_limited {
+        edge: if app().feature_list.get() != 0 && !app().feature_limited.get() {
             0.0
         } else {
             lines.alpha
@@ -1584,18 +1601,22 @@ pub unsafe extern "C" fn render_effects(
         zero_buffer::<f32>(n),
         zero_buffer::<u32>(if in_place { 0 } else { n }),
     ) else {
-        if app.printing {
+        if app().printing.get() {
             effects_reset();
         }
-        if app.image_output {
-            app.image_failed = true;
+        if app().image_output.get() {
+            app().image_failed.set(true);
         }
         return;
     };
-    // SAFETY: both formats use four bytes per pixel, so rows need no padding and
-    // each buffer holds exactly the width * height values OpenGL writes.
-    glReadPixels(0, 0, width, height, 6408, 5121, pixels.as_mut_ptr().cast());
-    glReadPixels(0, 0, width, height, 6402, 5126, depth.as_mut_ptr().cast());
+    if !gl::read_color(0, 0, width, height, &mut pixels)
+        || !gl::read_depth(0, 0, width, height, &mut depth)
+    {
+        if app().image_output.get() {
+            app().image_failed.set(true);
+        }
+        return;
+    }
     let workers = effect_workers(&f);
     // SAFETY: the caller keeps the sky and its picture alive during this call,
     // and nothing here changes them.
@@ -1604,10 +1625,10 @@ pub unsafe extern "C" fn render_effects(
     if f.focus <= 0.0 {
         f.focus = depth[(height as usize / 2) * width as usize + width as usize / 2] as f64;
         if f.focus > FAR_LIMIT || f.focus < 1.0 {
-            f.focus = if app.view == WALK_VIEW {
+            f.focus = if app().view.get() == WALK_VIEW {
                 120.0
             } else {
-                app.distance
+                app().distance.get()
             };
         }
     }
@@ -1629,8 +1650,8 @@ pub unsafe extern "C" fn render_effects(
         filter_pass(frame, &table, workers, &mut dest);
         &mut dest
     };
-    show_pixels(shown.as_mut_ptr(), width, height, 1.0, 1.0);
-    if app.printing {
+    show_image(shown, width, height, 1.0, 1.0);
+    if app().printing.get() {
         effects_reset();
     }
 }

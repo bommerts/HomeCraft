@@ -1,3 +1,4 @@
+use crate::gl::{self, fixed::*};
 use crate::*;
 use std::mem::transmute;
 fn turn(p: V3, yaw: f64) -> V3 {
@@ -184,8 +185,7 @@ struct Hand {
     pub ray: V3,
     pub target: V3,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Default)]
 struct Viewer {
     pub module: *mut c_void,
     get: Option<GetProc>,
@@ -207,28 +207,58 @@ struct Viewer {
     pub running: i32,
     pub focused: bool,
     pub input: bool,
-    pub in_frame: bool,
 }
 impl Viewer {
-    fn runtime(&self) -> &Runtime {
+    fn runtime(&self) -> Runtime {
         self.xr
-            .as_ref()
             .expect("OpenXR functions loaded before session setup")
     }
-    fn graphics(&self) -> &Graphics {
-        self.gl
-            .as_ref()
-            .expect("OpenGL functions loaded before eye setup")
+    fn graphics(&self) -> Graphics {
+        self.gl.expect("OpenGL functions loaded before eye setup")
     }
 }
 
-static mut vr: Viewer = unsafe { zeroed::<Viewer>() };
-unsafe fn transform(pose: XrPosef) -> HeadView {
-    let q = pose.orientation;
-    view_from_pose(vr.origin, location(pose.position), [q.x, q.y, q.z, q.w])
+// A driver or Windows can call back into the desktop while an eye is
+// being submitted. Move the viewer out for the entire operation. A nested
+// tick cannot submit a second frame, and a nested stop cannot unload the
+// module until the outermost call has returned.
+use std::cell::Cell;
+thread_local! {
+    static VIEWER: Cell<Option<Viewer>> = Cell::new(Some(Viewer::default()));
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static STOP_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
-unsafe fn initial_pose() {
+struct ViewerLease(Viewer, EditorGuard);
+
+impl ViewerLease {
+    fn take() -> Option<Self> {
+        VIEWER
+            .take()
+            .map(|viewer| Self(viewer, EditorGuard::enter()))
+    }
+}
+
+impl Drop for ViewerLease {
+    fn drop(&mut self) {
+        if STOP_PENDING.replace(false) {
+            // SAFETY: only a live lease can own a loaded table. No call
+            // through it remains on the stack when the lease is returned.
+            unsafe {
+                stop_session(&mut self.0);
+            }
+        }
+        STOP_PENDING.set(false);
+        VIEWER.set(Some(std::mem::take(&mut self.0)));
+    }
+}
+
+fn transform(origin: HeadOrigin, pose: XrPosef) -> HeadView {
+    let q = pose.orientation;
+    view_from_pose(origin, location(pose.position), [q.x, q.y, q.z, q.w])
+}
+
+unsafe fn initial_pose(vr: &mut Viewer) {
     vr.origin = HeadOrigin {
         base: V3 {
             x: 0.0f64,
@@ -237,7 +267,7 @@ unsafe fn initial_pose() {
         },
         yaw: 0.0f64,
     };
-    if app.view == WALK_VIEW {
+    if app().view.get() == WALK_VIEW {
         let height: f64 = number(
             camera_defaults(plan()),
             c"eyeHeight".as_ptr().cast_mut(),
@@ -245,19 +275,19 @@ unsafe fn initial_pose() {
         );
         vr.origin = HeadOrigin {
             base: V3 {
-                x: app.target.x,
-                y: app.eye - height,
-                z: app.target.y,
+                x: app().target.get().x,
+                y: app().eye.get() - height,
+                z: app().target.get().y,
             },
-            yaw: app.yaw,
+            yaw: app().yaw.get(),
         };
-    } else if app.faces.n != 0 {
-        let mut room: *mut Room = app.faces.room;
+    } else if app().faces.get().n != 0 {
+        let mut room: *mut Room = app().faces.get().room;
         {
             let mut i: i32 = 1;
-            while i < app.faces.n {
-                if (*app.faces.room.offset(i as isize)).area > (*room).area {
-                    room = app.faces.room.offset(i as isize);
+            while i < app().faces.get().n {
+                if (*app().faces.get().room.offset(i as isize)).area > (*room).area {
+                    room = app().faces.get().room.offset(i as isize);
                 }
                 i += 1;
             }
@@ -274,7 +304,7 @@ unsafe fn initial_pose() {
     vr.origin.base.y += vr.lift;
 }
 
-unsafe fn load_runtime() -> bool {
+unsafe fn load_runtime(vr: &mut Viewer) -> bool {
     vr.module = LoadLibraryExW(
         wide_ptr!("openxr_loader.dll"),
         null_mut::<c_void>(),
@@ -393,7 +423,7 @@ unsafe fn load_runtime() -> bool {
     return true;
 }
 
-unsafe fn runtime_instance() -> bool {
+unsafe fn runtime_instance(vr: &mut Viewer) -> bool {
     let mut extension: *mut i8 = c"XR_KHR_opengl_enable".as_ptr().cast_mut();
     let mut info: XrInstanceCreateInfo = XrInstanceCreateInfo {
         type_: XR_TYPE_INSTANCE_CREATE_INFO,
@@ -435,7 +465,7 @@ fn valid_gl_address(p: *mut c_void) -> bool {
     (4..usize::MAX).contains(&(p as usize))
 }
 
-unsafe fn graphics(resolve: Resolve) -> bool {
+unsafe fn graphics(vr: &mut Viewer, resolve: Resolve) -> bool {
     let mut req: XrGraphicsRequirementsOpenGLKHR = XrGraphicsRequirementsOpenGLKHR {
         type_: XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR,
         ..Default::default()
@@ -443,29 +473,13 @@ unsafe fn graphics(resolve: Resolve) -> bool {
     if (vr.runtime().GetOpenGLGraphicsRequirementsKHR)(vr.instance, vr.system, &raw mut req) < 0 {
         return false;
     }
-    if (if !app.rc.is_null() {
-        wglMakeCurrent(app.dc, app.rc)
-    } else {
-        (init_gl(GetDC(app.gl), false) as i32)
-    }) == 0
-    {
-        if app.rc.is_null() {
-            release_gl();
-        }
+    if !gl::bind_window() {
         return false;
     }
-    let version: *mut i8 = glGetString(7938u32) as *mut i8;
-    let mut major: u32 = 0u32;
-    let mut minor: u32 = 0u32;
-    if (version.is_null()
-        || sscanf(
-            version,
-            c"%u.%u".as_ptr().cast_mut(),
-            &raw mut major,
-            &raw mut minor,
-        ) != 2
-        || (((major as u64) << 48) | ((minor as u64) << 32)) < req.minApiVersionSupported)
-    {
+    let Some((major, minor)) = gl::version() else {
+        return false;
+    };
+    if ((u64::from(major) << 48) | (u64::from(minor) << 32)) < req.minApiVersionSupported {
         return false;
     }
     vr.gl = Graphics::load(|name| {
@@ -479,8 +493,8 @@ unsafe fn graphics(resolve: Resolve) -> bool {
     let mut binding: XrGraphicsBindingOpenGLWin32KHR = XrGraphicsBindingOpenGLWin32KHR {
         type_: XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR,
         next: null_mut::<c_void>(),
-        hDC: app.dc,
-        hGLRC: app.rc,
+        hDC: app().dc.get(),
+        hGLRC: app().rc.get(),
     };
     let mut info: XrSessionCreateInfo = XrSessionCreateInfo {
         type_: XR_TYPE_SESSION_CREATE_INFO,
@@ -509,11 +523,11 @@ unsafe fn graphics(resolve: Resolve) -> bool {
             60.0f64,
         );
     }
-    initial_pose();
+    initial_pose(vr);
     return true;
 }
 
-unsafe fn init_eyes() -> bool {
+unsafe fn init_eyes(vr: &mut Viewer) -> bool {
     let mut views: [XrViewConfigurationView; 2] = [
         XrViewConfigurationView {
             type_: XR_TYPE_VIEW_CONFIGURATION_VIEW,
@@ -538,7 +552,6 @@ unsafe fn init_eyes() -> bool {
         return false;
     }
     let mut formats: [i64; 128] = [0; 128];
-    let mut format: i64 = 0i64;
     if ((vr.runtime().EnumerateSwapchainFormats)(
         vr.session,
         (((size_of::<[i64; 128]>() / size_of::<i64>()) as i32) as u32),
@@ -549,128 +562,101 @@ unsafe fn init_eyes() -> bool {
     {
         return false;
     }
-    {
-        let mut i: u32 = 0u32;
-        while i < count {
-            if formats[i as usize] == (SRGB8_ALPHA8 as i64)
-                || (format == 0 && formats[i as usize] == 32856i64)
-            {
-                format = formats[i as usize];
-            }
-            i += 1;
-        }
-    }
-    if format == 0 {
+    let formats = &formats[..count as usize];
+    let format = if formats.contains(&(SRGB8_ALPHA8 as i64)) {
+        SRGB8_ALPHA8 as i64
+    } else if formats.contains(&32856) {
+        32856
+    } else {
         return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let eye: *mut Eye = (&raw mut vr.eyes as *mut Eye).offset(i as isize);
-                (*eye).width = clamp(
-                    views[i as usize].recommendedImageRectWidth as f64,
-                    1.0f64,
-                    4096.0f64,
-                ) as i32;
-                (*eye).height = clamp(
-                    views[i as usize].recommendedImageRectHeight as f64,
-                    1.0f64,
-                    4096.0f64,
-                ) as i32;
-                let mut info: XrSwapchainCreateInfo = XrSwapchainCreateInfo {
-                    type_: XR_TYPE_SWAPCHAIN_CREATE_INFO,
-                    next: null_mut::<c_void>(),
-                    createFlags: 0u64,
-                    usageFlags: 1u64,
-                    format: format,
-                    sampleCount: 1u32,
-                    width: (*eye).width as u32,
-                    height: (*eye).height as u32,
-                    faceCount: 1u32,
-                    arraySize: 1u32,
-                    mipCount: 1u32,
-                };
-                if (vr.runtime().CreateSwapchain)(vr.session, &raw mut info, &raw mut (*eye).chain)
-                    < 0
-                {
-                    return false;
-                }
-                {
-                    let mut j: i32 = 0;
-                    while (j
-                        < ((size_of::<[XrSwapchainImageOpenGLKHR; 16]>()
-                            / size_of::<XrSwapchainImageOpenGLKHR>())
-                            as i32))
-                    {
-                        (*eye).images[j as usize].type_ = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
-                        j += 1;
-                    }
-                }
-                if ((vr.runtime().EnumerateSwapchainImages)(
-                    (*eye).chain,
-                    (((size_of::<[XrSwapchainImageOpenGLKHR; 16]>()
-                        / size_of::<XrSwapchainImageOpenGLKHR>()) as i32)
-                        as u32),
-                    &raw mut (*eye).count,
-                    (&raw mut (*eye).images as *mut XrSwapchainImageOpenGLKHR)
-                        as *mut XrSwapchainImageBaseHeader,
-                ) < 0
-                    || (*eye).count == 0
-                    || (*eye).count
-                        > (((size_of::<[XrSwapchainImageOpenGLKHR; 16]>()
-                            / size_of::<XrSwapchainImageOpenGLKHR>())
-                            as i32) as u32))
-                {
-                    return false;
-                }
-                (vr.graphics().GenFramebuffers)(1, &raw mut (*eye).buffer);
-                (vr.graphics().GenRenderbuffers)(1, &raw mut (*eye).depth);
-                if (*eye).depth == 0 || (*eye).buffer == 0 {
-                    return false;
-                }
-                (vr.graphics().BindRenderbuffer)(RB as u32, (*eye).depth);
-                (vr.graphics().RenderbufferStorage)(
-                    RB as u32,
-                    DEPTH24 as u32,
-                    (*eye).width,
-                    (*eye).height,
-                );
-                (vr.graphics().BindRenderbuffer)(RB as u32, 0u32);
-                (vr.graphics().BindFramebuffer)(FB as u32, (*eye).buffer);
-                (vr.graphics().FramebufferRenderbuffer)(
-                    FB as u32,
-                    DEPTH as u32,
-                    RB as u32,
-                    (*eye).depth,
-                );
-                (vr.graphics().BindFramebuffer)(FB as u32, 0u32);
-            }
-            i += 1;
+    };
+    let xr = vr.runtime();
+    let gl = vr.graphics();
+    for (eye, view) in vr.eyes.iter_mut().zip(views) {
+        eye.width = view.recommendedImageRectWidth.clamp(1, 4096) as i32;
+        eye.height = view.recommendedImageRectHeight.clamp(1, 4096) as i32;
+        let mut info = XrSwapchainCreateInfo {
+            type_: XR_TYPE_SWAPCHAIN_CREATE_INFO,
+            next: null_mut(),
+            createFlags: 0,
+            usageFlags: 1,
+            format,
+            sampleCount: 1,
+            width: eye.width as u32,
+            height: eye.height as u32,
+            faceCount: 1,
+            arraySize: 1,
+            mipCount: 1,
+        };
+        if (xr.CreateSwapchain)(vr.session, &raw mut info, &raw mut eye.chain) < 0 {
+            return false;
         }
+        for image in &mut eye.images {
+            image.type_ = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
+        }
+        if (xr.EnumerateSwapchainImages)(
+            eye.chain,
+            eye.images.len() as u32,
+            &raw mut eye.count,
+            eye.images.as_mut_ptr().cast(),
+        ) < 0
+            || !(1..=eye.images.len()).contains(&(eye.count as usize))
+        {
+            return false;
+        }
+        (gl.GenFramebuffers)(1, &raw mut eye.buffer);
+        (gl.GenRenderbuffers)(1, &raw mut eye.depth);
+        if eye.depth == 0 || eye.buffer == 0 {
+            return false;
+        }
+        (gl.BindRenderbuffer)(RB as u32, eye.depth);
+        (gl.RenderbufferStorage)(RB as u32, DEPTH24 as u32, eye.width, eye.height);
+        (gl.BindRenderbuffer)(RB as u32, 0);
+        (gl.BindFramebuffer)(FB as u32, eye.buffer);
+        (gl.FramebufferRenderbuffer)(FB as u32, DEPTH as u32, RB as u32, eye.depth);
+        (gl.BindFramebuffer)(FB as u32, 0);
     }
-    return true;
+    true
 }
 
 const HAND_PATH: [*mut i8; 2] = [
     c"/user/hand/left".as_ptr().cast_mut(),
     c"/user/hand/right".as_ptr().cast_mut(),
 ];
-unsafe fn action(dest: *mut *mut c_void, type_: i32, name: *mut i8, label: *mut i8) -> bool {
-    let mut paths: [u64; 2] = [vr.hands[0].path, vr.hands[1].path];
-    let mut info: XrActionCreateInfo = XrActionCreateInfo {
-        type_: XR_TYPE_ACTION_CREATE_INFO,
-        actionType: type_,
-        countSubactionPaths: 2u32,
-        subactionPaths: &raw mut paths as *mut u64,
-        ..Default::default()
+fn write_name(dest: &mut [i8], name: &std::ffi::CStr) -> bool {
+    let bytes = name.to_bytes_with_nul();
+    let Some(dest) = dest.get_mut(..bytes.len()) else {
+        return false;
     };
-    strcpy(&raw mut info.actionName as *mut i8, name);
-    strcpy(&raw mut info.localizedActionName as *mut i8, label);
-    return (vr.runtime().CreateAction)(vr.actions, &raw mut info, dest) >= 0;
+    for (unit, byte) in dest.iter_mut().zip(bytes) {
+        *unit = *byte as i8;
+    }
+    true
 }
 
-unsafe fn suggest(profile: *mut i8, trigger: *mut i8, grip: *mut i8) -> bool {
+unsafe fn action(
+    vr: &Viewer,
+    kind: i32,
+    name: &std::ffi::CStr,
+    label: &std::ffi::CStr,
+) -> Option<*mut c_void> {
+    let mut paths = vr.hands.map(|hand| hand.path);
+    let mut info = XrActionCreateInfo {
+        type_: XR_TYPE_ACTION_CREATE_INFO,
+        actionType: kind,
+        countSubactionPaths: paths.len() as u32,
+        subactionPaths: paths.as_mut_ptr(),
+        ..Default::default()
+    };
+    if !write_name(&mut info.actionName, name) || !write_name(&mut info.localizedActionName, label)
+    {
+        return None;
+    }
+    let mut result = null_mut();
+    ((vr.runtime().CreateAction)(vr.actions, &raw mut info, &raw mut result) >= 0).then_some(result)
+}
+
+unsafe fn suggest(vr: &Viewer, profile: *mut i8, trigger: *mut i8, grip: *mut i8) -> bool {
     let mut path: u64 = 0;
     if (vr.runtime().StringToPath)(vr.instance, profile, &raw mut path) < 0 {
         return false;
@@ -723,7 +709,7 @@ unsafe fn suggest(profile: *mut i8, trigger: *mut i8, grip: *mut i8) -> bool {
     return (vr.runtime().SuggestInteractionProfileBindings)(vr.instance, &raw mut info) >= 0;
 }
 
-unsafe fn controllers() -> bool {
+unsafe fn controllers(vr: &mut Viewer) -> bool {
     let mut info: XrActionSetCreateInfo = XrActionSetCreateInfo {
         type_: XR_TYPE_ACTION_SET_CREATE_INFO,
         next: null_mut::<c_void>(),
@@ -758,83 +744,53 @@ unsafe fn controllers() -> bool {
             i += 1;
         }
     }
-    if !action(
-        &raw mut vr.aim,
-        XR_ACTION_TYPE_POSE_INPUT,
-        c"aim".as_ptr().cast_mut(),
-        c"Point".as_ptr().cast_mut(),
-    ) || !action(
-        &raw mut vr.select,
-        XR_ACTION_TYPE_BOOLEAN_INPUT,
-        c"teleport".as_ptr().cast_mut(),
-        c"Teleport".as_ptr().cast_mut(),
-    ) || !action(
-        &raw mut vr.squeeze,
-        XR_ACTION_TYPE_BOOLEAN_INPUT,
-        c"turn".as_ptr().cast_mut(),
-        c"Turn".as_ptr().cast_mut(),
-    ) {
+    let Some(aim) = action(vr, XR_ACTION_TYPE_POSE_INPUT, c"aim", c"Point") else {
         return false;
+    };
+    let Some(select) = action(vr, XR_ACTION_TYPE_BOOLEAN_INPUT, c"teleport", c"Teleport") else {
+        return false;
+    };
+    let Some(squeeze) = action(vr, XR_ACTION_TYPE_BOOLEAN_INPUT, c"turn", c"Turn") else {
+        return false;
+    };
+    vr.aim = aim;
+    vr.select = select;
+    vr.squeeze = squeeze;
+    let mut ok = false;
+    for (profile, trigger, grip) in [
+        (
+            c"/interaction_profiles/khr/simple_controller",
+            c"select/click",
+            None,
+        ),
+        (
+            c"/interaction_profiles/oculus/touch_controller",
+            c"trigger/value",
+            Some(c"squeeze/value"),
+        ),
+        (
+            c"/interaction_profiles/valve/index_controller",
+            c"trigger/click",
+            Some(c"squeeze/value"),
+        ),
+        (
+            c"/interaction_profiles/microsoft/motion_controller",
+            c"trigger/value",
+            Some(c"squeeze/click"),
+        ),
+        (
+            c"/interaction_profiles/htc/vive_controller",
+            c"trigger/click",
+            Some(c"squeeze/click"),
+        ),
+    ] {
+        ok |= suggest(
+            vr,
+            profile.as_ptr().cast_mut(),
+            trigger.as_ptr().cast_mut(),
+            grip.map_or(null_mut(), |name| name.as_ptr().cast_mut()),
+        );
     }
-    let mut ok: bool = suggest(
-        c"/interaction_profiles/khr/simple_controller"
-            .as_ptr()
-            .cast_mut(),
-        c"select/click".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
-    {
-        let place = &raw mut ok;
-        *place = ((*place as i32)
-            | (suggest(
-                c"/interaction_profiles/oculus/touch_controller"
-                    .as_ptr()
-                    .cast_mut(),
-                c"trigger/value".as_ptr().cast_mut(),
-                c"squeeze/value".as_ptr().cast_mut(),
-            ) as i32))
-            != 0;
-        *place
-    };
-    {
-        let place = &raw mut ok;
-        *place = ((*place as i32)
-            | (suggest(
-                c"/interaction_profiles/valve/index_controller"
-                    .as_ptr()
-                    .cast_mut(),
-                c"trigger/click".as_ptr().cast_mut(),
-                c"squeeze/value".as_ptr().cast_mut(),
-            ) as i32))
-            != 0;
-        *place
-    };
-    {
-        let place = &raw mut ok;
-        *place = ((*place as i32)
-            | (suggest(
-                c"/interaction_profiles/microsoft/motion_controller"
-                    .as_ptr()
-                    .cast_mut(),
-                c"trigger/value".as_ptr().cast_mut(),
-                c"squeeze/click".as_ptr().cast_mut(),
-            ) as i32))
-            != 0;
-        *place
-    };
-    {
-        let place = &raw mut ok;
-        *place = ((*place as i32)
-            | (suggest(
-                c"/interaction_profiles/htc/vive_controller"
-                    .as_ptr()
-                    .cast_mut(),
-                c"trigger/click".as_ptr().cast_mut(),
-                c"squeeze/click".as_ptr().cast_mut(),
-            ) as i32))
-            != 0;
-        *place
-    };
     if !ok {
         return false;
     }
@@ -871,18 +827,18 @@ unsafe fn controllers() -> bool {
     return (vr.runtime().AttachSessionActionSets)(vr.session, &raw mut set) >= 0;
 }
 
-unsafe fn pressed(hand: *mut Hand, act: *mut c_void) -> i32 {
+unsafe fn pressed(xr: &Runtime, session: *mut c_void, path: u64, act: *mut c_void) -> i32 {
     let mut info: XrActionStateGetInfo = XrActionStateGetInfo {
         type_: XR_TYPE_ACTION_STATE_GET_INFO,
         next: null_mut::<c_void>(),
         action: act,
-        subactionPath: (*hand).path,
+        subactionPath: path,
     };
     let mut button: XrActionStateBoolean = XrActionStateBoolean {
         type_: XR_TYPE_ACTION_STATE_BOOLEAN,
         ..Default::default()
     };
-    if (vr.runtime().GetActionStateBoolean)(vr.session, &raw mut info, &raw mut button) < 0
+    if (xr.GetActionStateBoolean)(session, &raw mut info, &raw mut button) < 0
         || button.isActive == 0
     {
         return -1i32;
@@ -890,7 +846,7 @@ unsafe fn pressed(hand: *mut Hand, act: *mut c_void) -> i32 {
     return (button.currentState != 0u32) as i32;
 }
 
-unsafe fn poll_hands(time: i64, head: V3) {
+unsafe fn poll_hands(vr: &mut Viewer, time: i64, head: V3) {
     let mut set: XrActiveActionSet = XrActiveActionSet {
         actionSet: vr.actions,
         subactionPath: 0u64,
@@ -904,135 +860,120 @@ unsafe fn poll_hands(time: i64, head: V3) {
     let active: bool = ((vr.focused as i32) != 0
         && (vr.input as i32) != 0
         && (vr.runtime().SyncActions)(vr.session, &raw mut sync) == 0);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < 2 {
+    let xr = vr.runtime();
+    for (i, hand) in vr.hands.iter_mut().enumerate() {
+        let squeeze: i32 = if (active as i32) != 0 {
+            pressed(&xr, vr.session, hand.path, vr.squeeze)
+        } else {
+            (-1i32)
+        };
+        if squeeze == 1 && !hand.turning {
+            head_turn(
+                &raw mut vr.origin,
+                head,
+                if i != 0 {
+                    ((-3.141592653589793f64) / 4.0f64)
+                } else {
+                    (3.141592653589793f64 / 4.0f64)
+                },
+            );
+        }
+        hand.turning = squeeze == 1;
+        let select: i32 = if (active as i32) != 0 {
+            pressed(&xr, vr.session, hand.path, vr.select)
+        } else {
+            (-1i32)
+        };
+        if select == 0 && (hand.selecting as i32) != 0 && (hand.valid as i32) != 0 {
+            let mut target: V3 = hand.target;
+            target.y += vr.lift;
+            head_teleport(&raw mut vr.origin, head, target);
+        }
+        hand.selecting = select == 1;
+        hand.valid = false;
+        hand.ray = V3::default();
+        if !hand.selecting {
             {
-                let hand: *mut Hand = (&raw mut vr.hands as *mut Hand).offset(i as isize);
-                let squeeze: i32 = if (active as i32) != 0 {
-                    pressed(hand, vr.squeeze)
-                } else {
-                    (-1i32)
-                };
-                if squeeze == 1 && !(*hand).turning {
-                    head_turn(
-                        &raw mut vr.origin,
-                        head,
-                        if i != 0 {
-                            ((-3.141592653589793f64) / 4.0f64)
-                        } else {
-                            (3.141592653589793f64 / 4.0f64)
-                        },
-                    );
-                }
-                (*hand).turning = squeeze == 1;
-                let select: i32 = if (active as i32) != 0 {
-                    pressed(hand, vr.select)
-                } else {
-                    (-1i32)
-                };
-                if select == 0 && ((*hand).selecting as i32) != 0 && ((*hand).valid as i32) != 0 {
-                    let mut target: V3 = (*hand).target;
-                    target.y += vr.lift;
-                    head_teleport(&raw mut vr.origin, head, target);
-                }
-                (*hand).selecting = select == 1;
-                (*hand).valid = false;
-                (*hand).ray = V3::default();
-                if !(*hand).selecting {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut info: XrActionStateGetInfo = XrActionStateGetInfo {
-                    type_: XR_TYPE_ACTION_STATE_GET_INFO,
-                    next: null_mut::<c_void>(),
-                    action: vr.aim,
-                    subactionPath: (*hand).path,
-                };
-                let mut aim: XrActionStatePose = XrActionStatePose {
-                    type_: XR_TYPE_ACTION_STATE_POSE,
-                    ..Default::default()
-                };
-                let mut pos: XrSpaceLocation = XrSpaceLocation {
-                    type_: XR_TYPE_SPACE_LOCATION,
-                    ..Default::default()
-                };
-                if (vr.runtime().GetActionStatePose)(vr.session, &raw mut info, &raw mut aim) < 0
-                    || aim.isActive == 0
-                    || (vr.runtime().LocateSpace)((*hand).space, vr.world, time, &raw mut pos) < 0
-                    || (pos.locationFlags & 3u64) != 3u64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let view: HeadView = transform(pos.pose);
-                (*hand).ray = view.eye;
-                (*hand).valid = walk_surface(view.eye, view.forward, &raw mut (*hand).target);
-                if !(*hand).valid {
-                    (*hand).target = plus(view.eye, times(view.forward, 160.0f64));
-                }
+                continue;
             }
-            i += 1;
+        }
+        let mut info: XrActionStateGetInfo = XrActionStateGetInfo {
+            type_: XR_TYPE_ACTION_STATE_GET_INFO,
+            next: null_mut::<c_void>(),
+            action: vr.aim,
+            subactionPath: hand.path,
+        };
+        let mut aim: XrActionStatePose = XrActionStatePose {
+            type_: XR_TYPE_ACTION_STATE_POSE,
+            ..Default::default()
+        };
+        let mut pos: XrSpaceLocation = XrSpaceLocation {
+            type_: XR_TYPE_SPACE_LOCATION,
+            ..Default::default()
+        };
+        if (xr.GetActionStatePose)(vr.session, &raw mut info, &raw mut aim) < 0
+            || aim.isActive == 0
+            || (xr.LocateSpace)(hand.space, vr.world, time, &raw mut pos) < 0
+            || (pos.locationFlags & 3u64) != 3u64
+        {
+            {
+                continue;
+            }
+        }
+        let view: HeadView = transform(vr.origin, pos.pose);
+        hand.ray = view.eye;
+        hand.valid = walk_surface(view.eye, view.forward, &raw mut hand.target);
+        if !hand.valid {
+            hand.target = plus(view.eye, times(view.forward, 160.0f64));
         }
     }
 }
 
-unsafe fn marker() {
+unsafe fn marker(vr: &Viewer) {
     glPushAttrib(((8192 | 4) | 1) as u32);
     glDisable(2896u32);
     glDisable(3553u32);
     glLineWidth(2.0f32);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < 2 {
+    for hand in &vr.hands {
+        if !hand.selecting || dot3(hand.ray, hand.ray) < 0.001f64 {
             {
-                let hand: *mut Hand = (&raw mut vr.hands as *mut Hand).offset(i as isize);
-                if !(*hand).selecting || dot3((*hand).ray, (*hand).ray) < 0.001f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let p: V3 = (*hand).target;
-                if (*hand).valid {
-                    glColor3ub(36u8, 190u8, 255u8);
-                } else {
-                    glColor3ub(220u8, 220u8, 220u8);
-                }
-                glBegin(1u32);
-                glVertex3d((*hand).ray.x, (*hand).ray.y, (*hand).ray.z);
-                glVertex3d(p.x, p.y, p.z);
-                glEnd();
-                if (*hand).valid {
-                    glBegin(2u32);
-                    {
-                        let mut j: i32 = 0;
-                        while j < 40 {
-                            glVertex3d(
-                                p.x + 9.0f64 * cos((3.141592653589793f64 * (j as f64)) / 20.0f64),
-                                p.y + 0.5f64,
-                                p.z + 9.0f64 * sin((3.141592653589793f64 * (j as f64)) / 20.0f64),
-                            );
-                            j += 1;
-                        }
-                    }
-                    glEnd();
+                continue;
+            }
+        }
+        let p: V3 = hand.target;
+        if hand.valid {
+            glColor3ub(36u8, 190u8, 255u8);
+        } else {
+            glColor3ub(220u8, 220u8, 220u8);
+        }
+        glBegin(1u32);
+        glVertex3d(hand.ray.x, hand.ray.y, hand.ray.z);
+        glVertex3d(p.x, p.y, p.z);
+        glEnd();
+        if hand.valid {
+            glBegin(2u32);
+            {
+                let mut j: i32 = 0;
+                while j < 40 {
+                    glVertex3d(
+                        p.x + 9.0f64 * cos((3.141592653589793f64 * (j as f64)) / 20.0f64),
+                        p.y + 0.5f64,
+                        p.z + 9.0f64 * sin((3.141592653589793f64 * (j as f64)) / 20.0f64),
+                    );
+                    j += 1;
                 }
             }
-            i += 1;
+            glEnd();
         }
     }
     glPopAttrib();
 }
 
 unsafe fn submit_eye(
-    eye: *mut Eye,
-    view: *mut XrView,
-    projection: *mut XrCompositionLayerProjectionView,
+    vr: &Viewer,
+    eye: &Eye,
+    view: &XrView,
+    projection: &mut XrCompositionLayerProjectionView,
 ) -> bool {
     let mut image: u32 = 0;
     let mut acquire: XrSwapchainImageAcquireInfo = XrSwapchainImageAcquireInfo {
@@ -1048,76 +989,63 @@ unsafe fn submit_eye(
         type_: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO,
         ..Default::default()
     };
-    if (vr.runtime().AcquireSwapchainImage)((*eye).chain, &raw mut acquire, &raw mut image) < 0
-        || (vr.runtime().WaitSwapchainImage)((*eye).chain, &raw mut wait) != 0
+    if (vr.runtime().AcquireSwapchainImage)(eye.chain, &raw mut acquire, &raw mut image) < 0
+        || (vr.runtime().WaitSwapchainImage)(eye.chain, &raw mut wait) != 0
     {
         return false;
     }
-    (vr.graphics().BindFramebuffer)(FB as u32, (*eye).buffer);
-    if image < (*eye).count {
+    (vr.graphics().BindFramebuffer)(FB as u32, eye.buffer);
+    if image < eye.count {
         (vr.graphics().FramebufferTexture2D)(
             FB as u32,
             COLOR0 as u32,
             3553u32,
-            (*eye).images[image as usize].image,
+            eye.images[image as usize].image,
             0,
         );
     }
-    let ok: bool = (image < (*eye).count
+    let ok: bool = (image < eye.count
         && (vr.graphics().CheckFramebufferStatus)(FB as u32) == (COMPLETE as u32));
     if ok {
-        let mut head: HeadView = transform((*view).pose);
-        head.left = tan((*view).fov.angleLeft as f64);
-        head.right = tan((*view).fov.angleRight as f64);
-        head.top = tan((*view).fov.angleUp as f64);
-        head.down = tan((*view).fov.angleDown as f64);
-        head.width = (*eye).width;
-        head.height = (*eye).height;
+        let mut head: HeadView = transform(vr.origin, view.pose);
+        head.left = tan(view.fov.angleLeft as f64);
+        head.right = tan(view.fov.angleRight as f64);
+        head.top = tan(view.fov.angleUp as f64);
+        head.down = tan(view.fov.angleDown as f64);
+        head.width = eye.width;
+        head.height = eye.height;
         render_head(&raw mut head);
-        marker();
+        marker(vr);
         glFlush();
-        (*projection) = XrCompositionLayerProjectionView {
+        *projection = XrCompositionLayerProjectionView {
             type_: XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
             next: null_mut::<c_void>(),
-            pose: (*view).pose,
-            fov: (*view).fov,
+            pose: view.pose,
+            fov: view.fov,
             ..Default::default()
         };
-        (*projection).subImage.swapchain = (*eye).chain;
-        (*projection).subImage.imageRect.extent = XrExtent2Di {
-            width: (*eye).width,
-            height: (*eye).height,
+        projection.subImage.swapchain = eye.chain;
+        projection.subImage.imageRect.extent = XrExtent2Di {
+            width: eye.width,
+            height: eye.height,
         };
     }
     (vr.graphics().FramebufferTexture2D)(FB as u32, COLOR0 as u32, 3553u32, 0u32, 0);
     (vr.graphics().BindFramebuffer)(FB as u32, 0u32);
-    return ((vr.runtime().ReleaseSwapchainImage)((*eye).chain, &raw mut release) >= 0
+    return ((vr.runtime().ReleaseSwapchainImage)(eye.chain, &raw mut release) >= 0
         && (ok as i32) != 0);
 }
 
-unsafe fn cancel_gestures() {
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let hand: *mut Hand = (&raw mut vr.hands as *mut Hand).offset(i as isize);
-                (*hand).turning = {
-                    let value = {
-                        let value = false;
-                        (*hand).valid = value;
-                        value
-                    };
-                    (*hand).selecting = value;
-                    value
-                };
-                (*hand).ray = V3::default();
-            }
-            i += 1;
-        }
+fn cancel_gestures(vr: &mut Viewer) {
+    for hand in &mut vr.hands {
+        hand.valid = false;
+        hand.selecting = false;
+        hand.turning = false;
+        hand.ray = V3::default();
     }
 }
 
-unsafe fn stereo_frame() -> bool {
+unsafe fn stereo_frame(vr: &mut Viewer) -> bool {
     let mut state: XrFrameState = XrFrameState {
         type_: XR_TYPE_FRAME_STATE,
         ..Default::default()
@@ -1137,24 +1065,7 @@ unsafe fn stereo_frame() -> bool {
     }
     let mut projection: [XrCompositionLayerProjectionView; 2] =
         [XrCompositionLayerProjectionView::default(); 2];
-    let mut layer: XrCompositionLayerProjection = XrCompositionLayerProjection {
-        type_: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
-        next: null_mut::<c_void>(),
-        layerFlags: 0u64,
-        space: vr.world,
-        viewCount: 2u32,
-        views: &raw mut projection as *mut XrCompositionLayerProjectionView,
-    };
-    let mut layers: [*mut XrCompositionLayerBaseHeader; 1] =
-        [&raw mut layer as *mut XrCompositionLayerBaseHeader];
-    let mut end: XrFrameEndInfo = XrFrameEndInfo {
-        type_: XR_TYPE_FRAME_END_INFO,
-        next: null_mut::<c_void>(),
-        displayTime: state.predictedDisplayTime,
-        environmentBlendMode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
-        layerCount: 0u32,
-        layers: &raw mut layers as *mut *mut XrCompositionLayerBaseHeader,
-    };
+    let mut submitted = false;
     let mut ok: bool = true;
     if state.shouldRender != 0 {
         let mut views: [XrView; 2] = [
@@ -1196,60 +1107,79 @@ unsafe fn stereo_frame() -> bool {
                 ),
                 0.5f64,
             );
-            poll_hands(state.predictedDisplayTime, head);
-            ok = (submit_eye(
-                (&raw mut vr.eyes as *mut Eye).offset(0isize),
-                (&raw mut views as *mut XrView).offset(0isize),
-                (&raw mut projection as *mut XrCompositionLayerProjectionView).offset(0isize),
-            ) as i32)
-                != 0
-                && (submit_eye(
-                    (&raw mut vr.eyes as *mut Eye).offset(1isize),
-                    (&raw mut views as *mut XrView).offset(1isize),
-                    (&raw mut projection as *mut XrCompositionLayerProjectionView).offset(1isize),
-                ) as i32)
-                    != 0;
+            poll_hands(vr, state.predictedDisplayTime, head);
+            ok = vr
+                .eyes
+                .iter()
+                .zip(&views)
+                .zip(&mut projection)
+                .all(|((eye, view), output)| submit_eye(vr, eye, view, output));
             if ok {
-                end.layerCount = 1u32;
+                submitted = true;
             }
         }
     }
-    if end.layerCount == 0 {
-        cancel_gestures();
+    if !submitted {
+        cancel_gestures(vr);
     }
+    let mut layer: XrCompositionLayerProjection = XrCompositionLayerProjection {
+        type_: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
+        next: null_mut::<c_void>(),
+        layerFlags: 0u64,
+        space: vr.world,
+        viewCount: 2u32,
+        views: &raw mut projection as *mut XrCompositionLayerProjectionView,
+    };
+    let mut layers: [*mut XrCompositionLayerBaseHeader; 1] =
+        [&raw mut layer as *mut XrCompositionLayerBaseHeader];
+    let mut end: XrFrameEndInfo = XrFrameEndInfo {
+        type_: XR_TYPE_FRAME_END_INFO,
+        next: null_mut::<c_void>(),
+        displayTime: state.predictedDisplayTime,
+        environmentBlendMode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
+        layerCount: u32::from(submitted),
+        layers: &raw mut layers as *mut *mut XrCompositionLayerBaseHeader,
+    };
     return ((vr.runtime().EndFrame)(vr.session, &raw mut end) >= 0 && (ok as i32) != 0);
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn vr_active() -> bool {
-    return !vr.session.is_null();
+pub extern "C" fn vr_active() -> bool {
+    ACTIVE.get()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vr_stop() -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let Some(mut owner) = ViewerLease::take() else {
+        STOP_PENDING.set(true);
+        return true;
+    };
+    stop_session(&mut owner.0)
+}
+
+unsafe fn stop_session(vr: &mut Viewer) -> bool {
+    ACTIVE.set(false);
     if vr.module.is_null() && vr.get.is_none() && vr.session.is_null() {
         return false;
     }
-    if !app.main.is_null() {
-        KillTimer(app.main, 5u64);
+    if !app().main.get().is_null() {
+        KillTimer(app().main.get(), 5u64);
     }
     if vr.running != 0 {
         (vr.runtime().RequestExitSession)(vr.session);
     }
-    if !app.rc.is_null() && wglMakeCurrent(app.dc, app.rc) != 0 {
-        {
-            let mut i: i32 = 0;
-            while i < 2 {
-                {
-                    let eye: *mut Eye = (&raw mut vr.eyes as *mut Eye).offset(i as isize);
-                    if (*eye).buffer != 0 {
-                        (vr.graphics().DeleteFramebuffers)(1, &raw mut (*eye).buffer);
-                    }
-                    if (*eye).depth != 0 {
-                        (vr.graphics().DeleteRenderbuffers)(1, &raw mut (*eye).depth);
-                    }
+    if gl::bind() {
+        if let Some(gl) = vr.gl {
+            for eye in &mut vr.eyes {
+                if eye.buffer != 0 {
+                    (gl.DeleteFramebuffers)(1, &raw mut eye.buffer);
                 }
-                i += 1;
+                if eye.depth != 0 {
+                    (gl.DeleteRenderbuffers)(1, &raw mut eye.depth);
+                }
             }
         }
     }
@@ -1264,9 +1194,9 @@ pub unsafe extern "C" fn vr_stop() -> bool {
     if !vr.module.is_null() {
         FreeLibrary(vr.module);
     }
-    vr = Viewer::default();
-    app.rebuild = true;
-    if !app.main.is_null() {
+    *vr = Viewer::default();
+    app().rebuild.set(true);
+    if !app().main.get().is_null() {
         redraw();
         update_ui();
     }
@@ -1327,11 +1257,17 @@ fn next_session_state(
 
 #[no_mangle]
 pub unsafe extern "C" fn vr_tick() {
-    if vr.session.is_null() || (vr.in_frame as i32) != 0 || (app.printing as i32) != 0 {
+    if !on_editor_thread() || app().printing.get() {
         return;
     }
-    vr.in_frame = true;
-    let mut ok: bool = !app.rc.is_null() && wglMakeCurrent(app.dc, app.rc) != 0;
+    let Some(mut owner) = ViewerLease::take() else {
+        return;
+    };
+    let vr = &mut owner.0;
+    if vr.session.is_null() {
+        return;
+    }
+    let mut ok: bool = gl::bind();
     'cycle1: while ok {
         let mut data: XrEventDataBuffer = XrEventDataBuffer {
             type_: XR_TYPE_EVENT_DATA_BUFFER,
@@ -1342,7 +1278,7 @@ pub unsafe extern "C" fn vr_tick() {
             break 'cycle1;
         }
         if r < 0 || data.type_ == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING {
-            vr_stop();
+            stop_session(vr);
             return;
         }
         if data.type_ != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {
@@ -1369,21 +1305,20 @@ pub unsafe extern "C" fn vr_tick() {
             Some(vr.runtime().EndSession),
         );
         if change == XR_CLOSE {
-            vr_stop();
+            stop_session(vr);
             return;
         }
         vr.focused = event.state == XR_SESSION_STATE_FOCUSED;
         if !vr.focused {
-            cancel_gestures();
+            cancel_gestures(vr);
         }
         ok = change != XR_FAILURE;
     }
     if (ok as i32) != 0 && vr.running != 0 {
-        ok = stereo_frame();
+        ok = stereo_frame(vr);
     }
-    vr.in_frame = false;
     if !ok {
-        vr_stop();
+        stop_session(vr);
         notice(wide_ptr!(
             "The headset stopped displaying the model. Check its connection and OpenXR settings."
         ));
@@ -1392,6 +1327,20 @@ pub unsafe extern "C" fn vr_tick() {
 
 #[no_mangle]
 pub unsafe extern "C" fn vr_connect(
+    runtime: Option<GetProc>,
+    resolve: Option<Resolve>,
+) -> *mut u16 {
+    if !on_editor_thread() {
+        return wide_ptr!("The headset must run on the editor thread.");
+    }
+    let Some(mut owner) = ViewerLease::take() else {
+        return wide_ptr!("A headset session is already open.");
+    };
+    connect_session(&mut owner.0, runtime, resolve)
+}
+
+unsafe fn connect_session(
+    vr: &mut Viewer,
     runtime: Option<GetProc>,
     resolve: Option<Resolve>,
 ) -> *mut u16 {
@@ -1405,37 +1354,41 @@ pub unsafe extern "C" fn vr_connect(
         next: null_mut::<c_void>(),
         formFactor: XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY,
     };
-    if runtime.is_none() || !runtime_instance() {
+    if runtime.is_none() || !runtime_instance(vr) {
         error = wide_ptr!("Start an OpenXR runtime with OpenGL support to use a VR headset.");
     } else if (vr.runtime().GetSystem)(vr.instance, &raw mut info, &raw mut vr.system) < 0 {
         error = wide_ptr!("No VR headset is available. Connect and start your headset.");
-    } else if !resolve.is_some_and(|resolve| graphics(resolve)) || !init_eyes() {
+    } else if !resolve.is_some_and(|resolve| graphics(vr, resolve)) || !init_eyes(vr) {
         error = wide_ptr!("The headset could not use this Windows OpenGL graphics driver.");
     }
     if !error.is_null() {
-        vr_stop();
+        stop_session(vr);
     } else {
-        vr.input = controllers();
+        vr.input = controllers(vr);
+        ACTIVE.set(true);
     }
     return error;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vr_command(cmd: i32) -> bool {
-    if cmd != CAM_VR {
+    if cmd != CAM_VR || !on_editor_thread() {
         return false;
     }
     if vr_stop() {
         return true;
     }
-    let loaded: bool = load_runtime();
-    let mut error: *mut u16 =
-        vr_connect(if loaded { vr.get } else { None }, Some(wglGetProcAddress));
-    if error.is_null() && SetTimer(app.main, 5u64, 10u32, null_mut::<c_void>()) == 0 {
+    let Some(mut owner) = ViewerLease::take() else {
+        return true;
+    };
+    let vr = &mut owner.0;
+    let runtime = if load_runtime(vr) { vr.get } else { None };
+    let mut error = connect_session(vr, runtime, Some(wglGetProcAddress));
+    if error.is_null() && SetTimer(app().main.get(), 5u64, 10u32, None) == 0 {
         error = wide_ptr!("Could not start the headset display.");
     }
     if !error.is_null() {
-        vr_stop();
+        stop_session(vr);
         notice(error);
         return true;
     }
@@ -1443,7 +1396,7 @@ pub unsafe extern "C" fn vr_command(cmd: i32) -> bool {
     nav_reset();
     update_ui();
     SetWindowTextW(
-        app.status,
+        app().status.get(),
         if (vr.input as i32) != 0 {
             wide_ptr!("VR active. Hold the trigger to aim, release to teleport. Squeeze to turn. Esc to exit.")
         } else {
@@ -1456,6 +1409,25 @@ pub unsafe extern "C" fn vr_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_is_exclusive_through_reentrant_driver_calls() {
+        let owner = ViewerLease::take().unwrap();
+        assert!(ViewerLease::take().is_none());
+        STOP_PENDING.set(true);
+        std::mem::drop(owner);
+        assert!(!STOP_PENDING.get());
+        assert!(ViewerLease::take().is_some());
+    }
+
+    #[test]
+    fn action_names_include_the_terminator_or_do_not_change() {
+        let mut name = [42; 4];
+        assert!(!write_name(&mut name, c"turn"));
+        assert_eq!(name, [42; 4]);
+        assert!(write_name(&mut name, c"aim"));
+        assert_eq!(name, [97, 105, 109, 0]);
+    }
 
     #[test]
     fn missing_drivers_do_not_publish_partial_tables() {

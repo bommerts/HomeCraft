@@ -47,7 +47,7 @@ unsafe fn side_kind(p: *mut Json, f: &Faces, i: i32) -> i32 {
         return OUTSIDE;
     }
     return if strcmp(
-        room_kind(app.lib, p, (*room).tag),
+        room_kind(scene_library(), p, (*room).tag),
         c"garage".as_ptr().cast_mut(),
     ) == 0
     {
@@ -2033,13 +2033,13 @@ pub unsafe extern "C" fn slab_volume(p: *mut Json, slab: *mut Json) -> f64 {
 }
 
 unsafe extern "C" fn place_slab(points: *mut Json) {
-    if app.variant == SLAB_CUT && !slab_target(points, null_mut::<Json>()) {
+    if app().variant.get() == SLAB_CUT && !slab_target(points, null_mut::<Json>()) {
         notice(wide_ptr!("Draw the hole inside a slab on this floor."));
         return;
     }
     let o: *mut Json = create(plan(), c"slabs".as_ptr().cast_mut(), level_id());
     put(o, c"pts".as_ptr().cast_mut(), copy(points));
-    if app.variant == SLAB_CUT {
+    if app().variant.get() == SLAB_CUT {
         setbool(o, c"hole".as_ptr().cast_mut(), true);
     } else {
         setnum(o, c"top".as_ptr().cast_mut(), 0.0f64);
@@ -2052,7 +2052,7 @@ unsafe extern "C" fn place_slab(points: *mut Json) {
                 4.0f64,
             ),
         );
-        if app.variant == SLAB_EDGE {
+        if app().variant.get() == SLAB_EDGE {
             let edge: *mut Json = put(o, c"footing".as_ptr().cast_mut(), node(OBJECT));
             setnum(edge, c"width".as_ptr().cast_mut(), 12.0f64);
             setnum(edge, c"depth".as_ptr().cast_mut(), 16.0f64);
@@ -2064,10 +2064,10 @@ unsafe extern "C" fn place_slab(points: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn foundation_click(pos: V) -> bool {
-    if app.variant != ROUND_PIER && app.variant != SQUARE_PAD {
+    if app().variant.get() != ROUND_PIER && app().variant.get() != SQUARE_PAD {
         return false;
     }
-    let round0: bool = app.variant == ROUND_PIER;
+    let round0: bool = app().variant.get() == ROUND_PIER;
     let o: *mut Json = create(plan(), c"piers".as_ptr().cast_mut(), level_id());
     setxy(
         o,
@@ -2134,7 +2134,7 @@ pub unsafe extern "C" fn foundation_switch_allowed(p: *mut Json, next: *mut Json
                 != 0
             && !unclaimed_basement(p).is_null()
         {
-            return  native_prompt( app .main, wide_ptr!("Build on the existing floor below the first floor? Its height will change. Items on it will stay."), wide_ptr!("Build Foundation"),  ((4 | 48) | 256) as u32 ) == 6 ;
+            return  native_prompt( app().main.get(), wide_ptr!("Build on the existing floor below the first floor? Its height will change. Items on it will stay."), wide_ptr!("Build Foundation"),  ((4 | 48) | 256) as u32 ) == 6 ;
         }
         return true;
     }
@@ -2142,7 +2142,7 @@ pub unsafe extern "C" fn foundation_switch_allowed(p: *mut Json, next: *mut Json
         return true;
     }
     return native_prompt(
-        app.main,
+        app().main.get(),
         wide_ptr!("Switching to a slab removes the foundation floor and its contents. Continue?"),
         wide_ptr!("Build Foundation"),
         ((4 | 48) | 256) as u32,
@@ -2460,7 +2460,7 @@ unsafe fn foundation_options(build: bool) {
                     let mut i: i32 = 0;
                     while i < count(levels) {
                         if at(levels, i) == l {
-                            app.level = i;
+                            app().level.set(i);
                         }
                         i += 1;
                     }
@@ -2501,7 +2501,7 @@ pub unsafe extern "C" fn delete_foundation(erase_selected: bool) {
         })
     };
     if native_prompt(
-        app.main,
+        app().main.get(),
         message,
         wide_ptr!("Delete Foundation"),
         ((4 | 48) | 256) as u32,
@@ -2520,8 +2520,8 @@ pub unsafe extern "C" fn delete_foundation(erase_selected: bool) {
     clear_entity_bindings(p, f);
     let ok: bool = apply_foundation(p, opts);
     drop(opts);
-    if (ok as i32) != 0 && (has_floor as i32) != 0 && app.level > 0 {
-        app.level -= 1;
+    if (ok as i32) != 0 && (has_floor as i32) != 0 && app().level.get() > 0 {
+        app().level.update(|old| old - (1));
     }
     changed(ok);
 }
@@ -2564,7 +2564,7 @@ pub unsafe extern "C" fn foundation_command(cmd: i32) -> bool {
                 {
                     let mut i: i32 = 0;
                     while i < count(levels) {
-                        if at(levels, i) == l && app.level != i {
+                        if at(levels, i) == l && app().level.get() != i {
                             change_floor(i);
                         }
                         i += 1;

@@ -159,10 +159,6 @@ impl<'a> Source<'a> {
         })
     }
 
-    fn raw(self) -> *mut DxfFile {
-        (self.file as *const DxfFile).cast_mut()
-    }
-
     fn len(self) -> usize {
         self.items.len()
     }
@@ -186,18 +182,6 @@ impl<'a> Source<'a> {
     fn copy_layer(self, index: i32) -> Option<Doc> {
         // SAFETY: guaranteed by `from_raw`. `copy` only reads the layer.
         unsafe { Doc::from_raw(copy(at(self.file.layers, index))) }
-    }
-}
-
-/// Scale and name of a drawing unit.
-///
-/// # Safety
-/// `unit` must point to an entry of the reader's unit table.
-unsafe fn unit_of(unit: *mut DxfUnit) -> (f64, &'static CStr) {
-    // SAFETY: guaranteed by the caller. The table names are static text.
-    unsafe {
-        let unit = *unit;
-        (unit.scale, raw_text(unit.id).unwrap_or(c""))
     }
 }
 
@@ -591,15 +575,12 @@ struct Drawing<'a> {
 impl<'a> Drawing<'a> {
     fn new(src: Source<'a>, options: PlanRef<'a>) -> Self {
         let units = options.text(c"units");
-        // SAFETY: both functions return an entry of the static unit table.
-        // dxf_unit only reads the name and dxf_guess only reads the file.
-        let (scale, unit_id) = unsafe {
-            unit_of(if units.is_empty() {
-                dxf_guess(src.raw())
-            } else {
-                dxf_unit(cptr(units))
-            })
+        let unit = if units.is_empty() {
+            guess_unit(src.file)
+        } else {
+            drawing_unit(units)
         };
+        let (scale, unit_id) = (unit.scale, unit.id.text());
         let hidden = options.field(c"hidden");
         let convert = options.field(c"convert");
         let mode: Vec<i32> = (0..src.layers.count())
@@ -1435,7 +1416,7 @@ unsafe fn apply_drawing(src: Source, name: &CStr, options: PlanRef, interactive:
     if interactive && imported {
         let mut i = 0;
         while i < count(levels) {
-            if at(levels, i) == target && i != app.level {
+            if at(levels, i) == target && i != app().level.get() {
                 change_floor(i);
             }
             i += 1;
@@ -1698,7 +1679,7 @@ unsafe extern "C" fn dxf_preview(
 unsafe fn drawing_defaults(src: Source, mut layers: Out) -> Doc {
     let mut options = Doc::new(OBJECT);
     let mut o = options.edit();
-    o.set_text(c"units", unit_of(dxf_guess(src.raw())).1);
+    o.set_text(c"units", guess_unit(src.file).id.text());
     o.set_str(c"levelId", raw_text(level_id()));
     o.set_text(c"mode", c"group");
     let beside = drawing_bounds(plan(), level_id()).valid;
@@ -1743,11 +1724,8 @@ fn contents_summary(file: &DxfFile, layers: i32) -> CString {
     limited_text(text, 255)
 }
 
-/// Unit choices, marking the unit the file declares or the importer guesses.
-///
-/// # Safety
-/// `file` must be a drawing from the DXF reader.
-unsafe fn unit_choices(file: *mut DxfFile) -> CString {
+/// Mark the unit declared by the drawing or estimated from its dimensions.
+fn unit_choices(file: &DxfFile) -> CString {
     const NAMES: [&str; 6] = [
         "Inches",
         "Feet",
@@ -1756,20 +1734,17 @@ unsafe fn unit_choices(file: *mut DxfFile) -> CString {
         "Meters",
         "Yards",
     ];
-    let guess = dxf_guess(file);
-    let table: *mut DxfUnit = (&raw mut dxf_units).cast();
+    let guess = guess_unit(file);
     let mut text = Vec::with_capacity(128);
-    for (i, unit_name) in NAMES.iter().enumerate() {
-        let entry = table.wrapping_add(i);
-        let unit = *entry;
+    for (i, (unit, unit_name)) in dxf_units.iter().zip(NAMES).enumerate() {
         if i != 0 {
             text.push(b'|');
         }
-        text.extend_from_slice(raw_text(unit.id).unwrap_or(c"").to_bytes());
+        text.extend_from_slice(unit.id.text().to_bytes());
         text.push(b'=');
         text.extend_from_slice(unit_name.as_bytes());
-        if entry == guess {
-            let note: &[u8] = if (*file).units == unit.code {
+        if core::ptr::eq(unit, guess) {
+            let note: &[u8] = if file.units == unit.code {
                 b" (file units)"
             } else {
                 b" (estimated)"
@@ -1829,7 +1804,7 @@ pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
     let mut layers = Doc::new(ARRAY);
     let options = drawing_defaults(src, layers.edit());
     let summary = contents_summary(src.file, layers.view().count());
-    let unit_labels = unit_choices(file);
+    let unit_labels = unit_choices(src.file);
     let name_ptr: *mut i8 = name.as_mut_ptr().cast();
     let mut f: [Setting; 13] = [
         Setting {
@@ -1948,7 +1923,7 @@ pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
         target: options.as_ptr(),
         fields: f.as_mut_ptr(),
         count: f.len() as i32,
-        owner: app.main,
+        owner: app().main.get(),
         ..Default::default()
     };
     ui.on_edit = Some(choose_layers);

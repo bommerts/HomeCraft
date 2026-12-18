@@ -1,10 +1,11 @@
 use crate::*;
-static mut palette: PlanPalette = unsafe {
-    PlanPalette {
-        line: ((((10u8 as i32) | (((100u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
-        ..zeroed()
-    }
-};
+thread_local! {
+    static PALETTE: std::cell::Cell<PlanPalette> = std::cell::Cell::new(PlanPalette {
+        line: 0xff640a,
+        ..Default::default()
+    });
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct MarqueeEntry {
@@ -345,10 +346,10 @@ unsafe fn display_color(d: *mut Draw, mut ink: u32) -> u32 {
     if ink == 4294967295u32 || ((*d).overlay as i32) != 0 {
         return ink;
     }
-    if app.monochrome {
+    if app().monochrome.get() {
         ink = grayscale(ink);
     }
-    return plan_ink(ink, &raw mut palette);
+    palette_ink(ink, &PALETTE.get())
 }
 
 fn px(x: f64) -> i32 {
@@ -669,7 +670,7 @@ unsafe fn path(
             hit_score(d, 0.0);
         }
         let tolerance = clamp(
-            number(app.prefs, c"snapRadius".as_ptr().cast_mut(), 12.0),
+            number(app().prefs.get(), c"snapRadius".as_ptr().cast_mut(), 12.0),
             1.0,
             80.0,
         )
@@ -708,13 +709,13 @@ unsafe fn path(
     ink = display_color(d, ink);
     fill = display_color(d, fill);
     if ((*d).selected as i32) != 0 && fill != 4294967295u32 {
-        fill = blend_color(fill, palette.fill, palette.fill_alpha);
+        fill = blend_color(fill, PALETTE.get().fill, PALETTE.get().fill_alpha);
     }
     let mut pen: *mut c_void = null_mut::<c_void>();
-    if !app.printing && (*d).icon_scale == 0.0 {
+    if !app().printing.get() && (*d).icon_scale == 0.0 {
         width = ui_px(width);
     }
-    if (app.thin_lines as i32) != 0 && !app.printing {
+    if (app().thin_lines.get() as i32) != 0 && !app().printing.get() {
         width = 1;
     }
     if (1..=4).contains(&(*d).dash) && !(*d).selected {
@@ -732,7 +733,7 @@ unsafe fn path(
         };
         let mut pattern = LENGTHS[(*d).dash as usize];
         let count0 = if (*d).dash == 3 { 4 } else { 2 };
-        if !app.printing {
+        if !app().printing.get() {
             for n in &mut pattern[..count0] {
                 *n = ui_px(*n as i32) as u32;
             }
@@ -758,7 +759,7 @@ unsafe fn path(
                 width
             },
             if ((*d).selected as i32) != 0 {
-                palette.line
+                PALETTE.get().line
             } else {
                 ink
             },
@@ -917,12 +918,15 @@ unsafe fn aligned_caption(
         ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
         s,
     );
-    if !app.printing {
+    if !app().printing.get() {
         size = ui_px(size);
     }
     let a: tagPOINT = pixel(add(
         at0,
-        rotate(v(0.0f64, (-size as f64) / (2.0f64 * app.zoom)), angle),
+        rotate(
+            v(0.0f64, (-size as f64) / (2.0f64 * app().zoom.get())),
+            angle,
+        ),
     ));
     let rotation: i32 =
         round(((-fmod(angle, 2.0f64 * 3.141592653589793f64)) * 1800.0f64) / 3.141592653589793f64)
@@ -939,7 +943,11 @@ unsafe fn aligned_caption(
         1u32,
         0u32,
         0u32,
-        (if (app.printing as i32) != 0 { 4 } else { 5 }) as u32,
+        (if (app().printing.get() as i32) != 0 {
+            4
+        } else {
+            5
+        }) as u32,
         0u32,
         wide_ptr!("Segoe UI"),
     );
@@ -958,8 +966,8 @@ unsafe fn aligned_caption(
                 FrameLabelBox {
                     center: at0,
                     axis: rotate(v(1.0f64, 0.0f64), angle),
-                    half_width: ((measure.cx as f64) * 0.5f64) / app.zoom + 1.5f64,
-                    half_height: ((measure.cy as f64) * 0.5f64) / app.zoom + 1.5f64,
+                    half_width: ((measure.cx as f64) * 0.5f64) / app().zoom.get() + 1.5f64,
+                    half_height: ((measure.cy as f64) * 0.5f64) / app().zoom.get() + 1.5f64,
                     wall: false,
                 },
             );
@@ -968,7 +976,7 @@ unsafe fn aligned_caption(
     SetTextColor(
         (*d).dc,
         if ((*d).selected as i32) != 0 {
-            palette.line
+            PALETTE.get().line
         } else {
             display_color(d, ink)
         },
@@ -978,7 +986,7 @@ unsafe fn aligned_caption(
     let mut bg: u32 = 0u32;
     if fill {
         previous = SetBkMode((*d).dc, 2);
-        bg = SetBkColor((*d).dc, palette.background);
+        bg = SetBkColor((*d).dc, PALETTE.get().background);
     }
     TextOutW(
         (*d).dc,
@@ -1077,32 +1085,53 @@ unsafe fn owner_layer(d: *mut Draw, o: *mut Json, layer: *mut i8) {
             && !o.is_null()
             && ((!get(o, c"wallId".as_ptr().cast_mut()).is_null()
                 && !find_id(
-                    get(app.clipboard, c"walls".as_ptr().cast_mut()),
+                    get(app().clipboard.get(), c"walls".as_ptr().cast_mut()),
                     text(o, c"wallId".as_ptr().cast_mut()),
                 )
                 .is_null())
                 || (!get(o, c"a".as_ptr().cast_mut()).is_null()
                     && !get(o, c"thickness".as_ptr().cast_mut()).is_null()
-                    && !find_id(get(app.clipboard, c"walls".as_ptr().cast_mut()), id(o))
-                        .is_null())
+                    && !find_id(
+                        get(app().clipboard.get(), c"walls".as_ptr().cast_mut()),
+                        id(o),
+                    )
+                    .is_null())
                 || (!get(o, c"elecWall".as_ptr().cast_mut()).is_null()
-                    && !find_id(get(app.clipboard, c"objects".as_ptr().cast_mut()), id(o))
-                        .is_null())
+                    && !find_id(
+                        get(app().clipboard.get(), c"objects".as_ptr().cast_mut()),
+                        id(o),
+                    )
+                    .is_null())
                 || (!get(o, c"planeId".as_ptr().cast_mut()).is_null()
-                    && (!find_id(get(app.clipboard, c"skylights".as_ptr().cast_mut()), id(o))
-                        .is_null()
-                        || !find_id(get(app.clipboard, c"dormers".as_ptr().cast_mut()), id(o))
-                            .is_null()))
+                    && (!find_id(
+                        get(app().clipboard.get(), c"skylights".as_ptr().cast_mut()),
+                        id(o),
+                    )
+                    .is_null()
+                        || !find_id(
+                            get(app().clipboard.get(), c"dormers".as_ptr().cast_mut()),
+                            id(o),
+                        )
+                        .is_null()))
                 || (!get(o, c"from".as_ptr().cast_mut()).is_null()
                     && !get(o, c"to".as_ptr().cast_mut()).is_null()
-                    && !find_id(get(app.clipboard, c"wires".as_ptr().cast_mut()), id(o))
-                        .is_null()
+                    && !find_id(
+                        get(app().clipboard.get(), c"wires".as_ptr().cast_mut()),
+                        id(o),
+                    )
+                    .is_null()
                     && !flag(
-                        get(app.clipboard, c"externalDevices".as_ptr().cast_mut()),
+                        get(
+                            app().clipboard.get(),
+                            c"externalDevices".as_ptr().cast_mut(),
+                        ),
                         text(o, c"from".as_ptr().cast_mut()),
                     )
                     && !flag(
-                        get(app.clipboard, c"externalDevices".as_ptr().cast_mut()),
+                        get(
+                            app().clipboard.get(),
+                            c"externalDevices".as_ptr().cast_mut(),
+                        ),
                         text(o, c"to".as_ptr().cast_mut()),
                     ))
                 || ((*id(get(o, c"host".as_ptr().cast_mut())) as i32) != 0
@@ -1113,7 +1142,7 @@ unsafe fn owner_layer(d: *mut Draw, o: *mut Json, layer: *mut i8) {
                         != 0));
     }
     (*d).selected = !(*d).selecting
-        && !app.printing
+        && !app().printing.get()
         && ((selected(o) as i32) != 0
             || ((flag(o, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
                 && (is(
@@ -1303,7 +1332,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
         pub type_: *mut i8,
         pub form: *mut i8,
     }
-    static mut shapes: [PlanRecord498; 7] = [
+    const shapes: &[PlanRecord498; 7] = &[
         PlanRecord498 {
             key: c"deciduous".as_ptr().cast_mut(),
             type_: c"deciduous-tree".as_ptr().cast_mut(),
@@ -2098,7 +2127,7 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
             while i < count(parts) {
                 {
                     let sub0: *mut Json = at(parts, i);
-                    opening_plan(d, sub0, w, definition(app.lib, sub0));
+                    opening_plan(d, sub0, w, definition(scene_library(), sub0));
                     if i != 0 {
                         let x: f64 = num(sub0, c"offset".as_ptr().cast_mut())
                             - num(sub0, c"width".as_ptr().cast_mut()) * 0.5f64;
@@ -2128,9 +2157,9 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
         c"window".as_ptr().cast_mut(),
     );
     let side: i32 = opening_side(
-        app.lib,
+        scene_library(),
         plan(),
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         w,
         o,
         null_mut::<i32>(),
@@ -2465,7 +2494,7 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
 }
 
 unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
-    let mut def: *mut Json = definition(app.lib, o);
+    let mut def: *mut Json = definition(scene_library(), o);
     let variant: *mut Json = item_variant(def, o);
     let mut prims: *mut Json = get(variant, c"symbol".as_ptr().cast_mut());
     let plant: *mut Json = get(def, c"plant".as_ptr().cast_mut());
@@ -2789,7 +2818,7 @@ unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
     }
     let s: *mut Json = l.style;
     let ink: u32 = if (temporary as i32) != 0 {
-        palette.line
+        PALETTE.get().line
     } else {
         rgb(color(text(s, c"color".as_ptr().cast_mut()), 2236702u32))
     };
@@ -2993,7 +3022,9 @@ unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
 }
 
 unsafe fn shape(d: *mut Draw, o: *mut Json) {
-    if (app.printing as i32) != 0 && (flag(o, c"construction".as_ptr().cast_mut()) as i32) != 0 {
+    if (app().printing.get() as i32) != 0
+        && (flag(o, c"construction".as_ptr().cast_mut()) as i32) != 0
+    {
         return;
     }
     let exact: bool = !(*d).writer.is_null() && (dxf_shape((*d).writer, o) as i32) != 0;
@@ -3055,10 +3086,10 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
                 screen(*q.offset(0isize)),
                 screen(*q.offset(1isize)),
                 screen(*q.offset(3isize)),
-                app.monochrome,
+                app().monochrome.get(),
             ) {
                 if (*d).selected {
-                    path(d, q, n, true, palette.line, 4294967295u32, 2);
+                    path(d, q, n, true, PALETTE.get().line, 4294967295u32, 2);
                 }
                 free(q as *mut c_void);
                 return;
@@ -3096,12 +3127,15 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
         {
             let u: V = unit(sub(*q.offset(1isize), *q.offset(0isize)));
             let p: V = if !(*d).dc.is_null() {
-                app.center
+                app().center.get()
             } else {
                 (*d).test
             };
             let c: V = add(*q.offset(0isize), mul(u, dot(sub(p, *q.offset(0isize)), u)));
-            let e: V = mul(u, ((app.width + app.height + 64) as f64) / app.zoom);
+            let e: V = mul(
+                u,
+                ((app().width.get() + app().height.get() + 64) as f64) / app().zoom.get(),
+            );
             (*q.offset(0isize)) = sub(c, e);
             (*q.offset(1isize)) = add(c, e);
         }
@@ -3216,27 +3250,31 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
 }
 
 unsafe fn arc_overlay(d: *mut Draw, draft: *mut Json) {
-    let track: *mut Json = app.arc_track;
+    let track: *mut Json = app().arc_track.get();
     let pts: *mut Json = get(draft, c"pts".as_ptr().cast_mut());
     let mode: i32 = cad_arc_mode();
     let n: i32 = count(track);
     let center: bool = mode == CAD_ARC_CENTER || mode == CAD_ARC_ABOUT;
     let freehand: bool =
-        mode == CAD_ARC_FREE && !flag(app.tool_options, c"clicks".as_ptr().cast_mut());
+        mode == CAD_ARC_FREE && !flag(app().tool_options.get(), c"clicks".as_ptr().cast_mut());
     let a: V = xy(at(track, 0));
-    let b: V = if n > 1 { xy(at(track, 1)) } else { app.end };
+    let b: V = if n > 1 {
+        xy(at(track, 1))
+    } else {
+        app().end.get()
+    };
     let mut r: f64 = 0.0f64;
     (*d).dash = 1;
     if n == 1 || ((freehand as i32) != 0 && draft.is_null()) {
-        segment(d, a, app.end, palette.line, 1);
-        if (center as i32) != 0 && (mode != CAD_ARC_ABOUT || app.drag == DRAG_CAD) {
-            r = dist(a, app.end);
+        segment(d, a, app().end.get(), PALETTE.get().line, 1);
+        if (center as i32) != 0 && (mode != CAD_ARC_ABOUT || app().drag.get() == DRAG_CAD) {
+            r = dist(a, app().end.get());
             if r > 0.05f64 {
-                disk_plan(d, a, r, palette.line, 4294967295u32, 1);
+                disk_plan(d, a, r, PALETTE.get().line, 4294967295u32, 1);
             }
         }
     } else if !freehand && ((center as i32) != 0 || mode == CAD_ARC_TANGENT || draft.is_null()) {
-        segment(d, a, b, palette.line, 1);
+        segment(d, a, b, PALETTE.get().line, 1);
     }
     (*d).dash = 0;
     if !draft.is_null() {
@@ -3253,7 +3291,12 @@ unsafe fn arc_overlay(d: *mut Draw, draft: *mut Json) {
         }
     }
     if r > 0.05f64
-        && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0
+        && (option(
+            app().prefs.get(),
+            c"temporaryDimensions".as_ptr().cast_mut(),
+            true,
+        ) as i32)
+            != 0
     {
         let mut size: [i8; 64] = [0; 64];
         let mut label: [i8; 72] = [0; 72];
@@ -3266,10 +3309,10 @@ unsafe fn arc_overlay(d: *mut Draw, draft: *mut Json) {
         );
         styled_caption(
             d,
-            add(app.end, v(0.0f64, (-15i32 as f64) / tool_zoom())),
+            add(app().end.get(), v(0.0f64, (-15i32 as f64) / tool_zoom())),
             &raw mut label as *mut i8,
             12,
-            palette.line,
+            PALETTE.get().line,
             0.0f64,
             true,
             false,
@@ -3279,10 +3322,10 @@ unsafe fn arc_overlay(d: *mut Draw, draft: *mut Json) {
 }
 
 unsafe fn cad_overlay(d: *mut Draw) {
-    let a: V = app.start;
-    let b: V = app.end;
+    let a: V = app().start.get();
+    let b: V = app().end.get();
     let draft: *mut Json = cad_draft();
-    if app.variant == ARC_TOOL {
+    if app().variant.get() == ARC_TOOL {
         arc_overlay(d, draft);
     }
     if !draft.is_null() {
@@ -3291,17 +3334,22 @@ unsafe fn cad_overlay(d: *mut Draw) {
             &raw mut hex as *mut i8,
             size_of::<[i8; 16]>(),
             c"#%02x%02x%02x".as_ptr().cast_mut(),
-            (((palette.line as u64) & 255u64) as u8) as i32,
-            ((((((palette.line as u16) as i32) >> 8) as u64) & 255u64) as u8) as i32,
-            ((((palette.line >> 16) as u64) & 255u64) as u8) as i32,
+            (((PALETTE.get().line as u64) & 255u64) as u8) as i32,
+            ((((((PALETTE.get().line as u16) as i32) >> 8) as u64) & 255u64) as u8) as i32,
+            ((((PALETTE.get().line >> 16) as u64) & 255u64) as u8) as i32,
         );
         setstr(draft, c"color".as_ptr().cast_mut(), &raw mut hex as *mut i8);
         if flag(draft, c"construction".as_ptr().cast_mut()) {
             unset(draft, c"infinite".as_ptr().cast_mut());
         }
         shape(d, draft);
-        if app.variant != ARC_TOOL
-            && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0
+        if app().variant.get() != ARC_TOOL
+            && (option(
+                app().prefs.get(),
+                c"temporaryDimensions".as_ptr().cast_mut(),
+                true,
+            ) as i32)
+                != 0
         {
             if is(
                 draft,
@@ -3315,7 +3363,7 @@ unsafe fn cad_overlay(d: *mut Draw) {
                     &raw mut diameter as *mut V,
                     2,
                     false,
-                    palette.line,
+                    PALETTE.get().line,
                     4294967295u32,
                     1,
                 );
@@ -3327,7 +3375,7 @@ unsafe fn cad_overlay(d: *mut Draw) {
                     &raw mut caption0 as *mut i8,
                     size_of::<[i8; 80]>(),
                     c"%s %s".as_ptr().cast_mut(),
-                    if app.variant == CAD_CIRCLE_RAD {
+                    if app().variant.get() == CAD_CIRCLE_RAD {
                         c"R".as_ptr().cast_mut()
                     } else {
                         c"\xe2\x8c\x80".as_ptr().cast_mut()
@@ -3339,7 +3387,7 @@ unsafe fn cad_overlay(d: *mut Draw) {
                     mul(add(a, b), 0.5f64),
                     &raw mut caption0 as *mut i8,
                     12,
-                    palette.line,
+                    PALETTE.get().line,
                     0.0f64,
                     true,
                     false,
@@ -3379,16 +3427,16 @@ unsafe fn cad_overlay(d: *mut Draw) {
         }
         drop(draft);
     }
-    if app.variant == ARC_TOOL
+    if app().variant.get() == ARC_TOOL
         && cad_arc_mode() == CAD_ARC_FREE
-        && !flag(app.tool_options, c"clicks".as_ptr().cast_mut())
+        && !flag(app().tool_options.get(), c"clicks".as_ptr().cast_mut())
     {
         return;
     }
-    let track: *mut Json = if !app.sketch.is_null() {
-        app.sketch
+    let track: *mut Json = if !app().sketch.get().is_null() {
+        app().sketch.get()
     } else {
-        app.arc_track
+        app().arc_track.get()
     };
     {
         let mut i: i32 = 0;
@@ -3407,12 +3455,12 @@ unsafe fn cad_overlay(d: *mut Draw) {
                     &raw mut square as *mut V,
                     4,
                     true,
-                    palette.line,
+                    PALETTE.get().line,
                     (if i != 0 {
                         ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
                             | ((255u8 as u32) << 16))
                     } else {
-                        palette.line
+                        PALETTE.get().line
                     }),
                     1,
                 );
@@ -3538,7 +3586,7 @@ unsafe fn text_note(d: *mut Draw, o: *mut Json) {
         );
         free(label as *mut c_void);
     } else if !(*d).dc.is_null() && !(*d).measuring {
-        let height: i32 = px(clamp(b.size * app.zoom, 2.0f64, 1024.0f64));
+        let height: i32 = px(clamp(b.size * app().zoom.get(), 2.0f64, 1024.0f64));
         let angle: i32 = px(((-b.angle) * 1800.0f64) / 3.141592653589793f64);
         let font: *mut c_void = CreateFontW(
             -height,
@@ -3552,7 +3600,11 @@ unsafe fn text_note(d: *mut Draw, o: *mut Json) {
             1u32,
             0u32,
             0u32,
-            (if (app.printing as i32) != 0 { 4 } else { 5 }) as u32,
+            (if (app().printing.get() as i32) != 0 {
+                4
+            } else {
+                5
+            }) as u32,
             0u32,
             wide_ptr!("Segoe UI"),
         );
@@ -3560,7 +3612,7 @@ unsafe fn text_note(d: *mut Draw, o: *mut Json) {
         SetTextColor(
             (*d).dc,
             if ((*d).selected as i32) != 0 {
-                palette.line
+                PALETTE.get().line
             } else {
                 display_color(d, ink)
             },
@@ -3706,7 +3758,7 @@ unsafe fn draw_block(d: *mut Draw, b: *mut Json) {
             &raw mut q as *mut V,
             4,
             true,
-            palette.line,
+            PALETTE.get().line,
             4294967295u32,
             1,
         );
@@ -5028,11 +5080,11 @@ unsafe fn begin_example(
     }
     (*before) = PlanExample {
         save: SaveDC(dc),
-        width: app.width,
-        height: app.height,
-        center: app.center,
-        zoom: app.zoom,
-        colors: palette,
+        width: app().width.get(),
+        height: app().height.get(),
+        center: app().center.get(),
+        zoom: app().zoom.get(),
+        colors: PALETTE.get(),
     };
     if (*before).save == 0 {
         return false;
@@ -5040,30 +5092,30 @@ unsafe fn begin_example(
     IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
     SetViewportOrgEx(dc, r.left, r.top, null_mut::<tagPOINT>());
     SetBkMode(dc, 1);
-    app.width = r.right - r.left;
-    app.height = r.bottom - r.top;
-    app.center = mul(add(box_.lo, box_.hi), 0.5f64);
-    app.zoom = fmin(
-        ((app.width as f64) - 28.0f64) / fmax(1.0f64, box_.hi.x - box_.lo.x),
-        ((app.height as f64) - 28.0f64) / fmax(1.0f64, box_.hi.y - box_.lo.y),
-    );
-    palette = drawing_colors(app.prefs);
+    app().width.set(r.right - r.left);
+    app().height.set(r.bottom - r.top);
+    app().center.set(mul(add(box_.lo, box_.hi), 0.5f64));
+    app().zoom.set(fmin(
+        ((app().width.get() as f64) - 28.0f64) / fmax(1.0f64, box_.hi.x - box_.lo.x),
+        ((app().height.get() as f64) - 28.0f64) / fmax(1.0f64, box_.hi.y - box_.lo.y),
+    ));
+    PALETTE.set(drawing_colors(app().prefs.get()));
     let mut area: tagRECT = tagRECT {
         left: 0,
         top: 0,
-        right: app.width,
-        bottom: app.height,
+        right: app().width.get(),
+        bottom: app().height.get(),
     };
-    theme_fill(dc, &raw mut area, palette.background);
+    theme_fill(dc, &raw mut area, PALETTE.get().background);
     return true;
 }
 
 unsafe fn end_example(before: PlanExample, dc: *mut c_void) {
-    app.width = before.width;
-    app.height = before.height;
-    app.center = before.center;
-    app.zoom = before.zoom;
-    palette = before.colors;
+    app().width.set(before.width);
+    app().height.set(before.height);
+    app().center.set(before.center);
+    app().zoom.set(before.zoom);
+    PALETTE.set(before.colors);
     RestoreDC(dc, before.save);
 }
 
@@ -5088,10 +5140,13 @@ pub unsafe extern "C" fn draw_stair_example(
 }
 
 unsafe fn below_stairs(d: *mut Draw, stairs: *mut Json) {
-    if (*d).dc.is_null() || app.level <= 0 {
+    if (*d).dc.is_null() || app().level.get() <= 0 {
         return;
     }
-    let l: *mut Json = at(get(plan(), c"levels".as_ptr().cast_mut()), app.level - 1);
+    let l: *mut Json = at(
+        get(plan(), c"levels".as_ptr().cast_mut()),
+        app().level.get() - 1,
+    );
     owner(d, null_mut::<Json>());
     {
         let mut i: i32 = 0;
@@ -5116,8 +5171,8 @@ unsafe fn below_stairs(d: *mut Draw, stairs: *mut Json) {
                     let mut layout: StairLayout =
                         stair_layout(plan(), o, None, null_mut::<c_void>());
                     let x: V = mul(add(layout.top[0], layout.top[1]), 0.5f64);
-                    if room_at(&raw mut app.faces, x) < 0
-                        && room_at(&raw mut app.faces, layout.label) < 0
+                    if room_at(app().faces.as_ptr(), x) < 0
+                        && room_at(app().faces.as_ptr(), layout.label) < 0
                     {
                         {
                             i += 1;
@@ -5131,7 +5186,12 @@ unsafe fn below_stairs(d: *mut Draw, stairs: *mut Json) {
         }
     }
     let mut guards: RailList = RailList::default();
-    well_guards(plan(), app.level, &raw mut app.faces, &raw mut guards);
+    well_guards(
+        plan(),
+        app().level.get(),
+        app().faces.as_ptr(),
+        &raw mut guards,
+    );
     plan_rails(d, &raw mut guards, true);
 }
 
@@ -5532,7 +5592,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                             d,
                             pt(r, c"baseA".as_ptr().cast_mut()),
                             pt(r, c"baseB".as_ptr().cast_mut()),
-                            palette.line,
+                            PALETTE.get().line,
                             2,
                         );
                         let center: V = mul(
@@ -5549,7 +5609,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                                 center,
                                 mul(pt(r, c"up".as_ptr().cast_mut()), 14.0f64 / tool_zoom()),
                             ),
-                            palette.line,
+                            PALETTE.get().line,
                             2,
                         );
                     }
@@ -5991,7 +6051,7 @@ unsafe fn duct_hatch(
     let pen: *mut c_void = CreatePen(
         0,
         1,
-        blend_color(palette.background, display_color(d, col), 0.45f64),
+        blend_color(PALETTE.get().background, display_color(d, col), 0.45f64),
     );
     let old: *mut c_void = SelectObject((*d).dc, pen);
     {
@@ -6103,7 +6163,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
         c"duct".as_ptr().cast_mut(),
     );
     let col: u32 = if (preview as i32) != 0 {
-        palette.line
+        PALETTE.get().line
     } else {
         rgb(color(text(info, c"color".as_ptr().cast_mut()), 2254506u32))
     };
@@ -6210,11 +6270,11 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
                         4,
                         true,
                         col,
-                        palette.background,
+                        PALETTE.get().background,
                         1,
                     );
                 } else {
-                    disk_plan(d, at0, radius, col, palette.background, 1);
+                    disk_plan(d, at0, radius, col, PALETTE.get().background, 1);
                 }
                 let k: f64 = if (rect as i32) != 0 {
                     radius
@@ -6312,7 +6372,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
             ),
             &raw mut length0 as *mut i8,
             12,
-            palette.line,
+            PALETTE.get().line,
         );
     }
 }
@@ -6483,9 +6543,9 @@ unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
 
 unsafe fn circuit_overlay(d: *mut Draw) {
     let mut targets: *mut *mut Json = null_mut::<*mut Json>();
-    let n: i32 = circuit_targets(plan(), app.sel, &raw mut targets);
-    let wire: bool = !get(app.sel, c"from".as_ptr().cast_mut()).is_null()
-        && !get(app.sel, c"to".as_ptr().cast_mut()).is_null();
+    let n: i32 = circuit_targets(plan(), app().sel.get(), &raw mut targets);
+    let wire: bool = !get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
+        && !get(app().sel.get(), c"to".as_ptr().cast_mut()).is_null();
     {
         let mut i: i32 = 0;
         'cycle1: while i < n {
@@ -6500,7 +6560,7 @@ unsafe fn circuit_overlay(d: *mut Draw) {
                 let pos: V = device_anchor(o);
                 let radius: f64 = wire_radius(o) + 2.5f64 / fmax(tool_zoom(), 0.05f64);
                 if wire {
-                    disk_plan(d, pos, radius, palette.line, 4294967295u32, 2);
+                    disk_plan(d, pos, radius, PALETTE.get().line, 4294967295u32, 2);
                 } else {
                     let a: tagPOINT = pixel(sub(pos, v(radius, radius)));
                     let b: tagPOINT = pixel(add(pos, v(radius, radius)));
@@ -6539,7 +6599,7 @@ unsafe fn beam_plan(d: *mut Draw, o: *mut Json, preview: bool) {
     let n: V = mul(perp(u), num(o, c"width".as_ptr().cast_mut()) * 0.5f64);
     let mut q: [V; 4] = [add(a, n), add(b, n), sub(b, n), sub(a, n)];
     let col: u32 = (if (preview as i32) != 0 {
-        palette.line
+        PALETTE.get().line
     } else {
         ((((125u8 as i32) | (((89u8 as u16) as i32) << 8)) as u32) | ((58u8 as u32) << 16))
     });
@@ -6744,7 +6804,7 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
                     (*e).sweep
                 };
                 let mut n: i32 = clamp(
-                    ceil(fabs(sweep) * sqrt((*e).radius * app.zoom * 0.5f64)),
+                    ceil(fabs(sweep) * sqrt((*e).radius * app().zoom.get() * 0.5f64)),
                     (if (full as i32) != 0 { 24 } else { 4 }) as f64,
                     256.0f64,
                 ) as i32;
@@ -6785,7 +6845,7 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
             }
             IMPORT_LABEL => {
                 let height: f64 = (*e).height / 0.72f64;
-                if (height * tool_zoom() < 2.5f64 && !app.printing) || height <= 0.0f64 {
+                if (height * tool_zoom() < 2.5f64 && !app().printing.get()) || height <= 0.0f64 {
                     break 'cases1;
                 }
                 let align: u32 = (if (is(
@@ -6920,7 +6980,7 @@ unsafe fn draw_import(d: *mut Draw, o: *mut Json, remaining: *mut i32) -> bool {
             &raw mut q as *mut V,
             4,
             true,
-            palette.line,
+            PALETTE.get().line,
             4294967295u32,
             1,
         );
@@ -6949,7 +7009,7 @@ unsafe fn linework(d: *mut Draw) {
                 if !draw_import(
                     d,
                     o,
-                    (if (app.printing as i32) != 0 {
+                    (if (app().printing.get() as i32) != 0 {
                         null_mut::<i32>()
                     } else {
                         (&raw mut remaining)
@@ -6981,7 +7041,7 @@ unsafe fn linework(d: *mut Draw) {
                         != 0
                 {
                     owner(d, b);
-                    let preview: *mut Json = if !(*d).dc.is_null() && !app.printing {
+                    let preview: *mut Json = if !(*d).dc.is_null() && !app().printing.get() {
                         cad_stretch_preview(b)
                     } else {
                         null_mut::<Json>()
@@ -6995,9 +7055,9 @@ unsafe fn linework(d: *mut Draw) {
     }
     {
         let mut j: i32 = 0;
-        'cycle3: while j < app.faces.n {
+        'cycle3: while j < app().faces.get().n {
             {
-                let t: *mut Json = (*app.faces.room.offset(j as isize)).tag;
+                let t: *mut Json = (*app().faces.get().room.offset(j as isize)).tag;
                 if !is_platform(plan(), t)
                     || !object_visible(plan(), t, c"decks".as_ptr().cast_mut(), false)
                 {
@@ -7007,7 +7067,7 @@ unsafe fn linework(d: *mut Draw) {
                     }
                 }
                 owner(d, t);
-                deck_plan(d, deck_layout(plan(), t, &raw mut app.faces, j));
+                deck_plan(d, deck_layout(plan(), t, app().faces.as_ptr(), j));
             }
             j += 1;
         }
@@ -7178,11 +7238,12 @@ unsafe fn linework(d: *mut Draw) {
                             } else if k == 7 {
                                 dim_plan(d, o, false);
                             } else {
-                                let preview: *mut Json = if !(*d).dc.is_null() && !app.printing {
-                                    cad_stretch_preview(o)
-                                } else {
-                                    null_mut::<Json>()
-                                };
+                                let preview: *mut Json =
+                                    if !(*d).dc.is_null() && !app().printing.get() {
+                                        cad_stretch_preview(o)
+                                    } else {
+                                        null_mut::<Json>()
+                                    };
                                 if k == 8 {
                                     annotation_plan(
                                         d,
@@ -7292,8 +7353,8 @@ unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64,
                 let p: V = screen(mid);
                 if (p.x < 24.0f64
                     || p.y < 12.0f64
-                    || p.x > ((app.width - 24) as f64)
-                    || p.y > ((app.height - 12) as f64))
+                    || p.x > ((app().width.get() - 24) as f64)
+                    || p.y > ((app().height.get() - 12) as f64))
                 {
                     {
                         k += 1;
@@ -7420,7 +7481,7 @@ unsafe fn elevation_mark(d: *mut Draw, p: V, radius: f64, c: u32, reference: boo
         if (reference as i32) != 0 {
             4294967295u32
         } else {
-            palette.background
+            PALETTE.get().background
         },
         if (reference as i32) != 0 { 2 } else { 1 },
     );
@@ -7456,7 +7517,7 @@ unsafe fn modifier_plan(d: *mut Draw, o: *mut Json, q: *mut V, n: i32) {
         true,
         col,
         blend_color(
-            palette.background,
+            PALETTE.get().background,
             col,
             if (hole as i32) != 0 { 0.1f64 } else { 0.06f64 },
         ),
@@ -7464,7 +7525,13 @@ unsafe fn modifier_plan(d: *mut Draw, o: *mut Json, q: *mut V, n: i32) {
     );
     (*d).dash = dash;
     if hole {
-        hatch_polygon(d, q, n, 3, blend_color(palette.background, col, 0.4f64));
+        hatch_polygon(
+            d,
+            q,
+            n,
+            3,
+            blend_color(PALETTE.get().background, col, 0.4f64),
+        );
     } else if ((hill as i32) != 0 || (valley as i32) != 0) && !(*d).dc.is_null() {
         {
             let mut i: i32 = 0;
@@ -7611,7 +7678,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
         let mut fill: u32 = 4294967295u32;
         if !(*d).dc.is_null() && (option(t, c"fill".as_ptr().cast_mut(), true) as i32) != 0 {
             fill = blend_color(
-                palette.background,
+                PALETTE.get().background,
                 rgb(color(text(t, c"fillColor".as_ptr().cast_mut()), 6391611u32)),
                 0.12f64,
             );
@@ -7741,7 +7808,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
                                     closed,
                                     col,
                                     if (closed as i32) != 0 {
-                                        blend_color(palette.background, col, 0.06f64)
+                                        blend_color(PALETTE.get().background, col, 0.06f64)
                                     } else {
                                         4294967295u32
                                     },
@@ -7819,8 +7886,8 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
                     let screen0: V = screen(pos);
                     if (screen0.x < (-100i32 as f64)
                         || screen0.y < (-30i32 as f64)
-                        || screen0.x > ((app.width + 100) as f64)
-                        || screen0.y > ((app.height + 30) as f64))
+                        || screen0.x > ((app().width.get() + 100) as f64)
+                        || screen0.y > ((app().height.get() + 30) as f64))
                     {
                         {
                             i += 1;
@@ -7850,7 +7917,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
             i += 1;
         }
     }
-    if !(*d).dc.is_null() && (selected(t) as i32) != 0 && !cleared && !app.printing {
+    if !(*d).dc.is_null() && (selected(t) as i32) != 0 && !cleared && !app().printing.get() {
         let field: *mut TerrainField = terrain_field(plan());
         let manual: bool =
             (get(t, c"refPoint".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
@@ -7892,9 +7959,9 @@ unsafe fn parcel_clearance(q: *mut V, n: i32, pos: V) -> f64 {
     let mut best: f64 = ring_clearance(raw_slice(q, n), pos, f64::INFINITY);
     {
         let mut i: i32 = 0;
-        'cycle2: while i < app.faces.n {
+        'cycle2: while i < app().faces.get().n {
             {
-                let r: *mut Room = app.faces.room.offset(i as isize);
+                let r: *mut Room = app().faces.get().room.offset(i as isize);
                 if !building_room(plan(), r) {
                     {
                         i += 1;
@@ -8055,7 +8122,7 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
                     ((size_of::<[V; 12]>() / size_of::<V>()) as i32),
                     true,
                     ink,
-                    palette.background,
+                    PALETTE.get().background,
                     1,
                 );
                 if j == n - 1 && !closed {
@@ -8196,12 +8263,12 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
 unsafe fn site_preview_plan(d: *mut Draw, pts: *mut Json) {
     let outline: *mut Json = site_preview(pts);
     let mut q = points(outline);
-    let closed: bool = (site_shape_tool(app.variant) as i32) != 0
-        || app.variant == DRIVE
-        || app.variant == SIDEWALK
-        || app.variant == SITE_PATH
-        || app.variant == SITE_DRIVE_CURVE
-        || app.variant == SITE_WALK_CURVE;
+    let closed: bool = (site_shape_tool(app().variant.get()) as i32) != 0
+        || app().variant.get() == DRIVE
+        || app().variant.get() == SIDEWALK
+        || app().variant.get() == SITE_PATH
+        || app().variant.get() == SITE_DRIVE_CURVE
+        || app().variant.get() == SITE_WALK_CURVE;
     let dash: i32 = (*d).dash;
     (*d).dash = 4;
     path(
@@ -8209,9 +8276,9 @@ unsafe fn site_preview_plan(d: *mut Draw, pts: *mut Json) {
         q.as_mut_ptr(),
         count(outline),
         closed,
-        palette.line,
+        PALETTE.get().line,
         if (closed as i32) != 0 {
-            blend_color(palette.background, palette.line, 0.1f64)
+            blend_color(PALETTE.get().background, PALETTE.get().line, 0.1f64)
         } else {
             4294967295u32
         },
@@ -8326,7 +8393,7 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
                         let w: i32 = px(clamp(tool_zoom() * 2.0f64, 1.0f64, 150.0f64));
                         segment(d, a, b, col, w * 2);
                         if !(*d).dc.is_null() && !(*d).selected {
-                            segment(d, a, b, palette.background, w);
+                            segment(d, a, b, PALETTE.get().background, w);
                         }
                     } else {
                         segment(d, a, b, col, if (chain as i32) != 0 { 1 } else { 2 });
@@ -8447,7 +8514,7 @@ unsafe fn site_plan(d: *mut Draw) {
                                 let ring: *mut Json = site_polygon(o);
                                 let mut q = points(ring);
                                 let base: u32 = plan_color(
-                                    app.lib,
+                                    scene_library(),
                                     plan(),
                                     site_surface(plan(), o),
                                     13289924u32,
@@ -8693,7 +8760,7 @@ unsafe fn locate_living(f: *mut Faces) {
 
 #[no_mangle]
 pub unsafe extern "C" fn living_area(pos: *mut V, area: *mut f64) -> bool {
-    let f: *mut Faces = &raw mut app.faces;
+    let f: *mut Faces = app().faces.as_ptr();
     (*area) = 0.0f64;
     {
         let mut i: i32 = 0;
@@ -8893,7 +8960,7 @@ unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) 
                 }
             }
         } else if !tray {
-            let mut axis: V = rise_axis(r, spec, &raw mut app.faces, false);
+            let mut axis: V = rise_axis(r, spec, app().faces.as_ptr(), false);
             let spacing: f64 = clamp(
                 number(spec, c"cofferSpacing".as_ptr().cast_mut(), 48.0f64),
                 4.0f64,
@@ -8951,7 +9018,7 @@ unsafe fn ceiling_arrow(d: *mut Draw, r: *mut Room, a: V, b: V, head: f64) {
 }
 
 unsafe fn vault_guides(d: *mut Draw, r: *mut Room, spec: *mut Json, vaulted: bool, pitch: *mut i8) {
-    let axis: V = rise_axis(r, spec, &raw mut app.faces, vaulted);
+    let axis: V = rise_axis(r, spec, app().faces.as_ptr(), vaulted);
     let mut u: V = perp(axis);
     if u.x + u.y < 0.0f64 {
         u = mul(u, -1i32 as f64);
@@ -9071,9 +9138,9 @@ unsafe fn ceiling_guides(d: *mut Draw) {
     owner_layer(d, null_mut::<Json>(), c"ceiling-lines".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
-        'cycle1: while i < app.faces.n {
+        'cycle1: while i < app().faces.get().n {
             {
-                let r: *mut Room = app.faces.room.offset(i as isize);
+                let r: *mut Room = app().faces.get().room.offset(i as isize);
                 let spec: *mut Json = get((*r).tag, c"ceiling".as_ptr().cast_mut());
                 if spec.is_null() || (*r).n < 3 {
                     {
@@ -9081,7 +9148,7 @@ unsafe fn ceiling_guides(d: *mut Draw) {
                         continue 'cycle1;
                     }
                 }
-                let kind: *mut i8 = room_kind(app.lib, plan(), (*r).tag);
+                let kind: *mut i8 = room_kind(scene_library(), plan(), (*r).tag);
                 if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
                     || strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
                 {
@@ -9093,7 +9160,7 @@ unsafe fn ceiling_guides(d: *mut Draw) {
                 let mut note: [i8; 128] = [0; 128];
                 let mut height: [i8; 64] = [0; 64];
                 let base: f64 = ceiling_base(
-                    &raw mut app.faces,
+                    app().faces.as_ptr(),
                     i,
                     num(floor_data(), c"height".as_ptr().cast_mut()),
                 );
@@ -9655,7 +9722,7 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
             back = if (visible(plan(), c"rooms".as_ptr().cast_mut(), false) as i32) != 0 {
                 rgb(room_back(tag))
             } else {
-                palette.background
+                PALETTE.get().background
             };
         }
         path(
@@ -9738,7 +9805,7 @@ pub unsafe extern "C" fn move_room_label(tag: *mut Json, target: *mut Json, delt
     {
         let index: i32 = room_index(tag);
         if index >= 0 {
-            let room: *mut Room = app.faces.room.offset(index as isize);
+            let room: *mut Room = app().faces.get().room.offset(index as isize);
             let mut d: Draw = caption_obstacles();
             d.measuring = true;
             room_caption(&raw mut d, room);
@@ -9771,7 +9838,7 @@ pub unsafe extern "C" fn room_label_hit(tag: *mut Json, pos: V) -> bool {
     }
     let mut d: Draw = caption_obstacles();
     d.test = pos;
-    room_caption(&raw mut d, app.faces.room.offset(index as isize));
+    room_caption(&raw mut d, app().faces.get().room.offset(index as isize));
     return d.hit == tag;
 }
 
@@ -9940,7 +10007,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                         }
                     }
                     let mut q: [V; 4] = [V::default(); 4];
-                    footing_corners(p, w, &raw mut app.faces, &raw mut q as *mut V);
+                    footing_corners(p, w, app().faces.as_ptr(), &raw mut q as *mut V);
                     owner(d, w);
                     path(
                         d,
@@ -10481,10 +10548,10 @@ unsafe fn framing_plan(d: *mut Draw) {
         || count(get(p, c"framingMembers".as_ptr().cast_mut())) != 0
     {
         let mut f: HouseFrame = build_frame(p, FRAME_EVERY as u32, false, level_id());
-        let mut current: Timber = zeroed::<Timber>();
-        let active: bool = !app.preview_member.is_null()
-            && (selected(app.preview_member) as i32) != 0
-            && (read_timber(p, app.preview_member, &raw mut current) as i32) != 0;
+        let mut current: Timber = Timber::default();
+        let active: bool = !app().preview_member.get().is_null()
+            && (selected(app().preview_member.get()) as i32) != 0
+            && (read_timber(p, app().preview_member.get(), &raw mut current) as i32) != 0;
         {
             let mut i: i32 = 0;
             'cycle1: while i < f.n {
@@ -10517,7 +10584,7 @@ unsafe fn framing_plan(d: *mut Draw) {
                     owner_layer(
                         d,
                         if (live as i32) != 0 {
-                            app.preview_member
+                            app().preview_member.get()
                         } else {
                             m.source
                         },
@@ -11208,7 +11275,7 @@ unsafe fn molding_paths(d: *mut Draw, include_locked: bool) {
                             let b: V = xy(at(q, (j + 1) % n));
                             if !hidden.is_null() && (*hidden.offset(j as isize) as i32) != 0 {
                                 if (*d).selected {
-                                    dashed(d, a, b, palette.line);
+                                    dashed(d, a, b, PALETTE.get().line);
                                 }
                                 {
                                     j += 1;
@@ -11224,7 +11291,7 @@ unsafe fn molding_paths(d: *mut Draw, include_locked: bool) {
                                 true,
                                 4294967295u32,
                                 blend_color(
-                                    palette.background,
+                                    PALETTE.get().background,
                                     ((((176u8 as i32) | (((138u8 as u16) as i32) << 8)) as u32)
                                         | ((88u8 as u32) << 16)),
                                     0.28f64,
@@ -11272,7 +11339,7 @@ unsafe fn molding_plan(d: *mut Draw) {
                 let mut q: [V; 6] = [V::default(); 6];
                 if !here(o)
                     || !object_visible(p, o, c"corner-trim".as_ptr().cast_mut(), false)
-                    || !corner_outline(p, o, &raw mut app.faces, &raw mut q as *mut V)
+                    || !corner_outline(p, o, app().faces.as_ptr(), &raw mut q as *mut V)
                 {
                     {
                         i += 1;
@@ -11307,7 +11374,7 @@ unsafe fn molding_plan(d: *mut Draw) {
 unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
     let s: *mut Json = get(c, c"section".as_ptr().cast_mut());
     let ink: u32 = (if (live as i32) != 0 {
-        palette.line
+        PALETTE.get().line
     } else {
         ((((48u8 as i32) | (((86u8 as u16) as i32) << 8)) as u32) | ((126u8 as u32) << 16))
     });
@@ -11482,7 +11549,7 @@ unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
             );
         }
     }
-    if ((*d).selected as i32) != 0 && !live && s.is_null() && !app.printing {
+    if ((*d).selected as i32) != 0 && !live && s.is_null() && !app().printing.get() {
         let mut height: [i8; 64] = [0; 64];
         let mut label: [i8; 128] = [0; 128];
         plan_length(
@@ -11502,7 +11569,7 @@ unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
             add(b, v(0.0f64, 17.0f64 / fmax(0.02f64, tool_zoom()))),
             &raw mut label as *mut i8,
             11,
-            palette.line,
+            PALETTE.get().line,
             0.0f64,
             true,
             false,
@@ -11525,7 +11592,7 @@ unsafe fn camera_plan(d: *mut Draw) {
                             c,
                             c"view".as_ptr().cast_mut(),
                             c"camera".as_ptr().cast_mut(),
-                        ) || (app.printing as i32) != 0
+                        ) || (app().printing.get() as i32) != 0
                             || (is(
                                 c,
                                 c"kind".as_ptr().cast_mut(),
@@ -11581,23 +11648,27 @@ unsafe fn camera_plan(d: *mut Draw) {
     if (*d).fitting {
         return;
     }
-    if !(*d).dc.is_null() && !app.printing {
+    if !(*d).dc.is_null() && !app().printing.get() {
         let frame: *mut Json = walk_panel_camera();
         if !frame.is_null() && (here(frame) as i32) != 0 {
             camera_marker(d, frame, true);
         }
     }
-    if (app.tiled as i32) != 0 && !(*d).dc.is_null() && !app.printing && !app.lens.is_null() {
-        let old: i32 = app.view;
+    if (app().tiled.get() as i32) != 0
+        && !(*d).dc.is_null()
+        && !app().printing.get()
+        && !app().lens.get().is_null()
+    {
+        let old: i32 = app().view.get();
         if old == PLAN_VIEW {
-            app.view = app.tiled_view;
+            app().view.set(app().tiled_view.get());
         }
         if walker_view() {
             let ink: u32 =
                 ((((224u8 as i32) | (((85u8 as u16) as i32) << 8)) as u32) | ((47u8 as u32) << 16));
-            let u: V = rotate(v(0.0f64, (-1i32 as f64) / tool_zoom()), -app.yaw);
+            let u: V = rotate(v(0.0f64, (-1i32 as f64) / tool_zoom()), -app().yaw.get());
             let n: V = perp(u);
-            let q: V = app.target;
+            let q: V = app().target.get();
             let mut tips: [V; 3] = [
                 add(q, mul(u, 10.0f64)),
                 add(q, mul(sub(n, u), 6.0f64)),
@@ -11622,7 +11693,7 @@ unsafe fn camera_plan(d: *mut Draw) {
                 ((size_of::<[V; 26]>() / size_of::<V>()) as i32),
                 true,
                 4294967295u32,
-                blend_color(palette.background, ink, 0.18f64),
+                blend_color(PALETTE.get().background, ink, 0.18f64),
                 1,
             );
             path(
@@ -11653,7 +11724,7 @@ unsafe fn camera_plan(d: *mut Draw) {
             }
             drop(cam);
         }
-        app.view = old;
+        app().view.set(old);
     }
 }
 
@@ -11728,7 +11799,7 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                                     let mut poly: Vec<_> = q.iter().map(|&p| pixel(p)).collect();
                                     let br: *mut c_void = CreateHatchBrush(
                                         3,
-                                        (if (app.monochrome as i32) != 0 {
+                                        (if (app().monochrome.get() as i32) != 0 {
                                             ((((150u8 as i32) | (((150u8 as u16) as i32) << 8))
                                                 as u32)
                                                 | ((150u8 as u32) << 16))
@@ -11863,7 +11934,7 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
 }
 
 unsafe fn window_abbr(o: *mut Json) -> *mut i8 {
-    static mut types: [[*mut i8; 2]; 14] = [
+    const types: &[[*mut i8; 2]; 14] = &[
         [c"win-fixed".as_ptr().cast_mut(), c"FX".as_ptr().cast_mut()],
         [c"shaped".as_ptr().cast_mut(), c"FX".as_ptr().cast_mut()],
         [
@@ -11898,15 +11969,15 @@ unsafe fn window_abbr(o: *mut Json) -> *mut i8 {
     ) {
         return c"".as_ptr().cast_mut();
     }
-    let mut def: *mut Json = definition(app.lib, o);
+    let mut def: *mut Json = definition(scene_library(), o);
     let parts: *mut Json = property(o, c"mulled.components".as_ptr().cast_mut());
     if count(parts) > 1 {
-        def = definition(app.lib, at(parts, 0));
+        def = definition(scene_library(), at(parts, 0));
         {
             let mut i: i32 = 0;
             while i < count(parts) {
                 if !is(
-                    definition(app.lib, at(parts, i)),
+                    definition(scene_library(), at(parts, i)),
                     c"family".as_ptr().cast_mut(),
                     text(def, c"family".as_ptr().cast_mut()),
                 ) {
@@ -11919,14 +11990,8 @@ unsafe fn window_abbr(o: *mut Json) -> *mut i8 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[[*mut i8; 2]; 14]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if is(
-                def,
-                c"family".as_ptr().cast_mut(),
-                *((&raw mut types as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                    .offset(0isize),
-            ) {
-                return *((&raw mut types as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                    .offset(1isize);
+            if is(def, c"family".as_ptr().cast_mut(), types[i as usize][0]) {
+                return types[i as usize][1];
             }
             i += 1;
         }
@@ -12061,7 +12126,7 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
             {
                 let o: *mut Json = at(ops, i);
                 let w: *mut Json = host(p, o);
-                let spec: *mut Json = definition(app.lib, o);
+                let spec: *mut Json = definition(scene_library(), o);
                 if w.is_null() || !here(w) {
                     {
                         i += 1;
@@ -12143,15 +12208,21 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                     }
                 }
                 if (callout as i32) != 0 && marks.is_null() {
-                    if app.doc.schedule_cache.is_null() {
-                        app.doc.schedule_cache = node(OBJECT);
+                    if app().doc.get().schedule_cache.is_null() {
+                        {
+                            let value = node(OBJECT);
+                            app().doc.update(|mut state| {
+                                state.schedule_cache = value;
+                                state
+                            });
+                        };
                     }
-                    let cache: *mut Json = app.doc.schedule_cache;
+                    let cache: *mut Json = app().doc.get().schedule_cache;
                     let sum: bool = option(
-                        get(app.prefs, c"doorWindowLibrary".as_ptr().cast_mut()),
+                        get(app().prefs.get(), c"doorWindowLibrary".as_ptr().cast_mut()),
                         c"sumSimilar".as_ptr().cast_mut(),
                         option(
-                            app.prefs,
+                            app().prefs.get(),
                             c"doorWindowLibrary.sumSimilar".as_ptr().cast_mut(),
                             true,
                         ),
@@ -12174,9 +12245,9 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
                     (-1i32)
                 };
                 let exterior: i32 = opening_side(
-                    app.lib,
+                    scene_library(),
                     p,
-                    &raw mut app.faces,
+                    app().faces.as_ptr(),
                     w,
                     o,
                     null_mut::<i32>(),
@@ -12340,9 +12411,9 @@ unsafe fn plan_tables(d: *mut Draw, p: *mut Json) {
                         t,
                         o,
                         (if ((*d).selected as i32) != 0 {
-                            palette.line
+                            PALETTE.get().line
                         } else {
-                            (if (app.monochrome as i32) != 0 {
+                            (if (app().monochrome.get() as i32) != 0 {
                                 ((((0u8 as i32) | (((0u8 as u16) as i32) << 8)) as u32)
                                     | ((0u8 as u32) << 16))
                             } else {
@@ -12382,11 +12453,15 @@ unsafe fn layer_pattern(d: *mut Draw, q: *mut V, dir: V, mut spacing: f64) {
     let axis: V = perp(dir);
     // SAFETY: a wall layer outline always has four corners.
     let (mut lo, mut hi) = axis_extent(raw_slice(q, 4), axis);
-    if !app.printing && app.width > 0 && app.height > 0 {
-        let mid: V = world(v((app.width as f64) * 0.5f64, (app.height as f64) * 0.5f64));
-        let extent: f64 =
-            ((fabs(axis.x) * (app.width as f64) + fabs(axis.y) * (app.height as f64)) * 0.5f64)
-                / fmax(0.0001f64, app.zoom);
+    if !app().printing.get() && app().width.get() > 0 && app().height.get() > 0 {
+        let mid: V = world(v(
+            (app().width.get() as f64) * 0.5f64,
+            (app().height.get() as f64) * 0.5f64,
+        ));
+        let extent: f64 = ((fabs(axis.x) * (app().width.get() as f64)
+            + fabs(axis.y) * (app().height.get() as f64))
+            * 0.5f64)
+            / fmax(0.0001f64, app().zoom.get());
         lo = fmax(lo, dot(mid, axis) - extent - 1.0f64);
         hi = fmin(hi, dot(mid, axis) + extent + 1.0f64);
     }
@@ -12444,7 +12519,7 @@ unsafe extern "C" fn draw_layer_strip(
     }
     let material0: *mut i8 = text(layer, c"material".as_ptr().cast_mut());
     if (is(
-        app.prefs,
+        app().prefs.get(),
         c"wallFill".as_ptr().cast_mut(),
         c"solid".as_ptr().cast_mut(),
     ) as i32)
@@ -12457,11 +12532,11 @@ unsafe extern "C" fn draw_layer_strip(
             4,
             true,
             4294967295u32,
-            rgb(plan_color(app.lib, plan(), material0, 14868438u32)),
+            rgb(plan_color(scene_library(), plan(), material0, 14868438u32)),
             1,
         );
     } else if is(
-        app.prefs,
+        app().prefs.get(),
         c"wallFill".as_ptr().cast_mut(),
         c"solid".as_ptr().cast_mut(),
     ) {
@@ -12472,7 +12547,7 @@ unsafe extern "C" fn draw_layer_strip(
         }
         let brush: *mut c_void = CreateSolidBrush(display_color(
             d,
-            rgb(plan_color(app.lib, plan(), material0, 14868438u32)),
+            rgb(plan_color(scene_library(), plan(), material0, 14868438u32)),
         ));
         let old: *mut c_void = SelectObject((*d).dc, brush);
         let pen: *mut c_void = SelectObject((*d).dc, GetStockObject(8));
@@ -12630,9 +12705,9 @@ unsafe fn draw_all(d: *mut Draw) {
     if !(*d).dc.is_null() {
         {
             let mut i: i32 = 0;
-            'cycle1: while i < app.faces.n {
+            'cycle1: while i < app().faces.get().n {
                 {
-                    let r: Room = *app.faces.room.offset(i as isize);
+                    let r: Room = *app().faces.get().room.offset(i as isize);
                     if !object_visible(p, r.tag, c"rooms".as_ptr().cast_mut(), false) {
                         {
                             i += 1;
@@ -12641,9 +12716,9 @@ unsafe fn draw_all(d: *mut Draw) {
                     }
                     owner_layer(d, r.tag, c"rooms".as_ptr().cast_mut());
                     let mut shade: u32 = room_back(r.tag);
-                    if app.tool == PAINT_TOOL && !app.printing {
+                    if app().tool.get() == PAINT_TOOL && !app().printing.get() {
                         let slot: *mut i8 = if (is(
-                            get(app.prefs, c"materials".as_ptr().cast_mut()),
+                            get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
                             c"roomSlot".as_ptr().cast_mut(),
                             c"ceiling".as_ptr().cast_mut(),
                         ) as i32)
@@ -12655,24 +12730,24 @@ unsafe fn draw_all(d: *mut Draw) {
                         };
                         let mut selected_mat: *mut i8 = surface_override(p, r.tag, slot);
                         if (*selected_mat) == 0 {
-                            selected_mat = surface_default(app.lib, p, r.tag, slot);
+                            selected_mat = surface_default(scene_library(), p, r.tag, slot);
                         }
-                        shade = plan_color(app.lib, p, selected_mat, shade);
+                        shade = plan_color(scene_library(), p, selected_mat, shade);
                     }
-                    let highlight: bool = !app.printing && (room_selected(i) as i32) != 0;
+                    let highlight: bool = !app().printing.get() && (room_selected(i) as i32) != 0;
                     path(
                         d,
                         r.p,
                         r.n,
                         true,
                         (if (highlight as i32) != 0 {
-                            palette.line
+                            PALETTE.get().line
                         } else {
                             ((((240u8 as i32) | (((238u8 as u16) as i32) << 8)) as u32)
                                 | ((233u8 as u32) << 16))
                         }),
                         if (highlight as i32) != 0 {
-                            blend_color(rgb(shade), palette.line, 0.13f64)
+                            blend_color(rgb(shade), PALETTE.get().line, 0.13f64)
                         } else {
                             rgb(shade)
                         },
@@ -12689,14 +12764,14 @@ unsafe fn draw_all(d: *mut Draw) {
         null_mut::<WallIndex>()
     };
     if !(*d).dc.is_null()
-        && !app.printing
+        && !app().printing.get()
         && !(*d).fitting
-        && ((app.ghost as i32) != 0 || (app.above as i32) != 0)
+        && ((app().ghost.get() as i32) != 0 || (app().above.get() as i32) != 0)
         && (visible(p, c"walls-ghost".as_ptr().cast_mut(), false) as i32) != 0
     {
         let ref_: *mut Json = reference_floor();
-        let higher: *mut Json = (if (app.above as i32) != 0 {
-            at(get(p, c"levels".as_ptr().cast_mut()), app.level + 1)
+        let higher: *mut Json = (if (app().above.get() as i32) != 0 {
+            at(get(p, c"levels".as_ptr().cast_mut()), app().level.get() + 1)
         } else {
             null_mut::<Json>()
         });
@@ -12705,14 +12780,14 @@ unsafe fn draw_all(d: *mut Draw) {
             overlay: true,
             ..Default::default()
         };
-        reference_walls(&raw mut faded, walls, index, ref_, palette.reference);
+        reference_walls(&raw mut faded, walls, index, ref_, PALETTE.get().reference);
         if higher != ref_ {
             reference_walls(
                 &raw mut faded,
                 walls,
                 index,
                 higher,
-                blend_color(palette.background, palette.extension, 0.55f64),
+                blend_color(PALETTE.get().background, PALETTE.get().extension, 0.55f64),
             );
         }
     }
@@ -12752,7 +12827,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         && (object_visible(p, w, c"decks".as_ptr().cast_mut(), false) as i32) != 0
                     {
                         owner(d, w);
-                        deck_plan(d, deck_railing(p, w, &raw mut app.faces));
+                        deck_plan(d, deck_railing(p, w, app().faces.as_ptr()));
                     }
                     {
                         i += 1;
@@ -12923,7 +12998,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         }
                     }
                     let solid: bool = is(
-                        app.prefs,
+                        app().prefs.get(),
                         c"wallFill".as_ptr().cast_mut(),
                         c"solid".as_ptr().cast_mut(),
                     );
@@ -13063,7 +13138,7 @@ unsafe fn draw_all(d: *mut Draw) {
                     w,
                     r,
                     rgb(plan_color(
-                        app.lib,
+                        scene_library(),
                         p,
                         if (*finish0 as i32) != 0 {
                             finish0
@@ -13090,7 +13165,8 @@ unsafe fn draw_all(d: *mut Draw) {
                         continue 'cycle4;
                     }
                 }
-                let layer: *mut i8 = text(definition(app.lib, o), c"layer".as_ptr().cast_mut());
+                let layer: *mut i8 =
+                    text(definition(scene_library(), o), c"layer".as_ptr().cast_mut());
                 if !object_visible(
                     p,
                     o,
@@ -13131,7 +13207,8 @@ unsafe fn draw_all(d: *mut Draw) {
                         continue 'cycle5;
                     }
                 }
-                let sp: *mut Json = get(definition(app.lib, o), c"plant".as_ptr().cast_mut());
+                let sp: *mut Json =
+                    get(definition(scene_library(), o), c"plant".as_ptr().cast_mut());
                 if sp.is_null() {
                     {
                         i += 1;
@@ -13178,7 +13255,7 @@ unsafe fn draw_all(d: *mut Draw) {
             {
                 let o: *mut Json = at(objects, i);
                 if get(
-                    get(definition(app.lib, o), c"fx".as_ptr().cast_mut()),
+                    get(definition(scene_library(), o), c"fx".as_ptr().cast_mut()),
                     c"chimney".as_ptr().cast_mut(),
                 )
                 .is_null()
@@ -13243,9 +13320,9 @@ unsafe fn draw_all(d: *mut Draw) {
     opening_labels(d, p, ops);
     {
         let mut i: i32 = 0;
-        'cycle8: while i < app.faces.n {
+        'cycle8: while i < app().faces.get().n {
             {
-                let mut r: Room = *app.faces.room.offset(i as isize);
+                let mut r: Room = *app().faces.get().room.offset(i as isize);
                 if !object_visible(p, r.tag, c"rooms".as_ptr().cast_mut(), false)
                     && !object_visible(p, r.tag, c"room-labels".as_ptr().cast_mut(), false)
                     && !object_visible(p, r.tag, c"room-dims".as_ptr().cast_mut(), false)
@@ -13315,6 +13392,39 @@ unsafe fn draw_all(d: *mut Draw) {
     owner(d, null_mut::<Json>());
 }
 
+/// Own the temporary plan view until a strip, sheet or preview is finished.
+/// Restore the layer and faces before allowing desktop edits again.
+#[must_use]
+pub(crate) struct PlanOutput(PlanWindow, EditorGuard);
+
+impl PlanOutput {
+    /// # Safety
+    /// The plan and optional settings tree must stay alive and unchanged
+    /// until drop. Nested views must finish in reverse order.
+    pub(crate) unsafe fn begin(
+        level: i32,
+        options: *mut Json,
+        center: V,
+        zoom: f64,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        let guard = EditorGuard::enter();
+        // SAFETY: the caller keeps both trees and their strings alive.
+        let state = unsafe { begin_plan_output(level, options, center, zoom, width, height) };
+        Self(state, guard)
+    }
+}
+
+impl Drop for PlanOutput {
+    fn drop(&mut self) {
+        // SAFETY: this owner restores its snapshot once, on the same thread.
+        unsafe {
+            end_plan_output(self.0);
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn begin_plan_output(
     level: i32,
@@ -13327,17 +13437,17 @@ pub unsafe extern "C" fn begin_plan_output(
     let active: *mut Json = get(plan(), c"activeLayerSet".as_ptr().cast_mut());
     let layer: *mut Json = get(options, c"layerSetId".as_ptr().cast_mut());
     let state: PlanWindow = PlanWindow {
-        faces: app.faces,
-        colors: palette,
-        center: app.center,
-        zoom: app.zoom,
-        level: app.level,
-        width: app.width,
-        height: app.height,
-        printing: app.printing,
-        ghost: app.ghost,
-        above: app.above,
-        monochrome: app.monochrome,
+        faces: app().faces.get(),
+        colors: PALETTE.get(),
+        center: app().center.get(),
+        zoom: app().zoom.get(),
+        level: app().level.get(),
+        width: app().width.get(),
+        height: app().height.get(),
+        printing: app().printing.get(),
+        ghost: app().ghost.get(),
+        above: app().above.get(),
+        monochrome: app().monochrome.get(),
         active: active,
         value: if !active.is_null() {
             (*active).value
@@ -13353,37 +13463,36 @@ pub unsafe extern "C" fn begin_plan_output(
     {
         (*active).value = (*layer).value;
     }
-    app.level = level;
-    app.center = center;
-    app.zoom = zoom;
-    app.width = width;
-    app.height = height;
-    app.printing = true;
-    app.ghost = {
-        let value = false;
-        app.above = value;
-        value
-    };
-    app.monochrome = flag(options, c"mono".as_ptr().cast_mut());
-    palette = drawing_colors(null_mut::<Json>());
-    app.faces = detect(plan(), level_id());
+    app().level.set(level);
+    app().center.set(center);
+    app().zoom.set(zoom);
+    app().width.set(width);
+    app().height.set(height);
+    app().printing.set(true);
+    app().ghost.set(false);
+    app().above.set(false);
+    app()
+        .monochrome
+        .set(flag(options, c"mono".as_ptr().cast_mut()));
+    PALETTE.set(drawing_colors(null_mut::<Json>()));
+    app().faces.set(detect(plan(), level_id()));
     return state;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn end_plan_output(state: PlanWindow) {
-    free_faces(&raw mut app.faces);
-    app.faces = state.faces;
-    palette = state.colors;
-    app.level = state.level;
-    app.center = state.center;
-    app.zoom = state.zoom;
-    app.width = state.width;
-    app.height = state.height;
-    app.printing = state.printing;
-    app.ghost = state.ghost;
-    app.above = state.above;
-    app.monochrome = state.monochrome;
+    free_faces(app().faces.as_ptr());
+    app().faces.set(state.faces);
+    PALETTE.set(state.colors);
+    app().level.set(state.level);
+    app().center.set(state.center);
+    app().zoom.set(state.zoom);
+    app().width.set(state.width);
+    app().height.set(state.height);
+    app().printing.set(state.printing);
+    app().ghost.set(state.ghost);
+    app().above.set(state.above);
+    app().monochrome.set(state.monochrome);
     if !state.active.is_null() {
         (*state.active).value = state.value;
     }
@@ -13399,7 +13508,7 @@ pub unsafe extern "C" fn dxf_floor_plan(
     if dc.is_null() {
         return false;
     }
-    let state: PlanWindow = begin_plan_output(
+    let state = PlanOutput::begin(
         index,
         options,
         v(0.0f64, 0.0f64),
@@ -13417,7 +13526,7 @@ pub unsafe extern "C" fn dxf_floor_plan(
         ..Default::default()
     };
     draw_all(&raw mut d);
-    end_plan_output(state);
+    std::mem::drop(state);
     DeleteDC(dc);
     return dxf_ready(writer);
 }
@@ -13475,8 +13584,8 @@ pub unsafe extern "C" fn plan_layer_styles(room_uses: *mut Json) -> *mut Json {
             let mut i: i32 = 0;
             while i < count(levels) {
                 {
-                    let saved: PlanWindow =
-                        begin_plan_output(i, null_mut::<Json>(), v(0.0f64, 0.0f64), 1.0f64, 0, 0);
+                    let saved =
+                        PlanOutput::begin(i, null_mut::<Json>(), v(0.0f64, 0.0f64), 1.0f64, 0, 0);
                     if !room_uses.is_null() {
                         put(room_uses, level_id(), floor_room_layers());
                     }
@@ -13488,7 +13597,7 @@ pub unsafe extern "C" fn plan_layer_styles(room_uses: *mut Json) -> *mut Json {
                         ..Default::default()
                     };
                     draw_all(&raw mut d);
-                    end_plan_output(saved);
+                    std::mem::drop(saved);
                 }
                 i += 1;
             }
@@ -13561,14 +13670,19 @@ pub unsafe extern "C" fn cad_target(p: V) -> *mut Json {
         ..Default::default()
     };
     let items: *mut Json = get(plan(), c"cadShapes".as_ptr().cast_mut());
-    let boundaries: *mut Json = get(app.tool_options, c"boundaries".as_ptr().cast_mut());
+    let boundaries: *mut Json = get(app().tool_options.get(), c"boundaries".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(items) {
             {
                 let o: *mut Json = at(items, i);
                 if !here(o)
-                    || (is(app.tool_options, c"first".as_ptr().cast_mut(), id(o)) as i32) != 0
+                    || (is(
+                        app().tool_options.get(),
+                        c"first".as_ptr().cast_mut(),
+                        id(o),
+                    ) as i32)
+                        != 0
                     || !find_id(boundaries, id(o)).is_null()
                 {
                     {
@@ -13659,7 +13773,7 @@ pub unsafe extern "C" fn select_region(a: V, b: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn marquee_select(a: V, b: V, mode: i32) {
-    let pref: *mut i8 = text(app.prefs, c"marquee".as_ptr().cast_mut());
+    let pref: *mut i8 = text(app().prefs.get(), c"marquee".as_ptr().cast_mut());
     let mut d: Draw = Draw {
         selecting: true,
         crossing: strcmp(pref, c"intersected".as_ptr().cast_mut()) == 0,
@@ -13670,7 +13784,7 @@ pub unsafe extern "C" fn marquee_select(a: V, b: V, mode: i32) {
     include(&raw mut d.region, b);
     draw_all(&raw mut d);
     // SAFETY: selecting never rebuilds the room faces, so the list stays put.
-    let rooms = unsafe { raw_slice(app.faces.room, app.faces.n) };
+    let rooms = unsafe { raw_slice(app().faces.get().room, app().faces.get().n) };
     for (i, r) in rooms.iter().enumerate() {
         if d.overflow {
             break;
@@ -13730,7 +13844,7 @@ pub unsafe extern "C" fn nearest_wall(pos: V, mut tolerance: f64, skip: *mut Jso
                 plan(),
                 w,
                 c"walls".as_ptr().cast_mut(),
-                app.view != PLAN_VIEW,
+                app().view.get() != PLAN_VIEW,
             )
         {
             continue;
@@ -13851,7 +13965,7 @@ unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
     let scale: f64 = camera_scale();
     let px0: f64 = 1.0f64 / fmax(0.02f64, tool_zoom());
     let ink: u32 = (if (draft as i32) != 0 {
-        palette.line
+        PALETTE.get().line
     } else {
         ((((40u8 as i32) | (((119u8 as u16) as i32) << 8)) as u32) | ((155u8 as u32) << 16))
     });
@@ -13885,7 +13999,7 @@ unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
         }
     }
     let details: bool =
-        !(*d).dc.is_null() && ((*d).selected as i32) != 0 && !app.printing && !draft;
+        !(*d).dc.is_null() && ((*d).selected as i32) != 0 && !app().printing.get() && !draft;
     {
         let mut i: i32 = 0;
         while i < count(pts) {
@@ -13925,7 +14039,7 @@ unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
                         add(c, v(10.0f64 * px0, (-10i32 as f64) * px0)),
                         &raw mut label as *mut i8,
                         10,
-                        palette.line,
+                        PALETTE.get().line,
                         0.0f64,
                         false,
                         false,
@@ -13981,15 +14095,20 @@ unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
             add(start, v(0.0f64, 15.0f64 * px0)),
             &raw mut label as *mut i8,
             11,
-            palette.line,
+            PALETTE.get().line,
             0.0f64,
             true,
             false,
             true,
         );
         let mut hover: V = V::default();
-        if walk == app.sel
-            && (is(app.tool_options, c"id".as_ptr().cast_mut(), id(walk)) as i32) != 0
+        if walk == app().sel.get()
+            && (is(
+                app().tool_options.get(),
+                c"id".as_ptr().cast_mut(),
+                id(walk),
+            ) as i32)
+                != 0
             && (walk_key_preview(&raw mut r, &raw mut hover) as i32) != 0
         {
             (*d).selected = false;
@@ -14004,11 +14123,11 @@ unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
             );
             (*d).selected = true;
         }
-        if walk == app.sel && !at(pts, app.picked_frame).is_null() {
+        if walk == app().sel.get() && !at(pts, app().picked_frame.get()).is_null() {
             (*d).selected = false;
             disk_plan(
                 d,
-                xy(at(pts, app.picked_frame)),
+                xy(at(pts, app().picked_frame.get())),
                 8.0f64 * px0,
                 ((((255u8 as i32) | (((140u8 as u16) as i32) << 8)) as u32) | ((0u8 as u32) << 16)),
                 4294967295u32,
@@ -14021,10 +14140,10 @@ unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
 }
 
 unsafe fn draft_walk(d: *mut Draw) {
-    let walk: *mut Json = app.draft_path;
+    let walk: *mut Json = app().draft_path.get();
     let pts: *mut Json = get(walk, c"points".as_ptr().cast_mut());
     let n: i32 = count(pts);
-    if n < 1 || n >= 4096 || dist(xy(at(pts, n - 1)), app.end) <= 1.0f64 {
+    if n < 1 || n >= 4096 || dist(xy(at(pts, n - 1)), app().end.get()) <= 1.0f64 {
         draw_walk(d, walk, true);
         return;
     }
@@ -14042,7 +14161,10 @@ unsafe fn draft_walk(d: *mut Draw) {
     }
     release_route(&raw mut placed);
     let draft: *mut Json = copy(walk);
-    push(get(draft, c"points".as_ptr().cast_mut()), point(app.end));
+    push(
+        get(draft, c"points".as_ptr().cast_mut()),
+        point(app().end.get()),
+    );
     draw_walk(d, draft, true);
     drop(draft);
 }
@@ -14093,8 +14215,8 @@ unsafe fn plan_axes(d: *mut Draw, base: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
-    if (app.printing as i32) != 0
-        || !flag(app.prefs, c"layoutDrawingSheet".as_ptr().cast_mut())
+    if (app().printing.get() as i32) != 0
+        || !flag(app().prefs.get(), c"layoutDrawingSheet".as_ptr().cast_mut())
         || !visible(plan(), c"drawing-sheet".as_ptr().cast_mut(), false)
     {
         return;
@@ -14171,27 +14293,27 @@ unsafe extern "C" fn ghost_wall(ctx: *mut c_void, w: *mut Json, a: V, b: V, movi
         &raw mut q as *mut V,
         4,
         true,
-        palette.line,
+        PALETTE.get().line,
         4294967295u32,
         if (moving as i32) != 0 { 2 } else { 1 },
     );
 }
 
 unsafe fn wall_preview(d: *mut Draw, a: V, b: V) {
-    let mut w: *mut Json = app.sel;
+    let mut w: *mut Json = app().sel.get();
     let x: V = pt(w, c"a".as_ptr().cast_mut());
     let y: V = pt(w, c"b".as_ptr().cast_mut());
-    if app.handle == 1 || app.handle == 2 {
+    if app().handle.get() == 1 || app().handle.get() == 2 {
         stretch_wall(
             plan(),
             w,
-            if app.handle == 1 { b } else { x },
-            if app.handle == 2 { b } else { y },
+            if app().handle.get() == 1 { b } else { x },
+            if app().handle.get() == 2 { b } else { y },
             true,
             Some(ghost_wall),
             d as *mut c_void,
         );
-    } else if app.drag_copy {
+    } else if app().drag_copy.get() {
         ghost_wall(
             d as *mut c_void,
             w,
@@ -14204,13 +14326,13 @@ unsafe fn wall_preview(d: *mut Draw, a: V, b: V) {
             delta: sub(b, a),
             ..Default::default()
         };
-        if app.handle == GRIP_ROTATE {
+        if app().handle.get() == GRIP_ROTATE {
             t = Transform {
                 center: mul(add(x, y), 0.5f64),
-                angle: wall_grip_angle(w, a, b, app.drag_ctrl, app.drag_shift),
+                angle: wall_grip_angle(w, a, b, app().drag_ctrl.get(), app().drag_shift.get()),
                 ..Default::default()
             };
-            dashed(d, t.center, b, palette.line);
+            dashed(d, t.center, b, PALETTE.get().line);
         }
         transform_walls(plan(), &raw mut w, 1, t, Some(ghost_wall), d as *mut c_void);
     }
@@ -14253,9 +14375,9 @@ unsafe fn preview_supported_items(d: *mut Draw, parent: *mut Json) {
 
 unsafe fn group_preview(d: *mut Draw, g: *mut PlanGrips, start: V, end: V) {
     let c: V = (*g).center;
-    let turn: bool = app.handle == GRIP_ROTATE;
+    let turn: bool = app().handle.get() == GRIP_ROTATE;
     let angle: f64 = if (turn as i32) != 0 {
-        grip_angle(c, start, end, app.drag_ctrl, app.drag_shift)
+        grip_angle(c, start, end, app().drag_ctrl.get(), app().drag_shift.get())
     } else {
         0.0f64
     };
@@ -14270,7 +14392,7 @@ unsafe fn group_preview(d: *mut Draw, g: *mut PlanGrips, start: V, end: V) {
         'cycle1: while i < selection_count() {
             {
                 let o: *mut Json = selected_at(i);
-                if !app.drag_copy
+                if !app().drag_copy.get()
                     && !get(o, c"thickness".as_ptr().cast_mut()).is_null()
                     && !get(o, c"a".as_ptr().cast_mut()).is_null()
                     && find_id(get(plan(), c"walls".as_ptr().cast_mut()), id(o)) == o
@@ -14338,7 +14460,7 @@ unsafe fn group_preview(d: *mut Draw, g: *mut PlanGrips, start: V, end: V) {
                     &raw mut q as *mut V,
                     n,
                     n == 4,
-                    palette.line,
+                    PALETTE.get().line,
                     4294967295u32,
                     2,
                 );
@@ -14347,7 +14469,7 @@ unsafe fn group_preview(d: *mut Draw, g: *mut PlanGrips, start: V, end: V) {
         }
     }
     if turn {
-        dashed(d, c, end, palette.line);
+        dashed(d, c, end, PALETTE.get().line);
     }
 }
 
@@ -14363,17 +14485,17 @@ unsafe fn arc_readout(d: *mut Draw, center: V, first: V, sweep: f64, width: f64)
         d,
         sub(center, v(6.0f64 * unit0, 0.0f64)),
         add(center, v(6.0f64 * unit0, 0.0f64)),
-        palette.line,
+        PALETTE.get().line,
         1,
     );
     segment(
         d,
         sub(center, v(0.0f64, 6.0f64 * unit0)),
         add(center, v(0.0f64, 6.0f64 * unit0)),
-        palette.line,
+        PALETTE.get().line,
         1,
     );
-    dashed(d, center, on, palette.line);
+    dashed(d, center, on, PALETTE.get().line);
     let mut r: [i8; 64] = [0; 64];
     let mut len: [i8; 64] = [0; 64];
     let mut result: [i8; 160] = [0; 160];
@@ -14391,7 +14513,7 @@ unsafe fn arc_readout(d: *mut Draw, center: V, first: V, sweep: f64, width: f64)
         add(on, mul(axis, width * 0.5f64 + 22.0f64 * unit0)),
         &raw mut result as *mut i8,
         12,
-        palette.line,
+        PALETTE.get().line,
         0.0f64,
         true,
         false,
@@ -14425,7 +14547,7 @@ unsafe fn preview_wall_band(d: *mut Draw, band: *mut V, n: i32) {
                 null_mut::<c_void>()
             };
             if !old.is_null() {
-                SetPixelV(color0, 0, 0, palette.line);
+                SetPixelV(color0, 0, 0, PALETTE.get().line);
                 filled = AlphaBlend(
                     (*d).dc,
                     r.left,
@@ -14463,11 +14585,11 @@ unsafe fn preview_wall_band(d: *mut Draw, band: *mut V, n: i32) {
         band,
         n,
         true,
-        palette.line,
+        PALETTE.get().line,
         if (filled as i32) != 0 {
             4294967295u32
         } else {
-            blend_color(palette.background, palette.line, 0.35f64)
+            blend_color(PALETTE.get().background, PALETTE.get().line, 0.35f64)
         },
         1,
     );
@@ -14477,10 +14599,10 @@ unsafe fn pending_wall(d: *mut Draw, a: V, b: V, chord: bool) {
     if dist(a, b) < 0.5f64 {
         return;
     }
-    let width: f64 = drawing_width(app.tool, app.variant);
+    let width: f64 = drawing_width(app().tool.get(), app().variant.get());
     let n: V = mul(perp(unit(sub(b, a))), width / 2.0f64);
-    if (chord as i32) != 0 || drawing_kind(app.tool, app.variant) == DIVIDER {
-        dashed(d, a, b, palette.line);
+    if (chord as i32) != 0 || drawing_kind(app().tool.get(), app().variant.get()) == DIVIDER {
+        dashed(d, a, b, PALETTE.get().line);
     } else {
         let mut band: [V; 4] = [add(a, n), add(b, n), sub(b, n), sub(a, n)];
         preview_wall_band(
@@ -14500,14 +14622,14 @@ unsafe fn pending_wall(d: *mut Draw, a: V, b: V, chord: bool) {
 }
 
 unsafe fn bending_wall(d: *mut Draw) {
-    let a: V = app.bend_a;
-    let b: V = app.bend_b;
+    let a: V = app().bend_a.get();
+    let b: V = app().bend_b.get();
     let mut pts: [V; 361] = [V::default(); 361];
     let mut center: V = V::default();
     let n: i32 = arc_points(
         a,
         b,
-        app.mouse,
+        app().mouse.get(),
         2.0f64,
         &raw mut pts as *mut V,
         &raw mut center,
@@ -14515,12 +14637,12 @@ unsafe fn bending_wall(d: *mut Draw) {
     let mut sweep: f64 = 0.0;
     if n == 0
         || dist(a, center) > 100000.0f64
-        || !arc_geometry(a, app.mouse, b, &raw mut center, &raw mut sweep)
+        || !arc_geometry(a, app().mouse.get(), b, &raw mut center, &raw mut sweep)
     {
         pending_wall(d, a, b, false);
         return;
     }
-    let width: f64 = drawing_width(app.tool, app.variant);
+    let width: f64 = drawing_width(app().tool.get(), app().variant.get());
     let mut band: [V; 722] = [V::default(); 722];
     {
         let mut i: i32 = 0;
@@ -14572,16 +14694,23 @@ unsafe fn stair_dimensions(d: *mut Draw, o: *mut Json) {
         (if (l.short_tread as i32) != 0 || (l.high_riser as i32) != 0 {
             ((((194u8 as i32) | (((65u8 as u16) as i32) << 8)) as u32) | ((45u8 as u32) << 16))
         } else {
-            palette.line
+            PALETTE.get().line
         }),
     );
 }
 
 unsafe extern "C" fn draw_dim_handle(data: *mut c_void, code: i32, p: V) {
     let d: *mut Draw = data as *mut Draw;
-    let mut size: f64 = ((2 * palette.handle_size + 1) as f64) / tool_zoom();
+    let mut size: f64 = ((2 * PALETTE.get().handle_size + 1) as f64) / tool_zoom();
     if code >= DIM_ROTATE_GRIP && code < DIM_GAP_GRIP {
-        disk_plan(d, p, size * 0.52f64, palette.line, palette.secondary, 1);
+        disk_plan(
+            d,
+            p,
+            size * 0.52f64,
+            PALETTE.get().line,
+            PALETTE.get().secondary,
+            1,
+        );
         return;
     }
     let point0: bool = code < DIM_LABEL_GRIP;
@@ -14606,22 +14735,22 @@ unsafe extern "C" fn draw_dim_handle(data: *mut c_void, code: i32, p: V) {
         &raw mut q as *mut V,
         4,
         true,
-        palette.line,
+        PALETTE.get().line,
         if (point0 as i32) != 0 {
-            palette.handle
+            PALETTE.get().handle
         } else {
             (if (label as i32) != 0 {
-                palette.selected_edge
+                PALETTE.get().selected_edge
             } else {
-                palette.secondary
+                PALETTE.get().secondary
             })
         },
         1,
     );
     if code == DIM_ADD_GRIP {
         let u: V = v(size * 0.38f64, 0.0f64);
-        segment(d, sub(p, u), add(p, u), palette.line, 1);
-        segment(d, sub(p, perp(u)), add(p, perp(u)), palette.line, 1);
+        segment(d, sub(p, u), add(p, u), PALETTE.get().line, 1);
+        segment(d, sub(p, perp(u)), add(p, perp(u)), PALETTE.get().line, 1);
     }
 }
 
@@ -14643,7 +14772,7 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                     d,
                     corners[i as usize],
                     corners[((i + 1) % 4) as usize],
-                    palette.line,
+                    PALETTE.get().line,
                 );
                 i += 1;
             }
@@ -14665,8 +14794,8 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                                 &raw mut q as *mut V,
                                 4,
                                 true,
-                                palette.line,
-                                palette.handle,
+                                PALETTE.get().line,
+                                PALETTE.get().handle,
                                 1,
                             );
                         }
@@ -14705,7 +14834,7 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                             ),
                         )
                     };
-                    segment(d, start, p, palette.line, 1);
+                    segment(d, start, p, PALETTE.get().line, 1);
                     {
                         let mut j: i32 = 0;
                         while (j < ((size_of::<[V; 16]>() / size_of::<V>()) as i32)) {
@@ -14726,14 +14855,14 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                         &raw mut q as *mut V,
                         ((size_of::<[V; 16]>() / size_of::<V>()) as i32),
                         true,
-                        palette.line,
-                        palette.secondary,
+                        PALETTE.get().line,
+                        PALETTE.get().secondary,
                         1,
                     );
                 } else {
                     let wire: bool = code == GRIP_MOVE
-                        && !get(app.sel, c"from".as_ptr().cast_mut()).is_null()
-                        && !get(app.sel, c"to".as_ptr().cast_mut()).is_null();
+                        && !get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
+                        && !get(app().sel.get(), c"to".as_ptr().cast_mut()).is_null();
                     let moving: bool = (code == GRIP_MOVE && !wire)
                         || code == GRIP_SITE_REFERENCE
                         || code == GRIP_SITE_GATE;
@@ -14753,22 +14882,22 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                         &raw mut q as *mut V,
                         4,
                         true,
-                        palette.line,
+                        PALETTE.get().line,
                         if (moving as i32) != 0 {
-                            palette.selected_edge
+                            PALETTE.get().selected_edge
                         } else {
                             (if code == GRIP_SWING || code == GRIP_CONNECT {
-                                palette.secondary
+                                PALETTE.get().secondary
                             } else {
-                                palette.handle
+                                PALETTE.get().handle
                             })
                         },
                         1,
                     );
                     if moving {
                         let u: V = v(size * 0.4f64, 0.0f64);
-                        segment(d, sub(p, u), add(p, u), palette.line, 1);
-                        segment(d, sub(p, perp(u)), add(p, perp(u)), palette.line, 1);
+                        segment(d, sub(p, u), add(p, u), PALETTE.get().line, 1);
+                        segment(d, sub(p, perp(u)), add(p, perp(u)), PALETTE.get().line, 1);
                     }
                 }
             }
@@ -14785,9 +14914,9 @@ unsafe fn paint_overlay(d: *mut Draw) {
     let l: *mut Json = floor_data();
     {
         let mut i: i32 = 0;
-        while i < app.faces.edges {
+        while i < app().faces.get().edges {
             {
-                let e: Stretch = *app.faces.edge.offset(i as isize);
+                let e: Stretch = *app().faces.get().edge.offset(i as isize);
                 let half: V = mul(
                     perp(unit(vec(e.wall))),
                     num(e.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
@@ -14817,7 +14946,7 @@ unsafe fn paint_overlay(d: *mut Draw) {
                                 }
                             }
                             let off: V = mul(half, (if right != 0 { (-1i32) } else { 1 }) as f64);
-                            segment(d, add(e.a, off), add(e.b, off), palette.line, 4);
+                            segment(d, add(e.a, off), add(e.b, off), PALETTE.get().line, 4);
                         }
                         right += 1;
                     }
@@ -14857,11 +14986,20 @@ unsafe fn paint_overlay(d: *mut Draw) {
                     }
                 }
                 if (h.room >= 0
-                    && h.room < app.faces.n
-                    && (owner.is_null() || owner == (*app.faces.room.offset(h.room as isize)).tag))
+                    && h.room < app().faces.get().n
+                    && (owner.is_null()
+                        || owner == (*app().faces.get().room.offset(h.room as isize)).tag))
                 {
-                    let room: Room = *app.faces.room.offset(h.room as isize);
-                    path(d, room.p, room.n, true, palette.line, 4294967295u32, 3);
+                    let room: Room = *app().faces.get().room.offset(h.room as isize);
+                    path(
+                        d,
+                        room.p,
+                        room.n,
+                        true,
+                        PALETTE.get().line,
+                        4294967295u32,
+                        3,
+                    );
                 } else if !get(owner, c"pts".as_ptr().cast_mut()).is_null()
                     && !run_info(owner).is_null()
                 {
@@ -14869,7 +15007,7 @@ unsafe fn paint_overlay(d: *mut Draw) {
                     {
                         let mut k: i32 = 1;
                         while k < count(pts) {
-                            segment(d, xy(at(pts, k - 1)), xy(at(pts, k)), palette.line, 4);
+                            segment(d, xy(at(pts, k - 1)), xy(at(pts, k)), PALETTE.get().line, 4);
                             k += 1;
                         }
                     }
@@ -14887,7 +15025,7 @@ unsafe fn paint_overlay(d: *mut Draw) {
                         &raw mut q as *mut V,
                         4,
                         true,
-                        palette.line,
+                        PALETTE.get().line,
                         4294967295u32,
                         3,
                     );
@@ -14900,7 +15038,7 @@ unsafe fn paint_overlay(d: *mut Draw) {
                             &raw mut q as *mut V,
                             4,
                             true,
-                            palette.line,
+                            PALETTE.get().line,
                             4294967295u32,
                             3,
                         );
@@ -14913,13 +15051,17 @@ unsafe fn paint_overlay(d: *mut Draw) {
     }
     let s: *mut i8 = paint_readout_text();
     let w: f64 = fmin(
-        (app.width as f64) / 2.0f64,
+        (app().width.get() as f64) / 2.0f64,
         (strlen(s) as f64) * 3.2f64 + 6.0f64,
     );
-    let a: tagPOINT = pixel(app.mouse);
+    let a: tagPOINT = pixel(app().mouse.get());
     let q: V = world(v(
-        clamp((a.x as f64) + w + 16.0f64, w, (app.width as f64) - w),
-        clamp((a.y + 22) as f64, 10.0f64, (app.height - 10) as f64),
+        clamp(
+            (a.x as f64) + w + 16.0f64,
+            w,
+            (app().width.get() as f64) - w,
+        ),
+        clamp((a.y + 22) as f64, 10.0f64, (app().height.get() - 10) as f64),
     ));
     styled_caption(
         d,
@@ -14935,8 +15077,12 @@ unsafe fn paint_overlay(d: *mut Draw) {
 }
 
 unsafe fn draw_paste(d: *mut Draw) {
-    let s: *mut PasteOutline = &raw mut app.paste;
-    if !(*s).placed || !(*s).box_.valid || app.drag != 0 || (app.chorded as i32) != 0 {
+    let s: *mut PasteOutline = app().paste.as_ptr();
+    if !(*s).placed
+        || !(*s).box_.valid
+        || app().drag.get() != 0
+        || (app().chorded.get() as i32) != 0
+    {
         return;
     }
     if (*s).n == 0 || ((*s).limited as i32) != 0 {
@@ -14952,13 +15098,18 @@ unsafe fn draw_paste(d: *mut Draw) {
         {
             let mut i: i32 = 0;
             while i < 4 {
-                dashed(d, q[i as usize], q[((i + 1) % 4) as usize], palette.line);
+                dashed(
+                    d,
+                    q[i as usize],
+                    q[((i + 1) % 4) as usize],
+                    PALETTE.get().line,
+                );
                 i += 1;
             }
         }
         return;
     }
-    let pen: *mut c_void = CreatePen(0, 1, palette.line);
+    let pen: *mut c_void = CreatePen(0, 1, PALETTE.get().line);
     if pen.is_null() {
         return;
     }
@@ -15010,27 +15161,27 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     let mut rect: tagRECT = tagRECT {
         left: 0,
         top: 0,
-        right: app.width,
-        bottom: app.height,
+        right: app().width.get(),
+        bottom: app().height.get(),
     };
-    palette = drawing_colors(
-        (if (app.printing as i32) != 0 {
+    PALETTE.set(drawing_colors(
+        (if (app().printing.get() as i32) != 0 {
             null_mut::<Json>()
         } else {
-            app.prefs
+            app().prefs.get()
         }),
-    );
-    let previous_bg: u32 = SetDCBrushColor(dc, palette.background);
+    ));
+    let previous_bg: u32 = SetDCBrushColor(dc, PALETTE.get().background);
     FillRect(dc, &raw mut rect, GetStockObject(18));
     SetDCBrushColor(dc, previous_bg);
     SetBkMode(dc, 1);
     let mut d: Draw = Draw::default();
     d.dc = dc;
     d.overlay = true;
-    if (app.grid as i32) != 0 && !app.printing {
+    if (app().grid.get() as i32) != 0 && !app().printing.get() {
         let mut step: f64 = clamp(
             number(
-                app.prefs,
+                app().prefs.get(),
                 c"displayGrid".as_ptr().cast_mut(),
                 if units(plan()) >= MM {
                     (1000.0f64 / 25.4f64)
@@ -15045,7 +15196,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             step *= 2.0f64;
         }
         let a: V = world(v(0.0f64, 0.0f64));
-        let b: V = world(v(app.width as f64, app.height as f64));
+        let b: V = world(v(app().width.get() as f64, app().height.get() as f64));
         {
             let mut x: f64 = ceil(a.x / step) * step;
             while x <= b.x && x + step > x {
@@ -15054,9 +15205,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     v(x, a.y),
                     v(x, b.y),
                     if fmod(fabs(round(x / step)), 4.0f64) < 0.1f64 {
-                        palette.grid_major
+                        PALETTE.get().grid_major
                     } else {
-                        palette.grid
+                        PALETTE.get().grid
                     },
                     1,
                 );
@@ -15071,9 +15222,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     v(a.x, y),
                     v(b.x, y),
                     if fmod(fabs(round(y / step)), 4.0f64) < 0.1f64 {
-                        palette.grid_major
+                        PALETTE.get().grid_major
                     } else {
-                        palette.grid
+                        PALETTE.get().grid
                     },
                     1,
                 );
@@ -15085,23 +15236,23 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     sheet_outline(dc);
     draw_all(&raw mut d);
     d.overlay = true;
-    if app.printing {
+    if app().printing.get() {
         return;
     }
     d.selected = false;
-    if app.tool == PAINT_TOOL {
+    if app().tool.get() == PAINT_TOOL {
         paint_overlay(&raw mut d);
     }
-    if (app.corner_hover as i32) != 0 && app.drag == 0 {
+    if (app().corner_hover.get() as i32) != 0 && app().drag.get() == 0 {
         let mut q: [V; 6] = [V::default(); 6];
-        if corner_preview(app.mouse, &raw mut q as *mut V) {
+        if corner_preview(app().mouse.get(), &raw mut q as *mut V) {
             d.dash = 1;
             path(
                 &raw mut d,
                 &raw mut q as *mut V,
                 6,
                 true,
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 1,
             );
@@ -15110,7 +15261,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut d,
                 q[1],
                 fmax(2.0f64, 5.0f64 / tool_zoom()),
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 2,
             );
@@ -15118,9 +15269,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     }
     {
         let mut i: i32 = 0;
-        'cycle4: while i < count(app.cad_points) {
+        'cycle4: while i < count(app().cad_points.get()) {
             {
-                let o: *mut Json = at(app.cad_points, i);
+                let o: *mut Json = at(app().cad_points.get(), i);
                 if !here(o) {
                     {
                         i += 1;
@@ -15129,22 +15280,22 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 }
                 let c: V = xy(o);
                 let mut a: V = v(4.0f64 / tool_zoom(), 4.0f64 / tool_zoom());
-                segment(&raw mut d, sub(c, a), add(c, a), palette.line, 1);
+                segment(&raw mut d, sub(c, a), add(c, a), PALETTE.get().line, 1);
                 a.x = -a.x;
-                segment(&raw mut d, sub(c, a), add(c, a), palette.line, 1);
+                segment(&raw mut d, sub(c, a), add(c, a), PALETTE.get().line, 1);
             }
             i += 1;
         }
     }
-    if dim_tool(app.variant) {
-        let opts: *mut Json = app.tool_options;
-        let q: V = if app.drag == 1 {
-            app.end
+    if dim_tool(app().variant.get()) {
+        let opts: *mut Json = app().tool_options.get();
+        let q: V = if app().drag.get() == 1 {
+            app().end.get()
         } else {
             (if !get(opts, c"b".as_ptr().cast_mut()).is_null()
                 || get(opts, c"cursor".as_ptr().cast_mut()).is_null()
             {
-                app.mouse
+                app().mouse.get()
             } else {
                 pt(opts, c"cursor".as_ptr().cast_mut())
             })
@@ -15160,11 +15311,11 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         drop(rows);
     }
     if ((note_sketch() as i32) != 0
-        || (note_body(app.variant) as i32) != 0
-        || app.variant == NOTE_POINT
-        || app.variant == NOTE_MARK
-        || app.variant == NOTE_LIST)
-        && app.edit_mode == 0
+        || (note_body(app().variant.get()) as i32) != 0
+        || app().variant.get() == NOTE_POINT
+        || app().variant.get() == NOTE_MARK
+        || app().variant.get() == NOTE_LIST)
+        && app().edit_mode.get() == 0
     {
         let draft: *mut Json = note_preview();
         if !draft.is_null() {
@@ -15177,11 +15328,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             drop(draft);
         }
     }
-    if (cad_picking() as i32) != 0 && !get(app.tool_options, c"hover".as_ptr().cast_mut()).is_null()
+    if (cad_picking() as i32) != 0
+        && !get(app().tool_options.get(), c"hover".as_ptr().cast_mut()).is_null()
     {
         let target: *mut Json = find_id(
             get(plan(), c"cadShapes".as_ptr().cast_mut()),
-            text(app.tool_options, c"hover".as_ptr().cast_mut()),
+            text(app().tool_options.get(), c"hover".as_ptr().cast_mut()),
         );
         if !target.is_null() && (here(target) as i32) != 0 && !item_locked(target) {
             let preview: *mut Json = copy(target);
@@ -15209,28 +15361,37 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             drop(preview);
         }
     }
-    if (cad_drawing() as i32) != 0 && (!app.sketch.is_null() || !app.arc_track.is_null()) {
+    if (cad_drawing() as i32) != 0
+        && (!app().sketch.get().is_null() || !app().arc_track.get().is_null())
+    {
         cad_overlay(&raw mut d);
     }
-    if app.variant == CAD_STRETCH
-        && (!get(app.tool_options, c"a".as_ptr().cast_mut()).is_null() || app.drag == DRAG_CAD)
+    if app().variant.get() == CAD_STRETCH
+        && (!get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()
+            || app().drag.get() == DRAG_CAD)
     {
-        let box_: bool = (get(app.tool_options, c"a".as_ptr().cast_mut())
+        let box_: bool = (get(app().tool_options.get(), c"a".as_ptr().cast_mut())
             != (null_mut::<c_void>() as *mut Json));
-        let delta: V = if app.drag == DRAG_CAD {
-            sub(app.end, app.start)
+        let delta: V = if app().drag.get() == DRAG_CAD {
+            sub(app().end.get(), app().start.get())
         } else {
             v(0.0f64, 0.0f64)
         };
         let a: V = if (box_ as i32) != 0 {
-            add(pt(app.tool_options, c"a".as_ptr().cast_mut()), delta)
+            add(
+                pt(app().tool_options.get(), c"a".as_ptr().cast_mut()),
+                delta,
+            )
         } else {
-            app.start
+            app().start.get()
         };
         let b: V = if (box_ as i32) != 0 {
-            add(pt(app.tool_options, c"b".as_ptr().cast_mut()), delta)
+            add(
+                pt(app().tool_options.get(), c"b".as_ptr().cast_mut()),
+                delta,
+            )
         } else {
-            app.end
+            app().end.get()
         };
         let mut q: [V; 4] = [a, v(a.x, b.y), b, v(b.x, a.y)];
         d.dash = 1;
@@ -15239,7 +15400,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             &raw mut q as *mut V,
             4,
             true,
-            palette.line,
+            PALETTE.get().line,
             4294967295u32,
             1,
         );
@@ -15259,7 +15420,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut q as *mut V,
                 4,
                 true,
-                palette.line,
+                PALETTE.get().line,
                 ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
                     | ((255u8 as u32) << 16)),
                 1,
@@ -15273,27 +15434,37 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         } else {
                             v(3.0f64 * step, 0.0f64)
                         };
-                        segment(&raw mut d, sub(c, u), add(c, u), palette.line, 1);
+                        segment(&raw mut d, sub(c, u), add(c, u), PALETTE.get().line, 1);
                     }
                     i += 1;
                 }
             }
             if length(delta) > 0.05f64
-                && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0
+                && (option(
+                    app().prefs.get(),
+                    c"temporaryDimensions".as_ptr().cast_mut(),
+                    true,
+                ) as i32)
+                    != 0
             {
-                dimension(&raw mut d, app.start, app.end, (-18i32 as f64) * step);
+                dimension(
+                    &raw mut d,
+                    app().start.get(),
+                    app().end.get(),
+                    (-18i32 as f64) * step,
+                );
             }
         }
     }
-    if app.variant == CAD_INSERT_BLOCK {
-        let draft: *mut Json = copy(app.tool_options);
+    if app().variant.get() == CAD_INSERT_BLOCK {
+        let draft: *mut Json = copy(app().tool_options.get());
         setpt(
             draft,
             c"at".as_ptr().cast_mut(),
-            if (app.snap_active as i32) != 0 {
-                app.snapped
+            if (app().snap_active.get() as i32) != 0 {
+                app().snapped.get()
             } else {
-                app.mouse
+                app().mouse.get()
             },
         );
         d.selected = true;
@@ -15301,47 +15472,72 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         d.selected = false;
         drop(draft);
     }
-    if option(app.prefs, c"axesFloating".as_ptr().cast_mut(), true) {
-        plan_axes(&raw mut d, world(v(16.5f64, (app.height as f64) - 58.5f64)));
+    if option(app().prefs.get(), c"axesFloating".as_ptr().cast_mut(), true) {
+        plan_axes(
+            &raw mut d,
+            world(v(16.5f64, (app().height.get() as f64) - 58.5f64)),
+        );
     }
-    if flag(app.prefs, c"axesFixed".as_ptr().cast_mut()) {
+    if flag(app().prefs.get(), c"axesFixed".as_ptr().cast_mut()) {
         plan_axes(&raw mut d, v(0.0f64, 0.0f64));
     }
-    if flag(app.prefs, c"axesOrigin".as_ptr().cast_mut()) {
+    if flag(app().prefs.get(), c"axesOrigin".as_ptr().cast_mut()) {
         let arm: f64 = 10.0f64 / tool_zoom();
-        segment(&raw mut d, v(-arm, 0.0f64), v(arm, 0.0f64), palette.line, 1);
-        segment(&raw mut d, v(0.0f64, -arm), v(0.0f64, arm), palette.line, 1);
+        segment(
+            &raw mut d,
+            v(-arm, 0.0f64),
+            v(arm, 0.0f64),
+            PALETTE.get().line,
+            1,
+        );
+        segment(
+            &raw mut d,
+            v(0.0f64, -arm),
+            v(0.0f64, arm),
+            PALETTE.get().line,
+            1,
+        );
     }
-    if app.crosshairs {
+    if app().crosshairs.get() {
         let size: f64 = clamp(
-            number(app.prefs, c"crosshairSize".as_ptr().cast_mut(), 100.0f64),
+            number(
+                app().prefs.get(),
+                c"crosshairSize".as_ptr().cast_mut(),
+                100.0f64,
+            ),
             1.0f64,
             100.0f64,
         ) / 100.0f64;
-        let a: V = v(((app.width as f64) * size) / app.zoom, 0.0f64);
-        let b: V = v(0.0f64, ((app.height as f64) * size) / app.zoom);
+        let a: V = v(
+            ((app().width.get() as f64) * size) / app().zoom.get(),
+            0.0f64,
+        );
+        let b: V = v(
+            0.0f64,
+            ((app().height.get() as f64) * size) / app().zoom.get(),
+        );
         segment(
             &raw mut d,
-            sub(app.mouse, a),
-            add(app.mouse, a),
-            palette.crosshair,
+            sub(app().mouse.get(), a),
+            add(app().mouse.get(), a),
+            PALETTE.get().crosshair,
             1,
         );
         segment(
             &raw mut d,
-            sub(app.mouse, b),
-            add(app.mouse, b),
-            palette.crosshair,
+            sub(app().mouse.get(), b),
+            add(app().mouse.get(), b),
+            PALETTE.get().crosshair,
             1,
         );
     }
-    if app.snap_active {
-        let c: V = app.snapped;
+    if app().snap_active.get() {
+        let c: V = app().snapped.get();
         let mut box_: [V; 4] = [V::default(); 4];
         let r: f64 = 5.0f64 / tool_zoom();
-        let ink: u32 = palette.snap;
+        let ink: u32 = PALETTE.get().snap;
         'cases7: {
-            match app.snap_kind {
+            match app().snap_kind.get() {
                 SNAP_MID => {
                     box_[0] = add(c, v(0.0f64, (-1.2f64) * r));
                     box_[1] = add(c, v(1.1f64 * r, 0.8f64 * r));
@@ -15398,7 +15594,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     );
                 }
                 _ => {
-                    if app.snap_kind == SNAP_NEAR {
+                    if app().snap_kind.get() == SNAP_NEAR {
                         disk_plan(&raw mut d, c, 0.45f64 * r, ink, ink, 1);
                     }
                     footprint(c, 0.0f64, 2.0f64 * r, 2.0f64 * r, &raw mut box_ as *mut V);
@@ -15415,17 +15611,25 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             }
         }
     }
-    if (app.drag == 1 || app.variant == CAM_WALL)
-        && app.variant >= CAM_PLACE
-        && app.variant <= CAM_WALL
+    if (app().drag.get() == 1 || app().variant.get() == CAM_WALL)
+        && app().variant.get() >= CAM_PLACE
+        && app().variant.get() <= CAM_WALL
     {
         let mut edge: [V; 2] = [V::default(); 2];
-        let a: V = if app.drag == 1 { app.start } else { app.mouse };
-        let b: V = if app.drag == 1 { app.end } else { a };
-        let preview: *mut Json = camera_preview(app.variant, a, b, &raw mut edge as *mut V);
+        let a: V = if app().drag.get() == 1 {
+            app().start.get()
+        } else {
+            app().mouse.get()
+        };
+        let b: V = if app().drag.get() == 1 {
+            app().end.get()
+        } else {
+            a
+        };
+        let preview: *mut Json = camera_preview(app().variant.get(), a, b, &raw mut edge as *mut V);
         if !preview.is_null() {
-            if app.variant == CAM_WALL {
-                segment(&raw mut d, edge[0], edge[1], palette.line, 4);
+            if app().variant.get() == CAM_WALL {
+                segment(&raw mut d, edge[0], edge[1], PALETTE.get().line, 4);
             }
             d.selected = true;
             camera_marker(&raw mut d, preview, true);
@@ -15434,28 +15638,28 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         }
     }
     if (plane_pending() as i32) != 0
-        && !get(app.tool_options, c"firstPt".as_ptr().cast_mut()).is_null()
+        && !get(app().tool_options.get(), c"firstPt".as_ptr().cast_mut()).is_null()
     {
-        let x: V = pt(app.tool_options, c"firstPt".as_ptr().cast_mut());
-        let mut y: V = if (app.snap_active as i32) != 0 {
-            app.snapped
+        let x: V = pt(app().tool_options.get(), c"firstPt".as_ptr().cast_mut());
+        let mut y: V = if (app().snap_active.get() as i32) != 0 {
+            app().snapped.get()
         } else {
-            app.mouse
+            app().mouse.get()
         };
-        if app.variant == GABLE_LINE {
+        if app().variant.get() == GABLE_LINE {
             y = gable_target(x, y, keydown(17));
         }
-        segment(&raw mut d, x, y, palette.line, 2);
+        segment(&raw mut d, x, y, PALETTE.get().line, 2);
     } else if plane_pending() {
-        let a: V = pt(app.tool_options, c"a".as_ptr().cast_mut());
-        let b: V = pt(app.tool_options, c"b".as_ptr().cast_mut());
+        let a: V = pt(app().tool_options.get(), c"a".as_ptr().cast_mut());
+        let b: V = pt(app().tool_options.get(), c"b".as_ptr().cast_mut());
         let mut u: V = perp(unit(sub(b, a)));
         let mut h: f64 = dot(
             sub(
-                if (app.snap_active as i32) != 0 {
-                    app.snapped
+                if (app().snap_active.get() as i32) != 0 {
+                    app().snapped.get()
                 } else {
-                    app.mouse
+                    app().mouse.get()
                 },
                 a,
             ),
@@ -15465,7 +15669,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             u = mul(u, -1i32 as f64);
             h = -h;
         }
-        let over: f64 = if app.variant == CEILING_PLANE {
+        let over: f64 = if app().variant.get() == CEILING_PLANE {
             0.0f64
         } else {
             plane_overhang()
@@ -15476,12 +15680,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             add(b, mul(u, h)),
             add(a, mul(u, h)),
         ];
-        if app.variant == CEILING_PLANE && h >= 6.0f64 {
+        if app().variant.get() == CEILING_PLANE && h >= 6.0f64 {
             draw_ceiling_slope(
                 &raw mut d,
                 &raw mut q as *mut V,
                 plane_pitch(),
-                palette.line,
+                PALETTE.get().line,
             );
         } else {
             path(
@@ -15489,14 +15693,14 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut q as *mut V,
                 4,
                 true,
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 2,
             );
-            dashed(&raw mut d, a, b, palette.line);
+            dashed(&raw mut d, a, b, PALETTE.get().line);
         }
     }
-    if !app.sketch.is_null() && (run_drawing() as i32) != 0 {
+    if !app().sketch.get().is_null() && (run_drawing() as i32) != 0 {
         let preview: *mut Json = run_preview();
         if !preview.is_null() {
             run_plan(&raw mut d, preview, 0, true);
@@ -15504,7 +15708,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         }
         let mut box_: [V; 4] = [V::default(); 4];
         footprint(
-            xy(at(app.sketch, 0)),
+            xy(at(app().sketch.get(), 0)),
             0.0f64,
             7.0f64 / tool_zoom(),
             7.0f64 / tool_zoom(),
@@ -15515,22 +15719,22 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             &raw mut box_ as *mut V,
             4,
             true,
-            palette.line,
-            palette.line,
+            PALETTE.get().line,
+            PALETTE.get().line,
             1,
         );
-    } else if count(app.sketch) != 0 && !cad_drawing() && !note_sketch() {
+    } else if count(app().sketch.get()) != 0 && !cad_drawing() && !note_sketch() {
         let mut q: [V; 1025] = [V::default(); 1025];
         let mut n: i32 = 0;
         {
             let mut i: i32 = 0;
-            while i < count(app.sketch) {
+            while i < count(app().sketch.get()) {
                 if n < 1024 {
                     q[{
                         let old = n;
                         n += 1;
                         old
-                    } as usize] = xy(at(app.sketch, i));
+                    } as usize] = xy(at(app().sketch.get(), i));
                 }
                 i += 1;
             }
@@ -15541,16 +15745,16 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             n += 1;
             old
         } as usize] = if (site_drawing as i32) != 0 {
-            app.end
+            app().end.get()
         } else {
-            (if (app.snap_active as i32) != 0 {
-                app.snapped
+            (if (app().snap_active.get() as i32) != 0 {
+                app().snapped.get()
             } else {
-                app.mouse
+                app().mouse.get()
             })
         };
         if site_drawing {
-            let pts: *mut Json = copy(app.sketch);
+            let pts: *mut Json = copy(app().sketch.get());
             if dist(q[(n - 1) as usize], q[(n - 2) as usize]) > 0.01f64 {
                 push(pts, point(q[(n - 1) as usize]));
             }
@@ -15558,8 +15762,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 site_preview_plan(&raw mut d, pts);
             }
             drop(pts);
-            if (app.sketch_closed as i32) != 0 && n >= 3 {
-                dashed(&raw mut d, q[(n - 1) as usize], q[0], palette.line);
+            if (app().sketch_closed.get() as i32) != 0 && n >= 3 {
+                dashed(&raw mut d, q[(n - 1) as usize], q[0], PALETTE.get().line);
             }
             if (n > 3
                 && (site_closes() as i32) != 0
@@ -15591,7 +15795,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 );
             }
             if dist(q[(n - 1) as usize], q[(n - 2) as usize]) > 1.0f64
-                && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0
+                && (option(
+                    app().prefs.get(),
+                    c"temporaryDimensions".as_ptr().cast_mut(),
+                    true,
+                ) as i32)
+                    != 0
             {
                 dimension(
                     &raw mut d,
@@ -15605,8 +15814,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             &raw mut d,
             &raw mut q as *mut V,
             n,
-            !site_drawing && (app.sketch_closed as i32) != 0 && n >= 3,
-            palette.line,
+            !site_drawing && (app().sketch_closed.get() as i32) != 0 && n >= 3,
+            PALETTE.get().line,
             4294967295u32,
             2,
         );
@@ -15627,12 +15836,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         &raw mut box_ as *mut V,
                         4,
                         true,
-                        palette.line,
+                        PALETTE.get().line,
                         (if i != 0 {
                             ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
                                 | ((255u8 as u32) << 16))
                         } else {
-                            palette.line
+                            PALETTE.get().line
                         }),
                         1,
                     );
@@ -15641,28 +15850,34 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             }
         }
     }
-    if !app.draft_path.is_null() {
+    if !app().draft_path.get().is_null() {
         draft_walk(&raw mut d);
     }
-    let grip: f64 = ((2 * palette.handle_size + 1) as f64) / tool_zoom();
-    let ring: *mut Json = if app.tool == SELECT_TOOL && selection_count() == 1 && !app.printing {
-        editable_ring(app.sel)
-    } else {
-        null_mut::<Json>()
-    };
-    let run: bool = !ring.is_null() && !run_info(app.sel).is_null();
-    let site: bool = !ring.is_null() && (site_is_path(app.sel) as i32) != 0;
-    let open_ring: bool = !ring.is_null() && (open_edit_path(app.sel) as i32) != 0;
-    let cad_item: bool = selection_count() == 1 && (cad_selected(app.sel) as i32) != 0;
+    let grip: f64 = ((2 * PALETTE.get().handle_size + 1) as f64) / tool_zoom();
+    let ring: *mut Json =
+        if app().tool.get() == SELECT_TOOL && selection_count() == 1 && !app().printing.get() {
+            editable_ring(app().sel.get())
+        } else {
+            null_mut::<Json>()
+        };
+    let run: bool = !ring.is_null() && !run_info(app().sel.get()).is_null();
+    let site: bool = !ring.is_null() && (site_is_path(app().sel.get()) as i32) != 0;
+    let open_ring: bool = !ring.is_null() && (open_edit_path(app().sel.get()) as i32) != 0;
+    let cad_item: bool = selection_count() == 1 && (cad_selected(app().sel.get()) as i32) != 0;
     if (cad_item as i32) != 0
         && (is(
-            app.sel,
+            app().sel.get(),
             c"kind".as_ptr().cast_mut(),
             c"line".as_ptr().cast_mut(),
         ) as i32)
             != 0
         && count(ring) == 2
-        && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0
+        && (option(
+            app().prefs.get(),
+            c"temporaryDimensions".as_ptr().cast_mut(),
+            true,
+        ) as i32)
+            != 0
     {
         dimension(
             &raw mut d,
@@ -15684,13 +15899,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     &raw mut q as *mut V,
                     4,
                     true,
-                    palette.line,
-                    palette.handle,
+                    PALETTE.get().line,
+                    PALETTE.get().handle,
                     1,
                 );
                 if ((!cad_item
                     || (is(
-                        app.sel,
+                        app().sel.get(),
                         c"kind".as_ptr().cast_mut(),
                         c"polyline".as_ptr().cast_mut(),
                     ) as i32)
@@ -15715,37 +15930,43 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         &raw mut q as *mut V,
                         4,
                         true,
-                        palette.line,
-                        palette.secondary,
+                        PALETTE.get().line,
+                        PALETTE.get().secondary,
                         1,
                     );
                     if (run as i32) != 0
-                        && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true)
-                            as i32)
+                        && (option(
+                            app().prefs.get(),
+                            c"temporaryDimensions".as_ptr().cast_mut(),
+                            true,
+                        ) as i32)
                             != 0
                     {
                         let half: f64 = if (is(
-                            run_info(app.sel),
+                            run_info(app().sel.get()),
                             c"family".as_ptr().cast_mut(),
                             c"duct".as_ptr().cast_mut(),
                         ) as i32)
                             != 0
                         {
-                            (run_width(app.sel) / 2.0f64)
+                            (run_width(app().sel.get()) / 2.0f64)
                         } else {
                             0.0f64
                         };
                         dimension(&raw mut d, a, b, half + 20.0f64 / tool_zoom());
                     } else if (site as i32) != 0
-                        && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true)
-                            as i32)
+                        && (option(
+                            app().prefs.get(),
+                            c"temporaryDimensions".as_ptr().cast_mut(),
+                            true,
+                        ) as i32)
                             != 0
                     {
                         dimension(
                             &raw mut d,
                             a,
                             b,
-                            number(app.sel, c"width".as_ptr().cast_mut(), 0.0f64) * 0.5f64
+                            number(app().sel.get(), c"width".as_ptr().cast_mut(), 0.0f64) * 0.5f64
                                 + 18.0f64 / tool_zoom(),
                         );
                     }
@@ -15754,14 +15975,19 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             i += 1;
         }
     }
-    if app.tool == SELECT_TOOL
+    if app().tool.get() == SELECT_TOOL
         && selection_count() == 1
-        && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0
+        && (option(
+            app().prefs.get(),
+            c"temporaryDimensions".as_ptr().cast_mut(),
+            true,
+        ) as i32)
+            != 0
     {
         let mut list: [Clearance; 8] = [Clearance::default(); 8];
         let n: i32 = clearances(
             plan(),
-            app.sel,
+            app().sel.get(),
             tool_zoom(),
             &raw mut list as *mut Clearance,
         );
@@ -15773,14 +15999,14 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     let a: V = add(g.a, g.shift);
                     let b: V = add(g.b, g.shift);
                     let size: f64 = fmin(7.0f64 / tool_zoom(), g.value / 3.0f64);
-                    segment(&raw mut d, a, b, palette.line, 1);
+                    segment(&raw mut d, a, b, PALETTE.get().line, 1);
                     line_head(
                         &raw mut d,
                         a,
                         b,
                         c"arrow".as_ptr().cast_mut(),
                         size,
-                        palette.line,
+                        PALETTE.get().line,
                         1,
                     );
                     line_head(
@@ -15789,19 +16015,19 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         a,
                         c"arrow".as_ptr().cast_mut(),
                         size,
-                        palette.line,
+                        PALETTE.get().line,
                         1,
                     );
                     if length(g.shift) > 0.001f64 {
-                        segment(&raw mut d, g.a, a, palette.line, 1);
-                        segment(&raw mut d, g.b, b, palette.line, 1);
+                        segment(&raw mut d, g.a, a, PALETTE.get().line, 1);
+                        segment(&raw mut d, g.b, b, PALETTE.get().line, 1);
                     }
                     styled_caption(
                         &raw mut d,
                         mul(add(a, b), 0.5f64),
                         &raw mut g.label as *mut i8,
                         13,
-                        palette.line,
+                        PALETTE.get().line,
                         0.0f64,
                         true,
                         false,
@@ -15814,18 +16040,22 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     }
     let selected_dim: bool = selection_count() == 1
         && strcmp(
-            entity_group(plan(), app.sel),
+            entity_group(plan(), app().sel.get()),
             c"dimensions".as_ptr().cast_mut(),
         ) == 0;
-    let mut grip_a: V = pt(app.sel, c"a".as_ptr().cast_mut());
-    let mut grip_b: V = pt(app.sel, c"b".as_ptr().cast_mut());
+    let mut grip_a: V = pt(app().sel.get(), c"a".as_ptr().cast_mut());
+    let mut grip_b: V = pt(app().sel.get(), c"b".as_ptr().cast_mut());
     if selected_dim {
-        if !app.printing {
-            dim_handles(app.sel, Some(draw_dim_handle), &raw mut d as *mut c_void);
+        if !app().printing.get() {
+            dim_handles(
+                app().sel.get(),
+                Some(draw_dim_handle),
+                &raw mut d as *mut c_void,
+            );
         }
     } else if selection_count() == 1
-        && (!get(app.sel, c"a".as_ptr().cast_mut()).is_null()
-            || (frame_endpoints(app.sel, &raw mut grip_a, &raw mut grip_b) as i32) != 0)
+        && (!get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
+            || (frame_endpoints(app().sel.get(), &raw mut grip_a, &raw mut grip_b) as i32) != 0)
     {
         let a: V = grip_a;
         let b: V = grip_b;
@@ -15841,25 +16071,27 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         grip,
                         &raw mut q as *mut V,
                     );
-                    let handle: u32 =
-                        if (option(app.prefs, c"startEndIndicators".as_ptr().cast_mut(), true)
-                            as i32)
-                            != 0
-                        {
-                            (if i != 0 {
-                                palette.secondary
-                            } else {
-                                palette.selected_edge
-                            })
+                    let handle: u32 = if (option(
+                        app().prefs.get(),
+                        c"startEndIndicators".as_ptr().cast_mut(),
+                        true,
+                    ) as i32)
+                        != 0
+                    {
+                        (if i != 0 {
+                            PALETTE.get().secondary
                         } else {
-                            palette.handle
-                        };
+                            PALETTE.get().selected_edge
+                        })
+                    } else {
+                        PALETTE.get().handle
+                    };
                     path(
                         &raw mut d,
                         &raw mut q as *mut V,
                         4,
                         true,
-                        palette.line,
+                        PALETTE.get().line,
                         handle,
                         1,
                     );
@@ -15867,42 +16099,48 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 i += 1;
             }
         }
-        if !get(app.sel, c"thickness".as_ptr().cast_mut()).is_null() {
+        if !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null() {
             dimension(&raw mut d, a, b, (-20i32 as f64) / tool_zoom());
         }
     }
     let mut grips: PlanGrips = plan_grips();
-    let stair_selected: bool = !app.sel.is_null()
+    let stair_selected: bool = !app().sel.get().is_null()
         && selection_count() == 1
-        && !get(app.sel, c"type".as_ptr().cast_mut()).is_null()
-        && find_id(get(plan(), c"stairs".as_ptr().cast_mut()), id(app.sel)) == app.sel;
-    if (stair_selected as i32) != 0 && !app.printing && app.drag == 0 {
-        stair_dimensions(&raw mut d, app.sel);
+        && !get(app().sel.get(), c"type".as_ptr().cast_mut()).is_null()
+        && find_id(
+            get(plan(), c"stairs".as_ptr().cast_mut()),
+            id(app().sel.get()),
+        ) == app().sel.get();
+    if (stair_selected as i32) != 0 && !app().printing.get() && app().drag.get() == 0 {
+        stair_dimensions(&raw mut d, app().sel.get());
     }
-    if !app.printing && app.drag == 0 && !get(app.sel, c"curve".as_ptr().cast_mut()).is_null() {
+    if !app().printing.get()
+        && app().drag.get() == 0
+        && !get(app().sel.get(), c"curve".as_ptr().cast_mut()).is_null()
+    {
         let mut curve: CurveChain = CurveChain::default();
-        if curve_chain(plan(), app.sel, &raw mut curve) {
+        if curve_chain(plan(), app().sel.get(), &raw mut curve) {
             arc_readout(
                 &raw mut d,
                 curve.center,
                 curve.points[0],
                 curve.sweep,
-                num(app.sel, c"thickness".as_ptr().cast_mut()),
+                num(app().sel.get(), c"thickness".as_ptr().cast_mut()),
             );
         }
     }
-    if !app.printing
+    if !app().printing.get()
         && selection_count() == 1
-        && (!get(app.sel, c"from".as_ptr().cast_mut()).is_null()
-            || !get(app.sel, c"catalogId".as_ptr().cast_mut()).is_null())
+        && (!get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
+            || !get(app().sel.get(), c"catalogId".as_ptr().cast_mut()).is_null())
     {
         circuit_overlay(&raw mut d);
     }
     draw_grips(&raw mut d, &raw mut grips, grip);
     if selection_count() == 1
-        && !app.printing
+        && !app().printing.get()
         && (is(
-            device_meta(app.sel),
+            device_meta(app().sel.get()),
             c"mount".as_ptr().cast_mut(),
             c"wall".as_ptr().cast_mut(),
         ) as i32)
@@ -15912,8 +16150,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         let mut label: [i8; 96] = [0; 96];
         plan_length(
             &raw mut h as *mut i8,
-            num(app.sel, c"elevation".as_ptr().cast_mut())
-                + 0.5f64 * num(app.sel, c"height".as_ptr().cast_mut()),
+            num(app().sel.get(), c"elevation".as_ptr().cast_mut())
+                + 0.5f64 * num(app().sel.get(), c"height".as_ptr().cast_mut()),
             plan(),
         );
         snprintf(
@@ -15923,20 +16161,29 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             &raw mut h as *mut i8,
         );
         let pos: V = sub(
-            device_anchor(app.sel),
+            device_anchor(app().sel.get()),
             rotate(
                 v(0.0f64, 4.0f64 + 8.0f64 / tool_zoom()),
-                num(app.sel, c"rotation".as_ptr().cast_mut()),
+                num(app().sel.get(), c"rotation".as_ptr().cast_mut()),
             ),
         );
-        caption(&raw mut d, pos, &raw mut label as *mut i8, 10, palette.line);
+        caption(
+            &raw mut d,
+            pos,
+            &raw mut label as *mut i8,
+            10,
+            PALETTE.get().line,
+        );
     }
-    if app.bending {
+    if app().bending.get() {
         bending_wall(&raw mut d);
     }
-    if app.edit_mode == POSITION_PASTE {
+    if app().edit_mode.get() == POSITION_PASTE {
         draw_paste(&raw mut d);
-    } else if app.variant == FRAME_REF && app.drag == 0 && app.edit_mode == 0 {
+    } else if app().variant.get() == FRAME_REF
+        && app().drag.get() == 0
+        && app().edit_mode.get() == 0
+    {
         let marker: *mut Json = node(OBJECT);
         setstr(
             marker,
@@ -15946,23 +16193,31 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         setpt(
             marker,
             c"a".as_ptr().cast_mut(),
-            snap_position(app.mouse, false, keydown(17), keydown(83), false),
+            snap_position(app().mouse.get(), false, keydown(17), keydown(83), false),
         );
         d.selected = true;
         frame_line_plan(&raw mut d, marker, true);
         d.selected = false;
         drop(marker);
-    } else if app.variant == WALL_REGION
-        && app.edit_mode == 0
-        && !app.chorded
-        && (app.drag == 0 || app.drag == 1)
+    } else if app().variant.get() == WALL_REGION
+        && app().edit_mode.get() == 0
+        && !app().chorded.get()
+        && (app().drag.get() == 0 || app().drag.get() == 1)
     {
-        let a: V = if app.drag != 0 { app.start } else { app.mouse };
-        let b: V = if app.drag != 0 { app.end } else { a };
+        let a: V = if app().drag.get() != 0 {
+            app().start.get()
+        } else {
+            app().mouse.get()
+        };
+        let b: V = if app().drag.get() != 0 {
+            app().end.get()
+        } else {
+            a
+        };
         let w: *mut Json = region_wall_at(a);
         let draft: *mut Json = region_draft(w, a, b, dist(a, b) * tool_zoom() < 4.0f64);
         if !draft.is_null() {
-            region_linework(&raw mut d, w, draft, palette.line);
+            region_linework(&raw mut d, w, draft, PALETTE.get().line);
             if !flag(draft, c"full".as_ptr().cast_mut()) {
                 dimension(
                     &raw mut d,
@@ -15974,18 +16229,22 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             drop(draft);
         }
     } else if (roof_placement() as i32) != 0
-        && app.variant != CEILING_PLANE
-        && app.variant != ROOF_PLANE
-        && app.edit_mode == 0
-        && !app.chorded
-        && (app.drag == 0 || app.drag == 1)
+        && app().variant.get() != CEILING_PLANE
+        && app().variant.get() != ROOF_PLANE
+        && app().edit_mode.get() == 0
+        && !app().chorded.get()
+        && (app().drag.get() == 0 || app().drag.get() == 1)
     {
-        let a: V = if app.drag != 0 {
-            app.start
+        let a: V = if app().drag.get() != 0 {
+            app().start.get()
         } else {
-            snap_position(app.mouse, false, keydown(17), keydown(83), false)
+            snap_position(app().mouse.get(), false, keydown(17), keydown(83), false)
         };
-        let b: V = if app.drag != 0 { app.end } else { a };
+        let b: V = if app().drag.get() != 0 {
+            app().end.get()
+        } else {
+            a
+        };
         let mut r: *mut Json = null_mut::<Json>();
         let o: *mut Json = roof_draft(a, b, &raw mut r);
         if !o.is_null() && !get(o, c"at".as_ptr().cast_mut()).is_null() {
@@ -16003,7 +16262,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                                     &raw mut d,
                                     xy(at(outline, j)),
                                     xy(at(outline, (j + 1) % count(outline))),
-                                    palette.line,
+                                    PALETTE.get().line,
                                 );
                                 j += 1;
                             }
@@ -16016,7 +16275,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 perp(pt(r, c"up".as_ptr().cast_mut())),
                 num(o, c"width".as_ptr().cast_mut()) * 0.5f64,
             );
-            segment(&raw mut d, add(a, half), sub(a, half), palette.line, 2);
+            segment(
+                &raw mut d,
+                add(a, half),
+                sub(a, half),
+                PALETTE.get().line,
+                2,
+            );
             drop(data);
         } else if !o.is_null() {
             let mut q: [V; 24] = [V::default(); 24];
@@ -16026,22 +16291,26 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut q as *mut V,
                 n,
                 true,
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 2,
             );
         }
         drop(o);
     } else if (opening_tool() as i32) != 0
-        && app.edit_mode == 0
-        && !app.chorded
-        && (app.drag == 0 || app.drag == 1)
+        && app().edit_mode.get() == 0
+        && !app().chorded.get()
+        && (app().drag.get() == 0 || app().drag.get() == 1)
     {
         let c: OpeningPlacement = opening_candidate(
             null_mut::<Json>(),
-            if app.drag != 0 { app.start } else { app.mouse },
-            if app.drag != 0 {
-                (&raw mut app.end)
+            if app().drag.get() != 0 {
+                app().start.get()
+            } else {
+                app().mouse.get()
+            },
+            if app().drag.get() != 0 {
+                (app().end.as_ptr())
             } else {
                 null_mut::<V>()
             },
@@ -16073,7 +16342,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 4,
                 true,
                 (if (c.fit as i32) != 0 {
-                    palette.line
+                    PALETTE.get().line
                 } else {
                     ((((194u8 as i32) | (((65u8 as u16) as i32) << 8)) as u32)
                         | ((45u8 as u32) << 16))
@@ -16083,30 +16352,34 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             );
         }
         drop(c.draft);
-    } else if app.tool == STAIR
-        && app.edit_mode == 0
-        && !app.chorded
-        && (app.drag == 0 || app.drag == 1)
+    } else if app().tool.get() == STAIR
+        && app().edit_mode.get() == 0
+        && !app().chorded.get()
+        && (app().drag.get() == 0 || app().drag.get() == 1)
     {
-        let a: V = if app.drag != 0 {
-            app.start
+        let a: V = if app().drag.get() != 0 {
+            app().start.get()
         } else {
-            (if (app.snap_active as i32) != 0 {
-                app.snapped
+            (if (app().snap_active.get() as i32) != 0 {
+                app().snapped.get()
             } else {
-                app.mouse
+                app().mouse.get()
             })
         };
-        let b: V = if app.drag != 0 { app.end } else { a };
+        let b: V = if app().drag.get() != 0 {
+            app().end.get()
+        } else {
+            a
+        };
         let o: *mut Json = stair_draft(
             a,
             b,
-            (if app.drag != 0 {
-                (app.drag_ctrl as i32)
+            (if app().drag.get() != 0 {
+                (app().drag_ctrl.get() as i32)
             } else {
                 (keydown(17) as i32)
             }) != 0,
-            app.drag != 0 && (app.press_alt as i32) != 0,
+            app().drag.get() != 0 && (app().press_alt.get() as i32) != 0,
         );
         if !o.is_null() {
             let mut l: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
@@ -16127,13 +16400,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     ((((194u8 as i32) | (((65u8 as u16) as i32) << 8)) as u32)
                         | ((45u8 as u32) << 16))
                 } else {
-                    palette.line
+                    PALETTE.get().line
                 }),
             );
-            if app.drag != 0
+            if app().drag.get() != 0
                 && dist(a, b) >= 12.0f64
-                && app.variant != STAIR_KIND
-                && (app.stair_kind == 0 || app.stair_kind == 6)
+                && app().variant.get() != STAIR_KIND
+                && (app().stair_kind.get() == 0 || app().stair_kind.get() == 6)
             {
                 dimension(
                     &raw mut d,
@@ -16144,11 +16417,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             }
             drop(o);
         }
-    } else if app.drag == 1 || (app.chain as i32) != 0 {
-        let a: V = app.start;
-        let b: V = app.end;
-        if app.tool == SELECT_TOOL
-            && (app.sel.is_null() || app.marquee != 0 || app.edit_mode == ZOOM_REGION)
+    } else if app().drag.get() == 1 || (app().chain.get() as i32) != 0 {
+        let a: V = app().start.get();
+        let b: V = app().end.get();
+        if app().tool.get() == SELECT_TOOL
+            && (app().sel.get().is_null()
+                || app().marquee.get() != 0
+                || app().edit_mode.get() == ZOOM_REGION)
         {
             let mut rect0: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
             path(
@@ -16156,49 +16431,66 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut rect0 as *mut V,
                 4,
                 true,
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 1,
             );
-        } else if app.tool == SELECT_TOOL && !app.sel.is_null() {
+        } else if app().tool.get() == SELECT_TOOL && !app().sel.get().is_null() {
             if selection_count() > 1 && (grips.box_.valid as i32) != 0 {
                 group_preview(&raw mut d, &raw mut grips, a, b);
             } else if selection_count() == 1
-                && !get(app.sel, c"thickness".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"a".as_ptr().cast_mut()).is_null()
-                && find_id(get(plan(), c"walls".as_ptr().cast_mut()), id(app.sel)) == app.sel
+                && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
+                && find_id(
+                    get(plan(), c"walls".as_ptr().cast_mut()),
+                    id(app().sel.get()),
+                ) == app().sel.get()
             {
                 wall_preview(&raw mut d, a, b);
-            } else if selection_count() == 1 && solar_source(app.sel) == app.sel {
-                let draft: *mut Json = copy(app.sel);
-                solar_move(draft, a, b, app.handle);
+            } else if selection_count() == 1 && solar_source(app().sel.get()) == app().sel.get() {
+                let draft: *mut Json = copy(app().sel.get());
+                solar_move(draft, a, b, app().handle.get());
                 let start: V = pt(draft, c"at".as_ptr().cast_mut());
                 let head: V = solar_head(draft);
-                segment(&raw mut d, start, head, palette.line, 2);
+                segment(&raw mut d, start, head, PALETTE.get().line, 2);
                 disk_plan(
                     &raw mut d,
                     head,
                     5.0f64 / fmax(0.01f64, tool_zoom()),
-                    palette.line,
-                    palette.handle,
+                    PALETTE.get().line,
+                    PALETTE.get().handle,
                     1,
                 );
                 drop(draft);
             } else if selection_count() == 1
-                && !get(app.sel, c"position".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"target".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"position".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"target".as_ptr().cast_mut()).is_null()
             {
-                let draft: *mut Json = copy(app.sel);
-                if camera_drag(draft, app.handle, a, b, app.drag_shift, true) {
+                let draft: *mut Json = copy(app().sel.get());
+                if camera_drag(
+                    draft,
+                    app().handle.get(),
+                    a,
+                    b,
+                    app().drag_shift.get(),
+                    true,
+                ) {
                     d.selected = true;
                     camera_marker(&raw mut d, draft, true);
                     d.selected = false;
                 }
                 drop(draft);
-            } else if selection_count() == 1 && (movable_note(app.sel) as i32) != 0 {
-                let draft: *mut Json = copy(app.sel);
+            } else if selection_count() == 1 && (movable_note(app().sel.get()) as i32) != 0 {
+                let draft: *mut Json = copy(app().sel.get());
                 let nums: *mut Json = note_numbers(plan());
-                if move_note(draft, app.handle, a, b, app.drag_shift, true) {
+                if move_note(
+                    draft,
+                    app().handle.get(),
+                    a,
+                    b,
+                    app().drag_shift.get(),
+                    true,
+                ) {
                     d.selected = true;
                     annotation_plan(&raw mut d, draft, nums);
                     d.selected = false;
@@ -16206,9 +16498,15 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 drop(nums);
                 drop(draft);
             } else if stair_selected {
-                let draft: *mut Json = copy(app.sel);
-                if app.handle > GRIP_MOVE && app.handle < GRIP_END {
-                    drag_shape(draft, app.handle, b, app.drag_ctrl, app.drag_shift);
+                let draft: *mut Json = copy(app().sel.get());
+                if app().handle.get() > GRIP_MOVE && app().handle.get() < GRIP_END {
+                    drag_shape(
+                        draft,
+                        app().handle.get(),
+                        b,
+                        app().drag_ctrl.get(),
+                        app().drag_shift.get(),
+                    );
                 } else {
                     setxy(draft, add(xy(draft), sub(b, a)));
                 }
@@ -16217,12 +16515,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 d.selected = false;
                 stair_dimensions(&raw mut d, draft);
                 drop(draft);
-            } else if !get(app.sel, c"src".as_ptr().cast_mut()).is_null()
-                && !cad_source_data(plan(), app.sel).is_null()
+            } else if !get(app().sel.get(), c"src".as_ptr().cast_mut()).is_null()
+                && !cad_source_data(plan(), app().sel.get()).is_null()
             {
-                let draft: *mut Json = copy(app.sel);
-                if app.handle == GRIP_ROTATE || app.handle == GRIP_EDGE {
-                    resize_import(draft, app.handle, a, b, app.drag_shift);
+                let draft: *mut Json = copy(app().sel.get());
+                if app().handle.get() == GRIP_ROTATE || app().handle.get() == GRIP_EDGE {
+                    resize_import(draft, app().handle.get(), a, b, app().drag_shift.get());
                 } else {
                     translate_body(draft, sub(b, a));
                 }
@@ -16231,12 +16529,18 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 draw_import(&raw mut d, draft, &raw mut remaining);
                 d.selected = false;
                 drop(draft);
-            } else if !get(app.sel, c"def".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"at".as_ptr().cast_mut()).is_null()
+            } else if !get(app().sel.get(), c"def".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"at".as_ptr().cast_mut()).is_null()
             {
-                let draft: *mut Json = copy(app.sel);
-                if app.handle == GRIP_ROTATE {
-                    drag_shape(draft, app.handle, b, app.drag_ctrl, app.drag_shift);
+                let draft: *mut Json = copy(app().sel.get());
+                if app().handle.get() == GRIP_ROTATE {
+                    drag_shape(
+                        draft,
+                        app().handle.get(),
+                        b,
+                        app().drag_ctrl.get(),
+                        app().drag_shift.get(),
+                    );
                 } else {
                     translate_body(draft, sub(b, a));
                 }
@@ -16245,13 +16549,17 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 d.selected = false;
                 drop(draft);
             } else if cad_item {
-                let draft: *mut Json = copy(app.sel);
-                if cad_drag_shape(draft, app.handle, a, b) {
+                let draft: *mut Json = copy(app().sel.get());
+                if cad_drag_shape(draft, app().handle.get(), a, b) {
                     d.selected = true;
                     shape(&raw mut d, draft);
                     d.selected = false;
                     let pts: *mut Json = get(draft, c"pts".as_ptr().cast_mut());
-                    if option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) {
+                    if option(
+                        app().prefs.get(),
+                        c"temporaryDimensions".as_ptr().cast_mut(),
+                        true,
+                    ) {
                         if is(
                             draft,
                             c"kind".as_ptr().cast_mut(),
@@ -16278,9 +16586,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                                 xy(at(pts, 2)),
                                 (-18i32 as f64) / tool_zoom(),
                             );
-                        } else if app.handle >= GRIP_EDGE && app.handle < GRIP_END {
+                        } else if app().handle.get() >= GRIP_EDGE && app().handle.get() < GRIP_END {
                             let c: V = xy(at(pts, 0));
-                            let u: V = if app.handle == GRIP_EDGE {
+                            let u: V = if app().handle.get() == GRIP_EDGE {
                                 v(
                                     number(
                                         draft,
@@ -16302,27 +16610,38 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     }
                 }
                 drop(draft);
-            } else if app.handle == GRIP_SITE_GATE {
-                let draft: *mut Json = copy(app.sel);
+            } else if app().handle.get() == GRIP_SITE_GATE {
+                let draft: *mut Json = copy(app().sel.get());
                 let index: i32 = gate_hit(draft, a);
                 if index >= 0 && (drag_gate(draft, a, b) as i32) != 0 {
                     d.selected = true;
                     fence_plan(&raw mut d, draft);
                     d.selected = false;
-                    dashed(&raw mut d, b, gate_position(draft, index), palette.line);
+                    dashed(
+                        &raw mut d,
+                        b,
+                        gate_position(draft, index),
+                        PALETTE.get().line,
+                    );
                 }
                 drop(draft);
-            } else if app.handle == GRIP_SITE_REFERENCE {
-                dashed(&raw mut d, a, b, palette.line);
-                elevation_mark(&raw mut d, b, 6.0f64 / tool_zoom(), palette.line, true);
-            } else if app.handle == GRIP_SITE_RADIUS {
+            } else if app().handle.get() == GRIP_SITE_REFERENCE {
+                dashed(&raw mut d, a, b, PALETTE.get().line);
+                elevation_mark(
+                    &raw mut d,
+                    b,
+                    6.0f64 / tool_zoom(),
+                    PALETTE.get().line,
+                    true,
+                );
+            } else if app().handle.get() == GRIP_SITE_RADIUS {
                 let radius: f64 = clamp(
-                    round(dist(b, pt(app.sel, c"c".as_ptr().cast_mut()))),
+                    round(dist(b, pt(app().sel.get(), c"c".as_ptr().cast_mut()))),
                     6.0f64,
                     1000000.0f64,
                 );
                 let mut q: [V; 48] = [V::default(); 48];
-                let center: V = pt(app.sel, c"c".as_ptr().cast_mut());
+                let center: V = pt(app().sel.get(), c"c".as_ptr().cast_mut());
                 {
                     let mut i: i32 = 0;
                     while (i < ((size_of::<[V; 48]>() / size_of::<V>()) as i32)) {
@@ -16342,14 +16661,20 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     &raw mut q as *mut V,
                     ((size_of::<[V; 48]>() / size_of::<V>()) as i32),
                     true,
-                    palette.line,
+                    PALETTE.get().line,
                     4294967295u32,
                     2,
                 );
                 dimension(&raw mut d, center, q[0], 0.0f64);
-            } else if app.handle > GRIP_MOVE && app.handle < GRIP_END {
-                let draft: *mut Json = copy(app.sel);
-                if drag_shape(draft, app.handle, b, app.drag_ctrl, app.drag_shift) {
+            } else if app().handle.get() > GRIP_MOVE && app().handle.get() < GRIP_END {
+                let draft: *mut Json = copy(app().sel.get());
+                if drag_shape(
+                    draft,
+                    app().handle.get(),
+                    b,
+                    app().drag_ctrl.get(),
+                    app().drag_shift.get(),
+                ) {
                     let w: *mut Json = host(plan(), draft);
                     if !w.is_null() {
                         symbol(&raw mut d, w, draft);
@@ -16369,13 +16694,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                             &raw mut q as *mut V,
                             4,
                             true,
-                            palette.line,
+                            PALETTE.get().line,
                             4294967295u32,
                             2,
                         );
                         preview_supported_items(&raw mut d, draft);
-                        if app.handle == GRIP_ROTATE {
-                            dashed(&raw mut d, xy(draft), b, palette.line);
+                        if app().handle.get() == GRIP_ROTATE {
+                            dashed(&raw mut d, xy(draft), b, PALETTE.get().line);
                         } else {
                             dimension(&raw mut d, q[0], q[1], (-14i32 as f64) / tool_zoom());
                             dimension(&raw mut d, q[1], q[2], (-14i32 as f64) / tool_zoom());
@@ -16383,49 +16708,55 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     }
                 }
                 drop(draft);
-            } else if !app.drag_copy
-                && !get(app.sel, c"from".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"to".as_ptr().cast_mut()).is_null()
-                && strcmp(entity_group(plan(), app.sel), c"wires".as_ptr().cast_mut()) == 0
+            } else if !app().drag_copy.get()
+                && !get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"to".as_ptr().cast_mut()).is_null()
+                && strcmp(
+                    entity_group(plan(), app().sel.get()),
+                    c"wires".as_ptr().cast_mut(),
+                ) == 0
             {
-                let draft: *mut Json = copy(app.sel);
+                let draft: *mut Json = copy(app().sel.get());
                 if wire_bend(plan(), draft, b) {
                     d.selected = true;
                     connection_plan(&raw mut d, draft);
                     d.selected = false;
                 }
                 drop(draft);
-            } else if !app.drag_copy
-                && !app.drag_ctrl
+            } else if !app().drag_copy.get()
+                && !app().drag_ctrl.get()
                 && (is(
-                    device_meta(app.sel),
+                    device_meta(app().sel.get()),
                     c"mount".as_ptr().cast_mut(),
                     c"wall".as_ptr().cast_mut(),
                 ) as i32)
                     != 0
             {
-                let draft: *mut Json = copy(app.sel);
+                let draft: *mut Json = copy(app().sel.get());
                 if drag_device(draft, b) {
                     d.selected = true;
                     symbol(&raw mut d, null_mut::<Json>(), draft);
                     d.selected = false;
                 }
                 drop(draft);
-            } else if !get(app.sel, c"wallId".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"s0".as_ptr().cast_mut()).is_null()
+            } else if !get(app().sel.get(), c"wallId".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"s0".as_ptr().cast_mut()).is_null()
             {
-                let draft: *mut Json = copy(app.sel);
+                let draft: *mut Json = copy(app().sel.get());
                 let w: *mut Json = host(plan(), draft);
                 if !w.is_null() && (translate(draft, sub(b, a), 0, b) as i32) != 0 {
-                    region_linework(&raw mut d, w, draft, palette.line);
+                    region_linework(&raw mut d, w, draft, PALETTE.get().line);
                 }
                 drop(draft);
-            } else if !get(app.sel, c"wallId".as_ptr().cast_mut()).is_null()
-                && find_id(get(plan(), c"openings".as_ptr().cast_mut()), id(app.sel)) == app.sel
+            } else if !get(app().sel.get(), c"wallId".as_ptr().cast_mut()).is_null()
+                && find_id(
+                    get(plan(), c"openings".as_ptr().cast_mut()),
+                    id(app().sel.get()),
+                ) == app().sel.get()
             {
-                let draft: *mut Json = copy(app.sel);
+                let draft: *mut Json = copy(app().sel.get());
                 let w: *mut Json = host(plan(), draft);
-                let target: V = if (app.drag_copy as i32) != 0 {
+                let target: V = if (app().drag_copy.get() as i32) != 0 {
                     add(
                         along(w, num(draft, c"offset".as_ptr().cast_mut())),
                         sub(b, a),
@@ -16433,68 +16764,81 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 } else {
                     b
                 };
-                if app.drag_copy {
+                if app().drag_copy.get() {
                     unset(draft, c"id".as_ptr().cast_mut());
                 }
-                if move_opening(draft, target, app.drag_copy) {
+                if move_opening(draft, target, app().drag_copy.get()) {
                     d.selected = true;
                     symbol(&raw mut d, host(plan(), draft), draft);
                     d.selected = false;
                 }
                 drop(draft);
-            } else if !get(app.sel, c"at".as_ptr().cast_mut()).is_null()
-                && room_index(app.sel) >= 0
-                && !automatic_room(app.sel)
+            } else if !get(app().sel.get(), c"at".as_ptr().cast_mut()).is_null()
+                && room_index(app().sel.get()) >= 0
+                && !automatic_room(app().sel.get())
             {
-                let mut draft: Room = *app.faces.room.offset(room_index(app.sel) as isize);
-                draft.tag = copy(app.sel);
-                move_room_label(app.sel, draft.tag, sub(b, a));
+                let mut draft: Room = *app()
+                    .faces
+                    .get()
+                    .room
+                    .offset(room_index(app().sel.get()) as isize);
+                draft.tag = copy(app().sel.get());
+                move_room_label(app().sel.get(), draft.tag, sub(b, a));
                 room_caption(&raw mut d, &raw mut draft);
                 drop(draft.tag);
             } else if selected_dim {
-                let draft: *mut Json = copy(app.sel);
-                if dim_drag(draft, app.handle, sub(b, a), b, true) {
+                let draft: *mut Json = copy(app().sel.get());
+                if dim_drag(draft, app().handle.get(), sub(b, a), b, true) {
                     dim_plan(&raw mut d, draft, true);
                 }
                 drop(draft);
             } else if run {
-                let draft: *mut Json = copy(app.sel);
-                if app.handle < 100 {
+                let draft: *mut Json = copy(app().sel.get());
+                if app().handle.get() < 100 {
                     translate_body(draft, sub(b, a));
                 }
-                if (app.handle < 100
-                    || (edit_run_handle(draft, app.handle, a, b, app.drag_ctrl) as i32) != 0)
+                if (app().handle.get() < 100
+                    || (edit_run_handle(draft, app().handle.get(), a, b, app().drag_ctrl.get())
+                        as i32)
+                        != 0)
                 {
                     run_plan(&raw mut d, draft, 0, true);
                 }
                 drop(draft);
             } else if !ring.is_null()
-                && !get(app.sel, c"speed".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"points".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"speed".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
             {
-                let draft: *mut Json = copy(app.sel);
-                if app.handle < 100 {
+                let draft: *mut Json = copy(app().sel.get());
+                if app().handle.get() < 100 {
                     translate_body(draft, sub(b, a));
                 }
-                if (app.handle < 100 || (edit_ring_vertex(draft, app.handle, b) as i32) != 0) {
+                if (app().handle.get() < 100
+                    || (edit_ring_vertex(draft, app().handle.get(), b) as i32) != 0)
+                {
                     draw_walk(&raw mut d, draft, true);
                 }
                 drop(draft);
             } else if !ring.is_null() {
                 let mut q = points(ring);
-                preview_ring(&mut q, app.handle, a, b);
+                preview_ring(&mut q, app().handle.get(), a, b);
                 path(
                     &raw mut d,
                     q.as_mut_ptr(),
                     q.len() as i32,
-                    !open_edit_path(app.sel),
-                    palette.line,
+                    !open_edit_path(app().sel.get()),
+                    PALETTE.get().line,
                     u32::MAX,
                     2,
                 );
-            } else if !app.drag_copy && (kitchen_item(app.sel) as i32) != 0 {
-                let draft: *mut Json = copy(app.sel);
-                let fits: bool = drag_kitchen_item(draft, sub(b, a), app.drag_ctrl, app.drag_shift);
+            } else if !app().drag_copy.get() && (kitchen_item(app().sel.get()) as i32) != 0 {
+                let draft: *mut Json = copy(app().sel.get());
+                let fits: bool = drag_kitchen_item(
+                    draft,
+                    sub(b, a),
+                    app().drag_ctrl.get(),
+                    app().drag_shift.get(),
+                );
                 let mut fp: Footprint = cabinet_outline(cabinet(plan(), draft), false);
                 path(
                     &raw mut d,
@@ -16502,7 +16846,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     fp.n,
                     true,
                     (if (fits as i32) != 0 {
-                        palette.line
+                        PALETTE.get().line
                     } else {
                         ((((188u8 as i32) | (((45u8 as u16) as i32) << 8)) as u32)
                             | ((31u8 as u32) << 16))
@@ -16514,15 +16858,15 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     preview_supported_items(&raw mut d, draft);
                 }
                 drop(draft);
-            } else if !get(app.sel, c"width".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"x".as_ptr().cast_mut()).is_null()
+            } else if !get(app().sel.get(), c"width".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"x".as_ptr().cast_mut()).is_null()
             {
                 let mut q: [V; 4] = [V::default(); 4];
                 footprint(
-                    add(xy(app.sel), sub(b, a)),
-                    num(app.sel, c"rotation".as_ptr().cast_mut()),
-                    num(app.sel, c"width".as_ptr().cast_mut()),
-                    num(app.sel, c"depth".as_ptr().cast_mut()),
+                    add(xy(app().sel.get()), sub(b, a)),
+                    num(app().sel.get(), c"rotation".as_ptr().cast_mut()),
+                    num(app().sel.get(), c"width".as_ptr().cast_mut()),
+                    num(app().sel.get(), c"depth".as_ptr().cast_mut()),
                     &raw mut q as *mut V,
                 );
                 path(
@@ -16530,53 +16874,55 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     &raw mut q as *mut V,
                     4,
                     true,
-                    palette.line,
+                    PALETTE.get().line,
                     4294967295u32,
                     2,
                 );
-                if !app.drag_copy && !get(app.sel, c"catalogId".as_ptr().cast_mut()).is_null() {
-                    let draft: *mut Json = copy(app.sel);
+                if !app().drag_copy.get()
+                    && !get(app().sel.get(), c"catalogId".as_ptr().cast_mut()).is_null()
+                {
+                    let draft: *mut Json = copy(app().sel.get());
                     setxy(draft, add(xy(draft), sub(b, a)));
                     preview_supported_items(&raw mut d, draft);
                     drop(draft);
                 }
-            } else if !get(app.sel, c"a".as_ptr().cast_mut()).is_null()
-                || !get(app.sel, c"g".as_ptr().cast_mut()).is_null()
+            } else if !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
+                || !get(app().sel.get(), c"g".as_ptr().cast_mut()).is_null()
             {
                 let mut x: V = grip_a;
                 let mut y: V = grip_b;
-                if app.handle == 1 {
+                if app().handle.get() == 1 {
                     x = b;
-                } else if app.handle == 2 {
+                } else if app().handle.get() == 2 {
                     y = b;
                 } else {
                     x = add(x, sub(b, a));
                     y = add(y, sub(b, a));
                 }
-                segment(&raw mut d, x, y, palette.line, 2);
+                segment(&raw mut d, x, y, PALETTE.get().line, 2);
             } else {
-                segment(&raw mut d, a, b, palette.line, 2);
+                segment(&raw mut d, a, b, PALETTE.get().line, 2);
             }
-        } else if app.variant >= CAM_PLACE && app.variant <= CAM_WALL {
-        } else if note_body(app.variant) {
-            if app.variant == NOTE_RICH {
+        } else if app().variant.get() >= CAM_PLACE && app().variant.get() <= CAM_WALL {
+        } else if note_body(app().variant.get()) {
+            if app().variant.get() == NOTE_RICH {
                 let mut outline0: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
                 path(
                     &raw mut d,
                     &raw mut outline0 as *mut V,
                     4,
                     true,
-                    palette.line,
+                    PALETTE.get().line,
                     4294967295u32,
                     1,
                 );
             }
-        } else if dim_tool(app.variant) {
+        } else if dim_tool(app().variant.get()) {
             if dist(a, b) * tool_zoom() < 4.0f64 {
-                segment(&raw mut d, a, b, palette.line, 1);
+                segment(&raw mut d, a, b, PALETTE.get().line, 1);
             }
         } else if frame_tool() {
-            let kind: *mut i8 = frame_line_kind(app.variant);
+            let kind: *mut i8 = frame_line_kind(app().variant.get());
             if !kind.is_null() {
                 let line: *mut Json = node(OBJECT);
                 setstr(line, c"kind".as_ptr().cast_mut(), kind);
@@ -16587,7 +16933,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 d.selected = false;
                 drop(line);
             } else if dist(a, b) > 0.01f64 {
-                let width: f64 = if app.variant == FRAME_BEAM {
+                let width: f64 = if app().variant.get() == FRAME_BEAM {
                     (1.5f64
                         * number(
                             settings(plan()),
@@ -16610,12 +16956,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     &raw mut q as *mut V,
                     4,
                     true,
-                    palette.line,
-                    palette.fill,
+                    PALETTE.get().line,
+                    PALETTE.get().fill,
                     1,
                 );
             }
-        } else if app.variant == DRAW_RAILING {
+        } else if app().variant.get() == DRAW_RAILING {
             let rail: *mut Json = railing_options();
             let mut list: RailList = RailList::default();
             setstr(
@@ -16631,23 +16977,28 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             plan_rails(&raw mut d, &raw mut list, false);
             d.selected = false;
             drop(rail);
-        } else if app.tool >= EXTERIOR && app.tool <= FOUNDATION {
+        } else if app().tool.get() >= EXTERIOR && app().tool.get() <= FOUNDATION {
             pending_wall(
                 &raw mut d,
                 a,
                 b,
-                app.variant >= CURVE_EXT && app.variant <= CURVE_PONY,
+                app().variant.get() >= CURVE_EXT && app().variant.get() <= CURVE_PONY,
             );
-        } else if app.tool == BEAM {
+        } else if app().tool.get() == BEAM {
             let draft: *mut Json = node(OBJECT);
             beam_settings(draft, a, b);
             beam_plan(&raw mut d, draft, true);
             drop(draft);
-        } else if site_shape_tool(app.variant) {
-            let pts: *mut Json = site_shape(app.variant, a, b);
+        } else if site_shape_tool(app().variant.get()) {
+            let pts: *mut Json = site_shape(app().variant.get(), a, b);
             site_preview_plan(&raw mut d, pts);
-            if !site_spline(app.variant)
-                && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0
+            if !site_spline(app().variant.get())
+                && (option(
+                    app().prefs.get(),
+                    c"temporaryDimensions".as_ptr().cast_mut(),
+                    true,
+                ) as i32)
+                    != 0
             {
                 dimension(
                     &raw mut d,
@@ -16663,11 +17014,11 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 );
             }
             drop(pts);
-        } else if app.tool == ROOM
-            || app.tool == RECT_TOOL
-            || app.tool == PATIO
-            || app.tool == DECK
-            || app.tool == SITE_BOUNDARY
+        } else if app().tool.get() == ROOM
+            || app().tool.get() == RECT_TOOL
+            || app().tool.get() == PATIO
+            || app().tool.get() == DECK
+            || app().tool.get() == SITE_BOUNDARY
         {
             let mut box_: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
             path(
@@ -16675,11 +17026,11 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut box_ as *mut V,
                 4,
                 true,
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 2,
             );
-            if app.tool == ROOM && app.variant == 0 {
+            if app().tool.get() == ROOM && app().variant.get() == 0 {
                 if fabs(a.x - b.x) >= 1.0f64 {
                     dimension(
                         &raw mut d,
@@ -16699,9 +17050,10 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     );
                 }
             }
-        } else if app.tool == CIRCLE_TOOL {
-            let ellipse: bool = app.variant == CAD_OVAL || app.variant == CAD_ELLIPSE;
-            let center: V = if app.variant == CAD_CIRCLE_RAD {
+        } else if app().tool.get() == CIRCLE_TOOL {
+            let ellipse: bool =
+                app().variant.get() == CAD_OVAL || app().variant.get() == CAD_ELLIPSE;
+            let center: V = if app().variant.get() == CAD_CIRCLE_RAD {
                 a
             } else {
                 mul(add(a, b), 0.5f64)
@@ -16723,13 +17075,17 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             if ellipse {
                 setnum(draft, c"rx".as_ptr().cast_mut(), fabs(a.x - b.x) / 2.0f64);
                 setnum(draft, c"ry".as_ptr().cast_mut(), fabs(a.y - b.y) / 2.0f64);
-                setbool(draft, c"oval".as_ptr().cast_mut(), app.variant == CAD_OVAL);
+                setbool(
+                    draft,
+                    c"oval".as_ptr().cast_mut(),
+                    app().variant.get() == CAD_OVAL,
+                );
             }
             d.selected = true;
             shape(&raw mut d, draft);
             d.selected = false;
             drop(draft);
-        } else if app.tool == SITE_HILL || app.tool == SITE_VALLEY {
+        } else if app().tool.get() == SITE_HILL || app().tool.get() == SITE_VALLEY {
             let mut q: [V; 64] = [V::default(); 64];
             {
                 let mut i: i32 = 0;
@@ -16749,19 +17105,19 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut q as *mut V,
                 64,
                 true,
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 2,
             );
         } else {
-            segment(&raw mut d, a, b, palette.line, 2);
+            segment(&raw mut d, a, b, PALETTE.get().line, 2);
         }
-        if (app.tool != SELECT_TOOL
-            && !dim_tool(app.variant)
-            && !note_body(app.variant)
-            && !site_shape_tool(app.variant)
-            && (!(app.tool >= EXTERIOR && app.tool <= FOUNDATION)
-                || app.variant == DRAW_RAILING
+        if (app().tool.get() != SELECT_TOOL
+            && !dim_tool(app().variant.get())
+            && !note_body(app().variant.get())
+            && !site_shape_tool(app().variant.get())
+            && (!(app().tool.get() >= EXTERIOR && app().tool.get() <= FOUNDATION)
+                || app().variant.get() == DRAW_RAILING
                 || (frame_tool() as i32) != 0))
         {
             dimension(&raw mut d, a, b, (-18i32 as f64) / tool_zoom());
@@ -16784,14 +17140,15 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             2,
         );
     }
-    if (app.tool == WIRE || app.drag == DRAG_CONNECTION) && !app.printing {
-        let to: *mut Json = wire_target(app.mouse);
-        let source: *mut Json = if ((app.wire_star as i32) != 0 || (keydown(16) as i32) != 0)
-            && !app.wire_first.is_null()
+    if (app().tool.get() == WIRE || app().drag.get() == DRAG_CONNECTION) && !app().printing.get() {
+        let to: *mut Json = wire_target(app().mouse.get());
+        let source: *mut Json = if ((app().wire_star.get() as i32) != 0
+            || (keydown(16) as i32) != 0)
+            && !app().wire_first.get().is_null()
         {
-            app.wire_first
+            app().wire_first.get()
         } else {
-            app.wire
+            app().wire.get()
         };
         let mut overlay = d.clone();
         overlay.selected = false;
@@ -16801,7 +17158,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut overlay,
                 device_anchor(to),
                 wire_radius(to) + 2.0f64 / tool_zoom(),
-                palette.secondary,
+                PALETTE.get().secondary,
                 4294967295u32,
                 2,
             );
@@ -16811,14 +17168,14 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             let b: V = if !to.is_null() {
                 device_anchor(to)
             } else {
-                app.mouse
+                app().mouse.get()
             };
             let mut q: [V; 25] = [V::default(); 25];
             disk_plan(
                 &raw mut overlay,
                 a,
                 wire_radius(source) + 2.0f64 / tool_zoom(),
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 2,
             );
@@ -16838,44 +17195,44 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 &raw mut q as *mut V,
                 ((size_of::<[V; 25]>() / size_of::<V>()) as i32),
                 false,
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 1,
             );
         }
     }
-    if app.variant == EL_AUTO_OUTLET
-        && !app.printing
+    if app().variant.get() == EL_AUTO_OUTLET
+        && !app().printing.get()
         && !layer_locked(c"electrical".as_ptr().cast_mut())
     {
-        let i: i32 = room_at(&raw mut app.faces, app.mouse);
+        let i: i32 = room_at(app().faces.as_ptr(), app().mouse.get());
         if i >= 0 {
             let mut overlay = d.clone();
             overlay.selected = false;
             overlay.dash = 4;
-            let r: Room = *app.faces.room.offset(i as isize);
+            let r: Room = *app().faces.get().room.offset(i as isize);
             path(
                 &raw mut overlay,
                 r.p,
                 r.n,
                 true,
-                palette.line,
+                PALETTE.get().line,
                 4294967295u32,
                 2,
             );
         }
     }
-    if app.tool == PLACE && !app.item.is_null() {
-        if (app.variant >= EL_OUTLET && app.variant <= EL_ADD_LIGHT)
-            || !get(app.item, c"electrical".as_ptr().cast_mut()).is_null()
+    if app().tool.get() == PLACE && !app().item.get().is_null() {
+        if (app().variant.get() >= EL_OUTLET && app().variant.get() <= EL_ADD_LIGHT)
+            || !get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null()
         {
             let preview: *mut Json = device_at(
                 plan(),
                 floor_data(),
-                &raw mut app.faces,
-                app.mouse,
-                app.variant,
-                app.item,
+                app().faces.as_ptr(),
+                app().mouse.get(),
+                app().variant.get(),
+                app().item.get(),
                 true,
             );
             if !preview.is_null() {
@@ -16886,10 +17243,10 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             return;
         }
         let mut ok: bool = false;
-        let preview: *mut Json = placement_preview(app.mouse, &raw mut ok);
+        let preview: *mut Json = placement_preview(app().mouse.get(), &raw mut ok);
         if !preview.is_null() {
             let color: u32 = (if (ok as i32) != 0 {
-                palette.line
+                PALETTE.get().line
             } else {
                 ((((188u8 as i32) | (((45u8 as u16) as i32) << 8)) as u32) | ((31u8 as u32) << 16))
             });
@@ -16929,36 +17286,36 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
 }
 
 unsafe fn fit_region(b: Bounds, padding: f64, minimum: f64) {
-    app.center = mul(add(b.lo, b.hi), 0.5f64);
+    app().center.set(mul(add(b.lo, b.hi), 0.5f64));
     let extent: V = sub(b.hi, b.lo);
     let pad: f64 = fmin(
         padding
-            * (if (app.printing as i32) != 0 {
+            * (if (app().printing.get() as i32) != 0 {
                 1.0f64
             } else {
                 ((ui_dpi() as f64) / 96.0f64)
             }),
-        0.12f64 * fmin(app.width as f64, app.height as f64),
+        0.12f64 * fmin(app().width.get() as f64, app().height.get() as f64),
     );
-    app.zoom = clamp(
+    app().zoom.set(clamp(
         fmin(
-            ((app.width as f64) - 2.0f64 * pad) / fmax(extent.x, minimum),
-            ((app.height as f64) - 2.0f64 * pad) / fmax(extent.y, minimum),
+            ((app().width.get() as f64) - 2.0f64 * pad) / fmax(extent.x, minimum),
+            ((app().height.get() as f64) - 2.0f64 * pad) / fmax(extent.y, minimum),
         ),
         0.002f64,
         10.0f64,
-    );
+    ));
 }
 
 unsafe fn fit_geometry(selection_only: bool, capture: *mut PasteOutline) -> Bounds {
-    let zoom: f64 = app.zoom;
-    let center: V = app.center;
-    app.zoom = if (app.printing as i32) != 0 {
+    let zoom: f64 = app().zoom.get();
+    let center: V = app().center.get();
+    app().zoom.set(if (app().printing.get() as i32) != 0 {
         1.0f64
     } else {
         ((ui_dpi() as f64) / 96.0f64)
-    };
-    app.center = v(0.0f64, 0.0f64);
+    });
+    app().center.set(v(0.0f64, 0.0f64));
     let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
     let mut d: Draw = Draw {
         dc: dc,
@@ -16974,8 +17331,8 @@ unsafe fn fit_geometry(selection_only: bool, capture: *mut PasteOutline) -> Boun
     if !dc.is_null() {
         DeleteDC(dc);
     }
-    app.zoom = zoom;
-    app.center = center;
+    app().zoom.set(zoom);
+    app().center.set(center);
     return d.extent;
 }
 
@@ -17012,7 +17369,7 @@ unsafe fn wall_limits(local: bool) -> Bounds {
 
 #[no_mangle]
 pub unsafe extern "C" fn fit_plan() {
-    if app.width <= 0 || app.height <= 0 {
+    if app().width.get() <= 0 || app().height.get() <= 0 {
         return;
     }
     let mut b: Bounds = fit_geometry(false, null_mut::<PasteOutline>());
@@ -17022,23 +17379,23 @@ pub unsafe extern "C" fn fit_plan() {
     if b.valid {
         fit_region(b, 48.0f64, 60.0f64);
     } else {
-        app.center = v(0.0f64, 0.0f64);
-        app.zoom = clamp(
+        app().center.set(v(0.0f64, 0.0f64));
+        app().zoom.set(clamp(
             0.86f64
                 * fmin(
-                    (app.width as f64) / 600.0f64,
-                    (app.height as f64) / 420.0f64,
+                    (app().width.get() as f64) / 600.0f64,
+                    (app().height.get() as f64) / 420.0f64,
                 ),
             0.002f64,
             30.0f64,
-        );
+        ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fit_building() {
     let b: Bounds = wall_limits(true);
-    if (b.valid as i32) != 0 && app.width > 0 && app.height > 0 {
+    if (b.valid as i32) != 0 && app().width.get() > 0 && app().height.get() > 0 {
         fit_region(b, 40.0f64, 60.0f64);
     } else {
         fit_plan();
@@ -17047,63 +17404,26 @@ pub unsafe extern "C" fn fit_building() {
 
 #[no_mangle]
 pub unsafe extern "C" fn remember_zoom() {
-    app.wheel_tick = 0u64;
-    if !(app.zoom > 0.0f64) {
-        return;
-    }
-    if app.zoom_count != 0 {
-        let i: i32 = app.zoom_count - 1;
-        if app.zoom_history[i as usize].scale == app.zoom
-            && dist(app.zoom_history[i as usize].center, app.center) == 0.0
-        {
-            return;
-        }
-    }
-    if (app.zoom_count == ((size_of::<[AppPart2; 50]>() / size_of::<AppPart2>()) as i32)) {
-        app.zoom_count -= 1;
-        memmove(
-            (&raw mut app.zoom_history as *mut AppPart2) as *mut c_void,
-            (&raw mut app.zoom_history as *mut AppPart2).offset(1isize) as *mut c_void,
-            ((app.zoom_count as usize) * size_of::<AppPart2>()),
-        );
-    }
-    app.zoom_history[app.zoom_count as usize].center = app.center;
-    app.zoom_history[{
-        let old = app.zoom_count;
-        app.zoom_count += 1;
-        old
-    } as usize]
-        .scale = app.zoom;
-    if app.zoom_count == 1 && !app.main.is_null() {
-        EnableMenuItem(GetMenu(app.main), ZOOM_BACK as u32, (0 | 0) as u32);
+    let editor = app();
+    if editor.remember_zoom() && !editor.main.get().is_null() {
+        EnableMenuItem(GetMenu(editor.main.get()), ZOOM_BACK as u32, 0);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn previous_zoom() -> bool {
-    app.wheel_tick = 0u64;
-    while app.zoom_count != 0 {
-        let i: i32 = {
-            app.zoom_count -= 1;
-            app.zoom_count
-        };
-        if i == 0 && !app.main.is_null() {
-            EnableMenuItem(GetMenu(app.main), ZOOM_BACK as u32, (0 | 1) as u32);
-        }
-        if app.zoom_history[i as usize].scale != app.zoom
-            || dist(app.zoom_history[i as usize].center, app.center) != 0.0
-        {
-            app.zoom = app.zoom_history[i as usize].scale;
-            app.center = app.zoom_history[i as usize].center;
-            return true;
-        }
+    let editor = app();
+    let had_zoom = !editor.zoom_entries().is_empty();
+    let moved = editor.previous_zoom();
+    if had_zoom && editor.zoom_entries().is_empty() && !editor.main.get().is_null() {
+        EnableMenuItem(GetMenu(editor.main.get()), ZOOM_BACK as u32, 1);
     }
-    return false;
+    moved
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn zoom_to_selection() {
-    if app.sel.is_null() || app.width <= 0 || app.height <= 0 {
+    if app().sel.get().is_null() || app().width.get() <= 0 || app().height.get() <= 0 {
         return;
     }
     let mut b: Bounds = fit_geometry(true, null_mut::<PasteOutline>());

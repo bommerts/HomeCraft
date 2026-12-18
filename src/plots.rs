@@ -468,7 +468,7 @@ fn project_triangle(p: &mut Projection, src: [V3; 3], rgb: u32) {
 unsafe fn project_scene(p: *mut Projection, o: *mut Json) {
     let cam: *mut Json = linked_camera(o);
     let mut s: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: plan(),
         triangle: Triangle::new(project_face),
         user: p as *mut c_void,
@@ -988,14 +988,14 @@ pub unsafe extern "C" fn plot_stale(o: *mut Json) -> bool {
         return false;
     }
     match find_plot(plot_stamp(o)) {
-        Some(p) => p.revision != drawing_revision(&raw mut app.doc),
+        Some(p) => p.revision != drawing_revision(app().doc.as_ptr()),
         None => *text(o, c"imageId".as_ptr().cast_mut()) != 0,
     }
 }
 
 unsafe fn cached_plot(o: *mut Json, output: bool) -> Option<Arc<Plot>> {
     let stamp = plot_stamp(o);
-    let revision = drawing_revision(&raw mut app.doc);
+    let revision = drawing_revision(app().doc.as_ptr());
     let view = PlanRef::from_raw(o);
     let camera = view.is(c"kind", c"view3d");
     let live = camera && !view.is(c"style", c"lines");

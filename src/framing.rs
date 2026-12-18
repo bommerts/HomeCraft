@@ -1,5 +1,5 @@
 use crate::*;
-static mut sizes: [Lumber; 10] = [
+const sizes: &[Lumber; 10] = &[
     Lumber {
         size: c"2x3".as_ptr().cast_mut(),
         depth: 2.5f64,
@@ -88,13 +88,13 @@ pub unsafe extern "C" fn lumber(name: *mut i8) -> *mut Lumber {
             let mut i: i32 = 0;
             while (i < ((size_of::<[Lumber; 10]>() / size_of::<Lumber>()) as i32)) {
                 if strcmp(name, sizes[i as usize].size) == 0 {
-                    return (&raw mut sizes as *mut Lumber).offset(i as isize);
+                    return std::ptr::from_ref(&sizes[i as usize]).cast_mut();
                 }
                 i += 1;
             }
         }
     }
-    return (&raw mut sizes as *mut Lumber).offset(1isize);
+    return std::ptr::from_ref(&sizes[1]).cast_mut();
 }
 
 #[no_mangle]
@@ -123,7 +123,7 @@ pub unsafe extern "C" fn stock_depth(depth: f64) -> *mut Lumber {
         while (i < ((size_of::<[Lumber; 10]>() / size_of::<Lumber>()) as i32)) {
             {
                 if (fabs(sizes[i as usize].depth - depth) < 0.06f64) {
-                    return (&raw mut sizes as *mut Lumber).offset(i as isize);
+                    return std::ptr::from_ref(&sizes[i as usize]).cast_mut();
                 }
                 if (i < 6
                     && fabs(sizes[i as usize].depth - depth)
@@ -135,7 +135,7 @@ pub unsafe extern "C" fn stock_depth(depth: f64) -> *mut Lumber {
             i += 1;
         }
     }
-    return (&raw mut sizes as *mut Lumber).offset(best as isize);
+    return std::ptr::from_ref(&sizes[best as usize]).cast_mut();
 }
 
 unsafe fn automatic_joist(level: *mut Json) -> *mut Lumber {
@@ -144,7 +144,7 @@ unsafe fn automatic_joist(level: *mut Json) -> *mut Lumber {
         let mut i: i32 = (((size_of::<[Lumber; 10]>() / size_of::<Lumber>()) as i32) - 1);
         while i >= 7 {
             if (sizes[i as usize].depth <= depth + 1e-06f64) {
-                return (&raw mut sizes as *mut Lumber).offset(i as isize);
+                return std::ptr::from_ref(&sizes[i as usize]).cast_mut();
             }
             i -= 1;
         }
@@ -153,7 +153,7 @@ unsafe fn automatic_joist(level: *mut Json) -> *mut Lumber {
         let mut i: i32 = 5;
         while i >= 0 {
             if (sizes[i as usize].depth <= (depth - 0.75f64) + 1e-06f64) {
-                return (&raw mut sizes as *mut Lumber).offset(i as isize);
+                return std::ptr::from_ref(&sizes[i as usize]).cast_mut();
             }
             i -= 1;
         }
@@ -240,17 +240,16 @@ pub unsafe extern "C" fn header_stock(p: *mut Json, width: f64) -> *mut Lumber {
             lumber(c"2x12".as_ptr().cast_mut())
         };
     }
-    return (&raw mut sizes as *mut Lumber).offset(
-        ((if width <= 36.000001f64 {
-            2
-        } else {
-            (if width <= 48.000001f64 {
-                3
-            } else {
-                (if width <= 72.000001f64 { 4 } else { 5 })
-            })
-        }) as isize),
-    );
+    let index = if width <= 36.000001 {
+        2
+    } else if width <= 48.000001 {
+        3
+    } else if width <= 72.000001 {
+        4
+    } else {
+        5
+    };
+    std::ptr::from_ref(&sizes[index]).cast_mut()
 }
 
 #[no_mangle]
@@ -816,7 +815,7 @@ pub unsafe extern "C" fn normalize_frames(p: *mut Json, loading: bool) {
         while i >= 0 {
             {
                 let o: *mut Json = at(members, i);
-                let mut m: Timber = zeroed::<Timber>();
+                let mut m: Timber = Timber::default();
                 if !read_timber(p, o, &raw mut m)
                     || ((*text(o, c"owner".as_ptr().cast_mut()) as i32) != 0 && m.parent.is_null())
                 {
@@ -961,7 +960,7 @@ pub unsafe extern "C" fn build_frame(
             'cycle3: while i < count(members) {
                 {
                     let o: *mut Json = at(members, i);
-                    let mut m: Timber = zeroed::<Timber>();
+                    let mut m: Timber = Timber::default();
                     if !read_timber(p, o, &raw mut m) || (mask & (m.group as u32)) == 0 {
                         {
                             i += 1;
@@ -1348,7 +1347,7 @@ pub unsafe extern "C" fn retain_timber(p: *mut Json, m: *mut Timber) -> *mut Jso
         'cycle1: while i < count(members) {
             {
                 let o: *mut Json = at(members, i);
-                let mut t: Timber = zeroed::<Timber>();
+                let mut t: Timber = Timber::default();
                 if !is(o, c"role".as_ptr().cast_mut(), (*m).role)
                     || !read_timber(p, o, &raw mut t)
                     || t.parent != (*m).parent
@@ -1519,7 +1518,7 @@ pub unsafe extern "C" fn frame_visible(p: *mut Json, m: *mut Timber, plan_view: 
 
 unsafe fn wood_block(s: *mut Scene, m: *mut Timber, color0: u32) {
     (*s).cut_index += 1;
-    static mut faces: [[i32; 4]; 6] = [
+    const faces: &[[i32; 4]; 6] = &[
         [0, 2, 3, 1],
         [4, 5, 7, 6],
         [0, 1, 5, 4],
@@ -1529,28 +1528,10 @@ unsafe fn wood_block(s: *mut Scene, m: *mut Timber, color0: u32) {
     ];
     let mut q: [V3; 8] = [V3::default(); 8];
     timber_corners(m, &raw mut q as *mut V3);
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[i32; 4]; 6]>() / size_of::<[i32; 4]>()) as i32)) {
-            {
-                let r: *mut i32 = (&raw mut faces as *mut [i32; 4]).offset(i as isize) as *mut i32;
-                (*s).triangle.emit(
-                    (*s).user,
-                    q[*r.offset(0isize) as usize],
-                    q[*r.offset(1isize) as usize],
-                    q[*r.offset(2isize) as usize],
-                    color0,
-                );
-                (*s).triangle.emit(
-                    (*s).user,
-                    q[*r.offset(2isize) as usize],
-                    q[*r.offset(3isize) as usize],
-                    q[*r.offset(0isize) as usize],
-                    color0,
-                );
-            }
-            i += 1;
-        }
+    for &[a, b, c, d] in faces {
+        let [a, b, c, d] = [a, b, c, d].map(|index| q[index as usize]);
+        (*s).triangle.emit((*s).user, a, b, c, color0);
+        (*s).triangle.emit((*s).user, c, d, a, color0);
     }
 }
 
@@ -1658,7 +1639,8 @@ pub unsafe extern "C" fn framing_model(s: *mut Scene) {
 
 #[no_mangle]
 pub unsafe extern "C" fn frame_overlay(enable: bool) {
-    static mut previous: [i8; 512] = [0; 512];
+    thread_local! { static PREVIOUS: std::cell::Cell<[i8;512]> = const { std::cell::Cell::new([0;512]) }; }
+    let mut previous = PREVIOUS.get();
     let p: *mut Json = plan();
     if (enable as i32)
         == (is(
@@ -1672,11 +1654,12 @@ pub unsafe extern "C" fn frame_overlay(enable: bool) {
     if enable {
         ensure_framing_plan(p);
         snprintf(
-            &raw mut previous as *mut i8,
+            previous.as_mut_ptr(),
             size_of::<[i8; 512]>(),
             c"%s".as_ptr().cast_mut(),
             text(p, c"activeLayerSet".as_ptr().cast_mut()),
         );
+        PREVIOUS.set(previous);
         setstr(
             p,
             c"activeLayerSet".as_ptr().cast_mut(),
@@ -1684,7 +1667,7 @@ pub unsafe extern "C" fn frame_overlay(enable: bool) {
         );
     } else {
         let sets: *mut Json = get(p, c"layerSets".as_ptr().cast_mut());
-        let mut old: *mut Json = find_id(sets, &raw mut previous as *mut i8);
+        let mut old: *mut Json = find_id(sets, previous.as_mut_ptr());
         {
             let mut i: i32 = 0;
             while i < count(sets) {
@@ -1760,7 +1743,7 @@ pub unsafe extern "C" fn framing_line_layer(line: *mut Json) -> *mut i8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn frame_draw(a: V, b: V) -> bool {
-    let kind: i32 = app.variant;
+    let kind: i32 = app().variant.get();
     if kind < FRAME_JOIST || kind > FRAME_REF {
         return false;
     }
@@ -1818,7 +1801,7 @@ pub unsafe extern "C" fn frame_draw(a: V, b: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn frame_click(pos: V) -> bool {
-    return app.variant == FRAME_REF && (frame_draw(pos, pos) as i32) != 0;
+    return app().variant.get() == FRAME_REF && (frame_draw(pos, pos) as i32) != 0;
 }
 
 /* Turning off auto rebuild captures the current model for every owner.
@@ -2634,11 +2617,11 @@ unsafe fn framing_defaults() {
                     i += 1;
                 }
             }
-            let three: bool = app.view != PLAN_VIEW;
+            let three: bool = app().view.get() != PLAN_VIEW;
             if (built as i32) != 0
                 && !visible(p, c"framing".as_ptr().cast_mut(), three)
                 && native_prompt(
-                    app.main,
+                    app().main.get(),
                     wide_ptr!("Framing is hidden in this view. Turn on the framing layers?"),
                     wide_ptr!("Build Framing"),
                     (4 | 32) as u32,
@@ -2908,7 +2891,7 @@ unsafe fn level_settings(
 unsafe fn level_framing() {
     let l: *mut Json = floor_data();
     let result: *mut Json = level_settings(
-        app.main,
+        app().main.get(),
         l,
         settings(plan()),
         get(l, c"framing".as_ptr().cast_mut()),
@@ -2948,18 +2931,13 @@ struct HeaderEdit {
     pub loading: bool,
 }
 unsafe fn header_columns(grid: *mut c_void) {
-    let mut titles: [*mut u16; 3] = [
-        wide_ptr!("Opening width"),
-        wide_ptr!("Header"),
-        wide_ptr!("Openings"),
+    let titles: [&[u16]; 3] = [
+        wide_str!("Opening width"),
+        wide_str!("Header"),
+        wide_str!("Openings"),
     ];
-    let mut widths: [i32; 3] = [47, 31, 22];
-    fit_report_columns(
-        grid,
-        &raw mut titles as *mut *mut u16,
-        &raw mut widths as *mut i32,
-        ((size_of::<[i32; 3]>() / size_of::<i32>()) as i32),
-    );
+    let widths: [i32; 3] = [47, 31, 22];
+    list_columns(grid, titles, widths);
 }
 
 unsafe fn header_select(d: *mut HeaderEdit) {
@@ -3065,16 +3043,8 @@ unsafe fn header_fill(d: *mut HeaderEdit, focus: i32) {
                     wide_ptr!("%d"),
                     totals[i as usize],
                 );
-                let mut cells: [*mut u16; 3] = [
-                    &raw mut span as *mut u16,
-                    &raw mut size as *mut u16,
-                    &raw mut qty as *mut u16,
-                ];
-                report_row(
-                    grid,
-                    &raw mut cells as *mut *mut u16,
-                    ((size_of::<[*mut u16; 3]>() / size_of::<*mut u16>()) as i32),
-                );
+                let cells: [&[u16]; 3] = [&span, &size, &qty];
+                insert_report_row(grid, cells);
             }
             i += 1;
         }
@@ -3261,7 +3231,7 @@ unsafe extern "C" fn header_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut HeaderEdit);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 8] = [
+        static anchors: [DialogAnchor; 8] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X | GROW_Y,
@@ -3303,12 +3273,7 @@ unsafe extern "C" fn header_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         );
         (*d).h = h;
         (*d).grid = GetDlgItem(h, 10);
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 8]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*d).layout = dialog_layout(h, &anchors);
         (SendMessageW(
             (*d).grid,
             (4096 + 54) as u32,
@@ -3323,7 +3288,7 @@ unsafe extern "C" fn header_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         if msg == 5u32 {
             header_columns((*d).grid);
         }
@@ -3418,7 +3383,7 @@ unsafe fn header_table(h: *mut c_void, initial: *mut Json) -> *mut Json {
         );
     }
     if native_dialog(
-        app.instance,
+        app().instance.get(),
         (228u16 as u64) as *mut u16,
         h,
         header_dialog,
@@ -3433,7 +3398,8 @@ unsafe fn header_table(h: *mut c_void, initial: *mut Json) -> *mut Json {
 
 unsafe fn edit_headers() {
     let s: *mut Json = settings(plan());
-    let table: *mut Json = header_table(app.main, get(s, c"headerTable".as_ptr().cast_mut()));
+    let table: *mut Json =
+        header_table(app().main.get(), get(s, c"headerTable".as_ptr().cast_mut()));
     if !table.is_null() {
         put(s, c"headerTable".as_ptr().cast_mut(), table);
         changed(true);
@@ -3459,7 +3425,9 @@ unsafe fn manual_assembly(
             text(o, c"levelId".as_ptr().cast_mut()),
         );
         (*mask) = FRAME_FLOOR | FRAME_CEILING;
-    } else if o == app.preview_member || strcmp(group, c"framingMembers".as_ptr().cast_mut()) == 0 {
+    } else if o == app().preview_member.get()
+        || strcmp(group, c"framingMembers".as_ptr().cast_mut()) == 0
+    {
         (*parent) = parent_object(p, text(o, c"owner".as_ptr().cast_mut()));
         (*mask) = group_id(text(o, c"owner".as_ptr().cast_mut()));
     }
@@ -3611,9 +3579,9 @@ unsafe fn selected_frame(cmd: i32) {
     }
     if build == 0 && cmd != FRAME_KEEP {
         free(selection.items as *mut c_void);
-        if !app.status.is_null() {
+        if !app().status.get().is_null() {
             SetWindowTextW(
-                app.status,
+                app().status.get(),
                 wide_ptr!("Selected framing is automatic or retained. No rebuild is needed."),
             );
         }
@@ -3642,7 +3610,7 @@ unsafe fn selected_frame(cmd: i32) {
     }
     free(selection.items as *mut c_void);
     changed(ok);
-    if (ok as i32) != 0 && !app.status.is_null() && cmd != FRAME_KEEP {
+    if (ok as i32) != 0 && !app().status.get().is_null() && cmd != FRAME_KEEP {
         let mut label: [u16; 128] = [0; 128];
         swprintf(
             &raw mut label as *mut u16,
@@ -3655,7 +3623,7 @@ unsafe fn selected_frame(cmd: i32) {
                 wide_ptr!("s")
             },
         );
-        SetWindowTextW(app.status, &raw mut label as *mut u16);
+        SetWindowTextW(app().status.get(), &raw mut label as *mut u16);
     }
 }
 
@@ -3710,12 +3678,12 @@ unsafe fn restore_overview(p: *mut Json, show: bool) -> bool {
 unsafe fn framing_overview(ortho: bool) {
     if restore_overview(plan(), true) {
         changed(true);
-        if app.view == PLAN_VIEW || app.view == FRAME_VIEW {
+        if app().view.get() == PLAN_VIEW || app().view.get() == FRAME_VIEW {
             show_view(ORBIT_VIEW);
         }
         return;
     }
-    if app.view == FRAME_VIEW
+    if app().view.get() == FRAME_VIEW
         && (orthographic_view() as i32) == (ortho as i32)
         && current_camera().is_null()
     {
@@ -3725,10 +3693,10 @@ unsafe fn framing_overview(ortho: bool) {
     if !open_overview(FRAME_VIEW, ortho) {
         return;
     }
-    if !app.fit_box.has_frame
-        && !app.main.is_null()
+    if !app().fit_box.get().has_frame
+        && !app().main.get().is_null()
         && native_prompt(
-            app.main,
+            app().main.get(),
             wide_ptr!("No framing members are visible. Open Build Framing?"),
             wide_ptr!("Build Framing"),
             (32 | 4) as u32,
@@ -3792,8 +3760,8 @@ pub unsafe extern "C" fn frame_command(cmd: i32) -> bool {
                 framing_overview(cmd == FRAME_ORTHO);
             }
             SHOW_FRAME => {
-                let on: bool =
-                    app.view != FRAME_VIEW && !visible(p, c"framing".as_ptr().cast_mut(), true);
+                let on: bool = app().view.get() != FRAME_VIEW
+                    && !visible(p, c"framing".as_ptr().cast_mut(), true);
                 if (on as i32) != 0 || !restore_overview(p, false) {
                     setbool(
                         ensure(p, c"layers3d".as_ptr().cast_mut(), OBJECT),
@@ -3802,7 +3770,7 @@ pub unsafe extern "C" fn frame_command(cmd: i32) -> bool {
                     );
                 }
                 changed(true);
-                if app.view == PLAN_VIEW || app.view == FRAME_VIEW {
+                if app().view.get() == PLAN_VIEW || app().view.get() == FRAME_VIEW {
                     show_view(ORBIT_VIEW);
                 }
                 break 'cases1;
@@ -3855,11 +3823,11 @@ pub unsafe extern "C" fn timber_pick(m: *mut Timber) -> *mut Json {
         c"auto:member".as_ptr().cast_mut(),
     );
     setstr(proxy, c"levelId".as_ptr().cast_mut(), id((*m).level));
-    if !app.preview_member.is_null() && (selected(app.preview_member) as i32) != 0 {
-        toggle_selection(app.preview_member);
+    if !app().preview_member.get().is_null() && (selected(app().preview_member.get()) as i32) != 0 {
+        toggle_selection(app().preview_member.get());
     }
-    drop(app.preview_member);
-    app.preview_member = proxy;
+    drop(app().preview_member.get());
+    app().preview_member.set(proxy);
     return proxy;
 }
 
@@ -3937,11 +3905,11 @@ pub unsafe extern "C" fn pick_frame_member(pos: V, mut fallback: *mut Json) -> *
 
 #[no_mangle]
 pub unsafe extern "C" fn resolve_frame_edit() -> bool {
-    let o: *mut Json = app.preview_member;
+    let o: *mut Json = app().preview_member.get();
     if o.is_null() || !selected(o) {
         return true;
     }
-    let mut m: Timber = zeroed::<Timber>();
+    let mut m: Timber = Timber::default();
     if !read_timber(plan(), o, &raw mut m) || m.parent.is_null() {
         return false;
     }
@@ -3950,14 +3918,14 @@ pub unsafe extern "C" fn resolve_frame_edit() -> bool {
     if stored.is_null() {
         return false;
     }
-    if app.sel == o {
-        app.sel = stored;
+    if app().sel.get() == o {
+        app().sel.set(stored);
     }
     {
         let mut i: i32 = 0;
-        while i < app.others_count {
-            if app.others[i as usize] == o {
-                app.others[i as usize] = stored;
+        while i < app().others_count.get() {
+            if app().others.as_array_of_cells()[i as usize].get() == o {
+                app().others.as_array_of_cells()[i as usize].set(stored);
             }
             i += 1;
         }
@@ -3987,7 +3955,10 @@ pub unsafe extern "C" fn change_member_axis(m: *mut Timber) {
 }
 
 unsafe fn line_spacing(line: *mut Json) -> f64 {
-    let above: *mut Json = at(get(plan(), c"levels".as_ptr().cast_mut()), app.level + 1);
+    let above: *mut Json = at(
+        get(plan(), c"levels".as_ptr().cast_mut()),
+        app().level.get() + 1,
+    );
     let l: *mut Json = if !above.is_null() {
         above
     } else {
@@ -4015,7 +3986,10 @@ unsafe fn line_spacing(line: *mut Json) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn joist_line_label(line: *mut Json, label: *mut i8) {
-    let above: *mut Json = at(get(plan(), c"levels".as_ptr().cast_mut()), app.level + 1);
+    let above: *mut Json = at(
+        get(plan(), c"levels".as_ptr().cast_mut()),
+        app().level.get() + 1,
+    );
     let mut size: *mut i8 = text(line, c"size".as_ptr().cast_mut());
     if (*size) == 0 || strcmp(size, c"auto".as_ptr().cast_mut()) == 0 {
         size = (*joist_stock(
@@ -4844,7 +4818,7 @@ unsafe fn member_values(
 unsafe extern "C" fn member_edited(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
     let edit: *mut MemberEdit = ctx as *mut MemberEdit;
     let t: *mut Json = inspector_draft((*(*edit).ui).target, changes);
-    let mut m: Timber = zeroed::<Timber>();
+    let mut m: Timber = Timber::default();
     if !member_values(edit, t, (*edit).previous, &raw mut m) {
         (*(*edit).ui).validation_error = wide_ptr!(
             "The member must have a positive length and a horizontal span of at least one inch."
@@ -4883,7 +4857,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
     if strcmp(entity_group(plan(), o), c"framingLines".as_ptr().cast_mut()) == 0 {
         return line_specification(o);
     }
-    let mut m: Timber = zeroed::<Timber>();
+    let mut m: Timber = Timber::default();
     if !read_timber(plan(), o, &raw mut m) {
         return false;
     }
@@ -4892,7 +4866,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
     }
     let draft: *mut Json = node(OBJECT);
     let roles: *mut Json = node(ARRAY);
-    let names: *mut Json = get(app.lib.data, c"timberRoles".as_ptr().cast_mut());
+    let names: *mut Json = get(scene_library().data, c"timberRoles".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         while i < count(names) {
@@ -5240,7 +5214,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             (if (keep as i32) != 0 {
                 c"Kept during rebuilds".as_ptr().cast_mut()
             } else {
-                (if o == app.preview_member {
+                (if o == app().preview_member.get() {
                     c"Editing retains the assembly".as_ptr().cast_mut()
                 } else {
                     c"Rebuilding replaces this member unless retained."
@@ -5282,11 +5256,11 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
     ui.context = &raw mut edit as *mut c_void;
     let initial: u64 = json_stamp(0u64, draft);
     if inspect_settings(&raw mut ui) {
-        let mut result: Timber = zeroed::<Timber>();
+        let mut result: Timber = Timber::default();
         if !member_values(&raw mut edit, draft, edit.previous, &raw mut result) {
             changed(false);
         } else if json_stamp(0u64, draft) != initial {
-            let live: bool = o == app.preview_member;
+            let live: bool = o == app().preview_member.get();
             let retain: bool = flag(draft, c"_retainAssembly".as_ptr().cast_mut());
             if (keep as i32) != 0 && !retain && (frame_auto(plan(), m.group) as i32) != 0 {
                 select_one(null_mut::<Json>());
@@ -5301,7 +5275,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
                 changed(false);
             } else {
                 if live {
-                    o = app.sel;
+                    o = app().sel.get();
                 }
                 if m.parent.is_null() {
                     if (*text(draft, c"follow".as_ptr().cast_mut())) != 0 {

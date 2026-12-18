@@ -935,12 +935,12 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_block_click(p: V) -> bool {
-    if app.variant != CAD_INSERT_BLOCK {
+    if app().variant.get() != CAD_INSERT_BLOCK {
         return false;
     }
     let def: *mut Json = find_id(
         get(plan(), c"cadBlockDefs".as_ptr().cast_mut()),
-        text(app.tool_options, c"def".as_ptr().cast_mut()),
+        text(app().tool_options.get(), c"def".as_ptr().cast_mut()),
     );
     if def.is_null() {
         set_tool(SELECT_TOOL);

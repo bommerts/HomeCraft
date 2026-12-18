@@ -286,9 +286,9 @@ pub unsafe extern "C" fn cut_triangle(
 pub unsafe extern "C" fn display_slices(options: *mut Json, camera: *mut Json) {
     render_slices(options, camera);
     if !camera.is_null()
-        && (app.hide_above as i32) != 0
-        && app.preview_hosts.is_null()
-        && (!app.printing || (app.image_output as i32) != 0)
+        && (app().hide_above.get() as i32) != 0
+        && app().preview_hosts.get().is_null()
+        && (!app().printing.get() || (app().image_output.get() as i32) != 0)
         && !walker_view()
         && !walk_playing()
         && get(camera, c"section".as_ptr().cast_mut()).is_null()

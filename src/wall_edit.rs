@@ -1545,38 +1545,43 @@ pub unsafe extern "C" fn wall_move_delta(
         fabs(dot(n, raw))
     };
     if (!ctrl
-        && (option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
+        && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
         && magnitude
             < clamp(
-                number(app.prefs, c"snapRadius".as_ptr().cast_mut(), 12.0f64),
+                number(
+                    app().prefs.get(),
+                    c"snapRadius".as_ptr().cast_mut(),
+                    12.0f64,
+                ),
                 1.0f64,
                 80.0f64,
             ) / fmax(0.01f64, tool_zoom()))
     {
         return v(0.0f64, 0.0f64);
     }
-    let grid: f64 = if (option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
-        clamp(
-            number(
-                app.prefs,
-                c"grid".as_ptr().cast_mut(),
-                if units(plan()) >= MM {
-                    (10.0f64 / 25.4f64)
-                } else {
-                    1.0f64
-                },
-            ),
-            0.001f64,
-            12000.0f64,
-        )
-    } else {
-        0.0625f64
-    };
+    let grid: f64 =
+        if (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
+            clamp(
+                number(
+                    app().prefs.get(),
+                    c"grid".as_ptr().cast_mut(),
+                    if units(plan()) >= MM {
+                        (10.0f64 / 25.4f64)
+                    } else {
+                        1.0f64
+                    },
+                ),
+                0.001f64,
+                12000.0f64,
+            )
+        } else {
+            0.0625f64
+        };
     if alt {
         if ctrl {
             return raw;
         }
-        if option(app.prefs, c"angleSnaps".as_ptr().cast_mut(), true) {
+        if option(app().prefs.get(), c"angleSnaps".as_ptr().cast_mut(), true) {
             let angle: f64 = snap_rotation(atan2(raw.y, raw.x), false, shift);
             return precise_point(rotate(v(round(length(raw) / grid) * grid, 0.0f64), angle));
         }

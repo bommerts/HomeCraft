@@ -272,7 +272,7 @@ unsafe fn high_roof(p: *mut Json, c: *mut Chimney) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn chimney_info(p: *mut Json, o: *mut Json, out: *mut Chimney) -> bool {
-    let fx: *mut Json = get(definition(app.lib, o), c"fx".as_ptr().cast_mut());
+    let fx: *mut Json = get(definition(scene_library(), o), c"fx".as_ptr().cast_mut());
     let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
     let pipe: bool = is(
         fx,

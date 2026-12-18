@@ -1787,7 +1787,7 @@ unsafe fn compound_angle(f: *mut c_void, settings0: *mut Json, key: *mut i8, max
 
 unsafe fn material_ref(w: *mut Writer, key: *mut i8, fallback: *mut i8) -> i32 {
     let mut name: *mut i8 = text(
-        material_def(app.lib, plan(), key),
+        material_def(scene_library(), plan(), key),
         c"name".as_ptr().cast_mut(),
     );
     if (*name) == 0 {
@@ -1960,7 +1960,10 @@ unsafe fn operation(o: *mut Json) -> *mut i8 {
         c"%.240s %.240s".as_ptr().cast_mut(),
         style,
         text(
-            find_id(get(((app).lib).data, c"styles".as_ptr().cast_mut()), style),
+            find_id(
+                get((scene_library()).data, c"styles".as_ptr().cast_mut()),
+                style
+            ),
             c"label".as_ptr().cast_mut()
         )
     );
@@ -2149,7 +2152,10 @@ unsafe fn export_opening(
     );
     let style: *mut i8 = text(o, c"style".as_ptr().cast_mut());
     let mut label0: *mut i8 = text(
-        find_id(get(app.lib.data, c"styles".as_ptr().cast_mut()), style),
+        find_id(
+            get(scene_library().data, c"styles".as_ptr().cast_mut()),
+            style,
+        ),
         c"label".as_ptr().cast_mut(),
     );
     if (*label0) == 0 {
@@ -2330,7 +2336,7 @@ unsafe fn export_walls(w: *mut Writer, parts: &mut Refs, level: *mut Json, rooms
                     || (deck as i32) != 0;
                 let ext: bool = outer_stretch(rooms, obj, null_mut::<Json>());
                 let kind: *mut i8 = str(get(
-                    get(app.lib.data, c"wallKinds".as_ptr().cast_mut()),
+                    get(scene_library().data, c"wallKinds".as_ptr().cast_mut()),
                     text(obj, c"kind".as_ptr().cast_mut()),
                 ));
                 let type_: *mut Json = find_id(
@@ -2562,8 +2568,8 @@ unsafe fn export_rooms(w: *mut Writer, parts: &mut Refs, l: *mut Json, rooms: *m
                     c"%d".as_ptr().cast_mut(),
                     ((*w).level_index + 1) * 100 + i + 1,
                 );
-                let name: *mut i8 = room_name(app.lib, plan(), (*r).tag);
-                let kind: *mut i8 = room_kind(app.lib, plan(), (*r).tag);
+                let name: *mut i8 = room_name(scene_library(), plan(), (*r).tag);
+                let kind: *mut i8 = room_kind(scene_library(), plan(), (*r).tag);
                 let floor_outline = std::slice::from_raw_parts((*r).p, (*r).n as usize);
                 let mut ring: Vec<V> = Vec::with_capacity(floor_outline.len());
                 let mut height: f64 = 10000000000.0f64;
@@ -3884,7 +3890,7 @@ unsafe fn export_parts(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
                         continue 'cycle2;
                     }
                 }
-                let def: *mut Json = definition(app.lib, o);
+                let def: *mut Json = definition(scene_library(), o);
                 let category: *mut i8 = text(def, c"category".as_ptr().cast_mut());
                 let name: *mut i8 = if (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0 {
                     text(o, c"label".as_ptr().cast_mut())
@@ -4307,7 +4313,7 @@ fn paving_mesh(q: &[V], depth: f64, height: impl Fn(V) -> f64) -> Tessellation {
 
 unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
     let p: *mut Json = plan();
-    let site: *mut Json = get(app.lib.data, c"site".as_ptr().cast_mut());
+    let site: *mut Json = get(scene_library().data, c"site".as_ptr().cast_mut());
     let paved: *mut Json = get(p, c"paved".as_ptr().cast_mut());
     let fences: *mut Json = get(p, c"fences".as_ptr().cast_mut());
     let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
@@ -4471,7 +4477,7 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
                     break 'cycle4;
                 }
                 let o: *mut Json = at(items, i);
-                let def: *mut Json = definition(app.lib, o);
+                let def: *mut Json = definition(scene_library(), o);
                 let category: *mut i8 = text(def, c"category".as_ptr().cast_mut());
                 if _strnicmp(category, c"Plants".as_ptr().cast_mut(), 6usize) != 0 {
                     {
@@ -5037,7 +5043,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
     {
         strcpy(&raw mut title as *mut i8, c"House".as_ptr().cast_mut());
     }
-    merge_fields(o, get(app.prefs, c"ifc".as_ptr().cast_mut()));
+    merge_fields(o, get(app().prefs.get(), c"ifc".as_ptr().cast_mut()));
     setstr(o, c"project".as_ptr().cast_mut(), &raw mut title as *mut i8);
     let mut fields: [Setting; 12] = [
         Setting {
@@ -5142,14 +5148,14 @@ pub unsafe extern "C" fn export_ifc() -> bool {
         target: o,
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
-        owner: app.main,
+        owner: app().main.get(),
         ..Default::default()
     };
     let mut ok: bool = true;
     if inspect_settings(&raw mut ui) {
         let prefs: *mut Json = copy(o);
         unset(prefs, c"project".as_ptr().cast_mut());
-        put(app.prefs, c"ifc".as_ptr().cast_mut(), prefs);
+        put(app().prefs.get(), c"ifc".as_ptr().cast_mut(), prefs);
         preferences_save();
         export_filename(
             path,
@@ -8143,7 +8149,7 @@ unsafe fn read_layer(s: *mut Step, layer: *mut Item, i: i32, width: f64) -> *mut
             j += 1;
         }
     }
-    let lib: *mut Json = get(app.lib.data, c"materials".as_ptr().cast_mut());
+    let lib: *mut Json = get(scene_library().data, c"materials".as_ptr().cast_mut());
     if (*(&raw mut material as *mut i8)) != 0 {
         {
             let mut j: i32 = 0;
@@ -8799,7 +8805,7 @@ unsafe fn heal_walls(s: *mut Step, p: *mut Json) -> bool {
 }
 
 unsafe fn room_style(name: *mut i8) -> *mut i8 {
-    let types: *mut Json = get(app.lib.data, c"rooms".as_ptr().cast_mut());
+    let types: *mut Json = get(scene_library().data, c"rooms".as_ptr().cast_mut());
     if (*name) == 0 {
         return c"".as_ptr().cast_mut();
     }
@@ -8901,7 +8907,7 @@ unsafe fn guess_room(name: *mut i8) -> *mut i8 {
         while (i < ((size_of::<[IfcRecord3941; 13]>() / size_of::<IfcRecord3941>()) as i32)) {
             if (has_term(&raw mut key as *mut i8, ROOMS[i as usize].terms) as i32) != 0
                 && !find_id(
-                    get(app.lib.data, c"rooms".as_ptr().cast_mut()),
+                    get(scene_library().data, c"rooms".as_ptr().cast_mut()),
                     ROOMS[i as usize].id,
                 )
                 .is_null()
@@ -9020,8 +9026,12 @@ unsafe fn import_stair(s: *mut Step, p: *mut Json, e: *mut Item, l: *mut Floor) 
     let mut valid: bool = false;
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            if is(stair, c"type".as_ptr().cast_mut(), stair_types[i as usize]) {
+        while (i < stair_types.len() as i32) {
+            if is(
+                stair,
+                c"type".as_ptr().cast_mut(),
+                stair_types[i as usize].as_ptr(),
+            ) {
                 valid = true;
             }
             i += 1;
@@ -9470,7 +9480,7 @@ unsafe fn import_object(p: *mut Json, e: *mut Item, g: &Geometry, mut l: *mut Fl
     label(arg(e, 7), &mut tag);
     label(arg(e, 2), &mut name);
     let def: *mut Json = get(
-        get(app.lib.data, c"items".as_ptr().cast_mut()),
+        get(scene_library().data, c"items".as_ptr().cast_mut()),
         &raw mut tag as *mut i8,
     );
     let plant: bool = (isa(e, c"IFCGEOGRAPHICELEMENT".as_ptr().cast_mut()) as i32) != 0
@@ -9791,7 +9801,7 @@ unsafe fn import_opening(
     if (*(&raw mut style as *mut i8) as i32) != 0
         && (is(
             find_id(
-                get(app.lib.data, c"styles".as_ptr().cast_mut()),
+                get(scene_library().data, c"styles".as_ptr().cast_mut()),
                 &raw mut style as *mut i8,
             ),
             c"kind".as_ptr().cast_mut(),

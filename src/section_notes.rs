@@ -1,36 +1,43 @@
 use crate::*;
-#[repr(C)]
-#[derive(Copy, Clone)]
+use std::{cell::Cell, rc::Rc};
+#[derive(Default)]
 struct SectionEdit {
-    pub tool: i32,
-    pub began: bool,
-    pub pressed: bool,
-    pub moving: bool,
-    pub a: V,
-    pub b: V,
-    pub down: V,
-    pub shift: V,
-    pub selection: *mut Json,
-    pub vertices: [V; 16384],
-    pub count: i32,
+    tool: Cell<i32>,
+    began: Cell<bool>,
+    pressed: Cell<bool>,
+    moving: Cell<bool>,
+    a: Cell<V>,
+    b: Cell<V>,
+    down: Cell<V>,
+    shift: Cell<V>,
+    selection: Cell<*mut Json>,
 }
-static mut edit: SectionEdit = unsafe { zeroed::<SectionEdit>() };
+
+thread_local! {
+    static EDIT: Rc<SectionEdit> = Rc::default();
+}
+
+thread_local! {
+    static VERTICES: std::cell::RefCell<Vec<V>> = const {std::cell::RefCell::new(Vec::new())};
+}
+const MAX_SECTION_POINTS: usize = 16_384;
+
 #[no_mangle]
-pub unsafe extern "C" fn section_mark_reset() {
-    edit.count = 0;
+pub extern "C" fn section_mark_reset() {
+    VERTICES.with_borrow_mut(Vec::clear);
 }
 
 unsafe fn scale_y() -> f64 {
     return fmax(
         1e-05f64,
-        (app.height as f64) / (1.04f64 * fmax(0.001f64, app.distance)),
+        (app().height.get() as f64) / (1.04f64 * fmax(0.001f64, app().distance.get())),
     );
 }
 
 unsafe fn on_cut(p: V, z: f64) -> V {
-    let axis: V = v(cos(app.yaw), -sin(app.yaw));
+    let axis: V = v(cos(app().yaw.get()), -sin(app().yaw.get()));
     let origin: V = pt(
-        get(app.lens, c"section".as_ptr().cast_mut()),
+        get(app().lens.get(), c"section".as_ptr().cast_mut()),
         c"a".as_ptr().cast_mut(),
     );
     return v(dot(sub(p, origin), axis), z);
@@ -38,27 +45,28 @@ unsafe fn on_cut(p: V, z: f64) -> V {
 
 #[no_mangle]
 pub unsafe extern "C" fn section_vertex(p: V3) {
-    if (!app.printing
-        && edit.count < ((size_of::<[V; 16384]>() / size_of::<V>()) as i32)
-        && !get(app.lens, c"section".as_ptr().cast_mut()).is_null())
+    if !app().printing.get()
+        && VERTICES.with_borrow(|v| v.len() < MAX_SECTION_POINTS)
+        && !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null()
     {
-        edit.vertices[{
-            let old = edit.count;
-            edit.count += 1;
-            old
-        } as usize] = on_cut(v(p.x, p.z), p.y);
+        let point = on_cut(v(p.x, p.z), p.y);
+        VERTICES.with_borrow_mut(|points| {
+            if points.len() < MAX_SECTION_POINTS {
+                points.push(point);
+            }
+        });
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn section_local(pixel: V) -> V {
-    let center: V = on_cut(app.target, app.eye);
+    let center: V = on_cut(app().target.get(), app().eye.get());
     return add(
         center,
         mul(
             v(
-                pixel.x - (app.width as f64) * 0.5f64,
-                (app.height as f64) * 0.5f64 - pixel.y,
+                pixel.x - (app().width.get() as f64) * 0.5f64,
+                (app().height.get() as f64) * 0.5f64 - pixel.y,
             ),
             1.0f64 / scale_y(),
         ),
@@ -67,10 +75,13 @@ pub unsafe extern "C" fn section_local(pixel: V) -> V {
 
 #[no_mangle]
 pub unsafe extern "C" fn section_pixel(q: V) -> V {
-    let delta: V = mul(sub(q, on_cut(app.target, app.eye)), scale_y());
+    let delta: V = mul(
+        sub(q, on_cut(app().target.get(), app().eye.get())),
+        scale_y(),
+    );
     return v(
-        (app.width as f64) * 0.5f64 + delta.x,
-        (app.height as f64) * 0.5f64 - delta.y,
+        (app().width.get() as f64) * 0.5f64 + delta.x,
+        (app().height.get() as f64) * 0.5f64 - delta.y,
     );
 }
 
@@ -79,9 +90,9 @@ unsafe fn notes_for(cam: *mut Json) -> *mut Json {
 }
 
 unsafe fn active() -> *mut Json {
-    if app.view == PLAN_VIEW
-        || get(app.lens, c"section".as_ptr().cast_mut()).is_null()
-        || (app.printing as i32) != 0
+    if app().view.get() == PLAN_VIEW
+        || get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null()
+        || (app().printing.get() as i32) != 0
     {
         return null_mut::<Json>();
     }
@@ -96,16 +107,18 @@ unsafe fn active() -> *mut Json {
 // Undo can replace every note, so retain the selection by sorted ID.
 
 unsafe fn clear_notes() {
-    drop(edit.selection);
-    edit.selection = null_mut::<Json>();
+    let edit = EDIT.with(Rc::clone);
+    drop(edit.selection.get());
+    edit.selection.set(null_mut::<Json>());
 }
 
 unsafe fn note_index(key: *mut i8) -> i32 {
+    let edit = EDIT.with(Rc::clone);
     let mut lo: i32 = 0;
-    let mut hi: i32 = count(edit.selection);
+    let mut hi: i32 = count(edit.selection.get());
     while lo < hi {
         let k: i32 = (lo + hi) / 2;
-        if strcmp(str(at(edit.selection, k)), key) < 0 {
+        if strcmp(str(at(edit.selection.get(), k)), key) < 0 {
             lo = k + 1;
         } else {
             hi = k;
@@ -115,20 +128,22 @@ unsafe fn note_index(key: *mut i8) -> i32 {
 }
 
 unsafe fn marked(o: *mut Json) -> bool {
-    return count(edit.selection) != 0
+    let edit = EDIT.with(Rc::clone);
+    return count(edit.selection.get()) != 0
         && (*id(o) as i32) != 0
-        && strcmp(str(at(edit.selection, note_index(id(o)))), id(o)) == 0;
+        && strcmp(str(at(edit.selection.get(), note_index(id(o)))), id(o)) == 0;
 }
 
 unsafe fn toggle_note(o: *mut Json) {
+    let edit = EDIT.with(Rc::clone);
     let key: *mut i8 = id(o);
     if (*key) == 0 {
         return;
     }
     let i: i32 = note_index(key);
-    let n: i32 = count(edit.selection);
-    if i < n && strcmp(str(at(edit.selection, i)), key) == 0 {
-        remove_at(edit.selection, i);
+    let n: i32 = count(edit.selection.get());
+    if i < n && strcmp(str(at(edit.selection.get(), i)), key) == 0 {
+        remove_at(edit.selection.get(), i);
         if n == 1 {
             clear_notes();
         }
@@ -137,11 +152,11 @@ unsafe fn toggle_note(o: *mut Json) {
     if n >= 4096 {
         return;
     }
-    if edit.selection.is_null() {
-        edit.selection = node(ARRAY);
+    if edit.selection.get().is_null() {
+        edit.selection.set(node(ARRAY));
     }
-    let entry: *mut Json = push(edit.selection, string_value(key));
-    let items: *mut *mut Json = (*edit.selection).child;
+    let entry: *mut Json = push(edit.selection.get(), string_value(key));
+    let items: *mut *mut Json = (*edit.selection.get()).child;
     if i < n {
         memmove(
             items.offset(i as isize).offset(1isize) as *mut c_void,
@@ -153,7 +168,8 @@ unsafe fn toggle_note(o: *mut Json) {
 }
 
 unsafe fn picked() -> *mut Json {
-    if count(edit.selection) == 0 {
+    let edit = EDIT.with(Rc::clone);
+    if count(edit.selection.get()) == 0 {
         return null_mut::<Json>();
     }
     let notes: *mut Json = notes_for(active());
@@ -176,48 +192,62 @@ pub unsafe extern "C" fn section_selected() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn section_tool() -> i32 {
-    return if !active().is_null() { edit.tool } else { 0 };
+    let edit = EDIT.with(Rc::clone);
+    return if !active().is_null() {
+        edit.tool.get()
+    } else {
+        0
+    };
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn section_reset() {
-    edit.tool = 0;
-    edit.began = {
+    let edit = EDIT.with(Rc::clone);
+    edit.tool.set(0);
+    edit.began.set({
         let value = {
             let value = false;
-            edit.moving = value;
+            edit.moving.set(value);
             value
         };
-        edit.pressed = value;
+        edit.pressed.set(value);
         value
-    };
+    });
     clear_notes();
-    edit.shift = v(0.0f64, 0.0f64);
-    edit.count = 0;
+    edit.shift.set(v(0.0f64, 0.0f64));
+    VERTICES.with_borrow_mut(Vec::clear);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn section_escape() -> bool {
-    if edit.tool == 0 && !edit.began && !edit.pressed && !edit.moving && count(edit.selection) == 0
+    let edit = EDIT.with(Rc::clone);
+    if edit.tool.get() == 0
+        && !edit.began.get()
+        && !edit.pressed.get()
+        && !edit.moving.get()
+        && count(edit.selection.get()) == 0
     {
         return false;
     }
-    if (edit.began as i32) != 0 || (edit.moving as i32) != 0 || (edit.pressed as i32) != 0 {
-        edit.began = {
+    if (edit.began.get() as i32) != 0
+        || (edit.moving.get() as i32) != 0
+        || (edit.pressed.get() as i32) != 0
+    {
+        edit.began.set({
             let value = {
                 let value = false;
-                edit.pressed = value;
+                edit.pressed.set(value);
                 value
             };
-            edit.moving = value;
+            edit.moving.set(value);
             value
-        };
-        edit.shift = v(0.0f64, 0.0f64);
+        });
+        edit.shift.set(v(0.0f64, 0.0f64));
     } else {
-        edit.tool = 0;
+        edit.tool.set(0);
         clear_notes();
     }
-    if !app.gl.is_null() && GetCapture() == app.gl {
+    if !app().gl.get().is_null() && GetCapture() == app().gl.get() {
         ReleaseCapture();
     }
     update_ui();
@@ -334,67 +364,46 @@ pub unsafe extern "C" fn section_hit(cam: *mut Json, q: V, mut tolerance: f64) -
 }
 
 unsafe fn nearest_point(cam: *mut Json, q: V, free_angle: bool) -> V {
+    let edit = EDIT.with(Rc::clone);
     let mut minimum: f64 = 10.0f64 / scale_y();
     let mut best: V = v(round(q.x), round(q.y));
     let notes: *mut Json = notes_for(cam);
-    {
-        let mut i: i32 = -edit.count;
-        while i < count(notes) {
-            {
-                let o: *mut Json = at(notes, i);
-                {
-                    let mut k: i32 = 0;
-                    while k
-                        < (if !get(o, c"b".as_ptr().cast_mut()).is_null() {
-                            2
-                        } else {
-                            1
-                        })
-                    {
-                        {
-                            let p: V = (if i < 0 {
-                                edit.vertices[((-1i32) - i) as usize]
-                            } else {
-                                pt(
-                                    o,
-                                    if k != 0 {
-                                        c"b".as_ptr().cast_mut()
-                                    } else {
-                                        c"a".as_ptr().cast_mut()
-                                    },
-                                )
-                            });
-                            if dist(q, p) < minimum {
-                                best = p;
-                                minimum = dist(q, p);
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
+    let mut consider = |point| {
+        let distance = dist(q, point);
+        if distance < minimum {
+            best = point;
+            minimum = distance;
+        }
+    };
+    // The last vertex drawn wins a tie. No native callbacks run with a borrow.
+    VERTICES.with_borrow(|points| points.iter().rev().copied().for_each(&mut consider));
+    for i in 0..count(notes) {
+        let note = at(notes, i);
+        consider(pt(note, c"a".as_ptr().cast_mut()));
+        if !get(note, c"b".as_ptr().cast_mut()).is_null() {
+            consider(pt(note, c"b".as_ptr().cast_mut()));
         }
     }
-    if (edit.began as i32) != 0 && !free_angle {
-        let dx: f64 = fabs(best.x - edit.a.x);
-        let dy: f64 = fabs(best.y - edit.a.y);
+    if (edit.began.get() as i32) != 0 && !free_angle {
+        let dx: f64 = fabs(best.x - edit.a.get().x);
+        let dy: f64 = fabs(best.y - edit.a.get().y);
         if dy <= dx * 0.2f64 {
-            best.y = edit.a.y;
+            best.y = edit.a.get().y;
         } else if dx <= dy * 0.2f64 {
-            best.x = edit.a.x;
+            best.x = edit.a.get().x;
         }
     }
     return best;
 }
 
 unsafe fn highlight(o: *mut Json) {
+    let edit = EDIT.with(Rc::clone);
     clear_notes();
     if !o.is_null() {
         toggle_note(o);
     }
     select_one(null_mut::<Json>());
-    edit.shift = v(0.0f64, 0.0f64);
+    edit.shift.set(v(0.0f64, 0.0f64));
 }
 
 unsafe fn modified() {
@@ -418,7 +427,7 @@ unsafe fn input_section_text(note: *mut Json) -> bool {
         c"text".as_ptr().cast_mut(),
         text(note, c"text".as_ptr().cast_mut()),
     );
-    let ok: bool = edit_note_text(app.main, draft, false);
+    let ok: bool = edit_note_text(app().main.get(), draft, false);
     if ok {
         setstr(
             note,
@@ -601,6 +610,7 @@ unsafe fn note_properties(o: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn section_command(cmd: i32) -> bool {
+    let edit = EDIT.with(Rc::clone);
     let cam: *mut Json = active();
     if cam.is_null() {
         return false;
@@ -625,7 +635,7 @@ pub unsafe extern "C" fn section_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == SPEC && !o.is_null() {
-        if count(edit.selection) == 1 {
+        if count(edit.selection.get()) == 1 {
             note_properties(o);
         } else {
             notice(wide_ptr!("Select one annotation to edit its position."));
@@ -633,8 +643,8 @@ pub unsafe extern "C" fn section_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == SELECT_TOOL {
-        edit.tool = 0;
-        edit.began = false;
+        edit.tool.set(0);
+        edit.began.set(false);
         return false;
     }
     let tool: i32 = if cmd == DIMENSION || cmd == DIM_END {
@@ -654,8 +664,8 @@ pub unsafe extern "C" fn section_command(cmd: i32) -> bool {
         return false;
     }
     set_tool(SELECT_TOOL);
-    edit.tool = tool;
-    edit.began = false;
+    edit.tool.set(tool);
+    edit.began.set(false);
     highlight(null_mut::<Json>());
     update_ui();
     redraw();
@@ -663,15 +673,22 @@ pub unsafe extern "C" fn section_command(cmd: i32) -> bool {
 }
 
 unsafe fn finish_note(cam: *mut Json) {
-    edit.began = {
+    let edit = EDIT.with(Rc::clone);
+    edit.began.set({
         let value = false;
-        edit.pressed = value;
+        edit.pressed.set(value);
         value
-    };
-    if dist(edit.a, edit.b) < 0.25f64 {
+    });
+    if dist(edit.a.get(), edit.b.get()) < 0.25f64 {
         return;
     }
-    let o: *mut Json = section_note(cam, edit.tool, edit.a, edit.b, null_mut::<i8>());
+    let o: *mut Json = section_note(
+        cam,
+        edit.tool.get(),
+        edit.a.get(),
+        edit.b.get(),
+        null_mut::<i8>(),
+    );
     if !o.is_null() {
         highlight(o);
         modified();
@@ -680,66 +697,67 @@ unsafe fn finish_note(cam: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn section_pointer(msg: u32, keys: u64, pixel: V) -> bool {
+    let edit = EDIT.with(Rc::clone);
     let cam: *mut Json = active();
     if cam.is_null()
-        || app.tool != SELECT_TOOL
-        || app.click_nav != 0
-        || (solar_drag(app.mouse_nav) as i32) != 0
+        || app().tool.get() != SELECT_TOOL
+        || app().click_nav.get() != 0
+        || (solar_drag(app().mouse_nav.get()) as i32) != 0
     {
         return false;
     }
     let q: V = section_local(pixel);
-    if msg == 516u32 && edit.tool != 0 {
+    if msg == 516u32 && edit.tool.get() != 0 {
         return section_escape();
     }
     if msg == 512u32 {
-        if edit.moving {
-            let delta: V = sub(q, edit.down);
-            edit.shift = if length(delta) * scale_y() >= 3.0f64 {
+        if edit.moving.get() {
+            let delta: V = sub(q, edit.down.get());
+            edit.shift.set(if length(delta) * scale_y() >= 3.0f64 {
                 v(round(delta.x), round(delta.y))
             } else {
                 v(0.0f64, 0.0f64)
-            };
-        } else if edit.began {
-            edit.b = nearest_point(cam, q, (keys & 4u64) != 0u64);
+            });
+        } else if edit.began.get() {
+            edit.b.set(nearest_point(cam, q, (keys & 4u64) != 0u64));
         } else {
             return false;
         }
         redraw();
         return true;
     }
-    if msg == 514u32 && ((edit.pressed as i32) != 0 || (edit.moving as i32) != 0) {
-        let moving: bool = edit.moving;
-        edit.pressed = {
+    if msg == 514u32 && ((edit.pressed.get() as i32) != 0 || (edit.moving.get() as i32) != 0) {
+        let moving: bool = edit.moving.get();
+        edit.pressed.set({
             let value = false;
-            edit.moving = value;
+            edit.moving.set(value);
             value
-        };
-        if !app.gl.is_null() && GetCapture() == app.gl {
+        });
+        if !app().gl.get().is_null() && GetCapture() == app().gl.get() {
             ReleaseCapture();
         }
         if moving {
             let o: *mut Json = picked();
-            if !o.is_null() && length(edit.shift) > 0.01f64 {
+            if !o.is_null() && length(edit.shift.get()) > 0.01f64 {
                 setpt(
                     o,
                     c"a".as_ptr().cast_mut(),
-                    add(pt(o, c"a".as_ptr().cast_mut()), edit.shift),
+                    add(pt(o, c"a".as_ptr().cast_mut()), edit.shift.get()),
                 );
                 if !get(o, c"b".as_ptr().cast_mut()).is_null() {
                     setpt(
                         o,
                         c"b".as_ptr().cast_mut(),
-                        add(pt(o, c"b".as_ptr().cast_mut()), edit.shift),
+                        add(pt(o, c"b".as_ptr().cast_mut()), edit.shift.get()),
                     );
                 }
-                edit.shift = v(0.0f64, 0.0f64);
+                edit.shift.set(v(0.0f64, 0.0f64));
                 modified();
             }
-        } else if edit.tool == TEXT_TOOL {
+        } else if edit.tool.get() == TEXT_TOOL {
             section_text(cam, null_mut::<Json>(), nearest_point(cam, q, true));
-        } else if (edit.began as i32) != 0 && dist(edit.down, q) * scale_y() >= 4.0f64 {
-            edit.b = nearest_point(cam, q, (keys & 4u64) != 0u64);
+        } else if (edit.began.get() as i32) != 0 && dist(edit.down.get(), q) * scale_y() >= 4.0f64 {
+            edit.b.set(nearest_point(cam, q, (keys & 4u64) != 0u64));
             finish_note(cam);
         }
         return true;
@@ -747,30 +765,30 @@ pub unsafe extern "C" fn section_pointer(msg: u32, keys: u64, pixel: V) -> bool 
     if msg != 513u32 && msg != 515u32 {
         return false;
     }
-    if msg == 515u32 && edit.tool != 0 {
+    if msg == 515u32 && edit.tool.get() != 0 {
         return true;
     }
-    edit.down = q;
-    if edit.tool == TEXT_TOOL {
-        edit.pressed = true;
-        if !app.gl.is_null() {
-            SetCapture(app.gl);
+    edit.down.set(q);
+    if edit.tool.get() == TEXT_TOOL {
+        edit.pressed.set(true);
+        if !app().gl.get().is_null() {
+            SetCapture(app().gl.get());
         }
         return true;
     }
-    if edit.tool != 0 {
-        edit.b = nearest_point(cam, q, (keys & 4u64) != 0u64);
-        if edit.began {
+    if edit.tool.get() != 0 {
+        edit.b.set(nearest_point(cam, q, (keys & 4u64) != 0u64));
+        if edit.began.get() {
             finish_note(cam);
         } else {
-            edit.a = edit.b;
-            edit.began = {
+            edit.a.set(edit.b.get());
+            edit.began.set({
                 let value = true;
-                edit.pressed = value;
+                edit.pressed.set(value);
                 value
-            };
-            if !app.gl.is_null() {
-                SetCapture(app.gl);
+            });
+            if !app().gl.get().is_null() {
+                SetCapture(app().gl.get());
             }
         }
         return true;
@@ -783,7 +801,7 @@ pub unsafe extern "C" fn section_pointer(msg: u32, keys: u64, pixel: V) -> bool 
         redraw();
         return true;
     }
-    if !hit.is_null() || count(edit.selection) != 0 {
+    if !hit.is_null() || count(edit.selection.get()) != 0 {
         highlight(hit);
         update_ui();
         redraw();
@@ -802,9 +820,9 @@ pub unsafe extern "C" fn section_pointer(msg: u32, keys: u64, pixel: V) -> bool 
             note_properties(hit);
         }
     } else {
-        edit.moving = true;
-        if !app.gl.is_null() {
-            SetCapture(app.gl);
+        edit.moving.set(true);
+        if !app().gl.get().is_null() {
+            SetCapture(app().gl.get());
         }
     }
     return true;
@@ -929,18 +947,22 @@ unsafe fn draw_mark(dc: *mut c_void, tool: i32, a: V, b: V, s: *mut i8, mut ink:
 
 #[no_mangle]
 pub unsafe extern "C" fn section_overlay() {
-    if get(app.lens, c"section".as_ptr().cast_mut()).is_null() || app.width < 1 || app.height < 1 {
+    let edit = EDIT.with(Rc::clone);
+    if get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null()
+        || app().width.get() < 1
+        || app().height.get() < 1
+    {
         return;
     }
     let mut cam: *mut Json = current_camera();
     if cam.is_null() {
-        cam = app.lens;
+        cam = app().lens.get();
     }
     let notes: *mut Json = notes_for(cam);
-    let preview: bool = !app.printing && (edit.began as i32) != 0;
+    let preview: bool = !app().printing.get() && (edit.began.get() as i32) != 0;
     if (count(notes) == 0 && !preview)
-        || (app.width as usize) * (app.height as usize)
-            > ((if (app.image_output as i32) != 0 {
+        || (app().width.get() as usize) * (app().height.get() as usize)
+            > ((if (app().image_output.get() as i32) != 0 {
                 (8192u32 * 8192u32)
             } else {
                 16777216u32
@@ -948,35 +970,15 @@ pub unsafe extern "C" fn section_overlay() {
     {
         return;
     }
-    let dc: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
-    if dc.is_null() {
-        return;
-    }
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO::default();
-    bi.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
-    bi.bmiHeader.biWidth = app.width;
-    bi.bmiHeader.biHeight = app.height;
-    bi.bmiHeader.biBitCount = 32u16;
-    bi.bmiHeader.biPlanes = 1u16;
-    let mut pixels: *mut u32 = null_mut::<u32>();
-    let bmp: *mut c_void = CreateDIBSection(
-        dc,
-        &raw mut bi,
-        0u32,
-        &raw mut pixels as *mut *mut c_void,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    if !bmp.is_null() {
-        let old: *mut c_void = SelectObject(dc, bmp);
-        let total: i32 = app.width * app.height;
-        memset(pixels as *mut c_void, 0, (total as usize) * 4usize);
+    let (width, height) = (app().width.get(), app().height.get());
+    if let Some(surface) = MemorySurface::dib(width, height) {
+        let dc = surface.dc();
         SetBkMode(dc, 1);
         let palette: PlanPalette = drawing_colors(
-            (if (app.printing as i32) != 0 {
+            (if (app().printing.get() as i32) != 0 {
                 null_mut::<Json>()
             } else {
-                app.prefs
+                app().prefs.get()
             }),
         );
         let ink: u32 = (if (palette.dark as i32) != 0 {
@@ -989,9 +991,9 @@ pub unsafe extern "C" fn section_overlay() {
             while i < count(notes) {
                 {
                     let o: *mut Json = at(notes, i);
-                    let selected0: bool = !app.printing && (marked(o) as i32) != 0;
+                    let selected0: bool = !app().printing.get() && (marked(o) as i32) != 0;
                     let shift: V = if (selected0 as i32) != 0 {
-                        edit.shift
+                        edit.shift.get()
                     } else {
                         v(0.0f64, 0.0f64)
                     };
@@ -1027,16 +1029,17 @@ pub unsafe extern "C" fn section_overlay() {
         if preview {
             draw_mark(
                 dc,
-                edit.tool,
-                edit.a,
-                edit.b,
+                edit.tool.get(),
+                edit.a.get(),
+                edit.b.get(),
                 c"".as_ptr().cast_mut(),
                 palette.line,
             );
         }
-        overlay_pixels(pixels, app.width, app.height, 0, 0);
-        SelectObject(dc, old);
-        DeleteObject(bmp);
+        let mut bitmap = surface.finish();
+        // SAFETY: no drawing DC remains selected into this bitmap.
+        if let Some(pixels) = unsafe { bitmap.pixels_mut() } {
+            overlay_image(pixels, width, height, 0, 0);
+        }
     }
-    DeleteDC(dc);
 }

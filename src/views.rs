@@ -1,106 +1,147 @@
 use crate::*;
+use std::{cell::Cell, rc::Rc};
 // The plan owns slot zero. Visual order is independent of activation order.
 
-unsafe fn index_in(order: *mut i32, n: i32, slot: i32) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if (*order.offset(i as isize)) == slot {
-                return i;
-            }
-            i += 1;
-        }
+impl TabOrder {
+    fn len(&self) -> Option<usize> {
+        usize::try_from(self.n)
+            .ok()
+            .filter(|&n| n <= self.order.len())
     }
-    return -1i32;
-}
 
-unsafe fn remove_slot(order: *mut i32, n: i32, pos: i32) {
-    memmove(
-        order.offset(pos as isize) as *mut c_void,
-        order.offset(pos as isize).offset(1isize) as *mut c_void,
-        (((n - pos - 1) as usize) * size_of::<i32>()),
-    );
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn tab_touch(tabs: *mut TabOrder, slot: i32) -> bool {
-    if slot < 0 || slot >= VIEW_LIMIT - VIEW_FIRST {
-        return false;
+    fn position(&self, slot: i32) -> Option<usize> {
+        self.order[..self.len()?].iter().position(|&id| id == slot)
     }
-    let mut i: i32 = index_in(&raw mut (*tabs).recent as *mut i32, (*tabs).n, slot);
-    if i < 0 {
-        if (*tabs).n == VIEW_LIMIT - VIEW_FIRST {
+
+    fn touch(&mut self, slot: i32) -> bool {
+        let Some(n) = self.len() else {
+            return false;
+        };
+        if !(0..VIEW_LIMIT - VIEW_FIRST).contains(&slot) {
             return false;
         }
-        i = (*tabs).n;
-        (*tabs).order[{
-            let old = (*tabs).n;
-            (*tabs).n += 1;
-            old
-        } as usize] = slot;
+        let pos = if let Some(i) = self.recent[..n].iter().position(|&id| id == slot) {
+            i
+        } else {
+            let Some(dest) = self.order.get_mut(n) else {
+                return false;
+            };
+            *dest = slot;
+            self.n += 1;
+            n
+        };
+        self.recent[..=pos].rotate_right(1);
+        self.recent[0] = slot;
+        true
     }
-    memmove(
-        (&raw mut (*tabs).recent as *mut i32).offset(1isize) as *mut c_void,
-        (&raw mut (*tabs).recent as *mut i32) as *mut c_void,
-        ((i as usize) * size_of::<i32>()),
-    );
-    (*tabs).recent[0] = slot;
-    return true;
+
+    fn forget(&mut self, slot: i32) -> bool {
+        if slot == 0 {
+            return false;
+        }
+        let Some(pos) = self.position(slot) else {
+            return false;
+        };
+        let n = self.n as usize;
+        let Some(recent) = self.recent[..n].iter().position(|&id| id == slot) else {
+            return false;
+        };
+        self.order.copy_within(pos + 1..n, pos);
+        self.recent.copy_within(recent + 1..n, recent);
+        self.n -= 1;
+        true
+    }
+
+    fn cycle(&self, step: i32) -> i32 {
+        let Some(n) = self.len().filter(|&n| n > 0) else {
+            return -1;
+        };
+        let Some(pos) = self.position(self.recent[0]) else {
+            return self.order[0];
+        };
+        let next = (pos as i64 + i64::from(step)).rem_euclid(n as i64);
+        self.order[next as usize]
+    }
+
+    fn reorder(&mut self, slot: i32, before: i32) -> bool {
+        if slot == before {
+            return false;
+        }
+        let Some(from) = self.position(slot) else {
+            return false;
+        };
+        let to = self.position(before).unwrap_or(self.n as usize);
+        if from < to {
+            self.order[from..to].rotate_left(1);
+        } else {
+            self.order[to..=from].rotate_right(1);
+        }
+        true
+    }
 }
 
+/// # Safety
+/// A non-null pointer must give exclusive access to an initialized tab list.
+#[no_mangle]
+pub unsafe extern "C" fn tab_touch(tabs: *mut TabOrder, slot: i32) -> bool {
+    unsafe { tabs.as_mut() }.is_some_and(|tabs| tabs.touch(slot))
+}
+
+/// # Safety
+/// A non-null pointer must give exclusive access to an initialized tab list.
 #[no_mangle]
 pub unsafe extern "C" fn tab_forget(tabs: *mut TabOrder, slot: i32) -> bool {
-    if slot == 0 {
-        return false;
-    }
-    let i: i32 = index_in(&raw mut (*tabs).order as *mut i32, (*tabs).n, slot);
-    let j: i32 = index_in(&raw mut (*tabs).recent as *mut i32, (*tabs).n, slot);
-    if i < 0 || j < 0 {
-        return false;
-    }
-    remove_slot(&raw mut (*tabs).order as *mut i32, (*tabs).n, i);
-    remove_slot(&raw mut (*tabs).recent as *mut i32, (*tabs).n, j);
-    (*tabs).n -= 1;
-    return true;
+    unsafe { tabs.as_mut() }.is_some_and(|tabs| tabs.forget(slot))
 }
 
+/// # Safety
+/// A non-null pointer must refer to a readable tab list for this call.
 #[no_mangle]
-pub unsafe extern "C" fn tab_cycle(tabs: *mut TabOrder, step: i32) -> i32 {
-    if (*tabs).n == 0 {
-        return -1i32;
-    }
-    let pos: i32 = index_in(
-        &raw mut (*tabs).order as *mut i32,
-        (*tabs).n,
-        (*tabs).recent[0],
-    );
-    return (*tabs).order[(if pos < 0 {
-        0
-    } else {
-        ((pos + (*tabs).n + (step % (*tabs).n)) % (*tabs).n)
-    }) as usize];
+pub unsafe extern "C" fn tab_cycle(tabs: *const TabOrder, step: i32) -> i32 {
+    unsafe { tabs.as_ref() }.map_or(-1, |tabs| tabs.cycle(step))
 }
 
+/// # Safety
+/// A non-null pointer must give exclusive access to an initialized tab list.
 #[no_mangle]
 pub unsafe extern "C" fn tab_reorder(tabs: *mut TabOrder, slot: i32, before: i32) -> bool {
-    let from: i32 = index_in(&raw mut (*tabs).order as *mut i32, (*tabs).n, slot);
-    if from < 0 || slot == before {
-        return false;
+    unsafe { tabs.as_mut() }.is_some_and(|tabs| tabs.reorder(slot, before))
+}
+
+#[test]
+fn malformed_tab_counts_do_not_change_storage() {
+    for n in [-1, 33, i32::MAX] {
+        let mut tabs = TabOrder {
+            n,
+            ..Default::default()
+        };
+        let original = tabs;
+        assert!(!tabs.touch(1));
+        assert!(!tabs.forget(1));
+        assert!(!tabs.reorder(0, 1));
+        assert_eq!(tabs.cycle(i32::MIN), -1);
+        assert_eq!(tabs, original);
     }
-    remove_slot(&raw mut (*tabs).order as *mut i32, (*tabs).n, from);
-    let mut to: i32 = index_in(&raw mut (*tabs).order as *mut i32, (*tabs).n - 1, before);
-    if to < 0 {
-        to = (*tabs).n - 1;
+}
+
+#[test]
+fn tab_order_is_independent_of_activation_history() {
+    let mut tabs = TabOrder::default();
+    for id in 0..32 {
+        assert!(tabs.touch(id));
     }
-    memmove(
-        (&raw mut (*tabs).order as *mut i32)
-            .offset(to as isize)
-            .offset(1isize) as *mut c_void,
-        (&raw mut (*tabs).order as *mut i32).offset(to as isize) as *mut c_void,
-        ((((*tabs).n - 1 - to) as usize) * size_of::<i32>()),
-    );
-    (*tabs).order[to as usize] = slot;
-    return true;
+    assert!(!tabs.touch(32));
+    assert!(tabs.touch(2));
+    let recent = tabs.recent;
+    assert!(tabs.reorder(2, 0));
+    assert_eq!(tabs.cycle(i32::MAX), 31);
+    assert_eq!(tabs.cycle(i32::MIN), 2);
+    assert_eq!(tabs.recent, recent);
+    assert!(tabs.reorder(2, -1));
+    assert_eq!(tabs.cycle(1), 0);
+    assert!(!tabs.forget(0));
+    assert!(tabs.forget(2));
+    assert_eq!(tabs.recent[0], 31);
 }
 
 #[no_mangle]
@@ -169,27 +210,95 @@ struct View {
     pub moved: bool,
     pub walker: bool,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Windows {
-    pub entries: [View; 32],
-    pub tabs: TabOrder,
-    pub tile: i32,
-    pub live: i32,
-    pub drag: i32,
-    pub width: i32,
-    pub height: i32,
-    pub hot: i32,
-    pub closing: i32,
-    pub drop: i32,
-    pub hot_close: bool,
-    pub after: bool,
-    pub placement: [i32; 32],
-    pub updating: bool,
-    pub dragging: bool,
-    pub start: tagPOINT,
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            kind: Default::default(),
+            pose: Default::default(),
+            saved_stamp: Default::default(),
+            label: [Default::default(); 180],
+            still: Default::default(),
+            child: Default::default(),
+            editor: Default::default(),
+            head: Default::default(),
+            data: Default::default(),
+            dispose: Default::default(),
+            minimum: Default::default(),
+            minimum_dpi: Default::default(),
+            wheel: [Default::default(); 2],
+            resizing: Default::default(),
+            moved: Default::default(),
+            walker: Default::default(),
+        }
+    }
 }
-static mut book: Windows = unsafe { zeroed::<Windows>() };
+
+struct Windows {
+    entries: Box<[Cell<View>]>,
+    tabs: Cell<TabOrder>,
+    tile: Cell<i32>,
+    live: Cell<i32>,
+    drag: Cell<i32>,
+    width: Cell<i32>,
+    height: Cell<i32>,
+    hot: Cell<i32>,
+    closing: Cell<i32>,
+    drop: Cell<i32>,
+    hot_close: Cell<bool>,
+    after: Cell<bool>,
+    placement: Cell<[i32; 32]>,
+    updating: Cell<bool>,
+    dragging: Cell<bool>,
+    start: Cell<tagPOINT>,
+}
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            entries: vec![Cell::default(); 32].into_boxed_slice(),
+            tabs: Cell::new(Default::default()),
+            tile: Cell::new(Default::default()),
+            live: Cell::new(Default::default()),
+            drag: Cell::new(Default::default()),
+            width: Cell::new(Default::default()),
+            height: Cell::new(Default::default()),
+            hot: Cell::new(Default::default()),
+            closing: Cell::new(Default::default()),
+            drop: Cell::new(Default::default()),
+            hot_close: Cell::new(Default::default()),
+            after: Cell::new(Default::default()),
+            placement: Cell::new(Default::default()),
+            updating: Cell::new(Default::default()),
+            dragging: Cell::new(Default::default()),
+            start: Cell::new(Default::default()),
+        }
+    }
+}
+impl Windows {
+    fn reset(&self) {
+        for slot in &self.entries {
+            slot.take();
+        }
+        self.tabs.set(Default::default());
+        self.tile.set(Default::default());
+        self.live.set(Default::default());
+        self.drag.set(Default::default());
+        self.width.set(Default::default());
+        self.height.set(Default::default());
+        self.hot.set(Default::default());
+        self.closing.set(Default::default());
+        self.drop.set(Default::default());
+        self.hot_close.set(Default::default());
+        self.after.set(Default::default());
+        self.placement.set(Default::default());
+        self.updating.set(Default::default());
+        self.dragging.set(Default::default());
+        self.start.set(Default::default());
+    }
+}
+thread_local! {
+    static BOOK: Rc<Windows> = Rc::default();
+}
+
 const TYPE_NAMES: [*mut u16; 8] = [
     wide_ptr!("Floor Plan"),
     wide_ptr!("Perspective Full Overview"),
@@ -205,34 +314,37 @@ fn camera_kind(kind: i32) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn view_count() -> i32 {
-    return book.tabs.n;
+pub extern "C" fn view_count() -> i32 {
+    let book = BOOK.with(Rc::clone);
+    return book.tabs.get().n;
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn view_active() -> i32 {
-    return if book.tabs.n != 0 {
-        book.tabs.recent[0]
+pub extern "C" fn view_active() -> i32 {
+    let book = BOOK.with(Rc::clone);
+    return if book.tabs.get().n != 0 {
+        book.tabs.get().recent[0]
     } else {
         0
     };
 }
 
 unsafe fn current_index() -> i32 {
-    return index_in(
-        &raw mut book.tabs.order as *mut i32,
-        book.tabs.n,
-        view_active(),
-    );
+    let book = BOOK.with(Rc::clone);
+    book.tabs
+        .get()
+        .position(view_active())
+        .map_or(-1, |i| i as i32)
 }
 
 unsafe fn recent_3d() -> i32 {
+    let book = BOOK.with(Rc::clone);
     {
         let mut i: i32 = 0;
-        while i < book.tabs.n {
+        while i < book.tabs.get().n {
             {
-                let slot: i32 = book.tabs.recent[i as usize];
-                if camera_kind(book.entries[slot as usize].kind) {
+                let slot: i32 = book.tabs.get().recent[i as usize];
+                if camera_kind(book.entries[slot as usize].get().kind) {
                     return slot;
                 }
             }
@@ -249,17 +361,19 @@ pub unsafe extern "C" fn view_has_3d() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn recent_camera_pose() -> *mut Json {
+    let book = BOOK.with(Rc::clone);
     let index: i32 = recent_3d();
     return (if index > 0 {
-        book.entries[index as usize].pose
+        book.entries[index as usize].get().pose
     } else {
         null_mut::<Json>()
     });
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn view_live() -> i32 {
-    return book.live;
+pub extern "C" fn view_live() -> i32 {
+    let book = BOOK.with(Rc::clone);
+    return book.live.get();
 }
 
 /* A full camera and the walk-through both store an eye position. Only
@@ -267,17 +381,20 @@ the walk-through owns movement keys, mouse capture and the floor map. */
 
 #[no_mangle]
 pub unsafe extern "C" fn walker_view() -> bool {
-    return (app.view == WALK_VIEW
-        && (book.live < 1 || (book.entries[book.live as usize].walker as i32) != 0));
+    let book = BOOK.with(Rc::clone);
+    return (app().view.get() == WALK_VIEW
+        && (book.live.get() < 1
+            || (book.entries[book.live.get() as usize].get().walker as i32) != 0));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn view_slot(camera: *mut Json) -> i32 {
+    let book = BOOK.with(Rc::clone);
     if !camera.is_null() {
         {
             let mut slot: i32 = 1;
             while slot < VIEW_LIMIT - VIEW_FIRST {
-                if book.entries[slot as usize].pose == camera {
+                if book.entries[slot as usize].get().pose == camera {
                     return slot;
                 }
                 slot += 1;
@@ -289,18 +406,18 @@ pub unsafe extern "C" fn view_slot(camera: *mut Json) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn saved_camera_slot(key: *mut i8) -> i32 {
+    let book = BOOK.with(Rc::clone);
     if !key.is_null() && (*key as i32) != 0 {
         {
             let mut i: i32 = 0;
-            while i < book.tabs.n {
+            while i < book.tabs.get().n {
                 {
-                    let slot: i32 = book.tabs.order[i as usize];
-                    let entry: *mut View =
-                        (&raw mut book.entries as *mut View).offset(slot as isize);
+                    let slot: i32 = book.tabs.get().order[i as usize];
+                    let entry: *mut View = book.entries[slot as usize].as_ptr();
                     if (camera_kind((*entry).kind) as i32) != 0
                         && (is(
-                            if slot == book.live {
-                                app.lens
+                            if slot == book.live.get() {
+                                app().lens.get()
                             } else {
                                 (*entry).pose
                             },
@@ -320,12 +437,12 @@ pub unsafe extern "C" fn saved_camera_slot(key: *mut i8) -> i32 {
 }
 
 unsafe fn document_name() -> *mut u16 {
-    let name: *mut u16 = wcsrchr(&raw mut app.path as *mut u16, 92u16);
-    return if (*(&raw mut app.path as *mut u16) as i32) != 0 {
+    let name: *mut u16 = wcsrchr(app().path.as_ptr().cast::<u16>(), 92u16);
+    return if (*(app().path.as_ptr().cast::<u16>()) as i32) != 0 {
         (if !name.is_null() {
             name.offset(1isize)
         } else {
-            (&raw mut app.path as *mut u16)
+            (app().path.as_ptr().cast::<u16>())
         })
     } else {
         wide_ptr!("Untitled")
@@ -333,10 +450,11 @@ unsafe fn document_name() -> *mut u16 {
 }
 
 unsafe fn view_label(slot: i32, buf: *mut u16) -> *mut u16 {
-    let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
+    let book = BOOK.with(Rc::clone);
+    let v0: *mut View = book.entries[slot as usize].as_ptr();
     let kind: i32 = (*v0).kind;
-    let cam: *mut Json = if slot == book.live && !app.lens.is_null() {
-        app.lens
+    let cam: *mut Json = if slot == book.live.get() && !app().lens.get().is_null() {
+        app().lens.get()
     } else {
         (*v0).pose
     };
@@ -404,7 +522,7 @@ pub unsafe extern "C" fn view_title(title: *mut u16) {
         1024usize,
         wide_ptr!("%.500ls%ls - [%ls] - Open Architect"),
         document_name(),
-        if (dirty(&raw mut app.doc) as i32) != 0 {
+        if (dirty(app().doc.as_ptr()) as i32) != 0 {
             wide_ptr!(" *")
         } else {
             wide_ptr!("")
@@ -414,58 +532,57 @@ pub unsafe extern "C" fn view_title(title: *mut u16) {
 }
 
 unsafe fn remember_camera() {
-    let slot: i32 = book.live;
-    if (slot < 1 || !camera_kind(book.entries[slot as usize].kind) || app.lens.is_null()) {
+    let book = BOOK.with(Rc::clone);
+    let slot: i32 = book.live.get();
+    if (slot < 1
+        || !camera_kind(book.entries[slot as usize].get().kind)
+        || app().lens.get().is_null())
+    {
         return;
     }
-    let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
-    let old: i32 = app.view;
+    let v0: *mut View = book.entries[slot as usize].as_ptr();
+    let old: i32 = app().view.get();
     if old == PLAN_VIEW {
-        app.view = app.tiled_view;
+        app().view.set(app().tiled_view.get());
     }
-    let cam: *mut Json = copy(app.lens);
+    let cam: *mut Json = copy(app().lens.get());
     capture_camera(cam);
-    (*v0).moved = app.camera_moved;
+    (*v0).moved = app().camera_moved.get();
     drop((*v0).pose);
     (*v0).pose = cam;
-    (*v0).kind = app.view;
-    app.view = old;
+    (*v0).kind = app().view.get();
+    app().view.set(old);
 }
 
-unsafe fn place_tiles() {
-    memcpy(
-        (&raw mut book.placement as *mut i32) as *mut c_void,
-        (&raw mut book.tabs.recent as *mut i32) as *mut c_void,
-        ((book.tabs.n as usize) * size_of::<i32>()),
-    );
+fn place_tiles() {
+    let book = BOOK.with(Rc::clone);
+    book.placement.set(book.tabs.get().recent);
 }
 
 unsafe fn release_view(slot: i32) {
-    let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
-    if !(*v0).still.is_null() {
-        DestroyWindow((*v0).still);
+    let book = BOOK.with(Rc::clone);
+    let Some(entry) = book.entries.get(slot as usize) else {
+        return;
+    };
+    // Detach first. DestroyWindow and the editor-specific disposer may send
+    // synchronous messages. A second close must not see the same handles.
+    let _busy = EditorGuard::enter();
+    let updating = book.updating.replace(true);
+    let view = entry.take();
+    for window in [view.still, view.head, view.child] {
+        if !window.is_null() {
+            DestroyWindow(window);
+        }
     }
-    if !(*v0).head.is_null() {
-        DestroyWindow((*v0).head);
-    }
-    if !(*v0).child.is_null() {
-        DestroyWindow((*v0).child);
-    }
-    if let Some(dispose) = (*v0).dispose {
-        dispose((*v0).data);
+    if let Some(dispose) = view.dispose {
+        dispose(view.data);
     }
     if slot > 0 {
-        let mut key: [i8; 20] = [0; 20];
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 20]>(),
-            c"tab%d".as_ptr().cast_mut(),
-            slot,
-        );
-        unset(app.render_tabs, &raw mut key as *mut i8);
+        let key = std::ffi::CString::new(format!("tab{slot}")).expect("numeric tab ID");
+        unset(app().render_tabs.get(), key.as_ptr().cast_mut());
     }
-    drop((*v0).pose);
-    (*v0) = zeroed::<View>();
+    drop(view.pose);
+    book.updating.set(updating);
 }
 
 unsafe fn window_caption(slot: i32, name: *mut u16) {
@@ -480,7 +597,8 @@ unsafe fn window_caption(slot: i32, name: *mut u16) {
 }
 
 unsafe fn tab_icon(slot: i32) -> *mut i8 {
-    let entry: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
+    let book = BOOK.with(Rc::clone);
+    let entry: *mut View = book.entries[slot as usize].as_ptr();
     if slot == 0 {
         return c"view.plan".as_ptr().cast_mut();
     }
@@ -500,38 +618,39 @@ unsafe fn tab_icon(slot: i32) -> *mut i8 {
 }
 
 unsafe fn draw_caption(dc: *mut c_void, mut r: tagRECT, slot: i32, head: bool) {
+    let book = BOOK.with(Rc::clone);
     let saved: i32 = SaveDC(dc);
     IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-    SelectObject(dc, app.font);
+    SelectObject(dc, app().font.get());
     SetBkMode(dc, 1);
     let active: bool = view_active() == slot;
-    let hot: bool = !head && slot == book.hot;
+    let hot: bool = !head && slot == book.hot.get();
     theme_fill(
         dc,
         &raw mut r,
         if (active as i32) != 0 {
-            ui_palette.active
+            ui_colors().active
         } else {
             (if (hot as i32) != 0 {
-                ui_palette.hover
+                ui_colors().hover
             } else {
-                ui_palette.inactive
+                ui_colors().inactive
             })
         },
     );
     if active {
         let mut line: tagRECT = r;
         line.bottom = line.top + ui_px(2);
-        theme_fill(dc, &raw mut line, ui_palette.accent);
+        theme_fill(dc, &raw mut line, ui_colors().accent);
     }
-    if !head && slot == book.drop {
+    if !head && slot == book.drop.get() {
         let mut line: tagRECT = r;
-        if book.after {
+        if book.after.get() {
             line.left = line.right - ui_px(3);
         } else {
             line.right = line.left + ui_px(3);
         }
-        theme_fill(dc, &raw mut line, ui_palette.accent);
+        theme_fill(dc, &raw mut line, ui_colors().accent);
     }
     draw_action_icon(
         dc,
@@ -549,22 +668,22 @@ unsafe fn draw_caption(dc: *mut c_void, mut r: tagRECT, slot: i32, head: bool) {
             right: r.right - ui_px(3),
             bottom: r.bottom - ui_px(2),
         };
-        if (hot as i32) != 0 && (book.hot_close as i32) != 0 {
-            theme_fill(dc, &raw mut close, ui_palette.pressed);
+        if (hot as i32) != 0 && (book.hot_close.get() as i32) != 0 {
+            theme_fill(dc, &raw mut close, ui_colors().pressed);
         }
         SetTextColor(
             dc,
-            if (hot as i32) != 0 && (book.hot_close as i32) != 0 {
-                ui_palette.text
+            if (hot as i32) != 0 && (book.hot_close.get() as i32) != 0 {
+                ui_colors().text
             } else {
-                ui_palette.muted
+                ui_colors().muted
             },
         );
         DrawTextW(dc, wide_ptr!("×"), 1, &raw mut close, ((1 | 4) | 32) as u32);
         r.right = close.left;
     }
     r.right -= ui_px(3);
-    SetTextColor(dc, ui_palette.text);
+    SetTextColor(dc, ui_colors().text);
     let mut name: [u16; 576] = [0; 576];
     window_caption(slot, &raw mut name as *mut u16);
     DrawTextW(
@@ -579,11 +698,12 @@ unsafe fn draw_caption(dc: *mut c_void, mut r: tagRECT, slot: i32, head: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn draw_view_tab(d: *mut tagDRAWITEMSTRUCT) {
-    if (!d.is_null() && (*d).itemID < (book.tabs.n as u32)) {
+    let book = BOOK.with(Rc::clone);
+    if (!d.is_null() && (*d).itemID < (book.tabs.get().n as u32)) {
         draw_caption(
             (*d).hDC,
             (*d).rcItem,
-            book.tabs.order[(*d).itemID as usize],
+            book.tabs.get().order[(*d).itemID as usize],
             false,
         );
     }
@@ -591,61 +711,68 @@ pub unsafe extern "C" fn draw_view_tab(d: *mut tagDRAWITEMSTRUCT) {
 
 #[no_mangle]
 pub unsafe extern "C" fn view_tip(n: *mut tagNMHDR) -> bool {
-    if app.tab.is_null()
+    let book = BOOK.with(Rc::clone);
+    if app().tab.get().is_null()
         || n.is_null()
         || (*n).code != (-530i32 as u32)
-        || (*n).hwndFrom != (SendMessageW(app.tab, (4864 + 45) as u32, 0u64, 0i64) as *mut c_void)
-        || (*n).idFrom >= (book.tabs.n as u64)
+        || (*n).hwndFrom
+            != (SendMessageW(app().tab.get(), (4864 + 45) as u32, 0u64, 0i64) as *mut c_void)
+        || (*n).idFrom >= (book.tabs.get().n as u64)
     {
         return false;
     }
-    let slot: i32 = book.tabs.order[(*n).idFrom as usize];
+    let slot: i32 = book.tabs.get().order[(*n).idFrom as usize];
     let tip: *mut tagNMTTDISPINFOW = n as *mut tagNMTTDISPINFOW;
-    if (book.hot_close as i32) != 0 && book.hot == slot {
+    if (book.hot_close.get() as i32) != 0 && book.hot.get() == slot {
         (*tip).lpszText = wide_ptr!("Close View (Ctrl+W)");
     } else {
-        static mut caption: [u16; 34000] = [0; 34000];
+        // The common control consumes this text after WM_NOTIFY returns.
+        // Keep its storage stable until the next request on the same thread.
+        thread_local! {static CAPTION: Box<[Cell<u16>]> = vec![Cell::new(0);34_000].into_boxed_slice();}
         let mut label: [u16; 576] = [0; 576];
-        window_caption(slot, &raw mut label as *mut u16);
+        window_caption(slot, label.as_mut_ptr());
+        let (caption, capacity) =
+            CAPTION.with(|buffer| (buffer.as_ptr().cast::<u16>().cast_mut(), buffer.len()));
         swprintf(
-            &raw mut caption as *mut u16,
-            (((size_of::<[u16; 34000]>() / size_of::<u16>()) as i32) as usize),
+            caption,
+            capacity,
             wide_ptr!("%ls\n%ls"),
             &raw mut label as *mut u16,
-            if (*(&raw mut app.path as *mut u16) as i32) != 0 {
-                (&raw mut app.path as *mut u16)
+            if (*(app().path.as_ptr().cast::<u16>()) as i32) != 0 {
+                (app().path.as_ptr().cast::<u16>())
             } else {
                 wide_ptr!("Untitled (not saved to a file)")
             },
         );
-        (*tip).lpszText = &raw mut caption as *mut u16;
+        (*tip).lpszText = caption;
     }
     return true;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn view_tabs_arrange(x: i32, y: i32, width: i32) {
+    let book = BOOK.with(Rc::clone);
     let w: i32 = fmax(1.0f64, (width - ui_px(26)) as f64) as i32;
     let item: i32 = clamp(
-        ((w - ui_px(6)) as f64) / fmax(1.0f64, book.tabs.n as f64),
+        ((w - ui_px(6)) as f64) / fmax(1.0f64, book.tabs.get().n as f64),
         ui_px(150) as f64,
         ui_px(280) as f64,
     ) as i32;
-    if book.width != item || book.height != ui_px(23) {
-        book.width = item;
-        book.height = ui_px(23);
+    if book.width.get() != item || book.height.get() != ui_px(23) {
+        book.width.set(item);
+        book.height.set(ui_px(23));
         (SendMessageW(
-            app.tab,
+            app().tab.get(),
             (4864 + 41) as u32,
             0u64,
             ((((((((item as u64) & 65535u64) as u16) as u32)
-                | (((((book.height as u64) & 65535u64) as u16) as u32) << 16))
+                | (((((book.height.get() as u64) & 65535u64) as u16) as u32) << 16))
                 as i32) as u32) as i64),
         ) as u32);
     }
-    MoveWindow(app.tab, x, y, w, ui_px(27), 1);
+    MoveWindow(app().tab.get(), x, y, w, ui_px(27), 1);
     MoveWindow(
-        app.view_list,
+        app().view_list.get(),
         x + w + ui_px(1),
         y + ui_px(1),
         ui_px(24),
@@ -670,16 +797,11 @@ unsafe extern "C" fn header_proc(
     if msg == 15u32 || msg == 792u32 {
         let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
-        let mut ps: tagPAINTSTRUCT = tagPAINTSTRUCT::default();
-        let dc: *mut c_void = if msg == 15u32 {
-            BeginPaint(h, &raw mut ps)
-        } else {
-            (wp as *mut c_void)
+        let Some(paint) = PaintSession::begin(h, msg, wp) else {
+            return 0;
         };
+        let dc = paint.dc();
         draw_caption(dc, r, slot, true);
-        if msg == 15u32 {
-            EndPaint(h, &raw mut ps);
-        }
         return 0i64;
     }
     if msg == 513u32 || msg == 515u32 {
@@ -717,8 +839,9 @@ unsafe extern "C" fn header_proc(
 }
 
 unsafe fn tile_heading(slot: i32, box_: *mut tagRECT, tiled: bool) {
-    let entry: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
-    if !tiled || app.main.is_null() || (*box_).bottom - (*box_).top < ui_px(50) {
+    let book = BOOK.with(Rc::clone);
+    let entry: *mut View = book.entries[slot as usize].as_ptr();
+    if !tiled || app().main.get().is_null() || (*box_).bottom - (*box_).top < ui_px(50) {
         if !(*entry).head.is_null() {
             ShowWindow((*entry).head, 0);
         }
@@ -736,9 +859,9 @@ unsafe fn tile_heading(slot: i32, box_: *mut tagRECT, tiled: bool) {
                 0,
                 1,
                 1,
-                app.main,
+                app().main.get(),
                 null_mut::<c_void>(),
-                app.instance,
+                app().instance.get(),
                 null_mut::<c_void>(),
             );
             h = value;
@@ -747,7 +870,7 @@ unsafe fn tile_heading(slot: i32, box_: *mut tagRECT, tiled: bool) {
         if h.is_null() {
             return;
         }
-        SetWindowSubclass(h, header_proc as *mut c_void, 1u64, slot as u64);
+        SetWindowSubclass(h, header_proc, 1u64, slot as u64);
         let tips: *mut c_void = CreateWindowExW(
             0u32,
             wide_ptr!("tooltips_class32"),
@@ -759,7 +882,7 @@ unsafe fn tile_heading(slot: i32, box_: *mut tagRECT, tiled: bool) {
             2147483648u32 as i32,
             h,
             null_mut::<c_void>(),
-            app.instance,
+            app().instance.get(),
             null_mut::<c_void>(),
         );
         {
@@ -781,10 +904,10 @@ unsafe fn tile_heading(slot: i32, box_: *mut tagRECT, tiled: bool) {
                         21,
                         h,
                         (k as i64) as *mut c_void,
-                        app.instance,
+                        app().instance.get(),
                         null_mut::<c_void>(),
                     );
-                    SendMessageW(b, 48u32, app.font as u64, 0i64);
+                    SendMessageW(b, 48u32, app().font.get() as u64, 0i64);
                     control_tip(
                         tips,
                         h,
@@ -834,26 +957,22 @@ unsafe extern "C" fn tile_proc(
     sid: u64,
     context: u64,
 ) -> i64 {
+    let book = BOOK.with(Rc::clone);
     let slot: i32 = context as i32;
     sid;
-    let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
+    let v0: *mut View = book.entries[slot as usize].as_ptr();
     if msg == 20u32 {
         return 1i64;
     }
     if msg == 15u32 || msg == 792u32 {
-        let mut ps: tagPAINTSTRUCT = tagPAINTSTRUCT::default();
-        let dc: *mut c_void = if msg == 15u32 {
-            BeginPaint(h, &raw mut ps)
-        } else {
-            (wp as *mut c_void)
+        let Some(paint) = PaintSession::begin(h, msg, wp) else {
+            return 0;
         };
+        let dc = paint.dc();
         let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
         if (*v0).pose.is_null() || !draw_camera(dc, r, (*v0).pose) {
             FillRect(dc, &raw mut r, GetSysColorBrush(5));
-        }
-        if msg == 15u32 {
-            EndPaint(h, &raw mut ps);
         }
         return 0i64;
     }
@@ -866,14 +985,14 @@ unsafe extern "C" fn tile_proc(
             ClientToScreen(h, &raw mut pt);
         }
         change_view(slot);
-        if book.live == slot && view_active() == slot && !app.gl.is_null() {
+        if book.live.get() == slot && view_active() == slot && !app().gl.get().is_null() {
             if msg != 522u32 {
-                ScreenToClient(app.gl, &raw mut pt);
+                ScreenToClient(app().gl.get(), &raw mut pt);
                 lp = ((((((((pt.x as u64) & 65535u64) as u16) as u32)
                     | (((((pt.y as u64) & 65535u64) as u16) as u32) << 16))
                     as i32) as u32) as i64);
             }
-            SendMessageW(app.gl, msg, wp, lp);
+            SendMessageW(app().gl.get(), msg, wp, lp);
         }
         return 0i64;
     }
@@ -902,24 +1021,29 @@ unsafe fn place(h: *mut c_void, r: tagRECT, shown: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn view_arrange(r: tagRECT) {
-    if book.tabs.n == 0 {
+    let book = BOOK.with(Rc::clone);
+    if book.tabs.get().n == 0 {
         return;
     }
-    let tiled: bool = book.tile != VIEW_TABS && book.tabs.n > 1;
-    let n: i32 = if (tiled as i32) != 0 { book.tabs.n } else { 1 };
+    let tiled: bool = book.tile.get() != VIEW_TABS && book.tabs.get().n > 1;
+    let n: i32 = if (tiled as i32) != 0 {
+        book.tabs.get().n
+    } else {
+        1
+    };
     let active: i32 = view_active();
     {
         let mut i: i32 = 0;
-        while i < book.tabs.n {
+        while i < book.tabs.get().n {
             {
                 let slot: i32 = if (tiled as i32) != 0 {
-                    book.placement[i as usize]
+                    book.placement.get()[i as usize]
                 } else {
-                    book.tabs.recent[i as usize]
+                    book.tabs.get().recent[i as usize]
                 };
-                let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
+                let v0: *mut View = book.entries[slot as usize].as_ptr();
                 let visible0: bool = i < n;
-                let mut box_: tagRECT = tile_cell(r, n, i, book.tile == VIEW_HORIZONTAL);
+                let mut box_: tagRECT = tile_cell(r, n, i, book.tile.get() == VIEW_HORIZONTAL);
                 if tiled {
                     if box_.right != r.right {
                         box_.right -= ui_px(2);
@@ -930,21 +1054,28 @@ pub unsafe extern "C" fn view_arrange(r: tagRECT) {
                 }
                 tile_heading(slot, &raw mut box_, tiled);
                 if slot == active {
-                    app.width = fmax(1.0f64, (box_.right - box_.left) as f64) as i32;
-                    app.height = fmax(1.0f64, (box_.bottom - box_.top) as f64) as i32;
-                    if slot == book.live && (camera_kind((*v0).kind) as i32) != 0 {
+                    app()
+                        .width
+                        .set(fmax(1.0f64, (box_.right - box_.left) as f64) as i32);
+                    app()
+                        .height
+                        .set(fmax(1.0f64, (box_.bottom - box_.top) as f64) as i32);
+                    if slot == book.live.get() && (camera_kind((*v0).kind) as i32) != 0 {
                         resize_overview();
                     }
                 }
                 if slot == 0 {
-                    place(app.canvas, box_, visible0);
+                    place(app().canvas.get(), box_, visible0);
                 } else if !(*v0).child.is_null() {
                     place((*v0).child, box_, visible0);
-                } else if slot == book.live {
+                } else if slot == book.live.get() {
                     place((*v0).still, box_, false);
-                    place(app.gl, box_, visible0);
+                    place(app().gl.get(), box_, visible0);
                 } else {
-                    if (visible0 as i32) != 0 && (*v0).still.is_null() && !app.main.is_null() {
+                    if (visible0 as i32) != 0
+                        && (*v0).still.is_null()
+                        && !app().main.get().is_null()
+                    {
                         (*v0).still = CreateWindowExW(
                             0u32,
                             wide_ptr!("STATIC"),
@@ -954,12 +1085,12 @@ pub unsafe extern "C" fn view_arrange(r: tagRECT) {
                             0,
                             1,
                             1,
-                            app.main,
+                            app().main.get(),
                             null_mut::<c_void>(),
-                            app.instance,
+                            app().instance.get(),
                             null_mut::<c_void>(),
                         );
-                        SetWindowSubclass((*v0).still, tile_proc as *mut c_void, 1u64, slot as u64);
+                        SetWindowSubclass((*v0).still, tile_proc, 1u64, slot as u64);
                     }
                     place((*v0).still, box_, visible0);
                 }
@@ -967,19 +1098,20 @@ pub unsafe extern "C" fn view_arrange(r: tagRECT) {
             i += 1;
         }
     }
-    if book.live < 1 && !app.gl.is_null() {
-        ShowWindow(app.gl, 0);
+    if book.live.get() < 1 && !app().gl.get().is_null() {
+        ShowWindow(app().gl.get(), 0);
     }
 }
 
 unsafe fn refresh_camera_tab(slot: i32, entry: *mut View) {
-    let live: bool = slot == book.live && !app.lens.is_null();
+    let book = BOOK.with(Rc::clone);
+    let live: bool = slot == book.live.get() && !app().lens.get().is_null();
     let pose: *mut Json = if (live as i32) != 0 {
-        app.lens
+        app().lens.get()
     } else {
         (*entry).pose
     };
-    if !camera_kind((*entry).kind) || (*id(pose)) == 0 || (app.printing as i32) != 0 {
+    if !camera_kind((*entry).kind) || (*id(pose)) == 0 || (app().printing.get() as i32) != 0 {
         return;
     }
     let saved: *mut Json = find_id(get(plan(), c"cameras".as_ptr().cast_mut()), id(pose));
@@ -991,7 +1123,7 @@ unsafe fn refresh_camera_tab(slot: i32, entry: *mut View) {
         return;
     }
     if (if (live as i32) != 0 {
-        (app.camera_moved as i32)
+        (app().camera_moved.get() as i32)
     } else {
         ((*entry).moved as i32)
     }) != 0
@@ -1000,19 +1132,19 @@ unsafe fn refresh_camera_tab(slot: i32, entry: *mut View) {
     }
     (*entry).saved_stamp = stamp;
     if live {
-        let view: i32 = app.view;
-        let level: i32 = app.level;
+        let view: i32 = app().view.get();
+        let level: i32 = app().level.get();
         if apply_camera(saved) {
             (*entry).kind = {
-                let value = app.view;
-                app.tiled_view = value;
+                let value = app().view.get();
+                app().tiled_view.set(value);
                 value
             };
         }
         if view == PLAN_VIEW {
-            app.view = view;
+            app().view.set(view);
         }
-        app.level = level;
+        app().level.set(level);
     }
     drop((*entry).pose);
     (*entry).pose = copy(saved);
@@ -1021,14 +1153,15 @@ unsafe fn refresh_camera_tab(slot: i32, entry: *mut View) {
 
 #[no_mangle]
 pub unsafe extern "C" fn view_refresh() {
+    let book = BOOK.with(Rc::clone);
     {
         let mut i: i32 = 0;
-        while i < book.tabs.n {
+        while i < book.tabs.get().n {
             {
-                let v0: *mut View = (&raw mut book.entries as *mut View)
-                    .offset(book.tabs.order[i as usize] as isize);
-                if !book.updating {
-                    refresh_camera_tab(book.tabs.order[i as usize], v0);
+                let v0: *mut View =
+                    book.entries[book.tabs.get().order[i as usize] as usize].as_ptr();
+                if !book.updating.get() {
+                    refresh_camera_tab(book.tabs.get().order[i as usize], v0);
                 }
                 if !(*v0).editor.is_null() {
                     PostMessageW((*v0).editor, (32768 + 50) as u32, 0u64, 0i64);
@@ -1044,14 +1177,15 @@ pub unsafe extern "C" fn view_refresh() {
 
 #[no_mangle]
 pub unsafe extern "C" fn view_sync() {
-    if app.tab.is_null() || book.tabs.n == 0 || (book.updating as i32) != 0 {
+    let book = BOOK.with(Rc::clone);
+    if app().tab.get().is_null() || book.tabs.get().n == 0 || (book.updating.get() as i32) != 0 {
         return;
     }
-    book.updating = true;
-    let mut old: i32 = SendMessageW(app.tab, (4864 + 4) as u32, 0u64, 0i64) as i32;
-    while old > book.tabs.n {
+    book.updating.set(true);
+    let mut old: i32 = SendMessageW(app().tab.get(), (4864 + 4) as u32, 0u64, 0i64) as i32;
+    while old > book.tabs.get().n {
         (SendMessageW(
-            app.tab,
+            app().tab.get(),
             (4864 + 8) as u32,
             {
                 old -= 1;
@@ -1062,14 +1196,18 @@ pub unsafe extern "C" fn view_sync() {
     }
     {
         let mut i: i32 = 0;
-        'cycle2: while i < book.tabs.n {
+        'cycle2: while i < book.tabs.get().n {
             {
                 let mut name: [u16; 576] = [0; 576];
                 let mut prev: [u16; 576] = [0; 576];
-                let slot: i32 = book.tabs.order[i as usize];
+                let slot: i32 = book.tabs.get().order[i as usize];
                 window_caption(slot, &raw mut name as *mut u16);
-                if !book.entries[slot as usize].head.is_null() {
-                    InvalidateRect(book.entries[slot as usize].head, null_mut::<tagRECT>(), 0);
+                if !book.entries[slot as usize].get().head.is_null() {
+                    InvalidateRect(
+                        book.entries[slot as usize].get().head,
+                        null_mut::<tagRECT>(),
+                        0,
+                    );
                 }
                 let mut item: tagTCITEMW = tagTCITEMW {
                     mask: (1 | 8) as u32,
@@ -1078,8 +1216,12 @@ pub unsafe extern "C" fn view_sync() {
                     ..Default::default()
                 };
                 if (i < old
-                    && SendMessageW(app.tab, (4864 + 60) as u32, i as u64, &raw mut item as i64)
-                        != 0
+                    && SendMessageW(
+                        app().tab.get(),
+                        (4864 + 60) as u32,
+                        i as u64,
+                        &raw mut item as i64,
+                    ) != 0
                     && item.lParam == (slot as i64)
                     && wcscmp(&raw mut name as *mut u16, &raw mut prev as *mut u16) == 0)
                 {
@@ -1091,7 +1233,7 @@ pub unsafe extern "C" fn view_sync() {
                 item.pszText = &raw mut name as *mut u16;
                 item.lParam = slot as i64;
                 SendMessageW(
-                    app.tab,
+                    app().tab.get(),
                     ((if i < old { (4864 + 61) } else { (4864 + 62) }) as u32),
                     i as u64,
                     &raw mut item as i64,
@@ -1100,8 +1242,13 @@ pub unsafe extern "C" fn view_sync() {
             i += 1;
         }
     }
-    (SendMessageW(app.tab, (4864 + 12) as u32, current_index() as u64, 0i64) as i32);
-    book.updating = false;
+    (SendMessageW(
+        app().tab.get(),
+        (4864 + 12) as u32,
+        current_index() as u64,
+        0i64,
+    ) as i32);
+    book.updating.set(false);
 }
 
 unsafe fn finish_interaction() {
@@ -1115,68 +1262,76 @@ unsafe fn finish_interaction() {
 }
 
 unsafe fn change_view(slot: i32) {
+    let book = BOOK.with(Rc::clone);
     if (slot < 0
         || slot >= VIEW_LIMIT - VIEW_FIRST
-        || book.entries[slot as usize].kind == 0
-        || (book.updating as i32) != 0)
+        || book.entries[slot as usize].get().kind == 0
+        || (book.updating.get() as i32) != 0)
     {
         return;
     }
     if slot != view_active() {
         finish_cost_edit();
     }
-    book.updating = true;
-    let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
-    let old_level: i32 = app.level;
+    book.updating.set(true);
+    let v0: *mut View = book.entries[slot as usize].as_ptr();
+    let old_level: i32 = app().level.get();
     finish_interaction();
-    if book.live > 0 && slot != book.live {
+    if book.live.get() > 0 && slot != book.live.get() {
         remember_camera();
     }
-    tab_touch(&raw mut book.tabs, slot);
+    book.tabs.update(|mut tabs| {
+        tabs.touch(slot);
+        tabs
+    });
     if camera_kind((*v0).kind) {
-        let needs_restore: bool = book.live != slot || app.lens.is_null();
-        book.live = slot;
-        app.tiled_view = {
+        let needs_restore: bool = book.live.get() != slot || app().lens.get().is_null();
+        book.live.set(slot);
+        app().tiled_view.set({
             let value = (*v0).kind;
-            app.view = value;
+            app().view.set(value);
             value
-        };
+        });
         if needs_restore {
             if (*v0).pose.is_null() || !apply_camera((*v0).pose) {
                 frame_view();
             }
-            app.camera_moved = (*v0).moved;
-            app.view = {
+            app().camera_moved.set((*v0).moved);
+            app().view.set({
                 let value = (*v0).kind;
-                app.tiled_view = value;
+                app().tiled_view.set(value);
                 value
-            };
+            });
         }
         nav_reset();
     } else {
-        app.view = PLAN_VIEW;
-        if !app.tiled {
+        app().view.set(PLAN_VIEW);
+        if !app().tiled.get() {
             recording_finish();
-            book.live = -1i32;
+            book.live.set(-1i32);
             clear_camera();
         }
     }
-    app.rebuild = true;
-    book.updating = false;
-    if old_level != app.level {
+    app().rebuild.set(true);
+    book.updating.set(false);
+    if old_level != app().level.get() {
         select_one(null_mut::<Json>());
     }
-    if old_level != app.level || (panel_visible(P_LAYERS) as i32) != 0 {
+    if old_level != app().level.get() || (panel_visible(P_LAYERS) as i32) != 0 {
         refresh();
     }
     arrange_windows();
     view_sync();
     update_ui();
-    if !app.main.is_null() {
+    if !app().main.get().is_null() {
         SetFocus(if !(*v0).editor.is_null() {
             GetDlgItem((*v0).editor, if (*v0).kind == SHEETS { 25 } else { 10 })
         } else {
-            (if slot != 0 { app.gl } else { app.canvas })
+            (if slot != 0 {
+                app().gl.get()
+            } else {
+                app().canvas.get()
+            })
         });
     }
     redraw();
@@ -1184,23 +1339,29 @@ unsafe fn change_view(slot: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn view_select(index: i32) {
-    if index >= 0 && index < book.tabs.n && !book.updating {
-        change_view(book.tabs.order[index as usize]);
+    let book = BOOK.with(Rc::clone);
+    if index >= 0 && index < book.tabs.get().n && !book.updating.get() {
+        change_view(book.tabs.get().order[index as usize]);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn view_canvas(h: *mut c_void) {
-    if h == app.canvas && view_active() != 0 {
+    let book = BOOK.with(Rc::clone);
+    if h == app().canvas.get() && view_active() != 0 {
         change_view(0);
-    } else if h == app.gl && book.live > 0 && view_active() != book.live {
-        change_view(book.live);
+    } else if h == app().gl.get() && book.live.get() > 0 && view_active() != book.live.get() {
+        change_view(book.live.get());
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn view_open(kind: i32, cam: *mut Json, separate: bool) -> bool {
-    if ((book.updating as i32) != 0 || book.tabs.n <= 0 || book.tabs.n > VIEW_LIMIT - VIEW_FIRST) {
+    let book = BOOK.with(Rc::clone);
+    if ((book.updating.get() as i32) != 0
+        || book.tabs.get().n <= 0
+        || book.tabs.get().n > VIEW_LIMIT - VIEW_FIRST)
+    {
         return false;
     }
     if kind == PLAN_VIEW {
@@ -1215,18 +1376,18 @@ pub unsafe extern "C" fn view_open(kind: i32, cam: *mut Json, separate: bool) ->
     }
     {
         let mut i: i32 = 0;
-        'cycle1: while i < book.tabs.n {
+        'cycle1: while i < book.tabs.get().n {
             {
-                let slot: i32 = book.tabs.recent[i as usize];
-                let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
+                let slot: i32 = book.tabs.get().recent[i as usize];
+                let v0: *mut View = book.entries[slot as usize].as_ptr();
                 if !camera_kind((*v0).kind) {
                     {
                         i += 1;
                         continue 'cycle1;
                     }
                 }
-                let current: *mut Json = if slot == book.live {
-                    app.lens
+                let current: *mut Json = if slot == book.live.get() {
+                    app().lens.get()
                 } else {
                     (*v0).pose
                 };
@@ -1250,53 +1411,54 @@ pub unsafe extern "C" fn view_open(kind: i32, cam: *mut Json, separate: bool) ->
         }
     }
     let mut slot: i32 = 1;
-    while (slot < VIEW_LIMIT - VIEW_FIRST && book.entries[slot as usize].kind != 0) {
+    while (slot < VIEW_LIMIT - VIEW_FIRST && book.entries[slot as usize].get().kind != 0) {
         slot += 1;
     }
     if (slot >= VIEW_LIMIT - VIEW_FIRST
-        || book.tabs.n >= ((size_of::<[i32; 32]>() / size_of::<i32>()) as i32))
+        || book.tabs.get().n >= ((size_of::<[i32; 32]>() / size_of::<i32>()) as i32))
     {
-        if !app.main.is_null() {
+        if !app().main.get().is_null() {
             notice(wide_ptr!(
                 "Close a view before opening another. Up to 32 can be open at once."
             ));
         }
         return false;
     }
-    let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
+    let v0: *mut View = book.entries[slot as usize].as_ptr();
     (*v0).kind = kind;
     (*v0).walker = kind == WALK_VIEW && cam.is_null();
     (*v0).pose = copy(cam);
     if !cam.is_null() && (*id(cam) as i32) != 0 {
         (*v0).saved_stamp = json_stamp(0u64, cam);
     }
-    book.placement[book.tabs.n as usize] = slot;
+    book.placement.as_array_of_cells()[book.tabs.get().n as usize].set(slot);
     change_view(slot);
     return true;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn view_isometric(step: i32) {
-    let rotating: bool = app.view == ISO_VIEW
+    let book = BOOK.with(Rc::clone);
+    let rotating: bool = app().view.get() == ISO_VIEW
         && (is(
-            app.lens,
+            app().lens.get(),
             c"view".as_ptr().cast_mut(),
             c"isometric".as_ptr().cast_mut(),
         ) as i32)
             != 0;
     let corner: i32 = if (rotating as i32) != 0 {
-        ((isometric_corner(app.lens) + step + 4) % 4)
+        ((isometric_corner(app().lens.get()) + step + 4) % 4)
     } else {
         0
     };
     {
         let mut i: i32 = 0;
-        while i < book.tabs.n {
+        while i < book.tabs.get().n {
             {
-                let slot: i32 = book.tabs.recent[i as usize];
-                let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
-                let pose: *mut Json = if slot == book.live {
-                    app.lens
+                let slot: i32 = book.tabs.get().recent[i as usize];
+                let v0: *mut View = book.entries[slot as usize].as_ptr();
+                let pose: *mut Json = if slot == book.live.get() {
+                    app().lens.get()
                 } else {
                     (*v0).pose
                 };
@@ -1320,7 +1482,7 @@ pub unsafe extern "C" fn view_isometric(step: i32) {
     if !open_overview(ISO_VIEW, false) || corner == 0 {
         return;
     }
-    setnum(app.lens, c"iso".as_ptr().cast_mut(), corner as f64);
+    setnum(app().lens.get(), c"iso".as_ptr().cast_mut(), corner as f64);
     fit_overview();
     nav_reset();
     update_ui();
@@ -1328,8 +1490,9 @@ pub unsafe extern "C" fn view_isometric(step: i32) {
 }
 
 unsafe fn close_camera(slot: i32) {
-    let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
-    if app.main.is_null() || !(*v0).moved || (*id((*v0).pose)) == 0 {
+    let book = BOOK.with(Rc::clone);
+    let v0: *mut View = book.entries[slot as usize].as_ptr();
+    if app().main.get().is_null() || !(*v0).moved || (*id((*v0).pose)) == 0 {
         return;
     }
     let saved: *mut Json = find_id(get(plan(), c"cameras".as_ptr().cast_mut()), id((*v0).pose));
@@ -1338,7 +1501,7 @@ unsafe fn close_camera(slot: i32) {
     }
     let mut title: [u16; 384] = [0; 384];
     if native_prompt(
-        app.main,
+        app().main.get(),
         wide_ptr!("Save this camera's new position? Choose No to keep its original position."),
         view_label(slot, &raw mut title as *mut u16),
         (32 | 4) as u32,
@@ -1370,33 +1533,35 @@ unsafe fn close_camera(slot: i32) {
         changed(true);
     }
     (*v0).moved = false;
-    if book.live == slot {
-        app.camera_moved = false;
+    if book.live.get() == slot {
+        app().camera_moved.set(false);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn views_finish() {
+    let book = BOOK.with(Rc::clone);
     remember_camera();
     {
         let mut i: i32 = 0;
-        while i < book.tabs.n {
-            close_camera(book.tabs.order[i as usize]);
+        while i < book.tabs.get().n {
+            close_camera(book.tabs.get().order[i as usize]);
             i += 1;
         }
     }
 }
 
 unsafe fn close_view(slot: i32) {
+    let book = BOOK.with(Rc::clone);
     if (slot <= 0
         || slot >= VIEW_LIMIT - VIEW_FIRST
-        || book.entries[slot as usize].kind == 0
-        || (book.updating as i32) != 0)
+        || book.entries[slot as usize].get().kind == 0
+        || (book.updating.get() as i32) != 0)
     {
         return;
     }
     let active: bool = slot == view_active();
-    let live: bool = slot == book.live;
+    let live: bool = slot == book.live.get();
     if active {
         finish_cost_edit();
     }
@@ -1407,19 +1572,22 @@ unsafe fn close_view(slot: i32) {
     if live {
         finish_interaction();
         clear_camera();
-        book.live = -1i32;
+        book.live.set(-1i32);
     }
     release_view(slot);
-    tab_forget(&raw mut book.tabs, slot);
-    if book.tabs.n == 1 {
-        book.tile = VIEW_TABS;
+    book.tabs.update(|mut tabs| {
+        tabs.forget(slot);
+        tabs
+    });
+    if book.tabs.get().n == 1 {
+        book.tile.set(VIEW_TABS);
     }
     place_tiles();
-    app.tiled = book.tile != VIEW_TABS;
+    app().tiled.set(book.tile.get() != VIEW_TABS);
     let next: i32 = view_active();
     if (live as i32) != 0
-        && (app.tiled as i32) != 0
-        && !camera_kind(book.entries[next as usize].kind)
+        && (app().tiled.get() as i32) != 0
+        && !camera_kind(book.entries[next as usize].get().kind)
     {
         let other: i32 = recent_3d();
         if other > 0 {
@@ -1442,24 +1610,29 @@ pub unsafe extern "C" fn close_saved_camera(key: *mut i8) {
 }
 
 unsafe fn tile_views(mode: i32) {
+    let book = BOOK.with(Rc::clone);
     let active: i32 = view_active();
-    if mode != VIEW_TABS && book.tabs.n < 2 {
+    if mode != VIEW_TABS && book.tabs.get().n < 2 {
         view_open(ORBIT_VIEW, null_mut::<Json>(), true);
     }
-    book.tile = if book.tabs.n < 2 { VIEW_TABS } else { mode };
-    app.tiled = book.tile != VIEW_TABS;
-    if ((app.tiled as i32) != 0 && book.live < 1) {
+    book.tile.set(if book.tabs.get().n < 2 {
+        VIEW_TABS
+    } else {
+        mode
+    });
+    app().tiled.set(book.tile.get() != VIEW_TABS);
+    if ((app().tiled.get() as i32) != 0 && book.live.get() < 1) {
         let slot: i32 = recent_3d();
         if slot > 0 {
             change_view(slot);
         }
     }
-    if active != view_active() || !app.tiled {
+    if active != view_active() || !app().tiled.get() {
         change_view(active);
     }
     place_tiles();
     arrange_windows();
-    if !app.main.is_null() {
+    if !app().main.get().is_null() {
         fit_plan();
     }
     update_ui();
@@ -1467,10 +1640,12 @@ unsafe fn tile_views(mode: i32) {
 }
 
 unsafe fn rename_view(slot: i32) {
-    if (slot < 0 || slot >= VIEW_LIMIT - VIEW_FIRST || book.entries[slot as usize].kind == 0) {
+    let book = BOOK.with(Rc::clone);
+    if (slot < 0 || slot >= VIEW_LIMIT - VIEW_FIRST || book.entries[slot as usize].get().kind == 0)
+    {
         return;
     }
-    let v0: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
+    let v0: *mut View = book.entries[slot as usize].as_ptr();
     let mut buf: [i8; 1024] = [0; 1024];
     if (WideCharToMultiByte(
         65001u32,
@@ -1527,17 +1702,21 @@ unsafe fn rename_view(slot: i32) {
 }
 
 unsafe fn show_all() {
+    let book = BOOK.with(Rc::clone);
     let rows: *mut Json = node(ARRAY);
     {
         let mut i: i32 = 0;
-        while i < book.tabs.n {
+        while i < book.tabs.get().n {
             {
                 let mut label: [u16; 384] = [0; 384];
                 let mut buf: [i8; 1536] = [0; 1536];
                 if (WideCharToMultiByte(
                     65001u32,
                     0u32,
-                    view_label(book.tabs.order[i as usize], &raw mut label as *mut u16),
+                    view_label(
+                        book.tabs.get().order[i as usize],
+                        &raw mut label as *mut u16,
+                    ),
                     -1i32,
                     &raw mut buf as *mut i8,
                     (size_of::<[i8; 1536]>() as i32),
@@ -1575,7 +1754,8 @@ unsafe fn show_all() {
 
 #[no_mangle]
 pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
-    if book.tabs.n == 0 {
+    let book = BOOK.with(Rc::clone);
+    if book.tabs.get().n == 0 {
         return false;
     }
     if cmd >= VIEW_FIRST && cmd < VIEW_LIMIT {
@@ -1596,25 +1776,22 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                 }
             }
             VIEW_SWAP => {
-                if book.tabs.n > 1 {
-                    change_view(book.tabs.recent[1]);
+                if book.tabs.get().n > 1 {
+                    change_view(book.tabs.get().recent[1]);
                 }
             }
             VIEW_NEXT | VIEW_PREVIOUS => {
-                if book.tabs.n > 1 {
-                    change_view(tab_cycle(
-                        &raw mut book.tabs,
-                        if cmd == VIEW_NEXT { 1 } else { (-1i32) },
-                    ));
+                if book.tabs.get().n > 1 {
+                    change_view(book.tabs.get().cycle(if cmd == VIEW_NEXT { 1 } else { -1 }));
                 }
             }
             SPLIT_VIEW => {
-                if !app.tiled && recent_3d() < 1 {
+                if !app().tiled.get() && recent_3d() < 1 {
                     let old: i32 = view_active();
                     view_open(ORBIT_VIEW, null_mut::<Json>(), true);
                     change_view(old);
                 }
-                tile_views(if (app.tiled as i32) != 0 {
+                tile_views(if (app().tiled.get() as i32) != 0 {
                     VIEW_TABS
                 } else {
                     VIEW_VERTICAL
@@ -1627,11 +1804,14 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                 let menu: *mut c_void = CreatePopupMenu();
                 {
                     let mut i: i32 = 0;
-                    while i < book.tabs.n {
+                    while i < book.tabs.get().n {
                         {
                             let mut name: [u16; 576] = [0; 576];
                             let mut escaped: [u16; 1152] = [0; 1152];
-                            window_caption(book.tabs.order[i as usize], &raw mut name as *mut u16);
+                            window_caption(
+                                book.tabs.get().order[i as usize],
+                                &raw mut name as *mut u16,
+                            );
                             escape_menu(
                                 &raw mut escaped as *mut u16,
                                 ((size_of::<[u16; 1152]>() / size_of::<u16>()) as i32),
@@ -1648,13 +1828,13 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                     }
                 }
                 let mut area: tagRECT = tagRECT::default();
-                GetWindowRect(app.view_list, &raw mut area);
+                GetWindowRect(app().view_list.get(), &raw mut area);
                 let selected: i32 = native_popup(
                     menu,
                     ((256 | 2) | 8) as u32,
                     area.right,
                     area.bottom,
-                    app.main,
+                    app().main.get(),
                 );
                 DestroyMenu(menu);
                 if selected >= VIEW_FIRST && selected < VIEW_LIMIT {
@@ -1677,7 +1857,9 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                     let mut i: i32 = VIEW_LIMIT - VIEW_FIRST - 1;
                     'cycle3: while i > 0 {
                         {
-                            if cmd == VIEW_CLOSE_3D && !camera_kind(book.entries[i as usize].kind) {
+                            if cmd == VIEW_CLOSE_3D
+                                && !camera_kind(book.entries[i as usize].get().kind)
+                            {
                                 {
                                     i -= 1;
                                     continue 'cycle3;
@@ -1724,7 +1906,7 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                         c"cmd:%d".as_ptr().cast_mut(),
                         ESTIMATE,
                     );
-                } else if app.view == PLAN_VIEW {
+                } else if app().view.get() == PLAN_VIEW {
                     snprintf(
                         &raw mut key as *mut i8,
                         size_of::<[i8; 1024]>(),
@@ -1732,13 +1914,15 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                         text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
                     );
                 } else {
-                    let saved: *mut Json =
-                        find_id(get(plan(), c"cameras".as_ptr().cast_mut()), id(app.lens));
+                    let saved: *mut Json = find_id(
+                        get(plan(), c"cameras".as_ptr().cast_mut()),
+                        id(app().lens.get()),
+                    );
                     snprintf(
                         &raw mut key as *mut i8,
                         size_of::<[i8; 1024]>(),
                         c"doc/%s%s%s".as_ptr().cast_mut(),
-                        if !get(app.lens, c"section".as_ptr().cast_mut()).is_null() {
+                        if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null() {
                             c"sections".as_ptr().cast_mut()
                         } else {
                             c"cameras".as_ptr().cast_mut()
@@ -1782,29 +1966,37 @@ unsafe fn menu_line(m: *mut c_void, cmd: i32, text0: *mut u16, enabled: bool, ch
 }
 
 unsafe fn tile_menu(m: *mut c_void) {
-    menu_line(m, VIEW_TABS, wide_ptr!("Tab Windows"), true, !app.tiled);
+    let book = BOOK.with(Rc::clone);
+    menu_line(
+        m,
+        VIEW_TABS,
+        wide_ptr!("Tab Windows"),
+        true,
+        !app().tiled.get(),
+    );
     menu_line(
         m,
         VIEW_HORIZONTAL,
         wide_ptr!("Tile Horizontally"),
         true,
-        book.tile == VIEW_HORIZONTAL,
+        book.tile.get() == VIEW_HORIZONTAL,
     );
     menu_line(
         m,
         VIEW_VERTICAL,
         wide_ptr!("Tile Vertically\tShift+F6"),
         true,
-        book.tile == VIEW_VERTICAL,
+        book.tile.get() == VIEW_VERTICAL,
     );
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn view_menu(m: *mut c_void, first: i32) {
+    let book = BOOK.with(Rc::clone);
     while GetMenuItemCount(m) > first {
         DeleteMenu(m, first as u32, 1024u32);
     }
-    let many: bool = book.tabs.n > 1;
+    let many: bool = book.tabs.get().n > 1;
     {
         let mut i: i32 = VIEW_SWAP;
         while i <= VIEW_PREVIOUS {
@@ -1816,21 +2008,33 @@ pub unsafe extern "C" fn view_menu(m: *mut c_void, first: i32) {
             i += 1;
         }
     }
-    CheckMenuItem(m, VIEW_TABS as u32, (if !app.tiled { 8 } else { 0 }) as u32);
+    CheckMenuItem(
+        m,
+        VIEW_TABS as u32,
+        (if !app().tiled.get() { 8 } else { 0 }) as u32,
+    );
     CheckMenuItem(
         m,
         VIEW_HORIZONTAL as u32,
-        (if book.tile == VIEW_HORIZONTAL { 8 } else { 0 }) as u32,
+        (if book.tile.get() == VIEW_HORIZONTAL {
+            8
+        } else {
+            0
+        }) as u32,
     );
     CheckMenuItem(
         m,
         VIEW_VERTICAL as u32,
-        (if book.tile == VIEW_VERTICAL { 8 } else { 0 }) as u32,
+        (if book.tile.get() == VIEW_VERTICAL {
+            8
+        } else {
+            0
+        }) as u32,
     );
     AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
     {
         let mut i: i32 = 0;
-        while i < book.tabs.n && i < 8 {
+        while i < book.tabs.get().n && i < 8 {
             {
                 let mut label: [u16; 384] = [0; 384];
                 let mut title: [u16; 784] = [0; 784];
@@ -1843,7 +2047,10 @@ pub unsafe extern "C" fn view_menu(m: *mut c_void, first: i32) {
                 escape_menu(
                     (&raw mut title as *mut u16).offset(n as isize),
                     (((size_of::<[u16; 784]>() / size_of::<u16>()) as i32) - n),
-                    view_label(book.tabs.order[i as usize], &raw mut label as *mut u16),
+                    view_label(
+                        book.tabs.get().order[i as usize],
+                        &raw mut label as *mut u16,
+                    ),
                 );
                 menu_line(
                     m,
@@ -1860,12 +2067,13 @@ pub unsafe extern "C" fn view_menu(m: *mut c_void, first: i32) {
 }
 
 unsafe fn hit_tab(h: *mut c_void, pt: tagPOINT) -> i32 {
+    let book = BOOK.with(Rc::clone);
     let mut hit: tagTCHITTESTINFO = tagTCHITTESTINFO {
         pt: pt,
         ..Default::default()
     };
     let i: i32 = SendMessageW(h, (4864 + 13) as u32, 0u64, &raw mut hit as i64) as i32;
-    return if i >= 0 && i < book.tabs.n {
+    return if i >= 0 && i < book.tabs.get().n {
         i
     } else {
         (-1i32)
@@ -1873,6 +2081,7 @@ unsafe fn hit_tab(h: *mut c_void, pt: tagPOINT) -> i32 {
 }
 
 unsafe fn view_popup(slot: i32, screen: tagPOINT) {
+    let book = BOOK.with(Rc::clone);
     let m: *mut c_void = CreatePopupMenu();
     menu_line(m, VIEW_RENAME, wide_ptr!("Rename View..."), true, false);
     menu_line(
@@ -1886,7 +2095,7 @@ unsafe fn view_popup(slot: i32, screen: tagPOINT) {
         m,
         VIEW_CLOSE_OTHERS,
         wide_ptr!("Close All But This"),
-        book.tabs.n > (if slot != 0 { 2 } else { 1 }),
+        book.tabs.get().n > (if slot != 0 { 2 } else { 1 }),
         false,
     );
     menu_line(
@@ -1900,7 +2109,7 @@ unsafe fn view_popup(slot: i32, screen: tagPOINT) {
         m,
         VIEW_CLOSE_ALL,
         wide_ptr!("Close All Views"),
-        book.tabs.n > 1,
+        book.tabs.get().n > 1,
         false,
     );
     AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
@@ -1913,7 +2122,7 @@ unsafe fn view_popup(slot: i32, screen: tagPOINT) {
         true,
         false,
     );
-    let cmd: i32 = native_popup(m, (256 | 2) as u32, screen.x, screen.y, app.main);
+    let cmd: i32 = native_popup(m, (256 | 2) as u32, screen.x, screen.y, app().main.get());
     DestroyMenu(m);
     if cmd == VIEW_CLOSE {
         close_view(slot);
@@ -1928,37 +2137,39 @@ unsafe fn view_popup(slot: i32, screen: tagPOINT) {
 }
 
 unsafe fn close_hit(h: *mut c_void, i: i32, pt: tagPOINT) -> bool {
+    let book = BOOK.with(Rc::clone);
     let mut r: tagRECT = tagRECT::default();
     return i >= 0
-        && book.tabs.order[i as usize] != 0
+        && book.tabs.get().order[i as usize] != 0
         && (SendMessageW(h, (4864 + 10) as u32, i as u64, &raw mut r as i64) as i32) != 0
         && pt.x >= r.right - ui_px(22);
 }
 
 unsafe fn tab_hover(h: *mut c_void, i: i32, pt: tagPOINT) {
+    let book = BOOK.with(Rc::clone);
     let hot: i32 = (if i < 0 {
         (-1i32)
     } else {
-        book.tabs.order[i as usize]
+        book.tabs.get().order[i as usize]
     });
     let close: bool = close_hit(h, i, pt);
     let mut after: bool = false;
     let mut drop0: i32 = -1i32;
-    if i >= 0 && (book.dragging as i32) != 0 && hot != book.drag {
+    if i >= 0 && (book.dragging.get() as i32) != 0 && hot != book.drag.get() {
         let mut r: tagRECT = tagRECT::default();
         if (SendMessageW(h, (4864 + 10) as u32, i as u64, &raw mut r as i64) as i32) != 0 {
             drop0 = hot;
             after = pt.x > (r.left + r.right) / 2;
         }
     }
-    if hot == book.hot
-        && (book.hot_close as i32) == (close as i32)
-        && book.drop == drop0
-        && (book.after as i32) == (after as i32)
+    if hot == book.hot.get()
+        && (book.hot_close.get() as i32) == (close as i32)
+        && book.drop.get() == drop0
+        && (book.after.get() as i32) == (after as i32)
     {
         return;
     }
-    if hot >= 0 && book.hot < 0 {
+    if hot >= 0 && book.hot.get() < 0 {
         let mut track: tagTRACKMOUSEEVENT = tagTRACKMOUSEEVENT {
             cbSize: (size_of::<tagTRACKMOUSEEVENT>() as u32),
             dwFlags: 2u32,
@@ -1967,16 +2178,16 @@ unsafe fn tab_hover(h: *mut c_void, i: i32, pt: tagPOINT) {
         };
         TrackMouseEvent(&raw mut track);
     }
-    if (book.hot_close as i32) != (close as i32) {
+    if (book.hot_close.get() as i32) != (close as i32) {
         let tips: *mut c_void = SendMessageW(h, (4864 + 45) as u32, 0u64, 0i64) as *mut c_void;
         if !tips.is_null() {
             SendMessageW(tips, (1024 + 28) as u32, 0u64, 0i64);
         }
     }
-    book.hot = hot;
-    book.hot_close = close;
-    book.after = after;
-    book.drop = drop0;
+    book.hot.set(hot);
+    book.hot_close.set(close);
+    book.after.set(after);
+    book.drop.set(drop0);
     InvalidateRect(h, null_mut::<tagRECT>(), 0);
 }
 
@@ -1988,6 +2199,7 @@ unsafe extern "C" fn tab_proc(
     sid: u64,
     data: u64,
 ) -> i64 {
+    let book = BOOK.with(Rc::clone);
     sid;
     data;
     let mut pt: tagPOINT = tagPOINT {
@@ -2006,24 +2218,24 @@ unsafe extern "C" fn tab_proc(
     if msg == 513u32 {
         let i: i32 = hit_tab(h, pt);
         if close_hit(h, i, pt) {
-            book.closing = book.tabs.order[i as usize];
+            book.closing.set(book.tabs.get().order[i as usize]);
             SetCapture(h);
             return 0i64;
         }
         let result: i64 = DefSubclassProc(h, msg, wp, lp);
         if i >= 0 {
-            book.drag = book.tabs.order[i as usize];
-            book.start = pt;
-            book.dragging = false;
+            book.drag.set(book.tabs.get().order[i as usize]);
+            book.start.set(pt);
+            book.dragging.set(false);
             SetCapture(h);
         }
         return result;
     }
-    if msg == 512u32 && book.drag >= 0 && GetCapture() == h && (wp & 1u64) != 0 {
-        if abs(pt.x - book.start.x) > ui_metric(68) {
-            book.dragging = true;
+    if msg == 512u32 && book.drag.get() >= 0 && GetCapture() == h && (wp & 1u64) != 0 {
+        if abs(pt.x - book.start.get().x) > ui_metric(68) {
+            book.dragging.set(true);
         }
-        if book.dragging {
+        if book.dragging.get() {
             tab_hover(h, hit_tab(h, pt), pt);
             SetCursor(LoadCursorW(
                 null_mut::<c_void>(),
@@ -2032,23 +2244,23 @@ unsafe extern "C" fn tab_proc(
             return 0i64;
         }
     }
-    if msg == 514u32 && book.closing != 0 {
-        let slot: i32 = book.closing;
+    if msg == 514u32 && book.closing.get() != 0 {
+        let slot: i32 = book.closing.get();
         let i: i32 = hit_tab(h, pt);
-        book.closing = 0;
+        book.closing.set(0);
         if GetCapture() == h {
             ReleaseCapture();
         }
-        if (close_hit(h, i, pt) as i32) != 0 && book.tabs.order[i as usize] == slot {
+        if (close_hit(h, i, pt) as i32) != 0 && book.tabs.get().order[i as usize] == slot {
             close_view(slot);
         }
         return 0i64;
     }
-    if msg == 514u32 && book.drag >= 0 {
-        let slot: i32 = book.drag;
+    if msg == 514u32 && book.drag.get() >= 0 {
+        let slot: i32 = book.drag.get();
         let mut i: i32 = hit_tab(h, pt);
-        let moved: bool = book.dragging;
-        book.drag = -1i32;
+        let moved: bool = book.dragging.get();
+        book.drag.set(-1i32);
         if GetCapture() == h {
             ReleaseCapture();
         }
@@ -2060,32 +2272,26 @@ unsafe extern "C" fn tab_proc(
                     i += 1;
                 }
             }
-            tab_reorder(
-                &raw mut book.tabs,
-                slot,
-                (if i < 0 {
-                    (if pt.x < 0 {
-                        book.tabs.order[0]
-                    } else {
-                        (-1i32)
-                    })
+            book.tabs.update(|mut tabs| {
+                let before = if i < 0 && pt.x < 0 {
+                    tabs.order[0]
+                } else if i >= 0 && i < tabs.n {
+                    tabs.order[i as usize]
                 } else {
-                    (if i < book.tabs.n {
-                        book.tabs.order[i as usize]
-                    } else {
-                        (-1i32)
-                    })
-                }),
-            );
+                    -1
+                };
+                tabs.reorder(slot, before);
+                tabs
+            });
             view_sync();
             update_ui();
             return 0i64;
         }
     }
     if msg == 533u32 || msg == 31u32 {
-        book.drag = -1i32;
-        book.dragging = false;
-        book.closing = 0;
+        book.drag.set(-1i32);
+        book.dragging.set(false);
+        book.closing.set(0);
         tab_hover(h, -1i32, pt);
         if msg == 31u32 && GetCapture() == h {
             ReleaseCapture();
@@ -2095,9 +2301,9 @@ unsafe extern "C" fn tab_proc(
         let i: i32 = hit_tab(h, pt);
         if i >= 0 {
             if msg == 519u32 {
-                close_view(book.tabs.order[i as usize]);
+                close_view(book.tabs.get().order[i as usize]);
             } else {
-                tile_views(if (app.tiled as i32) != 0 {
+                tile_views(if (app().tiled.get() as i32) != 0 {
                     VIEW_TABS
                 } else {
                     VIEW_VERTICAL
@@ -2118,7 +2324,7 @@ unsafe extern "C" fn tab_proc(
         if i < 0 {
             return 0i64;
         }
-        view_popup(book.tabs.order[i as usize], pt);
+        view_popup(book.tabs.get().order[i as usize], pt);
         return 0i64;
     }
     return DefSubclassProc(h, msg, wp, lp);
@@ -2126,8 +2332,9 @@ unsafe extern "C" fn tab_proc(
 
 #[no_mangle]
 pub unsafe extern "C" fn views_dispose() {
+    let book = BOOK.with(Rc::clone);
     section_reset();
-    book.updating = true;
+    book.updating.set(true);
     {
         let mut i: i32 = 0;
         while i < VIEW_LIMIT - VIEW_FIRST {
@@ -2135,34 +2342,42 @@ pub unsafe extern "C" fn views_dispose() {
             i += 1;
         }
     }
-    memset(&raw mut book as *mut c_void, 0, size_of::<Windows>());
-    book.live = {
+    book.reset();
+    book.live.set({
         let value = {
             let value = {
                 let value = -1i32;
-                book.drop = value;
+                book.drop.set(value);
                 value
             };
-            book.hot = value;
+            book.hot.set(value);
             value
         };
-        book.drag = value;
+        book.drag.set(value);
         value
-    };
-    app.tiled = false;
-    app.tiled_view = 0;
+    });
+    app().tiled.set(false);
+    app().tiled_view.set(0);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn views_init() {
+    let book = BOOK.with(Rc::clone);
     views_dispose();
-    book.entries[0].kind = PLAN_VIEW;
-    book.tile = VIEW_TABS;
-    tab_touch(&raw mut book.tabs, 0);
-    app.view = PLAN_VIEW;
-    if !app.tab.is_null() {
-        SetWindowSubclass(app.tab, tab_proc as *mut c_void, 2u64, 0u64);
-        let tip: *mut c_void = SendMessageW(app.tab, (4864 + 45) as u32, 0u64, 0i64) as *mut c_void;
+    book.entries[0].update(|mut v| {
+        v.kind = PLAN_VIEW;
+        v
+    });
+    book.tile.set(VIEW_TABS);
+    book.tabs.update(|mut tabs| {
+        tabs.touch(0);
+        tabs
+    });
+    app().view.set(PLAN_VIEW);
+    if !app().tab.get().is_null() {
+        SetWindowSubclass(app().tab.get(), tab_proc, 2u64, 0u64);
+        let tip: *mut c_void =
+            SendMessageW(app().tab.get(), (4864 + 45) as u32, 0u64, 0i64) as *mut c_void;
         if !tip.is_null() {
             SendMessageW(tip, (1024 + 24) as u32, 0u64, ui_px(720) as i64);
         }
@@ -2173,17 +2388,23 @@ pub unsafe extern "C" fn views_init() {
 // A scrollable host keeps every control reachable in a small tile. The dialog
 // itself expands with the host when there is more than the minimum space.
 
-unsafe fn size_workspace(entry: *mut View) {
-    if (*entry).editor.is_null() || ((*entry).resizing as i32) != 0 || (*entry).minimum.cx == 0 {
+unsafe fn size_workspace(entry: &Cell<View>) {
+    if entry.get().editor.is_null()
+        || (entry.get().resizing as i32) != 0
+        || entry.get().minimum.cx == 0
+    {
         return;
     }
-    (*entry).resizing = true;
-    let h: *mut c_void = (*entry).child;
+    entry.update(|mut v| {
+        v.resizing = true;
+        v
+    });
+    let h: *mut c_void = entry.get().child;
     let mut r: tagRECT = tagRECT::default();
     GetClientRect(h, &raw mut r);
     let style: i64 = GetWindowLongPtrW(h, -16i32);
-    let mx: i32 = MulDiv((*entry).minimum.cx, ui_dpi(), (*entry).minimum_dpi);
-    let my: i32 = MulDiv((*entry).minimum.cy, ui_dpi(), (*entry).minimum_dpi);
+    let mx: i32 = MulDiv(entry.get().minimum.cx, ui_dpi(), entry.get().minimum_dpi);
+    let my: i32 = MulDiv(entry.get().minimum.cy, ui_dpi(), entry.get().minimum_dpi);
     let w: i32 = r.right
         + (if (style & 2097152i64) != 0 {
             ui_metric(2)
@@ -2226,23 +2447,31 @@ unsafe fn size_workspace(entry: *mut View) {
     si.nPage = fmax(1.0f64, r.bottom as f64) as u32;
     SetScrollInfo(h, 1, &raw mut si, 1);
     MoveWindow(
-        (*entry).editor,
+        entry.get().editor,
         -GetScrollPos(h, 0),
         -GetScrollPos(h, 1),
         width,
         cy,
         1,
     );
-    (*entry).resizing = false;
+    entry.update(|mut v| {
+        if v.child == h {
+            v.resizing = false;
+        }
+        v
+    });
 }
 
 // Keyboard navigation can land on a control outside a small tile.
 
 #[no_mangle]
 pub unsafe extern "C" fn workspace_focus(field: *mut c_void) {
-    let entry: *mut View = (&raw mut book.entries as *mut View).offset(view_active() as isize);
-    let h: *mut c_void = (*entry).child;
-    if field.is_null() || h.is_null() || IsChild((*entry).editor, field) == 0 {
+    let book = BOOK.with(Rc::clone);
+    let Some(entry) = book.entries.get(view_active() as usize) else {
+        return;
+    };
+    let h: *mut c_void = entry.get().child;
+    if field.is_null() || h.is_null() || IsChild(entry.get().editor, field) == 0 {
         return;
     }
     let mut r: tagRECT = tagRECT::default();
@@ -2285,13 +2514,13 @@ pub unsafe extern "C" fn workspace_focus(field: *mut c_void) {
     }
 }
 
-unsafe fn scroll_workspace(entry: *mut View, bar: i32, cmd: i32, lines: i32) {
+unsafe fn scroll_workspace(entry: &Cell<View>, bar: i32, cmd: i32, lines: i32) {
     let mut si: tagSCROLLINFO = tagSCROLLINFO {
         cbSize: (size_of::<tagSCROLLINFO>() as u32),
         fMask: (((1 | 2) | 4) | 16) as u32,
         ..Default::default()
     };
-    if GetScrollInfo((*entry).child, bar, &raw mut si) == 0 {
+    if GetScrollInfo(entry.get().child, bar, &raw mut si) == 0 {
         return;
     }
     'cases1: {
@@ -2323,7 +2552,7 @@ unsafe fn scroll_workspace(entry: *mut View, bar: i32, cmd: i32, lines: i32) {
         }
     }
     si.fMask = 4u32;
-    SetScrollInfo((*entry).child, bar, &raw mut si, 1);
+    SetScrollInfo(entry.get().child, bar, &raw mut si, 1);
     size_workspace(entry);
 }
 
@@ -2335,8 +2564,15 @@ unsafe extern "C" fn workspace_proc(
     sid: u64,
     data: u64,
 ) -> i64 {
-    sid;
-    let entry: *mut View = data as *mut View;
+    let book = BOOK.with(Rc::clone);
+    // Ignore notifications from a window destroyed during a nested callback.
+    let Some(entry) = book
+        .entries
+        .get(data as usize)
+        .filter(|slot| slot.get().child == h)
+    else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
     'cases1: {
         match msg {
             5 => {
@@ -2355,12 +2591,13 @@ unsafe extern "C" fn workspace_proc(
             522 | 526 => {
                 let horizontal: bool =
                     msg == 526u32 || ((((wp & 65535u64) as u16) as i32) & 4) != 0;
-                let total: *mut i32 =
-                    (&raw mut (*entry).wheel as *mut i32).offset((horizontal as i32) as isize);
-                *total += (((((wp >> 16) & 65535u64) as u16) as i16) as i32)
-                    * (if msg == 526u32 { (-1i32) } else { 1 });
-                let amount: i32 = (*total) / 120;
+                let mut view = entry.get();
+                let total = &mut view.wheel[usize::from(horizontal)];
+                let delta = (wp >> 16) as i16 as i32;
+                *total += if msg == 526 { -delta } else { delta };
+                let amount = *total / 120;
                 *total %= 120;
+                entry.set(view);
                 if amount != 0 {
                     scroll_workspace(
                         entry,
@@ -2380,34 +2617,32 @@ unsafe extern "C" fn workspace_proc(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-unsafe fn find_workspace(kind: i32, editor: *mut c_void) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while i < book.tabs.n {
-            {
-                let slot: i32 = book.tabs.order[i as usize];
-                let entry: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
-                if !(*entry).editor.is_null()
-                    && (if !editor.is_null() {
-                        (((*entry).editor == editor) as i32)
-                    } else {
-                        (((*entry).kind == kind) as i32)
-                    }) != 0
-                {
-                    return slot;
-                }
-            }
-            i += 1;
+fn find_workspace(kind: i32, editor: *mut c_void) -> i32 {
+    let book = BOOK.with(Rc::clone);
+    let tabs = book.tabs.get();
+    for &slot in &tabs.order[..tabs.len().unwrap_or(0)] {
+        let Some(entry) = book.entries.get(slot as usize).map(Cell::get) else {
+            continue;
+        };
+        if !entry.editor.is_null()
+            && (if editor.is_null() {
+                entry.kind == kind
+            } else {
+                entry.editor == editor
+            })
+        {
+            return slot;
         }
     }
-    return -1i32;
+    -1
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn workspace_find(kind: i32) -> *mut c_void {
+    let book = BOOK.with(Rc::clone);
     let slot: i32 = find_workspace(kind, null_mut::<c_void>());
     return (if slot >= 0 {
-        book.entries[slot as usize].editor
+        book.entries[slot as usize].get().editor
     } else {
         null_mut::<c_void>()
     });
@@ -2415,17 +2650,19 @@ pub unsafe extern "C" fn workspace_find(kind: i32) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn workspace_active() -> *mut c_void {
-    return book.entries[view_active() as usize].editor;
+    let book = BOOK.with(Rc::clone);
+    return book.entries[view_active() as usize].get().editor;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn workspace_label(editor: *mut c_void, name: *mut i8) {
+    let book = BOOK.with(Rc::clone);
     let slot: i32 = find_workspace(0, editor);
     if slot < 0 {
         return;
     }
     wide(
-        &raw mut book.entries[slot as usize].label as *mut u16,
+        (*book.entries[slot as usize].as_ptr()).label.as_mut_ptr(),
         ((size_of::<[u16; 180]>() / size_of::<u16>()) as i32),
         name,
     );
@@ -2435,6 +2672,7 @@ pub unsafe extern "C" fn workspace_label(editor: *mut c_void, name: *mut i8) {
 
 #[no_mangle]
 pub unsafe extern "C" fn workspace_show(kind: i32) -> bool {
+    let book = BOOK.with(Rc::clone);
     let slot: i32 = find_workspace(kind, null_mut::<c_void>());
     if slot < 0 {
         return false;
@@ -2443,7 +2681,7 @@ pub unsafe extern "C" fn workspace_show(kind: i32) -> bool {
         change_view(slot);
     }
     SendMessageW(
-        book.entries[slot as usize].editor,
+        book.entries[slot as usize].get().editor,
         (32768 + 50) as u32,
         0u64,
         0i64,
@@ -2455,25 +2693,31 @@ pub unsafe extern "C" fn workspace_show(kind: i32) -> bool {
 pub unsafe extern "C" fn workspace_open(
     kind: i32,
     resource: i32,
-    dlg: *mut c_void,
+    dlg: Option<DialogProc>,
     data: *mut c_void,
     dispose: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> bool {
+    let book = BOOK.with(Rc::clone);
     let mut slot: i32 = 1;
-    while (slot < VIEW_LIMIT - VIEW_FIRST && book.entries[slot as usize].kind != 0) {
+    while (slot < VIEW_LIMIT - VIEW_FIRST && book.entries[slot as usize].get().kind != 0) {
         slot += 1;
     }
-    if ((book.updating as i32) != 0
-        || book.tabs.n <= 0
-        || book.tabs.n >= ((size_of::<[i32; 32]>() / size_of::<i32>()) as i32)
-        || app.main.is_null()
+    if ((book.updating.get() as i32) != 0
+        || book.tabs.get().n <= 0
+        || book.tabs.get().n >= ((size_of::<[i32; 32]>() / size_of::<i32>()) as i32)
+        || app().main.get().is_null()
         || slot >= VIEW_LIMIT - VIEW_FIRST
         || !workspace_find(kind).is_null())
     {
         return false;
     }
-    let entry: *mut View = (&raw mut book.entries as *mut View).offset(slot as isize);
-    (*entry).child = CreateWindowExW(
+    let Some(dlg) = dlg else {
+        return false;
+    };
+    let entry = &book.entries[slot as usize];
+    let _busy = EditorGuard::enter();
+    let updating = TemporaryCell::new(&book.updating, true);
+    let child = CreateWindowExW(
         65536u32,
         wide_ptr!("STATIC"),
         wide_ptr!(""),
@@ -2482,46 +2726,55 @@ pub unsafe extern "C" fn workspace_open(
         0,
         1,
         1,
-        app.main,
+        app().main.get(),
         null_mut::<c_void>(),
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
-    if (*entry).child.is_null() {
+    if child.is_null() {
         return false;
     }
-    if SetWindowSubclass(
-        (*entry).child,
-        workspace_proc as *mut c_void,
-        1u64,
-        entry as u64,
-    ) != 0
-    {
-        (*entry).editor = CreateDialogParamW(
-            app.instance,
-            ((resource as u16) as u64) as *mut u16,
-            (*entry).child,
+    entry.set(View {
+        child,
+        ..Default::default()
+    });
+    let editor = if SetWindowSubclass(child, workspace_proc, 1, slot as u64) != 0 {
+        CreateDialogParamW(
+            app().instance.get(),
+            resource as u16 as usize as *mut u16,
+            child,
             dlg,
             data as i64,
-        );
-    }
-    if (*entry).editor.is_null() {
-        release_view(slot);
+        )
+    } else {
+        null_mut()
+    };
+    if editor.is_null() || entry.get().child != child {
+        if entry.get().child == child {
+            release_view(slot);
+        }
         return false;
     }
-    (*entry).kind = kind;
-    (*entry).data = data;
-    (*entry).dispose = dispose;
-    let mut r: tagRECT = tagRECT::default();
-    GetClientRect((*entry).editor, &raw mut r);
-    (*entry).minimum = tagSIZE {
+    let mut r = tagRECT::default();
+    GetClientRect(editor, &mut r);
+    let minimum = tagSIZE {
         cx: r.right,
         cy: r.bottom,
     };
-    (*entry).minimum_dpi = ui_dpi();
-    theme_apply((*entry).editor);
-    ShowWindow((*entry).editor, 8);
-    book.placement[book.tabs.n as usize] = slot;
+    entry.set(View {
+        kind,
+        child,
+        editor,
+        data,
+        dispose,
+        minimum,
+        minimum_dpi: ui_dpi(),
+        ..entry.get()
+    });
+    theme_apply(editor);
+    ShowWindow(editor, 8);
+    std::mem::drop(updating);
+    book.placement.as_array_of_cells()[book.tabs.get().n as usize].set(slot);
     change_view(slot);
     return true;
 }
@@ -2542,7 +2795,8 @@ pub unsafe extern "C" fn workspace_command(cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn workspace_input(msg: *mut tagMSG) -> bool {
-    if (*msg).hwnd.is_null() || book.tabs.n == 0 {
+    let book = BOOK.with(Rc::clone);
+    if (*msg).hwnd.is_null() || book.tabs.get().n == 0 {
         return false;
     }
     let key: bool = (*msg).message == 256u32 || (*msg).message == 260u32;
@@ -2558,10 +2812,10 @@ pub unsafe extern "C" fn workspace_input(msg: *mut tagMSG) -> bool {
     }
     {
         let mut i: i32 = 0;
-        'cycle1: while i < book.tabs.n {
+        'cycle1: while i < book.tabs.get().n {
             {
-                let slot: i32 = book.tabs.order[i as usize];
-                let editor: *mut c_void = book.entries[slot as usize].editor;
+                let slot: i32 = book.tabs.get().order[i as usize];
+                let editor: *mut c_void = book.entries[slot as usize].get().editor;
                 if editor.is_null() || ((*msg).hwnd != editor && IsChild(editor, (*msg).hwnd) == 0)
                 {
                     {
@@ -2639,7 +2893,7 @@ pub unsafe extern "C" fn workspace_input(msg: *mut tagMSG) -> bool {
                                 return view_command(cmd);
                             }
                             if !workspace_command(cmd) {
-                                SendMessageW(app.main, 273u32, cmd as u64, 0i64);
+                                SendMessageW(app().main.get(), 273u32, cmd as u64, 0i64);
                             }
                             return true;
                         }

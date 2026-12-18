@@ -138,7 +138,7 @@ unsafe fn convert(
     importing: bool,
     options: *mut Json,
 ) -> bool {
-    static mut versions: [*mut i8; 6] = [
+    const versions: &[*mut i8; 6] = &[
         c"ACAD2018".as_ptr().cast_mut(),
         c"ACAD2013".as_ptr().cast_mut(),
         c"ACAD2010".as_ptr().cast_mut(),

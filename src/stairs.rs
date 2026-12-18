@@ -1,14 +1,14 @@
 use crate::*;
 #[no_mangle]
-pub static mut stair_types: [*mut i8; 8] = [
-    c"straight".as_ptr().cast_mut(),
-    c"l".as_ptr().cast_mut(),
-    c"u".as_ptr().cast_mut(),
-    c"winder".as_ptr().cast_mut(),
-    c"spiral".as_ptr().cast_mut(),
-    c"curved".as_ptr().cast_mut(),
-    c"ramp".as_ptr().cast_mut(),
-    c"landing".as_ptr().cast_mut(),
+pub static stair_types: [StaticText; 8] = [
+    StaticText::new(c"straight"),
+    StaticText::new(c"l"),
+    StaticText::new(c"u"),
+    StaticText::new(c"winder"),
+    StaticText::new(c"spiral"),
+    StaticText::new(c"curved"),
+    StaticText::new(c"ramp"),
+    StaticText::new(c"landing"),
 ];
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -630,13 +630,17 @@ pub unsafe extern "C" fn fit_stair_run(p: *mut Json, o: *mut Json, run0: f64, mi
 
 #[no_mangle]
 pub unsafe extern "C" fn stair_seed(p: *mut Json, level: *mut Json, kind: i32) -> *mut Json {
-    if (kind < 0 || kind >= ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
+    if (kind < 0 || kind >= stair_types.len() as i32) {
         return null_mut::<Json>();
     }
     let o: *mut Json = node(OBJECT);
     let cfg: *mut Json = get(settings(p), c"stairs".as_ptr().cast_mut());
     setstr(o, c"levelId".as_ptr().cast_mut(), id(level));
-    setstr(o, c"type".as_ptr().cast_mut(), stair_types[kind as usize]);
+    setstr(
+        o,
+        c"type".as_ptr().cast_mut(),
+        stair_types[kind as usize].as_ptr(),
+    );
     let platform: bool = kind == 7;
     let spiral: bool = kind == 4;
     let ramp: bool = kind == 6;
@@ -1647,7 +1651,7 @@ pub unsafe extern "C" fn convert_stair(p: *mut Json, o: *mut Json, type_: *mut i
     {
         let mut i: i32 = 0;
         while i < 6 {
-            if strcmp(type_, stair_types[i as usize]) == 0 {
+            if strcmp(type_, stair_types[i as usize].as_ptr()) == 0 {
                 k = i;
             }
             i += 1;
@@ -1657,7 +1661,11 @@ pub unsafe extern "C" fn convert_stair(p: *mut Json, o: *mut Json, type_: *mut i
         return false;
     }
     let center: V = stair_center(p, o);
-    setstr(o, c"type".as_ptr().cast_mut(), stair_types[k as usize]);
+    setstr(
+        o,
+        c"type".as_ptr().cast_mut(),
+        stair_types[k as usize].as_ptr(),
+    );
     if k == 4 {
         setnum(o, c"innerRadius".as_ptr().cast_mut(), 2.25f64);
         setnum(
@@ -1754,7 +1762,7 @@ pub unsafe extern "C" fn normalize_stairs(p: *mut Json, loading: bool) {
         let mut all: bool = true;
         {
             let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
+            while (i < stair_types.len() as i32) {
                 if get(cfg, legacy[i as usize]).is_null() {
                     all = false;
                 }
@@ -1791,15 +1799,27 @@ pub unsafe extern "C" fn normalize_stairs(p: *mut Json, loading: bool) {
                 let mut type_: i32 = 0;
                 {
                     let mut j: i32 = 1;
-                    while (j < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                        if is(o, c"type".as_ptr().cast_mut(), stair_types[j as usize]) {
+                    while (j < stair_types.len() as i32) {
+                        if is(
+                            o,
+                            c"type".as_ptr().cast_mut(),
+                            stair_types[j as usize].as_ptr(),
+                        ) {
                             type_ = j;
                         }
                         j += 1;
                     }
                 }
-                if !is(o, c"type".as_ptr().cast_mut(), stair_types[type_ as usize]) {
-                    setstr(o, c"type".as_ptr().cast_mut(), stair_types[type_ as usize]);
+                if !is(
+                    o,
+                    c"type".as_ptr().cast_mut(),
+                    stair_types[type_ as usize].as_ptr(),
+                ) {
+                    setstr(
+                        o,
+                        c"type".as_ptr().cast_mut(),
+                        stair_types[type_ as usize].as_ptr(),
+                    );
                 }
                 if loading {
                     setxy(o, xy(o));

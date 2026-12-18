@@ -110,7 +110,7 @@ const NICHE_TYPE: i32 = 13;
 const BAY_TYPE: i32 = 14;
 const BOX_TYPE: i32 = 15;
 const BOW_TYPE: i32 = 16;
-static mut types: [OpeningType; 17] = [
+const types: &[OpeningType; 17] = &[
     OpeningType {
         key: c"door-interior".as_ptr().cast_mut(),
         label: c"Interior Door".as_ptr().cast_mut(),
@@ -339,136 +339,134 @@ unsafe fn validate_options(o: *mut Json) {
         pub hi: f64,
         pub integer: bool,
     }
-    static mut ranges: [OpeningsRecord119; 21] = unsafe {
-        [
-            OpeningsRecord119 {
-                name: c"openAngle".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 180.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"openPct".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 100.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"bayDepth".as_ptr().cast_mut(),
-                lo: 4.0f64,
-                hi: 48.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"bowSections".as_ptr().cast_mut(),
-                lo: 2.0f64,
-                hi: 12.0f64,
-                integer: true,
-            },
-            OpeningsRecord119 {
-                name: c"bayAngle".as_ptr().cast_mut(),
-                lo: 15.0f64,
-                hi: 90.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"nicheDepth".as_ptr().cast_mut(),
-                lo: 1.0f64,
-                hi: 24.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"thickness".as_ptr().cast_mut(),
-                lo: 0.25f64,
-                hi: 4.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"undercut".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 12.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"uFactor".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 2.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"shgc".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 1.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"frameWidth".as_ptr().cast_mut(),
-                lo: 0.5f64,
-                hi: 6.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"sashWidth".as_ptr().cast_mut(),
-                lo: 0.5f64,
-                hi: 6.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"liteCols".as_ptr().cast_mut(),
-                lo: 1.0f64,
-                hi: 12.0f64,
-                integer: true,
-            },
-            OpeningsRecord119 {
-                name: c"liteRows".as_ptr().cast_mut(),
-                lo: 1.0f64,
-                hi: 12.0f64,
-                integer: true,
-            },
-            OpeningsRecord119 {
-                name: c"muntinWidth".as_ptr().cast_mut(),
-                lo: 0.25f64,
-                hi: 3.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"bottomSash".as_ptr().cast_mut(),
-                lo: 20.0f64,
-                hi: 80.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"roSide".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 12.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"roTop".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 12.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"roBottom".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 12.0f64,
-                ..zeroed()
-            },
-            OpeningsRecord119 {
-                name: c"trimmers".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 4.0f64,
-                integer: true,
-            },
-            OpeningsRecord119 {
-                name: c"kings".as_ptr().cast_mut(),
-                lo: 0.0f64,
-                hi: 4.0f64,
-                integer: true,
-            },
-        ]
-    };
+    const ranges: &[OpeningsRecord119; 21] = &[
+        OpeningsRecord119 {
+            name: c"openAngle".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 180.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"openPct".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 100.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"bayDepth".as_ptr().cast_mut(),
+            lo: 4.0f64,
+            hi: 48.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"bowSections".as_ptr().cast_mut(),
+            lo: 2.0f64,
+            hi: 12.0f64,
+            integer: true,
+        },
+        OpeningsRecord119 {
+            name: c"bayAngle".as_ptr().cast_mut(),
+            lo: 15.0f64,
+            hi: 90.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"nicheDepth".as_ptr().cast_mut(),
+            lo: 1.0f64,
+            hi: 24.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"thickness".as_ptr().cast_mut(),
+            lo: 0.25f64,
+            hi: 4.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"undercut".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 12.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"uFactor".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 2.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"shgc".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 1.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"frameWidth".as_ptr().cast_mut(),
+            lo: 0.5f64,
+            hi: 6.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"sashWidth".as_ptr().cast_mut(),
+            lo: 0.5f64,
+            hi: 6.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"liteCols".as_ptr().cast_mut(),
+            lo: 1.0f64,
+            hi: 12.0f64,
+            integer: true,
+        },
+        OpeningsRecord119 {
+            name: c"liteRows".as_ptr().cast_mut(),
+            lo: 1.0f64,
+            hi: 12.0f64,
+            integer: true,
+        },
+        OpeningsRecord119 {
+            name: c"muntinWidth".as_ptr().cast_mut(),
+            lo: 0.25f64,
+            hi: 3.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"bottomSash".as_ptr().cast_mut(),
+            lo: 20.0f64,
+            hi: 80.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"roSide".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 12.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"roTop".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 12.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"roBottom".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 12.0f64,
+            integer: false,
+        },
+        OpeningsRecord119 {
+            name: c"trimmers".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 4.0f64,
+            integer: true,
+        },
+        OpeningsRecord119 {
+            name: c"kings".as_ptr().cast_mut(),
+            lo: 0.0f64,
+            hi: 4.0f64,
+            integer: true,
+        },
+    ];
     {
         let mut i: i32 = 0;
         'cycle1: while (i
@@ -1218,7 +1216,7 @@ pub unsafe extern "C" fn opening_material(
 
 #[no_mangle]
 pub unsafe extern "C" fn opening_details(o: *mut Json) -> *mut Json {
-    return resolve_opening(plan(), definition(app.lib, o), o);
+    return resolve_opening(plan(), definition(scene_library(), o), o);
 }
 
 #[no_mangle]
@@ -1299,7 +1297,7 @@ unsafe fn mull_draft(apply: bool) -> *mut Json {
         return null_mut::<Json>();
     }
     let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    let w: *mut Json = host(plan(), app.sel);
+    let w: *mut Json = host(plan(), app().sel.get());
     let mut list: [*mut Json; 200] = [null_mut::<Json>(); 200];
     if w.is_null() {
         return null_mut::<Json>();
@@ -1511,7 +1509,7 @@ pub unsafe extern "C" fn mull_selected() -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn explode_selected() -> bool {
-    let o: *mut Json = app.sel;
+    let o: *mut Json = app().sel.get();
     let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
     if o.is_null() || find_id(ops, id(o)) != o || (item_locked(o) as i32) != 0 {
         return false;
@@ -1692,9 +1690,9 @@ unsafe fn opening_draft(
     let mut exterior: bool = false;
     if !w.is_null() {
         opening_side(
-            app.lib,
+            scene_library(),
             plan(),
-            &raw mut app.faces,
+            app().faces.as_ptr(),
             w,
             o,
             null_mut::<i32>(),
@@ -1702,12 +1700,12 @@ unsafe fn opening_draft(
         );
     }
     let type_: i32 = placement_type(tool, variant, style, exterior);
-    let t: *mut OpeningType = (&raw mut types as *mut OpeningType).offset(type_ as isize);
+    let t = &types[type_ as usize];
     let custom: *mut Json = stored_type(plan(), type_);
-    let styles: *mut Json = get(app.lib.data, c"styles".as_ptr().cast_mut());
+    let styles: *mut Json = get(scene_library().data, c"styles".as_ptr().cast_mut());
     let mut preset: *mut Json = find_id(styles, text(custom, c"style".as_ptr().cast_mut()));
-    if preset.is_null() || !listed((*t).families, text(preset, c"family".as_ptr().cast_mut())) {
-        preset = find_id(styles, (*t).style);
+    if preset.is_null() || !listed(t.families, text(preset, c"family".as_ptr().cast_mut())) {
+        preset = find_id(styles, t.style);
     }
     if   style .is_null() || ( get(options, c"library".as_ptr().cast_mut()) .is_null() &&  (listed(c"door-pocket|door-bifold-2|door-fixed|door-barn|door-shower|window-box|opening-pass-through|window-niche".as_ptr().cast_mut(), id(style)) as i32) != 0 )  {
 style = preset;
@@ -1815,7 +1813,9 @@ pub unsafe extern "C" fn add_opening(
 
 #[no_mangle]
 pub unsafe extern "C" fn opening_tool() -> bool {
-    return app.tool == DOOR || app.tool == WINDOW_TOOL || app.tool == OPENING;
+    return app().tool.get() == DOOR
+        || app().tool.get() == WINDOW_TOOL
+        || app().tool.get() == OPENING;
 }
 
 #[no_mangle]
@@ -1824,10 +1824,10 @@ pub unsafe extern "C" fn opening_preset() -> *mut Json {
         opening_draft(
             null_mut::<Json>(),
             0.0f64,
-            app.tool,
-            app.variant,
-            app.style,
-            app.tool_options,
+            app().tool.get(),
+            app().variant.get(),
+            app().style.get(),
+            app().tool_options.get(),
         )
     } else {
         null_mut::<Json>()
@@ -1838,7 +1838,7 @@ unsafe fn edit_opening_preset(reset: bool) {
     if !opening_tool() {
         return;
     }
-    let mut prefs: *mut Json = app.tool_options;
+    let mut prefs: *mut Json = app().tool_options.get();
     if reset {
         unset(prefs, c"width".as_ptr().cast_mut());
         unset(prefs, c"height".as_ptr().cast_mut());
@@ -1852,7 +1852,7 @@ unsafe fn edit_opening_preset(reset: bool) {
             prefs = node(OBJECT);
         }
         let choices: *mut Json = node(ARRAY);
-        let styles: *mut Json = get(app.lib.data, c"styles".as_ptr().cast_mut());
+        let styles: *mut Json = get(scene_library().data, c"styles".as_ptr().cast_mut());
         {
             let mut i: i32 = 0;
             while i < count(styles) {
@@ -1938,7 +1938,7 @@ unsafe fn edit_opening_preset(reset: bool) {
                 old
             } as usize] = f[2];
         }
-        if !app.style.is_null() {
+        if !app().style.get().is_null() {
             fields[{
                 let old = n;
                 n += 1;
@@ -1958,15 +1958,17 @@ unsafe fn edit_opening_preset(reset: bool) {
         if (inspect_settings(&raw mut ui) as i32) != 0
             && !get(prefs, c"style".as_ptr().cast_mut()).is_null()
         {
-            app.style = find_id(styles, text(prefs, c"style".as_ptr().cast_mut()));
+            app()
+                .style
+                .set(find_id(styles, text(prefs, c"style".as_ptr().cast_mut())));
             unset(prefs, c"style".as_ptr().cast_mut());
             setnum(prefs, c"library".as_ptr().cast_mut(), 1.0f64);
         }
         drop(choices);
         drop(draft);
-        if app.tool_options.is_null() {
+        if app().tool_options.get().is_null() {
             if count(prefs) != 0 {
-                app.tool_options = prefs;
+                app().tool_options.set(prefs);
             } else {
                 drop(prefs);
             }
@@ -2145,10 +2147,10 @@ pub unsafe extern "C" fn opening_candidate(
     let mut draft: *mut Json = opening_draft(
         w,
         offset,
-        app.tool,
-        app.variant,
-        app.style,
-        app.tool_options,
+        app().tool.get(),
+        app().variant.get(),
+        app().style.get(),
+        app().tool_options.get(),
     );
     if draft.is_null() {
         return placement;
@@ -2172,7 +2174,7 @@ pub unsafe extern "C" fn opening_candidate(
                         }
                     }
                     placement.existing = o;
-                    if app.style.is_null()
+                    if app().style.get().is_null()
                         || (is(
                             draft,
                             c"kind".as_ptr().cast_mut(),
@@ -2301,7 +2303,10 @@ unsafe fn swinging_door(o: *mut Json) -> bool {
         && get(o, c"mulled".as_ptr().cast_mut()).is_null()
         && (listed(
             c"hinged|double|entry|shower".as_ptr().cast_mut(),
-            text(definition(app.lib, o), c"family".as_ptr().cast_mut()),
+            text(
+                definition(scene_library(), o),
+                c"family".as_ptr().cast_mut(),
+            ),
         ) as i32)
             != 0;
 }
@@ -3000,9 +3005,9 @@ pub unsafe extern "C" fn opening_leaves(
 ) -> i32 {
     let r: *mut Json = resolve_opening(plan(), def, o);
     let side: i32 = opening_side(
-        app.lib,
+        scene_library(),
         plan(),
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         w,
         o,
         null_mut::<i32>(),
@@ -3028,7 +3033,7 @@ pub unsafe extern "C" fn operable(o: *mut Json, three: bool) -> bool {
         }
         return false;
     }
-    let spec: *mut Json = definition(app.lib, o);
+    let spec: *mut Json = definition(scene_library(), o);
     let f: *mut i8 = text(spec, c"family".as_ptr().cast_mut());
     if is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) {
         return !(strcmp(f, c"fixed-door".as_ptr().cast_mut()) == 0);
@@ -3261,8 +3266,8 @@ unsafe fn opening_default() -> i32 {
 
 unsafe fn configure_opening(o: *mut Json, w: *mut Json, type_: i32) -> bool {
     let defaults: bool = type_ >= 0;
-    let styles: *mut Json = get(app.lib.data, c"styles".as_ptr().cast_mut());
-    let def: *mut Json = definition(app.lib, o);
+    let styles: *mut Json = get(scene_library().data, c"styles".as_ptr().cast_mut());
+    let def: *mut Json = definition(scene_library(), o);
     let door: bool = is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut());
     let window: bool = is(
         o,
@@ -3507,7 +3512,7 @@ pub unsafe extern "C" fn opening_defaults_for(cmd: i32) {
     } else {
         let style: *mut Json = if cmd >= STYLES && cmd < UNITS_MENU {
             at(
-                get(app.lib.data, c"styles".as_ptr().cast_mut()),
+                get(scene_library().data, c"styles".as_ptr().cast_mut()),
                 cmd - STYLES,
             )
         } else {
@@ -3564,7 +3569,7 @@ unsafe fn edit_opening_type(i: i32) {
     }
     let s: *mut Json = settings(plan());
     let def: *mut Json = find_id(
-        get(app.lib.data, c"styles".as_ptr().cast_mut()),
+        get(scene_library().data, c"styles".as_ptr().cast_mut()),
         types[i as usize].style,
     );
     let temp: *mut Json = node(OBJECT);
@@ -3622,7 +3627,7 @@ pub unsafe extern "C" fn opening_specification(o: *mut Json) -> bool {
     let parts: *mut Json = property(draft, c"mulled.components".as_ptr().cast_mut());
     if count(parts) > 1 {
         let rows: *mut Json = node(ARRAY);
-        let styles: *mut Json = get(app.lib.data, c"styles".as_ptr().cast_mut());
+        let styles: *mut Json = get(scene_library().data, c"styles".as_ptr().cast_mut());
         list_row(
             rows,
             c"Unit position".as_ptr().cast_mut(),

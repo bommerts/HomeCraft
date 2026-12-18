@@ -422,7 +422,7 @@ pub unsafe extern "C" fn move_clearance(o: *mut Json, u: V, current: f64, target
         }
         return ok;
     }
-    return app.sel == o
+    return app().sel.get() == o
         && selection_count() == 1
         && (transform_selection(delta, 0.0f64, v(0.0f64, 0.0f64), false) as i32) != 0;
 }
@@ -469,44 +469,50 @@ impl Default for DistanceEdit {
     }
 }
 
-static mut edit: DistanceEdit = unsafe { zeroed::<DistanceEdit>() };
-unsafe fn still_current() -> bool {
-    return app.view == PLAN_VIEW
+thread_local! {
+    static DISTANCE_EDIT: std::cell::Cell<DistanceEdit> = std::cell::Cell::default();
+    static FINISHING: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static CREATING: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+fn still_current(edit: &DistanceEdit) -> bool {
+    return app().view.get() == PLAN_VIEW
         && plan() == edit.plan
-        && app.doc.revision == edit.revision
-        && !app.sel.is_null()
-        && app.sel == edit.object
+        && app().doc.get().revision == edit.revision
+        && !app().sel.get().is_null()
+        && app().sel.get() == edit.object
         && selection_count() == 1
-        && app.tool == SELECT_TOOL;
+        && app().tool.get() == SELECT_TOOL;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn position_measure() {
+    let edit = DISTANCE_EDIT.get();
     if edit.field.is_null() {
         return;
     }
-    if !still_current() {
+    if !still_current(&edit) {
         finish_measure(false, false);
         return;
     }
     let q: V = screen(edit.at);
-    let width: i32 = fmin(ui_px(160) as f64, fmax(app.width as f64, 1.0f64)) as i32;
+    let width: i32 = fmin(ui_px(160) as f64, fmax(app().width.get() as f64, 1.0f64)) as i32;
     let height: i32 = ui_px(25);
     let x: i32 = clamp(
         q.x - (width as f64) * 0.5f64,
         0.0f64,
-        fmax(0.0f64, (app.width - width) as f64),
+        fmax(0.0f64, (app().width.get() - width) as f64),
     ) as i32;
     let y: i32 = clamp(
         q.y - (height as f64) * 0.5f64,
         0.0f64,
-        fmax(0.0f64, (app.height - height) as f64),
+        fmax(0.0f64, (app().height.get() - height) as f64),
     ) as i32;
     let mut r: tagRECT = tagRECT::default();
     GetWindowRect(edit.field, &raw mut r);
     MapWindowPoints(
         null_mut::<c_void>(),
-        app.canvas,
+        app().canvas.get(),
         &raw mut r as *mut tagPOINT,
         2u32,
     );
@@ -516,10 +522,19 @@ pub unsafe extern "C" fn position_measure() {
 }
 
 unsafe fn ask_gap(at0: V, dir: V, current: f64, resize_wall: bool) -> bool {
-    if app.canvas.is_null()
-        || IsWindow(app.canvas) == 0
-        || app.sel.is_null()
-        || (item_locked(app.sel) as i32) != 0
+    if CREATING.get() || FINISHING.get() {
+        return false;
+    }
+    scoped_value(&CREATING, true, || {
+        create_measure(at0, dir, current, resize_wall)
+    })
+}
+
+unsafe fn create_measure(at0: V, dir: V, current: f64, resize_wall: bool) -> bool {
+    if app().canvas.get().is_null()
+        || IsWindow(app().canvas.get()) == 0
+        || app().sel.get().is_null()
+        || (item_locked(app().sel.get()) as i32) != 0
     {
         return false;
     }
@@ -531,11 +546,11 @@ unsafe fn ask_gap(at0: V, dir: V, current: f64, resize_wall: bool) -> bool {
         current,
         &raw mut value as *mut i8,
     );
-    edit = DistanceEdit {
+    let mut edit = DistanceEdit {
         field: null_mut::<c_void>(),
         plan: plan(),
-        object: app.sel,
-        revision: app.doc.revision,
+        object: app().sel.get(),
+        revision: app().doc.get().revision,
         at: at0,
         direction: dir,
         current: current,
@@ -543,38 +558,46 @@ unsafe fn ask_gap(at0: V, dir: V, current: f64, resize_wall: bool) -> bool {
         ..Default::default()
     };
     wide(
-        &raw mut edit.initial as *mut u16,
+        edit.initial.as_mut_ptr(),
         ((size_of::<[u16; 80]>() / size_of::<u16>()) as i32),
         &raw mut value as *mut i8,
     );
     let h: *mut c_void = CreateWindowExW(
         512u32,
         wide_ptr!("EDIT"),
-        &raw mut edit.initial as *mut u16,
+        edit.initial.as_mut_ptr(),
         ((1073741824 | 1) | 128) as u32,
         0,
         0,
         1,
         1,
-        app.canvas,
+        app().canvas.get(),
         1i64 as *mut c_void,
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
     if h.is_null() {
         return false;
     }
+    if !still_current(&edit) {
+        DestroyWindow(h);
+        return false;
+    }
     edit.field = h;
+    DISTANCE_EDIT.set(edit);
     theme_control(h);
-    SendMessageW(h, 48u32, app.font as u64, 0i64);
+    SendMessageW(h, 48u32, app().font.get() as u64, 0i64);
     SendMessageW(h, 197u32, 120u64, 0i64);
     position_measure();
+    if DISTANCE_EDIT.get().field != h {
+        return false;
+    }
     ShowWindow(h, 8);
     SetFocus(h);
     SendMessageW(h, 177u32, 0u64, -1i32 as i64);
-    if !app.status.is_null() {
+    if !app().status.get().is_null() {
         SetWindowTextW(
-            app.status,
+            app().status.get(),
             if (resize_wall as i32) != 0 {
                 wide_ptr!("New wall length. Enter applies, Esc cancels.")
             } else {
@@ -587,6 +610,14 @@ unsafe fn ask_gap(at0: V, dir: V, current: f64, resize_wall: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn finish_measure(apply: bool, retry: bool) -> bool {
+    if FINISHING.get() {
+        return true;
+    }
+    scoped_value(&FINISHING, true, || complete_measure(apply, retry))
+}
+
+unsafe fn complete_measure(apply: bool, retry: bool) -> bool {
+    let mut edit = DISTANCE_EDIT.get();
     let h: *mut c_void = edit.field;
     if h.is_null() {
         return true;
@@ -596,8 +627,8 @@ pub unsafe extern "C" fn finish_measure(apply: bool, retry: bool) -> bool {
     let mut target: f64 = edit.current;
     if (apply as i32) != 0
         && IsWindow(h) != 0
-        && (still_current() as i32) != 0
-        && !item_locked(app.sel)
+        && (still_current(&edit) as i32) != 0
+        && !item_locked(app().sel.get())
     {
         let mut data: [u16; 128] = [0; 128];
         let mut buf: [i8; 512] = [0; 512];
@@ -606,7 +637,7 @@ pub unsafe extern "C" fn finish_measure(apply: bool, retry: bool) -> bool {
             &raw mut data as *mut u16,
             ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
         );
-        if wcscmp(&raw mut data as *mut u16, &raw mut edit.initial as *mut u16) != 0 {
+        if wcscmp(&raw mut data as *mut u16, edit.initial.as_mut_ptr()) != 0 {
             let mut value: *mut Json = null_mut::<Json>();
             let mut len: Setting = Setting {
                 page: wide_ptr!("Measurement"),
@@ -644,27 +675,30 @@ pub unsafe extern "C" fn finish_measure(apply: bool, retry: bool) -> bool {
         }
         if !valid && (retry as i32) != 0 {
             SendMessageW(h, 177u32, 0u64, -1i32 as i64);
-            if !app.status.is_null() {
+            if !app().status.get().is_null() {
                 SetWindowTextW(
-                    app.status,
+                    app().status.get(),
                     wide_ptr!("Enter a valid distance, or press Esc to cancel."),
                 );
             }
             return false;
         }
     }
-    let prior: DistanceEdit = edit;
-    edit = DistanceEdit::default();
+    // Remove the owner before DestroyWindow can send focus notifications.
+    let prior = DISTANCE_EDIT.take();
     let focus: bool = GetFocus() == h;
     if IsWindow(h) != 0 {
         DestroyWindow(h);
     }
-    if (focus as i32) != 0 && !app.canvas.is_null() {
-        SetFocus(app.canvas);
+    if (focus as i32) != 0 && !app().canvas.get().is_null() {
+        SetFocus(app().canvas.get());
+    }
+    if change && !still_current(&prior) {
+        return false;
     }
     if change {
         snprintf(
-            &raw mut app.action as *mut i8,
+            app().action.as_ptr().cast::<i8>(),
             size_of::<[i8; 128]>(),
             c"%s".as_ptr().cast_mut(),
             if (prior.resize as i32) != 0 {
@@ -674,16 +708,19 @@ pub unsafe extern "C" fn finish_measure(apply: bool, retry: bool) -> bool {
             },
         );
         let ok: bool = (if (prior.resize as i32) != 0 {
-            (resize_dimension(plan(), app.sel, target, true) as i32)
+            (resize_dimension(plan(), app().sel.get(), target, true) as i32)
         } else {
-            (move_clearance(app.sel, prior.direction, prior.current, target) as i32)
+            (move_clearance(app().sel.get(), prior.direction, prior.current, target) as i32)
         }) != 0;
         changed(ok);
         valid = ok;
     }
     status();
-    if !valid && !app.status.is_null() {
-        SetWindowTextW(app.status, wide_ptr!("That distance could not be applied."));
+    if !valid && !app().status.get().is_null() {
+        SetWindowTextW(
+            app().status.get(),
+            wide_ptr!("That distance could not be applied."),
+        );
     }
     redraw();
     return valid;
@@ -691,10 +728,11 @@ pub unsafe extern "C" fn finish_measure(apply: bool, retry: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn measure_input(m: *mut tagMSG) -> bool {
+    let edit = DISTANCE_EDIT.get();
     if edit.field.is_null() {
         return false;
     }
-    if IsWindow(edit.field) == 0 || !still_current() {
+    if IsWindow(edit.field) == 0 || !still_current(&edit) {
         finish_measure(false, false);
         return false;
     }
@@ -725,12 +763,16 @@ pub unsafe extern "C" fn measure_input(m: *mut tagMSG) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn measure_click(q: V) -> bool {
-    if app.tool != SELECT_TOOL || selection_count() != 1 || app.sel.is_null() {
+    if app().tool.get() != SELECT_TOOL || selection_count() != 1 || app().sel.get().is_null() {
         return false;
     }
     let p: *mut Json = plan();
-    let sel: *mut Json = app.sel;
-    if option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) {
+    let sel: *mut Json = app().sel.get();
+    if option(
+        app().prefs.get(),
+        c"temporaryDimensions".as_ptr().cast_mut(),
+        true,
+    ) {
         let mut list: [Clearance; 8] = [Clearance::default(); 8];
         let n: i32 = clearances(p, sel, tool_zoom(), &raw mut list as *mut Clearance);
         {

@@ -248,7 +248,7 @@ pub unsafe extern "C" fn dim_layer(p: *mut Json, d: *mut Json) -> *mut i8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_defaults(p: *mut Json) -> *mut Json {
-    let base: *mut Json = property(app.lib.data, c"annotation.dims".as_ptr().cast_mut());
+    let base: *mut Json = property(scene_library().data, c"annotation.dims".as_ptr().cast_mut());
     let s: *mut Json = if !base.is_null() {
         copy(base)
     } else {
@@ -845,7 +845,7 @@ unsafe fn dim_arc(p: *mut Json, d: *mut Json, l: *mut DimLayout) {
 unsafe fn resolved_style(p: *mut Json, d: *mut Json) -> *mut Json {
     let s: *mut Json = node(OBJECT);
     let mut sets: [*mut Json; 3] = [
-        property(app.lib.data, c"annotation.dims".as_ptr().cast_mut()),
+        property(scene_library().data, c"annotation.dims".as_ptr().cast_mut()),
         get(settings(p), c"dimStyle".as_ptr().cast_mut()),
         d,
     ];

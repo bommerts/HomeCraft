@@ -238,7 +238,7 @@ struct ModelFormat {
     pub extension: *mut u16,
     pub filter: *mut u16,
 }
-static mut formats: [ModelFormat; 8] = [
+const formats: &[ModelFormat; 8] = &[
     ModelFormat {
         command: GLB_FILE,
         name: c"glb".as_ptr().cast_mut(),
@@ -297,7 +297,7 @@ unsafe fn model_format(options: *mut Json) -> *mut ModelFormat {
                 c"format".as_ptr().cast_mut(),
                 formats[i as usize].name,
             ) {
-                return (&raw mut formats as *mut ModelFormat).offset(i as isize);
+                return std::ptr::from_ref(&formats[i as usize]).cast_mut();
             }
             i += 1;
         }
@@ -1078,7 +1078,10 @@ unsafe extern "C" fn part_group(
             name.offset(5isize),
         )
     } else {
-        find_id(get(app.lib.data, c"layers".as_ptr().cast_mut()), name)
+        find_id(
+            get(scene_library().data, c"layers".as_ptr().cast_mut()),
+            name,
+        )
     };
     let label: *mut i8 = text(def, c"name".as_ptr().cast_mut());
     let floor0: *mut i8 = text(level, c"name".as_ptr().cast_mut());
@@ -1142,7 +1145,7 @@ unsafe fn build_model(m: &mut Model) {
     // scene_build returns, so each callback holds the only live reference.
     let raw: *mut Model = m;
     let mut scene: Scene = Scene {
-        lib: app.lib,
+        lib: scene_library(),
         plan: (*raw).p,
         triangle: Triangle::new(model_face),
         user: raw as *mut c_void,
@@ -1198,7 +1201,7 @@ unsafe fn model_scale(o: *mut Json) -> f64 {
                 10000.0f64,
             );
     }
-    return 1.0f64 / (*dxf_unit(text(o, c"units".as_ptr().cast_mut()))).scale;
+    return 1.0f64 / drawing_unit(PlanRef::from_raw(o).text(c"units")).scale;
 }
 
 unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
@@ -1510,7 +1513,9 @@ unsafe fn export_obj(obj: *mut c_void, mtl: *mut c_void, m: &mut Model, library:
     fprintf(
         obj,
         c"# Open Architect, %s, Y up\n".as_ptr().cast_mut(),
-        (*dxf_unit(text(m.options, c"units".as_ptr().cast_mut()))).id,
+        drawing_unit(PlanRef::from_raw(m.options).text(c"units"))
+            .id
+            .as_ptr(),
     );
     if !mtl.is_null() {
         fprintf(obj, c"mtllib %s\n".as_ptr().cast_mut(), library);
@@ -3004,7 +3009,7 @@ unsafe fn choose_model_path(o: *mut Json, converter: *mut u16) -> bool {
                     filename_part(mtl),
                 );
                 write = native_prompt(
-                    app.main,
+                    app().main.get(),
                     &raw mut msg as *mut u16,
                     wide_ptr!("Export 3D Model"),
                     ((4 | 48) | 256) as u32,
@@ -3032,12 +3037,11 @@ unsafe fn choose_model_path(o: *mut Json, converter: *mut u16) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn export_model(command: i32) -> bool {
-    static mut saved: *mut i8 = null_mut::<i8>();
-    let o: *mut Json = if !saved.is_null() {
-        parse(saved, strlen(saved))
-    } else {
-        model_options(command)
-    };
+    thread_local! {
+        static OPTIONS: std::cell::RefCell<Option<json::Owned>> = const { std::cell::RefCell::new(None) };
+    }
+    let saved = OPTIONS.with_borrow(|slot| slot.as_ref().and_then(|tree| tree.view().duplicate()));
+    let o = saved.map_or_else(|| model_options(command), json::Owned::into_raw);
     if o.is_null() {
         return false;
     }
@@ -3066,15 +3070,14 @@ pub unsafe extern "C" fn export_model(command: i32) -> bool {
         target: o,
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 13]>() / size_of::<Setting>()) as i32),
-        owner: app.main,
+        owner: app().main.get(),
         ..Default::default()
     };
     ui.context = &raw mut state as *mut c_void;
     ui.on_edit = Some(model_edit);
     let mut ok: bool = true;
     if (inspect_settings(&raw mut ui) as i32) != 0 && (state.valid as i32) != 0 {
-        free(saved as *mut c_void);
-        saved = encode(o);
+        OPTIONS.set(json::PlanRef::from_raw(o).duplicate());
         ok = choose_model_path(o, &raw mut converter as *mut u16);
     }
     drop(o);

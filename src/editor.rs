@@ -107,19 +107,21 @@ pub unsafe extern "C" fn ask(form: *mut Form) -> bool {
 }
 
 unsafe fn properties(command: i32) {
-    let old: bool = app.spec_edit;
-    app.spec_edit = (command == SPEC && app.sel != (null_mut::<c_void>() as *mut Json));
+    let old: bool = app().spec_edit.get();
+    app()
+        .spec_edit
+        .set((command == SPEC && app().sel.get() != (null_mut::<c_void>() as *mut Json)));
     if command == SPEC && selection_count() > 1 {
         inspect_selection();
     } else {
         single_properties(command);
     }
-    app.spec_edit = old;
+    app().spec_edit.set(old);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn single_properties(command: i32) {
-    if command == SPEC && !app.sel.is_null() && app.sel == living_label() {
+    if command == SPEC && !app().sel.get().is_null() && app().sel.get() == living_label() {
         let mut fields: [Setting; 2] = [
             Setting {
                 page: wide_ptr!("Label"),
@@ -138,10 +140,10 @@ pub unsafe extern "C" fn single_properties(command: i32) {
         ];
         let mut ui: Inspector = Inspector {
             title: wide_ptr!("Living Area Label"),
-            target: app.sel,
+            target: app().sel.get(),
             fields: &raw mut fields as *mut Setting,
             count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-            owner: app.main,
+            owner: app().main.get(),
             ..Default::default()
         };
         if inspect_settings(&raw mut ui) {
@@ -150,37 +152,37 @@ pub unsafe extern "C" fn single_properties(command: i32) {
         return;
     }
     if command == SPEC
-        && !app.sel.is_null()
-        && ((solar_specification(app.sel) as i32) != 0
-            || (walk_specification(app.sel) as i32) != 0
-            || (camera_specification(app.sel) as i32) != 0
-            || (schedule_specification(app.sel) as i32) != 0
-            || (dim_specification(app.sel) as i32) != 0
-            || (note_spec(app.sel) as i32) != 0
-            || (cad_specification(app.sel) as i32) != 0
-            || (plant_specification(app.sel) as i32) != 0
-            || (site_specification(app.sel) as i32) != 0
-            || (mep_specification(app.sel) as i32) != 0
-            || (electrical_specification(app.sel) as i32) != 0
-            || (trim_specification(app.sel) as i32) != 0
-            || (corner_specification(app.sel) as i32) != 0
-            || (fixture_specification(app.sel) as i32) != 0
-            || (cabinet_specification(app.sel) as i32) != 0
-            || (custom_counter_spec(app.sel) as i32) != 0
-            || (frame_specification(app.sel) as i32) != 0
-            || (deck_specification(app.sel) as i32) != 0
-            || (stair_specification(app.sel) as i32) != 0
-            || (wall_specification(app.sel) as i32) != 0
-            || (opening_specification(app.sel) as i32) != 0
-            || (room_specification(app.sel, -1i32) as i32) != 0
-            || (foundation_specification(app.sel) as i32) != 0
-            || (roof_specification(app.sel) as i32) != 0
-            || (structure_spec(app.sel) as i32) != 0)
+        && !app().sel.get().is_null()
+        && ((solar_specification(app().sel.get()) as i32) != 0
+            || (walk_specification(app().sel.get()) as i32) != 0
+            || (camera_specification(app().sel.get()) as i32) != 0
+            || (schedule_specification(app().sel.get()) as i32) != 0
+            || (dim_specification(app().sel.get()) as i32) != 0
+            || (note_spec(app().sel.get()) as i32) != 0
+            || (cad_specification(app().sel.get()) as i32) != 0
+            || (plant_specification(app().sel.get()) as i32) != 0
+            || (site_specification(app().sel.get()) as i32) != 0
+            || (mep_specification(app().sel.get()) as i32) != 0
+            || (electrical_specification(app().sel.get()) as i32) != 0
+            || (trim_specification(app().sel.get()) as i32) != 0
+            || (corner_specification(app().sel.get()) as i32) != 0
+            || (fixture_specification(app().sel.get()) as i32) != 0
+            || (cabinet_specification(app().sel.get()) as i32) != 0
+            || (custom_counter_spec(app().sel.get()) as i32) != 0
+            || (frame_specification(app().sel.get()) as i32) != 0
+            || (deck_specification(app().sel.get()) as i32) != 0
+            || (stair_specification(app().sel.get()) as i32) != 0
+            || (wall_specification(app().sel.get()) as i32) != 0
+            || (opening_specification(app().sel.get()) as i32) != 0
+            || (room_specification(app().sel.get(), -1i32) as i32) != 0
+            || (foundation_specification(app().sel.get()) as i32) != 0
+            || (roof_specification(app().sel.get()) as i32) != 0
+            || (structure_spec(app().sel.get()) as i32) != 0)
     {
         return;
     }
     let mut f: Form = Form::default();
-    let o: *mut Json = app.sel;
+    let o: *mut Json = app().sel.get();
     let temp: *mut Json = node(OBJECT);
     let p: *mut Json = plan();
     let s: *mut Json = settings(p);
@@ -717,7 +719,14 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
     if !get(o, c"position".as_ptr().cast_mut()).is_null()
         && !get(o, c"target".as_ptr().cast_mut()).is_null()
     {
-        return camera_drag(o, handle, sub(dest, delta), dest, app.drag_shift, false);
+        return camera_drag(
+            o,
+            handle,
+            sub(dest, delta),
+            dest,
+            app().drag_shift.get(),
+            false,
+        );
     }
     if !get(o, c"from".as_ptr().cast_mut()).is_null()
         && !get(o, c"to".as_ptr().cast_mut()).is_null()
@@ -737,11 +746,11 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
     if o.is_null() {
         return false;
     }
-    if o == app.preview_member {
+    if o == app().preview_member.get() {
         if !selected(o) || !resolve_frame_edit() {
             return false;
         }
-        o = app.sel;
+        o = app().sel.get();
     }
     let mut first: V = V::default();
     let mut end: V = V::default();
@@ -750,7 +759,7 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
             frame_set_ends(o, add(first, delta), add(end, delta));
             return true;
         }
-        let mut m: Timber = zeroed::<Timber>();
+        let mut m: Timber = Timber::default();
         if !read_timber(plan(), o, &raw mut m) {
             return false;
         }
@@ -911,74 +920,47 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn selected(o: *mut Json) -> bool {
-    if o.is_null() || app.sel.is_null() {
-        return false;
-    }
-    let n = (selection_count() - 1) as usize;
-    o == app.sel || app.others[..n].contains(&o)
-}
-
-// The last secondary object replaces any object removed from the group.
-// Clear the vacated slot so it never points into a released document.
-fn toggle_existing(
-    primary: &mut *mut Json,
-    others: &mut [*mut Json],
-    count: &mut i32,
-    item: *mut Json,
-) -> bool {
-    let Ok(n) = usize::try_from(*count) else {
-        return false;
-    };
-    let Some(active) = others.get_mut(..n) else {
-        return false;
-    };
-    if item == *primary {
-        *primary = active.last_mut().map_or(null_mut(), std::mem::take);
-        *count = count.saturating_sub(1).max(0);
-    } else if let Some(i) = active.iter().position(|&other| other == item) {
-        active.swap(i, n - 1);
-        active[n - 1] = null_mut();
-        *count -= 1;
-    } else if let Some(free) = others.get_mut(n) {
-        *free = item;
-        *count += 1;
-    } else {
-        return false;
-    }
-    true
+pub extern "C" fn selected(o: *mut Json) -> bool {
+    app().contains_item(o)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn toggle_selection(o: *mut Json) -> bool {
-    app.context_selection = false;
-    app.dim_extensions = false;
+    let editor = app();
+    editor.context_selection.set(false);
+    editor.dim_extensions.set(false);
     if o.is_null() {
         return false;
     }
-    if app.sel.is_null() {
+    if editor.sel.get().is_null() {
         select_one(o);
         return true;
     }
-    // The UI thread owns these separate fields. No callbacks run during the edit.
-    toggle_existing(&mut app.sel, &mut app.others, &mut app.others_count, o)
+    editor.toggle_item(o)
 }
 
 #[test]
 fn toggling_preserves_order_and_clears_unused_slots() {
-    let [mut a, b, c, d] = [1, 2, 3, 4].map(|i| std::ptr::without_provenance_mut::<Json>(i));
-    let mut others = [b, c];
-    let mut n = 2;
-    assert!(!toggle_existing(&mut a, &mut others, &mut n, d));
-    assert!(toggle_existing(&mut a, &mut others, &mut n, b));
-    assert_eq!((others, n), ([c, null_mut()], 1));
-    assert!(toggle_existing(&mut a, &mut others, &mut n, d));
-    let first = a;
-    assert!(toggle_existing(&mut a, &mut others, &mut n, first));
-    assert_eq!((a, others, n), (d, [c, null_mut()], 1));
-    assert!(toggle_existing(&mut a, &mut others, &mut n, d));
-    assert!(toggle_existing(&mut a, &mut others, &mut n, c));
-    assert!(a.is_null() && n == 0);
+    let [a, b, c, d] = [1, 2, 3, 4].map(std::ptr::without_provenance_mut::<Json>);
+    let editor = app();
+    editor.sel.set(a);
+    editor.others_count.set(4095);
+    assert!(!editor.toggle_item(d));
+    editor.others_count.set(0);
+    assert!(editor.toggle_item(b));
+    assert!(editor.toggle_item(c));
+    assert!(editor.toggle_item(b));
+    assert_eq!(selected_at(1), c);
+    assert!(editor.others.as_array_of_cells()[1].get().is_null());
+    assert!(editor.toggle_item(d));
+    assert!(editor.toggle_item(a));
+    assert_eq!(
+        (selected_at(0), selected_at(1), selection_count()),
+        (d, c, 2)
+    );
+    assert!(editor.toggle_item(d));
+    assert!(editor.toggle_item(c));
+    assert!(editor.sel.get().is_null() && selection_count() == 0);
 }
 
 unsafe fn move_selection(delta: V, turn: bool) -> bool {
@@ -1027,7 +1009,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
         changed(false);
         return;
     }
-    let mut o: *mut Json = app.sel;
+    let mut o: *mut Json = app().sel.get();
     let p: *mut Json = plan();
     let mut ok: bool = true;
     'cases2: {
@@ -1061,7 +1043,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                 show_site();
                 let t: *mut Json = terrain_edit();
                 fit_terrain(p);
-                terrain_rebuild(&raw mut app.doc);
+                terrain_rebuild(app().doc.as_ptr());
                 set_tool(SELECT_TOOL);
                 select_one(t);
                 break 'cases2;
@@ -1135,8 +1117,8 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                 erase_selection();
             }
             PASTE => {
-                if !app.clipboard.is_null() {
-                    if app.view != PLAN_VIEW {
+                if !app().clipboard.get().is_null() {
+                    if app().view.get() != PLAN_VIEW {
                         show_view(PLAN_VIEW);
                     }
                     edit_mode(POSITION_PASTE);
@@ -1248,7 +1230,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                     return;
                 }
                 if native_prompt(
-                    app.main,
+                    app().main.get(),
                     wide_ptr!("Delete this floor and the items on it?"),
                     wide_ptr!("Delete Current Floor"),
                     ((4 | 48) | 256) as u32,
@@ -1256,17 +1238,17 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                 {
                     return;
                 }
-                ok = delete_level(p, app.level);
+                ok = delete_level(p, app().level.get());
                 select_one(null_mut::<Json>());
             }
             SWAP_UP | SWAP_DOWN => {
-                let next: i32 = app.level + (if command == SWAP_UP { 1 } else { (-1i32) });
-                if !can_exchange_levels(p, app.level, next) {
+                let next: i32 = app().level.get() + (if command == SWAP_UP { 1 } else { (-1i32) });
+                if !can_exchange_levels(p, app().level.get(), next) {
                     return;
                 }
-                ok = exchange_levels(p, app.level, next);
+                ok = exchange_levels(p, app().level.get(), next);
                 if ok {
-                    app.level = next;
+                    app().level.set(next);
                 }
                 select_one(null_mut::<Json>());
                 break 'cases2;
@@ -1320,7 +1302,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                         o = stored_room(if (automatic_room(o) as i32) != 0 {
                             room_index(o)
                         } else {
-                            room_at(&raw mut app.faces, app.mouse)
+                            room_at(app().faces.as_ptr(), app().mouse.get())
                         });
                     }
                     if o.is_null() {
@@ -1340,7 +1322,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                     let step: f64 = if (keydown(16) as i32) != 0 {
                         clamp(
                             number(
-                                app.prefs,
+                                app().prefs.get(),
                                 c"displayGrid".as_ptr().cast_mut(),
                                 if units(p) >= MM {
                                     (1000.0f64 / 25.4f64)
@@ -1354,7 +1336,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                     } else {
                         clamp(
                             number(
-                                app.prefs,
+                                app().prefs.get(),
                                 c"grid".as_ptr().cast_mut(),
                                 if units(p) >= MM {
                                     (10.0f64 / 25.4f64)
@@ -1380,13 +1362,13 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                     );
                     if o.is_null() {
                         remember_zoom();
-                        app.center = add(
-                            app.center,
+                        app().center.set(add(
+                            app().center.get(),
                             mul(
                                 unit(delta),
                                 clamp(
                                     number(
-                                        app.prefs,
+                                        app().prefs.get(),
                                         c"scrollDistance".as_ptr().cast_mut(),
                                         if units(p) >= MM {
                                             (300.0f64 / 25.4f64)
@@ -1398,14 +1380,14 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                                     12000.0f64,
                                 ),
                             ),
-                        );
+                        ));
                         redraw();
                         return;
                     }
                     if selection_count() == 1 && o == get(p, c"foundation".as_ptr().cast_mut()) {
                         return;
                     }
-                    if app.view != PLAN_VIEW {
+                    if app().view.get() != PLAN_VIEW {
                         delta = model_nudge(command, keydown(16));
                         if length(delta) < 1e-06f64 {
                             return;
@@ -1475,7 +1457,7 @@ unsafe fn snap_to(s: *mut Snap, p: V, priority: i32, join: bool, kind: i32) {
         return;
     }
     if ((*s).ray as i32) != 0 && !join {
-        let d: V = sub(p, app.start);
+        let d: V = sub(p, app().start.get());
         if dot((*s).dir, d) <= 0.0f64 || fabs(cross((*s).dir, d)) > 1.0f64 / 16.0f64 {
             return;
         }
@@ -1628,7 +1610,10 @@ unsafe fn snap_segment(s: *mut Snap, a: V, b: V, join: f64, drawing: bool) {
         'cycle1: while i < 2 {
             {
                 let p: V = if i != 0 { b } else { a };
-                if ((wall as i32) != 0 && (drawing as i32) != 0 && dist(p, app.start) < 1e-06f64) {
+                if ((wall as i32) != 0
+                    && (drawing as i32) != 0
+                    && dist(p, app().start.get()) < 1e-06f64)
+                {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -1636,7 +1621,7 @@ unsafe fn snap_segment(s: *mut Snap, a: V, b: V, join: f64, drawing: bool) {
                 }
                 let near_end: bool = ((wall as i32) != 0 && dist(p, (*s).input) <= join);
                 if (near_end as i32) != 0
-                    || (option(app.prefs, c"ends".as_ptr().cast_mut(), true) as i32) != 0
+                    || (option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true) as i32) != 0
                 {
                     snap_candidate(s, p, if (wall as i32) != 0 { 0 } else { 1 }, near_end);
                 }
@@ -1651,16 +1636,21 @@ unsafe fn snap_segment(s: *mut Snap, a: V, b: V, join: f64, drawing: bool) {
     }
     let meet: bool = ((wall as i32) != 0 && distance <= join);
     if (*s).objects {
-        if option(app.prefs, c"midpoints".as_ptr().cast_mut(), true) {
+        if option(app().prefs.get(), c"midpoints".as_ptr().cast_mut(), true) {
             snap_to(s, mul(add(a, b), 0.5f64), 1, false, SNAP_MID);
         }
         if (drawing as i32) != 0
-            && (option(app.prefs, c"perpendicular".as_ptr().cast_mut(), true) as i32) != 0
+            && (option(
+                app().prefs.get(),
+                c"perpendicular".as_ptr().cast_mut(),
+                true,
+            ) as i32)
+                != 0
         {
             let ab: V = sub(b, a);
-            let t: f64 = dot(sub(app.start, a), ab) / dot(ab, ab);
+            let t: f64 = dot(sub(app().start.get(), a), ab) / dot(ab, ab);
             let q: V = add(a, mul(ab, t));
-            if t >= 0.0f64 && t <= 1.0f64 && dist(app.start, q) >= 0.5f64 {
+            if t >= 0.0f64 && t <= 1.0f64 && dist(app().start.get(), q) >= 0.5f64 {
                 snap_to(s, q, 2, false, SNAP_PERP);
             }
         }
@@ -1674,7 +1664,7 @@ unsafe fn snap_segment(s: *mut Snap, a: V, b: V, join: f64, drawing: bool) {
             (*s).n,
         );
     }
-    if !meet && !option(app.prefs, c"nearest".as_ptr().cast_mut(), true) {
+    if !meet && !option(app().prefs.get(), c"nearest".as_ptr().cast_mut(), true) {
         return;
     }
     if ((*s).ray as i32) != 0
@@ -1683,7 +1673,7 @@ unsafe fn snap_segment(s: *mut Snap, a: V, b: V, join: f64, drawing: bool) {
     {
         let mut t: f64 = 0.0;
         let mut p: V = V::default();
-        if crossing(app.start, (*s).dir, a, b, &raw mut t, &raw mut p) {
+        if crossing(app().start.get(), (*s).dir, a, b, &raw mut t, &raw mut p) {
             snap_to(
                 s,
                 p,
@@ -1736,9 +1726,9 @@ unsafe fn snap_curve_segments(
                 }
                 if perpendicular {
                     let u: V = sub(y, x);
-                    let t: f64 = dot(sub(app.start, x), u) / fmax(1e-10f64, dot(u, u));
+                    let t: f64 = dot(sub(app().start.get(), x), u) / fmax(1e-10f64, dot(u, u));
                     let foot: V = add(x, mul(u, t));
-                    if t >= 0.0f64 && t <= 1.0f64 && dist(foot, app.start) >= 0.5f64 {
+                    if t >= 0.0f64 && t <= 1.0f64 && dist(foot, app().start.get()) >= 0.5f64 {
                         snap_to(s, foot, 2, false, SNAP_PERP);
                     }
                 }
@@ -1778,7 +1768,7 @@ unsafe fn snap_stretched(s: *mut Snap, b: *mut Json, part: *mut Json, drawing: b
         c"kind".as_ptr().cast_mut(),
         c"arc".as_ptr().cast_mut(),
     ) {
-        if option(app.prefs, c"ends".as_ptr().cast_mut(), true) {
+        if option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true) {
             snap_candidate(s, *g.p.offset(0isize), 1, false);
             snap_candidate(s, *g.p.offset((g.n - 1) as isize), 1, false);
         }
@@ -1791,7 +1781,7 @@ unsafe fn snap_stretched(s: *mut Snap, b: *mut Json, part: *mut Json, drawing: b
             &raw mut c,
             &raw mut sweep,
         ) {
-            if option(app.prefs, c"midpoints".as_ptr().cast_mut(), true) {
+            if option(app().prefs.get(), c"midpoints".as_ptr().cast_mut(), true) {
                 snap_to(
                     s,
                     block_point(b, add(c, rotate(sub(a, c), sweep * 0.5f64))),
@@ -1800,15 +1790,15 @@ unsafe fn snap_stretched(s: *mut Snap, b: *mut Json, part: *mut Json, drawing: b
                     SNAP_MID,
                 );
             }
-            if option(app.prefs, c"centers".as_ptr().cast_mut(), true) {
+            if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
                 snap_to(s, block_point(b, c), 1, false, SNAP_CENTER);
             }
         }
     } else {
-        if option(app.prefs, c"centers".as_ptr().cast_mut(), true) {
+        if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
             snap_to(s, block_point(b, c), 1, false, SNAP_CENTER);
         }
-        if option(app.prefs, c"quadrants".as_ptr().cast_mut(), true) {
+        if option(app().prefs.get(), c"quadrants".as_ptr().cast_mut(), true) {
             {
                 let mut j: i32 = 0;
                 while j < 4 {
@@ -1839,9 +1829,14 @@ unsafe fn snap_stretched(s: *mut Snap, b: *mut Json, part: *mut Json, drawing: b
         s,
         g,
         (*s).n,
-        option(app.prefs, c"nearest".as_ptr().cast_mut(), true),
+        option(app().prefs.get(), c"nearest".as_ptr().cast_mut(), true),
         (drawing as i32) != 0
-            && (option(app.prefs, c"perpendicular".as_ptr().cast_mut(), true) as i32) != 0,
+            && (option(
+                app().prefs.get(),
+                c"perpendicular".as_ptr().cast_mut(),
+                true,
+            ) as i32)
+                != 0,
     );
 }
 
@@ -1875,9 +1870,14 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
     }
     let a: V = xy(at(pts, 0));
     let b: V = xy(at(pts, n - 1));
-    let nearest: bool = option(app.prefs, c"nearest".as_ptr().cast_mut(), true);
+    let nearest: bool = option(app().prefs.get(), c"nearest".as_ptr().cast_mut(), true);
     let perpendicular: bool = (drawing as i32) != 0
-        && (option(app.prefs, c"perpendicular".as_ptr().cast_mut(), true) as i32) != 0;
+        && (option(
+            app().prefs.get(),
+            c"perpendicular".as_ptr().cast_mut(),
+            true,
+        ) as i32)
+            != 0;
     if !curves {
         if n == 1 {
             snap_candidate(s, a, 1, false);
@@ -1889,8 +1889,8 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
             if nearest {
                 snap_to(s, p, 3, false, SNAP_NEAR);
             }
-            let foot: V = add(a, mul(u, dot(sub(app.start, a), u)));
-            if (perpendicular as i32) != 0 && dist(app.start, foot) >= 0.5f64 {
+            let foot: V = add(a, mul(u, dot(sub(app().start.get(), a), u)));
+            if (perpendicular as i32) != 0 && dist(app().start.get(), foot) >= 0.5f64 {
                 snap_to(s, foot, 2, false, SNAP_PERP);
             }
             if dist((*s).input, p) < (*s).radius
@@ -1927,7 +1927,7 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
         }
         return;
     }
-    let ends: bool = option(app.prefs, c"ends".as_ptr().cast_mut(), true);
+    let ends: bool = option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true);
     let mut c: V = a;
     let mut sw: f64 = 2.0f64 * 3.141592653589793f64;
     if arc {
@@ -1938,7 +1938,7 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
         if n != 3 || !arc_geometry(a, xy(at(pts, 1)), b, &raw mut c, &raw mut sw) {
             return;
         }
-        if option(app.prefs, c"midpoints".as_ptr().cast_mut(), true) {
+        if option(app().prefs.get(), c"midpoints".as_ptr().cast_mut(), true) {
             snap_to(
                 s,
                 add(c, rotate(sub(a, c), sw * 0.5f64)),
@@ -1949,7 +1949,7 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
         }
     }
     if !spline {
-        if option(app.prefs, c"centers".as_ptr().cast_mut(), true) {
+        if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
             snap_to(s, c, 1, false, SNAP_CENTER);
         }
         let rx: f64 = if (arc as i32) != 0 {
@@ -1970,7 +1970,7 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
         {
             return;
         }
-        if !arc && (option(app.prefs, c"quadrants".as_ptr().cast_mut(), true) as i32) != 0 {
+        if !arc && (option(app().prefs.get(), c"quadrants".as_ptr().cast_mut(), true) as i32) != 0 {
             {
                 let mut i: i32 = 0;
                 while i < 4 {
@@ -2014,7 +2014,14 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
                                 continue 'cycle3;
                             }
                         }
-                        let radial: V = sub(if k != 0 { app.start } else { (*s).input }, c);
+                        let radial: V = sub(
+                            if k != 0 {
+                                app().start.get()
+                            } else {
+                                (*s).input
+                            },
+                            c,
+                        );
                         if length(radial) < 1e-08f64 {
                             {
                                 k += 1;
@@ -2027,7 +2034,7 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
                             q = sub(c, u);
                         }
                         if (within_arc(piece, q) as i32) != 0
-                            && (k == 0 || dist(q, app.start) >= 0.5f64)
+                            && (k == 0 || dist(q, app().start.get()) >= 0.5f64)
                         {
                             snap_to(
                                 s,
@@ -2150,7 +2157,7 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
     let mut src: ImportSnap = ImportSnap {
         snap: s,
         left: IMPORT_SNAP_LIMIT,
-        centers: option(app.prefs, c"centers".as_ptr().cast_mut(), true),
+        centers: option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true),
     };
     let mut budget: i32 = IMPORT_DRAW_LIMIT;
     {
@@ -2158,7 +2165,7 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
         'cycle1: while i < count(imports) {
             {
                 let o: *mut Json = at(imports, i);
-                if !here(o) || (app.tool == SELECT_TOOL && (selected(o) as i32) != 0) {
+                if !here(o) || (app().tool.get() == SELECT_TOOL && (selected(o) as i32) != 0) {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -2189,7 +2196,9 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
                     'cycle3: while i < count(shapes) {
                         {
                             let o: *mut Json = at(shapes, i);
-                            if !here(o) || (app.tool == SELECT_TOOL && (selected(o) as i32) != 0) {
+                            if !here(o)
+                                || (app().tool.get() == SELECT_TOOL && (selected(o) as i32) != 0)
+                            {
                                 {
                                     i += 1;
                                     continue 'cycle3;
@@ -2217,7 +2226,7 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
             {
                 let b: *mut Json = at(blocks, i);
                 if !here(b)
-                    || (app.tool == SELECT_TOOL && (selected(b) as i32) != 0)
+                    || (app().tool.get() == SELECT_TOOL && (selected(b) as i32) != 0)
                     || !object_visible(plan(), b, default_layer(b), false)
                 {
                     {
@@ -2225,7 +2234,7 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
                         continue 'cycle4;
                     }
                 }
-                if option(app.prefs, c"centers".as_ptr().cast_mut(), true) {
+                if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
                     snap_to(s, pt(b, c"at".as_ptr().cast_mut()), 1, false, SNAP_CENTER);
                 }
                 let def: *mut Json = find_id(
@@ -2355,7 +2364,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                     null_mut::<Json>()
                                 };
                             if !here(if !wall.is_null() { wall } else { o })
-                                || (app.tool == SELECT_TOOL
+                                || (app().tool.get() == SELECT_TOOL
                                     && ((selected(o) as i32) != 0 || (selected(wall) as i32) != 0))
                             {
                                 {
@@ -2418,7 +2427,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                 ) as i32)
                                     != 0
                             {
-                                if option(app.prefs, c"ends".as_ptr().cast_mut(), true) {
+                                if option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true) {
                                     snap_candidate(s, pt(o, c"a".as_ptr().cast_mut()), 1, false);
                                 }
                                 {
@@ -2431,7 +2440,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                             {
                                 let mut outline0: Footprint = cabinet_outline(cabinet(p, o), false);
                                 snap_ring(s, &raw mut outline0.pt as *mut V, outline0.n, drawing);
-                                if option(app.prefs, c"centers".as_ptr().cast_mut(), true) {
+                                if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
                                     snap_to(s, xy(o), 1, false, SNAP_CENTER);
                                 }
                                 {
@@ -2445,7 +2454,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                             }
                             let n: i32 = count(pts);
                             if n == 1 {
-                                if option(app.prefs, c"centers".as_ptr().cast_mut(), true) {
+                                if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
                                     snap_to(s, xy(at(pts, 0)), 1, false, SNAP_CENTER);
                                 }
                             } else if n > 1 {
@@ -2493,7 +2502,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                     xy(o)
                                 };
                                 let mut corners: [V; 4] = [V::default(); 4];
-                                if option(app.prefs, c"centers".as_ptr().cast_mut(), true) {
+                                if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
                                     snap_to(s, center, 1, false, SNAP_CENTER);
                                 }
                                 footprint(
@@ -2526,7 +2535,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
 }
 
 unsafe fn drawing_wall() -> bool {
-    return app.tool >= EXTERIOR && app.tool <= FOUNDATION;
+    return app().tool.get() >= EXTERIOR && app().tool.get() <= FOUNDATION;
 }
 
 #[no_mangle]
@@ -2537,38 +2546,42 @@ pub unsafe extern "C" fn snap_position(
     suspend: bool,
     shift: bool,
 ) -> V {
-    app.snap_active = false;
-    app.snap_kind = SNAP_END;
-    let editing: bool = app.tool == SELECT_TOOL
-        && (app.handle == 1 || app.handle == 2)
-        && !get(app.sel, c"thickness".as_ptr().cast_mut()).is_null()
-        && !get(app.sel, c"a".as_ptr().cast_mut()).is_null();
+    app().snap_active.set(false);
+    app().snap_kind.set(SNAP_END);
+    let editing: bool = app().tool.get() == SELECT_TOOL
+        && (app().handle.get() == 1 || app().handle.get() == 2)
+        && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
+        && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null();
     let wall: bool = (drawing_wall() as i32) != 0 || (editing as i32) != 0;
     if (ctrl as i32) != 0 && !wall {
         return p;
     }
     if !ctrl
         && !suspend
-        && (option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
-        && (app.variant == ROOF_PLANE
-            || app.variant == CEILING_PLANE
-            || (app.tool == SELECT_TOOL
-                && app.handle >= 100
-                && !get(app.sel, c"outline".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"baseA".as_ptr().cast_mut()).is_null()))
+        && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
+        && (app().variant.get() == ROOF_PLANE
+            || app().variant.get() == CEILING_PLANE
+            || (app().tool.get() == SELECT_TOOL
+                && app().handle.get() >= 100
+                && !get(app().sel.get(), c"outline".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"baseA".as_ptr().cast_mut()).is_null()))
     {
         let mut edge: V = V::default();
-        if plane_snap(p, app.variant == CEILING_PLANE, &raw mut edge) {
-            app.snapped = edge;
-            app.snap_active = option(app.prefs, c"showSnap".as_ptr().cast_mut(), true);
+        if plane_snap(p, app().variant.get() == CEILING_PLANE, &raw mut edge) {
+            app().snapped.set(edge);
+            app().snap_active.set(option(
+                app().prefs.get(),
+                c"showSnap".as_ptr().cast_mut(),
+                true,
+            ));
             return edge;
         }
     }
     let grid_on: bool =
-        !ctrl && (option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0;
+        !ctrl && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0;
     let grid: f64 = clamp(
         number(
-            app.prefs,
+            app().prefs.get(),
             c"grid".as_ptr().cast_mut(),
             if units(plan()) >= MM {
                 (10.0f64 / 25.4f64)
@@ -2581,35 +2594,35 @@ pub unsafe extern "C" fn snap_position(
     );
     let angled: bool = (drawing as i32) != 0
         && !ctrl
-        && (option(app.prefs, c"angleSnaps".as_ptr().cast_mut(), true) as i32) != 0
+        && (option(app().prefs.get(), c"angleSnaps".as_ptr().cast_mut(), true) as i32) != 0
         && ((site_sketch() as i32) != 0
-            || app.variant == CAD_STRETCH
-            || (app.tool != ROOM
-                && app.tool != RECT_TOOL
-                && app.tool != PATIO
-                && app.tool != DECK
-                && app.tool != SITE_BOUNDARY
-                && app.tool != CIRCLE_TOOL));
+            || app().variant.get() == CAD_STRETCH
+            || (app().tool.get() != ROOM
+                && app().tool.get() != RECT_TOOL
+                && app().tool.get() != PATIO
+                && app().tool.get() != DECK
+                && app().tool.get() != SITE_BOUNDARY
+                && app().tool.get() != CIRCLE_TOOL));
     let mut q: V = if (grid_on as i32) != 0 {
         mul(v(round(p.x / grid), round(p.y / grid)), grid)
     } else {
         p
     };
-    if app.variant == DORMER
-        || app.variant == FLOAT_DORMER
-        || app.variant == SKY_LIGHT
-        || app.variant == ROOF_HOLE
+    if app().variant.get() == DORMER
+        || app().variant.get() == FLOAT_DORMER
+        || app().variant.get() == SKY_LIGHT
+        || app().variant.get() == ROOF_HOLE
     {
         return q;
     }
-    let d: V = sub(p, app.start);
+    let d: V = sub(p, app().start.get());
     let mut axis: V = unit(d);
     if angled {
         let step: f64 = ((if (shift as i32) != 0 {
             45.0f64
         } else {
             clamp(
-                number(app.prefs, c"angleStep".as_ptr().cast_mut(), 15.0f64),
+                number(app().prefs.get(), c"angleStep".as_ptr().cast_mut(), 15.0f64),
                 0.01f64,
                 180.0f64,
             )
@@ -2618,7 +2631,7 @@ pub unsafe extern "C" fn snap_position(
         axis = rotate(v(1.0f64, 0.0f64), round(atan2(d.y, d.x) / step) * step);
         let len: f64 = length(d);
         q = add(
-            app.start,
+            app().start.get(),
             mul(
                 axis,
                 if (grid_on as i32) != 0 {
@@ -2640,7 +2653,11 @@ pub unsafe extern "C" fn snap_position(
         best: q,
         dir: axis,
         radius: clamp(
-            number(app.prefs, c"snapRadius".as_ptr().cast_mut(), 12.0f64),
+            number(
+                app().prefs.get(),
+                c"snapRadius".as_ptr().cast_mut(),
+                12.0f64,
+            ),
             1.0f64,
             80.0f64,
         ) / fmax(0.002f64, tool_zoom()),
@@ -2648,12 +2665,16 @@ pub unsafe extern "C" fn snap_position(
         ray: (wall as i32) != 0 && (angled as i32) != 0,
         objects: !ctrl
             && !suspend
-            && (option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0,
-        intersections: option(app.prefs, c"intersections".as_ptr().cast_mut(), true),
-        constrained: (angled as i32) != 0 && (dim_tool(app.variant) as i32) != 0,
+            && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0,
+        intersections: option(
+            app().prefs.get(),
+            c"intersections".as_ptr().cast_mut(),
+            true,
+        ),
+        constrained: (angled as i32) != 0 && (dim_tool(app().variant.get()) as i32) != 0,
         ..zeroed()
     };
-    if app.variant >= CAM_PLACE && app.variant <= CAM_WALL {
+    if app().variant.get() >= CAM_PLACE && app().variant.get() <= CAM_WALL {
         return q;
     }
     if !s.objects && !wall {
@@ -2662,9 +2683,9 @@ pub unsafe extern "C" fn snap_position(
     if s.objects {
         {
             let mut i: i32 = 0;
-            while i < count(app.cad_points) {
+            while i < count(app().cad_points.get()) {
                 {
-                    let t: *mut Json = at(app.cad_points, i);
+                    let t: *mut Json = at(app().cad_points.get(), i);
                     if here(t) {
                         snap_to(&raw mut s, xy(t), 0, false, SNAP_QUAD);
                     }
@@ -2674,15 +2695,18 @@ pub unsafe extern "C" fn snap_position(
         }
     }
     let thickness: f64 = if (editing as i32) != 0 {
-        fmax(1.0f64, num(app.sel, c"thickness".as_ptr().cast_mut()))
+        fmax(
+            1.0f64,
+            num(app().sel.get(), c"thickness".as_ptr().cast_mut()),
+        )
     } else {
         (if (wall as i32) != 0 {
-            fmax(1.0f64, drawing_width(app.tool, app.variant))
+            fmax(1.0f64, drawing_width(app().tool.get(), app().variant.get()))
         } else {
             0.0f64
         })
     };
-    let walls: *mut Json = if app.edit_mode == POSITION_PASTE {
+    let walls: *mut Json = if app().edit_mode.get() == POSITION_PASTE {
         null_mut::<Json>()
     } else {
         get(plan(), c"walls".as_ptr().cast_mut())
@@ -2699,7 +2723,7 @@ pub unsafe extern "C" fn snap_position(
                         group_layer(c"walls".as_ptr().cast_mut(), w),
                         false,
                     )
-                    || (app.tool == SELECT_TOOL && (selected(w) as i32) != 0)
+                    || (app().tool.get() == SELECT_TOOL && (selected(w) as i32) != 0)
                 {
                     {
                         i += 1;
@@ -2708,9 +2732,9 @@ pub unsafe extern "C" fn snap_position(
                 }
                 if !wall
                     && ((cad_drawing() as i32) != 0
-                        || (dim_tool(app.variant) as i32) != 0
-                        || (note_body(app.variant) as i32) != 0
-                        || app.variant == CAD_POINT)
+                        || (dim_tool(app().variant.get()) as i32) != 0
+                        || (note_body(app().variant.get()) as i32) != 0
+                        || app().variant.get() == CAD_POINT)
                 {
                     let u: V = mul(
                         perp(unit(vec(w))),
@@ -2770,7 +2794,7 @@ pub unsafe extern "C" fn snap_position(
                             {
                                 let o: *mut Json = at(list, i);
                                 let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                                if (app.tool == SELECT_TOOL && (selected(o) as i32) != 0)
+                                if (app().tool.get() == SELECT_TOOL && (selected(o) as i32) != 0)
                                     || !object_visible(
                                         plan(),
                                         o,
@@ -2813,7 +2837,7 @@ pub unsafe extern "C" fn snap_position(
         let t: *mut Json = get(plan(), c"terrain".as_ptr().cast_mut());
         let per: *mut Json = (if !t.is_null()
             && (visible(plan(), c"terrain".as_ptr().cast_mut(), false) as i32) != 0
-            && !(app.tool == SELECT_TOOL && (selected(t) as i32) != 0)
+            && !(app().tool.get() == SELECT_TOOL && (selected(t) as i32) != 0)
         {
             site_perimeter(t)
         } else {
@@ -2831,10 +2855,12 @@ pub unsafe extern "C" fn snap_position(
         snap_drawing(&raw mut s, drawing);
         snap_features(&raw mut s, drawing);
     }
-    app.snap_kind = s.kind;
-    app.snap_active =
-        (s.priority < 4 && (option(app.prefs, c"showSnap".as_ptr().cast_mut(), true) as i32) != 0);
-    app.snapped = s.best;
+    app().snap_kind.set(s.kind);
+    app().snap_active.set(
+        (s.priority < 4
+            && (option(app().prefs.get(), c"showSnap".as_ptr().cast_mut(), true) as i32) != 0),
+    );
+    app().snapped.set(s.best);
     return s.best;
 }
 
@@ -2875,25 +2901,27 @@ pub unsafe extern "C" fn start_sketch(
     options: *mut Json,
 ) {
     start_variant(base, cmd, options);
-    app.sketch_closed = closed;
-    app.sketch_done = done;
+    app().sketch_closed.set(closed);
+    app().sketch_done.set(done);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
-    let Some(finish) = app.sketch_done else {
+    let Some(finish) = app().sketch_done.get() else {
         return false;
     };
-    if app.sketch.is_null() {
+    if app().sketch.get().is_null() {
         return false;
     }
     if (run_key(key) as i32) != 0 || (site_key(key) as i32) != 0 {
         return true;
     }
     if key == 8 {
-        remove_at(app.sketch, count(app.sketch) - 1);
-        if count(app.sketch) != 0 {
-            app.start = xy(at(app.sketch, count(app.sketch) - 1));
+        remove_at(app().sketch.get(), count(app().sketch.get()) - 1);
+        if count(app().sketch.get()) != 0 {
+            app()
+                .start
+                .set(xy(at(app().sketch.get(), count(app().sketch.get()) - 1)));
         } else {
             cancel_drag();
         }
@@ -2907,8 +2935,8 @@ pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
     if key != 13 {
         return false;
     }
-    if (count(app.sketch)
-        < (if (app.sketch_closed as i32) != 0 {
+    if (count(app().sketch.get())
+        < (if (app().sketch_closed.get() as i32) != 0 {
             3
         } else {
             2
@@ -2916,15 +2944,15 @@ pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
     {
         return true;
     }
-    let pts: *mut Json = app.sketch;
-    if (app.sketch_closed as i32) != 0 && !normalize_outline(pts) {
+    let pts: *mut Json = app().sketch.get();
+    if (app().sketch_closed.get() as i32) != 0 && !normalize_outline(pts) {
         notice(wide_ptr!(
             "Use a closed shape with no crossing edges. Press Backspace to remove a corner."
         ));
         return true;
     }
-    app.sketch = null_mut::<Json>();
-    app.typed[0] = 0 as i8;
+    app().sketch.set(null_mut::<Json>());
+    app().clear_typed();
     finish(pts);
     drop(pts);
     redraw();
@@ -2933,62 +2961,63 @@ pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn sketch_point(p: V) {
-    if app.sketch_done.is_none() {
+    if app().sketch_done.get().is_none() {
         return;
     }
-    if app.tool >= COLD && app.tool <= DUCT {
+    if app().tool.get() >= COLD && app().tool.get() <= DUCT {
         run_point(p, keydown(16), keydown(17));
         return;
     }
-    if app.sketch.is_null() {
-        app.sketch = node(ARRAY);
+    if app().sketch.get().is_null() {
+        app().sketch.set(node(ARRAY));
     }
-    let n: i32 = count(app.sketch);
+    let n: i32 = count(app().sketch.get());
     if (n >= 3
-        && (app.sketch_closed as i32) != 0
-        && dist(xy(at(app.sketch, 0)), p) * tool_zoom() <= 8.0f64)
+        && (app().sketch_closed.get() as i32) != 0
+        && dist(xy(at(app().sketch.get(), 0)), p) * tool_zoom() <= 8.0f64)
     {
         sketch_key(13);
         return;
     }
-    if n >= 1024 || (n != 0 && dist(xy(at(app.sketch, n - 1)), p) < 0.01f64) {
+    if n >= 1024 || (n != 0 && dist(xy(at(app().sketch.get(), n - 1)), p) < 0.01f64) {
         return;
     }
-    app.start = p;
-    push(app.sketch, point(p));
+    app().start.set(p);
+    push(app().sketch.get(), point(p));
     redraw();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn finish_line(a: V, b: V) {
-    if app.sketch_done.is_some() {
-        if !app.sketch.is_null() {
+    if app().sketch_done.get().is_some() {
+        if !app().sketch.get().is_null() {
             sketch_point(b);
-        } else if (app.sketch_closed as i32) != 0
+        } else if (app().sketch_closed.get() as i32) != 0
             && fabs(b.x - a.x) > 0.01f64
             && fabs(b.y - a.y) > 0.01f64
             && dist(a, b) * tool_zoom() >= 4.0f64
         {
-            app.sketch = node(ARRAY);
-            push(app.sketch, point(a));
-            push(app.sketch, point(v(b.x, a.y)));
-            push(app.sketch, point(b));
-            push(app.sketch, point(v(a.x, b.y)));
+            app().sketch.set(node(ARRAY));
+            push(app().sketch.get(), point(a));
+            push(app().sketch.get(), point(v(b.x, a.y)));
+            push(app().sketch.get(), point(b));
+            push(app().sketch.get(), point(v(a.x, b.y)));
             sketch_key(13);
         } else {
             sketch_point(a);
-            if !app.sketch_closed && dist(a, b) * tool_zoom() >= 4.0f64 {
+            if !app().sketch_closed.get() && dist(a, b) * tool_zoom() >= 4.0f64 {
                 sketch_point(b);
                 sketch_key(13);
             }
         }
         return;
     }
-    let t: i32 = app.tool;
-    if app.variant != 0 && (extra_draw(a, b) as i32) != 0 {
+    let t: i32 = app().tool.get();
+    if app().variant.get() != 0 && (extra_draw(a, b) as i32) != 0 {
         return;
     }
-    if (app.variant == 0 && t >= LINE_TOOL && t <= ARC_TOOL && (cad_draw(a, b) as i32) != 0) {
+    if (app().variant.get() == 0 && t >= LINE_TOOL && t <= ARC_TOOL && (cad_draw(a, b) as i32) != 0)
+    {
         return;
     }
     let p: *mut Json = plan();
@@ -2996,60 +3025,88 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
     let l: *mut i8 = level_id();
     let mut ok: bool = true;
     if t == SELECT_TOOL {
-        let copying: bool = app.drag_copy;
-        app.drag_copy = false;
+        let copying: bool = app().drag_copy.get();
+        app().drag_copy.set(false);
         if dist(a, b) * tool_zoom() >= 2.0f64 {
-            if app.sel.is_null() {
+            if app().sel.get().is_null() {
                 select_region(a, b);
-            } else if !copying && selection_count() == 1 && !solar_source(app.sel).is_null() {
-                if solar_source(app.sel) == app.sel {
-                    solar_move(app.sel, a, b, app.handle);
+            } else if !copying && selection_count() == 1 && !solar_source(app().sel.get()).is_null()
+            {
+                if solar_source(app().sel.get()) == app().sel.get() {
+                    solar_move(app().sel.get(), a, b, app().handle.get());
                     changed(true);
                 } else {
                     redraw();
                 }
             } else if !copying
                 && selection_count() == 1
-                && !get(app.sel, c"position".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"target".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"position".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"target".as_ptr().cast_mut()).is_null()
             {
-                if camera_drag(app.sel, app.handle, a, b, app.drag_shift, false) {
+                if camera_drag(
+                    app().sel.get(),
+                    app().handle.get(),
+                    a,
+                    b,
+                    app().drag_shift.get(),
+                    false,
+                ) {
                     changed(true);
                 } else {
                     redraw();
                 }
-            } else if !copying && selection_count() == 1 && (movable_note(app.sel) as i32) != 0 {
-                if move_note(app.sel, app.handle, a, b, app.drag_shift, false) {
+            } else if !copying
+                && selection_count() == 1
+                && (movable_note(app().sel.get()) as i32) != 0
+            {
+                if move_note(
+                    app().sel.get(),
+                    app().handle.get(),
+                    a,
+                    b,
+                    app().drag_shift.get(),
+                    false,
+                ) {
                     changed(true);
                 }
-            } else if !copying && selection_count() == 1 && (cad_selected(app.sel) as i32) != 0 {
-                if cad_drag_shape(app.sel, app.handle, a, b) {
+            } else if !copying
+                && selection_count() == 1
+                && (cad_selected(app().sel.get()) as i32) != 0
+            {
+                if cad_drag_shape(app().sel.get(), app().handle.get(), a, b) {
                     changed(true);
                 }
-            } else if app.handle > GRIP_MOVE && app.handle < GRIP_END {
-                if app.handle == GRIP_ROTATE && selection_count() > 1 {
+            } else if app().handle.get() > GRIP_MOVE && app().handle.get() < GRIP_END {
+                if app().handle.get() == GRIP_ROTATE && selection_count() > 1 {
                     let box_: Bounds = selection_bounds();
                     let pivot: V = mul(add(box_.lo, box_.hi), 0.5f64);
-                    let angle: f64 = grip_angle(pivot, a, b, app.drag_ctrl, app.drag_shift);
+                    let angle: f64 =
+                        grip_angle(pivot, a, b, app().drag_ctrl.get(), app().drag_shift.get());
                     if (box_.valid as i32) != 0 && fabs(angle) > 1e-08f64 {
                         changed(transform_selection(v(0.0f64, 0.0f64), angle, pivot, false));
                     }
-                } else if app.handle == GRIP_ROTATE
-                    && !get(app.sel, c"thickness".as_ptr().cast_mut()).is_null()
-                    && !get(app.sel, c"a".as_ptr().cast_mut()).is_null()
+                } else if app().handle.get() == GRIP_ROTATE
+                    && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
+                    && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
                 {
-                    let angle: f64 = wall_grip_angle(app.sel, a, b, app.drag_ctrl, app.drag_shift);
+                    let angle: f64 = wall_grip_angle(
+                        app().sel.get(),
+                        a,
+                        b,
+                        app().drag_ctrl.get(),
+                        app().drag_shift.get(),
+                    );
                     let center: V = mul(
                         add(
-                            pt(app.sel, c"a".as_ptr().cast_mut()),
-                            pt(app.sel, c"b".as_ptr().cast_mut()),
+                            pt(app().sel.get(), c"a".as_ptr().cast_mut()),
+                            pt(app().sel.get(), c"b".as_ptr().cast_mut()),
                         ),
                         0.5f64,
                     );
                     if (fabs(angle) > 1e-08f64
                         && (transform_walls(
                             p,
-                            &raw mut app.sel,
+                            app().sel.as_ptr(),
                             1,
                             Transform {
                                 center: center,
@@ -3064,37 +3121,44 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                         changed(true);
                     }
                 } else if selection_count() == 1
-                    && (drag_shape(app.sel, app.handle, b, app.drag_ctrl, app.drag_shift) as i32)
+                    && (drag_shape(
+                        app().sel.get(),
+                        app().handle.get(),
+                        b,
+                        app().drag_ctrl.get(),
+                        app().drag_shift.get(),
+                    ) as i32)
                         != 0
                 {
                     changed(true);
                 }
-            } else if (copying as i32) != 0 && app.copy_mode != 0 {
-                let mode: i32 = app.copy_mode;
+            } else if (copying as i32) != 0 && app().copy_mode.get() != 0 {
+                let mode: i32 = app().copy_mode.get();
                 let placed: bool = apply_transform(sub(b, a), 0.0f64, 1);
                 if (placed as i32) != 0 && mode == MULTIPLE_COPY {
-                    app.copy_mode = mode;
+                    app().copy_mode.set(mode);
                 }
                 snprintf(
-                    &raw mut app.action as *mut i8,
+                    app().action.as_ptr().cast::<i8>(),
                     size_of::<[i8; 128]>(),
                     c"%s".as_ptr().cast_mut(),
                     action_name(mode),
                 );
                 changed(placed);
             } else if selection_count() == 1
-                && !get(app.sel, c"a".as_ptr().cast_mut()).is_null()
-                && !get(app.sel, c"thickness".as_ptr().cast_mut()).is_null()
-                && find_id(get(p, c"walls".as_ptr().cast_mut()), id(app.sel)) == app.sel
+                && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
+                && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
+                && find_id(get(p, c"walls".as_ptr().cast_mut()), id(app().sel.get()))
+                    == app().sel.get()
             {
-                let x: V = pt(app.sel, c"a".as_ptr().cast_mut());
-                let y: V = pt(app.sel, c"b".as_ptr().cast_mut());
-                let moved: bool = ((if app.handle == 1 || app.handle == 2 {
+                let x: V = pt(app().sel.get(), c"a".as_ptr().cast_mut());
+                let y: V = pt(app().sel.get(), c"b".as_ptr().cast_mut());
+                let moved: bool = ((if app().handle.get() == 1 || app().handle.get() == 2 {
                     (stretch_wall(
                         p,
-                        app.sel,
-                        if app.handle == 1 { b } else { x },
-                        if app.handle == 2 { b } else { y },
+                        app().sel.get(),
+                        if app().handle.get() == 1 { b } else { x },
+                        if app().handle.get() == 2 { b } else { y },
                         true,
                         None,
                         null_mut::<c_void>(),
@@ -3102,7 +3166,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                 } else {
                     (transform_walls(
                         p,
-                        &raw mut app.sel,
+                        app().sel.as_ptr(),
                         1,
                         Transform {
                             delta: sub(b, a),
@@ -3116,32 +3180,47 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                     changed(true);
                 }
             } else if selection_count() == 1
-                && !get(app.sel, c"wallId".as_ptr().cast_mut()).is_null()
-                && find_id(get(p, c"openings".as_ptr().cast_mut()), id(app.sel)) == app.sel
+                && !get(app().sel.get(), c"wallId".as_ptr().cast_mut()).is_null()
+                && find_id(get(p, c"openings".as_ptr().cast_mut()), id(app().sel.get()))
+                    == app().sel.get()
             {
-                if move_opening(app.sel, b, false) {
+                if move_opening(app().sel.get(), b, false) {
                     changed(true);
                 }
-            } else if selection_count() == 1 && app.handle >= 100 && !run_info(app.sel).is_null() {
-                if edit_run_handle(app.sel, app.handle, a, b, app.drag_ctrl) {
+            } else if selection_count() == 1
+                && app().handle.get() >= 100
+                && !run_info(app().sel.get()).is_null()
+            {
+                if edit_run_handle(
+                    app().sel.get(),
+                    app().handle.get(),
+                    a,
+                    b,
+                    app().drag_ctrl.get(),
+                ) {
                     changed(true);
                 }
             } else if selection_count() == 1
                 && (is(
-                    device_meta(app.sel),
+                    device_meta(app().sel.get()),
                     c"mount".as_ptr().cast_mut(),
                     c"wall".as_ptr().cast_mut(),
                 ) as i32)
                     != 0
-                && !app.drag_ctrl
+                && !app().drag_ctrl.get()
             {
-                if drag_device(app.sel, b) {
+                if drag_device(app().sel.get(), b) {
                     changed(true);
                 }
-            } else if selection_count() == 1 && (kitchen_item(app.sel) as i32) != 0 {
-                let moved: *mut Json = copy(app.sel);
-                if drag_kitchen_item(moved, sub(b, a), app.drag_ctrl, app.drag_shift) {
-                    setxy(app.sel, xy(moved));
+            } else if selection_count() == 1 && (kitchen_item(app().sel.get()) as i32) != 0 {
+                let moved: *mut Json = copy(app().sel.get());
+                if drag_kitchen_item(
+                    moved,
+                    sub(b, a),
+                    app().drag_ctrl.get(),
+                    app().drag_shift.get(),
+                ) {
+                    setxy(app().sel.get(), xy(moved));
                     changed(true);
                 } else {
                     notice(wide_ptr!(
@@ -3150,11 +3229,14 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                 }
                 drop(moved);
             } else if selection_count() == 1
-                && app.handle >= DIM_GRIP
-                && app.handle <= DIM_ADD_GRIP
-                && strcmp(entity_group(p, app.sel), c"dimensions".as_ptr().cast_mut()) == 0
+                && app().handle.get() >= DIM_GRIP
+                && app().handle.get() <= DIM_ADD_GRIP
+                && strcmp(
+                    entity_group(p, app().sel.get()),
+                    c"dimensions".as_ptr().cast_mut(),
+                ) == 0
             {
-                if dim_drag(app.sel, app.handle, sub(b, a), b, false) {
+                if dim_drag(app().sel.get(), app().handle.get(), sub(b, a), b, false) {
                     changed(true);
                 } else {
                     redraw();
@@ -3165,12 +3247,12 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                         (move_selection(sub(b, a), false) as i32)
                     } else {
                         (translate(
-                            app.sel,
+                            app().sel.get(),
                             sub(b, a),
-                            if app.handle == GRIP_MOVE {
+                            if app().handle.get() == GRIP_MOVE {
                                 0
                             } else {
-                                app.handle
+                                app().handle.get()
                             },
                             b,
                         ) as i32)
@@ -3201,7 +3283,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                 }
             }
         } else {
-            ok = (draw_wall(a, b, t, app.variant) != (null_mut::<c_void>() as *mut Json));
+            ok = (draw_wall(a, b, t, app().variant.get()) != (null_mut::<c_void>() as *mut Json));
         }
     } else if t == SITE_BOUNDARY {
         let pts: *mut Json = put(
@@ -3306,8 +3388,8 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
         let draft: *mut Json = stair_draft(
             a,
             b,
-            (app.drag_ctrl as i32) != 0 || (keydown(17) as i32) != 0,
-            app.press_alt,
+            (app().drag_ctrl.get() as i32) != 0 || (keydown(17) as i32) != 0,
+            app().press_alt.get(),
         );
         if draft.is_null() {
             return;
@@ -3407,7 +3489,7 @@ pub unsafe extern "C" fn place_at(pos: V) {
     }
     let p: *mut Json = plan();
     let mut o: *mut Json = null_mut::<Json>();
-    let w: *mut Json = if app.tool == PLACE {
+    let w: *mut Json = if app().tool.get() == PLACE {
         null_mut::<Json>()
     } else {
         nearest_wall(
@@ -3416,7 +3498,7 @@ pub unsafe extern "C" fn place_at(pos: V) {
             null_mut::<Json>(),
         )
     };
-    let t: i32 = app.tool;
+    let t: i32 = app().tool.get();
     let ok: bool = true;
     if t == SITE_POINT {
         let pts: *mut Json = get(
@@ -3477,7 +3559,7 @@ pub unsafe extern "C" fn place_at(pos: V) {
         }
         return;
     }
-    if t == PLACE && !app.item.is_null() {
+    if t == PLACE && !app().item.get().is_null() {
         if electrical_place(pos) {
             return;
         }
@@ -3527,101 +3609,113 @@ pub unsafe extern "C" fn place_at(pos: V) {
 #[no_mangle]
 pub unsafe extern "C" fn cancel_drag() {
     clear_paint_hover();
-    app.press_button = 0u32;
-    app.chorded = false;
-    app.chain_press = {
+    app().press_button.set(0u32);
+    app().chorded.set(false);
+    app().chain_press.set({
         let value = {
             let value = false;
-            app.chain_placed = value;
+            app().chain_placed.set(value);
             value
         };
-        app.chain_next = value;
+        app().chain_next.set(value);
         value
-    };
-    app.suppress_double = {
+    });
+    app().suppress_double.set({
         let value = {
             let value = false;
-            app.double_wall = value;
+            app().double_wall.set(value);
             value
         };
-        app.deselected = value;
+        app().deselected.set(value);
         value
+    });
+    app().model_hover.set(false);
+    {
+        let value = null_mut::<Json>();
+        app().region_drag.update(|mut state| {
+            state.wall = value;
+            state
+        });
     };
-    app.model_hover = false;
-    app.region_drag.wall = null_mut::<Json>();
-    app.alternate_camera = false;
-    if solar_drag(app.drag_nav) {
-        drop(app.render_preview);
-        app.render_preview = null_mut::<Json>();
-        app.drag_nav = 0;
+    app().alternate_camera.set(false);
+    if solar_drag(app().drag_nav.get()) {
+        drop(app().render_preview.get());
+        app().render_preview.set(null_mut::<Json>());
+        app().drag_nav.set(0);
     }
-    if dim_tool(app.variant) {
-        unset(app.tool_options, c"a".as_ptr().cast_mut());
-        unset(app.tool_options, c"b".as_ptr().cast_mut());
-        unset(app.tool_options, c"c".as_ptr().cast_mut());
-        unset(app.tool_options, c"cursor".as_ptr().cast_mut());
-        unset(app.tool_options, c"press".as_ptr().cast_mut());
-        unset(app.tool_options, c"start".as_ptr().cast_mut());
+    if dim_tool(app().variant.get()) {
+        unset(app().tool_options.get(), c"a".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"b".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"c".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"cursor".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"press".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"start".as_ptr().cast_mut());
     }
-    if (note_sketch() as i32) != 0 || (note_body(app.variant) as i32) != 0 {
-        unset(app.tool_options, c"attach".as_ptr().cast_mut());
-        unset(app.tool_options, c"press".as_ptr().cast_mut());
-        unset(app.tool_options, c"from".as_ptr().cast_mut());
-        unset(app.tool_options, c"room".as_ptr().cast_mut());
-        unset(app.tool_options, c"group".as_ptr().cast_mut());
-        unset(app.tool_options, c"target".as_ptr().cast_mut());
-        unset(app.tool_options, c"a".as_ptr().cast_mut());
-        unset(app.tool_options, c"second".as_ptr().cast_mut());
+    if (note_sketch() as i32) != 0 || (note_body(app().variant.get()) as i32) != 0 {
+        unset(app().tool_options.get(), c"attach".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"press".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"from".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"room".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"group".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"target".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"a".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"second".as_ptr().cast_mut());
     }
-    drop(app.arc_track);
-    app.arc_track = null_mut::<Json>();
-    if app.variant == CAD_STRETCH {
-        unset(app.tool_options, c"a".as_ptr().cast_mut());
-        unset(app.tool_options, c"b".as_ptr().cast_mut());
+    drop(app().arc_track.get());
+    app().arc_track.set(null_mut::<Json>());
+    if app().variant.get() == CAD_STRETCH {
+        unset(app().tool_options.get(), c"a".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"b".as_ptr().cast_mut());
     }
-    if app.variant == ARC_TOOL {
-        unset(app.tool_options, c"clicks".as_ptr().cast_mut());
+    if app().variant.get() == ARC_TOOL {
+        unset(app().tool_options.get(), c"clicks".as_ptr().cast_mut());
     }
-    app.bending = false;
-    app.paste.placed = {
-        let value = false;
-        app.resume_tool = value;
-        value
+    app().bending.set(false);
+    {
+        let value = {
+            let value = false;
+            app().resume_tool.set(value);
+            value
+        };
+        app().paste.update(|mut state| {
+            state.placed = value;
+            state
+        });
     };
-    app.marquee = {
+    app().marquee.set({
         let value = {
             let value = {
                 let value = 0;
-                app.copy_mode = value;
+                app().copy_mode.set(value);
                 value
             };
-            app.edit_step = value;
+            app().edit_step.set(value);
             value
         };
-        app.edit_mode = value;
+        app().edit_mode.set(value);
         value
-    };
-    app.drag_copy = {
+    });
+    app().drag_copy.set({
         let value = {
             let value = false;
-            app.drag_shift = value;
+            app().drag_shift.set(value);
             value
         };
-        app.drag_ctrl = value;
+        app().drag_ctrl.set(value);
         value
-    };
-    app.snap_active = false;
-    drop(app.sketch);
-    app.sketch = null_mut::<Json>();
-    drop(app.draft_path);
-    app.draft_path = null_mut::<Json>();
-    app.walk_click_valid = false;
-    app.drag = 0;
-    app.chain = false;
+    });
+    app().snap_active.set(false);
+    drop(app().sketch.get());
+    app().sketch.set(null_mut::<Json>());
+    drop(app().draft_path.get());
+    app().draft_path.set(null_mut::<Json>());
+    app().walk_click_valid.set(false);
+    app().drag.set(0);
+    app().chain.set(false);
     reset_wiring();
-    app.typed[0] = 0 as i8;
-    app.handle = 0;
-    if GetCapture() == app.canvas || GetCapture() == app.gl {
+    app().clear_typed();
+    app().handle.set(0);
+    if GetCapture() == app().canvas.get() || GetCapture() == app().gl.get() {
         ReleaseCapture();
     }
     redraw();
@@ -3629,89 +3723,103 @@ pub unsafe extern "C" fn cancel_drag() {
 
 #[no_mangle]
 pub unsafe extern "C" fn pointer_motion(raw: V, keys: u64) {
-    if app.view == PLAN_VIEW && (note_body(app.variant) as i32) != 0 && app.edit_mode == 0 {
+    if app().view.get() == PLAN_VIEW
+        && (note_body(app().variant.get()) as i32) != 0
+        && app().edit_mode.get() == 0
+    {
         note_motion(raw, keys);
         return;
     }
-    if app.view == PLAN_VIEW && (dim_tool(app.variant) as i32) != 0 && app.edit_mode == 0 {
-        app.end = dim_motion(raw, keys);
-        return;
-    }
-    if app.edit_mode == ZOOM_REGION
-        || (((opening_tool() as i32) != 0 || app.variant == WALL_REGION) && app.edit_mode == 0)
+    if app().view.get() == PLAN_VIEW
+        && (dim_tool(app().variant.get()) as i32) != 0
+        && app().edit_mode.get() == 0
     {
-        app.snap_active = false;
-        app.end = raw;
+        app().end.set(dim_motion(raw, keys));
         return;
     }
-    app.drag_ctrl = (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0;
-    app.drag_shift = (keys & 4u64) != 0u64 || (keydown(16) as i32) != 0;
-    let drawing_path: bool = app.tool == WALK_PATH && app.edit_mode == 0;
+    if app().edit_mode.get() == ZOOM_REGION
+        || (((opening_tool() as i32) != 0 || app().variant.get() == WALL_REGION)
+            && app().edit_mode.get() == 0)
+    {
+        app().snap_active.set(false);
+        app().end.set(raw);
+        return;
+    }
+    app()
+        .drag_ctrl
+        .set((keys & 8u64) != 0u64 || (keydown(17) as i32) != 0);
+    app()
+        .drag_shift
+        .set((keys & 4u64) != 0u64 || (keydown(16) as i32) != 0);
+    let drawing_path: bool = app().tool.get() == WALK_PATH && app().edit_mode.get() == 0;
     if ((drawing_path as i32) != 0
-        || (app.tool == SELECT_TOOL
-            && app.handle >= 100
-            && app.handle < DIM_GRIP
-            && !get(app.sel, c"points".as_ptr().cast_mut()).is_null()
-            && !get(app.sel, c"speed".as_ptr().cast_mut()).is_null()
+        || (app().tool.get() == SELECT_TOOL
+            && app().handle.get() >= 100
+            && app().handle.get() < DIM_GRIP
+            && !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
+            && !get(app().sel.get(), c"speed".as_ptr().cast_mut()).is_null()
             && selection_count() == 1))
     {
         let points: *mut Json = get(
             if (drawing_path as i32) != 0 {
-                app.draft_path
+                app().draft_path.get()
             } else {
-                app.sel
+                app().sel.get()
             },
             c"points".as_ptr().cast_mut(),
         );
-        let index: i32 = (app.handle - 100) / 2;
+        let index: i32 = (app().handle.get() - 100) / 2;
         let anchor: *mut Json = (if (drawing_path as i32) != 0 {
             at(points, count(points) - 1)
         } else {
-            (if (app.handle % 2) != 0 {
+            (if (app().handle.get() % 2) != 0 {
                 null_mut::<Json>()
             } else {
                 at(points, if index != 0 { (index - 1) } else { 1 })
             })
         });
-        let keep: V = app.start;
+        let keep: V = app().start.get();
         if !anchor.is_null() {
-            app.start = xy(anchor);
+            app().start.set(xy(anchor));
         }
-        app.end = snap_position(
+        app().end.set(snap_position(
             raw,
-            !anchor.is_null() && !app.drag_shift,
-            app.drag_ctrl,
+            !anchor.is_null() && !app().drag_shift.get(),
+            app().drag_ctrl.get(),
             (drawing_path as i32) != 0 || (keydown(83) as i32) != 0,
             false,
-        );
-        app.start = keep;
+        ));
+        app().start.set(keep);
         return;
     }
-    if app.variant >= CAM_PLACE && app.variant <= CAM_WALL && app.edit_mode == 0 {
-        app.end = snap_position(
+    if app().variant.get() >= CAM_PLACE
+        && app().variant.get() <= CAM_WALL
+        && app().edit_mode.get() == 0
+    {
+        app().end.set(snap_position(
             raw,
-            !app.drag_shift && app.drag == 1,
-            app.drag_ctrl,
+            !app().drag_shift.get() && app().drag.get() == 1,
+            app().drag_ctrl.get(),
             true,
             false,
-        );
+        ));
         return;
     }
-    if app.tool == SELECT_TOOL
+    if app().tool.get() == SELECT_TOOL
         && selection_count() == 1
-        && !get(app.sel, c"position".as_ptr().cast_mut()).is_null()
-        && !get(app.sel, c"target".as_ptr().cast_mut()).is_null()
-        && app.drag != 0
-        && app.marquee == 0
+        && !get(app().sel.get(), c"position".as_ptr().cast_mut()).is_null()
+        && !get(app().sel.get(), c"target".as_ptr().cast_mut()).is_null()
+        && app().drag.get() != 0
+        && app().marquee.get() == 0
     {
-        app.snap_active = false;
-        if app.handle == 1 || app.handle == 2 {
-            let s: *mut Json = get(app.sel, c"section".as_ptr().cast_mut());
-            let keep: V = app.start;
-            app.start = if !s.is_null() {
+        app().snap_active.set(false);
+        if app().handle.get() == 1 || app().handle.get() == 2 {
+            let s: *mut Json = get(app().sel.get(), c"section".as_ptr().cast_mut());
+            let keep: V = app().start.get();
+            app().start.set(if !s.is_null() {
                 pt(
                     s,
-                    if app.handle == 1 {
+                    if app().handle.get() == 1 {
                         c"b".as_ptr().cast_mut()
                     } else {
                         c"a".as_ptr().cast_mut()
@@ -3719,104 +3827,144 @@ pub unsafe extern "C" fn pointer_motion(raw: V, keys: u64) {
                 )
             } else {
                 camera_xz(
-                    app.sel,
-                    if app.handle == 1 {
+                    app().sel.get(),
+                    if app().handle.get() == 1 {
                         c"target".as_ptr().cast_mut()
                     } else {
                         c"position".as_ptr().cast_mut()
                     },
                 )
-            };
-            app.end = snap_position(
+            });
+            app().end.set(snap_position(
                 raw,
-                !app.drag_shift,
-                app.drag_ctrl,
+                !app().drag_shift.get(),
+                app().drag_ctrl.get(),
                 (s != (null_mut::<c_void>() as *mut Json) || (keydown(83) as i32) != 0),
                 false,
-            );
-            app.start = keep;
-        } else if app.handle == GRIP_ROTATE {
-            app.end = raw;
+            ));
+            app().start.set(keep);
+        } else if app().handle.get() == GRIP_ROTATE {
+            app().end.set(raw);
         } else {
-            app.end = add(
-                app.start,
-                snap_position(sub(raw, app.start), false, app.drag_ctrl, true, false),
-            );
+            app().end.set(add(
+                app().start.get(),
+                snap_position(
+                    sub(raw, app().start.get()),
+                    false,
+                    app().drag_ctrl.get(),
+                    true,
+                    false,
+                ),
+            ));
         }
         return;
     }
-    let wall: bool = app.tool == SELECT_TOOL
+    let wall: bool = app().tool.get() == SELECT_TOOL
         && selection_count() == 1
-        && !get(app.sel, c"a".as_ptr().cast_mut()).is_null()
-        && !get(app.sel, c"thickness".as_ptr().cast_mut()).is_null()
-        && find_id(get(plan(), c"walls".as_ptr().cast_mut()), id(app.sel)) == app.sel;
-    if app.tool == SELECT_TOOL
-        && (app.handle == GRIP_NOTE_TIP || app.handle >= LEADER_GRIP || app.handle == DIM_ADD_GRIP)
+        && !get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
+        && !get(app().sel.get(), c"thickness".as_ptr().cast_mut()).is_null()
+        && find_id(
+            get(plan(), c"walls".as_ptr().cast_mut()),
+            id(app().sel.get()),
+        ) == app().sel.get();
+    if app().tool.get() == SELECT_TOOL
+        && (app().handle.get() == GRIP_NOTE_TIP
+            || app().handle.get() >= LEADER_GRIP
+            || app().handle.get() == DIM_ADD_GRIP)
     {
-        app.end = snap_position(raw, false, app.drag_ctrl, keydown(83), app.drag_shift);
-    } else if (wall as i32) != 0 && (app.handle == 1 || app.handle == 2) {
-        let original: V = app.start;
-        app.start = pt(
-            app.sel,
-            if app.handle == 1 {
+        app().end.set(snap_position(
+            raw,
+            false,
+            app().drag_ctrl.get(),
+            keydown(83),
+            app().drag_shift.get(),
+        ));
+    } else if (wall as i32) != 0 && (app().handle.get() == 1 || app().handle.get() == 2) {
+        let original: V = app().start.get();
+        app().start.set(pt(
+            app().sel.get(),
+            if app().handle.get() == 1 {
                 c"b".as_ptr().cast_mut()
             } else {
                 c"a".as_ptr().cast_mut()
             },
+        ));
+        let target: V = snap_position(
+            raw,
+            true,
+            app().drag_ctrl.get(),
+            keydown(83),
+            app().drag_shift.get(),
         );
-        let target: V = snap_position(raw, true, app.drag_ctrl, keydown(83), app.drag_shift);
-        app.start = original;
-        app.end = wall_joint_target(app.sel, (app.handle == 2) as i32, target, app.drag_ctrl);
-        if app.snap_active {
-            app.snapped = app.end;
+        app().start.set(original);
+        app().end.set(wall_joint_target(
+            app().sel.get(),
+            (app().handle.get() == 2) as i32,
+            target,
+            app().drag_ctrl.get(),
+        ));
+        if app().snap_active.get() {
+            app().snapped.set(app().end.get());
         }
     } else if (wall as i32) != 0
-        && (app.handle == 0 || app.handle == GRIP_MOVE)
-        && app.marquee == 0
-        && !app.drag_copy
+        && (app().handle.get() == 0 || app().handle.get() == GRIP_MOVE)
+        && app().marquee.get() == 0
+        && !app().drag_copy.get()
     {
-        app.snap_active = false;
-        app.end = add(
-            app.start,
+        app().snap_active.set(false);
+        app().end.set(add(
+            app().start.get(),
             wall_move_delta(
-                app.sel,
-                sub(raw, app.start),
-                app.drag_ctrl,
+                app().sel.get(),
+                sub(raw, app().start.get()),
+                app().drag_ctrl.get(),
                 keydown(18),
-                app.drag_shift,
+                app().drag_shift.get(),
             ),
-        );
-    } else if app.tool == SELECT_TOOL
-        && app.handle == GRIP_EDGE
+        ));
+    } else if app().tool.get() == SELECT_TOOL
+        && app().handle.get() == GRIP_EDGE
         && (is(
-            app.sel,
+            app().sel.get(),
             c"kind".as_ptr().cast_mut(),
             c"circle".as_ptr().cast_mut(),
         ) as i32)
             != 0
-        && (cad_selected(app.sel) as i32) != 0
+        && (cad_selected(app().sel.get()) as i32) != 0
     {
-        app.end = snap_position(raw, false, app.drag_ctrl, keydown(83), false);
-    } else if app.tool == SELECT_TOOL && app.handle == GRIP_SITE_REFERENCE {
-        app.end = snap_position(raw, false, app.drag_ctrl, keydown(83), false);
-    } else if app.tool == SELECT_TOOL
-        && (app.handle == 0
-            || app.handle >= DIM_LABEL_GRIP
-            || (app.handle >= 100 && !run_info(app.sel).is_null())
-            || (app.handle >= GRIP_MOVE && app.handle < GRIP_END))
+        app().end.set(snap_position(
+            raw,
+            false,
+            app().drag_ctrl.get(),
+            keydown(83),
+            false,
+        ));
+    } else if app().tool.get() == SELECT_TOOL && app().handle.get() == GRIP_SITE_REFERENCE {
+        app().end.set(snap_position(
+            raw,
+            false,
+            app().drag_ctrl.get(),
+            keydown(83),
+            false,
+        ));
+    } else if app().tool.get() == SELECT_TOOL
+        && (app().handle.get() == 0
+            || app().handle.get() >= DIM_LABEL_GRIP
+            || (app().handle.get() >= 100 && !run_info(app().sel.get()).is_null())
+            || (app().handle.get() >= GRIP_MOVE && app().handle.get() < GRIP_END))
     {
-        app.end = raw;
-        app.snap_active = false;
-        if (app.handle == GRIP_MOVE || app.handle == 0)
-            && app.marquee == 0
-            && !app.sel.is_null()
-            && (selection_count() > 1 || (app.drag_copy as i32) != 0)
-            && !app.drag_ctrl
-            && (option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0
+        app().end.set(raw);
+        app().snap_active.set(false);
+        if (app().handle.get() == GRIP_MOVE || app().handle.get() == 0)
+            && app().marquee.get() == 0
+            && !app().sel.get().is_null()
+            && (selection_count() > 1 || (app().drag_copy.get() as i32) != 0)
+            && !app().drag_ctrl.get()
+            && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0
         {
             let grid: f64 = clamp(
                 number(
-                    app.prefs,
+                    app().prefs.get(),
                     c"grid".as_ptr().cast_mut(),
                     if units(plan()) >= MM {
                         (10.0f64 / 25.4f64)
@@ -3827,50 +3975,55 @@ pub unsafe extern "C" fn pointer_motion(raw: V, keys: u64) {
                 0.001f64,
                 12000.0f64,
             );
-            let delta: V = sub(raw, app.start);
-            app.end = add(
-                app.start,
+            let delta: V = sub(raw, app().start.get());
+            app().end.set(add(
+                app().start.get(),
                 mul(v(round(delta.x / grid), round(delta.y / grid)), grid),
-            );
+            ));
         }
     } else {
-        app.end = snap_position(
+        app().end.set(snap_position(
             raw,
-            app.tool != SELECT_TOOL && !(app.tool == STAIR && app.stair_kind == 7),
-            app.drag_ctrl,
+            app().tool.get() != SELECT_TOOL
+                && !(app().tool.get() == STAIR && app().stair_kind.get() == 7),
+            app().drag_ctrl.get(),
             keydown(83),
-            app.drag_shift,
-        );
+            app().drag_shift.get(),
+        ));
     }
-    if app.variant == GABLE_LINE {
-        app.end = gable_target(app.start, app.end, app.drag_ctrl);
-        if app.snap_active {
-            app.snapped = app.end;
+    if app().variant.get() == GABLE_LINE {
+        app().end.set(gable_target(
+            app().start.get(),
+            app().end.get(),
+            app().drag_ctrl.get(),
+        ));
+        if app().snap_active.get() {
+            app().snapped.set(app().end.get());
         }
     }
 }
 
 unsafe fn context_click() {
-    let mut hit: *mut Json = pick_frame_member(app.mouse, pick(app.mouse));
+    let mut hit: *mut Json = pick_frame_member(app().mouse.get(), pick(app().mouse.get()));
     if hit.is_null() {
-        hit = room_at_point(app.mouse);
+        hit = room_at_point(app().mouse.get());
     }
     let already_selected: bool = !hit.is_null() && (selected(hit) as i32) != 0;
     if !hit.is_null() {
-        app.have_click = true;
-        app.last_click = app.mouse;
+        app().have_click.set(true);
+        app().last_click.set(app().mouse.get());
         if !already_selected {
             select_one(hit);
             if !get(hit, c"curve".as_ptr().cast_mut()).is_null() {
                 select_curve(hit);
             }
-            app.context_selection = true;
+            app().context_selection.set(true);
         }
     }
     update_ui();
     redraw();
     if (is(
-        app.prefs,
+        app().prefs.get(),
         c"contextMenus".as_ptr().cast_mut(),
         c"off".as_ptr().cast_mut(),
     ) as i32)
@@ -3878,7 +4031,7 @@ unsafe fn context_click() {
         || (!hit.is_null()
             && !already_selected
             && (is(
-                app.prefs,
+                app().prefs.get(),
                 c"contextMenus".as_ptr().cast_mut(),
                 c"twice".as_ptr().cast_mut(),
             ) as i32)
@@ -3888,7 +4041,7 @@ unsafe fn context_click() {
         return;
     }
     let menu: *mut c_void = CreatePopupMenu();
-    if !hit.is_null() && !app.sel.is_null() {
+    if !hit.is_null() && !app().sel.get().is_null() {
         edit_context(menu);
         AppendMenuW(menu, 2048u32, 0u64, null_mut::<u16>());
         AppendMenuW(
@@ -3912,7 +4065,7 @@ unsafe fn context_click() {
             wide_ptr!("Rotate 90°"),
         );
         if is(
-            app.sel,
+            app().sel.get(),
             c"kind".as_ptr().cast_mut(),
             c"text".as_ptr().cast_mut(),
         ) {
@@ -3928,12 +4081,12 @@ unsafe fn context_click() {
         );
         AppendMenuW(
             menu,
-            (0 | (if app.zoom_count != 0 { 0 } else { 1 })) as u32,
+            (0 | (if app().zoom_count.get() != 0 { 0 } else { 1 })) as u32,
             ZOOM_BACK as u64,
             wide_ptr!("Undo Zoom"),
         );
     }
-    if room_at(&raw mut app.faces, app.mouse) >= 0 {
+    if room_at(app().faces.as_ptr(), app().mouse.get()) >= 0 {
         AppendMenuW(
             menu,
             0u32,
@@ -3970,7 +4123,7 @@ unsafe fn context_click() {
     }
     let mut p: tagPOINT = tagPOINT::default();
     GetCursorPos(&raw mut p);
-    native_popup(menu, 2u32, p.x, p.y, app.main);
+    native_popup(menu, 2u32, p.x, p.y, app().main.get());
     DestroyMenu(menu);
     return;
 }
@@ -3980,13 +4133,13 @@ Losing it must leave any drawing that preceded the press alone. */
 
 #[no_mangle]
 pub unsafe extern "C" fn abort_pointer() {
-    app.chorded = false;
-    if app.drag == 0 {
+    app().chorded.set(false);
+    if app().drag.get() == 0 {
         return;
     }
-    if app.drag == 4 || app.drag == 2 {
-        app.drag = 0;
-        if GetCapture() == app.canvas || GetCapture() == app.gl {
+    if app().drag.get() == 4 || app().drag.get() == 2 {
+        app().drag.set(0);
+        if GetCapture() == app().canvas.get() || GetCapture() == app().gl.get() {
             ReleaseCapture();
         }
     } else {
@@ -3997,15 +4150,16 @@ pub unsafe extern "C" fn abort_pointer() {
 }
 
 unsafe fn chord_cancel() {
-    let keep: bool = (app.drag == 1 && ((app.press_moved as i32) != 0 || app.press_button == 2u32))
-        || app.edit_mode != 0
-        || app.copy_mode != 0
-        || (app.bending as i32) != 0;
+    let keep: bool = (app().drag.get() == 1
+        && ((app().press_moved.get() as i32) != 0 || app().press_button.get() == 2u32))
+        || app().edit_mode.get() != 0
+        || app().copy_mode.get() != 0
+        || (app().bending.get() as i32) != 0;
     cancel_drag();
     if !keep {
         select_one(null_mut::<Json>());
     }
-    app.chorded = true;
+    app().chorded.set(true);
     update_ui();
     redraw();
 }
@@ -4014,131 +4168,142 @@ unsafe fn chord_cancel() {
 A click-to-click tool can have a draft even when no button is down. */
 
 unsafe fn tool_hover(pixel: V, keys: u64) {
-    let t: i32 = app.tool;
-    if app.edit_mode == POSITION_PASTE && app.drag == 0 {
+    let t: i32 = app().tool.get();
+    if app().edit_mode.get() == POSITION_PASTE && app().drag.get() == 0 {
         hover_paste(
-            app.mouse,
+            app().mouse.get(),
             (keys & 8u64) != 0 || (keydown(17) as i32) != 0,
             keydown(83),
         );
-    } else if t == PAINT_TOOL && app.drag == 0 {
-        app.snap_active = false;
-        paint_motion(app.mouse, pixel);
+    } else if t == PAINT_TOOL && app().drag.get() == 0 {
+        app().snap_active.set(false);
+        paint_motion(app().mouse.get(), pixel);
     } else if ((note_sketch() as i32) != 0
-        || (note_body(app.variant) as i32) != 0
-        || app.variant == NOTE_POINT
-        || app.variant == NOTE_MARK
-        || app.variant == NOTE_LIST)
-        && (app.drag == 0 || app.drag == DRAG_NOTE)
-        && app.edit_mode == 0
-        && app.view == PLAN_VIEW
+        || (note_body(app().variant.get()) as i32) != 0
+        || app().variant.get() == NOTE_POINT
+        || app().variant.get() == NOTE_MARK
+        || app().variant.get() == NOTE_LIST)
+        && (app().drag.get() == 0 || app().drag.get() == DRAG_NOTE)
+        && app().edit_mode.get() == 0
+        && app().view.get() == PLAN_VIEW
     {
-        note_motion(app.mouse, keys);
-    } else if (dim_tool(app.variant) as i32) != 0
-        && app.drag == 0
-        && app.edit_mode == 0
-        && app.view == PLAN_VIEW
+        note_motion(app().mouse.get(), keys);
+    } else if (dim_tool(app().variant.get()) as i32) != 0
+        && app().drag.get() == 0
+        && app().edit_mode.get() == 0
+        && app().view.get() == PLAN_VIEW
     {
-        app.end = dim_motion(app.mouse, keys);
-    } else if (cad_picking() as i32) != 0 && app.drag == 0 {
-        cad_edit_motion(app.mouse, keys);
-    } else if (t == WALK_PATH || app.variant == WALL_REGION) && app.drag == 0 && app.edit_mode == 0
+        app().end.set(dim_motion(app().mouse.get(), keys));
+    } else if (cad_picking() as i32) != 0 && app().drag.get() == 0 {
+        cad_edit_motion(app().mouse.get(), keys);
+    } else if (t == WALK_PATH || app().variant.get() == WALL_REGION)
+        && app().drag.get() == 0
+        && app().edit_mode.get() == 0
     {
-        pointer_motion(app.mouse, keys);
-    } else if (cad_drawing() as i32) != 0 && (app.drag == 0 || app.drag == DRAG_CAD) {
-        cad_hover(app.mouse, keys);
-    } else if (run_drawing() as i32) != 0 && (app.drag == 0 || app.drag == DRAG_RUN) {
-        run_motion(app.mouse, keys);
-    } else if (site_sketch() as i32) != 0 && (app.drag == 0 || app.drag == DRAG_SITE) {
-        site_motion(app.mouse, keys);
-    } else if app.drag == 0 && !app.chain {
-        app.snap_active = false;
+        pointer_motion(app().mouse.get(), keys);
+    } else if (cad_drawing() as i32) != 0 && (app().drag.get() == 0 || app().drag.get() == DRAG_CAD)
+    {
+        cad_hover(app().mouse.get(), keys);
+    } else if (run_drawing() as i32) != 0 && (app().drag.get() == 0 || app().drag.get() == DRAG_RUN)
+    {
+        run_motion(app().mouse.get(), keys);
+    } else if (site_sketch() as i32) != 0
+        && (app().drag.get() == 0 || app().drag.get() == DRAG_SITE)
+    {
+        site_motion(app().mouse.get(), keys);
+    } else if app().drag.get() == 0 && !app().chain.get() {
+        app().snap_active.set(false);
         if t != SELECT_TOOL
             && !opening_tool()
-            && app.view == PLAN_VIEW
-            && (option(app.prefs, c"showSnap".as_ptr().cast_mut(), true) as i32) != 0
+            && app().view.get() == PLAN_VIEW
+            && (option(app().prefs.get(), c"showSnap".as_ptr().cast_mut(), true) as i32) != 0
         {
-            snap(app.mouse, false);
+            snap(app().mouse.get(), false);
         }
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pointer_modifiers() {
-    if app.view != PLAN_VIEW
-        || (app.chorded as i32) != 0
-        || app.drag == 2
-        || app.drag == 3
-        || app.drag == 4
+    if app().view.get() != PLAN_VIEW
+        || (app().chorded.get() as i32) != 0
+        || app().drag.get() == 2
+        || app().drag.get() == 3
+        || app().drag.get() == 4
     {
         return;
     }
-    if app.drag == 1 || (app.chain as i32) != 0 {
-        pointer_motion(app.mouse, 0u64);
-    } else if app.drag == 0
-        && app.edit_mode != POSITION_PASTE
-        && (app.tool == SELECT_TOOL || (opening_tool() as i32) != 0)
+    if app().drag.get() == 1 || (app().chain.get() as i32) != 0 {
+        pointer_motion(app().mouse.get(), 0u64);
+    } else if app().drag.get() == 0
+        && app().edit_mode.get() != POSITION_PASTE
+        && (app().tool.get() == SELECT_TOOL || (opening_tool() as i32) != 0)
     {
         return;
     }
-    tool_hover(app.last, 0u64);
+    tool_hover(app().last.get(), 0u64);
     status();
     redraw();
 }
 
 unsafe fn wall_gesture() -> bool {
     return (drawing_wall() as i32) != 0
-        && app.variant != WALL_REGION
-        && app.variant != WALL_HATCH
-        && !app.bending
-        && app.sketch_done.is_none();
+        && app().variant.get() != WALL_REGION
+        && app().variant.get() != WALL_HATCH
+        && !app().bending.get()
+        && app().sketch_done.get().is_none();
 }
 
 unsafe fn chain_tool() -> bool {
     return ((wall_gesture() as i32) != 0
-        && !(app.variant >= CURVE_EXT && app.variant <= CURVE_PONY));
+        && !(app().variant.get() >= CURVE_EXT && app().variant.get() <= CURVE_PONY));
 }
 
 unsafe fn end_selection() -> bool {
-    if app.sel.is_null() || app.tool == SELECT_TOOL || (app.chain as i32) != 0 {
+    if app().sel.get().is_null()
+        || app().tool.get() == SELECT_TOOL
+        || (app().chain.get() as i32) != 0
+    {
         return false;
     }
     let wall: bool = wall_gesture();
-    if !wall && !app.context_selection {
+    if !wall && !app().context_selection.get() {
         return false;
     }
-    let hit: *mut Json = pick_plan(app.mouse, wall, true);
+    let hit: *mut Json = pick_plan(app().mouse.get(), wall, true);
     if !hit.is_null() && (wall as i32) != 0 {
         return false;
     }
     select_one(null_mut::<Json>());
     update_ui();
     redraw();
-    app.deselected = hit.is_null();
+    app().deselected.set(hit.is_null());
     return hit.is_null();
 }
 
 unsafe fn start_wall_press(right: bool) {
-    app.chain_press = app.chain;
-    app.chain_next = (chain_tool() as i32) != 0
-        && ((app.chain as i32) != 0
-            || (app.press_alt as i32) != 0
-            || (right as i32) != 0
-            || app.variant == DRAW_RAILING);
-    let raw: V = world(app.press_pixel);
-    if !app.chain {
-        app.chain_placed = false;
-        app.start = snap_position(
+    app().chain_press.set(app().chain.get());
+    app().chain_next.set(
+        (chain_tool() as i32) != 0
+            && ((app().chain.get() as i32) != 0
+                || (app().press_alt.get() as i32) != 0
+                || (right as i32) != 0
+                || app().variant.get() == DRAW_RAILING),
+    );
+    let raw: V = world(app().press_pixel.get());
+    if !app().chain.get() {
+        app().chain_placed.set(false);
+        app().start.set(snap_position(
             raw,
             false,
-            (app.press_keys & 8u64) != 0 || (keydown(17) as i32) != 0,
+            (app().press_keys.get() & 8u64) != 0 || (keydown(17) as i32) != 0,
             keydown(83),
-            (app.press_keys & 4u64) != 0 || (keydown(16) as i32) != 0,
-        );
-        app.chain_start = app.start;
-        app.end = app.start;
+            (app().press_keys.get() & 4u64) != 0 || (keydown(16) as i32) != 0,
+        ));
+        app().chain_start.set(app().start.get());
+        app().end.set(app().start.get());
     } else {
-        pointer_motion(raw, app.press_keys);
+        pointer_motion(raw, app().press_keys.get());
     }
 }
 
@@ -4150,12 +4315,12 @@ unsafe fn minimum_wall_length(width: f64) -> f64 {
 }
 
 unsafe fn chain_end(mut end: V, exact: bool) {
-    let continuous: bool = (app.chain as i32) != 0 || (app.chain_next as i32) != 0;
-    let mut a: V = app.start;
-    let rooms: i32 = app.faces.n;
-    let width: f64 = drawing_width(app.tool, app.variant);
-    app.typed[0] = 0 as i8;
-    if !app.chain_placed {
+    let continuous: bool = (app().chain.get() as i32) != 0 || (app().chain_next.get() as i32) != 0;
+    let mut a: V = app().start.get();
+    let rooms: i32 = app().faces.get().n;
+    let width: f64 = drawing_width(app().tool.get(), app().variant.get());
+    app().clear_typed();
+    if !app().chain_placed.get() {
         a = trim_wall_end(end, a, width);
     }
     end = trim_wall_end(a, end, width);
@@ -4166,78 +4331,86 @@ unsafe fn chain_end(mut end: V, exact: bool) {
             minimum_wall_length(width)
         }))
     {
-        app.chain = continuous;
-        app.end = app.start;
+        app().chain.set(continuous);
+        app().end.set(app().start.get());
         if exact {
             notice(wide_ptr!("Wall lengths must be at least one inch."));
         }
         return;
     }
-    if !app.chain_placed {
-        app.chain_start = a;
+    if !app().chain_placed.get() {
+        app().chain_start.set(a);
     }
-    if !wall_covered(a, end, drawing_kind(app.tool, app.variant) == DIVIDER) {
+    if !wall_covered(
+        a,
+        end,
+        drawing_kind(app().tool.get(), app().variant.get()) == DIVIDER,
+    ) {
         select_one(null_mut::<Json>());
         finish_line(a, end);
         if chain_tool() {
             select_one(null_mut::<Json>());
         }
-    } else if !app.status.is_null() {
+    } else if !app().status.get().is_null() {
         SetWindowTextW(
-            app.status,
+            app().status.get(),
             wide_ptr!("Another wall already covers that length."),
         );
     }
-    let loop_: bool = dist(app.chain_start, end) < 0.5f64;
-    let closed: bool = (if app.variant == DRAW_RAILING {
+    let loop_: bool = dist(app().chain_start.get(), end) < 0.5f64;
+    let closed: bool = (if app().variant.get() == DRAW_RAILING {
         (loop_ as i32)
     } else {
-        ((((loop_ as i32) != 0 || app.faces.n > rooms)
-            && (option(app.prefs, c"stopWhenConnected".as_ptr().cast_mut(), true) as i32) != 0)
-            as i32)
+        ((((loop_ as i32) != 0 || app().faces.get().n > rooms)
+            && (option(
+                app().prefs.get(),
+                c"stopWhenConnected".as_ptr().cast_mut(),
+                true,
+            ) as i32)
+                != 0) as i32)
     }) != 0;
-    app.chain = (continuous as i32) != 0 && !closed;
-    app.chain_placed = app.chain;
-    app.start = {
+    app().chain.set((continuous as i32) != 0 && !closed);
+    app().chain_placed.set(app().chain.get());
+    app().start.set({
         let value = end;
-        app.end = value;
+        app().end.set(value);
         value
-    };
+    });
     update_ui();
     redraw();
 }
 
 unsafe fn wall_release(pixel: V, keys: u64, right: bool) {
-    let dragged: bool = dist(app.press_pixel, pixel) > (ui_px(6) as f64);
-    let dbl: bool = app.double_wall;
-    app.double_wall = false;
-    if (app.chain_press as i32) != 0 || (app.chain as i32) != 0 {
-        app.suppress_double = true;
-        pointer_motion(app.mouse, keys);
-        if !dragged && dist(app.start, app.end) < 0.01f64 {
-            app.chain = false;
-            app.chain_placed = false;
-            app.typed[0] = 0 as i8;
+    let dragged: bool = dist(app().press_pixel.get(), pixel) > (ui_px(6) as f64);
+    let dbl: bool = app().double_wall.get();
+    app().double_wall.set(false);
+    if (app().chain_press.get() as i32) != 0 || (app().chain.get() as i32) != 0 {
+        app().suppress_double.set(true);
+        pointer_motion(app().mouse.get(), keys);
+        if !dragged && dist(app().start.get(), app().end.get()) < 0.01f64 {
+            app().chain.set(false);
+            app().chain_placed.set(false);
+            app().clear_typed();
         } else {
-            chain_end(app.end, false);
+            chain_end(app().end.get(), false);
         }
     } else if dragged {
         if chain_tool() {
-            chain_end(app.end, false);
-        } else if dist(app.start, app.end)
-            >= minimum_wall_length(drawing_width(app.tool, app.variant))
+            chain_end(app().end.get(), false);
+        } else if dist(app().start.get(), app().end.get())
+            >= minimum_wall_length(drawing_width(app().tool.get(), app().variant.get()))
         {
             select_one(null_mut::<Json>());
-            finish_line(app.start, app.end);
+            finish_line(app().start.get(), app().end.get());
         }
-    } else if !right && (app.chain_next as i32) != 0 {
-        app.chain = true;
-        app.end = app.start;
+    } else if !right && (app().chain_next.get() as i32) != 0 {
+        app().chain.set(true);
+        app().end.set(app().start.get());
         select_one(null_mut::<Json>());
     } else if !right {
-        let w: *mut Json = pick_plan(app.mouse, true, true);
-        app.have_click = true;
-        app.last_click = app.mouse;
+        let w: *mut Json = pick_plan(app().mouse.get(), true, true);
+        app().have_click.set(true);
+        app().last_click.set(app().mouse.get());
         if (dbl as i32) != 0 && !w.is_null() {
             select_one(w);
             properties(SPEC);
@@ -4256,11 +4429,11 @@ unsafe fn wall_release(pixel: V, keys: u64, right: bool) {
             }
         }
     }
-    app.chain_press = {
+    app().chain_press.set({
         let value = false;
-        app.chain_next = value;
+        app().chain_next.set(value);
         value
-    };
+    });
     update_ui();
     redraw();
 }
@@ -4275,10 +4448,10 @@ pub extern "C" fn screen_angle(a: V, b: V) -> f64 {
 }
 
 unsafe fn release_wall_press() {
-    app.drag = 0;
-    app.chain_press = false;
-    app.typed[0] = 0 as i8;
-    if GetCapture() == app.canvas {
+    app().drag.set(0);
+    app().chain_press.set(false);
+    app().clear_typed();
+    if GetCapture() == app().canvas.get() {
         ReleaseCapture();
     }
 }
@@ -4436,7 +4609,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             1
         } else {
             coordinate_mode(text(
-                app.prefs,
+                app().prefs.get(),
                 c"walls.enterCoordinates".as_ptr().cast_mut(),
             ))
         })
@@ -4603,7 +4776,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
     let ok: bool = inspect_settings(&raw mut ui);
     if !line && !point0 {
         setstr(
-            app.prefs,
+            app().prefs.get(),
             c"walls.enterCoordinates".as_ptr().cast_mut(),
             modes[e.mode as usize],
         );
@@ -4625,11 +4798,11 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
 
 #[no_mangle]
 pub unsafe extern "C" fn wall_coordinates() -> bool {
-    if !chain_tool() || (app.drag != 1 && !app.chain) {
+    if !chain_tool() || (app().drag.get() != 1 && !app().chain.get()) {
         return false;
     }
-    let mut start: V = app.start;
-    let mut b: V = app.end;
+    let mut start: V = app().start.get();
+    let mut b: V = app().end.get();
     if dist(start, b) < 0.5f64 {
         b = add(start, v(120.0f64, 0.0f64));
     }
@@ -4637,7 +4810,7 @@ pub unsafe extern "C" fn wall_coordinates() -> bool {
     if (enter_location(0, &raw mut start, &raw mut b) as i32) != 0 && dist(start, b) > 1e-06f64 {
         chain_end(b, true);
     }
-    app.chain_next = false;
+    app().chain_next.set(false);
     redraw();
     return true;
 }
@@ -4646,58 +4819,58 @@ pub unsafe extern "C" fn wall_coordinates() -> bool {
 pub unsafe extern "C" fn typed_length() {
     let mut len: f64 = 0.0;
     if (!read_field_number(
-        &raw mut app.typed as *mut i8,
+        app().typed.as_ptr().cast::<i8>(),
         DISTANCE,
         units(plan()),
         &raw mut len,
     ) || len <= 0.0f64)
     {
-        app.typed[0] = 0 as i8;
+        app().clear_typed();
         notice(wide_ptr!("Enter a positive length, such as 12'6 or 3.2m."));
         return;
     }
-    let dir: V = if dist(app.end, app.start) > 0.001f64 {
-        unit(sub(app.end, app.start))
+    let dir: V = if dist(app().end.get(), app().start.get()) > 0.001f64 {
+        unit(sub(app().end.get(), app().start.get()))
     } else {
         v(1.0f64, 0.0f64)
     };
-    let end: V = add(app.start, mul(dir, len));
+    let end: V = add(app().start.get(), mul(dir, len));
     if chain_tool() {
         release_wall_press();
         chain_end(end, true);
-        app.chain_next = false;
+        app().chain_next.set(false);
     } else {
         cancel_drag();
-        finish_line(app.start, end);
+        finish_line(app().start.get(), end);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
-    let h: *mut c_void = if app.view == PLAN_VIEW {
-        app.canvas
+    let h: *mut c_void = if app().view.get() == PLAN_VIEW {
+        app().canvas.get()
     } else {
-        app.gl
+        app().gl.get()
     };
     let pixel: V = v(
         (((((pos as u64) & 65535u64) as u16) as i16) as i32) as f64,
         ((((((pos as u64) >> 16) & 65535u64) as u16) as i16) as i32) as f64,
     );
-    if app.view != PLAN_VIEW
+    if app().view.get() != PLAN_VIEW
         && msg == 513u32
-        && (solar_drag(app.mouse_nav) as i32) != 0
+        && (solar_drag(app().mouse_nav.get()) as i32) != 0
         && ((keys & 8u64) != 0 || (keydown(17) as i32) != 0)
     {
         place_sky_body(pixel);
         return;
     }
-    if app.view != PLAN_VIEW
-        && app.variant == WALL_REGION
+    if app().view.get() != PLAN_VIEW
+        && app().variant.get() == WALL_REGION
         && (region_pointer(msg, pixel) as i32) != 0
     {
         return;
     }
-    if app.view != PLAN_VIEW && (section_pointer(msg, keys, pixel) as i32) != 0 {
+    if app().view.get() != PLAN_VIEW && (section_pointer(msg, keys, pixel) as i32) != 0 {
         return;
     }
     if msg == 522u32 {
@@ -4712,25 +4885,31 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             1.15f64,
             ((((((keys >> 16) & 65535u64) as u16) as i16) as i32) as f64) / 120.0f64,
         );
-        if app.view == PLAN_VIEW {
+        if app().view.get() == PLAN_VIEW {
             let now: u64 = GetTickCount64();
-            if app.wheel_tick == 0 || now - app.wheel_tick > 600u64 {
+            if app().wheel_tick.get() == 0 || now - app().wheel_tick.get() > 600u64 {
                 remember_zoom();
             }
-            app.wheel_tick = now;
-            app.zoom = clamp(app.zoom * factor, 0.002f64, 80.0f64);
-            app.center = add(app.center, sub(before, world(at0)));
-        } else if app.view == WALK_VIEW {
+            app().wheel_tick.set(now);
+            app()
+                .zoom
+                .set(clamp(app().zoom.get() * factor, 0.002f64, 80.0f64));
+            app()
+                .center
+                .set(add(app().center.get(), sub(before, world(at0))));
+        } else if app().view.get() == WALK_VIEW {
             move_camera(if factor > 1.0f64 { 87 } else { 83 });
         } else {
-            app.distance = clamp(app.distance / factor, 6.0f64, 10000000.0f64);
-            app.camera_moved = true;
+            app()
+                .distance
+                .set(clamp(app().distance.get() / factor, 6.0f64, 10000000.0f64));
+            app().camera_moved.set(true);
         }
         redraw();
         return;
     }
-    app.mouse = world(pixel);
-    let t: i32 = app.tool;
+    app().mouse.set(world(pixel));
+    let t: i32 = app().tool.get();
     let down: bool = msg == 513u32 || msg == 515u32 || msg == 516u32 || msg == 519u32;
     let up: bool = msg == 514u32 || msg == 517u32 || msg == 520u32;
     let mut buttons: u32 = (keys as u32) & (((1 | 2) | 16) as u32);
@@ -4746,39 +4925,40 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
     if down {
         buttons |= button;
     }
-    if (buttons & (buttons - 1u32)) != 0 && (app.drag != 0 || (down as i32) != 0) {
-        if !app.chorded {
+    if (buttons & (buttons - 1u32)) != 0 && (app().drag.get() != 0 || (down as i32) != 0) {
+        if !app().chorded.get() {
             chord_cancel();
         }
         return;
     }
-    if app.chorded {
+    if app().chorded.get() {
         if buttons == 0 || (down as i32) != 0 {
-            app.chorded = false;
+            app().chorded.set(false);
         }
         if !down {
             return;
         }
     }
-    if app.drag != 0 && ((down as i32) != 0 || (msg == 512u32 && (buttons & app.press_button) == 0))
+    if app().drag.get() != 0
+        && ((down as i32) != 0 || (msg == 512u32 && (buttons & app().press_button.get()) == 0))
     {
         abort_pointer();
     }
     if down {
-        if msg == 515u32 && (app.deselected as i32) != 0 {
-            app.deselected = false;
+        if msg == 515u32 && (app().deselected.get() as i32) != 0 {
+            app().deselected.set(false);
             return;
         }
         if msg != 515u32 {
-            app.suppress_double = false;
+            app().suppress_double.set(false);
         }
-        app.deselected = false;
-        app.press_pixel = pixel;
-        app.press_button = button;
-        app.press_keys = keys;
-        app.press_moved = false;
-        app.press_alt = keydown(18);
-        if msg == 516u32 && app.view == PLAN_VIEW {
+        app().deselected.set(false);
+        app().press_pixel.set(pixel);
+        app().press_button.set(button);
+        app().press_keys.set(keys);
+        app().press_moved.set(false);
+        app().press_alt.set(keydown(18));
+        if msg == 516u32 && app().view.get() == PLAN_VIEW {
             SetFocus(h);
             if cad_picking() {
                 set_tool(SELECT_TOOL);
@@ -4786,9 +4966,9 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             }
             if t == WIRE
                 || (run_drawing() as i32) != 0
-                || (dim_tool(app.variant) as i32) != 0
-                || (note_body(app.variant) as i32) != 0
-                || app.variant == NOTE_LEADER
+                || (dim_tool(app().variant.get()) as i32) != 0
+                || (note_body(app().variant.get()) as i32) != 0
+                || app().variant.get() == NOTE_LEADER
             {
                 cancel_drag();
                 update_ui();
@@ -4798,64 +4978,65 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
                 tool_escape(false);
                 return;
             }
-            app.drag = 4;
-            app.last = pixel;
+            app().drag.set(4);
+            app().last.set(pixel);
             SetCapture(h);
             return;
         }
-    } else if (up as i32) != 0 && app.drag != 0 && app.press_button != button {
+    } else if (up as i32) != 0 && app().drag.get() != 0 && app().press_button.get() != button {
         chord_cancel();
         return;
     }
-    if app.drag != 0 && dist(pixel, app.press_pixel) > (ui_px(3) as f64) {
-        app.press_moved = true;
+    if app().drag.get() != 0 && dist(pixel, app().press_pixel.get()) > (ui_px(3) as f64) {
+        app().press_moved.set(true);
     }
-    if app.drag == 4 {
-        let camera: bool = app.variant >= CAM_PLACE && app.variant <= CAM_WALL;
+    if app().drag.get() == 4 {
+        let camera: bool = app().variant.get() >= CAM_PLACE && app().variant.get() <= CAM_WALL;
         let draws: bool =
-            ((camera as i32) != 0 || (chain_tool() as i32) != 0) && app.edit_mode == 0;
+            ((camera as i32) != 0 || (chain_tool() as i32) != 0) && app().edit_mode.get() == 0;
         if (draws as i32) != 0
-            && dist(pixel, app.press_pixel)
+            && dist(pixel, app().press_pixel.get())
                 > (ui_px(if (camera as i32) != 0 { 4 } else { 6 }) as f64)
         {
             if camera {
-                app.alternate_camera = true;
-                app.start = snap(world(app.press_pixel), false);
+                app().alternate_camera.set(true);
+                app().start.set(snap(world(app().press_pixel.get()), false));
             } else {
                 start_wall_press(true);
             }
             select_one(null_mut::<Json>());
-            app.drag = 1;
-            pointer_motion(app.mouse, keys);
+            app().drag.set(1);
+            pointer_motion(app().mouse.get(), keys);
         } else {
             if msg == 517u32 {
-                app.drag = 0;
+                app().drag.set(0);
                 if GetCapture() == h {
                     ReleaseCapture();
                 }
-                if (draws as i32) != 0 || !app.press_moved {
-                    if app.edit_mode != 0 {
+                if (draws as i32) != 0 || !app().press_moved.get() {
+                    if app().edit_mode.get() != 0 {
                         edit_mode(0);
                     } else if (cad_drawing() as i32) != 0
-                        && (!app.sketch.is_null()
-                            || !app.arc_track.is_null()
-                            || (app.variant == CAD_STRETCH
-                                && !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null()))
+                        && (!app().sketch.get().is_null()
+                            || !app().arc_track.get().is_null()
+                            || (app().variant.get() == CAD_STRETCH
+                                && !get(app().tool_options.get(), c"a".as_ptr().cast_mut())
+                                    .is_null()))
                     {
                         cad_finish();
-                    } else if app.sketch_done.is_some() && !app.sketch.is_null() {
+                    } else if app().sketch_done.get().is_some() && !app().sketch.get().is_null() {
                         sketch_key(13);
-                    } else if t == WALK_PATH && !app.draft_path.is_null() {
+                    } else if t == WALK_PATH && !app().draft_path.get().is_null() {
                         media_command(WALK_PATH);
-                    } else if (app.chain as i32) != 0
+                    } else if (app().chain.get() as i32) != 0
                         && (t == ROOM
                             || t == BEAM
                             || (frame_tool() as i32) != 0
-                            || app.variant == MOLD_LINE
-                            || app.variant == MOLD_PATH)
+                            || app().variant.get() == MOLD_LINE
+                            || app().variant.get() == MOLD_PATH)
                     {
                         cancel_drag();
-                    } else if app.chain {
+                    } else if app().chain.get() {
                         wall_release(pixel, keys, true);
                     } else {
                         context_click();
@@ -4866,60 +5047,63 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         }
     }
     if msg == 512u32 {
-        let diff: V = sub(pixel, app.last);
-        if camera_placement(app.tool) {
-            app.model_pixel = pixel;
-            app.model_hover = true;
+        let diff: V = sub(pixel, app().last.get());
+        if camera_placement(app().tool.get()) {
+            app().model_pixel.set(pixel);
+            app().model_hover.set(true);
         }
-        if app.drag == 2 {
-            if app.view == PLAN_VIEW {
-                app.center = sub(app.center, mul(diff, 1.0f64 / app.zoom));
+        if app().drag.get() == 2 {
+            if app().view.get() == PLAN_VIEW {
+                app().center.set(sub(
+                    app().center.get(),
+                    mul(diff, 1.0f64 / app().zoom.get()),
+                ));
             } else {
                 nav_drag(2, diff);
             }
-        } else if app.drag == 3 {
-            if dist(app.start, pixel) > (ui_px(4) as f64)
-                || dist(app.start, app.last) > (ui_px(4) as f64)
+        } else if app().drag.get() == 3 {
+            if dist(app().start.get(), pixel) > (ui_px(4) as f64)
+                || dist(app().start.get(), app().last.get()) > (ui_px(4) as f64)
             {
                 nav_drag(3, diff);
             }
-        } else if app.drag == 1 || (app.chain as i32) != 0 {
-            pointer_motion(app.mouse, keys);
+        } else if app().drag.get() == 1 || (app().chain.get() as i32) != 0 {
+            pointer_motion(app().mouse.get(), keys);
         }
-        app.last = pixel;
-        let marker: bool = app.snap_active;
-        app.corner_hover = corner_tool();
+        app().last.set(pixel);
+        let marker: bool = app().snap_active.get();
+        app().corner_hover.set(corner_tool());
         tool_hover(pixel, keys);
-        if (app.model_hover as i32) != 0
-            || (app.bending as i32) != 0
-            || app.drag != 0
-            || (app.chain as i32) != 0
+        if (app().model_hover.get() as i32) != 0
+            || (app().bending.get() as i32) != 0
+            || app().drag.get() != 0
+            || (app().chain.get() as i32) != 0
             || t == PLACE
             || t == STAIR
             || t == WIRE
-            || app.variant == EL_AUTO_OUTLET
-            || app.variant == WALL_REGION
+            || app().variant.get() == EL_AUTO_OUTLET
+            || app().variant.get() == WALL_REGION
             || (opening_tool() as i32) != 0
-            || app.variant == FRAME_REF
-            || app.edit_mode == POSITION_PASTE
-            || !app.draft_path.is_null()
-            || !app.sketch.is_null()
-            || !app.arc_track.is_null()
-            || (dim_tool(app.variant) as i32) != 0
-            || (note_body(app.variant) as i32) != 0
-            || app.variant == NOTE_POINT
-            || app.variant == NOTE_MARK
-            || app.variant == NOTE_LIST
-            || app.variant == CAM_WALL
-            || app.variant == CAD_INSERT_BLOCK
-            || app.variant == WALK_KEY_ADD
+            || app().variant.get() == FRAME_REF
+            || app().edit_mode.get() == POSITION_PASTE
+            || !app().draft_path.get().is_null()
+            || !app().sketch.get().is_null()
+            || !app().arc_track.get().is_null()
+            || (dim_tool(app().variant.get()) as i32) != 0
+            || (note_body(app().variant.get()) as i32) != 0
+            || app().variant.get() == NOTE_POINT
+            || app().variant.get() == NOTE_MARK
+            || app().variant.get() == NOTE_LIST
+            || app().variant.get() == CAM_WALL
+            || app().variant.get() == CAD_INSERT_BLOCK
+            || app().variant.get() == WALK_KEY_ADD
             || (plane_pending() as i32) != 0
             || (roof_placement() as i32) != 0
-            || (app.crosshairs as i32) != 0
+            || (app().crosshairs.get() as i32) != 0
             || (marker as i32) != 0
-            || (app.snap_active as i32) != 0
-            || (app.corner_hover as i32) != 0
-            || (t == PAINT_TOOL && app.view == PLAN_VIEW)
+            || (app().snap_active.get() as i32) != 0
+            || (app().corner_hover.get() as i32) != 0
+            || (t == PAINT_TOOL && app().view.get() == PLAN_VIEW)
         {
             redraw();
         }
@@ -4927,43 +5111,47 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         return;
     }
     if msg == 514u32 || msg == 520u32 || msg == 517u32 {
-        if app.drag == 0 {
+        if app().drag.get() == 0 {
             return;
         }
-        let drag: i32 = app.drag;
+        let drag: i32 = app().drag.get();
         if drag == 1
-            && app.marquee == 0
-            && app.edit_mode != ZOOM_REGION
-            && ((app.press_moved as i32) != 0
-                || (app.chain_press as i32) != 0
-                || app.tool == SELECT_TOOL
+            && app().marquee.get() == 0
+            && app().edit_mode.get() != ZOOM_REGION
+            && ((app().press_moved.get() as i32) != 0
+                || (app().chain_press.get() as i32) != 0
+                || app().tool.get() == SELECT_TOOL
                 || t == STAIR)
         {
-            pointer_motion(app.mouse, keys);
+            pointer_motion(app().mouse.get(), keys);
         }
-        app.drag = 0;
+        app().drag.set(0);
         ReleaseCapture();
         if drag == DRAG_NOTE {
             note_release(
-                app.mouse,
+                app().mouse.get(),
                 keys,
-                dist(app.press_pixel, pixel) > (ui_px(6) as f64),
+                dist(app().press_pixel.get(), pixel) > (ui_px(6) as f64),
             );
             return;
         }
         if drag == DRAG_CAD {
             cad_release(
-                app.mouse,
+                app().mouse.get(),
                 keys,
-                dist(app.press_pixel, pixel) > (ui_px(6) as f64),
+                dist(app().press_pixel.get(), pixel) > (ui_px(6) as f64),
             );
             return;
         }
         if drag == DRAG_SITE {
-            if !app.sketch.is_null() && dist(app.press_pixel, pixel) > (ui_px(6) as f64) {
-                let n: i32 = count(app.sketch);
-                site_vertex(app.mouse, keys);
-                if count(app.sketch) > n && (app.variant == DRIVE || app.variant == SIDEWALK) {
+            if !app().sketch.get().is_null()
+                && dist(app().press_pixel.get(), pixel) > (ui_px(6) as f64)
+            {
+                let n: i32 = count(app().sketch.get());
+                site_vertex(app().mouse.get(), keys);
+                if count(app().sketch.get()) > n
+                    && (app().variant.get() == DRIVE || app().variant.get() == SIDEWALK)
+                {
                     sketch_key(13);
                 }
             }
@@ -4972,58 +5160,61 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         if drag == DRAG_RUN {
-            if app.press_moved {
-                run_click(app.mouse, keys);
+            if app().press_moved.get() {
+                run_click(app().mouse.get(), keys);
             }
             redraw();
             return;
         }
         if drag == DRAG_CONNECTION {
             wire_release(
-                app.mouse,
-                ((keys | app.press_keys) & 4u64) != 0u64 || (keydown(16) as i32) != 0,
-                app.handle == GRIP_CONNECT,
+                app().mouse.get(),
+                ((keys | app().press_keys.get()) & 4u64) != 0u64 || (keydown(16) as i32) != 0,
+                app().handle.get() == GRIP_CONNECT,
             );
-            app.handle = 0;
+            app().handle.set(0);
             return;
         }
-        if drag == 3 && (solar_drag(app.drag_nav) as i32) != 0 {
+        if drag == 3 && (solar_drag(app().drag_nav.get()) as i32) != 0 {
             nav_release();
             return;
         }
-        if drag == 3 && msg == 514u32 && dist(pixel, app.start) > (ui_px(4) as f64) {
+        if drag == 3 && msg == 514u32 && dist(pixel, app().start.get()) > (ui_px(4) as f64) {
             nav_release();
         }
         if (drag == 3
             && msg == 514u32
-            && app.view != PLAN_VIEW
-            && dist(pixel, app.start) <= (ui_px(4) as f64))
+            && app().view.get() != PLAN_VIEW
+            && dist(pixel, app().start.get()) <= (ui_px(4) as f64))
         {
             if nav_click(pixel.x as i32, pixel.y as i32) {
                 return;
             }
-            if app.variant >= EL_OUTLET && app.variant <= EL_ADD_LIGHT {
+            if app().variant.get() >= EL_OUTLET && app().variant.get() <= EL_ADD_LIGHT {
                 device_3d(pixel.x as i32, pixel.y as i32, false);
                 return;
             }
-            if camera_placement(app.tool) {
+            if camera_placement(app().tool.get()) {
                 model_place(pixel, false);
                 return;
             }
-            if (walker_view() as i32) != 0 && app.tool == SELECT_TOOL && app.variant == 0 {
+            if (walker_view() as i32) != 0
+                && app().tool.get() == SELECT_TOOL
+                && app().variant.get() == 0
+            {
                 if !device_3d(pixel.x as i32, pixel.y as i32, true) {
                     walker_lock();
                 }
                 return;
             }
-            if app.variant == MOLD_REPLACE {
+            if app().variant.get() == MOLD_REPLACE {
                 let mut hit: PaintHit = zeroed::<PaintHit>();
                 if view_surface(pixel.x as i32, pixel.y as i32, &raw mut hit) {
                     molding_hit(hit);
                 }
                 return;
             }
-            if app.tool == SELECT_TOOL && app.variant == 0 && !walker_view() {
+            if app().tool.get() == SELECT_TOOL && app().variant.get() == 0 && !walker_view() {
                 model_selection(
                     pixel.x as i32,
                     pixel.y as i32,
@@ -5032,43 +5223,54 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
                 return;
             }
         }
-        if drag == 1 && (app.marquee != 0 || app.edit_mode == ZOOM_REGION) {
-            if app.edit_mode == ZOOM_REGION {
-                let extent: V = sub(app.mouse, app.start);
+        if drag == 1 && (app().marquee.get() != 0 || app().edit_mode.get() == ZOOM_REGION) {
+            if app().edit_mode.get() == ZOOM_REGION {
+                let extent: V = sub(app().mouse.get(), app().start.get());
                 remember_zoom();
                 if fabs(extent.x) * tool_zoom() < 6.0f64 || fabs(extent.y) * tool_zoom() < 6.0f64 {
-                    app.zoom = clamp(app.zoom * 2.0f64, 0.002f64, 80.0f64);
-                    app.center = add(app.center, sub(app.mouse, world(pixel)));
+                    app()
+                        .zoom
+                        .set(clamp(app().zoom.get() * 2.0f64, 0.002f64, 80.0f64));
+                    app().center.set(add(
+                        app().center.get(),
+                        sub(app().mouse.get(), world(pixel)),
+                    ));
                 } else {
-                    app.center = mul(add(app.start, app.mouse), 0.5f64);
-                    app.zoom = clamp(
+                    app()
+                        .center
+                        .set(mul(add(app().start.get(), app().mouse.get()), 0.5f64));
+                    app().zoom.set(clamp(
                         fmin(
-                            (app.width as f64) / fabs(extent.x),
-                            (app.height as f64) / fabs(extent.y),
+                            (app().width.get() as f64) / fabs(extent.x),
+                            (app().height.get() as f64) / fabs(extent.y),
                         ),
                         0.002f64,
                         80.0f64,
-                    );
+                    ));
                 }
                 edit_mode(0);
-            } else if !app.press_moved {
-                let mut hit: *mut Json = pick(app.start);
+            } else if !app().press_moved.get() {
+                let mut hit: *mut Json = pick(app().start.get());
                 if hit.is_null() {
-                    hit = room_at_point(app.start);
+                    hit = room_at_point(app().start.get());
                 }
-                if app.marquee == 3 {
+                if app().marquee.get() == 3 {
                     select_one(hit);
-                } else if !hit.is_null() && (app.marquee == 2 || !selected(hit)) {
+                } else if !hit.is_null() && (app().marquee.get() == 2 || !selected(hit)) {
                     toggle_selection(hit);
                 }
             } else {
                 marquee_select(
-                    app.start,
-                    app.mouse,
-                    if app.marquee == 3 { 0 } else { app.marquee },
+                    app().start.get(),
+                    app().mouse.get(),
+                    if app().marquee.get() == 3 {
+                        0
+                    } else {
+                        app().marquee.get()
+                    },
                 );
             }
-            app.marquee = 0;
+            app().marquee.set(0);
             update_ui();
             redraw();
             return;
@@ -5080,8 +5282,8 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         if drag == 1 && (opening_tool() as i32) != 0 {
             if !place_candidate(opening_candidate(
                 null_mut::<Json>(),
-                app.start,
-                &raw mut app.end,
+                app().start.get(),
+                app().end.as_ptr(),
             )) {
                 notice(wide_ptr!(
                     "Choose a clear section of an unlocked wall long enough for this opening."
@@ -5091,201 +5293,213 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         if drag == 1 {
-            if t == SELECT_TOOL && !app.press_moved {
-                app.drag_copy = false;
-                if (app.handle >= DIM_LABEL_GRIP
-                    && app.handle < DIM_ROTATE_GRIP
-                    && (measure_click(app.start) as i32) != 0)
+            if t == SELECT_TOOL && !app().press_moved.get() {
+                app().drag_copy.set(false);
+                if (app().handle.get() >= DIM_LABEL_GRIP
+                    && app().handle.get() < DIM_ROTATE_GRIP
+                    && (measure_click(app().start.get()) as i32) != 0)
                 {
                     return;
                 }
                 redraw();
                 return;
             }
-            let end: V = app.end;
+            let end: V = app().end.get();
             if (((frame_tool() as i32) != 0
-                || app.variant == MOLD_LINE
-                || app.variant == MOLD_PATH)
-                && dist(pixel, app.press_pixel) < (ui_px(6) as f64))
+                || app().variant.get() == MOLD_LINE
+                || app().variant.get() == MOLD_PATH)
+                && dist(pixel, app().press_pixel.get()) < (ui_px(6) as f64))
             {
-                app.chain = true;
+                app().chain.set(true);
                 status();
                 redraw();
                 return;
             }
-            if app.variant == 0
-                && ((t == BEAM && dist(app.start, end) < 12.0f64)
+            if app().variant.get() == 0
+                && ((t == BEAM && dist(app().start.get(), end) < 12.0f64)
                     || (t == ROOM
-                        && (fabs(app.start.x - end.x) < 12.0f64
-                            || fabs(app.start.y - end.y) < 12.0f64)))
+                        && (fabs(app().start.get().x - end.x) < 12.0f64
+                            || fabs(app().start.get().y - end.y) < 12.0f64)))
             {
-                app.chain = true;
+                app().chain.set(true);
                 status();
                 redraw();
                 return;
             }
-            if app.sketch_done.is_none()
+            if app().sketch_done.get().is_none()
                 && t != SELECT_TOOL
                 && t != STAIR
-                && dist(app.start, end) < 0.5f64
-                && (app.variant < COUNTER_DRAW || app.variant > SPLASH_DRAW)
-                && app.variant != WALL_REGION
-                && app.variant != SKY_LIGHT
-                && app.variant != ROOF_HOLE
-                && app.variant != ROOF_PLANE
-                && app.variant != CEILING_PLANE
-                && app.variant != GABLE_LINE
-                && !site_shape_tool(app.variant)
-                && app.variant != LINE_TOOL
-                && app.variant != CAD_ARROW
-                && app.variant != CAD_GUIDE
-                && app.variant != ARC_TOOL
-                && app.variant != CAM_WALL
-                && !note_body(app.variant)
-                && !dim_tool(app.variant)
+                && dist(app().start.get(), end) < 0.5f64
+                && (app().variant.get() < COUNTER_DRAW || app().variant.get() > SPLASH_DRAW)
+                && app().variant.get() != WALL_REGION
+                && app().variant.get() != SKY_LIGHT
+                && app().variant.get() != ROOF_HOLE
+                && app().variant.get() != ROOF_PLANE
+                && app().variant.get() != CEILING_PLANE
+                && app().variant.get() != GABLE_LINE
+                && !site_shape_tool(app().variant.get())
+                && app().variant.get() != LINE_TOOL
+                && app().variant.get() != CAD_ARROW
+                && app().variant.get() != CAD_GUIDE
+                && app().variant.get() != ARC_TOOL
+                && app().variant.get() != CAM_WALL
+                && !note_body(app().variant.get())
+                && !dim_tool(app().variant.get())
             {
-                select_one(pick(app.mouse));
+                select_one(pick(app().mouse.get()));
                 update_ui();
             } else {
-                finish_line(app.start, end);
+                finish_line(app().start.get(), end);
             }
-            app.alternate_camera = false;
-            app.chain = false;
-            app.start = {
+            app().alternate_camera.set(false);
+            app().chain.set(false);
+            app().start.set({
                 let value = end;
-                app.end = value;
+                app().end.set(value);
                 value
-            };
-            app.typed[0] = 0 as i8;
+            });
+            app().clear_typed();
         }
         redraw();
         return;
     }
     SetFocus(h);
-    app.last = pixel;
-    if ((t == BEAM && app.variant == 0)
+    app().last.set(pixel);
+    if ((t == BEAM && app().variant.get() == 0)
         || (frame_tool() as i32) != 0
-        || app.variant == MOLD_LINE
-        || app.variant == MOLD_PATH)
-        && app.view == PLAN_VIEW
-        && (app.chain as i32) != 0
+        || app().variant.get() == MOLD_LINE
+        || app().variant.get() == MOLD_PATH)
+        && app().view.get() == PLAN_VIEW
+        && (app().chain.get() as i32) != 0
         && msg == 513u32
     {
-        pointer_motion(app.mouse, keys);
-        app.chain = false;
-        app.typed[0] = 0 as i8;
-        finish_line(app.start, app.end);
+        pointer_motion(app().mouse.get(), keys);
+        app().chain.set(false);
+        app().clear_typed();
+        finish_line(app().start.get(), app().end.get());
         status();
         redraw();
         return;
     }
     if t == ROOM
-        && app.variant == 0
-        && app.view == PLAN_VIEW
-        && (app.chain as i32) != 0
+        && app().variant.get() == 0
+        && app().view.get() == PLAN_VIEW
+        && (app().chain.get() as i32) != 0
         && msg == 513u32
     {
-        let a: V = app.start;
-        let b: V = snap(app.mouse, false);
-        app.chain = false;
+        let a: V = app().start.get();
+        let b: V = snap(app().mouse.get(), false);
+        app().chain.set(false);
         if fabs(a.x - b.x) >= 12.0f64 && fabs(a.y - b.y) >= 12.0f64 {
             finish_line(a, b);
         }
         redraw();
         return;
     }
-    if msg == 513u32 && app.edit_mode == 0 && app.view == PLAN_VIEW && (end_selection() as i32) != 0
+    if msg == 513u32
+        && app().edit_mode.get() == 0
+        && app().view.get() == PLAN_VIEW
+        && (end_selection() as i32) != 0
     {
         return;
     }
-    if msg == 513u32 && app.edit_mode != 0 {
-        if edit_click(app.mouse) {
+    if msg == 513u32 && app().edit_mode.get() != 0 {
+        if edit_click(app().mouse.get()) {
             return;
         }
-        if app.edit_mode == PAN_TOOL || app.edit_mode == ZOOM_REGION {
+        if app().edit_mode.get() == PAN_TOOL || app().edit_mode.get() == ZOOM_REGION {
             remember_zoom();
-            app.drag = if app.edit_mode == PAN_TOOL { 2 } else { 1 };
-            app.start = {
-                let value = app.mouse;
-                app.end = value;
+            app().drag.set(if app().edit_mode.get() == PAN_TOOL {
+                2
+            } else {
+                1
+            });
+            app().start.set({
+                let value = app().mouse.get();
+                app().end.set(value);
                 value
-            };
+            });
             SetCapture(h);
             return;
         }
     }
     if t == PAINT_TOOL && msg == 513u32 {
-        if app.view != PLAN_VIEW {
+        if app().view.get() != PLAN_VIEW {
             paint_model_hit(pixel.x as i32, pixel.y as i32);
         } else {
-            paint_click(app.mouse);
+            paint_click(app().mouse.get());
         }
         return;
     }
-    if msg == 519u32 || app.view != PLAN_VIEW {
-        if msg == 515u32 && !walker_view() && app.tool == SELECT_TOOL && app.variant == 0 {
+    if msg == 519u32 || app().view.get() != PLAN_VIEW {
+        if msg == 515u32
+            && !walker_view()
+            && app().tool.get() == SELECT_TOOL
+            && app().variant.get() == 0
+        {
             if model_selection(pixel.x as i32, pixel.y as i32, false) {
                 properties(SPEC);
             }
             return;
         }
-        if app.view == PLAN_VIEW {
+        if app().view.get() == PLAN_VIEW {
             remember_zoom();
         }
-        if app.view != PLAN_VIEW {
+        if app().view.get() != PLAN_VIEW {
             nav_press(msg);
-            app.start = pixel;
+            app().start.set(pixel);
         }
-        app.drag = if msg == 519u32 { 2 } else { 3 };
+        app().drag.set(if msg == 519u32 { 2 } else { 3 });
         SetCapture(h);
         return;
     }
     if note_sketch() {
-        if msg == 515u32 && app.variant == NOTE_LEADER && !app.sketch.is_null() {
-            note_press(app.mouse, keys);
+        if msg == 515u32 && app().variant.get() == NOTE_LEADER && !app().sketch.get().is_null() {
+            note_press(app().mouse.get(), keys);
         } else if msg == 515u32 {
             sketch_key(13);
         } else if msg == 513u32 {
-            note_press(app.mouse, keys);
+            note_press(app().mouse.get(), keys);
         }
         return;
     }
-    if note_body(app.variant) {
+    if note_body(app().variant.get()) {
         if (msg == 513u32
-            || (msg == 515u32 && !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null()))
-            && !note_click(app.mouse)
+            || (msg == 515u32
+                && !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()))
+            && !note_click(app().mouse.get())
         {
-            app.start = {
-                let value = pt(app.tool_options, c"from".as_ptr().cast_mut());
-                app.end = value;
+            app().start.set({
+                let value = pt(app().tool_options.get(), c"from".as_ptr().cast_mut());
+                app().end.set(value);
                 value
-            };
+            });
             select_one(null_mut::<Json>());
-            app.drag = 1;
+            app().drag.set(1);
             SetCapture(h);
             redraw();
         }
         return;
     }
-    if dim_tool(app.variant) {
-        if msg == 513u32 && !dim_click(app.mouse) {
-            app.start = {
-                let value = pt(app.tool_options, c"press".as_ptr().cast_mut());
-                app.end = value;
+    if dim_tool(app().variant.get()) {
+        if msg == 513u32 && !dim_click(app().mouse.get()) {
+            app().start.set({
+                let value = pt(app().tool_options.get(), c"press".as_ptr().cast_mut());
+                app().end.set(value);
                 value
-            };
+            });
             select_one(null_mut::<Json>());
-            app.drag = 1;
+            app().drag.set(1);
             SetCapture(h);
             redraw();
         }
         return;
     }
     if cad_drawing() {
-        if msg == 515u32 && app.variant != ARC_TOOL {
+        if msg == 515u32 && app().variant.get() != ARC_TOOL {
             cad_finish();
         } else if msg == 513u32 {
-            cad_press(app.mouse, keys);
+            cad_press(app().mouse.get(), keys);
         }
         return;
     }
@@ -5294,10 +5508,10 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             cancel_drag();
             status();
         } else if msg == 513u32 {
-            let first: bool = app.sketch.is_null();
-            run_click(app.mouse, keys);
-            if (first as i32) != 0 && !app.sketch.is_null() {
-                app.drag = DRAG_RUN;
+            let first: bool = app().sketch.get().is_null();
+            run_click(app().mouse.get(), keys);
+            if (first as i32) != 0 && !app().sketch.get().is_null() {
+                app().drag.set(DRAG_RUN);
                 SetCapture(h);
             }
         }
@@ -5307,9 +5521,9 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         if msg == 515u32 {
             sketch_key(13);
         } else if msg == 513u32 {
-            site_vertex(app.mouse, keys);
-            if !app.sketch.is_null() {
-                app.drag = DRAG_SITE;
+            site_vertex(app().mouse.get(), keys);
+            if !app().sketch.get().is_null() {
+                app().drag.set(DRAG_SITE);
                 SetCapture(h);
             }
         }
@@ -5317,36 +5531,38 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         redraw();
         return;
     }
-    if app.sketch_done.is_some() && !app.sketch.is_null() {
+    if app().sketch_done.get().is_some() && !app().sketch.get().is_null() {
         if msg == 515u32 || msg == 516u32 {
             sketch_key(13);
             return;
         }
         if msg == 513u32 {
-            sketch_point(snap(app.mouse, true));
+            sketch_point(snap(app().mouse.get(), true));
             return;
         }
     }
-    if app.variant == GABLE_LINE && msg == 513u32 {
-        app.drag_ctrl = (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0;
+    if app().variant.get() == GABLE_LINE && msg == 513u32 {
+        app()
+            .drag_ctrl
+            .set((keys & 8u64) != 0u64 || (keydown(17) as i32) != 0);
     }
-    if app.variant != 0
+    if app().variant.get() != 0
         && msg == 513u32
         && (extra_click(
             if (plane_pending() as i32) != 0
-                || app.variant == DORMER
-                || app.variant == FLOAT_DORMER
-                || app.variant == FRAME_REF
+                || app().variant.get() == DORMER
+                || app().variant.get() == FLOAT_DORMER
+                || app().variant.get() == FRAME_REF
             {
                 snap_position(
-                    app.mouse,
+                    app().mouse.get(),
                     false,
                     (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0,
                     keydown(83),
                     false,
                 )
             } else {
-                app.mouse
+                app().mouse.get()
             },
         ) as i32)
             != 0
@@ -5355,47 +5571,54 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
     }
     if t == WALK_PATH {
         if msg == 513u32 {
-            pointer_motion(app.mouse, keys);
-            let n: i32 = count(get(app.draft_path, c"points".as_ptr().cast_mut()));
+            pointer_motion(app().mouse.get(), keys);
+            let n: i32 = count(get(app().draft_path.get(), c"points".as_ptr().cast_mut()));
             if n == 0
-                || !app.walk_click_valid
-                || dist(app.mouse, app.last_walk_click) * tool_zoom() >= 8.0f64
+                || !app().walk_click_valid.get()
+                || dist(app().mouse.get(), app().last_walk_click.get()) * tool_zoom() >= 8.0f64
             {
-                walk_click(app.end);
-                if count(get(app.draft_path, c"points".as_ptr().cast_mut())) > n {
-                    app.last_walk_click = app.mouse;
-                    app.walk_click_valid = true;
+                walk_click(app().end.get());
+                if count(get(app().draft_path.get(), c"points".as_ptr().cast_mut())) > n {
+                    app().last_walk_click.set(app().mouse.get());
+                    app().walk_click_valid.set(true);
                 }
             }
-        } else if msg == 515u32 && count(get(app.draft_path, c"points".as_ptr().cast_mut())) >= 2 {
+        } else if msg == 515u32
+            && count(get(app().draft_path.get(), c"points".as_ptr().cast_mut())) >= 2
+        {
             media_command(WALK_PATH);
         }
         return;
     }
     if msg == 515u32 {
         if wall_gesture() {
-            if (app.chain as i32) != 0 || (app.suppress_double as i32) != 0 {
+            if (app().chain.get() as i32) != 0 || (app().suppress_double.get() as i32) != 0 {
                 cancel_drag();
                 return;
             }
-            app.double_wall = true;
+            app().double_wall.set(true);
             msg = 513u32;
         } else {
             cancel_drag();
-            select_one(pick_frame_member(app.mouse, pick(app.mouse)));
+            select_one(pick_frame_member(
+                app().mouse.get(),
+                pick(app().mouse.get()),
+            ));
             if (is(
-                app.sel,
+                app().sel.get(),
                 c"kind".as_ptr().cast_mut(),
                 c"text".as_ptr().cast_mut(),
             ) as i32)
                 != 0
-                && (note_inline(app.sel) as i32) != 0
+                && (note_inline(app().sel.get()) as i32) != 0
             {
                 return;
             }
-            if (app.sel.is_null()
-                && (room_specification(null_mut::<Json>(), room_at(&raw mut app.faces, app.mouse))
-                    as i32)
+            if (app().sel.get().is_null()
+                && (room_specification(
+                    null_mut::<Json>(),
+                    room_at(app().faces.as_ptr(), app().mouse.get()),
+                ) as i32)
                     != 0)
             {
                 return;
@@ -5405,7 +5628,8 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         }
     }
     if opening_tool() {
-        let c: OpeningPlacement = opening_candidate(null_mut::<Json>(), app.mouse, null_mut::<V>());
+        let c: OpeningPlacement =
+            opening_candidate(null_mut::<Json>(), app().mouse.get(), null_mut::<V>());
         if c.wall.is_null() {
             return;
         }
@@ -5418,66 +5642,66 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         drop(c.draft);
-        app.start = {
-            let value = app.mouse;
-            app.end = value;
+        app().start.set({
+            let value = app().mouse.get();
+            app().end.set(value);
             value
-        };
-        app.snap_active = false;
-        app.drag = 1;
+        });
+        app().snap_active.set(false);
+        app().drag.set(1);
         SetCapture(h);
         redraw();
         return;
     }
     if t == WIRE {
-        app.handle = 0;
+        app().handle.set(0);
         wire_click(
-            app.mouse,
+            app().mouse.get(),
             (keys & 4u64) != 0u64 || (keydown(16) as i32) != 0,
         );
-        if !app.wire_press.is_null() {
-            app.drag = DRAG_CONNECTION;
+        if !app().wire_press.get().is_null() {
+            app().drag.set(DRAG_CONNECTION);
             SetCapture(h);
         }
         return;
     }
     if t == PLACE || t == PAINT_TOOL || t == TEXT_TOOL || t == BREAK_TOOL || t == SITE_POINT {
-        place_at(app.mouse);
+        place_at(app().mouse.get());
         return;
     }
-    app.handle = 0;
+    app().handle.set(0);
     if t == SELECT_TOOL {
-        let mut hit: *mut Json = pick(app.mouse);
-        app.last_click = app.mouse;
-        app.have_click = true;
+        let mut hit: *mut Json = pick(app().mouse.get());
+        app().last_click.set(app().mouse.get());
+        app().have_click.set(true);
         let mut grips: PlanGrips = plan_grips();
-        let mut special: i32 = grip_hit(&raw mut grips, app.mouse);
+        let mut special: i32 = grip_hit(&raw mut grips, app().mouse.get());
         if special == 0 && selection_count() == 1 {
-            special = dim_grip(app.sel, app.mouse);
+            special = dim_grip(app().sel.get(), app().mouse.get());
         }
         if special == 0 && selection_count() == 1 {
-            special = ring_grip(editable_ring(app.sel), app.mouse);
+            special = ring_grip(editable_ring(app().sel.get()), app().mouse.get());
         }
         if special == GRIP_CONNECT {
             reset_wiring();
-            app.wire_first = {
+            app().wire_first.set({
                 let value = {
-                    let value = app.sel;
-                    app.wire = value;
+                    let value = app().sel.get();
+                    app().wire.set(value);
                     value
                 };
-                app.wire_press = value;
+                app().wire_press.set(value);
                 value
-            };
-            app.handle = GRIP_CONNECT;
-            app.drag = DRAG_CONNECTION;
+            });
+            app().handle.set(GRIP_CONNECT);
+            app().drag.set(DRAG_CONNECTION);
             SetCapture(h);
             redraw();
             return;
         }
         if special == GRIP_CURVE_A || special == GRIP_CURVE_B {
             let mut c: CurveChain = CurveChain::default();
-            if !curve_chain(plan(), app.sel, &raw mut c) {
+            if !curve_chain(plan(), app().sel.get(), &raw mut c) {
                 return;
             }
             let last: bool = special == GRIP_CURVE_B;
@@ -5490,72 +5714,74 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             };
         }
         if special == 0 && (keys & ((4 | 8) as u64)) != 0 {
-            app.marquee = if (keys & 8u64) != 0 { 2 } else { 1 };
-            app.drag = 1;
-            app.start = {
-                let value = app.mouse;
-                app.end = value;
+            app().marquee.set(if (keys & 8u64) != 0 { 2 } else { 1 });
+            app().drag.set(1);
+            app().start.set({
+                let value = app().mouse.get();
+                app().end.set(value);
                 value
-            };
+            });
             SetCapture(h);
             return;
         }
-        if app.copy_mode != 0 && ((selected(hit) as i32) != 0 || special == GRIP_MOVE) {
-            app.drag_copy = true;
-            app.start = {
-                let value = app.mouse;
-                app.end = value;
+        if app().copy_mode.get() != 0 && ((selected(hit) as i32) != 0 || special == GRIP_MOVE) {
+            app().drag_copy.set(true);
+            app().start.set({
+                let value = app().mouse.get();
+                app().end.set(value);
                 value
-            };
-            app.drag = 1;
+            });
+            app().drag.set(1);
             SetCapture(h);
             redraw();
             return;
         }
         let on_object: bool = !hit.is_null()
-            && hit == app.sel
+            && hit == app().sel.get()
             && strcmp(entity_group(plan(), hit), c"objects".as_ptr().cast_mut()) == 0;
-        if special == 0 && !on_object && (measure_click(app.mouse) as i32) != 0 {
+        if special == 0 && !on_object && (measure_click(app().mouse.get()) as i32) != 0 {
             return;
         }
-        app.handle = special;
-        let mut grip_a: V = pt(app.sel, c"a".as_ptr().cast_mut());
-        let mut grip_b: V = pt(app.sel, c"b".as_ptr().cast_mut());
-        if app.handle == 0
-            && !app.dim_extensions
+        app().handle.set(special);
+        let mut grip_a: V = pt(app().sel.get(), c"a".as_ptr().cast_mut());
+        let mut grip_b: V = pt(app().sel.get(), c"b".as_ptr().cast_mut());
+        if app().handle.get() == 0
+            && !app().dim_extensions.get()
             && selection_count() == 1
-            && (!get(app.sel, c"a".as_ptr().cast_mut()).is_null()
-                || (frame_endpoints(app.sel, &raw mut grip_a, &raw mut grip_b) as i32) != 0)
+            && (!get(app().sel.get(), c"a".as_ptr().cast_mut()).is_null()
+                || (frame_endpoints(app().sel.get(), &raw mut grip_a, &raw mut grip_b) as i32) != 0)
         {
-            if (dist(app.mouse, grip_a) * tool_zoom() < ((handle_radius() + 4) as f64)) {
-                app.handle = 1;
-            } else if (dist(app.mouse, grip_b) * tool_zoom() < ((handle_radius() + 4) as f64)) {
-                app.handle = 2;
+            if (dist(app().mouse.get(), grip_a) * tool_zoom() < ((handle_radius() + 4) as f64)) {
+                app().handle.set(1);
+            } else if (dist(app().mouse.get(), grip_b) * tool_zoom()
+                < ((handle_radius() + 4) as f64))
+            {
+                app().handle.set(2);
             }
         }
-        if app.handle == 0 && (!selected(hit) || selection_count() == 1) {
-            hit = pick_frame_member(app.mouse, hit);
+        if app().handle.get() == 0 && (!selected(hit) || selection_count() == 1) {
+            hit = pick_frame_member(app().mouse.get(), hit);
         }
-        if app.handle == 0 && (selection_count() <= 1 || !selected(hit)) && !hit.is_null() {
-            let corner: i32 = near_corner(&raw mut hit, app.mouse);
+        if app().handle.get() == 0 && (selection_count() <= 1 || !selected(hit)) && !hit.is_null() {
+            let corner: i32 = near_corner(&raw mut hit, app().mouse.get());
             if corner != 0 {
                 select_one(hit);
-                app.handle = corner;
+                app().handle.set(corner);
             }
         }
-        if app.handle == 0
+        if app().handle.get() == 0
             && (hit.is_null()
                 || (strcmp(entity_group(plan(), hit), c"roomTags".as_ptr().cast_mut()) == 0
-                    && !room_label_hit(hit, app.mouse)))
+                    && !room_label_hit(hit, app().mouse.get())))
         {
-            app.marquee = 3;
-        } else if app.handle == 0 && (!selected(hit) || selection_count() == 1) {
+            app().marquee.set(3);
+        } else if app().handle.get() == 0 && (!selected(hit) || selection_count() == 1) {
             select_one(hit);
         }
-        if app.handle == 0 && !get(hit, c"curve".as_ptr().cast_mut()).is_null() {
+        if app().handle.get() == 0 && !get(hit, c"curve".as_ptr().cast_mut()).is_null() {
             select_curve(hit);
         }
-        if app.handle == 0
+        if app().handle.get() == 0
             && !hit.is_null()
             && hit == get(plan(), c"foundation".as_ptr().cast_mut())
             && selection_count() == 1
@@ -5564,49 +5790,51 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             redraw();
             return;
         }
-        if selection_count() == 1 && !get(app.sel, c"speed".as_ptr().cast_mut()).is_null() {
-            let pts: *mut Json = get(app.sel, c"points".as_ptr().cast_mut());
+        if selection_count() == 1 && !get(app().sel.get(), c"speed".as_ptr().cast_mut()).is_null() {
+            let pts: *mut Json = get(app().sel.get(), c"points".as_ptr().cast_mut());
             let mut best: f64 = f64::INFINITY;
             {
                 let mut i: i32 = 0;
                 while i < count(pts) {
                     {
-                        let gap: f64 = dist(xy(at(pts, i)), app.mouse);
+                        let gap: f64 = dist(xy(at(pts, i)), app().mouse.get());
                         if gap < best {
                             best = gap;
-                            app.picked_frame = i;
+                            app().picked_frame.set(i);
                         }
                     }
                     i += 1;
                 }
             }
         }
-        app.start = app.mouse;
+        app().start.set(app().mouse.get());
         update_ui();
         redraw();
     } else if wall_gesture() {
         start_wall_press(false);
-    } else if app.variant == WALL_REGION {
-        app.snap_active = false;
-        app.start = app.mouse;
+    } else if app().variant.get() == WALL_REGION {
+        app().snap_active.set(false);
+        app().start.set(app().mouse.get());
         select_one(null_mut::<Json>());
     } else {
         if t == STAIR {
-            app.drag_ctrl = (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0;
+            app()
+                .drag_ctrl
+                .set((keys & 8u64) != 0u64 || (keydown(17) as i32) != 0);
         }
-        app.start = snap_position(
-            app.mouse,
+        app().start.set(snap_position(
+            app().mouse.get(),
             false,
             (keys & 8u64) != 0 || (keydown(17) as i32) != 0,
             keydown(83),
             (keys & 4u64) != 0 || (keydown(16) as i32) != 0,
-        );
+        ));
         select_one(null_mut::<Json>());
     }
     if !wall_gesture() {
-        app.end = app.start;
+        app().end.set(app().start.get());
     }
-    app.drag = 1;
+    app().drag.set(1);
     SetCapture(h);
     redraw();
 }

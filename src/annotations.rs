@@ -34,7 +34,7 @@ unsafe extern "C" fn note_keys(
 ) -> i64 {
     data;
     if msg == 130u32 {
-        RemoveWindowSubclass(h, note_keys as *mut c_void, subclass);
+        RemoveWindowSubclass(h, note_keys, subclass);
     }
     if msg == 256u32 && (keydown(17) as i32) != 0 {
         if wp == 13u64 {
@@ -268,7 +268,7 @@ unsafe fn overlay_position(h: *mut c_void, o: *mut Json) {
         x: clamp(p.x, -1000000.0f64, 1000000.0f64) as i32,
         y: clamp(p.y, -1000000.0f64, 1000000.0f64) as i32,
     };
-    ClientToScreen(app.canvas, &raw mut origin);
+    ClientToScreen(app().canvas.get(), &raw mut origin);
     let mut rect: tagRECT = tagRECT::default();
     let mut edit: tagRECT = tagRECT::default();
     GetWindowRect(h, &raw mut rect);
@@ -568,9 +568,9 @@ unsafe extern "C" fn inline_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             return 1i64;
         }
         SendMessageW(input, 197u32, (NOTE_MAX_TEXT * 2) as u64, 0i64);
-        SetWindowSubclass(input, note_keys as *mut c_void, 1u64, 0u64);
+        SetWindowSubclass(input, note_keys, 1u64, 0u64);
         editor_font(h, ed);
-        if ((*ed).overlay as i32) != 0 && !app.canvas.is_null() {
+        if ((*ed).overlay as i32) != 0 && !app().canvas.get().is_null() {
             overlay_position(h, o);
         }
         SetFocus(input);
@@ -664,9 +664,13 @@ pub unsafe extern "C" fn edit_note_text(owner: *mut c_void, o: *mut Json, in_pla
         ..Default::default()
     };
     let result: i64 = native_dialog(
-        app.instance,
+        app().instance.get(),
         (208u16 as u64) as *mut u16,
-        if !owner.is_null() { owner } else { app.main },
+        if !owner.is_null() {
+            owner
+        } else {
+            app().main.get()
+        },
         inline_dialog,
         &raw mut ed as i64,
     );
@@ -2032,7 +2036,7 @@ unsafe fn edit_macro(h: *mut c_void, m: *mut MacroManager, cmd: i32) {
         );
     }
     let result: i64 = native_dialog(
-        app.instance,
+        app().instance.get(),
         (232u16 as u64) as *mut u16,
         h,
         macro_edit,
@@ -2125,9 +2129,9 @@ unsafe fn manage_macros() {
         ..Default::default()
     };
     if native_dialog(
-        app.instance,
+        app().instance.get(),
         (231u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         macro_dialog,
         &raw mut m as i64,
     ) == 1i64
@@ -2295,9 +2299,9 @@ unsafe fn style_name(list: *mut Json, entry: *mut Json, base: *mut i8, duplicate
 
 unsafe fn remember_note_entry(key: *mut i8, value: *mut i8) {
     if ((*value as i32) != 0 && strlen(value) <= 256usize) {
-        setstr(app.prefs, key, value);
+        setstr(app().prefs.get(), key, value);
     } else {
-        unset(app.prefs, key);
+        unset(app().prefs.get(), key);
     }
 }
 
@@ -2357,7 +2361,7 @@ unsafe fn note_manager(cmd: i32) {
                         },
                     ),
                 );
-                if is(app.prefs, pref, id(entry)) {
+                if is(app().prefs.get(), pref, id(entry)) {
                     initial = i + 1;
                 }
             }
@@ -2389,7 +2393,10 @@ unsafe fn note_manager(cmd: i32) {
         wide_ptr!("Edit"),
     );
     if (style as i32) != 0 && choice == copy_index + 1 {
-        let standard: *mut Json = property(app.lib.data, c"annotation.styles".as_ptr().cast_mut());
+        let standard: *mut Json = property(
+            scene_library().data,
+            c"annotation.styles".as_ptr().cast_mut(),
+        );
         let result: *mut Json = copy(standard);
         {
             let mut j: i32 = 0;
@@ -2909,18 +2916,8 @@ unsafe fn text_search(h: *mut c_void, s: *mut FindPlanText) {
                     wide_ptr!("%d"),
                     (*m).occurrences,
                 );
-                let mut cells: [*mut u16; 5] = [
-                    &raw mut value as *mut u16,
-                    &raw mut group as *mut u16,
-                    &raw mut field as *mut u16,
-                    &raw mut floor0 as *mut u16,
-                    &raw mut hits as *mut u16,
-                ];
-                report_row(
-                    grid,
-                    &raw mut cells as *mut *mut u16,
-                    ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32),
-                );
+                let cells: [&[u16]; 5] = [&value, &group, &field, &floor0, &hits];
+                insert_report_row(grid, cells);
             }
             k += 1;
         }
@@ -2985,20 +2982,15 @@ unsafe extern "C" fn search_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             0u64,
             ((32 | 65536) | 16384) as i64,
         ) as u32);
-        let mut titles: [*mut u16; 5] = [
-            wide_ptr!("Text"),
-            wide_ptr!("Object"),
-            wide_ptr!("Field"),
-            wide_ptr!("Floor"),
-            wide_ptr!("Hits"),
+        let titles: [&[u16]; 5] = [
+            wide_str!("Text"),
+            wide_str!("Object"),
+            wide_str!("Field"),
+            wide_str!("Floor"),
+            wide_str!("Hits"),
         ];
-        let mut weights: [i32; 5] = [46, 16, 14, 17, 7];
-        fit_report_columns(
-            grid,
-            &raw mut titles as *mut *mut u16,
-            &raw mut weights as *mut i32,
-            ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32),
-        );
+        let weights: [i32; 5] = [46, 16, 14, 17, 7];
+        list_columns(grid, titles, weights);
         CheckDlgButton(h, 16, 1u32);
         SendDlgItemMessageW(h, 11, 197u32, 1024u64, 0i64);
         SendDlgItemMessageW(h, 12, 197u32, 1024u64, 0i64);
@@ -3036,7 +3028,7 @@ unsafe extern "C" fn search_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     }
     if cmd == 11 && ((((wp >> 16) & 65535u64) as u16) as i32) == 768 {
         (*s).pending = true;
-        if SetTimer(h, 1u64, 150u32, null_mut::<c_void>()) == 0 {
+        if SetTimer(h, 1u64, 150u32, None) == 0 {
             text_search(h, s);
         } else {
             search_enabled(h, s);
@@ -3099,9 +3091,9 @@ unsafe fn find_dialog() {
         ..Default::default()
     };
     if native_dialog(
-        app.instance,
+        app().instance.get(),
         (233u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         search_dialog,
         &raw mut s as i64,
     ) == 1i64
@@ -3118,7 +3110,7 @@ unsafe fn find_dialog() {
                 let mut i: i32 = 0;
                 'cycle1: while i < count(levels) {
                     if (is(s.pick, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32) != 0
-                        && i != app.level
+                        && i != app().level.get()
                     {
                         change_floor(i);
                         break 'cycle1;
@@ -3306,16 +3298,16 @@ unsafe fn finish_note(o: *mut Json, dialog: bool, inline0: bool) {
 }
 
 unsafe extern "C" fn finish_note_sketch(pts: *mut Json) {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     let a: V = xy(at(pts, 0));
     let b: V = xy(at(pts, count(pts) - 1));
-    let attach: bool =
-        cmd == ARROW && (*text(app.tool_options, c"attach".as_ptr().cast_mut()) as i32) != 0;
+    let attach: bool = cmd == ARROW
+        && (*text(app().tool_options.get(), c"attach".as_ptr().cast_mut()) as i32) != 0;
     if cmd == NOTE_ADD_LEADER || (attach as i32) != 0 {
         let o: *mut Json = find_id(
             get(plan(), c"annotations".as_ptr().cast_mut()),
             text(
-                app.tool_options,
+                app().tool_options.get(),
                 if (attach as i32) != 0 {
                     c"attach".as_ptr().cast_mut()
                 } else {
@@ -3323,7 +3315,7 @@ unsafe extern "C" fn finish_note_sketch(pts: *mut Json) {
                 },
             ),
         );
-        unset(app.tool_options, c"attach".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"attach".as_ptr().cast_mut());
         if o.is_null()
             || !is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut())
             || (item_locked(o) as i32) != 0
@@ -3383,21 +3375,22 @@ unsafe extern "C" fn finish_note_sketch(pts: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn note_sketch() -> bool {
-    return app
+    return app()
         .sketch_done
+        .get()
         .is_some_and(|done| std::ptr::fn_addr_eq(done, finish_note_sketch as SketchDone));
 }
 
 unsafe fn note_grid(raw: V, keys: u64) -> V {
     if (keys & 8u64) != 0
         || (keydown(17) as i32) != 0
-        || !option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true)
+        || !option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true)
     {
         return raw;
     }
     let grid: f64 = clamp(
         number(
-            app.prefs,
+            app().prefs.get(),
             c"grid".as_ptr().cast_mut(),
             if units(plan()) >= MM {
                 (10.0f64 / 25.4f64)
@@ -3416,67 +3409,78 @@ unsafe fn note_grid(raw: V, keys: u64) -> V {
 
 #[no_mangle]
 pub unsafe extern "C" fn note_motion(raw: V, keys: u64) {
-    let cmd: i32 = app.variant;
-    app.snap_active = false;
+    let cmd: i32 = app().variant.get();
+    app().snap_active.set(false);
     if cmd == NOTE_CLOUD
         || cmd == NOTE_RICH
         || cmd == NOTE_LIST
         || cmd == TEXT_TOOL
-        || ((cmd == NOTE_CALLOUT || cmd == NOTE_FLAG) && app.drag == 1)
+        || ((cmd == NOTE_CALLOUT || cmd == NOTE_FLAG) && app().drag.get() == 1)
         || cmd == NOTE_LABEL
     {
-        app.end = note_grid(raw, keys);
+        app().end.set(note_grid(raw, keys));
     } else if cmd == NOTE_NORTH {
-        app.drag_shift = (keys & 4u64) != 0u64 || (keydown(16) as i32) != 0;
-        app.end = if !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null() || app.drag == 1 {
-            raw
-        } else {
-            note_grid(raw, keys)
-        };
+        app()
+            .drag_shift
+            .set((keys & 4u64) != 0u64 || (keydown(16) as i32) != 0);
+        app().end.set(
+            if !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()
+                || app().drag.get() == 1
+            {
+                raw
+            } else {
+                note_grid(raw, keys)
+            },
+        );
     } else {
-        app.end = snap_position(
+        app().end.set(snap_position(
             raw,
-            ((note_sketch() as i32) != 0 && app.sketch != (null_mut::<c_void>() as *mut Json)),
+            ((note_sketch() as i32) != 0
+                && app().sketch.get() != (null_mut::<c_void>() as *mut Json)),
             (keys & 8u64) != 0 || (keydown(17) as i32) != 0,
             keydown(83),
             (keys & 4u64) != 0 || (keydown(16) as i32) != 0,
-        );
+        ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn note_press(raw: V, keys: u64) {
-    let n: i32 = count(app.sketch);
+    let n: i32 = count(app().sketch.get());
     note_motion(raw, keys);
-    if app.variant == NOTE_LEADER && n != 0 {
-        let last: V = xy(at(app.sketch, n - 1));
-        if dist(last, app.end) * fmax(0.05f64, tool_zoom()) >= 6.0f64 {
-            sketch_point(app.end);
+    if app().variant.get() == NOTE_LEADER && n != 0 {
+        let last: V = xy(at(app().sketch.get(), n - 1));
+        if dist(last, app().end.get()) * fmax(0.05f64, tool_zoom()) >= 6.0f64 {
+            sketch_point(app().end.get());
         } else if n == 1 {
-            push(app.sketch, point(last));
+            push(app().sketch.get(), point(last));
         }
         sketch_key(13);
         return;
     }
-    if n == 0 && app.variant == ARROW {
-        unset(app.tool_options, c"attach".as_ptr().cast_mut());
+    if n == 0 && app().variant.get() == ARROW {
+        unset(app().tool_options.get(), c"attach".as_ptr().cast_mut());
         let o: *mut Json = pick(raw);
         if (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32) != 0
             && (movable_note(o) as i32) != 0
             && !item_locked(o)
         {
             let mut box_: NoteBox = note_box(plan(), o);
-            app.end = note_leader(&raw mut box_, raw);
+            app().end.set(note_leader(&raw mut box_, raw));
             free_note_box(&raw mut box_);
-            setstr(app.tool_options, c"attach".as_ptr().cast_mut(), id(o));
+            setstr(
+                app().tool_options.get(),
+                c"attach".as_ptr().cast_mut(),
+                id(o),
+            );
         }
     }
-    if n == 0 || dist(xy(at(app.sketch, n - 1)), app.end) > 0.5f64 {
-        sketch_point(app.end);
+    if n == 0 || dist(xy(at(app().sketch.get(), n - 1)), app().end.get()) > 0.5f64 {
+        sketch_point(app().end.get());
     }
-    if n == 0 && !app.sketch.is_null() {
-        app.drag = DRAG_NOTE;
-        SetCapture(app.canvas);
+    if n == 0 && !app().sketch.get().is_null() {
+        app().drag.set(DRAG_NOTE);
+        SetCapture(app().canvas.get());
     }
     status();
     redraw();
@@ -3484,26 +3488,26 @@ pub unsafe extern "C" fn note_press(raw: V, keys: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn note_release(raw: V, keys: u64, moved: bool) {
-    if !moved || app.sketch.is_null() {
+    if !moved || app().sketch.get().is_null() {
         return;
     }
     note_motion(raw, keys);
-    let start: V = xy(at(app.sketch, 0));
-    let end: V = app.end;
-    if app.variant == NOTE_CLOUD {
+    let start: V = xy(at(app().sketch.get(), 0));
+    let end: V = app().end.get();
+    if app().variant.get() == NOTE_CLOUD {
         if fabs(end.x - start.x) <= 6.0f64 || fabs(end.y - start.y) <= 6.0f64 {
             return;
         }
-        push(app.sketch, point(v(end.x, start.y)));
-        push(app.sketch, point(end));
-        push(app.sketch, point(v(start.x, end.y)));
+        push(app().sketch.get(), point(v(end.x, start.y)));
+        push(app().sketch.get(), point(end));
+        push(app().sketch.get(), point(v(start.x, end.y)));
     } else {
         if dist(start, end) < 0.5f64 {
             return;
         }
         sketch_point(end);
     }
-    if app.variant != NOTE_LEADER {
+    if app().variant.get() != NOTE_LEADER {
         sketch_key(13);
     }
     status();
@@ -3520,20 +3524,20 @@ pub extern "C" fn note_body(cmd: i32) -> bool {
 }
 
 unsafe fn label_item(save: bool) -> *mut Json {
-    let opts: *mut Json = app.tool_options;
+    let opts: *mut Json = app().tool_options.get();
     if !get(opts, c"room".as_ptr().cast_mut()).is_null() {
         let index: i32 = clamp(
             num(opts, c"room".as_ptr().cast_mut()),
             -1i32 as f64,
             8192.0f64,
         ) as i32;
-        if index < 0 || index >= app.faces.n {
+        if index < 0 || index >= app().faces.get().n {
             return null_mut::<Json>();
         }
         return if (save as i32) != 0 {
             stored_room(index)
         } else {
-            room_at_point((*app.faces.room.offset(index as isize)).label)
+            room_at_point((*app().faces.get().room.offset(index as isize)).label)
         };
     }
     return find_id(
@@ -3583,7 +3587,7 @@ unsafe fn existing_note(cmd: i32, p: V) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn note_click(p: V) -> bool {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     if cmd != TEXT_TOOL
         && cmd != NOTE_POINT
         && cmd != NOTE_MARK
@@ -3592,14 +3596,14 @@ pub unsafe extern "C" fn note_click(p: V) -> bool {
     {
         return false;
     }
-    let opts: *mut Json = app.tool_options;
-    let keys: u64 = if app.press_button == 1u32 {
-        app.press_keys
+    let opts: *mut Json = app().tool_options.get();
+    let keys: u64 = if app().press_button.get() == 1u32 {
+        app().press_keys.get()
     } else {
         0u64
     };
     note_motion(p, keys);
-    let q: V = app.end;
+    let q: V = app().end.get();
     if !get(opts, c"a".as_ptr().cast_mut()).is_null() {
         let a: V = pt(opts, c"a".as_ptr().cast_mut());
         unset(opts, c"a".as_ptr().cast_mut());
@@ -3664,11 +3668,11 @@ pub unsafe extern "C" fn note_click(p: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn note_draw(mut a: V, mut b: V) -> bool {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     if !note_body(cmd) {
         return false;
     }
-    let opts: *mut Json = app.tool_options;
+    let opts: *mut Json = app().tool_options.get();
     let second: bool = flag(opts, c"second".as_ptr().cast_mut());
     let press: V = if !get(opts, c"press".as_ptr().cast_mut()).is_null() {
         pt(opts, c"press".as_ptr().cast_mut())
@@ -3679,7 +3683,7 @@ pub unsafe extern "C" fn note_draw(mut a: V, mut b: V) -> bool {
         && dist(
             press,
             if !get(opts, c"press".as_ptr().cast_mut()).is_null() {
-                app.mouse
+                app().mouse.get()
             } else {
                 b
             },
@@ -3696,7 +3700,7 @@ pub unsafe extern "C" fn note_draw(mut a: V, mut b: V) -> bool {
     unset(opts, c"second".as_ptr().cast_mut());
     if (click as i32) != 0 && (cmd == NOTE_CALLOUT || cmd == NOTE_FLAG || cmd == NOTE_RICH) {
         a = {
-            let value = note_grid(press, app.press_keys);
+            let value = note_grid(press, app().press_keys.get());
             b = value;
             value
         };
@@ -3728,17 +3732,17 @@ pub unsafe extern "C" fn note_draw(mut a: V, mut b: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn note_preview() -> *mut Json {
-    let mut cmd: i32 = app.variant;
-    let opts: *mut Json = app.tool_options;
-    let mut a: V = app.end;
-    let b: V = app.end;
+    let mut cmd: i32 = app().variant.get();
+    let opts: *mut Json = app().tool_options.get();
+    let mut a: V = app().end.get();
+    let b: V = app().end.get();
     let mut target: *mut Json = null_mut::<Json>();
     let mut pts: *mut Json = null_mut::<Json>();
-    if (note_sketch() as i32) != 0 && !app.sketch.is_null() {
-        a = xy(at(app.sketch, 0));
-        pts = copy(app.sketch);
+    if (note_sketch() as i32) != 0 && !app().sketch.get().is_null() {
+        a = xy(at(app().sketch.get(), 0));
+        pts = copy(app().sketch.get());
         if cmd == NOTE_CLOUD
-            && app.drag == DRAG_NOTE
+            && app().drag.get() == DRAG_NOTE
             && fabs(b.x - a.x) > 6.0f64
             && fabs(b.y - a.y) > 6.0f64
         {
@@ -3757,8 +3761,8 @@ pub unsafe extern "C" fn note_preview() -> *mut Json {
         }
         if !get(opts, c"a".as_ptr().cast_mut()).is_null() {
             a = pt(opts, c"a".as_ptr().cast_mut());
-        } else if app.drag == 1 {
-            a = app.start;
+        } else if app().drag.get() == 1 {
+            a = app().start.get();
         }
         if cmd == NOTE_LABEL {
             target = label_item(false);
@@ -3781,7 +3785,7 @@ pub unsafe extern "C" fn note_preview() -> *mut Json {
     if !o.is_null()
         && cmd == ARROW
         && ((*text(opts, c"attach".as_ptr().cast_mut()) as i32) != 0
-            || app.variant == NOTE_ADD_LEADER)
+            || app().variant.get() == NOTE_ADD_LEADER)
     {
         setstr(
             o,
@@ -3805,24 +3809,24 @@ pub unsafe extern "C" fn note_command(cmd: i32) -> bool {
     } else if cmd == NOTE_STYLES || cmd == NOTE_TYPES {
         note_manager(cmd);
     } else if cmd == NOTE_INLINE {
-        if !note_inline(app.sel) {
+        if !note_inline(app().sel.get()) {
             notice(wide_ptr!(
                 "Select a text note or an annotation with a label first."
             ));
         }
     } else if cmd == NOTE_ADD_LEADER || cmd == NOTE_CLEAR_LEADERS {
         if !is(
-            app.sel,
+            app().sel.get(),
             c"kind".as_ptr().cast_mut(),
             c"text".as_ptr().cast_mut(),
         ) {
             notice(wide_ptr!("Select the text to attach a leader to."));
         } else if cmd == NOTE_CLEAR_LEADERS {
-            unset(app.sel, c"leaders".as_ptr().cast_mut());
+            unset(app().sel.get(), c"leaders".as_ptr().cast_mut());
             changed(true);
         } else {
             let opts: *mut Json = node(OBJECT);
-            setstr(opts, c"id".as_ptr().cast_mut(), id(app.sel));
+            setstr(opts, c"id".as_ptr().cast_mut(), id(app().sel.get()));
             start_sketch(LINE_TOOL, cmd, false, Some(finish_note_sketch), opts);
         }
     } else if cmd == NOTE_CLOUD || cmd == NOTE_LEADER || cmd == ARROW {

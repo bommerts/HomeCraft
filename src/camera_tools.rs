@@ -1,7 +1,7 @@
 use crate::*;
 unsafe fn view_aspect() -> f64 {
-    return if app.width != 0 && app.height != 0 {
-        ((app.width as f64) / (app.height as f64))
+    return if app().width.get() != 0 && app().height.get() != 0 {
+        ((app().width.get() as f64) / (app().height.get() as f64))
     } else {
         1.5f64
     };
@@ -1041,13 +1041,13 @@ unsafe fn store_view(c: *mut Json) {
         c"%s".as_ptr().cast_mut(),
         id(c),
     );
-    app.camera_moved = false;
+    app().camera_moved.set(false);
     changed(true);
     let saved: *mut Json = find_id(
         get(plan(), c"cameras".as_ptr().cast_mut()),
         &raw mut name as *mut i8,
     );
-    if !saved.is_null() && app.view > PLAN_VIEW {
+    if !saved.is_null() && app().view.get() > PLAN_VIEW {
         apply_camera(saved);
         update_ui();
         redraw();
@@ -1062,7 +1062,7 @@ pub unsafe extern "C" fn camera_specification(o: *mut Json) -> bool {
         return false;
     }
     if camera_dialog(o) {
-        if o == current_camera() && app.view > PLAN_VIEW {
+        if o == current_camera() && app().view.get() > PLAN_VIEW {
             store_view(o);
         } else {
             changed(true);
@@ -1073,28 +1073,28 @@ pub unsafe extern "C" fn camera_specification(o: *mut Json) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn camera_draw(a: V, b: V) -> bool {
-    if app.variant < CAM_PLACE || app.variant > CAM_WALL {
+    if app().variant.get() < CAM_PLACE || app().variant.get() > CAM_WALL {
         return false;
     }
     let c: *mut Json = new_camera(
         plan(),
         floor_data(),
-        app.variant,
+        app().variant.get(),
         a,
         b,
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         view_aspect(),
     );
     if c.is_null() {
-        if app.variant == CAM_WALL {
+        if app().variant.get() == CAM_WALL {
             notice(wide_ptr!(
                 "Start inside a room and drag toward the wall to show."
             ));
         }
         return true;
     }
-    if app.alternate_camera {
-        let k: *mut i8 = if app.variant == CAM_PLACE {
+    if app().alternate_camera.get() {
+        let k: *mut i8 = if app().variant.get() == CAM_PLACE {
             c"cameraAlt".as_ptr().cast_mut()
         } else {
             c"elevationAlt".as_ptr().cast_mut()
@@ -1105,7 +1105,10 @@ pub unsafe extern "C" fn camera_draw(a: V, b: V) -> bool {
         );
         if (*style) == 0 {
             style = text(
-                property(app.lib.data, c"render.techniques".as_ptr().cast_mut()),
+                property(
+                    scene_library().data,
+                    c"render.techniques".as_ptr().cast_mut(),
+                ),
                 k,
             );
         }
@@ -1121,7 +1124,7 @@ pub unsafe extern "C" fn camera_draw(a: V, b: V) -> bool {
     }
     select_one(c);
     changed(true);
-    if app.sel == c {
+    if app().sel.get() == c {
         open_camera(c);
     }
     return true;
@@ -1255,7 +1258,7 @@ pub unsafe extern "C" fn orbital_path(p: *mut Json, cam: *mut Json) -> *mut Json
 }
 
 unsafe fn save_view(new_view: bool) {
-    if app.view == PLAN_VIEW {
+    if app().view.get() == PLAN_VIEW {
         show_view(ORBIT_VIEW);
     }
     let saved: *mut Json = (if (new_view as i32) != 0 {
@@ -1287,7 +1290,7 @@ unsafe fn save_view(new_view: bool) {
     {
         let c: *mut Json = create(plan(), c"cameras".as_ptr().cast_mut(), null_mut::<i8>());
         merge_fields(c, draft);
-        render_copy_camera(plan(), c, app.lens);
+        render_copy_camera(plan(), c, app().lens.get());
         store_view(c);
     }
     drop(draft);
@@ -1295,18 +1298,18 @@ unsafe fn save_view(new_view: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn fit_active() {
-    if !get(app.lens, c"section".as_ptr().cast_mut()).is_null() {
-        setbool(app.lens, c"fit".as_ptr().cast_mut(), true);
-        apply_camera(app.lens);
+    if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null() {
+        setbool(app().lens.get(), c"fit".as_ptr().cast_mut(), true);
+        apply_camera(app().lens.get());
     } else if !current_camera().is_null() {
         apply_camera(current_camera());
-    } else if app.view == WALK_VIEW {
+    } else if app().view.get() == WALK_VIEW {
         frame_view();
     } else {
         fit_overview();
         nav_reset();
     }
-    app.rebuild = true;
+    app().rebuild.set(true);
     redraw();
 }
 
@@ -1344,21 +1347,24 @@ unsafe fn pick_camera() -> *mut Json {
 unsafe fn orbit_selection() -> *mut Json {
     return (if selection_count() == 1
         && (is(
-            app.sel,
+            app().sel.get(),
             c"kind".as_ptr().cast_mut(),
             c"perspective".as_ptr().cast_mut(),
         ) as i32)
             != 0
-        && find_id(get(plan(), c"cameras".as_ptr().cast_mut()), id(app.sel)) == app.sel
+        && find_id(
+            get(plan(), c"cameras".as_ptr().cast_mut()),
+            id(app().sel.get()),
+        ) == app().sel.get()
     {
-        app.sel
+        app().sel.get()
     } else {
         null_mut::<Json>()
     });
 }
 
 unsafe fn orbit_view() -> bool {
-    return app.view > PLAN_VIEW
+    return app().view.get() > PLAN_VIEW
         && !orthographic_view()
         && !walker_view()
         && !walk_playing()
@@ -1386,7 +1392,7 @@ unsafe fn create_orbit() {
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(levels) {
-            if i != app.level
+            if i != app().level.get()
                 && (is(path0, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32) != 0
             {
                 change_floor(i);
@@ -1414,7 +1420,7 @@ unsafe fn enable_camera(menu: *mut c_void, cmd: i32, enabled: bool) {
         || (cmd >= NAV_ORBIT && cmd <= NAV_FOCUS)
     {
         SendMessageW(
-            app.camera_bar,
+            app().camera_bar.get(),
             (1024 + 1) as u32,
             cmd as u64,
             enabled as i64,
@@ -1424,66 +1430,75 @@ unsafe fn enable_camera(menu: *mut c_void, cmd: i32, enabled: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn camera_checks(menu: *mut c_void) {
-    let active: bool = app.view > PLAN_VIEW && !walk_playing() && !vr_active();
+    let active: bool = app().view.get() > PLAN_VIEW && !walk_playing() && !vr_active();
     let saved: bool = (active as i32) != 0 && !current_camera().is_null();
     let nav: bool = (active as i32) != 0 && !walker_view();
     let perspective: bool = (nav as i32) != 0 && !orthographic_view();
     let orbit: bool = (nav as i32) != 0
-        && get(app.lens, c"section".as_ptr().cast_mut()).is_null()
-        && app.view != FRONT_VIEW
-        && app.view != SIDE_VIEW;
+        && get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null()
+        && app().view.get() != FRONT_VIEW
+        && app().view.get() != SIDE_VIEW;
     let iso: bool = (active as i32) != 0
         && (is(
-            app.lens,
+            app().lens.get(),
             c"view".as_ptr().cast_mut(),
             c"isometric".as_ptr().cast_mut(),
         ) as i32)
             != 0;
     let floor0: bool = (active as i32) != 0
         && (is(
-            app.lens,
+            app().lens.get(),
             c"view".as_ptr().cast_mut(),
             c"floor-overview".as_ptr().cast_mut(),
         ) as i32)
             != 0
         && (!saved || !item_locked(current_camera()));
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 1) as u32,
         CAM_ISO_PREV as u64,
         iso as i64,
     );
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 1) as u32,
         CAM_ISO_NEXT as u64,
         iso as i64,
     );
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 1) as u32,
         CAM_LOWER as u64,
         floor0 as i64,
     );
     SendMessageW(
-        app.camera_bar,
+        app().camera_bar.get(),
         (1024 + 2) as u32,
         CAM_LOWER as u64,
-        option(app.lens, c"showLowerFloors".as_ptr().cast_mut(), true) as i64,
+        option(
+            app().lens.get(),
+            c"showLowerFloors".as_ptr().cast_mut(),
+            true,
+        ) as i64,
     );
     enable_camera(menu, CAM_RESET, saved);
     enable_camera(menu, CAM_POSITION, saved);
     enable_camera(menu, CAM_SAVE, active);
     enable_camera(menu, CAM_EDIT, active);
-    enable_camera(menu, EXIT_CAMERA, app.view > PLAN_VIEW && !vr_active());
+    enable_camera(
+        menu,
+        EXIT_CAMERA,
+        app().view.get() > PLAN_VIEW && !vr_active(),
+    );
     enable_camera(
         menu,
         CAM_PATH,
         !orbit_selection().is_null() || (orbit_view() as i32) != 0,
     );
     let paths: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
-    let selected_path: *mut Json = if !get(app.sel, c"points".as_ptr().cast_mut()).is_null() {
-        find_id(paths, id(app.sel))
+    let selected_path: *mut Json = if !get(app().sel.get(), c"points".as_ptr().cast_mut()).is_null()
+    {
+        find_id(paths, id(app().sel.get()))
     } else {
         null_mut::<Json>()
     };
@@ -1493,7 +1508,9 @@ pub unsafe extern "C" fn camera_checks(menu: *mut c_void) {
         walk_panel_path()
     };
     let editable: bool = count(paths) > 0 && (path0.is_null() || !item_locked(path0));
-    let picked: bool = !app.sel.is_null() && selected_path == app.sel && app.picked_frame >= 0;
+    let picked: bool = !app().sel.get().is_null()
+        && selected_path == app().sel.get()
+        && app().picked_frame.get() >= 0;
     enable_camera(menu, WALK_FILE, count(paths) > 0);
     enable_camera(menu, WALK_KEY_ADD, editable);
     enable_camera(
@@ -1502,7 +1519,10 @@ pub unsafe extern "C" fn camera_checks(menu: *mut c_void) {
         (editable as i32) != 0
             && (!picked
                 || count(get(
-                    at(get(path0, c"points".as_ptr().cast_mut()), app.picked_frame),
+                    at(
+                        get(path0, c"points".as_ptr().cast_mut()),
+                        app().picked_frame.get(),
+                    ),
                     c"key".as_ptr().cast_mut(),
                 )) > 0),
     );
@@ -1529,19 +1549,24 @@ pub unsafe extern "C" fn camera_checks(menu: *mut c_void) {
                 enable_camera(menu, cmd, enabled);
                 if cmd <= KEY_TILT {
                     let on: bool = (enabled as i32) != 0
-                        && (cmd == app.key_nav
+                        && (cmd == app().key_nav.get()
                             || cmd
-                                == (if app.click_nav != 0 {
-                                    app.click_nav
+                                == (if app().click_nav.get() != 0 {
+                                    app().click_nav.get()
                                 } else {
-                                    app.mouse_nav
+                                    app().mouse_nav.get()
                                 }));
                     CheckMenuItem(
                         menu,
                         cmd as u32,
                         (if (on as i32) != 0 { 8 } else { 0 }) as u32,
                     );
-                    SendMessageW(app.camera_bar, (1024 + 2) as u32, cmd as u64, on as i64);
+                    SendMessageW(
+                        app().camera_bar.get(),
+                        (1024 + 2) as u32,
+                        cmd as u64,
+                        on as i64,
+                    );
                 }
             }
             cmd += 1;
@@ -1585,7 +1610,7 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
         }
         select_one(cam);
         changed(true);
-        if !cam.is_null() && app.sel == cam {
+        if !cam.is_null() && app().sel.get() == cam {
             open_camera(cam);
         }
         return true;
@@ -1594,9 +1619,9 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
         match cmd {
             ISO_VIEW | CAM_ISO_PREV | CAM_ISO_NEXT => {
                 if cmd == ISO_VIEW
-                    || (app.view == ISO_VIEW
+                    || (app().view.get() == ISO_VIEW
                         && (is(
-                            app.lens,
+                            app().lens.get(),
                             c"view".as_ptr().cast_mut(),
                             c"isometric".as_ptr().cast_mut(),
                         ) as i32)
@@ -1608,9 +1633,9 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                 }
             }
             CAM_LOWER => {
-                if app.view != FLOOR_VIEW
+                if app().view.get() != FLOOR_VIEW
                     || !is(
-                        app.lens,
+                        app().lens.get(),
                         c"view".as_ptr().cast_mut(),
                         c"floor-overview".as_ptr().cast_mut(),
                     )
@@ -1623,9 +1648,17 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                 if !c.is_null() && (item_locked(c) as i32) != 0 {
                     break 'cases2;
                 }
-                let lower: bool = !option(app.lens, c"showLowerFloors".as_ptr().cast_mut(), true);
-                setbool(app.lens, c"showLowerFloors".as_ptr().cast_mut(), lower);
-                app.rebuild = true;
+                let lower: bool = !option(
+                    app().lens.get(),
+                    c"showLowerFloors".as_ptr().cast_mut(),
+                    true,
+                );
+                setbool(
+                    app().lens.get(),
+                    c"showLowerFloors".as_ptr().cast_mut(),
+                    lower,
+                );
+                app().rebuild.set(true);
                 if !c.is_null() {
                     if lower {
                         unset(c, c"showLowerFloors".as_ptr().cast_mut());
@@ -1646,11 +1679,12 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                 create_orbit();
             }
             CAM_OPEN => {
-                let c: *mut Json = if !get(app.sel, c"position".as_ptr().cast_mut()).is_null() {
-                    app.sel
-                } else {
-                    pick_camera()
-                };
+                let c: *mut Json =
+                    if !get(app().sel.get(), c"position".as_ptr().cast_mut()).is_null() {
+                        app().sel.get()
+                    } else {
+                        pick_camera()
+                    };
                 if !c.is_null() && !open_camera(c) {
                     notice(wide_ptr!("The camera has no valid viewing direction."));
                 }
@@ -1687,7 +1721,8 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                             while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32))
                             {
                                 {
-                                    let value: *mut Json = get(app.lens, fields[i as usize]);
+                                    let value: *mut Json =
+                                        get(app().lens.get(), fields[i as usize]);
                                     if !value.is_null() {
                                         put(draft, fields[i as usize], copy(value));
                                     }
@@ -1696,9 +1731,9 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                             }
                         }
                     }
-                    let level: i32 = app.level;
+                    let level: i32 = app().level.get();
                     if apply_camera(draft) {
-                        if app.level != level {
+                        if app().level.get() != level {
                             select_one(null_mut::<Json>());
                             refresh();
                         }
@@ -1710,8 +1745,8 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                 break 'cases2;
             }
             CAM_EDIT => {
-                if app.view == PLAN_VIEW {
-                    if !camera_specification(app.sel) {
+                if app().view.get() == PLAN_VIEW {
+                    if !camera_specification(app().sel.get()) {
                         notice(wide_ptr!("Open a 3D view or select a camera first."));
                     }
                     break 'cases2;
@@ -1720,14 +1755,14 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                     camera_specification(current_camera());
                     break 'cases2;
                 }
-                let draft: *mut Json = if !app.lens.is_null() {
-                    copy(app.lens)
+                let draft: *mut Json = if !app().lens.get().is_null() {
+                    copy(app().lens.get())
                 } else {
                     node(OBJECT)
                 };
                 capture_camera(draft);
                 if (camera_dialog(draft) as i32) != 0 && (apply_camera(draft) as i32) != 0 {
-                    app.camera_moved = true;
+                    app().camera_moved.set(true);
                     update_ui();
                     redraw();
                 }
@@ -1739,9 +1774,9 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
             }
             CAM_BAR => {
                 setbool(
-                    app.prefs,
+                    app().prefs.get(),
                     c"cameraBar".as_ptr().cast_mut(),
-                    !option(app.prefs, c"cameraBar".as_ptr().cast_mut(), true),
+                    !option(app().prefs.get(), c"cameraBar".as_ptr().cast_mut(), true),
                 );
                 preferences_save();
                 update_ui();

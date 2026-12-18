@@ -894,7 +894,7 @@ unsafe fn add_traces(walls: Option<&[WallTrace]>) -> i32 {
             continue;
         }
         if (count(existing) - before) + free_count > 8192 {
-            travel(&raw mut app.doc, 0);
+            travel(app().doc.as_ptr(), 0);
             select_one(null_mut());
             refresh();
             return -1;
@@ -926,8 +926,8 @@ pub unsafe extern "C" fn walls_from_cad(
         shortest: min_length,
         gap,
     };
-    let drawing = here(app.sel) && !cad_source_data(plan(), app.sel).is_null();
-    let source = LineSource::new(if drawing { app.sel } else { null_mut() });
+    let drawing = here(app().sel.get()) && !cad_source_data(plan(), app().sel.get()).is_null();
+    let source = LineSource::new(if drawing { app().sel.get() } else { null_mut() });
     add_traces(source.segments.trace(&options).as_deref())
 }
 
@@ -1375,7 +1375,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
         target: draft,
         fields: fields.as_mut_ptr(),
         count: fields.len() as i32,
-        owner: app.main,
+        owner: app().main.get(),
         context: context.cast(),
         on_edit: Some(trace_controls),
         diagram: Some(trace_preview),

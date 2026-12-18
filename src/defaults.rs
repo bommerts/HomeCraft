@@ -15,215 +15,213 @@ struct Section {
     pub page: *mut u16,
     pub provider: i32,
 }
-static mut sections: [Section; 41] = unsafe {
-    [
-        Section {
-            id: c"walls".as_ptr().cast_mut(),
-            page: wide_ptr!("Walls"),
-            ..zeroed()
-        },
-        Section {
-            id: c"pony-walls".as_ptr().cast_mut(),
-            page: wide_ptr!("Pony walls"),
-            ..zeroed()
-        },
-        Section {
-            id: c"floors".as_ptr().cast_mut(),
-            page: wide_ptr!("Plan"),
-            ..zeroed()
-        },
-        Section {
-            id: c"room-labels".as_ptr().cast_mut(),
-            page: wide_ptr!("Room labels"),
-            ..zeroed()
-        },
-        Section {
-            id: c"electrical".as_ptr().cast_mut(),
-            page: wide_ptr!("Electrical"),
-            ..zeroed()
-        },
-        Section {
-            id: c"electrical-connection".as_ptr().cast_mut(),
-            page: wide_ptr!("Wiring"),
-            ..zeroed()
-        },
-        Section {
-            id: c"site".as_ptr().cast_mut(),
-            page: wide_ptr!("Terrain"),
-            ..zeroed()
-        },
-        Section {
-            id: c"site-driveways".as_ptr().cast_mut(),
-            page: wide_ptr!("Driveways"),
-            ..zeroed()
-        },
-        Section {
-            id: c"site-sidewalks".as_ptr().cast_mut(),
-            page: wide_ptr!("Sidewalks"),
-            ..zeroed()
-        },
-        Section {
-            id: c"site-fencing".as_ptr().cast_mut(),
-            page: wide_ptr!("Fencing"),
-            ..zeroed()
-        },
-        Section {
-            id: c"site-plants".as_ptr().cast_mut(),
-            page: wide_ptr!("Plants"),
-            ..zeroed()
-        },
-        Section {
-            id: c"location".as_ptr().cast_mut(),
-            page: wide_ptr!("Site"),
-            ..zeroed()
-        },
-        Section {
-            id: c"cad-general".as_ptr().cast_mut(),
-            page: wide_ptr!("CAD"),
-            ..zeroed()
-        },
-        Section {
-            id: c"cad-line-styles".as_ptr().cast_mut(),
-            page: wide_ptr!("CAD"),
-            ..zeroed()
-        },
-        Section {
-            id: c"cad-arrows".as_ptr().cast_mut(),
-            page: wide_ptr!("CAD arrows"),
-            ..zeroed()
-        },
-        Section {
-            id: c"schedules.door".as_ptr().cast_mut(),
-            page: wide_ptr!("Schedule labels"),
-            ..zeroed()
-        },
-        Section {
-            id: c"schedules.window".as_ptr().cast_mut(),
-            page: wide_ptr!("Schedule labels"),
-            ..zeroed()
-        },
-        Section {
-            id: c"templates.primaryFormat".as_ptr().cast_mut(),
-            page: wide_ptr!("Plan"),
-            ..zeroed()
-        },
-        Section {
-            id: c"templates.resetSettings".as_ptr().cast_mut(),
-            page: wide_ptr!("Reset Settings"),
-            ..zeroed()
-        },
-        Section {
-            id: c"roofs".as_ptr().cast_mut(),
-            page: wide_ptr!("Roof"),
-            ..zeroed()
-        },
-        Section {
-            id: c"dormers".as_ptr().cast_mut(),
-            page: wide_ptr!("Dormer"),
-            ..zeroed()
-        },
-        Section {
-            id: c"cameras".as_ptr().cast_mut(),
-            page: wide_ptr!("Camera"),
-            provider: CAMERA_PAGE,
-        },
-        Section {
-            id: c"cameras.fullCamera".as_ptr().cast_mut(),
-            page: wide_ptr!("Camera"),
-            provider: CAMERA_PAGE,
-        },
-        Section {
-            id: c"cameras.perspectiveFloorOverview".as_ptr().cast_mut(),
-            page: wide_ptr!("Overviews"),
-            provider: CAMERA_PAGE,
-        },
-        Section {
-            id: c"cameras.orthoFullOverview".as_ptr().cast_mut(),
-            page: wide_ptr!("Overviews"),
-            provider: CAMERA_PAGE,
-        },
-        Section {
-            id: c"cameras.orthoFloorOverview".as_ptr().cast_mut(),
-            page: wide_ptr!("Overviews"),
-            provider: CAMERA_PAGE,
-        },
-        Section {
-            id: c"cameras.section".as_ptr().cast_mut(),
-            page: wide_ptr!("Sections"),
-            provider: CAMERA_PAGE,
-        },
-        Section {
-            id: c"cameras.backClipped".as_ptr().cast_mut(),
-            page: wide_ptr!("Sections"),
-            provider: CAMERA_PAGE,
-        },
-        Section {
-            id: c"cameras.wallElevation".as_ptr().cast_mut(),
-            page: wide_ptr!("Wall elevations"),
-            provider: CAMERA_PAGE,
-        },
-        Section {
-            id: c"cameras.walkPath".as_ptr().cast_mut(),
-            page: wide_ptr!("Walkthrough"),
-            provider: CAMERA_PAGE,
-        },
-        Section {
-            id: c"corner-boards".as_ptr().cast_mut(),
-            page: wide_ptr!("Corner boards"),
-            provider: TRIM_PAGE,
-        },
-        Section {
-            id: c"quoins".as_ptr().cast_mut(),
-            page: wide_ptr!("Quoins"),
-            provider: TRIM_PAGE,
-        },
-        Section {
-            id: c"moldings".as_ptr().cast_mut(),
-            page: wide_ptr!("Moldings"),
-            provider: TRIM_PAGE,
-        },
-        Section {
-            id: c"text".as_ptr().cast_mut(),
-            page: wide_ptr!("Text"),
-            provider: NOTE_PAGE,
-        },
-        Section {
-            id: c"rich-text".as_ptr().cast_mut(),
-            page: wide_ptr!("Text"),
-            provider: NOTE_PAGE,
-        },
-        Section {
-            id: c"callouts".as_ptr().cast_mut(),
-            page: wide_ptr!("Symbols"),
-            provider: NOTE_PAGE,
-        },
-        Section {
-            id: c"markers".as_ptr().cast_mut(),
-            page: wide_ptr!("Symbols"),
-            provider: NOTE_PAGE,
-        },
-        Section {
-            id: c"layers".as_ptr().cast_mut(),
-            page: null_mut::<u16>(),
-            provider: MANAGER,
-        },
-        Section {
-            id: c"room-types".as_ptr().cast_mut(),
-            page: null_mut::<u16>(),
-            provider: MANAGER,
-        },
-        Section {
-            id: c"text-styles".as_ptr().cast_mut(),
-            page: null_mut::<u16>(),
-            provider: MANAGER,
-        },
-        Section {
-            id: c"notes".as_ptr().cast_mut(),
-            page: null_mut::<u16>(),
-            provider: MANAGER,
-        },
-    ]
-};
+const sections: &[Section; 41] = &[
+    Section {
+        id: c"walls".as_ptr().cast_mut(),
+        page: wide_ptr!("Walls"),
+        provider: 0,
+    },
+    Section {
+        id: c"pony-walls".as_ptr().cast_mut(),
+        page: wide_ptr!("Pony walls"),
+        provider: 0,
+    },
+    Section {
+        id: c"floors".as_ptr().cast_mut(),
+        page: wide_ptr!("Plan"),
+        provider: 0,
+    },
+    Section {
+        id: c"room-labels".as_ptr().cast_mut(),
+        page: wide_ptr!("Room labels"),
+        provider: 0,
+    },
+    Section {
+        id: c"electrical".as_ptr().cast_mut(),
+        page: wide_ptr!("Electrical"),
+        provider: 0,
+    },
+    Section {
+        id: c"electrical-connection".as_ptr().cast_mut(),
+        page: wide_ptr!("Wiring"),
+        provider: 0,
+    },
+    Section {
+        id: c"site".as_ptr().cast_mut(),
+        page: wide_ptr!("Terrain"),
+        provider: 0,
+    },
+    Section {
+        id: c"site-driveways".as_ptr().cast_mut(),
+        page: wide_ptr!("Driveways"),
+        provider: 0,
+    },
+    Section {
+        id: c"site-sidewalks".as_ptr().cast_mut(),
+        page: wide_ptr!("Sidewalks"),
+        provider: 0,
+    },
+    Section {
+        id: c"site-fencing".as_ptr().cast_mut(),
+        page: wide_ptr!("Fencing"),
+        provider: 0,
+    },
+    Section {
+        id: c"site-plants".as_ptr().cast_mut(),
+        page: wide_ptr!("Plants"),
+        provider: 0,
+    },
+    Section {
+        id: c"location".as_ptr().cast_mut(),
+        page: wide_ptr!("Site"),
+        provider: 0,
+    },
+    Section {
+        id: c"cad-general".as_ptr().cast_mut(),
+        page: wide_ptr!("CAD"),
+        provider: 0,
+    },
+    Section {
+        id: c"cad-line-styles".as_ptr().cast_mut(),
+        page: wide_ptr!("CAD"),
+        provider: 0,
+    },
+    Section {
+        id: c"cad-arrows".as_ptr().cast_mut(),
+        page: wide_ptr!("CAD arrows"),
+        provider: 0,
+    },
+    Section {
+        id: c"schedules.door".as_ptr().cast_mut(),
+        page: wide_ptr!("Schedule labels"),
+        provider: 0,
+    },
+    Section {
+        id: c"schedules.window".as_ptr().cast_mut(),
+        page: wide_ptr!("Schedule labels"),
+        provider: 0,
+    },
+    Section {
+        id: c"templates.primaryFormat".as_ptr().cast_mut(),
+        page: wide_ptr!("Plan"),
+        provider: 0,
+    },
+    Section {
+        id: c"templates.resetSettings".as_ptr().cast_mut(),
+        page: wide_ptr!("Reset Settings"),
+        provider: 0,
+    },
+    Section {
+        id: c"roofs".as_ptr().cast_mut(),
+        page: wide_ptr!("Roof"),
+        provider: 0,
+    },
+    Section {
+        id: c"dormers".as_ptr().cast_mut(),
+        page: wide_ptr!("Dormer"),
+        provider: 0,
+    },
+    Section {
+        id: c"cameras".as_ptr().cast_mut(),
+        page: wide_ptr!("Camera"),
+        provider: CAMERA_PAGE,
+    },
+    Section {
+        id: c"cameras.fullCamera".as_ptr().cast_mut(),
+        page: wide_ptr!("Camera"),
+        provider: CAMERA_PAGE,
+    },
+    Section {
+        id: c"cameras.perspectiveFloorOverview".as_ptr().cast_mut(),
+        page: wide_ptr!("Overviews"),
+        provider: CAMERA_PAGE,
+    },
+    Section {
+        id: c"cameras.orthoFullOverview".as_ptr().cast_mut(),
+        page: wide_ptr!("Overviews"),
+        provider: CAMERA_PAGE,
+    },
+    Section {
+        id: c"cameras.orthoFloorOverview".as_ptr().cast_mut(),
+        page: wide_ptr!("Overviews"),
+        provider: CAMERA_PAGE,
+    },
+    Section {
+        id: c"cameras.section".as_ptr().cast_mut(),
+        page: wide_ptr!("Sections"),
+        provider: CAMERA_PAGE,
+    },
+    Section {
+        id: c"cameras.backClipped".as_ptr().cast_mut(),
+        page: wide_ptr!("Sections"),
+        provider: CAMERA_PAGE,
+    },
+    Section {
+        id: c"cameras.wallElevation".as_ptr().cast_mut(),
+        page: wide_ptr!("Wall elevations"),
+        provider: CAMERA_PAGE,
+    },
+    Section {
+        id: c"cameras.walkPath".as_ptr().cast_mut(),
+        page: wide_ptr!("Walkthrough"),
+        provider: CAMERA_PAGE,
+    },
+    Section {
+        id: c"corner-boards".as_ptr().cast_mut(),
+        page: wide_ptr!("Corner boards"),
+        provider: TRIM_PAGE,
+    },
+    Section {
+        id: c"quoins".as_ptr().cast_mut(),
+        page: wide_ptr!("Quoins"),
+        provider: TRIM_PAGE,
+    },
+    Section {
+        id: c"moldings".as_ptr().cast_mut(),
+        page: wide_ptr!("Moldings"),
+        provider: TRIM_PAGE,
+    },
+    Section {
+        id: c"text".as_ptr().cast_mut(),
+        page: wide_ptr!("Text"),
+        provider: NOTE_PAGE,
+    },
+    Section {
+        id: c"rich-text".as_ptr().cast_mut(),
+        page: wide_ptr!("Text"),
+        provider: NOTE_PAGE,
+    },
+    Section {
+        id: c"callouts".as_ptr().cast_mut(),
+        page: wide_ptr!("Symbols"),
+        provider: NOTE_PAGE,
+    },
+    Section {
+        id: c"markers".as_ptr().cast_mut(),
+        page: wide_ptr!("Symbols"),
+        provider: NOTE_PAGE,
+    },
+    Section {
+        id: c"layers".as_ptr().cast_mut(),
+        page: null_mut::<u16>(),
+        provider: MANAGER,
+    },
+    Section {
+        id: c"room-types".as_ptr().cast_mut(),
+        page: null_mut::<u16>(),
+        provider: MANAGER,
+    },
+    Section {
+        id: c"text-styles".as_ptr().cast_mut(),
+        page: null_mut::<u16>(),
+        provider: MANAGER,
+    },
+    Section {
+        id: c"notes".as_ptr().cast_mut(),
+        page: null_mut::<u16>(),
+        provider: MANAGER,
+    },
+];
 unsafe fn section_for(key: *mut i8) -> Section {
     {
         let mut i: i32 = 0;
@@ -257,9 +255,9 @@ unsafe fn section_for(key: *mut i8) -> Section {
 }
 
 unsafe fn technique_defaults() {
-    let choices: *mut Json = property(app.lib.data, c"render.modes".as_ptr().cast_mut());
+    let choices: *mut Json = property(scene_library().data, c"render.modes".as_ptr().cast_mut());
     let values: *mut Json = copy(property(
-        app.lib.data,
+        scene_library().data,
         c"render.techniques".as_ptr().cast_mut(),
     ));
     merge_fields(
@@ -819,7 +817,7 @@ unsafe fn batch_defaults(h: *mut c_void, wanted: *mut *mut Json, count0: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn category_defaults(first: *mut i8) {
-    let list: *mut Json = get(app.lib.data, c"defaultSections".as_ptr().cast_mut());
+    let list: *mut Json = get(scene_library().data, c"defaultSections".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(list) {
@@ -858,7 +856,7 @@ pub unsafe extern "C" fn category_defaults(first: *mut i8) {
                         k += 1;
                     }
                 }
-                batch_defaults(app.main, &raw mut wanted as *mut *mut Json, n);
+                batch_defaults(app().main.get(), &raw mut wanted as *mut *mut Json, n);
                 return;
             }
             i += 1;
@@ -1253,7 +1251,7 @@ unsafe extern "C" fn defaults_tree_input(
 ) -> i64 {
     let d: *mut DefaultTree = data as *mut DefaultTree;
     if msg == 130u32 {
-        RemoveWindowSubclass(tree, defaults_tree_input as *mut c_void, sid);
+        RemoveWindowSubclass(tree, defaults_tree_input, sid);
     }
     if msg == 513u32 {
         let mut ht: tagTVHITTESTINFO = tagTVHITTESTINFO {
@@ -1296,7 +1294,7 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut DefaultTree);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 6] = [
+        static anchors: [DialogAnchor; 6] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X | GROW_Y,
@@ -1328,12 +1326,7 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 6]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*d).layout = dialog_layout(h, &anchors);
         SendDlgItemMessageW(h, 11, 197u32, 255u64, 0i64);
         SendDlgItemMessageW(
             h,
@@ -1344,13 +1337,8 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         );
         (*d).tree = GetDlgItem(h, 10);
         (SendMessageW((*d).tree, (4352 + 44) as u32, 4u64, 4i64) as u32);
-        SetWindowSubclass(
-            (*d).tree,
-            defaults_tree_input as *mut c_void,
-            1u64,
-            d as u64,
-        );
-        let items: *mut Json = get(app.lib.data, c"defaultSections".as_ptr().cast_mut());
+        SetWindowSubclass((*d).tree, defaults_tree_input, 1u64, d as u64);
+        let items: *mut Json = get(scene_library().data, c"defaultSections".as_ptr().cast_mut());
         {
             let mut i: i32 = 0;
             'cycle1: while i < count(items) {
@@ -1431,7 +1419,7 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         return 1i64;
     }
     if msg == 78u32 && wp == 10u64 && !(*d).updating {
@@ -1460,11 +1448,11 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                 let i: i32 = (*ev).nmcd.lItemlParam as i32;
                 if i >= 0 && i < (*d).n {
                     (*ev).nmcd.uItemState &= !1 as u32;
-                    (*ev).clrText = ui_palette.text;
+                    (*ev).clrText = ui_colors().text;
                     (*ev).clrTextBk = if ((*d).rows[i as usize].chosen as i32) != 0 {
-                        ui_palette.pressed
+                        ui_colors().pressed
                     } else {
-                        ui_palette.field
+                        ui_colors().field
                     };
                     result = 2i64;
                 }
@@ -1511,9 +1499,9 @@ pub unsafe extern "C" fn default_settings(first: *mut i8) {
         ..Default::default()
     };
     native_dialog(
-        app.instance,
+        app().instance.get(),
         (222u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         defaults_proc,
         &raw mut d as i64,
     );

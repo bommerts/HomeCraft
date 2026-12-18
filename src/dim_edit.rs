@@ -7,544 +7,536 @@ pub unsafe extern "C" fn dim_detach_auto(d: *mut Json) {
     unset(d, c"autoKind".as_ptr().cast_mut());
 }
 
-static mut appearance: [Setting; 22] = unsafe {
-    [
-        Setting {
-            page: wide_ptr!("Line and text"),
-            path: c"textSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Text height"),
-            type_: POSITIVE,
-            initial: 6.0f64,
-            min: 0.1f64,
-            max: 120.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Line and text"),
-            path: c"textPos".as_ptr().cast_mut(),
-            label: wide_ptr!("Text position"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"above=Above|centered=Centered|below=Below"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Line and text"),
-            path: c"arrow".as_ptr().cast_mut(),
-            label: wide_ptr!("End mark"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"tick=Tick|arrow=Filled arrow|open=Open arrow|dot=Dot|none=None"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Line and text"),
-            path: c"arrowSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Mark size (0 for auto)"),
-            type_: DISTANCE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 120.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Line and text"),
-            path: c"color".as_ptr().cast_mut(),
-            label: wide_ptr!("Line color (#RRGGBB)"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"#22211e".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Line and text"),
-            path: c"weight".as_ptr().cast_mut(),
-            label: wide_ptr!("Line weight"),
-            type_: REAL_VALUE,
-            initial: 0.75f64,
-            min: 0.01f64,
-            max: 24.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Line and text"),
-            path: c"layer".as_ptr().cast_mut(),
-            label: wide_ptr!("Layer"),
-            type_: LABEL,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"dimensions".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Line and text"),
-            path: c"textColor".as_ptr().cast_mut(),
-            label: wide_ptr!("Text color (#RRGGBB)"),
-            type_: HEX_COLOR,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"textBold".as_ptr().cast_mut(),
-            label: wide_ptr!("Bold text"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"textItalic".as_ptr().cast_mut(),
-            label: wide_ptr!("Italic text"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"textFill".as_ptr().cast_mut(),
-            label: wide_ptr!("White background"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"leader".as_ptr().cast_mut(),
-            label: wide_ptr!("Leaders"),
-            type_: CHOICE,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"none=None|straight=Straight|square=Square"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"leaderArrow".as_ptr().cast_mut(),
-            label: wide_ptr!("Arrow on leaders"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"rounding".as_ptr().cast_mut(),
-            label: wide_ptr!("Round by"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"grid=Common grid|distance=Each distance"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"roundPlus".as_ptr().cast_mut(),
-            label: wide_ptr!("Show rounding sign"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"roundTilde".as_ptr().cast_mut(),
-            label: wide_ptr!("Show ~ when rounded"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Extensions"),
-            path: c"extGap".as_ptr().cast_mut(),
-            label: wide_ptr!("Gap at object"),
-            type_: DISTANCE,
-            initial: 3.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Extensions"),
-            path: c"extOver".as_ptr().cast_mut(),
-            label: wide_ptr!("Beyond line"),
-            type_: DISTANCE,
-            initial: 3.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Extensions"),
-            path: c"extMode".as_ptr().cast_mut(),
-            label: wide_ptr!("Length measured from"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"gap=Measured object|toward=Dimension line"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Extensions"),
-            path: c"extToward".as_ptr().cast_mut(),
-            label: wide_ptr!("Toward object"),
-            type_: DISTANCE,
-            initial: 12.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Extensions"),
-            path: c"centerSameAngle".as_ptr().cast_mut(),
-            label: wide_ptr!("Rotate center marks"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Extensions"),
-            path: c"centerOffset".as_ptr().cast_mut(),
-            label: wide_ptr!("Center mark offset"),
-            type_: DISTANCE,
-            initial: 2.0f64,
-            min: -120i32 as f64,
-            max: 120.0f64,
-            ..zeroed()
-        },
-    ]
-};
-static mut defaults_only: [Setting; 19] = unsafe {
-    [
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"reach".as_ptr().cast_mut(),
-            label: wide_ptr!("Find objects within"),
-            type_: DISTANCE,
-            initial: 24.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"baselineSep".as_ptr().cast_mut(),
-            label: wide_ptr!("Baseline separation"),
-            type_: POSITIVE,
-            initial: 16.0f64,
-            min: 0.1f64,
-            max: 1200.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"p2pOrientation".as_ptr().cast_mut(),
-            label: wide_ptr!("Point to point"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"auto=Automatic|aligned=Aligned|horizontal=Horizontal|vertical=Vertical"
-                .as_ptr()
-                .cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"autoCenter".as_ptr().cast_mut(),
-            label: wide_ptr!("Mark centerlines"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Placement"),
-            path: c"offsetFrom".as_ptr().cast_mut(),
-            label: wide_ptr!("Measure offsets from"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"surface=Surface|center=Center".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Temporary"),
-            path: c"tempReach".as_ptr().cast_mut(),
-            label: wide_ptr!("Maximum distance"),
-            type_: DISTANCE,
-            initial: 600.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Temporary"),
-            path: c"tempWalls".as_ptr().cast_mut(),
-            label: wide_ptr!("Wall measurement"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"surfaces=Surfaces|centers=Centers".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Temporary"),
-            path: c"tempRowLimit".as_ptr().cast_mut(),
-            label: wide_ptr!("Rows per wall side"),
-            type_: INTEGER,
-            initial: 1.0f64,
-            min: 1.0f64,
-            max: 4.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto exterior"),
-            path: c"firstOffset".as_ptr().cast_mut(),
-            label: wide_ptr!("First line offset"),
-            type_: DISTANCE,
-            initial: 40.0f64,
-            min: 0.0f64,
-            max: 1200.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto exterior"),
-            path: c"separation".as_ptr().cast_mut(),
-            label: wide_ptr!("Line separation"),
-            type_: POSITIVE,
-            initial: 20.0f64,
-            min: 0.1f64,
-            max: 1200.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto exterior"),
-            path: c"extReach".as_ptr().cast_mut(),
-            label: wide_ptr!("Group setbacks within"),
-            type_: DISTANCE,
-            initial: 120.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto exterior"),
-            path: c"minArea".as_ptr().cast_mut(),
-            label: wide_ptr!("Min. area (sq in)"),
-            type_: REAL_VALUE,
-            initial: 144.0f64,
-            min: 0.0f64,
-            max: 10000000.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto exterior"),
-            path: c"overall".as_ptr().cast_mut(),
-            label: wide_ptr!("Overall size"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto exterior"),
-            path: c"inner".as_ptr().cast_mut(),
-            label: wide_ptr!("Detail lines"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto exterior"),
-            path: c"autoRefresh".as_ptr().cast_mut(),
-            label: wide_ptr!("Update after edits"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto room"),
-            path: c"roomMinArea".as_ptr().cast_mut(),
-            label: wide_ptr!("Min. area (sq in)"),
-            type_: REAL_VALUE,
-            initial: 2880.0f64,
-            min: 0.0f64,
-            max: 10000000.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto room"),
-            path: c"roomOffset".as_ptr().cast_mut(),
-            label: wide_ptr!("Offset from wall"),
-            type_: POSITIVE,
-            initial: 18.0f64,
-            min: 0.1f64,
-            max: 1200.0f64,
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto room"),
-            path: c"roomLinePos".as_ptr().cast_mut(),
-            label: wide_ptr!("Line placement"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"inside=Inside|outside=Outside".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: wide_ptr!("Auto room"),
-            path: c"roomAutoRefresh".as_ptr().cast_mut(),
-            label: wide_ptr!("Update after edits"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..zeroed()
-        },
-    ]
-};
-static mut formats: [Setting; 9] = unsafe {
-    [Setting { page: null_mut::<u16>(), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Use plan units|ft-in=Feet and inches|in=Inches|ft=Decimal feet|mm=Millimeters|cm=Centimeters|m=Meters".as_ptr().cast_mut(), ..zeroed() }, Setting { page: null_mut::<u16>(), path: c"fraction".as_ptr().cast_mut(), label: wide_ptr!("Fraction divisor (0 auto)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 256.0f64, ..zeroed() }, Setting { page: null_mut::<u16>(), path: c"decimals".as_ptr().cast_mut(), label: wide_ptr!("Decimal places"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 8.0f64, ..zeroed() }, Setting { page: null_mut::<u16>(), path: c"indicators".as_ptr().cast_mut(), label: wide_ptr!("Include unit symbols"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: null_mut::<u16>(), path: c"leadingZeros".as_ptr().cast_mut(), label: wide_ptr!("Show zero feet"), type_: CHECK_BOX, ..zeroed() }, Setting { page: null_mut::<u16>(), path: c"trailingZeros".as_ptr().cast_mut(), label: wide_ptr!("Keep trailing zeros"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: null_mut::<u16>(), path: c"asInches".as_ptr().cast_mut(), label: wide_ptr!("Inches for short distances"), type_: CHECK_BOX, ..zeroed() }, Setting { page: null_mut::<u16>(), path: c"asInchesBelow".as_ptr().cast_mut(), label: wide_ptr!("Up to"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: null_mut::<u16>(), path: c"angleDecimals".as_ptr().cast_mut(), label: wide_ptr!("Angle decimal places"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 8.0f64, ..zeroed() }]
-};
-static mut locations: [Setting; 17] = unsafe {
-    [
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"walls".as_ptr().cast_mut(),
-            label: wide_ptr!("Walls"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"surfaces=Surfaces|none=None".as_ptr().cast_mut(),
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"extPrimary".as_ptr().cast_mut(),
-            label: wide_ptr!("Exterior outside"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"extSecondary".as_ptr().cast_mut(),
-            label: wide_ptr!("Exterior inside"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"intPrimary".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior primary face"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"intSecondary".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior other face"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"intCenters".as_ptr().cast_mut(),
-            label: wide_ptr!("Interior centers"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"wallWidths".as_ptr().cast_mut(),
-            label: wide_ptr!("Show wall widths"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"openings".as_ptr().cast_mut(),
-            label: wide_ptr!("Doors and windows"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"openSides".as_ptr().cast_mut(),
-            label: wide_ptr!("Opening sides"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"openCenters".as_ptr().cast_mut(),
-            label: wide_ptr!("Opening centers"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"openRough".as_ptr().cast_mut(),
-            label: wide_ptr!("Rough openings"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"objects".as_ptr().cast_mut(),
-            label: wide_ptr!("Objects"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"objSides".as_ptr().cast_mut(),
-            label: wide_ptr!("Object sides"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"objCenters".as_ptr().cast_mut(),
-            label: wide_ptr!("Object centers"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"cad".as_ptr().cast_mut(),
-            label: wide_ptr!("CAD shapes"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"cadLines".as_ptr().cast_mut(),
-            label: wide_ptr!("Straight CAD edges"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-        Setting {
-            page: null_mut::<u16>(),
-            path: c"cadEnds".as_ptr().cast_mut(),
-            label: wide_ptr!("CAD endpoints"),
-            type_: CHECK_BOX,
-            ..zeroed()
-        },
-    ]
-};
+const appearance: &[Setting; 22] = &[
+    Setting {
+        page: wide_ptr!("Line and text"),
+        path: c"textSize".as_ptr().cast_mut(),
+        label: wide_ptr!("Text height"),
+        type_: POSITIVE,
+        initial: 6.0f64,
+        min: 0.1f64,
+        max: 120.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Line and text"),
+        path: c"textPos".as_ptr().cast_mut(),
+        label: wide_ptr!("Text position"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"above=Above|centered=Centered|below=Below"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Line and text"),
+        path: c"arrow".as_ptr().cast_mut(),
+        label: wide_ptr!("End mark"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"tick=Tick|arrow=Filled arrow|open=Open arrow|dot=Dot|none=None"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Line and text"),
+        path: c"arrowSize".as_ptr().cast_mut(),
+        label: wide_ptr!("Mark size (0 for auto)"),
+        type_: DISTANCE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 120.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Line and text"),
+        path: c"color".as_ptr().cast_mut(),
+        label: wide_ptr!("Line color (#RRGGBB)"),
+        type_: HEX_COLOR,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"#22211e".as_ptr().cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Line and text"),
+        path: c"weight".as_ptr().cast_mut(),
+        label: wide_ptr!("Line weight"),
+        type_: REAL_VALUE,
+        initial: 0.75f64,
+        min: 0.01f64,
+        max: 24.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Line and text"),
+        path: c"layer".as_ptr().cast_mut(),
+        label: wide_ptr!("Layer"),
+        type_: LABEL,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"dimensions".as_ptr().cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Line and text"),
+        path: c"textColor".as_ptr().cast_mut(),
+        label: wide_ptr!("Text color (#RRGGBB)"),
+        type_: HEX_COLOR,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Text"),
+        path: c"textBold".as_ptr().cast_mut(),
+        label: wide_ptr!("Bold text"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Text"),
+        path: c"textItalic".as_ptr().cast_mut(),
+        label: wide_ptr!("Italic text"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Text"),
+        path: c"textFill".as_ptr().cast_mut(),
+        label: wide_ptr!("White background"),
+        type_: CHECK_BOX,
+        initial: 1.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Text"),
+        path: c"leader".as_ptr().cast_mut(),
+        label: wide_ptr!("Leaders"),
+        type_: CHOICE,
+        initial: 1.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"none=None|straight=Straight|square=Square"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Text"),
+        path: c"leaderArrow".as_ptr().cast_mut(),
+        label: wide_ptr!("Arrow on leaders"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Text"),
+        path: c"rounding".as_ptr().cast_mut(),
+        label: wide_ptr!("Round by"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"grid=Common grid|distance=Each distance"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Text"),
+        path: c"roundPlus".as_ptr().cast_mut(),
+        label: wide_ptr!("Show rounding sign"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Text"),
+        path: c"roundTilde".as_ptr().cast_mut(),
+        label: wide_ptr!("Show ~ when rounded"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Extensions"),
+        path: c"extGap".as_ptr().cast_mut(),
+        label: wide_ptr!("Gap at object"),
+        type_: DISTANCE,
+        initial: 3.0f64,
+        min: 0.0f64,
+        max: 1200.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Extensions"),
+        path: c"extOver".as_ptr().cast_mut(),
+        label: wide_ptr!("Beyond line"),
+        type_: DISTANCE,
+        initial: 3.0f64,
+        min: 0.0f64,
+        max: 1200.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Extensions"),
+        path: c"extMode".as_ptr().cast_mut(),
+        label: wide_ptr!("Length measured from"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"gap=Measured object|toward=Dimension line"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Extensions"),
+        path: c"extToward".as_ptr().cast_mut(),
+        label: wide_ptr!("Toward object"),
+        type_: DISTANCE,
+        initial: 12.0f64,
+        min: 0.0f64,
+        max: 1200.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Extensions"),
+        path: c"centerSameAngle".as_ptr().cast_mut(),
+        label: wide_ptr!("Rotate center marks"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Extensions"),
+        path: c"centerOffset".as_ptr().cast_mut(),
+        label: wide_ptr!("Center mark offset"),
+        type_: DISTANCE,
+        initial: 2.0f64,
+        min: -120i32 as f64,
+        max: 120.0f64,
+        ..Setting::EMPTY
+    },
+];
+const defaults_only: &[Setting; 19] = &[
+    Setting {
+        page: wide_ptr!("Placement"),
+        path: c"reach".as_ptr().cast_mut(),
+        label: wide_ptr!("Find objects within"),
+        type_: DISTANCE,
+        initial: 24.0f64,
+        min: 0.0f64,
+        max: 1000000.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Placement"),
+        path: c"baselineSep".as_ptr().cast_mut(),
+        label: wide_ptr!("Baseline separation"),
+        type_: POSITIVE,
+        initial: 16.0f64,
+        min: 0.1f64,
+        max: 1200.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Placement"),
+        path: c"p2pOrientation".as_ptr().cast_mut(),
+        label: wide_ptr!("Point to point"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"auto=Automatic|aligned=Aligned|horizontal=Horizontal|vertical=Vertical"
+            .as_ptr()
+            .cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Placement"),
+        path: c"autoCenter".as_ptr().cast_mut(),
+        label: wide_ptr!("Mark centerlines"),
+        type_: CHECK_BOX,
+        initial: 1.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Placement"),
+        path: c"offsetFrom".as_ptr().cast_mut(),
+        label: wide_ptr!("Measure offsets from"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"surface=Surface|center=Center".as_ptr().cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Temporary"),
+        path: c"tempReach".as_ptr().cast_mut(),
+        label: wide_ptr!("Maximum distance"),
+        type_: DISTANCE,
+        initial: 600.0f64,
+        min: 0.0f64,
+        max: 1000000.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Temporary"),
+        path: c"tempWalls".as_ptr().cast_mut(),
+        label: wide_ptr!("Wall measurement"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"surfaces=Surfaces|centers=Centers".as_ptr().cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Temporary"),
+        path: c"tempRowLimit".as_ptr().cast_mut(),
+        label: wide_ptr!("Rows per wall side"),
+        type_: INTEGER,
+        initial: 1.0f64,
+        min: 1.0f64,
+        max: 4.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto exterior"),
+        path: c"firstOffset".as_ptr().cast_mut(),
+        label: wide_ptr!("First line offset"),
+        type_: DISTANCE,
+        initial: 40.0f64,
+        min: 0.0f64,
+        max: 1200.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto exterior"),
+        path: c"separation".as_ptr().cast_mut(),
+        label: wide_ptr!("Line separation"),
+        type_: POSITIVE,
+        initial: 20.0f64,
+        min: 0.1f64,
+        max: 1200.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto exterior"),
+        path: c"extReach".as_ptr().cast_mut(),
+        label: wide_ptr!("Group setbacks within"),
+        type_: DISTANCE,
+        initial: 120.0f64,
+        min: 0.0f64,
+        max: 1000000.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto exterior"),
+        path: c"minArea".as_ptr().cast_mut(),
+        label: wide_ptr!("Min. area (sq in)"),
+        type_: REAL_VALUE,
+        initial: 144.0f64,
+        min: 0.0f64,
+        max: 10000000.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto exterior"),
+        path: c"overall".as_ptr().cast_mut(),
+        label: wide_ptr!("Overall size"),
+        type_: CHECK_BOX,
+        initial: 1.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto exterior"),
+        path: c"inner".as_ptr().cast_mut(),
+        label: wide_ptr!("Detail lines"),
+        type_: CHECK_BOX,
+        initial: 1.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto exterior"),
+        path: c"autoRefresh".as_ptr().cast_mut(),
+        label: wide_ptr!("Update after edits"),
+        type_: CHECK_BOX,
+        initial: 1.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto room"),
+        path: c"roomMinArea".as_ptr().cast_mut(),
+        label: wide_ptr!("Min. area (sq in)"),
+        type_: REAL_VALUE,
+        initial: 2880.0f64,
+        min: 0.0f64,
+        max: 10000000.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto room"),
+        path: c"roomOffset".as_ptr().cast_mut(),
+        label: wide_ptr!("Offset from wall"),
+        type_: POSITIVE,
+        initial: 18.0f64,
+        min: 0.1f64,
+        max: 1200.0f64,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto room"),
+        path: c"roomLinePos".as_ptr().cast_mut(),
+        label: wide_ptr!("Line placement"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"inside=Inside|outside=Outside".as_ptr().cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: wide_ptr!("Auto room"),
+        path: c"roomAutoRefresh".as_ptr().cast_mut(),
+        label: wide_ptr!("Update after edits"),
+        type_: CHECK_BOX,
+        initial: 1.0f64,
+        ..Setting::EMPTY
+    },
+];
+const formats: &[Setting; 9] = &[Setting { page: null_mut::<u16>(), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Use plan units|ft-in=Feet and inches|in=Inches|ft=Decimal feet|mm=Millimeters|cm=Centimeters|m=Meters".as_ptr().cast_mut(), ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"fraction".as_ptr().cast_mut(), label: wide_ptr!("Fraction divisor (0 auto)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 256.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"decimals".as_ptr().cast_mut(), label: wide_ptr!("Decimal places"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 8.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"indicators".as_ptr().cast_mut(), label: wide_ptr!("Include unit symbols"), type_: CHECK_BOX, initial: 1.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"leadingZeros".as_ptr().cast_mut(), label: wide_ptr!("Show zero feet"), type_: CHECK_BOX, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"trailingZeros".as_ptr().cast_mut(), label: wide_ptr!("Keep trailing zeros"), type_: CHECK_BOX, initial: 1.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"asInches".as_ptr().cast_mut(), label: wide_ptr!("Inches for short distances"), type_: CHECK_BOX, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"asInchesBelow".as_ptr().cast_mut(), label: wide_ptr!("Up to"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 12000.0f64, ..Setting::EMPTY }, Setting { page: null_mut::<u16>(), path: c"angleDecimals".as_ptr().cast_mut(), label: wide_ptr!("Angle decimal places"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 8.0f64, ..Setting::EMPTY }];
+const locations: &[Setting; 17] = &[
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"walls".as_ptr().cast_mut(),
+        label: wide_ptr!("Walls"),
+        type_: CHOICE,
+        initial: 0.0f64,
+        min: 0.0f64,
+        max: 0.0f64,
+        options: c"surfaces=Surfaces|none=None".as_ptr().cast_mut(),
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"extPrimary".as_ptr().cast_mut(),
+        label: wide_ptr!("Exterior outside"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"extSecondary".as_ptr().cast_mut(),
+        label: wide_ptr!("Exterior inside"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"intPrimary".as_ptr().cast_mut(),
+        label: wide_ptr!("Interior primary face"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"intSecondary".as_ptr().cast_mut(),
+        label: wide_ptr!("Interior other face"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"intCenters".as_ptr().cast_mut(),
+        label: wide_ptr!("Interior centers"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"wallWidths".as_ptr().cast_mut(),
+        label: wide_ptr!("Show wall widths"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"openings".as_ptr().cast_mut(),
+        label: wide_ptr!("Doors and windows"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"openSides".as_ptr().cast_mut(),
+        label: wide_ptr!("Opening sides"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"openCenters".as_ptr().cast_mut(),
+        label: wide_ptr!("Opening centers"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"openRough".as_ptr().cast_mut(),
+        label: wide_ptr!("Rough openings"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"objects".as_ptr().cast_mut(),
+        label: wide_ptr!("Objects"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"objSides".as_ptr().cast_mut(),
+        label: wide_ptr!("Object sides"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"objCenters".as_ptr().cast_mut(),
+        label: wide_ptr!("Object centers"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"cad".as_ptr().cast_mut(),
+        label: wide_ptr!("CAD shapes"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"cadLines".as_ptr().cast_mut(),
+        label: wide_ptr!("Straight CAD edges"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+    Setting {
+        page: null_mut::<u16>(),
+        path: c"cadEnds".as_ptr().cast_mut(),
+        label: wide_ptr!("CAD endpoints"),
+        type_: CHECK_BOX,
+        ..Setting::EMPTY
+    },
+];
 unsafe extern "C" fn dimension_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
     let d: *mut Json = context as *mut Json;
     enable_inspector_field(
@@ -967,7 +959,7 @@ unsafe fn choose_extension(l: *mut DimLayout, segment: bool) -> i32 {
                 } else {
                     (*f).foot
                 };
-                let distance: f64 = dist(app.mouse, pos);
+                let distance: f64 = dist(app().mouse.get(), pos);
                 if distance < nearest {
                     nearest = distance;
                     best = k;
@@ -1408,8 +1400,8 @@ pub unsafe extern "C" fn dim_specification(d: *mut Json) -> bool {
     if d.is_null() || !(strcmp(entity_group(plan(), d), c"dimensions".as_ptr().cast_mut()) == 0) {
         return false;
     }
-    if (app.dim_extensions as i32) != 0
-        && d == app.sel
+    if (app().dim_extensions.get() as i32) != 0
+        && d == app().sel.get()
         && !is(
             d,
             c"kind".as_ptr().cast_mut(),
@@ -1437,7 +1429,7 @@ pub unsafe extern "C" fn dim_edit_command(cmd: i32) -> bool {
     if cmd != DIM_EXTENSIONS && cmd != DIM_MARK && cmd != DIM_TEXT {
         return false;
     }
-    let d: *mut Json = app.sel;
+    let d: *mut Json = app().sel.get();
     if d.is_null()
         || !(strcmp(entity_group(plan(), d), c"dimensions".as_ptr().cast_mut()) == 0)
         || (is(
@@ -1451,7 +1443,7 @@ pub unsafe extern "C" fn dim_edit_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == DIM_EXTENSIONS {
-        app.dim_extensions = !app.dim_extensions;
+        app().dim_extensions.set(!app().dim_extensions.get());
         update_ui();
         redraw();
         return true;
@@ -1493,7 +1485,7 @@ pub unsafe extern "C" fn dim_handles(
         return;
     }
     let mut l: DimLayout = dim_layout(plan(), d);
-    if (app.dim_extensions as i32) != 0 && app.sel == d && !l.angular {
+    if (app().dim_extensions.get() as i32) != 0 && app().sel.get() == d && !l.angular {
         {
             let mut i: i32 = 0;
             'cycle1: while i < l.n {
@@ -1597,7 +1589,11 @@ pub unsafe extern "C" fn dim_grip(d: *mut Json, q: V) -> i32 {
 unsafe fn snapped_offset(d: *mut Json, delta: V) -> f64 {
     let normal: V = perp(dim_axis(d));
     let mut offset: f64 = round(num(d, c"offset".as_ptr().cast_mut()) + dot(delta, normal));
-    if !option(app.prefs, c"dimSeparationSnaps".as_ptr().cast_mut(), true) {
+    if !option(
+        app().prefs.get(),
+        c"dimSeparationSnaps".as_ptr().cast_mut(),
+        true,
+    ) {
         return offset;
     }
     let style: *mut Json = get(settings(plan()), c"dimStyle".as_ptr().cast_mut());
@@ -1712,7 +1708,7 @@ unsafe fn extend_dimension(d: *mut Json, low: bool, dest: V) -> bool {
     let mut hits: DimHits = locate_dims(
         plan(),
         text(d, c"levelId".as_ptr().cast_mut()),
-        &raw mut app.faces,
+        app().faces.as_ptr(),
         add(
             from,
             mul(u, if (low as i32) != 0 { (-0.5f64) } else { 0.5f64 }),
@@ -1862,11 +1858,12 @@ unsafe fn adjust_label(d: *mut Json, handle: i32, delta: V, dest: V) -> bool {
                 }
                 if turn {
                     let to: V = sub(dest, t.center);
-                    let step: f64 = if (app.drag_shift as i32) != 0 || (keydown(16) as i32) != 0 {
-                        (3.141592653589793f64 / 180.0f64)
-                    } else {
-                        (3.141592653589793f64 / 12.0f64)
-                    };
+                    let step: f64 =
+                        if (app().drag_shift.get() as i32) != 0 || (keydown(16) as i32) != 0 {
+                            (3.141592653589793f64 / 180.0f64)
+                        } else {
+                            (3.141592653589793f64 / 12.0f64)
+                        };
                     let mut a: f64 =
                         floor((atan2(to.y, to.x) + 3.141592653589793f64 / 2.0f64) / step + 0.5f64)
                             * step;
@@ -1922,7 +1919,7 @@ pub unsafe extern "C" fn dim_drag(
     dest: V,
     preview: bool,
 ) -> bool {
-    let ctrl: bool = (app.drag_ctrl as i32) != 0 || (keydown(17) as i32) != 0;
+    let ctrl: bool = (app().drag_ctrl.get() as i32) != 0 || (keydown(17) as i32) != 0;
     let angular: bool = is(
         d,
         c"kind".as_ptr().cast_mut(),
@@ -1962,14 +1959,18 @@ pub unsafe extern "C" fn dim_drag(
         let mut a: *mut Json = null_mut::<Json>();
         if !ctrl
             && !keydown(83)
-            && (option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
+            && (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
         {
             a = dim_snap(
                 plan(),
                 text(d, c"levelId".as_ptr().cast_mut()),
                 dest,
                 clamp(
-                    number(app.prefs, c"snapRadius".as_ptr().cast_mut(), 12.0f64),
+                    number(
+                        app().prefs.get(),
+                        c"snapRadius".as_ptr().cast_mut(),
+                        12.0f64,
+                    ),
                     1.0f64,
                     80.0f64,
                 ) / fmax(tool_zoom(), 0.02f64),

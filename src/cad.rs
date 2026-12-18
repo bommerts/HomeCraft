@@ -641,7 +641,7 @@ pub unsafe extern "C" fn cad_arc_mode() -> i32 {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
             if is(
-                app.prefs,
+                app().prefs.get(),
                 c"arcCreationMode".as_ptr().cast_mut(),
                 ARC_MODE[i as usize],
             ) {
@@ -758,7 +758,8 @@ pub unsafe extern "C" fn cad_drag_shape(o: *mut Json, handle: i32, start: V, end
         c"ellipse".as_ptr().cast_mut(),
     ) {
         if handle == GRIP_ROTATE {
-            let delta: f64 = grip_angle(a, start, end, app.drag_ctrl, app.drag_shift);
+            let delta: f64 =
+                grip_angle(a, start, end, app().drag_ctrl.get(), app().drag_shift.get());
             setnum(
                 o,
                 c"rot".as_ptr().cast_mut(),
@@ -820,11 +821,12 @@ pub unsafe extern "C" fn cad_drag_shape(o: *mut Json, handle: i32, start: V, end
         }
         let normal: V = perp(unit(sub(b, p)));
         let mut move_: f64 = dot(sub(end, start), normal);
-        if !app.drag_ctrl && (option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0
+        if !app().drag_ctrl.get()
+            && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0
         {
             let grid: f64 = clamp(
                 number(
-                    app.prefs,
+                    app().prefs.get(),
                     c"grid".as_ptr().cast_mut(),
                     if units(plan()) >= MM {
                         (10.0f64 / 25.4f64)
@@ -1146,7 +1148,7 @@ unsafe fn chain_shape(pts: *mut Json, mut closed: bool) -> *mut Json {
     setstr(
         o,
         c"kind".as_ptr().cast_mut(),
-        if app.variant == CAD_SPLINE {
+        if app().variant.get() == CAD_SPLINE {
             (if count(clean) < 3 {
                 c"line".as_ptr().cast_mut()
             } else {
@@ -1168,13 +1170,13 @@ unsafe extern "C" fn finish_poly(pts: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_add_point(q: V) {
-    if app.cad_points.is_null() {
-        app.cad_points = node(ARRAY);
+    if app().cad_points.get().is_null() {
+        app().cad_points.set(node(ARRAY));
     }
-    if count(app.cad_points) >= 4096 {
-        remove_at(app.cad_points, 0);
+    if count(app().cad_points.get()) >= 4096 {
+        remove_at(app().cad_points.get(), 0);
     }
-    let item: *mut Json = push(app.cad_points, point(cad_round(q)));
+    let item: *mut Json = push(app().cad_points.get(), point(cad_round(q)));
     setstr(item, c"levelId".as_ptr().cast_mut(), level_id());
     update_ui();
     redraw();
@@ -1182,10 +1184,10 @@ pub unsafe extern "C" fn cad_add_point(q: V) {
 
 unsafe fn current_point() -> V {
     {
-        let mut i: i32 = count(app.cad_points) - 1;
+        let mut i: i32 = count(app().cad_points.get()) - 1;
         while i >= 0 {
-            if here(at(app.cad_points, i)) {
-                return xy(at(app.cad_points, i));
+            if here(at(app().cad_points.get(), i)) {
+                return xy(at(app().cad_points.get(), i));
             }
             i -= 1;
         }
@@ -1405,7 +1407,7 @@ const ARROW_STYLES: &std::ffi::CStr =
 #[no_mangle]
 pub unsafe extern "C" fn cad_layer_choices(current: *mut i8) -> *mut Json {
     let rows: *mut Json = node(ARRAY);
-    let built: *mut Json = get(app.lib.data, c"layers".as_ptr().cast_mut());
+    let built: *mut Json = get(scene_library().data, c"layers".as_ptr().cast_mut());
     let custom: *mut Json = get(plan(), c"userLayers".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
@@ -2361,12 +2363,14 @@ fn base_shape(cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_hint() -> *mut u16 {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     if cmd == ARC_TOOL {
         let mode: i32 = cad_arc_mode();
-        let n: i32 = count(app.arc_track);
+        let n: i32 = count(app().arc_track.get());
         if mode == CAD_ARC_FREE {
-            return if n == 2 && !get(app.tool_options, c"clicks".as_ptr().cast_mut()).is_null() {
+            return if n == 2
+                && !get(app().tool_options.get(), c"clicks".as_ptr().cast_mut()).is_null()
+            {
                 wide_ptr!("Click a point on the arc")
             } else {
                 wide_ptr!("Drag a curved path or click start, end, then a point on the arc")
@@ -2409,21 +2413,21 @@ pub unsafe extern "C" fn cad_hint() -> *mut u16 {
         return wide_ptr!("Click to place temporary snap points");
     }
     if cmd == CAD_CIRCLE_RAD {
-        return if !app.arc_track.is_null() {
+        return if !app().arc_track.get().is_null() {
             wide_ptr!("Click on the circle or enter a radius and press Enter")
         } else {
             wide_ptr!("Click the center or drag out the radius")
         };
     }
     if cmd == CIRCLE_TOOL {
-        return if !app.arc_track.is_null() {
+        return if !app().arc_track.get().is_null() {
             wide_ptr!("Click the other end of the diameter")
         } else {
             wide_ptr!("Click or drag across the diameter")
         };
     }
     if cmd == CAD_BOX || cmd == CAD_ELLIPSE || cmd == CAD_OVAL {
-        return if !app.arc_track.is_null() {
+        return if !app().arc_track.get().is_null() {
             wide_ptr!("Click the opposite corner or press Esc to cancel")
         } else {
             wide_ptr!("Click or drag from corner to corner")
@@ -2432,7 +2436,7 @@ pub unsafe extern "C" fn cad_hint() -> *mut u16 {
     if cmd == RECT_TOOL {
         return wide_ptr!("Click for a 24-inch square or drag from corner to corner");
     }
-    if (cmd == CAD_SPLINE || cmd == CAD_POLY) && !app.sketch.is_null() {
+    if (cmd == CAD_SPLINE || cmd == CAD_POLY) && !app().sketch.get().is_null() {
         return wide_ptr!("Click the next point or enter a length. Click the first point to close, Enter to finish");
     }
     if cmd == CAD_INSERT_BLOCK {
@@ -2442,21 +2446,25 @@ pub unsafe extern "C" fn cad_hint() -> *mut u16 {
         return wide_ptr!("Click where the selected shape should break");
     }
     if cmd == CAD_TRIM || cmd == CAD_EXTEND {
-        return if count(get(app.tool_options, c"boundaries".as_ptr().cast_mut())) != 0 {
+        return if count(get(
+            app().tool_options.get(),
+            c"boundaries".as_ptr().cast_mut(),
+        )) != 0
+        {
             wide_ptr!("Click each part to trim or extend, then press Esc to finish")
         } else {
             wide_ptr!("Click the cutting boundary")
         };
     }
     if cmd == CAD_JOIN || cmd == CAD_FILLET || cmd == CAD_CHAMFER {
-        return if !get(app.tool_options, c"first".as_ptr().cast_mut()).is_null() {
+        return if !get(app().tool_options.get(), c"first".as_ptr().cast_mut()).is_null() {
             wide_ptr!("Click the second line on the side to keep")
         } else {
             wide_ptr!("Click the first line on the side to keep")
         };
     }
     if cmd == CAD_STRETCH {
-        return if !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null() {
+        return if !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null() {
             wide_ptr!(
                 "Drag inside the box to stretch, outside for a new box, or press Esc to clear it"
             )
@@ -2473,59 +2481,67 @@ pub unsafe extern "C" fn cad_hint() -> *mut u16 {
 }
 
 unsafe fn arc_reset() {
-    drop(app.arc_track);
-    app.arc_track = null_mut::<Json>();
-    unset(app.tool_options, c"clicks".as_ptr().cast_mut());
-    unset(app.tool_options, c"sweep".as_ptr().cast_mut());
-    unset(app.tool_options, c"previous".as_ptr().cast_mut());
+    drop(app().arc_track.get());
+    app().arc_track.set(null_mut::<Json>());
+    unset(app().tool_options.get(), c"clicks".as_ptr().cast_mut());
+    unset(app().tool_options.get(), c"sweep".as_ptr().cast_mut());
+    unset(app().tool_options.get(), c"previous".as_ptr().cast_mut());
 }
 
 unsafe fn arc_mark(q: V) {
-    if app.arc_track.is_null() {
-        app.arc_track = node(ARRAY);
+    if app().arc_track.get().is_null() {
+        app().arc_track.set(node(ARRAY));
     }
-    push(app.arc_track, point(q));
-    if count(app.arc_track) == 2 {
-        let d: V = sub(q, xy(at(app.arc_track, 0)));
+    push(app().arc_track.get(), point(q));
+    if count(app().arc_track.get()) == 2 {
+        let d: V = sub(q, xy(at(app().arc_track.get(), 0)));
         setnum(
-            app.tool_options,
+            app().tool_options.get(),
             c"previous".as_ptr().cast_mut(),
             atan2(d.y, d.x),
         );
-        setnum(app.tool_options, c"sweep".as_ptr().cast_mut(), 0.0f64);
+        setnum(
+            app().tool_options.get(),
+            c"sweep".as_ptr().cast_mut(),
+            0.0f64,
+        );
     }
     redraw();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_motion(q: V) {
-    if app.tool != ARC_TOOL || app.variant != ARC_TOOL {
+    if app().tool.get() != ARC_TOOL || app().variant.get() != ARC_TOOL {
         return;
     }
     let mode: i32 = cad_arc_mode();
-    let track: *mut Json = app.arc_track;
+    let track: *mut Json = app().arc_track.get();
     if mode == CAD_ARC_FREE
-        && (app.drag == 1 || app.drag == DRAG_CAD)
-        && get(app.tool_options, c"clicks".as_ptr().cast_mut()).is_null()
+        && (app().drag.get() == 1 || app().drag.get() == DRAG_CAD)
+        && get(app().tool_options.get(), c"clicks".as_ptr().cast_mut()).is_null()
     {
         if track.is_null() {
-            arc_mark(app.start);
+            arc_mark(app().start.get());
         }
-        let n: i32 = count(app.arc_track);
-        if n < 1024 && dist(q, xy(at(app.arc_track, n - 1))) * tool_zoom() > 2.0f64 {
+        let n: i32 = count(app().arc_track.get());
+        if n < 1024 && dist(q, xy(at(app().arc_track.get(), n - 1))) * tool_zoom() > 2.0f64 {
             arc_mark(q);
         }
     } else if (mode == CAD_ARC_CENTER || mode == CAD_ARC_ABOUT) && count(track) == 2 {
         let d: V = sub(q, xy(at(track, 0)));
         if length(d) > 0.01f64 {
             let ang: f64 = atan2(d.y, d.x);
-            let last: f64 = num(app.tool_options, c"previous".as_ptr().cast_mut());
-            setnum(app.tool_options, c"previous".as_ptr().cast_mut(), ang);
+            let last: f64 = num(app().tool_options.get(), c"previous".as_ptr().cast_mut());
+            setnum(
+                app().tool_options.get(),
+                c"previous".as_ptr().cast_mut(),
+                ang,
+            );
             let turn: f64 = remainder(ang - last, 2.0f64 * 3.141592653589793f64);
             setnum(
-                app.tool_options,
+                app().tool_options.get(),
                 c"sweep".as_ptr().cast_mut(),
-                num(app.tool_options, c"sweep".as_ptr().cast_mut())
+                num(app().tool_options.get(), c"sweep".as_ptr().cast_mut())
                     + (if turn <= (-3.141592653589793f64) {
                         (turn + 2.0f64 * 3.141592653589793f64)
                     } else {
@@ -2538,19 +2554,21 @@ pub unsafe extern "C" fn cad_motion(q: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_preview(q: V) -> *mut Json {
-    let a: *mut Json = app.arc_track;
+    let a: *mut Json = app().arc_track.get();
     if count(a) == 0 {
         return null_mut::<Json>();
     }
     let start: V = xy(at(a, 0));
-    if (chain_tool(app.variant) as i32) != 0 || count(a) == 1 {
+    if (chain_tool(app().variant.get()) as i32) != 0 || count(a) == 1 {
         let pts: *mut Json = node(ARRAY);
         push(pts, point(start));
         push(pts, point(q));
         return pts;
     }
     let mode: i32 = cad_arc_mode();
-    if mode == CAD_ARC_FREE && get(app.tool_options, c"clicks".as_ptr().cast_mut()).is_null() {
+    if mode == CAD_ARC_FREE
+        && get(app().tool_options.get(), c"clicks".as_ptr().cast_mut()).is_null()
+    {
         let normal: V = perp(unit(sub(q, start)));
         let mut mid: V = v(0.0f64, 0.0f64);
         let mut max0: f64 = 0.0f64;
@@ -2574,7 +2592,7 @@ pub unsafe extern "C" fn cad_preview(q: V) -> *mut Json {
             null_mut::<Json>()
         };
     }
-    let sweep: f64 = num(app.tool_options, c"sweep".as_ptr().cast_mut());
+    let sweep: f64 = num(app().tool_options.get(), c"sweep".as_ptr().cast_mut());
     if (mode == CAD_ARC_CENTER || mode == CAD_ARC_ABOUT) && fabs(sweep) < 0.01f64 {
         return null_mut::<Json>();
     }
@@ -2582,23 +2600,23 @@ pub unsafe extern "C" fn cad_preview(q: V) -> *mut Json {
 }
 
 unsafe fn cad_poly() -> bool {
-    return app.variant == CAD_POLY || app.variant == CAD_SPLINE;
+    return app().variant.get() == CAD_POLY || app().variant.get() == CAD_SPLINE;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_drawing() -> bool {
-    return app.view == PLAN_VIEW
-        && app.edit_mode == 0
+    return app().view.get() == PLAN_VIEW
+        && app().edit_mode.get() == 0
         && ((cad_poly() as i32) != 0
-            || (base_shape(app.variant) as i32) != 0
-            || app.variant == CAD_STRETCH);
+            || (base_shape(app().variant.get()) as i32) != 0
+            || app().variant.get() == CAD_STRETCH);
 }
 
 unsafe fn drawing_points() -> *mut Json {
     return if (cad_poly() as i32) != 0 {
-        app.sketch
+        app().sketch.get()
     } else {
-        app.arc_track
+        app().arc_track.get()
     };
 }
 
@@ -2607,8 +2625,8 @@ pub unsafe extern "C" fn cad_length_entry() -> bool {
     return (cad_drawing() as i32) != 0
         && count(drawing_points()) > 0
         && ((cad_poly() as i32) != 0
-            || (chain_tool(app.variant) as i32) != 0
-            || app.variant == CAD_CIRCLE_RAD);
+            || (chain_tool(app().variant.get()) as i32) != 0
+            || app().variant.get() == CAD_CIRCLE_RAD);
 }
 
 #[no_mangle]
@@ -2616,44 +2634,53 @@ pub unsafe extern "C" fn cad_hover(q: V, keys: u64) {
     let track: *mut Json = drawing_points();
     let n: i32 = count(track);
     if n != 0 {
-        app.start = xy(at(track, n - 1));
+        app().start.set(xy(at(track, n - 1)));
     }
     let ctrl: bool = (keys & 8u64) != 0 || (keydown(17) as i32) != 0;
     let shift: bool = (keys & 4u64) != 0 || (keydown(16) as i32) != 0;
-    if app.variant == CAD_STRETCH {
-        let moving: bool =
-            app.drag == DRAG_CAD && !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null();
-        app.end = snap_position(q, moving, ctrl, keydown(83), shift);
+    if app().variant.get() == CAD_STRETCH {
+        let moving: bool = app().drag.get() == DRAG_CAD
+            && !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null();
+        app()
+            .end
+            .set(snap_position(q, moving, ctrl, keydown(83), shift));
         return;
     }
     let mut angle: bool = n > 0;
-    if app.variant == ARC_TOOL {
+    if app().variant.get() == ARC_TOOL {
         let mode: i32 = cad_arc_mode();
         angle = n == 1
             && !(mode == CAD_ARC_FREE
-                && get(app.tool_options, c"clicks".as_ptr().cast_mut()).is_null());
+                && get(app().tool_options.get(), c"clicks".as_ptr().cast_mut()).is_null());
         cad_motion(q);
     }
-    app.end = snap_position(q, angle, ctrl, keydown(83), shift);
+    app()
+        .end
+        .set(snap_position(q, angle, ctrl, keydown(83), shift));
     if ((cad_poly() as i32) != 0
         && n >= 3
         && !ctrl
         && dist(q, xy(at(track, 0))) * tool_zoom() <= 8.0f64)
     {
-        app.end = {
+        app().end.set({
             let value = xy(at(track, 0));
-            app.snapped = value;
+            app().snapped.set(value);
             value
-        };
-        app.snap_kind = SNAP_END;
-        app.snap_active = option(app.prefs, c"showSnap".as_ptr().cast_mut(), true);
+        });
+        app().snap_kind.set(SNAP_END);
+        app().snap_active.set(option(
+            app().prefs.get(),
+            c"showSnap".as_ptr().cast_mut(),
+            true,
+        ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_finish() -> bool {
-    if app.variant == CAD_STRETCH
-        && (!get(app.tool_options, c"a".as_ptr().cast_mut()).is_null() || app.drag == DRAG_CAD)
+    if app().variant.get() == CAD_STRETCH
+        && (!get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()
+            || app().drag.get() == DRAG_CAD)
     {
         cancel_drag();
         status();
@@ -2662,28 +2689,28 @@ pub unsafe extern "C" fn cad_finish() -> bool {
     if !cad_drawing() || count(drawing_points()) == 0 {
         return false;
     }
-    if (cad_poly() as i32) != 0 && count(app.sketch) >= 2 {
+    if (cad_poly() as i32) != 0 && count(app().sketch.get()) >= 2 {
         sketch_key(13);
     } else {
         cancel_drag();
     }
-    app.typed[0] = 0 as i8;
-    app.snap_active = false;
+    app().clear_typed();
+    app().snap_active.set(false);
     status();
     redraw();
     return true;
 }
 
 unsafe fn cad_vertex(q: V) {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     let mut track: *mut Json = drawing_points();
     let n: i32 = count(track);
-    app.typed[0] = 0 as i8;
+    app().clear_typed();
     if cad_poly() {
         if n >= 3 && dist(xy(at(track, 0)), q) < 0.5f64 {
             let draft: *mut Json = chain_shape(track, true);
-            drop(app.sketch);
-            app.sketch = null_mut::<Json>();
+            drop(app().sketch.get());
+            app().sketch.set(null_mut::<Json>());
             if !add_draft(draft).is_null() {
                 changed(true);
             }
@@ -2708,11 +2735,11 @@ unsafe fn cad_vertex(q: V) {
     }
     track = drawing_points();
     if count(track) != 0 {
-        app.start = {
+        app().start.set({
             let value = xy(at(track, count(track) - 1));
-            app.end = value;
+            app().end.set(value);
             value
-        };
+        });
     }
 }
 
@@ -2726,19 +2753,19 @@ unsafe fn arc_end(pts: *mut Json) {
 }
 
 unsafe fn arc_press(q: V) -> bool {
-    let n: i32 = count(app.arc_track);
+    let n: i32 = count(app().arc_track.get());
     let mode: i32 = cad_arc_mode();
     if n == 0 {
         arc_mark(q);
-        app.start = {
+        app().start.set({
             let value = q;
-            app.end = value;
+            app().end.set(value);
             value
-        };
+        });
         return true;
     }
     if n == 1 {
-        if dist(xy(at(app.arc_track, 0)), q) < 0.25f64 {
+        if dist(xy(at(app().arc_track.get(), 0)), q) < 0.25f64 {
             return false;
         }
         arc_mark(q);
@@ -2752,18 +2779,24 @@ unsafe fn arc_release(q: V, keys: u64, moved: bool) {
     let mode: i32 = cad_arc_mode();
     if !moved {
         if mode == CAD_ARC_FREE {
-            while count(app.arc_track) > 1 {
-                remove_at(app.arc_track, count(app.arc_track) - 1);
+            while count(app().arc_track.get()) > 1 {
+                remove_at(app().arc_track.get(), count(app().arc_track.get()) - 1);
             }
-            setbool(app.tool_options, c"clicks".as_ptr().cast_mut(), true);
+            setbool(
+                app().tool_options.get(),
+                c"clicks".as_ptr().cast_mut(),
+                true,
+            );
         }
         return;
     }
     cad_hover(q, keys);
-    if mode == CAD_ARC_FREE || (mode == CAD_ARC_ABOUT && count(app.arc_track) == 2) {
-        arc_end(cad_preview(app.end));
-    } else if count(app.arc_track) == 1 && dist(app.start, app.end) >= 0.25f64 {
-        arc_mark(app.end);
+    if mode == CAD_ARC_FREE || (mode == CAD_ARC_ABOUT && count(app().arc_track.get()) == 2) {
+        arc_end(cad_preview(app().end.get()));
+    } else if count(app().arc_track.get()) == 1
+        && dist(app().start.get(), app().end.get()) >= 0.25f64
+    {
+        arc_mark(app().end.get());
     }
 }
 
@@ -2771,20 +2804,20 @@ unsafe fn arc_release(q: V, keys: u64, moved: bool) {
 pub unsafe extern "C" fn cad_press(q: V, keys: u64) {
     cad_hover(q, keys);
     let mut capture: bool = false;
-    if app.variant == CAD_STRETCH {
+    if app().variant.get() == CAD_STRETCH {
         cad_stretch_start(q);
-        app.start = app.end;
+        app().start.set(app().end.get());
         capture = true;
-    } else if app.variant == ARC_TOOL {
-        capture = arc_press(app.end);
+    } else if app().variant.get() == ARC_TOOL {
+        capture = arc_press(app().end.get());
     } else {
-        cad_vertex(app.end);
+        cad_vertex(app().end.get());
         capture = count(drawing_points()) > 0;
     }
     if capture {
-        app.drag = DRAG_CAD;
-        if !app.canvas.is_null() {
-            SetCapture(app.canvas);
+        app().drag.set(DRAG_CAD);
+        if !app().canvas.get().is_null() {
+            SetCapture(app().canvas.get());
         }
     }
     status();
@@ -2793,17 +2826,17 @@ pub unsafe extern "C" fn cad_press(q: V, keys: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_release(q: V, keys: u64, moved: bool) {
-    if app.variant == CAD_STRETCH {
-        let moving: bool = (get(app.tool_options, c"a".as_ptr().cast_mut())
+    if app().variant.get() == CAD_STRETCH {
+        let moving: bool = (get(app().tool_options.get(), c"a".as_ptr().cast_mut())
             != (null_mut::<c_void>() as *mut Json));
-        app.end = snap_position(
+        app().end.set(snap_position(
             q,
             moving,
             (keys & 8u64) != 0 || (keydown(17) as i32) != 0,
             keydown(83),
             (keys & 4u64) != 0 || (keydown(16) as i32) != 0,
-        );
-        cad_stretch_release(app.start, app.end);
+        ));
+        cad_stretch_release(app().start.get(), app().end.get());
         status();
         redraw();
         return;
@@ -2811,18 +2844,18 @@ pub unsafe extern "C" fn cad_release(q: V, keys: u64, moved: bool) {
     if count(drawing_points()) == 0 {
         return;
     }
-    if app.variant == ARC_TOOL {
+    if app().variant.get() == ARC_TOOL {
         arc_release(q, keys, moved);
     } else if moved {
         cad_hover(q, keys);
-        if dist(app.start, app.end) > 0.05f64 {
-            cad_vertex(app.end);
-            if chain_tool(app.variant) {
+        if dist(app().start.get(), app().end.get()) > 0.05f64 {
+            cad_vertex(app().end.get());
+            if chain_tool(app().variant.get()) {
                 arc_reset();
             }
         }
-    } else if app.variant == RECT_TOOL {
-        cad_vertex(add(app.start, v(24.0f64, 24.0f64)));
+    } else if app().variant.get() == RECT_TOOL {
+        cad_vertex(add(app().start.get(), v(24.0f64, 24.0f64)));
     }
     status();
     redraw();
@@ -2834,8 +2867,8 @@ pub unsafe extern "C" fn cad_draft() -> *mut Json {
     if !cad_drawing() || count(track) == 0 {
         return null_mut::<Json>();
     }
-    if app.variant == ARC_TOOL {
-        let pts: *mut Json = cad_preview(app.end);
+    if app().variant.get() == ARC_TOOL {
+        let pts: *mut Json = cad_preview(app().end.get());
         if count(pts) != 3 {
             drop(pts);
             return null_mut::<Json>();
@@ -2847,7 +2880,7 @@ pub unsafe extern "C" fn cad_draft() -> *mut Json {
         return o;
     }
     let a: V = xy(at(track, count(track) - 1));
-    let b: V = app.end;
+    let b: V = app().end.get();
     if cad_poly() {
         let pts: *mut Json = copy(track);
         if dist(a, b) > 0.05f64 {
@@ -2857,61 +2890,61 @@ pub unsafe extern "C" fn cad_draft() -> *mut Json {
         drop(pts);
         return o;
     }
-    return if (chain_tool(app.variant) as i32) != 0 {
-        line_shape(a, b, app.variant)
+    return if (chain_tool(app().variant.get()) as i32) != 0 {
+        line_shape(a, b, app().variant.get())
     } else {
-        box_shape(app.variant, a, b)
+        box_shape(app().variant.get(), a, b)
     };
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_key(key: i32) -> bool {
-    if (cad_length_entry() as i32) != 0 && (*(&raw mut app.typed as *mut i8) as i32) != 0 {
+    if (cad_length_entry() as i32) != 0 && (app().typed.get()[0] as i32) != 0 {
         if key == 8 || key == 46 {
-            app.typed[(strlen(&raw mut app.typed as *mut i8) - 1usize) as usize] = 0 as i8;
+            app().pop_typed();
             status();
             return true;
         }
         if key == 13 {
             let mut len: f64 = 0.0;
             let valid: bool = (read_field_number(
-                &raw mut app.typed as *mut i8,
+                app().typed.as_ptr().cast::<i8>(),
                 DISTANCE,
                 units(plan()),
                 &raw mut len,
             ) as i32)
                 != 0
                 && len > 0.0f64;
-            app.typed[0] = 0 as i8;
+            app().clear_typed();
             if valid {
-                if app.drag == DRAG_CAD {
-                    app.drag = 0;
-                    if GetCapture() == app.canvas {
+                if app().drag.get() == DRAG_CAD {
+                    app().drag.set(0);
+                    if GetCapture() == app().canvas.get() {
                         ReleaseCapture();
                     }
                 }
-                let dir: V = if dist(app.start, app.end) > 0.001f64 {
-                    unit(sub(app.end, app.start))
+                let dir: V = if dist(app().start.get(), app().end.get()) > 0.001f64 {
+                    unit(sub(app().end.get(), app().start.get()))
                 } else {
                     v(1.0f64, 0.0f64)
                 };
-                cad_vertex(add(app.start, mul(dir, len)));
+                cad_vertex(add(app().start.get(), mul(dir, len)));
             }
             status();
             redraw();
             return true;
         }
     }
-    if app.variant == ARC_TOOL
+    if app().variant.get() == ARC_TOOL
         && (key == 27 || key == 8)
-        && count(app.arc_track) == 2
+        && count(app().arc_track.get()) == 2
         && (cad_arc_mode() != CAD_ARC_FREE
-            || !get(app.tool_options, c"clicks".as_ptr().cast_mut()).is_null())
+            || !get(app().tool_options.get(), c"clicks".as_ptr().cast_mut()).is_null())
     {
-        remove_at(app.arc_track, 1);
-        app.start = xy(at(app.arc_track, 0));
-        app.drag = 0;
-        if GetCapture() == app.canvas {
+        remove_at(app().arc_track.get(), 1);
+        app().start.set(xy(at(app().arc_track.get(), 0)));
+        app().drag.set(0);
+        if GetCapture() == app().canvas.get() {
             ReleaseCapture();
         }
         redraw();
@@ -2921,14 +2954,14 @@ pub unsafe extern "C" fn cad_key(key: i32) -> bool {
     if (cad_drawing() as i32) != 0 && (key == 13 || key == 27) && (cad_finish() as i32) != 0 {
         return true;
     }
-    if (key != 27 && key != 8 && key != 13) || app.arc_track.is_null() {
+    if (key != 27 && key != 8 && key != 13) || app().arc_track.get().is_null() {
         return false;
     }
-    if key == 8 && count(app.arc_track) > 1 {
-        remove_at(app.arc_track, count(app.arc_track) - 1);
+    if key == 8 && count(app().arc_track.get()) > 1 {
+        remove_at(app().arc_track.get(), count(app().arc_track.get()) - 1);
     } else {
         arc_reset();
-        unset(app.tool_options, c"clicks".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"clicks".as_ptr().cast_mut());
         cancel_drag();
     }
     redraw();
@@ -2937,7 +2970,7 @@ pub unsafe extern "C" fn cad_key(key: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_click(p: V) -> bool {
-    let cmd: i32 = app.variant;
+    let cmd: i32 = app().variant.get();
     if cmd == CAD_POINT {
         cad_add_point(snap_position(
             p,
@@ -2950,18 +2983,22 @@ pub unsafe extern "C" fn cad_click(p: V) -> bool {
     }
     if cmd == ARC_TOOL {
         cad_hover(p, 0u64);
-        arc_press(app.end);
-        if cad_arc_mode() == CAD_ARC_FREE && count(app.arc_track) != 0 {
-            setbool(app.tool_options, c"clicks".as_ptr().cast_mut(), true);
+        arc_press(app().end.get());
+        if cad_arc_mode() == CAD_ARC_FREE && count(app().arc_track.get()) != 0 {
+            setbool(
+                app().tool_options.get(),
+                c"clicks".as_ptr().cast_mut(),
+                true,
+            );
         }
         return true;
     }
-    if (chain_tool(cmd) as i32) != 0 && count(app.arc_track) != 0 {
-        let a: V = xy(at(app.arc_track, 0));
-        app.start = a;
+    if (chain_tool(cmd) as i32) != 0 && count(app().arc_track.get()) != 0 {
+        let a: V = xy(at(app().arc_track.get(), 0));
+        app().start.set(a);
         let q: V = snap_position(p, true, keydown(17), keydown(83), keydown(16));
         if !cad_line(a, q, cmd).is_null() {
-            setxy(at(app.arc_track, 0), q);
+            setxy(at(app().arc_track.get(), 0), q);
             changed(true);
         }
         return true;
@@ -2974,10 +3011,10 @@ pub unsafe extern "C" fn cad_click(p: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_draw(a: V, b: V) -> bool {
-    let cmd: i32 = if app.variant != 0 {
-        app.variant
+    let cmd: i32 = if app().variant.get() != 0 {
+        app().variant.get()
     } else {
-        app.tool
+        app().tool.get()
     };
     if cmd == CAD_STRETCH {
         cad_stretch_release(a, b);
@@ -2994,10 +3031,14 @@ pub unsafe extern "C" fn cad_draw(a: V, b: V) -> bool {
         } else {
             drop(pts);
             arc_reset();
-            if app.tool_options.is_null() {
-                app.tool_options = node(OBJECT);
+            if app().tool_options.get().is_null() {
+                app().tool_options.set(node(OBJECT));
             }
-            setbool(app.tool_options, c"clicks".as_ptr().cast_mut(), true);
+            setbool(
+                app().tool_options.get(),
+                c"clicks".as_ptr().cast_mut(),
+                true,
+            );
             arc_mark(a);
             if dist(a, b) > 0.5f64 {
                 arc_mark(b);
@@ -3018,15 +3059,15 @@ pub unsafe extern "C" fn cad_draw(a: V, b: V) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn cad_command(cmd: i32) -> bool {
     if cmd == CAD_CLEAR_POINTS {
-        drop(app.cad_points);
-        app.cad_points = null_mut::<Json>();
+        drop(app().cad_points.get());
+        app().cad_points.set(null_mut::<Json>());
         update_ui();
         redraw();
     } else if cmd == CAD_INPUT_LINE || cmd == CAD_INPUT_POINT || cmd == CAD_INPUT_ARC {
         typed_cad(cmd);
     } else if cmd >= CAD_ARC_FREE && cmd <= CAD_ARC_ABOUT {
         setstr(
-            app.prefs,
+            app().prefs.get(),
             c"arcCreationMode".as_ptr().cast_mut(),
             ARC_MODE[(cmd - CAD_ARC_FREE) as usize],
         );

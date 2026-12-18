@@ -522,7 +522,7 @@ unsafe extern "C" fn find_editor(h: *mut c_void, out: i64) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn running_editor() -> *mut c_void {
     let mut peer: *mut c_void = null_mut();
-    EnumWindows(find_editor as *mut c_void, &raw mut peer as i64);
+    EnumWindows(find_editor, &raw mut peer as i64);
     peer
 }
 
@@ -744,7 +744,7 @@ enum ArchiveMode {
 
 fn archive_mode() -> ArchiveMode {
     // SAFETY: preferences are null or a live tree owned by the editor.
-    let mode = unsafe { json_text(app.prefs, c"autoArchive") };
+    let mode = unsafe { json_text(app().prefs.get(), c"autoArchive") };
     match mode.to_bytes() {
         b"off" => ArchiveMode::Off,
         b"daily" => ArchiveMode::Daily,
@@ -1025,7 +1025,7 @@ fn backup(
     };
     let dated = matches!(archive_mode(), ArchiveMode::Daily | ArchiveMode::Hourly);
     // SAFETY: preferences are null or a live tree owned by the editor.
-    let limit = unsafe { number(app.prefs, key(c"autoArchiveMax"), 30.0) };
+    let limit = unsafe { number(app().prefs.get(), key(c"autoArchiveMax"), 30.0) };
     let limit = clamp(limit, 1.0, 999.0) as usize;
 
     let mut result = SAVE_ERROR;
@@ -1314,30 +1314,25 @@ fn trim_recoveries() -> bool {
 }
 
 fn recovery_path() -> Option<Wide> {
-    // SAFETY: the editor state is only used on its own thread. Copy the text
-    // before any other code can change it.
-    let path = unsafe { Wide::new(&*addr_of!(app.recovery)) };
+    let path = Wide::new(&app().recovery.get());
     (!path.units().is_empty()).then_some(path)
 }
 
 fn set_recovery_path(path: &[u16]) {
-    // SAFETY: as above. App::recovery holds FOLDER_UNITS units.
-    unsafe { put_wide(addr_of_mut!(app.recovery).cast(), FOLDER_UNITS, path) };
+    let mut units = [0; FOLDER_UNITS];
+    if path.len() < units.len() {
+        units[..path.len()].copy_from_slice(path);
+    }
+    app().recovery.set(units);
 }
 
 fn plan_path() -> Wide {
-    // SAFETY: as above.
-    unsafe { Wide::new(wide_units(addr_of!(app.path).cast())) }
+    Wide::new(&app().path.get())
 }
 
-// The JSON text and revision of the current undo state.
 fn current_snapshot() -> Option<(*mut i8, u64)> {
-    // SAFETY: as above. The borrow ends before this function returns.
-    unsafe {
-        let history = &*addr_of!(app.doc.history);
-        let state = history.get(usize::try_from(app.doc.current).ok()?)?;
-        Some((state.json, state.revision))
-    }
+    let state = app().current_snapshot()?;
+    Some((state.json, state.revision))
 }
 
 #[no_mangle]
@@ -1350,8 +1345,8 @@ pub unsafe extern "C" fn recovery_close(discard: bool) {
     }
     std::mem::drop(guard);
     set_recovery_path(&[]);
-    app.recovery_revision = u64::MAX;
-    app.recovery_time = GetTickCount64();
+    app().recovery_revision.set(u64::MAX);
+    app().recovery_time.set(GetTickCount64());
 }
 
 fn new_recovery() -> bool {
@@ -1387,23 +1382,23 @@ fn new_recovery() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn recovery_due(now: u64, blur: bool) -> bool {
-    if !option(app.prefs, key(c"autosave"), true)
-        || !dirty(&raw mut app.doc)
-        || app.spec_edit
+    if !option(app().prefs.get(), key(c"autosave"), true)
+        || !dirty(app().doc.as_ptr())
+        || app().spec_edit.get()
         || visiting_specs()
-        || app.drag != 0
+        || app().drag.get() != 0
         || plan().is_null()
-        || current_snapshot().is_none_or(|(_, revision)| revision == app.recovery_revision)
+        || current_snapshot().is_none_or(|(_, revision)| revision == app().recovery_revision.get())
     {
         return false;
     }
     let wait = if blur {
         15_000
     } else {
-        let minutes = number(app.prefs, key(c"recoveryMinutes"), 10.0);
+        let minutes = number(app().prefs.get(), key(c"recoveryMinutes"), 10.0);
         clamp(minutes, 1.0, 120.0) as u64 * 60_000
     };
-    now.checked_sub(app.recovery_time)
+    now.checked_sub(app().recovery_time.get())
         .is_some_and(|elapsed| elapsed >= wait)
 }
 
@@ -1428,8 +1423,8 @@ pub unsafe extern "C" fn recovery_update(now: u64, blur: bool) -> bool {
     if json.is_null() || !save(&path, CStr::from_ptr(json)) {
         return false;
     }
-    app.recovery_time = now;
-    app.recovery_revision = revision;
+    app().recovery_time.set(now);
+    app().recovery_revision.set(revision);
     trim_recoveries()
 }
 
@@ -1469,7 +1464,7 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
         }
         let answer = if copy.owned {
             native_prompt(
-                app.main,
+                app().main.get(),
                 wide_ptr!("Open this copy as an unsaved plan?\n\nYes opens it. No discards the recovery copy. Cancel keeps it for later."),
                 wide_ptr!("Recover Auto Save"),
                 32 | 3,
@@ -1483,7 +1478,7 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
                 *lock(&LIVE) = guard;
                 set_recovery_path(copy.path.units());
                 if let Some((_, revision)) = current_snapshot() {
-                    app.recovery_revision = revision;
+                    app().recovery_revision.set(revision);
                 }
             }
             return restored;
@@ -1492,7 +1487,7 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
             return false;
         }
         if native_prompt(
-            app.main,
+            app().main.get(),
             wide_ptr!("Permanently discard this recovery copy?"),
             wide_ptr!("Recover Auto Save"),
             (48 | 4) | 256,
@@ -1512,7 +1507,7 @@ pub unsafe extern "C" fn manage_archives() {
         .filter(|dir| folder(dir, false));
     let opened = archive_folder()
         .filter(|base| folder(base, true))
-        .is_some_and(|base| native_folder(app.main, current.unwrap_or(base).as_ptr()));
+        .is_some_and(|base| native_folder(app().main.get(), current.unwrap_or(base).as_ptr()));
     if !opened {
         notice(wide_ptr!("Windows could not open the archive folder."));
     }

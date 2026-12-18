@@ -1,5 +1,15 @@
-//! Windows x64, OpenGL and C runtime interfaces used by the editor.
+//! Windows x64 and C runtime interfaces used by the editor.
+use crate::{DialogProc, RecordWriter};
 use core::ffi::c_void;
+
+// Windows x64 uses the same calling convention for these callbacks as the
+// desktop host. Keep their signatures checked at each registration site.
+pub type WindowEnumerator = unsafe extern "C" fn(*mut c_void, i64) -> i32;
+pub type MonitorEnumerator =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut tagRECT, i64) -> i32;
+pub type SubclassProc = unsafe extern "C" fn(*mut c_void, u32, u64, i64, u64, u64) -> i64;
+pub type TimerProc = unsafe extern "C" fn(*mut c_void, u32, u64, u32);
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct D2D1_FACTORY_OPTIONS {
@@ -101,7 +111,7 @@ pub struct IMFActivateVtbl {
     pub GetItemByIndex: *mut c_void,
     pub CopyAllItems: *mut c_void,
     pub ActivateObject:
-        unsafe extern "system" fn(*mut IMFActivate, *mut _GUID, *mut *mut c_void) -> i32,
+        unsafe extern "system" fn(*mut IMFActivate, *const _GUID, *mut *mut c_void) -> i32,
     pub ShutdownObject: unsafe extern "system" fn(*mut IMFActivate) -> i32,
     pub DetachObject: unsafe extern "system" fn(*mut IMFActivate) -> i32,
 }
@@ -202,10 +212,10 @@ pub struct IMFMediaTypeVtbl {
     pub SetItem: *mut c_void,
     pub DeleteItem: *mut c_void,
     pub DeleteAllItems: *mut c_void,
-    pub SetUINT32: unsafe extern "system" fn(*mut IMFMediaType, *mut _GUID, u32) -> i32,
-    pub SetUINT64: unsafe extern "system" fn(*mut IMFMediaType, *mut _GUID, u64) -> i32,
+    pub SetUINT32: unsafe extern "system" fn(*mut IMFMediaType, *const _GUID, u32) -> i32,
+    pub SetUINT64: unsafe extern "system" fn(*mut IMFMediaType, *const _GUID, u64) -> i32,
     pub SetDouble: *mut c_void,
-    pub SetGUID: unsafe extern "system" fn(*mut IMFMediaType, *mut _GUID, *mut _GUID) -> i32,
+    pub SetGUID: unsafe extern "system" fn(*mut IMFMediaType, *const _GUID, *const _GUID) -> i32,
     pub SetString: *mut c_void,
     pub SetBlob: *mut c_void,
     pub SetUnknown: *mut c_void,
@@ -410,7 +420,7 @@ pub struct IUnknown {
 #[derive(Copy, Clone)]
 pub struct IUnknownVtbl {
     pub QueryInterface:
-        unsafe extern "system" fn(*mut IUnknown, *mut _GUID, *mut *mut c_void) -> i32,
+        unsafe extern "system" fn(*mut IUnknown, *const _GUID, *mut *mut c_void) -> i32,
     pub AddRef: *mut c_void,
     pub Release: unsafe extern "system" fn(*mut IUnknown) -> u32,
 }
@@ -582,7 +592,7 @@ pub struct IWICFormatConverterVtbl {
     pub Initialize: unsafe extern "system" fn(
         *mut IWICFormatConverter,
         *mut IWICBitmapSource,
-        *mut _GUID,
+        *const _GUID,
         i32,
         *mut IWICPalette,
         f64,
@@ -604,7 +614,7 @@ pub struct IWICImagingFactoryVtbl {
     pub CreateDecoderFromFilename: unsafe extern "system" fn(
         *mut IWICImagingFactory,
         *mut u16,
-        *mut _GUID,
+        *const _GUID,
         u32,
         i32,
         *mut *mut IWICBitmapDecoder,
@@ -612,7 +622,7 @@ pub struct IWICImagingFactoryVtbl {
     pub CreateDecoderFromStream: unsafe extern "system" fn(
         *mut IWICImagingFactory,
         *mut IStream,
-        *mut _GUID,
+        *const _GUID,
         i32,
         *mut *mut IWICBitmapDecoder,
     ) -> i32,
@@ -621,8 +631,8 @@ pub struct IWICImagingFactoryVtbl {
     pub CreateDecoder: *mut c_void,
     pub CreateEncoder: unsafe extern "system" fn(
         *mut IWICImagingFactory,
-        *mut _GUID,
-        *mut _GUID,
+        *const _GUID,
+        *const _GUID,
         *mut *mut IWICBitmapEncoder,
     ) -> i32,
     pub CreatePalette: *mut c_void,
@@ -640,7 +650,7 @@ pub struct IWICImagingFactoryVtbl {
         *mut IWICImagingFactory,
         u32,
         u32,
-        *mut _GUID,
+        *const _GUID,
         i32,
         *mut *mut IWICBitmap,
     ) -> i32,
@@ -781,7 +791,7 @@ pub struct _FILE_DISPOSITION_INFO {
     pub DeleteFileW: u8,
 }
 #[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub struct _GUID {
     pub Data1: u32,
     pub Data2: u16,
@@ -2021,7 +2031,7 @@ pub struct tagTVITEMW {
 #[derive(Copy, Clone)]
 pub struct tagTVSORTCB {
     pub hParent: *mut c_void,
-    pub lpfnCompare: *mut c_void,
+    pub lpfnCompare: Option<unsafe extern "C" fn(i64, i64, i64) -> i32>,
     pub lParam: i64,
 }
 #[repr(C)]
@@ -2114,7 +2124,7 @@ pub struct tagWINDOWPLACEMENT {
 #[derive(Copy, Clone, Default)]
 pub struct tagWNDCLASSW {
     pub style: u32,
-    pub lpfnWndProc: *mut c_void,
+    pub lpfnWndProc: Option<DialogProc>,
     pub cbClsExtra: i32,
     pub cbWndExtra: i32,
     pub hInstance: *mut c_void,
@@ -2439,7 +2449,9 @@ pub const XmlNodeType_ProcessingInstruction: i32 = 7;
 pub const XmlReaderProperty_DtdProcessing: i32 = 4;
 pub const XmlReaderProperty_MaxElementDepth: i32 = 6;
 pub const XmlReaderProperty_XmlResolver: i32 = 3;
-extern "C" {
+// The safe declarations in this block take only scalar inputs, have no
+// lifetime or initialization preconditions, and do not invoke client code.
+unsafe extern "C" {
     pub fn AbortDoc(a0: *mut c_void) -> i32;
     pub fn AbortPath(a0: *mut c_void) -> i32;
     pub fn AcquireSRWLockExclusive(a0: *mut _RTL_SRWLOCK);
@@ -2488,16 +2500,16 @@ extern "C" {
     pub fn CloseThemeData(a0: *mut c_void) -> i32;
     pub fn CoCreateGuid(a0: *mut _GUID) -> i32;
     pub fn CoCreateInstance(
-        a0: *mut _GUID,
+        a0: *const _GUID,
         a1: *mut IUnknown,
         a2: u32,
-        a3: *mut _GUID,
+        a3: *const _GUID,
         a4: *mut *mut c_void,
     ) -> i32;
     pub fn CoInitializeEx(a0: *mut c_void, a1: u32) -> i32;
     pub fn CoTaskMemFree(a0: *mut c_void);
     pub fn CoUninitialize();
-    pub fn CommDlgExtendedError() -> u32;
+    pub safe fn CommDlgExtendedError() -> u32;
     pub fn CommandLineToArgvW(a0: *mut u16, a1: *mut i32) -> *mut *mut u16;
     pub fn CompareStringEx(
         a0: *mut u16,
@@ -2526,7 +2538,7 @@ extern "C" {
         a0: *mut c_void,
         a1: *mut u16,
         a2: *mut c_void,
-        a3: *mut c_void,
+        a3: DialogProc,
         a4: i64,
     ) -> *mut c_void;
     pub fn CreateDirectoryW(a0: *mut u16, a1: *mut _SECURITY_ATTRIBUTES) -> i32;
@@ -2597,7 +2609,7 @@ extern "C" {
         a10: *mut c_void,
         a11: *mut c_void,
     ) -> *mut c_void;
-    pub fn CreateXmlReader(a0: *mut _GUID, a1: *mut *mut c_void, a2: *mut IMalloc) -> i32;
+    pub fn CreateXmlReader(a0: *const _GUID, a1: *mut *mut c_void, a2: *mut IMalloc) -> i32;
     pub fn CryptAcquireContextW(a0: *mut u64, a1: *mut u16, a2: *mut u16, a3: u32, a4: u32) -> i32;
     pub fn CryptBinaryToStringA(a0: *mut u8, a1: u32, a2: u32, a3: *mut i8, a4: *mut u32) -> i32;
     pub fn CryptCreateHash(a0: u64, a1: u32, a2: u64, a3: u32, a4: *mut u64) -> i32;
@@ -2616,7 +2628,7 @@ extern "C" {
     ) -> i32;
     pub fn D2D1CreateFactory(
         a0: i32,
-        a1: *mut _GUID,
+        a1: *const _GUID,
         a2: *mut D2D1_FACTORY_OPTIONS,
         a3: *mut *mut c_void,
     ) -> i32;
@@ -2633,7 +2645,7 @@ extern "C" {
         a0: *mut c_void,
         a1: *mut u16,
         a2: *mut c_void,
-        a3: *mut c_void,
+        a3: DialogProc,
         a4: i64,
     ) -> i64;
     pub fn DispatchMessageW(a0: *mut tagMSG) -> i64;
@@ -2661,16 +2673,21 @@ extern "C" {
     pub fn EndPage(a0: *mut c_void) -> i32;
     pub fn EndPaint(a0: *mut c_void, a1: *mut tagPAINTSTRUCT) -> i32;
     pub fn EndPath(a0: *mut c_void) -> i32;
-    pub fn EnumChildWindows(a0: *mut c_void, a1: *mut c_void, a2: i64) -> i32;
-    pub fn EnumDisplayMonitors(a0: *mut c_void, a1: *mut tagRECT, a2: *mut c_void, a3: i64) -> i32;
+    pub fn EnumChildWindows(a0: *mut c_void, a1: WindowEnumerator, a2: i64) -> i32;
+    pub fn EnumDisplayMonitors(
+        a0: *mut c_void,
+        a1: *mut tagRECT,
+        a2: MonitorEnumerator,
+        a3: i64,
+    ) -> i32;
     pub fn EnumEnhMetaFile(
         a0: *mut c_void,
         a1: *mut c_void,
-        a2: *mut c_void,
+        a2: RecordWriter,
         a3: *mut c_void,
         a4: *mut tagRECT,
     ) -> i32;
-    pub fn EnumWindows(a0: *mut c_void, a1: i64) -> i32;
+    pub fn EnumWindows(a0: WindowEnumerator, a1: i64) -> i32;
     pub fn EqualRect(a0: *mut tagRECT, a1: *mut tagRECT) -> i32;
     pub fn ExtCreatePen(
         a0: u32,
@@ -2714,7 +2731,7 @@ extern "C" {
     pub fn FrameRect(a0: *mut c_void, a1: *mut tagRECT, a2: *mut c_void) -> i32;
     pub fn FreeLibrary(a0: *mut c_void) -> i32;
     pub fn GdiFlush() -> i32;
-    pub fn GetActiveProcessorCount(a0: u16) -> u32;
+    pub safe fn GetActiveProcessorCount(a0: u16) -> u32;
     pub fn GetActiveWindow() -> *mut c_void;
     pub fn GetAncestor(a0: *mut c_void, a1: u32) -> *mut c_void;
     pub fn GetCapture() -> *mut c_void;
@@ -2723,7 +2740,7 @@ extern "C" {
     pub fn GetClipBox(a0: *mut c_void, a1: *mut tagRECT) -> i32;
     pub fn GetComboBoxInfo(a0: *mut c_void, a1: *mut tagCOMBOBOXINFO) -> i32;
     pub fn GetCommandLineW() -> *mut u16;
-    pub fn GetCurrentProcessId() -> u32;
+    pub safe fn GetCurrentProcessId() -> u32;
     pub fn GetCursorPos(a0: *mut tagPOINT) -> i32;
     pub fn GetDC(a0: *mut c_void) -> *mut c_void;
     pub fn GetDCEx(a0: *mut c_void, a1: *mut c_void, a2: u32) -> *mut c_void;
@@ -2751,9 +2768,9 @@ extern "C" {
     pub fn GetFocus() -> *mut c_void;
     pub fn GetFullPathNameW(a0: *mut u16, a1: u32, a2: *mut u16, a3: *mut *mut u16) -> u32;
     pub fn GetHGlobalFromStream(a0: *mut IStream, a1: *mut *mut c_void) -> i32;
-    pub fn GetKeyState(a0: i32) -> i16;
+    pub safe fn GetKeyState(a0: i32) -> i16;
     pub fn GetLastActivePopup(a0: *mut c_void) -> *mut c_void;
-    pub fn GetLastError() -> u32;
+    pub safe fn GetLastError() -> u32;
     pub fn GetLocalTime(a0: *mut _SYSTEMTIME);
     pub fn GetMenu(a0: *mut c_void) -> *mut c_void;
     pub fn GetMenuItemCount(a0: *mut c_void) -> i32;
@@ -2778,9 +2795,9 @@ extern "C" {
     pub fn GetScrollPos(a0: *mut c_void, a1: i32) -> i32;
     pub fn GetStockObject(a0: i32) -> *mut c_void;
     pub fn GetStringTypeW(a0: u32, a1: *mut u16, a2: i32, a3: *mut u16) -> i32;
-    pub fn GetSysColor(a0: i32) -> u32;
+    pub safe fn GetSysColor(a0: i32) -> u32;
     pub fn GetSysColorBrush(a0: i32) -> *mut c_void;
-    pub fn GetSystemMetricsForDpi(a0: i32, a1: u32) -> i32;
+    pub safe fn GetSystemMetricsForDpi(a0: i32, a1: u32) -> i32;
     pub fn GetSystemTime(a0: *mut _SYSTEMTIME);
     pub fn GetSystemTimeAsFileTime(a0: *mut _FILETIME);
     pub fn GetTempPathW(a0: u32, a1: *mut u16) -> u32;
@@ -2796,7 +2813,7 @@ extern "C" {
     pub fn GetTextExtentPoint32W(a0: *mut c_void, a1: *mut u16, a2: i32, a3: *mut tagSIZE) -> i32;
     pub fn GetTextExtentPointI(a0: *mut c_void, a1: *mut u16, a2: i32, a3: *mut tagSIZE) -> i32;
     pub fn GetTextMetricsW(a0: *mut c_void, a1: *mut tagTEXTMETRICW) -> i32;
-    pub fn GetTickCount64() -> u64;
+    pub safe fn GetTickCount64() -> u64;
     pub fn GetTimeFormatEx(
         a0: *mut u16,
         a1: u32,
@@ -2849,7 +2866,7 @@ extern "C" {
     pub fn IsDlgButtonChecked(a0: *mut c_void, a1: i32) -> u32;
     pub fn IsIconic(a0: *mut c_void) -> i32;
     pub fn IsRectEmpty(a0: *mut tagRECT) -> i32;
-    pub fn IsValidCodePage(a0: u32) -> i32;
+    pub safe fn IsValidCodePage(a0: u32) -> i32;
     pub fn IsWindow(a0: *mut c_void) -> i32;
     pub fn IsWindowEnabled(a0: *mut c_void) -> i32;
     pub fn IsWindowVisible(a0: *mut c_void) -> i32;
@@ -2906,7 +2923,7 @@ extern "C" {
         a3: u32,
         a4: u32,
     ) -> u32;
-    pub fn MulDiv(a0: i32, a1: i32, a2: i32) -> i32;
+    pub safe fn MulDiv(a0: i32, a1: i32, a2: i32) -> i32;
     pub fn MultiByteToWideChar(
         a0: u32,
         a1: u32,
@@ -2958,6 +2975,7 @@ extern "C" {
         a5: *mut c_void,
         a6: *mut u32,
     ) -> i32;
+    pub fn UnregisterClassW(name: *const u16, instance: *mut c_void) -> i32;
     pub fn RegisterClassW(a0: *mut tagWNDCLASSW) -> u16;
     pub fn RegisterRawInputDevices(a0: *mut tagRAWINPUTDEVICE, a1: u32, a2: u32) -> i32;
     pub fn ReleaseCapture() -> i32;
@@ -2967,7 +2985,7 @@ extern "C" {
     pub fn ReleaseSRWLockShared(a0: *mut _RTL_SRWLOCK);
     pub fn RemoveDirectoryW(a0: *mut u16) -> i32;
     pub fn RemovePropW(a0: *mut c_void, a1: *mut u16) -> *mut c_void;
-    pub fn RemoveWindowSubclass(a0: *mut c_void, a1: *mut c_void, a2: u64) -> i32;
+    pub fn RemoveWindowSubclass(a0: *mut c_void, a1: SubclassProc, a2: u64) -> i32;
     pub fn RestoreDC(a0: *mut c_void, a1: i32) -> i32;
     pub fn ResumeThread(a0: *mut c_void) -> u32;
     pub fn RoundRect(a0: *mut c_void, a1: i32, a2: i32, a3: i32, a4: i32, a5: i32, a6: i32) -> i32;
@@ -3048,7 +3066,7 @@ extern "C" {
     pub fn SetStretchBltMode(a0: *mut c_void, a1: i32) -> i32;
     pub fn SetTextAlign(a0: *mut c_void, a1: u32) -> u32;
     pub fn SetTextColor(a0: *mut c_void, a1: u32) -> u32;
-    pub fn SetTimer(a0: *mut c_void, a1: u64, a2: u32, a3: *mut c_void) -> u64;
+    pub fn SetTimer(a0: *mut c_void, a1: u64, a2: u32, a3: Option<TimerProc>) -> u64;
     pub fn SetViewportExtEx(a0: *mut c_void, a1: i32, a2: i32, a3: *mut tagSIZE) -> i32;
     pub fn SetViewportOrgEx(a0: *mut c_void, a1: i32, a2: i32, a3: *mut tagPOINT) -> i32;
     pub fn SetWindowExtEx(a0: *mut c_void, a1: i32, a2: i32, a3: *mut tagSIZE) -> i32;
@@ -3062,7 +3080,7 @@ extern "C" {
         a5: i32,
         a6: u32,
     ) -> i32;
-    pub fn SetWindowSubclass(a0: *mut c_void, a1: *mut c_void, a2: u64, a3: u64) -> i32;
+    pub fn SetWindowSubclass(a0: *mut c_void, a1: SubclassProc, a2: u64, a3: u64) -> i32;
     pub fn SetWindowTextW(a0: *mut c_void, a1: *mut u16) -> i32;
     pub fn SetWindowTheme(a0: *mut c_void, a1: *mut u16, a2: *mut u16) -> i32;
     pub fn ShellExecuteW(
@@ -3108,7 +3126,7 @@ extern "C" {
         a11: u32,
         a12: u32,
     ) -> i32;
-    pub fn StringFromGUID2(a0: *mut _GUID, a1: *mut u16, a2: i32) -> i32;
+    pub fn StringFromGUID2(a0: *const _GUID, a1: *mut u16, a2: i32) -> i32;
     pub fn SwapBuffers(a0: *mut c_void) -> i32;
     pub fn SystemParametersInfoW(a0: u32, a1: u32, a2: *mut c_void, a3: u32) -> i32;
     pub fn TerminateProcess(a0: *mut c_void, a1: u32) -> i32;
@@ -3191,128 +3209,6 @@ extern "C" {
     pub fn fseek(a0: *mut c_void, a1: i32, a2: i32) -> i32;
     pub fn ftell(a0: *mut c_void) -> i32;
     pub fn fwrite(a0: *mut c_void, a1: usize, a2: usize, a3: *mut c_void) -> usize;
-    pub fn glAlphaFunc(a0: u32, a1: f32);
-    pub fn glBegin(a0: u32);
-    pub fn glBindTexture(a0: u32, a1: u32);
-    pub fn glBlendFunc(a0: u32, a1: u32);
-    pub fn glCallList(a0: u32);
-    pub fn glClear(a0: u32);
-    pub fn glClearColor(a0: f32, a1: f32, a2: f32, a3: f32);
-    pub fn glClipPlane(a0: u32, a1: *mut f64);
-    pub fn glColor3ub(a0: u8, a1: u8, a2: u8);
-    pub fn glColor3ubv(a0: *mut u8);
-    pub fn glColor4ub(a0: u8, a1: u8, a2: u8, a3: u8);
-    pub fn glColorMaterial(a0: u32, a1: u32);
-    pub fn glCopyTexSubImage2D(
-        a0: u32,
-        a1: i32,
-        a2: i32,
-        a3: i32,
-        a4: i32,
-        a5: i32,
-        a6: i32,
-        a7: i32,
-    );
-    pub fn glCullFace(a0: u32);
-    pub fn glDeleteLists(a0: u32, a1: i32);
-    pub fn glDeleteTextures(a0: i32, a1: *mut u32);
-    pub fn glDepthFunc(a0: u32);
-    pub fn glDepthMask(a0: u8);
-    pub fn glDepthRange(a0: f64, a1: f64);
-    pub fn glDisable(a0: u32);
-    pub fn glDrawPixels(a0: i32, a1: i32, a2: u32, a3: u32, a4: *mut c_void);
-    pub fn glEnable(a0: u32);
-    pub fn glEnd();
-    pub fn glEndList();
-    pub fn glFinish();
-    pub fn glFlush();
-    pub fn glFrustum(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
-    pub fn glGenLists(a0: i32) -> u32;
-    pub fn glGenTextures(a0: i32, a1: *mut u32);
-    pub fn glGetDoublev(a0: u32, a1: *mut f64);
-    pub fn glGetError() -> u32;
-    pub fn glGetIntegerv(a0: u32, a1: *mut i32);
-    pub fn glGetString(a0: u32) -> *mut u8;
-    pub fn glLightModelfv(a0: u32, a1: *mut f32);
-    pub fn glLightModeli(a0: u32, a1: i32);
-    pub fn glLightf(a0: u32, a1: u32, a2: f32);
-    pub fn glLightfv(a0: u32, a1: u32, a2: *mut f32);
-    pub fn glLineWidth(a0: f32);
-    pub fn glLoadIdentity();
-    pub fn glMaterialf(a0: u32, a1: u32, a2: f32);
-    pub fn glMaterialfv(a0: u32, a1: u32, a2: *mut f32);
-    pub fn glMatrixMode(a0: u32);
-    pub fn glMultMatrixd(a0: *mut f64);
-    pub fn glNewList(a0: u32, a1: u32);
-    pub fn glNormal3d(a0: f64, a1: f64, a2: f64);
-    pub fn glOrtho(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64);
-    pub fn glPixelZoom(a0: f32, a1: f32);
-    pub fn glPolygonMode(a0: u32, a1: u32);
-    pub fn glPolygonOffset(a0: f32, a1: f32);
-    pub fn glPopAttrib();
-    pub fn glPopMatrix();
-    pub fn glPushAttrib(a0: u32);
-    pub fn glPushMatrix();
-    pub fn glRasterPos2d(a0: f64, a1: f64);
-    pub fn glRasterPos2i(a0: i32, a1: i32);
-    pub fn glReadPixels(a0: i32, a1: i32, a2: i32, a3: i32, a4: u32, a5: u32, a6: *mut c_void);
-    pub fn glRecti(a0: i32, a1: i32, a2: i32, a3: i32);
-    pub fn glRotated(a0: f64, a1: f64, a2: f64, a3: f64);
-    pub fn glScaled(a0: f64, a1: f64, a2: f64);
-    pub fn glScalef(a0: f32, a1: f32, a2: f32);
-    pub fn glScissor(a0: i32, a1: i32, a2: i32, a3: i32);
-    pub fn glTexCoord2d(a0: f64, a1: f64);
-    pub fn glTexCoord2i(a0: i32, a1: i32);
-    pub fn glTexCoord4d(a0: f64, a1: f64, a2: f64, a3: f64);
-    pub fn glTexImage2D(
-        a0: u32,
-        a1: i32,
-        a2: i32,
-        a3: i32,
-        a4: i32,
-        a5: i32,
-        a6: u32,
-        a7: u32,
-        a8: *mut c_void,
-    );
-    pub fn glTexParameteri(a0: u32, a1: u32, a2: i32);
-    pub fn glTranslated(a0: f64, a1: f64, a2: f64);
-    pub fn glVertex2d(a0: f64, a1: f64);
-    pub fn glVertex2i(a0: i32, a1: i32);
-    pub fn glVertex3d(a0: f64, a1: f64, a2: f64);
-    pub fn glViewport(a0: i32, a1: i32, a2: i32, a3: i32);
-    pub fn gluBuild2DMipmaps(
-        a0: u32,
-        a1: i32,
-        a2: i32,
-        a3: i32,
-        a4: u32,
-        a5: u32,
-        a6: *mut c_void,
-    ) -> i32;
-    pub fn gluLookAt(
-        a0: f64,
-        a1: f64,
-        a2: f64,
-        a3: f64,
-        a4: f64,
-        a5: f64,
-        a6: f64,
-        a7: f64,
-        a8: f64,
-    );
-    pub fn gluPerspective(a0: f64, a1: f64, a2: f64, a3: f64);
-    pub fn gluProject(
-        a0: f64,
-        a1: f64,
-        a2: f64,
-        a3: *mut f64,
-        a4: *mut f64,
-        a5: *mut i32,
-        a6: *mut f64,
-        a7: *mut f64,
-        a8: *mut f64,
-    ) -> i32;
     pub fn isalnum(a0: i32) -> i32;
     pub fn isalpha(a0: i32) -> i32;
     pub fn isdigit(a0: i32) -> i32;
@@ -3376,33 +3272,28 @@ extern "C" {
     pub fn wcstok_s(a0: *mut u16, a1: *mut u16, a2: *mut *mut u16) -> *mut u16;
     pub fn wcstol(a0: *mut u16, a1: *mut *mut u16, a2: i32) -> i32;
     pub fn wcstoul(a0: *mut u16, a1: *mut *mut u16, a2: i32) -> u32;
-    pub fn wglCreateContext(a0: *mut c_void) -> *mut c_void;
-    pub fn wglDeleteContext(a0: *mut c_void) -> i32;
-    pub fn wglGetCurrentContext() -> *mut c_void;
-    pub fn wglGetCurrentDC() -> *mut c_void;
     pub fn wglGetProcAddress(a0: *mut i8) -> *mut c_void;
-    pub fn wglMakeCurrent(a0: *mut c_void, a1: *mut c_void) -> i32;
     pub fn wmemcpy(a0: *mut u16, a1: *mut u16, a2: usize) -> *mut u16;
-    pub static mut CLSID_WICImagingFactory2: _GUID;
-    pub static mut GUID_ContainerFormatJpeg: _GUID;
-    pub static mut GUID_ContainerFormatPng: _GUID;
-    pub static mut GUID_WICPixelFormat24bppBGR: _GUID;
-    pub static mut GUID_WICPixelFormat32bppBGRA: _GUID;
-    pub static mut GUID_WICPixelFormat32bppPBGRA: _GUID;
-    pub static mut IID_IMFTransform: _GUID;
-    pub static mut IID_IWICImagingFactory: _GUID;
-    pub static mut MFMediaType_Video: _GUID;
-    pub static mut MFT_CATEGORY_VIDEO_ENCODER: _GUID;
-    pub static mut MFVideoFormat_H264: _GUID;
-    pub static mut MFVideoFormat_NV12: _GUID;
-    pub static mut MFVideoFormat_VP90: _GUID;
-    pub static mut MF_MT_AVG_BITRATE: _GUID;
-    pub static mut MF_MT_FRAME_RATE: _GUID;
-    pub static mut MF_MT_FRAME_SIZE: _GUID;
-    pub static mut MF_MT_INTERLACE_MODE: _GUID;
-    pub static mut MF_MT_MAJOR_TYPE: _GUID;
-    pub static mut MF_MT_PIXEL_ASPECT_RATIO: _GUID;
-    pub static mut MF_MT_SUBTYPE: _GUID;
+    pub static CLSID_WICImagingFactory2: _GUID;
+    pub static GUID_ContainerFormatJpeg: _GUID;
+    pub static GUID_ContainerFormatPng: _GUID;
+    pub static GUID_WICPixelFormat24bppBGR: _GUID;
+    pub static GUID_WICPixelFormat32bppBGRA: _GUID;
+    pub static GUID_WICPixelFormat32bppPBGRA: _GUID;
+    pub static IID_IMFTransform: _GUID;
+    pub static IID_IWICImagingFactory: _GUID;
+    pub static MFMediaType_Video: _GUID;
+    pub static MFT_CATEGORY_VIDEO_ENCODER: _GUID;
+    pub static MFVideoFormat_H264: _GUID;
+    pub static MFVideoFormat_NV12: _GUID;
+    pub static MFVideoFormat_VP90: _GUID;
+    pub static MF_MT_AVG_BITRATE: _GUID;
+    pub static MF_MT_FRAME_RATE: _GUID;
+    pub static MF_MT_FRAME_SIZE: _GUID;
+    pub static MF_MT_INTERLACE_MODE: _GUID;
+    pub static MF_MT_MAJOR_TYPE: _GUID;
+    pub static MF_MT_PIXEL_ASPECT_RATIO: _GUID;
+    pub static MF_MT_SUBTYPE: _GUID;
 }
 
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -3411,18 +3302,6 @@ use core::sync::atomic::{AtomicI32, Ordering};
 #[inline]
 pub unsafe fn load_shared(p: *mut i32) -> i32 {
     AtomicI32::from_ptr(p).load(Ordering::Acquire)
-}
-#[inline]
-pub unsafe fn _InterlockedDecrement(p: *mut i32) -> i32 {
-    AtomicI32::from_ptr(p)
-        .fetch_sub(1, Ordering::SeqCst)
-        .wrapping_sub(1)
-}
-#[inline]
-pub unsafe fn _InterlockedIncrement(p: *mut i32) -> i32 {
-    AtomicI32::from_ptr(p)
-        .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1)
 }
 #[inline]
 pub unsafe fn _InterlockedExchange(p: *mut i32, value: i32) -> i32 {
@@ -3552,4 +3431,64 @@ pub fn hypot(x: f64, y: f64) -> f64 {
 #[inline]
 pub fn pow(x: f64, y: f64) -> f64 {
     x.powf(y)
+}
+
+/// A single COM reference. NonNull prevents sending an apartment-bound
+/// interface to another thread. A borrowed raw pointer never transfers it.
+pub(crate) struct Com<T>(std::ptr::NonNull<T>);
+
+impl<T> Com<T> {
+    /// # Safety
+    /// The pointer must be null or a valid COM interface with one owned
+    /// reference. Keep its apartment initialized until this owner is dropped.
+    pub(crate) unsafe fn from_raw(p: *mut T) -> Option<Self> {
+        std::ptr::NonNull::new(p).map(Self)
+    }
+
+    pub(crate) fn ptr(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+}
+
+impl<T> Drop for Com<T> {
+    fn drop(&mut self) {
+        let object = self.ptr().cast::<IUnknown>();
+        // SAFETY: COM guarantees this prefix on every interface vtable.
+        // Only from_raw can create an owner and it transfers one reference.
+        unsafe {
+            ((*(*object).lpVtbl).Release)(object);
+        }
+    }
+}
+
+/// Balances a successful CoInitializeEx on the same thread, including S_FALSE.
+/// A thread already initialized in a different mode retains its own apartment.
+#[must_use]
+pub(crate) struct ComApartment {
+    initialized: bool,
+    thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl ComApartment {
+    pub(crate) fn single_threaded() -> Self {
+        // SAFETY: the reserved parameter is null. Calls and cleanup are
+        // paired by this non-transferable owner.
+        let initialized =
+            unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32) } >= 0;
+        Self {
+            initialized,
+            thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: this owner represents one successful call on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
 }

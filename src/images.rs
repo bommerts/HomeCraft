@@ -2,9 +2,9 @@ use crate::*;
 unsafe fn view_size(three: bool) -> tagSIZE {
     let mut r: tagRECT = tagRECT::default();
     let window: *mut c_void = if (three as i32) != 0 {
-        app.gl
+        app().gl.get()
     } else {
-        app.canvas
+        app().canvas.get()
     };
     if !window.is_null() && GetClientRect(window, &raw mut r) != 0 && r.right > 0 && r.bottom > 0 {
         return tagSIZE {
@@ -12,10 +12,10 @@ unsafe fn view_size(three: bool) -> tagSIZE {
             cy: r.bottom,
         };
     }
-    if app.width > 0 && app.height > 0 {
+    if app().width.get() > 0 && app().height.get() > 0 {
         return tagSIZE {
-            cx: app.width,
-            cy: app.height,
+            cx: app().width.get(),
+            cy: app().height.get(),
         };
     }
     return if (three as i32) != 0 {
@@ -28,7 +28,7 @@ unsafe fn view_size(three: bool) -> tagSIZE {
 #[no_mangle]
 pub unsafe extern "C" fn image_layout(o: *mut Json, three: bool, out: *mut ImageLayout) -> bool {
     (*out) = ImageLayout {
-        level: app.level,
+        level: app().level.get(),
         ..Default::default()
     };
     let mut size: tagSIZE = view_size(three);
@@ -79,15 +79,14 @@ pub unsafe extern "C" fn image_layout(o: *mut Json, three: bool, out: *mut Image
         return false;
     }
     if is(o, c"area".as_ptr().cast_mut(), c"view".as_ptr().cast_mut()) {
-        (*out).center = app.center;
-        (*out).zoom = app.zoom;
+        (*out).center = app().center.get();
+        (*out).zoom = app().zoom.get();
         (*out).logical_width = size.cx;
         (*out).logical_height = size.cy;
     } else {
-        let state: PlanWindow =
-            begin_plan_output((*out).level, o, v(0.0f64, 0.0f64), 2.0f64, 4000, 4000);
+        let state = PlanOutput::begin((*out).level, o, v(0.0f64, 0.0f64), 2.0f64, 4000, 4000);
         let b: Bounds = measure_output();
-        end_plan_output(state);
+        std::mem::drop(state);
         if !b.valid {
             return false;
         }
@@ -126,51 +125,48 @@ pub unsafe extern "C" fn image_layout(o: *mut Json, three: bool, out: *mut Image
     return (fpclassify(2, 1, -1i32, -2i32, 0, (*out).zoom as f64) <= 0 && (*out).zoom > 0.0f64);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Picture {
-    pub size: ImageLayout,
-    pub saved: PlanWindow,
-    pub dc: *mut c_void,
-    pub bitmap: *mut c_void,
-    pub prev: *mut c_void,
-    pub pixels: *mut u8,
-    pub first: i32,
-    pub lines: i32,
-    pub plan_output: bool,
-}
-unsafe fn close_picture(im: *mut Picture) {
-    if (*im).plan_output {
-        end_plan_output((*im).saved);
-    }
-    if !(*im).prev.is_null() {
-        SelectObject((*im).dc, (*im).prev);
-    }
-    if !(*im).bitmap.is_null() {
-        DeleteObject((*im).bitmap);
-    }
-    if !(*im).dc.is_null() {
-        DeleteDC((*im).dc);
-    }
+// Both paths keep the bitmap and its backing storage together. Plan images
+// can be drawn in strips, with the encoder borrowing one strip at a time.
+enum PictureSource {
+    Camera(OwnedBitmap),
+    Plan {
+        _output: PlanOutput,
+        surface: MemorySurface,
+        cached: Option<(i32, i32)>,
+        capacity: i32,
+    },
 }
 
-unsafe fn top_down(pixels: *mut u8, w: i32, h: i32) {
-    let stride: usize = (w as usize) * 4usize;
-    let row: *mut u8 = (resize(null_mut::<c_void>(), stride) as *mut u8);
-    {
-        let mut y: i32 = 0;
-        while y < h / 2 {
-            {
-                let a: *mut u8 = pixels.offset(((y as usize) * stride) as isize);
-                let b: *mut u8 = pixels.offset((((h - y - 1) as usize) * stride) as isize);
-                memcpy(row as *mut c_void, a as *mut c_void, stride);
-                memcpy(a as *mut c_void, b as *mut c_void, stride);
-                memcpy(b as *mut c_void, row as *mut c_void, stride);
-            }
-            y += 1;
-        }
+struct Picture {
+    size: ImageLayout,
+    source: PictureSource,
+}
+
+fn top_down(pixels: &mut [u32], width: i32, height: i32) -> bool {
+    if gl::pixel_count(width, height) != Some(pixels.len()) {
+        return false;
     }
-    free(row as *mut c_void);
+    let stride = width as usize;
+    let middle = (height as usize / 2) * stride;
+    let (top, rest) = pixels.split_at_mut(middle);
+    for (first, last) in top
+        .chunks_exact_mut(stride)
+        .zip(rest.rchunks_exact_mut(stride))
+    {
+        first.swap_with_slice(last);
+    }
+    true
+}
+
+#[test]
+fn image_rows_flip_only_complete_rows_and_preserve_the_middle() {
+    let mut pixels = [1, 2, 3, 4, 5, 6];
+    assert!(!top_down(&mut pixels, 4, 2));
+    assert!(!top_down(&mut pixels, 0, 1));
+    assert!(top_down(&mut pixels, 2, 3));
+    assert_eq!(pixels, [5, 6, 3, 4, 1, 2]);
+    assert!(top_down(&mut pixels, 3, 2));
+    assert_eq!(pixels, [4, 1, 2, 5, 6, 3]);
 }
 
 #[no_mangle]
@@ -180,159 +176,152 @@ pub unsafe extern "C" fn camera_picture(
     width: i32,
     height: i32,
 ) -> bool {
-    let mut pixels: *mut u8 = null_mut::<u8>();
-    let bitmap: *mut c_void = camera_bitmap(width, height, camera, &raw mut pixels, true);
-    if bitmap.is_null() {
+    let Some(mut bitmap) = camera_image(width, height, camera, true) else {
         return false;
-    }
-    top_down(pixels, width, height);
-    let ok: bool = picture_jpeg(picture, pixels, width, height);
-    DeleteObject(bitmap);
-    return ok;
+    };
+    // SAFETY: the camera DC is detached. JPEG encoding reads the supplied
+    // frame synchronously before the owning bitmap is released.
+    let Some(pixels) = (unsafe { bitmap.pixels_mut() }) else {
+        return false;
+    };
+    top_down(pixels, width, height)
+        && picture_jpeg(picture, pixels.as_mut_ptr().cast(), width, height)
 }
 
-unsafe fn open_picture(
-    im: *mut Picture,
-    size: ImageLayout,
-    o: *mut Json,
-    three: bool,
-    full: bool,
-) -> bool {
-    (*im) = Picture {
-        size: size,
-        first: -1i32,
-        ..Default::default()
-    };
-    let w: i32 = size.width;
-    let h: i32 = size.height;
-    if three {
-        let old: i32 = app.view;
-        let mut automatic: *mut Json = null_mut::<Json>();
-        let mut pose: *mut Json = null_mut::<Json>();
-        if app.view == PLAN_VIEW {
-            if (app.tiled as i32) != 0 && app.tiled_view > PLAN_VIEW && !app.lens.is_null() {
-                app.view = app.tiled_view;
-            } else if ({
-                let value = recent_camera_pose();
-                pose = value;
-                value
-            })
-            .is_null()
+impl Picture {
+    unsafe fn camera(size: ImageLayout) -> Option<Self> {
+        let old = app().view.get();
+        let mut automatic = null_mut();
+        let mut pose = null_mut();
+        if old == PLAN_VIEW {
+            if app().tiled.get()
+                && app().tiled_view.get() > PLAN_VIEW
+                && !app().lens.get().is_null()
             {
-                automatic = {
-                    let value = node(OBJECT);
-                    pose = value;
-                    value
-                };
-                capture_camera(pose);
-                camera_look(plan(), pose);
+                app().view.set(app().tiled_view.get());
+            } else {
+                pose = recent_camera_pose();
+                if pose.is_null() {
+                    automatic = node(OBJECT);
+                    pose = automatic;
+                    capture_camera(pose);
+                    camera_look(plan(), pose);
+                }
             }
         }
-        (*im).bitmap = camera_bitmap(w, h, pose, &raw mut (*im).pixels, true);
-        app.view = old;
+        let image = camera_image(size.width, size.height, pose, true);
+        app().view.set(old);
         drop(automatic);
-        if (*im).bitmap.is_null() {
-            return false;
+        let mut bitmap = image?;
+        // SAFETY: the offscreen context and drawing DC were released.
+        if !top_down(unsafe { bitmap.pixels_mut()? }, size.width, size.height) {
+            return None;
         }
-        top_down((*im).pixels, w, h);
-        return true;
-    }
-    (*im).dc = CreateCompatibleDC(null_mut::<c_void>());
-    if (*im).dc.is_null() {
-        return false;
-    }
-    let lines: i32 = if (full as i32) != 0 {
-        h
-    } else {
-        image_strip(w, h)
-    };
-    let mut bi: tagBITMAPINFO = tagBITMAPINFO {
-        bmiHeader: tagBITMAPINFOHEADER {
-            biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-            biWidth: w,
-            biHeight: -lines,
-            biPlanes: 1u16,
-            biBitCount: 32u16,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    (*im).bitmap = CreateDIBSection(
-        (*im).dc,
-        &raw mut bi,
-        0u32,
-        &raw mut (*im).pixels as *mut *mut c_void,
-        null_mut::<c_void>(),
-        0u32,
-    );
-    if (*im).bitmap.is_null()
-        || ({
-            let value = SelectObject((*im).dc, (*im).bitmap);
-            (*im).prev = value;
-            value
+        Some(Self {
+            size,
+            source: PictureSource::Camera(bitmap),
         })
-        .is_null()
-        || SetMapMode((*im).dc, 8) == 0
-        || SetWindowExtEx(
-            (*im).dc,
+    }
+
+    unsafe fn open(size: ImageLayout, options: *mut Json, three: bool, full: bool) -> Option<Self> {
+        if three {
+            return Self::camera(size);
+        }
+        let (w, h) = (size.width, size.height);
+        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+            return None;
+        }
+        let capacity = if full { h } else { image_strip(w, h) };
+        let surface = MemorySurface::dib(w, -capacity)?;
+        let dc = surface.dc();
+        if SetMapMode(dc, 8) == 0
+            || SetWindowExtEx(dc, size.logical_width, size.logical_height, null_mut()) == 0
+            || SetViewportExtEx(dc, w, h, null_mut()) == 0
+        {
+            return None;
+        }
+        let output = PlanOutput::begin(
+            size.level,
+            options,
+            size.center,
+            size.zoom,
             size.logical_width,
             size.logical_height,
-            null_mut::<tagSIZE>(),
-        ) == 0
-        || SetViewportExtEx((*im).dc, w, h, null_mut::<tagSIZE>()) == 0
-    {
-        close_picture(im);
-        return false;
+        );
+        Some(Self {
+            size,
+            source: PictureSource::Plan {
+                _output: output,
+                surface,
+                cached: None,
+                capacity,
+            },
+        })
     }
-    (*im).saved = begin_plan_output(
-        size.level,
-        o,
-        size.center,
-        size.zoom,
-        size.logical_width,
-        size.logical_height,
-    );
-    (*im).plan_output = true;
-    return true;
+
+    fn rows(&mut self, y: i32, lines: i32) -> Option<&mut [u32]> {
+        let end = y.checked_add(lines)?;
+        if y < 0 || lines <= 0 || end > self.size.height {
+            return None;
+        }
+        let width = self.size.width as usize;
+        match &mut self.source {
+            PictureSource::Camera(bitmap) => {
+                // SAFETY: a camera bitmap has no DC attached.
+                unsafe { bitmap.pixels_mut()? }.get_mut(y as usize * width..end as usize * width)
+            }
+            PictureSource::Plan {
+                surface,
+                cached,
+                capacity,
+                ..
+            } => {
+                if lines > *capacity {
+                    return None;
+                }
+                if *cached != Some((y, lines)) {
+                    // SAFETY: this private surface lives as long as its plan output.
+                    // Only this owner issues draws, before lending out the pixels.
+                    unsafe {
+                        if SetViewportOrgEx(surface.dc(), 0, -y, null_mut()) == 0 {
+                            return None;
+                        }
+                        render_plan(surface.dc());
+                    }
+                    *cached = Some((y, lines));
+                }
+                // SAFETY: pixels_mut synchronizes completed drawing. The returned
+                // borrow prevents a second draw while the encoder reads the strip.
+                unsafe { surface.pixels_mut()? }.get_mut(..lines as usize * width)
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn picture_rows(source: *mut c_void, y: i32, lines: i32) -> *mut u8 {
-    let im: *mut Picture = source as *mut Picture;
-    if !(*im).plan_output {
-        return (*im)
-            .pixels
-            .offset(((y as usize) * ((*im).size.width as usize) * 4usize) as isize);
-    }
-    if (*im).first != y || (*im).lines != lines {
-        if SetViewportOrgEx((*im).dc, 0, -y, null_mut::<tagPOINT>()) == 0 {
-            return null_mut::<u8>();
-        }
-        render_plan((*im).dc);
-        if GdiFlush() == 0 {
-            return null_mut::<u8>();
-        }
-        (*im).first = y;
-        (*im).lines = lines;
-    }
-    return (*im).pixels;
+    // SAFETY: save_layout supplies this stack object only to its synchronous
+    // encoder. Each strip is consumed before another request can be made.
+    let Some(picture) = (unsafe { source.cast::<Picture>().as_mut() }) else {
+        return null_mut();
+    };
+    picture
+        .rows(y, lines)
+        .map_or(null_mut(), |pixels| pixels.as_mut_ptr().cast())
 }
 
-unsafe fn save_layout(path: *mut u16, o: *mut Json, size: ImageLayout, three: bool) -> bool {
-    let mut im: Picture = Picture::default();
-    if !open_picture(&raw mut im, size, o, three, false) {
+unsafe fn save_layout(path: *mut u16, options: *mut Json, size: ImageLayout, three: bool) -> bool {
+    let Some(mut picture) = Picture::open(size, options, three, false) else {
         return false;
-    }
-    let ok: bool = save_image_rows(
+    };
+    save_image_rows(
         path,
         size.width,
         size.height,
-        o,
+        options,
         Some(picture_rows),
-        &raw mut im as *mut c_void,
-        null_mut::<i32>(),
-    );
-    close_picture(&raw mut im);
-    return ok;
+        std::ptr::from_mut(&mut picture).cast(),
+        null_mut(),
+    )
 }
 
 #[no_mangle]
@@ -358,7 +347,7 @@ pub unsafe extern "C" fn capture_picture(
         ImageLayout {
             width: w,
             height: h,
-            level: app.level,
+            level: app().level.get(),
             ..Default::default()
         },
         true,
@@ -369,11 +358,11 @@ pub unsafe extern "C" fn capture_picture(
 
 #[no_mangle]
 pub unsafe extern "C" fn write_current_png(f: *mut c_void) -> bool {
-    let three: bool = app.view != PLAN_VIEW;
+    let three: bool = app().view.get() != PLAN_VIEW;
     let mut size: ImageLayout = ImageLayout {
         width: 3200,
         height: 2400,
-        level: app.level,
+        level: app().level.get(),
         logical_width: 1600,
         logical_height: 1200,
         zoom: 1.0f64,
@@ -385,18 +374,16 @@ pub unsafe extern "C" fn write_current_png(f: *mut c_void) -> bool {
         size.width = fmax(1.0f64, round((current.cx as f64) * ratio)) as i32;
         size.height = fmax(1.0f64, round((current.cy as f64) * ratio)) as i32;
     }
-    let mut im: Picture = Picture::default();
-    if !open_picture(&raw mut im, size, null_mut::<Json>(), three, true) {
+    let Some(mut picture) = Picture::open(size, null_mut(), three, true) else {
         return false;
-    }
+    };
     if !three {
         fit_plan();
     }
-    let ok: bool = (picture_rows(&raw mut im as *mut c_void, 0, size.height)
-        != (null_mut::<c_void>() as *mut u8)
-        && (write_pixels(f, im.pixels, size.width, size.height) as i32) != 0);
-    close_picture(&raw mut im);
-    return ok;
+    let Some(rows) = picture.rows(0, size.height) else {
+        return false;
+    };
+    write_pixels(f, rows.as_mut_ptr().cast(), size.width, size.height)
 }
 
 #[no_mangle]
@@ -465,27 +452,22 @@ unsafe extern "C" fn image_edit(h: *mut c_void, edits: *mut Json, context: *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn export_plan_image() -> bool {
-    static mut image_format: [i8; 8] = [112i8, 110, 103, 0, 0, 0, 0, 0];
-    static mut area: [i8; 8] = [102i8, 108, 111, 111, 114, 0, 0, 0];
-    static mut zoom_choice: [i8; 8] = [50i8, 0, 0, 0, 0, 0, 0, 0];
+    thread_local! {
+        static CHOICES:std::cell::Cell<[[i8;8];3]>=std::cell::Cell::new([
+            fixed_text(c"png"),fixed_text(c"floor"),fixed_text(c"2")
+        ]);
+    }
+    let [mut image_format, mut area, mut zoom_choice] = CHOICES.get();
     let o: *mut Json = node(OBJECT);
-    setstr(
-        o,
-        c"format".as_ptr().cast_mut(),
-        &raw mut image_format as *mut i8,
-    );
-    setstr(o, c"area".as_ptr().cast_mut(), &raw mut area as *mut i8);
+    setstr(o, c"format".as_ptr().cast_mut(), image_format.as_mut_ptr());
+    setstr(o, c"area".as_ptr().cast_mut(), area.as_mut_ptr());
     setstr(o, c"levelId".as_ptr().cast_mut(), level_id());
     setstr(
         o,
         c"layerSetId".as_ptr().cast_mut(),
         text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
     );
-    setstr(
-        o,
-        c"scale".as_ptr().cast_mut(),
-        &raw mut zoom_choice as *mut i8,
-    );
+    setstr(o, c"scale".as_ptr().cast_mut(), zoom_choice.as_mut_ptr());
     let format: Setting = Setting {
         page: wide_ptr!("Image"),
         path: c"format".as_ptr().cast_mut(),
@@ -553,31 +535,15 @@ pub unsafe extern "C" fn export_plan_image() -> bool {
         target: o,
         fields: &raw mut floor_fields as *mut Setting,
         count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
-        owner: app.main,
+        owner: app().main.get(),
         ..Default::default()
     };
     ui.context = o as *mut c_void;
     ui.on_edit = Some(image_edit);
     let mut ok: bool = true;
     if inspect_settings(&raw mut ui) {
-        snprintf(
-            &raw mut image_format as *mut i8,
-            size_of::<[i8; 8]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(o, c"format".as_ptr().cast_mut()),
-        );
-        snprintf(
-            &raw mut area as *mut i8,
-            size_of::<[i8; 8]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(o, c"area".as_ptr().cast_mut()),
-        );
-        snprintf(
-            &raw mut zoom_choice as *mut i8,
-            size_of::<[i8; 8]>(),
-            c"%s".as_ptr().cast_mut(),
-            text(o, c"scale".as_ptr().cast_mut()),
-        );
+        let settings = PlanRef::from_raw(o);
+        CHOICES.set([c"format", c"area", c"scale"].map(|key| fixed_text(settings.text(key))));
         let path: *mut u16 = file_buffer();
         let level: *mut Json = find_id(
             get(plan(), c"levels".as_ptr().cast_mut()),

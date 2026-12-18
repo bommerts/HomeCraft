@@ -337,6 +337,11 @@ impl<'a> Node<'a> {
 pub(crate) struct PlanRef<'a>(Option<Node<'a>>);
 
 impl<'a> PlanRef<'a> {
+    /// Snapshot the complete tree without borrowing storage from the source.
+    pub(crate) fn duplicate(self) -> Option<Owned> {
+        self.0.map(Node::duplicate)
+    }
+
     /// # Safety
     /// The node must be null or point to a live tree which stays unchanged
     /// for the entire borrow, including any views derived from it.
@@ -636,9 +641,38 @@ fn stamp(seed: u64, node: Option<Node>) -> u64 {
 
 /// The only owner of an editable tree. Decoding holds every partial subtree
 /// here, so a malformed field releases everything read before it.
-struct Owned(NonNull<Json>);
+pub(crate) struct Owned(NonNull<Json>);
 
 impl Owned {
+    pub(crate) fn empty_object() -> Self {
+        Self::new(OBJECT)
+    }
+
+    // Borrow the allocation for legacy mutation. Callers must not free or
+    // reparent the root, or modify it while a PlanRef is in use.
+    pub(crate) fn as_mut_ptr(&mut self) -> Tree {
+        self.0.as_ptr()
+    }
+
+    /// Copy independent scalar settings for a tool. Nested objects often
+    /// refer to the active drawing and must not follow a tool through history.
+    pub(crate) fn scalar_fields(source: PlanRef<'_>, names: &[&CStr]) -> Option<Self> {
+        source.0?;
+        let mut result = Self::new(OBJECT);
+        for &name in names {
+            if let Some(value) = source.field(name).0 {
+                if matches!(value.kind(), STRING | NUMBER) {
+                    result.push(value.duplicate());
+                }
+            }
+        }
+        Some(result)
+    }
+
+    pub(crate) fn view(&self) -> PlanRef<'_> {
+        PlanRef(Some(self.node()))
+    }
+
     fn with_value(kind: i32, number: f64, value: Option<&[u8]>) -> Self {
         // SAFETY: `resize` returns enough aligned space for one node, or aborts.
         // The node is complete before anything else can see it.
@@ -697,7 +731,7 @@ impl Owned {
         Node(self.0, PhantomData)
     }
 
-    fn into_raw(self) -> Tree {
+    pub(crate) fn into_raw(self) -> Tree {
         ManuallyDrop::new(self).0.as_ptr()
     }
 }
@@ -1522,6 +1556,22 @@ mod tests {
 
     fn name(s: &CStr) -> Text {
         s.as_ptr().cast_mut()
+    }
+
+    #[test]
+    fn history_owns_only_the_requested_scalar_settings() {
+        let saved = {
+            let original =
+                read(br#"{"def":"door","width":43.5,"style":{"id":1},"unused":17}"#).unwrap();
+            Owned::scalar_fields(original.view(), &[c"width", c"def", c"style", c"missing"])
+                .unwrap()
+        };
+        assert_eq!(saved.view().text(c"def"), c"door");
+        assert_eq!(saved.view().number(c"width", 0.0), 43.5);
+        assert_eq!(
+            text(saved.node()).unwrap(),
+            br#"{"width":43.5,"def":"door"}"#
+        );
     }
 
     #[test]

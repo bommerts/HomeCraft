@@ -1,6 +1,6 @@
 use crate::*;
 const ROOT_IDS: [*mut i8; 2] = [c"core".as_ptr().cast_mut(), c"user".as_ptr().cast_mut()];
-static mut root_names: [*mut i8; 2] = [
+const root_names: &[*mut i8; 2] = &[
     c"Core Catalogs".as_ptr().cast_mut(),
     c"User Catalog".as_ptr().cast_mut(),
 ];
@@ -651,7 +651,10 @@ unsafe fn asset_model(
     }
     preview_dispose(preview);
     let p: *mut Json = copy(get(
-        at(get(app.lib.data, c"templates".as_ptr().cast_mut()), 0),
+        at(
+            get(scene_library().data, c"templates".as_ptr().cast_mut()),
+            0,
+        ),
         c"plan".as_ptr().cast_mut(),
     ));
     let level: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), 0);
@@ -726,11 +729,11 @@ unsafe fn asset_model(
         assign_object(o, item, level);
         if (placement as i32) != 0 && !cabinet_type(item).is_null() {
             cabinet_size(plan(), o);
-            if !get(app.tool_options, c"width".as_ptr().cast_mut()).is_null() {
+            if !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null() {
                 setnum(
                     o,
                     c"width".as_ptr().cast_mut(),
-                    num(app.tool_options, c"width".as_ptr().cast_mut()),
+                    num(app().tool_options.get(), c"width".as_ptr().cast_mut()),
                 );
             }
         }
@@ -903,8 +906,18 @@ struct CatalogImages {
     pub queue: [i32; 256],
     pub pending: i32,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
+impl Default for CatalogImages {
+    fn default() -> Self {
+        Self {
+            images: Default::default(),
+            hashes: [0; 256],
+            next: Default::default(),
+            queue: [0; 256],
+            pending: Default::default(),
+        }
+    }
+}
+
 struct Browser {
     pub host: *mut c_void,
     pub search: *mut c_void,
@@ -943,8 +956,8 @@ struct Browser {
     pub active_item: [i8; 512],
     pub query: [u16; 512],
     pub rows: *mut Json,
-    pub handles: *mut *mut c_void,
-    pub capacity: i32,
+    pub handles: Vec<*mut c_void>,
+    pub ticket: u64,
     pub model: SpecPreview,
     pub map: MaterialMap,
     pub strip: *mut FinishStrip,
@@ -978,7 +991,232 @@ struct Browser {
     pub tracking: bool,
     pub previous: tagPOINT,
 }
-static mut browsers: [Browser; 12] = unsafe { [zeroed::<Browser>(); 12] };
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            host: Default::default(),
+            search: Default::default(),
+            tree: Default::default(),
+            preview: Default::default(),
+            info: Default::default(),
+            home: Default::default(),
+            filter: Default::default(),
+            use_: Default::default(),
+            more: Default::default(),
+            favorite: Default::default(),
+            status: Default::default(),
+            slider: Default::default(),
+            layer_grid: Default::default(),
+            dpi: Default::default(),
+            index: Default::default(),
+            level: Default::default(),
+            view: Default::default(),
+            tool: Default::default(),
+            variant: Default::default(),
+            open_views: Default::default(),
+            open_page: Default::default(),
+            file_stamp: Default::default(),
+            revision: Default::default(),
+            catalog_stamp: Default::default(),
+            selection_stamp: Default::default(),
+            generation: Default::default(),
+            filling: Default::default(),
+            visible: Default::default(),
+            favorites: Default::default(),
+            deep: Default::default(),
+            show_preview: Default::default(),
+            show_details: Default::default(),
+            selected: [0; 1024],
+            filter_path: [0; 1024],
+            active_item: [0; 512],
+            query: [0; 512],
+            rows: Default::default(),
+            handles: Default::default(),
+            ticket: Default::default(),
+            model: Default::default(),
+            map: Default::default(),
+            strip: Default::default(),
+            catalog: Default::default(),
+            pictures: Default::default(),
+            child_list: Default::default(),
+            value: Default::default(),
+            option: Default::default(),
+            placement: Default::default(),
+            defaults_key: [0; 64],
+            tool_stamp: Default::default(),
+            fields: Default::default(),
+            child_family: Default::default(),
+            child_icons: Default::default(),
+            child_dark: Default::default(),
+            child_tiles: Default::default(),
+            child_dpi: Default::default(),
+            key_list: Default::default(),
+            route: Default::default(),
+            walk: Default::default(),
+            frame: Default::default(),
+            ticks: Default::default(),
+            playing: Default::default(),
+            preview_shown: Default::default(),
+            elapsed: Default::default(),
+            offset: Default::default(),
+            start: Default::default(),
+            route_id: [0; 256],
+            preview_mode: Default::default(),
+            moved: Default::default(),
+            tracking: Default::default(),
+            previous: Default::default(),
+        }
+    }
+}
+
+impl Browser {
+    fn handle(&self, index: i32) -> *mut c_void {
+        self.handles
+            .get(index as usize)
+            .copied()
+            .unwrap_or(null_mut())
+    }
+
+    fn store_handle(&mut self, index: usize, handle: *mut c_void) {
+        if index >= 4096 {
+            return;
+        }
+        if index == 0 {
+            self.handles.clear();
+        }
+        if index >= self.handles.len() {
+            self.handles.resize(index + 1, null_mut());
+        }
+        self.handles[index] = handle;
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // SAFETY: the browser is detached from the UI registry, and only
+        // the last callback drops its state. Each resource belongs to this
+        // browser. Normal preview resets already clear their owned fields.
+        unsafe {
+            release_route(&mut self.route);
+            drop(self.frame);
+            drop(self.walk);
+            preview_dispose(&mut self.model);
+            free_material_map(&mut self.map);
+            drop(self.rows);
+            drop(self.fields);
+            catalog_dispose(self);
+            for images in self.pictures.images.into_iter().chain([self.child_icons]) {
+                if !images.is_null() {
+                    ImageList_Destroy(images);
+                }
+            }
+            if !self.strip.is_null() {
+                drop((*self.strip).uses);
+                if !(*self.strip).icons.is_null() {
+                    ImageList_Destroy((*self.strip).icons);
+                }
+                free(self.strip.cast());
+            }
+        }
+    }
+}
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+struct Panel {
+    ticket: u64,
+    state: Cell<Browser>,
+}
+
+type Panels = [Option<Rc<Panel>>; PANEL_COUNT as usize];
+thread_local! {
+    static PANELS:RefCell<Panels>=const {RefCell::new([const {None};PANEL_COUNT as usize])};
+    static NEXT_TICKET:Cell<u64>=const {Cell::new(1)};
+    static CLOSING_PANELS:Cell<bool>=const {Cell::new(false)};
+}
+
+fn panel(index: i32) -> Option<Rc<Panel>> {
+    PANELS.with_borrow(|panels| panels.get(index as usize)?.clone())
+}
+
+// A ticket identifies one registration, even after the panel is reopened
+// in the same slot. Windows never retains the address of a Rust record.
+fn registered_panel(ticket: u64) -> Option<Rc<Panel>> {
+    PANELS.with_borrow(|panels| {
+        panels
+            .iter()
+            .flatten()
+            .find(|p| p.ticket == ticket)
+            .cloned()
+    })
+}
+
+fn register_panel(index: i32) -> Option<Rc<Panel>> {
+    if CLOSING_PANELS.get() {
+        return None;
+    }
+    PANELS.with_borrow_mut(|panels| {
+        let slot = panels.get_mut(index as usize)?;
+        if slot.is_some() {
+            return None;
+        }
+        let ticket = NEXT_TICKET.get();
+        NEXT_TICKET.set(ticket.checked_add(1)?);
+        let mut browser = Browser::default();
+        browser.ticket = ticket;
+        browser.index = index;
+        browser.filling = true;
+        let owner = Rc::new(Panel {
+            ticket,
+            state: Cell::new(browser),
+        });
+        *slot = Some(Rc::clone(&owner));
+        Some(owner)
+    })
+}
+
+fn unregister_panel(index: i32, ticket: u64) {
+    let previous = PANELS.with_borrow_mut(|panels| {
+        let slot = panels.get_mut(index as usize)?;
+        if slot.as_ref()?.ticket != ticket {
+            return None;
+        }
+        slot.take()
+    });
+    std::mem::drop(previous);
+}
+
+#[test]
+fn browser_registration_expires_before_callback_storage() {
+    assert!(register_panel(-1).is_none());
+    assert!(register_panel(PANEL_COUNT).is_none());
+    let owner = register_panel(0).unwrap();
+    let callback = registered_panel(owner.ticket).unwrap();
+    assert!(register_panel(0).is_none());
+    unregister_panel(0, owner.ticket);
+    let replacement = register_panel(0).unwrap();
+    assert!(registered_panel(owner.ticket).is_none());
+    assert!(Rc::ptr_eq(&owner, &callback));
+    unregister_panel(0, owner.ticket);
+    assert!(Rc::ptr_eq(&panel(0).unwrap(), &replacement));
+    unregister_panel(0, replacement.ticket);
+}
+
+#[test]
+fn browser_rows_have_a_hard_limit_and_restart_without_stale_handles() {
+    let mut browser = Browser::default();
+    let marker = std::ptr::dangling_mut();
+    browser.store_handle(4095, marker);
+    browser.store_handle(4096, marker);
+    assert!(browser.handle(-1).is_null());
+    assert_eq!(browser.handle(4095), marker);
+    assert!(browser.handle(4096).is_null());
+    browser.store_handle(0, marker);
+    assert!(browser.handle(4095).is_null());
+}
+
 fn asset_panel(p: i32) -> bool {
     return p == P_BROWSER || p == P_MATERIALS || p == P_LIBRARY || p == P_OPENINGS;
 }
@@ -995,19 +1233,19 @@ unsafe fn asset_collection(source: i32) -> *mut Json {
     'cases1: {
         match source {
             LIB_OBJECT => {
-                return get(app.lib.data, c"items".as_ptr().cast_mut());
+                return get(scene_library().data, c"items".as_ptr().cast_mut());
             }
             LIB_STYLE => {
-                return get(app.lib.data, c"styles".as_ptr().cast_mut());
+                return get(scene_library().data, c"styles".as_ptr().cast_mut());
             }
             LIB_MATERIAL => {
-                return get(app.lib.data, c"materials".as_ptr().cast_mut());
+                return get(scene_library().data, c"materials".as_ptr().cast_mut());
             }
             LIB_CUSTOM => {
                 return get(plan(), c"customMaterials".as_ptr().cast_mut());
             }
             LIB_USER => {
-                return get(app.catalog, c"customMaterials".as_ptr().cast_mut());
+                return get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut());
             }
             _ => {}
         }
@@ -1034,7 +1272,7 @@ unsafe fn asset_of(row: *mut Json) -> *mut Json {
 
 unsafe fn recent_finish(mut index: i32) -> *mut Json {
     let current: *mut Json = paint_current();
-    let recent: *mut Json = property(app.prefs, c"materials.recent".as_ptr().cast_mut());
+    let recent: *mut Json = property(app().prefs.get(), c"materials.recent".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         while i < count(recent) {
@@ -1080,11 +1318,11 @@ unsafe fn clear_swatches(m: *mut FinishStrip) {
 unsafe fn swatch_bitmap(m: *mut Json, size: i32) -> *mut c_void {
     let mut map: MaterialMap = MaterialMap::default();
     let p: *mut Json = if find_id(
-        get(app.catalog, c"customMaterials".as_ptr().cast_mut()),
+        get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut()),
         id(m),
     ) == m
     {
-        app.catalog
+        app().catalog.get()
     } else {
         plan()
     };
@@ -1187,10 +1425,10 @@ unsafe fn swatch_index(f: *mut FinishStrip, m: *mut Json) -> i32 {
 
 unsafe fn update_strip(b: *mut Browser, force: bool) {
     let f: *mut FinishStrip = (*b).strip;
-    if f.is_null() || app.prefs.is_null() {
+    if f.is_null() || app().prefs.get().is_null() {
         return;
     }
-    let prefs: *mut Json = get(app.prefs, c"materials".as_ptr().cast_mut());
+    let prefs: *mut Json = get(app().prefs.get(), c"materials".as_ptr().cast_mut());
     let stamp: u64 = json_stamp(0u64, prefs);
     if !force && stamp == (*f).stamp {
         return;
@@ -1210,7 +1448,7 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
     SetWindowTextW((*f).active, &raw mut name as *mut u16);
     SetWindowTextW(
         (*f).paint,
-        if app.tool == PAINT_TOOL && app.variant == 0 {
+        if app().tool.get() == PAINT_TOOL && app().variant.get() == 0 {
             wide_ptr!("Stop")
         } else {
             wide_ptr!("Paint")
@@ -1218,7 +1456,7 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
     );
     SetWindowTextW(
         (*f).pick,
-        if app.tool == PAINT_TOOL && app.variant == PAINT_PICK {
+        if app().tool.get() == PAINT_TOOL && app().variant.get() == PAINT_PICK {
             wide_ptr!("Picking")
         } else {
             wide_ptr!("Pick")
@@ -1251,7 +1489,7 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
         c"floor".as_ptr().cast_mut(),
         c"plan".as_ptr().cast_mut(),
     ];
-    let edit: bool = app.tool == PAINT_TOOL && app.variant == PAINT_EDIT;
+    let edit: bool = app().tool.get() == PAINT_TOOL && app().variant.get() == PAINT_EDIT;
     let scope: *mut i8 = text(
         prefs,
         if (edit as i32) != 0 {
@@ -1379,11 +1617,11 @@ unsafe fn current_row(b: *mut Browser) -> *mut Json {
 
 unsafe fn handle_of(b: *mut Browser, row: *mut Json) -> *mut c_void {
     let n: i32 = num(row, c"index".as_ptr().cast_mut()) as i32;
-    return (if !row.is_null() && n >= 0 && n < (*b).capacity {
-        (*(*b).handles.offset(n as isize))
+    if row.is_null() {
+        null_mut()
     } else {
-        null_mut::<c_void>()
-    });
+        (*b).handle(n)
+    }
 }
 
 unsafe fn new_row(
@@ -1394,15 +1632,8 @@ unsafe fn new_row(
     label: *mut i8,
 ) -> *mut Json {
     let n: i32 = count((*b).rows);
-    if n >= 4096 {
-        return null_mut::<Json>();
-    }
-    if n >= (*b).capacity {
-        (*b).capacity = fmin(4096.0f64, fmax(64.0f64, ((*b).capacity * 2) as f64)) as i32;
-        (*b).handles = (resize(
-            (*b).handles as *mut c_void,
-            (size_of::<*mut c_void>() * ((*b).capacity as usize)),
-        ) as *mut *mut c_void);
+    if !(0..4096).contains(&n) {
+        return null_mut();
     }
     let r: *mut Json = push((*b).rows, node(OBJECT));
     setnum(r, c"index".as_ptr().cast_mut(), n as f64);
@@ -1437,8 +1668,8 @@ unsafe fn new_row(
     }
     t.anon.item.pszText = &raw mut title as *mut u16;
     t.anon.item.lParam = (n + 1) as i64;
-    (*(*b).handles.offset(n as isize)) =
-        SendMessageW((*b).tree, (4352 + 50) as u32, 0u64, &raw mut t as i64) as *mut c_void;
+    let handle = SendMessageW((*b).tree, 4352 + 50, 0, &raw mut t as i64) as *mut c_void;
+    (*b).store_handle(n as usize, handle);
     return r;
 }
 
@@ -1529,14 +1760,21 @@ unsafe fn member(a: *mut Json, key: *mut i8) -> bool {
 }
 
 unsafe fn fav_items() -> *mut Json {
-    return property(app.prefs, c"libraryBrowser.favorites".as_ptr().cast_mut());
+    return property(
+        app().prefs.get(),
+        c"libraryBrowser.favorites".as_ptr().cast_mut(),
+    );
 }
 
 unsafe fn favorite(b: *mut Browser, r: *mut Json) {
     if r.is_null() || num(r, c"type".as_ptr().cast_mut()) != (NODE_ASSET as f64) {
         return;
     }
-    let prefs: *mut Json = ensure(app.prefs, c"libraryBrowser".as_ptr().cast_mut(), OBJECT);
+    let prefs: *mut Json = ensure(
+        app().prefs.get(),
+        c"libraryBrowser".as_ptr().cast_mut(),
+        OBJECT,
+    );
     let fav: *mut Json = ensure(prefs, c"favorites".as_ptr().cast_mut(), ARRAY);
     if fav.is_null() {
         return;
@@ -1557,7 +1795,7 @@ unsafe fn favorite(b: *mut Browser, r: *mut Json) {
         }
         push(fav, string_value(id(r)));
     }
-    SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+    SetTimer(app().main.get(), 8u64, 300u32, None);
     populate(b);
 }
 
@@ -1652,7 +1890,10 @@ unsafe fn folder_order(key: *mut i8) -> i32 {
 }
 
 unsafe extern "C" fn compare_assets(left: i64, right: i64, data: i64) -> i32 {
-    let b: *mut Browser = data as *mut Browser;
+    let Some(owner) = registered_panel(data as u64) else {
+        return 0;
+    };
+    let b = owner.state.as_ptr();
     let a: *mut Json = at((*b).rows, (left as i32) - 1);
     let c: *mut Json = at((*b).rows, (right as i32) - 1);
     let ta: i32 = num(a, c"type".as_ptr().cast_mut()) as i32;
@@ -1850,8 +2091,8 @@ unsafe fn catalog_rows(b: *mut Browser) {
     if compact {
         let mut roots: tagTVSORTCB = tagTVSORTCB {
             hParent: (-65536i32 as u64) as *mut c_void,
-            lpfnCompare: compare_assets as *mut c_void,
-            lParam: b as i64,
+            lpfnCompare: Some(compare_assets),
+            lParam: (*b).ticket as i64,
         };
         (SendMessageW((*b).tree, (4352 + 21) as u32, 0u64, &raw mut roots as i64) as i32);
     }
@@ -1868,8 +2109,8 @@ unsafe fn catalog_rows(b: *mut Browser) {
                 }
                 let mut sort: tagTVSORTCB = tagTVSORTCB {
                     hParent: handle_of(b, r),
-                    lpfnCompare: compare_assets as *mut c_void,
-                    lParam: b as i64,
+                    lpfnCompare: Some(compare_assets),
+                    lParam: (*b).ticket as i64,
                 };
                 (SendMessageW((*b).tree, (4352 + 21) as u32, 0u64, &raw mut sort as i64) as i32);
             }
@@ -1970,15 +2211,15 @@ unsafe fn project_rows(b: *mut Browser) {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    if (*(&raw mut app.path as *mut u16)) != 0 {
-        let file: *mut u16 = wcsrchr(&raw mut app.path as *mut u16, 92u16);
+    if (*(app().path.as_ptr().cast::<u16>())) != 0 {
+        let file: *mut u16 = wcsrchr(app().path.as_ptr().cast::<u16>(), 92u16);
         if (WideCharToMultiByte(
             65001u32,
             0u32,
             if !file.is_null() {
                 file.offset(1isize)
             } else {
-                (&raw mut app.path as *mut u16)
+                (app().path.as_ptr().cast::<u16>())
             },
             -1i32,
             &raw mut document as *mut i8,
@@ -2012,7 +2253,7 @@ unsafe fn project_rows(b: *mut Browser) {
         );
         mark_open(b, doc, true);
         let mut path: [i8; 1280] = [0; 1280];
-        if (*(&raw mut app.path as *mut u16)) == 0 {
+        if (*(app().path.as_ptr().cast::<u16>())) == 0 {
             strcpy(
                 &raw mut path as *mut i8,
                 c"Not saved to a file yet".as_ptr().cast_mut(),
@@ -2020,7 +2261,7 @@ unsafe fn project_rows(b: *mut Browser) {
         } else if (WideCharToMultiByte(
             65001u32,
             0u32,
-            &raw mut app.path as *mut u16,
+            app().path.as_ptr().cast::<u16>(),
             -1i32,
             &raw mut path as *mut i8,
             ((size_of::<[i8; 1280]>() / size_of::<i8>()) as i32),
@@ -2294,7 +2535,7 @@ unsafe fn project_rows(b: *mut Browser) {
                     size_of::<[i8; 1280]>(),
                     c"%s%s".as_ptr().cast_mut(),
                     text(level, c"name".as_ptr().cast_mut()),
-                    if i == app.level {
+                    if i == app().level.get() {
                         c" (current)".as_ptr().cast_mut()
                     } else {
                         c"".as_ptr().cast_mut()
@@ -2310,7 +2551,7 @@ unsafe fn project_rows(b: *mut Browser) {
                         &raw mut label as *mut i8,
                         &raw mut hint as *mut i8,
                     ),
-                    i == app.level,
+                    i == app().level.get(),
                 );
             }
             i += 1;
@@ -2417,7 +2658,7 @@ unsafe fn project_rows(b: *mut Browser) {
         c"Schedules".as_ptr().cast_mut(),
         false,
     );
-    let defs: *mut Json = get(app.lib.data, c"schedules".as_ptr().cast_mut());
+    let defs: *mut Json = get(scene_library().data, c"schedules".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         while i < count(defs) {
@@ -2563,7 +2804,7 @@ unsafe fn project_rows(b: *mut Browser) {
 
 unsafe fn layer_rows(b: *mut Browser) {
     let stats: *mut Json = layer_inventory();
-    let dim: bool = app.view != PLAN_VIEW;
+    let dim: bool = app().view.get() != PLAN_VIEW;
     let sets: *mut Json = get(plan(), c"layerSets".as_ptr().cast_mut());
     if count(sets) != 0 {
         let group: *mut Json = group_row(
@@ -2602,7 +2843,7 @@ unsafe fn layer_rows(b: *mut Browser) {
                     (if k != 0 {
                         get(plan(), c"userLayers".as_ptr().cast_mut())
                     } else {
-                        get(app.lib.data, c"layers".as_ptr().cast_mut())
+                        get(scene_library().data, c"layers".as_ptr().cast_mut())
                     })
                 };
                 {
@@ -2644,7 +2885,9 @@ unsafe fn layer_rows(b: *mut Browser) {
                             let stat: *mut Json = get(stats, &raw mut key as *mut i8);
                             let selected0: bool =
                                 num(stat, c"selected".as_ptr().cast_mut()) > 0.0f64;
-                            if (flag(app.prefs, c"layersUsedOnly".as_ptr().cast_mut()) as i32) != 0
+                            if (flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut())
+                                as i32)
+                                != 0
                                 && num(stat, c"total".as_ptr().cast_mut()) == 0.0
                             {
                                 {
@@ -2652,7 +2895,8 @@ unsafe fn layer_rows(b: *mut Browser) {
                                     continue 'cycle3;
                                 }
                             }
-                            if (flag(app.prefs, c"layersSelectedOnly".as_ptr().cast_mut()) as i32)
+                            if (flag(app().prefs.get(), c"layersSelectedOnly".as_ptr().cast_mut())
+                                as i32)
                                 != 0
                                 && selection_count() != 0
                                 && !selected0
@@ -2756,9 +3000,12 @@ unsafe fn layer_rows(b: *mut Browser) {
 }
 
 unsafe fn history_rows(b: *mut Browser) {
-    EnableWindow((*b).home, (app.doc.current > 0) as i32);
-    EnableWindow((*b).favorite, ((app.doc.current < app.doc.last) as i32));
-    if app.doc.max_undos == 0 {
+    EnableWindow((*b).home, (app().doc.get().current > 0) as i32);
+    EnableWindow(
+        (*b).favorite,
+        ((app().doc.get().current < app().doc.get().last) as i32),
+    );
+    if app().doc.get().max_undos == 0 {
         command_row(
             b,
             null_mut::<Json>(),
@@ -2772,10 +3019,10 @@ unsafe fn history_rows(b: *mut Browser) {
     }
     {
         let mut i: i32 = 0;
-        'cycle1: while i <= app.doc.last {
+        'cycle1: while i <= app().doc.get().last {
             {
                 let s: *mut Snapshot =
-                    (&raw mut app.doc.history as *mut Snapshot).offset(i as isize);
+                    (&raw mut (*app().doc.as_ptr()).history as *mut Snapshot).offset(i as isize);
                 let mut label: [i8; 260] = [0; 260];
                 let mut key: [i8; 48] = [0; 48];
                 snprintf(
@@ -2788,7 +3035,7 @@ unsafe fn history_rows(b: *mut Browser) {
                     &raw mut label as *mut i8,
                     size_of::<[i8; 260]>(),
                     c"%s%d. %s  %s%s".as_ptr().cast_mut(),
-                    if i == app.doc.current {
+                    if i == app().doc.get().current {
                         c"Current: ".as_ptr().cast_mut()
                     } else {
                         c"".as_ptr().cast_mut()
@@ -2796,7 +3043,7 @@ unsafe fn history_rows(b: *mut Browser) {
                     i,
                     &raw mut (*s).time_label as *mut i8,
                     &raw mut (*s).label as *mut i8,
-                    if (*s).revision == app.doc.saved {
+                    if (*s).revision == app().doc.get().saved {
                         c" (saved)".as_ptr().cast_mut()
                     } else {
                         c"".as_ptr().cast_mut()
@@ -2819,7 +3066,7 @@ unsafe fn history_rows(b: *mut Browser) {
                 setstr(
                     r,
                     c"hint".as_ptr().cast_mut(),
-                    if i <= app.doc.current {
+                    if i <= app().doc.get().current {
                         c"Return to this step. You can redo later steps until the next edit."
                             .as_ptr()
                             .cast_mut()
@@ -2827,7 +3074,7 @@ unsafe fn history_rows(b: *mut Browser) {
                         c"Redo through this step.".as_ptr().cast_mut()
                     },
                 );
-                if i == app.doc.current {
+                if i == app().doc.get().current {
                     mark_open(b, r, true);
                     snprintf(
                         &raw mut (*b).selected as *mut i8,
@@ -3111,8 +3358,8 @@ unsafe fn floor_property_rows(b: *mut Browser) {
         let mut i: i32 = 0;
         while i < count(levels) {
             {
-                let mut rooms: Faces = if app.level == i {
-                    app.faces
+                let mut rooms: Faces = if app().level.get() == i {
+                    app().faces.get()
                 } else {
                     detect(plan(), id(at(levels, i)))
                 };
@@ -3125,7 +3372,7 @@ unsafe fn floor_property_rows(b: *mut Browser) {
                     }
                 }
                 all += area;
-                if app.level == i {
+                if app().level.get() == i {
                     current = area;
                 } else {
                     free_faces(&raw mut rooms);
@@ -3145,7 +3392,7 @@ unsafe fn floor_property_rows(b: *mut Browser) {
         &raw mut value as *mut i8,
         size_of::<[i8; 64]>(),
         c"%d".as_ptr().cast_mut(),
-        app.faces.n,
+        app().faces.get().n,
     );
     info_row(
         b,
@@ -3428,12 +3675,12 @@ unsafe fn in_cabinet_family(cmd: i32, k: *mut Json) -> bool {
             != 0
             || (is(k, c"type".as_ptr().cast_mut(), c"linen".as_ptr().cast_mut()) as i32) != 0;
     }
-    return k == cabinet_type(app.item);
+    return k == cabinet_type(app().item.get());
 }
 
 unsafe fn placement_size() -> *mut Json {
     let size: *mut Json = node(OBJECT);
-    setstr(size, c"catalogId".as_ptr().cast_mut(), id(app.item));
+    setstr(size, c"catalogId".as_ptr().cast_mut(), id(app().item.get()));
     cabinet_size(plan(), size);
     return size;
 }
@@ -3454,12 +3701,12 @@ unsafe fn width_option(options: *mut Json, width: f64) {
 }
 
 unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
-    if app.tool == WIRE {
+    if app().tool.get() == WIRE {
         let choices: *mut Json = tool_choice_field(
             b,
             c"$from".as_ptr().cast_mut(),
             c"Connect each device from".as_ptr().cast_mut(),
-            if (app.wire_star as i32) != 0 {
+            if (app().wire_star.get() as i32) != 0 {
                 c"star".as_ptr().cast_mut()
             } else {
                 c"chain".as_ptr().cast_mut()
@@ -3475,7 +3722,7 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
             c"star".as_ptr().cast_mut(),
             c"First device (home run)".as_ptr().cast_mut(),
         );
-        if !app.wire_first.is_null() {
+        if !app().wire_first.get().is_null() {
             command_row(
                 b,
                 g,
@@ -3485,9 +3732,9 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
             );
         }
     }
-    if (*mep_tool_kind(app.variant)) != 0 {
-        let kinds: *mut Json = property(app.lib.data, c"mep.kinds".as_ptr().cast_mut());
-        let kind: *mut Json = find_id(kinds, mep_tool_kind(app.variant));
+    if (*mep_tool_kind(app().variant.get())) != 0 {
+        let kinds: *mut Json = property(scene_library().data, c"mep.kinds".as_ptr().cast_mut());
+        let kind: *mut Json = find_id(kinds, mep_tool_kind(app().variant.get()));
         let choices: *mut Json = tool_choice_field(
             b,
             c"$system".as_ptr().cast_mut(),
@@ -3511,10 +3758,10 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
             }
         }
     }
-    if app.tool != PLACE || app.item.is_null() {
+    if app().tool.get() != PLACE || app().item.get().is_null() {
         return;
     }
-    if app.variant == EL_OUTLET {
+    if app().variant.get() == EL_OUTLET {
         command_row(
             b,
             g,
@@ -3524,21 +3771,22 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
         );
     }
     let mut size: *mut Json = null_mut::<Json>();
-    let type_: *mut Json = cabinet_type(app.item);
+    let type_: *mut Json = cabinet_type(app().item.get());
     if !type_.is_null() {
-        let types: *mut Json = property(app.lib.data, c"cabinets.types".as_ptr().cast_mut());
+        let types: *mut Json =
+            property(scene_library().data, c"cabinets.types".as_ptr().cast_mut());
         let choices: *mut Json = tool_choice_field(
             b,
             c"$item".as_ptr().cast_mut(),
             c"Type".as_ptr().cast_mut(),
-            id(app.item),
+            id(app().item.get()),
         );
         {
             let mut i: i32 = 0;
             while i < count(types) {
                 {
                     let item: *mut Json = at(types, i);
-                    if in_cabinet_family(app.variant, item) {
+                    if in_cabinet_family(app().variant.get(), item) {
                         tool_option(choices, id(item), text(item, c"name".as_ptr().cast_mut()));
                     }
                 }
@@ -3547,7 +3795,7 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
         }
         size = placement_size();
         let def: f64 = num(size, c"width".as_ptr().cast_mut());
-        let current: f64 = number(app.tool_options, c"width".as_ptr().cast_mut(), def);
+        let current: f64 = number(app().tool_options.get(), c"width".as_ptr().cast_mut(), def);
         setnum(size, c"width".as_ptr().cast_mut(), current);
         let mut key: [i8; 48] = [0; 48];
         snprintf(
@@ -3572,13 +3820,13 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
         }
         width_option(options, def);
         width_option(options, current);
-    } else if app.variant == STRUCT_COLUMN || app.variant == STRUCT_SOFFIT {
-        let items: *mut Json = get(app.lib.data, c"items".as_ptr().cast_mut());
+    } else if app().variant.get() == STRUCT_COLUMN || app().variant.get() == STRUCT_SOFFIT {
+        let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
         let choices: *mut Json = tool_choice_field(
             b,
             c"$item".as_ptr().cast_mut(),
             c"Style".as_ptr().cast_mut(),
-            id(app.item),
+            id(app().item.get()),
         );
         {
             let mut i: i32 = 0;
@@ -3588,7 +3836,7 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
                     if is(
                         item,
                         c"category".as_ptr().cast_mut(),
-                        text(app.item, c"category".as_ptr().cast_mut()),
+                        text(app().item.get(), c"category".as_ptr().cast_mut()),
                     ) {
                         tool_option(choices, id(item), text(item, c"name".as_ptr().cast_mut()));
                     }
@@ -3601,7 +3849,11 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
     let mut d: [i8; 64] = [0; 64];
     let mut h: [i8; 64] = [0; 64];
     let mut label: [i8; 224] = [0; 224];
-    let item: *mut Json = if !size.is_null() { size } else { app.item };
+    let item: *mut Json = if !size.is_null() {
+        size
+    } else {
+        app().item.get()
+    };
     plan_length(
         &raw mut w as *mut i8,
         num(item, c"width".as_ptr().cast_mut()),
@@ -3612,7 +3864,7 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
         num(item, c"depth".as_ptr().cast_mut()),
         plan(),
     );
-    if app.variant == STRUCT_COLUMN || app.variant == STRUCT_SOFFIT {
+    if app().variant.get() == STRUCT_COLUMN || app().variant.get() == STRUCT_SOFFIT {
         snprintf(
             &raw mut label as *mut i8,
             size_of::<[i8; 224]>(),
@@ -3627,7 +3879,7 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
             c"Size".as_ptr().cast_mut(),
             &raw mut label as *mut i8,
         );
-        if app.variant == STRUCT_COLUMN {
+        if app().variant.get() == STRUCT_COLUMN {
             info_row(
                 b,
                 g,
@@ -3702,18 +3954,21 @@ unsafe fn placement_choices(b: *mut Browser, g: *mut Json) {
 }
 
 unsafe fn apply_tool_choice(key: *mut i8, value: *mut i8) -> bool {
-    if strcmp(key, c"$paintLayer".as_ptr().cast_mut()) == 0 && app.edit_mode == LAYER_PAINT {
+    if strcmp(key, c"$paintLayer".as_ptr().cast_mut()) == 0 && app().edit_mode.get() == LAYER_PAINT
+    {
         if strlen(value) >= size_of::<[i8; 512]>() {
             return false;
         }
         snprintf(
-            &raw mut app.picked_layer as *mut i8,
+            app().picked_layer.as_ptr().cast::<i8>(),
             size_of::<[i8; 512]>(),
             c"%s".as_ptr().cast_mut(),
             value,
         );
-    } else if strcmp(key, c"$from".as_ptr().cast_mut()) == 0 && app.tool == WIRE {
-        app.wire_star = strcmp(value, c"star".as_ptr().cast_mut()) == 0;
+    } else if strcmp(key, c"$from".as_ptr().cast_mut()) == 0 && app().tool.get() == WIRE {
+        app()
+            .wire_star
+            .set(strcmp(value, c"star".as_ptr().cast_mut()) == 0);
     } else if strcmp(key, c"$system".as_ptr().cast_mut()) == 0 {
         let mut commands: [i32; 8] = [
             COLD,
@@ -3735,11 +3990,11 @@ unsafe fn apply_tool_choice(key: *mut i8, value: *mut i8) -> bool {
                 i += 1;
             }
         }
-        if cmd == 0 || (*mep_tool_kind(app.variant)) == 0 {
+        if cmd == 0 || (*mep_tool_kind(app().variant.get())) == 0 {
             return false;
         }
-        app.variant = cmd;
-        app.tool = if cmd == DUCT_RETURN || cmd == DUCT_FLEX {
+        app().variant.set(cmd);
+        app().tool.set(if cmd == DUCT_RETURN || cmd == DUCT_FLEX {
             DUCT
         } else {
             (if cmd == PIPE_VENT || cmd == PIPE_GAS {
@@ -3747,22 +4002,25 @@ unsafe fn apply_tool_choice(key: *mut i8, value: *mut i8) -> bool {
             } else {
                 cmd
             })
-        };
+        });
         snprintf(
-            &raw mut app.action as *mut i8,
+            app().action.as_ptr().cast::<i8>(),
             size_of::<[i8; 128]>(),
             c"%s".as_ptr().cast_mut(),
             action_name(cmd),
         );
-    } else if strcmp(key, c"$item".as_ptr().cast_mut()) == 0 && app.tool == PLACE {
-        let item: *mut Json = get(get(app.lib.data, c"items".as_ptr().cast_mut()), value);
+    } else if strcmp(key, c"$item".as_ptr().cast_mut()) == 0 && app().tool.get() == PLACE {
+        let item: *mut Json = get(
+            get(scene_library().data, c"items".as_ptr().cast_mut()),
+            value,
+        );
         if item.is_null() {
             return false;
         }
         choose_placement_item(item);
     } else if strcmp(key, c"$width".as_ptr().cast_mut()) == 0
-        && app.tool == PLACE
-        && !cabinet_type(app.item).is_null()
+        && app().tool.get() == PLACE
+        && !cabinet_type(app().item.get()).is_null()
     {
         let width: f64 = strtod(value, null_mut::<*mut i8>());
         if (!(fpclassify(2, 1, -1i32, -2i32, 0, width as f64) <= 0)
@@ -3773,12 +4031,16 @@ unsafe fn apply_tool_choice(key: *mut i8, value: *mut i8) -> bool {
         }
         let size: *mut Json = placement_size();
         if fabs(num(size, c"width".as_ptr().cast_mut()) - width) < 0.0001f64 {
-            unset(app.tool_options, c"width".as_ptr().cast_mut());
+            unset(app().tool_options.get(), c"width".as_ptr().cast_mut());
         } else {
-            if app.tool_options.is_null() {
-                app.tool_options = node(OBJECT);
+            if app().tool_options.get().is_null() {
+                app().tool_options.set(node(OBJECT));
             }
-            setnum(app.tool_options, c"width".as_ptr().cast_mut(), width);
+            setnum(
+                app().tool_options.get(),
+                c"width".as_ptr().cast_mut(),
+                width,
+            );
         }
         drop(size);
     } else {
@@ -3863,14 +4125,14 @@ unsafe fn property_apply(b: *mut Browser) {
     let local: bool = flag(m, c"tool".as_ptr().cast_mut());
     if (*b).placement == 0 && !local {
         format_utf8!(
-            ((&raw mut (app).action) as *mut i8),
+            ((app().action.as_ptr()) as *mut i8),
             size_of::<[i8; 128]>(),
             c"Change %.80s".as_ptr().cast_mut(),
             text(m, c"label".as_ptr().cast_mut())
         );
     }
     let mut ok: bool = false;
-    if !app.sel.is_null() && app.tool != WIRE && !local {
+    if !app().sel.get().is_null() && app().tool.get() != WIRE && !local {
         ok = apply_selection_fields(changes);
     } else if (*b).placement != 0 || (local as i32) != 0 {
         ok = (if (local as i32) != 0 {
@@ -3887,7 +4149,7 @@ unsafe fn property_apply(b: *mut Browser) {
         ok = visit_defaults(&raw mut (*b).defaults_key as *mut i8, (*b).fields, changes);
         changed(ok);
     } else {
-        ok = floor_settings(plan(), app.level, changes);
+        ok = floor_settings(plan(), app().level.get(), changes);
         if ok {
             changed(true);
         }
@@ -3905,28 +4167,34 @@ unsafe fn property_apply(b: *mut Browser) {
 }
 
 unsafe fn placement_command() -> i32 {
-    if app.tool == PAINT_TOOL {
+    if app().tool.get() == PAINT_TOOL {
         return MAT_OPTIONS;
     }
     if opening_tool() {
         return NEW_OPENING_OPTIONS;
     }
-    if app.tool == STAIR {
+    if app().tool.get() == STAIR {
         return NEW_STAIR_OPTIONS;
     }
-    if site_placement(app.variant) {
+    if site_placement(app().variant.get()) {
         return NEW_SITE_OPTIONS;
     }
-    if app.tool == BEAM && app.variant == 0 {
+    if app().tool.get() == BEAM && app().variant.get() == 0 {
         return NEW_BEAM_OPTIONS;
     }
-    if app.variant == DECK || app.variant == PATIO || app.variant == DRAW_PORCH {
+    if app().variant.get() == DECK
+        || app().variant.get() == PATIO
+        || app().variant.get() == DRAW_PORCH
+    {
         return NEW_DECK_OPTIONS;
     }
-    if (roof_placement() as i32) != 0 && app.variant != DORMER && app.variant != FLOAT_DORMER {
+    if (roof_placement() as i32) != 0
+        && app().variant.get() != DORMER
+        && app().variant.get() != FLOAT_DORMER
+    {
         return NEW_ROOF_OPTIONS;
     }
-    if !wall_preset(app.tool, app.variant).is_null() {
+    if !wall_preset(app().tool.get(), app().variant.get()).is_null() {
         return NEW_WALL_OPTIONS;
     }
     return 0;
@@ -3934,10 +4202,10 @@ unsafe fn placement_command() -> i32 {
 
 unsafe fn next_placement(b: *mut Browser) {
     let cmd: i32 = (*b).placement;
-    let mut heading: *mut i8 = action_name(if app.variant != 0 {
-        app.variant
+    let mut heading: *mut i8 = action_name(if app().variant.get() != 0 {
+        app().variant.get()
     } else {
-        app.tool
+        app().tool.get()
     });
     if (*heading) == 0 {
         heading = c"New placement".as_ptr().cast_mut();
@@ -3998,9 +4266,10 @@ unsafe fn next_placement(b: *mut Browser) {
                 );
             }
             NEW_WALL_OPTIONS => {
-                let rail: bool = app.variant == DRAW_RAILING;
-                let foundation: bool = app.tool == FOUNDATION || app.variant == SLAB_FOOTING;
-                let preset: *mut WallPreset = wall_preset(app.tool, app.variant);
+                let rail: bool = app().variant.get() == DRAW_RAILING;
+                let foundation: bool =
+                    app().tool.get() == FOUNDATION || app().variant.get() == SLAB_FOOTING;
+                let preset: *mut WallPreset = wall_preset(app().tool.get(), app().variant.get());
                 command_row(
                     b,
                     g,
@@ -4061,7 +4330,10 @@ unsafe fn next_placement(b: *mut Browser) {
                         g,
                         c"style".as_ptr().cast_mut(),
                         c"Style".as_ptr().cast_mut(),
-                        text(definition(app.lib, opening), c"label".as_ptr().cast_mut()),
+                        text(
+                            definition(scene_library(), opening),
+                            c"label".as_ptr().cast_mut(),
+                        ),
                     );
                 }
                 drop(opening);
@@ -4072,9 +4344,9 @@ unsafe fn next_placement(b: *mut Browser) {
                     c"New Opening Settings...".as_ptr().cast_mut(),
                     null_mut::<i8>(),
                 );
-                if !get(app.tool_options, c"width".as_ptr().cast_mut()).is_null()
-                    || !get(app.tool_options, c"height".as_ptr().cast_mut()).is_null()
-                    || !get(app.tool_options, c"sill".as_ptr().cast_mut()).is_null()
+                if !get(app().tool_options.get(), c"width".as_ptr().cast_mut()).is_null()
+                    || !get(app().tool_options.get(), c"height".as_ptr().cast_mut()).is_null()
+                    || !get(app().tool_options.get(), c"sill".as_ptr().cast_mut()).is_null()
                 {
                     command_row(
                         b,
@@ -4095,7 +4367,7 @@ unsafe fn next_placement(b: *mut Browser) {
             }
             NEW_BEAM_OPTIONS => {
                 let beam: *mut Json = node(OBJECT);
-                beam_settings(beam, app.mouse, app.mouse);
+                beam_settings(beam, app().mouse.get(), app().mouse.get());
                 let mut label: [i8; 256] = [0; 256];
                 beam_label(beam, false, &raw mut label as *mut i8);
                 info_row(
@@ -4113,7 +4385,7 @@ unsafe fn next_placement(b: *mut Browser) {
                     c"New Beam Settings...".as_ptr().cast_mut(),
                     null_mut::<i8>(),
                 );
-                if app.beam_preset.plies != 0 {
+                if app().beam_preset.get().plies != 0 {
                     command_row(
                         b,
                         g,
@@ -4141,7 +4413,7 @@ unsafe fn next_placement(b: *mut Browser) {
                 );
             }
             NEW_SITE_OPTIONS => {
-                let v0: i32 = app.variant;
+                let v0: i32 = app().variant.get();
                 let fence: bool = v0 == SITE_FENCE;
                 let drive: bool = v0 == DRIVE || v0 == SITE_DRIVE_CURVE || v0 == SITE_DRIVE_LINE;
                 let walk: bool = v0 == SIDEWALK || v0 == SITE_WALK_CURVE || v0 == SITE_WALK_LINE;
@@ -4209,7 +4481,7 @@ unsafe fn next_placement(b: *mut Browser) {
                     b,
                     g,
                     RESET_ROOF_OPTIONS,
-                    if app.variant == ROOF_PLANE || app.variant == CEILING_PLANE {
+                    if app().variant.get() == ROOF_PLANE || app().variant.get() == CEILING_PLANE {
                         c"Use Build Roof Defaults".as_ptr().cast_mut()
                     } else {
                         c"Restore Defaults".as_ptr().cast_mut()
@@ -4218,7 +4490,7 @@ unsafe fn next_placement(b: *mut Browser) {
                 );
             }
             NEW_STAIR_OPTIONS => {
-                let st: *mut Json = stair_draft(app.mouse, app.mouse, true, false);
+                let st: *mut Json = stair_draft(app().mouse.get(), app().mouse.get(), true, false);
                 let mut summary: [i8; 256] = [0; 256];
                 stair_summary(st, &raw mut summary as *mut i8);
                 info_row(
@@ -4229,7 +4501,7 @@ unsafe fn next_placement(b: *mut Browser) {
                     &raw mut summary as *mut i8,
                 );
                 drop(st);
-                if app.stair_kind == 1 || app.stair_kind == 2 {
+                if app().stair_kind.get() == 1 || app().stair_kind.get() == 2 {
                     command_row(
                         b,
                         g,
@@ -4245,12 +4517,14 @@ unsafe fn next_placement(b: *mut Browser) {
                     c"New Placement Settings...".as_ptr().cast_mut(),
                     null_mut::<i8>(),
                 );
-                if (app.stair_kind == 0 || app.stair_kind == 6) && app.variant != STAIR_KIND {
+                if (app().stair_kind.get() == 0 || app().stair_kind.get() == 6)
+                    && app().variant.get() != STAIR_KIND
+                {
                     command_row(
                         b,
                         g,
                         STAIR_DOWN,
-                        if (app.stair_down as i32) != 0 {
+                        if (app().stair_down.get() as i32) != 0 {
                             c"Draw Up".as_ptr().cast_mut()
                         } else {
                             c"Draw Down".as_ptr().cast_mut()
@@ -4309,7 +4583,7 @@ fn terrain_tool_setting(cmd: i32) -> *mut i8 {
 }
 
 unsafe fn tool_defaults(buffer: *mut i8) -> *mut i8 {
-    let v0: i32 = app.variant;
+    let v0: i32 = app().variant.get();
     if frame_tool() {
         return c"framing".as_ptr().cast_mut();
     }
@@ -4325,16 +4599,16 @@ unsafe fn tool_defaults(buffer: *mut i8) -> *mut i8 {
         ];
         return keys[(v0 - CAM_PLACE) as usize];
     }
-    if app.tool == WALK_PATH {
+    if app().tool.get() == WALK_PATH {
         return c"cameras.walkPath".as_ptr().cast_mut();
     }
-    if app.tool == WIRE {
+    if app().tool.get() == WIRE {
         return c"electrical-connection".as_ptr().cast_mut();
     }
     if v0 == SITE_PROPERTY {
         return c"location".as_ptr().cast_mut();
     }
-    if (app.tool >= SITE_BOUNDARY && app.tool <= SITE_VALLEY)
+    if (app().tool.get() >= SITE_BOUNDARY && app().tool.get() <= SITE_VALLEY)
         || (v0 >= SITE_BOUNDARY && v0 <= SITE_VALLEY)
         || (v0 >= SITE_SPLINE && v0 <= SITE_CURB_CURVE)
     {
@@ -4363,20 +4637,20 @@ unsafe fn tool_defaults(buffer: *mut i8) -> *mut i8 {
     {
         return c"markers".as_ptr().cast_mut();
     }
-    if app.tool == TEXT_TOOL {
+    if app().tool.get() == TEXT_TOOL {
         return c"text".as_ptr().cast_mut();
     }
-    if app.tool == DIMENSION {
+    if app().tool.get() == DIMENSION {
         return c"dimensions".as_ptr().cast_mut();
     }
-    if app.tool == PLACE && !app.item.is_null() {
+    if app().tool.get() == PLACE && !app().item.get().is_null() {
         if (v0 >= EL_OUTLET && v0 <= EL_LIGHT)
-            || !get(app.item, c"electrical".as_ptr().cast_mut()).is_null()
+            || !get(app().item.get(), c"electrical".as_ptr().cast_mut()).is_null()
         {
             return c"electrical".as_ptr().cast_mut();
         }
         if strncmp(
-            text(app.item, c"category".as_ptr().cast_mut()),
+            text(app().item.get(), c"category".as_ptr().cast_mut()),
             c"Plants/".as_ptr().cast_mut(),
             7usize,
         ) == 0
@@ -4384,7 +4658,7 @@ unsafe fn tool_defaults(buffer: *mut i8) -> *mut i8 {
             return c"site-plants".as_ptr().cast_mut();
         }
         if strncmp(
-            text(app.item, c"category".as_ptr().cast_mut()),
+            text(app().item.get(), c"category".as_ptr().cast_mut()),
             c"Cabinets".as_ptr().cast_mut(),
             8usize,
         ) == 0
@@ -4400,7 +4674,7 @@ unsafe fn tool_defaults(buffer: *mut i8) -> *mut i8 {
             };
         }
     }
-    let kind: *mut i8 = mep_tool_kind(if v0 != 0 { v0 } else { app.tool });
+    let kind: *mut i8 = mep_tool_kind(if v0 != 0 { v0 } else { app().tool.get() });
     if (*kind) != 0 {
         snprintf(
             buffer,
@@ -4415,7 +4689,7 @@ unsafe fn tool_defaults(buffer: *mut i8) -> *mut i8 {
 
 unsafe fn device_field(key: *mut i8) -> bool {
     let prefix: *mut i8 = c"electrical.library.".as_ptr().cast_mut();
-    let v0: i32 = app.variant;
+    let v0: i32 = app().variant.get();
     if strncmp(key, prefix, strlen(prefix)) != 0 {
         if v0 == EL_LIGHT || (*key.offset(0isize) as i32) == 95 {
             return false;
@@ -4469,12 +4743,12 @@ unsafe fn tool_property_rows(b: *mut Browser) {
     }
     let mut key: [i8; 64] = [0; 64];
     let section: *mut i8 = tool_defaults(&raw mut key as *mut i8);
-    let tool: i32 = if app.variant != 0 {
-        app.variant
+    let tool: i32 = if app().variant.get() != 0 {
+        app().variant.get()
     } else {
-        app.tool
+        app().tool.get()
     };
-    if section.is_null() && (app.tool != PLACE || app.item.is_null()) {
+    if section.is_null() && (app().tool.get() != PLACE || app().item.get().is_null()) {
         floor_property_rows(b);
         return;
     }
@@ -4482,8 +4756,8 @@ unsafe fn tool_property_rows(b: *mut Browser) {
         b,
         null_mut::<Json>(),
         c"tool".as_ptr().cast_mut(),
-        if app.tool == PLACE {
-            text(app.item, c"name".as_ptr().cast_mut())
+        if app().tool.get() == PLACE {
+            text(app().item.get(), c"name".as_ptr().cast_mut())
         } else {
             action_name(tool)
         },
@@ -4529,7 +4803,7 @@ unsafe fn tool_property_rows(b: *mut Browser) {
                 null_mut::<i8>(),
             );
         }
-        if app.variant == SITE_PROPERTY {
+        if app().variant.get() == SITE_PROPERTY {
             info_row(
                 b,
                 g,
@@ -4547,17 +4821,17 @@ unsafe fn tool_property_rows(b: *mut Browser) {
                 null_mut::<i8>(),
             );
         }
-        if app.tool == WIRE {
+        if app().tool.get() == WIRE {
             info_row(
                 b,
                 g,
                 c"start".as_ptr().cast_mut(),
                 c"Started at".as_ptr().cast_mut(),
-                if !app.wire_first.is_null() {
+                if !app().wire_first.get().is_null() {
                     text(
                         get(
-                            get(app.lib.data, c"items".as_ptr().cast_mut()),
-                            text(app.wire_first, c"catalogId".as_ptr().cast_mut()),
+                            get(scene_library().data, c"items".as_ptr().cast_mut()),
+                            text(app().wire_first.get(), c"catalogId".as_ptr().cast_mut()),
                         ),
                         c"name".as_ptr().cast_mut(),
                     )
@@ -4579,7 +4853,7 @@ unsafe fn tool_property_rows(b: *mut Browser) {
                 }
             }
         }
-        if app.variant >= EL_OUTLET && app.variant <= EL_LIGHT {
+        if app().variant.get() >= EL_OUTLET && app().variant.get() <= EL_LIGHT {
             {
                 let mut i: i32 = count(defs) - 1;
                 while i >= 0 {
@@ -4590,7 +4864,7 @@ unsafe fn tool_property_rows(b: *mut Browser) {
                 }
             }
         }
-        if app.variant == DIM_POINTS {
+        if app().variant.get() == DIM_POINTS {
             {
                 let mut i: i32 = count(defs) - 1;
                 while i >= 0 {
@@ -4601,13 +4875,13 @@ unsafe fn tool_property_rows(b: *mut Browser) {
                 }
             }
         }
-        if app.variant == NOTE_CLOUD || app.variant == NOTE_NORTH {
+        if app().variant.get() == NOTE_CLOUD || app().variant.get() == NOTE_NORTH {
             {
                 let mut i: i32 = count(defs) - 1;
                 while i >= 0 {
                     {
                         let field: *mut i8 = (*at(defs, i)).key;
-                        if (if app.variant == NOTE_CLOUD {
+                        if (if app().variant.get() == NOTE_CLOUD {
                             (!(strcmp(field, c"cloudArc".as_ptr().cast_mut()) == 0) as i32)
                         } else {
                             ((strncmp(field, c"north".as_ptr().cast_mut(), 5usize) != 0) as i32)
@@ -4631,14 +4905,14 @@ unsafe fn property_rows(b: *mut Browser) {
     (*b).fields = null_mut::<Json>();
     (*b).placement = 0;
     (*b).defaults_key[0] = 0 as i8;
-    let o: *mut Json = app.sel;
-    if app.edit_mode == LAYER_PAINT {
+    let o: *mut Json = app().sel.get();
+    if app().edit_mode.get() == LAYER_PAINT {
         (*b).fields = node(OBJECT);
         let choices: *mut Json = tool_choice_field(
             b,
             c"$paintLayer".as_ptr().cast_mut(),
             c"Layer".as_ptr().cast_mut(),
-            &raw mut app.picked_layer as *mut i8,
+            app().picked_layer.as_ptr().cast::<i8>(),
         );
         setstr(
             get((*b).fields, c"$paintLayer".as_ptr().cast_mut()),
@@ -4668,7 +4942,7 @@ unsafe fn property_rows(b: *mut Browser) {
         );
         return;
     }
-    if o.is_null() || app.tool == WIRE {
+    if o.is_null() || app().tool.get() == WIRE {
         tool_property_rows(b);
         command_row(
             b,
@@ -4909,7 +5183,7 @@ const B_PLAN_TOTAL: i32 = 78;
 const B_FLOOR_TOTAL: i32 = 79;
 unsafe fn panel_floor_scope() -> bool {
     return is(
-        get(app.prefs, c"estimatingList".as_ptr().cast_mut()),
+        get(app().prefs.get(), c"estimatingList".as_ptr().cast_mut()),
         c"panelScope".as_ptr().cast_mut(),
         c"level".as_ptr().cast_mut(),
     );
@@ -4922,14 +5196,14 @@ unsafe fn cost_area(floor_only: bool) -> f64 {
         let mut i: i32 = 0;
         'cycle1: while i < count(levels) {
             {
-                if (floor_only as i32) != 0 && i != app.level {
+                if (floor_only as i32) != 0 && i != app().level.get() {
                     {
                         i += 1;
                         continue 'cycle1;
                     }
                 }
-                let mut rooms: Faces = if app.level == i {
-                    app.faces
+                let mut rooms: Faces = if app().level.get() == i {
+                    app().faces.get()
                 } else {
                     detect(plan(), id(at(levels, i)))
                 };
@@ -4937,7 +5211,11 @@ unsafe fn cost_area(floor_only: bool) -> f64 {
                     let mut j: i32 = 0;
                     while j < rooms.n {
                         if strcmp(
-                            room_kind(app.lib, plan(), (*rooms.room.offset(j as isize)).tag),
+                            room_kind(
+                                scene_library(),
+                                plan(),
+                                (*rooms.room.offset(j as isize)).tag,
+                            ),
                             c"interior".as_ptr().cast_mut(),
                         ) == 0
                         {
@@ -4946,7 +5224,7 @@ unsafe fn cost_area(floor_only: bool) -> f64 {
                         j += 1;
                     }
                 }
-                if app.level != i {
+                if app().level.get() != i {
                     free_faces(&raw mut rooms);
                 }
             }
@@ -5308,18 +5586,21 @@ unsafe fn draw_cost(b: *mut Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
             if line.right <= line.left {
                 return 0i64;
             }
-            theme_fill((*d).hdc, &raw mut line, ui_palette.border);
+            theme_fill((*d).hdc, &raw mut line, ui_colors().border);
             line.right = line.left
                 + (round(((line.right - line.left) as f64) * num(row, c"share".as_ptr().cast_mut()))
                     as i32);
-            theme_fill((*d).hdc, &raw mut line, ui_palette.accent);
+            theme_fill((*d).hdc, &raw mut line, ui_colors().accent);
         }
     }
     return 0i64;
 }
 
 unsafe fn family_list() -> *mut Json {
-    return property(app.lib.data, c"toolbars.families".as_ptr().cast_mut());
+    return property(
+        scene_library().data,
+        c"toolbars.families".as_ptr().cast_mut(),
+    );
 }
 
 unsafe fn family_at(key: *mut i8) -> *mut Json {
@@ -5364,7 +5645,10 @@ unsafe fn palette_current() -> *mut Json {
             null_mut::<Json>()
         };
     }
-    let mut current: *mut Json = family_at(text(app.prefs, c"paletteFamily".as_ptr().cast_mut()));
+    let mut current: *mut Json = family_at(text(
+        app().prefs.get(),
+        c"paletteFamily".as_ptr().cast_mut(),
+    ));
     if current.is_null() {
         let mut family: [i8; 128] = [0; 128];
         snprintf(
@@ -5372,7 +5656,7 @@ unsafe fn palette_current() -> *mut Json {
             size_of::<[i8; 128]>(),
             c"family.%s".as_ptr().cast_mut(),
             text(
-                get(app.prefs, c"toolPalette".as_ptr().cast_mut()),
+                get(app().prefs.get(), c"toolPalette".as_ptr().cast_mut()),
                 c"family".as_ptr().cast_mut(),
             ),
         );
@@ -5393,7 +5677,7 @@ unsafe fn palette_current() -> *mut Json {
 
 unsafe fn palette_grid() -> bool {
     return !is(
-        get(app.prefs, c"toolPalette".as_ptr().cast_mut()),
+        get(app().prefs.get(), c"toolPalette".as_ptr().cast_mut()),
         c"view".as_ptr().cast_mut(),
         c"list".as_ptr().cast_mut(),
     );
@@ -5419,7 +5703,7 @@ pub unsafe extern "C" fn palette_family(f: *mut Json) {
         ) as i32)
             != 0
         || (is(
-            app.prefs,
+            app().prefs.get(),
             c"paletteFamily".as_ptr().cast_mut(),
             text(f, c"family".as_ptr().cast_mut()),
         ) as i32)
@@ -5428,8 +5712,16 @@ pub unsafe extern "C" fn palette_family(f: *mut Json) {
         return;
     }
     let name: *mut i8 = text(f, c"family".as_ptr().cast_mut());
-    setstr(app.prefs, c"paletteFamily".as_ptr().cast_mut(), name);
-    let prefs: *mut Json = ensure(app.prefs, c"toolPalette".as_ptr().cast_mut(), OBJECT);
+    setstr(
+        app().prefs.get(),
+        c"paletteFamily".as_ptr().cast_mut(),
+        name,
+    );
+    let prefs: *mut Json = ensure(
+        app().prefs.get(),
+        c"toolPalette".as_ptr().cast_mut(),
+        OBJECT,
+    );
     setstr(
         prefs,
         c"family".as_ptr().cast_mut(),
@@ -5442,8 +5734,8 @@ pub unsafe extern "C" fn palette_family(f: *mut Json) {
     if !option(prefs, c"keepWidth".as_ptr().cast_mut(), true) {
         palette_fit();
     }
-    if !app.main.is_null() {
-        SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+    if !app().main.get().is_null() {
+        SetTimer(app().main.get(), 8u64, 300u32, None);
     }
 }
 
@@ -5499,7 +5791,10 @@ unsafe fn palette_key(b: *mut Browser, index: i32) -> *mut i8 {
 
 unsafe fn palette_detail(b: *mut Browser, index: i32) {
     let key: *mut i8 = palette_key(b, index);
-    let a: *mut Json = find_id(get(app.lib.data, c"actions".as_ptr().cast_mut()), key);
+    let a: *mut Json = find_id(
+        get(scene_library().data, c"actions".as_ptr().cast_mut()),
+        key,
+    );
     let mut label: [u16; 512] = [0; 512];
     let mut hint: [u16; 768] = [0; 768];
     let mut detail: [u16; 1400] = [0; 1400];
@@ -5528,13 +5823,13 @@ unsafe fn palette_update(b: *mut Browser) {
     let kids: *mut Json = get(family, c"children".as_ptr().cast_mut());
     let tiles: bool = palette_grid();
     let rebuild: bool = (*b).child_family != family
-        || ((*b).child_dark as i32) != (ui_palette.dark as i32)
+        || ((*b).child_dark as i32) != (ui_colors().dark as i32)
         || ((*b).child_tiles as i32) != (tiles as i32)
         || (*b).child_dpi != ui_dpi()
         || (SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32) != count(kids);
     if rebuild {
         (*b).child_family = family;
-        (*b).child_dark = ui_palette.dark;
+        (*b).child_dark = ui_colors().dark;
         (*b).child_tiles = tiles;
         (*b).child_dpi = ui_dpi();
         SendMessageW(list, 11u32, 0u64, 0i64);
@@ -5644,7 +5939,7 @@ unsafe fn palette_update(b: *mut Browser) {
                 }
                 if cmd != 0
                     && (is(
-                        get(app.prefs, c"lastChildTools".as_ptr().cast_mut()),
+                        get(app().prefs.get(), c"lastChildTools".as_ptr().cast_mut()),
                         text(family, c"family".as_ptr().cast_mut()),
                         key,
                     ) as i32)
@@ -5743,12 +6038,16 @@ unsafe fn palette_activate(b: *mut Browser, index: i32, defaults: bool) {
         return;
     }
     setstr(
-        ensure(app.prefs, c"lastChildTools".as_ptr().cast_mut(), OBJECT),
+        ensure(
+            app().prefs.get(),
+            c"lastChildTools".as_ptr().cast_mut(),
+            OBJECT,
+        ),
         text(f, c"family".as_ptr().cast_mut()),
         key,
     );
-    SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
-    PostMessageW(app.main, 273u32, cmd as u64, 0i64);
+    SetTimer(app().main.get(), 8u64, 300u32, None);
+    PostMessageW(app().main.get(), 273u32, cmd as u64, 0i64);
 }
 
 unsafe fn palette_notify(b: *mut Browser, n: *mut tagNMHDR) {
@@ -5798,14 +6097,17 @@ unsafe fn palette_notify(b: *mut Browser, n: *mut tagNMHDR) {
 
 #[no_mangle]
 pub unsafe extern "C" fn panel_toolbar(command: i32) {
-    if app.prefs.is_null() || command == SELECT_TOOL {
+    if app().prefs.get().is_null() || command == SELECT_TOOL {
         return;
     }
-    let mut current: *mut Json = family_at(text(app.prefs, c"paletteFamily".as_ptr().cast_mut()));
+    let mut current: *mut Json = family_at(text(
+        app().prefs.get(),
+        c"paletteFamily".as_ptr().cast_mut(),
+    ));
     let families: *mut Json = family_list();
     let mut child: i32 = family_child(current, command);
     if child < 0 {
-        let cfg: *mut i8 = text(app.prefs, c"toolbarConfig".as_ptr().cast_mut());
+        let cfg: *mut i8 = text(app().prefs.get(), c"toolbarConfig".as_ptr().cast_mut());
         let mut key: [i8; 96] = [0; 96];
         snprintf(
             &raw mut key as *mut i8,
@@ -5818,7 +6120,10 @@ pub unsafe extern "C" fn panel_toolbar(command: i32) {
             },
         );
         let rows: *mut Json = get(
-            property(app.lib.data, c"toolbars.layouts".as_ptr().cast_mut()),
+            property(
+                scene_library().data,
+                c"toolbars.layouts".as_ptr().cast_mut(),
+            ),
             &raw mut key as *mut i8,
         );
         {
@@ -5884,13 +6189,17 @@ pub unsafe extern "C" fn panel_toolbar(command: i32) {
     let key: *mut i8 = text(current, c"family".as_ptr().cast_mut());
     let value: *mut i8 = str(at(get(current, c"children".as_ptr().cast_mut()), child));
     setstr(
-        ensure(app.prefs, c"lastChildTools".as_ptr().cast_mut(), OBJECT),
+        ensure(
+            app().prefs.get(),
+            c"lastChildTools".as_ptr().cast_mut(),
+            OBJECT,
+        ),
         key,
         value,
     );
     palette_family(current);
-    if !app.main.is_null() {
-        SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+    if !app().main.get().is_null() {
+        SetTimer(app().main.get(), 8u64, 300u32, None);
     }
     if panel_visible(P_PALETTE) {
         browser_refresh(P_PALETTE, true);
@@ -5920,8 +6229,10 @@ unsafe fn palette_rows(b: *mut Browser) {
                     'cycle2: while j < count(kids) {
                         {
                             let name: *mut i8 = str(at(kids, j));
-                            let a: *mut Json =
-                                find_id(get(app.lib.data, c"actions".as_ptr().cast_mut()), name);
+                            let a: *mut Json = find_id(
+                                get(scene_library().data, c"actions".as_ptr().cast_mut()),
+                                name,
+                            );
                             let label: *mut i8 =
                                 if (*text(a, c"toolbar".as_ptr().cast_mut()) as i32) != 0 {
                                     text(a, c"toolbar".as_ptr().cast_mut())
@@ -5957,7 +6268,7 @@ unsafe fn palette_rows(b: *mut Browser) {
                             }
                             if !r.is_null()
                                 && (is(
-                                    get(app.prefs, c"lastChildTools".as_ptr().cast_mut()),
+                                    get(app().prefs.get(), c"lastChildTools".as_ptr().cast_mut()),
                                     text(f, c"family".as_ptr().cast_mut()),
                                     name,
                                 ) as i32)
@@ -5990,7 +6301,10 @@ unsafe fn stop_route(b: *mut Browser) {
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_panel_path() -> *mut Json {
-    let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(P_WALK as isize);
+    let Some(owner) = panel(P_WALK) else {
+        return null_mut();
+    };
+    let b = owner.state.as_ptr();
     return (if ((*b).visible as i32) != 0
         && !(*b).walk.is_null()
         && (panel_visible(P_WALK) as i32) != 0
@@ -6003,7 +6317,10 @@ pub unsafe extern "C" fn walk_panel_path() -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_panel_camera() -> *mut Json {
-    let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(P_WALK as isize);
+    let Some(owner) = panel(P_WALK) else {
+        return null_mut();
+    };
+    let b = owner.state.as_ptr();
     return (if ((*b).preview_shown as i32) != 0 && !walk_panel_path().is_null() {
         (*b).frame
     } else {
@@ -6030,12 +6347,13 @@ unsafe fn show_frame(b: *mut Browser, time: f64) {
         if SendMessageW((*b).key_list, 327u32, 0u64, 0i64) != (closest0 as i64) {
             SendMessageW((*b).key_list, 334u32, closest0 as u64, 0i64);
         }
-        if !app.sel.is_null() && (is(app.sel, c"id".as_ptr().cast_mut(), id((*b).walk)) as i32) != 0
+        if !app().sel.get().is_null()
+            && (is(app().sel.get(), c"id".as_ptr().cast_mut(), id((*b).walk)) as i32) != 0
         {
-            app.picked_frame = closest0;
+            app().picked_frame.set(closest0);
         }
-        if !app.canvas.is_null() {
-            InvalidateRect(app.canvas, null_mut::<tagRECT>(), 0);
+        if !app().canvas.get().is_null() {
+            InvalidateRect(app().canvas.get(), null_mut::<tagRECT>(), 0);
         }
     }
     let mut msg: [u16; 256] = [0; 256];
@@ -6152,7 +6470,7 @@ unsafe fn route_button(b: *mut Browser, cmd: i32) {
                 }
                 (*b).start = GetTickCount64();
                 (*b).offset = t;
-                if SetTimer((*b).host, 2u64, 33u32, null_mut::<c_void>()) != 0 {
+                if SetTimer((*b).host, 2u64, 33u32, None) != 0 {
                     (*b).playing = true;
                     SetDlgItemTextW((*b).host, B_PLAY, wide_ptr!("Pause"));
                 }
@@ -6180,7 +6498,8 @@ unsafe fn route_button(b: *mut Browser, cmd: i32) {
                     let draft: *mut Json = copy(walk);
                     let mut edit: Route = Route::default();
                     if (path_curve(draft, &raw mut edit) as i32) != 0
-                        && (walk_frame_editor(app.main, draft, &raw mut edit, i) as i32) != 0
+                        && (walk_frame_editor(app().main.get(), draft, &raw mut edit, i) as i32)
+                            != 0
                         && find_id(get(plan(), c"walkPaths".as_ptr().cast_mut()), id(draft)) == walk
                     {
                         put(
@@ -6219,8 +6538,8 @@ unsafe fn route_button(b: *mut Browser, cmd: i32) {
 
 unsafe fn free_preview(b: *mut Browser) {
     stop_route(b);
-    if !(*b).walk.is_null() && (*b).index == P_WALK && !app.canvas.is_null() {
-        InvalidateRect(app.canvas, null_mut::<tagRECT>(), 0);
+    if !(*b).walk.is_null() && (*b).index == P_WALK && !app().canvas.get().is_null() {
+        InvalidateRect(app().canvas.get(), null_mut::<tagRECT>(), 0);
     }
     release_route(&raw mut (*b).route);
     drop((*b).frame);
@@ -6232,16 +6551,7 @@ unsafe fn free_preview(b: *mut Browser) {
     };
     preview_dispose(&raw mut (*b).model);
     free_material_map(&raw mut (*b).map);
-    memset(
-        &raw mut (*b).model as *mut c_void,
-        0,
-        size_of::<SpecPreview>(),
-    );
-    memset(
-        &raw mut (*b).map as *mut c_void,
-        0,
-        size_of::<MaterialMap>(),
-    );
+    (*b).model = SpecPreview::default();
     (*b).preview_mode = 0;
 }
 
@@ -6250,12 +6560,16 @@ result list changes. Only small identifiers and presentation state
 are retained here. The catalog and the plan still own the objects. */
 
 unsafe fn catalog_prefs() -> *mut Json {
-    let prefs: *mut Json = ensure(app.prefs, c"libraryBrowser".as_ptr().cast_mut(), OBJECT);
+    let prefs: *mut Json = ensure(
+        app().prefs.get(),
+        c"libraryBrowser".as_ptr().cast_mut(),
+        OBJECT,
+    );
     return if !prefs.is_null() {
         prefs
     } else {
         put(
-            app.prefs,
+            app().prefs.get(),
             c"libraryBrowser".as_ptr().cast_mut(),
             node(OBJECT),
         )
@@ -6293,7 +6607,7 @@ unsafe fn catalog_save_view(b: *mut Browser) {
             i += 1;
         }
     }
-    SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+    SetTimer(app().main.get(), 8u64, 300u32, None);
 }
 
 unsafe fn catalog_save_expansion(b: *mut Browser) {
@@ -6310,12 +6624,8 @@ unsafe fn catalog_save_expansion(b: *mut Browser) {
                 if count(expanded) >= 256 {
                     break 'cycle1;
                 }
-                if ((SendMessageW(
-                    (*b).tree,
-                    (4352 + 39) as u32,
-                    *(*b).handles.offset(i as isize) as u64,
-                    32i64,
-                ) as u32)
+                if ((SendMessageW((*b).tree, (4352 + 39) as u32, (*b).handle(i) as u64, 32i64)
+                    as u32)
                     & 32u32)
                     != 0
                 {
@@ -6325,7 +6635,7 @@ unsafe fn catalog_save_expansion(b: *mut Browser) {
             i += 1;
         }
     }
-    SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+    SetTimer(app().main.get(), 8u64, 300u32, None);
 }
 
 unsafe fn catalog_remember(b: *mut Browser) {
@@ -6527,9 +6837,9 @@ unsafe fn catalog_collect(b: *mut Browser) {
                 }) != 0;
                 setbool(r, c"expanded".as_ptr().cast_mut(), open);
                 let mut sort: tagTVSORTCB = tagTVSORTCB {
-                    hParent: *(*b).handles.offset(i as isize),
-                    lpfnCompare: compare_assets as *mut c_void,
-                    lParam: b as i64,
+                    hParent: (*b).handle(i),
+                    lpfnCompare: Some(compare_assets),
+                    lParam: (*b).ticket as i64,
                 };
                 (SendMessageW((*b).tree, (4352 + 21) as u32, 0u64, &raw mut sort as i64) as i32);
                 let mut title: [u16; 1024] = [0; 1024];
@@ -6548,7 +6858,7 @@ unsafe fn catalog_collect(b: *mut Browser) {
                 );
                 let mut item: tagTVITEMW = tagTVITEMW {
                     mask: 1u32,
-                    hItem: *(*b).handles.offset(i as isize),
+                    hItem: (*b).handle(i),
                     pszText: &raw mut line as *mut u16,
                     ..Default::default()
                 };
@@ -6766,8 +7076,7 @@ unsafe fn catalog_result_details(out: *mut i8, r: *mut Json, item: *mut Json, so
             c"".as_ptr().cast_mut()
         }),
         ((&raw mut info) as *mut i8),
-        (*((&raw mut root_names) as *mut *mut i8)
-            .offset(((strncmp(path, c"user".as_ptr().cast_mut(), (4usize)) == 0) as i32) as isize)),
+        root_names[(strncmp(path, c"user".as_ptr().cast_mut(), 4) == 0) as usize],
         (if !(sub).is_null() {
             c" / ".as_ptr().cast_mut()
         } else {
@@ -6906,10 +7215,10 @@ unsafe fn catalog_buttons(b: *mut Browser, count0: i32) {
             wide_ptr!("%d selected for replacement"),
             replace,
         );
-    } else if app.tool == PLACE
-        || app.tool == PAINT_TOOL
-        || app.tool == DOOR
-        || app.tool == WINDOW_TOOL
+    } else if app().tool.get() == PLACE
+        || app().tool.get() == PAINT_TOOL
+        || app().tool.get() == DOOR
+        || app().tool.get() == WINDOW_TOOL
     {
         swprintf(
             &raw mut title as *mut u16,
@@ -7296,7 +7605,7 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
                 old
             } as usize] = index;
             if (*c).pending == 1 {
-                SetTimer((*b).host, 3u64, 10u32, null_mut::<c_void>());
+                SetTimer((*b).host, 3u64, 10u32, None);
             }
         }
         return -2i32;
@@ -7397,7 +7706,7 @@ unsafe fn catalog_load_visible(b: *mut Browser) {
                 }
             }
         } else if (index < 0 || index >= count((*b).rows) || {
-            (*(&raw mut item as *mut *mut c_void)) = *(*b).handles.offset(index as isize);
+            (*(&raw mut item as *mut *mut c_void)) = (*b).handle(index);
             (SendMessageW(control, (4352 + 4) as u32, 0u64, &raw mut item as i64) as i32)
         } == 0)
         {
@@ -7464,7 +7773,10 @@ unsafe extern "C" fn results_proc(
     data: u64,
 ) -> i64 {
     sid;
-    let b: *mut Browser = data as *mut Browser;
+    let Some(owner) = registered_panel(data) else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
+    let b = owner.state.as_ptr();
     if msg == 522u32 && ((((wp & 65535u64) as u16) as i32) & 8) != 0 {
         catalog_mode(b, (((((wp >> 16) & 65535u64) as u16) as i16) as i32) > 0);
         return 0i64;
@@ -7496,19 +7808,15 @@ unsafe fn populate(b: *mut Browser) {
         while i < count((*b).rows) {
             {
                 let row: *mut Json = at((*b).rows, i);
-                if top == (*(*b).handles.offset(i as isize)) {
+                if top == ((*b).handle(i)) {
                     first = i;
                 }
                 if num(row, c"type".as_ptr().cast_mut()) == (NODE_FOLDER as f64) {
                     setbool(
                         expanded,
                         id(row),
-                        ((SendMessageW(
-                            (*b).tree,
-                            (4352 + 39) as u32,
-                            *(*b).handles.offset(i as isize) as u64,
-                            32i64,
-                        ) as u32)
+                        ((SendMessageW((*b).tree, (4352 + 39) as u32, (*b).handle(i) as u64, 32i64)
+                            as u32)
                             & 32u32)
                             != 0u32,
                     );
@@ -7575,12 +7883,8 @@ unsafe fn populate(b: *mut Browser) {
                         ) as i32)
                             != 0
                     {
-                        (SendMessageW(
-                            (*b).tree,
-                            (4352 + 2) as u32,
-                            2u64,
-                            *(*b).handles.offset(i as isize) as i64,
-                        ) as i32);
+                        (SendMessageW((*b).tree, (4352 + 2) as u32, 2u64, (*b).handle(i) as i64)
+                            as i32);
                     }
                 } else {
                     results += 1;
@@ -7603,7 +7907,7 @@ unsafe fn populate(b: *mut Browser) {
             (*b).tree,
             (4352 + 11) as u32,
             5u64,
-            *(*b).handles.offset(first as isize) as i64,
+            (*b).handle(first) as i64,
         ) as i32);
     }
     if (*b).index == P_WALK && choice.is_null() && (*(&raw mut (*b).query as *mut u16)) == 0 {
@@ -7663,7 +7967,7 @@ unsafe fn populate(b: *mut Browser) {
 
 unsafe fn dispatch_browser(cmd: i32) {
     if cmd > 0 {
-        SendMessageW(app.main, 273u32, cmd as u64, 0i64);
+        SendMessageW(app().main.get(), 273u32, cmd as u64, 0i64);
     }
 }
 
@@ -7681,7 +7985,7 @@ unsafe fn activate_asset(r: *mut Json, place: bool) {
         let n: i32 = replace_from_library(item, source);
         if n != 0 {
             snprintf(
-                &raw mut app.action as *mut i8,
+                app().action.as_ptr().cast::<i8>(),
                 size_of::<[i8; 128]>(),
                 c"Replace from library".as_ptr().cast_mut(),
             );
@@ -7690,7 +7994,7 @@ unsafe fn activate_asset(r: *mut Json, place: bool) {
         return;
     }
     if source == LIB_OBJECT {
-        app.item = item;
+        app().item.set(item);
         set_tool(PLACE);
     } else {
         let styles: *mut Json = asset_collection(LIB_STYLE);
@@ -7699,11 +8003,15 @@ unsafe fn activate_asset(r: *mut Json, place: bool) {
             'cycle1: while i < count(styles) {
                 if at(styles, i) == item {
                     dispatch_browser(STYLES + i);
-                    if app.style == item {
-                        if app.tool_options.is_null() {
-                            app.tool_options = node(OBJECT);
+                    if app().style.get() == item {
+                        if app().tool_options.get().is_null() {
+                            app().tool_options.set(node(OBJECT));
                         }
-                        setnum(app.tool_options, c"library".as_ptr().cast_mut(), 1.0f64);
+                        setnum(
+                            app().tool_options.get(),
+                            c"library".as_ptr().cast_mut(),
+                            1.0f64,
+                        );
                         update_ui();
                     }
                     break 'cycle1;
@@ -7726,8 +8034,8 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
             }
             NODE_COMMAND => {
                 if (*b).index == P_PROPERTIES
-                    && app.tool == PLACE
-                    && app.sel.is_null()
+                    && app().tool.get() == PLACE
+                    && app().sel.get().is_null()
                     && (num(r, c"command".as_ptr().cast_mut()) as i32) == ROTATE_ITEM
                 {
                     rotate_placement(false);
@@ -7795,12 +8103,12 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
                 break 'cases1;
             }
             NODE_LAYER => {
-                let dim: bool = app.view != PLAN_VIEW;
+                let dim: bool = app().view.get() != PLAN_VIEW;
                 let key: *mut i8 = id(r);
                 let value: bool = !visible(plan(), key, dim);
                 setbool(visibility(plan(), dim), key, value);
                 snprintf(
-                    &raw mut app.action as *mut i8,
+                    app().action.as_ptr().cast::<i8>(),
                     size_of::<[i8; 128]>(),
                     c"Change layer visibility".as_ptr().cast_mut(),
                 );
@@ -7809,9 +8117,9 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
             }
             NODE_STEP => {
                 let pos: i32 = num(r, c"step".as_ptr().cast_mut()) as i32;
-                if pos != app.doc.current {
+                if pos != app().doc.get().current {
                     cancel_drag();
-                    if travel(&raw mut app.doc, pos - app.doc.current) {
+                    if travel(app().doc.as_ptr(), pos - app().doc.get().current) {
                         select_one(null_mut::<Json>());
                         refresh();
                     }
@@ -7864,13 +8172,13 @@ unsafe fn activate(b: *mut Browser, r: *mut Json) {
                         );
                         default_editor(&raw mut section as *mut i8);
                     } else {
-                        dispatch_browser(if !app.sel.is_null() {
+                        dispatch_browser(if !app().sel.get().is_null() {
                             SPEC
                         } else {
                             (if (*b).placement != 0 {
                                 (*b).placement
                             } else {
-                                (if app.tool == PLACE {
+                                (if app().tool.get() == PLACE {
                                     LIBRARY_PANEL
                                 } else {
                                     FLOOR_SPEC
@@ -7940,7 +8248,7 @@ unsafe fn preview_selection(b: *mut Browser) {
         let level: *mut i8 = text(row, c"ref".as_ptr().cast_mut());
         let here0: bool = strcmp(level, level_id()) == 0;
         let mut rooms: Faces = if (here0 as i32) != 0 {
-            app.faces
+            app().faces.get()
         } else {
             detect(plan(), level)
         };
@@ -8014,7 +8322,7 @@ unsafe fn preview_selection(b: *mut Browser) {
             );
             if !item.is_null() && ((*b).show_preview as i32) != 0 {
                 let p: *mut Json = if source == LIB_USER {
-                    app.catalog
+                    app().catalog.get()
                 } else {
                     plan()
                 };
@@ -8088,7 +8396,10 @@ unsafe fn preview_selection(b: *mut Browser) {
                 replaceable(source),
             );
         }
-    } else if (*b).index == P_PROPERTIES && !app.sel.is_null() && ((*b).show_preview as i32) != 0 {
+    } else if (*b).index == P_PROPERTIES
+        && !app().sel.get().is_null()
+        && ((*b).show_preview as i32) != 0
+    {
         if !(*b).model.plan.is_null()
             || (preview_model(&raw mut (*b).model, copy(plan())) as i32) != 0
         {
@@ -8096,18 +8407,18 @@ unsafe fn preview_selection(b: *mut Browser) {
         }
     } else if (*b).index == P_PROPERTIES
         && ((*b).show_preview as i32) != 0
-        && ((app.tool == PLACE && !app.item.is_null())
-            || ((opening_tool() as i32) != 0 && !app.style.is_null()))
+        && ((app().tool.get() == PLACE && !app().item.get().is_null())
+            || ((opening_tool() as i32) != 0 && !app().style.get().is_null()))
     {
         if !(*b).model.plan.is_null()
             || (asset_model(
                 &raw mut (*b).model,
-                if app.tool == PLACE {
-                    app.item
+                if app().tool.get() == PLACE {
+                    app().item.get()
                 } else {
-                    app.style
+                    app().style.get()
                 },
-                if app.tool == PLACE {
+                if app().tool.get() == PLACE {
                     LIB_OBJECT
                 } else {
                     LIB_STYLE
@@ -8213,7 +8524,7 @@ unsafe fn draw_page_thumb(dc: *mut c_void, r: tagRECT, row: *mut Json) -> bool {
 
 unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT) {
     let prev: i32 = SaveDC(dc);
-    SetDCBrushColor(dc, ui_palette.field);
+    SetDCBrushColor(dc, ui_colors().field);
     FillRect(dc, &raw mut r, GetStockObject(18));
     let row: *mut Json = current_row(b);
     let mut painted: bool = false;
@@ -8283,8 +8594,8 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
     }
     if !painted {
         SetBkMode(dc, 1);
-        SetTextColor(dc, ui_palette.muted);
-        SelectObject(dc, app.font);
+        SetTextColor(dc, ui_colors().muted);
+        SelectObject(dc, app().font.get());
         DrawTextW(
             dc,
             if (*b).preview_mode != 0 {
@@ -8309,7 +8620,10 @@ unsafe extern "C" fn preview_proc(
     data: u64,
 ) -> i64 {
     sid;
-    let b: *mut Browser = data as *mut Browser;
+    let Some(owner) = registered_panel(data) else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
+    let b = owner.state.as_ptr();
     let q: tagPOINT = tagPOINT {
         x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
         y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
@@ -8533,7 +8847,7 @@ unsafe fn project_action(b: *mut Browser, r: *mut Json, cmd: i32) {
                 let mut i: i32 = 0;
                 'cycle1: while i < count(levels) {
                     if (is(cam, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32) != 0
-                        && app.level != i
+                        && app().level.get() != i
                     {
                         change_floor(i);
                         break 'cycle1;
@@ -8582,7 +8896,7 @@ unsafe fn project_action(b: *mut Browser, r: *mut Json, cmd: i32) {
                     text(draft, c"name".as_ptr().cast_mut()),
                 );
                 snprintf(
-                    &raw mut app.action as *mut i8,
+                    app().action.as_ptr().cast::<i8>(),
                     size_of::<[i8; 128]>(),
                     c"Rename saved camera".as_ptr().cast_mut(),
                 );
@@ -8604,7 +8918,7 @@ unsafe fn project_action(b: *mut Browser, r: *mut Json, cmd: i32) {
                 &raw mut name as *mut u16,
             );
             if native_prompt(
-                app.main,
+                app().main.get(),
                 &raw mut question as *mut u16,
                 wide_ptr!("Delete View"),
                 ((4 | 32) | 256) as u32,
@@ -8617,7 +8931,7 @@ unsafe fn project_action(b: *mut Browser, r: *mut Json, cmd: i32) {
             }
             erase(plan(), cam);
             snprintf(
-                &raw mut app.action as *mut i8,
+                app().action.as_ptr().cast::<i8>(),
                 size_of::<[i8; 128]>(),
                 c"Delete saved camera".as_ptr().cast_mut(),
             );
@@ -8638,7 +8952,10 @@ const OBJECT_CREDITS: i32 = 37;
 unsafe fn object_credits(item: *mut Json) {
     let pack: *mut i8 = text(item, c"collection".as_ptr().cast_mut());
     let url: *mut i8 = text(item, c"origin".as_ptr().cast_mut());
-    let source: *mut Json = get(get(app.lib.data, c"collections".as_ptr().cast_mut()), pack);
+    let source: *mut Json = get(
+        get(scene_library().data, c"collections".as_ptr().cast_mut()),
+        pack,
+    );
     if source.is_null() {
         return;
     }
@@ -8651,7 +8968,7 @@ unsafe fn object_credits(item: *mut Json) {
         &raw mut info as *mut i8,
     );
     native_prompt(
-        app.main,
+        app().main.get(),
         &raw mut message as *mut u16,
         wide_ptr!("Object Credits"),
         (0 | 64) as u32,
@@ -8783,7 +9100,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                 21u64,
                 wide_ptr!("Find Objects on This Layer"),
             );
-            if !app.sel.is_null() {
+            if !app().sel.get().is_null() {
                 AppendMenuW(m, 0u32, 6u64, wide_ptr!("Move Selection to This Layer"));
             }
         }
@@ -8851,7 +9168,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
         AppendMenuW(
             m,
             (0 | (if (option(
-                get(app.prefs, c"toolPalette".as_ptr().cast_mut()),
+                get(app().prefs.get(), c"toolPalette".as_ptr().cast_mut()),
                 c"keepWidth".as_ptr().cast_mut(),
                 true,
             ) as i32)
@@ -8915,7 +9232,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
     if (*b).index == P_LAYERS {
         AppendMenuW(
             m,
-            (0 | (if (flag(app.prefs, c"layersUsedOnly".as_ptr().cast_mut()) as i32) != 0 {
+            (0 | (if (flag(app().prefs.get(), c"layersUsedOnly".as_ptr().cast_mut()) as i32) != 0 {
                 8
             } else {
                 0
@@ -8925,7 +9242,9 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
         );
         AppendMenuW(
             m,
-            (0 | (if (flag(app.prefs, c"layersSelectedOnly".as_ptr().cast_mut()) as i32) != 0 {
+            (0 | (if (flag(app().prefs.get(), c"layersSelectedOnly".as_ptr().cast_mut()) as i32)
+                != 0
+            {
                 8
             } else {
                 0
@@ -8966,7 +9285,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
         AppendMenuW(m, 0u32, 16u64, wide_ptr!("Collapse All"));
     }
     AppendMenuW(m, 0u32, 17u64, wide_ptr!("Refresh"));
-    let cmd: i32 = native_popup(m, (256 | 2) as u32, pt.x, pt.y, app.main);
+    let cmd: i32 = native_popup(m, (256 | 2) as u32, pt.x, pt.y, app().main.get());
     DestroyMenu(m);
     if cmd == 0 || (*b).host.is_null() || generation != (*b).generation {
         return;
@@ -8980,7 +9299,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
         if !f.is_null() && workspace_active().is_null() {
             palette_family(f);
         }
-        SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+        SetTimer(app().main.get(), 8u64, 300u32, None);
         SetWindowTextW((*b).search, wide_ptr!(""));
         KillTimer((*b).host, 1u64);
         populate(b);
@@ -9003,8 +9322,11 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                 return;
             }
             LIST_TOOLS | GRID_TOOLS | KEEP_TOOLS => {
-                let prefs: *mut Json =
-                    ensure(app.prefs, c"toolPalette".as_ptr().cast_mut(), OBJECT);
+                let prefs: *mut Json = ensure(
+                    app().prefs.get(),
+                    c"toolPalette".as_ptr().cast_mut(),
+                    OBJECT,
+                );
                 if cmd == KEEP_TOOLS {
                     setbool(
                         prefs,
@@ -9025,7 +9347,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                 if !option(prefs, c"keepWidth".as_ptr().cast_mut(), true) {
                     palette_fit();
                 }
-                SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+                SetTimer(app().main.get(), 8u64, 300u32, None);
                 populate(b);
                 return;
             }
@@ -9086,7 +9408,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                 return;
             }
             6 => {
-                if !app.sel.is_null() {
+                if !app().sel.get().is_null() {
                     {
                         let mut i: i32 = 0;
                         while i < selection_count() {
@@ -9095,7 +9417,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                         }
                     }
                     snprintf(
-                        &raw mut app.action as *mut i8,
+                        app().action.as_ptr().cast::<i8>(),
                         size_of::<[i8; 128]>(),
                         c"Assign layer".as_ptr().cast_mut(),
                     );
@@ -9118,7 +9440,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                 let dim: bool = cmd == 19;
                 setbool(visibility(plan(), dim), id(r), !visible(plan(), id(r), dim));
                 snprintf(
-                    &raw mut app.action as *mut i8,
+                    app().action.as_ptr().cast::<i8>(),
                     size_of::<[i8; 128]>(),
                     c"Change layer visibility".as_ptr().cast_mut(),
                 );
@@ -9128,7 +9450,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
             20 => {
                 set_layer_locked(id(r), !layer_locked(id(r)));
                 snprintf(
-                    &raw mut app.action as *mut i8,
+                    app().action.as_ptr().cast::<i8>(),
                     size_of::<[i8; 128]>(),
                     c"Change layer lock".as_ptr().cast_mut(),
                 );
@@ -9152,8 +9474,8 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                 } else {
                     c"layersSelectedOnly".as_ptr().cast_mut()
                 };
-                setbool(app.prefs, name, !flag(app.prefs, name));
-                SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+                setbool(app().prefs.get(), name, !flag(app().prefs.get(), name));
+                SetTimer(app().main.get(), 8u64, 300u32, None);
                 break 'cases2;
             }
             25 => {
@@ -9210,7 +9532,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                                 (*b).tree,
                                 (4352 + 2) as u32,
                                 (if cmd == 15 { 2 } else { 1 }) as u64,
-                                *(*b).handles.offset(i as isize) as i64,
+                                (*b).handle(i) as i64,
                             ) as i32);
                         }
                         i += 1;
@@ -9235,14 +9557,18 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
     }
     if cmd == 11 || cmd == 13 || cmd == 14 {
         let prefs: *mut Json = ensure(
-            ensure(app.prefs, c"panelDisplay".as_ptr().cast_mut(), OBJECT),
+            ensure(
+                app().prefs.get(),
+                c"panelDisplay".as_ptr().cast_mut(),
+                OBJECT,
+            ),
             panel_id((*b).index),
             OBJECT,
         );
         setbool(prefs, c"details".as_ptr().cast_mut(), (*b).show_details);
         setbool(prefs, c"preview".as_ptr().cast_mut(), (*b).show_preview);
         setbool(prefs, c"subfolders".as_ptr().cast_mut(), (*b).deep);
-        SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+        SetTimer(app().main.get(), 8u64, 300u32, None);
     }
     size_browser(b);
     populate(b);
@@ -9449,7 +9775,7 @@ unsafe fn size_strip(f: *mut FinishStrip, w: i32, top: *mut i32, bottom: *mut i3
     if room {
         SetWindowTextW(
             (*f).pick,
-            if app.variant == PAINT_PICK && app.tool == PAINT_TOOL {
+            if app().variant.get() == PAINT_PICK && app().tool.get() == PAINT_TOOL {
                 wide_ptr!("Picking")
             } else {
                 (if (wide0 as i32) != 0 {
@@ -9508,11 +9834,13 @@ unsafe fn strip_command(b: *mut Browser, wp: u64) -> bool {
                 painter_command(MAT_RESTORE);
             }
             B_PAINT => {
-                set_tool(if app.tool == PAINT_TOOL && app.variant == 0 {
-                    SELECT_TOOL
-                } else {
-                    PAINT_TOOL
-                });
+                set_tool(
+                    if app().tool.get() == PAINT_TOOL && app().variant.get() == 0 {
+                        SELECT_TOOL
+                    } else {
+                        PAINT_TOOL
+                    },
+                );
             }
             B_COPY => {
                 edit_paint_material();
@@ -9555,9 +9883,9 @@ unsafe fn draw_swatch(b: *mut Browser, di: *mut tagDRAWITEMSTRUCT, i: i32) {
     SetDCBrushColor(
         (*di).hDC,
         if ((*di).itemState & 1u32) != 0 {
-            ui_palette.accent
+            ui_colors().accent
         } else {
-            ui_palette.border
+            ui_colors().border
         },
     );
     FrameRect((*di).hDC, &raw mut rect, GetStockObject(18));
@@ -9793,7 +10121,10 @@ unsafe extern "C" fn catalog_sash(
     sid: u64,
     data: u64,
 ) -> i64 {
-    let b: *mut Browser = data as *mut Browser;
+    let Some(owner) = registered_panel(data) else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
+    let b = owner.state.as_ptr();
     let c: *mut CatalogPane = (*b).catalog;
     if msg == 513u32 {
         let mut visible: [i32; 3] = [0; 3];
@@ -10016,7 +10347,7 @@ unsafe fn catalog_init(b: *mut Browser) {
             | (if ((*c).tiles as i32) != 0 { 0 } else { 1 })) as u32,
         B_RESULTS,
     );
-    SetWindowSubclass((*c).list, results_proc as *mut c_void, 1u64, b as u64);
+    SetWindowSubclass((*c).list, results_proc, 1u64, (*b).ticket);
     (SendMessageW(
         (*c).list,
         (4096 + 54) as u32,
@@ -10040,12 +10371,7 @@ unsafe fn catalog_init(b: *mut Browser) {
                 (SendMessageW((*c).list, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
                 (*c).split[i as usize] =
                     part(b, wide_ptr!("STATIC"), wide_ptr!(""), 256u32, B_SPLIT0 + i);
-                SetWindowSubclass(
-                    (*c).split[i as usize],
-                    catalog_sash as *mut c_void,
-                    i as u64,
-                    b as u64,
-                );
+                SetWindowSubclass((*c).split[i as usize], catalog_sash, i as u64, (*b).ticket);
             }
             i += 1;
         }
@@ -10121,7 +10447,7 @@ unsafe fn catalog_init(b: *mut Browser) {
         2147483648u32 as i32,
         (*b).host,
         null_mut::<c_void>(),
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
     control_tip(tips, (*b).host, (*c).previous, wide_ptr!("Back"));
@@ -10190,7 +10516,7 @@ unsafe fn size_browser(b: *mut Browser) {
         return;
     }
     if !(*b).layer_grid.is_null() {
-        let table: bool = !flag(app.prefs, c"layersTree".as_ptr().cast_mut());
+        let table: bool = !flag(app().prefs.get(), c"layersTree".as_ptr().cast_mut());
         place_pixels((*b).layer_grid, 0, 0, r.right, r.bottom, table);
         if table {
             let mut controls: [*mut c_void; 6] = [
@@ -10358,8 +10684,8 @@ unsafe fn size_browser(b: *mut Browser) {
         if !(*b).preview_shown {
             stop_route(b);
         }
-        if (*b).index == P_WALK && !app.canvas.is_null() {
-            InvalidateRect(app.canvas, null_mut::<tagRECT>(), 0);
+        if (*b).index == P_WALK && !app().canvas.get().is_null() {
+            InvalidateRect(app().canvas.get(), null_mut::<tagRECT>(), 0);
         }
     }
     bottom -= info;
@@ -10471,7 +10797,13 @@ unsafe fn catalog_filters(b: *mut Browser) {
     AppendMenuW(m, 0u32, 52u64, wide_ptr!("Clear All Filters"));
     let mut rect: tagRECT = tagRECT::default();
     GetWindowRect((*c).terms, &raw mut rect);
-    let cmd: i32 = native_popup(m, (256 | 2) as u32, rect.left, rect.bottom, app.main);
+    let cmd: i32 = native_popup(
+        m,
+        (256 | 2) as u32,
+        rect.left,
+        rect.bottom,
+        app().main.get(),
+    );
     DestroyMenu(m);
     if cmd == 50 {
         catalog_pop(b, -1i32);
@@ -10957,9 +11289,16 @@ unsafe extern "C" fn browser_proc(
     data: u64,
 ) -> i64 {
     sid;
-    let b: *mut Browser = data as *mut Browser;
+    let Some(owner) = registered_panel(data) else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
+    let b = owner.state.as_ptr();
     if msg == ((32768 + 55) as u32) && !(*b).layer_grid.is_null() {
-        setbool(app.prefs, c"layersTree".as_ptr().cast_mut(), wp != 0u64);
+        setbool(
+            app().prefs.get(),
+            c"layersTree".as_ptr().cast_mut(),
+            wp != 0u64,
+        );
         preferences_save();
         KillTimer(h, 1u64);
         size_browser(b);
@@ -11070,14 +11409,18 @@ unsafe extern "C" fn browser_proc(
             match ((wp & 65535u64) as u16) as i32 {
                 B_SEARCH => {
                     if ((((wp >> 16) & 65535u64) as u16) as i32) == 768 {
-                        SetTimer(h, 1u64, 135u32, null_mut::<c_void>());
+                        SetTimer(h, 1u64, 135u32, None);
                     }
                     return 0i64;
                 }
                 B_PLAN_TOTAL | B_FLOOR_TOTAL => {
                     if (*b).index == P_ESTIMATE && ((((wp >> 16) & 65535u64) as u16) as i32) == 0 {
                         setstr(
-                            ensure(app.prefs, c"estimatingList".as_ptr().cast_mut(), OBJECT),
+                            ensure(
+                                app().prefs.get(),
+                                c"estimatingList".as_ptr().cast_mut(),
+                                OBJECT,
+                            ),
                             c"panelScope".as_ptr().cast_mut(),
                             if (((wp & 65535u64) as u16) as i32) == B_PLAN_TOTAL {
                                 c"all".as_ptr().cast_mut()
@@ -11086,7 +11429,7 @@ unsafe extern "C" fn browser_proc(
                             },
                         );
                         populate(b);
-                        SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
+                        SetTimer(app().main.get(), 8u64, 300u32, None);
                     }
                     return 0i64;
                 }
@@ -11247,23 +11590,21 @@ unsafe fn part(
         1,
         (*b).host,
         (control as i64) as *mut c_void,
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
-    SendMessageW(h, 48u32, app.font as u64, 0i64);
+    SendMessageW(h, 48u32, app().font.get() as u64, 0i64);
     return h;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
-    if (index < 0 || index >= PANEL_COUNT || !browsers[index as usize].host.is_null()) {
+    let Some(owner) = register_panel(index) else {
         return;
-    }
-    let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(index as isize);
-    (*b).index = index;
-    (*b).filling = true;
+    };
+    let b = owner.state.as_ptr();
     let prefs: *mut Json = get(
-        get(app.prefs, c"panelDisplay".as_ptr().cast_mut()),
+        get(app().prefs.get(), c"panelDisplay".as_ptr().cast_mut()),
         panel_id(index),
     );
     (*b).show_preview = (has_preview(index) as i32) != 0
@@ -11281,13 +11622,18 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
         1,
         parent,
         null_mut::<c_void>(),
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
     if (*b).host.is_null() {
+        unregister_panel(index, owner.ticket);
         return;
     }
-    SetWindowSubclass((*b).host, browser_proc as *mut c_void, 1u64, b as u64);
+    if SetWindowSubclass((*b).host, browser_proc, 1, owner.ticket) == 0 {
+        unregister_panel(index, owner.ticket);
+        DestroyWindow((*b).host);
+        return;
+    }
     (*b).search = part(
         b,
         wide_ptr!("EDIT"),
@@ -11360,7 +11706,7 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
             ((13 | 256) | 8388608) as u32,
             B_PREVIEW,
         );
-        SetWindowSubclass((*b).preview, preview_proc as *mut c_void, 1u64, b as u64);
+        SetWindowSubclass((*b).preview, preview_proc, 1u64, (*b).ticket);
     }
     if doc_panel(index) {
         (*b).slider = part(
@@ -11415,7 +11761,7 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
             2147483648u32 as i32,
             (*b).host,
             null_mut::<c_void>(),
-            app.instance,
+            app().instance.get(),
             null_mut::<c_void>(),
         );
         {
@@ -11528,7 +11874,10 @@ pub unsafe extern "C" fn browser_control(index: i32, id0: i32) -> *mut c_void {
     if index < 0 || index >= PANEL_COUNT {
         return null_mut::<c_void>();
     }
-    let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(index as isize);
+    let Some(owner) = panel(index) else {
+        return null_mut();
+    };
+    let b = owner.state.as_ptr();
     return if id0 != 0 {
         GetDlgItem((*b).host, id0)
     } else {
@@ -11541,7 +11890,10 @@ pub unsafe extern "C" fn browser_position(index: i32, r: tagRECT, show: bool) {
     if index < 0 || index >= PANEL_COUNT {
         return;
     }
-    let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(index as isize);
+    let Some(owner) = panel(index) else {
+        return;
+    };
+    let b = owner.state.as_ptr();
     (*b).visible = show;
     let rescale: bool = (show as i32) != 0 && (*b).dpi != ui_dpi();
     if rescale {
@@ -11568,17 +11920,21 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     if index < 0 || index >= PANEL_COUNT {
         return;
     }
-    let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(index as isize);
+    let Some(owner) = panel(index) else {
+        return;
+    };
+    let b = owner.state.as_ptr();
     if !(*b).visible || (*b).host.is_null() || ((*b).filling as i32) != 0 {
         return;
     }
-    let rev: u64 = app.doc.history[app.doc.current as usize].revision;
+    let rev: u64 = app().current_snapshot().map_or(0, |s| s.revision);
     let view: i32 = view_active();
-    let mut changed0: bool = (*b).revision != rev || (*b).level != app.level || (*b).view != view;
+    let mut changed0: bool =
+        (*b).revision != rev || (*b).level != app().level.get() || (*b).view != view;
     if index == P_PROJECT || index == P_CAMERAS {
         let mut stamp: u32 = 0u32;
         {
-            let mut s: *mut u16 = &raw mut app.path as *mut u16;
+            let mut s: *mut u16 = app().path.as_ptr().cast::<u16>();
             while (*s) != 0 {
                 stamp = stamp * 31u32 + (*s as u32);
                 s = s.add(1);
@@ -11614,36 +11970,40 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
             }
         }
     }
-    let selection: bool = !(strcmp(&raw mut (*b).active_item as *mut i8, id(app.sel)) == 0)
+    let selection: bool = !(strcmp(&raw mut (*b).active_item as *mut i8, id(app().sel.get())) == 0)
         || selected_keys != (*b).selection_stamp;
     (*b).selection_stamp = selected_keys;
-    let mut tools: bool = app.tool != (*b).tool || app.variant != (*b).variant;
+    let mut tools: bool = app().tool.get() != (*b).tool || app().variant.get() != (*b).variant;
     if index == P_PROPERTIES {
-        let mut stamp: u64 = json_stamp(0u64, app.tool_options);
-        if app.edit_mode == LAYER_PAINT {
+        let mut stamp: u64 = json_stamp(0u64, app().tool_options.get());
+        if app().edit_mode.get() == LAYER_PAINT {
             stamp ^= LAYER_PAINT as u64;
             {
-                let mut c: *mut u8 = (&raw mut app.picked_layer as *mut i8) as *mut u8;
+                let mut c: *mut u8 = (app().picked_layer.as_ptr().cast::<i8>()) as *mut u8;
                 while (*c) != 0 {
                     stamp = stamp * (31u32 as u64) + (*c as u64);
                     c = c.add(1);
                 }
             }
         }
-        if app.tool == PLACE {
-            stamp = json_stamp(stamp, get(app.item, c"id".as_ptr().cast_mut()));
+        if app().tool.get() == PLACE {
+            stamp = json_stamp(stamp, get(app().item.get(), c"id".as_ptr().cast_mut()));
         }
         if opening_tool() {
-            stamp = json_stamp(stamp, get(app.style, c"id".as_ptr().cast_mut()));
+            stamp = json_stamp(stamp, get(app().style.get(), c"id".as_ptr().cast_mut()));
         }
-        if app.tool == STAIR {
-            stamp ^= (app.stair_kind * 2 + (app.stair_down as i32)) as u64;
+        if app().tool.get() == STAIR {
+            stamp ^= (app().stair_kind.get() * 2 + (app().stair_down.get() as i32)) as u64;
         }
-        if app.tool == WIRE {
-            stamp ^= ((app.wire_first as usize) ^ ((app.wire_star as u64) as usize)) as u64;
+        if app().tool.get() == WIRE {
+            stamp ^= ((app().wire_first.get() as usize) ^ ((app().wire_star.get() as u64) as usize))
+                as u64;
         }
-        if app.tool == PAINT_TOOL {
-            stamp = json_stamp(stamp, get(app.prefs, c"materials".as_ptr().cast_mut()));
+        if app().tool.get() == PAINT_TOOL {
+            stamp = json_stamp(
+                stamp,
+                get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
+            );
         }
         {
             let place = &raw mut tools;
@@ -11653,15 +12013,15 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
         (*b).tool_stamp = stamp;
     }
     (*b).revision = rev;
-    (*b).level = app.level;
+    (*b).level = app().level.get();
     (*b).view = view;
-    (*b).tool = app.tool;
-    (*b).variant = app.variant;
+    (*b).tool = app().tool.get();
+    (*b).variant = app().variant.get();
     snprintf(
         &raw mut (*b).active_item as *mut i8,
         size_of::<[i8; 512]>(),
         c"%s".as_ptr().cast_mut(),
-        id(app.sel),
+        id(app().sel.get()),
     );
     if !(*b).child_list.is_null()
         && (*(&raw mut (*b).query as *mut u16)) == 0
@@ -11702,7 +12062,7 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     {
         return;
     }
-    if !(*b).layer_grid.is_null() && !flag(app.prefs, c"layersTree".as_ptr().cast_mut()) {
+    if !(*b).layer_grid.is_null() && !flag(app().prefs.get(), c"layersTree".as_ptr().cast_mut()) {
         refresh_layer_panel((*b).layer_grid);
         return;
     }
@@ -11728,7 +12088,10 @@ pub unsafe extern "C" fn browser_reveal(index: i32, key: *mut i8) {
     if index < 0 || index >= PANEL_COUNT {
         return;
     }
-    let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(index as isize);
+    let Some(owner) = panel(index) else {
+        return;
+    };
+    let b = owner.state.as_ptr();
     if (*b).host.is_null() {
         return;
     }
@@ -11801,7 +12164,11 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
         let mut i: i32 = 0;
         'cycle1: while i < PANEL_COUNT {
             {
-                let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(i as isize);
+                let Some(owner) = panel(i) else {
+                    i += 1;
+                    continue 'cycle1;
+                };
+                let b = owner.state.as_ptr();
                 if (*b).host.is_null() || !(*b).visible || IsChild((*b).host, (*m).hwnd) == 0 {
                     {
                         i += 1;
@@ -11880,10 +12247,10 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
                         SetFocus(if !workspace_active().is_null() {
                             workspace_active()
                         } else {
-                            (if app.view == PLAN_VIEW {
-                                app.canvas
+                            (if app().view.get() == PLAN_VIEW {
+                                app().canvas.get()
                             } else {
-                                app.gl
+                                app().gl.get()
                             })
                         });
                     }
@@ -11979,43 +12346,25 @@ pub unsafe extern "C" fn browser_input(m: *mut tagMSG) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn browser_dispose() {
-    {
-        let mut i: i32 = 0;
-        while i < PANEL_COUNT {
-            {
-                let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(i as isize);
-                (*b).filling = true;
-                free_preview(b);
-                if !(*b).host.is_null() {
-                    KillTimer((*b).host, 1u64);
-                    DestroyWindow((*b).host);
-                }
-                drop((*b).rows);
-                drop((*b).fields);
-                if !(*b).catalog.is_null() {
-                    catalog_dispose(b);
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < 2 {
-                        if !(*b).pictures.images[j as usize].is_null() {
-                            ImageList_Destroy((*b).pictures.images[j as usize]);
-                        }
-                        j += 1;
-                    }
-                }
-                if !(*b).child_icons.is_null() {
-                    ImageList_Destroy((*b).child_icons);
-                }
-                if !(*b).strip.is_null() {
-                    drop((*(*b).strip).uses);
-                    ImageList_Destroy((*(*b).strip).icons);
-                    free((*b).strip as *mut c_void);
-                }
-                free((*b).handles as *mut c_void);
-                (*b) = zeroed::<Browser>();
-            }
-            i += 1;
-        }
+    if CLOSING_PANELS.get() {
+        return;
     }
+    scoped_value(&CLOSING_PANELS, true, || {
+        // Remove every callback registration before DestroyWindow can
+        // reenter another panel. Outstanding callbacks retain their Rc.
+        let panels = PANELS.take();
+        for owner in panels.into_iter().flatten() {
+            let b = owner.state.as_ptr();
+            (*b).filling = true;
+            (*b).visible = false;
+            let host = (*b).host;
+            if !host.is_null() {
+                KillTimer(host, 1);
+                KillTimer(host, 2);
+                (*b).playing = false;
+                DestroyWindow(host);
+                (*b).host = null_mut();
+            }
+        }
+    });
 }

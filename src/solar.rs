@@ -395,7 +395,7 @@ pub unsafe extern "C" fn solar_date(s: *mut Json, sun: *mut Json, utc: _FILETIME
 }
 
 unsafe fn preset(s: *mut Json) -> *mut Json {
-    let cities: *mut Json = property(app.lib.data, c"render.cities".as_ptr().cast_mut());
+    let cities: *mut Json = property(scene_library().data, c"render.cities".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         while i < count(cities) {
@@ -943,7 +943,8 @@ unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: 
             c"%s".as_ptr().cast_mut(),
             text(o, c"_city".as_ptr().cast_mut()),
         );
-        let cities: *mut Json = property(app.lib.data, c"render.cities".as_ptr().cast_mut());
+        let cities: *mut Json =
+            property(scene_library().data, c"render.cities".as_ptr().cast_mut());
         {
             let mut i: i32 = 0;
             'cycle1: while i < count(cities) {
@@ -1165,20 +1166,20 @@ unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: 
     sun_time_mode(preview);
     put(s, c"sun".as_ptr().cast_mut(), o);
     put(preview, c"_location".as_ptr().cast_mut(), s);
-    if json_stamp(0u64, app.render_preview) == json_stamp(0u64, preview) {
+    if json_stamp(0u64, app().render_preview.get()) == json_stamp(0u64, preview) {
         drop(preview);
         return;
     }
-    drop(app.render_preview);
-    app.render_preview = preview;
-    app.rebuild = true;
+    drop(app().render_preview.get());
+    app().render_preview.set(preview);
+    app().rebuild.set(true);
     redraw();
 }
 
 unsafe fn location_dialog() {
     let s: *mut Json = settings(plan());
     let sun: *mut Json = get(s, c"sun".as_ptr().cast_mut());
-    let cities: *mut Json = property(app.lib.data, c"render.cities".as_ptr().cast_mut());
+    let cities: *mut Json = property(scene_library().data, c"render.cities".as_ptr().cast_mut());
     let o: *mut Json = copy(sun);
     let items: *mut Json = node(ARRAY);
     push(items, string_value(c"Custom".as_ptr().cast_mut()));
@@ -1240,8 +1241,8 @@ unsafe fn location_dialog() {
         on_edit: Some(clock_preview),
         ..Default::default()
     };
-    let before: *mut Json = app.render_preview;
-    app.render_preview = null_mut::<Json>();
+    let before: *mut Json = app().render_preview.get();
+    app().render_preview.set(null_mut::<Json>());
     let mut apply: bool = false;
     'cycle2: while inspect_settings(&raw mut ui) {
         if !read_clock(o) {
@@ -1255,9 +1256,9 @@ unsafe fn location_dialog() {
         apply = true;
         break 'cycle2;
     }
-    drop(app.render_preview);
-    app.render_preview = before;
-    app.rebuild = true;
+    drop(app().render_preview.get());
+    app().render_preview.set(before);
+    app().rebuild.set(true);
     if apply {
         clock_site(s, o);
         city = preset(s);
@@ -1576,7 +1577,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
 }
 
 unsafe fn sunlight_dialog() {
-    let opts: *mut Json = render_options(plan(), app.lens);
+    let opts: *mut Json = render_options(plan(), app().lens.get());
     let draft: *mut Json = node(OBJECT);
     let list: *mut Json = node(ARRAY);
     let angles: *mut Json = get(plan(), c"sunAngles".as_ptr().cast_mut());
@@ -1785,7 +1786,7 @@ unsafe fn sunlight_dialog() {
 
 #[no_mangle]
 pub unsafe extern "C" fn solar_click(pos: V) -> bool {
-    if app.variant != SUN_ANGLE {
+    if app().variant.get() != SUN_ANGLE {
         return false;
     }
     let o: *mut Json = new_sun_angle(plan(), floor_data(), pos);
@@ -1801,24 +1802,62 @@ pub unsafe extern "C" fn solar_click(pos: V) -> bool {
     return true;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+#[derive(Default)]
 struct Study {
-    pub sun: *mut Json,
-    pub first: f64,
-    pub last: f64,
-    pub speed: f64,
-    pub position: f64,
-    pub year: bool,
-    pub loop_: bool,
-    pub playing: bool,
-    pub filling: bool,
-    pub previous: u64,
-    pub bar: *mut c_void,
-    pub minutes: i32,
-    pub date: [i8; 16],
+    clock: Option<RefCell<json::Owned>>,
+    first: Cell<f64>,
+    last: Cell<f64>,
+    speed: Cell<f64>,
+    position: Cell<f64>,
+    year: Cell<bool>,
+    loop_: Cell<bool>,
+    playing: Cell<bool>,
+    filling: Cell<bool>,
+    previous: Cell<u64>,
+    bar: Cell<*mut c_void>,
+    minutes: Cell<i32>,
+    date: Cell<[i8; 16]>,
 }
-static mut study: Study = unsafe { zeroed::<Study>() };
+
+impl Study {
+    fn from_sun(sun: PlanRef<'_>) -> Option<Self> {
+        Some(Self {
+            clock: Some(RefCell::new(sun.duplicate()?)),
+            minutes: Cell::new(clamp(sun.num(c"minutes"), 0., 1439.) as i32),
+            date: Cell::new(fixed_text(sun.text(c"date"))),
+            ..Default::default()
+        })
+    }
+
+    fn sun(&self) -> *mut Json {
+        self.clock
+            .as_ref()
+            .map_or(null_mut(), |clock| clock.borrow_mut().as_mut_ptr())
+    }
+}
+
+thread_local! {
+    // A callback keeps the old clock alive even if it dismisses the study.
+    static STUDY:RefCell<Rc<Study>>=RefCell::default();
+}
+
+fn active_study() -> Rc<Study> {
+    STUDY.with_borrow(Rc::clone)
+}
+
+struct SuspendedStudy(Rc<Study>);
+
+impl Drop for SuspendedStudy {
+    fn drop(&mut self) {
+        STUDY.set(Rc::clone(&self.0));
+    }
+}
+
 static DAY_SPEED: [i32; 5] = [15, 30, 60, 120, 240];
 static YEAR_SPEED: [i32; 4] = [7, 15, 30, 61];
 const DAY_NAMES: [*mut u16; 5] = [
@@ -1835,13 +1874,14 @@ const YEAR_NAMES: [*mut u16; 4] = [
     wide_ptr!("2 months / second"),
 ];
 #[no_mangle]
-pub unsafe extern "C" fn study_running() -> bool {
-    return (study.sun != (null_mut::<c_void>() as *mut Json));
+pub extern "C" fn study_running() -> bool {
+    active_study().clock.is_some()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn study_time() -> *mut Json {
-    return study.sun;
+    let study = active_study();
+    return study.sun();
 }
 
 // Wrap the strip onto additional rows in a narrow view, allowing the clock
@@ -1849,7 +1889,8 @@ pub unsafe extern "C" fn study_time() -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
-    let h: *mut c_void = study.bar;
+    let study = active_study();
+    let h: *mut c_void = study.bar.get();
     if h.is_null() {
         return 0;
     }
@@ -1864,7 +1905,11 @@ pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
     let span: i32 = MulDiv(width, 400, scale.right);
     let mut id0: [i32; 10] = [
         10,
-        if (study.year as i32) != 0 { 12 } else { 11 },
+        if (study.year.get() as i32) != 0 {
+            12
+        } else {
+            11
+        },
         13,
         14,
         15,
@@ -1947,23 +1992,23 @@ pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
 }
 
 unsafe fn study_close() {
-    if study.sun.is_null() {
+    let study = active_study();
+    if study.sun().is_null() {
         return;
     }
-    if !app.main.is_null() {
-        KillTimer(app.main, 6u64);
+    if !app().main.get().is_null() {
+        KillTimer(app().main.get(), 6u64);
     }
-    let bar: *mut c_void = study.bar;
+    let bar: *mut c_void = study.bar.get();
     let focus: bool = !bar.is_null() && (GetFocus() == bar || IsChild(bar, GetFocus()) != 0);
-    drop(study.sun);
-    study = Study::default();
+    STUDY.take();
     if !bar.is_null() {
         DestroyWindow(bar);
         if focus {
-            SetFocus(if app.view == PLAN_VIEW {
-                app.canvas
+            SetFocus(if app().view.get() == PLAN_VIEW {
+                app().canvas.get()
             } else {
-                app.gl
+                app().gl.get()
             });
         }
         arrange_windows();
@@ -1972,7 +2017,8 @@ unsafe fn study_close() {
 
 #[no_mangle]
 pub unsafe extern "C" fn solar_stop() -> bool {
-    if study.sun.is_null() {
+    let study = active_study();
+    if study.sun().is_null() {
         return false;
     }
     study_close();
@@ -1982,17 +2028,18 @@ pub unsafe extern "C" fn solar_stop() -> bool {
 }
 
 unsafe fn show_time() {
-    if study.year {
-        solar_year_day(study.sun, study.position as i32);
+    let study = active_study();
+    if study.year.get() {
+        solar_year_day(study.sun(), study.position.get() as i32);
     } else {
         setnum(
-            study.sun,
+            study.sun(),
             c"minutes".as_ptr().cast_mut(),
-            round(study.position),
+            round(study.position.get()),
         );
     }
-    let minutes: i32 = num(study.sun, c"minutes".as_ptr().cast_mut()) as i32;
-    let a: V = solar_at(settings(plan()), study.sun);
+    let minutes: i32 = num(study.sun(), c"minutes".as_ptr().cast_mut()) as i32;
+    let a: V = solar_at(settings(plan()), study.sun());
     let mut when: [u16; 32] = [0; 32];
     let mut label: [u16; 320] = [0; 320];
     let mut place: [u16; 128] = [0; 128];
@@ -2001,7 +2048,7 @@ unsafe fn show_time() {
     wide(
         &raw mut place as *mut u16,
         ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-        text(study.sun, c"city".as_ptr().cast_mut()),
+        text(study.sun(), c"city".as_ptr().cast_mut()),
     );
     if a.y > (-1i32 as f64) {
         swprintf(
@@ -2018,7 +2065,7 @@ unsafe fn show_time() {
         &raw mut label as *mut u16,
         (((size_of::<[u16; 320]>() / size_of::<u16>()) as i32) as usize),
         wide_ptr!("%hs   %ls    %ls%ls%ls"),
-        text(study.sun, c"date".as_ptr().cast_mut()),
+        text(study.sun(), c"date".as_ptr().cast_mut()),
         &raw mut when as *mut u16,
         &raw mut sun as *mut u16,
         if (*(&raw mut place as *mut u16) as i32) != 0 {
@@ -2028,13 +2075,13 @@ unsafe fn show_time() {
         },
         &raw mut place as *mut u16,
     );
-    let h: *mut c_void = study.bar;
+    let h: *mut c_void = study.bar.get();
     if !h.is_null() {
         SetDlgItemTextW(h, 15, &raw mut label as *mut u16);
         SetDlgItemTextW(
             h,
             17,
-            if (study.playing as i32) != 0 {
+            if (study.playing.get() as i32) != 0 {
                 wide_ptr!("Pause")
             } else {
                 wide_ptr!("Play")
@@ -2045,128 +2092,140 @@ unsafe fn show_time() {
             16,
             (1024 + 5) as u32,
             1u64,
-            (if (study.year as i32) != 0 {
-                floor(study.position)
+            (if (study.year.get() as i32) != 0 {
+                floor(study.position.get())
             } else {
-                round(study.position)
+                round(study.position.get())
             }) as i64,
         );
-    } else if !app.status.is_null() {
-        SetWindowTextW(app.status, &raw mut label as *mut u16);
+    } else if !app().status.get().is_null() {
+        SetWindowTextW(app().status.get(), &raw mut label as *mut u16);
     }
     redraw();
 }
 
 unsafe fn pause_study() {
-    if !app.main.is_null() {
-        KillTimer(app.main, 6u64);
+    let study = active_study();
+    if !app().main.get().is_null() {
+        KillTimer(app().main.get(), 6u64);
     }
-    study.playing = false;
+    study.playing.set(false);
 }
 
 unsafe fn play_study(now: u64) -> bool {
-    if !app.main.is_null() && SetTimer(app.main, 6u64, 40u32, null_mut::<c_void>()) == 0 {
+    let study = active_study();
+    if !app().main.get().is_null() && SetTimer(app().main.get(), 6u64, 40u32, None) == 0 {
         return false;
     }
-    if study.position >= study.last && !study.loop_ {
-        study.position = study.first;
+    if study.position.get() >= study.last.get() && !study.loop_.get() {
+        study.position.set(study.first.get());
     }
-    study.playing = true;
-    study.previous = now;
+    study.playing.set(true);
+    study.previous.set(now);
     return true;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn solar_tick(now: u64) {
-    if study.sun.is_null() || !study.playing {
+    let study = active_study();
+    if study.sun().is_null() || !study.playing.get() {
         return;
     }
-    let elapsed: f64 = if now > study.previous {
-        (((now - study.previous) as f64) * 0.001f64)
+    let elapsed: f64 = if now > study.previous.get() {
+        (((now - study.previous.get()) as f64) * 0.001f64)
     } else {
         0.0f64
     };
-    study.previous = now;
-    if app.printing {
+    study.previous.set(now);
+    if app().printing.get() {
         return;
     }
-    let mut t: f64 = study.position + elapsed * study.speed;
-    if t > study.last {
-        if study.loop_ {
-            t = study.first + fmod(t - study.first, fmax(1.0f64, study.last - study.first));
-        } else if !study.bar.is_null() {
+    let mut t: f64 = study.position.get() + elapsed * study.speed.get();
+    if t > study.last.get() {
+        if study.loop_.get() {
+            t = study.first.get()
+                + fmod(
+                    t - study.first.get(),
+                    fmax(1.0f64, study.last.get() - study.first.get()),
+                );
+        } else if !study.bar.get().is_null() {
             pause_study();
-            t = study.last;
+            t = study.last.get();
         } else {
             solar_stop();
             return;
         }
     }
-    study.position = t;
+    study.position.set(t);
     show_time();
 }
 
 unsafe fn study_range(year: bool, use_date: bool) {
+    let study = active_study();
     let mut y: i32 = 0;
     let mut m: i32 = 0;
     let mut d: i32 = 0;
-    if !calendar(&raw mut study.date as *mut i8, &mut y, &mut m, &mut d) {
+    if !calendar(study.date.get().as_mut_ptr(), &mut y, &mut m, &mut d) {
         return;
     }
     setstr(
-        study.sun,
+        study.sun(),
         c"date".as_ptr().cast_mut(),
-        &raw mut study.date as *mut i8,
+        study.date.get().as_mut_ptr(),
     );
     setnum(
-        study.sun,
+        study.sun(),
         c"minutes".as_ptr().cast_mut(),
-        study.minutes as f64,
+        study.minutes.get() as f64,
     );
-    study.first = 0.0f64;
-    study.last = 1439.0f64;
-    study.year = year;
+    study.first.set(0.0f64);
+    study.last.set(1439.0f64);
+    study.year.set(year);
     if year {
-        study.last = julian(y + 1, 1, 1) - julian(y, 1, 1) - 1.0f64;
+        study
+            .last
+            .set(julian(y + 1, 1, 1) - julian(y, 1, 1) - 1.0f64);
     } else {
-        let day: SolarDay = solar_day(settings(plan()), study.sun);
+        let day: SolarDay = solar_day(settings(plan()), study.sun());
         if day.polar == 0 {
-            study.first = clamp(
+            study.first.set(clamp(
                 floor((day.rise - 20.0f64) / 5.0f64) * 5.0f64,
                 0.0f64,
                 1438.0f64,
-            );
-            study.last = clamp(
+            ));
+            study.last.set(clamp(
                 ceil((day.set + 20.0f64) / 5.0f64) * 5.0f64,
-                study.first + 1.0f64,
+                study.first.get() + 1.0f64,
                 1439.0f64,
-            );
+            ));
         }
     }
-    study.position = if (year as i32) != 0 && (use_date as i32) != 0 {
-        (julian(y, m, d) - julian(y, 1, 1))
-    } else {
-        study.first
-    };
-    if !study.bar.is_null() {
+    study
+        .position
+        .set(if (year as i32) != 0 && (use_date as i32) != 0 {
+            (julian(y, m, d) - julian(y, 1, 1))
+        } else {
+            study.first.get()
+        });
+    if !study.bar.get().is_null() {
         SendDlgItemMessageW(
-            study.bar,
+            study.bar.get(),
             16,
             (1024 + 6) as u32,
             1u64,
-            ((((((((study.first as i32) as u64) & 65535u64) as u16) as u32)
-                | ((((((study.last as i32) as u64) & 65535u64) as u16) as u32) << 16))
+            ((((((((study.first.get() as i32) as u64) & 65535u64) as u16) as u32)
+                | ((((((study.last.get() as i32) as u64) & 65535u64) as u16) as u32) << 16))
                 as i32) as i64),
         );
         SendDlgItemMessageW(
-            study.bar,
+            study.bar.get(),
             16,
             (1024 + 20) as u32,
             (if (year as i32) != 0 { 30 } else { 60 }) as u64,
             0i64,
         );
         SendDlgItemMessageW(
-            study.bar,
+            study.bar.get(),
             16,
             (1024 + 21) as u32,
             0u64,
@@ -2189,24 +2248,14 @@ pub unsafe extern "C" fn solar_begin(
     {
         return false;
     }
-    let clock0: *mut Json = copy(sun);
-    solar_stop();
-    study = Study {
-        sun: clock0,
-        speed: speed,
-        loop_: loop_,
-        minutes: clamp(
-            num(clock0, c"minutes".as_ptr().cast_mut()),
-            0.0f64,
-            1439.0f64,
-        ) as i32,
-        ..Default::default()
+    let Some(next) = Study::from_sun(PlanRef::from_raw(sun)) else {
+        return false;
     };
-    strcpy(
-        &raw mut study.date as *mut i8,
-        text(clock0, c"date".as_ptr().cast_mut()),
-    );
-    setbool(clock0, c"auto".as_ptr().cast_mut(), true);
+    solar_stop();
+    next.speed.set(speed);
+    next.loop_.set(loop_);
+    setbool(next.sun(), c"auto".as_ptr().cast_mut(), true);
+    STUDY.set(Rc::new(next));
     study_range(year, false);
     if !play_study(now) {
         study_close();
@@ -2218,7 +2267,8 @@ pub unsafe extern "C" fn solar_begin(
 }
 
 unsafe fn switch_period(h: *mut c_void, year: bool) {
-    study.filling = true;
+    let study = active_study();
+    study.filling.set(true);
     let speed: *mut c_void = GetDlgItem(h, 13);
     ((SendMessageW(speed, 331u32, 0u64, 0i64) as u32) as i32);
     if year {
@@ -2239,43 +2289,47 @@ unsafe fn switch_period(h: *mut c_void, year: bool) {
         }
     }
     ((SendMessageW(speed, 334u32, 2u64, 0i64) as u32) as i32);
-    study.speed = (if (year as i32) != 0 {
-        YEAR_SPEED[2]
-    } else {
-        DAY_SPEED[2]
-    }) as f64;
+    study.speed.set(
+        (if (year as i32) != 0 {
+            YEAR_SPEED[2]
+        } else {
+            DAY_SPEED[2]
+        }) as f64,
+    );
     ShowWindow(GetDlgItem(h, 11), if (year as i32) != 0 { 0 } else { 5 });
     ShowWindow(GetDlgItem(h, 12), if (year as i32) != 0 { 5 } else { 0 });
     study_range(year, true);
-    study.filling = false;
+    study.filling.set(false);
     show_time();
 }
 
 unsafe fn keep_study_time() {
+    let study = active_study();
     pause_study();
     let sun: *mut Json = get(settings(plan()), c"sun".as_ptr().cast_mut());
     setstr(
         sun,
         c"date".as_ptr().cast_mut(),
-        text(study.sun, c"date".as_ptr().cast_mut()),
+        text(study.sun(), c"date".as_ptr().cast_mut()),
     );
     setnum(
         sun,
         c"minutes".as_ptr().cast_mut(),
-        num(study.sun, c"minutes".as_ptr().cast_mut()),
+        num(study.sun(), c"minutes".as_ptr().cast_mut()),
     );
     setbool(sun, c"auto".as_ptr().cast_mut(), true);
     changed(true);
-    if !study.sun.is_null() {
+    if study_running() {
         show_time();
     }
 }
 
 unsafe extern "C" fn study_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
+    let study = active_study();
     lp;
     if msg == 272u32 {
-        study.bar = h;
-        study.filling = true;
+        study.bar.set(h);
+        study.filling.set(true);
         SetWindowLongPtrW(h, -12i32, SUN_STUDY as i64);
         let mode: *mut c_void = GetDlgItem(h, 10);
         ((SendMessageW(mode, 323u32, 0u64, wide_ptr!("Sunrise to sunset") as i64) as u32) as i32);
@@ -2285,15 +2339,15 @@ unsafe extern "C" fn study_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
         let mut y: i32 = 0;
         let mut m: i32 = 0;
         let mut d: i32 = 0;
-        if calendar(&raw mut study.date as *mut i8, &mut y, &mut m, &mut d) {
+        if calendar(study.date.get().as_mut_ptr(), &mut y, &mut m, &mut d) {
             t.wYear = y as u16;
             t.wMonth = m as u16;
             t.wDay = d as u16;
         } else {
             GetLocalTime(&raw mut t);
         }
-        t.wHour = (study.minutes / 60) as u16;
-        t.wMinute = (study.minutes % 60) as u16;
+        t.wHour = (study.minutes.get() / 60) as u16;
+        t.wMinute = (study.minutes.get() % 60) as u16;
         SendDlgItemMessageW(
             h,
             11,
@@ -2317,53 +2371,57 @@ unsafe extern "C" fn study_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
         CheckDlgButton(
             h,
             14,
-            (if (study.loop_ as i32) != 0 { 1 } else { 0 }) as u32,
+            (if (study.loop_.get() as i32) != 0 {
+                1
+            } else {
+                0
+            }) as u32,
         );
         switch_period(h, false);
         return 0i64;
     }
-    if msg == 130u32 && h == study.bar {
-        if !app.main.is_null() {
-            KillTimer(app.main, 6u64);
+    if msg == 130u32 && h == study.bar.get() {
+        if !app().main.get().is_null() {
+            KillTimer(app().main.get(), 6u64);
         }
-        drop(study.sun);
-        study = Study::default();
+        STUDY.take();
         return 0i64;
     }
-    if (study.filling as i32) != 0 || study.bar != h || study.sun.is_null() {
+    if (study.filling.get() as i32) != 0 || study.bar.get() != h || study.sun().is_null() {
         return 0i64;
     }
     if msg == 276u32 && (lp as *mut c_void) == GetDlgItem(h, 16) {
         pause_study();
-        study.position = clamp(
+        study.position.set(clamp(
             SendDlgItemMessageW(h, 16, 1024u32, 0u64, 0i64) as f64,
-            study.first,
-            study.last,
-        );
+            study.first.get(),
+            study.last.get(),
+        ));
         show_time();
         return 1i64;
     }
-    if msg == 78u32 && (*(lp as *mut tagNMHDR)).code == (-759i32 as u32) {
+    if msg == 78u32 && lp != 0 && (*(lp as *mut tagNMHDR)).code == (-759i32 as u32) {
         let e: *mut tagNMDATETIMECHANGE = lp as *mut tagNMDATETIMECHANGE;
         if (*e).dwFlags != 0u32 {
             return 0i64;
         }
-        if wp == 11u64 && !study.year {
-            snprintf(
-                &raw mut study.date as *mut i8,
-                size_of::<[i8; 16]>(),
-                c"%04d-%02d-%02d".as_ptr().cast_mut(),
-                (*e).st.wYear as i32,
-                (*e).st.wMonth as i32,
-                (*e).st.wDay as i32,
-            );
+        if wp == 11u64 && !study.year.get() {
+            let time = (*e).st;
+            let date = format!("{:04}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay);
+            let mut bytes = [0i8; 16];
+            for (slot, byte) in bytes[..15].iter_mut().zip(date.bytes()) {
+                *slot = byte as i8;
+            }
+            study.date.set(bytes);
             study_range(false, false);
-        } else if wp == 12u64 && (study.year as i32) != 0 {
-            study.minutes = ((*e).st.wHour as i32) * 60 + ((*e).st.wMinute as i32);
+        } else if wp == 12u64 && (study.year.get() as i32) != 0 {
+            study
+                .minutes
+                .set(((*e).st.wHour as i32) * 60 + ((*e).st.wMinute as i32));
             setnum(
-                study.sun,
+                study.sun(),
                 c"minutes".as_ptr().cast_mut(),
-                study.minutes as f64,
+                study.minutes.get() as f64,
             );
         }
         show_time();
@@ -2387,22 +2445,24 @@ unsafe extern "C" fn study_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
     } else if cmd == 13 && event == 1 {
         let i: i32 = (SendMessageW(GetDlgItem(h, 13), 327u32, 0u64, 0i64) as u32) as i32;
         if (i >= 0
-            && i < (if (study.year as i32) != 0 {
+            && i < (if (study.year.get() as i32) != 0 {
                 ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)
             } else {
                 ((size_of::<[i32; 5]>() / size_of::<i32>()) as i32)
             }))
         {
-            study.speed = (if (study.year as i32) != 0 {
-                YEAR_SPEED[i as usize]
-            } else {
-                DAY_SPEED[i as usize]
-            }) as f64;
+            study.speed.set(
+                (if (study.year.get() as i32) != 0 {
+                    YEAR_SPEED[i as usize]
+                } else {
+                    DAY_SPEED[i as usize]
+                }) as f64,
+            );
         }
     } else if cmd == 14 && event == 0 {
-        study.loop_ = IsDlgButtonChecked(h, 14) == 1u32;
+        study.loop_.set(IsDlgButtonChecked(h, 14) == 1u32);
     } else if cmd == 17 && event == 0 {
-        if study.playing {
+        if study.playing.get() {
             pause_study();
         } else if !play_study(GetTickCount64()) {
             notice(wide_ptr!("Could not resume the sun study."));
@@ -2422,10 +2482,10 @@ unsafe fn study_dialog() {
     if solar_stop() {
         return;
     }
-    if app.view == PLAN_VIEW {
+    if app().view.get() == PLAN_VIEW {
         show_view(ORBIT_VIEW);
     }
-    if app.view == PLAN_VIEW
+    if app().view.get() == PLAN_VIEW
         || !solar_begin(
             get(settings(plan()), c"sun".as_ptr().cast_mut()),
             false,
@@ -2438,10 +2498,10 @@ unsafe fn study_dialog() {
         return;
     }
     let h: *mut c_void = CreateDialogParamW(
-        app.instance,
+        app().instance.get(),
         (234u16 as u64) as *mut u16,
-        app.main,
-        study_proc as *mut c_void,
+        app().main.get(),
+        study_proc,
         0i64,
     );
     if h.is_null() {
@@ -2768,9 +2828,10 @@ unsafe fn hour_label(time: i32, out: *mut u16) {
 }
 
 unsafe fn sheet_frame(s: *mut ShadowSheet) -> bool {
+    let study = active_study();
     let i: i32 = (*s).done;
     let time: i32 = (*s).times[i as usize];
-    setnum(study.sun, c"minutes".as_ptr().cast_mut(), time as f64);
+    setnum(study.sun(), c"minutes".as_ptr().cast_mut(), time as f64);
     if !(*s).files[0].is_null() {
         return save_frame(s);
     }
@@ -2839,7 +2900,7 @@ unsafe extern "C" fn sheet_progress(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
             lp,
         );
         SetWindowTextW(h, wide_ptr!("Rendering Shadow Study"));
-        if SetTimer(h, 1u64, 10u32, null_mut::<c_void>()) == 0 {
+        if SetTimer(h, 1u64, 10u32, None) == 0 {
             EndDialog(h, 0i64);
         }
         return 1i64;
@@ -2892,7 +2953,8 @@ unsafe fn render_study(
     labels: bool,
     separate: bool,
 ) -> bool {
-    if (!study.sun.is_null()
+    let study = active_study();
+    if (!study.sun().is_null()
         || path.is_null()
         || (*path) == 0
         || !solar_date_valid(text(sun, c"date".as_ptr().cast_mut()))
@@ -2900,7 +2962,7 @@ unsafe fn render_study(
         || width > (if (separate as i32) != 0 { 4096 } else { 1920 })
         || height < (if (separate as i32) != 0 { 1 } else { 40 })
         || height > 4096
-        || app.view == PLAN_VIEW)
+        || app().view.get() == PLAN_VIEW)
     {
         return false;
     }
@@ -2929,14 +2991,17 @@ unsafe fn render_study(
             return false;
         }
     }
-    study.sun = copy(sun);
-    setbool(study.sun, c"auto".as_ptr().cast_mut(), true);
+    let Some(next) = Study::from_sun(PlanRef::from_raw(sun)) else {
+        return false;
+    };
+    setbool(next.sun(), c"auto".as_ptr().cast_mut(), true);
+    STUDY.set(Rc::new(next));
     let mut ok: bool = sheet_header(&raw mut s, sun);
-    if (ok as i32) != 0 && !app.main.is_null() {
+    if (ok as i32) != 0 && !app().main.get().is_null() {
         ok = native_dialog(
-            app.instance,
+            app().instance.get(),
             (204u16 as u64) as *mut u16,
-            app.main,
+            app().main.get(),
             sheet_progress,
             &raw mut s as i64,
         ) == 1i64;
@@ -3007,7 +3072,7 @@ unsafe extern "C" fn study_output_fields(h: *mut c_void, changes: *mut Json, con
 }
 
 unsafe fn save_study_images(current: *mut Json) {
-    let r: *mut Json = render_options(plan(), app.lens);
+    let r: *mut Json = render_options(plan(), app().lens.get());
     let tracing: bool = render_mode(r) == R_PBR;
     drop(r);
     if tracing {
@@ -3121,8 +3186,8 @@ unsafe fn save_study_images(current: *mut Json) {
             h = clamp(
                 round(
                     (w as f64)
-                        * (if app.width > 0 && app.height > 0 {
-                            ((app.height as f64) / (app.width as f64))
+                        * (if app().width.get() > 0 && app().height.get() > 0 {
+                            ((app().height.get() as f64) / (app().width.get() as f64))
                         } else {
                             (9.0f64 / 16.0f64)
                         }),
@@ -3148,10 +3213,10 @@ unsafe fn save_study_images(current: *mut Json) {
         ) {
             break 'cycle1;
         }
-        if app.view == PLAN_VIEW {
+        if app().view.get() == PLAN_VIEW {
             show_view(ORBIT_VIEW);
         }
-        if app.view == PLAN_VIEW {
+        if app().view.get() == PLAN_VIEW {
             break 'cycle1;
         }
         let mut ok: bool = false;
@@ -3180,17 +3245,18 @@ unsafe fn save_study_images(current: *mut Json) {
 }
 
 unsafe fn export_study() {
-    if study.bar.is_null() {
+    let study = active_study();
+    if study.bar.get().is_null() {
         solar_stop();
         save_study_images(null_mut::<Json>());
         return;
     }
-    let resume: bool = study.playing;
+    let resume: bool = study.playing.get();
     pause_study();
-    let held: Study = study;
-    study = Study::default();
-    save_study_images(held.sun);
-    study = held;
+    {
+        let held = SuspendedStudy(STUDY.take());
+        save_study_images(held.0.sun());
+    }
     if resume {
         play_study(GetTickCount64());
     }
@@ -3213,9 +3279,9 @@ pub unsafe extern "C" fn sky_angles(o: *mut Json, cmd: i32) -> V {
         o,
         plan(),
         V3 {
-            x: -sin(app.yaw),
+            x: -sin(app().yaw.get()),
             y: 0.0f64,
-            z: -cos(app.yaw),
+            z: -cos(app().yaw.get()),
         },
         &raw mut dir,
         &raw mut tint,
@@ -3277,7 +3343,7 @@ unsafe fn sky_direction(patch: *mut Json, cmd: i32, angles: V) {
 pub unsafe extern "C" fn place_sky_body(pixel: V) {
     let mut origin: V3 = V3::default();
     let mut dir: V3 = V3::default();
-    let cmd: i32 = app.mouse_nav;
+    let cmd: i32 = app().mouse_nav.get();
     if (cmd != SUN_MOVE && cmd != MOON_MOVE) || !view_ray(pixel, &raw mut origin, &raw mut dir) {
         return;
     }
@@ -3298,10 +3364,10 @@ pub unsafe extern "C" fn sun_interact(cmd: i32, diff: V, commit0: bool) -> bool 
         return false;
     }
     if !commit0 {
-        static mut start: V = unsafe { zeroed::<V>() };
-        static mut motion: V = unsafe { zeroed::<V>() };
-        if app.render_preview.is_null() {
-            let o: *mut Json = render_options(plan(), app.lens);
+        thread_local! {static DRAG:Cell<(V,V)>=Cell::default();}
+        let (mut start, mut motion) = DRAG.get();
+        if app().render_preview.get().is_null() {
+            let o: *mut Json = render_options(plan(), app().lens.get());
             start = if cmd == R_ROTATE {
                 v(num(o, c"backdropRotation".as_ptr().cast_mut()), 0.0f64)
             } else {
@@ -3309,18 +3375,19 @@ pub unsafe extern "C" fn sun_interact(cmd: i32, diff: V, commit0: bool) -> bool 
             };
             motion = v(0.0f64, 0.0f64);
             drop(o);
-            app.render_preview = node(OBJECT);
+            app().render_preview.set(node(OBJECT));
         }
         motion = add(motion, diff);
+        DRAG.set((start, motion));
         if cmd == R_ROTATE {
             setnum(
-                app.render_preview,
+                app().render_preview.get(),
                 c"backdropRotation".as_ptr().cast_mut(),
                 degrees360(start.x - motion.x * 0.25f64),
             );
         } else {
             sky_direction(
-                app.render_preview,
+                app().render_preview.get(),
                 cmd,
                 v(
                     start.x + (motion.x * 0.006f64) / (3.141592653589793f64 / 180.0f64),
@@ -3333,9 +3400,9 @@ pub unsafe extern "C" fn sun_interact(cmd: i32, diff: V, commit0: bool) -> bool 
             );
         }
         redraw();
-    } else if !app.render_preview.is_null() {
-        let patch: *mut Json = app.render_preview;
-        app.render_preview = null_mut::<Json>();
+    } else if !app().render_preview.get().is_null() {
+        let patch: *mut Json = app().render_preview.get();
+        app().render_preview.set(null_mut::<Json>());
         render_change(patch);
         drop(patch);
     }
@@ -3501,13 +3568,13 @@ pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
         changed(true);
     } else if solar_drag(cmd) {
         solar_stop();
-        if app.view == PLAN_VIEW {
+        if app().view.get() == PLAN_VIEW {
             show_view(ORBIT_VIEW);
         }
-        if app.mouse_nav == cmd {
+        if app().mouse_nav.get() == cmd {
             return nav_escape();
         }
-        let o: *mut Json = render_options(plan(), app.lens);
+        let o: *mut Json = render_options(plan(), app().lens.get());
         let following: bool =
             cmd == SUN_MOVE && (flag(o, c"sunFollowsCamera".as_ptr().cast_mut()) as i32) != 0;
         let sphere: bool = (is(
@@ -3537,7 +3604,7 @@ pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
         set_tool(SELECT_TOOL);
         section_reset();
         nav_reset();
-        app.mouse_nav = cmd;
+        app().mouse_nav.set(cmd);
         update_ui();
         redraw();
     } else {

@@ -518,7 +518,7 @@ unsafe fn title_string(f: *mut c_void, title: *mut i8) {
 
 unsafe fn finish_pdf(d: *mut Pdf, layout: *mut Json) -> bool {
     let f: *mut c_void = (*d).file;
-    static mut faces: [*mut i8; 4] = [
+    const faces: &[*mut i8; 4] = &[
         c"Helvetica".as_ptr().cast_mut(),
         c"Helvetica-Bold".as_ptr().cast_mut(),
         c"Helvetica-Oblique".as_ptr().cast_mut(),
@@ -531,7 +531,7 @@ unsafe fn finish_pdf(d: *mut Pdf, layout: *mut Json) -> bool {
                 if !object(d, (*d).font + i) {
                     return false;
                 }
-                fprintf(f, c"<< /Type /Font /Subtype /Type1 /BaseFont /%s /Encoding /WinAnsiEncoding >>\nendobj\n".as_ptr().cast_mut(),  *(( &raw mut faces  as *mut *mut i8)).offset(i as isize) );
+                fprintf(f, c"<< /Type /Font /Subtype /Type1 /BaseFont /%s /Encoding /WinAnsiEncoding >>\nendobj\n".as_ptr().cast_mut(),  faces[i as usize] );
             }
             i += 1;
         }
@@ -2045,7 +2045,7 @@ unsafe fn write_page(p: *mut PdfPage, emf: *mut c_void, index: i32, b: PaperFram
     if (EnumEnhMetaFile(
         null_mut::<c_void>(),
         emf,
-        write_record as *mut c_void,
+        write_record,
         p as *mut c_void,
         null_mut::<tagRECT>(),
     ) == 0
@@ -2283,10 +2283,10 @@ pub unsafe extern "C" fn write_styled_pdf(
     (*d).info = (*d).font + 4;
     fputs(c"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".as_ptr().cast_mut(), f);
     let mut ok: bool = (CoCreateInstance(
-        &raw mut CLSID_WICImagingFactory2,
+        &raw const CLSID_WICImagingFactory2,
         null_mut::<IUnknown>(),
         CLSCTX_INPROC_SERVER as u32,
-        &raw mut IID_IWICImagingFactory,
+        &raw const IID_IWICImagingFactory,
         &raw mut (*d).factory as *mut *mut c_void,
     ) >= 0
         && (object(d, 1) as i32) != 0);

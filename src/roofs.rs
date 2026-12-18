@@ -114,7 +114,10 @@ unsafe fn covered_room(p: *mut Json, f: *mut Faces, i: i32, upper: bool) -> bool
         || (option(
             tag,
             c"roofOver".as_ptr().cast_mut(),
-            !(strcmp(room_kind(app.lib, p, tag), c"exterior".as_ptr().cast_mut()) == 0),
+            !(strcmp(
+                room_kind(scene_library(), p, tag),
+                c"exterior".as_ptr().cast_mut(),
+            ) == 0),
         ) as i32)
             != 0;
 }
@@ -3660,9 +3663,9 @@ unsafe extern "C" fn roof_example(
             && (refresh_children(work) as i32) != 0;
     }
     let save: i32 = SaveDC(dc);
-    theme_fill(dc, &raw mut r, ui_palette.field);
+    theme_fill(dc, &raw mut r, ui_colors().field);
     SetBkMode(dc, 1);
-    SetTextColor(dc, ui_palette.text);
+    SetTextColor(dc, ui_colors().text);
     let p: *mut Json = (*e).draft;
     let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
     let mut level: *mut Json = null_mut::<Json>();
@@ -3850,7 +3853,7 @@ unsafe fn build_options() {
         }
         if !discard
             || native_prompt(
-                app.main,
+                app().main.get(),
                 wide_ptr!(
                     "Rebuilding will discard the unchecked categories of roof planes. Continue?"
                 ),
@@ -4387,11 +4390,12 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
     let m: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
     let s: *mut Json = settings(plan());
     let values: *mut Json = copy(o);
-    let mut lock: *mut i8 = if (*(&raw mut app.roof_preset.lock as *mut i8) as i32) != 0 {
-        (&raw mut app.roof_preset.lock as *mut i8)
-    } else {
-        c"baseline".as_ptr().cast_mut()
-    };
+    let mut lock: *mut i8 =
+        if (*(&raw mut (*app().roof_preset.as_ptr()).lock as *mut i8) as i32) != 0 {
+            (&raw mut (*app().roof_preset.as_ptr()).lock as *mut i8)
+        } else {
+            c"baseline".as_ptr().cast_mut()
+        };
     setstr(values, c"lock".as_ptr().cast_mut(), lock);
     let paint: *mut i8 = surface_override(plan(), o, c"surface".as_ptr().cast_mut());
     if (*paint as i32) != 0 || (*text(o, c"material".as_ptr().cast_mut())) == 0 {
@@ -4895,7 +4899,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             && !get(temp, c"lock".as_ptr().cast_mut()).is_null()
         {
             snprintf(
-                &raw mut app.roof_preset.lock as *mut i8,
+                &raw mut (*app().roof_preset.as_ptr()).lock as *mut i8,
                 size_of::<[i8; 16]>(),
                 c"%s".as_ptr().cast_mut(),
                 lock,
@@ -5178,7 +5182,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
                 let slot: *mut i8 = fields[j as usize].offset(1isize);
                 let mut name: *mut i8 = surface_override(p, o, slot);
                 if (*name) == 0 && !dormer {
-                    name = surface_default(app.lib, p, o, slot);
+                    name = surface_default(scene_library(), p, o, slot);
                 }
                 setstr(values, fields[j as usize], name);
             }
@@ -5468,7 +5472,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
                     }
                     let slot: *mut i8 = fields[i as usize].offset(1isize);
                     let mut val: *mut i8 = text(changes, fields[i as usize]);
-                    if !dormer && strcmp(val, surface_default(app.lib, p, o, slot)) == 0 {
+                    if !dormer && strcmp(val, surface_default(scene_library(), p, o, slot)) == 0 {
                         val = c"".as_ptr().cast_mut();
                     }
                     ok = (assign_surface(p, o, slot, val) as i32) != 0 && (ok as i32) != 0;
@@ -5571,9 +5575,9 @@ pub unsafe extern "C" fn roof_specification(mut o: *mut Json) -> bool {
 instead start on a room's inside face. */
 
 unsafe fn plan_border(i: i32, e: *mut Border) -> bool {
-    let s: Stretch = *app.faces.edge.offset(i as isize);
-    let left: bool = covered_room(plan(), &raw mut app.faces, s.left, false);
-    let right: bool = covered_room(plan(), &raw mut app.faces, s.right, false);
+    let s: Stretch = *app().faces.get().edge.offset(i as isize);
+    let left: bool = covered_room(plan(), app().faces.as_ptr(), s.left, false);
+    let right: bool = covered_room(plan(), app().faces.as_ptr(), s.right, false);
     if (left as i32) == (right as i32) {
         return false;
     }
@@ -5616,9 +5620,9 @@ pub unsafe extern "C" fn plane_snap(q: V, ceiling: bool, out: *mut V) -> bool {
     if ceiling {
         {
             let mut i: i32 = 0;
-            while i < app.faces.n {
+            while i < app().faces.get().n {
                 {
-                    let r: *mut Room = app.faces.room.offset(i as isize);
+                    let r: *mut Room = app().faces.get().room.offset(i as isize);
                     {
                         let mut j: i32 = 0;
                         while j < (*r).n {
@@ -5640,7 +5644,7 @@ pub unsafe extern "C" fn plane_snap(q: V, ceiling: bool, out: *mut V) -> bool {
     } else {
         {
             let mut i: i32 = 0;
-            'cycle3: while i < app.faces.edges {
+            'cycle3: while i < app().faces.get().edges {
                 {
                     let mut e: Border = Border::default();
                     if !plan_border(i, &raw mut e) {
@@ -5665,7 +5669,7 @@ pub unsafe extern "C" fn plane_snap(q: V, ceiling: bool, out: *mut V) -> bool {
                     }
                     {
                         let mut j: i32 = 0;
-                        'cycle4: while j < app.faces.edges {
+                        'cycle4: while j < app().faces.get().edges {
                             {
                                 if j == i {
                                     {
@@ -5673,7 +5677,7 @@ pub unsafe extern "C" fn plane_snap(q: V, ceiling: bool, out: *mut V) -> bool {
                                         continue 'cycle4;
                                     }
                                 }
-                                let t: Stretch = *app.faces.edge.offset(j as isize);
+                                let t: Stretch = *app().faces.get().edge.offset(j as isize);
                                 if dist(t.a, e.a) > 0.01f64
                                     && dist(t.b, e.a) > 0.01f64
                                     && dist(t.a, e.b) > 0.01f64
@@ -5719,7 +5723,7 @@ pub unsafe extern "C" fn gable_target(a: V, b: V, freehand: bool) -> V {
     let mut p: V = b;
     {
         let mut i: i32 = 0;
-        'cycle1: while i < app.faces.edges {
+        'cycle1: while i < app().faces.get().edges {
             {
                 let mut e: Border = Border::default();
                 if !plan_border(i, &raw mut e) || dist(e.a, e.b) < 1.0f64 {
@@ -5846,9 +5850,9 @@ pub unsafe extern "C" fn update_dormer_pitch(o: *mut Json, old_default: f64, old
 
 #[no_mangle]
 pub unsafe extern "C" fn plane_pitch() -> f64 {
-    if app.variant == CEILING_PLANE {
-        return if (app.roof_preset.ceiling_pitch_set as i32) != 0 {
-            app.roof_preset.ceiling_pitch
+    if app().variant.get() == CEILING_PLANE {
+        return if (app().roof_preset.get().ceiling_pitch_set as i32) != 0 {
+            app().roof_preset.get().ceiling_pitch
         } else {
             clamp(
                 number(settings(plan()), c"roofPitch".as_ptr().cast_mut(), 6.0f64),
@@ -5857,8 +5861,8 @@ pub unsafe extern "C" fn plane_pitch() -> f64 {
             )
         };
     }
-    return if (app.roof_preset.pitch_set as i32) != 0 {
-        app.roof_preset.pitch
+    return if (app().roof_preset.get().pitch_set as i32) != 0 {
+        app().roof_preset.get().pitch
     } else {
         number(settings(plan()), c"roofPitch".as_ptr().cast_mut(), 6.0f64)
     };
@@ -5866,8 +5870,8 @@ pub unsafe extern "C" fn plane_pitch() -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn plane_overhang() -> f64 {
-    return if (app.roof_preset.overhang_set as i32) != 0 {
-        app.roof_preset.overhang
+    return if (app().roof_preset.get().overhang_set as i32) != 0 {
+        app().roof_preset.get().overhang
     } else {
         number(
             settings(plan()),
@@ -5879,17 +5883,17 @@ pub unsafe extern "C" fn plane_overhang() -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn roof_placement() -> bool {
-    return app.variant == DORMER
-        || app.variant == FLOAT_DORMER
-        || app.variant == SKY_LIGHT
-        || app.variant == ROOF_HOLE
-        || app.variant == ROOF_PLANE
-        || app.variant == CEILING_PLANE;
+    return app().variant.get() == DORMER
+        || app().variant.get() == FLOAT_DORMER
+        || app().variant.get() == SKY_LIGHT
+        || app().variant.get() == ROOF_HOLE
+        || app().variant.get() == ROOF_PLANE
+        || app().variant.get() == CEILING_PLANE;
 }
 
 unsafe fn edit_roof_preset(reset: bool) {
-    let plane: bool = app.variant == ROOF_PLANE || app.variant == CEILING_PLANE;
-    let dormer: bool = app.variant == DORMER || app.variant == FLOAT_DORMER;
+    let plane: bool = app().variant.get() == ROOF_PLANE || app().variant.get() == CEILING_PLANE;
+    let dormer: bool = app().variant.get() == DORMER || app().variant.get() == FLOAT_DORMER;
     if dormer {
         if !reset {
             plan_defaults(wide_ptr!("Dormer"));
@@ -5900,14 +5904,41 @@ unsafe fn edit_roof_preset(reset: bool) {
         return;
     }
     if reset {
-        if app.variant == CEILING_PLANE {
-            app.roof_preset.ceiling_pitch_set = false;
+        if app().variant.get() == CEILING_PLANE {
+            {
+                let value = false;
+                app().roof_preset.update(|mut state| {
+                    state.ceiling_pitch_set = value;
+                    state
+                });
+            };
         } else if plane {
-            app.roof_preset.pitch_set = false;
-            app.roof_preset.overhang_set = false;
+            {
+                let value = false;
+                app().roof_preset.update(|mut state| {
+                    state.pitch_set = value;
+                    state
+                });
+            };
+            {
+                let value = false;
+                app().roof_preset.update(|mut state| {
+                    state.overhang_set = value;
+                    state
+                });
+            };
         } else {
-            app.roof_preset.shape[0] = 0 as i8;
-            app.roof_preset.shaft = false;
+            app().roof_preset.update(|mut preset| {
+                preset.shape[0] = 0;
+                preset
+            });
+            {
+                let value = false;
+                app().roof_preset.update(|mut state| {
+                    state.shaft = value;
+                    state
+                });
+            };
         }
     } else {
         let o: *mut Json = node(OBJECT);
@@ -5919,7 +5950,7 @@ unsafe fn edit_roof_preset(reset: bool) {
                 type_: ROOF_PITCH,
                 initial: plane_pitch(),
                 min: 0.0f64,
-                max: (if app.variant == CEILING_PLANE {
+                max: (if app().variant.get() == CEILING_PLANE {
                     24
                 } else {
                     120
@@ -5956,25 +5987,25 @@ unsafe fn edit_roof_preset(reset: bool) {
                 path: c"shaft".as_ptr().cast_mut(),
                 label: wide_ptr!("Create shaft to room below"),
                 type_: CHECK_BOX,
-                initial: app.roof_preset.shaft as i32 as f64,
+                initial: app().roof_preset.get().shaft as i32 as f64,
                 ..Default::default()
             },
         ];
-        if !plane && (*(&raw mut app.roof_preset.shape as *mut i8) as i32) != 0 {
+        if !plane && (*(&raw mut (*app().roof_preset.as_ptr()).shape as *mut i8) as i32) != 0 {
             setstr(
                 o,
                 c"shape".as_ptr().cast_mut(),
-                &raw mut app.roof_preset.shape as *mut i8,
+                &raw mut (*app().roof_preset.as_ptr()).shape as *mut i8,
             );
         }
         let mut ui: Inspector = Inspector {
-            title: if app.variant == ROOF_PLANE {
+            title: if app().variant.get() == ROOF_PLANE {
                 wide_ptr!("New Roof Planes")
             } else {
-                (if app.variant == CEILING_PLANE {
+                (if app().variant.get() == CEILING_PLANE {
                     wide_ptr!("New Ceiling Planes")
                 } else {
-                    (if app.variant == SKY_LIGHT {
+                    (if app().variant.get() == SKY_LIGHT {
                         wide_ptr!("New Skylights")
                     } else {
                         wide_ptr!("New Roof Holes")
@@ -5988,7 +6019,7 @@ unsafe fn edit_roof_preset(reset: bool) {
                 (&raw mut sf as *mut Setting)
             },
             count: (if (plane as i32) != 0 {
-                (if app.variant == ROOF_PLANE {
+                (if app().variant.get() == ROOF_PLANE {
                     ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32)
                 } else {
                     1
@@ -5999,27 +6030,71 @@ unsafe fn edit_roof_preset(reset: bool) {
             ..Default::default()
         };
         if inspect_settings(&raw mut ui) {
-            if !get(o, c"pitch".as_ptr().cast_mut()).is_null() && app.variant == CEILING_PLANE {
-                app.roof_preset.ceiling_pitch = num(o, c"pitch".as_ptr().cast_mut());
-                app.roof_preset.ceiling_pitch_set = true;
+            if !get(o, c"pitch".as_ptr().cast_mut()).is_null()
+                && app().variant.get() == CEILING_PLANE
+            {
+                {
+                    let value = num(o, c"pitch".as_ptr().cast_mut());
+                    app().roof_preset.update(|mut state| {
+                        state.ceiling_pitch = value;
+                        state
+                    });
+                };
+                {
+                    let value = true;
+                    app().roof_preset.update(|mut state| {
+                        state.ceiling_pitch_set = value;
+                        state
+                    });
+                };
             } else if !get(o, c"pitch".as_ptr().cast_mut()).is_null() {
-                app.roof_preset.pitch = num(o, c"pitch".as_ptr().cast_mut());
-                app.roof_preset.pitch_set = true;
+                {
+                    let value = num(o, c"pitch".as_ptr().cast_mut());
+                    app().roof_preset.update(|mut state| {
+                        state.pitch = value;
+                        state
+                    });
+                };
+                {
+                    let value = true;
+                    app().roof_preset.update(|mut state| {
+                        state.pitch_set = value;
+                        state
+                    });
+                };
             }
             if !get(o, c"overhang".as_ptr().cast_mut()).is_null() {
-                app.roof_preset.overhang = num(o, c"overhang".as_ptr().cast_mut());
-                app.roof_preset.overhang_set = true;
+                {
+                    let value = num(o, c"overhang".as_ptr().cast_mut());
+                    app().roof_preset.update(|mut state| {
+                        state.overhang = value;
+                        state
+                    });
+                };
+                {
+                    let value = true;
+                    app().roof_preset.update(|mut state| {
+                        state.overhang_set = value;
+                        state
+                    });
+                };
             }
             if !get(o, c"shape".as_ptr().cast_mut()).is_null() {
                 snprintf(
-                    &raw mut app.roof_preset.shape as *mut i8,
+                    &raw mut (*app().roof_preset.as_ptr()).shape as *mut i8,
                     size_of::<[i8; 12]>(),
                     c"%s".as_ptr().cast_mut(),
                     text(o, c"shape".as_ptr().cast_mut()),
                 );
             }
             if !get(o, c"shaft".as_ptr().cast_mut()).is_null() {
-                app.roof_preset.shaft = flag(o, c"shaft".as_ptr().cast_mut());
+                {
+                    let value = flag(o, c"shaft".as_ptr().cast_mut());
+                    app().roof_preset.update(|mut state| {
+                        state.shaft = value;
+                        state
+                    });
+                };
             }
         }
         drop(o);
@@ -6034,10 +6109,10 @@ pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut J
     if !plane.is_null() {
         (*plane) = r;
     }
-    let dormer: bool = app.variant == DORMER || app.variant == FLOAT_DORMER;
+    let dormer: bool = app().variant.get() == DORMER || app().variant.get() == FLOAT_DORMER;
     if (r.is_null()
         || ((dormer as i32) != 0 && num(r, c"pitch".as_ptr().cast_mut()) < 2.0f64)
-        || (!dormer && app.variant != SKY_LIGHT && app.variant != ROOF_HOLE))
+        || (!dormer && app().variant.get() != SKY_LIGHT && app().variant.get() != ROOF_HOLE))
     {
         return null_mut::<Json>();
     }
@@ -6075,7 +6150,7 @@ pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut J
         setbool(
             o,
             c"floating".as_ptr().cast_mut(),
-            app.variant == FLOAT_DORMER,
+            app().variant.get() == FLOAT_DORMER,
         );
         #[repr(C)]
         #[derive(Copy, Clone)]
@@ -6163,7 +6238,7 @@ pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut J
         }
     } else {
         let drag: bool = dist(a, b) >= 6.0f64;
-        let hole: bool = app.variant == ROOF_HOLE;
+        let hole: bool = app().variant.get() == ROOF_HOLE;
         let d: V = sub(b, a);
         let up: V = pt(r, c"up".as_ptr().cast_mut());
         let w: f64 = if (drag as i32) != 0 {
@@ -6194,8 +6269,8 @@ pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut J
         setstr(
             o,
             c"shape".as_ptr().cast_mut(),
-            if (*(&raw mut app.roof_preset.shape as *mut i8) as i32) != 0 {
-                (&raw mut app.roof_preset.shape as *mut i8)
+            if (*(&raw mut (*app().roof_preset.as_ptr()).shape as *mut i8) as i32) != 0 {
+                (&raw mut (*app().roof_preset.as_ptr()).shape as *mut i8)
             } else {
                 c"rect".as_ptr().cast_mut()
             },
@@ -6220,13 +6295,17 @@ pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut J
             setnum(o, c"curb".as_ptr().cast_mut(), 5.0f64);
         }
         setbool(o, c"hole".as_ptr().cast_mut(), hole);
-        setbool(o, c"shaft".as_ptr().cast_mut(), app.roof_preset.shaft);
+        setbool(
+            o,
+            c"shaft".as_ptr().cast_mut(),
+            app().roof_preset.get().shaft,
+        );
     }
     return o;
 }
 
 unsafe fn place_roof_opening(a: V, b: V) {
-    let dormer: bool = app.variant == DORMER || app.variant == FLOAT_DORMER;
+    let dormer: bool = app().variant.get() == DORMER || app().variant.get() == FLOAT_DORMER;
     let draft: *mut Json = roof_draft(a, b, null_mut::<*mut Json>());
     if draft.is_null() {
         notice(if (dormer as i32) != 0 {
@@ -6254,30 +6333,30 @@ unsafe fn place_roof_opening(a: V, b: V) {
 #[no_mangle]
 pub unsafe extern "C" fn roof_draw(a: V, mut b: V) -> bool {
     let p: *mut Json = plan();
-    if app.variant == ROOF_PLANE || app.variant == CEILING_PLANE {
+    if app().variant.get() == ROOF_PLANE || app().variant.get() == CEILING_PLANE {
         if dist(a, b) >= 6.0f64 {
-            unset(app.tool_options, c"firstPt".as_ptr().cast_mut());
-            setpt(app.tool_options, c"a".as_ptr().cast_mut(), a);
-            setpt(app.tool_options, c"b".as_ptr().cast_mut(), b);
+            unset(app().tool_options.get(), c"firstPt".as_ptr().cast_mut());
+            setpt(app().tool_options.get(), c"a".as_ptr().cast_mut(), a);
+            setpt(app().tool_options.get(), c"b".as_ptr().cast_mut(), b);
         } else if !plane_pending() {
-            setpt(app.tool_options, c"firstPt".as_ptr().cast_mut(), a);
+            setpt(app().tool_options.get(), c"firstPt".as_ptr().cast_mut(), a);
         }
         redraw();
         status();
         return true;
     }
-    if app.variant == GABLE_LINE {
+    if app().variant.get() == GABLE_LINE {
         b = gable_target(
             a,
             b,
-            (app.drag_ctrl as i32) != 0 || (keydown(17) as i32) != 0,
+            (app().drag_ctrl.get() as i32) != 0 || (keydown(17) as i32) != 0,
         );
-        let pending: bool = (get(app.tool_options, c"firstPt".as_ptr().cast_mut())
+        let pending: bool = (get(app().tool_options.get(), c"firstPt".as_ptr().cast_mut())
             != (null_mut::<c_void>() as *mut Json));
-        unset(app.tool_options, c"firstPt".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"firstPt".as_ptr().cast_mut());
         if dist(a, b) < 12.0f64 {
             if !pending {
-                setpt(app.tool_options, c"firstPt".as_ptr().cast_mut(), a);
+                setpt(app().tool_options.get(), c"firstPt".as_ptr().cast_mut(), a);
             }
             status();
             redraw();
@@ -6290,7 +6369,7 @@ pub unsafe extern "C" fn roof_draw(a: V, mut b: V) -> bool {
         changed(true);
         return true;
     }
-    if app.variant == SKY_LIGHT || app.variant == ROOF_HOLE {
+    if app().variant.get() == SKY_LIGHT || app().variant.get() == ROOF_HOLE {
         place_roof_opening(a, b);
         return true;
     }
@@ -6351,8 +6430,8 @@ unsafe fn join_target(p: V, first: *mut Json, reference: bool) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn roof_click(p: V) -> bool {
-    let data: *mut Json = app.tool_options;
-    if app.variant == ROOF_PLANE && !get(data, c"a".as_ptr().cast_mut()).is_null() {
+    let data: *mut Json = app().tool_options.get();
+    if app().variant.get() == ROOF_PLANE && !get(data, c"a".as_ptr().cast_mut()).is_null() {
         let o: *mut Json = manual_plane(
             pt(data, c"a".as_ptr().cast_mut()),
             pt(data, c"b".as_ptr().cast_mut()),
@@ -6366,7 +6445,7 @@ pub unsafe extern "C" fn roof_click(p: V) -> bool {
         }
         return true;
     }
-    if app.variant == ROOF_JOIN_TOOL || app.variant == JOIN_ROOFS {
+    if app().variant.get() == ROOF_JOIN_TOOL || app().variant.get() == JOIN_ROOFS {
         let first: *mut Json = find_id(
             get(plan(), c"roofPlanes".as_ptr().cast_mut()),
             text(data, c"first".as_ptr().cast_mut()),
@@ -6386,9 +6465,9 @@ pub unsafe extern "C" fn roof_click(p: V) -> bool {
         }
         let r: *mut Json = join_target(p, first, reference);
         if r.is_null() {
-            if !app.status.is_null() && (reference as i32) != 0 {
+            if !app().status.get().is_null() && (reference as i32) != 0 {
                 SetWindowTextW(
-                    app.status,
+                    app().status.get(),
                     wide_ptr!("Click inside another roof plane on this floor."),
                 );
             }
@@ -6420,7 +6499,7 @@ pub unsafe extern "C" fn roof_click(p: V) -> bool {
         }
         return true;
     }
-    if app.variant == DORMER || app.variant == FLOAT_DORMER {
+    if app().variant.get() == DORMER || app().variant.get() == FLOAT_DORMER {
         place_roof_opening(p, p);
         return true;
     }
@@ -6756,7 +6835,7 @@ pub unsafe extern "C" fn roof_command(cmd: i32) -> bool {
                 if editable_roof(true).is_null() {
                     break 'cases1;
                 }
-                if  native_prompt( app .main, wide_ptr!("Delete automatic and manually drawn roof planes and their dormers and skylights?"), wide_ptr!("Delete Roof Planes"),  ((4 | 48) | 256) as u32 ) == 6  {
+                if  native_prompt( app().main.get(), wide_ptr!("Delete automatic and manually drawn roof planes and their dormers and skylights?"), wide_ptr!("Delete Roof Planes"),  ((4 | 48) | 256) as u32 ) == 6  {
 select_one(null_mut::<Json>());
 setbool(s, c"autoRoof".as_ptr().cast_mut(), false);
 let mut sets: [*mut i8; 3] = [c"skylights".as_ptr().cast_mut(), c"dormers".as_ptr().cast_mut(), c"roofPlanes".as_ptr().cast_mut()];
@@ -6795,7 +6874,7 @@ changed(true);
             ROOF_PLANE => {
                 if flag(s, c"autoRoof".as_ptr().cast_mut()) {
                     if native_prompt(
-                        app.main,
+                        app().main.get(),
                         wide_ptr!("Turn off automatic rebuilding to draw roof planes manually?"),
                         wide_ptr!("Roof Plane"),
                         (4 | 32) as u32,
@@ -6812,12 +6891,13 @@ changed(true);
                 start_variant(LINE_TOOL, cmd, node(OBJECT));
             }
             ROOF_JOIN_TOOL | JOIN_ROOFS => {
-                let first: *mut Json =
-                    if selection_count() == 1 && find_id(planes, id(app.sel)) == app.sel {
-                        app.sel
-                    } else {
-                        null_mut::<Json>()
-                    };
+                let first: *mut Json = if selection_count() == 1
+                    && find_id(planes, id(app().sel.get())) == app().sel.get()
+                {
+                    app().sel.get()
+                } else {
+                    null_mut::<Json>()
+                };
                 if !first.is_null()
                     && (!get(first, c"dormerId".as_ptr().cast_mut()).is_null()
                         || !here(first)

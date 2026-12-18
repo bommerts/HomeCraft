@@ -754,7 +754,10 @@ pub unsafe extern "C" fn command_id(name: *mut i8) -> i32 {
     if name.is_empty() {
         return 0;
     }
-    command_for(unsafe { PlanRef::from_raw(app.lib.data) }, name.to_bytes())
+    command_for(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        name.to_bytes(),
+    )
 }
 
 fn action_label(library: PlanRef<'_>, cmd: i32) -> &CStr {
@@ -805,7 +808,7 @@ fn action_label(library: PlanRef<'_>, cmd: i32) -> &CStr {
 /// Call on the editor thread. The label is read-only and valid while the catalog is loaded.
 #[no_mangle]
 pub unsafe extern "C" fn action_name(cmd: i32) -> *mut i8 {
-    let library = unsafe { PlanRef::from_raw(app.lib.data) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
     action_label(library, cmd).as_ptr().cast_mut()
 }
 
@@ -822,12 +825,15 @@ fn standard_commands_work_before_loading_a_catalog() {
 
 #[no_mangle]
 pub unsafe extern "C" fn action_keys(action: *mut Json) -> *mut Json {
-    let custom: *mut Json = get(get(app.prefs, c"hotkeys".as_ptr().cast_mut()), id(action));
+    let custom: *mut Json = get(
+        get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut()),
+        id(action),
+    );
     if !custom.is_null() && (*custom).kind == ARRAY {
         return custom;
     }
     let mut keys: *mut Json = (if (is(
-        app.prefs,
+        app().prefs.get(),
         c"hotkeyPreset".as_ptr().cast_mut(),
         c"classic".as_ptr().cast_mut(),
     ) as i32)
@@ -844,7 +850,7 @@ pub unsafe extern "C" fn action_keys(action: *mut Json) -> *mut Json {
         keys
     } else {
         get(
-            get(app.lib.data, c"actionKeys".as_ptr().cast_mut()),
+            get(scene_library().data, c"actionKeys".as_ptr().cast_mut()),
             id(action),
         )
     };
@@ -908,7 +914,7 @@ unsafe fn add_action_row(rows: *mut Json, a: *mut Json, label: *mut i8, cmd: i32
 }
 
 unsafe extern "C" fn tool_rows(rows: *mut Json, query: *mut u16) {
-    let actions: *mut Json = get(app.lib.data, c"actions".as_ptr().cast_mut());
+    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
     let mut matches: [*mut Json; 14] = [null_mut::<Json>(); 14];
     let n: i32 = (if (*query as i32) != 0 {
         tool_matches(
@@ -950,7 +956,7 @@ unsafe extern "C" fn tool_rows(rows: *mut Json, query: *mut u16) {
 
 #[no_mangle]
 pub unsafe extern "C" fn search_action(edit: bool) -> i32 {
-    let actions: *mut Json = get(app.lib.data, c"actions".as_ptr().cast_mut());
+    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
     let rows: *mut Json = node(ARRAY);
     if edit {
         let mut list: [EditAction; 128] = [EditAction::default(); 128];
@@ -1012,7 +1018,7 @@ struct CommandsRecord845 {
     pub code: i32,
     pub token: *mut i8,
 }
-static mut key_names: [CommandsRecord845; 27] = [
+const key_names: &[CommandsRecord845; 27] = &[
     CommandsRecord845 {
         code: 107,
         token: c"NumAdd".as_ptr().cast_mut(),
@@ -1385,7 +1391,7 @@ pub unsafe extern "C" fn shortcut_context() -> i32 {
             ESTIMATE
         };
     }
-    return if app.view == PLAN_VIEW {
+    return if app().view.get() == PLAN_VIEW {
         PLAN_VIEW
     } else {
         ORBIT_VIEW
@@ -1394,8 +1400,8 @@ pub unsafe extern "C" fn shortcut_context() -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn shortcut_token(view: i32, token: *mut i8) -> i32 {
-    let actions: *mut Json = get(app.lib.data, c"actions".as_ptr().cast_mut());
-    let custom: *mut Json = get(app.prefs, c"hotkeys".as_ptr().cast_mut());
+    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
+    let custom: *mut Json = get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(custom) {
@@ -1416,7 +1422,7 @@ pub unsafe extern "C" fn shortcut_token(view: i32, token: *mut i8) -> i32 {
         }
     }
     let classic: bool = is(
-        app.prefs,
+        app().prefs.get(),
         c"hotkeyPreset".as_ptr().cast_mut(),
         c"classic".as_ptr().cast_mut(),
     );
@@ -1470,7 +1476,7 @@ pub unsafe extern "C" fn shortcut_token(view: i32, token: *mut i8) -> i32 {
                         continue 'cycle2;
                     }
                 }
-                if cmd == ADD_BREAK && (cad_selected(app.sel) as i32) != 0 {
+                if cmd == ADD_BREAK && (cad_selected(app().sel.get()) as i32) != 0 {
                     {
                         i += 1;
                         continue 'cycle2;
@@ -1554,7 +1560,7 @@ pub unsafe extern "C" fn alt_graph() -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn hotkey_text(a: *mut Json) -> *mut i8 {
     let bindings0: *mut Json = action_keys(a);
-    let custom: *mut Json = get(app.prefs, c"hotkeys".as_ptr().cast_mut());
+    let custom: *mut Json = get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
     let mut k: *mut i8 = c"".as_ptr().cast_mut();
     {
         let mut i: i32 = 0;
@@ -1578,7 +1584,7 @@ pub unsafe extern "C" fn hotkey_text(a: *mut Json) -> *mut i8 {
                                 && (matches_key(item, token) as i32) != 0
                             {
                                 let other: *mut Json = find_id(
-                                    get(app.lib.data, c"actions".as_ptr().cast_mut()),
+                                    get(scene_library().data, c"actions".as_ptr().cast_mut()),
                                     (*item).key,
                                 );
                                 if !other.is_null()
@@ -1603,7 +1609,7 @@ pub unsafe extern "C" fn hotkey_text(a: *mut Json) -> *mut i8 {
             i += 1;
         }
     }
-    static mut labels: [[*mut i8; 2]; 6] = [
+    const labels: &[[*mut i8; 2]; 6] = &[
         [c"NumAdd".as_ptr().cast_mut(), c"Num +".as_ptr().cast_mut()],
         [c"NumSub".as_ptr().cast_mut(), c"Num -".as_ptr().cast_mut()],
         [c"PageUp".as_ptr().cast_mut(), c"PgUp".as_ptr().cast_mut()],
@@ -1614,15 +1620,8 @@ pub unsafe extern "C" fn hotkey_text(a: *mut Json) -> *mut i8 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[[*mut i8; 2]; 6]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if strcmp(
-                k,
-                *((&raw mut labels as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                    .offset(0isize),
-            ) == 0
-            {
-                return *((&raw mut labels as *mut [*mut i8; 2]).offset(i as isize)
-                    as *mut *mut i8)
-                    .offset(1isize);
+            if strcmp(k, labels[i as usize][0]) == 0 {
+                return labels[i as usize][1];
             }
             i += 1;
         }
@@ -1631,7 +1630,7 @@ pub unsafe extern "C" fn hotkey_text(a: *mut Json) -> *mut i8 {
 }
 
 static KEY_VIEWS: [i32; 4] = [PLAN_VIEW, ORBIT_VIEW, SHEETS, ESTIMATE];
-static mut key_view_labels: [*mut i8; 4] = [
+const key_view_labels: &[*mut i8; 4] = &[
     c"Plan".as_ptr().cast_mut(),
     c"3D".as_ptr().cast_mut(),
     c"Layout".as_ptr().cast_mut(),
@@ -1835,7 +1834,11 @@ unsafe fn append_token(result: *mut i8, key: *mut i8, divider: *mut i8) -> bool 
 
 unsafe fn keys_text(a: *mut Json, result: *mut i8, context: u32, display: bool) {
     let keys: *mut Json = action_keys(a);
-    let silent: *mut Json = if !get(get(app.prefs, c"hotkeys".as_ptr().cast_mut()), id(a)).is_null()
+    let silent: *mut Json = if !get(
+        get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut()),
+        id(a),
+    )
+    .is_null()
     {
         null_mut::<Json>()
     } else {
@@ -1904,12 +1907,12 @@ unsafe fn keys_text(a: *mut Json, result: *mut i8, context: u32, display: bool) 
 }
 
 unsafe fn save_hotkeys(h: *mut c_void, map: *mut Json) -> bool {
-    let old: *mut Json = copy(get(app.prefs, c"hotkeys".as_ptr().cast_mut()));
+    let old: *mut Json = copy(get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut()));
     if count(map) != 0 {
-        put(app.prefs, c"hotkeys".as_ptr().cast_mut(), map);
+        put(app().prefs.get(), c"hotkeys".as_ptr().cast_mut(), map);
     } else {
         drop(map);
-        unset(app.prefs, c"hotkeys".as_ptr().cast_mut());
+        unset(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
     }
     if preferences_save() {
         drop(old);
@@ -1917,9 +1920,9 @@ unsafe fn save_hotkeys(h: *mut c_void, map: *mut Json) -> bool {
         return true;
     }
     if !old.is_null() {
-        put(app.prefs, c"hotkeys".as_ptr().cast_mut(), old);
+        put(app().prefs.get(), c"hotkeys".as_ptr().cast_mut(), old);
     } else {
-        unset(app.prefs, c"hotkeys".as_ptr().cast_mut());
+        unset(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
     }
     native_prompt(
         h,
@@ -1970,8 +1973,8 @@ unsafe fn parse_keys(keys: *mut i8) -> *mut Json {
 }
 
 unsafe fn confirm_keys(h: *mut c_void, a: *mut Json, assign: *mut Json) -> bool {
-    let actions: *mut Json = get(app.lib.data, c"actions".as_ptr().cast_mut());
-    let custom: *mut Json = get(app.prefs, c"hotkeys".as_ptr().cast_mut());
+    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
+    let custom: *mut Json = get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
     let mask: u32 = key_mask(a);
     {
         let mut i: i32 = 0;
@@ -2063,7 +2066,7 @@ unsafe fn confirm_keys(h: *mut c_void, a: *mut Json, assign: *mut Json) -> bool 
                                 ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
                                 text(a, c"label".as_ptr().cast_mut()),
                             );
-                            swprintf(  &raw mut prompt  as *mut u16 , (((size_of::<[u16; 740]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%hs runs %ls in %hs. Assign it to %ls instead in the views where both commands are available?"), key,   &raw mut name  as *mut u16 ,  *(( &raw mut key_view_labels  as *mut *mut i8)).offset(i as isize) ,   &raw mut title  as *mut u16 );
+                            swprintf(  &raw mut prompt  as *mut u16 , (((size_of::<[u16; 740]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%hs runs %ls in %hs. Assign it to %ls instead in the views where both commands are available?"), key,   &raw mut name  as *mut u16 ,  key_view_labels[i as usize] ,   &raw mut title  as *mut u16 );
                             if native_prompt(
                                 h,
                                 &raw mut prompt as *mut u16,
@@ -2086,7 +2089,7 @@ unsafe fn confirm_keys(h: *mut c_void, a: *mut Json, assign: *mut Json) -> bool 
 }
 
 unsafe fn hotkey_map() -> *mut Json {
-    let existing: *mut Json = get(app.prefs, c"hotkeys".as_ptr().cast_mut());
+    let existing: *mut Json = get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
     return if !existing.is_null() && (*existing).kind == OBJECT {
         copy(existing)
     } else {
@@ -2210,7 +2213,7 @@ unsafe fn key_row(h: *mut c_void, d: *mut KeyDialog) -> *mut Json {
 unsafe fn key_action(r: *mut Json) -> *mut Json {
     return (if !get(r, c"entry".as_ptr().cast_mut()).is_null() {
         at(
-            get(app.lib.data, c"actions".as_ptr().cast_mut()),
+            get(scene_library().data, c"actions".as_ptr().cast_mut()),
             num(r, c"entry".as_ptr().cast_mut()) as i32,
         )
     } else {
@@ -2221,8 +2224,12 @@ unsafe fn key_action(r: *mut Json) -> *mut Json {
 unsafe fn key_detail(h: *mut c_void, d: *mut KeyDialog) {
     let row: *mut Json = key_row(h, d);
     let a: *mut Json = key_action(row);
-    let custom: bool =
-        !a.is_null() && !get(get(app.prefs, c"hotkeys".as_ptr().cast_mut()), id(a)).is_null();
+    let custom: bool = !a.is_null()
+        && !get(
+            get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut()),
+            id(a),
+        )
+        .is_null();
     EnableWindow(
         GetDlgItem(h, 14),
         ((a != (null_mut::<c_void>() as *mut Json)) as i32),
@@ -2230,7 +2237,7 @@ unsafe fn key_detail(h: *mut c_void, d: *mut KeyDialog) {
     EnableWindow(GetDlgItem(h, 15), custom as i32);
     EnableWindow(
         GetDlgItem(h, 16),
-        (count(get(app.prefs, c"hotkeys".as_ptr().cast_mut())) > 0) as i32,
+        (count(get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut())) > 0) as i32,
     );
     let mut description: [u16; 1536] = [0; 1536];
     let mut text0: [i8; 1536] = [0; 1536];
@@ -2437,7 +2444,7 @@ unsafe fn fill_key_list(h: *mut c_void, d: *mut KeyDialog, selected0: *mut Json)
             wide_ptr!("entries")
         },
         if (is(
-            app.prefs,
+            app().prefs.get(),
             c"hotkeyPreset".as_ptr().cast_mut(),
             c"classic".as_ptr().cast_mut(),
         ) as i32)
@@ -2456,7 +2463,7 @@ unsafe fn fill_key_list(h: *mut c_void, d: *mut KeyDialog, selected0: *mut Json)
 }
 
 unsafe fn key_rows(h: *mut c_void, d: *mut KeyDialog, selected0: *mut Json) {
-    let actions: *mut Json = get(app.lib.data, c"actions".as_ptr().cast_mut());
+    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
     let context: i32 = (SendMessageW(GetDlgItem(h, 12), 327u32, 0u64, 0i64) as u32) as i32;
     let views: u32 =
         (if (context > 0 && context <= ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)) {
@@ -2515,7 +2522,7 @@ unsafe fn key_rows(h: *mut c_void, d: *mut KeyDialog, selected0: *mut Json) {
                             / size_of::<CommandsRecord1061>()) as i32)
                             - 1
                         && !is(
-                            app.prefs,
+                            app().prefs.get(),
                             c"hotkeyPreset".as_ptr().cast_mut(),
                             c"classic".as_ptr().cast_mut(),
                         )))
@@ -2584,7 +2591,7 @@ unsafe extern "C" fn key_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut KeyDialog);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 10] = [
+        static anchors: [DialogAnchor; 10] = [
             DialogAnchor {
                 id: 11,
                 flags: GROW_X,
@@ -2632,12 +2639,7 @@ unsafe extern "C" fn key_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 10]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        (*d).layout = dialog_layout(h, &anchors);
         SendDlgItemMessageW(h, 11, 197u32, 255u64, 0i64);
         SendDlgItemMessageW(
             h,
@@ -2707,7 +2709,7 @@ unsafe extern "C" fn key_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         return 1i64;
     }
     if msg == 78u32 && wp == 10u64 && !(*d).filling {
@@ -2780,53 +2782,68 @@ pub unsafe extern "C" fn shortcut_editor() {
         ..Default::default()
     };
     native_dialog(
-        app.instance,
+        app().instance.get(),
         (221u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         key_proc,
         &raw mut d as i64,
     );
     drop(d.rows);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Default)]
 struct ToolChoice {
-    pub tool: i32,
-    pub variant: i32,
-    pub item: i32,
-    pub style: i32,
-    pub stair: i32,
-    pub closed: bool,
-    pub finish: Option<SketchDone>,
-    pub defaults: *mut Json,
-    pub angle: f64,
+    tool: i32,
+    variant: i32,
+    item: i32,
+    style: i32,
+    stair: i32,
+    closed: bool,
+    finish: Option<SketchDone>,
+    defaults: Option<json::Owned>,
+    angle: f64,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ToolStack {
-    pub entry: [ToolChoice; 100],
-    pub n: i32,
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+struct ToolHistory {
+    previous: VecDeque<ToolChoice>,
+    next: VecDeque<ToolChoice>,
 }
-static mut previous_tools: ToolStack = unsafe { zeroed::<ToolStack>() };
-static mut next_tools: ToolStack = unsafe { zeroed::<ToolStack>() };
-static mut restoring_tool: bool = false;
-static mut activating_variant: i32 = 0;
-static mut active_item: i32 = (-1i32);
-unsafe fn item_index(key: *mut i8, o: *mut Json) -> i32 {
-    if !o.is_null() {
-        let list: *mut Json = get(app.lib.data, key);
-        {
-            let mut i: i32 = 0;
-            while i < count(list) {
-                if at(list, i) == o {
-                    return i;
-                }
-                i += 1;
-            }
+
+impl ToolHistory {
+    fn push(&mut self, forward: bool, choice: ToolChoice) {
+        let stack = if forward {
+            &mut self.next
+        } else {
+            &mut self.previous
+        };
+        if stack.len() == 100 {
+            stack.pop_front();
+        }
+        stack.push_back(choice);
+    }
+
+    fn pop(&mut self, forward: bool) -> Option<ToolChoice> {
+        if forward {
+            self.next.pop_back()
+        } else {
+            self.previous.pop_back()
         }
     }
-    return -1i32;
+}
+
+thread_local! {
+    static TOOL_HISTORY: RefCell<ToolHistory> = RefCell::default();
+    static RESTORING_TOOL: Cell<bool> = const { Cell::new(false) };
+    static ACTIVATING_VARIANT: Cell<i32> = const { Cell::new(0) };
+    static ACTIVE_ITEM: Cell<i32> = const { Cell::new(-1) };
+}
+
+fn item_index(library: PlanRef<'_>, key: &CStr, item: *mut Json) -> i32 {
+    library.field(key).child_index(item).unwrap_or(-1)
 }
 
 fn edit_variant(cmd: i32) -> bool {
@@ -2844,7 +2861,7 @@ fn edit_variant(cmd: i32) -> bool {
 }
 
 unsafe fn tool_choice() -> ToolChoice {
-    if (edit_variant(app.variant) as i32) != 0 || app.edit_mode != 0 {
+    if (edit_variant(app().variant.get()) as i32) != 0 || app().edit_mode.get() != 0 {
         return ToolChoice {
             tool: SELECT_TOOL,
             item: -1i32,
@@ -2852,186 +2869,167 @@ unsafe fn tool_choice() -> ToolChoice {
             ..Default::default()
         };
     }
-    let mut c: ToolChoice = ToolChoice {
-        tool: app.tool,
-        variant: app.variant,
-        item: active_item,
-        style: item_index(c"styles".as_ptr().cast_mut(), app.style),
-        stair: app.stair_kind,
-        closed: app.sketch_closed,
-        finish: app.sketch_done,
-        defaults: null_mut::<Json>(),
-        angle: app.placement_angle,
-    };
-    if !app.tool_options.is_null() {
-        let mut names: [*mut i8; 10] = [
-            c"width".as_ptr().cast_mut(),
-            c"by".as_ptr().cast_mut(),
-            c"sides".as_ptr().cast_mut(),
-            c"size".as_ptr().cast_mut(),
-            c"render".as_ptr().cast_mut(),
-            c"profile".as_ptr().cast_mut(),
-            c"def".as_ptr().cast_mut(),
-            c"height".as_ptr().cast_mut(),
-            c"sill".as_ptr().cast_mut(),
-            c"library".as_ptr().cast_mut(),
-        ];
-        c.defaults = node(OBJECT);
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let o: *mut Json = get(app.tool_options, names[i as usize]);
-                    if !o.is_null() && ((*o).kind == STRING || (*o).kind == NUMBER) {
-                        put(c.defaults, names[i as usize], copy(o));
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    return c;
-}
-
-unsafe fn clear_tools(s: *mut ToolStack) {
-    while (*s).n != 0 {
-        drop(
-            (*s).entry[{
-                (*s).n -= 1;
-                (*s).n
-            } as usize]
-                .defaults,
-        );
+    let library = PlanRef::from_raw(scene_library().data);
+    let options = PlanRef::from_raw(app().tool_options.get());
+    ToolChoice {
+        tool: app().tool.get(),
+        variant: app().variant.get(),
+        item: ACTIVE_ITEM.get(),
+        style: item_index(library, c"styles", app().style.get()),
+        stair: app().stair_kind.get(),
+        closed: app().sketch_closed.get(),
+        finish: app().sketch_done.get(),
+        defaults: json::Owned::scalar_fields(
+            options,
+            &[
+                c"width", c"by", c"sides", c"size", c"render", c"profile", c"def", c"height",
+                c"sill", c"library",
+            ],
+        ),
+        angle: app().placement_angle.get(),
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn reset_tool_history() {
-    clear_tools(&raw mut previous_tools);
-    clear_tools(&raw mut next_tools);
-    app.have_click = false;
+pub extern "C" fn reset_tool_history() {
+    TOOL_HISTORY.set(ToolHistory::default());
+    app().have_click.set(false);
 }
 
-unsafe fn push_tool(s: *mut ToolStack, c: ToolChoice) {
-    if ((*s).n == ((size_of::<[ToolChoice; 100]>() / size_of::<ToolChoice>()) as i32)) {
-        drop((*s).entry[0].defaults);
-        memmove(
-            (&raw mut (*s).entry as *mut ToolChoice) as *mut c_void,
-            (&raw mut (*s).entry as *mut ToolChoice).offset(1isize) as *mut c_void,
-            (({
-                (*s).n -= 1;
-                (*s).n
-            } as usize)
-                * size_of::<ToolChoice>()),
+#[test]
+fn tool_history_is_bounded_and_transfers_owned_choices() {
+    let mut history = ToolHistory::default();
+    for tool in 1..=125 {
+        history.push(
+            false,
+            ToolChoice {
+                tool,
+                ..Default::default()
+            },
         );
     }
-    (*s).entry[{
-        let old = (*s).n;
-        (*s).n += 1;
-        old
-    } as usize] = c;
+    assert_eq!(history.previous.len(), 100);
+    assert_eq!(history.previous.front().unwrap().tool, 26);
+    let choice = history.pop(false).unwrap();
+    history.push(true, choice);
+    assert_eq!(history.pop(true).unwrap().tool, 125);
+    assert!(history.pop(true).is_none());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn choose_placement_item(item: *mut Json) {
-    let index: i32 = item_index(c"items".as_ptr().cast_mut(), item);
-    if app.tool == PLACE && index >= 0 && item != app.item {
-        active_item = index;
-        app.item = item;
-        if app.variant == STRUCT_COLUMN || app.variant == STRUCT_SOFFIT {
-            app.structure_items[((app.variant == STRUCT_SOFFIT) as i32) as usize] = item;
+    let index: i32 = item_index(PlanRef::from_raw(scene_library().data), c"items", item);
+    if app().tool.get() == PLACE && index >= 0 && item != app().item.get() {
+        ACTIVE_ITEM.set(index);
+        app().item.set(item);
+        if app().variant.get() == STRUCT_COLUMN || app().variant.get() == STRUCT_SOFFIT {
+            app().structure_items.as_array_of_cells()
+                [((app().variant.get() == STRUCT_SOFFIT) as i32) as usize]
+                .set(item);
         }
-        unset(app.tool_options, c"width".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"width".as_ptr().cast_mut());
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn activate_tool(base: i32) {
-    if !restoring_tool
-        && !app.resume_tool
-        && app.tool >= SELECT_TOOL
-        && app.tool < END_TOOLS
-        && !edit_variant(activating_variant)
+    let variant = ACTIVATING_VARIANT.get();
+    if !RESTORING_TOOL.get()
+        && !app().resume_tool.get()
+        && (SELECT_TOOL..END_TOOLS).contains(&app().tool.get())
+        && !edit_variant(variant)
     {
-        let c: ToolChoice = tool_choice();
-        if c.tool != base || c.variant != activating_variant {
-            push_tool(&raw mut previous_tools, c);
-            clear_tools(&raw mut next_tools);
-        } else {
-            drop(c.defaults);
+        let choice = tool_choice();
+        if choice.tool != base || choice.variant != variant {
+            TOOL_HISTORY.with_borrow_mut(|history| {
+                history.push(false, choice);
+                history.next.clear();
+            });
         }
     }
-    active_item = if base == PLACE {
-        item_index(c"items".as_ptr().cast_mut(), app.item)
+    ACTIVE_ITEM.set(if base == PLACE {
+        item_index(
+            PlanRef::from_raw(scene_library().data),
+            c"items",
+            app().item.get(),
+        )
     } else {
-        (-1i32)
-    };
+        -1
+    });
     cancel_drag();
-    if solar_drag(app.mouse_nav) {
+    if solar_drag(app().mouse_nav.get()) {
         nav_reset();
     }
     reset_variant();
-    app.tool = base;
-    app.stair_kind = 0;
-    app.style = null_mut::<Json>();
+    app().tool.set(base);
+    app().stair_kind.set(0);
+    app().style.set(null_mut::<Json>());
     if base != SELECT_TOOL {
         select_one(null_mut::<Json>());
     }
 }
 
 unsafe fn step_tool(forward: bool) -> bool {
-    let from: *mut ToolStack = if (forward as i32) != 0 {
-        (&raw mut next_tools)
-    } else {
-        (&raw mut previous_tools)
-    };
-    let to: *mut ToolStack = if (forward as i32) != 0 {
-        (&raw mut previous_tools)
-    } else {
-        (&raw mut next_tools)
-    };
-    'cycle1: while (*from).n != 0 {
-        let c: ToolChoice = (*from).entry[{
-            (*from).n -= 1;
-            (*from).n
-        } as usize];
-        let item: *mut Json = at(get(app.lib.data, c"items".as_ptr().cast_mut()), c.item);
-        if (c.tool == app.tool && c.variant == app.variant)
+    if RESTORING_TOOL.get() {
+        return false;
+    }
+    // Take ownership before dispatch. set_tool may pump window messages,
+    // change the document or clear the history while restoring this tool.
+    while let Some(c) = TOOL_HISTORY.with_borrow_mut(|history| history.pop(forward)) {
+        let item = at(
+            get(scene_library().data, c"items".as_ptr().cast_mut()),
+            c.item,
+        );
+        if (c.tool == app().tool.get() && c.variant == app().variant.get())
             || (c.tool == PLACE && item.is_null())
-            || (c.variant == CAD_INSERT_BLOCK
-                && find_id(
-                    get(plan(), c"cadBlockDefs".as_ptr().cast_mut()),
-                    text(c.defaults, c"def".as_ptr().cast_mut()),
-                )
-                .is_null())
         {
-            drop(c.defaults);
+            continue;
+        }
+        if c.variant == CAD_INSERT_BLOCK {
+            let name = c.defaults.as_ref().map_or(c"", |d| d.view().text(c"def"));
+            if PlanRef::from_raw(plan())
+                .field(c"cadBlockDefs")
+                .find_id(name)
+                .is_null()
             {
-                continue 'cycle1;
+                continue;
             }
         }
-        if !app.resume_tool {
-            push_tool(to, tool_choice());
+        if !app().resume_tool.get() {
+            let current = tool_choice();
+            TOOL_HISTORY.with_borrow_mut(|history| history.push(!forward, current));
         }
-        restoring_tool = true;
-        if c.tool == PLACE {
-            app.item = item;
+        let restored = scoped_value(&RESTORING_TOOL, true, || {
+            let drawing = plan();
+            if c.tool == PLACE {
+                app().item.set(item);
+            }
+            set_tool(c.tool);
+            if plan() != drawing || app().tool.get() != c.tool {
+                return false;
+            }
+            app().stair_kind.set(c.stair);
+            app().style.set(at(
+                get(scene_library().data, c"styles".as_ptr().cast_mut()),
+                c.style,
+            ));
+            app().variant.set(c.variant);
+            app()
+                .tool_options
+                .set(c.defaults.map_or(null_mut(), json::Owned::into_raw));
+            app().placement_angle.set(c.angle);
+            app().sketch_closed.set(c.closed);
+            app().sketch_done.set(c.finish);
+            sync_device_placement();
+            true
+        });
+        if restored {
+            update_ui();
+            redraw();
         }
-        set_tool(c.tool);
-        app.stair_kind = c.stair;
-        app.style = at(get(app.lib.data, c"styles".as_ptr().cast_mut()), c.style);
-        app.variant = c.variant;
-        app.tool_options = c.defaults;
-        app.placement_angle = c.angle;
-        app.sketch_closed = c.closed;
-        app.sketch_done = c.finish;
-        sync_device_placement();
-        restoring_tool = false;
-        update_ui();
-        redraw();
-        return true;
+        return restored;
     }
-    return false;
+    false
 }
 
 fn temporary_mode(mode: i32) -> bool {
@@ -3040,80 +3038,87 @@ fn temporary_mode(mode: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn edit_mode(mode: i32) {
-    if mode == 0 && (app.resume_tool as i32) != 0 && (step_tool(false) as i32) != 0 {
+    if mode == 0 && (app().resume_tool.get() as i32) != 0 && (step_tool(false) as i32) != 0 {
         return;
     }
     let resume: bool = (temporary_mode(mode) as i32) != 0
-        && (if (temporary_mode(app.edit_mode) as i32) != 0 {
-            (app.resume_tool as i32)
+        && (if (temporary_mode(app().edit_mode.get()) as i32) != 0 {
+            (app().resume_tool.get() as i32)
         } else {
-            ((app.edit_mode == 0
-                && !edit_variant(app.variant)
-                && (app.tool != SELECT_TOOL || app.variant != 0)) as i32)
+            ((app().edit_mode.get() == 0
+                && !edit_variant(app().variant.get())
+                && (app().tool.get() != SELECT_TOOL || app().variant.get() != 0))
+                as i32)
         }) != 0;
-    if mode != 0 && (app.tool != SELECT_TOOL || app.variant != 0) {
+    if mode != 0 && (app().tool.get() != SELECT_TOOL || app().variant.get() != 0) {
         set_tool(SELECT_TOOL);
     } else {
         cancel_drag();
     }
-    app.edit_mode = mode;
-    app.edit_step = 0;
-    app.resume_tool = resume;
-    app.paste.placed = false;
+    app().edit_mode.set(mode);
+    app().edit_step.set(0);
+    app().resume_tool.set(resume);
+    {
+        let value = false;
+        app().paste.update(|mut state| {
+            state.placed = value;
+            state
+        });
+    };
     update_ui();
     redraw();
-    if !app.canvas.is_null() {
-        SetFocus(app.canvas);
+    if !app().canvas.get().is_null() {
+        SetFocus(app().canvas.get());
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn plane_pending() -> bool {
-    return (app.variant == CEILING_PLANE
-        || app.variant == ROOF_PLANE
-        || app.variant == GABLE_LINE)
-        && (!get(app.tool_options, c"a".as_ptr().cast_mut()).is_null()
-            || !get(app.tool_options, c"firstPt".as_ptr().cast_mut()).is_null());
+    return (app().variant.get() == CEILING_PLANE
+        || app().variant.get() == ROOF_PLANE
+        || app().variant.get() == GABLE_LINE)
+        && (!get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()
+            || !get(app().tool_options.get(), c"firstPt".as_ptr().cast_mut()).is_null());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tool_escape(forward: bool) -> bool {
-    if temporary_mode(app.edit_mode) {
+    if temporary_mode(app().edit_mode.get()) {
         edit_mode(0);
         return true;
     }
     if walk_draft_key(27) {
         return true;
     }
-    if app.variant == NOTE_NORTH
-        && !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null()
-        && app.drag == 0
+    if app().variant.get() == NOTE_NORTH
+        && !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null()
+        && app().drag.get() == 0
     {
-        let at0: V = pt(app.tool_options, c"a".as_ptr().cast_mut());
-        unset(app.tool_options, c"a".as_ptr().cast_mut());
+        let at0: V = pt(app().tool_options.get(), c"a".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"a".as_ptr().cast_mut());
         note_draw(at0, at0);
         cancel_drag();
-    } else if (app.variant == NOTE_LABEL
-        && !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null())
-        || app.copy_mode != 0
-        || app.edit_mode != 0
-        || app.drag != 0
-        || (app.chain as i32) != 0
-        || (app.bending as i32) != 0
-        || !app.wire.is_null()
+    } else if (app().variant.get() == NOTE_LABEL
+        && !get(app().tool_options.get(), c"a".as_ptr().cast_mut()).is_null())
+        || app().copy_mode.get() != 0
+        || app().edit_mode.get() != 0
+        || app().drag.get() != 0
+        || (app().chain.get() as i32) != 0
+        || (app().bending.get() as i32) != 0
+        || !app().wire.get().is_null()
     {
         cancel_drag();
-    } else if edit_variant(app.variant) {
+    } else if edit_variant(app().variant.get()) {
         set_tool(SELECT_TOOL);
     } else if plane_pending() {
-        unset(app.tool_options, c"firstPt".as_ptr().cast_mut());
-        unset(app.tool_options, c"a".as_ptr().cast_mut());
-        unset(app.tool_options, c"b".as_ptr().cast_mut());
-    } else if !app.sel.is_null() {
+        unset(app().tool_options.get(), c"firstPt".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"a".as_ptr().cast_mut());
+        unset(app().tool_options.get(), c"b".as_ptr().cast_mut());
+    } else if !app().sel.get().is_null() {
         select_one(null_mut::<Json>());
-    } else if app.view == PLAN_VIEW && (step_tool(forward) as i32) != 0 {
+    } else if app().view.get() == PLAN_VIEW && (step_tool(forward) as i32) != 0 {
         return true;
-    } else if app.tool != SELECT_TOOL || app.variant != 0 {
+    } else if app().tool.get() != SELECT_TOOL || app().variant.get() != 0 {
         set_tool(SELECT_TOOL);
     } else {
         return false;
@@ -3125,28 +3130,23 @@ pub unsafe extern "C" fn tool_escape(forward: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn reset_variant() {
-    drop(app.arc_track);
-    app.arc_track = null_mut::<Json>();
-    drop(app.sketch);
-    app.sketch = null_mut::<Json>();
-    app.sketch_done = None;
-    drop(app.tool_options);
-    app.tool_options = null_mut::<Json>();
-    app.variant = 0;
-    app.corner_hover = false;
-    app.placement_angle = 0.0f64;
-    app.bending = false;
+    drop(app().arc_track.take());
+    drop(app().sketch.take());
+    app().sketch_done.set(None);
+    drop(app().tool_options.take());
+    app().variant.set(0);
+    app().corner_hover.set(false);
+    app().placement_angle.set(0.0f64);
+    app().bending.set(false);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn start_variant(base: i32, cmd: i32, options: *mut Json) {
-    activating_variant = cmd;
-    set_tool(base);
-    activating_variant = 0;
-    app.variant = cmd;
-    app.tool_options = options;
+    scoped_value(&ACTIVATING_VARIANT, cmd, || set_tool(base));
+    app().variant.set(cmd);
+    app().tool_options.set(options);
     snprintf(
-        &raw mut app.action as *mut i8,
+        app().action.as_ptr().cast::<i8>(),
         size_of::<[i8; 128]>(),
         c"%s".as_ptr().cast_mut(),
         action_name(cmd),
@@ -3300,10 +3300,13 @@ pub unsafe extern "C" fn extra_draw(a: V, b: V) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn extra_click(p: V) -> bool {
     if plane_pending() {
-        if !get(app.tool_options, c"firstPt".as_ptr().cast_mut()).is_null() {
-            return roof_draw(pt(app.tool_options, c"firstPt".as_ptr().cast_mut()), p);
+        if !get(app().tool_options.get(), c"firstPt".as_ptr().cast_mut()).is_null() {
+            return roof_draw(
+                pt(app().tool_options.get(), c"firstPt".as_ptr().cast_mut()),
+                p,
+            );
         }
-        if app.variant == CEILING_PLANE {
+        if app().variant.get() == CEILING_PLANE {
             return place_ceiling_plane(p);
         }
     }
@@ -3354,5 +3357,5 @@ pub unsafe extern "C" fn extra_click(p: V) -> bool {
 #[inline]
 pub unsafe fn is_library_command(cmd: i32) -> bool {
     cmd >= LIBRARY_ITEM
-        && cmd - LIBRARY_ITEM < count(get(app.lib.data, c"items".as_ptr().cast_mut()))
+        && cmd - LIBRARY_ITEM < count(get(scene_library().data, c"items".as_ptr().cast_mut()))
 }

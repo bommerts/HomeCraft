@@ -2,7 +2,7 @@ use crate::*;
 use core::cmp::Ordering;
 use core::ffi::CStr;
 unsafe fn mep(group: *mut i8) -> *mut Json {
-    return get(get(app.lib.data, c"mep".as_ptr().cast_mut()), group);
+    return get(get(scene_library().data, c"mep".as_ptr().cast_mut()), group);
 }
 
 #[no_mangle]
@@ -525,7 +525,10 @@ unsafe fn migrate_mep(p: *mut Json) {
     let cfg: *mut Json = settings(p);
     let defs: *mut Json = get(cfg, c"mepDefaults".as_ptr().cast_mut());
     let base: *mut Json = get(
-        at(get(app.lib.data, c"templates".as_ptr().cast_mut()), 0),
+        at(
+            get(scene_library().data, c"templates".as_ptr().cast_mut()),
+            0,
+        ),
         c"plan".as_ptr().cast_mut(),
     );
     let originals: *mut Json = get(base, c"layerSets".as_ptr().cast_mut());
@@ -1449,23 +1452,24 @@ unsafe fn target_snap(
     };
     if !from.is_null() {
         s.base = *from;
-        let grid: f64 = if (option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
-            clamp(
-                number(
-                    app.prefs,
-                    c"grid".as_ptr().cast_mut(),
-                    if units(p) >= MM {
-                        (10.0f64 / 25.4f64)
-                    } else {
-                        1.0f64
-                    },
-                ),
-                0.001f64,
-                12000.0f64,
-            )
-        } else {
-            0.001f64
-        };
+        let grid: f64 =
+            if (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0 {
+                clamp(
+                    number(
+                        app().prefs.get(),
+                        c"grid".as_ptr().cast_mut(),
+                        if units(p) >= MM {
+                            (10.0f64 / 25.4f64)
+                        } else {
+                            1.0f64
+                        },
+                    ),
+                    0.001f64,
+                    12000.0f64,
+                )
+            } else {
+                0.001f64
+            };
         s.q = guide_point(*from, s.raw, diagonal, grid);
         s.horizontal = fabs(s.q.y - (*from).y) < 1e-08f64;
         s.axis = ((s.horizontal as i32) != 0 || fabs(s.q.x - (*from).x) < 1e-08f64);
@@ -1554,7 +1558,7 @@ unsafe fn target_snap(
                     }
                 }
                 if count(ports) == 0
-                    && !get(definition(app.lib, o), c"mep".as_ptr().cast_mut()).is_null()
+                    && !get(definition(scene_library(), o), c"mep".as_ptr().cast_mut()).is_null()
                 {
                     point_target(&raw mut s, xy(o), null_mut::<i8>());
                 }
@@ -1628,7 +1632,7 @@ pub unsafe extern "C" fn edit_run_handle(
     }
     let grid: f64 = clamp(
         number(
-            app.prefs,
+            app().prefs.get(),
             c"grid".as_ptr().cast_mut(),
             if units(plan()) >= MM {
                 (10.0f64 / 25.4f64)
@@ -1639,8 +1643,8 @@ pub unsafe extern "C" fn edit_run_handle(
         0.001f64,
         12000.0f64,
     );
-    let snap: bool =
-        !free_move && (option(app.prefs, c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0;
+    let snap: bool = !free_move
+        && (option(app().prefs.get(), c"gridSnaps".as_ptr().cast_mut(), true) as i32) != 0;
     let a: V = xy(at(pts, i));
     let b: V = xy(at(pts, i + 1));
     let mut dest: V = to;
@@ -1669,7 +1673,7 @@ pub unsafe extern "C" fn edit_run_handle(
         let tol: f64 = clamp(8.0f64 / fmax(tool_zoom(), 0.01f64), 0.1f64, 48.0f64);
         let source: *mut Json = find_id(get(plan(), c"mepRuns".as_ptr().cast_mut()), id(o));
         if (keydown(83) as i32) != 0
-            || !option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true)
+            || !option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true)
             || !run_snap(
                 plan(),
                 text(o, c"levelId".as_ptr().cast_mut()),
@@ -1847,23 +1851,23 @@ unsafe fn append_run_point(pts: *mut Json, p: V, shift: bool, ctrl: bool, key: *
 
 #[no_mangle]
 pub unsafe extern "C" fn run_point(mut p: V, shift: bool, ctrl: bool) {
-    if app.sketch.is_null() {
-        app.sketch = node(ARRAY);
+    if app().sketch.get().is_null() {
+        app().sketch.set(node(ARRAY));
     }
     let mut key: [i8; 256] = [0; 256];
     if !ctrl {
         run_snap(
             plan(),
             level_id(),
-            mep_tool_kind(app.variant),
+            mep_tool_kind(app().variant.get()),
             &raw mut p,
             clamp(9.0f64 / tool_zoom(), 0.5f64, 12.0f64),
             &raw mut key as *mut i8,
             null_mut::<Json>(),
         );
     }
-    append_run_point(app.sketch, p, shift, ctrl, &raw mut key as *mut i8);
-    app.start = p;
+    append_run_point(app().sketch.get(), p, shift, ctrl, &raw mut key as *mut i8);
+    app().start.set(p);
     redraw();
 }
 
@@ -1958,7 +1962,7 @@ unsafe fn run_anchor(point0: *mut Json, r: *mut Json, at_start: bool) {
 unsafe fn run_install(pts: *mut Json, keep: bool) {
     let p: *mut Json = plan();
     let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    let kind: *mut i8 = mep_tool_kind(app.variant);
+    let kind: *mut i8 = mep_tool_kind(app().variant.get());
     let first: *mut Json = at(pts, 0);
     let last: *mut Json = at(pts, count(pts) - 1);
     if count(pts) < 2 {
@@ -2092,20 +2096,20 @@ unsafe fn run_install(pts: *mut Json, keep: bool) {
     if keep {
         let anchor: *mut Json = point(xy(last));
         run_anchor(anchor, r, prepend);
-        app.sketch = node(ARRAY);
-        push(app.sketch, anchor);
-        app.start = {
+        app().sketch.set(node(ARRAY));
+        push(app().sketch.get(), anchor);
+        app().start.set({
             let value = {
                 let value = xy(anchor);
-                app.snapped = value;
+                app().snapped.set(value);
                 value
             };
-            app.end = value;
+            app().end.set(value);
             value
-        };
+        });
     }
     select_one(r);
-    app.typed[0] = 0 as i8;
+    app().clear_typed();
     changed(true);
 }
 
@@ -2115,19 +2119,21 @@ unsafe extern "C" fn finish_run(pts: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn run_drawing() -> bool {
-    return app
+    return app()
         .sketch_done
+        .get()
         .is_some_and(|done| std::ptr::fn_addr_eq(done, finish_run as SketchDone))
-        && app.view == PLAN_VIEW
-        && (*mep_tool_kind(app.variant) as i32) != 0
-        && app.edit_mode == 0;
+        && app().view.get() == PLAN_VIEW
+        && (*mep_tool_kind(app().variant.get()) as i32) != 0
+        && app().edit_mode.get() == 0;
 }
 
 unsafe fn run_cursor(raw: V, shift: bool, ctrl: bool, key: *mut i8) -> V {
-    let origin: *mut Json = at(app.sketch, 0);
+    let origin: *mut Json = at(app().sketch.get(), 0);
     let mut q: V = raw;
     let mut from: V = xy(origin);
-    let tol: f64 = if (option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
+    let tol: f64 = if (option(app().prefs.get(), c"objectSnaps".as_ptr().cast_mut(), true) as i32)
+        != 0
         && !keydown(83)
     {
         clamp(8.0f64 / fmax(tool_zoom(), 0.01f64), 0.1f64, 48.0f64)
@@ -2137,7 +2143,7 @@ unsafe fn run_cursor(raw: V, shift: bool, ctrl: bool, key: *mut i8) -> V {
     let hit: bool = target_snap(
         plan(),
         level_id(),
-        mep_tool_kind(app.variant),
+        mep_tool_kind(app().variant.get()),
         &raw mut q,
         tol,
         key,
@@ -2152,28 +2158,39 @@ unsafe fn run_cursor(raw: V, shift: bool, ctrl: bool, key: *mut i8) -> V {
     if !hit && origin.is_null() && !ctrl {
         q = snap_position(raw, false, false, keydown(83), false);
     }
-    app.snapped = q;
-    app.snap_active = (option(app.prefs, c"showSnap".as_ptr().cast_mut(), true) as i32) != 0
-        && ((hit as i32) != 0 || dist(raw, q) > 0.001f64);
-    app.snap_kind = SNAP_END;
-    app.end = q;
+    app().snapped.set(q);
+    app().snap_active.set(
+        (option(app().prefs.get(), c"showSnap".as_ptr().cast_mut(), true) as i32) != 0
+            && ((hit as i32) != 0 || dist(raw, q) > 0.001f64),
+    );
+    app().snap_kind.set(SNAP_END);
+    app().end.set(q);
     return q;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn run_motion(raw: V, keys: u64) {
     let mut key: [i8; 256] = [0; 256];
-    app.drag_ctrl = (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0;
-    app.drag_shift = (keys & 4u64) != 0u64 || (keydown(16) as i32) != 0;
-    run_cursor(raw, app.drag_shift, app.drag_ctrl, &raw mut key as *mut i8);
+    app()
+        .drag_ctrl
+        .set((keys & 8u64) != 0u64 || (keydown(17) as i32) != 0);
+    app()
+        .drag_shift
+        .set((keys & 4u64) != 0u64 || (keydown(16) as i32) != 0);
+    run_cursor(
+        raw,
+        app().drag_shift.get(),
+        app().drag_ctrl.get(),
+        &raw mut key as *mut i8,
+    );
 }
 
 unsafe fn build_leg(q: V, shift: bool, ctrl: bool, key: *mut i8) {
-    if app.sketch.is_null() || dist(xy(at(app.sketch, 0)), q) < 0.25f64 {
+    if app().sketch.get().is_null() || dist(xy(at(app().sketch.get(), 0)), q) < 0.25f64 {
         return;
     }
-    let pts: *mut Json = app.sketch;
-    app.sketch = null_mut::<Json>();
+    let pts: *mut Json = app().sketch.get();
+    app().sketch.set(null_mut::<Json>());
     append_run_point(pts, q, shift, ctrl, key);
     run_install(pts, true);
     drop(pts);
@@ -2185,38 +2202,38 @@ pub unsafe extern "C" fn run_click(raw: V, keys: u64) {
     let ctrl: bool = (keys & 8u64) != 0u64 || (keydown(17) as i32) != 0;
     let mut key: [i8; 256] = [0; 256];
     let q: V = run_cursor(raw, shift, ctrl, &raw mut key as *mut i8);
-    if !app.sketch.is_null() {
+    if !app().sketch.get().is_null() {
         build_leg(q, shift, ctrl, &raw mut key as *mut i8);
     } else {
-        app.sketch = node(ARRAY);
-        append_run_point(app.sketch, q, shift, ctrl, &raw mut key as *mut i8);
+        app().sketch.set(node(ARRAY));
+        append_run_point(app().sketch.get(), q, shift, ctrl, &raw mut key as *mut i8);
         if (*(&raw mut key as *mut i8)) == 0 {
-            let spec: *mut Json = run_spec(plan(), mep_tool_kind(app.variant), false);
+            let spec: *mut Json = run_spec(plan(), mep_tool_kind(app().variant.get()), false);
             let mut prepend: bool = false;
             let r: *mut Json = matching_run(q, spec, &raw mut prepend);
             if !r.is_null() {
-                run_anchor(at(app.sketch, 0), r, prepend);
+                run_anchor(at(app().sketch.get(), 0), r, prepend);
             }
             drop(spec);
         }
-        app.start = {
+        app().start.set({
             let value = {
-                let value = xy(at(app.sketch, 0));
-                app.snapped = value;
+                let value = xy(at(app().sketch.get(), 0));
+                app().snapped.set(value);
                 value
             };
-            app.end = value;
+            app().end.set(value);
             value
-        };
+        });
     }
-    app.typed[0] = 0 as i8;
+    app().clear_typed();
     status();
     redraw();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn run_key(key: i32) -> bool {
-    if !run_drawing() || app.sketch.is_null() {
+    if !run_drawing() || app().sketch.get().is_null() {
         return false;
     }
     if key == 27 {
@@ -2225,8 +2242,8 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
         return true;
     }
     if key == 8 || key == 46 {
-        if (*(&raw mut app.typed as *mut i8)) != 0 {
-            app.typed[(strlen(&raw mut app.typed as *mut i8) - 1usize) as usize] = 0 as i8;
+        if (app().typed.get()[0]) != 0 {
+            app().pop_typed();
         }
         status();
         return true;
@@ -2234,8 +2251,8 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
     if key != 13 {
         return false;
     }
-    if (*(&raw mut app.typed as *mut i8)) == 0 {
-        if count(app.sketch) > 1 {
+    if (app().typed.get()[0]) == 0 {
+        if count(app().sketch.get()) > 1 {
             return false;
         }
         cancel_drag();
@@ -2244,7 +2261,7 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
     }
     let mut len: f64 = 0.0;
     if ((read_field_number(
-        &raw mut app.typed as *mut i8,
+        app().typed.as_ptr().cast::<i8>(),
         DISTANCE,
         units(plan()),
         &raw mut len,
@@ -2253,15 +2270,15 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
         && len > 0.0f64
         && len < 10000000.0f64)
     {
-        let a: V = xy(at(app.sketch, 0));
-        let d: V = sub(app.end, a);
+        let a: V = xy(at(app().sketch.get(), 0));
+        let d: V = sub(app().end.get(), a);
         let mut angle: f64 = if length(d) < 1e-06f64 {
             0.0f64
         } else {
             atan2(d.y, d.x)
         };
-        if !app.drag_ctrl {
-            if app.drag_shift {
+        if !app().drag_ctrl.get() {
+            if app().drag_shift.get() {
                 angle = (floor((angle * 4.0f64) / 3.141592653589793f64 + 0.5f64)
                     * 3.141592653589793f64)
                     / 4.0f64;
@@ -2284,7 +2301,7 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
         );
         build_leg(b, false, true, null_mut::<i8>());
     }
-    app.typed[0] = 0 as i8;
+    app().clear_typed();
     redraw();
     status();
     return true;
@@ -2292,16 +2309,19 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn run_preview() -> *mut Json {
-    if !run_drawing() || app.sketch.is_null() || dist(xy(at(app.sketch, 0)), app.end) < 0.25f64 {
+    if !run_drawing()
+        || app().sketch.get().is_null()
+        || dist(xy(at(app().sketch.get(), 0)), app().end.get()) < 0.25f64
+    {
         return null_mut::<Json>();
     }
-    let r: *mut Json = run_spec(plan(), mep_tool_kind(app.variant), false);
-    let pts: *mut Json = copy(app.sketch);
+    let r: *mut Json = run_spec(plan(), mep_tool_kind(app().variant.get()), false);
+    let pts: *mut Json = copy(app().sketch.get());
     append_run_point(
         pts,
-        app.end,
-        app.drag_shift,
-        app.drag_ctrl,
+        app().end.get(),
+        app().drag_shift.get(),
+        app().drag_ctrl.get(),
         null_mut::<i8>(),
     );
     put(r, c"pts".as_ptr().cast_mut(), pts);
@@ -2999,7 +3019,7 @@ pub unsafe extern "C" fn mep_defaults_for(kind: *mut i8) {
 }
 
 unsafe fn edit_defaults() {
-    let kind: *mut i8 = mep_tool_kind(app.variant);
+    let kind: *mut i8 = mep_tool_kind(app().variant.get());
     let mut key: [i8; 64] = [0; 64];
     snprintf(
         &raw mut key as *mut i8,
@@ -3240,8 +3260,8 @@ pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
     } else {
         let layers: *mut Json = ensure(p, c"layers3d".as_ptr().cast_mut(), OBJECT);
         if cmd == MEP_XRAY {
-            app.mep_xray = !app.mep_xray;
-            if (app.mep_xray as i32) != 0
+            app().mep_xray.set(!app().mep_xray.get());
+            if (app().mep_xray.get() as i32) != 0
                 && (!visible(p, c"plumbing".as_ptr().cast_mut(), true)
                     || !visible(p, c"hvac".as_ptr().cast_mut(), true))
             {
@@ -3249,7 +3269,7 @@ pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
                 setbool(layers, c"hvac".as_ptr().cast_mut(), true);
                 changed(true);
             }
-            app.rebuild = true;
+            app().rebuild.set(true);
             redraw();
             update_ui();
         } else {

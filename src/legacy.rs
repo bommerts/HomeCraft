@@ -1143,9 +1143,9 @@ unsafe fn preference_changes(dest: *mut Json, incoming: *mut Json, replace: bool
         // SAFETY: imported preferences are object fields, so each has a key.
         let name = CStr::from_ptr((*item).key);
         if name == c"defaultTemplate" || name == c"defaultMetricTemplate" {
-            let mut t = find_id(get(app.lib.data, key(c"templates")), str(item));
+            let mut t = find_id(get(scene_library().data, key(c"templates")), str(item));
             if t.is_null() {
-                t = find_id(get(app.templates, key(c"items")), str(item));
+                t = find_id(get(app().templates.get(), key(c"items")), str(item));
             }
             let plan = get(t, key(c"plan"));
             if plan.is_null() || metric_plan(plan) != (name == c"defaultMetricTemplate") {
@@ -1173,7 +1173,7 @@ unsafe fn add_template(items: *mut Json, source: *mut Json) -> bool {
         || name.is_empty()
         || name.count_bytes() > 1023
         || count(items) >= 32
-        || !find_id(get(app.lib.data, key(c"templates")), key(ident)).is_null()
+        || !find_id(get(scene_library().data, key(c"templates")), key(ident)).is_null()
         || !find_id(items, key(ident)).is_null()
     {
         return false;
@@ -1270,13 +1270,9 @@ unsafe fn add_material(catalog: *mut Json, item: *mut Json) -> bool {
         if picture.is_empty() || picture.len() > 240 || picture != asset {
             return false;
         }
-        let mut w: i32 = 0;
-        let mut h: i32 = 0;
-        let mut pixels: *mut u32 = null_mut::<u32>();
-        if !decode_picture(image0, 32, &raw mut pixels, &raw mut w, &raw mut h) {
+        if decode_asset(PlanRef::from_raw(image0), 32).is_none() {
             return false;
         }
-        free(pixels as *mut c_void);
         let added = transfer_texture(catalog, image0, true);
         if added.is_null() {
             return false;
@@ -1311,8 +1307,8 @@ struct ImportData {
 unsafe fn prepare_import(data: *mut Json) -> ImportData {
     let mut result: ImportData = ImportData {
         settings: profile_preferences(data),
-        templates: copy(app.templates),
-        catalog: copy(app.catalog),
+        templates: copy(app().templates.get()),
+        catalog: copy(app().catalog.get()),
         ..Default::default()
     };
     let items = ensure(result.templates, key(c"items"), ARRAY);
@@ -1363,8 +1359,8 @@ unsafe fn accept_import(data: *mut ImportData, options: *mut Json) {
         && ((*data).plans != 0 || (*data).defaults != 0)
     {
         if save_import(
-            &raw mut app.templates_path as *mut u16,
-            &raw mut app.templates,
+            app().templates_path.as_ptr().cast::<u16>(),
+            app().templates.as_ptr(),
             &raw mut (*data).templates,
             (32u32 * 1024u32 * 1024u32) as usize,
         ) {
@@ -1376,8 +1372,8 @@ unsafe fn accept_import(data: *mut ImportData, options: *mut Json) {
     }
     if (flag(options, c"materials".as_ptr().cast_mut()) as i32) != 0 && (*data).finishes != 0 {
         if save_import(
-            &raw mut app.catalog_path as *mut u16,
-            &raw mut app.catalog,
+            app().catalog_path.as_ptr().cast::<u16>(),
+            app().catalog.as_ptr(),
             &raw mut (*data).catalog,
             (16 * PROFILE_MB) as usize,
         ) {
@@ -1387,7 +1383,7 @@ unsafe fn accept_import(data: *mut ImportData, options: *mut Json) {
         }
     }
     if flag(options, c"preferences".as_ptr().cast_mut()) {
-        let mut next: *mut Json = copy(app.prefs);
+        let mut next: *mut Json = copy(app().prefs.get());
         let n: i32 = preference_changes(
             next,
             (*data).settings,
@@ -1395,8 +1391,8 @@ unsafe fn accept_import(data: *mut ImportData, options: *mut Json) {
         );
         if n != 0
             && (save_import(
-                &raw mut app.preferences_path as *mut u16,
-                &raw mut app.prefs,
+                app().preferences_path.as_ptr().cast::<u16>(),
+                app().prefs.as_ptr(),
                 &raw mut next,
                 PROFILE_MB as usize,
             ) as i32)
@@ -1412,7 +1408,7 @@ unsafe fn accept_import(data: *mut ImportData, options: *mut Json) {
         migrate_templates();
         preferences_apply();
         theme_update();
-        app.rebuild = true;
+        app().rebuild.set(true);
         preview_stop();
         arrange_windows();
         {
@@ -1429,7 +1425,7 @@ unsafe fn accept_import(data: *mut ImportData, options: *mut Json) {
     let mut summary: [u16; 512] = [0; 512];
     swprintf(  &raw mut summary  as *mut u16 , (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("Templates added    %d\nDefault sets added    %d\nMaterials added    %d\nPreferences updated    %d%ls%ls%ls%ls"), plans, defaults, materials, settings0,  if  failed != 0  { wide_ptr!("\n\nCheck the file location and size limit for each list that could not be saved.") } else { wide_ptr!("") } ,  if  (failed &  1u32 ) != 0  { wide_ptr!("\nTemplates and defaults were left unchanged (32 MB limit).") } else { wide_ptr!("") } ,  if  (failed &  2u32 ) != 0  { wide_ptr!("\nThe material catalog was left unchanged (16 MB limit).") } else { wide_ptr!("") } ,  if  (failed &  4u32 ) != 0  { wide_ptr!("\nPreferences were left unchanged (1 MB limit).") } else { wide_ptr!("") } );
     native_prompt(
-        app.main,
+        app().main.get(),
         &raw mut summary as *mut u16,
         wide_ptr!("Import Earlier Data"),
         (0 | (if failed != 0 { 48 } else { 64 })) as u32,
@@ -1588,7 +1584,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
         fields: &raw mut choices as *mut Setting,
         count: (((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32)
             - (if (partial as i32) != 0 { 0 } else { 1 })),
-        owner: app.main,
+        owner: app().main.get(),
         ..Default::default()
     };
     ui .help = wide_ptr!("Bring in data from an earlier version of Open Architect. Import adds missing entries. Replace existing preferences lets earlier values take precedence. File history, recovery and undo settings stay unchanged. The earlier profile is read only.");
@@ -1612,7 +1608,7 @@ pub unsafe extern "C" fn import_profile() {
     ];
     // SAFETY: the roaming folder is terminated text set at startup. It is
     // copied because the dialogs below run a message loop.
-    let roaming = wide_units(&raw const app.roaming as *const u16).to_vec();
+    let roaming = wide_units(app().roaming.as_ptr().cast_const() as *const u16).to_vec();
     let found: Vec<(&str, &CStr)> = PROFILES
         .into_iter()
         .filter(|(name, _)| {
@@ -1635,7 +1631,7 @@ pub unsafe extern "C" fn import_profile() {
             list_row(rows, key(label), null_mut::<i8>());
         }
         pick = choose_item(
-            app.main,
+            app().main.get(),
             wide_ptr!("Earlier Open Architect Profiles"),
             rows,
             0,

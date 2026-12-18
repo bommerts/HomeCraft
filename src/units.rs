@@ -1,23 +1,19 @@
 //! Measurement parsing and display. Lengths are stored in inches. The plan picks
 //! the unit that people type and read.
-use crate::{Json, PlanRef, FEET, MM};
+use crate::{Json, PlanRef, StaticText, FEET, MM};
 use std::{borrow::Cow, ffi::CStr};
 
 const UNIT_NAMES: [&CStr; 5] = [c"ft-in", c"in", c"mm", c"cm", c"m"];
 
-/// The native header declares an immutable table of immutable strings.
-#[repr(transparent)]
-struct UnitNames([*const i8; 5]);
-// SAFETY: every pointer addresses a static, immutable string literal.
-unsafe impl Sync for UnitNames {}
+/// Read-only table of string pointers for the native host.
 #[no_mangle]
-static unit_names: UnitNames = UnitNames([
-    UNIT_NAMES[0].as_ptr(),
-    UNIT_NAMES[1].as_ptr(),
-    UNIT_NAMES[2].as_ptr(),
-    UNIT_NAMES[3].as_ptr(),
-    UNIT_NAMES[4].as_ptr(),
-]);
+static unit_names: [StaticText; 5] = [
+    StaticText::new(UNIT_NAMES[0]),
+    StaticText::new(UNIT_NAMES[1]),
+    StaticText::new(UNIT_NAMES[2]),
+    StaticText::new(UNIT_NAMES[3]),
+    StaticText::new(UNIT_NAMES[4]),
+];
 
 pub(crate) fn unit_name(index: i32) -> &'static CStr {
     UNIT_NAMES.get(index as usize).copied().unwrap_or(c"?")

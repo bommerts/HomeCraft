@@ -101,7 +101,7 @@ unsafe fn scale_label(o: *mut Json, out: *mut i8) {
         out,
         (48usize),
         c"%s%s".as_ptr().cast_mut(),
-        (*((&raw mut scales) as *mut DrawingScale).offset(k as isize)).name,
+        scales[k as usize].name.as_ptr(),
         (if (k < 9) {
             c"\" = 1'-0\"".as_ptr().cast_mut()
         } else {
@@ -1103,7 +1103,7 @@ unsafe fn viewport(dc: *mut c_void, o: *mut Json, r: tagRECT, measure: *mut Boun
         IntersectClipRect(dc, (r).left, (r).top, (r).right, (r).bottom);
         OffsetWindowOrgEx(dc, (-(r).left), (-(r).top), null_mut::<tagPOINT>());
     }
-    let state: PlanWindow = begin_plan_output(
+    let state = PlanOutput::begin(
         level,
         o,
         v(
@@ -1113,9 +1113,7 @@ unsafe fn viewport(dc: *mut c_void, o: *mut Json, r: tagRECT, measure: *mut Boun
         (if !(measure).is_null() {
             (102.0f64 / 48.0f64)
         } else {
-            (102.0f64
-                / (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(o) as isize))
-                    .divisor)
+            (102.0f64 / scales[scale_index(o) as usize].divisor)
         }),
         ((r).right - (r).left),
         ((r).bottom - (r).top),
@@ -1125,7 +1123,7 @@ unsafe fn viewport(dc: *mut c_void, o: *mut Json, r: tagRECT, measure: *mut Boun
     } else {
         render_plan(dc);
     }
-    end_plan_output(state);
+    std::mem::drop(state);
     if !(measure).is_null() {
         return true;
     }
@@ -2070,7 +2068,7 @@ pub unsafe extern "C" fn output_records(
 ) -> bool {
     if (((style).color == 0) && !(style).fine) {
         return ((if let Some(writer) = writer {
-            ((EnumEnhMetaFile(dc, emf, writer as *mut c_void, context, area) != 0) as i32)
+            ((EnumEnhMetaFile(dc, emf, writer, context, area) != 0) as i32)
         } else {
             ((PlayEnhMetaFile(dc, emf, area) != 0) as i32)
         }) != 0);
@@ -2080,13 +2078,7 @@ pub unsafe extern "C" fn output_records(
         writer: writer,
         context: context,
     };
-    return (EnumEnhMetaFile(
-        dc,
-        emf,
-        (restyle as *mut c_void),
-        ((&raw mut out) as *mut c_void),
-        area,
-    ) != 0);
+    return (EnumEnhMetaFile(dc, emf, restyle, ((&raw mut out) as *mut c_void), area) != 0);
 }
 
 #[no_mangle]

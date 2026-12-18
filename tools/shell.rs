@@ -5,9 +5,9 @@
     non_camel_case_types,
     non_upper_case_globals,
     unused,
-    unreachable_code,
-    static_mut_refs
+    unreachable_code
 )]
+#![deny(static_mut_refs)]
 extern crate architect;
 #[path = "../src/windows.rs"]
 mod windows;

@@ -5,11 +5,13 @@
     non_camel_case_types,
     non_upper_case_globals,
     unused,
-    unreachable_code,
-    static_mut_refs
+    unreachable_code
 )]
+#![deny(static_mut_refs)]
 #[path = "windows.rs"]
 mod windows;
+#[cfg(not(test))]
+use architect::native_editor as app;
 use architect::*;
 #[no_mangle]
 pub unsafe extern "C" fn native_folder(owner: *mut c_void, path: *mut u16) -> bool {
@@ -48,7 +50,7 @@ pub unsafe extern "C" fn native_clipboard(
 
 unsafe fn modal_owner(owner: *mut c_void) -> *mut c_void {
     let active: *mut c_void = GetActiveWindow();
-    if owner == app.main
+    if owner == app().main.get()
         && !active.is_null()
         && active != owner
         && IsWindowEnabled(owner) == 0
@@ -169,7 +171,7 @@ pub unsafe extern "C" fn native_file(
     dlg.lStructSize = (size_of::<tagOFNW>() as u32);
     dlg.hwndOwner = GetActiveWindow();
     if dlg.hwndOwner.is_null() {
-        dlg.hwndOwner = app.main;
+        dlg.hwndOwner = app().main.get();
     }
     dlg.lpstrFilter = filter;
     dlg.lpstrDefExt = ext;
@@ -188,7 +190,7 @@ pub unsafe extern "C" fn native_modal(
     instance: *mut c_void,
     resource: *mut u16,
     owner: *mut c_void,
-    proc: *mut c_void,
+    proc: DialogProc,
     arg: i64,
 ) -> i64 {
     return DialogBoxParamW(instance, resource, modal_owner(owner), proc, arg);
@@ -311,8 +313,11 @@ pub unsafe extern "system" fn wWinMain(
     _command: *mut u16,
     show: i32,
 ) -> i32 {
+    if !bind_editor_thread() {
+        return 1;
+    }
     SetProcessDpiAwarenessContext(-4i32 as *mut c_void);
-    app.instance = instance;
+    app().instance.set(instance);
     let mut path = startup_path();
     let Some(gate) = StartupGate::acquire() else {
         notice(wide_ptr!(
@@ -354,17 +359,25 @@ pub unsafe extern "system" fn wWinMain(
     EnumDisplayMonitors(
         null_mut::<c_void>(),
         null_mut::<tagRECT>(),
-        collect_screen as *mut c_void,
+        collect_screen,
         &raw mut screens as i64,
     );
     let mut start: tagRECT = tagRECT::default();
-    let place: *mut Json = get(app.prefs, c"mainWindow".as_ptr().cast_mut());
+    let place: *mut Json = get(app().prefs.get(), c"mainWindow".as_ptr().cast_mut());
     let restore: bool = window_placement(
         place,
         &raw mut screens.bounds as *mut tagRECT,
         screens.count,
         &raw mut start,
     );
+    // Window creation runs message handlers that can replace preferences.
+    // Keep the placement values, never the borrowed JSON node, across it.
+    let saved_dpi = if restore {
+        clamp(number(place, c"dpi".as_ptr().cast_mut(), 96.0), 96.0, 768.0) as i32
+    } else {
+        96
+    };
+    let maximized = restore && flag(place, c"maximized".as_ptr().cast_mut());
     let h: *mut c_void = CreateWindowExW(
         0u32,
         wide_ptr!("OpenArchitect"),
@@ -409,15 +422,6 @@ pub unsafe extern "system" fn wWinMain(
             start.right = start.left + 1320;
             start.bottom = start.top + 860;
         }
-        let saved_dpi: i32 = if (restore as i32) != 0 {
-            (clamp(
-                number(place, c"dpi".as_ptr().cast_mut(), 96.0f64),
-                96.0f64,
-                768.0f64,
-            ) as i32)
-        } else {
-            96
-        };
         let r: tagRECT = desktop_bounds(start, saved_dpi, ui_dpi(), info.rcWork);
         SetWindowPos(
             h,
@@ -432,17 +436,14 @@ pub unsafe extern "system" fn wWinMain(
     }
     ShowWindow(
         h,
-        if (restore as i32) != 0
-            && (flag(place, c"maximized".as_ptr().cast_mut()) as i32) != 0
-            && (show == 1 || show == 10)
-        {
+        if maximized && matches!(show, 1 | 10) {
             3
         } else {
             show
         },
     );
     UpdateWindow(h);
-    SetFocus(app.canvas);
+    SetFocus(app().canvas.get());
     desktop_start(path.as_mut_ptr());
     std::mem::drop(path);
     let mut m: tagMSG = tagMSG::default();

@@ -38,19 +38,19 @@ struct SvgTargetOps {
 struct SvgTarget {
     pub methods: *mut SvgTargetOps,
 }
-static mut iid_factory: _GUID = _GUID {
+static iid_factory: _GUID = _GUID {
     Data1: 102048327u32,
     Data2: 28496u16,
     Data3: 18010u16,
     Data4: [146u8, 69u8, 17u8, 139u8, 253u8, 59u8, 96u8, 7u8],
 };
-static mut iid_context: _GUID = _GUID {
+static iid_context: _GUID = _GUID {
     Data1: 2016858696u32,
     Data2: 26828u16,
     Data3: 19958u16,
     Data4: [185u8, 232u8, 222u8, 153u8, 27u8, 246u8, 46u8, 183u8],
 };
-static mut iid_reader: _GUID = _GUID {
+static iid_reader: _GUID = _GUID {
     Data1: 1920597121u32,
     Data2: 28829u16,
     Data3: 16533u16,
@@ -123,7 +123,7 @@ resolve external files, process DTDs, or load active content. */
 unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
     let mut reader: *mut IXmlReader = null_mut::<IXmlReader>();
     if (CreateXmlReader(
-        &raw mut iid_reader,
+        &raw const iid_reader,
         &raw mut reader as *mut *mut c_void,
         null_mut::<IMalloc>(),
     ) < 0)
@@ -272,14 +272,14 @@ unsafe fn draw_vector(
     };
     let mut ok: bool = (D2D1CreateFactory(
         D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        &raw mut iid_factory,
+        &raw const iid_factory,
         null_mut::<D2D1_FACTORY_OPTIONS>(),
         &raw mut factory as *mut *mut c_void,
     ) >= 0
         && ((*(*factory).methods).create_wic)(factory, bitmap, &raw mut p, &raw mut target) >= 0
         && ((*(*target).lpVtbl).QueryInterface)(
             target,
-            &raw mut iid_context,
+            &raw const iid_context,
             &raw mut t as *mut *mut c_void,
         ) >= 0
         && ((*(*t).methods).create_svg)(t, src, size, &raw mut doc) >= 0);
@@ -313,6 +313,9 @@ unsafe fn draw_vector(
     return ok;
 }
 
+/// # Safety
+/// The factory and path must be valid on this thread. Successful calls
+/// transfer the pixel allocation to the C caller through distinct outputs.
 #[no_mangle]
 pub unsafe extern "C" fn svg_picture(
     factory: *mut IWICImagingFactory,
@@ -322,92 +325,98 @@ pub unsafe extern "C" fn svg_picture(
     width: *mut i32,
     height: *mut i32,
 ) -> bool {
-    if factory.is_null() || limit < 1 || limit > 4096 {
+    let Some(image) = (unsafe { svg_pixels(factory, path, limit) }) else {
         return false;
-    }
-    let mut src: *mut IStream = null_mut::<IStream>();
-    if (SHCreateStreamOnFileEx(
-        path,
-        (0 | 32) as u32,
-        0u32,
-        0,
-        null_mut::<IStream>(),
-        &raw mut src,
-    ) < 0)
-    {
-        return false;
-    }
-    let mut stat: tagSTATSTG = zeroed::<tagSTATSTG>();
-    let mut size: D2D_SIZE_F = D2D_SIZE_F::default();
-    let mut ok: bool = (((*(*src).lpVtbl).Stat)(src, &raw mut stat, STATFLAG_NONAME as u32) >= 0
-        && stat.cbSize.QuadPart > 0u64
-        && stat.cbSize.QuadPart <= ((8u32 * 1024u32 * 1024u32) as u64)
-        && (svg_viewport(src, &raw mut size) as i32) != 0);
-    let mut bitmap: *mut IWICBitmap = null_mut::<IWICBitmap>();
-    if ok {
-        let scale: f64 = fmin(
-            1.0f64,
-            (limit as f64) / fmax(size.width as f64, size.height as f64),
-        );
-        let w: i32 = fmax(1.0f64, round((size.width as f64) * scale)) as i32;
-        let h: i32 = fmax(1.0f64, round((size.height as f64) * scale)) as i32;
-        ok = (((*(*factory).lpVtbl).CreateBitmap)(
-            factory,
-            w as u32,
-            h as u32,
-            &raw mut GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapCacheOnLoad,
-            &raw mut bitmap,
-        ) >= 0
-            && (draw_vector(bitmap, src, size, w, h, 0.0f32) as i32) != 0);
-        if ok {
-            let data: *mut u32 =
-                (resize(null_mut::<c_void>(), (w as usize) * (h as usize) * 4usize) as *mut u32);
-            ok = (((*(*bitmap).lpVtbl).CopyPixels)(
-                bitmap,
-                null_mut::<WICRect>(),
-                (4 * w) as u32,
-                (4 * w * h) as u32,
-                data as *mut u8,
-            ) >= 0);
-            if ok {
-                {
-                    let mut i: i32 = 0;
-                    while i < w * h {
-                        {
-                            let p: *mut u8 = data.offset(i as isize) as *mut u8;
-                            let a: i32 = *p.offset(3isize) as i32;
-                            if a != 0 && a < 255 {
-                                {
-                                    let mut k: i32 = 0;
-                                    while k < 3 {
-                                        (*p.offset(k as isize)) = fmin(
-                                            255.0f64,
-                                            (((*p.offset(k as isize) as i32) * 255 + a / 2) / a)
-                                                as f64,
-                                        )
-                                            as u8;
-                                        k += 1;
-                                    }
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                (*pixels) = data;
-                (*width) = w;
-                (*height) = h;
-            } else {
-                free(data as *mut c_void);
+    };
+    unsafe { image.write_native(pixels, width, height) }
+}
+
+fn unpremultiply(pixels: &mut [[u8; 4]]) {
+    for pixel in pixels {
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha < 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
             }
         }
     }
-    if !bitmap.is_null() {
-        ((*(*bitmap).lpVtbl).Release)(bitmap);
+}
+
+#[test]
+fn svg_colors_preserve_transparent_and_opaque_pixels() {
+    let mut pixels = [
+        [33, 22, 11, 0],
+        [64, 32, 128, 128],
+        [123, 45, 6, 255],
+        [200, 255, 222, 1],
+    ];
+    unpremultiply(&mut pixels);
+    assert_eq!(
+        pixels,
+        [
+            [33, 22, 11, 0],
+            [128, 64, 255, 128],
+            [123, 45, 6, 255],
+            [255, 255, 255, 1]
+        ]
+    );
+}
+
+/// # Safety
+/// The caller keeps the imaging factory and terminated path alive.
+pub(crate) unsafe fn svg_pixels(
+    factory: *mut IWICImagingFactory,
+    path: *mut u16,
+    limit: i32,
+) -> Option<DecodedPicture> {
+    if factory.is_null() || path.is_null() || !(1..=4096).contains(&limit) {
+        return None;
     }
-    ((*(*src).lpVtbl).Release)(src);
-    return ok;
+    let mut src = null_mut();
+    if SHCreateStreamOnFileEx(path, 32, 0, 0, null_mut(), &mut src) < 0 {
+        return None;
+    }
+    let src = Com::from_raw(src)?;
+    let mut stat = zeroed::<tagSTATSTG>();
+    let mut size = D2D_SIZE_F::default();
+    if ((*(*src.ptr()).lpVtbl).Stat)(src.ptr(), &mut stat, STATFLAG_NONAME as u32) < 0
+        || !(1..=8 * 1024 * 1024).contains(&stat.cbSize.QuadPart)
+        || !svg_viewport(src.ptr(), &mut size)
+    {
+        return None;
+    }
+    let scale = (f64::from(limit) / f64::from(size.width.max(size.height))).min(1.);
+    let w = (f64::from(size.width) * scale).round().max(1.) as i32;
+    let h = (f64::from(size.height) * scale).round().max(1.) as i32;
+    let mut image = DecodedPicture::blank(w, h)?;
+    let mut bitmap = null_mut();
+    if ((*(*factory).lpVtbl).CreateBitmap)(
+        factory,
+        w as u32,
+        h as u32,
+        &raw const GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapCacheOnLoad,
+        &mut bitmap,
+    ) < 0
+    {
+        return None;
+    }
+    let bitmap = Com::from_raw(bitmap)?;
+    if !draw_vector(bitmap.ptr(), src.ptr(), size, w, h, 0.) {
+        return None;
+    }
+    if ((*(*bitmap.ptr()).lpVtbl).CopyPixels)(
+        bitmap.ptr(),
+        null_mut(),
+        (w * 4) as u32,
+        (w * h * 4) as u32,
+        image.pixels.as_mut_ptr().cast(),
+    ) < 0
+    {
+        return None;
+    }
+    unpremultiply(image.colors());
+    Some(image)
 }
 
 /* Direct2D's SVG subset omits text. Convert the short labels in our
@@ -558,7 +567,7 @@ return false;
 }
 
 unsafe fn dark_ink(data: *mut i8) {
-    static mut palette: [[*mut i8; 2]; 8] = [
+    const palette: &[[*mut i8; 2]; 8] = &[
         [
             c"#3a3f46".as_ptr().cast_mut(),
             c"#d9dde2".as_ptr().cast_mut(),
@@ -601,20 +610,12 @@ unsafe fn dark_ink(data: *mut i8) {
                     'cycle2: while (i
                         < ((size_of::<[[*mut i8; 2]; 8]>() / size_of::<[*mut i8; 2]>()) as i32))
                     {
-                        if strncmp(
-                            p,
-                            *((&raw mut palette as *mut [*mut i8; 2]).offset(i as isize)
-                                as *mut *mut i8)
-                                .offset(0isize),
-                            7usize,
-                        ) == 0
+                        if strncmp(p, palette[i as usize][0], 7usize) == 0
                             && (*p.offset(7isize) as i32) == 34
                         {
                             memcpy(
                                 p as *mut c_void,
-                                *((&raw mut palette as *mut [*mut i8; 2]).offset(i as isize)
-                                    as *mut *mut i8)
-                                    .offset(1isize) as *mut c_void,
+                                palette[i as usize][1] as *mut c_void,
                                 7usize,
                             );
                             break 'cycle2;
@@ -690,26 +691,56 @@ unsafe fn icon_markup(data: *mut u8, bytes: usize, dark: bool) -> *mut IStream {
     return stream;
 }
 
+/// # Safety
+/// Run on the desktop thread with the embedded icon resource loaded. A
+/// non-null output must have space for count * px * px BGRA pixels.
 #[no_mangle]
 pub unsafe extern "C" fn paint_icon_sheet(n: i32, px: i32, dark: bool, icons: *mut u8) -> bool {
-    if icons.is_null() || n <= 0 || n > 1024 || px < 8 || px > 96 {
+    if icons.is_null() {
         return false;
     }
+    let Some(pixels) = (unsafe { render_icon_sheet(n, px, dark) }) else {
+        return false;
+    };
+    // The C buffer can be unaligned or uninitialized. Never use it as a u32 slice.
+    unsafe {
+        std::ptr::copy_nonoverlapping(pixels.as_ptr().cast::<u8>(), icons, pixels.len() * 4);
+    }
+    true
+}
+
+pub(crate) fn icon_pixel_count(n: i32, px: i32) -> Option<usize> {
+    if !(1..=1024).contains(&n) || !(8..=96).contains(&px) {
+        return None;
+    }
+    Some(n as usize * px as usize * px as usize)
+}
+
+/// # Safety
+/// The editor thread must have a live module instance for the icon resources.
+pub(crate) unsafe fn render_icon_sheet(n: i32, px: i32, dark: bool) -> Option<Vec<u32>> {
+    let len = icon_pixel_count(n, px)?;
+    let mut pixels = Vec::<u32>::new();
+    pixels.try_reserve_exact(len).ok()?;
+    pixels.resize(len, 0);
     let res: *mut c_void = FindResourceW(
-        app.instance,
+        app().instance.get(),
         (103u16 as u64) as *mut u16,
         (10u16 as u64) as *mut u16,
     );
     let resource: *mut c_void = if !res.is_null() {
-        LoadResource(app.instance, res)
+        LoadResource(app().instance.get(), res)
     } else {
         null_mut::<c_void>()
     };
     if resource.is_null() {
-        return false;
+        return None;
     }
     let data: *mut u8 = LockResource(resource) as *mut u8;
-    let bytes: usize = SizeofResource(app.instance, res) as usize;
+    let bytes: usize = SizeofResource(app().instance.get(), res) as usize;
+    if data.is_null() || bytes == 0 {
+        return None;
+    }
     const columns: i32 = 24;
     let rows: i32 = ((n + columns) - 1) / columns;
     let w: i32 = columns * 2 * px;
@@ -724,17 +755,17 @@ pub unsafe extern "C" fn paint_icon_sheet(n: i32, px: i32, dark: bool, icons: *m
     };
     let mut ok: bool = (!src.is_null()
         && CoCreateInstance(
-            &raw mut CLSID_WICImagingFactory2,
+            &raw const CLSID_WICImagingFactory2,
             null_mut::<IUnknown>(),
             CLSCTX_INPROC_SERVER as u32,
-            &raw mut IID_IWICImagingFactory,
+            &raw const IID_IWICImagingFactory,
             &raw mut factory as *mut *mut c_void,
         ) >= 0
         && ((*(*factory).lpVtbl).CreateBitmap)(
             factory,
             w as u32,
             h as u32,
-            &raw mut GUID_WICPixelFormat32bppPBGRA,
+            &raw const GUID_WICPixelFormat32bppPBGRA,
             WICBitmapCacheOnLoad,
             &raw mut bitmap,
         ) >= 0
@@ -747,26 +778,27 @@ pub unsafe extern "C" fn paint_icon_sheet(n: i32, px: i32, dark: bool, icons: *m
             if (px & 1) != 0 { (-0.5f32) } else { 0.0f32 },
         ) as i32)
             != 0);
-    let stride: i32 = px * px * 4;
-    {
-        let mut i: i32 = 0;
-        while ((ok as i32) != 0 && i < n) {
+    if ok {
+        for (i, icon) in pixels.chunks_exact_mut((px * px) as usize).enumerate() {
+            let i = i as i32;
+            let mut region = WICRect {
+                X: (i % columns) * 2 * px + px / 2,
+                Y: (i / columns) * 2 * px + px / 2,
+                Width: px,
+                Height: px,
+            };
+            // WIC writes one checked rectangle into its own contiguous tile.
+            if ((*(*bitmap).lpVtbl).CopyPixels)(
+                bitmap,
+                &mut region,
+                (px * 4) as u32,
+                std::mem::size_of_val(icon) as u32,
+                icon.as_mut_ptr().cast(),
+            ) < 0
             {
-                let mut box_: WICRect = WICRect {
-                    X: (i % columns) * 2 * px + px / 2,
-                    Y: (i / columns) * 2 * px + px / 2,
-                    Width: px,
-                    Height: px,
-                };
-                ok = (((*(*bitmap).lpVtbl).CopyPixels)(
-                    bitmap,
-                    &raw mut box_,
-                    (px * 4) as u32,
-                    stride as u32,
-                    icons.offset(((stride as usize) * (i as usize)) as isize),
-                ) >= 0);
+                ok = false;
+                break;
             }
-            i += 1;
         }
     }
     if !bitmap.is_null() {
@@ -781,5 +813,5 @@ pub unsafe extern "C" fn paint_icon_sheet(n: i32, px: i32, dark: bool, icons: *m
     if hr >= 0 {
         CoUninitialize();
     }
-    return ok;
+    ok.then_some(pixels)
 }

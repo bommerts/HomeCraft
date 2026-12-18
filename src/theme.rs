@@ -19,7 +19,7 @@ pub unsafe extern "C" fn copy_text(owner: *mut c_void, s: *mut i8) -> bool {
     return native_clipboard(owner, 13u32, mem);
 }
 
-static mut light_ui: InterfacePalette = InterfacePalette {
+const LIGHT_UI: InterfacePalette = InterfacePalette {
     chrome: (((((((15790320 >> 16) & 255) as u8) as i32)
         | ((((((15790320 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
         | ((((15790320 & 255) as u8) as u32) << 16)),
@@ -58,7 +58,7 @@ static mut light_ui: InterfacePalette = InterfacePalette {
         | ((((16382457 & 255) as u8) as u32) << 16)),
     dark: false,
 };
-static mut dark_ui: InterfacePalette = InterfacePalette {
+const DARK_UI: InterfacePalette = InterfacePalette {
     chrome: (((((((2829099 >> 16) & 255) as u8) as i32)
         | ((((((2829099 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
         | ((((2829099 & 255) as u8) as u32) << 16)),
@@ -97,10 +97,47 @@ static mut dark_ui: InterfacePalette = InterfacePalette {
         | ((((2829099 & 255) as u8) as u32) << 16)),
     dark: true,
 };
-#[no_mangle]
-pub static mut ui_palette: InterfacePalette = unsafe { zeroed::<InterfacePalette>() };
-static mut session: *mut Json = null_mut::<Json>();
-static mut high_contrast: bool = false;
+// Native hosts read and restore this value directly. The exported storage
+// belongs to the editor thread, just like the desktop fields.
+#[cfg(not(test))]
+#[export_name = "ui_palette"]
+static mut NATIVE_COLORS: InterfacePalette = LIGHT_UI;
+
+thread_local! {
+    static HIGH_CONTRAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SESSION: std::cell::RefCell<Option<json::Owned>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static TEST_COLORS: std::cell::Cell<InterfacePalette> = const { std::cell::Cell::new(LIGHT_UI) };
+}
+
+pub fn ui_colors() -> InterfacePalette {
+    #[cfg(test)]
+    {
+        TEST_COLORS.get()
+    }
+    #[cfg(not(test))]
+    {
+        if !on_editor_thread() {
+            return LIGHT_UI;
+        }
+        // SAFETY: a copy on the single registered thread. No calls to the
+        // host and no borrow of the native storage escape this operation.
+        unsafe { NATIVE_COLORS }
+    }
+}
+
+fn set_ui_colors(colors: InterfacePalette) {
+    #[cfg(test)]
+    TEST_COLORS.set(colors);
+    #[cfg(not(test))]
+    if on_editor_thread() {
+        // SAFETY: same ownership as ui_colors. Publish a complete palette.
+        unsafe {
+            NATIVE_COLORS = colors;
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dark_theme(mode: *mut i8, system_dark: bool) -> bool {
     return strcmp(mode, c"dark".as_ptr().cast_mut()) == 0
@@ -158,7 +195,12 @@ pub extern "C" fn grayscale(c: u32) -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn plan_ink(base: u32, p: *mut PlanPalette) -> u32 {
-    if !(*p).dark || base == 4294967295u32 {
+    // SAFETY: the legacy caller supplies a readable palette for this call.
+    unsafe { p.as_ref() }.map_or(base, |colors| palette_ink(base, colors))
+}
+
+pub(crate) fn palette_ink(base: u32, colors: &PlanPalette) -> u32 {
+    if !colors.dark || base == 4294967295u32 {
         return base;
     }
     let r: f64 = (((((base as u64) & 255u64) as u8) as i32) as f64) / 255.0f64;
@@ -174,7 +216,7 @@ pub unsafe extern "C" fn plan_ink(base: u32, p: *mut PlanPalette) -> u32 {
         ((hi - lo) / (1.0f64 - fabs(2.0f64 * l - 1.0f64)))
     };
     if s < 0.22f64 && l > 0.97f64 {
-        return (*p).background;
+        return colors.background;
     }
     let target: f64 = if s < 0.22f64 {
         (1.0f64 - 0.92f64 * l)
@@ -304,7 +346,11 @@ pub unsafe extern "C" fn marquee_match(r: Bounds, mut b: Bounds, mode: *mut i8) 
 #[no_mangle]
 pub unsafe extern "C" fn handle_radius() -> i32 {
     return clamp(
-        round(number(app.prefs, c"handleSize".as_ptr().cast_mut(), 4.0f64)),
+        round(number(
+            app().prefs.get(),
+            c"handleSize".as_ptr().cast_mut(),
+            4.0f64,
+        )),
         1.0f64,
         12.0f64,
     ) as i32;
@@ -337,10 +383,10 @@ unsafe extern "C" fn bar_background(
 ) -> i64 {
     id0;
     user;
-    if msg == 20u32 && (ui_palette.dark as i32) != 0 {
+    if msg == 20u32 && (ui_colors().dark as i32) != 0 {
         let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
-        theme_fill(wp as *mut c_void, &raw mut r, ui_palette.chrome);
+        theme_fill(wp as *mut c_void, &raw mut r, ui_colors().chrome);
         return 1i64;
     }
     return DefSubclassProc(h, msg, wp, lp);
@@ -424,7 +470,7 @@ pub unsafe extern "C" fn theme_control(h: *mut c_void) {
     if h.is_null() {
         return;
     }
-    let key: *mut u16 = (if (ui_palette.dark as i32) != 0 {
+    let key: *mut u16 = (if (ui_colors().dark as i32) != 0 {
         wide_ptr!("DarkMode_Explorer")
     } else {
         null_mut::<u16>()
@@ -439,9 +485,9 @@ pub unsafe extern "C" fn theme_control(h: *mut c_void) {
             },
             null_mut::<u16>(),
         );
-        (SendMessageW(h, (4352 + 29) as u32, 0u64, ui_palette.field as i64) as u32);
-        (SendMessageW(h, (4352 + 30) as u32, 0u64, ui_palette.text as i64) as u32);
-        (SendMessageW(h, (4352 + 40) as u32, 0u64, ui_palette.muted as i64) as u32);
+        (SendMessageW(h, (4352 + 29) as u32, 0u64, ui_colors().field as i64) as u32);
+        (SendMessageW(h, (4352 + 30) as u32, 0u64, ui_colors().text as i64) as u32);
+        (SendMessageW(h, (4352 + 40) as u32, 0u64, ui_colors().muted as i64) as u32);
     } else if same_control(h, wide_ptr!("SysListView32")) {
         SetWindowTheme(
             h,
@@ -452,16 +498,16 @@ pub unsafe extern "C" fn theme_control(h: *mut c_void) {
             },
             null_mut::<u16>(),
         );
-        (SendMessageW(h, (4096 + 1) as u32, 0u64, ui_palette.field as i64) as i32);
-        (SendMessageW(h, (4096 + 38) as u32, 0u64, ui_palette.field as i64) as i32);
-        (SendMessageW(h, (4096 + 36) as u32, 0u64, ui_palette.text as i64) as i32);
+        (SendMessageW(h, (4096 + 1) as u32, 0u64, ui_colors().field as i64) as i32);
+        (SendMessageW(h, (4096 + 38) as u32, 0u64, ui_colors().field as i64) as i32);
+        (SendMessageW(h, (4096 + 36) as u32, 0u64, ui_colors().text as i64) as i32);
         let header: *mut c_void = SendMessageW(h, (4096 + 31) as u32, 0u64, 0i64) as *mut c_void;
         if !header.is_null() {
             SetWindowTheme(header, key, null_mut::<u16>());
         }
     } else if same_control(h, wide_ptr!("ToolbarWindow32")) {
         SetWindowTheme(h, key, null_mut::<u16>());
-        SetWindowSubclass(h, bar_background as *mut c_void, 30u64, 0u64);
+        SetWindowSubclass(h, bar_background, 30u64, 0u64);
         let tip: *mut c_void = SendMessageW(h, (1024 + 35) as u32, 0u64, 0i64) as *mut c_void;
         if !tip.is_null() {
             SetWindowTheme(tip, key, null_mut::<u16>());
@@ -470,7 +516,7 @@ pub unsafe extern "C" fn theme_control(h: *mut c_void) {
         SetWindowTheme(h, key, null_mut::<u16>());
     } else if same_control(h, wide_ptr!("SysTabControl32")) {
         let mut style: i64 = GetWindowLongPtrW(h, -16i32);
-        if (ui_palette.dark as i32) != 0 || h == app.tab {
+        if (ui_colors().dark as i32) != 0 || h == app().tab.get() {
             style |= 8192i64;
         } else {
             style &= !8192i64;
@@ -503,11 +549,11 @@ unsafe extern "C" fn palette_proc(
     sid;
     arg;
     if msg == 26u32 || msg == 21u32 {
-        if h == app.main {
+        if h == app().main.get() {
             theme_update();
         }
     }
-    if (high_contrast as i32) != 0 || !ui_palette.dark {
+    if HIGH_CONTRAST.get() || !ui_colors().dark {
         return DefSubclassProc(h, msg, wp, lp);
     }
     if msg == 312u32 || msg == 310u32 || msg == 309u32 || msg == 307u32 || msg == 308u32 {
@@ -516,16 +562,16 @@ unsafe extern "C" fn palette_proc(
             || msg == 308u32
             || (msg == 312u32 && (same_control(lp as *mut c_void, wide_ptr!("Edit")) as i32) != 0);
         let bg: u32 = if (field as i32) != 0 {
-            ui_palette.field
+            ui_colors().field
         } else {
-            ui_palette.chrome
+            ui_colors().chrome
         };
         SetTextColor(
             dc,
             if lp != 0 && IsWindowEnabled(lp as *mut c_void) == 0 {
-                ui_palette.muted
+                ui_colors().muted
             } else {
-                ui_palette.text
+                ui_colors().text
             },
         );
         SetBkColor(dc, bg);
@@ -535,7 +581,7 @@ unsafe extern "C" fn palette_proc(
     if msg == 20u32 {
         let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
-        theme_fill(wp as *mut c_void, &raw mut r, ui_palette.chrome);
+        theme_fill(wp as *mut c_void, &raw mut r, ui_colors().chrome);
         return 1i64;
     }
     if msg == 78u32 {
@@ -549,18 +595,18 @@ unsafe extern "C" fn palette_proc(
                 return 32i64;
             }
             if (*tb).nmcd.dwDrawStage == ((65536 | 1) as u32) {
-                (*tb).clrText = ui_palette.text;
-                (*tb).clrTextHighlight = ui_palette.text;
-                (*tb).clrBtnHighlight = ui_palette.hover;
-                (*tb).clrBtnFace = ui_palette.chrome;
-                (*tb).clrHighlightHotTrack = ui_palette.hover;
+                (*tb).clrText = ui_colors().text;
+                (*tb).clrTextHighlight = ui_colors().text;
+                (*tb).clrBtnHighlight = ui_colors().hover;
+                (*tb).clrBtnFace = ui_colors().chrome;
+                (*tb).clrHighlightHotTrack = ui_colors().hover;
                 return (8388608 | 131072) as i64;
             }
         }
     }
     if msg == 43u32 && lp != 0 {
         let d: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        if (*d).CtlType == 101u32 && (*d).hwndItem != app.tab {
+        if (*d).CtlType == 101u32 && (*d).hwndItem != app().tab.get() {
             let on: bool = ((*d).itemState & 1u32) != 0;
             let mut title: [u16; 256] = [
                 0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -591,14 +637,14 @@ unsafe extern "C" fn palette_proc(
                 (*d).hDC,
                 &raw mut r,
                 if (on as i32) != 0 {
-                    ui_palette.active
+                    ui_colors().active
                 } else {
-                    ui_palette.inactive
+                    ui_colors().inactive
                 },
             );
             let depth: i32 = SaveDC((*d).hDC);
             SetBkMode((*d).hDC, 1);
-            SetTextColor((*d).hDC, ui_palette.text);
+            SetTextColor((*d).hDC, ui_colors().text);
             DrawTextW(
                 (*d).hDC,
                 &raw mut title as *mut u16,
@@ -608,7 +654,7 @@ unsafe extern "C" fn palette_proc(
             );
             if on {
                 r.bottom = r.top + 2;
-                theme_fill((*d).hDC, &raw mut r, ui_palette.accent);
+                theme_fill((*d).hDC, &raw mut r, ui_colors().accent);
             }
             RestoreDC((*d).hDC, depth);
             return 1i64;
@@ -622,15 +668,15 @@ pub unsafe extern "C" fn theme_apply(h: *mut c_void) {
     if h.is_null() {
         return;
     }
-    let mut dark: i32 = ui_palette.dark as i32;
+    let mut dark: i32 = ui_colors().dark as i32;
     DwmSetWindowAttribute(
         h,
         20u32,
         &raw mut dark as *mut c_void,
         (size_of::<i32>() as u32),
     );
-    SetWindowSubclass(h, palette_proc as *mut c_void, 30u64, 0u64);
-    EnumChildWindows(h, include_control as *mut c_void, 0i64);
+    SetWindowSubclass(h, palette_proc, 30u64, 0u64);
+    EnumChildWindows(h, include_control, 0i64);
     RedrawWindow(
         h,
         null_mut::<tagRECT>(),
@@ -656,31 +702,33 @@ pub unsafe extern "C" fn theme_update() {
         cbSize: (size_of::<tagHIGHCONTRASTW>() as u32),
         ..Default::default()
     };
-    high_contrast = (SystemParametersInfoW(
+    let high_contrast = (SystemParametersInfoW(
         66u32,
         (size_of::<tagHIGHCONTRASTW>() as u32),
         &raw mut contrast as *mut c_void,
         0u32,
     ) != 0
         && (contrast.dwFlags & 1u32) != 0);
-    ui_palette = if !high_contrast
+    let mut colors = if !high_contrast
         && (dark_theme(
-            text(app.prefs, c"interfaceTheme".as_ptr().cast_mut()),
+            text(app().prefs.get(), c"interfaceTheme".as_ptr().cast_mut()),
             light == 0u32,
         ) as i32)
             != 0
     {
-        dark_ui
+        DARK_UI
     } else {
-        light_ui
+        LIGHT_UI
     };
     if high_contrast {
-        ui_palette.field = GetSysColor(5);
-        ui_palette.text = GetSysColor(8);
-        ui_palette.chrome = GetSysColor(15);
-        ui_palette.muted = GetSysColor(17);
+        colors.field = GetSysColor(5);
+        colors.text = GetSysColor(8);
+        colors.chrome = GetSysColor(15);
+        colors.muted = GetSysColor(17);
     }
-    theme_apply(app.main);
+    HIGH_CONTRAST.set(high_contrast);
+    set_ui_colors(colors);
+    theme_apply(app().main.get());
 }
 
 #[no_mangle]
@@ -703,10 +751,11 @@ pub unsafe extern "C" fn sash_default(
         return 1i64;
     }
     if msg == 15u32 {
-        let mut ps: tagPAINTSTRUCT = tagPAINTSTRUCT::default();
-        let dc: *mut c_void = BeginPaint(h, &raw mut ps);
-        theme_fill(dc, &raw mut ps.rcPaint, ui_palette.border);
-        EndPaint(h, &raw mut ps);
+        if let Some(paint) = PaintSession::begin(h, msg, wp) {
+            if let Some(mut rect) = paint.update_rect() {
+                theme_fill(paint.dc(), &mut rect, ui_colors().border);
+            }
+        }
         return 0i64;
     }
     return DefSubclassProc(h, msg, wp, lp);
@@ -722,27 +771,33 @@ pub unsafe extern "C" fn dialog_details(title: *mut u16, create: bool) -> *mut J
     }
     let mut root: *mut Json = null_mut::<Json>();
     if (is(
-        app.prefs,
+        app().prefs.get(),
         c"dialogMemory".as_ptr().cast_mut(),
         c"session".as_ptr().cast_mut(),
     ) as i32)
         != 0
         || (is(
-            app.prefs,
+            app().prefs.get(),
             c"dialogMemory".as_ptr().cast_mut(),
             c"never".as_ptr().cast_mut(),
         ) as i32)
             != 0
     {
-        if session.is_null() && (create as i32) != 0 {
-            session = node(OBJECT);
-        }
-        root = session;
+        root = SESSION.with_borrow_mut(|session| {
+            if create {
+                session.get_or_insert_with(json::Owned::empty_object);
+            }
+            session.as_mut().map_or(null_mut(), json::Owned::as_mut_ptr)
+        });
     } else {
         root = if (create as i32) != 0 {
-            ensure(app.prefs, c"dialogPositions".as_ptr().cast_mut(), OBJECT)
+            ensure(
+                app().prefs.get(),
+                c"dialogPositions".as_ptr().cast_mut(),
+                OBJECT,
+            )
         } else {
-            get(app.prefs, c"dialogPositions".as_ptr().cast_mut())
+            get(app().prefs.get(), c"dialogPositions".as_ptr().cast_mut())
         };
     }
     if root.is_null() || (*root).kind != OBJECT {
@@ -770,7 +825,7 @@ pub unsafe extern "C" fn dialog_details(title: *mut u16, create: bool) -> *mut J
 #[no_mangle]
 pub unsafe extern "C" fn dialog_entry(title: *mut u16, create: bool) -> *mut Json {
     return (if (is(
-        app.prefs,
+        app().prefs.get(),
         c"dialogMemory".as_ptr().cast_mut(),
         c"never".as_ptr().cast_mut(),
     ) as i32)
@@ -784,14 +839,13 @@ pub unsafe extern "C" fn dialog_entry(title: *mut u16, create: bool) -> *mut Jso
 
 #[no_mangle]
 pub unsafe extern "C" fn theme_dispose() {
-    drop(session);
-    session = null_mut::<Json>();
+    SESSION.set(None);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn reset_dialog_memory() {
     theme_dispose();
-    unset(app.prefs, c"dialogPositions".as_ptr().cast_mut());
+    unset(app().prefs.get(), c"dialogPositions".as_ptr().cast_mut());
 }
 
 unsafe fn dialog_position(h: *mut c_void, store: bool, chooser: bool) {
@@ -904,173 +958,359 @@ unsafe fn dialog_position(h: *mut c_void, store: bool, chooser: bool) {
     SetWindowPos(h, null_mut::<c_void>(), x, y, w, h0, (4 | 16) as u32);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct NativeDialog {
-    pub proc: DialogProc,
-    pub arg: i64,
-    pub resource: i32,
-}
-unsafe extern "C" fn route_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let property_name: *mut u16 = wide_ptr!("OpenArchitect.NativeDialog");
-    let mut d: *mut NativeDialog = GetPropW(h, property_name) as *mut NativeDialog;
-    if msg == 272u32 {
-        d = lp as *mut NativeDialog;
-        if SetPropW(h, property_name, d as *mut c_void) == 0 {
-            EndDialog(h, -1i32 as i64);
-            return 1i64;
+// DialogBoxParamW is synchronous, but any handler can open another dialog
+// or destroy this one before returning. Only a numeric ticket goes to Windows.
+// The procedure and its original argument stay on the registering thread.
+mod dialogs {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Binding {
+        Pending,
+        Open(*mut c_void),
+        Closed,
+    }
+
+    struct Dialog {
+        ticket: i64,
+        binding: Cell<Binding>,
+        proc: DialogProc,
+        arg: i64,
+        resource: i32,
+    }
+
+    thread_local! {
+        static STACK: RefCell<Vec<Rc<Dialog>>> = const { RefCell::new(Vec::new()) };
+        static LAST: Cell<i64> = const { Cell::new(0) };
+    }
+
+    struct Registration(Rc<Dialog>);
+
+    impl Registration {
+        fn push(proc: DialogProc, arg: i64, resource: i32) -> Option<Self> {
+            let ticket = LAST.get().checked_add(1)?;
+            LAST.set(ticket);
+            let dialog = Rc::new(Dialog {
+                ticket,
+                binding: Cell::new(Binding::Pending),
+                proc,
+                arg,
+                resource,
+            });
+            STACK.with_borrow_mut(|stack| stack.push(dialog.clone()));
+            Some(Self(dialog))
         }
-        let handled: i64 = ((*d).proc)(h, msg, wp, (*d).arg);
-        if IsWindow(h) != 0 {
-            theme_apply(h);
-            if (*d).resource != 204 {
-                dialog_position(h, false, (*d).resource == 206);
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            self.0.binding.set(Binding::Closed);
+            STACK.with_borrow_mut(|stack| stack.retain(|d| !Rc::ptr_eq(d, &self.0)));
+        }
+    }
+
+    // Never hold a borrow of the stack over a system call or client handler.
+    fn lookup(h: *mut c_void, msg: u32, arg: i64) -> Option<Rc<Dialog>> {
+        if h.is_null() {
+            return None;
+        }
+        STACK.with_borrow(|stack| {
+            let target = Binding::Open(h);
+            let current = stack.iter().rev().find(|d| d.binding.get() == target);
+            if msg == 272 {
+                // WM_INITDIALOG
+                let top = stack.last()?;
+                if current.is_some() || top.ticket != arg || top.binding.get() != Binding::Pending {
+                    return None;
+                }
+                top.binding.set(target);
+                return Some(top.clone());
+            }
+            let dialog = current?;
+            if msg == 130 {
+                // WM_NCDESTROY
+                dialog.binding.set(Binding::Closed);
+            }
+            Some(dialog.clone())
+        })
+    }
+
+    unsafe extern "C" fn route_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
+        let Some(d) = lookup(h, msg, lp) else {
+            return 0;
+        };
+        let live = || d.binding.get() == Binding::Open(h);
+        let resizable = d.resource == 206;
+        // SAFETY: the modal host supplies this HWND and message arguments.
+        // The registration is alive for the entire call to native_modal.
+        // Check the specific binding again after synchronous callbacks,
+        // since Windows can immediately reuse the same numeric handle.
+        unsafe {
+            if msg == 272 {
+                let handled = (d.proc)(h, msg, wp, d.arg);
+                if live() && IsWindow(h) != 0 {
+                    theme_apply(h);
+                    if live() && d.resource != 204 {
+                        dialog_position(h, false, resizable);
+                    }
+                }
+                return handled;
+            }
+            if msg == 83 {
+                // WM_HELP
+                let button = if d.resource == 222 { 13 } else { 9 };
+                let help = GetDlgItem(h, button);
+                if !help.is_null() && live() {
+                    SendMessageW(h, 273, button as u64, help as i64);
+                    return 1;
+                }
+            }
+            if msg == 2 && d.resource != 204 {
+                dialog_position(h, true, resizable);
+            }
+            if msg == 130 || live() {
+                (d.proc)(h, msg, wp, lp)
+            } else {
+                0
             }
         }
-        return handled;
     }
-    if d.is_null() {
-        return 0i64;
-    }
-    if msg == 83u32 {
-        let button: i32 = if (*d).resource == 222 { 13 } else { 9 };
-        let help: *mut c_void = GetDlgItem(h, button);
-        if !help.is_null() {
-            SendMessageW(
-                h,
-                273u32,
-                ((((((((button as u64) & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as u64),
-                help as i64,
-            );
-            return 1i64;
+
+    /// # Safety
+    /// Pass valid host handles and a resource ID or terminated name. The
+    /// handler and anything referenced by arg must outlive the modal call.
+    #[no_mangle]
+    pub unsafe extern "C" fn native_dialog(
+        instance: *mut c_void,
+        resource: *mut u16,
+        owner: *mut c_void,
+        proc: DialogProc,
+        arg: i64,
+    ) -> i64 {
+        if !on_editor_thread() {
+            return -1;
+        }
+        let id = u16::try_from(resource as usize).unwrap_or(0);
+        let Some(registration) = Registration::push(proc, arg, id.into()) else {
+            return -1;
+        };
+        // SAFETY: native_modal returns after closing its modal window.
+        unsafe {
+            native_modal(
+                instance,
+                resource,
+                owner,
+                route_dialog,
+                registration.0.ticket,
+            )
         }
     }
-    if msg == 2u32 && (*d).resource != 204 {
-        dialog_position(h, true, (*d).resource == 206);
+
+    #[test]
+    fn nested_dialogs_reject_stale_tickets_and_reused_handles() {
+        let first = std::ptr::dangling_mut::<u8>().cast();
+        let second = std::ptr::dangling_mut::<u16>().cast();
+        let outer = Registration::push(route_dialog, 11, 203).unwrap();
+        let key = outer.0.ticket;
+        assert!(lookup(first, 272, 0).is_none());
+        assert_eq!(lookup(first, 272, key).unwrap().arg, 11);
+        assert!(lookup(first, 272, key).is_none());
+        {
+            let nested = Registration::push(route_dialog, 22, 204).unwrap();
+            let ticket = nested.0.ticket;
+            assert!(lookup(first, 272, ticket).is_none());
+            assert_eq!(lookup(second, 272, ticket).unwrap().arg, 22);
+            assert_eq!(lookup(first, 273, 0).unwrap().arg, 11);
+            let held = lookup(second, 130, 0).unwrap();
+            assert!(held.binding.get() == Binding::Closed);
+            assert!(lookup(second, 273, 0).is_none());
+            assert!(lookup(second, 272, ticket).is_none());
+            let reused = Registration::push(route_dialog, 33, 204).unwrap();
+            assert_eq!(lookup(second, 272, reused.0.ticket).unwrap().arg, 33);
+            assert!(held.binding.get() == Binding::Closed);
+        }
+        assert!(lookup(second, 275, 0).is_none());
+        assert!(std::thread::spawn(
+            || lookup(std::ptr::dangling_mut::<u8>().cast(), 273, 0).is_none()
+        )
+        .join()
+        .unwrap());
+        std::mem::drop(outer);
+        assert!(lookup(first, 273, 0).is_none());
+        assert!(STACK.with_borrow(Vec::is_empty));
     }
-    if msg == 130u32 {
-        RemovePropW(h, property_name);
-    }
-    return ((*d).proc)(h, msg, wp, lp);
+}
+pub use dialogs::native_dialog;
+
+// List views use a writable pointer type for both read and write messages.
+// Insert and set messages only read the string until SendMessageW returns.
+fn list_labels<const N: usize>(labels: [&[u16]; N]) -> Option<[*mut u16; N]> {
+    labels
+        .iter()
+        .all(|s| s.contains(&0))
+        .then(|| labels.map(|s| s.as_ptr().cast_mut()))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn native_dialog(
-    instance: *mut c_void,
-    resource: *mut u16,
-    owner: *mut c_void,
-    proc: DialogProc,
-    arg: i64,
-) -> i64 {
-    let mut d: NativeDialog = NativeDialog {
-        proc: proc,
-        arg: arg,
-        resource: if ((resource as u64) >> 16) == 0u64 {
-            ((((resource as u64) & 65535u64) as u16) as i32)
-        } else {
-            0
-        },
+pub(crate) unsafe fn list_columns<const N: usize>(
+    grid: *mut c_void,
+    titles: [&[u16]; N],
+    weights: [i32; N],
+) {
+    if let Some(labels) = list_labels(titles) {
+        // SAFETY: terminated strings stay alive for the synchronous list messages.
+        unsafe {
+            set_columns(grid, &labels, &weights);
+        }
+    }
+}
+
+pub(crate) unsafe fn insert_report_row<const N: usize>(
+    grid: *mut c_void,
+    cells: [&[u16]; N],
+) -> i32 {
+    let Some(labels) = list_labels(cells) else {
+        return -1;
     };
-    return native_modal(
-        instance,
-        resource,
-        owner,
-        route_dialog as *mut c_void,
-        &raw mut d as i64,
-    );
+    // SAFETY: as for list_columns, the list view copies the strings.
+    unsafe { insert_row(grid, &labels) }
 }
 
+fn column_widths(width: i32, weights: &[i32]) -> Option<impl Iterator<Item = i32> + '_> {
+    let total = weights.iter().try_fold(0i32, |sum, &weight| {
+        if weight < 0 {
+            None
+        } else {
+            sum.checked_add(weight)
+        }
+    })?;
+    if width <= 0 || total == 0 {
+        return None;
+    }
+    let mut used = 0;
+    let mut last = 0;
+    Some(weights.iter().map(move |&weight| {
+        used += weight;
+        let right = MulDiv(width, used, total);
+        let size = right - last;
+        last = right;
+        size
+    }))
+}
+
+/// # Safety
+/// Supply a live list view and n readable entries in both arrays. Titles
+/// must remain valid NUL-terminated strings until the call returns.
 #[no_mangle]
 pub unsafe extern "C" fn fit_report_columns(
     grid: *mut c_void,
-    titles: *mut *mut u16,
-    weights: *mut i32,
+    titles: *const *mut u16,
+    weights: *const i32,
     n: i32,
 ) {
-    let mut r: tagRECT = tagRECT::default();
-    GetClientRect(grid, &raw mut r);
-    let width: i32 = r.right - GetSystemMetricsForDpi(2, window_dpi(grid) as u32) - 2;
-    let mut total: i32 = 0;
-    let mut used: i32 = 0;
-    let mut last: i32 = 0;
-    let existing: i32 = SendMessageW(
-        SendMessageW(grid, (4096 + 31) as u32, 0u64, 0i64) as *mut c_void,
-        (4608 + 0) as u32,
-        0u64,
-        0i64,
-    ) as i32;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            total += *weights.offset(i as isize);
-            i += 1;
-        }
-    }
-    if total <= 0 || width <= 0 {
+    if titles.is_null() || weights.is_null() || n <= 0 {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                used += *weights.offset(i as isize);
-                let right: i32 = MulDiv(width, used, total);
-                let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
-                    mask: (4 | 2) as u32,
-                    cx: right - last,
-                    pszText: *titles.offset(i as isize),
+    // SAFETY: copy both native arrays before any control can send a notification.
+    unsafe {
+        let labels = std::slice::from_raw_parts(titles, n as usize).to_vec();
+        let sizes = std::slice::from_raw_parts(weights, n as usize).to_vec();
+        set_columns(grid, &labels, &sizes);
+    }
+}
+
+unsafe fn set_columns(grid: *mut c_void, titles: &[*mut u16], weights: &[i32]) {
+    if grid.is_null() || titles.len() != weights.len() {
+        return;
+    }
+    let mut client = tagRECT::default();
+    // SAFETY: callers supply a list view. Its header and column messages
+    // consume only local structures and the validated labels.
+    unsafe {
+        if GetClientRect(grid, &mut client) == 0 {
+            return;
+        }
+        let scrollbar = GetSystemMetricsForDpi(2, window_dpi(grid) as u32);
+        let width = client.right.saturating_sub(scrollbar).saturating_sub(2);
+        let Some(widths) = column_widths(width, weights) else {
+            return;
+        };
+        let header = SendMessageW(grid, 4096 + 31, 0, 0) as *mut c_void;
+        let existing = SendMessageW(header, 4608, 0, 0).max(0) as usize;
+        for (i, (&title, width)) in titles.iter().zip(widths).enumerate() {
+            if i < existing {
+                SendMessageW(grid, 4096 + 30, i as u64, i64::from(width as u16));
+            } else {
+                let mut column = tagLVCOLUMNW {
+                    mask: 4 | 2,
+                    cx: width,
+                    pszText: title,
                     ..Default::default()
                 };
-                if i >= existing {
-                    (SendMessageW(grid, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
-                } else {
-                    (SendMessageW(
-                        grid,
-                        (4096 + 30) as u32,
-                        i as u64,
-                        ((((((((col.cx as u64) & 65535u64) as u16) as u32)
-                            | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                            as i32) as u32) as i64),
-                    ) as i32);
-                }
-                last = right;
+                SendMessageW(grid, 4096 + 97, i as u64, &raw mut column as i64);
             }
-            i += 1;
         }
     }
 }
 
+/// # Safety
+/// Supply a live list view and n readable string pointers. The terminated
+/// strings must stay valid through the last synchronous message.
 #[no_mangle]
-pub unsafe extern "C" fn report_row(grid: *mut c_void, cells: *mut *mut u16, n: i32) -> i32 {
-    let mut item: tagLVITEMW = tagLVITEMW {
-        mask: 1u32,
-        iItem: SendMessageW(grid, (4096 + 4) as u32, 0u64, 0i64) as i32,
-        pszText: *cells.offset(0isize),
-        ..Default::default()
+pub unsafe extern "C" fn report_row(grid: *mut c_void, cells: *const *mut u16, n: i32) -> i32 {
+    if cells.is_null() || n <= 0 {
+        return -1;
+    }
+    // SAFETY: snapshot the caller's array before sending any messages.
+    unsafe {
+        let labels = std::slice::from_raw_parts(cells, n as usize).to_vec();
+        insert_row(grid, &labels)
+    }
+}
+
+unsafe fn insert_row(grid: *mut c_void, cells: &[*mut u16]) -> i32 {
+    let Some(&first) = cells.first() else {
+        return -1;
     };
-    let row: i32 = SendMessageW(grid, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32;
-    if row >= 0 {
-        {
-            let mut i: i32 = 1;
-            while i < n {
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = i;
-                    _macro_lvi.pszText = *cells.offset(i as isize);
-                    SendMessageW(
-                        grid,
-                        (4096 + 116) as u32,
-                        row as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                i += 1;
+    if grid.is_null() {
+        return -1;
+    }
+    // SAFETY: the list messages read the local items during the call only.
+    unsafe {
+        let mut item = tagLVITEMW {
+            mask: 1,
+            iItem: SendMessageW(grid, 4096 + 4, 0, 0) as i32,
+            pszText: first,
+            ..Default::default()
+        };
+        let row = SendMessageW(grid, 4096 + 77, 0, &raw mut item as i64) as i32;
+        if row >= 0 {
+            for (i, &text) in cells.iter().enumerate().skip(1) {
+                let mut sub = tagLVITEMW {
+                    iSubItem: i as i32,
+                    pszText: text,
+                    ..Default::default()
+                };
+                SendMessageW(grid, 4096 + 116, row as u64, &raw mut sub as i64);
             }
         }
+        row
     }
-    return row;
+}
+
+#[test]
+fn list_labels_require_terminators_and_columns_share_rounding() {
+    assert!(list_labels([&[1, 0], &[2, 3]]).is_none());
+    assert!(list_labels([&[0], &[2, 0]]).is_some());
+    assert_eq!(
+        column_widths(101, &[1, 1, 1]).unwrap().collect::<Vec<_>>(),
+        [34, 33, 34]
+    );
+    assert!(column_widths(80, &[0, 0]).is_none());
+    assert!(column_widths(80, &[-1, 4]).is_none());
+    assert!(column_widths(80, &[i32::MAX, 1]).is_none());
+    assert!(column_widths(0, &[1, 1]).is_none());
 }
 
 #[no_mangle]
@@ -1161,7 +1401,7 @@ pub unsafe extern "C" fn report_editor(
         },
         h,
         32i64 as *mut c_void,
-        app.instance,
+        app().instance.get(),
         null_mut::<c_void>(),
     );
     if edit.is_null() {
@@ -1177,118 +1417,230 @@ pub unsafe extern "C" fn report_editor(
     return edit;
 }
 
+/// Measure a dialog using anchors that outlive every window message.
+/// The native caller of measure_layout has to provide this lifetime itself.
+pub(crate) unsafe fn dialog_layout(
+    h: *mut c_void,
+    anchors: &'static [DialogAnchor],
+) -> DialogLayout {
+    // SAFETY: static table and a live dialog on the current UI thread.
+    unsafe { measure_layout(h, anchors) }
+}
+
+unsafe fn measure_layout(h: *mut c_void, anchors: &[DialogAnchor]) -> DialogLayout {
+    let mut r = tagRECT::default();
+    let mut layout = DialogLayout::default();
+    let count = anchors.len().min(layout.base.len());
+    // SAFETY: all output rectangles are local. No dialog state is borrowed
+    // while asking Windows for a child window's coordinates.
+    unsafe {
+        GetClientRect(h, &mut r);
+        layout.size = tagSIZE {
+            cx: r.right,
+            cy: r.bottom,
+        };
+        layout.dpi = window_dpi(h);
+        layout.anchors = anchors.as_ptr();
+        layout.count = count as i32;
+        for (anchor, rect) in anchors.iter().zip(&mut layout.base) {
+            GetWindowRect(GetDlgItem(h, anchor.id), rect);
+            MapWindowPoints(null_mut(), h, std::ptr::from_mut(rect).cast(), 2);
+        }
+    }
+    layout
+}
+
+/// # Safety
+/// The caller owns a writable layout and keeps the first min(count, 32)
+/// anchors readable and unchanged until the last size_dialog call.
 #[no_mangle]
 pub unsafe extern "C" fn init_dialog_layout(
     h: *mut c_void,
     layout: *mut DialogLayout,
-    anchors: *mut DialogAnchor,
-    count0: i32,
+    anchors: *const DialogAnchor,
+    count: i32,
 ) {
-    let mut r: tagRECT = tagRECT::default();
-    GetClientRect(h, &raw mut r);
-    (*layout).size = tagSIZE {
-        cx: r.right,
-        cy: r.bottom,
-    };
-    (*layout).dpi = window_dpi(h);
-    (*layout).anchors = anchors;
-    (*layout).count = (if (count0 < ((size_of::<[tagRECT; 32]>() / size_of::<tagRECT>()) as i32)) {
-        count0
+    if layout.is_null() {
+        return;
+    }
+    let count = (count.max(0) as usize).min(DialogLayout::default().base.len());
+    // SAFETY: validated nonempty range under the caller's lifetime contract.
+    let items = if count == 0 || anchors.is_null() {
+        &[][..]
     } else {
-        ((size_of::<[tagRECT; 32]>() / size_of::<tagRECT>()) as i32)
-    });
-    {
-        let mut i: i32 = 0;
-        while i < (*layout).count {
-            {
-                let box_: *mut tagRECT =
-                    (&raw mut (*layout).base as *mut tagRECT).offset(i as isize);
-                GetWindowRect(GetDlgItem(h, (*anchors.offset(i as isize)).id), box_);
-                MapWindowPoints(null_mut::<c_void>(), h, box_ as *mut tagPOINT, 2u32);
-            }
-            i += 1;
-        }
+        unsafe { std::slice::from_raw_parts(anchors, count) }
+    };
+    // SAFETY: write the complete value after all synchronous calls return.
+    unsafe {
+        layout.write(measure_layout(h, items));
     }
 }
 
+fn anchored_rect(
+    mut rect: tagRECT,
+    flags: i32,
+    dpi: i32,
+    base_dpi: i32,
+    dx: i32,
+    dy: i32,
+) -> tagRECT {
+    if dpi != base_dpi {
+        for value in [
+            &mut rect.left,
+            &mut rect.right,
+            &mut rect.top,
+            &mut rect.bottom,
+        ] {
+            *value = MulDiv(*value, dpi, base_dpi);
+        }
+    }
+    if flags & GROW_X != 0 {
+        rect.right = rect.right.saturating_add(dx);
+    }
+    if flags & GROW_Y != 0 {
+        rect.bottom = rect.bottom.saturating_add(dy);
+    }
+    if flags & MOVE_X != 0 {
+        rect.left = rect.left.saturating_add(dx);
+        rect.right = rect.right.saturating_add(dx);
+    }
+    if flags & MOVE_Y != 0 {
+        rect.top = rect.top.saturating_add(dy);
+        rect.bottom = rect.bottom.saturating_add(dy);
+    }
+    rect
+}
+
+/// # Safety
+/// Use an initialized layout and forward an actual message for this dialog.
+/// WM_GETMINMAXINFO supplies a writable MINMAXINFO in lp.
 #[no_mangle]
 pub unsafe extern "C" fn size_dialog(
     h: *mut c_void,
-    layout: *mut DialogLayout,
+    layout: *const DialogLayout,
     msg: u32,
     wp: u64,
     lp: i64,
 ) -> bool {
-    if (*layout).size.cx == 0 || (msg != 36u32 && msg != 5u32) {
+    if layout.is_null() || !matches!(msg, 5 | 36) {
         return false;
     }
-    let dpi: i32 = window_dpi(h);
-    let width: i32 = MulDiv((*layout).size.cx, dpi, (*layout).dpi);
-    let height: i32 = MulDiv((*layout).size.cy, dpi, (*layout).dpi);
-    if msg == 36u32 {
-        let info: *mut tagMINMAXINFO = lp as *mut tagMINMAXINFO;
-        let mut r: tagRECT = tagRECT {
-            left: 0,
-            top: 0,
+    // SAFETY: the host provides a readable layout. Copy it before reentry.
+    unsafe { resize_dialog(h, layout.read(), msg, wp, lp) }
+}
+
+pub(crate) unsafe fn resize_dialog(
+    h: *mut c_void,
+    layout: DialogLayout,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> bool {
+    if !matches!(msg, 5 | 36) || layout.size.cx <= 0 || layout.dpi <= 0 || (msg == 5 && wp == 1) {
+        return false;
+    }
+    let Ok(count) = usize::try_from(layout.count) else {
+        return false;
+    };
+    if count > layout.base.len() || (count != 0 && layout.anchors.is_null()) {
+        return false;
+    }
+    // MoveWindow may send messages that close the dialog or replace its
+    // layout. Finish reading *all* caller-owned data before calling Windows.
+    let mut anchors = [DialogAnchor { id: 0, flags: 0 }; 32];
+    if count > 0 {
+        // SAFETY: init_dialog_layout's table contract, bounded above.
+        anchors[..count]
+            .copy_from_slice(unsafe { std::slice::from_raw_parts(layout.anchors, count) });
+    }
+    // SAFETY: the callback supplies a live dialog and native message arguments.
+    let dpi = unsafe { window_dpi(h) };
+    let width = MulDiv(layout.size.cx, dpi, layout.dpi);
+    let height = MulDiv(layout.size.cy, dpi, layout.dpi);
+    if msg == 36 {
+        if lp == 0 {
+            return false;
+        }
+        let mut r = tagRECT {
             right: width,
             bottom: height,
+            ..Default::default()
         };
-        AdjustWindowRectExForDpi(
-            &raw mut r,
-            GetWindowLongPtrW(h, -16i32) as u32,
-            0,
-            GetWindowLongPtrW(h, -20i32) as u32,
-            dpi as u32,
-        );
-        (*info).ptMinTrackSize = tagPOINT {
-            x: r.right - r.left,
-            y: r.bottom - r.top,
-        };
+        // SAFETY: WM_GETMINMAXINFO owns this pointer until the message returns.
+        unsafe {
+            AdjustWindowRectExForDpi(
+                &mut r,
+                GetWindowLongPtrW(h, -16) as u32,
+                0,
+                GetWindowLongPtrW(h, -20) as u32,
+                dpi as u32,
+            );
+            (*(lp as *mut tagMINMAXINFO)).ptMinTrackSize = tagPOINT {
+                x: r.right.saturating_sub(r.left),
+                y: r.bottom.saturating_sub(r.top),
+            };
+        }
         return true;
     }
-    if wp == 1u64 {
+    let mut client = tagRECT::default();
+    // SAFETY: local output and a window supplied by the dispatching thread.
+    if unsafe { GetClientRect(h, &mut client) } == 0 {
         return false;
     }
-    let mut r: tagRECT = tagRECT::default();
-    GetClientRect(h, &raw mut r);
-    let dx: i32 = r.right - width;
-    let dy: i32 = r.bottom - height;
-    {
-        let mut i: i32 = 0;
-        while i < (*layout).count {
-            {
-                let control: *mut c_void =
-                    GetDlgItem(h, (*(*layout).anchors.offset(i as isize)).id);
-                let mut box_: tagRECT = (*layout).base[i as usize];
-                if (*layout).dpi != dpi {
-                    box_.left = MulDiv(box_.left, dpi, (*layout).dpi);
-                    box_.right = MulDiv(box_.right, dpi, (*layout).dpi);
-                    box_.top = MulDiv(box_.top, dpi, (*layout).dpi);
-                    box_.bottom = MulDiv(box_.bottom, dpi, (*layout).dpi);
-                }
-                let flags: i32 = (*(*layout).anchors.offset(i as isize)).flags;
-                if (flags & GROW_X) != 0 {
-                    box_.right += dx;
-                }
-                if (flags & GROW_Y) != 0 {
-                    box_.bottom += dy;
-                }
-                OffsetRect(
-                    &raw mut box_,
-                    if (flags & MOVE_X) != 0 { dx } else { 0 },
-                    if (flags & MOVE_Y) != 0 { dy } else { 0 },
-                );
+    let dx = client.right.saturating_sub(width);
+    let dy = client.bottom.saturating_sub(height);
+    for (anchor, base) in anchors[..count].iter().zip(layout.base) {
+        let r = anchored_rect(base, anchor.flags, dpi, layout.dpi, dx, dy);
+        // SAFETY: obtain each child immediately before use. No pointers to
+        // the original layout or its owner are used after MoveWindow.
+        unsafe {
+            let child = GetDlgItem(h, anchor.id);
+            if !child.is_null() {
                 MoveWindow(
-                    control,
-                    box_.left,
-                    box_.top,
-                    box_.right - box_.left,
-                    box_.bottom - box_.top,
+                    child,
+                    r.left,
+                    r.top,
+                    r.right.saturating_sub(r.left),
+                    r.bottom.saturating_sub(r.top),
                     1,
                 );
             }
-            i += 1;
         }
     }
-    return true;
+    true
+}
+
+#[test]
+fn anchor_resizing_preserves_dpi_rounding_and_move_flags() {
+    let base = tagRECT {
+        left: -3,
+        top: 7,
+        right: 31,
+        bottom: 42,
+    };
+    let moved = anchored_rect(base, MOVE_X | GROW_Y, 144, 96, 6, -2);
+    assert_eq!(
+        (moved.left, moved.top, moved.right, moved.bottom),
+        (1, 11, 53, 61)
+    );
+    let grown = anchored_rect(base, GROW_X | MOVE_Y, 96, 96, 11, 4);
+    assert_eq!(
+        (grown.left, grown.top, grown.right, grown.bottom),
+        (-3, 11, 42, 46)
+    );
+}
+
+#[test]
+fn invalid_anchor_counts_do_not_dereference_the_table() {
+    let mut layout = DialogLayout {
+        size: tagSIZE { cx: 12, cy: 12 },
+        dpi: 96,
+        ..Default::default()
+    };
+    for count in [-1, 1, 33, i32::MAX] {
+        layout.count = count;
+        // SAFETY: no table is present and the counts must be rejected before
+        // touching the handle or reading any items.
+        assert!(!unsafe { resize_dialog(null_mut(), layout, 5, 0, 0) });
+    }
 }

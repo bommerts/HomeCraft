@@ -1,3 +1,4 @@
+use crate::gl::{self, fixed::*};
 use crate::*;
 // Signed spacing in inches gives hatch direction. Concrete and block use both directions.
 
@@ -471,7 +472,7 @@ unsafe fn indoor(p: *mut Json, faces: *mut Faces, i: i32) -> bool {
     if i < 0 || i >= (*faces).n {
         return false;
     }
-    let k: *mut i8 = room_kind(app.lib, p, (*(*faces).room.offset(i as isize)).tag);
+    let k: *mut i8 = room_kind(scene_library(), p, (*(*faces).room.offset(i as isize)).tag);
     return !(strcmp(k, c"exterior".as_ptr().cast_mut()) == 0)
         && !(strcmp(k, c"porch".as_ptr().cast_mut()) == 0);
 }
@@ -768,7 +769,7 @@ pub unsafe extern "C" fn normalize_wall_types(p: *mut Json, loading: bool, legac
         let builtin: *mut Json = get(
             get(
                 find_id(
-                    get(app.lib.data, c"templates".as_ptr().cast_mut()),
+                    get(scene_library().data, c"templates".as_ptr().cast_mut()),
                     c"blank".as_ptr().cast_mut(),
                 ),
                 c"plan".as_ptr().cast_mut(),
@@ -1003,22 +1004,22 @@ unsafe fn pony_defaults(p: *mut Json, wall: *mut Json, height: f64, glass: bool)
 #[no_mangle]
 pub unsafe extern "C" fn wall_preset(mut tool: i32, variant: i32) -> *mut WallPreset {
     if variant == PONY_WALL || variant == CURVE_PONY {
-        return (&raw mut app.wall_preset as *mut WallPreset).offset(5isize);
+        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(5isize);
     }
     if variant == GLASS_WALL {
-        return (&raw mut app.wall_preset as *mut WallPreset).offset(6isize);
+        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(6isize);
     }
     if variant == GLASS_PONY {
-        return (&raw mut app.wall_preset as *mut WallPreset).offset(7isize);
+        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(7isize);
     }
     if variant == SLAB_FOOTING {
-        return (&raw mut app.wall_preset as *mut WallPreset).offset(8isize);
+        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(8isize);
     }
     if variant == DECK_RAIL {
-        return (&raw mut app.wall_preset as *mut WallPreset).offset(9isize);
+        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(9isize);
     }
     if variant == DRAW_RAILING {
-        return (&raw mut app.wall_preset as *mut WallPreset).offset(10isize);
+        return (app().wall_preset.as_ptr().cast::<WallPreset>()).offset(10isize);
     }
     if variant != 0 && (variant < CURVE_EXT || variant > CURVE_HALF) {
         return null_mut::<WallPreset>();
@@ -1027,7 +1028,7 @@ pub unsafe extern "C" fn wall_preset(mut tool: i32, variant: i32) -> *mut WallPr
         tool = EXTERIOR;
     }
     return (if tool >= EXTERIOR && tool <= FOUNDATION {
-        (&raw mut app.wall_preset as *mut WallPreset).offset((tool - EXTERIOR) as isize)
+        (app().wall_preset.as_ptr().cast::<WallPreset>()).offset((tool - EXTERIOR) as isize)
     } else {
         null_mut::<WallPreset>()
     });
@@ -1440,17 +1441,16 @@ pub unsafe extern "C" fn build_curve(a: V, b: V, through: V, facet: f64, variant
     let mut kind: *mut i8 = null_mut::<i8>();
     let attrs: *mut Json = wall_attributes(tool, variant, &raw mut width, &raw mut kind);
     let curve: *mut Json = put(attrs, c"curve".as_ptr().cast_mut(), node(OBJECT));
-    static mut serial: u32 = 0;
+    static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let mut key: [i8; 80] = [0; 80];
     snprintf(
         &raw mut key as *mut i8,
         size_of::<[i8; 80]>(),
         c"curve-%llu-%u".as_ptr().cast_mut(),
         GetTickCount64(),
-        {
-            serial += 1;
-            serial
-        },
+        SERIAL
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1),
     );
     setstr(curve, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
     setnum(curve, c"cx".as_ptr().cast_mut(), center.x);
@@ -2234,14 +2234,14 @@ pub unsafe extern "C" fn region_rectangle(
 unsafe fn region_position(pixel: V, pos: *mut V) -> bool {
     let mut eye: V3 = V3::default();
     let mut dir: V3 = V3::default();
-    let w: *mut Json = app.region_drag.wall;
+    let w: *mut Json = app().region_drag.get().wall;
     if w.is_null()
         || !(strcmp(entity_group(plan(), w), c"walls".as_ptr().cast_mut()) == 0)
         || !view_ray(pixel, &raw mut eye, &raw mut dir)
     {
         return false;
     }
-    let n: V = app.region_drag.normal;
+    let n: V = app().region_drag.get().normal;
     let origin: V = pt(w, c"a".as_ptr().cast_mut());
     let d: V = v(dir.x, dir.z);
     let e: V = v(eye.x, eye.z);
@@ -2255,7 +2255,7 @@ unsafe fn region_position(pixel: V, pos: *mut V) -> bool {
         return false;
     }
     let s: f64 = dot(sub(add(e, mul(d, travel0)), origin), unit(vec(w)));
-    (*pos) = v(s, (eye.y + dir.y * travel0) - app.region_drag.base);
+    (*pos) = v(s, (eye.y + dir.y * travel0) - app().region_drag.get().base);
     return true;
 }
 
@@ -2327,22 +2327,52 @@ unsafe fn region_start(pixel: V) -> bool {
     if side == 0 || !carries_region(w) || (item_locked(w) as i32) != 0 {
         return false;
     }
-    app.region_drag.wall = w;
-    app.region_drag.normal = mul(perp(unit(vec(w))), side as f64);
-    app.region_drag.base = num(hit.level, c"elevation".as_ptr().cast_mut());
-    if !region_position(pixel, &raw mut app.region_drag.a) {
-        app.region_drag.wall = null_mut::<Json>();
+    {
+        let value = w;
+        app().region_drag.update(|mut state| {
+            state.wall = value;
+            state
+        });
+    };
+    {
+        let value = mul(perp(unit(vec(w))), side as f64);
+        app().region_drag.update(|mut state| {
+            state.normal = value;
+            state
+        });
+    };
+    {
+        let value = num(hit.level, c"elevation".as_ptr().cast_mut());
+        app().region_drag.update(|mut state| {
+            state.base = value;
+            state
+        });
+    };
+    if !region_position(pixel, &raw mut (*app().region_drag.as_ptr()).a) {
+        {
+            let value = null_mut::<Json>();
+            app().region_drag.update(|mut state| {
+                state.wall = value;
+                state
+            });
+        };
         return false;
     }
-    app.region_drag.b = app.region_drag.a;
-    app.start = {
-        let value = pixel;
-        app.end = value;
-        value
+    {
+        let value = app().region_drag.get().a;
+        app().region_drag.update(|mut state| {
+            state.b = value;
+            state
+        });
     };
-    app.drag = 5;
-    if !app.gl.is_null() {
-        SetCapture(app.gl);
+    app().start.set({
+        let value = pixel;
+        app().end.set(value);
+        value
+    });
+    app().drag.set(5);
+    if !app().gl.get().is_null() {
+        SetCapture(app().gl.get());
     }
     return true;
 }
@@ -2350,14 +2380,14 @@ unsafe fn region_start(pixel: V) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn region_pointer(msg: u32, pixel: V) -> bool {
     if msg == 513u32
-        && app.drag == 0
-        && app.click_nav == 0
+        && app().drag.get() == 0
+        && app().click_nav.get() == 0
         && !walker_view()
-        && app.view != FRAME_VIEW
+        && app().view.get() != FRAME_VIEW
     {
         return region_start(pixel);
     }
-    if app.drag != 5 {
+    if app().drag.get() != 5 {
         return false;
     }
     if msg == 516u32 || msg == 31u32 {
@@ -2367,16 +2397,22 @@ pub unsafe extern "C" fn region_pointer(msg: u32, pixel: V) -> bool {
     if msg != 512u32 && msg != 514u32 {
         return true;
     }
-    app.end = pixel;
-    let valid: bool = region_position(pixel, &raw mut app.region_drag.b);
+    app().end.set(pixel);
+    let valid: bool = region_position(pixel, &raw mut (*app().region_drag.as_ptr()).b);
     if msg == 514u32 {
-        let w: *mut Json = app.region_drag.wall;
-        let a: V = app.region_drag.a;
-        let b: V = app.region_drag.b;
-        let n: V = app.region_drag.normal;
-        app.drag = 0;
-        app.region_drag.wall = null_mut::<Json>();
-        if !app.gl.is_null() && GetCapture() == app.gl {
+        let w: *mut Json = app().region_drag.get().wall;
+        let a: V = app().region_drag.get().a;
+        let b: V = app().region_drag.get().b;
+        let n: V = app().region_drag.get().normal;
+        app().drag.set(0);
+        {
+            let value = null_mut::<Json>();
+            app().region_drag.update(|mut state| {
+                state.wall = value;
+                state
+            });
+        };
+        if !app().gl.get().is_null() && GetCapture() == app().gl.get() {
             ReleaseCapture();
         }
         if !valid {
@@ -2384,7 +2420,7 @@ pub unsafe extern "C" fn region_pointer(msg: u32, pixel: V) -> bool {
             return true;
         }
         let mat: *mut i8 = c"stone-ledgestone".as_ptr().cast_mut();
-        if dist(app.start, pixel) <= 4.0f64 {
+        if dist(app().start.get(), pixel) <= 4.0f64 {
             let q: V = add(along(w, a.x), n);
             let before: i32 = count(get(plan(), c"wallRegions".as_ptr().cast_mut()));
             let r: *mut Json = wall_region(w, q, q, true, mat);
@@ -2406,18 +2442,18 @@ pub unsafe extern "C" fn region_pointer(msg: u32, pixel: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn region_preview() {
-    let w: *mut Json = app.region_drag.wall;
+    let w: *mut Json = app().region_drag.get().wall;
     if w.is_null()
         || !(strcmp(entity_group(plan(), w), c"walls".as_ptr().cast_mut()) == 0)
-        || dist(app.start, app.end) <= 4.0f64
+        || dist(app().start.get(), app().end.get()) <= 4.0f64
     {
         return;
     }
-    let a: V = app.region_drag.a;
-    let b: V = app.region_drag.b;
-    let n: V = app.region_drag.normal;
-    let y0: f64 = app.region_drag.base + fmax(0.0f64, fmin(a.y, b.y));
-    let y1: f64 = app.region_drag.base + fmax(a.y, b.y);
+    let a: V = app().region_drag.get().a;
+    let b: V = app().region_drag.get().b;
+    let n: V = app().region_drag.get().normal;
+    let y0: f64 = app().region_drag.get().base + fmax(0.0f64, fmin(a.y, b.y));
+    let y1: f64 = app().region_drag.get().base + fmax(a.y, b.y);
     if y1 <= y0 {
         return;
     }
@@ -2434,7 +2470,7 @@ pub unsafe extern "C" fn region_preview() {
     glDisable(2884u32);
     glEnable(3042u32);
     glBlendFunc(770u32, 771u32);
-    let ink: u32 = drawing_colors(app.prefs).line;
+    let ink: u32 = drawing_colors(app().prefs.get()).line;
     glColor4ub(
         ((ink as u64) & 255u64) as u8,
         (((((ink as u16) as i32) >> 8) as u64) & 255u64) as u8,
@@ -2634,7 +2670,7 @@ unsafe extern "C" fn region_changes(h: *mut c_void, changes: *mut Json, context:
             }
         }
         let area: f64 = wall_region_area(
-            app.lib,
+            scene_library(),
             plan(),
             r,
             &raw mut (*e).faces,
@@ -2753,7 +2789,7 @@ unsafe fn edit_region(o: *mut Json) {
             let mut i: i32 = 0;
             'cycle1: while i < count(levels) {
                 if is(w, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                    edit.profiles = build_wall_profiles(app.lib, p, i, &raw mut edit.faces);
+                    edit.profiles = build_wall_profiles(scene_library(), p, i, &raw mut edit.faces);
                     break 'cycle1;
                 }
                 i += 1;
@@ -4041,8 +4077,11 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                     );
                 }
                 if !is(l, c"role".as_ptr().cast_mut(), c"air".as_ptr().cast_mut()) {
-                    let material0: *mut Json =
-                        material_def(app.lib, plan(), text(l, c"material".as_ptr().cast_mut()));
+                    let material0: *mut Json = material_def(
+                        scene_library(),
+                        plan(),
+                        text(l, c"material".as_ptr().cast_mut()),
+                    );
                     wide(
                         &raw mut buf as *mut u16,
                         ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
@@ -4744,9 +4783,9 @@ unsafe fn preview_layer(dc: *mut c_void, mut r: tagRECT, l: *mut Json, scale: f6
     }
     let mat: *mut i8 = text(l, c"material".as_ptr().cast_mut());
     let air: bool = is(l, c"role".as_ptr().cast_mut(), c"air".as_ptr().cast_mut());
-    let c: u32 = plan_color(app.lib, plan(), mat, 14868438u32);
+    let c: u32 = plan_color(scene_library(), plan(), mat, 14868438u32);
     let fill: u32 = (if (air as i32) != 0 {
-        ui_palette.field
+        ui_colors().field
     } else {
         ((((((c >> 16) as u8) as i32) | ((((((c >> 8) & 255u32) as u8) as u16) as i32) << 8))
             as u32)
@@ -4895,7 +4934,7 @@ unsafe fn preview_bounds(d: *mut TypeEditor, mut r: tagRECT, scale: *mut f64) ->
 unsafe fn draw_type_preview(d: *mut TypeEditor, item: *mut tagDRAWITEMSTRUCT) {
     let dc: *mut c_void = (*item).hDC;
     let mut area: tagRECT = (*item).rcItem;
-    theme_fill(dc, &raw mut area, ui_palette.raised);
+    theme_fill(dc, &raw mut area, ui_colors().raised);
     let mut scale: f64 = 0.0;
     let r: tagRECT = preview_bounds(d, area, &raw mut scale);
     if scale <= 0.0f64 || r.right <= r.left {
@@ -4909,7 +4948,7 @@ unsafe fn draw_type_preview(d: *mut TypeEditor, item: *mut tagDRAWITEMSTRUCT) {
         SendMessageW((*d).list, 49u32, 0u64, 0i64) as *mut c_void,
     );
     SetBkMode(dc, 1);
-    SetTextColor(dc, ui_palette.text);
+    SetTextColor(dc, ui_colors().text);
     let mut top: tagRECT = tagRECT {
         left: r.left,
         top: area.top,
@@ -4973,14 +5012,14 @@ unsafe fn draw_type_preview(d: *mut TypeEditor, item: *mut tagDRAWITEMSTRUCT) {
             i += 1;
         }
     }
-    SetDCBrushColor(dc, ui_palette.accent);
+    SetDCBrushColor(dc, ui_colors().accent);
     if selected0.bottom > selected0.top {
         FrameRect(dc, &raw mut selected0, GetStockObject(18));
         selected0.left -= 4;
         selected0.right = selected0.left + 4;
         FillRect(dc, &raw mut selected0, GetStockObject(18));
     }
-    SetDCPenColor(dc, ui_palette.accent);
+    SetDCPenColor(dc, ui_colors().accent);
     let x: i32 = r.right + 18;
     type_segment(dc, x, r.top, x, r.bottom);
     {
@@ -5000,7 +5039,7 @@ unsafe fn draw_type_preview(d: *mut TypeEditor, item: *mut tagDRAWITEMSTRUCT) {
         right: area.right - 2,
         bottom: r.bottom + 16,
     };
-    SetTextColor(dc, ui_palette.accent);
+    SetTextColor(dc, ui_colors().accent);
     DrawTextW(
         dc,
         &raw mut (*d).original_width as *mut u16,
@@ -5222,22 +5261,17 @@ unsafe fn type_command(d: *mut TypeEditor, cmd: i32) {
 }
 
 unsafe fn type_columns(grid: *mut c_void) {
-    let mut titles: [*mut u16; 7] = [
-        wide_ptr!("Main"),
-        wide_ptr!("Layer"),
-        wide_ptr!("Thickness"),
-        wide_ptr!("Material"),
-        wide_ptr!("Role"),
-        wide_ptr!("Studs"),
-        wide_ptr!("Insulated"),
+    let titles: [&[u16]; 7] = [
+        wide_str!("Main"),
+        wide_str!("Layer"),
+        wide_str!("Thickness"),
+        wide_str!("Material"),
+        wide_str!("Role"),
+        wide_str!("Studs"),
+        wide_str!("Insulated"),
     ];
-    let mut widths: [i32; 7] = [7, 21, 13, 20, 12, 16, 11];
-    fit_report_columns(
-        grid,
-        &raw mut titles as *mut *mut u16,
-        &raw mut widths as *mut i32,
-        ((size_of::<[i32; 7]>() / size_of::<i32>()) as i32),
-    );
+    let widths: [i32; 7] = [7, 21, 13, 20, 12, 16, 11];
+    list_columns(grid, titles, widths);
 }
 
 unsafe extern "C" fn types_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
@@ -5246,7 +5280,7 @@ unsafe extern "C" fn types_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut TypeEditor);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 17] = [
+        static anchors: [DialogAnchor; 17] = [
             DialogAnchor {
                 id: 11,
                 flags: GROW_Y,
@@ -5326,18 +5360,8 @@ unsafe extern "C" fn types_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
         (*d).list = GetDlgItem(h, 11);
         (*d).grid = GetDlgItem(h, 10);
         (*d).filling = true;
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 17]>() / size_of::<DialogAnchor>()) as i32),
-        );
-        SetWindowSubclass(
-            GetDlgItem(h, 30),
-            preview_click as *mut c_void,
-            1u64,
-            d as u64,
-        );
+        (*d).layout = dialog_layout(h, &anchors);
+        SetWindowSubclass(GetDlgItem(h, 30), preview_click, 1u64, d as u64);
         SendDlgItemMessageW(h, 16, 197u32, 380u64, 0i64);
         SendDlgItemMessageW(h, 18, 197u32, 100u64, 0i64);
         {
@@ -5366,7 +5390,7 @@ unsafe extern "C" fn types_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
     if d.is_null() {
         return 0i64;
     }
-    if size_dialog(h, &raw mut (*d).layout, msg, wp, lp) {
+    if resize_dialog(h, (*d).layout, msg, wp, lp) {
         if msg == 5u32 {
             type_columns((*d).grid);
         }
@@ -5486,9 +5510,9 @@ unsafe fn edit_wall_types() {
         }
     }
     if native_dialog(
-        app.instance,
+        app().instance.get(),
         (223u16 as u64) as *mut u16,
-        app.main,
+        app().main.get(),
         types_proc,
         &raw mut d as i64,
     ) == 1i64
@@ -5539,8 +5563,8 @@ unsafe fn edit_wall_types() {
 }
 
 unsafe fn edit_new_wall(reset: bool) {
-    let tool: i32 = app.tool;
-    let variant: i32 = app.variant;
+    let tool: i32 = app().tool.get();
+    let variant: i32 = app().variant.get();
     if variant == DRAW_RAILING {
         edit_railing_preset(reset);
         return;
@@ -5786,9 +5810,9 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
             }
             WALL_REGION => {
                 start_variant(
-                    if app.view == PLAN_VIEW
+                    if app().view.get() == PLAN_VIEW
                         || (walker_view() as i32) != 0
-                        || app.view == FRAME_VIEW
+                        || app().view.get() == FRAME_VIEW
                     {
                         EXTERIOR
                     } else {
@@ -5811,8 +5835,8 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
             }
             POLYGON_ROOM => {
                 let data: *mut Json =
-                    if !get(app.prefs, c"polygonRoom".as_ptr().cast_mut()).is_null() {
-                        copy(get(app.prefs, c"polygonRoom".as_ptr().cast_mut()))
+                    if !get(app().prefs.get(), c"polygonRoom".as_ptr().cast_mut()).is_null() {
+                        copy(get(app().prefs.get(), c"polygonRoom".as_ptr().cast_mut()))
                     } else {
                         node(OBJECT)
                     };
@@ -5859,7 +5883,11 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
                     ..Default::default()
                 };
                 if inspect_settings(&raw mut ui) {
-                    put(app.prefs, c"polygonRoom".as_ptr().cast_mut(), copy(data));
+                    put(
+                        app().prefs.get(),
+                        c"polygonRoom".as_ptr().cast_mut(),
+                        copy(data),
+                    );
                     preferences_save();
                     start_variant(ROOM, cmd, data);
                 } else {
@@ -5877,16 +5905,16 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn wall_draw(a: V, b: V) -> bool {
-    if app.variant >= CURVE_EXT && app.variant <= CURVE_PONY {
-        app.bending = true;
-        app.bend_a = a;
-        app.bend_b = b;
-        app.chain = false;
+    if app().variant.get() >= CURVE_EXT && app().variant.get() <= CURVE_PONY {
+        app().bending.set(true);
+        app().bend_a.set(a);
+        app().bend_b.set(b);
+        app().chain.set(false);
         status();
         redraw();
         return true;
     }
-    if app.variant == WALL_REGION {
+    if app().variant.get() == WALL_REGION {
         let w: *mut Json = region_wall_at(a);
         if !w.is_null() {
             let before: i32 = count(get(plan(), c"wallRegions".as_ptr().cast_mut()));
@@ -5913,14 +5941,17 @@ pub unsafe extern "C" fn wall_draw(a: V, b: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn wall_click(p: V) -> bool {
-    if ((app.bending as i32) != 0 && app.variant >= CURVE_EXT && app.variant <= CURVE_PONY) {
-        let a: V = app.bend_a;
-        let b: V = app.bend_b;
-        app.bending = false;
-        changed(build_curve(a, b, p, 7.5f64, app.variant));
+    if ((app().bending.get() as i32) != 0
+        && app().variant.get() >= CURVE_EXT
+        && app().variant.get() <= CURVE_PONY)
+    {
+        let a: V = app().bend_a.get();
+        let b: V = app().bend_b.get();
+        app().bending.set(false);
+        changed(build_curve(a, b, p, 7.5f64, app().variant.get()));
         return true;
     }
-    if app.variant == WALL_HATCH {
+    if app().variant.get() == WALL_HATCH {
         let w: *mut Json = nearest_wall(p, 18.0f64 / tool_zoom(), null_mut::<Json>());
         if !w.is_null() {
             if (*text(w, c"hatch".as_ptr().cast_mut())) != 0 {
@@ -5937,8 +5968,8 @@ pub unsafe extern "C" fn wall_click(p: V) -> bool {
         }
         return true;
     }
-    if app.variant == POLYGON_ROOM {
-        let o: *mut Json = app.tool_options;
+    if app().variant.get() == POLYGON_ROOM {
+        let o: *mut Json = app().tool_options.get();
         let sides: i32 = clamp(
             number(o, c"sides".as_ptr().cast_mut(), 6.0f64),
             3.0f64,
