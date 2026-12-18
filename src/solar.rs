@@ -1879,7 +1879,7 @@ pub extern "C" fn study_running() -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn study_time() -> *mut Json {
+pub extern "C" fn study_time() -> *mut Json {
     let study = active_study();
     return study.sun();
 }

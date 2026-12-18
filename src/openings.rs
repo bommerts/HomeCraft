@@ -1812,7 +1812,10 @@ pub unsafe extern "C" fn add_opening(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn opening_tool() -> bool {
+pub extern "C" fn opening_tool() -> bool {
+    if !editor_available() {
+        return false;
+    }
     return app().tool.get() == DOOR
         || app().tool.get() == WINDOW_TOOL
         || app().tool.get() == OPENING;

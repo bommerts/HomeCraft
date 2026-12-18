@@ -182,7 +182,7 @@ unsafe fn corners(f: *mut Faces, joint: *mut V) -> Corners {
     return corners_in_range(f, joint, 1.0f64);
 }
 
-unsafe fn click_range() -> f64 {
+fn click_range() -> f64 {
     return fmax(18.0f64, 24.0f64 / fmax(1e-06f64, tool_zoom()));
 }
 

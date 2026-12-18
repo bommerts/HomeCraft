@@ -5882,7 +5882,10 @@ pub unsafe extern "C" fn plane_overhang() -> f64 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn roof_placement() -> bool {
+pub extern "C" fn roof_placement() -> bool {
+    if !editor_available() {
+        return false;
+    }
     return app().variant.get() == DORMER
         || app().variant.get() == FLOAT_DORMER
         || app().variant.get() == SKY_LIGHT

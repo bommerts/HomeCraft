@@ -127,6 +127,22 @@ impl<T: Copy> Drop for CrtVec<T> {
     }
 }
 
+/// Copy initialized elements for a native owner who releases them with free.
+/// Empty arrays are null. Never transfer a Rust Vec to the C allocator.
+pub(crate) fn crt_copy<T: Copy>(items: &[T]) -> *mut T {
+    crt_copy_with_capacity(items, items.len())
+}
+
+pub(crate) fn crt_copy_with_capacity<T: Copy>(items: &[T], capacity: usize) -> *mut T {
+    const { assert!(size_of::<T>() > 0) };
+    if items.is_empty() {
+        return null_mut();
+    }
+    let mut out = CrtVec::with_capacity(capacity.max(items.len()));
+    out.extend(items);
+    out.into_raw().0
+}
+
 /// Copy text to a terminated CRT string. The caller owns the result.
 fn own_bytes(bytes: &[u8]) -> Text {
     let mut text = CrtVec::with_capacity(bytes.len() + 1);
@@ -441,8 +457,11 @@ impl<'a> PlanRef<'a> {
     }
 
     pub(crate) fn number(self, name: &CStr, fallback: f64) -> f64 {
-        self.field(name)
-            .0
+        self.field(name).as_number(fallback)
+    }
+
+    pub(crate) fn as_number(self, fallback: f64) -> f64 {
+        self.0
             .filter(|n| n.kind() == NUMBER)
             .map_or(fallback, |n| n.item().number)
     }
@@ -644,6 +663,13 @@ fn stamp(seed: u64, node: Option<Node>) -> u64 {
 pub(crate) struct Owned(NonNull<Json>);
 
 impl Owned {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > BYTE_LIMIT {
+            return None;
+        }
+        read(bytes)
+    }
+
     pub(crate) fn empty_object() -> Self {
         Self::new(OBJECT)
     }
@@ -1276,7 +1302,7 @@ pub unsafe extern "C" fn parse(s: Text, len: usize) -> Tree {
     if s.is_null() || len > BYTE_LIMIT {
         return null_mut();
     }
-    read(slice::from_raw_parts(s.cast(), len)).map_or(null_mut(), Owned::into_raw)
+    Owned::from_bytes(slice::from_raw_parts(s.cast(), len)).map_or(null_mut(), Owned::into_raw)
 }
 
 // Write straight to a CRT buffer so callers can free it without a copy.

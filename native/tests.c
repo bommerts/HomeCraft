@@ -254,7 +254,11 @@ static int converter_stub(void) {
 }
 static DWORD WINAPI second_editor_thread(void *unused) {
     (void)unused;
-    return bind_editor_thread() ? 1 : 0;
+    if (bind_editor_thread())
+        return 1;
+    // An unregistered thread cannot observe or change the active drawing.
+    return selected(NULL) || camera_placement(SELECT_TOOL) || opening_tool() || cad_drawing() ||
+           note_sketch() || walker_view() || paint_preview() || trace_progress() || shortcut_context();
 }
 
 int main(int argc, char **argv) {

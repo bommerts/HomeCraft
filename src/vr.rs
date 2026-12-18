@@ -929,7 +929,7 @@ unsafe fn poll_hands(vr: &mut Viewer, time: i64, head: V3) {
     }
 }
 
-unsafe fn marker(vr: &Viewer) {
+fn marker(vr: &Viewer) {
     glPushAttrib(((8192 | 4) | 1) as u32);
     glDisable(2896u32);
     glDisable(3553u32);

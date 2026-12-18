@@ -160,7 +160,7 @@ fn draw_vertex(map: Option<&MaterialMap>, pos: V3, normal: V3, triangle: &[V3; 3
     glVertex3d(pos.x, pos.y, pos.z);
 }
 
-unsafe fn selected_key() -> u64 {
+fn selected_key() -> u64 {
     let mut key: u64 = 0u64;
     {
         let mut i: i32 = 0;
@@ -1234,7 +1234,7 @@ unsafe fn frame_box_view(
     return pose;
 }
 
-unsafe fn canvas_aspect() -> f64 {
+fn canvas_aspect() -> f64 {
     return if app().width.get() > 0 && app().height.get() > 0 {
         ((app().width.get() as f64) / (app().height.get() as f64))
     } else {
@@ -2184,7 +2184,7 @@ pub(crate) fn overlay_image(pixels: &mut [u32], w: i32, h: i32, left: i32, botto
     glPopAttrib();
 }
 
-unsafe fn compass_heading(degrees: f64) -> *mut u16 {
+fn compass_heading(degrees: f64) -> *mut u16 {
     const NAMES: [*mut u16; 16] = [
         wide_ptr!("N"),
         wide_ptr!("NNE"),

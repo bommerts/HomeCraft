@@ -1261,7 +1261,7 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
                 *point = world_point(part, &w.v[*id0 as usize]);
             }
             if !dxf.is_null() {
-                ok = dxf_face(dxf, q.as_mut_ptr(), color0);
+                ok = write_triangle(dxf, &q, color0);
                 continue;
             }
             let n: [f32; 3] = w.v[corner[0] as usize].n;

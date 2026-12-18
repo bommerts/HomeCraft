@@ -329,7 +329,7 @@ pub extern "C" fn view_active() -> i32 {
     };
 }
 
-unsafe fn current_index() -> i32 {
+fn current_index() -> i32 {
     let book = BOOK.with(Rc::clone);
     book.tabs
         .get()
@@ -337,7 +337,7 @@ unsafe fn current_index() -> i32 {
         .map_or(-1, |i| i as i32)
 }
 
-unsafe fn recent_3d() -> i32 {
+fn recent_3d() -> i32 {
     let book = BOOK.with(Rc::clone);
     {
         let mut i: i32 = 0;
@@ -355,12 +355,12 @@ unsafe fn recent_3d() -> i32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn view_has_3d() -> bool {
+pub extern "C" fn view_has_3d() -> bool {
     return recent_3d() > 0;
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn recent_camera_pose() -> *mut Json {
+pub extern "C" fn recent_camera_pose() -> *mut Json {
     let book = BOOK.with(Rc::clone);
     let index: i32 = recent_3d();
     return (if index > 0 {
@@ -380,7 +380,10 @@ pub extern "C" fn view_live() -> i32 {
 the walk-through owns movement keys, mouse capture and the floor map. */
 
 #[no_mangle]
-pub unsafe extern "C" fn walker_view() -> bool {
+pub extern "C" fn walker_view() -> bool {
+    if !editor_available() {
+        return false;
+    }
     let book = BOOK.with(Rc::clone);
     return (app().view.get() == WALK_VIEW
         && (book.live.get() < 1
@@ -388,7 +391,7 @@ pub unsafe extern "C" fn walker_view() -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn view_slot(camera: *mut Json) -> i32 {
+pub extern "C" fn view_slot(camera: *mut Json) -> i32 {
     let book = BOOK.with(Rc::clone);
     if !camera.is_null() {
         {
@@ -2638,7 +2641,7 @@ fn find_workspace(kind: i32, editor: *mut c_void) -> i32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn workspace_find(kind: i32) -> *mut c_void {
+pub extern "C" fn workspace_find(kind: i32) -> *mut c_void {
     let book = BOOK.with(Rc::clone);
     let slot: i32 = find_workspace(kind, null_mut::<c_void>());
     return (if slot >= 0 {
@@ -2649,7 +2652,7 @@ pub unsafe extern "C" fn workspace_find(kind: i32) -> *mut c_void {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn workspace_active() -> *mut c_void {
+pub extern "C" fn workspace_active() -> *mut c_void {
     let book = BOOK.with(Rc::clone);
     return book.entries[view_active() as usize].get().editor;
 }

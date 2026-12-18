@@ -70,6 +70,13 @@ pub fn on_editor_thread() -> bool {
     ATTACHED.get()
 }
 
+/// Read-only queries return an empty result off the UI thread. Unit tests
+/// use an independent editor on each test thread.
+#[inline]
+pub(crate) fn editor_available() -> bool {
+    cfg!(test) || on_editor_thread()
+}
+
 #[cfg(not(test))]
 extern "C" {
     #[link_name = "app"]

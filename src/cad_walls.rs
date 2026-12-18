@@ -658,29 +658,17 @@ fn wall_layer(name: &CStr) -> bool {
     contains(b"wall") || contains(b"mur") || contains(b"wand")
 }
 
-struct ImportedLines<'a> {
-    include: &'a [bool],
-    segments: &'a mut Segments,
-}
-
-/// # Safety
-/// `ctx` must be the `ImportedLines` paired with this callback, and `e` a live
-/// element with `n` points.
-unsafe extern "C" fn imported_lines(ctx: *mut c_void, e: *mut ImportElement) -> bool {
-    // SAFETY: the visitor passes its context and one element, both unshared.
-    let (s, e) = unsafe { (&mut *ctx.cast::<ImportedLines>(), &*e) };
-    if e.kind != IMPORT_PATH || e.hatch {
+fn collect_path(
+    segments: &mut Segments,
+    include: &[bool],
+    layer: usize,
+    e: &ImportElement,
+    points: &[V],
+) -> bool {
+    if e.kind != IMPORT_PATH || e.hatch || include.get(layer) != Some(&true) {
         return true;
     }
-    // SAFETY: the element borrows its source from the unchanged drawing.
-    let layer = unsafe { PlanRef::from_raw(e.source) }.num(c"l") as i32;
-    let included = usize::try_from(layer).ok().and_then(|i| s.include.get(i));
-    if included != Some(&true) || e.n <= 0 || e.points.is_null() {
-        return true;
-    }
-    // SAFETY: a path has `n` points which live until this callback returns.
-    let points = unsafe { std::slice::from_raw_parts(e.points, e.n as usize) };
-    s.segments.add_path(points, e.closed)
+    segments.add_path(points, e.closed)
 }
 
 /// # Safety
@@ -729,18 +717,15 @@ unsafe fn imported_segments(imported: *mut Json, options: *mut Json) -> Segments
     if include.is_empty() {
         return segments;
     }
-    let mut lines = ImportedLines {
-        include: &include,
-        segments: &mut segments,
-    };
-    let complete = visit_import(
-        plan(),
-        imported,
-        false,
-        null_mut(),
-        Some(imported_lines),
-        (&raw mut lines).cast(),
-    );
+    let complete = visit_drawing(plan(), imported, false, null_mut(), |shape| {
+        collect_path(
+            &mut segments,
+            &include,
+            shape.source.num(c"l") as usize,
+            shape.element,
+            shape.points,
+        )
+    });
     if !complete {
         segments.too_many = true;
     }
@@ -1592,23 +1577,15 @@ mod tests {
 
     #[test]
     fn imported_paths_follow_their_layer() {
-        let mut points = [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0)];
+        let points = [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0)];
         let mut e = ImportElement {
             kind: IMPORT_PATH,
-            points: points.as_mut_ptr(),
-            n: 3,
             closed: true,
             ..Default::default()
         };
         let visit = |e: &mut ImportElement, include: &[bool]| {
             let mut segments = Segments::default();
-            let mut lines = ImportedLines {
-                include,
-                segments: &mut segments,
-            };
-            // SAFETY: the context and points outlive this call. A missing source
-            // reads as layer zero.
-            assert!(unsafe { imported_lines((&raw mut lines).cast(), e) });
+            assert!(collect_path(&mut segments, include, 0, e, &points));
             segments.lines.len()
         };
         assert_eq!(visit(&mut e, &[true]), 3);

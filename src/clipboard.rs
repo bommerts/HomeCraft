@@ -827,7 +827,7 @@ pub unsafe extern "C" fn copy_selection(cutting: bool) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn object_group_name(index: i32) -> *mut i8 {
+pub extern "C" fn object_group_name(index: i32) -> *mut i8 {
     return (if (index >= 0 && index < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32))
     {
         GROUPS[index as usize]

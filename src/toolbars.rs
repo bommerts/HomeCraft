@@ -496,7 +496,7 @@ unsafe fn config_id() -> *mut i8 {
     };
 }
 
-unsafe fn view_id() -> *mut i8 {
+fn view_id() -> *mut i8 {
     if !workspace_active().is_null() {
         return if workspace_active() == workspace_find(SHEETS) {
             c"layout".as_ptr().cast_mut()
@@ -1379,7 +1379,7 @@ thread_local! {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn edit_toolbar() -> *mut c_void {
+pub extern "C" fn edit_toolbar() -> *mut c_void {
     let editing = EDITING.with(Rc::clone);
     return editing.bar.get();
 }
@@ -1479,7 +1479,7 @@ pub unsafe extern "C" fn edit_context(m: *mut c_void) {
     }
 }
 
-unsafe fn context_button(code: i32) -> *mut EditAction {
+fn context_button(code: i32) -> *mut EditAction {
     let editing = EDITING.with(Rc::clone);
     if (code < EDIT_BASE
         || code >= EDIT_BASE + editing.count.get()
@@ -1822,7 +1822,7 @@ unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
     }
 }
 
-unsafe fn from_id(code: i32) -> *mut ToolButton {
+fn from_id(code: i32) -> *mut ToolButton {
     let bars = BARS.with(Rc::clone);
     if (code < 8700
         || code >= 8700 + ((size_of::<[ToolButton; 160]>() / size_of::<ToolButton>()) as i32))

@@ -593,7 +593,7 @@ unsafe fn preview_update(h: *mut c_void, e: *mut Preview) {
     InvalidateRect(GetDlgItem(h, 10), null_mut::<tagRECT>(), 1);
 }
 
-unsafe fn fit_density(r: tagRECT, b: PaperFrame) -> f64 {
+fn fit_density(r: tagRECT, b: PaperFrame) -> f64 {
     return fmax(
         1.0f64,
         fmin(
@@ -603,7 +603,7 @@ unsafe fn fit_density(r: tagRECT, b: PaperFrame) -> f64 {
     );
 }
 
-unsafe fn fit_rect(r: tagRECT, b: PaperFrame, zoom: f64, offset: V) -> tagRECT {
+fn fit_rect(r: tagRECT, b: PaperFrame, zoom: f64, offset: V) -> tagRECT {
     let w: f64 = (r.right - r.left) as f64;
     let h: f64 = (r.bottom - r.top) as f64;
     let k: f64 = fit_density(r, b) * zoom;
@@ -4891,7 +4891,7 @@ unsafe fn paint_sheet(e: *mut SheetEditor, target: *mut c_void, mut r: tagRECT) 
     sheet_status(e, ok);
 }
 
-unsafe fn held(key: i32) -> bool {
+fn held(key: i32) -> bool {
     return ((GetKeyState(key) as i32) & 32768) != 0;
 }
 

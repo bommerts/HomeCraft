@@ -27,7 +27,7 @@ pub extern "C" fn section_mark_reset() {
     VERTICES.with_borrow_mut(Vec::clear);
 }
 
-unsafe fn scale_y() -> f64 {
+fn scale_y() -> f64 {
     return fmax(
         1e-05f64,
         (app().height.get() as f64) / (1.04f64 * fmax(0.001f64, app().distance.get())),

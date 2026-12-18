@@ -1896,7 +1896,10 @@ unsafe extern "C" fn finish_site(pts: *mut Json) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn site_sketch() -> bool {
+pub extern "C" fn site_sketch() -> bool {
+    if !editor_available() {
+        return false;
+    }
     return app().view.get() == PLAN_VIEW
         && app()
             .sketch_done
@@ -1906,7 +1909,10 @@ pub unsafe extern "C" fn site_sketch() -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn site_closes() -> bool {
+pub extern "C" fn site_closes() -> bool {
+    if !editor_available() {
+        return false;
+    }
     return (app().sketch_closed.get() as i32) != 0
         || app().variant.get() == SITE_PROPERTY
         || app().variant.get() == SITE_FENCE

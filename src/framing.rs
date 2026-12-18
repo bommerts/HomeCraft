@@ -116,7 +116,7 @@ pub unsafe extern "C" fn stock_label(stock: *mut Lumber) -> *mut i8 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stock_depth(depth: f64) -> *mut Lumber {
+pub extern "C" fn stock_depth(depth: f64) -> *mut Lumber {
     let mut best: i32 = 0;
     {
         let mut i: i32 = 0;

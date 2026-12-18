@@ -778,7 +778,7 @@ mod tests {
         pixels[y as usize * 50 * 4..].as_ptr().cast_mut()
     }
 
-    unsafe extern "C" fn no_rows(_: *mut c_void, _: i32, _: i32) -> *mut u8 {
+    extern "C" fn no_rows(_: *mut c_void, _: i32, _: i32) -> *mut u8 {
         null_mut()
     }
 

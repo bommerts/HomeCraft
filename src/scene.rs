@@ -417,24 +417,6 @@ impl<T> Drop for NativeArray<T> {
     }
 }
 
-/// Copies an owned list to the heap for a native caller, with room for
-/// `capacity` items. An empty list gives null.
-///
-/// # Safety
-/// The caller must release a non-null result with `free`.
-unsafe fn export_copy<T: Copy>(items: &[T], capacity: usize) -> *mut T {
-    if items.is_empty() {
-        return null_mut();
-    }
-    let capacity = capacity.max(items.len());
-    // SAFETY: `resize` returns space for `capacity` items and never null.
-    unsafe {
-        let out = resize(null_mut(), size_of::<T>() * capacity).cast::<T>();
-        out.copy_from_nonoverlapping(items.as_ptr(), items.len());
-        out
-    }
-}
-
 /// Corners of a regular polygon, counterclockwise from the X axis.
 fn regular_polygon<const N: usize>(center: V, radius: f64) -> [V; N] {
     std::array::from_fn(|j| {
@@ -5328,7 +5310,7 @@ pub unsafe extern "C" fn measure_rooms(
     }
     drop(below);
     drop(above);
-    export_copy(&measures, measures.len())
+    crt_copy(&measures)
 }
 
 #[no_mangle]
@@ -5396,7 +5378,7 @@ pub unsafe extern "C" fn build_wall_profiles(
         values.len().next_power_of_two().max(64)
     };
     Profiles {
-        items: export_copy(&values, capacity),
+        items: crt_copy_with_capacity(&values, capacity),
         n: values.len() as i32,
         capacity: capacity as i32,
     }
@@ -7483,8 +7465,8 @@ mod geometry_tests {
     fn exported_copies_round_trip() {
         // SAFETY: the copy is owned by the guard and freed once.
         unsafe {
-            assert!(export_copy::<f64>(&[], 64).is_null());
-            let copy = NativeArray::new(export_copy(&[1.0, 2.0, 3.0], 64), 3);
+            assert!(crt_copy_with_capacity::<f64>(&[], 64).is_null());
+            let copy = NativeArray::new(crt_copy_with_capacity(&[1.0, 2.0, 3.0], 64), 3);
             assert_eq!(copy.as_slice(), [1.0, 2.0, 3.0]);
         }
     }

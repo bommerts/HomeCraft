@@ -4359,7 +4359,7 @@ unsafe fn show_type(d: *mut TypeEditor, reset_layer: bool) {
     (*d).filling = false;
 }
 
-unsafe fn nearest_stud(depth: f64) -> i32 {
+fn nearest_stud(depth: f64) -> i32 {
     let mut near0: i32 = 0;
     {
         let mut i: i32 = 1;

@@ -70,7 +70,7 @@ const PANELS: [DocksRecord4; 12] = [
     },
 ];
 #[no_mangle]
-pub unsafe extern "C" fn panel_id(index: i32) -> *mut i8 {
+pub extern "C" fn panel_id(index: i32) -> *mut i8 {
     return (if index >= 0 && index < PANEL_COUNT {
         PANELS[index as usize].id
     } else {
@@ -79,7 +79,7 @@ pub unsafe extern "C" fn panel_id(index: i32) -> *mut i8 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn panel_title(index: i32) -> *mut u16 {
+pub extern "C" fn panel_title(index: i32) -> *mut u16 {
     return (if index >= 0 && index < PANEL_COUNT {
         PANELS[index as usize].title
     } else {

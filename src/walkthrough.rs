@@ -506,23 +506,6 @@ fn highest(surfaces: impl Iterator<Item = f64>, low: f64, high: f64) -> Option<f
         .reduce(f64::max)
 }
 
-/// Copy to an array which `release_route` can free. Empty arrays are null.
-fn crt_array<T: Copy>(items: &[T]) -> *mut T {
-    if items.is_empty() {
-        return null_mut();
-    }
-    // The Windows x64 CRT guarantees 16-byte alignment for this storage.
-    const {
-        assert!(std::mem::align_of::<T>() <= 16 && size_of::<T>() != 0);
-    }
-    // SAFETY: resize returns aligned room for every item, or aborts.
-    unsafe {
-        let p = resize(null_mut(), core::mem::size_of_val(items)).cast::<T>();
-        core::ptr::copy_nonoverlapping(items.as_ptr(), p, items.len());
-        p
-    }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn release_route(r: *mut Route) {
     free((*r).pts as *mut c_void);
@@ -542,9 +525,9 @@ pub unsafe extern "C" fn path_curve(walk: *mut Json, r: *mut Route) -> bool {
     for (key, control) in trace.keys.iter_mut().zip(&trace.controls) {
         key.point = at(list, control.index);
     }
-    (*r).pts = crt_array(&trace.points);
-    (*r).cum = crt_array(&trace.along);
-    (*r).keys = crt_array(&trace.keys);
+    (*r).pts = crt_copy(&trace.points);
+    (*r).cum = crt_copy(&trace.along);
+    (*r).keys = crt_copy(&trace.keys);
     (*r).n = trace.points.len() as i32;
     (*r).controls = trace.keys.len() as i32;
     (*r).length = trace.length;
@@ -589,7 +572,7 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
     }
     let heights = walk_heights(p, walk, route_slice((*r).pts, (*r).n));
     if !heights.is_empty() {
-        (*r).feet = crt_array(&heights);
+        (*r).feet = crt_copy(&heights);
     }
 }
 
@@ -741,7 +724,7 @@ pub unsafe extern "C" fn route_seek(
     });
 }
 
-unsafe fn key_tolerance() -> f64 {
+fn key_tolerance() -> f64 {
     return 12.0f64 / fmax(0.01f64, tool_zoom());
 }
 

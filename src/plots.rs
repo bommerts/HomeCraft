@@ -969,7 +969,7 @@ unsafe fn plot_stamp(o: *mut Json) -> u64 {
     return json_stamp(h, linked_camera(o));
 }
 
-unsafe fn find_plot(stamp: u64) -> Option<Arc<Plot>> {
+fn find_plot(stamp: u64) -> Option<Arc<Plot>> {
     let address = plan() as usize;
     plot_cache().find(address, stamp)
 }

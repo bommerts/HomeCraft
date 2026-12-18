@@ -1203,7 +1203,7 @@ pub unsafe extern "C" fn camera_preview(cmd: i32, a: V, b: V, edge: *mut V) -> *
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn camera_scale() -> f64 {
+pub extern "C" fn camera_scale() -> f64 {
     return fmax(1.2f64, 22.0f64 / (18.0f64 * fmax(0.01f64, tool_zoom())));
 }
 

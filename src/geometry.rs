@@ -57,11 +57,14 @@ unsafe fn input<'a>(p: *const V, n: i32, out: *const V, capacity: i32) -> Cow<'a
     }
 }
 
-/// Copy results to a CRT block. The caller releases it with `free`.
-unsafe fn export<T: Copy>(values: &[T]) -> *mut T {
-    let p = resize(null_mut(), size_of_val(values)).cast::<T>();
-    std::ptr::copy_nonoverlapping(values.as_ptr(), p, values.len());
-    p
+/// The faces ABI uses a non-null edge pointer even for a successful empty result.
+fn export<T: Copy>(values: &[T]) -> *mut T {
+    if values.is_empty() {
+        // SAFETY: a new allocation with no elements is only used as a sentinel.
+        unsafe { resize(null_mut(), 1).cast() }
+    } else {
+        crt_copy(values)
+    }
 }
 
 /// Borrow the children of a node. The list must not grow or shrink meanwhile.

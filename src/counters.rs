@@ -142,19 +142,6 @@ impl Drop for Runs {
     }
 }
 
-/// Copy results to a CRT block, or null when there are none.
-fn crt_copy<T: Copy>(items: &[T]) -> *mut T {
-    if items.is_empty() {
-        return null_mut();
-    }
-    // SAFETY: `resize` returns enough space for the whole slice, or aborts.
-    unsafe {
-        let p = resize(null_mut(), size_of_val(items)).cast::<T>();
-        std::ptr::copy_nonoverlapping(items.as_ptr(), p, items.len());
-        p
-    }
-}
-
 /// The lookups only read their key, though the C interface takes it as mutable.
 const fn key(name: &CStr) -> *mut i8 {
     name.as_ptr().cast_mut()

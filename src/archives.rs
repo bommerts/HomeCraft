@@ -583,12 +583,7 @@ fn scale(value: i32, dpi: i32, base: i32) -> i32 {
 // Preserve the requested size across scale changes, while fitting the window
 // on the available work area when the original display is no longer present.
 #[no_mangle]
-pub unsafe extern "C" fn desktop_bounds(
-    saved: tagRECT,
-    old_dpi: i32,
-    dpi: i32,
-    work: tagRECT,
-) -> tagRECT {
+pub extern "C" fn desktop_bounds(saved: tagRECT, old_dpi: i32, dpi: i32, work: tagRECT) -> tagRECT {
     let w = scale(saved.right - saved.left, dpi, old_dpi)
         .max(scale(MIN_DESKTOP_WIDTH, dpi, 96))
         .min(work.right - work.left);
@@ -643,7 +638,7 @@ fn archive_folder() -> Option<Wide> {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn archive_root() -> *mut u16 {
+pub extern "C" fn archive_root() -> *mut u16 {
     ROOT.as_ptr().cast::<u16>().cast_mut()
 }
 
@@ -1282,7 +1277,7 @@ fn recovery_rows(found: &[Recovery]) -> Tree {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn recovery_list() -> *mut Json {
+pub extern "C" fn recovery_list() -> *mut Json {
     recovery_rows(&closed_recoveries()).into_raw()
 }
 

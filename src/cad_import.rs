@@ -522,24 +522,16 @@ pub unsafe extern "C" fn import_layers(p: *mut Json) -> *mut Json {
     result
 }
 
-/// Entry `i` of a list of coordinates, limited to a safe range. Zero when absent.
-///
-/// # Safety
-/// `values` must be null or a live list.
-unsafe fn numeric(values: *mut Json, i: i32) -> f64 {
-    // SAFETY: `at` checks the index, and children of a live list are live.
-    match unsafe { at(values, i).as_ref() } {
-        Some(value) if value.kind == NUMBER => clamp(value.number, -1e10, 1e10),
-        _ => 0.0,
-    }
+fn numeric(values: PlanRef<'_>, i: i32) -> f64 {
+    clamp(values.at(i).as_number(0.0), -1e10, 1e10)
 }
 
 /// How one layer of an import is drawn. The pointers borrow the plan.
 #[derive(Copy, Clone)]
-struct CadDisplay {
-    name: *mut i8,
-    mapped: *mut i8,
-    dash: *mut i8,
+struct CadDisplay<'a> {
+    name: &'a CStr,
+    mapped: &'a CStr,
+    dash: &'a CStr,
     rgb: u32,
     weight: f64,
     on: bool,
@@ -561,34 +553,106 @@ pub unsafe extern "C" fn visit_import(
     visit: Option<ImportVisitor>,
     ctx: *mut c_void,
 ) -> bool {
+    let Some(visit) = visit else {
+        return true;
+    };
+    // SAFETY: the host supplies live inputs and borrows the element and
+    // its points read-only, only for the duration of each callback.
+    unsafe {
+        visit_drawing(p, imp, displayed, remaining, |shape| {
+            let mut element = *shape.element;
+            visit(ctx, &mut element)
+        })
+    }
+}
+
+/// The display and exporter use identical horizontal and vertical alignment.
+pub(crate) fn cad_alignment(source: PlanRef<'_>) -> (u32, i32) {
+    let align = match source.text(c"ha").to_bytes() {
+        b"c" => 6,
+        b"r" => 2,
+        _ => 0,
+    };
+    let base = match source.text(c"va").to_bytes() {
+        b"t" => 2,
+        b"m" => 1,
+        _ => 0,
+    };
+    (align, base)
+}
+
+/// Split CR, LF and CRLF consistently. The display buffer holds 1023 bytes
+/// and a terminator. Do not split a multibyte character at that boundary.
+pub(crate) fn label_lines(label: &CStr) -> impl Iterator<Item = &[u8]> {
+    let mut text = label.to_bytes();
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let end = text
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))
+            .unwrap_or(text.len());
+        let (line, rest) = text.split_at(end);
+        let rest = rest.strip_prefix(b"\r").unwrap_or(rest);
+        text = rest.strip_prefix(b"\n").unwrap_or(rest);
+        let mut bytes = end.min(1023);
+        while bytes > 0 && line.get(bytes).is_some_and(|&b| b & 0xc0 == 0x80) {
+            bytes -= 1;
+        }
+        Some(&line[..bytes])
+    })
+    .take(512)
+}
+
+/// The vertex buffer is reused between visits, so it cannot escape the callback.
+pub(crate) struct ImportedShape<'a> {
+    pub(crate) element: &'a ImportElement,
+    pub(crate) points: &'a [V],
+    pub(crate) source: PlanRef<'a>,
+    pub(crate) owner: PlanRef<'a>,
+    pub(crate) layer: &'a CStr,
+    pub(crate) mapped: &'a CStr,
+    pub(crate) dash: &'a CStr,
+}
+
+/// # Safety
+/// The plan, import and budget have the same requirements as visit_import.
+/// The callback must leave the import and its drawing data unchanged.
+pub(crate) unsafe fn visit_drawing(
+    p: *mut Json,
+    imp: *mut Json,
+    displayed: bool,
+    remaining: *mut i32,
+    mut visit: impl FnMut(ImportedShape<'_>) -> bool,
+) -> bool {
     let d: *mut Json = cad_source_data(p, imp);
     let layers: *mut Json = get(d, c"layers".as_ptr().cast_mut());
     let shapes: *mut Json = get(d, c"shapes".as_ptr().cast_mut());
     if count(layers) == 0 || count(shapes) == 0 {
         return true;
     }
-    let Some(visit) = visit else {
-        return true;
-    };
     // SAFETY: the visitor leaves the import and its data alone, so both views stay
     // valid. There is no view of the whole plan, which the visitor may add to.
     let (imported, data) = (PlanRef::from_raw(imp), PlanRef::from_raw(d));
-    let override_: *mut i8 = object_layer(p, imp, c"".as_ptr().cast_mut());
+    // SAFETY: the mapping is borrowed from the live import or static text.
+    let override_ = CStr::from_ptr(object_layer(p, imp, c"".as_ptr().cast_mut()));
     let mut styles: Vec<CadDisplay> = Vec::with_capacity(count(layers) as usize);
     for l in data.field(c"layers").children() {
         let name = l.text(c"name");
-        let mapped = if *override_ != 0 {
+        let mapped = if !override_.is_empty() {
             override_
         } else {
-            mapped_layer(imported, name).as_ptr().cast_mut()
+            mapped_layer(imported, name)
         };
         styles.push(CadDisplay {
-            name: name.as_ptr().cast_mut(),
+            name,
             mapped,
-            dash: l.text(c"dash").as_ptr().cast_mut(),
+            dash: l.text(c"dash"),
             rgb: parse_color(l.text(c"color").to_bytes(), true).unwrap_or(2039583),
             weight: l.number(c"lw", -1.0),
-            on: !displayed || (!layer_hidden(imported, name) && visible(p, mapped, false)),
+            on: !displayed
+                || (!layer_hidden(imported, name) && visible(p, mapped.as_ptr().cast_mut(), false)),
         });
     }
     let rot = imported.num(c"rotation");
@@ -612,16 +676,17 @@ pub unsafe extern "C" fn visit_import(
             return false;
         }
         let set = |name: &CStr| s.num(name) == 1.0 || s.flag(name);
+        let dash = if s.field(c"dash").is_null() {
+            l.dash
+        } else {
+            s.text(c"dash")
+        };
         let mut e = ImportElement {
             source,
             owner: imp,
-            layer: l.name,
-            mapped: l.mapped,
-            dash: if s.field(c"dash").is_null() {
-                l.dash
-            } else {
-                s.text(c"dash").as_ptr().cast_mut()
-            },
+            layer: l.name.as_ptr().cast_mut(),
+            mapped: l.mapped.as_ptr().cast_mut(),
+            dash: dash.as_ptr().cast_mut(),
             color: parse_color(s.text(c"c").to_bytes(), true).unwrap_or(l.rgb),
             weight: s.number(c"lw", l.weight),
             fill: set(c"fill"),
@@ -630,10 +695,10 @@ pub unsafe extern "C" fn visit_import(
         };
         let kind = s.text(c"t").to_bytes();
         if kind == b"pl" {
-            let a = get(source, c"p".as_ptr().cast_mut());
-            let h = get(source, c"h".as_ptr().cast_mut());
+            let a = s.field(c"p");
+            let h = s.field(c"h");
             e.kind = IMPORT_PATH;
-            e.n = count(a) / 2;
+            e.n = a.count() / 2;
             if e.n < 2 {
                 continue;
             }
@@ -645,7 +710,7 @@ pub unsafe extern "C" fn visit_import(
                 )
             }));
             e.points = points.as_mut_ptr();
-            e.hatch = !e.fill && count(h) >= 2;
+            e.hatch = !e.fill && h.count() >= 2;
             if e.hatch {
                 e.angle = rot - (sign * numeric(h, 0) * 3.141592653589793) / 180.0;
                 e.spacing = fmax(0.01, scale * numeric(h, 1));
@@ -690,7 +755,15 @@ pub unsafe extern "C" fn visit_import(
         if !remaining.is_null() {
             *remaining -= 1;
         }
-        if !visit(ctx, &raw mut e) {
+        if !visit(ImportedShape {
+            element: &e,
+            points: &points[..e.n as usize],
+            source: s,
+            owner: imported,
+            layer: l.name,
+            mapped: l.mapped,
+            dash,
+        }) {
             return false;
         }
     }
@@ -2007,4 +2080,16 @@ mod tests {
         assert!(!complete);
         assert_eq!(rows.len(), 1);
     }
+}
+
+#[test]
+fn imported_labels_keep_empty_lines_and_whole_characters() {
+    let lines: Vec<_> = label_lines(c"a\r\nb\rc\n\nd\n").collect();
+    assert_eq!(lines, [b"a".as_slice(), b"b", b"c", b"", b"d"]);
+    let label = CString::new(format!("{}é\nz", "x".repeat(1022))).unwrap();
+    let lines: Vec<_> = label_lines(&label).collect();
+    assert_eq!(lines[0].len(), 1022);
+    assert_eq!(lines[1], b"z");
+    let long = CString::new("x\n".repeat(513)).unwrap();
+    assert_eq!(label_lines(&long).count(), 512);
 }

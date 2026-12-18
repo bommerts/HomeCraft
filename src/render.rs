@@ -2447,7 +2447,7 @@ fn show_preview(image: &PreviewImage) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tracing_view() -> bool {
+pub extern "C" fn tracing_view() -> bool {
     lock(&LIVE).preview.is_some()
 }
 
@@ -2472,7 +2472,10 @@ unsafe fn preview_key(o: *mut Json, camera: *mut Json) -> u64 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn trace_progress() -> i32 {
+pub extern "C" fn trace_progress() -> i32 {
+    if !editor_available() {
+        return 0;
+    }
     match live_image() {
         Some(image) if app().view.get() == image.view && app().level.get() == image.level => {
             image.published()

@@ -1382,7 +1382,10 @@ fn allowed(a: PlanRef<'_>, view: i32) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn shortcut_context() -> i32 {
+pub extern "C" fn shortcut_context() -> i32 {
+    if !editor_available() {
+        return 0;
+    }
     let editor: *mut c_void = workspace_active();
     if !editor.is_null() {
         return if editor == workspace_find(SHEETS) {
@@ -1553,7 +1556,7 @@ pub extern "C" fn gesture_key(key: i32, ctrl: bool, alt: bool) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn alt_graph() -> bool {
+pub extern "C" fn alt_graph() -> bool {
     return ((GetKeyState(17) as i32) < 0 && (GetKeyState(165) as i32) < 0);
 }
 
@@ -2892,6 +2895,9 @@ unsafe fn tool_choice() -> ToolChoice {
 
 #[no_mangle]
 pub extern "C" fn reset_tool_history() {
+    if !editor_available() {
+        return;
+    }
     TOOL_HISTORY.set(ToolHistory::default());
     app().have_click.set(false);
 }

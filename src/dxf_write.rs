@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::CStr;
 /* Keep the entity section on disk until the layer table and extents are known.
 Closing the handle removes the spool, including on a failed export. */
 
@@ -349,7 +350,7 @@ pub unsafe extern "C" fn dxf_centerlines(w: *mut DxfWriter) -> bool {
     return !w.is_null() && ((*w).centerlines as i32) != 0;
 }
 
-unsafe fn weight_code(px: f64) -> i32 {
+fn weight_code(px: f64) -> i32 {
     const values: &[i32; 24] = &[
         0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158,
         200, 211,
@@ -472,15 +473,17 @@ fn degrees_of(rad: f64) -> f64 {
 
 unsafe fn hatch(
     w: *mut DxfWriter,
-    q: *mut V,
-    n: i32,
+    points: &[V],
     ink: u32,
     angle: f64,
     mut spacing: f64,
     crossed: bool,
     circle: bool,
 ) {
-    let patterned: bool = spacing > 0.0f64;
+    let Ok(n) = i32::try_from(points.len()) else {
+        return;
+    };
+    let patterned = spacing > 0.0;
     if (n < 2
         || (if (patterned as i32) != 0 {
             (!(*w).patterns as i32)
@@ -500,19 +503,13 @@ unsafe fn hatch(
     }
     let f: *mut c_void = (*w).file;
     fprintf(f, c"100\nAcDbHatch\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0\n230\n1\n2\n%s\n70\n%d\n71\n0\n91\n1\n92\n3\n72\n%d\n73\n1\n93\n%d\n".as_ptr().cast_mut(),  if  (patterned as i32) != 0  { c"_USER".as_ptr().cast_mut() } else { c"SOLID".as_ptr().cast_mut() } ,  !patterned as i32 ,  circle as i32 , n);
-    let mut sum: V = V::default();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                write_xy(w, 0, *q.offset(i as isize), false);
-                if circle {
-                    fputs(c"42\n1\n".as_ptr().cast_mut(), f);
-                }
-                sum = add(sum, *q.offset(i as isize));
-            }
-            i += 1;
+    let mut sum = V::default();
+    for &p in points {
+        write_xy(w, 0, p, false);
+        if circle {
+            fputs(c"42\n1\n".as_ptr().cast_mut(), f);
         }
+        sum = add(sum, p);
     }
     fprintf(
         f,
@@ -554,25 +551,53 @@ unsafe fn hatch(
     write_xy(w, 0, mul(sum, 1.0f64 / (n as f64)), false);
 }
 
+/// # Safety
+/// The input is null or contains n initialized, read-only points for the call.
+unsafe fn native_points<'a>(p: *const V, n: i32) -> &'a [V] {
+    if n <= 0 || p.is_null() {
+        return &[];
+    }
+    // SAFETY: the host keeps all n points live until export returns.
+    unsafe { std::slice::from_raw_parts(p, n as usize) }
+}
+
+/// # Safety
+/// The writer is null or a live export. The caller supplies n readable points.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_pattern(
     w: *mut DxfWriter,
-    p: *mut V,
+    p: *const V,
     n: i32,
     ink: u32,
     angle: f64,
     spacing: f64,
     crossed: bool,
 ) {
-    if spacing > 0.0f64 && n >= 3 {
-        hatch(w, p, n, ink, angle, spacing, crossed, false);
+    if !w.is_null() {
+        // SAFETY: the points are borrowed only while the writer consumes them.
+        unsafe { write_pattern(w, native_points(p, n), ink, angle, spacing, crossed) };
     }
 }
 
+pub(crate) unsafe fn write_pattern(
+    w: *mut DxfWriter,
+    points: &[V],
+    ink: u32,
+    angle: f64,
+    spacing: f64,
+    crossed: bool,
+) {
+    if spacing > 0.0 && points.len() >= 3 {
+        hatch(w, points, ink, angle, spacing, crossed, false);
+    }
+}
+
+/// # Safety
+/// The writer is null or a live export. The caller supplies n readable points.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_path(
     w: *mut DxfWriter,
-    p: *mut V,
+    p: *const V,
     n: i32,
     closed: bool,
     stroke: u32,
@@ -580,11 +605,29 @@ pub unsafe extern "C" fn dxf_path(
     width: f64,
     dash: i32,
 ) {
+    if !w.is_null() {
+        // SAFETY: the points are borrowed only while the writer consumes them.
+        unsafe { write_dxf_path(w, native_points(p, n), closed, stroke, fill, width, dash) };
+    }
+}
+
+pub(crate) unsafe fn write_dxf_path(
+    w: *mut DxfWriter,
+    points: &[V],
+    closed: bool,
+    stroke: u32,
+    fill: u32,
+    width: f64,
+    dash: i32,
+) {
+    let Ok(n) = i32::try_from(points.len()) else {
+        return;
+    };
     if !dxf_ready(w) || n < 2 {
         return;
     }
     if (closed as i32) != 0 && n >= 3 && fill != 4294967295u32 {
-        hatch(w, p, n, fill, 0.0f64, 0.0f64, false, false);
+        hatch(w, points, fill, 0.0f64, 0.0f64, false, false);
     }
     if stroke == 4294967295u32 && fill == 4294967295u32 {
         return;
@@ -608,8 +651,8 @@ pub unsafe extern "C" fn dxf_path(
     }
     if line {
         fputs(c"100\nAcDbLine\n".as_ptr().cast_mut(), (*w).file);
-        write_xy(w, 0, *p.offset(0isize), true);
-        write_xy(w, 1, *p.offset(1isize), true);
+        write_xy(w, 0, points[0], true);
+        write_xy(w, 1, points[1], true);
     } else {
         fprintf(
             (*w).file,
@@ -619,12 +662,8 @@ pub unsafe extern "C" fn dxf_path(
             n,
             closed as i32,
         );
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                write_xy(w, 0, *p.offset(i as isize), false);
-                i += 1;
-            }
+        for &point in points {
+            write_xy(w, 0, point, false);
         }
     }
 }
@@ -650,16 +689,7 @@ pub unsafe extern "C" fn dxf_circle(
     let full: bool = fabs(sweep) >= 2.0f64 * 3.141592653589793f64 - 1e-06f64;
     if (full as i32) != 0 && fill != 4294967295u32 {
         let mut q: [V; 2] = [sub(c, v(radius, 0.0f64)), add(c, v(radius, 0.0f64))];
-        hatch(
-            w,
-            &raw mut q as *mut V,
-            2,
-            fill,
-            0.0f64,
-            0.0f64,
-            false,
-            true,
-        );
+        hatch(w, &q, fill, 0.0f64, 0.0f64, false, true);
     }
     let outline: bool = ink == 4294967295u32;
     if ((outline as i32) != 0 && fill == 4294967295u32)
@@ -727,29 +757,22 @@ unsafe fn spot(w: *mut DxfWriter, pos: V, ink: u32) {
     }
 }
 
-unsafe fn stroke_code(style: *mut i8) -> i32 {
-    if style.is_null() {
-        return 0;
+pub(crate) fn cad_stroke(style: &CStr) -> i32 {
+    match style.to_bytes() {
+        b"dashed" => 1,
+        b"dot" => 2,
+        b"center" => 3,
+        b"hidden" => 4,
+        _ => 0,
     }
-    return if strcmp(style, c"dashed".as_ptr().cast_mut()) == 0 {
-        1
+}
+
+fn stroke_code(style: &CStr) -> i32 {
+    if style == c"dotted" {
+        2
     } else {
-        (if strcmp(style, c"dot".as_ptr().cast_mut()) == 0
-            || strcmp(style, c"dotted".as_ptr().cast_mut()) == 0
-        {
-            2
-        } else {
-            (if strcmp(style, c"center".as_ptr().cast_mut()) == 0 {
-                3
-            } else {
-                (if strcmp(style, c"hidden".as_ptr().cast_mut()) == 0 {
-                    4
-                } else {
-                    0
-                })
-            })
-        })
-    };
+        cad_stroke(style)
+    }
 }
 
 #[no_mangle]
@@ -765,7 +788,7 @@ pub unsafe extern "C" fn dxf_shape(w: *mut DxfWriter, o: *mut Json) -> bool {
     } else {
         4294967295u32
     };
-    let dash: i32 = stroke_code(text(o, c"dash".as_ptr().cast_mut()));
+    let dash: i32 = stroke_code(PlanRef::from_raw(o).text(c"dash"));
     let weight: f64 = number(o, c"weight".as_ptr().cast_mut(), 1.0f64);
     if is(o, c"kind".as_ptr().cast_mut(), c"point".as_ptr().cast_mut()) {
         spot(w, c, ink);
@@ -831,9 +854,8 @@ pub unsafe extern "C" fn dxf_shape(w: *mut DxfWriter, o: *mut Json) -> bool {
                 }),
         );
         if fill != 4294967295u32 && ((*w).fills as i32) != 0 {
-            let path: CadPath = cad_path(o, 128);
-            hatch(w, path.p, path.n, fill, 0.0f64, 0.0f64, false, false);
-            free(path.p as *mut c_void);
+            let path = cad_polyline(PlanRef::from_raw(o), 128);
+            hatch(w, &path.points, fill, 0.0, 0.0, false, false);
         }
         if !begin(
             w,
@@ -1086,126 +1108,115 @@ pub unsafe extern "C" fn dxf_caption(
     free(encoded as *mut c_void);
 }
 
+/// # Safety
+/// The writer must be a live export. The element and its non-null text,
+/// trees and vertex array remain readable for the call.
 #[no_mangle]
-pub unsafe extern "C" fn dxf_primitive(w: *mut DxfWriter, e: *mut ImportElement) -> bool {
-    dxf_layer(w, (*e).layer, true);
-    let dash: i32 = stroke_code((*e).dash);
-    let width: f64 = if (*e).weight < 0.0f64 {
-        0.75f64
-    } else {
-        ((*e).weight / 25.0f64)
-    };
-    let ink: u32 = from_rgb(
-        if (flag((*e).owner, c"mono".as_ptr().cast_mut()) as i32) != 0 {
-            cad_paper_color((*e).color, (*e).fill, true)
-        } else {
-            (*e).color
-        },
-    );
-    let stroke: u32 = if ((*e).fill as i32) != 0 {
-        4294967295u32
-    } else {
-        ink
-    };
-    let fill: u32 = if ((*e).fill as i32) != 0 {
-        ink
-    } else {
-        4294967295u32
-    };
-    if (*e).kind == IMPORT_PATH {
-        if (*e).hatch {
-            dxf_pattern(w, (*e).points, (*e).n, ink, (*e).angle, (*e).spacing, false);
-        } else {
-            dxf_path(
-                w,
-                (*e).points,
-                (*e).n,
-                ((*e).closed as i32) != 0 || ((*e).fill as i32) != 0,
-                stroke,
-                fill,
-                width,
-                if ((*e).fill as i32) != 0 { 0 } else { dash },
-            );
-        }
-    } else if (*e).kind == IMPORT_CIRCLE || (*e).kind == IMPORT_ARC {
-        dxf_circle(
-            w,
-            (*e).anchor,
-            (*e).radius,
-            (*e).angle,
-            if (*e).kind == IMPORT_CIRCLE {
-                (2.0f64 * 3.141592653589793f64)
+pub unsafe extern "C" fn dxf_primitive(w: *mut DxfWriter, e: *const ImportElement) -> bool {
+    if w.is_null() || e.is_null() {
+        return false;
+    }
+    // SAFETY: all borrowed fields are read synchronously and none are retained.
+    unsafe {
+        let e = &*e;
+        let shape = ImportedShape {
+            element: e,
+            points: if e.kind == IMPORT_PATH {
+                native_points(e.points, e.n)
             } else {
-                (*e).sweep
+                &[]
             },
+            source: PlanRef::from_raw(e.source),
+            owner: PlanRef::from_raw(e.owner),
+            layer: if e.layer.is_null() {
+                c""
+            } else {
+                CStr::from_ptr(e.layer)
+            },
+            dash: if e.dash.is_null() {
+                c""
+            } else {
+                CStr::from_ptr(e.dash)
+            },
+            mapped: c"",
+        };
+        write_primitive(w, shape)
+    }
+}
+
+pub(crate) unsafe fn write_primitive(w: *mut DxfWriter, shape: ImportedShape<'_>) -> bool {
+    let e = shape.element;
+    dxf_layer(w, shape.layer.as_ptr().cast_mut(), true);
+    let dash = stroke_code(shape.dash);
+    let width = if e.weight < 0.0 {
+        0.75
+    } else {
+        e.weight / 25.0
+    };
+    let ink = from_rgb(if shape.owner.flag(c"mono") {
+        cad_paper_color(e.color, e.fill, true)
+    } else {
+        e.color
+    });
+    let (stroke, fill) = if e.fill {
+        (u32::MAX, ink)
+    } else {
+        (ink, u32::MAX)
+    };
+    match e.kind {
+        IMPORT_PATH if e.hatch => write_pattern(w, shape.points, ink, e.angle, e.spacing, false),
+        IMPORT_PATH => write_dxf_path(
+            w,
+            shape.points,
+            e.closed || e.fill,
             stroke,
             fill,
             width,
-            dash,
-        );
-    } else if (*e).kind == IMPORT_POINT {
-        spot(w, (*e).anchor, ink);
-    } else if (*e).kind == IMPORT_LABEL {
-        let align: u32 = (if (is(
-            (*e).source,
-            c"ha".as_ptr().cast_mut(),
-            c"c".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            6
-        } else {
-            (if (is(
-                (*e).source,
-                c"ha".as_ptr().cast_mut(),
-                c"r".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                2
+            if e.fill { 0 } else { dash },
+        ),
+        IMPORT_CIRCLE | IMPORT_ARC => {
+            let sweep = if e.kind == IMPORT_CIRCLE {
+                std::f64::consts::TAU
             } else {
-                0
-            })
-        }) as u32;
-        let base: i32 = if (is(
-            (*e).source,
-            c"va".as_ptr().cast_mut(),
-            c"t".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            2
-        } else {
-            (if (is(
-                (*e).source,
-                c"va".as_ptr().cast_mut(),
-                c"m".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                1
-            } else {
-                0
-            })
-        };
-        dxf_caption(
-            w,
-            (*e).anchor,
-            text((*e).source, c"s".as_ptr().cast_mut()),
-            (*e).height,
-            (*e).angle,
-            ink,
-            align,
-            base,
-        );
+                e.sweep
+            };
+            dxf_circle(
+                w, e.anchor, e.radius, e.angle, sweep, stroke, fill, width, dash,
+            );
+        }
+        IMPORT_POINT => spot(w, e.anchor, ink),
+        IMPORT_LABEL => {
+            let (align, base) = cad_alignment(shape.source);
+            dxf_caption(
+                w,
+                e.anchor,
+                shape.source.text(c"s").as_ptr().cast_mut(),
+                e.height,
+                e.angle,
+                ink,
+                align,
+                base,
+            );
+        }
+        _ => {}
     }
-    return dxf_ready(w);
+    dxf_ready(w)
 }
 
 /* Input axes are the native 3D scene's X, height, plan Y, in inches. */
 
+/// # Safety
+/// The writer is a live export. The input points to three readable vertices.
 #[no_mangle]
-pub unsafe extern "C" fn dxf_face(w: *mut DxfWriter, q: *mut V3, color0: u32) -> bool {
+pub unsafe extern "C" fn dxf_face(w: *mut DxfWriter, q: *const V3, color0: u32) -> bool {
+    if w.is_null() || q.is_null() {
+        return false;
+    }
+    // SAFETY: the native face format supplies exactly three vertices.
+    unsafe { write_triangle(w, &*q.cast::<[V3; 3]>(), color0) }
+}
+
+pub(crate) unsafe fn write_triangle(w: *mut DxfWriter, q: &[V3; 3], color0: u32) -> bool {
     if !begin(
         w,
         c"3DFACE".as_ptr().cast_mut(),
@@ -1221,7 +1232,7 @@ pub unsafe extern "C" fn dxf_face(w: *mut DxfWriter, q: *mut V3, color0: u32) ->
         let mut i: i32 = 0;
         while i < 4 {
             {
-                let p: V3 = *q.offset((if i == 3 { 2 } else { i }) as isize);
+                let p = q[i.min(2) as usize];
                 let pos: V = dxf_xy(w, v(p.x, p.z));
                 let z: f64 = p.y * (*w).scale;
                 if !(fpclassify(2, 1, -1i32, -2i32, 0, z as f64) <= 0) {

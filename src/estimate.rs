@@ -5189,7 +5189,7 @@ pub(crate) fn caseless_order(a: &CStr, b: &CStr) -> Ordering {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn cost_category(index: i32) -> *mut i8 {
+pub extern "C" fn cost_category(index: i32) -> *mut i8 {
     usize::try_from(index)
         .ok()
         .and_then(|i| CATEGORIES.get(i))

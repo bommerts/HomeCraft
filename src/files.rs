@@ -270,7 +270,7 @@ fn library() -> Option<Library> {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn embedded_library() -> Library {
+pub extern "C" fn embedded_library() -> Library {
     library().unwrap_or_default()
 }
 

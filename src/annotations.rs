@@ -3374,7 +3374,10 @@ unsafe extern "C" fn finish_note_sketch(pts: *mut Json) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn note_sketch() -> bool {
+pub extern "C" fn note_sketch() -> bool {
+    if !editor_available() {
+        return false;
+    }
     return app()
         .sketch_done
         .get()

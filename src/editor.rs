@@ -921,6 +921,9 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
 
 #[no_mangle]
 pub extern "C" fn selected(o: *mut Json) -> bool {
+    if !editor_available() {
+        return false;
+    }
     app().contains_item(o)
 }
 
@@ -1407,782 +1410,517 @@ pub unsafe extern "C" fn edit_command(command: i32) {
     changed(ok);
 }
 
-#[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct SnapPiece {
-    pub a: V,
-    pub b: V,
-    pub radius: f64,
-    pub sweep: f64,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Snap {
-    pub input: V,
-    pub best: V,
-    pub dir: V,
-    pub precision: f64,
-    pub radius: f64,
-    pub priority: i32,
-    pub kind: i32,
-    pub ray: bool,
-    pub objects: bool,
-    pub intersections: bool,
-    pub constrained: bool,
-    pub pieces: [SnapPiece; 160],
-    pub n: i32,
-}
-unsafe fn crossing(a: V, axis: V, p: V, end: V, along0: *mut f64, q: *mut V) -> bool {
-    let segment: V = sub(end, p);
-    let delta: V = sub(p, a);
-    let det: f64 = cross(axis, segment);
-    if fabs(det) < 1e-08f64 {
-        return false;
-    }
-    let t: f64 = cross(delta, axis) / det;
-    if t < (-1e-07f64) || t > 1.0f64 + 1e-07f64 {
-        return false;
-    }
-    (*along0) = cross(delta, segment) / det;
-    (*q) = add(a, mul(axis, *along0));
-    return (*along0) > 1e-06f64;
+    a: V,
+    b: V,
+    radius: f64,
+    sweep: f64,
 }
 
-unsafe fn snap_to(s: *mut Snap, p: V, priority: i32, join: bool, kind: i32) {
-    if (*s).priority < priority {
+#[derive(Default)]
+struct SnapOptions {
+    ends: bool,
+    midpoints: bool,
+    centers: bool,
+    quadrants: bool,
+    perpendicular: bool,
+    nearest: bool,
+}
+
+impl SnapOptions {
+    fn read(prefs: PlanRef<'_>) -> Self {
+        Self {
+            ends: prefs.option(c"ends", true),
+            midpoints: prefs.option(c"midpoints", true),
+            centers: prefs.option(c"centers", true),
+            quadrants: prefs.option(c"quadrants", true),
+            perpendicular: prefs.option(c"perpendicular", true),
+            nearest: prefs.option(c"nearest", true),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Snap {
+    input: V,
+    best: V,
+    start: V,
+    dir: V,
+    zoom: f64,
+    precision: f64,
+    radius: f64,
+    priority: i32,
+    kind: i32,
+    ray: bool,
+    objects: bool,
+    intersections: bool,
+    constrained: bool,
+    options: SnapOptions,
+    pieces: Vec<SnapPiece>,
+}
+
+fn crossing(a: V, axis: V, p: V, end: V) -> Option<(f64, V)> {
+    let segment = sub(end, p);
+    let delta = sub(p, a);
+    let det = cross(axis, segment);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let t = cross(delta, axis) / det;
+    if !(-1e-7..=1.0 + 1e-7).contains(&t) {
+        return None;
+    }
+    let along = cross(delta, segment) / det;
+    (along > 1e-6).then(|| (along, add(a, mul(axis, along))))
+}
+
+fn snap_to(s: &mut Snap, p: V, priority: i32, join: bool, kind: i32) {
+    if s.priority < priority {
         return;
     }
-    let delta: f64 = dist(p, (*s).input);
-    if !join && (!(*s).objects || delta >= (*s).radius) {
+    let delta = dist(p, s.input);
+    if !join && (!s.objects || delta >= s.radius) {
         return;
     }
-    if ((*s).ray as i32) != 0 && !join {
-        let d: V = sub(p, app().start.get());
-        if dot((*s).dir, d) <= 0.0f64 || fabs(cross((*s).dir, d)) > 1.0f64 / 16.0f64 {
+    if s.ray && !join {
+        let d = sub(p, s.start);
+        if dot(s.dir, d) <= 0.0 || cross(s.dir, d).abs() > 1.0 / 16.0 {
             return;
         }
     }
-    if (*s).priority == priority {
-        if delta >= (*s).precision {
+    if s.priority == priority {
+        if delta >= s.precision {
             return;
         }
         if priority == 1
-            && delta > (*s).precision - 2.5f64 / tool_zoom()
-            && (kind == SNAP_MID || kind == SNAP_QUAD)
-            && ((*s).kind == SNAP_END || (*s).kind == SNAP_CENTER || (*s).kind == SNAP_CROSS)
+            && delta > s.precision - 2.5 / s.zoom
+            && matches!(kind, SNAP_MID | SNAP_QUAD)
+            && matches!(s.kind, SNAP_END | SNAP_CENTER | SNAP_CROSS)
         {
             return;
         }
     }
-    (*s).best = p;
-    (*s).kind = kind;
-    (*s).priority = priority;
-    (*s).precision = delta;
+    s.best = p;
+    s.kind = kind;
+    s.priority = priority;
+    s.precision = delta;
 }
 
-unsafe fn snap_candidate(s: *mut Snap, p: V, priority: i32, join: bool) {
+fn snap_candidate(s: &mut Snap, p: V, priority: i32, join: bool) {
     snap_to(s, p, priority, join, SNAP_END);
 }
 
 fn within_arc(p: SnapPiece, hit: V) -> bool {
-    if fabs(p.sweep) >= 2.0f64 * 3.141592653589793f64 - 1e-09f64 {
+    use std::f64::consts::TAU;
+    if p.sweep.abs() >= TAU - 1e-9 {
         return true;
     }
-    let u: V = sub(p.b, p.a);
-    let w: V = sub(hit, p.a);
-    let mut ang: f64 = atan2(cross(u, w), dot(u, w));
-    if ang * p.sweep < 0.0f64 && fabs(ang) > 1e-09f64 {
-        ang += if p.sweep > 0.0f64 {
-            (2.0f64 * 3.141592653589793f64)
-        } else {
-            ((-2i32 as f64) * 3.141592653589793f64)
-        };
+    let u = sub(p.b, p.a);
+    let w = sub(hit, p.a);
+    let mut angle = atan2(cross(u, w), dot(u, w));
+    if angle * p.sweep < 0.0 && angle.abs() > 1e-9 {
+        angle += if p.sweep > 0.0 { TAU } else { -TAU };
     }
-    return fabs(ang) <= fabs(p.sweep) + 1e-08f64;
+    angle.abs() <= p.sweep.abs() + 1e-8
 }
 
-unsafe fn snap_crossings(s: *mut Snap, mut p: SnapPiece, mut other: SnapPiece) {
+fn snap_crossings(s: &mut Snap, mut p: SnapPiece, mut other: SnapPiece) {
     if p.radius == 0.0 && other.radius == 0.0 {
-        let mut t: f64 = 0.0;
-        let mut hit: V = V::default();
-        if ((crossing(
-            p.a,
-            sub(p.b, p.a),
-            other.a,
-            other.b,
-            &raw mut t,
-            &raw mut hit,
-        ) as i32)
-            != 0
-            && t <= 1.0f64 + 1e-08f64)
-        {
-            snap_to(s, hit, 1, false, SNAP_CROSS);
+        if let Some((t, hit)) = crossing(p.a, sub(p.b, p.a), other.a, other.b) {
+            if t <= 1.0 + 1e-8 {
+                snap_to(s, hit, 1, false, SNAP_CROSS);
+            }
         }
         return;
     }
     if p.radius == 0.0 {
-        let tmp: SnapPiece = p;
-        p = other;
-        other = tmp;
+        std::mem::swap(&mut p, &mut other);
     }
-    let mut mid: V = V::default();
-    let mut normal: V = V::default();
-    if other.radius != 0.0 {
-        let d: f64 = dist(other.a, p.a);
-        if d < 1e-08f64
-            || d > p.radius + other.radius + 1e-08f64
-            || d < fabs(p.radius - other.radius) - 1e-08f64
+    let (mid, normal) = if other.radius != 0.0 {
+        let d = dist(other.a, p.a);
+        if d < 1e-8
+            || d > p.radius + other.radius + 1e-8
+            || d < (p.radius - other.radius).abs() - 1e-8
         {
             return;
         }
-        let u: V = mul(sub(other.a, p.a), 1.0f64 / d);
-        let t: f64 = ((p.radius - other.radius) * (p.radius + other.radius) + d * d) / (2.0f64 * d);
-        mid = add(p.a, mul(u, t));
-        normal = mul(perp(u), sqrt(fmax(0.0f64, p.radius * p.radius - t * t)));
+        let u = mul(sub(other.a, p.a), 1.0 / d);
+        let t = ((p.radius - other.radius) * (p.radius + other.radius) + d * d) / (2.0 * d);
+        (
+            add(p.a, mul(u, t)),
+            mul(perp(u), sqrt(fmax(0.0, p.radius * p.radius - t * t))),
+        )
     } else {
-        let ab: V = sub(other.b, other.a);
-        let L: f64 = length(ab);
-        if L < 1e-08f64 {
+        let ab = sub(other.b, other.a);
+        let len = length(ab);
+        if len < 1e-8 {
             return;
         }
-        let u: V = mul(ab, 1.0f64 / L);
-        mid = add(other.a, mul(u, dot(sub(p.a, other.a), u)));
-        let d: f64 = dist(p.a, mid);
-        if d > p.radius + 1e-08f64 {
+        let u = mul(ab, 1.0 / len);
+        let mid = add(other.a, mul(u, dot(sub(p.a, other.a), u)));
+        let d = dist(p.a, mid);
+        if d > p.radius + 1e-8 {
             return;
         }
-        normal = mul(u, sqrt(fmax(0.0f64, (p.radius - d) * (p.radius + d))));
-    }
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < 2 {
-            {
-                let x: V = if k != 0 {
-                    sub(mid, normal)
-                } else {
-                    add(mid, normal)
-                };
-                if ((within_arc(p, x) as i32) != 0
-                    && (if other.radius != 0.0 {
-                        (within_arc(other, x) as i32)
-                    } else {
-                        ((dist(x, closest(x, other.a, other.b)) < 1e-06f64) as i32)
-                    }) != 0)
-                {
-                    snap_to(s, x, 1, false, SNAP_CROSS);
-                }
-                if length(normal) < 1e-08f64 {
-                    break 'cycle1;
-                }
-            }
-            k += 1;
+        (
+            mid,
+            mul(u, sqrt(fmax(0.0, (p.radius - d) * (p.radius + d)))),
+        )
+    };
+    for x in [add(mid, normal), sub(mid, normal)] {
+        let on_other = if other.radius != 0.0 {
+            within_arc(other, x)
+        } else {
+            dist(x, closest(x, other.a, other.b)) < 1e-6
+        };
+        if within_arc(p, x) && on_other {
+            snap_to(s, x, 1, false, SNAP_CROSS);
+        }
+        if length(normal) < 1e-8 {
+            break;
         }
     }
 }
 
-unsafe fn near_piece(s: *mut Snap, p: SnapPiece, limit: i32) {
-    if !(*s).intersections {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < limit {
-            snap_crossings(s, p, (*s).pieces[i as usize]);
-            i += 1;
+impl Snap {
+    // Bound the number of pairwise intersections considered during a mouse move.
+    const LIMIT: usize = 160;
+
+    /// For sampled curves, only compare against earlier shapes. Segments
+    /// within the current curve must not snap to one another.
+    fn near_piece(&mut self, p: SnapPiece, prior: usize) {
+        if !self.intersections {
+            return;
         }
-    }
-    if ((*s).n < ((size_of::<[SnapPiece; 160]>() / size_of::<SnapPiece>()) as i32)) {
-        (*s).pieces[{
-            let old = (*s).n;
-            (*s).n += 1;
-            old
-        } as usize] = p;
+        for i in 0..prior.min(self.pieces.len()) {
+            let other = self.pieces[i];
+            snap_crossings(self, p, other);
+        }
+        if self.pieces.len() < Self::LIMIT {
+            if self.pieces.is_empty() {
+                self.pieces.reserve_exact(Self::LIMIT);
+            }
+            self.pieces.push(p);
+        }
     }
 }
 
-unsafe fn snap_segment(s: *mut Snap, a: V, b: V, join: f64, drawing: bool) {
-    if dist(a, b) < 1e-07f64 {
+fn snap_segment(s: &mut Snap, a: V, b: V, join: f64, drawing: bool) {
+    if dist(a, b) < 1e-7 {
         return;
     }
-    let wall: bool = join > 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < 2 {
-            {
-                let p: V = if i != 0 { b } else { a };
-                if ((wall as i32) != 0
-                    && (drawing as i32) != 0
-                    && dist(p, app().start.get()) < 1e-06f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let near_end: bool = ((wall as i32) != 0 && dist(p, (*s).input) <= join);
-                if (near_end as i32) != 0
-                    || (option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true) as i32) != 0
-                {
-                    snap_candidate(s, p, if (wall as i32) != 0 { 0 } else { 1 }, near_end);
-                }
-            }
-            i += 1;
+    let wall = join > 0.0;
+    for p in [a, b] {
+        if wall && drawing && dist(p, s.start) < 1e-6 {
+            continue;
+        }
+        let near_end = wall && dist(p, s.input) <= join;
+        if near_end || s.options.ends {
+            snap_candidate(s, p, if wall { 0 } else { 1 }, near_end);
         }
     }
-    let nearest: V = closest((*s).input, a, b);
-    let distance: f64 = dist(nearest, (*s).input);
-    if distance > fmax(join, (*s).radius) {
+    let nearest = closest(s.input, a, b);
+    let distance = dist(nearest, s.input);
+    if distance > fmax(join, s.radius) {
         return;
     }
-    let meet: bool = ((wall as i32) != 0 && distance <= join);
-    if (*s).objects {
-        if option(app().prefs.get(), c"midpoints".as_ptr().cast_mut(), true) {
-            snap_to(s, mul(add(a, b), 0.5f64), 1, false, SNAP_MID);
+    let meet = wall && distance <= join;
+    if s.objects {
+        if s.options.midpoints {
+            snap_to(s, mul(add(a, b), 0.5), 1, false, SNAP_MID);
         }
-        if (drawing as i32) != 0
-            && (option(
-                app().prefs.get(),
-                c"perpendicular".as_ptr().cast_mut(),
-                true,
-            ) as i32)
-                != 0
-        {
-            let ab: V = sub(b, a);
-            let t: f64 = dot(sub(app().start.get(), a), ab) / dot(ab, ab);
-            let q: V = add(a, mul(ab, t));
-            if t >= 0.0f64 && t <= 1.0f64 && dist(app().start.get(), q) >= 0.5f64 {
+        if drawing && s.options.perpendicular {
+            let ab = sub(b, a);
+            let t = dot(sub(s.start, a), ab) / dot(ab, ab);
+            let q = add(a, mul(ab, t));
+            if (0.0..=1.0).contains(&t) && dist(s.start, q) >= 0.5 {
                 snap_to(s, q, 2, false, SNAP_PERP);
             }
         }
-        near_piece(
-            s,
+        s.near_piece(
             SnapPiece {
-                a: a,
-                b: b,
+                a,
+                b,
                 ..Default::default()
             },
-            (*s).n,
+            s.pieces.len(),
         );
     }
-    if !meet && !option(app().prefs.get(), c"nearest".as_ptr().cast_mut(), true) {
+    if !meet && !s.options.nearest {
         return;
     }
-    if ((*s).ray as i32) != 0
-        || ((*s).constrained as i32) != 0
-        || ((meet as i32) != 0 && (drawing as i32) != 0)
-    {
-        let mut t: f64 = 0.0;
-        let mut p: V = V::default();
-        if crossing(app().start.get(), (*s).dir, a, b, &raw mut t, &raw mut p) {
-            snap_to(
-                s,
-                p,
-                3,
-                meet,
-                if (wall as i32) != 0 {
-                    SNAP_CROSS
-                } else {
-                    SNAP_NEAR
-                },
-            );
+    let kind = if wall { SNAP_CROSS } else { SNAP_NEAR };
+    if s.ray || s.constrained || (meet && drawing) {
+        if let Some((_, p)) = crossing(s.start, s.dir, a, b) {
+            snap_to(s, p, 3, meet, kind);
         }
     } else {
-        snap_to(
-            s,
-            nearest,
-            3,
-            meet,
-            if (wall as i32) != 0 {
-                SNAP_CROSS
-            } else {
-                SNAP_NEAR
+        snap_to(s, nearest, 3, meet, kind);
+    }
+}
+
+fn snap_curve_segments(s: &mut Snap, path: &CadPolyline, drawing: bool) {
+    let prior = s.pieces.len();
+    for (a, b) in path.segments() {
+        let q = closest(s.input, a, b);
+        if dist(s.input, q) > s.radius {
+            continue;
+        }
+        if s.options.nearest {
+            snap_to(s, q, 3, false, SNAP_NEAR);
+        }
+        if drawing && s.options.perpendicular {
+            let u = sub(b, a);
+            let t = dot(sub(s.start, a), u) / fmax(1e-10, dot(u, u));
+            let foot = add(a, mul(u, t));
+            if (0.0..=1.0).contains(&t) && dist(foot, s.start) >= 0.5 {
+                snap_to(s, foot, 2, false, SNAP_PERP);
+            }
+        }
+        s.near_piece(
+            SnapPiece {
+                a,
+                b,
+                ..Default::default()
             },
+            prior,
         );
     }
 }
 
-unsafe fn snap_curve_segments(
-    s: *mut Snap,
-    g: CadPath,
-    prior: i32,
-    nearest: bool,
-    perpendicular: bool,
-) {
-    {
-        let mut j: i32 = if (g.closed as i32) != 0 { 0 } else { 1 };
-        'cycle1: while j < g.n {
-            {
-                let x: V = *g.p.offset((((j + g.n) - 1) % g.n) as isize);
-                let y: V = *g.p.offset(j as isize);
-                let q: V = closest((*s).input, x, y);
-                if dist((*s).input, q) > (*s).radius {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if nearest {
-                    snap_to(s, q, 3, false, SNAP_NEAR);
-                }
-                if perpendicular {
-                    let u: V = sub(y, x);
-                    let t: f64 = dot(sub(app().start.get(), x), u) / fmax(1e-10f64, dot(u, u));
-                    let foot: V = add(x, mul(u, t));
-                    if t >= 0.0f64 && t <= 1.0f64 && dist(foot, app().start.get()) >= 0.5f64 {
-                        snap_to(s, foot, 2, false, SNAP_PERP);
-                    }
-                }
-                near_piece(
-                    s,
-                    SnapPiece {
-                        a: x,
-                        b: y,
-                        ..Default::default()
-                    },
-                    prior,
-                );
-            }
-            j += 1;
-        }
-    }
-    free(g.p as *mut c_void);
-}
-
-unsafe fn snap_stretched(s: *mut Snap, b: *mut Json, part: *mut Json, drawing: bool) {
-    let g: CadPath = cad_path(part, 192);
-    if g.n == 0 {
-        free(g.p as *mut c_void);
+fn snap_stretched(s: &mut Snap, block: PlanRef<'_>, part: PlanRef<'_>, drawing: bool) {
+    let mut path = cad_polyline(part, 192);
+    if path.points.is_empty() {
         return;
     }
-    {
-        let mut j: i32 = 0;
-        while j < g.n {
-            (*g.p.offset(j as isize)) = block_point(b, *g.p.offset(j as isize));
-            j += 1;
-        }
+    let transform = |p| transform_block(block, p);
+    for point in &mut path.points {
+        *point = transform(*point);
     }
-    let pts: *mut Json = get(part, c"pts".as_ptr().cast_mut());
-    let mut c: V = xy(at(pts, 0));
-    if is(
-        part,
-        c"kind".as_ptr().cast_mut(),
-        c"arc".as_ptr().cast_mut(),
-    ) {
-        if option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true) {
-            snap_candidate(s, *g.p.offset(0isize), 1, false);
-            snap_candidate(s, *g.p.offset((g.n - 1) as isize), 1, false);
+    let pts = part.field(c"pts");
+    let a = pts.at(0).xy();
+    if part.is(c"kind", c"arc") {
+        if s.options.ends {
+            snap_candidate(s, path.points[0], 1, false);
+            snap_candidate(s, path.points[path.points.len() - 1], 1, false);
         }
-        let mut sweep: f64 = 0.0;
-        let a: V = c;
-        if arc_geometry(
-            a,
-            xy(at(pts, 1)),
-            xy(at(pts, 2)),
-            &raw mut c,
-            &raw mut sweep,
-        ) {
-            if option(app().prefs.get(), c"midpoints".as_ptr().cast_mut(), true) {
-                snap_to(
-                    s,
-                    block_point(b, add(c, rotate(sub(a, c), sweep * 0.5f64))),
-                    1,
-                    false,
-                    SNAP_MID,
-                );
+        if let Some((c, sweep)) = arc_through(a, pts.at(1).xy(), pts.at(2).xy()) {
+            if s.options.midpoints {
+                let mid = add(c, rotate(sub(a, c), sweep * 0.5));
+                snap_to(s, transform(mid), 1, false, SNAP_MID);
             }
-            if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
-                snap_to(s, block_point(b, c), 1, false, SNAP_CENTER);
+            if s.options.centers {
+                snap_to(s, transform(c), 1, false, SNAP_CENTER);
             }
         }
     } else {
-        if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
-            snap_to(s, block_point(b, c), 1, false, SNAP_CENTER);
+        if s.options.centers {
+            snap_to(s, transform(a), 1, false, SNAP_CENTER);
         }
-        if option(app().prefs.get(), c"quadrants".as_ptr().cast_mut(), true) {
-            {
-                let mut j: i32 = 0;
-                while j < 4 {
-                    {
-                        let r: V = rotate(
-                            v(
-                                num(
-                                    part,
-                                    if (j % 2) != 0 {
-                                        c"ry".as_ptr().cast_mut()
-                                    } else {
-                                        c"rx".as_ptr().cast_mut()
-                                    },
-                                ),
-                                0.0f64,
-                            ),
-                            num(part, c"rot".as_ptr().cast_mut())
-                                + (j as f64) * 3.141592653589793f64 * 0.5f64,
-                        );
-                        snap_to(s, block_point(b, add(c, r)), 1, false, SNAP_QUAD);
-                    }
-                    j += 1;
-                }
+        if s.options.quadrants {
+            for j in 0..4 {
+                let r = part.num(if j % 2 != 0 { c"ry" } else { c"rx" });
+                let angle = part.num(c"rot") + f64::from(j) * std::f64::consts::PI * 0.5;
+                let q = add(a, rotate(v(r, 0.0), angle));
+                snap_to(s, transform(q), 1, false, SNAP_QUAD);
             }
         }
     }
-    snap_curve_segments(
-        s,
-        g,
-        (*s).n,
-        option(app().prefs.get(), c"nearest".as_ptr().cast_mut(), true),
-        (drawing as i32) != 0
-            && (option(
-                app().prefs.get(),
-                c"perpendicular".as_ptr().cast_mut(),
-                true,
-            ) as i32)
-                != 0,
-    );
+    snap_curve_segments(s, &path, drawing);
 }
 
-unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let n: i32 = count(pts);
+fn snap_cad(s: &mut Snap, shape: PlanRef<'_>, drawing: bool, curves: bool) {
+    use std::f64::consts::{PI, TAU};
+    let pts = shape.field(c"pts");
+    let n = pts.count();
     if n == 0 {
         return;
     }
-    let arc: bool = is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut());
-    let circle: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    );
-    let ellipse: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"ellipse".as_ptr().cast_mut(),
-    );
-    let spline: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"spline".as_ptr().cast_mut(),
-    );
-    if (((arc as i32) != 0 || (circle as i32) != 0 || (ellipse as i32) != 0 || (spline as i32) != 0)
-        as i32)
-        != (curves as i32)
-    {
+    let kind = shape.text(c"kind").to_bytes();
+    if matches!(kind, b"arc" | b"circle" | b"ellipse" | b"spline") != curves {
         return;
     }
-    let a: V = xy(at(pts, 0));
-    let b: V = xy(at(pts, n - 1));
-    let nearest: bool = option(app().prefs.get(), c"nearest".as_ptr().cast_mut(), true);
-    let perpendicular: bool = (drawing as i32) != 0
-        && (option(
-            app().prefs.get(),
-            c"perpendicular".as_ptr().cast_mut(),
-            true,
-        ) as i32)
-            != 0;
+    let a = pts.at(0).xy();
+    let b = pts.at(n - 1).xy();
+    let perpendicular = drawing && s.options.perpendicular;
     if !curves {
         if n == 1 {
             snap_candidate(s, a, 1, false);
         }
-        if n == 2 && (flag(o, c"infinite".as_ptr().cast_mut()) as i32) != 0 && dist(a, b) > 1e-06f64
-        {
-            let u: V = unit(sub(b, a));
-            let p: V = add(a, mul(u, dot(sub((*s).input, a), u)));
-            if nearest {
+        if n == 2 && shape.flag(c"infinite") && dist(a, b) > 1e-6 {
+            let u = unit(sub(b, a));
+            let p = add(a, mul(u, dot(sub(s.input, a), u)));
+            if s.options.nearest {
                 snap_to(s, p, 3, false, SNAP_NEAR);
             }
-            let foot: V = add(a, mul(u, dot(sub(app().start.get(), a), u)));
-            if (perpendicular as i32) != 0 && dist(app().start.get(), foot) >= 0.5f64 {
+            let foot = add(a, mul(u, dot(sub(s.start, a), u)));
+            if perpendicular && dist(s.start, foot) >= 0.5 {
                 snap_to(s, foot, 2, false, SNAP_PERP);
             }
-            if dist((*s).input, p) < (*s).radius
-                && dist((*s).input, closest((*s).input, a, b)) >= (*s).radius
-            {
-                let span: V = mul(u, (*s).radius * 2.0f64);
-                near_piece(
-                    s,
+            if dist(s.input, p) < s.radius && dist(s.input, closest(s.input, a, b)) >= s.radius {
+                let span = mul(u, s.radius * 2.0);
+                s.near_piece(
                     SnapPiece {
                         a: sub(p, span),
                         b: add(p, span),
                         ..Default::default()
                     },
-                    (*s).n,
+                    s.pieces.len(),
                 );
             }
         }
-        {
-            let mut j: i32 = if (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0 {
-                0
-            } else {
-                1
-            };
-            while j < n {
-                snap_segment(
-                    s,
-                    xy(at(pts, ((j + n) - 1) % n)),
-                    xy(at(pts, j)),
-                    0.0f64,
-                    drawing,
-                );
-                j += 1;
+        let mut prev = if shape.flag(c"closed") { Some(b) } else { None };
+        for point in pts.children() {
+            let p = point.xy();
+            if let Some(last) = prev {
+                snap_segment(s, last, p, 0.0, drawing);
             }
+            prev = Some(p);
         }
         return;
     }
-    let ends: bool = option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true);
-    let mut c: V = a;
-    let mut sw: f64 = 2.0f64 * 3.141592653589793f64;
-    if arc {
-        if ends {
+
+    let arc = kind == b"arc";
+    let (center, sweep) = if arc {
+        if s.options.ends {
             snap_candidate(s, a, 1, false);
             snap_candidate(s, b, 1, false);
         }
-        if n != 3 || !arc_geometry(a, xy(at(pts, 1)), b, &raw mut c, &raw mut sw) {
+        if n != 3 {
             return;
         }
-        if option(app().prefs.get(), c"midpoints".as_ptr().cast_mut(), true) {
+        let Some((c, angle)) = arc_through(a, pts.at(1).xy(), b) else {
+            return;
+        };
+        if s.options.midpoints {
             snap_to(
                 s,
-                add(c, rotate(sub(a, c), sw * 0.5f64)),
+                add(c, rotate(sub(a, c), angle * 0.5)),
                 1,
                 false,
                 SNAP_MID,
             );
         }
-    }
-    if !spline {
-        if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
-            snap_to(s, c, 1, false, SNAP_CENTER);
-        }
-        let rx: f64 = if (arc as i32) != 0 {
-            dist(a, c)
-        } else {
-            number(
-                o,
-                c"rx".as_ptr().cast_mut(),
-                num(o, c"r".as_ptr().cast_mut()),
-            )
-        };
-        let ry: f64 = number(o, c"ry".as_ptr().cast_mut(), rx);
-        let d: f64 = dist((*s).input, c);
-        if d > fmax(rx, ry) + (*s).radius
-            || d < fmin(rx, ry) - (*s).radius
-            || rx <= 0.0f64
-            || ry <= 0.0f64
-        {
-            return;
-        }
-        if !arc && (option(app().prefs.get(), c"quadrants".as_ptr().cast_mut(), true) as i32) != 0 {
-            {
-                let mut i: i32 = 0;
-                while i < 4 {
-                    snap_to(
-                        s,
-                        add(
-                            c,
-                            rotate(
-                                v(if (i % 2) != 0 { ry } else { rx }, 0.0f64),
-                                num(o, c"rot".as_ptr().cast_mut())
-                                    + ((i as f64) * 3.141592653589793f64) / 2.0f64,
-                            ),
-                        ),
-                        1,
-                        false,
-                        SNAP_QUAD,
-                    );
-                    i += 1;
-                }
+        (c, angle)
+    } else {
+        (a, TAU)
+    };
+
+    if kind == b"spline" {
+        if s.options.ends {
+            for p in pts.children() {
+                snap_candidate(s, p.xy(), 1, false);
             }
         }
-        if (arc as i32) != 0 || (circle as i32) != 0 {
-            let piece: SnapPiece = SnapPiece {
-                a: c,
+    } else {
+        if s.options.centers {
+            snap_to(s, center, 1, false, SNAP_CENTER);
+        }
+        let rx = if arc {
+            dist(a, center)
+        } else {
+            shape.number(c"rx", shape.num(c"r"))
+        };
+        let ry = shape.number(c"ry", rx);
+        let d = dist(s.input, center);
+        if d > fmax(rx, ry) + s.radius || d < fmin(rx, ry) - s.radius || rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        if !arc && s.options.quadrants {
+            for i in 0..4 {
+                let radius = if i % 2 != 0 { ry } else { rx };
+                let offset = rotate(v(radius, 0.0), shape.num(c"rot") + f64::from(i) * PI / 2.0);
+                snap_to(s, add(center, offset), 1, false, SNAP_QUAD);
+            }
+        }
+        if arc || kind == b"circle" {
+            let piece = SnapPiece {
+                a: center,
                 b: a,
                 radius: rx,
-                sweep: sw,
+                sweep,
             };
-            {
-                let mut k: i32 = 0;
-                'cycle3: while k < 2 {
-                    {
-                        if (if k != 0 {
-                            (!perpendicular as i32)
-                        } else {
-                            (!nearest as i32)
-                        }) != 0
-                        {
-                            {
-                                k += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        let radial: V = sub(
-                            if k != 0 {
-                                app().start.get()
-                            } else {
-                                (*s).input
-                            },
-                            c,
-                        );
-                        if length(radial) < 1e-08f64 {
-                            {
-                                k += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        let u: V = mul(unit(radial), rx);
-                        let mut q: V = add(c, u);
-                        if k != 0 && !within_arc(piece, q) {
-                            q = sub(c, u);
-                        }
-                        if (within_arc(piece, q) as i32) != 0
-                            && (k == 0 || dist(q, app().start.get()) >= 0.5f64)
-                        {
-                            snap_to(
-                                s,
-                                q,
-                                if k != 0 { 2 } else { 3 },
-                                false,
-                                if k != 0 { SNAP_PERP } else { SNAP_NEAR },
-                            );
-                        }
-                    }
-                    k += 1;
+            for (enabled, origin, priority, mode) in [
+                (s.options.nearest, s.input, 3, SNAP_NEAR),
+                (perpendicular, s.start, 2, SNAP_PERP),
+            ] {
+                let radial = sub(origin, center);
+                if !enabled || length(radial) < 1e-8 {
+                    continue;
+                }
+                let u = mul(unit(radial), rx);
+                let mut q = add(center, u);
+                if mode == SNAP_PERP && !within_arc(piece, q) {
+                    q = sub(center, u);
+                }
+                if within_arc(piece, q) && (mode == SNAP_NEAR || dist(q, s.start) >= 0.5) {
+                    snap_to(s, q, priority, false, mode);
                 }
             }
-            near_piece(s, piece, (*s).n);
+            s.near_piece(piece, s.pieces.len());
             return;
         }
-    } else if ends {
-        {
-            let mut i: i32 = 0;
-            while i < count(pts) {
-                snap_candidate(s, xy(at(pts, i)), 1, false);
-                i += 1;
+    }
+    if kind == b"ellipse" && !shape.flag(c"oval") && s.intersections {
+        for i in 0..s.pieces.len() {
+            let p = s.pieces[i];
+            if p.radius == 0.0 {
+                line_hits(shape, p.a, p.b, false, 2, |hit| {
+                    snap_to(s, hit, 1, false, SNAP_CROSS)
+                });
             }
         }
     }
-    let prior: i32 = (*s).n;
-    if (ellipse as i32) != 0
-        && !flag(o, c"oval".as_ptr().cast_mut())
-        && ((*s).intersections as i32) != 0
-    {
-        {
-            let mut j: i32 = 0;
-            'cycle5: while j < prior {
-                {
-                    let p: SnapPiece = (*s).pieces[j as usize];
-                    if p.radius != 0.0 {
-                        {
-                            j += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                    let mut hits: [V; 2] = [V::default(); 2];
-                    let m: i32 = cad_line_hits(
-                        o,
-                        p.a,
-                        p.b,
-                        false,
-                        &raw mut hits as *mut V,
-                        ((size_of::<[V; 2]>() / size_of::<V>()) as i32),
-                    );
-                    {
-                        let mut k: i32 = 0;
-                        while k < m {
-                            snap_to(s, hits[k as usize], 1, false, SNAP_CROSS);
-                            k += 1;
-                        }
-                    }
-                }
-                j += 1;
-            }
-        }
-    }
-    snap_curve_segments(s, cad_path(o, 128), prior, nearest, perpendicular);
+    snap_curve_segments(s, &cad_polyline(shape, 128), drawing);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ImportSnap {
-    pub snap: *mut Snap,
-    pub left: i32,
-    pub centers: bool,
-}
-unsafe extern "C" fn snap_import(ctx: *mut c_void, e: *mut ImportElement) -> bool {
-    let a: *mut ImportSnap = ctx as *mut ImportSnap;
-    if (*e).kind == IMPORT_PATH && !(*e).fill && !(*e).hatch {
-        {
-            let mut i: i32 = 0;
-            while i < (*e).n && (*a).left != 0 {
-                snap_candidate((*a).snap, *(*e).points.offset(i as isize), 1, false);
-                {
-                    i += 1;
-                    (*a).left -= 1
-                };
+fn snap_import(s: &mut Snap, e: &ImportElement, points: &[V], left: &mut usize) -> bool {
+    if *left == 0 {
+        return false;
+    }
+    match e.kind {
+        IMPORT_PATH if !e.fill && !e.hatch => {
+            for &point in points.iter().take(*left) {
+                snap_candidate(s, point, 1, false);
+                *left -= 1;
             }
         }
-    } else if (*e).kind == IMPORT_POINT {
-        snap_candidate((*a).snap, (*e).anchor, 1, false);
-        (*a).left -= 1;
-    } else if (*e).kind == IMPORT_CIRCLE || (*e).kind == IMPORT_ARC {
-        if (*a).centers {
-            snap_to((*a).snap, (*e).anchor, 1, false, SNAP_CENTER);
-            (*a).left -= 1;
+        IMPORT_POINT => {
+            snap_candidate(s, e.anchor, 1, false);
+            *left -= 1;
         }
-        if (*e).kind == IMPORT_ARC {
-            {
-                let mut i: i32 = 0;
-                while i < 2 && (*a).left != 0 {
-                    snap_candidate(
-                        (*a).snap,
-                        add(
-                            (*e).anchor,
-                            rotate(v((*e).radius, 0.0f64), (*e).angle + (i as f64) * (*e).sweep),
-                        ),
-                        1,
-                        false,
-                    );
-                    {
-                        i += 1;
-                        (*a).left -= 1
-                    };
+        IMPORT_CIRCLE | IMPORT_ARC => {
+            if s.options.centers {
+                snap_to(s, e.anchor, 1, false, SNAP_CENTER);
+                *left -= 1;
+            }
+            if e.kind == IMPORT_ARC {
+                for angle in [e.angle, e.angle + e.sweep].into_iter().take(*left) {
+                    let p = add(e.anchor, rotate(v(e.radius, 0.0), angle));
+                    snap_candidate(s, p, 1, false);
+                    *left -= 1;
                 }
             }
         }
+        _ => {}
     }
-    return (*a).left > 0;
+    *left != 0
 }
 
-unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
-    let imports: *mut Json = get(plan(), c"cadImports".as_ptr().cast_mut());
-    let mut src: ImportSnap = ImportSnap {
-        snap: s,
-        left: IMPORT_SNAP_LIMIT,
-        centers: option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true),
-    };
-    let mut budget: i32 = IMPORT_DRAW_LIMIT;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(imports) {
-            {
-                let o: *mut Json = at(imports, i);
-                if !here(o) || (app().tool.get() == SELECT_TOOL && (selected(o) as i32) != 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !visit_import(
-                    plan(),
-                    o,
-                    true,
-                    &raw mut budget,
-                    Some(snap_import),
-                    &raw mut src as *mut c_void,
-                ) {
-                    break 'cycle1;
-                }
-            }
-            i += 1;
+unsafe fn snap_drawing(s: &mut Snap, drawing: bool) {
+    let imports = get(plan(), c"cadImports".as_ptr().cast_mut());
+    let mut left = IMPORT_SNAP_LIMIT as usize;
+    let mut budget = IMPORT_DRAW_LIMIT;
+    for i in 0..count(imports) {
+        let o = at(imports, i);
+        if !here(o) || (app().tool.get() == SELECT_TOOL && selected(o)) {
+            continue;
+        }
+        if !visit_drawing(plan(), o, true, &mut budget, |shape| {
+            snap_import(s, shape.element, shape.points, &mut left)
+        }) {
+            break;
         }
     }
     let shapes: *mut Json = get(plan(), c"cadShapes".as_ptr().cast_mut());
@@ -2210,7 +1948,7 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
                                 group_layer(c"cadShapes".as_ptr().cast_mut(), o),
                                 false,
                             ) {
-                                snap_cad(s, o, drawing, pass > 0);
+                                snap_cad(s, PlanRef::from_raw(o), drawing, pass > 0);
                             }
                         }
                         i += 1;
@@ -2234,7 +1972,7 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
                         continue 'cycle4;
                     }
                 }
-                if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
+                if s.options.centers {
                     snap_to(s, pt(b, c"at".as_ptr().cast_mut()), 1, false, SNAP_CENTER);
                 }
                 let def: *mut Json = find_id(
@@ -2283,10 +2021,15 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
                                         }
                                     }
                                     if stretched_curve(b, part) {
-                                        snap_stretched(s, b, part, drawing);
+                                        snap_stretched(
+                                            s,
+                                            PlanRef::from_raw(b),
+                                            PlanRef::from_raw(part),
+                                            drawing,
+                                        );
                                     } else {
                                         let o: *mut Json = cad_place_shape(b, part);
-                                        snap_cad(s, o, drawing, pass > 0);
+                                        snap_cad(s, PlanRef::from_raw(o), drawing, pass > 0);
                                         drop(o);
                                     }
                                 }
@@ -2314,23 +2057,13 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
     }
 }
 
-unsafe fn snap_ring(s: *mut Snap, vertices: *mut V, n: i32, drawing: bool) {
-    {
-        let mut j: i32 = 0;
-        while j < n {
-            snap_segment(
-                s,
-                *vertices.offset(j as isize),
-                *vertices.offset(((j + 1) % n) as isize),
-                0.0f64,
-                drawing,
-            );
-            j += 1;
-        }
+fn snap_ring(s: &mut Snap, vertices: &[V], drawing: bool) {
+    for (&a, &b) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
+        snap_segment(s, a, b, 0.0, drawing);
     }
 }
 
-unsafe fn snap_features(s: *mut Snap, drawing: bool) {
+unsafe fn snap_features(s: &mut Snap, drawing: bool) {
     let mut sets: [*mut i8; 12] = [
         c"objects".as_ptr().cast_mut(),
         c"openings".as_ptr().cast_mut(),
@@ -2427,7 +2160,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                 ) as i32)
                                     != 0
                             {
-                                if option(app().prefs.get(), c"ends".as_ptr().cast_mut(), true) {
+                                if s.options.ends {
                                     snap_candidate(s, pt(o, c"a".as_ptr().cast_mut()), 1, false);
                                 }
                                 {
@@ -2439,8 +2172,12 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                 && !cabinet_type(o).is_null()
                             {
                                 let mut outline0: Footprint = cabinet_outline(cabinet(p, o), false);
-                                snap_ring(s, &raw mut outline0.pt as *mut V, outline0.n, drawing);
-                                if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
+                                snap_ring(
+                                    s,
+                                    outline0.pt.get(..outline0.n as usize).unwrap_or_default(),
+                                    drawing,
+                                );
+                                if s.options.centers {
                                     snap_to(s, xy(o), 1, false, SNAP_CENTER);
                                 }
                                 {
@@ -2454,7 +2191,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                             }
                             let n: i32 = count(pts);
                             if n == 1 {
-                                if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
+                                if s.options.centers {
                                     snap_to(s, xy(at(pts, 0)), 1, false, SNAP_CENTER);
                                 }
                             } else if n > 1 {
@@ -2502,7 +2239,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                     xy(o)
                                 };
                                 let mut corners: [V; 4] = [V::default(); 4];
-                                if option(app().prefs.get(), c"centers".as_ptr().cast_mut(), true) {
+                                if s.options.centers {
                                     snap_to(s, center, 1, false, SNAP_CENTER);
                                 }
                                 footprint(
@@ -2520,7 +2257,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                     },
                                     &raw mut corners as *mut V,
                                 );
-                                snap_ring(s, &raw mut corners as *mut V, 4, drawing);
+                                snap_ring(s, &corners, drawing);
                             } else if !get(o, c"at".as_ptr().cast_mut()).is_null() {
                                 snap_candidate(s, pt(o, c"at".as_ptr().cast_mut()), 1, false);
                             }
@@ -2534,7 +2271,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
     }
 }
 
-unsafe fn drawing_wall() -> bool {
+fn drawing_wall() -> bool {
     return app().tool.get() >= EXTERIOR && app().tool.get() <= FOUNDATION;
 }
 
@@ -2648,7 +2385,10 @@ pub unsafe extern "C" fn snap_position(
             q.y = round(q.y);
         }
     }
-    let mut s: Snap = Snap {
+    let mut s = Snap {
+        options: SnapOptions::read(PlanRef::from_raw(app().prefs.get())),
+        start: app().start.get(),
+        zoom: tool_zoom(),
         input: p,
         best: q,
         dir: axis,
@@ -2672,7 +2412,7 @@ pub unsafe extern "C" fn snap_position(
             true,
         ),
         constrained: (angled as i32) != 0 && (dim_tool(app().variant.get()) as i32) != 0,
-        ..zeroed()
+        ..Snap::default()
     };
     if app().variant.get() >= CAM_PLACE && app().variant.get() <= CAM_WALL {
         return q;
@@ -2687,7 +2427,7 @@ pub unsafe extern "C" fn snap_position(
                 {
                     let t: *mut Json = at(app().cad_points.get(), i);
                     if here(t) {
-                        snap_to(&raw mut s, xy(t), 0, false, SNAP_QUAD);
+                        snap_to(&mut s, xy(t), 0, false, SNAP_QUAD);
                     }
                 }
                 i += 1;
@@ -2746,7 +2486,7 @@ pub unsafe extern "C" fn snap_position(
                             {
                                 let offset: V = mul(u, side as f64);
                                 snap_segment(
-                                    &raw mut s,
+                                    &mut s,
                                     add(pt(w, c"a".as_ptr().cast_mut()), offset),
                                     add(pt(w, c"b".as_ptr().cast_mut()), offset),
                                     0.0f64,
@@ -2758,7 +2498,7 @@ pub unsafe extern "C" fn snap_position(
                     }
                 }
                 snap_segment(
-                    &raw mut s,
+                    &mut s,
                     pt(w, c"a".as_ptr().cast_mut()),
                     pt(w, c"b".as_ptr().cast_mut()),
                     if (wall as i32) != 0 {
@@ -2814,13 +2554,13 @@ pub unsafe extern "C" fn snap_position(
                                 {
                                     let mut j: i32 = 0;
                                     while j < count(pts) {
-                                        snap_candidate(&raw mut s, xy(at(pts, j)), 0, false);
+                                        snap_candidate(&mut s, xy(at(pts, j)), 0, false);
                                         j += 1;
                                     }
                                 }
                                 if !get(o, c"p".as_ptr().cast_mut()).is_null() {
                                     snap_candidate(
-                                        &raw mut s,
+                                        &mut s,
                                         pt(o, c"p".as_ptr().cast_mut()),
                                         0,
                                         false,
@@ -2846,14 +2586,14 @@ pub unsafe extern "C" fn snap_position(
         {
             let mut j: i32 = 0;
             while j < count(per) {
-                snap_candidate(&raw mut s, xy(at(per, j)), 0, false);
+                snap_candidate(&mut s, xy(at(per, j)), 0, false);
                 j += 1;
             }
         }
     }
     if (s.objects as i32) != 0 && s.priority > 0 {
-        snap_drawing(&raw mut s, drawing);
-        snap_features(&raw mut s, drawing);
+        snap_drawing(&mut s, drawing);
+        snap_features(&mut s, drawing);
     }
     app().snap_kind.set(s.kind);
     app().snap_active.set(
@@ -4246,7 +3986,7 @@ pub unsafe extern "C" fn pointer_modifiers() {
     redraw();
 }
 
-unsafe fn wall_gesture() -> bool {
+fn wall_gesture() -> bool {
     return (drawing_wall() as i32) != 0
         && app().variant.get() != WALL_REGION
         && app().variant.get() != WALL_HATCH
@@ -4254,7 +3994,7 @@ unsafe fn wall_gesture() -> bool {
         && app().sketch_done.get().is_none();
 }
 
-unsafe fn chain_tool() -> bool {
+fn chain_tool() -> bool {
     return ((wall_gesture() as i32) != 0
         && !(app().variant.get() >= CURVE_EXT && app().variant.get() <= CURVE_PONY));
 }
@@ -4307,7 +4047,7 @@ unsafe fn start_wall_press(right: bool) {
     }
 }
 
-unsafe fn minimum_wall_length(width: f64) -> f64 {
+fn minimum_wall_length(width: f64) -> f64 {
     return fmax(
         fmax(width / 2.0f64, 1.0f64),
         4.0f64 / fmax(tool_zoom(), 0.01f64),
@@ -5837,4 +5577,67 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
     app().drag.set(1);
     SetCapture(h);
     redraw();
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::*;
+
+    fn query() -> Snap {
+        Snap {
+            input: v(0.1, 0.0),
+            objects: true,
+            intersections: true,
+            priority: 4,
+            zoom: 1.0,
+            radius: 5.0,
+            ..Snap::default()
+        }
+    }
+
+    #[test]
+    fn crossing_respects_the_ray_and_segment_ends() {
+        let a = v(0.0, 0.0);
+        let dir = v(1.0, 0.0);
+        let (t, p) = crossing(a, dir, v(2.0, -2.0), v(2.0, 0.0)).unwrap();
+        assert_eq!((t, p.x, p.y), (2.0, 2.0, 0.0));
+        assert!(crossing(a, dir, v(-2.0, -1.0), v(-2.0, 1.0)).is_none());
+        assert!(crossing(a, dir, v(1.0, 1.0), v(2.0, 1.0)).is_none());
+    }
+
+    #[test]
+    fn sampled_curves_ignore_self_intersections_and_keep_a_fixed_budget() {
+        let mut snap = query();
+        let path = CadPolyline {
+            points: vec![v(-1.0, -1.0), v(1.0, 1.0), v(-1.0, 1.0), v(1.0, -1.0)],
+            closed: false,
+        };
+        snap_curve_segments(&mut snap, &path, false);
+        assert_eq!(snap.priority, 4);
+        snap_segment(&mut snap, v(-2.0, 0.0), v(2.0, 0.0), 0.0, false);
+        assert_eq!(snap.kind, SNAP_CROSS);
+        assert_eq!(dist(snap.best, v(0.0, 0.0)), 0.0);
+        for _ in 0..200 {
+            snap.near_piece(SnapPiece::default(), 0);
+        }
+        assert_eq!(snap.pieces.len(), 160);
+    }
+
+    #[test]
+    fn import_budget_can_stop_between_arc_endpoints() {
+        let mut snap = query();
+        let e = ImportElement {
+            kind: IMPORT_ARC,
+            radius: 1.0,
+            angle: 0.0,
+            sweep: std::f64::consts::PI,
+            ..Default::default()
+        };
+        let mut left = 1;
+        assert!(!snap_import(&mut snap, &e, &[], &mut left));
+        assert_eq!(left, 0);
+        assert_eq!(snap.best.x, 1.0);
+        assert!(!snap_import(&mut snap, &e, &[], &mut left));
+        assert_eq!(left, 0);
+    }
 }

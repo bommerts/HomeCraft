@@ -1483,7 +1483,7 @@ unsafe fn clip_stretch(clip: *mut Json, w: *mut Json, a: V, b: V, left: &CStr, r
     }
 }
 
-unsafe fn enclosed_by_selection(faces: FaceView<'_>, index: i32) -> bool {
+fn enclosed_by_selection(faces: FaceView<'_>, index: i32) -> bool {
     let boundary = faces.boundary_edges(index);
     boundary.len() >= 3
         && faces.stretches(boundary).count() == boundary.len()

@@ -574,7 +574,7 @@ pub(crate) fn film_response(x: f64, tone: i32) -> f64 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn film_curve(x: f64, tone: i32) -> f64 {
+pub extern "C" fn film_curve(x: f64, tone: i32) -> f64 {
     film_response(x, tone)
 }
 

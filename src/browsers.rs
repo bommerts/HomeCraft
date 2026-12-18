@@ -1296,7 +1296,7 @@ unsafe fn recent_finish(mut index: i32) -> *mut Json {
 // Limit each 256-entry thumbnail cache to about 13 MiB, even at the
 // largest Windows text and icon scales.
 
-unsafe fn thumbnail_px(size: i32) -> i32 {
+fn thumbnail_px(size: i32) -> i32 {
     return fmin(112.0f64, ui_px(size) as f64) as i32;
 }
 

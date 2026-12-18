@@ -829,6 +829,9 @@ pub struct AppPart3 {
 }
 #[inline]
 pub extern "C" fn ui_dpi() -> i32 {
+    if !editor_available() {
+        return 96;
+    }
     let dpi = app().dpi.get();
     if (96..=768).contains(&dpi) {
         dpi
@@ -839,6 +842,9 @@ pub extern "C" fn ui_dpi() -> i32 {
 
 #[inline]
 pub extern "C" fn tool_zoom() -> f64 {
+    if !editor_available() {
+        return 1.0;
+    }
     return if (app().printing.get() as i32) != 0 {
         app().zoom.get()
     } else {
@@ -847,17 +853,17 @@ pub extern "C" fn tool_zoom() -> f64 {
 }
 
 #[inline]
-pub unsafe extern "C" fn ui_px(units0: i32) -> i32 {
+pub extern "C" fn ui_px(units0: i32) -> i32 {
     return MulDiv(units0, ui_dpi(), 96);
 }
 
 #[inline]
-pub unsafe extern "C" fn ui_units(pixels: i32) -> i32 {
+pub extern "C" fn ui_units(pixels: i32) -> i32 {
     return MulDiv(pixels, 96, ui_dpi());
 }
 
 #[inline]
-pub unsafe extern "C" fn ui_metric(id0: i32) -> i32 {
+pub extern "C" fn ui_metric(id0: i32) -> i32 {
     return GetSystemMetricsForDpi(id0, ui_dpi() as u32);
 }
 
@@ -887,11 +893,17 @@ pub unsafe extern "C" fn select_one(o: *mut Json) {
 
 #[inline]
 pub extern "C" fn selection_count() -> i32 {
+    if !editor_available() {
+        return 0;
+    }
     app().selection_len() as i32
 }
 
 #[inline]
 pub extern "C" fn selected_at(i: i32) -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
     app().selection_at(i)
 }
 
@@ -1230,6 +1242,9 @@ pub struct PlatformEdit {
 }
 #[inline]
 pub extern "C" fn frame_tool() -> bool {
+    if !editor_available() {
+        return false;
+    }
     return app().variant.get() >= FRAME_JOIST && app().variant.get() <= FRAME_REF;
 }
 
@@ -1413,6 +1428,9 @@ pub struct CabinetEnds {
 }
 #[inline]
 pub extern "C" fn corner_tool() -> bool {
+    if !editor_available() {
+        return false;
+    }
     return (app().variant.get() == TRIM_BOARD || app().variant.get() == TRIM_QUOIN)
         && app().view.get() == PLAN_VIEW
         && app().edit_mode.get() == 0;
@@ -1842,6 +1860,9 @@ pub const LIB_CUSTOM: i32 = 3;
 pub const LIB_USER: i32 = 4;
 #[inline]
 pub extern "C" fn plan() -> *mut Json {
+    if !editor_available() {
+        return null_mut();
+    }
     return app().doc.get().plan;
 }
 
@@ -1881,6 +1902,13 @@ struct ViewTransform {
 impl ViewTransform {
     // Copy these values on the interface thread before doing coordinate math.
     fn current() -> Self {
+        if !editor_available() {
+            return Self {
+                center: V::default(),
+                zoom: 1.0,
+                origin: V::default(),
+            };
+        }
         Self {
             center: app().center.get(),
             zoom: app().zoom.get(),
@@ -1924,8 +1952,7 @@ fn off_center_view_round_trips_at_fractional_zoom() {
 
 #[inline]
 pub extern "C" fn keydown(key: i32) -> bool {
-    // GetKeyState accepts a virtual key code, with no pointer arguments.
-    unsafe { GetKeyState(key) < 0 }
+    GetKeyState(key) < 0
 }
 
 #[inline]

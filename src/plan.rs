@@ -356,7 +356,7 @@ fn px(x: f64) -> i32 {
     return clamp(round(x), -8000000i32 as f64, 8000000.0f64) as i32;
 }
 
-unsafe fn pixel(q: V) -> tagPOINT {
+fn pixel(q: V) -> tagPOINT {
     let a: V = screen(q);
     return tagPOINT {
         x: px(a.x),
@@ -616,20 +616,26 @@ unsafe fn trace_path(outline: *mut PasteOutline, points: &[V], closed: bool) {
     outline.n = end as i32;
 }
 
+/// Some shapes fill only part of a fixed array. Reject a corrupt count
+/// before it can be passed to a native drawing or export function.
+fn vertex_prefix(points: &[V], count: i32) -> &[V] {
+    points.get(..count as usize).unwrap_or_default()
+}
+
 unsafe fn path(
     d: *mut Draw,
-    q: *mut V,
-    n: i32,
+    points: &[V],
     closed: bool,
     mut ink: u32,
     mut fill: u32,
     mut width: i32,
 ) {
+    let Ok(n) = i32::try_from(points.len()) else {
+        return;
+    };
     if n < 2 {
         return;
     }
-    // SAFETY: the caller supplies n initialized points, read only during this draw.
-    let points = unsafe { std::slice::from_raw_parts(q, n as usize) };
     if !(*d).sample.is_null() {
         sample_stroke(d, ink, fill, width);
     }
@@ -646,10 +652,9 @@ unsafe fn path(
         return;
     }
     if !(*d).writer.is_null() {
-        dxf_path(
+        write_dxf_path(
             (*d).writer,
-            q,
-            n,
+            points,
             closed,
             ink,
             fill,
@@ -794,7 +799,7 @@ unsafe fn path(
 
 unsafe fn segment(d: *mut Draw, a: V, b: V, ink: u32, width: i32) {
     let mut q: [V; 2] = [a, b];
-    path(d, &raw mut q as *mut V, 2, false, ink, 4294967295u32, width);
+    path(d, &q, false, ink, 4294967295u32, width);
 }
 
 unsafe fn aligned_caption(
@@ -1457,7 +1462,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                 i += 1;
             }
         }
-        path(d, &raw mut p as *mut V, 48, true, tree, green, 1);
+        path(d, vertex_prefix(&p, 48), true, tree, green, 1);
         return;
     }
     c.rot = mulberry_next(&mut c.seed) * 3.141592653589793f64 * 2.0f64;
@@ -1498,8 +1503,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
         }
         path(
             d,
-            &raw mut p as *mut V,
-            8 * n,
+            vertex_prefix(&p, 8 * n),
             true,
             if (evergreen as i32) != 0 {
                 conifer
@@ -1530,7 +1534,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                             a + (mulberry_next(&mut c.seed) - 0.5f64) * 0.3f64,
                             0.58f64,
                         );
-                        path(d, &raw mut p as *mut V, 3, false, detail, 4294967295u32, 1);
+                        path(d, vertex_prefix(&p, 3), false, detail, 4294967295u32, 1);
                     }
                     i += 1;
                 }
@@ -1564,7 +1568,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                 i += 1;
             }
         }
-        path(d, &raw mut p as *mut V, 48, true, conifer, needle, 1);
+        path(d, vertex_prefix(&p, 48), true, conifer, needle, 1);
         {
             let mut i: i32 = 0;
             while i < 6 {
@@ -1614,7 +1618,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                 i += 1;
             }
         }
-        path(d, &raw mut p as *mut V, 2 * n, true, conifer, needle, 1);
+        path(d, vertex_prefix(&p, 2 * n), true, conifer, needle, 1);
         {
             let mut i: i32 = 0;
             while i < n {
@@ -1679,7 +1683,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                 i += 1;
             }
         }
-        path(d, &raw mut p as *mut V, n * 9, true, shrub, bush, 1);
+        path(d, vertex_prefix(&p, n * 9), true, shrub, bush, 1);
         disk_plan(d, center, fmax(0.8f64, r * 0.06f64), detail, detail, 1);
         let hydrangea: bool = is(
             sp,
@@ -1711,7 +1715,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                     p[0] = canopy_point(&raw mut c, a, 0.06f64);
                     p[1] = canopy_point(&raw mut c, a + 0.15f64, 0.55f64);
                     p[2] = canopy_point(&raw mut c, a + 0.05f64, 0.95f64);
-                    path(d, &raw mut p as *mut V, 3, false, shrub, 4294967295u32, 1);
+                    path(d, vertex_prefix(&p, 3), false, shrub, 4294967295u32, 1);
                 }
                 i += 1;
             }
@@ -1791,8 +1795,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                     }
                     path(
                         d,
-                        &raw mut p as *mut V,
-                        2 * steps,
+                        vertex_prefix(&p, 2 * steps),
                         true,
                         if (palm as i32) != 0 { tree } else { shrub },
                         if (palm as i32) != 0 { fill } else { bush },
@@ -1831,8 +1834,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
         (*d).dash = 4;
         path(
             d,
-            &raw mut p as *mut V,
-            60,
+            vertex_prefix(&p, 60),
             true,
             shrub,
             plant_fill(props, green, 0.24f64),
@@ -1901,8 +1903,7 @@ unsafe fn panel_mark(d: *mut Draw, a: V, b: V, width: f64, fill: u32) {
     );
     path(
         d,
-        &raw mut q as *mut V,
-        4,
+        &q,
         true,
         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
         fill,
@@ -1968,8 +1969,7 @@ unsafe fn swing_mark(d: *mut Draw, hinge: V, closed: V, sweep: f64, hidden: bool
     }
     path(
         d,
-        &raw mut arc as *mut V,
-        25,
+        &arc,
         false,
         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
         4294967295u32,
@@ -2108,8 +2108,7 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
         (*d).dash = 4;
         path(
             d,
-            &raw mut roof as *mut V,
-            n + 1,
+            vertex_prefix(&roof, n + 1),
             false,
             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
             4294967295u32,
@@ -2529,8 +2528,7 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
     if (*d).dc.is_null() || count(prims) == 0 || !w.is_null() {
         path(
             d,
-            &raw mut corners as *mut V,
-            4,
+            &corners,
             true,
             (if !w.is_null() {
                 ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
@@ -2560,8 +2558,7 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
             footprint(center, 0.0f64, 8.0f64, 8.0f64, &raw mut corners as *mut V);
             path(
                 d,
-                &raw mut corners as *mut V,
-                4,
+                &corners,
                 true,
                 ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
                 ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
@@ -2632,8 +2629,7 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
                 }
                 path(
                     d,
-                    q.as_mut_ptr(),
-                    q.len() as i32,
+                    &q,
                     flag(a, c"closed".as_ptr().cast_mut()) || fill != u32::MAX,
                     line,
                     fill,
@@ -2751,7 +2747,7 @@ unsafe fn line_head(
                 j += 1;
             }
         }
-        path(d, &raw mut dot0 as *mut V, 16, true, ink, ink, 1);
+        path(d, &dot0, true, ink, ink, 1);
         return;
     }
     if strcmp(type_, c"tick".as_ptr().cast_mut()) == 0
@@ -2769,8 +2765,7 @@ unsafe fn line_head(
     let open: bool = strcmp(type_, c"open".as_ptr().cast_mut()) == 0;
     path(
         d,
-        &raw mut arrow as *mut V,
-        3,
+        &arrow,
         !open,
         ink,
         if (open as i32) != 0 {
@@ -2798,7 +2793,7 @@ unsafe fn center_mark(d: *mut Draw, a: V, size: f64, angle: f64, ink: u32) {
             j += 1;
         }
     }
-    path(d, &raw mut c as *mut V, 15, false, ink, 4294967295u32, 1);
+    path(d, &c, false, ink, 4294967295u32, 1);
     let b: V = add(a, rotate(v((-0.05f64) * r, 1.05f64 * r), angle));
     segment(
         d,
@@ -2884,15 +2879,7 @@ unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
                 i += 1;
             }
         }
-        path(
-            d,
-            &raw mut arc as *mut V,
-            97,
-            false,
-            ink,
-            4294967295u32,
-            weight,
-        );
+        path(d, &arc, false, ink, 4294967295u32, weight);
     } else {
         let extra: V = mul(
             l.u,
@@ -2931,15 +2918,7 @@ unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
                             i += 1;
                         }
                     }
-                    path(
-                        d,
-                        &raw mut ring as *mut V,
-                        24,
-                        true,
-                        ink,
-                        4294967295u32,
-                        weight,
-                    );
+                    path(d, &ring, true, ink, 4294967295u32, weight);
                 } else if tick {
                     let slash: V = rotate(
                         mul(
@@ -3035,9 +3014,12 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
     {
         return;
     }
-    let g: CadPath = cad_path(o, if !(*d).writer.is_null() { 256 } else { 96 });
-    let q: *mut V = g.p;
-    let n: i32 = g.n;
+    let mut g = cad_polyline(
+        PlanRef::from_raw(o),
+        if !(*d).writer.is_null() { 256 } else { 96 },
+    );
+    let q = &mut g.points;
+    let n = q.len() as i32;
     let weight: i32 = clamp(
         round(number(o, c"weight".as_ptr().cast_mut(), 1.0f64)),
         1.0f64,
@@ -3070,28 +3052,25 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
                 path(
                     d,
                     q,
-                    n,
                     true,
                     ink,
                     ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
                         | ((255u8 as u32) << 16)),
                     weight,
                 );
-                free(q as *mut c_void);
                 return;
             }
             if draw_plan_picture(
                 (*d).dc,
                 picture,
-                screen(*q.offset(0isize)),
-                screen(*q.offset(1isize)),
-                screen(*q.offset(3isize)),
+                screen(q[0]),
+                screen(q[1]),
+                screen(q[3]),
                 app().monochrome.get(),
             ) {
                 if (*d).selected {
-                    path(d, q, n, true, PALETTE.get().line, 4294967295u32, 2);
+                    path(d, q, true, PALETTE.get().line, 4294967295u32, 2);
                 }
-                free(q as *mut c_void);
                 return;
             }
         }
@@ -3108,13 +3087,7 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
                         v(5.0f64 / tool_zoom(), 0.0f64),
                         ((i as f64) * 3.141592653589793f64) / 2.0f64,
                     );
-                    segment(
-                        d,
-                        sub(*q.offset(0isize), a),
-                        add(*q.offset(0isize), a),
-                        ink,
-                        weight,
-                    );
+                    segment(d, sub(q[0], a), add(q[0], a), ink, weight);
                 }
                 i += 1;
             }
@@ -3125,19 +3098,19 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
             && !(*d).selecting
             && (*d).writer.is_null()
         {
-            let u: V = unit(sub(*q.offset(1isize), *q.offset(0isize)));
+            let u: V = unit(sub(q[1], q[0]));
             let p: V = if !(*d).dc.is_null() {
                 app().center.get()
             } else {
                 (*d).test
             };
-            let c: V = add(*q.offset(0isize), mul(u, dot(sub(p, *q.offset(0isize)), u)));
+            let c: V = add(q[0], mul(u, dot(sub(p, q[0]), u)));
             let e: V = mul(
                 u,
                 ((app().width.get() + app().height.get() + 64) as f64) / app().zoom.get(),
             );
-            (*q.offset(0isize)) = sub(c, e);
-            (*q.offset(1isize)) = add(c, e);
+            q[0] = sub(c, e);
+            q[1] = add(c, e);
         }
         (*d).dash = if (is(
             o,
@@ -3185,16 +3158,16 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
             && num(o, c"hatchSpacing".as_ptr().cast_mut()) > 0.0f64
             && fill == 4294967295u32
         {
-            let mut e: ImportElement = ImportElement {
-                points: q,
-                n: n,
-                angle: num(o, c"hatchAngle".as_ptr().cast_mut()),
-                spacing: num(o, c"hatchSpacing".as_ptr().cast_mut()),
-                ..Default::default()
-            };
-            draw_cad_hatch(d, &raw mut e, ink);
+            let shape = PlanRef::from_raw(o);
+            draw_cad_hatch(
+                d,
+                q,
+                shape.num(c"hatchAngle"),
+                shape.num(c"hatchSpacing"),
+                ink,
+            );
         } else if !exact {
-            path(d, q, n, g.closed, ink, fill, weight);
+            path(d, q, g.closed, ink, fill, weight);
         }
         (*d).dash = 0;
         if !g.closed && !dxf_centerlines((*d).writer) {
@@ -3217,19 +3190,11 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
                 } else {
                     text(o, c"arrowStart".as_ptr().cast_mut())
                 };
+            line_head(d, q[0], q[1], head, size, ink, weight);
             line_head(
                 d,
-                *q.offset(0isize),
-                *q.offset(1isize),
-                head,
-                size,
-                ink,
-                weight,
-            );
-            line_head(
-                d,
-                *q.offset((n - 1) as isize),
-                *q.offset((n - 2) as isize),
+                q[q.len() - 1],
+                q[q.len() - 2],
                 text(o, c"arrowEnd".as_ptr().cast_mut()),
                 size,
                 ink,
@@ -3240,13 +3205,12 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
     if n != 0 && (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0 {
         caption(
             d,
-            add(*q.offset(0isize), v(0.0f64, (-12i32 as f64) / tool_zoom())),
+            add(q[0], v(0.0f64, (-12i32 as f64) / tool_zoom())),
             text(o, c"label".as_ptr().cast_mut()),
             12,
             ink,
         );
     }
-    free(q as *mut c_void);
 }
 
 unsafe fn arc_overlay(d: *mut Draw, draft: *mut Json) {
@@ -3358,15 +3322,7 @@ unsafe fn cad_overlay(d: *mut Draw) {
             ) {
                 let mut diameter: [V; 2] = [a, b];
                 (*d).dash = 4;
-                path(
-                    d,
-                    &raw mut diameter as *mut V,
-                    2,
-                    false,
-                    PALETTE.get().line,
-                    4294967295u32,
-                    1,
-                );
+                path(d, &diameter, false, PALETTE.get().line, 4294967295u32, 1);
                 (*d).dash = 0;
                 let mut size: [i8; 64] = [0; 64];
                 let mut caption0: [i8; 80] = [0; 80];
@@ -3452,8 +3408,7 @@ unsafe fn cad_overlay(d: *mut Draw) {
                 );
                 path(
                     d,
-                    &raw mut square as *mut V,
-                    4,
+                    &square,
                     true,
                     PALETTE.get().line,
                     (if i != 0 {
@@ -3492,8 +3447,7 @@ unsafe fn text_note(d: *mut Draw, o: *mut Json) {
         };
         path(
             d,
-            &raw mut rect as *mut V,
-            4,
+            &rect,
             true,
             if (flag(o, c"border".as_ptr().cast_mut()) as i32) != 0 {
                 ink
@@ -3690,13 +3644,13 @@ unsafe fn text_note(d: *mut Draw, o: *mut Json) {
                         c"spline".as_ptr().cast_mut(),
                     );
                 }
-                let g: CadPath = cad_path(draft, 96);
-                path(d, g.p, g.n, false, ink, 4294967295u32, 1);
-                if g.n > 1 {
+                let g = cad_polyline(PlanRef::from_raw(draft), 96);
+                path(d, &g.points, false, ink, 4294967295u32, 1);
+                if g.points.len() > 1 {
                     line_head(
                         d,
-                        *g.p.offset((g.n - 1) as isize),
-                        *g.p.offset((g.n - 2) as isize),
+                        g.points[g.points.len() - 1],
+                        g.points[g.points.len() - 2],
                         if (*text(l, c"head".as_ptr().cast_mut()) as i32) != 0 {
                             text(l, c"head".as_ptr().cast_mut())
                         } else {
@@ -3707,7 +3661,6 @@ unsafe fn text_note(d: *mut Draw, o: *mut Json) {
                         1,
                     );
                 }
-                free(g.p as *mut c_void);
                 drop(draft);
             }
             i += 1;
@@ -3753,15 +3706,7 @@ unsafe fn draw_block(d: *mut Draw, b: *mut Json) {
         let was: bool = (*d).selected;
         (*d).selected = false;
         (*d).dash = 1;
-        path(
-            d,
-            &raw mut q as *mut V,
-            4,
-            true,
-            PALETTE.get().line,
-            4294967295u32,
-            1,
-        );
+        path(d, &q, true, PALETTE.get().line, 4294967295u32, 1);
         (*d).dash = 0;
         (*d).selected = was;
     }
@@ -3797,15 +3742,7 @@ unsafe fn disk_plan(d: *mut Draw, c: V, radius: f64, ink: u32, fill: u32, width:
             i += 1;
         }
     }
-    path(
-        d,
-        &raw mut q as *mut V,
-        ((size_of::<[V; 40]>() / size_of::<V>()) as i32),
-        true,
-        ink,
-        fill,
-        width,
-    );
+    path(d, &q, true, ink, fill, width);
 }
 
 unsafe fn cloud_plan(d: *mut Draw, o: *mut Json, ink: u32) {
@@ -3873,15 +3810,7 @@ unsafe fn cloud_plan(d: *mut Draw, o: *mut Json, ink: u32) {
                                     j += 1;
                                 }
                             }
-                            path(
-                                d,
-                                &raw mut curve as *mut V,
-                                9,
-                                false,
-                                ink,
-                                4294967295u32,
-                                weight,
-                            );
+                            path(d, &curve, false, ink, 4294967295u32, weight);
                         }
                         k += 1;
                     }
@@ -3951,24 +3880,8 @@ unsafe fn north_plan(d: *mut Draw, o: *mut Json, ink: u32) {
                     let side: V = mul(perp(axis), 0.16f64);
                     let mut left: [V; 3] = [c, add(c, mul(axis, 0.95f64)), sub(c, side)];
                     let mut right: [V; 3] = [c, left[1], add(c, side)];
-                    path(
-                        d,
-                        &raw mut left as *mut V,
-                        3,
-                        true,
-                        ink,
-                        if i != 0 { white } else { ink },
-                        1,
-                    );
-                    path(
-                        d,
-                        &raw mut right as *mut V,
-                        3,
-                        true,
-                        ink,
-                        if i != 0 { ink } else { white },
-                        1,
-                    );
+                    path(d, &left, true, ink, if i != 0 { white } else { ink }, 1);
+                    path(d, &right, true, ink, if i != 0 { ink } else { white }, 1);
                     caption(
                         d,
                         add(c, mul(axis, 1.22f64)),
@@ -3989,7 +3902,7 @@ unsafe fn north_plan(d: *mut Draw, o: *mut Json, ink: u32) {
         let bottom: V = sub(c, n);
         segment(d, bottom, tip, ink, 1);
         let mut triangle: [V; 4] = [tip, sub(c, mul(e, 0.26f64)), c, add(c, mul(e, 0.26f64))];
-        path(d, &raw mut triangle as *mut V, 4, true, ink, ink, 1);
+        path(d, &triangle, true, ink, ink, 1);
         caption(
             d,
             add(c, mul(n, 1.3f64)),
@@ -4012,7 +3925,7 @@ unsafe fn marker_plan(d: *mut Draw, o: *mut Json, ink: u32, size: f64) {
     ) {
         let len: f64 = number(o, c"length".as_ptr().cast_mut(), size * 4.0f64);
         let mut tri: [V; 3] = [c, add(c, v(-r, -size)), add(c, v(r, -size))];
-        path(d, &raw mut tri as *mut V, 3, true, ink, ink, 1);
+        path(d, &tri, true, ink, ink, 1);
         segment(
             d,
             sub(c, v(len * 0.5f64, 0.0f64)),
@@ -4060,7 +3973,7 @@ unsafe fn marker_plan(d: *mut Draw, o: *mut Json, ink: u32, size: f64) {
                                 i += 1;
                             }
                         }
-                        path(d, &raw mut wedge as *mut V, 14, true, ink, ink, 1);
+                        path(d, &wedge, true, ink, ink, 1);
                     }
                     side += 1;
                 }
@@ -4270,12 +4183,11 @@ unsafe fn callout_plan(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, si
                 &q[..n as usize],
             ),
         ];
-        path(d, &raw mut tri as *mut V, 3, true, ink, ink, 1);
+        path(d, &tri, true, ink, ink, 1);
     }
     path(
         d,
-        &raw mut q as *mut V,
-        n,
+        vertex_prefix(&q, n),
         true,
         ink,
         ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
@@ -4512,19 +4424,22 @@ unsafe fn annotation_plan(d: *mut Draw, o: *mut Json, nums: *mut Json) {
                 c"spline".as_ptr().cast_mut(),
             );
         }
-        let g: CadPath = cad_path(if !draft.is_null() { draft } else { o }, 96);
+        let g = cad_polyline(
+            PlanRef::from_raw(if !draft.is_null() { draft } else { o }),
+            96,
+        );
         drop(draft);
         let weight: i32 = clamp(
             number(o, c"weight".as_ptr().cast_mut(), 1.0f64),
             1.0f64,
             24.0f64,
         ) as i32;
-        path(d, g.p, g.n, false, ink, 4294967295u32, weight);
-        if g.n >= 2 {
+        path(d, &g.points, false, ink, 4294967295u32, weight);
+        if g.points.len() >= 2 {
             line_head(
                 d,
-                *g.p.offset(0isize),
-                *g.p.offset(1isize),
+                g.points[0],
+                g.points[1],
                 if (*text(o, c"head".as_ptr().cast_mut()) as i32) != 0 {
                     text(o, c"head".as_ptr().cast_mut())
                 } else {
@@ -4536,15 +4451,14 @@ unsafe fn annotation_plan(d: *mut Draw, o: *mut Json, nums: *mut Json) {
             );
             line_head(
                 d,
-                *g.p.offset((g.n - 1) as isize),
-                *g.p.offset((g.n - 2) as isize),
+                g.points[g.points.len() - 1],
+                g.points[g.points.len() - 2],
                 text(o, c"tail".as_ptr().cast_mut()),
                 size,
                 ink,
                 weight,
             );
         }
-        free(g.p as *mut c_void);
     } else if !get(o, c"at".as_ptr().cast_mut()).is_null() {
         caption(
             d,
@@ -4568,10 +4482,9 @@ unsafe fn dashed(d: *mut Draw, a: V, b: V, ink: u32) {
     }
     if !(*d).writer.is_null() {
         let mut q: [V; 2] = [a, b];
-        dxf_path(
+        write_dxf_path(
             (*d).writer,
-            &raw mut q as *mut V,
-            2,
+            vertex_prefix(&q, 2),
             false,
             ink,
             4294967295u32,
@@ -4629,8 +4542,7 @@ unsafe fn plan_rails(d: *mut Draw, list: *mut RailList, ghost: bool) {
                 );
                 path(
                     d,
-                    &raw mut q as *mut V,
-                    4,
+                    &q,
                     true,
                     ink,
                     ((((245u8 as i32) | (((244u8 as u16) as i32) << 8)) as u32)
@@ -4659,8 +4571,7 @@ unsafe fn plan_rails(d: *mut Draw, list: *mut RailList, ghost: bool) {
                             footprint(x, angle, sz, sz, &raw mut q as *mut V);
                             path(
                                 d,
-                                &raw mut q as *mut V,
-                                4,
+                                &q,
                                 true,
                                 ink,
                                 ((((215u8 as i32) | (((212u8 as u16) as i32) << 8)) as u32)
@@ -4779,8 +4690,7 @@ unsafe extern "C" fn draw_tread(ctx: *mut c_void, step: *mut Tread) {
                 } else {
                     path(
                         d,
-                        q,
-                        n,
+                        raw_slice(q, n),
                         true,
                         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                             | ((38u8 as u32) << 16)),
@@ -4994,8 +4904,7 @@ unsafe fn draw_stair_layout(
         ];
         path(
             d,
-            &raw mut head as *mut V,
-            3,
+            &head,
             true,
             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
@@ -5380,7 +5289,7 @@ unsafe fn pitch_arrow(d: *mut Draw, r: *mut Json, q: *mut V, n: i32, ink: u32, d
     let side: V = mul(perp(u), 2.8f64);
     let mut a: [V; 3] = [end, add(base, side), sub(base, side)];
     segment(d, add(c, mul(u, gap)), end, ink, 1);
-    path(d, &raw mut a as *mut V, 3, true, ink, ink, 1);
+    path(d, &a, true, ink, ink, 1);
 }
 
 #[no_mangle]
@@ -5462,8 +5371,7 @@ pub unsafe extern "C" fn draw_roof_example(
                 let mut q = points(outline);
                 path(
                     &raw mut d,
-                    q.as_mut_ptr(),
-                    count(outline),
+                    vertex_prefix(&q, count(outline)),
                     true,
                     ink,
                     4294967295u32,
@@ -5488,8 +5396,7 @@ pub unsafe extern "C" fn draw_roof_example(
                             let mut q = points(loop_);
                             path(
                                 &raw mut d,
-                                q.as_mut_ptr(),
-                                count(loop_),
+                                vertex_prefix(&q, count(loop_)),
                                 true,
                                 ink,
                                 4294967295u32,
@@ -5584,7 +5491,14 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                 let pts: *mut Json = get(r, c"outline".as_ptr().cast_mut());
                 let mut q = points(pts);
                 if (*d).dc.is_null() {
-                    path(d, q.as_mut_ptr(), count(pts), true, ink, 4294967295u32, 1);
+                    path(
+                        d,
+                        vertex_prefix(&q, count(pts)),
+                        true,
+                        ink,
+                        4294967295u32,
+                        1,
+                    );
                 } else {
                     (*d).has_roof = true;
                     if (*d).selected {
@@ -5628,8 +5542,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                             let mut cut = points(loop_);
                             path(
                                 d,
-                                cut.as_mut_ptr(),
-                                count(loop_),
+                                vertex_prefix(&cut, count(loop_)),
                                 true,
                                 ink,
                                 4294967295u32,
@@ -5692,8 +5605,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                 let col: u32 = if !r.is_null() { trim } else { err };
                 path(
                     d,
-                    &raw mut q as *mut V,
-                    n,
+                    vertex_prefix(&q, n),
                     true,
                     col,
                     (if (hole as i32) != 0 {
@@ -5746,7 +5658,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                         12.0f64,
                         &raw mut q as *mut V,
                     );
-                    path(d, &raw mut q as *mut V, 4, true, err, 4294967295u32, 2);
+                    path(d, &q, true, err, 4294967295u32, 2);
                     {
                         i += 1;
                         continue 'cycle6;
@@ -5759,7 +5671,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                 let span: f64 = num(data, c"cheek".as_ptr().cast_mut());
                 let front: V = add(c, mul(u, 2.25f64));
                 footprint(front, angle, width, 4.5f64, &raw mut q as *mut V);
-                path(d, &raw mut q as *mut V, 4, true, wall, wall, 1);
+                path(d, &q, true, wall, wall, 1);
                 {
                     let mut k: i32 = -1i32;
                     while k <= 1 {
@@ -5774,7 +5686,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                                 span,
                                 &raw mut q as *mut V,
                             );
-                            path(d, &raw mut q as *mut V, 4, true, wall, wall, 1);
+                            path(d, &q, true, wall, wall, 1);
                         }
                         k += 2;
                     }
@@ -5784,8 +5696,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                     footprint(front, angle, ww, 4.5f64, &raw mut q as *mut V);
                     path(
                         d,
-                        &raw mut q as *mut V,
-                        4,
+                        &q,
                         true,
                         trim,
                         ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
@@ -5815,8 +5726,7 @@ unsafe fn deck_plan(d: *mut Draw, mut deck: Deck) {
     if deck.n != 0 {
         path(
             d,
-            deck.outline,
-            deck.n,
+            raw_slice(deck.outline, deck.n),
             true,
             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
             (if (deck.slab as i32) != 0 {
@@ -5847,7 +5757,7 @@ unsafe fn deck_plan(d: *mut Draw, mut deck: Deck) {
                     match (*part).type_ {
                         DK_PLANK | DK_BORDER => {
                             if !(*d).dc.is_null() && tool_zoom() > 0.32f64 {
-                                path(d, q, 4, true, edge, 4294967295u32, 1);
+                                path(d, raw_slice(q, 4), true, edge, 4294967295u32, 1);
                             }
                         }
                         DK_JOINT => {
@@ -5856,8 +5766,7 @@ unsafe fn deck_plan(d: *mut Draw, mut deck: Deck) {
                         DK_STEP | DK_STEP_BLOCK | DK_PAD => {
                             path(
                                 d,
-                                q,
-                                4,
+                                raw_slice(q, 4),
                                 true,
                                 ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                                     | ((38u8 as u32) << 16)),
@@ -5874,8 +5783,7 @@ unsafe fn deck_plan(d: *mut Draw, mut deck: Deck) {
                         DK_COLUMN => {
                             path(
                                 d,
-                                q,
-                                4,
+                                raw_slice(q, 4),
                                 true,
                                 ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                                     | ((38u8 as u32) << 16)),
@@ -6003,7 +5911,7 @@ unsafe fn flex_edge(d: *mut Draw, a: V, b: V, width: f64, col: u32) {
             i += 1;
         }
     }
-    path(d, &raw mut q as *mut V, n + 1, false, col, 4294967295u32, 1);
+    path(d, vertex_prefix(&q, n + 1), false, col, 4294967295u32, 1);
 }
 
 unsafe fn duct_hatch(
@@ -6022,10 +5930,9 @@ unsafe fn duct_hatch(
         ((if (supply as i32) != 0 { 1 } else { (-1i32) }) as f64) * 3.141592653589793f64 * 0.25f64,
     );
     if !(*d).writer.is_null() {
-        dxf_pattern(
+        write_pattern(
             (*d).writer,
-            corners.as_mut_ptr(),
-            4,
+            corners,
             col,
             atan2(normal.y, normal.x) + 3.141592653589793f64 / 2.0f64,
             spacing,
@@ -6119,7 +6026,7 @@ unsafe fn duct_plan(d: *mut Draw, o: *mut Json, q: &mut [V], col: u32) {
     for i in 1..n {
         let mut corners = [left[i - 1], left[i], right[i], right[i - 1]];
         if (*d).dc.is_null() {
-            path(d, corners.as_mut_ptr(), 4, true, col, col, 1);
+            path(d, vertex_prefix(&corners, 4), true, col, col, 1);
         } else if flex {
             flex_edge(d, left[i - 1], left[i], width, col);
             flex_edge(d, right[i - 1], right[i], width, col);
@@ -6135,12 +6042,12 @@ unsafe fn duct_plan(d: *mut Draw, o: *mut Json, q: &mut [V], col: u32) {
         }
     }
     if !flex && !(*d).dc.is_null() {
-        path(d, left.as_mut_ptr(), n as i32, false, col, u32::MAX, 1);
-        path(d, right.as_mut_ptr(), n as i32, false, col, u32::MAX, 1);
+        path(d, vertex_prefix(&left, n as i32), false, col, u32::MAX, 1);
+        path(d, vertex_prefix(&right, n as i32), false, col, u32::MAX, 1);
         if !is(o, c"shape".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) {
             let save = (*d).dash;
             (*d).dash = 3;
-            path(d, q.as_mut_ptr(), n as i32, false, col, u32::MAX, 1);
+            path(d, vertex_prefix(&q, n as i32), false, col, u32::MAX, 1);
             (*d).dash = save;
         }
     }
@@ -6186,8 +6093,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
         }
         path(
             d,
-            q.as_mut_ptr(),
-            n,
+            vertex_prefix(&q, n),
             false,
             col,
             4294967295u32,
@@ -6264,15 +6170,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
                         radius * 2.0f64,
                         &raw mut box_ as *mut V,
                     );
-                    path(
-                        d,
-                        &raw mut box_ as *mut V,
-                        4,
-                        true,
-                        col,
-                        PALETTE.get().background,
-                        1,
-                    );
+                    path(d, &box_, true, col, PALETTE.get().background, 1);
                 } else {
                     disk_plan(d, at0, radius, col, PALETTE.get().background, 1);
                 }
@@ -6454,10 +6352,9 @@ unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
         3815218u32,
     ));
     if !(*d).writer.is_null() {
-        dxf_path(
+        write_dxf_path(
             (*d).writer,
-            &raw mut q as *mut V,
-            n,
+            vertex_prefix(&q, n),
             false,
             ink,
             4294967295u32,
@@ -6494,7 +6391,7 @@ unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
         ) as i32)
             != 0
     {
-        path(d, &raw mut q as *mut V, n, false, ink, 4294967295u32, 1);
+        path(d, vertex_prefix(&q, n), false, ink, 4294967295u32, 1);
     } else {
         let pen: *mut c_void = CreatePen(
             if (is(
@@ -6604,7 +6501,7 @@ unsafe fn beam_plan(d: *mut Draw, o: *mut Json, preview: bool) {
         ((((125u8 as i32) | (((89u8 as u16) as i32) << 8)) as u32) | ((58u8 as u32) << 16))
     });
     if (*d).dc.is_null() {
-        path(d, &raw mut q as *mut V, 4, true, col, col, 1);
+        path(d, &q, true, col, col, 1);
     } else {
         {
             let mut j: i32 = 0;
@@ -6695,98 +6592,59 @@ fn hatch_lines(
     true
 }
 
-unsafe fn draw_cad_hatch(d: *mut Draw, e: *mut ImportElement, ink: u32) {
+unsafe fn draw_cad_hatch(d: *mut Draw, points: &[V], angle: f64, spacing: f64, ink: u32) {
     if !(*d).sample.is_null() {
         setbool((*d).sample, c"hatch".as_ptr().cast_mut(), true);
     }
     if !(*d).writer.is_null() {
-        dxf_pattern(
-            (*d).writer,
-            (*e).points,
-            (*e).n,
-            ink,
-            (*e).angle,
-            (*e).spacing,
-            false,
-        );
+        write_pattern((*d).writer, points, ink, angle, spacing, false);
         return;
     }
-    if ((*d).dc.is_null() || ((*d).measuring as i32) != 0 || (*e).n < 3) {
-        path(d, (*e).points, (*e).n, true, ink, 4294967295u32, 1);
+    if (*d).dc.is_null() || (*d).measuring || points.len() < 3 {
+        path(d, points, true, ink, u32::MAX, 1);
         return;
     }
     let mut budget = (*d).hatch_budget;
-    let points = raw_slice((*e).points, (*e).n);
-    if !hatch_lines(
-        points,
-        (*e).angle,
-        (*e).spacing,
-        tool_zoom(),
-        &mut budget,
-        |a, b| segment(d, a, b, ink, 1),
-    ) {
-        path(d, (*e).points, (*e).n, true, ink, u32::MAX, 1);
+    if !hatch_lines(points, angle, spacing, tool_zoom(), &mut budget, |a, b| {
+        segment(d, a, b, ink, 1)
+    }) {
+        path(d, points, true, ink, u32::MAX, 1);
     }
     (*d).hatch_budget = budget;
 }
 
-unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement) -> bool {
-    let d: *mut Draw = ctx as *mut Draw;
+unsafe fn imported_primitive(d: *mut Draw, shape: ImportedShape<'_>) -> bool {
     if !(*d).writer.is_null() {
-        return dxf_primitive((*d).writer, e);
+        return write_primitive((*d).writer, shape);
     }
-    if !(*d).samples.is_null() && !(*e).mapped.is_null() && (*(*e).mapped as i32) != 0 {
-        (*d).sample = ensure((*d).samples, (*e).mapped, OBJECT);
+    let e = shape.element;
+    let mapped = shape.mapped.as_ptr().cast_mut();
+    if !(*d).samples.is_null() && !shape.mapped.is_empty() {
+        (*d).sample = ensure((*d).samples, mapped, OBJECT);
     }
-    if (*d).dc.is_null() && !(*d).measuring && (layer_locked((*e).mapped) as i32) != 0 {
+    if (*d).dc.is_null() && !(*d).measuring && layer_locked(mapped) {
         return true;
     }
-    let ink: u32 = rgb(cad_paper_color(
-        (*e).color,
-        (*e).fill,
-        flag((*e).owner, c"mono".as_ptr().cast_mut()),
-    ));
-    let style: *mut i8 = (*e).dash;
-    let weight: i32 = clamp(round((*e).weight / 25.0f64), 1.0f64, 3.0f64) as i32;
-    let saved: i32 = (*d).dash;
-    (*d).dash = if ((*e).fill as i32) != 0 {
-        0
-    } else {
-        (if strcmp(style, c"dashed".as_ptr().cast_mut()) == 0 {
-            1
-        } else {
-            (if strcmp(style, c"dot".as_ptr().cast_mut()) == 0 {
-                2
-            } else {
-                (if strcmp(style, c"center".as_ptr().cast_mut()) == 0 {
-                    3
-                } else {
-                    (if strcmp(style, c"hidden".as_ptr().cast_mut()) == 0 {
-                        4
-                    } else {
-                        0
-                    })
-                })
-            })
-        })
-    };
+    let ink = rgb(cad_paper_color(e.color, e.fill, shape.owner.flag(c"mono")));
+    let weight = clamp(round(e.weight / 25.0), 1.0, 3.0) as i32;
+    let saved = (*d).dash;
+    (*d).dash = if e.fill { 0 } else { cad_stroke(shape.dash) };
     'cases1: {
-        match (*e).kind {
+        match e.kind {
             IMPORT_PATH => {
-                if (*e).hatch {
-                    draw_cad_hatch(d, e, ink);
+                if e.hatch {
+                    draw_cad_hatch(d, shape.points, e.angle, e.spacing, ink);
                 } else {
                     path(
                         d,
-                        (*e).points,
-                        (*e).n,
-                        ((*e).closed as i32) != 0 || ((*e).fill as i32) != 0,
-                        if ((*e).fill as i32) != 0 {
+                        shape.points,
+                        (e.closed as i32) != 0 || (e.fill as i32) != 0,
+                        if (e.fill as i32) != 0 {
                             4294967295u32
                         } else {
                             ink
                         },
-                        if ((*e).fill as i32) != 0 {
+                        if (e.fill as i32) != 0 {
                             ink
                         } else {
                             4294967295u32
@@ -6796,15 +6654,15 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
                 }
             }
             IMPORT_CIRCLE | IMPORT_ARC => {
-                let full: bool = (*e).kind == IMPORT_CIRCLE;
+                let full: bool = e.kind == IMPORT_CIRCLE;
                 let mut q: [V; 257] = [V::default(); 257];
                 let sweep: f64 = if (full as i32) != 0 {
                     (2.0f64 * 3.141592653589793f64)
                 } else {
-                    (*e).sweep
+                    e.sweep
                 };
                 let mut n: i32 = clamp(
-                    ceil(fabs(sweep) * sqrt((*e).radius * app().zoom.get() * 0.5f64)),
+                    ceil(fabs(sweep) * sqrt(e.radius * app().zoom.get() * 0.5f64)),
                     (if (full as i32) != 0 { 24 } else { 4 }) as f64,
                     256.0f64,
                 ) as i32;
@@ -6815,10 +6673,10 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
                     let mut i: i32 = 0;
                     while i <= n {
                         q[i as usize] = add(
-                            (*e).anchor,
+                            e.anchor,
                             rotate(
-                                v((*e).radius, 0.0f64),
-                                (*e).angle + (sweep * (i as f64)) / (n as f64),
+                                v(e.radius, 0.0f64),
+                                e.angle + (sweep * (i as f64)) / (n as f64),
                             ),
                         );
                         i += 1;
@@ -6826,15 +6684,14 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
                 }
                 path(
                     d,
-                    &raw mut q as *mut V,
-                    if (full as i32) != 0 { n } else { (n + 1) },
+                    vertex_prefix(&q, if (full as i32) != 0 { n } else { (n + 1) }),
                     full,
-                    if ((*e).fill as i32) != 0 {
+                    if (e.fill as i32) != 0 {
                         4294967295u32
                     } else {
                         ink
                     },
-                    if ((*e).fill as i32) != 0 {
+                    if (e.fill as i32) != 0 {
                         ink
                     } else {
                         4294967295u32
@@ -6844,112 +6701,37 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
                 break 'cases1;
             }
             IMPORT_LABEL => {
-                let height: f64 = (*e).height / 0.72f64;
+                let height: f64 = e.height / 0.72f64;
                 if (height * tool_zoom() < 2.5f64 && !app().printing.get()) || height <= 0.0f64 {
                     break 'cases1;
                 }
-                let align: u32 = (if (is(
-                    (*e).source,
-                    c"ha".as_ptr().cast_mut(),
-                    c"c".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    6
-                } else {
-                    (if (is(
-                        (*e).source,
-                        c"ha".as_ptr().cast_mut(),
-                        c"r".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        2
-                    } else {
-                        0
-                    })
-                }) as u32;
-                let offset: f64 = if (is(
-                    (*e).source,
-                    c"va".as_ptr().cast_mut(),
-                    c"t".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    0.5f64
-                } else {
-                    (if (is(
-                        (*e).source,
-                        c"va".as_ptr().cast_mut(),
-                        c"m".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        0.0f64
-                    } else {
-                        (-0.5f64)
-                    })
-                };
-                let mut t: *mut i8 = text((*e).source, c"s".as_ptr().cast_mut());
-                let size: i32 = clamp(round(height * tool_zoom()), 1.0f64, 4096.0f64) as i32;
-                {
-                    let mut line: i32 = 0;
-                    while ((*t as i32) != 0 && line < 512) {
-                        {
-                            let n: usize = strcspn(t, c"\r\n".as_ptr().cast_mut());
-                            let mut label: [i8; 1024] = [0; 1024];
-                            let mut bytes: usize = if n >= size_of::<[i8; 1024]>() {
-                                (size_of::<[i8; 1024]>() - 1usize)
-                            } else {
-                                n
-                            };
-                            while bytes != 0 && ((*t.offset(bytes as isize) as i32) & 192) == 128 {
-                                bytes -= 1;
-                            }
-                            memcpy(
-                                (&raw mut label as *mut i8) as *mut c_void,
-                                t as *mut c_void,
-                                bytes,
-                            );
-                            label[bytes as usize] = 0 as i8;
-                            let pos: V = add(
-                                (*e).anchor,
-                                rotate(
-                                    v(0.0f64, ((line as f64) * 1.2f64 + offset) * height),
-                                    (*e).angle,
-                                ),
-                            );
-                            aligned_caption(
-                                d,
-                                pos,
-                                &raw mut label as *mut i8,
-                                size,
-                                ink,
-                                (*e).angle,
-                                false,
-                                false,
-                                false,
-                                align,
-                            );
-                            {
-                                let place = &raw mut t;
-                                *place = (*place).offset(n as isize);
-                                *place
-                            };
-                            if (*t as i32) == 13 {
-                                t = t.add(1);
-                            }
-                            if (*t as i32) == 10 {
-                                t = t.add(1);
-                            }
-                        }
-                        line += 1;
+                let (align, base) = cad_alignment(shape.source);
+                let offset = (f64::from(base) - 1.0) * 0.5;
+                let size = clamp(round(height * tool_zoom()), 1.0, 4096.0) as i32;
+                for (line, bytes) in label_lines(shape.source.text(c"s")).enumerate() {
+                    let mut label = [0i8; 1024];
+                    for (dst, &src) in label.iter_mut().zip(bytes) {
+                        *dst = src as i8;
                     }
+                    let delta = v(0.0, (line as f64 * 1.2 + offset) * height);
+                    let pos = add(e.anchor, rotate(delta, e.angle));
+                    aligned_caption(
+                        d,
+                        pos,
+                        label.as_mut_ptr(),
+                        size,
+                        ink,
+                        e.angle,
+                        false,
+                        false,
+                        false,
+                        align,
+                    );
                 }
                 break 'cases1;
             }
             IMPORT_POINT => {
-                disk_plan(d, (*e).anchor, (*e).radius, ink, ink, 1);
+                disk_plan(d, e.anchor, e.radius, ink, ink, 1);
             }
             _ => {}
         }
@@ -6959,14 +6741,9 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
 }
 
 unsafe fn draw_import(d: *mut Draw, o: *mut Json, remaining: *mut i32) -> bool {
-    let complete: bool = visit_import(
-        plan(),
-        o,
-        true,
-        remaining,
-        Some(imported_primitive),
-        d as *mut c_void,
-    );
+    let complete = visit_drawing(plan(), o, true, remaining, |shape| {
+        imported_primitive(d, shape)
+    });
     let mut q: [V; 4] = [V::default(); 4];
     if !(*d).dc.is_null()
         && ((*d).selected as i32) != 0
@@ -6975,15 +6752,7 @@ unsafe fn draw_import(d: *mut Draw, o: *mut Json, remaining: *mut i32) -> bool {
         let selected0: bool = (*d).selected;
         (*d).selected = false;
         (*d).dash = 1;
-        path(
-            d,
-            &raw mut q as *mut V,
-            4,
-            true,
-            PALETTE.get().line,
-            4294967295u32,
-            1,
-        );
+        path(d, &q, true, PALETTE.get().line, 4294967295u32, 1);
         (*d).dash = 0;
         (*d).selected = selected0;
     }
@@ -7300,8 +7069,7 @@ unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64,
         // The stroke only reads its points.
         path(
             d,
-            run.as_ptr().cast_mut(),
-            run.len() as i32,
+            &run,
             false,
             ink,
             4294967295u32,
@@ -7424,10 +7192,9 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: *mut V, n: i32, pattern: i32, c:
                 })
             })
         };
-        dxf_pattern(
+        write_pattern(
             (*d).writer,
-            vertices,
-            n,
+            raw_slice(vertices, n),
             c,
             angle,
             8.0f64 / tool_zoom(),
@@ -7474,8 +7241,7 @@ unsafe fn elevation_mark(d: *mut Draw, p: V, radius: f64, c: u32, reference: boo
     }
     path(
         d,
-        &raw mut ring as *mut V,
-        ((size_of::<[V; 16]>() / size_of::<V>()) as i32),
+        &ring,
         true,
         c,
         if (reference as i32) != 0 {
@@ -7512,8 +7278,7 @@ unsafe fn modifier_plan(d: *mut Draw, o: *mut Json, q: *mut V, n: i32) {
     (*d).dash = if (hole as i32) != 0 { 0 } else { 4 };
     path(
         d,
-        q,
-        n,
+        raw_slice(q, n),
         true,
         col,
         blend_color(
@@ -7541,7 +7306,7 @@ unsafe fn modifier_plan(d: *mut Draw, o: *mut Json, q: *mut V, n: i32) {
                     // SAFETY: the caller owns these n points and nothing else
                     // reads them until the borrow ends on this line.
                     scale_about(raw_slice_mut(q, n), center, scale);
-                    path(d, q, n, true, col, 4294967295u32, 1);
+                    path(d, raw_slice(q, n), true, col, 4294967295u32, 1);
                 }
                 i += 1;
             }
@@ -7685,8 +7450,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
         }
         path(
             d,
-            q,
-            n,
+            raw_slice(q, n),
             true,
             c,
             fill,
@@ -7803,8 +7567,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
                                 (*d).dash = if k == 2 { 2 } else { 3 };
                                 path(
                                     d,
-                                    q.as_mut_ptr(),
-                                    n,
+                                    vertex_prefix(&q, n),
                                     closed,
                                     col,
                                     if (closed as i32) != 0 {
@@ -8026,7 +7789,7 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
     let ink: u32 = rgb(9190186u32);
     let dash: i32 = (*d).dash;
     (*d).dash = 3;
-    path(d, q.as_mut_ptr(), n, closed, ink, 4294967295u32, 2);
+    path(d, vertex_prefix(&q, n), closed, ink, 4294967295u32, 2);
     (*d).dash = dash;
     let area: f64 = if (closed as i32) != 0 {
         ring_area(q.as_mut_ptr(), n)
@@ -8116,15 +7879,7 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
                         k += 1;
                     }
                 }
-                path(
-                    d,
-                    &raw mut mark as *mut V,
-                    ((size_of::<[V; 12]>() / size_of::<V>()) as i32),
-                    true,
-                    ink,
-                    PALETTE.get().background,
-                    1,
-                );
+                path(d, &mark, true, ink, PALETTE.get().background, 1);
                 if j == n - 1 && !closed {
                     break 'cycle2;
                 }
@@ -8273,8 +8028,7 @@ unsafe fn site_preview_plan(d: *mut Draw, pts: *mut Json) {
     (*d).dash = 4;
     path(
         d,
-        q.as_mut_ptr(),
-        count(outline),
+        vertex_prefix(&q, count(outline)),
         closed,
         PALETTE.get().line,
         if (closed as i32) != 0 {
@@ -8335,8 +8089,7 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
         let mut p = points(get(o, c"pts".as_ptr().cast_mut()));
         path(
             d,
-            p.as_mut_ptr(),
-            count(get(o, c"pts".as_ptr().cast_mut())),
+            vertex_prefix(&p, count(get(o, c"pts".as_ptr().cast_mut()))),
             flag(o, c"closed".as_ptr().cast_mut()),
             col,
             4294967295u32,
@@ -8379,15 +8132,7 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
                         );
                         let dash: i32 = (*d).dash;
                         (*d).dash = 4;
-                        path(
-                            d,
-                            &raw mut swing as *mut V,
-                            ((size_of::<[V; 17]>() / size_of::<V>()) as i32),
-                            false,
-                            col,
-                            4294967295u32,
-                            1,
-                        );
+                        path(d, &swing, false, col, 4294967295u32, 1);
                         (*d).dash = dash;
                     } else if split {
                         let w: i32 = px(clamp(tool_zoom() * 2.0f64, 1.0f64, 150.0f64));
@@ -8456,15 +8201,7 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
                             k += 1;
                         }
                     }
-                    path(
-                        d,
-                        &raw mut q as *mut V,
-                        ((size_of::<[V; 12]>() / size_of::<V>()) as i32),
-                        true,
-                        col,
-                        col,
-                        1,
-                    );
+                    path(d, &q, true, col, col, 1);
                 } else {
                     footprint(
                         a,
@@ -8473,7 +8210,7 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
                         size,
                         &raw mut q as *mut V,
                     );
-                    path(d, &raw mut q as *mut V, 4, true, col, col, 1);
+                    path(d, vertex_prefix(&q, 4), true, col, col, 1);
                 }
             }
             j += 1;
@@ -8522,8 +8259,7 @@ unsafe fn site_plan(d: *mut Draw) {
                                 let fill: u32 = rgb(((base >> 1) & 8355711u32) + 8355711u32);
                                 path(
                                     d,
-                                    q.as_mut_ptr(),
-                                    count(ring),
+                                    vertex_prefix(&q, count(ring)),
                                     true,
                                     ((((111u8 as i32) | (((104u8 as u16) as i32) << 8)) as u32)
                                         | ((89u8 as u32) << 16)),
@@ -8556,8 +8292,7 @@ unsafe fn site_plan(d: *mut Draw) {
                                 ));
                                 path(
                                     d,
-                                    q.as_mut_ptr(),
-                                    count(line),
+                                    vertex_prefix(&q, count(line)),
                                     false,
                                     ((((98u8 as i32) | (((85u8 as u16) as i32) << 8)) as u32)
                                         | ((68u8 as u32) << 16)),
@@ -8567,8 +8302,7 @@ unsafe fn site_plan(d: *mut Draw) {
                                 if !(*d).dc.is_null() {
                                     path(
                                         d,
-                                        q.as_mut_ptr(),
-                                        count(line),
+                                        vertex_prefix(&q, count(line)),
                                         false,
                                         ((((216u8 as i32) | (((211u8 as u16) as i32) << 8))
                                             as u32)
@@ -8929,7 +8663,7 @@ unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) 
     let outline = raw_slice((*r).p, n);
     if offset_outline(outline, width, q) {
         (*d).dash = 1;
-        path(d, q.as_mut_ptr(), n, true, ink, 4294967295u32, 1);
+        path(d, vertex_prefix(&q, n), true, ink, 4294967295u32, 1);
         (*d).dash = 0;
         if (tray as i32) != 0
             && (is(
@@ -8950,7 +8684,7 @@ unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) 
             )
         {
             (*d).dash = 1;
-            path(d, top.as_mut_ptr(), n, true, ink, 4294967295u32, 1);
+            path(d, vertex_prefix(&top, n), true, ink, 4294967295u32, 1);
             (*d).dash = 0;
             {
                 let mut j: i32 = 0;
@@ -9006,15 +8740,7 @@ unsafe fn ceiling_arrow(d: *mut Draw, r: *mut Room, a: V, b: V, head: f64) {
     let side: V = mul(perp(u), head * 0.35f64);
     let mut tri: [V; 3] = [b, add(base, side), sub(base, side)];
     segment(d, a, base, rgb(7104347u32), 1);
-    path(
-        d,
-        &raw mut tri as *mut V,
-        3,
-        true,
-        rgb(7104347u32),
-        rgb(7104347u32),
-        1,
-    );
+    path(d, &tri, true, rgb(7104347u32), rgb(7104347u32), 1);
 }
 
 unsafe fn vault_guides(d: *mut Draw, r: *mut Room, spec: *mut Json, vaulted: bool, pitch: *mut i8) {
@@ -9318,7 +9044,7 @@ unsafe fn draw_ceiling_slope(d: *mut Draw, q: *mut V, pitch: f64, c: u32) {
     let wing: V = mul(n, head * 0.35f64);
     let mut arrow: [V; 3] = [tip, add(base, wing), sub(base, wing)];
     segment(d, a, base, c, 1);
-    path(d, &raw mut arrow as *mut V, 3, true, c, c, 1);
+    path(d, &arrow, true, c, c, 1);
     let mut label: [i8; 64] = [0; 64];
     snprintf(
         &raw mut label as *mut i8,
@@ -9727,8 +9453,7 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
         }
         path(
             d,
-            &raw mut corners as *mut V,
-            4,
+            &corners,
             true,
             (if (flag(spec, c"border".as_ptr().cast_mut()) as i32) != 0 {
                 ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16))
@@ -9867,8 +9592,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                     let mut q = points(ring);
                     path(
                         d,
-                        q.as_mut_ptr(),
-                        count(ring),
+                        vertex_prefix(&q, count(ring)),
                         true,
                         ((((131u8 as i32) | (((127u8 as u16) as i32) << 8)) as u32)
                             | ((118u8 as u32) << 16)),
@@ -9886,8 +9610,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                         ) {
                             path(
                                 d,
-                                inner.as_mut_ptr(),
-                                count(ring),
+                                vertex_prefix(&inner, count(ring)),
                                 true,
                                 ((((148u8 as i32) | (((145u8 as u16) as i32) << 8)) as u32)
                                     | ((135u8 as u32) << 16)),
@@ -9919,8 +9642,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                         );
                         path(
                             d,
-                            &raw mut q as *mut V,
-                            4,
+                            &q,
                             true,
                             ((((148u8 as i32) | (((145u8 as u16) as i32) << 8)) as u32)
                                 | ((135u8 as u32) << 16)),
@@ -9961,8 +9683,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                     );
                     path(
                         d,
-                        &raw mut q as *mut V,
-                        4,
+                        vertex_prefix(&q, 4),
                         true,
                         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                             | ((38u8 as u32) << 16)),
@@ -9978,8 +9699,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                     pier_outline(pad, &raw mut q as *mut V);
                     path(
                         d,
-                        &raw mut q as *mut V,
-                        32,
+                        &q,
                         true,
                         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                             | ((38u8 as u32) << 16)),
@@ -10011,8 +9731,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                     owner(d, w);
                     path(
                         d,
-                        &raw mut q as *mut V,
-                        4,
+                        &q,
                         true,
                         ((((148u8 as i32) | (((145u8 as u16) as i32) << 8)) as u32)
                             | ((135u8 as u32) << 16)),
@@ -10049,8 +9768,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                         let n: i32 = count(pts);
                         path(
                             d,
-                            q.as_mut_ptr(),
-                            n,
+                            vertex_prefix(&q, n),
                             true,
                             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                                 | ((38u8 as u32) << 16)),
@@ -10077,8 +9795,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                             ) {
                                 path(
                                     d,
-                                    edge.as_mut_ptr(),
-                                    n,
+                                    vertex_prefix(&edge, n),
                                     true,
                                     ((((137u8 as i32) | (((132u8 as u16) as i32) << 8)) as u32)
                                         | ((122u8 as u32) << 16)),
@@ -10096,8 +9813,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                             {
                                 path(
                                     d,
-                                    edge.as_mut_ptr(),
-                                    n,
+                                    vertex_prefix(&edge, n),
                                     true,
                                     ((((137u8 as i32) | (((132u8 as u16) as i32) << 8)) as u32)
                                         | ((122u8 as u32) << 16)),
@@ -10129,8 +9845,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                 owner(d, o);
                 path(
                     d,
-                    &raw mut q as *mut V,
-                    n,
+                    vertex_prefix(&q, n),
                     true,
                     ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                         | ((38u8 as u32) << 16)),
@@ -10149,7 +9864,7 @@ unsafe fn arrow_head(d: *mut Draw, tip: V, dir: V, size: f64, ink: u32) {
     let back: V = sub(tip, mul(dir, size));
     let off: V = mul(perp(dir), size * 0.36f64);
     let mut q: [V; 3] = [tip, add(back, off), sub(back, off)];
-    path(d, &raw mut q as *mut V, 3, true, ink, ink, 1);
+    path(d, &q, true, ink, ink, 1);
 }
 
 fn upright_angle(dir: V) -> f64 {
@@ -10351,15 +10066,7 @@ unsafe fn frame_line_plan(d: *mut Draw, line: *mut Json, labels: bool) {
                 i += 1;
             }
         }
-        path(
-            d,
-            &raw mut q as *mut V,
-            ((size_of::<[V; 18]>() / size_of::<V>()) as i32),
-            true,
-            ink,
-            rgb(15068660u32),
-            1,
-        );
+        path(d, &q, true, ink, rgb(15068660u32), 1);
         segment(
             d,
             sub(a, v(1.6f64 * radius, 0.0f64)),
@@ -10632,8 +10339,7 @@ unsafe fn framing_plan(d: *mut Draw) {
                     } else {
                         path(
                             d,
-                            &raw mut q as *mut V,
-                            n,
+                            vertex_prefix(&q, n),
                             true,
                             ink,
                             if ((*d).selected as i32) != 0 {
@@ -10766,8 +10472,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
     });
     path(
         d,
-        &raw mut fp.pt as *mut V,
-        fp.n,
+        vertex_prefix(&fp.pt, fp.n),
         true,
         ink,
         (if !(*d).dc.is_null() {
@@ -10815,8 +10520,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
         }
         path(
             d,
-            &raw mut arc as *mut V,
-            ((size_of::<[V; 28]>() / size_of::<V>()) as i32),
+            &arc,
             true,
             ((((153u8 as i32) | (((142u8 as u16) as i32) << 8)) as u32) | ((125u8 as u32) << 16)),
             4294967295u32,
@@ -10843,8 +10547,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                 let mut q = points(pts);
                 path(
                     d,
-                    q.as_mut_ptr(),
-                    count(pts),
+                    vertex_prefix(&q, count(pts)),
                     true,
                     ink,
                     ((((220u8 as i32) | (((226u8 as u16) as i32) << 8)) as u32)
@@ -10912,15 +10615,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                                     i += 1;
                                 }
                             }
-                            path(
-                                d,
-                                &raw mut ring as *mut V,
-                                ((size_of::<[V; 18]>() / size_of::<V>()) as i32),
-                                true,
-                                ink,
-                                4294967295u32,
-                                1,
-                            );
+                            path(d, &ring, true, ink, 4294967295u32, 1);
                         }
                         k += 1;
                     }
@@ -10998,8 +10693,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                         );
                         path(
                             d,
-                            &raw mut sweep as *mut V,
-                            ((size_of::<[V; 17]>() / size_of::<V>()) as i32),
+                            &sweep,
                             false,
                             ((((129u8 as i32) | (((124u8 as u16) as i32) << 8)) as u32)
                                 | ((119u8 as u32) << 16)),
@@ -11015,7 +10709,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                             sign * fmax(1.0f64, c.depth - 4.0f64) * 0.75f64,
                         );
                         let mut drawer: [V; 4] = [a, b, add(b, reach), add(a, reach)];
-                        path(d, &raw mut drawer as *mut V, 4, true, ink, 4294967295u32, 1);
+                        path(d, &drawer, true, ink, 4294967295u32, 1);
                     }
                 }
                 i += 1;
@@ -11078,8 +10772,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                 );
                 path(
                     d,
-                    &raw mut f.pts as *mut V,
-                    4,
+                    vertex_prefix(&f.pts, 4),
                     true,
                     edge,
                     ((((214u8 as i32) | (((205u8 as u16) as i32) << 8)) as u32)
@@ -11115,8 +10808,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                 let n: i32 = count((*t).outline);
                 path(
                     d,
-                    q.as_mut_ptr(),
-                    n,
+                    vertex_prefix(&q, n),
                     true,
                     edge,
                     (if (*d).dc.is_null() && !automatic {
@@ -11177,8 +10869,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                 let mut q = points(pts);
                 path(
                     d,
-                    q.as_mut_ptr(),
-                    count(pts),
+                    vertex_prefix(&q, count(pts)),
                     true,
                     edge,
                     ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
@@ -11212,8 +10903,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                 let mut pts: [V; 4] = [sp.a, sp.b, add(sp.b, shift), add(sp.a, shift)];
                 path(
                     d,
-                    &raw mut pts as *mut V,
-                    4,
+                    &pts,
                     true,
                     edge,
                     ((((214u8 as i32) | (((208u8 as u16) as i32) << 8)) as u32)
@@ -11286,8 +10976,7 @@ unsafe fn molding_paths(d: *mut Draw, include_locked: bool) {
                             let mut band: [V; 4] = [a, b, add(b, off), add(a, off)];
                             path(
                                 d,
-                                &raw mut band as *mut V,
-                                4,
+                                &band,
                                 true,
                                 4294967295u32,
                                 blend_color(
@@ -11349,8 +11038,7 @@ unsafe fn molding_plan(d: *mut Draw) {
                 owner(d, o);
                 path(
                     d,
-                    &raw mut q as *mut V,
-                    6,
+                    &q,
                     true,
                     ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                         | ((38u8 as u32) << 16)),
@@ -11428,7 +11116,7 @@ unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
                         add(q, mul(u, scale * 6.0f64)),
                         sub(q, mul(u, scale * 6.0f64)),
                     ];
-                    path(d, &raw mut tri as *mut V, 3, true, ink, ink, 1);
+                    path(d, &tri, true, ink, ink, 1);
                     if (*text(c, c"label".as_ptr().cast_mut())) != 0 {
                         let mut ring: [V; 24] = [V::default(); 24];
                         let center: V = sub(q, mul(n, 10.0f64 * scale));
@@ -11447,8 +11135,7 @@ unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
                         }
                         path(
                             d,
-                            &raw mut ring as *mut V,
-                            24,
+                            &ring,
                             true,
                             ink,
                             ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
@@ -11528,7 +11215,7 @@ unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
             a,
             add(a, mul(rotate(u, -focal), reach)),
         ];
-        path(d, &raw mut fan as *mut V, 3, false, ink, 4294967295u32, 1);
+        path(d, &fan, false, ink, 4294967295u32, 1);
         let mut q: [V; 4] = [V::default(); 4];
         footprint(
             a,
@@ -11537,7 +11224,7 @@ unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
             10.0f64 * scale,
             &raw mut q as *mut V,
         );
-        path(d, &raw mut q as *mut V, 4, true, ink, ink, 1);
+        path(d, &q, true, ink, ink, 1);
         dashed(d, a, b, ink);
         if !flag(c, c"noLabel".as_ptr().cast_mut()) {
             caption(
@@ -11689,22 +11376,13 @@ unsafe fn camera_plan(d: *mut Draw) {
             }
             path(
                 d,
-                &raw mut sector as *mut V,
-                ((size_of::<[V; 26]>() / size_of::<V>()) as i32),
+                &sector,
                 true,
                 4294967295u32,
                 blend_color(PALETTE.get().background, ink, 0.18f64),
                 1,
             );
-            path(
-                d,
-                &raw mut tips as *mut V,
-                ((size_of::<[V; 3]>() / size_of::<V>()) as i32),
-                true,
-                ink,
-                ink,
-                1,
-            );
+            path(d, &tips, true, ink, ink, 1);
         } else if option(
             camera_defaults(plan()),
             c"alwaysShowActive".as_ptr().cast_mut(),
@@ -11784,12 +11462,11 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                                     }
                                 }
                                 let mut q = points(loop_);
-                                path(d, q.as_mut_ptr(), n, true, shade, fill, 1);
+                                path(d, vertex_prefix(&q, n), true, shade, fill, 1);
                                 if !(*d).writer.is_null() {
-                                    dxf_pattern(
+                                    write_pattern(
                                         (*d).writer,
-                                        q.as_mut_ptr(),
-                                        n,
+                                        vertex_prefix(&q, n),
                                         shade,
                                         (-3.141592653589793f64) * 0.25f64,
                                         8.0f64 / tool_zoom(),
@@ -11850,7 +11527,7 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                     segment(d, a, foot, ink, 2);
                 }
                 let mut tip: [V; 3] = [head, add(foot, side), sub(foot, side)];
-                path(d, &raw mut tip as *mut V, 3, true, ink, ink, 1);
+                path(d, &tip, true, ink, ink, 1);
                 disk_plan(d, a, size * 0.12f64, ink, ink, 1);
                 disk_plan(
                     d,
@@ -12096,8 +11773,7 @@ unsafe fn opening_callout(d: *mut Draw, o: *mut Json, pos: V, marks: *mut Json) 
     }
     path(
         d,
-        &raw mut q as *mut V,
-        n,
+        vertex_prefix(&q, n),
         true,
         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
         ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
@@ -12380,8 +12056,7 @@ unsafe fn plan_tables(d: *mut Draw, p: *mut Json) {
                 let mut q: [V; 4] = [pos, v(end.x, pos.y), end, v(pos.x, end.y)];
                 path(
                     d,
-                    &raw mut q as *mut V,
-                    4,
+                    &q,
                     true,
                     ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                         | ((38u8 as u32) << 16)),
@@ -12439,10 +12114,9 @@ unsafe fn layer_pattern(d: *mut Draw, q: *mut V, dir: V, mut spacing: f64) {
         return;
     }
     if !(*d).writer.is_null() {
-        dxf_pattern(
+        write_pattern(
             (*d).writer,
-            q,
-            4,
+            raw_slice(q, 4),
             rgb(11381151u32),
             atan2(dir.y, dir.x),
             spacing,
@@ -12528,8 +12202,7 @@ unsafe extern "C" fn draw_layer_strip(
     {
         path(
             d,
-            q,
-            4,
+            raw_slice(q, 4),
             true,
             4294967295u32,
             rgb(plan_color(scene_library(), plan(), material0, 14868438u32)),
@@ -12678,7 +12351,7 @@ unsafe fn reference_walls(
                         segment(d, q[0], q[1], ink, 1);
                         segment(d, q[3], q[2], ink, 1);
                     } else {
-                        path(d, &raw mut q as *mut V, 4, true, ink, 4294967295u32, 1);
+                        path(d, &q, true, ink, 4294967295u32, 1);
                     }
                 }
             }
@@ -12737,8 +12410,7 @@ unsafe fn draw_all(d: *mut Draw) {
                     let highlight: bool = !app().printing.get() && (room_selected(i) as i32) != 0;
                     path(
                         d,
-                        r.p,
-                        r.n,
+                        raw_slice(r.p, r.n),
                         true,
                         (if (highlight as i32) != 0 {
                             PALETTE.get().line
@@ -12903,8 +12575,7 @@ unsafe fn draw_all(d: *mut Draw) {
                     }
                     path(
                         d,
-                        &raw mut q as *mut V,
-                        4,
+                        &q,
                         true,
                         rgb(5591627u32),
                         rgb((if (basement as i32) != 0 {
@@ -12963,15 +12634,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         );
                     }
                     if show_frame {
-                        path(
-                            d,
-                            &raw mut q as *mut V,
-                            4,
-                            true,
-                            4294967295u32,
-                            rgb(16052976u32),
-                            1,
-                        );
+                        path(d, &q, true, 4294967295u32, rgb(16052976u32), 1);
                         framing_edges(
                             p,
                             neighbors,
@@ -13004,8 +12667,7 @@ unsafe fn draw_all(d: *mut Draw) {
                     );
                     path(
                         d,
-                        &raw mut q as *mut V,
-                        4,
+                        &q,
                         true,
                         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                             | ((38u8 as u32) << 16)),
@@ -13064,8 +12726,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         if (solid as i32) != 0 && (upper as i32) != 0 {
                             path(
                                 d,
-                                &raw mut q as *mut V,
-                                4,
+                                &q,
                                 true,
                                 ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                                     | ((38u8 as u32) << 16)),
@@ -13287,8 +12948,7 @@ unsafe fn draw_all(d: *mut Draw) {
                     );
                     path(
                         d,
-                        &raw mut c.q as *mut V,
-                        c.n,
+                        vertex_prefix(&c.q, c.n),
                         true,
                         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                             | ((38u8 as u32) << 16)),
@@ -13882,8 +13542,7 @@ unsafe fn walk_arrow(d: *mut Draw, route: *mut Route, at0: f64, end: bool, scale
     let mut head: [V; 3] = [add(back, half), p, sub(back, half)];
     path(
         d,
-        &raw mut head as *mut V,
-        3,
+        &head,
         end,
         color,
         if (end as i32) != 0 {
@@ -13924,14 +13583,13 @@ unsafe fn key_marker(d: *mut Draw, r: *mut Route, index: i32, scale: f64, color:
     ];
     path(
         d,
-        &raw mut body as *mut V,
-        4,
+        &body,
         true,
         color,
         ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
         1,
     );
-    path(d, &raw mut lens as *mut V, 4, true, color, color, 1);
+    path(d, &lens, true, color, color, 1);
     let mut label: [i8; 20] = [0; 20];
     snprintf(
         &raw mut label as *mut i8,
@@ -13974,7 +13632,7 @@ unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
         if draft {
             (*d).dash = 4;
         }
-        path(d, r.pts, r.n, false, ink, 4294967295u32, 2);
+        path(d, raw_slice(r.pts, r.n), false, ink, 4294967295u32, 2);
         (*d).dash = dash;
         if !(*d).dc.is_null() {
             let spacing: f64 = fmax(48.0f64, 60.0f64 * scale);
@@ -14151,8 +13809,7 @@ unsafe fn draft_walk(d: *mut Draw) {
     if path_curve(walk, &raw mut placed) {
         path(
             d,
-            placed.pts,
-            placed.n,
+            raw_slice(placed.pts, placed.n),
             false,
             ((((40u8 as i32) | (((119u8 as u16) as i32) << 8)) as u32) | ((155u8 as u32) << 16)),
             4294967295u32,
@@ -14191,7 +13848,7 @@ unsafe fn plan_axes(d: *mut Draw, base: V) {
                 let n: V = mul(perp(u), 3.5f64);
                 let mut pts: [V; 3] = [tip, add(a, n), sub(a, n)];
                 segment(d, base, tip, ink, 2);
-                path(d, &raw mut pts as *mut V, 3, true, ink, ink, 1);
+                path(d, &pts, true, ink, ink, 1);
                 styled_caption(
                     d,
                     add(tip, mul(u, 10.0f64)),
@@ -14248,8 +13905,7 @@ pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
                 d.dash = i;
                 path(
                     &raw mut d,
-                    &raw mut q as *mut V,
-                    4,
+                    &q,
                     true,
                     color0,
                     4294967295u32,
@@ -14290,8 +13946,7 @@ unsafe extern "C" fn ghost_wall(ctx: *mut c_void, w: *mut Json, a: V, b: V, movi
     q[3] = sub(a, n);
     path(
         d,
-        &raw mut q as *mut V,
-        4,
+        &q,
         true,
         PALETTE.get().line,
         4294967295u32,
@@ -14457,8 +14112,7 @@ unsafe fn group_preview(d: *mut Draw, g: *mut PlanGrips, start: V, end: V) {
                 }
                 path(
                     d,
-                    &raw mut q as *mut V,
-                    n,
+                    vertex_prefix(&q, n),
                     n == 4,
                     PALETTE.get().line,
                     4294967295u32,
@@ -14582,8 +14236,7 @@ unsafe fn preview_wall_band(d: *mut Draw, band: *mut V, n: i32) {
     }
     path(
         d,
-        band,
-        n,
+        raw_slice(band, n),
         true,
         PALETTE.get().line,
         if (filled as i32) != 0 {
@@ -14732,8 +14385,7 @@ unsafe extern "C" fn draw_dim_handle(data: *mut c_void, code: i32, p: V) {
     );
     path(
         d,
-        &raw mut q as *mut V,
-        4,
+        &q,
         true,
         PALETTE.get().line,
         if (point0 as i32) != 0 {
@@ -14789,15 +14441,7 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                         {
                             let mut q: [V; 4] = [V::default(); 4];
                             footprint(xy(at(pts, j)), 0.0f64, size, size, &raw mut q as *mut V);
-                            path(
-                                d,
-                                &raw mut q as *mut V,
-                                4,
-                                true,
-                                PALETTE.get().line,
-                                PALETTE.get().handle,
-                                1,
-                            );
+                            path(d, &q, true, PALETTE.get().line, PALETTE.get().handle, 1);
                         }
                         j += 1;
                     }
@@ -14850,15 +14494,7 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                             j += 1;
                         }
                     }
-                    path(
-                        d,
-                        &raw mut q as *mut V,
-                        ((size_of::<[V; 16]>() / size_of::<V>()) as i32),
-                        true,
-                        PALETTE.get().line,
-                        PALETTE.get().secondary,
-                        1,
-                    );
+                    path(d, &q, true, PALETTE.get().line, PALETTE.get().secondary, 1);
                 } else {
                     let wire: bool = code == GRIP_MOVE
                         && !get(app().sel.get(), c"from".as_ptr().cast_mut()).is_null()
@@ -14879,8 +14515,7 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                     );
                     path(
                         d,
-                        &raw mut q as *mut V,
-                        4,
+                        vertex_prefix(&q, 4),
                         true,
                         PALETTE.get().line,
                         if (moving as i32) != 0 {
@@ -14993,8 +14628,7 @@ unsafe fn paint_overlay(d: *mut Draw) {
                     let room: Room = *app().faces.get().room.offset(h.room as isize);
                     path(
                         d,
-                        room.p,
-                        room.n,
+                        raw_slice(room.p, room.n),
                         true,
                         PALETTE.get().line,
                         4294967295u32,
@@ -15020,28 +14654,12 @@ unsafe fn paint_overlay(d: *mut Draw) {
                         num(owner, c"depth".as_ptr().cast_mut()),
                         &raw mut q as *mut V,
                     );
-                    path(
-                        d,
-                        &raw mut q as *mut V,
-                        4,
-                        true,
-                        PALETTE.get().line,
-                        4294967295u32,
-                        3,
-                    );
+                    path(d, &q, true, PALETTE.get().line, 4294967295u32, 3);
                 } else {
                     let b: Bounds = item_bounds(owner);
                     if b.valid {
                         let mut q: [V; 4] = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
-                        path(
-                            d,
-                            &raw mut q as *mut V,
-                            4,
-                            true,
-                            PALETTE.get().line,
-                            4294967295u32,
-                            3,
-                        );
+                        path(d, &q, true, PALETTE.get().line, 4294967295u32, 3);
                     }
                 }
                 last = owner;
@@ -15247,15 +14865,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         let mut q: [V; 6] = [V::default(); 6];
         if corner_preview(app().mouse.get(), &raw mut q as *mut V) {
             d.dash = 1;
-            path(
-                &raw mut d,
-                &raw mut q as *mut V,
-                6,
-                true,
-                PALETTE.get().line,
-                4294967295u32,
-                1,
-            );
+            path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 1);
             d.dash = 0;
             disk_plan(
                 &raw mut d,
@@ -15395,15 +15005,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         };
         let mut q: [V; 4] = [a, v(a.x, b.y), b, v(b.x, a.y)];
         d.dash = 1;
-        path(
-            &raw mut d,
-            &raw mut q as *mut V,
-            4,
-            true,
-            PALETTE.get().line,
-            4294967295u32,
-            1,
-        );
+        path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 1);
         d.dash = 0;
         if box_ {
             let c: V = mul(add(a, b), 0.5f64);
@@ -15417,8 +15019,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             );
             path(
                 &raw mut d,
-                &raw mut q as *mut V,
-                4,
+                &q,
                 true,
                 PALETTE.get().line,
                 ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
@@ -15544,8 +15145,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     box_[2] = add(c, v((-1.1f64) * r, 0.8f64 * r));
                     path(
                         &raw mut d,
-                        &raw mut box_ as *mut V,
-                        3,
+                        vertex_prefix(&box_, 3),
                         true,
                         ink,
                         4294967295u32,
@@ -15563,15 +15163,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         1.7f64 * r,
                         &raw mut box_ as *mut V,
                     );
-                    path(
-                        &raw mut d,
-                        &raw mut box_ as *mut V,
-                        4,
-                        true,
-                        ink,
-                        4294967295u32,
-                        2,
-                    );
+                    path(&raw mut d, &box_, true, ink, 4294967295u32, 2);
                 }
                 SNAP_CROSS => {
                     let mut i: i32 = -1i32;
@@ -15598,15 +15190,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         disk_plan(&raw mut d, c, 0.45f64 * r, ink, ink, 1);
                     }
                     footprint(c, 0.0f64, 2.0f64 * r, 2.0f64 * r, &raw mut box_ as *mut V);
-                    path(
-                        &raw mut d,
-                        &raw mut box_ as *mut V,
-                        4,
-                        true,
-                        ink,
-                        4294967295u32,
-                        2,
-                    );
+                    path(&raw mut d, &box_, true, ink, 4294967295u32, 2);
                 }
             }
         }
@@ -15688,15 +15272,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 PALETTE.get().line,
             );
         } else {
-            path(
-                &raw mut d,
-                &raw mut q as *mut V,
-                4,
-                true,
-                PALETTE.get().line,
-                4294967295u32,
-                2,
-            );
+            path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
             dashed(&raw mut d, a, b, PALETTE.get().line);
         }
     }
@@ -15716,8 +15292,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         );
         path(
             &raw mut d,
-            &raw mut box_ as *mut V,
-            4,
+            &box_,
             true,
             PALETTE.get().line,
             PALETTE.get().line,
@@ -15784,15 +15359,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         i += 1;
                     }
                 }
-                path(
-                    &raw mut d,
-                    &raw mut ring0 as *mut V,
-                    ((size_of::<[V; 16]>() / size_of::<V>()) as i32),
-                    true,
-                    rgb(1483594u32),
-                    4294967295u32,
-                    2,
-                );
+                path(&raw mut d, &ring0, true, rgb(1483594u32), 4294967295u32, 2);
             }
             if dist(q[(n - 1) as usize], q[(n - 2) as usize]) > 1.0f64
                 && (option(
@@ -15812,8 +15379,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         }
         path(
             &raw mut d,
-            &raw mut q as *mut V,
-            n,
+            vertex_prefix(&q, n),
             !site_drawing && (app().sketch_closed.get() as i32) != 0 && n >= 3,
             PALETTE.get().line,
             4294967295u32,
@@ -15833,8 +15399,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     );
                     path(
                         &raw mut d,
-                        &raw mut box_ as *mut V,
-                        4,
+                        &box_,
                         true,
                         PALETTE.get().line,
                         (if i != 0 {
@@ -15896,8 +15461,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 footprint(a, 0.0f64, grip, grip, &raw mut q as *mut V);
                 path(
                     &raw mut d,
-                    &raw mut q as *mut V,
-                    4,
+                    &q,
                     true,
                     PALETTE.get().line,
                     PALETTE.get().handle,
@@ -15927,8 +15491,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     );
                     path(
                         &raw mut d,
-                        &raw mut q as *mut V,
-                        4,
+                        &q,
                         true,
                         PALETTE.get().line,
                         PALETTE.get().secondary,
@@ -16086,15 +15649,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     } else {
                         PALETTE.get().handle
                     };
-                    path(
-                        &raw mut d,
-                        &raw mut q as *mut V,
-                        4,
-                        true,
-                        PALETTE.get().line,
-                        handle,
-                        1,
-                    );
+                    path(&raw mut d, &q, true, PALETTE.get().line, handle, 1);
                 }
                 i += 1;
             }
@@ -16288,8 +15843,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
             path(
                 &raw mut d,
-                &raw mut q as *mut V,
-                n,
+                vertex_prefix(&q, n),
                 true,
                 PALETTE.get().line,
                 4294967295u32,
@@ -16338,8 +15892,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             }
             path(
                 &raw mut d,
-                &raw mut q as *mut V,
-                4,
+                &q,
                 true,
                 (if (c.fit as i32) != 0 {
                     PALETTE.get().line
@@ -16428,8 +15981,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             let mut rect0: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
             path(
                 &raw mut d,
-                &raw mut rect0 as *mut V,
-                4,
+                &rect0,
                 true,
                 PALETTE.get().line,
                 4294967295u32,
@@ -16656,15 +16208,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         i += 1;
                     }
                 }
-                path(
-                    &raw mut d,
-                    &raw mut q as *mut V,
-                    ((size_of::<[V; 48]>() / size_of::<V>()) as i32),
-                    true,
-                    PALETTE.get().line,
-                    4294967295u32,
-                    2,
-                );
+                path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
                 dimension(&raw mut d, center, q[0], 0.0f64);
             } else if app().handle.get() > GRIP_MOVE && app().handle.get() < GRIP_END {
                 let draft: *mut Json = copy(app().sel.get());
@@ -16689,15 +16233,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                             depth,
                             &raw mut q as *mut V,
                         );
-                        path(
-                            &raw mut d,
-                            &raw mut q as *mut V,
-                            4,
-                            true,
-                            PALETTE.get().line,
-                            4294967295u32,
-                            2,
-                        );
+                        path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
                         preview_supported_items(&raw mut d, draft);
                         if app().handle.get() == GRIP_ROTATE {
                             dashed(&raw mut d, xy(draft), b, PALETTE.get().line);
@@ -16824,8 +16360,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 preview_ring(&mut q, app().handle.get(), a, b);
                 path(
                     &raw mut d,
-                    q.as_mut_ptr(),
-                    q.len() as i32,
+                    &q,
                     !open_edit_path(app().sel.get()),
                     PALETTE.get().line,
                     u32::MAX,
@@ -16842,8 +16377,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 let mut fp: Footprint = cabinet_outline(cabinet(plan(), draft), false);
                 path(
                     &raw mut d,
-                    &raw mut fp.pt as *mut V,
-                    fp.n,
+                    vertex_prefix(&fp.pt, fp.n),
                     true,
                     (if (fits as i32) != 0 {
                         PALETTE.get().line
@@ -16869,15 +16403,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     num(app().sel.get(), c"depth".as_ptr().cast_mut()),
                     &raw mut q as *mut V,
                 );
-                path(
-                    &raw mut d,
-                    &raw mut q as *mut V,
-                    4,
-                    true,
-                    PALETTE.get().line,
-                    4294967295u32,
-                    2,
-                );
+                path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
                 if !app().drag_copy.get()
                     && !get(app().sel.get(), c"catalogId".as_ptr().cast_mut()).is_null()
                 {
@@ -16909,8 +16435,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 let mut outline0: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
                 path(
                     &raw mut d,
-                    &raw mut outline0 as *mut V,
-                    4,
+                    &outline0,
                     true,
                     PALETTE.get().line,
                     4294967295u32,
@@ -16953,8 +16478,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 );
                 path(
                     &raw mut d,
-                    &raw mut q as *mut V,
-                    4,
+                    &q,
                     true,
                     PALETTE.get().line,
                     PALETTE.get().fill,
@@ -17023,8 +16547,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             let mut box_: [V; 4] = [a, v(b.x, a.y), b, v(a.x, b.y)];
             path(
                 &raw mut d,
-                &raw mut box_ as *mut V,
-                4,
+                &box_,
                 true,
                 PALETTE.get().line,
                 4294967295u32,
@@ -17100,15 +16623,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     i += 1;
                 }
             }
-            path(
-                &raw mut d,
-                &raw mut q as *mut V,
-                64,
-                true,
-                PALETTE.get().line,
-                4294967295u32,
-                2,
-            );
+            path(&raw mut d, &q, true, PALETTE.get().line, 4294967295u32, 2);
         } else {
             segment(&raw mut d, a, b, PALETTE.get().line, 2);
         }
@@ -17132,8 +16647,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         );
         path(
             &raw mut d,
-            &raw mut q as *mut V,
-            4,
+            &q,
             true,
             ((((255u8 as i32) | (((0u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)),
             4294967295u32,
@@ -17192,8 +16706,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             overlay.dash = 4;
             path(
                 &raw mut overlay,
-                &raw mut q as *mut V,
-                ((size_of::<[V; 25]>() / size_of::<V>()) as i32),
+                &q,
                 false,
                 PALETTE.get().line,
                 4294967295u32,
@@ -17213,8 +16726,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             let r: Room = *app().faces.get().room.offset(i as isize);
             path(
                 &raw mut overlay,
-                r.p,
-                r.n,
+                raw_slice(r.p, r.n),
                 true,
                 PALETTE.get().line,
                 4294967295u32,
@@ -17254,8 +16766,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 let mut fp: Footprint = cabinet_outline(cabinet(plan(), preview), false);
                 path(
                     &raw mut d,
-                    &raw mut fp.pt as *mut V,
-                    fp.n,
+                    vertex_prefix(&fp.pt, fp.n),
                     true,
                     color,
                     4294967295u32,
@@ -17270,22 +16781,14 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     num(preview, c"depth".as_ptr().cast_mut()),
                     &raw mut q as *mut V,
                 );
-                path(
-                    &raw mut d,
-                    &raw mut q as *mut V,
-                    4,
-                    true,
-                    color,
-                    4294967295u32,
-                    1,
-                );
+                path(&raw mut d, &q, true, color, 4294967295u32, 1);
             }
             drop(preview);
         }
     }
 }
 
-unsafe fn fit_region(b: Bounds, padding: f64, minimum: f64) {
+fn fit_region(b: Bounds, padding: f64, minimum: f64) {
     app().center.set(mul(add(b.lo, b.hi), 0.5f64));
     let extent: V = sub(b.hi, b.lo);
     let pad: f64 = fmin(

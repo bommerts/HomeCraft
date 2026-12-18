@@ -1379,7 +1379,7 @@ pub unsafe extern "C" fn schedule_dxf(w: *mut DxfWriter, t: *mut Json, o: *mut J
             v(origin.x + g.w, y + g.row),
             v(origin.x, y + g.row),
         ];
-        dxf_path(w, r.as_mut_ptr(), 4, true, ink, row_color(i, last), 1.0, 0);
+        write_dxf_path(w, &r, true, ink, row_color(i, last), 1.0, 0);
         let middle = y + g.row * 0.5;
         if n == 0 && i == 0 && !last {
             let p = v(origin.x + g.w * 0.5, middle);
@@ -1396,7 +1396,7 @@ pub unsafe extern "C" fn schedule_dxf(w: *mut DxfWriter, t: *mut Json, o: *mut J
             let (left, right) = (origin.x + x[0], origin.x + x[1]);
             if j != 0 {
                 let mut q = [v(left, y), v(left, y + g.row)];
-                dxf_path(w, q.as_mut_ptr(), 2, false, ink, u32::MAX, 1.0, 0);
+                write_dxf_path(w, &q, false, ink, u32::MAX, 1.0, 0);
             }
             let (align, x) = match c.text(c"align").to_bytes() {
                 b"right" => (2, right - g.size / 3.0),

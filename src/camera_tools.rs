@@ -1,5 +1,5 @@
 use crate::*;
-unsafe fn view_aspect() -> f64 {
+fn view_aspect() -> f64 {
     return if app().width.get() != 0 && app().height.get() != 0 {
         ((app().width.get() as f64) / (app().height.get() as f64))
     } else {

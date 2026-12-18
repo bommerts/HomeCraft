@@ -1753,7 +1753,7 @@ unsafe fn align_stair_walls(o: *mut Json) {
     set_stair_position(o, q);
 }
 
-unsafe fn stair_index() -> i32 {
+fn stair_index() -> i32 {
     return if app().variant.get() == STAIR_KIND {
         8
     } else {

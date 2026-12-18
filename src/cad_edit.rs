@@ -16,40 +16,33 @@ pub unsafe extern "C" fn cad_selected(o: *mut Json) -> bool {
         && find_id(get(plan(), c"cadShapes".as_ptr().cast_mut()), id(o)) == o;
 }
 
-unsafe fn intersect(a: V, u: V, b: V, w: V, ta: *mut f64, tb: *mut f64) -> bool {
-    let det: f64 = cross(u, w);
-    if fabs(det) < 1e-10f64 {
-        return false;
+fn intersect(a: V, u: V, b: V, w: V) -> Option<(f64, f64)> {
+    let det = cross(u, w);
+    if det.abs() < 1e-10 {
+        return None;
     }
-    let diff: V = sub(b, a);
-    (*ta) = cross(diff, w) / det;
-    (*tb) = cross(diff, u) / det;
-    return (fpclassify(2, 1, -1i32, -2i32, 0, *ta as f64) <= 0
-        && fpclassify(2, 1, -1i32, -2i32, 0, *tb as f64) <= 0);
+    let diff = sub(b, a);
+    let t = cross(diff, w) / det;
+    let s = cross(diff, u) / det;
+    (t.is_finite() && s.is_finite()).then_some((t, s))
 }
 
-unsafe fn closest_edge(pts: *mut Json, close: bool, p: V, q: *mut V) -> i32 {
-    let mut best: f64 = 1e+30f64;
-    let n: i32 = count(pts);
-    let mut edge: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        while (i < (if (close as i32) != 0 { n } else { (n - 1) })) {
-            {
-                let a: V = xy(at(pts, i));
-                let b: V = xy(at(pts, (i + 1) % n));
-                let hit: V = closest(p, a, b);
-                let dst: f64 = dist(p, hit);
-                if dst < best && dist(a, b) > 0.05f64 {
-                    best = dst;
-                    (*q) = hit;
-                    edge = i;
-                }
-            }
-            i += 1;
+fn closest_edge(pts: PlanRef<'_>, closed: bool, p: V) -> Option<(i32, V)> {
+    let mut best = 1e30;
+    let n = pts.count();
+    let mut edge = None;
+    let count = if closed { n } else { n - 1 };
+    for i in 0..count {
+        let a = pts.at(i).xy();
+        let b = pts.at((i + 1) % n).xy();
+        let hit = closest(p, a, b);
+        let distance = dist(p, hit);
+        if distance < best && dist(a, b) > 0.05 {
+            best = distance;
+            edge = Some((i, hit));
         }
     }
-    return edge;
+    edge
 }
 
 unsafe fn clear_shape(o: *mut Json) {
@@ -297,11 +290,9 @@ pub unsafe extern "C" fn cad_split(o: *mut Json, q: V) -> bool {
         return false;
     }
     let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-    let mut split0: V = V::default();
-    let k: i32 = closest_edge(pts, closed, q, &raw mut split0);
-    if k < 0 {
+    let Some((k, split0)) = closest_edge(PlanRef::from_raw(pts), closed, q) else {
         return false;
-    }
+    };
     if is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
         let fraction: f64 = dist(a, split0) / dist(a, vertex(PlanRef::from_raw(o), 1));
         if fraction < 0.01f64 || fraction > 0.99f64 {
@@ -393,11 +384,9 @@ pub unsafe extern "C" fn cad_edit(
     let q: V = vertex(PlanRef::from_raw(b), 0);
     let u: V = sub(vertex(PlanRef::from_raw(a), 1), p);
     let v0: V = sub(vertex(PlanRef::from_raw(b), 1), q);
-    let mut t: f64 = 0.0;
-    let mut s: f64 = 0.0;
-    if !intersect(p, u, q, v0, &raw mut t, &raw mut s) {
+    let Some((t, _)) = intersect(p, u, q, v0) else {
         return false;
-    }
+    };
     let x: V = add(p, mul(u, t));
     let k1: V = keep_end(a, x, pick_a);
     let k2: V = keep_end(b, x, pick_b);
@@ -480,8 +469,88 @@ pub unsafe extern "C" fn cad_edit(
     return true;
 }
 
-/* Analytic intersections keep the trim ends of curved boundaries on the curve. */
+/// Analytic intersections keep the trimmed ends exactly on a curved boundary.
+/// Emit hits in drawing order. The caller can bound the work and storage.
+pub(crate) fn line_hits(
+    boundary: PlanRef<'_>,
+    a: V,
+    b: V,
+    ray: bool,
+    limit: usize,
+    mut emit: impl FnMut(V),
+) {
+    let u = sub(b, a);
+    if length(u) < 1e-9 || limit == 0 {
+        return;
+    }
+    let mut remaining = limit;
+    let arc = boundary.is(c"kind", c"arc");
+    let ellipse = boundary.is(c"kind", c"ellipse") && !boundary.flag(c"oval");
+    let start = vertex(boundary, 0);
+    let curve = if arc {
+        arc_through(start, vertex(boundary, 1), vertex(boundary, 2))
+    } else if ellipse || boundary.is(c"kind", c"circle") {
+        Some((start, 0.0))
+    } else {
+        None
+    };
+    let on_line = |t: f64| t >= -1e-8 && (ray || t <= 1.0 + 1e-8);
+    if let Some((center, sweep)) = curve {
+        let rx = if arc {
+            dist(start, center)
+        } else {
+            boundary.number(c"rx", boundary.num(c"r"))
+        };
+        let ry = boundary.number(c"ry", rx);
+        if rx <= 1e-12 || ry <= 1e-12 {
+            return;
+        }
+        let local = |p: V| {
+            let q = rotate(p, -boundary.num(c"rot"));
+            v(q.x / rx, q.y / ry)
+        };
+        let x = local(sub(a, center));
+        let d = local(u);
+        let qa = dot(d, d);
+        let qb = dot(x, d);
+        let qc = dot(x, x) - 1.0;
+        let disc = qb * qb - qa * qc;
+        if disc < -1e-10 || qa <= 0.0 {
+            return;
+        }
+        let root = sqrt(fmax(0.0, disc));
+        for t in [(-qb - root) / qa, (-qb + root) / qa] {
+            if on_line(t) {
+                let hit = add(a, mul(u, t));
+                if !arc || (-1e-7..=1.0 + 1e-7).contains(&arc_position(start, center, sweep, hit)) {
+                    emit(hit);
+                    remaining -= 1;
+                }
+            }
+            if disc <= 1e-12 || remaining == 0 {
+                break;
+            }
+        }
+        return;
+    }
+    let infinite = boundary.flag(c"infinite");
+    for (c, d) in cad_polyline(boundary, 96).segments() {
+        let Some((t, s)) = intersect(a, u, c, sub(d, c)) else {
+            continue;
+        };
+        if on_line(t) && (infinite || (-1e-8..=1.0 + 1e-8).contains(&s)) {
+            emit(add(a, mul(u, t)));
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+}
 
+/// # Safety
+/// The boundary is null or a live, read-only tree. A non-null output buffer
+/// has room for cap vertices and does not overlap the tree.
 #[no_mangle]
 pub unsafe extern "C" fn cad_line_hits(
     boundary: *mut Json,
@@ -491,131 +560,31 @@ pub unsafe extern "C" fn cad_line_hits(
     hits: *mut V,
     cap: i32,
 ) -> i32 {
-    let mut count0: i32 = 0;
-    let u: V = sub(b, a);
-    let len: f64 = length(u);
-    if len < 1e-09f64 || cap <= 0 {
+    if hits.is_null() || cap <= 0 {
         return 0;
     }
-    let arc: bool = is(
-        boundary,
-        c"kind".as_ptr().cast_mut(),
-        c"arc".as_ptr().cast_mut(),
+    // SAFETY: the separate output may be uninitialized. A path has at most
+    // 65,536 edges, so a larger buffer never needs to be borrowed.
+    let out = unsafe {
+        std::slice::from_raw_parts_mut(
+            hits.cast::<std::mem::MaybeUninit<V>>(),
+            cap.min(65_536) as usize,
+        )
+    };
+    let mut used = 0;
+    // SAFETY: the boundary stays live and unmodified while visiting its edges.
+    line_hits(
+        unsafe { PlanRef::from_raw(boundary) },
+        a,
+        b,
+        ray,
+        out.len(),
+        |hit| {
+            out[used].write(hit);
+            used += 1;
+        },
     );
-    let ellipse: bool = (is(
-        boundary,
-        c"kind".as_ptr().cast_mut(),
-        c"ellipse".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && !flag(boundary, c"oval".as_ptr().cast_mut());
-    let mut center: V = vertex(PlanRef::from_raw(boundary), 0);
-    let start: V = center;
-    let mut sweep: f64 = 0.0f64;
-    if ((arc as i32) != 0
-        && (arc_geometry(
-            start,
-            vertex(PlanRef::from_raw(boundary), 1),
-            vertex(PlanRef::from_raw(boundary), 2),
-            &raw mut center,
-            &raw mut sweep,
-        ) as i32)
-            != 0)
-        || (ellipse as i32) != 0
-        || (is(
-            boundary,
-            c"kind".as_ptr().cast_mut(),
-            c"circle".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        let rx: f64 = if (arc as i32) != 0 {
-            dist(start, center)
-        } else {
-            number(
-                boundary,
-                c"rx".as_ptr().cast_mut(),
-                num(boundary, c"r".as_ptr().cast_mut()),
-            )
-        };
-        let ry: f64 = number(boundary, c"ry".as_ptr().cast_mut(), rx);
-        if rx <= 1e-12f64 || ry <= 1e-12f64 {
-            return 0;
-        }
-        let mut x: V = rotate(sub(a, center), -num(boundary, c"rot".as_ptr().cast_mut()));
-        let mut d: V = rotate(u, -num(boundary, c"rot".as_ptr().cast_mut()));
-        x = v(x.x / rx, x.y / ry);
-        d = v(d.x / rx, d.y / ry);
-        let A: f64 = dot(d, d);
-        let B: f64 = dot(x, d);
-        let C: f64 = dot(x, x) - 1.0f64;
-        let disc: f64 = B * B - A * C;
-        if disc < (-1e-10f64) || A <= 0.0f64 {
-            return 0;
-        }
-        {
-            let mut i: i32 = -1i32;
-            'cycle1: while i <= 1 && count0 < cap {
-                {
-                    let t: f64 = ((-B) + (i as f64) * sqrt(fmax(0.0f64, disc))) / A;
-                    if (t >= (-1e-08f64) && ((ray as i32) != 0 || t <= 1.0f64 + 1e-08f64)) {
-                        let hit: V = add(a, mul(u, t));
-                        let at0: f64 = if (arc as i32) != 0 {
-                            arc_position(start, center, sweep, hit)
-                        } else {
-                            0.0f64
-                        };
-                        if at0 >= (-1e-07f64) && at0 <= 1.0f64 + 1e-07f64 {
-                            (*hits.offset({
-                                let old = count0;
-                                count0 += 1;
-                                old
-                            } as isize)) = hit;
-                        }
-                    }
-                    if disc <= 1e-12f64 {
-                        break 'cycle1;
-                    }
-                }
-                i += 2;
-            }
-        }
-        return count0;
-    }
-    let p: CadPath = cad_path(boundary, 96);
-    {
-        let mut i: i32 = if (p.closed as i32) != 0 { 0 } else { 1 };
-        while i < p.n && count0 < cap {
-            {
-                let c: V = *p.p.offset((((i + p.n) - 1) % p.n) as isize);
-                let mut t: f64 = 0.0;
-                let mut s: f64 = 0.0;
-                if ((intersect(
-                    a,
-                    u,
-                    c,
-                    sub(*p.p.offset(i as isize), c),
-                    &raw mut t,
-                    &raw mut s,
-                ) as i32)
-                    != 0
-                    && t >= (-1e-08f64)
-                    && ((ray as i32) != 0 || t <= 1.0f64 + 1e-08f64)
-                    && ((s >= (-1e-08f64) && s <= 1.0f64 + 1e-08f64)
-                        || (flag(boundary, c"infinite".as_ptr().cast_mut()) as i32) != 0))
-                {
-                    (*hits.offset({
-                        let old = count0;
-                        count0 += 1;
-                        old
-                    } as isize)) = add(a, mul(u, t));
-                }
-            }
-            i += 1;
-        }
-    }
-    free(p.p as *mut c_void);
-    return count0;
+    used as i32
 }
 
 #[no_mangle]
@@ -632,15 +601,17 @@ pub unsafe extern "C" fn cad_trim(
     let n: i32 = count(pts);
     let last: bool = dist(pick0, vertex(PlanRef::from_raw(o), n - 1))
         <= dist(pick0, vertex(PlanRef::from_raw(o), 0));
-    let mut q: V = V::default();
-    let k: i32 = if (extend as i32) != 0 {
-        (if (last as i32) != 0 { (n - 2) } else { 0 })
+    let k = if extend {
+        if last {
+            n - 2
+        } else {
+            0
+        }
+    } else if let Some((k, _)) = closest_edge(PlanRef::from_raw(pts), false, pick0) {
+        k
     } else {
-        closest_edge(pts, false, pick0, &raw mut q)
-    };
-    if k < 0 {
         return false;
-    }
+    };
     let mut a: V = vertex(PlanRef::from_raw(o), k);
     let mut b: V = vertex(PlanRef::from_raw(o), k + 1);
     if (extend as i32) != 0 && !last {
@@ -680,35 +651,26 @@ pub unsafe extern "C" fn cad_trim(
                         continue 'cycle1;
                     }
                 }
-                let cap: i32 = clamp(
-                    (count(get(bound, c"pts".as_ptr().cast_mut())) as f64) * 12.0f64,
-                    128.0f64,
-                    65536.0f64,
-                ) as i32;
-                let hits: *mut V =
-                    (resize(null_mut::<c_void>(), ((cap as usize) * size_of::<V>())) as *mut V);
-                let m: i32 = cad_line_hits(bound, a, b, extend, hits, cap);
-                {
-                    let mut j: i32 = 0;
-                    while j < m {
-                        {
-                            let t: f64 = dot(sub(*hits.offset(j as isize), a), u) / len2;
-                            if extend {
-                                if t > 1.0f64 + 1e-06f64 && t < hi {
-                                    hi = t;
-                                }
-                            } else if t > 1e-06f64 && t < 1.0f64 - 1e-06f64 {
-                                if t <= tp {
-                                    lo = fmax(lo, t);
-                                } else {
-                                    hi = fmin(hi, t);
-                                }
-                            }
+                let shape = PlanRef::from_raw(bound);
+                let cap = shape
+                    .field(c"pts")
+                    .count()
+                    .saturating_mul(12)
+                    .clamp(128, 65536);
+                line_hits(shape, a, b, extend, cap as usize, |hit| {
+                    let t = dot(sub(hit, a), u) / len2;
+                    if extend {
+                        if t > 1.0 + 1e-6 && t < hi {
+                            hi = t;
                         }
-                        j += 1;
+                    } else if t > 1e-6 && t < 1.0 - 1e-6 {
+                        if t <= tp {
+                            lo = fmax(lo, t);
+                        } else {
+                            hi = fmin(hi, t);
+                        }
                     }
-                }
-                free(hits as *mut c_void);
+                });
             }
             i += 1;
         }
@@ -771,19 +733,17 @@ unsafe fn offset_copy(o: *mut Json, mut amount: f64) -> *mut Json {
                     let w: V = unit(sub(vertex(PlanRef::from_raw(o), (i + 1) % n), p));
                     let x: V = add(p, mul(perp(u), amount));
                     let y: V = add(p, mul(perp(w), amount));
-                    let mut result: V = y;
-                    let mut t: f64 = 0.0;
-                    let mut s: f64 = 0.0;
+                    let mut result = y;
                     if !closed && i == n - 1 {
                         result = x;
-                    } else if ((closed as i32) != 0 || i != 0)
-                        && (intersect(x, u, y, w, &raw mut t, &raw mut s) as i32) != 0
-                    {
-                        if fabs(t) > 1000000.0f64 {
-                            drop(new_pts);
-                            return null_mut::<Json>();
+                    } else if closed || i != 0 {
+                        if let Some((t, _)) = intersect(x, u, y, w) {
+                            if t.abs() > 1e6 {
+                                drop(new_pts);
+                                return null_mut::<Json>();
+                            }
+                            result = add(x, mul(u, t));
                         }
-                        result = add(x, mul(u, t));
                     }
                     push(new_pts, point(result));
                 }
@@ -1188,121 +1148,72 @@ pub unsafe extern "C" fn cad_offset(o: *mut Json, amount: f64) -> *mut Json {
     return push(get(plan(), c"cadShapes".as_ptr().cast_mut()), r);
 }
 
-unsafe fn conversion_path(o: *mut Json, detail: i32) -> CadPath {
-    if detail < 3
-        || (!is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut())
-            && !is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"circle".as_ptr().cast_mut(),
-            )
-            && !is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"ellipse".as_ptr().cast_mut(),
-            ))
-    {
-        return cad_path(o, detail);
+fn conversion_path(shape: PlanRef<'_>, detail: i32) -> CadPolyline {
+    let kind = shape.text(c"kind").to_bytes();
+    if detail < 3 || !matches!(kind, b"arc" | b"circle" | b"ellipse") {
+        return cad_polyline(shape, detail);
     }
-    let segments: i32 = if detail > 1024 { 1024 } else { detail };
-    if is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-        let a: V = vertex(PlanRef::from_raw(o), 0);
-        let mut center: V = V::default();
-        let mut sweep: f64 = 0.0;
-        if !arc_geometry(
-            a,
-            vertex(PlanRef::from_raw(o), 1),
-            vertex(PlanRef::from_raw(o), 2),
-            &raw mut center,
-            &raw mut sweep,
-        ) {
-            return CadPath::default();
-        }
-        let mut out: CadPath = CadPath {
-            n: segments + 1,
-            ..Default::default()
+    let segments = detail.min(1024);
+    if kind == b"arc" {
+        let (a, b) = (vertex(shape, 0), vertex(shape, 2));
+        let Some((center, sweep)) = arc_through(a, vertex(shape, 1), b) else {
+            return CadPolyline::default();
         };
-        out.p = (resize(null_mut::<c_void>(), ((out.n as usize) * size_of::<V>())) as *mut V);
-        {
-            let mut i: i32 = 0;
-            while i < out.n {
-                (*out.p.offset(i as isize)) = add(
-                    center,
-                    rotate(sub(a, center), (sweep * (i as f64)) / (segments as f64)),
-                );
-                i += 1;
-            }
+        // Keep the original endpoints bit-for-bit when converting to lines.
+        let mut points = Vec::with_capacity(segments as usize + 1);
+        points.push(a);
+        for i in 1..segments {
+            let angle = sweep * f64::from(i) / f64::from(segments);
+            points.push(add(center, rotate(sub(a, center), angle)));
         }
-        (*out.p.offset(0isize)) = a;
-        (*out.p.offset(segments as isize)) = vertex(PlanRef::from_raw(o), 2);
-        return out;
+        points.push(b);
+        return CadPolyline {
+            points,
+            closed: false,
+        };
     }
-    if flag(o, c"oval".as_ptr().cast_mut()) {
-        let outline: CadPath = cad_path(o, 1024);
-        if outline.n < 3 {
+    if shape.flag(c"oval") {
+        let outline = cad_polyline(shape, 1024);
+        let ring = &outline.points;
+        if ring.len() < 3 {
             return outline;
         }
-        let mut length0: f64 = 0.0f64;
-        {
-            let mut i: i32 = 0;
-            while i < outline.n {
-                length0 += dist(
-                    *outline.p.offset(i as isize),
-                    *outline.p.offset(((i + 1) % outline.n) as isize),
-                );
-                i += 1;
-            }
-        }
-        let mut out: CadPath = CadPath {
-            n: segments,
-            closed: true,
-            ..Default::default()
-        };
-        out.p = (resize(null_mut::<c_void>(), ((out.n as usize) * size_of::<V>())) as *mut V);
-        let mut start: f64 = 0.0f64;
-        let mut edge: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < out.n {
-                {
-                    let t: f64 = (length0 * (i as f64)) / (segments as f64);
-                    let mut a: V = V::default();
-                    let mut b: V = V::default();
-                    let mut len: f64 = 0.0;
-                    'cycle4: loop {
-                        a = *outline.p.offset(edge as isize);
-                        b = *outline.p.offset(((edge + 1) % outline.n) as isize);
-                        len = dist(a, b);
-                        if start + len >= t || edge == outline.n - 1 {
-                            break 'cycle4;
-                        }
-                        start += len;
-                        edge += 1;
-                    }
-                    (*out.p.offset(i as isize)) = add(
-                        a,
-                        mul(
-                            sub(b, a),
-                            clamp((t - start) / fmax(1e-10f64, len), 0.0f64, 1.0f64),
-                        ),
-                    );
+        let length = ring
+            .iter()
+            .zip(ring.iter().cycle().skip(1))
+            .map(|(&a, &b)| dist(a, b))
+            .sum::<f64>();
+        let mut points = Vec::with_capacity(segments as usize);
+        let mut start = 0.0;
+        let mut edge = 0;
+        for i in 0..segments {
+            let t = length * f64::from(i) / f64::from(segments);
+            loop {
+                let a = ring[edge];
+                let b = ring[(edge + 1) % ring.len()];
+                let len = dist(a, b);
+                if start + len >= t || edge + 1 == ring.len() {
+                    let fraction = clamp((t - start) / fmax(1e-10, len), 0.0, 1.0);
+                    points.push(add(a, mul(sub(b, a), fraction)));
+                    break;
                 }
-                i += 1;
+                start += len;
+                edge += 1;
             }
         }
-        free(outline.p as *mut c_void);
-        return out;
+        return CadPolyline {
+            points,
+            closed: true,
+        };
     }
     if segments == 3 {
-        let mut out: CadPath = cad_path(o, 6);
-        if out.n == 6 {
-            out.n = 3;
-            (*out.p.offset(1isize)) = *out.p.offset(2isize);
-            (*out.p.offset(2isize)) = *out.p.offset(4isize);
+        let mut out = cad_polyline(shape, 6);
+        if out.points.len() == 6 {
+            out.points = out.points.into_iter().step_by(2).collect();
         }
         return out;
     }
-    return cad_path(o, segments);
+    cad_polyline(shape, segments)
 }
 
 #[no_mangle]
@@ -1408,53 +1319,36 @@ pub unsafe extern "C" fn cad_convert(o: *mut Json, target: *mut i8, detail: i32)
         || strcmp(target, c"cloud".as_ptr().cast_mut()) == 0
         || strcmp(target, c"segments".as_ptr().cast_mut()) == 0
     {
-        let path0: CadPath = conversion_path(o, detail);
-        let cloud: bool = strcmp(target, c"cloud".as_ptr().cast_mut()) == 0;
-        let split: bool = strcmp(target, c"segments".as_ptr().cast_mut()) == 0;
-        if (path0.n < 2
-            || ((cloud as i32) != 0 && !path0.closed)
-            || ((split as i32) != 0 && path0.n > 4096))
-        {
-            free(path0.p as *mut c_void);
+        let path0 = conversion_path(PlanRef::from_raw(o), detail);
+        let cloud = strcmp(target, c"cloud".as_ptr().cast_mut()) == 0;
+        let split = strcmp(target, c"segments".as_ptr().cast_mut()) == 0;
+        let n = path0.points.len();
+        if n < 2 || (cloud && !path0.closed) || (split && n > 4096) {
             return false;
         }
         if split {
-            select_one(null_mut::<Json>());
-            {
-                let mut i: i32 = if (path0.closed as i32) != 0 { 0 } else { 1 };
-                while i < path0.n {
-                    {
-                        let a: V = *path0.p.offset((((i + path0.n) - 1) % path0.n) as isize);
-                        let b: V = *path0.p.offset(i as isize);
-                        if dist(a, b) > 0.05f64 {
-                            toggle_selection(piece(
-                                o,
-                                c"line".as_ptr().cast_mut(),
-                                segment_pts(a, b),
-                                i == 1,
-                                i == path0.n - 1,
-                            ));
-                        }
-                    }
-                    i += 1;
+            select_one(null_mut());
+            for (i, (a, b)) in (usize::from(!path0.closed)..n).zip(path0.segments()) {
+                if dist(a, b) > 0.05 {
+                    toggle_selection(piece(
+                        o,
+                        c"line".as_ptr().cast_mut(),
+                        segment_pts(a, b),
+                        i == 1,
+                        i == n - 1,
+                    ));
                 }
             }
-            free(path0.p as *mut c_void);
             if selection_count() == 0 {
                 return false;
             }
             erase(plan(), o);
             return true;
         }
-        let points: *mut Json = node(ARRAY);
-        {
-            let mut i: i32 = 0;
-            while i < path0.n {
-                push(points, point(*path0.p.offset(i as isize)));
-                i += 1;
-            }
+        let points = node(ARRAY);
+        for vertex in path0.points {
+            push(points, point(vertex));
         }
-        free(path0.p as *mut c_void);
         if cloud {
             let mark: *mut Json = create(
                 plan(),
@@ -1686,7 +1580,10 @@ pub unsafe extern "C" fn cad_stretch_release(start: V, end: V) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn cad_picking() -> bool {
+pub extern "C" fn cad_picking() -> bool {
+    if !editor_available() {
+        return false;
+    }
     let cmd: i32 = app().variant.get();
     return cmd == CAD_PICK
         || cmd == CAD_BREAK
@@ -2376,4 +2273,68 @@ pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
         notice(wide_ptr!("Select a compatible CAD shape. Joining needs open lines or polylines with matching endpoints."));
     }
     return true;
+}
+
+#[cfg(test)]
+mod intersection_tests {
+    use super::*;
+
+    #[test]
+    fn circle_tangent_is_emitted_once_and_hits_respect_the_budget() {
+        let circle = json::Owned::from_bytes(br#"{"kind":"circle","pts":[{}],"r":2}"#).unwrap();
+        let hits = |y, limit| {
+            let mut points = Vec::new();
+            line_hits(circle.view(), v(-3.0, y), v(3.0, y), false, limit, |p| {
+                points.push(p.x)
+            });
+            points
+        };
+        assert_eq!(hits(0.0, 2), [-2.0, 2.0]);
+        assert_eq!(hits(2.0, 2), [0.0]);
+        assert_eq!(hits(0.0, 1), [-2.0]);
+        assert!(hits(0.0, 0).is_empty());
+        assert!(hits(2.5, 2).is_empty());
+    }
+
+    #[test]
+    fn native_hit_output_only_initializes_the_requested_prefix() {
+        let mut shape = json::Owned::from_bytes(br#"{"kind":"circle","pts":[{}],"r":2}"#).unwrap();
+        let mut out = [v(17.0, 19.0); 2];
+        let (a, b) = (v(-3.0, 0.0), v(3.0, 0.0));
+        // SAFETY: the shape is live and separate from the writable output.
+        unsafe {
+            assert_eq!(
+                cad_line_hits(shape.as_mut_ptr(), a, b, false, null_mut(), 1),
+                0
+            );
+            assert_eq!(
+                cad_line_hits(shape.as_mut_ptr(), a, b, false, out.as_mut_ptr(), -1),
+                0
+            );
+            assert_eq!(
+                cad_line_hits(shape.as_mut_ptr(), a, b, false, out.as_mut_ptr(), 1),
+                1
+            );
+        }
+        assert_eq!(out[0].x, -2.0);
+        assert_eq!((out[1].x, out[1].y), (17.0, 19.0));
+    }
+
+    #[test]
+    fn conversion_preserves_exact_endpoints_and_the_requested_vertex_count() {
+        let arc =
+            json::Owned::from_bytes(br#"{"kind":"arc","pts":[{"x":2},{"y":2},{"x":-2}]}"#).unwrap();
+        let path = conversion_path(arc.view(), 6);
+        assert_eq!(path.points.len(), 7);
+        assert_eq!(path.points[6].y, 0.0);
+        assert_eq!(path.points[6].x, -2.0);
+        let oval =
+            json::Owned::from_bytes(br#"{"kind":"ellipse","oval":true,"pts":[{}],"rx":6,"ry":3}"#)
+                .unwrap();
+        let path = conversion_path(oval.view(), 13);
+        assert!(path.closed);
+        assert_eq!(path.points.len(), 13);
+        let circle = json::Owned::from_bytes(br#"{"kind":"circle","pts":[{}],"r":2}"#).unwrap();
+        assert_eq!(conversion_path(circle.view(), 3).points.len(), 3);
+    }
 }

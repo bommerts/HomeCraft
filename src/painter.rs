@@ -1811,7 +1811,10 @@ unsafe extern "C" fn paint_readout(h: *mut c_void, message: u32, timer: u64, tim
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn paint_preview() -> *mut PaintSet {
+pub extern "C" fn paint_preview() -> *mut PaintSet {
+    if !editor_available() {
+        return null_mut();
+    }
     let paint_hover = PAINT_HOVER.with(Rc::clone);
     if app().tool.get() != PAINT_TOOL
         || app().view.get() != paint_hover.view.get()
@@ -1827,7 +1830,7 @@ pub unsafe extern "C" fn paint_preview() -> *mut PaintSet {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn paint_readout_text() -> *mut i8 {
+pub extern "C" fn paint_readout_text() -> *mut i8 {
     let paint_hover = PAINT_HOVER.with(Rc::clone);
     return if !paint_preview().is_null() {
         (paint_hover.label.as_ptr() as *mut i8)

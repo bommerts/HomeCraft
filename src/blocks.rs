@@ -1,10 +1,15 @@
 use crate::*;
+pub(crate) fn transform_block(b: PlanRef<'_>, p: V) -> V {
+    let scaled = v(p.x * b.number(c"sx", 1.0), p.y * b.number(c"sy", 1.0));
+    add(b.point(c"at"), rotate(scaled, b.num(c"angle")))
+}
+
+/// # Safety
+/// The block must be null or a live, unmodified tree during the call.
 #[no_mangle]
 pub unsafe extern "C" fn block_point(b: *mut Json, p: V) -> V {
-    let b = PlanRef::from_raw(b);
-
-    let scaled: V = v(p.x * b.number(c"sx", 1.0f64), p.y * b.number(c"sy", 1.0f64));
-    return add(b.point(c"at"), rotate(scaled, b.num(c"angle")));
+    // SAFETY: the tree is only borrowed to transform this point.
+    transform_block(unsafe { PlanRef::from_raw(b) }, p)
 }
 
 unsafe fn map_path(b: *mut Json, pts: *mut Json) {
@@ -68,14 +73,11 @@ pub unsafe extern "C" fn stretched_curve(b: *mut Json, s: *mut Json) -> bool {
 }
 
 unsafe fn stretch_curve(out: *mut Json, b: *mut Json, s: *mut Json) {
-    let curve: CadPath = cad_path(s, 192);
-    let pts: *mut Json = put(out, c"pts".as_ptr().cast_mut(), node(ARRAY));
-    {
-        let mut i: i32 = 0;
-        while i < curve.n {
-            push(pts, point(block_point(b, *curve.p.offset(i as isize))));
-            i += 1;
-        }
+    let curve = cad_polyline(PlanRef::from_raw(s), 192);
+    let pts = put(out, c"pts".as_ptr().cast_mut(), node(ARRAY));
+    let block = PlanRef::from_raw(b);
+    for p in curve.points {
+        push(pts, point(transform_block(block, p)));
     }
     setstr(
         out,
@@ -98,7 +100,6 @@ unsafe fn stretch_curve(out: *mut Json, b: *mut Json, s: *mut Json) {
             i += 1;
         }
     }
-    free(curve.p as *mut c_void);
 }
 
 #[no_mangle]

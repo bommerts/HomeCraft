@@ -1,10 +1,10 @@
 use crate::gl::{self, fixed::*};
 use crate::*;
-unsafe fn horizontal() -> V {
+fn horizontal() -> V {
     return v(-sin(app().yaw.get()), -cos(app().yaw.get()));
 }
 
-unsafe fn sight() -> f64 {
+fn sight() -> f64 {
     return fmax(
         0.01f64,
         if app().view.get() == WALK_VIEW {
@@ -215,7 +215,7 @@ unsafe fn motion_world() -> std::rc::Rc<WalkGeometry> {
     geometry
 }
 
-unsafe fn camera_eye() -> V3 {
+fn camera_eye() -> V3 {
     if app().view.get() == WALK_VIEW {
         return V3 {
             x: app().target.get().x,
@@ -772,7 +772,10 @@ pub unsafe extern "C" fn nav_click(x: i32, y: i32) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn camera_placement(tool: i32) -> bool {
+pub extern "C" fn camera_placement(tool: i32) -> bool {
+    if !editor_available() {
+        return false;
+    }
     if app().view.get() == PLAN_VIEW
         || app().view.get() == FRAME_VIEW
         || (walker_view() as i32) != 0
@@ -789,7 +792,7 @@ pub unsafe extern "C" fn camera_placement(tool: i32) -> bool {
             && app().variant.get() <= SPLASH_DRAW);
 }
 
-unsafe extern "C" fn ghost_face(user: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
+extern "C" fn ghost_face(user: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
     user;
     rgb;
     glVertex3d(a.x, a.y, a.z);
@@ -797,7 +800,7 @@ unsafe extern "C" fn ghost_face(user: *mut c_void, a: V3, b: V3, c: V3, rgb: u32
     glVertex3d(c.x, c.y, c.z);
 }
 
-unsafe fn place_marker(hit: PaintHit) {
+fn place_marker(hit: PaintHit) {
     let n: V3 = hit.normal;
     let up: V3 = if fabs(n.y) > 0.9f64 {
         V3 {
