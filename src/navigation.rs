@@ -1343,66 +1343,37 @@ pub unsafe extern "C" fn move_camera(key: i32) {
 /* Render before opening the clipboard. A failed view leaves the existing
 clipboard contents alone. CF_DIB is supported by native Windows editors. */
 
-#[no_mangle]
-pub unsafe extern "C" fn capture_dib(w: i32, h: i32) -> *mut c_void {
-    if (w < 1 || h < 1 || w > 8192 || h > 8192 || (w as usize) * (h as usize) > 16777216usize) {
-        return null_mut::<c_void>();
+/// Capture only on the editor thread while the drawing and camera are live.
+unsafe fn capture_block(w: i32, h: i32) -> Option<ClipboardBlock> {
+    if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) || w * h > 16_777_216 {
+        return None;
     }
+    let _busy = EditorGuard::enter();
     let mut bitmap = if app().view.get() == PLAN_VIEW {
-        let Some(surface) = MemorySurface::dib(w, h) else {
-            return null_mut();
-        };
-        let _busy = EditorGuard::enter();
-        let width = app().width.replace(w);
-        let height = app().height.replace(h);
+        let surface = MemorySurface::dib(w, h)?;
+        let editor = app();
+        let _width = TemporaryCell::new(&editor.width, w);
+        let _height = TemporaryCell::new(&editor.height, h);
         render_plan(surface.dc());
-        app().width.set(width);
-        app().height.set(height);
         surface.finish()
     } else {
-        let Some(bitmap) = camera_image(w, h, null_mut(), true) else {
-            return null_mut();
-        };
-        bitmap
+        camera_image(w, h, null_mut(), true)?
     };
     // SAFETY: the private bitmap is no longer selected into a DC.
-    let Some(pixels) = (unsafe { bitmap.pixels_mut() }) else {
-        return null_mut();
-    };
-    let bytes = std::mem::size_of_val(pixels);
-    let header = tagBITMAPINFOHEADER {
-        biSize: size_of::<tagBITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biSizeImage: bytes as u32,
-        ..Default::default()
-    };
-    let header_len = size_of::<tagBITMAPINFOHEADER>();
-    let block = GlobalAlloc(2, header_len + bytes);
-    if block.is_null() {
-        return null_mut();
-    }
-    let data = GlobalLock(block).cast::<u8>();
-    if data.is_null() {
-        GlobalFree(block);
-        return null_mut();
-    }
-    // SAFETY: the new clipboard allocation holds precisely one header and
-    // this entire image. Neither source overlaps the new allocation.
-    unsafe {
-        data.cast::<tagBITMAPINFOHEADER>().write(header);
-        data.add(header_len)
-            .copy_from_nonoverlapping(pixels.as_ptr().cast(), bytes);
-        GlobalUnlock(block);
-    }
-    block
+    ClipboardBlock::dib(w, h, unsafe { bitmap.pixels_mut()? })
+}
+
+/// # Safety
+/// Called on the editor thread. The recipient must free the returned
+/// HGLOBAL or transfer it to Windows.
+#[no_mangle]
+pub unsafe extern "C" fn capture_dib(w: i32, h: i32) -> *mut c_void {
+    capture_block(w, h).map_or(null_mut(), ClipboardBlock::into_raw)
 }
 
 unsafe fn capture_clipboard() -> bool {
-    let dib: *mut c_void = capture_dib(app().width.get(), app().height.get());
-    return !dib.is_null() && (native_clipboard(app().main.get(), 8u32, dib) as i32) != 0;
+    capture_block(app().width.get(), app().height.get())
+        .is_some_and(|block| block.give_to(app().main.get()))
 }
 
 #[no_mangle]

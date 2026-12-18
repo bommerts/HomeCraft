@@ -34,18 +34,8 @@ pub unsafe extern "C" fn native_clipboard(
     format: u32,
     mem: *mut c_void,
 ) -> bool {
-    if mem.is_null() {
-        return false;
-    }
-    if OpenClipboard(owner) != 0 {
-        let accepted: bool = EmptyClipboard() != 0 && !SetClipboardData(format, mem).is_null();
-        CloseClipboard();
-        if accepted {
-            return true;
-        }
-    }
-    GlobalFree(mem);
-    return false;
+    // SAFETY: this host entry point receives ownership from the editor.
+    publish_clipboard(owner, format, mem)
 }
 
 unsafe fn modal_owner(owner: *mut c_void) -> *mut c_void {

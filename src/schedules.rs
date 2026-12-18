@@ -687,16 +687,20 @@ unsafe fn report_cells<'a>(cells: *mut *mut i8, n: i32) -> &'a [*mut i8] {
 /// One tab-separated cell for native reports. Keep pasted cells on one line
 /// and treat spreadsheet formula prefixes as literal text.
 fn report_cell(s: &[u8], last: bool) -> Vec<u8> {
-    let breaks = |b: &u8| matches!(b, b'\t' | b'\r' | b'\n');
     let mut out = Vec::with_capacity(s.len() + 4);
+    write_report_cell(&mut out, s, last);
+    out.push(0);
+    out
+}
+
+fn write_report_cell(out: &mut Vec<u8>, s: &[u8], last: bool) {
+    let breaks = |b: &u8| matches!(b, b'\t' | b'\r' | b'\n');
     let first = s.iter().find(|b| **b != b' ' && !breaks(b));
     if matches!(first, Some(b'=' | b'+' | b'-' | b'@')) {
         out.push(b'\'');
     }
     out.extend(s.iter().map(|b| if breaks(b) { b' ' } else { *b }));
     out.extend_from_slice(if last { b"\r\n" } else { b"\t" });
-    out.push(0);
-    out
 }
 
 /// # Safety
@@ -707,8 +711,12 @@ unsafe fn append_report_cell(out: &mut ReportText, s: &[u8], last: bool) {
         return;
     }
     // Allow for a quote, a line ending and the terminator.
-    let need = out.size + s.len() + 4;
-    if need > REPORT_BYTES {
+    let need = out.size.saturating_add(s.len()).saturating_add(4);
+    if need > REPORT_BYTES
+        || out.capacity > REPORT_BYTES
+        || (!out.data.is_null() && out.size >= out.capacity)
+        || (out.data.is_null() && (out.size != 0 || out.capacity != 0))
+    {
         free(out.data.cast());
         *out = ReportText {
             failed: true,
@@ -733,6 +741,9 @@ pub unsafe extern "C" fn append_report_row(out: *mut ReportText, cells: *mut *mu
     };
     let cells = report_cells(cells, n);
     for (i, &s) in cells.iter().enumerate() {
+        if out.failed || s.is_null() {
+            return;
+        }
         let s = CStr::from_ptr(s).to_bytes();
         append_report_cell(out, s, i + 1 == cells.len());
     }
@@ -745,28 +756,82 @@ fn table_lines(t: PlanRef<'_>) -> impl Iterator<Item = PlanRef<'_>> {
     rows.chain((!totals.is_null()).then_some(totals))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn report_tsv(t: *mut Json) -> *mut i8 {
-    let t = PlanRef::from_raw(t);
+/// Only the native append API uses the CRT buffer. A failed Rust report
+/// immediately releases the allocation and never publishes a partial table.
+#[derive(Default)]
+pub(crate) struct TabbedReport {
+    data: Vec<u8>,
+    failed: bool,
+}
+
+impl TabbedReport {
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    fn cell(&mut self, text: &CStr, last: bool) {
+        if self.failed {
+            return;
+        }
+        let bytes = text.to_bytes();
+        let extra = bytes.len().saturating_add(4);
+        let reserve = extra
+            .max(self.data.capacity())
+            .min(REPORT_BYTES - self.data.len());
+        if extra > reserve
+            || (extra > self.data.capacity() - self.data.len()
+                && self.data.try_reserve_exact(reserve).is_err())
+        {
+            self.data = Vec::new();
+            self.failed = true;
+            return;
+        }
+        write_report_cell(&mut self.data, bytes, last);
+    }
+
+    pub(crate) fn row<const N: usize>(&mut self, cells: [&CStr; N]) {
+        for (i, cell) in cells.into_iter().enumerate() {
+            self.cell(cell, i + 1 == N);
+        }
+    }
+
+    pub(crate) fn finish(self) -> Option<CString> {
+        if self.failed || self.data.is_empty() {
+            return None;
+        }
+        CString::new(self.data).ok()
+    }
+}
+
+fn schedule_tsv(t: PlanRef<'_>) -> Option<CString> {
     let columns = t.field(c"columns");
     let n = columns.count();
     if n == 0 || t.flag(c"limited") {
-        return null_mut();
+        return None;
     }
-    let mut out = ReportText::default();
+    let mut out = TabbedReport::default();
     for (i, c) in columns.children().enumerate() {
         let last = i as i32 + 1 == n;
-        append_report_cell(&mut out, c.text(c"label").to_bytes(), last);
+        out.cell(c.text(c"label"), last);
     }
     for row in table_lines(t) {
         if out.failed {
             break;
         }
         for j in 0..n {
-            append_report_cell(&mut out, row.at(j).as_text().to_bytes(), j + 1 == n);
+            out.cell(row.at(j).as_text(), j + 1 == n);
         }
     }
-    out.data
+    out.finish()
+}
+
+/// # Safety
+/// The caller lends a valid table and owns the resulting CRT string.
+#[no_mangle]
+pub unsafe extern "C" fn report_tsv(t: *mut Json) -> *mut i8 {
+    schedule_tsv(PlanRef::from_raw(t)).map_or(null_mut(), |text| {
+        json::crt_copy(text.as_bytes_with_nul()).cast()
+    })
 }
 
 #[no_mangle]
@@ -2539,8 +2604,9 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 return 1i64;
             }
             20 => {
-                let tsv: *mut i8 = report_tsv((*e).table);
-                if tsv.is_null() || !copy_text(h, tsv) {
+                let block = schedule_tsv(PlanRef::from_raw((*e).table))
+                    .and_then(|tsv| ClipboardBlock::text(&tsv));
+                if !block.is_some_and(|data| data.give_to(h)) {
                     native_prompt(
                         h,
                         wide_ptr!("Could not copy the table."),
@@ -2548,7 +2614,6 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                         48u32,
                     );
                 }
-                free(tsv as *mut c_void);
                 return 1i64;
             }
             2 | 1 => {
@@ -2927,6 +2992,24 @@ mod tests {
             append_report_cell(&mut out, &large, true);
         }
         assert!(out.failed && out.data.is_null() && out.size == 0);
+    }
+
+    #[test]
+    fn owned_report_keeps_totals_quoting_and_line_endings() {
+        let t = test_tree(
+            r#"{"columns":[{"label":"Day"},{"label":"Rate"}],"rows":[["Mon\tAM","-1"]],"totals":["Total","=1"]}"#,
+        );
+        let result = schedule_tsv(t.item().view()).unwrap();
+        assert_eq!(
+            result.as_bytes(),
+            b"Day\tRate\r\nMon AM\t'-1\r\nTotal\t'=1\r\n"
+        );
+        let mut report = TabbedReport::default();
+        report.row([c"old", c"text"]);
+        let big = CString::new(vec![b'x'; REPORT_BYTES]).unwrap();
+        report.row([&big, c"new"]);
+        assert_eq!(report.data.capacity(), 0);
+        assert!(report.finish().is_none());
     }
 
     #[test]

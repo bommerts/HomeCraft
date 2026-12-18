@@ -1792,17 +1792,13 @@ unsafe fn fit_summary<const N: usize>(
     }
 }
 
-unsafe fn append_cells<const N: usize>(out: &mut ReportText, cells: [&CStr; N]) {
-    append_report_row(out, cells.map(native).as_mut_ptr(), N as i32);
-}
-
 unsafe fn summary_row<const N: usize>(
     grid: *mut c_void,
-    out: Option<&mut ReportText>,
+    out: Option<&mut TabbedReport>,
     cells: [&CStr; N],
 ) {
     if let Some(out) = out {
-        append_cells(out, cells);
+        out.row(cells);
         return;
     }
     let words: [[u16; 512]; N] = cells.map(wide_label);
@@ -1812,7 +1808,7 @@ unsafe fn summary_row<const N: usize>(
 unsafe fn floor_summary_rows(
     summary: PlanRef<'_>,
     grid: *mut c_void,
-    mut out: Option<&mut ReportText>,
+    mut out: Option<&mut TabbedReport>,
 ) {
     const KEYS: [&CStr; 7] = [
         c"living",
@@ -1824,7 +1820,7 @@ unsafe fn floor_summary_rows(
         c"interior",
     ];
     if let Some(out) = out.as_deref_mut() {
-        append_cells(out, FLOOR_TITLES);
+        out.row(FLOOR_TITLES);
     }
     let floors = summary.field(c"floors");
     let u = units(plan());
@@ -1852,13 +1848,13 @@ unsafe fn floor_summary_rows(
 unsafe fn room_summary_rows(
     floor: PlanRef<'_>,
     grid: *mut c_void,
-    mut out: Option<&mut ReportText>,
+    mut out: Option<&mut TabbedReport>,
 ) {
     let rooms = floor.field(c"rooms");
     if let Some(out) = out.as_deref_mut().filter(|_| rooms.count() != 0) {
-        append_cells(out, [c""]);
-        append_cells(out, [floor.text(c"name")]);
-        append_cells(out, ROOM_TITLES);
+        out.row([c""]);
+        out.row([floor.text(c"name")]);
+        out.row(ROOM_TITLES);
     }
     let copying = out.is_some();
     let answer = |yes: bool| match (yes, copying) {
@@ -1891,7 +1887,7 @@ unsafe fn room_summary_rows(
             answer(r.num(c"conditioned") > 0.0),
         ];
         summary_row(grid, out.as_deref_mut(), cells);
-        if out.as_deref().is_some_and(|out| out.failed) {
+        if out.as_deref().is_some_and(TabbedReport::failed) {
             break;
         }
     }
@@ -2062,7 +2058,7 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         'cases2: {
             match ((wp & 65535u64) as u16) as i32 {
                 12 => {
-                    let mut out: ReportText = ReportText::default();
+                    let mut out = TabbedReport::default();
                     floor_summary_rows(PlanRef::from_raw((*d).summary), null_mut(), Some(&mut out));
                     {
                         let mut i: i32 = 0;
@@ -2075,8 +2071,10 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                             i += 1;
                         }
                     }
-                    let ok: bool = !out.data.is_null() && (copy_text(h, out.data) as i32) != 0;
-                    free(out.data as *mut c_void);
+                    let ok = out
+                        .finish()
+                        .and_then(|text| ClipboardBlock::text(&text))
+                        .is_some_and(|block| block.give_to(h));
                     SetDlgItemTextW(
                         h,
                         16,

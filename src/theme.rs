@@ -1,22 +1,14 @@
 use crate::*;
+/// # Safety
+/// The owner belongs to this thread. The text must be terminated and
+/// readable until copied, before clipboard callbacks begin.
 #[no_mangle]
 pub unsafe extern "C" fn copy_text(owner: *mut c_void, s: *mut i8) -> bool {
-    let n: i32 = MultiByteToWideChar(65001u32, 8u32, s, -1i32, null_mut::<u16>(), 0);
-    if n <= 0 || n > 16 * 1024 * 1024 {
+    if s.is_null() {
         return false;
     }
-    let mem: *mut c_void = GlobalAlloc(2u32, (size_of::<u16>() * (n as usize)));
-    if mem.is_null() {
-        return false;
-    }
-    let ptr: *mut u16 = GlobalLock(mem) as *mut u16;
-    if ptr.is_null() {
-        GlobalFree(mem);
-        return false;
-    }
-    wide(ptr, n, s);
-    GlobalUnlock(mem);
-    return native_clipboard(owner, 13u32, mem);
+    let block = ClipboardBlock::text(std::ffi::CStr::from_ptr(s));
+    block.is_some_and(|data| data.give_to(owner))
 }
 
 const LIGHT_UI: InterfacePalette = InterfacePalette {

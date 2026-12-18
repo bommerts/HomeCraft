@@ -7,6 +7,187 @@
 use crate::*;
 use std::ptr::NonNull;
 
+/// An unlocked, movable HGLOBAL. The host consumes it on either result.
+pub(crate) struct ClipboardBlock {
+    handle: NonNull<c_void>,
+    format: u32,
+}
+
+struct LockedBlock<'a>(&'a ClipboardBlock);
+
+impl Drop for LockedBlock<'_> {
+    fn drop(&mut self) {
+        // SAFETY: acquired exactly once while the block was privately owned.
+        unsafe {
+            GlobalUnlock(self.0.handle.as_ptr());
+        }
+    }
+}
+
+impl ClipboardBlock {
+    fn create(format: u32, size: usize, write: impl FnOnce(&mut [u8])) -> Option<Self> {
+        if size == 0 || size > isize::MAX as usize {
+            return None;
+        }
+        // SAFETY: GMEM_MOVEABLE | GMEM_ZEROINIT initializes the whole slice.
+        let handle = NonNull::new(unsafe { GlobalAlloc(0x42, size) })?;
+        let block = Self { handle, format };
+        // SAFETY: the new handle is exclusively owned until into_raw.
+        let ptr = NonNull::new(unsafe { GlobalLock(handle.as_ptr()) }.cast::<u8>())?;
+        {
+            let _lock = LockedBlock(&block);
+            // SAFETY: the locked allocation holds size bytes. The closure
+            // cannot retain this borrow or access the underlying handle.
+            write(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), size) });
+        }
+        Some(block)
+    }
+
+    pub(crate) fn text(s: &std::ffi::CStr) -> Option<Self> {
+        // CF_UNICODETEXT. Match MB_ERR_INVALID_CHARS and the 16M-unit limit.
+        let text = s.to_str().ok()?;
+        let units = text.encode_utf16().take(16 * 1024 * 1024).count();
+        if units >= 16 * 1024 * 1024 {
+            return None;
+        }
+        Self::create(13, 2 * (units + 1), |out| {
+            for (dst, ch) in out.chunks_exact_mut(2).zip(text.encode_utf16()) {
+                dst.copy_from_slice(&ch.to_le_bytes());
+            }
+        })
+    }
+
+    pub(crate) fn dib(width: i32, height: i32, pixels: &[u32]) -> Option<Self> {
+        if width <= 0 || height <= 0 || dib_pixels(width, height)? != pixels.len() {
+            return None;
+        }
+        let data = bgra_bytes(pixels);
+        let len = u32::try_from(data.len()).ok()?;
+        // CF_DIB requires a 40-byte BITMAPINFOHEADER and bottom-up BGRA
+        // rows. Write the fields explicitly, without struct padding.
+        Self::create(8, 40usize.checked_add(data.len())?, |out| {
+            let (header, bits) = out.split_at_mut(40);
+            header[0..4].copy_from_slice(&40u32.to_le_bytes());
+            header[4..8].copy_from_slice(&width.to_le_bytes());
+            header[8..12].copy_from_slice(&height.to_le_bytes());
+            header[12..14].copy_from_slice(&1u16.to_le_bytes());
+            header[14..16].copy_from_slice(&32u16.to_le_bytes());
+            header[20..24].copy_from_slice(&len.to_le_bytes());
+            bits.copy_from_slice(data);
+        })
+    }
+
+    pub(crate) fn into_raw(self) -> *mut c_void {
+        std::mem::ManuallyDrop::new(self).handle.as_ptr()
+    }
+
+    /// # Safety
+    /// The owner must be a live window on this thread. Its clipboard
+    /// callbacks may run before the host returns.
+    pub(crate) unsafe fn give_to(self, owner: *mut c_void) -> bool {
+        // SAFETY: only unlocked blocks are handed off. The host consumes
+        // the allocation on either result, including in regression tests.
+        unsafe { native_clipboard(owner, self.format, self.into_raw()) }
+    }
+}
+
+impl Drop for ClipboardBlock {
+    fn drop(&mut self) {
+        // SAFETY: into_raw consumes the owner before any transfer.
+        unsafe {
+            GlobalFree(self.handle.as_ptr());
+        }
+    }
+}
+
+struct ClipboardSession;
+
+impl Drop for ClipboardSession {
+    fn drop(&mut self) {
+        // SAFETY: the session never leaves the thread that opened it.
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+
+/// # Safety
+/// The native host passes an exclusively owned, unlocked, movable block of
+/// the given format and a live owner on its window thread. The host gives
+/// up ownership regardless of the return value.
+pub unsafe fn publish_clipboard(owner: *mut c_void, format: u32, memory: *mut c_void) -> bool {
+    let Some(handle) = NonNull::new(memory) else {
+        return false;
+    };
+    let block = ClipboardBlock { handle, format };
+    // SAFETY: the caller supplies the window and the clipboard is closed
+    // on this thread. No editor borrows span the Windows callbacks.
+    if unsafe { OpenClipboard(owner) } == 0 {
+        return false;
+    }
+    let _session = ClipboardSession;
+    // SAFETY: SetClipboardData receives a live movable block, unlocked.
+    if unsafe { EmptyClipboard() } == 0
+        || unsafe { SetClipboardData(format, block.handle.as_ptr()) }.is_null()
+    {
+        return false;
+    }
+    block.into_raw();
+    true
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    fn inspect(block: &ClipboardBlock, expected: &[u8]) {
+        // SAFETY: a test-owned block, never offered to the system clipboard.
+        unsafe {
+            let handle = block.handle.as_ptr();
+            assert!(GlobalSize(handle) >= expected.len());
+            let data = NonNull::new(GlobalLock(handle).cast::<u8>()).unwrap();
+            let _lock = LockedBlock(block);
+            assert_eq!(
+                std::slice::from_raw_parts(data.as_ptr(), expected.len()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn text_has_one_terminator_and_rejects_invalid_input() {
+        let data = ClipboardBlock::text(c"A\u{1f3e0}").unwrap();
+        assert_eq!(data.format, 13);
+        inspect(&data, &[65, 0, 0x3c, 0xd8, 0xe0, 0xdf, 0, 0]);
+        inspect(&ClipboardBlock::text(c"").unwrap(), &[0, 0]);
+        assert!(ClipboardBlock::text(c"\xff").is_none());
+    }
+
+    #[test]
+    fn dib_checks_both_dimensions_and_every_channel() {
+        let pixels = [0x12345678, 0xff1982ab];
+        assert!(ClipboardBlock::dib(2, 2, &pixels).is_none());
+        assert!(ClipboardBlock::dib(1, -2, &pixels).is_none());
+        let data = ClipboardBlock::dib(1, 2, &pixels).unwrap();
+        assert_eq!(data.format, 8);
+        let words = [
+            40,
+            1,
+            2,
+            (32 << 16) | 1,
+            0,
+            8,
+            0,
+            0,
+            0,
+            0,
+            pixels[0],
+            pixels[1],
+        ];
+        inspect(&data, bgra_bytes(&words));
+    }
+}
+
 pub struct PaintSession {
     dc: NonNull<c_void>,
     owner: Option<(NonNull<c_void>, tagPAINTSTRUCT)>,

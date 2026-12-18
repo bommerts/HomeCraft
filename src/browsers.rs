@@ -11,15 +11,12 @@ const SOURCE_PREFIX: [*mut i8; 5] = [
     c"mat".as_ptr().cast_mut(),
     c"mat".as_ptr().cast_mut(),
 ];
-unsafe fn asset_name(item: *mut Json, source: i32) -> *mut i8 {
-    return text(
-        item,
-        if source == LIB_STYLE {
-            c"label".as_ptr().cast_mut()
-        } else {
-            c"name".as_ptr().cast_mut()
-        },
-    );
+fn asset_name(item: PlanRef<'_>, source: i32) -> &std::ffi::CStr {
+    item.text(if source == LIB_STYLE {
+        c"label"
+    } else {
+        c"name"
+    })
 }
 
 fn asset_kind(item: PlanRef<'_>, source: i32) -> *mut i8 {
@@ -314,7 +311,9 @@ pub unsafe extern "C" fn library_match(
         &raw mut data as *mut i8,
         size_of::<[i8; 4096]>(),
         c"%s %s %s %s %s %s %s".as_ptr().cast_mut(),
-        asset_name(item, source),
+        asset_name(PlanRef::from_raw(item), source)
+            .as_ptr()
+            .cast_mut(),
         if !sub.is_null() {
             sub.offset(1isize)
         } else {
@@ -2036,7 +2035,9 @@ unsafe fn catalog_rows(b: *mut Browser) {
                                 } else {
                                     c"".as_ptr().cast_mut()
                                 },
-                                asset_name(item, source),
+                                asset_name(PlanRef::from_raw(item), source)
+                                    .as_ptr()
+                                    .cast_mut(),
                             );
                             let r: *mut Json = new_row(
                                 b,
@@ -6737,7 +6738,11 @@ unsafe fn catalog_collect(b: *mut Browser) {
                                 setnum(r, c"objectIndex".as_ptr().cast_mut(), i as f64);
                             }
                             setstr(r, c"path".as_ptr().cast_mut(), &raw mut path as *mut i8);
-                            setstr(r, c"label".as_ptr().cast_mut(), asset_name(o, source));
+                            setstr(
+                                r,
+                                c"label".as_ptr().cast_mut(),
+                                asset_name(PlanRef::from_raw(o), source).as_ptr().cast_mut(),
+                            );
                             {
                                 let mut item: *mut c_void = handle_of(b, g);
                                 while !item.is_null() {
@@ -7007,7 +7012,9 @@ unsafe fn catalog_result_details(out: *mut i8, r: *mut Json, item: *mut Json, so
         out,
         (2048usize),
         c"%s%s\r\n%s    %.236s%s%s\r\n%s%s%s".as_ptr().cast_mut(),
-        asset_name(item, source),
+        asset_name(PlanRef::from_raw(item), source)
+            .as_ptr()
+            .cast_mut(),
         (if (n != 0) {
             c"    Replace selection".as_ptr().cast_mut()
         } else {
@@ -8248,7 +8255,9 @@ unsafe fn preview_selection(b: *mut Browser) {
                 &raw mut detail as *mut i8,
                 size_of::<[i8; 2048]>(),
                 c"%s   %s\r\n%s".as_ptr().cast_mut(),
-                asset_name(item, source),
+                asset_name(PlanRef::from_raw(item), source)
+                    .as_ptr()
+                    .cast_mut(),
                 text(item, c"color".as_ptr().cast_mut()),
                 text(row, c"path".as_ptr().cast_mut()),
             );
@@ -8294,7 +8303,9 @@ unsafe fn preview_selection(b: *mut Browser) {
                 &raw mut detail as *mut i8,
                 size_of::<[i8; 2048]>(),
                 c"%s\r\n%s%s%s x %s%s".as_ptr().cast_mut(),
-                asset_name(item, source),
+                asset_name(PlanRef::from_raw(item), source)
+                    .as_ptr()
+                    .cast_mut(),
                 &raw mut w as *mut i8,
                 if source == LIB_OBJECT {
                     c" x ".as_ptr().cast_mut()
@@ -9342,14 +9353,15 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                 return;
             }
             7 => {
-                copy_text(
-                    (*b).host,
-                    if t == NODE_ASSET {
-                        asset_name(asset_of(r), num(r, c"source".as_ptr().cast_mut()) as i32)
-                    } else {
-                        text(r, c"label".as_ptr().cast_mut())
-                    },
-                );
+                let record = PlanRef::from_raw(r);
+                let name = if t == NODE_ASSET {
+                    asset_name(PlanRef::from_raw(asset_of(r)), record.num(c"source") as i32)
+                } else {
+                    record.text(c"label")
+                };
+                if let Some(block) = ClipboardBlock::text(name) {
+                    block.give_to((*b).host);
+                }
                 return;
             }
             18 | 19 => {
