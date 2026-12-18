@@ -3585,13 +3585,7 @@ unsafe fn edit_output(h: *mut c_void, e: *mut LightEdit, row: i32, col: i32) -> 
         let mut active: i32 = -1i32;
         {
             let mut i: i32 = 1;
-            while field_choice(
-                &raw mut temps,
-                i,
-                &raw mut raw as *mut i8,
-                (((size_of::<[i8; 32]>() / size_of::<i8>()) as i32) as usize),
-                &raw mut title as *mut u16,
-            ) {
+            while Choices::for_setting(&temps).write(i, &mut raw, &mut title) {
                 {
                     let kelvin: i32 = atoi(&raw mut raw as *mut i8);
                     swprintf(

@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 unsafe fn contains_text(value: *mut u16, query: *mut u16) -> bool {
     if (*query) == 0 {
         return true;
@@ -747,8 +748,97 @@ unsafe fn current_value(s: *mut InspectorState, f: *mut Setting) -> *mut Json {
     };
 }
 
-// Choices use a stable stored value. Labels may change independently.
+/// The two representations of a dropdown use the same stable key and
+/// display text. The key is independent of the localized caption.
+pub(crate) enum Choices<'a> {
+    Items(PlanRef<'a>),
+    Text(&'a CStr),
+    Empty,
+}
 
+struct Choice<'a> {
+    key: &'a [u8],
+    title: std::borrow::Cow<'a, CStr>,
+}
+
+impl<'a> Choices<'a> {
+    /// # Safety
+    /// Each non-null list or option string must be readable and remain
+    /// unchanged throughout the borrow of this setting.
+    pub(crate) unsafe fn for_setting(f: &'a Setting) -> Self {
+        if !f.items.is_null() {
+            // SAFETY: only borrow the item list for the requested read.
+            Self::Items(unsafe { PlanRef::from_raw(f.items) })
+        } else if !f.options.is_null() {
+            // SAFETY: this setting has a terminated option list.
+            Self::Text(unsafe { CStr::from_ptr(f.options) })
+        } else {
+            Self::Empty
+        }
+    }
+
+    fn at(&self, index: i32) -> Option<Choice<'_>> {
+        match *self {
+            Self::Empty => None,
+            Self::Items(items) => {
+                let item = items.at(index);
+                if item.is_null() {
+                    return None;
+                }
+                let key = if item.kind() == STRING {
+                    item.as_text()
+                } else {
+                    item.id()
+                };
+                let title = [item.text(c"label"), item.text(c"name"), key]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or(key);
+                Some(Choice {
+                    key: key.to_bytes(),
+                    title: title.into(),
+                })
+            }
+            Self::Text(text) => {
+                let option = text
+                    .to_bytes()
+                    .split(|&b| b == b'|')
+                    .nth(usize::try_from(index).ok()?)?;
+                if option.len() >= 512 {
+                    return None;
+                }
+                let (key, label) = match option.iter().position(|&b| b == b'=') {
+                    None => (option, option),
+                    Some(i) => (&option[..i], &option[i + 1..]),
+                };
+                Some(Choice {
+                    key,
+                    title: CString::new(label).ok()?.into(),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn write(&self, index: i32, value: &mut [i8], title: &mut [u16]) -> bool {
+        let Some(choice) = self.at(index) else {
+            return false;
+        };
+        if choice.key.len() >= value.len() || title.is_empty() {
+            return false;
+        }
+        for (dest, &byte) in value.iter_mut().zip(choice.key) {
+            *dest = byte as i8;
+        }
+        value[choice.key.len()] = 0;
+        let n = title.len().min(256);
+        write_wide(&mut title[..n], &choice.title);
+        true
+    }
+}
+
+/// # Safety
+/// Pass a valid setting, a distinct writable value buffer of capacity
+/// bytes, and 256 writable UTF-16 units. Neither output needs initialization.
 #[no_mangle]
 pub unsafe extern "C" fn field_choice(
     f: *mut Setting,
@@ -757,74 +847,74 @@ pub unsafe extern "C" fn field_choice(
     capacity: usize,
     title: *mut u16,
 ) -> bool {
-    if index < 0 {
+    if f.is_null() || value.is_null() || title.is_null() || capacity == 0 || index < 0 {
         return false;
     }
-    if !(*f).items.is_null() {
-        let item: *mut Json = at((*f).items, index);
-        if item.is_null() {
-            return false;
-        }
-        let key: *mut i8 = if (*item).kind == STRING {
-            str(item)
-        } else {
-            id(item)
-        };
-        let name: *mut i8 = if (*text(item, c"label".as_ptr().cast_mut()) as i32) != 0 {
-            text(item, c"label".as_ptr().cast_mut())
-        } else {
-            text(item, c"name".as_ptr().cast_mut())
-        };
-        if strlen(key) >= capacity {
-            return false;
-        }
-        strcpy(value, key);
-        wide(title, 256, if (*name as i32) != 0 { name } else { key });
-        return true;
-    }
-    let mut p: *mut i8 = (*f).options;
-    if p.is_null() {
+    // SAFETY: the legacy descriptor and its sources are borrowed only here.
+    let choices = unsafe { Choices::for_setting(&*f) };
+    let Some(choice) = choices.at(index) else {
         return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < index {
-            {
-                p = strchr(p, 124);
-                if p.is_null() {
-                    return false;
-                }
-                p = p.add(1);
-            }
-            i += 1;
-        }
-    }
-    let n: usize = strcspn(p, c"|".as_ptr().cast_mut());
-    let eq: *mut i8 = memchr(p as *mut c_void, 61, n) as *mut i8;
-    let m: usize = if !eq.is_null() {
-        (eq.offset_from(p) as usize)
-    } else {
-        n
     };
-    if m >= capacity || n >= 512usize {
+    if choice.key.len() >= capacity {
         return false;
     }
-    memcpy(value as *mut c_void, p as *mut c_void, m);
-    (*value.offset(m as isize)) = 0 as i8;
-    let mut label0: [i8; 512] = [0; 512];
-    if !eq.is_null() {
-        let size: usize = n - m - 1usize;
-        memcpy(
-            (&raw mut label0 as *mut i8) as *mut c_void,
-            eq.offset(1isize) as *mut c_void,
-            size,
-        );
-        label0[size as usize] = 0 as i8;
-    } else {
-        strcpy(&raw mut label0 as *mut i8, value);
+    let mut caption = [0u16; 256];
+    write_wide(&mut caption, &choice.title);
+    // SAFETY: both copies include space for their terminator. Write only
+    // the prefix through the first NUL as the original interface did.
+    unsafe {
+        std::ptr::copy_nonoverlapping(choice.key.as_ptr().cast(), value, choice.key.len());
+        value.add(choice.key.len()).write(0);
+        let n = caption.iter().position(|&c| c == 0).unwrap_or(255) + 1;
+        std::ptr::copy_nonoverlapping(caption.as_ptr(), title, n);
     }
-    wide(title, 256, &raw mut label0 as *mut i8);
-    return true;
+    true
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+    #[test]
+    fn stable_keys_and_captions_have_independent_limits() {
+        let choices = Choices::Text(c"a=First|longer=key=value|4|");
+        let mut key = [-1; 7];
+        let mut title = [0u16; 256];
+        assert!(!choices.write(-1, &mut key, &mut title));
+        assert!(!choices.write(1, &mut key[..6], &mut title));
+        assert_eq!(key, [-1; 7]);
+        assert!(choices.write(1, &mut key, &mut title));
+        assert_eq!(fixed_cstr(&key), c"longer");
+        assert!(title.starts_with(wide_str!("key=value")));
+        assert!(choices.write(2, &mut key, &mut title));
+        assert_eq!(fixed_cstr(&key), c"4");
+        assert!(choices.write(3, &mut key, &mut title));
+        assert_eq!(fixed_cstr(&key), c"");
+        assert!(!choices.write(4, &mut key, &mut title));
+        assert!(!choices.write(i32::MAX, &mut key, &mut title));
+        let long = CString::new(vec![b'a'; 512]).unwrap();
+        assert!(Choices::Text(&long).at(0).is_none());
+    }
+
+    #[test]
+    fn item_labels_fall_back_to_name_then_key() {
+        let input = json::Owned::from_bytes(br#"["simple",{"id":"a","name":"Red","label":"Crimson"},{"id":"b","name":"Blue"},{"id":"c"}]"#).unwrap();
+        let choices = Choices::Items(input.view());
+        for (i, (key, title)) in [
+            (c"simple", c"simple"),
+            (c"a", c"Crimson"),
+            (c"b", c"Blue"),
+            (c"c", c"c"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = choices.at(i as i32).unwrap();
+            assert_eq!(value.key, key.to_bytes());
+            assert_eq!(value.title.as_ref(), title);
+        }
+        assert!(choices.at(-1).is_none());
+        assert!(choices.at(4).is_none());
+    }
 }
 
 unsafe fn field_length(data: *mut u16, cap: i32, number0: f64) {
@@ -891,13 +981,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
             'cycle1: while i < 4096 {
                 {
                     let mut key: [i8; 512] = [0; 512];
-                    if !field_choice(
-                        f,
-                        i,
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        &raw mut data as *mut u16,
-                    ) {
+                    if !Choices::for_setting(&*f).write(i, &mut key, &mut data) {
                         break 'cycle1;
                     }
                     let pos: i32 =
@@ -1539,13 +1623,7 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                                 c"0".as_ptr().cast_mut()
                             },
                         );
-                    } else if !field_choice(
-                        f,
-                        value,
-                        &raw mut buf as *mut i8,
-                        size_of::<[i8; 4096]>(),
-                        &raw mut data as *mut u16,
-                    ) {
+                    } else if !Choices::for_setting(&*f).write(value, &mut buf, &mut data) {
                         {
                             i += 1;
                             continue 'cycle1;
@@ -1975,13 +2053,8 @@ unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
                     let mut title: [u16; 256] = [0; 256];
                     {
                         let mut j: i32 = 0;
-                        'cycle2: while field_choice(
-                            f,
-                            j,
-                            &raw mut option0 as *mut i8,
-                            size_of::<[i8; 32]>(),
-                            &raw mut title as *mut u16,
-                        ) {
+                        'cycle2: while Choices::for_setting(&*f).write(j, &mut option0, &mut title)
+                        {
                             if strcmp(
                                 &raw mut option0 as *mut i8,
                                 if (*text(c, c"type".as_ptr().cast_mut()) as i32) != 0 {

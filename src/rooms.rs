@@ -4449,13 +4449,7 @@ unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json,
                 let mut value: [i8; 512] = [0; 512];
                 {
                     let mut k: i32 = 0;
-                    'cycle2: while field_choice(
-                        &raw mut functions,
-                        k,
-                        &raw mut value as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        &raw mut fn_ as *mut u16,
-                    ) {
+                    'cycle2: while Choices::for_setting(&functions).write(k, &mut value, &mut fn_) {
                         if is(t, c"fn".as_ptr().cast_mut(), &raw mut value as *mut i8) {
                             break 'cycle2;
                         }

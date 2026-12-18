@@ -3581,7 +3581,10 @@ pub unsafe extern "C" fn generator_seed(key: *mut i8) -> i32 {
         return 0;
     }
     // SAFETY: the ABI passes a terminated name that outlives the call.
-    let key = CStr::from_ptr(key);
+    texture_seed(unsafe { CStr::from_ptr(key) })
+}
+
+pub(crate) fn texture_seed(key: &CStr) -> i32 {
     GENERATORS
         .iter()
         .find(|g| g.id == key)

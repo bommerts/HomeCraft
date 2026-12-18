@@ -218,13 +218,8 @@ unsafe fn effective(ui: *mut Inspector, f: *mut Setting) -> *mut Json {
         let mut key: [i8; 512] = [0; 512];
         let mut label: [u16; 256] = [0; 256];
         return string_value(
-            (if ((field_choice(
-                f,
-                (*f).initial as i32,
-                &raw mut key as *mut i8,
-                size_of::<[i8; 512]>(),
-                &raw mut label as *mut u16,
-            ) as i32)
+            (if ((Choices::for_setting(&*f).write((*f).initial as i32, &mut key, &mut label)
+                as i32)
                 != 0)
             {
                 (&raw mut key as *mut i8)
@@ -279,16 +274,7 @@ unsafe fn choices(f: *mut Setting) -> *mut Json {
     let mut key: [i8; 512] = [0; 512];
     {
         let mut i: i32 = 0;
-        while (i < 4096
-            && (field_choice(
-                f,
-                i,
-                &raw mut key as *mut i8,
-                size_of::<[i8; 512]>(),
-                &raw mut label as *mut u16,
-            ) as i32)
-                != 0)
-        {
+        while (i < 4096 && (Choices::for_setting(&*f).write(i, &mut key, &mut label) as i32) != 0) {
             {
                 let it: *mut Json = push(items, node(OBJECT));
                 setstr(it, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);

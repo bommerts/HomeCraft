@@ -5005,13 +5005,7 @@ unsafe fn face_option(
     let mut sel: i32 = -1i32;
     {
         let mut i: i32 = 0;
-        while field_choice(
-            &raw mut f,
-            i,
-            &raw mut value as *mut i8,
-            size_of::<[i8; 512]>(),
-            &raw mut name as *mut u16,
-        ) {
+        while Choices::for_setting(&f).write(i, &mut value, &mut name) {
             {
                 if !combo.is_null() {
                     ((SendMessageW(combo, 323u32, 0u64, (&raw mut name as *mut u16) as i64) as u32)
@@ -5580,13 +5574,7 @@ unsafe fn face_finish(d: *mut FaceEditor) {
     let mut f: Setting = Setting { options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() };
     let mut label: [u16; 256] = [0; 256];
     let mut value: [i8; 512] = [0; 512];
-    if !field_choice(
-        &raw mut f,
-        sel,
-        &raw mut value as *mut i8,
-        size_of::<[i8; 512]>(),
-        &raw mut label as *mut u16,
-    ) {
+    if !Choices::for_setting(&f).write(sel, &mut value, &mut label) {
         return;
     }
     let props: *mut Json = ensure((*d).draft, c"props".as_ptr().cast_mut(), OBJECT);
