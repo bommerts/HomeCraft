@@ -14030,7 +14030,81 @@ static void empty_sample(HDC dc, RECT rect, Json *draft, void *ctx) {
     (void)draft;
     (void)ctx;
 }
+/* An edit may refresh a dependent control and open another dialog. A
+   second timer or OK during that work must not collect the page again. */
+typedef struct {
+    Inspector *ui;
+    bool inside, nested;
+} InspectorTrial;
+static int check_inner_settings(HWND h) {
+    check_control_text(h, 300, L"Inner");
+    inspector_change(h, 0, L"Discard this");
+    return IDCANCEL;
+}
+static void nested_setting_edit(HWND h, Json *changes, void *ctx) {
+    InspectorTrial *trial = ctx;
+    CHECK(!trial->inside);
+    trial->inside = true;
+    bool invalid = is(changes, "name", "Invalid");
+    if (invalid && !trial->nested) {
+        trial->nested = true;
+        SendMessageW(h, WM_TIMER, 36, 0);
+        SendMessageW(h, WM_COMMAND, IDOK, (LPARAM)GetDlgItem(h, IDOK));
+        Json *inner = node(OBJECT);
+        setstr(inner, "name", "Inner");
+        Form form = {.title = L"Inner properties", .owner = h};
+        field(&form, inner, "name", L"Name", LABEL);
+        CHECK(!ask(&form) && !form.fields[0].edited && is(inner, "name", "Inner"));
+        drop(inner);
+    }
+    setstr(changes, "dependent", invalid ? "Needs correction" : "Ready");
+    refresh_inspector_field(h, "dependent");
+    enable_inspector_field(h, "dependent", !invalid);
+    trial->ui->validation_error = invalid ? L"Please correct the name" : NULL;
+    trial->inside = false;
+}
+static int check_outer_settings(HWND h) {
+    check_control_text(h, 300, L"Outer");
+    inspector_change(h, 0, L"Invalid");
+    check_control_text(h, 13, L"Please correct the name");
+    check_control_text(h, 301, L"Needs correction");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 301)));
+    inspector_change(h, 0, L"Accepted");
+    check_control_text(h, 13, L"");
+    check_control_text(h, 301, L"Ready");
+    CHECK(IsWindowEnabled(GetDlgItem(h, 301)));
+    return IDOK;
+}
+static void nested_inspector_commands(void) {
+    Json *draft = node(OBJECT);
+    setstr(draft, "name", "Outer");
+    Setting fields[] = {{L"Page", "name", L"Name", LABEL},
+                        {L"Page", "dependent", L"Status", LABEL}};
+    Inspector ui = {L"Outer properties", draft, fields, COUNT(fields), .on_edit = nested_setting_edit};
+    InspectorTrial trial = {&ui};
+    ui.context = &trial;
+    CHECK(!inspect_settings(NULL));
+    Inspector invalid = ui;
+    invalid.count = -1;
+    CHECK(!inspect_settings(&invalid));
+    invalid.count = 0x7fffffff;
+    CHECK(!inspect_settings(&invalid));
+    invalid.count = 1;
+    invalid.fields = NULL;
+    CHECK(!inspect_settings(&invalid));
+    Form bad = {.n = -1};
+    field(&bad, draft, "name", L"Name", LABEL);
+    CHECK(bad.n == -1 && !ask(&bad));
+    bad.n = COUNT(bad.fields) + 1;
+    CHECK(!ask(&bad));
+    expect_inspector(ui.title, check_outer_settings);
+    expect_inspector(L"Inner properties", check_inner_settings);
+    CHECK(inspect_settings(&ui) && trial.nested && !trial.inside && !ui.validation_error);
+    CHECK(is(draft, "name", "Accepted") && is(draft, "dependent", "Ready"));
+    drop(draft);
+}
 static void inspector_commands(void) {
+    nested_inspector_commands();
     Json *saved = app.prefs;
     app.prefs = node(OBJECT);
     setstr(app.prefs, "dialogMemory", "never");

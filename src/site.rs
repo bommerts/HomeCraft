@@ -1337,7 +1337,7 @@ unsafe fn new_fence_height(cfg: *mut Json) -> f64 {
 #[derive(Copy, Clone, Default)]
 struct NewFence {
     pub cfg: *mut Json,
-    pub height: *mut Setting,
+    pub height: f64,
     pub previous: f64,
     pub style: [i8; 32],
 }
@@ -1351,7 +1351,8 @@ unsafe extern "C" fn new_fence_changed(h: *mut c_void, changes: *mut Json, conte
             c"%s".as_ptr().cast_mut(),
             style,
         );
-        (*(*d).height).initial = default_fence_height((*d).cfg, style);
+        (*d).height = default_fence_height((*d).cfg, style);
+        inspector_number_default(h, c"height", (*d).height, None);
         if get(changes, c"height".as_ptr().cast_mut()).is_null()
             || num(changes, c"height".as_ptr().cast_mut()) == (*d).previous
         {
@@ -1359,11 +1360,7 @@ unsafe extern "C" fn new_fence_changed(h: *mut c_void, changes: *mut Json, conte
             refresh_inspector_field(h, c"height".as_ptr().cast_mut());
         }
     }
-    (*d).previous = number(
-        changes,
-        c"height".as_ptr().cast_mut(),
-        (*(*d).height).initial,
-    );
+    (*d).previous = number(changes, c"height".as_ptr().cast_mut(), (*d).height);
 }
 
 unsafe fn new_site_options(cmd: i32, reset: bool) {
@@ -1537,7 +1534,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
     };
     let mut d: NewFence = NewFence {
         cfg: cfg,
-        height: (&raw mut f as *mut Setting).offset(1isize),
+        height: f[1].initial,
         previous: height,
         ..Default::default()
     };

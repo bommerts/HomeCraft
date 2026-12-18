@@ -2014,7 +2014,6 @@ pub unsafe extern "C" fn apply_light_fields(o: *mut Json, values: *mut Json) {
 
 unsafe extern "C" fn light_panel_change(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
     let panel: *mut LightPanel = context as *mut LightPanel;
-    let f: *mut Setting = (*panel).fields;
     let preview: *mut Json = copy((*panel).item);
     let mut paths: [*mut i8; 6] = [
         c"width".as_ptr().cast_mut(),
@@ -2046,10 +2045,19 @@ unsafe extern "C" fn light_panel_change(h: *mut c_void, edits: *mut Json, contex
             unset(edits, c"_fixtureTemp".as_ptr().cast_mut());
             apply_source_data(preview, edits);
             let list: *mut Json = light_sources(preview);
-            (*f.offset(2isize)).initial = source_total(PlanRef::from_raw(list));
-            (*f.offset(2isize)).max = (count(list) as f64) * 100000.0f64;
-            (*f.offset(3isize)).initial =
-                number(at(list, 0), c"kelvin".as_ptr().cast_mut(), 2700.0f64);
+            let sources = PlanRef::from_raw(list);
+            inspector_number_default(
+                h,
+                c"_fixtureLumens",
+                source_total(sources),
+                Some(f64::from(sources.count()) * 100000.),
+            );
+            inspector_number_default(
+                h,
+                c"_fixtureTemp",
+                sources.at(0).number(c"kelvin", 2700.),
+                None,
+            );
             drop(list);
             refresh_inspector_field(h, c"_fixtureLumens".as_ptr().cast_mut());
             refresh_inspector_field(h, c"_fixtureTemp".as_ptr().cast_mut());
@@ -2071,14 +2079,14 @@ unsafe extern "C" fn light_panel_change(h: *mut c_void, edits: *mut Json, contex
     let power: f64 = if (option(
         edits,
         c"_fixtureOn".as_ptr().cast_mut(),
-        (*f.offset(0isize)).initial != 0.0f64,
+        inspector_initial(h, c"_fixtureOn").unwrap_or(1.) != 0.,
     ) as i32)
         != 0
     {
         number(
             edits,
             c"_fixturePercent".as_ptr().cast_mut(),
-            (*f.offset(1isize)).initial,
+            inspector_initial(h, c"_fixturePercent").unwrap_or(100.),
         )
     } else {
         0.0f64

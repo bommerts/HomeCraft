@@ -563,6 +563,16 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
+    pub(crate) fn copy_property(&mut self, path: &CStr, source: PlanRef<'_>) {
+        if let Some(value) = source.duplicate() {
+            // SAFETY: assign_property consumes the private tree even when
+            // a path is invalid. No other edit can replace its parents.
+            unsafe {
+                assign_property(self.root, path.as_ptr().cast_mut(), value.into_raw());
+            }
+        }
+    }
+
     pub(crate) fn set_number(&mut self, name: &CStr, value: f64) {
         self.replace(name, Owned::number(value));
     }
@@ -695,6 +705,13 @@ fn stamp(seed: u64, node: Option<Node>) -> u64 {
 pub(crate) struct Owned(NonNull<Json>);
 
 impl Owned {
+    /// # Safety
+    /// The pointer must be null or a detached editable root from the
+    /// native JSON allocator. The caller gives up ownership and all aliases.
+    pub(crate) unsafe fn take_root(root: *mut Json) -> Option<Self> {
+        NonNull::new(root).map(Self)
+    }
+
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() > BYTE_LIMIT {
             return None;

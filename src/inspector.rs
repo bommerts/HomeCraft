@@ -1,5 +1,7 @@
 use crate::*;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
+use std::rc::{Rc, Weak};
 unsafe fn contains_text(value: *mut u16, query: *mut u16) -> bool {
     if (*query) == 0 {
         return true;
@@ -133,7 +135,6 @@ unsafe extern "C" fn list_keys(
     subclass: u64,
     data: u64,
 ) -> i64 {
-    data;
     if msg == 130u32 {
         RemoveWindowSubclass(h, list_keys, subclass);
     }
@@ -613,8 +614,7 @@ const LABEL_ID: i32 = 400;
 const SWATCH_ID: i32 = 500;
 const LIST_SASH: i32 = 40;
 const PREVIEW_SASH: i32 = 41;
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct InspectorColumns {
     pub frame: DialogLayout,
     pub compact: bool,
@@ -626,38 +626,238 @@ struct InspectorColumns {
     pub start: i32,
     pub dragging: i32,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct InspectorState {
-    pub options: *mut Inspector,
-    pub changes: *mut Json,
-    pub page: i32,
-    pub shown: [i32; 9],
-    pub original: [i32; 9],
-    pub n: i32,
-    pub updating: bool,
-    pub quiet: bool,
-    pub pitch_degrees: bool,
-    pub preview: SpecPreview,
-    pub samples: [MaterialMap; 2],
-    pub material_fields: *mut Setting,
-    pub fixed_count: i32,
-    pub pane: *mut c_void,
-    pub schema: *mut Json,
-    pub last: V,
-    pub columns: InspectorColumns,
-    pub active_page: [u16; 256],
+// A callback borrows an Rc for its entire dispatch. Windows receives only
+// the numeric ticket. Closing either the pane or the dialog invalidates
+// further lookups without releasing memory in use by a nested callback.
+thread_local! {
+    static INSPECTORS: RefCell<Vec<(u64, Weak<InspectorState>)>> = const { RefCell::new(Vec::new()) };
 }
-unsafe fn focus_field(h: *mut c_void, s: *mut InspectorState) {
+
+#[derive(Default)]
+struct Samples {
+    maps: RefCell<[MaterialMap; 2]>,
+    // A stand-alone pane can outlive the browser's selected material.
+    material: Option<json::Owned>,
+    image: Option<json::Owned>,
+}
+
+impl Drop for Samples {
+    fn drop(&mut self) {
+        for map in self.maps.get_mut() {
+            // SAFETY: this is the last reference to these maps. Their
+            // definition and image still live while the pixels are freed.
+            unsafe { free_material_map(map) };
+        }
+    }
+}
+
+struct InspectorState {
+    ticket: u64,
+    host: Cell<*mut c_void>,
+    closed: Cell<bool>,
+    dispatching: Cell<bool>,
+    options: Inspector,
+    validation: *const Inspector,
+    fields: RefCell<Vec<Setting>>,
+    fixed_paths: Vec<CString>,
+    changes: RefCell<json::Owned>,
+    schema: Option<json::Owned>,
+    page: Cell<i32>,
+    captions: RefCell<Vec<(i32, Vec<u16>)>>,
+    active_page: RefCell<Vec<u16>>,
+    shown: [Cell<Option<Setting>>; ROWS as usize],
+    original: [Cell<i32>; ROWS as usize],
+    n: Cell<i32>,
+    updating: Cell<bool>,
+    quiet: Cell<bool>,
+    pitch_degrees: Cell<bool>,
+    preview: RefCell<SpecPreview>,
+    samples: RefCell<Rc<Samples>>,
+    pane: Cell<*mut c_void>,
+    last: Cell<V>,
+    columns: Cell<InspectorColumns>,
+}
+
+impl InspectorState {
+    fn register(
+        options: Inspector,
+        validation: *const Inspector,
+        descriptions: Vec<(CString, Setting)>,
+        schema: Option<json::Owned>,
+    ) -> Option<Rc<Self>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let ticket = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()?;
+        let (fixed_paths, fields) = descriptions
+            .into_iter()
+            .map(|(path, mut f)| {
+                f.path = path.as_ptr().cast_mut();
+                (path, f)
+            })
+            .unzip();
+        let s = Rc::new(Self {
+            ticket,
+            options,
+            validation,
+            schema,
+            host: Cell::default(),
+            closed: Cell::new(false),
+            dispatching: Cell::new(false),
+            fixed_paths,
+            fields: RefCell::new(fields),
+            changes: RefCell::new(json::Owned::empty_object()),
+            page: Cell::new(-1),
+            captions: RefCell::default(),
+            active_page: RefCell::default(),
+            shown: Default::default(),
+            original: Default::default(),
+            n: Cell::new(0),
+            updating: Cell::new(false),
+            quiet: Cell::new(false),
+            pitch_degrees: Cell::new(false),
+            preview: RefCell::default(),
+            samples: RefCell::default(),
+            pane: Cell::default(),
+            last: Cell::default(),
+            columns: Cell::default(),
+        });
+        INSPECTORS.with_borrow_mut(|entries| entries.push((ticket, Rc::downgrade(&s))));
+        Some(s)
+    }
+
+    fn bind(&self, h: *mut c_void) -> bool {
+        if h.is_null() || !self.host.get().is_null() || self.closed.get() {
+            return false;
+        }
+        self.host.set(h);
+        true
+    }
+
+    fn close(&self) {
+        if !self.closed.replace(true) {
+            self.host.set(null_mut());
+            self.pane.set(null_mut());
+            let _ = INSPECTORS.try_with(|sessions| {
+                sessions.borrow_mut().retain(|(id, _)| *id != self.ticket);
+            });
+        }
+    }
+
+    fn for_host(h: *mut c_void) -> Option<Rc<Self>> {
+        if h.is_null() {
+            return None;
+        }
+        // Compare weak handles after releasing the registry borrow. Even
+        // the last owner of an unrelated dialog may unregister on drop.
+        let entries = INSPECTORS.with_borrow(Clone::clone);
+        entries
+            .iter()
+            .rev()
+            .filter_map(|(_, s)| s.upgrade())
+            .find(|s| s.host.get() == h && !s.closed.get() && !s.validation.is_null())
+    }
+
+    fn for_child(ticket: u64, h: *mut c_void) -> Option<Rc<Self>> {
+        if h.is_null() {
+            return None;
+        }
+        let s = INSPECTORS
+            .with_borrow(|entries| entries.iter().find(|(id, _)| *id == ticket)?.1.upgrade())?;
+        (s.host.get() == h && !s.closed.get()).then_some(s)
+    }
+
+    /// Dialog commands may pump messages, including while validating a
+    /// field. Allow dependent controls to refresh, but never collect a
+    /// partially updated page or edit a model while its preview is drawing.
+    fn enter(&self) -> Option<TemporaryCell<'_, bool>> {
+        if self.closed.get() || self.dispatching.get() || self.preview.try_borrow().is_err() {
+            return None;
+        }
+        Some(TemporaryCell::new(&self.dispatching, true))
+    }
+
+    fn visible(&self, slot: i32) -> Option<Setting> {
+        if slot >= self.n.get() {
+            return None;
+        }
+        let row = self.shown.get(usize::try_from(slot).ok()?)?.get()?;
+        let index = usize::try_from(self.page.get().checked_add(slot)?).ok()?;
+        // Numeric defaults can change during an edit. Fixed rows are
+        // stable by index. Dynamic rows belong to this page's snapshot.
+        if index < self.fixed_paths.len() {
+            self.fields.borrow().get(index).copied()
+        } else {
+            Some(row)
+        }
+    }
+
+    fn changes(&self) -> *mut Json {
+        // Only short synchronous native operations borrow this tree. Do not
+        // keep a Rust view open across a call to a user edit callback.
+        self.changes.borrow_mut().as_mut_ptr()
+    }
+
+    fn schema(&self) -> *mut Json {
+        self.schema
+            .as_ref()
+            .map_or(null_mut(), |tree| tree.as_ptr().cast_mut())
+    }
+
+    fn clear_samples(&self) {
+        self.samples.replace(Rc::default());
+    }
+}
+
+pub(crate) fn inspector_initial(h: *mut c_void, path: &CStr) -> Option<f64> {
+    let s = InspectorState::for_host(h)?;
+    let index = s.fixed_paths.iter().position(|p| p.as_c_str() == path)?;
+    let fields = s.fields.borrow();
+    fields.get(index).map(|f| f.initial)
+}
+
+/// Update the live dialog by name without retaining an address into the
+/// caller's field array. The next refresh and later page visits see the
+/// same default and limits, even after a nested dialog has closed.
+pub(crate) fn inspector_number_default(
+    h: *mut c_void,
+    path: &CStr,
+    initial: f64,
+    maximum: Option<f64>,
+) {
+    let Some(s) = InspectorState::for_host(h) else {
+        return;
+    };
+    let Some(index) = s.fixed_paths.iter().position(|p| p.as_c_str() == path) else {
+        return;
+    };
+    let mut fields = s.fields.borrow_mut();
+    if let Some(field) = fields.get_mut(index) {
+        field.initial = initial;
+        if let Some(max) = maximum {
+            field.max = max;
+        }
+    }
+}
+
+impl Drop for InspectorState {
+    fn drop(&mut self) {
+        self.close();
+        // SAFETY: the last owner is on the original thread. The preview
+        // holds the only remaining ownership of its two temporary trees.
+        unsafe { preview_dispose(self.preview.get_mut()) };
+    }
+}
+
+unsafe fn focus_field(h: *mut c_void, s: &InspectorState) {
     {
         let mut i: i32 = 0;
-        'cycle1: while i < (*s).n {
+        'cycle1: while i < s.n.get() {
             {
                 let field: *mut c_void = GetDlgItem(h, FIELD_ID + i);
-                let type_: i32 = (*(*(*s).options)
-                    .fields
-                    .offset((*s).shown[i as usize] as isize))
-                .type_;
+                let Some(f) = s.visible(i) else { return };
+                let type_ = f.type_;
                 if field.is_null()
                     || IsWindowEnabled(field) == 0
                     || type_ == CHECK_BOX
@@ -689,7 +889,6 @@ unsafe extern "C" fn page_keys(
     sid: u64,
     data: u64,
 ) -> i64 {
-    data;
     if msg == 130u32 {
         RemoveWindowSubclass(child, page_keys, sid);
     }
@@ -703,13 +902,13 @@ unsafe extern "C" fn page_keys(
         }
         let h: *mut c_void = GetParent(child);
         let list: *mut c_void = GetDlgItem(h, 11);
-        let s: *mut InspectorState = (GetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-        ) as *mut InspectorState);
+        let Some(session) = InspectorState::for_child(data, h) else {
+            return DefSubclassProc(child, msg, wp, lp);
+        };
+        let s = &*session;
         let n: i32 = SendMessageW(list, 395u32, 0u64, 0i64) as i32;
         let row: i32 = SendMessageW(list, 392u32, 0u64, 0i64) as i32;
-        if !s.is_null() && n > 1 && row >= 0 {
+        if n > 1 && row >= 0 && row < n {
             let next: i32 = ((row
                 + (if ((GetKeyState(16) as i32) < 0) {
                     (n - 1)
@@ -727,7 +926,7 @@ unsafe extern "C" fn page_keys(
                     as u64),
                 list as i64,
             );
-            if (*s).page == first {
+            if !s.closed.get() && s.page.get() == first {
                 focus_field(h, s);
             }
         }
@@ -736,15 +935,15 @@ unsafe extern "C" fn page_keys(
     return DefSubclassProc(child, msg, wp, lp);
 }
 
-unsafe fn current_value(s: *mut InspectorState, f: *mut Setting) -> *mut Json {
-    let mut val: *mut Json = get((*s).changes, (*f).path);
+unsafe fn current_value(s: &InspectorState, f: Setting) -> *mut Json {
+    let mut val: *mut Json = get(s.changes(), f.path);
     if val.is_null() {
-        val = property((*(*s).options).target, (*f).path);
+        val = property(s.options.target, f.path);
     }
     return if !val.is_null() {
         val
     } else {
-        property((*(*s).options).defaults, (*f).path)
+        property(s.options.defaults, f.path)
     };
 }
 
@@ -935,13 +1134,13 @@ unsafe fn field_length(data: *mut u16, cap: i32, number0: f64) {
     wide(data, cap, &raw mut buf as *mut i8);
 }
 
-unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32, f: *mut Setting) {
-    if (*f).type_ == ACTION_FIELD {
+unsafe fn fill_control(input: *mut c_void, state: &InspectorState, slot: i32, f: Setting) {
+    if f.type_ == ACTION_FIELD {
         let mut label: [u16; 256] = [0; 256];
         wide_source(
             &mut label,
-            if !(*f).options.is_null() {
-                (*f).options
+            if !f.options.is_null() {
+                f.options
             } else {
                 c"Apply".as_ptr().cast_mut()
             },
@@ -950,16 +1149,16 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
         return;
     }
     let value: *mut Json = current_value(state, f);
-    let batch: bool = ((*(*state).options).mixed != (null_mut::<c_void>() as *mut Json));
+    let batch: bool = (state.options.mixed != (null_mut::<c_void>() as *mut Json));
     let mixed: bool = (batch as i32) != 0
-        && (flag((*(*state).options).mixed, (*f).path) as i32) != 0
-        && get((*state).changes, (*f).path).is_null();
-    let check: bool = (*f).type_ == CHECK_BOX;
-    let select: bool = (*f).type_ == CHOICE;
+        && (flag(state.options.mixed, f.path) as i32) != 0
+        && get(state.changes(), f.path).is_null();
+    let check: bool = f.type_ == CHECK_BOX;
+    let select: bool = f.type_ == CHOICE;
     let number0: f64 = if !value.is_null() && ((*value).kind == NUMBER || (*value).kind == J_BOOL) {
         (*value).number
     } else {
-        (*f).initial
+        f.initial
     };
     let mut data: [u16; 1024] = [0; 1024];
     if check {
@@ -981,7 +1180,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
             'cycle1: while i < 4096 {
                 {
                     let mut key: [i8; 512] = [0; 512];
-                    if !Choices::for_setting(&*f).write(i, &mut key, &mut data) {
+                    if !Choices::for_setting(&f).write(i, &mut key, &mut data) {
                         break 'cycle1;
                     }
                     let pos: i32 =
@@ -993,10 +1192,10 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
                     if (if !value.is_null() {
                         ((strcmp(&raw mut key as *mut i8, str(value)) == 0) as i32)
                     } else {
-                        (if !(*f).items.is_null() && !(*f).options.is_null() {
-                            ((strcmp(&raw mut key as *mut i8, (*f).options) == 0) as i32)
+                        (if !f.items.is_null() && !f.options.is_null() {
+                            ((strcmp(&raw mut key as *mut i8, f.options) == 0) as i32)
                         } else {
-                            ((i == ((*f).initial as i32)) as i32)
+                            ((i == (f.initial as i32)) as i32)
                         })
                     }) != 0
                     {
@@ -1024,8 +1223,8 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
     } else {
         if mixed {
             wcscpy(&raw mut data as *mut u16, wide_ptr!("No Change"));
-        } else if (*f).type_ == READ_FIELD {
-            if (*f).options.is_null() && !value.is_null() && (*value).kind == NUMBER {
+        } else if f.type_ == READ_FIELD {
+            if f.options.is_null() && !value.is_null() && (*value).kind == NUMBER {
                 swprintf(
                     &raw mut data as *mut u16,
                     (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
@@ -1035,30 +1234,30 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
             } else {
                 wide_source(
                     &mut data,
-                    if !(*f).options.is_null() {
-                        (*f).options
+                    if !f.options.is_null() {
+                        f.options
                     } else {
                         str(value)
                     },
                 );
             }
             SendMessageW(input, 207u32, 1u64, 0i64);
-        } else if (*f).type_ == LABEL || (*f).type_ == HEX_COLOR {
+        } else if f.type_ == LABEL || f.type_ == HEX_COLOR {
             wide_source(
                 &mut data,
                 if !value.is_null() {
                     str(value)
                 } else {
-                    (if !(*f).options.is_null() {
-                        (*f).options
+                    (if !f.options.is_null() {
+                        f.options
                     } else {
                         c"".as_ptr().cast_mut()
                     })
                 },
             );
-        } else if (*f).type_ == PAPER_LENGTH || (*f).type_ == PAPER_HEIGHT {
+        } else if f.type_ == PAPER_LENGTH || f.type_ == PAPER_HEIGHT {
             let mut length0: [i8; 64] = [0; 64];
-            let paper0: f64 = if (*f).type_ == PAPER_HEIGHT {
+            let paper0: f64 = if f.type_ == PAPER_HEIGHT {
                 ((number0 * 0.718f64) / 72.0f64)
             } else {
                 number0
@@ -1071,13 +1270,13 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
                 1,
             );
             write_wide(&mut data, fixed_cstr(&length0));
-        } else if (*f).type_ == DISTANCE || (*f).type_ == POSITIVE {
+        } else if f.type_ == DISTANCE || f.type_ == POSITIVE {
             field_length(
                 &raw mut data as *mut u16,
                 ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
                 number0,
             );
-        } else if (*f).type_ == ROOF_PITCH && ((*state).pitch_degrees as i32) != 0 {
+        } else if f.type_ == ROOF_PITCH && (state.pitch_degrees.get() as i32) != 0 {
             let degrees: f64 = (atan(number0 / 12.0f64) * 180.0f64) / 3.141592653589793f64;
             if NUMBER_FORMAT.get().dms {
                 let mut buf: [i8; 64] = [0; 64];
@@ -1092,12 +1291,12 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
                 );
             }
         } else if (NUMBER_FORMAT.get().dms as i32) != 0
-            && ((*f).type_ == DEGREES || (*f).type_ == ANGLE_VALUE)
+            && (f.type_ == DEGREES || f.type_ == ANGLE_VALUE)
         {
             let mut buf: [i8; 64] = [0; 64];
             format_dms(
                 &raw mut buf as *mut i8,
-                if (*f).type_ == DEGREES {
+                if f.type_ == DEGREES {
                     ((number0 * 180.0f64) / 3.141592653589793f64)
                 } else {
                     number0
@@ -1109,7 +1308,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
                 &raw mut data as *mut u16,
                 (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
                 wide_ptr!("%.10g"),
-                if (*f).type_ == DEGREES {
+                if f.type_ == DEGREES {
                     ((number0 * 180.0f64) / 3.141592653589793f64)
                 } else {
                     number0
@@ -1120,7 +1319,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
         SendMessageW(input, 197u32, 1023u64, 0i64);
         SendMessageW(input, 185u32, 0u64, 0i64);
     }
-    (*state).original[slot as usize] = SendMessageW(
+    state.original[slot as usize].set(SendMessageW(
         input,
         (if (select as i32) != 0 {
             327
@@ -1129,7 +1328,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
         }) as u32,
         0u64,
         0i64,
-    ) as i32;
+    ) as i32);
 }
 
 /* For dependent values set by on_edit. Refresh only the field that was
@@ -1137,29 +1336,20 @@ computed, so partially typed values in the other controls are retained. */
 
 #[no_mangle]
 pub unsafe extern "C" fn refresh_inspector_field(h: *mut c_void, path: *mut i8) {
-    let s: *mut InspectorState = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut InspectorState);
-    if s.is_null() {
+    if path.is_null() {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < (*s).n {
-            {
-                let field0: *mut Setting = (*(*s).options)
-                    .fields
-                    .offset((*s).shown[i as usize] as isize);
-                if strcmp((*field0).path, path) == 0 {
-                    let before: bool = (*s).updating;
-                    (*s).updating = true;
-                    fill_control(GetDlgItem(h, FIELD_ID + i), s, i, field0);
-                    (*s).updating = before;
-                    return;
-                }
+    let Some(s) = InspectorState::for_host(h) else {
+        return;
+    };
+    for slot in 0..s.n.get() {
+        if let Some(field) = s.visible(slot).filter(|f| strcmp(f.path, path) == 0) {
+            let _updating = TemporaryCell::new(&s.updating, true);
+            let input = GetDlgItem(h, FIELD_ID + slot);
+            if !s.closed.get() && !input.is_null() {
+                fill_control(input, &s, slot, field);
             }
-            i += 1;
+            return;
         }
     }
 }
@@ -1206,33 +1396,24 @@ pub unsafe extern "C" fn sync_inspector_field(
 
 #[no_mangle]
 pub unsafe extern "C" fn enable_inspector_field(h: *mut c_void, path: *mut i8, enabled: bool) {
-    let s: *mut InspectorState = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut InspectorState);
-    if s.is_null() {
+    if path.is_null() {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < (*s).n {
-            if strcmp(
-                (*(*(*s).options)
-                    .fields
-                    .offset((*s).shown[i as usize] as isize))
-                .path,
-                path,
-            ) == 0
-            {
-                EnableWindow(GetDlgItem(h, FIELD_ID + i), enabled as i32);
-                EnableWindow(GetDlgItem(h, LABEL_ID + i), enabled as i32);
-                let swatch: *mut c_void = GetDlgItem(h, SWATCH_ID + i);
-                if !swatch.is_null() {
-                    EnableWindow(swatch, enabled as i32);
+    let Some(s) = InspectorState::for_host(h) else {
+        return;
+    };
+    for slot in 0..s.n.get() {
+        if s.visible(slot).is_some_and(|f| strcmp(f.path, path) == 0) {
+            for base in [FIELD_ID, LABEL_ID, SWATCH_ID] {
+                if s.closed.get() {
+                    return;
                 }
-                return;
+                let input = GetDlgItem(h, base + slot);
+                if !input.is_null() {
+                    EnableWindow(input, enabled as i32);
+                }
             }
-            i += 1;
+            return;
         }
     }
 }
@@ -1260,42 +1441,39 @@ unsafe fn position_control(h: *mut c_void, id0: i32, r: tagRECT) {
 
 unsafe fn field_bounds(
     h: *mut c_void,
-    s: *mut InspectorState,
+    s: &InspectorState,
     slot: i32,
     type_: i32,
-    l: *mut tagRECT,
-    r: *mut tagRECT,
-    button: *mut tagRECT,
-) {
-    let y: i32 = 28 + 21 * slot;
-    (*l) = dialog_rect(h, 154, y + 2, 121, 16);
-    (*r) = dialog_rect(
+) -> (tagRECT, tagRECT, tagRECT) {
+    let y = 28 + 21 * slot;
+    let mut l = dialog_rect(h, 154, y + 2, 121, 16);
+    let mut r = dialog_rect(
         h,
         278,
         y,
         if type_ == HEX_COLOR { 116 } else { 151 },
         if type_ == CHOICE { 160 } else { 16 },
     );
-    (*button) = dialog_rect(h, 397, y, 32, 16);
-    let left: i32 = (*s).columns.left;
-    let extra: i32 = (*s).columns.extra;
-    (*l).left += left;
-    (*l).right += left + extra / 3;
-    (*r).left += left + extra / 3;
-    (*r).right += left + extra;
-    OffsetRect(button, left + extra, 0);
+    let mut button = dialog_rect(h, 397, y, 32, 16);
+    let InspectorColumns { left, extra, .. } = s.columns.get();
+    l.left += left;
+    l.right += left + extra / 3;
+    r.left += left + extra / 3;
+    r.right += left + extra;
+    OffsetRect(&mut button, left + extra, 0);
+    (l, r, button)
 }
 
-unsafe fn field_control(h: *mut c_void, state: *mut InspectorState, slot: i32, f: *mut Setting) {
+unsafe fn field_control(h: *mut c_void, state: &InspectorState, slot: i32, f: Setting) {
     let mut pitch_label: [u16; 128] = [0; 128];
-    let mut caption: *mut u16 = (*f).label;
-    if (*f).type_ == ROOF_PITCH {
+    let mut caption: *mut u16 = f.label;
+    if f.type_ == ROOF_PITCH {
         swprintf(
             &raw mut pitch_label as *mut u16,
             (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
             wide_ptr!("%ls (%ls)"),
-            (*f).label,
-            if ((*state).pitch_degrees as i32) != 0 {
+            f.label,
+            if (state.pitch_degrees.get() as i32) != 0 {
                 wide_ptr!("degrees")
             } else {
                 wide_ptr!("rise in 12")
@@ -1303,19 +1481,8 @@ unsafe fn field_control(h: *mut c_void, state: *mut InspectorState, slot: i32, f
         );
         caption = &raw mut pitch_label as *mut u16;
     }
-    let batch: bool = ((*(*state).options).mixed != (null_mut::<c_void>() as *mut Json));
-    let mut l: tagRECT = tagRECT::default();
-    let mut r: tagRECT = tagRECT::default();
-    let mut button: tagRECT = tagRECT::default();
-    field_bounds(
-        h,
-        state,
-        slot,
-        (*f).type_,
-        &raw mut l,
-        &raw mut r,
-        &raw mut button,
-    );
+    let batch: bool = (state.options.mixed != (null_mut::<c_void>() as *mut Json));
+    let (l, r, button) = field_bounds(h, state, slot, f.type_);
     let font: *mut c_void = SendMessageW(h, 49u32, 0u64, 0i64) as *mut c_void;
     let title: *mut c_void = CreateWindowExW(
         0u32,
@@ -1331,9 +1498,9 @@ unsafe fn field_control(h: *mut c_void, state: *mut InspectorState, slot: i32, f
         app().instance.get(),
         null_mut::<c_void>(),
     );
-    let check: bool = (*f).type_ == CHECK_BOX;
-    let select: bool = (*f).type_ == CHOICE;
-    let action: bool = (*f).type_ == ACTION_FIELD;
+    let check: bool = f.type_ == CHECK_BOX;
+    let select: bool = f.type_ == CHOICE;
+    let action: bool = f.type_ == ACTION_FIELD;
     let style: u32 = (((1073741824 | 268435456) | 65536)
         | (if (action as i32) != 0 {
             0
@@ -1377,8 +1544,8 @@ unsafe fn field_control(h: *mut c_void, state: *mut InspectorState, slot: i32, f
     SendMessageW(title, 48u32, font as u64, 1i64);
     SendMessageW(input, 48u32, font as u64, 1i64);
     theme_control(input);
-    SetWindowSubclass(input, page_keys, 2u64, 0u64);
-    if (*f).type_ == HEX_COLOR {
+    SetWindowSubclass(input, page_keys, 2, state.ticket);
+    if f.type_ == HEX_COLOR {
         let picker: *mut c_void = CreateWindowExW(
             0u32,
             wide_ptr!("BUTTON"),
@@ -1395,23 +1562,21 @@ unsafe fn field_control(h: *mut c_void, state: *mut InspectorState, slot: i32, f
         );
         SendMessageW(picker, 48u32, font as u64, 1i64);
         theme_control(picker);
-        SetWindowSubclass(picker, page_keys, 2u64, 0u64);
+        SetWindowSubclass(picker, page_keys, 2, state.ticket);
     }
     fill_control(input, state, slot, f);
 }
 
-unsafe fn refresh_finish(h: *mut c_void, s: *mut InspectorState) {
-    (*s).updating = true;
-    let work: *mut Json = (*(*s).options).target;
+unsafe fn refresh_finish(h: *mut c_void, s: &InspectorState) {
+    let _updating = TemporaryCell::new(&s.updating, true);
+    let work: *mut Json = s.options.target;
     let texture: bool = (*text(work, c"texture".as_ptr().cast_mut()) as i32) != 0;
     {
         let mut i: i32 = 0;
-        while i < (*s).n {
+        while i < s.n.get() {
             {
-                let f: *mut Setting = (*(*s).options)
-                    .fields
-                    .offset((*s).shown[i as usize] as isize);
-                let key: *mut i8 = (*f).path;
+                let Some(f) = s.visible(i) else { return };
+                let key: *mut i8 = f.path;
                 let input: *mut c_void = GetDlgItem(h, FIELD_ID + i);
                 let mut enabled: bool = true;
                 if strcmp(key, c"_edit.useImage".as_ptr().cast_mut()) == 0 {
@@ -1452,107 +1617,48 @@ unsafe fn refresh_finish(h: *mut c_void, s: *mut InspectorState) {
                 if !picker.is_null() {
                     EnableWindow(picker, enabled as i32);
                 }
-                if GetFocus() != input || (*f).type_ == CHECK_BOX {
+                if GetFocus() != input || f.type_ == CHECK_BOX {
                     fill_control(input, s, i, f);
                 }
             }
             i += 1;
         }
     }
-    (*s).updating = false;
 }
 
 // Different controls describe the same ceiling or floor datum. Keep the
 // latest edit so a later adjustment on another page cannot be overwritten.
 
-unsafe fn record_room_change(s: *mut InspectorState, path: *mut i8) {
-    let e: *mut Json = (*s).changes;
-    let mut groups: [[*mut i8; 5]; 5] = [
-        [
-            c"ceiling.height".as_ptr().cast_mut(),
-            c"_rough".as_ptr().cast_mut(),
-            c"_finished".as_ptr().cast_mut(),
-            c"_ceilingElevation".as_ptr().cast_mut(),
-            c"followHeight".as_ptr().cast_mut(),
+fn record_room_change(mut changes: PlanEdit<'_>, path: &CStr) {
+    const GROUPS: &[&[&CStr]] = &[
+        &[
+            c"ceiling.height",
+            c"_rough",
+            c"_finished",
+            c"_ceilingElevation",
+            c"followHeight",
         ],
-        {
-            let mut values = [null_mut::<i8>(); 5];
-            values[0] = c"structure.floorOffset".as_ptr().cast_mut();
-            values[1] = c"_floorElevation".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 5];
-            values[0] = c"_flat".as_ptr().cast_mut();
-            values[1] = c"ceiling.type".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 5];
-            values[0] = c"structure.floorFinish".as_ptr().cast_mut();
-            values[1] = c"_resetFinish".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 5];
-            values[0] = c"ceiling.finish".as_ptr().cast_mut();
-            values[1] = c"_resetCeilingFinish".as_ptr().cast_mut();
-            values
-        },
+        &[c"structure.floorOffset", c"_floorElevation"],
+        &[c"_flat", c"ceiling.type"],
+        &[c"structure.floorFinish", c"_resetFinish"],
+        &[c"ceiling.finish", c"_resetCeilingFinish"],
     ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[*mut i8; 5]; 5]>() / size_of::<[*mut i8; 5]>()) as i32)) {
-            {
-                let mut j: i32 = 0;
-                while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)
-                    && !(*((&raw mut groups as *mut [*mut i8; 5]).offset(i as isize)
-                        as *mut *mut i8)
-                        .offset(j as isize))
-                    .is_null())
-                {
-                    if strcmp(
-                        path,
-                        *((&raw mut groups as *mut [*mut i8; 5]).offset(i as isize)
-                            as *mut *mut i8)
-                            .offset(j as isize),
-                    ) == 0
-                    {
-                        {
-                            let mut k: i32 = 0;
-                            while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)
-                                && !(*((&raw mut groups as *mut [*mut i8; 5]).offset(i as isize)
-                                    as *mut *mut i8)
-                                    .offset(k as isize))
-                                .is_null())
-                            {
-                                if k != j {
-                                    unset(
-                                        e,
-                                        *((&raw mut groups as *mut [*mut i8; 5]).offset(i as isize)
-                                            as *mut *mut i8)
-                                            .offset(k as isize),
-                                    );
-                                }
-                                k += 1;
-                            }
-                        }
-                        return;
-                    }
-                    j += 1;
-                }
+    if let Some(group) = GROUPS.iter().find(|group| group.contains(&path)) {
+        for &key in *group {
+            if key != path {
+                changes.unset(key);
             }
-            i += 1;
         }
     }
 }
 
-unsafe fn update_texture_fields(s: *mut InspectorState) {
-    (*(*s).options).count = (*s).fixed_count
-        + texture_fields(
-            (*(*s).options).target,
-            (*s).material_fields.offset((*s).fixed_count as isize),
-        );
+unsafe fn update_texture_fields(s: &InspectorState) {
+    // SAFETY: the material editor lends its working copy for this dialog.
+    // No callbacks are run while reading the settings or replacing the tail.
+    let dynamic = texture_settings(unsafe { PlanRef::from_raw(s.options.target) });
+    let mut fields = s.fields.borrow_mut();
+    fields.truncate(s.fixed_paths.len());
+    fields.extend(dynamic);
 }
 
 #[no_mangle]
@@ -1568,15 +1674,15 @@ pub unsafe extern "C" fn no_change_text(mut value: *mut u16) -> bool {
         || (n == 9usize && _wcsnicmp(value, wide_ptr!("No Change"), 9usize) == 0);
 }
 
-unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
+unsafe fn collect_fields(h: *mut c_void, state: &InspectorState) -> bool {
     {
         let mut i: i32 = 0;
-        'cycle1: while i < (*state).n {
+        'cycle1: while i < state.n.get() {
             {
-                let f: *mut Setting = (*(*state).options)
-                    .fields
-                    .offset((*state).shown[i as usize] as isize);
-                if (*f).type_ == READ_FIELD || (*f).type_ == ACTION_FIELD {
+                let Some(f) = state.visible(i) else {
+                    return false;
+                };
+                if f.type_ == READ_FIELD || f.type_ == ACTION_FIELD {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -1585,11 +1691,11 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                 let input: *mut c_void = GetDlgItem(h, FIELD_ID + i);
                 let mut data: [u16; 1024] = [0; 1024];
                 let mut buf: [i8; 4096] = [0; 4096];
-                if (*f).type_ == CHOICE || (*f).type_ == CHECK_BOX {
-                    let previous: i32 = (*state).original[i as usize];
+                if f.type_ == CHOICE || f.type_ == CHECK_BOX {
+                    let previous: i32 = state.original[i as usize].get();
                     let value: i32 = SendMessageW(
                         input,
-                        (if (*f).type_ == CHOICE { 327 } else { 240 }) as u32,
+                        (if f.type_ == CHOICE { 327 } else { 240 }) as u32,
                         0u64,
                         0i64,
                     ) as i32;
@@ -1599,22 +1705,22 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                             continue 'cycle1;
                         }
                     }
-                    if !(*(*state).options).mixed.is_null()
-                        && (if (*f).type_ == CHECK_BOX {
+                    if !state.options.mixed.is_null()
+                        && (if f.type_ == CHECK_BOX {
                             ((value == 2) as i32)
                         } else {
                             ((SendMessageW(input, 336u32, value as u64, 0i64) == (-2i32 as i64))
                                 as i32)
                         }) != 0
                     {
-                        unset((*state).changes, (*f).path);
-                        (*state).original[i as usize] = value;
+                        unset(state.changes(), f.path);
+                        state.original[i as usize].set(value);
                         {
                             i += 1;
                             continue 'cycle1;
                         }
                     }
-                    if (*f).type_ == CHECK_BOX {
+                    if f.type_ == CHECK_BOX {
                         strcpy(
                             &raw mut buf as *mut i8,
                             if value != 0 {
@@ -1623,13 +1729,13 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                                 c"0".as_ptr().cast_mut()
                             },
                         );
-                    } else if !Choices::for_setting(&*f).write(value, &mut buf, &mut data) {
+                    } else if !Choices::for_setting(&f).write(value, &mut buf, &mut data) {
                         {
                             i += 1;
                             continue 'cycle1;
                         }
                     }
-                    (*state).original[i as usize] = value;
+                    state.original[i as usize].set(value);
                 } else {
                     if SendMessageW(input, 184u32, 0u64, 0i64) == 0 {
                         {
@@ -1642,12 +1748,11 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                         &raw mut data as *mut u16,
                         ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
                     );
-                    if !(*(*state).options).mixed.is_null()
-                        && ((*f).type_ != LABEL
-                            || (flag((*(*state).options).mixed, (*f).path) as i32) != 0)
+                    if !state.options.mixed.is_null()
+                        && (f.type_ != LABEL || (flag(state.options.mixed, f.path) as i32) != 0)
                         && (no_change_text(&raw mut data as *mut u16) as i32) != 0
                     {
-                        unset((*state).changes, (*f).path);
+                        unset(state.changes(), f.path);
                         {
                             i += 1;
                             continue 'cycle1;
@@ -1668,11 +1773,11 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                     }
                 }
                 let mut value: *mut Json = null_mut::<Json>();
-                let mut input_field: Setting = *f;
-                if (*f).type_ == ROOF_PITCH && ((*state).pitch_degrees as i32) != 0 {
+                let mut input_field: Setting = f;
+                if f.type_ == ROOF_PITCH && (state.pitch_degrees.get() as i32) != 0 {
                     input_field.type_ = PITCH_ANGLE;
                 }
-                let paper0: bool = (*f).type_ == PAPER_LENGTH || (*f).type_ == PAPER_HEIGHT;
+                let paper0: bool = f.type_ == PAPER_LENGTH || f.type_ == PAPER_HEIGHT;
                 if !parse_setting(
                     &raw mut input_field,
                     &raw mut buf as *mut i8,
@@ -1683,11 +1788,11 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                     },
                     &raw mut value,
                 ) {
-                    if (*state).quiet {
+                    if state.quiet.get() {
                         return false;
                     }
                     let mut info: [u16; 256] = [0; 256];
-                    if (*f).type_ == HEX_COLOR {
+                    if f.type_ == HEX_COLOR {
                         wcscpy(
                             &raw mut info as *mut u16,
                             wide_ptr!("Enter a color such as #347ABC."),
@@ -1695,7 +1800,7 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                     } else if paper0 {
                         wcscpy(
                             &raw mut info as *mut u16,
-                            if (*f).type_ == PAPER_HEIGHT {
+                            if f.type_ == PAPER_HEIGHT {
                                 wide_ptr!("Enter a character height such as 1/8 in, 3 mm or 10 pt.")
                             } else {
                                 wide_ptr!("Enter a paper measurement such as 1/8 in or 3 mm within the allowed range.")
@@ -1706,24 +1811,21 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                             &raw mut info as *mut u16,
                             (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
                             wide_ptr!("Enter a pitch from %.5g to %.5g degrees."),
-                            (atan((*f).min / 12.0f64) * 180.0f64) / 3.141592653589793f64,
-                            (atan((*f).max / 12.0f64) * 180.0f64) / 3.141592653589793f64,
+                            (atan(f.min / 12.0f64) * 180.0f64) / 3.141592653589793f64,
+                            (atan(f.max / 12.0f64) * 180.0f64) / 3.141592653589793f64,
                         );
-                    } else if (*f).min < (*f).max
-                        && (*f).type_ != DISTANCE
-                        && (*f).type_ != POSITIVE
-                    {
+                    } else if f.min < f.max && f.type_ != DISTANCE && f.type_ != POSITIVE {
                         swprintf(
                             &raw mut info as *mut u16,
                             (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
                             wide_ptr!("Enter %ls from %g to %g."),
-                            if (*f).type_ == INTEGER {
+                            if f.type_ == INTEGER {
                                 wide_ptr!("a whole number")
                             } else {
                                 wide_ptr!("a number")
                             },
-                            (*f).min,
-                            (*f).max,
+                            f.min,
+                            f.max,
                         );
                     } else {
                         wcscpy(
@@ -1736,202 +1838,174 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                     SendMessageW(input, 177u32, 0u64, -1i32 as i64);
                     return false;
                 }
-                if !get((*state).schema, c"_rough".as_ptr().cast_mut()).is_null() {
-                    record_room_change(state, (*f).path);
-                    if (*f).type_ == DISTANCE || (*f).type_ == POSITIVE {
+                if !get(state.schema(), c"_rough".as_ptr().cast_mut()).is_null() {
+                    record_room_change(state.changes.borrow_mut().edit(), CStr::from_ptr(f.path));
+                    if f.type_ == DISTANCE || f.type_ == POSITIVE {
                         SendMessageW(input, 185u32, 0u64, 0i64);
                     }
                 }
-                if (*(*state).options).material {
-                    change_finish((*(*state).options).target, (*f).path, value);
-                    if strcmp((*f).path, c"texture".as_ptr().cast_mut()) == 0
-                        && !(*state).material_fields.is_null()
-                    {
+                if state.options.material {
+                    change_finish(state.options.target, f.path, value);
+                    if strcmp(f.path, c"texture".as_ptr().cast_mut()) == 0 {
                         update_texture_fields(state);
                         page_list(h, state);
                     }
-                    {
-                        let mut j: i32 = 0;
-                        while (j
-                            < ((size_of::<[MaterialMap; 2]>() / size_of::<MaterialMap>()) as i32))
-                        {
-                            free_material_map(
-                                (&raw mut (*state).samples as *mut MaterialMap).offset(j as isize),
-                            );
-                            j += 1;
-                        }
-                    }
-                    if (*f).type_ != CHOICE && (*f).type_ != CHECK_BOX {
+                    state.clear_samples();
+                    if f.type_ != CHOICE && f.type_ != CHECK_BOX {
                         SendMessageW(input, 185u32, 0u64, 0i64);
                     }
                 } else {
-                    put((*state).changes, (*f).path, value);
+                    put(state.changes(), f.path, value);
                 }
             }
             i += 1;
         }
     }
     SetDlgItemTextW(h, 13, wide_ptr!(""));
-    if let Some(edit) = (*(*state).options).on_edit.filter(|_| !(*state).updating) {
-        (*state).updating = true;
-        edit(h, (*state).changes, (*(*state).options).context);
-        (*state).updating = false;
-        if !(*(*state).options).validation_error.is_null() {
-            SetDlgItemTextW(h, 13, (*(*state).options).validation_error);
+    if let Some(edit) = state
+        .options
+        .on_edit
+        .filter(|_| !state.updating.get() && !state.closed.get())
+    {
+        let _updating = TemporaryCell::new(&state.updating, true);
+        edit(h, state.changes(), state.options.context);
+        if state.closed.get() {
+            return false;
+        }
+        // The editor may set or clear this value from inside on_edit.
+        let error = (*state.validation).validation_error;
+        if !error.is_null() {
+            SetDlgItemTextW(h, 13, error);
             return false;
         }
     }
     return true;
 }
 
-unsafe fn show_page(h: *mut c_void, s: *mut InspectorState, start: i32) {
-    (*s).updating = true;
+fn page_title(page: &[u16], part: usize) -> Vec<u16> {
+    let mut title = page.iter().copied().take(255).collect::<Vec<_>>();
+    if part > 1 {
+        title.extend(format!(" ({part})").encode_utf16());
+        title.truncate(255);
+    }
+    if matches!(title.last(), Some(0xd800..=0xdbff)) {
+        title.pop();
+    }
+    title.push(0);
+    title
+}
+
+unsafe fn show_page(h: *mut c_void, s: &InspectorState, start: i32) {
     {
-        let mut i: i32 = 0;
-        while i < (*s).n {
-            {
-                let field0: *mut c_void = GetDlgItem(h, FIELD_ID + i);
-                DestroyWindow(field0);
-                DestroyWindow(GetDlgItem(h, LABEL_ID + i));
-                let picker: *mut c_void = GetDlgItem(h, SWATCH_ID + i);
-                if !picker.is_null() {
-                    DestroyWindow(picker);
+        let _updating = TemporaryCell::new(&s.updating, true);
+        let old = s.n.replace(0);
+        for slot in 0..old {
+            s.shown[slot as usize].set(None);
+            for base in [FIELD_ID, LABEL_ID, SWATCH_ID] {
+                let child = GetDlgItem(h, base + slot);
+                if !child.is_null() {
+                    DestroyWindow(child);
+                }
+                if s.closed.get() {
+                    return;
                 }
             }
-            i += 1;
         }
-    }
-    (*s).page = start;
-    (*s).n = 0;
-    if start < 0 {
-        SetDlgItemTextW(h, 12, wide_ptr!("No matching settings"));
-    } else {
-        let fields: *mut Setting = (*(*s).options).fields;
-        let row: i32 = SendDlgItemMessageW(h, 11, 392u32, 0u64, 0i64) as i32;
-        if (row >= 0
-            && SendDlgItemMessageW(h, 11, 394u32, row as u64, 0i64)
-                < (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as i64))
-        {
-            SendDlgItemMessageW(
-                h,
-                11,
-                393u32,
-                row as u64,
-                (&raw mut (*s).active_page as *mut u16) as i64,
-            );
-        }
-        SetDlgItemTextW(h, 12, (*fields.offset(start as isize)).page);
-        {
-            let mut i: i32 = start;
-            while (i < (*(*s).options).count
-                && (*s).n < ROWS
-                && wcscmp(
-                    (*fields.offset(i as isize)).page,
-                    (*fields.offset(start as isize)).page,
-                ) == 0)
-            {
-                {
-                    (*s).shown[(*s).n as usize] = i;
-                    field_control(
-                        h,
-                        s,
-                        {
-                            let old = (*s).n;
-                            (*s).n += 1;
-                            old
-                        },
-                        fields.offset(i as isize),
-                    );
-                }
-                i += 1;
+        // Copy the descriptors before creating controls. A texture change
+        // can replace the dynamic tail of the table during a later edit.
+        let rows: Vec<_> = {
+            let table = s.fields.borrow();
+            let tail = usize::try_from(start)
+                .ok()
+                .and_then(|i| table.get(i..))
+                .unwrap_or(&[]);
+            let first = tail.first().map_or(null_mut(), |f| f.page);
+            tail.iter()
+                .take(ROWS as usize)
+                .take_while(|f| wcscmp(f.page, first) == 0)
+                .copied()
+                .collect()
+        };
+        if let Some(first) = rows.first() {
+            s.page.set(start);
+            if let Some((_, title)) = s.captions.borrow().iter().find(|(row, _)| *row == start) {
+                s.active_page.replace(title.clone());
             }
+            SetDlgItemTextW(h, 12, first.page);
+            for (i, f) in rows.into_iter().enumerate() {
+                if s.closed.get() {
+                    return;
+                }
+                s.shown[i].set(Some(f));
+                s.n.set(i as i32 + 1);
+                field_control(h, s, i as i32, f);
+            }
+        } else {
+            s.page.set(-1);
+            SetDlgItemTextW(h, 12, wide_ptr!("No matching settings"));
         }
     }
-    (*s).updating = false;
-    if (*(*s).options).material {
+    if s.closed.get() {
+        return;
+    }
+    if s.options.material {
         refresh_finish(h, s);
     }
-    if !(*s).pane.is_null() {
+    if !s.pane.get().is_null() {
         page_preview(h, s);
     }
-    if let Some(edit) = (*(*s).options).on_edit.filter(|_| start >= 0) {
-        (*s).updating = true;
-        edit(h, (*s).changes, (*(*s).options).context);
-        (*s).updating = false;
+    if let Some(edit) = s
+        .options
+        .on_edit
+        .filter(|_| s.page.get() >= 0 && !s.closed.get())
+    {
+        let _updating = TemporaryCell::new(&s.updating, true);
+        edit(h, s.changes(), s.options.context);
     }
 }
 
-unsafe fn page_list(h: *mut c_void, s: *mut InspectorState) {
-    let mut query: [u16; 256] = [0; 256];
-    GetDlgItemTextW(
-        h,
-        10,
-        &raw mut query as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-    );
-    let fields: *mut Setting = (*(*s).options).fields;
-    SendDlgItemMessageW(h, 11, 388u32, 0u64, 0i64);
-    let mut best: i32 = 0;
+unsafe fn page_list(h: *mut c_void, s: &InspectorState) {
+    let mut query = [0u16; 256];
+    GetDlgItemTextW(h, 10, query.as_mut_ptr(), query.len() as i32);
+    let mut captions = Vec::new();
     {
-        let mut i: i32 = 0;
-        while i < (*(*s).options).count {
-            let name: *mut u16 = (*fields.offset(i as isize)).page;
-            let mut part: i32 = 0;
-            'cycle2: while (i < (*(*s).options).count
-                && wcscmp((*fields.offset(i as isize)).page, name) == 0)
-            {
-                let first: i32 = i;
-                let mut match_: bool = contains_text(name, &raw mut query as *mut u16);
-                while (i < (*(*s).options).count
-                    && i - first < ROWS
-                    && wcscmp((*fields.offset(i as isize)).page, name) == 0)
+        let table = s.fields.borrow();
+        let mut first = 0;
+        for group in table.chunk_by(|a, b| wcscmp(a.page, b.page) == 0) {
+            let page = group[0].page;
+            let match_name = contains_text(page, query.as_mut_ptr());
+            for (i, rows) in group.chunks(ROWS as usize).enumerate() {
+                if match_name
+                    || rows
+                        .iter()
+                        .any(|f| contains_text(f.label, query.as_mut_ptr()))
                 {
-                    if contains_text(
-                        (*fields.offset(i as isize)).label,
-                        &raw mut query as *mut u16,
-                    ) {
-                        match_ = true;
-                    }
-                    i += 1;
+                    captions.push((first, page_title(wide_units(page), i + 1)));
                 }
-                part += 1;
-                if !match_ {
-                    {
-                        continue 'cycle2;
-                    }
-                }
-                let mut title: [u16; 256] = [0; 256];
-                if part > 1 {
-                    swprintf(
-                        &raw mut title as *mut u16,
-                        (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%ls (%d)"),
-                        name,
-                        part,
-                    );
-                } else {
-                    swprintf(
-                        &raw mut title as *mut u16,
-                        (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
-                        wide_ptr!("%ls"),
-                        name,
-                    );
-                }
-                let row: i32 = list_add(h, &raw mut title as *mut u16, first);
-                if (first == (*s).page
-                    || ((*s).page < 0
-                        && !(*(*s).options).initial_page.is_null()
-                        && wcscmp(&raw mut title as *mut u16, (*(*s).options).initial_page) == 0))
-                {
-                    best = row;
-                }
+                first += rows.len() as i32;
             }
         }
     }
-    SendDlgItemMessageW(h, 11, 390u32, best as u64, 0i64);
+    SendDlgItemMessageW(h, 11, 388, 0, 0);
+    let mut best = 0;
+    for (first, title) in &mut captions {
+        if s.closed.get() {
+            return;
+        }
+        let row = list_add(h, title.as_mut_ptr(), *first);
+        if *first == s.page.get()
+            || (s.page.get() < 0
+                && !s.options.initial_page.is_null()
+                && wcscmp(title.as_mut_ptr(), s.options.initial_page) == 0)
+        {
+            best = row;
+        }
+    }
+    s.captions.replace(captions);
+    SendDlgItemMessageW(h, 11, 390, best as u64, 0);
 }
 
-unsafe fn filter_pages(h: *mut c_void, s: *mut InspectorState) {
+unsafe fn filter_pages(h: *mut c_void, s: &InspectorState) {
     if !collect_fields(h, s) {
         return;
     }
@@ -1947,48 +2021,62 @@ const PREVIEW_COLOR: i32 = 34;
 const PREVIEW_WEIGHT: i32 = 35;
 const PREVIEW_TIMER: i32 = 36;
 
-unsafe fn flat_preview(s: *mut InspectorState) -> bool {
-    if (*(*s).options).material {
-        return (*s).preview.technique >= 4;
+fn is_flat(preview: &SpecPreview, material: bool) -> bool {
+    if material {
+        preview.technique >= 4
+    } else {
+        !preview.ground.valid || preview.technique >= 3
     }
-    return !(*s).preview.ground.valid || (*s).preview.technique >= 3;
 }
 
-unsafe fn page_preview(h: *mut c_void, s: *mut InspectorState) {
-    if (*(*s).options).material {
-        InvalidateRect((*s).pane, null_mut::<tagRECT>(), 0);
+fn flat_preview(s: &InspectorState) -> bool {
+    s.preview
+        .try_borrow()
+        .is_ok_and(|v| is_flat(&v, s.options.material))
+}
+
+unsafe fn page_preview(h: *mut c_void, s: &InspectorState) {
+    if s.options.material {
+        InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
         return;
     }
-    if !(*s).preview.room.valid || (*s).page < 0 {
+    if !s.preview.borrow().room.valid || s.page.get() < 0 {
         return;
     }
-    let page: *mut u16 = (*(*(*s).options).fields.offset((*s).page as isize)).page;
+    let Some(field) = s.visible(0) else { return };
+    let page = field.page;
     let section: bool = wcscmp(page, wide_ptr!("Structure")) == 0
         || wcscmp(page, wide_ptr!("Ceiling")) == 0
         || wcscmp(page, wide_ptr!("Tray and coffers")) == 0;
-    if (section as i32) != (((*s).preview.technique == 4) as i32) {
-        (*s).preview.technique = if (section as i32) != 0 {
+    if (section as i32) != ((s.preview.borrow().technique == 4) as i32) {
+        s.preview.borrow_mut().technique = if (section as i32) != 0 {
             4
         } else {
             LAST_TECHNIQUE.get()
         };
-        preview_reset(&raw mut (*s).preview);
-        SendDlgItemMessageW(h, PREVIEW_MODE, 334u32, (*s).preview.technique as u64, 0i64);
+        preview_reset(&mut *s.preview.borrow_mut());
+        SendDlgItemMessageW(
+            h,
+            PREVIEW_MODE,
+            334u32,
+            s.preview.borrow().technique as u64,
+            0i64,
+        );
     }
     SetTimer(h, PREVIEW_TIMER as u64, 1u32, None);
 }
 
-unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
-    let d: RoomSection = (*s).preview.room;
+unsafe fn refresh_room_fields(h: *mut c_void, s: &InspectorState) {
+    let d: RoomSection = s.preview.borrow().room;
     if !d.valid
-        || !(*(*s).options).mixed.is_null()
-        || get((*s).schema, c"_rough".as_ptr().cast_mut()).is_null()
+        || !s.options.mixed.is_null()
+        || get(s.schema(), c"_rough".as_ptr().cast_mut()).is_null()
     {
         return;
     }
-    let edits: *mut Json = (*s).changes;
+    let edits: *mut Json = s.changes();
     let t: *mut Json = find_id(
-        get((*s).preview.plan, c"roomTags".as_ptr().cast_mut()),
+        get(s.preview.borrow().plan, c"roomTags".as_ptr().cast_mut()),
         id(app().sel.get()),
     );
     let c: *mut Json = get(t, c"ceiling".as_ptr().cast_mut());
@@ -2009,17 +2097,15 @@ unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
         setnum(edits, c"structure.floorOffset".as_ptr().cast_mut(), d.floor);
         unset(edits, c"_floorElevation".as_ptr().cast_mut());
     }
-    (*s).updating = true;
+    let _updating = TemporaryCell::new(&s.updating, true);
     {
         let mut i: i32 = 0;
-        'cycle1: while i < (*s).n {
+        'cycle1: while i < s.n.get() {
             {
-                let f: *mut Setting = (*(*s).options)
-                    .fields
-                    .offset((*s).shown[i as usize] as isize);
-                let key: *mut i8 = (*f).path;
+                let Some(f) = s.visible(i) else { return };
+                let key: *mut i8 = f.path;
                 let field0: *mut c_void = GetDlgItem(h, FIELD_ID + i);
-                if (*f).type_ == CHECK_BOX {
+                if f.type_ == CHECK_BOX {
                     let mut state: bool = false;
                     if strcmp(key, c"_resetCeilingFinish".as_ptr().cast_mut()) == 0 {
                         state = get(c, c"finish".as_ptr().cast_mut()).is_null();
@@ -2046,15 +2132,14 @@ unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
                             continue 'cycle1;
                         }
                     }
-                    (*s).original[i as usize] = if (state as i32) != 0 { 1 } else { 0 };
-                    SendMessageW(field0, 241u32, (*s).original[i as usize] as u64, 0i64);
+                    s.original[i as usize].set(if (state as i32) != 0 { 1 } else { 0 });
+                    SendMessageW(field0, 241u32, s.original[i as usize].get() as u64, 0i64);
                 } else if strcmp(key, c"ceiling.type".as_ptr().cast_mut()) == 0 {
                     let mut option0: [i8; 32] = [0; 32];
                     let mut title: [u16; 256] = [0; 256];
                     {
                         let mut j: i32 = 0;
-                        'cycle2: while Choices::for_setting(&*f).write(j, &mut option0, &mut title)
-                        {
+                        'cycle2: while Choices::for_setting(&f).write(j, &mut option0, &mut title) {
                             if strcmp(
                                 &raw mut option0 as *mut i8,
                                 if (*text(c, c"type".as_ptr().cast_mut()) as i32) != 0 {
@@ -2064,15 +2149,14 @@ unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
                                 },
                             ) == 0
                             {
-                                (*s).original[i as usize] = j;
+                                s.original[i as usize].set(j);
                                 SendMessageW(field0, 334u32, j as u64, 0i64);
                                 break 'cycle2;
                             }
                             j += 1;
                         }
                     }
-                } else if ((*f).type_ == DISTANCE || (*f).type_ == POSITIVE) && GetFocus() != field0
-                {
+                } else if (f.type_ == DISTANCE || f.type_ == POSITIVE) && GetFocus() != field0 {
                     let mut v0: f64 = 0.0;
                     if strcmp(key, c"_rough".as_ptr().cast_mut()) == 0 {
                         v0 = (d.ceiling - d.floor) + d.floor_finish;
@@ -2109,34 +2193,33 @@ unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
             i += 1;
         }
     }
-    (*s).updating = false;
 }
 
-unsafe fn update_preview(h: *mut c_void, s: *mut InspectorState) {
-    if (*s).pane.is_null() {
+unsafe fn update_preview(h: *mut c_void, s: &InspectorState) {
+    if s.pane.get().is_null() {
         return;
     }
-    if !(*(*s).options).diagram.is_none() {
-        InvalidateRect((*s).pane, null_mut::<tagRECT>(), 0);
+    if !s.options.diagram.is_none() {
+        InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
         return;
     }
-    if (*(*s).options).material {
+    if s.options.material {
         refresh_finish(h, s);
-        InvalidateRect((*s).pane, null_mut::<tagRECT>(), 0);
+        InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
         return;
     }
-    let draft: *mut Json = spec_model((*s).schema, (*s).changes);
+    let draft: *mut Json = spec_model(s.schema(), s.changes());
     if draft.is_null() {
         return;
     }
-    preview_model(&raw mut (*s).preview, draft);
+    preview_model(&mut *s.preview.borrow_mut(), draft);
     refresh_room_fields(h, s);
     EnableWindow(GetDlgItem(h, PREVIEW_ORBIT), !flat_preview(s) as i32);
     EnableWindow(
         GetDlgItem(h, PREVIEW_WEIGHT),
-        ((flat_preview(s) as i32) != 0 && (*s).preview.technique != 4) as i32,
+        ((flat_preview(s) as i32) != 0 && s.preview.borrow().technique != 4) as i32,
     );
-    InvalidateRect((*s).pane, null_mut::<tagRECT>(), 0);
+    InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
 }
 
 unsafe extern "C" fn pane_proc(
@@ -2147,13 +2230,33 @@ unsafe extern "C" fn pane_proc(
     subclass: u64,
     data: u64,
 ) -> i64 {
-    subclass;
-    let s: *mut InspectorState = data as *mut InspectorState;
-    let p: *mut SpecPreview = &raw mut (*s).preview;
+    if msg == 130 {
+        RemoveWindowSubclass(h, pane_proc, subclass);
+        if let Some(s) = InspectorState::for_child(data, GetParent(h)) {
+            if s.pane.get() == h {
+                s.pane.set(null_mut());
+            }
+            if s.validation.is_null() {
+                s.close();
+            }
+        }
+        return DefSubclassProc(h, msg, wp, lp);
+    }
+    let Some(session) = InspectorState::for_child(data, GetParent(h)).filter(|s| s.pane.get() == h)
+    else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
+    let s = &*session;
+    // Paint can synchronously call another dialog or change the sample.
+    // A nested paint does not acquire, reset or release the active preview.
+    let Ok(mut preview) = s.preview.try_borrow_mut() else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
+    let p = &mut *preview;
     if msg == 20u32 {
         return 1i64;
     }
-    if msg == 15u32 || (msg == 792u32 && wp != 0 && !(*(*s).options).diagram.is_none()) {
+    if msg == 15u32 || (msg == 792u32 && wp != 0 && !s.options.diagram.is_none()) {
         let Some(paint) = PaintSession::begin(h, msg, wp) else {
             return 0;
         };
@@ -2165,33 +2268,39 @@ unsafe extern "C" fn pane_proc(
         };
         let back = buffer.dc();
         let mut drawn: bool = false;
-        if let Some(diagram) = (*(*s).options).diagram {
-            let draft: *mut Json = inspector_draft((*(*s).options).target, (*s).changes);
+        if let Some(diagram) = s.options.diagram {
+            let draft: *mut Json = inspector_draft(s.options.target, s.changes());
             let font: *mut c_void =
                 SelectObject(back, SendMessageW(h, 49u32, 0u64, 0i64) as *mut c_void);
-            diagram(back, r, draft, (*(*s).options).context);
+            diagram(back, r, draft, s.options.context);
             SelectObject(back, font);
             drop(draft);
             drawn = true;
-        } else if (*(*s).options).material {
-            let map: *mut MaterialMap = (&raw mut (*s).samples as *mut MaterialMap).offset(
-                ((((*p).technique == 5 || ((*p).technique < 4 && ((*p).weights as i32) != 0))
-                    as i32) as isize),
-            );
-            if (*map).def.is_null() {
-                material_properties(map, plan(), (*(*s).options).target);
+        } else if s.options.material {
+            let samples = s.samples.borrow().clone();
+            let target = samples
+                .material
+                .as_ref()
+                .map_or(s.options.target, |m| m.as_ptr().cast_mut());
+            let mut maps = samples.maps.borrow_mut();
+            let map = &mut maps[usize::from(p.technique == 5 || (p.technique < 4 && p.weights))];
+            if map.def.is_null() {
+                material_properties(map, plan(), target);
             }
-            let mut image0: *mut Json =
-                property((*(*s).options).target, c"_edit.photo".as_ptr().cast_mut());
-            let key: *mut i8 = text((*(*s).options).target, c"texture".as_ptr().cast_mut());
-            if strncmp(key, c"asset:".as_ptr().cast_mut(), 6usize) != 0
-                || !is(image0, c"id".as_ptr().cast_mut(), key.offset(6isize))
-            {
-                image0 = (*(*s).options).image;
+            let mut image = property(target, c"_edit.photo".as_ptr().cast_mut());
+            let key = PlanRef::from_raw(target).text(c"texture").to_bytes();
+            if key.strip_prefix(b"asset:") != Some(PlanRef::from_raw(image).id().to_bytes()) {
+                image = samples
+                    .image
+                    .as_ref()
+                    .map_or(s.options.image, |i| i.as_ptr().cast_mut());
             }
-            drawn = sample_preview(p, back, r, map, image0);
+            drawn = sample_preview(p, back, r, map, image);
         } else {
             drawn = preview_paint(p, back, r);
+        }
+        if s.closed.get() || s.pane.get() != h {
+            return 0;
         }
         if !drawn {
             FillRect(back, &raw mut r, GetSysColorBrush(5));
@@ -2211,7 +2320,7 @@ unsafe extern "C" fn pane_proc(
         BitBlt(dc, 0, 0, r.right, r.bottom, back, 0, 0, 13369376u32);
         return 0;
     }
-    if !(*(*s).options).diagram.is_none() {
+    if !s.options.diagram.is_none() {
         return DefSubclassProc(h, msg, wp, lp);
     }
     if msg == 7u32 || msg == 8u32 {
@@ -2223,10 +2332,10 @@ unsafe extern "C" fn pane_proc(
     if msg == 513u32 {
         SetFocus(h);
         SetCapture(h);
-        (*s).last = v(
+        s.last.set(v(
             (((((lp as u64) & 65535u64) as u16) as i16) as i32) as f64,
             ((((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32) as f64,
-        );
+        ));
         return 0i64;
     }
     if msg == 514u32 && GetCapture() == h {
@@ -2239,8 +2348,8 @@ unsafe extern "C" fn pane_proc(
         return 0i64;
     }
     if msg == 522u32 {
-        (*p).scale = clamp(
-            (*p).scale
+        p.scale = clamp(
+            p.scale
                 * pow(
                     1.15f64,
                     ((((((wp >> 16) & 65535u64) as u16) as i16) as i32) as f64) / 120.0f64,
@@ -2258,15 +2367,15 @@ unsafe extern "C" fn pane_proc(
                 (((((lp as u64) & 65535u64) as u16) as i16) as i32) as f64,
                 ((((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32) as f64,
             );
-            delta = sub(at0, (*s).last);
-            (*s).last = at0;
+            delta = sub(at0, s.last.get());
+            s.last.set(at0);
         } else {
             if wp == 36u64 {
                 preview_reset(p);
             } else if wp == 107u64 || wp == 187u64 {
-                (*p).scale = fmin(30.0f64, (*p).scale * 1.15f64);
+                p.scale = fmin(30.0f64, p.scale * 1.15f64);
             } else if wp == 109u64 || wp == 189u64 {
-                (*p).scale = fmax(0.1f64, (*p).scale / 1.15f64);
+                p.scale = fmax(0.1f64, p.scale / 1.15f64);
             } else if wp < 37u64 || wp > 40u64 {
                 return DefSubclassProc(h, msg, wp, lp);
             }
@@ -2275,14 +2384,14 @@ unsafe extern "C" fn pane_proc(
                 (15 * (((wp == 40u64) as i32) - ((wp == 38u64) as i32))) as f64,
             );
         }
-        if (flat_preview(s) as i32) != 0
-            || (((*(*s).options).material as i32) != 0
+        if (is_flat(p, s.options.material) as i32) != 0
+            || ((s.options.material as i32) != 0
                 && IsDlgButtonChecked(GetParent(h), PREVIEW_ORBIT) == 0)
         {
-            (*p).pan = add((*p).pan, delta);
+            p.pan = add(p.pan, delta);
         } else if IsDlgButtonChecked(GetParent(h), PREVIEW_ORBIT) != 0 {
-            (*p).yaw -= delta.x * 0.012f64;
-            (*p).pitch = clamp((*p).pitch + delta.y * 0.012f64, -1.55f64, 1.55f64);
+            p.yaw -= delta.x * 0.012f64;
+            p.pitch = clamp(p.pitch + delta.y * 0.012f64, -1.55f64, 1.55f64);
         }
         InvalidateRect(h, null_mut::<tagRECT>(), 0);
         return 0i64;
@@ -2333,14 +2442,14 @@ unsafe fn preview_control(
 
 unsafe fn preview_controls(
     h: *mut c_void,
-    s: *mut InspectorState,
+    s: &InspectorState,
     x: i32,
     y: i32,
     width: i32,
     height: i32,
 ) {
-    if !(*(*s).options).diagram.is_none() {
-        (*s).pane = preview_control(
+    if !s.options.diagram.is_none() {
+        s.pane.set(preview_control(
             h,
             PREVIEW_PANE,
             wide_ptr!("STATIC"),
@@ -2350,8 +2459,10 @@ unsafe fn preview_controls(
             y,
             width,
             height + 36,
-        );
-        SetWindowSubclass((*s).pane, pane_proc, 1u64, s as u64);
+        ));
+        if !s.pane.get().is_null() && SetWindowSubclass(s.pane.get(), pane_proc, 1, s.ticket) == 0 {
+            s.pane.set(null_mut());
+        }
         return;
     }
     let combo: *mut c_void = preview_control(
@@ -2371,7 +2482,7 @@ unsafe fn preview_controls(
         wide_ptr!("Glass House"),
         wide_ptr!("Plan View"),
     ];
-    if (*(*s).options).material {
+    if s.options.material {
         let mut shapes: [*mut u16; 6] = [
             wide_ptr!("Teapot"),
             wide_ptr!("Sphere"),
@@ -2387,7 +2498,7 @@ unsafe fn preview_controls(
                 i += 1;
             }
         }
-        (*s).preview.technique = (clamp(
+        s.preview.borrow_mut().technique = (clamp(
             num(
                 get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
                 c"previewShape".as_ptr().cast_mut(),
@@ -2395,11 +2506,11 @@ unsafe fn preview_controls(
             0.0f64,
             ((((size_of::<[*mut u16; 6]>() / size_of::<*mut u16>()) as i32) - 1) as f64),
         ) as i32);
-        (*s).preview.weights = flag(
+        s.preview.borrow_mut().weights = flag(
             get(app().prefs.get(), c"materials".as_ptr().cast_mut()),
             c"previewVector".as_ptr().cast_mut(),
         );
-        preview_reset(&raw mut (*s).preview);
+        preview_reset(&mut *s.preview.borrow_mut());
     } else {
         {
             let mut i: i32 = 0;
@@ -2408,7 +2519,7 @@ unsafe fn preview_controls(
                 i += 1;
             }
         }
-        (*s).preview.technique = if (is(
+        s.preview.borrow_mut().technique = if (is(
             app().prefs.get(),
             c"dialogPreview".as_ptr().cast_mut(),
             c"vector".as_ptr().cast_mut(),
@@ -2420,7 +2531,7 @@ unsafe fn preview_controls(
             LAST_TECHNIQUE.get()
         };
     }
-    SendMessageW(combo, 334u32, (*s).preview.technique as u64, 0i64);
+    SendMessageW(combo, 334u32, s.preview.borrow().technique as u64, 0i64);
     preview_control(
         h,
         PREVIEW_FIT,
@@ -2432,7 +2543,7 @@ unsafe fn preview_controls(
         38,
         15,
     );
-    (*s).pane = preview_control(
+    s.pane.set(preview_control(
         h,
         PREVIEW_PANE,
         wide_ptr!("STATIC"),
@@ -2442,8 +2553,10 @@ unsafe fn preview_controls(
         y + 20,
         width,
         height,
-    );
-    SetWindowSubclass((*s).pane, pane_proc, 1u64, s as u64);
+    ));
+    if !s.pane.get().is_null() && SetWindowSubclass(s.pane.get(), pane_proc, 1, s.ticket) == 0 {
+        s.pane.set(null_mut());
+    }
     let bottom: i32 = y + height + 23;
     let button: i32 = width / 3;
     preview_control(
@@ -2472,7 +2585,7 @@ unsafe fn preview_controls(
         h,
         PREVIEW_WEIGHT,
         wide_ptr!("BUTTON"),
-        if ((*(*s).options).material as i32) != 0 {
+        if (s.options.material as i32) != 0 {
             wide_ptr!("Vector")
         } else {
             wide_ptr!("Weights")
@@ -2485,11 +2598,11 @@ unsafe fn preview_controls(
     );
     CheckDlgButton(h, PREVIEW_ORBIT, 1u32);
     CheckDlgButton(h, PREVIEW_COLOR, 1u32);
-    if (*(*s).options).material {
+    if s.options.material {
         CheckDlgButton(
             h,
             PREVIEW_WEIGHT,
-            (if ((*s).preview.weights as i32) != 0 {
+            (if (s.preview.borrow().weights as i32) != 0 {
                 1
             } else {
                 0
@@ -2499,13 +2612,13 @@ unsafe fn preview_controls(
         EnableWindow(GetDlgItem(h, PREVIEW_WEIGHT), !flat_preview(s) as i32);
     }
     update_preview(h, s);
-    if (*s).preview.room.valid {
+    if s.preview.borrow().room.valid {
         SendMessageW(combo, 323u32, 0u64, wide_ptr!("Room Section") as i64);
         page_preview(h, s);
     }
 }
 
-unsafe fn setup_preview(h: *mut c_void, s: *mut InspectorState) {
+unsafe fn setup_preview(h: *mut c_void, s: &InspectorState) {
     let mut rect: tagRECT = tagRECT::default();
     let mut extra: tagRECT = tagRECT {
         left: 0,
@@ -2523,7 +2636,10 @@ unsafe fn setup_preview(h: *mut c_void, s: *mut InspectorState) {
     let w: i32 = (rect.right - rect.left) + extra.right;
     let compact: bool = {
         let value = w > info.rcWork.right - info.rcWork.left;
-        (*s).columns.compact = value;
+        s.columns.set(InspectorColumns {
+            compact: value,
+            ..s.columns.get()
+        });
         value
     };
     let x: i32 = if (compact as i32) != 0 { 8 } else { 439 };
@@ -2565,30 +2681,30 @@ unsafe fn setup_preview(h: *mut c_void, s: *mut InspectorState) {
     preview_controls(h, s, x, y, width, height);
 }
 
-unsafe fn place_preview(h: *mut c_void, s: *mut InspectorState, dx: i32, dy: i32) {
-    let c: *mut InspectorColumns = &raw mut (*s).columns;
-    let small: bool = (*c).compact;
+unsafe fn place_preview(h: *mut c_void, s: &InspectorState, dx: i32, dy: i32) {
+    let mut c = s.columns.get();
+    let small: bool = c.compact;
     let x: i32 = if (small as i32) != 0 { 8 } else { 439 };
     let y: i32 = if (small as i32) != 0 { 103 } else { 8 };
     let width: i32 = if (small as i32) != 0 { 136 } else { 197 };
     let height: i32 = if (small as i32) != 0 { 72 } else { 173 };
     let grow: i32 = if (small as i32) != 0 {
-        (*c).left
+        c.left
     } else {
-        (dx - (*c).left - (*c).extra)
+        (dx - c.left - c.extra)
     };
     let push: i32 = if (small as i32) != 0 { 0 } else { (dx - grow) };
     let top: i32 = if (small as i32) != 0 { (dy / 2) } else { 0 };
     let mut pane: tagRECT = dialog_rect(
         h,
         x,
-        if !(*(*s).options).diagram.is_none() {
+        if !s.options.diagram.is_none() {
             y
         } else {
             (y + 20)
         },
         width,
-        if !(*(*s).options).diagram.is_none() {
+        if !s.options.diagram.is_none() {
             (height + 36)
         } else {
             height
@@ -2599,7 +2715,7 @@ unsafe fn place_preview(h: *mut c_void, s: *mut InspectorState, dx: i32, dy: i32
     pane.top += top;
     pane.bottom += dy;
     position_control(h, PREVIEW_PANE, pane);
-    if (*(*s).options).diagram.is_none() {
+    if s.options.diagram.is_none() {
         let mut combo: tagRECT = dialog_rect(h, x, y, width - 41, 100);
         OffsetRect(&raw mut combo, push, top);
         combo.right += grow;
@@ -2629,28 +2745,28 @@ unsafe fn place_preview(h: *mut c_void, s: *mut InspectorState, dx: i32, dy: i32
         bar.bottom += dy;
         position_control(h, PREVIEW_SASH, bar);
     }
-    InvalidateRect((*s).pane, null_mut::<tagRECT>(), 0);
+    InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
 }
 
 unsafe fn dialog_width(h: *mut c_void, units0: i32) -> i32 {
     return dialog_rect(h, 0, 0, units0, 0).right;
 }
 
-unsafe fn arrange_columns(h: *mut c_void, s: *mut InspectorState) {
-    let c: *mut InspectorColumns = &raw mut (*s).columns;
+unsafe fn arrange_columns(h: *mut c_void, s: &InspectorState) {
+    let mut c = s.columns.get();
     let mut client: tagRECT = tagRECT::default();
     GetClientRect(h, &raw mut client);
     let dpi: i32 = window_dpi(h);
-    let dx: i32 = client.right - MulDiv((*c).frame.size.cx, dpi, (*c).frame.dpi);
-    let dy: i32 = client.bottom - MulDiv((*c).frame.size.cy, dpi, (*c).frame.dpi);
-    let side: bool = !(*s).pane.is_null() && !(*c).compact;
+    let dx: i32 = client.right - MulDiv(c.frame.size.cx, dpi, c.frame.dpi);
+    let dy: i32 = client.bottom - MulDiv(c.frame.size.cy, dpi, c.frame.dpi);
+    let side: bool = !s.pane.get().is_null() && !c.compact;
     let list: i32 = dialog_width(h, 136);
     let preview: i32 = if (side as i32) != 0 {
         dialog_width(h, 197)
     } else {
         0
     };
-    let min_list: i32 = dialog_width(h, if ((*c).compact as i32) != 0 { 126 } else { 76 });
+    let min_list: i32 = dialog_width(h, if (c.compact as i32) != 0 { 126 } else { 76 });
     let min_preview: i32 = if (side as i32) != 0 {
         dialog_width(h, 136)
     } else {
@@ -2661,63 +2777,59 @@ unsafe fn arrange_columns(h: *mut c_void, s: *mut InspectorState) {
         (min_list + min_preview) as f64,
     ) as i32;
     let mut w: i32 = clamp(
-        MulDiv((*c).list_width, dpi, 96) as f64,
+        MulDiv(c.list_width, dpi, 96) as f64,
         min_list as f64,
         (space - min_preview) as f64,
     ) as i32;
     let mut p: i32 = if (side as i32) != 0 {
         (clamp(
-            MulDiv((*c).preview_width, dpi, 96) as f64,
+            MulDiv(c.preview_width, dpi, 96) as f64,
             min_preview as f64,
             (space - min_list) as f64,
         ) as i32)
     } else {
         0
     };
-    if (*c).dragging == LIST_SASH {
+    if c.dragging == LIST_SASH {
         w = fmin(w as f64, (space - p) as f64) as i32;
     } else {
         p = fmin(p as f64, (space - w) as f64) as i32;
     }
-    (*c).left = w - list;
-    (*c).extra = dx - (*c).left - (p - preview);
+    c.left = w - list;
+    c.extra = dx - c.left - (p - preview);
+    s.columns.set(c);
     let mut search: tagRECT = dialog_rect(h, 8, 8, 136, 15);
-    search.right += (*c).left;
+    search.right += c.left;
     position_control(h, 10, search);
     let mut pages: tagRECT = dialog_rect(
         h,
         8,
         28,
         136,
-        if ((*c).compact as i32) != 0 { 70 } else { 190 },
+        if (c.compact as i32) != 0 { 70 } else { 190 },
     );
-    pages.right += (*c).left;
-    pages.bottom += if ((*c).compact as i32) != 0 {
+    pages.right += c.left;
+    pages.bottom += if (c.compact as i32) != 0 {
         (dy / 2)
     } else {
         dy
     };
     position_control(h, 11, pages);
     let mut bar: tagRECT = dialog_rect(h, 147, 8, 4, 210);
-    OffsetRect(&raw mut bar, (*c).left, 0);
+    OffsetRect(&raw mut bar, c.left, 0);
     bar.bottom += dy;
     position_control(h, LIST_SASH, bar);
     let mut header: tagRECT = dialog_rect(h, 153, 10, 276, 14);
-    OffsetRect(&raw mut header, (*c).left, 0);
-    header.right += (*c).extra;
+    OffsetRect(&raw mut header, c.left, 0);
+    header.right += c.extra;
     position_control(h, 12, header);
     {
         let mut i: i32 = 0;
-        while i < (*s).n {
+        while i < s.n.get() {
             {
-                let mut l: tagRECT = tagRECT::default();
-                let mut r: tagRECT = tagRECT::default();
-                let mut b: tagRECT = tagRECT::default();
-                let type_: i32 = (*(*(*s).options)
-                    .fields
-                    .offset((*s).shown[i as usize] as isize))
-                .type_;
-                field_bounds(h, s, i, type_, &raw mut l, &raw mut r, &raw mut b);
+                let Some(field) = s.visible(i) else { return };
+                let type_ = field.type_;
+                let (l, r, b) = field_bounds(h, s, i, type_);
                 position_control(h, LABEL_ID + i, l);
                 position_control(h, FIELD_ID + i, r);
                 if type_ == HEX_COLOR {
@@ -2727,7 +2839,7 @@ unsafe fn arrange_columns(h: *mut c_void, s: *mut InspectorState) {
             i += 1;
         }
     }
-    if !(*s).pane.is_null() {
+    if !s.pane.get().is_null() {
         place_preview(h, s, dx, dy);
     }
 }
@@ -2740,19 +2852,18 @@ unsafe extern "C" fn column_sash(
     sid: u64,
     data: u64,
 ) -> i64 {
-    let s: *mut InspectorState = data as *mut InspectorState;
-    let c: *mut InspectorColumns = &raw mut (*s).columns;
-    let h: *mut c_void = GetParent(child);
-    let list: bool = sid == (LIST_SASH as u64);
-    let target: *mut i32 = if (list as i32) != 0 {
-        (&raw mut (*c).list_width)
-    } else {
-        (&raw mut (*c).preview_width)
-    };
-    if msg == 130u32 {
+    if msg == 130 {
         RemoveWindowSubclass(child, column_sash, sid);
+        return DefSubclassProc(child, msg, wp, lp);
     }
-    if msg == 513u32 || (msg == 512u32 && (*c).dragging == (sid as i32) && GetCapture() == child) {
+    let h = GetParent(child);
+    let Some(session) = InspectorState::for_child(data, h) else {
+        return DefSubclassProc(child, msg, wp, lp);
+    };
+    let s = &*session;
+    let mut c = s.columns.get();
+    let list = sid == LIST_SASH as u64;
+    if msg == 513u32 || (msg == 512u32 && c.dragging == (sid as i32) && GetCapture() == child) {
         let mut pt: tagPOINT = tagPOINT {
             x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
             y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
@@ -2764,38 +2875,59 @@ unsafe extern "C" fn column_sash(
                 GetDlgItem(h, if (list as i32) != 0 { 11 } else { PREVIEW_PANE }),
                 &raw mut r,
             );
-            (*c).origin = pt.x;
-            (*c).start = MulDiv(r.right - r.left, 96, window_dpi(h));
-            (*c).dragging = sid as i32;
+            c.origin = pt.x;
+            c.start = MulDiv(r.right - r.left, 96, window_dpi(h));
+            c.dragging = sid as i32;
+            s.columns.set(c);
             SetCapture(child);
         } else {
-            (*target) = (*c).start
-                + MulDiv(pt.x - (*c).origin, 96, window_dpi(h))
-                    * (if (list as i32) != 0 { 1 } else { (-1i32) });
+            let width =
+                c.start.saturating_add(
+                    MulDiv(pt.x.saturating_sub(c.origin), 96, window_dpi(h))
+                        .saturating_mul(if list { 1 } else { -1 }),
+                );
+            if list {
+                c.list_width = width;
+            } else {
+                c.preview_width = width;
+            }
+            s.columns.set(c);
             arrange_columns(h, s);
         }
         return 0i64;
     }
-    if (*c).dragging == (sid as i32) && (msg == 514u32 || msg == 533u32 || msg == 31u32) {
-        (*c).dragging = 0;
+    if c.dragging == (sid as i32) && (msg == 514u32 || msg == 533u32 || msg == 31u32) {
+        c.dragging = 0;
+        s.columns.set(c);
         if msg == 514u32 {
             let mut r: tagRECT = tagRECT::default();
             GetWindowRect(
                 GetDlgItem(h, if (list as i32) != 0 { 11 } else { PREVIEW_PANE }),
                 &raw mut r,
             );
-            (*target) = MulDiv(r.right - r.left, 96, window_dpi(h));
+            let width = MulDiv(r.right - r.left, 96, window_dpi(h));
+            if list {
+                c.list_width = width;
+            } else {
+                c.preview_width = width;
+            }
+            s.columns.set(c);
             setnum(
-                dialog_details((*(*s).options).title, true),
+                dialog_details(s.options.title, true),
                 if (list as i32) != 0 {
                     c"listWidth".as_ptr().cast_mut()
                 } else {
                     c"previewWidth".as_ptr().cast_mut()
                 },
-                *target as f64,
+                width as f64,
             );
         } else {
-            (*target) = (*c).start;
+            if list {
+                c.list_width = c.start;
+            } else {
+                c.preview_width = c.start;
+            }
+            s.columns.set(c);
             arrange_columns(h, s);
         }
         if GetCapture() == child {
@@ -2806,7 +2938,7 @@ unsafe extern "C" fn column_sash(
     return sash_default(child, msg, wp, lp, true);
 }
 
-unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
+unsafe fn setup_columns(h: *mut c_void, s: &InspectorState) {
     static anchors: [DialogAnchor; 5] = [
         DialogAnchor {
             id: 14,
@@ -2829,10 +2961,10 @@ unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
             flags: MOVE_X | MOVE_Y,
         },
     ];
-    let c: *mut InspectorColumns = &raw mut (*s).columns;
-    (*c).frame = dialog_layout(h, &anchors);
-    let entry: *mut Json = dialog_details((*(*s).options).title, false);
-    (*c).list_width = clamp(
+    let mut c = s.columns.get();
+    c.frame = dialog_layout(h, &anchors);
+    let entry: *mut Json = dialog_details(s.options.title, false);
+    c.list_width = clamp(
         number(
             entry,
             c"listWidth".as_ptr().cast_mut(),
@@ -2841,7 +2973,7 @@ unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
         0.0f64,
         32768.0f64,
     ) as i32;
-    (*c).preview_width = clamp(
+    c.preview_width = clamp(
         number(
             entry,
             c"previewWidth".as_ptr().cast_mut(),
@@ -2850,10 +2982,11 @@ unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
         0.0f64,
         32768.0f64,
     ) as i32;
+    s.columns.set(c);
     {
         let mut id0: i32 = LIST_SASH;
         while id0
-            <= (if !(*s).pane.is_null() && !(*c).compact {
+            <= (if !s.pane.get().is_null() && !c.compact {
                 PREVIEW_SASH
             } else {
                 LIST_SASH
@@ -2874,7 +3007,7 @@ unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
                     app().instance.get(),
                     null_mut::<c_void>(),
                 );
-                SetWindowSubclass(child, column_sash, id0 as u64, s as u64);
+                SetWindowSubclass(child, column_sash, id0 as u64, s.ticket);
             }
             id0 += 1;
         }
@@ -2883,7 +3016,7 @@ unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
         let mut child: *mut c_void = GetWindow(h, 5u32);
         while !child.is_null() {
             if (GetWindowLongPtrW(child, -16i32) & 65536i64) != 0 {
-                SetWindowSubclass(child, page_keys, 2u64, 0u64);
+                SetWindowSubclass(child, page_keys, 2u64, s.ticket);
             }
             child = GetWindow(child, 2u32);
         }
@@ -2891,60 +3024,133 @@ unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
     arrange_columns(h, s);
 }
 
-unsafe fn preview_command(h: *mut c_void, s: *mut InspectorState, ctrl: i32, event: i32) -> bool {
-    if !(*s).pane.is_null() && ctrl >= PREVIEW_MODE && ctrl <= PREVIEW_WEIGHT {
+unsafe fn preview_command(h: *mut c_void, s: &InspectorState, ctrl: i32, event: i32) -> bool {
+    if !s.pane.get().is_null() && ctrl >= PREVIEW_MODE && ctrl <= PREVIEW_WEIGHT {
         if ctrl == PREVIEW_MODE && event == 1 {
-            let old: i32 = (*s).preview.technique;
-            (*s).preview.technique = SendDlgItemMessageW(h, ctrl, 327u32, 0u64, 0i64) as i32;
-            if ((*(*s).options).material as i32) != 0
-                || ((old == 4) as i32) != (((*s).preview.technique == 4) as i32)
+            let old: i32 = s.preview.borrow().technique;
+            s.preview.borrow_mut().technique =
+                SendDlgItemMessageW(h, ctrl, 327u32, 0u64, 0i64) as i32;
+            if (s.options.material as i32) != 0
+                || ((old == 4) as i32) != ((s.preview.borrow().technique == 4) as i32)
             {
-                preview_reset(&raw mut (*s).preview);
+                preview_reset(&mut *s.preview.borrow_mut());
             }
-            if !(*(*s).options).material && (*s).preview.technique < 3 {
-                LAST_TECHNIQUE.set((*s).preview.technique);
+            if !s.options.material && s.preview.borrow().technique < 3 {
+                LAST_TECHNIQUE.set(s.preview.borrow().technique);
             }
             EnableWindow(GetDlgItem(h, PREVIEW_ORBIT), !flat_preview(s) as i32);
             EnableWindow(
                 GetDlgItem(h, PREVIEW_WEIGHT),
-                if ((*(*s).options).material as i32) != 0 {
+                if (s.options.material as i32) != 0 {
                     (!flat_preview(s) as i32)
                 } else {
-                    (((flat_preview(s) as i32) != 0 && (*s).preview.technique != 4) as i32)
+                    (((flat_preview(s) as i32) != 0 && s.preview.borrow().technique != 4) as i32)
                 },
             );
         }
         if ctrl == PREVIEW_FIT {
-            preview_reset(&raw mut (*s).preview);
+            preview_reset(&mut *s.preview.borrow_mut());
         }
-        (*s).preview.monochrome = IsDlgButtonChecked(h, PREVIEW_COLOR) == 0;
-        (*s).preview.weights = IsDlgButtonChecked(h, PREVIEW_WEIGHT) != 0u32;
-        if ((*(*s).options).material as i32) != 0 && !app().prefs.get().is_null() {
+        s.preview.borrow_mut().monochrome = IsDlgButtonChecked(h, PREVIEW_COLOR) == 0;
+        s.preview.borrow_mut().weights = IsDlgButtonChecked(h, PREVIEW_WEIGHT) != 0u32;
+        if (s.options.material as i32) != 0 && !app().prefs.get().is_null() {
             let prefs: *mut Json =
                 ensure(app().prefs.get(), c"materials".as_ptr().cast_mut(), OBJECT);
             setnum(
                 prefs,
                 c"previewShape".as_ptr().cast_mut(),
-                (*s).preview.technique as f64,
+                s.preview.borrow().technique as f64,
             );
             setbool(
                 prefs,
                 c"previewVector".as_ptr().cast_mut(),
-                (*s).preview.weights,
+                s.preview.borrow().weights,
             );
         }
-        InvalidateRect((*s).pane, null_mut::<tagRECT>(), 0);
+        InvalidateRect(s.pane.get(), null_mut::<tagRECT>(), 0);
         return true;
     }
     return false;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct MaterialPane {
-    state: InspectorState,
-    pub inspector: Inspector,
+/// Opaque to native callers. Only the owner's handle is transferred through
+/// the C interface. The subclass resolves a ticket and pins its own Rc.
+pub struct MaterialPane(Rc<InspectorState>);
+
+impl MaterialPane {
+    /// # Safety
+    /// The parent belongs to this editor thread and has a dialog font.
+    pub(crate) unsafe fn attach(
+        h: *mut c_void,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Option<Self> {
+        if !on_editor_thread() {
+            return None;
+        }
+        let s = InspectorState::register(
+            Inspector {
+                material: true,
+                ..Default::default()
+            },
+            std::ptr::null(),
+            Vec::new(),
+            None,
+        )?;
+        if !s.bind(h) {
+            return None;
+        }
+        // SAFETY: the parent is live and the registration already exists.
+        unsafe { preview_controls(h, &s, x, y, width, height) };
+        if s.closed.get() || s.pane.get().is_null() {
+            return None;
+        }
+        Some(Self(s))
+    }
+
+    fn show(s: &InspectorState, material: PlanRef<'_>, image: PlanRef<'_>) {
+        if s.closed.get() {
+            return;
+        }
+        let samples = Samples {
+            material: material.duplicate(),
+            image: image.duplicate(),
+            maps: RefCell::default(),
+        };
+        s.samples.replace(Rc::new(samples));
+        let pane = s.pane.get();
+        if !pane.is_null() {
+            // SAFETY: pane is assigned by preview_controls on this thread
+            // and cleared on WM_NCDESTROY. No JSON borrow goes to Windows.
+            unsafe {
+                InvalidateRect(pane, null_mut(), 0);
+            }
+        }
+    }
+
+    fn command(s: &InspectorState, h: *mut c_void, wp: u64) -> bool {
+        if s.host.get() != h || h.is_null() {
+            return false;
+        }
+        let Some(_guard) = s.enter() else {
+            return false;
+        };
+        // SAFETY: dispatch only to the live parent of this registration.
+        unsafe { preview_command(h, s, (wp & 65535) as i32, ((wp >> 16) & 65535) as i32) }
+    }
 }
+
+impl Drop for MaterialPane {
+    fn drop(&mut self) {
+        self.0.close()
+    }
+}
+
+/// # Safety
+/// The dialog must be live on the editor thread. Release the returned
+/// opaque handle once using dispose_sample on that same thread.
 #[no_mangle]
 pub unsafe extern "C" fn attach_sample(
     h: *mut c_void,
@@ -2953,69 +3159,59 @@ pub unsafe extern "C" fn attach_sample(
     width: i32,
     height: i32,
 ) -> *mut MaterialPane {
-    let m: *mut MaterialPane =
-        (resize(null_mut::<c_void>(), size_of::<MaterialPane>()) as *mut MaterialPane);
-    (*m) = zeroed::<MaterialPane>();
-    (*m).inspector.material = true;
-    (*m).state.options = &raw mut (*m).inspector;
-    preview_controls(h, &raw mut (*m).state, x, y, width, height);
-    return m;
+    unsafe { MaterialPane::attach(h, x, y, width, height) }
+        .map_or(null_mut(), |p| Box::into_raw(Box::new(p)))
 }
 
+/// # Safety
+/// pane must be null or a live handle from attach_sample.
 #[no_mangle]
 pub unsafe extern "C" fn sample_command(h: *mut c_void, pane: *mut MaterialPane, wp: u64) -> bool {
-    return !pane.is_null()
-        && (preview_command(
-            h,
-            &raw mut (*pane).state,
-            ((wp & 65535u64) as u16) as i32,
-            (((wp >> 16) & 65535u64) as u16) as i32,
-        ) as i32)
-            != 0;
+    if pane.is_null() || !on_editor_thread() {
+        return false;
+    }
+    // SAFETY: release the handle borrow before dispatch, which may dispose it.
+    let state = unsafe { (*pane).0.clone() };
+    MaterialPane::command(&state, h, wp)
 }
 
+/// # Safety
+/// The pane must be live on the calling editor thread. Each non-null
+/// input is a readable tree for the duration of this call only.
 #[no_mangle]
 pub unsafe extern "C" fn show_sample(
     pane: *mut MaterialPane,
     material: *mut Json,
-    image0: *mut Json,
+    image: *mut Json,
 ) {
-    if pane.is_null() {
+    if pane.is_null() || !on_editor_thread() {
         return;
     }
-    (*pane).inspector.target = material;
-    (*pane).inspector.image = image0;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[MaterialMap; 2]>() / size_of::<MaterialMap>()) as i32)) {
-            free_material_map(
-                (&raw mut (*pane).state.samples as *mut MaterialMap).offset(i as isize),
-            );
-            i += 1;
-        }
+    // SAFETY: take the callback's own reference and snapshot both inputs.
+    unsafe {
+        MaterialPane::show(
+            &(*pane).0.clone(),
+            PlanRef::from_raw(material),
+            PlanRef::from_raw(image),
+        );
     }
-    InvalidateRect((*pane).state.pane, null_mut::<tagRECT>(), 0);
 }
 
+/// # Safety
+/// pane must be null or an owned handle returned by attach_sample on this
+/// thread. Call once. In-flight callbacks keep their own data alive.
 #[no_mangle]
 pub unsafe extern "C" fn dispose_sample(pane: *mut MaterialPane) {
-    if pane.is_null() {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[MaterialMap; 2]>() / size_of::<MaterialMap>()) as i32)) {
-            free_material_map(
-                (&raw mut (*pane).state.samples as *mut MaterialMap).offset(i as isize),
-            );
-            i += 1;
+    if !pane.is_null() && on_editor_thread() {
+        // SAFETY: ownership was transferred by Box::into_raw.
+        unsafe {
+            std::mem::drop(Box::from_raw(pane));
         }
     }
-    free(pane as *mut c_void);
 }
 
-unsafe fn settings_help(h: *mut c_void, s: *mut InspectorState) {
-    let ui: *mut Inspector = (*s).options;
+unsafe fn settings_help(h: *mut c_void, s: &InspectorState) {
+    let ui = &s.options;
     let mut title: [u16; 320] = [0; 320];
     let mut message: [u16; 2048] = [0; 2048];
     let mut topic: *mut u16 = (*ui).help;
@@ -3028,7 +3224,7 @@ unsafe fn settings_help(h: *mut c_void, s: *mut InspectorState) {
         wide_ptr!("Help for %.280ls"),
         (*ui).title,
     );
-    swprintf(  &raw mut message  as *mut u16 , (((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls%lsSearch by field or panel name. Use Ctrl+Tab or Ctrl+F6 to change panels. Hold Shift to go back. Drag the dividers to adjust the column widths.%ls%ls%ls\n\nChoose OK to keep your edits or Cancel to discard them."),  if ! topic .is_null() { topic } else { wide_ptr!("") } ,  if ! topic .is_null() { wide_ptr!("\n\n") } else { wide_ptr!("") } ,  if  (GetWindowLongPtrW(GetDlgItem(h, 14),  -16i32 ) &  268435456i64 ) != 0  { wide_ptr!("\n\nNumber style changes the display of distances and angles for this session. A length can include a calculation, such as 36 in + 6 in. Use spaces around a division sign.") } else { wide_ptr!("") } ,  if ! (*ui).mixed .is_null() { wide_ptr!("\n\nNo Change leaves each selected item as it was. Type N in a value field to restore No Change. A filled checkbox indicates that the selections differ.") } else { wide_ptr!("") } ,  if  ! (*s).pane .is_null() &&  (*ui).diagram.is_none()  { wide_ptr!("\n\nDrag in the 3D preview to orbit. Use the mouse wheel to zoom and Fit to reset the view.") } else { wide_ptr!("") } );
+    swprintf(  &raw mut message  as *mut u16 , (((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls%lsSearch by field or panel name. Use Ctrl+Tab or Ctrl+F6 to change panels. Hold Shift to go back. Drag the dividers to adjust the column widths.%ls%ls%ls\n\nChoose OK to keep your edits or Cancel to discard them."),  if ! topic .is_null() { topic } else { wide_ptr!("") } ,  if ! topic .is_null() { wide_ptr!("\n\n") } else { wide_ptr!("") } ,  if  (GetWindowLongPtrW(GetDlgItem(h, 14),  -16i32 ) &  268435456i64 ) != 0  { wide_ptr!("\n\nNumber style changes the display of distances and angles for this session. A length can include a calculation, such as 36 in + 6 in. Use spaces around a division sign.") } else { wide_ptr!("") } ,  if ! (*ui).mixed .is_null() { wide_ptr!("\n\nNo Change leaves each selected item as it was. Type N in a value field to restore No Change. A filled checkbox indicates that the selections differ.") } else { wide_ptr!("") } ,  if  ! s.pane.get() .is_null() &&  (*ui).diagram.is_none()  { wide_ptr!("\n\nDrag in the 3D preview to orbit. Use the mouse wheel to zoom and Fit to reset the view.") } else { wide_ptr!("") } );
     native_prompt(
         h,
         &raw mut message as *mut u16,
@@ -3037,19 +3233,27 @@ unsafe fn settings_help(h: *mut c_void, s: *mut InspectorState) {
     );
 }
 
-unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut s: *mut InspectorState = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut InspectorState);
-    if msg == 272u32 {
-        s = lp as *mut InspectorState;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        SetWindowTextW(h, (*(*s).options).title);
+unsafe fn settings_proc(
+    window: DialogWindow<'_>,
+    s: &InspectorState,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 {
+    let h = window.handle;
+    if msg == 130 {
+        s.close();
+        return 0;
+    }
+    if !window.is_live() || s.closed.get() {
+        return 0;
+    }
+    if msg == 272 {
+        if !s.bind(h) {
+            return 0;
+        }
+        let Some(_dispatch) = s.enter() else { return 0 };
+        SetWindowTextW(h, s.options.title);
         SendDlgItemMessageW(
             h,
             10,
@@ -3059,30 +3263,22 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         );
         SendDlgItemMessageW(h, 10, 197u32, 255u64, 0i64);
         SetWindowSubclass(GetDlgItem(h, 10), list_keys, 1u64, 0u64);
-        (*s).pitch_degrees = flag(settings(plan()), c"roofPitchDegrees".as_ptr().cast_mut());
-        let mut style: bool = false;
-        {
-            let mut i: i32 = 0;
-            while i < (*(*s).options).count {
-                {
-                    let t: i32 = (*(*(*s).options).fields.offset(i as isize)).type_;
-                    if t == DISTANCE
-                        || t == POSITIVE
-                        || t == DEGREES
-                        || t == ANGLE_VALUE
-                        || t == ROOF_PITCH
-                    {
-                        style = true;
-                    }
-                }
-                i += 1;
-            }
-        }
+        s.pitch_degrees.set(flag(
+            settings(plan()),
+            c"roofPitchDegrees".as_ptr().cast_mut(),
+        ));
+        let style = s.fields.borrow().iter().any(|f| {
+            matches!(
+                f.type_,
+                DISTANCE | POSITIVE | DEGREES | ANGLE_VALUE | ROOF_PITCH
+            )
+        });
         ShowWindow(GetDlgItem(h, 14), if (style as i32) != 0 { 5 } else { 0 });
         filter_pages(h, s);
-        if !(*s).schema.is_null()
-            || ((*(*s).options).material as i32) != 0
-            || !(*(*s).options).diagram.is_none()
+        if s.closed.get() {
+            return 0;
+        }
+        if !s.schema().is_null() || (s.options.material as i32) != 0 || !s.options.diagram.is_none()
         {
             setup_preview(h, s);
         }
@@ -3090,26 +3286,29 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         focus_field(h, s);
         return 0i64;
     }
-    if !s.is_null() && (resize_dialog(h, (*s).columns.frame, msg, wp, lp) as i32) != 0 {
+    if resize_dialog(h, s.columns.get().frame, msg, wp, lp) {
         if msg == 5u32 {
             arrange_columns(h, s);
         }
         return 1i64;
     }
+    if !matches!(msg, 273 | 275) {
+        return 0;
+    }
+    let Some(_dispatch) = s.enter() else { return 0 };
     if msg == 275u32
         && wp == (PREVIEW_TIMER as u64)
-        && !s.is_null()
-        && (!(*s).pane.is_null() || !(*(*s).options).on_edit.is_none())
+        && (!s.pane.get().is_null() || !s.options.on_edit.is_none())
     {
         KillTimer(h, PREVIEW_TIMER as u64);
-        (*s).quiet = true;
+        s.quiet.set(true);
         if collect_fields(h, s) {
             update_preview(h, s);
         }
-        (*s).quiet = false;
+        s.quiet.set(false);
         return 1i64;
     }
-    if msg != 273u32 || s.is_null() || ((*s).updating as i32) != 0 {
+    if msg != 273 || s.updating.get() {
         return 0i64;
     }
     if (((wp & 65535u64) as u16) as i32) == 9 {
@@ -3118,25 +3317,16 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     }
     let ctrl: i32 = ((wp & 65535u64) as u16) as i32;
     let event: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    if ctrl >= FIELD_ID && ctrl < FIELD_ID + (*s).n && event == 0 {
-        let f: *mut Setting = (*(*s).options)
-            .fields
-            .offset((*s).shown[(ctrl - FIELD_ID) as usize] as isize);
-        if (*f).type_ == ACTION_FIELD {
-            setbool((*s).changes, (*f).path, true);
+    if ctrl >= FIELD_ID && ctrl < FIELD_ID + s.n.get() && event == 0 {
+        let Some(f) = s.visible(ctrl - FIELD_ID) else {
+            return 0;
+        };
+        if f.type_ == ACTION_FIELD {
+            setbool(s.changes(), f.path, true);
             let ok: bool = collect_fields(h, s);
-            unset((*s).changes, (*f).path);
-            if (ok as i32) != 0 && ((*(*s).options).material as i32) != 0 {
-                {
-                    let mut i: i32 = 0;
-                    while (i < ((size_of::<[MaterialMap; 2]>() / size_of::<MaterialMap>()) as i32))
-                    {
-                        free_material_map(
-                            (&raw mut (*s).samples as *mut MaterialMap).offset(i as isize),
-                        );
-                        i += 1;
-                    }
-                }
+            unset(s.changes(), f.path);
+            if (ok as i32) != 0 && (s.options.material as i32) != 0 {
+                s.clear_samples();
                 update_texture_fields(s);
                 page_list(h, s);
             }
@@ -3147,41 +3337,36 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         }
     }
     if (ctrl >= FIELD_ID
-        && ctrl < FIELD_ID + (*s).n
+        && ctrl < FIELD_ID + s.n.get()
         && event == 0
-        && strcmp(
-            (*(*(*s).options)
-                .fields
-                .offset((*s).shown[(ctrl - FIELD_ID) as usize] as isize))
-            .path,
-            c"roofPitchDegrees".as_ptr().cast_mut(),
-        ) == 0)
+        && s.visible(ctrl - FIELD_ID)
+            .is_some_and(|f| CStr::from_ptr(f.path) == c"roofPitchDegrees"))
     {
         let degrees: bool = IsDlgButtonChecked(h, ctrl) == 1u32;
         if collect_fields(h, s) {
-            (*s).pitch_degrees = degrees;
-            show_page(h, s, (*s).page);
+            s.pitch_degrees.set(degrees);
+            show_page(h, s, s.page.get());
             SetFocus(GetDlgItem(h, ctrl));
         } else {
             CheckDlgButton(
                 h,
                 ctrl,
-                (if ((*s).pitch_degrees as i32) != 0 {
+                (if (s.pitch_degrees.get() as i32) != 0 {
                     1
                 } else {
                     0
                 }) as u32,
             );
-            (*s).original[(ctrl - FIELD_ID) as usize] = (*s).pitch_degrees as i32;
+            s.original[(ctrl - FIELD_ID) as usize].set(s.pitch_degrees.get() as i32);
             setbool(
-                (*s).changes,
+                s.changes(),
                 c"roofPitchDegrees".as_ptr().cast_mut(),
-                (*s).pitch_degrees,
+                s.pitch_degrees.get(),
             );
         }
         return 1i64;
     }
-    if ctrl >= SWATCH_ID && ctrl < SWATCH_ID + (*s).n && event == 0 {
+    if ctrl >= SWATCH_ID && ctrl < SWATCH_ID + s.n.get() && event == 0 {
         let mut custom = CUSTOM_COLORS.get();
         let index: i32 = (FIELD_ID + ctrl) - SWATCH_ID;
         let mut old: [u16; 32] = [0; 32];
@@ -3213,7 +3398,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         };
         let chosen = ChooseColorW(&raw mut picker) != 0;
         CUSTOM_COLORS.set(custom);
-        if chosen {
+        if chosen && !s.closed.get() {
             let c: u32 = picker.rgbResult;
             swprintf(
                 &raw mut old as *mut u16,
@@ -3238,42 +3423,39 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         }
         return 1i64;
     }
-    if ((((*(*s).options).material as i32) != 0 || !(*(*s).options).on_edit.is_none())
+    if (((s.options.material as i32) != 0 || !s.options.on_edit.is_none())
         && ctrl >= FIELD_ID
-        && ctrl < FIELD_ID + (*s).n
-        && (event == 0 || event == 1 || (((*(*s).options).material as i32) != 0 && event == 512)))
+        && ctrl < FIELD_ID + s.n.get()
+        && (event == 0 || event == 1 || ((s.options.material as i32) != 0 && event == 512)))
     {
-        (*s).quiet = true;
+        s.quiet.set(true);
         if collect_fields(h, s) {
             update_preview(h, s);
         }
-        (*s).quiet = false;
+        s.quiet.set(false);
         return 1i64;
     }
-    if ((!(*s).pane.is_null() || !(*(*s).options).on_edit.is_none())
+    if ((!s.pane.get().is_null() || !s.options.on_edit.is_none())
         && ctrl >= FIELD_ID
-        && ctrl < FIELD_ID + (*s).n
+        && ctrl < FIELD_ID + s.n.get()
         && (event == 768
             || event == 1
             || event == 0
             || (event == 512
-                && (((*s).preview.room.valid as i32) != 0
-                    || ((*(*s).options).material as i32) != 0))))
+                && ((s.preview.borrow().room.valid as i32) != 0
+                    || (s.options.material as i32) != 0))))
     {
         SetTimer(h, PREVIEW_TIMER as u64, 170u32, None);
     }
     if preview_command(h, s, ctrl, event) {
         return 1i64;
     }
-    if !(*(*s).options).mixed.is_null()
-        && ctrl >= FIELD_ID
-        && ctrl < FIELD_ID + (*s).n
-        && event == 256
+    if !s.options.mixed.is_null() && ctrl >= FIELD_ID && ctrl < FIELD_ID + s.n.get() && event == 256
     {
-        let f: *mut Setting = (*(*s).options)
-            .fields
-            .offset((*s).shown[(ctrl - FIELD_ID) as usize] as isize);
-        if (flag((*(*s).options).mixed, (*f).path) as i32) != 0
+        let Some(f) = s.visible(ctrl - FIELD_ID) else {
+            return 0;
+        };
+        if (flag(s.options.mixed, f.path) as i32) != 0
             && SendDlgItemMessageW(h, ctrl, 184u32, 0u64, 0i64) == 0
         {
             SendDlgItemMessageW(h, ctrl, 177u32, 0u64, -1i32 as i64);
@@ -3282,7 +3464,10 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     if ctrl == 14 && event == 0 {
         if collect_fields(h, s) {
             number_style(h);
-            show_page(h, s, (*s).page);
+            if s.closed.get() {
+                return 1;
+            }
+            show_page(h, s, s.page.get());
         }
         return 1i64;
     }
@@ -3298,7 +3483,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             {
                 let mut i: i32 = 0;
                 while i < n {
-                    if SendDlgItemMessageW(h, 11, 409u32, i as u64, 0i64) == ((*s).page as i64) {
+                    if SendDlgItemMessageW(h, 11, 409u32, i as u64, 0i64) == (s.page.get() as i64) {
                         SendDlgItemMessageW(h, 11, 390u32, i as u64, 0i64);
                     }
                     i += 1;
@@ -3310,128 +3495,248 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     return 0i64;
 }
 
+fn apply_changes(mut target: PlanEdit<'_>, changes: PlanRef<'_>, mixed: bool) {
+    for change in changes.children() {
+        let Some(path) = change.key() else { continue };
+        if mixed {
+            target.copy_value(path, change);
+        } else {
+            target.copy_property(path, change);
+        }
+    }
+}
+
+/// # Safety
+/// The caller lends the descriptor, its strings, working tree and choice
+/// lists for the entire synchronous call. A callback may set validation_error
+/// or edit the supplied changes. It must not release these inputs or retain
+/// the temporary changes after the dialog returns.
 #[no_mangle]
-pub unsafe extern "C" fn inspect_settings(mut options: *mut Inspector) -> bool {
-    if (*options).target.is_null() || (*options).count == 0 {
+pub unsafe extern "C" fn inspect_settings(options: *mut Inspector) -> bool {
+    if options.is_null() {
+        return false;
+    }
+    // SAFETY: snapshot the descriptor. Never borrow through a native edit
+    // callback which may write its validation result back to the original.
+    let mut ui = unsafe { options.read() };
+    if ui.target.is_null()
+        || ui.fields.is_null()
+        || ui.count <= 0
+        || ui.count.checked_add(MAX_TEXTURE_FIELDS).is_none()
+    {
+        return false;
+    }
+    // SAFETY: the ABI provides count consecutive initialized descriptors.
+    // The vector owns the table and can grow without invalidating a row.
+    let fields = unsafe { std::slice::from_raw_parts(ui.fields, ui.count as usize) }.to_vec();
+    if fields.iter().any(|f| f.page.is_null() || f.path.is_null()) {
         return false;
     }
     if visiting_specs() {
-        return visit_fields(options);
+        // SAFETY: a batch edit is synchronous and does not open Windows.
+        return unsafe { visit_fields(options) };
     }
-    let mut s: InspectorState = InspectorState {
-        options: options,
-        changes: node(OBJECT),
-        page: -1i32,
-        ..zeroed()
-    };
-    let mut expanded: Inspector = Inspector::default();
-    if (*options).material {
-        expanded = *options;
-        options = {
-            let value = &raw mut expanded;
-            s.options = value;
-            value
-        };
-        s.fixed_count = (*options).count;
-        s.material_fields = (resize(
-            null_mut::<c_void>(),
-            (((s.fixed_count + MAX_TEXTURE_FIELDS) as usize) * size_of::<Setting>()),
-        ) as *mut Setting);
-        memcpy(
-            s.material_fields as *mut c_void,
-            (*options).fields as *mut c_void,
-            ((s.fixed_count as usize) * size_of::<Setting>()),
-        );
-        (*options).fields = s.material_fields;
-        update_texture_fields(&raw mut s);
+    if !on_editor_thread() {
+        return false;
     }
-    let mut last: [u16; 256] = [0; 256];
-    let initial: *mut u16 = (*options).initial_page;
-    if initial.is_null()
-        && (flag(app().prefs.get(), c"dialogLastPanel".as_ptr().cast_mut()) as i32) != 0
-    {
-        write_wide(
-            &mut last,
-            PlanRef::from_raw(dialog_details((*options).title, false)).text(c"panel"),
-        );
-        if (*(&raw mut last as *mut u16)) != 0 {
-            (*options).initial_page = &raw mut last as *mut u16;
+    let _guard = EditorGuard::enter();
+    if ui.title.is_null() {
+        ui.title = wide_ptr!("");
+    }
+    let mut last = [0u16; 256];
+    let remember = unsafe { PlanRef::from_raw(app().prefs.get()) }.flag(c"dialogLastPanel");
+    if ui.initial_page.is_null() && remember {
+        // SAFETY: read only while converting the preference into this
+        // call's own buffer. Do not write its address to a caller's struct.
+        let saved = unsafe { PlanRef::from_raw(dialog_details(ui.title, false)) };
+        write_wide(&mut last, saved.text(c"panel"));
+        if last[0] != 0 {
+            ui.initial_page = last.as_mut_ptr();
         }
     }
-    let preview: bool = app().spec_edit.get();
-    app().spec_edit.set(false);
-    if !(*options).material
-        && (*options).diagram.is_none()
-        && (preview as i32) != 0
-        && selection_count() != 0
-    {
-        s.schema = if !(*options).preview_fields.is_null() {
-            copy((*options).preview_fields)
-        } else {
-            selection_fields()
-        };
-    }
-    let ok: bool = native_dialog(
-        app().instance.get(),
-        (207u16 as u64) as *mut u16,
-        if !(*options).owner.is_null() {
-            (*options).owner
-        } else {
-            app().main.get()
-        },
-        settings_proc,
-        &raw mut s as i64,
-    ) == 1i64;
-    if ok {
-        {
-            let mut i: i32 = 0;
-            while i < count(s.changes) {
-                {
-                    let v0: *mut Json = at(s.changes, i);
-                    if !(*options).mixed.is_null() {
-                        put((*options).target, (*v0).key, copy(v0));
-                    } else {
-                        assign_property((*options).target, (*v0).key, copy(v0));
-                    }
-                }
-                i += 1;
+    let editor = app();
+    let preview = editor.spec_edit.get();
+    let _restore = TemporaryCell::new(&editor.spec_edit, false);
+    let schema =
+        if !ui.material && ui.diagram.is_none() && preview && unsafe { selection_count() } != 0 {
+            if ui.preview_fields.is_null() {
+                // SAFETY: selection_fields returns a new independent tree.
+                unsafe { json::Owned::take_root(selection_fields()) }
+            } else {
+                unsafe { PlanRef::from_raw(ui.preview_fields) }.duplicate()
             }
+        } else {
+            None
+        };
+    // SAFETY: every fixed path is non-null and terminated by the caller.
+    let descriptions = fields
+        .into_iter()
+        .map(|field| (unsafe { CStr::from_ptr(field.path) }.to_owned(), field))
+        .collect();
+    let Some(s) = InspectorState::register(ui, options, descriptions, schema) else {
+        return false;
+    };
+    if ui.material {
+        unsafe { update_texture_fields(&s) };
+    }
+    let owner = if ui.owner.is_null() {
+        app().main.get()
+    } else {
+        ui.owner
+    };
+    let state = s.clone();
+    // SAFETY: the modal host owns this callback. All borrowed native data
+    // remains live until the callback is unregistered and this call returns.
+    let ok = unsafe {
+        run_dialog(owner, 207, move |window, msg, wp, lp| {
+            settings_proc(window, &state, msg, wp, lp)
+        })
+    } == 1;
+    s.close();
+    if ok {
+        // SAFETY: the dialog is closed. Apply a private, independent edit
+        // set while the caller grants exclusive use of the target.
+        apply_changes(
+            unsafe { PlanEdit::from_raw(ui.target) },
+            s.changes.borrow().view(),
+            !ui.mixed.is_null(),
+        );
+    }
+    let active = s.active_page.borrow();
+    if let Some(page) = active
+        .strip_suffix(&[0])
+        .filter(|page| remember && !page.is_empty())
+    {
+        let name = String::from_utf16_lossy(page);
+        if let Ok(name) = CString::new(name) {
+            // SAFETY: dialog_details creates or returns the live preferences
+            // entry. No callbacks execute during this edit.
+            unsafe { PlanEdit::from_raw(dialog_details(ui.title, true)) }.set_text(c"panel", &name);
         }
     }
-    app().spec_edit.set(preview);
-    (*options).initial_page = initial;
-    if (flag(app().prefs.get(), c"dialogLastPanel".as_ptr().cast_mut()) as i32) != 0
-        && (*(&raw mut s.active_page as *mut u16) as i32) != 0
-    {
-        let mut page: [i8; 1024] = [0; 1024];
-        if (WideCharToMultiByte(
-            65001u32,
-            0u32,
-            &raw mut s.active_page as *mut u16,
-            -1i32,
-            &raw mut page as *mut i8,
-            (size_of::<[i8; 1024]>() as i32),
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) != 0)
+    ok
+}
+
+#[cfg(test)]
+mod inspector_session_tests {
+    use super::*;
+
+    #[test]
+    fn closed_child_tickets_do_not_cross_threads_or_follow_reused_handles() {
+        let h = std::ptr::dangling_mut::<u8>().cast();
+        let owner = Inspector::default();
+        let session = InspectorState::register(owner, &owner, vec![], None).unwrap();
+        assert!(session.bind(h));
+        let ticket = session.ticket;
+        let pinned = InspectorState::for_child(ticket, h).unwrap();
+        let weak = Rc::downgrade(&session);
+        assert!(InspectorState::for_child(ticket, null_mut()).is_none());
+        std::thread::spawn(move || {
+            assert!(
+                InspectorState::for_child(ticket, std::ptr::dangling_mut::<u8>().cast()).is_none()
+            )
+        })
+        .join()
+        .unwrap();
+        session.close();
+        session.close();
+        assert!(!session.bind(h));
+        std::mem::drop(session);
+        let newer = InspectorState::register(owner, &owner, vec![], None).unwrap();
+        assert!(newer.bind(h));
+        assert!(InspectorState::for_child(ticket, h).is_none());
+        assert!(Rc::ptr_eq(&newer, &InspectorState::for_host(h).unwrap()));
+        assert!(pinned.enter().is_none());
+        assert!(weak.upgrade().is_some());
+        std::mem::drop(pinned);
+        assert!(weak.upgrade().is_none());
+        std::mem::drop(newer);
+        assert!(InspectorState::for_host(h).is_none());
+    }
+
+    #[test]
+    fn dependent_updates_are_allowed_while_recursive_commands_are_blocked() {
+        let h = std::ptr::dangling_mut::<u8>().cast();
+        let owner = Inspector::default();
+        let field = Setting {
+            initial: 1500.,
+            max: 200000.,
+            ..Setting::EMPTY
+        };
+        let s = InspectorState::register(owner, &owner, vec![(c"lumens".to_owned(), field)], None)
+            .unwrap();
+        assert!(s.bind(h));
+        s.shown[0].set(Some(field));
+        s.n.set(1);
+        s.page.set(0);
         {
-            setstr(
-                dialog_details((*options).title, true),
-                c"panel".as_ptr().cast_mut(),
-                &raw mut page as *mut i8,
-            );
+            let _guard = s.enter().unwrap();
+            assert!(s.enter().is_none());
+            inspector_number_default(h, c"lumens", 2866., Some(400000.));
+            assert_eq!(inspector_initial(h, c"lumens"), Some(2866.));
+            assert_eq!(s.visible(0).unwrap().initial, 2866.);
+            assert_eq!(s.visible(0).unwrap().max, 400000.);
+            assert!(s.visible(-1).is_none());
+            assert!(s.visible(1).is_none());
+            assert!(s.visible(i32::MAX).is_none());
         }
+        assert!(s.enter().is_some());
+        let _drawing = s.preview.borrow_mut();
+        assert!(s.enter().is_none());
     }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[MaterialMap; 2]>() / size_of::<MaterialMap>()) as i32)) {
-            free_material_map((&raw mut s.samples as *mut MaterialMap).offset(i as isize));
-            i += 1;
-        }
+
+    #[test]
+    fn changing_a_material_keeps_the_active_paint_source_alive() {
+        let s =
+            InspectorState::register(Inspector::default(), std::ptr::null(), vec![], None).unwrap();
+        let mut m = json::Owned::empty_object();
+        let mut photo = json::Owned::empty_object();
+        m.edit().set_text(c"texture", c"asset:red");
+        photo.edit().set_text(c"id", c"red");
+        MaterialPane::show(&s, m.view(), photo.view());
+        let painting = s.samples.borrow().clone();
+        m.edit().set_text(c"texture", c"asset:blue");
+        photo.edit().set_text(c"id", c"blue");
+        MaterialPane::show(&s, m.view(), photo.view());
+        assert_eq!(
+            s.samples.borrow().image.as_ref().unwrap().view().id(),
+            c"blue"
+        );
+        std::mem::drop((s, m, photo));
+        assert_eq!(
+            painting.material.as_ref().unwrap().view().text(c"texture"),
+            c"asset:red"
+        );
+        assert_eq!(painting.image.as_ref().unwrap().view().id(), c"red");
     }
-    preview_dispose(&raw mut s.preview);
-    drop(s.schema);
-    drop(s.changes);
-    free(s.material_fields as *mut c_void);
-    return ok;
+
+    #[test]
+    fn nested_paths_and_mixed_edits_use_their_original_key_semantics() {
+        let mut changes = json::Owned::empty_object();
+        changes.edit().set_number(c"ceiling.height", 102.);
+        changes.edit().set_number(c"_rough", 120.);
+        changes.edit().set_number(c"_floorElevation", 8.);
+        record_room_change(changes.edit(), c"ceiling.height");
+        assert!(changes.view().field(c"_rough").is_null());
+        assert_eq!(changes.view().num(c"_floorElevation"), 8.);
+        let mut single = json::Owned::empty_object();
+        let mut mixed = json::Owned::empty_object();
+        apply_changes(single.edit(), changes.view(), false);
+        apply_changes(mixed.edit(), changes.view(), true);
+        assert_eq!(single.view().field(c"ceiling").num(c"height"), 102.);
+        assert!(single.view().field(c"ceiling.height").is_null());
+        assert_eq!(mixed.view().num(c"ceiling.height"), 102.);
+        assert!(mixed.view().field(c"ceiling").is_null());
+    }
+
+    #[test]
+    fn saved_panel_titles_fit_without_splitting_a_surrogate_pair() {
+        let title: Vec<_> = format!("{}🙂", "A".repeat(254)).encode_utf16().collect();
+        let clipped = page_title(&title, 1);
+        assert_eq!(clipped.len(), 255);
+        assert_eq!(clipped.last(), Some(&0));
+        assert!(String::from_utf16(&clipped).is_ok());
+        let name: Vec<_> = "Details".encode_utf16().collect();
+        assert_eq!(page_title(&name, 2), wide_str!("Details (2)"));
+    }
 }

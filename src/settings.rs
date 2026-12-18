@@ -2610,7 +2610,7 @@ unsafe fn save_device_choices(s: *mut Json, choices: *mut DeviceChoices) {
 #[derive(Copy, Clone)]
 struct PlanDefaultsEdit {
     pub fence: *mut Json,
-    pub height: *mut Setting,
+    pub height: f64,
     pub last_height: f64,
     pub devices: *mut DeviceChoices,
 }
@@ -2644,7 +2644,8 @@ unsafe fn site_defaults_edit(h: *mut c_void, changes: *mut Json, state: *mut Pla
     let mut height: *mut Json = get(changes, c"site.fenceHeight".as_ptr().cast_mut());
     if !next.is_null() && next != (*state).fence {
         (*state).fence = next;
-        (*(*state).height).initial = num(next, c"height".as_ptr().cast_mut());
+        (*state).height = PlanRef::from_raw(next).num(c"height");
+        inspector_number_default(h, c"site.fenceHeight", (*state).height, None);
         if height.is_null() || (*height).kind != NUMBER || (*height).number == (*state).last_height
         {
             height = put(changes, c"site.fenceHeight".as_ptr().cast_mut(), node(NIL));
@@ -2655,7 +2656,7 @@ unsafe fn site_defaults_edit(h: *mut c_void, changes: *mut Json, state: *mut Pla
         (*state).last_height = if (*height).kind == NUMBER {
             (*height).number
         } else {
-            (*(*state).height).initial
+            (*state).height
         };
     }
 }
@@ -2890,7 +2891,7 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
     };
     let mut state: PlanDefaultsEdit = PlanDefaultsEdit {
         fence: fence,
-        height: null_mut::<Setting>(),
+        height: PlanRef::from_raw(fence).number(c"height", 72.),
         last_height: number(
             site,
             c"fenceHeight".as_ptr().cast_mut(),
@@ -2898,19 +2899,6 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
         ),
         devices: &raw mut devices0,
     };
-    {
-        let mut i: i32 = 0;
-        while i < ui.count {
-            if strcmp(
-                combined[i as usize].path,
-                c"site.fenceHeight".as_ptr().cast_mut(),
-            ) == 0
-            {
-                state.height = (&raw mut combined as *mut Setting).offset(i as isize);
-            }
-            i += 1;
-        }
-    }
     ui.context = &raw mut state as *mut c_void;
     ui.on_edit = Some(plan_format_edit);
     if inspect_settings(&raw mut ui) {
