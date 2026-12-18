@@ -23,113 +23,60 @@ pub unsafe extern "C" fn camera_defaults(p: *mut Json) -> *mut Json {
     return get(settings(p), c"cameraDefaults".as_ptr().cast_mut());
 }
 
+fn corner_index(cam: PlanRef<'_>) -> usize {
+    clamp(cam.num(c"iso"), 0.0, 3.0) as usize
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn isometric_corner(cam: *mut Json) -> i32 {
-    let cam = PlanRef::from_raw(cam);
+    corner_index(PlanRef::from_raw(cam)) as i32
+}
 
-    return clamp(cam.num(c"iso"), 0.0f64, 3.0f64) as i32;
+pub(crate) fn camera_name(cam: PlanRef<'_>) -> &'static std::ffi::CStr {
+    let ortho = cam.is(c"kind", c"orthographic");
+    let view = cam.text(c"view");
+    if view == c"wall-elevation" {
+        c"Wall Elevation"
+    } else if view == c"section" && cam.flag(c"backClipped") {
+        c"Back Clipped Cross Section"
+    } else if !cam.field(c"section").is_null() || view == c"section" || view == c"elevation" {
+        c"Cross Section/Elevation"
+    } else if view == c"floor-overview" {
+        if ortho {
+            c"Orthographic Floor Overview"
+        } else {
+            c"Perspective Floor Overview"
+        }
+    } else if view == c"isometric" {
+        const CORNERS: [&std::ffi::CStr; 4] = [
+            c"Isometric - Front Left",
+            c"Isometric - Front Right",
+            c"Isometric - Back Right",
+            c"Isometric - Back Left",
+        ];
+        if cam.id().is_empty() {
+            CORNERS[corner_index(cam)]
+        } else {
+            c"Isometric Overview"
+        }
+    } else if view == c"framing" {
+        if ortho {
+            c"Orthographic Framing Overview"
+        } else {
+            c"Perspective Framing Overview"
+        }
+    } else if view == c"ortho-overview" || ortho {
+        c"Orthographic Full Overview"
+    } else if view == c"overview" {
+        c"Perspective Full Overview"
+    } else {
+        c"Full Camera"
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn camera_type_name(cam: *mut Json) -> *mut i8 {
-    let ortho: bool = is(
-        cam,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    );
-    if is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"wall-elevation".as_ptr().cast_mut(),
-    ) {
-        return c"Wall Elevation".as_ptr().cast_mut();
-    }
-    if (is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"section".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && (flag(cam, c"backClipped".as_ptr().cast_mut()) as i32) != 0
-    {
-        return c"Back Clipped Cross Section".as_ptr().cast_mut();
-    }
-    if !get(cam, c"section".as_ptr().cast_mut()).is_null()
-        || (is(
-            cam,
-            c"view".as_ptr().cast_mut(),
-            c"section".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            cam,
-            c"view".as_ptr().cast_mut(),
-            c"elevation".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return c"Cross Section/Elevation".as_ptr().cast_mut();
-    }
-    if is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"floor-overview".as_ptr().cast_mut(),
-    ) {
-        return if (ortho as i32) != 0 {
-            c"Orthographic Floor Overview".as_ptr().cast_mut()
-        } else {
-            c"Perspective Floor Overview".as_ptr().cast_mut()
-        };
-    }
-    if is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"isometric".as_ptr().cast_mut(),
-    ) {
-        const CORNERS: [*mut i8; 4] = [
-            c"Isometric - Front Left".as_ptr().cast_mut(),
-            c"Isometric - Front Right".as_ptr().cast_mut(),
-            c"Isometric - Back Right".as_ptr().cast_mut(),
-            c"Isometric - Back Left".as_ptr().cast_mut(),
-        ];
-        return if (*id(cam) as i32) != 0 {
-            c"Isometric Overview".as_ptr().cast_mut()
-        } else {
-            CORNERS[isometric_corner(cam) as usize]
-        };
-    }
-    if is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"framing".as_ptr().cast_mut(),
-    ) {
-        return if (ortho as i32) != 0 {
-            c"Orthographic Framing Overview".as_ptr().cast_mut()
-        } else {
-            c"Perspective Framing Overview".as_ptr().cast_mut()
-        };
-    }
-    if (is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"ortho-overview".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (ortho as i32) != 0
-    {
-        return c"Orthographic Full Overview".as_ptr().cast_mut();
-    }
-    return if (is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"overview".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        c"Perspective Full Overview".as_ptr().cast_mut()
-    } else {
-        c"Full Camera".as_ptr().cast_mut()
-    };
+    camera_name(PlanRef::from_raw(cam)).as_ptr().cast_mut()
 }
 
 #[no_mangle]

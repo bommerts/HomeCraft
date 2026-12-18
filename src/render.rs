@@ -2733,8 +2733,9 @@ pub unsafe extern "C" fn render_media(
     job.path.push(0);
     job.options = copy(opt);
     job.walk = copy(walk);
+    let snapshot = recent_camera();
     let recent: *mut Json = if pan && app().view.get() == PLAN_VIEW {
-        recent_camera_pose()
+        snapshot.as_ptr()
     } else {
         null_mut()
     };
@@ -3603,8 +3604,9 @@ unsafe extern "C" fn panorama_width(h: *mut c_void, edits: *mut Json, context: *
 }
 
 unsafe fn still_options(opt: *mut Json, panorama: bool) -> bool {
-    let pose: *mut Json = if (panorama as i32) != 0 && app().view.get() == PLAN_VIEW {
-        recent_camera_pose()
+    let snapshot = recent_camera();
+    let pose: *mut Json = if panorama && app().view.get() == PLAN_VIEW {
+        snapshot.as_ptr()
     } else {
         app().lens.get()
     };

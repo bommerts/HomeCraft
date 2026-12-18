@@ -1,5 +1,9 @@
 use crate::*;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::{CStr, CString},
+    rc::Rc,
+};
 // The plan owns slot zero. Visual order is independent of activation order.
 
 impl TabOrder {
@@ -190,11 +194,37 @@ pub extern "C" fn tile_cell(r: tagRECT, n: i32, i: i32, horizontal: bool) -> tag
     };
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// A read-only pose can be in use by a tile, camera export or prompt
+/// while a nested callback closes its tab. Each reader owns a snapshot.
+#[derive(Clone, Default)]
+pub(crate) struct CameraPose(Option<Rc<crate::json::Owned>>);
+
+impl CameraPose {
+    fn snapshot(source: PlanRef<'_>) -> Self {
+        Self(source.duplicate().map(Rc::new))
+    }
+
+    fn view(&self) -> PlanRef<'_> {
+        self.0
+            .as_ref()
+            .map_or_else(PlanRef::empty, |pose| pose.view())
+    }
+
+    // The source remains owned by this handle. Use only with native
+    // readers that neither mutate the pose nor keep the pointer.
+    pub(crate) fn as_ptr(&self) -> *mut Json {
+        self.0
+            .as_ref()
+            .map_or(null_mut(), |pose| pose.as_ptr().cast_mut())
+    }
+}
+
+#[derive(Clone)]
 struct View {
+    // Differentiate a closed tab from a later user of the same slot.
+    identity: Rc<()>,
     pub kind: i32,
-    pub pose: *mut Json,
+    pose: CameraPose,
     pub saved_stamp: u64,
     pub label: [u16; 180],
     pub still: *mut c_void,
@@ -213,6 +243,7 @@ struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
+            identity: Rc::new(()),
             kind: Default::default(),
             pose: Default::default(),
             saved_stamp: Default::default(),
@@ -233,8 +264,44 @@ impl Default for View {
     }
 }
 
+// Never lend a RefCell guard to a Windows callback. Native windows are
+// disposed only from the detached entry in release_view. Copies retain
+// camera data and the identity, never ownership of the native handles.
+#[derive(Default)]
+struct ViewSlot(RefCell<View>);
+
+impl ViewSlot {
+    fn get(&self) -> View {
+        self.0.borrow().clone()
+    }
+    fn take(&self) -> View {
+        self.0.take()
+    }
+    fn set(&self, view: View) {
+        self.0.replace(view);
+    }
+    fn current(&self, view: &View) -> bool {
+        Rc::ptr_eq(&self.0.borrow().identity, &view.identity)
+    }
+    fn update(&self, change: impl FnOnce(View) -> View) {
+        let before = self.get();
+        let identity = before.identity.clone();
+        let result = change(before);
+        if Rc::ptr_eq(&self.0.borrow().identity, &identity) {
+            self.set(result);
+        }
+    }
+    fn set_label(&self, view: &View, label: [u16; 180]) -> bool {
+        if !self.current(view) {
+            return false;
+        }
+        self.0.borrow_mut().label = label;
+        true
+    }
+}
+
 struct Windows {
-    entries: Box<[Cell<View>]>,
+    entries: Box<[ViewSlot]>,
     tabs: Cell<TabOrder>,
     tile: Cell<i32>,
     live: Cell<i32>,
@@ -254,7 +321,9 @@ struct Windows {
 impl Default for Windows {
     fn default() -> Self {
         Self {
-            entries: vec![Cell::default(); 32].into_boxed_slice(),
+            entries: (VIEW_FIRST..VIEW_LIMIT)
+                .map(|_| ViewSlot::default())
+                .collect(),
             tabs: Cell::new(Default::default()),
             tile: Cell::new(Default::default()),
             live: Cell::new(Default::default()),
@@ -274,6 +343,20 @@ impl Default for Windows {
     }
 }
 impl Windows {
+    fn slot(&self, slot: i32) -> Option<&ViewSlot> {
+        self.entries.get(usize::try_from(slot).ok()?)
+    }
+    fn snapshot(&self, slot: i32) -> Option<View> {
+        self.slot(slot).map(ViewSlot::get)
+    }
+    fn choices(&self) -> Vec<(i32, View)> {
+        let tabs = self.tabs.get();
+        tabs.order[..tabs.len().unwrap_or(0)]
+            .iter()
+            .filter_map(|&slot| self.snapshot(slot).map(|view| (slot, view)))
+            .collect()
+    }
+
     fn reset(&self) {
         for slot in &self.entries {
             slot.take();
@@ -299,15 +382,15 @@ thread_local! {
     static BOOK: Rc<Windows> = Rc::default();
 }
 
-const TYPE_NAMES: [*mut u16; 8] = [
-    wide_ptr!("Floor Plan"),
-    wide_ptr!("Perspective Full Overview"),
-    wide_ptr!("Full Camera"),
-    wide_ptr!("Framing"),
-    wide_ptr!("Front Elevation"),
-    wide_ptr!("Side Elevation"),
-    wide_ptr!("Isometric"),
-    wide_ptr!("Floor Overview"),
+const TYPE_NAMES: [&str; 8] = [
+    "Floor Plan",
+    "Perspective Full Overview",
+    "Full Camera",
+    "Framing",
+    "Front Elevation",
+    "Side Elevation",
+    "Isometric",
+    "Floor Overview",
 ];
 fn camera_kind(kind: i32) -> bool {
     return kind > PLAN_VIEW && kind <= FLOOR_VIEW;
@@ -339,35 +422,34 @@ fn current_index() -> i32 {
 
 fn recent_3d() -> i32 {
     let book = BOOK.with(Rc::clone);
-    {
-        let mut i: i32 = 0;
-        while i < book.tabs.get().n {
-            {
-                let slot: i32 = book.tabs.get().recent[i as usize];
-                if camera_kind(book.entries[slot as usize].get().kind) {
-                    return slot;
-                }
-            }
-            i += 1;
-        }
-    }
-    return -1i32;
+    let tabs = book.tabs.get();
+    tabs.recent[..tabs.len().unwrap_or(0)]
+        .iter()
+        .copied()
+        .find(|&slot| {
+            book.snapshot(slot)
+                .is_some_and(|view| camera_kind(view.kind))
+        })
+        .unwrap_or(-1)
 }
 
 #[no_mangle]
 pub extern "C" fn view_has_3d() -> bool {
-    return recent_3d() > 0;
+    recent_3d() > 0
 }
 
+pub(crate) fn recent_camera() -> CameraPose {
+    let slot = recent_3d();
+    BOOK.with(|book| {
+        book.snapshot(slot)
+            .map_or_else(CameraPose::default, |view| view.pose)
+    })
+}
+
+/// The native host borrows the pose until its next view change.
 #[no_mangle]
 pub extern "C" fn recent_camera_pose() -> *mut Json {
-    let book = BOOK.with(Rc::clone);
-    let index: i32 = recent_3d();
-    return (if index > 0 {
-        book.entries[index as usize].get().pose
-    } else {
-        null_mut::<Json>()
-    });
+    recent_camera().as_ptr()
 }
 
 #[no_mangle]
@@ -385,168 +467,170 @@ pub extern "C" fn walker_view() -> bool {
         return false;
     }
     let book = BOOK.with(Rc::clone);
-    return (app().view.get() == WALK_VIEW
-        && (book.live.get() < 1
-            || (book.entries[book.live.get() as usize].get().walker as i32) != 0));
+    let live = book.live.get();
+    app().view.get() == WALK_VIEW && (live < 1 || book.snapshot(live).is_some_and(|v| v.walker))
 }
 
 #[no_mangle]
 pub extern "C" fn view_slot(camera: *mut Json) -> i32 {
-    let book = BOOK.with(Rc::clone);
-    if !camera.is_null() {
-        {
-            let mut slot: i32 = 1;
-            while slot < VIEW_LIMIT - VIEW_FIRST {
-                if book.entries[slot as usize].get().pose == camera {
-                    return slot;
-                }
-                slot += 1;
-            }
-        }
+    if camera.is_null() {
+        return -1;
     }
-    return -1i32;
+    BOOK.with(|book| {
+        book.entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, slot)| slot.get().pose.as_ptr() == camera)
+            .map_or(-1, |(i, _)| i as i32)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn saved_camera_slot(key: *mut i8) -> i32 {
+    if key.is_null() || !editor_available() {
+        return -1;
+    }
+    let key = CStr::from_ptr(key);
+    if key.is_empty() {
+        return -1;
+    }
     let book = BOOK.with(Rc::clone);
-    if !key.is_null() && (*key as i32) != 0 {
-        {
-            let mut i: i32 = 0;
-            while i < book.tabs.get().n {
-                {
-                    let slot: i32 = book.tabs.get().order[i as usize];
-                    let entry: *mut View = book.entries[slot as usize].as_ptr();
-                    if (camera_kind((*entry).kind) as i32) != 0
-                        && (is(
-                            if slot == book.live.get() {
-                                app().lens.get()
-                            } else {
-                                (*entry).pose
-                            },
-                            c"id".as_ptr().cast_mut(),
-                            key,
-                        ) as i32)
-                            != 0
-                    {
-                        return slot;
-                    }
-                }
-                i += 1;
-            }
+    let tabs = book.tabs.get();
+    let lens = PlanRef::from_raw(app().lens.get());
+    for &slot in &tabs.order[..tabs.len().unwrap_or(0)] {
+        let Some(view) = book.snapshot(slot) else {
+            continue;
+        };
+        if !camera_kind(view.kind) {
+            continue;
+        }
+        let pose = if slot == book.live.get() {
+            lens
+        } else {
+            view.pose.view()
+        };
+        if pose.is(c"id", key) {
+            return slot;
         }
     }
-    return -1i32;
+    -1
 }
 
-unsafe fn document_name() -> *mut u16 {
-    let name: *mut u16 = wcsrchr(app().path.as_ptr().cast::<u16>(), 92u16);
-    return if (*(app().path.as_ptr().cast::<u16>()) as i32) != 0 {
-        (if !name.is_null() {
-            name.offset(1isize)
-        } else {
-            (app().path.as_ptr().cast::<u16>())
-        })
+fn caption_units(name: &[u16]) -> &[u16] {
+    name.split(|&unit| unit == 0).next().unwrap_or_default()
+}
+
+fn document_name(limit: usize) -> Vec<u16> {
+    let editor = app();
+    let field = editor.path.as_array_of_cells();
+    let n = field
+        .iter()
+        .position(|c| c.get() == 0)
+        .unwrap_or(field.len());
+    if n == 0 {
+        return "Untitled".encode_utf16().collect();
+    }
+    let start = field[..n]
+        .iter()
+        .rposition(|c| c.get() == 92)
+        .map_or(0, |i| i + 1);
+    let mut end = n.min(start.saturating_add(limit));
+    if end < n && end > start && matches!(field[end - 1].get(), 0xd800..=0xdbff) {
+        end -= 1;
+    }
+    field[start..end].iter().map(Cell::get).collect()
+}
+
+fn caption(view: &View, cam: PlanRef<'_>, cameras: PlanRef<'_>) -> Vec<u16> {
+    let mut out: Vec<u16> = if view.walker {
+        "Walkthrough".encode_utf16().collect()
+    } else if !cam.text(c"view").is_empty() {
+        windows_units(camera_name(cam)).collect()
     } else {
-        wide_ptr!("Untitled")
+        let kind = match view.kind {
+            SHEETS => "Layout",
+            ESTIMATE => "Materials List",
+            COST_MASTER => "Master List",
+            PLAN_VIEW..=FLOOR_VIEW => TYPE_NAMES[(view.kind - PLAN_VIEW) as usize],
+            _ => "View",
+        };
+        kind.encode_utf16().collect()
     };
+    let mut name = view.label;
+    if name[0] == 0 && !cam.is_null() {
+        let saved = cameras.find_id(cam.id());
+        let data = if !saved.is_null() { saved } else { cam };
+        write_wide(&mut name, data.text(c"name"));
+    }
+    if name[0] != 0 {
+        out.extend([58, 32]);
+        out.extend_from_slice(caption_units(&name));
+    }
+    out
 }
 
-unsafe fn view_label(slot: i32, buf: *mut u16) -> *mut u16 {
+unsafe fn view_label(slot: i32) -> Vec<u16> {
     let book = BOOK.with(Rc::clone);
-    let v0: *mut View = book.entries[slot as usize].as_ptr();
-    let kind: i32 = (*v0).kind;
-    let cam: *mut Json = if slot == book.live.get() && !app().lens.get().is_null() {
-        app().lens.get()
-    } else {
-        (*v0).pose
+    let Some(view) = book.snapshot(slot) else {
+        return Vec::new();
     };
-    let mut type_: *mut u16 = (if kind == SHEETS {
-        wide_ptr!("Layout")
+    let cam = if slot == book.live.get() && !app().lens.get().is_null() {
+        PlanRef::from_raw(app().lens.get())
     } else {
-        (if kind == ESTIMATE {
-            wide_ptr!("Materials List")
-        } else {
-            (if kind == COST_MASTER {
-                wide_ptr!("Master List")
-            } else {
-                (if kind >= PLAN_VIEW && kind <= FLOOR_VIEW {
-                    TYPE_NAMES[(kind - PLAN_VIEW) as usize]
-                } else {
-                    wide_ptr!("View")
-                })
-            })
-        })
-    });
-    let mut camera_kind_name: [u16; 80] = [0; 80];
-    if (*v0).walker {
-        type_ = wide_ptr!("Walkthrough");
-    } else if !cam.is_null() && (*text(cam, c"view".as_ptr().cast_mut()) as i32) != 0 {
-        wide_source(&mut camera_kind_name, camera_type_name(cam));
-        type_ = &raw mut camera_kind_name as *mut u16;
+        view.pose.view()
+    };
+    caption(&view, cam, PlanRef::from_raw(plan()).field(c"cameras"))
+}
+
+pub unsafe fn desktop_title() -> Vec<u16> {
+    let mut value = document_name(500);
+    if dirty(app().doc.as_ptr()) {
+        value.extend([32, 42]);
     }
-    let mut name: [u16; 180] = [0; 180];
-    if (*(&raw mut (*v0).label as *mut u16)) != 0 {
-        wcscpy(&raw mut name as *mut u16, &raw mut (*v0).label as *mut u16);
-    } else if !cam.is_null() {
-        let saved: *mut Json = find_id(get(plan(), c"cameras".as_ptr().cast_mut()), id(cam));
-        write_wide(
-            &mut name,
-            PlanRef::from_raw(if !saved.is_null() { saved } else { cam }).text(c"name"),
-        );
-    }
-    if (*(&raw mut name as *mut u16)) != 0 {
-        swprintf(
-            buf,
-            384usize,
-            wide_ptr!("%ls: %ls"),
-            type_,
-            &raw mut name as *mut u16,
-        );
-    } else {
-        wcscpy(buf, type_);
-    }
-    return buf;
+    value.extend(" - [".encode_utf16());
+    value.extend(view_label(view_active()));
+    value.extend("] - Open Architect".encode_utf16());
+    value.push(0);
+    value
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn view_title(title: *mut u16) {
-    let mut label: [u16; 384] = [0; 384];
-    swprintf(
-        title,
-        1024usize,
-        wide_ptr!("%.500ls%ls - [%ls] - Open Architect"),
-        document_name(),
-        if (dirty(app().doc.as_ptr()) as i32) != 0 {
-            wide_ptr!(" *")
-        } else {
-            wide_ptr!("")
-        },
-        view_label(view_active(), &raw mut label as *mut u16),
-    );
+    if !title.is_null() {
+        let value = desktop_title();
+        crate::files::put_wide(title, 1024, caption_units(&value));
+    }
 }
 
 unsafe fn remember_camera() {
     let book = BOOK.with(Rc::clone);
     let slot: i32 = book.live.get();
-    if (slot < 1
-        || !camera_kind(book.entries[slot as usize].get().kind)
-        || app().lens.get().is_null())
-    {
+    let Some(entry) = book.slot(slot).filter(|_| slot > 0) else {
+        return;
+    };
+    let previous = entry.get();
+    if !camera_kind(previous.kind) || app().lens.get().is_null() {
         return;
     }
-    let v0: *mut View = book.entries[slot as usize].as_ptr();
-    let old: i32 = app().view.get();
-    if old == PLAN_VIEW {
+    let original = app().view.get();
+    if original == PLAN_VIEW {
         app().view.set(app().tiled_view.get());
     }
-    let cam: *mut Json = copy(app().lens.get());
-    capture_camera(cam);
-    (*v0).moved = app().camera_moved.get();
-    drop((*v0).pose);
-    (*v0).pose = cam;
-    (*v0).kind = app().view.get();
-    app().view.set(old);
+    let Some(mut pose) = PlanRef::from_raw(app().lens.get()).duplicate() else {
+        app().view.set(original);
+        return;
+    };
+    capture_camera(pose.as_mut_ptr());
+    if entry.current(&previous) {
+        entry.update(|mut view| {
+            view.pose = CameraPose(Some(Rc::new(pose)));
+            view.moved = app().camera_moved.get();
+            view.kind = app().view.get();
+            view
+        });
+    }
+    app().view.set(original);
 }
 
 fn place_tiles() {
@@ -576,37 +660,37 @@ unsafe fn release_view(slot: i32) {
         let key = std::ffi::CString::new(format!("tab{slot}")).expect("numeric tab ID");
         unset(app().render_tabs.get(), key.as_ptr().cast_mut());
     }
-    drop(view.pose);
     book.updating.set(updating);
 }
 
-unsafe fn window_caption(slot: i32, name: *mut u16) {
-    let mut label: [u16; 384] = [0; 384];
-    swprintf(
-        name,
-        576usize,
-        wide_ptr!("%.150ls [%ls]"),
-        document_name(),
-        view_label(slot, &raw mut label as *mut u16),
-    );
+unsafe fn window_caption(slot: i32, name: &mut [u16; 576]) {
+    let mut caption = document_name(150);
+    caption.extend([32, 91]);
+    caption.extend(view_label(slot));
+    caption.extend([93, 0]);
+    if let Some(out) = name.get_mut(..caption.len()) {
+        out.copy_from_slice(&caption);
+    } else {
+        name[0] = 0;
+    }
 }
 
-unsafe fn tab_icon(slot: i32) -> *mut i8 {
+fn tab_icon(slot: i32) -> *mut i8 {
     let book = BOOK.with(Rc::clone);
-    let entry: *mut View = book.entries[slot as usize].as_ptr();
+    let entry = book.snapshot(slot).unwrap_or_default();
     if slot == 0 {
         return c"view.plan".as_ptr().cast_mut();
     }
-    if (*entry).kind == SHEETS {
+    if entry.kind == SHEETS {
         return c"view.layout".as_ptr().cast_mut();
     }
-    if !(*entry).editor.is_null() {
+    if !entry.editor.is_null() {
         return c"window.side.estimate".as_ptr().cast_mut();
     }
-    if (*entry).walker {
+    if entry.walker {
         return c"view.walk".as_ptr().cast_mut();
     }
-    if !(*entry).pose.is_null() && (*id((*entry).pose) as i32) != 0 {
+    if !entry.pose.view().id().is_empty() {
         return c"camera.openView".as_ptr().cast_mut();
     }
     return c"view.3d".as_ptr().cast_mut();
@@ -680,7 +764,7 @@ unsafe fn draw_caption(dc: *mut c_void, mut r: tagRECT, slot: i32, head: bool) {
     r.right -= ui_px(3);
     SetTextColor(dc, ui_colors().text);
     let mut name: [u16; 576] = [0; 576];
-    window_caption(slot, &raw mut name as *mut u16);
+    window_caption(slot, &mut name);
     DrawTextW(
         dc,
         &raw mut name as *mut u16,
@@ -725,20 +809,29 @@ pub unsafe extern "C" fn view_tip(n: *mut tagNMHDR) -> bool {
         // Keep its storage stable until the next request on the same thread.
         thread_local! {static CAPTION: Box<[Cell<u16>]> = vec![Cell::new(0);34_000].into_boxed_slice();}
         let mut label: [u16; 576] = [0; 576];
-        window_caption(slot, label.as_mut_ptr());
-        let (caption, capacity) =
-            CAPTION.with(|buffer| (buffer.as_ptr().cast::<u16>().cast_mut(), buffer.len()));
-        swprintf(
-            caption,
-            capacity,
-            wide_ptr!("%ls\n%ls"),
-            &raw mut label as *mut u16,
-            if (*(app().path.as_ptr().cast::<u16>()) as i32) != 0 {
-                (app().path.as_ptr().cast::<u16>())
-            } else {
-                wide_ptr!("Untitled (not saved to a file)")
-            },
-        );
+        window_caption(slot, &mut label);
+        let path = DrawingPath::current(&app());
+        let unsaved;
+        let text = if path.is_empty() {
+            unsaved = "Untitled (not saved to a file)"
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            &unsaved[..]
+        } else {
+            path.units()
+        };
+        let caption = CAPTION.with(|buffer| {
+            let units = caption_units(&label)
+                .iter()
+                .copied()
+                .chain([10])
+                .chain(text.iter().copied())
+                .chain([0]);
+            for (cell, unit) in buffer.iter().zip(units) {
+                cell.set(unit);
+            }
+            buffer.as_ptr().cast::<u16>().cast_mut()
+        });
         (*tip).lpszText = caption;
     }
     return true;
@@ -784,8 +877,10 @@ unsafe extern "C" fn header_proc(
     sid: u64,
     data: u64,
 ) -> i64 {
-    let slot: i32 = data as i32;
-    sid;
+    let slot = data as i32;
+    if !BOOK.with(|book| book.snapshot(slot).is_some_and(|v| v.head == h)) {
+        return DefSubclassProc(h, msg, wp, lp);
+    }
     if msg == 20u32 {
         return 1i64;
     }
@@ -833,39 +928,46 @@ unsafe extern "C" fn header_proc(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-unsafe fn tile_heading(slot: i32, box_: *mut tagRECT, tiled: bool) {
+unsafe fn tile_heading(slot: i32, box_: &mut tagRECT, tiled: bool) {
     let book = BOOK.with(Rc::clone);
-    let entry: *mut View = book.entries[slot as usize].as_ptr();
-    if !tiled || app().main.get().is_null() || (*box_).bottom - (*box_).top < ui_px(50) {
-        if !(*entry).head.is_null() {
-            ShowWindow((*entry).head, 0);
+    let Some(entry) = book.slot(slot) else { return };
+    let view = entry.get();
+    if !tiled || app().main.get().is_null() || box_.bottom - box_.top < ui_px(50) {
+        if !view.head.is_null() {
+            ShowWindow(view.head, 0);
         }
         return;
     }
-    let mut h: *mut c_void = (*entry).head;
+    let mut h: *mut c_void = view.head;
     if h.is_null() {
-        (*entry).head = {
-            let value = CreateWindowExW(
-                0u32,
-                wide_ptr!("STATIC"),
-                wide_ptr!(""),
-                (((1073741824 | 67108864) | 33554432) | 256) as u32,
-                0,
-                0,
-                1,
-                1,
-                app().main.get(),
-                null_mut::<c_void>(),
-                app().instance.get(),
-                null_mut::<c_void>(),
-            );
-            h = value;
-            value
-        };
+        h = CreateWindowExW(
+            0u32,
+            wide_ptr!("STATIC"),
+            wide_ptr!(""),
+            (((1073741824 | 67108864) | 33554432) | 256) as u32,
+            0,
+            0,
+            1,
+            1,
+            app().main.get(),
+            null_mut::<c_void>(),
+            app().instance.get(),
+            null_mut::<c_void>(),
+        );
         if h.is_null() {
             return;
         }
-        SetWindowSubclass(h, header_proc, 1u64, slot as u64);
+        if !entry.current(&view)
+            || !entry.get().head.is_null()
+            || SetWindowSubclass(h, header_proc, 1, slot as u64) == 0
+        {
+            DestroyWindow(h);
+            return;
+        }
+        entry.update(|mut current| {
+            current.head = h;
+            current
+        });
         let tips: *mut c_void = CreateWindowExW(
             0u32,
             wide_ptr!("tooltips_class32"),
@@ -919,8 +1021,11 @@ unsafe fn tile_heading(slot: i32, box_: *mut tagRECT, tiled: bool) {
         }
         theme_apply(h);
     }
-    let width: i32 = fmax(1.0f64, ((*box_).right - (*box_).left) as f64) as i32;
-    MoveWindow(h, (*box_).left, (*box_).top, width, ui_px(24), 0);
+    if !entry.current(&view) || entry.get().head != h {
+        return;
+    }
+    let width: i32 = fmax(1.0f64, (box_.right - box_.left) as f64) as i32;
+    MoveWindow(h, box_.left, box_.top, width, ui_px(24), 0);
     MoveWindow(
         GetDlgItem(h, 1),
         width - ui_px(if slot != 0 { 45 } else { 23 }),
@@ -941,7 +1046,7 @@ unsafe fn tile_heading(slot: i32, box_: *mut tagRECT, tiled: bool) {
     }
     ShowWindow(h, 8);
     InvalidateRect(h, null_mut::<tagRECT>(), 0);
-    (*box_).top += ui_px(24);
+    box_.top += ui_px(24);
 }
 
 unsafe extern "C" fn tile_proc(
@@ -955,7 +1060,10 @@ unsafe extern "C" fn tile_proc(
     let book = BOOK.with(Rc::clone);
     let slot: i32 = context as i32;
     sid;
-    let v0: *mut View = book.entries[slot as usize].as_ptr();
+    let Some(entry) = book.slot(slot).filter(|s| s.get().still == h) else {
+        return DefSubclassProc(h, msg, wp, lp);
+    };
+    let view = entry.get();
     if msg == 20u32 {
         return 1i64;
     }
@@ -966,7 +1074,10 @@ unsafe extern "C" fn tile_proc(
         let dc = paint.dc();
         let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
-        if (*v0).pose.is_null() || !draw_camera(dc, r, (*v0).pose) {
+        if !entry.current(&view)
+            || view.pose.as_ptr().is_null()
+            || !draw_camera(dc, r, view.pose.as_ptr())
+        {
             FillRect(dc, &raw mut r, GetSysColorBrush(5));
         }
         return 0i64;
@@ -1036,7 +1147,8 @@ pub unsafe extern "C" fn view_arrange(r: tagRECT) {
                 } else {
                     book.tabs.get().recent[i as usize]
                 };
-                let v0: *mut View = book.entries[slot as usize].as_ptr();
+                let Some(entry) = book.slot(slot) else { return };
+                let previous = entry.get();
                 let visible0: bool = i < n;
                 let mut box_: tagRECT = tile_cell(r, n, i, book.tile.get() == VIEW_HORIZONTAL);
                 if tiled {
@@ -1047,7 +1159,11 @@ pub unsafe extern "C" fn view_arrange(r: tagRECT) {
                         box_.bottom -= ui_px(2);
                     }
                 }
-                tile_heading(slot, &raw mut box_, tiled);
+                tile_heading(slot, &mut box_, tiled);
+                if !entry.current(&previous) {
+                    return;
+                }
+                let v0 = entry.get();
                 if slot == active {
                     app()
                         .width
@@ -1055,23 +1171,20 @@ pub unsafe extern "C" fn view_arrange(r: tagRECT) {
                     app()
                         .height
                         .set(fmax(1.0f64, (box_.bottom - box_.top) as f64) as i32);
-                    if slot == book.live.get() && (camera_kind((*v0).kind) as i32) != 0 {
+                    if slot == book.live.get() && (camera_kind(v0.kind) as i32) != 0 {
                         resize_overview();
                     }
                 }
                 if slot == 0 {
                     place(app().canvas.get(), box_, visible0);
-                } else if !(*v0).child.is_null() {
-                    place((*v0).child, box_, visible0);
+                } else if !v0.child.is_null() {
+                    place(v0.child, box_, visible0);
                 } else if slot == book.live.get() {
-                    place((*v0).still, box_, false);
+                    place(v0.still, box_, false);
                     place(app().gl.get(), box_, visible0);
                 } else {
-                    if (visible0 as i32) != 0
-                        && (*v0).still.is_null()
-                        && !app().main.get().is_null()
-                    {
-                        (*v0).still = CreateWindowExW(
+                    if (visible0 as i32) != 0 && v0.still.is_null() && !app().main.get().is_null() {
+                        let still = CreateWindowExW(
                             0u32,
                             wide_ptr!("STATIC"),
                             wide_ptr!(""),
@@ -1085,9 +1198,21 @@ pub unsafe extern "C" fn view_arrange(r: tagRECT) {
                             app().instance.get(),
                             null_mut::<c_void>(),
                         );
-                        SetWindowSubclass((*v0).still, tile_proc, 1u64, slot as u64);
+                        if !still.is_null() {
+                            if !entry.current(&v0)
+                                || !entry.get().still.is_null()
+                                || SetWindowSubclass(still, tile_proc, 1, slot as u64) == 0
+                            {
+                                DestroyWindow(still);
+                                return;
+                            }
+                            entry.update(|mut view| {
+                                view.still = still;
+                                view
+                            });
+                        }
                     }
-                    place((*v0).still, box_, visible0);
+                    place(entry.get().still, box_, visible0);
                 }
             }
             i += 1;
@@ -1098,52 +1223,58 @@ pub unsafe extern "C" fn view_arrange(r: tagRECT) {
     }
 }
 
-unsafe fn refresh_camera_tab(slot: i32, entry: *mut View) {
+unsafe fn refresh_camera_tab(slot: i32, entry: &ViewSlot) {
     let book = BOOK.with(Rc::clone);
-    let live: bool = slot == book.live.get() && !app().lens.get().is_null();
-    let pose: *mut Json = if (live as i32) != 0 {
-        app().lens.get()
+    let current = entry.get();
+    let live = slot == book.live.get() && !app().lens.get().is_null();
+    let pose = if live {
+        PlanRef::from_raw(app().lens.get())
     } else {
-        (*entry).pose
+        current.pose.view()
     };
-    if !camera_kind((*entry).kind) || (*id(pose)) == 0 || (app().printing.get() as i32) != 0 {
+    if !camera_kind(current.kind) || pose.id().is_empty() || app().printing.get() {
         return;
     }
-    let saved: *mut Json = find_id(get(plan(), c"cameras".as_ptr().cast_mut()), id(pose));
+    let saved = find_id(
+        get(plan(), c"cameras".as_ptr().cast_mut()),
+        pose.id().as_ptr().cast_mut(),
+    );
     if saved.is_null() || !camera_usable(saved) {
         return;
     }
     let stamp: u64 = json_stamp(0u64, saved);
-    if stamp == (*entry).saved_stamp {
-        return;
-    }
-    if (if (live as i32) != 0 {
-        (app().camera_moved.get() as i32)
-    } else {
-        ((*entry).moved as i32)
-    }) != 0
+    if stamp == current.saved_stamp
+        || if live {
+            app().camera_moved.get()
+        } else {
+            current.moved
+        }
     {
         return;
     }
-    (*entry).saved_stamp = stamp;
+    let next = CameraPose::snapshot(PlanRef::from_raw(saved));
+    let mut kind = current.kind;
     if live {
-        let view: i32 = app().view.get();
-        let level: i32 = app().level.get();
-        if apply_camera(saved) {
-            (*entry).kind = {
-                let value = app().view.get();
-                app().tiled_view.set(value);
-                value
-            };
+        let view = app().view.get();
+        let level = app().level.get();
+        if apply_camera(next.as_ptr()) {
+            kind = app().view.get();
+            app().tiled_view.set(kind);
         }
         if view == PLAN_VIEW {
             app().view.set(view);
         }
         app().level.set(level);
     }
-    drop((*entry).pose);
-    (*entry).pose = copy(saved);
-    (*entry).moved = false;
+    if entry.current(&current) {
+        entry.update(|mut view| {
+            view.saved_stamp = stamp;
+            view.pose = next;
+            view.kind = kind;
+            view.moved = false;
+            view
+        });
+    }
 }
 
 #[no_mangle]
@@ -1153,16 +1284,17 @@ pub unsafe extern "C" fn view_refresh() {
         let mut i: i32 = 0;
         while i < book.tabs.get().n {
             {
-                let v0: *mut View =
-                    book.entries[book.tabs.get().order[i as usize] as usize].as_ptr();
+                let slot = book.tabs.get().order[i as usize];
+                let Some(entry) = book.slot(slot) else { return };
                 if !book.updating.get() {
-                    refresh_camera_tab(book.tabs.get().order[i as usize], v0);
+                    refresh_camera_tab(slot, entry);
                 }
-                if !(*v0).editor.is_null() {
-                    PostMessageW((*v0).editor, (32768 + 50) as u32, 0u64, 0i64);
+                let v0 = entry.get();
+                if !v0.editor.is_null() {
+                    PostMessageW(v0.editor, (32768 + 50) as u32, 0u64, 0i64);
                 }
-                if !(*v0).still.is_null() && IsWindowVisible((*v0).still) != 0 {
-                    InvalidateRect((*v0).still, null_mut::<tagRECT>(), 0);
+                if !v0.still.is_null() && IsWindowVisible(v0.still) != 0 {
+                    InvalidateRect(v0.still, null_mut::<tagRECT>(), 0);
                 }
             }
             i += 1;
@@ -1196,7 +1328,7 @@ pub unsafe extern "C" fn view_sync() {
                 let mut name: [u16; 576] = [0; 576];
                 let mut prev: [u16; 576] = [0; 576];
                 let slot: i32 = book.tabs.get().order[i as usize];
-                window_caption(slot, &raw mut name as *mut u16);
+                window_caption(slot, &mut name);
                 if !book.entries[slot as usize].get().head.is_null() {
                     InvalidateRect(
                         book.entries[slot as usize].get().head,
@@ -1265,11 +1397,15 @@ unsafe fn change_view(slot: i32) {
     {
         return;
     }
+    let Some(entry) = book.slot(slot) else { return };
+    let v0 = entry.get();
+    let updating = TemporaryCell::new(&book.updating, true);
     if slot != view_active() {
         finish_cost_edit();
     }
-    book.updating.set(true);
-    let v0: *mut View = book.entries[slot as usize].as_ptr();
+    if !entry.current(&v0) {
+        return;
+    }
     let old_level: i32 = app().level.get();
     finish_interaction();
     if book.live.get() > 0 && slot != book.live.get() {
@@ -1279,21 +1415,21 @@ unsafe fn change_view(slot: i32) {
         tabs.touch(slot);
         tabs
     });
-    if camera_kind((*v0).kind) {
+    if camera_kind(v0.kind) {
         let needs_restore: bool = book.live.get() != slot || app().lens.get().is_null();
         book.live.set(slot);
         app().tiled_view.set({
-            let value = (*v0).kind;
+            let value = v0.kind;
             app().view.set(value);
             value
         });
         if needs_restore {
-            if (*v0).pose.is_null() || !apply_camera((*v0).pose) {
+            if v0.pose.as_ptr().is_null() || !apply_camera(v0.pose.as_ptr()) {
                 frame_view();
             }
-            app().camera_moved.set((*v0).moved);
+            app().camera_moved.set(v0.moved);
             app().view.set({
-                let value = (*v0).kind;
+                let value = v0.kind;
                 app().tiled_view.set(value);
                 value
             });
@@ -1308,7 +1444,7 @@ unsafe fn change_view(slot: i32) {
         }
     }
     app().rebuild.set(true);
-    book.updating.set(false);
+    std::mem::drop(updating);
     if old_level != app().level.get() {
         select_one(null_mut::<Json>());
     }
@@ -1318,9 +1454,9 @@ unsafe fn change_view(slot: i32) {
     arrange_windows();
     view_sync();
     update_ui();
-    if !app().main.get().is_null() {
-        SetFocus(if !(*v0).editor.is_null() {
-            GetDlgItem((*v0).editor, if (*v0).kind == SHEETS { 25 } else { 10 })
+    if !app().main.get().is_null() && entry.current(&v0) {
+        SetFocus(if !v0.editor.is_null() {
+            GetDlgItem(v0.editor, if v0.kind == SHEETS { 25 } else { 10 })
         } else {
             (if slot != 0 {
                 app().gl.get()
@@ -1374,8 +1510,8 @@ pub unsafe extern "C" fn view_open(kind: i32, cam: *mut Json, separate: bool) ->
         'cycle1: while i < book.tabs.get().n {
             {
                 let slot: i32 = book.tabs.get().recent[i as usize];
-                let v0: *mut View = book.entries[slot as usize].as_ptr();
-                if !camera_kind((*v0).kind) {
+                let v0 = book.entries[slot as usize].get();
+                if !camera_kind(v0.kind) {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -1384,16 +1520,16 @@ pub unsafe extern "C" fn view_open(kind: i32, cam: *mut Json, separate: bool) ->
                 let current: *mut Json = if slot == book.live.get() {
                     app().lens.get()
                 } else {
-                    (*v0).pose
+                    v0.pose.as_ptr()
                 };
                 if (!cam.is_null()
                     && (*id(cam) as i32) != 0
                     && (is(current, c"id".as_ptr().cast_mut(), id(cam)) as i32) != 0)
                     || (cam.is_null()
                         && !separate
-                        && kind == (*v0).kind
+                        && kind == v0.kind
                         && (if kind == WALK_VIEW {
-                            ((*v0).walker as i32)
+                            (v0.walker as i32)
                         } else {
                             (((*id(current)) == 0) as i32)
                         }) != 0)
@@ -1419,13 +1555,20 @@ pub unsafe extern "C" fn view_open(kind: i32, cam: *mut Json, separate: bool) ->
         }
         return false;
     }
-    let v0: *mut View = book.entries[slot as usize].as_ptr();
-    (*v0).kind = kind;
-    (*v0).walker = kind == WALK_VIEW && cam.is_null();
-    (*v0).pose = copy(cam);
-    if !cam.is_null() && (*id(cam) as i32) != 0 {
-        (*v0).saved_stamp = json_stamp(0u64, cam);
-    }
+    let source = PlanRef::from_raw(cam);
+    let pose = CameraPose::snapshot(source);
+    let saved_stamp = if !source.id().is_empty() {
+        json_stamp(0, cam)
+    } else {
+        0
+    };
+    book.entries[slot as usize].set(View {
+        kind,
+        walker: kind == WALK_VIEW && cam.is_null(),
+        pose,
+        saved_stamp,
+        ..Default::default()
+    });
     book.placement.as_array_of_cells()[book.tabs.get().n as usize].set(slot);
     change_view(slot);
     return true;
@@ -1451,13 +1594,13 @@ pub unsafe extern "C" fn view_isometric(step: i32) {
         while i < book.tabs.get().n {
             {
                 let slot: i32 = book.tabs.get().recent[i as usize];
-                let v0: *mut View = book.entries[slot as usize].as_ptr();
+                let v0 = book.entries[slot as usize].get();
                 let pose: *mut Json = if slot == book.live.get() {
                     app().lens.get()
                 } else {
-                    (*v0).pose
+                    v0.pose.as_ptr()
                 };
-                if (*v0).kind == ISO_VIEW
+                if v0.kind == ISO_VIEW
                     && (is(
                         pose,
                         c"view".as_ptr().cast_mut(),
@@ -1484,52 +1627,70 @@ pub unsafe extern "C" fn view_isometric(step: i32) {
     redraw();
 }
 
+fn save_camera_fields(mut target: PlanEdit<'_>, pose: PlanRef<'_>) {
+    for key in [
+        c"position",
+        c"target",
+        c"fov",
+        c"fit",
+        c"levelId",
+        c"eyeHeight",
+        c"kind",
+        c"view",
+    ] {
+        target.copy_field(pose, key);
+    }
+}
+
 unsafe fn close_camera(slot: i32) {
     let book = BOOK.with(Rc::clone);
-    let v0: *mut View = book.entries[slot as usize].as_ptr();
-    if app().main.get().is_null() || !(*v0).moved || (*id((*v0).pose)) == 0 {
+    let Some(entry) = book.slot(slot) else { return };
+    let view = entry.get();
+    let pose = view.pose.view();
+    if app().main.get().is_null() || !view.moved || pose.id().is_empty() {
         return;
     }
-    let saved: *mut Json = find_id(get(plan(), c"cameras".as_ptr().cast_mut()), id((*v0).pose));
-    if saved.is_null() {
+    let saved = || {
+        find_id(
+            get(plan(), c"cameras".as_ptr().cast_mut()),
+            pose.id().as_ptr().cast_mut(),
+        )
+    };
+    if saved().is_null() {
         return;
     }
-    let mut title: [u16; 384] = [0; 384];
-    if native_prompt(
-        app().main.get(),
-        wide_ptr!("Save this camera's new position? Choose No to keep its original position."),
-        view_label(slot, &raw mut title as *mut u16),
-        (32 | 4) as u32,
-    ) == 6
-    {
-        let mut keys: [*mut i8; 8] = [
-            c"position".as_ptr().cast_mut(),
-            c"target".as_ptr().cast_mut(),
-            c"fov".as_ptr().cast_mut(),
-            c"fit".as_ptr().cast_mut(),
-            c"levelId".as_ptr().cast_mut(),
-            c"eyeHeight".as_ptr().cast_mut(),
-            c"kind".as_ptr().cast_mut(),
-            c"view".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                if !get((*v0).pose, keys[i as usize]).is_null() {
-                    put(
-                        saved,
-                        keys[i as usize],
-                        copy(get((*v0).pose, keys[i as usize])),
-                    );
-                }
-                i += 1;
-            }
+    let mut title = view_label(slot);
+    title.push(0);
+    let answer = {
+        let _busy = EditorGuard::enter();
+        native_prompt(
+            app().main.get(),
+            wide_ptr!("Save this camera's new position? Choose No to keep its original position."),
+            title.as_mut_ptr(),
+            32 | 4,
+        )
+    };
+    // The prompt may have pumped messages. Keep the pose alive, but resolve
+    // the destination again before writing into the current document.
+    if !entry.current(&view) || entry.get().pose.as_ptr() != view.pose.as_ptr() {
+        return;
+    }
+    if answer == 6 {
+        let target = saved();
+        if target.is_null() {
+            return;
         }
+        save_camera_fields(PlanEdit::from_raw(target), pose);
         changed(true);
     }
-    (*v0).moved = false;
-    if book.live.get() == slot {
-        app().camera_moved.set(false);
+    if entry.current(&view) && entry.get().pose.as_ptr() == view.pose.as_ptr() {
+        entry.update(|mut v| {
+            v.moved = false;
+            v
+        });
+        if book.live.get() == slot {
+            app().camera_moved.set(false);
+        }
     }
 }
 
@@ -1555,6 +1716,9 @@ unsafe fn close_view(slot: i32) {
     {
         return;
     }
+    let Some(entry) = book.slot(slot) else { return };
+    let view = entry.get();
+    let updating = TemporaryCell::new(&book.updating, true);
     let active: bool = slot == view_active();
     let live: bool = slot == book.live.get();
     if active {
@@ -1564,12 +1728,16 @@ unsafe fn close_view(slot: i32) {
         remember_camera();
     }
     close_camera(slot);
+    if !entry.current(&view) {
+        return;
+    }
     if live {
         finish_interaction();
         clear_camera();
         book.live.set(-1i32);
     }
     release_view(slot);
+    std::mem::drop(updating);
     book.tabs.update(|mut tabs| {
         tabs.forget(slot);
         tabs
@@ -1636,27 +1804,16 @@ unsafe fn tile_views(mode: i32) {
 
 unsafe fn rename_view(slot: i32) {
     let book = BOOK.with(Rc::clone);
-    if (slot < 0 || slot >= VIEW_LIMIT - VIEW_FIRST || book.entries[slot as usize].get().kind == 0)
-    {
+    let Some(entry) = book.slot(slot) else { return };
+    let view = entry.get();
+    if view.kind == 0 {
         return;
     }
-    let v0: *mut View = book.entries[slot as usize].as_ptr();
-    let mut buf: [i8; 1024] = [0; 1024];
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        &raw mut (*v0).label as *mut u16,
-        -1i32,
-        &raw mut buf as *mut i8,
-        (size_of::<[i8; 1024]>() as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0)
-    {
+    let Ok(initial) = CString::new(String::from_utf16_lossy(caption_units(&view.label))) else {
         return;
-    }
-    let data: *mut Json = node(OBJECT);
-    setstr(data, c"name".as_ptr().cast_mut(), &raw mut buf as *mut i8);
+    };
+    let mut data = crate::json::Owned::empty_object();
+    data.edit().set_text(c"name", &initial);
     let mut f: [Setting; 2] = [
         Setting {
             page: wide_ptr!("General"),
@@ -1679,71 +1836,48 @@ unsafe fn rename_view(slot: i32) {
     ];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Rename View"),
-        target: data,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
+        target: data.as_mut_ptr(),
+        fields: f.as_mut_ptr(),
+        count: f.len() as i32,
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        wide(
-            &raw mut (*v0).label as *mut u16,
-            ((size_of::<[u16; 180]>() / size_of::<u16>()) as i32),
-            text(data, c"name".as_ptr().cast_mut()),
-        );
-        view_sync();
-        update_ui();
+    if inspect_settings(&mut ui) {
+        let mut label = [0; 180];
+        write_wide(&mut label, data.view().text(c"name"));
+        if entry.set_label(&view, label) {
+            view_sync();
+            update_ui();
+        }
     }
-    drop(data);
 }
 
 unsafe fn show_all() {
     let book = BOOK.with(Rc::clone);
-    let rows: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < book.tabs.get().n {
-            {
-                let mut label: [u16; 384] = [0; 384];
-                let mut buf: [i8; 1536] = [0; 1536];
-                if (WideCharToMultiByte(
-                    65001u32,
-                    0u32,
-                    view_label(
-                        book.tabs.get().order[i as usize],
-                        &raw mut label as *mut u16,
-                    ),
-                    -1i32,
-                    &raw mut buf as *mut i8,
-                    (size_of::<[i8; 1536]>() as i32),
-                    null_mut::<i8>(),
-                    null_mut::<i32>(),
-                ) == 0)
-                {
-                    buf[0] = 0 as i8;
-                }
-                list_row(
-                    rows,
-                    &raw mut buf as *mut i8,
-                    if i == current_index() {
-                        c"Active view.".as_ptr().cast_mut()
-                    } else {
-                        c"Switch to this view.".as_ptr().cast_mut()
-                    },
-                );
-            }
-            i += 1;
-        }
+    let choices = book.choices();
+    let rows = node(ARRAY);
+    let selected = current_index();
+    for (i, (slot, _)) in choices.iter().enumerate() {
+        let label = view_label(*slot);
+        let text = CString::new(String::from_utf16_lossy(&label)).unwrap_or_default();
+        let hint = if i as i32 == selected {
+            c"Active view."
+        } else {
+            c"Switch to this view."
+        };
+        list_row(rows, text.as_ptr().cast_mut(), hint.as_ptr().cast_mut());
     }
-    let n: i32 = choose_item(
-        null_mut::<c_void>(),
+    let index = choose_item(
+        null_mut(),
         wide_ptr!("Windows"),
         rows,
-        current_index(),
+        selected,
         wide_ptr!("Activate"),
     );
     drop(rows);
-    if n >= 0 {
-        view_select(n);
+    if let Some((slot, view)) = choices.get(index as usize) {
+        if book.slot(*slot).is_some_and(|entry| entry.current(view)) {
+            change_view(*slot);
+        }
     }
 }
 
@@ -1796,27 +1930,22 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                 tile_views(cmd);
             }
             VIEW_TAB_PICKER => {
-                let menu: *mut c_void = CreatePopupMenu();
-                {
-                    let mut i: i32 = 0;
-                    while i < book.tabs.get().n {
-                        {
-                            let mut name: [u16; 576] = [0; 576];
-                            let mut escaped: [u16; 1152] = [0; 1152];
-                            window_caption(
-                                book.tabs.get().order[i as usize],
-                                &raw mut name as *mut u16,
-                            );
-                            write_menu_label(&mut escaped, &name);
-                            AppendMenuW(
-                                menu,
-                                (0 | (if i == current_index() { 8 } else { 0 })) as u32,
-                                (VIEW_FIRST + i) as u64,
-                                &raw mut escaped as *mut u16,
-                            );
-                        }
-                        i += 1;
-                    }
+                let menu = CreatePopupMenu();
+                if menu.is_null() {
+                    return true;
+                }
+                let choices = book.choices();
+                for (i, (slot, _)) in choices.iter().enumerate() {
+                    let mut name = [0; 576];
+                    let mut escaped = [0; 1152];
+                    window_caption(*slot, &mut name);
+                    write_menu_label(&mut escaped, &name);
+                    AppendMenuW(
+                        menu,
+                        if *slot == view_active() { 8 } else { 0 },
+                        (VIEW_FIRST + i as i32) as u64,
+                        escaped.as_mut_ptr(),
+                    );
                 }
                 let mut area: tagRECT = tagRECT::default();
                 GetWindowRect(app().view_list.get(), &raw mut area);
@@ -1828,8 +1957,13 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                     app().main.get(),
                 );
                 DestroyMenu(menu);
-                if selected >= VIEW_FIRST && selected < VIEW_LIMIT {
-                    view_select(selected - VIEW_FIRST);
+                if let Some((slot, view)) = selected
+                    .checked_sub(VIEW_FIRST)
+                    .and_then(|index| choices.get(index as usize))
+                {
+                    if book.slot(*slot).is_some_and(|entry| entry.current(view)) {
+                        change_view(*slot);
+                    }
                 }
                 break 'cases1;
             }
@@ -2027,10 +2161,9 @@ pub unsafe extern "C" fn view_menu(m: *mut c_void, first: i32) {
         let mut i: i32 = 0;
         while i < book.tabs.get().n && i < 8 {
             {
-                let mut label: [u16; 384] = [0; 384];
                 let mut title: [u16; 784] = [0; 784];
                 title[..5].copy_from_slice(&[38, u16::from(b'1') + i as u16, 32, 32, 32]);
-                view_label(book.tabs.get().order[i as usize], label.as_mut_ptr());
+                let label = view_label(book.tabs.get().order[i as usize]);
                 write_menu_label(&mut title[5..], &label);
                 menu_line(
                     m,
@@ -2368,7 +2501,7 @@ pub unsafe extern "C" fn views_init() {
 // A scrollable host keeps every control reachable in a small tile. The dialog
 // itself expands with the host when there is more than the minimum space.
 
-unsafe fn size_workspace(entry: &Cell<View>) {
+unsafe fn size_workspace(entry: &ViewSlot) {
     if entry.get().editor.is_null()
         || (entry.get().resizing as i32) != 0
         || entry.get().minimum.cx == 0
@@ -2494,7 +2627,7 @@ pub unsafe extern "C" fn workspace_focus(field: *mut c_void) {
     }
 }
 
-unsafe fn scroll_workspace(entry: &Cell<View>, bar: i32, cmd: i32, lines: i32) {
+unsafe fn scroll_workspace(entry: &ViewSlot, bar: i32, cmd: i32, lines: i32) {
     let mut si: tagSCROLLINFO = tagSCROLLINFO {
         cbSize: (size_of::<tagSCROLLINFO>() as u32),
         fMask: (((1 | 2) | 4) | 16) as u32,
@@ -2601,7 +2734,7 @@ fn find_workspace(kind: i32, editor: *mut c_void) -> i32 {
     let book = BOOK.with(Rc::clone);
     let tabs = book.tabs.get();
     for &slot in &tabs.order[..tabs.len().unwrap_or(0)] {
-        let Some(entry) = book.entries.get(slot as usize).map(Cell::get) else {
+        let Some(entry) = book.entries.get(slot as usize).map(ViewSlot::get) else {
             continue;
         };
         if !entry.editor.is_null()
@@ -2637,15 +2770,15 @@ pub extern "C" fn workspace_active() -> *mut c_void {
 #[no_mangle]
 pub unsafe extern "C" fn workspace_label(editor: *mut c_void, name: *mut i8) {
     let book = BOOK.with(Rc::clone);
-    let slot: i32 = find_workspace(0, editor);
-    if slot < 0 {
+    let Some(entry) = book.slot(find_workspace(0, editor)) else {
+        return;
+    };
+    let view = entry.get();
+    let mut label = [0; 180];
+    wide_source(&mut label, name);
+    if !entry.set_label(&view, label) {
         return;
     }
-    wide(
-        (*book.entries[slot as usize].as_ptr()).label.as_mut_ptr(),
-        ((size_of::<[u16; 180]>() / size_of::<u16>()) as i32),
-        name,
-    );
     view_sync();
     update_ui();
 }
@@ -2896,4 +3029,94 @@ pub unsafe extern "C" fn workspace_input(msg: *mut tagMSG) -> bool {
         }
     }
     return false;
+}
+
+#[test]
+fn closing_a_view_preserves_active_readers_and_invalidates_old_edits() {
+    let book = Windows::default();
+    assert!(book.slot(-1).is_none());
+    assert!(book.slot(VIEW_LIMIT - VIEW_FIRST).is_none());
+    let slot = book.slot(1).unwrap();
+    let source = crate::json::Owned::from_bytes(br#"{"id":"k","name":"Library"}"#).unwrap();
+    slot.set(View {
+        kind: ISO_VIEW,
+        pose: CameraPose::snapshot(source.view()),
+        ..View::default()
+    });
+    std::mem::drop(source);
+    let old = slot.get();
+    let pose = old.pose.clone();
+    let weak = Rc::downgrade(pose.0.as_ref().unwrap());
+    slot.update(|mut view| {
+        slot.take();
+        slot.set(View {
+            kind: WALK_VIEW,
+            ..View::default()
+        });
+        view.moved = true;
+        view
+    });
+    assert!(!slot.current(&old));
+    assert!(!slot.set_label(&old, [44; 180]));
+    assert_eq!(slot.get().label[0], 0);
+    assert_eq!(slot.get().kind, WALK_VIEW);
+    assert!(!slot.get().moved);
+    assert_eq!(pose.view().text(c"name"), c"Library");
+    std::mem::drop(old);
+    assert!(weak.upgrade().is_some());
+    std::mem::drop(pose);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn tab_picker_tracks_the_same_view_across_reordering() {
+    let book = Windows::default();
+    let mut tabs = TabOrder::default();
+    tabs.touch(0);
+    tabs.touch(1);
+    tabs.touch(2);
+    book.tabs.set(tabs);
+    let choices = book.choices();
+    assert!(tabs.reorder(2, 1));
+    book.tabs.set(tabs);
+    let (slot, old) = &choices[1];
+    assert_eq!(*slot, 1);
+    assert_ne!(book.choices()[1].0, *slot);
+    let current = book.slot(*slot).unwrap();
+    assert!(current.current(old));
+    current.take();
+    assert!(!current.current(old));
+}
+
+#[test]
+fn camera_save_copies_only_pose_fields_and_leaves_the_tab_name_alone() {
+    let mut target =
+        crate::json::Owned::from_bytes(br#"{"name":"Kitchen","fov":10,"extra":5,"fit":true}"#)
+            .unwrap();
+    {
+        let source = crate::json::Owned::from_bytes(
+            br#"{"name":"Other","fov":55,"extra":0,"position":{"x":9},"view":"overview"}"#,
+        )
+        .unwrap();
+        save_camera_fields(target.edit(), source.view());
+    }
+    let saved = target.view();
+    assert_eq!(saved.num(c"fov"), 55.);
+    assert_eq!(saved.text(c"name"), c"Kitchen");
+    assert!(saved.flag(c"fit"));
+    assert_eq!(saved.num(c"extra"), 5.);
+    assert_eq!(saved.field(c"position").num(c"x"), 9.);
+    let mut view = View {
+        kind: ISO_VIEW,
+        ..View::default()
+    };
+    assert_eq!(
+        String::from_utf16(&caption(&view, saved, PlanRef::empty())).unwrap(),
+        "Perspective Full Overview: Kitchen"
+    );
+    write_wide(&mut view.label, c"Custom");
+    assert_eq!(
+        String::from_utf16(&caption(&view, saved, PlanRef::empty())).unwrap(),
+        "Perspective Full Overview: Custom"
+    );
 }

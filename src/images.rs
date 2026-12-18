@@ -191,7 +191,8 @@ pub unsafe extern "C" fn camera_picture(
 impl Picture {
     unsafe fn camera(size: ImageLayout) -> Option<Self> {
         let old = app().view.get();
-        let mut automatic = null_mut();
+        let recent = recent_camera();
+        let mut automatic = None;
         let mut pose = null_mut();
         if old == PLAN_VIEW {
             if app().tiled.get()
@@ -200,10 +201,10 @@ impl Picture {
             {
                 app().view.set(app().tiled_view.get());
             } else {
-                pose = recent_camera_pose();
+                pose = recent.as_ptr();
                 if pose.is_null() {
-                    automatic = node(OBJECT);
-                    pose = automatic;
+                    let camera = automatic.insert(crate::json::Owned::empty_object());
+                    pose = camera.as_mut_ptr();
                     capture_camera(pose);
                     camera_look(plan(), pose);
                 }
@@ -211,7 +212,7 @@ impl Picture {
         }
         let image = camera_image(size.width, size.height, pose, true);
         app().view.set(old);
-        drop(automatic);
+        std::mem::drop(automatic);
         let mut bitmap = image?;
         // SAFETY: the offscreen context and drawing DC were released.
         if !top_down(unsafe { bitmap.pixels_mut()? }, size.width, size.height) {

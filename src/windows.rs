@@ -1381,10 +1381,9 @@ pub unsafe extern "C" fn update_ui() {
     SELECTION_LAYER.set(selection_layer());
     let before: bool = app().sync.get();
     app().sync.set(true);
-    let mut title: [u16; 1024] = [0; 1024];
     view_sync();
-    view_title(&raw mut title as *mut u16);
-    SetWindowTextW(app().main.get(), &raw mut title as *mut u16);
+    let mut title = desktop_title();
+    SetWindowTextW(app().main.get(), title.as_mut_ptr());
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
     let mut commands: [i32; 9] = [
         UNDO,

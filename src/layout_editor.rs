@@ -3185,7 +3185,12 @@ unsafe fn view_choices(rows: *mut Json, elevation: bool, insert: bool) {
     }
 }
 
-unsafe fn view_source(cmd: i32, options: *mut Json, current: *mut Json) -> *mut Json {
+unsafe fn view_source(
+    cmd: i32,
+    options: *mut Json,
+    current: *mut Json,
+    recent: &CameraPose,
+) -> *mut Json {
     if cmd == LY_PLAN {
         return find_id(
             get(plan(), c"levels".as_ptr().cast_mut()),
@@ -3203,7 +3208,7 @@ unsafe fn view_source(cmd: i32, options: *mut Json, current: *mut Json) -> *mut 
         return if !current.is_null() {
             current
         } else {
-            recent_camera_pose()
+            recent.as_ptr()
         };
     }
     return null_mut::<Json>();
@@ -3603,7 +3608,8 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
             kind = LY_ELEVATION;
         }
         let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-        let source: *mut Json = view_source(kind, options, current);
+        let recent = recent_camera();
+        let source = view_source(kind, options, current, &recent);
         let add: bool = is(
             options,
             c"page".as_ptr().cast_mut(),
@@ -3875,8 +3881,9 @@ unsafe fn change_drawing_view(o: *mut Json, key: *mut i8, fit: bool) {
     let captured: bool = strcmp(key, c"captured".as_ptr().cast_mut()) == 0;
     let cameras: *mut Json = get(plan(), c"cameras".as_ptr().cast_mut());
     let old: *mut Json = find_id(cameras, text(o, c"cameraId".as_ptr().cast_mut()));
-    let source: *mut Json = (if (current as i32) != 0 {
-        recent_camera_pose()
+    let recent = recent_camera();
+    let source: *mut Json = (if current {
+        recent.as_ptr()
     } else {
         (if strncmp(key, c"cam:".as_ptr().cast_mut(), 4usize) == 0 {
             at(cameras, atoi(key.offset(4isize)))

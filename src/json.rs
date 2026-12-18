@@ -353,6 +353,10 @@ impl<'a> Node<'a> {
 pub(crate) struct PlanRef<'a>(Option<Node<'a>>);
 
 impl<'a> PlanRef<'a> {
+    pub(crate) const fn empty() -> Self {
+        Self(None)
+    }
+
     /// Snapshot the complete tree without borrowing storage from the source.
     pub(crate) fn duplicate(self) -> Option<Owned> {
         self.0.map(Node::duplicate)
@@ -543,6 +547,12 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
+    pub(crate) fn copy_field(&mut self, source: PlanRef<'_>, name: &CStr) {
+        if let Some(value) = source.field(name).duplicate() {
+            self.replace(name, value);
+        }
+    }
+
     pub(crate) fn set_number(&mut self, name: &CStr, value: f64) {
         self.replace(name, Owned::number(value));
     }
@@ -689,6 +699,12 @@ impl Owned {
     // Borrow the allocation for legacy mutation. Callers must not free or
     // reparent the root, or modify it while a PlanRef is in use.
     pub(crate) fn as_mut_ptr(&mut self) -> Tree {
+        self.0.as_ptr()
+    }
+
+    /// Borrow the root for a read-only native call. The pointer expires
+    /// when the owner is dropped and must not be used to mutate the tree.
+    pub(crate) fn as_ptr(&self) -> *const Json {
         self.0.as_ptr()
     }
 
