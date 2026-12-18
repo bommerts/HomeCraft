@@ -239,15 +239,52 @@ impl Drop for PaintSession {
     }
 }
 
-struct MemoryDc(NonNull<c_void>);
+/// Restore the caller's mapping, clipping region and selected objects
+/// even when drawing fails partway through a page.
+#[must_use]
+pub(crate) struct SavedDc {
+    handle: NonNull<c_void>,
+    level: i32,
+}
+
+impl SavedDc {
+    /// # Safety
+    /// Keep this DC alive on its drawing thread, and balance any other
+    /// save/restore calls inside this scope before dropping the guard.
+    pub(crate) unsafe fn save(dc: *mut c_void) -> Option<Self> {
+        let handle = NonNull::new(dc)?;
+        // SAFETY: the caller lends a live DC to this guard.
+        let level = unsafe { SaveDC(dc) };
+        if level == 0 {
+            return None;
+        }
+        Some(Self { handle, level })
+    }
+}
+
+impl Drop for SavedDc {
+    fn drop(&mut self) {
+        // SAFETY: this is the same thread and the same saved DC level.
+        unsafe {
+            RestoreDC(self.handle.as_ptr(), self.level);
+        }
+    }
+}
+
+pub(crate) struct MemoryDc(NonNull<c_void>);
 
 impl MemoryDc {
+    pub(crate) fn screen() -> Option<Self> {
+        // SAFETY: null asks for a display-compatible memory DC.
+        unsafe { Self::create(null_mut()) }
+    }
+
     unsafe fn create(reference: *mut c_void) -> Option<Self> {
         // SAFETY: the caller supplies a live DC or null for the screen.
         NonNull::new(unsafe { CreateCompatibleDC(reference) }).map(Self)
     }
 
-    fn raw(&self) -> *mut c_void {
+    pub(crate) fn raw(&self) -> *mut c_void {
         self.0.as_ptr()
     }
 }

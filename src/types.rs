@@ -970,8 +970,13 @@ pub type SketchDone = unsafe extern "C" fn(*mut Json);
 pub type InspectChange = unsafe extern "C" fn(*mut c_void, *mut Json, *mut c_void);
 pub type InspectDiagram = unsafe extern "C" fn(*mut c_void, tagRECT, *mut Json, *mut c_void);
 pub type DialogProc = unsafe extern "C" fn(*mut c_void, u32, u64, i64) -> i64;
-pub type RecordWriter =
-    unsafe extern "C" fn(*mut c_void, *mut tagHANDLETABLE, *mut tagENHMETARECORD, i32, i64) -> i32;
+pub type RecordWriter = unsafe extern "system" fn(
+    *mut c_void,
+    *mut tagHANDLETABLE,
+    *mut tagENHMETARECORD,
+    i32,
+    i64,
+) -> i32;
 pub type WallPreview = unsafe extern "C" fn(*mut c_void, *mut Json, V, V, bool);
 #[repr(C)]
 #[derive(Copy, Clone, Default)]

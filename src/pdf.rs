@@ -2003,7 +2003,7 @@ unsafe fn translate_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool 
     return true;
 }
 
-unsafe extern "C" fn write_record(
+unsafe extern "system" fn write_record(
     dc: *mut c_void,
     table: *mut tagHANDLETABLE,
     rec: *mut tagENHMETARECORD,

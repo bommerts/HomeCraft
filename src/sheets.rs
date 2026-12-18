@@ -1817,11 +1817,10 @@ unsafe fn compose_page(
     output: bool,
 ) -> bool {
     let b: PaperFrame = sheet_frame(layout, s);
-    let saved: i32 = SaveDC(dc);
-    if (saved == 0) {
+    let Some(_saved) = SavedDc::save(dc) else {
         return false;
-    }
-    IntersectClipRect(dc, (area).left, (area).top, (area).right, (area).bottom);
+    };
+    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
     FillRect(dc, (&raw mut area), GetStockObject(0));
     SetMapMode(dc, 8);
     SetWindowExtEx(dc, dots((b).w), dots((b).h), null_mut::<tagSIZE>());
@@ -1892,8 +1891,7 @@ unsafe fn compose_page(
         InflateRect((&raw mut r), 6, 6);
         border(dc, r);
     }
-    RestoreDC(dc, saved);
-    return ok;
+    ok
 }
 
 #[no_mangle]
@@ -1941,100 +1939,122 @@ pub extern "C" fn output_color(style: SheetStyle, c: u32, fill: bool) -> u32 {
         | (((level as u8) as u32) << 16));
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Output {
-    pub style: SheetStyle,
-    pub writer: Option<RecordWriter>,
-    pub context: *mut c_void,
+/// EMR records consist of a type and total byte count followed by DWORDs.
+/// Only the system callback can attest to the allocation behind nSize.
+/// # Safety
+/// Windows must supply the entire initialized record for this callback.
+unsafe fn with_record<R>(
+    rec: *const tagENHMETARECORD,
+    read: impl FnOnce(&[u32]) -> R,
+) -> Option<R> {
+    if rec.is_null() {
+        return None;
+    }
+    // SAFETY: both DWORDs in the fixed EMR header are always available.
+    let size = unsafe { (*rec).nSize } as usize;
+    if size < size_of::<tagEMR>() || size % 4 != 0 || size > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: records from EnumEnhMetaFile are DWORD-aligned and live
+    // through the callback. The view never outlives its source.
+    Some(read(unsafe {
+        std::slice::from_raw_parts(rec.cast(), size / 4)
+    }))
 }
-unsafe extern "C" fn restyle(
+
+/// Restyle a private copy only for records containing vector colors.
+/// Other records, including arbitrarily large photos, pass through unchanged.
+fn restyled(
+    words: &[u32],
+    style: SheetStyle,
+    printing: bool,
+    copy: &mut [u32; 256],
+) -> Option<bool> {
+    let (&kind, &size) = (words.first()?, words.get(1)?);
+    if size as usize != std::mem::size_of_val(words) {
+        return None;
+    }
+    let min = match kind {
+        38 => size_of::<tagEMRCREATEPEN>() / 4,
+        95 => (offset_of!(tagEMREXTCREATEPEN, elp) + offset_of!(tagEXTLOGPEN32, elpStyleEntry)) / 4,
+        39 => size_of::<tagEMRCREATEBRUSHINDIRECT>() / 4,
+        24 | 25 | 37 => 3,
+        _ => return Some(false),
+    };
+    if words.len() < min {
+        return None;
+    }
+    let data = copy.get_mut(..words.len())?;
+    data.copy_from_slice(words);
+    match kind {
+        38 => {
+            let pen = offset_of!(tagEMRCREATEPEN, lopn) / 4;
+            data[pen + 3] = output_color(style, data[pen + 3], false);
+            if style.fine && printing {
+                data[pen + 1] = 0;
+            }
+        }
+        95 => {
+            let pen = offset_of!(tagEMREXTCREATEPEN, elp) / 4;
+            if data[pen + 5] as usize > data.len() - min {
+                return None;
+            }
+            data[pen + 3] = output_color(style, data[pen + 3], false);
+            if style.fine && printing {
+                data[pen + 1] = 1;
+            }
+        }
+        39 => {
+            let brush = offset_of!(tagEMRCREATEBRUSHINDIRECT, lb) / 4;
+            data[brush + 1] = output_color(style, data[brush + 1], true);
+        }
+        24 | 25 => data[2] = output_color(style, data[2], kind == 25),
+        37 if style.color == PRINT_BW && matches!(data[2], 0x80000001..=0x80000003) => {
+            data[2] = if data[2] == 0x80000003 {
+                0x80000004
+            } else {
+                0x80000000
+            };
+        }
+        _ => {}
+    }
+    Some(true)
+}
+
+#[derive(Clone, Copy)]
+struct Output {
+    style: SheetStyle,
+    writer: Option<RecordWriter>,
+    context: *mut c_void,
+}
+
+unsafe extern "system" fn restyle(
     dc: *mut c_void,
     objects: *mut tagHANDLETABLE,
-    mut rec: *mut tagENHMETARECORD,
-    count0: i32,
+    rec: *mut tagENHMETARECORD,
+    count: i32,
     user: i64,
 ) -> i32 {
-    let out: *mut Output = (user as *mut Output);
-    let style: SheetStyle = (*out).style;
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    union SheetsRecord716 {
-        pub align: [u32; 256],
-        pub rec: tagENHMETARECORD,
+    // SAFETY: output_records keeps the immutable description live for this
+    // synchronous call. No reference to the native record crosses a writer.
+    let out = unsafe { *(user as *const Output) };
+    let mut copy = [0; 256];
+    let result = unsafe {
+        with_record(rec, |words| {
+            restyled(words, out.style, out.writer.is_none(), &mut copy)
+        })
+    };
+    let selected = match result.flatten() {
+        Some(true) => copy.as_mut_ptr().cast(),
+        Some(false) => rec,
+        None => return 0,
+    };
+    // SAFETY: either the original record or an aligned complete copy lives
+    // until this call returns. Neither consumer may retain the record.
+    match out.writer {
+        Some(writer) => unsafe { writer(dc, objects, selected, count, out.context as i64) },
+        None => unsafe { PlayEnhMetaFileRecord(dc, objects, selected, count as u32) },
     }
-    let mut data: SheetsRecord716 = zeroed::<SheetsRecord716>();
-    'cases1: {
-        match (*rec).iType {
-            38 | 95 | 39 | 24 | 25 | 37 => {
-                if (((*rec).nSize as usize) > size_of::<SheetsRecord716>()) {
-                    return 0;
-                }
-                memcpy(
-                    ((&raw mut data) as *mut c_void),
-                    (rec as *mut c_void),
-                    ((*rec).nSize as usize),
-                );
-                rec = (&raw mut (data).rec);
-            }
-            _ => {}
-        }
-    }
-    'cases2: {
-        match (*rec).iType {
-            38 => {
-                let pen: *mut tagLOGPEN =
-                    (&raw mut (*((&raw mut data) as *mut tagEMRCREATEPEN)).lopn);
-                (*pen).lopnColor = output_color(style, (*pen).lopnColor, false);
-                if ((((style).fine as i32) != 0) && (*out).writer.is_none()) {
-                    ((*pen).lopnWidth).x = 0;
-                }
-                break 'cases2;
-            }
-            95 => {
-                let pen: *mut tagEXTLOGPEN32 =
-                    (&raw mut (*((&raw mut data) as *mut tagEMREXTCREATEPEN)).elp);
-                (*pen).elpColor = output_color(style, (*pen).elpColor, false);
-                if ((((style).fine as i32) != 0) && (*out).writer.is_none()) {
-                    (*pen).elpWidth = (1u32);
-                }
-                break 'cases2;
-            }
-            39 => {
-                let br: *mut tagLOGBRUSH32 =
-                    (&raw mut (*((&raw mut data) as *mut tagEMRCREATEBRUSHINDIRECT)).lb);
-                (*br).lbColor = output_color(style, (*br).lbColor, true);
-                break 'cases2;
-            }
-            24 | 25 => {
-                (*((&raw mut ((data).rec).dParm) as *mut u32).offset(0isize)) = output_color(
-                    style,
-                    (*((&raw mut ((data).rec).dParm) as *mut u32).offset(0isize)),
-                    ((*rec).iType == (25u32)),
-                );
-            }
-            37 => {
-                if (((style).color == PRINT_BW)
-                    && (((*((&raw mut ((data).rec).dParm) as *mut u32).offset(0isize))
-                        & 2147483648u32)
-                        != 0))
-                {
-                    let stock: u32 = ((*((&raw mut ((data).rec).dParm) as *mut u32)
-                        .offset(0isize))
-                        & 2147483647u32);
-                    if (((stock == (1u32)) || (stock == (2u32))) || (stock == (3u32))) {
-                        (*((&raw mut ((data).rec).dParm) as *mut u32).offset(0isize)) =
-                            (2147483648u32 | ((if (stock == (3u32)) { 4 } else { 0 }) as u32));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(writer) = (*out).writer {
-        return writer(dc, objects, rec, count0, ((*out).context as i64));
-    }
-    return PlayEnhMetaFileRecord(dc, objects, rec, (count0 as u32));
 }
 
 #[no_mangle]
@@ -2061,56 +2081,212 @@ pub unsafe extern "C" fn output_records(
     return (EnumEnhMetaFile(dc, emf, restyle, ((&raw mut out) as *mut c_void), area) != 0);
 }
 
+struct Recording(std::ptr::NonNull<c_void>);
+
+impl Recording {
+    fn new() -> Option<Self> {
+        // SAFETY: all optional inputs are null for an in-memory recording.
+        let dc = unsafe { CreateEnhMetaFileW(null_mut(), null_mut(), null_mut(), null_mut()) };
+        std::ptr::NonNull::new(dc).map(Self)
+    }
+
+    fn finish(self) -> Option<SheetMetafile> {
+        let dc = std::mem::ManuallyDrop::new(self).0;
+        // SAFETY: consumes the recording DC exactly once, even on failure.
+        std::ptr::NonNull::new(unsafe { CloseEnhMetaFile(dc.as_ptr()) }).map(SheetMetafile)
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        // SAFETY: a partially drawn page needs both close and delete.
+        if let Some(emf) = std::ptr::NonNull::new(unsafe { CloseEnhMetaFile(self.0.as_ptr()) }) {
+            let _discard = SheetMetafile(emf);
+        }
+    }
+}
+
+pub(crate) struct SheetMetafile(std::ptr::NonNull<c_void>);
+
+impl Drop for SheetMetafile {
+    fn drop(&mut self) {
+        // SAFETY: only a successful CloseEnhMetaFile creates this owner.
+        unsafe {
+            DeleteEnhMetaFile(self.0.as_ptr());
+        }
+    }
+}
+
+struct RecordVisitor<'a> {
+    write: std::cell::RefCell<&'a mut dyn FnMut(&[u32]) -> bool>,
+    failed: std::cell::Cell<bool>,
+}
+
+impl RecordVisitor<'_> {
+    fn accept(&self, words: &[u32]) -> bool {
+        if self.failed.get() {
+            return false;
+        }
+        // A nested callback must not obtain a second mutable page writer.
+        if !self
+            .write
+            .try_borrow_mut()
+            .is_ok_and(|mut visit| visit(words))
+        {
+            self.failed.set(true);
+        }
+        !self.failed.get()
+    }
+}
+
+unsafe extern "system" fn visit_record(
+    _: *mut c_void,
+    _: *mut tagHANDLETABLE,
+    rec: *mut tagENHMETARECORD,
+    _: i32,
+    user: i64,
+) -> i32 {
+    // SAFETY: visit lends the callback synchronously on this thread. The
+    // borrowed DWORDs cannot escape the individual visitor invocation.
+    let visitor = unsafe { &*(user as *const RecordVisitor<'_>) };
+    let Some(ok) = (unsafe { with_record(rec, |words| visitor.accept(words)) }) else {
+        visitor.failed.set(true);
+        return 0;
+    };
+    i32::from(ok)
+}
+
+impl SheetMetafile {
+    /// # Safety
+    /// The editor thread must keep this layout, sheet and the drawing live
+    /// during composition. The finished metafile owns all recorded marks.
+    pub(crate) unsafe fn record(
+        layout: *mut Json,
+        sheet: *mut Json,
+        area: tagRECT,
+    ) -> Option<Self> {
+        let _busy = EditorGuard::enter();
+        let dc = Recording::new()?;
+        // SAFETY: the new recording remains open through composition.
+        if !unsafe { draw_page(dc.0.as_ptr(), layout, sheet, area, null_mut()) } {
+            return None;
+        }
+        dc.finish()
+    }
+
+    pub(crate) fn header(&self) -> Option<tagENHMETAHEADER> {
+        let mut header = tagENHMETAHEADER::default();
+        // SAFETY: the handle is live and size is exactly the output capacity.
+        let n = unsafe {
+            GetEnhMetaFileHeader(
+                self.0.as_ptr(),
+                size_of::<tagENHMETAHEADER>() as u32,
+                &mut header,
+            )
+        };
+        (n != 0 && header.nBytes <= 128 * 1024 * 1024).then_some(header)
+    }
+
+    pub(crate) fn visit(&self, style: SheetStyle, mut write: impl FnMut(&[u32]) -> bool) -> bool {
+        let visitor = RecordVisitor {
+            write: std::cell::RefCell::new(&mut write),
+            failed: std::cell::Cell::new(false),
+        };
+        // SAFETY: output_records invokes visit_record synchronously and
+        // never retains its context. With a writer the DC and area may be null.
+        let ok = unsafe {
+            output_records(
+                null_mut(),
+                self.0.as_ptr(),
+                null_mut(),
+                style,
+                Some(visit_record),
+                (&raw const visitor).cast_mut().cast(),
+            )
+        };
+        ok && !visitor.failed.get()
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn draw_output(
     dc: *mut c_void,
     layout: *mut Json,
-    s: *mut Json,
+    sheet: *mut Json,
     mut area: tagRECT,
     style: SheetStyle,
 ) -> bool {
-    if (((style).color == 0) && !(style).fine) {
-        return draw_page(dc, layout, s, area, null_mut::<Json>());
+    if style.color == PRINT_COLOR && !style.fine {
+        return draw_page(dc, layout, sheet, area, null_mut());
     }
-    let b: PaperFrame = sheet_frame(layout, s);
-    let recording: *mut c_void = CreateEnhMetaFileW(
-        null_mut::<c_void>(),
-        null_mut::<u16>(),
-        null_mut::<tagRECT>(),
-        null_mut::<u16>(),
-    );
-    if (recording).is_null() {
+    let frame = sheet_frame(layout, sheet);
+    let bounds = tagRECT {
+        left: 0,
+        top: 0,
+        right: dots(frame.w),
+        bottom: dots(frame.h),
+    };
+    let Some(emf) = SheetMetafile::record(layout, sheet, bounds) else {
         return false;
-    }
-    let valid: bool = draw_page(
-        recording,
-        layout,
-        s,
-        tagRECT {
-            left: 0,
-            top: 0,
-            right: dots((b).w),
-            bottom: dots((b).h),
-        },
-        null_mut::<Json>(),
-    );
-    let emf: *mut c_void = CloseEnhMetaFile(recording);
-    if (emf).is_null() {
+    };
+    let Some(_saved) = SavedDc::save(dc) else {
         return false;
+    };
+    emf.header().is_some() && output_records(dc, emf.0.as_ptr(), &mut area, style, None, null_mut())
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    #[test]
+    fn short_records_and_unavailable_pen_entries_are_rejected() {
+        let mut scratch = [0; 256];
+        let style = SheetStyle::default();
+        for kind in [24, 25, 37, 38, 39, 95] {
+            assert_eq!(restyled(&[kind, 8], style, false, &mut scratch), None);
+        }
+        let mut ext = [0; 13];
+        ext[0] = 95;
+        ext[1] = 52;
+        ext[12] = 1;
+        assert_eq!(restyled(&ext, style, false, &mut scratch), None);
+        ext[12] = 0;
+        assert_eq!(restyled(&ext, style, false, &mut scratch), Some(true));
+        assert_eq!(restyled(&[25, 8, 1], style, false, &mut scratch), None);
     }
-    let mut head: tagENHMETAHEADER = tagENHMETAHEADER::default();
-    let saved: i32 = SaveDC(dc);
-    let ok: bool = ((((saved != 0)
-        && (GetEnhMetaFileHeader(emf, (size_of::<tagENHMETAHEADER>() as u32), (&raw mut head))
-            != 0))
-        && ((head).nBytes <= ((128u32 * 1024u32) * 1024u32)))
-        && ((output_records(dc, emf, (&raw mut area), style, None, null_mut::<c_void>()) as i32)
-            != 0));
-    if (saved != 0) {
-        RestoreDC(dc, saved);
+
+    #[test]
+    fn vector_styles_leave_images_and_original_records_untouched() {
+        let mut data = [0; 256];
+        let style = SheetStyle {
+            color: PRINT_BW,
+            fine: true,
+            ..Default::default()
+        };
+        let pen = [38, 28, 7, 0, 4, 0, 0x007f7f7f];
+        assert_eq!(restyled(&pen, style, true, &mut data), Some(true));
+        assert_eq!(&data[..7], &[38, 28, 7, 0, 0, 0, 0]);
+        assert_eq!(restyled(&pen, style, false, &mut data), Some(true));
+        assert_eq!(data[4], 4);
+        assert_eq!(pen[6], 0x007f7f7f);
+        let mut photo = [0; 1024];
+        photo[..2].copy_from_slice(&[81, 4096]);
+        assert_eq!(restyled(&photo, style, false, &mut data), Some(false));
     }
-    DeleteEnhMetaFile(emf);
-    return (((ok as i32) != 0) && ((valid as i32) != 0));
+
+    #[test]
+    fn busy_or_failed_writer_stays_stopped() {
+        let mut accept = |_: &[u32]| true;
+        let visitor = RecordVisitor {
+            write: std::cell::RefCell::new(&mut accept),
+            failed: std::cell::Cell::new(false),
+        };
+        let held = visitor.write.borrow_mut();
+        assert!(!visitor.accept(&[1, 8]));
+        std::mem::drop(held);
+        assert!(!visitor.accept(&[1, 8]));
+    }
 }
 
 /* Flow complete rows across the available columns, then onto adjacent
