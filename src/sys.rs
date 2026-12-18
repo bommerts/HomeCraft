@@ -2832,6 +2832,7 @@ unsafe extern "C" {
     pub fn GlobalAlloc(a0: u32, a1: usize) -> *mut c_void;
     pub fn GlobalFree(a0: *mut c_void) -> *mut c_void;
     pub fn GlobalLock(a0: *mut c_void) -> *mut c_void;
+    pub fn GlobalSize(a0: *mut c_void) -> usize;
     pub fn GlobalUnlock(a0: *mut c_void) -> i32;
     pub fn ImageList_Add(a0: *mut c_void, a1: *mut c_void, a2: *mut c_void) -> i32;
     pub fn ImageList_AddMasked(a0: *mut c_void, a1: *mut c_void, a2: u32) -> i32;
@@ -3447,6 +3448,10 @@ impl<T> Com<T> {
 
     pub(crate) fn ptr(&self) -> *mut T {
         self.0.as_ptr()
+    }
+
+    pub(crate) fn into_raw(self) -> *mut T {
+        std::mem::ManuallyDrop::new(self).ptr()
     }
 }
 

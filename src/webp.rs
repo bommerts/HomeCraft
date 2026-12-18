@@ -27,7 +27,7 @@ trait Output {
 }
 
 /// Strips of BGRA pixels, top down, four bytes each and without row padding.
-trait RowSource {
+pub(crate) trait RowSource {
     fn rows(&mut self, first: usize, count: usize) -> Option<&[u8]>;
 }
 
@@ -455,7 +455,8 @@ impl Output for NativeFile {
 }
 
 /// Rows from a C callback. Each strip is valid until the next one is read.
-struct NativeRows {
+pub(crate) struct NativeRows {
+    height: usize,
     read: PixelRows,
     context: *mut c_void,
     stride: usize,
@@ -466,35 +467,62 @@ impl NativeRows {
     /// For lines within the image, `read` must accept `context` and return null
     /// or `stride` initialized bytes for each line. They must not change until
     /// the next call.
-    unsafe fn new(read: PixelRows, context: *mut c_void, stride: usize) -> Self {
-        NativeRows {
+    pub(crate) unsafe fn new(
+        read: PixelRows,
+        context: *mut c_void,
+        w: i32,
+        h: i32,
+    ) -> Option<Self> {
+        if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
+            return None;
+        }
+        Some(Self {
             read,
             context,
-            stride,
-        }
+            stride: w as usize * 4,
+            height: h as usize,
+        })
     }
 }
 
 impl RowSource for NativeRows {
     fn rows(&mut self, first: usize, count: usize) -> Option<&[u8]> {
+        if count == 0 || first.checked_add(count)? > self.height {
+            return None;
+        }
+        let bytes = self.stride.checked_mul(count)?;
         // SAFETY: `new` sets the contract of the callback. The borrow of `self`
         // ends the slice before another call can replace the pixels.
         unsafe {
             let pixels = (self.read)(self.context, first as i32, count as i32);
-            (!pixels.is_null()).then(|| slice::from_raw_parts(pixels, self.stride * count))
+            (!pixels.is_null()).then(|| slice::from_raw_parts(pixels, bytes))
         }
     }
 }
 
-struct MemoryRows<'a> {
+pub(crate) struct MemoryRows<'a> {
     pixels: &'a [u8],
     stride: usize,
 }
 
+impl<'a> MemoryRows<'a> {
+    pub(crate) fn new(pixels: &'a [u8], w: i32, h: i32) -> Option<Self> {
+        if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
+            return None;
+        }
+        let stride = w as usize * 4;
+        (pixels.len() == stride * h as usize).then_some(Self { pixels, stride })
+    }
+}
+
 impl RowSource for MemoryRows<'_> {
     fn rows(&mut self, first: usize, count: usize) -> Option<&[u8]> {
-        self.pixels
-            .get(first * self.stride..(first + count) * self.stride)
+        if count == 0 {
+            return None;
+        }
+        let start = first.checked_mul(self.stride)?;
+        let end = first.checked_add(count)?.checked_mul(self.stride)?;
+        self.pixels.get(start..end)
     }
 }
 
@@ -504,13 +532,16 @@ fn valid_image(w: i32, h: i32, quality: i32) -> bool {
 
 /// # Safety
 /// `file` must be a valid stream. The image must satisfy `valid_image`.
-unsafe fn encode_native(
+pub(crate) unsafe fn encode_native(
     file: *mut c_void,
     source: &mut impl RowSource,
     w: i32,
     h: i32,
     quality: i32,
 ) -> bool {
+    if file.is_null() || !valid_image(w, h, quality) {
+        return false;
+    }
     let strip = image_strip(w, h) as usize;
     Image::new(source, w as usize, h as usize, strip, quality as u32)
         .is_some_and(|image| encode(&mut NativeFile::new(file), image))
@@ -531,7 +562,9 @@ pub unsafe extern "C" fn webp_rows(
     let Some(read) = read_rows else {
         return false;
     };
-    let mut rows = NativeRows::new(read, source, w as usize * 4);
+    let Some(mut rows) = NativeRows::new(read, source, w, h) else {
+        return false;
+    };
     encode_native(file, &mut rows, w, h, quality)
 }
 

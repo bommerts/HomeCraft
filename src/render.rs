@@ -282,7 +282,7 @@ struct Job {
     level: i32,
     strips: bool,
     denoising: bool,
-    path: Vec<u16>,
+    path: DrawingPath,
     inputs: SceneInputs,
     options: Owned,
     walk: Option<Owned>,
@@ -329,7 +329,7 @@ impl Job {
             level: app().level.get(),
             strips: false,
             denoising: false,
-            path: Vec::new(),
+            path: DrawingPath::default(),
             inputs: SceneInputs {
                 library: app().lib.get(),
                 view: app().view.get(),
@@ -1414,38 +1414,46 @@ fn denoise(job: &mut Job) {
 }
 
 // Two rows on each side let the denoiser use the same neighborhood at a
-// strip boundary. Ray directions and noise seeds stay in image coordinates.
+// strip boundary. The encoder only sees the requested output, never padding.
+struct TraceRows<'a>(&'a mut Job);
 
-/// # Safety
-/// `source` must be the Job that draw_sequence gave to save_image_rows. The
-/// result holds `lines` rows and stays valid until the next call.
-unsafe extern "C" fn trace_rows(source: *mut c_void, y: i32, lines: i32) -> *mut u8 {
-    let job = &mut *source.cast::<Job>();
-    if job.control.canceled() {
-        return null_mut();
+impl crate::webp::RowSource for TraceRows<'_> {
+    fn rows(&mut self, first: usize, count: usize) -> Option<&[u8]> {
+        let job = &mut *self.0;
+        let height = usize::try_from(job.data.set.height).ok()?;
+        let width = usize::try_from(job.data.set.width).ok()?;
+        let last = first.checked_add(count)?;
+        if job.control.canceled() || count == 0 || width == 0 || last > height {
+            return None;
+        }
+        let frame = &mut job.frame;
+        let pad = if frame.surfaces.is_some() { 2 } else { 0 };
+        let start = first.saturating_sub(pad);
+        let end = last.saturating_add(pad).min(height);
+        let rows = i32::try_from(end - start).ok()?;
+        if rows > frame.capacity_rows || (end - start).checked_mul(width)? > frame.pixels.len() {
+            return None;
+        }
+        frame.output_first = first as i32;
+        frame.output_end = last as i32;
+        frame.first_row = start as i32;
+        frame.rows = rows;
+        // SAFETY: draw_sequence constructs this reader only after collection.
+        // The scene is exclusively borrowed while its workers trace this strip.
+        unsafe {
+            render_frame(job);
+        }
+        denoise(job);
+        if job.control.canceled() {
+            return None;
+        }
+        let pixels = job
+            .frame
+            .pixels
+            .get((first - start) * width..(last - start) * width)?;
+        Some(bgra_bytes(pixels))
     }
-    let height = job.data.set.height;
-    let width = job.data.set.width as usize;
-    let frame = &mut job.frame;
-    let pad = if frame.surfaces.is_some() { 2 } else { 0 };
-    frame.output_first = y;
-    frame.output_end = y + lines;
-    frame.first_row = if y > pad { y - pad } else { 0 };
-    let end = y + lines + pad;
-    frame.rows = (if end > height { height } else { end }) - frame.first_row;
-    if frame.rows > frame.capacity_rows {
-        return null_mut();
-    }
-    let skipped = (y - frame.first_row) as usize * width;
-    render_frame(job);
-    denoise(job);
-    if job.control.canceled() {
-        return null_mut();
-    }
-    job.frame.pixels[skipped..].as_mut_ptr().cast()
 }
-
-/* Interpolate by distance along a centripetal Catmull-Rom curve. */
 
 fn aim(panorama: bool, pos: V3, target: V3, fov: f64, ortho: bool) -> Lens {
     let mut forward = diff(target, pos);
@@ -2110,7 +2118,7 @@ unsafe fn draw_sequence(job: &mut Job) -> bool {
     };
     let mut stream = if movie {
         let Some(encoder) = Encoder::open(
-            job.path.as_mut_ptr(),
+            job.path.as_ptr(),
             width,
             height,
             job.fps,
@@ -2190,19 +2198,12 @@ unsafe fn draw_sequence(job: &mut Job) -> bool {
             if job.control.canceled() {
                 return false;
             }
-            let path = job.path.as_mut_ptr();
-            let cancel = job.control.cancel.as_ptr();
-            // trace_rows is the only user of the job until this returns.
-            let source: *mut Job = job;
-            return save_image_rows(
-                path,
-                width,
-                height,
-                opt,
-                Some(trace_rows),
-                source.cast(),
-                cancel,
-            );
+            let Some(spec) = ImageSpec::new(width, height, job.options.view()) else {
+                return false;
+            };
+            let path = job.path.clone();
+            let control = Arc::clone(&job.control);
+            return save_strips(&path, spec, &mut TraceRows(job), || control.canceled());
         }
         render_frame(job);
         if let Some(encoder) = &mut stream {
@@ -2216,14 +2217,12 @@ unsafe fn draw_sequence(job: &mut Job) -> bool {
     if job.control.canceled() {
         return false;
     }
-    let mut out: FileOutput = zeroed::<FileOutput>();
-    let f: *mut c_void = begin_output(&raw mut out, job.path.as_mut_ptr());
-    if f.is_null() {
+    let Some(spec) = ImageSpec::new(width, height, job.options.view()) else {
         return false;
-    }
-    let written = encode_pixels(f, job.frame.pixels.as_mut_ptr().cast(), width, height, opt)
-        && !job.control.canceled();
-    end_output(&raw mut out, written)
+    };
+    save_pixels(&job.path, spec, &job.frame.pixels, || {
+        job.control.canceled()
+    })
 }
 
 /// The part of a live preview that the interface reads while its worker runs.
@@ -2558,7 +2557,13 @@ pub unsafe extern "C" fn save_live_preview(path: *mut u16, options: *mut Json) -
         let from = (image.width as usize, image.height as usize);
         resample(&front, from, &mut pixels, size);
     }
-    save_picture(path, pixels.as_mut_ptr().cast(), w, h, options)
+    let Some(path) = DrawingPath::from_native(path) else {
+        return false;
+    };
+    let Some(spec) = ImageSpec::new(w, h, PlanRef::from_raw(options)) else {
+        return false;
+    };
+    save_pixels(&path, spec, &pixels, || false)
 }
 
 #[no_mangle]
@@ -2797,8 +2802,7 @@ pub unsafe extern "C" fn render_media(
     };
     let mut job = Job::new(set, model, Owned::empty_object());
     job.fps = fps as i32;
-    job.path.extend_from_slice(path.units());
-    job.path.push(0);
+    job.path = path;
     job.options = options;
     job.walk = PlanRef::from_raw(walk).duplicate();
     let snapshot = recent_camera();

@@ -4,204 +4,394 @@ pub extern "C" fn picture_filter() -> *mut u16 {
     return wide_ptr!("Images (*.png, *.jpg, *.gif, *.bmp, *.tif, *.webp, *.svg)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.webp;*.svg\0All files\0*.*\0");
 }
 
-unsafe fn image_quality(bag: *mut IPropertyBag2, quality: f64) -> bool {
-    if bag.is_null() {
-        return false;
+use crate::webp::{MemoryRows, NativeRows, RowSource};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ImageSpec {
+    width: i32,
+    height: i32,
+    format: Format,
+    quality: f64,
+    dpi: f64,
+    alpha: bool,
+}
+
+impl ImageSpec {
+    pub(crate) fn new(width: i32, height: i32, options: PlanRef<'_>) -> Option<Self> {
+        if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+            return None;
+        }
+        let format = match options.text(c"format").to_bytes() {
+            b"" | b"png" => Format::Png,
+            b"jpg" => Format::Jpeg,
+            b"webp" => Format::Webp,
+            _ => return None,
+        };
+        let dpi = if options.is(c"size", c"inches") {
+            clamp(options.number(c"dpi", 300.), 36., 1200.)
+        } else {
+            96.
+        };
+        Some(Self {
+            width,
+            height,
+            format,
+            dpi,
+            quality: clamp(options.number(c"quality", 92.), 10., 100.),
+            alpha: options.flag(c"alpha"),
+        })
     }
-    let mut key: tagPROPBAG2 = tagPROPBAG2 {
+
+    fn pixels(self) -> usize {
+        self.width as usize * self.height as usize
+    }
+    fn bytes(self) -> usize {
+        self.pixels() * 4
+    }
+
+    /// # Safety
+    /// pixels must be readable for the entire BGRA image until the last
+    /// call to rows. Only a native ABI adapter should borrow a raw image.
+    unsafe fn native<'a>(self, pixels: *const u8) -> Option<MemoryRows<'a>> {
+        if pixels.is_null() {
+            return None;
+        }
+        // SAFETY: dimensions are in 1..=16384 and the caller supplies the
+        // complete initialized image, with four bytes for each pixel.
+        let pixels = unsafe { std::slice::from_raw_parts(pixels, self.bytes()) };
+        MemoryRows::new(pixels, self.width, self.height)
+    }
+
+    /// Check each borrowed strip before calling the encoder. Plans can be
+    /// 16,384 pixels on a side, so pack only one strip, at most 6 MiB.
+    fn strips(
+        self,
+        source: &mut impl RowSource,
+        mut write: impl FnMut(u32, u32, &[u8]) -> bool,
+    ) -> bool {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let lines = image_strip(self.width, self.height) as usize;
+        let mut packed = Vec::new();
+        if !self.alpha {
+            let bytes = width * lines * 3;
+            if packed.try_reserve_exact(bytes).is_err() {
+                return false;
+            }
+            packed.resize(bytes, 0);
+        }
+        for y in (0..height).step_by(lines) {
+            let count = lines.min(height - y);
+            let Some(pixels) = source
+                .rows(y, count)
+                .filter(|s| s.len() == width * count * 4)
+            else {
+                return false;
+            };
+            let (stride, bytes) = if self.alpha {
+                (width * 4, pixels)
+            } else {
+                let bytes = &mut packed[..width * count * 3];
+                for (dest, src) in bytes.chunks_exact_mut(3).zip(pixels.chunks_exact(4)) {
+                    dest.copy_from_slice(&src[..3]);
+                }
+                (width * 3, &*bytes)
+            };
+            if !write(count as u32, stride as u32, bytes) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub(crate) fn bgra_bytes(pixels: &[u32]) -> &[u8] {
+    // SAFETY: u32 has four initialized bytes without padding. This view
+    // is read-only, has byte alignment and borrows the same storage.
+    unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast(), size_of_val(pixels)) }
+}
+
+fn image_quality(bag: &Com<IPropertyBag2>, quality: f64) -> bool {
+    let mut key = tagPROPBAG2 {
         pstrName: wide_ptr!("ImageQuality"),
         ..Default::default()
     };
-    let mut value: tagVARIANT = zeroed::<tagVARIANT>();
-    (*(&raw mut value)).anon.anon.vt = VT_R4 as u16;
-    (*(&raw mut value)).anon.anon.anon.fltVal = (quality * 0.01f64) as f32;
-    return ((*(*bag).lpVtbl).Write)(bag, 1u32, &raw mut key, &raw mut value) >= 0;
+    let mut value = tagVARIANT {
+        anon: tagVARIANTPart0 {
+            anon: tagVARIANTPart0Part0 {
+                vt: VT_R4 as u16,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                anon: tagVARIANTPart0Part0Part0 {
+                    fltVal: (quality * 0.01) as f32,
+                },
+            },
+        },
+    };
+    let ptr = bag.ptr();
+    // SAFETY: the property and VT_R4 value live for this synchronous call.
+    unsafe { ((*(*ptr).lpVtbl).Write)(ptr, 1, &mut key, &mut value) >= 0 }
 }
 
-/* Plans may be 16000 pixels on a side. Feed the Windows encoder bounded
-strips, so it never needs a second bitmap the size of the drawing. */
-
+/// # Safety
+/// factory must remain a live WIC factory on the calling apartment. The
+/// stream and every created interface stay owned through their last call.
 unsafe fn encode_wic(
     factory: *mut IWICImagingFactory,
-    stream: *mut IStream,
-    pixels: *mut u8,
-    w: i32,
-    h: i32,
-    alpha: bool,
-    options: *mut Json,
-    read_rows: Option<PixelRows>,
-    source: *mut c_void,
+    stream: &Com<IStream>,
+    spec: ImageSpec,
+    source: &mut impl RowSource,
 ) -> bool {
-    let jpeg: bool = is(
-        options,
-        c"format".as_ptr().cast_mut(),
-        c"jpg".as_ptr().cast_mut(),
-    );
-    let mut bag: *mut IPropertyBag2 = null_mut::<IPropertyBag2>();
-    let dpi: f64 = if (is(
-        options,
-        c"size".as_ptr().cast_mut(),
-        c"inches".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        clamp(
-            number(options, c"dpi".as_ptr().cast_mut(), 300.0f64),
-            36.0f64,
-            1200.0f64,
-        )
+    if factory.is_null() || spec.format == Format::Webp {
+        return false;
+    }
+    let jpeg = spec.format == Format::Jpeg;
+    let container = if jpeg {
+        &raw const GUID_ContainerFormatJpeg
     } else {
-        96.0f64
+        &raw const GUID_ContainerFormatPng
     };
-    let mut encoder: *mut IWICBitmapEncoder = null_mut::<IWICBitmapEncoder>();
-    let mut frame0: *mut IWICBitmapFrameEncode = null_mut::<IWICBitmapFrameEncode>();
-    let requested = if alpha {
+    let mut encoder = null_mut();
+    if ((*(*factory).lpVtbl).CreateEncoder)(factory, container, null_mut(), &mut encoder) < 0 {
+        return false;
+    }
+    let Some(encoder) = Com::from_raw(encoder) else {
+        return false;
+    };
+    let enc = encoder.ptr();
+    if ((*(*enc).lpVtbl).Initialize)(enc, stream.ptr(), WICBitmapEncoderNoCache) < 0 {
+        return false;
+    }
+    let mut frame = null_mut();
+    let mut bag = null_mut();
+    let result = ((*(*enc).lpVtbl).CreateNewFrame)(
+        enc,
+        &mut frame,
+        if jpeg { &mut bag } else { null_mut() },
+    );
+    let frame = Com::from_raw(frame);
+    let bag = Com::from_raw(bag);
+    let Some(frame) = frame.filter(|_| result >= 0) else {
+        return false;
+    };
+    if jpeg && !bag.as_ref().is_some_and(|b| image_quality(b, spec.quality)) {
+        return false;
+    }
+    let frame_ptr = frame.ptr();
+    let table = &*(*frame_ptr).lpVtbl;
+    let requested = if spec.alpha {
         GUID_WICPixelFormat32bppBGRA
     } else {
         GUID_WICPixelFormat24bppBGR
     };
-    let mut fmt = requested;
-    let mut ok: bool = (((*(*factory).lpVtbl).CreateEncoder)(
-        factory,
-        if (jpeg as i32) != 0 {
-            (&raw const GUID_ContainerFormatJpeg)
-        } else {
-            (&raw const GUID_ContainerFormatPng)
-        },
-        null_mut::<_GUID>(),
-        &raw mut encoder,
-    ) >= 0
-        && ((*(*encoder).lpVtbl).Initialize)(encoder, stream, WICBitmapEncoderNoCache) >= 0
-        && ((*(*encoder).lpVtbl).CreateNewFrame)(
-            encoder,
-            &raw mut frame0,
-            (if (jpeg as i32) != 0 {
-                (&raw mut bag)
-            } else {
-                null_mut::<*mut IPropertyBag2>()
-            }),
-        ) >= 0
-        && (!jpeg
-            || (image_quality(
-                bag,
-                clamp(
-                    number(options, c"quality".as_ptr().cast_mut(), 92.0f64),
-                    10.0f64,
-                    100.0f64,
-                ),
-            ) as i32)
-                != 0)
-        && ((*(*frame0).lpVtbl).Initialize)(frame0, bag) >= 0
-        && ((*(*frame0).lpVtbl).SetSize)(frame0, w as u32, h as u32) >= 0
-        && ((*(*frame0).lpVtbl).SetResolution)(frame0, dpi, dpi) >= 0
-        && ((*(*frame0).lpVtbl).SetPixelFormat)(frame0, &raw mut fmt) >= 0
-        && requested == fmt);
-    let lines: i32 = image_strip(w, h);
-    let packed: *mut u8 = ((if !alpha && (ok as i32) != 0 {
-        malloc((w as usize) * (lines as usize) * 3usize)
-    } else {
-        null_mut::<c_void>()
-    }) as *mut u8);
-    if !alpha && packed.is_null() {
-        ok = false;
-    }
+    let mut format = requested;
+    if (table.Initialize)(frame_ptr, bag.as_ref().map_or(null_mut(), Com::ptr)) < 0
+        || (table.SetSize)(frame_ptr, spec.width as u32, spec.height as u32) < 0
+        || (table.SetResolution)(frame_ptr, spec.dpi, spec.dpi) < 0
+        || (table.SetPixelFormat)(frame_ptr, &mut format) < 0
+        || requested != format
     {
-        let mut y: i32 = 0;
-        'cycle1: while (y < h && (ok as i32) != 0) {
-            {
-                let rows: i32 = if h - y < lines { (h - y) } else { lines };
-                if alpha {
-                    ok = (((*(*frame0).lpVtbl).WritePixels)(
-                        frame0,
-                        rows as u32,
-                        (4 * w) as u32,
-                        (4 * w * rows) as u32,
-                        pixels.offset(((y as usize) * (w as usize) * 4usize) as isize),
-                    ) >= 0);
-                } else {
-                    let src: *mut u8 = (if let Some(read) = read_rows {
-                        read(source, y, rows)
-                    } else {
-                        pixels.offset(((y as usize) * (w as usize) * 4usize) as isize)
-                    });
-                    if src.is_null() {
-                        ok = false;
-                        break 'cycle1;
-                    }
-                    {
-                        let mut i: i32 = 0;
-                        while i < w * rows {
-                            memcpy(
-                                packed.offset((i * 3) as isize) as *mut c_void,
-                                src.offset((i * 4) as isize) as *mut c_void,
-                                3usize,
-                            );
-                            i += 1;
-                        }
-                    }
-                    ok = (((*(*frame0).lpVtbl).WritePixels)(
-                        frame0,
-                        rows as u32,
-                        (3 * w) as u32,
-                        (3 * w * rows) as u32,
-                        packed,
-                    ) >= 0);
-                }
-            }
-            y += lines;
-        }
+        return false;
     }
-    free(packed as *mut c_void);
-    ok = ((ok as i32) != 0
-        && ((*(*frame0).lpVtbl).Commit)(frame0) >= 0
-        && ((*(*encoder).lpVtbl).Commit)(encoder) >= 0);
-    if !bag.is_null() {
-        ((*(*bag).lpVtbl).Release)(bag);
-    }
-    if !frame0.is_null() {
-        ((*(*frame0).lpVtbl).Release)(frame0);
-    }
-    if !encoder.is_null() {
-        ((*(*encoder).lpVtbl).Release)(encoder);
-    }
-    return ok;
+    // WIC treats the input as read-only. It consumes the complete strip
+    // synchronously before the provider can recycle or overwrite it.
+    spec.strips(source, |count, stride, bytes| {
+        (table.WritePixels)(
+            frame_ptr,
+            count,
+            stride,
+            bytes.len() as u32,
+            bytes.as_ptr().cast_mut(),
+        ) >= 0
+    }) && (table.Commit)(frame_ptr) >= 0
+        && ((*(*enc).lpVtbl).Commit)(enc) >= 0
 }
 
+/// # Safety
+/// The factory and its apartment must stay live through stream creation.
 unsafe fn image_stream(
     factory: *mut IWICImagingFactory,
-    pixels: *mut u8,
-    w: u32,
-    h: u32,
-    alpha: bool,
-    options: *mut Json,
-) -> *mut IStream {
-    let mut stream: *mut IStream = null_mut::<IStream>();
-    if pixels.is_null()
-        || w == 0
-        || h == 0
-        || w > 16384u32
-        || h > 16384u32
-        || CreateStreamOnHGlobal(null_mut::<c_void>(), 1, &raw mut stream) < 0
-    {
-        return null_mut::<IStream>();
+    spec: ImageSpec,
+    source: &mut impl RowSource,
+) -> Option<Com<IStream>> {
+    let mut stream = null_mut();
+    if CreateStreamOnHGlobal(null_mut(), 1, &mut stream) < 0 {
+        return None;
     }
-    if !encode_wic(
-        factory,
-        stream,
-        pixels,
-        w as i32,
-        h as i32,
-        alpha,
-        options,
-        None,
-        null_mut::<c_void>(),
-    ) {
-        ((*(*stream).lpVtbl).Release)(stream);
-        return null_mut::<IStream>();
-    }
-    return stream;
+    let stream = Com::from_raw(stream)?;
+    encode_wic(factory, &stream, spec, source).then_some(stream)
 }
 
+/// The stream owns this global memory. Hold its lock only while copying
+/// the encoded bytes, and never release or resize the stream under the lock.
+struct StreamBytes<'a> {
+    _stream: &'a mut Com<IStream>,
+    memory: *mut c_void,
+    data: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+impl<'a> StreamBytes<'a> {
+    /// # Safety
+    /// The stream was freshly created by image_stream, with no other writer.
+    unsafe fn lock(stream: &'a mut Com<IStream>) -> Option<Self> {
+        let ptr = stream.ptr();
+        let mut stat = std::mem::MaybeUninit::<tagSTATSTG>::uninit();
+        let mut memory = null_mut();
+        if ((*(*ptr).lpVtbl).Stat)(ptr, stat.as_mut_ptr(), STATFLAG_NONAME as u32) < 0
+            || GetHGlobalFromStream(ptr, &mut memory) < 0
+            || memory.is_null()
+        {
+            return None;
+        }
+        // Only the initialized size field is needed. Do not read any
+        // optional fields or padding left unspecified by the provider.
+        let size = (&raw const (*stat.as_ptr()).cbSize.QuadPart).read();
+        let len = usize::try_from(size).ok()?;
+        if len == 0 || len > isize::MAX as usize || len > GlobalSize(memory) {
+            return None;
+        }
+        let data = std::ptr::NonNull::new(GlobalLock(memory).cast::<u8>())?;
+        Some(Self {
+            _stream: stream,
+            memory,
+            data,
+            len,
+        })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the byte count was checked against the allocation and
+        // the encoded extent, and the stream remains locked for this borrow.
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for StreamBytes<'_> {
+    fn drop(&mut self) {
+        // SAFETY: one successful GlobalLock, before the stream is released.
+        unsafe {
+            GlobalUnlock(self.memory);
+        }
+    }
+}
+
+/// Publish the temporary image only after committing and closing the
+/// stream. The apartment outlives both the stream and its failure cleanup.
+struct ImageOutput<'a> {
+    _apartment: &'a ComApartment,
+    temp: DrawingPath,
+    stream: Option<Com<IStream>>,
+    published: bool,
+}
+
+impl<'a> ImageOutput<'a> {
+    fn create(apartment: &'a ComApartment, path: &DrawingPath) -> Option<Self> {
+        let temp = staged_path(path)?;
+        let mut stream = null_mut();
+        // SAFETY: the temporary name is terminated, the out pointer is
+        // initialized, and one stream reference is transferred on success.
+        let stream = unsafe {
+            if SHCreateStreamOnFileEx(temp.as_ptr(), 1 | 16, 128, 1, null_mut(), &mut stream) < 0 {
+                return None;
+            }
+            Com::from_raw(stream)?
+        };
+        Some(Self {
+            _apartment: apartment,
+            temp,
+            stream: Some(stream),
+            published: false,
+        })
+    }
+
+    fn finish(mut self, path: &DrawingPath, canceled: impl Fn() -> bool) -> bool {
+        let Some(stream) = self.stream.take() else {
+            return false;
+        };
+        let ptr = stream.ptr();
+        // SAFETY: this reference pins the stream through Commit.
+        if unsafe { ((*(*ptr).lpVtbl).Commit)(ptr, STGC_DEFAULT as u32) } < 0 {
+            return false;
+        }
+        std::mem::drop(stream);
+        // SAFETY: both names are live and the stream has been closed.
+        self.published =
+            !canceled() && unsafe { MoveFileExW(self.temp.as_ptr(), path.as_ptr(), 1 | 8) != 0 };
+        self.published
+    }
+}
+
+impl Drop for ImageOutput<'_> {
+    fn drop(&mut self) {
+        std::mem::drop(self.stream.take());
+        if !self.published {
+            // SAFETY: only an output successfully created here is removed.
+            unsafe {
+                DeleteFileW(self.temp.as_ptr());
+            }
+        }
+    }
+}
+
+pub(crate) fn save_strips(
+    path: &DrawingPath,
+    mut spec: ImageSpec,
+    source: &mut impl RowSource,
+    canceled: impl Fn() -> bool,
+) -> bool {
+    if path.is_empty() || canceled() {
+        return false;
+    }
+    if spec.format == Format::Webp {
+        let Some(file) = StagedFile::create(path) else {
+            return false;
+        };
+        // SAFETY: the staged stream belongs to file and all options are
+        // validated. The encoder borrows each strip just until it is consumed.
+        let ok = unsafe {
+            crate::webp::encode_native(
+                file.stream(),
+                source,
+                spec.width,
+                spec.height,
+                spec.quality as i32,
+            )
+        };
+        return file.finish(ok && !canceled());
+    }
+    // Row exports have historically written 24-bit PNG and JPEG files.
+    spec.alpha = false;
+    let apartment = ComApartment::single_threaded();
+    // SAFETY: the apartment outlives every interface used below.
+    let Some(factory) = (unsafe { imaging_factory() }) else {
+        return false;
+    };
+    let Some(file) = ImageOutput::create(&apartment, path) else {
+        return false;
+    };
+    let Some(stream) = file.stream.as_ref() else {
+        return false;
+    };
+    // SAFETY: this factory and stream belong to the calling thread.
+    if !unsafe { encode_wic(factory.ptr(), stream, spec, source) } {
+        return false;
+    }
+    file.finish(path, canceled)
+}
+
+/// # Safety
+/// Supply a terminated path and readable options. The callback's returned
+/// strip must be readable for four bytes per pixel until the next request.
+/// A non-null cancel pointer must refer to a live interlocked flag.
 #[no_mangle]
 pub unsafe extern "C" fn save_image_rows(
     path: *mut u16,
@@ -212,99 +402,26 @@ pub unsafe extern "C" fn save_image_rows(
     source: *mut c_void,
     cancel: *mut i32,
 ) -> bool {
-    if read_rows.is_none() || w < 1 || h < 1 || w > 16384 || h > 16384 {
+    let Some(read) = read_rows else {
         return false;
-    }
-    if is(
-        options,
-        c"format".as_ptr().cast_mut(),
-        c"webp".as_ptr().cast_mut(),
-    ) {
-        let mut output: FileOutput = FileOutput::default();
-        let f: *mut c_void = begin_output(&raw mut output, path);
-        let quality: i32 = clamp(
-            number(options, c"quality".as_ptr().cast_mut(), 92.0f64),
-            10.0f64,
-            100.0f64,
-        ) as i32;
-        return !f.is_null()
-            && (end_output(
-                &raw mut output,
-                (webp_rows(f, w, h, quality, read_rows, source) as i32) != 0
-                    && (cancel.is_null() || load_shared(cancel) == 0),
-            ) as i32)
-                != 0;
-    }
-    if (*text(options, c"format".as_ptr().cast_mut()) as i32) != 0
-        && !is(
-            options,
-            c"format".as_ptr().cast_mut(),
-            c"png".as_ptr().cast_mut(),
-        )
-        && !is(
-            options,
-            c"format".as_ptr().cast_mut(),
-            c"jpg".as_ptr().cast_mut(),
-        )
-    {
+    };
+    let Some(mut rows) = NativeRows::new(read, source, w, h) else {
         return false;
-    }
-    let temp: *mut u16 = file_buffer();
-    if !saving_name(path, temp) {
-        free(temp as *mut c_void);
+    };
+    let Some(spec) = ImageSpec::new(w, h, PlanRef::from_raw(options)) else {
         return false;
-    }
-    let init: i32 = CoInitializeEx(null_mut::<c_void>(), COINIT_APARTMENTTHREADED as u32);
-    let mut factory: *mut IWICImagingFactory = null_mut::<IWICImagingFactory>();
-    let mut out: *mut IStream = null_mut::<IStream>();
-    let mut ok: bool = (CoCreateInstance(
-        &raw const CLSID_WICImagingFactory2,
-        null_mut::<IUnknown>(),
-        CLSCTX_INPROC_SERVER as u32,
-        &raw const IID_IWICImagingFactory,
-        &raw mut factory as *mut *mut c_void,
-    ) >= 0
-        && SHCreateStreamOnFileEx(
-            temp,
-            ((1 | 16) | 0) as u32,
-            128u32,
-            1,
-            null_mut::<IStream>(),
-            &raw mut out,
-        ) >= 0);
-    if !out.is_null() {
-        ok = ((ok as i32) != 0
-            && (encode_wic(
-                factory,
-                out,
-                null_mut::<u8>(),
-                w,
-                h,
-                false,
-                options,
-                read_rows,
-                source,
-            ) as i32)
-                != 0
-            && ((*(*out).lpVtbl).Commit)(out, STGC_DEFAULT as u32) >= 0);
-        ((*(*out).lpVtbl).Release)(out);
-        ok = (ok as i32) != 0
-            && (cancel.is_null() || load_shared(cancel) == 0)
-            && MoveFileExW(temp, path, (1 | 8) as u32) != 0;
-        if !ok {
-            DeleteFileW(temp);
-        }
-    }
-    free(temp as *mut c_void);
-    if !factory.is_null() {
-        ((*(*factory).lpVtbl).Release)(factory);
-    }
-    if init >= 0 {
-        CoUninitialize();
-    }
-    return ok;
+    };
+    let Some(path) = DrawingPath::from_native(path) else {
+        return false;
+    };
+    save_strips(&path, spec, &mut rows, || {
+        !cancel.is_null() && load_shared(cancel) != 0
+    })
 }
 
+/// # Safety
+/// The caller supplies a live WIC factory and a complete BGRA image and
+/// receives one stream reference, to be released on the same apartment.
 #[no_mangle]
 pub unsafe extern "C" fn bitmap_png(
     factory: *mut IWICImagingFactory,
@@ -313,7 +430,14 @@ pub unsafe extern "C" fn bitmap_png(
     h: u32,
     alpha: bool,
 ) -> *mut IStream {
-    return image_stream(factory, pixels, w, h, alpha, null_mut::<Json>());
+    let Some(mut spec) = ImageSpec::new(w as i32, h as i32, PlanRef::empty()) else {
+        return null_mut();
+    };
+    spec.alpha = alpha;
+    let Some(mut rows) = spec.native(pixels) else {
+        return null_mut();
+    };
+    image_stream(factory, spec, &mut rows).map_or(null_mut(), Com::into_raw)
 }
 
 /// The decoder owns exactly width * height initialized BGRA pixels.
@@ -487,25 +611,58 @@ unsafe fn read_bitmap(
     Some(picture)
 }
 
-unsafe fn embed_bytes(picture: *mut Json, data: *mut u8, bytes: u32, prefix: *mut i8) -> bool {
-    if picture.is_null() || data.is_null() || bytes == 0 || bytes > 12u32 * 1024u32 * 1024u32 {
+/// Windows' base64 data URLs use standard padding and no line breaks.
+fn data_url(prefix: &[u8], bytes: &[u8]) -> Option<std::ffi::CString> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 {
+        return None;
+    }
+    let mut url = Vec::new();
+    let capacity = prefix
+        .len()
+        .checked_add(bytes.len().div_ceil(3) * 4)?
+        .checked_add(1)?;
+    url.try_reserve_exact(capacity).ok()?;
+    url.extend_from_slice(prefix);
+    for group in bytes.chunks(3) {
+        let [a, b, c] = [
+            group[0],
+            group.get(1).copied().unwrap_or(0),
+            group.get(2).copied().unwrap_or(0),
+        ];
+        url.push(ALPHABET[usize::from(a >> 2)]);
+        url.push(ALPHABET[usize::from(((a & 3) << 4) | (b >> 4))]);
+        url.push(if group.len() >= 2 {
+            ALPHABET[usize::from(((b & 15) << 2) | (c >> 6))]
+        } else {
+            b'='
+        });
+        url.push(if group.len() == 3 {
+            ALPHABET[usize::from(c & 63)]
+        } else {
+            b'='
+        });
+    }
+    std::ffi::CString::new(url).ok()
+}
+
+fn embed_bytes(mut picture: PlanEdit<'_>, data: &[u8], prefix: &[u8]) -> bool {
+    let Some(url) = data_url(prefix, data) else {
+        return false;
+    };
+    if picture.view().is_null() {
         return false;
     }
-    let mut cap: u32 = 0u32;
-    let flags: u32 = (1 | 1073741824) as u32;
-    if CryptBinaryToStringA(data, bytes, flags, null_mut::<i8>(), &raw mut cap) == 0 {
-        return false;
+    picture.set_text(c"dataUrl", &url);
+    true
+}
+
+fn image_prefix(jpeg: bool) -> &'static [u8] {
+    if jpeg {
+        b"data:image/jpeg;base64,"
+    } else {
+        b"data:image/png;base64,"
     }
-    let n: usize = strlen(prefix);
-    let url: *mut i8 = (resize(null_mut::<c_void>(), n + (cap as usize)) as *mut i8);
-    memcpy(url as *mut c_void, prefix as *mut c_void, n);
-    let ok: bool =
-        CryptBinaryToStringA(data, bytes, flags, url.offset(n as isize), &raw mut cap) != 0;
-    if ok {
-        setstr(picture, c"dataUrl".as_ptr().cast_mut(), url);
-    }
-    free(url as *mut c_void);
-    return ok;
 }
 
 #[no_mangle]
@@ -515,81 +672,81 @@ pub unsafe extern "C" fn set_picture_bytes(
     bytes: u32,
     jpeg: bool,
 ) -> bool {
-    return (bytes <= 8u32 * 1024u32 * 1024u32
-        && (embed_bytes(
-            picture,
-            data,
-            bytes,
-            if (jpeg as i32) != 0 {
-                c"data:image/jpeg;base64,".as_ptr().cast_mut()
-            } else {
-                c"data:image/png;base64,".as_ptr().cast_mut()
-            },
-        ) as i32)
-            != 0);
-}
-
-unsafe fn embed_picture(picture: *mut Json, stream: *mut IStream, jpeg: bool) -> bool {
-    if stream.is_null() {
+    if picture.is_null() || data.is_null() || !(1..=8 * 1024 * 1024).contains(&bytes) {
         return false;
     }
-    let mut mem: *mut c_void = null_mut::<c_void>();
-    let mut stat: tagSTATSTG = zeroed::<tagSTATSTG>();
-    let mut ok: bool = (((*(*stream).lpVtbl).Stat)(stream, &raw mut stat, STATFLAG_NONAME as u32)
-        >= 0
-        && stat.cbSize.QuadPart > 0u64
-        && stat.cbSize.QuadPart <= ((6 * 1024 * 1024) as u64)
-        && GetHGlobalFromStream(stream, &raw mut mem) >= 0);
-    let data: *mut u8 = ((if (ok as i32) != 0 {
-        GlobalLock(mem)
-    } else {
-        null_mut::<c_void>()
-    }) as *mut u8);
-    if !data.is_null() {
-        ok = set_picture_bytes(picture, data, stat.cbSize.anon.LowPart, jpeg);
-        GlobalUnlock(mem);
-    } else {
-        ok = false;
+    // Copy the bytes first. A caller can pass the old value from the same
+    // picture as input, so no slice into it may survive replacing dataUrl.
+    let Some(url) = data_url(
+        image_prefix(jpeg),
+        std::slice::from_raw_parts(data, bytes as usize),
+    ) else {
+        return false;
+    };
+    PlanEdit::from_raw(picture).set_text(c"dataUrl", &url);
+    true
+}
+
+fn embed_picture(
+    picture: PlanEdit<'_>,
+    factory: &Com<IWICImagingFactory>,
+    spec: ImageSpec,
+    source: &mut impl RowSource,
+) -> bool {
+    // SAFETY: the owner keeps the factory alive and the unshared memory
+    // stream remains locked for the duration of the copy.
+    let Some(mut stream) = (unsafe { image_stream(factory.ptr(), spec, source) }) else {
+        return false;
+    };
+    let Some(data) = (unsafe { StreamBytes::lock(&mut stream) }) else {
+        return false;
+    };
+    if data.len > 6 * 1024 * 1024 {
+        return false;
     }
-    ((*(*stream).lpVtbl).Release)(stream);
-    return ok;
+    embed_bytes(
+        picture,
+        data.bytes(),
+        image_prefix(spec.format == Format::Jpeg),
+    )
+}
+
+fn embed_jpeg(picture: PlanEdit<'_>, mut spec: ImageSpec, rows: &mut impl RowSource) -> bool {
+    if spec.width > 4096 || spec.height > 4096 || picture.view().is_null() {
+        return false;
+    }
+    let _apartment = ComApartment::single_threaded();
+    // SAFETY: the apartment outlives all references created here.
+    let Some(factory) = (unsafe { imaging_factory() }) else {
+        return false;
+    };
+    spec.format = Format::Jpeg;
+    spec.quality = 88.;
+    embed_picture(picture, &factory, spec, rows)
+}
+
+pub(crate) fn jpeg_pixels(picture: PlanEdit<'_>, pixels: &[u32], width: i32, height: i32) -> bool {
+    let Some(spec) = ImageSpec::new(width, height, PlanRef::empty()) else {
+        return false;
+    };
+    let Some(mut rows) = MemoryRows::new(bgra_bytes(pixels), width, height) else {
+        return false;
+    };
+    embed_jpeg(picture, spec, &mut rows)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn picture_jpeg(picture: *mut Json, pixels: *mut u8, w: i32, h: i32) -> bool {
-    if picture.is_null() || pixels.is_null() || w < 1 || h < 1 || w > 4096 || h > 4096 {
+    if picture.is_null() || w > 4096 || h > 4096 {
         return false;
     }
-    let init: i32 = CoInitializeEx(null_mut::<c_void>(), COINIT_APARTMENTTHREADED as u32);
-    let mut factory: *mut IWICImagingFactory = null_mut::<IWICImagingFactory>();
-    let options: *mut Json = node(OBJECT);
-    setstr(
-        options,
-        c"format".as_ptr().cast_mut(),
-        c"jpg".as_ptr().cast_mut(),
-    );
-    setnum(options, c"quality".as_ptr().cast_mut(), 88.0f64);
-    let ok: bool = (CoCreateInstance(
-        &raw const CLSID_WICImagingFactory2,
-        null_mut::<IUnknown>(),
-        CLSCTX_INPROC_SERVER as u32,
-        &raw const IID_IWICImagingFactory,
-        &raw mut factory as *mut *mut c_void,
-    ) >= 0
-        && (embed_picture(
-            picture,
-            image_stream(factory, pixels, w as u32, h as u32, false, options),
-            true,
-        ) as i32)
-            != 0);
-    drop(options);
-    if !factory.is_null() {
-        ((*(*factory).lpVtbl).Release)(factory);
-    }
-    if init >= 0 {
-        CoUninitialize();
-    }
-    return ok;
+    let Some(spec) = ImageSpec::new(w, h, PlanRef::empty()) else {
+        return false;
+    };
+    let Some(mut rows) = spec.native(pixels) else {
+        return false;
+    };
+    embed_jpeg(PlanEdit::from_raw(picture), spec, &mut rows)
 }
 
 #[no_mangle]
@@ -635,48 +792,26 @@ pub unsafe extern "C" fn import_picture(
         return false;
     };
     let (w, h) = (image.width, image.height);
-    if !embed_picture(
-        picture,
-        bitmap_png(
-            factory.ptr(),
-            image.pixels.as_mut_ptr().cast(),
-            w as u32,
-            h as u32,
-            true,
-        ),
-        false,
-    ) {
+    let Some(mut spec) = ImageSpec::new(w, h, PlanRef::empty()) else {
+        return false;
+    };
+    spec.alpha = true;
+    let Some(mut rows) = MemoryRows::new(bgra_bytes(&image.pixels), w, h) else {
+        return false;
+    };
+    let name = crate::files::path_leaf(crate::files::wide_units(path));
+    let title = std::ffi::CString::new(String::from_utf16_lossy(name)).ok();
+    if !embed_picture(PlanEdit::from_raw(picture), &factory, spec, &mut rows) {
         return false;
     }
-    let name: *mut u16 = wcsrchr(path, 92u16);
-    let mut label: [i8; 1024] = [0; 1024];
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        if !name.is_null() {
-            name.offset(1isize)
-        } else {
-            path
-        },
-        -1i32,
-        &raw mut label as *mut i8,
-        (size_of::<[i8; 1024]>() as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) <= 0)
-    {
-        strcpy(
-            &raw mut label as *mut i8,
-            c"Imported image".as_ptr().cast_mut(),
-        );
-    }
-    setstr(
-        picture,
-        c"name".as_ptr().cast_mut(),
-        &raw mut label as *mut i8,
-    );
-    setnum(picture, c"width".as_ptr().cast_mut(), w as f64);
-    setnum(picture, c"height".as_ptr().cast_mut(), h as f64);
+    let mut target = PlanEdit::from_raw(picture);
+    let title = title
+        .as_deref()
+        .filter(|s| s.to_bytes().len() < 1024)
+        .unwrap_or(c"Imported image");
+    target.set_text(c"name", title);
+    target.set_number(c"width", f64::from(w));
+    target.set_number(c"height", f64::from(h));
     if !average.is_null() {
         average.write(image.average());
     }
@@ -3261,95 +3396,83 @@ pub unsafe extern "C" fn sample_preview(
     return done > 0;
 }
 
+/// # Safety
+/// The output must be a writable CRT stream for the whole synchronous
+/// call. Do not close it until the encoder returns.
+unsafe fn encode_file(file: *mut c_void, spec: ImageSpec, rows: &mut MemoryRows<'_>) -> bool {
+    if file.is_null() || spec.pixels() > 64_000_000 {
+        return false;
+    }
+    if spec.format == Format::Webp {
+        return crate::webp::encode_native(
+            file,
+            rows,
+            spec.width,
+            spec.height,
+            spec.quality as i32,
+        );
+    }
+    let _apartment = ComApartment::single_threaded();
+    let Some(factory) = imaging_factory() else {
+        return false;
+    };
+    let Some(mut stream) = image_stream(factory.ptr(), spec, rows) else {
+        return false;
+    };
+    let Some(data) = StreamBytes::lock(&mut stream) else {
+        return false;
+    };
+    let bytes = data.bytes();
+    fwrite(bytes.as_ptr().cast_mut().cast(), 1, bytes.len(), file) == bytes.len()
+}
+
+/// # Safety
+/// The caller owns a writable CRT stream until this call completes.
+pub(crate) unsafe fn write_image(file: *mut c_void, spec: ImageSpec, pixels: &[u32]) -> bool {
+    let Some(mut rows) = MemoryRows::new(bgra_bytes(pixels), spec.width, spec.height) else {
+        return false;
+    };
+    encode_file(file, spec, &mut rows)
+}
+
+pub(crate) fn save_pixels(
+    path: &DrawingPath,
+    spec: ImageSpec,
+    pixels: &[u32],
+    canceled: impl Fn() -> bool,
+) -> bool {
+    if spec.pixels() != pixels.len() || spec.pixels() > 64_000_000 || canceled() {
+        return false;
+    }
+    let Some(file) = StagedFile::create(path) else {
+        return false;
+    };
+    // SAFETY: the stream is open and exclusively owned by this guard.
+    let ok = unsafe { write_image(file.stream(), spec, pixels) };
+    file.finish(ok && !canceled())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn encode_pixels(
-    f: *mut c_void,
+    file: *mut c_void,
     pixels: *mut u8,
     width: i32,
     height: i32,
     options: *mut Json,
 ) -> bool {
-    if (f.is_null()
-        || pixels.is_null()
-        || width < 1
-        || height < 1
-        || width > 16384
-        || height > 16384
-        || (width as usize) * (height as usize) > 64000000usize)
-    {
+    if file.is_null() || pixels.is_null() {
         return false;
     }
-    if is(
-        options,
-        c"format".as_ptr().cast_mut(),
-        c"webp".as_ptr().cast_mut(),
-    ) {
-        return write_webp(
-            f,
-            pixels,
-            width,
-            height,
-            clamp(
-                number(options, c"quality".as_ptr().cast_mut(), 92.0f64),
-                10.0f64,
-                100.0f64,
-            ) as i32,
-        );
-    }
-    if (*text(options, c"format".as_ptr().cast_mut()) as i32) != 0
-        && !is(
-            options,
-            c"format".as_ptr().cast_mut(),
-            c"jpg".as_ptr().cast_mut(),
-        )
-        && !is(
-            options,
-            c"format".as_ptr().cast_mut(),
-            c"png".as_ptr().cast_mut(),
-        )
-    {
+    let Some(spec) = ImageSpec::new(width, height, PlanRef::from_raw(options)) else {
+        return false;
+    };
+    if spec.pixels() > 64_000_000 {
         return false;
     }
-    let init: i32 = CoInitializeEx(null_mut::<c_void>(), COINIT_APARTMENTTHREADED as u32);
-    let mut factory: *mut IWICImagingFactory = null_mut::<IWICImagingFactory>();
-    let mut ok: bool = false;
-    if (CoCreateInstance(
-        &raw const CLSID_WICImagingFactory2,
-        null_mut::<IUnknown>(),
-        CLSCTX_INPROC_SERVER as u32,
-        &raw const IID_IWICImagingFactory,
-        &raw mut factory as *mut *mut c_void,
-    ) >= 0)
-    {
-        let stream: *mut IStream = image_stream(
-            factory,
-            pixels,
-            width as u32,
-            height as u32,
-            flag(options, c"alpha".as_ptr().cast_mut()),
-            options,
-        );
-        if !stream.is_null() {
-            let mut memory: *mut c_void = null_mut::<c_void>();
-            let mut stat: tagSTATSTG = zeroed::<tagSTATSTG>();
-            if (((*(*stream).lpVtbl).Stat)(stream, &raw mut stat, STATFLAG_NONAME as u32) >= 0
-                && GetHGlobalFromStream(stream, &raw mut memory) >= 0)
-            {
-                let data: *mut u8 = GlobalLock(memory) as *mut u8;
-                if !data.is_null() {
-                    let len: usize = stat.cbSize.QuadPart as usize;
-                    ok = fwrite(data as *mut c_void, 1usize, len, f) == len;
-                    GlobalUnlock(memory);
-                }
-            }
-            ((*(*stream).lpVtbl).Release)(stream);
-        }
-        ((*(*factory).lpVtbl).Release)(factory);
-    }
-    if init >= 0 {
-        CoUninitialize();
-    }
-    return ok;
+    let Some(mut rows) = spec.native(pixels) else {
+        return false;
+    };
+    encode_file(file, spec, &mut rows)
 }
 
 #[no_mangle]
@@ -3688,10 +3811,9 @@ pub unsafe extern "C" fn import_hdr(path: *mut u16, img: *mut Json) -> bool {
     }
     let (w, h) = (image.width, image.height);
     if !embed_bytes(
-        img,
-        data.as_mut_ptr(),
-        len as u32,
-        c"data:application/octet-stream;base64,".as_ptr().cast_mut(),
+        PlanEdit::from_raw(img),
+        &data,
+        b"data:application/octet-stream;base64,",
     ) {
         return false;
     }
@@ -3906,5 +4028,97 @@ mod sampling_tests {
         }
         assert!(unsafe { Texels::<u8>::from_raw(null_mut(), 2, 2) }.is_none());
         assert!(unsafe { Texels::from_raw(relief.as_ptr(), 0, 2) }.is_none());
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn checked_strips_pack_bgr_and_reject_a_short_row() {
+        let mut spec = ImageSpec::new(2, 1, PlanRef::empty()).unwrap();
+        let bgra = [1, 2, 3, 255, 4, 5, 6, 128];
+        let mut source = MemoryRows::new(&bgra, 2, 1).unwrap();
+        assert!(spec.strips(&mut source, |n, stride, p| n == 1
+            && stride == 6
+            && p == [1, 2, 3, 4, 5, 6]));
+        spec.alpha = true;
+        assert!(spec.strips(&mut source, |n, stride, p| n == 1
+            && stride == 8
+            && p == bgra));
+        assert!(source.rows(usize::MAX, 1).is_none());
+        assert!(source.rows(0, usize::MAX).is_none());
+        assert!(MemoryRows::new(&bgra, 3, 1).is_none());
+        struct Short;
+        impl RowSource for Short {
+            fn rows(&mut self, _: usize, _: usize) -> Option<&[u8]> {
+                Some(&[0; 7])
+            }
+        }
+        assert!(!spec.strips(&mut Short, |_, _, _| panic!("short strip reached WIC")));
+        assert!(!spec.strips(&mut source, |_, _, _| false));
+        assert!(ImageSpec::new(0, 1, PlanRef::empty()).is_none());
+        assert!(ImageSpec::new(16385, 1, PlanRef::empty()).is_none());
+    }
+
+    #[test]
+    fn embedded_urls_match_the_windows_encoder_for_each_padding_length() {
+        assert!(data_url(image_prefix(true), &[]).is_none());
+        for n in [1, 2, 3, 4, 5, 6, 253, 254, 255, 256, 1024, 4097] {
+            let mut input: Vec<_> = (0..n).map(|i| ((i * 53 + 19) % 256) as u8).collect();
+            let mut buf = vec![0i8; n * 2 + 8];
+            let mut count = buf.len() as u32;
+            // SAFETY: Windows reads exactly n bytes, and receives the full
+            // output capacity including the terminating byte.
+            let ok = unsafe {
+                CryptBinaryToStringA(
+                    input.as_mut_ptr(),
+                    n as u32,
+                    0x4000_0001,
+                    buf.as_mut_ptr(),
+                    &mut count,
+                )
+            };
+            assert_ne!(ok, 0);
+            let url = data_url(image_prefix(false), &input).unwrap();
+            let encoded = url.as_bytes().strip_prefix(image_prefix(false)).unwrap();
+            assert_eq!(encoded, fixed_cstr(&buf).to_bytes());
+            assert_eq!(image_bytes(url.as_bytes(), false).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn failed_or_canceled_strip_export_keeps_the_original_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "oa-rows-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("existing.png");
+        std::fs::write(&dest, b"original").unwrap();
+        use std::os::windows::ffi::OsStrExt;
+        let path = DrawingPath::new(&dest.as_os_str().encode_wide().collect::<Vec<_>>()).unwrap();
+        let mut source = MemoryRows::new(&[0; 16], 2, 2).unwrap();
+        for format in [Format::Png, Format::Jpeg, Format::Webp] {
+            let mut spec = ImageSpec::new(2, 2, PlanRef::empty()).unwrap();
+            spec.format = format;
+            let calls = std::cell::Cell::new(0);
+            assert!(!save_strips(&path, spec, &mut source, || {
+                let call = calls.get();
+                calls.set(call + 1);
+                call > 0
+            }));
+            assert_eq!(calls.get(), 2);
+            assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            spec.width = 3;
+            assert!(!save_strips(&path, spec, &mut source, || false));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

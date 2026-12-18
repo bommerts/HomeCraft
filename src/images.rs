@@ -185,7 +185,7 @@ pub unsafe extern "C" fn camera_picture(
         return false;
     };
     top_down(pixels, width, height)
-        && picture_jpeg(picture, pixels.as_mut_ptr().cast(), width, height)
+        && jpeg_pixels(PlanEdit::from_raw(picture), pixels, width, height)
 }
 
 impl Picture {
@@ -299,30 +299,24 @@ impl Picture {
     }
 }
 
-unsafe extern "C" fn picture_rows(source: *mut c_void, y: i32, lines: i32) -> *mut u8 {
-    // SAFETY: save_layout supplies this stack object only to its synchronous
-    // encoder. Each strip is consumed before another request can be made.
-    let Some(picture) = (unsafe { source.cast::<Picture>().as_mut() }) else {
-        return null_mut();
-    };
-    picture
-        .rows(y, lines)
-        .map_or(null_mut(), |pixels| pixels.as_mut_ptr().cast())
+impl crate::webp::RowSource for Picture {
+    fn rows(&mut self, first: usize, count: usize) -> Option<&[u8]> {
+        let pixels = Picture::rows(self, i32::try_from(first).ok()?, i32::try_from(count).ok()?)?;
+        Some(bgra_bytes(pixels))
+    }
 }
 
 unsafe fn save_layout(path: *mut u16, options: *mut Json, size: ImageLayout, three: bool) -> bool {
+    let Some(spec) = ImageSpec::new(size.width, size.height, PlanRef::from_raw(options)) else {
+        return false;
+    };
+    let Some(path) = DrawingPath::from_native(path) else {
+        return false;
+    };
     let Some(mut picture) = Picture::open(size, options, three, false) else {
         return false;
     };
-    save_image_rows(
-        path,
-        size.width,
-        size.height,
-        options,
-        Some(picture_rows),
-        std::ptr::from_mut(&mut picture).cast(),
-        null_mut(),
-    )
+    save_strips(&path, spec, &mut picture, || false)
 }
 
 #[no_mangle]
@@ -384,7 +378,10 @@ pub unsafe extern "C" fn write_current_png(f: *mut c_void) -> bool {
     let Some(rows) = picture.rows(0, size.height) else {
         return false;
     };
-    write_pixels(f, rows.as_mut_ptr().cast(), size.width, size.height)
+    let Some(spec) = ImageSpec::new(size.width, size.height, PlanRef::empty()) else {
+        return false;
+    };
+    write_image(f, spec, rows)
 }
 
 #[no_mangle]

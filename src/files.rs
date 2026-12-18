@@ -671,6 +671,53 @@ fn stage_path(full: &[u16], pid: u32) -> Option<Vec<u16>> {
     Some(prefix.iter().copied().chain(tail.encode_utf16()).collect())
 }
 
+pub(crate) fn staged_path(path: &DrawingPath) -> Option<DrawingPath> {
+    // SAFETY: this query has no arguments or ownership requirements.
+    let temp = stage_path(path.units(), unsafe { GetCurrentProcessId() })?;
+    DrawingPath::new(&temp)
+}
+
+/// A CRT file being written alongside an existing drawing or export.
+/// Only finish(true) can publish it. Dropping cancels incomplete output.
+pub(crate) struct StagedFile<'a> {
+    output: FileOutput,
+    _target: &'a DrawingPath,
+}
+
+impl<'a> StagedFile<'a> {
+    pub(crate) fn create(target: &'a DrawingPath) -> Option<Self> {
+        let mut output = FileOutput::default();
+        // SAFETY: begin_output borrows the name until end_output and
+        // transfers its temporary path and stream into this guard.
+        let stream = unsafe { begin_output(&mut output, target.as_ptr()) };
+        (!stream.is_null()).then_some(Self {
+            output,
+            _target: target,
+        })
+    }
+
+    /// Borrow for a synchronous write. Do not close the stream.
+    pub(crate) fn stream(&self) -> *mut c_void {
+        self.output.stream
+    }
+
+    pub(crate) fn finish(mut self, written: bool) -> bool {
+        // SAFETY: end_output consumes the stream and clears the record.
+        unsafe { end_output(&mut self.output, written) }
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if !self.output.stream.is_null() {
+            // SAFETY: this guard still owns the unfinished stream.
+            unsafe {
+                end_output(&mut self.output, false);
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn saving_name(path: *mut u16, temp: *mut u16) -> bool {
     !temp.is_null()
